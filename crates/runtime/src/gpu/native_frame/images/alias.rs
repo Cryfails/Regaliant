@@ -728,6 +728,18 @@ mod tests {
     }
 
     #[test]
+    fn a_draw_of_a_three_layer_view_proves_its_first_layer_only() {
+        // The view's first layer gets the rectangle, the others are touched and prove nothing (how `draw.rs` records it).
+        let mut s = holed(1, 3);
+        s.mark_written_cover(A, 0, 0, (0, 1), Must::Rect { rect: (0, 0, 512, 512), extent: (0, 0) });
+        s.mark_written_cover(A, 0, 0, (1, 2), Must::Nothing);
+        assert_eq!(s.unproven_contents(A, 0, 0, (0, 1)), None);
+        assert_eq!(s.unproven_contents(A, 0, 0, (0, 3)), Some((hole::IMAGE_CONTENTS_UNPROVEN, 0)));
+        assert!(s.ledger.recorded.contains(&(A, 0, 2)));
+        done(s);
+    }
+
+    #[test]
     fn a_surface_with_no_holes_reads_proven_with_no_writer_and_after_a_partial_one() {
         let mut s = NativeImages::new();
         s.surf_insert(A, entry(A, chain(), 4, 1, Made::Texture));

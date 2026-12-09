@@ -1,0 +1,1345 @@
+//! A proof, at record time, of the pixels a draw is certain to cover: the target rectangle the game's own draw rasterizes.
+//!
+//! The write ledger and `reads::Wrote` hold only what a recorded draw is proven to have overwritten. A draw overwrites a
+//! rectangle of its target when every pixel of it is covered by the draw's primitives and no later stage can drop the pixel.
+//! Nothing here reads the GPU or guest memory and nothing runs on a live or shipping path: the proofs are made once per
+//! program, and the rectangle per replayed draw.
+//!
+//! * [`prove_vertex`] (once per vertex program): a walk over the decoded program in address order, like `storeproof::prove`,
+//!   that follows what each register holds as a node of a small expression DAG over the vertex id (VGPR 5 of the NGG vertex
+//!   stage, `rdna/src/translate/mem.rs::stage_inputs`), inline constants and the user SGPRs (SGPR `user_base + n`, the NGG
+//!   stage's user data starts after the eight system SGPRs: RDNA 2 ISA "SGPR Initialization"). The scalar prologue of the NGG stage
+//!   (`s3` is the merged wave info, `NGG_WAVE_INFO`) is evaluated as constants: EXEC must be every lane when the position is
+//!   exported (and for every vector write the position depends on), else `cover_vs_exec`. The output is the DAG of the four
+//!   components of `exp pos0` (at most [`MAX_NODES`] nodes). A value of an op the walk has no rule for is unknown, and a position
+//!   that depends on one is refused by name: `cover_vs_op:<name>`, `cover_vs_load` (a memory or scalar-memory load),
+//!   `cover_vs_instance` (the instance id), `cover_vs_modifier` (omod, clamp, opsel), `cover_vs_branch` (a branch the walk
+//!   cannot show is not taken, a call or a jump), `cover_vs_export` (a second or a partial position export).
+//! * [`prove_pixel`] (once per pixel program): every export runs on every live lane. A write of EXEC is allowed only as
+//!   `s_wqm_b64 exec, exec` and the restore of a copy of EXEC (`s_mov_b64 exec, <copy>`, `s_and_b64 exec, exec, <copy>`), the only
+//!   branch is a forward `s_cbranch_execz` (taken only when no lane is live, so it skips nothing a live lane exports) and
+//!   `s_endpgm` ends the program. Vulkan leaves an output a shader invocation does not write undefined, so a skipped export is
+//!   not an overwrite. `cover_ps_exec`, `cover_ps_branch`. The draw also needs DB_SHADER_CONTROL.KILL_ENABLE clear: without it
+//!   a valid-mask export drops no colour (`translate/mod.rs`), with it the kill may drop pixels (`cover_ps_kill_enable`).
+//! * [`must_rect`] (per draw): the rectangle of pixels every sample of which is inside the draw's primitives, by Vulkan's
+//!   polygon rasterization (point sampling). "Fragments are produced for any fragment area groups of pixels for which any
+//!   sample points lie inside of this polygon." A pixel whose whole area lies inside a triangle has every sample point inside
+//!   it, and a convex region lies inside a triangle when its corners do. "If two polygons lie on either side of a common edge
+//!   (with identical endpoints) on which a sample point lies, then exactly one of the polygons must result in a covered
+//!   sample" (Vulkan, Rasterization, Basic Polygon Rasterization), so the two halves of a quad cover its diagonal.
+//!
+//! "Exact" is what lets a triangle's edge pass through the region's corner and what lets a quad's fractional edges be
+//! rounded to whole pixels: every vertex has `w` 1.0, every operation's result is exactly representable in f32 (the f64 result
+//! equals the f32 one) and the framebuffer coordinates are multiples of 1/16 below 2^20, so no division or snapping error
+//! (`subPixelPrecisionBits` is at least 4) exists. Otherwise a triangle's edges must clear the region by 1 pixel and the rounding
+//! error of the evaluation (tracked per node) and a quad is refused (`cover_quad_inexact`).
+//!
+//! Cost: per program, one pass over its code; per replayed draw of at most six vertices, at most six evaluations of at most
+//! 64 nodes and a few f64 operations (no allocation, no GPU work). A live draw does none of it.
+
+use super::storeproof::{smem_width, vgprs_written};
+use crate::gpu::native_pass::direct::part::EmitState;
+use ash::vk;
+use rdna::{Enc, Ext, Inst};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+/// A pixel rectangle: x0, y0, x1, y1 (the far edges are outside), as `reads::Rect`.
+pub type Rect = (i64, i64, i64, i64);
+
+/// The most nodes a position's DAG may have.
+pub const MAX_NODES: usize = 64;
+/// The most nodes the walk builds before it keeps only what the position uses.
+const BUILD_LIMIT: usize = 512;
+
+/// The outcome names (the replay summary counts each).
+pub mod name {
+    pub const PROVED: &str = "cover_proved";
+    pub const VS_LOAD: &str = "cover_vs_load";
+    pub const VS_INSTANCE: &str = "cover_vs_instance";
+    pub const VS_EXEC: &str = "cover_vs_exec";
+    pub const VS_BRANCH: &str = "cover_vs_branch";
+    pub const VS_EXPORT: &str = "cover_vs_export";
+    pub const VS_NO_POS: &str = "cover_vs_no_pos";
+    pub const VS_MODIFIER: &str = "cover_vs_modifier";
+    pub const VS_NODES: &str = "cover_vs_nodes";
+    pub const VS_INPUT: &str = "cover_vs_input";
+    pub const VS_OPERAND: &str = "cover_vs_operand";
+    pub const VS_VALUE: &str = "cover_vs_value";
+    pub const PS_EXEC: &str = "cover_ps_exec";
+    pub const PS_BRANCH: &str = "cover_ps_branch";
+    pub const PS_KILL: &str = "cover_ps_kill_enable";
+    pub const DRAW_KIND: &str = "cover_draw_kind";
+    pub const DEFERRED: &str = "cover_stage_deferred";
+    pub const DEPTH_CLEAR: &str = "cover_depth_clear";
+    pub const STATE: &str = "cover_state";
+    pub const W: &str = "cover_w";
+    pub const CLIP_Z: &str = "cover_clip_z";
+    pub const CULL: &str = "cover_cull";
+    pub const PRIMS: &str = "cover_prims";
+    pub const SHAPE: &str = "cover_shape";
+    pub const QUAD_INEXACT: &str = "cover_quad_inexact";
+    pub const INEXACT: &str = "cover_inexact";
+}
+
+// ---------------------------------------------------------------------------------------------
+// Counters (the census of these rows)
+// ---------------------------------------------------------------------------------------------
+
+static COUNTS: Mutex<BTreeMap<&'static str, u64>> = Mutex::new(BTreeMap::new());
+
+/// Counts one draw's outcome (replay only: a live draw never asks for a proof).
+pub fn note(outcome: &'static str) {
+    if let Ok(mut m) = COUNTS.lock() {
+        *m.entry(outcome).or_insert(0) += 1;
+    }
+}
+
+/// The counts since the last call, one `name=count` each, and clears them.
+pub fn take_counts() -> String {
+    let Ok(mut m) = COUNTS.lock() else { return String::new() };
+    let line = m.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" ");
+    m.clear();
+    line
+}
+
+/// What a prepared stage carries of the cover proof (`StageIo::cover`).
+#[derive(Clone, Debug, Default)]
+pub enum StageCover {
+    /// Not made: a stage known only by its analysis, or a test stage (`cover_stage_deferred`).
+    #[default]
+    Deferred,
+    Vertex(Result<Arc<VsPos>, &'static str>),
+    Pixel(Result<(), &'static str>),
+}
+
+// ---------------------------------------------------------------------------------------------
+// The position DAG
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cmp {
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Eq,
+    Ne,
+}
+
+impl Cmp {
+    fn test(self, o: std::cmp::Ordering) -> bool {
+        use std::cmp::Ordering::*;
+        match self {
+            Cmp::Lt => o == Less,
+            Cmp::Le => o != Greater,
+            Cmp::Gt => o == Greater,
+            Cmp::Ge => o != Less,
+            Cmp::Eq => o == Equal,
+            Cmp::Ne => o != Equal,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Op {
+    CvtFU,
+    CvtFI,
+    And,
+    Or,
+    Xor,
+    Shl,
+    Shr,
+    Sar,
+    BfeU,
+    BfeI,
+    Add,
+    Sub,
+    MulU24,
+    MulLo,
+    FAdd,
+    FSub,
+    FMul,
+    Fma,
+    FNeg,
+    FAbs,
+    CmpU(Cmp),
+    CmpI(Cmp),
+    CmpF(Cmp),
+    /// `[mask, if clear, if set]`.
+    Select,
+}
+
+fn is_int(op: Op) -> bool {
+    matches!(op, Op::And | Op::Or | Op::Xor | Op::Shl | Op::Shr | Op::Sar | Op::BfeU | Op::BfeI | Op::Add | Op::Sub | Op::MulU24 | Op::MulLo | Op::CmpU(_) | Op::CmpI(_))
+}
+
+/// An unused operand of a node repeats the first, so every operand index names a node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Node {
+    Const(u32),
+    Vid,
+    /// User data word `n`.
+    User(u8),
+    Op(Op, [u16; 3]),
+}
+
+/// The four components of a vertex program's `exp pos0` as a DAG of at most [`MAX_NODES`] nodes, each after its operands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VsPos {
+    nodes: Vec<Node>,
+    pos: [u16; 4],
+}
+
+/// A value of the DAG: its bits and, when it is a float the evaluation rounded, a bound of how far the card's result may be from it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Val {
+    pub bits: u32,
+    pub err: f64,
+}
+
+fn int_op(op: Op, a: u32, b: u32, c: u32) -> Option<u32> {
+    Some(match op {
+        Op::And => a & b,
+        Op::Or => a | b,
+        Op::Xor => a ^ b,
+        Op::Shl => a << (b & 31),
+        Op::Shr => a >> (b & 31),
+        Op::Sar => ((a as i32) >> (b & 31)) as u32,
+        // RDNA 2 ISA, V_BFE_U32: (S0 >> S1[4:0]) & ((1 << S2[4:0]) - 1); V_BFE_I32 sign extends the field.
+        Op::BfeU => {
+            let w = c & 31;
+            (a >> (b & 31)) & (((1u64 << w) - 1) as u32)
+        }
+        Op::BfeI => {
+            let w = c & 31;
+            if w == 0 {
+                0
+            } else {
+                let v = (a >> (b & 31)) & (((1u64 << w) - 1) as u32);
+                let s = 32 - w;
+                (((v << s) as i32) >> s) as u32
+            }
+        }
+        Op::Add => a.wrapping_add(b),
+        Op::Sub => a.wrapping_sub(b),
+        Op::MulU24 => ((u64::from(a & 0xFF_FFFF)) * u64::from(b & 0xFF_FFFF)) as u32,
+        Op::MulLo => a.wrapping_mul(b),
+        Op::CmpU(k) => u32::from(k.test(a.cmp(&b))),
+        Op::CmpI(k) => u32::from(k.test((a as i32).cmp(&(b as i32)))),
+        _ => return None,
+    })
+}
+
+/// A float input: finite and not subnormal (a subnormal may be flushed by the card).
+fn fl(v: Val) -> Result<f32, &'static str> {
+    let f = f32::from_bits(v.bits);
+    if !f.is_finite() || (f != 0.0 && f.abs() < f32::MIN_POSITIVE) {
+        return Err(name::VS_VALUE);
+    }
+    Ok(f)
+}
+
+/// The rounding error allowed for a float result of magnitude `x` (generous: the card may fuse or reorder).
+fn rnd(x: f64) -> f64 {
+    x.abs() * 2f64.powi(-20)
+}
+
+/// `p + q` in f64 and whether it is exact (the error-free transformation TwoSum).
+fn sum_exact(p: f64, q: f64) -> (f64, bool) {
+    let s = p + q;
+    let bb = s - p;
+    let e = (p - (s - bb)) + (q - bb);
+    (s, e == 0.0)
+}
+
+fn eval_op(op: Op, a: Val, b: Val, c: Val) -> Result<Val, &'static str> {
+    let ok = |bits: u32, err: f64| Val { bits, err };
+    if is_int(op) {
+        if a.err != 0.0 || b.err != 0.0 || c.err != 0.0 {
+            return Err(name::VS_VALUE);
+        }
+        return int_op(op, a.bits, b.bits, c.bits).map(|v| ok(v, 0.0)).ok_or(name::VS_VALUE);
+    }
+    match op {
+        Op::Select => {
+            if a.err != 0.0 {
+                return Err(name::VS_VALUE);
+            }
+            Ok(if a.bits & 1 != 0 { c } else { b })
+        }
+        Op::CvtFU | Op::CvtFI => {
+            if a.err != 0.0 {
+                return Err(name::VS_VALUE);
+            }
+            let (r, x) = if op == Op::CvtFU { (a.bits as f32, f64::from(a.bits)) } else { (a.bits as i32 as f32, f64::from(a.bits as i32)) };
+            let r = fin(r)?;
+            Ok(ok(r.to_bits(), if f64::from(r) == x { 0.0 } else { rnd(f64::from(r)) }))
+        }
+        Op::FNeg => Ok(ok(a.bits ^ 0x8000_0000, a.err)),
+        Op::FAbs => Ok(ok(a.bits & 0x7FFF_FFFF, a.err)),
+        Op::FAdd | Op::FSub => {
+            let (x, mut y) = (fl(a)?, fl(b)?);
+            if op == Op::FSub {
+                y = -y;
+            }
+            let r = fin(x + y)?;
+            let (s, ex) = sum_exact(f64::from(x), f64::from(y));
+            let exact = ex && s == f64::from(r) && a.err == 0.0 && b.err == 0.0;
+            let err = if exact { 0.0 } else { a.err + b.err + rnd(f64::from(r)) + rnd(f64::from(x.abs() + y.abs())) };
+            Ok(ok(r.to_bits(), err))
+        }
+        Op::FMul => {
+            let (x, y) = (fl(a)?, fl(b)?);
+            let r = fin(x * y)?;
+            let p = f64::from(x) * f64::from(y);
+            let exact = p == f64::from(r) && a.err == 0.0 && b.err == 0.0;
+            let err = if exact { 0.0 } else { f64::from(x.abs()) * b.err + f64::from(y.abs()) * a.err + a.err * b.err + 2.0 * rnd(f64::from(r)) };
+            Ok(ok(r.to_bits(), err))
+        }
+        Op::Fma => {
+            let (x, y, z) = (fl(a)?, fl(b)?, fl(c)?);
+            let r = fin(x.mul_add(y, z))?;
+            let p = f64::from(x) * f64::from(y);
+            let (s, ex) = sum_exact(p, f64::from(z));
+            let exact = ex && s == f64::from(r) && a.err == 0.0 && b.err == 0.0 && c.err == 0.0;
+            let err = if exact {
+                0.0
+            } else {
+                f64::from(x.abs()) * b.err + f64::from(y.abs()) * a.err + a.err * b.err + c.err + 2.0 * rnd(p.abs() + f64::from(z.abs())) + rnd(f64::from(r))
+            };
+            Ok(ok(r.to_bits(), err))
+        }
+        Op::CmpF(k) => {
+            if a.err != 0.0 || b.err != 0.0 {
+                return Err(name::VS_VALUE);
+            }
+            let (x, y) = (fl(a)?, fl(b)?);
+            let o = x.partial_cmp(&y).ok_or(name::VS_VALUE)?;
+            Ok(ok(u32::from(k.test(o)), 0.0))
+        }
+        _ => Err(name::VS_VALUE),
+    }
+}
+
+/// A float result: finite and not subnormal (zero is fine).
+fn fin(r: f32) -> Result<f32, &'static str> {
+    if !r.is_finite() || (r != 0.0 && r.abs() < f32::MIN_POSITIVE) {
+        Err(name::VS_VALUE)
+    } else {
+        Ok(r)
+    }
+}
+
+impl VsPos {
+    /// The four components of vertex `vid`'s position for the draw's user data. Pure; at most [`MAX_NODES`] operations.
+    pub fn eval(&self, vid: u32, user: &[u32; 32]) -> Result<[Val; 4], &'static str> {
+        let mut vals = [Val { bits: 0, err: 0.0 }; MAX_NODES];
+        for (k, n) in self.nodes.iter().enumerate() {
+            vals[k] = match *n {
+                Node::Const(c) => Val { bits: c, err: 0.0 },
+                Node::Vid => Val { bits: vid, err: 0.0 },
+                Node::User(n) => Val { bits: user[usize::from(n) & 31], err: 0.0 },
+                Node::Op(op, [a, b, c]) => eval_op(op, vals[usize::from(a)], vals[usize::from(b)], vals[usize::from(c)])?,
+            };
+        }
+        Ok(self.pos.map(|p| vals[usize::from(p)]))
+    }
+
+    /// Keeps the nodes the position reaches, in order; refuses a DAG over [`MAX_NODES`].
+    fn compact(nodes: &[Node], pos: [u16; 4]) -> Result<VsPos, &'static str> {
+        let mut keep = vec![false; nodes.len()];
+        let mut stack: Vec<u16> = pos.to_vec();
+        while let Some(n) = stack.pop() {
+            if std::mem::replace(&mut keep[usize::from(n)], true) {
+                continue;
+            }
+            if let Node::Op(_, args) = nodes[usize::from(n)] {
+                stack.extend_from_slice(&args);
+            }
+        }
+        let mut new_at = vec![0u16; nodes.len()];
+        let mut out: Vec<Node> = Vec::new();
+        for (k, n) in nodes.iter().enumerate() {
+            if !keep[k] {
+                continue;
+            }
+            new_at[k] = out.len() as u16;
+            out.push(match *n {
+                Node::Op(op, [a, b, c]) => Node::Op(op, [new_at[usize::from(a)], new_at[usize::from(b)], new_at[usize::from(c)]]),
+                other => other,
+            });
+        }
+        if out.len() > MAX_NODES {
+            return Err(name::VS_NODES);
+        }
+        Ok(VsPos { nodes: out, pos: pos.map(|p| new_at[usize::from(p)]) })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The vertex program walk
+// ---------------------------------------------------------------------------------------------
+
+/// What a register holds in the walk.
+#[derive(Clone, Copy, Debug)]
+enum V {
+    /// A value: the node.
+    K(u16),
+    /// A lane mask of a compare (this lane's bit is the node's 0 or 1): only a select reads it.
+    M(u16),
+    /// Not known, with the refusal it makes of a position that depends on it.
+    U(&'static str),
+}
+
+fn num(v: V) -> Result<u16, &'static str> {
+    match v {
+        V::K(n) => Ok(n),
+        V::M(_) => Err(name::VS_OPERAND),
+        V::U(r) => Err(r),
+    }
+}
+
+struct Builder {
+    nodes: Vec<Node>,
+    /// SGPRs 0..105, VCC (106, 107), M0 (124) and EXEC (126, 127).
+    sgpr: [V; 128],
+    vgpr: [V; 256],
+}
+
+fn intern(name: &str) -> &'static str {
+    super::savedstore::intern(name)
+}
+
+/// The refusal an op the walk has no rule for gives a position that depends on it.
+fn op_refusal(name: &str) -> &'static str {
+    intern(&format!("cover_vs_op:{}", if name.is_empty() { "?" } else { name }))
+}
+
+/// A VOP3 with no modifier at all (integer ops).
+fn plain(i: &Inst) -> bool {
+    i.ext == Ext::None && (i.enc != Enc::Vop3 || (i.vop3_abs() == 0 && i.vop3_neg() == 0 && !i.vop3_clamp() && i.vop3_omod() == 0 && i.vop3_opsel() == 0))
+}
+
+/// A VOP3 whose only modifiers are the operand negate and absolute value (float ops).
+fn float_mods(i: &Inst) -> bool {
+    i.ext == Ext::None && (i.enc != Enc::Vop3 || (!i.vop3_clamp() && i.vop3_omod() == 0 && i.vop3_opsel() == 0))
+}
+
+fn cmp_of(name: &str) -> Option<Op> {
+    let rest = name.strip_prefix("v_cmp_")?;
+    let (k, t) = rest.split_once('_')?;
+    let k = match k {
+        "lt" => Cmp::Lt,
+        "le" => Cmp::Le,
+        "gt" => Cmp::Gt,
+        "ge" => Cmp::Ge,
+        "eq" => Cmp::Eq,
+        // (The opcode tables name the integer not-equal `lg`, and the float ordered not-equal `lg`: less or greater.)
+        "ne" | "lg" => Cmp::Ne,
+        _ => return None,
+    };
+    Some(match t {
+        "u32" => Op::CmpU(k),
+        "i32" => Op::CmpI(k),
+        "f32" => Op::CmpF(k),
+        _ => return None,
+    })
+}
+
+impl Builder {
+    fn new(user_sgprs: u16, user_base: u16) -> Builder {
+        let mut b = Builder { nodes: vec![Node::Vid], sgpr: [V::U(name::VS_INPUT); 128], vgpr: [V::U(name::VS_INPUT); 256] };
+        // The NGG stage starts with the vertex id in VGPR 5 and the instance id in VGPR 8 (`mem::stage_inputs`).
+        b.vgpr[5] = V::K(0);
+        b.vgpr[8] = V::U(name::VS_INSTANCE);
+        let wave_info = b.k(rdna::translate::NGG_WAVE_INFO);
+        b.sgpr[3] = wave_info;
+        b.sgpr[126] = V::U(name::VS_EXEC);
+        b.sgpr[127] = V::U(name::VS_EXEC);
+        for n in 0..user_sgprs.min(32) {
+            let at = usize::from(user_base) + usize::from(n);
+            if at < 106 {
+                b.nodes.push(Node::User(n as u8));
+                b.sgpr[at] = V::K((b.nodes.len() - 1) as u16);
+            }
+        }
+        b
+    }
+
+    fn konst(&mut self, c: u32) -> Result<u16, &'static str> {
+        if let Some(p) = self.nodes.iter().position(|n| *n == Node::Const(c)) {
+            return Ok(p as u16);
+        }
+        if self.nodes.len() >= BUILD_LIMIT {
+            return Err(name::VS_NODES);
+        }
+        self.nodes.push(Node::Const(c));
+        Ok((self.nodes.len() - 1) as u16)
+    }
+
+    fn k(&mut self, c: u32) -> V {
+        match self.konst(c) {
+            Ok(n) => V::K(n),
+            Err(r) => V::U(r),
+        }
+    }
+
+    /// The node of `op` over operands (folded when every operand is a constant and the op is an integer one; a select of a
+    /// constant mask is its operand).
+    fn mk(&mut self, op: Op, a: u16, b: u16, c: u16) -> Result<u16, &'static str> {
+        if op == Op::Select {
+            if let Node::Const(m) = self.nodes[usize::from(a)] {
+                return Ok(if m & 1 != 0 { c } else { b });
+            }
+        }
+        if is_int(op) {
+            if let (Node::Const(x), Node::Const(y), Node::Const(z)) = (self.nodes[usize::from(a)], self.nodes[usize::from(b)], self.nodes[usize::from(c)]) {
+                if let Some(v) = int_op(op, x, y, z) {
+                    return self.konst(v);
+                }
+            }
+        }
+        if self.nodes.len() >= BUILD_LIMIT {
+            return Err(name::VS_NODES);
+        }
+        self.nodes.push(Node::Op(op, [a, b, c]));
+        Ok((self.nodes.len() - 1) as u16)
+    }
+
+    fn bin(&mut self, op: Op, a: V, b: V) -> Result<V, &'static str> {
+        let (a, b) = (num(a)?, num(b)?);
+        Ok(V::K(self.mk(op, a, b, a)?))
+    }
+
+    fn tri(&mut self, op: Op, a: V, b: V, c: V) -> Result<V, &'static str> {
+        let (a, b, c) = (num(a)?, num(b)?, num(c)?);
+        Ok(V::K(self.mk(op, a, b, c)?))
+    }
+
+    fn un(&mut self, op: Op, a: V) -> Result<V, &'static str> {
+        let a = num(a)?;
+        Ok(V::K(self.mk(op, a, a, a)?))
+    }
+
+    /// A source operand of an instruction.
+    fn rd(&mut self, i: &Inst, code: u16) -> V {
+        match code {
+            0..=107 | 124 | 126 | 127 => self.sgpr[usize::from(code)],
+            128..=192 => self.k(u32::from(code) - 128),
+            193..=208 => self.k((-(i32::from(code) - 192)) as u32),
+            // The inline float constants 0.5, -0.5, 1.0, -1.0, 2.0, -2.0, 4.0, -4.0 and 1/(2 pi) (RDNA 2 ISA, source operand table).
+            240..=247 => self.k([0x3F00_0000, 0xBF00_0000, 0x3F80_0000, 0xBF80_0000, 0x4000_0000, 0xC000_0000, 0x4080_0000, 0xC080_0000][usize::from(code) - 240]),
+            248 => self.k(0x3E22_F983),
+            255 => match i.lit {
+                Some(l) => self.k(l),
+                None => V::U(name::VS_OPERAND),
+            },
+            256..=511 => self.vgpr[usize::from(code) - 256],
+            _ => V::U(name::VS_INPUT),
+        }
+    }
+
+    /// A float source operand: an inline integer constant is a denormal there, which is not followed. A VOP3's absolute value and
+    /// negate apply, in that order.
+    fn fsrc(&mut self, i: &Inst, k: u32, code: u16) -> Result<V, &'static str> {
+        if (129..=208).contains(&code) {
+            return Err(name::VS_OPERAND);
+        }
+        let mut n = num(self.rd(i, code))?;
+        if i.enc == Enc::Vop3 {
+            if (i.vop3_abs() >> k) & 1 != 0 {
+                n = self.mk(Op::FAbs, n, n, n)?;
+            }
+            if (i.vop3_neg() >> k) & 1 != 0 {
+                n = self.mk(Op::FNeg, n, n, n)?;
+            }
+        }
+        Ok(V::K(n))
+    }
+
+    /// A 64-bit scalar source: a register pair, an inline constant (sign extended) or a literal (zero extended).
+    fn rd64(&mut self, i: &Inst, code: u16) -> (V, V) {
+        match code {
+            0..=105 | 106 | 126 if code % 2 == 0 => (self.sgpr[usize::from(code)], self.sgpr[usize::from(code) + 1]),
+            128..=192 => (self.k(u32::from(code) - 128), self.k(0)),
+            193..=208 => (self.k((-(i32::from(code) - 192)) as u32), self.k(u32::MAX)),
+            255 => match i.lit {
+                Some(l) => (self.k(l), self.k(0)),
+                None => (V::U(name::VS_OPERAND), V::U(name::VS_OPERAND)),
+            },
+            _ => (V::U(name::VS_OPERAND), V::U(name::VS_OPERAND)),
+        }
+    }
+
+    fn set_s(&mut self, d: u16, v: V) {
+        if d < 128 && d != 125 {
+            self.sgpr[usize::from(d)] = v;
+        }
+    }
+
+    fn const_of(&self, v: V) -> Option<u32> {
+        match v {
+            V::K(n) => match self.nodes[usize::from(n)] {
+                Node::Const(c) => Some(c),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// EXEC as a 64-bit constant, when the walk holds both halves as constants.
+    fn exec_value(&self) -> Option<u64> {
+        Some(u64::from(self.const_of(self.sgpr[126])?) | u64::from(self.const_of(self.sgpr[127])?) << 32)
+    }
+
+    /// The walk's EXEC is every lane: a vector write reaches the lane of every vertex.
+    fn all_lanes(&self) -> bool {
+        self.exec_value() == Some(u64::MAX)
+    }
+
+    fn two(&mut self, d: u16, lo: V, hi: V) {
+        self.set_s(d, lo);
+        self.set_s(d + 1, hi);
+    }
+
+    /// The scalar ops the walk follows. True when `i` is one of them (its destination is set).
+    fn scalar(&mut self, i: &Inst, name: &str) -> bool {
+        let d = i.sdst();
+        let (s0, s1) = (i.ssrc0(), i.ssrc1());
+        match (i.enc, name) {
+            (Enc::Sop1, "s_mov_b32") => {
+                let a = self.rd(i, s0);
+                self.set_s(d, a);
+            }
+            (Enc::Sop1, "s_mov_b64") => {
+                let (lo, hi) = self.rd64(i, s0);
+                self.two(d, lo, hi);
+            }
+            (Enc::Sop1, "s_not_b32") => {
+                let a = self.rd(i, s0);
+                let m = self.k(u32::MAX);
+                let r = self.bin(Op::Xor, a, m).unwrap_or_else(V::U);
+                self.set_s(d, r);
+            }
+            (Enc::Sopk, "s_movk_i32") => {
+                let v = self.k(i32::from(i.simm16() as i16) as u32);
+                self.set_s(d, v);
+            }
+            (Enc::Sop2, "s_and_b32" | "s_or_b32" | "s_xor_b32" | "s_lshl_b32" | "s_lshr_b32" | "s_ashr_i32" | "s_add_u32" | "s_add_i32" | "s_sub_u32" | "s_sub_i32" | "s_mul_i32") => {
+                let op = match name {
+                    "s_and_b32" => Op::And,
+                    "s_or_b32" => Op::Or,
+                    "s_xor_b32" => Op::Xor,
+                    "s_lshl_b32" => Op::Shl,
+                    "s_lshr_b32" => Op::Shr,
+                    "s_ashr_i32" => Op::Sar,
+                    "s_add_u32" | "s_add_i32" => Op::Add,
+                    "s_sub_u32" | "s_sub_i32" => Op::Sub,
+                    _ => Op::MulLo,
+                };
+                let (a, b) = (self.rd(i, s0), self.rd(i, s1));
+                let r = self.bin(op, a, b).unwrap_or_else(V::U);
+                self.set_s(d, r);
+            }
+            // RDNA 2 ISA, S_BFE_U32: S1[4:0] is the offset and S1[22:16] the width (a width of 32 or more is the rest of the word).
+            (Enc::Sop2, "s_bfe_u32") => {
+                let (a, f) = (self.rd(i, s0), self.rd(i, s1));
+                let r = match self.const_of(f) {
+                    Some(f) => {
+                        let (off, w) = (f & 31, (f >> 16) & 0x7F);
+                        let (ko, kw) = (self.k(off), self.k(w));
+                        if w >= 32 { self.bin(Op::Shr, a, ko) } else { self.tri(Op::BfeU, a, ko, kw) }
+                    }
+                    None => Err(op_refusal(name)),
+                };
+                self.set_s(d, r.unwrap_or_else(V::U));
+            }
+            (Enc::Sop2, "s_and_b64" | "s_or_b64" | "s_xor_b64") => {
+                let op = match name {
+                    "s_and_b64" => Op::And,
+                    "s_or_b64" => Op::Or,
+                    _ => Op::Xor,
+                };
+                let (alo, ahi) = self.rd64(i, s0);
+                let (blo, bhi) = self.rd64(i, s1);
+                let lo = self.bin(op, alo, blo).unwrap_or_else(V::U);
+                let hi = self.bin(op, ahi, bhi).unwrap_or_else(V::U);
+                self.two(d, lo, hi);
+            }
+            // The 64-bit shifts of constants (the NGG prologue: `s_lshr_b64 exec, -1, <64 - threads>`).
+            (Enc::Sop2, "s_lshr_b64" | "s_lshl_b64") => {
+                let (lo, hi) = self.rd64(i, s0);
+                let amount = self.rd(i, s1);
+                let (lo, hi, amount) = (self.const_of(lo), self.const_of(hi), self.const_of(amount));
+                match (lo, hi, amount) {
+                    (Some(lo), Some(hi), Some(amount)) => {
+                        let x = u64::from(lo) | u64::from(hi) << 32;
+                        let r = if name == "s_lshr_b64" { x >> (amount & 63) } else { x << (amount & 63) };
+                        let (rl, rh) = (self.k(r as u32), self.k((r >> 32) as u32));
+                        self.two(d, rl, rh);
+                    }
+                    _ => {
+                        let u = V::U(op_refusal(name));
+                        self.two(d, u, u);
+                    }
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// The vector ops that make a VGPR value: None when the walk has no rule for `i`, Some(Err) when it has one and an input is
+    /// unknown.
+    fn vector(&mut self, i: &Inst, name: &str) -> Option<Result<V, &'static str>> {
+        use Op::*;
+        if !matches!(i.enc, Enc::Vop1 | Enc::Vop2 | Enc::Vop3) {
+            return None;
+        }
+        let (s0, s1, s2) = (i.src(0), i.src(1), i.src(2));
+        let int2 = |op: Op| Some((op, false));
+        let bin_rule: Option<(Op, bool)> = match name {
+            "v_and_b32" => int2(And),
+            "v_or_b32" => int2(Or),
+            "v_xor_b32" => int2(Xor),
+            "v_add_u32" | "v_add_nc_u32" => int2(Add),
+            "v_mul_u32_u24" => int2(MulU24),
+            "v_mul_lo_u32" => int2(MulLo),
+            "v_sub_u32" | "v_sub_nc_u32" => int2(Sub),
+            // The reversed forms: the second operand is the left one.
+            "v_subrev_u32" | "v_subrev_nc_u32" => Some((Sub, true)),
+            "v_lshlrev_b32" => Some((Shl, true)),
+            "v_lshrrev_b32" => Some((Shr, true)),
+            "v_ashrrev_i32" => Some((Sar, true)),
+            _ => None,
+        };
+        if let Some((op, rev)) = bin_rule {
+            if !plain(i) {
+                return Some(Err(name::VS_MODIFIER));
+            }
+            let (a, b) = (self.rd(i, s0), self.rd(i, s1));
+            return Some(if rev { self.bin(op, b, a) } else { self.bin(op, a, b) });
+        }
+        let chain: Option<(Op, Op)> = match name {
+            "v_add3_u32" => Some((Add, Add)),
+            "v_lshl_add_u32" => Some((Shl, Add)),
+            "v_add_lshl_u32" => Some((Add, Shl)),
+            "v_mad_u32_u24" => Some((MulU24, Add)),
+            "v_lshl_or_b32" => Some((Shl, Or)),
+            "v_and_or_b32" => Some((And, Or)),
+            _ => None,
+        };
+        if let Some((first, second)) = chain {
+            if !plain(i) {
+                return Some(Err(name::VS_MODIFIER));
+            }
+            let (a, b, c) = (self.rd(i, s0), self.rd(i, s1), self.rd(i, s2));
+            let r = self.bin(first, a, b).and_then(|r| self.bin(second, r, c));
+            return Some(r);
+        }
+        match name {
+            "v_mov_b32" => {
+                if !plain(i) {
+                    return Some(Err(name::VS_MODIFIER));
+                }
+                let a = self.rd(i, s0);
+                Some(num(a).map(V::K))
+            }
+            "v_bfe_u32" | "v_bfe_i32" if i.enc == Enc::Vop3 => {
+                if !plain(i) {
+                    return Some(Err(name::VS_MODIFIER));
+                }
+                let (a, b, c) = (self.rd(i, s0), self.rd(i, s1), self.rd(i, s2));
+                Some(self.tri(if name == "v_bfe_u32" { BfeU } else { BfeI }, a, b, c))
+            }
+            "v_cvt_f32_u32" | "v_cvt_f32_i32" => {
+                if !plain(i) {
+                    return Some(Err(name::VS_MODIFIER));
+                }
+                let a = self.rd(i, s0);
+                Some(self.un(if name == "v_cvt_f32_u32" { CvtFU } else { CvtFI }, a))
+            }
+            "v_add_f32" | "v_sub_f32" | "v_subrev_f32" | "v_mul_f32" => {
+                if !float_mods(i) {
+                    return Some(Err(name::VS_MODIFIER));
+                }
+                let r = (|| {
+                    let (a, b) = (self.fsrc(i, 0, s0)?, self.fsrc(i, 1, s1)?);
+                    match name {
+                        "v_add_f32" => self.bin(FAdd, a, b),
+                        "v_sub_f32" => self.bin(FSub, a, b),
+                        "v_subrev_f32" => self.bin(FSub, b, a),
+                        _ => self.bin(FMul, a, b),
+                    }
+                })();
+                Some(r)
+            }
+            "v_fma_f32" if i.enc == Enc::Vop3 => {
+                if !float_mods(i) {
+                    return Some(Err(name::VS_MODIFIER));
+                }
+                let r = (|| {
+                    let (a, b, c) = (self.fsrc(i, 0, s0)?, self.fsrc(i, 1, s1)?, self.fsrc(i, 2, s2)?);
+                    self.tri(Fma, a, b, c)
+                })();
+                Some(r)
+            }
+            // D = S0 * S1 + D (RDNA 2 ISA, V_FMAC_F32).
+            "v_fmac_f32" => {
+                if !float_mods(i) {
+                    return Some(Err(name::VS_MODIFIER));
+                }
+                let r = (|| {
+                    let (a, b) = (self.fsrc(i, 0, s0)?, self.fsrc(i, 1, s1)?);
+                    let d = self.vgpr[usize::from(i.vdst()) & 255];
+                    self.tri(Fma, a, b, d)
+                })();
+                Some(r)
+            }
+            // D = mask bit ? S1 : S0; the mask is VCC (VOP2) or the SGPR pair of src2 (VOP3).
+            "v_cndmask_b32" => {
+                if !plain(i) {
+                    return Some(Err(name::VS_MODIFIER));
+                }
+                let (a, b) = (self.rd(i, s0), self.rd(i, s1));
+                let m = if i.enc == Enc::Vop3 { self.rd(i, s2) } else { self.sgpr[106] };
+                let r = (|| {
+                    let (a, b) = (num(a)?, num(b)?);
+                    match m {
+                        V::M(n) => Ok(V::K(self.mk(Select, n, a, b)?)),
+                        V::K(n) => match self.nodes[usize::from(n)] {
+                            Node::Const(c) => Ok(V::K(if c & 1 != 0 { b } else { a })),
+                            _ => Err(name::VS_OPERAND),
+                        },
+                        V::U(r) => Err(r),
+                    }
+                })();
+                Some(r)
+            }
+            _ => None,
+        }
+    }
+
+    /// `v_cmp_*` of the supported types: the mask node, written to VCC (VOPC) or the SGPR pair of a VOP3. None: not one the walk
+    /// follows.
+    fn compare(&mut self, i: &Inst, name: &str) -> Option<()> {
+        let op = cmp_of(name)?;
+        if !matches!(i.enc, Enc::Vopc | Enc::Vop3) {
+            return None;
+        }
+        let dest = if i.enc == Enc::Vop3 { i.vdst() } else { rdna::OP_VCC_LO };
+        let float = matches!(op, Op::CmpF(_));
+        let r: Result<V, &'static str> = (|| {
+            if i.ext != Ext::None || (i.enc == Enc::Vop3 && (i.vop3_clamp() || i.vop3_omod() != 0 || i.vop3_opsel() != 0)) {
+                return Err(name::VS_MODIFIER);
+            }
+            if !self.all_lanes() {
+                return Err(name::VS_EXEC);
+            }
+            let (a, b) = if float {
+                (self.fsrc(i, 0, i.src(0))?, self.fsrc(i, 1, i.src(1))?)
+            } else {
+                if i.enc == Enc::Vop3 && (i.vop3_abs() != 0 || i.vop3_neg() != 0) {
+                    return Err(name::VS_MODIFIER);
+                }
+                (self.rd(i, i.src(0)), self.rd(i, i.src(1)))
+            };
+            let (a, b) = (num(a)?, num(b)?);
+            Ok(V::M(self.mk(op, a, b, a)?))
+        })();
+        let zero = self.k(0);
+        match r {
+            Ok(m) => self.two(dest, m, zero),
+            Err(e) => self.two(dest, V::U(e), V::U(e)),
+        }
+        Some(())
+    }
+
+    /// An instruction the walk has no rule for: what it may write is unknown, each with the refusal it gives a position that
+    /// depends on it.
+    fn forget(&mut self, i: &Inst, name: &str) {
+        let reason = op_refusal(name);
+        match i.enc {
+            Enc::Sopp | Enc::Sopc | Enc::Exp => {}
+            Enc::Sop1 | Enc::Sop2 | Enc::Sopk => {
+                let d = i.sdst();
+                self.set_s(d, V::U(reason));
+                self.set_s(d.wrapping_add(1), V::U(reason));
+                if name.contains("exec") {
+                    self.sgpr[126] = V::U(name::VS_EXEC);
+                    self.sgpr[127] = V::U(name::VS_EXEC);
+                }
+            }
+            Enc::Smem => {
+                let (d, n) = (i.sdst(), smem_width(name) as u16);
+                for k in 0..n {
+                    self.set_s(d.wrapping_add(k), V::U(name::VS_LOAD));
+                }
+            }
+            Enc::Vop1 | Enc::Vop2 | Enc::Vop3 | Enc::Vopc | Enc::Vop3p => {
+                if name == "v_nop" {
+                    return;
+                }
+                if name.contains("cmpx") {
+                    self.sgpr[126] = V::U(name::VS_EXEC);
+                    self.sgpr[127] = V::U(name::VS_EXEC);
+                }
+                // A scalar destination of a vector op: the carry (VCC), a compare's mask, a lane read.
+                self.set_s(rdna::OP_VCC_LO, V::U(reason));
+                self.set_s(rdna::OP_VCC_HI, V::U(reason));
+                if i.enc == Enc::Vop3 {
+                    let d = if name.starts_with("v_cmp") { i.vdst() } else { i.vop3_sdst() };
+                    if name.starts_with("v_cmp") || i.is_vop3b() {
+                        self.set_s(d, V::U(reason));
+                        self.set_s(d.wrapping_add(1), V::U(reason));
+                    }
+                }
+                if let Some(d) = i.sdwa_sdst() {
+                    self.set_s(d, V::U(reason));
+                    self.set_s(d.wrapping_add(1), V::U(reason));
+                }
+                if name.contains("readlane") || name.contains("readfirstlane") {
+                    self.set_s(i.vdst(), V::U(reason));
+                }
+                let n = vgprs_written(i, name);
+                for r in usize::from(i.vdst())..(usize::from(i.vdst()) + n).min(256) {
+                    self.vgpr[r] = V::U(reason);
+                }
+            }
+            _ => {
+                // Memory instructions: what they load is a load.
+                let n = vgprs_written(i, name);
+                for r in usize::from(i.vdst())..(usize::from(i.vdst()) + n).min(256) {
+                    self.vgpr[r] = V::U(name::VS_LOAD);
+                }
+            }
+        }
+    }
+
+    /// A branch the walk can show is not taken (a conditional on EXEC with EXEC known) falls through; any other leaves the
+    /// straight line the walk follows.
+    fn branch(&self, name: &str) -> Result<(), &'static str> {
+        match (name, self.exec_value()) {
+            ("s_cbranch_execz", Some(e)) if e != 0 => Ok(()),
+            ("s_cbranch_execnz", Some(0)) => Ok(()),
+            _ => Err(name::VS_BRANCH),
+        }
+    }
+
+    fn export(&mut self, i: &Inst, pos: &mut Option<[u16; 4]>) -> Result<(), &'static str> {
+        // Position 0 only: the others (the layer, the viewport index, the clip and cull distances) are named by the draw's own
+        // registers, which the draw state refuses, and the native stage ignores them.
+        if i.exp_target() != 12 {
+            return Ok(());
+        }
+        if pos.is_some() || i.exp_en() != 0xF || i.exp_compr() {
+            return Err(name::VS_EXPORT);
+        }
+        if !self.all_lanes() {
+            return Err(name::VS_EXEC);
+        }
+        let mut out = [0u16; 4];
+        for (k, o) in out.iter_mut().enumerate() {
+            *o = num(self.vgpr[usize::from(i.exp_src(k)) & 255])?;
+        }
+        *pos = Some(out);
+        Ok(())
+    }
+}
+
+/// The position of a vertex program as a DAG of the vertex id, constants and the user data words, or the name of why the walk
+/// cannot show it. `user_sgprs` user data words start at SGPR `user_base`.
+pub fn prove_vertex(insts: &[Inst], user_sgprs: u16, user_base: u16) -> Result<VsPos, &'static str> {
+    let mut b = Builder::new(user_sgprs, user_base);
+    let mut pos: Option<[u16; 4]> = None;
+    for i in insts {
+        if i.is_endpgm() {
+            break;
+        }
+        let name = i.base_name().unwrap_or("");
+        if matches!(name, "s_setpc_b64" | "s_swappc_b64" | "s_call_b64" | "s_rfe_b64") {
+            return Err(name::VS_BRANCH);
+        }
+        if i.branch_target().is_some() {
+            b.branch(name)?;
+            continue;
+        }
+        if i.enc == Enc::Exp {
+            b.export(i, &mut pos)?;
+            continue;
+        }
+        if matches!(i.enc, Enc::Sopp | Enc::Sopc) || b.scalar(i, name) {
+            continue;
+        }
+        // A vector write reaches the lane of every vertex only under an EXEC that is every lane.
+        if matches!(i.enc, Enc::Vop1 | Enc::Vop2 | Enc::Vop3) {
+            if let Some(r) = b.vector(i, name) {
+                let r = if b.all_lanes() { r } else { Err(name::VS_EXEC) };
+                b.vgpr[usize::from(i.vdst()) & 255] = r.unwrap_or_else(V::U);
+                continue;
+            }
+        }
+        if b.compare(i, name).is_some() {
+            continue;
+        }
+        b.forget(i, name);
+    }
+    let pos = pos.ok_or(name::VS_NO_POS)?;
+    VsPos::compact(&b.nodes, pos)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The pixel program
+// ---------------------------------------------------------------------------------------------
+
+/// Whether `i` may write EXEC: a scalar op whose destination pair holds it, a compare that writes it (`cmpx`, or a destination
+/// that is EXEC), a lane read into it, a scalar load over it.
+fn writes_exec(i: &Inst, name: &str) -> bool {
+    let hits = |d: u16, n: u16| d <= 127 && u32::from(d) + u32::from(n) > 126;
+    match i.enc {
+        Enc::Sopp | Enc::Sopc | Enc::Exp => false,
+        Enc::Sop1 | Enc::Sop2 | Enc::Sopk => name.contains("exec") || hits(i.sdst(), 2),
+        Enc::Smem => hits(i.sdst(), 16),
+        Enc::Vopc => name.contains("cmpx") || i.sdwa_sdst().is_some_and(|d| hits(d, 2)),
+        Enc::Vop1 | Enc::Vop2 | Enc::Vop3 | Enc::Vop3p => {
+            name.contains("cmpx")
+                || (i.enc == Enc::Vop3 && (name.starts_with("v_cmp") && hits(i.vdst(), 2) || i.is_vop3b() && hits(i.vop3_sdst(), 2)))
+                || ((name.contains("readlane") || name.contains("readfirstlane")) && hits(i.vdst(), 1))
+        }
+        Enc::Vintrp | Enc::Ds | Enc::Mubuf | Enc::Mtbuf | Enc::Mimg | Enc::Flat | Enc::Global | Enc::Scratch => false,
+    }
+}
+
+/// The scalar registers `i` may write, as (first, count): what a saved copy of EXEC must not be overwritten by.
+fn scalar_dest(i: &Inst, name: &str) -> Option<(u16, u16)> {
+    match i.enc {
+        Enc::Sop1 | Enc::Sop2 | Enc::Sopk => Some((i.sdst(), 2)),
+        Enc::Smem => Some((i.sdst(), 16)),
+        Enc::Vopc => Some((rdna::OP_VCC_LO, 2)),
+        Enc::Vop1 | Enc::Vop2 | Enc::Vop3 | Enc::Vop3p => {
+            if name.contains("readlane") || name.contains("readfirstlane") {
+                Some((i.vdst(), 1))
+            } else if i.enc == Enc::Vop3 && name.starts_with("v_cmp") {
+                Some((i.vdst(), 2))
+            } else if i.enc == Enc::Vop3 && i.is_vop3b() {
+                Some((i.vop3_sdst(), 2))
+            } else {
+                Some((rdna::OP_VCC_LO, 2))
+            }
+        }
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExecIs {
+    /// The lanes the wave started with.
+    Live,
+    /// Their whole quads (`s_wqm_b64`): the live lanes and the helper lanes of their quads.
+    Quads,
+}
+
+/// Whether the pixel program's exports run on every live lane: see the module documentation.
+pub fn prove_pixel(insts: &[Inst]) -> Result<(), &'static str> {
+    let mut exec = ExecIs::Live;
+    // The pairs that hold a copy of EXEC, and what it was then.
+    let mut saved: [Option<ExecIs>; 128] = [None; 128];
+    let mut ended = false;
+    for i in insts {
+        let name = i.base_name().unwrap_or("");
+        if ended {
+            // After the program's end only padding (no instruction a lane could reach).
+            if i.enc != Enc::Sopp || i.branch_target().is_some() {
+                return Err(name::PS_BRANCH);
+            }
+            continue;
+        }
+        if matches!(name, "s_setpc_b64" | "s_swappc_b64" | "s_call_b64" | "s_rfe_b64") {
+            return Err(name::PS_BRANCH);
+        }
+        if let Some(t) = i.branch_target() {
+            // A forward branch taken only when no lane is live skips nothing a live lane exports.
+            if name != "s_cbranch_execz" || t <= i.pc {
+                return Err(name::PS_BRANCH);
+            }
+            continue;
+        }
+        if i.is_endpgm() {
+            ended = true;
+            continue;
+        }
+        if writes_exec(i, name) {
+            let (d, s0, s1) = (i.sdst(), i.ssrc0(), i.ssrc1());
+            let copy = |r: u16| if r < 126 && r % 2 == 0 { saved[usize::from(r)] } else { None };
+            match (i.enc, name) {
+                (Enc::Sop1, "s_wqm_b64") if d == rdna::OP_EXEC_LO && s0 == rdna::OP_EXEC_LO => exec = ExecIs::Quads,
+                (Enc::Sop1, "s_mov_b64") if d == rdna::OP_EXEC_LO && copy(s0).is_some() => exec = copy(s0).unwrap_or(exec),
+                (Enc::Sop2, "s_and_b64") if d == rdna::OP_EXEC_LO && (s0 == rdna::OP_EXEC_LO && copy(s1).is_some() || s1 == rdna::OP_EXEC_LO && copy(s0).is_some()) => {
+                    // EXEC & the copy: the copy's lanes when the copy is the live lanes (EXEC holds at least those).
+                    let c = if s0 == rdna::OP_EXEC_LO { copy(s1) } else { copy(s0) };
+                    if c == Some(ExecIs::Live) {
+                        exec = ExecIs::Live;
+                    }
+                }
+                _ => return Err(name::PS_EXEC),
+            }
+            continue;
+        }
+        // A copy of EXEC into a scalar pair.
+        if i.enc == Enc::Sop1 && name == "s_mov_b64" && s0_is_exec(i) && i.sdst() < 126 && i.sdst() % 2 == 0 {
+            saved[usize::from(i.sdst())] = Some(exec);
+            continue;
+        }
+        // Any other write over a saved copy ends it.
+        if let Some((d, n)) = scalar_dest(i, name) {
+            for r in usize::from(d).saturating_sub(1)..(usize::from(d) + usize::from(n)).min(128) {
+                saved[r] = None;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn s0_is_exec(i: &Inst) -> bool {
+    i.ssrc0() == rdna::OP_EXEC_LO
+}
+
+// ---------------------------------------------------------------------------------------------
+// The draw
+// ---------------------------------------------------------------------------------------------
+
+/// The rasterization state of a draw that decides what its primitives cover (from `EmitState`, the Vulkan state the draw sets).
+#[derive(Clone, Debug)]
+pub struct Raster {
+    pub topology: vk::PrimitiveTopology,
+    pub polygon: vk::PolygonMode,
+    pub cull: vk::CullModeFlags,
+    pub front: vk::FrontFace,
+    pub discard: bool,
+    pub alpha_to_coverage: bool,
+    pub logic: bool,
+    pub samples: vk::SampleCountFlags,
+    pub sample_mask: [u32; 2],
+    /// The clip volume is -w <= z <= w, not 0 <= z <= w.
+    pub negative_one: bool,
+    /// The viewport: x, y, width, height.
+    pub viewport: [f32; 4],
+    /// The scissor, as a pixel rectangle.
+    pub scissor: Rect,
+    /// The render area (the smallest attachment).
+    pub target: (u32, u32),
+}
+
+impl Raster {
+    pub fn of(state: &EmitState, target: (u32, u32)) -> Raster {
+        let vp = state.viewport.0.map(f32::from_bits);
+        let s = state.scissor;
+        let (x0, y0) = (i64::from(s.offset.x.max(0)), i64::from(s.offset.y.max(0)));
+        Raster {
+            topology: state.topology,
+            polygon: state.polygon_mode,
+            cull: state.cull,
+            front: state.front,
+            discard: state.rasterizer_discard,
+            alpha_to_coverage: state.alpha_to_coverage,
+            logic: state.logic_enable,
+            samples: state.samples,
+            sample_mask: state.sample_mask,
+            negative_one: state.clip_negative_one,
+            viewport: [vp[0], vp[1], vp[2], vp[3]],
+            scissor: (x0, y0, x0 + i64::from(s.extent.width), y0 + i64::from(s.extent.height)),
+            target,
+        }
+    }
+}
+
+/// What `must_rect` is asked about: one draw, replayed.
+pub struct Draw<'a> {
+    pub vs: &'a VsPos,
+    /// The vertex stage's user data words (`stagedecode::vertex_user`).
+    pub user: &'a [u32; 32],
+    pub vertices: u32,
+    pub instances: u32,
+    pub raster: &'a Raster,
+    /// DB_SHADER_CONTROL.KILL_ENABLE (bit 6).
+    pub kill_enable: bool,
+}
+
+/// The scissor, the viewport's rectangle and the render area intersected, in whole pixels: the clip volume bounds x and y, so
+/// nothing is drawn outside the viewport.
+fn region(r: &Raster) -> Option<Rect> {
+    let [vx, vy, vw, vh] = r.viewport.map(f64::from);
+    let (x0, x1) = (vx.min(vx + vw), vx.max(vx + vw));
+    let (y0, y1) = (vy.min(vy + vh), vy.max(vy + vh));
+    let out = (
+        r.scissor.0.max(x0.ceil() as i64).max(0),
+        r.scissor.1.max(y0.ceil() as i64).max(0),
+        r.scissor.2.min(x1.floor() as i64).min(i64::from(r.target.0)),
+        r.scissor.3.min(y1.floor() as i64).min(i64::from(r.target.1)),
+    );
+    (out.0 < out.2 && out.1 < out.3).then_some(out)
+}
+
+#[derive(Clone, Copy)]
+struct Fb {
+    x: f64,
+    y: f64,
+    /// A bound of how far the card's framebuffer coordinates may be from these (0 when exact).
+    err: f64,
+    exact: bool,
+}
+
+/// One axis of the viewport transform, Vulkan: `(size / 2) * ndc + (origin + size / 2)`. The value, its error bound and whether
+/// every step was exact in f64 and the result is a multiple of 1/16 below 2^20.
+fn axis(origin: f64, size: f64, ndc: Val) -> (f64, f64, bool) {
+    let half = size / 2.0;
+    let (centre, ce) = sum_exact(origin, half);
+    let n = f64::from(f32::from_bits(ndc.bits));
+    let p = half * n;
+    let pe = half.mul_add(n, -p);
+    let (s, se) = sum_exact(p, centre);
+    let on_grid = (s * 16.0).fract() == 0.0 && s.abs() < 1_048_576.0;
+    let exact = ce && pe == 0.0 && se && ndc.err == 0.0 && on_grid;
+    let err = if exact { 0.0 } else { half.abs() * ndc.err + s.abs() * 2f64.powi(-20) + 0.0625 };
+    (s, err, exact)
+}
+
+fn mix(a: f64, b: f64) -> f64 {
+    a.max(b)
+}
+
+/// The signed double area of the triangle (a, b, c) in framebuffer coordinates, the cross product of (b - a) and (c - a).
+fn cross(a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> f64 {
+    (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
+}
+
+fn dist(a: (f64, f64), b: (f64, f64)) -> f64 {
+    ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt()
+}
+
+/// The rectangle of pixels the draw is proved to cover, or the name of why it is not.
+pub fn must_rect(d: &Draw<'_>) -> Result<Rect, &'static str> {
+    let r = d.raster;
+    if d.kill_enable {
+        return Err(name::PS_KILL);
+    }
+    if d.instances == 0 || !(3..=6).contains(&d.vertices) {
+        return Err(name::DRAW_KIND);
+    }
+    // The state: polygons filled, nothing discarded or dropped after the rasterizer, every sample of the mask on.
+    // (A sample count is its flag value: 1, 2, 4 .. 64.) Every sample's bit of the mask must be set.
+    let samples = r.samples.as_raw();
+    let need = if samples >= 64 { [u32::MAX, u32::MAX] } else if samples >= 32 { [u32::MAX, 0] } else { [(1u32 << samples) - 1, 0] };
+    if r.discard
+        || r.alpha_to_coverage
+        || r.logic
+        || r.polygon != vk::PolygonMode::FILL
+        || r.sample_mask[0] & need[0] != need[0]
+        || r.sample_mask[1] & need[1] != need[1]
+        || !matches!(r.topology, vk::PrimitiveTopology::TRIANGLE_LIST | vk::PrimitiveTopology::TRIANGLE_STRIP | vk::PrimitiveTopology::TRIANGLE_FAN)
+    {
+        return Err(name::STATE);
+    }
+    let region = region(r).ok_or(name::SHAPE)?;
+    // The vertices: w is 1, z is inside the clip volume (so nothing is clipped), x and y are framebuffer coordinates.
+    let [vx, vy, vw, vh] = r.viewport.map(f64::from);
+    let (z_lo, z_hi) = if r.negative_one { (-1.0, 1.0) } else { (0.0, 1.0) };
+    let mut fb = [Fb { x: 0.0, y: 0.0, err: 0.0, exact: true }; 6];
+    for v in 0..d.vertices {
+        let p = d.vs.eval(v, d.user)?;
+        if p[3].bits != 0x3F80_0000 || p[3].err != 0.0 {
+            return Err(name::W);
+        }
+        let z = f64::from(fl(p[2])?);
+        if z - p[2].err < z_lo || z + p[2].err > z_hi {
+            return Err(name::CLIP_Z);
+        }
+        fl(p[0])?;
+        fl(p[1])?;
+        let (x, ex, xe) = axis(vx, vw, p[0]);
+        let (y, ey, ye) = axis(vy, vh, p[1]);
+        fb[v as usize] = Fb { x, y, err: mix(ex, ey), exact: xe && ye };
+    }
+    let n = d.vertices as usize;
+    let exact = fb[..n].iter().all(|f| f.exact);
+    let err = fb[..n].iter().fold(0.0, |m: f64, f| m.max(f.err));
+    if !exact && err > 0.25 {
+        return Err(name::INEXACT);
+    }
+    // The triangles, as Vulkan decomposes the topology (Primitive Topologies): the strip's odd triangles swap their first two
+    // vertices and the fan's triangle i is (i + 1, i + 2, 0).
+    let mut tris: Vec<[usize; 3]> = Vec::with_capacity(4);
+    match r.topology {
+        vk::PrimitiveTopology::TRIANGLE_LIST => (0..n / 3).for_each(|t| tris.push([3 * t, 3 * t + 1, 3 * t + 2])),
+        vk::PrimitiveTopology::TRIANGLE_STRIP => (0..n - 2).for_each(|t| tris.push(if t % 2 == 0 { [t, t + 1, t + 2] } else { [t + 1, t, t + 2] })),
+        _ => (0..n - 2).for_each(|t| tris.push([t + 1, t + 2, 0])),
+    }
+    if tris.len() > 2 {
+        return Err(name::PRIMS);
+    }
+    // The facing from the sign of the area (Vulkan: a = -1/2 sum of x_i y_i+1 - x_i+1 y_i, which is -cross / 2), and the cull.
+    let eps = err * std::f64::consts::SQRT_2;
+    for t in &tris {
+        let [a, b, c] = t.map(|k| (fb[k].x, fb[k].y));
+        let cr = cross(a, b, c);
+        let sure = if exact { cr != 0.0 } else { cr.abs() > eps * (2.0 * dist(a, c) + dist(a, b)) + 2.0 * eps * eps };
+        if !sure {
+            return Err(name::SHAPE);
+        }
+        let front = match r.front {
+            vk::FrontFace::CLOCKWISE => cr > 0.0,
+            _ => cr < 0.0,
+        };
+        if (front && r.cull.contains(vk::CullModeFlags::FRONT)) || (!front && r.cull.contains(vk::CullModeFlags::BACK)) {
+            return Err(name::CULL);
+        }
+    }
+    let corners = [(region.0 as f64, region.1 as f64), (region.2 as f64, region.1 as f64), (region.0 as f64, region.3 as f64), (region.2 as f64, region.3 as f64)];
+    if tris.len() == 1 {
+        let [a, b, c] = tris[0].map(|k| (fb[k].x, fb[k].y));
+        let s = cross(a, b, c).signum();
+        for (p, q) in [(a, b), (b, c), (c, a)] {
+            let len = dist(p, q);
+            for &o in &corners {
+                let e = s * cross(p, q, o);
+                // Exact: the closed corner is inside (>= 0). Otherwise 1 pixel inside, and the error of the vertices' positions
+                // (each moves by at most `eps`) moves the edge at the corner by at most eps * (2 |o - p| + len) + 2 eps^2.
+                let need = if exact { 0.0 } else { len + eps * (2.0 * dist(p, o) + len) + 2.0 * eps * eps };
+                if e < need {
+                    return Err(name::SHAPE);
+                }
+            }
+        }
+        return Ok(region);
+    }
+    // Two triangles: an exact axis-aligned rectangle split on a diagonal.
+    if !exact {
+        return Err(name::QUAD_INEXACT);
+    }
+    let pt = |k: usize| (fb[k].x, fb[k].y);
+    let mut distinct: Vec<(f64, f64)> = Vec::with_capacity(4);
+    for t in &tris {
+        for &k in t {
+            if !distinct.contains(&pt(k)) {
+                distinct.push(pt(k));
+            }
+        }
+    }
+    if distinct.len() != 4 {
+        return Err(name::SHAPE);
+    }
+    let (minx, maxx) = distinct.iter().fold((f64::MAX, f64::MIN), |m, p| (m.0.min(p.0), m.1.max(p.0)));
+    let (miny, maxy) = distinct.iter().fold((f64::MAX, f64::MIN), |m, p| (m.0.min(p.1), m.1.max(p.1)));
+    let is_rect = minx < maxx && miny < maxy && [(minx, miny), (maxx, miny), (minx, maxy), (maxx, maxy)].iter().all(|c| distinct.contains(c));
+    // The shared edge: the two points both triangles have, which must be opposite corners (a diagonal).
+    let shared: Vec<(f64, f64)> = tris[0].iter().map(|&k| pt(k)).filter(|p| tris[1].iter().any(|&k| pt(k) == *p)).collect();
+    if !is_rect || shared.len() != 2 || shared[0].0 == shared[1].0 || shared[0].1 == shared[1].1 {
+        return Err(name::SHAPE);
+    }
+    let out = (region.0.max(minx.ceil() as i64), region.1.max(miny.ceil() as i64), region.2.min(maxx.floor() as i64), region.3.min(maxy.floor() as i64));
+    if out.0 < out.2 && out.1 < out.3 { Ok(out) } else { Err(name::SHAPE) }
+}
+
+#[cfg(test)]
+pub(in crate::gpu::native_frame) mod tests;

@@ -358,7 +358,7 @@ fn bound_of(s: Sym) -> Option<Bound> {
 
 /// How many VGPRs an instruction writes from its destination: what the walk must forget of it. A conservative count where the
 /// instruction's result width is not by its name (a name not read is as wide as the widest).
-fn vgprs_written(i: &Inst, name: &str) -> usize {
+pub(super) fn vgprs_written(i: &Inst, name: &str) -> usize {
     match i.enc {
         Enc::Sopp | Enc::Sopc | Enc::Sop1 | Enc::Sop2 | Enc::Sopk | Enc::Smem | Enc::Vopc => 0,
         Enc::Vop1 | Enc::Vop2 | Enc::Vop3 | Enc::Vop3p => {
@@ -521,7 +521,7 @@ pub fn prove(insts: &[Inst], plan: &Plan, res: usize, rsrc2: u32) -> Result<Vec<
 
 /// The registers a scalar memory load writes (ISA, SMEM: `s_load_dword`, `x2`, `x4`, `x8`, `x16` dwords); a name not read is as
 /// wide as the widest.
-fn smem_width(name: &str) -> usize {
+pub(super) fn smem_width(name: &str) -> usize {
     if name.ends_with("dwordx16") {
         16
     } else if name.ends_with("dwordx8") {

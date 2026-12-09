@@ -76,6 +76,12 @@ pub(crate) fn vertex_addr(regs: &Regs) -> u64 {
     program_addr(sh(regs, ES_PGM_LO), sh(regs, ES_PGM_HI))
 }
 
+/// The vertex stage's user data words as the game's registers hold them (`GS_USER_DATA` and the 31 after): what the cover proof's
+/// evaluator reads as user SGPR `n` (SGPR `NGG_USER_BASE + n`). These are the registers' own words, not the resolved SGPR block.
+pub(crate) fn vertex_user(regs: &Regs) -> [u32; 32] {
+    std::array::from_fn(|i| sh(regs, GS_USER_DATA + i as u32))
+}
+
 /// The address of the draw's pixel program from the registers (`PS_PGM_LO`/`HI`), 0 when none is set.
 pub(crate) fn pixel_addr(regs: &Regs) -> u64 {
     program_addr(sh(regs, PS_PGM_LO), sh(regs, PS_PGM_HI))
@@ -811,6 +817,10 @@ pub struct NativeStages {
     translations: HashMap<(u64, u64), Vec<Arc<Translated>>>,
     /// A stage's whole-game form (`rt_form`) by its translation's key: a function of the stage's code and spec alone.
     rt_forms: HashMap<u64, Result<Option<Arc<Translated>>, &'static str>>,
+    /// The draw coverage proofs (`coverproof`): a vertex stage's position by its code, user data count and base, a pixel stage's no-kill
+    /// proof by its code. Functions of the code alone, so kept across frames.
+    cover_vs: HashMap<(u64, u16, u16), Result<Arc<super::coverproof::VsPos>, &'static str>>,
+    cover_ps: HashMap<u64, Result<(), &'static str>>,
     /// The arena-reading part of the stage decodes of this frame, by everything it is a function of.
     memo: HashMap<MemoKey, Memo>,
     /// Words the decode reads, in order (address, bytes): one stage's.
@@ -1225,6 +1235,8 @@ impl NativeStages {
             plans: HashMap::new(),
             translations: HashMap::new(),
             rt_forms: HashMap::new(),
+            cover_vs: HashMap::new(),
+            cover_ps: HashMap::new(),
             memo: HashMap::new(),
             log: RefCell::new(Vec::new()),
             none: Unrun::default(),
@@ -1423,6 +1435,19 @@ impl NativeStages {
         let tr = self.translation(&code, &planned.plan, spec)?;
         let SgprBlock { words: sgpr_data, loads } = facts.sgpr.clone()?;
         Ok(NativeStage { code, tr, resources: facts.resources.clone(), reads: facts.reads.clone(), sgpr_data, loads, gpu: facts.gpu.clone() })
+    }
+
+    /// The vertex stage's position proof, once per program (`coverproof::prove_vertex`).
+    fn cover_vertex(&mut self, vs: &NativeStage) -> super::coverproof::StageCover {
+        let key = (vs.code.hash, vs.tr.spec.user_sgprs, vs.tr.spec.user_base);
+        let proof = self.cover_vs.entry(key).or_insert_with(|| super::coverproof::prove_vertex(&vs.code.insts, key.1, key.2).map(Arc::new));
+        super::coverproof::StageCover::Vertex(proof.clone())
+    }
+
+    /// The pixel stage's no-kill proof, once per program (`coverproof::prove_pixel`).
+    fn cover_pixel(&mut self, ps: &NativeStage) -> super::coverproof::StageCover {
+        let proof = self.cover_ps.entry(ps.code.hash).or_insert_with(|| super::coverproof::prove_pixel(&ps.code.insts));
+        super::coverproof::StageCover::Pixel(*proof)
     }
 
     /// The draw's two stages (`slot`: a draw whose vertex object names a start-instance slot).
@@ -1853,7 +1878,11 @@ impl NativeStages {
             (None, None)
         };
         let presence = if ps.is_some() { self.book.presence(&*self.objects, vs_header, ps_header) } else { u32::MAX };
-        let pair = StagePair { vertex: vs.io(), pixel: ps.as_ref().map(NativeStage::io), instance, header: vs_header.map(|h| h.0), slot_check, key, key_indirect, key_rt, key_rt_indirect, deferred: None, presence };
+        let mut pair = StagePair { vertex: vs.io(), pixel: ps.as_ref().map(NativeStage::io), instance, header: vs_header.map(|h| h.0), slot_check, key, key_indirect, key_rt, key_rt_indirect, deferred: None, presence };
+        pair.vertex.cover = self.cover_vertex(&vs);
+        if let (Some(io), Some(p)) = (pair.pixel.as_mut(), ps.as_ref()) {
+            io.cover = self.cover_pixel(p);
+        }
         Ok((pair, Some(vs), ps))
     }
 }

@@ -41,6 +41,7 @@ pub mod issue;
 pub mod memstat;
 pub mod metaclear;
 pub mod mipproof;
+pub mod coverproof;
 pub mod storeproof;
 pub(crate) mod offscreen;
 pub mod reader;

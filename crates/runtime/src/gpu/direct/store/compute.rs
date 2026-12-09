@@ -56,6 +56,18 @@ pub(crate) const MAX_WORKGROUP: u64 = 1024;
 /// (`translate/mem.rs`); native refuses instead.
 pub(crate) const MAX_LDS_DWORDS: u32 = 12_288;
 
+/// The refusal of a workgroup of `local` invocations and `lds_dwords` of workgroup memory the device's limits do not hold
+/// (`offer::Offer::workgroup_fits`, under the engine's own ceilings `MAX_WORKGROUP` and `MAX_LDS_DWORDS`). Without a device offer
+/// (a unit test that builds no device) the engine's ceilings are all there is.
+pub(crate) fn device_workgroup_fits(local: [u32; 3], lds_dwords: u32) -> Result<(), Refusal> {
+    let Some(offer) = crate::gpu::offer::current() else { return Ok(()) };
+    match offer.workgroup_fits(local, MAX_WORKGROUP, u64::from(lds_dwords) * 4, u64::from(MAX_LDS_DWORDS) * 4) {
+        Ok(()) => Ok(()),
+        Err(name) if name == refusal::LDS_OVER_LIMIT => Err(Refusal::with(name, format!("{lds_dwords} dwords, the device's limit"))),
+        Err(name) => Err(Refusal::with(name, format!("{}x{}x{}, the device's limit", local[0], local[1], local[2]))),
+    }
+}
+
 /// A refusal: a short stable name (counted), and the detail that is not part of the count.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Refusal {
@@ -569,6 +581,9 @@ pub(crate) fn lower_with(capture: &ComputeCapture, wave64: bool, resources: Opti
     if regs.lds_dwords() > MAX_LDS_DWORDS {
         return Err(Refusal::with(refusal::LDS_OVER_LIMIT, regs.lds_dwords().to_string()));
     }
+    // The device's own limits besides the engine's (`Offer::workgroup_fits`: maxComputeWorkGroupInvocations, maxComputeWorkGroupSize,
+    // maxComputeSharedMemorySize); once per program at the build.
+    device_workgroup_fits(local, regs.lds_dwords())?;
     let insts = rdna::decode_program(&capture.code).map_err(|e| Refusal::with(refusal::CODE_UNDECODABLE, e.0))?;
     let lanes = if check_lanes { super::lanes::scan(&insts, wave64, threads, u64::from(regs.lds_dwords()) * 4) } else { Default::default() };
     if let Some(form) = lanes.refused {
@@ -634,6 +649,11 @@ pub(crate) fn lower_with(capture: &ComputeCapture, wave64: bool, resources: Opti
         },
     }).collect();
     let spirv = spirv_code::module_code_for_objects(&translated.out.spirv).into_owned();
+    // A module that declares what the device does not offer (`Offer::module_missing`: capabilities against features, subgroup
+    // operations and stages against the device's subgroup properties) is refused by name here, before any shader object.
+    if let Some(missing) = crate::gpu::offer::current().and_then(|o| o.module_missing(&spirv)) {
+        return Err(Refusal::with(missing.name, missing.what));
+    }
     let record = StageRecord {
         header: capture.header.clone(),
         code: capture.code.clone(),

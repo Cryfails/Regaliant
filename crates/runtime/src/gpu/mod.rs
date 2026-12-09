@@ -3564,6 +3564,7 @@ mod gfx_key;
 pub(crate) fn imports_may_cover(base: u64, len: u64) -> bool {
     exec::imports_may_cover(base, len)
 }
+pub mod offer;
 pub mod pcache;
 pub mod reconv;
 pub mod spirv_code;

@@ -1697,6 +1697,14 @@ impl NativeStages {
             }
             failed("translate_failed")
         })?;
+        // The module's declarations against what the device offers (`Offer::module_missing`): a stage that needs a capability, a
+        // subgroup operation or a subgroup stage the device does not offer is refused by that name. Once per translation.
+        if let Some(missing) = crate::gpu::offer::current().and_then(|o| o.module_missing(&out.spirv)) {
+            return Err(failed(missing.name));
+        }
+        if let Some(name) = crate::gpu::offer::current().and_then(|o| o.stage_stores_refusal(spec.stage == StageKind::Vertex, spec.stage == StageKind::Fragment, plan.resources.iter().any(|r| r.written))) {
+            return Err(failed(name));
+        }
         let plan_key = code.hash ^ u64::from(spec.user_sgprs) << 48 ^ u64::from(spec.user_base) << 56;
         let made = Arc::new(translated(&code.insts, out, plan, plan_key, spec_hash, spec));
         self.translations.entry((code.hash, spec_hash)).or_default().push(made.clone());

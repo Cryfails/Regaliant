@@ -433,15 +433,16 @@ fn shader_bundle_files(src: &dsconfig::zar::Source) -> Vec<(String, dsconfig::za
 }
 
 /// `translation_fingerprint` through its cache (`<dir>/fingerprint.txt`): the fingerprint last
-/// computed and what it holds for, this program's `build`, the card and driver, the preparation's
+/// computed and what it holds for, this program's `build`, the device's cache ids, the preparation's
 /// rules and the shader bundles' names, sizes and write times. Computing it reads every bundle
 /// (12,860 files, 265 MiB) to sample one program in 509, which a slow drive, a virus scanner or a
 /// cold file cache can stretch past the check's 60 s watch, leaving the store untrusted at every
 /// launcher start (the review of 2026-11-21 night); listing the files takes a fraction of that.
 pub fn translation_fingerprint_cached(src: &dsconfig::zar::Source, dir: Option<&std::path::Path>, build: &str) -> Result<String, String> {
     super::vk::init().map_err(|e| format!("Vulkan: {e}"))?;
-    let c = super::vk::ctx();
-    let driver = unsafe { c.instance.get_physical_device_properties(c.pdev) }.driver_version;
+    // (What the cached fingerprint holds for on the device side: its pipeline cache and shader binary ids, `Offer::cache_identity`,
+    // not its name or driver version.)
+    let ident = crate::gpu::offer::current().map_or_else(|| "no device offer".to_string(), |o| o.cache_identity());
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     let mut mix = |b: &[u8]| {
         for &x in b {
@@ -459,7 +460,7 @@ pub fn translation_fingerprint_cached(src: &dsconfig::zar::Source, dir: Option<&
     // when it is on, the keys without it as they were.)
     let mr = if super::vk::max_reconvergence() { " mr" } else { "" };
     let np = if super::vk::nan_preserve() { " np" } else { "" };
-    let key = format!("{build} {} {driver} r{PREPARATION_RULES} {h:016x}{mr}{np}", c.device_name);
+    let key = format!("{build} {ident} r{PREPARATION_RULES} {h:016x}{mr}{np}");
     let file = dir.map(|d| d.join("fingerprint.txt"));
     if let Some(t) = file.as_ref().and_then(|f| std::fs::read_to_string(f).ok()) {
         let get = |k: &str| t.lines().find_map(|l| l.strip_prefix(k).map(|v| v.trim().to_string()));

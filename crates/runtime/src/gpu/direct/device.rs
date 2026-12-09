@@ -130,6 +130,13 @@ impl Enable {
         core: &vk::PhysicalDeviceFeatures,
         limits: &vk::PhysicalDeviceLimits,
     ) -> Option<Self> {
+        // The commands the native device records on every draw need the extended dynamic state bits and the vertex input state (no
+        // per-draw test of them): a device that does not offer all of them gets no native device, by these names, and the old path
+        // stays (`Offer::direct_missing`).
+        if let Some(missing) = crate::gpu::offer::current().map(|o| o.direct_missing()).filter(|m| !m.is_empty()) {
+            crate::info!("DIRECT DEVICE off: the device does not offer {}", missing.join(", "));
+            return None;
+        }
         if !has(ext::shader_object::NAME) {
             return None;
         }

@@ -56,31 +56,45 @@ pub struct Regs {
 pub struct ContextState {
     words: Vec<u32>,
     proof: [u64; CTX_DWORDS / 64],
-    /// The registers AMD's reset value stands for (`Proof::ctx_reset`).
-    reset: [u64; CTX_DWORDS / 64],
     /// The registers a new queue's start default stands for (`Proof::ctx_start`).
     start: [u64; CTX_DWORDS / 64],
+    clear_conflicts: [u64; regvalid::CLEAR_CONFLICT_WORDS],
     #[cfg(test)]
     wstat: Vec<u8>,
 }
 
 impl ContextState {
-    /// A saved register file from its words (a saved frame's context stack): every register proven, as a seeded file is
-    /// (`Reader::seed`).
+    /// A saved context stack entry proves the words present in the save.
     pub fn from_words(mut words: Vec<u32>) -> ContextState {
+        let supplied = words.len().min(CTX_DWORDS);
         words.resize(CTX_DWORDS, 0);
+        let mut proof = [0; CTX_DWORDS / 64];
+        prove_prefix(&mut proof, supplied);
         ContextState {
             words,
-            proof: [!0; CTX_DWORDS / 64],
-            reset: [0; CTX_DWORDS / 64],
+            proof,
             start: [0; CTX_DWORDS / 64],
+            clear_conflicts: [0; regvalid::CLEAR_CONFLICT_WORDS],
             #[cfg(test)]
-            wstat: vec![2; CTX_DWORDS],
+            wstat: {
+                let mut status = vec![0; CTX_DWORDS];
+                status[..supplied].fill(2);
+                status
+            },
         }
     }
 
     pub fn words(&self) -> &[u32] {
         &self.words
+    }
+}
+
+// Only words present in a saved register file are evidence for its state.
+fn prove_prefix(bits: &mut [u64], words: usize) {
+    let (full, tail) = (words / 64, words % 64);
+    bits[..full].fill(!0);
+    if let Some(last) = bits.get_mut(full) {
+        *last = (1u64 << tail) - 1;
     }
 }
 
@@ -165,7 +179,21 @@ impl Regs {
         }
     }
 
-    /// Every register of the three files proven (a saved frame's state is the test input that defines the frame's start).
+    pub(super) fn seed_words(&mut self, ctx: &[u32], sh: &[u32], uc: &[u32]) {
+        self.proof = Proof::none();
+        for (dst, src, bits) in [
+            (&mut self.ctx, ctx, self.proof.ctx.as_mut_slice()),
+            (&mut self.sh, sh, self.proof.sh.as_mut_slice()),
+            (&mut self.uc, uc, self.proof.uc.as_mut_slice()),
+        ] {
+            let supplied = dst.len().min(src.len());
+            dst[..supplied].copy_from_slice(&src[..supplied]);
+            dst[supplied..].fill(0);
+            prove_prefix(bits, supplied);
+        }
+    }
+
+    #[cfg(test)]
     pub fn prove_all(&mut self) {
         self.proof = Proof::all();
     }
@@ -188,7 +216,7 @@ impl Regs {
     }
 
     /// The file and index of an absolute register address, in the forms `write_by_addr` takes (byte address, or MMIO dword offset).
-    fn resolve(r: u32) -> Option<(Space, u32)> {
+    pub(super) fn resolve(r: u32) -> Option<(Space, u32)> {
         Some(match r {
             0x28000..=0x2FFFF => (Space::Ctx, (r - CTX_BASE) / 4),
             0xB000..=0xBFFF => (Space::Sh, (r - SH_BASE) / 4),
@@ -237,33 +265,42 @@ impl Regs {
         }
     }
 
-    /// A pair table (LOAD_*_REG): `n` pairs of {register offset (low 16 bits), value}, `word(2 i)` and `word(2 i + 1)`. Each pair inside the file
-    /// takes its proof bit (or loses it under `unproven_writes`, as `set` does), and the values are written in one pass by `regdisp::apply_pairs`
-    /// (one load of the flag word per write: the disposition bit counted in `pending` and the register layout label, `regdisp::layout`). Returns how
-    /// many pairs named an index past the file (dropped; the caller names them `reg_beyond_file`).
+    /// Apply a stable snapshot of an AGC LOAD_*_REG table. The whole packet is refused before values,
+    /// proof or the disposition counters change if any low-16-bit offset is outside the file.
     #[inline]
-    pub fn apply_pairs(&mut self, space: Space, n: usize, word: impl Fn(usize) -> u32) -> usize {
-        self.proof_run(space, n, |i| word(2 * i) & 0xFFFF);
-        let beyond = regdisp::apply_pairs(self, space, n, |i| (word(2 * i), word(2 * i + 1)));
-        #[cfg(test)]
-        for i in 0..n {
-            self.mark_written(space, word(2 * i) & 0xFFFF);
+    pub fn apply_pairs(&mut self, space: Space, pairs: &[(u32, u32)]) -> bool {
+        let len = self.array_mut(space).len();
+        if pairs.iter().any(|&(offset, _)| (offset & 0xFFFF) as usize >= len) {
+            return false;
         }
-        beyond
+        self.proof_run(space, pairs.len(), |i| pairs[i].0 & 0xFFFF);
+        regdisp::apply_pairs(self, space, pairs);
+        #[cfg(test)]
+        for &(offset, _) in pairs {
+            self.mark_written(space, offset & 0xFFFF);
+        }
+        true
     }
 
-    /// One SET packet's run: `p(i)` for `i` in `1..n` is written to registers `first`, `first + 1`, ... (an index past the file is dropped, as
-    /// `set` does). The same writes as one `set` each: the proof bits as `set` leaves them, then the values in one pass, the register layout label
-    /// (`regdisp::layout`) probed per write into one word and looked at once after the run: a run whose values set no bit only one table defines
-    /// is done; any other is read again by `regdisp::rescan`.
+    /// PAL CmdUtil::BuildSetSeqContextRegs describes one inclusive run. Validate its end before
+    /// writing any of it, including its proof and disposition counters.
     #[inline]
-    pub fn set_run(&mut self, space: Space, first: u32, n: u64, p: &dyn Fn(u64) -> u32) {
-        self.proof_run(space, n.saturating_sub(1) as usize, |i| first.wrapping_add(i as u32));
+    pub fn set_run(&mut self, space: Space, first: u32, n: u64, p: &dyn Fn(u64) -> u32) -> bool {
+        let count = n.saturating_sub(1);
+        if !self.run_fits(space, first, count) {
+            return false;
+        }
+        self.proof_run(space, count as usize, |i| first + i as u32);
         regdisp::set_run(self, space, first, n, p);
         #[cfg(test)]
         for i in 1..n {
-            self.mark_written(space, first.wrapping_add((i - 1) as u32));
+            self.mark_written(space, first + (i - 1) as u32);
         }
+        true
+    }
+
+    pub(super) fn run_fits(&mut self, space: Space, first: u32, count: u64) -> bool {
+        u64::from(first).saturating_add(count) <= self.array_mut(space).len() as u64
     }
 
     /// The proof bits of `n` writes to the registers `at(0)`, `at(1)`, ... of `space` (those inside the file): set, or cleared (with the reset and
@@ -322,12 +359,18 @@ impl Regs {
         }
     }
 
+    /// The clear-state refusal for an unproven register-form CP read.
+    pub(super) fn clear_conflict_at(&self, r: u32) -> Option<&'static str> {
+        let (space, index) = Self::resolve(r)?;
+        if space == Space::Ctx { self.proof.clear_conflict(index) } else { None }
+    }
+
     pub fn save_context(&self) -> ContextState {
         ContextState {
             words: self.ctx.clone(),
             proof: self.proof.ctx,
-            reset: self.proof.ctx_reset,
             start: self.proof.ctx_start,
+            clear_conflicts: self.proof.ctx_clear_conflicts,
             #[cfg(test)]
             wstat: self.wstat.clone(),
         }
@@ -336,8 +379,8 @@ impl Regs {
     pub fn restore_context(&mut self, saved: ContextState) {
         self.ctx = saved.words;
         self.proof.ctx = saved.proof;
-        self.proof.ctx_reset = saved.reset;
         self.proof.ctx_start = saved.start;
+        self.proof.ctx_clear_conflicts = saved.clear_conflicts;
         self.proof.start_live = saved.start.iter().any(|&w| w != 0);
         #[cfg(test)]
         {
@@ -345,17 +388,12 @@ impl Regs {
         }
     }
 
-    /// CLEAR_STATE: the context registers the console's defaults name take their console values and are proven; every other register of Mesa's
-    /// `gfx103_emulate_clear_state` takes Mesa's value and is proven (but PA_SC_TILE_STEERING_OVERRIDE, the device's); every register neither names
-    /// takes AMD's reset value and holds it (`Proof::ctx_reset`); the rest, which no source names, is 0 and unproven
-    /// (`regvalid::console::clear_context`). The SH and UCONFIG files are untouched.
+    /// CLEAR_STATE proves the resolved, device-independent context words. It replaces
+    /// context proof and leaves SH and UCONFIG alone.
     pub fn clear_context(&mut self) {
-        regvalid::console::clear_context(&mut self.ctx, &mut self.proof);
-        // Each non-zero value the clear stores is a write like any other: one the disposition table names is counted (`regdisp::fold`).
-        for &(i, _) in &regvalid::console::clear_state().words {
-            if regdisp::attn(Space::Ctx, u32::from(i)) {
-                self.pending.note(Space::Ctx, u32::from(i));
-            }
+        let state = regvalid::console::clear_context(&mut self.ctx, &mut self.proof);
+        for &i in &state.dispositions {
+            self.pending.note(Space::Ctx, u32::from(i));
         }
         #[cfg(test)]
         self.wstat.fill(0);
@@ -412,7 +450,7 @@ mod tests {
         assert_eq!(r.get(Space::Ctx, 3), 0);
         r.restore_context(saved);
         assert_eq!(r.get(Space::Ctx, 3), 5);
-        // Clear state takes the command processor's values (Mesa `gfx103_emulate_clear_state`): PA_SC_SCREEN_SCISSOR_BR 0x40004000.
+        // The game's AGC clear value for PA_SC_SCREEN_SCISSOR_BR is 0x40004000.
         r.clear_context();
         assert_eq!(r.get(Space::Ctx, 0xD), 0x4000_4000);
     }

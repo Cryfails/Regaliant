@@ -15,7 +15,7 @@
 use super::arena::{GpuArena, LiveTable, Written};
 use super::barrier::VkRecorder;
 use super::seam::{Arena, BufRef, CmdNote, Ctx, DispatchConsumer, DrawConsumer, Hole, HoleSink, ImageStore, Io, Reasons, Recorder, ShaderStore, Unrun, hole};
-use crate::gpu::native_frame::compute::{At, ComputeBook, DispatchPacket, DispatchSink, GuestRange, Lookup, ProgramRegistry, Verdict};
+use crate::gpu::native_frame::compute::{At, DispatchPacket, DispatchSink, GuestRange, Lookup, ProgramRegistry, Verdict};
 use crate::gpu::native_frame::effects::{FlipInfo, Host, LabelBook, Words};
 use crate::gpu::native_frame::file_host::FileHost;
 use crate::gpu::native_frame::reader::{CommandCtx, CommandHook, Reader};
@@ -620,13 +620,10 @@ fn is_dispatch(opcode: u32) -> bool {
     matches!(opcode, op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT)
 }
 
-/// The reader's command hook: draws go to the draw consumer. A dispatch whose program the registry cannot identify
-/// is named here (the compute book does not call its sink for it); the others reach the dispatch consumer through
-/// [`DispatchAdapter`].
+/// The reader's command hook sends draws to the draw consumer. The compute book sends
+/// dispatches and their refusals to DispatchAdapter.
 struct Hook {
     sh: Arc<Shared>,
-    host: Arc<QueueHost>,
-    book: ComputeBook,
 }
 
 impl CommandHook for Hook {
@@ -634,15 +631,6 @@ impl CommandHook for Hook {
         let at = At { queue: c.queue, submit: c.submit, packet: c.at, seq: c.seq };
         self.sh.baton.progress();
         if is_dispatch(c.opcode) {
-            let addr = crate::gpu::native_frame::compute::program_address(c.regs);
-            if let Err(n) = self.book.identify(&*self.host, addr) {
-                let mut w = self.sh.world();
-                let mut h = Hole::new(n, addr);
-                h.at = Some(at);
-                w.holes.hole(h);
-                w.dispatches.note(Verdict::Skip(n));
-                // What it would have written is noted by the sink's `skipped` (the reader's own book calls it).
-            }
             return;
         }
         let mut w = self.sh.world();
@@ -727,7 +715,7 @@ impl DispatchSink for DispatchAdapter {
     }
 
     /// A dispatch refused before it reached the consumer because its packet did not decode (too short, or an indirect base it stands
-    /// on unknown) is a refusal like any other: named with a hole and counted. (One whose program did not identify was named by the hook.)
+    /// on unknown) is a refusal like any other: named with a hole and counted.
     fn packet_refused(&mut self, at: &At, addr: u64, program: u64, regs: &Regs, why: &'static str) {
         {
             let mut w = self.sh.world();
@@ -746,11 +734,21 @@ impl DispatchSink for DispatchAdapter {
         w.with_ctx(|cx, _, dispatch| dispatch.packet_refused_before(at, addr, program, regs, why, cx));
     }
 
-    fn skipped(&mut self, at: &At, addr: u64, regs: &Regs, why: &'static str) {
+    fn skipped(&mut self, at: &At, addr: Option<u64>, regs: &Regs, why: &'static str) {
         let mut w = self.sh.world();
+        let mut h = Hole::new(why, addr.unwrap_or(at.packet));
+        h.at = Some(*at);
+        w.holes.hole(h);
+        w.dispatches.note(Verdict::Skip(why));
+        if w.unrun.run_all {
+            w.refused_at.push((*at, true, why, why.to_string()));
+        }
         w.unrun.cmd = at.cmd();
         w.images.set_command(at.cmd());
-        w.with_ctx(|cx, _, dispatch| dispatch.skipped_before(at, addr, regs, why, cx));
+        w.with_ctx(|cx, _, dispatch| match addr {
+            Some(addr) => dispatch.skipped_before(at, addr, regs, why, cx),
+            None => cx.unrun.raise(why),
+        });
     }
 }
 
@@ -1162,7 +1160,7 @@ fn queue_thread(sh: &Arc<Shared>, qi: usize, work: &QueueWork, seed: Option<&Reg
     }
     rd.cpu_pages = sh.cpu_pages.clone();
     let registry: Arc<dyn ProgramRegistry> = sh.registry.clone();
-    rd.hook = Some(Box::new(Hook { sh: sh.clone(), host: host.clone(), book: ComputeBook::new(registry.clone()) }));
+    rd.hook = Some(Box::new(Hook { sh: sh.clone() }));
     rd.enable_compute(registry);
     if let Some(cs) = rd.cs.as_mut() {
         cs.sink = Some(Box::new(DispatchAdapter { sh: sh.clone() }));

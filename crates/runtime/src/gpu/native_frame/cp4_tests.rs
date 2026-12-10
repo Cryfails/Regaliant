@@ -17,7 +17,7 @@ use super::issue::sched::{Consumers, Item, QueueWork, SavedRegistry, Shared, Wor
 use super::issue::seam::{ImageStore, Io, Surface};
 use super::issue::barrier::VkRecorder;
 use super::reader::Reader;
-use super::regs::regdisp::{CLEAR_STATE_VALUES_UNSOURCED, class_of_addr, name_of};
+use super::regs::regdisp::{class_of_addr, name_of};
 use super::regs::regvalid::console::clear_state;
 use super::regs::{CTX_BASE, CTX_DWORDS, Regs, Space};
 use std::collections::BTreeMap;
@@ -348,13 +348,9 @@ fn context_state_op_3_pushes_then_clears_and_pop_restores() {
     assert_eq!(census(&one), BTreeMap::from([("reg_unlisted_0x28018".to_string(), 1)]));
 }
 
-/// The register census one context clear adds (`regs::regdisp`, ctx-1070): the clear's values are not all from a primary source, so the clear
-/// is named once (`clear_state_values_unsourced`), and each non-zero value the clear stores (`regvalid::console::clear_state`, which replaced
-/// the old default table) to a register the disposition table refuses is named by its address, once per clear. The names come from the
-/// engine's own clear tables and classes, not from a list here.
+/// The disposition census of nonzero writes from the AMD clear-state image.
 fn clear_census(clears: u64) -> BTreeMap<String, u64> {
     let mut want = BTreeMap::new();
-    want.insert(CLEAR_STATE_VALUES_UNSOURCED.to_string(), clears);
     for &(i, _) in &clear_state().words {
         let i = u32::from(i);
         if let Some(c) = class_of_addr(CTX_BASE + 4 * i) {
@@ -364,13 +360,14 @@ fn clear_census(clears: u64) -> BTreeMap<String, u64> {
     want
 }
 
-/// A context register the census does not name a write to and the clear leaves at zero, found by the engine's own tables: the lowest index
-/// past the first 0x20 that is neither a refused class, nor a value the clear stores (`clear_state().words`: console and Mesa values), nor
-/// one AMD's reset value gives a non-zero value (`clear_state().reset_words`). (Index 0x10, for one, clears to 0x8000_0200.)
+/// A register the image sets to zero and the disposition census does not name.
 fn plain_ctx_reg() -> u32 {
     let st = clear_state();
-    let stored: std::collections::HashSet<u32> = st.words.iter().chain(st.reset_words.iter()).map(|d| u32::from(d.0)).collect();
-    (0x20..CTX_DWORDS as u32).find(|&i| !stored.contains(&i) && class_of_addr(CTX_BASE + 4 * i).is_none()).expect("a plain context register")
+    let nonzero = st.words.iter().map(|d| u32::from(d.0)).collect::<std::collections::HashSet<_>>();
+    (0x20..CTX_DWORDS as u32).find(|&i| {
+        st.proof[(i / 64) as usize] >> (i & 63) & 1 != 0 &&
+            !nonzero.contains(&i) && class_of_addr(CTX_BASE + 4 * i).is_none()
+    }).expect("a plain context register")
 }
 
 fn census(rig: &Rig) -> BTreeMap<String, u64> {

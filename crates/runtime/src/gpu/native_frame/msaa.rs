@@ -309,9 +309,11 @@ const AA_CONFIG_NAMED: u32 = 7 | 1 << 4 | 0xF << 13 | 7 << 20 | 3 << 24 | 3 << 2
 /// The four pixels' sample locations as the registers hold them: PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y0_0 (0x28BF8), X1Y0_0 (0x28C08), X0Y1_0 (0x28C18),
 /// X1Y1_0 (0x28C28), each followed by its _1 to _3 words (samples 4 to 15, the registers are 0x10 bytes apart); sample `k` is in word `k / 4`, x at bits
 /// `8 * (k % 4)` +3:0 and y at +7:4 (RADV `radv_compute_sample_locs_pixel`), signed. The nibble pair of sample `k` of pixel `p` is `out[p][k]`.
+pub(super) const LOCATION_BASES: [u32; 4] = [0x28BF8, 0x28C08, 0x28C18, 0x28C28];
+
 fn read_locations(regs: &Regs, samples: u32) -> [[u8; 16]; 4] {
     let mut out = [[0u8; 16]; 4];
-    for (p, base) in [0x28BF8u32, 0x28C08, 0x28C18, 0x28C28].into_iter().enumerate() {
+    for (p, base) in LOCATION_BASES.into_iter().enumerate() {
         for w in 0..samples.div_ceil(4) {
             let word = ctx(regs, base + 4 * w);
             for k in 0..4u32.min(samples - 4 * w) {
@@ -453,7 +455,7 @@ pub(in crate::gpu) fn radv_words(r: &mut Regs, l: u32) {
     let mut set = |a: u32, v: u32| r.set(Space::Ctx, (a - 0x28000) / 4, v);
     let samples = 1 << l;
     let std = standard(samples).unwrap();
-    for base in [0x28BF8u32, 0x28C08, 0x28C18, 0x28C28] {
+    for base in LOCATION_BASES {
         for w in 0..samples.div_ceil(4) {
             let mut word = 0u32;
             for k in 0..4.min(samples - 4 * w) {
@@ -480,7 +482,7 @@ pub(in crate::gpu) fn custom_words(r: &mut Regs, l: u32, per_pixel: &dyn Fn(usiz
     radv_words(r, l);
     let samples = 1usize << l;
     let mut set = |a: u32, v: u32| r.set(Space::Ctx, (a - 0x28000) / 4, v);
-    for (p, base) in [0x28BF8u32, 0x28C08, 0x28C18, 0x28C28].into_iter().enumerate() {
+    for (p, base) in LOCATION_BASES.into_iter().enumerate() {
         let locs = per_pixel(p);
         for w in 0..samples.div_ceil(4) {
             let mut word = 0u32;

@@ -927,7 +927,7 @@ pub struct CodeStore {
     pub kind: rdna::analysis::ResKind,
     pub proven_extent: Option<u32>,
     pub dwords: Vec<rdna::analysis::Prov>,
-    pub user: [u32; 32],
+    pub user: Vec<u32>,
     pub code_base: u64,
 }
 
@@ -1641,7 +1641,7 @@ pub(in crate::gpu) fn state_of_faces(regs: &Regs, t: &Targets, facts: &DsFacts, 
     ds::shader_control(ctx(regs, 0x2880C))?;
     ds::raster_registers_ms(regs, lines, topology == vk::PrimitiveTopology::POINT_LIST || polygon == vk::PolygonMode::POINT, t.raster.samples > 1)?;
     let dctl = ctx(regs, 0x28800);
-    let restart = ds::restart(ctx(regs, 0x28A94), indexed);
+    let restart = indexed && ds::restart(ctx(regs, 0x28A94), true);
     // Whether the depth test can fail for the stencil operation that runs on a depth failure: from the one rule of the tests that can
     // reject, over the planes bound (`targets::tests_can_reject`). The bounds bit is read only where a depth plane is bound.
     let rejects = targets::tests_can_reject(dctl, t);
@@ -2827,7 +2827,7 @@ fn cover_of(pair: &StagePair, regs: &Regs, issue: &Issue, instances: u32, state:
     let user = super::stagedecode::vertex_user(regs);
     // DB_SHADER_CONTROL.KILL_ENABLE (bit 6).
     let kill_enable = targets::ctx(regs, 0x2880C) & (1 << 6) != 0;
-    coverproof::must_rect(&coverproof::Draw { vs, user: &user, vertices: *vertices, instances, raster: &raster, kill_enable, mem: Some(mem) })
+    coverproof::must_rect(&coverproof::Draw { vs, user, vertices: *vertices, instances, raster: &raster, kill_enable, mem: Some(mem) })
 }
 
 fn color_enabled(mask: u8, surface: &Surface) -> bool {
@@ -3658,7 +3658,7 @@ impl DrawLane {
     /// draw_index_enable (31). The data offset is from the SET_BASE base. None: nothing to draw.
     fn plan_indirect(&mut self, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Result<Option<Issue>, Skip> {
         let regs = c.regs;
-        let indexed = matches!(c.opcode, op::DRAW_INDEX_INDIRECT | op::DRAW_INDEX_INDIRECT_MULTI);
+        let indexed = super::regs::regvalid::indexed_geometry(c.opcode);
         let multi = matches!(c.opcode, op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI);
         let words = if multi { 9 } else { 4 };
         if c.payload.len() < words {
@@ -3840,18 +3840,23 @@ impl DrawLane {
         }
         // Every register the draw applies must have been written (`regvalid`): else the draw is refused by the register's name, and no
         // register is read as 0 for a value the game never gave.
-        super::regs::regvalid::draw(c.regs, c.opcode)?;
+        let proof = super::regs::regvalid::draw(c.regs, c.opcode)?;
         if !c.num_instances_set {
             return Err(Skip::of(refusal::NUM_INSTANCES_UNSET));
         }
-        // The hardware stages and input assembly the registers describe (`vgt`): refused by name when not the form the engine draws.
-        vgt::gate(c.regs)?;
-        let pops = targets::pops_request(targets::ctx(c.regs, 0x2880C))?;
-        // A CB RESOLVE draw (CB_COLOR_CONTROL.MODE 3) is no draw of geometry: its two surfaces are a Vulkan resolve (`resolve_cb`), whatever its stages are.
-        if (targets::ctx(c.regs, 0x28808) >> 4) & 7 == targets::CB_MODE_RESOLVE {
-            return self.resolve_cb(cx, c.regs);
+        // CB_RESOLVE checks the packet's POPS fields before binding the two views. It issues no geometry or fragment work.
+        if proof.is_resolve() {
+            targets::pops_request(targets::ctx(c.regs, targets::DB_SHADER_CONTROL))?;
+            let mut drawn = self.resolve_cb(cx, c.regs)?;
+            if cx.unrun.records_uses() {
+                proof.note_defaults(c.regs, &mut drawn.notes);
+            }
+            return Ok(drawn);
         }
-        let pops = pops.resolve(|| self.dev.pixel_interlock())?;
+        // The hardware stages and input assembly the registers describe (`vgt`): refused by name when not the form the engine draws.
+        vgt::gate(c.regs, proof.indexed())?;
+        let pops = targets::pops_request(targets::ctx(c.regs, targets::DB_SHADER_CONTROL))?
+            .resolve(|| self.dev.pixel_interlock())?;
         let planned = match c.opcode {
             op::DRAW_INDEX_AUTO => {
                 let vertices = c.payload.first().copied().ok_or(refusal::DRAW_OPCODE_UNSUPPORTED)?;
@@ -3924,7 +3929,7 @@ impl DrawLane {
             return Err(Skip::of(refusal::STAGE_PREPARE_FAILED));
         }
         self.bind_instance_ids(c, cx, pair, &mut issue)?;
-        self.issue(at, c, cx, pair, issue, pops)
+        self.issue(at, c, cx, pair, issue, pops, proof)
     }
 
     /// A CB RESOLVE as Vulkan's own resolve: a rendering instance of the multisampled source (slot 0, contents kept) whose colour attachment resolves
@@ -4010,7 +4015,10 @@ impl DrawLane {
         }
     }
 
-    fn issue(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, pair: &StagePair, issue: Issue, pops: targets::PopsForm) -> Result<Drawn, Skip> {
+    fn issue(
+        &mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, pair: &StagePair,
+        issue: Issue, pops: targets::PopsForm, proof: super::regs::regvalid::DrawProof,
+    ) -> Result<Drawn, Skip> {
         let regs = c.regs;
         let indexed = issue.indexed();
         let sel = ColorSelect::of(regs, pair.pixel.as_ref().map_or(0, |p| p.mrt_mask));
@@ -4079,12 +4087,9 @@ impl DrawLane {
                 Ok(Drawn::default())
             }
             Ok(recorded) => {
-                // A register the draw applied that only AMD's reset value proves (no console default, no Mesa clear-state value, the game wrote
-                // nothing since its CLEAR_STATE): drawn with that value, counted once per draw and register as `register_reset_default:<NAME>`.
-                notes.extend(super::regs::regvalid::reset_reliance(regs, c.opcode));
-                // The same for a queue that has had no CLEAR_STATE: the register held its queue-start default (Mesa's value, else AMD's reset value),
-                // counted as `register_queue_start_default:<NAME>` (one bool test when the queue has cleared its state).
-                notes.extend(super::regs::regvalid::queue_start_reliance(regs, c.opcode));
+                if cx.unrun.records_uses() {
+                    proof.note_defaults(regs, &mut notes);
+                }
                 // The census rows of the target state rules (`targetstate`): one relaxed load a draw unless the census tool asked.
                 super::targetstate::note_draw(regs, &tgt, sel);
                 // The clip volume Vulkan holds only approximately (`drawstate::clip_volume`): drawn, with the named hole.
@@ -6011,6 +6016,13 @@ impl DrawConsumer for DrawLane {
                 }
                 // What was found for it as tainted is dropped: it does not run (the survey names its reasons).
                 cx.unrun.taint_discard();
+                if super::regs::regvalid::is_proof_refusal(s.name) {
+                    cx.unrun.raise(s.name);
+                    let mut hole = Hole::new(s.name, c.at);
+                    hole.at = Some(*at);
+                    cx.io.holes.hole(hole);
+                    return Verdict::Skip(s.name);
+                }
                 // The stages the refusal's notes and the replay report need (prepared here once, as the notes did).
                 let fresh;
                 // (The stages' own refusal, when they did not prepare: a reason of its own for the report.)

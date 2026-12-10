@@ -447,6 +447,7 @@ pub mod name {
     /// A LOAD packet whose address word has a nonzero PAL `index` (bits 1:0 of dword 1: 1 offset, 2 indirect_addr): the address is not a direct one, nothing is
     /// loaded. The detail is the index.
     pub const LOAD_PACKET_INDEX_UNMODELLED: &str = "load_packet_index_unmodelled";
+    pub const WRITE_DATA_ZERO_TRANSFER_UNPROVEN: &str = "write_data_zero_transfer_unproven";
     pub const WRITE_DATA_OUTSIDE_MEMORY: &str = "write_data_outside_memory";
     pub const WRITE_DATA_DST_UNSUPPORTED: &str = "write_data_dst_";
     pub const COPY_DATA_SRC_UNREADABLE: &str = "copy_data_src_unreadable";
@@ -564,6 +565,8 @@ pub mod name {
     /// A WRITE_DATA to memory (dst_sel 1, 2, 5) whose address low dword has a reserved bit set (PAL `PM4_ME_WRITE_DATA` ordinal3 `reserved3 : 2` below
     /// `dst_mem_addr_lo : 30`): nothing is written.
     pub const WRITE_DATA_ADDRESS_RESERVED_BITS: &str = "write_data_address_reserved_bits";
+    /// A register WRITE_DATA in the former context/UCONFIG byte-address form has no sourced encoding.
+    pub const WRITE_DATA_REGISTER_ADDRESS_FORM_UNPROVEN: &str = "write_data_register_address_form_unproven";
     /// A COPY_DATA memory address word (source for src_sel 1 or 2, destination for dst_sel 1, 2 or 5) with a reserved low bit set (PAL `PM4_ME_COPY_DATA`:
     /// `src_32b_addr_lo` / `dst_32b_addr_lo` reserve bits 1:0, `src_64b_addr_lo` / `dst_64b_addr_lo` bits 2:0; count_sel 32 or 64 bits picks the form): not carried out.
     pub const COPY_DATA_ADDRESS_RESERVED_BITS: &str = "copy_data_address_reserved_bits";

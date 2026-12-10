@@ -97,6 +97,18 @@ mod view_tests {
     }
 }
 
+pub(in crate::gpu::native_frame) fn color_info_addr(slot: u32) -> u32 {
+    0x28C70 + 0x3C * slot
+}
+
+pub(in crate::gpu::native_frame) fn color_view_inputs(slot: u32) -> [u32; 4] {
+    [0x28C60 + 0x3C * slot, 0x28E40 + 4 * slot, 0x28C6C + 0x3C * slot, 0x28EE0 + 4 * slot]
+}
+
+pub(in crate::gpu::native_frame) fn color_dcc_inputs(slot: u32) -> [u32; 2] {
+    [0x28C94 + 0x3C * slot, 0x28EA0 + 4 * slot]
+}
+
 /// Colour target `slot` from CB_COLORn_*: a named refusal, or the spec. A 2D surface with a view of its first mip
 /// (a 3D surface or another mip is [`name::TARGET_VIEW`]). The image has the layers the slots on this base name.
 pub fn color_target_spec(regs: &Regs, slot: u32) -> Result<TargetSpec, &'static str> {
@@ -104,14 +116,14 @@ pub fn color_target_spec(regs: &Regs, slot: u32) -> Result<TargetSpec, &'static 
         return Err(name::TARGET_UNBOUND);
     }
     let one = |slot: u32| -> Option<(u64, u32, u32, u32, u32)> {
-        let r = |o: u32| ctx_reg(regs, 0x28C60 + 0x3C * slot + o);
-        let info = r(0x10);
+        let info = ctx_reg(regs, color_info_addr(slot));
         if (info >> 2) & 0x1F == 0 {
             return None;
         }
-        let base = ((r(0) as u64) << 8) | ((ctx_reg(regs, 0x28E40 + 4 * slot) as u64 & 0xFF) << 40);
-        let (first, last) = color_view_slices(r(0xC));
-        Some((base, info, first, last, (ctx_reg(regs, 0x28EE0 + 4 * slot) & 0x1FFF) + 1))
+        let [lo, hi, view, attrib3] = color_view_inputs(slot);
+        let base = ((ctx_reg(regs, lo) as u64) << 8) | ((ctx_reg(regs, hi) as u64 & 0xFF) << 40);
+        let (first, last) = color_view_slices(ctx_reg(regs, view));
+        Some((base, info, first, last, (ctx_reg(regs, attrib3) & 0x1FFF) + 1))
     };
     let (base, info, first, last, a3_layers) = one(slot).ok_or(name::TARGET_UNBOUND)?;
     // CB_COLORn_INFO bits 1:0 are ENDIAN (Linux gc_10_3_0_sh_mask.h `CB_COLOR0_INFO__ENDIAN_MASK` 0x3): a swapped colour
@@ -285,7 +297,8 @@ impl NativeImages {
 
 /// Colour slot `slot`'s DCC base (CB_COLORn_DCC_BASE and its high bits, Mesa gfx103.json).
 fn color_dcc_base(regs: &Regs, slot: u32) -> u64 {
-    ((ctx_reg(regs, 0x28C94 + 0x3C * slot) as u64) << 8) | ((ctx_reg(regs, 0x28EA0 + 4 * slot) as u64 & 0xFF) << 40)
+    let [lo, hi] = color_dcc_inputs(slot);
+    ((ctx_reg(regs, lo) as u64) << 8) | ((ctx_reg(regs, hi) as u64 & 0xFF) << 40)
 }
 
 /// The HTILE base (DB_HTILE_DATA_BASE and its high bits, Mesa gfx103.json).
@@ -334,7 +347,7 @@ pub(super) fn dcc_bind(regs: &Regs, slot: u32, t: &TargetSpec) -> MetaBind {
     let size = metaclear::dcc_size(t.width, t.height, t.layers, bytes, t.sw_mode, pipe_aligned, (a3 >> 24) & 3, a3 & (1 << 13) != 0);
     let image_base = |s: u32| ((ctx_reg(regs, 0x28C60 + 0x3C * s) as u64) << 8) | ((ctx_reg(regs, 0x28E40 + 4 * s) as u64 & 0xFF) << 40);
     let shared = (0..8).filter(|&o| o != slot).any(|o| {
-        let oi = ctx_reg(regs, 0x28C70 + 0x3C * o);
+        let oi = ctx_reg(regs, color_info_addr(o));
         (oi >> 2) & 0x1F != 0 && oi & (1 << 28) != 0 && dcc_base(o) == base && image_base(o) != t.base
     });
     let words = [ctx_reg(regs, 0x28C8C + 0x3C * slot), ctx_reg(regs, 0x28C90 + 0x3C * slot)];

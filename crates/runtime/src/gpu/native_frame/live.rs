@@ -1579,7 +1579,7 @@ pub struct First {
 pub struct LiveHoles(Arc<Mutex<HoleLog>>, Option<First>);
 
 impl LiveHoles {
-    fn new(log: Arc<Mutex<HoleLog>>) -> LiveHoles {
+    pub(super) fn new(log: Arc<Mutex<HoleLog>>) -> LiveHoles {
         LiveHoles(log, None)
     }
 }
@@ -3338,7 +3338,7 @@ impl DispatchSink for LiveDispatch {
         verdict
     }
 
-    fn skipped(&mut self, at: &At, addr: u64, regs: &Regs, why: &'static str) {
+    fn skipped(&mut self, at: &At, addr: Option<u64>, regs: &Regs, why: &'static str) {
         let sh = self.shared.clone();
         let _call = InCall::new(&sh.flight, self.slot);
         let mut delta = Unrun { cmd: at.seq, ..Unrun::default() };
@@ -3353,7 +3353,11 @@ impl DispatchSink for LiveDispatch {
             let qa = QueueArena::new(&sh.arena, &self.spine, self.slot);
             let mut cx = Ctx::live_call(Io { arena: &qa, rec: &mut *rec, holes: &mut holes }, &mut self.images, &*sh.shaders, UnrunBook::live_call(&sh.book, &mut delta));
             sh.arm(&mut cx);
-            self.consumer.skipped_before(at, addr, regs, why, &mut cx);
+            if let Some(addr) = addr {
+                self.consumer.skipped_before(at, addr, regs, why, &mut cx);
+            } else {
+                cx.unrun.raise(why);
+            }
         }
         self.images.finish();
         self.images.void_unknown(&delta);
@@ -6212,7 +6216,7 @@ mod tests {
                     if matches!(dispatch.dispatch(&at, &d, 0xd07cc984c3426d63, &regs), Verdict::Skip(_)) {
                         skips += 1;
                     }
-                    dispatch.skipped(&At { seq: 2 * k + 1, ..at }, 0x1234, &regs, "test_skipped");
+                    dispatch.skipped(&At { seq: 2 * k + 1, ..at }, Some(0x1234), &regs, "test_skipped");
                 }
                 (slot, skips)
             }));
@@ -7186,7 +7190,7 @@ mod tests {
         assert_eq!(*log.lock(), vec!["memory_write_unknown".to_string()], "a write only the device knows the extent of");
         // A skipped dispatch (the reader's `skipped`) is the same call.
         log.lock().clear();
-        r.dispatch.lock().skipped(&at, 0x1234, &Regs::new(), "test_skipped");
+        r.dispatch.lock().skipped(&at, Some(0x1234), &Regs::new(), "test_skipped");
         let n = log.lock().iter().filter(|l| *l == "memory_write_unknown").count();
         assert!(n <= 1, "{:?}", log.lock());
     }
@@ -7281,7 +7285,7 @@ mod tests {
         assert!(matches!(v, Verdict::Skip(_)), "{v:?}");
         let d = count::snapshot().since(&base);
         assert_eq!((d.dispatches_clean, d.dispatches_refused), (0, 1));
-        r.dispatch.lock().skipped(&at, 0x4000, &Regs::new(), "rcount_test_pgm");
+        r.dispatch.lock().skipped(&at, Some(0x4000), &Regs::new(), "rcount_test_pgm");
         let d = count::snapshot().since(&base);
         assert_eq!((d.dispatches_clean, d.dispatches_refused, d.draws_clean, d.draws_refused), (0, 2, 0, 0));
     }

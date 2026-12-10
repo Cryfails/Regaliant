@@ -667,6 +667,7 @@ struct Rig {
     ring: u64,
     /// The command number of the next draw.
     seq: u64,
+    live_log: Option<Arc<parking_lot::Mutex<super::super::live::HoleLog>>>,
 }
 
 const PS_INVOKE_DISABLE: u32 = super::super::targetstate::PS_INVOKE_DISABLE;
@@ -718,6 +719,7 @@ fn rig() -> Rig {
         bases_unknown: 0,
         ring: 0,
         seq: 3,
+        live_log: None,
     }
 }
 
@@ -747,9 +749,18 @@ impl Rig {
             predicated,
             instance_ids,
         };
-        let io = Io { arena: &self.arena, rec: &mut self.rec, holes: &mut self.holes };
+        let mut live_holes = self.live_log.clone().map(super::super::live::LiveHoles::new);
+        let holes: &mut dyn HoleSink = match &mut live_holes {
+            Some(holes) => holes,
+            None => &mut self.holes,
+        };
+        let io = Io { arena: &self.arena, rec: &mut self.rec, holes };
+        let shared = seam::LiveBook::default();
+        let mut delta = Unrun { cmd: at.seq, ..Unrun::default() };
         let mut cx = if let Some(book) = &self.live_book {
             Ctx::live_call(io, &mut self.imgs, &self.store, seam::UnrunBook::live_call(book, &mut self.unrun))
+        } else if self.live_log.is_some() {
+            Ctx::live_call(io, &mut self.imgs, &self.store, seam::UnrunBook::live_call(&shared, &mut delta))
         } else if self.live {
             Ctx::live(io, &mut self.imgs, &self.store)
         } else {
@@ -3700,6 +3711,239 @@ fn draw_index_2_is_the_offset_draw_over_the_index_base_it_carries() {
 }
 
 #[test]
+fn cp3resid4_draw_with_cleared_color_control_matches_the_programmed_draw() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let programmed = index_regs(0);
+    let mut cleared = programmed.clone();
+    let color_control = 0x28808;
+    let color_index = (color_control - 0x28000) / 4;
+    cleared.clear_context();
+    // Replay the fixture's explicit state, leaving CB_COLOR_CONTROL at its AGC clear value.
+    for (i, &v) in programmed.ctx.iter().enumerate() {
+        if i as u32 != color_index {
+            cleared.set(Space::Ctx, i as u32, v);
+        }
+    }
+    assert_eq!(cleared.ctx, programmed.ctx);
+    assert!(cleared.proven_addr(color_control));
+
+    let mut ordinary = indexed_rig();
+    assert_eq!(ordinary.offset2(&programmed, 64, 0, 6), Verdict::Done);
+    ordinary.close();
+    let log = ordinary.take();
+    assert_eq!(count(&log, "draw_indexed"), 1);
+    let mut resolved = indexed_rig();
+    assert_eq!(resolved.offset2(&cleared, 64, 0, 6), Verdict::Done);
+    resolved.close();
+    assert_eq!(resolved.take(), log);
+
+    cleared.unprove_addr(color_control);
+    assert_eq!(resolved.offset2(&cleared, 64, 0, 6), Verdict::Skip("register_unwritten:CB_COLOR_CONTROL"));
+}
+
+#[test]
+fn cp3resid3_successful_live_draw_leaves_the_hole_log_empty() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let mut regs = index_regs(0);
+    let address = 0x28408;
+    let label = "register_queue_start_default:VGT_INDX_OFFSET";
+    let first = Regs::fresh();
+    let index = (address - 0x28000) / 4;
+    assert!(first.proof.start_test(index));
+    assert_eq!(regs.by_addr(address), first.by_addr(address));
+    regs.unprove_addr(address);
+    regs.proof.ctx_start = first.proof.ctx_start;
+    regs.proof.start_live = true;
+
+    let mut live = indexed_rig();
+    let hole_log = Arc::new(parking_lot::Mutex::new(super::super::live::HoleLog::default()));
+    live.live_log = Some(hole_log.clone());
+    assert_eq!(live.offset2(&regs, 64, 0, 6), Verdict::Done);
+    live.close();
+    assert!(live.take().iter().any(|event| event.starts_with("draw_indexed")));
+    assert_eq!(hole_log.lock().take().values().sum::<u64>(), 0);
+
+    let mut replay = indexed_rig();
+    assert_eq!(replay.offset2(&regs, 64, 0, 6), Verdict::Done);
+    assert_eq!(replay.holes.0.iter().filter(|hole| hole.name == label).count(), 1);
+
+    regs.unprove_addr(address);
+    let reason = "register_unwritten:VGT_INDX_OFFSET";
+    assert_eq!(live.offset2(&regs, 64, 0, 6), Verdict::Skip(reason));
+    assert_eq!(hole_log.lock().take().get(reason), Some(&1));
+}
+
+#[test]
+fn cp3resid_real_indexed_issue_refuses_lost_proof_for_every_draw_form() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let (lo, hi) = (INDEX_AT as u32, (INDEX_AT >> 32) as u32);
+    for (addr, reason) in [
+        (0x28408, "register_unwritten:VGT_INDX_OFFSET"),
+        (0x28A94, "register_unwritten:VGT_MULTI_PRIM_IB_RESET_EN"),
+    ] {
+        for form in 0..5 {
+            let (mut rig, mut regs) = (indexed_rig(), index_regs(0));
+            let issue = |r: &mut Rig, regs: &Regs| match form {
+                0 => r.draw(regs, op::DRAW_INDEX_2, &[64, lo, hi, 6, 0], 1, false),
+                1 => r.offset2(regs, 64, 0, 6),
+                2 => r.indexed_indirect(regs, 0x40),
+                3 => r.multi_indexed(regs, 0x40, 0, 3, 20),
+                _ => r.draw_ids(regs, op::DRAW_INDEX_2, &[64, lo, hi, 6, 0], 3, false, Some(0)),
+            };
+            for stale in [0, 2] {
+                set(&mut regs, addr, stale);
+                regs.unprove_addr(addr);
+                assert_eq!(issue(&mut rig, &regs), Verdict::Skip(reason), "form {form}, bits {stale}");
+                assert!(!rig.take().iter().any(|l| l.starts_with("draw") || l.starts_with("bind_index")));
+            }
+            // Use a clean issue rig: refused commands can taint later consumers.
+            let mut rig = indexed_rig();
+            set(&mut regs, addr, 0);
+            assert_eq!(issue(&mut rig, &regs), Verdict::Done, "form {form}");
+            rig.close();
+            assert!(rig.take().iter().any(|l| l.starts_with("draw_indexed")), "form {form}");
+        }
+    }
+    let mut regs = index_regs(0);
+    set(&mut regs, 0x28408, 1);
+    assert_eq!(indexed_rig().offset2(&regs, 64, 0, 6), Verdict::Skip(refusal::INDEX_OFFSET_UNSUPPORTED));
+    assert!(matches!(
+        indexed_rig().draw(&regs, op::DRAW_INDEX_MULTI_AUTO, &[1, 0], 1, false),
+        Verdict::SkipDetail(refusal::DRAW_OPCODE_UNSUPPORTED, _)
+    ));
+    set(&mut regs, 0x28A94, 2);
+    let mut rig = indexed_rig();
+    assert_eq!(rig.auto(&regs), Verdict::Skip("vgt_state_unproven:VGT_MULTI_PRIM_IB_RESET_EN"));
+    regs.unprove_addr(0x28A94);
+    regs.unprove_addr(0x28408);
+    assert_eq!(indexed_rig().auto(&regs), Verdict::Done);
+    assert_eq!(indexed_rig().array_indirect(&regs, 0x40), Verdict::Done);
+}
+
+#[test]
+fn cp3resid_index_restart_and_zero_only_values_have_named_dispositions() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let reason = "vgt_state_unproven:VGT_MULTI_PRIM_IB_RESET_EN";
+    for unsupported in (1..32).map(|bit| 1u32 << bit) {
+        for enabled in 0..=1 {
+            let mut regs = index_regs(0);
+            set(&mut regs, 0x28A94, unsupported | enabled);
+            regs.unprove_addr(0x2840C);
+            assert_eq!(indexed_rig().offset2(&regs, 64, 0, 6), Verdict::Skip(reason));
+        }
+    }
+    for (ty, sentinel) in [(0, 0xffff), (1, 0xffff_ffff)] {
+        let mut regs = index_regs(ty);
+        regs.set(Space::Uc, 0x242, 6);
+        set(&mut regs, 0x28A94, 1);
+        set(&mut regs, 0x2840C, sentinel);
+        assert_eq!(indexed_rig().offset2(&regs, 64, 0, 6), Verdict::Done);
+        regs.unprove_addr(0x2840C);
+        assert_eq!(indexed_rig().offset2(&regs, 64, 0, 6),
+            Verdict::Skip("register_unwritten:VGT_MULTI_PRIM_IB_RESET_INDX"));
+        set(&mut regs, 0x28A94, 0);
+        assert_eq!(indexed_rig().offset2(&regs, 64, 0, 6), Verdict::Done);
+    }
+    for (addr, unproven, bad) in [
+        (0x28400, "register_unwritten:VGT_MAX_VTX_INDX", "vgt_state_unproven:VGT_MAX_VTX_INDX"),
+        (0x28404, "register_unwritten:VGT_MIN_VTX_INDX", "vgt_state_unproven:VGT_MIN_VTX_INDX"),
+        (0x28A14, "register_unwritten:VGT_HOS_CNTL", "vgt_state_unproven:VGT_HOS_CNTL"),
+        (0x30928, "register_unwritten:GE_INDX_OFFSET", "vgt_state_unproven:GE_INDX_OFFSET"),
+    ] {
+        let mut regs = index_regs(0);
+        for bit in 0..32 {
+            assert!(regs.write_by_addr(addr, 1 << bit));
+            assert_eq!(indexed_rig().auto(&regs), Verdict::Skip(bad), "{addr:#x} bit {bit}");
+        }
+        regs.unprove_addr(addr);
+        assert_eq!(indexed_rig().auto(&regs), Verdict::Skip(unproven));
+        assert!(regs.write_by_addr(addr, 0));
+        assert_eq!(indexed_rig().auto(&regs), Verdict::Done);
+    }
+}
+
+#[test]
+fn cp3resid_cb_resolve_proves_surfaces_with_geometry_and_shaders_unavailable() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let mut regs = Regs::new();
+    for (slot, samples_log2) in [(0, 2), (1, 0)] {
+        let base = 0x28c60 + 0x3c * slot;
+        set(&mut regs, base, 0x1000 + slot * 0x1000);
+        set(&mut regs, base + 0x10, 10 << 2);
+        set(&mut regs, base + 0x14, samples_log2 << 12 | samples_log2 << 15);
+        set(&mut regs, 0x28ec0 + 4 * slot, (255 << 14) | 127);
+        set(&mut regs, 0x28ee0 + 4 * slot, 27 << 14);
+    }
+    set(&mut regs, targets::CB_COLOR_CONTROL, 0x00cc0030);
+    set(&mut regs, 0x28238, 0xf0);
+    regs.unprove(Space::Sh);
+    regs.unprove(Space::Uc);
+    regs.unprove_addr(0x28408);
+    regs.unprove_addr(0x28a94);
+    for (addr, why) in [(0x28c74, "register_unwritten:CB_COLOR0_ATTRIB"), (0x28784, "register_unwritten:CB_BLEND1_CONTROL")] {
+        let mut missing = regs.clone();
+        missing.unprove_addr(addr);
+        let mut r = rig();
+        assert_eq!(r.auto(&missing), Verdict::Skip(why));
+        assert!(!r.take().iter().any(|event| event.starts_with("begin") || event.starts_with("color_target")));
+    }
+    let mut r = rig();
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    let events = r.take();
+    assert_eq!(count(&events, "color_target"), 2);
+    assert_eq!(count(&events, "begin"), 1);
+    assert_eq!(count(&events, "draw"), 0);
+
+    // The fixed resolve still validates POPS fields. Valid fields do not require an interlock on a draw with no fragments.
+    for samples in 0..=7 {
+        let mut ordered = regs.clone();
+        set(&mut ordered, targets::DB_SHADER_CONTROL, (1 << 16) | (samples << 20));
+        let mut resolve = rig();
+        assert!(!resolve.pixel_interlock.get());
+        if samples > 4 {
+            // Refusal reporting can ask about stages even when the resolve itself uses none.
+            *resolve.script.borrow_mut() = Some(Err("no_stages_for_resolve"));
+        }
+        let verdict = resolve.auto(&ordered);
+        let events = resolve.take();
+        if samples <= 4 {
+            assert_eq!(verdict, Verdict::Done, "POPS sample encoding {samples}");
+            assert_eq!(count(&events, "color_target"), 2);
+            assert_eq!(count(&events, "draw"), 0);
+        } else {
+            assert_eq!(verdict, Verdict::Skip(targets::refusal::POPS_OVERLAP_SAMPLES_RESERVED));
+            assert!(events.is_empty());
+        }
+    }
+
+    // Use an actual queue-start default in the resolve's applied inputs.
+    let address = 0x28758;
+    let start = Regs::fresh();
+    assert!(start.proof.start_test((address - 0x28000) / 4));
+    assert_eq!(regs.by_addr(address), start.by_addr(address));
+    regs.unprove_addr(address);
+    regs.proof.ctx_start = start.proof.ctx_start;
+    regs.proof.start_live = true;
+
+    let mut live = rig();
+    let hole_log = Arc::new(parking_lot::Mutex::new(super::super::live::HoleLog::default()));
+    live.live_log = Some(hole_log.clone());
+    assert_eq!(live.auto(&regs), Verdict::Done);
+    assert_eq!(count(&live.take(), "color_target"), 2);
+    assert!(hole_log.lock().take().is_empty());
+
+    let mut replay = rig();
+    let label = "register_queue_start_default:SX_BLEND_OPT_EPSILON";
+    assert_eq!(replay.auto(&regs), Verdict::Done);
+    assert_eq!(replay.holes.0.iter().filter(|hole| hole.name == label).count(), 1);
+
+    regs.unprove_addr(address);
+    let reason = "register_unwritten:SX_BLEND_OPT_EPSILON";
+    assert_eq!(live.auto(&regs), Verdict::Skip(reason));
+    assert_eq!(hole_log.lock().take().get(reason), Some(&1));
+}
+
+#[test]
 fn a_restart_with_the_reset_index_of_the_width_is_the_vulkan_restart() {
     let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let mut r = indexed_rig();
@@ -5104,7 +5348,7 @@ fn a_command_blocked_by_an_unrun_writer_that_also_misses_the_store_lists_both_re
 /// A buffer store of a refused stage's code: V# words given as constants (base 0x100100, stride 4, 16 records).
 fn code_buffer_store() -> CodeStore {
     use rdna::analysis::{Prov, ResKind};
-    CodeStore { kind: ResKind::Buffer, proven_extent: None, dwords: vec![Prov::Const(0x10_0100), Prov::Const(4 << 16), Prov::Const(16), Prov::Const(0)], user: [0; 32], code_base: 0 }
+    CodeStore { kind: ResKind::Buffer, proven_extent: None, dwords: vec![Prov::Const(0x10_0100), Prov::Const(4 << 16), Prov::Const(16), Prov::Const(0)], user: Vec::new(), code_base: 0 }
 }
 
 #[test]
@@ -5139,7 +5383,7 @@ fn a_skipped_draw_whose_stages_did_not_prepare_is_bounded_by_what_its_code_write
     let mut r = refused();
     r.auto(&regs);
     assert_eq!(r.unrun.unknown, 1, "{:?}", r.unrun.why);
-    let pointer = CodeStore { kind: rdna::analysis::ResKind::Global, proven_extent: None, dwords: vec![rdna::analysis::Prov::Const(0x1000), rdna::analysis::Prov::Const(0)], user: [0; 32], code_base: 0 };
+    let pointer = CodeStore { kind: rdna::analysis::ResKind::Global, proven_extent: None, dwords: vec![rdna::analysis::Prov::Const(0x1000), rdna::analysis::Prov::Const(0)], user: Vec::new(), code_base: 0 };
     CODE_ONLY.with(|c| *c.borrow_mut() = Some(Ok(vec![pointer])));
     let mut r = refused();
     r.auto(&regs);

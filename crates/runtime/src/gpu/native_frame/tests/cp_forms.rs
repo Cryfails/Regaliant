@@ -1,9 +1,8 @@
 //! Rule tests of the command processor's packet forms (parts cp1 and cp3 of the owner's lists): the register packets of one dword, INDEX_BASE,
 //! INDEX_BUFFER_SIZE and NUM_INSTANCES read back, every WRITE_DATA form (memory with one, two and more values, with and without address
-//! increment; a register with one value, several, and no increment) and the packet fetch of a buffer read as it executes.
+//! increment; a register with one value, a fixed address, or an incrementing address) and the packet fetch of a buffer read as it executes.
 //!
-//! No new rule: each case pins what the reader does today against its primary source, with one case of the same stream where the rule must
-//! change nothing. Cost: none in the frame path (test code only).
+//! These fixtures pin packet behavior against the primary sources, including refused forms and unchanged memory writes.
 //!
 //! Primary text (PAL `gfx9_plus_merged_f32_pfp_pm4_packets.h`):
 //! * `PM4_PFP_WRITE_DATA` ordinal2 `dst_sel` bits 11:8 (`PFP_WRITE_DATA_dst_sel_enum`: 0 mem_mapped_register, 2 tc_l2, 5 memory) and `addr_incr`
@@ -138,10 +137,11 @@ fn cp_forms_write_data_to_memory_forms_and_which_of_them_are_labels() {
             rig.run(&write_data(dst, *no_incr, at, values));
             let what = format!("dst {dst} no_incr {no_incr} values {values:x?}");
             assert_eq!(words_at(&rig, at, 8), window.to_vec(), "{what}");
-            assert_eq!(rig.counts().write_data, 1, "{what}");
-            assert_eq!(rig.counts().labels, *label as u64, "{what}");
+            assert_eq!(rig.counts().write_data, u64::from(!values.is_empty()), "{what}");
+            assert_eq!(rig.counts().labels, u64::from(*label), "{what}");
             assert_eq!(rig.reader.book.known(at), *label, "{what}");
-            assert!(rig.reader.skips.is_empty(), "{what}: {:?}", rig.reader.skips);
+            let expected = if values.is_empty() { vec![(name::WRITE_DATA_ZERO_TRANSFER_UNPROVEN.to_owned(), 1)] } else { vec![] };
+            assert_eq!(named_skips(&rig), expected, "{what}");
         }
     }
     // A long run (past the 32 payload dwords the walk fetches): consecutive words in order with the increment, the last one at the address without.
@@ -157,29 +157,54 @@ fn cp_forms_write_data_to_memory_forms_and_which_of_them_are_labels() {
     assert_eq!((fixed.counts().labels, fixed.reader.skips.is_empty()), (0, true));
 }
 
-/// WRITE_DATA to a register (destination 0): one value, several values to consecutive registers, and several values without increment all to the
-/// one register (the last stays, its neighbours do not change); the context, SH and UCONFIG windows by byte address. No label.
+/// Both selectors work for a single value. Several values either hold the one
+/// MMIO destination or advance to consecutive DWORD registers.
 #[test]
 fn cp_forms_write_data_to_a_register_one_value_several_and_no_increment() {
-    let windows: [(u32, Space); 3] = [(CTX_BASE, Space::Ctx), (SH_BASE, Space::Sh), (UC_BASE, Space::Uc)];
+    let windows = [(CTX_BASE, Space::Ctx), (SH_BASE, Space::Sh), (UC_BASE, Space::Uc)];
+    let cases: [&[u32]; 4] = [&[], &[0xb1], &[0xb1, 0xb2], &[0xb1, 0xb2, 0xb3, 0xb4]];
+    let r = 5; // An odd DWORD index is valid.
     for (base, space) in windows {
-        let reg = |index: u32| base + 4 * index;
-        let r = 5u32;
-        // One value.
-        let mut one = Rig::new();
-        one.run(&write_data(0, false, reg(r) as u64, &[0xB1]));
-        assert_eq!([one.reader.reg(space, r - 1), one.reader.reg(space, r), one.reader.reg(space, r + 1)], [0, 0xB1, 0], "{space:?}");
-        // Three values with the increment: consecutive registers.
-        let mut inc = Rig::new();
-        inc.run(&write_data(0, false, reg(r) as u64, &[0xB1, 0xB2, 0xB3]));
-        assert_eq!((r - 1..=r + 3).map(|i| inc.reader.reg(space, i)).collect::<Vec<_>>(), vec![0, 0xB1, 0xB2, 0xB3, 0], "{space:?}");
-        // Three values without it: every one goes to the one register, the last stays.
-        let mut fixed = Rig::new();
-        fixed.run(&write_data(0, true, reg(r) as u64, &[0xB1, 0xB2, 0xB3]));
-        assert_eq!((r - 1..=r + 3).map(|i| fixed.reader.reg(space, i)).collect::<Vec<_>>(), vec![0, 0xB3, 0, 0, 0], "{space:?}");
-        for rig in [&one, &inc, &fixed] {
-            assert_eq!((rig.counts().write_data, rig.counts().labels), (1, 0), "{space:?}");
-            assert!(rig.reader.skips.is_empty(), "{:?}", rig.reader.skips);
+        for fixed in [false, true] {
+            for values in cases {
+                let addr = u64::from(base / 4 + r);
+                let mut rig = Rig::new();
+                let before = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66];
+                let window = r - 1..=r + 4;
+                for (i, value) in window.clone().zip(before) {
+                    rig.reader.regs.set(space, i, value);
+                    if i % 2 != 0 {
+                        rig.reader.regs.unprove_addr(base + 4 * i);
+                    }
+                }
+                let proof = rig.reader.regs.proof.clone();
+                // The following register packet must still run after any refusal.
+                let next = write_data(0, false, addr + 8, &[0x44]);
+                rig.run(&cat(&[write_data(0, fixed, addr, values), next]));
+                let mut expected = before;
+                let written = if let Some(&last) = values.last() {
+                    if fixed {
+                        expected[1] = last;
+                        1
+                    } else {
+                        expected[1..1 + values.len()].copy_from_slice(values);
+                        values.len() as u32
+                    }
+                } else {
+                    0
+                };
+                if values.is_empty() {
+                    assert_eq!(named_skips(&rig), vec![(name::WRITE_DATA_ZERO_TRANSFER_UNPROVEN.to_owned(), 1)]);
+                } else {
+                    assert!(rig.reader.skips.is_empty());
+                }
+                for (i, value) in window.zip(expected) {
+                    assert_eq!(rig.reader.reg(space, i), value);
+                    assert_eq!(rig.reader.regs.proven(space, i), (r..r + written).contains(&i) || proof.test(space, i));
+                }
+                assert_eq!(rig.reader.reg(space, r + 8), 0x44);
+                assert_eq!((rig.counts().write_data, rig.counts().labels), (1 + u64::from(!values.is_empty()), 0));
+            }
         }
     }
 }

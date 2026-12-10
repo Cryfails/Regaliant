@@ -374,13 +374,13 @@ fn fin(r: f32) -> Result<f32, &'static str> {
 impl VsPos {
     /// The four components of vertex `vid`'s position for the draw's user data. Pure; at most [`MAX_NODES`] operations. A fetch of
     /// memory is refused (`cover_vs_load`): see [`VsPos::eval_with`].
-    pub fn eval(&self, vid: u32, user: &[u32; 32]) -> Result<[Val; 4], &'static str> {
+    pub fn eval(&self, vid: u32, user: &[u32]) -> Result<[Val; 4], &'static str> {
         self.eval_with(vid, user, None)
     }
 
     /// [`VsPos::eval`] with the memory a typed fetch reads (`mem`; None: a fetch is `cover_vs_load`). A fetch is read once for its
     /// four components.
-    pub fn eval_with(&self, vid: u32, user: &[u32; 32], mem: Option<&dyn FetchMem>) -> Result<[Val; 4], &'static str> {
+    pub fn eval_with(&self, vid: u32, user: &[u32], mem: Option<&dyn FetchMem>) -> Result<[Val; 4], &'static str> {
         let mut vals = [Val { bits: 0, err: 0.0 }; MAX_NODES];
         // The records of the fetches met so far; a fetch node's value is the number of its record.
         let mut recs = [[Val { bits: 0, err: 0.0 }; 4]; MAX_FETCH];
@@ -389,7 +389,7 @@ impl VsPos {
             vals[k] = match *n {
                 Node::Const(c) => Val { bits: c, err: 0.0 },
                 Node::Vid => Val { bits: vid, err: 0.0 },
-                Node::User(n) => Val { bits: user[usize::from(n) & 31], err: 0.0 },
+                Node::User(n) => Val { bits: *user.get(usize::from(n)).ok_or(name::VS_INPUT)?, err: 0.0 },
                 Node::Op(op, [a, b, c]) => eval_op(op, vals[usize::from(a)], vals[usize::from(b)], vals[usize::from(c)])?,
                 Node::Fetch(f) => {
                     if made >= MAX_FETCH {
@@ -1493,7 +1493,7 @@ impl Raster {
 pub struct Draw<'a> {
     pub vs: &'a VsPos,
     /// The vertex stage's user data words (`stagedecode::vertex_user`).
-    pub user: &'a [u32; 32],
+    pub user: &'a [u32],
     pub vertices: u32,
     pub instances: u32,
     pub raster: &'a Raster,

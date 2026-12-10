@@ -168,7 +168,7 @@ fn a_pair_table_of_the_rows_registers_is_named_like_a_set() {
         regs.dedup();
         let table: Vec<(u32, u32)> = regs.iter().map(|&(i, _)| (i, 0xA000_0000 | i)).collect();
         let mut by_pairs = Regs::new();
-        assert_eq!(apply_pairs(&mut by_pairs, space, table.len(), |i| table[i]), 0);
+        assert!(by_pairs.apply_pairs(space, &table));
         let mut by_set = Regs::new();
         for &(i, v) in &table {
             assert!(by_set.set(space, i, v));
@@ -199,7 +199,7 @@ fn a_submission_names_the_rows_registers_once_whatever_the_route() {
     let first = [
         pkt(op::SET_SH_REG, &[0x21A, 1]),
         pkt(op::LOAD_SH_REG_INDEX, &[table as u32, (table >> 32) as u32, 1]),
-        pkt(op::WRITE_DATA, &[0, 0x283C0, 0, 3]),
+        pkt(op::WRITE_DATA, &[0, 0x283C0 / 4, 0, 3]),
         pkt(op::SET_UCONFIG_REG, &[0x384, 0]),
     ]
     .concat();

@@ -26,6 +26,9 @@
 //!   resident one is legal. Copies into a sparse image need no complete bind (the VUIDs of `vkCmdCopyBufferToImage` ask completeness only "If dstImage
 //!   is non-sparse").
 //!
+//! Multisampled images (piece prtb8msaa): the ask carries the image's sample count; the feature, the format query and the creation limits are those of that count
+//! (`ask_kind`, `CtxProbe`), each asked once per key as for any image.
+//!
 //! Per-frame cost: none. One `Arena::non_resident_spans` call per image made (a plain image: one binary search); everything else only for an image
 //! that is made sparse, once: one sparse requirements query, one walk of the spans, one page request and one bind list queued.
 
@@ -48,6 +51,9 @@ pub struct Ask {
     /// The image's create flags as they will be passed, the sparse bits included.
     pub flags: vk::ImageCreateFlags,
     pub volume: bool,
+    /// The image's sample count (`VkImageCreateInfo::samples`): 1 for every image but a multisampled one (`msaaimg`). It picks the residency feature
+    /// (`offer::kind_of`), the format query and the creation limits.
+    pub samples: vk::SampleCountFlags,
     pub width: u32,
     pub height: u32,
     /// The image's depth in slices (1 for a 2D image): the 3D creation limit `maxExtent.depth` covers it.
@@ -72,11 +78,19 @@ pub trait Probe {
 /// The offer and the probe against one ask: Ok, or the name of the first thing the device lacks (in the order the spec's rules come: the
 /// features, a queue family, strict reads: `SparseOffer::fallback`, prtb1dev; then the format).
 pub fn check_offer(offer: &SparseOffer, ask: &Ask, probe: &mut dyn Probe) -> Result<(), &'static str> {
-    let kind = if ask.volume { ImageKind::Image3D } else { ImageKind::Image2D };
+    let kind = ask_kind(ask)?;
     if let Some(n) = offer.fallback(kind) {
         return Err(n);
     }
     probe.support(ask)
+}
+
+/// The kind of sparse image the ask is: the feature that allows `VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT` on it (Vulkan, `VkPhysicalDeviceFeatures`:
+/// `sparseResidencyImage2D` "partially resident 2D images with 1 sample per pixel", `sparseResidencyImage3D`, `sparseResidency2Samples`, `4Samples`,
+/// `8Samples`, `16Samples` "2D images with 2 samples per pixel" ...). A multisampled image takes the feature of its own count (`offer::kind_of`); a count with
+/// no feature (32, 64) or a 3D image with several samples is `prt_sparse_unsupported`. Pure: the answer is the ask's and the offer's, no card key.
+pub fn ask_kind(ask: &Ask) -> Result<ImageKind, &'static str> {
+    offer::kind_of(if ask.volume { vk::ImageType::TYPE_3D } else { vk::ImageType::TYPE_2D }, ask.samples)
 }
 
 /// What the creation rule says of an image before the device is asked to make it.
@@ -242,14 +256,15 @@ pub struct CtxProbe<'a> {
 }
 
 /// The creation limits of a (format, usage, flags, 3D) as the device reports them: the smaller of `maxExtent.width` and `maxExtent.height`,
-/// `maxExtent.depth`, `maxArrayLayers`, `maxMipLevels`; None when the device cannot make the image at all.
-type ProbeMemo = HashMap<(i32, u32, u32, bool), Option<(u32, u32, u32, u32)>>;
+/// `maxExtent.depth`, `maxArrayLayers`, `maxMipLevels`, and the sample counts the combination is made with (`sampleCounts`); None when the device
+/// cannot make the image at all.
+type ProbeMemo = HashMap<(i32, u32, u32, bool), Option<((u32, u32, u32, u32), vk::SampleCountFlags)>>;
 
 impl CtxProbe<'_> {
-    /// The format's sparse entries for `ask` (single sample), or the name of the dense route.
+    /// The format's sparse entries for `ask` (at the ask's sample count: the block shape of a multisampled image is its own), or the name of the dense route.
     pub fn entries(&mut self, ask: &Ask) -> Result<Vec<FormatEntry>, &'static str> {
         let ty = if ask.volume { vk::ImageType::TYPE_3D } else { vk::ImageType::TYPE_2D };
-        crate::gpu::vk::ctx().sparse_format_entries(ask.format, ty, vk::SampleCountFlags::TYPE_1, ask.usage, ask.flags & !(vk::ImageCreateFlags::SPARSE_BINDING | vk::ImageCreateFlags::SPARSE_RESIDENCY))
+        crate::gpu::vk::ctx().sparse_format_entries(ask.format, ty, ask.samples, ask.usage, ask.flags & !(vk::ImageCreateFlags::SPARSE_BINDING | vk::ImageCreateFlags::SPARSE_RESIDENCY))
     }
 }
 
@@ -260,12 +275,22 @@ impl Probe for CtxProbe<'_> {
         let ty = if ask.volume { vk::ImageType::TYPE_3D } else { vk::ImageType::TYPE_2D };
         let lim = *self.memo.entry((ask.format.as_raw(), ask.usage.as_raw(), ask.flags.as_raw(), ask.volume)).or_insert_with(|| {
             let f = unsafe { c.instance.get_physical_device_image_format_properties(c.pdev, ask.format, ty, vk::ImageTiling::OPTIMAL, ask.usage, ask.flags) }.ok()?;
-            Some((f.max_extent.width.min(f.max_extent.height), f.max_extent.depth, f.max_array_layers, f.max_mip_levels))
+            Some(((f.max_extent.width.min(f.max_extent.height), f.max_extent.depth, f.max_array_layers, f.max_mip_levels), f.sample_counts))
         });
         match lim {
-            Some(l) => within_limits(l, ask),
+            Some((l, counts)) => within_limits(l, ask).and_then(|()| samples_listed(counts, ask)),
             None => Err(name::PRT_SPARSE_FORMAT_UNSUPPORTED),
         }
+    }
+}
+
+/// The ask's sample count against the counts the device lists for the combination (`VkImageFormatProperties::sampleCounts`, which for an image of more
+/// than one sample must list the count: Vulkan, `VkImageCreateInfo::samples`). A count the device does not list makes no sparse image of it.
+pub fn samples_listed(counts: vk::SampleCountFlags, ask: &Ask) -> Result<(), &'static str> {
+    if counts.contains(ask.samples) {
+        Ok(())
+    } else {
+        Err(name::PRT_SPARSE_FORMAT_UNSUPPORTED)
     }
 }
 
@@ -312,7 +337,7 @@ mod tests {
         SparseOffer { binding: true, image2d: true, image3d: true, strict: true, std2d_shape: true, queue_family: Some(0), ..Default::default() }
     }
     fn ask(format: vk::Format, usage: vk::ImageUsageFlags, flags: vk::ImageCreateFlags) -> Ask {
-        Ask { format, usage, flags: sparse_flags(flags), volume: false, width: 128, height: 128, depth: 1, layers: 192, levels: 8 }
+        Ask { format, usage, flags: sparse_flags(flags), volume: false, samples: vk::SampleCountFlags::TYPE_1, width: 128, height: 128, depth: 1, layers: 192, levels: 8 }
     }
     const SAMPLED: vk::ImageUsageFlags = vk::ImageUsageFlags::SAMPLED;
 

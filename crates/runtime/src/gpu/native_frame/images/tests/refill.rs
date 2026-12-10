@@ -103,6 +103,8 @@ fn entry(base: u64, layout: NativeLayout, format: vk::Format, made: Made, levels
         stencil_absorbed: false,
         stencil_tiled: false,
         stencil_sw_mode: 0,
+        samples: 1,
+        msaa_storage: false,
     }
 }
 

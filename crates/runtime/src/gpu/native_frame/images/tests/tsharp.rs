@@ -49,7 +49,7 @@ fn texture_spec_names_what_it_cannot_map() {
     let v = texture_spec(&with(3, (good()[3] & 0x0fff_ffff) | (10 << 28))).unwrap();
     assert_eq!((v.dim, v.depth, v.layers, v.levels), (Dim::D3, 1, 1, 1));
     assert_eq!(v.layout.as_ref().unwrap().slice_size, 64 * 32 * 16 * 4);
-    for ty in [0u32, 1, 8, 12, 14, 15] {
+    for ty in [0u32, 1, 8, 12] {
         assert_eq!(n(with(3, (good()[3] & 0x0fff_ffff) | (ty << 28))), name::TEXTURE_TYPE, "type {ty}");
     }
     // A format with no Vulkan format; a selector the view cannot express (2); a base that is zero.
@@ -140,7 +140,7 @@ fn resource_level_bit_changes_nothing_else() {
     let s = texture_spec(&asset).unwrap();
     assert_eq!((s.format, s.dim, s.levels, (s.t.width, s.t.height)), (vk::Format::R8G8B8A8_UNORM, Dim::D2, 11, (1024, 1024)));
     for level in [0, 1] {
-        assert_eq!(texture_spec(&tsharp(14, 56, (256, 256), (0, 0, 0), false, level)).unwrap_err(), name::TEXTURE_TYPE);
+        assert_eq!(texture_spec(&tsharp(8, 56, (256, 256), (0, 0, 0), false, level)).unwrap_err(), name::TEXTURE_TYPE);
     }
 }
 
@@ -273,25 +273,33 @@ fn a_volume_is_sized_by_the_thick_block_of_the_address_library() {
     assert_eq!(texture_bytes(&volume(0x1000_0000, 4, 9)), Ok(GuestRange { base: 0x1000_0000, len: 256 * 256 * 16 * 4 }));
     assert_eq!(texture_bytes(&volume(0x1000_0000, 16, 9)), Ok(GuestRange { base: 0x1000_0000, len: 256 * 256 * 16 * 4 }));
     assert_eq!(texture_bytes(&volume(0x1000_0000, 17, 9)), Ok(GuestRange { base: 0x1000_0000, len: 256 * 256 * 32 * 4 }));
-    // The 4 KiB S mode has the same rule but is not covered.
-    assert_eq!(texture_bytes(&volume(0x1000_0000, 4, 5)), Err(name::TEXTURE_3D_MODE));
-    // Every other mode, a second level and a missing base are refused by name.
-    assert_eq!(texture_bytes(&volume(0x1000_0000, 4, 25)), Err(name::TEXTURE_3D_MODE));
-    assert_eq!(texture_bytes(&volume(0x1000_0000, 4, 27)), Err(name::TEXTURE_3D_MODE));
+    // The 4 KiB S mode (5) has the same rule with a 4 KiB block: 8x16x8 elements of 4 bytes, so 4 slices round up to 8. The XOR S mode
+    // (25) has the 64 KiB block of mode 9; the thin Z_X and R_X modes (24, 27) the 2D block of 128x128 elements with a depth of 1.
+    assert_eq!(texture_bytes(&volume(0x1000_0000, 4, 5)), Ok(GuestRange { base: 0x1000_0000, len: 256 * 256 * 8 * 4 }));
+    assert_eq!(texture_bytes(&volume(0x1000_0000, 4, 25)), Ok(GuestRange { base: 0x1000_0000, len: 256 * 256 * 16 * 4 }));
+    assert_eq!(texture_bytes(&volume(0x1000_0000, 4, 27)), Ok(GuestRange { base: 0x1000_0000, len: 256 * 256 * 4 * 4 }));
+    // A 2D-only mode and a missing base are refused by name; a second level is laid out (`for_game_3d`: the whole chain of the volume), and a
+    // level range that runs backwards is the mip range refusal as for any T#.
+    assert_eq!(texture_bytes(&volume(0x1000_0000, 4, 6)), Err(name::TEXTURE_3D_MODE));
     let mut two = volume(0x1000_0000, 4, 9);
     two[5] |= 1 << 4;
-    assert_eq!(texture_bytes(&two), Err(name::TEXTURE_3D_MIPS));
+    let two_len = NativeLayout::for_game_3d(&SurfaceDesc { sw_mode: 9, format: 56, width: 256, height: 256, levels: 2, slices: 4, linear_pitch: None }).unwrap().slice_size;
+    assert_eq!(texture_bytes(&two), Ok(GuestRange { base: 0x1000_0000, len: two_len }));
+    assert!(two_len > 256 * 256 * 16 * 4);
     let mut based = volume(0x1000_0000, 4, 9);
     based[3] |= 1 << 12;
-    assert_eq!(texture_bytes(&based), Err(name::TEXTURE_3D_MIPS));
+    assert_eq!(texture_bytes(&based), Err(name::TEXTURE_MIPS));
     assert_eq!(texture_bytes(&volume(0, 4, 9)), Err(name::TEXTURE_BASE));
     // The read path makes a volume of the same T#, and refuses by the same names.
     let s = texture_spec(&volume(0x1000_0000, 4, 9)).unwrap();
     assert_eq!((s.dim, s.depth, s.layers, s.view_layers), (Dim::D3, 4, 1, 1));
     assert_eq!(s.layout.as_ref().unwrap().slice_size, 256 * 256 * 16 * 4);
-    assert_eq!(texture_spec(&volume(0x1000_0000, 4, 5)).unwrap_err(), name::TEXTURE_3D_MODE);
-    assert_eq!(texture_spec(&two).unwrap_err(), name::TEXTURE_3D_MIPS);
-    assert_eq!(texture_spec(&based).unwrap_err(), name::TEXTURE_3D_MIPS);
+    assert_eq!(texture_spec(&volume(0x1000_0000, 4, 6)).unwrap_err(), name::TEXTURE_3D_MODE);
+    assert_eq!(texture_spec(&volume(0x1000_0000, 4, 5)).unwrap().layout.unwrap().slice_size, 256 * 256 * 8 * 4);
+    let s2 = texture_spec(&two).unwrap();
+    assert_eq!((s2.dim, s2.levels, s2.depth), (Dim::D3, 2, 4));
+    assert_eq!(s2.layout.as_ref().unwrap().slice_size, two_len);
+    assert_eq!(texture_spec(&based).unwrap_err(), name::TEXTURE_MIPS);
 }
 
 #[test]
@@ -316,9 +324,14 @@ fn the_thick_layout_is_sized_as_texture_3d_bytes_sizes_it() {
 #[test]
 fn the_thick_layout_refuses_what_it_does_not_model() {
     let d = |sw, levels, fmt| SurfaceDesc { sw_mode: sw, format: fmt, width: 40, height: 23, levels, slices: 9, linear_pitch: None };
-    assert_eq!(NativeLayout::for_game_3d(&d(5, 1, 56)).unwrap_err(), Refusal::ThickUnmodeled);
-    assert_eq!(NativeLayout::for_game_3d(&d(25, 1, 56)).unwrap_err(), Refusal::ThickUnmodeled);
-    assert_eq!(NativeLayout::for_game_3d(&d(9, 2, 56)).unwrap_err(), Refusal::ThickUnmodeled);
+    // Linear stays refused as thick; a mode the 3D mask does not hold is not on the chip for a volume; the other
+    // thick modes (5, 25) are laid out now (`detile::for_game_3d`, one test per mode in detile.rs).
+    assert_eq!(NativeLayout::for_game_3d(&d(0, 1, 56)).unwrap_err(), Refusal::ThickUnmodeled);
+    assert_eq!(NativeLayout::for_game_3d(&d(1, 1, 56)).unwrap_err(), Refusal::SwizzleModeNotOnChip);
+    assert_eq!(NativeLayout::for_game_3d(&d(23, 1, 56)).unwrap_err(), Refusal::SwizzleModeNotOnChip);
+    assert!(NativeLayout::for_game_3d(&d(5, 1, 56)).is_ok());
+    assert!(NativeLayout::for_game_3d(&d(25, 1, 56)).is_ok());
+    assert!(NativeLayout::for_game_3d(&d(9, 2, 56)).is_ok(), "a second level is laid out");
     // A block format (BC1) is refused by the T# decode before it gets here, and by the layout.
     assert_eq!(texture_spec(&volume_of(0x1000_0000, (8, 8, 8), 169)).unwrap_err(), name::TEXTURE_3D_MIPS);
     assert_eq!(NativeLayout::for_game_3d(&d(9, 1, 169)).unwrap_err(), Refusal::ThickUnmodeled);
@@ -351,7 +364,7 @@ fn a_write_through_an_unmapped_mip_range_is_bounded_by_the_whole_chain_and_never
     assert_eq!(texture_write_bytes(&good()), texture_bytes(&good()));
     assert_eq!(texture_write_bytes(&good()), Ok(GuestRange { base: 0x1000_0000, len: 64 * 1024 }));
     // And one it refuses for another reason stays refused.
-    assert_eq!(texture_write_bytes(&with(3, (good()[3] & 0x0fff_ffff) | (14 << 28))), Err(name::TEXTURE_TYPE));
+    assert_eq!(texture_write_bytes(&with(3, (good()[3] & 0x0fff_ffff) | (8 << 28))), Err(name::TEXTURE_TYPE));
 }
 
 #[test]
@@ -541,6 +554,7 @@ fn a_square_array_of_six_layers_or_more_is_cube_compatible() {
         dcc_saved: false,
         dcc_clear: None,
         skip_layers: 0,
+        samples: 1,
     };
     // Vulkan: CUBE_COMPATIBLE needs a 2D image, equal width and height, six layers or more.
     assert!(cube_compatible(&plan(1024, 1024, 6, false, 1, false)));
@@ -776,14 +790,24 @@ fn r5_a_mip_range_outside_the_chain_is_refused_by_name() {
     assert_eq!(r(0, 7, 0).unwrap_err(), name::TEXTURE_MIPS, "no MAX_MIP: the view's last level is the chain, and 8 is too long");
 }
 
-/// desc-0032, desc-0049, mem-0069, mem-0073, mem-0076: T# types 8 (1D), 12 (1D array), 14 (2D MSAA) and 15 (2D MSAA array), whatever
-/// LAST_LEVEL holds (it is log2 of the sample count in an MSAA T#), are refused by name before the field is read; nothing is made for them.
+/// desc-0032, desc-0049, mem-0069, mem-0073, mem-0076: T# types 8 (1D) and 12 (1D array), whatever LAST_LEVEL holds, are refused by name before the field
+/// is read; nothing is made for them. The MSAA types 14 and 15 are taken (`msaaimg`) when LAST_LEVEL, the log2 of the sample count, is 1, 2 or 3, and
+/// named `texture_msaa_range_unmodeled` for every other value.
 #[test]
-fn r5_one_d_and_msaa_types_are_refused_by_name_whatever_the_last_level_holds() {
-    for ty in [8u32, 12, 14, 15] {
+fn r5_one_d_types_are_refused_by_name_and_msaa_types_by_their_last_level() {
+    for ty in [8u32, 12] {
         for last in 0..16u32 {
             let w = with(3, (good()[3] & !(0xf << 28) & !(0xf << 16)) | (ty << 28) | (last << 16));
             assert_eq!(texture_spec(&w).unwrap_err(), name::TEXTURE_TYPE, "type {ty} last {last}");
+        }
+    }
+    for ty in [14u32, 15] {
+        for last in 0..16u32 {
+            let w = with(3, (good()[3] & !(0xf << 28) & !(0xf << 16)) | (ty << 28) | (last << 16));
+            match texture_spec(&w) {
+                Ok(s) => assert!((1..=3).contains(&last) && s.samples == 1 << last, "type {ty} last {last}"),
+                Err(e) => assert!(!(1..=3).contains(&last) && e == name::TEXTURE_MSAA_RANGE, "type {ty} last {last}: {e}"),
+            }
         }
     }
     // Must change nothing: types 9, 10, 11 and 13 are still the 2D, 3D, cube and 2D-array views.
@@ -794,26 +818,37 @@ fn r5_one_d_and_msaa_types_are_refused_by_name_whatever_the_last_level_holds() {
     }
 }
 
-/// desc-0042, desc-0048, a 3D T# is a volume only in the 64 KiB S mode (9), one level, base level 0, no block format.
+/// desc-0042, desc-0048, a 3D T# is a volume in a mode of the 3D mask (every level laid out), no block format.
 #[test]
 fn r5_a_3d_t_sharp_is_refused_by_name_unless_it_is_the_modelled_volume() {
     let vol = volume_of(0x1000_0000, (8, 8, 8), 56);
     assert_eq!(texture_spec(&vol).unwrap().dim, Dim::D3);
-    for mode in (0..32u32).filter(|m| *m != 9) {
+    for mode in (0..32u32).filter(|m| !crate::gpu::native_frame::detile::volume_mode(*m)) {
         let mut w = vol;
         w[3] = (w[3] & !(0x1f << 20)) | (mode << 20);
         assert_eq!(texture_spec(&w).unwrap_err(), name::TEXTURE_3D_MODE, "mode {mode}");
     }
+    // Every level of the volume is laid out: MAX_MIP, a view of level 1 and a LAST_LEVEL of 1 are accepted (an 8x8x8 volume has 4 levels).
     let mut mips = vol;
     mips[5] = 1 << 4;
-    assert_eq!(texture_spec(&mips).unwrap_err(), name::TEXTURE_3D_MIPS, "MAX_MIP 1");
+    assert_eq!(texture_spec(&mips).unwrap().levels, 2, "MAX_MIP 1");
+    let mut full = vol;
+    full[5] = 3 << 4;
+    assert_eq!(texture_spec(&full).unwrap().levels, 4, "MAX_MIP 3: the whole chain of an 8x8x8 volume");
+    let mut beyond = vol;
+    beyond[5] = 4 << 4;
+    assert_eq!(texture_spec(&beyond).unwrap_err(), name::TEXTURE_MIPS, "MAX_MIP 4: past the chain");
     let mut base = vol;
     base[3] |= 1 << 12;
     base[3] |= 1 << 16;
-    assert_eq!(texture_spec(&base).unwrap_err(), name::TEXTURE_3D_MIPS, "BASE_LEVEL 1");
+    let s = texture_spec(&base).unwrap();
+    assert_eq!((s.base_level, s.view_levels, s.levels), (1, 1, 2), "BASE_LEVEL 1");
     let mut last = vol;
     last[3] |= 1 << 16;
-    assert_eq!(texture_spec(&last).unwrap_err(), name::TEXTURE_3D_MIPS, "LAST_LEVEL 1");
+    assert_eq!((texture_spec(&last).unwrap().view_levels, texture_spec(&last).unwrap().levels), (2, 2), "LAST_LEVEL 1");
+    let mut backwards = vol;
+    backwards[3] |= 1 << 12;
+    assert_eq!(texture_spec(&backwards).unwrap_err(), name::TEXTURE_MIPS, "BASE_LEVEL 1, LAST_LEVEL 0");
     assert_eq!(texture_spec(&volume_of(0x1000_0000, (8, 8, 8), 169)).unwrap_err(), name::TEXTURE_3D_MIPS, "block format");
 }
 
@@ -904,4 +939,93 @@ fn r5_each_gap_and_reserved_bit_refuses_by_its_own_name() {
     // Must change nothing: the bits the decode reads (the counter bank, perf_mod, LOD_HDW_CNT_EN) stay accepted.
     assert!(texture_spec(&with(6, 0x3ff)).is_ok());
     assert!(texture_spec(&with(5, (7 << 20) | (1 << 25))).is_ok());
+}
+
+
+/// A multisampled T# (types 14 and 15, RDNA2 ISA image resource): 64x32 RGBA8, `1 << last` samples, mode 27, identity selectors.
+fn msaa_words(ty: u32, last: u32, layers: u32) -> [u32; 8] {
+    let mut w = good();
+    w[3] = (good()[3] & 0xfff) | (last << 16) | (27 << 20) | (ty << 28);
+    w[4] = layers.saturating_sub(1);
+    w
+}
+
+/// Types 14 and 15 are multisampled specs: one level, the sample count LAST_LEVEL's log2, the layout the fragment-plane layout of that count, and the
+/// array form's layers are the T#'s. Every other value of the view fields is named, never a smaller count.
+#[test]
+fn a_multisampled_t_sharp_is_a_multisample_spec() {
+    for (last, samples) in [(1u32, 2u32), (2, 4), (3, 8)] {
+        let s = texture_spec(&msaa_words(14, last, 1)).unwrap();
+        assert_eq!((s.dim, s.samples, s.levels, s.layers, s.view_levels, s.base_level), (Dim::D2Msaa, samples, 1, 1, 1, 0), "samples {samples}");
+        let l = s.layout.as_ref().unwrap();
+        assert_eq!((l.msaa.as_ref().unwrap().frags, l.mips.len()), (samples, 1));
+        let a = texture_spec(&msaa_words(15, last, 3)).unwrap();
+        assert_eq!((a.dim, a.samples, a.layers, a.view_layers), (Dim::D2MsaaArray, samples, 3, 3));
+        assert_eq!(a.layout.as_ref().unwrap().slice_size, l.slice_size);
+        // The family a surface is held under says the count: another count is another layout of the memory.
+        assert_ne!(family_of_spec(&s), family_of_spec(&texture_spec(&good()).unwrap()));
+        assert_eq!(family_of_spec(&s).samples, samples);
+    }
+    // BASE_LEVEL other than 0, LAST_LEVEL 0 or past 3, MAX_MIP of no meaning: named.
+    let mut w = msaa_words(14, 2, 1);
+    w[3] |= 1 << 12;
+    assert_eq!(texture_spec(&w).unwrap_err(), name::TEXTURE_MSAA_RANGE);
+    for last in [0u32, 4, 7] {
+        assert_eq!(texture_spec(&msaa_words(14, last, 1)).unwrap_err(), name::TEXTURE_MSAA_RANGE, "last {last}");
+    }
+    let mut w = msaa_words(14, 2, 1);
+    w[5] = 9 << 4;
+    assert_eq!(texture_spec(&w).unwrap_err(), name::TEXTURE_MSAA_RANGE);
+    // A mode addrlib has no multisample layout for is the layout's refusal, kept as the spec's (the layout is a hole, the spec is made).
+    let mut w = msaa_words(14, 2, 1);
+    w[3] = (w[3] & !(0x1f << 20)) | (9 << 20);
+    assert_eq!(texture_spec(&w).unwrap().layout.unwrap_err().name(), "detile_msaa_unmodeled");
+    // A store through one is no storage view.
+    assert_eq!(texture_spec_view(&msaa_words(14, 2, 1), false, ImageUses { store: true, ..Default::default() }, true).unwrap_err(), name::TEXTURE_MSAA_STORE);
+}
+
+/// Must change nothing: a one-sample T# has one sample, no multisample layout and the family it had; the multisampled read is no view interval.
+#[test]
+fn a_single_sample_t_sharp_is_as_it_was() {
+    let s = texture_spec(&good()).unwrap();
+    assert_eq!(s.samples, 1);
+    assert!(s.layout.as_ref().unwrap().msaa.is_none());
+    assert_eq!(family_of_spec(&s).samples, 1);
+    assert!(view_fill(&texture_spec(&msaa_words(14, 2, 1)).unwrap()).is_none());
+}
+
+/// The first contents of a multisampled image: every fragment plane of a layer detiled (`detile_slice_msaa`), the planes `plane_stride` apart, and each
+/// plane equal to the layout's own plane; the planes tile back to the bytes the layout holds (the sync's inverse), per sample and per slice.
+#[test]
+fn the_planes_of_a_multisampled_layer_round_trip_per_sample() {
+    for (last, samples) in [(1u32, 2usize), (2, 4), (3, 8)] {
+        let s = texture_spec(&msaa_words(15, last, 2)).unwrap();
+        let layout = s.layout.as_ref().unwrap();
+        let ms = layout.msaa.as_deref().unwrap();
+        let bytes: Vec<u8> = (0..layout.slice_size as usize).map(|i| (i.wrapping_mul(2654435761) >> 7) as u8).collect();
+        for layer in 0..2u32 {
+            let (mut staging, mut regions) = (Vec::new(), Vec::new());
+            detile_slice_msaa(ms, &bytes, layer, &mut staging, &mut regions);
+            assert_eq!(regions.len(), 1);
+            let r = regions[0];
+            assert_eq!((r.mip, r.layer, r.width, r.height, r.depth), (0, layer, 64, 32, samples as u32));
+            let stride = super::super::msaaimg::plane_stride(64, 32, ms.elem_log2) as usize;
+            let plane = 64 * 32 * 4;
+            let mut tight = vec![0u8; plane * samples];
+            ms.detile_slice_into(&bytes, layer, &mut tight);
+            let mut planes = vec![0u8; plane * samples];
+            for sample in 0..samples {
+                let from = r.buffer_offset as usize + sample * stride;
+                assert_eq!(&staging[from..from + plane], &tight[sample * plane..(sample + 1) * plane], "samples {samples} layer {layer} sample {sample}");
+                planes[sample * plane..(sample + 1) * plane].copy_from_slice(&staging[from..from + plane]);
+            }
+            // The sync's inverse: the planes tiled back and detiled again are the planes (the padding of the block holds no fragment, so the bytes
+            // of the slice are compared through the planes, not whole).
+            let mut back = vec![0u8; 2 * layout.slice_size as usize];
+            ms.tile_slice(&planes, layer, &mut back).unwrap();
+            let mut again = vec![0u8; plane * samples];
+            ms.detile_slice_into(&back[layer as usize * layout.slice_size as usize..], layer, &mut again);
+            assert_eq!(again, tight, "samples {samples} layer {layer}");
+        }
+    }
 }

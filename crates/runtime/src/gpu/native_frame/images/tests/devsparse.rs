@@ -14,7 +14,9 @@
 //! The made-up device reports are the pure tests' (`late.rs`, `join.rs`); here the report is the machine's own.
 
 use super::join::BASE;
+use super::msaasparse::{ms_bytes, tight_planes};
 use super::*;
+use crate::gpu::native_frame::images::msaaimg;
 use crate::gpu::native_frame::detile::SurfaceDesc;
 use crate::gpu::native_frame::images::sparse::bind::BindSink;
 use crate::gpu::native_frame::images::sparse::feed::{KernelLog, MapLog, SparseLane};
@@ -155,6 +157,8 @@ struct Rig {
     last: Arc<AtomicU64>,
     log: GameLog,
     salt: u32,
+    /// Samples per pixel of the image (1, or a multisampled image's count: `Rig::msaa`).
+    samples: u32,
 }
 
 impl Rig {
@@ -194,7 +198,17 @@ impl Rig {
         let rec = VkRecorder::new(Vec::new(), Arc::new(Written::default())).unwrap();
         let gen_made = KernelLog.generation();
         let log = GameLog { gen_now: Cell::new(gen_made), events: RefCell::new(Vec::new()) };
-        Rig { s, arena, layout, shape, depth, lane, pending, rec, spine, last, log, salt: 0 }
+        Rig { s, arena, layout, shape, depth, lane, pending, rec, spine, last, log, salt: 0, samples: 1 }
+    }
+
+    /// A store as [`Rig::new`] over a multisampled RGBA8 image of `frags` samples (mode 27, one level, `layers` layers), every plane a pattern of its place.
+    fn msaa(w: u32, h: u32, layers: u32, frags: u32, sparse: bool) -> Rig {
+        crate::gpu::vk::init().unwrap();
+        let layout = NativeLayout::for_game_msaa(&SurfaceDesc { sw_mode: 27, format: 56, width: w, height: h, levels: 1, slices: layers, linear_pitch: None }, frags).unwrap();
+        let bytes = ms_bytes(&layout, layers, 0);
+        let mut r = Rig::assemble(Shape { w, h, levels: 1, layers }, layout, bytes, 1, sparse);
+        r.samples = frags;
+        r
     }
 
     fn plan(&self) -> Plan {
@@ -220,16 +234,61 @@ impl Rig {
             dcc_saved: false,
             dcc_clear: None,
             skip_layers: 0,
+            samples: self.samples,
         }
     }
 
     /// Makes the image as the store's creation does, and puts it in the store.
     fn make(&mut self) {
+        self.try_make().expect("the image is made");
+    }
+
+    /// [`Rig::make`], or the name the image is refused by (a sample count the device does not list).
+    fn try_make(&mut self) -> Result<(), &'static str> {
         let p = self.plan();
         let mut holes = Holes::default();
-        let (e, _cleared, _) = self.s.build(&mut Io { arena: &*self.arena, rec: &mut self.rec, holes: &mut holes }, &p, true).expect("the image is made");
+        let (e, _cleared, _) = self.s.build(&mut Io { arena: &*self.arena, rec: &mut self.rec, holes: &mut holes }, &p, true)?;
         assert!(holes.0.is_empty(), "no hole: {:?}", holes.0.iter().map(|h| h.name.clone()).collect::<Vec<_>>());
         self.s.surf_insert(BASE, e);
+        Ok(())
+    }
+
+    /// Reads back the planes of every layer of a multisampled image through the engine's own load kernel (`msaa_image_load`): the work recorded so far runs
+    /// first. One tight `frags` x `w` x `h` plane set a layer, sample major.
+    fn read_planes(&mut self) -> Vec<Vec<u8>> {
+        let c = ctx();
+        let ms = self.layout.msaa.as_deref().expect("a multisampled layout").clone();
+        let (image, aspect) = self.s.surfaces.get(&BASE).map(|e| (e.image, e.aspect)).expect("the image is in the store");
+        let view = self.s.msaa_storage_view(BASE).expect("the storage view");
+        let stride = msaaimg::plane_stride(ms.width, ms.height, ms.elem_log2);
+        let per = stride * u64::from(ms.frags);
+        let total = per * u64::from(self.shape.layers);
+        let (buf, _mem, ptr) = c.host_buffer(total + 16, vk::BufferUsageFlags::STORAGE_BUFFER).unwrap();
+        unsafe { std::ptr::write_bytes(ptr, 0xA5, total as usize) };
+        let addr = c.buffer_address(buf);
+        self.rec.image_use(image, aspect, Use::Write);
+        let jobs: Vec<msaaimg::Job> = (0..self.shape.layers).map(|l| msaaimg::Job { view, addr: addr + u64::from(l) * per, width: ms.width, height: ms.height, frags: ms.frags, elem_log2: ms.elem_log2, layer: l, stride }).collect();
+        msaaimg::record(self.rec.cmd(), &jobs, true).unwrap();
+        self.rec.submit_wait().unwrap();
+        let plane = (ms.width * ms.height) as usize * (1usize << ms.elem_log2);
+        (0..self.shape.layers as usize)
+            .map(|l| (0..ms.frags as usize).flat_map(|s| unsafe { std::slice::from_raw_parts(ptr.add(l * per as usize + s * stride as usize), plane) }.to_vec()).collect())
+            .collect()
+    }
+
+    /// The planes every layer must hold when the guest bytes are `bytes`: the layout's own detile; a layer in `zero` reads zero.
+    fn want_planes(&self, bytes: &[u8], zero: &[u32]) -> Vec<Vec<u8>> {
+        let ms = self.layout.msaa.as_deref().unwrap();
+        (0..self.shape.layers).map(|l| if zero.contains(&l) { vec![0u8; ms.frags as usize * (ms.width * ms.height) as usize * (1usize << ms.elem_log2)] } else { tight_planes(ms, bytes, l, self.layout.slice_size) }).collect()
+    }
+
+    /// The game streams new texels into layer `layer` of a multisampled image before it maps it; the arena's bytes after.
+    fn restream_msaa(&mut self, layer: u32) -> Vec<u8> {
+        self.salt += 1;
+        let new = ms_bytes(&self.layout, self.shape.layers, 40 + self.salt as u8);
+        let ss = self.layout.slice_size as usize;
+        self.arena.bytes.lock()[layer as usize * ss..(layer as usize + 1) * ss].copy_from_slice(&new[layer as usize * ss..(layer as usize + 1) * ss]);
+        self.arena.bytes.lock().clone()
     }
 
     /// The bind timeline has executed every bind queued so far (the open batch is submitted first).
@@ -334,8 +393,11 @@ impl Rig {
     /// Retires the image as the store's reaper does and destroys it once the real timeline has passed its unbinds.
     fn end(mut self) {
         let c = ctx();
-        if let Some(e) = self.s.surfaces.remove(&BASE) {
+        if let Some(mut e) = self.s.surfaces.remove(&BASE) {
             self.s.sparse_unfollow(&e);
+            for (_, v) in e.views.drain() {
+                unsafe { c.device.destroy_image_view(v, None) };
+            }
             self.s.sparse_release_of(e.image, e.sparse);
             self.settle();
             assert!(!self.s.sparse_unbind_pending(e.image));
@@ -566,7 +628,7 @@ fn the_device_gives_the_sparse_facts_of_the_images_the_store_makes() {
         let format = vk::Format::R8G8B8A8_UNORM;
         let usage = NativeImages::usage_of(format, false);
         let flags = sparse::make::sparse_flags(vk::ImageCreateFlags::empty());
-        let ask = sparse::make::Ask { format, usage, flags, volume: false, width: w, height: h, depth: 1, layers, levels };
+        let ask = sparse::make::Ask { format, usage, flags, volume: false, samples: vk::SampleCountFlags::TYPE_1, width: w, height: h, depth: 1, layers, levels };
         let mut store = NativeImages::new();
         let props = store.sparse.probe().entries(&ask);
         let ci = vk::ImageCreateInfo::default()
@@ -636,7 +698,7 @@ fn a_depth_images_metadata_aspect_is_bound_with_the_metadata_flag_on_the_device(
     let (w, h, layers) = (512u32, 512u32, 4u32);
     let usage = NativeImages::usage_of(format, true);
     let flags = sparse::make::sparse_flags(vk::ImageCreateFlags::empty());
-    let ask = sparse::make::Ask { format, usage, flags, volume: false, width: w, height: h, depth: 1, layers, levels: 1 };
+    let ask = sparse::make::Ask { format, usage, flags, volume: false, samples: vk::SampleCountFlags::TYPE_1, width: w, height: h, depth: 1, layers, levels: 1 };
     let mut store = NativeImages::new();
     let props = match store.sparse.probe().entries(&ask) {
         Ok(p) => p,
@@ -798,5 +860,74 @@ fn a_volume_takes_the_masked_upload_into_its_newly_mapped_3d_units_on_the_device
         let rec = r.s.sparse.record(id).unwrap();
         assert_eq!(rec.resident_count(), rec.units.len(), "case {case}: every unit resident");
         r.end();
+    }
+}
+
+/// A multisampled PRT image on the device (piece prtb8msaa), the dense route and, where the machine's own report offers it, the sparse one: for 2, 4 and 8
+/// samples the image is made by its count's route (`sparseResidencyNSamples` from the report: route B, else route C under a named fallback), its planes are
+/// written by the engine's store kernel (never a buffer-image copy: Vulkan forbids it for a multisampled image) and read back by the load kernel; the game
+/// unmaps layer 1 and its planes read zero while the others keep theirs; it maps layer 1 again with new texels and they are the new planes. A sample count the
+/// device does not list is skipped by name; a device without multisampled storage images is skipped by name.
+#[test]
+#[ignore = "needs the device"]
+fn a_multisampled_prt_image_follows_the_report_and_moves_its_planes_through_the_kernels_on_the_device() {
+    crate::gpu::vk::init().unwrap();
+    let c = ctx();
+    if !(c.storage_image_multisample && msaaimg::available()) {
+        eprintln!("this device has no multisampled storage images: the kernels cannot run, nothing to test");
+        return;
+    }
+    for sparse in [false, true] {
+        for frags in [2u32, 4, 8] {
+            let desc = format!("{frags} samples, binder {sparse}");
+            let mut r = Rig::msaa(256, 128, 3, frags, sparse);
+            if let Err(why) = r.try_make() {
+                eprintln!("{desc}: not made on this device ({why}): skipped");
+                continue;
+            }
+            let e = &r.s.surfaces[&BASE];
+            assert_eq!(e.samples, frags, "{desc}");
+            let feature = match frags {
+                2 => c.sparse.samples2,
+                4 => c.sparse.samples4,
+                _ => c.sparse.samples8,
+            };
+            match (e.sparse, e.dense.as_ref()) {
+                (Some(_), None) => {
+                    assert!(sparse && c.sparse.usable() && feature, "{desc}: made sparse only where the report offers {frags} samples and a binder is attached");
+                    eprintln!("{desc}: route B");
+                }
+                (None, Some(d)) => {
+                    assert!(sparse::dense::FALLBACKS.contains(&d.fallback), "{desc}: {}", d.fallback);
+                    assert!(!sparse || !(c.sparse.usable() && feature) || d.fallback == "prt_sparse_format_unsupported" || d.fallback == "prt_bind_granularity" || d.fallback == "prt_sparse_single_miptail", "{desc}: the report offers {frags} samples, so only the format or the units send it dense: {}", d.fallback);
+                    eprintln!("{desc}: route C under {}", d.fallback);
+                }
+                other => panic!("{desc}: a PRT image is sparse or dense: {other:?}"),
+            }
+            r.settle();
+            let layers = r.shape.layers;
+            let want0 = r.want_planes(&r.arena_bytes(), &[]);
+            assert!(r.read_planes() == want0, "{desc}: as made");
+            // The game unmaps layer 1; layers 0 and 2 keep their planes.
+            let span1 = r.layer_span(1);
+            r.game_changes(vec![span1], span1);
+            r.settle();
+            let got = r.read_planes();
+            assert!(got[1].iter().all(|b| *b == 0), "{desc}: layer 1 reads zero planes");
+            assert!(got[0] == want0[0] && got[2] == want0[2], "{desc}: the other layers keep their planes");
+            // A change that moves no unit changes nothing.
+            r.game_changes(vec![span1], (BASE, BASE + 16));
+            r.settle();
+            let again = r.read_planes();
+            assert!(again[0] == want0[0] && again[2] == want0[2] && again[1].iter().all(|b| *b == 0), "{desc}: a change that moved nothing");
+            // The game maps it again with new texels.
+            let bytes = r.restream_msaa(1);
+            r.game_changes(Vec::new(), span1);
+            r.settle();
+            let want1 = r.want_planes(&bytes, &[]);
+            assert!(r.read_planes() == want1, "{desc}: layer 1 mapped again");
+            assert!(want1[1] != want0[1] && layers == 3, "{desc}: the new texels differ from the old");
+            r.end();
+        }
     }
 }

@@ -10,6 +10,8 @@ pub(super) struct SurfaceFacts {
     pub(super) levels: u32,
     pub(super) layers: u32,
     pub(super) sw_mode: u32,
+    /// Samples per pixel: a plane of memory is read or handed over only between surfaces of one sample count.
+    pub(super) samples: u32,
     /// A volume (`TYPE_3D`): never a depth plane or a stencil plane. Its depth in slices.
     pub(super) volume: bool,
     /// A recorded or attempted write of this frame, or recorded work of an earlier frame wrote it.
@@ -20,7 +22,7 @@ pub(super) struct SurfaceFacts {
 /// the memory of a depth format of its family (R32 over D32 and D32 with stencil, R16 over D16). The view is of the
 /// image's depth aspect.
 pub(super) fn reads_depth_plane(e: &SurfaceFacts, s: &TextureSpec) -> bool {
-    !e.volume && s.dim != Dim::D3 && old::is_depth(e.format) && (e.width, e.height, e.sw_mode) == (s.t.width, s.t.height, s.t.sw_mode) && old::Images::depth_family(s.format).contains(&e.format)
+    !e.volume && s.dim != Dim::D3 && e.samples == s.samples && old::is_depth(e.format) && (e.width, e.height, e.sw_mode) == (s.t.width, s.t.height, s.t.sw_mode) && old::Images::depth_family(s.format).contains(&e.format)
 }
 
 /// The depth format whose bytes are the colour format's, for an image that is sampled with depth comparison: D16_UNORM holds
@@ -54,6 +56,7 @@ pub(super) fn replaces_depth_read(e: &SurfaceFacts, t: &TargetSpec) -> bool {
 pub(super) fn holds_depth_plane(e: &SurfaceFacts, t: &TargetSpec) -> bool {
     e.made == Made::Texture
         && !e.volume
+        && e.samples == t.samples
         && e.format != t.format
         && old::Images::depth_family(e.format).contains(&t.format)
         && (e.width, e.height, e.levels, e.sw_mode) == (t.width, t.height, 1, t.sw_mode)
@@ -69,14 +72,14 @@ pub(super) fn replaces_stencil_read(e: &SurfaceFacts, t: &TargetSpec) -> bool {
 /// target's size with one level and one layer, in the stencil plane's own swizzle mode (DB_STENCIL_INFO). A written one
 /// hands its bytes to the stencil aspect of the depth image (`NativeImages::import_plane`).
 pub(super) fn holds_stencil_plane(e: &SurfaceFacts, t: &TargetSpec) -> bool {
-    e.made == Made::Texture && !e.volume && e.format == vk::Format::R8_UINT && (e.width, e.height, e.levels, e.layers) == (t.width, t.height, 1, 1) && e.sw_mode == t.stencil_sw_mode
+    e.made == Made::Texture && !e.volume && e.samples == t.samples && e.format == vk::Format::R8_UINT && (e.width, e.height, e.levels, e.layers) == (t.width, t.height, 1, 1) && e.sw_mode == t.stencil_sw_mode
 }
 
 /// Whether a T# at a depth image's stencil base reads that image's stencil plane: a plain 8-bit unsigned 2D texture of
 /// the image's own size, one level and one layer, read and not stored to. Vulkan reads the stencil aspect of a depth and
 /// stencil format as an unsigned integer image of 8 bits, so the T#'s class is the aspect's.
 pub(super) fn stencil_fits(e: &SurfaceFacts, s: &TextureSpec, write: bool) -> bool {
-    !write && s.format == vk::Format::R8_UINT && s.dim == Dim::D2 && (s.t.width, s.t.height) == (e.width, e.height) && s.levels == 1 && s.layers == 1 && e.layers >= 1
+    !write && e.samples == 1 && s.format == vk::Format::R8_UINT && s.dim == Dim::D2 && (s.t.width, s.t.height) == (e.width, e.height) && s.levels == 1 && s.layers == 1 && e.layers >= 1
 }
 
 /// A target's frame-start names after a metadata clear: the names of the metadata cleared (`dropped`) are gone, and so is
@@ -296,6 +299,7 @@ impl NativeImages {
                 dcc_saved: false,
                 dcc_clear: Some(zero),
                 skip_layers: 0,
+                samples: 1,
             };
             let kept = self.keep_rows(sbase, 1);
             if let Err(why) = self.create_reshaped(io, plan, None) {
@@ -326,6 +330,7 @@ impl NativeImages {
             dcc_saved: false,
             dcc_clear: Some(zero),
             skip_layers: 0,
+            samples: s.samples,
         };
         let kept = self.keep_rows(base, layers);
         if let Err(why) = self.create_reshaped(io, plan, None) {
@@ -386,6 +391,10 @@ impl NativeImages {
     /// at `base`.
     fn export_plane(&mut self, io: &mut Io<'_>, old: &Entry, base: u64, aspect: vk::ImageAspectFlags) -> Result<(), &'static str> {
         let Some(new) = self.surfaces.get(&base) else { return Err(name::IMAGE_CREATE) };
+        // The plane goes through a buffer: Vulkan's buffer copies take a one-sample image only.
+        if old.samples > 1 || new.samples > 1 {
+            return Err(name::IMAGE_MSAA_COPY);
+        }
         let texel = u64::from(old::texel_bytes(new.format));
         let (new_image, new_aspect) = (new.image, new.aspect);
         let layers_n = if aspect == vk::ImageAspectFlags::STENCIL { 1 } else { old.layers };
@@ -419,6 +428,9 @@ impl NativeImages {
         let Some(new) = self.surfaces.get(&t.base) else { return Err(name::IMAGE_CREATE) };
         if !new.aspect.contains(aspect) || old.levels != 1 {
             return Err(name::SURFACE_ALIAS);
+        }
+        if old.samples > 1 || new.samples > 1 {
+            return Err(name::IMAGE_MSAA_COPY);
         }
         let (new_image, new_aspect) = (new.image, new.aspect);
         let bytes = old.width as u64 * old.height as u64 * old.layers as u64 * texel;
@@ -506,6 +518,7 @@ impl NativeImages {
             dcc_saved,
             dcc_clear: None,
             skip_layers: old_layers.min(layers),
+            samples: old.samples,
         };
         // A larger image over a sparse one carries its units' state: the old layers' binds are what they are (`sparse::make::carry_units`).
         self.sparse.carry = self.sparse_units_of(old.sparse);

@@ -5,7 +5,7 @@ impl NativeImages {
     pub(super) fn create(&mut self, io: &mut Io<'_>, p: Plan) -> Result<(), &'static str> {
         let (entry, cleared, _) = self.build(io, &p, true)?;
         // `--compare-gimg` only (the recorder's default does nothing): the frame-start contents, before any command writes the image.
-        if !entry.volume {
+        if !entry.volume && entry.samples == 1 {
             io.rec.frame_start_snapshot(p.base, entry.image, entry.format, entry.aspect, entry.width, entry.height, entry.levels, entry.layers);
         }
         self.surf_insert(p.base, entry);
@@ -29,18 +29,29 @@ impl NativeImages {
         // `CUBE_COMPATIBLE` is asked for only where the device supports the format and usage with it. A cube T# that cannot have
         // it is refused by name; a square array that only could be read as a cube is made without it, and a cube view of it is
         // refused by the same name (`view_in`).
-        let cube_ok = cube_compatible(&p) && self.cube_supported(p.format, usage, &p);
+        // A multisampled image is made with a sample count the device lists for it (`msaaimg::shape`); it is never cube compatible (Vulkan
+        // VUID-VkImageCreateInfo-samples-02257: samples above one need `TYPE_2D`, one level, no `CUBE_COMPATIBLE`).
+        let ms = if p.samples > 1 {
+            let features = unsafe { c.instance.get_physical_device_format_properties(c.pdev, p.format) }.optimal_tiling_features;
+            let attach = features.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT) && !is_compressed(p.format);
+            let uint = msaaimg::uint_format(old::texel_bytes(p.format)).is_some();
+            Some(msaaimg::shape(p.samples, depth, attach, c.storage_image_multisample, uint, |u, f| msaaimg::sample_counts(p.format, u, f))?)
+        } else {
+            None
+        };
+        let usage = ms.map_or(usage, |m| m.usage);
+        let cube_ok = ms.is_none() && cube_compatible(&p) && self.cube_supported(p.format, usage, &p);
         if p.cube && !cube_ok {
             return Err(name::IMAGE_CUBE_UNSUPPORTED);
         }
         let ci = vk::ImageCreateInfo::default()
-            .flags(if cube_ok { vk::ImageCreateFlags::CUBE_COMPATIBLE } else { vk::ImageCreateFlags::empty() })
+            .flags(if cube_ok { vk::ImageCreateFlags::CUBE_COMPATIBLE } else { ms.map_or(vk::ImageCreateFlags::empty(), |m| m.flags) })
             .image_type(if p.volume { vk::ImageType::TYPE_3D } else { vk::ImageType::TYPE_2D })
             .format(p.format)
             .extent(vk::Extent3D { width: p.width, height: p.height, depth: p.depth })
             .mip_levels(p.levels)
             .array_layers(p.layers)
-            .samples(vk::SampleCountFlags::TYPE_1)
+            .samples(ms.map_or(vk::SampleCountFlags::TYPE_1, |m| m.offer.flag))
             .tiling(vk::ImageTiling::OPTIMAL)
             .usage(usage)
             .initial_layout(vk::ImageLayout::UNDEFINED);
@@ -111,6 +122,7 @@ impl NativeImages {
             }
             None => None,
         } };
+        let mut msaa_fills: Vec<msaaimg::Fill> = Vec::new();
         let names = match filled_with {
             Some(value) => {
                 io.rec.image_use(image, aspect, Use::TransferDst);
@@ -127,7 +139,14 @@ impl NativeImages {
             None => {
                 let arena: &dyn Arena = io.arena;
                 let stencil = if depth && p.stencil_hole { saved_stencil(arena, p) } else { None };
-                self.fill(io, image, p, aspect, depth, stencil, sparse_made.as_ref().map(|m| &m.mask))
+                let mask = sparse_made.as_ref().map(|m| &m.mask);
+                match &ms {
+                    Some(m) => self.fill_msaa(io, image, p, aspect, depth, m, mask).map(|(names, uploaded, device_value, fills)| {
+                        msaa_fills = fills;
+                        (names, uploaded, device_value)
+                    }),
+                    None => self.fill(io, image, p, aspect, depth, stencil, mask),
+                }
             }
         };
         let (names, uploaded, device_value) = match names {
@@ -198,7 +217,7 @@ impl NativeImages {
             sparse::dense::Route::Dense(fallback) => self.dense_record(io.arena, p, fallback),
             sparse::dense::Route::Normal => None,
         };
-        Ok((
+        let mut entry =
             Entry {
                 image,
                 memory,
@@ -241,10 +260,30 @@ impl NativeImages {
                 stencil_absorbed: false,
                 stencil_tiled: false,
                 stencil_sw_mode: 0,
-            },
-            filled_with.is_some(),
-            unnamed,
-        ))
+                samples: p.samples,
+                msaa_storage: ms.is_some_and(|m| m.usage.contains(vk::ImageUsageFlags::STORAGE)),
+            };
+        // A multisampled image's first planes go in through the engine's own kernel (`msaaimg`), once the image has its entry (its storage view).
+        if let (false, Some(ms)) = (msaa_fills.is_empty(), p.layout.as_ref().ok().and_then(|l| l.msaa.as_deref())) {
+            if let Err(why) = self.record_msaa_store(io, &mut entry, p.base, ms, &msaa_fills) {
+                for (_, v) in entry.views.drain() {
+                    unsafe { c.device.destroy_image_view(v, None) };
+                }
+                // The change feed no longer follows a dense image that is not kept; a sparse image's binds are released and its pages go back.
+                if entry.dense.is_some() {
+                    self.sparse_unfollow(&entry);
+                }
+                match &sparse_made {
+                    Some(m) => self.sparse_discard(m),
+                    None => {
+                        unsafe { c.device.destroy_image(image, None) };
+                        self.placer.release_on(c, image);
+                    }
+                }
+                return Err(why);
+            }
+        }
+        Ok((entry, filled_with.is_some(), unnamed))
     }
 
     /// Names the deferred frame-start holes of the texture at `image` (made by a store-only view, `defer_start_holes`) once, when
@@ -416,6 +455,141 @@ impl NativeImages {
             unsafe { c.device.cmd_copy_buffer_to_image(io.rec.cmd(), *buffer, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copies) };
         }
         Ok((names.into_iter().collect(), uploaded, device_value))
+    }
+
+    /// [`NativeImages::fill`] for a multisampled image (`msaaimg`): the frame-start holes named as for any image, the proven bytes of each layer detiled
+    /// into fragment planes (`MsaaLayout`), and the planes of the layers the arena cannot read (memory the GPU wrote) detiled on the device; the
+    /// layers the pattern is left under are cleared (Vulkan, `vkCmdClearColorImage` and `vkCmdClearDepthStencilImage` name no sample count). The planes
+    /// are not copied here: they are returned, to be written by the store kernel once the image has its entry (`record_msaa_store`). Without
+    /// the kernel's offer (`Shape::offer.contents`: a depth image, no multisampled storage image) the layers are not read and the reason is the hole.
+    ///
+    /// A sparse image (`mask` Some, route B) skips the layers that hold no memory, as [`NativeImages::fill`] does (`upload_layers_masked`: no read, no name, no
+    /// plane, no kernel dispatch; the device gives their value, `residencyNonResidentStrict`); a dense image (route C) takes the arena's zero bytes under
+    /// every non-resident span and marks the layers that hold them (`device_value_layers`). Cost: as `fill`'s, and one kernel dispatch a layer that has planes.
+    fn fill_msaa(&mut self, io: &mut Io<'_>, image: vk::Image, p: &Plan, aspect: vk::ImageAspectFlags, depth: bool, m: &msaaimg::Shape, mask: Option<&super::sparse::units::LevelMask>) -> Result<(Vec<String>, Option<(u32, u32)>, Vec<(u32, u32)>, Vec<msaaimg::Fill>), &'static str> {
+        let mut names: BTreeSet<String> = BTreeSet::new();
+        let (mut staging, mut regions): (Vec<u8>, Vec<Region>) = (Vec::new(), Vec::new());
+        let mut done: BTreeSet<u32> = BTreeSet::new();
+        let mut fills: Vec<msaaimg::Fill> = Vec::new();
+        let mut device_value: Vec<(u32, u32)> = Vec::new();
+        let c = ctx();
+        match (&p.start_hole, &p.layout) {
+            (Some(n), _) => {
+                names.insert(n.to_string());
+            }
+            (None, Err(r)) => {
+                names.insert(r.name().to_string());
+            }
+            (None, Ok(layout)) if self.voided_over(io.arena, p.base, layout.slice_size.saturating_mul(p.layers as u64)) => {
+                names.insert(hole::READ_BEFORE_WRITE.to_string());
+            }
+            (None, Ok(layout)) => match (m.offer.contents, layout.msaa.as_deref()) {
+                (Err(why), _) => {
+                    names.insert(why.to_string());
+                }
+                (Ok(()), Some(ms)) if msaaimg::available() => {
+                    done = upload_layers_masked(p.skip_layers, p.base, p.layers, layout, None, io.arena, mask, &mut names, &mut staging, &mut regions);
+                    // The zero bytes read under a span the save names non-resident are the device's value for a non-resident region (as `fill`'s).
+                    device_value = device_value_layers(p.skip_layers, p.base, p.layers, layout, None, &done, io.arena);
+                    // Memory the GPU wrote as a buffer: put in the fragment planes on the device (`gpudetile`, one dispatch per sample plane).
+                    let device = if take_pending_write_name(&mut names) { self.device_layers_msaa(io, p, layout, ms, &mut done, &mut names)? } else { None };
+                    if !regions.is_empty() {
+                        let (buffer, memory, ptr) = c.host_buffer(staging.len() as u64, vk::BufferUsageFlags::STORAGE_BUFFER).map_err(|e| {
+                            crate::warn!("native images: staging {} bytes: {e}", staging.len());
+                            name::IMAGE_UPLOAD
+                        })?;
+                        unsafe { std::ptr::copy_nonoverlapping(staging.as_ptr(), ptr, staging.len()) };
+                        self.hold(super::memstat::Kind::Upload, buffer, memory, staging.len() as u64);
+                        let addr = c.buffer_address(buffer);
+                        fills.extend(regions.iter().map(|r| msaaimg::Fill { layer: r.layer, addr: addr + r.buffer_offset }));
+                    }
+                    fills.extend(device.into_iter().flatten());
+                }
+                // No layout of fragment planes, or no kernel: the contents are not moved, and the image says so.
+                (Ok(()), _) => {
+                    names.insert(name::IMAGE_MSAA_STORAGE.to_string());
+                }
+            },
+        }
+        let whole = done.len() as u32 == p.layers;
+        let stencil_open = depth && p.stencil_hole;
+        if stencil_open {
+            names.insert(name::TARGET_STENCIL.to_string());
+        }
+        io.rec.image_use(image, aspect, Use::TransferDst);
+        let range = full_range(aspect, 1, p.layers);
+        if depth && (!whole || stencil_open) || !depth && !whole && !is_compressed(p.format) {
+            let cmd = io.rec.cmd();
+            if depth {
+                unsafe { c.device.cmd_clear_depth_stencil_image(cmd, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &vk::ClearDepthStencilValue { depth: 0.5, stencil: 0 }, &[range]) };
+            } else {
+                let value = if is_int(p.format) { vk::ClearColorValue { uint32: [1, 0, 1, 1] } } else { vk::ClearColorValue { float32: [1.0, 0.0, 1.0, 1.0] } };
+                unsafe { c.device.cmd_clear_color_image(cmd, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[range]) };
+            }
+        }
+        Ok((names.into_iter().collect(), None, device_value, fills))
+    }
+
+    /// [`NativeImages::device_layers`] for a multisampled image: the layers `done` lacks, over memory the GPU wrote, are put in fragment planes on the
+    /// device: one `gpudetile` dispatch per (sample, layer) (`MsaaLayout::plane_words`: the sample and the slice are the kernel's one constant) into one
+    /// device staging buffer, the planes `plane_stride` apart. Returns where each layer's first plane lies. A layer the rule cannot serve is named by
+    /// its reason and stays out of `done`.
+    fn device_layers_msaa(&mut self, io: &mut Io<'_>, p: &Plan, layout: &NativeLayout, ms: &detile::MsaaLayout, done: &mut BTreeSet<u32>, names: &mut BTreeSet<String>) -> Result<Option<Vec<msaaimg::Fill>>, &'static str> {
+        let mut layers: Vec<(u32, BufRef, Vec<[u32; 28]>)> = Vec::new();
+        for layer in (p.skip_layers..p.layers).filter(|l| !done.contains(l)) {
+            let start = p.base + layer as u64 * layout.slice_size;
+            let range = GuestRange { base: start, len: layout.slice_size };
+            if !io.arena.gpu_written(range) {
+                continue;
+            }
+            if !super::gpudetile::available() {
+                names.insert(name::IMAGE_GPU_DETILE_UNAVAILABLE.to_string());
+                continue;
+            }
+            if self.two_homes(io.arena, p.base, start, start + layout.slice_size) {
+                names.insert(name::IMAGE_TWO_HOMES.to_string());
+                continue;
+            }
+            if io.arena.non_resident(range) {
+                names.insert(name::IMAGE_GPU_WRITTEN_NONRESIDENT.to_string());
+                continue;
+            }
+            let Ok(src) = io.arena.locate(range) else {
+                names.insert(name::IMAGE_GPU_WRITTEN_RANGE.to_string());
+                continue;
+            };
+            let words: Option<Vec<[u32; 28]>> = (0..ms.frags).map(|s| ms.plane_words(s, layer, 0, layout.slice_size)).collect();
+            match words {
+                Some(w) if src.offset % 4 == 0 => layers.push((layer, src, w)),
+                _ => {
+                    names.insert(name::IMAGE_GPU_WRITTEN_RANGE.to_string());
+                }
+            }
+        }
+        if layers.is_empty() {
+            return Ok(None);
+        }
+        let c = ctx();
+        let stride = msaaimg::plane_stride(ms.width, ms.height, ms.elem_log2);
+        let total = stride * u64::from(ms.frags) * layers.len() as u64;
+        let (buffer, memory, addr) = c.device_buffer_addressed(total, vk::BufferUsageFlags::STORAGE_BUFFER).map_err(|e| {
+            crate::warn!("native images: device staging {total} bytes: {e}");
+            name::IMAGE_UPLOAD
+        })?;
+        self.hold(super::memstat::Kind::Upload, buffer, memory, total);
+        let (mut jobs, mut fills) = (Vec::new(), Vec::new());
+        for (i, (layer, src, words)) in layers.iter().enumerate() {
+            io.rec.buffer_use(*src, Use::Read);
+            let from = c.buffer_address(src.buffer).wrapping_add(src.offset);
+            let at = addr + i as u64 * stride * u64::from(ms.frags);
+            for (s, w) in words.iter().enumerate() {
+                jobs.push(super::gpudetile::Job { src: from, dst: at + s as u64 * stride, words: *w });
+            }
+            fills.push(msaaimg::Fill { layer: *layer, addr: at });
+            done.insert(*layer);
+        }
+        super::gpudetile::record(io.rec.cmd(), &jobs)?;
+        Ok(Some(fills))
     }
 
     /// Whether memory two images hold has two homes: a recorded write through another image whose memory meets `[lo, hi)` that is

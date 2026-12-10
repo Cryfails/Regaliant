@@ -11,6 +11,12 @@
 //! a named fallback ([`Made::Dense`]): counted by name ([`make::State::notes`]) and noted once per image, the image is then made by the unchanged
 //! dense path, whole, and a read of it is never refused here.
 //!
+//! Multisampled images (piece prtb8msaa): an image of 2, 4, 8 or 16 samples asks the feature of its own count (`make::ask_kind`, `offer::kind_of`:
+//! `sparseResidency2Samples` ... `16Samples`) and the device's format query at that count (`Ask::samples`); its layout (`NativeLayout::for_game_msaa`) names one
+//! level of the slice's 64 KiB tiles, which form units like a 2D layout's (`units::level_range`). Where the report lacks the count's feature, or the device lists
+//! no sparse entry for it, the image is the named dense route and its copies are the engine's kernels (`dense.rs`, `remap.rs`, `NativeImages::fill_msaa`): never a
+//! buffer-image copy, which Vulkan forbids for a multisampled image. The masks are the single-sample ones' (a layer that holds no memory is not staged).
+//!
 //! Aspects (piece prtb8ds): the requirements have one entry for each aspect the device separates and one for the metadata (`make::pick_aspects`). A depth
 //! and stencil image whose stencil plane the game keeps in memory of its own (`Plan::stencil_plane`) has that plane's spans asked as well, its units formed
 //! from the plane's layout (a stencil entry of its own) or required to agree with the depth plane's (one shared entry), and the feed follows both ranges.
@@ -145,7 +151,7 @@ impl NativeImages {
         }
         let Ok(layout) = p.layout.as_ref() else { return Made::Plain };
         // From here the image has bytes the game has not mapped, or may unmap: sparse, or a named dense route.
-        let ask = Ask { format: p.format, usage: ci.usage, flags: make::sparse_flags(ci.flags), volume: p.volume, width: p.width, height: p.height, depth: p.depth, layers: p.layers, levels: p.levels };
+        let ask = Ask { format: p.format, usage: ci.usage, flags: make::sparse_flags(ci.flags), volume: p.volume, samples: ci.samples, width: p.width, height: p.height, depth: p.depth, layers: p.layers, levels: p.levels };
         let offer = super::dense::device_offer();
         let attached = self.sparse.attached();
         match make::verdict(true, attached, !units::forms_units(layout), &offer, &ask, &mut self.sparse.probe()) {

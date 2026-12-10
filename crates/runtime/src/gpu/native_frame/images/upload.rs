@@ -36,6 +36,22 @@ pub fn detile_slice_levels(layout: &NativeLayout, slice: &[u8], layer: u32, mips
     }
 }
 
+/// Detiles array slice `layer` of a multisampled surface (`slice` holds its tiled bytes) into `staging` at its end: the fragment planes, sample-major, each
+/// `msaaimg::plane_stride` bytes apart (the kernels' form), as one region whose `depth` is the fragment count.
+pub fn detile_slice_msaa(ms: &detile::MsaaLayout, slice: &[u8], layer: u32, staging: &mut Vec<u8>, regions: &mut Vec<Region>) {
+    let (w, h, frags) = (ms.width as usize, ms.height as usize, ms.frags as usize);
+    let plane = (w * h) << ms.elem_log2;
+    let stride = super::msaaimg::plane_stride(ms.width, ms.height, ms.elem_log2) as usize;
+    let at = staging.len().next_multiple_of(STAGE_ALIGN);
+    staging.resize(at + stride * frags, 0);
+    let mut tight = vec![0u8; plane * frags];
+    ms.detile_slice_into(slice, layer, &mut tight);
+    for s in 0..frags {
+        staging[at + s * stride..at + s * stride + plane].copy_from_slice(&tight[s * plane..(s + 1) * plane]);
+    }
+    regions.push(Region { mip: 0, layer, buffer_offset: at as u64, width: ms.width, height: ms.height, depth: ms.frags });
+}
+
 /// The hole pattern as compressed-format bytes (`levels` mips of each of `layers`), as one region per (mip, layer).
 pub fn compressed_hole(width: u32, height: u32, levels: u32, layers: impl IntoIterator<Item = u32>, block_bytes: u32, staging: &mut Vec<u8>, regions: &mut Vec<Region>) {
     for layer in layers {
@@ -276,7 +292,8 @@ pub(super) fn first_upload_range_masked(p: &Plan, layout: &NativeLayout, arena: 
     // The texels are the frame's start: a buffer write recorded over the memory since is not in them (the layers read from memory
     // below name it).
     let rewritten = layout.slice_size > 0 && arena.gpu_written(GuestRange { base: p.base + p.skip_layers as u64 * layout.slice_size, len: layout.slice_size * (p.layers - p.skip_layers.min(p.layers)) as u64 });
-    let saved = if kind_ok && !rewritten { arena.gpu_image_where(p.base, &spec_fits).or_else(|| arena.gpu_image(p.base)) } else { None };
+    // (No saved texels for a multisampled plan: the save names a multisampled image, it does not hold its texels, `gpu_image_msaa_not_saved`.)
+    let saved = if kind_ok && !rewritten && p.samples == 1 { arena.gpu_image_where(p.base, &spec_fits).or_else(|| arena.gpu_image(p.base)) } else { None };
     if let Some(r) = saved.and_then(|t| upload_record(p, t, first, last, uint_route, mask, staging, regions)) {
         return r;
     }
@@ -422,7 +439,7 @@ pub(super) fn device_layer(arena: &dyn Arena, base: u64, layout: &NativeLayout, 
     for mip in mips {
         let m = layout.mips.get(mip).ok_or(name::IMAGE_GPU_WRITTEN_RANGE)?;
         let words = layout.device_words(mip, layer, lo, hi).ok_or(name::IMAGE_GPU_WRITTEN_RANGE)?;
-        let depth = layout.thick.as_ref().map_or(1, |t| t.depth);
+        let depth = layout.thick.as_ref().map_or(1, |t| t.mip_depth[mip]);
         out.push((Region { mip: mip as u32, layer, buffer_offset: 0, width: m.texel_w, height: m.texel_h, depth }, words));
     }
     Ok(DeviceLayer { layer, src, lo, mips: out })
@@ -484,13 +501,19 @@ pub fn upload_layers_masked(first: u32, base: u64, layers: u32, layout: &NativeL
         let mut bytes = vec![0u8; layout.slice_size as usize];
         match arena.read_texture(range, &mut bytes[lo as usize..hi as usize]) {
             Ok(()) => {
-                if let Some(thick) = &layout.thick {
-                    // A volume: one region, every slice of it (`for_game_3d`).
-                    let m = &layout.mips[0];
-                    let at = staging.len().next_multiple_of(STAGE_ALIGN);
-                    staging.resize(at + m.texel_w as usize * m.texel_h as usize * thick.depth as usize * (1usize << layout.elem_log2), 0);
-                    layout.detile_volume_into(&bytes, &mut staging[at..]);
-                    regions.push(Region { mip: 0, layer, buffer_offset: at as u64, width: m.texel_w, height: m.texel_h, depth: thick.depth });
+                if let Some(ms) = &layout.msaa {
+                    // A multisampled surface: every fragment plane of the layer, one region (`detile_slice_msaa`).
+                    detile_slice_msaa(ms, &bytes, layer, staging, regions);
+                } else if let Some(thick) = &layout.thick {
+                    // A volume: one region a level, every slice of the level (`for_game_3d`, `ShiftCeil(depth, level)` of them).
+                    for mip in mips.clone() {
+                        let m = &layout.mips[mip];
+                        let depth = thick.mip_depth[mip];
+                        let at = staging.len().next_multiple_of(STAGE_ALIGN);
+                        staging.resize(at + m.texel_w as usize * m.texel_h as usize * depth as usize * (1usize << layout.elem_log2), 0);
+                        layout.detile_volume_mip_into(&bytes, mip, &mut staging[at..]);
+                        regions.push(Region { mip: mip as u32, layer, buffer_offset: at as u64, width: m.texel_w, height: m.texel_h, depth });
+                    }
                 } else {
                     detile_slice_levels(layout, &bytes, layer, mips.clone().filter(|m| keeps(mask, layer, *m as u32)), staging, regions);
                 }
@@ -550,6 +573,7 @@ pub(super) enum Transfer {
 /// element size, compressed or not. (A copy between them then moves bytes as the guest memory has them.)
 pub(super) fn same_addressing(a: &Family, b: &Family) -> bool {
     a.sw_mode == b.sw_mode
+        && a.samples == b.samples
         && (a.width, a.height, a.levels, a.volume_depth) == (b.width, b.height, b.levels, b.volume_depth)
         && old::texel_bytes(a.format) != 0
         && old::texel_bytes(a.format) == old::texel_bytes(b.format)
@@ -584,6 +608,11 @@ pub(super) fn size_compatible(a: vk::Format, b: vk::Format, caps: TransferCaps) 
 pub(super) fn transfer_between(src: &Family, dst: &Family, caps: TransferCaps) -> Transfer {
     if same_addressing(src, dst) && size_compatible(src.format, dst.format, caps) {
         return Transfer::Direct;
+    }
+    // Through the arena a stale cell is refilled by buffer-to-image copies of one-sample images; a multisampled cell (either side) has only the
+    // direct copy of an image of its own shape (Vulkan VUID-vkCmdCopyImage-srcImage-00136: both images have one sample count).
+    if src.samples > 1 || dst.samples > 1 {
+        return Transfer::Refuse(name::IMAGE_MSAA_COPY);
     }
     if old::is_depth(dst.format) {
         return match depth_aspect_texel(dst.format) {

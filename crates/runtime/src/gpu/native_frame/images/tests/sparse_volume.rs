@@ -414,7 +414,7 @@ fn full() -> SparseOffer {
 }
 
 fn vol_ask(depth: u32) -> Ask {
-    Ask { format: vk::Format::R8G8B8A8_UNORM, usage: vk::ImageUsageFlags::SAMPLED, flags: make::sparse_flags(vk::ImageCreateFlags::empty()), volume: true, width: 70, height: 45, depth, layers: 1, levels: 1 }
+    Ask { format: vk::Format::R8G8B8A8_UNORM, usage: vk::ImageUsageFlags::SAMPLED, flags: make::sparse_flags(vk::ImageCreateFlags::empty()), volume: true, samples: vk::SampleCountFlags::TYPE_1, width: 70, height: 45, depth, layers: 1, levels: 1 }
 }
 
 /// The rule for a volume, per made-up report: sparse where the device offers 3D residency; each missing fact is its own named dense route (route C); the standard

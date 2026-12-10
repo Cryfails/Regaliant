@@ -11,6 +11,13 @@
 //! (a compressed colour format has no clear, and a depth plane is written by a copy as `fill` writes it); a layer that became mapped or is
 //! cut by the change is read again from the arena by the upload path (`upload_layers_from`: zero bytes under what is still unmapped).
 //!
+//! A multisampled image (piece prtb8msaa, `msaaimg`) takes this route too, and every copy into it goes through the engine's own kernels, never a buffer-image copy
+//! (Vulkan, `vkCmdCopyBufferToImage`: "dstImage must have a sample count equal to VK_SAMPLE_COUNT_1_BIT"): its first contents (`NativeImages::fill_msaa`), the zero
+//! bytes of a layer the game unmapped and the layer read again after a map (`dense_apply` below: one `msaa_image_store` dispatch a layer over every sample plane, from
+//! a zero buffer or from the layer's detiled planes), and its sync back (`msaa_image_load`, `guestsync`). A depth image's contents have no kernel
+//! (`image_msaa_depth_contents_unserved`) and a device without `shaderStorageImageMultisample` has none (`image_msaa_storage_unsupported`): the layers keep what
+//! they held and the name is the image's hole. Which layers are written is the single-sample rule's (`changes`): only a layer the change met.
+//!
 //! Sources, quoted from the Vulkan specification:
 //! - Sparse Resources, `VkPhysicalDeviceSparseProperties::residencyNonResidentStrict`: "access to non-resident regions of resources will be
 //!   guaranteed to return values as if the resource was populated with 0". The dense image gives the same value by holding zero bytes there.
@@ -33,7 +40,9 @@
 //! a PRT image, one `non_resident_spans` query; nothing per draw or dispatch. A change set: one `non_resident_spans` query and one cut per
 //! layer of each dense image the change meets, one zero buffer for all the layers zeroed by the call (host memory, held to the frame's fence)
 //! with one `vkCmdCopyBufferToImage` per call and image (a region per level of each layer), and the refilled layers' staging as the
-//! creation's upload does.
+//! creation's upload does. A multisampled image (prtb8msaa): one host zero buffer for all its zeroed layers (`layer_bytes` of the largest) and the refilled layers'
+//! staging, each readable by the GPU by address, and one store-kernel dispatch per written layer over every sample plane (`msaa_store_layers`: one storage view
+//! made once, two barriers a call); the CPU work is the detile of each refilled layer, as for any image. Per draw and dispatch: nothing.
 
 use super::super::*;
 use super::feed::MapLog;
@@ -84,7 +93,14 @@ pub fn route_of(fallback: Option<&str>) -> Route {
 /// (prtb2make, prtb3bind) and come to [`route_of`] by name. Pure: no card, vendor or driver key.
 pub fn offer_fallback(offer: &SparseOffer, volume: bool) -> Option<&'static str> {
     // The one rule is the offer's own (`SparseOffer::fallback`, prtb1dev).
-    offer.fallback(if volume { super::offer::ImageKind::Image3D } else { super::offer::ImageKind::Image2D })
+    offer_fallback_kind(offer, if volume { super::offer::ImageKind::Image3D } else { super::offer::ImageKind::Image2D })
+}
+
+/// [`offer_fallback`] for any kind of image, a multisampled one included: an image of 2, 4, 8 or 16 samples asks for the feature of its own count
+/// (`sparseResidency2Samples` ... `16Samples`, `offer::ImageKind::Msaa`), so a device that offers 4 samples and not 8 sends only the 8-sample image here
+/// (`prt_sparse_unsupported`, route C with the engine's kernels). Pure: the offer's own rule, no card key.
+pub fn offer_fallback_kind(offer: &SparseOffer, kind: super::offer::ImageKind) -> Option<&'static str> {
+    offer.fallback(kind)
 }
 
 /// What the device offers for sparse images, as it reports it (`Ctx::sparse`, prtb1dev: the features, `residencyNonResidentStrict` and the family that
@@ -98,11 +114,16 @@ pub fn device_offer() -> SparseOffer {
 /// report gives a fallback name. An image outside every aperture with no non-resident byte (every image that is not a partially resident texture)
 /// is `Normal`, whatever the device offers. Cost: one `non_resident` query and, when it says no, one `prt_region` test.
 pub fn route_for(arena: &dyn Arena, base: u64, slice: u64, layers: u32, volume: bool, offer: &SparseOffer) -> Route {
+    route_for_kind(arena, base, slice, layers, if volume { super::offer::ImageKind::Image3D } else { super::offer::ImageKind::Image2D }, offer)
+}
+
+/// [`route_for`] for any kind of image (a multisampled one: `ImageKind::Msaa(samples)`).
+pub fn route_for_kind(arena: &dyn Arena, base: u64, slice: u64, layers: u32, kind: super::offer::ImageKind, offer: &SparseOffer) -> Route {
     let whole = GuestRange { base, len: slice.saturating_mul(u64::from(layers)) };
     if slice == 0 || !(arena.non_resident(whole) || arena.prt_region(whole)) {
         return Route::Normal;
     }
-    route_of(offer_fallback(offer, volume))
+    route_of(offer_fallback_kind(offer, kind))
 }
 
 /// What happens to a layer when the game's map state changes under it.
@@ -268,6 +289,15 @@ struct Job {
     unread: BTreeSet<String>,
     spans: Vec<(u64, u64)>,
     area: (u32, u32),
+    /// A multisampled image: the layers to zero and the bytes of one layer's planes (`msaaimg::layer_bytes`); its copies are the kernel's.
+    ms: Option<MsJob>,
+}
+
+/// What a multisampled dense image needs of a call of [`NativeImages::dense_apply`]: the layers that are now wholly unmapped (zero planes) and the bytes of one
+/// layer's planes.
+struct MsJob {
+    zero_layers: Vec<u32>,
+    layer_bytes: u64,
 }
 
 /// The aspect a copy into an image of `format` and image aspects `aspect` writes: the depth plane of a depth image (a 32-bit float plane takes
@@ -327,9 +357,21 @@ impl NativeImages {
             let zero: Vec<u32> = ch.iter().filter(|c| c.1 == Action::Zero).map(|c| c.0).collect();
             let again: Vec<u32> = ch.iter().filter(|c| c.1 == Action::Refill).map(|c| c.0).collect();
             let (mut staging, mut regions) = (Vec::new(), Vec::new());
-            let (read, unread) = refill(io.arena, layout, d, &again, &mut staging, &mut regions);
             let aspect = copy_aspect(e.format, e.aspect);
-            jobs.push(Job { base: *base, image: e.image, aspect, zero: zero_plan(layout, &d.mips, &zero), zeroed: zero.len() as u32, staging, refill: regions, refilled: read.len() as u32, unread, spans: now, area: (e.width, e.height) });
+            // A multisampled image: the kernels move its bytes, or the image says why they cannot (no layer is written, the layers keep what they held).
+            if let Some(ms) = layout.msaa.as_deref() {
+                if let Some(why) = msaaimg::store_refusal(e) {
+                    let unread: BTreeSet<String> = std::iter::once(why.to_string()).collect();
+                    jobs.push(Job { base: *base, image: e.image, aspect, zero: ZeroPlan::default(), zeroed: 0, staging, refill: regions, refilled: 0, unread, spans: now, area: (e.width, e.height), ms: None });
+                    continue;
+                }
+                let (read, unread) = refill(io.arena, layout, d, &again, &mut staging, &mut regions);
+                let ms_job = MsJob { zero_layers: zero.clone(), layer_bytes: msaaimg::layer_bytes(ms) };
+                jobs.push(Job { base: *base, image: e.image, aspect, zero: ZeroPlan::default(), zeroed: zero.len() as u32, staging, refill: regions, refilled: read.len() as u32, unread, spans: now, area: (e.width, e.height), ms: Some(ms_job) });
+                continue;
+            }
+            let (read, unread) = refill(io.arena, layout, d, &again, &mut staging, &mut regions);
+            jobs.push(Job { base: *base, image: e.image, aspect, zero: zero_plan(layout, &d.mips, &zero), zeroed: zero.len() as u32, staging, refill: regions, refilled: read.len() as u32, unread, spans: now, area: (e.width, e.height), ms: None });
         }
         if jobs.is_empty() {
             return Ok(done);
@@ -349,23 +391,35 @@ impl NativeImages {
         } else {
             None
         };
+        // One zero buffer for the multisampled layers zeroed by this call (the planes of a layer read the same zeros), the kernel's: addressable storage.
+        let ms_zero_bytes = jobs.iter().filter_map(|j| j.ms.as_ref().filter(|m| !m.zero_layers.is_empty()).map(|m| m.layer_bytes)).max().unwrap_or(0);
+        let ms_zero = if ms_zero_bytes > 0 { Some(self.msaa_stage(&vec![0u8; ms_zero_bytes as usize])?) } else { None };
         for j in jobs {
-            if !j.zero.regions.is_empty() || !j.refill.is_empty() {
-                io.rec.image_use(j.image, j.aspect, Use::TransferDst);
-            }
-            if let (Some(buffer), false) = (zero_buffer, j.zero.regions.is_empty()) {
-                let copies: Vec<vk::BufferImageCopy> = j.zero.regions.iter().map(|r| copy_of(r, j.aspect)).collect();
-                unsafe { c.device.cmd_copy_buffer_to_image(io.rec.cmd(), buffer, j.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copies) };
-            }
-            if !j.refill.is_empty() {
-                let (buffer, memory, ptr) = c.host_buffer(j.staging.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC).map_err(|e| {
-                    crate::warn!("native images: dense refill staging {} bytes: {e}", j.staging.len());
-                    name::IMAGE_UPLOAD
-                })?;
-                unsafe { std::ptr::copy_nonoverlapping(j.staging.as_ptr(), ptr, j.staging.len()) };
-                self.hold(super::super::memstat::Kind::Upload, buffer, memory, j.staging.len() as u64);
-                let copies: Vec<vk::BufferImageCopy> = j.refill.iter().map(|r| copy_of(r, j.aspect)).collect();
-                unsafe { c.device.cmd_copy_buffer_to_image(io.rec.cmd(), buffer, j.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copies) };
+            if let Some(m) = &j.ms {
+                let mut fills = ms_zero.map_or_else(Vec::new, |a| msaaimg::zero_fills_of(&m.zero_layers, a));
+                if !j.refill.is_empty() {
+                    let addr = self.msaa_stage(&j.staging)?;
+                    fills.extend(msaaimg::fills_of(&j.refill, addr));
+                }
+                self.msaa_store_layers(io, j.base, &fills)?;
+            } else {
+                if !j.zero.regions.is_empty() || !j.refill.is_empty() {
+                    io.rec.image_use(j.image, j.aspect, Use::TransferDst);
+                }
+                if let (Some(buffer), false) = (zero_buffer, j.zero.regions.is_empty()) {
+                    let copies: Vec<vk::BufferImageCopy> = j.zero.regions.iter().map(|r| copy_of(r, j.aspect)).collect();
+                    unsafe { c.device.cmd_copy_buffer_to_image(io.rec.cmd(), buffer, j.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copies) };
+                }
+                if !j.refill.is_empty() {
+                    let (buffer, memory, ptr) = c.host_buffer(j.staging.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC).map_err(|e| {
+                        crate::warn!("native images: dense refill staging {} bytes: {e}", j.staging.len());
+                        name::IMAGE_UPLOAD
+                    })?;
+                    unsafe { std::ptr::copy_nonoverlapping(j.staging.as_ptr(), ptr, j.staging.len()) };
+                    self.hold(super::super::memstat::Kind::Upload, buffer, memory, j.staging.len() as u64);
+                    let copies: Vec<vk::BufferImageCopy> = j.refill.iter().map(|r| copy_of(r, j.aspect)).collect();
+                    unsafe { c.device.cmd_copy_buffer_to_image(io.rec.cmd(), buffer, j.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copies) };
+                }
             }
             for n in j.unread {
                 io.holes.hole(Hole { name: n, addr: j.base, at: None, area: Some(Area { surface: j.base, x: 0, y: 0, w: j.area.0, h: j.area.1 }), detail: None, span: None });

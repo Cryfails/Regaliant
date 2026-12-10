@@ -18,18 +18,26 @@ use rdna::translate::ImageDim;
 
 use super::rres_slot::WORDS_SHAPE;
 use crate::gpu::desc::Tsharp;
-use crate::gpu::{images, tiling};
+use crate::gpu::native_frame::detile;
+use crate::gpu::images;
 
 /// A nonzero T# bit that the decode does not map, or a value it cannot lay out. The row names the field.
 pub(in crate::gpu::native_pass) const WORDS_UNMAPPED: &str = "rres_texture_words_unmapped";
 /// The T# min lod is nonzero (it is not mapped through `VK_EXT_image_view_min_lod`).
 pub(in crate::gpu::native_pass) const MIN_LOD: &str = "rres_texture_min_lod";
-/// The T# type is 1D (8), MSAA (14, 15) or not a type at all.
+/// The T# type is 1D (8) or not a type at all. (MSAA, 14 and 15, is taken: one level of 2, 4 or 8 samples, `MSAA_RANGE`.)
 pub(in crate::gpu::native_pass) const TYPE: &str = "rres_texture_type";
+/// A multisampled T# (type 14 or 15) whose BASE_LEVEL is not 0 or whose LAST_LEVEL is not the log2 of 2, 4 or 8 samples (RDNA2 ISA, image resource: "For
+/// MSAA, this should be set to 0", "For MSAA, holds log2(number of samples)"), or whose MAX_MIP is none of 0, the count and its log2.
+pub(in crate::gpu::native_pass) const MSAA_RANGE: &str = "texture_msaa_range_unmodeled";
+/// A multisampled T# in a swizzle mode other than 24 and 27: addrlib's `Gfx10MsaaSwModeMask` holds the Z_X and R_X modes of 64 KiB only (`MsaaLayout`).
+pub(in crate::gpu::native_pass) const MSAA_MODE: &str = "detile_msaa_unmodeled";
 /// The T# format has no Vulkan format.
 pub(in crate::gpu::native_pass) const FORMAT: &str = "rres_texture_format";
-/// The swizzle mode is an XOR mode (16 to 27): its layout needs the pipe count, which is unproven for the PS5.
-pub(in crate::gpu::native_pass) const XOR_UNPROVEN: &str = "rres_texture_xor_unproven";
+/// The T# swizzle mode is one the chip does not offer for the resource (`detile::on_chip_2d`, `detile::on_chip_3d`): AMD addrlib's
+/// `Gfx10Lib::ValidateSwModeParams` accepts a 2D resource only in `Gfx10Rsrc2dSwModeMask` and a 3D one only in `Gfx10Rsrc3dSwModeMask`,
+/// and the VAR modes need the RB+ block size the console's library does not have. The name is `detile::Refusal::SwizzleModeNotOnChip`'s.
+pub(in crate::gpu::native_pass) const SWIZZLE_MODE_NOT_ON_CHIP: &str = "swizzle_mode_not_on_chip";
 
 /// One named refusal, with the field the row prints and, for unmapped words, the offending bits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,19 +92,30 @@ pub(in crate::gpu::native_pass) fn decode(words: &[u32]) -> Result<TextureDecode
     if t.min_lod != 0 {
         return refuse(MIN_LOD, "min_lod", t.min_lod);
     }
-    if matches!(t.ty, 8 | 14 | 15) {
+    if t.ty == 8 {
         return refuse(TYPE, "type", t.ty);
     }
     let dim = ImageDim::from_type(t.ty, t.depth).ok_or(TextureRefusal { name: TYPE, field: "type", bits: t.ty })?;
     let format = images::vk_format(t.format).ok_or(TextureRefusal { name: FORMAT, field: "format", bits: u32::from(t.format) })?;
-    if tiling::is_xor(t.sw_mode) {
-        return refuse(XOR_UNPROVEN, "sw_mode", t.sw_mode);
+    // A mode the chip offers for this resource is taken: linear and the 14 thin modes (`detile::on_chip_2d`) for a surface, linear and the
+    // modes of `detile::on_chip_3d` for a volume (type 10). An XOR mode takes the chip's one pipe input (`detile::game_pipes`: addrlib selects
+    // one pattern table per device). Every other value of the field is addrlib's own refusal, named here and never guessed.
+    // A multisampled T#: the sample count is LAST_LEVEL's log2 and the resource is one level (`images::samples_of_tsharp`), in a mode addrlib's multisample
+    // mask holds (`MsaaLayout`: 24 and 27). The mip range below is then the sample count's, not a chain.
+    let msaa = matches!(t.ty, 14 | 15);
+    if msaa {
+        if let Err(name) = crate::gpu::native_frame::images::samples_of_tsharp(t.base_level, t.last_level, t.max_mip) {
+            return refuse(name, "last_level", t.last_level);
+        }
+        if !matches!(t.sw_mode, 24 | 27) {
+            return refuse(MSAA_MODE, "sw_mode", t.sw_mode);
+        }
     }
-    // Swizzle modes the layout code has no table for (12 to 15, 28 to 31) are not guessed.
-    if !matches!(t.sw_mode, 0..=11) {
-        return refuse(WORDS_UNMAPPED, "sw_mode", t.sw_mode);
+    let on_chip = if t.ty == 10 { detile::on_chip_3d(t.sw_mode) } else { detile::on_chip_2d(t.sw_mode) };
+    if !on_chip {
+        return refuse(SWIZZLE_MODE_NOT_ON_CHIP, "sw_mode", t.sw_mode);
     }
-    if t.last_level < t.base_level {
+    if !msaa && t.last_level < t.base_level {
         return refuse(WORDS_UNMAPPED, "last_level_below_base", t.last_level);
     }
     Ok(TextureDecode { t, format, dim })
@@ -163,9 +182,42 @@ mod tests {
 
     #[test]
     fn rres_texture_type_refuses() {
-        for ty in [0u32, 1, 7, 8, 14, 15] {
+        for ty in [0u32, 1, 7, 8] {
             assert_eq!(refusal(&with(3, (good()[3] & 0x0fff_ffff) | (ty << 28))), (TYPE, "type"), "type {ty}");
         }
+    }
+
+    /// A multisampled T# (types 14 and 15, RDNA2 ISA image resource): BASE_LEVEL 0, LAST_LEVEL the log2 of the sample count, MAX_MIP 0, the count or its
+    /// log2, in mode 24 or 27. Every other value of those fields is a named refusal, never a smaller count.
+    #[test]
+    fn rres_texture_msaa_types_are_taken_with_their_fields_and_nothing_else() {
+        let words = |ty: u32, base: u32, last: u32, sw: u32, max_mip: u32| {
+            let mut w = good();
+            w[3] = (good()[3] & 0xfff) | (base << 12) | (last << 16) | (sw << 20) | (ty << 28);
+            w[5] = max_mip << 4;
+            w
+        };
+        for (ty, dim) in [(14u32, ImageDim::D2Msaa), (15, ImageDim::D2MsaaArray)] {
+            for (last, samples) in [(1u32, 2u32), (2, 4), (3, 8)] {
+                for sw in [24u32, 27] {
+                    for mm in [0, samples, last] {
+                        let d = decode(&words(ty, 0, last, sw, mm)).unwrap_or_else(|e| panic!("type {ty} last {last} sw {sw} max_mip {mm}: {e:?}"));
+                        assert_eq!((d.dim, d.t.last_level), (dim, last));
+                    }
+                    assert_eq!(refusal(&words(ty, 0, last, sw, 15)), (MSAA_RANGE, "last_level"), "max_mip 15");
+                }
+                // A mode addrlib's multisample mask does not hold.
+                for sw in [0u32, 5, 9, 25, 26] {
+                    assert_eq!(refusal(&words(ty, 0, last, sw, 0)), (MSAA_MODE, "sw_mode"), "type {ty} mode {sw}");
+                }
+            }
+            for (base, last) in [(1u32, 2u32), (0, 0), (0, 4), (0, 9), (3, 3)] {
+                assert_eq!(refusal(&words(ty, base, last, 27, 0)), (MSAA_RANGE, "last_level"), "type {ty} base {base} last {last}");
+            }
+        }
+        // Must change nothing: the single-sample types decode as before, the 1D type is still refused.
+        assert!(decode(&words(9, 0, 0, 0, 0)).is_ok());
+        assert_eq!(refusal(&words(8, 0, 0, 0, 0)), (TYPE, "type"));
     }
 
     #[test]
@@ -178,13 +230,42 @@ mod tests {
     }
 
     #[test]
-    fn rres_texture_xor_unproven_refuses_modes_16_to_27() {
-        for sw in 16u32..=27 {
-            assert_eq!(refusal(&with(3, (good()[3] & !(0x1f << 20)) | (sw << 20))), (XOR_UNPROVEN, "sw_mode"), "mode {sw}");
+    fn rres_texture_every_value_of_the_swizzle_mode_field_is_taken_or_named() {
+        let at = |sw: u32, ty: u32| with(3, (good()[3] & !(0x1f << 20) & 0x0fff_ffff) | (sw << 20) | (ty << 28));
+        // A surface (type 9, 2D): the modes the chip offers (linear and the 14 of `MAPPED_MODES`) are taken, and each XOR mode's layout exists at
+        // every element size of the T# FORMAT table's 1 to 16 byte formats.
+        for sw in 0u32..32 {
+            let on_chip = sw == 0 || detile::MAPPED_MODES.contains(&sw);
+            assert_eq!(detile::on_chip_2d(sw), on_chip, "mode {sw}");
+            if on_chip {
+                assert!(decode(&at(sw, 9)).is_ok(), "mode {sw}");
+                if sw != 0 {
+                    for fmt in [1u16, 14, 56, 64, 77] {
+                        let d = detile::SurfaceDesc { sw_mode: sw, format: fmt, width: 64, height: 32, levels: 1, slices: 1, linear_pitch: None };
+                        assert!(detile::NativeLayout::for_game(&d).is_ok(), "mode {sw} format {fmt}");
+                    }
+                }
+            } else {
+                // 3, 4, 7, 8, 11 (they were taken by the old rule and refused later as no layout), 12 to 16, 19, 20, 23 and 28 to 31.
+                assert_eq!(refusal(&at(sw, 9)), (SWIZZLE_MODE_NOT_ON_CHIP, "sw_mode"), "mode {sw}");
+                assert_eq!(decode(&at(sw, 9)).unwrap_err().bits, sw, "mode {sw}");
+            }
         }
-        // The layout code has no table for these: named, not guessed.
-        for sw in [12u32, 13, 14, 15, 28, 29, 30, 31] {
-            assert_eq!(refusal(&with(3, (good()[3] & !(0x1f << 20)) | (sw << 20))), (WORDS_UNMAPPED, "sw_mode"), "mode {sw}");
+        // A volume (type 10): linear and the modes of the 3D mask; a 2D-only mode (1, 2, 6, 10, 18, 22) is named, and the answer matches what
+        // `for_game_3d` lays out (linear is the decode's own, the layout refuses it by its own name).
+        for sw in 0u32..32 {
+            let on_chip = sw == 0 || detile::volume_mode(sw);
+            assert_eq!(detile::on_chip_3d(sw), on_chip, "mode {sw}");
+            assert_eq!(decode(&at(sw, 10)).is_ok(), on_chip, "volume mode {sw}");
+            if !on_chip {
+                assert_eq!(refusal(&at(sw, 10)), (SWIZZLE_MODE_NOT_ON_CHIP, "sw_mode"), "volume mode {sw}");
+            }
+        }
+        for sw in [5u32, 9, 17, 21, 24, 25, 26, 27] {
+            assert!(detile::volume_mode(sw), "mode {sw}");
+        }
+        for sw in [1u32, 2, 6, 10, 18, 22] {
+            assert!(!detile::volume_mode(sw) && detile::on_chip_2d(sw), "mode {sw}");
         }
     }
 

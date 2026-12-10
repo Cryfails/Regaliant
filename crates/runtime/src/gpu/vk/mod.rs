@@ -94,6 +94,9 @@ pub struct Ctx {
     /// bufferDeviceAddress enabled: guest imports and video-memory homes get
     /// GPU addresses that fault reports name (`note_gpu_range`).
     pub device_addresses: bool,
+    /// shaderStorageImageMultisample enabled (reported by the device, VkPhysicalDeviceFeatures): a storage image may have more than one sample, which the
+    /// engine's multisampled image kernels need (`native_frame::images::msaaimg`).
+    pub storage_image_multisample: bool,
     /// robustBufferAccess2 and nullDescriptor enabled: loads past a storage
     /// buffer binding's range read 0, and a null buffer binds as all zeros
     /// (`tune hw_bounds`).
@@ -1240,6 +1243,7 @@ fn init_inner() -> Result<(), String> {
             .shader_int64(core.shader_int64 != 0)
             .shader_storage_image_write_without_format(core.shader_storage_image_write_without_format != 0)
             .shader_storage_image_read_without_format(core.shader_storage_image_read_without_format != 0)
+            .shader_storage_image_multisample(core.shader_storage_image_multisample != 0)
             .vertex_pipeline_stores_and_atomics(core.vertex_pipeline_stores_and_atomics != 0)
             .fragment_stores_and_atomics(core.fragment_stores_and_atomics != 0)
             .multi_draw_indirect(core.multi_draw_indirect != 0)
@@ -1574,6 +1578,7 @@ fn init_inner() -> Result<(), String> {
             labels: labels_on.then(|| ash::ext::debug_utils::Device::new(&instance, &device)),
             names: validation.then(|| ash::ext::debug_utils::Device::new(&instance, &device)),
             device_addresses,
+            storage_image_multisample: core.shader_storage_image_multisample != 0,
             robust2_null: r2_supported.robust_buffer_access2 != 0 && r2_supported.null_descriptor != 0,
             draw_indirect_count,
             sparse_buffers,

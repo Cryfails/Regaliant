@@ -29,7 +29,7 @@ pub(super) fn full() -> SparseOffer {
 }
 
 fn ask(volume: bool) -> Ask {
-    Ask { format: vk::Format::R8G8B8A8_UNORM, usage: vk::ImageUsageFlags::SAMPLED, flags: make::sparse_flags(vk::ImageCreateFlags::empty()), volume, width: 128, height: 128, depth: if volume { 32 } else { 1 }, layers: 4, levels: 8 }
+    Ask { format: vk::Format::R8G8B8A8_UNORM, usage: vk::ImageUsageFlags::SAMPLED, flags: make::sparse_flags(vk::ImageCreateFlags::empty()), volume, samples: vk::SampleCountFlags::TYPE_1, width: 128, height: 128, depth: if volume { 32 } else { 1 }, layers: 4, levels: 8 }
 }
 
 /// The route an image takes: the creation rule (`make::verdict`) and the route its fallback name gives (`dense::route_of`), as `build` composes them.

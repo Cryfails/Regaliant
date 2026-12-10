@@ -7,6 +7,11 @@
 //!   nothing (the device gives their value, `residencyNonResidentStrict`; the data stays in memory the pool takes back). The image's residency record, its
 //!   upload mask and the layers it marks as holding the device's value (`Entry::device_value`) follow the change.
 //!
+//! A multisampled sparse image (piece prtb8msaa) is written by the engine's kernel, never by a buffer-image copy (Vulkan, `vkCmdCopyBufferToImage`: "dstImage must
+//! have a sample count equal to VK_SAMPLE_COUNT_1_BIT"): the layers its newly resident units lie in are detiled into fragment planes (`upload_layers_masked`) and
+//! written by one `msaa_image_store` dispatch a layer (`msaa_store_layers`); a write to a unit that is still non-resident is discarded by the device. A depth
+//! image or a device without multisampled storage images has no kernel: the layers keep what they held and the refusal's name is the image's hole.
+//!
 //! Per-frame cost: one relaxed atomic load per texture fetch while the engine follows any image (`PendingMaps::waiting`); nothing else unless the game
 //! mapped or unmapped inside a followed image: then one `non_resident_spans` query per layer set and one host staging buffer and one copy call per changed
 //! image. Per draw and dispatch: nothing more.
@@ -75,7 +80,12 @@ impl NativeImages {
             }
             let (mut staging, mut regions): (Vec<u8>, Vec<Region>) = (Vec::new(), Vec::new());
             let mut names: BTreeSet<String> = BTreeSet::new();
-            for (layer, (a, b)) in per_layer {
+            // A multisampled image whose bytes the kernels cannot write: nothing is read for it, and the refusal is named once.
+            let refused = if layout.msaa.is_some() { msaaimg::store_refusal(&self.surfaces[&base]) } else { None };
+            if let (Some(why), false) = (refused, per_layer.is_empty()) {
+                names.insert(why.to_string());
+            }
+            for (layer, (a, b)) in per_layer.into_iter().filter(|_| refused.is_none()) {
                 let (mut lo, mut hi) = (u64::MAX, 0u64);
                 for l in a..=b {
                     if let Some((off, len)) = units::level_range(&layout, l) {
@@ -96,6 +106,11 @@ impl NativeImages {
                 io.holes.hole(Hole { name: n, addr: base, at: None, area: Some(Area { surface: base, x: 0, y: 0, w: e.width, h: e.height }), detail: None, span: None });
             }
             if regions.is_empty() {
+                continue;
+            }
+            if layout.msaa.is_some() {
+                let addr = self.msaa_stage(&staging)?;
+                self.msaa_store_layers(io, base, &msaaimg::fills_of(&regions, addr))?;
                 continue;
             }
             let (image, aspect) = (e.image, copy_aspect(e.format, e.aspect));

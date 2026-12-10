@@ -459,6 +459,8 @@ pub(super) struct Family {
     pub(super) volume_depth: Option<u32>,
     pub(super) levels: u32,
     pub(super) sw_mode: u32,
+    /// Samples per pixel: 1, or 2, 4 or 8 for a multisampled surface (`msaaimg`). Memory of another count is another layout.
+    pub(super) samples: u32,
 }
 
 /// The bytes of a texel of the depth aspect of a depth format, when a colour image of the same-size float format can take the
@@ -577,12 +579,12 @@ pub(super) fn held_recorded(recorded_rows: bool, native_made: bool, refused_rows
 
 /// The shape of the memory an image holds.
 pub(super) fn family_of(e: &Entry) -> Family {
-    Family { format: e.format, width: e.width, height: e.height, volume_depth: e.volume.then_some(e.depth), levels: e.levels, sw_mode: e.sw_mode }
+    Family { format: e.format, width: e.width, height: e.height, volume_depth: e.volume.then_some(e.depth), levels: e.levels, sw_mode: e.sw_mode, samples: e.samples }
 }
 
 /// The shape a T# asks for.
 pub(super) fn family_of_spec(s: &TextureSpec) -> Family {
-    Family { format: s.format, width: s.t.width, height: s.t.height, volume_depth: (s.dim == Dim::D3).then_some(s.depth), levels: s.levels, sw_mode: s.t.sw_mode }
+    Family { format: s.format, width: s.t.width, height: s.t.height, volume_depth: (s.dim == Dim::D3).then_some(s.depth), levels: s.levels, sw_mode: s.t.sw_mode, samples: s.samples }
 }
 
 /// Whether a surface native made is only partly right at the end of a frame: a writer of it was refused or skipped (`refused`:
@@ -688,7 +690,7 @@ impl NativeImages {
 
     pub(super) fn facts(&self, base: u64) -> Option<SurfaceFacts> {
         let e = self.surfaces.get(&base)?;
-        Some(SurfaceFacts { made: e.made, format: e.format, width: e.width, height: e.height, levels: e.levels, layers: e.layers, sw_mode: e.sw_mode, volume: e.volume, written: self.wrote(base, e) })
+        Some(SurfaceFacts { made: e.made, format: e.format, width: e.width, height: e.height, levels: e.levels, layers: e.layers, sw_mode: e.sw_mode, samples: e.samples, volume: e.volume, written: self.wrote(base, e) })
     }
 
     /// The base of the image whose memory `base` is: the depth image's own base for its stencil plane, else `base`.

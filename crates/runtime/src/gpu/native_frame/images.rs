@@ -40,6 +40,7 @@ pub use evict::evict_counts;
 mod guestsync;
 mod ledger;
 mod memplace;
+mod msaaimg;
 pub(crate) use memplace::SharedPlacer;
 mod planes;
 mod refill;
@@ -81,6 +82,7 @@ pub use target_spec::*;
 use planes::*;
 pub use ledger::*;
 pub use upload::*;
+pub use msaaimg::samples_of_tsharp;
 
 // ---------------------------------------------------------------------------------------------
 // Names (stable: rows and holes-<i>.txt are matched by them)
@@ -94,7 +96,7 @@ pub mod name {
     pub const TEXTURE_MIN_LOD: &str = "texture_min_lod";
     /// The T# min lod is above the index of the view's last mip level (Vulkan VUID-VkImageViewMinLodCreateInfoEXT-minLod-06456).
     pub const TEXTURE_MIN_LOD_RANGE: &str = "texture_min_lod_beyond_view";
-    /// 1D, 1D array, MSAA or no type.
+    /// 1D, 1D array or no type (MSAA T# types 14 and 15 are `msaaimg`'s).
     pub const TEXTURE_TYPE: &str = "texture_type_unmapped";
     /// A 2D T# two bindings of one draw read in two forms, a plain 2D image and a one-layer 2D array (`ImageUses`): one view cannot be both.
     pub const IMAGE_VIEW_FORMS_DIFFER: &str = "image_view_forms_differ";
@@ -102,7 +104,7 @@ pub mod name {
     pub const TEXTURE_3D: &str = "texture_3d_unmodeled";
     /// A 3D T# whose swizzle mode is not the one the extent is sized for (64 KiB S, mode 9).
     pub const TEXTURE_3D_MODE: &str = "texture_3d_mode_unmodeled";
-    /// A 3D T# of more than one level (the chain's layout is not sized), or whose element is not 1 to 16 bytes plain.
+    /// A 3D T# whose element is a block format (every level of a plain volume is laid out, `detile::NativeLayout::for_game_3d`).
     pub const TEXTURE_3D_MIPS: &str = "texture_3d_mips_unmodeled";
     /// The T# format has no Vulkan format here.
     pub const TEXTURE_FORMAT: &str = "texture_format_unmapped";
@@ -206,6 +208,32 @@ pub mod name {
     pub const IMAGE_GUEST_LAYOUT_UNKNOWN: &str = "image_guest_layout_unknown";
     /// A buffer reader meets a depth or stencil image's memory: the engine gives guest bytes of colour images only.
     pub const IMAGE_GUEST_DEPTH_UNSERVED: &str = "image_guest_depth_unserved";
+    /// A volume of several levels whose chain has a mip in the tail: the device detiler's volume form has no room for a tail mip's coordinates
+    /// (`NativeLayout::device_words`), so the memory is not put in the image's order on the device; the CPU detiler lays the mip out.
+    pub const IMAGE_GUEST_VOLUME_TAIL: &str = "image_guest_volume_tail_unserved";
+    /// A multisampled T# (type 14 or 15) whose view fields are not what the ISA defines for one: BASE_LEVEL other than 0, LAST_LEVEL not
+    /// the log2 of 2, 4 or 8 samples, or a MAX_MIP past the same count (RDNA2 ISA, T# word 3 BASE_LEVEL/LAST_LEVEL, word 5 MAX_MIP).
+    pub const TEXTURE_MSAA_RANGE: &str = "texture_msaa_range_unmodeled";
+    /// The device's report (`vkGetPhysicalDeviceImageFormatProperties`, `sampleCounts` for the image's format, usage and flags) does not list the
+    /// surface's sample count: no multisampled image of it is made (Vulkan, VkImageCreateInfo: `samples` must be a count the format supports).
+    pub const IMAGE_MSAA_SAMPLES: &str = "image_msaa_samples_unsupported";
+    /// The device does not enable `shaderStorageImageMultisample` (or reports no storage use for the format's size class): a multisampled image
+    /// cannot be given the guest bytes nor give them back, since `vkCmdCopyBufferToImage` and `vkCmdCopyImageToBuffer` need a one-sample image.
+    pub const IMAGE_MSAA_STORAGE: &str = "image_msaa_storage_unsupported";
+    /// A multisampled depth image has no contents from guest bytes and gives none back: a depth format is no storage-image format and no
+    /// buffer copy takes a multisampled image, so a target's start is a named hole and a texture of it is refused.
+    pub const IMAGE_MSAA_DEPTH: &str = "image_msaa_depth_contents_unserved";
+    /// A multisampled surface whose samples and fragments differ (EQAA: `CB_COLORn_ATTRIB` NUM_SAMPLES above NUM_FRAGMENTS): the fragment
+    /// plane count is not the sample count, and FMASK (which maps them) is its own mechanism.
+    pub const TARGET_MSAA_EQAA: &str = "target_eqaa_unmodeled";
+    /// A multisampled colour target with FMASK or CMASK metadata on (`CB_COLORn_INFO` FAST_CLEAR bit 13 or COMPRESSION bit 14): those bytes are not a
+    /// plane of samples. FMASK and CMASK are their own mechanism (the metadata decompress), not this piece's; the name is `targets.rs`' own.
+    pub const TARGET_MSAA_METADATA: &str = "target_cmask_fmask_unmodeled";
+    /// A copy between a multisampled image and a differently shaped one (a refill of a stale multisampled cell through the arena, a stand-in's
+    /// copy): only a direct copy of an image of the same shape is made, since the buffer copies take a one-sample image.
+    pub const IMAGE_MSAA_COPY: &str = "image_msaa_copy_unserved";
+    /// A shader stores through a multisampled T# (the stage's multisampled image dimension is sampled and fetched here, never stored).
+    pub const TEXTURE_MSAA_STORE: &str = "texture_msaa_store_unmodeled";
     /// A buffer reader meets an image whose texel size is not the guest element size of its layout (a format the engine converted).
     pub const IMAGE_GUEST_FORMAT: &str = "image_guest_format_unserved";
     /// A buffer, CP, DMA or fill write over the memory of an image cell the engine cannot apply to the image: the cell's guest bytes are not given by
@@ -268,6 +296,10 @@ pub mod name {
     pub const NOTED_T_RESOURCE_LEVEL_0: &str = "noted_t_resource_level_0";
     pub const NOTED_T_RESOURCE_LEVEL_0_COMMANDS: &str = "noted_t_resource_level_0_commands";
     pub const NOTED_T_USES: &str = "noted_t_uses";
+    /// Census count, never a refusal (G391, `cgimgpipes`): the surfaces the frame put in the store whose layout takes the chip-wide pipe input without a
+    /// game record of its own (`detile::pipes_chip_wide`: an XOR mode with a pattern table at an element size the game's records of modes 24 and 27
+    /// do not cover), once each by base.
+    pub const DETILE_PIPES_CHIP_WIDE: &str = "detile_pipes_chip_wide";
     /// Census count, never a refusal (a device that offers neither an f32 flush nor an f32 preserve mode, the owner's choice (c) of 12-09, G374): the
     /// modules, once each, of the frame's draws and dispatches whose f32 denormals were left to the device (`spirv_code::denorm32_left`). The
     /// same row, from the same name, is counted at module load and in a store build's output (`rdna::translate::floatmode::refusal`).
@@ -509,6 +541,10 @@ struct Entry {
     /// The swizzle mode of the stencil plane's memory (DB_STENCIL_INFO, [`TargetSpec::stencil_sw_mode`]): what an image that
     /// takes the plane (`depth_plane_to_colour`) is made with, so the depth bind that follows finds it (`holds_stencil_plane`).
     stencil_sw_mode: u32,
+    /// Samples per pixel: 1, or 2, 4 or 8 for a multisampled image (`msaaimg`).
+    samples: u32,
+    /// A multisampled colour image made with the storage use (the engine's kernels can write and read its fragments); false for a plain image.
+    msaa_storage: bool,
 }
 
 /// An image of a base that another shape (format or size) of the same memory took the place of: its ledger rows, and
@@ -640,6 +676,9 @@ pub struct NativeImages {
     /// The shader objects (by handle) the frame's draws and dispatches ran whose f32 denormals the device decides (`ImageStore::note_float_module`):
     /// the census row `float_denorm32_device_choice`. Kept only when the census tool asked.
     float_left: BTreeSet<u64>,
+    /// The bases of the surfaces the frame put in the store whose layout took the chip-wide pipe input without a game record
+    /// (`surf_insert`): the census row `detile_pipes_chip_wide`. Kept only when the census tool asked.
+    pipes_wide: BTreeSet<u64>,
     /// The frame's buffer readers over memory no surface of the store held when they ran and no recorded write covered: (first byte, end).
     /// Pushed by a reader that is kept, read by `early_readers_named` when an image is made over a save-named GPU base. No lock: one queue
     /// thread uses the store at a time.
@@ -798,6 +837,8 @@ struct Plan {
     /// The first layers of the image that a copy of an older image overwrites after the image is made (`grow`): their first
     /// contents are never read, so neither the save, nor memory, nor a fill is asked for them.
     skip_layers: u32,
+    /// Samples per pixel: 1, or 2, 4 or 8 (`msaaimg`); the layout is then `NativeLayout::for_game_msaa`'s.
+    samples: u32,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -944,7 +985,7 @@ pub fn first_touch(f: &TouchFacts<'_>) -> Touch {
 
 impl NativeImages {
     pub fn new() -> NativeImages {
-        NativeImages { lax_unread: false, store_only_maker: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), placer: Default::default(), evict: Default::default(), doomed: Vec::new(), flight: None, life: None, live_retire: false, reaps: 0, stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: (0, None), stand: standin::State::default(), sparse: Default::default(), cube_limits: HashMap::new(), surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), counts: { let mut c = guestsync::Counts::default(); c.new_frame(); c }, rl_uses: Default::default(), rl_cmds: Default::default(), readers: std::cell::RefCell::new(Vec::new()), float_left: BTreeSet::new(), syncs: [0; 3], transfer_caps: None, refill: refill::Refill::default() }
+        NativeImages { lax_unread: false, store_only_maker: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), placer: Default::default(), evict: Default::default(), doomed: Vec::new(), flight: None, life: None, live_retire: false, reaps: 0, stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: (0, None), stand: standin::State::default(), sparse: Default::default(), cube_limits: HashMap::new(), surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), counts: { let mut c = guestsync::Counts::default(); c.new_frame(); c }, rl_uses: Default::default(), rl_cmds: Default::default(), readers: std::cell::RefCell::new(Vec::new()), float_left: BTreeSet::new(), pipes_wide: BTreeSet::new(), syncs: [0; 3], transfer_caps: None, refill: refill::Refill::default() }
     }
 
 
@@ -1110,7 +1151,8 @@ impl NativeImages {
 
     /// The image behind a guest base (read back, copies).
     pub fn image_at(&self, base: u64) -> Option<(vk::Image, vk::Format, vk::ImageAspectFlags)> {
-        self.surfaces.get(&base).map(|e| (e.image, e.format, e.aspect))
+        // (The sheet tool copies the image to a buffer, which Vulkan takes only from a one-sample image: a multisampled surface is not listed.)
+        self.surfaces.get(&base).filter(|e| e.samples == 1).map(|e| (e.image, e.format, e.aspect))
     }
 
     /// The frame-start holes of the target at `base` (the pattern it was made with: unproven contents, DCC, HTILE,
@@ -1482,6 +1524,7 @@ impl ImageStore for NativeImages {
             (name::NOTED_T_RESOURCE_LEVEL_0_COMMANDS, self.rl_cmds.borrow().len() as u64),
             (name::NOTED_T_USES, self.rl_uses[1].get()),
             (name::FLOAT_DENORM32_DEVICE_CHOICE, self.float_left.len() as u64),
+            (name::DETILE_PIPES_CHIP_WIDE, self.pipes_wide.len() as u64),
         ]
     }
 
@@ -1863,6 +1906,7 @@ impl ImageStore for NativeImages {
         self.rl_uses = Default::default();
         self.rl_cmds.get_mut().clear();
         self.float_left.clear();
+        self.pipes_wide.clear();
         self.frame_no += 1;
         // The frame that ended is finished (its final submit completed): the slots it was the last user of are free.
         if let Some(mut table) = super::bindless::existing() {

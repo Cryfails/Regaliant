@@ -90,10 +90,18 @@ pub fn block_mode(layout: &NativeLayout, fs: &FormatSparse) -> bool {
     }
 }
 
-/// The bytes (offset within a layer's slice, length) a level occupies in guest memory: `NativeLayout::level_bytes`, and for a volume (one level) its
-/// whole padded volume, the layout's `slice_size`. None for a level the layout does not size.
+/// The bytes (offset within a layer's slice, length) a level occupies in guest memory: `NativeLayout::level_bytes`, and for a volume (one level) or a
+/// multisampled surface (one level of every fragment plane, `NativeLayout::for_game_msaa`) its whole padded slice, the layout's `slice_size`. None for a
+/// level the layout does not size.
+///
+/// A multisampled surface's 64 KiB tiles are the units' blocks as a 2D layout's are (`msaa.rs` rule 4: `blkIdx = yb * (pitch / blockWidth) + xb`, the
+/// block `blkIdx << 16` bytes in, row-major from the slice's first byte, a tile holding every fragment of its own `block_w` x `block_h` pixels), and the
+/// device's block is a rectangle of texels (Vulkan, `VkSparseImageFormatProperties::imageGranularity`: "the width, height, and depth of the sparse image
+/// block in texels or compressed texel blocks"; a texel of a multisampled image is all of its samples). So where the device's block for the image's sample
+/// count is exactly the tile's pixel rectangle (`block_mode`, from the device's own entry for the count) a map edge on a tile edge is a block edge, and
+/// `tile_start` applies to it unchanged; any other block shape keeps the whole level as the one unit, as for a 2D image.
 pub fn level_range(layout: &NativeLayout, level: u32) -> Option<(u64, u64)> {
-    if layout.thick.is_some() {
+    if layout.thick.is_some() || layout.msaa.is_some() {
         return (level == 0 && layout.mips.len() == 1).then_some((0, layout.slice_size));
     }
     layout.level_bytes(level)

@@ -321,8 +321,9 @@ fn r12_private_branch_picks_buffer_1_or_2_from_the_64_bit_word_under_the_mask() 
 
 /// The private BRANCH's control dword is `mode | func << 8` (`sceAgcCbBranch` writes `mode & 3` and `func & 7`, so the game library can write func 7 and
 /// any mode). PAL `ME_WAIT_REG_MEM_function_enum` defines the function values 0 to 6 only: func 7 refuses by name (`branch_function_unmodelled:7`), reads
-/// no condition, takes neither buffer and the walk goes on after the packet. No source gives the mode bits a meaning: every nonzero mode runs as the
-/// mode 0 call-and-return walk and is counted `branch_mode_as_call:<mode>`. Must change nothing: funcs 0 to 6 with mode 0 choose a buffer as before and name nothing.
+/// no condition, takes neither buffer and the walk goes on after the packet. Mode 2 and 3 have no meaning (`sceAgcDcbJump`'s mode is the one-bit chain
+/// flag) and refuse by name, `branch_mode_undefined:<mode>`; mode 1 (chain) is tested in `cp_fields.rs`. Must change nothing: funcs 0 to 6 with mode 0
+/// choose a buffer as before and name nothing.
 #[test]
 fn fuagcbranch_func_7_and_nonzero_mode_refuse_by_name_and_take_no_buffer() {
     let (cond, l1, l2, after) = (BASE + 0x8_0000, BASE + 0x8_1000, BASE + 0x8_2000, BASE + 0x8_3000);
@@ -347,9 +348,9 @@ fn fuagcbranch_func_7_and_nonzero_mode_refuse_by_name_and_take_no_buffer() {
         assert_eq!((rig.counts().draws, rig.host.get(after)), (0, 0x33), "the walk goes on after the packet");
         assert!(rig.reader.stops.is_empty());
     }
-    // Every nonzero mode value with every function (0 to 6): the mode 0 call-and-return walk by the comparison (word 5, reference 5), counted by mode;
-    // function 7 refuses by its own name and takes no buffer, and no mode count (the packet is not carried out).
-    for mode in 1u32..=3 {
+    // Mode 2 and 3 with every function (0 to 6): refused by name, no condition read, neither buffer taken, the walk goes on after the packet;
+    // function 7 refuses by its own name first and takes no buffer, and no mode name (the packet is not carried out).
+    for mode in 2u32..=3 {
         for func in 0u32..=7 {
             let rig = branch((func << 8) | mode, 5, 5);
             let ctx = format!("func {func} mode {mode}");
@@ -359,11 +360,9 @@ fn fuagcbranch_func_7_and_nonzero_mode_refuse_by_name_and_take_no_buffer() {
                 assert_eq!((rig.counts().draws, rig.host.get(after)), (0, 0x33));
                 continue;
             }
-            let pass = matches!(func, 0 | 2 | 3 | 5);
-            assert_eq!(taken(&rig), (pass, !pass), "{ctx}");
-            assert_eq!(named_skips(&rig), vec![(format!("branch_mode_as_call:{mode}"), 1u64)], "{ctx}");
-            // Call and return: the packet after the branch runs, and the draw of buffer 2 is counted.
-            assert_eq!((rig.counts().draws, rig.host.get(after)), (!pass as u64, 0x33), "{ctx}");
+            assert_eq!(taken(&rig), (false, false), "{ctx}");
+            assert_eq!(named_skips(&rig), vec![(format!("branch_mode_undefined:{mode}"), 1u64)], "{ctx}");
+            assert_eq!((rig.counts().draws, rig.host.get(after)), (0, 0x33), "{ctx}");
             assert!(rig.reader.stops.is_empty(), "{ctx}");
         }
     }
@@ -425,9 +424,9 @@ fn fuagcbranch_write_data_every_dst_sel_value_is_carried_out_or_named() {
 /// DMA_DATA `src_sel` (dword 1 bits 30:29, PAL `ME_DMA_DATA_src_sel_enum`: 0 src_addr_using_sas, 1 gds, 2 data, 3 src_addr_using_l2) with `sas` (dword 6
 /// bit 26: 0 memory, 1 register), and `dst_sel` (bits 21:20, `ME_DMA_DATA_dst_sel_enum`: 0 dst_addr_using_das, 1 gds, 2 dst_nowhere, 3 dst_addr_using_l2)
 /// with `das` (bit 27). Carried out: src_sel 0 (memory or, with sas, the register file: `saic` 1 or one dword), 2 and 3 (memory); dst_sel 0 and 3
-/// (memory), 2 (nowhere). Named: gds (src_sel 1, dst_sel 1) and a register destination (das); `sas` with src_sel 1 or 3 is a combination no source
-/// defines and is named `dma_data_src_sel_sas_unmodelled:<src_sel>`, with nothing written (it used to write the register file's value); `sas` with
-/// src_sel 2 (data) is named `dma_data_sas_with_src_sel_data`; a register source over several dwords with `saic` 0 (increment) is named
+/// (memory), 2 (nowhere). Named: gds (src_sel 1, dst_sel 1) and a register destination (das); `sas` with src_sel 1 is a combination no source
+/// defines and is named `dma_data_src_sel_sas_unmodelled:1`, with nothing written (it used to write the register file's value); `sas` with src_sel 3 is
+/// not read (the memory copy, counted `dma_data_sas_ignored:3`); `sas` with src_sel 2 (data) is named `dma_data_sas_with_src_sel_data`; a register source over several dwords with `saic` 0 (increment) is named
 /// `dma_data_src_register_increment_unmodelled`. One rule for every path (`effects_dma::refuse_form`).
 #[test]
 fn fuagcbranch_dma_data_every_src_sel_and_dst_sel_value_is_carried_out_or_named() {
@@ -437,10 +436,10 @@ fn fuagcbranch_dma_data_every_src_sel_and_dst_sel_value_is_carried_out_or_named(
     let run = |src_sel: u32, dst_sel: u32, sas: bool, das: bool| {
         let mut rig = Rig::new();
         rig.host.put(src, &[0x11, 0x22, 0x33, 0x44]);
-        let src_word = if src_sel == 2 { 0xAB } else if sas { reg_addr } else { lo(src) };
+        let src_word = if src_sel == 2 { 0xAB } else if sas && src_sel != 3 { reg_addr } else { lo(src) };
         let c1 = (src_sel << 29) | (dst_sel << 20);
         let c6 = 16 | ((sas as u32) << 26) | ((das as u32) << 27);
-        rig.run(&cat(&[pkt(op::SET_UCONFIG_REG, &[0xC1, 9]), pkt(op::DMA_DATA, &[c1, src_word, if src_sel == 2 || sas { 0 } else { hi(src) }, lo(dst), hi(dst), c6])]));
+        rig.run(&cat(&[pkt(op::SET_UCONFIG_REG, &[0xC1, 9]), pkt(op::DMA_DATA, &[c1, src_word, if src_sel == 2 || (sas && src_sel != 3) { 0 } else { hi(src) }, lo(dst), hi(dst), c6])]));
         rig
     };
     let words = |rig: &Rig| [rig.host.get(dst), rig.host.get(dst + 4), rig.host.get(dst + 8), rig.host.get(dst + 12)];
@@ -454,6 +453,11 @@ fn fuagcbranch_dma_data_every_src_sel_and_dst_sel_value_is_carried_out_or_named(
                 (0, false) | (3, false) => {
                     assert_eq!(words(&rig), [0x11, 0x22, 0x33, 0x44], "{ctx}: a memory copy");
                     assert!(rig.reader.skips.is_empty(), "{ctx}: {:?}", rig.reader.skips);
+                }
+                (3, true) => {
+                    // `sas` is not read for src_addr_using_l2: the same memory copy, counted once.
+                    assert_eq!(words(&rig), [0x11, 0x22, 0x33, 0x44], "{ctx}: a memory copy");
+                    assert_eq!(named_skips(&rig), vec![("dma_data_sas_ignored:3".to_string(), 1)], "{ctx}");
                 }
                 (0, true) => {
                     // 16 bytes with `saic` 0 (`saic__me_dma_data__increment`): the registers after the first would be read and no source
@@ -474,9 +478,9 @@ fn fuagcbranch_dma_data_every_src_sel_and_dst_sel_value_is_carried_out_or_named(
                     assert_eq!(words(&rig), [0; 4], "{ctx}: gds has no value");
                     assert_eq!(named_skips(&rig), vec![gds_or_register.clone()], "{ctx}");
                 }
-                (1, true) | (3, true) => {
+                (1, true) => {
                     assert_eq!(words(&rig), [0; 4], "{ctx}: nothing written");
-                    assert_eq!(named_skips(&rig), vec![(format!("dma_data_src_sel_sas_unmodelled:{src_sel}"), 1)], "{ctx}");
+                    assert_eq!(named_skips(&rig), vec![("dma_data_src_sel_sas_unmodelled:1".to_string(), 1)], "{ctx}");
                 }
                 _ => unreachable!(),
             }

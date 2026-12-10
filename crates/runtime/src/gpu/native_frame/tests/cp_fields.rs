@@ -1,5 +1,9 @@
 //! Rule tests of the CP packet fields whose console meaning is unpublished (piece cgcmdcpfields, owner G391): WAIT_REG_MEM operation 1 and 2, the private
-//! BRANCH mode bits (the mode cases are in `agc_packets.rs`), and the DMA_DATA indirect bits (`sas` with `src_sel` 1 or 3 is refused by `effects_dma::refuse_form`, tested in `agc_packets.rs`).
+//! BRANCH mode bits (mode 1 chain here; mode 2 and 3 in `agc_packets.rs`), and the DMA_DATA indirect bits (`sas` with `src_sel` 1 is refused by
+//! `effects_dma::refuse_form` and `sas` with `src_sel` 3 is not read; both tested in `agc_packets.rs` and `effects_dma_tests.rs`).
+//! Piece cpsasbranch: PAL `ME_DMA_DATA_src_sel_enum` / `ME_DMA_DATA_sas_enum` (no prose on either field; `sas` is the address space of `src_addr_using_sas`) and Linux
+//! `nvd.h` `PACKET3_DMA_DATA_SRC_SEL` (0 SRC_ADDR using SAS, 3 SRC_ADDR using L2) and `PACKET3_DMA_DATA_CMD_SAS` (0 memory, 1 register); PAL
+//! `ME_WAIT_REG_MEM_operation_enum` (0 `wait_reg_mem`, 2 `wait_reg_mem_cond`, 3 `wait_mem_preemptable`; no value 1).
 //!
 //! Primary text: PAL `gfx9_plus_merged_f32_{me,pfp,mec}_pm4_packets.h` (`*_WAIT_REG_MEM_operation_enum`: ME 0, 2, 3; PFP and MEC 0, 1, 3; ordinals 3 and
 //! 4 of operation 1 are `reg_write_addr1` and `reg_write_addr2`; `PFP_SET_BASE_base_index_enum` 5 `indirect_data_base`; `PM4_ME_DMA_DATA` `src_indirect`
@@ -366,4 +370,79 @@ fn every_set_base_state_goes_through_seed_and_state_and_the_mark_is_cleared_by_i
     assert_eq!(rig.reader.bases_unknown, 2);
     submission(&mut rig, &with_header_bits(pkt(op::SET_BASE, &[1, lo(base), hi(base)]), 2));
     assert_eq!(rig.reader.bases_unknown, 0);
+}
+
+/// The private BRANCH mode 1 is the chain (`sceAgcDcbJump` mode 1, PAL `PM4_PFP_INDIRECT_BUFFER` `chain`): the buffer the compare picks is continued in and the
+/// packets after the branch never run, counted `branch_mode_chain:1`; a chosen buffer that is empty ends this buffer; a chain inside an indirect buffer ends that
+/// buffer only (the caller goes on); function 7 refuses first (nothing taken, the walk goes on). Must change nothing: mode 0 is the call that returns.
+#[test]
+fn branch_mode_1_chains_and_nothing_after_it_runs_while_mode_0_returns() {
+    let (cond, l1, l2, after, inner_after, outer_after) = (BASE + 0x8_0000, BASE + 0x8_1000, BASE + 0x8_2000, BASE + 0x8_3000, BASE + 0x8_4000, BASE + 0x8_5000);
+    let buf1 = cat(&[write_label(l1, 0x11)]);
+    let buf2 = cat(&[write_label(l2, 0x22), pkt(op::DRAW_INDEX_AUTO, &[3, 0])]);
+    let run = |ctl: u32, word: u64, reference: u64, sizes: (u32, u32)| {
+        let mut rig = Rig::new();
+        rig.host.put(cond, &[lo(word), hi(word)]);
+        let (b1, b2) = (rig.place(&buf1), rig.place(&buf2));
+        let (b1, b2) = (if sizes.0 == 0 { 0 } else { b1 }, if sizes.1 == 0 { 0 } else { b2 });
+        rig.run(&cat(&[
+            private(pop::BRANCH, &[ctl, lo(cond), hi(cond), !0, !0, lo(reference), hi(reference), lo(b1), hi(b1), sizes.0, lo(b2), hi(b2), sizes.1]),
+            write_label(after, 0x33),
+        ]));
+        rig
+    };
+    let (n1, n2) = (buf1.len() as u32, buf2.len() as u32);
+    for func in 0u32..=6 {
+        for (word, reference) in [(4u64, 5u64), (5, 5), (6, 5)] {
+            let pass = match func {
+                0 => true,
+                1 => word < reference,
+                2 => word <= reference,
+                3 => word == reference,
+                4 => word != reference,
+                5 => word >= reference,
+                _ => word > reference,
+            };
+            let ctx = format!("func {func} word {word}");
+            // Chain: the picked buffer runs, the words after the branch do not.
+            let rig = run(func << 8 | 1, word, reference, (n1, n2));
+            assert_eq!((rig.host.get(l1) == 0x11, rig.host.get(l2) == 0x22), (pass, !pass), "{ctx}");
+            assert_eq!(rig.host.get(after), 0, "{ctx}: nothing after a chain runs");
+            assert_eq!(rig.counts().draws, !pass as u64, "{ctx}");
+            assert_eq!(named_skips(&rig), vec![("branch_mode_chain:1".to_string(), 1)], "{ctx}");
+            assert!(rig.reader.stops.is_empty(), "{ctx}");
+            // Must change nothing: mode 0 is the call, the packet after the branch runs and nothing is named.
+            let rig = run(func << 8, word, reference, (n1, n2));
+            assert_eq!((rig.host.get(l1) == 0x11, rig.host.get(l2) == 0x22, rig.host.get(after)), (pass, !pass, 0x33), "{ctx}: call");
+            assert!(rig.reader.skips.is_empty() && rig.reader.stops.is_empty(), "{ctx}: call");
+        }
+    }
+    // A chosen buffer with no address or no size: the chain has nothing to continue in and ends this buffer, named; the words after it do not run.
+    for (sizes, ctl_word) in [((0u32, n2), 5u64), ((n1, 0), 6)] {
+        let rig = run(3 << 8 | 1, ctl_word, 5, sizes);
+        assert_eq!(rig.host.get(after), 0, "{sizes:?}");
+        assert_eq!(named_skips(&rig), vec![("branch_chain_no_target".to_string(), 1), ("branch_mode_chain:1".to_string(), 1)], "{sizes:?}");
+        assert!(rig.reader.stops.is_empty(), "{sizes:?}");
+    }
+    // The same empty target with mode 0 (must change nothing): the walk goes on after the packet.
+    let rig = run(3 << 8, 5, 5, (0, n2));
+    assert_eq!(rig.host.get(after), 0x33);
+    assert!(rig.reader.skips.is_empty());
+    // Function 7 refuses first: no chain, no mode name, the walk goes on after the packet.
+    let rig = run(7 << 8 | 1, 5, 5, (n1, n2));
+    assert_eq!((rig.host.get(l1), rig.host.get(l2), rig.host.get(after)), (0, 0, 0x33));
+    assert_eq!(named_skips(&rig), vec![("branch_function_unmodelled:7".to_string(), 1)]);
+    // A chain in an indirect buffer ends that buffer only: the caller's packets after the INDIRECT_BUFFER run, the callee's after the branch do not.
+    let mut rig = Rig::new();
+    rig.host.put(cond, &[5, 0]);
+    let b1 = rig.place(&buf1);
+    let inner_words = cat(&[
+        private(pop::BRANCH, &[3 << 8 | 1, lo(cond), hi(cond), !0, !0, 5, 0, lo(b1), hi(b1), n1, 0, 0, 0]),
+        write_label(inner_after, 0x44),
+    ]);
+    let inner_len = inner_words.len() as u32;
+    let inner = rig.place(&inner_words);
+    rig.run(&cat(&[pkt(op::INDIRECT_BUFFER, &[lo(inner), hi(inner), inner_len]), write_label(outer_after, 0x55)]));
+    assert_eq!((rig.host.get(l1), rig.host.get(inner_after), rig.host.get(outer_after)), (0x11, 0, 0x55));
+    assert!(rig.reader.stops.is_empty(), "{:?}", rig.reader.stops);
 }

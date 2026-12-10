@@ -1010,7 +1010,7 @@ impl Reader {
         let src_sel = (c1 >> 29) & 3;
         let dst_sel = (c1 >> 20) & 3;
         let bytes = (c6 & 0x03FF_FFFF) as u64;
-        let sas = (c6 >> 26) & 1 != 0;
+        let mut sas = (c6 >> 26) & 1 != 0;
         let das = (c6 >> 27) & 1 != 0;
         let saic = (c6 >> 28) & 1 != 0;
         let daic = (c6 >> 29) & 1 != 0;
@@ -1018,6 +1018,12 @@ impl Reader {
         let mut dst = addr64(p(3), p(4));
         self.counts.dma_data += 1;
         self.spine_note_copy();
+        // `src_addr_using_l2` (3): the source is a memory address read through L2 and `sas` (the source address space of `src_addr_using_sas`)
+        // is not read: the packet is the memory copy, counted. Two compares per packet.
+        if src_sel == 3 && sas {
+            self.skips.note(dma_stream::DMA_DATA_SAS_IGNORED_WITH_SRC_SEL_L2);
+            sas = false;
+        }
         // PAL `PM4_ME_DMA_DATA` ordinal2: engine_sel 0, src_indirect 1, dst_indirect 2, src_cache_policy 14:13, dst_cache_policy 26:25 (all four
         // values defined cache hints), cp_sync 31 and ordinal7 raw_wait 30, dis_wc 31 (waits and write-combining hints: the copy is carried out
         // here before the next packet, ordered behind the queue's pending effects).
@@ -1351,8 +1357,11 @@ impl Reader {
         //    (`wait_op_write_reg_memory_space`); on the graphics ring the micro engine (engine 0) does not define it
         //    (`wait_op_write_reg_not_pfp_mec`); a 64-bit packet whose reference does not fit the 32-bit register is
         //    `wait_op_write_reg_wide_reference`. Counted `wait_op_write_reg_as_write_wait`.
-        //  - operation 2 (`wait_reg_mem_cond`): defined for the micro engine only (graphics ring, engine 0). PAL gives it the packet layout of every other
-        //    operation (function, poll address, reference, mask), so it runs as the operation 0 wait with the same fields
+        //  - operation 2 (`wait_reg_mem_cond`): defined for the micro engine only (graphics ring, engine 0): PAL `ME_WAIT_REG_MEM_operation_enum` lists
+        //    0, 2 and 3 (no 1) and `PFP_`/`MEC_WAIT_REG_MEM_operation_enum` list 0, 1 and 3 (no 2). PAL has no prose for it and gives it the packet layout of
+        //    every other operation (`PM4_ME_WAIT_REG_MEM`: function, poll address, reference, mask, poll_interval; only operation 1 reads ordinals 3 and 4 as
+        //    register addresses), and Linux `nvd.h` `WAIT_REG_MEM_OPERATION` lists 0 and 1 only. Best evidence (G391), not proof: the fields it has are the
+        //    ones the wait reads, so it runs as the operation 0 wait with the same fields
         //    (`wait_op_cond_as_wait`); on any other engine or queue it is `wait_op_cond_not_me`.
         //  - engine 0 (micro engine) is defined everywhere; 1 (prefetch parser) only in the graphics ring's packet (the compute
         //    engine's word has bits 9:8 reserved); 2 and 3 are defined by no engine.

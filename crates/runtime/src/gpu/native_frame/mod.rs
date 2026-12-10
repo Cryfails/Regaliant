@@ -535,8 +535,15 @@ pub mod name {
     pub const DMA_DATA_INDIRECT_BASE_NOT_IN_SEED: &str = "dma_data_indirect_base_not_in_seed";
     /// A DMA_DATA with src_indirect whose source is not an address (`src_sel` 1 gds, 2 data, or 0 with `sas` register): nothing to add the base to. Refused.
     pub const DMA_DATA_INDIRECT_NOT_ADDRESS: &str = "dma_data_indirect_not_address";
-    /// A private BRANCH whose mode bits (`ctl & 3`) are not 0 ran as the mode 0 call-and-return walk (`branch_mode_as_call:<mode>`; a count, not a refusal).
-    pub const BRANCH_MODE_AS_CALL: &str = "branch_mode_as_call:";
+    /// A private BRANCH with mode 1 (`ctl & 3`; the same library's `sceAgcDcbJump` mode 1 is the INDIRECT_BUFFER chain bit): the chosen buffer is continued in and
+    /// the packets after the branch never run (`branch_mode_chain:1`; a count, not a refusal).
+    pub const BRANCH_MODE_CHAIN: &str = "branch_mode_chain:";
+    /// A private BRANCH with mode 2 or 3 (`ctl & 3`): the library has no meaning for it (`sceAgcDcbJump` takes a chain flag of one bit). Refused, nothing read or run
+    /// (`branch_mode_undefined:<mode>`).
+    pub const BRANCH_MODE_UNDEFINED: &str = "branch_mode_undefined:";
+    /// A mode 1 (chain) private BRANCH whose chosen buffer is empty (no address or no size): a chain has no return, so this buffer ends there and the packets
+    /// after the branch do not run.
+    pub const BRANCH_CHAIN_NO_TARGET: &str = "branch_chain_no_target";
     /// A COPY_DATA with pq_exe_status (bit 29, the compute engine's phase update): not carried out.
     pub const COPY_DATA_PQ_EXE_STATUS: &str = "copy_data_pq_exe_status_unmodelled";
     /// A COPY_DATA with count_sel 1 (64 bits of data, PAL `ME_COPY_DATA_count_sel_enum`) and dst_sel 0 (a memory mapped register,

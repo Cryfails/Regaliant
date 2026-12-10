@@ -1613,16 +1613,15 @@ mod tests {
         assert!(!plain.same_program(&other), "the float mode and allocation are part of the program");
         // The control: no instruction names a VGPR.
         assert_eq!(facts_of(0x402c_0000, &[END]).vgprs, Ok(rdna::vgprs::Extent { fixed: 0, relative: false }));
-        // An M0-relative access is bounded by the allocation, its bases are named. (It lowers where the two granule readings agree on the
-        // allocation: VGPRS 63 fills the file in wave64, `Spec::vgprs`.)
+        // An M0-relative access is bounded by the allocation, its bases are named (`Spec::vgprs`).
         let relative = facts_of(0x402c_017f, &[movrels, END]);
         assert_eq!(relative.vgprs, Ok(rdna::vgprs::Extent { fixed: 8, relative: true }));
     }
 
-    /// The program's spec carries the allocation its own header's VGPRS gives under each granule reading and the dispatch's wave size
-    /// (`Spec::vgprs`), and a program with an M0-relative access is refused by name where the two readings tell its allocation apart.
+    /// The program's spec carries the allocation its own header's VGPRS gives (the encoded count rounded up to the gfx10.3 allocation
+    /// granule) and the dispatch's wave size (`Spec::vgprs`); a program with an M0-relative access lowers for every value of the field.
     #[test]
-    fn a_stored_programs_spec_holds_its_headers_vgpr_allocation_and_a_relative_program_needs_both_readings_to_agree() {
+    fn a_stored_programs_spec_holds_its_headers_vgpr_allocation_and_a_relative_program_lowers_for_every_value() {
         const END: u32 = 0xBF81_0000;
         let mov = 0x7E00_0000 | 9 << 17 | 1 << 9 | (256 + 2);
         let movrels = 0x7E00_0000 | 5 << 17 | 67 << 9 | (256 + 7);
@@ -1633,18 +1632,23 @@ mod tests {
             lower(&cap, wave64, None)
         };
         let words = |l: Result<Lowered, Refusal>| l.ok().expect("lowers").program.cs.spec;
-        // A plain program: the allocation is in its spec, per wave size (VGPRS 5: 6 granules of 4 or 8, and twice that).
-        assert!(words(lowered(0x402c_0005, &[mov, END], true)).split(' ').any(|w| w == "g24.48"));
-        assert!(words(lowered(0x402c_0005, &[mov, END], false)).split(' ').any(|w| w == "g48.96"));
+        // A plain program: the allocation is in its spec, per wave size (VGPRS 5: 6 encoding granules of 4 or 8, rounded up to 8 or 16).
+        assert!(words(lowered(0x402c_0005, &[mov, END], true)).split(' ').any(|w| w == "g24.24"));
+        assert!(words(lowered(0x402c_0005, &[mov, END], false)).split(' ').any(|w| w == "g48.48"));
+        // An odd count of encoding granules gains one: VGPRS 4 is 5 granules, 20 dwords encoded and 24 allocated (wave64), 40 and 48 (wave32).
+        assert!(words(lowered(0x402c_0004, &[mov, END], true)).split(' ').any(|w| w == "g20.24"));
+        assert!(words(lowered(0x402c_0004, &[mov, END], false)).split(' ').any(|w| w == "g40.48"));
         // Only the VGPRS field [5:0], not the float bits above it.
-        assert!(words(lowered(0x402c_0045, &[mov, END], true)).split(' ').any(|w| w == "g24.48"));
-        // A relative program: refused where the readings differ (VGPRS 5), lowered where both fill the file (63 for wave64, 31 for wave32).
-        for (rsrc1, wave64) in [(0x402c_0005, true), (0x402c_0005, false), (0x402c_003e, true), (0x402c_001e, false)] {
-            let refusal = lowered(rsrc1, &[movrels, END], wave64).err().expect("refused");
-            assert!(refusal.detail.contains("vgpr_allocation_reading_unproven"), "{rsrc1:#x} {wave64}: {} {}", refusal.name, refusal.detail);
+        assert!(words(lowered(0x402c_0045, &[mov, END], true)).split(' ').any(|w| w == "g24.24"));
+        // A relative program lowers for every VGPRS value and both wave sizes, the spec holding `of_field`'s allocation.
+        for wave64 in [true, false] {
+            for field in 0..64u32 {
+                let a = rdna::vgprs::Allocation::of_field(field, wave64);
+                let want = format!("g{}.{}", a.encoded, a.allocated);
+                let spec = words(lowered(0x402c_0000 | field, &[movrels, END], wave64));
+                assert!(spec.split(' ').any(|w| w == want), "VGPRS {field} wave64 {wave64}: {spec}");
+            }
         }
-        assert!(words(lowered(0x402c_003f, &[movrels, END], true)).split(' ').any(|w| w == "g256.512"));
-        assert!(words(lowered(0x402c_001f, &[movrels, END], false)).split(' ').any(|w| w == "g256.512"));
     }
 
     #[test]

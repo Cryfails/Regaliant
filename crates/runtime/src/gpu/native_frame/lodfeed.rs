@@ -413,6 +413,9 @@ impl StageLod {
 /// What the feedback does with one bound T#: its info word (0: not counted, or not counted by this stage) and the taint the draw notes.
 ///
 /// * not counted (T# word 5 bit 25 clear): `(0, None)`, nothing else is looked at;
+/// * the info word's minimum LOD is the T# MIN_LOD as the view takes it, ABSOLUTE (counted from the image's level 0: `images::view_min_lod`),
+///   so the shader's `d = max(clamp(lambda, 0, q), minLod)` is Vulkan's `d' = max(level_base + clamp(lambda, 0, q), minLod)` exactly
+///   because `level_base` (BASE_LEVEL) is 0 here; the next rule keeps it so;
 /// * a counted view with BASE_LEVEL other than 0: `BASE_LEVEL` (whether a counter is absolute or relative to the base level is in no source);
 /// * a counted view of more than 15 levels: `LEVEL_15` (the game reads 15 as none);
 /// * read by a form no rule counts: that form's refusal;
@@ -722,6 +725,8 @@ mod tests {
         assert!(info & rdna::translate::LOD_INFO_ENABLED != 0);
         // BASE_LEVEL, 16 levels, the form no rule counts, the stage without the feedback (named by what the device offers).
         assert_eq!(tsharp_info(&t(on, 1, 2, 5, 0), &plain, yes).1, Some(name::BASE_LEVEL));
+        // A nonzero MIN_LOD (an absolute level index, as the view takes it) on a view with BASE_LEVEL other than 0 still refuses by BASE_LEVEL.
+        assert_eq!(tsharp_info(&t(on, 1, 2, 5, 0x400), &plain, yes), (0, Some(name::BASE_LEVEL)));
         assert_eq!(tsharp_info(&t(on, 1, 0, 15, 0), &plain, yes).1, Some(name::LEVEL_15));
         assert_eq!(tsharp_info(&t(on, 1, 0, 14, 0), &plain, yes).1, None);
         assert_eq!(tsharp_info(&t(on, 1, 0, 5, 0), &ResForm { refused: Some(name::GRADIENT), ..plain }, yes).1, Some(name::GRADIENT));

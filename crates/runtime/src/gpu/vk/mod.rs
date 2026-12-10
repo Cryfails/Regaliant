@@ -1,6 +1,8 @@
 //! Vulkan device context shared by the renderer and the presenter.
 
 pub mod defer;
+#[cfg(test)]
+mod device_digest_tests;
 pub mod framewatch;
 pub mod import_type;
 pub mod output;
@@ -12,6 +14,8 @@ pub mod window;
 use crate::gpu::native_frame::hostlife::{lost_code, vk_lost};
 use super::exec::submission_prefix::{C4_CENSUS, C4_IMPORT_NONCOHERENT, C4_IMPORT_TOTAL};
 use super::native_pass::direct::device as direct;
+use crate::gpu::native_frame::images::sparse::SparseOffer;
+use crate::gpu::native_frame::images::sparse::offer::{self as sparse_offer, FormatEntry, FormatKey, QueuePlan, SparseMemo, SparseReport};
 use ash::vk;
 use parking_lot::Mutex;
 use std::ffi::{CStr, c_char};
@@ -104,6 +108,14 @@ pub struct Ctx {
     /// sparseBinding and sparseResidencyBuffer enabled (`DS_RESIDENT=1`:
     /// the residency mirror, `gpu::resident`).
     pub sparse_buffers: bool,
+    /// What the device offers for sparse images (partially-resident textures; `native_frame::images::sparse`), as it reports it: the sparse features,
+    /// `residencyNonResidentStrict`, the block shape facts and the family that binds. The features are enabled when the offer is usable
+    /// (`SparseOffer::usable`), independent of `sparse_buffers` (the old core's gate). An image asks `sparse_format_entries` first.
+    pub sparse: SparseOffer,
+    /// The queue that binds sparse memory (None: the offer is not usable); see `with_sparse_queue`.
+    sparse_queue: Option<SparseQueue>,
+    /// The answers of the sparse format queries, once per key (`sparse_format_entries`).
+    sparse_formats: Mutex<SparseMemo<FormatKey, Vec<FormatEntry>>>,
     /// shaderDrawParameters and drawIndirectFirstInstance enabled: vertex
     /// shaders of indirect draws take the start instance from
     /// gl_BaseInstance (`tune cpu_args_base`).
@@ -188,6 +200,15 @@ pub fn async_compute_boot() -> bool {
 }
 
 /// A transfer-only queue for batch-start copies, and its timeline.
+/// Where sparse binds go: the queue of a family with `VK_QUEUE_SPARSE_BINDING_BIT` (`Ctx::with_sparse_queue`). Chosen at device creation by
+/// `sparse::offer::plan_queue`: the main queue, the copy or compute queue when their family has the flag, else one queue made for it.
+enum SparseQueue {
+    Main,
+    Copy,
+    Compute,
+    Own(Mutex<vk::Queue>),
+}
+
 pub struct CopyQueue {
     pub family: u32,
     pub queue: Mutex<vk::Queue>,
@@ -482,6 +503,84 @@ pub fn init() -> Result<(), String> {
     r
 }
 
+/// The structures the device creation chain can hold (every one the port enables), each present when the port enables it. The chain is
+/// linked in one place (`link_create_chain`), so a structure added to device creation is added here, and the unit test that links a
+/// chain of every structure (`device_digest_states_every_structure_device_creation_chains`) fails for one `device_digest` has no size for.
+struct CreateChain<'a> {
+    f11: &'a mut vk::PhysicalDeviceVulkan11Features<'static>,
+    f12: &'a mut vk::PhysicalDeviceVulkan12Features<'static>,
+    f13: &'a mut vk::PhysicalDeviceVulkan13Features<'static>,
+    mutable: Option<&'a mut vk::PhysicalDeviceMutableDescriptorTypeFeaturesEXT<'static>>,
+    r2: Option<&'a mut vk::PhysicalDeviceRobustness2FeaturesEXT<'static>>,
+    present: Option<(&'a mut vk::PhysicalDevicePresentIdFeaturesKHR<'static>, &'a mut vk::PhysicalDevicePresentWaitFeaturesKHR<'static>)>,
+    bary: Option<&'a mut vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR<'static>>,
+    reconvergence: Option<(&'a mut vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR<'static>, &'a mut vk::PhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR<'static>)>,
+    fault: Option<&'a mut vk::PhysicalDeviceFaultFeaturesEXT<'static>>,
+    min_lod: Option<&'a mut vk::PhysicalDeviceImageViewMinLodFeaturesEXT<'static>>,
+    local_read: Option<&'a mut vk::PhysicalDeviceDynamicRenderingLocalReadFeaturesKHR<'static>>,
+    nonseamless: Option<&'a mut vk::PhysicalDeviceNonSeamlessCubeMapFeaturesEXT<'static>>,
+    bc_swizzle: Option<&'a mut vk::PhysicalDeviceBorderColorSwizzleFeaturesEXT<'static>>,
+    stats: Option<&'a mut vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR<'static>>,
+    m5: Option<&'a mut vk::PhysicalDeviceMaintenance5FeaturesKHR<'static>>,
+    /// The pipeline binaries feature structure, and the cache control structure when the driver's own cache is off.
+    pbin: Option<(&'a mut pbin::Features, Option<&'a mut pbin::CacheControl>)>,
+    /// The shader-object device's structures (`direct::Enable::chain`).
+    direct: Option<&'a mut direct::Enable>,
+}
+
+/// Links the creation chain in the order the digest and the driver see it. Once at device creation, nothing per frame.
+fn link_create_chain<'a>(mut dci: vk::DeviceCreateInfo<'a>, c: CreateChain<'a>) -> vk::DeviceCreateInfo<'a> {
+    dci = dci.push_next(c.f11).push_next(c.f12).push_next(c.f13);
+    if let Some(x) = c.mutable {
+        dci = dci.push_next(x);
+    }
+    if let Some(x) = c.r2 {
+        dci = dci.push_next(x);
+    }
+    if let Some((id, wait)) = c.present {
+        dci = dci.push_next(id).push_next(wait);
+    }
+    if let Some(x) = c.bary {
+        dci = dci.push_next(x);
+    }
+    if let Some((reconvergence, uniform)) = c.reconvergence {
+        dci = dci.push_next(reconvergence).push_next(uniform);
+    }
+    if let Some(x) = c.fault {
+        dci = dci.push_next(x);
+    }
+    if let Some(x) = c.min_lod {
+        dci = dci.push_next(x);
+    }
+    if let Some(x) = c.local_read {
+        dci = dci.push_next(x);
+    }
+    if let Some(x) = c.nonseamless {
+        dci = dci.push_next(x);
+    }
+    if let Some(x) = c.bc_swizzle {
+        dci = dci.push_next(x);
+    }
+    if let Some(x) = c.stats {
+        dci = dci.push_next(x);
+    }
+    if let Some(x) = c.m5 {
+        dci = dci.push_next(x);
+    }
+    if let Some((features, cache)) = c.pbin {
+        features.p_next = dci.p_next as *mut std::ffi::c_void;
+        dci.p_next = features as *const pbin::Features as *const std::ffi::c_void;
+        if let Some(cache) = cache {
+            cache.p_next = dci.p_next;
+            dci.p_next = cache as *const pbin::CacheControl as *const std::ffi::c_void;
+        }
+    }
+    if let Some(enabled) = c.direct {
+        dci = enabled.chain(dci);
+    }
+    dci
+}
+
 /// What a device was created with, as bytes (the store tools' key of the driver's input, `store::reuse`): the application info, the
 /// instance layers and extensions, the device extensions, the queue families, the enabled core features and every structure of the
 /// creation chain (its fields after the type and next pointers, in chain order). None when the chain holds a structure type this
@@ -543,6 +642,7 @@ unsafe fn device_digest(app: &vk::ApplicationInfo<'_>, layers: &[*const c_char],
                 vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT<'static>, vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT<'static>,
                 vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT<'static>, vk::PhysicalDeviceDepthClipEnableFeaturesEXT<'static>,
                 vk::PhysicalDeviceDepthClipControlFeaturesEXT<'static>, vk::PhysicalDeviceProvokingVertexFeaturesEXT<'static>,
+                vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT<'static>, vk::PhysicalDeviceDepthBiasControlFeaturesEXT<'static>,
                 direct::LegacyVertexAttributesFeatures,
             ).or_else(|| match s.as_raw() {
                 // The two structures of the depth clamp control and pipeline binary extensions this port declares itself (no ash binding).
@@ -759,6 +859,16 @@ fn init_inner() -> Result<(), String> {
         } else {
             None
         };
+        // What the device offers for sparse images, read from what it reports (no card, vendor or driver key), and the queue that binds:
+        // the main queue when its family has the flag, the copy or compute queue's family when that has it, else one more queue.
+        let sparse = sparse_offer::offer_of(&SparseReport::from_vk(
+            &instance.get_physical_device_features(pdev),
+            &props.sparse_properties,
+            &instance.get_physical_device_queue_family_properties(pdev),
+            qf,
+        ));
+        let sparse_plan = sparse_offer::plan_queue(&sparse, qf, copy_family, compute_family);
+        let sparse_en = sparse.enable();
         // (Two queues of the graphics family when it has them: the second for the hidden
         // present, `Ctx::present_queue`.)
         let prio2 = [1.0f32, 0.5];
@@ -769,6 +879,9 @@ fn init_inner() -> Result<(), String> {
             qci.push(vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(&prio));
         }
         if let Some(f) = compute_family {
+            qci.push(vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(&prio));
+        }
+        if let Some(QueuePlan::New(f)) = sparse_plan {
             qci.push(vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(&prio));
         }
         let host_import = instance
@@ -1202,6 +1315,9 @@ fn init_inner() -> Result<(), String> {
             .dual_src_blend(core.dual_src_blend != 0)
             .logic_op(core.logic_op != 0)
             .fill_mode_non_solid(core.fill_mode_non_solid != 0)
+            // Points of another size than 1.0 (Vulkan, largePoints: "If this feature is not enabled, only a point size of 1.0 written by a
+            // shader is supported"): enabled where the device offers it, so `Capabilities::large_points` is an enabled feature.
+            .large_points(core.large_points != 0)
             .depth_clamp(core.depth_clamp != 0)
             .depth_bias_clamp(core.depth_bias_clamp != 0)
             .sampler_anisotropy(core.sampler_anisotropy != 0)
@@ -1214,8 +1330,14 @@ fn init_inner() -> Result<(), String> {
             .fragment_stores_and_atomics(core.fragment_stores_and_atomics != 0)
             .multi_draw_indirect(core.multi_draw_indirect != 0)
             .sample_rate_shading(core.sample_rate_shading != 0)
-            .sparse_binding(sparse_buffers)
-            .sparse_residency_buffer(sparse_buffers);
+            .sparse_binding(sparse_buffers || sparse_en.binding)
+            .sparse_residency_buffer(sparse_buffers)
+            .sparse_residency_image2_d(sparse_en.image2d)
+            .sparse_residency_image3_d(sparse_en.image3d)
+            .sparse_residency2_samples(sparse_en.samples2)
+            .sparse_residency4_samples(sparse_en.samples4)
+            .sparse_residency8_samples(sparse_en.samples8)
+            .sparse_residency16_samples(sparse_en.samples16);
         // Image tables are indexed per invocation (non-uniform indexing).
         let mut f12_supported = vk::PhysicalDeviceVulkan12Features::default();
         let mut f11_supported = vk::PhysicalDeviceVulkan11Features::default();
@@ -1305,25 +1427,24 @@ fn init_inner() -> Result<(), String> {
         // Pipeline binaries (`pipeline_binaries`): VK_KHR_maintenance5 (for
         // the capture flag) and VK_KHR_pipeline_binary with its feature.
         let has_m5 = instance.enumerate_device_extension_properties(pdev).unwrap_or_default().iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == ash::khr::maintenance5::NAME);
-        // (The store's mode file may turn them off for this card and driver: its driver refused
-        // binaries another process made, `pcache::binaries_off_for`.)
         let cache_id: String = props.pipeline_cache_uuid.iter().map(|b| format!("{b:02x}")).collect();
         let tool = direct::tool_enabled();
-        // (A native boot has no old pipeline store: no identity, no binaries mode, no pipeline binaries, `native_frame::boot`.)
+        // (A native boot has no old pipeline store: no identity, no pipeline binaries, `native_frame::boot`.)
         let native_boot = !tool && crate::gpu::native_frame::boot::down(crate::gpu::native_frame::boot::Old::PipelineCache);
-        let store_off = if tool || native_boot {
-            None
-        } else {
+        if !tool && !native_boot {
             crate::gpu::pcache::set_identity(&device_name, &cache_id);
-            crate::gpu::pcache::binaries_off_for(&device_name, &cache_id)
-        };
-        if let Some(why) = &store_off {
-            crate::info!("Vulkan pipeline binaries: off for this store's card and driver (binaries-mode.txt: {why}): the store keeps cache data, the driver's own cache on");
         }
+        // (Pipeline binaries by what the device reports alone (`pbin::mode_for`): the store's
+        // `binaries-mode.txt`, which an older version wrote when its driver refused binaries, is not
+        // read: each pipeline's binaries are checked by their own pipeline key, `pcache::create_with`.)
         let want_pbins = !tool && !native_boot && pipeline_binaries();
-        let pbins = want_pbins && store_off.is_none() && has_m5 && pbin::supported(&instance, pdev);
-        if want_pbins && store_off.is_none() && !pbins {
-            crate::warn!("Vulkan: pipeline binaries asked for but not available (maintenance5 {has_m5}): the pipeline store keeps cache data only");
+        let pb_report = if want_pbins && has_m5 { pbin::report(&instance, pdev) } else { pbin::Report { has_extension: false, properties: [0; 5], pipeline_binaries: 0 } };
+        let pb_mode = pbin::mode_for(want_pbins, has_m5, &pb_report);
+        let pbins = pb_mode == pbin::Mode::Binaries;
+        if want_pbins && !pbins {
+            if let pbin::Mode::CacheData(why) = pb_mode {
+                crate::warn!("Vulkan: pipeline binaries asked for but not available ({why}): the pipeline store keeps cache data only");
+            }
         }
         // maintenance5 is on whenever the card offers it: `VkBufferUsageFlags2CreateInfo` gives a texel buffer view its own usage
         // (VUID-VkBufferViewCreateInfo-format-08779), pipeline binaries need it besides.
@@ -1347,66 +1468,40 @@ fn init_inner() -> Result<(), String> {
             enabled.add_extensions(&mut dexts);
         }
         let mut mutable = vk::PhysicalDeviceMutableDescriptorTypeFeaturesEXT::default().mutable_descriptor_type(true);
-        let mut dci = vk::DeviceCreateInfo::default()
-            .queue_create_infos(&qci)
-            .enabled_extension_names(&dexts)
-            .enabled_features(&features)
-            .push_next(&mut f11)
-            .push_next(&mut f12)
-            .push_next(&mut f13);
-        if up_dev.mutable_descriptor {
-            dci = dci.push_next(&mut mutable);
-        }
-        if has_robust2 {
-            dci = dci.push_next(&mut r2);
-        }
-        if has_pw {
-            dci = dci.push_next(&mut pid_f).push_next(&mut pw_f);
-        }
-        if barycentric {
-            dci = dci.push_next(&mut bary);
-        }
-        if max_reconv {
-            dci = dci.push_next(&mut mr_f).push_next(&mut ucf_f);
-        }
-        if has_fault {
-            dci = dci.push_next(&mut fault_f);
-        }
-        if has_min_lod {
-            dci = dci.push_next(&mut min_lod_f);
-        }
-        if has_local_read {
-            dci = dci.push_next(&mut local_read_f);
-        }
-        if has_nonseamless {
-            dci = dci.push_next(&mut nonseamless_f);
-        }
-        if has_bc_swizzle {
-            dci = dci.push_next(&mut bc_swizzle_f);
-        }
-        if has_stats {
-            dci = dci.push_next(&mut stats_f);
-        }
-        if has_m5 {
-            dci = dci.push_next(&mut m5);
-        }
+        let pb_internal_off = pbins && std::env::var("DS_PB_NO_INTERNAL").ok().as_deref() == Some("1");
         if pbins {
-            pb_feat.p_next = dci.p_next as *mut std::ffi::c_void;
-            dci.p_next = &pb_feat as *const pbin::Features as *const std::ffi::c_void;
             // (The driver's own cache on beside the binaries since 2026-11-21 night: a binary the
             // driver refuses is compiled again, from that cache when it holds the pipeline;
             // `DS_PB_NO_INTERNAL=1` turns it off for this device, as before.)
-            if std::env::var("DS_PB_NO_INTERNAL").ok().as_deref() == Some("1") {
-                pb_cache.p_next = dci.p_next;
-                dci.p_next = &pb_cache as *const pbin::CacheControl as *const std::ffi::c_void;
+            if pb_internal_off {
                 crate::info!("Vulkan pipeline binaries: the driver's own cache is off for this device (the store keeps the binaries)");
             } else {
                 crate::info!("Vulkan pipeline binaries: the driver's own cache on beside them (a refused binary's compile served from it when it holds the pipeline)");
             }
         }
-        if let Some(enabled) = &mut direct_features {
-            dci = enabled.chain(dci);
-        }
+        let dci = vk::DeviceCreateInfo::default().queue_create_infos(&qci).enabled_extension_names(&dexts).enabled_features(&features);
+        let dci = link_create_chain(
+            dci,
+            CreateChain {
+                f11: &mut f11,
+                f12: &mut f12,
+                f13: &mut f13,
+                mutable: up_dev.mutable_descriptor.then_some(&mut mutable),
+                r2: has_robust2.then_some(&mut r2),
+                present: has_pw.then_some((&mut pid_f, &mut pw_f)),
+                bary: barycentric.then_some(&mut bary),
+                reconvergence: max_reconv.then_some((&mut mr_f, &mut ucf_f)),
+                fault: has_fault.then_some(&mut fault_f),
+                min_lod: has_min_lod.then_some(&mut min_lod_f),
+                local_read: has_local_read.then_some(&mut local_read_f),
+                nonseamless: has_nonseamless.then_some(&mut nonseamless_f),
+                bc_swizzle: has_bc_swizzle.then_some(&mut bc_swizzle_f),
+                stats: has_stats.then_some(&mut stats_f),
+                m5: has_m5.then_some(&mut m5),
+                pbin: pbins.then_some((&mut pb_feat, pb_internal_off.then_some(&mut pb_cache))),
+                direct: direct_features.as_mut(),
+            },
+        );
         let device_digest = device_digest(&app, &layers, &exts, &dci);
         init_stage(3);
         let device = instance.create_device(pdev, &dci, None).map_err(|e| format!("vkCreateDevice: {e}"))?;
@@ -1455,6 +1550,28 @@ fn init_inner() -> Result<(), String> {
         if let Some(c) = &copy {
             crate::info!("Vulkan: copy queue in family {} (batch-start copies beside the main queue)", c.family);
         }
+        let sparse_queue = sparse_plan.and_then(|p| match p {
+            QueuePlan::Main => Some(SparseQueue::Main),
+            QueuePlan::Copy => copy.is_some().then_some(SparseQueue::Copy),
+            QueuePlan::Compute => compute.is_some().then_some(SparseQueue::Compute),
+            QueuePlan::New(f) => Some(SparseQueue::Own(Mutex::new(device.get_device_queue(f, 0)))),
+        });
+        crate::info!(
+            "Vulkan sparse images: {} (sparseBinding {}, residency 2D {} 3D {} MSAA 2/4/8/16 {}/{}/{}/{}, residencyNonResidentStrict {}, standard block shapes 2D {} MSAA {} 3D {}, binding family {:?}; a kind it does not offer takes the dense route by name)",
+            if sparse_queue.is_some() { "on" } else { "off" },
+            sparse.binding,
+            sparse.image2d,
+            sparse.image3d,
+            sparse.samples2,
+            sparse.samples4,
+            sparse.samples8,
+            sparse.samples16,
+            sparse.strict,
+            sparse.std2d_shape,
+            sparse.std2d_ms_shape,
+            sparse.std3d_shape,
+            sparse.queue_family
+        );
         // Formats the title samples with depth comparison: which support it
         // (VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_DEPTH_COMPARISON_BIT).
         {
@@ -1519,6 +1636,9 @@ fn init_inner() -> Result<(), String> {
             robust2_null: r2_supported.robust_buffer_access2 != 0 && r2_supported.null_descriptor != 0,
             draw_indirect_count,
             sparse_buffers,
+            sparse,
+            sparse_queue,
+            sparse_formats: Mutex::new(SparseMemo::default()),
             draw_parameters: draw_parameters && first_instance,
             families,
             copy,
@@ -1589,6 +1709,49 @@ fn init_inner() -> Result<(), String> {
 }
 
 impl Ctx {
+    /// Runs `f` with the queue that binds sparse memory, under that queue's lock (None: the device offers no usable sparse residency, or the queue
+    /// is the copy or compute queue and that one was not made). `vkQueueBindSparse` is called inside `f`.
+    #[allow(dead_code)]
+    pub fn with_sparse_queue<R>(&self, f: impl FnOnce(vk::Queue) -> R) -> Option<R> {
+        match self.sparse_queue.as_ref()? {
+            SparseQueue::Main => Some(f(*self.queue.lock())),
+            SparseQueue::Copy => self.copy.as_ref().map(|c| f(*c.queue.lock())),
+            SparseQueue::Compute => self.compute.as_ref().map(|c| f(*c.queue.lock())),
+            SparseQueue::Own(q) => Some(f(*q.lock())),
+        }
+    }
+
+    /// What the device says of a sparse image of this format, type, samples, usage and create flags: its `VkSparseImageFormatProperties` entries
+    /// (the aspects' block shapes and flags), once per key. Err is the census name of the dense route: the offer does not allow the kind
+    /// (`prt_sparse_unsupported`, `prt_sparse_no_queue`, `prt_device_not_strict`), or `vkGetPhysicalDeviceImageFormatProperties2` with the
+    /// sparse binding and residency create flags refuses the combination, or `vkGetPhysicalDeviceSparseImageFormatProperties2` has no entry
+    /// (`prt_sparse_format_unsupported`). The image's tail comes after creation from `vkGetImageSparseMemoryRequirements2`
+    /// (`sparse::offer::format_sparse`). Not for per-frame use: the first ask of a key makes two queries under a lock; later asks are a map lookup.
+    #[allow(dead_code)]
+    pub fn sparse_format_entries(&self, format: vk::Format, ty: vk::ImageType, samples: vk::SampleCountFlags, usage: vk::ImageUsageFlags, flags: vk::ImageCreateFlags) -> Result<Vec<FormatEntry>, &'static str> {
+        use crate::gpu::native_frame::images::name;
+        let kind = sparse_offer::kind_of(ty, samples)?;
+        if let Some(n) = self.sparse.fallback(kind) {
+            return Err(n);
+        }
+        let key = FormatKey::new(format, ty, samples, usage, flags);
+        self.sparse_formats.lock().get_or_query(&key, |_| unsafe {
+            let info = vk::PhysicalDeviceImageFormatInfo2::default().format(format).ty(ty).tiling(vk::ImageTiling::OPTIMAL).usage(usage).flags(flags | vk::ImageCreateFlags::SPARSE_BINDING | vk::ImageCreateFlags::SPARSE_RESIDENCY);
+            let mut out = vk::ImageFormatProperties2::default();
+            if self.instance.get_physical_device_image_format_properties2(self.pdev, &info, &mut out).is_err() || !out.image_format_properties.sample_counts.contains(samples) {
+                return Err(name::PRT_SPARSE_FORMAT_UNSUPPORTED);
+            }
+            let sinfo = vk::PhysicalDeviceSparseImageFormatInfo2::default().format(format).ty(ty).samples(samples).usage(usage).tiling(vk::ImageTiling::OPTIMAL);
+            let n = self.instance.get_physical_device_sparse_image_format_properties2_len(self.pdev, &sinfo);
+            let mut got = vec![vk::SparseImageFormatProperties2::default(); n];
+            self.instance.get_physical_device_sparse_image_format_properties2(self.pdev, &sinfo, &mut got);
+            if got.is_empty() {
+                return Err(name::PRT_SPARSE_FORMAT_UNSUPPORTED);
+            }
+            Ok(got.iter().map(|p| FormatEntry::from_vk(&p.properties)).collect())
+        })
+    }
+
     /// Whether pipelines give `stage` 32-lane subgroups (`subgroup32`): chain
     /// `subgroup32_info()` into its stage create info.
     pub fn wants_subgroup32(&self, stage: vk::ShaderStageFlags) -> bool {

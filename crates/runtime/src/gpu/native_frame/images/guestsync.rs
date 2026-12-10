@@ -596,6 +596,7 @@ mod tests {
         let ss = layout.slice_size;
         Entry {
             cube_ok: false,
+            sparse: None,
             image: vk::Image::null(),
             memory: vk::DeviceMemory::null(),
             format: vk::Format::R8G8B8A8_UNORM,
@@ -726,6 +727,27 @@ mod tests {
         s.float_left.clear(); // (`begin_frame` does this with the other counts)
         assert_eq!(row(&s), Some(0));
         assert_eq!(name::FLOAT_DENORM32_DEVICE_CHOICE, "float_denorm32_device_choice");
+        done(s);
+    }
+
+    /// The census row `buffer_unbounded_arena_run`: the buffers a frame's draws and dispatches bound by the arena run behind their base, summed over the
+    /// frame, only when the census tool asked, from zero each frame; 0 in a frame that binds none.
+    #[test]
+    fn the_arena_run_row_sums_the_buffers_of_a_frame_and_only_when_asked() {
+        let row = |s: &NativeImages| s.census_names().into_iter().find(|(n, _)| *n == name::BUFFER_UNBOUNDED_ARENA_RUN).map(|(_, c)| c);
+        let (mut s, _a, _ss) = store(|_| {});
+        s.counts.on = false;
+        s.note_arena_runs(3);
+        assert_eq!(row(&s), None, "nothing is kept or printed unless the census tool asked");
+        s.counts.on = true;
+        assert_eq!(row(&s), Some(0), "the row is printed when asked, 0 in a frame with no such buffer");
+        for n in [1, 2, 1] {
+            s.note_arena_runs(n);
+        }
+        assert_eq!(row(&s), Some(4));
+        s.arena_runs = 0; // (`begin_frame` does this with the other counts)
+        assert_eq!(row(&s), Some(0));
+        assert_eq!(name::BUFFER_UNBOUNDED_ARENA_RUN, "buffer_unbounded_arena_run");
         done(s);
     }
 

@@ -972,6 +972,8 @@ pub fn strict_check(uses: &[UseEntry], unrun: &Unrun) -> Vec<Hole> {
                     }
                     None => None,
                 },
+                // A canonical pointer the kernel took at its low 48 bits: a count (the census row), no read to prove.
+                c if c == rdna::kernels::USE_POINTER_CANONICAL => None,
                 _ => Some(Hole::new("ring_use_unknown", u.addr)),
             },
         };
@@ -1218,6 +1220,12 @@ mod tests {
         // Nothing wrong: no hole and no taint.
         *MARKS.lock() = Some([((777, 4), Mark { log_len: 0, unknown: 0, images: HashMap::new() })].into_iter().collect());
         assert!(strict_check(&[use_(4, rc::USE_BUFFER, 0x1080, 8)], &unrun).is_empty());
+        // The kernel's canonical pointer count (`USE_POINTER_CANONICAL`) is a census row, never a read the CPU's books must prove: it names nothing.
+        *MARKS.lock() = Some([((777, 4), Mark { log_len: 0, unknown: 0, images: HashMap::new() })].into_iter().collect());
+        assert!(strict_check(&[use_(4, rdna::kernels::USE_POINTER_CANONICAL, 0xFFFF_8000_0000_1000, 0)], &unrun).is_empty());
+        // A USE code nobody defines is still named.
+        *MARKS.lock() = Some([((777, 4), Mark { log_len: 0, unknown: 0, images: HashMap::new() })].into_iter().collect());
+        assert_eq!(strict_check(&[use_(4, 77, 0, 0)], &unrun).iter().map(|h| h.name.as_str()).collect::<Vec<_>>(), ["ring_use_unknown", "ring_taints_after:4"]);
     }
 
     #[test]
@@ -1408,6 +1416,97 @@ mod tests {
         let d: Vec<u32> = (0..cases.len()).map(|i| unsafe { kp.add(i).read() }).collect();
         let want: Vec<u32> = cases.iter().map(|c| c.2).collect();
         assert_eq!(d, want, "the slot each (S#, view) takes");
+    }
+
+    /// Needs a device: `cargo test ... a_chain_through_a_pointer_on_the_device -- --ignored`. The resolver kernel's chain applies the host walk's one
+    /// address rule (`rdna::kernels::pointer_decode`) to each pointer it reads from memory: a canonical pointer (bits 63:48 all 1, bit 47 set) lands on
+    /// its low 48 bits (here in a run above 2^47, through one level and through two), a plain pointer (bits 63:48 zero) is unchanged, and bits 63:48 of
+    /// any other value (and 0xFFFF with bit 47 clear) are the named refusal `pointer_bits_63_48_undefined` with the load's words left at 0.
+    #[test]
+    #[ignore]
+    fn a_chain_through_a_pointer_on_the_device() {
+        use super::super::issue::seam::Recorder;
+        let _one_stream = super::super::bindless::one_stream();
+        crate::gpu::vk::init().unwrap();
+        let written = std::sync::Arc::new(super::super::issue::arena::Written::default());
+        let mut rec = super::super::issue::barrier::VkRecorder::new(vec![], written).unwrap();
+        let c = ctx();
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC;
+        let mem = |bytes: u64| {
+            let (b, _, p) = c.host_buffer(bytes, usage).unwrap();
+            unsafe { std::ptr::write_bytes(p, 0, bytes as usize) };
+            (b, p.cast::<u32>(), c.buffer_address(b))
+        };
+        let (_ab, ap, aa) = mem(4096);
+        let (_bb, bp, ba) = mem(4096);
+        let (_cb, cp, ca) = mem(4096);
+        let (block, kp, _) = mem(4096);
+        // A (below 2^47) holds the pointers; B (below 2^47) and C (a run with bit 47 set, 0x8000_2000_0000) hold the data.
+        let (ga, gb, gc) = (0x1_0000_0000u64, 0x2_0000_0000u64, 0x8000_2000_0000u64);
+        let table = DeviceRuns {
+            version: 1,
+            runs: std::sync::Arc::new(vec![DevRun { start: ga, end: ga + 4096, dev: aa }, DevRun { start: gb, end: gb + 4096, dev: ba }, DevRun { start: gc, end: gc + 4096, dev: ca }]),
+        };
+        let put64 = |p: *mut u32, at: usize, v: u64| unsafe {
+            p.add(at).write(v as u32);
+            p.add(at + 1).write((v >> 32) as u32);
+        };
+        let put = |p: *mut u32, at: usize, w: &[u32]| unsafe { w.iter().enumerate().for_each(|(i, v)| p.add(at + i).write(*v)) };
+        let canon = |a: u64| 0xFFFF_0000_0000_0000 | a;
+        // The data of the loads: B+0x300 and C+0x300, three words each.
+        put(bp, 0x300 / 4, &[0xB0, 0xB1, 0xB2]);
+        put(cp, 0x300 / 4, &[0xC0, 0xC1, 0xC2]);
+        // A+0x200: a canonical pointer to C+0; +0x208: a plain pointer to B+0; +0x210: bits 63:48 = 0x0010; +0x218: 0xFFFF with bit 47 clear;
+        // +0x220: a canonical pointer to C+0x10, where C+0x10 holds a canonical pointer to C+0 (two levels); +0x228: a plain pointer to B+0x10,
+        // where B+0x10 holds a canonical pointer to C+0 (a plain one first, then a canonical one).
+        put64(ap, 0x200 / 4, canon(gc));
+        put64(ap, 0x208 / 4, gb);
+        put64(ap, 0x210 / 4, 0x0010_0000_0000_0000 | gc);
+        put64(ap, 0x218 / 4, 0xFFFF_0000_0000_0000 | gb);
+        put64(ap, 0x220 / 4, canon(gc + 0x10));
+        put64(cp, 0x10 / 4, canon(gc));
+        put64(ap, 0x228 / 4, gb + 0x10);
+        put64(bp, 0x10 / 4, canon(gc));
+        let load = |at: u64, ops: Vec<Op>, out: u32| Job {
+            kind: Kind::Load,
+            words: vec![Src::Chain(Chain { base: ga + at, ops })],
+            out,
+            out2: 3,
+            expect: 0,
+            purposes: [0; 3],
+            flags: 0,
+            load_off: 0x300,
+            block: (block, 0),
+            args: None,
+        };
+        // Each job's three words go to block dwords out..out+3 (0xEE is the sentinel the failed ones must overwrite with 0).
+        let jobs = vec![
+            load(0x200, vec![Op::Deref64(0)], 0),
+            load(0x208, vec![Op::Deref64(0)], 4),
+            load(0x210, vec![Op::Deref64(0)], 8),
+            load(0x218, vec![Op::Deref64(0)], 12),
+            load(0x220, vec![Op::Deref64(0), Op::Deref64(0)], 16),
+            load(0x228, vec![Op::Deref64(0), Op::Deref64(0)], 20),
+        ];
+        put(kp, 0, &[0xEE; 24]);
+        let cb = rec.cmd();
+        let mut resolver = Resolver::new();
+        let stamp = Stamp { recording: 0, start: 0, now: 0 };
+        assert!(resolver.record(cb, &jobs, stamp, 51, 3, rec.ring().address(), &table, true).unwrap());
+        rec.submit_wait().unwrap();
+        let d: Vec<u32> = (0..24).map(|i| unsafe { kp.add(i).read() }).collect();
+        assert_eq!(&d[0..3], &[0xC0, 0xC1, 0xC2], "a canonical pointer lands on its low 48 bits");
+        assert_eq!(&d[4..7], &[0xB0, 0xB1, 0xB2], "a plain pointer is unchanged");
+        assert_eq!(&d[8..11], &[0, 0, 0], "bits 63:48 of 0x0010 are refused: the null outcome");
+        assert_eq!(&d[12..15], &[0, 0, 0], "0xFFFF with bit 47 clear is refused: the null outcome");
+        assert_eq!(&d[16..19], &[0xC0, 0xC1, 0xC2], "a canonical pointer read from memory a canonical pointer names");
+        assert_eq!(&d[20..23], &[0xC0, 0xC1, 0xC2], "a plain pointer to a canonical pointer");
+        let mut h: Vec<String> = rec.ring().holes_after_fence().iter().map(|h| h.name.clone()).collect();
+        h.sort();
+        assert_eq!(h, ["pointer_bits_63_48_undefined", "pointer_bits_63_48_undefined"]);
+        let canonical = rec.ring().after_fence().1.iter().filter(|u| u.code == rdna::kernels::USE_POINTER_CANONICAL).count();
+        // Job 0: one canonical pointer; job 4: two; job 5: one (the first pointer is plain).
+        assert_eq!(canonical, 1 + 2 + 1, "the canonical pointers the kernel took at their low 48 bits");
     }
 
     /// Needs a device: `cargo test ... the_args_job_on_the_device -- --ignored`. The args job (`rdna::kernels::JOB_ARGS`): indexed

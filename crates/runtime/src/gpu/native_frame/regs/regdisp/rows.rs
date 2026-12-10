@@ -76,7 +76,10 @@ fn every_register_of_every_row_has_its_class_and_its_name() {
                 fold(&mut r.pending, &mut skips);
                 (r, census(&skips))
             })();
-            let want: BTreeMap<String, u64> = [(format!("{}_{:#07X}", class.name(), a), 1)].into_iter().collect();
+            let mut want: BTreeMap<String, u64> = [(format!("{}_{:#07X}", class.name(), a), 1)].into_iter().collect();
+            if layout::flags(space, i, 0x1234_5678) != 0 {
+                want.insert(layout::layout_name(a).to_string(), 1);
+            }
             assert_eq!(got, want, "{row} {a:#x}");
         }
     }
@@ -133,10 +136,11 @@ fn the_se1_and_se3_enables_are_not_command_state_and_se0_and_se2_are_applied() {
     assert!(matches!(disp_of_addr(0xB864), Disp::Applied(_)), "{:?}", disp_of_addr(0xB864));
 }
 
-/// Must change nothing: the grid and object-id registers are listed (applied) and a write names nothing in the census, whatever the value (the raster decode
-/// refuses a nonzero field by field name).
+/// Must change nothing: the grid and object-id registers are listed (applied) and a write names no class in the census, whatever the value (the raster decode
+/// refuses a nonzero field by field name). Mesa's gfx10.json names these four registers and gfx103.json does not, so a write counts one layout label
+/// (`register_layout_one_table`) and keeps its value.
 #[test]
-fn the_raster_rows_are_applied_and_a_write_names_nothing() {
+fn the_raster_rows_are_applied_and_a_write_names_no_class() {
     for &(row, i) in RASTER_ROWS {
         let a = CTX_BASE + 4 * i;
         assert!(matches!(disp_of_addr(a), Disp::Applied(_)), "{row}: {:?}", disp_of_addr(a));
@@ -144,7 +148,10 @@ fn the_raster_rows_are_applied_and_a_write_names_nothing() {
             let mut r = Regs::new();
             assert!(r.set(Space::Ctx, i, v));
             assert_eq!(r.get(Space::Ctx, i), v);
-            assert!(r.pending.is_empty(), "{row} value {v:#x}");
+            let mut skips = Skips::default();
+            fold(&mut r.pending, &mut skips);
+            let want: BTreeMap<String, u64> = [(layout::layout_name(a).to_string(), 1)].into_iter().collect();
+            assert_eq!(census(&skips), want, "{row} value {v:#x}");
         }
     }
 }
@@ -171,7 +178,12 @@ fn a_pair_table_of_the_rows_registers_is_named_like_a_set() {
         fold(&mut by_pairs.pending, &mut a);
         fold(&mut by_set.pending, &mut b);
         assert_eq!(census(&a), census(&b), "{space:?}");
-        let want: BTreeMap<String, u64> = regs.iter().map(|&(i, c)| (format!("{}_{:#07X}", c.name(), base(space) + 4 * i), 1)).collect();
+        let mut want: BTreeMap<String, u64> = regs.iter().map(|&(i, c)| (format!("{}_{:#07X}", c.name(), base(space) + 4 * i), 1)).collect();
+        for &(i, v) in &table {
+            if layout::flags(space, i, v) != 0 {
+                want.insert(layout::layout_name(base(space) + 4 * i).to_string(), 1);
+            }
+        }
         assert_eq!(census(&a), want, "{space:?}");
     }
 }

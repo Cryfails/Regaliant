@@ -59,7 +59,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use crate::gpu::native_pass::direct::device::Capabilities;
 use crate::gpu::native_pass::direct::part::{
-    DsFacts, EmitState, RasterEmission, RasterFacts, Seven, scissor_of,
+    DsFacts, EmitState, RasterEmission, RasterFacts, Seven, scissor_of, POINT_SIZE_ONE,
 };
 use crate::gpu::native_pass::direct::shaders::GraphicsShaders;
 use crate::gpu::native_pass::tables;
@@ -1545,18 +1545,18 @@ pub(in crate::gpu) fn state_of_faces(regs: &Regs, t: &Targets, facts: &DsFacts, 
     };
     let polygon = ds::polygon_mode(mode, false)?;
     let lines = matches!(topology, vk::PrimitiveTopology::LINE_LIST | vk::PrimitiveTopology::LINE_STRIP) || polygon == vk::PolygonMode::LINE;
-    ds::points(topology, polygon, ctx(regs, 0x2881C), ctx(regs, 0x28A00), ctx(regs, 0x28A04))?;
+    let point_size = ds::points(topology, polygon, ctx(regs, 0x2881C), ctx(regs, 0x28A00), ctx(regs, 0x28A04))?;
     ds::assembly(mode, ctx(regs, 0x28200), ctx(regs, 0x2881C), ctx(regs, 0x28B94), ctx(regs, 0x2820C), lines)?;
     ds::shader_control(ctx(regs, 0x2880C))?;
     ds::raster_registers(regs, lines, topology == vk::PrimitiveTopology::POINT_LIST || polygon == vk::PolygonMode::POINT)?;
     let dctl = ctx(regs, 0x28800);
-    let restart = ds::restart(ctx(regs, 0x28A94), topology, indexed)?;
+    let restart = ds::restart(ctx(regs, 0x28A94), indexed);
     // Whether the depth test can fail for the stencil operation that runs on a depth failure: from the one rule of the tests that can
     // reject, over the planes bound (`targets::tests_can_reject`). The bounds bit is read only where a depth plane is bound.
     let rejects = targets::tests_can_reject(dctl, t);
     let stencil_dctl = (dctl & !(1 << 3)) | (u32::from(rejects.bounds) << 3);
     let stencil = ds::stencil(stencil_dctl, targets::stencil_control(regs), facts.refm, facts.refm_bf, facts.s_test, facts.z_test)?;
-    let (bias_on, bias, _) = ds::depth_bias(regs, mode, false, t.depth.map(|d| d.format))?;
+    let (bias_on, bias, _, bias_unit) = ds::depth_bias(regs, mode, false, t.depth.map(|d| d.format))?;
     let raster = RasterFacts {
         cull: match (mode & 1 != 0, mode & 2 != 0) {
             (false, false) => vk::CullModeFlags::NONE,
@@ -1606,6 +1606,8 @@ pub(in crate::gpu) fn state_of_faces(regs: &Regs, t: &Targets, facts: &DsFacts, 
     state.clip_negative_one = negative_one;
     state.provoking_last = ds::provoking_last(mode);
     state.clamp_range = clamp_range;
+    state.bias_unit = bias_unit;
+    state.point_size = point_size;
     let count = t.color_count();
     state.color_count = count as u8;
     // The logic op (one for the draw in Vulkan) applies to the slots whose CB_BLENDn_CONTROL.DISABLE_ROP3 (bit 31) is clear:
@@ -1916,6 +1918,18 @@ impl StageIo {
             any = true;
             plain && dim == 1 && matches!(self.resources.get(img), Some(Resolved::Image(t)) if (t.raw[3] >> 28) == 9)
         });
+        // The z filter of the S# has an axis only on a volume (RDNA2 ISA Table 46, "z filter ... Volume Filter"): every use must be an
+        // instruction whose MIMG dim is not 3D (2) on a resolved T# whose type is not 10 (3D), one T# or every entry of an image table.
+        // The tables' entries are what the stage resolved (`sampled_with`); an unplaced instruction (`u32::MAX`) or an unresolved
+        // image is no proof. Cost: one pass over the stage's sample uses per sampler, once per stage build of the draw.
+        let non_volume = self.sample_uses.iter().any(|u| u.1 == smp)
+            && self.sample_uses.iter().filter(|u| u.1 == smp).all(|&(img, _, _, dim)| {
+                dim != u32::MAX && dim != 2 && match self.resources.get(img) {
+                    Some(Resolved::Image(t)) => (t.raw[3] >> 28) != 10,
+                    Some(Resolved::ImageTable(e)) => e.iter().flatten().next().is_some() && e.iter().flatten().all(|t| (t.raw[3] >> 28) != 10),
+                    _ => false,
+                }
+            });
         let mut border_dst_sel = None;
         if !self.paired(bindless, smp) {
             let mut seen = Vec::new();
@@ -1931,7 +1945,7 @@ impl StageIo {
                 _ => return Err(refusal::SAMPLER_BORDER_FIXED_LAYOUT),
             }
         }
-        Ok(crate::gpu::native_pass::rres_sampler::SampleUses { plain_2d_only: any && ok, border_dst_sel })
+        Ok(crate::gpu::native_pass::rres_sampler::SampleUses { plain_2d_only: any && ok, border_dst_sel, non_volume })
     }
 
     /// The sampler uses of one pair row, each as the (S# words, uses) key of `group.samplers` and the border mapping it carries: for
@@ -2599,8 +2613,9 @@ enum Issue {
 
 /// The rectangle of its target a replayed draw is proved to cover (`coverproof::must_rect`), or the name of why not. Only an auto
 /// draw of at most six vertices is asked: an indexed or an indirect one has no proof, and nothing is guessed from the size of its
-/// issue. `split`: a draw made once for each face has the state of one face only.
-fn cover_of(pair: &StagePair, regs: &Regs, issue: &Issue, instances: u32, state: &EmitState, tgt: &Targets, split: bool) -> Result<reads::Rect, &'static str> {
+/// issue. `split`: a draw made once for each face has the state of one face only. `mem`: the save's bytes for a position fetched from a
+/// vertex buffer (`coverproof::SaveBytes`, a strict replay's only; None: such a draw stays `cover_vs_load`).
+fn cover_of(pair: &StagePair, regs: &Regs, issue: &Issue, instances: u32, state: &EmitState, tgt: &Targets, split: bool, mem: Option<&dyn coverproof::FetchMem>) -> Result<reads::Rect, &'static str> {
     let Issue::Auto(vertices) = issue else { return Err(coverproof::name::DRAW_KIND) };
     if split {
         return Err(coverproof::name::STATE);
@@ -2620,7 +2635,7 @@ fn cover_of(pair: &StagePair, regs: &Regs, issue: &Issue, instances: u32, state:
     let user = super::stagedecode::vertex_user(regs);
     // DB_SHADER_CONTROL.KILL_ENABLE (bit 6).
     let kill_enable = targets::ctx(regs, 0x2880C) & (1 << 6) != 0;
-    coverproof::must_rect(&coverproof::Draw { vs, user: &user, vertices: *vertices, instances, raster: &raster, kill_enable })
+    coverproof::must_rect(&coverproof::Draw { vs, user: &user, vertices: *vertices, instances, raster: &raster, kill_enable, mem })
 }
 
 /// Records a draw's write of a target: the layers are touched; the proved rectangle (when there is one) is proved of the first layer
@@ -2713,7 +2728,9 @@ fn index_state_ok(regs: &Regs, width: u64) -> Result<(), &'static str> {
         return Err(refusal::INDEX_OFFSET_UNSUPPORTED);
     }
     let prim = regs.get(Space::Uc, 0x242) & 0x3F;
-    if ctx(regs, 0x28A94) & 1 != 0 && matches!(prim, 3 | 5 | 6) {
+    // Vulkan's restart index is fixed (all ones of the index width) for every topology that has the restart: the strips and fans, and the lists
+    // where the device offers primitiveTopologyListRestart (`State::validate` names the device that does not).
+    if ctx(regs, 0x28A94) & 1 != 0 && matches!(prim, 1..=6) {
         let all_ones = if width == 2 { 0xFFFF } else { 0xFFFF_FFFF };
         if ctx(regs, 0x2840C) != all_ones {
             return Err(refusal::RESTART_INDEX_UNSUPPORTED);
@@ -3732,11 +3749,17 @@ impl DrawLane {
                 if tgt.area().is_some_and(|a| super::drawstate::scissor_beyond_viewport(regs, a)) {
                     notes.push(super::drawstate::refusal::SCISSOR_BEYOND_VIEWPORT);
                 }
+                // A register the console's layout (gfx103) does not have holds a value: counted, not refused (`drawstate::gfx10_only_register`).
+                if let Some(name) = super::drawstate::gfx10_only_register(regs) {
+                    notes.push(name);
+                }
                 // The depth bias of the two faces, when Vulkan's one state is the front face's (`drawstate::depth_bias`): not a hole
                 // when the draw was made once for each face (`Recorded::Split`).
                 if recorded != Recorded::Split && super::drawstate::depth_bias(regs, targets::ctx(regs, 0x28814), false, tgt.depth.map(|d| d.format)).is_ok_and(|b| b.2) {
                     notes.push(super::drawstate::refusal::DEPTH_BIAS_FACES);
                 }
+                // The colour write conversion bits against the card's own Vulkan conversion (`targets::conversion_holes`): drawn, with the named hole.
+                targets::conversion_holes(regs, &tgt, &mut notes);
                 Ok(Drawn { area: if notes.is_empty() { None } else { area_of(regs, &tgt, &facts, sel, indexed) }, notes })
             }
         }
@@ -4054,7 +4077,15 @@ impl DrawLane {
         // The pixels this draw is proved to cover (`coverproof`), replay only and only when some plane is overwritten at all: what the
         // ledger's cover and `Wrote` may record. Every outcome is counted by name.
         let proved = if cx.unrun.is_replay() && (over.color.iter().any(|&b| b) || over.depth || over.stencil) {
-            let r = cover_of(pair, regs, issue, c.num_instances, &state, tgt, back.is_some());
+            // A position fetched from a vertex buffer is read from the save's bytes in a strict replay only (not `--run-all`, whose reads are
+            // stand-ins, and not a live call): at most six fetches of at most 16 bytes, once per asked draw.
+            let r = {
+                let (arena, images, unrun) = (cx.io.arena, &*cx.images, &cx.unrun);
+                let (unrun_has, image_newer) = (|r: GuestRange| unrun.covers(r), |r: GuestRange| images.guest_sync_owed(arena, r));
+                let save = coverproof::SaveBytes { arena, unrun: &unrun_has, image_newer: &image_newer };
+                let strict = cx.unrun.records_uses() && !cx.unrun.run_all();
+                cover_of(pair, regs, issue, c.num_instances, &state, tgt, back.is_some(), if strict { Some(&save) } else { None })
+            };
             coverproof::note(match &r {
                 Ok(_) => coverproof::name::PROVED,
                 Err(e) => *e,
@@ -4124,7 +4155,9 @@ impl DrawLane {
                 if data.len() <= at {
                     data.resize(at + 1, 0);
                 }
-                data[at] = super::drawstate::clip_plane_bits(targets::ctx(regs, 0x28810));
+                // Bits 0..1 the clip planes, bits 16..31 the point size (`Spec::clip_planes`); a split draw's faces have one size between them.
+                let point = std::iter::once(&state).chain(back.as_ref()).map(|s| s.point_size).find(|&p| p != POINT_SIZE_ONE).unwrap_or(POINT_SIZE_ONE);
+                data[at] = super::drawstate::clip_plane_bits(targets::ctx(regs, 0x28810)) | u32::from(point) << 16;
             }
             // The presence word of a pixel stage (`StagePair::presence`): in the same place, after the same blocks.
             if let Some(at) = io.presence_at {
@@ -5175,6 +5208,8 @@ const STAND_IN_EXTENT_MAX: u64 = 1 << 27;
 /// the draw by it.
 fn global_extent_stand_in(pair: &mut StagePair, cx: &mut Ctx<'_>, run_all: bool) {
     let mut found: Vec<u64> = Vec::new();
+    // The buffers of the draw bound by an arena run (the census row `buffer_unbounded_arena_run`).
+    let mut arena_runs = 0u32;
     // The longest range from the base the arena places in one buffer (a range grows by dwords; the run is contiguous).
     // `cap` ends it early (a pointer read by address stops where the memory stops being the arena's).
     let run_at = |cx: &Ctx<'_>, base: u64, cap: u64| {
@@ -5207,8 +5242,12 @@ fn global_extent_stand_in(pair: &mut StagePair, cx: &mut Ctx<'_>, run_all: bool)
                         if let Some(n) = io.proven_reach(i, v) {
                             runs.push((i, n));
                         } else if ring && io.names_unchecked(i) {
-                            runs.push((i, run_at(cx, v.base, u64::MAX) * 4));
+                            // The run stops where the memory stops being the arena's (a GPU image's base, `unbounded_cap`), as a dispatch's does for a
+                            // V# and a pointer alike (`compute.rs`, the arena run of a buffer no proof bounds): one binary search for each such V#.
+                            let cap = super::compute::unbounded_cap(cx.io.arena, &*cx.images, v.base);
+                            runs.push((i, run_at(cx, v.base, cap) * 4));
                             ring_bound = true;
+                            arena_runs += 1;
                         }
                     }
                 }
@@ -5227,6 +5266,7 @@ fn global_extent_stand_in(pair: &mut StagePair, cx: &mut Ctx<'_>, run_all: bool)
             let lo = run_at(cx, *base, cap);
             if by_address {
                 io.ring_bound = true;
+                arena_runs += 1;
             }
             if lo > 0 {
                 *extent = Some(lo * 4);
@@ -5239,6 +5279,9 @@ fn global_extent_stand_in(pair: &mut StagePair, cx: &mut Ctx<'_>, run_all: bool)
                 *extent = Some(0);
             }
         }
+    }
+    if arena_runs > 0 {
+        cx.images.note_arena_runs(arena_runs);
     }
     for base in found {
         cx.unrun.taint_note("stand_in:global_extent_to_run_end", base, &[]);

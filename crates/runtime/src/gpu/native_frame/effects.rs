@@ -164,6 +164,11 @@ pub trait Host: Send + Sync {
     fn non_resident(&self, _r: super::compute::GuestRange) -> bool {
         false
     }
+    /// The parts of the range the save names non-resident, cut to it, sorted. See `Arena::non_resident_spans`; the default is found from
+    /// `non_resident` by halving.
+    fn non_resident_spans(&self, r: super::compute::GuestRange) -> Vec<(u64, u64)> {
+        super::issue::arena::non_resident_spans_by(r, &|x| self.non_resident(x))
+    }
 }
 
 /// What `LiveCp::stream_words` put in the stream.

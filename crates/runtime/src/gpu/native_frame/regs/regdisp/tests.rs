@@ -12,6 +12,11 @@ fn lines(skips: &Skips) -> BTreeMap<String, u64> {
     out
 }
 
+/// The class lines only (the layout labels, `register_layout_one_table:...`, are tested in `layout_tests.rs`).
+fn class_lines(m: &BTreeMap<String, u64>) -> BTreeMap<String, u64> {
+    m.iter().filter(|(k, _)| !k.starts_with(layout::NAME_PREFIX)).map(|(k, v)| (k.clone(), *v)).collect()
+}
+
 /// Writes `value` to the register at byte address `a` through the write path and folds the census lines.
 fn write(a: u32, value: u32) -> (Regs, BTreeMap<String, u64>) {
     let mut r = Regs::new();
@@ -52,7 +57,8 @@ fn ranges_are_sorted_disjoint_and_cover_every_dword_of_each_file() {
     }
 }
 
-/// The bitmap is the refused set and nothing else (3,200 bytes in all).
+/// The attention bitmap is the refused set and nothing else (3,200 bytes in all): the registers with a layout entry have no bit of their own (the
+/// layout label is probed in the batch loops, `layout_tests.rs`), and the flag word the batch loops read has the refused bit exactly there.
 #[test]
 fn the_bitmap_equals_the_refused_set() {
     let bytes: usize = [Space::Ctx, Space::Sh, Space::Uc].iter().map(|&s| bits(s).len() * 8).sum();
@@ -62,10 +68,12 @@ fn the_bitmap_equals_the_refused_set() {
         for i in 0..dwords as u32 {
             let want = matches!(range_of(space, i).unwrap().disp, Disp::Refused(_));
             assert_eq!(attn(space, i), want, "{space:?} dword {i:#x}");
+            assert_eq!(super::flag_word(space, i as usize) & super::REFUSED_BIT != 0, want, "{space:?} dword {i:#x}");
             refused += usize::from(want);
         }
         assert!(!attn(space, dwords as u32), "past the file there is no bit");
         assert!(!attn(space, u32::MAX));
+        assert_eq!(super::flag_word(space, dwords), 0, "past the file there is no flag word");
     }
     assert!(refused > 20_000 && refused < 25_600, "{refused}");
 }
@@ -84,6 +92,7 @@ fn one_write_per_class_names_it_with_its_address() {
     for (class, a) in cases {
         assert_eq!(class_of_addr(a), Some(class), "{a:#x}");
         let (_, got) = write(a, 0x1234_5678);
+        let got = class_lines(&got);
         assert_eq!(got.len(), 1, "{class:?}: {got:?}");
         assert_eq!(got.get(&format!("{}_{:#07X}", class.name(), a)), Some(&1), "{got:?}");
     }
@@ -102,6 +111,7 @@ fn every_value_of_a_refused_register_is_named_alike() {
     for a in [0x2836C, 0x283AC, 0x30B4C, 0xBA00, 0x30928] {
         for v in [0, 1, 0x2000, 0xFF00_FF00, 0x8000_0000, u32::MAX] {
             let (_, got) = write(a, v);
+            let got = class_lines(&got);
             assert_eq!(got.values().sum::<u64>(), 1, "{a:#x} value {v:#x}: {got:?}");
         }
     }
@@ -123,13 +133,15 @@ fn a_write_to_an_applied_gated_or_no_effect_register_names_nothing() {
             for i in [u32::from(r.lo), u32::from(r.hi)] {
                 let mut regs = Regs::new();
                 assert!(regs.set(space, i, 0xABCD_0123));
-                assert!(regs.pending.is_empty(), "{space:?} dword {i:#x} {:?}", r.disp);
+                // A register with a layout entry may count a layout label (`layout_tests.rs`); no class line either way.
+                let layout_hit = layout::flags(space, i, 0xABCD_0123) != 0;
+                assert_eq!(regs.pending.is_empty(), !layout_hit, "{space:?} dword {i:#x} {:?}", r.disp);
                 let mut want = Regs::new();
                 want.array_mut(space)[i as usize] = 0xABCD_0123;
                 assert_eq!((&regs.ctx, &regs.sh, &regs.uc), (&want.ctx, &want.sh, &want.uc));
                 let mut skips = Skips::default();
                 fold(&mut regs.pending, &mut skips);
-                assert!(skips.is_empty());
+                assert!(lines(&skips).keys().all(|k| k.starts_with(layout::NAME_PREFIX)), "{:?}", lines(&skips));
             }
         }
     }
@@ -137,7 +149,7 @@ fn a_write_to_an_applied_gated_or_no_effect_register_names_nothing() {
     // The CHKSUM registers the saves write every frame (PAL supportSpp) and the compute one.
     for a in [0xB018, 0xB114, 0xB200, 0xB400, 0xB8A8] {
         assert_eq!(disp_of_addr(a), Disp::NoEffect(NoEffect::Chksum), "{a:#x}");
-        assert!(write(a, 0x55).1.is_empty());
+        assert!(class_lines(&write(a, 0x55).1).is_empty());
     }
 }
 
@@ -157,7 +169,10 @@ fn a_pair_table_names_its_refused_registers_and_counts_an_index_past_the_file() 
     fold(&mut by_pairs.pending, &mut a);
     fold(&mut by_set.pending, &mut b);
     assert_eq!(lines(&a), lines(&b));
-    assert_eq!(lines(&a).keys().cloned().collect::<Vec<_>>(), vec!["reg_reserved_0x2836C".to_string(), "reg_value_unsourced_0x28248".to_string()]);
+    assert_eq!(
+        lines(&a).keys().cloned().collect::<Vec<_>>(),
+        vec!["reg_reserved_0x2836C".to_string(), "reg_value_unsourced_0x28248".to_string(), "register_layout_one_table:0x2836C".to_string()]
+    );
     // The offset word's high half is not part of the register index.
     let mut r = Regs::new();
     assert_eq!(apply_pairs(&mut r, Space::Sh, 1, |_| (0x1_0000 | 0x280, 5)), 0);
@@ -224,6 +239,7 @@ fn clear_context_names_the_refused_registers_among_its_defaults() {
     let mut skips = Skips::default();
     fold(&mut r.pending, &mut skips);
     let got = lines(&skips);
+    assert!(got.keys().all(|k| !k.starts_with(layout::NAME_PREFIX)), "a clear-state default is not a layout write: {got:?}");
     let mut want = BTreeMap::new();
     for &(i, _) in super::super::context_defaults().iter().filter(|d| (d.0 as usize) < CTX_DWORDS) {
         if let Some(c) = class_of_addr(CTX_BASE + 4 * i) {

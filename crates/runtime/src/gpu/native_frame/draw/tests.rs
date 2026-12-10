@@ -29,6 +29,8 @@ struct FakeDev {
     /// The next free byte of the fake indirect ring, and whether the device has drawIndirectCount.
     args_at: u64,
     count_feature: Rc<Cell<bool>>,
+    /// The device's (primitiveTopologyListRestart, VK_EXT_depth_bias_control FLOAT, largePoints), all off in the made-up report of a plain device.
+    features: Rc<Cell<[bool; 3]>>,
     /// Whether a resolve would join the open batch (record no dispatch, so it may be inside a rendering instance).
     joins: Rc<Cell<bool>>,
     /// The device's maxFramebufferWidth and maxFramebufferHeight.
@@ -82,7 +84,8 @@ impl DrawDevice for FakeDev {
         (self.max_fb.get(), self.max_fb.get())
     }
     fn caps(&self) -> Capabilities {
-        Capabilities { depth_clamp: true, depth_clip: true, depth_bounds: true, depth_bias_clamp: true, max_indirect_count: self.indirect.get().0, draw_indirect_first_instance: self.indirect.get().1, ..Default::default() }
+        let [list_restart, depth_bias_float, large_points] = self.features.get();
+        Capabilities { list_restart, depth_bias_float, large_points, depth_clamp: true, depth_clip: true, depth_bounds: true, depth_bias_clamp: true, max_indirect_count: self.indirect.get().0, draw_indirect_first_instance: self.indirect.get().1, ..Default::default() }
     }
     fn min_storage_alignment(&self) -> u64 {
         self.storage_align
@@ -337,6 +340,10 @@ struct Imgs {
     /// T# words 0 and target bases whose cells a write left owed a refill: the next resolve of one serves it (logged as `refill`).
     owed_words: Vec<u32>,
     owed_targets: Vec<u64>,
+    /// The buffers the draw told the store it bound by an arena run (`ImageStore::note_arena_runs`).
+    arena_runs: u32,
+    /// The lowest base at or above the draw's buffer bases of memory that holds a GPU image (`ImageStore::guest_cut`).
+    cut: Option<u64>,
 }
 
 /// The image handle of a pre-draw copy is this plus the T#'s word 0.
@@ -355,6 +362,12 @@ fn surface(base: u64, format: vk::Format, aspect: vk::ImageAspectFlags) -> Surfa
 }
 
 impl seam::ImageStore for Imgs {
+    fn note_arena_runs(&mut self, n: u32) {
+        self.arena_runs += n;
+    }
+    fn guest_cut(&self, _arena: &dyn seam::Arena, base: u64) -> Option<u64> {
+        self.cut.filter(|&c| c >= base)
+    }
     fn texture(&mut self, _io: &mut Io<'_>, t: &[u32; 8], write: bool) -> Result<Surface, &'static str> {
         self.log.borrow_mut().push(format!("texture {:#x}", t[0]));
         if let Some(w) = self.watch.as_mut() {
@@ -536,6 +549,8 @@ struct Rig {
     indirect: Rc<Cell<(u32, bool)>>,
     /// Whether the device has drawIndirectCount.
     count_feature: Rc<Cell<bool>>,
+    /// The made-up device report of `FakeDev::features`.
+    features: Rc<Cell<[bool; 3]>>,
     /// What `DrawDevice::resolve_joins` answers.
     joins: Rc<Cell<bool>>,
     /// What `DrawDevice::max_framebuffer` answers (both limits).
@@ -565,11 +580,12 @@ fn rig() -> Rig {
     let barrier = Rc::new(Cell::new(true));
     let indirect = Rc::new(Cell::new((64u32, true)));
     let count_feature = Rc::new(Cell::new(true));
+    let features = Rc::new(Cell::new([false; 3]));
     let joins = Rc::new(Cell::new(false));
     let max_fb = Rc::new(Cell::new(16384u32));
     let (open, start, splits) = (Rc::new(Cell::new(true)), Rc::new(Cell::new(None)), Rc::new(Cell::new(0u32)));
     Rig {
-        lane: DrawLane::new(Box::new(FakeDev { log: log.clone(), uploads: uploads.clone(), storage_align: 256, indirect: indirect.clone(), args_at: 0, count_feature: count_feature.clone(), joins: joins.clone(), max_fb: max_fb.clone(), open: open.clone(), start: start.clone() }), Box::new(FakeStages(script.clone(), instance.clone()))),
+        lane: DrawLane::new(Box::new(FakeDev { log: log.clone(), uploads: uploads.clone(), storage_align: 256, indirect: indirect.clone(), args_at: 0, count_feature: count_feature.clone(), features: features.clone(), joins: joins.clone(), max_fb: max_fb.clone(), open: open.clone(), start: start.clone() }), Box::new(FakeStages(script.clone(), instance.clone()))),
         log: log.clone(),
         uploads,
         script,
@@ -577,7 +593,7 @@ fn rig() -> Rig {
         arena: Spy { inner: OneRun { base: 0x10_0000, bytes: vec![0; 0x4000], save_holes: Vec::new() }, reads: Default::default(), gpu_written: Vec::new(), stamp: Cell::new(1), rewrites: Default::default(), vers: Vec::new() },
         rec: Rec { cb, recording: Rc::new(Cell::new(1)), splits: splits.clone(), log: log.clone(), pending: Vec::new(), barrier: barrier.clone(), readback: None },
         holes: HoleList::default(),
-        imgs: Imgs { log, fail_texture: None, depth_words: Vec::new(), stencil_words: Vec::new(), writes: Vec::new(), covers: Vec::new(), start: Vec::new(), unproven: Vec::new(), watch: None, owed_words: Vec::new(), owed_targets: Vec::new() },
+        imgs: Imgs { log, fail_texture: None, depth_words: Vec::new(), stencil_words: Vec::new(), writes: Vec::new(), covers: Vec::new(), start: Vec::new(), unproven: Vec::new(), watch: None, owed_words: Vec::new(), owed_targets: Vec::new(), arena_runs: 0, cut: None },
         store: Store(Ok(program(vec![], true))),
         unrun: Unrun::default(),
         live: false,
@@ -585,6 +601,7 @@ fn rig() -> Rig {
         barrier,
         indirect,
         count_feature,
+        features,
         joins,
         max_fb,
         open,
@@ -663,7 +680,7 @@ fn regs_with(base: u64) -> Regs {
     set(&mut r, 0x28714, 0x4);
     set(&mut r, 0x28C60, (base >> 8) as u32);
     set(&mut r, 0x28E40, (base >> 40) as u32);
-    set(&mut r, 0x28C70, (5 << 2) | (7 << 8));
+    set(&mut r, 0x28C70, (5 << 2) | (7 << 8) | (1 << 18));
     set(&mut r, 0x28EC0, ((3840 - 1) << 14) | (2160 - 1));
     set(&mut r, 0x28EE0, 27 << 14);
     // VGT_SHADER_STAGES_EN of the saved draws (PRIMGEN_EN and PRIMGEN_PASSTHRU_EN: the merged NGG stage, no tessellation or geometry
@@ -1126,6 +1143,41 @@ fn sampler_uses_prove_plain_2d_only_when_every_use_is() {
     assert!(!plain(&uses_io(9, vec![(0, 0, true, 1)])));
     // The image resource is not a T# at all.
     assert!(!plain(&uses_io(9, vec![(1, 1, true, 1)])));
+}
+
+/// `non_volume` (the proof the z filter of an aniso S# is inert): every use samples a resolved T# that is not type 10 (3D) with an
+/// instruction whose MIMG dim is not 3D (2); any other use, an unplaced instruction, an unresolved image or no use gives no proof.
+#[test]
+fn sampler_uses_prove_non_volume_when_every_use_is() {
+    let nv = |s: &StageIo| s.uses_of(1, false, true).unwrap().non_volume;
+    // 2D, 2D array and cube T#s with their own dims; a gather (not plain) is still a view that is not a volume.
+    assert!(nv(&uses_io(9, vec![(0, 1, true, 1)])));
+    assert!(nv(&uses_io(13, vec![(0, 1, true, 5)])));
+    assert!(nv(&uses_io(11, vec![(0, 1, false, 3)])));
+    assert!(nv(&uses_io(9, vec![(0, 1, true, 1), (0, 1, false, 1)])));
+    // A volume T#, or an instruction with the 3D dim, is the proof's end.
+    assert!(!nv(&uses_io(10, vec![(0, 1, true, 2)])));
+    assert!(!nv(&uses_io(10, vec![(0, 1, true, 1)])));
+    assert!(!nv(&uses_io(9, vec![(0, 1, true, 2)])));
+    assert!(!nv(&uses_io(9, vec![(0, 1, true, 1), (0, 1, true, 2)])));
+    // No use, an unplaced instruction, another sampler's use, and an image resource that is not a T#: no proof.
+    assert!(!nv(&uses_io(9, vec![])));
+    assert!(!nv(&uses_io(9, vec![(0, 1, true, u32::MAX)])));
+    assert!(!nv(&uses_io(9, vec![(0, 0, true, 1)])));
+    assert!(!nv(&uses_io(9, vec![(1, 1, true, 1)])));
+    // Must change nothing: the plain 2D proof and the border mapping are what they were.
+    let u = uses_io(9, vec![(0, 1, true, 1)]).uses_of(1, false, true).unwrap();
+    assert!(u.plain_2d_only && u.border_dst_sel.is_none());
+    // An image table: every resolved entry decides; a table with no resolved entry gives no proof.
+    let table_io = |types: &[Option<u32>]| {
+        let entries = types.iter().map(|t| t.map(|ty| Tsharp::decode(&[0x1000, 0, 0, ty << 28, 0, 0, 0, 0]))).collect();
+        let mut s = io(0xbb, vec![], vec![Resolved::ImageTable(entries), Resolved::Sampler([2, 0, 0, 0])]);
+        s.sample_uses = vec![(0, 1, true, 1)];
+        s
+    };
+    assert!(table_io(&[Some(9), None, Some(13)]).uses_of(1, false, true).unwrap().non_volume);
+    assert!(!table_io(&[Some(9), Some(10)]).uses_of(1, false, true).unwrap().non_volume);
+    assert!(!table_io(&[None, None]).uses_of(1, false, true).unwrap().non_volume);
 }
 
 /// One image (res 0) whose T# has `dst_sel` and one sampler (res 1) of this border type (S# word 3, bits 30 and 31), one plain sample.
@@ -1609,6 +1661,107 @@ fn a_global_with_no_proven_extent_is_bound_by_its_arena_run_when_the_stored_tran
     }
 }
 
+/// A buffer V# in a draw, by its OOB_SELECT (RDNA2 ISA 8.1, Table 35: 0 and 3 check the offset, 1 and 2 check none), in a stage whose stored
+/// translation has the buffer ring (`StageIo::ring_buffer`, address mode): with no range check the draw binds the arena run behind the base
+/// (the translation names a lane that leaves it to the refusal ring), counts it (`buffer_unbounded_arena_run`) and is done; a V# that checks the
+/// offset is bound as stated and counts nothing. Without the ring, the walk's ring address or the fixed-layout program the refusal stays.
+#[test]
+fn a_draw_buffer_with_no_range_check_is_bound_by_its_arena_run_and_counted() {
+    let regs = regs_with(0x10d0980000);
+    // (OOB_SELECT, V# base, the stage's ring, the walk's ring address, the program is of the fixed layout, the first GPU image's memory) ->
+    // (the verdict, the buffers counted, the log).
+    let run = |oob: u8, base: u64, ring_buffer: bool, walk_ring: u64, bindless: bool, cut: Option<u64>| {
+        let v = Resolved::Buffer(Vsharp { base, stride: 4, num_records: 4, dst_sel: 0, format: 0, add_tid: false, oob_select: oob, raw: [0; 4] });
+        let mut vs = io(0xaa, vec![bind(1, BindingKind::Address(0))], vec![v]);
+        vs.addressing = Addressing { on: true, addr_info: 16, specs: vec![rdna::translate::ResSpec::Buffer { format: 0, dst_sel: 0 }], formatted: vec![false] };
+        vs.ring_buffer = ring_buffer;
+        let mut r = rig();
+        r.ring = walk_ring;
+        r.imgs.cut = cut;
+        *r.script.borrow_mut() = Some(Ok((vs, Some(io(0xbb, vec![], vec![])))));
+        let mut p = if bindless { bindless_program(Vec::new(), Vec::new(), Vec::new()) } else { program(Vec::new(), true) };
+        Arc::get_mut(&mut p).expect("one owner").addressed = vec![(GfxStage::Vertex, 0)];
+        r.store = Store(Ok(p));
+        let v = r.auto(&regs);
+        (v, r.imgs.arena_runs, r.take())
+    };
+    for oob in [1u8, 2] {
+        // The run behind 0x10_0100 is the rig's arena to its end: bound whatever the V# states (16 bytes), counted once.
+        let (v, n, log) = run(oob, 0x10_0100, true, 1, true, None);
+        assert_eq!((v, n), (Verdict::Done, 1), "oob {oob} {log:#?}");
+        // No memory behind the base: still bound (empty: every lane named), and counted.
+        let (v, n, log) = run(oob, 0x20_0000, true, 1, true, None);
+        assert_eq!((v, n), (Verdict::Done, 1), "oob {oob} no memory {log:#?}");
+        // The run stops where a GPU image's memory begins (`unbounded_cap`), at the base of one or past it: still bound, still counted.
+        for cut in [0x10_0100u64, 0x10_0200] {
+            let (v, n, log) = run(oob, 0x10_0100, true, 1, true, Some(cut));
+            assert_eq!((v, n), (Verdict::Done, 1), "oob {oob} cut {cut:#x} {log:#?}");
+        }
+        // The stage without the ring, the walk without its ring address, a program that is not of the fixed layout: the refusal, nothing counted.
+        assert_eq!(run(oob, 0x10_0100, false, 1, true, None).0, Verdict::Skip(refusal::BUFFER_UNBOUNDED), "oob {oob} no stage ring");
+        assert_eq!(run(oob, 0x10_0100, true, 0, true, None).0, Verdict::Skip(refusal::BUFFER_UNBOUNDED), "oob {oob} no walk ring");
+        assert_eq!(run(oob, 0x10_0100, true, 1, false, None).0, Verdict::Skip(refusal::STAGE_RING_NOT_IN_PROGRAM), "oob {oob} not fixed layout");
+        assert_eq!(run(oob, 0x10_0100, false, 1, true, None).1, 0);
+    }
+    // A V# that checks the offset (0: index and offset below the stride; 3: the offset below NumRecords) is bound as stated and counts nothing, with the ring or without.
+    for oob in [0u8, 3] {
+        for ring in [false, true] {
+            let (v, n, log) = run(oob, 0x10_0100, ring, 1, true, None);
+            assert_eq!((v, n), (Verdict::Done, 0), "oob {oob} ring {ring} {log:#?}");
+        }
+    }
+}
+
+/// The bytes the draw binds for the no-range-check V# and the pointer that no proof bounds (`global_extent_stand_in`): the arena run behind the
+/// base, shortened to where a GPU image's memory begins (`unbounded_cap`, as a dispatch does), empty with no memory behind the base; a V# whose
+/// accesses the code's address math bounds takes that bound and counts nothing.
+#[test]
+fn the_arena_run_of_a_draw_buffer_ends_where_gpu_image_memory_begins() {
+    let unchecked = |oob: u8, base: u64| Resolved::Buffer(Vsharp { base, stride: 4, num_records: 4, dst_sel: 0, format: 0, add_tid: false, oob_select: oob, raw: [0; 4] });
+    // (the V# or pointer, the stage's reach, the first GPU image's memory) -> (the bound of the V# or pointer, the buffers counted).
+    let bound = |res: Resolved, reach: Option<(u32, u32)>, cut: Option<u64>| {
+        let mut vs = io(0xaa, vec![bind(1, BindingKind::Address(0))], vec![res]);
+        vs.addressing = Addressing { on: true, addr_info: 16, specs: vec![rdna::translate::ResSpec::Global], formatted: vec![false] };
+        vs.ring_buffer = true;
+        vs.ring_global = true;
+        vs.reach = vec![reach];
+        let mut pair = StagePair { vertex: vs, pixel: None, instance: Instance::NoSlot, header: None, slot_check: None, key: None, key_indirect: None, key_rt: None, key_rt_indirect: None, deferred: None, presence: u32::MAX };
+        let mut r = rig();
+        r.imgs.cut = cut;
+        {
+            let io = Io { arena: &r.arena, rec: &mut r.rec, holes: &mut r.holes };
+            let mut cx = Ctx::replay(io, &mut r.imgs, &r.store, &mut r.unrun);
+            cx.ring = 1;
+            global_extent_stand_in(&mut pair, &mut cx, false);
+        }
+        let got = match &pair.vertex.resources[0] {
+            Resolved::Global(_, e) => e.map(|e| e),
+            Resolved::Buffer(_) => pair.vertex.unchecked_runs.first().map(|u| u.1),
+            _ => None,
+        };
+        (got, r.imgs.arena_runs, pair.vertex.ring_bound)
+    };
+    for oob in [1u8, 2] {
+        // The rig's arena is 0x10_0000..0x10_4000.
+        assert_eq!(bound(unchecked(oob, 0x10_0100), None, None), (Some(0x3F00), 1, true), "oob {oob}");
+        assert_eq!(bound(unchecked(oob, 0x10_0100), None, Some(0x10_0200)), (Some(0x100), 1, true), "oob {oob} cut");
+        assert_eq!(bound(unchecked(oob, 0x10_0100), None, Some(0x10_0100)), (Some(0), 1, true), "oob {oob} at the image");
+        assert_eq!(bound(unchecked(oob, 0x10_0100), None, Some(0x10_0000)), (Some(0x3F00), 1, true), "oob {oob} image below the base");
+        assert_eq!(bound(unchecked(oob, 0x20_0000), None, None), (Some(0), 1, true), "oob {oob} no memory");
+        // The code's own address math bounds the reach (no run is guessed, nothing counted): 8 bytes, or 3 elements of 4 and 8 more.
+        assert_eq!(bound(unchecked(oob, 0x10_0100), Some((8, 0)), None), (Some(8), 0, false), "oob {oob} proven");
+        assert_eq!(bound(unchecked(oob, 0x10_0100), Some((8, 3)), None), (Some(20), 0, false), "oob {oob} proven with an index");
+    }
+    // A V# that checks the offset gets no run. A pointer of no proof gets the run, capped the same way.
+    assert_eq!(bound(unchecked(3, 0x10_0100), None, None), (None, 0, false));
+    assert_eq!(bound(unchecked(0, 0x10_0100), None, None), (None, 0, false));
+    assert_eq!(bound(Resolved::Global(0x10_0100, None), None, None), (Some(0x3F00), 1, true));
+    assert_eq!(bound(Resolved::Global(0x10_0100, None), None, Some(0x10_0200)), (Some(0x100), 1, true));
+    assert_eq!(bound(Resolved::Global(0x20_0000, None), None, None), (Some(0), 1, true));
+    // A pointer the code bounds counts nothing.
+    assert_eq!(bound(Resolved::Global(0x10_0100, Some(64)), None, None), (Some(64), 0, false));
+}
+
 #[test]
 fn a_buffer_v_sharp_of_no_records_binds_the_null_descriptor_and_a_size_of_zero() {
     let mut r = rig();
@@ -2041,8 +2194,10 @@ fn what_the_registers_cannot_prove_refuses_by_name() {
     expect(&|r| { r.set(Space::Uc, 0x242, 20); }, ds::refusal::PRIMITIVE_QUAD);
     // The transform is off: the old core falls back to the render area; native names it.
     expect(&|r| set(r, 0x28818, 0), ds::refusal::VIEWPORT_TRANSFORM);
-    // The dual mode with both types points: the point size is the shader's, and the translated stages write none.
-    expect(&|r| set(r, 0x28814, 1 << 3), ds::refusal::POINT_SIZE);
+    // The dual mode with both types points: the point size is the register's (the rig's size words are zero: a point of no size is named).
+    expect(&|r| set(r, 0x28814, 1 << 3), ds::refusal::POINT_SIZE_ZERO);
+    // ... and the vertex stage's own size (USE_VTX_POINT_SIZE) is the position export's, still named.
+    expect(&|r| { set(r, 0x28814, 1 << 3); set(r, 0x2881C, 1 << 16); }, ds::refusal::POINT_SIZE);
     // The dual mode with another type for each face is not one Vulkan polygon mode.
     expect(&|r| set(r, 0x28814, (1 << 3) | (2 << 5) | (1 << 8)), ds::refusal::POLYGON_FACES);
     // The dual mode with triangles for both faces (the title frame's 0x1000248) is the fill.
@@ -2392,7 +2547,7 @@ fn an_export_class_the_target_does_not_have_is_refused_by_name() {
     let mut r = rig();
     uint_program(&mut r);
     let mut regs = regs_with(0x10d0980000);
-    set(&mut regs, 0x28C70, (4 << 2) | (4 << 8));
+    set(&mut regs, 0x28C70, (4 << 2) | (4 << 8) | (1 << 18));
     assert_eq!(r.auto(&regs), Verdict::Done);
     // A slot the store does not export is not checked.
     let mut r = rig();
@@ -2506,12 +2661,21 @@ fn a_restart_with_the_reset_index_of_the_width_is_the_vulkan_restart() {
     set(&mut regs, 0x28A94, 1);
     set(&mut regs, 0x2840C, 0xFFFF);
     assert_eq!(r.offset2(&regs, 64, 0, 6), Verdict::Done);
-    // A list with the restart bit on: Vulkan's restart is defined for strips and fans (a list needs a feature the device is
-    // not brought up with), and no source says where the hardware restarts a list: named.
+    // A list with the restart bit on and the reset index of the width: Vulkan's restart for a list needs primitiveTopologyListRestart. A device
+    // without it is a named device fallback; a device that offers it draws the list with the restart.
     let mut regs = index_regs(0);
     set(&mut regs, 0x28A94, 1);
+    set(&mut regs, 0x2840C, 0xFFFF);
+    assert_eq!(r.offset2(&regs, 64, 0, 6), Verdict::Skip("primitive_restart_list_unoffered"));
+    r.features.set([true, false, false]);
+    assert_eq!(r.offset2(&regs, 64, 0, 6), Verdict::Done);
+    // The reset index of a list is Vulkan's fixed one too.
     set(&mut regs, 0x2840C, 0x1234);
-    assert_eq!(r.offset2(&regs, 64, 0, 6), Verdict::Skip(ds::refusal::RESTART_LIST));
+    assert_eq!(r.offset2(&regs, 64, 0, 6), Verdict::Skip(refusal::RESTART_INDEX_UNSUPPORTED));
+    r.features.set([false; 3]);
+    let mut regs = index_regs(0);
+    set(&mut regs, 0x28A94, 1);
+    set(&mut regs, 0x2840C, 0xFFFF);
     // The restart bit off on a list: nothing to prove.
     set(&mut regs, 0x28A94, 0);
     assert_eq!(r.offset2(&regs, 64, 0, 6), Verdict::Done);
@@ -3803,6 +3967,31 @@ fn a_draw_with_two_face_states_is_recorded_once_for_each_face_or_once_with_a_nam
     assert_eq!((count(&log, "draw"), holes.len()), (1, 0), "{log:#?}");
 }
 
+/// The colour write conversion bits (CB_COLOR0_INFO BLEND_CLAMP bit 15 and ROUND_MODE bit 18) are not a refusal: the draw is made, with a named
+/// hole only where the word differs from the AMD driver rule for the format (`targets::conversion_holes`).
+#[test]
+fn a_colour_slot_off_the_amd_conversion_rule_is_drawn_with_a_named_hole_and_one_on_the_rule_with_none() {
+    let run = |info: u32, blend: u32| {
+        let mut r = rig();
+        script_textured(&mut r, 0x1000, 0x10_0100);
+        let mut regs = regs_with(0x10d0980000);
+        set(&mut regs, 0x28C70, info);
+        set(&mut regs, 0x28780, blend);
+        assert_eq!(r.auto(&regs), Verdict::Done);
+        r.close();
+        (count(&r.take(), "draw"), r.holes.0.iter().map(|h| h.name.to_string()).collect::<Vec<_>>())
+    };
+    let (float, unorm) = ((5 << 2) | (7 << 8), 5 << 2);
+    // Float with ROUND_MODE 1 (the game's word): drawn, no hole. With ROUND_MODE 0: drawn, the round hole.
+    assert_eq!(run(float | (1 << 18), 0), (1, vec![]));
+    assert_eq!(run(float, 0), (1, vec![targets::refusal::ROUND_MODE_OFF.to_string()]));
+    // UNORM with ROUND_MODE 0 and the blend on: clamp 1 is the rule; clamp 0 is the hole; the blend off has no clamp to read.
+    let blend_on = 1 << 30;
+    assert_eq!(run(unorm | (1 << 15), blend_on), (1, vec![]));
+    assert_eq!(run(unorm, blend_on), (1, vec![targets::refusal::BLEND_CLAMP_OFF.to_string()]));
+    assert_eq!(run(unorm, 0), (1, vec![]));
+}
+
 /// A V# that does not check the byte offset (RDNA2 ISA 8.1, Table 35, OOB_SELECT 1 and 2) is bound as far as the arena run behind its base
 /// (`unchecked_runs`, `global_extent_stand_in`) in every access form that names a lane past it (`ring_buffer` with address mode), whatever
 /// bytes it states: the hardware reads memory past them. Without the ring or address mode it keeps its refusal, and one V# with both a
@@ -4190,7 +4379,7 @@ fn a_sint_target_on_a_slot_the_stored_form_dropped_draws_through_its_second_form
     script_form(&mut r, splitting_stage(false));
     let mut regs = regs_with(0x10d0980000);
     // CB_COLOR0_INFO: FORMAT 4 (32 bit), NUMBER_TYPE 5 (SINT).
-    set(&mut regs, 0x28C70, (4 << 2) | (5 << 8));
+    set(&mut regs, 0x28C70, (4 << 2) | (5 << 8) | (1 << 18));
     // The form writes slot 0 as the one signed output at Location 0.
     let map = MrtMap { split: 0, classes: [0b010, 0, 0, 0, 0, 0, 0, 0], at: [0, 1, 2, 3, 4, 5, 6, 7], count: 1, dual: false };
     FORM_ANSWER.with(|a| *a.borrow_mut() = Some(a_form(77, map, [Some(MrtClass::Sint), None, None, None, None, None, None, None])));
@@ -4211,7 +4400,7 @@ fn a_sint_target_on_a_slot_the_stored_form_dropped_draws_through_its_second_form
         assert!(r.take().iter().all(|l| !l.starts_with("shaders") && !l.starts_with("draw")));
     }
     // A target of a class the stored form kept (float, unsigned) asks for no form and uses the stored objects with its Location map.
-    for info in [(5 << 2) | (7 << 8), (4 << 2) | (4 << 8)] {
+    for info in [(5 << 2) | (7 << 8) | (1 << 18), (4 << 2) | (4 << 8) | (1 << 18)] {
         let mut regs = regs.clone();
         set(&mut regs, 0x28C70, info);
         let mut r = rig();
@@ -4503,3 +4692,111 @@ fn a_draw_under_stage_registers_the_engine_has_no_form_for_refuses_by_name() {
 }
 
 mod refill;
+
+// ---------------------------------------------------------------------------------------------
+// Raster state from the game's registers: the depth bias word, the point size, the gfx10-only registers
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn the_depth_bias_word_is_the_unit_of_the_draws_state_for_every_class_of_word() {
+    use crate::gpu::native_pass::direct::part::BiasUnit as U;
+    let with = |fmt: u32, d16: bool| {
+        let mut r = two_face_regs(6);
+        let (scale, offset) = (targets::ctx(&r, 0x28B80), targets::ctx(&r, 0x28B84));
+        set(&mut r, 0x28B88, scale);
+        set(&mut r, 0x28B8C, offset);
+        set(&mut r, 0x28B78, fmt);
+        if d16 {
+            set(&mut r, 0x28040, 1);
+        }
+        state(&r, 0)
+    };
+    // The saves' word for D32 float (-23, float): Vulkan's own unit, the factor as it is.
+    assert_eq!(with(0xE9 | (1 << 8), false).map(|s| (s.bias_unit, s.depth_bias_enable)), Ok((U::Format, true)));
+    // D16 with (-16, 0): the same, and (-24, 0) on a D32 float: a constant unit; a float word on D16 is the named Vulkan gap.
+    assert_eq!(with(0xF0, true).map(|s| s.bias_unit), Ok(U::Format));
+    assert_eq!(with(0xE8, false).map(|s| s.bias_unit), Ok(U::Constant { exp: -24, bits: 0 }));
+    assert_eq!(with(0xE9, true).map(|s| s.bias_unit), Ok(U::Constant { exp: -23, bits: 16 }));
+    assert_eq!(with(0xEC | (1 << 8), false).map(|s| s.bias_unit), Ok(U::Mantissa { exp: -20 }));
+    assert_eq!(with(0xE9 | (1 << 8), true).err(), Some(ds::refusal::DEPTH_BIAS_FLOAT_ON_UNORM));
+}
+
+#[test]
+fn a_constant_depth_bias_unit_is_exact_where_the_device_offers_the_float_representation() {
+    let run = |fmt: u32, feature: bool| {
+        let mut r = rig();
+        script_textured(&mut r, 0x1000, 0x10_0100);
+        r.features.set([false, feature, false]);
+        let mut regs = two_face_regs(6);
+        let (scale, offset) = (targets::ctx(&regs, 0x28B80), targets::ctx(&regs, 0x28B84));
+        set(&mut regs, 0x28B88, scale);
+        set(&mut regs, 0x28B8C, offset);
+        set(&mut regs, 0x28B78, fmt);
+        let v = r.auto(&regs);
+        (v, r.take())
+    };
+    // (-24, 0) on a D32 float: refused without VK_EXT_depth_bias_control (Vulkan's r is not constant there), drawn with it.
+    assert_eq!(run(0xE8, false).0, Verdict::Skip("depth_bias_unorm_word_on_float"));
+    assert_eq!(run(0xE8, true).0, Verdict::Done);
+    // (-23, 1) on a D32 float: Vulkan's own unit on any device, the same draw.
+    for feature in [false, true] {
+        let (v, log) = run(0xE9 | (1 << 8), feature);
+        assert_eq!(v, Verdict::Done, "{feature}");
+        assert!(log.iter().any(|l| l.starts_with("state cb1") && l.contains("bias true")), "{log:#?}");
+    }
+}
+
+/// The vertex stage's control dword of a draw: bits 0..1 the clip planes, bits 16..31 the point size (`Spec::clip_planes`).
+#[test]
+fn the_vertex_stages_control_dword_holds_the_point_size_of_the_registers() {
+    const AT: usize = 48;
+    let run = |setup: &dyn Fn(&mut Regs), features: [bool; 3]| {
+        let mut r = rig();
+        let (mut vs, ps, named) = textured(0x1000, 0x10_0110);
+        vs.clip_info = Some(AT);
+        *r.script.borrow_mut() = Some(Ok((vs, ps)));
+        r.store = Store(Ok(program(named, true)));
+        r.features.set(features);
+        let mut regs = regs_with(0x10d0980000);
+        setup(&mut regs);
+        let v = r.auto(&regs);
+        let word = r.uploads.borrow().first().map(|u| u[AT]);
+        (v, word, regs, r.holes.0.iter().map(|h| h.name.to_string()).collect::<Vec<_>>())
+    };
+    let points = |size: u32, minmax: u32| move |r: &mut Regs| {
+        r.set(Space::Uc, 0x242, 1);
+        // (A point list's draw is of the point class: VGT_GS_OUT_PRIM_TYPE 0.)
+        set(r, 0x28A6C, 0);
+        set(r, 0x28A00, size);
+        set(r, 0x28A04, minmax);
+    };
+    // A triangle list: one pixel (8) in bits 16..31, whatever the point registers say; no large point is asked of the device.
+    let (v, word, regs, _) = run(&|r| set(r, 0x28A00, 40 | (40 << 16)), [false; 3]);
+    assert_eq!(v, Verdict::Done);
+    assert_eq!(word, Some(ds::clip_plane_bits(targets::ctx(&regs, 0x28810)) | 8 << 16));
+    // A point list of one pixel needs nothing of the device; a size of 16 (two pixels) is PointSize 2.0 in the dword and needs largePoints.
+    let (v, word, regs, _) = run(&points(8 | (8 << 16), 0xFFFF_0000), [false; 3]);
+    assert_eq!((v, word), (Verdict::Done, Some(ds::clip_plane_bits(targets::ctx(&regs, 0x28810)) | 8 << 16)));
+    assert_eq!(run(&points(16 | (16 << 16), 0xFFFF_0000), [false; 3]).0, Verdict::Skip("point_size_unoffered"));
+    let (v, word, regs, _) = run(&points(16 | (16 << 16), 0xFFFF_0000), [false, false, true]);
+    assert_eq!((v, word), (Verdict::Done, Some(ds::clip_plane_bits(targets::ctx(&regs, 0x28810)) | 16 << 16)));
+    assert_eq!(f32::from(16u16) / 8.0, 2.0);
+    // The limits clamp it (min 24: three pixels); the point polygon mode (a triangle list) takes the same size.
+    let (_, word, _, _) = run(&points(16 | (16 << 16), 24 | (64 << 16)), [false, false, true]);
+    assert_eq!(word.map(|w| w >> 16), Some(24));
+    let mut poly = regs_with(0x10d0980000);
+    let mode = targets::ctx(&poly, 0x28814) | (1 << 3);
+    set(&mut poly, 0x28814, mode);
+    set(&mut poly, 0x28A00, 32 | (32 << 16));
+    set(&mut poly, 0x28A04, 0xFFFF_0000);
+    assert_eq!(state(&poly, 1).map(|s| (s.polygon_mode, s.point_size)), Ok((vk::PolygonMode::POINT, 32)));
+    // The refusals of the fields.
+    assert_eq!(run(&points(8 | (16 << 16), 0xFFFF_0000), [false, false, true]).0, Verdict::Skip("point_size_not_square"));
+    assert_eq!(run(&points(8 | (8 << 16), 16 | (8 << 16)), [false, false, true]).0, Verdict::Skip("point_size_limits_inverted"));
+    assert_eq!(run(&points(0, 0xFFFF_0000), [false, false, true]).0, Verdict::Skip("point_size_zero"));
+    // A register the console's layout does not have: counted as a hole, drawn.
+    let (v, _, _, holes) = run(&|r| set(r, 0x283A8, 0x0100), [false; 3]);
+    assert_eq!((v, holes), (Verdict::Done, vec!["register_layout_gfx10_only:PA_SC_HORIZ_GRID".to_string()]));
+    let (v, _, _, holes) = run(&|_| {}, [false; 3]);
+    assert_eq!((v, holes.len()), (Verdict::Done, 0));
+}

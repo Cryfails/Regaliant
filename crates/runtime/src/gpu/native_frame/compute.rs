@@ -89,7 +89,7 @@ pub enum FieldRule {
     /// `float_mode_differs_from_program`.
     Program,
     /// COMPUTE_PGM_RSRC1.VGPRS, the allocation in granules: the program's highest named VGPR (`CsProgram::vgprs`, `rdna::vgprs`) must fit
-    /// the allocation under both granule readings, else `vgpr_beyond_allocation` (`vgpr_fit`).
+    /// the allocation (`rdna::vgprs::Allocation`: the encoded count rounded up to the gfx10.3 allocation granule), else `vgpr_beyond_allocation` (`vgpr_fit`).
     VgprAlloc,
     /// No value of the field can reach the result of a dispatch that runs (the `why` gives the source and the code that proves it);
     /// the field is never read.
@@ -145,7 +145,7 @@ pub const FIELDS: &[Field] = &[
     fld!("sh-0212", "COMPUTE_PERFCOUNT_ENABLE.PERFCOUNT_ENABLE", Sh, 0x20B, 0, 1, FieldRule::Undefined, SRC_NAME),
     fld!("sh-0216", "COMPUTE_DISPATCH_PKT_ADDR_HI.DATA", Sh, 0x20F, 0, 8, FieldRule::Undefined, SRC_NAME),
     fld!("sh-0218", "COMPUTE_DISPATCH_SCRATCH_BASE_HI.DATA", Sh, 0x211, 0, 8, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0229", "COMPUTE_PGM_RSRC1.VGPRS", Sh, 0x212, 0, 6, FieldRule::VgprAlloc, "LLVM AMDGPUUsage compute_pgm_rsrc1 GRANULATED_WORKITEM_VGPR_COUNT (GFX10-GFX12: max(0, ceil(vgprs_used / 4) - 1) wave64, / 8 wave32, vgprs_used the highest VGPR named plus one) and RDNA2 ISA 3.6.1 (a source VGPR out of the allocation reads VGPR0, a destination is dropped: the translation of an M0-relative access checks the index against the program's own allocation, Spec::vgprs), RDNA1 ISA 3.6.4 (4 and 8 dwords) and RDNA2 ISA 3.6.4 (8 and 16): the program fits only when its highest VGPR is inside the allocation under the smaller granule, which is inside under the larger one too"),
+    fld!("sh-0229", "COMPUTE_PGM_RSRC1.VGPRS", Sh, 0x212, 0, 6, FieldRule::VgprAlloc, "LLVM AMDGPUUsage compute_pgm_rsrc1 GRANULATED_WORKITEM_VGPR_COUNT (GFX10-GFX12: max(0, ceil(vgprs_used / 4) - 1) wave64, / 8 wave32, vgprs_used the highest VGPR named plus one) and RDNA2 ISA 3.6.1 (a source VGPR out of the allocation reads VGPR0, a destination is dropped: the translation of an M0-relative access checks the index against the program's own allocation, Spec::vgprs), LLVM AMDGPUBaseInfo.cpp getVGPREncodingGranule (4 wave64, 8 wave32) and getVGPRAllocGranule with hasGFX10_3Insts (8 wave64, 16 wave32; RDNA2 ISA 3.6.4): the allocation is (VGPRS + 1) encoding granules rounded up to the allocation granule (rdna::vgprs::Allocation::of_field), and the program fits when its highest VGPR is inside it"),
     fld!("sh-0228", "COMPUTE_PGM_RSRC1.SGPRS", Sh, 0x212, 6, 4, FieldRule::NoEffect, "RDNA2 ISA 3.6.2: every wavefront is allocated a fixed number of SGPRs (106 + VCC + 16 trap temporaries) and SGPRs cannot be out of range (3.6.1), so the field sizes nothing a program can observe"),
     fld!("sh-0226", "COMPUTE_PGM_RSRC1.PRIORITY", Sh, 0x212, 10, 2, FieldRule::Undefined, SRC_NAME),
     fld!("sh-0221", "COMPUTE_PGM_RSRC1.FLOAT_MODE", Sh, 0x212, 12, 8, FieldRule::Program, SRC_MODE),
@@ -320,20 +320,20 @@ pub fn registers_refusal(regs: &Regs, prog: &CsProgram, wave64: bool) -> Option<
     })
 }
 
-/// The VGPR allocation rule (`FieldRule::VgprAlloc`): the allocation is `(VGPRS + 1)` granules (LLVM AMDGPUUsage GFX10-GFX12:
-/// `max(0, ceil(vgprs_used / g) - 1)`), the granule `g` 4 dwords for wave64 and 8 for wave32; the RDNA2 ISA guide (3.6.4) prints twice
-/// that (8, 16) and the RDNA1 guide the same as LLVM. A program passes only when its highest VGPR plus one fits under the smaller
-/// granule, so it fits under either reading; else `vgpr_beyond_allocation` (a static register outside the allocation: the hardware's answer
-/// is ISA 3.6.1's, and the translation of a plain register access does not model it). A program whose extent could not be sized is refused by the pass's own name. A program with an
+/// The VGPR allocation rule (`FieldRule::VgprAlloc`): the allocation is `rdna::vgprs::Allocation::of_field`, the `(VGPRS + 1)` encoding
+/// granules (4 dwords for wave64, 8 for wave32; LLVM `getVGPREncodingGranule`) rounded up to the gfx10.3 allocation granule (8 and 16;
+/// LLVM `getVGPRAllocGranule`, RDNA2 ISA 3.6.4). A program passes when its highest VGPR plus one fits the allocation; else
+/// `vgpr_beyond_allocation` (a static register outside the allocation: the hardware's answer is ISA 3.6.1's, and the translation of a plain
+/// register access does not model it). A program whose extent could not be sized is refused by the pass's own name. A program with an
 /// M0-relative access (`Extent::relative`) has its explicit base registers checked the same way; the reach past the base is bounded by
 /// the allocation and by nothing the instructions name (see `CsProgram::vgprs`).
+/// Cost per dispatch: one `of_field` (a shift, an add and a round-up) and one compare.
 fn vgpr_refusal(vgprs_field: u32, prog: &CsProgram, wave64: bool) -> Option<(&'static str, u32)> {
     let need = match prog.vgprs {
         Ok(e) => e.fixed,
         Err(name) => return Some((name, 0xB848)),
     };
-    let granule = if wave64 { 4 } else { 8 };
-    if need > (vgprs_field + 1) * granule {
+    if need > rdna::vgprs::Allocation::of_field(vgprs_field, wave64).allocated {
         return Some((refusal::VGPR_BEYOND_ALLOCATION, 0xB848));
     }
     // A program with an M0-relative access was translated for its own allocation (`Spec::vgprs`: an index at or past it reads VGPR0 or is
@@ -373,7 +373,7 @@ pub mod refusal {
     /// bound program's own header: the program was translated for its own mode (`Spec::float_mode`), not the one in force. Detail: the
     /// register's byte address.
     pub const FLOAT_MODE_DIFFERS: &str = "float_mode_differs_from_program";
-    /// The program names a VGPR outside the allocation COMPUTE_PGM_RSRC1.VGPRS gives it (under the smaller of the two granule readings,
+    /// The program names a VGPR outside the allocation COMPUTE_PGM_RSRC1.VGPRS gives it (the encoded count rounded up to the allocation granule,
     /// `vgpr_refusal`). Detail: the register's byte address.
     pub const VGPR_BEYOND_ALLOCATION: &str = "vgpr_beyond_allocation";
     /// The program has an M0-relative VGPR access, which its translation range checks against the allocation of its own header
@@ -1155,7 +1155,7 @@ pub struct CsProgram {
     /// `fixed` holds the explicit base registers only; the register the offset reaches is bounded by the allocation, not by the code.
     /// The translation keeps all 256 VGPRs in an array and range checks the index against the program's own allocation (`Spec::vgprs`,
     /// translate/alu.rs `relative_index`: outside it a source reads VGPR0 and a destination is dropped, RDNA2 ISA 3.6.1), and is refused
-    /// by name (`vgpr_allocation_reading_unproven`) where the two granule readings tell the allocation apart. The dispatch's allocation
+    /// by name never for the allocation (the allocation is one value, `rdna::vgprs::Allocation`). The dispatch's allocation
     /// must be the header's (`vgpr_allocation_differs_from_program`).
     pub vgprs: Result<rdna::vgprs::Extent, &'static str>,
     /// The module leaves its f32 denormals to the device (`spirv_code::denorm32_left`): the dispatch tells the image store the module it ran
@@ -1900,18 +1900,17 @@ pub enum PlainFit {
 
 /// Whether the T# of a plain image resource (`have`, `image_spec`) is one the stored program's spec `slot` takes. The same rule as an
 /// image table's entries (`spec_fits`: the same spec, a spec of no one class of the same dimension, a cube read as the cube array),
-/// and a 2D T# the stored program reads as a 2D array is the one-layer 2D-array view of its layer only where every slice of the code is
-/// proven 0 or checked at run time (`rdna::translate::array_view_of_2d`; `ring` is whether the stored translation has the refusal ring the
-/// check writes to, the bindless form). Any other pair is a different spec. Cost: a compare per image; the code's facts only for a
+/// and a 2D T# the stored program reads as a 2D array is the one-layer 2D-array view of its layer where the code names only DIM 5
+/// (`rdna::translate::array_view_of_2d`; every slice the code does not prove is 0 takes Vulkan's layer clamp, `translate::mem::slice_clamp`). Any other pair is a different spec. Cost: a compare per image; the code's facts only for a
 /// 2D T# on a 2D-array spec.
-pub fn plain_image_fit(slot: ResSpec, have: ResSpec, facts: Option<&rdna::translate::MimgFacts>, ring: bool) -> PlainFit {
+pub fn plain_image_fit(slot: ResSpec, have: ResSpec, facts: Option<&rdna::translate::MimgFacts>) -> PlainFit {
     if spec_fits(slot, have) {
         return PlainFit::Fits;
     }
     match (slot, have) {
         (ResSpec::Image { dim: ImageDim::D2Array, .. }, ResSpec::Image { dim: ImageDim::D2, class, depth }) if spec_fits(slot, ResSpec::Image { dim: ImageDim::D2Array, class, depth }) => {
             match facts {
-                Some(f) if rdna::translate::array_view_of_2d(ImageDim::D2, f, ring) => PlainFit::ArrayOf2D,
+                Some(f) if rdna::translate::array_view_of_2d(ImageDim::D2, f) => PlainFit::ArrayOf2D,
                 _ => PlainFit::Unguarded,
             }
         }
@@ -2796,6 +2795,10 @@ impl SeamCompute {
                         return Err(Why::at(name, base));
                     }
                     let placed = self.place_capped(cx.io.arena, base, size, cap)?;
+                    if by_address {
+                        // (The census row `buffer_unbounded_arena_run`: this buffer is bound by the run behind its base; the ring names the lanes past it.)
+                        cx.images.note_arena_runs(1);
+                    }
                     if res.written && placed.range.len > 0 && crate::heapprobe::on() {
                         // (`DS_HEAP_PROBE`, research: the descriptor this written range came from, with where its words came from.)
                         crate::heapprobe::note_desc(probe_desc(&guest, &res.dwords, i as u32, slot.binding, &user, code_base, placed.range, &w));
@@ -2937,7 +2940,7 @@ impl SeamCompute {
                     // The store builds its image specs by this rule (`image_spec`): the T#'s own type and format.
                     let want = image_spec(&t).map_err(|n| Why::named(refusal::SPEC_DIFFERS, n, t.base))?;
                     let mut uses = analysed.image_uses.get(i).copied().unwrap_or_default();
-                    match plain_image_fit(slot.spec, want, analysed.mimg.get(&i), bindless) {
+                    match plain_image_fit(slot.spec, want, analysed.mimg.get(&i)) {
                         PlainFit::Fits => {}
                         PlainFit::ArrayOf2D if slot.mips => return Err(Why::named(refusal::SPEC_DIFFERS, "image_type_not_dim", t.base)),
                         PlainFit::ArrayOf2D => uses.array_form = true,
@@ -3702,7 +3705,8 @@ impl SeamCompute {
                         None => Store::Unknown("dispatch_store_buffer_unbounded"),
                     },
                     ResKind::Global => {
-                        let base = u64::from(w[0]) | (u64::from(w[1]) << 32);
+                        // The pointer as `Guest::ptr_addr` takes it (a canonical one at its low 48 bits); other high bits stay unbounded.
+                        let base = super::guest::pointer_address(u64::from(w[0]) | (u64::from(w[1]) << 32)).unwrap_or(u64::MAX);
                         match global_extent(res).filter(|len| base.checked_add(*len).is_some() && base >> 48 == 0) {
                             Some(len) => Store::Buffer(GuestRange { base, len }),
                             None => Store::Unknown("dispatch_store_pointer"),

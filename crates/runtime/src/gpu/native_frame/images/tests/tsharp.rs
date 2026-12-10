@@ -395,12 +395,43 @@ fn view_min_lod_maps_every_value_the_view_can_hold() {
     assert_eq!(view_min_lod(&s.t, 4, false, true), Ok(0x180));
     assert_eq!(view_min_lod(&s.t, 4, false, false), Err(name::TEXTURE_MIN_LOD));
     assert_eq!(view_min_lod(&s.t, 4, true, true), Err(name::TEXTURE_MIN_LOD));
-    // Up to the last level's index (levels - 1) maps; past it is the Vulkan VUID's refusal. 4.8 allows up to 15.996.
+    // Up to the last level's index (levels - 1, BASE_LEVEL 0) maps; past it is the Vulkan VUID's refusal. 4.8 allows up to 15.996.
     assert_eq!(view_min_lod(&at(3 * 256).t, 4, false, true), Ok(3 * 256));
     assert_eq!(view_min_lod(&at(3 * 256 + 1).t, 4, false, true), Err(name::TEXTURE_MIN_LOD_RANGE));
     assert_eq!(view_min_lod(&at(0xf00).t, 16, false, true), Ok(0xf00));
     assert_eq!(view_min_lod(&at(0xf01).t, 16, false, true), Err(name::TEXTURE_MIN_LOD_RANGE));
     assert_eq!(view_min_lod(&at(0xfff).t, 16, false, true), Err(name::TEXTURE_MIN_LOD_RANGE));
+}
+
+#[test]
+fn view_min_lod_is_an_absolute_level_index_not_relative_to_base_level() {
+    // The T# MIN_LOD is the Vulkan view's minLod, an index of the image's levels (PAL BuildImageSrd copies it beside a separate
+    // base_level; Vulkan: d' = max(level_base + clamp(lambda, 0, q), minLod), minLod <= level_base + q).
+    // A view of levels 2..=5 (BASE_LEVEL 2, LAST_LEVEL 5: four levels, last absolute index 5).
+    let mut w = good();
+    w[5] = 6 << 4;
+    w[3] |= (2 << 12) | (5 << 16);
+    let at = |lod: u32| {
+        let mut x = w;
+        x[1] |= lod << 8;
+        texture_spec(&x).unwrap()
+    };
+    let s = at(0x400);
+    assert_eq!((s.base_level, s.view_levels, s.t.min_lod), (2, 4, 0x400));
+    // The value passes raw: no BASE_LEVEL shift in either direction.
+    assert_eq!(view_min_lod(&s.t, s.view_levels, false, true), Ok(0x400));
+    // Past the view-relative bound (levels - 1 = 3) and up to the absolute last index (5) maps; one step past it refuses.
+    assert_eq!(view_min_lod(&at(4 * 256).t, 4, false, true), Ok(4 * 256));
+    assert_eq!(view_min_lod(&at(5 * 256).t, 4, false, true), Ok(5 * 256));
+    assert_eq!(view_min_lod(&at(5 * 256 + 1).t, 4, false, true), Err(name::TEXTURE_MIN_LOD_RANGE));
+    // Below the base level maps too (a clamp the view's own level_base term exceeds).
+    assert_eq!(view_min_lod(&at(0x100).t, 4, false, true), Ok(0x100));
+    // The feature and sampled-view rules are unchanged by the base level.
+    assert_eq!(view_min_lod(&at(0x400).t, 4, false, false), Err(name::TEXTURE_MIN_LOD));
+    assert_eq!(view_min_lod(&at(0x400).t, 4, true, true), Err(name::TEXTURE_MIN_LOD));
+    // Must change nothing: MIN_LOD 0 on the same view needs no extension and carries 0.
+    assert_eq!(view_min_lod(&at(0).t, 4, false, false), Ok(0));
+    assert_eq!(view_min_lod(&at(0).t, 4, true, false), Ok(0));
 }
 
 #[test]

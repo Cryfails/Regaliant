@@ -50,7 +50,7 @@ const CAPS: Capabilities = Capabilities {
     draw_indirect_first_instance: true,
     fill_mode_non_solid: true,
     wide_lines: true,
-    legacy_vertex_attributes: false, depth_range_unrestricted: true, depth_clip_control: false, provoking_last: false, depth_clamp_control: false,
+    legacy_vertex_attributes: false, depth_range_unrestricted: true, depth_clip_control: false, provoking_last: false, depth_clamp_control: false, list_restart: false, depth_bias_float: false, large_points: false,
 };
 const WINDOW: Window = Window {
     flip: 25,

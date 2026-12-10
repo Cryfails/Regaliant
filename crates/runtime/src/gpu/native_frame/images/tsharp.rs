@@ -266,13 +266,24 @@ pub fn levels_filled_or_written(filled: (u32, u32), base: u32, last: u32, writte
 }
 
 /// The minimum LOD a sampled view of a T# carries, in 1/256 (the T# MIN_LOD field, unsigned 4.8 fixed point: RDNA2 ISA
-/// Table 45 "min lod ... 4.8 (four uint bits, eight fraction bits)"). PAL writes it from the Vulkan view's own minimum LOD
-/// (`gfx9Device.cpp` `BuildImageSrd`: `FloatToUFixed(viewInfo.minLod, 4, 8)` into `srd.gfx10.min_lod`), and Vulkan's
-/// `VkImageViewMinLodCreateInfoEXT::minLod` is "the value to clamp the minimum LOD accessible by this VkImageView" during
-/// level selection, gathers and integer texel operations, so the field and the extension are the same request. Every value
-/// 0 to 4095 maps: 0 needs no extension; a nonzero value needs the device's `minLod` feature (`supported`), a sampled
-/// (not storage) view, and (VUID-VkImageViewMinLodCreateInfoEXT-minLod-06456) a value no larger than the index of the
-/// view's last mip level, `view_levels - 1`. Anything else refuses by name.
+/// Table 45 "min lod ... 4.8 (four uint bits, eight fraction bits)").
+///
+/// Its space is ABSOLUTE: counted from mip level 0 of the image, not from the view's BASE_LEVEL. The RDNA2 ISA states the
+/// sampler's MIN_LOD space ("minimum LOD in resource view space (0.0 = T#.base_level)", the S#) but not the T#'s, so the answer
+/// is the best evidence: AMD's own Vulkan driver stack hands the T# the Vulkan value untouched, and Vulkan's value is absolute.
+/// PAL (`gfx9Device.cpp` `BuildImageSrd`) writes `srd.gfx10.min_lod = FloatToUFixed(viewInfo.minLod, 4, 8)` and
+/// `srd.base_level = firstMipLevel` as separate fields with no offset between them; the PAL Vulkan layer (xgl `vk_image_view.cpp`)
+/// copies `VkImageViewMinLodCreateInfoEXT::minLod` into `viewInfo.minLod` unchanged; and the Vulkan spec (`textures.adoc`, "Image
+/// Level(s) Selection") defines `d' = max(level_base + clamp(lambda, 0, q), minLod_imageView)` with `level_base = baseMipLevel`
+/// and the valid usage "minLod_imageView must be less than or equal to level_base + q", so `minLod` is a level index of the image,
+/// the same index space as `level_base` (resources chapter: "minLod must be less than or equal to the index of the last mipmap
+/// level accessible to the view"). So the field and the extension are the same request and the value passes raw. The engine's
+/// image holds the T#'s whole mip chain from its level 0 and the view starts at BASE_LEVEL, so a nonzero BASE_LEVEL needs no
+/// shift of the value. Every value 0 to 4095 maps: 0 needs no extension; a nonzero value needs the device's `minLod` feature
+/// (`supported`), a sampled (not storage) view, and (VUID-VkImageViewMinLodCreateInfoEXT-minLod-06456) a value no larger than the
+/// absolute index of the view's last mip level, `base_level + view_levels - 1` (not `view_levels - 1`). Anything else refuses by
+/// name. A value below BASE_LEVEL maps too: it is a clamp the view's own `level_base` term already exceeds.
+/// Cost: once per view (nothing per draw; the view is made once and kept by `ViewKey`).
 pub fn view_min_lod(t: &Tsharp, view_levels: u32, write: bool, supported: bool) -> Result<u32, &'static str> {
     if t.min_lod == 0 {
         return Ok(0);
@@ -280,7 +291,7 @@ pub fn view_min_lod(t: &Tsharp, view_levels: u32, write: bool, supported: bool) 
     if write || !supported {
         return Err(name::TEXTURE_MIN_LOD);
     }
-    if t.min_lod > view_levels.saturating_sub(1) * 256 {
+    if t.min_lod > (t.base_level + view_levels.saturating_sub(1)) * 256 {
         return Err(name::TEXTURE_MIN_LOD_RANGE);
     }
     Ok(t.min_lod)
@@ -608,7 +619,10 @@ impl NativeImages {
 
     pub(super) fn sampler_inner(&mut self, s: &[u32; 4], compare: bool, uses: rres_sampler::SampleUses) -> Result<vk::Sampler, &'static str> {
         let border = uses.border_dst_sel;
-        if let Some(&v) = self.samplers.get(&(*s, compare, border)) {
+        // The memo key holds what the decode reads of the uses (the border mapping and `non_volume`): a sampler made under the proof of
+        // non-volume views is not handed to a use without it.
+        let key = (*s, compare, border, uses.non_volume);
+        if let Some(&v) = self.samplers.get(&key) {
             return Ok(v);
         }
         let c = ctx();
@@ -619,7 +633,7 @@ impl NativeImages {
         })?;
         // A state made before (another word set, the same Vulkan sampler): no new object.
         if let Some(&v) = self.sampler_states.get(&(spec, border)) {
-            self.samplers.insert((*s, compare, border), v);
+            self.samplers.insert(key, v);
             return Ok(v);
         }
         // Vulkan spec, `VkPhysicalDeviceLimits::maxSamplerAllocationCount`: "the maximum number of sampler objects, as created by
@@ -660,7 +674,7 @@ impl NativeImages {
             name::IMAGE_CREATE
         })?;
         self.sampler_states.insert((spec, border), sampler);
-        self.samplers.insert((*s, compare, border), sampler);
+        self.samplers.insert(key, sampler);
         Ok(sampler)
     }
 
@@ -725,7 +739,8 @@ impl NativeImages {
             .components(comps)
             .subresource_range(vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::from_raw(key.aspect), base_mip_level: key.levels.0, level_count: key.levels.1, base_array_layer: key.layers.0, layer_count: key.layers.1 })
             .push_next(&mut usage);
-        // Vulkan VK_EXT_image_view_min_lod: `minLod` is the value that clamps the minimum LOD accessible by this view.
+        // Vulkan VK_EXT_image_view_min_lod: `minLod` is the value that clamps the minimum LOD accessible by this view, an absolute
+        // level index of the image (the T# MIN_LOD's space too, `view_min_lod`), so the T# value goes in with no BASE_LEVEL shift.
         let mut min_lod = vk::ImageViewMinLodCreateInfoEXT::default().min_lod(key.min_lod as f32 / 256.0);
         let ci = if key.min_lod != 0 { ci.push_next(&mut min_lod) } else { ci };
         let v = unsafe { ctx().device.create_image_view(&ci, None).map_err(vk_lost("vkCreateImageView")) }.map_err(|er| {

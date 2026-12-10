@@ -373,8 +373,10 @@ impl World {
         let (taken, zeroed, missed) = self.rec.ring().gate_line();
         eprintln!("ring gates: {taken} of {zeroed} blocks taken, commands without a gate {missed}");
         self.holes.0.extend(found);
+        // The canonical pointers the resolver kernel took at their low 48 bits join the census row `pointer_canonical_high` (a count, not a read).
+        crate::gpu::native_frame::guest::add_pointer_canonical_high(uses.iter().filter(|u| u.code == rdna::kernels::USE_POINTER_CANONICAL).count() as u64);
         // The replay's strict check of what GPU-resolved reads bound, against the books as they were at each command.
-        self.holes.0.extend(crate::gpu::native_frame::resolve::strict_check(&uses.iter().copied().filter(|u| u.code != USE_KEYMISS_WORDS).collect::<Vec<_>>(), &self.unrun));
+        self.holes.0.extend(crate::gpu::native_frame::resolve::strict_check(&uses.iter().copied().filter(|u| u.code != USE_KEYMISS_WORDS && u.code != rdna::kernels::USE_POINTER_CANONICAL).collect::<Vec<_>>(), &self.unrun));
     }
 
     /// What a session keeps after a frame: the consumers, the recorder and the arena (the frame's holes and tallies are

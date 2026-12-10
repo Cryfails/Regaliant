@@ -1475,7 +1475,7 @@ pub(in crate::gpu) mod w2_begin_fixture {
                 memory_budget: false, subgroup_size: 0, subgroup32: vk::ShaderStageFlags::empty(), compute_full32: false, device_digest: None,
                 calibrated: None, fault: None, fse: None, colorspaces: false, hdr_metadata: None,
                 device_addresses: false, robust2_null: false, draw_indirect_count: false,
-                sparse_buffers: false, draw_parameters: false, copy: None, compute: None,
+                sparse_buffers: false, sparse: Default::default(), sparse_queue: None, sparse_formats: Default::default(), draw_parameters: false, copy: None, compute: None,
                 g_progress: vk::Semaphore::null(), g_count: Default::default(), families: Vec::new(),
                 batches: vk::Semaphore::null(), cpu_done: vk::Semaphore::null(), pbin: None, maintenance5: false,
             }

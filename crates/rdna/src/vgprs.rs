@@ -24,41 +24,53 @@ pub struct VgprRefusal {
 /// field the float-mode fields of those registers sit beside, Mesa gfx10 / gfx103 register tables).
 pub const FIELD_MASK: u32 = 0x3F;
 
-/// The program's allocation cannot be told: the two sources of the VGPR granule disagree on how many VGPRs `VGPRS` allocates, and the
-/// program has an M0-relative access whose reach no instruction bounds, so the two readings give it different results.
-pub const READING_UNPROVEN: &str = "vgpr_allocation_reading_unproven";
-
 /// The architectural VGPR file a program can index: the register fields are 8 bits (RDNA2 ISA, 13: VADDR, VDATA, VSRC `[7:0]`), and
 /// RDNA2 ISA 3.6.1 calls an index at or past the allocation out of range, so nothing past v255 is in range whatever the allocation says.
 pub const FILE: u32 = 256;
 
-/// What RSRC1's `VGPRS` field allocates under each of the two readings the sources give, in dwords before the file's cap: `(VGPRS + 1)`
-/// granules, the granule being 4 (wave64) and 8 (wave32) in LLVM AMDGPUUsage (GFX10-GFX12 `GRANULATED_WORKITEM_VGPR_COUNT`,
-/// max(0, ceil(vgprs_used / g) - 1)) and in RDNA1 ISA 3.6.4 ("groups of four Dwords for wave64, and 8 Dwords for wave32"), and 8 and 16 in
-/// RDNA2 ISA 3.6.4 ("groups of 8 Dwords for wave64, and 16 Dwords for wave32"). `small` is the first reading, `large` the second (twice it).
+/// What RSRC1's `VGPRS` field gives a program, in dwords before the file's cap: the count it encodes and the count the hardware
+/// allocates for it.
+///
+/// `encoded` is `(VGPRS + 1)` encoding granules, the granule being 4 for wave64 and 8 for wave32 (LLVM AMDGPUBaseInfo.cpp
+/// `getVGPREncodingGranule`: `return IsWave32 ? 8 : 4;`; AMDGPUUsage GFX10-GFX12 `GRANULATED_WORKITEM_VGPR_COUNT`, `max(0, ceil(vgprs_used / g) - 1)`).
+/// `allocated` is that count rounded up to the allocation granule, 8 for wave64 and 16 for wave32 on gfx10.3 (LLVM `getVGPRAllocGranule`:
+/// `if (hasGFX10_3Insts(STI)) return IsWave32 ? 16 : 8;`; RDNA2 ISA 3.6.4 "groups of 8 Dwords for wave64, and 16 Dwords for wave32", and
+/// its change list "VGPR & LDS allocation-unit size doubled"; the RDNA1 text, 4 and 8, is the encoding granule). So an odd `VGPRS + 1`
+/// allocates one granule more than the field encodes: the registers in `[encoded, allocated)` exist, and RDNA2 ISA 3.6.1 calls an index out of
+/// range only at or past the allocation ("Out-of-range = (vgpr < 0 || (vgpr >= vgpr_size))").
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Allocation {
-    pub small: u32,
-    pub large: u32,
+    pub encoded: u32,
+    pub allocated: u32,
 }
 
 impl Allocation {
-    /// The readings for a program's own `VGPRS` field (bits [5:0] of its RSRC1) and wave size.
+    /// The allocation for a program's own `VGPRS` field (bits [5:0] of its RSRC1) and wave size.
+    /// Cost: a few integer operations, once per program (stage or dispatch), nothing per draw.
     pub fn of_field(field: u32, wave64: bool) -> Allocation {
-        let g = if wave64 { 4 } else { 8 };
-        let n = (field & FIELD_MASK) + 1;
-        Allocation { small: n * g, large: n * g * 2 }
+        let (enc, alloc) = if wave64 { (4, 8) } else { (8, 16) };
+        let encoded = ((field & FIELD_MASK) + 1) * enc;
+        Allocation { encoded, allocated: encoded.next_multiple_of(alloc) }
     }
 
-    /// The allocation in dwords an M0-relative access is range-checked against (RDNA2 ISA 3.6.1: "Out-of-range = (vgpr < 0 || (vgpr >=
-    /// vgpr_size))"), capped at the file. The program is exact only where the two readings give the same answer for its reach, which
-    /// no instruction bounds: that is where the smaller reading already fills the file (so any reading between them, such as the field's
-    /// granule with the hardware allocating in the larger groups, gives the same too). Else `READING_UNPROVEN`: an index in
-    /// `[small, large)` is out of range under one reading and a register under the other.
-    pub fn exact(&self) -> Result<u32, &'static str> {
-        let (small, large) = (self.small.min(FILE), self.large.min(FILE));
-        if small == large { Ok(small) } else { Err(READING_UNPROVEN) }
+    /// The bound an M0-relative access is range-checked against: the allocation, capped at the file (nothing past v255 is in range
+    /// whatever the allocation says, see `FILE`).
+    pub fn range(&self) -> u32 {
+        self.allocated.min(FILE)
     }
+
+    /// The registers in `[encoded, allocated)` inside the file: allocated, but past the count the field encodes. An M0-relative access
+    /// whose index falls there is in range (and reads or writes a real register); none of a program's explicit registers need be there.
+    pub fn has_gap(&self) -> bool {
+        self.range() > self.encoded.min(FILE)
+    }
+}
+
+/// Whether a program's M0-relative access can fall in the gap `[encoded, allocated)` of its allocation: it has an M0-relative VGPR access
+/// (its reach is `VGPR[base + M0]`, bounded by nothing in the code) and the allocation has a gap. The census row `vgpr_gap_access`
+/// counts these programs. Cost: one walk of the program's instructions per program in the census only; nothing in the frame path.
+pub fn gap_access(code: &[Inst], allocation: Allocation) -> bool {
+    allocation.has_gap() && has_relative(code)
 }
 
 /// Whether the program has an M0-relative VGPR access (`v_movrel*`, `v_swaprel_b32`): the only instructions whose VGPR index is not in

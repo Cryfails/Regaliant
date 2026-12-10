@@ -199,6 +199,7 @@ impl NativeImages {
                 touched: self.frame_no,
                 native_made: false,
                 cube_ok,
+                sparse: None,
                 created_holes,
                 alias_holes: AliasHoles::default(),
                 prior_shape_wrote: false,

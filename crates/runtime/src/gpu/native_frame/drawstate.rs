@@ -11,7 +11,7 @@
 
 use super::regs::Regs;
 use super::targets::ctx;
-use crate::gpu::native_pass::direct::part::{scissor_of, StencilWords};
+use crate::gpu::native_pass::direct::part::{scissor_of, BiasUnit, StencilWords};
 use crate::gpu::native_pass::tables::{self, ReplaceRef};
 use ash::vk;
 
@@ -30,8 +30,13 @@ pub mod refusal {
     /// state for both faces, and the one-draw-for-each-face form (`faces_differ`) is exact only when the order cannot matter
     /// (the draw is then recorded with the front face's state, and this named hole).
     pub const DEPTH_BIAS_FACES: &str = "depth_bias_faces_differ";
-    /// Depth bias with a PA_SU_POLY_OFFSET_DB_FMT_CNTL that is not the one RADV writes for the bound depth format.
-    pub const DEPTH_BIAS_FORMAT: &str = "depth_bias_format_unproven";
+    /// PA_SU_POLY_OFFSET_DB_FMT_CNTL bits above the two fields the register database defines (NEG_NUM_DB_BITS bits 0..7, DB_IS_FLOAT_FMT bit 8).
+    pub const DEPTH_BIAS_FORMAT: &str = "depth_bias_format_reserved_bits";
+    /// A depth attachment whose bit count or mantissa this file does not know (every Vulkan depth format is one of the six it lists).
+    pub const DEPTH_BIAS_ATTACHMENT: &str = "depth_bias_attachment_format_unknown";
+    /// A float depth bias word (DB_IS_FLOAT_FMT 1: r follows the exponent) on a fixed-point depth attachment: Vulkan has no representation of a
+    /// floating-point r for a fixed-point attachment (a Vulkan gap).
+    pub const DEPTH_BIAS_FLOAT_ON_UNORM: &str = "depth_bias_float_word_on_unorm";
     /// The dual polygon mode with another type for each rasterized face, in a draw whose result depends on the order of its
     /// two faces' fragments (`faces_commute` does not hold): Vulkan has one polygon mode for a draw.
     pub const POLYGON_FACES: &str = "polygon_mode_faces_differ";
@@ -46,8 +51,6 @@ pub mod refusal {
     pub const PRIMITIVE_QUAD: &str = "primitive_unsupported:quad";
     pub const PRIMITIVE_POLYGON: &str = "primitive_unsupported:polygon";
     pub const PRIMITIVE_UNDEFINED: &str = "primitive_unsupported:undefined";
-    /// Primitive restart enabled for a list topology: where the hardware restarts a list is not defined by a source.
-    pub const RESTART_LIST: &str = "primitive_restart_list_unproven";
     /// PA_CL_VTE_CNTL with a scale or offset enable clear (kept: the name of the old table).
     pub const VIEWPORT_TRANSFORM: &str = "viewport_transform_disabled";
     pub const VIEWPORT_VERTEX_FORMAT: &str = "viewport_vertex_format_unmapped";
@@ -99,7 +102,15 @@ pub mod refusal {
     pub const VS_OUT_RATE: &str = "vs_out_unsupported:shading_rate";
     pub const CLIPRECT_RULE: &str = "cliprect_rule_unmodeled";
     pub const VS_OUT_LINE_WIDTH: &str = "vs_out_unsupported:line_width";
+    /// A point whose size the vertex stage gives (PA_CL_VS_OUT_CNTL.USE_VTX_POINT_SIZE): written by the vertex stage's own position export, which the
+    /// translator does not yet map to `PointSize` (the position export rule owns it).
     pub const POINT_SIZE: &str = "point_size_unwritten";
+    /// PA_SU_POINT_SIZE with HEIGHT and WIDTH apart: Vulkan's points are square.
+    pub const POINT_SIZE_RECT: &str = "point_size_not_square";
+    /// PA_SU_POINT_MINMAX with MIN_SIZE above MAX_SIZE: no source defines the clamp of such a pair.
+    pub const POINT_SIZE_LIMITS: &str = "point_size_limits_inverted";
+    /// A point of size zero after the limits (the hardware's rule for it is in no source; Vulkan clamps it up to pointSizeRange).
+    pub const POINT_SIZE_ZERO: &str = "point_size_zero";
     pub const PS_MASK_EXPORT: &str = "ps_sample_mask_export";
     /// A guard band factor (PA_CL_GB_*_CLIP_ADJ, *_DISC_ADJ) below 1 or not a finite number (`guard_band`).
     pub const GUARD_BAND: &str = "guard_band_below_viewport";
@@ -136,23 +147,13 @@ pub fn primitive(prim: u32) -> Result<Prim, &'static str> {
     }
 }
 
-/// Whether the topology is a strip or fan (Vulkan's restart applies to these without a feature).
-pub fn restarts(topology: vk::PrimitiveTopology) -> bool {
-    matches!(topology, vk::PrimitiveTopology::LINE_STRIP | vk::PrimitiveTopology::TRIANGLE_STRIP | vk::PrimitiveTopology::TRIANGLE_FAN)
-}
-
-/// Primitive restart: GE_MULTI_PRIM_IB_RESET_EN.RESET_EN (bit 0) on an indexed draw. Vulkan's restart is defined for the strip
-/// and fan topologies (a list needs `primitiveTopologyListRestart`, which the device is not brought up with), so a list
-/// with the restart enabled is refused by name. A draw that is not indexed has no index to compare.
-pub fn restart(reset_en: u32, topology: vk::PrimitiveTopology, indexed: bool) -> Result<bool, &'static str> {
-    if reset_en & 1 == 0 || !indexed {
-        return Ok(false);
-    }
-    if restarts(topology) {
-        Ok(true)
-    } else {
-        Err(refusal::RESTART_LIST)
-    }
+/// Primitive restart: GE_MULTI_PRIM_IB_RESET_EN.RESET_EN (bit 0) on an indexed draw (a draw that is not indexed has no index to compare).
+/// Vulkan's restart applies to the strip and fan topologies, and to the list topologies with `primitiveTopologyListRestart`
+/// (VkPhysicalDevicePrimitiveTopologyListRestartFeaturesEXT: "list type primitives ... can use the primitive restart index value in index
+/// buffers"); a device without it refuses the draw by the name `primitive_restart_list_unoffered` (`State::validate`, where the device's
+/// capabilities are). The reset index is Vulkan's fixed all-ones value for every topology (`index_state_ok`). Cost: one bit test.
+pub fn restart(reset_en: u32, indexed: bool) -> bool {
+    reset_en & 1 != 0 && indexed
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -377,7 +378,57 @@ pub fn polygon_mode(mode: u32, rect: bool) -> Result<vk::PolygonMode, &'static s
 // Depth bias
 // ---------------------------------------------------------------------------------------------
 
-/// The depth bias state: (enabled, [constant factor, clamp, slope factor] as f32 bits, approximated).
+/// The depth attachment's number format as Vulkan's depth bias sees it (Vulkan, Formats: a fixed-point depth of n bits, or `D32_SFLOAT`'s
+/// 23-bit mantissa).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DepthUnit {
+    Unorm(u8),
+    Float,
+}
+
+pub fn depth_unit(format: vk::Format) -> Option<DepthUnit> {
+    match format {
+        vk::Format::D16_UNORM | vk::Format::D16_UNORM_S8_UINT => Some(DepthUnit::Unorm(16)),
+        vk::Format::X8_D24_UNORM_PACK32 | vk::Format::D24_UNORM_S8_UINT => Some(DepthUnit::Unorm(24)),
+        vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT => Some(DepthUnit::Float),
+        _ => None,
+    }
+}
+
+/// The unit of the depth bias the word PA_SU_POLY_OFFSET_DB_FMT_CNTL gives, against Vulkan's own for the attachment.
+///
+/// The word (register database gfx103: POLY_OFFSET_NEG_NUM_DB_BITS bits 0..7, a signed count, and POLY_OFFSET_DB_IS_FLOAT_FMT bit 8) is the unit r of
+/// the offset: for a fixed-point format (DB_IS_FLOAT_FMT 0) the constant r = 2^NEG_NUM_DB_BITS (NEG_NUM_DB_BITS is -n for an n-bit depth), for a float
+/// format r follows the exponent e of the primitive's depths, 2^(e + NEG_NUM_DB_BITS) (-23 for the 23-bit mantissa). RADV (`radv_emit_depth_bias_state`,
+/// r6c) writes (-16, 0) for D16, (-24, 0) for the unorm form of a D32 float (VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORCE_UNORM_EXT),
+/// (-23, 1) for D32 float, and 0 (r = 1) for VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT ("a factor of constant r equal to 1"): the same reading.
+/// * the word of Vulkan's own unit for the attachment (D16: -16 and unorm, D24: -24 and unorm, D32 float: -23 and float): `BiasUnit::Format`,
+///   the offset is the constant factor as it is (what the saves write);
+/// * any other unorm word: the constant r = 2^NEG_NUM_DB_BITS: `BiasUnit::Constant` (`State::validate` and the recorder make it exactly with the
+///   FLOAT representation, constant factor = offset * r, where the device offers VK_EXT_depth_bias_control; else rescale the factor by
+///   2^(NEG_NUM_DB_BITS + n) on an n-bit unorm attachment, whose Vulkan r is 2^-n; and refuse `depth_bias_unorm_word_on_float` on a float
+///   attachment, where Vulkan's r is not constant);
+/// * a float word on a float attachment: Vulkan's own rule, rescaled by 2^(NEG_NUM_DB_BITS + 23) when NEG_NUM_DB_BITS is not -23: `BiasUnit::Mantissa`;
+/// * a float word on a fixed-point attachment: `depth_bias_float_word_on_unorm` (a Vulkan gap);
+/// * bits above bit 8: `depth_bias_format_reserved_bits` (no field of the database).
+pub fn depth_bias_unit(fmt_cntl: u32, format: vk::Format) -> Result<BiasUnit, &'static str> {
+    if fmt_cntl >> 9 != 0 {
+        return Err(refusal::DEPTH_BIAS_FORMAT);
+    }
+    let neg = (fmt_cntl & 0xFF) as u8 as i8;
+    let float = (fmt_cntl >> 8) & 1 != 0;
+    let unit = depth_unit(format).ok_or(refusal::DEPTH_BIAS_ATTACHMENT)?;
+    match (float, unit) {
+        (false, DepthUnit::Unorm(n)) if i16::from(neg) == -i16::from(n) => Ok(BiasUnit::Format),
+        (false, DepthUnit::Unorm(n)) => Ok(BiasUnit::Constant { exp: neg, bits: n }),
+        (false, DepthUnit::Float) => Ok(BiasUnit::Constant { exp: neg, bits: 0 }),
+        (true, DepthUnit::Float) if neg == -23 => Ok(BiasUnit::Format),
+        (true, DepthUnit::Float) => Ok(BiasUnit::Mantissa { exp: neg }),
+        (true, DepthUnit::Unorm(_)) => Err(refusal::DEPTH_BIAS_FLOAT_ON_UNORM),
+    }
+}
+
+/// The depth bias state: (enabled, [constant factor, clamp, slope factor] as f32 bits, approximated, the unit of the constant factor).
 ///
 /// PA_SU_SC_MODE_CNTL POLY_OFFSET_FRONT_ENABLE (bit 11) and POLY_OFFSET_BACK_ENABLE (bit 12) are one Vulkan `depthBiasEnable`
 /// (RADV writes both from it, `radv_emit_raster_state`), and PA_SU_POLY_OFFSET_{FRONT,BACK}_SCALE and _OFFSET one slope and
@@ -394,17 +445,17 @@ pub fn polygon_mode(mode: u32, rect: bool) -> Result<vk::PolygonMode, &'static s
 /// depth format and -23 (float) for a D32 float one, which is Vulkan's least representable value (`radv_emit_depth_bias_state`);
 /// any other word for the bound format is a unit this state does not express and is refused. A draw with no depth
 /// attachment has nothing to bias.
-pub fn depth_bias(regs: &Regs, mode: u32, rect: bool, depth: Option<vk::Format>) -> Result<(bool, Option<[u32; 3]>, bool), &'static str> {
+pub fn depth_bias(regs: &Regs, mode: u32, rect: bool, depth: Option<vk::Format>) -> Result<(bool, Option<[u32; 3]>, bool, BiasUnit), &'static str> {
     // A draw with no depth attachment has nothing to bias (whatever the faces say).
     if depth.is_none() {
-        return Ok((false, None, false));
+        return Ok((false, None, false, BiasUnit::Format));
     }
     let (front, back) = visible_faces(mode, rect);
     let en = |bit: u32| mode & (1 << bit) != 0;
     let [clamp, front_scale, front_offset, back_scale, back_offset] = [0x28B7C, 0x28B80, 0x28B84, 0x28B88, 0x28B8C].map(|a| ctx(regs, a));
     // The face the state is taken from, and whether the other rasterized face has the same state.
     let (enabled, scale, offset, approx) = match (front, back) {
-        (false, false) => return Ok((false, None, false)),
+        (false, false) => return Ok((false, None, false, BiasUnit::Format)),
         (true, false) => (en(11), front_scale, front_offset, false),
         (false, true) => (en(12), back_scale, back_offset, false),
         (true, true) => {
@@ -413,20 +464,11 @@ pub fn depth_bias(regs: &Regs, mode: u32, rect: bool, depth: Option<vk::Format>)
         }
     };
     if !enabled {
-        return Ok((false, None, approx));
+        return Ok((false, None, approx, BiasUnit::Format));
     }
-    let Some(format) = depth else { return Ok((false, None, approx)) };
-    let fmt_cntl = ctx(regs, 0x28B78);
-    let (neg_bits, float) = ((fmt_cntl & 0xFF) as u8 as i8, (fmt_cntl >> 8) & 1 != 0);
-    let want = match format {
-        vk::Format::D16_UNORM | vk::Format::D16_UNORM_S8_UINT => (-16, false),
-        vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT => (-23, true),
-        _ => return Err(refusal::DEPTH_BIAS_FORMAT),
-    };
-    if (neg_bits, float) != want || fmt_cntl >> 9 != 0 {
-        return Err(refusal::DEPTH_BIAS_FORMAT);
-    }
-    Ok((true, Some([offset, clamp, (f32::from_bits(scale) / 16.0).to_bits()]), approx))
+    let Some(format) = depth else { return Ok((false, None, approx, BiasUnit::Format)) };
+    let unit = depth_bias_unit(ctx(regs, 0x28B78), format)?;
+    Ok((true, Some([offset, clamp, (f32::from_bits(scale) / 16.0).to_bits()]), approx, unit))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -846,25 +888,54 @@ pub fn provoking_last(mode: u32) -> bool {
     mode & (1 << 19) != 0
 }
 
-/// A point's size. Vulkan takes it from the vertex shader's PointSize output and uses 1.0 when no stage writes it (the Vulkan
-/// specification, Built-in Variables, PointSize: "If PointSize is not written, a default value of 1.0 is used"); the translated
-/// stages write none. The console's point is the vertex stage's size when PA_CL_VS_OUT_CNTL.USE_VTX_POINT_SIZE (bit 16) is set, and
-/// else PA_SU_POINT_SIZE (HEIGHT bits 0..15 and WIDTH bits 16..31, in 12.4 fixed point of the half size), in both cases clamped
-/// to PA_SU_POINT_MINMAX (MIN_SIZE bits 0..15, MAX_SIZE bits 16..31, the same unit). radeonsi writes a size of one pixel as 8 in
-/// both fields of the size register and in both limits (`si_state.c`, the point size words: `HEIGHT = WIDTH = size * 8`, the
-/// limits `si_pack_float_12p4(size / 2)` and, without a per-vertex size, the min and the max both that size). So a point list
-/// whose vertex stage does not write the size, with both fields 8 and 8 inside the limits, is a point of one pixel: Vulkan's
-/// default. Any other point size, and the point polygon mode (the hardware's size for it is not one cited source), is refused
-/// by name.
-pub fn points(topology: vk::PrimitiveTopology, polygon: vk::PolygonMode, vs_out: u32, size: u32, minmax: u32) -> Result<(), &'static str> {
-    if polygon == vk::PolygonMode::POINT {
+/// A point's size, in PA_SU_POINT_SIZE's unit (12.4 fixed point of the half size, so `size / 8` pixels; 8 is one pixel), for the draws that rasterize
+/// points: a point list, and the point polygon mode (Vulkan, VK_POLYGON_MODE_POINT: "polygon vertices are drawn as points"; the vertices are
+/// rasterized as points with the vertex stage's `PointSize`). Any other draw has the size of one pixel and reads no point register.
+///
+/// The size the console draws is PA_SU_POINT_SIZE (HEIGHT bits 0..15 and WIDTH bits 16..31, the half size) clamped to PA_SU_POINT_MINMAX (MIN_SIZE bits
+/// 0..15, MAX_SIZE bits 16..31, the same unit), or the vertex stage's size when PA_CL_VS_OUT_CNTL.USE_VTX_POINT_SIZE (bit 16) is set. radeonsi writes a
+/// size of one pixel as 8 in both fields of the size register and in both limits (`si_state.c`, the point size words: `HEIGHT = WIDTH = size * 8`, the
+/// limits `si_pack_float_12p4(size / 2)`), so the unit is that code's. The translated vertex stage writes `PointSize` from the draw's control dword
+/// (`rdna::translate::Spec::clip_planes`): Vulkan takes the size from the vertex stage's PointSize, clamps it to pointSizeRange, and supports a size other
+/// than 1.0 only with largePoints (`State::validate`: `point_size_unoffered`).
+/// Every value of the fields: HEIGHT and WIDTH apart (a rectangle: Vulkan's points are square) `point_size_not_square`; MIN_SIZE above MAX_SIZE
+/// `point_size_limits_inverted`; the clamped size zero `point_size_zero` (no source defines a point of no size; Vulkan would clamp it up); USE_VTX_POINT_SIZE
+/// `point_size_unwritten` (the size is the vertex stage's own export: the position export rule owns it). Cost: a dozen bit operations per draw that has
+/// points, none for any other.
+pub fn points(topology: vk::PrimitiveTopology, polygon: vk::PolygonMode, vs_out: u32, size: u32, minmax: u32) -> Result<u16, &'static str> {
+    use crate::gpu::native_pass::direct::part::POINT_SIZE_ONE;
+    if topology != vk::PrimitiveTopology::POINT_LIST && polygon != vk::PolygonMode::POINT {
+        return Ok(POINT_SIZE_ONE);
+    }
+    if vs_out & (1 << 16) != 0 {
         return Err(refusal::POINT_SIZE);
     }
-    if topology != vk::PrimitiveTopology::POINT_LIST {
-        return Ok(());
+    let (height, width) = (size & 0xFFFF, size >> 16);
+    if height != width {
+        return Err(refusal::POINT_SIZE_RECT);
     }
-    let one_pixel = vs_out & (1 << 16) == 0 && size & 0xFFFF == 8 && size >> 16 == 8 && (minmax & 0xFFFF) <= 8 && (minmax >> 16) >= 8;
-    if one_pixel { Ok(()) } else { Err(refusal::POINT_SIZE) }
+    let (min, max) = (minmax & 0xFFFF, minmax >> 16);
+    if min > max {
+        return Err(refusal::POINT_SIZE_LIMITS);
+    }
+    match width.clamp(min, max) {
+        0 => Err(refusal::POINT_SIZE_ZERO),
+        n => Ok(n as u16),
+    }
+}
+
+/// The registers Mesa's gfx10 database has and its gfx103 database does not (PA_SC_RIGHT_VERT_GRID 0x283A0, PA_SC_LEFT_VERT_GRID 0x283A4,
+/// PA_SC_HORIZ_GRID 0x283A8, and PA_CL_OBJPRIM_ID_CNTL 0x28834 bits 0..1; rows ctx-1072..1085): the first of them that holds a nonzero value, by its
+/// name, for a draw to count. They have no register on the console's GPU layout (gfx103), so no value of them is a state the draw needs: the value
+/// is counted (the draw's hole, `register_layout_gfx10_only:<register>`), never refused. Cost: four register loads and masks per draw.
+pub fn gfx10_only_register(regs: &Regs) -> Option<&'static str> {
+    const WORDS: [(u32, u32, &str); 4] = [
+        (0x283A0, !0, "register_layout_gfx10_only:PA_SC_RIGHT_VERT_GRID"),
+        (0x283A4, !0, "register_layout_gfx10_only:PA_SC_LEFT_VERT_GRID"),
+        (0x283A8, !0, "register_layout_gfx10_only:PA_SC_HORIZ_GRID"),
+        (0x28834, 3, "register_layout_gfx10_only:PA_CL_OBJPRIM_ID_CNTL"),
+    ];
+    WORDS.iter().find(|&&(addr, mask, _)| ctx(regs, addr) & mask != 0).map(|&(_, _, name)| name)
 }
 
 /// DB_SHADER_CONTROL bits the translated pixel stage does not honour: COVERAGE_TO_MASK_ENABLE (bit 7) and MASK_EXPORT_ENABLE
@@ -1289,28 +1360,28 @@ pub static FIELDS: &[Field] = &[
     f!(Kind::Free, Need::Always, "ctx-0991", "PA_SC_NGG_MODE_CNTL.MAX_DEALLOCS_IN_WAVE", 0x28C50, 1, 0x0, 0, 11),
     f!(Kind::Free, Need::Always, "ctx-0992", "PA_SC_NGG_MODE_CNTL.MAX_FPOVS_IN_WAVE", 0x28C50, 1, 0x0, 16, 8),
     // The registers Mesa's gfx10.json names and gfx103.json does not (rows ctx-1072..1085: names and bit positions from
-    // gfx10.json), each field zero only: PA_SC_RIGHT_VERT_GRID, PA_SC_LEFT_VERT_GRID, PA_SC_HORIZ_GRID (the quarter-pixel
-    // grid fields, every 8-bit value) and PA_CL_OBJPRIM_ID_CNTL. No source read here defines what a nonzero value does and the
-    // Vulkan specification has no state for any of them, so a nonzero value is refused by field name, never defaulted. Zero is
-    // the clear state of all four registers (the Agc default tables hold 0), so a game that never writes them is not refused.
+    // gfx10.json), none of them on the console's layout (gfx103):
+    // PA_SC_RIGHT_VERT_GRID, PA_SC_LEFT_VERT_GRID, PA_SC_HORIZ_GRID (the quarter-pixel grid fields, every 8-bit value) and
+    // PA_CL_OBJPRIM_ID_CNTL. A register that does not exist there decides nothing: every value is accepted and a nonzero one is counted
+    // by the draw (`gfx10_only_register`), never refused.
     // PA_SC_RIGHT_VERT_GRID
-    f!(Kind::Is(0), Need::Always, "ctx-1072", "PA_SC_RIGHT_VERT_GRID.LEFT_QTR", 0x283A0, 1, 0x0, 0, 8),
-    f!(Kind::Is(0), Need::Always, "ctx-1073", "PA_SC_RIGHT_VERT_GRID.LEFT_HALF", 0x283A0, 1, 0x0, 8, 8),
-    f!(Kind::Is(0), Need::Always, "ctx-1074", "PA_SC_RIGHT_VERT_GRID.RIGHT_HALF", 0x283A0, 1, 0x0, 16, 8),
-    f!(Kind::Is(0), Need::Always, "ctx-1075", "PA_SC_RIGHT_VERT_GRID.RIGHT_QTR", 0x283A0, 1, 0x0, 24, 8),
+    f!(Kind::Free, Need::Always, "ctx-1072", "PA_SC_RIGHT_VERT_GRID.LEFT_QTR", 0x283A0, 1, 0x0, 0, 8),
+    f!(Kind::Free, Need::Always, "ctx-1073", "PA_SC_RIGHT_VERT_GRID.LEFT_HALF", 0x283A0, 1, 0x0, 8, 8),
+    f!(Kind::Free, Need::Always, "ctx-1074", "PA_SC_RIGHT_VERT_GRID.RIGHT_HALF", 0x283A0, 1, 0x0, 16, 8),
+    f!(Kind::Free, Need::Always, "ctx-1075", "PA_SC_RIGHT_VERT_GRID.RIGHT_QTR", 0x283A0, 1, 0x0, 24, 8),
     // PA_SC_LEFT_VERT_GRID
-    f!(Kind::Is(0), Need::Always, "ctx-1076", "PA_SC_LEFT_VERT_GRID.LEFT_QTR", 0x283A4, 1, 0x0, 0, 8),
-    f!(Kind::Is(0), Need::Always, "ctx-1077", "PA_SC_LEFT_VERT_GRID.LEFT_HALF", 0x283A4, 1, 0x0, 8, 8),
-    f!(Kind::Is(0), Need::Always, "ctx-1078", "PA_SC_LEFT_VERT_GRID.RIGHT_HALF", 0x283A4, 1, 0x0, 16, 8),
-    f!(Kind::Is(0), Need::Always, "ctx-1079", "PA_SC_LEFT_VERT_GRID.RIGHT_QTR", 0x283A4, 1, 0x0, 24, 8),
+    f!(Kind::Free, Need::Always, "ctx-1076", "PA_SC_LEFT_VERT_GRID.LEFT_QTR", 0x283A4, 1, 0x0, 0, 8),
+    f!(Kind::Free, Need::Always, "ctx-1077", "PA_SC_LEFT_VERT_GRID.LEFT_HALF", 0x283A4, 1, 0x0, 8, 8),
+    f!(Kind::Free, Need::Always, "ctx-1078", "PA_SC_LEFT_VERT_GRID.RIGHT_HALF", 0x283A4, 1, 0x0, 16, 8),
+    f!(Kind::Free, Need::Always, "ctx-1079", "PA_SC_LEFT_VERT_GRID.RIGHT_QTR", 0x283A4, 1, 0x0, 24, 8),
     // PA_SC_HORIZ_GRID
-    f!(Kind::Is(0), Need::Always, "ctx-1080", "PA_SC_HORIZ_GRID.TOP_QTR", 0x283A8, 1, 0x0, 0, 8),
-    f!(Kind::Is(0), Need::Always, "ctx-1081", "PA_SC_HORIZ_GRID.TOP_HALF", 0x283A8, 1, 0x0, 8, 8),
-    f!(Kind::Is(0), Need::Always, "ctx-1082", "PA_SC_HORIZ_GRID.BOT_HALF", 0x283A8, 1, 0x0, 16, 8),
-    f!(Kind::Is(0), Need::Always, "ctx-1083", "PA_SC_HORIZ_GRID.BOT_QTR", 0x283A8, 1, 0x0, 24, 8),
+    f!(Kind::Free, Need::Always, "ctx-1080", "PA_SC_HORIZ_GRID.TOP_QTR", 0x283A8, 1, 0x0, 0, 8),
+    f!(Kind::Free, Need::Always, "ctx-1081", "PA_SC_HORIZ_GRID.TOP_HALF", 0x283A8, 1, 0x0, 8, 8),
+    f!(Kind::Free, Need::Always, "ctx-1082", "PA_SC_HORIZ_GRID.BOT_HALF", 0x283A8, 1, 0x0, 16, 8),
+    f!(Kind::Free, Need::Always, "ctx-1083", "PA_SC_HORIZ_GRID.BOT_QTR", 0x283A8, 1, 0x0, 24, 8),
     // PA_CL_OBJPRIM_ID_CNTL
-    f!(Kind::Is(0), Need::Always, "ctx-1084", "PA_CL_OBJPRIM_ID_CNTL.OBJ_ID_SEL", 0x28834, 1, 0x0, 0, 1),
-    f!(Kind::Is(0), Need::Always, "ctx-1085", "PA_CL_OBJPRIM_ID_CNTL.ADD_PIPED_PRIM_ID", 0x28834, 1, 0x0, 1, 1),
+    f!(Kind::Free, Need::Always, "ctx-1084", "PA_CL_OBJPRIM_ID_CNTL.OBJ_ID_SEL", 0x28834, 1, 0x0, 0, 1),
+    f!(Kind::Free, Need::Always, "ctx-1085", "PA_CL_OBJPRIM_ID_CNTL.ADD_PIPED_PRIM_ID", 0x28834, 1, 0x0, 1, 1),
 ];
 
 /// The Vulkan-expressible form of the registers the fields above stand for, per register: the bits that must hold `want`
@@ -1490,18 +1561,13 @@ mod tests {
     }
 
     #[test]
-    fn restart_is_vulkans_for_strips_and_fans_and_named_for_lists() {
-        use vk::PrimitiveTopology as P;
-        for t in [P::LINE_STRIP, P::TRIANGLE_STRIP, P::TRIANGLE_FAN] {
-            assert_eq!(restart(1, t, true), Ok(true));
-            assert_eq!(restart(0, t, true), Ok(false));
-            assert_eq!(restart(1, t, false), Ok(false));
-        }
-        for t in [P::POINT_LIST, P::LINE_LIST, P::TRIANGLE_LIST] {
-            assert_eq!(restart(1, t, true), Err(refusal::RESTART_LIST));
-            assert_eq!(restart(1, t, false), Ok(false));
-            assert_eq!(restart(0, t, true), Ok(false));
-        }
+    fn restart_is_the_reset_bit_of_an_indexed_draw() {
+        // The bit decides, not the topology (a list needs the device's feature, which `State::validate` checks: see `a_list_restart_is_the_devices`).
+        assert!(restart(1, true));
+        assert!(!restart(0, true));
+        assert!(!restart(1, false));
+        // Only bit 0 is RESET_EN.
+        assert!(!restart(0xFFFF_FFFE, true));
     }
 
     /// DB_STENCIL_CONTROL word with the same three operations on both faces.
@@ -1716,18 +1782,17 @@ mod tests {
         let on = 3 << 11;
         let r = bias_regs(f32_units);
         // Off: nothing.
-        assert_eq!(depth_bias(&r, 0, false, d32), Ok((false, None, false)));
-        // On for both faces with the same words, D32 float units: offset, clamp, slope = scale / 16.
-        assert_eq!(depth_bias(&r, on, false, d32), Ok((true, Some([3f32.to_bits(), 0, 2f32.to_bits()]), false)));
-        // D16 wants -16 and not float.
-        assert_eq!(depth_bias(&r, on, false, d16), Err(refusal::DEPTH_BIAS_FORMAT));
-        assert_eq!(depth_bias(&bias_regs(0xF0), on, false, d16).map(|b| b.0), Ok(true));
-        // Another unit word for D32 is refused, as is a word with bits outside the two fields.
-        assert_eq!(depth_bias(&bias_regs(0xE8 | (1 << 8)), on, false, d32), Err(refusal::DEPTH_BIAS_FORMAT));
-        assert_eq!(depth_bias(&bias_regs(0xE9), on, false, d32), Err(refusal::DEPTH_BIAS_FORMAT));
+        assert_eq!(depth_bias(&r, 0, false, d32), Ok((false, None, false, BiasUnit::Format)));
+        // On for both faces with the same words, D32 float units: offset, clamp, slope = scale / 16; Vulkan's own unit.
+        assert_eq!(depth_bias(&r, on, false, d32), Ok((true, Some([3f32.to_bits(), 0, 2f32.to_bits()]), false, BiasUnit::Format)));
+        // D16 with a float word: a Vulkan gap, named.
+        assert_eq!(depth_bias(&r, on, false, d16), Err(refusal::DEPTH_BIAS_FLOAT_ON_UNORM));
+        assert_eq!(depth_bias(&bias_regs(0xF0), on, false, d16).map(|b| (b.0, b.3)), Ok((true, BiasUnit::Format)));
+        // Bits outside the two fields: named.
         assert_eq!(depth_bias(&bias_regs(f32_units | (1 << 9)), on, false, d32), Err(refusal::DEPTH_BIAS_FORMAT));
+        assert_eq!(depth_bias(&bias_regs(0xF0 | (1 << 31)), on, false, d16), Err(refusal::DEPTH_BIAS_FORMAT));
         // No depth attachment: nothing to bias.
-        assert_eq!(depth_bias(&bias_regs(0), on, false, None), Ok((false, None, false)));
+        assert_eq!(depth_bias(&bias_regs(0), on, false, None), Ok((false, None, false, BiasUnit::Format)));
         // One face on, the other off: the front's state, approximate, unless the other face is culled.
         assert_eq!(depth_bias(&r, 1 << 11, false, d32).map(|b| (b.0, b.2)), Ok((true, true)));
         assert_eq!(depth_bias(&r, 1 << 12, false, d32).map(|b| (b.0, b.2)), Ok((false, true)));
@@ -1739,6 +1804,56 @@ mod tests {
         assert_eq!(depth_bias(&other, on, false, d32).map(|b| (b.1.map(|v| v[0]), b.2)), Ok((Some(3f32.to_bits()), true)));
         assert_eq!(depth_bias(&other, on | 2, false, d32).map(|b| (b.1.map(|v| v[0]), b.2)), Ok((Some(3f32.to_bits()), false)));
         assert_eq!(depth_bias(&other, on | 1, false, d32).map(|b| (b.1.map(|v| v[0]), b.2)), Ok((Some(4f32.to_bits()), false)));
+    }
+
+    /// Every value of the format word against every depth format (rows of PA_SU_POLY_OFFSET_DB_FMT_CNTL): the unit, or the named refusal.
+    #[test]
+    fn the_depth_bias_word_is_a_unit_for_every_value_and_depth_format() {
+        use BiasUnit as U;
+        let f = |neg: i8, float: bool| u32::from(neg as u8) | (u32::from(float) << 8);
+        // The words of Vulkan's own units are the format's: nothing changes for the words RADV writes (and the saves).
+        assert_eq!(depth_bias_unit(f(-16, false), vk::Format::D16_UNORM), Ok(U::Format));
+        assert_eq!(depth_bias_unit(f(-16, false), vk::Format::D16_UNORM_S8_UINT), Ok(U::Format));
+        assert_eq!(depth_bias_unit(f(-24, false), vk::Format::X8_D24_UNORM_PACK32), Ok(U::Format));
+        assert_eq!(depth_bias_unit(f(-24, false), vk::Format::D24_UNORM_S8_UINT), Ok(U::Format));
+        assert_eq!(depth_bias_unit(f(-23, true), vk::Format::D32_SFLOAT), Ok(U::Format));
+        assert_eq!(depth_bias_unit(f(-23, true), vk::Format::D32_SFLOAT_S8_UINT), Ok(U::Format));
+        // (-16, 0) on D32 float, (-24, 0) on D32 float: a constant r, which only the FLOAT representation makes exactly.
+        assert_eq!(depth_bias_unit(f(-24, false), vk::Format::D32_SFLOAT), Ok(U::Constant { exp: -24, bits: 0 }));
+        assert_eq!(depth_bias_unit(f(0, false), vk::Format::D32_SFLOAT), Ok(U::Constant { exp: 0, bits: 0 }), "r = 1");
+        // Another unorm word on a fixed-point attachment: the constant r with the attachment's bit count.
+        assert_eq!(depth_bias_unit(f(-24, false), vk::Format::D16_UNORM), Ok(U::Constant { exp: -24, bits: 16 }));
+        assert_eq!(depth_bias_unit(f(-16, false), vk::Format::D24_UNORM_S8_UINT), Ok(U::Constant { exp: -16, bits: 24 }));
+        // A float word on a float attachment: Vulkan's own rule, rescaled when the mantissa count is not 23.
+        assert_eq!(depth_bias_unit(f(-20, true), vk::Format::D32_SFLOAT), Ok(U::Mantissa { exp: -20 }));
+        // A float word on a fixed-point attachment: a Vulkan gap, named.
+        for fmt in [vk::Format::D16_UNORM, vk::Format::X8_D24_UNORM_PACK32, vk::Format::D24_UNORM_S8_UINT] {
+            assert_eq!(depth_bias_unit(f(-23, true), fmt), Err(refusal::DEPTH_BIAS_FLOAT_ON_UNORM), "{fmt:?}");
+        }
+        // A depth format the file does not know, and the bits above the fields.
+        assert_eq!(depth_bias_unit(f(-16, false), vk::Format::R8_UNORM), Err(refusal::DEPTH_BIAS_ATTACHMENT));
+        assert_eq!(depth_bias_unit(f(-16, false) | (1 << 9), vk::Format::D16_UNORM), Err(refusal::DEPTH_BIAS_FORMAT));
+        // Every NEG_NUM_DB_BITS value on each class: a unit or a named refusal, never a panic, and the format's own word is the only Format.
+        for neg in i8::MIN..=i8::MAX {
+            for float in [false, true] {
+                for (fmt, own) in [(vk::Format::D16_UNORM, (-16, false)), (vk::Format::D32_SFLOAT, (-23, true))] {
+                    let got = depth_bias_unit(f(neg, float), fmt);
+                    assert_eq!(got == Ok(U::Format), (neg, float) == own, "{neg} {float} {fmt:?}");
+                    if float && fmt == vk::Format::D16_UNORM {
+                        assert_eq!(got, Err(refusal::DEPTH_BIAS_FLOAT_ON_UNORM));
+                    } else {
+                        assert!(got.is_ok());
+                    }
+                }
+            }
+        }
+        // The unit rides the draw's bias: the unit of the draw, with the words as they are.
+        let on = 3 << 11;
+        let r = bias_regs(f(-24, false));
+        assert_eq!(
+            depth_bias(&r, on, false, Some(vk::Format::D32_SFLOAT)),
+            Ok((true, Some([3f32.to_bits(), 0, 2f32.to_bits()]), false, U::Constant { exp: -24, bits: 0 }))
+        );
     }
 
     fn console(xs: f32, ys: f32, zs: f32, zo: f32) -> [u32; 6] {
@@ -1891,15 +2006,16 @@ mod tests {
         assert_eq!(ok(0, 0, 0x1240000 & !(1 << 18), 0, 0xFFFF, false), Ok(()));
         let (p, l) = (vk::PrimitiveTopology::POINT_LIST, vk::PolygonMode::FILL);
         let unit = (8 | (8 << 16), 8 | (8 << 16));
-        assert_eq!(points(p, l, 0, 0, 0), Err(refusal::POINT_SIZE), "size 0");
-        assert_eq!(points(p, l, 0, unit.0, unit.1), Ok(()), "one pixel, limits 8..8: Vulkan's default size");
-        assert_eq!(points(p, l, 0, unit.0, 4 | (16 << 16)), Ok(()), "inside wider limits");
-        assert_eq!(points(p, l, 0, unit.0, 9 | (16 << 16)), Err(refusal::POINT_SIZE), "the limit raises it");
-        assert_eq!(points(p, l, 0, unit.0, 2 | (7 << 16)), Err(refusal::POINT_SIZE), "the limit lowers it");
-        assert_eq!(points(p, l, 0, 16 | (16 << 16), unit.1), Err(refusal::POINT_SIZE), "two pixels");
+        assert_eq!(points(p, l, 0, 0, 0), Err(refusal::POINT_SIZE_ZERO), "size 0");
+        assert_eq!(points(p, l, 0, unit.0, unit.1), Ok(8), "one pixel, limits 8..8: Vulkan's default size");
+        assert_eq!(points(p, l, 0, unit.0, 4 | (16 << 16)), Ok(8), "inside wider limits");
+        assert_eq!(points(p, l, 0, unit.0, 9 | (16 << 16)), Ok(9), "the limit raises it");
+        assert_eq!(points(p, l, 0, unit.0, 2 | (7 << 16)), Ok(7), "the limit lowers it");
+        assert_eq!(points(p, l, 0, 16 | (16 << 16), unit.1), Ok(8), "limits 8..8 bound two pixels to one");
+        assert_eq!(points(p, l, 0, 16 | (16 << 16), 0xFFFF_0000), Ok(16), "two pixels");
         assert_eq!(points(p, l, 1 << 16, unit.0, unit.1), Err(refusal::POINT_SIZE), "the vertex stage's size");
-        assert_eq!(points(vk::PrimitiveTopology::TRIANGLE_LIST, vk::PolygonMode::POINT, 0, 8 | (8 << 16), 8 | (8 << 16)), Err(refusal::POINT_SIZE));
-        assert_eq!(points(vk::PrimitiveTopology::TRIANGLE_LIST, vk::PolygonMode::LINE, 0, 0, 0), Ok(()));
+        assert_eq!(points(vk::PrimitiveTopology::TRIANGLE_LIST, vk::PolygonMode::POINT, 0, 8 | (8 << 16), 8 | (8 << 16)), Ok(8));
+        assert_eq!(points(vk::PrimitiveTopology::TRIANGLE_LIST, vk::PolygonMode::LINE, 0, 0, 0), Ok(8));
         assert_eq!(shader_control(0x1410), Ok(()));
         assert_eq!(shader_control(0x80), Err(refusal::PS_MASK_EXPORT));
         assert_eq!(shader_control(0x100), Err(refusal::PS_MASK_EXPORT));
@@ -1990,55 +2106,56 @@ mod tests {
         assert!(tried > 100);
     }
 
-    /// Rows ctx-1072..1085 (the gfx10-only grid and object id registers): every value of every field, zero accepted and any other value
-    /// refused by the field's name; the neighbouring registers and the other fields of the same word change nothing.
+    /// Rows ctx-1072..1085 (the gfx10-only grid and object id registers): every value of every field is accepted by the raster state (no register
+    /// of the console's layout: no state), and the draw counts a nonzero one by the register's name; the neighbouring registers and the other bits
+    /// of the same word change nothing.
     #[test]
-    fn the_gfx10_only_grid_and_object_id_fields_are_zero_only_by_name() {
+    fn the_gfx10_only_grid_and_object_id_fields_are_counted_not_refused() {
         let rows: [(&str, u32, u32, u32, &str); 14] = [
-            ("ctx-1072", 0x283A0, 0, 8, "raster_state:PA_SC_RIGHT_VERT_GRID.LEFT_QTR"),
-            ("ctx-1073", 0x283A0, 8, 8, "raster_state:PA_SC_RIGHT_VERT_GRID.LEFT_HALF"),
-            ("ctx-1074", 0x283A0, 16, 8, "raster_state:PA_SC_RIGHT_VERT_GRID.RIGHT_HALF"),
-            ("ctx-1075", 0x283A0, 24, 8, "raster_state:PA_SC_RIGHT_VERT_GRID.RIGHT_QTR"),
-            ("ctx-1076", 0x283A4, 0, 8, "raster_state:PA_SC_LEFT_VERT_GRID.LEFT_QTR"),
-            ("ctx-1077", 0x283A4, 8, 8, "raster_state:PA_SC_LEFT_VERT_GRID.LEFT_HALF"),
-            ("ctx-1078", 0x283A4, 16, 8, "raster_state:PA_SC_LEFT_VERT_GRID.RIGHT_HALF"),
-            ("ctx-1079", 0x283A4, 24, 8, "raster_state:PA_SC_LEFT_VERT_GRID.RIGHT_QTR"),
-            ("ctx-1080", 0x283A8, 0, 8, "raster_state:PA_SC_HORIZ_GRID.TOP_QTR"),
-            ("ctx-1081", 0x283A8, 8, 8, "raster_state:PA_SC_HORIZ_GRID.TOP_HALF"),
-            ("ctx-1082", 0x283A8, 16, 8, "raster_state:PA_SC_HORIZ_GRID.BOT_HALF"),
-            ("ctx-1083", 0x283A8, 24, 8, "raster_state:PA_SC_HORIZ_GRID.BOT_QTR"),
-            ("ctx-1084", 0x28834, 0, 1, "raster_state:PA_CL_OBJPRIM_ID_CNTL.OBJ_ID_SEL"),
-            ("ctx-1085", 0x28834, 1, 1, "raster_state:PA_CL_OBJPRIM_ID_CNTL.ADD_PIPED_PRIM_ID"),
+            ("ctx-1072", 0x283A0, 0, 8, "register_layout_gfx10_only:PA_SC_RIGHT_VERT_GRID"),
+            ("ctx-1073", 0x283A0, 8, 8, "register_layout_gfx10_only:PA_SC_RIGHT_VERT_GRID"),
+            ("ctx-1074", 0x283A0, 16, 8, "register_layout_gfx10_only:PA_SC_RIGHT_VERT_GRID"),
+            ("ctx-1075", 0x283A0, 24, 8, "register_layout_gfx10_only:PA_SC_RIGHT_VERT_GRID"),
+            ("ctx-1076", 0x283A4, 0, 8, "register_layout_gfx10_only:PA_SC_LEFT_VERT_GRID"),
+            ("ctx-1077", 0x283A4, 8, 8, "register_layout_gfx10_only:PA_SC_LEFT_VERT_GRID"),
+            ("ctx-1078", 0x283A4, 16, 8, "register_layout_gfx10_only:PA_SC_LEFT_VERT_GRID"),
+            ("ctx-1079", 0x283A4, 24, 8, "register_layout_gfx10_only:PA_SC_LEFT_VERT_GRID"),
+            ("ctx-1080", 0x283A8, 0, 8, "register_layout_gfx10_only:PA_SC_HORIZ_GRID"),
+            ("ctx-1081", 0x283A8, 8, 8, "register_layout_gfx10_only:PA_SC_HORIZ_GRID"),
+            ("ctx-1082", 0x283A8, 16, 8, "register_layout_gfx10_only:PA_SC_HORIZ_GRID"),
+            ("ctx-1083", 0x283A8, 24, 8, "register_layout_gfx10_only:PA_SC_HORIZ_GRID"),
+            ("ctx-1084", 0x28834, 0, 1, "register_layout_gfx10_only:PA_CL_OBJPRIM_ID_CNTL"),
+            ("ctx-1085", 0x28834, 1, 1, "register_layout_gfx10_only:PA_CL_OBJPRIM_ID_CNTL"),
         ];
+        // The clear state counts nothing.
+        assert_eq!(gfx10_only_register(&raster_baseline()), None);
         for (row, addr, lo, bits, name) in rows {
             let f = FIELDS.iter().find(|f| f.row == row).unwrap_or_else(|| panic!("{row} is in the table"));
-            assert_eq!((f.addr, f.lo, f.bits, f.refusal), (addr, lo, bits, name), "{row}");
-            assert!(matches!(f.kind, Kind::Is(0)) && f.when == Need::Always, "{row}");
+            assert_eq!((f.addr, f.lo, f.bits), (addr, lo, bits), "{row}");
+            assert!(matches!(f.kind, Kind::Free) && f.when == Need::Always, "{row}");
             for v in 0..1u32 << bits {
                 let mut r = raster_baseline();
                 put(&mut r, f, 0, v);
-                let got = raster_registers(&r, false, false);
-                if v == 0 {
-                    assert_eq!(got, Ok(()), "{row} = 0");
-                } else {
-                    assert_eq!(got, Err(name), "{row} = {v:#x}");
-                }
+                assert_eq!(raster_registers(&r, true, true), Ok(()), "{row} = {v:#x}");
+                assert_eq!(gfx10_only_register(&r), if v == 0 { None } else { Some(name) }, "{row} = {v:#x}");
             }
         }
-        // Must change nothing: the neighbouring registers (0x2839C, 0x283AC, 0x283B0) and the other bits of
-        // PA_CL_OBJPRIM_ID_CNTL hold any value without a refusal from these rows.
+        // Must change nothing: the neighbouring registers (0x2839C, 0x283AC, 0x283B0) and the other bits of PA_CL_OBJPRIM_ID_CNTL are not counted.
         for a in [0x2839C, 0x283AC, 0x283B0] {
             let mut r = raster_baseline();
             set(&mut r, a, 0xFFFF_FFFF);
             assert_eq!(raster_registers(&r, false, false), Ok(()), "{a:#x}");
+            assert_eq!(gfx10_only_register(&r), None, "{a:#x}");
         }
         let mut r = raster_baseline();
         set(&mut r, 0x28834, 0xFFFF_FFFC);
         assert_eq!(raster_registers(&r, false, false), Ok(()));
-        // The first refused field of a word that holds two nonzero fields is the lowest.
+        assert_eq!(gfx10_only_register(&r), None);
+        // A word that holds two nonzero registers counts the first by address.
         let mut r = raster_baseline();
+        set(&mut r, 0x283A8, 1);
         set(&mut r, 0x283A0, 0x0100_0100);
-        assert_eq!(raster_registers(&r, false, false), Err("raster_state:PA_SC_RIGHT_VERT_GRID.LEFT_HALF"));
+        assert_eq!(gfx10_only_register(&r), Some("register_layout_gfx10_only:PA_SC_RIGHT_VERT_GRID"));
     }
 
     #[test]
@@ -2279,7 +2396,7 @@ mod tests {
         let p = vk::PrimitiveTopology::POINT_LIST;
         let unit = (8 | (8 << 16), 8 | (8 << 16));
         assert_eq!(points(p, vk::PolygonMode::FILL, 1 << 16, unit.0, unit.1), Err(refusal::POINT_SIZE));
-        assert_eq!(points(vk::PrimitiveTopology::TRIANGLE_LIST, vk::PolygonMode::FILL, 1 << 16, unit.0, unit.1), Ok(()));
+        assert_eq!(points(vk::PrimitiveTopology::TRIANGLE_LIST, vk::PolygonMode::FILL, 1 << 16, unit.0, unit.1), Ok(8));
         // The edge flag and the geometry cut flag outputs are the table's; the misc, clip distance slot and side bus enables and
         // the shading rate combiner bypasses are carried by the outputs above and read by nothing alone.
         for bit in [17, 25] {
@@ -2296,19 +2413,37 @@ mod tests {
     }
 
     #[test]
-    fn each_point_size_field_is_one_pixel_or_refused() {
+    fn each_point_size_field_is_a_size_a_clamp_or_a_named_refusal() {
         let p = vk::PrimitiveTopology::POINT_LIST;
         let fill = vk::PolygonMode::FILL;
-        let one = (8 | (8 << 16), 8 | (8 << 16));
+        let wide = 0xFFFF_0000u32; // the register's default limits: 0..65535
+        // WIDTH and HEIGHT each value, together: the half size in 12.4 fixed point (size / 8 pixels); apart: a rectangle, named.
         for v in 0..64u32 {
-            let ok = v == 8;
-            assert_eq!(points(p, fill, 0, v | (8 << 16), one.1).is_ok(), ok, "HEIGHT {v}");
-            assert_eq!(points(p, fill, 0, 8 | (v << 16), one.1).is_ok(), ok, "WIDTH {v}");
-            assert_eq!(points(p, fill, 0, one.0, v | (8 << 16)).is_ok(), v <= 8, "MIN_SIZE {v}");
-            assert_eq!(points(p, fill, 0, one.0, 8 | (v << 16)).is_ok(), v >= 8, "MAX_SIZE {v}");
+            let both = v | (v << 16);
+            assert_eq!(points(p, fill, 0, both, wide), if v == 0 { Err(refusal::POINT_SIZE_ZERO) } else { Ok(v as u16) }, "size {v}");
+            if v != 8 {
+                assert_eq!(points(p, fill, 0, v | (8 << 16), wide), Err(refusal::POINT_SIZE_RECT), "HEIGHT {v}");
+                assert_eq!(points(p, fill, 0, 8 | (v << 16), wide), Err(refusal::POINT_SIZE_RECT), "WIDTH {v}");
+            }
         }
-        // Any other topology does not read the point registers.
-        assert_eq!(points(vk::PrimitiveTopology::LINE_LIST, fill, 0, 0, 0), Ok(()));
+        // The largest value of the fields.
+        assert_eq!(points(p, fill, 0, 0xFFFF | (0xFFFF << 16), wide), Ok(0xFFFF));
+        // MIN_SIZE and MAX_SIZE against a size of 8 (one pixel): the limits clamp it; a minimum above the maximum is named.
+        let one = 8 | (8 << 16);
+        for v in 0..64u32 {
+            assert_eq!(points(p, fill, 0, one, v | (16 << 16)), if v > 16 { Err(refusal::POINT_SIZE_LIMITS) } else { Ok(v.max(8) as u16) }, "MIN_SIZE {v}");
+            assert_eq!(points(p, fill, 0, one, (v << 16) | 4), if v >= 4 { Ok(v.min(8).max(4) as u16) } else { Err(refusal::POINT_SIZE_LIMITS) }, "MAX_SIZE {v}");
+        }
+        // A limit that makes the size zero: named.
+        assert_eq!(points(p, fill, 0, one, 0), Err(refusal::POINT_SIZE_ZERO));
+        // The vertex stage's size (USE_VTX_POINT_SIZE): the position export's, named here.
+        assert_eq!(points(p, fill, 1 << 16, one, wide), Err(refusal::POINT_SIZE));
+        // The point polygon mode takes the same size, with any topology; a draw of neither reads no point register.
+        assert_eq!(points(vk::PrimitiveTopology::TRIANGLE_LIST, vk::PolygonMode::POINT, 0, 16 | (16 << 16), wide), Ok(16));
+        assert_eq!(points(vk::PrimitiveTopology::LINE_STRIP, vk::PolygonMode::POINT, 0, 0, 0), Err(refusal::POINT_SIZE_ZERO));
+        for t in [vk::PrimitiveTopology::LINE_LIST, vk::PrimitiveTopology::TRIANGLE_LIST, vk::PrimitiveTopology::TRIANGLE_STRIP] {
+            assert_eq!(points(t, fill, 1 << 16, 3, 0x0001_0002), Ok(8), "{t:?} reads none");
+        }
         // The point clip radius words are the table's: read by a point draw only.
         for a in [0x287D4, 0x287D8, 0x287DC, 0x287E0] {
             let mut r = raster_baseline();

@@ -524,3 +524,61 @@ fn r_probe() {
     std::fs::write(out.join("vgpr-extent-summary.txt"), &md).unwrap();
     println!("{md}");
 }
+
+/// `Allocation::of_field`, every VGPRS value, both wave sizes: the encoded count is `(VGPRS + 1)` encoding granules (4 and 8: LLVM
+/// `getVGPREncodingGranule`) and the allocation is that rounded up to the gfx10.3 allocation granule (8 and 16: LLVM `getVGPRAllocGranule`).
+#[test]
+fn the_allocation_is_the_encoded_count_rounded_up_to_the_allocation_granule() {
+    for wave64 in [true, false] {
+        let (enc, alloc) = if wave64 { (4, 8) } else { (8, 16) };
+        for field in 0..64u32 {
+            let a = Allocation::of_field(field, wave64);
+            let encoded = (field + 1) * enc;
+            // The formula written another way: the next multiple of the allocation granule at or above the encoded count.
+            let allocated = (encoded + alloc - 1) / alloc * alloc;
+            assert_eq!((a.encoded, a.allocated), (encoded, allocated), "wave64 {wave64} field {field}");
+            // An even number of encoding granules is already a whole allocation granule; an odd one gains one.
+            assert_eq!(a.allocated - a.encoded, if (field + 1) % 2 == 0 { 0 } else { enc }, "wave64 {wave64} field {field}");
+            assert_eq!(a.range(), allocated.min(FILE));
+            assert_eq!(a.has_gap(), a.range() > encoded.min(FILE), "wave64 {wave64} field {field}");
+            // Only the field's six bits count: bits above (float mode and the rest of RSRC1) change nothing.
+            assert_eq!(Allocation::of_field(field | 0x4000_0040, wave64), a);
+        }
+    }
+    // Spot values: VGPRS 0 allocates 8 in wave64 (4 encoded) and 16 in wave32 (8 encoded); VGPRS 1 is already whole.
+    assert_eq!(Allocation::of_field(0, true), Allocation { encoded: 4, allocated: 8 });
+    assert_eq!(Allocation::of_field(0, false), Allocation { encoded: 8, allocated: 16 });
+    assert_eq!(Allocation::of_field(1, true), Allocation { encoded: 8, allocated: 8 });
+    assert_eq!(Allocation::of_field(1, false), Allocation { encoded: 16, allocated: 16 });
+    // The file caps the range: wave32 VGPRS 63 encodes and allocates 512, the range is 256 and there is no gap inside the file.
+    assert_eq!(Allocation::of_field(63, false), Allocation { encoded: 512, allocated: 512 });
+    assert_eq!(Allocation::of_field(63, false).range(), FILE);
+    assert!(!Allocation::of_field(63, false).has_gap());
+    assert!(!Allocation::of_field(63, true).has_gap());
+    // VGPRS 62 in wave64 encodes 252 and allocates 256 (a gap inside the file); in wave32 both are past the file.
+    assert!(Allocation::of_field(62, true).has_gap());
+    assert!(!Allocation::of_field(62, false).has_gap());
+    assert!(Allocation::of_field(2, true).has_gap());
+}
+
+/// The census row `vgpr_gap_access`: a program counts when it has an M0-relative VGPR access and its allocation has a gap; a program with
+/// no relative access never does (the must-change-nothing case), and neither does a relative one whose allocation has no gap.
+#[test]
+fn a_program_counts_for_gap_access_only_with_a_relative_access_and_a_gap() {
+    let decode = |words: &[u32]| {
+        let mut w = words.to_vec();
+        w.push(END);
+        decode_program(&w).unwrap()
+    };
+    let relative = decode(&vop1("v_movrels_b32", 3, v(5)));
+    let plain = decode(&vop1("v_mov_b32", 3, v(5)));
+    let swap = decode(&vop1("v_swaprel_b32", 3, v(5)));
+    for wave64 in [true, false] {
+        for field in 0..64u32 {
+            let a = Allocation::of_field(field, wave64);
+            assert_eq!(gap_access(&relative, a), a.has_gap(), "wave64 {wave64} field {field}");
+            assert_eq!(gap_access(&swap, a), a.has_gap(), "wave64 {wave64} field {field}");
+            assert!(!gap_access(&plain, a), "wave64 {wave64} field {field}");
+        }
+    }
+}

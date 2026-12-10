@@ -444,7 +444,9 @@ fn a_pointer_with_bits_63_to_48_set_is_no_address() {
     // A V# in the pair: base 0x14_f0a0_5390 and stride 4 in bits 61:48 reads as 0x4_0014_f0a0_5390.
     let why = pointer_address(0x4_0014_f0a0_5390).err().expect("refused");
     assert_eq!((why.verdict, why.addr), ("pointer_bits_63_48_undefined", Some(0x4_0014_f0a0_5390)));
-    assert!(pointer_address(1 << 48).is_err() && pointer_address(u64::MAX).is_err());
+    assert!(pointer_address(1 << 48).is_err() && pointer_address(0xFFFF_0000_0000_0000).is_err());
+    // The canonical form (bits 63:48 all set with bit 47 set) is the address in bits 47:0.
+    assert_eq!(pointer_address(0xFFFF_8000_0000_1000).ok(), Some(0x8000_0000_1000));
 }
 
 
@@ -661,7 +663,7 @@ mod cover_ledger {
     }
 }
 
-/// An arena with non-resident spans: `OneRun` plus the frame's PRT holes, read as the real arena reads them (zero under a span).
+/// An arena with non-resident spans: `OneRun` plus the frame's PRT holes, read as the real arena reads them (the engine's zero bytes under a span).
 struct NonRes {
     run: crate::gpu::native_frame::issue::seam::fakes::OneRun,
     nonres: Vec<(u64, u64)>,
@@ -692,6 +694,70 @@ impl Arena for NonRes {
     }
 }
 
+/// `Arena::non_resident_spans` (piece prtb0skel): the default (found from `non_resident` alone) is the exact byte spans behind it, so it agrees with
+/// `non_resident` on every range of one byte or more, and with the table cut (`non_resident_spans_of`) a saved arena answers by; over every
+/// range of a small address space, for none, one, two touching, and several spans. Zero-length ranges hold no byte, so they have no span.
+#[test]
+fn non_resident_spans_default_agrees_with_non_resident_on_the_nonres_arena() {
+    use crate::gpu::native_frame::issue::arena::{non_resident_of, non_resident_spans_by, non_resident_spans_of};
+    use crate::gpu::native_frame::issue::seam::fakes::OneRun;
+    let sets: [&[(u64, u64)]; 5] = [&[], &[(10, 20)], &[(10, 20), (20, 30)], &[(3, 4), (9, 17), (40, 41), (62, 64)], &[(0, 64)]];
+    for set in sets {
+        let arena = NonRes { run: OneRun { base: 0, bytes: vec![0; 64], save_holes: Vec::new() }, nonres: set.to_vec() };
+        for base in 0..70u64 {
+            for len in 0..=70u64 {
+                let r = GuestRange { base, len };
+                let got = Arena::non_resident_spans(&arena, r);
+                assert_eq!(got, non_resident_spans_by(r, &|x| Arena::non_resident(&arena, x)), "default {set:?} {base}+{len}");
+                assert_eq!(got.is_empty(), len == 0 || !Arena::non_resident(&arena, r), "agrees with non_resident {set:?} {base}+{len}");
+                // The table cut answers the same as the halving, merged where the table's spans touch.
+                let mut cut = non_resident_spans_of(set, r);
+                cut.dedup_by(|b, a| if a.1 == b.0 { a.1 = b.1; true } else { false });
+                assert_eq!(got, cut, "table cut {set:?} {base}+{len}");
+                if len > 0 {
+                    assert_eq!(!cut.is_empty(), non_resident_of(set, r), "table cut vs non_resident_of {set:?} {base}+{len}");
+                }
+                assert!(got.iter().all(|s| s.0 >= base && s.1 <= base + len && s.0 < s.1) && got.windows(2).all(|w| w[0].1 < w[1].0), "inside the range, sorted, disjoint");
+            }
+        }
+    }
+    // Whole-address-space ranges do not overflow.
+    let arena = NonRes { run: OneRun { base: 0, bytes: vec![0; 64], save_holes: Vec::new() }, nonres: vec![(10, 20)] };
+    assert_eq!(Arena::non_resident_spans(&arena, GuestRange { base: 0, len: u64::MAX }), vec![(10, 20)]);
+    assert_eq!(Arena::non_resident_spans(&arena, GuestRange { base: u64::MAX - 8, len: u64::MAX }), Vec::<(u64, u64)>::new());
+}
+
+/// Must change nothing: an arena with no non-resident span answers no spans, and the default `Arena::non_resident_spans` of the test fakes is empty.
+#[test]
+fn an_arena_with_no_non_resident_span_has_no_spans() {
+    use crate::gpu::native_frame::issue::seam::fakes::OneRun;
+    let arena = NonRes { run: OneRun { base: 0, bytes: vec![0; 64], save_holes: Vec::new() }, nonres: Vec::new() };
+    let plain = OneRun { base: 0, bytes: vec![0; 64], save_holes: Vec::new() };
+    for (a, len) in [(0u64, 1u64), (0, 64), (5, 0), (63, 1), (u64::MAX - 8, 100)] {
+        let r = GuestRange { base: a, len };
+        assert!(Arena::non_resident_spans(&arena, r).is_empty() && Arena::non_resident_spans(&plain, r).is_empty());
+    }
+}
+
+/// The ledger cell `Layer::DeviceValue` (a non-resident layer of a sparse image): `classify_layer` never makes it (nothing produces it in this piece), and
+/// `first_touch` replaces a surface that has one, as it does for `Other`: no behaviour change.
+#[test]
+fn a_device_value_layer_is_never_classified_and_is_replaced_at_first_touch() {
+    for k in [None, Some("gpu_image_contents"), Some("cpu_write_during_frame")] {
+        for held in [true, false] {
+            assert_ne!(classify_layer(k, held), Layer::DeviceValue);
+        }
+    }
+    for native_made in [false, true] {
+        for saved_gpu in [false, true] {
+            let f = TouchFacts { native_made, saved_gpu, ..facts(&[Layer::DeviceValue]) };
+            assert_eq!(first_touch(&f), Touch::Replace);
+            let g = TouchFacts { native_made, saved_gpu, ..facts(&[Layer::Proven, Layer::DeviceValue]) };
+            assert_eq!(first_touch(&g), Touch::Replace);
+        }
+    }
+    assert_eq!(first_touch(&facts(&[Layer::Proven])), Touch::Keep, "the cases without it are as before");
+}
 
 #[test]
 fn a_texture_with_no_non_resident_span_is_the_same_whatever_the_proof() {

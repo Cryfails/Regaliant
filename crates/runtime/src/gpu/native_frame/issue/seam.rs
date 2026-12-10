@@ -262,7 +262,7 @@ pub trait Arena {
     /// Not what shaders wrote (that is [`Recorder::read_back`]). For descriptors, program words and detile input.
     fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str>;
     /// [`Arena::read`] for the bytes of a texture: the parts of `r` the save names non-resident (memory not mapped inside a
-    /// partially-resident-texture aperture, `nonres.<i>.<k>`: a GPU read of it returns zero) read as zero. The default is
+    /// partially-resident-texture aperture, `nonres.<i>.<k>`; the value a GPU read of it returns is not defined by the sources) are filled with the engine's zero bytes. The default is
     /// `read` (an arena that has none).
     fn read_texture(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
         self.read(r, out)
@@ -378,6 +378,13 @@ pub trait Arena {
     /// a texture through [`Arena::read_texture`] gives zero there, the device's copy holds other bytes. The default says no.
     fn non_resident(&self, _r: GuestRange) -> bool {
         false
+    }
+    /// The parts of `r` the save names non-resident (each cut to `r`, sorted, disjoint): the byte spans behind [`Arena::non_resident`], which
+    /// the sparse residency of a PRT texture (`images/sparse`) turns into units. The default finds them from `non_resident` alone by halving
+    /// (`arena::non_resident_spans_by`), so it agrees with it for every range of one byte or more; an arena that holds the spans answers directly
+    /// (`arena::non_resident_spans_of`).
+    fn non_resident_spans(&self, r: GuestRange) -> Vec<(u64, u64)> {
+        super::arena::non_resident_spans_by(r, &|x| self.non_resident(x))
     }
     /// The parts of `r` recorded device work wrote (each cut to `r`): what a read back of `r` into the CPU view replaces.
     /// `--run-all` names the draws that read them. Empty by default.
@@ -1628,6 +1635,12 @@ pub trait ImageStore {
     /// census tool asked.
     fn note_float_module(&mut self, handle: u64) {
         let _ = handle;
+    }
+    /// A draw or dispatch bound `n` buffers by the arena run behind their base (a V# that checks no offset, `Vsharp::unchecked`, RDNA2 ISA
+    /// Table 35 OOB_SELECT 1 and 2, or a pointer whose extent no proof gives): the stage's refusal ring names every lane that leaves the run. The
+    /// census tool counts them (`buffer_unbounded_arena_run`). Nothing by default and unless the census tool asked.
+    fn note_arena_runs(&mut self, n: u32) {
+        let _ = n;
     }
     /// A draw that would have written the surface at `base` was refused or skipped: nothing of it was recorded, so
     /// a later read of the surface is of contents the frame's writer did not produce (named `read_before_write`).

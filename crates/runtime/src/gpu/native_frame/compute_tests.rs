@@ -338,7 +338,7 @@ fn program(bindings: Vec<CsBinding>) -> CsProgram {
         bindings,
         rsrc2: RSRC2,
         rsrc1: RSRC1_BASELINE,
-        // The program names v0 to v3: the allocation of VGPRS 0 (4 dwords in wave64, the smaller granule) is just enough.
+        // The program names v0 to v3: the allocation of VGPRS 0 (4 dwords encoded in wave64, 8 allocated) is enough.
         vgprs: Ok(rdna::vgprs::Extent { fixed: 4, relative: false }),
         denorm32_left: false,
     }
@@ -664,11 +664,12 @@ fn cs_every_compute_register_field_follows_its_rule() {
                 }
             }
             FieldRule::VgprAlloc => {
-                // Row sh 229: the program fits the allocation (VGPRS + 1) * 4 (wave64) or * 8 (wave32) exactly at its extent and not one below.
+                // Row sh 229: the program fits the allocation, (VGPRS + 1) encoding granules (4 wave64, 8 wave32) rounded up to the
+                // allocation granule (8, 16): exactly at its extent and not one past it.
                 for wave64 in [true, false] {
-                    let granule = if wave64 { 4 } else { 8 };
                     for field in 0..=top {
-                        for need in [0, 1, (field + 1) * granule - 1, (field + 1) * granule, (field + 1) * granule + 1, 256] {
+                        let allocated = rdna::vgprs::Allocation::of_field(field, wave64).allocated;
+                        for need in [0, 1, allocated - 1, allocated, allocated + 1, 256] {
                             let (mut c, r) = with_field(f, field);
                             let mut p = program(vec![]);
                             p.rsrc1 = r.get(Space::Sh, REG_RSRC1);
@@ -676,7 +677,7 @@ fn cs_every_compute_register_field_follows_its_rule() {
                             c.consumer.store = Arc::new(OneStore(Some(p)));
                             let d = direct_packet([1, 1, 1], if wave64 { 0 } else { INITIATOR_W32 });
                             let got = c.consumer.dispatch(&at(), &d, PROG, &r);
-                            if need <= (field + 1) * granule {
+                            if need <= allocated {
                                 assert_eq!(got, Verdict::Done, "VGPRS {field} wave64={wave64} extent {need}");
                             } else {
                                 assert_eq!(got, Verdict::SkipDetail(refusal::VGPR_BEYOND_ALLOCATION, address), "VGPRS {field} wave64={wave64} extent {need}");
@@ -730,6 +731,9 @@ fn cs_a_program_the_vgpr_pass_could_not_size_is_refused_by_the_passs_name_and_a_
     let relative = |fixed| Ok(rdna::vgprs::Extent { fixed, relative: true });
     assert_eq!(run(relative(8), 1), Verdict::Done, "bases v0..v7 inside (1 + 1) * 4 = 8");
     assert_eq!(run(relative(9), 1), Verdict::SkipDetail(refusal::VGPR_BEYOND_ALLOCATION, 0xB848), "a base v8 is outside 8");
+    // VGPRS 0 encodes 4 and allocates 8 (wave64): bases up to v7 are inside the allocation, v8 is outside.
+    assert_eq!(run(relative(8), 0), Verdict::Done, "VGPRS 0 allocates 8: bases v0..v7 inside");
+    assert_eq!(run(relative(9), 0), Verdict::SkipDetail(refusal::VGPR_BEYOND_ALLOCATION, 0xB848), "a base v8 is outside 8");
     for name in ["vgpr_unknown_opcode", "vgpr_decode_failed", "vgpr_operand_past_v255", "vgpr_width_unlisted"] {
         assert_eq!(run(Err(name), 63), Verdict::SkipDetail(name, 0xB848), "{name}");
     }
@@ -855,10 +859,13 @@ fn cs_a_pointer_with_bits_63_to_48_set_is_refused_and_one_below_them_is_taken_as
     use super::guest::pointer_address;
     assert_eq!(pointer_address(0x0000_FFFF_FFFF_FFFF).map_err(|w| w.verdict), Ok(0x0000_FFFF_FFFF_FFFF));
     assert_eq!(pointer_address(0).map_err(|w| w.verdict), Ok(0));
-    for v in [1u64 << 48, 0x8000_0000_0000_0000, u64::MAX] {
+    for v in [1u64 << 48, 0x8000_0000_0000_0000, 0x0010_0000_0000_1000, 0xFFFF_0000_0000_1000, 0xFFFE_8000_0000_1000] {
         let e = pointer_address(v).unwrap_err();
         assert_eq!((e.verdict, e.addr), (refusal::POINTER_HIGH_BITS, Some(v)));
     }
+    // The canonical form (bits 63:48 all set, bit 47 set: amdgpu's sign-extended 48-bit GPU VA) is the address in bits 47:0.
+    assert_eq!(pointer_address(0xFFFF_8000_0000_1000).map_err(|w| w.verdict), Ok(0x8000_0000_1000));
+    assert_eq!(pointer_address(u64::MAX).map_err(|w| w.verdict), Ok(0xFFFF_FFFF_FFFF));
 }
 
 #[test]
@@ -1142,9 +1149,14 @@ mod seam_consumer {
         samplers: Vec<[u32; 4]>,
         /// The T#s a command that was not recorded would have stored through.
         unrun_stores: Vec<[u32; 8]>,
+        /// The buffers the dispatch told the store it bound by an arena run (`ImageStore::note_arena_runs`).
+        arena_runs: u32,
     }
 
     impl ImageStore for Imgs {
+        fn note_arena_runs(&mut self, n: u32) {
+            self.arena_runs += n;
+        }
         fn texture(&mut self, _io: &mut Io<'_>, t: &[u32; 8], write: bool) -> Result<Surface, &'static str> {
             self.textures.push((*t, write));
             Ok(Surface {
@@ -2136,38 +2148,38 @@ mod seam_consumer {
     }
 
     /// A plain image takes the T# its stored spec takes by the rule of a table's entries, and a 2D T# on a stored 2D-array form is the
-    /// one-layer array view only where every slice is proven 0 or checked; everything else is a different spec.
+    /// one-layer array view whatever its slices (each one the code does not prove is 0 takes Vulkan's layer clamp); everything else is a
+    /// different spec.
     #[test]
-    fn a_plain_image_fits_by_the_tables_rule_and_a_2d_t_number_on_a_2d_array_form_only_where_its_slices_are_checked() {
+    fn a_plain_image_fits_by_the_tables_rule_and_a_2d_t_number_on_a_2d_array_form_whatever_its_slices() {
         let img = |dim, class| ResSpec::Image { dim, class, depth: false };
-        let facts = |dims: &[u8], unproven: bool, unguarded: bool| rdna::translate::MimgFacts { dims: dims.iter().copied().collect(), slice_unproven: unproven, slice_unguarded: unguarded, ..Default::default() };
-        let fit = |slot, have, f: Option<&rdna::translate::MimgFacts>, ring| plain_image_fit(slot, have, f, ring);
+        let facts = |dims: &[u8], clamped: u32| rdna::translate::MimgFacts { dims: dims.iter().copied().collect(), slice_clamped: clamped, ..Default::default() };
+        let fit = |slot, have, f: Option<&rdna::translate::MimgFacts>| plain_image_fit(slot, have, f);
         // The same spec, a spec of no one class, a cube on the cube array form.
-        assert_eq!(fit(img(ImageDim::D2, NumClass::Float), img(ImageDim::D2, NumClass::Float), None, true), PlainFit::Fits);
-        assert_eq!(fit(img(ImageDim::D2, NumClass::Any), img(ImageDim::D2, NumClass::Uint), None, true), PlainFit::Fits);
-        assert_eq!(fit(img(ImageDim::CubeArray, NumClass::Any), img(ImageDim::Cube, NumClass::Float), None, true), PlainFit::Fits);
-        assert_eq!(fit(img(ImageDim::D2Array, NumClass::Any), img(ImageDim::D2Array, NumClass::Sint), None, true), PlainFit::Fits);
+        assert_eq!(fit(img(ImageDim::D2, NumClass::Float), img(ImageDim::D2, NumClass::Float), None), PlainFit::Fits);
+        assert_eq!(fit(img(ImageDim::D2, NumClass::Any), img(ImageDim::D2, NumClass::Uint), None), PlainFit::Fits);
+        assert_eq!(fit(img(ImageDim::CubeArray, NumClass::Any), img(ImageDim::Cube, NumClass::Float), None), PlainFit::Fits);
+        assert_eq!(fit(img(ImageDim::D2Array, NumClass::Any), img(ImageDim::D2Array, NumClass::Sint), None), PlainFit::Fits);
         // A class, a depth flag or a dimension the stored spec does not take.
-        assert_eq!(fit(img(ImageDim::D2, NumClass::Float), img(ImageDim::D2, NumClass::Uint), None, true), PlainFit::No);
+        assert_eq!(fit(img(ImageDim::D2, NumClass::Float), img(ImageDim::D2, NumClass::Uint), None), PlainFit::No);
         // The depth flag is the code's (a depth-comparison sample): a T#'s own spec never has it, and a spec without it never takes a compared image.
-        assert_eq!(fit(ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: true }, img(ImageDim::D2, NumClass::Float), None, true), PlainFit::Fits);
-        assert_eq!(fit(ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: true }, img(ImageDim::D2, NumClass::Uint), None, true), PlainFit::No);
-        assert_eq!(fit(img(ImageDim::D2, NumClass::Float), ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: true }, None, true), PlainFit::No);
-        assert_eq!(fit(img(ImageDim::D2, NumClass::Any), img(ImageDim::D3, NumClass::Float), None, true), PlainFit::No);
-        assert_eq!(fit(img(ImageDim::D2, NumClass::Any), img(ImageDim::D2Array, NumClass::Float), None, true), PlainFit::No);
-        assert_eq!(fit(img(ImageDim::Cube, NumClass::Any), img(ImageDim::D2, NumClass::Float), None, true), PlainFit::No);
-        // A 2D T# on a 2D-array form: the code names only DIM 5 and every slice is proven or checked.
+        assert_eq!(fit(ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: true }, img(ImageDim::D2, NumClass::Float), None), PlainFit::Fits);
+        assert_eq!(fit(ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: true }, img(ImageDim::D2, NumClass::Uint), None), PlainFit::No);
+        assert_eq!(fit(img(ImageDim::D2, NumClass::Float), ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: true }, None), PlainFit::No);
+        assert_eq!(fit(img(ImageDim::D2, NumClass::Any), img(ImageDim::D3, NumClass::Float), None), PlainFit::No);
+        assert_eq!(fit(img(ImageDim::D2, NumClass::Any), img(ImageDim::D2Array, NumClass::Float), None), PlainFit::No);
+        assert_eq!(fit(img(ImageDim::Cube, NumClass::Any), img(ImageDim::D2, NumClass::Float), None), PlainFit::No);
+        // A 2D T# on a 2D-array form: the code names only DIM 5, its slices proven or clamped, one instruction or several.
         let (slot, t) = (img(ImageDim::D2Array, NumClass::Any), img(ImageDim::D2, NumClass::Float));
-        assert_eq!(fit(slot, t, Some(&facts(&[5], false, false)), false), PlainFit::ArrayOf2D);
-        // An unproven slice is checked only where the translation has the refusal ring.
-        assert_eq!(fit(slot, t, Some(&facts(&[5], true, false)), true), PlainFit::ArrayOf2D);
-        assert_eq!(fit(slot, t, Some(&facts(&[5], true, false)), false), PlainFit::Unguarded);
-        // A slice of a form the translation does not check, another dimension the code names, no facts: not the view.
-        assert_eq!(fit(slot, t, Some(&facts(&[5], true, true)), true), PlainFit::Unguarded);
-        assert_eq!(fit(slot, t, Some(&facts(&[1, 5], false, false)), true), PlainFit::Unguarded);
-        assert_eq!(fit(slot, t, None, true), PlainFit::Unguarded);
+        for clamped in [0, 1, 4] {
+            assert_eq!(fit(slot, t, Some(&facts(&[5], clamped))), PlainFit::ArrayOf2D, "{clamped}");
+        }
+        // Another dimension the code names, no facts: not the view.
+        assert_eq!(fit(slot, t, Some(&facts(&[1, 5], 0))), PlainFit::Unguarded);
+        assert_eq!(fit(slot, t, Some(&facts(&[1, 5], 2))), PlainFit::Unguarded);
+        assert_eq!(fit(slot, t, None), PlainFit::Unguarded);
         // The array form's own class and depth still decide.
-        assert_eq!(fit(img(ImageDim::D2Array, NumClass::Float), img(ImageDim::D2, NumClass::Uint), Some(&facts(&[5], false, false)), true), PlainFit::No);
+        assert_eq!(fit(img(ImageDim::D2Array, NumClass::Float), img(ImageDim::D2, NumClass::Uint), Some(&facts(&[5], 0))), PlainFit::No);
     }
 
     /// A table of more than `IMAGE_TABLE_LEN` entries has the rest of them after the block's fixed part: the table's row of the bind
@@ -2404,9 +2416,12 @@ mod seam_consumer {
         t.ring = 0xA000_0000;
         assert_eq!(t.dispatch(&direct_packet([1, 1, 1], 0), p, &r), Verdict::Done, "{:?}", t.holes.0);
         assert_eq!(t.gpu.lock().pushes.last().map(|x| x.1), Some(0xA000_0000));
+        // (Counted once: the census row `buffer_unbounded_arena_run`.)
+        assert_eq!(t.images.arena_runs, 1);
         let mut t = mk();
         t.ring = 0;
         assert_eq!(t.dispatch(&direct_packet([1, 1, 1], 0), p, &r), Verdict::Skip(crate::gpu::native_frame::draw::refusal::BUFFER_UNBOUNDED_GLOBAL));
+        assert_eq!(t.images.arena_runs, 0);
     }
 
     /// A buffer V# whose OOB_SELECT checks no offset (1, 2: RDNA 2 ISA, Table 35) is read by address in the bindless form: the dispatch
@@ -2433,15 +2448,18 @@ mod seam_consumer {
             t.ring = ring;
             let verdict = t.dispatch(&direct_packet([1, 1, 1], 0), p, &r);
             let pushed = t.gpu.lock().pushes.last().map(|x| x.1);
-            (verdict, pushed)
+            // (The buffers counted as bound by an arena run: the census row `buffer_unbounded_arena_run`.)
+            (verdict, pushed, t.images.arena_runs)
         };
         for oob in [1, 2] {
-            assert_eq!(run(oob, 0xA000_0000), (Verdict::Done, Some(0xA000_0000)), "oob {oob}");
-            assert_eq!(run(oob, 0).0, Verdict::Skip(crate::gpu::native_frame::draw::refusal::BUFFER_UNBOUNDED), "oob {oob}");
+            assert_eq!(run(oob, 0xA000_0000), (Verdict::Done, Some(0xA000_0000), 1), "oob {oob}");
+            let refused = run(oob, 0);
+            assert_eq!((refused.0, refused.2), (Verdict::Skip(crate::gpu::native_frame::draw::refusal::BUFFER_UNBOUNDED), 0), "oob {oob}");
         }
-        // The V# that checks the offset: its 16 bytes are the range, with or without the ring.
+        // The V# that checks the offset: its 16 bytes are the range, with or without the ring, and nothing is counted.
         for ring in [0xA000_0000, 0] {
-            assert_eq!(run(3, ring).0, Verdict::Done, "ring {ring:#x}");
+            let (v, _, n) = run(3, ring);
+            assert_eq!((v, n), (Verdict::Done, 0), "ring {ring:#x}");
         }
     }
 

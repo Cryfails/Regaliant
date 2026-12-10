@@ -15,6 +15,10 @@
 //!   that depends on one is refused by name: `cover_vs_op:<name>`, `cover_vs_load` (a memory or scalar-memory load),
 //!   `cover_vs_instance` (the instance id), `cover_vs_modifier` (omod, clamp, opsel), `cover_vs_branch` (a branch the walk
 //!   cannot show is not taken, a call or a jump), `cover_vs_export` (a second or a partial position export).
+//!   One memory load is followed, in a strict replay only: a typed buffer fetch (`buffer_load_format_*`, `tbuffer_load_format_*`)
+//!   by the vertex id (plus or minus a constant) through a V# the user data gives (see [`Fetch`]); the bytes are the save's
+//!   ([`FetchMem`]), only where no command wrote them. Any other index form, a scalar load and the D16, TFE and LDS forms stay
+//!   `cover_vs_load`; a data or number format the fetch does not define in the ISA text is `cover_vs_load_format:<format>`.
 //! * [`prove_pixel`] (once per pixel program): every export runs on every live lane. A write of EXEC is allowed only as
 //!   `s_wqm_b64 exec, exec` and the restore of a copy of EXEC (`s_mov_b64 exec, <copy>`, `s_and_b64 exec, exec, <copy>`), the only
 //!   branch is a forward `s_cbranch_execz` (taken only when no lane is live, so it skips nothing a live lane exports) and
@@ -35,7 +39,9 @@
 //! error of the evaluation (tracked per node) and a quad is refused (`cover_quad_inexact`).
 //!
 //! Cost: per program, one pass over its code; per replayed draw of at most six vertices, at most six evaluations of at most
-//! 64 nodes and a few f64 operations (no allocation, no GPU work). A live draw does none of it.
+//! 64 nodes and a few f64 operations (no allocation, no GPU work), plus for each fetch of the position at most one 16 byte read
+//! of the save per vertex (at most four fetches a program). A live draw does none of it: the fetch needs [`Draw::mem`], which only
+//! a strict replay gives.
 
 use super::storeproof::{smem_width, vgprs_written};
 use crate::gpu::native_pass::direct::part::EmitState;
@@ -66,6 +72,8 @@ pub mod name {
     pub const VS_INPUT: &str = "cover_vs_input";
     pub const VS_OPERAND: &str = "cover_vs_operand";
     pub const VS_VALUE: &str = "cover_vs_value";
+    /// The prefix of a refused fetch format: `cover_vs_load_format:<format name>` (`fetch_format`).
+    pub const VS_FORMAT: &str = "cover_vs_load_format:";
     pub const PS_EXEC: &str = "cover_ps_exec";
     pub const PS_BRANCH: &str = "cover_ps_branch";
     pub const PS_KILL: &str = "cover_ps_kill_enable";
@@ -182,6 +190,35 @@ enum Node {
     /// User data word `n`.
     User(u8),
     Op(Op, [u16; 3]),
+    /// A typed buffer fetch (its record of up to four values: [`Fetch`]).
+    Fetch(Fetch),
+    /// Component `k` of the record of the `Fetch` node `n`.
+    Comp(u16, u8),
+}
+
+/// The most typed fetches a position's DAG may hold.
+pub const MAX_FETCH: usize = 4;
+/// `Fetch::format` of a MUBUF fetch: the format is the V#'s (RDNA 2 ISA 8.1.4, Table 31: BUFFER_LOAD_FORMAT_* takes it from the resource).
+const FORMAT_FROM_V: u8 = 0xFF;
+
+/// A typed buffer fetch of the position: `buffer_load_format_{x,xy,xyz,xyzw}` (MUBUF: the data format and the destination selects are
+/// the V#'s) or `tbuffer_load_format_{x,xy,xyz,xyzw}` (MTBUF: the format is the instruction's, the destination selects are the
+/// identity), with the index from VGPR `VADDR` (`IDXEN`), an optional constant VGPR offset (`OFFEN`), the SGPR offset and the
+/// instruction's `OFFSET` (RDNA 2 ISA 8.1.3, Table 30). Every operand is a node of the DAG.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Fetch {
+    /// The four words of the V#.
+    rsrc: [u16; 4],
+    /// The index: the vertex id plus or minus a constant.
+    index: u16,
+    /// The VGPR offset (a constant node; 0 without `OFFEN`) and the SGPR offset (a constant or a user data word).
+    voff: u16,
+    soff: u16,
+    format: u8,
+    /// The components the opcode loads (1 to 4).
+    comps: u8,
+    /// The instruction's 12-bit `OFFSET`.
+    offset: u16,
 }
 
 /// The four components of a vertex program's `exp pos0` as a DAG of at most [`MAX_NODES`] nodes, each after its operands.
@@ -332,15 +369,34 @@ fn fin(r: f32) -> Result<f32, &'static str> {
 }
 
 impl VsPos {
-    /// The four components of vertex `vid`'s position for the draw's user data. Pure; at most [`MAX_NODES`] operations.
+    /// The four components of vertex `vid`'s position for the draw's user data. Pure; at most [`MAX_NODES`] operations. A fetch of
+    /// memory is refused (`cover_vs_load`): see [`VsPos::eval_with`].
     pub fn eval(&self, vid: u32, user: &[u32; 32]) -> Result<[Val; 4], &'static str> {
+        self.eval_with(vid, user, None)
+    }
+
+    /// [`VsPos::eval`] with the memory a typed fetch reads (`mem`; None: a fetch is `cover_vs_load`). A fetch is read once for its
+    /// four components.
+    pub fn eval_with(&self, vid: u32, user: &[u32; 32], mem: Option<&dyn FetchMem>) -> Result<[Val; 4], &'static str> {
         let mut vals = [Val { bits: 0, err: 0.0 }; MAX_NODES];
+        // The records of the fetches met so far; a fetch node's value is the number of its record.
+        let mut recs = [[Val { bits: 0, err: 0.0 }; 4]; MAX_FETCH];
+        let mut made = 0usize;
         for (k, n) in self.nodes.iter().enumerate() {
             vals[k] = match *n {
                 Node::Const(c) => Val { bits: c, err: 0.0 },
                 Node::Vid => Val { bits: vid, err: 0.0 },
                 Node::User(n) => Val { bits: user[usize::from(n) & 31], err: 0.0 },
                 Node::Op(op, [a, b, c]) => eval_op(op, vals[usize::from(a)], vals[usize::from(b)], vals[usize::from(c)])?,
+                Node::Fetch(f) => {
+                    if made >= MAX_FETCH {
+                        return Err(name::VS_NODES);
+                    }
+                    recs[made] = fetch_eval(&f, &vals, mem)?;
+                    made += 1;
+                    Val { bits: (made - 1) as u32, err: 0.0 }
+                }
+                Node::Comp(n, c) => recs[vals[usize::from(n)].bits as usize][usize::from(c) & 3],
             };
         }
         Ok(self.pos.map(|p| vals[usize::from(p)]))
@@ -354,8 +410,14 @@ impl VsPos {
             if std::mem::replace(&mut keep[usize::from(n)], true) {
                 continue;
             }
-            if let Node::Op(_, args) = nodes[usize::from(n)] {
-                stack.extend_from_slice(&args);
+            match nodes[usize::from(n)] {
+                Node::Op(_, args) => stack.extend_from_slice(&args),
+                Node::Fetch(f) => {
+                    stack.extend_from_slice(&f.rsrc);
+                    stack.extend_from_slice(&[f.index, f.voff, f.soff]);
+                }
+                Node::Comp(f, _) => stack.push(f),
+                Node::Const(_) | Node::Vid | Node::User(_) => {}
             }
         }
         let mut new_at = vec![0u16; nodes.len()];
@@ -365,16 +427,183 @@ impl VsPos {
                 continue;
             }
             new_at[k] = out.len() as u16;
+            let at = |x: u16| new_at[usize::from(x)];
             out.push(match *n {
-                Node::Op(op, [a, b, c]) => Node::Op(op, [new_at[usize::from(a)], new_at[usize::from(b)], new_at[usize::from(c)]]),
+                Node::Op(op, [a, b, c]) => Node::Op(op, [at(a), at(b), at(c)]),
+                Node::Fetch(f) => Node::Fetch(Fetch { rsrc: f.rsrc.map(at), index: at(f.index), voff: at(f.voff), soff: at(f.soff), ..f }),
+                Node::Comp(f, c) => Node::Comp(at(f), c),
                 other => other,
             });
         }
-        if out.len() > MAX_NODES {
+        let fetches = out.iter().filter(|n| matches!(n, Node::Fetch(_))).count();
+        if out.len() > MAX_NODES || fetches > MAX_FETCH {
             return Err(name::VS_NODES);
         }
         Ok(VsPos { nodes: out, pos: pos.map(|p| new_at[usize::from(p)]) })
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The typed buffer fetch
+// ---------------------------------------------------------------------------------------------
+
+/// The memory a typed fetch reads: the bytes the save holds, where no command of the frame wrote them. Only a strict replay has
+/// one ([`SaveBytes`]); a live draw gives none, so a fetch is `cover_vs_load` there.
+pub trait FetchMem {
+    /// `out.len()` bytes at guest address `addr`, or the refusal (`cover_vs_load`: the save does not hold them as the game had them).
+    fn read(&self, addr: u64, out: &mut [u8]) -> Result<(), &'static str>;
+}
+
+/// The save's bytes for a fetch: the arena's CPU view of a range that is none of: a save hole (the save does not prove the bytes), written
+/// by recorded device work (`Arena::gpu_written`: the CPU view does not hold what the device holds), possibly written by a skipped
+/// command (`unrun`), or newer in an image whose guest memory meets it (`image_newer`).
+pub struct SaveBytes<'a> {
+    pub arena: &'a dyn super::issue::seam::Arena,
+    /// Whether a skipped command may have written the range (`UnrunBook::covers`: an unknown writer counts).
+    pub unrun: &'a dyn Fn(super::compute::GuestRange) -> bool,
+    /// Whether an image holds newer bytes of the range than the arena (`ImageStore::guest_sync_owed`).
+    pub image_newer: &'a dyn Fn(super::compute::GuestRange) -> bool,
+}
+
+impl FetchMem for SaveBytes<'_> {
+    fn read(&self, addr: u64, out: &mut [u8]) -> Result<(), &'static str> {
+        let r = super::compute::GuestRange { base: addr, len: out.len() as u64 };
+        if self.arena.save_hole(r).is_some() || self.arena.gpu_written(r) || (self.unrun)(r) || (self.image_newer)(r) {
+            return Err(name::VS_LOAD);
+        }
+        self.arena.read(r, out).map_err(|_| name::VS_LOAD)
+    }
+}
+
+/// `cover_vs_load_format:<name>`.
+fn format_refusal(what: &str) -> &'static str {
+    intern(&format!("{}{what}", name::VS_FORMAT))
+}
+
+/// The gfx10 format `id` as a fetch decodes it, or `cover_vs_load_format:<name>`. A format is followed when every component is a whole
+/// number of bytes of 8, 16 or 32 bits and its number format is one RDNA 2 ISA 8.1.3 ("Read Data Format") gives a register value for:
+/// "Float or normalized data is returned as floats; integer formats are returned as integers (signed or unsigned, same type as the
+/// memory storage format)": FLOAT (16 or 32 bits), UNORM and SNORM (8 or 16), UINT and SINT (8, 16 or 32). The ISA text does not say
+/// what a scaled (USCALED, SSCALED) or an sRGB format returns, and a component of another width (the packed formats) has no layout in
+/// it: those are refused by name, with the block-compressed and special formats.
+fn fetch_format(id: u16) -> Result<rdna::format::Format, &'static str> {
+    use rdna::format::Num;
+    let Some(f) = rdna::format::gfx10(id) else { return Err(format_refusal(&format!("id{id}"))) };
+    let n = f.components();
+    let ok = !f.block
+        && n > 0
+        && f.bits[..n].iter().all(|&w| match f.num {
+            Num::Unorm | Num::Snorm => w == 8 || w == 16,
+            Num::Uint | Num::Sint => matches!(w, 8 | 16 | 32),
+            Num::Float => w == 16 || w == 32,
+            _ => false,
+        })
+        && f.bits[n..].iter().all(|&w| w == 0);
+    if ok { Ok(f) } else { Err(format_refusal(f.name)) }
+}
+
+/// The 32-bit float of an IEEE 754 half (binary16: sign, 5 bit exponent biased by 15, 10 bit fraction), exact. A subnormal half, an
+/// infinity and a NaN are not followed (`cover_vs_value`): the ISA text does not say whether the fetch flushes a subnormal.
+fn half(h: u32) -> Result<u32, &'static str> {
+    let (sign, exp, frac) = ((h >> 15) & 1, (h >> 10) & 0x1F, h & 0x3FF);
+    match (exp, frac) {
+        (0, 0) => Ok(sign << 31),
+        (0, _) | (0x1F, _) => Err(name::VS_VALUE),
+        _ => Ok(sign << 31 | (exp + 112) << 23 | frac << 13),
+    }
+}
+
+/// Component `k` of the record `raw` of format `f` (x at the lowest address, little endian). UNORM: `c / (2^b - 1)`; SNORM:
+/// `max(c / (2^(b-1) - 1), -1)` (Vulkan, Conversion from Normalized Fixed-Point to Floating-Point: "f = c / (2^b - 1)" and "f = max(c /
+/// (2^(b-1) - 1), -1.0)"). The quotient is exact only at 0 and the extremes; any other value carries the module's rounding bound.
+fn component(f: &rdna::format::Format, raw: &[u8], k: usize) -> Result<Val, &'static str> {
+    use rdna::format::Num;
+    let w = u32::from(f.bits[k]);
+    let at: usize = f.bits[..k].iter().map(|&b| usize::from(b) / 8).sum();
+    let c = (0..w as usize / 8).fold(0u32, |a, j| a | u32::from(raw[at + j]) << (8 * j));
+    let signed = if w == 32 { c as i32 } else { ((c << (32 - w)) as i32) >> (32 - w) };
+    let exact = |bits: u32| Val { bits, err: 0.0 };
+    match f.num {
+        Num::Uint => Ok(exact(c)),
+        Num::Sint => Ok(exact(signed as u32)),
+        Num::Float if w == 32 => Ok(exact(c)),
+        Num::Float => half(c).map(exact),
+        Num::Unorm => {
+            let m = (1u64 << w) - 1;
+            let r = (f64::from(c) / m as f64) as f32;
+            Ok(Val { bits: r.to_bits(), err: if u64::from(c) == 0 || u64::from(c) == m { 0.0 } else { rnd(f64::from(r)) } })
+        }
+        Num::Snorm => {
+            let m = (1i64 << (w - 1)) - 1;
+            let q = (f64::from(signed) / m as f64).max(-1.0);
+            let r = q as f32;
+            Ok(Val { bits: r.to_bits(), err: if signed == 0 || i64::from(signed).abs() >= m { 0.0 } else { rnd(f64::from(r)) } })
+        }
+        _ => Err(format_refusal(f.name)),
+    }
+}
+
+/// One typed fetch for one vertex: the four values the destination VGPRs hold.
+///
+/// The V# is the four words (RDNA 2 ISA 8.1.8, Table 37) of the user data; a swizzled one (`SWIZZLE_ENABLE`), one that adds the thread id
+/// (`ADD_TID_ENABLE`) and one whose TYPE or reserved bits are set are `cover_vs_load`. The address is the linear one (8.1.5, "Address
+/// Calculation for a Linear Buffer"): base + stride * index + the VGPR offset + the instruction's OFFSET + the SGPR offset. The access is
+/// proved in range under every reading of the range checks (Table 35 and 33): the V# has records, the index is below `NUM_RECORDS` and
+/// the record's offset and the bytes moved fit the stride when there is one, and the whole access ends inside the descriptor's extent
+/// (`Vsharp::extent`); an access that is out of range under any reading returns zeros on the card and is `cover_vs_load` here. The bytes
+/// moved are the format's element (the dwords the opcode loads are the destination registers, not memory), rounded up to dwords, which
+/// is the largest "payload" Table 35 can mean. The address must be dword aligned ("Formatted ops such
+/// as BUFFER_LOAD_FORMAT_* must always be aligned to element_size", the element being 4 bytes).
+///
+/// MTBUF: the destination selects are the identity (Table 31: "X000, XY00, XYZ0, or XYZW" by the format's components), so a component the
+/// format does not have is 0. MUBUF: the V#'s `DST_SEL` per loaded component (Table 37: 0 is 0, 1 is 1, 4 to 7 are R, G, B, A); another
+/// select, or a channel the format does not have, is `cover_vs_load`.
+fn fetch_eval(f: &Fetch, vals: &[Val], mem: Option<&dyn FetchMem>) -> Result<[Val; 4], &'static str> {
+    let mem = mem.ok_or(name::VS_LOAD)?;
+    let word = |n: u16| {
+        let v = vals[usize::from(n)];
+        if v.err == 0.0 { Ok(v.bits) } else { Err(name::VS_VALUE) }
+    };
+    let v = crate::gpu::desc::Vsharp::decode(&[word(f.rsrc[0])?, word(f.rsrc[1])?, word(f.rsrc[2])?, word(f.rsrc[3])?]);
+    if v.unmapped_field().is_some() || v.swizzle_en() || v.add_tid {
+        return Err(name::VS_LOAD);
+    }
+    if v.num_records == 0 {
+        return Err(name::VS_LOAD);
+    }
+    let id = if f.format == FORMAT_FROM_V { u16::from(v.format) } else { u16::from(f.format) };
+    let fmt = fetch_format(id)?;
+    let (index, stride) = (u64::from(word(f.index)?), u64::from(v.stride));
+    let offset = u64::from(word(f.voff)?) + u64::from(f.offset);
+    let bytes = u64::from(fmt.bytes());
+    let payload = bytes.div_ceil(4) * 4;
+    let end = index * stride + offset + u64::from(word(f.soff)?) + payload;
+    if (stride != 0 && (index >= u64::from(v.num_records) || offset + payload > stride)) || end > v.extent() {
+        return Err(name::VS_LOAD);
+    }
+    let addr = v.base + index * stride + offset + u64::from(word(f.soff)?);
+    if addr % 4 != 0 {
+        return Err(name::VS_LOAD);
+    }
+    let mut raw = [0u8; 16];
+    mem.read(addr, &mut raw[..bytes as usize])?;
+    let n = fmt.components();
+    let have = |k: usize| component(&fmt, &raw, k);
+    let zero = Val { bits: 0, err: 0.0 };
+    let mut out = [zero; 4];
+    for k in 0..usize::from(f.comps) {
+        out[k] = if f.format != FORMAT_FROM_V {
+            if k < n { have(k)? } else { zero }
+        } else {
+            match (v.dst_sel >> (3 * k)) & 7 {
+                0 => zero,
+                1 => Val { bits: if fmt.num.is_float() { 0x3F80_0000 } else { 1 }, err: 0.0 },
+                s @ 4..=7 if usize::from(s) - 4 < n => have(usize::from(s) - 4)?,
+                _ => return Err(name::VS_LOAD),
+            }
+        };
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -927,6 +1156,100 @@ impl Builder {
         }
     }
 
+    /// A typed buffer fetch the walk follows (see [`Fetch`]): true when `i` is one and its destination VGPRs are set (to the fetch's
+    /// components, or to the refusal of its format). False: not one of the forms (a D16, TFE or LDS form, an index that is not the
+    /// vertex id plus or minus a constant, a V# that is not user data or constants, an EXEC that is not every lane): the caller forgets
+    /// it as any load (`cover_vs_load`).
+    fn fetch(&mut self, i: &Inst, name: &str) -> bool {
+        let (typed, rest) = if let Some(r) = name.strip_prefix("tbuffer_load_format_") {
+            (true, r)
+        } else if let Some(r) = name.strip_prefix("buffer_load_format_") {
+            (false, r)
+        } else {
+            return false;
+        };
+        let comps: u8 = match rest {
+            "x" => 1,
+            "xy" => 2,
+            "xyz" => 3,
+            "xyzw" => 4,
+            _ => return false,
+        };
+        // TFE (word 1 bit 23) adds a status dword and LDS (MUBUF word 0 bit 16) sends the data to LDS; EXEC every lane.
+        if (i.w1 >> 23) & 1 != 0 || (!typed && (i.w0 >> 16) & 1 != 0) || !self.all_lanes() || !i.buf_idxen() {
+            return false;
+        }
+        let user_or_const = |b: &Builder, v: V| match v {
+            V::K(n) if matches!(b.nodes[usize::from(n)], Node::User(_) | Node::Const(_)) => Some(n),
+            _ => None,
+        };
+        let s = usize::from(i.buf_srsrc());
+        if s + 3 >= 106 {
+            return false;
+        }
+        let words = [self.sgpr[s], self.sgpr[s + 1], self.sgpr[s + 2], self.sgpr[s + 3]];
+        let rsrc: Vec<u16> = words.iter().filter_map(|&w| user_or_const(self, w)).collect();
+        let va = usize::from(i.buf_vaddr());
+        let soff_v = match i.buf_soffset() {
+            c if c == rdna::OP_NULL => self.k(0),
+            c => self.rd(i, c),
+        };
+        let (Some(soff), V::K(index)) = (user_or_const(self, soff_v), self.vgpr[va & 255]) else { return false };
+        let voff = if i.buf_offen() {
+            match self.vgpr[(va + 1) & 255] {
+                V::K(n) if matches!(self.nodes[usize::from(n)], Node::Const(_)) => n,
+                _ => return false,
+            }
+        } else {
+            match self.konst(0) {
+                Ok(n) => n,
+                Err(_) => return false,
+            }
+        };
+        if rsrc.len() != 4 || !self.vertex_id_plus_constant(index) || self.nodes.len() + 1 + usize::from(comps) > BUILD_LIMIT {
+            return false;
+        }
+        if self.nodes.iter().filter(|n| matches!(n, Node::Fetch(_))).count() >= MAX_FETCH {
+            return false;
+        }
+        let d = usize::from(i.vdst());
+        // An MTBUF format is the instruction's, known now: one the fetch does not define refuses a position that depends on it.
+        let format = if typed {
+            match fetch_format(i.mtbuf_format() as u16) {
+                Ok(_) => i.mtbuf_format() as u8,
+                Err(e) => {
+                    for r in d..(d + usize::from(comps)).min(256) {
+                        self.vgpr[r] = V::U(e);
+                    }
+                    return true;
+                }
+            }
+        } else {
+            FORMAT_FROM_V
+        };
+        let fetch = Fetch { rsrc: [rsrc[0], rsrc[1], rsrc[2], rsrc[3]], index, voff, soff, format, comps, offset: i.buf_offset() as u16 };
+        self.nodes.push(Node::Fetch(fetch));
+        let at = (self.nodes.len() - 1) as u16;
+        for k in 0..comps {
+            self.nodes.push(Node::Comp(at, k));
+            if let Some(slot) = self.vgpr.get_mut(d + usize::from(k)) {
+                *slot = V::K((self.nodes.len() - 1) as u16);
+            }
+        }
+        true
+    }
+
+    /// Whether node `n` is the vertex id, or the vertex id plus a constant (either order) or minus one: the index forms a fetch follows.
+    fn vertex_id_plus_constant(&self, n: u16) -> bool {
+        let is_const = |x: u16| matches!(self.nodes[usize::from(x)], Node::Const(_));
+        match self.nodes[usize::from(n)] {
+            Node::Vid => true,
+            Node::Op(Op::Add, [a, b, _]) => (a == 0 && is_const(b)) || (b == 0 && is_const(a)),
+            Node::Op(Op::Sub, [a, b, _]) => a == 0 && is_const(b),
+            _ => false,
+        }
+    }
+
     fn export(&mut self, i: &Inst, pos: &mut Option<[u16; 4]>) -> Result<(), &'static str> {
         // Position 0 only: the others (the layer, the viewport index, the clip and cull distances) are named by the draw's own
         // registers, which the draw state refuses, and the native stage ignores them.
@@ -981,6 +1304,9 @@ pub fn prove_vertex(insts: &[Inst], user_sgprs: u16, user_base: u16) -> Result<V
             }
         }
         if b.compare(i, name).is_some() {
+            continue;
+        }
+        if matches!(i.enc, Enc::Mubuf | Enc::Mtbuf) && b.fetch(i, name) {
             continue;
         }
         b.forget(i, name);
@@ -1164,6 +1490,8 @@ pub struct Draw<'a> {
     pub raster: &'a Raster,
     /// DB_SHADER_CONTROL.KILL_ENABLE (bit 6).
     pub kill_enable: bool,
+    /// The memory a typed fetch of the position reads (a strict replay's [`SaveBytes`]); None: a fetch is `cover_vs_load`.
+    pub mem: Option<&'a dyn FetchMem>,
 }
 
 /// The scissor, the viewport's rectangle and the render area intersected, in whole pixels: the clip volume bounds x and y, so
@@ -1247,7 +1575,7 @@ pub fn must_rect(d: &Draw<'_>) -> Result<Rect, &'static str> {
     let (z_lo, z_hi) = if r.negative_one { (-1.0, 1.0) } else { (0.0, 1.0) };
     let mut fb = [Fb { x: 0.0, y: 0.0, err: 0.0, exact: true }; 6];
     for v in 0..d.vertices {
-        let p = d.vs.eval(v, d.user)?;
+        let p = d.vs.eval_with(v, d.user, d.mem)?;
         if p[3].bits != 0x3F80_0000 || p[3].err != 0.0 {
             return Err(name::W);
         }

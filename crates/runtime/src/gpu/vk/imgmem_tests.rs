@@ -90,7 +90,9 @@ fn code_of(text: &str) -> String {
 
 /// Files that are test code as a whole: the research probes (declared `#[cfg(test)]` in `gpu/mod.rs`) and the test folders.
 fn test_only(rel: &str) -> bool {
-    rel.contains("_probe") || rel.contains("/tests/") || rel.ends_with("tests.rs") || rel.starts_with("tests/") || rel.ends_with("_tests.rs")
+    // `native_frame/source_wall.rs` is declared `#[cfg(test)] mod source_wall;` (native_frame/mod.rs): the wall's own test, whose fixture
+    // text names old-core items on purpose, is not shipping source.
+    rel == "native_frame/source_wall.rs" || rel.contains("_probe") || rel.contains("/tests/") || rel.ends_with("tests.rs") || rel.starts_with("tests/") || rel.ends_with("_tests.rs")
 }
 
 fn gpu_root() -> PathBuf {

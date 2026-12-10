@@ -7,12 +7,13 @@
 //! `VGT_GS_*ITEMSIZE`, `VGT_REUSE_OFF`, `VGT_DRAW_PAYLOAD_CNTL`, `VGT_STRMOUT_BUFFER_CONFIG`, `IA_MULTI_VGT_PARAM` from the
 //! compiled pipeline's own register list (`registers.HasEntry(...)`, `AbiRegisters::...`), sets `GE_STEREO_CNTL` to 0 (mono) and
 //! computes `GE_PC_ALLOC` from its own settings and the shader-engine count, and never takes any of them from the API's draw state.
-//! A native engine therefore decides, for each field of them, one of three things, and this file is that decision for every row
+//! A native engine therefore decides what each field means, and this file is that decision for every row
 //! of round R9:
 //!
 //! * **Acts**: the field changes what is drawn and the engine has the form for exactly the values listed (the stage fields of
 //!   `VGT_SHADER_STAGES_EN`, the primitive class of `VGT_GS_OUT_PRIM_TYPE`): any other value refuses by name.
-//! * **Zero**: the field is a feature switch, an index or stream-out state, a register the command processor itself writes while
+//! * **Identity**: the vertex index clamp and offset admit the full unsigned range and add zero (`INDEX_IDENTITY`).
+//! * **Zero**: the field is a feature switch, a stream-out or other index state, a register the command processor itself writes while
 //!   it runs a draw packet, or a stage's configuration that no source defines: the saves never write it (it is 0 in every draw of
 //!   every save), no cited source gives a nonzero value a meaning the engine can draw, so a nonzero value refuses by name
 //!   (`vgt_state_unproven:<register>`). Zero is not "proved harmless" here: it is the value every saved draw carries.
@@ -22,10 +23,8 @@
 //!   allocation, the deallocation distance, the tessellation distribution of a stage the gate keeps off): it has no Vulkan
 //!   counterpart and cannot change the pixels, so every value is accepted and nothing is read.
 //!
-//! Cost per draw: one compare of `VGT_SHADER_STAGES_EN` against a mask, one compare of the primitive class, and 34 context and 4
-//! uconfig register loads (21 fewer than before the counted registers left the Zero table) each ANDed with a mask and ORed into one accumulator (one load, one AND and one OR each, all from the
-//! register file already in cache: an estimate from the count, well under a microsecond a draw; not measured; no allocation, no
-//! GPU work). The name of the failing register is looked up only on a refusal.
+//! Cost per draw: the stage and primitive compares, and 34 context and 4 uconfig loads in the table loops, each with a mask or
+//! identity comparison folded into one accumulator. No allocation or GPU work. The failing register is looked up only on refusal.
 
 use super::super::regs::{Regs, Space};
 use super::super::targets::ctx;
@@ -105,6 +104,9 @@ pub(super) fn gate(regs: &Regs, indexed: bool) -> Result<(), &'static str> {
         0
     };
     let mut left = unsupported_restart;
+    for &(a, want, _) in INDEX_IDENTITY {
+        left |= ctx(regs, a) ^ want;
+    }
     for &(a, m, _) in ZERO_CTX {
         left |= ctx(regs, a) & m;
     }
@@ -112,7 +114,7 @@ pub(super) fn gate(regs: &Regs, indexed: bool) -> Result<(), &'static str> {
         left |= regs.get(Space::Uc, (a - 0x30000) / 4) & m;
     }
     if left != 0 {
-        return Err(zero_name(regs, unsupported_restart != 0));
+        return Err(state_name(regs, unsupported_restart != 0));
     }
     Ok(())
 }
@@ -123,9 +125,12 @@ fn stage_name(v: u32) -> &'static str {
     STAGE_RULES.iter().find(|&&(m, ok, _)| v & m != ok).map_or("vgt_stage_unsupported", |r| r.2)
 }
 
-/// The first register of the zero tables that is not zero under its mask.
+/// The first register that differs from the supported identity or zero values.
 #[cold]
-fn zero_name(regs: &Regs, unsupported_restart: bool) -> &'static str {
+fn state_name(regs: &Regs, unsupported_restart: bool) -> &'static str {
+    if let Some(&(_, _, name)) = INDEX_IDENTITY.iter().find(|&&(a, want, _)| ctx(regs, a) != want) {
+        return name;
+    }
     ZERO_CTX
         .iter()
         .find(|&&(a, m, _)| ctx(regs, a) & m != 0)
@@ -177,16 +182,27 @@ fn initiator_name(v: u32, source: u32) -> &'static str {
     }
 }
 
+/// AMD's CIK 3D Registers, pp. 28–29, describes the 32-bit index adder and the min/max clamp applied after it. The AGC context
+/// clear image programs the unsigned identity (MAX all ones, MIN and OFFSET zero). Mesa radeonsi's
+/// `si_init_cs_preamble_state` sets the same triplet for GFX9. Mesa `gfx103.json` defines the full-width GFX10.3 context fields.
+/// Vulkan `vkCmdDrawIndexed`: "have `vertexOffset` added to them, before being supplied as the `vertexIndex` value."
+/// PAL `UniversalCmdBuffer::ValidateUserData` carries the API base vertex separately in user data. Keep the engine's
+/// existing draw arguments and require the register operation to be identity for both fetched and auto-generated indices.
+const INDEX_IDENTITY: &[(u32, u32, &str)] = &[
+    (0x28400, u32::MAX, "vgt_state_unproven:VGT_MAX_VTX_INDX"),
+    (0x28404, 0, "vgt_state_unproven:VGT_MIN_VTX_INDX"),
+    (0x28408, 0, super::refusal::INDEX_OFFSET_UNSUPPORTED),
+];
+
 /// The context registers (byte address, the bits of the Zero fields, refusal name) a draw must carry as 0. Mesa `gfx103.json` gives each
 /// its fields; the coverage list (round R9, rows ctx-235 to ctx-994) names every field.
 const ZERO_CTX: &[(u32, u32, &str)] = &[
-    (0x28400, 0xFFFFFFFF, "vgt_state_unproven:VGT_MAX_VTX_INDX"),
-    (0x28404, 0xFFFFFFFF, "vgt_state_unproven:VGT_MIN_VTX_INDX"),
     // AMD gc_10_3_0_sh_mask.h defines TESS_MODE at bits 1:0; any nonzero reserved bit also refuses.
     (0x28A14, 0xFFFFFFFF, "vgt_state_unproven:VGT_HOS_CNTL"),
     (0x28A18, 0xFFFFFFFF, "vgt_state_unproven:VGT_HOS_MAX_TESS_LEVEL"),
     (0x28A1C, 0xFFFFFFFF, "vgt_state_unproven:VGT_HOS_MIN_TESS_LEVEL"),
     (0x28A40, 0x007FFFFF, "vgt_state_unproven:VGT_GS_MODE"),
+    // OUTPRIM_TYPE (bits 5:0, clear value TRISTRIP) is handled by out_prim_class.
     (0x28A6C, 0x8FFF3F00, "vgt_state_unproven:VGT_GS_OUT_PRIM_TYPE"),
     (0x28A84, 0x00000007, "vgt_state_unproven:VGT_PRIMITIVEID_EN"),
     (0x28A8C, 0xFFFFFFFF, "vgt_state_unproven:VGT_PRIMITIVEID_RESET"),
@@ -266,6 +282,8 @@ enum Class {
     Any,
     /// A nonzero value refuses by name.
     Zero,
+    /// A full-width vertex index register with exactly one identity value.
+    Identity,
     /// A `VGT_SHADER_STAGES_EN` field (`STAGE_RULES`).
     Stage,
     /// `VGT_GS_OUT_PRIM_TYPE.OUTPRIM_TYPE` against the primitive class.
@@ -284,6 +302,7 @@ mod tests {
     /// for the registers of this file, with the triangle-list primitive type.
     fn saved() -> Regs {
         let mut r = Regs::new();
+        set(&mut r, 0x28400, u32::MAX);
         r.set(Space::Uc, 0x242, 4);
         for (a, v) in [(0x287FC, 0x40), (0x28A44, 0x1002_0040), (0x28A6C, 2), (0x28AAC, 4), (0x28B38, 0), (0x28B4C, 1), (0x28B50, 0x8810_1000), (0x28B54, 0x0200_2000)] {
             set(&mut r, a, v);
@@ -397,6 +416,19 @@ mod tests {
                             assert_eq!(gate(&r), Err(name), "{row} at {a:#x} value {v:#x}");
                         }
                     }
+                    Class::Identity => {
+                        let &(_, want, name) = INDEX_IDENTITY.iter().find(|r| r.0 == a).unwrap();
+                        assert_eq!(m, u32::MAX, "{row}");
+                        let mut r = saved();
+                        for indexed in [false, true] {
+                            put(&mut r, space, a, want);
+                            assert_eq!(super::gate(&r, indexed), Ok(()), "{row}");
+                            for v in (0..32).map(|bit| want ^ (1 << bit)).chain([!want, 0x10]) {
+                                put(&mut r, space, a, v);
+                                assert_eq!(super::gate(&r, indexed), Err(name), "{row} value {v:#x}");
+                            }
+                        }
+                    }
                     Class::Stage => {
                         // The fields the engine has no form for refuse at each of their values but 0; the two the engine needs
                         // (primgen, passthrough) refuse at 0 and pass at 1: `STAGE_RULES` carries the field's bits.
@@ -495,9 +527,9 @@ mod tests {
     #[test]
     fn cp3resid_vgt_acceptance_tables_are_proof_inputs() {
         use super::super::super::regs::regvalid::{DRAW_CTX, DRAW_UC, Gate};
-        for (rules, entries) in [(ZERO_CTX, DRAW_CTX), (ZERO_UC, DRAW_UC)] {
+        for (rules, entries) in [(ZERO_CTX, DRAW_CTX), (ZERO_UC, DRAW_UC), (INDEX_IDENTITY, DRAW_CTX)] {
             for &(addr, _, _) in rules {
-                assert!(entries.iter().any(|e| e.addr == addr && e.gate == Gate::Always), "proof for zero-only input {addr:#x}");
+                assert!(entries.iter().any(|e| e.addr == addr && e.gate == Gate::Always), "proof for VGT input {addr:#x}");
             }
         }
         // VGT_ENHANCE already had an unconditional proof rule before the residual repair.
@@ -508,15 +540,49 @@ mod tests {
     }
 
     #[test]
-    fn the_zero_tables_hold_only_registers_the_saves_never_write() {
-        // No register of the zero tables is one the saved draws write: its saved value is 0 (checked by `saved` passing), and no two
-        // tables name one register twice.
+    fn vgt_zero_fields_and_index_identity_agree_with_context_clear() {
+        let before = Regs::fresh();
+        let mut cleared = before.clone();
+        cleared.clear_context();
         let mut seen = std::collections::BTreeSet::new();
-        for e in ZERO_CTX.iter().chain(ZERO_UC) {
-            assert!(seen.insert(e.0), "{:#x} twice", e.0);
-            assert_ne!(e.1, 0);
+        for (space, rules) in [(Space::Ctx, ZERO_CTX), (Space::Uc, ZERO_UC)] {
+            for &(addr, mask, name) in rules {
+                assert!(seen.insert(addr), "{addr:#x} twice");
+                assert_ne!(mask, 0);
+                assert_eq!(cleared.by_addr(addr) & mask, 0, "{name} mask {mask:#x}");
+                if space == Space::Uc {
+                    assert_eq!(cleared.by_addr(addr), before.by_addr(addr), "{name}");
+                }
+            }
         }
-        assert_eq!(gate(&saved()), Ok(()));
+        for &(addr, want, name) in INDEX_IDENTITY {
+            assert!(seen.insert(addr), "{addr:#x} twice");
+            assert!(cleared.proven_addr(addr), "{name}");
+            assert_eq!(cleared.by_addr(addr), want, "{name}");
+        }
+        assert_eq!(cleared.by_addr(0x28A94) & !1, 0);
+        assert_eq!(cleared.by_addr(0x28A6C) & 0x3F, 2);
+        assert_eq!(gate(&cleared), Err("vgt_stage_unsupported:primgen_passthru_off"));
+        // The clear image leaves passthrough off. Binding the supported NGG stage supplies this bit.
+        let stages = cleared.by_addr(0x28B54);
+        set(&mut cleared, 0x28B54, stages | 1 << 25);
+        cleared.set(Space::Uc, 0x242, 4);
+        assert_eq!(gate(&cleared), Ok(()));
+        assert_eq!(super::gate(&cleared, true), Ok(()));
+    }
+
+    #[test]
+    fn raster_zero_fields_agree_with_context_clear() {
+        use super::super::super::drawstate::{FIELDS, Kind};
+        let mut cleared = Regs::fresh();
+        cleared.clear_context();
+        for field in FIELDS.iter().filter(|f| f.kind == Kind::Is(0)) {
+            let mask = (u32::MAX >> (32 - field.bits)) << field.lo;
+            for i in 0..field.count {
+                let addr = field.addr + i * field.stride;
+                assert_eq!(cleared.by_addr(addr) & mask, 0, "{} at {addr:#x}", field.name);
+            }
+        }
     }
 
     #[test]
@@ -603,9 +669,9 @@ const ROWS: &[(&str, Space, u32, u32, u32, u32, u32, Class)] = &[
     ("sh-658", Space::Uc, 0x30988, 1, 0x0, 0, 0, Class::Zero),
     ("sh-659", Space::Uc, 0x30988, 1, 0x0, 1, 1, Class::Zero),
     ("sh-660", Space::Uc, 0x30988, 1, 0x0, 2, 2, Class::Zero),
-    ("ctx-235", Space::Ctx, 0x28400, 1, 0x0, 0, 31, Class::Zero),
-    ("ctx-236", Space::Ctx, 0x28404, 1, 0x0, 0, 31, Class::Zero),
-    ("ctx-237", Space::Ctx, 0x28408, 1, 0x0, 0, 31, Class::Acts),
+    ("ctx-235", Space::Ctx, 0x28400, 1, 0x0, 0, 31, Class::Identity),
+    ("ctx-236", Space::Ctx, 0x28404, 1, 0x0, 0, 31, Class::Identity),
+    ("ctx-237", Space::Ctx, 0x28408, 1, 0x0, 0, 31, Class::Identity),
     ("ctx-458", Space::Ctx, 0x287E4, 1, 0x0, 0, 15, Class::Any),
     ("ctx-459", Space::Ctx, 0x287E8, 1, 0x0, 0, 31, Class::Any),
     ("ctx-460", Space::Ctx, 0x287F0, 1, 0x0, 0, 1, Class::Any),

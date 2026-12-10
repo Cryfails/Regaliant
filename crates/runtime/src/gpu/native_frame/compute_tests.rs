@@ -871,6 +871,23 @@ fn every_nonzero_console_default_meets_the_compute_rules() {
 }
 
 #[test]
+fn compute_register_rules_are_outside_the_context_clear_image() {
+    use super::regs::regvalid;
+
+    for f in FIELDS {
+        assert!(matches!(f.space, Space::Sh | Space::Uc), "{} at {:#x}", f.name, f.address());
+    }
+    assert!(regvalid::CS_SH.iter().all(|entry| (0xB000..0xC000).contains(&entry.addr)));
+    let p = program(vec![]);
+    let mut r = regs();
+    let proof = regvalid::dispatch(&r);
+    assert_eq!(registers_refusal(&r, &p, true), None);
+    r.clear_context();
+    assert_eq!(registers_refusal(&r, &p, true), None);
+    assert_eq!(regvalid::dispatch(&r), proof);
+}
+
+#[test]
 fn cs_wave_sizing_fields_take_every_value_are_counted_and_the_saved_registers_count_nothing() {
     // Rows sh 211 to 289 (cgshdwavefields): a field that only sizes, places, paces or traces waves (`FieldRule::WaveOnly`, RDNA2 ISA 3.12) is
     // taken at every value, never changes the launch, and the census names it when nonzero. Where it must change nothing: the registers of

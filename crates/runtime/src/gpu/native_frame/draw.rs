@@ -165,7 +165,7 @@ pub mod refusal {
     /// DRAW_INDEX_OFFSET_2: offset + count past the packet's max size.
     pub const INDEX_PAST_MAX_SIZE: &str = "index_past_max_size";
     /// VGT_INDX_OFFSET is not 0.
-    pub const INDEX_OFFSET_UNSUPPORTED: &str = "index_offset_unsupported";
+    pub const INDEX_OFFSET_UNSUPPORTED: &str = "vgt_state_unproven:VGT_INDX_OFFSET";
     /// Primitive restart on a strip or fan with a reset index that is not all ones of the index width.
     pub const RESTART_INDEX_UNSUPPORTED: &str = "restart_index_unsupported";
     /// An indirect packet names an SGPR for the base vertex, start index or start instance.
@@ -2946,13 +2946,9 @@ fn index_type_of(regs: &Regs) -> Result<(vk::IndexType, u64), &'static str> {
     }
 }
 
-/// The index state Vulkan does not express: a VGT_INDX_OFFSET (0x28408) other than 0, and a primitive restart whose
-/// reset index (0x2840C) is not all ones of the index width (Vulkan's restart index is fixed).
-fn index_state_ok(regs: &Regs, width: u64) -> Result<(), &'static str> {
+/// Vulkan fixes the primitive restart index to all ones of the bound index width.
+fn restart_index_ok(regs: &Regs, width: u64) -> Result<(), &'static str> {
     use targets::ctx;
-    if ctx(regs, 0x28408) != 0 {
-        return Err(refusal::INDEX_OFFSET_UNSUPPORTED);
-    }
     let prim = regs.get(Space::Uc, 0x242) & 0x3F;
     // Vulkan's restart index is fixed (all ones of the index width) for every topology that has the restart: the strips and fans, and the lists
     // where the device offers primitiveTopologyListRestart (`State::validate` names the device that does not).
@@ -3618,7 +3614,7 @@ impl DrawLane {
         if count == 0 {
             return Ok(None);
         }
-        index_state_ok(regs, width)?;
+        restart_index_ok(regs, width)?;
         let base = c.index_base.checked_add(u64::from(offset) * width).ok_or(hole::ARENA_GAP)?;
         let range = GuestRange { base, len: u64::from(count) * width };
         self.serve_images(cx, range)?;
@@ -3645,7 +3641,7 @@ impl DrawLane {
         if count == 0 {
             return Ok(None);
         }
-        index_state_ok(regs, width)?;
+        restart_index_ok(regs, width)?;
         let range = GuestRange { base, len: u64::from(count) * width };
         self.serve_images(cx, range)?;
         let index = place(cx, range, width, refusal::INDEX_BASE_MISALIGNED, cx.io.arena.submission(c.queue, c.submit))?;
@@ -3738,7 +3734,7 @@ impl DrawLane {
             if c.index_base % width != 0 {
                 return Err(Skip::of(refusal::INDEX_BASE_MISALIGNED));
             }
-            index_state_ok(regs, width)?;
+            restart_index_ok(regs, width)?;
         }
         let sub = cx.io.arena.submission(c.queue, c.submit);
         let args_base = c.draw_indirect_base.checked_add(u64::from(p(0))).ok_or(hole::ARENA_GAP)?;

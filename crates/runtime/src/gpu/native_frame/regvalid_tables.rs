@@ -707,7 +707,7 @@ pub static DRAW_CTX: &[Ent] = &[
     Ent { addr: 0x282d4, gate: Gate::Always, name: "register_unwritten:PA_SC_VPORT_ZMAX_0" },
     Ent { addr: 0x28400, gate: Gate::Always, name: "register_unwritten:VGT_MAX_VTX_INDX" },
     Ent { addr: 0x28404, gate: Gate::Always, name: "register_unwritten:VGT_MIN_VTX_INDX" },
-    Ent { addr: 0x28408, gate: Gate::Indexed, name: "register_unwritten:VGT_INDX_OFFSET" },
+    Ent { addr: 0x28408, gate: Gate::Always, name: "register_unwritten:VGT_INDX_OFFSET" },
     Ent { addr: 0x2840c, gate: Gate::Restart, name: "register_unwritten:VGT_MULTI_PRIM_IB_RESET_INDX" },
     Ent { addr: 0x28414, gate: Gate::ColorAny, name: "register_unwritten:CB_BLEND_RED" },
     Ent { addr: 0x28418, gate: Gate::ColorAny, name: "register_unwritten:CB_BLEND_GREEN" },

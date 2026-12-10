@@ -275,12 +275,17 @@ pub fn plane_samples(zinfo: u32, log2: u32) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// DB_EQAA (0x28804) for a draw that is not multisampled: no named field is set (bits 2:0, 6:4, 10:8, 14:12, 16 to 21, 26:24, 27).
+/// DB_EQAA (0x28804) for a one-sample draw. PAL `gfx9MsaaState.cpp` and RADV
+/// `radv_emit_rasterization_samples` set HIGH_QUALITY_INTERSECTIONS even at 1x,
+/// independently of the sample counts. At 1x the Vulkan rasterizer supplies
+/// the single sample's coverage for either setting of the hint.
 pub fn eqaa_single(word: u32) -> Result<(), &'static str> {
-    if word & EQAA_NAMED != 0 { Err(tr::TARGET_EQAA_UNMODELED) } else { Ok(()) }
+    if word & EQAA_SINGLE_ZERO != 0 { Err(tr::TARGET_EQAA_UNMODELED) } else { Ok(()) }
 }
 
 const EQAA_NAMED: u32 = 0x0F3F_7777;
+const HIGH_QUALITY_INTERSECTIONS: u32 = 1 << 16;
+const EQAA_SINGLE_ZERO: u32 = EQAA_NAMED & !HIGH_QUALITY_INTERSECTIONS;
 
 /// DB_EQAA of a multisampled draw. Values RADV writes for a Vulkan multisample state (`radv_emit_rasterization_samples`, the gfx10.3 branch):
 /// HIGH_QUALITY_INTERSECTIONS (16), INCOHERENT_EQAA_READS (17) and STATIC_ANCHOR_ASSOCIATIONS (20) set; MAX_ANCHOR_SAMPLES (2:0) the log2 of the
@@ -296,7 +301,7 @@ pub fn eqaa_multi(word: u32, log2: u32, log2_anchor: u32) -> Result<u32, &'stati
     if word & 7 != log2_anchor || (word >> 8) & 7 != log2 || (word >> 12) & 7 != log2 {
         return Err(refusal::EQAA_SAMPLES);
     }
-    if word & (1 << 16) == 0 || word & (1 << 20) == 0 {
+    if word & HIGH_QUALITY_INTERSECTIONS == 0 || word & (1 << 20) == 0 {
         return Err(refusal::EQAA_FLAGS);
     }
     Ok((word >> 4) & 7)
@@ -579,11 +584,16 @@ mod tests {
         }
         assert_eq!(decide(&r, 0, true, 0), Ok(Raster::ONE));
         assert_eq!(Raster::default(), Raster::ONE);
-        // DB_EQAA of a single-sample draw: every named field refused, the rest nothing.
-        assert_eq!(eqaa_single(0), Ok(()));
-        assert_eq!(eqaa_single(!EQAA_NAMED), Ok(()));
-        for b in (0..3).chain(4..7).chain(8..11).chain(12..15).chain(16..22).chain(24..28) {
-            assert_eq!(eqaa_single(1 << b), Err(tr::TARGET_EQAA_UNMODELED), "bit {b}");
+        let mut cleared = Regs::fresh();
+        cleared.clear_context();
+        let eqaa = ctx(&cleared, 0x28804);
+        assert_eq!(eqaa, HIGH_QUALITY_INTERSECTIONS);
+        for hint in [0, eqaa] {
+            assert_eq!(eqaa_single(hint), Ok(()));
+            assert_eq!(eqaa_single(hint | !EQAA_NAMED), Ok(()));
+            for b in (0..3).chain(4..7).chain(8..11).chain(12..15).chain(17..22).chain(24..28) {
+                assert_eq!(eqaa_single(hint | (1 << b)), Err(tr::TARGET_EQAA_UNMODELED), "bit {b}");
+            }
         }
     }
 

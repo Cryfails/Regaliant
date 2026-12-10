@@ -126,7 +126,7 @@ pub mod refusal {
     /// DB_SHADER_CONTROL.ALPHA_TO_MASK_DISABLE (bit 11) with DB_ALPHA_TO_MASK.ALPHA_TO_MASK_ENABLE (bit 0) set: alpha to mask is enabled and
     /// disabled for the shader at once; the native alpha to coverage reads the enable alone.
     pub const ALPHA_TO_MASK_DISABLE_WITH_ENABLE: &str = "alpha_to_mask_disable_with_enable";
-    /// DB_EQAA (0x28804) with a named field not zero: the sample configuration of an EQAA surface (anchor samples, iterated samples,
+    /// DB_EQAA (0x28804) with an unsupported field value: the sample configuration of an EQAA surface (anchor samples, iterated samples,
     /// over-rasterization, coverage-to-mask sample counts).
     pub const TARGET_EQAA_UNMODELED: &str = "target_eqaa_unmodeled";
     /// DB_SRESULTS_COMPARE_STATE0 or 1 with ENABLE (bit 24) set while a depth or stencil plane is bound: a stencil-results compare.
@@ -626,8 +626,8 @@ fn draw_fields(regs: &Regs, colors: &[Option<ColorTarget>; MAX_COLOR], facts: &D
     if any_color && (over & (1 << 10) != 0 || over2 & (1 << 7) != 0) {
         return Err(refusal::TARGET_COLOR_KILL_UNMODELED);
     }
-    // DB_EQAA (0x28804): every named field (bits 2:0, 6:4, 10:8, 14:12, 16 to 21, 26:24, 27) clear for a one-sample draw; a multisampled draw's
-    // is `msaa::decide`'s.
+    // DB_EQAA (0x28804): the one-sample rule admits the intersection hint with the EQAA fields clear.
+    // The multisampled draw's settings are checked by `msaa::decide`.
     if log2 == 0 && (any_color || ctx(regs, 0x28040) & 3 != 0 || ctx(regs, 0x28044) & 1 != 0) {
         super::msaa::eqaa_single(ctx(regs, 0x28804))?;
     }
@@ -1149,7 +1149,7 @@ pub(in crate::gpu) struct Field { pub id: &'static str, pub reg: &'static str, p
 
 #[derive(Clone, Copy, Debug)]
 pub(in crate::gpu) enum Disp {
-    /// A decode reads the field and the value reaches a Vulkan word (the reader is named).
+    /// A decode uses the field to construct or validate native drawing state (the reader is named).
     Applied(&'static str),
     /// A value outside what the decode applies is refused by this name (a stopping refusal in `decode`).
     Refused(&'static str),
@@ -1428,7 +1428,7 @@ pub(in crate::gpu) const FIELDS: &[Field] = &[
     Field { id: "ctx-0480", reg: "DB_EQAA", name: "PS_ITER_SAMPLES", addr: 0x28804, count: 1, stride: 0x0, lo: 4, hi: 6, disp: Disp::Refused(refusal::TARGET_EQAA_UNMODELED) },
     Field { id: "ctx-0481", reg: "DB_EQAA", name: "MASK_EXPORT_NUM_SAMPLES", addr: 0x28804, count: 1, stride: 0x0, lo: 8, hi: 10, disp: Disp::Refused(refusal::TARGET_EQAA_UNMODELED) },
     Field { id: "ctx-0482", reg: "DB_EQAA", name: "ALPHA_TO_MASK_NUM_SAMPLES", addr: 0x28804, count: 1, stride: 0x0, lo: 12, hi: 14, disp: Disp::Refused(refusal::TARGET_EQAA_UNMODELED) },
-    Field { id: "ctx-0483", reg: "DB_EQAA", name: "HIGH_QUALITY_INTERSECTIONS", addr: 0x28804, count: 1, stride: 0x0, lo: 16, hi: 16, disp: Disp::Refused(refusal::TARGET_EQAA_UNMODELED) },
+    Field { id: "ctx-0483", reg: "DB_EQAA", name: "HIGH_QUALITY_INTERSECTIONS", addr: 0x28804, count: 1, stride: 0x0, lo: 16, hi: 16, disp: Disp::Applied("msaa::eqaa_single admits either value at 1x (PAL and RADV both set it at 1x), msaa::eqaa_multi requires it for MSAA") },
     Field { id: "ctx-0484", reg: "DB_EQAA", name: "INCOHERENT_EQAA_READS", addr: 0x28804, count: 1, stride: 0x0, lo: 17, hi: 17, disp: Disp::Refused(refusal::TARGET_EQAA_UNMODELED) },
     Field { id: "ctx-0485", reg: "DB_EQAA", name: "INTERPOLATE_COMP_Z", addr: 0x28804, count: 1, stride: 0x0, lo: 18, hi: 18, disp: Disp::Refused(refusal::TARGET_EQAA_UNMODELED) },
     Field { id: "ctx-0486", reg: "DB_EQAA", name: "INTERPOLATE_SRC_Z", addr: 0x28804, count: 1, stride: 0x0, lo: 19, hi: 19, disp: Disp::Refused(refusal::TARGET_EQAA_UNMODELED) },
@@ -2230,7 +2230,7 @@ mod tests {
         let count = |pred: fn(&Disp) -> bool| FIELDS.iter().filter(|f| pred(&f.disp)).count();
         assert_eq!(
             (count(|d| matches!(d, Disp::Applied(_))), count(|d| matches!(d, Disp::Refused(_))), count(|d| matches!(d, Disp::Inert(_)))),
-            (17, 86, 190)
+            (18, 85, 190)
         );
         // Every row has a Mesa name and a stated reason; an inert group has a reason and a source, an owner question has its text.
         for f in FIELDS {
@@ -2777,7 +2777,7 @@ mod tests {
         }
         // (PA_SC_AA_CONFIG's other fields and PS_ITER are checked by the raster table, not here.)
         assert_eq!(decode(&r, all_sel(&r)), Ok(want));
-        // DB_EQAA of a one-sample draw: any named field refuses as it did.
+        // The anchor association flag still refuses for a one-sample draw.
         set(&mut r, 0x28804, 1 << 20);
         assert_eq!(decode(&r, all_sel(&r)), Err(refusal::TARGET_EQAA_UNMODELED));
     }

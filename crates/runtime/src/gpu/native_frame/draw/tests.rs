@@ -808,6 +808,7 @@ fn accept_raster(r: &mut Regs) {
 fn regs_with(base: u64) -> Regs {
     let mut r = Regs::new();
     r.set(Space::Uc, 0x242, 4);
+    set(&mut r, 0x28400, u32::MAX);
     // PA_CL_VTE_CNTL: the viewport transform on (bits 0-5) and VTX_W0_FMT (bit 10), which the raster state table holds at 1.
     set(&mut r, 0x28818, 0x43F);
     accept_raster(&mut r);
@@ -3711,21 +3712,24 @@ fn draw_index_2_is_the_offset_draw_over_the_index_base_it_carries() {
 }
 
 #[test]
-fn cp3resid4_draw_with_cleared_color_control_matches_the_programmed_draw() {
+fn draw_with_clear_image_index_state_and_eqaa_matches_the_programmed_draw() {
     let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let programmed = index_regs(0);
     let mut cleared = programmed.clone();
     let color_control = 0x28808;
-    let color_index = (color_control - 0x28000) / 4;
+    let eqaa = 0x28804;
+    let keep_clear = [0x28400, 0x28404, 0x28408, eqaa, color_control];
     cleared.clear_context();
-    // Replay the fixture's explicit state, leaving CB_COLOR_CONTROL at its AGC clear value.
+    // Bind the fixture's pipeline and attachments, leaving the index transform, EQAA and CB_COLOR_CONTROL at their AGC values.
     for (i, &v) in programmed.ctx.iter().enumerate() {
-        if i as u32 != color_index {
+        if !keep_clear.contains(&(0x28000 + 4 * i as u32)) {
             cleared.set(Space::Ctx, i as u32, v);
         }
     }
-    assert_eq!(cleared.ctx, programmed.ctx);
-    assert!(cleared.proven_addr(color_control));
+    for (addr, value) in keep_clear.into_iter().zip([u32::MAX, 0, 0, 1 << 16, programmed.by_addr(color_control)]) {
+        assert!(cleared.proven_addr(addr), "{addr:#x}");
+        assert_eq!(cleared.by_addr(addr), value, "{addr:#x}");
+    }
 
     let mut ordinary = indexed_rig();
     assert_eq!(ordinary.offset2(&programmed, 64, 0, 6), Verdict::Done);
@@ -3807,15 +3811,20 @@ fn cp3resid_real_indexed_issue_refuses_lost_proof_for_every_draw_form() {
     let mut regs = index_regs(0);
     set(&mut regs, 0x28408, 1);
     assert_eq!(indexed_rig().offset2(&regs, 64, 0, 6), Verdict::Skip(refusal::INDEX_OFFSET_UNSUPPORTED));
+    assert_eq!(indexed_rig().auto(&regs), Verdict::Skip(refusal::INDEX_OFFSET_UNSUPPORTED));
     assert!(matches!(
         indexed_rig().draw(&regs, op::DRAW_INDEX_MULTI_AUTO, &[1, 0], 1, false),
         Verdict::SkipDetail(refusal::DRAW_OPCODE_UNSUPPORTED, _)
     ));
+    regs.unprove_addr(0x28408);
+    let offset_proof = Verdict::Skip("register_unwritten:VGT_INDX_OFFSET");
+    assert_eq!(indexed_rig().auto(&regs), offset_proof);
+    assert_eq!(indexed_rig().array_indirect(&regs, 0x40), offset_proof);
+    set(&mut regs, 0x28408, 0);
     set(&mut regs, 0x28A94, 2);
     let mut rig = indexed_rig();
     assert_eq!(rig.auto(&regs), Verdict::Skip("vgt_state_unproven:VGT_MULTI_PRIM_IB_RESET_EN"));
     regs.unprove_addr(0x28A94);
-    regs.unprove_addr(0x28408);
     assert_eq!(indexed_rig().auto(&regs), Verdict::Done);
     assert_eq!(indexed_rig().array_indirect(&regs, 0x40), Verdict::Done);
 }
@@ -3844,11 +3853,11 @@ fn cp3resid_index_restart_and_zero_only_values_have_named_dispositions() {
         set(&mut regs, 0x28A94, 0);
         assert_eq!(indexed_rig().offset2(&regs, 64, 0, 6), Verdict::Done);
     }
-    for (addr, unproven, bad) in [
-        (0x28400, "register_unwritten:VGT_MAX_VTX_INDX", "vgt_state_unproven:VGT_MAX_VTX_INDX"),
-        (0x28404, "register_unwritten:VGT_MIN_VTX_INDX", "vgt_state_unproven:VGT_MIN_VTX_INDX"),
-        (0x28A14, "register_unwritten:VGT_HOS_CNTL", "vgt_state_unproven:VGT_HOS_CNTL"),
-        (0x30928, "register_unwritten:GE_INDX_OFFSET", "vgt_state_unproven:GE_INDX_OFFSET"),
+    for (addr, accepted, unproven, bad) in [
+        (0x28400, u32::MAX, "register_unwritten:VGT_MAX_VTX_INDX", "vgt_state_unproven:VGT_MAX_VTX_INDX"),
+        (0x28404, 0, "register_unwritten:VGT_MIN_VTX_INDX", "vgt_state_unproven:VGT_MIN_VTX_INDX"),
+        (0x28A14, 0, "register_unwritten:VGT_HOS_CNTL", "vgt_state_unproven:VGT_HOS_CNTL"),
+        (0x30928, 0, "register_unwritten:GE_INDX_OFFSET", "vgt_state_unproven:GE_INDX_OFFSET"),
     ] {
         let mut regs = index_regs(0);
         for bit in 0..32 {
@@ -3857,7 +3866,7 @@ fn cp3resid_index_restart_and_zero_only_values_have_named_dispositions() {
         }
         regs.unprove_addr(addr);
         assert_eq!(indexed_rig().auto(&regs), Verdict::Skip(unproven));
-        assert!(regs.write_by_addr(addr, 0));
+        assert!(regs.write_by_addr(addr, accepted));
         assert_eq!(indexed_rig().auto(&regs), Verdict::Done);
     }
 }

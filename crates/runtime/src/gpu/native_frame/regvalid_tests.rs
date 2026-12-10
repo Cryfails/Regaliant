@@ -168,7 +168,7 @@ fn all_open() -> Regs {
 }
 
 #[test]
-fn cp3resid_indexed_geometry_requires_both_vgt_words() {
+fn cp3resid_geometry_requires_index_identity_and_indexed_draws_require_restart() {
     for opcode in [op::DRAW_INDEX_2, op::DRAW_INDEX_OFFSET_2, op::DRAW_INDEX_INDIRECT, op::DRAW_INDEX_INDIRECT_MULTI] {
         for (addr, reason) in [
             (0x28408, "register_unwritten:VGT_INDX_OFFSET"),
@@ -179,8 +179,9 @@ fn cp3resid_indexed_geometry_requires_both_vgt_words() {
                 put(&mut r, addr, stale);
                 unprove(&mut r, addr);
                 assert_eq!(draw(&r, opcode), Err(reason));
-                assert_eq!(draw(&r, AUTO), Ok(()));
-                assert_eq!(draw(&r, op::DRAW_INDIRECT), Ok(()));
+                let array = if addr == 0x28408 { Err(reason) } else { Ok(()) };
+                assert_eq!(draw(&r, AUTO), array);
+                assert_eq!(draw(&r, op::DRAW_INDIRECT), array);
             }
             put(&mut r, addr, 0);
             assert_eq!(draw(&r, opcode), Ok(()));
@@ -1415,8 +1416,8 @@ fn cp3resid_vgt_proof_follows_clear_set_predication_and_context_restore() {
     for (address, reason) in [
         (0x28400, "register_unwritten:VGT_MAX_VTX_INDX"),
         (0x28404, "register_unwritten:VGT_MIN_VTX_INDX"),
-        (0x28a14, "register_unwritten:VGT_HOS_CNTL"),
         (0x28408, "register_unwritten:VGT_INDX_OFFSET"),
+        (0x28a14, "register_unwritten:VGT_HOS_CNTL"),
         (0x28a94, "register_unwritten:VGT_MULTI_PRIM_IB_RESET_EN"),
     ] {
         assert_eq!(draw(&rig.reader.regs, INDEXED), Err(reason));

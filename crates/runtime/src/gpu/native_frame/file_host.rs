@@ -86,7 +86,7 @@ pub struct Meta {
     /// save has no such file for the frame.
     pub gimg: Vec<Option<super::savefmt::GimgMeta>>,
     /// Per frame: the spans of texture memory that were not mapped and lie in a PRT aperture (`nonres.<i>.<k>=<start hex> <end hex>`):
-    /// non-resident pages, which a GPU read returns zero for.
+    /// non-resident pages (the value of a fetch is not defined by the sources: `prt_nonresident_value_unproven`).
     pub nonres: Vec<Vec<(u64, u64)>>,
     /// Per frame: the metadata surfaces of its targets (`metab.<i>.<k>=<meta hex> <surface hex> dcc|htile`), NFSAVE3.
     pub metab: Vec<Vec<(u64, u64, String)>>,

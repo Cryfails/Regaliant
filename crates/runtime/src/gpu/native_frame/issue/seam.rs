@@ -262,7 +262,7 @@ pub trait Arena {
     /// Not what shaders wrote (that is [`Recorder::read_back`]). For descriptors, program words and detile input.
     fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str>;
     /// [`Arena::read`] for the bytes of a texture: the parts of `r` the save names non-resident (memory not mapped inside a
-    /// partially-resident-texture aperture, `nonres.<i>.<k>`: a GPU read of it returns zero) read as zero. The default is
+    /// partially-resident-texture aperture, `nonres.<i>.<k>`; the value a GPU read of it returns is not defined by the sources) are filled with the engine's zero bytes. The default is
     /// `read` (an arena that has none).
     fn read_texture(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
         self.read(r, out)

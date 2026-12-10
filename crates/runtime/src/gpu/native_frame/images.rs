@@ -148,7 +148,7 @@ pub mod name {
     /// rule cannot serve are named, each by its reason: the memory is not on the device in one buffer, the layout is past the kernel's
     /// 32-bit arithmetic (a layer of 4 GiB or more), or the layer's device address is not a multiple of 4,
     pub const IMAGE_GPU_WRITTEN_RANGE: &str = "image_gpu_written_range";
-    /// bytes the save names non-resident (a partially resident texture's unmapped part reads as zero; the device copy holds other bytes there),
+    /// bytes the save names non-resident (a partially resident texture's unmapped part, whose fetch value no source defines; the device copy holds other bytes there),
     pub const IMAGE_GPU_WRITTEN_NONRESIDENT: &str = "image_gpu_written_nonresident";
     /// a texture over memory the save names non-resident (a PRT aperture's unmapped part) whose fetches are not all proven to read
     /// the zero (`ImageUses::prt_zero_ok`: every fetch a sampler fetch whose S# has `blend_zero_prt`, TFE and LWE clear), or whose

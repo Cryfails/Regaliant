@@ -655,7 +655,7 @@ mod cover_ledger {
     }
 }
 
-/// An arena with non-resident spans: `OneRun` plus the frame's PRT holes, read as the real arena reads them (zero under a span).
+/// An arena with non-resident spans: `OneRun` plus the frame's PRT holes, read as the real arena reads them (the engine's zero bytes under a span).
 struct NonRes {
     run: crate::gpu::native_frame::issue::seam::fakes::OneRun,
     nonres: Vec<(u64, u64)>,

@@ -7,6 +7,8 @@
 //! slots, SIGNALED fences, wait, reset, one-time submit), the all-commands image `barrier`, and the one-queue submit.
 //! Acquire and queue present time come from `vk::present::TIMED`/`present::last_times`.
 
+use super::livepresent::{self, Ticket};
+use super::offscreen::{self, DisplayLayout};
 use super::present::{self, Flip, FlipSink, Mailbox, PresentSink, PresentTimes};
 use crate::gpu::vk::{self, ctx};
 use ash::vk as avk;
@@ -68,6 +70,7 @@ impl Drop for Worker {
 
 fn run(mailbox: Arc<Mailbox>) {
     crate::log::set_thread_name("native-frame-present");
+    super::flipstats::register_thread(super::flipstats::ROLE_PRESENT);
     let mut state = match Clearer::new() {
         Ok(s) => s,
         Err(e) => {
@@ -81,20 +84,40 @@ fn run(mailbox: Arc<Mailbox>) {
     };
     vk::present::TIMED.store(true, std::sync::atomic::Ordering::Relaxed);
     while let Some(flip) = mailbox.take() {
-        if !flip.sized() {
-            present::note_dropped();
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| crate::warn!("native frame: flip {} has display size {}x{}: not presented", flip.ordinal, flip.width, flip.height));
+        // A flip with no display size to show (blank, unsized, oversized) is named, counted and logged once per kind; nothing is presented
+        // for it, so the last picture stays (D200). One relaxed add on this thread.
+        if present::refuse_unshowable(&flip) {
             continue;
         }
-        let ok = match state.clear_and_present(&flip) {
-            Ok(ok) => ok,
-            Err(e) => {
-                crate::error!("native frame: flip {}: {e}", flip.ordinal);
-                false
+        // L4: a flip the live engine copied the display buffer for shows that native image; a flip it made no picture for (nothing wrote the
+        // display surface, `present_not_written`) shows the last native picture again; with no native picture yet, and without a live engine,
+        // the flip is the hue clear as before.
+        let ok = match flip.ticket.or(state.last) {
+            Some(t) => {
+                state.last = Some(t);
+                let shown = state.show(&t);
+                if flip.ticket.is_some() {
+                    if let Some(path) = livepresent::nshot_due() {
+                        match state.shot(&t, &path) {
+                            Ok(()) => crate::info!("native frame: nshot flip {} -> {}", flip.ordinal, path.display()),
+                            Err(e) => crate::error!("native frame: nshot flip {}: {e}", flip.ordinal),
+                        }
+                    }
+                }
+                shown
             }
+            None => match state.clear_and_present(&flip) {
+                Ok(ok) => ok,
+                Err(e) => {
+                    crate::error!("native frame: flip {}: {e}", flip.ordinal);
+                    false
+                }
+            },
         };
         let (acquire_us, present_us) = vk::present::last_times();
+        // (The present call's two blocking parts, by site: the acquire of a swapchain image, and the queue's present.)
+        super::flipstats::blocked(super::flipstats::SITE_PRESENT_ACQUIRE, u64::from(acquire_us) * 1000);
+        super::flipstats::blocked(super::flipstats::SITE_PRESENT_QUEUE, u64::from(present_us) * 1000);
         present::note_present(ok, PresentTimes { acquire_us, present_us }, Instant::now());
     }
     vk::present::TIMED.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -118,6 +141,8 @@ struct Clearer {
     /// Images replaced by a size change, with the present count after which no present still reads them.
     retired: Vec<(Target, u64)>,
     presents: u64,
+    /// The last native picture shown (L4).
+    last: Option<Ticket>,
 }
 
 impl Clearer {
@@ -138,7 +163,7 @@ impl Clearer {
                     c.device.create_fence(&avk::FenceCreateInfo::default().flags(avk::FenceCreateFlags::SIGNALED), None).map_err(|e| format!("fence: {e}"))?,
                 );
             }
-            Ok(Self { pool, cmds, fences, slot: 0, target: None, retired: Vec::new(), presents: 0 })
+            Ok(Self { pool, cmds, fences, slot: 0, target: None, retired: Vec::new(), presents: 0, last: None })
         }
     }
 
@@ -167,7 +192,9 @@ impl Clearer {
         self.slot = (self.slot + 1) % SLOTS;
         let (cmd, fence) = (self.cmds[slot], self.fences[slot]);
         unsafe {
+            let fence_t = Instant::now();
             let waited = c.device.wait_for_fences(&[fence], true, present::FENCE_WAIT.as_nanos() as u64);
+            super::flipstats::blocked_since(super::flipstats::SITE_PRESENT_FENCE, fence_t);
             if waited.is_err() {
                 return Err(format!("the clear's fence did not signal within {:?}: {waited:?}", present::FENCE_WAIT));
             }
@@ -205,6 +232,66 @@ impl Clearer {
             }
         }
         Ok(ok)
+    }
+
+    /// Presents the native image of a ticket: the live engine's copy of the display buffer, in GENERAL (blitted in place), ordered after the
+    /// copy by the queue (`livepresent`). True: the swapchain took the frame.
+    fn show(&mut self, t: &Ticket) -> bool {
+        let ok = vk::present::present(vk::present::Source::Image {
+            image: <avk::Image as avk::Handle>::from_raw(t.image),
+            format: avk::Format::from_raw(t.format),
+            layout: avk::ImageLayout::GENERAL,
+            width: t.width,
+            height: t.height,
+            hdr: false,
+        });
+        self.presents += 1;
+        ok
+    }
+
+    /// `nshot`: the ticket's image read back, converted by its display format (`offscreen::display_rgba8`) and written as a PNG. Test side: its own
+    /// command buffer and fence, waited for here (the worker's thread; the reader never waits for it).
+    fn shot(&mut self, t: &Ticket, path: &std::path::Path) -> Result<(), String> {
+        let c = ctx();
+        let format = avk::Format::from_raw(t.format);
+        let layout = DisplayLayout::of(format).ok_or("not a display format")?;
+        let bytes = 4 * t.width as u64 * t.height as u64;
+        let (buf, mem, ptr) = c.host_buffer(bytes, avk::BufferUsageFlags::TRANSFER_DST)?;
+        let image = <avk::Image as avk::Handle>::from_raw(t.image);
+        let done = (|| unsafe {
+            let cmd = c.device.allocate_command_buffers(&avk::CommandBufferAllocateInfo::default().command_pool(self.pool).command_buffer_count(1)).map_err(|e| format!("shot cmd: {e}"))?[0];
+            let fence = c.device.create_fence(&avk::FenceCreateInfo::default(), None).map_err(|e| format!("shot fence: {e}"))?;
+            let r = (|| {
+                c.device.begin_command_buffer(cmd, &avk::CommandBufferBeginInfo::default().flags(avk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(|e| format!("begin: {e}"))?;
+                // (The same barrier the present's blit takes: the copy's writes visible, GENERAL kept.)
+                barrier(cmd, image, avk::ImageLayout::GENERAL, avk::ImageLayout::GENERAL);
+                let region = avk::BufferImageCopy::default()
+                    .image_subresource(avk::ImageSubresourceLayers { aspect_mask: avk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 })
+                    .image_extent(avk::Extent3D { width: t.width, height: t.height, depth: 1 });
+                c.device.cmd_copy_image_to_buffer(cmd, image, avk::ImageLayout::GENERAL, buf, &[region]);
+                c.device.end_command_buffer(cmd).map_err(|e| format!("end: {e}"))?;
+                c.submit(cmd, &[], &[], fence)?;
+                c.device.wait_for_fences(&[fence], true, present::FENCE_WAIT.as_nanos() as u64).map_err(|e| format!("shot fence wait: {e}"))
+            })();
+            if r.is_ok() {
+                c.device.destroy_fence(fence, None);
+                c.device.free_command_buffers(self.pool, &[cmd]);
+            }
+            r
+        })();
+        let out = done.map(|()| {
+            let raw = unsafe { std::slice::from_raw_parts(ptr, bytes as usize) };
+            offscreen::display_rgba8(layout, raw, t.width, t.height)
+        });
+        // (A buffer the device may still write is kept when the wait failed.)
+        if out.is_ok() {
+            unsafe {
+                c.device.destroy_buffer(buf, None);
+                c.device.free_memory(mem, None);
+            }
+        }
+        let rgba = out?;
+        std::fs::write(path, crate::gpu::png::encode(t.width, t.height, &rgba)).map_err(|e| format!("{}: {e}", path.display()))
     }
 
     /// At stop: waits for the queue's work, then frees everything.

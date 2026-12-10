@@ -431,6 +431,9 @@ impl NativeImages {
         if self.surfaces.get(&base).is_some_and(|e| e.bound_writer == Some((self.frame_no, self.ledger.cmd))) {
             return Err(name::SURFACE_ALIAS);
         }
+        // (Another live queue's call may hold the old image: the copy below is recorded through `image_use`, which makes this queue wait on
+        // the GPU for every other queue's recorded last use of it; the old image is then buried, and a use of it by that call after the
+        // reshape is refused by name, `surface_used_after_reshape`, never sent to an image no one reads.)
         let Some(old) = self.surf_remove(&base) else { return Ok(()) };
         // The copied layers hold what the old image held, so their ledger stays what it was: a clear `create` makes of
         // the new image records every layer, the copied ones too, and would drop a refused writer of one of them.

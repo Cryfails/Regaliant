@@ -15,6 +15,7 @@ use super::name;
 use crate::hle::libs::agc_cmd::op;
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -106,9 +107,23 @@ pub trait Host: Send + Sync {
     fn eop(&self, ctx: u32);
     /// A flip packet reached: queued at the video-out port, shown at its next flip time.
     fn flip(&self, handle: i32, index: i32, arg: i64) -> Result<FlipInfo, i32>;
+    /// A flip packet reached with GPU work of its queue not yet done: queued at the port at once (it holds its buffer and counts towards the
+    /// queue limit) but not shown or reported to the title until `commit_flip(ticket)`. Ok(info, Some(ticket)); a host with no such state queues it
+    /// ready at once (`flip`) and returns no ticket.
+    fn flip_reserved(&self, handle: i32, index: i32, arg: i64) -> Result<(FlipInfo, Option<u64>), i32> {
+        self.flip(handle, index, arg).map(|info| (info, None))
+    }
+    /// The GPU work before a reserved flip is done: the flip may be shown.
+    fn commit_flip(&self, _ticket: u64) {}
+    /// The display buffer `index` names, as the video-out port holds it now (before the flip is queued): what a live engine copies at the
+    /// flip. None: the port knows no such buffer (or this host has none).
+    fn display(&self, _index: i32) -> Option<FlipInfo> {
+        None
+    }
     /// Whether the display buffer is scanned out or queued.
     fn display_busy(&self, handle: i32, index: i32) -> bool;
-    /// The process's flip count after this flip.
+    /// The process's flip count after this flip. (The reader no longer calls it: the sink is given the flip's own receipt ordinal,
+    /// `FlipInfo::display_ordinal`, and `LiveHost` leaves `gpu::FRAMES` to the video-out port's vblank thread.)
     fn note_flip(&self) -> u64;
     /// Called between polls of a wait; `spins` counts the polls so far.
     fn pause(&self, spins: u32);
@@ -117,6 +132,48 @@ pub trait Host: Send + Sync {
     /// A WAIT_REG_MEM packet at `at` on the label `label` for `reference` was reached (`met`: its comparison holds). The
     /// saved-frame tool counts the packets' executions and finds the release the CPU's takes know for the wait that does not pass.
     fn wait_packet(&self, _at: u64, _label: u64, _reference: u64, _met: bool) {}
+}
+
+/// What `LiveCp::stream_words` put in the stream.
+#[derive(Debug, Default)]
+pub struct StreamWords {
+    /// Leading words recorded in the stream (they complete with `batch`).
+    pub recorded: usize,
+    pub batch: Option<u64>,
+    /// Why the words after `recorded` were not recorded.
+    pub refused: Option<&'static str>,
+}
+
+/// M3 (live consumers, `live.rs`): one queue's CP operations that go in its command stream, so that they keep their place
+/// among the GPU work recorded around them (a dispatch's result reaches the words a later copy reads, a label behind the
+/// work it follows). Held by a reader with live consumers only; every other reader runs its CP operations on the CPU.
+pub trait LiveCp: Send + Sync {
+    /// Whether the queue holds recorded GPU work that is not done. A CP operation behind none is run on the CPU as before.
+    fn recording(&self) -> bool;
+    /// WRITE_DATA (or a COPY_DATA of a CPU value) words put in the stream: the stream, at the words' place among the GPU work,
+    /// is their ONE writer, into the game's memory imported in place (the game's CPU sees them when the work is done, as on
+    /// a PC engine). The queue's effect list holds only their book (history, waits, CPU reads) and writes nothing. Until the
+    /// batch is done the arena answers them from its overlay. `recorded` leading words went in the stream; the rest were not
+    /// (`refused`: named, the range is on the book): the caller gives those a CPU effect (words the GPU does not write).
+    fn stream_words(&self, words: &[(u64, u32)], label: Option<(u64, u64, bool)>) -> Result<StreamWords, Stop>;
+    /// Words deferred as a CPU effect that made `batch`: the arena answers them from its overlay until the batch is done.
+    /// `stream`: the words are also written in the stream at their place, for the GPU work recorded after them (a word a
+    /// pending CPU effect of the queue also writes: the CPU effect, in order after that one, is the final writer). Err: the
+    /// stream does not hold them (named; the range is on the book).
+    fn cpu_words(&self, words: &[(u64, u32)], batch: u64, stream: bool) -> Result<(), &'static str>;
+    /// A copy of guest memory in the stream (COPY_DATA, DMA_DATA). Err: not recorded (named; the destination is on the book).
+    fn copy(&self, dst: u64, src: u64, bytes: u64) -> Result<(), &'static str>;
+    /// A fill of guest memory with `value` in the stream (DMA_DATA). Err: not recorded (named).
+    fn fill(&self, dst: u64, value: u32, bytes: u64) -> Result<(), &'static str>;
+    /// The queue's FLIP packet is about to close its batch (L4): the display buffer `info` names is copied into the present ring in this
+    /// batch. The ticket names the image the sink's present shows; None: no picture of this flip (named and counted by the live present).
+    fn before_flip(&self, _info: &FlipInfo) -> Option<super::livepresent::Ticket> {
+        None
+    }
+    /// The queue's FLIP packet was reached (its batch is closed and submitted).
+    fn flip(&self) {}
+    /// A title submission was walked: the holes the live consumers named since the last one are the reader's refusals by name.
+    fn end_submission(&self, _skips: &mut super::Skips) {}
 }
 
 /// Addresses some reader queue has written (labels): tells a timed-out wait on a word another
@@ -224,12 +281,35 @@ impl Host for LiveHost {
         Ok(info)
     }
 
+    fn flip_reserved(&self, handle: i32, index: i32, arg: i64) -> Result<(FlipInfo, Option<u64>), i32> {
+        let receipt = crate::hle::libs::videoout::reserve_flip_receipt(handle, index, arg)?;
+        let mut info = FlipInfo { display_ordinal: receipt.display_ordinal, ..Default::default() };
+        if let Some((b, a)) = crate::hle::libs::videoout::display_buffer(index) {
+            info.address = b.addr;
+            info.width = a.width;
+            info.height = a.height;
+            info.pitch = a.pitch;
+            info.pixel_format = a.pixel_format;
+        }
+        Ok((info, receipt.ticket))
+    }
+
+    fn commit_flip(&self, ticket: u64) {
+        crate::hle::libs::videoout::commit_flip(ticket);
+    }
+
+    fn display(&self, index: i32) -> Option<FlipInfo> {
+        let (b, a) = crate::hle::libs::videoout::display_buffer(index)?;
+        Some(FlipInfo { display_ordinal: 0, address: b.addr, width: a.width, height: a.height, pitch: a.pitch, pixel_format: a.pixel_format })
+    }
+
     fn display_busy(&self, handle: i32, index: i32) -> bool {
         crate::hle::libs::videoout::buffer_busy(handle, index)
     }
 
     fn note_flip(&self) -> u64 {
-        crate::gpu::FRAMES.fetch_add(1, Ordering::Relaxed) + 1
+        // (Reads the count the vblank thread stores when a flip is shown; it no longer adds to it: two writers raced on `FRAMES`.)
+        crate::gpu::FRAMES.load(Ordering::Relaxed)
     }
 
     fn pause(&self, spins: u32) {
@@ -265,6 +345,9 @@ pub struct SparseHost {
     flip_errors: Mutex<Vec<i32>>,
     /// Flips accepted, in order: (handle, index, arg).
     pub flip_log: Mutex<Vec<(i32, i32, i64)>>,
+    /// Receipt ordinals to give the next accepted flips, in order (tests of the sink's flip identity: a foreign enqueue makes a gap); with none
+    /// left the host counts its own flips from 1.
+    pub ordinals: Mutex<std::collections::VecDeque<u64>>,
     /// Display buffers busy (tests of the safe-for-rendering wait): polls left before free.
     busy_polls: Mutex<HashMap<(i32, i32), u32>>,
     /// Ends of the valid and the mapped address ranges (tests of the stream refusals).
@@ -272,6 +355,11 @@ pub struct SparseHost {
     mapped_end: AtomicU64,
     /// Words whose frame-start value is stale (tests of `Host::frame_start_stale`): a write of the walk clears one.
     stale: Mutex<Vec<u64>>,
+    /// Tests of flip readiness: with `reserve_flips` set `flip_reserved` hands out tickets (counting from 1) and logs them in `reserved`; the
+    /// tickets `commit_flip` was called with are logged in `committed`.
+    reserve_flips: std::sync::atomic::AtomicBool,
+    pub reserved: Mutex<Vec<u64>>,
+    pub committed: Mutex<Vec<u64>>,
 }
 
 impl Default for SparseHost {
@@ -285,10 +373,14 @@ impl Default for SparseHost {
             budget: Mutex::new(Duration::ZERO),
             flip_errors: Mutex::new(Vec::new()),
             flip_log: Mutex::new(Vec::new()),
+            ordinals: Mutex::new(std::collections::VecDeque::new()),
             busy_polls: Mutex::new(HashMap::new()),
             valid_end: AtomicU64::new(u64::MAX),
             mapped_end: AtomicU64::new(u64::MAX),
             stale: Mutex::new(Vec::new()),
+            reserve_flips: std::sync::atomic::AtomicBool::new(false),
+            reserved: Mutex::new(Vec::new()),
+            committed: Mutex::new(Vec::new()),
         }
     }
 }
@@ -322,6 +414,11 @@ impl SparseHost {
 
     pub fn set_wait_budget(&self, d: Duration) {
         *self.budget.lock() = d;
+    }
+
+    /// `flip_reserved` gives tickets from now on (a host with a video-out port that can hold a flip back).
+    pub fn set_reserve_flips(&self, on: bool) {
+        self.reserve_flips.store(on, Ordering::Relaxed);
     }
 
     /// The next flips fail with these errors, in order, before one is accepted.
@@ -404,7 +501,12 @@ impl Host for SparseHost {
         }
         self.flip_log.lock().push((handle, index, arg));
         let n = self.flips.fetch_add(1, Ordering::Relaxed) + 1;
-        Ok(FlipInfo { display_ordinal: n, address: 0x4_1000_0000 + 0x10_0000 * index.max(0) as u64, width: 1920, height: 1080, pitch: 1920, pixel_format: 0 })
+        let n = self.ordinals.lock().pop_front().unwrap_or(n);
+        // (As the port answers: index -1 is a blank flip, it names no display buffer.)
+        if index < 0 {
+            return Ok(FlipInfo { display_ordinal: n, ..Default::default() });
+        }
+        Ok(FlipInfo { display_ordinal: n, address: 0x4_1000_0000 + 0x10_0000 * index as u64, width: 1920, height: 1080, pitch: 1920, pixel_format: 0 })
     }
 
     fn display_busy(&self, handle: i32, index: i32) -> bool {
@@ -416,6 +518,21 @@ impl Host for SparseHost {
             }
             _ => false,
         }
+    }
+
+    fn flip_reserved(&self, handle: i32, index: i32, arg: i64) -> Result<(FlipInfo, Option<u64>), i32> {
+        let info = self.flip(handle, index, arg)?;
+        if !self.reserve_flips.load(Ordering::Relaxed) {
+            return Ok((info, None));
+        }
+        let mut r = self.reserved.lock();
+        let ticket = r.len() as u64 + 1;
+        r.push(ticket);
+        Ok((info, Some(ticket)))
+    }
+
+    fn commit_flip(&self, ticket: u64) {
+        self.committed.lock().push(ticket);
     }
 
     fn note_flip(&self) -> u64 {
@@ -440,6 +557,19 @@ pub(super) fn addr64(lo: u32, hi: u32) -> u64 {
     lo as u64 | ((hi as u64 & 0xFFFF_FFFF) << 32)
 }
 
+/// Whether an absolute register byte address lies in one of the three register windows the file holds (context 0x28000.., SH 0xB000.., UCONFIG
+/// 0x30000..; the windows are the file's own sizes, so an address inside one is inside the file).
+pub(super) fn reg_in_windows(a: u32) -> bool {
+    matches!(a, 0x28000..=0x2FFFF | 0xB000..=0xBFFF | 0x30000..=0x3FFFF)
+}
+
+/// The hardware occlusion counter registers (UCONFIG, byte addresses): DB_OCCLUSION_COUNT0..3 LOW/HIGH (0x30f00 to 0x30f1c) and DB_ZPASS_COUNT LOW/HIGH
+/// (0x30ff8, 0x30ffc). The hardware writes them at ZPASS_DONE (Mesa `gfx103.json`, Linux `gc_10_3_0_offset.h`); no packet of the engine measures them
+/// (`occlusion_event_unmodelled`), so a read of one has no value to give.
+pub(super) fn occlusion_counter_reg(a: u32) -> bool {
+    matches!(a, 0x30F00..=0x30F1F | 0x30FF8..=0x30FFF)
+}
+
 /// The WAIT_REG_MEM comparison functions.
 pub(super) fn compare(func: u32, value: u64, reference: u64) -> bool {
     match func & 7 {
@@ -461,6 +591,16 @@ impl Reader {
         self.before_live_cpu_read(addr, len) && self.host.check_read(addr, len, name::CPU_READ_SHADER_WRITTEN)
     }
 
+    fn before_live_cpu_write(&mut self, addr: u64, len: u64) -> bool {
+        if let Some((s, slot)) = &self.spine {
+            if let Err(Stop(n)) = s.before_cpu_write(*slot, addr, len) {
+                self.stop(n, self.cur_packet);
+                return false;
+            }
+        }
+        true
+    }
+
     fn before_live_cpu_read(&mut self, addr: u64, len: u64) -> bool {
         if let Some((s, slot)) = &self.spine {
             if let Err(Stop(n)) = s.before_cpu_read(*slot, addr, len) {
@@ -470,6 +610,60 @@ impl Reader {
         }
         true
     }
+    /// The live engine's CP interface when the queue holds recorded GPU work that is not done (a CP operation then goes in
+    /// the stream, else the CPU runs it as it always did).
+    fn live_recording(&self) -> Option<Arc<dyn LiveCp>> {
+        self.live.as_ref().filter(|l| l.recording()).cloned()
+    }
+
+    /// Words a CP operation writes with a value the CPU holds (a COPY_DATA of an immediate, a register, the clock), behind
+    /// recorded GPU work or other pending work of the queue: see `put_words`.
+    fn live_words(&mut self, words: Vec<(u64, u32)>) {
+        let Some((s, slot)) = self.spine.clone() else {
+            for (a, v) in words {
+                self.host.wr32(a, v);
+            }
+            return;
+        };
+        if let Err(Stop(n)) = self.put_words(&s, slot, words, None) {
+            self.stop(n, self.cur_packet);
+        }
+    }
+
+    /// Words of a live engine's queue. Written at once when nothing of the queue is pending. Else they are deferred: the
+    /// stream is their ONE writer, at their place in the command stream (the game's CPU sees them when the batch is done);
+    /// no CPU effect writes them again, so a game rewrite after the batch is not undone. The words the stream does not
+    /// write keep the CPU effect: those the stream refused (named), and those a CPU effect still pending in the queue writes
+    /// to the same address (the later word must not land ahead of it: the CPU effect stays their final writer, and the
+    /// stream also writes them at their place for the GPU work recorded after them).
+    fn put_words(&mut self, s: &Arc<super::submit::Spine>, slot: usize, words: Vec<(u64, u32)>, label: Option<(u64, u64, bool)>) -> Result<(), Stop> {
+        let mut from = 0;
+        let mut also_stream = false;
+        if let Some(l) = self.live.clone().filter(|_| s.would_defer_words(slot)) {
+            if s.cpu_effect_over(slot, &words) {
+                // The GPU work recorded after these words still reads them from the stream (as before this slice).
+                also_stream = true;
+            } else {
+                let r = l.stream_words(&words, label)?;
+                if let Some(n) = r.refused {
+                    self.skips.note(n);
+                }
+                from = r.recorded;
+                if from == words.len() {
+                    return Ok(());
+                }
+            }
+        }
+        let rest = words[from..].to_vec();
+        let batch = s.write_words(slot, rest.clone(), if from == 0 { label } else { None })?;
+        if let (Some(l), Some(b)) = (&self.live, batch) {
+            if let Err(n) = l.cpu_words(&rest, b, also_stream) {
+                self.skips.note(n);
+            }
+        }
+        Ok(())
+    }
+
     /// WRITE_DATA: to memory (destination 1, 2, 5) or to a register address (0).
     pub(super) fn write_data(&mut self, n: u64, p: &dyn Fn(u64) -> u32) {
         let c = p(0);
@@ -478,6 +672,13 @@ impl Reader {
         let a = addr64(p(1), p(2));
         let count = n.saturating_sub(3);
         self.counts.write_data += 1;
+        // PAL `PM4_PFP_WRITE_DATA` / `PM4_ME_WRITE_DATA` ordinal2: wr_confirm 20 (0 or 1, both defined: the walk's own writes are in order and
+        // an effect behind the queue's batch is read only after it has published), cache_policy 26:25 (lru, stream, noa, bypass: all four
+        // defined cache hints), engine_sel 31:30 (0 micro_engine, 1 prefetch_parser; 2 and 3 are not defined). None of them changes the words written.
+        if c >> 30 > 1 {
+            self.skips.note_detail(name::CP_ENGINE_SEL_UNDEFINED, crate::hle::libs::agc_cmd::op::WRITE_DATA);
+            return;
+        }
         match dst {
             1 | 2 | 5 => {
                 let len = 4 * count.max(1);
@@ -501,8 +702,13 @@ impl Reader {
                     if label.is_some() {
                         self.counts.labels += 1;
                     }
-                    if let Err(Stop(n)) = s.write_words(slot, words, label) {
+                    if let Err(Stop(n)) = self.put_words(&s, slot, words, label) {
                         self.stop(n, self.cur_packet);
+                        return;
+                    }
+                    // A live engine: a deferred word is written by the stream only; its consumers read it from the arena's
+                    // overlay until it is published (so nothing waits for it here).
+                    if self.live.is_some() {
                         return;
                     }
                     // Record-time consumers read guest memory outside the guard: a deferred write is visible to them
@@ -528,7 +734,9 @@ impl Reader {
             0 => {
                 for i in 0..count {
                     let r = (a as u32).wrapping_add(if no_incr { 0 } else { 4 * i as u32 });
-                    self.regs.write_by_addr(r, p(3 + i));
+                    if !self.regs.write_by_addr(r, p(3 + i)) {
+                        self.skips.note_detail(name::REG_BEYOND_FILE, 2);
+                    }
                 }
             }
             other => self.skips.note_detail(name::WRITE_DATA_DST_UNSUPPORTED, other),
@@ -546,13 +754,53 @@ impl Reader {
         self.counts.copies += 1;
         self.counts.copy_data += 1;
         self.spine_note_copy();
+        // PAL `PM4_ME_COPY_DATA` ordinal2: src_cache_policy, dst_cache_policy (all four values defined cache hints), wr_confirm 20 (0 or 1) and
+        // engine_sel 31:30 (0 micro_engine, 1 prefetch_parser; 2 and 3 undefined); pq_exe_status 29 is the compute engine's phase update.
+        if c >> 30 > 1 {
+            self.skips.note_detail(name::CP_ENGINE_SEL_UNDEFINED, crate::hle::libs::agc_cmd::op::COPY_DATA);
+            return;
+        }
+        if (c >> 29) & 1 != 0 {
+            self.skips.note(name::COPY_DATA_PQ_EXE_STATUS);
+            return;
+        }
         if matches!(src, 1 | 2) && !self.host.mapped(src_v, if wide { 8 } else { 4 }) {
             self.skips.note(name::COPY_DATA_SRC_UNREADABLE);
             return;
         }
         if !matches!(src, 0 | 1 | 2 | 5 | 9) {
-            // GDS and performance counters: no proven value; the copy writes 0.
+            // GDS, performance counters, atomic returns and the system clock count: no value is proven for them; nothing is written.
             self.skips.note_detail(name::COPY_DATA_SRC_UNSUPPORTED, src);
+            return;
+        }
+        if src == 0 {
+            if occlusion_counter_reg(src_v as u32) {
+                self.skips.note(name::OCCLUSION_COUNTER_NOT_MEASURED);
+                return;
+            }
+            if !reg_in_windows(src_v as u32) {
+                self.skips.note_detail(name::REG_BEYOND_FILE, 3);
+                return;
+            }
+        }
+        let live = self.live_recording();
+        if let Some(l) = &live {
+            // Memory to memory behind recorded GPU work: a copy in the stream, in its place among them (the CPU would run it
+            // now, ahead of the work before it, and wait for the GPU's writes of its source to read them).
+            if matches!(src, 1 | 2) && matches!(dst, 1 | 2 | 5) {
+                let bytes = if wide { 8 } else { 4 };
+                if !self.host.mapped(dst_a, bytes) {
+                    self.skips.note(name::COPY_DATA_DST_OUTSIDE_MEMORY);
+                    return;
+                }
+                if let Err(n) = l.copy(dst_a, src_v, bytes) {
+                    self.skips.note(n);
+                }
+                return;
+            }
+        }
+        if src == 9 {
+            self.skips.note(name::GPU_CLOCK_UNIT_UNPROVEN);
         }
         let value = match src {
             0 => self.regs.by_addr(src_v as u32) as u64,
@@ -577,14 +825,24 @@ impl Reader {
                     self.skips.note(name::COPY_DATA_DST_OUTSIDE_MEMORY);
                     return;
                 }
-                if wide {
+                // The words go behind the queue's pending effects (a label of an earlier RELEASE_MEM, an earlier WRITE_DATA word) whenever the
+                // reader has a spine, not only behind recorded GPU work: written at once when none is pending (`Spine::write_words`).
+                if live.is_some() || self.spine.is_some() {
+                    let mut words = vec![(dst_a, value as u32)];
+                    if wide {
+                        words.push((dst_a + 4, (value >> 32) as u32));
+                    }
+                    self.live_words(words);
+                } else if wide {
                     self.host.wr64(dst_a, value);
                 } else {
                     self.host.wr32(dst_a, value as u32);
                 }
             }
             0 => {
-                self.regs.write_by_addr(dst_a as u32, value as u32);
+                if !self.regs.write_by_addr(dst_a as u32, value as u32) {
+                    self.skips.note_detail(name::REG_BEYOND_FILE, 2);
+                }
             }
             other => self.skips.note_detail(name::COPY_DATA_DST_UNSUPPORTED, other),
         }
@@ -605,6 +863,13 @@ impl Reader {
         let dst = addr64(p(3), p(4));
         self.counts.dma_data += 1;
         self.spine_note_copy();
+        // PAL `PM4_ME_DMA_DATA` ordinal2: engine_sel 0, src_indirect 1, dst_indirect 2, src_cache_policy 14:13, dst_cache_policy 26:25 (all four
+        // values defined cache hints), cp_sync 31 and ordinal7 raw_wait 30, dis_wc 31 (waits and write-combining hints: the copy is carried out
+        // here before the next packet, ordered behind the queue's pending effects). The two indirect bits are not carried out.
+        if c1 & 6 != 0 {
+            self.skips.note(name::DMA_DATA_INDIRECT_UNMODELLED);
+            return;
+        }
         if bytes == 0 {
             return;
         }
@@ -612,18 +877,37 @@ impl Reader {
             self.skips.note(name::DMA_DATA_DST_REGISTER_OR_GDS);
             return;
         }
+        // PAL `ME_DMA_DATA_dst_sel_enum` 2 `dst_nowhere`: the data goes nowhere.
+        if dst_sel == 2 {
+            return;
+        }
         let dst_len = if daic { 4 } else { bytes };
         if !self.host.mapped(dst, dst_len) {
             self.skips.note(name::DMA_DATA_DST_OUTSIDE_MEMORY);
             return;
         }
+        // The destination range is written only after a pending effect of the queue that writes it has published (a label an earlier RELEASE_MEM or
+        // WRITE_DATA left for the batch): a wait only when one overlaps (`Spine::before_cpu_write`).
+        if !self.before_live_cpu_write(dst, dst_len) {
+            return;
+        }
+        let live = self.live_recording();
         match src_sel {
             2 => {
                 // Fill with the immediate dword.
                 self.counts.fills += 1;
                 let v = src as u32;
                 if daic {
-                    self.host.wr32(dst, v);
+                    if live.is_some() {
+                        self.live_words(vec![(dst, v)]);
+                    } else {
+                        self.host.wr32(dst, v);
+                    }
+                } else if let Some(l) = &live {
+                    // Behind recorded GPU work: in the stream, at its place.
+                    if let Err(n) = l.fill(dst, v, bytes / 4 * 4) {
+                        self.skips.note(n);
+                    }
                 } else {
                     self.host.fill32(dst, v, bytes / 4);
                 }
@@ -633,6 +917,13 @@ impl Reader {
                 let src_len = if saic { 4 } else { bytes };
                 if !self.host.mapped(src, src_len) {
                     self.skips.note(name::DMA_DATA_SRC_OUTSIDE_MEMORY);
+                    return;
+                }
+                if let (Some(l), false, false) = (&live, saic, daic) {
+                    // A plain copy behind recorded GPU work: in the stream, not read and written by the CPU ahead of it.
+                    if let Err(n) = l.copy(dst, src, bytes) {
+                        self.skips.note(n);
+                    }
                     return;
                 }
                 if saic || daic {
@@ -655,10 +946,21 @@ impl Reader {
                 }
             }
             _ => {
-                // A register or GDS source: the register file's value, or 0.
+                // A register or GDS source: named. GDS has no value (nothing is written); a register source writes the register file's value.
                 self.counts.copies += 1;
                 self.skips.note(name::DMA_DATA_SRC_REGISTER_OR_GDS);
-                let v = if sas { self.regs.by_addr(src as u32) } else { 0 };
+                if !sas {
+                    return;
+                }
+                if occlusion_counter_reg(src as u32) {
+                    self.skips.note(name::OCCLUSION_COUNTER_NOT_MEASURED);
+                    return;
+                }
+                if !reg_in_windows(src as u32) {
+                    self.skips.note_detail(name::REG_BEYOND_FILE, 3);
+                    return;
+                }
+                let v = self.regs.by_addr(src as u32);
                 if daic {
                     self.host.wr32(dst, v);
                 } else {
@@ -670,6 +972,14 @@ impl Reader {
 
     /// RELEASE_MEM: the data write (a label or the clock) at once, then the end-of-pipe interrupt.
     pub(super) fn release_mem(&mut self, p: &dyn Fn(u64) -> u32) {
+        // PAL `PM4_ME_RELEASE_MEM` ordinal2: event_type 5:0 (the cache flush and sync kind of the end-of-pipe event: a GPU-internal action a native
+        // engine does with its own barriers), event_index 11:8 (5 end_of_pipe, 6 shader_done: both release at the completion of the work before the
+        // packet), cache_policy 26:25. Another event_index has no layout: the packet is named and not carried out.
+        let event_index = (p(0) >> 8) & 0xF;
+        if event_index != 5 && event_index != 6 {
+            self.skips.note_detail(name::RELEASE_MEM_EVENT_INDEX_UNMODELLED, event_index);
+            return;
+        }
         let data_cntl = p(1);
         let int_sel = (data_cntl >> 24) & 7;
         let data_sel = (data_cntl >> 29) & 7;
@@ -681,7 +991,26 @@ impl Reader {
         if data_sel > 4 {
             self.skips.note(name::RELEASE_MEM_GDS_DATA);
         }
-        let write = matches!(data_sel, 1..=4);
+        // PAL `ME_RELEASE_MEM_data_sel_enum`: 3 send_gpu_clock_counter (the engine's one counter, `Host::clock`), 4 send_system_clock_counter: no
+        // source separates its value or unit from 3, so it writes nothing. `int_sel`: 4 unconditionally_send_int_ctxid is an interrupt like 1 and 2;
+        // 5 and 6 send it on a compare of the word against cmp_data and 7 is undefined: the interrupt is not sent. `dst_sel` (bits 17:16): 0
+        // memory_controller and 1 tc_l2 write the memory; 2 and 3 are GFX11 queue write pointer forms.
+        if data_sel == 4 {
+            self.skips.note(name::RELEASE_MEM_SYSTEM_CLOCK);
+        } else if data_sel == 3 {
+            // The stamp is written (at the completion of the batch), the unit of the count is not defined by any source: named once per stamp.
+            self.skips.note(name::GPU_CLOCK_UNIT_UNPROVEN);
+        }
+        let int_sel_ok = !matches!(int_sel, 5..=7);
+        if !int_sel_ok {
+            self.skips.note_detail(name::RELEASE_MEM_INT_SEL_UNMODELLED, int_sel);
+        }
+        let dst_sel = (p(1) >> 16) & 3;
+        let dst_ok = dst_sel < 2;
+        if !dst_ok {
+            self.skips.note_detail(name::RELEASE_MEM_DST_SEL_UNMODELLED, dst_sel);
+        }
+        let write = matches!(data_sel, 1..=3) && dst_ok;
         if let Some((s, slot)) = self.spine.clone() {
             // Lane S: the label, the clock stamp and the interrupt are effects of the queue's next batch, written by the
             // completion thread once the queue's timeline passes it. Counted here as the step 1 path counts them.
@@ -706,13 +1035,19 @@ impl Reader {
                     }
                 }
             }
-            if int_sel != 0 && int_sel != 3 {
+            if int_sel != 0 && int_sel != 3 && int_sel_ok {
                 self.counts.eop_interrupts += 1;
                 effects.push(Effect::Eop { ctx });
             }
             if !effects.is_empty() {
-                if let Err(Stop(n)) = s.release(slot, effects) {
-                    self.stop(n, self.cur_packet);
+                match s.release(slot, effects) {
+                    // (`DS_HEAP_PROBE`: a frame-done word among the labels is named; a relaxed flag read when off.)
+                    Ok(batch) => {
+                        if write {
+                            crate::heapprobe::word_write(crate::heapprobe::WordStage::Booked, a, data, slot, batch);
+                        }
+                    }
+                    Err(Stop(n)) => self.stop(n, self.cur_packet),
                 }
             }
             return;
@@ -741,7 +1076,7 @@ impl Reader {
                 }
             }
         }
-        if int_sel != 0 && int_sel != 3 {
+        if int_sel != 0 && int_sel != 3 && int_sel_ok {
             self.counts.eop_interrupts += 1;
             self.host.eop(ctx);
         }
@@ -765,29 +1100,44 @@ impl Reader {
         //    `wait_op_cond`.
         //  - engine 0 (micro engine) is defined everywhere; 1 (prefetch parser) only in the graphics ring's packet (the compute
         //    engine's word has bits 9:8 reserved); 2 and 3 are defined by no engine.
+        // Function 7 is not defined (PAL: 0 always, 1 less than, 2 less or equal, 3 equal, 4 not equal, 5 greater or equal, 6 greater than): the
+        // packet is refused at once, no wait budget is spent on a compare that cannot pass. cache_policy 26:25 is a cache hint (all four values
+        // defined), poll_interval (dword 6) a hardware polling rate: the wait is polled on the host's own budget.
+        if func == 7 {
+            self.skip_wait(a, name::WAIT_FUNCTION_UNDEFINED);
+            return Flow::Next;
+        }
         let space = (control >> 4) & 3;
         if space > 1 {
-            self.skips.note(name::WAIT_SPACE_UNKNOWN);
+            self.skip_wait(a, name::WAIT_SPACE_UNKNOWN);
             return Flow::Next;
         }
         match (control >> 6) & 3 {
             0 | 3 => {}
             1 => {
-                self.skips.note(name::WAIT_OP_WRITE_REG);
+                self.skip_wait(a, name::WAIT_OP_WRITE_REG);
                 return Flow::Next;
             }
             _ => {
-                self.skips.note(name::WAIT_OP_COND);
+                self.skip_wait(a, name::WAIT_OP_COND);
                 return Flow::Next;
             }
         }
         let engine = (control >> 8) & 3;
         if engine > 1 || (engine == 1 && self.compute) {
-            self.skips.note(name::WAIT_ENGINE_UNKNOWN);
+            self.skip_wait(a, name::WAIT_ENGINE_UNKNOWN);
             return Flow::Next;
         }
         let mem = space == 1;
         if !mem {
+            if occlusion_counter_reg(a as u32) {
+                self.skips.note(name::OCCLUSION_COUNTER_NOT_MEASURED);
+                return Flow::Next;
+            }
+            if !reg_in_windows(a as u32) {
+                self.skips.note_detail(name::REG_BEYOND_FILE, 3);
+                return Flow::Next;
+            }
             let v = self.regs.by_addr(a as u32) as u64;
             if !compare(func, v & mask, reference & mask) {
                 self.skips.note(name::WAIT_REG_UNMATCHED);
@@ -796,7 +1146,7 @@ impl Reader {
         }
         let bytes = if wide { 8 } else { 4 };
         if !self.host.mapped(a, 8) {
-            self.skips.note(name::WAIT_LABEL_UNREADABLE);
+            self.skip_wait(a, name::WAIT_LABEL_UNREADABLE);
             return Flow::Next;
         }
         if let Some((s, slot)) = self.spine.clone() {
@@ -876,16 +1226,20 @@ impl Reader {
         let index = a(1) as i32;
         let arg = addr64(a(3), a(4)) as i64;
         self.counts.flips += 1;
-        if let Some((s, slot)) = self.spine.clone() {
-            // Lane S: the flip closes the queue's batch and submits everything it holds (the present follows on the same queue).
-            if let Err(Stop(n)) = s.at_flip(slot) {
-                self.stop(n, self.cur_packet);
-                return;
-            }
-        }
         let host = self.host.clone();
-        let mut r = host.flip(handle, index, arg);
-        if r == Err(ERR_FLIP_QUEUE_FULL) {
+        // L4: the flip's picture is copied in the batch this flip closes (nothing without a live engine and a present worker).
+        let ticket = match &self.live {
+            Some(l) => host.display(index).and_then(|info| l.before_flip(&info)),
+            None => None,
+        };
+        // The flip is shown and reported to the title (flip status, buffer busy, vblank pacing) once the GPU work of its queue before it is done,
+        // as the hardware's command processor queues it behind that work: with a spine and work of the queue pending (recorded GPU work, an effect
+        // not yet written, a wait ahead) the flip is reserved at the port now and committed by an end-of-pipe effect of the batch that closes at the
+        // flip (`Effect::FlipReady`); with none pending it is ready at once, as before.
+        let defer = self.spine.as_ref().is_some_and(|(s, slot)| s.would_defer_words(*slot));
+        let reserve = |host: &Arc<dyn Host>| if defer { host.flip_reserved(handle, index, arg) } else { host.flip(handle, index, arg).map(|i| (i, None)) };
+        let mut r = reserve(&host);
+        if r.as_ref().err() == Some(&ERR_FLIP_QUEUE_FULL) {
             if !self.spine_before_block() {
                 return;
             }
@@ -893,31 +1247,56 @@ impl Reader {
             let start = Instant::now();
             let budget = host.wait_budget();
             let mut spins = 0u32;
-            while r == Err(ERR_FLIP_QUEUE_FULL) && !host.shutting_down() {
+            while r.as_ref().err() == Some(&ERR_FLIP_QUEUE_FULL) && !host.shutting_down() {
                 if start.elapsed() >= budget {
                     break;
                 }
                 host.pause(spins);
                 spins = spins.wrapping_add(1);
-                r = host.flip(handle, index, arg);
+                r = reserve(&host);
             }
             let waited = start.elapsed().as_nanos() as u64;
             self.counts.wait_ns += waited;
             self.in_wait_ns += waited;
-            if r == Err(ERR_FLIP_QUEUE_FULL) {
+            if r.as_ref().err() == Some(&ERR_FLIP_QUEUE_FULL) {
                 self.skips.note(name::FLIP_QUEUE_FULL_TIMEOUT);
                 return;
             }
         }
-        match r {
+        if let Some((s, slot)) = self.spine.clone() {
+            // Lane S: the flip's ticket rides the batch it closes (no batch of its own when the open one holds the work), and the flip then closes
+            // the queue's batch and submits everything it holds (the present follows on the same queue).
+            if let Ok((_, Some(ticket))) = &r {
+                match s.after_recorded(slot, Effect::FlipReady { ticket: *ticket }) {
+                    Ok(true) => {}
+                    // The queue held nothing by now: the work before the flip is done.
+                    Ok(false) => host.commit_flip(*ticket),
+                    Err(Stop(n)) => {
+                        self.stop(n, self.cur_packet);
+                        return;
+                    }
+                }
+            }
+            if let Err(Stop(n)) = s.at_flip(slot) {
+                self.stop(n, self.cur_packet);
+                return;
+            }
+        }
+        if let Some(l) = &self.live {
+            l.flip();
+        }
+        match r.map(|(info, _)| info) {
             Ok(info) => {
-                let ordinal = host.note_flip();
+                // D200: the flip's own number is the receipt's (`FlipInfo::display_ordinal`: flips shown plus flips queued, this one included, as the
+                // video-out port gave it), whatever flips another thread (a CPU `sceVideoOutSubmitFlip`) queued before it and however many tries a
+                // full queue took. It is not read from the process-wide `FRAMES` count, which the vblank thread alone writes.
+                let ordinal = info.display_ordinal;
                 let sink = match &self.sink {
                     Some(s) => s.clone(),
                     None => super::current_sink(),
                 };
                 super::note_flip_call();
-                sink.flip(ordinal, info.address, info.width, info.height, info.pixel_format as u32);
+                sink.flip_with(ordinal, info.address, info.width, info.height, info.pixel_format as u32, ticket);
             }
             Err(error) => {
                 if self.skips.count(name::FLIP_FAILED) < 4 {
@@ -947,6 +1326,12 @@ impl Reader {
         true
     }
 
+    /// A wait packet that is not carried out, by name; the walk goes on (`DS_HEAP_PROBE` records it with its queue).
+    fn skip_wait(&mut self, a: u64, n: &'static str) {
+        crate::heapprobe::wait_passed(self.spine.as_ref().map(|(_, slot)| *slot), a, n);
+        self.skips.note(n);
+    }
+
     /// Lane S: WAIT_REG_MEM against guest memory, on the queue's timeline. A wait that cannot be met ends by name.
     fn wait_mem_spine(&mut self, s: &super::submit::Spine, slot: usize, req: WaitReq) -> Flow {
         let start = Instant::now();
@@ -971,6 +1356,8 @@ impl Reader {
                         waited / 1_000_000
                     );
                 }
+                // (`DS_HEAP_PROBE`: a relaxed flag read when off.)
+                crate::heapprobe::wait_passed(Some(slot), req.addr, n);
                 self.skips.note(n);
                 Flow::Next
             }

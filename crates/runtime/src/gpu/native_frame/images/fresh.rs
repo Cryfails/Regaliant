@@ -78,13 +78,18 @@ impl NativeImages {
         }
         let mut n = 0;
         let mut copies = 0u64;
+        // The title's stream-chunk source is not installed: no event can come from its streaming code, so no pure copy is held across
+        // a flip (it is made again at its next use). The copies are held under the named refusal; the row says so.
+        let absent = self.fresh.source_absent();
+        let mut absent_copies = 0u64;
         let bases: Vec<u64> = self
             .surfaces
             .iter()
             .filter(|(b, e)| {
                 if self.is_pure_copy(**b, e) {
-                    let stale = self.fresh_stale(**b, e);
+                    let stale = absent || self.fresh_stale(**b, e);
                     copies += u64::from(!stale);
+                    absent_copies += u64::from(absent);
                     stale
                 } else {
                     let meets = |r: Option<(u64, u64)>| r.is_some_and(|(s, l)| meets_sorted(&gone, s, s.saturating_add(l)));
@@ -103,7 +108,12 @@ impl NativeImages {
         if n > 0 {
             super::super::streamnote::RETIRED_FLIP.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
         }
-        super::super::streamnote::FRESH_UNPROVEN.store(copies, std::sync::atomic::Ordering::Relaxed);
+        super::super::streamnote::HOOK_ABSENT.store(u64::from(absent), std::sync::atomic::Ordering::Relaxed);
+        if absent_copies > 0 {
+            self.fresh.absent_retired += absent_copies;
+            super::super::streamnote::HOOK_ABSENT_RETIRED.fetch_add(absent_copies, std::sync::atomic::Ordering::Relaxed);
+        }
+        super::super::streamnote::FRESH_UNPROVEN.store(copies + absent_copies, std::sync::atomic::Ordering::Relaxed);
         let surfaces = &self.surfaces;
         self.fresh.prune(&|b| surfaces.contains_key(&b));
         self.flip_prune(now);

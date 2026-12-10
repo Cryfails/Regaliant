@@ -901,7 +901,7 @@ fn io(code_hash: u64, bindings: Vec<tr::Binding>, resources: Vec<Resolved>) -> S
         fmt: Default::default(),
         cover: Default::default(),
         writes_memory: Some(false),
-        lod_on: false,
+        lod_feed: None,
         lod_forms: std::sync::Arc::from([]),
         lod_info_at: 0,
         mrtz_alpha: false,
@@ -6375,6 +6375,74 @@ fn a_draw_under_stage_registers_the_engine_has_no_form_for_refuses_by_name() {
 }
 
 mod refill;
+
+fn check_draw_lod_address(kind: tr::Stage) {
+    use super::super::lodfeed::StageLod;
+    use super::super::stagedecode::{DeviceFacts, common_spec_of, translated};
+    use rdna::analysis::{Plan, Ptr, ScalarLoad};
+
+    const FEED: u64 = 0x1234_5678_9abc_def0;
+    let insts = rdna::decode_program(&[0xbf81_0000]).unwrap();
+    let plan = Arc::new(Plan {
+        loads: [(0, 16), (64, 16), (128, 16), (192, 8)].into_iter().map(|(offset, dwords)| ScalarLoad { ptr: Ptr::User(0), offset, dwords }).collect(),
+        ..Plan::default()
+    });
+    let mut spec = common_spec_of(&DeviceFacts::default(), kind);
+    spec.clip_planes = kind == tr::Stage::Vertex;
+    let out = tr::translate(&insts, &plan, &spec).unwrap();
+    let fixed_end = tr::sgpr_data_dwords_bindless(&plan) as usize;
+    let control = if kind == tr::Stage::Vertex { tr::clip_info_offset(&plan, true) } else { tr::presence_info_offset(&plan, true) } as usize;
+    let at = tr::lod_feed_offset(&plan) as usize;
+    assert_eq!(fixed_end + 2, 96, "the undersized compute block at this boundary");
+    assert_eq!(at + 1, 96);
+    let base = vec![0xa5; control + 1];
+    let make_io = |spec| {
+        let decoded = translated(&insts, out.clone(), &plan, 0, 0, spec);
+        StageIo::build(&insts, &decoded, 0, Vec::new(), Vec::new(), Vec::new(), false)
+    };
+    let mut data = base.clone();
+    let plain = make_io(spec.clone());
+    assert!(matches!(put_lod_stage(&plain, kind, true, &mut data, || panic!("plain stage asked for feedback")), StageLod::Off { .. }));
+    assert_eq!(data, base);
+
+    spec.lod_stats = true;
+    let io = make_io(spec);
+    for (feed, standing) in [(FEED, StageLod::On), (0, StageLod::NoFeed)] {
+        let mut data = base.clone();
+        assert_eq!(put_lod_stage(&io, kind, true, &mut data, || feed), standing);
+        assert_eq!(data.len(), at + 2);
+        assert_eq!(data[..at], base);
+        assert_eq!(data[at..], [feed as u32, (feed >> 32) as u32]);
+    }
+    let mut data = base.clone();
+    assert_eq!(put_lod_stage(&io, kind, false, &mut data, || panic!("non-bindless stage asked for feedback")), StageLod::Off { offered: false });
+    assert_eq!(data, base);
+}
+
+#[test]
+fn vertex_lod_address_fits_after_clip_control_at_the_96_dword_boundary() {
+    check_draw_lod_address(tr::Stage::Vertex);
+}
+
+#[test]
+fn fragment_lod_address_fits_after_presence_at_the_96_dword_boundary() {
+    check_draw_lod_address(tr::Stage::Fragment);
+}
+
+#[test]
+fn device_resolved_draw_table_jobs_stay_in_the_declared_fixed_row() {
+    let at = 100;
+    let row_len = tr::IMAGE_TABLE_LEN as usize;
+    for entries in [0, 1, row_len - 1, row_len, row_len + 1, row_len * 2, tr::IMAGE_TABLE_MAX as usize] {
+        let words = vec![resolve::Src::Known(0); entries * 8];
+        let jobs: Vec<_> = draw_table_jobs(&words, at, 7).collect();
+        assert_eq!(jobs.len(), entries.min(row_len));
+        for (i, job) in jobs.iter().enumerate() {
+            assert_eq!((job.out, job.expect), (at + i as u32, 7));
+        }
+    }
+}
+
 /// The info word of a bound T# (`put_lod_info`): a counted T# (word 5 bit 25) with the feedback on gets bank, level count and view minimum LOD in
 /// the stage's data and no taint; a T# that does not count (bit 25 clear, whatever its bank field and other bits hold) leaves the data as it was.
 #[test]
@@ -6410,7 +6478,7 @@ fn lodfeed_a_draw_whose_stage_counts_runs_and_writes_the_info_word() {
         let (vs, ps, named) = textured(0x1000, 0x10_0100);
         let mut ps = ps.unwrap();
         ps.resources[0] = Resolved::Image(Tsharp::decode(&[0x1000, 0, 0, 9 << 28 | 0x924, 0, w5, bank, 0]));
-        ps.lod_on = true;
+        ps.lod_feed = Some(super::super::lodfeed::FeedSlot::at(0));
         ps.lod_forms = Arc::from(vec![ResForm { handled: true, chain: false, image_used: true }, ResForm::default()]);
         *r.script.borrow_mut() = Some(Ok((vs, Some(ps))));
         r.store = Store(Ok(program(named, true)));

@@ -2376,6 +2376,8 @@ pub struct Analysed {
     /// What the program's sampling instructions do with each plan resource, for the LOD feedback (`lodfeed::forms_by_resource`): one entry per
     /// resource, made once for the program.
     pub lod_forms: Vec<super::lodfeed::ResForm>,
+    /// The address slot of a program stored with feedback, found once per analysed program when needed.
+    lod_feed_slot: std::sync::OnceLock<super::lodfeed::FeedSlot>,
     /// The (image, sampler) resource pairs of the program's depth-comparing samples (`compare::compare_pairs`), ascending.
     pub compare_pairs: Vec<(usize, usize)>,
 }
@@ -2510,7 +2512,7 @@ impl SeamCompute {
             let class_agnostic = rdna::translate::class_agnostic_images(&insts, &plan);
             let lod_forms = super::lodfeed::forms_by_resource(&insts, &plan, rdna::translate::Stage::Compute);
             let compare_pairs = compare::compare_pairs(&insts, &plan);
-            return Ok(Arc::new(Analysed { plan, image_uses, fetches, order, fill, copy, unbounded_store, store_levels, stores, fmt, mimg, class_agnostic, lod_forms, compare_pairs }));
+            return Ok(Arc::new(Analysed { plan, image_uses, fetches, order, fill, copy, unbounded_store, store_levels, stores, fmt, mimg, class_agnostic, lod_forms, lod_feed_slot: std::sync::OnceLock::new(), compare_pairs }));
         }
         Err(if read_any { refusal::PGM_HASH_DIFFERS } else { refusal::PGM_UNREADABLE })
     }
@@ -2865,10 +2867,13 @@ impl SeamCompute {
         let guest = Guest { arena: cx.io.arena, stale: &self.stale, unrun: cx.unrun.book(), blanket: true, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax };
 
         // The SGPR block: user data, scalar loads the CPU resolves, resource info, the program's address.
-        let mut block = vec![0u32; (block_dwords as usize + lod.block_extra()).next_multiple_of(4).max(tr::SGPR_DATA_USER as usize)];
+        let feed_slot = lod.translated.then(|| *analysed.lod_feed_slot.get_or_init(|| super::lodfeed::FeedSlot::at(tr::lod_feed_offset(plan))));
+        let dwords = block_dwords as usize;
+        let dwords = feed_slot.map_or(dwords, |slot| slot.block_dwords(dwords));
+        let mut block = vec![0u32; dwords.next_multiple_of(4).max(tr::SGPR_DATA_USER as usize)];
         block[..user.len()].copy_from_slice(&user);
-        if lod.translated {
-            super::lodfeed::put_compute_feed(&mut block, plan, lod.feed(lod_feed.map_or(0, |f| f.0)));
+        if let Some(slot) = feed_slot {
+            slot.write(&mut block, lod.feed(lod_feed.map_or(0, |f| f.0)));
         }
         // A program that reads its buffers by address has the zero page's address in the address block's header (an engine
         // buffer: reads outside a range land there).

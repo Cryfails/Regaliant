@@ -2466,7 +2466,7 @@ mod seam_consumer {
     }
 
 
-    /// image_sample_<form> v[4:7], v[0:1], s[0:7], s[8:11] dmask 0xf dim 2D; buffer_store_dwordx4 v[4:7], v0, s[12:15] idxen; s_endpgm.
+    /// A sample and store followed by 23 dwords of scalar loads from the buffer's base pair s[12:13], so the fixed block is 94 dwords.
     fn sample_program(form: &str) -> Vec<u32> {
         use rdna::tables::{MIMG, MUBUF};
         let op = |t: &[(u16, &str)], n: &str| t.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
@@ -2475,6 +2475,13 @@ mod seam_consumer {
             4 << 8 | 2 << 21,
             (0x38 << 26) | (op(MUBUF, "buffer_store_dwordx4") << 18) | (1 << 13),
             4 << 8 | 3 << 16 | 0x80 << 24,
+            // s_load_dwordx16, x4, x2, x1 into scratch SGPRs, from a part of the buffer the dispatch does not write.
+            0xf410_0806, 0xfa00_0080,
+            0xf408_0806, 0xfa00_00c0,
+            0xf404_0806, 0xfa00_00d0,
+            0xf400_0806, 0xfa00_00d8,
+            // s_waitcnt; s_endpgm.
+            0xbf8c_c07f,
             0xBF81_0000,
         ]
     }
@@ -2528,7 +2535,9 @@ mod seam_consumer {
                 let g = t.gpu.lock();
                 let b = &g.blocks[0];
                 let (feed_at, info_at) = (rdna::translate::lod_feed_offset(&plan) as usize, rdna::translate::res_info_offset(&plan) as usize);
-                assert_eq!(b.len(), (rdna::translate::sgpr_data_dwords_bindless(&plan) as usize + 2).next_multiple_of(4), "{form}: two dwords more for the address");
+                assert_eq!(rdna::translate::sgpr_data_dwords_bindless(&plan) + 2, 96, "the former padded length");
+                assert_eq!(feed_at + 1, 96, "the high word that used to be out of bounds");
+                assert_eq!(b.len(), 100, "{form}: the first four-dword boundary past both address words");
                 assert_eq!((b[feed_at], b[feed_at + 1]), (FEED as u32, (FEED >> 32) as u32), "{form}");
                 assert_eq!(b[info_at], rdna::translate::lodfeed::info_word(bank, 0, 6, 0), "{form} bank {bank}");
                 assert!(g.lod_notes.is_empty(), "{form}: {:?}", g.lod_notes);

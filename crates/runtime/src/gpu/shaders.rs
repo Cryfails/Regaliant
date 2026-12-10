@@ -294,6 +294,8 @@ pub struct Translated {
     /// Per-translation constants the draw path derives from `plan`, `out` and `spec` (`tune
     /// draw_snap`): computed on first use.
     pub derived: std::sync::OnceLock<TrDerived>,
+    /// The translator's LOD feedback address offset, cached by the native draw path when it needs the slot.
+    pub lod_feed_at: std::sync::OnceLock<u32>,
     /// The image resources a draw gives a class dword (`NumClass::Any` forms read it): the plain images no filter or
     /// comparison samples (`rdna::translate::class_agnostic_images`), ascending; found on first use.
     pub agnostic: std::sync::OnceLock<Arc<[usize]>>,
@@ -4249,7 +4251,7 @@ fn translated(insts: &[rdna::Inst], out: Output, plan: &Arc<Plan>, plan_key: u64
         .collect();
     atomic_res.sort_unstable();
     atomic_res.dedup();
-    Translated { out, plan: Arc::clone(plan), key: plan_key ^ spec_hash.rotate_left(1), atomic_res, spec: key_spec, derived: std::sync::OnceLock::new(), agnostic: std::sync::OnceLock::new(), fmt: std::sync::OnceLock::new() }
+    Translated { out, plan: Arc::clone(plan), key: plan_key ^ spec_hash.rotate_left(1), atomic_res, spec: key_spec, derived: std::sync::OnceLock::new(), lod_feed_at: std::sync::OnceLock::new(), agnostic: std::sync::OnceLock::new(), fmt: std::sync::OnceLock::new() }
 }
 
 /// `translate_code_for_spec` keeping neither the translation nor its plan,

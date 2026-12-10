@@ -615,20 +615,28 @@ impl ComputeLod {
     pub fn feed(&self, feed: u64) -> u64 {
         if self.stage == StageLod::On { feed } else { 0 }
     }
-
-    /// Dwords the SGPR block has beyond the fixed layout's for the feedback address: the dword after the stage's clip control or presence
-    /// word (a compute stage has none) and the address's two dwords (`lf`'s `lod_feed_offset`).
-    pub fn block_extra(&self) -> usize {
-        if self.translated { 2 } else { 0 }
-    }
 }
 
-/// Writes the feedback buffer's address into a compute dispatch's SGPR block (`rdna::translate::lod_feed_offset`: the same place a pixel or
-/// vertex stage has it). The block must hold [`ComputeLod::block_extra`] more dwords than the fixed layout.
-pub fn put_compute_feed(block: &mut [u32], plan: &rdna::analysis::Plan, feed: u64) {
-    let at = rdna::translate::lod_feed_offset(plan) as usize;
-    block[at] = feed as u32;
-    block[at + 1] = (feed >> 32) as u32;
+/// The translator's slot for the 64-bit feedback address in a draw or dispatch SGPR block.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct FeedSlot(usize);
+
+impl FeedSlot {
+    pub(super) fn at(offset: u32) -> Self {
+        Self(offset as usize)
+    }
+
+    fn words(self) -> std::ops::Range<usize> {
+        self.0..self.0 + size_of::<u64>() / size_of::<u32>()
+    }
+
+    pub(super) fn block_dwords(self, block_dwords: usize) -> usize {
+        block_dwords.max(self.words().end)
+    }
+
+    pub(super) fn write(self, block: &mut [u32], feed: u64) {
+        block[self.words()].copy_from_slice(&[feed as u32, (feed >> 32) as u32]);
+    }
 }
 
 /// What a counted T# bound to a dispatch gives the dispatch's block: its info word (0: not counted by this dispatch's shader), and the taint noted
@@ -1385,28 +1393,41 @@ mod tests {
     fn a_compute_dispatch_s_standing_follows_its_program_the_buffer_and_the_device() {
         let on = lod(true, 0x7000, true, true);
         assert_eq!(on.stage, StageLod::On);
-        assert_eq!((on.feed(0x7000), on.block_extra()), (0x7000, 2));
+        assert_eq!(on.feed(0x7000), 0x7000);
         // Stored with the feedback, but the engine made no buffer: translated, counts nothing (the shader sees no address).
         let nofeed = lod(true, 0, true, true);
-        assert_eq!((nofeed.stage, nofeed.feed(0), nofeed.block_extra()), (StageLod::NoFeed, 0, 2));
+        assert_eq!((nofeed.stage, nofeed.feed(0)), (StageLod::NoFeed, 0));
         // Stored with it, the device does not offer it (a store of another device): no address, named by what the device lacks.
         let nodev = lod(true, 0x7000, false, true);
         assert_eq!((nodev.stage, nodev.feed(0x7000)), (StageLod::Off { offered: false }, 0));
         // Stored without it: nothing changes (no extra dword, no address).
         let plain = lod(false, 0x7000, true, true);
-        assert_eq!((plain.stage, plain.feed(0x7000), plain.block_extra()), (StageLod::Off { offered: true }, 0, 0));
+        assert_eq!((plain.stage, plain.feed(0x7000)), (StageLod::Off { offered: true }, 0));
     }
 
     #[test]
-    fn the_feed_address_goes_where_a_stage_of_the_fixed_layout_has_it() {
+    fn feed_address_writes_fit_sgpr_blocks_of_every_size_through_200() {
+        use rdna::analysis::{Ptr, ScalarLoad};
+        use rdna::translate as tr;
         let code = program("image_sample_l");
-        let plan = rdna::analysis::analyze(&code, 24, 0);
-        let at = rdna::translate::lod_feed_offset(&plan) as usize;
-        assert_eq!(at as u32, rdna::translate::sgpr_data_dwords_bindless(&plan) + 1);
-        let mut block = vec![0u32; at + 2];
-        put_compute_feed(&mut block, &plan, 0x1234_5678_9ABC_DEF0);
-        assert_eq!((block[at], block[at + 1]), (0x9ABC_DEF0, 0x1234_5678));
-        assert!(block[..at].iter().all(|w| *w == 0), "nothing before the address is touched");
+        let mut plan = rdna::analysis::analyze(&code, 24, 0);
+        for dwords in 0..=200 {
+            plan.loads = vec![ScalarLoad { ptr: Ptr::User(0), offset: 0, dwords }];
+            let fixed_end = tr::sgpr_data_dwords_bindless(&plan);
+            let at = tr::lod_feed_offset(&plan) as usize;
+            let slot = FeedSlot::at(tr::lod_feed_offset(&plan));
+            for base in [dwords as usize, tr::sgpr_data_dwords(&plan) as usize, fixed_end as usize, 200] {
+                let size = slot.block_dwords(base);
+                assert_eq!(size, base.max(at + 2));
+                // Draws use the minimum, dispatches round it to four dwords.
+                for len in [size, size.next_multiple_of(4)] {
+                    let mut block = vec![7; len];
+                    slot.write(&mut block, 0x1234_5678_9ABC_DEF0);
+                    assert_eq!(block[at..at + 2], [0x9ABC_DEF0, 0x1234_5678]);
+                    assert!(block[..at].iter().chain(&block[at + 2..]).all(|&w| w == 7));
+                }
+            }
+        }
     }
 
     #[test]

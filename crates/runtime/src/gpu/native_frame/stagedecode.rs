@@ -1165,7 +1165,7 @@ pub(super) fn translated(insts: &[rdna::Inst], out: Output, plan: &Arc<Plan>, pl
         .collect();
     atomic_res.sort_unstable();
     atomic_res.dedup();
-    Translated { out, plan: Arc::clone(plan), key: plan_key ^ spec_hash.rotate_left(1), atomic_res, spec, derived: std::sync::OnceLock::new(), agnostic: std::sync::OnceLock::new(), fmt: std::sync::OnceLock::new() }
+    Translated { out, plan: Arc::clone(plan), key: plan_key ^ spec_hash.rotate_left(1), atomic_res, spec, derived: std::sync::OnceLock::new(), lod_feed_at: std::sync::OnceLock::new(), agnostic: std::sync::OnceLock::new(), fmt: std::sync::OnceLock::new() }
 }
 
 // ---------------------------------------------------------------------------------------------

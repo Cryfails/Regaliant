@@ -404,9 +404,8 @@ pub struct StageIo {
     /// the depth and stencil tests against a pixel program matters only to one that does (`targets::ps_order`). None: not known (a stage
     /// known only by its analysis, `of_plan`).
     pub writes_memory: Option<bool>,
-    /// The stage's translation carries the LOD feedback (`Spec::lod_stats`, `lodfeed`): a draw writes the feedback buffer's address into its
-    /// SGPR data, each counted image's info word and the LOD values of the samplers a bias or explicit-LOD sample reads.
-    pub lod_on: bool,
+    /// The address slot when the stage was translated with LOD feedback (`Spec::lod_stats`).
+    lod_feed: Option<super::lodfeed::FeedSlot>,
     /// What the stage's sampling instructions do with each plan resource (`lodfeed::forms_by_resource`; empty: it has no image).
     pub lod_forms: std::sync::Arc<[super::lodfeed::ResForm]>,
     /// Dword offset of the image tables' LOD information (`rdna::translate::lod_info_offset`).
@@ -521,7 +520,7 @@ impl StageIo {
             input_limit: None,
             class_agnostic: std::sync::Arc::from([]),
             clip_info: None,
-            fixed_end: tr::sgpr_data_dwords_bindless(plan) as usize,
+            fixed_end: tr::clip_info_offset(plan, true) as usize,
             presence_at: None,
             mrt_split: 0,
             mrt_classes: [0; 8],
@@ -531,7 +530,7 @@ impl StageIo {
             fmt: Default::default(),
             cover: StageCover::Deferred,
             writes_memory: None,
-            lod_on: false,
+            lod_feed: None,
             lod_forms: std::sync::Arc::from([]),
             lod_info_at: tr::lod_info_offset(plan) as usize,
             mrtz_alpha: false,
@@ -564,6 +563,10 @@ impl StageIo {
         level_reach_uses(insts, &tr.plan, &resources, &mut image_uses);
         degamma_uses(insts, &tr.plan, &resources, &mut image_uses);
         let store_form = super::stagedecode::store_form_bindless(&tr.spec);
+        let lod_feed = tr.spec.lod_stats.then(|| {
+            let at = *tr.lod_feed_at.get_or_init(|| tr::lod_feed_offset(&tr.plan));
+            super::lodfeed::FeedSlot::at(at)
+        });
         StageIo {
             code_hash,
             bindings: tr.out.bindings.clone(),
@@ -617,7 +620,7 @@ impl StageIo {
             input_limit: tr.spec.vertex_input_limit,
             class_agnostic: tr.class_agnostic(insts),
             clip_info: tr.spec.clip_planes.then(|| tr::clip_info_offset(&tr.plan, tr.spec.bindless) as usize),
-            fixed_end: tr::sgpr_data_dwords_bindless(&tr.plan) as usize,
+            fixed_end: tr::clip_info_offset(&tr.plan, true) as usize,
             presence_at: (tr.spec.stage == tr::Stage::Fragment).then(|| tr::presence_info_offset(&tr.plan, tr.spec.bindless) as usize),
             mrt_split: (0..8u8).filter(|&n| tr::mrt_multi(&tr.spec.mrt[n as usize]) && tr.out.mrt_mask >> n & 1 != 0).fold(0, |m, n| m | 1 << n),
             mrt_classes: std::array::from_fn(|n| tr::mrt_slot_classes(&tr.spec.mrt[n]).iter().fold(0, |m, &c| m | 1 << c)),
@@ -627,7 +630,7 @@ impl StageIo {
             fmt: tr.format_plan(insts),
             cover: StageCover::Deferred,
             writes_memory: Some(writes_memory),
-            lod_on: tr.spec.lod_stats,
+            lod_feed,
             lod_forms: if tr.plan.resources.iter().any(|r| matches!(r.kind, rdna::analysis::ResKind::Image | rdna::analysis::ResKind::ImageTable)) {
                 std::sync::Arc::from(super::lodfeed::forms_by_resource(insts, &tr.plan, tr.spec.stage))
             } else {
@@ -4584,8 +4587,9 @@ impl DrawLane {
             let mut data = io.sgpr_data.clone();
             let mut sgpr_item = None;
             let mut stage_writes: Vec<DescWrite> = Vec::new();
-            // A bindless program's bind block: the table index of each image and sampler resource, after the SGPR data
-            // the stage was prepared with (`tr::bind_info_offset`); 0 is the null slot.
+            // `stagedecode::sgpr_block` ends at `tr::bind_info_offset`. Its resolved resources match the plan in order and kind,
+            // so the bind rows end at `tr::table_block_offset` and the fixed table rows end at `tr::mip_block_offset`.
+            // Draws refuse mip-selecting storage bindings; a stage's pair rows, if present, still follow the mip block.
             let bind_at = data.len();
             let table_at = bind_at + (tr::BIND_INFO_DWORDS as usize) * io.resources.len();
             if program.bindless {
@@ -4615,7 +4619,7 @@ impl DrawLane {
                 data[at] = pair.presence;
             }
             // The LOD feedback of a stage translated with it (`lodfeed`): the buffer's address and the samplers' LOD values; what the images bound below add.
-            let lod_stage = put_lod_stage(io, if si == 0 { tr::Stage::Vertex } else { tr::Stage::Fragment }, program.bindless, &mut data);
+            let lod_stage = put_lod_stage(io, if si == 0 { tr::Stage::Vertex } else { tr::Stage::Fragment }, program.bindless, &mut data, super::lodfeed::feed_address);
             // A stage that reads its buffers by address has the zero page's address in the address block's header.
             if io.addressing.on {
                 let z = self.dev.zero_page()?;
@@ -4955,13 +4959,10 @@ impl DrawLane {
                     return Err(resolve::refusal::NOT_BINDLESS);
                 }
                 if g.table {
-                    // An image table a shader wrote (the table or its entries): one job per entry, each writing its bindless index
-                    // to its entry of the table block; an entry the device cannot have is the null slot (`Job::table_entry`).
+                    // The draw declared a fixed table row. Jobs write only the entries that row declares to the shader.
                     let expect = program.bindless_slots.iter().find(|(s, r, _)| *s == stage && *r as usize == g.res).map(|b| b.2).ok_or(refusal::STORE_BINDINGS_DIFFER)?;
                     let at_table = (table_at + tr::IMAGE_TABLE_LEN as usize * io.resources[..g.res].iter().filter(|r| matches!(r, Resolved::ImageTable(_))).count()) as u32;
-                    for (k, w) in g.words.chunks(8).enumerate() {
-                        stage_jobs.push(Job::table_entry(w.to_vec(), at_table + k as u32, expect));
-                    }
+                    stage_jobs.extend(draw_table_jobs(&g.words, at_table, expect));
                     continue;
                 }
                 let out = (bind_at + tr::BIND_INFO_DWORDS as usize * g.res) as u32;
@@ -5904,24 +5905,31 @@ fn put_lod_info(io: &StageIo, res: usize, raw: &[u32; 8], at: usize, data: &mut 
     Ok(())
 }
 
+/// Jobs for the fixed table row counted by `TABLE_ROW_LEN`. Excess entries belong to no row of this draw.
+fn draw_table_jobs(words: &[resolve::Src], at: u32, binding: u32) -> impl Iterator<Item = Job> + '_ {
+    words.chunks_exact(8).zip(at..at + tr::IMAGE_TABLE_LEN).map(move |(entry, out)| Job::table_entry(entry.to_vec(), out, binding))
+}
+
 /// A stage translated with the LOD feedback (`Spec::lod_stats`), as a draw gives it its data (`lodfeed`): the feedback buffer's address, the LOD
 /// values of the samplers a bias or explicit-LOD sample reads, and the taints of the images and samplers the device resolves (the CPU cannot see
 /// whether their T# counts). Returns the stage's standing for the images the draw then binds.
-fn put_lod_stage(io: &StageIo, kind: tr::Stage, bindless: bool, data: &mut Vec<u32>) -> super::lodfeed::StageLod {
+fn put_lod_stage(io: &StageIo, kind: tr::Stage, bindless: bool, data: &mut Vec<u32>, feed_address: impl FnOnce() -> u64) -> super::lodfeed::StageLod {
     use super::lodfeed as lod;
     if !bindless {
         return lod::StageLod::Off { offered: false };
     }
     let offered = lod::device_offer().of(kind);
-    let feed = if io.lod_on { lod::feed_address() } else { 0 };
-    let stage = lod::StageLod::of(io.lod_on, feed, offered);
-    if io.lod_on && feed != 0 {
-        let at = io.fixed_end + 1;
-        if data.len() < at + 2 {
-            data.resize(at + 2, 0);
-        }
-        data[at] = feed as u32;
-        data[at + 1] = (feed >> 32) as u32;
+    let translated = io.lod_feed.is_some();
+    let feed = if let Some(slot) = io.lod_feed {
+        let feed = feed_address();
+        data.resize(slot.block_dwords(data.len()), 0);
+        slot.write(data, feed);
+        feed
+    } else {
+        0
+    };
+    let stage = lod::StageLod::of(translated, feed, offered);
+    if feed != 0 {
         for (res, r) in io.resources.iter().enumerate() {
             let Resolved::Sampler(words) = r else { continue };
             if !io.lod_forms.get(res).is_some_and(|f| f.chain) {
@@ -5937,11 +5945,11 @@ fn put_lod_stage(io: &StageIo, kind: tr::Stage, bindless: bool, data: &mut Vec<u
         let form = io.lod_forms.get(g.res).copied().unwrap_or_default();
         match g.kind {
             resolve::Kind::Image => {
-                if let Some(why) = lod::draw_gpu_resolved_image(form, io.lod_on, offered) {
+                if let Some(why) = lod::draw_gpu_resolved_image(form, translated, offered) {
                     lod::taint(why);
                 }
             }
-            resolve::Kind::Sampler if form.chain && io.lod_on => lod::taint(lod::name::SSHARP_GPU_RESOLVED),
+            resolve::Kind::Sampler if form.chain && translated => lod::taint(lod::name::SSHARP_GPU_RESOLVED),
             _ => {}
         }
     }

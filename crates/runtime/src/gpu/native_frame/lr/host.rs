@@ -206,6 +206,14 @@ impl Host for ReplayHost {
     fn non_resident_spans(&self, r: GuestRange) -> Vec<(u64, u64)> {
         self.facts.non_resident_spans(r)
     }
+    // A no-game run's residency is the save's frame-start state: the log of its own mapping at load is no game call and moves nothing; the
+    // save's `mapchg` ranges (the title's changes between the hold and the frame's end) are only counted against the sparse images they meet.
+    fn sparse_follows_map_log(&self) -> bool {
+        false
+    }
+    fn replay_map_changes(&self) -> &[(u64, u64, u64)] {
+        self.save.meta.mapchg.get(self.frame).map_or(&[], |v| v.as_slice())
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -459,6 +467,26 @@ mod tests {
         assert_eq!((game.save_hole(r(0x6100_0000, 4)), game.gpu_image_from(0)), (None, None));
         drop((h, save));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The replay host gives the frame's `mapchg` ranges (counted against the sparse images, never applied) and does not follow the kernel's map
+    /// log; a save with no `mapchg` line gives none, and the game's own host (and the test host) follows the log and has no ranges.
+    #[test]
+    fn the_replay_host_gives_the_frames_map_changes_and_does_not_follow_the_map_log() {
+        let (save, dir) = save_with("lrrhost-mapchg", "mapchg.0.0=3 2000010000 2000011000
+mapchg.0.1=4 2000020000 2000030000
+", true);
+        let h = ReplayHost::over(Arc::new(SparseHost::new()), save.clone(), 0).unwrap();
+        assert_eq!(h.replay_map_changes(), &[(3, 0x2_0000_10000, 0x2_0000_11000), (4, 0x2_0000_20000, 0x2_0000_30000)][..]);
+        assert!(!h.sparse_follows_map_log());
+        let (none, dir2) = save_with("lrrhost-nomapchg", "", true);
+        let n = ReplayHost::over(Arc::new(SparseHost::new()), none.clone(), 0).unwrap();
+        assert!(n.replay_map_changes().is_empty() && !n.sparse_follows_map_log());
+        let (game, test) = (LiveHost::new(), SparseHost::new());
+        assert!(game.replay_map_changes().is_empty() && game.sparse_follows_map_log() && test.replay_map_changes().is_empty() && test.sparse_follows_map_log());
+        drop((h, n, save, none));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 
     /// The worker (`mod.rs`) takes its reader's host and its start seed from `live`, once per thread start, in this order.

@@ -1669,6 +1669,12 @@ pub trait ImageStore {
     fn note_arena_runs(&mut self, n: u32) {
         let _ = n;
     }
+    /// A draw or dispatch is about to run the shader object `handle`, a module that stores a scaled texel buffer format (USCALED, SSCALED)
+    /// through the raw route; the census tool counts each module once per frame (`texel_scaled_store_cvt_rule`). Nothing by default and
+    /// unless the census tool asked.
+    fn note_scaled_store_module(&mut self, handle: u64) {
+        let _ = handle;
+    }
     /// A draw that would have written the surface at `base` was refused or skipped: nothing of it was recorded, so
     /// a later read of the surface is of contents the frame's writer did not produce (named `read_before_write`).
     fn refused_write(&mut self, base: u64) {

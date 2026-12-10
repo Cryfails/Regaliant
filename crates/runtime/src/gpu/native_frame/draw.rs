@@ -4392,9 +4392,17 @@ impl DrawLane {
                             // (A resource whose attributes are raw has one bind word for both forms: its texel accesses are raw too.)
                             let (word, info) = texel_index(program, stage, io, res, r.len, stride, *placed, &limits, &|f, features| raw_attr.is_none() && self.dev.buffer_format_supports(f, features))?;
                             // (A raw texel buffer is read by the resource's device address: the stage has the address block.)
-                            if let TexelWord::Raw { view_refusal, .. } = word {
+                            if let TexelWord::Raw { view_refusal, layout, .. } = word {
                                 if !io.addressing.on {
                                     return Err(view_refusal);
+                                }
+                                // A module that stores a scaled format here is counted once a frame by the census tool
+                                // (`texel_scaled_store_cvt_rule`); else this is a shift and a compare per raw resource.
+                                if super::fmtbuf::raw_is_scaled(layout) && io.fmt.texels.iter().any(|t| t.res == res && t.store) {
+                                    let module = if si == 0 { Some(program.vertex) } else { program.pixel };
+                                    if let Some(m) = module {
+                                        cx.images.note_scaled_store_module(ash::vk::Handle::as_raw(m));
+                                    }
                                 }
                             }
                             let (class_word, index) = match word {

@@ -364,6 +364,10 @@ pub mod name {
     /// Census count, never a refusal: the surfaces (by T# base, once each a frame) read through a linear block-compressed 2D T# with a custom
     /// pitch, whose field the engine takes as texels (`images/linearpitch.rs`, rule 5).
     pub const TEXTURE_LINEAR_BC_PITCH_TEXELS: &str = "texture_linear_bc_pitch_texels";
+    /// Census count, never a refusal (cgimgscaled, owner G391): the modules, once each, of the frame's draws and dispatches that store a
+    /// scaled texel buffer format (USCALED, SSCALED) through the raw route, which converts the float as the ISA's `V_CVT_U32_F32` /
+    /// `V_CVT_I32_F32` do and saturates to the component (`mem::raw_encode`); `fmtbuf::raw_is_scaled`.
+    pub const TEXEL_SCALED_STORE_CVT_RULE: &str = "texel_scaled_store_cvt_rule";
 }
 
 /// The census tool (`--native-replay`) asks every image store for its frame's guest-sync counts (`guestsync::Counts`); the game never calls this,
@@ -1658,6 +1662,7 @@ impl ImageStore for NativeImages {
             (name::DETILE_PIPES_CHIP_WIDE, self.pipes_wide.len() as u64),
             (name::BUFFER_UNBOUNDED_ARENA_RUN, self.arena_runs),
             (name::TEXTURE_LINEAR_BC_PITCH_TEXELS, self.bc_pitch_texels.borrow().len() as u64),
+            (name::TEXEL_SCALED_STORE_CVT_RULE, self.counts.scaled_modules()),
         ]
     }
 
@@ -1665,6 +1670,10 @@ impl ImageStore for NativeImages {
         if self.counts.on() {
             self.arena_runs += u64::from(n);
         }
+    }
+
+    fn note_scaled_store_module(&mut self, handle: u64) {
+        self.counts.note_scaled_module(handle);
     }
 
     fn note_float_module(&mut self, handle: u64) {

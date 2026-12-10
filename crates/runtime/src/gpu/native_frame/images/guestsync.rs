@@ -68,6 +68,9 @@ pub(super) struct Counts {
     merged: std::cell::Cell<u64>,
     /// The layers of depth surfaces a sync gave as the depth plane's plain guest bytes (`image_guest_depth_plane_served`).
     depth: std::cell::Cell<u64>,
+    /// The shader objects (by handle) the frame's draws and dispatches ran that store a scaled texel buffer format through the raw route
+    /// (`texel_scaled_store_cvt_rule`): each module once. Kept only when the tool asked.
+    scaled_modules: std::cell::RefCell<std::collections::BTreeSet<u64>>,
 }
 
 impl Counts {
@@ -88,6 +91,7 @@ impl Counts {
         self.plain.set(0);
         self.merged.set(0);
         self.depth.set(0);
+        self.scaled_modules.get_mut().clear();
     }
 
     /// The layers a sync gave as plain bytes of compressed surfaces this frame (the census row `image_guest_bytes_compressed_as_plain`).
@@ -103,6 +107,18 @@ impl Counts {
     /// The layers of depth surfaces a sync gave as the depth plane's guest bytes this frame (the census row `image_guest_depth_plane_served`).
     pub(super) fn depth(&self) -> u64 {
         self.depth.get()
+    }
+
+    /// A module that stores a scaled texel format by the ISA's float to integer rule (`images::name::TEXEL_SCALED_STORE_CVT_RULE`), once.
+    pub(super) fn note_scaled_module(&self, handle: u64) {
+        if self.on {
+            self.scaled_modules.borrow_mut().insert(handle);
+        }
+    }
+
+    /// The modules `note_scaled_module` counted this frame.
+    pub(super) fn scaled_modules(&self) -> u64 {
+        self.scaled_modules.borrow().len() as u64
     }
 
     /// Whether the counts are kept this frame.
@@ -965,6 +981,28 @@ mod tests {
         s.bc_pitch_texels.get_mut().clear(); // (`begin_frame` does this with the other counts)
         assert_eq!(row(&s), Some(0));
         assert_eq!(name::TEXTURE_LINEAR_BC_PITCH_TEXELS, "texture_linear_bc_pitch_texels");
+        done(s);
+    }
+
+    /// The census row `texel_scaled_store_cvt_rule`: the modules a frame ran that store a scaled texel format through the raw route, once each by
+    /// handle, only when the census tool asked, from zero each frame.
+    #[test]
+    fn the_scaled_store_row_counts_each_module_once_a_frame_and_only_when_asked() {
+        let row = |s: &NativeImages| s.census_names().into_iter().find(|(n, _)| *n == name::TEXEL_SCALED_STORE_CVT_RULE).map(|(_, c)| c);
+        let (mut s, _a, _ss) = store(|_| {});
+        s.counts.on = false;
+        s.note_scaled_store_module(7);
+        assert_eq!(row(&s), None, "nothing is kept or printed unless the census tool asked");
+        s.counts.on = true;
+        assert_eq!(row(&s), Some(0), "the row is always printed when asked, with its count");
+        for h in [7, 7, 9, 7, 9] {
+            s.note_scaled_store_module(h);
+        }
+        assert_eq!(row(&s), Some(2), "two modules, however many commands ran them");
+        s.counts.new_frame(); // (`begin_frame` does this)
+        s.counts.on = true;
+        assert_eq!(row(&s), Some(0));
+        assert_eq!(name::TEXEL_SCALED_STORE_CVT_RULE, "texel_scaled_store_cvt_rule");
         done(s);
     }
 

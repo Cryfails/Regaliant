@@ -2467,6 +2467,9 @@ pub(super) trait Alu {
     /// `c ? x : y` of two 32-bit integers / of two floats.
     fn a_sel(&mut self, c: Self::W, x: Self::W, y: Self::W) -> R<Self::W>;
     fn a_self(&mut self, c: Self::W, x: Self::W, y: Self::W) -> R<Self::W>;
+    /// `then(self)` when `c` holds, else `other`: a structured branch (the shader's `OpSelectionMerge` and `OpBranchConditional`, the result an
+    /// `OpPhi`), so the work of `then` is not run by an invocation whose `c` is false. `then` is straight arithmetic of its captured values.
+    fn a_when(&mut self, c: Self::W, then: &mut dyn FnMut(&mut Self) -> R<Self::W>, other: Self::W) -> R<Self::W>;
     /// The float of the integer's bits / the integer of the float's bits.
     fn a_bitf(&mut self, x: Self::W) -> R<Self::W>;
     fn a_bitu(&mut self, x: Self::W) -> R<Self::W>;
@@ -2476,6 +2479,10 @@ pub(super) trait Alu {
     fn a_s2f(&mut self, x: Self::W) -> R<Self::W>;
     fn a_f2u(&mut self, x: Self::W) -> R<Self::W>;
     fn a_f2s(&mut self, x: Self::W) -> R<Self::W>;
+    /// `x >= y` of two floats (ordered: false for a NaN).
+    fn a_fge(&mut self, x: Self::W, y: Self::W) -> R<Self::W>;
+    /// Whether the float `x` is a NaN, from its bits (`alu::nan_bits`: a driver free to assume no NaNs may fold `OpIsNan`).
+    fn a_isnan(&mut self, x: Self::W) -> R<Self::W>;
     fn a_fmul(&mut self, x: Self::W, y: Self::W) -> R<Self::W>;
     fn a_fdiv(&mut self, x: Self::W, y: Self::W) -> R<Self::W>;
     fn a_fmax(&mut self, x: Self::W, y: Self::W) -> R<Self::W>;
@@ -2544,6 +2551,19 @@ impl Alu for T<'_> {
     fn a_self(&mut self, c: Word, x: Word, y: Word) -> R<Word> {
         e(self.b.select(self.t.f32, None, c, x, y))
     }
+    fn a_when(&mut self, c: Word, then: &mut dyn FnMut(&mut Self) -> R<Word>, other: Word) -> R<Word> {
+        let head = self.current_label()?;
+        let (merge, body) = (self.b.id(), self.b.id());
+        ok(self.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
+        ok(self.b.branch_conditional(c, body, merge, []))?;
+        e(self.b.begin_block(Some(body)))?;
+        let v = then(self)?;
+        // (The phi names the block `then` ends in, as the branch above it names the one it began in.)
+        let end = self.current_label()?;
+        ok(self.b.branch(merge))?;
+        e(self.b.begin_block(Some(merge)))?;
+        e(self.b.phi(self.t.u32, None, [(v, end), (other, head)]))
+    }
     fn a_bitf(&mut self, x: Word) -> R<Word> {
         e(self.b.bitcast(self.t.f32, None, x))
     }
@@ -2563,6 +2583,12 @@ impl Alu for T<'_> {
     fn a_f2s(&mut self, x: Word) -> R<Word> {
         let i = e(self.b.convert_f_to_s(self.t.i32, None, x))?;
         e(self.b.bitcast(self.t.u32, None, i))
+    }
+    fn a_fge(&mut self, x: Word, y: Word) -> R<Word> {
+        e(self.b.f_ord_greater_than_equal(self.t.bool_, None, x, y))
+    }
+    fn a_isnan(&mut self, x: Word) -> R<Word> {
+        super::alu::nan_bits(self, x)
     }
     fn a_fmul(&mut self, x: Word, y: Word) -> R<Word> {
         e(self.b.f_mul(self.t.f32, None, x, y))
@@ -2700,6 +2726,43 @@ pub(super) fn small_float_encode<A: Alu>(a: &mut A, vbits: A::W, mb: A::W) -> R<
     a.a_sel(isnan, nanv, r)
 }
 
+/// `V_CVT_U32_F32` (RDNA 2 ISA, VOP1 opcode 7): "Convert from a single-precision float to an unsigned integer. 1ULP accuracy, out-of-range
+/// floating point values (including infinity) saturate. NaN is converted to 0", `D.u = (unsigned)S0.f` (truncation toward zero). The one
+/// body of the instruction (`alu.rs`) and of the store of a USCALED component (`raw_encode`). A value below 0 gives 0; 2^32 and above
+/// (infinity too) give 0xffffffff (NClamp's bound alone gives 0xffffff00); a NaN gives 0, tested on the source's bits.
+pub(super) fn cvt_u32_f32<A: Alu>(a: &mut A, x: A::W) -> R<A::W> {
+    let z = a.a_f(0.0);
+    let mx = a.a_f(4294967040.0);
+    let c = a.a_nclamp(x, z, mx)?;
+    let cv = a.a_f2u(c)?;
+    let top = a.a_f(4294967296.0);
+    let over = a.a_fge(x, top)?;
+    let all = a.a_u(u32::MAX);
+    let cv = a.a_sel(over, all, cv)?;
+    let n = a.a_isnan(x)?;
+    let zu = a.a_u(0);
+    a.a_sel(n, zu, cv)
+}
+
+/// `V_CVT_I32_F32` (RDNA 2 ISA, VOP1 opcode 8): "Convert from a single-precision float to a signed integer. 1ULP accuracy, out-of-range
+/// floating point values (including infinity) saturate. NaN is converted to 0". `x` is the value converted (the source itself, or the
+/// source rounded by the `v_cvt_rpi_i32_f32` and `v_cvt_flr_i32_f32` forms) and `src` the source whose bits are tested for a NaN. -2^31
+/// and below give 0x80000000, 2^31 and above (infinity too) 0x7fffffff (NClamp's bound alone gives 0x7fffff80), a NaN 0 (the D3D rule).
+/// The one body of the instructions (`alu.rs`) and of the store of an SSCALED component (`raw_encode`).
+pub(super) fn cvt_i32_f32<A: Alu>(a: &mut A, x: A::W, src: A::W) -> R<A::W> {
+    let lo = a.a_f(-2147483648.0);
+    let hi = a.a_f(2147483520.0);
+    let c = a.a_nclamp(x, lo, hi)?;
+    let cv = a.a_f2s(c)?;
+    let top = a.a_f(2147483648.0);
+    let over = a.a_fge(x, top)?;
+    let imax = a.a_u(0x7fff_ffff);
+    let cv = a.a_sel(over, imax, cv)?;
+    let n = a.a_isnan(src)?;
+    let z = a.a_u(0);
+    a.a_sel(n, z, cv)
+}
+
 /// The register value of one component of a raw texel buffer element (`raw`: its `width` bits, zero extended) of number format `kind`
 /// (`fmtplan::RawKind`): the 32-bit float or integer bits a buffer format load returns. Vulkan, "Conversion from Normalized
 /// Fixed-Point to Floating-Point": unorm `c / (2^b - 1)`, snorm `max(c / (2^(b-1) - 1), -1)`; the scaled formats are the integer converted to
@@ -2748,7 +2811,11 @@ pub(super) fn raw_decode<A: Alu>(a: &mut A, raw: A::W, width: A::W, kind: A::W) 
 /// `f * (2^b - 1)` to the closest integer, snorm clamps to [-1, 1] and takes `f * (2^(b-1) - 1)` to the closest (round to nearest, ties
 /// to even; a NaN is taken as 0); a float one is the half (`PackHalf2x16`), the single or the unsigned 11 or 10-bit float
 /// (`small_float_encode`); an integer one keeps the low `b` bits of the integer (a value outside the format's range is not defined by
-/// Vulkan or the RDNA 2 ISA; every value inside it is exact). The scaled formats are not stored (`fmtbuf::refusal::TEXEL_SCALED_STORE_UNDEFINED`).
+/// Vulkan or the RDNA 2 ISA; every value inside it is exact). A scaled one (USCALED, SSCALED) takes the conversion of the instruction that
+/// makes an integer of a float, `cvt_u32_f32` or `cvt_i32_f32` (RDNA 2 ISA, V_CVT_U32_F32 and V_CVT_I32_F32: truncation toward zero, a
+/// value out of the 32-bit range saturates, a NaN is 0), then saturates to the component's width (USCALED: `0..2^b - 1`, SSCALED:
+/// `-2^(b-1)..2^(b-1) - 1`) and packs as the UINT or SINT twin. Vulkan defines a scaled format only as an integer converted to a float
+/// (its vertex input: "Fetching Vertex Input Attribute"), so the store's float to integer rule is the translator's own, best evidence.
 pub(super) fn raw_encode<A: Alu>(a: &mut A, vbits: A::W, width: A::W, kind: A::W) -> R<A::W> {
     let k32 = a.a_u(32);
     let un = a.a_sub(k32, width)?;
@@ -2780,8 +2847,38 @@ pub(super) fn raw_encode<A: Alu>(a: &mut A, vbits: A::W, width: A::W, kind: A::W
     let is16 = a.a_eq(width, k16)?;
     let float = a.a_sel(is16, half, small)?;
     let float = a.a_sel(is32, vbits, float)?;
-    // (Kinds 2 and 3, the scaled ones, are refused before a store: they take the integer's bits here and are never run.)
-    let cands = [unorm, snorm, int, int, int, int, float];
+    // The scaled ones (kinds 2 and 3): the float to integer instruction's conversion, then the component's range. About 40 instructions a
+    // component, so they are in a branch that a store of any other kind skips: the kind is the bind word's field (read from the command's
+    // SGPR data at a constant index, `raw_texel_access`), the same for every invocation of a draw or of a workgroup, so the branch is uniform
+    // and costs a store of a kind that is not scaled the shift and compare of the test and the branch itself. (The branch is also right
+    // where the word differs between invocations: each takes the value its own word names.) The result is the same in every case.
+    let one_k = a.a_u(1);
+    let high = a.a_shr(kind, one_k)?;
+    let is_scaled = a.a_eq(high, one_k)?;
+    let zero_u = a.a_u(0);
+    let scaled = a.a_when(
+        is_scaled,
+        &mut |a| {
+            let uscaled = cvt_u32_f32(a, vf)?;
+            let uscaled = a.a_umin(uscaled, mask)?;
+            let sconv = cvt_i32_f32(a, vf, vf)?;
+            let (hi, bias) = (smax, a.a_u(0x8000_0000));
+            let zero_u = a.a_u(0);
+            let lo = a.a_add(smax, one_u)?;
+            let lo = a.a_sub(zero_u, lo)?;
+            let (sb, hib, lob) = (a.a_add(sconv, bias)?, a.a_add(hi, bias)?, a.a_add(lo, bias)?);
+            let over = a.a_gt(sb, hib)?;
+            let under = a.a_lt(sb, lob)?;
+            let sscaled = a.a_sel(over, hi, sconv)?;
+            let sscaled = a.a_sel(under, lo, sscaled)?;
+            let sscaled = a.a_and(sscaled, mask)?;
+            let two = a.a_u(2);
+            let is_u = a.a_eq(kind, two)?;
+            a.a_sel(is_u, uscaled, sscaled)
+        },
+        zero_u,
+    )?;
+    let cands = [unorm, snorm, scaled, scaled, int, int, float];
     let mut v = cands[6];
     for c in (0..6u32).rev() {
         let cc = a.a_u(c);
@@ -2804,6 +2901,21 @@ pub(super) mod eval {
     }
 
     pub struct Ev;
+
+    thread_local! {
+        static OPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Counts `n` shader instructions of the conversion being evaluated (one for each operation of the `Alu` trait but the constants; a
+    /// structured branch is four: the merge, the conditional branch, the branch to the merge and the phi).
+    fn tick(n: u64) {
+        OPS.with(|c| c.set(c.get() + n));
+    }
+
+    /// The instructions the conversions evaluated on this thread so far have run.
+    pub fn ops() -> u64 {
+        OPS.with(|c| c.get())
+    }
 
     impl V {
         fn u(self) -> u32 {
@@ -2865,95 +2977,142 @@ pub(super) mod eval {
             V::F(v)
         }
         fn a_add(&mut self, x: V, y: V) -> R<V> {
+            tick(1);
             Ok(V::U(x.u().wrapping_add(y.u())))
         }
         fn a_sub(&mut self, x: V, y: V) -> R<V> {
+            tick(1);
             Ok(V::U(x.u().wrapping_sub(y.u())))
         }
         fn a_shl(&mut self, x: V, y: V) -> R<V> {
+            tick(1);
             Ok(V::U(x.u().checked_shl(y.u()).unwrap_or(0)))
         }
         fn a_shr(&mut self, x: V, y: V) -> R<V> {
+            tick(1);
             Ok(V::U(x.u().checked_shr(y.u()).unwrap_or(0)))
         }
         fn a_sar(&mut self, x: V, y: V) -> R<V> {
+            tick(1);
             Ok(V::U(((x.u() as i32) >> y.u().min(31)) as u32))
         }
         fn a_and(&mut self, x: V, y: V) -> R<V> {
+            tick(1);
             Ok(V::U(x.u() & y.u()))
         }
         fn a_or(&mut self, x: V, y: V) -> R<V> {
+            tick(1);
             Ok(V::U(x.u() | y.u()))
         }
         fn a_eq(&mut self, x: V, y: V) -> R<V> {
+            tick(1);
             Ok(V::B(x.u() == y.u()))
         }
         fn a_ne(&mut self, x: V, y: V) -> R<V> {
+            tick(1);
             Ok(V::B(x.u() != y.u()))
         }
         fn a_lt(&mut self, x: V, y: V) -> R<V> {
+            tick(1);
             Ok(V::B(x.u() < y.u()))
         }
         fn a_gt(&mut self, x: V, y: V) -> R<V> {
+            tick(1);
             Ok(V::B(x.u() > y.u()))
         }
         fn a_ge(&mut self, x: V, y: V) -> R<V> {
+            tick(1);
             Ok(V::B(x.u() >= y.u()))
         }
         fn a_lor(&mut self, x: V, y: V) -> R<V> {
+            tick(1);
             Ok(V::B(x.b() || y.b()))
         }
         fn a_land(&mut self, x: V, y: V) -> R<V> {
+            tick(1);
             Ok(V::B(x.b() && y.b()))
         }
         fn a_sel(&mut self, c: V, x: V, y: V) -> R<V> {
+            tick(1);
             Ok(V::U(if c.b() { x.u() } else { y.u() }))
         }
         fn a_self(&mut self, c: V, x: V, y: V) -> R<V> {
+            tick(1);
             Ok(V::F(if c.b() { x.f() } else { y.f() }))
         }
+        fn a_when(&mut self, c: V, then: &mut dyn FnMut(&mut Self) -> R<V>, other: V) -> R<V> {
+            // (The branch's own instructions: the selection merge, the conditional branch, the branch to the merge and the phi.)
+            tick(4);
+            if c.b() {
+                then(self)
+            } else {
+                Ok(other)
+            }
+        }
         fn a_bitf(&mut self, x: V) -> R<V> {
+            tick(1);
             Ok(V::F(f32::from_bits(x.u())))
         }
         fn a_bitu(&mut self, x: V) -> R<V> {
+            tick(1);
             Ok(V::U(x.f().to_bits()))
         }
         fn a_u2f(&mut self, x: V) -> R<V> {
+            tick(1);
             Ok(V::F(x.u() as f32))
         }
         fn a_s2f(&mut self, x: V) -> R<V> {
+            tick(1);
             Ok(V::F(x.u() as i32 as f32))
         }
         fn a_f2u(&mut self, x: V) -> R<V> {
+            tick(1);
             Ok(V::U(x.f() as u32))
         }
         fn a_f2s(&mut self, x: V) -> R<V> {
+            tick(1);
             Ok(V::U(x.f() as i32 as u32))
         }
+        fn a_fge(&mut self, x: V, y: V) -> R<V> {
+            tick(1);
+            Ok(V::B(x.f() >= y.f()))
+        }
+        fn a_isnan(&mut self, x: V) -> R<V> {
+            tick(1);
+            Ok(V::B(x.f().is_nan()))
+        }
         fn a_fmul(&mut self, x: V, y: V) -> R<V> {
+            tick(1);
             Ok(V::F(x.f() * y.f()))
         }
         fn a_fdiv(&mut self, x: V, y: V) -> R<V> {
+            tick(1);
             Ok(V::F(x.f() / y.f()))
         }
         fn a_fmax(&mut self, x: V, y: V) -> R<V> {
+            tick(1);
             Ok(V::F(x.f().max(y.f())))
         }
         fn a_nclamp(&mut self, x: V, lo: V, hi: V) -> R<V> {
+            tick(1);
             let (x, lo, hi) = (x.f(), lo.f(), hi.f());
             let m = if x.is_nan() { lo } else { x.max(lo) };
             Ok(V::F(m.min(hi)))
         }
         fn a_round_even(&mut self, x: V) -> R<V> {
+            tick(1);
             Ok(V::F(x.f().round_ties_even()))
         }
         fn a_unpack_half(&mut self, x: V) -> R<V> {
+            tick(1);
             Ok(V::F(half_decode(x.u() & 0xFFFF)))
         }
         fn a_pack_half(&mut self, x: V) -> R<V> {
+            tick(1);
             Ok(V::U(half_encode(x.f()) & 0xFFFF))
         }
         fn a_umin(&mut self, x: V, y: V) -> R<V> {
+            tick(1);
             Ok(V::U(x.u().min(y.u())))
         }
     }

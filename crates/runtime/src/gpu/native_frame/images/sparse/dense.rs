@@ -304,11 +304,23 @@ struct MsJob {
 /// the buffer's bytes as the float, so zero bytes are 0.0; `fill` writes the creation's depth the same way), the stencil plane of a
 /// stencil-only image, the colour plane of any other. The stencil plane of a depth-stencil image keeps what it held.
 pub fn copy_aspect(format: vk::Format, aspect: vk::ImageAspectFlags) -> vk::ImageAspectFlags {
-    if old::is_depth(format) && aspect.contains(vk::ImageAspectFlags::DEPTH) {
+    if vkformat::image_aspects(format) != vk::ImageAspectFlags::COLOR && aspect.contains(vk::ImageAspectFlags::DEPTH) {
         vk::ImageAspectFlags::DEPTH
     } else {
         aspect
     }
+}
+
+pub(in crate::gpu::native_frame::images) fn check_map_copy_queue(aspects: vk::ImageAspectFlags, graphics_queue: bool) -> Result<(), &'static str> {
+    // VUID-vkCmdCopyBufferToImage-commandBuffer-07739: on a non-graphics
+    // family without maintenance10, the mask "must not be
+    // VK_IMAGE_ASPECT_DEPTH_BIT or VK_IMAGE_ASPECT_STENCIL_BIT".
+    // The native recorder offers no ordered handoff of this upload to a
+    // graphics command buffer in the middle of the consuming batch.
+    if !graphics_queue && aspects.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL) {
+        return Err(name::IMAGE_MAP_DEPTH_STENCIL_COPY_QUEUE);
+    }
+    Ok(())
 }
 
 pub(super) fn check_copy_depth_range(
@@ -426,7 +438,14 @@ impl NativeImages {
                 refused.push((*base, why));
                 continue;
             }
-            jobs.push(Job { base: *base, image: e.image, aspect, zero: zero_plan(layout, &d.mips, &zero), zeroed: zero.len() as u32, staging, refill: regions, refilled: read.len() as u32, unread, spans: now, area: (e.width, e.height), ms: None });
+            let zero_plan = zero_plan(layout, &d.mips, &zero);
+            if !zero_plan.regions.is_empty() || !regions.is_empty() {
+                if let Err(why) = check_map_copy_queue(aspect, io.rec.graphics_queue()) {
+                    refused.push((*base, why));
+                    continue;
+                }
+            }
+            jobs.push(Job { base: *base, image: e.image, aspect, zero: zero_plan, zeroed: zero.len() as u32, staging, refill: regions, refilled: read.len() as u32, unread, spans: now, area: (e.width, e.height), ms: None });
         }
         for (base, why) in refused {
             self.refuse_map_copy(io, base, why);

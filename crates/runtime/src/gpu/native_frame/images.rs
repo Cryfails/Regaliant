@@ -300,6 +300,8 @@ pub mod name {
     pub const IMAGE_MSAA_STENCIL_CLEAR_QUEUE: &str = "image_msaa_stencil_clear_queue";
     pub const IMAGE_STENCIL_CLEAR_QUEUE: &str = "image_stencil_clear_queue";
     pub const IMAGE_DEPTH_CLEAR_QUEUE: &str = "image_depth_clear_queue";
+    /// A PRT depth/stencil upload needs the graphics capability of its recording family.
+    pub const IMAGE_MAP_DEPTH_STENCIL_COPY_QUEUE: &str = "image_map_depth_stencil_copy_queue";
     /// A shader stores through a multisampled T# (the stage's multisampled image dimension is sampled and fetched here, never stored).
     pub const TEXTURE_MSAA_STORE: &str = "texture_msaa_store_unmodeled";
     /// A buffer reader meets an image whose texel size is not the guest element size of its layout (a format the engine converted).

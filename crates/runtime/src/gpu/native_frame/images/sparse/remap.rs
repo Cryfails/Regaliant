@@ -17,7 +17,7 @@
 //! image. A combined image stages each remapped stencil level from its own guest layout and mask, in the same buffer and copy call. Per draw and dispatch:
 //! nothing more.
 
-use super::dense::{check_copy_depth_range, copy_aspect, copy_of};
+use super::dense::{check_copy_depth_range, check_map_copy_queue, copy_aspect, copy_of};
 use super::feed::ImageChange;
 use super::host::StencilGuest;
 use super::units::{self, LevelMask};
@@ -132,6 +132,13 @@ impl NativeImages {
                 self.msaa_store_layers(io, base, &msaaimg::fills_of(&upload.primary, addr))?;
                 continue;
             }
+            let copies = match upload.copies(aspect, io.rec.graphics_queue()) {
+                Ok(copies) => copies,
+                Err(why) => {
+                    self.refuse_map_copy(io, base, why);
+                    continue;
+                }
+            };
             let image = e.image;
             let image_aspects = e.aspect;
             let c = ctx();
@@ -143,7 +150,6 @@ impl NativeImages {
             unsafe { std::ptr::copy_nonoverlapping(upload.bytes.as_ptr(), ptr, size) };
             self.hold(super::super::memstat::Kind::Upload, buffer, memory, size as u64);
             io.rec.image_use(image, image_aspects, Use::TransferDst);
-            let copies = upload.copies(aspect);
             unsafe { c.device.cmd_copy_buffer_to_image(io.rec.cmd(), buffer, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copies) };
         }
         Ok(())
@@ -221,12 +227,17 @@ impl RemapUpload {
             &mut self.bytes, &mut self.stencil, &mut self.stencil_names);
     }
 
-    fn copies(&self, primary: vk::ImageAspectFlags) -> Vec<vk::BufferImageCopy> {
+    fn copies(&self, primary: vk::ImageAspectFlags, graphics_queue: bool) -> Result<Vec<vk::BufferImageCopy>, &'static str> {
+        let mut aspects = if self.primary.is_empty() { vk::ImageAspectFlags::empty() } else { primary };
+        if !self.stencil.is_empty() {
+            aspects |= vk::ImageAspectFlags::STENCIL;
+        }
+        check_map_copy_queue(aspects, graphics_queue)?;
         // Vulkan VUID-VkBufferImageCopy-aspectMask-09103: "The aspectMask member
         // of imageSubresource must only have a single bit set".
-        self.primary.iter().map(|r| copy_of(r, primary))
+        Ok(self.primary.iter().map(|r| copy_of(r, primary))
             .chain(self.stencil.iter().map(|r| copy_of(r, vk::ImageAspectFlags::STENCIL)))
-            .collect()
+            .collect())
     }
 }
 
@@ -236,6 +247,7 @@ mod tests {
     use super::*;
     use crate::gpu::native_frame::images::sparse::{Tail, Unit};
     use crate::gpu::native_frame::issue::seam::fakes::OneRun;
+    use crate::gpu::native_frame::submit::family::graphics_for_slot;
 
     #[test]
     fn depthslice6_sparse_remap_stages_split_and_shared_aspects_in_separate_regions() {
@@ -262,6 +274,12 @@ mod tests {
         let meta = Part::Meta(Tail { layer: 0 });
         let ds = vk::ImageAspectFlags::DEPTH;
         let st = vk::ImageAspectFlags::STENCIL;
+        let report = [
+            vk::QueueFamilyProperties { queue_flags: vk::QueueFlags::COMPUTE | vk::QueueFlags::TRANSFER, ..Default::default() },
+            vk::QueueFamilyProperties { queue_flags: vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE, ..Default::default() },
+            vk::QueueFamilyProperties { queue_flags: vk::QueueFlags::TRANSFER, ..Default::default() },
+        ];
+        let graphics = graphics_for_slot(&report, 0, 1, Some(0));
         for (primary_fs, split, mapped, want) in [
             (fs, None, vec![Part::Unit(u0), meta], vec![(ds, 0), (st, 0)]),
             (tail_fs, None, vec![Part::Tail(Tail { layer: 1 })], vec![(ds, 1), (st, 1)]),
@@ -284,9 +302,17 @@ mod tests {
             let guest = StencilGuest { layout: stencil.clone(), base: stencil_base, split };
             upload.stage_stencil(&guest, &mapped, &primary, 2, &arena, &mask);
 
-            let copies = upload.copies(ds);
+            let copies = upload.copies(ds, graphics).unwrap();
             assert!(upload.primary_names.is_empty() && upload.stencil_names.is_empty());
             assert_eq!(copies.len(), want.len());
+            for family in [0, 2] {
+                let graphics = graphics_for_slot(&report, 1, 1, Some(family));
+                if want.is_empty() {
+                    assert!(upload.copies(ds, graphics).unwrap().is_empty());
+                } else {
+                    assert_eq!(upload.copies(ds, graphics).unwrap_err(), "image_map_depth_stencil_copy_queue");
+                }
+            }
             for (copy, (aspect, layer)) in copies.iter().zip(want) {
                 let sub = copy.image_subresource;
                 assert_eq!((sub.aspect_mask, sub.base_array_layer, sub.mip_level, sub.layer_count), (aspect, layer, 0, 1));
@@ -300,5 +326,24 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn depthslice_sparse_remap_keeps_color_and_guards_a_standalone_stencil_copy() {
+        let upload = RemapUpload {
+            primary: vec![Region { mip: 0, layer: 1, buffer_offset: 4, width: 4, height: 4, depth: 1 }],
+            ..Default::default()
+        };
+        let color = vk::ImageAspectFlags::COLOR;
+        let stencil = vk::ImageAspectFlags::STENCIL;
+        for graphics in [false, true] {
+            let copies = upload.copies(color, graphics).unwrap();
+            assert_eq!(copies.len(), 1);
+            assert_eq!(copies[0].image_subresource.aspect_mask, color);
+            assert_eq!(copies[0].image_subresource.base_array_layer, 1);
+            assert_eq!(copies[0].buffer_offset, 4);
+        }
+        assert_eq!(upload.copies(stencil, false).unwrap_err(), "image_map_depth_stencil_copy_queue");
+        assert_eq!(upload.copies(stencil, true).unwrap()[0].image_subresource.aspect_mask, stencil);
     }
 }

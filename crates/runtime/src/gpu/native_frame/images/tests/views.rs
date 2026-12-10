@@ -392,7 +392,18 @@ fn plane_round_trip(what: &str, depth: vk::Format, colour: vk::Format, code: u32
     assert_eq!(first_difference(&got, &pat), None, "{what}: the colour image holds the depth plane's bytes");
     // The depth bind of a later command takes the bytes back into the depth aspect.
     next_command(&mut store);
-    let back = store.target(&mut rig.io(&mut sink), spec, Made::Depth, None, None).unwrap_or_else(|e| panic!("{what}: depth bind after the swap: {e}"));
+    let can_import = texel != 4 || store.transfer_caps().depth_range_unrestricted;
+    let back = store.target(&mut rig.io(&mut sink), spec, Made::Depth, None, None);
+    if !can_import {
+        // The test knows the float values are in range. The engine sees only
+        // a written colour image, and needs the device's unrestricted copy offer.
+        assert_eq!(back.unwrap_err(), IMAGE_REFILL_DEPTH_RANGE, "{what}: depth bind without a range proof");
+        let e = &store.surfaces[&B];
+        assert_eq!((e.image, e.made, store.graveyard.len()), (colour_image, Made::Texture, 1));
+        rig.flush(&mut store);
+        return;
+    }
+    let back = back.unwrap_or_else(|e| panic!("{what}: depth bind after the swap: {e}"));
     let e = &store.surfaces[&B];
     assert_eq!((e.made, e.format, e.aspect), (Made::Depth, depth, vk::ImageAspectFlags::DEPTH), "{what}: a depth image again");
     assert_ne!(back.image, colour_image);

@@ -778,7 +778,7 @@ impl Entry {
         if plane == DsPlane::Stencil && p.is_plain() && compressed_view {
             return Err(name::TEXTURE_STENCIL_COMPRESSION_ON_PLAIN_PLANE);
         }
-        if !allowed || (plane == DsPlane::Depth && !old::Images::depth_family(s.format).contains(&self.format)) {
+        if !allowed || (plane == DsPlane::Depth && !vkformat::depth_family(s.format).contains(&self.format)) {
             return Err(name::SURFACE_ALIAS);
         }
         // Mesa gfx10-rsrc.json SQ_IMG_RSRC_WORD3/4: SW_MODE addresses memory,

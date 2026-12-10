@@ -872,6 +872,58 @@ mod tests {
         s.surfaces.clear();
     }
 
+    // These fixtures own guest bookkeeping only. They must dispose of their
+    // null image entries even when an assertion unwinds.
+    struct GuestDepthFixture(NativeImages);
+
+    impl std::ops::Deref for GuestDepthFixture {
+        type Target = NativeImages;
+
+        fn deref(&self) -> &NativeImages { &self.0 }
+    }
+
+    impl std::ops::DerefMut for GuestDepthFixture {
+        fn deref_mut(&mut self) -> &mut NativeImages { &mut self.0 }
+    }
+
+    impl Drop for GuestDepthFixture {
+        fn drop(&mut self) {
+            self.0.surfaces.clear();
+        }
+    }
+
+    impl GuestDepthFixture {
+        fn target(format: vk::Format, stencil: bool, htile: bool) -> (Self, Stamped, u64) {
+            let t = TargetSpec {
+                base: BASE, format, width: 64, height: 64, layers: 2, slice: 0, slice_count: 2,
+                sw_mode: 24, compressed: htile, stencil, stencil_base: if stencil { BASE + 0x40000 } else { 0 },
+                stencil_sw_mode: if stencil { 24 } else { 0 }, stencil_tiled: htile && stencil, samples: 1,
+            };
+            let stencil_range = stencil.then(|| stencil_bytes(&t, t.stencil_sw_mode << 4, t.stencil_base).unwrap());
+            let meta = htile.then(|| MetaBind {
+                base: BASE + 0x80000, pipe_aligned: true,
+                size: depth_layout::htile_stride(&t, true).map(|stride| stride * u64::from(t.layers)),
+                kind: MetaKind::Htile { depth_bits: 0, stencil_clear: 0, tile_stencil_disabled: !stencil },
+            });
+            let proof = DepthLayout::for_target(&t, meta.as_ref(), stencil_range).unwrap();
+            let layout = NativeLayout::for_game(&target_desc(&t, true)).unwrap();
+            let ss = layout.slice_size;
+            let mut e = entry(BASE, layout, 1, t.layers);
+            e.made = Made::Depth;
+            e.format = format;
+            e.aspect = vk::ImageAspectFlags::DEPTH;
+            if let Some(r) = stencil_range {
+                e.aspect |= vk::ImageAspectFlags::STENCIL;
+                e.stencil = Some((r.base, r.len));
+            }
+            e.metadata = htile;
+            e.depth_layout = Some(proof);
+            let mut s = Self(NativeImages::new());
+            s.surf_insert(BASE, e);
+            (s, Stamped::new(BASE, 2 * ss as usize, Vec::new()), ss)
+        }
+    }
+
     /// The case that must change nothing: a store with no surface, or surfaces nothing wrote and the save does not hold, owes no sync, cuts
     /// no pointer, and `sync_to_arena` records nothing.
     #[test]
@@ -1437,35 +1489,24 @@ mod tests {
     /// colour surface is judged as before (must change nothing).
     #[test]
     fn a_depth_surface_gives_the_depth_plane_s_guest_bytes() {
-        fn depth32(e: &mut Entry) {
-            e.made = Made::Depth;
-            e.aspect = vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL;
-            e.format = vk::Format::D32_SFLOAT_S8_UINT;
-        }
-        for (what, edit) in [
-            ("d32 with stencil", depth32 as fn(&mut Entry)),
-            ("d32", |e: &mut Entry| {
-                depth32(e);
-                e.aspect = vk::ImageAspectFlags::DEPTH;
-                e.format = vk::Format::D32_SFLOAT;
-            }),
-            ("d32 with htile", |e: &mut Entry| {
-                depth32(e);
-                e.metadata = true;
-            }),
-            ("d32 with the use's flag", |e: &mut Entry| {
-                depth32(e);
+        use vk::Format as F;
+        for (what, format, stencil, htile) in [
+            ("d32 with stencil", F::D32_SFLOAT_S8_UINT, true, false),
+            ("d32", F::D32_SFLOAT, false, false),
+            ("d32 with htile", F::D32_SFLOAT_S8_UINT, true, true),
+            ("d32 with the use's flag", F::D32_SFLOAT_S8_UINT, true, false),
+            ("d32 texture twin", F::D32_SFLOAT, false, false),
+        ] {
+            let (mut s, a, ss) = GuestDepthFixture::target(format, stencil, htile);
+            let e = s.surfaces.get_mut(&BASE).unwrap();
+            if what == "d32 with the use's flag" {
                 e.dcc = true;
                 e.saved_gpu = true;
-            }),
-            ("d32 texture twin", |e: &mut Entry| {
+            }
+            if what == "d32 texture twin" {
                 e.made = Made::Texture;
-                e.aspect = vk::ImageAspectFlags::DEPTH;
-                e.format = vk::Format::D32_SFLOAT;
-            }),
-        ] {
-            let (mut s, a, ss) = store(edit);
-            s.ledger.record_levels(BASE, 0, 2, (0, 2));
+            }
+            s.ledger.record_levels(BASE, 0, 0, (0, 2));
             assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Image; 2], "{what}");
             let all = GuestRange { base: BASE, len: 2 * ss };
             assert_eq!(s.guest_sync_refusal_of(&a, all), None, "{what}");
@@ -1475,22 +1516,13 @@ mod tests {
             assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Image; 2], "{what}: merged");
             a.w.add(BASE, BASE + ss);
             assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Arena, Verdict::Image], "{what}: the arena's");
-            done(s);
         }
         // Z_16: a 16-bit layout (`layout_format(2)`) under D16, and the same layout under D32 is a format the engine does not give (the texel is not the element).
-        let l16 = layout_of(5, 14, 64, 64, 1, 2);
-        let ss16 = l16.slice_size;
-        for (format, want) in [(vk::Format::D16_UNORM, Verdict::Image), (vk::Format::D16_UNORM_S8_UINT, Verdict::Image), (vk::Format::D32_SFLOAT, Verdict::Refuse(name::IMAGE_GUEST_FORMAT))] {
-            let mut e = entry(BASE, l16.clone(), 1, 2);
-            e.made = Made::Depth;
-            e.aspect = vk::ImageAspectFlags::DEPTH;
-            e.format = format;
-            let mut s = NativeImages::new();
-            s.surf_insert(BASE, e);
+        for (format, want) in [(F::D16_UNORM, Verdict::Image), (F::D16_UNORM_S8_UINT, Verdict::Image), (F::D32_SFLOAT, Verdict::Refuse(name::IMAGE_GUEST_FORMAT))] {
+            let (mut s, a, ss16) = GuestDepthFixture::target(F::D16_UNORM, false, false);
+            s.surfaces.get_mut(&BASE).unwrap().format = format;
             s.ledger.record_levels(BASE, 0, 0, (0, 2));
-            let a = Stamped::new(BASE, 2 * ss16 as usize, Vec::new());
             assert_eq!(verdicts(&s, &a, ss16), vec![want; 2], "{format:?}");
-            done(s);
         }
         // What stays refused, each by name: a format with no console depth layout, a stencil-only image, a depth made image with no depth aspect.
         for (what, edit) in [
@@ -1510,21 +1542,19 @@ mod tests {
                 e.format = vk::Format::D24_UNORM_S8_UINT;
             }),
         ] {
-            let (mut s, a, ss) = store(edit);
+            let (s, a, ss) = store(edit);
+            let mut s = GuestDepthFixture(s);
             s.ledger.record_levels(BASE, 0, 2, (0, 2));
             assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Refuse(name::IMAGE_GUEST_DEPTH_UNSERVED); 2], "{what}");
             assert_eq!(s.guest_sync_refusal_of(&a, GuestRange { base: BASE, len: 2 * ss }), Some(name::IMAGE_GUEST_DEPTH_UNSERVED), "{what}");
-            done(s);
         }
         // Contents nothing proved (the surface was made with a hole and no command wrote it): the hole's own name, as for a colour surface.
-        let (mut s, a, ss) = store(|e| {
-            depth32(e);
-            e.metadata = true;
-            e.created_holes = true;
-        });
-        s.ledger.record_levels(BASE, 0, 1, (0, 2));
-        assert!(matches!(verdicts(&s, &a, ss)[0], Verdict::Refuse(n) if n != name::IMAGE_GUEST_DEPTH_UNSERVED && n != name::IMAGE_GUEST_BYTES_COMPRESSED));
-        done(s);
+        let (mut s, a, ss) = GuestDepthFixture::target(F::D32_SFLOAT_S8_UINT, true, true);
+        let e = s.surfaces.get_mut(&BASE).unwrap();
+        e.created_holes = true;
+        e.pending.push(name::TARGET_HTILE.into());
+        e.saved_gpu = true;
+        assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Refuse(hole::IMAGE_CONTENTS_UNPROVEN); 2]);
     }
 
     /// The base of a depth image's stencil plane (`stencil_of`) that the save names GPU-image memory is refused `image_guest_depth_unserved`

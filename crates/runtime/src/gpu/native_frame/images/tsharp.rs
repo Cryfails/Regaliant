@@ -528,7 +528,7 @@ pub(super) fn texture_spec_levels(words: &[u32; 8], lax: bool, all_levels: bool,
     }
     // The format the T# names, by the old table or the native map (`vkformat`: the device offers it, else a named refusal).
     let native = vkformat::resolve(t.format)?;
-    let format = Some(native.format).filter(|f| old::texel_bytes(*f) != 0).ok_or(name::TEXTURE_FORMAT)?;
+    let format = Some(native.format).filter(|f| vkformat::texel_bytes(*f) != 0).ok_or(name::TEXTURE_FORMAT)?;
     if dim == Dim::D3 && super::detile::format_elem(t.format).is_ok_and(|(_, block)| block) {
         return Err(name::TEXTURE_3D_MIPS);
     }
@@ -987,7 +987,7 @@ impl NativeImages {
         // A T# of another format or size over memory an image of this base holds: see `reshape_of`.
         let family = family_of_spec(&s);
         let plane_of_held = self.facts(t.base).is_some_and(|f| reads_depth_plane(&f, &s));
-        let stencil = old::aspects(s.format).contains(vk::ImageAspectFlags::STENCIL);
+        let stencil = vkformat::image_aspects(s.format).contains(vk::ImageAspectFlags::STENCIL);
         let unproven = self.reshape(t.base, &AskedShape { family, stencil, plane_of_held, write })?;
         let same = self.surfaces.get(&t.base).is_some_and(|e| {
             if plane_of_held {

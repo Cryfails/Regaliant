@@ -48,7 +48,7 @@ fn target_plan(t: TargetSpec, d: DepthLayout) -> Plan {
 fn retained(t: TargetSpec, proof: DepthLayout) -> Entry {
     let p = target_plan(t, proof);
     let mut e = refill::entry(t.base, p.layout.unwrap(), t.format, Made::Depth, 1, t.layers);
-    (e.width, e.height, e.samples, e.aspect) = (t.width, t.height, t.samples, old::aspects(t.format));
+    (e.width, e.height, e.samples, e.aspect) = (t.width, t.height, t.samples, vkformat::image_aspects(t.format));
     e.depth_layout = Some(proof);
     e.stencil = proof.stencil.map(|p| {
         let r = p.range();
@@ -256,6 +256,30 @@ fn depthslice4_growth_checks_prefix_and_all_destination_ranges() {
         assert_eq!(images.preflight_growth(t.base, 2, false, &rec), Err(name::IMAGE_DEPTH_LOCATIONS));
         assert!(rec.0.is_empty());
         images.surfaces.clear();
+    }
+}
+
+#[test]
+fn depthslice_bind_classifies_native_depth_and_stencil_formats() {
+    use vk::Format as F;
+    for (z, stencil, format, id, wrong_id) in [
+        (1, false, F::D16_UNORM, 7, 22),
+        (3, false, F::D32_SFLOAT, 22, 7),
+        (3, true, F::D32_SFLOAT_S8_UINT, 22, 7),
+    ] {
+        let (t, proof) = attachment(&db(z, stencil, false, false)).unwrap();
+        assert_eq!(t.format, format);
+        let e = retained(t, proof);
+        let sample = |base, id| texture_spec(&words(base, id, 24)).unwrap();
+        assert!(e.check_texture_plane(DsPlane::Depth, &sample(DEPTH, id), false).is_ok());
+        assert_eq!(e.check_texture_plane(DsPlane::Depth, &sample(DEPTH, wrong_id), false), Err(name::SURFACE_ALIAS));
+        if stencil {
+            let read = sample(STENCIL, 5);
+            assert_eq!(read.format, F::R8_UINT);
+            assert!(e.check_texture_plane(DsPlane::Stencil, &read, false).is_ok());
+            assert_eq!(e.check_texture_plane(DsPlane::Stencil, &read, true), Err(name::SURFACE_ALIAS));
+            assert_eq!(e.check_texture_plane(DsPlane::Stencil, &sample(STENCIL, 1), false), Err(name::SURFACE_ALIAS));
+        }
     }
 }
 

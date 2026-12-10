@@ -440,7 +440,7 @@ pub(super) fn htile_bind(regs: &Regs, t: &TargetSpec) -> MetaBind {
 
 /// The surface description a target's layout is made from (the one `NativeImages::target` uses).
 pub(super) fn target_desc(t: &TargetSpec, depth: bool) -> SurfaceDesc {
-    let bytes = old::texel_bytes(t.format).min(if depth { 4 } else { 16 });
+    let bytes = vkformat::texel_bytes(t.format).min(if depth { 4 } else { 16 });
     SurfaceDesc { sw_mode: t.sw_mode, format: layout_format(bytes), width: t.width, height: t.height, levels: 1, slices: t.layers, linear_pitch: None }
 }
 

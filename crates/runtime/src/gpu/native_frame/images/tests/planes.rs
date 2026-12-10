@@ -576,12 +576,17 @@ mod fast_clear {
         let mut images = NativeImages::new();
         let mut io = Io { arena: &arena, rec: &mut rec, holes: &mut holes };
         let mut refused = Vec::new();
+        // Keep stencil beyond the padded depth extent at every sample count.
+        // This sweep isolates the stencil's own layout refusal.
+        const TEST_STENCIL_BASE: u64 = DEPTH_BASE + 0x1000_0000;
         for log_samples in 0..4 {
             for sw_mode in 0..32 {
                 let mut regs = depthslice_stencil_regs(false, false, sw_mode);
                 set(&mut regs, 0x28040, 3 | (24 << 4) | (log_samples << 2));
+                set(&mut regs, 0x2804C, (TEST_STENCIL_BASE >> 8) as u32);
+                set(&mut regs, 0x2806C, (TEST_STENCIL_BASE >> 40) as u32);
                 let t = depth_target_spec(&regs).unwrap();
-                if let Err(why) = stencil_bytes(&t, ctx_reg(&regs, 0x28044), STENCIL_BASE) {
+                if let Err(why) = stencil_bytes(&t, ctx_reg(&regs, 0x28044), TEST_STENCIL_BASE) {
                     assert_eq!(images.depth_target(&mut io, &regs), Err(why), "mode {sw_mode}, samples {}", t.samples);
                     refused.push(why);
                 }
@@ -798,7 +803,7 @@ mod fast_clear {
     fn depth_spec(format: vk::Format, layers: u32, slice: u32, slice_count: u32) -> TargetSpec {
         TargetSpec {
             base: DEPTH_BASE, format, width: SIDE, height: SIDE, layers, slice, slice_count, sw_mode: 24, compressed: true,
-            stencil: old::has_stencil(format), stencil_base: STENCIL_BASE, stencil_tiled: false, stencil_sw_mode: 24, samples: 1,
+            stencil: vkformat::image_aspects(format).contains(vk::ImageAspectFlags::STENCIL), stencil_base: STENCIL_BASE, stencil_tiled: false, stencil_sw_mode: 24, samples: 1,
         }
     }
 

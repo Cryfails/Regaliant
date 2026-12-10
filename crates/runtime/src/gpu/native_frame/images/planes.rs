@@ -27,7 +27,7 @@ fn depthslice_grow_copy_uses_matching_aspects_present_in_both_images() {
         (Format::R8G8B8A8_UNORM, A::COLOR, 3),
     ] {
         // regrow gives both images the old format and copies only the original layers.
-        let present = old::aspects(format);
+        let present = vkformat::image_aspects(format);
         let regions = grow_copy_regions(present, levels, 3, 17, 9);
         assert_eq!(regions.len(), levels as usize);
         for (level, region) in regions.into_iter().enumerate() {
@@ -66,14 +66,14 @@ pub(super) struct SurfaceFacts {
 /// the memory of a depth format of its family (R32 over D32 and D32 with stencil, R16 over D16). The view is of the
 /// image's depth aspect.
 pub(super) fn reads_depth_plane(e: &SurfaceFacts, s: &TextureSpec) -> bool {
-    !e.volume && s.dim != Dim::D3 && e.samples == s.samples && old::is_depth(e.format) && (e.width, e.height, e.sw_mode) == (s.t.width, s.t.height, s.t.sw_mode) && old::Images::depth_family(s.format).contains(&e.format)
+    !e.volume && s.dim != Dim::D3 && e.samples == s.samples && (e.width, e.height, e.sw_mode) == (s.t.width, s.t.height, s.t.sw_mode) && vkformat::depth_family(s.format).contains(&e.format)
 }
 
 /// The depth format whose bytes are the colour format's, for an image that is sampled with depth comparison: D16_UNORM holds
 /// 16-bit unorm texels (R16_UNORM's bytes) and D32_SFLOAT 32-bit float texels (R32_SFLOAT's). Vulkan: "VK_FORMAT_D16_UNORM: a
 /// one-component, 16-bit unsigned normalized format that has a single 16-bit depth component", "VK_FORMAT_D32_SFLOAT: a
 /// one-component, 32-bit signed floating-point format that has 32-bits in the depth component"; `vkCmdCopyBufferToImage` on the
-/// depth aspect of either reads those texels as they are (`saved_depth_fits`). The same family `old::Images::depth_family` reads.
+/// depth aspect of either reads those texels as they are (`saved_depth_fits`). See also `vkformat::depth_family`.
 /// Any other colour format has no depth twin: its compare read is the named refusal `compare_on_color_format`.
 pub(super) fn depth_twin(format: vk::Format) -> Option<vk::Format> {
     match format {
@@ -102,7 +102,7 @@ pub(super) fn holds_depth_plane(e: &SurfaceFacts, t: &TargetSpec) -> bool {
         && !e.volume
         && e.samples == t.samples
         && e.format != t.format
-        && old::Images::depth_family(e.format).contains(&t.format)
+        && vkformat::depth_family(e.format).contains(&t.format)
         && (e.width, e.height, e.levels, e.sw_mode) == (t.width, t.height, 1, t.sw_mode)
 }
 
@@ -334,7 +334,7 @@ impl NativeImages {
             || e.layers < s.layers
             || s.dcc
             || !matches!(s.dim, Dim::D2 | Dim::D2Array)
-            || old::texel_bytes(s.format) != texel
+            || vkformat::texel_bytes(s.format) != texel
             || e.bound_writer == Some((self.frame_no, self.ledger.cmd))
         {
             return Err(name::SURFACE_ALIAS);

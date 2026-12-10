@@ -43,6 +43,60 @@ use super::*;
 /// The channel order of a Vulkan format that holds the stored channels as they are (stored channel i is component i).
 pub const IDENTITY_CHAN: [u8; 4] = [0, 1, 2, 3];
 
+/// The T# encodings that can read the DB planes. RDNA2 ISA Table 47 names
+/// 5 as 8_UINT, 7 as 16_UNORM and 22 as 32_FLOAT.
+fn db_plane_view_format(id: u16) -> Option<vk::Format> {
+    use vk::Format as F;
+    match id {
+        5 => Some(F::R8_UINT),
+        7 => Some(F::R16_UNORM),
+        22 => Some(F::R32_SFLOAT),
+        _ => None,
+    }
+}
+
+fn base_format(id: u16) -> Option<vk::Format> {
+    db_plane_view_format(id).or_else(|| old::vk_format(id))
+}
+
+/// Vulkan Formats and the gfx103 DB_Z_INFO ZFormat table. A Z_16 plane has
+/// the same numeric representation as R16_UNORM, and Z_32_FLOAT as
+/// R32_SFLOAT. A stencil aspect is independent of the depth plane. Packed
+/// Z_24 has no proven native bind path.
+pub(in crate::gpu::native_frame::images) fn depth_family(format: vk::Format) -> &'static [vk::Format] {
+    use vk::Format as F;
+    match format {
+        F::R16_UNORM | F::D16_UNORM | F::D16_UNORM_S8_UINT => &[F::D16_UNORM, F::D16_UNORM_S8_UINT],
+        F::R32_SFLOAT | F::D32_SFLOAT | F::D32_SFLOAT_S8_UINT => &[F::D32_SFLOAT, F::D32_SFLOAT_S8_UINT],
+        _ => &[],
+    }
+}
+
+/// Aspects of the formats admitted to the image store. Vulkan Formats
+/// specifies which components each depth/stencil format carries.
+pub(in crate::gpu::native_frame::images) fn image_aspects(format: vk::Format) -> vk::ImageAspectFlags {
+    use vk::{Format as F, ImageAspectFlags as A};
+    match format {
+        F::D16_UNORM | F::D32_SFLOAT => A::DEPTH,
+        F::S8_UINT => A::STENCIL,
+        F::D16_UNORM_S8_UINT | F::D24_UNORM_S8_UINT | F::D32_SFLOAT_S8_UINT => A::DEPTH | A::STENCIL,
+        _ => A::COLOR,
+    }
+}
+
+/// Vulkan texel sizes for the native DB formats and their T# views. The
+/// combined D32 image has an 8-byte texel block and a 4-byte depth aspect.
+pub(in crate::gpu::native_frame::images) fn texel_bytes(format: vk::Format) -> u32 {
+    use vk::Format as F;
+    match format {
+        F::R8_UINT | F::S8_UINT => 1,
+        F::R16_UNORM | F::D16_UNORM => 2,
+        F::R32_SFLOAT | F::D32_SFLOAT => 4,
+        F::D32_SFLOAT_S8_UINT => 8,
+        _ => old::texel_bytes(format),
+    }
+}
+
 /// The Vulkan format of a T# format, and where its stored channels sit in the format's components.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NativeFormat {
@@ -130,7 +184,7 @@ fn required(format: vk::Format) -> vk::FormatFeatureFlags {
 /// The Vulkan format of the T# format `id` for a device that reports `offer`: the old table's format with the identity order (no
 /// question asked of the device: unchanged), else the first candidate the device offers.
 pub fn resolve_with(id: u16, offer: &DeviceOffer<'_>) -> Result<NativeFormat, &'static str> {
-    if let Some(format) = old::vk_format(id) {
+    if let Some(format) = base_format(id) {
         return Ok(NativeFormat { format, chan: IDENTITY_CHAN });
     }
     let cands = candidates(id);
@@ -158,7 +212,7 @@ pub fn made_up_device(report: Option<(bool, HashMap<vk::Format, vk::FormatFeatur
 
 /// [`resolve_with`] for the device of this process (kept per format after the first question).
 pub fn resolve(id: u16) -> Result<NativeFormat, &'static str> {
-    if let Some(format) = old::vk_format(id) {
+    if let Some(format) = base_format(id) {
         return Ok(NativeFormat { format, chan: IDENTITY_CHAN });
     }
     #[cfg(test)]
@@ -185,7 +239,7 @@ pub fn resolve(id: u16) -> Result<NativeFormat, &'static str> {
 /// The Vulkan format a T# format is made as when only its kind matters (an integer or sRGB view, a byte size): the old table's, else the
 /// best candidate. Every candidate of a format has the same number kind.
 pub fn kind_format(id: u16) -> Option<vk::Format> {
-    old::vk_format(id).or_else(|| candidates(id).first().map(|c| c.format))
+    base_format(id).or_else(|| candidates(id).first().map(|c| c.format))
 }
 
 /// A view's component mapping put through the format's channel order: a selector of stored channel `i` (R, G, B, A of the mapping stand for
@@ -235,6 +289,26 @@ mod tests {
 
     fn resolve_in(id: u16, dev: &(bool, HashMap<vk::Format, Ff>)) -> Result<NativeFormat, &'static str> {
         resolve_with(id, &DeviceOffer { maintenance5: dev.0, features: &|f| dev.1.get(&f).copied().unwrap_or_default() })
+    }
+
+    #[test]
+    fn depthslice_db_plane_view_formats_match_the_prior_guest_encodings() {
+        use vk::Format as F;
+        let rows = [(5, F::R8_UINT), (7, F::R16_UNORM), (22, F::R32_SFLOAT)];
+        for id in 0..512 {
+            assert_eq!(db_plane_view_format(id), rows.iter().find(|&&(code, _)| code == id).map(|&(_, format)| format));
+        }
+        let device = offer(false, &[]);
+        for (id, format) in rows.into_iter().chain([(56, F::R8G8B8A8_UNORM)]) {
+            assert_eq!(resolve_in(id, &device), Ok(NativeFormat { format, chan: IDENTITY_CHAN }));
+            assert_eq!(kind_format(id), Some(format));
+        }
+        for (format, bytes) in [(F::R8_UINT, 1), (F::R16_UNORM, 2), (F::R32_SFLOAT, 4), (F::R8G8B8A8_UNORM, 4)] {
+            assert_eq!(texel_bytes(format), bytes);
+        }
+        for id in 140..=143 {
+            assert_eq!(resolve_in(id, &device), Err(name::TEXTURE_FORMAT));
+        }
     }
 
     /// Every colour layout a target writes that the old table has no entry for: each T# format of it has a native mapping or a named

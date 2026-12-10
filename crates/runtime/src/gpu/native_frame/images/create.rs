@@ -85,9 +85,9 @@ impl NativeImages {
         let start_hole = if saved_depth.is_some() { None } else { p.start_hole };
         let c = ctx();
         let store_only = std::mem::take(&mut self.store_only_maker);
-        let depth = old::is_depth(p.format);
+        let aspect = vkformat::image_aspects(p.format);
+        let depth = aspect != vk::ImageAspectFlags::COLOR;
         let caps = if depth { self.transfer_caps() } else { TransferCaps::default() };
-        let aspect = old::aspects(p.format);
         // The create info is a pure function of the plan and the device's offer (`createinfo.rs`): usage by the format's features, no
         // COLOR_ATTACHMENT for a volume or a block format, `CUBE_COMPATIBLE` only where the device supports the format and usage with it
         // (a cube T# that cannot have it is refused by name; a square array that only could be read as a cube is made without it, and a
@@ -207,7 +207,7 @@ impl NativeImages {
                         msaa_fills = fills;
                         (names, uploaded, device_value)
                     }),
-                    None => self.fill(io, image, p, aspect, depth, stencil, mask, start_hole, depth_priority, saved_depth, caps),
+                    None => self.fill(io, image, p, aspect, depth, stencil, mask, route.is_dense(), start_hole, depth_priority, saved_depth, caps),
                 }
             }
         };
@@ -381,7 +381,14 @@ impl NativeImages {
 
     /// The first contents of a new image: the proven bytes of each layer detiled, the hole pattern under everything
     /// that is not proven, the holes named.
-    fn fill<'a>(&mut self, io: &mut Io<'a>, image: vk::Image, p: &Plan, aspect: vk::ImageAspectFlags, depth: bool, stencil: Option<depth_layout::SavedPlane<'_>>, mask: Option<&super::sparse::units::LevelMask>, start_hole: Option<&'static str>, depth_priority: bool, mut saved_depth: Option<depth_layout::SavedPlane<'a>>, caps: TransferCaps) -> Result<(Vec<String>, Option<(u32, u32)>, Vec<(u32, u32)>), &'static str> {
+    fn fill<'a>(&mut self, io: &mut Io<'a>, image: vk::Image, p: &Plan, aspect: vk::ImageAspectFlags, depth: bool, stencil: Option<depth_layout::SavedPlane<'_>>, mask: Option<&super::sparse::units::LevelMask>, dense_prt: bool, start_hole: Option<&'static str>, depth_priority: bool, mut saved_depth: Option<depth_layout::SavedPlane<'a>>, caps: TransferCaps) -> Result<(Vec<String>, Option<(u32, u32)>, Vec<(u32, u32)>), &'static str> {
+        // A refused map refill can retire the image. A bind that makes it again must
+        // prove the same queue capability for its new PRT upload.
+        let prt_queue = if depth && (mask.is_some() || dense_prt) {
+            sparse::dense::check_map_copy_queue(aspect, io.rec.graphics_queue())
+        } else {
+            Ok(())
+        };
         let mut names: BTreeSet<String> = BTreeSet::new();
         let (mut staging, mut regions): (Vec<u8>, Vec<Region>) = (Vec::new(), Vec::new());
         let mut done: BTreeSet<u32> = BTreeSet::new();
@@ -423,6 +430,7 @@ impl NativeImages {
                     if depth && depth_aspect_texel(p.format) == Some(4) && !caps.depth_range_unrestricted {
                         return Err(IMAGE_REFILL_DEPTH_RANGE);
                     }
+                    prt_queue?;
                     match linear_device_copies(io.arena, p, layout, &done) {
                         Some(copies) => {
                             for (layer, b, copy) in copies {
@@ -452,6 +460,9 @@ impl NativeImages {
         }
         if stencil_open {
             names.insert(name::TARGET_STENCIL.to_string());
+        }
+        if !regions.is_empty() || !stencil_regions.is_empty() {
+            prt_queue?;
         }
         // Decline the depth hole-pattern clear on a compute-only family. Proven uploads
         // still run if present, but the cells the pattern would cover stay unproven.

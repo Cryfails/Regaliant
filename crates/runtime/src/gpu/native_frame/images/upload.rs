@@ -227,7 +227,7 @@ pub fn saved_depth_fits(t: &SavedTexels, format: vk::Format, width: u32, height:
         v if v == vk::Format::R16_UNORM.as_raw() => (vk::Format::R16_UNORM, 2),
         _ => return false,
     };
-    old::Images::depth_family(class).contains(&format) && t.depth.max(1) == 1 && t.levels >= 1 && (t.width, t.height) == (width, height) && t.layers >= layers && t.texel_bytes() == Some(bytes)
+    vkformat::depth_family(class).contains(&format) && t.depth.max(1) == 1 && t.levels >= 1 && (t.width, t.height) == (width, height) && t.layers >= layers && t.texel_bytes() == Some(bytes)
 }
 
 /// The first contents of a texture that has a layout: a texture the GPU wrote (the save names `gpu_image_contents` at its
@@ -252,7 +252,7 @@ pub(super) fn first_upload_range(p: &Plan, layout: &NativeLayout, arena: &dyn Ar
 pub(super) fn first_upload_range_masked(p: &Plan, layout: &NativeLayout, arena: &dyn Arena, mask: Option<&LevelMask>, names: &mut BTreeSet<String>, staging: &mut Vec<u8>, regions: &mut Vec<Region>) -> (BTreeSet<u32>, Option<(u32, u32)>) {
     let kind = arena.save_hole_at(p.base);
     let uint_route = arena.uint_block_route();
-    let color = !old::is_depth(p.format);
+    let color = vkformat::image_aspects(p.format) == vk::ImageAspectFlags::COLOR;
     let kind_ok = match p.made {
         Made::Texture => saved_kind_ok(kind, &["target_contents"]),
         Made::Color => p.dcc_saved && saved_kind_ok(kind, &["target_contents"]),
@@ -335,7 +335,7 @@ pub(super) fn first_depth_upload<'a>(
 
 /// Whether the plan is a texture made as the depth twin of its colour format (`depth_twin`): a texture whose format is a depth format.
 fn depth_twin_plan(p: &Plan) -> bool {
-    p.made == Made::Texture && old::is_depth(p.format) && p.depth <= 1
+    p.made == Made::Texture && vkformat::image_aspects(p.format) != vk::ImageAspectFlags::COLOR && p.depth <= 1
 }
 
 /// Whether the saved record is the depth plane of a depth twin plan with the levels the view reads (`saved_depth_fits` and a record

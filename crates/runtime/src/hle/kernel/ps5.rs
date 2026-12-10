@@ -11,6 +11,11 @@ use parking_lot::Mutex;
 /// GPU front end consults this table.
 pub static PRT_APERTURES: Mutex<[(u64, u64); 3]> = Mutex::new([(0, 0); 3]);
 
+/// The apertures set so far, as (base, size), index 0 to 2 (a size of 0: not set). One lock, a copy: what the save tool records.
+pub fn prt_apertures() -> [(u64, u64); 3] {
+    *PRT_APERTURES.lock()
+}
+
 sysv! {
     /// Devkit "GPI" switches; a retail console reports none.
     fn sceKernelGetGPI() -> u64 { 0 }

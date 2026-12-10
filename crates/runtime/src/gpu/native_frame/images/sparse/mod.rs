@@ -30,6 +30,8 @@
 
 #![allow(dead_code)]
 
+pub mod offer;
+
 use ash::vk;
 
 /// Names an image's sparse record (`Entry::sparse`). Handed out by the piece that creates sparse images (prtb2make); a plain index, never reused in a store's life.
@@ -37,20 +39,33 @@ use ash::vk;
 pub struct SparseId(pub u32);
 
 /// What the device offers for sparse images, as the device reports it (`VkPhysicalDeviceFeatures`, `VkPhysicalDeviceSparseProperties`, the queue
-/// families). The default is a device that offers nothing sparse (every image keeps today's dense creation). Filled by prtb1dev from the reported
-/// values only; no card, vendor or driver key (owner G372).
+/// families). The default is a device that offers nothing sparse (every image keeps today's dense creation). Filled by [`offer::offer_of`] from the
+/// reported values only; no card, vendor or driver key (owner G372). The features are enabled at device creation when the offer is usable
+/// ([`SparseOffer::usable`]); an image asks [`SparseOffer::fallback`] first and takes the named dense route when it answers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SparseOffer {
-    /// `sparseBinding` was enabled: `vkQueueBindSparse` and `VK_IMAGE_CREATE_SPARSE_BINDING_BIT` may be used.
+    /// `VkPhysicalDeviceFeatures::sparseBinding`: `vkQueueBindSparse` and `VK_IMAGE_CREATE_SPARSE_BINDING_BIT` may be used.
     pub binding: bool,
-    /// `sparseResidencyImage2D` was enabled (`VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT` on a single-sample 2D image; `sparseResidencyImage3D` is [`SparseOffer::image3d`]).
+    /// `sparseResidencyImage2D` (`VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT` on a single-sample 2D image; `sparseResidencyImage3D` is [`SparseOffer::image3d`]).
     pub image2d: bool,
-    /// `sparseResidencyImage3D` was enabled.
+    /// `sparseResidencyImage3D`.
     pub image3d: bool,
+    /// `sparseResidency2Samples`: sparse residency on 2-sample 2D images.
+    pub samples2: bool,
+    /// `sparseResidency4Samples`.
+    pub samples4: bool,
+    /// `sparseResidency8Samples`.
+    pub samples8: bool,
+    /// `sparseResidency16Samples`.
+    pub samples16: bool,
     /// `VkPhysicalDeviceSparseProperties::residencyNonResidentStrict`.
     pub strict: bool,
-    /// `VkPhysicalDeviceSparseProperties::residencyStandard2DBlockShape`.
+    /// `VkPhysicalDeviceSparseProperties::residencyStandard2DBlockShape` (single-sample 2D images use the standard block shapes).
     pub std2d_shape: bool,
+    /// `VkPhysicalDeviceSparseProperties::residencyStandard2DMultisampleBlockShape` (multisample 2D images).
+    pub std2d_ms_shape: bool,
+    /// `VkPhysicalDeviceSparseProperties::residencyStandard3DBlockShape` (3D images).
+    pub std3d_shape: bool,
     /// The queue family of the queue that binds (one with `VK_QUEUE_SPARSE_BINDING_BIT`), None when no family has it.
     pub queue_family: Option<u32>,
 }

@@ -3,9 +3,10 @@
 //! `reported_range` is a pure function of its inputs: SDR unless every condition for HDR holds. The
 //! device fact enters only as what the display reports (`monitor`: Some(true) HDR on, Some(false) HDR off,
 //! None unknown or no window), with the fallback SDR. HDR is offered to the title only when native can
-//! transfer the HDR display word (`hdr_transfer_proven`, from `offscreen::transfer_proven`: the colour
-//! space bits of the HDR word 0x8100070422000000 are not proven, so native refuses it as `display_transfer`
-//! and an HDR title would show no picture). While it is false the answer is SDR and the display's HDR state is
+//! transfer the HDR display word (`hdr_transfer_proven`, from `offscreen::display_for`: the one display rule
+//! the live present and the final copy take, asked with the HDR word, the image format that word names and the
+//! colour spaces the device offers; native refuses the word as `display_transfer:<field>` today, so an HDR
+//! title would show no picture). While it is false the answer is SDR and the display's HDR state is
 //! logged as `hdr_not_offered_to_title`.
 //!
 //! Source for what a display offers: Vulkan `vkGetPhysicalDeviceSurfaceFormatsKHR` with
@@ -28,9 +29,23 @@ pub const HDR_DISPLAY_WORD: u64 = 0x8100_0704_2200_0000;
 /// The display is asked again after this long.
 pub const RECHECK_MS: u64 = 2000;
 
-/// Whether native can transfer the HDR display word to the screen now.
+/// Whether native can transfer the HDR display word to the screen on a device offering the swapchain colour spaces `offered`: the
+/// same `offscreen::display_for` the live present takes, with the image format the word itself names (the layout its decode gives;
+/// the live present asks with its image's format, which that decision requires to be the word's). A word that does not decode has
+/// no layout and is not transferred. Cost: a few shifts and compares, no allocation, no GPU work.
+pub fn hdr_transfer_proven_on(offered: &[ash::vk::ColorSpaceKHR]) -> bool {
+    use crate::gpu::native_frame::offscreen;
+    match offscreen::decode(HDR_DISPLAY_WORD) {
+        Ok(d) => offscreen::display_for(HDR_DISPLAY_WORD, d.layout.format(), offered).is_ok(),
+        Err(_) => false,
+    }
+}
+
+/// Whether native can transfer the HDR display word to the screen now: the colour spaces are those the live present asks of its
+/// device (`PresentOps::colour_spaces` of `VkPresentOps`).
 pub fn hdr_transfer_proven() -> bool {
-    crate::gpu::native_frame::offscreen::transfer_proven(HDR_DISPLAY_WORD)
+    use crate::gpu::native_frame::livepresent::{PresentOps, VkPresentOps};
+    hdr_transfer_proven_on(&VkPresentOps.colour_spaces())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

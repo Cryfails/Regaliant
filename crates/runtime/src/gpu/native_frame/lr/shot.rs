@@ -212,11 +212,16 @@ pub struct ShotCounts {
     /// Flips that came with no ticket: the live present made no new picture for them (its own counters name why: `present_not_written`,
     /// `display_transfer`, `present_ring_failed`, `present_no_command_buffer`), so nothing is written.
     pub no_ticket: u64,
+    /// Flips that came while no picture was wanted (`set_frame(None)`: a frame a later one follows): counted only, whatever their ticket.
+    pub unwanted: u64,
     /// Pictures written.
     pub written: u64,
     /// Pictures that failed, with the reason.
     pub failed: Vec<String>,
 }
+
+/// The frame word that means no picture is wanted.
+const NO_PICTURE: u64 = u64::MAX;
 
 struct Job {
     layout: DisplayLayout,
@@ -237,6 +242,7 @@ struct Shared {
 /// the sink's thread.
 pub struct ShotSink {
     dir: PathBuf,
+    /// The frame the next flips are written under; `NO_PICTURE`: none is wanted.
     frame: AtomicU64,
     ops: Box<dyn ShotOps>,
     shared: Arc<Shared>,
@@ -279,9 +285,11 @@ impl ShotSink {
         Ok(Arc::new(ShotSink { dir, frame: AtomicU64::new(0), ops, shared, tx: Mutex::new(Some(tx)), thread: Mutex::new(Some(thread)) }))
     }
 
-    /// The frame number the next flips are written under (`native-<frame>.png`).
-    pub fn set_frame(&self, frame: u64) {
-        self.frame.store(frame, Ordering::Relaxed);
+    /// The frame number the next flips are written under (`native-<frame>.png`); `None`: no picture is wanted (a frame of a session that
+    /// a later frame follows): the flips are counted (`ShotCounts::unwanted`) and nothing is submitted or written. `set_frame(3)` and
+    /// `set_frame(Some(3))` are the same. The number `u64::MAX` is not a frame (it means none).
+    pub fn set_frame(&self, frame: impl Into<Option<u64>>) {
+        self.frame.store(frame.into().unwrap_or(NO_PICTURE), Ordering::Relaxed);
     }
 
     /// The file a flip of frame `frame` writes.
@@ -320,11 +328,16 @@ impl FlipSink for ShotSink {
     }
 
     fn flip_with(&self, _ordinal: u64, _address: u64, _width: u32, _height: u32, _format: u32, ticket: Option<Ticket>) {
+        let frame = self.frame.load(Ordering::Relaxed);
+        if frame == NO_PICTURE {
+            self.shared.counts.lock().unwanted += 1;
+            return;
+        }
         let Some(ticket) = ticket else {
             self.shared.counts.lock().no_ticket += 1;
             return;
         };
-        let path = self.path_of(self.frame.load(Ordering::Relaxed));
+        let path = self.path_of(frame);
         self.shared.counts.lock().ticketed += 1;
         match submit_with(&*self.ops, &ticket) {
             Ok((layout, finish)) => {
@@ -474,7 +487,7 @@ mod tests {
         sink.flip_with(1, 0, 2, 2, 0, None);
         sink.flip(2, 0, 2, 2, 0);
         let c = sink.wait_written();
-        assert_eq!(c, ShotCounts { ticketed: 0, no_ticket: 2, written: 0, failed: vec![] });
+        assert_eq!(c, ShotCounts { ticketed: 0, no_ticket: 2, unwanted: 0, written: 0, failed: vec![] });
         assert_eq!(f.calls.load(Ordering::Relaxed), 0);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "a file was written");
         drop(sink);
@@ -501,6 +514,36 @@ mod tests {
         assert_eq!(std::fs::read(sink.path_of(3)).unwrap(), golden);
         assert_eq!(std::fs::read(sink.path_of(4)).unwrap(), golden);
         assert_eq!(sink.path_of(3).file_name().unwrap(), "native-3.png");
+        drop(sink);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn set_frame_none_counts_the_flip_and_writes_no_picture_then_some_writes_again() {
+        let dir = scratch("none");
+        let (format, raw, want) = cases().remove(0);
+        let f = Fake::new(raw);
+        let sink = ShotSink::with_ops(dir.clone(), Box::new(Ops(f.clone()))).unwrap();
+        // A frame a later one follows: a flip with a ticket, one without, and one through the plain `flip` are counted and nothing else.
+        sink.set_frame(None);
+        sink.flip_with(1, 0, 2, 2, 0, Some(ticket(format, 2, 2)));
+        sink.flip_with(2, 0, 2, 2, 0, None);
+        sink.flip(3, 0, 2, 2, 0);
+        let c = sink.wait_written();
+        assert_eq!(c, ShotCounts { ticketed: 0, no_ticket: 0, unwanted: 3, written: 0, failed: vec![] });
+        assert_eq!(f.calls.load(Ordering::Relaxed), 0, "nothing reached the device");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "a file was written");
+        // The judged frame: the number comes back, the picture is written; `Some(n)` and `n` are the same call.
+        sink.set_frame(Some(3));
+        sink.flip_with(4, 0, 2, 2, 0, Some(ticket(format, 2, 2)));
+        let c = sink.wait_written();
+        assert_eq!((c.ticketed, c.no_ticket, c.unwanted, c.written, c.failed.len()), (1, 0, 3, 1, 0));
+        assert_eq!(std::fs::read(sink.path_of(3)).unwrap(), crate::gpu::png::encode(2, 2, &want));
+        assert_eq!(f.calls.load(Ordering::Relaxed), 1);
+        sink.set_frame(3u64);
+        sink.set_frame(None);
+        sink.flip_with(5, 0, 2, 2, 0, Some(ticket(format, 2, 2)));
+        assert_eq!(sink.wait_written().unwanted, 4);
         drop(sink);
         std::fs::remove_dir_all(&dir).ok();
     }

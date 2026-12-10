@@ -27,6 +27,7 @@ use super::effects::{FlipInfo, Host, LiveCp, LiveHost, StreamWords, Words};
 use super::imagelife::{BindlessReach, ImageLife, Need, Refuse};
 use super::live_draw::{self, RenderLeaf};
 use super::live_ring::LiveRings;
+use super::lr::count;
 use super::issue::arena::{DevRun, DeviceRuns};
 use super::issue::barrier::{Hazards, ImgStep, Unbounded, layout_of, note_layout};
 use super::issue::seam::{Arena, BufRef, CompareFacts, Ctx, DispatchConsumer, DumpFacts, FrameStart, Hole, HoleSink, ImageStore, ImageUses, Io, LiveBook, Recorder, ShaderStore, Span, Surface, Unrun, UnrunBook, Use, hole};
@@ -438,7 +439,14 @@ impl LiveArena {
             crate::heapprobe::gpu_write(r.base, r.base.saturating_add(r.len), slot, kind, value);
             self.mem.lock().note_gpu(r, slot, value);
             self.note_native(r.base, r.base.saturating_add(r.len));
+            // (The game side learns the range, to name pages: an empty call for the game's host.)
+            self.host.device_wrote(r.base, r.base.saturating_add(r.len));
         }
+    }
+
+    /// Recorded work or a booked command may have written guest memory anywhere (the game side names every page it could hold).
+    pub fn device_wrote_unknown(&self) {
+        self.host.device_wrote_unknown();
     }
 
     /// Recorded work (queue `slot`, batch `value`) may write any word of the arena (`Mem::note_gpu_arena`). Cost: one lock of the write
@@ -461,8 +469,22 @@ impl LiveArena {
         // (`DS_HEAP_PROBE`: a relaxed flag read when off.)
         crate::heapprobe::cp_words(words, slot, batch);
         self.mem.lock().note_cp(words, slot, batch);
+        // (Words that touch are one range for the game side: one call, empty for the game's host.)
+        let mut run: Option<(u64, u64)> = None;
         for &(addr, _) in words {
             self.note_native(addr & !3, (addr & !3) + 4);
+            let (s, e) = (addr & !3, (addr & !3) + 4);
+            match run {
+                Some((rs, re)) if s <= re && s >= rs => run = Some((rs, re.max(e))),
+                Some((rs, re)) => {
+                    self.host.device_wrote(rs, re);
+                    run = Some((s, e));
+                }
+                None => run = Some((s, e)),
+            }
+        }
+        if let Some((rs, re)) = run {
+            self.host.device_wrote(rs, re);
         }
     }
 
@@ -1192,6 +1214,8 @@ impl Recorder for SpineRecorder {
         self.arena.life().note_unbounded_write(self.slot, value);
         self.hazards.note_image(Use::Write);
         self.unb.write_unbounded();
+        // (A write through a descriptor a shader wrote may reach any image's memory: the game side names every page it could hold.)
+        self.arena.device_wrote_unknown();
         if follow {
             self.arena.note_gpu_arena(self.slot, value);
         }
@@ -1459,6 +1483,8 @@ fn hole_line_wanted(lines: &AtomicU64, max: u64, totals: &HoleTotals, name: &'st
 impl HoleLog {
     pub fn note(&mut self, name: &'static str, n: u64) {
         *self.counts.entry(name).or_insert(0) += n;
+        // The census count (`lr::count`): every hole a queue's consumers or its CP operations name passes here once, whatever the log's line cap says.
+        count::note_holes(name, n);
     }
 
     pub fn take(&mut self) -> BTreeMap<&'static str, u64> {
@@ -1508,6 +1534,7 @@ impl HoleSink for LiveHoles {
 /// A hole a GPU refusal ring named (`live_ring`): logged as the first holes are, counted by name past the line cap (the flip's totals line).
 fn note_ring_hole(h: &Hole) {
     let name = intern(&h.name);
+    count::note_hole(name);
     if hole_line_wanted(&HOLE_LINES, HOLE_LINES_MAX, &TOTALS, name) {
         crate::info!("NFRAME LIVE {h}");
     }
@@ -2136,6 +2163,7 @@ impl LiveShared {
     #[allow(clippy::too_many_arguments)]
     fn book_command(&self, attempts: &[Span], written: &[Span], delta: &Unrun, slot: usize, spine: &Spine, at: Option<&At>, program: u64, first: Option<First>, fallback: &'static str, skipped: bool) {
         let refused = skipped || first.is_some();
+        self.tell_host(written, delta);
         // A reader's input is looked up on the word book before this call's own notes go on it (`publish`): the call may write what it
         // read, and its own note must not be named as the writer of its input. (Leaf lock, one read.)
         let reader = refused && first.is_some_and(|f| is_reader(f.name));
@@ -2150,6 +2178,39 @@ impl LiveShared {
             }
         }
         self.book_ring(fed, mem, t, attempts, slot, at, program, first, fallback, refused);
+    }
+
+    /// Tells the game side what the call wrote or was booked to write: the ranges and images its skipped commands would have written, a write
+    /// of unknown extent (an unknown writer, or a command that ran and wrote memory the CPU cannot bound), and the guest memory of each surface
+    /// it recorded a write into (a surface no store holds any more is a write of unknown extent). Only when the host keeps them
+    /// (`Host::device_writes_wanted`: one call otherwise, no lock and no allocation).
+    fn tell_host(&self, written: &[Span], delta: &Unrun) {
+        let host = &self.arena.host;
+        if !host.device_writes_wanted() {
+            return;
+        }
+        if delta.ranges.len() > 0 {
+            for (s, e) in delta.ranges.ranges() {
+                host.device_wrote(s, e);
+            }
+        }
+        if delta.images.len() > 0 {
+            for (s, e) in delta.images.ranges() {
+                host.device_wrote(s, e);
+            }
+        }
+        if delta.unknown > 0 || delta.ranged > 0 {
+            host.device_wrote_unknown();
+        }
+        if !written.is_empty() {
+            let held = self.lock_images().0.held_ranges();
+            for w in written {
+                match held.iter().find(|&&(s, len)| s <= w.base && w.base - s < len) {
+                    Some(&(s, len)) => host.device_wrote(s, s.saturating_add(len)),
+                    None => host.device_wrote_unknown(),
+                }
+            }
+        }
     }
 
     /// The booking of `book_command` once the call's notes are published (`mem`: the record sequence the word book named as the writer of
@@ -2800,6 +2861,9 @@ pub struct LiveQueue {
     draw: DrawCell,
     /// The gfx queue's present ring (`livepresent`); no use on another queue.
     present: Mutex<super::livepresent::Presenter>,
+    /// The reader's refusals as they stood at the last submission end (after the consumers' holes were merged into them): what is new at
+    /// the next one is the reader's own stops (`lr::count`). Touched by the queue's reader at a submission end only.
+    stops_seen: Mutex<super::Skips>,
 }
 
 /// Runs of adjacent ascending addresses of `words`: (address, values).
@@ -2996,12 +3060,26 @@ impl LiveCp for LiveQueue {
     }
 
     fn end_submission(&self, skips: &mut super::Skips) {
+        // The reader's own stops since the last submission end (its `skips` only grow) are holes of the census count; the holes the
+        // consumers named were counted when they were named (`HoleLog::note`) and are merged below, after the stops are told apart.
+        let stops = if skips.is_empty() { None } else { Some(skips.since(&self.stops_seen.lock())) };
         for (n, c) in self.holes.lock().take() {
             skips.note_count(n, c);
         }
         // Named apart from the holes: GPU reads refused over a pending CPU effect, and addresses the write history could not record.
         skips.note_count(super::submit::pending::GPU_READ_OF_PENDING_CP_EFFECT, self.shared.arena.take_cp_effect_reads());
         skips.note_count(super::submit::pending::WRITE_HISTORY_FULL, self.spine.take_hist_full(self.slot));
+        if let Some(stops) = stops {
+            let mut named = BTreeMap::new();
+            stops.add_into(&mut named);
+            for (n, c) in named {
+                count::note_holes(intern(&n), c);
+            }
+        }
+        // Everything in `skips` now (the holes and the two named-apart counts above included) is seen: the next call counts only new stops.
+        if !skips.is_empty() {
+            *self.stops_seen.lock() = skips.clone();
+        }
     }
 }
 
@@ -3056,6 +3134,7 @@ impl DispatchSink for LiveDispatch {
             Verdict::Done => (false, "dispatch_not_run"),
             Verdict::Skip(n) | Verdict::SkipDetail(n, _) => (true, *n),
         };
+        count_dispatch(&verdict);
         sh.book_command(self.images.attempted(), self.images.written(), &delta, self.slot, &self.spine, Some(at), program, holes.1, why, skipped);
         sh.call_time(self.slot);
         verdict
@@ -3070,6 +3149,8 @@ impl DispatchSink for LiveDispatch {
         rec.begin_call();
         sh.staging_pressure(&mut rec);
         let mut holes = LiveHoles::new(self.holes.clone());
+        // (A dispatch the book skipped before the sink has no verdict of the sink's: it is a refused dispatch.)
+        count::note_dispatch(false);
         {
             let qa = QueueArena::new(&sh.arena, &self.spine, self.slot);
             let mut cx = Ctx::live_call(Io { arena: &qa, rec: &mut *rec, holes: &mut holes }, &mut self.images, &*sh.shaders, UnrunBook::live_call(&sh.book, &mut delta));
@@ -3081,6 +3162,11 @@ impl DispatchSink for LiveDispatch {
         sh.book_command(self.images.attempted(), self.images.written(), &delta, self.slot, &self.spine, Some(at), 0, holes.1, why, true);
         sh.call_time(self.slot);
     }
+}
+
+/// A dispatch's verdict in the census count (`lr::count`): it ran, or it was refused or skipped (a name the hole counts hold).
+fn count_dispatch(v: &Verdict) {
+    count::note_dispatch(matches!(v, Verdict::Done));
 }
 
 /// The reader's command hook: a draw goes to the live draw lane (L4), which records it on the gfx queue's recorder; a draw the lane
@@ -3166,6 +3252,8 @@ impl CommandHook for LiveDraws {
                 DRAWS_DONE.fetch_add(1, Ordering::Relaxed);
             }
         }
+        // The census count (`lr::count`): a draw with no lane to run it is a refused draw too (`skipped` starts true).
+        count::note_draw(!skipped);
         drop(lane);
         // An open draw group still draws into its surfaces after this call: it keeps them pinned until the lane closes (a dispatch on
         // the gfx queue, the flip), so no other queue makes one larger or replaces it under the group.
@@ -3183,7 +3271,7 @@ pub fn queue_parts(
     let rec = Arc::new(Mutex::new(SpineRecorder::new(spine.clone(), slot, shared.arena.clone(), ops, shared.leaf.clone())));
     let holes = Arc::new(Mutex::new(HoleLog::default()));
     let draw: DrawCell = Arc::new(Mutex::new(None));
-    let queue = Arc::new(LiveQueue { shared: shared.clone(), spine: spine.clone(), slot, gfx, rec: rec.clone(), holes: holes.clone(), draw: draw.clone(), present: Mutex::new(super::livepresent::Presenter::new(Box::new(super::livepresent::VkPresentOps))) });
+    let queue = Arc::new(LiveQueue { shared: shared.clone(), spine: spine.clone(), slot, gfx, rec: rec.clone(), holes: holes.clone(), draw: draw.clone(), present: Mutex::new(super::livepresent::Presenter::new(Box::new(super::livepresent::VkPresentOps))), stops_seen: Mutex::new(super::Skips::default()) });
     let dispatch = LiveDispatch { shared: shared.clone(), spine: spine.clone(), slot, gfx, rec: rec.clone(), holes: holes.clone(), consumer: SeamCompute::new_live(slots, gpu), images: LockedImages::new(shared.clone(), slot), draw: draw.clone() };
     let draws = LiveDraws { images: LockedImages::new(shared.clone(), slot), shared, spine, slot, gfx, rec, holes, draw };
     (queue, dispatch, draws)
@@ -3730,6 +3818,15 @@ pub fn requested() -> bool {
     env_store().is_some()
 }
 
+/// The guest memory `(start, bytes)` of every surface the installed image store holds (one take of the store's lock; a no-game player's
+/// carry between frames counts the CPU writes under them). Empty when no engine is installed.
+pub fn held_ranges() -> Vec<(u64, u64)> {
+    match GLOBAL.get() {
+        Some(Ok(g)) => g.shared.lock_images().0.held_ranges(),
+        _ => Vec::new(),
+    }
+}
+
 /// Whether the live engine is installed (the hooks have a rule to follow).
 pub fn installed() -> bool {
     HOOKS.get().is_some()
@@ -3796,6 +3893,12 @@ pub fn ensure_built() -> Result<(), String> {
     let Some(root) = env_store() else { return Err("live engine: DS_NATIVE_STORE is not set".to_string()) };
     let spine = super::submit::global().map_err(|n| format!("live engine: the spine could not be made ({n})"))?;
     GLOBAL.get_or_init(|| build(&spine, &root)).clone().map(|_| ())
+}
+
+/// Makes the live store's draws wait for their second forms (`true`, a replay) or hold back while they build (`false`, live play), once the
+/// store is loaded (`ensure_built`). False: no store is loaded yet. The no-game live replay sets it before its first draw.
+pub fn set_form_waits(waits: bool) -> bool {
+    STORE.get().map(|s| s.set_form_waits(waits)).is_some()
 }
 
 fn build(spine: &Arc<Spine>, root: &std::path::Path) -> Result<Arc<Global>, String> {
@@ -6646,10 +6749,15 @@ mod tests {
             m.extend(e);
         }
         // The first flip ends epoch 0 (nothing is complete yet: epoch 1 has not ended), the second completes it.
+        let base = count::snapshot();
         r.queue.shared.end_epoch(&r.spine);
         assert!(rings.row().contains("drained=0"), "{}", rings.row());
+        assert_eq!(count::snapshot().since(&base), count::Snapshot::default(), "nothing drained: nothing counted");
         r.queue.shared.end_epoch(&r.spine);
         assert!(rings.row().contains("rotations=2 drained=1 entries=1 holes=1"), "{}", rings.row());
+        // The ring's hole is in the census count by its name, once.
+        let d = count::snapshot().since(&base);
+        assert_eq!(d.holes.iter().map(|(n, c)| (*n, *c)).collect::<Vec<_>>(), vec![("desc_gpu_unmapped", 1)]);
         assert_eq!(mems[0].lock().len(), 16, "the ring was recycled");
     }
 
@@ -6876,6 +6984,247 @@ mod tests {
         assert_eq!(s.recorded, 0);
         assert!(s.refused.is_some());
         assert_eq!(*log.lock(), vec![format!("memory_written {far:#x} 0x4")]);
+    }
+
+    // ---- the census counts (`lr::count`): every hole by name, every draw and dispatch by verdict ----
+
+    #[test]
+    fn live_count_a_consumer_hole_a_ring_hole_and_a_cp_hole_are_counted_by_name_and_none_is_lost_past_the_line_cap() {
+        let base = count::snapshot();
+        // (A call that names nothing counts nothing: must change nothing.)
+        let log = Arc::new(Mutex::new(HoleLog::default()));
+        drop(LiveHoles::new(log.clone()));
+        assert_eq!(count::snapshot().since(&base), count::Snapshot::default());
+        // A consumer's holes: more than the line cap of the process, all counted; the queue's own log keeps its count as before.
+        let mut h = LiveHoles::new(log.clone());
+        for _ in 0..HOLE_LINES_MAX + 20 {
+            h.hole(Hole::new("rcount_test_consumer_hole", 0x1000));
+        }
+        h.hole(Hole::new("rcount_test_other_hole", 0x2000));
+        assert!(HOLE_LINES.load(Ordering::Relaxed) > HOLE_LINES_MAX, "the line cap was passed");
+        // A ring hole (the refusal ring's drain).
+        note_ring_hole(&Hole::new("rcount_test_ring_hole", 0x3000));
+        note_ring_hole(&Hole::new("rcount_test_ring_hole", 0x3000));
+        // A hole a CP operation names straight into the queue's log.
+        log.lock().note("rcount_test_cp_hole", 3);
+        let d = count::snapshot().since(&base);
+        let got: Vec<(&str, u64)> = d.holes.iter().map(|(n, c)| (*n, *c)).collect();
+        assert_eq!(got, vec![("rcount_test_consumer_hole", HOLE_LINES_MAX + 20), ("rcount_test_cp_hole", 3), ("rcount_test_other_hole", 1), ("rcount_test_ring_hole", 2)]);
+        // The queue's log holds what it held before this piece: the consumer's and the CP's holes by name, not the ring's.
+        let taken = log.lock().take();
+        assert_eq!(taken.get("rcount_test_consumer_hole"), Some(&(HOLE_LINES_MAX + 20)));
+        assert_eq!(taken.get("rcount_test_cp_hole"), Some(&3));
+        assert!(!taken.contains_key("rcount_test_ring_hole"));
+        // Taking the log counts nothing again.
+        assert_eq!(count::snapshot().since(&base), d);
+    }
+
+    #[test]
+    fn live_count_a_dispatch_run_and_a_dispatch_skip_count_in_their_verdict() {
+        let base = count::snapshot();
+        count_dispatch(&Verdict::Done);
+        count_dispatch(&Verdict::Done);
+        count_dispatch(&Verdict::Skip("rcount_test"));
+        count_dispatch(&Verdict::SkipDetail("rcount_test", 7));
+        let d = count::snapshot().since(&base);
+        assert_eq!((d.dispatches_clean, d.dispatches_refused, d.draws_clean, d.draws_refused), (2, 2, 0, 0));
+        // The sink's own refusals: no program in the store (a Skip verdict), and a dispatch the book skipped before the sink.
+        let r = Rig::new(true);
+        let at = At { queue: crate::gpu::GFX, submit: 3, packet: 0x500, seq: 7 };
+        let dp = DispatchPacket { groups: Some([1, 1, 1]), indirect: None, initiator: 0, predicated: false };
+        let base = count::snapshot();
+        let v = r.dispatch.lock().dispatch(&at, &dp, 0xd07cc984c3426d63, &Regs::new());
+        assert!(matches!(v, Verdict::Skip(_)), "{v:?}");
+        let d = count::snapshot().since(&base);
+        assert_eq!((d.dispatches_clean, d.dispatches_refused), (0, 1));
+        r.dispatch.lock().skipped(&at, 0x4000, &Regs::new(), "rcount_test_pgm");
+        let d = count::snapshot().since(&base);
+        assert_eq!((d.dispatches_clean, d.dispatches_refused, d.draws_clean, d.draws_refused), (0, 2, 0, 0));
+    }
+
+    /// A draw lane that runs every draw to its end.
+    struct DoneDraw;
+
+    impl DrawSkip for DoneDraw {
+        fn skip(&mut self, _at: &At, _c: &CommandCtx<'_>, _cx: &mut Ctx<'_>, name: &'static str) -> Verdict {
+            Verdict::Skip(name)
+        }
+        fn runs(&self) -> bool {
+            true
+        }
+        fn run(&mut self, _at: &At, _c: &CommandCtx<'_>, _cx: &mut Ctx<'_>) -> Verdict {
+            Verdict::Done
+        }
+    }
+
+    #[test]
+    fn live_count_a_draw_that_ran_and_a_draw_that_was_skipped_or_had_no_lane_count_in_their_verdict() {
+        let regs = Regs::new();
+        let base = count::snapshot();
+        // A lane that does not run draws, and a lane whose run is refused: refused draws.
+        let r = Rig::new(true);
+        r.draws.lock().command(&command_ctx(&regs, crate::gpu::GFX, 1));
+        let r2 = Rig::with(true, true);
+        r2.draws.lock().command(&command_ctx(&regs, crate::gpu::GFX, 1));
+        let d = count::snapshot().since(&base);
+        assert_eq!((d.draws_clean, d.draws_refused, d.dispatches_clean, d.dispatches_refused), (0, 2, 0, 0));
+        // A lane that runs the draw: a clean draw, and the draw status counter agrees.
+        *r2.draws.lock().draw.lock() = Some(SendDraw(Box::new(DoneDraw)));
+        let done = DRAWS_DONE.load(Ordering::Relaxed);
+        r2.draws.lock().command(&command_ctx(&regs, crate::gpu::GFX, 2));
+        r2.draws.lock().command(&command_ctx(&regs, crate::gpu::GFX, 3));
+        let d = count::snapshot().since(&base);
+        assert_eq!((d.draws_clean, d.draws_refused), (2, 2));
+        assert!(DRAWS_DONE.load(Ordering::Relaxed) >= done + 2);
+        // Another queue's draw is refused by name (`draw_not_on_graphics_queue`): the lane never runs it.
+        let slot2 = r2.spine.attach(7, "acb").unwrap();
+        let ring = FakeRing { used: 0, cap: u64::MAX, resets: Arc::new(AtomicU64::new(0)) };
+        let (_q, _d, mut other) = queue_parts(r2.queue.shared.clone(), r2.spine.clone(), slot2, false, Arc::new(NoSlots), Box::new(LogOps(r2.log.clone(), r2.fake.clone())), Box::new(ring));
+        other.command(&command_ctx(&regs, 7, 4));
+        let d = count::snapshot().since(&base);
+        assert_eq!((d.draws_clean, d.draws_refused), (2, 3));
+        // No draw lane could be made: the draw is not run, and it is a refused draw (its hole is counted by name).
+        let make: DrawMaker = Box::new(|| Err("rcount test: no lane".to_string()));
+        let shared = LiveShared::new(r2.arena.clone(), Arc::new(NoShaders), Box::new(NoImages), None, make);
+        let slot3 = r2.spine.attach(9, "acb2").unwrap();
+        let ring = FakeRing { used: 0, cap: u64::MAX, resets: Arc::new(AtomicU64::new(0)) };
+        let (_q, _d, mut nolane) = queue_parts(shared, r2.spine.clone(), slot3, true, Arc::new(NoSlots), Box::new(LogOps(r2.log.clone(), r2.fake.clone())), Box::new(ring));
+        nolane.command(&command_ctx(&regs, 9, 5));
+        let d = count::snapshot().since(&base);
+        assert_eq!((d.draws_clean, d.draws_refused), (2, 4));
+        assert_eq!(d.holes.get(name::LIVE_DRAW_LANE_UNAVAILABLE), Some(&1));
+    }
+
+    #[test]
+    fn live_count_the_readers_own_stops_are_counted_once_at_the_submission_end_and_the_consumers_holes_are_not_counted_twice() {
+        use super::super::Skips;
+        let r = Rig::new(true);
+        let base = count::snapshot();
+        let mut skips = Skips::default();
+        // Nothing noted: nothing counted (must change nothing).
+        r.queue.end_submission(&mut skips);
+        assert_eq!(count::snapshot().since(&base), count::Snapshot::default());
+        // The reader stopped twice by one name, once by another with a detail; a consumer named a hole in the same submission.
+        skips.note("rcount_test_stop_a");
+        skips.note_detail("rcount_test_stop_b", 5);
+        skips.note_detail("rcount_test_stop_b", 5);
+        LiveHoles::new(r.queue.holes.clone()).hole(Hole::new("rcount_test_cons_hole", 0x10));
+        r.queue.end_submission(&mut skips);
+        let d = count::snapshot().since(&base);
+        let got: Vec<(&str, u64)> = d.holes.iter().map(|(n, c)| (*n, *c)).collect();
+        assert_eq!(got, vec![("rcount_test_cons_hole", 1), ("rcount_test_stop_a", 1), ("rcount_test_stop_b5", 2)], "the hole once, the stops once each");
+        assert_eq!(skips.count("rcount_test_cons_hole"), 1, "the reader's refusals still hold the consumer's hole as before");
+        // A later submission with nothing new counts nothing; one new stop counts only itself.
+        r.queue.end_submission(&mut skips);
+        assert_eq!(count::snapshot().since(&base), d);
+        skips.note("rcount_test_stop_a");
+        r.queue.end_submission(&mut skips);
+        let d2 = count::snapshot().since(&base);
+        assert_eq!(d2.holes.get("rcount_test_stop_a"), Some(&2));
+        assert_eq!((d2.holes.get("rcount_test_stop_b5"), d2.holes.get("rcount_test_cons_hole")), (Some(&2), Some(&1)));
+    }
+
+    // ---- what the engine tells the game side (piece rcarry)
+
+    /// An image store that holds the given guest ranges `(start, bytes)`; its other answers are `NoImages`'.
+    struct HeldImages(Vec<(u64, u64)>);
+
+    impl ImageStore for HeldImages {
+        fn texture(&mut self, _io: &mut Io<'_>, _t: &[u32; 8], _w: bool) -> Result<Surface, &'static str> {
+            Err("image_unresolved")
+        }
+        fn color_target(&mut self, _io: &mut Io<'_>, _r: &Regs, _s: u32) -> Result<Surface, &'static str> {
+            Err("image_unresolved")
+        }
+        fn depth_target(&mut self, _io: &mut Io<'_>, _r: &Regs) -> Result<Surface, &'static str> {
+            Err("image_unresolved")
+        }
+        fn sampler(&mut self, _s: &[u32; 4]) -> Result<vk::Sampler, &'static str> {
+            Err("sampler_unresolved")
+        }
+        fn written(&self, _base: u64) -> Option<Surface> {
+            None
+        }
+        fn held_ranges(&self) -> Vec<(u64, u64)> {
+            self.0.clone()
+        }
+    }
+
+    /// Recorded writes reach the host as ranges: a surface-less buffer write as its range, CP words as the runs they make (words that touch are one
+    /// range, any order), a write through a descriptor no command named as a write of unknown extent. Must change nothing: with a host that wants
+    /// nothing (the game's, a plain one) the same calls tell it nothing and the arena answers as before.
+    #[test]
+    fn live_recorded_writes_are_told_to_the_host_as_ranges_and_unknown_writes() {
+        let r = Rig::new(true);
+        // The host wants nothing (the default): nothing is kept.
+        r.arena.note_gpu_write(&r.buf(BASE + 0x1000, 0x40), r.slot, 1, 0);
+        r.arena.note_cp_words(&[(BASE + 0x1100, 1)], r.slot, 1);
+        let (slot2, mut rec2) = second_queue(&r);
+        rec2.write_unbounded(true);
+        assert_eq!(r.host.take_told(), (Vec::new(), 0));
+        assert!(Arena::gpu_written(&*r.arena, GuestRange { base: BASE + 0x1000, len: 4 }), "the arena's own answers are as before");
+        // The host keeps what it is told.
+        r.host.keep_told(true);
+        r.arena.note_gpu_write(&r.buf(BASE + 0x2000, 0x40), r.slot, 2, 0);
+        assert_eq!(r.host.take_told(), (vec![(BASE + 0x2000, BASE + 0x2040)], 0));
+        r.arena.note_cp_words(&[(BASE + 0x3001, 1), (BASE + 0x3004, 2), (BASE + 0x3008, 3), (BASE + 0x3100, 4), (BASE + 0x30fc, 5)], r.slot, 3);
+        assert_eq!(r.host.take_told(), (vec![(BASE + 0x3000, BASE + 0x300c), (BASE + 0x3100, BASE + 0x3104), (BASE + 0x30fc, BASE + 0x3100)], 0));
+        r.arena.note_cp_words(&[], r.slot, 4);
+        assert_eq!(r.host.take_told(), (Vec::new(), 0), "no word, no call");
+        rec2.write_unbounded(true);
+        assert_eq!(r.host.take_told(), (Vec::new(), 1));
+        let _ = slot2;
+    }
+
+    /// What a booked command tells the host: the ranges and images a skipped command would have written, one unknown write for an unknown writer or a
+    /// command that wrote memory the CPU cannot bound, and the guest memory of each surface it recorded work into (a surface no store holds is a
+    /// write of unknown extent). A host that wants nothing is told nothing, and no store lock is taken for it.
+    #[test]
+    fn live_a_booked_command_tells_the_host_its_ranges_images_unknown_writes_and_surfaces() {
+        let r = Rig::with_images(true, Box::new(HeldImages(vec![(BASE + 0x8000, 0x3000)])));
+        let sh = r.queue.shared.clone();
+        let mut delta = Unrun { cmd: 3, ..Unrun::default() };
+        delta.note(GuestRange { base: BASE + 0x2000, len: 0x40 });
+        delta.note(GuestRange { base: BASE + 0x2040, len: 0x40 });
+        delta.note_image(GuestRange { base: BASE + 0x6000, len: 0x1000 });
+        let (inside, edge, outside) = (Span::whole(BASE + 0x9000), Span::whole(BASE + 0xa000 + 0xfff), Span::whole(BASE + 0xb000));
+        // A host that wants nothing: nothing, even with the store locked (no lock is taken).
+        {
+            let _held = sh.images.lock();
+            sh.book_command(&[], &[inside, outside], &delta, r.slot, &r.spine, None, 0, None, "x", true);
+        }
+        assert_eq!(r.host.take_told(), (Vec::new(), 0));
+        // A host that keeps: ranges, images, then the surfaces in order: held (its whole range), held at its last byte, not held (unknown).
+        r.host.keep_told(true);
+        sh.tell_host(&[inside, edge, outside], &delta);
+        assert_eq!(
+            r.host.take_told(),
+            (vec![(BASE + 0x2000, BASE + 0x2080), (BASE + 0x6000, BASE + 0x7000), (BASE + 0x8000, BASE + 0xb000), (BASE + 0x8000, BASE + 0xb000)], 1),
+            "the two buffer ranges are one; the surface past the held range is an unknown write"
+        );
+        // An unknown writer on the book, and a command that ran and wrote memory the CPU cannot bound.
+        let mut u = Unrun { cmd: 4, ..Unrun::default() };
+        u.raise("some_cause");
+        sh.tell_host(&[], &u);
+        assert_eq!(r.host.take_told(), (Vec::new(), 1));
+        let mut b = Unrun { cmd: 5, ..Unrun::default() };
+        b.device_ranged("a_store_through_a_written_descriptor");
+        sh.tell_host(&[], &b);
+        assert_eq!(r.host.take_told(), (Vec::new(), 1));
+        // A call that wrote nothing tells nothing; booking goes on to tell through `book_command`.
+        sh.tell_host(&[], &Unrun::default());
+        assert_eq!(r.host.take_told(), (Vec::new(), 0));
+        sh.book_command(&[], &[inside], &delta, r.slot, &r.spine, None, 0, None, "x", true);
+        assert_eq!(r.host.take_told().1, 0);
+        assert!(!sh.words.covers(BASE + 0x9000, 4), "the booking itself is as before: the surface is not a word-book note");
+    }
+
+    /// The installed engine's held ranges: empty when none is installed (a test process has none).
+    #[test]
+    fn live_held_ranges_are_empty_with_no_engine_installed() {
+        if !installed() {
+            assert!(held_ranges().is_empty());
+        }
     }
 
     // ---- the CP write rules: dword alignment (cp_unaligned), the copy length and overlap refusals, and the 64 KiB update pieces ----

@@ -296,6 +296,12 @@ impl SavedStore {
         Ok(SavedStore { store, compute, shared: true, refusals, compute_refused, found: pipecache::PipeMap::new(), lax: None, misses: None, forms: super::forms::FormService::vulkan(true) })
     }
 
+    /// Whether a draw waits for its second form (a replay: the census does not depend on compile timing) or is held back while it builds
+    /// (live play). An existing mode of the form service (`FormService::set_waits`); the no-game live replay sets it before its first draw.
+    pub fn set_form_waits(&self, waits: bool) {
+        self.forms.set_waits(waits);
+    }
+
     /// The session's second forms: (built, refused, draws held back while pending).
     pub fn form_counts(&self) -> (u64, u64, u64) {
         self.forms.counts()
@@ -349,6 +355,15 @@ fn whole_record(c: &crate::gpu::vk::Ctx, root: &Path) -> Result<crate::gpu::nati
     startup::whole_set_record(c, root).map_err(|why| format!("the whole-game set is not loaded: {why}"))
 }
 
+/// The live store's headerless compute programs (`ShaderStore::headerless_compute`), set when the live store is opened.
+static LIVE_HEADERLESS: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+
+/// The content hashes of the programs the live store holds that were built from dispatch registers (sorted, without repeats), or None
+/// while no live store is open. The live replay's player asks it once the store is built.
+pub fn live_headerless_compute() -> Option<&'static [u64]> {
+    LIVE_HEADERLESS.get().map(Vec::as_slice)
+}
+
 impl SavedStore {
     /// The live engine's store: every key of every key list under the shared store `root` (no save, so no one list), with no
     /// compile. Vulkan is up (the shader-object device). Reads the store; writes nothing.
@@ -383,6 +398,10 @@ impl SavedStore {
         );
         let intern = crate::gpu::native_pass::direct::store::shared::intern;
         let compute_refused = keys.refused.iter().map(|(id, n)| (*id, intern(n))).collect();
+        // The content hashes of the programs this store was built from dispatch registers (the eboot's own, no shader object): the live
+        // replay's player registers a headerless program of a saved frame only if the store holds it (`lr::hdrless`). One pass over the
+        // compute index, once per boot.
+        let _ = LIVE_HEADERLESS.set(compute.from_registers());
         Ok(SavedStore { store, compute, shared: true, refusals: BTreeMap::new(), compute_refused, found: pipecache::PipeMap::new(), lax: None, misses: Some(MissLog::default()), forms: super::forms::FormService::vulkan(false) })
     }
 

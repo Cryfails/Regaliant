@@ -16,10 +16,28 @@
 use crate::gpu::native_frame::compute::GuestRange;
 use crate::gpu::native_frame::effects::{FlipInfo, Host, LiveHost, Words};
 use crate::gpu::native_frame::file_host::{Meta, Save, flip_info};
-use crate::gpu::native_frame::issue::arena::{block_kind, first_at_or_above, gpu_hole_bases_of, non_resident_of, non_resident_spans_of, save_hole_besides_of, save_hole_of};
+use crate::gpu::native_frame::issue::arena::{RangeSet, block_kind, first_at_or_above, gpu_hole_bases_of, non_resident_of, non_resident_spans_of, save_hole_besides_of, save_hole_of};
+use parking_lot::{Mutex, RwLock};
+use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
+
+/// The page the engine's writes are told in and the carry names (the save's `cpuw` page).
+const PAGE: u64 = 4096;
+
+/// A hole name as a `&'static str`: each distinct name is kept once for the life of the process (the names are the save's hole kinds and the
+/// carry's, a handful, never one per hole).
+fn intern(name: &str) -> &'static str {
+    static NAMES: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
+    let mut names = NAMES.lock();
+    if let Some(n) = names.get(name).copied() {
+        return n;
+    }
+    let n: &'static str = Box::leak(name.to_string().into_boxed_str());
+    names.insert(n);
+    n
+}
 
 /// The frame-start facts of one saved frame: what `GpuArena` holds after it loads the frame (`save.meta.holes[frame]`, which the
 /// save's parser already completes with the NFSAVE2 rule that names a record's base `gpu_image_contents`; `gpu_hole_bases_of`; the
@@ -50,17 +68,18 @@ impl SaveFacts {
         Ok(SaveFacts::new(holes.clone(), meta.nonres.get(frame).cloned().unwrap_or_default()))
     }
 
-    pub fn save_hole(&self, r: GuestRange) -> Option<&str> {
-        save_hole_of(&self.holes, r)
+    // (The names come back as `&'static str` (`intern`): the host swaps its facts between frames under a lock, so an answer cannot borrow from them.)
+    pub fn save_hole(&self, r: GuestRange) -> Option<&'static str> {
+        save_hole_of(&self.holes, r).map(intern)
     }
 
-    pub fn save_hole_at(&self, base: u64) -> Option<&str> {
+    pub fn save_hole_at(&self, base: u64) -> Option<&'static str> {
         let first = self.surfaces.partition_point(|s| s.0 < base);
-        self.surfaces.get(first).filter(|s| s.0 == base).map(|s| self.holes[s.1].0.as_str())
+        self.surfaces.get(first).filter(|s| s.0 == base).map(|s| intern(self.holes[s.1].0.as_str()))
     }
 
-    pub fn save_hole_besides(&self, r: GuestRange, kind: &str) -> Option<&str> {
-        save_hole_besides_of(&self.holes, r, kind)
+    pub fn save_hole_besides(&self, r: GuestRange, kind: &str) -> Option<&'static str> {
+        save_hole_besides_of(&self.holes, r, kind).map(intern)
     }
 
     pub fn gpu_image_from(&self, base: u64) -> Option<u64> {
@@ -77,15 +96,35 @@ impl SaveFacts {
     }
 }
 
-/// The game's side for a no-game run of one saved frame.
+/// The frame the host answers for and its facts: swapped as one by `ReplayHost::set_frame`.
+struct Current {
+    frame: usize,
+    facts: SaveFacts,
+}
+
+/// What the engine told the host its work wrote (`Host::device_wrote`), kept while recording is on.
+#[derive(Default)]
+struct Noted {
+    /// `[start, end)` ranges in the order told; a range that starts where the last one ended extends it.
+    ranges: Vec<(u64, u64)>,
+    /// A write of unknown extent was raised.
+    unknown: bool,
+}
+
+/// The game's side for a no-game run of a saved frame, or of frames one after another (`set_frame`).
 pub(crate) struct ReplayHost {
     /// The memory, the clock, the pause and the wait budget: the process's own (a stand-in in the tests).
     inner: Arc<dyn Host>,
     save: Arc<Save>,
-    frame: usize,
-    facts: SaveFacts,
+    /// The frame and its facts: one read take per Host call that answers from them.
+    cur: RwLock<Current>,
     flips: AtomicU64,
     eops: AtomicU64,
+    /// Whether `device_wrote` and `device_wrote_unknown` keep what they are told (on for the frames a later frame follows).
+    recording: AtomicBool,
+    noted: Mutex<Noted>,
+    /// The calls kept while recording was on (the carry's line prints them).
+    wrote_calls: AtomicU64,
 }
 
 impl ReplayHost {
@@ -100,12 +139,62 @@ impl ReplayHost {
             return Err(format!("save has no frame {frame} (frames={})", save.meta.frames));
         }
         let facts = SaveFacts::of_meta(&save.meta, frame)?;
-        Ok(ReplayHost { inner, save, frame, facts, flips: AtomicU64::new(0), eops: AtomicU64::new(0) })
+        Ok(ReplayHost {
+            inner,
+            save,
+            cur: RwLock::new(Current { frame, facts }),
+            flips: AtomicU64::new(0),
+            eops: AtomicU64::new(0),
+            recording: AtomicBool::new(false),
+            noted: Mutex::new(Noted::default()),
+            wrote_calls: AtomicU64::new(0),
+        })
+    }
+
+    /// Makes frame `frame` of the save the frame the host answers for: its holes (the save's, then `extra_holes`: the carry's page holes,
+    /// each `(name, page base)`), its GPU-image bases, its non-resident spans and its display, swapped as one (a Host call sees the old
+    /// frame's facts or the new one's whole). Called between frames, with the queues idle; the flip and interrupt counts go on.
+    pub fn set_frame(&self, frame: usize, extra_holes: Vec<(String, u64)>) -> Result<(), String> {
+        if frame >= self.save.meta.frames || frame >= self.save.meta.flip.len() || frame >= self.save.meta.display.len() {
+            return Err(format!("save has no frame {frame} (frames={})", self.save.meta.frames));
+        }
+        let mut holes = self.save.meta.holes.get(frame).cloned().ok_or_else(|| format!("save has no frame {frame} (frames={})", self.save.meta.frames))?;
+        holes.extend(extra_holes);
+        let facts = SaveFacts::new(holes, self.save.meta.nonres.get(frame).cloned().unwrap_or_default());
+        *self.cur.write() = Current { frame, facts };
+        Ok(())
+    }
+
+    /// The frame the host answers for.
+    pub fn frame(&self) -> usize {
+        self.cur.read().frame
+    }
+
+    /// Keeps (true) or drops (false) what the engine tells the host its work wrote. On for the frames a later frame follows, off for the
+    /// judged frame (a relaxed load and nothing else per told range).
+    pub fn set_recording(&self, on: bool) {
+        self.recording.store(on, Ordering::Release);
+    }
+
+    /// Takes what was kept since the last take: the 4 KiB pages every told range meets (merged, `[start, end)` page bounds), and whether
+    /// a write of unknown extent was raised.
+    pub fn take_written(&self) -> (RangeSet, bool) {
+        let n = std::mem::take(&mut *self.noted.lock());
+        let mut pages = RangeSet::default();
+        for (s, e) in n.ranges {
+            pages.add(s & !(PAGE - 1), e.saturating_add(PAGE - 1) & !(PAGE - 1));
+        }
+        (pages, n.unknown)
+    }
+
+    /// How many told ranges and unknown writes were kept so far (they count while recording is on).
+    pub fn wrote_calls(&self) -> u64 {
+        self.wrote_calls.load(Ordering::Relaxed)
     }
 
     /// How this frame's saved bytes are mapped (piece lrrmap, `maps::plan`): by the save's own table when it has one, else all writable.
     pub fn map_plan(&self) -> Result<super::maps::FramePlan, String> {
-        super::maps::plan(&self.save, self.frame)
+        super::maps::plan(&self.save, self.frame())
     }
 
     /// Flips accepted so far.
@@ -166,12 +255,12 @@ impl Host for ReplayHost {
     /// Accepted and answered with the display the save names for this frame (`file_host::flip_info`).
     fn flip(&self, _handle: i32, _index: i32, _arg: i64) -> Result<FlipInfo, i32> {
         self.flips.fetch_add(1, Ordering::Relaxed);
-        flip_info(&self.save.meta, self.frame)
+        flip_info(&self.save.meta, self.cur.read().frame)
     }
     /// The display the save names for this frame, whatever the buffer index: what a live engine copies at the flip. None: the save names
     /// none (a flip then fails with `ERR_NO_DISPLAY`).
     fn display(&self, _index: i32) -> Option<FlipInfo> {
-        flip_info(&self.save.meta, self.frame).ok()
+        flip_info(&self.save.meta, self.cur.read().frame).ok()
     }
     fn display_busy(&self, _handle: i32, _index: i32) -> bool {
         false
@@ -189,22 +278,44 @@ impl Host for ReplayHost {
         self.inner.wait_packet(at, label, reference, met)
     }
     fn save_hole(&self, r: GuestRange) -> Option<&str> {
-        self.facts.save_hole(r)
+        self.cur.read().facts.save_hole(r)
     }
     fn save_hole_at(&self, base: u64) -> Option<&str> {
-        self.facts.save_hole_at(base)
+        self.cur.read().facts.save_hole_at(base)
     }
     fn save_hole_besides(&self, r: GuestRange, kind: &str) -> Option<&str> {
-        self.facts.save_hole_besides(r, kind)
+        self.cur.read().facts.save_hole_besides(r, kind)
     }
     fn gpu_image_from(&self, base: u64) -> Option<u64> {
-        self.facts.gpu_image_from(base)
+        self.cur.read().facts.gpu_image_from(base)
     }
     fn non_resident(&self, r: GuestRange) -> bool {
-        self.facts.non_resident(r)
+        self.cur.read().facts.non_resident(r)
+    }
+    /// Kept while recording is on (a frame a later frame follows): one relaxed load otherwise.
+    fn device_wrote(&self, start: u64, end: u64) {
+        if start >= end || !self.recording.load(Ordering::Relaxed) {
+            return;
+        }
+        self.wrote_calls.fetch_add(1, Ordering::Relaxed);
+        let mut n = self.noted.lock();
+        match n.ranges.last_mut() {
+            Some(last) if last.1 == start => last.1 = end,
+            _ => n.ranges.push((start, end)),
+        }
+    }
+    fn device_wrote_unknown(&self) {
+        if !self.recording.load(Ordering::Relaxed) {
+            return;
+        }
+        self.wrote_calls.fetch_add(1, Ordering::Relaxed);
+        self.noted.lock().unknown = true;
+    }
+    fn device_writes_wanted(&self) -> bool {
+        self.recording.load(Ordering::Relaxed)
     }
     fn non_resident_spans(&self, r: GuestRange) -> Vec<(u64, u64)> {
-        self.facts.non_resident_spans(r)
+        self.cur.read().facts.non_resident_spans(r)
     }
 }
 
@@ -471,5 +582,131 @@ mod tests {
         assert!(new < seed && seed < worker.find("reader.wait_flag").unwrap() && seed < worker.find("loop {").unwrap());
         assert_eq!(worker.matches("live::seed_start(").count(), 1);
         assert!(!worker.contains("Arc::new(LiveHost::new())"), "no second host of the process's own in the worker");
+    }
+
+    /// A two-frame save: frame 0 and frame 1 name other holes, spans and displays.
+    fn two_frame_save(tag: &str, extra: &str) -> (Arc<Save>, std::path::PathBuf) {
+        use crate::gpu::native_frame::file_host::testsave::{Deflate, TestFrame, display, temp_dir, write};
+        let dir = temp_dir(tag);
+        let second = crate::gpu::native_frame::file_host::Display { address: 0x4_3000_0000, ..display() };
+        let frames = [
+            TestFrame { flip: 7, display: display(), trace: Vec::new(), blocks: Vec::new() },
+            TestFrame { flip: 8, display: second, trace: Vec::new(), blocks: Vec::new() },
+        ];
+        write(&dir, "title", &frames, Deflate::Zlib);
+        let meta = dir.join("meta.txt");
+        let mut text = std::fs::read_to_string(&meta).unwrap();
+        text.push_str(extra);
+        std::fs::write(&meta, text).unwrap();
+        (Arc::new(Save::open(&dir).expect("the test save opens")), dir)
+    }
+
+    /// `device_wrote` and `device_wrote_unknown` are kept only while recording is on; `take_written` gives the 4 KiB pages the told ranges
+    /// meet, merged (a range that starts where the last one ended too), and whether an unknown write was raised; a take empties it.
+    #[test]
+    fn device_wrote_is_kept_only_while_recording_and_take_written_merges_to_pages() {
+        let (save, dir) = save_with("lrrcarry-wrote", "", true);
+        let h = ReplayHost::over(Arc::new(SparseHost::new()), save.clone(), 0).unwrap();
+        // Off (the judged frame): nothing kept, nothing counted, the engine is told the host wants none.
+        assert!(!h.device_writes_wanted());
+        h.device_wrote(0x1000, 0x1010);
+        h.device_wrote_unknown();
+        assert_eq!((h.take_written(), h.wrote_calls()), ((RangeSet::default(), false), 0));
+        // On: every form of range.
+        h.set_recording(true);
+        assert!(h.device_writes_wanted());
+        h.device_wrote(0x1ff0, 0x2010);
+        h.device_wrote(0x2010, 0x2020);
+        h.device_wrote(0x9000, 0x9001);
+        h.device_wrote(0x5000, 0x5000);
+        h.device_wrote(0x6000, 0x5000);
+        h.device_wrote(0x6000, 0x7000);
+        h.device_wrote(0x7000, 0x7ffe);
+        assert_eq!(h.wrote_calls(), 5, "an empty or backwards range is not a write");
+        let (pages, unknown) = h.take_written();
+        assert!(!unknown);
+        assert_eq!(pages.ranges(), vec![(0x1000, 0x3000), (0x6000, 0x8000), (0x9000, 0xA000)]);
+        assert_eq!(h.take_written(), (RangeSet::default(), false), "a take empties what was kept");
+        h.device_wrote_unknown();
+        let (pages, unknown) = h.take_written();
+        assert!(unknown && pages.len() == 0);
+        assert_eq!(h.wrote_calls(), 6);
+        // Off again: the later writes are not kept.
+        h.set_recording(false);
+        h.device_wrote(0x1000, 0x2000);
+        h.device_wrote_unknown();
+        assert_eq!((h.take_written(), h.wrote_calls()), ((RangeSet::default(), false), 6));
+        drop((h, save));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Must change nothing: the game's host and a plain host keep nothing and answer that they want nothing.
+    #[test]
+    fn the_games_host_ignores_what_the_engine_tells_it() {
+        let game = LiveHost::new();
+        let sparse = SparseHost::new();
+        for h in [&game as &dyn Host, &sparse as &dyn Host] {
+            h.device_wrote(0x1000, 0x2000);
+            h.device_wrote(0, u64::MAX);
+            h.device_wrote_unknown();
+            assert!(!h.device_writes_wanted());
+        }
+        // The host over a save does the same until recording is switched on.
+        let (save, dir) = save_with("lrrcarry-ignore", "", true);
+        let h = ReplayHost::over(Arc::new(SparseHost::new()), save.clone(), 0).unwrap();
+        h.device_wrote(0, u64::MAX);
+        assert_eq!(h.take_written().0.len(), 0);
+        drop((h, save));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `set_frame(m, extra)` swaps the frame's facts as one: the holes (the save's of frame m, then the carry's pages), the GPU bases, the
+    /// non-resident spans and the display; the counts go on; a frame the save does not have changes nothing. A carry page hole answers
+    /// `save_hole` for an address inside the page and `save_hole_at` for the page's base.
+    #[test]
+    fn set_frame_swaps_holes_gpu_bases_spans_and_display_and_a_carry_page_answers_inside_the_page() {
+        let extra = "hole.0.0=target_depth 61000000\nhole.1.0=cpu_write_unseen 53000000\nhole.1.1=target_contents 62000000\nnonres.0.0=1000 2000\nnonres.1.0=9000 a000\n";
+        let (save, dir) = two_frame_save("lrrcarry-setframe", extra);
+        let h = ReplayHost::over(Arc::new(SparseHost::new()), save.clone(), 0).unwrap();
+        let (d0, d1) = (flip_info(&save.meta, 0).unwrap(), flip_info(&save.meta, 1).unwrap());
+        assert_ne!(d0, d1);
+        assert_eq!((h.frame(), h.display(0), h.save_hole_at(0x6100_0000), h.non_resident(r(0x1800, 4))), (0, Some(d0), Some("target_depth"), true));
+        assert_eq!(h.flip(1, 0, 0), Ok(d0));
+        // Frame 1 with two carry pages (one a page the save also names, one a page of its own).
+        h.set_frame(1, vec![("carry_page_gpu_written".to_string(), 0x7000_2000), ("carry_page_changed_unlisted".to_string(), 0x7000_5000)]).unwrap();
+        assert_eq!(h.frame(), 1);
+        assert_eq!((h.display(0), h.flip(1, 0, 0)), (Some(d1), Ok(d1)));
+        assert_eq!((h.flips(), h.note_flip()), (2, 2), "the counts go on");
+        assert_eq!(h.save_hole_at(0x6100_0000), None, "frame 0's hole is gone");
+        assert_eq!(h.save_hole_at(0x6200_0000), Some("target_contents"));
+        assert_eq!((h.gpu_image_from(0), h.gpu_image_from(0x6200_0001)), (Some(0x6200_0000), None));
+        assert!(!h.non_resident(r(0x1800, 4)) && h.non_resident(r(0x9800, 4)));
+        // The save's own page kind and the carry's.
+        assert_eq!(h.save_hole(r(0x5300_0ff0, 8)), Some("cpu_write_unseen"));
+        assert_eq!(h.save_hole(r(0x7000_2abc, 4)), Some("carry_page_gpu_written"), "an address inside the page");
+        assert_eq!(h.save_hole(r(0x7000_2ffc, 4)), Some("carry_page_gpu_written"));
+        assert_eq!(h.save_hole(r(0x7000_3000, 4)), None);
+        assert_eq!(h.save_hole(r(0x7000_1ffc, 4)), None);
+        assert_eq!(h.save_hole_at(0x7000_2000), Some("carry_page_gpu_written"), "the page's base");
+        assert_eq!(h.save_hole(r(0x7000_5000, 0x2000)), Some("carry_page_changed_unlisted"));
+        assert_eq!(h.save_hole_besides(r(0x7000_5000, 4), "carry_page_changed_unlisted"), None);
+        assert_eq!(h.save_hole_besides(r(0x7000_5000, 4), "target_dcc"), Some("carry_page_changed_unlisted"));
+        // Back to frame 0 with no carry page: exactly as `over` made it (no carry page survives).
+        h.set_frame(0, Vec::new()).unwrap();
+        assert_eq!((h.frame(), h.display(0), h.save_hole_at(0x6100_0000), h.save_hole(r(0x7000_2abc, 4))), (0, Some(d0), Some("target_depth"), None));
+        // A frame the save does not have: refused by name, nothing changes.
+        assert!(h.set_frame(2, Vec::new()).is_err());
+        assert_eq!((h.frame(), h.display(0)), (0, Some(d0)));
+        drop((h, save));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The names the host hands back are one allocation per distinct name (no leak per hole).
+    #[test]
+    fn an_interned_name_is_one_string_for_every_answer() {
+        let a = intern("carry_page_gpu_written");
+        let b = intern(&String::from("carry_page_gpu_written"));
+        assert!(std::ptr::eq(a, b));
+        assert_ne!(intern("carry_page_changed_unlisted"), a);
     }
 }

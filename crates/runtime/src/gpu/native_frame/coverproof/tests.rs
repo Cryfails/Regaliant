@@ -149,7 +149,7 @@ fn raster() -> Raster {
 }
 
 fn run(vs: &VsPos, user: &[u32; 32], vertices: u32, r: &Raster) -> Result<Rect, &'static str> {
-    must_rect(&Draw { vs, user, vertices, instances: 1, raster: r, kill_enable: false })
+    must_rect(&Draw { vs, user, vertices, instances: 1, raster: r, kill_enable: false, mem: None })
 }
 
 const USER: [u32; 32] = [0; 32];
@@ -308,9 +308,9 @@ fn draws_that_must_stay_unproven_do_stay_unproven() {
     assert_eq!(one(&raster(), &vs, 5), Err(name::PRIMS));
     assert_eq!(one(&raster(), &vs, 7), Err(name::DRAW_KIND));
     assert_eq!(one(&raster(), &vs, 2), Err(name::DRAW_KIND));
-    assert_eq!(must_rect(&Draw { vs: &vs, user: &USER, vertices: 4, instances: 0, raster: &raster(), kill_enable: false }), Err(name::DRAW_KIND));
+    assert_eq!(must_rect(&Draw { vs: &vs, user: &USER, vertices: 4, instances: 0, raster: &raster(), kill_enable: false, mem: None }), Err(name::DRAW_KIND));
     // KILL_ENABLE.
-    assert_eq!(must_rect(&Draw { vs: &vs, user: &USER, vertices: 4, instances: 1, raster: &raster(), kill_enable: true }), Err(name::PS_KILL));
+    assert_eq!(must_rect(&Draw { vs: &vs, user: &USER, vertices: 4, instances: 1, raster: &raster(), kill_enable: true, mem: None }), Err(name::PS_KILL));
     // A viewport that holds no pixel of the scissor.
     let mut r = raster();
     r.scissor = (70, 70, 80, 80);
@@ -471,4 +471,434 @@ fn a_pixel_program_that_can_drop_a_lane_before_an_export_is_refused() {
     // Code after an s_endpgm that is not padding (a branch target beyond the first end keeps the decoder going past it).
     let after = vec![sopp("s_cbranch_execz", 3), vec![ENDPGM], vop1("v_mov_b32", 0, ONE), exp(0, [0, 0, 0, 0]), vec![ENDPGM]];
     assert_eq!(pixel(&after), Err(name::PS_BRANCH));
+}
+
+// ---------------------------------------------------------------------------------------------
+// The typed buffer fetch of the position (strict replay)
+// ---------------------------------------------------------------------------------------------
+
+/// `buffer_load_format_<n> v[vdata..], v[vaddr], s[srsrc..srsrc+3], <soffset> idxen/offen offset:<offset>` (MUBUF, RDNA 2 ISA 8.1.2
+/// microcode: OFFSET 11:0, OFFEN 12, IDXEN 13, OP 25:18; word 1: VADDR 7:0, VDATA 15:8, SRSRC 20:16, TFE 23, SOFFSET 31:24).
+fn mubuf(name: &str, vdata: u32, vaddr: u32, srsrc: u32, soffset: u32, idxen: bool, offen: bool, offset: u32) -> Vec<u32> {
+    vec![0xE000_0000 | (op(MUBUF, name) << 18) | (u32::from(idxen) << 13) | (u32::from(offen) << 12) | offset, vaddr | (vdata << 8) | ((srsrc / 4) << 16) | (soffset << 24)]
+}
+
+/// `tbuffer_load_format_<n>` (MTBUF: FORMAT 25:19, OP 18:16 and word 1 bit 21 for the fourth opcode bit), with IDXEN.
+fn mtbuf(name: &str, vdata: u32, vaddr: u32, srsrc: u32, soffset: u32, format: u32) -> Vec<u32> {
+    let o = op(MTBUF, name);
+    vec![0xE800_0000 | (format << 19) | ((o & 7) << 16) | (1 << 13), vaddr | (vdata << 8) | ((srsrc / 4) << 16) | ((o >> 3) << 21) | (soffset << 24)]
+}
+
+/// A V#: base, stride, number of records, destination selects, format (RDNA 2 ISA Table 37: base 47:0, stride 61:48, NUM_RECORDS 95:64,
+/// DST_SEL 107:96 as four 3 bit fields, FORMAT 114:108, OOB_SELECT 125:124), with OOB_SELECT 0 (a structured buffer: NUM_RECORDS counts records).
+fn vsharp(base: u64, stride: u32, records: u32, dst_sel: u32, format: u32) -> [u32; 4] {
+    vsharp_oob(base, stride, records, dst_sel, format, 0)
+}
+
+fn vsharp_oob(base: u64, stride: u32, records: u32, dst_sel: u32, format: u32, oob: u32) -> [u32; 4] {
+    [base as u32, (base >> 32) as u32 | (stride << 16), records, dst_sel | (format << 12) | (oob << 28)]
+}
+
+/// The identity x, y, z and 1 (selects 4, 5, 6 and 1).
+const XYZ1: u32 = 4 | (5 << 3) | (6 << 6) | (1 << 9);
+const BASE: u64 = 0x10_0000_0000;
+
+fn user_of(v: [u32; 4]) -> [u32; 32] {
+    let mut u = [0u32; 32];
+    u[..4].copy_from_slice(&v);
+    u
+}
+
+/// A save's memory: one region, with a switch for "a command wrote it".
+struct Mem {
+    base: u64,
+    data: Vec<u8>,
+    written: bool,
+    reads: std::cell::Cell<u32>,
+}
+
+impl Mem {
+    fn floats(base: u64, f: &[f32]) -> Mem {
+        Mem { base, data: f.iter().flat_map(|x| x.to_le_bytes()).collect(), written: false, reads: Default::default() }
+    }
+
+    fn bytes(base: u64, data: Vec<u8>) -> Mem {
+        Mem { base, data, written: false, reads: Default::default() }
+    }
+}
+
+impl FetchMem for Mem {
+    fn read(&self, addr: u64, out: &mut [u8]) -> Result<(), &'static str> {
+        self.reads.set(self.reads.get() + 1);
+        let at = addr.checked_sub(self.base).ok_or(name::VS_LOAD)? as usize;
+        if self.written || at + out.len() > self.data.len() {
+            return Err(name::VS_LOAD);
+        }
+        out.copy_from_slice(&self.data[at..at + out.len()]);
+        Ok(())
+    }
+}
+
+/// The four corners (x, y, z), as a strip: (x0, y0), (x1, y0), (x0, y1), (x1, y1).
+fn corners(x0: f32, x1: f32, y0: f32, y1: f32) -> Vec<f32> {
+    vec![x0, y0, 0.0, x1, y0, 0.0, x0, y1, 0.0, x1, y1, 0.0]
+}
+
+/// A program that fetches into v0.. with `load`, then w = 1.0, as the title's quads fetch.
+fn fetch_quad(load: Vec<u32>) -> Vec<Vec<u32>> {
+    vec![all_lanes(), load, vop1("v_mov_b32", 3, ONE), exp(12, [0, 1, 2, 3]), vec![ENDPGM]]
+}
+
+fn fetch_vs() -> VsPos {
+    vertex(&fetch_quad(mubuf("buffer_load_format_xyz", 0, 5, 8, k(0), true, false, 0))).expect("a fetched position")
+}
+
+fn screen() -> Raster {
+    let mut r = raster();
+    r.viewport = [0.0, 0.0, 1920.0, 540.0];
+    r.scissor = (0, 0, 1920, 540);
+    r.target = (1920, 540);
+    r
+}
+
+fn run_mem(vs: &VsPos, user: &[u32; 32], mem: &dyn FetchMem, r: &Raster) -> Result<Rect, &'static str> {
+    must_rect(&Draw { vs, user, vertices: 4, instances: 1, raster: r, kill_enable: false, mem: Some(mem) })
+}
+
+#[test]
+fn a_quad_fetched_from_a_float_buffer_covers_what_its_corners_cover() {
+    let vs = fetch_vs();
+    let user = user_of(vsharp(BASE, 12, 4, XYZ1, 74));
+    let full = Mem::floats(BASE, &corners(-1.0, 1.0, -1.0, 1.0));
+    assert_eq!(run_mem(&vs, &user, &full, &screen()), Ok((0, 0, 1920, 540)));
+    // One 12 byte read of the save for each of the four vertices (not one for each component).
+    assert_eq!(full.reads.get(), 4);
+    // Half the width: x from -1 to 0.
+    let half = Mem::floats(BASE, &corners(-1.0, 0.0, -1.0, 1.0));
+    assert_eq!(run_mem(&vs, &user, &half, &screen()), Ok((0, 0, 960, 540)));
+    // Half the height, and a scissor cuts it as for any quad.
+    let low = Mem::floats(BASE, &corners(-1.0, 1.0, 0.0, 1.0));
+    assert_eq!(run_mem(&vs, &user, &low, &screen()), Ok((0, 270, 1920, 540)));
+    let mut r = screen();
+    r.scissor = (100, 0, 200, 540);
+    assert_eq!(run_mem(&vs, &user, &full, &r), Ok((100, 0, 200, 540)));
+}
+
+#[test]
+fn a_fetch_over_bytes_a_command_wrote_or_with_no_memory_stays_cover_vs_load() {
+    let vs = fetch_vs();
+    let user = user_of(vsharp(BASE, 12, 4, XYZ1, 74));
+    let mut written = Mem::floats(BASE, &corners(-1.0, 1.0, -1.0, 1.0));
+    written.written = true;
+    assert_eq!(run_mem(&vs, &user, &written, &screen()), Err(name::VS_LOAD));
+    // A live draw (or a replay with no book) gives no memory.
+    let raster = screen();
+    let d = Draw { vs: &vs, user: &user, vertices: 4, instances: 1, raster: &raster, kill_enable: false, mem: None };
+    assert_eq!(must_rect(&d), Err(name::VS_LOAD));
+    assert_eq!(vs.eval(0, &user), Err(name::VS_LOAD));
+    // Bytes outside the memory the walk holds.
+    let far = user_of(vsharp(BASE + 0x1000, 12, 4, XYZ1, 74));
+    let full = Mem::floats(BASE, &corners(-1.0, 1.0, -1.0, 1.0));
+    assert_eq!(run_mem(&vs, &far, &full, &screen()), Err(name::VS_LOAD));
+}
+
+#[test]
+fn a_constant_position_program_is_proved_as_before_with_or_without_memory() {
+    let vs = quad();
+    let raster = raster();
+    let none = Draw { vs: &vs, user: &USER, vertices: 4, instances: 1, raster: &raster, kill_enable: false, mem: None };
+    assert_eq!(must_rect(&none), Ok((0, 0, 64, 64)));
+    let mem = Mem::floats(BASE, &[]);
+    let some = Draw { mem: Some(&mem), ..none };
+    assert_eq!(must_rect(&some), Ok((0, 0, 64, 64)));
+    assert_eq!(mem.reads.get(), 0, "no fetch, no read");
+    // A load that is not the fetch form keeps its refusal.
+    let scalar = vertex(&[all_lanes(), s_load(12, 8), vop1("v_mov_b32", 0, 12), exp(12, [0, 0, 0, 0]), vec![ENDPGM]]);
+    assert_eq!(scalar, Err(name::VS_LOAD));
+}
+
+#[test]
+fn the_format_a_fetch_names_is_followed_exactly_as_the_isa_defines_it_and_every_other_is_refused_by_name() {
+    // The formats followed: whole bytes of 8, 16 or 32 bits and a number format the ISA gives a register for.
+    let followed: Vec<u16> = (0u16..=182).filter(|&i| fetch_format(i).is_ok()).collect();
+    let want: Vec<u16> = vec![
+        1, 2, 5, 6, // 8: unorm, snorm, uint, sint
+        7, 8, 11, 12, 13, // 16
+        14, 15, 18, 19, // 8_8
+        20, 21, 22, // 32
+        23, 24, 27, 28, 29, // 16_16
+        56, 57, 60, 61, // 8_8_8_8
+        62, 63, 64, // 32_32
+        65, 66, 69, 70, 71, // 16_16_16_16
+        72, 73, 74, // 32_32_32
+        75, 76, 77, // 32_32_32_32
+    ];
+    assert_eq!(followed, want);
+    // The others, by their names: packed, scaled, sRGB, block compressed, special.
+    for (id, n) in [(36u16, "10_11_11_FLOAT"), (3, "8_USCALED"), (4, "8_SSCALED"), (130, "8_8_8_8_SRGB"), (181, "BC7_UNORM"), (132, "5_9_9_9_FLOAT"), (133, "5_6_5_UNORM"), (141, "8_24_UNORM")] {
+        assert_eq!(fetch_format(id), Err(format_refusal(n)), "format {id}");
+        assert_eq!(fetch_format(id).unwrap_err(), format!("cover_vs_load_format:{n}"));
+    }
+    assert_eq!(fetch_format(0), Err("cover_vs_load_format:id0"));
+    assert_eq!(fetch_format(100), Err("cover_vs_load_format:id100"));
+    // Through a V#: the draw is refused by that name (an unsupported format in the V# of a MUBUF fetch).
+    let vs = fetch_vs();
+    let mem = Mem::floats(BASE, &corners(-1.0, 1.0, -1.0, 1.0));
+    let user = user_of(vsharp(BASE, 12, 4, XYZ1, 36));
+    assert_eq!(run_mem(&vs, &user, &mem, &screen()), Err("cover_vs_load_format:10_11_11_FLOAT"));
+    let user = user_of(vsharp(BASE, 12, 4, XYZ1, 3));
+    assert_eq!(run_mem(&vs, &user, &mem, &screen()), Err("cover_vs_load_format:8_USCALED"));
+    // A format of the instruction (MTBUF) refuses the program's position at the proof.
+    let t = vertex(&fetch_quad(mtbuf("tbuffer_load_format_xyz", 0, 5, 8, k(0), 36)));
+    assert_eq!(t, Err("cover_vs_load_format:10_11_11_FLOAT"));
+}
+
+#[test]
+fn a_tbuffer_fetch_takes_its_format_from_the_instruction_and_zeros_the_components_the_format_lacks() {
+    let vs = vertex(&fetch_quad(mtbuf("tbuffer_load_format_xyz", 0, 5, 8, k(0), 74))).expect("a tbuffer fetch");
+    // The V# format and destination selects are not used (a tbuffer's are the instruction's and the identity).
+    let user = user_of(vsharp(BASE, 12, 4, 0, 0));
+    let mem = Mem::floats(BASE, &corners(-1.0, 1.0, -1.0, 1.0));
+    assert_eq!(run_mem(&vs, &user, &mem, &screen()), Ok((0, 0, 1920, 540)));
+    // 32_32 (64) loaded as xyz: z is 0 by the identity selects ("XY00").
+    let vs = vertex(&fetch_quad(mtbuf("tbuffer_load_format_xyz", 0, 5, 8, k(0), 64))).expect("a tbuffer fetch");
+    let user = user_of(vsharp(BASE, 8, 4, 0, 0));
+    let mem = Mem::floats(BASE, &[-1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, 1.0]);
+    assert_eq!(run_mem(&vs, &user, &mem, &screen()), Ok((0, 0, 1920, 540)));
+    let p = vs.eval_with(3, &user, Some(&mem)).unwrap();
+    assert_eq!([p[0].bits, p[1].bits, p[2].bits], [1.0f32.to_bits(), 1.0f32.to_bits(), 0]);
+}
+
+#[test]
+fn a_mubuf_fetch_applies_the_destination_selects_of_the_v_sharp() {
+    let vs = fetch_vs();
+    let mem = Mem::floats(BASE, &[0.25, 0.5, 0.75, 0.25, 0.5, 0.75, 0.25, 0.5, 0.75, 0.25, 0.5, 0.75]);
+    let eval = |dst_sel: u32| vs.eval_with(0, &user_of(vsharp(BASE, 12, 4, dst_sel, 74)), Some(&mem)).map(|p| p.map(|v| f32::from_bits(v.bits)));
+    // R, G, B; swapped; a 0 and a 1 (a float format's 1 is 1.0); the same channel twice.
+    assert_eq!(eval(XYZ1).map(|p| [p[0], p[1], p[2]]), Ok([0.25, 0.5, 0.75]));
+    assert_eq!(eval(5 | (4 << 3) | (6 << 6)).map(|p| [p[0], p[1], p[2]]), Ok([0.5, 0.25, 0.75]));
+    assert_eq!(eval(1 << 3 | (6 << 6)).map(|p| [p[0], p[1], p[2]]), Ok([0.0, 1.0, 0.75]));
+    assert_eq!(eval(6 | (6 << 3) | (6 << 6)).map(|p| [p[0], p[1], p[2]]), Ok([0.75, 0.75, 0.75]));
+    // A select the table does not define (2, 3), and the alpha channel a 3 component format does not have.
+    assert_eq!(eval(2), Err(name::VS_LOAD));
+    assert_eq!(eval(3 | (5 << 3) | (6 << 6)), Err(name::VS_LOAD));
+    assert_eq!(eval(7 | (5 << 3) | (6 << 6)), Err(name::VS_LOAD));
+    // An integer format's 1 is the integer 1.
+    let ints = Mem::bytes(BASE, vec![7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    let p = vs.eval_with(0, &user_of(vsharp(BASE, 12, 4, 4 | (1 << 3) | (0 << 6), 72)), Some(&ints)).unwrap();
+    assert_eq!([p[0].bits, p[1].bits, p[2].bits], [7, 1, 0]);
+}
+
+#[test]
+fn the_index_is_the_vertex_id_plus_or_minus_a_constant_and_no_other_form() {
+    let mem = Mem::floats(BASE, &[9.0, 9.0, 9.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.1, 1.2]);
+    let user = user_of(vsharp(BASE, 12, 5, XYZ1, 74));
+    let at = |prog: Vec<Vec<u32>>, vid: u32| vertex(&prog).and_then(|vs| vs.eval_with(vid, &user, Some(&mem))).map(|p| f32::from_bits(p[0].bits));
+    let load = |vaddr: u32| mubuf("buffer_load_format_xyz", 0, vaddr, 8, k(0), true, false, 0);
+    let with = |pre: Vec<u32>, vaddr: u32| vec![all_lanes(), pre, load(vaddr), vop1("v_mov_b32", 3, ONE), exp(12, [0, 1, 2, 3]), vec![ENDPGM]];
+    // The vertex id itself, plus a constant (either operand order), minus a constant.
+    assert_eq!(at(fetch_quad(load(5)), 2), Ok(0.4));
+    assert_eq!(at(with(vop2("v_add_u32", 7, k(1), 5), 7), 0), Ok(0.1));
+    assert_eq!(at(with(vop2("v_add_u32", 7, k(2), 5), 7), 1), Ok(0.7));
+    assert_eq!(at(with(vop2("v_subrev_u32", 7, k(1), 5), 7), 4), Ok(0.7));
+    // Another form: the id doubled, a constant index, another register, an instance id.
+    assert_eq!(at(with(vop2("v_lshlrev_b32", 7, k(1), 5), 7), 1), Err(name::VS_LOAD));
+    assert_eq!(at(with(vop1("v_mov_b32", 7, k(1)), 7), 1), Err(name::VS_LOAD));
+    assert_eq!(at(with(vop2("v_add_u32", 7, 8 + 256, 5), 7), 1), Err(name::VS_LOAD));
+    assert_eq!(at(fetch_quad(load(8)), 1), Err(name::VS_LOAD));
+    // A VGPR offset (the register after the index) that is a constant is added; one that is not a constant is another form.
+    let offen = |off: Vec<u32>| vec![all_lanes(), off, mubuf("buffer_load_format_xyz", 0, 5, 8, k(0), true, true, 0), vop1("v_mov_b32", 3, ONE), exp(12, [0, 1, 2, 3]), vec![ENDPGM]];
+    // (v5 is the vertex id: the offset register is v6.)
+    assert_eq!(at(offen(vop1("v_mov_b32", 6, k(0))), 1), Ok(0.1));
+    assert_eq!(at(offen(vop2("v_add_u32", 6, k(1), 5)), 1), Err(name::VS_LOAD));
+    // A constant VGPR offset of 4 bytes into 16 byte records.
+    let wide = Mem::floats(BASE, &[9.0, 9.0, 9.0, 9.0, 0.5, 0.6, 0.7, 0.8, 9.0, 9.0, 9.0, 9.0]);
+    let user = user_of(vsharp(BASE, 16, 3, XYZ1, 74));
+    let p = vertex(&offen(vop1("v_mov_b32", 6, k(4)))).and_then(|vs| vs.eval_with(1, &user, Some(&wide))).unwrap();
+    assert_eq!([f32::from_bits(p[0].bits), f32::from_bits(p[2].bits)], [0.6, 0.8]);
+    // The same offset into 12 byte records runs past the record.
+    let user = user_of(vsharp(BASE, 12, 5, XYZ1, 74));
+    assert_eq!(vertex(&offen(vop1("v_mov_b32", 6, k(4)))).and_then(|vs| vs.eval_with(1, &user, Some(&mem))), Err(name::VS_LOAD));
+}
+
+#[test]
+fn the_access_must_be_in_range_aligned_and_of_a_plain_v_sharp() {
+    let vs = fetch_vs();
+    let mem = Mem::floats(BASE, &corners(-1.0, 1.0, -1.0, 1.0));
+    let eval = |w: [u32; 4], vid: u32| vs.eval_with(vid, &user_of(w), Some(&mem)).map(|p| f32::from_bits(p[0].bits));
+    let good = vsharp(BASE, 12, 4, XYZ1, 74);
+    assert_eq!(eval(good, 3), Ok(1.0));
+    // A raw buffer (OOB_SELECT 3, no swizzle): NUM_RECORDS counts bytes, the access ends inside them.
+    assert_eq!(eval(vsharp_oob(BASE, 12, 48, XYZ1, 74, 3), 3), Ok(1.0));
+    assert_eq!(eval(vsharp_oob(BASE, 12, 47, XYZ1, 74, 3), 3), Err(name::VS_LOAD));
+    // The index at or past the number of records, and no records at all.
+    assert_eq!(eval(vsharp(BASE, 12, 3, XYZ1, 74), 3), Err(name::VS_LOAD));
+    assert_eq!(eval(vsharp(BASE, 12, 3, XYZ1, 74), 2), Ok(-1.0));
+    assert_eq!(eval(vsharp(BASE, 12, 0, XYZ1, 74), 0), Err(name::VS_LOAD));
+    // A record shorter than the 12 bytes moved.
+    assert_eq!(eval(vsharp(BASE, 8, 4, XYZ1, 74), 0), Err(name::VS_LOAD));
+    // Not dword aligned.
+    assert_eq!(eval(vsharp(BASE + 2, 12, 4, XYZ1, 74), 0), Err(name::VS_LOAD));
+    // A swizzled V# (word 1 bit 31), one that adds the thread id (word 3 bit 23), a type that is not a buffer (bits 31:30), bits no source defines.
+    let mut w = good;
+    w[1] |= 1 << 31;
+    assert_eq!(eval(w, 0), Err(name::VS_LOAD));
+    let mut w = good;
+    w[3] |= 1 << 23;
+    assert_eq!(eval(w, 0), Err(name::VS_LOAD));
+    for bit in [30, 31, 19, 20, 25] {
+        let mut w = good;
+        w[3] |= 1 << bit;
+        assert_eq!(eval(w, 0), Err(name::VS_LOAD), "word 3 bit {bit}");
+    }
+    // The cache swizzle bit (word 1 bit 30) and the resource level are read and ignored (Vsharp documents both).
+    let mut w = good;
+    w[1] |= 1 << 30;
+    w[3] |= 1 << 24;
+    assert_eq!(eval(w, 3), Ok(1.0));
+    // An unbound resource (all zero) is refused.
+    assert_eq!(eval([0; 4], 0), Err(name::VS_LOAD));
+}
+
+#[test]
+fn the_forms_the_walk_does_not_follow_stay_cover_vs_load() {
+    let load = |m: Vec<u32>| vertex(&fetch_quad(m));
+    // D16 forms, TFE (word 1 bit 23) and LDS (word 0 bit 16).
+    assert_eq!(load(mubuf("buffer_load_format_d16_xyz", 0, 5, 8, k(0), true, false, 0)), Err(name::VS_LOAD));
+    let mut tfe = mubuf("buffer_load_format_xyz", 0, 5, 8, k(0), true, false, 0);
+    tfe[1] |= 1 << 23;
+    assert_eq!(load(tfe), Err(name::VS_LOAD));
+    let mut lds = mubuf("buffer_load_format_xyz", 0, 5, 8, k(0), true, false, 0);
+    lds[0] |= 1 << 16;
+    assert_eq!(load(lds), Err(name::VS_LOAD));
+    // Without IDXEN (no index to vary), a plain dword load, and a V# that is not the user data or constants (an SGPR a load wrote).
+    assert_eq!(load(mubuf("buffer_load_format_xyz", 0, 5, 8, k(0), false, false, 0)), Err(name::VS_LOAD));
+    assert_eq!(load(mubuf("buffer_load_dwordx3", 0, 5, 8, k(0), true, false, 0)), Err(name::VS_LOAD));
+    let loaded = vec![all_lanes(), s_load(8, 8), mubuf("buffer_load_format_xyz", 0, 5, 8, k(0), true, false, 0), vop1("v_mov_b32", 3, ONE), exp(12, [0, 1, 2, 3]), vec![ENDPGM]];
+    assert_eq!(vertex(&loaded), Err(name::VS_LOAD));
+    // A fifth fetch of a program feeding the position (at most four are followed); the fourth is.
+    let many = |n: u32| {
+        let mut p = vec![all_lanes()];
+        for r in 0..n {
+            p.push(mubuf("buffer_load_format_x", r, 5, 8, k(0), true, false, 0));
+        }
+        p.extend([exp(12, [0, 1, 2, n - 1]), vec![ENDPGM]]);
+        p
+    };
+    assert!(vertex(&many(4)).is_ok());
+    assert_eq!(vertex(&many(5)), Err(name::VS_LOAD));
+}
+
+#[test]
+fn each_number_format_decodes_as_the_isa_and_vulkan_define_it() {
+    let comp = |id: u16, bytes: &[u8], k: usize| component(&fetch_format(id).unwrap(), bytes, k).map(|v| (v.bits, v.err));
+    let f = |x: f32| x.to_bits();
+    // UNORM: c / (2^b - 1), exact at 0 and 1.
+    assert_eq!(comp(1, &[0], 0), Ok((f(0.0), 0.0)));
+    assert_eq!(comp(1, &[255], 0), Ok((f(1.0), 0.0)));
+    let (b, e) = comp(1, &[51], 0).unwrap();
+    assert_eq!(f32::from_bits(b), 0.2);
+    assert!(e > 0.0 && e < 1e-6);
+    assert_eq!(comp(7, &[0xFF, 0xFF], 0), Ok((f(1.0), 0.0)));
+    assert_eq!(f32::from_bits(comp(23, &[0x00, 0x80, 0xFF, 0xFF], 0).unwrap().0), 32768.0 / 65535.0);
+    assert_eq!(comp(23, &[0x00, 0x80, 0xFF, 0xFF], 1), Ok((f(1.0), 0.0)));
+    // SNORM: max(c / (2^(b-1) - 1), -1): -128 and -127 are both -1, 127 is 1.
+    assert_eq!(comp(2, &[0x80], 0), Ok((f(-1.0), 0.0)));
+    assert_eq!(comp(2, &[0x81], 0), Ok((f(-1.0), 0.0)));
+    assert_eq!(comp(2, &[0x7F], 0), Ok((f(1.0), 0.0)));
+    assert_eq!(comp(2, &[0x00], 0), Ok((f(0.0), 0.0)));
+    let (b, e) = comp(2, &[0x40], 0).unwrap();
+    assert_eq!(f32::from_bits(b), 64.0 / 127.0);
+    assert!(e > 0.0);
+    assert_eq!(comp(8, &[0x00, 0x80], 0), Ok((f(-1.0), 0.0)));
+    // UINT and SINT: the integer, zero or sign extended, as the register's bits.
+    assert_eq!(comp(5, &[0xFF], 0), Ok((255, 0.0)));
+    assert_eq!(comp(6, &[0xFF], 0), Ok((u32::MAX, 0.0)));
+    assert_eq!(comp(11, &[0x34, 0x12], 0), Ok((0x1234, 0.0)));
+    assert_eq!(comp(12, &[0x00, 0x80], 0), Ok((0xFFFF_8000, 0.0)));
+    assert_eq!(comp(20, &[1, 2, 3, 4], 0), Ok((0x0403_0201, 0.0)));
+    assert_eq!(comp(21, &[0xFE, 0xFF, 0xFF, 0xFF], 0), Ok((u32::MAX - 1, 0.0)));
+    // FLOAT: 32 bit as is, 16 bit exact (1.0, -2.0, 65504, the zeros), not the subnormal, the infinity or the NaN.
+    assert_eq!(comp(22, &1.5f32.to_le_bytes(), 0), Ok((f(1.5), 0.0)));
+    assert_eq!(comp(13, &[0x00, 0x3C], 0), Ok((f(1.0), 0.0)));
+    assert_eq!(comp(13, &[0x00, 0xC0], 0), Ok((f(-2.0), 0.0)));
+    assert_eq!(comp(13, &[0xFF, 0x7B], 0), Ok((f(65504.0), 0.0)));
+    assert_eq!(comp(13, &[0x00, 0x80], 0), Ok((f(-0.0), 0.0)));
+    assert_eq!(comp(13, &[0x01, 0x00], 0), Err(name::VS_VALUE));
+    assert_eq!(comp(13, &[0x00, 0x7C], 0), Err(name::VS_VALUE));
+    assert_eq!(comp(13, &[0x01, 0x7E], 0), Err(name::VS_VALUE));
+    assert_eq!(comp(29, &[0x00, 0x3C, 0x00, 0xBC], 1), Ok((f(-1.0), 0.0)));
+    // The components follow one another, x at the lowest address.
+    assert_eq!(comp(60, &[1, 2, 3, 4], 3), Ok((4, 0.0)));
+    assert_eq!(comp(64, &[0, 0, 0x80, 0x3F, 0, 0, 0, 0x40], 1), Ok((f(2.0), 0.0)));
+}
+
+#[test]
+fn a_float16_and_a_normalized_position_are_proved_with_their_rounding_bound() {
+    // 16_16_16_16_FLOAT (71): the halves of -1, 1, 0 and 1.
+    let half = |x: i8| -> [u8; 2] {
+        match x {
+            1 => [0x00, 0x3C],
+            -1 => [0x00, 0xBC],
+            _ => [0, 0],
+        }
+    };
+    let rec = |a: i8, b: i8| [half(a), half(b), half(0), half(1)].concat();
+    let data: Vec<u8> = [rec(-1, -1), rec(1, -1), rec(-1, 1), rec(1, 1)].concat();
+    let mem = Mem::bytes(BASE, data);
+    let vs = fetch_vs();
+    assert_eq!(run_mem(&vs, &user_of(vsharp(BASE, 8, 4, XYZ1, 71)), &mem, &screen()), Ok((0, 0, 1920, 540)));
+    // 8_8_8_8_SNORM (57): +-127 is +-1 exactly: the whole screen; -64 is -64/127, off the 1/16 grid: a quad that is not exact is refused.
+    let rec = |a: i8, b: i8| vec![a as u8, b as u8, 0, 0];
+    let data: Vec<u8> = [rec(-127, -127), rec(127, -127), rec(-127, 127), rec(127, 127)].concat();
+    let mem = Mem::bytes(BASE, data);
+    assert_eq!(run_mem(&vs, &user_of(vsharp(BASE, 4, 4, XYZ1, 57)), &mem, &screen()), Ok((0, 0, 1920, 540)));
+    let data: Vec<u8> = [rec(-64, -127), rec(127, -127), rec(-64, 127), rec(127, 127)].concat();
+    let mem = Mem::bytes(BASE, data);
+    assert_eq!(run_mem(&vs, &user_of(vsharp(BASE, 4, 4, XYZ1, 57)), &mem, &screen()), Err(name::QUAD_INEXACT));
+}
+
+/// A test arena for [`SaveBytes`]: the frame-start bytes, a hole and a device write the test sets.
+struct Held {
+    bytes: Vec<u8>,
+    hole: bool,
+    gpu: bool,
+}
+
+impl crate::gpu::native_frame::issue::seam::Arena for Held {
+    fn locate(&self, _r: crate::gpu::native_frame::compute::GuestRange) -> Result<crate::gpu::native_frame::issue::seam::BufRef, &'static str> {
+        Err("no_device")
+    }
+    fn read(&self, r: crate::gpu::native_frame::compute::GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
+        let at = r.base as usize;
+        out.copy_from_slice(self.bytes.get(at..at + out.len()).ok_or("arena_gap")?);
+        Ok(())
+    }
+    fn save_hole(&self, _r: crate::gpu::native_frame::compute::GuestRange) -> Option<&str> {
+        self.hole.then_some("gpu_image_contents")
+    }
+    fn gpu_written(&self, _r: crate::gpu::native_frame::compute::GuestRange) -> bool {
+        self.gpu
+    }
+}
+
+#[test]
+fn the_save_bytes_are_given_only_where_nothing_wrote_or_may_have_written_them() {
+    use crate::gpu::native_frame::compute::GuestRange;
+    let mut bytes = vec![0u8; 64];
+    bytes[16..20].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+    let held = |hole: bool, gpu: bool| Held { bytes: bytes.clone(), hole, gpu };
+    let read = |arena: &Held, unrun: bool, image: bool, at: u64| {
+        let (u, i) = (move |_r: GuestRange| unrun, move |_r: GuestRange| image);
+        let mut out = [0u8; 4];
+        SaveBytes { arena, unrun: &u, image_newer: &i }.read(at, &mut out).map(|_| u32::from_le_bytes(out))
+    };
+    assert_eq!(read(&held(false, false), false, false, 16), Ok(0x1234_5678));
+    // A save hole, a device write, a skipped command that may have written it, an image that holds newer bytes.
+    assert_eq!(read(&held(true, false), false, false, 16), Err(name::VS_LOAD));
+    assert_eq!(read(&held(false, true), false, false, 16), Err(name::VS_LOAD));
+    assert_eq!(read(&held(false, false), true, false, 16), Err(name::VS_LOAD));
+    assert_eq!(read(&held(false, false), false, true, 16), Err(name::VS_LOAD));
+    // Bytes the arena does not hold.
+    assert_eq!(read(&held(false, false), false, false, 1000), Err(name::VS_LOAD));
 }

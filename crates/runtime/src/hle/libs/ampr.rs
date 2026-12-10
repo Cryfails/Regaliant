@@ -573,6 +573,9 @@ fn execute(s: &Submission) -> (i32, u32) {
                         }
                     };
                     unsafe { wr64(a, value) };
+                    // The port wrote 8 bytes of the guest at the record's own address: an event at its completion point, after the
+                    // write (one range insert in the held-copy table; the same call as the archive read above).
+                    crate::gpu::native_frame::wwprobe::note_port_write(a, 8);
                     Ok(REC_FIXED)
                 }
                 op::WRITE_COUNTER => {
@@ -1037,3 +1040,6 @@ pub fn stats_line() -> String {
 
 #[allow(dead_code)]
 fn _assert_send(_: OnceLock<()>) {}
+
+#[cfg(test)]
+mod tests;

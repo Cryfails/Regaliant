@@ -383,6 +383,7 @@ pub(crate) fn native_spec(regs: &ComputeRegs, wave64: bool, resources: Vec<ResSp
         float_mode: Some(regs.float_mode()),
         vgprs: Some(regs.vgprs(wave64)),
         ps_words: rdna::translate::PsWords::default(),
+        tests_declare: rdna::translate::TestsDeclare::Nothing,
         mark_twice: false,
         touch_twice: false,
         part_twice: false,

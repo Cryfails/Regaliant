@@ -71,6 +71,7 @@ fn every_structure(with: impl FnOnce(&mut vk::DeviceCreateInfo<'_>, Vec<i32>)) {
     let (mut pid, mut pw) = (vk::PhysicalDevicePresentIdFeaturesKHR::default(), vk::PhysicalDevicePresentWaitFeaturesKHR::default());
     let mut bary = vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR::default();
     let (mut mr, mut ucf) = (vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR::default(), vk::PhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR::default());
+    let mut early_late = vk::PhysicalDeviceShaderEarlyAndLateFragmentTestsFeaturesAMD::default().shader_early_and_late_fragment_tests(true);
     let mut fault = vk::PhysicalDeviceFaultFeaturesEXT::default();
     let mut min_lod = vk::PhysicalDeviceImageViewMinLodFeaturesEXT::default();
     let mut local_read = vk::PhysicalDeviceDynamicRenderingLocalReadFeaturesKHR::default();
@@ -112,6 +113,7 @@ fn every_structure(with: impl FnOnce(&mut vk::DeviceCreateInfo<'_>, Vec<i32>)) {
             present: Some((&mut pid, &mut pw)),
             bary: Some(&mut bary),
             reconvergence: Some((&mut mr, &mut ucf)),
+            early_late: Some(&mut early_late),
             fault: Some(&mut fault),
             min_lod: Some(&mut min_lod),
             local_read: Some(&mut local_read),
@@ -134,9 +136,9 @@ fn every_structure(with: impl FnOnce(&mut vk::DeviceCreateInfo<'_>, Vec<i32>)) {
 fn device_digest_states_every_structure_device_creation_chains() {
     every_structure(|dci, t| {
         // 3 core versions, mutable descriptor, robustness2, present id and wait, barycentric, maximal reconvergence and uniform control flow,
-        // fault, min lod, local read, non-seamless cube map, border colour swizzle, executable properties, maintenance5 (19 with the two
+        // early/late fragment tests, fault, min lod, local read, non-seamless cube map, border colour swizzle, executable properties, maintenance5 (20 with the two
         // pipeline binaries structures) and the 13 of the shader-object device (with the line rasterization features). A structure added to device creation changes this number.
-        assert_eq!(t.len(), 3 + 1 + 1 + 2 + 1 + 2 + 7 + 2 + 13, "chain: {t:?}");
+        assert_eq!(t.len(), 3 + 1 + 1 + 2 + 1 + 2 + 1 + 7 + 2 + 13, "chain: {t:?}");
         // The two structures this piece found unsized: the list restart and depth bias control features.
         assert!(t.contains(&vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT::STRUCTURE_TYPE.as_raw()));
         assert!(t.contains(&vk::PhysicalDeviceDepthBiasControlFeaturesEXT::STRUCTURE_TYPE.as_raw()));

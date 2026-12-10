@@ -694,12 +694,29 @@ fn set(r: &mut Regs, a: u32, v: u32) {
     r.set(Space::Ctx, (a - 0x28000) / 4, v);
 }
 
+/// The raster state registers the engine accepts (`drawstate::FIELDS`, round R7): every field that must hold one value holds it, and the guard
+/// band words 1.0 where the rig set none (the rigs of these tests were made before the table).
+fn accept_raster(r: &mut Regs) {
+    for f in ds::FIELDS {
+        if let ds::Kind::Is(v) = f.kind {
+            let cur = r.ctx[((f.addr - 0x28000) / 4) as usize];
+            set(r, f.addr, cur | v << f.lo);
+        }
+    }
+    for a in [0x28BE8, 0x28BEC, 0x28BF0, 0x28BF4] {
+        if r.ctx[((a - 0x28000) / 4) as usize] == 0 {
+            set(r, a, 1f32.to_bits());
+        }
+    }
+}
+
 /// The registers of a plain UI-like draw: triangle list, 3840x2160 viewport, RG16F colour 0 at `base`.
 fn regs_with(base: u64) -> Regs {
     let mut r = Regs::new();
     r.set(Space::Uc, 0x242, 4);
     // PA_CL_VTE_CNTL: the viewport transform on (bits 0-5) and VTX_W0_FMT (bit 10), which the raster state table holds at 1.
     set(&mut r, 0x28818, 0x43F);
+    accept_raster(&mut r);
     for (a, v) in [(0x2843C, 1920.0f32), (0x28440, 1920.0), (0x28444, 1080.0), (0x28448, 1080.0), (0x2844C, 1.0), (0x28450, 0.0)] {
         set(&mut r, a, v.to_bits());
     }
@@ -789,6 +806,7 @@ fn io(code_hash: u64, bindings: Vec<tr::Binding>, resources: Vec<Resolved>) -> S
         mrt_count: 0,
         fmt: Default::default(),
         cover: Default::default(),
+        writes_memory: Some(false),
         lod_on: false,
         lod_forms: std::sync::Arc::from([]),
         lod_info_at: 0,
@@ -1747,6 +1765,39 @@ fn a_store_to_an_image_without_the_early_tests_needs_tests_that_cannot_reject() 
     assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Skip(refusal::PS_EARLY_TESTS_DIFFER));
 }
 
+/// The order of the depth and stencil tests against a pixel program that writes memory (round R6c, `targets::pixel_order_of` in the draw): the
+/// declaration the program carries (EARLY_Z_THEN_LATE_Z) is the order the hardware has, so a store to an image that the tests may reject is no
+/// longer refused for its order; RE_Z and a program whose memory writes are not known are refused by name; a program that writes no memory
+/// is judged as it was.
+#[test]
+fn a_pixel_program_that_writes_memory_takes_the_order_of_the_tests_its_z_order_names() {
+    let run = |writes: Option<bool>, shader: u32| {
+        let mut r = storing_rig(false);
+        let (vs, ps) = storing(0x1234);
+        let mut ps = ps.unwrap();
+        ps.writes_memory = writes;
+        *r.script.borrow_mut() = Some(Ok((vs, Some(ps))));
+        let mut regs = regs_with_depth(0x10d0980000, 1, true);
+        set(&mut regs, 0x2880C, shader);
+        r.auto(&regs)
+    };
+    // (Z_ORDER bits 5:4, EXEC_ON_NOOP bit 10.)
+    let late = 0u32;
+    let early_then_late = (1 << 4) | (1 << 10);
+    let rez = (2 << 4) | (1 << 10);
+    // Must change nothing: LATE_Z, or a program that writes no memory under any Z_ORDER, still has its store to an image refused for the tests that may reject.
+    assert_eq!(run(Some(true), late), Verdict::Skip(refusal::PS_STORE_TEST_ORDER));
+    assert_eq!(run(Some(false), early_then_late), Verdict::Skip(refusal::PS_STORE_TEST_ORDER));
+    assert_eq!(run(Some(false), rez), Verdict::Skip(refusal::PS_STORE_TEST_ORDER));
+    // A program that writes memory under EARLY_Z_THEN_LATE_Z declares the early test: the order is the hardware's.
+    assert_eq!(run(Some(true), early_then_late), Verdict::Done);
+    // RE_Z has no source for such a program; EXEC_ON_NOOP clear with a colour slot written is a consumer, so it is no refusal.
+    assert_eq!(run(Some(true), rez), Verdict::Skip(crate::gpu::native_frame::targets::refusal::Z_ORDER_REZ_WITH_MEMORY_WRITES));
+    assert_eq!(run(Some(true), 1 << 4), Verdict::Done);
+    // A stage known only by its analysis has no answer: refused by name.
+    assert_eq!(run(None, late), Verdict::Skip(crate::gpu::native_frame::targets::refusal::PIXEL_WRITES_MEMORY_UNKNOWN));
+}
+
 #[test]
 fn a_store_to_an_image_with_early_tests_and_a_depth_or_stencil_export_is_refused() {
     let _modes = crate::gpu::offer_modes::test_scope::without_device();
@@ -2010,22 +2061,32 @@ fn a_texture_that_is_the_draws_own_target_refuses() {
 }
 
 /// `regs_with(base)` with a D32 depth target at DEPTH_BASE (3840x2160) tested with ZFUNC 3 and DB_DEPTH_CONTROL `dctl`;
-/// `stencil` binds the stencil aspect too, with a write mask and a stencil operation (so a set bit 0 of `dctl` writes it).
+/// `stencil` binds the stencil aspect too, with a write mask and a stencil operation (so a set bit 0 of `dctl` writes it). The stencil
+/// plane's base is where the game lays it, right after the depth plane (`stencil_base_after`).
 const DEPTH_BASE: u64 = 0x1102590000;
+/// The bytes of the game's 3840x2160 D32 plane and of its stencil plane in 64 KiB Z_X (the sizes `depth_planes_are_laid_end_to_end_as_the_game_lays_them` proves
+/// against the layout): the planes of the game's target are laid end to end, depth, then stencil, then HTILE.
+const DEPTH_PLANE_BYTES: u64 = 0x1fe_0000;
+const STENCIL_PLANE_BYTES: u64 = 0x87_0000;
+/// The base of the stencil plane of a 3840x2160 target whose depth plane is at `depth`: its first byte after the depth plane.
+fn stencil_base_after(depth: u64) -> u64 {
+    depth + DEPTH_PLANE_BYTES
+}
 fn regs_with_depth(color: u64, dctl: u32, stencil: bool) -> Regs {
     let mut r = regs_with(color);
+    let sbase = stencil_base_after(DEPTH_BASE);
     set(&mut r, 0x28040, 3);
     set(&mut r, 0x28044, stencil as u32);
     set(&mut r, 0x2801C, ((2160 - 1) << 16) | (3840 - 1));
     set(&mut r, 0x28048, (DEPTH_BASE >> 8) as u32);
     set(&mut r, 0x28068, (DEPTH_BASE >> 40) as u32);
-    set(&mut r, 0x2804C, (0x1102790000u64 >> 8) as u32);
-    set(&mut r, 0x2806C, (0x1102790000u64 >> 40) as u32);
+    set(&mut r, 0x2804C, (sbase >> 8) as u32);
+    set(&mut r, 0x2806C, (sbase >> 40) as u32);
     // The write bases are the read bases (DB_Z_WRITE_BASE, DB_STENCIL_WRITE_BASE and their HI words; `targets::decode`).
     set(&mut r, 0x28050, (DEPTH_BASE >> 8) as u32);
     set(&mut r, 0x28070, (DEPTH_BASE >> 40) as u32);
-    set(&mut r, 0x28054, (0x1102790000u64 >> 8) as u32);
-    set(&mut r, 0x28074, (0x1102790000u64 >> 40) as u32);
+    set(&mut r, 0x28054, (sbase >> 8) as u32);
+    set(&mut r, 0x28074, (sbase >> 40) as u32);
     set(&mut r, 0x28430, 0x00FF_00FF);
     set(&mut r, 0x28434, 0x00FF_00FF);
     set(&mut r, 0x2842C, 0x11);
@@ -2314,6 +2375,7 @@ fn a_depth_only_draw_has_no_colour_attachment_and_no_pixel_stage() {
     set(&mut regs, 0x28050, (0x1102590000u64 >> 8) as u32);
     set(&mut regs, 0x28070, (0x1102590000u64 >> 40) as u32);
     set(&mut regs, 0x28818, 0x43F);
+    accept_raster(&mut regs);
     for (a, v) in [(0x2843C, 512.0f32), (0x28440, 512.0), (0x28444, 256.0), (0x28448, 256.0)] {
         set(&mut regs, a, v.to_bits());
     }
@@ -3908,9 +3970,11 @@ fn the_frame_start_clears_what_was_overwritten_and_named() {
     assert_eq!(r.auto(&regs), Verdict::Skip(refusal::TARGET_READ));
 }
 
-/// D32 at 0x1102590000 (with the stencil plane bound when `stencil`), 3840x2160, over the colour draw of `regs_with`.
+/// D32 at `base` (with the stencil plane bound when `stencil`, at the base after the depth plane, read and write bases alike), 3840x2160,
+/// over the colour draw of `regs_with`.
 fn depth_regs(base: u64, stencil: bool) -> Regs {
     let mut r = regs_with(0x10d0980000);
+    let sbase = stencil_base_after(base);
     set(&mut r, 0x28040, 3);
     set(&mut r, 0x28044, stencil as u32);
     set(&mut r, 0x2801C, ((2160 - 1) << 16) | (3840 - 1));
@@ -3918,7 +3982,48 @@ fn depth_regs(base: u64, stencil: bool) -> Regs {
     set(&mut r, 0x28068, (base >> 40) as u32);
     set(&mut r, 0x28050, (base >> 8) as u32);
     set(&mut r, 0x28070, (base >> 40) as u32);
+    if stencil {
+        set(&mut r, 0x2804C, (sbase >> 8) as u32);
+        set(&mut r, 0x2806C, (sbase >> 40) as u32);
+        set(&mut r, 0x28054, (sbase >> 8) as u32);
+        set(&mut r, 0x28074, (sbase >> 40) as u32);
+    }
     r
+}
+
+/// The two rigs lay their planes as the game lays its 3840x2160 target (the game's own words: DB_Z_INFO 0xA0000183, DB_STENCIL_INFO
+/// 0x20000181, both planes in 64 KiB Z_X, HTILE pipe aligned), end to end: put the game's swizzle modes and an HTILE right after the
+/// stencil plane on a rig and the depth target's own rules (`depth_target_spec`: bases on their blocks, the three ranges disjoint)
+/// accept it, with the sizes the constants name. The rigs themselves bind the planes linear (DB_Z_INFO 3), where only the bases are asked.
+#[test]
+fn the_depth_rigs_lay_their_planes_end_to_end_as_the_game_lays_them() {
+    use crate::gpu::native_frame::images::{depth_target_spec, stencil_bytes, target_bytes};
+    for (rig, depth) in [(regs_with_depth(0x10d0980000, 1, true), DEPTH_BASE), (depth_regs(0x1102590000, true), 0x1102590000)] {
+        // As the rig is: bases only (linear planes have no proven extent), accepted.
+        assert!(depth_target_spec(&rig).is_ok());
+        let sbase = stencil_base_after(depth);
+        let htile = sbase + STENCIL_PLANE_BYTES;
+        let mut game = rig.clone();
+        set(&mut game, 0x28040, 0xA000_0183);
+        set(&mut game, 0x28044, 0x2000_0181);
+        set(&mut game, 0x28014, (htile >> 8) as u32);
+        set(&mut game, 0x28078, (htile >> 40) as u32);
+        set(&mut game, 0x28ABC, 1 << 18);
+        let t = depth_target_spec(&game).expect("the rig's planes, in the game's modes, are laid end to end");
+        assert_eq!((t.base, t.stencil_base), (depth, sbase));
+        assert_eq!(target_bytes(&t, true).unwrap().len, DEPTH_PLANE_BYTES);
+        assert_eq!(stencil_bytes(&t, 0x181, t.stencil_base).unwrap().len, STENCIL_PLANE_BYTES);
+        // One 64 KiB block of the depth plane over the stencil plane, and the rig's old 2 MiB gap, are overlaps the rules refuse.
+        for gap in [DEPTH_PLANE_BYTES - 0x1_0000, 0x20_0000] {
+            let mut bad = game.clone();
+            let moved = depth + gap;
+            set(&mut bad, 0x2804C, (moved >> 8) as u32);
+            set(&mut bad, 0x2806C, (moved >> 40) as u32);
+            assert_eq!(depth_target_spec(&bad).unwrap_err(), "depth_ranges_overlap", "stencil {gap:#x} after the depth plane");
+        }
+    }
+    // The rig without a stencil plane has no stencil words to be wrong: its stencil bases are not asked.
+    assert!(depth_target_spec(&depth_regs(0x1102590000, false)).is_ok());
 }
 
 /// DB_DEPTH_CONTROL: depth test and write (bits 1 and 2) with compare `zfunc` (bits 4 to 6).

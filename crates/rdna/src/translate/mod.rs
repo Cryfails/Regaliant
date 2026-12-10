@@ -963,7 +963,50 @@ pub struct Spec {
     /// The pixel stage's input words (`PsWords`): the position corner and the wrapped interpolant channels. Part of the spec's words and
     /// hash only when not the default.
     pub ps_words: PsWords,
+    /// What the pixel stage declares about where the depth and stencil tests run against it beyond the game's DEPTH_BEFORE_SHADER (which
+    /// is `early_tests`): the case of a program that writes memory under a Z_ORDER that tests early and late (`TestsDeclare`, decided by the
+    /// runtime from DB_SHADER_CONTROL, the program and the device's offer). `Nothing` for every other program, whatever it holds. Part of
+    /// the spec's words and hash only when set, so a program that declares differently has another store key.
+    pub tests_declare: TestsDeclare,
 }
+
+/// The execution mode a pixel stage declares for its depth and stencil tests beyond `Spec::early_tests` (`Spec::tests_declare`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TestsDeclare {
+    /// No declaration of its own: Vulkan's default order, or the one `early_tests` and `early_ok` give.
+    #[default]
+    Nothing,
+    /// `EarlyFragmentTests` (SPIR-V execution mode 9; Vulkan, Fragment Operations: the tests are performed before fragment shading).
+    EarlyFragmentTests,
+    /// `EarlyAndLateFragmentTestsAMD` (execution mode 5017 of SPV_AMD_shader_early_and_late_fragment_tests, Vulkan feature
+    /// `shaderEarlyAndLateFragmentTests` of VK_AMD_shader_early_and_late_fragment_tests): the early test culls the program, the late test follows
+    /// it. Only for a device that offers it (`offer_modes::Modes::early_and_late`).
+    EarlyAndLateFragmentTests,
+}
+
+impl TestsDeclare {
+    /// The spec word's code (`Spec::to_words`): 1 and 2.
+    fn code(self) -> Option<u8> {
+        match self {
+            TestsDeclare::Nothing => None,
+            TestsDeclare::EarlyFragmentTests => Some(1),
+            TestsDeclare::EarlyAndLateFragmentTests => Some(2),
+        }
+    }
+
+    fn of_code(c: u8) -> Option<TestsDeclare> {
+        match c {
+            1 => Some(TestsDeclare::EarlyFragmentTests),
+            2 => Some(TestsDeclare::EarlyAndLateFragmentTests),
+            _ => None,
+        }
+    }
+}
+
+/// The refusal for a pixel stage that declares its tests (`Spec::tests_declare`) and also exports depth or stencil: the translation
+/// declares neither form for such a program (Vulkan, Fragment Operations: with `DepthReplacing` or `StencilRefReplacingEXT` the
+/// early tests are not the ones declared), so the declaration the draw asked for would not be the one the module carries.
+pub const TESTS_DECLARE_WITH_DEPTH_EXPORT: &str = "pixel_tests_declared_with_depth_or_stencil_export";
 
 /// The guest page table of GPU-resolved chains (`Spec::gpu_loads`,
 /// `gpu_res`): per 4 KiB page of [PT_BASE, PT_END) a u64, the device address
@@ -1161,6 +1204,10 @@ impl std::hash::Hash for Spec {
         if self.sample_mode != SampleMode::Single {
             0x5341_4D50u32.hash(state);
             self.sample_mode.hash(state);
+        }
+        if self.tests_declare != TestsDeclare::Nothing {
+            0x5444_434Cu32.hash(state);
+            self.tests_declare.hash(state);
         }
         if let Some((t, tag)) = self.outlier {
             0x4F55_544Cu32.hash(state);
@@ -5346,10 +5393,19 @@ pub(crate) fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgF
             if tr.out_stencil.is_some() {
                 tr.b.execution_mode(func, ExecutionMode::StencilRefReplacingEXT, []);
             }
+            // A declared order of the tests (`Spec::tests_declare`, one execution mode, no cost at run time beyond what the mode itself
+            // gives): not with a depth or stencil export, whose early tests are not the ones declared, refused by name.
+            if spec.tests_declare != TestsDeclare::Nothing && (tr.out_depth.is_some() || tr.out_stencil.is_some() || tr.stencil_dropped) {
+                return Err(TESTS_DECLARE_WITH_DEPTH_EXPORT.into());
+            }
             if tr.out_depth.is_some() {
                 tr.b.execution_mode(func, ExecutionMode::DepthReplacing, []);
-            } else if tr.out_stencil.is_none() && !tr.stencil_dropped && (spec.early_tests || (spec.early_ok && !writes_memory(code))) {
+            } else if tr.out_stencil.is_none() && !tr.stencil_dropped && (spec.early_tests || spec.tests_declare == TestsDeclare::EarlyFragmentTests || (spec.early_ok && !writes_memory(code))) {
                 tr.b.execution_mode(func, ExecutionMode::EarlyFragmentTests, []);
+            } else if spec.tests_declare == TestsDeclare::EarlyAndLateFragmentTests {
+                // SPV_AMD_shader_early_and_late_fragment_tests: the extension names the mode, which needs no capability.
+                tr.b.extension("SPV_AMD_shader_early_and_late_fragment_tests");
+                tr.b.execution_mode(func, ExecutionMode::EarlyAndLateFragmentTestsAMD, []);
             }
         }
         Stage::Compute => {
@@ -6611,6 +6667,7 @@ impl Spec {
             float_mode,
             vgprs,
             ps_words,
+            tests_declare,
         } = self;
         let flags = [
             *wave64,
@@ -6738,6 +6795,9 @@ impl Spec {
             SampleMode::Single => {}
             SampleMode::Multi => w.push("r1".into()),
             SampleMode::PerSample => w.push("r2".into()),
+        }
+        if let Some(c) = tests_declare.code() {
+            w.push(format!("t{c}"));
         }
         w.join(" ")
     }
@@ -6945,6 +7005,11 @@ impl Spec {
             }
             _ => {}
         }
+        let mut tests_declare = TestsDeclare::Nothing;
+        if let Some(w) = rest.and_then(|w| w.strip_prefix('t')) {
+            tests_declare = TestsDeclare::of_code(w.parse().ok()?)?;
+            rest = t.next();
+        }
         if rest.is_some() {
             return None;
         }
@@ -7011,6 +7076,7 @@ impl Spec {
             float_mode,
             vgprs,
             ps_words,
+            tests_declare,
         })
     }
 }
@@ -7650,6 +7716,7 @@ mod tests {
             float_mode: None,
             vgprs: None,
             ps_words: PsWords::default(),
+            tests_declare: TestsDeclare::Nothing,
         }
     }
 
@@ -9139,6 +9206,60 @@ mod tests {
         // buffer_store_dword v1, v0, s[0:3], 0 idxen; s_endpgm
         let store = crate::decode_program(&[0xE0702000, 0x80000100, 0xbf810000]).unwrap();
         assert!(writes_memory(&store));
+    }
+
+    /// A declared order of the tests (`Spec::tests_declare`): each form puts its own execution mode in the module of a program that
+    /// writes memory (and the extension the second one needs), none puts neither; the declaration is in the spec's words and hash (so
+    /// in the store key) and a program that exports depth refuses it by name.
+    #[test]
+    fn declared_tests_are_in_the_module_the_words_and_the_hash() {
+        use std::hash::{Hash, Hasher};
+        // buffer_store_dword v1, v0, s[0:3], 0 idxen; s_endpgm
+        let store = crate::decode_program(&[0xE0702000, 0x80000100, 0xbf810000]).unwrap();
+        assert!(writes_memory(&store));
+        let plan = crate::analysis::analyze(&store, 0, 0);
+        let mut spec = ps_spec(&[]);
+        let hash = |s: &Spec| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            s.hash(&mut h);
+            h.finish()
+        };
+        let has_ext = |spirv: &[u32]| String::from_utf8_lossy(&spirv.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()).contains("SPV_AMD_shader_early_and_late_fragment_tests");
+        let plain = translate(&store, &plan, &spec).unwrap();
+        assert!(!execution_modes(&plain.spirv).iter().any(|&m| m == 9 || m == 5017));
+        assert!(!has_ext(&plain.spirv));
+        let mut seen = vec![(hash(&spec), spec.to_words())];
+        spec.tests_declare = TestsDeclare::EarlyFragmentTests;
+        let early = translate(&store, &plan, &spec).unwrap();
+        assert!(execution_modes(&early.spirv).contains(&9) && !execution_modes(&early.spirv).contains(&5017));
+        assert!(!has_ext(&early.spirv));
+        seen.push((hash(&spec), spec.to_words()));
+        spec.tests_declare = TestsDeclare::EarlyAndLateFragmentTests;
+        let both = translate(&store, &plan, &spec).unwrap();
+        assert!(execution_modes(&both.spirv).contains(&5017) && !execution_modes(&both.spirv).contains(&9));
+        assert!(has_ext(&both.spirv));
+        seen.push((hash(&spec), spec.to_words()));
+        // Three declarations, three hashes and three word lines, each read back as it was written.
+        for i in 0..3 {
+            for j in 0..i {
+                assert_ne!(seen[i].0, seen[j].0);
+                assert_ne!(seen[i].1, seen[j].1);
+            }
+        }
+        for (declare, (_, words)) in [TestsDeclare::Nothing, TestsDeclare::EarlyFragmentTests, TestsDeclare::EarlyAndLateFragmentTests].into_iter().zip(&seen) {
+            assert_eq!(Spec::from_words(words).unwrap().tests_declare, declare);
+        }
+        // A word of an unknown declaration is no spec.
+        assert!(Spec::from_words(&format!("{} t9", seen[0].1)).is_none());
+        // A program that exports depth (EXP target 8, one channel) is refused for a declaration, and translates without one.
+        let depth = crate::decode_program(&[0xF8000081, 0x00000000, 0xbf810000]).unwrap();
+        let dplan = crate::analysis::analyze(&depth, 0, 0);
+        spec.tests_declare = TestsDeclare::Nothing;
+        assert!(translate(&depth, &dplan, &spec).is_ok());
+        for declare in [TestsDeclare::EarlyFragmentTests, TestsDeclare::EarlyAndLateFragmentTests] {
+            spec.tests_declare = declare;
+            assert_eq!(translate(&depth, &dplan, &spec).err().as_deref(), Some(TESTS_DECLARE_WITH_DEPTH_EXPORT));
+        }
     }
 
     /// 16-bit instructions of the title's compute shaders (cs 0x100898d500's

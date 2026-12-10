@@ -488,6 +488,11 @@ fn canonical_plain(mut program: Program, modes: &crate::gpu::offer_modes::Modes)
         // live decode (`stagedecode::pixel_spec`) makes the same decision from the same word, so the store's key and the live key agree and
         // a program has one module on a device (`Modes::drops_stencil_export`).
         spec.stencil_dropped = modes.drops_stencil_export(u32::from(inputs.export_control));
+        // The order of the tests against a program that writes memory (`targets::tests_declare_of`): from the header's own DB_SHADER_CONTROL,
+        // as the stage decode makes it from the draw's, on this device's offer (the modes' digest is in the store's key).
+        spec.tests_declare = super::super::store_id::recorded_shader_control(&stage.header).map_or(rdna::translate::TestsDeclare::Nothing, |dsc| {
+            crate::gpu::native_frame::targets::tests_declare_of(dsc, rdna::translate::writes_memory(&code), modes.early_and_late)
+        });
         // (The LOD feedback of the fixed layout is `one_form_recorded_spec`'s: `Spec::lod_stats` where the code and the device have it. The old
         // core's LOD-statistics binding is not admitted: `lod_lean` stays off.)
         spec.lod_lean = false;

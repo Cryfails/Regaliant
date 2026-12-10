@@ -187,6 +187,17 @@ impl DrawLane {
         if let Err(n) = &p_items {
             out.push(Reason::own(*n));
         }
+        // The order of the depth and stencil tests against a pixel program that writes memory (round R6c), as the draw decides it.
+        let declared = match (pair.pixel.as_ref(), &decoded) {
+            (Some(p), Some((tgt, facts))) => match targets::pixel_order_of(regs, facts, tgt, p.writes_memory, crate::gpu::offer_modes::current().early_and_late) {
+                Ok(d) => d,
+                Err(n) => {
+                    out.push(Reason::own(n));
+                    targets::Declare::Nothing
+                }
+            },
+            _ => targets::Declare::Nothing,
+        };
         // The program against the draw.
         match &program {
             Some(program) => {
@@ -216,7 +227,7 @@ impl DrawLane {
                             Some((tgt, _)) => targets::tests_can_reject(dctl, tgt),
                             None => targets::tests_can_reject_of(dctl, true, true),
                         };
-                        if !early && may_reject.any() {
+                        if !early && declared == targets::Declare::Nothing && may_reject.any() {
                             out.push(Reason::own(refusal::PS_STORE_TEST_ORDER));
                         }
                     }

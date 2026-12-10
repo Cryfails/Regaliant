@@ -81,6 +81,11 @@ pub struct Modes {
     /// (`native_frame::setpool::push_offered`). Where it does not, every program takes an ordinary set layout
     /// (`native_frame::setpool::push_switch`).
     pub push_descriptors: bool,
+    /// Pixel stages whose program writes memory under a Z_ORDER that tests early and late declare `EarlyAndLateFragmentTestsAMD` (the
+    /// device offers VK_AMD_shader_early_and_late_fragment_tests and its feature `shaderEarlyAndLateFragmentTests`). Where it does not
+    /// the named fallback is `EarlyFragmentTests` when the late test cannot change the result, else the draw is refused by name
+    /// (`targets::pixel_order`).
+    pub early_and_late: bool,
 }
 
 /// `DB_SHADER_CONTROL` bits 1 and 2 (`STENCIL_TEST_VAL_EXPORT_ENABLE`, `STENCIL_OP_VAL_EXPORT_ENABLE`; AMD's register description, Mesa
@@ -99,7 +104,7 @@ impl Modes {
 
     /// No device (a unit test that builds none): nothing declared, nothing required; the push layout stays what the engine's stores
     /// are made with (so a tool or test that builds no device keys its store as every store was keyed before the mode existed).
-    pub const NONE: Modes = Modes { max_reconv: false, nan_preserve: 0, subgroup32: vk::ShaderStageFlags::empty(), compute_full32: false, subgroup_default_not_32: false, gfx_lanes: 0, compute_lanes: 0, float_controls: 0, stencil_export: true, push_descriptors: true };
+    pub const NONE: Modes = Modes { max_reconv: false, nan_preserve: 0, subgroup32: vk::ShaderStageFlags::empty(), compute_full32: false, subgroup_default_not_32: false, gfx_lanes: 0, compute_lanes: 0, float_controls: 0, stencil_export: true, push_descriptors: true, early_and_late: false };
 
     /// The modes as one 64-bit FNV-1a over every field, in 16 hex digits: the key part of every store (`direct::store` identity and
     /// folder, the stored translation fingerprint, the pipeline cache's) that a translation's modes decide.
@@ -118,6 +123,10 @@ impl Modes {
         };
         for w in [u32::from(self.max_reconv), self.nan_preserve, self.subgroup32.as_raw(), u32::from(self.compute_full32), self.float_controls] {
             fold(w);
+        }
+        // Keep the original digest where the early-and-late execution mode is unavailable.
+        if self.early_and_late {
+            fold(0x4541_4C54);
         }
         // Store keys for the original push layout keep their digest. Ordinary sets use a distinct key.
         if !self.push_descriptors {
@@ -208,6 +217,7 @@ impl Modes {
                 }
             ),
             format!("mode push_descriptors {}", if self.push_descriptors { "offered: programs of at most 32 descriptors take the push layout" } else { "not offered: every program takes an ordinary set layout" }),
+            format!("mode early_and_late {}", if self.early_and_late { "offered: EarlyAndLateFragmentTests declared for programs that write memory under an early-then-late Z_ORDER" } else { "not offered: EarlyFragmentTests where the late test changes nothing, else refused by name" }),
             format!("modes digest {}", self.digest()),
         ]
     }
@@ -252,7 +262,10 @@ pub(in crate::gpu) fn modes(offer: &Offer, float: &FloatFacts) -> Modes {
     // VK_EXT_shader_stencil_export has no feature structure: the extension listed is the offer (`offer.rs`, `StencilExportEXT`).
     let stencil_export = r.extensions.contains("VK_EXT_shader_stencil_export");
     let push_descriptors = crate::gpu::native_frame::setpool::push_offered(r);
-    Modes { max_reconv, nan_preserve, subgroup32, compute_full32, subgroup_default_not_32: l.subgroup_size != 32, gfx_lanes: l.subgroup_size, compute_lanes, float_controls: float.key(), stencil_export, push_descriptors }
+    // VK_AMD_shader_early_and_late_fragment_tests: the extension and its feature (a feature of an extension the device does not offer
+    // reads false in the report, so the extension is named here as well, as for reconvergence).
+    let early_and_late = f.shader_early_and_late_fragment_tests && r.extensions.contains("VK_AMD_shader_early_and_late_fragment_tests");
+    Modes { max_reconv, nan_preserve, subgroup32, compute_full32, subgroup_default_not_32: l.subgroup_size != 32, gfx_lanes: l.subgroup_size, compute_lanes, float_controls: float.key(), stencil_export, push_descriptors, early_and_late }
 }
 
 static MODES: OnceLock<Modes> = OnceLock::new();
@@ -366,6 +379,7 @@ pub const WITHHOLD_NAMES: &[&str] = &[
     "denorm_flush",
     "denorm_preserve",
     "stencil_export",
+    "early_and_late_tests",
 ];
 
 /// The `DS_OFFER_WITHHOLD` names set for this process (read once).
@@ -401,6 +415,10 @@ pub fn withhold(report: &mut Report, names: &[String]) -> Vec<String> {
             }
             "stencil_export" => {
                 report.extensions.remove("VK_EXT_shader_stencil_export");
+            }
+            "early_and_late_tests" => {
+                report.extensions.remove("VK_AMD_shader_early_and_late_fragment_tests");
+                report.features.shader_early_and_late_fragment_tests = false;
             }
             "subgroup_partitioned" => {
                 report.extensions.remove("VK_NV_shader_subgroup_partitioned");
@@ -671,12 +689,45 @@ mod tests {
         }
     }
 
+    /// The device fact of the early and late tests, on made-up reports both ways (owner G372): offered (the extension and its feature)
+    /// declares it, a report with the feature but not the extension, with the extension but not the feature, or with neither does
+    /// not; the digest changes only where it is offered, so a device that does not offer it keeps the digest it had.
+    #[test]
+    fn the_early_and_late_tests_follow_the_report_alone() {
+        let float = everything_float();
+        let offered = modes(&Offer::from_report(Report::everything()), &float);
+        assert!(offered.early_and_late);
+        let mut no_ext = Report::everything();
+        no_ext.extensions.remove("VK_AMD_shader_early_and_late_fragment_tests");
+        let mut no_feature = Report::everything();
+        no_feature.features.shader_early_and_late_fragment_tests = false;
+        for r in [no_ext, no_feature, Report::nothing()] {
+            assert!(!modes(&Offer::from_report(r), &float).early_and_late);
+        }
+        // Withheld by name: the same as a device that does not report it.
+        let mut r = Report::everything();
+        assert_eq!(withhold(&mut r, &["early_and_late_tests".to_string()]), vec!["early_and_late_tests".to_string()]);
+        let withheld = modes(&Offer::from_report(r), &float);
+        assert!(!withheld.early_and_late);
+        assert_ne!(withheld.digest(), offered.digest());
+        // The word is in the digest only where offered: clearing the fact gives the digest of the modes without the field.
+        assert_eq!(withheld.digest_bits(), Modes { early_and_late: false, ..offered }.digest_bits());
+        assert_eq!(Modes::NONE.digest_bits(), Modes { early_and_late: false, ..Modes::NONE }.digest_bits());
+        assert!(offered.rows().iter().any(|r| r.starts_with("mode early_and_late offered")));
+        assert!(withheld.rows().iter().any(|r| r.starts_with("mode early_and_late not offered")));
+        // No decision reads the name, the vendor or the driver.
+        let mut named = Report::everything();
+        named.name = "another".into();
+        named.api_version = vk::make_api_version(0, 1, 4, 0);
+        assert_eq!(modes(&Offer::from_report(named), &float).early_and_late, offered.early_and_late);
+    }
+
     #[test]
     fn the_rows_end_with_the_digest() {
         let m = modes(&Offer::from_report(owner_report()), &owner_float());
         let rows = m.rows();
-        assert_eq!(rows.len(), 9);
-        assert_eq!(rows[8], format!("modes digest {}", m.digest()));
+        assert_eq!(rows.len(), 10);
+        assert_eq!(rows[9], format!("modes digest {}", m.digest()));
     }
 
     /// The device fact of the stencil export, on made-up reports both ways (owner G372): the extension listed offers it; a report without

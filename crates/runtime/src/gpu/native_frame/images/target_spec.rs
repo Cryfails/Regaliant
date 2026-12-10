@@ -1,5 +1,11 @@
 use super::*;
 
+#[path = "depthproof.rs"]
+pub(in crate::gpu::native_frame::images) mod depthproof;
+pub use depthproof::{DEPTH_BASE_UNPROVEN, DEPTH_RANGES_OVERLAP};
+#[path = "colorproof.rs"]
+mod colorproof;
+
 pub(super) fn ctx_reg(regs: &Regs, addr: u32) -> u32 {
     regs.ctx.get(((addr - 0x28000) / 4) as usize).copied().unwrap_or(0)
 }
@@ -138,7 +144,10 @@ pub fn color_target_spec(regs: &Regs, slot: u32) -> Result<TargetSpec, &'static 
         return Err(name::TARGET_MSAA_METADATA);
     }
     let layers = (0..8).filter_map(one).filter(|o| o.0 == base).map(|o| (o.3 + 1).max(o.4)).max().unwrap_or(1).max(last + 1).max(a3_layers);
-    Ok(TargetSpec { base, format, width: ((a2 >> 14) & 0x3FFF) + 1, height: (a2 & 0x3FFF) + 1, layers, slice: first, slice_count: last - first + 1, sw_mode: (a3 >> 14) & 0x1F, compressed: info & (1 << 28) != 0, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples: 1 << log_frags })
+    let spec = TargetSpec { base, format, width: ((a2 >> 14) & 0x3FFF) + 1, height: (a2 & 0x3FFF) + 1, layers, slice: first, slice_count: last - first + 1, sw_mode: (a3 >> 14) & 0x1F, compressed: info & (1 << 28) != 0, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples: 1 << log_frags };
+    // The colour plane's base and the slot's planes (colour, CMASK, FMASK, DCC) are proven as the depth target's are (`colorproof.rs`).
+    colorproof::proven(regs, slot, &spec)?;
+    Ok(spec)
 }
 
 /// The depth (and stencil) target from DB_*: D16, D32, or D32 with the stencil plane.
@@ -164,7 +173,7 @@ pub fn depth_target_spec(regs: &Regs) -> Result<TargetSpec, &'static str> {
     if slice_max < slice || mip != 0 || levels != 1 {
         return Err(name::TARGET_VIEW);
     }
-    Ok(TargetSpec {
+    let spec = TargetSpec {
         base,
         format,
         width: (size & 0x3FFF) + 1,
@@ -186,7 +195,12 @@ pub fn depth_target_spec(regs: &Regs) -> Result<TargetSpec, &'static str> {
         stencil_sw_mode: if sinfo & 1 != 0 { (sinfo >> 4) & 0x1F } else { 0 },
         // DB_Z_INFO NUM_SAMPLES (bits 3:2, Mesa gfx103.json `DB_Z_INFO`): the log2 of the sample count.
         samples: 1 << ((zinfo >> 2) & 3),
-    })
+    };
+    // Rows L1-im1-0299, 0314 and 0327: every bound plane has a base (non-zero, on its swizzle block), and the planes and the HTILE are
+    // disjoint memory (`depthproof.rs`).
+    depthproof::bases_proven(&spec)?;
+    depthproof::planes_disjoint(&spec, htile_base(regs), ctx_reg(regs, 0x28ABC) & (1 << 18) != 0)?;
+    Ok(spec)
 }
 
 /// What the registers of a target say about its metadata (DCC or HTILE): where it is, how big it is, and what a clear of

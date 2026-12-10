@@ -181,6 +181,7 @@ fn translate_one(shader_dir: &std::path::Path, addr: u64, u: &Use) -> Result<Out
         float_mode: None,
         vgprs: None,
         ps_words: crate::translate::PsWords::default(),
+        tests_declare: crate::translate::TestsDeclare::Nothing,
         stage: u.stage,
         user_sgprs: users,
         user_base,

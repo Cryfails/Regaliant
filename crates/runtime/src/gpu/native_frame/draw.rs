@@ -403,6 +403,10 @@ pub struct StageIo {
     /// What the stage's draw coverage proof made (`coverproof`), once per program by its code hash: the vertex stage's position, the
     /// pixel stage's no-kill proof. A stage known only by its analysis has none (`cover_stage_deferred`).
     pub cover: StageCover,
+    /// The stage's program writes memory (`rdna::translate::writes_memory`, made once with the program: `stagedecode::Code`): the order of
+    /// the depth and stencil tests against a pixel program matters only to one that does (`targets::pixel_order`). None: not known (a stage
+    /// known only by its analysis, `of_plan`).
+    pub writes_memory: Option<bool>,
     /// The stage's translation carries the LOD feedback (`Spec::lod_stats`, `lodfeed`): a draw writes the feedback buffer's address into its
     /// SGPR data, each counted image's info word and the LOD values of the samplers a bias or explicit-LOD sample reads.
     pub lod_on: bool,
@@ -526,6 +530,7 @@ impl StageIo {
             form: None,
             fmt: Default::default(),
             cover: StageCover::Deferred,
+            writes_memory: None,
             lod_on: false,
             lod_forms: std::sync::Arc::from([]),
             lod_info_at: tr::lod_info_offset(plan) as usize,
@@ -533,7 +538,7 @@ impl StageIo {
     }
 
     /// A prepared stage as the lane takes it: the program, its translation, the descriptors it read and the SGPR data.
-    pub fn build(insts: &[rdna::Inst], tr: &Translated, code_hash: u64, resources: Vec<Resolved>, reads: Vec<(u64, u64)>, sgpr_data: Vec<u32>) -> StageIo {
+    pub fn build(insts: &[rdna::Inst], tr: &Translated, code_hash: u64, resources: Vec<Resolved>, reads: Vec<(u64, u64)>, sgpr_data: Vec<u32>, writes_memory: bool) -> StageIo {
         let d = tr.derived();
         // The native range covers every access the shader analysis can prove.
         let resources: Vec<Resolved> = resources.into_iter().enumerate().map(|(i, r)| match (r, tr.plan.resources.get(i)) {
@@ -620,6 +625,7 @@ impl StageIo {
             form: None,
             fmt: tr.format_plan(insts),
             cover: StageCover::Deferred,
+            writes_memory: Some(writes_memory),
             lod_on: tr.spec.lod_stats,
             lod_forms: if tr.plan.resources.iter().any(|r| matches!(r.kind, rdna::analysis::ResKind::Image | rdna::analysis::ResKind::ImageTable)) {
                 std::sync::Arc::from(super::lodfeed::forms_by_resource(insts, &tr.plan, tr.spec.stage))
@@ -4103,11 +4109,18 @@ impl DrawLane {
             }
             None => Vec::new(),
         };
+        // The order of the depth and stencil tests against a pixel program that writes memory (DB_SHADER_CONTROL's Z_ORDER and EXEC_ON_NOOP,
+        // round R6c): the program carries the declaration (it is in its spec, so in its store key, `targets::tests_declare_of`); the draw's
+        // own part is refused by name here when no Vulkan form gives the hardware's result. A program that writes no memory returns at once.
+        let declared = match pair.pixel.as_ref() {
+            Some(p) => targets::pixel_order_of(regs, facts, tgt, p.writes_memory, crate::gpu::offer_modes::current().early_and_late)?,
+            None => targets::Declare::Nothing,
+        };
         // A pixel stage that stores to an image: where the shader runs against the depth and stencil tests decides what
         // it stores. The stored stage has the early tests exactly when the game's DEPTH_BEFORE_SHADER (DB_SHADER_CONTROL
         // bit 12) asked; the draw's own bit must be that. Without the early tests the order is proven only when the
         // tests cannot reject a fragment (DB_DEPTH_CONTROL bit 0 stencil, bit 1 depth test, bit 3 depth bounds, bits 4 to
-        // 6 ZFUNC where 7 is always).
+        // 6 ZFUNC where 7 is always), or the program declares the order the hardware has (`declared`: Z_ORDER's early test).
         // A storage image whose T# a shader wrote is no item here (the device resolves it): it is the same store.
         let stores_gpu_image = |io: &StageIo| io.gpu_res.iter().any(|g| g.written && g.kind == resolve::Kind::Image && !g.table);
         if p_items.iter().any(|i| matches!(i, Item::StorageImage { .. })) || pair.pixel.as_ref().is_some_and(stores_gpu_image) {
@@ -4119,7 +4132,7 @@ impl DrawLane {
                 return Err(refusal::PS_EARLY_TESTS_DEPTH_EXPORT);
             }
             let dctl = targets::ctx(regs, 0x28800);
-            if !early && targets::tests_can_reject(dctl, tgt).any() {
+            if !early && declared == targets::Declare::Nothing && targets::tests_can_reject(dctl, tgt).any() {
                 return Err(refusal::PS_STORE_TEST_ORDER);
             }
         }

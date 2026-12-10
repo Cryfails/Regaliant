@@ -1,18 +1,29 @@
 //! The named refusals of the libSceVideoOut host answers and their counts.
 //!
-//! A call whose argument or value the title was never seen to pass (and one the source defines no meaning
-//! for) keeps the answer it had and is counted by name: `videoout_arg_refused` with its case, and the
-//! rules `display_gamma_not_identity`, `window_margins_not_applied`, `output_code_unproven` and
-//! `hdr_not_offered_to_title`. Cost: one relaxed atomic add per refused call (the title makes a few video-out
+//! A call whose argument or value the title was never seen to pass keeps the answer it had and is counted by
+//! name: `videoout_arg_refused` with its case, and the rules `display_gamma_not_identity`,
+//! `window_margins_flip_window_only`, `flip_mode_follows_pc_vsync`, `output_code_test_value_invalid` and
+//! `hdr_not_offered_to_title`. Cost: one relaxed atomic add per counted call (the title makes a few video-out
 //! calls per boot; `IsFlipPending` and `WaitVblank` are polled only at mode changes); the first count of each
 //! case writes one log line. No GPU work.
+//!
+//! Sources of the rules (public SDK values; owner G391: no refusal for lack of a console):
+//! * `window_margins_flip_window_only`: etaHEN `Source Code/include/global.h`, `SCE_VIDEO_OUT_FLIP_MODE_WINDOW = 3`: "similar to vsync
+//!   but may flip on some windows at the top and the bottom of the display". The margins are the top and bottom bands of that window
+//!   (the title passes 108 and 108, 10% of 1080, with flip mode 1). They only bound tear windows for a mode 3 flip; a PC swapchain has no
+//!   scanline windows, so they are recorded and change no picture.
+//! * `flip_mode_follows_pc_vsync`: the same header: `FLIP_MODE_ASAP = 2` "ASAP (but not immediate)", `WINDOW = 3`, `VSYNC_MULTI = 4`
+//!   "vsync mode but allows multiple flips per vsync". Whether a PC flip tears is the PC VSync setting's decision, not the mode's.
+//! * `output_code_test_value_invalid`: the output codes are the port's own constants (`range.rs`); only a `DS_HDR_STATUS` test value can
+//!   name a code outside the SDK's, and no title can reach it.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const VIDEOOUT_ARG_REFUSED: &str = "videoout_arg_refused";
 pub const DISPLAY_GAMMA_NOT_IDENTITY: &str = "display_gamma_not_identity";
-pub const WINDOW_MARGINS_NOT_APPLIED: &str = "window_margins_not_applied";
-pub const OUTPUT_CODE_UNPROVEN: &str = "output_code_unproven";
+pub const WINDOW_MARGINS_FLIP_WINDOW_ONLY: &str = "window_margins_flip_window_only";
+pub const FLIP_MODE_FOLLOWS_PC_VSYNC: &str = "flip_mode_follows_pc_vsync";
+pub const OUTPUT_CODE_TEST_VALUE_INVALID: &str = "output_code_test_value_invalid";
 pub const HDR_NOT_OFFERED_TO_TITLE: &str = "hdr_not_offered_to_title";
 
 macro_rules! arg_cases {
@@ -61,7 +72,7 @@ arg_cases! {
     HandleSubmitChange => "sceVideoOutSubmitChangeBufferAttribute2: handle is not the open port",
     UnregisterSetRange => "sceVideoOutUnregisterBuffers: set outside 0..16",
     HandleUnregister => "sceVideoOutUnregisterBuffers: handle is not the open port",
-    SubmitFlipModeNot1 => "sceVideoOutSubmitFlip: mode != 1 (mode 1 at both call sites)",
+    SubmitFlipModeOutsideSdk => "sceVideoOutSubmitFlip: mode outside 1..4 (SLAVE 8 and MASTER 9 are named by the SDK header with no meaning; the flip is a vsync flip)",
     SubmitFlipRefused => "sceVideoOutSubmitFlip: the flip was refused (invalid handle, index or full queue)",
     HandleIsFlipPending => "sceVideoOutIsFlipPending: handle is not the open port",
     HandleWaitVblank => "sceVideoOutWaitVblank: handle is not 1",
@@ -98,25 +109,27 @@ pub fn arg_count(case: ArgCase) -> u64 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rule {
     GammaNotIdentity,
-    MarginsNotApplied,
-    OutputCodeUnproven,
+    MarginsFlipWindowOnly,
+    OutputCodeTestValueInvalid,
     HdrNotOffered,
+    FlipModeFollowsPcVsync,
 }
 
 impl Rule {
     #[allow(dead_code)] // read by the tests
-    pub const ALL: [Rule; 4] = [Rule::GammaNotIdentity, Rule::MarginsNotApplied, Rule::OutputCodeUnproven, Rule::HdrNotOffered];
+    pub const ALL: [Rule; 5] = [Rule::GammaNotIdentity, Rule::MarginsFlipWindowOnly, Rule::OutputCodeTestValueInvalid, Rule::HdrNotOffered, Rule::FlipModeFollowsPcVsync];
     pub const fn name(self) -> &'static str {
         match self {
             Rule::GammaNotIdentity => DISPLAY_GAMMA_NOT_IDENTITY,
-            Rule::MarginsNotApplied => WINDOW_MARGINS_NOT_APPLIED,
-            Rule::OutputCodeUnproven => OUTPUT_CODE_UNPROVEN,
+            Rule::MarginsFlipWindowOnly => WINDOW_MARGINS_FLIP_WINDOW_ONLY,
+            Rule::OutputCodeTestValueInvalid => OUTPUT_CODE_TEST_VALUE_INVALID,
             Rule::HdrNotOffered => HDR_NOT_OFFERED_TO_TITLE,
+            Rule::FlipModeFollowsPcVsync => FLIP_MODE_FOLLOWS_PC_VSYNC,
         }
     }
 }
 
-static RULE_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static RULE_COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// Counts one use of `rule` (the first is logged with `detail`).
 pub fn note(rule: Rule, detail: std::fmt::Arguments<'_>) {

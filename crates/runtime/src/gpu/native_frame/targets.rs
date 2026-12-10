@@ -37,17 +37,18 @@ pub mod refusal {
     /// maxFramebufferHeight (VUID-VkRenderingInfo-renderArea-07815 and -07816).
     pub const ATTACHLESS_AREA_OVER_DEVICE: &str = "attachless_area_over_device";
     /// A draw with no attachment, with a depth or stencil plane bound in DB_Z_INFO or DB_STENCIL_INFO, has DB_RENDER_CONTROL bits outside
-    /// 4 to 6 set (a depth or stencil clear, a copy, DECOMPRESS_ENABLE, PS_INVOKE_DISABLE): the registers act on that plane, which no
+    /// 4 to 6 and 13 set (a depth or stencil clear, a copy, DECOMPRESS_ENABLE): the registers act on that plane, which no
     /// native draw clears or copies; or any draw with no attachment has a bit above 13 set (no field of the register database). With no
-    /// plane bound, bits 12:0 act on no surface and PS_INVOKE_DISABLE is a rasterizer discard (`targetstate`).
+    /// plane bound, bits 12:0 act on no surface and PS_INVOKE_DISABLE is a rasterizer discard; with one bound it is a depth and stencil
+    /// only draw (`targetstate`).
     pub const ATTACHLESS_DB_RENDER_CONTROL: &str = "attachless_db_render_control";
     /// The pixel stage exports the stencil test or op value (DB_SHADER_CONTROL bits 1 and 2), stencil is tested, and the stencil
     /// test or an operation reads a reference value (not both faces ALWAYS with every operation KEEP).
     pub const STENCIL_EXPORT_UNSUPPORTED: &str = "stencil_export_unsupported";
     /// A render target larger than 16384 or of no size.
     pub const TARGET_SIZE: &str = "target_size";
-    /// DB_RENDER_CONTROL (0x28000) has a bit outside 4 to 6 and 12 set on a draw that has an attachment and a depth or stencil plane bound
-    /// (a copy, COPY_CENTROID, COPY_SAMPLE, PS_INVOKE_DISABLE), or a bit above 13 set: `ATTACHLESS_DB_RENDER_CONTROL`'s rule for a draw
+    /// DB_RENDER_CONTROL (0x28000) has a bit outside 4 to 6, 12 and 13 set on a draw that has an attachment and a depth or stencil plane bound
+    /// (a copy, COPY_CENTROID, COPY_SAMPLE), or a bit above 13 set: `ATTACHLESS_DB_RENDER_CONTROL`'s rule for a draw
     /// that has one. With no plane bound the bits 12:0 are inert and PS_INVOKE_DISABLE is a rasterizer discard (`targetstate`).
     pub const DB_RENDER_CONTROL_UNSUPPORTED: &str = "db_render_control_unsupported";
     /// DB_DEPTH_CONTROL ENABLE_COLOR_WRITES_ON_DEPTH_FAIL (bit 30) or DISABLE_COLOR_WRITES_ON_DEPTH_PASS (bit 31) with a colour
@@ -582,14 +583,14 @@ pub(in crate::gpu) fn decode(regs: &Regs, sel: ColorSelect) -> Result<(Targets, 
             // attachment it has nothing to apply and the word is read as it was. The copies (2, 3, 7, 11:8) and PS_INVOKE_DISABLE (13)
             // have no such source and refuse. With no plane bound every bit of 12:0 acts on no surface and PS_INVOKE_DISABLE is a
             // rasterizer discard (`targetstate`); a bit above 13 has no field and refuses.
-            db_control(ctx(regs, 0x28000), super::targetstate::plane_bound(regs), 0x1070, refusal::DB_RENDER_CONTROL_UNSUPPORTED)?;
+            db_control(ctx(regs, 0x28000), super::targetstate::plane_bound(regs), 0x1070 | super::targetstate::PS_INVOKE_DISABLE, refusal::DB_RENDER_CONTROL_UNSUPPORTED)?;
         }
         // (One sample: the MSAA refusal above is the only sample count a draw has, so the instance's is one.)
         None => {
             // DB_RENDER_CONTROL (0x28000) with a plane bound: only bits 4 to 6 (RESUMMARIZE_ENABLE, STENCIL_COMPRESS_DISABLE,
             // DEPTH_COMPRESS_DISABLE) are left out of the clears, copies and DECOMPRESS_ENABLE (the set `inert_regs` calls effects, AMD
             // field names, gc_10_1_0_sh_mask.h). With no plane bound `targetstate`'s rule.
-            db_control(ctx(regs, 0x28000), super::targetstate::plane_bound(regs), 0x70, refusal::ATTACHLESS_DB_RENDER_CONTROL)?;
+            db_control(ctx(regs, 0x28000), super::targetstate::plane_bound(regs), 0x70 | super::targetstate::PS_INVOKE_DISABLE, refusal::ATTACHLESS_DB_RENDER_CONTROL)?;
             t.attachless = Some(attachless_area(regs));
         }
     }
@@ -791,7 +792,7 @@ pub(in crate::gpu) const FIELDS: &[Field] = &[
     Field { id: "ctx-0009", reg: "DB_RENDER_CONTROL", name: "COPY_CENTROID", addr: 0x28000, count: 1, stride: 0x0, lo: 7, hi: 7, disp: Disp::Refused(refusal::DB_RENDER_CONTROL_UNSUPPORTED) },
     Field { id: "ctx-0010", reg: "DB_RENDER_CONTROL", name: "COPY_SAMPLE", addr: 0x28000, count: 1, stride: 0x0, lo: 8, hi: 11, disp: Disp::Refused(refusal::DB_RENDER_CONTROL_UNSUPPORTED) },
     Field { id: "ctx-0011", reg: "DB_RENDER_CONTROL", name: "DECOMPRESS_ENABLE", addr: 0x28000, count: 1, stride: 0x0, lo: 12, hi: 12, disp: Disp::Refused(refusal::ATTACHLESS_DB_RENDER_CONTROL) },
-    Field { id: "ctx-0012", reg: "DB_RENDER_CONTROL", name: "PS_INVOKE_DISABLE", addr: 0x28000, count: 1, stride: 0x0, lo: 13, hi: 13, disp: Disp::Refused(refusal::DB_RENDER_CONTROL_UNSUPPORTED) },
+    Field { id: "ctx-0012", reg: "DB_RENDER_CONTROL", name: "PS_INVOKE_DISABLE", addr: 0x28000, count: 1, stride: 0x0, lo: 13, hi: 13, disp: Disp::Applied("draw.rs state_of_faces (no plane bound: rasterizerDiscardEnable) and StagePair::drop_uninvoked_pixel (a plane bound: no fragment shader object, depth and stencil only); targetstate::ps_invoke_disabled, ps_depth_only") },
     Field { id: "ctx-0013", reg: "DB_COUNT_CONTROL", name: "ZPASS_INCREMENT_DISABLE", addr: 0x28004, count: 1, stride: 0x0, lo: 0, hi: 0, disp: Disp::Inert(Why::Occlusion) },
     Field { id: "ctx-0014", reg: "DB_COUNT_CONTROL", name: "PERFECT_ZPASS_COUNTS", addr: 0x28004, count: 1, stride: 0x0, lo: 1, hi: 1, disp: Disp::Inert(Why::Occlusion) },
     Field { id: "ctx-0015", reg: "DB_COUNT_CONTROL", name: "DISABLE_CONSERVATIVE_ZPASS_COUNTS", addr: 0x28004, count: 1, stride: 0x0, lo: 2, hi: 2, disp: Disp::Inert(Why::Occlusion) },
@@ -1594,7 +1595,7 @@ mod tests {
         let count = |pred: fn(&Disp) -> bool| FIELDS.iter().filter(|f| pred(&f.disp)).count();
         assert_eq!(
             (count(|d| matches!(d, Disp::Applied(_))), count(|d| matches!(d, Disp::Refused(_))), count(|d| matches!(d, Disp::Inert(_))), count(|d| matches!(d, Disp::Unsourced(_)))),
-            (6, 94, 189, 4)
+            (7, 93, 189, 4)
         );
         // Every row has a Mesa name and a stated reason; an inert group has a reason and a source, an owner question has its text.
         for f in FIELDS {

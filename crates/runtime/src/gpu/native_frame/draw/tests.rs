@@ -189,7 +189,7 @@ impl Stages for FakeStages {
     }
     fn prepare(&mut self, _regs: &Regs, _mem: &StageMem<'_>) -> Result<StagePair, &'static str> {
         match self.0.borrow().clone().expect("a stage script") {
-            Ok((vertex, pixel)) => Ok(StagePair { vertex, pixel, instance: self.1.get(), header: None, slot_check: None, key: None, key_indirect: None, key_rt: None, key_rt_indirect: None, deferred: None, presence: u32::MAX }),
+            Ok((vertex, pixel)) => Ok(StagePair { vertex, pixel, instance: self.1.get(), header: None, slot_check: None, key: None, key_indirect: None, key_rt: None, key_rt_indirect: None, deferred: None, presence: u32::MAX, pixel_off: None }),
             Err(e) => Err(e),
         }
     }
@@ -455,6 +455,8 @@ impl ComputeStore for Store {
 thread_local! {
     /// The start-instance slot of every key the test's store was asked for, in order.
     static ASKED_SLOTS: RefCell<Vec<Option<u8>>> = const { RefCell::new(Vec::new()) };
+    /// The pixel hash of every key the test's store was asked for, in order.
+    static ASKED_PIXELS: RefCell<Vec<Option<u64>>> = const { RefCell::new(Vec::new()) };
 }
 
 thread_local! {
@@ -470,6 +472,7 @@ impl ShaderStore for Store {
     }
     fn graphics(&self, key: &GraphicsKey) -> Result<Arc<GraphicsProgram>, &'static str> {
         ASKED_SLOTS.with(|a| a.borrow_mut().push(key.instance_slot));
+        ASKED_PIXELS.with(|a| a.borrow_mut().push(key.pixel));
         self.0.clone()
     }
 }
@@ -555,6 +558,8 @@ struct Rig {
     /// The command number of the next draw.
     seq: u64,
 }
+
+const PS_INVOKE_DISABLE: u32 = super::super::targetstate::PS_INVOKE_DISABLE;
 
 fn rig() -> Rig {
     let log: Log = Default::default();
@@ -2073,14 +2078,135 @@ fn ps_invoke_disable_with_no_plane_bound_is_a_rasterizer_discard_and_with_a_plan
     set(&mut regs, 0x28810, (1 << 19) | (1 << 22));
     set(&mut regs, 0x28000, 1 << 13);
     assert!(state(&regs, 1).unwrap().rasterizer_discard);
-    // A depth plane bound: PS_INVOKE_DISABLE and DEPTH_COPY keep their refusal.
+    // A depth plane bound: DEPTH_COPY keeps its refusal; PS_INVOKE_DISABLE is no discard (depth is still written) but a depth-only draw
+    // (`ps_invoke_disable_with_a_depth_plane_binds_no_fragment_shader_and_runs_depth_only`).
     let mut regs = regs_with(0x10d0980000);
     set(&mut regs, 0x28040, 1);
     set(&mut regs, 0x2801C, (2159 << 16) | 3839);
-    for bit in [1u32 << 13, 1 << 2] {
-        set(&mut regs, 0x28000, bit);
-        assert_eq!(state(&regs, 1).err(), Some(targets::refusal::DB_RENDER_CONTROL_UNSUPPORTED), "bit {bit:#x}");
+    set(&mut regs, 0x28000, 1 << 2);
+    assert_eq!(state(&regs, 1).err(), Some(targets::refusal::DB_RENDER_CONTROL_UNSUPPORTED));
+    set(&mut regs, 0x28000, PS_INVOKE_DISABLE);
+    assert!(!state(&regs, 1).unwrap().rasterizer_discard);
+}
+
+/// PS_INVOKE_DISABLE (DB_RENDER_CONTROL bit 13) with a depth or stencil plane bound: the draw runs depth and stencil only. The pixel stage
+/// is dropped from the pair, the store is asked for the program by the pixel hash the game made it with, no fragment shader object is bound,
+/// no colour attachment is begun, no pixel resource is bound, and the depth test and write are the registers'.
+#[test]
+fn ps_invoke_disable_with_a_depth_plane_binds_no_fragment_shader_and_runs_depth_only() {
+    // Depth test on (ZFUNC 3), depth write on, no stencil: DB_DEPTH_CONTROL bits 1 and 2.
+    let dctl = 2 | 4 | (3 << 4);
+    let run = |db: u32, stencil: bool, dctl: u32| {
+        let mut r = rig();
+        script_textured(&mut r, 0x1000, 0x10_0100);
+        ASKED_PIXELS.with(|a| a.borrow_mut().clear());
+        let mut regs = regs_with_depth(0x10d0980000, dctl, stencil);
+        set(&mut regs, 0x28000, db);
+        let verdict = r.auto(&regs);
+        r.close();
+        let asked = ASKED_PIXELS.with(|a| a.borrow().clone());
+        (verdict, r.take(), asked)
+    };
+    // Must change nothing: the same draw without the bit binds the fragment shader, begins its colour attachment, pushes the pixel texture.
+    let (verdict, log, asked) = run(0, false, dctl);
+    assert_eq!(verdict, Verdict::Done, "{log:#?}");
+    assert_eq!(asked, vec![Some(0xbb)]);
+    assert!(log.iter().any(|l| l == "shaders 11 Some(12)"), "{log:#?}");
+    assert!(log.iter().any(|l| l.starts_with("begin") && !l.contains("colors[]")), "{log:#?}");
+    assert_eq!(log.iter().filter(|l| l.starts_with("desc ")).map(|l| l.matches("Image {").count()).sum::<usize>(), 1, "{log:#?}");
+    // Every plane combination: depth only, depth and stencil, and the stencil plane alone (DB_Z_INFO invalid, DB_STENCIL_INFO bound).
+    for (stencil, z, dctl) in [(false, 3u32, dctl), (true, 3, dctl | 1), (true, 0, 1 | (3 << 8))] {
+        let mut r = rig();
+        script_textured(&mut r, 0x1000, 0x10_0100);
+        ASKED_PIXELS.with(|a| a.borrow_mut().clear());
+        let mut regs = regs_with_depth(0x10d0980000, dctl, stencil);
+        set(&mut regs, 0x28040, z);
+        set(&mut regs, 0x28000, PS_INVOKE_DISABLE);
+        assert_eq!(r.auto(&regs), Verdict::Done, "plane z {z} stencil {stencil}");
+        r.close();
+        let log = r.take();
+        assert_eq!(ASKED_PIXELS.with(|a| a.borrow().clone()), vec![Some(0xbb)], "the stored program is asked for as the game made it");
+        assert!(log.iter().any(|l| l == "shaders 11 None"), "{log:#?}");
+        assert!(!log.iter().any(|l| l.starts_with("shaders") && l.contains("Some")), "{log:#?}");
+        // No colour attachment of the pixel stage's slot: the instance has the depth plane only.
+        let begins: Vec<&String> = log.iter().filter(|l| l.starts_with("begin")).collect();
+        assert_eq!(begins.len(), 1, "{log:#?}");
+        assert!(begins[0].contains("colors[]") || !begins[0].contains("colors[1"), "{begins:?}");
+        // No pixel resource: the texture of the pixel stage is not bound.
+        assert_eq!(log.iter().filter(|l| l.starts_with("desc ")).map(|l| l.matches("Image {").count()).sum::<usize>(), 0, "{log:#?}");
+        assert_eq!(count(&log, "draw"), 1, "{log:#?}");
     }
+    // The depth test and write are the registers' (state_of): the pixel stage's absence does not touch them.
+    let mut regs = regs_with_depth(0x10d0980000, dctl, false);
+    set(&mut regs, 0x28000, PS_INVOKE_DISABLE);
+    let (t, f) = targets::decode(&regs, ColorSelect::of(&regs, 0)).expect("PS_INVOKE_DISABLE with a plane bound is no refusal");
+    let s = state_of(&regs, &t, &f, ColorSelect::of(&regs, 0), false).unwrap();
+    assert!(s.depth_test && s.depth_write && !s.rasterizer_discard, "the draw is not a discard: depth is written");
+    assert_eq!(s.color_count, 0);
+    // The DB copy bits and a depth clear beside it stay refused (never loosened), and a bit above 13 too.
+    for bit in [1u32 << 2, 1 << 3, 1 << 7, 1 << 8, 1 << 11, 1 << 14, 1 << 31] {
+        let (verdict, log, _) = run(PS_INVOKE_DISABLE | bit, false, dctl);
+        assert!(matches!(verdict, Verdict::Skip(_)), "bit {bit:#x} {log:#?}");
+        assert_eq!(count(&log, "draw"), 0);
+    }
+    let (verdict, ..) = run(PS_INVOKE_DISABLE | 1, false, dctl);
+    assert_eq!(verdict, Verdict::Skip(targets::refusal::DEPTH_CLEAR_UNSUPPORTED));
+    // The attachless discard of the piece before is unchanged: no plane bound, the pixel stage kept, the draw a rasterizer discard.
+    let mut r = rig();
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    ASKED_PIXELS.with(|a| a.borrow_mut().clear());
+    let mut regs = regs_with(0x10d0980000);
+    set(&mut regs, 0x28000, PS_INVOKE_DISABLE);
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    r.close();
+    let log = r.take();
+    assert!(log.iter().any(|l| l == "shaders 11 Some(12)"), "{log:#?}");
+    assert_eq!(ASKED_PIXELS.with(|a| a.borrow().clone()), vec![Some(0xbb)]);
+}
+
+#[test]
+fn a_draw_with_no_pixel_stage_and_the_bit_set_keeps_its_pair() {
+    // A game draw that binds no pixel program (`pixel` None) with the bit and a plane: nothing to drop, the store asked with no pixel hash.
+    let mut r = rig();
+    let (vs, _, _) = textured(0x1000, 0x10_0100);
+    *r.script.borrow_mut() = Some(Ok((vs, None)));
+    r.store = Store(Ok(program(vec![named(GfxStage::Vertex, 0, BindKind::Buffer)], false)));
+    ASKED_PIXELS.with(|a| a.borrow_mut().clear());
+    let mut regs = regs_with_depth(0x10d0980000, 2 | 4 | (3 << 4), false);
+    set(&mut regs, 0x28000, PS_INVOKE_DISABLE);
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    r.close();
+    assert!(r.take().iter().any(|l| l == "shaders 11 None"));
+    assert_eq!(ASKED_PIXELS.with(|a| a.borrow().clone()), vec![None]);
+}
+
+#[test]
+fn a_bypassed_slot_never_picks_the_dual_source_form_and_is_not_refused_for_its_equation() {
+    // CB_BLENDn_CONTROL: ENABLE, COLOR_SRCBLEND SRC1_COLOR (15), COLOR_DESTBLEND INV_SRC1_COLOR (16), ADD; alpha the same factors (ALPHA_* at 20:16, 28:24).
+    let src1 = (1u32 << 30) | (1 << 29) | 15 | (16 << 8) | (15 << 16) | (16 << 24);
+    let slot = |info: u32, control: u32| {
+        let mut regs = regs_with(0x10d0980000);
+        set(&mut regs, 0x28C70, info);
+        set(&mut regs, 0x28780, control);
+        state(&regs, 1)
+    };
+    // A float slot with the SRC1 equation blends: the factors are the state's and `form_need` reads the second source.
+    let s = slot((5 << 2) | (7 << 8), src1).unwrap();
+    assert!(s.colors[0].enable);
+    assert!([s.colors[0].color.0, s.colors[0].color.1].into_iter().any(ds::dual_source));
+    // The same equation on a bypass slot, an integer slot of either kind: blend off, the default factors, and no dual-source factor anywhere.
+    for info in [(5 << 2) | (7 << 8) | (1 << 16), (4 << 2) | (4 << 8), (4 << 2) | (5 << 8), (5 << 2) | (7 << 8) | (1 << 16) | (1 << 17)] {
+        let s = slot(info, src1).unwrap_or_else(|e| panic!("INFO {info:#x}: {e}"));
+        let c = s.colors[0];
+        assert!(!c.enable, "INFO {info:#x}");
+        assert!(![c.color.0, c.color.1, c.alpha.0, c.alpha.1].into_iter().any(ds::dual_source), "INFO {info:#x}");
+    }
+    // An equation the native table has no form for is no refusal on a slot that does not use it, and stays one on a slot that blends.
+    let unmapped = (1u32 << 30) | (31 << 0);
+    assert!(tables::blend_equation(unmapped).is_err(), "the made-up control must be one the table refuses");
+    assert_eq!(slot((5 << 2) | (7 << 8), unmapped).err(), Some(refusal::BLEND_UNSUPPORTED));
+    assert!(!slot((5 << 2) | (7 << 8) | (1 << 16), unmapped).unwrap().colors[0].enable);
+    assert!(!slot((4 << 2) | (4 << 8), unmapped).unwrap().colors[0].enable);
 }
 
 #[test]

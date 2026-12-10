@@ -98,6 +98,11 @@ impl ReplayHost {
         Ok(ReplayHost { inner, save, frame, facts, flips: AtomicU64::new(0), eops: AtomicU64::new(0) })
     }
 
+    /// How this frame's saved bytes are mapped (piece lrrmap, `maps::plan`): by the save's own table when it has one, else all writable.
+    pub fn map_plan(&self) -> Result<super::maps::FramePlan, String> {
+        super::maps::plan(&self.save, self.frame)
+    }
+
     /// Flips accepted so far.
     pub fn flips(&self) -> u64 {
         self.flips.load(Ordering::Relaxed)

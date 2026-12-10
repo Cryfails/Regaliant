@@ -16,7 +16,7 @@ mod dma_stream;
 mod dma_stream_tests;
 
 use super::reader::{Flow, Reader};
-use super::regs::{CTX_BASE, Regs};
+use super::regs::{CTX_BASE, Regs, SH_BASE, SH_DWORDS, UC_BASE, UC_DWORDS};
 use super::submit::{Effect, Stop, WaitEnd, WaitReq};
 use super::name;
 use super::savefmt::DataBase;
@@ -961,10 +961,10 @@ impl Reader {
     }
 
     fn write_data_register(&mut self, a: u64, count: u64, no_incr: bool, p: &dyn Fn(u64) -> u32) {
-        // PAL PM4_ME_WRITE_DATA and PM4_PFP_WRITE_DATA: ordinal3 holds the 18-bit
-        // dst_mmreg_addr. AMD gfx_v10_0_write_data_to_reg emits a DWORD index and a zero
-        // ordinal4. BuildWriteDataInternal encodes the start and ordinal2.addr_incr,
-        // but gives no stride for multiword MMIO writes with increment enabled.
+        // PAL PM4_ME_WRITE_DATA (gfx9_plus_merged_f32_me_pm4_packets.h) defines
+        // addr_incr 0 = increment address and 1 = hold. BuildWriteData supplies one
+        // payload DWORD per write. For dst_mmreg_addr, AMD's gfx_v10_0_write_data_to_reg
+        // emits a DWORD register index, so an increment advances one register.
         if a > u64::from(REG_FIELD_MASK) {
             self.skips.note_detail(name::REG_BEYOND_FILE, 2);
             return;
@@ -981,12 +981,22 @@ impl Reader {
             self.skips.note_detail(name::REG_BEYOND_FILE, 2);
             return;
         }
+        let step = if no_incr { 0 } else { 4 };
         if !no_incr && count > 1 {
-            self.skips.note(name::WRITE_DATA_REGISTER_INCREMENT_STRIDE_UNPROVEN);
-            return;
+            // Context and UCONFIG are adjacent. SH ends before the next window.
+            // A contiguous span must fit before the first unsupported word.
+            let end = if address < CTX_BASE {
+                SH_BASE + 4 * SH_DWORDS as u32
+            } else {
+                UC_BASE + 4 * UC_DWORDS as u32
+            };
+            if count > u64::from((end - address) / 4) {
+                self.skips.note_detail(name::REG_BEYOND_FILE, 2);
+                return;
+            }
         }
         for i in 0..count {
-            self.regs.write_by_addr(address, p(3 + i));
+            self.regs.write_by_addr(address + step * i as u32, p(3 + i));
         }
     }
 

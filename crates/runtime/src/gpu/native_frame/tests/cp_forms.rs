@@ -1,6 +1,6 @@
 //! Rule tests of the command processor's packet forms (parts cp1 and cp3 of the owner's lists): the register packets of one dword, INDEX_BASE,
 //! INDEX_BUFFER_SIZE and NUM_INSTANCES read back, every WRITE_DATA form (memory with one, two and more values, with and without address
-//! increment; a register with one value, a fixed address, or an unproven stride) and the packet fetch of a buffer read as it executes.
+//! increment; a register with one value, a fixed address, or an incrementing address) and the packet fetch of a buffer read as it executes.
 //!
 //! These fixtures pin packet behavior against the primary sources, including refused forms and unchanged memory writes.
 //!
@@ -157,8 +157,8 @@ fn cp_forms_write_data_to_memory_forms_and_which_of_them_are_labels() {
     assert_eq!((fixed.counts().labels, fixed.reader.skips.is_empty()), (0, true));
 }
 
-/// A single value works with either selector. Several values either hold the one
-/// MMIO destination or refuse before any write, since the increment stride is unproven.
+/// Both selectors work for a single value. Several values either hold the one
+/// MMIO destination or advance to consecutive DWORD registers.
 #[test]
 fn cp_forms_write_data_to_a_register_one_value_several_and_no_increment() {
     let windows = [(CTX_BASE, Space::Ctx), (SH_BASE, Space::Sh), (UC_BASE, Space::Uc)];
@@ -169,34 +169,38 @@ fn cp_forms_write_data_to_a_register_one_value_several_and_no_increment() {
             for values in cases {
                 let addr = u64::from(base / 4 + r);
                 let mut rig = Rig::new();
-                let before = [0x11, 0x22, 0x33];
-                for (i, value) in (r - 1..=r + 1).zip(before) {
+                let before = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66];
+                let window = r - 1..=r + 4;
+                for (i, value) in window.clone().zip(before) {
                     rig.reader.regs.set(space, i, value);
+                    if i % 2 != 0 {
+                        rig.reader.regs.unprove_addr(base + 4 * i);
+                    }
                 }
-                rig.reader.regs.unprove_addr(base + 4 * r);
                 let proof = rig.reader.regs.proof.clone();
                 // The following register packet must still run after any refusal.
                 let next = write_data(0, false, addr + 8, &[0x44]);
                 rig.run(&cat(&[write_data(0, fixed, addr, values), next]));
-                let denied = if values.is_empty() {
-                    Some(name::WRITE_DATA_ZERO_TRANSFER_UNPROVEN)
-                } else if !fixed && values.len() > 1 {
-                    Some(name::WRITE_DATA_REGISTER_INCREMENT_STRIDE_UNPROVEN)
+                let mut expected = before;
+                let written = if let Some(&last) = values.last() {
+                    if fixed {
+                        expected[1] = last;
+                        1
+                    } else {
+                        expected[1..1 + values.len()].copy_from_slice(values);
+                        values.len() as u32
+                    }
                 } else {
-                    None
+                    0
                 };
-                let after = [rig.reader.reg(space, r - 1), rig.reader.reg(space, r), rig.reader.reg(space, r + 1)];
-                if let Some(reason) = denied {
-                    assert_eq!(after, before);
-                    assert!(!rig.reader.regs.proven_addr(base + 4 * r));
-                    assert_eq!(named_skips(&rig), vec![(reason.to_owned(), 1)]);
+                if values.is_empty() {
+                    assert_eq!(named_skips(&rig), vec![(name::WRITE_DATA_ZERO_TRANSFER_UNPROVEN.to_owned(), 1)]);
                 } else {
-                    assert_eq!(after, [before[0], *values.last().unwrap(), before[2]]);
-                    assert!(rig.reader.regs.proven_addr(base + 4 * r));
                     assert!(rig.reader.skips.is_empty());
                 }
-                for neighbor in [r - 1, r + 1] {
-                    assert_eq!(rig.reader.regs.proven(space, neighbor), proof.test(space, neighbor));
+                for (i, value) in window.zip(expected) {
+                    assert_eq!(rig.reader.reg(space, i), value);
+                    assert_eq!(rig.reader.regs.proven(space, i), (r..r + written).contains(&i) || proof.test(space, i));
                 }
                 assert_eq!(rig.reader.reg(space, r + 8), 0x44);
                 assert_eq!((rig.counts().write_data, rig.counts().labels), (1 + u64::from(!values.is_empty()), 0));

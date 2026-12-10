@@ -2,15 +2,19 @@
 //!
 //! Queue creation retains the console defaults, then the GFX10.3 clear image and then
 //! AMD's power-on defaults for context words. Those are queue-start assumptions (G391).
-//! CLEAR_STATE and the private AGC context op apply the configured AGC v13 values for
-//! the disputed words (regvalid_tables.rs). AGC clear and push-clear (libSceAgc.sprx
-//! file 0x4830..0x4b2f) load the prepared context; ResetQueue does so for operation bit
+//! CLEAR_STATE and the private AGC context op apply the game's configured AGC v13
+//! context (regvalid_clear_values.rs). AGC clear and push-clear (libSceAgc.sprx
+//! file 0x4830..0x4b2f) load the prepared context. ResetQueue does so for operation bit
 //! 0 (0x6cfc..0x6e58). The HLE emits both forms in hle/libs/agc_cmd.rs.
-//! The other words retain Mesa's gfx103_emulate_clear_state image. Tile steering
-//! requires the guest's value (Mesa ac_shadowed_regs.c:2864..2869).
+//! Mesa's gfx103_emulate_clear_state supplies a value only where the game has none.
+//! Tile steering requires the guest's value (Mesa ac_shadowed_regs.c:2864..2869).
 //! ACB_RESET, SH and UCONFIG queue initialization retain their existing console rules.
 
-use super::{CLEAR_103, CLEAR_AGC_V13, CLEAR_CONFLICT_WORDS, CLEAR_CONFLICTS, CLEAR_UNPROVEN, CTX_BASE, CTX_DWORDS, CTX_WORDS, Proof, RESET_CTX, SH_DWORDS, SH_WORDS, UC_DWORDS};
+use super::super::{Space, regdisp};
+use super::{
+    CLEAR_103, CLEAR_AGC_V13, CLEAR_CONFLICT_WORDS, CLEAR_CONFLICTS, CLEAR_UNPROVEN, CTX_BASE,
+    CTX_DWORDS, CTX_WORDS, ClearSource, Proof, RESET_CTX, SH_DWORDS, SH_WORDS, UC_DWORDS,
+};
 use crate::hle::libs::agc_defaults::{INTERNAL, PUBLIC};
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
@@ -61,50 +65,78 @@ fn has_bit(words: &[u64], i: u16) -> bool {
     words.get(usize::from(i >> 6)).is_some_and(|word| word >> (i & 63) & 1 != 0)
 }
 
-/// The accepted values, proof and nonzero writes of the configured context clear.
+struct ClearRun {
+    first: usize,
+    values: Vec<u32>,
+}
+
+/// The configured clear image, its proof, and the writes counted by the disposition table.
 pub struct ClearState {
-    image: Vec<(u16, u32)>,
+    image: Vec<ClearRun>,
+    #[cfg(test)]
     pub words: Vec<(u16, u32)>,
+    pub dispositions: Vec<u16>,
     pub proof: [u64; CTX_WORDS],
     conflicts: [u64; CLEAR_CONFLICT_WORDS],
 }
 
 pub fn clear_state() -> &'static ClearState {
     static S: OnceLock<ClearState> = OnceLock::new();
-    S.get_or_init(|| {
-        let mut proof = [0; CTX_WORDS];
-        let mut conflicts = [0; CLEAR_CONFLICT_WORDS];
-        for &(i, _) in CLEAR_CONFLICTS {
-            bit(&mut conflicts, i);
+    S.get_or_init(|| build_clear_state(CLEAR_AGC_V13))
+}
+
+fn build_clear_state(game: &[(u16, u32, ClearSource)]) -> ClearState {
+    let mut values = BTreeMap::from(CLEAR_103);
+    values.extend(game.iter().map(|&(index, value, _)| (index, value)));
+    let mut proof = [0; CTX_WORDS];
+    let mut conflicts = [0; CLEAR_CONFLICT_WORDS];
+    for &(i, _) in CLEAR_CONFLICTS {
+        bit(&mut conflicts, i);
+    }
+    let mut image: Vec<ClearRun> = Vec::new();
+    let mut dispositions = Vec::new();
+    #[cfg(test)]
+    let mut words = Vec::new();
+    for (i, value) in values {
+        if !clear_value_is_device_independent(i) || has_bit(&conflicts, i) {
+            continue;
         }
-        let mut image = Vec::new();
-        let mut words = Vec::new();
-        for &(i, mesa) in &CLEAR_103 {
-            if clear_value_is_device_independent(i) && !has_bit(&conflicts, i) {
-                let v = CLEAR_AGC_V13.binary_search_by_key(&i, |&(index, _)| index)
-                    .map_or(mesa, |entry| CLEAR_AGC_V13[entry].1);
-                bit(&mut proof, i);
-                image.push((i, v));
-                if v != 0 {
-                    words.push((i, v));
-                }
+        bit(&mut proof, i);
+        let index = usize::from(i);
+        match image.last_mut() {
+            Some(run) if run.first + run.values.len() == index => run.values.push(value),
+            _ => image.push(ClearRun { first: index, values: vec![value] }),
+        }
+        if value != 0 {
+            #[cfg(test)]
+            words.push((i, value));
+            if regdisp::attn(Space::Ctx, u32::from(i)) {
+                dispositions.push(i);
             }
         }
-        ClearState { image, words, proof, conflicts }
-    })
+    }
+    ClearState {
+        image,
+        #[cfg(test)]
+        words,
+        dispositions,
+        proof,
+        conflicts,
+    }
 }
 
 /// Reapply the resolved image to the context file. Any other context word loses its
 /// proof even if it was known before the packet. Its stored bits are no longer a value.
-pub fn clear_context(ctx: &mut [u32], proof: &mut Proof) {
+pub fn clear_context(ctx: &mut [u32], proof: &mut Proof) -> &'static ClearState {
     let s = clear_state();
-    for &(i, v) in &s.image {
-        ctx[usize::from(i)] = v;
+    for run in &s.image {
+        ctx[run.first..run.first + run.values.len()].copy_from_slice(&run.values);
     }
     proof.ctx = s.proof;
     proof.ctx_clear_conflicts = s.conflicts;
     proof.ctx_start = [0; CTX_WORDS];
     proof.start_live = false;
+    s
 }
 
 /// A new queue's registers: the non-zero values of each file and the proof of the console's.
@@ -161,4 +193,27 @@ pub fn fresh() -> &'static Fresh {
 pub fn counts() -> [usize; 3] {
     let c = console();
     [c.ctx.len(), c.sh.len(), c.uc.len()]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cp3resid5_mesa_fills_only_a_word_absent_from_the_game_source() {
+        // The real game image covers both words. Omit CB_SHADER_MASK from this
+        // fixture to exercise the fallback with Mesa's actual value for it.
+        let state = build_clear_state(&[(0x08e, 0, ClearSource::AgcPublic)]);
+        let value = |index: usize| {
+            state.image.iter().find_map(|run| {
+                index.checked_sub(run.first).and_then(|offset| run.values.get(offset)).copied()
+            })
+        };
+        assert_eq!(value(0x08e), Some(0));
+        assert_eq!(value(0x08f), Some(u32::MAX));
+        assert!(has_bit(&state.proof, 0x08e));
+        assert!(has_bit(&state.proof, 0x08f));
+        assert_eq!(value(0x0d7), None);
+        assert!(!has_bit(&state.proof, 0x0d7));
+    }
 }

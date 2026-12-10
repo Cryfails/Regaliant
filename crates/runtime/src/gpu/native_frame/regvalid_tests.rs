@@ -453,11 +453,8 @@ fn the_tables_hold_the_sources_counts_and_are_consistent() {
     assert!(CLEAR_103.iter().any(|e| e.0 as u32 == ctx_index(0x2835C)));
     let mut r = Regs::unwritten();
     r.clear_context();
-    assert_eq!(CLEAR_AGC_V13.len(), 91);
-    assert!(CLEAR_AGC_V13.windows(2).all(|w| w[0].0 < w[1].0));
-    assert!(CLEAR_AGC_V13.iter().all(|&(i, _)| in_shadow(CTX_BASE + 4 * u32::from(i))));
     assert_eq!(CLEAR_CONFLICT_WORDS, 0);
-    let want: Vec<_> = shadow.into_iter().filter(|&i| i != ctx_index(0x2835C)).collect();
+    let want: Vec<_> = CLEAR_AGC_V13.iter().map(|&(i, _, _)| u32::from(i)).collect();
     assert_eq!(bits(&r, Space::Ctx), want);
     // Applied tables stay sorted. Every applied word missing from the image stays unproven.
     for (list, space) in [(DRAW_CTX, Space::Ctx), (DRAW_SH, Space::Sh), (DRAW_UC, Space::Uc), (CS_SH, Space::Sh)] {
@@ -465,13 +462,7 @@ fn the_tables_hold_the_sources_counts_and_are_consistent() {
         assert!(list.iter().all(|e| e.name.starts_with("register_unwritten:") && e.name.len() > 19));
         assert!(list.iter().all(|e| index_of(space, e.addr) < file_len(space) && e.addr % 4 == 0));
         if space == Space::Ctx {
-            let mut missing = Vec::new();
-            for e in list.iter().filter(|e| !in_shadow(e.addr)) {
-                let i = ctx_index(e.addr);
-                assert!(!r.proven(space, i), "{:#x} {}", e.addr, e.name);
-                missing.push(e.addr);
-            }
-            assert_eq!(missing, [0x28400, 0x28404, 0x28408, 0x28a14, 0x28a94]);
+            assert!(list.iter().all(|e| r.proven_addr(e.addr)));
         }
     }
     let mut names: Vec<&str> = DRAW_CTX.iter().chain(DRAW_SH).chain(DRAW_UC).map(|e| e.name).collect();
@@ -646,8 +637,7 @@ fn cp3resid2_load_pair_tables_commit_only_if_every_destination_fits() {
 }
 
 #[test]
-fn cp3resid4_register_write_data_rejects_invalid_starts_and_unproven_stride_without_effects() {
-    const STRIDE: &str = name::WRITE_DATA_REGISTER_INCREMENT_STRIDE_UNPROVEN;
+fn cp3resid5_register_write_data_validates_the_entire_span_before_effects() {
     let mut rig = Rig::new();
     // Mixed proof and stale bits on both sides of the SH gap and the context/UCONFIG boundary.
     for (space, index) in [(Space::Sh, 0), (Space::Sh, 0x3ff), (Space::Ctx, 1),
@@ -681,11 +671,13 @@ fn cp3resid4_register_write_data_rejects_invalid_starts_and_unproven_stride_with
             }
         }
     }
-    for address in [0x2c00, 0x2fff, 0xa001, 0xb000, 0xbfff, 0xc000, 0xfffe, 0xffff] {
-        let prior = rig.reader.skips.count(STRIDE);
-        let args = [0, address, 0];
-        rig.reader.write_data(5, &|i| args[i as usize]); // No value may be requested.
-        assert_eq!(rig.reader.skips.count(STRIDE), prior + 1, "{address:#x}");
+    for engine in 0..2 {
+        for address in [0x2ffe, 0xfffe] {
+            let prior = rig.reader.skips.count(name::REG_BEYOND_FILE);
+            let args = [engine << 30, address, 0];
+            rig.reader.write_data(6, &|i| args[i as usize]); // Two valid words, then a bad word. No payload read.
+            assert_eq!(rig.reader.skips.count(name::REG_BEYOND_FILE), prior + 1, "{address:#x}/{engine}");
+        }
     }
     let regs = &mut rig.reader.regs;
     assert_eq!((&regs.ctx, &regs.sh, &regs.uc), (&before.ctx, &before.sh, &before.uc));
@@ -693,6 +685,20 @@ fn cp3resid4_register_write_data_rejects_invalid_starts_and_unproven_stride_with
     let mut actual_census = crate::gpu::native_frame::Skips::default();
     super::super::regdisp::fold(&mut regs.pending, &mut actual_census);
     assert_eq!(actual_census.map, expected_census.map);
+
+    // Incrementing uses DWORD indices. Contiguous context and UCONFIG may share
+    // a packet, while the last two valid words of SH or UCONFIG fit exactly.
+    for (engine, index, first, second) in [
+        (0, 0x2ffe, 0xbff8, 0xbffc),
+        (1, 0xbfff, 0x2fffc, 0x30000),
+        (0, 0xfffe, 0x3fff8, 0x3fffc),
+    ] {
+        let skips = rig.reader.skips.count(name::REG_BEYOND_FILE);
+        rig.run(&pkt(op::WRITE_DATA, &[engine << 30, index, 0, 0x61, 0x72]));
+        assert_eq!((rig.reader.regs.by_addr(first), rig.reader.regs.by_addr(second)), (0x61, 0x72));
+        assert!(rig.reader.regs.proven_addr(first) && rig.reader.regs.proven_addr(second));
+        assert_eq!(rig.reader.skips.count(name::REG_BEYOND_FILE), skips);
+    }
 
     // A fixed address at the end of each file is valid for one or several values.
     for (address, byte) in [(0x2fff, 0xbffc), (0xbfff, 0x2fffc), (0xffff, 0x3fffc)] {
@@ -762,10 +768,15 @@ fn console_values(space: Space, index: u32) -> Vec<u32> {
     out
 }
 
-/// A context register no source names (the console, Mesa's clear state and AMD's reset table all lack it): a clear leaves it 0 and unproven.
+/// A context register absent from both the configured clear and the queue-start sources.
 fn no_source_register() -> u32 {
     (0..CTX_DWORDS as u32)
-        .find(|&i| console_values(Space::Ctx, i).is_empty() && !CLEAR_103.iter().any(|e| e.0 as u32 == i) && !RESET_CTX.iter().any(|e| e.0 as u32 == i))
+        .find(|&i| {
+            console_values(Space::Ctx, i).is_empty()
+                && CLEAR_AGC_V13.binary_search_by_key(&(i as u16), |word| word.0).is_err()
+                && !CLEAR_103.iter().any(|e| u32::from(e.0) == i)
+                && !RESET_CTX.iter().any(|e| e.0 as u32 == i)
+        })
         .unwrap()
 }
 
@@ -787,43 +798,25 @@ fn expected_queue_start(i: u32) -> (u32, bool) {
     }
 }
 
-/// Expected values transcribed from the v13 AGC and driver evidence, independent of CLEAR_AGC_V13.
-fn expected_configured_clear() -> std::collections::BTreeMap<u16, u32> {
-    let mut words = std::collections::BTreeMap::from([
-        // AGC public/internal context pairs outside the viewport runs.
-        (0x001, 0x11000100), (0x00e, 2), (0x103, 0xffffffff), (0x109, 0x10),
-        (0x1b5, 1), (0x202, 0x00cc0010), (0x20c, 0x21), (0x210, 0x04000000),
-        (0x280, 0x00080008), (0x281, 0xffff0000), (0x282, 8),
-        (0x292, 2), (0x293, 0x06020000), (0x2d4, 0x88101000), (0x2dc, 0xaa00),
-        (0x2f9, 0x2d), (0x311, 0x01fd2002), (0x312, 0x03ff0080), (0x313, 0x6000), (0x314, 0x202),
-        // Driver values with no v13 overlay (R557's saved zero fill).
-        (0x08c, 0xaa99aaaa), (0x295, 0x100), (0x296, 0x80), (0x297, 2),
-        (0x2f7, 0x1000), (0x316, 0x1e), (0x317, 0x20),
-    ]);
-    for i in 0..4 {
-        words.insert(0x085 + 2 * i, 0x20002000); // PA_SC_CLIPRECT_0_BR through PA_SC_CLIPRECT_3_BR
-    }
-    for i in 0..15 {
-        words.insert(0x0b7 + 2 * i, 0); // PA_SC_VPORT_ZMAX_1 through PA_SC_VPORT_ZMAX_15
-        for axis in 0..3 {
-            words.insert(0x115 + 6 * i + 2 * axis, 1.0f32.to_bits()); // PA_CL_VPORT_{X,Y,Z}SCALE_1 through 15
-        }
-    }
-    assert_eq!(words.len(), 91);
-    words
-}
-
-/// Both clear encodings, with and without push, apply the same resolved context.
+/// Both clear encodings, with and without push, apply all the game's words.
 #[test]
-fn cp3resid4_clear_state_applies_all_91_decisions_and_the_mesa_remainder() {
+fn cp3resid5_both_clear_forms_apply_all_the_games_sourced_words() {
     let stale = 0xdead_beef;
-    let decisions = expected_configured_clear();
-    assert_eq!(&CLEAR_AGC_V13[..], decisions.iter().map(|(&i, &v)| (i, v)).collect::<Vec<_>>().as_slice());
-    let expected = CLEAR_103.into_iter()
-        .filter(|&(i, _)| u32::from(i) != ctx_index(0x2835C))
-        .map(|(i, mesa)| (i, decisions.get(&i).copied().unwrap_or(mesa)))
+    assert_eq!(CLEAR_AGC_V13.len(), 921);
+    assert!(CLEAR_AGC_V13.windows(2).all(|w| w[0].0 < w[1].0));
+
+    // FNV-1a over the extracted source records in index order: u16 index LE,
+    // u32 effective value LE, then the ASCII source tag D/P/I/A.
+    let digest = CLEAR_AGC_V13.iter().flat_map(|&(i, value, source)| {
+        i.to_le_bytes().into_iter().chain(value.to_le_bytes()).chain([source as u8])
+    }).fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
+    });
+    assert_eq!(digest, 0x55db_946d_6f65_a7c7);
+    assert!(CLEAR_AGC_V13.contains(&(0x08e, 0, ClearSource::AgcPublic))); // CB_TARGET_MASK
+    assert!(CLEAR_AGC_V13.contains(&(0x201, 0x10000, ClearSource::PatchedAgcPublic))); // DB_EQAA
+    let expected = CLEAR_AGC_V13.iter().map(|&(i, value, _)| (i, value))
         .collect::<std::collections::BTreeMap<_, _>>();
-    assert_eq!(expected.len(), 644);
     for (raw, packet) in [(true, op::CLEAR_STATE), (false, pop::CONTEXT_STATE)] {
         let command = |cmd| if raw { pkt(packet, &[cmd]) } else { private(packet, &[cmd]) };
         for cmd in [0, 3] {
@@ -844,10 +837,9 @@ fn cp3resid4_clear_state_applies_all_91_decisions_and_the_mesa_remainder() {
             assert_eq!((regs.proof.sh, regs.proof.uc), (before.sh, before.uc));
             assert_eq!((regs.get(Space::Sh, 0x20c), regs.get(Space::Uc, 0x242)), (7, 4));
             assert!(!regs.proof.start_live);
-            // These words retain the Mesa image: PA_SC_SCREEN_SCISSOR_BR and CB_TARGET_MASK.
-            assert_eq!(regs.by_addr(0x28034), 0x40004000);
-            assert_eq!(regs.by_addr(0x28238), u32::MAX);
-            assert_eq!(draw(regs, AUTO), Err("register_unwritten:VGT_MAX_VTX_INDX"));
+            assert_eq!(regs.by_addr(0x28034), 0x40004000); // PA_SC_SCREEN_SCISSOR_BR
+            assert_eq!(regs.by_addr(0x28238), 0); // CB_TARGET_MASK overwrites the stale word.
+            assert_eq!(draw(regs, AUTO), Ok(()));
 
             rig.run(&command(2));
             let regs = &rig.reader.regs;
@@ -1411,8 +1403,14 @@ fn cp3resid_vgt_proof_follows_clear_set_predication_and_context_restore() {
     assert!(notes.contains(&"register_queue_start_default:VGT_INDX_OFFSET"));
     assert!(notes.contains(&"register_queue_start_default:VGT_MULTI_PRIM_IB_RESET_EN"));
     rig.run(&pkt(op::CLEAR_STATE, &[0]));
+    for (addr, value) in added.into_iter().zip([u32::MAX, 0, 0, 0, 0]) {
+        assert_eq!(rig.reader.regs.by_addr(addr), value);
+        assert!(rig.reader.regs.proven_addr(addr));
+        assert!(!rig.reader.regs.proof.start_test(ctx_index(addr)));
+    }
+    assert_eq!(draw(&rig.reader.regs, INDEXED), Ok(()));
     for addr in added {
-        assert!(!rig.reader.regs.proven_addr(addr));
+        unprove(&mut rig.reader.regs, addr);
     }
     for (address, reason) in [
         (0x28400, "register_unwritten:VGT_MAX_VTX_INDX"),
@@ -1609,7 +1607,7 @@ fn a_new_queue_and_clear_state_are_unchanged_and_never_take_the_reset_name() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// AMD's reset value: the third source of what a CLEAR_STATE leaves (`regvalid_console.rs`)
+// AMD's reset value: the third source at queue start (`regvalid_console.rs`)
 // ---------------------------------------------------------------------------------------------
 
 /// The table is Linux `gc_10_3_0_default.h`'s `gc_gfxdec0` block: 641 registers on 640 indices (CP_PIPEID and CP_RINGID share one), sorted, every
@@ -1736,10 +1734,10 @@ fn a_draw_on_a_new_queue_runs_on_the_queue_start_default_and_counts_one_label_fo
     let all = expected_start_labels(&o, INDEXED, &written);
     assert!(all.iter().any(|l| !want.contains(l)), "the opened gates apply registers the closed ones do not");
     assert_eq!(queue_start_reliance(&o, INDEXED), all.iter().map(String::as_str).collect::<Vec<_>>());
-    // A clear removes the queue-start proof, so an omitted input must be written by the game.
+    // A clear replaces queue-start proof with proof of the game's configured values.
     let mut c = fresh_with_sh_and_uc_written();
     c.clear_context();
-    assert_eq!(draw(&c, AUTO), Err("register_unwritten:VGT_MAX_VTX_INDX"));
+    assert_eq!(draw(&c, AUTO), Ok(()));
     assert!(!c.proof.start_live);
     // A register that nothing proves still refuses by its own name on a new queue (an applied one made unproven).
     let mut u = fresh_with_sh_and_uc_written();

@@ -391,12 +391,9 @@ impl Regs {
     /// CLEAR_STATE proves the resolved, device-independent context words. It replaces
     /// context proof and leaves SH and UCONFIG alone.
     pub fn clear_context(&mut self) {
-        regvalid::console::clear_context(&mut self.ctx, &mut self.proof);
-        // Each non-zero value the clear stores is a write like any other: one the disposition table names is counted (`regdisp::fold`).
-        for &(i, _) in &regvalid::console::clear_state().words {
-            if regdisp::attn(Space::Ctx, u32::from(i)) {
-                self.pending.note(Space::Ctx, u32::from(i));
-            }
+        let state = regvalid::console::clear_context(&mut self.ctx, &mut self.proof);
+        for &i in &state.dispositions {
+            self.pending.note(Space::Ctx, u32::from(i));
         }
         #[cfg(test)]
         self.wstat.fill(0);
@@ -453,7 +450,7 @@ mod tests {
         assert_eq!(r.get(Space::Ctx, 3), 0);
         r.restore_context(saved);
         assert_eq!(r.get(Space::Ctx, 3), 5);
-        // Clear state takes the command processor's values (Mesa `gfx103_emulate_clear_state`): PA_SC_SCREEN_SCISSOR_BR 0x40004000.
+        // The game's AGC clear value for PA_SC_SCREEN_SCISSOR_BR is 0x40004000.
         r.clear_context();
         assert_eq!(r.get(Space::Ctx, 0xD), 0x4000_4000);
     }

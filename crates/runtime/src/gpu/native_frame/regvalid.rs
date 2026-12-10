@@ -13,8 +13,8 @@
 //!    queue-start assumptions (console defaults, then AMD's GFX10.3 clear image, then power-on
 //!    defaults). Replay names use of the latter two via DrawProof::note_defaults.
 //!  - CLEAR_STATE (PAL PFP_CLEAR_STATE_cmd_enum operations 0 and 3, or private CONTEXT_STATE
-//!    operations 0 and 3): use Mesa's GFX10.3 image for context words with no conflicting
-//!    saved evidence. Conflicting words refuse by name until proven by a write.
+//!    operations 0 and 3): apply the game's configured AGC v13 context. Use Mesa's
+//!    GFX10.3 clear values for words that neither the game library nor its driver defines.
 //!    PA_SC_TILE_STEERING_OVERRIDE depends on the guest device. SH and UCONFIG are untouched.
 //!  - ACB_RESET (the private packet `pop::ACB_RESET`, what `sceAgcAcbResetQueue` emits): no primary source says what it does to the SH registers
 //!    (AMD's public register headers and PAL/Mesa have no such packet; the old core's fill with 0 cites nothing). The owner's decision (12-09, "take the

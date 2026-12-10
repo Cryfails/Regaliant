@@ -921,12 +921,12 @@ pub struct Spec {
     /// and the OMOD, CLAMP and MODE rules follow it. None: no mode (the old core's translations, tests): the module declares none. Part of
     /// the spec's words and hash only when set.
     pub float_mode: Option<floatmode::FloatMode>,
-    /// The program's own VGPR allocation under each granule reading (`vgprs::Allocation::of_field` of the VGPRS field [5:0] of its stage's
-    /// RSRC1 and `wave64`). Only the M0-relative VGPR accesses (`v_movrels_b32` and the other relative forms) read it: the index is range
-    /// checked against the allocation (`Allocation::exact`), an index at or past it reads VGPR0 or drops the write (RDNA2 ISA 3.6.1), and
-    /// a program whose allocation the two readings tell apart is refused `vgprs::READING_UNPROVEN`. Any other program translates to
-    /// the same module whatever it holds. None: no allocation (the old core's translations, tests): the relative index wraps at 256 as
-    /// it always did. Part of the spec's words and hash only when set.
+    /// The program's own VGPR allocation (`vgprs::Allocation::of_field` of the VGPRS field [5:0] of its stage's RSRC1 and `wave64`: the
+    /// encoded count rounded up to the gfx10.3 allocation granule). Only the M0-relative VGPR accesses (`v_movrels_b32` and the other
+    /// relative forms) read it: the index is range checked against the allocation (`Allocation::range`), an index at or past it reads
+    /// VGPR0 or drops the write (RDNA2 ISA 3.6.1). Any other program translates to the same module whatever it holds. None: no allocation
+    /// (the old core's translations, tests): the relative index wraps at 256 as it always did. Part of the spec's words and hash only
+    /// when set.
     pub vgprs: Option<crate::vgprs::Allocation>,
     /// The pixel stage's input words (`PsWords`): the position corner and the wrapped interpolant channels. Part of the spec's words and
     /// hash only when not the default.
@@ -6292,7 +6292,7 @@ impl Spec {
             w.push(format!("m{:x}", fm.word()));
         }
         if let Some(a) = vgprs {
-            w.push(format!("g{}.{}", a.small, a.large));
+            w.push(format!("g{}.{}", a.encoded, a.allocated));
         }
         if !ps_words.is_default() {
             let cyl = if ps_words.cyl_wrap.iter().all(|&m| m == 0) { "-".to_string() } else { ps_words.cyl_wrap.iter().map(|m| format!("{m:x}")).collect() };
@@ -6463,8 +6463,13 @@ impl Spec {
         }
         let mut vgprs = None;
         if let Some(w) = rest.and_then(|w| w.strip_prefix('g')) {
-            let (small, large) = w.split_once('.')?;
-            vgprs = Some(crate::vgprs::Allocation { small: small.parse().ok()?, large: large.parse().ok()? });
+            let (encoded, allocated) = w.split_once('.')?;
+            let a = crate::vgprs::Allocation { encoded: encoded.parse().ok()?, allocated: allocated.parse().ok()? };
+            // The allocation holds at least the encoded count (`Allocation::of_field` rounds up).
+            if a.allocated < a.encoded {
+                return None;
+            }
+            vgprs = Some(a);
             rest = t.next();
         }
         let mut ps_words = PsWords::default();

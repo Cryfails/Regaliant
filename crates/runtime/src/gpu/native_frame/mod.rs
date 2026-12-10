@@ -849,3 +849,5 @@ mod source_wall;
 mod fmtbuf_device_tests;
 #[cfg(test)]
 mod live_window_tests;
+#[cfg(test)]
+mod fixedbuf_tests;

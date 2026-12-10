@@ -130,7 +130,15 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
                         }
                         8..=10 => {
                             let c = e(tr.b.composite_extract(tr.t.f32, None, fcv, [(bit - 8) as u32]))?;
-                            tr.to_u(c)?
+                            // SPI_BARYC_CNTL.POS_FLOAT_ULC 1 (`Spec::ps_words`): the upper-left corner of the pixel, a half pixel
+                            // before Vulkan's FragCoord, which is the pixel's center (x and y; z is the depth either way).
+                            if tr.spec.ps_words.pos_ulc && bit < 10 {
+                                let half = tr.f(0.5);
+                                let c = e(tr.b.f_sub(tr.t.f32, None, c, half))?;
+                                tr.to_u(c)?
+                            } else {
+                                tr.to_u(c)?
+                            }
                         }
                         // POS_W_FLOAT holds the clip-space W (the view depth
                         // the title's soft particles and fog lookups read; AMD's
@@ -145,10 +153,18 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
                         }
                         12 => {
                             let f = e(tr.b.load(tr.t.bool_, None, ff, None, []))?;
-                            let one = tr.f(1.0);
-                            let m1 = tr.f(-1.0);
-                            let s = e(tr.b.select(tr.t.f32, None, f, one, m1))?;
-                            tr.to_u(s)?
+                            if tr.spec.ps_words.front_all_bits {
+                                // SPI_BARYC_CNTL.FRONT_FACE_ALL_BITS 1 (`PsWords::front_all_bits`): every bit of the VGPR is the facing,
+                                // read by the game's programs as an integer nonzero test. One select, as the float form.
+                                let all = tr.u(u32::MAX);
+                                let none = tr.u(0);
+                                e(tr.b.select(tr.t.u32, None, f, all, none))?
+                            } else {
+                                let one = tr.f(1.0);
+                                let m1 = tr.f(-1.0);
+                                let s = e(tr.b.select(tr.t.f32, None, f, one, m1))?;
+                                tr.to_u(s)?
+                            }
                         }
                         14 => tr.u(1),
                         _ => tr.u(0),
@@ -1163,6 +1179,22 @@ fn by_presence(tr: &mut T, attr: u32, chan: u32, val: Word) -> R<Word> {
     e(tr.b.select(f, None, present, val, c))
 }
 
+/// One vertex's value `x` of a cylindrically wrapped channel (SPI_PS_INPUT_CNTL.CYL_WRAP, PAL "Cylindrical wrap control"), taken the
+/// shorter way round the [0, 1] circle from vertex 0's value `p0`: `x - 1` when it lies more than half a turn above `p0`, `x + 1`
+/// when more than half a turn below, else `x`. The interpolated value may leave [0, 1] (a wrapped texture coordinate repeats).
+/// Cost per use: one more vertex load, one subtract, two compares and two selects, only in a stage that has a wrapped channel.
+fn cyl_wrap_vertex(tr: &mut T, x: Word, p0: Word) -> R<Word> {
+    let (f, bt) = (tr.t.f32, tr.t.bool_);
+    let d = e(tr.b.f_sub(f, None, x, p0))?;
+    let (half, mhalf, one) = (tr.f(0.5), tr.f(-0.5), tr.f(1.0));
+    let above = e(tr.b.f_ord_greater_than(bt, None, d, half))?;
+    let below = e(tr.b.f_ord_less_than(bt, None, d, mhalf))?;
+    let down = e(tr.b.f_sub(f, None, x, one))?;
+    let up = e(tr.b.f_add(f, None, x, one))?;
+    let y = e(tr.b.select(f, None, below, up, x))?;
+    e(tr.b.select(f, None, above, down, y))
+}
+
 /// Interpolation of an attribute whose location is read per vertex (see
 /// `per_vertex_locations`): v_interp_mov returns P0 = vertex 0's value and
 /// P10/P20 = vertex 1's / 2's (flat-shaded inputs keep raw values) or their
@@ -1213,7 +1245,7 @@ fn interp_per_vertex(tr: &mut T, ins: &Inst, attr: u32, chan: u32) -> R<()> {
     // (The per-vertex array's constants in their old order: translations
     // with fragment barycentrics keep their SPIR-V, and their stored
     // pipelines their fingerprints.)
-    let vert = |tr: &mut T, k: u32| -> R<Word> {
+    let raw = |tr: &mut T, k: u32| -> R<Word> {
         let p = match vars {
             Ok(arr) => {
                 let kk = tr.u(k);
@@ -1226,6 +1258,17 @@ fn interp_per_vertex(tr: &mut T, ins: &Inst, attr: u32, chan: u32) -> R<()> {
             }
         };
         e(tr.b.load(f, None, p, None, []))
+    };
+    // SPI_PS_INPUT_CNTL.CYL_WRAP bit `chan` (`Spec::ps_words`, `cyl_wrap_vertex`): vertices 1 and 2 of a smooth channel are
+    // taken the shorter way round [0, 1] from vertex 0.
+    let wrap = !flat && tr.spec.ps_words.wrap_of(attr) >> chan & 1 != 0;
+    let vert = |tr: &mut T, k: u32| -> R<Word> {
+        let x = raw(tr, k)?;
+        if !wrap || k == 0 {
+            return Ok(x);
+        }
+        let p0 = raw(tr, 0)?;
+        cyl_wrap_vertex(tr, x, p0)
     };
     let val = if ins.base_name() == Some("v_interp_mov_f32") {
         match ins.intrp_vsrc() & 3 {
@@ -6546,11 +6589,14 @@ fn swizzle(tr: &mut T, ins: &Inst) -> R<()> {
 /// "offset = offset1:offset0"; the swizzle works inside groups of 32 lanes, `j |= i & 0x20`, which is one Vulkan subgroup
 /// under `Spec::lane_identity`): FFT (offset >= 0xe000): `j = reverse_bits(i & 0x1f) >> count_ones(mask) | (i & mask)`;
 /// rotate (0xc000 to 0xdfff): `j = (i & mask) | ((i + rotate) & ~mask)`, offset[9:5] the rotation, negated when offset[10]
-/// is set; quad (offset[15]): lane i of each four reads lane offset[2 (i % 4) + 1 : 2 (i % 4)] of its four; else
-/// `j = (((i & 0x1f) & and_mask) | or_mask) ^ xor_mask` (and [4:0], or [9:5], xor [14:10]). The guide's rotate examples with
-/// a mask other than 0 do not follow its pseudocode (rotate left by 1, mask 1: the example gives lane 0 the value of lane 1,
-/// the pseudocode lane 0's own), so that one case is None (a named refusal), as the guide does not say which holds.
-fn swizzle_source(tr: &mut T, off: u32, l: Word) -> R<Option<Word>> {
+/// is set, mask offset[4:0], the result kept inside the lane's 32-lane half (`j |= i & 0x20` and section 10.4.4: a half-wave
+/// is its own wave32; the 5-bit lane number wraps, as the guide's mask 0 examples show). The guide's rotate examples with a
+/// mask other than 0 (rotate left by 1, mask 1: the example gives lane 0 the value of lane 1, the pseudocode lane 0's own)
+/// do not follow its pseudocode; the pseudocode is the guide's formal text and is what this takes (owner G391: the best
+/// evidence, named; the census row `swizzle_rotate_pseudocode` counts the programs that use a mask). Quad (offset[15]):
+/// lane i of each four reads lane offset[2 (i % 4) + 1 : 2 (i % 4)] of its four; else
+/// `j = (((i & 0x1f) & and_mask) | or_mask) ^ xor_mask` (and [4:0], or [9:5], xor [14:10]). Every offset has a lane map.
+fn swizzle_source(tr: &mut T, off: u32, l: Word) -> R<Word> {
     let u = tr.t.u32;
     let k = |tr: &mut T, v: u32| tr.u(v);
     let and = |tr: &mut T, a: Word, v: u32| -> R<Word> {
@@ -6578,18 +6624,23 @@ fn swizzle_source(tr: &mut T, off: u32, l: Word) -> R<Option<Word>> {
         let c = k(tr, mask.count_ones());
         let rev = e(tr.b.shift_right_logical(u, None, rev, c))?;
         let own = and(tr, l, mask)?;
-        return Ok(Some(e(tr.b.bitwise_or(u, None, rev, own))?));
+        return Ok(e(tr.b.bitwise_or(u, None, rev, own))?);
     }
     if off >= 0xC000 {
         let mask = off & 0x1F;
-        if mask != 0 {
-            return Ok(None);
-        }
         let r = (off >> 5) & 0x1F;
+        // -rotate in the 5-bit lane space (the half's 32 lanes wrap): 32 - r.
         let rot = if off & 0x400 != 0 { (32 - r) & 31 } else { r };
         let c = k(tr, rot);
         let t = e(tr.b.i_add(u, None, l, c))?;
-        return Ok(Some(and(tr, t, 31)?));
+        let t = and(tr, t, 31)?;
+        if mask == 0 {
+            return Ok(t);
+        }
+        // j = (i & mask) | ((i + rotate) & ~mask), inside the 5-bit lane number (mask 0x1f keeps the lane itself).
+        let own = and(tr, l, mask)?;
+        let moved = and(tr, t, !mask & 31)?;
+        return Ok(e(tr.b.bitwise_or(u, None, own, moved))?);
     }
     if off & 0x8000 != 0 {
         let three = k(tr, 3);
@@ -6600,14 +6651,14 @@ fn swizzle_source(tr: &mut T, off: u32, l: Word) -> R<Option<Word>> {
         let c = k(tr, off & 0xFF);
         let sel = e(tr.b.shift_right_logical(u, None, c, sh))?;
         let sel = e(tr.b.bitwise_and(u, None, sel, three))?;
-        return Ok(Some(e(tr.b.bitwise_or(u, None, base, sel))?));
+        return Ok(e(tr.b.bitwise_or(u, None, base, sel))?);
     }
     let (and_m, or_m, xor_m) = (off & 0x1F, (off >> 5) & 0x1F, (off >> 10) & 0x1F);
     let s = and(tr, l, and_m)?;
     let co = k(tr, or_m);
     let s = e(tr.b.bitwise_or(u, None, s, co))?;
     let cx = k(tr, xor_m);
-    Ok(Some(e(tr.b.bitwise_xor(u, None, s, cx))?))
+    Ok(e(tr.b.bitwise_xor(u, None, s, cx))?)
 }
 
 /// `ds_swizzle_b32` for `Spec::lane_identity` (every offset mode the guide defines, `swizzle_source`): a read of the
@@ -6618,10 +6669,7 @@ fn swizzle_exact(tr: &mut T, ins: &Inst) -> R<()> {
     let off = ins.ds_offset0() | (ins.ds_offset1() << 8);
     let v = tr.vreg(ins.ds_data0() as u32)?;
     let l = tr.subgroup_lane()?;
-    let Some(src) = swizzle_source(tr, off, l)? else {
-        tr.warn(format!("{:#x}: ds_swizzle_b32 rotate with mask {:#x}: the guide's pseudocode and its examples disagree", ins.pc, off & 0x1F));
-        return Ok(());
-    };
+    let src = swizzle_source(tr, off, l)?;
     let (r, _) = tr.lane_fetch_active(v, src)?;
     tr.set_vreg(ins.vdst() as u32, r)
 }
@@ -6918,3 +6966,6 @@ pub fn ds(tr: &mut T, ins: &Inst) -> R<()> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod lane_forms_tests;

@@ -30,7 +30,9 @@
 //!   (0x101-0x10F), `row_shr` (0x111-0x11F), `row_ror` (0x121-0x12F), `row_mirror` (0x140), `row_half_mirror` (0x141); any
 //!   BANK_MASK and ROW_MASK (they gate the destination write only); FI and BC as follows. A source lane inside the row that is
 //!   not in EXEC reads 0 with FI 0 and the VGPR with FI 1; BC 0 skips the write where the source is outside the row. Where
-//!   the source is outside the row and BC is 1 the guide says "write" and gives no value: refused `@bc1_out_of_range_value`.
+//!   the source is outside the row and BC is 1 the guide says "write" and gives no value; the value is 0 (LLVM AMDGPU modifier
+//!   syntax, `bound_ctrl`: "Accessing data from an invalid lane will return zero."), under every EXEC (the translation selects
+//!   0 where the source is outside the row before it looks at EXEC; `dpp16`), counted by the census row `dpp_bc1_zero`.
 //!   With FI 0 and BC 0 the translator skips the write where the source lane is in the row but off, and the guide writes 0
 //!   there: those hold under a full EXEC only (`Exec::Full`); with BC 1 (inside-the-row controls) or FI 1 they hold under every
 //!   EXEC (FI 1 where every row of the group is whole, else a source lane may not exist: `@partial_row`). Controls the guide
@@ -57,8 +59,9 @@
 //!   4-aligned; every existing lane's word inside the program's LDS. Every EXEC.
 //! - `ds_swizzle_b32` (12.13.1), `ds_permute_b32` and `ds_bpermute_b32` (10.4.4, 12.13): every lane read stays inside the
 //!   32 lanes the lane is in (a wave64's halves are independent, 10.4.4), which is one Vulkan subgroup. The swizzle takes
-//!   every offset mode the guide defines: FFT, rotate, quad and the and/or/xor mask (`@rotate_mask_not_defined`: the
-//!   guide's rotate examples with a nonzero mask differ from its pseudocode). The permutes take any index, offset1 zero
+//!   every offset mode the guide defines: FFT, rotate, quad and the and/or/xor mask. Rotate with a nonzero mask takes the
+//!   pseudocode, `j = (i & mask) | ((i + rotate) & ~mask)` kept in the lane's half (the guide's rotate examples with a nonzero
+//!   mask differ from its pseudocode, which is its formal text; census row `swizzle_rotate_pseudocode`). The permutes take any index, offset1 zero
 //!   (`@offset1_not_defined`). A group that is not a whole number of subgroups is `@partial_subgroup`. Every EXEC: an
 //!   off source lane reads 0 and an off lane is not written (the translation, `permute_exact`, `swizzle_exact`).
 //!
@@ -154,9 +157,6 @@ pub(crate) fn judge(i: &Inst, g: &Group) -> Option<(String, Verdict)> {
                     return why("modifiers");
                 }
                 let Some(in_row) = dpp16_in_row(ctrl) else { return why("ctrl_not_in_guide") };
-                if bc == 1 && !in_row {
-                    return why("bc1_out_of_range_value");
-                }
                 if writes_carry(name) && !(in_row && bank == 0xF && row == 0xF) {
                     return why("carry_under_dpp");
                 }
@@ -260,8 +260,8 @@ pub(crate) fn judge(i: &Inst, g: &Group) -> Option<(String, Verdict)> {
             let verdict = if g.threads % 32 != 0 {
                 why("partial_subgroup")
             } else if name == "ds_swizzle_b32" {
-                // Guide 12.13.1: every offset has a definition, except rotate with a mask (its examples and pseudocode differ).
-                if (0xC000..0xE000).contains(&off) && off & 0x1F != 0 { why("rotate_mask_not_defined") } else { Ok(Need::Any) }
+                // Guide 12.13.1: every offset has a lane map (rotate with a mask takes the pseudocode, `rotate_with_mask`).
+                Ok(Need::Any)
             } else if i.ds_offset1() != 0 {
                 // Guide 10.4.4 adds offset0 to the index; 12.13 adds one OFFSET.
                 why("offset1_not_defined")
@@ -273,6 +273,27 @@ pub(crate) fn judge(i: &Inst, g: &Group) -> Option<(String, Verdict)> {
         "ds_write_addtid_b32" | "ds_read_addtid_b32" => Some((format!("addtid:{name}:off0={}:off1={}", i.ds_offset0(), i.ds_offset1()), Ok(Need::Any))),
         _ => None,
     }
+}
+
+/// Whether `i` is a `ds_swizzle_b32` in rotate mode (offset 0xC000 to 0xDFFF, guide 12.13.1) with a nonzero mask (offset[4:0]):
+/// the form whose lane map is the pseudocode's, `j = (i & mask) | ((i + rotate) & ~mask)`.
+fn rotate_with_mask(i: &Inst) -> bool {
+    i.base_name() == Some("ds_swizzle_b32") && {
+        let off = i.ds_offset0() | (i.ds_offset1() << 8);
+        (0xC000..0xE000).contains(&off) && off & 0x1F != 0
+    }
+}
+
+/// Whether `i` is a DPP16 form with BC 1 whose control can name a source outside the row (the shifts): the lanes that fall
+/// outside read 0 (LLVM `bound_ctrl`) and are written.
+fn dpp_bc1_zero(i: &Inst) -> bool {
+    matches!(i.ext, Ext::Dpp16(d) if d >> 19 & 1 == 1 && dpp16_in_row(d >> 8 & 0x1FF) == Some(false))
+}
+
+/// The sites of the two rules the census counts (`lanescensus`): `dpp_bc1_zero` and `swizzle_rotate_pseudocode`. One pass over
+/// the instructions, at store build time.
+pub(crate) fn rule_sites(insts: &[Inst]) -> (u32, u32) {
+    insts.iter().fold((0, 0), |(a, b), i| (a + u32::from(dpp_bc1_zero(i)), b + u32::from(rotate_with_mask(i))))
 }
 
 /// Whether `i` writes EXEC (an explicit destination, a save-exec or wrexec form (`s_andn1_wrexec_b32/b64`,
@@ -806,9 +827,29 @@ mod tests {
         assert_eq!(refused(&partial(dpp("v_or_b32", 0x111, 0, 1)), true, 64), None);
         assert_eq!(refused(&partial(dpp("v_or_b32", 0xb1, 1, 1)), true, 64), None);
         assert_eq!(refused(&partial(dpp("v_or_b32", 0xb1, 0, 1)), true, 64), None);
-        // BC 1 on a shift: the guide gives the value of an out-of-row source no value.
-        assert_eq!(refused(&partial(dpp("v_or_b32", 0x111, 1, 0)), true, 64).as_deref(), Some("dpp16:0x111:bc1:fi0:bank f:row f@bc1_out_of_range_value"));
-        assert_eq!(refused(&partial(dpp("v_or_b32", 0x101, 1, 1)), true, 64).as_deref(), Some("dpp16:0x101:bc1:fi1:bank f:row f@bc1_out_of_range_value"));
+        // BC 1 on a shift: an out-of-row source reads 0 (LLVM `bound_ctrl`) under every EXEC, every shift amount, both FI values.
+        for ctrl in (0x101..=0x10F).chain(0x111..=0x11F) {
+            for fi in [0, 1] {
+                assert_eq!(refused(&partial(dpp("v_or_b32", ctrl, 1, fi)), true, 64), None, "{ctrl:#x} fi{fi}");
+                assert_eq!(refused(&full(dpp("v_or_b32", ctrl, 1, fi)), true, 64), None, "{ctrl:#x} fi{fi} full");
+                // The census counts the form where it can fall outside the row, whatever the EXEC.
+                assert_eq!(rule_sites(&decode(&partial(dpp("v_or_b32", ctrl, 1, fi)))), (1, 0), "{ctrl:#x} fi{fi} census");
+            }
+            // BC 0 keeps its rule (a full EXEC) and is not counted.
+            assert_eq!(rule_sites(&decode(&full(dpp("v_or_b32", ctrl, 0, 0)))), (0, 0), "{ctrl:#x} bc0 census");
+        }
+        // BC 1 with a control that stays inside the row changes nothing: every EXEC as before, and not counted.
+        for ctrl in [0x000, 0xb1, 0x121, 0x12F, 0x140, 0x141, 0x150, 0x16F] {
+            assert_eq!(refused(&partial(dpp("v_or_b32", ctrl, 1, 0)), true, 64), None, "{ctrl:#x}");
+            assert_eq!(rule_sites(&decode(&partial(dpp("v_or_b32", ctrl, 1, 0)))), (0, 0), "{ctrl:#x} census");
+        }
+        // A reserved control stays a guard with BC 1 as with BC 0; a carry form under a shift stays refused; FI 1 still needs whole rows.
+        for ctrl in [0x100, 0x110, 0x120, 0x130, 0x13F, 0x142, 0x14F, 0x170, 0x1FF] {
+            assert_eq!(refused(&full(dpp("v_or_b32", ctrl, 1, 0)), true, 64), Some(format!("dpp16:{ctrl:#x}:bc1:fi0:bank f:row f@ctrl_not_in_guide")), "{ctrl:#x}");
+        }
+        let addc_shr = with(asm::sop1("s_mov_b64", EXEC, VCC), asm::vop2_dpp("v_addc_co_u32", 1, 1, 5, 0x111, 1, 0, 0xF, 0xF));
+        assert_eq!(refused(&addc_shr, true, 64).as_deref(), Some("dpp16:0x111:bc1:fi0:bank f:row f@carry_under_dpp"));
+        assert_eq!(refused(&partial(dpp("v_or_b32", 0x111, 1, 1)), true, 40).as_deref(), Some("dpp16:0x111:bc1:fi1:bank f:row f@partial_row"));
         // FI 1 reads an off lane's VGPR: its row must exist.
         assert_eq!(refused(&partial(dpp("v_or_b32", 0x111, 0, 1)), true, 40).as_deref(), Some("dpp16:0x111:bc0:fi1:bank f:row f@partial_row"));
         assert_eq!(refused(&partial(dpp("v_or_b32", 0x111, 0, 1)), true, 48), None);
@@ -896,8 +937,23 @@ mod tests {
         for off in [0x041F, 0x401F, 0x8000 | 0x1B, 0xE000 | 0x10, 0xC000 | 5 << 5, 0xC000 | 0x400 | 3 << 5] {
             assert_eq!(one("ds_swizzle_b32", off, 64), None, "{off:#x}");
         }
-        // Rotate with a mask: the guide's examples and pseudocode differ.
-        assert_eq!(one("ds_swizzle_b32", 0xC000 | 1 << 5 | 1, 64).as_deref(), Some("ds_swizzle_b32:0xc021@rotate_mask_not_defined"));
+        // Rotate with a mask takes the pseudocode, for every mask, both directions, every rotation; counted by the census.
+        for mask in 0..32u32 {
+            for rot in [0u32, 1, 5, 16, 31] {
+                for dir in [0u32, 0x400] {
+                    let off = 0xC000 | dir | rot << 5 | mask;
+                    assert_eq!(one("ds_swizzle_b32", off, 64), None, "{off:#x}");
+                    assert_eq!(one("ds_swizzle_b32", off, 32), None, "{off:#x}");
+                    let sites = rule_sites(&decode(&with(vec![], asm::ds("ds_swizzle_b32", 0, 0, 1, off & 0xFF, off >> 8))));
+                    assert_eq!(sites, (0, u32::from(mask != 0)), "{off:#x}");
+                }
+            }
+        }
+        // Other modes are not counted (FFT, quad, and/or/xor), and a group that is not whole subgroups still refuses.
+        for off in [0xE000 | 1, 0xE000 | 0x10, 0x8000 | 0x1B, 0x041F, 0xBFFF] {
+            assert_eq!(rule_sites(&decode(&with(vec![], asm::ds("ds_swizzle_b32", 0, 0, 1, off & 0xFF, off >> 8)))), (0, 0), "{off:#x}");
+        }
+        assert_eq!(one("ds_swizzle_b32", 0xC000 | 1 << 5 | 1, 48).as_deref(), Some("ds_swizzle_b32:0xc021@partial_subgroup"));
         // The permutes take any index (a VGPR), offset0 any, offset1 zero.
         assert_eq!(one("ds_bpermute_b32", 0x40, 64), None);
         assert_eq!(one("ds_permute_b32", 0, 32), None);

@@ -51,6 +51,11 @@ pub fn process_time_us() -> u64 {
     clock().start.elapsed().as_micros() as u64
 }
 
+/// The process time counter: what `sceKernelGetProcessTimeCounter` returns (APR time writes use it too).
+pub fn process_time_counter() -> u64 {
+    unsafe { core::arch::x86_64::_rdtsc() }
+}
+
 pub fn tsc_hz() -> u64 {
     clock().tsc_hz
 }
@@ -167,7 +172,7 @@ sysv! {
         0
     }
     fn sceKernelGetProcessTime() -> u64 { process_time_us() }
-    fn sceKernelGetProcessTimeCounter() -> u64 { unsafe { core::arch::x86_64::_rdtsc() } }
+    fn sceKernelGetProcessTimeCounter() -> u64 { process_time_counter() }
     fn sceKernelGetProcessTimeCounterFrequency() -> u64 { tsc_hz() }
     fn sceKernelReadTsc() -> u64 { unsafe { core::arch::x86_64::_rdtsc() } }
     fn sceKernelGetTscFrequency() -> u64 { tsc_hz() }

@@ -9,6 +9,8 @@ mod planes;
 mod ledger;
 mod upload;
 mod createinfo;
+mod formats;
+mod refill;
 mod fills;
 mod views;
 mod samplercap;
@@ -409,6 +411,10 @@ impl Arena for WithTexels {
     }
     fn gpu_image(&self, base: u64) -> Option<&SavedTexels> {
         self.texels.iter().find(|t| t.base == base)
+    }
+    /// The first record at the base that `fits`, in the order the save lists them (as the replay arena does).
+    fn gpu_image_where(&self, base: u64, fits: &dyn Fn(&SavedTexels) -> bool) -> Option<&SavedTexels> {
+        self.texels.iter().filter(|t| t.base == base).find(|t| fits(t))
     }
 }
 

@@ -2069,6 +2069,9 @@ mod tests {
 
     #[test]
     fn test_device_records_claimed_commands_and_reaches_no_driver() {
+        if !crate::mem::test_state::isolated(concat!(module_path!(), "::test_device_records_claimed_commands_and_reaches_no_driver")) {
+            return;
+        }
         let device = test_device();
         claim_test();
         let cb = vk::CommandBuffer::from_raw(CBS[0]);

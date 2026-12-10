@@ -81,9 +81,23 @@ impl Default for Regs {
 }
 
 impl Regs {
-    /// A queue that has written no register: every proof bit clear (the live path's start; a draw or dispatch refuses until the
-    /// registers it applies are written, or a clear state proves them).
+    /// A new queue: the registers the console's default tables name hold their console values and are proven, in all three files; every other
+    /// register is 0 and unproven (the live path's start; a draw or dispatch refuses until the registers it applies are written, a clear
+    /// state or a reset proves them, or the console named them). `regvalid_console.rs` has the rule and its sources.
     pub fn fresh() -> Regs {
+        let mut r = Regs::zeroed();
+        let f = regvalid::console::fresh();
+        for (words, list) in [(&mut r.ctx, &f.ctx), (&mut r.sh, &f.sh), (&mut r.uc, &f.uc)] {
+            for &(i, v) in list {
+                words[i as usize] = v;
+            }
+        }
+        r.proof = f.proof.clone();
+        r
+    }
+
+    /// Every register 0 and unproven (what `fresh` was before the console defaults; the base of `fresh` and of test builds' `new`).
+    fn zeroed() -> Regs {
         Regs {
             ctx: vec![0; CTX_DWORDS],
             sh: vec![0; SH_DWORDS],
@@ -95,9 +109,9 @@ impl Regs {
         }
     }
 
-    /// The register file of a new reader: `fresh`. Test builds only: every register is proven, so the many tests that build a partial
-    /// register state by hand and then run a draw or dispatch through it are not about proof; the tests of the proof itself
-    /// (`regvalid`'s) start from `fresh`.
+    /// The register file of a new reader: `fresh`. Test builds only: every register is 0 and proven, so the many tests that build a partial
+    /// register state by hand and then run a draw or dispatch through it are not about proof or the console defaults; the tests of the
+    /// proof itself (`regvalid`'s) start from `fresh`.
     #[cfg(not(test))]
     pub fn new() -> Regs {
         Regs::fresh()
@@ -105,7 +119,14 @@ impl Regs {
 
     #[cfg(test)]
     pub fn new() -> Regs {
-        Regs::fresh().proven_for_test()
+        Regs::zeroed().proven_for_test()
+    }
+
+    /// Test builds only: a queue that has written nothing and has no console default (every register 0 and unproven): the starting point of the
+    /// tests of the write paths. (`fresh` is the console defaults.)
+    #[cfg(test)]
+    pub fn unwritten() -> Regs {
+        Regs::zeroed()
     }
 
     /// Test builds only: every register of the three files proven.
@@ -281,21 +302,21 @@ impl Regs {
         }
     }
 
-    /// CLEAR_STATE: the context registers take the values the command processor's clear state gives them (Mesa's
-    /// `gfx103_emulate_clear_state`, `regvalid::CLEAR_103`; every other context word 0), and exactly those registers are proven
-    /// (`regvalid` has the sources and the one exception, PA_SC_TILE_STEERING_OVERRIDE). The SH and UCONFIG files are untouched.
+    /// CLEAR_STATE: the context registers the console's defaults name take their console values and are proven; every other register of Mesa's
+    /// `gfx103_emulate_clear_state` takes Mesa's value and is proven (but PA_SC_TILE_STEERING_OVERRIDE, the device's); the rest is 0 and
+    /// unproven (`regvalid::console::clear_context`). The SH and UCONFIG files are untouched.
     pub fn clear_context(&mut self) {
-        regvalid::clear_context_words(&mut self.ctx);
-        self.proof.clear_state();
+        regvalid::console::clear_context(&mut self.ctx, &mut self.proof);
         #[cfg(test)]
         self.wstat.fill(0);
     }
 
-    /// ACB_RESET: the SH registers back to zero, and none of them proven (no source gives a compute queue's registers a value after
-    /// the reset: the game writes the ones its dispatch applies).
+    /// ACB_RESET: the SH registers back to zero and every one of them proven at 0. The value has a source: `Cp::private`'s ACB_RESET (`cp.rs`, the
+    /// arm `pop::ACB_RESET`) fills the SH file with 0 and marks all of it written (`mark_written(Space::Sh, 0, SH_DWORDS)`), and `core2_walk_acb_reset`
+    /// clears it the same way. A register a sourced reset sets to a known value is proven at it; the other files are untouched.
     pub fn clear_sh(&mut self) {
         self.sh.fill(0);
-        self.proof.unset_all(Space::Sh);
+        self.proof.sh = regvalid::console::ACB_RESET_PROOF;
     }
 }
 

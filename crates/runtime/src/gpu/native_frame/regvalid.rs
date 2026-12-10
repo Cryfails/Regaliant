@@ -7,16 +7,17 @@
 //! with the values by the context push and pop. A draw or dispatch whose applied register has a clear bit refuses by that register's
 //! name: `register_unwritten:<name>`, no value applied.
 //!
-//! What the bits start as, and what CLEAR_STATE leaves, comes from AMD's own text, not from the Agc library table
-//! (`agc_defaults.rs` hands the game what `sceAgcGetRegisterDefaults2` returns; it is a research table, not the command
-//! processor's):
-//!  - A new queue (`Regs::fresh`) has no register written: the live path starts here.
-//!  - CLEAR_STATE (PAL `PFP_CLEAR_STATE_cmd_enum` 0, the private CONTEXT_STATE 0, and the clear of 3) sets the context registers to the
-//!    values Mesa's `gfx103_emulate_clear_state` (`src/amd/common/ac_shadowed_regs.c`, AMD copyright, "Set context registers same as
-//!    CLEAR_STATE to initialize shadow memory") gives, and proves exactly those 645 registers (the same 14 ranges as its
-//!    `Gfx103ContextShadowRange`), except PA_SC_TILE_STEERING_OVERRIDE (0x2835C), whose value Mesa takes from the device
-//!    (`info->pa_sc_tile_steering_override`): its bit stays clear. Every other context word is 0 and unproven. The SH and
-//!    UCONFIG files are not touched (Mesa emulates context registers only).
+//! What the bits start as, and what a reset leaves, follows the console first (`regvalid_console.rs` has the rules and the sources):
+//!  - A new queue (`Regs::fresh`) holds the register values the console's default tables name (`hle::libs::agc_defaults`, what the game
+//!    sees on the console) and proves exactly those registers, in all three files; the live path starts here.
+//!  - CLEAR_STATE (PAL `PFP_CLEAR_STATE_cmd_enum` 0, the private CONTEXT_STATE 0, and the clear of 3): each context register the console
+//!    defaults name takes that value and is proven; each other register of Mesa's `gfx103_emulate_clear_state`
+//!    (`src/amd/common/ac_shadowed_regs.c`, AMD copyright, "Set context registers same as CLEAR_STATE to initialize shadow memory", the same
+//!    14 ranges as its `Gfx103ContextShadowRange`) takes Mesa's value and is proven, except PA_SC_TILE_STEERING_OVERRIDE (0x2835C), whose
+//!    value Mesa takes from the device (`info->pa_sc_tile_steering_override`) unless the console names it; every register in neither is 0
+//!    and unproven. The SH and UCONFIG files are not touched (Mesa emulates context registers only).
+//!  - ACB_RESET (the private packet; `Cp::private` fills the SH registers with 0 and marks them all written): every SH register is 0 and
+//!    proven at 0, a sourced reset value.
 //!  - A saved frame's registers (`Reader::seed`) and its context stack are proven: the save is the test input that defines the state at
 //!    the frame's start (it carries values, not proof).
 //!
@@ -27,7 +28,7 @@
 //! and `VGT_INDX_OFFSET`, which only the zero rules of `draw/vgt.rs` read) have no clear-state source and are not proof-gated.
 //!
 //! Cost (CPU only, the reader thread; no GPU work): one bit set per register written (about 0.3 ns, `plan-R13` measured +0.29 ns per
-//! write for one bit test), one 1 KiB bitmap copy plus 645 constant stores per CLEAR_STATE, 1 KiB more per pushed context. Per draw: about
+//! write for one bit test), one 1 KiB bitmap copy plus about 230 constant stores per CLEAR_STATE, one 128 B bitmap copy per ACB_RESET, 1 KiB more per pushed context. Per draw: about
 //! 60 word tests (`always`) and the gated ones the draw's state asks for, and three run tests (a user-data or interpolant count
 //! of up to 32 bits is at most two word tests): about 50 to 150 ns, an estimate from the counts, not measured. Per dispatch about 5
 //! word tests. Memory 3,200 bytes a queue.
@@ -76,6 +77,9 @@ pub enum Gate {
 
 include!("regvalid_tables.rs");
 
+#[path = "regvalid_console.rs"]
+pub mod console;
+
 // ---------------------------------------------------------------------------------------------
 // The proof bits
 // ---------------------------------------------------------------------------------------------
@@ -83,26 +87,6 @@ include!("regvalid_tables.rs");
 const CTX_WORDS: usize = CTX_DWORDS / 64;
 const SH_WORDS: usize = SH_DWORDS / 64;
 const UC_WORDS: usize = UC_DWORDS / 64;
-
-/// The context bits CLEAR_STATE proves: the 645 registers of `CLEAR_103` except the device's (`CLEAR_UNPROVEN`).
-const CLEAR_CTX: [u64; CTX_WORDS] = clear_bits();
-
-const fn clear_bits() -> [u64; CTX_WORDS] {
-    let mut w = [0u64; CTX_WORDS];
-    let mut k = 0;
-    while k < CLEAR_103.len() {
-        let i = CLEAR_103[k].0 as usize;
-        w[i >> 6] |= 1 << (i & 63);
-        k += 1;
-    }
-    let mut k = 0;
-    while k < CLEAR_UNPROVEN.len() {
-        let i = ((CLEAR_UNPROVEN[k] - CTX_BASE) / 4) as usize;
-        w[i >> 6] &= !(1 << (i & 63));
-        k += 1;
-    }
-    w
-}
 
 /// The proof bits of the three register files (3,200 bytes).
 #[derive(Clone, PartialEq, Eq)]
@@ -121,12 +105,6 @@ impl Proof {
     /// Every register proven (a saved frame's state; a test's).
     pub const fn all() -> Proof {
         Proof { ctx: [!0; CTX_WORDS], sh: [!0; SH_WORDS], uc: [!0; UC_WORDS] }
-    }
-
-    /// The bits CLEAR_STATE leaves of the context file (the SH and UCONFIG bits are not changed by it).
-    #[inline]
-    pub fn clear_state(&mut self) {
-        self.ctx = CLEAR_CTX;
     }
 
     #[inline]
@@ -479,20 +457,6 @@ fn draw_name(regs: &Regs, opcode: u32) -> &'static str {
 fn cs_name(regs: &Regs) -> &'static str {
     let g = Gates::of_dispatch(regs);
     first_missing(Space::Sh, CS_SH, &regs.proof, &g, false).unwrap_or("register_unwritten")
-}
-
-// ---------------------------------------------------------------------------------------------
-// The clear state
-// ---------------------------------------------------------------------------------------------
-
-/// Applies CLEAR_STATE to the context file's words: every word 0, then the values of `CLEAR_103`.
-pub fn clear_context_words(ctx: &mut [u32]) {
-    ctx.fill(0);
-    for &(i, v) in CLEAR_103.iter() {
-        if let Some(slot) = ctx.get_mut(i as usize) {
-            *slot = v;
-        }
-    }
 }
 
 #[cfg(test)]

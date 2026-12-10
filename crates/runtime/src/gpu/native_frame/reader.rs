@@ -363,6 +363,8 @@ impl Reader {
         fn put(dst: &mut [u32], src: &[u32]) {
             let n = dst.len().min(src.len());
             dst[..n].copy_from_slice(&src[..n]);
+            // A save shorter than the file leaves the rest 0, as a queue without the console defaults did.
+            dst[n..].fill(0);
         }
         put(&mut self.regs.ctx, &s.ctx);
         put(&mut self.regs.sh, &s.sh);

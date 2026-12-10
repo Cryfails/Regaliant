@@ -27,8 +27,9 @@ mod linearpitch;
 /// The two hardware LOD counter fields, w5 bit 25 (LOD_HDW_CNT_EN) and w6 bits 7:0 (COUNTER_BANK_ID: Mesa
 /// `gfx10-rsrc.json` names them; the ISA's Table 45 does not list them) are read and ignored for texel results.
 /// They are not without meaning: the counters feed the hardware LOD statistics, which the game reads back on the CPU
-/// (eboot 0xad504f). That output is not made here and stays refused (the reader's `lod_stats_not_written` skip; the
-/// native store never builds `lod_stats`). The texel results are measured on the same iGPU through raw
+/// (eboot 0xad504f). The live engine makes that output from the fixed layout's own feedback (`native_frame::lodfeed`: the card's
+/// level of each sample on a counted T#, written to the game's entries at the LOD_STATS packet); a reader without a feedback buffer (a
+/// replay) keeps the `lod_stats_not_written` skip. The texel results are measured on the same iGPU through raw
 /// descriptors (`lodcnt_probe`, test only): for 8 textures (2D, array, 3D, depth, BC1, BC7; the RGBA16F one has w6 bit 21
 /// COMPRESSION_EN set in the driver's own descriptor, the others clear) and a full and a sub-range view, all 2 x 256
 /// values of (bit 25, bank) give bit-identical results, twice: in compute with explicit-LOD samples (driver and title

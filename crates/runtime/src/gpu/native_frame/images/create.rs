@@ -59,7 +59,8 @@ impl NativeImages {
             crate::warn!("native images: vkCreateImage {:?} {}x{} lv{} x{}: {e}", p.format, p.width, p.height, p.levels, p.layers);
             name::IMAGE_CREATE
         })?;
-        let memory = match c.alloc(unsafe { c.device.get_image_memory_requirements(image) }, vk::MemoryPropertyFlags::DEVICE_LOCAL) {
+        // Device-local memory from a block, or an allocation of its own where the device requires one (`memplace`).
+        let memory = match self.placer.bind_on(c, image) {
             Ok(m) => m,
             Err(e) => {
                 crate::warn!("native images: image memory: {e}");
@@ -67,14 +68,6 @@ impl NativeImages {
                 return Err(name::IMAGE_CREATE);
             }
         };
-        if let Err(e) = unsafe { c.device.bind_image_memory(image, memory, 0) } {
-            crate::warn!("native images: bind image memory: {e}");
-            unsafe {
-                c.device.destroy_image(image, None);
-                c.device.free_memory(memory, None);
-            }
-            return Err(name::IMAGE_CREATE);
-        }
         let (range, slice) = match &p.layout {
             Ok(l) => (Some((p.base, l.slice_size * p.layers as u64)), Some(l.slice_size)),
             Err(_) => (None, None),
@@ -127,8 +120,8 @@ impl NativeImages {
             Err(e) => {
                 unsafe {
                     c.device.destroy_image(image, None);
-                    c.device.free_memory(memory, None);
                 }
+                self.placer.release_on(c, image);
                 return Err(e);
             }
         };

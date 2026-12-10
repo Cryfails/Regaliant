@@ -37,6 +37,8 @@ mod create;
 mod envelope;
 mod guestsync;
 mod ledger;
+mod memplace;
+pub(crate) use memplace::SharedPlacer;
 mod planes;
 mod samplercap;
 mod sheet;
@@ -532,6 +534,9 @@ pub struct NativeImages {
     live_retire: bool,
     /// How many times `reap_retired` has run (a live engine's flips).
     reaps: u64,
+    /// Where the images' device memory is (`memplace`): blocks with free lists, dedicated allocations where the device asks. The
+    /// one placer of the process, shared with the worker's and the picture's images (the allocation count is the device's).
+    placer: SharedPlacer,
     /// The guest base of each depth image's stencil plane, to the depth image's base.
     stencil_of: HashMap<u64, u64>,
     /// This frame's first touches of surfaces of earlier frames: kept, kept named, replaced; and of those, by whether
@@ -623,7 +628,7 @@ fn retired_long_enough(at: u64, now: u64) -> bool {
 }
 
 /// Destroys a surface's views and image and frees its memory. The caller knows no queue uses it any more.
-fn destroy_entry(e: &Entry) {
+fn destroy_entry(e: &Entry, placer: &SharedPlacer) {
     let c = ctx();
     unsafe {
         for v in e.views.values() {
@@ -632,7 +637,10 @@ fn destroy_entry(e: &Entry) {
         }
         super::bindless::forget_image(e.image);
         c.device.destroy_image(e.image, None);
-        c.device.free_memory(e.memory, None);
+        // An image the placer placed gives its range back (the placer frees a block no image is left in); any other has memory of its own.
+        if !placer.release_on(c, e.image) {
+            c.device.free_memory(e.memory, None);
+        }
     }
 }
 
@@ -877,7 +885,7 @@ pub fn first_touch(f: &TouchFacts<'_>) -> Touch {
 
 impl NativeImages {
     pub fn new() -> NativeImages {
-        NativeImages { lax_unread: false, store_only_maker: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), prt_zero_filled: BTreeSet::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), doomed: Vec::new(), flight: None, life: None, live_retire: false, reaps: 0, stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: (0, None), stand: standin::State::default(), cube_limits: HashMap::new(), surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), counts: { let mut c = guestsync::Counts::default(); c.new_frame(); c }, rl_uses: Default::default(), rl_cmds: Default::default(), readers: std::cell::RefCell::new(Vec::new()), float_left: BTreeSet::new(), syncs: [0; 3], transfer_caps: None }
+        NativeImages { lax_unread: false, store_only_maker: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), prt_zero_filled: BTreeSet::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), placer: Default::default(), doomed: Vec::new(), flight: None, life: None, live_retire: false, reaps: 0, stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: (0, None), stand: standin::State::default(), cube_limits: HashMap::new(), surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), counts: { let mut c = guestsync::Counts::default(); c.new_frame(); c }, rl_uses: Default::default(), rl_cmds: Default::default(), readers: std::cell::RefCell::new(Vec::new()), float_left: BTreeSet::new(), syncs: [0; 3], transfer_caps: None }
     }
 
 
@@ -971,7 +979,7 @@ impl NativeImages {
             if past && gate.passed(self.doomed[i].0.image) {
                 let (e, _, _) = self.doomed.swap_remove(i);
                 gate.forget(e.image);
-                destroy_entry(&e);
+                destroy_entry(&e, &self.placer);
                 FREED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 WAITING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
             } else {
@@ -1774,7 +1782,7 @@ impl ImageStore for NativeImages {
 
 impl Drop for NativeImages {
     fn drop(&mut self) {
-        if self.scratch.is_none() && self.surfaces.is_empty() && self.parked.is_empty() && self.graveyard.is_empty() && self.doomed.is_empty() && self.samplers.is_empty() && self.sampler_states.is_empty() && self.staging.is_empty() && self.stand.side.is_empty() {
+        if self.scratch.is_none() && self.surfaces.is_empty() && self.parked.is_empty() && self.graveyard.is_empty() && self.doomed.is_empty() && self.samplers.is_empty() && self.sampler_states.is_empty() && self.staging.is_empty() && self.stand.side.is_empty() && self.placer.is_empty() {
             return;
         }
         let c = ctx();
@@ -1786,8 +1794,12 @@ impl Drop for NativeImages {
                     c.device.destroy_image_view(*v, None);
                 }
                 c.device.destroy_image(e.image, None);
-                c.device.free_memory(e.memory, None);
+                // An image the placer placed gives its range back (its block is freed below); any other has memory of its own.
+                if !self.placer.release_on(c, e.image) {
+                    c.device.free_memory(e.memory, None);
+                }
             }
+            self.placer.free_idle_on(c);
             self.samplers.clear();
             for (_, s) in self.sampler_states.drain() {
                 c.device.destroy_sampler(s, None);

@@ -9,6 +9,9 @@ pub(in crate::gpu) enum Site {
     Exec, Draw, Fe2, Images, Pcache, Reconv, Upmerge, Sharpen, Zk, Dispbench, Direct, Translate,
     #[cfg(test)]
     Test,
+    /// Used only by the wrapper-count unit test, so no other test that drives the wrappers (the GPU probes use `Test`) changes its counters.
+    #[cfg(test)]
+    Unit,
 }
 
 impl Site {
@@ -17,6 +20,8 @@ impl Site {
         Self::Upmerge, Self::Sharpen, Self::Zk, Self::Dispbench, Self::Direct, Self::Translate,
         #[cfg(test)]
         Self::Test,
+        #[cfg(test)]
+        Self::Unit,
     ];
 
     fn counters(self) -> &'static Counters {
@@ -299,7 +304,8 @@ mod tests {
         }, vk::Device::null()) };
         let loader = shader_object::Device::new(&instance, &device);
         let cache = vk::PipelineCache::null();
-        let site = Site::Test;
+        let site = Site::Unit;
+        let before = Snapshot::take();
 
         unsafe {
             assert_eq!(device.work_shader_module(&Default::default(), None, site), Ok(vk::ShaderModule::from_raw(11)));
@@ -312,7 +318,8 @@ mod tests {
             assert_eq!(shader_objects(&loader, &infos, None, site), Ok([41, 42, 43].map(vk::ShaderEXT::from_raw).to_vec()));
         }
         let after = Snapshot::take();
-        assert_eq!(after.counts[site as usize], [0, 1, 1, 2, 3, 2, 2]);
+        let delta: Counts = std::array::from_fn(|f| after.counts[site as usize][f] - before.counts[site as usize][f]);
+        assert_eq!(delta, [0, 1, 1, 2, 3, 2, 2]);
         assert_eq!(Activity::in_flight(after.activity[site as usize]), 0);
     }
 

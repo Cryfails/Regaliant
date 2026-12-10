@@ -2393,6 +2393,31 @@ impl ImageStore for LockedImages {
         self.shared.lock_images().0.guest_syncs()
     }
 
+    /// The pre-draw copy of a plane of the depth target the draw also writes (the strict path; the store's own refusal when it cannot hold it).
+    fn texture_pre_draw_copy(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], uses: ImageUses) -> Result<Surface, &'static str> {
+        let mut g = self.shared.lock_images();
+        g.0.live_caller(self.slot);
+        let r = g.0.texture_pre_draw_copy(io, tsharp, uses);
+        Self::fetched(&mut self.fetched, r)
+    }
+
+    /// The write's proven cover reaches the store as it is (the trait default would book `Must::Whole` for every write).
+    fn mark_written_cover(&mut self, base: u64, lo: u32, hi: u32, layers: (u32, u32), must: crate::gpu::native_frame::images::Must) {
+        self.shared.lock_images().0.mark_written_cover(base, lo, hi, layers, must)
+    }
+
+    fn census_names(&self) -> Vec<(&'static str, u64)> {
+        self.shared.lock_images().0.census_names()
+    }
+
+    fn note_float_module(&mut self, handle: u64) {
+        self.shared.lock_images().0.note_float_module(handle)
+    }
+
+    fn log_read(&self, base: u64, line: &dyn Fn() -> String) {
+        self.shared.lock_images().0.log_read(base, line)
+    }
+
 }
 
 /// One game queue's live side: its recorder, its hole log and its CP operations (the reader's [`LiveCp`]).
@@ -5203,6 +5228,111 @@ mod tests {
         rx.recv_timeout(Duration::from_secs(5)).expect("a publish finished while the image store was locked");
         drop(images);
         assert!(r.arena.words.covers(BASE + 0x2000, 0x40), "the publish reached the word book");
+    }
+
+    /// A store that records every call it receives that `LockedImages` is to forward (the trait defaults would answer these without a record).
+    #[derive(Default)]
+    struct RecStore {
+        log: Arc<Mutex<Vec<String>>>,
+        /// What `texture_pre_draw_copy` answers: a refusal name, or a surface of the T#'s first dword.
+        refuse: Option<&'static str>,
+    }
+
+    impl ImageStore for RecStore {
+        fn texture(&mut self, _io: &mut Io<'_>, _t: &[u32; 8], _w: bool) -> Result<Surface, &'static str> {
+            Err("image_unresolved")
+        }
+        fn color_target(&mut self, _io: &mut Io<'_>, _r: &Regs, _s: u32) -> Result<Surface, &'static str> {
+            Err("image_unresolved")
+        }
+        fn depth_target(&mut self, _io: &mut Io<'_>, _r: &Regs) -> Result<Surface, &'static str> {
+            Err("image_unresolved")
+        }
+        fn sampler(&mut self, _s: &[u32; 4]) -> Result<vk::Sampler, &'static str> {
+            Err("sampler_unresolved")
+        }
+        fn written(&self, _base: u64) -> Option<Surface> {
+            None
+        }
+        fn texture_pre_draw_copy(&mut self, _io: &mut Io<'_>, t: &[u32; 8], uses: ImageUses) -> Result<Surface, &'static str> {
+            self.log.lock().push(format!("pre_draw_copy {:#x} {uses:?}", t[0]));
+            match self.refuse {
+                Some(n) => Err(n),
+                None => Ok(Surface { base: u64::from(t[0]), image: vk::Image::null(), view: vk::ImageView::null(), format: vk::Format::UNDEFINED, extent: vk::Extent3D::default(), aspect: vk::ImageAspectFlags::COLOR, image_aspect: vk::ImageAspectFlags::COLOR }),
+            }
+        }
+        fn mark_written_cover(&mut self, base: u64, lo: u32, hi: u32, layers: (u32, u32), must: super::super::images::Must) {
+            self.log.lock().push(format!("cover {base:#x} {lo} {hi} {layers:?} {must:?}"));
+        }
+        fn mark_written_levels(&mut self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) {
+            self.log.lock().push(format!("levels {base:#x} {lo} {hi} {layers:?}"));
+        }
+        fn census_names(&self) -> Vec<(&'static str, u64)> {
+            self.log.lock().push("census_names".to_string());
+            vec![("noted_t_uses", 3), ("noted_t_resource_level_0", 1)]
+        }
+        fn note_float_module(&mut self, handle: u64) {
+            self.log.lock().push(format!("float_module {handle:#x}"));
+        }
+        fn log_read(&self, base: u64, line: &dyn Fn() -> String) {
+            self.log.lock().push(format!("log_read {base:#x} {}", line()));
+        }
+    }
+
+    fn rec_locked(refuse: Option<&'static str>) -> (LockedImages, Arc<Mutex<Vec<String>>>, Rig) {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let r = Rig::with_images(true, Box::new(RecStore { log: log.clone(), refuse }));
+        let locked = LockedImages::new(r.queue.shared.clone(), 0);
+        (locked, log, r)
+    }
+
+    #[test]
+    fn live_locked_images_forward_the_write_cover_unchanged_for_every_form() {
+        use super::super::images::Must;
+        let (mut a, log, _r) = rec_locked(None);
+        let forms = [Must::Nothing, Must::Whole, Must::Rect { rect: (1, 2, 30, 40), extent: (64, 64) }, Must::Rect { rect: (0, 0, 64, 64), extent: (64, 64) }];
+        for (i, must) in forms.into_iter().enumerate() {
+            a.mark_written_cover(BASE + 0x100 * i as u64, 2, 3, (1, 4), must);
+        }
+        let got = log.lock().clone();
+        assert_eq!(got.len(), 4, "one record per call and no whole-surface call beside it: {got:?}");
+        assert_eq!(got[0], format!("cover {:#x} 2 3 (1, 4) Nothing", BASE));
+        assert_eq!(got[1], format!("cover {:#x} 2 3 (1, 4) Whole", BASE + 0x100));
+        assert_eq!(got[2], format!("cover {:#x} 2 3 (1, 4) Rect {{ rect: (1, 2, 30, 40), extent: (64, 64) }}", BASE + 0x200));
+        assert_eq!(got[3], format!("cover {:#x} 2 3 (1, 4) Rect {{ rect: (0, 0, 64, 64), extent: (64, 64) }}", BASE + 0x300));
+        // Must change nothing: the levels-only form still reaches the store as the levels call it always was.
+        a.mark_written_levels(BASE, 0, 0, (0, 1));
+        assert_eq!(log.lock().last().unwrap(), &format!("levels {BASE:#x} 0 0 (0, 1)"));
+    }
+
+    #[test]
+    fn live_locked_images_forward_the_pre_draw_copy_the_census_the_float_module_and_the_read_log() {
+        let (mut a, log, _r) = rec_locked(None);
+        let arena = super::super::issue::seam::fakes::OneRun { base: 0x1000, bytes: vec![0; 16], save_holes: Vec::new() };
+        let (mut rec, mut holes) = (super::super::issue::seam::fakes::NoteRecorder::default(), super::super::issue::seam::fakes::HoleList::default());
+        let mut io = Io { arena: &arena, rec: &mut rec, holes: &mut holes };
+        let s = a.texture_pre_draw_copy(&mut io, &[0x40, 0, 0, 0, 0, 0, 0, 0], ImageUses::default()).expect("the store's surface comes back");
+        assert_eq!(s.base, 0x40);
+        assert_eq!(a.census_names(), vec![("noted_t_uses", 3), ("noted_t_resource_level_0", 1)]);
+        a.note_float_module(0xabc);
+        a.log_read(0x77, &|| "fields".to_string());
+        let got = log.lock().clone();
+        assert_eq!(got.len(), 4, "{got:?}");
+        assert!(got[0].starts_with("pre_draw_copy 0x40 "), "{got:?}");
+        assert_eq!(got[1], "census_names");
+        assert_eq!(got[2], "float_module 0xabc");
+        assert_eq!(got[3], "log_read 0x77 fields");
+        a.release();
+    }
+
+    #[test]
+    fn live_locked_images_pass_the_stores_pre_draw_copy_refusal_through_by_name() {
+        let (mut a, log, _r) = rec_locked(Some("image_unresolved"));
+        let arena = super::super::issue::seam::fakes::OneRun { base: 0x1000, bytes: vec![0; 16], save_holes: Vec::new() };
+        let (mut rec, mut holes) = (super::super::issue::seam::fakes::NoteRecorder::default(), super::super::issue::seam::fakes::HoleList::default());
+        let mut io = Io { arena: &arena, rec: &mut rec, holes: &mut holes };
+        assert_eq!(a.texture_pre_draw_copy(&mut io, &[0x50, 0, 0, 0, 0, 0, 0, 0], ImageUses::default()), Err("image_unresolved"));
+        assert_eq!(log.lock().len(), 1, "the store was asked once");
     }
 
     #[test]

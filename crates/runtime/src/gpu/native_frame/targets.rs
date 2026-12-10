@@ -1129,6 +1129,7 @@ mod tests {
 
     #[test]
     fn a_written_colour_slot_decodes() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let mut r = Regs::new();
         color0(&mut r);
         let (t, _) = decode(&r, sel(&r)).unwrap();
@@ -1155,6 +1156,7 @@ mod tests {
 
     #[test]
     fn the_old_cores_slot_rule_holds() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let mut r = Regs::new();
         color0(&mut r);
         screen_scissor(&mut r, 3840, 2160);
@@ -1182,6 +1184,7 @@ mod tests {
 
     #[test]
     fn a_draw_with_no_attachment_takes_its_area_from_the_scissors() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let mut r = Regs::new();
         // The title's two draws: DB_DEPTH_CONTROL 0x007007f3 (stencil and Z enabled, every compare ALWAYS), no plane bound, 3840x2160.
         set(&mut r, 0x28800, 0x007007f3);
@@ -1216,6 +1219,7 @@ mod tests {
 
     #[test]
     fn a_draw_with_no_attachment_and_db_render_control_effect_bits_refuses_by_name() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let mut r = Regs::new();
         screen_scissor(&mut r, 3840, 2160);
         // Bits 4 to 6 only (the title's resummarize word 0x10 among them) leave it a plain draw.
@@ -1236,6 +1240,7 @@ mod tests {
 
     #[test]
     fn two_draws_with_one_attachless_area_are_one_pass_and_another_area_is_another() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let mut r = Regs::new();
         screen_scissor(&mut r, 3840, 2160);
         let a = decode(&r, ColorSelect::of(&r, 0)).unwrap().0;
@@ -1291,6 +1296,7 @@ mod tests {
 
     #[test]
     fn the_tests_that_can_reject_read_the_targets_planes() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let mut r = Regs::new();
         set(&mut r, 0x28040, 3);
         set(&mut r, 0x28044, 1);
@@ -1307,6 +1313,7 @@ mod tests {
 
     #[test]
     fn a_plane_only_bounds_tested_stays_bound() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let mut r = Regs::new();
         set(&mut r, 0x28040, 3);
         set(&mut r, 0x2801C, (511 << 16) | 1023);
@@ -1323,6 +1330,7 @@ mod tests {
 
     #[test]
     fn interior_holes_keep_their_place_and_aliases_refuse() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let mut r = Regs::new();
         color0(&mut r);
         // Slot 2 on another surface (R32_UINT, number type 4), slot 1 unwritten.
@@ -1363,6 +1371,7 @@ mod tests {
 
     #[test]
     fn slots_on_one_base_with_disjoint_slices_are_layers_of_one_array() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         // The game's G-buffer: slot n views slice n (SLICE_START n, SLICE_MAX n).
         let r = two_slots_one_base((1 << 13) | 1);
         let (t, _) = decode(&r, ColorSelect::of(&r, 0b11)).unwrap();
@@ -1376,6 +1385,7 @@ mod tests {
 
     #[test]
     fn slots_on_one_base_with_overlapping_slices_or_another_layout_still_refuse() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         // Slot 1 views slices 0 to 1, slot 0 slice 0: slice 0 is in both attachments.
         let r = two_slots_one_base(1 << 13);
         assert_eq!(decode(&r, ColorSelect::of(&r, 0b11)), Err(refusal::COLOR_SLOTS_ALIAS));
@@ -1387,6 +1397,7 @@ mod tests {
 
     #[test]
     fn an_unmapped_colour_format_is_named() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let mut r = Regs::new();
         color0(&mut r);
         // 16_16_16_16 with number type 2 (uscaled) is not admitted.
@@ -1396,6 +1407,7 @@ mod tests {
 
     #[test]
     fn depth_only_pass() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let mut r = Regs::new();
         // D32 + stencil 8 at 0x1102590000, 1024x512, depth test + write, no colour.
         set(&mut r, 0x28040, 3);
@@ -1427,6 +1439,7 @@ mod tests {
 
     #[test]
     fn a_plane_the_depth_view_makes_read_only_is_not_written() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let mut r = Regs::new();
         set(&mut r, 0x28040, 3);
         set(&mut r, 0x28044, 1);
@@ -1460,6 +1473,7 @@ mod tests {
     /// say the stencil plane is written (no read-only view): the named refusal stands, it is a feedback loop the game asks for.
     #[test]
     fn a_back_face_stencil_zero_with_a_write_mask_is_a_stencil_write() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let mut r = Regs::new();
         set(&mut r, 0x28040, 0xA000_0183);
         set(&mut r, 0x28044, 0x2000_0181);
@@ -1484,6 +1498,7 @@ mod tests {
 
     #[test]
     fn depth_clears_and_stencil_exports_and_msaa_refuse_by_name() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let mut r = Regs::new();
         color0(&mut r);
         set(&mut r, 0x28040, 3);
@@ -1679,6 +1694,7 @@ mod tests {
 
     #[test]
     fn equal_targets_are_one_pass_group() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let mut r = Regs::new();
         color0(&mut r);
         let a = decode(&r, sel(&r)).unwrap().0;
@@ -1757,6 +1773,7 @@ mod tests {
 
     #[test]
     fn the_field_table_is_one_row_per_id_and_every_field_fits_its_register() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let mut seen = std::collections::HashSet::new();
         for f in FIELDS {
             assert!(seen.insert(f.id), "{} twice", f.id);
@@ -1787,6 +1804,7 @@ mod tests {
     /// pair, a stencil export that needs a consumed stencil test) are checked by name in the tests after this one.
     #[test]
     fn every_refused_field_refuses_by_its_name_on_every_written_instance() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let special = ["ctx-0011", "ctx-0094", "ctx-0494", "ctx-0497", "ctx-0498", "ctx-1003", "ctx-1005", "ctx-1006"];
         let mut exercised = 0;
         for f in FIELDS {
@@ -1827,6 +1845,7 @@ mod tests {
 
     #[test]
     fn the_rows_with_a_format_pair_or_a_consumed_stencil_refuse_by_name() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         // ctx-0011 DECOMPRESS_ENABLE: refused with no attachment (`ATTACHLESS_DB_RENDER_CONTROL`), read as it was with one.
         let mut r = all_targets();
         set(&mut r, 0x28000, 1 << 12);
@@ -1889,6 +1908,7 @@ mod tests {
     /// that refuse only some values.
     #[test]
     fn an_inert_or_listed_field_changes_nothing_in_the_decode() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let base = all_targets();
         let want = decode(&base, all_sel(&base)).unwrap();
         let mut n = 0;
@@ -1929,6 +1949,7 @@ mod tests {
     /// The rows that refuse only beside another bit, and the slot or plane they look at.
     #[test]
     fn the_r6b_gates_act_beside_their_condition_and_only_on_what_the_draw_uses() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         // BLEND_BYPASS (INFO bit 16) with the blend off is the state the slot is in: admitted. With CB_BLENDn_CONTROL.ENABLE it refuses.
         let mut r = all_targets();
         or_bits(&mut r, 0x28C70, (1 << 16));
@@ -1994,6 +2015,7 @@ mod tests {
     /// The conditions the gates have: a field acts only on the surface or slot the draw uses.
     #[test]
     fn the_gates_look_only_at_what_the_draw_uses() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         // A slot the draw does not write: its field changes nothing.
         let mut r = all_targets();
         set(&mut r, 0x28808, 0x00CC0010);
@@ -2050,6 +2072,7 @@ mod tests {
     /// field, 1..11 named by Mesa and 12..15 unnamed, refuses on a written slot.
     #[test]
     fn sx_ps_downconvert_values_refuse_except_no_conversion() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         for slot in 0..8u32 {
             for v in 0..16u32 {
                 let mut r = all_targets();

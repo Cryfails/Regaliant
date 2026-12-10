@@ -525,6 +525,7 @@ mod tests {
 
     #[test]
     fn a_pair_in_the_base_instance_form_is_an_entry_of_its_own() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let (plain, based) = (vertex(None), vertex(Some(instance_sgpr(2))));
         let stage = |prepared| Stage { prepared, header: None };
         let ctx = |_: u32| 0;
@@ -546,6 +547,7 @@ mod tests {
 
     #[test]
     fn the_plain_form_record_is_what_the_stage_was_prepared_as() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         // Where it must change nothing: a plain draw's record is made of the stage's own spec, as before.
         let plain = vertex(None);
         let mut input = SavedInput::default();
@@ -598,6 +600,7 @@ mod tests {
 
     #[test]
     fn the_input_folder_reads_back_through_the_builders_own_readers() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let mut input = SavedInput::default();
         let mut program = sample();
         program.store_ids = NativeTags::from([NativeTag::Unformed(Unformed::SavedFrame)]);

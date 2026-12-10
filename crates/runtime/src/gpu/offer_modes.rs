@@ -193,12 +193,53 @@ pub fn set(m: Modes) -> &'static Modes {
 /// The device's modes, once the device exists; [`Modes::NONE`] before it.
 pub fn current() -> &'static Modes {
     static NONE: Modes = Modes::NONE;
+    #[cfg(test)]
+    if test_scope::no_device() {
+        return &NONE;
+    }
     MODES.get().unwrap_or(&NONE)
 }
 
 /// Whether the device's modes are known (a device exists): the refusals below apply only then, as `offer::current` does.
 pub fn known() -> bool {
+    #[cfg(test)]
+    if test_scope::no_device() {
+        return false;
+    }
     MODES.get().is_some()
+}
+
+/// Test builds only (no code in the shipping build): the device modes are one process-wide value that the first test to make a device
+/// sets for good, so a test whose result is a golden (a hash of translated words, a store key) must not read them as they happen to
+/// stand. [`test_scope::without_device`] makes this thread read none (as before any device exists) until the guard drops, whatever
+/// any device test did before or does meanwhile on its own thread; the device tests keep the process value they need.
+#[cfg(test)]
+pub(in crate::gpu) mod test_scope {
+    use std::cell::Cell;
+
+    thread_local! {
+        /// True: this thread reads no device modes; false: the process value.
+        static NO_DEVICE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(super) fn no_device() -> bool {
+        NO_DEVICE.with(|c| c.get())
+    }
+
+    /// Restores what the thread read before (a guard inside a guard keeps the outer one on drop).
+    pub struct Guard(bool);
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            NO_DEVICE.with(|c| c.set(self.0));
+        }
+    }
+
+    /// This thread reads [`super::Modes::NONE`] and an unknown device until the guard drops.
+    #[must_use = "the guard restores the modes when it drops"]
+    pub fn without_device() -> Guard {
+        Guard(NO_DEVICE.with(|c| c.replace(true)))
+    }
 }
 
 /// The named refusal of a module (its SPIR-V `spirv`) on this device, from the modes alone: its subgroup operations run after a
@@ -784,5 +825,24 @@ mod tests {
         b.limits.subgroup_size = 64;
         b.limits.max_subgroup_size = 64;
         assert_ne!(modes(&Offer::from_report(a), &everything_float()).digest(), modes(&Offer::from_report(b), &everything_float()).digest());
+    }
+
+    #[test]
+    fn a_test_guard_reads_no_device_modes_on_its_thread_and_gives_back_what_it_found() {
+        // (The process value is whatever a test that made a device left, if one ran: the guard never touches it, only what this thread reads.)
+        assert!(!test_scope::no_device());
+        {
+            let _outer = test_scope::without_device();
+            assert!(test_scope::no_device() && !super::known());
+            assert_eq!(*super::current(), Modes::NONE);
+            {
+                let _inner = test_scope::without_device();
+                assert!(!super::known());
+            }
+            assert!(test_scope::no_device() && !super::known(), "the inner guard leaves the outer one in force");
+            // Another thread has its own state: it reads the process value.
+            assert!(!std::thread::spawn(test_scope::no_device).join().unwrap());
+        }
+        assert!(!test_scope::no_device(), "the outer guard gives the process value back");
     }
 }

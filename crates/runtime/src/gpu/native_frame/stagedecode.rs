@@ -3571,6 +3571,7 @@ mod r8_tests {
     /// the field takes the value, refuses with the field's name otherwise, and a taken value changes nothing else of the spec.
     #[test]
     fn r8_pixel_stage_interface_context_rows_take_or_refuse_every_value() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let lane = lane();
         let base = iface_baseline();
         let mut regs = base.clone();
@@ -3629,6 +3630,7 @@ mod r8_tests {
     /// and the values that source defines (`def`); each taken value is one of them, and a value outside `def` is refused by the field's name.
     #[test]
     fn r8_every_taken_value_is_defined_by_the_fields_source() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let mut fmtr = Vec::new();
         for f in FIELDS {
             assert!(f.src.len() > 40, "{}: a source", f.row);
@@ -3675,6 +3677,7 @@ mod r8_tests {
     /// form refused: OFFSET 0x21 to 0x3F, and OFFSET 0x20 with FLAT_SHADE (RADV 23.1.0 `offset_to_ps_input`: the explicit form of parameter 0).
     #[test]
     fn r8_offset_0x20_with_flat_shade_is_the_passthrough_form_and_is_refused() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let lane = lane();
         let mut base = iface_baseline();
         let at = ((SPI_PS_IN_CONTROL - 0x28000) / 4) as usize;
@@ -3722,6 +3725,7 @@ mod r8_tests {
     /// a count of 32 reads the last word.
     #[test]
     fn r8_an_interpolant_count_above_32_is_refused_not_clamped() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let lane = lane();
         let mut regs = iface_baseline();
         for n in 33..64 {
@@ -3767,6 +3771,7 @@ mod r8_tests {
     /// TRAP_PRESENT passes both values (sh-0027, sh-0126) and keeps its bit for the translator's `s_trap` refusal.
     #[test]
     fn r8_stage_resource_registers_take_or_refuse_every_value() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let lane = lane();
         let base = iface_baseline();
         let want_ps = pixel(&lane, &base).unwrap();
@@ -3809,6 +3814,7 @@ mod r8_tests {
     /// is refused (`legacy_stage_enabled`) before any of them could matter.
     #[test]
     fn r8_legacy_stage_registers_are_not_read_and_the_stage_gate_refuses_their_use() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let lane = lane();
         let base = iface_baseline();
         let want_ps = pixel(&lane, &base).unwrap();
@@ -3846,6 +3852,7 @@ mod r8_tests {
     /// that is in force at a draw) are all taken, and the spec of the draw is the baseline's but for the fields the decode reads.
     #[test]
     fn r8_the_values_the_saves_write_are_taken() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let lane = lane();
         let write = |regs: &mut Regs, addr: u32, v: u32| {
             if addr >= 0x28000 {

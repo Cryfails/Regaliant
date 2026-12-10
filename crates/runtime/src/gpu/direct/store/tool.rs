@@ -1192,6 +1192,7 @@ mod tests {
 
     #[test]
     fn recipe_refusal_preserves_the_equal_spirv_count() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let (ok, reports, refusals) = source_report(true, false);
         assert!(!ok);
         assert!(reports.iter().any(|line| line == "A7 SPIRV same=1 differ=0"), "{reports:?}");
@@ -1201,6 +1202,7 @@ mod tests {
 
     #[test]
     fn an_unexplained_spirv_difference_refuses_a_valid_recipe() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let (ok, reports, refusals) = source_report(false, true);
         assert!(!ok);
         assert!(reports.iter().any(|line| line == "A7 SPIRV same=0 differ=1"), "{reports:?}");
@@ -1210,6 +1212,7 @@ mod tests {
 
     #[test]
     fn recipe_refusal_and_spirv_difference_are_both_reported() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let (ok, reports, refusals) = source_report(true, true);
         assert!(!ok);
         assert!(reports.iter().any(|line| line == "A7 SPIRV same=0 differ=1"), "{reports:?}");
@@ -1222,6 +1225,7 @@ mod tests {
 
     #[test]
     fn valid_recipe_and_equal_spirv_keep_the_build_rows() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let (ok, reports, refusals) = source_report(false, false);
         assert!(ok);
         assert!(refusals.is_empty());
@@ -1263,6 +1267,7 @@ mod tests {
 
     #[test]
     fn only_a_measured_compile_makes_a_second_set_of_spirv_objects_and_every_compile_drops_the_record() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         use std::cell::Cell;
         let root = Temp::new();
         let folder = Folder::new(&root.0, &identity()).unwrap();
@@ -1292,6 +1297,7 @@ mod tests {
 
     #[test]
     fn a_compile_that_stops_before_its_first_write_leaves_the_record() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let root = Temp::new();
         let folder = Folder::new(&root.0, &identity()).unwrap();
         fs::create_dir_all(&folder.dir).unwrap();
@@ -1421,6 +1427,7 @@ mod tests {
 
     #[test]
     fn native_pixel_lod_policy_ignores_preset_writes_and_early_auto() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         use crate::gpu::{shaders, tune};
         use crate::gpu::native_pass::direct::store_id::PresetWrites;
         use rdna::translate::{ImageDim, NumClass, ResSpec};
@@ -1497,6 +1504,7 @@ mod tests {
     /// and module on both devices, and a device that offers it keeps the spec it had.
     #[test]
     fn the_stencil_export_of_a_stored_program_follows_the_device_offer_as_the_live_decode_does() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         use crate::gpu::native_frame::{regs::Regs, stagedecode::{DeviceFacts, NativeStages}};
         use std::hash::{Hash, Hasher};
         let hash = |s: &rdna::translate::Spec| {
@@ -1561,6 +1569,7 @@ mod tests {
 
     #[test]
     fn native_pixel_inputs_use_registered_controls_or_refuse_by_name() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         use rdna::translate::PsInput;
         let root = Temp::new();
         // v_interp_mov_f32 v5, p0, attr0.w; exp mrt0 v5; s_endpgm
@@ -1594,6 +1603,7 @@ mod tests {
 
     #[test]
     fn native_pixel_inputs_follow_the_games_mapping_rule_over_saved_arrays() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         use rdna::translate::PsInput;
         // v_interp_mov_f32 v5, p0, attr0.w; exp mrt0 v5; s_endpgm
         let mut capture = captured_ps(vec![0xc8160302, 0xf8001801, 5, 0xbf810000], 0, 4, false, 0);
@@ -1665,6 +1675,7 @@ mod tests {
 
     #[test]
     fn registered_input_controls_are_compared_strictly_with_the_semantic_ones() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let _whole = crate::mem::test_state::whole();
         use rdna::translate::PsInput;
         // v_interp_mov_f32 v5, p0, attr0.w; exp mrt0 v5; s_endpgm
@@ -1758,6 +1769,7 @@ mod tests {
 
     #[test]
     fn a_32_bit_export_has_the_one_form_whatever_the_record_says() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let root = Temp::new();
         // EXP MRT0 with all four channels, done; s_endpgm: the registers it exports are never written, so the code says nothing of
         // the number type and the stage writes every class (`MRT_SPLIT`); the record's class (CB_COLOR0_INFO) and its origin
@@ -1777,6 +1789,7 @@ mod tests {
 
     #[test]
     fn canonical_ps_uses_registered_early_and_shader_output_types() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         use rspirv::{dr::Operand, spirv::{Decoration, ExecutionMode, Op, StorageClass}};
         let root = Temp::new();
         for (nibble, signedness) in [(4, None), (5, None), (6, None), (7, Some(0)), (8, Some(1))] {
@@ -1828,6 +1841,7 @@ mod tests {
 
     #[test]
     fn legacy_draw_variants_validate_then_coalesce_into_one_program() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let root = Temp::new();
         let code = vec![0xf8000890, 0, 0xbf810000];
         let mut variants = Vec::new();
@@ -1850,6 +1864,7 @@ mod tests {
 
     #[test]
     fn offline_stage_recipes_reload_with_the_pair_and_each_field_intact() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         use crate::gpu::{exec, shaders};
         use crate::gpu::native_pass::direct::store_id::{HeaderInputs, PixelInputs, RegisteredStage, StoreId, VertexInputs};
         use std::num::NonZeroU64;
@@ -1976,11 +1991,9 @@ mod tests {
 
     #[test]
     fn the_stores_record_leaves_the_translators_spirv_byte_equal() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         // (The module takes the device's modes (`offer_modes::current`, set once by any test that makes a device): the golden is the
-        // module with none, so the body runs in a child process no device test has touched.)
-        if !crate::mem::test_state::isolated(concat!(module_path!(), "::the_stores_record_leaves_the_translators_spirv_byte_equal")) {
-            return;
-        }
+        // module with none, which the guard above gives this thread whatever a device test in the process did.)
         // `GOLDEN` is `words_hash` of the module `spirv_code::module_code_for_objects` makes for these
         // programs, taken at d3b4c918 (before the store record existed). The sample is a lone
         // `s_endpgm`; the stores are dropped by the translator, so both modules are the same.
@@ -2006,6 +2019,7 @@ mod tests {
 
     #[test]
     fn the_kinds_row_names_each_stage_and_the_pair_flag() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let program = program_of(storing_code(), None);
         let source = Sources::check(&program).unwrap().sources.unwrap();
         assert_eq!(kinds_line(9, &source.recipes),
@@ -2019,6 +2033,7 @@ mod tests {
 
     #[test]
     fn a_tampered_mask_differs_on_reload_and_fails_without_repair() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let root = Temp::new();
         let folder = Folder::new(&root.0, &identity()).unwrap();
         let program = program_of(storing_code(), None);
@@ -2110,6 +2125,7 @@ mod tests {
 
     #[test]
     fn both_reload_paths_check_b004_before_reading_a_pixel_capture() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         use super::super::{BINARY_MAGIC_V4, put_bytes, put_u32, put_u64, seal};
         let root = Temp::new();
         let input = root.0.join("capture");

@@ -2287,6 +2287,8 @@ mod tests {
             let first_key = state.find_association(&first).unwrap();
             std::thread::scope(|threads| {
                 threads.spawn(|| with_capture(state, || {
+                    // (The worker is another thread: it reads no device modes either.)
+                    let _modes = crate::gpu::offer_modes::test_scope::without_device();
                     assert!(state.retain(&first, None, false).is_ok(), "a moved preparation keeps its association");
                     let other = prepare_registered(addr);
                     assert!(Arc::ptr_eq(&first.insts, &other.insts));
@@ -2475,6 +2477,7 @@ mod tests {
 
     #[test]
     fn armed_cold_decode_rechecks_its_registration() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let temp = super::super::store::tests::Temp::new();
         let memory = std::rc::Rc::new(GuestShaders::new());
         let state = test_state(&temp.0, 64, PAIRS);
@@ -2510,6 +2513,7 @@ mod tests {
 
     #[test]
     fn a_refused_header_keeps_busy_until_the_exact_header_arrives() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let memory = GuestShaders::new();
         let words = [0xbf810000];
         for recover in [false, true] {
@@ -2728,6 +2732,7 @@ mod tests {
 
     #[test]
     fn changed_bytes_after_generation_refusal_form_no_native_id() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let temp = super::super::store::tests::Temp::new();
         let memory = GuestShaders::new();
         let state = test_state(&temp.0, 64, PAIRS);
@@ -2837,6 +2842,7 @@ mod tests {
 
     #[test]
     fn identical_registration_repairs_an_unverified_native_copy() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let temp = super::super::store::tests::Temp::new();
         let memory = GuestShaders::new();
         let state = test_state(&temp.0, 64, PAIRS);
@@ -2885,6 +2891,7 @@ mod tests {
 
     #[test]
     fn cpu_repeat_records_the_pair_after_emission() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let temp = super::super::store::tests::Temp::new();
         let (state, stage) = fixture(&temp.0);
         let pair = full_indexed_draw(state, &stage);
@@ -2899,6 +2906,7 @@ mod tests {
 
     #[test]
     fn card_repeat_carries_the_capture_flag_and_pair() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let temp = super::super::store::tests::Temp::new();
         let (state, stage) = fixture(&temp.0);
         let pair = full_indexed_draw(state, &stage);
@@ -2915,6 +2923,7 @@ mod tests {
 
     #[test]
     fn batched_draw_records_an_open_and_accepted_append() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let temp = super::super::store::tests::Temp::new();
         let (state, stage) = fixture(&temp.0);
         let pair = full_indexed_draw(state, &stage);
@@ -2962,6 +2971,7 @@ mod tests {
 
     #[test]
     fn cap_sites_and_high_water_are_published_in_the_manifest() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let temp = super::super::store::tests::Temp::new();
         let (state, stage) = fixture_with_limits(&temp.0, 1, 1);
         let pair = full_indexed_draw(state, &stage);
@@ -3001,6 +3011,7 @@ mod tests {
 
     #[test]
     fn capture_tables_skip_the_boots_compute_registrations() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let temp = super::super::store::tests::Temp::new();
         let (state, stage) = fixture_with_limits(&temp.0, 1, 1);
         let compute_addr = stage.addr + 0x100;
@@ -3020,6 +3031,7 @@ mod tests {
 
     #[test]
     fn worker_wrappers_for_the_same_registration_reuse_the_retained_pair() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let temp = super::super::store::tests::Temp::new();
         let (state, stage) = fixture(&temp.0);
         let pair = full_indexed_draw(state, &stage);

@@ -1500,6 +1500,7 @@ mod tests {
 
     #[test]
     fn the_build_refuses_what_it_cannot_prove_by_name() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let ok = |rsrc2, local| name(lower(&capture(rsrc2, local), true, None));
         assert_eq!(ok(rsrc2(2, 0), [64, 1, 1]), "");
         assert_eq!(ok(rsrc2(2, 0), [64, 16, 2]), refusal::WORKGROUP_OVER_LIMIT);
@@ -1524,6 +1525,7 @@ mod tests {
 
     #[test]
     fn a_lowered_program_has_the_uniform_sgpr_block_and_a_compute_layout() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let lowered = lower(&capture(rsrc2(2, 0), [64, 1, 1]), true, None).ok().unwrap();
         let program = &lowered.program;
         // One binding: the uniform SGPR block, a compute-stage uniform buffer, no push constant.
@@ -1549,6 +1551,7 @@ mod tests {
 
     #[test]
     fn the_wave_size_is_part_of_the_translation() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let cap = capture(rsrc2(2, 0), [64, 1, 1]);
         let (w64, w32) = (lower(&cap, true, None).ok().unwrap(), lower(&cap, false, None).ok().unwrap());
         assert!(w64.program.wave64().unwrap() && !w32.program.wave64().unwrap());
@@ -1557,6 +1560,7 @@ mod tests {
 
     #[test]
     fn a_resource_list_of_the_wrong_length_refuses_and_an_empty_one_fits_a_program_without_resources() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let cap = capture(rsrc2(2, 0), [64, 1, 1]);
         let image = ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false };
         assert_eq!(name(lower(&cap, true, Some(&[image]))), refusal::RESOURCE_SPEC_COUNT);
@@ -1565,6 +1569,7 @@ mod tests {
 
     #[test]
     fn the_program_record_round_trips_and_refuses_a_flipped_byte() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let lowered = lower(&capture(rsrc2(2, 0), [64, 1, 1]), true, None).ok().unwrap();
         let bytes = lowered.program.encode().unwrap();
         assert_eq!(ComputeProgram::decode(&bytes).unwrap(), lowered.program);
@@ -1581,6 +1586,7 @@ mod tests {
 
     #[test]
     fn the_store_folder_round_trips_and_loads_into_the_index_by_content_hash() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let dir = std::env::temp_dir().join(format!("ds-compute-store-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let cap = capture(rsrc2(2, 0), [64, 1, 1]);
@@ -1618,6 +1624,7 @@ mod tests {
     /// COMPUTE_PGM_RSRC1 and the highest VGPR its stored code names, made when the program is added.
     #[test]
     fn a_stored_programs_facts_hold_its_header_rsrc1_and_the_highest_vgpr_its_code_names() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         const END: u32 = 0xBF81_0000;
         // v_mov_b32 v9, v2 (VOP1 op 1) and v_movrels_b32 v5, v7 (VOP1 op 67: the relative form names its bases).
         let mov = 0x7E00_0000 | 9 << 17 | 1 << 9 | (256 + 2);
@@ -1650,6 +1657,7 @@ mod tests {
     /// (`Spec::vgprs`), and a program with an M0-relative access is refused by name where the two readings tell its allocation apart.
     #[test]
     fn a_stored_programs_spec_holds_its_headers_vgpr_allocation_and_a_relative_program_needs_both_readings_to_agree() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         const END: u32 = 0xBF81_0000;
         let mov = 0x7E00_0000 | 9 << 17 | 1 << 9 | (256 + 2);
         let movrels = 0x7E00_0000 | 5 << 17 | 67 << 9 | (256 + 7);
@@ -1676,6 +1684,7 @@ mod tests {
 
     #[test]
     fn two_headers_for_one_content_hash_are_ambiguous_by_name() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let mut index = ComputeIndex::new();
         let a = lower(&capture(rsrc2(2, 0), [64, 1, 1]), true, None).ok().unwrap();
         let b = lower(&capture(rsrc2(3, 0), [64, 1, 1]), true, None).ok().unwrap();
@@ -1690,6 +1699,7 @@ mod tests {
 
     #[test]
     fn a_stored_programs_resource_list_is_read_from_its_recipe_rows_as_the_lowering_made_it() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         // S4: the load does not lower again, so the list the index takes must be the one the lowering made.
         for specs in [Some(vec![buffer(20, 4), buffer(20, 4)]), None] {
             let Ok(lowered) = lower(&loop_capture(), true, specs.as_deref()) else { continue };
@@ -1709,6 +1719,7 @@ mod tests {
 
     #[test]
     fn the_dispatchs_own_header_picks_among_two_stored_headers_and_no_equal_header_is_named() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         use crate::gpu::native_frame::regs::{Regs, Space};
         let mut index = ComputeIndex::new();
         let a = lower(&capture(rsrc2(2, 0), [64, 1, 1]), true, None).ok().unwrap();
@@ -1741,6 +1752,7 @@ mod tests {
 
     #[test]
     fn the_census_counts_by_name() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let mut census = Census::default();
         census.note(&lower(&capture(rsrc2(2, 0), [64, 1, 1]), true, None));
         census.note(&lower(&capture(rsrc2(17, 0), [64, 1, 1]), true, None));
@@ -1789,6 +1801,7 @@ mod tests {
 
     #[test]
     fn a_loop_free_program_has_no_watchdog_and_one_written_buffer() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let cap = ComputeCapture::new(object_header(0x8, [1, 1, 1]), &STORE_CODE, 0x1).unwrap();
         let lowered = lower(&cap, true, Some(&[buffer(0, 0)])).ok().unwrap();
         assert_eq!(lowered.program.watchdog, None);
@@ -1805,6 +1818,7 @@ mod tests {
     #[test]
     #[cfg(not(feature = "loop-watchdog"))]
     fn a_program_with_a_loop_has_no_watchdog_in_a_default_build() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let lowered = lower(&loop_capture(), true, Some(&[buffer(20, 4), buffer(20, 4)])).ok().unwrap();
         let program = &lowered.program;
         assert_eq!(program.watchdog, None);
@@ -1846,6 +1860,7 @@ mod tests {
 
     #[test]
     fn the_resource_facts_are_part_of_the_program_and_two_of_them_make_the_lookup_ambiguous() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let a = lower(&loop_capture(), true, Some(&[buffer(20, 4), buffer(20, 4)])).ok().unwrap();
         let b = lower(&loop_capture(), true, Some(&[buffer(20, 4), buffer(21, 4)])).ok().unwrap();
         assert_eq!(a.program.cs.code_hash, b.program.cs.code_hash);
@@ -1861,6 +1876,7 @@ mod tests {
 
     #[test]
     fn the_dispatchs_own_resource_specs_choose_among_the_programs_of_one_id() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let a = lower(&loop_capture(), true, Some(&[buffer(20, 4), buffer(20, 4)])).ok().unwrap();
         let b = lower(&loop_capture(), true, Some(&[buffer(21, 4), buffer(20, 4)])).ok().unwrap();
         let mut index = ComputeIndex::new();
@@ -1889,6 +1905,7 @@ mod tests {
 
     #[test]
     fn one_program_under_two_record_ids_is_one_answer_and_other_resource_facts_are_not() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         // The same code and facts recorded under two raw headers (the pointer-like header word differs): two ids.
         let with_word = |word: u32| header(&[(REG_PGM_LO, 0), (REG_PGM_LO + 1, 0), (0x22a, word), (0x212, 0x402c_0000), (REG_RSRC2, 0x4), (0x228, 0),
             (REG_NUM_THREAD_X, 1), (REG_NUM_THREAD_X + 1, 1), (REG_NUM_THREAD_X + 2, 1)]);
@@ -1910,6 +1927,7 @@ mod tests {
 
     #[test]
     fn records_that_differ_only_in_a_header_register_the_translation_never_reads_are_one_program_to_the_lookup() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let a = lower(&loop_capture(), true, Some(&[buffer(20, 4), buffer(20, 4)])).ok().unwrap();
         // The game's own header held another value of a user-data register: another record id, the same program.
         let mut other = a.program.clone();
@@ -1930,6 +1948,7 @@ mod tests {
 
     #[test]
     fn a_program_without_a_shader_object_is_built_from_its_dispatch_registers_and_says_so() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let cap = ComputeCapture::from_dispatch_registers(&EBOOT_CODE, 0x402c_0000, 0x90, [64, 1, 1]).unwrap();
         assert!(cap.from_registers);
         assert_eq!(cap.modifier, 0);
@@ -1964,6 +1983,7 @@ mod tests {
 
     #[test]
     fn a_shape_round_trips_through_its_file_and_names_its_resources() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let shape = ComputeShape { capture: loop_capture(), wave64: true, resources: vec![buffer(20, 4), buffer(20, 4)], addresses: false };
         assert_eq!(ComputeShape::decode(&shape.encode().unwrap()).unwrap(), shape);
         let other = ComputeShape { resources: vec![buffer(20, 4), buffer(21, 4)], ..shape.clone() };
@@ -1997,6 +2017,7 @@ mod tests {
 
     #[test]
     fn the_index_answers_the_dispatch_consumers_lookup_with_the_programs_object_and_bindings() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         use crate::gpu::native_frame::compute::ComputeStore as Seam;
         let lowered = lower(&loop_capture(), true, Some(&[buffer(20, 4), buffer(20, 4)])).ok().unwrap();
         let mut index = ComputeIndex::new();
@@ -2288,6 +2309,7 @@ mod tests {
 
     #[test]
     fn the_title_program_lowered_by_the_t_sharp_types_has_one_binding_per_resource() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let cap = ComputeCapture::new(title_header(), &TITLE_CODE, 1).unwrap();
         assert_eq!(cap.code_hash, 0x645f_9da5_69b6_ccbe);
         // As built before: the second resource a 2D-or-3D pair, which the translator gives two bindings.
@@ -2324,6 +2346,7 @@ mod tests {
     /// ring's device address), and the plain form refuses the program by the name it always had.
     #[test]
     fn a_bindless_program_with_an_image_table_lowers_and_the_plain_form_refuses_it_by_name() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let cap = ComputeCapture::new(header(&regs(rsrc2(8, 0), [64, 1, 1])), &table_code(), 0x12).unwrap();
         let specs = [ResSpec::Global, ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false }, buffer(0, 0)];
         assert_eq!(name(lower_in(&cap, true, Some(&specs), false)), refusal::IMAGE_TABLE);
@@ -2361,6 +2384,7 @@ mod tests {
     /// Rows proof-0133, proof-0135 and proof-0136: each refusal is raised for its own cause.
     #[test]
     fn a_translator_warning_a_missing_spec_and_a_block_that_is_not_the_sgpr_block_each_refuse_by_their_own_name() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         use crate::gpu::lane_probe::asm;
         // proof-0136: s_getreg_b32 reads a hardware register the translation does not model and warns ("returns 0"); a compute
         // translation with a warning is refused by name, and the same program without that instruction lowers.

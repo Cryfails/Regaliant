@@ -813,6 +813,7 @@ mod tests {
 
     #[test]
     fn a_fresh_folder_builds_every_program_then_writes_the_key_and_the_record() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let fx = Fixture::new(3);
         let mut fake = fx.fake();
         let outcome = run(&fx.env(), &mut fake);
@@ -837,6 +838,7 @@ mod tests {
 
     #[test]
     fn a_matching_key_and_a_valid_record_change_nothing() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let fx = Fixture::new(2);
         assert!(run(&fx.env(), &mut fx.fake()).ready);
         let before = metadata_of(&fx.folder.dir);
@@ -856,6 +858,7 @@ mod tests {
 
     #[test]
     fn a_store_with_no_key_and_matching_binaries_is_adopted_without_rebuilding() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let fx = Fixture::new(2);
         let mut fake = fx.fake();
         // As the tool's build leaves it: binaries and identity, no key, no record.
@@ -888,6 +891,7 @@ mod tests {
 
     #[test]
     fn a_key_mismatch_rebuilds_the_whole_store_once_then_rewrites_the_key() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let fx = Fixture::new(3);
         assert!(run(&fx.env(), &mut fx.fake()).ready);
         let live = fs::read_to_string(fx.key()).unwrap();
@@ -907,6 +911,7 @@ mod tests {
 
     #[test]
     fn a_malformed_key_rebuilds_and_names_it() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let fx = Fixture::new(1);
         assert!(run(&fx.env(), &mut fx.fake()).ready);
         fs::write(fx.key(), "garbage").unwrap();
@@ -937,6 +942,7 @@ mod tests {
 
     #[test]
     fn a_key_that_cannot_be_read_skips_the_load() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let fx = Fixture::new(1);
         assert!(run(&fx.env(), &mut fx.fake()).ready);
         fs::remove_file(fx.key()).unwrap();
@@ -949,6 +955,7 @@ mod tests {
 
     #[test]
     fn a_busy_writer_skips_the_load_on_a_mismatch_and_not_on_a_match() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let fx = mismatched(2);
         let other = Folder { dir: fx.folder.dir.clone(), identity: fx.folder.identity.clone() };
         let _held = other.lock_writer().unwrap();
@@ -964,6 +971,7 @@ mod tests {
 
     #[test]
     fn an_unreadable_manifest_skips_the_load_on_a_mismatch() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let fx = mismatched(1);
         let manifest = fx.input.join("manifest.txt");
         fs::remove_file(&manifest).unwrap();
@@ -977,6 +985,7 @@ mod tests {
 
     #[test]
     fn a_build_that_fails_in_a_rebuild_skips_the_load_and_keeps_the_old_key() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let fx = mismatched(3);
         let stale = fs::read_to_string(fx.key()).unwrap();
         let mut fake = fx.fake();
@@ -990,6 +999,7 @@ mod tests {
 
     #[test]
     fn a_failed_verify_in_a_rebuild_skips_the_load() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         struct Bad(Fake);
         impl Backend for Bad {
             fn build(&mut self, entry: &Entry) -> Result<(), String> { self.0.build(entry) }
@@ -1003,6 +1013,7 @@ mod tests {
 
     #[test]
     fn rebuild_off_turns_a_mismatch_into_a_refusal_that_skips_the_load() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let fx = mismatched(1);
         let env = Env { rebuild: false, ..fx.env() };
         let outcome = run(&env, &mut Fake::default());
@@ -1015,6 +1026,7 @@ mod tests {
 
     #[test]
     fn the_translator_gate_and_a_missing_live_identity_skip_a_mismatched_load() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let fx = mismatched(1);
         skipped(&run(&Env { gate: Some("translator_switch"), ..fx.env() }, &mut fx.fake()), "translator_switch");
         skipped(&run(&Env { gate: Some("spirv_nonce_set"), ..fx.env() }, &mut fx.fake()), "spirv_nonce_set");
@@ -1026,6 +1038,7 @@ mod tests {
 
     #[test]
     fn a_refused_program_or_family_writes_no_record_and_shows_ready_zero() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let fx = Fixture::new(2);
         // A manifest whose counts do not add up: the family is incomplete.
         let text = fs::read_to_string(fx.input.join("manifest.txt")).unwrap().replacen("draws=1", "draws=2", 1);
@@ -1050,6 +1063,7 @@ mod tests {
 
     #[test]
     fn deleting_one_bin_rebuilds_exactly_that_program_and_rewrites_the_record() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let fx = Fixture::new(3);
         assert!(run(&fx.env(), &mut fx.fake()).ready);
         let before = fs::read_to_string(fx.record()).unwrap();
@@ -1071,6 +1085,7 @@ mod tests {
 
     #[test]
     fn a_broken_seal_a_stale_sum_or_a_changed_file_means_finish() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let fx = Fixture::new(2);
         assert!(run(&fx.env(), &mut fx.fake()).ready);
         let good = fs::read_to_string(fx.record()).unwrap();
@@ -1103,6 +1118,7 @@ mod tests {
 
     #[test]
     fn an_unreadable_record_is_a_refusal_not_an_absent_record() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let fx = Fixture::new(1);
         assert!(run(&fx.env(), &mut fx.fake()).ready);
         fs::remove_file(fx.record()).unwrap();
@@ -1119,6 +1135,7 @@ mod tests {
 
     #[test]
     fn another_drivers_folder_is_counted_not_touched() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let fx = Fixture::new(1);
         let other = fx.folder.dir.parent().unwrap().join("other-driver-3");
         fs::create_dir_all(&other).unwrap();

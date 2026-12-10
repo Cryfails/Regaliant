@@ -2,6 +2,7 @@
 
 pub mod defer;
 pub mod framewatch;
+pub mod import_type;
 pub mod pbin;
 pub mod present;
 pub mod sharpen;
@@ -2548,12 +2549,13 @@ impl Ctx {
             let buf = self.device.create_buffer(&bi, None).map_err(|e| format!("vkCreateBuffer: {e}"))?;
             let req = self.device.get_buffer_memory_requirements(buf);
             let bits = req.memory_type_bits & props.memory_type_bits;
-            let hv = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
-            let ty = self.memory_type(bits, hv | vk::MemoryPropertyFlags::HOST_CACHED).or_else(|| self.memory_type(bits, hv));
-            let ty = if coherent_only { ty } else { ty.or_else(|| self.memory_type(bits, vk::MemoryPropertyFlags::empty())) };
-            let Some(ty) = ty else {
-                self.device.destroy_buffer(buf, None);
-                return Err(if coherent_only { "import_not_coherent".to_string() } else { format!("no memory type for imported host memory (bits {bits:#x})") });
+            // The choice is the pure rule `import_type::import_memory_type` over the reported types and bits.
+            let ty = match import_type::import_memory_type(&self.mem_props, bits, coherent_only) {
+                Ok(ty) => ty,
+                Err(refusal) => {
+                    self.device.destroy_buffer(buf, None);
+                    return Err(refusal.text(bits));
+                }
             };
             if self.sim_host_fails(ty, size) {
                 self.device.destroy_buffer(buf, None);

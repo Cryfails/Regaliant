@@ -16,6 +16,8 @@ pub mod barrier;
 pub mod gputime;
 pub mod report;
 pub mod sched;
+#[cfg(test)]
+mod sched_tests;
 pub mod seam;
 pub mod taint;
 

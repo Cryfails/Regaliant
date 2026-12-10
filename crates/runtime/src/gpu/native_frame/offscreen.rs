@@ -5,18 +5,19 @@
 //! [`pattern_picture`], which makes a display-format image on the device, fills it with the hole pattern and reads
 //! it back through the recorder (the same read back the final copy of a drawn display buffer takes).
 //!
-//! The display format word (`meta.txt frame.<i>.display`, the video-out pixel format as the title set it): its
-//! colour space bits (bits 32 to 47) are zero for the title's SDR format (`0x8100000022000000`) and set for an HDR
-//! one (`0x8100070422000000`, PQ-encoded BT.2020; `videoout::is_hdr_format`). The SDR word proves that the buffer holds the
-//! values the display shows, so the conversion to the PNG is the format's own channel scaling and nothing else. Only the
-//! words in `PROVEN_WORDS` are proven (whole, not by their colour space bits alone); any other word, the HDR one
-//! included, is not proven here: the transfer is the hole `display_transfer`, not a guess.
+//! The display format word (`meta.txt frame.<i>.display`, the video-out pixel format as the title set it) is decoded by field in
+//! [`display_word`] (sources and refusals named there): the layout it names must be the image's, and the transfer decides whether the
+//! buffer holds the values the display shows, so the conversion to the PNG is the format's own channel scaling and nothing else. A
+//! value of a field that no source defines is the hole `display_transfer:<field>`, not a guess.
 
 use super::images::SharedPlacer;
 use super::issue::barrier::VkRecorder;
 use super::issue::seam::Area;
 use crate::gpu::vk::ctx;
 use ash::vk;
+
+mod display_word;
+pub use display_word::{decode, decode_sdk32, Decoded, Field, Transfer};
 
 /// The channel order of a display buffer's pixels as the device holds them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,34 +51,16 @@ impl DisplayLayout {
     }
 }
 
-/// The display format words the title is proven to register, each with the channel layout the device image under it holds. This is the
-/// one list; every other word is refused `display_transfer` (the transfer, and what the low part of the word means, are not proven).
-///  - `0x8100000022000000`: the SDR word. Proof: it is the word of all 1802 registration lines of the saved boots and of every saved
-///    display dump (`dump-display-f3.txt`: 2248 lines naming it), and in each dump that names the image format (1663) the display
-///    image under it is `A2B10G10R10_UNORM_PACK32`. Its colour space bits 32..47 are zero (`videoout::is_hdr_format`).
-/// A word is added here only with that evidence: its full 64 bits and the layout the title's image under it has. The HDR word
-/// (`0x8100070422000000`, PQ-encoded BT.2020) and any word with another low part are not in the list.
-pub const PROVEN_WORDS: [(u64, DisplayLayout); 1] = [(0x8100_0000_2200_0000, DisplayLayout::A2B10G10R10)];
-
-/// The channel layout the proven word `format_word` names; None: the word is not proven.
-pub fn proven_layout(format_word: u64) -> Option<DisplayLayout> {
-    PROVEN_WORDS.iter().find(|(w, _)| *w == format_word).map(|(_, l)| *l)
+/// Whether a display buffer of image format `image` shows under the format word `word` on a device that offers the swapchain colour
+/// spaces `offered`: the word is decoded by field ([`display_word`]: every field value has its source or is refused by the field's
+/// name, `display_transfer:<field>`), the image's layout must be the one the word names, an SDR word is shown as it is and an HDR one
+/// only where the device offers `HDR10_ST2084_EXT`. The one decision of the live present and the final copy.
+pub fn display_for(word: u64, image: vk::Format, offered: &[vk::ColorSpaceKHR]) -> Result<DisplayLayout, Field> {
+    display_word::decide(word, image, offered).map(|d| d.layout)
 }
 
-/// Whether the display format word proves that the buffer holds display values: it is one of `PROVEN_WORDS`, whole (an SDR word
-/// with another low part, and the HDR word, are not).
-pub fn transfer_proven(format_word: u64) -> bool {
-    proven_layout(format_word).is_some()
-}
-
-/// Whether the word proves the transfer of an image of `format`: the word is proven and the layout its low part names is the layout of
-/// the image's format (a proven word over an image of another layout is not proven: `display_transfer`).
-pub fn transfer_proven_for(format_word: u64, format: vk::Format) -> bool {
-    match (proven_layout(format_word), DisplayLayout::of(format)) {
-        (Some(w), Some(f)) => w == f,
-        _ => false,
-    }
-}
+/// The colour spaces the final copy's picture can show: the PNG has no swapchain, so only the SDR one.
+pub const PICTURE_SPACES: [vk::ColorSpaceKHR; 1] = [vk::ColorSpaceKHR::SRGB_NONLINEAR];
 
 #[inline]
 fn to8(v: u32) -> u8 {
@@ -220,29 +203,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_title_sdr_word_proves_the_transfer_and_the_hdr_word_does_not() {
-        assert!(transfer_proven(0x8100_0000_2200_0000));
-        assert!(!transfer_proven(0x8100_0704_2200_0000));
-    }
-
-    #[test]
-    fn the_proven_words_are_one_list_and_a_word_is_proven_whole() {
-        assert_eq!(PROVEN_WORDS, [(0x8100_0000_2200_0000, DisplayLayout::A2B10G10R10)]);
-        assert_eq!(proven_layout(0x8100_0000_2200_0000), Some(DisplayLayout::A2B10G10R10));
-        // Zero colour space bits are not enough: another low part, another high part, zero and all ones are not proven.
-        for word in [0x8100_0000_2200_0001u64, 0x8100_0000_2300_0000, 0x8100_0000_0000_0000, 0x8000_0000_2200_0000, 0, u64::MAX, 0x8100_0704_2200_0000] {
-            assert_eq!(proven_layout(word), None, "{word:#018x}");
-            assert!(!transfer_proven(word), "{word:#018x}");
-            assert!(!transfer_proven_for(word, vk::Format::A2B10G10R10_UNORM_PACK32), "{word:#018x}");
-        }
+    fn the_saved_word_passes_under_its_layout_and_the_hdr_word_does_not() {
+        let sdr = [vk::ColorSpaceKHR::SRGB_NONLINEAR];
+        assert_eq!(display_for(0x8100_0000_2200_0000, vk::Format::A2B10G10R10_UNORM_PACK32, &sdr), Ok(DisplayLayout::A2B10G10R10));
+        assert_eq!(display_for(0x8100_0704_2200_0000, vk::Format::A2B10G10R10_UNORM_PACK32, &PICTURE_SPACES), Err(Field::HdrNotOffered));
     }
 
     #[test]
     fn the_words_layout_is_cross_checked_against_the_images_layout() {
         let sdr = 0x8100_0000_2200_0000;
-        assert!(transfer_proven_for(sdr, vk::Format::A2B10G10R10_UNORM_PACK32));
         for other in [vk::Format::A2R10G10B10_UNORM_PACK32, vk::Format::R8G8B8A8_UNORM, vk::Format::B8G8R8A8_UNORM, vk::Format::R16G16B16A16_SFLOAT, vk::Format::UNDEFINED] {
-            assert!(!transfer_proven_for(sdr, other), "{other:?}");
+            assert_eq!(display_for(sdr, other, &PICTURE_SPACES), Err(Field::ImageFormat), "{other:?}");
+        }
+        // Another word is refused by its field whatever the image is.
+        for word in [0x8100_0000_2200_0001u64, 0x8100_0000_2300_0000, 0x8100_0000_0000_0000, 0x8000_0000_2200_0000, 0, u64::MAX] {
+            assert!(display_for(word, vk::Format::A2B10G10R10_UNORM_PACK32, &PICTURE_SPACES).is_err(), "{word:#018x}");
         }
     }
 

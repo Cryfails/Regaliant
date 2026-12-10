@@ -74,6 +74,12 @@ impl Counts {
     pub(super) fn on(&self) -> bool {
         self.on
     }
+
+    /// Tests of other modules of the store: whether this store keeps its counts, whatever the census flag says.
+    #[cfg(test)]
+    pub(super) fn set_on(&mut self, on: bool) {
+        self.on = on;
+    }
 }
 
 /// Where the newest bytes of one layer of a surface are.

@@ -237,6 +237,9 @@ pub mod name {
     /// modules, once each, of the frame's draws and dispatches whose f32 denormals were left to the device (`spirv_code::denorm32_left`). The
     /// same row, from the same name, is counted at module load and in a store build's output (`rdna::translate::floatmode::refusal`).
     pub const FLOAT_DENORM32_DEVICE_CHOICE: &str = rdna::translate::floatmode::refusal::DENORM32_DEVICE_CHOICE;
+    /// Census count, never a refusal (owner G391): the pre-draw plane copies the frame's draws sampled instead of the depth or stencil plane they
+    /// also write (`standin::PREDRAW_COPY`).
+    pub const TEXTURE_IS_TARGET_PREDRAW_COPY: &str = super::standin::PREDRAW_COPY;
 }
 
 /// The census tool (`--native-replay`) asks every image store for its frame's guest-sync counts (`guestsync::Counts`); the game never calls this,
@@ -1415,6 +1418,7 @@ impl ImageStore for NativeImages {
             (name::NOTED_T_RESOURCE_LEVEL_0_COMMANDS, self.rl_cmds.borrow().len() as u64),
             (name::NOTED_T_USES, self.rl_uses[1].get()),
             (name::FLOAT_DENORM32_DEVICE_CHOICE, self.float_left.len() as u64),
+            (name::TEXTURE_IS_TARGET_PREDRAW_COPY, self.stand.predraw),
         ]
     }
 
@@ -1785,6 +1789,7 @@ impl ImageStore for NativeImages {
         self.rl_uses = Default::default();
         self.rl_cmds.get_mut().clear();
         self.float_left.clear();
+        self.stand.predraw = 0;
         self.frame_no += 1;
         // The frame that ended is finished (its final submit completed): the slots it was the last user of are free.
         if let Some(mut table) = super::bindless::existing() {

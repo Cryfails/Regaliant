@@ -22,6 +22,8 @@ use super::*;
 
 /// The plane a draw samples and writes cannot be copied (the copy goes through a buffer, which needs the same texel size on both sides).
 pub const PLANE_COPY_UNAVAILABLE: &str = "texture_is_target:depth_written:plane_copy_unavailable";
+/// Census count, never a refusal: the plane copies a draw sampled instead of the plane it also writes (`pre_draw_copy`), one per copy made.
+pub const PREDRAW_COPY: &str = "texture_is_target:predraw_copy";
 
 /// The state of the stand-ins: off unless `--run-all`.
 #[derive(Default)]
@@ -32,6 +34,9 @@ pub(super) struct State {
     /// A counter that grows with every recorded or noted write: a side image copied at an earlier value is stale.
     pub epoch: u64,
     pub side: HashMap<SideKey, Side>,
+    /// The frame's census count of the pre-draw plane copies a draw sampled (`pre_draw_copy`, row `texture_is_target:predraw_copy`): kept only
+    /// when the census tool asked, from zero each frame (`begin_frame`).
+    pub predraw: u64,
 }
 
 /// A reader's own image of a surface: what the reader describes, at the surface's base.
@@ -142,16 +147,21 @@ impl NativeImages {
         self.side_texture(io, &s, "texture_is_target")
     }
 
-    /// A read of a plane of the depth target the draw also writes, proved sound by the draw (`draw::own_plane`): the reader's own image,
+    /// A read of a plane of the depth target the draw also writes (`draw::own_plane`, every such plane): the reader's own image,
     /// copied from the plane now (before the draw's rendering instance begins; the recorder orders the copy before the draw's own use of the
     /// target). The strict decode of the T# (no face-value words), no stand-in note and no taint: the copy is the plane's bytes as the
-    /// draw's first fragment finds them, which the proof says is what every read of the draw finds. A plane the copy cannot hold (the texel
-    /// sizes differ, so `copy_plane` copied nothing) is refused: an image made from the arena would not be the plane.
+    /// draw's first fragment finds them, the best evidence of the value a read of the plane has (on the console it races the depth block's
+    /// cache and has none; owner G391). A plane the copy cannot hold (the texel sizes differ, so `copy_plane` copied nothing) is refused:
+    /// an image made from the arena would not be the plane. One census count (`PREDRAW_COPY`) per copy; the copy is one `vkCmdCopyImageToBuffer`
+    /// and one `vkCmdCopyBufferToImage` over the plane's levels and layers, with one barrier between them.
     pub(super) fn pre_draw_copy(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], uses: ImageUses) -> Result<Surface, &'static str> {
         let s = texture_spec_view(tsharp, self.lax_unread, uses, false)?;
         let (surface, copied) = self.side_image(io, &s)?;
         if !copied {
             return Err(PLANE_COPY_UNAVAILABLE);
+        }
+        if self.counts.on() {
+            self.stand.predraw += 1;
         }
         Ok(surface)
     }

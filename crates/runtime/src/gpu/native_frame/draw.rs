@@ -142,20 +142,10 @@ pub mod refusal {
     /// than the table's first): the whole array is bound, so none may be unusable.
     pub const IMAGE_TABLE_ENTRY: &str = "image_table_entry_unusable";
     pub const TEXTURE_IS_TARGET: &str = "texture_is_target";
-    /// The draw samples the image of its own depth target and writes depth or stencil: no source gives that read a
-    /// fixed value, so it stays refused (the read-only depth form needs a draw that writes neither).
+    /// The draw samples a view of the image of its own depth target that stands for neither plane while it writes depth or stencil
+    /// (`own_plane`): there is no one plane to copy. A named refusal; every sampled plane that the draw writes (the depth plane, the
+    /// stencil plane whatever bits it reads, a filtered or unproven read) is read from a copy taken before the draw instead.
     pub const TEXTURE_IS_TARGET_DEPTH_WRITTEN: &str = "texture_is_target:depth_written";
-    /// The failed proofs of `own_plane`, each the name above and the proof (the draw samples a plane of its own depth target and writes
-    /// it; the read may take a copy of the plane taken before the draw only when what the stage reads of it is not what the draw writes):
-    /// the depth plane (every bit of a depth value is written by the draw's depth write or clear, so no fetch of it is disjoint)...
-    pub const DEPTH_WRITTEN_DEPTH_PLANE: &str = "texture_is_target:depth_written:depth_plane_bits_written";
-    /// ...the stencil plane, and the stage fetches a bit the draw writes (the write masks of both faces, or every bit for a clear)...
-    pub const DEPTH_WRITTEN_READ_BITS: &str = "texture_is_target:depth_written:read_bits_overlap_written";
-    /// ...the stencil plane, and what bits of the fetched value the stage's behaviour depends on is not proved (`StageIo::fetch`).
-    pub const DEPTH_WRITTEN_PIXEL_READS_UNPROVEN: &str = "texture_is_target:depth_written:pixel_reads_unproven";
-    /// ...the stencil plane, and the stage reads it with a sample whose sampler filters (a linear filter returns a mix of texels, not a
-    /// bit of one), or whose filter is not read: the bits it fetches are not the plane's bits.
-    pub const DEPTH_WRITTEN_FILTERED_READ: &str = "texture_is_target:depth_written:filtered_read";
     pub const SGPR_RING_FULL: &str = "sgpr_ring_full";
     /// A bindless program's SGPR block, with its bind block, is past what a uniform block holds, and the block the stage
     /// was prepared with is one: the stored translation reads it as a storage buffer.
@@ -322,10 +312,6 @@ pub struct StageIo {
     pub sample_uses: Vec<(usize, usize, bool, u32)>,
     /// Per plan resource: the image operations the stage applies to it (`images::image_uses`).
     pub image_uses: Vec<ImageUses>,
-    /// Per plan resource, asked when a draw reads a plane of its own depth target that it also writes: the bits of a fetched value the
-    /// stage's behaviour depends on (what it stores, exports, branches on or addresses with), or the name of why that is not proved
-    /// (`rdna::analysis::fetched_bits`, made once per resource, on the first ask).
-    pub fetch: FetchProof,
     /// Distinct depth-comparison sampling pairs: (image res, sampler res).
     pub compare_pairs: Vec<(usize, usize)>,
     /// The (image, sampler) pairs whose sampler index the translation reads from a row of its own (`rdna::translate::sampler_pairs`):
@@ -401,49 +387,6 @@ pub struct StageIo {
     pub lod_info_at: usize,
 }
 
-/// What the stage's fetches of each of its image resources depend on (`StageIo::fetch`): from the stage's own code, made on the first
-/// ask for a resource and kept (a stage that never samples a plane of its own depth target pays nothing).
-#[derive(Clone, Default)]
-pub struct FetchProof {
-    src: Option<(Arc<super::stagedecode::Code>, Arc<Translated>)>,
-    done: Arc<Vec<std::sync::OnceLock<Result<rdna::analysis::FetchedBits, &'static str>>>>,
-}
-
-impl FetchProof {
-    /// The proof of the stage whose program is `code` and whose translation (and plan) is `tr`.
-    pub fn of(code: Arc<super::stagedecode::Code>, tr: Arc<Translated>) -> FetchProof {
-        let n = tr.plan.resources.len();
-        FetchProof { src: Some((code, tr)), done: Arc::new((0..n).map(|_| std::sync::OnceLock::new()).collect()) }
-    }
-
-    /// A proof already made, by plan resource (a stage built by hand).
-    #[cfg(test)]
-    pub fn settled(v: Vec<Result<rdna::analysis::FetchedBits, &'static str>>) -> FetchProof {
-        FetchProof { src: None, done: Arc::new(v.into_iter().map(|r| { let c = std::sync::OnceLock::new(); let _ = c.set(r); c }).collect()) }
-    }
-
-    fn get(&self, res: usize) -> Result<rdna::analysis::FetchedBits, &'static str> {
-        let Some(cell) = self.done.get(res) else { return Err(refusal::DEPTH_WRITTEN_PIXEL_READS_UNPROVEN) };
-        *cell.get_or_init(|| match &self.src {
-            Some((code, tr)) => rdna::analysis::fetched_bits(&code.insts, tr.spec.user_sgprs, tr.spec.user_base, &tr.plan.inst_res, res),
-            None => Err(refusal::DEPTH_WRITTEN_PIXEL_READS_UNPROVEN),
-        })
-    }
-}
-
-impl std::fmt::Debug for FetchProof {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "FetchProof({} resources)", self.done.len())
-    }
-}
-
-impl PartialEq for FetchProof {
-    fn eq(&self, o: &FetchProof) -> bool {
-        Arc::ptr_eq(&self.done, &o.done) || (self.done.is_empty() && o.done.is_empty())
-    }
-}
-
-impl Eq for FetchProof {}
 
 /// A stage that reads its buffers by device address (`Spec::addresses`): the lane writes each resource's address entry into the
 /// stage's SGPR data (`addr_info`, `tr::ADDR_HEADER_DWORDS` of header, then `tr::ADDR_INFO_DWORDS` a resource) and the resource
@@ -483,7 +426,6 @@ impl StageIo {
             batched: false,
             sample_uses: Vec::new(),
             image_uses: Vec::new(),
-            fetch: FetchProof::default(),
             compare_pairs: Vec::new(),
             pairs: Vec::new(),
             unbounded_store: None,
@@ -561,7 +503,6 @@ impl StageIo {
             batched: tr.out.batched,
             sample_uses,
             image_uses,
-            fetch: FetchProof::default(),
             // (The stage is decoded in the plain form; the pairs are the plan's, used by a bindless program.)
             pairs: {
                 let list = tr::sampler_pairs(&tr.plan);
@@ -1963,24 +1904,6 @@ impl StageIo {
         self.image_uses.get(res).copied().unwrap_or_default()
     }
 
-    /// The bits of a value fetched through image resource `res` that the stage's behaviour depends on, or why that is not proved.
-    fn fetch_bits_of(&self, res: usize) -> Result<rdna::analysis::FetchedBits, &'static str> {
-        self.fetch.get(res)
-    }
-
-    /// Whether every sampler the stage samples image resource `res` with returns a texel as it is: its S# filters are both nearest
-    /// and its mip filter does not blend levels. Vulkan, VUID-vkCmdDraw-magFilter-04553 (a sampler with `magFilter` or
-    /// `minFilter` `VK_FILTER_LINEAR` and weighted-average reduction): "then the image view's format features must contain
-    /// VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT"; a linear filter weights the texels around the coordinate, so a fetched
-    /// value is a mix, not a texel's bits. The S# filter fields are the ones `rres_sampler::decode` maps.
-    fn samples_nearest(&self, res: usize) -> bool {
-        use crate::gpu::native_pass::rres_sampler as rs;
-        let caps = rs::SamplerCaps { mirror_once: true, max_lod_bias: f32::MAX, max_anisotropy: 16.0, anisotropy: true, non_seamless: true };
-        self.sample_uses.iter().filter(|u| u.0 == res).all(|u| {
-            self.sampler(u.1).ok().and_then(|s| rs::decode(s, false, caps).ok()).is_some_and(|d| !d.mag_linear && !d.min_linear && d.mip != rs::Mip::Linear)
-        })
-    }
-
     fn is_written(&self, res: usize) -> bool {
         self.written.get(res).copied().unwrap_or(false)
     }
@@ -2338,9 +2261,9 @@ fn bind_texture(
         return Err(refusal::TEXTURE_IS_TARGET);
     }
     if g.depth.iter().any(|a| a.image == s.image) {
-        if sample_own_depth(g, facts, t, s.aspect, || fetch_bits_of_texture(pair, v_items, p_items, t))? {
-            // The plane the draw also writes, which the stage reads in bits the draw does not write: the read is of a copy of the plane
-            // made now, before the draw's rendering begins (the group `begin_group` opens is this draw's own: `Group::copied`).
+        if sample_own_depth(g, facts, t, s.aspect)? {
+            // The plane the draw also writes: the read is of a copy of the plane made now, before the draw's rendering begins (the group
+            // `begin_group` opens is this draw's own: `Group::copied`).
             let c = cx.images.texture_pre_draw_copy(&mut cx.io, &t, uses)?;
             g.copied.push(t);
             g.textures.push(((t, array), c));
@@ -2352,37 +2275,6 @@ fn bind_texture(
     }
     g.textures.push(((t, array), s));
     Ok(())
-}
-
-/// The bits of a fetched value the stages' behaviour depends on, over every binding of the T# `t` in both stages (a table's entries
-/// included): the union, or the first reason one of the bindings is not proved. A component the T#'s DST_SEL sets to a constant
-/// (RDNA2 ISA, T# DST_SEL_X/Y/Z/W: 0 is 0, 1 is 1) carries no bit of the plane; the bits are those of the 8-bit plane.
-fn fetch_bits_of_texture(pair: &StagePair, v_items: &[Item], p_items: &[Item], t: [u32; 8]) -> Result<u32, &'static str> {
-    let mut bits = 0u32;
-    let mut seen = false;
-    for (o, its) in [(Some(&pair.vertex), v_items), (pair.pixel.as_ref(), p_items)] {
-        let Some(o) = o else { continue };
-        for it in its {
-            let res = match *it {
-                Item::Image { res, .. } if o.texture(res).is_ok_and(|w| w == t) => res,
-                Item::ImageTable { res, .. } if o.table(res).is_ok_and(|e| e.iter().flatten().any(|x| x.raw == t)) => res,
-                _ => continue,
-            };
-            let f = o.fetch_bits_of(res)?;
-            if f.sampled && !o.samples_nearest(res) {
-                return Err(refusal::DEPTH_WRITTEN_FILTERED_READ);
-            }
-            for c in 0..4usize {
-                // A gather returns four texels of one channel in its four registers: no component is the T#'s.
-                let sel = (t[3] >> (3 * c as u32)) & 7;
-                if f.gathered || sel > 1 {
-                    bits |= f.bits[c];
-                }
-            }
-            seen = true;
-        }
-    }
-    if seen { Ok(bits & 0xFF) } else { Err(refusal::DEPTH_WRITTEN_PIXEL_READS_UNPROVEN) }
 }
 
 /// The planes (depth, stencil) a draw writes, a clear of a plane included.
@@ -2407,15 +2299,12 @@ fn sampled_plane_written(aspect: vk::ImageAspectFlags, facts: &DsFacts) -> bool 
 /// A texture that is a plane of the draw's own depth target. A plane the draw does not write is sampled read-only (`DepthForm`: the layouts
 /// Vulkan names for a depth/stencil attachment whose one aspect is read through a descriptor while the other is written); `Ok(false)`.
 /// A plane the draw samples and writes is a feedback loop, which Vulkan leaves undefined (Synchronization, "Feedback Loops"), so it
-/// is sampled from a copy of the plane taken before the draw (`Ok(true)`: the engine's own Vulkan copy, the native way to read a plane
-/// the pass writes; Vulkan, renderpass.adoc, "Non-Overlapping Access Between Resources": "invalid to access a non-attachment subresource
-/// that is simultaneously being used as an attachment" where either access writes) only when `own_plane` proves the values it reads are the same at any time of the draw; else it is refused by
-/// `texture_is_target:depth_written` and the name of the proof that failed. A texture of the image that is neither plane is
-/// `texture_is_target`. Cost: a few comparisons per texture bound, nothing per draw otherwise; the copy is one 8-bit plane copy and one
-/// rendering break, where it applies.
-fn sample_own_depth(g: &mut Group, facts: &DsFacts, t: [u32; 8], aspect: vk::ImageAspectFlags, fetched: impl FnOnce() -> Result<u32, &'static str>) -> Result<bool, &'static str> {
+/// is sampled from a copy of the plane taken before the draw (`Ok(true)`, `own_plane`). A texture of the image that is neither plane is
+/// `texture_is_target`. Cost: a few comparisons per texture bound, nothing per draw otherwise; the copy is one plane copy and one
+/// rendering break, per such draw, where it applies (census `texture_is_target:predraw_copy`, one per copy).
+fn sample_own_depth(g: &mut Group, facts: &DsFacts, t: [u32; 8], aspect: vk::ImageAspectFlags) -> Result<bool, &'static str> {
     if sampled_plane_written(aspect, facts) {
-        own_plane(facts, aspect, fetched)?;
+        own_plane(aspect)?;
         return Ok(true);
     }
     // One plane of the target: the depth plane, or the stencil plane of a depth and stencil image.
@@ -2427,36 +2316,23 @@ fn sample_own_depth(g: &mut Group, facts: &DsFacts, t: [u32; 8], aspect: vk::Ima
     Ok(false)
 }
 
-/// The bits of the stencil plane the draw writes: every bit for a clear (DB_RENDER_CONTROL STENCIL_CLEAR_ENABLE writes the clear value
-/// to the plane), else the write masks of both faces (DB_STENCILREFMASK and DB_STENCILREFMASK_BF bits 23:16; the stencil operations
-/// are not read: a mask bit with a KEEP operation is counted written, which only refuses more).
-fn stencil_written_bits(f: &DsFacts) -> u32 {
-    if f.clear_s {
-        0xFF
-    } else {
-        ((f.refm | f.refm_bf) >> 16) & 0xFF
-    }
-}
-
-/// Whether a plane of the draw's own depth target that the draw writes may be sampled from a copy taken before the draw. The proof is
-/// that no bit the stage's behaviour depends on is a bit the draw writes: the plane's bits that the stage uses are the same at every
-/// time of the draw, whatever order the fragments of the draw run in, whichever pixels they read, so a copy made before the draw gives
-/// each read the value it finds on the hardware. The stencil plane's fetched bits come from the stage's own code (`StageIo::fetch_bits`);
-/// the depth plane has no bit the draw's write leaves alone. (A proof that each pixel reads only its own position and no two
-/// primitives of the draw overlap a pixel needs the draw's geometry, which the engine does not read: a CPU read of GPU memory.)
-/// Err: `texture_is_target:depth_written` and the failed proof.
-fn own_plane(facts: &DsFacts, aspect: vk::ImageAspectFlags, fetched: impl FnOnce() -> Result<u32, &'static str>) -> Result<(), &'static str> {
-    if aspect == vk::ImageAspectFlags::DEPTH {
-        return Err(refusal::DEPTH_WRITTEN_DEPTH_PLANE);
-    }
-    if aspect != vk::ImageAspectFlags::STENCIL {
-        // A view that is neither plane stands for the whole image.
+/// Whether a plane of the draw's own depth target that the draw writes is sampled from a copy taken before the draw: every plane, whichever
+/// bits the stage reads of it, however it filters, and whether or not the pixels it reads are proved.
+/// Source: Vulkan (Synchronization, "Feedback Loops"; renderpass.adoc, "Non-Overlapping Access Between Resources": "invalid to access a
+/// non-attachment subresource that is simultaneously being used as an attachment" where either access writes) leaves a read of an attachment
+/// the same draw writes undefined, so the engine reads an image that is not the attachment: a copy of the plane, made with its own Vulkan
+/// copy before the draw's rendering begins, which the attachment never aliases. The stage's own code decides what it reads of the copy
+/// (the bits, the filter: the copy is an ordinary sampled image of the plane's own format, so a sampler that the format does not
+/// support has the refusal any texture of that format has).
+/// This is the best evidence, not a one-to-one answer (owner G391, G392): on the console the read races the depth block's cache (a feedback
+/// loop) and has no fixed value; a well-formed game expects the plane's contents from before the draw. The pre-draw copy gives exactly that,
+/// for every read of the draw alike. R498 built the copy for the stencil bits the draw does not write; the proofs it needed (`fetched_bits`,
+/// the nearest sampler, bits disjoint from the write masks, the depth plane left out) described a console value that does not exist, and are gone.
+/// A view that is neither plane stands for the whole image: no one plane to copy, a named refusal. A plane whose texel the copy cannot
+/// hold (a packed 24-bit depth) is the named refusal `PLANE_COPY_UNAVAILABLE` of the image store.
+fn own_plane(aspect: vk::ImageAspectFlags) -> Result<(), &'static str> {
+    if aspect != vk::ImageAspectFlags::DEPTH && aspect != vk::ImageAspectFlags::STENCIL {
         return Err(refusal::TEXTURE_IS_TARGET_DEPTH_WRITTEN);
-    }
-    // (An 8-bit unsigned view of the stencil plane: `images::stencil_fits`; the value's bits are the stencil's.)
-    let used = fetched()?;
-    if used & stencil_written_bits(facts) != 0 {
-        return Err(refusal::DEPTH_WRITTEN_READ_BITS);
     }
     Ok(())
 }
@@ -4955,7 +4831,7 @@ impl DrawLane {
                                 }
                                 // A plane of the draw's own depth target: sampled while read-only, as a plain binding of it is, or from a copy
                                 // taken before the draw when the draw writes it and the proof holds (`own_plane`).
-                                if g.depth.iter().any(|a| a.image == s.image) && sample_own_depth(&mut g, facts, t, s.aspect, || fetch_bits_of_texture(pair, v_items, p_items, t))? {
+                                if g.depth.iter().any(|a| a.image == s.image) && sample_own_depth(&mut g, facts, t, s.aspect)? {
                                     let c = cx.images.texture_pre_draw_copy(&mut cx.io, &t, io.image_uses_of(res))?;
                                     g.copied.push(t);
                                     return Ok(c);

@@ -2386,6 +2386,12 @@ fn instance_name(cfg: &Config) -> Vec<u16> {
 /// A shader preparation step seems to run (its progress file written in the last 2 minutes): its
 /// stop file written (true), as the launcher's Stop writes it.
 fn ask_preparation_to_stop(cfg: &Config) -> bool {
+    // (`DS_STORE_READONLY`: a session that writes nothing to the root asks nothing of the
+    // preparation either: none asked, and the data folder's lock decides as it does when none
+    // seems to run.)
+    if gpu::storero::active() {
+        return false;
+    }
     let progress = cfg.paths.shaders().join("prepare-progress.txt");
     let recent = std::fs::metadata(&progress).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|d| d < Duration::from_secs(120));
     if recent && std::fs::write(progress.with_extension("stop"), "stop (a game session started)\n").is_ok() {
@@ -2764,6 +2770,16 @@ This happens when other software takes that range. Restart the PC and try again.
         player_error(&format!("The game could not write its log in {}.\n\n{e}", cfg.run_dir.display()));
         std::process::exit(1);
     }
+    // `DS_STORE_READONLY=1`: a session that only reads the prepared store (many live windows at
+    // once on one store root, `gpu::storero`): no write, no prune, no temporary file in the
+    // pipeline, translation, learned-spec and pipeline-use stores, and none of the session's
+    // marker files in the root (the running marker, the preparation's stop file, Streamline's
+    // markers, the translation fingerprint); a missing entry is made in memory for this session
+    // only. Before anything of the session's start touches the root.
+    if gpu::storero::requested(std::env::var("DS_STORE_READONLY").ok().as_deref()) {
+        gpu::storero::set();
+        info!("store read-only");
+    }
     // (`DS_MEM_TRAIL`: the memory calls' trail, research only; before any guest memory call.)
     memtrail::init();
     let _ = gpu::tune::native_pass();
@@ -2827,7 +2843,8 @@ This happens when other software takes that range. Restart the PC and try again.
     // running game's marker and then deleted it: the release review of 2026-11-20 night). Runs
     // of no game write none (the launcher's check left its marker behind, then read as a session
     // that did not end normally, or replaced a running game's).
-    if cfg.precompile_all.is_none() && cfg.compile_bench.is_none() && !cfg.translation_fingerprint && cfg.prepare_play.is_none() && cfg.pb_check.is_none() {
+    // (`DS_STORE_READONLY`: none written; `session_ended` removes only a marker of this process.)
+    if cfg.precompile_all.is_none() && cfg.compile_bench.is_none() && !cfg.translation_fingerprint && cfg.prepare_play.is_none() && cfg.pb_check.is_none() && !gpu::storero::active() {
         let _ = std::fs::write(cfg.paths.running_marker(), format!("pid {}\nlog {}\n", std::process::id(), cfg.run_dir.display()));
     }
     // (Its driver reads the log from here on; the title reads the tour's automation at its boot.)
@@ -2931,20 +2948,15 @@ This happens when other software takes that range. Restart the PC and try again.
     // store check had turned them off, the release review of 2026-11-20).
     let cache_root = cfg.cache.clone().unwrap_or_else(|| cfg.paths.shaders());
     if cfg.cache.is_some() {
-        hle::kernel::fs::ensure_dir(&cache_root);
+        // (`DS_STORE_READONLY`: the folder is not made, the prepared store is there to read.)
+        if !gpu::storero::active() {
+            hle::kernel::fs::ensure_dir(&cache_root);
+        }
         info!("pipeline and shader-spec cache: {}", cache_root.display());
     }
     // (The launcher's probe only reads the store: nothing written from its opening on.)
     if cfg.pb_check.as_deref() == Some("probe") {
         gpu::pcache::set_read_only();
-    }
-    // `DS_STORE_READONLY=1`: a session that only reads the prepared store (many live windows at
-    // once on one store root, `gpu::storero`): no write, no prune, no temporary file in the
-    // pipeline, translation, learned-spec and pipeline-use stores; a missing entry is made in
-    // memory for this session only.
-    if gpu::storero::requested(std::env::var("DS_STORE_READONLY").ok().as_deref()) {
-        gpu::storero::set();
-        info!("store read-only");
     }
     // DS_PIPELINE_DIR=<directory name under the cache>: another pipeline
     // store (experiments that start without compiled pipelines).
@@ -2994,7 +3006,8 @@ This happens when other software takes that range. Restart the PC and try again.
     // scratch file for the display's, the player's files left as they are).
     if cfg.safe_mode {
         info!("safe mode (the launcher's, for this start): default settings, a window, no upscaler, HDR off, arming and held pages off");
-        let scratch = cfg.paths.cache.join("safe-mode-display.txt");
+        // (`DS_STORE_READONLY`: the scratch file is in the temp folder, not the root.)
+        let scratch = if gpu::storero::active() { std::env::temp_dir().join(format!("regaliant-safe-mode-display-{}.txt", std::process::id())) } else { cfg.paths.cache.join("safe-mode-display.txt") };
         let _ = std::fs::remove_file(&scratch);
         display::init(scratch);
     } else {

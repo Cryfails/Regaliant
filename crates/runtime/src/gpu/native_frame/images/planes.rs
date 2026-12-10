@@ -493,11 +493,7 @@ impl NativeImages {
             made: old.made,
             layout: old.layout.clone(),
             slice_extent: old.slice_extent,
-            start_hole: (old.metadata && !dcc_saved).then_some(match old.made {
-                Made::Depth => name::TARGET_HTILE,
-                Made::Color => name::TARGET_DCC,
-                Made::Texture => name::TEXTURE_DCC,
-            }),
+            start_hole: old.grow_start_hole(dcc_saved),
             // A new layer's stencil was not cleared by the fill: it stays a named hole.
             stencil_hole: old.stencil_hole || old.stencil_fill.is_some(),
             stencil_base: 0,
@@ -548,6 +544,7 @@ impl NativeImages {
         new.native_made = old.native_made;
         new.stale = old.stale;
         new.incomplete = old.incomplete;
+        new.keep_compression_of(&old);
         // The old bound stencil range covers only the copied layers. A bind with the new extent must prove a new range.
         new.stencil = None;
         new.touched = self.frame_no;

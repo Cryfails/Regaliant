@@ -15,9 +15,8 @@
 //! of a surface in a frame ([`NativeImages::touch_refilled`], `touch` in `ledger.rs`). A fill over a compressed surface's memory is a write
 //! of the console's compressed bytes (the same bytes the sync check refuses), not a clear of its texels, so such a surface is never cleared
 //! as plain by one. The sites that stay on `Entry::metadata` mean the frame-start hole itself, not compression: the field's own declaration
-//! (`images.rs`), the hole's definition (`create.rs`: `start_hole.is_some()`), the
-//! start hole a replacement of a surface inherits (`planes.rs`: the hole is a fact of the frame's start; the compression flag lasts the
-//! surface life and is not a hole), and this rule. `touch`'s `metadata` argument is the use's own registers, not an entry test. The
+//! (`images.rs`), the hole's definition (`create.rs`: `start_hole.is_some()`), and this rule. (A grown surface's new layers are a compression
+//! check, not a hole definition: `planes.rs` asks [`Entry::grow_start_hole`], fdccflag5.) `touch`'s `metadata` argument is the use's own registers, not an entry test. The
 //! `no_entry_metadata_test_outside_the_hole_sites` test fails when a metadata test appears anywhere else.
 //!
 //! The same rule covers three more places that took a compressed surface's bytes for texels (fdccflag4): the stencil plane of a depth surface
@@ -27,11 +26,20 @@
 //! classified from the save's bytes, which are the console's compressed bytes, so the save is not given the win over the image), and the
 //! source test (`only_the_compressed_rule_tests_the_dcc_flag`: no `.dcc` test outside [`Entry::compressed`]).
 //!
+//! The last two sites (fdccflag5): the new layers a surface's growth makes ([`Entry::grow_start_hole`]: a grown surface is compressed when the old
+//! one was, by either flag, so its new layers start as a named hole and not as the arena's compressed bytes taken for texels; the flag
+//! lasts the surface life, [`Entry::keep_compression_of`]), and the stencil plane a target bind clears from a fill
+//! ([`NativeImages::bind_stencil_fill`]: a plane of a compressed surface, by the entry or by the bind's own registers, is not cleared; for a
+//! new image the plane stays a named hole, for an existing one the plane stays what it was, and a read of it is refused by the plane's own
+//! stop as at a fill, `image_plane_buffer_write`).
+//!
 //! Cost per texture or storage bind: one test of a T# word; when `Compression Enable` is set, one T# base decode and one lookup (the
 //! lookup `note_compression` already makes). No CPU or GPU work per draw beyond that, nothing is recorded. Cost of the fdccflag4 rules: the
 //! stencil planes are found in the pass over the surfaces a fill already makes (no new pass, no GPU work: a refused plane records one
 //! text line, a clear is not recorded); a first touch classifies the layers once per surface per frame, and a compressed surface skips the
-//! per-layer save-hole lookups (`save_hole`, `locate`) the plain one makes.
+//! per-layer save-hole lookups (`save_hole`, `locate`) the plain one makes. Cost of the fdccflag5 rules: a growth (once per surface and growth)
+//! tests the two flags it tested one of; a target bind with a plane fill tests two flags and records one text line (deduplicated) when the
+//! plane is not cleared, and a clear it no longer records is one `vkCmdClearDepthStencilImage` saved. No work per draw.
 
 use super::*;
 
@@ -39,6 +47,43 @@ impl Entry {
     /// The surface's data bytes are the console's compressed bytes, not texels: its frame-start hole says so, or a use did.
     pub(super) fn compressed(&self) -> bool {
         self.metadata || self.dcc
+    }
+}
+
+impl Entry {
+    /// A grown surface (`grow`: the same surface made with more layers) keeps its compression flag: the flag lasts the surface life, and the
+    /// surface's new image is made from a plan whose start hole may be none (`dcc_saved`: the target's whole save was taken as texels).
+    pub(super) fn keep_compression_of(&mut self, old: &Entry) {
+        self.dcc |= old.dcc;
+    }
+
+    /// The start hole the new layers of this surface get when it is grown (`grow`): named when the surface is compressed ([`Entry::compressed`],
+    /// either flag) and its whole save was not taken as texels (`dcc_saved`: no compressed byte is decoded, the target is made from the saved
+    /// values), else none. The hole is the kind of the surface (HTILE for depth, DCC for colour and for a texture).
+    pub(super) fn grow_start_hole(&self, dcc_saved: bool) -> Option<&'static str> {
+        (self.compressed() && !dcc_saved).then_some(match self.made {
+            Made::Depth => name::TARGET_HTILE,
+            Made::Color => name::TARGET_DCC,
+            Made::Texture => name::TEXTURE_DCC,
+        })
+    }
+}
+
+impl NativeImages {
+    /// The stencil byte a target bind clears the plane of the depth surface at `base` to, from the whole-plane fill the bind found (`fill`, from
+    /// `stencil_plane_fill`): none when there is none, and none when the surface is compressed: the entry says so ([`Entry::compressed`], for
+    /// an image already held) or the bind's own registers do (`use_compressed`, the HTILE bit of the bind, also for an image about to be made).
+    /// The fill is a write of the console's bytes over memory a compressed surface holds as metadata, not texels, so the plane is left as it
+    /// was (a new image: a named hole) and a read of it is refused by the plane's own stop. Cost: two flag tests; a line of text when the plane
+    /// is left (deduplicated by `fill_line`).
+    pub(super) fn bind_stencil_fill(&mut self, base: u64, use_compressed: bool, fill: Option<u8>) -> Option<u8> {
+        let byte = fill?;
+        if use_compressed || self.surfaces.get(&base).is_some_and(|e| e.compressed()) {
+            let line = format!("target bind of depth surface {base:#x}: stencil plane fill byte {byte:#04x} not applied ({}); a read of the plane is refused {}", name::IMAGE_GUEST_BYTES_COMPRESSED, name::IMAGE_PLANE_BUFFER_WRITE);
+            self.fill_line(line);
+            return None;
+        }
+        Some(byte)
     }
 }
 
@@ -254,7 +299,6 @@ mod tests {
     const HOLE_SITES: &[(&str, &str)] = &[
         ("images.rs", "metadata: bool,"),
         ("create.rs", "metadata: p.start_hole.is_some(),"),
-        ("planes.rs", "start_hole: (old.metadata && !dcc_saved).then_some(match old.made {"),
         ("dccflag.rs", "self.metadata || self.dcc"),
     ];
 
@@ -420,6 +464,7 @@ mod tests {
     const DCC_SITES: &[(&str, &str, Dcc)] = &[
         ("dccflag.rs", "self.metadata || self.dcc", Dcc::Rule),
         ("refill_overwrite.rs", "e.dcc = true;", Dcc::Set),
+        ("dccflag.rs", "self.dcc |= old.dcc;", Dcc::Set),
         ("planes.rs", "|| s.dcc", Dcc::Use),
         ("planes.rs", "if !s.dcc || self.meta.is_empty() {", Dcc::Use),
         ("planes.rs", "let first = if s.dcc { ((u64::from(t.raw[6] >> 24)) | (u64::from(t.raw[7]) << 8)) << 8 } else { 0 };", Dcc::Use),
@@ -458,11 +503,96 @@ mod tests {
             assert_eq!(*n, 1, "allowlisted site not found exactly once: {:?}", DCC_SITES[i]);
         }
         let count = |k: Dcc| DCC_SITES.iter().filter(|s| s.2 == k).count();
-        assert_eq!((count(Dcc::Rule), count(Dcc::Set)), (1, 1), "one entry test, one write of the flag");
+        assert_eq!((count(Dcc::Rule), count(Dcc::Set)), (1, 2), "one entry test, two writes of the flag: a use notes it, a grown surface keeps it");
         // A T# bit is read through the spec `s`, never an entry.
         assert!(DCC_SITES.iter().filter(|s| s.2 == Dcc::Use).all(|s| s.1.contains("s.dcc")));
         // The detector sees what it must: made-up stray lines, and none of the names that only start with `dcc`.
         assert!(names_dcc_field("if e.dcc {") && names_dcc_field("let x = !self.surfaces[&b].dcc && y;") && names_dcc_field("e.dcc") && names_dcc_field("(e.metadata, e.dcc) = (a, b)"));
         assert!(!names_dcc_field("// e.dcc is the flag") && !names_dcc_field("let a = p.dcc_saved;") && !names_dcc_field("dcc: false,") && !names_dcc_field("let b = e.dccx;"));
+    }
+
+    /// The new layers of a grown surface start as a named hole whenever the old surface was compressed, by either flag (a proven start with a
+    /// use that said compressed leaves `metadata` false), unless its whole save was taken as texels (`dcc_saved`). The hole is the kind of the
+    /// surface. Must change nothing: a plain surface gets none, and `dcc_saved` gives none, as before.
+    #[test]
+    fn a_grown_compressed_surface_starts_its_new_layers_as_a_hole() {
+        let kinds = [(Made::Depth, name::TARGET_HTILE), (Made::Color, name::TARGET_DCC), (Made::Texture, name::TEXTURE_DCC)];
+        for (made, kind) in kinds {
+            for (metadata, dcc) in [(false, false), (false, true), (true, false), (true, true)] {
+                let e = entry(BASE, |e| (e.metadata, e.dcc, e.made) = (metadata, dcc, made));
+                let compressed = metadata || dcc;
+                assert_eq!(e.grow_start_hole(false), compressed.then_some(kind), "{made:?} metadata {metadata} dcc {dcc}");
+                assert_eq!(e.grow_start_hole(true), None, "{made:?} metadata {metadata} dcc {dcc}: the whole save was taken as texels");
+            }
+        }
+    }
+
+    /// A grown surface keeps the compression flag of the old one: a use said it, and it lasts the surface life, so a later check of the grown
+    /// surface (a fill, a first touch) still sees it compressed even when `dcc_saved` gave it no start hole. Must change nothing: a plain old
+    /// surface gives a plain grown one, a frame-start hole is not turned into the use's flag, and a flag the grown surface has stays.
+    #[test]
+    fn a_grown_surface_keeps_the_compression_flag_of_the_old_one() {
+        for (metadata, dcc) in [(false, false), (false, true), (true, false), (true, true)] {
+            let old = entry(BASE, |e| (e.metadata, e.dcc) = (metadata, dcc));
+            let mut new = entry(BASE, |_| {});
+            new.keep_compression_of(&old);
+            assert_eq!((new.metadata, new.compressed()), (false, dcc), "old metadata {metadata} dcc {dcc}");
+        }
+        let mut new = entry(BASE, |e| e.dcc = true);
+        new.keep_compression_of(&entry(BASE, |_| {}));
+        assert!(new.compressed(), "a flag the grown surface has stays");
+    }
+
+    /// `grow` asks the one rule for its start hole and names no entry flag itself (its body needs a device).
+    #[test]
+    fn grow_makes_its_start_hole_only_through_the_rule() {
+        let sources = sources();
+        let (_, text) = sources.iter().find(|(f, _)| f == "planes.rs").expect("planes.rs");
+        let from = text.find("fn grow(").expect("grow");
+        let body = &text[from..from + text[from..].find("self.grown += 1;").expect("end of grow")];
+        assert!(body.contains("start_hole: old.grow_start_hole(dcc_saved),"), "the start hole comes from the one rule");
+        assert!(body.contains("new.keep_compression_of(&old);"), "the flag is kept through the one method");
+        assert!(!body.contains(".metadata") && !body.contains(".dcc"), "grow tests no flag itself: {body}");
+    }
+
+    /// A target bind clears the stencil plane from a whole-plane fill only for a plain surface: not when the entry says compressed (either
+    /// flag, an image already held), and not when the bind's own registers do (also an image about to be made). The plane left is
+    /// told in one line per surface. Must change nothing: with no fill nothing is cleared; a plain surface with a plain bind is cleared to the byte, and
+    /// a base no image is held at follows the bind's registers alone.
+    #[test]
+    fn a_target_bind_clears_the_stencil_plane_of_a_plain_surface_and_no_compressed_one() {
+        let mut s = store();
+        let at = |i: u64| BASE + i * STEP;
+        for i in 0..4 {
+            for use_compressed in [false, true] {
+                let plain = i == 0 && !use_compressed;
+                assert_eq!(s.bind_stencil_fill(at(i), use_compressed, Some(0x5a)), plain.then_some(0x5a), "surface {i}, bind compressed {use_compressed}");
+                assert_eq!(s.bind_stencil_fill(at(i), use_compressed, None), None, "no fill: surface {i}, bind compressed {use_compressed}");
+            }
+        }
+        assert_eq!(s.fill_lines.len(), 4, "one line per surface whose plane was left (the same text again is no new line), none for a cleared one");
+        assert!(s.fill_lines.iter().all(|l| l.contains(name::IMAGE_PLANE_BUFFER_WRITE)));
+        let lines = s.fill_lines.len();
+        let nowhere = BASE + 9 * STEP;
+        assert_eq!(s.bind_stencil_fill(nowhere, false, Some(1)), Some(1), "an image to be made by a plain bind");
+        assert_eq!(s.bind_stencil_fill(nowhere, true, Some(1)), None, "an image to be made by a compressed bind");
+        assert_eq!(s.fill_lines.len(), lines + 1);
+        done(s);
+    }
+
+    /// Both stencil-plane clears of `target` (the held image and the new one) take the byte through `bind_stencil_fill` (its body needs a
+    /// device): every `stencil_plane_fill(` call has its `bind_stencil_fill(` after it, and `clear_stencil_plane` is called with its result alone.
+    #[test]
+    fn target_clears_the_stencil_plane_only_through_the_rule() {
+        // The whole file: `target_spec.rs` has a test module before `target`, where `sources()` cuts.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/gpu/native_frame/images/target_spec.rs");
+        let text = std::fs::read_to_string(path).expect("read target_spec.rs");
+        assert_eq!(text.matches("stencil_plane_fill(&self.fills").count(), 2);
+        assert_eq!(text.matches("self.bind_stencil_fill(t.base, t.compressed,").count(), 2);
+        assert_eq!(text.matches("self.clear_stencil_plane(").count(), 2);
+        let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat.contains("if let Some(b) = self.bind_stencil_fill(t.base, t.compressed, fill) { self.clear_stencil_plane(io, t.base, b);"));
+        assert!(flat.contains("let plane_fill = self.bind_stencil_fill(t.base, t.compressed, plane_fill);"));
+        assert!(flat.contains("if let Some(b) = plane_fill { self.clear_stencil_plane(io, t.base, b);"));
     }
 }

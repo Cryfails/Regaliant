@@ -436,7 +436,8 @@ impl NativeImages {
             // An image of an earlier frame this bind meets first, after a whole-plane fill of its stencil plane: the stencil
             // aspect is made the fill's byte.
             if (first_use || stencil_changed) && self.surfaces[&t.base].layers == t.layers {
-                if let Some(b) = stencil.filter(|_| depth && t.stencil_base != 0 && t.stencil_base != t.base).and_then(|r| stencil_plane_fill(&self.fills, (t.stencil_base, r.len), t.stencil_tiled)) {
+                let fill = stencil.filter(|_| depth && t.stencil_base != 0 && t.stencil_base != t.base).and_then(|r| stencil_plane_fill(&self.fills, (t.stencil_base, r.len), t.stencil_tiled));
+                if let Some(b) = self.bind_stencil_fill(t.base, t.compressed, fill) {
                     self.clear_stencil_plane(io, t.base, b);
                 }
             }
@@ -446,6 +447,7 @@ impl NativeImages {
             // A whole-plane one-byte fill of the stencil plane the bind names: the stencil aspect is cleared to that byte
             // after the image is made, so the plane is no hole.
             let plane_fill = stencil.filter(|_| depth && layers == t.layers && t.stencil_base != 0 && t.stencil_base != t.base).and_then(|r| stencil_plane_fill(&self.fills, (t.stencil_base, r.len), t.stencil_tiled));
+            let plane_fill = self.bind_stencil_fill(t.base, t.compressed, plane_fill);
             let slice_extent = slice_extent(&layout, &desc);
             // A colour target with DCC whose old-core image the save holds whole: the native image is plain and takes
             // the saved values; no DCC byte is decoded. Else the DCC start hole stays. A recorded one-byte fill over its

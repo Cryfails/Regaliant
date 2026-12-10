@@ -9,7 +9,7 @@
 //! it, else the word is refused `display_transfer:hdr_colour_space_not_offered` and an HDR title would show no picture).
 //! While it is false the answer is SDR and the display's HDR state is logged as `hdr_not_offered_to_title`.
 //! HDR is reported only when all three hold: the PC tab's HDR setting asks for it (`pcsettings::hdr_allowed`: "HDR" in
-//! Graphics & Display, `Setting_PC_HdrOutput`, Automatic asks, Off is the default), Windows' HDR is on for the window's
+//! Graphics & Display, `Setting_PC_HdrOutput`, Automatic asks and is the default, Off does not), Windows' HDR is on for the window's
 //! monitor, and the device offers the HDR10 colour space; every other case reports SDR, as it did before the live present
 //! carried the word.
 //!

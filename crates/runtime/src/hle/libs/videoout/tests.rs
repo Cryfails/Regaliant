@@ -356,14 +356,14 @@ fn output_status_range_is_sdr_while_hdr_transfer_is_unproven_with_made_up_displa
     assert!(!range::hdr_transfer_proven_on(&with_scrgb));
     assert!(range::hdr_transfer_proven_on(&with_hdr));
     // With the device offering HDR10 the status follows the display and the PC setting alone: HDR only when the PC HDR setting asks
-    // (Automatic; Off is the default) and Windows' HDR is on for the monitor.
+    // (Automatic, the default; Off reports SDR) and Windows' HDR is on for the monitor.
     let proven = range::hdr_transfer_proven_on(&with_hdr);
     assert_eq!(range::reported_range(None, true, Some(true), proven).range, RANGE_HDR);
     for (pc, monitor) in [(false, Some(true)), (true, Some(false)), (true, None), (false, None)] {
         let r = range::reported_range(None, pc, monitor, proven);
         assert_eq!((r.range, r.hdr_withheld), (RANGE_SDR, false), "{pc} {monitor:?}");
     }
-    // The device offers no HDR10: SDR whatever the setting (the default stays SDR), named when HDR was wanted.
+    // The device offers no HDR10: SDR whatever the setting, named when HDR was wanted.
     let r = range::reported_range(None, true, Some(true), range::hdr_transfer_proven_on(&sdr_only));
     assert_eq!((r.range, r.hdr_withheld), (RANGE_SDR, true));
 }
@@ -807,4 +807,35 @@ fn a_slot_range_that_overflows_is_a_range_error() {
     // start + num would overflow i32: a panic in a debug build, a wrap to a negative (passing the check) in release.
     assert_eq!(reg_bufs(0, i32::MAX, &[0x1000], &attr), ERR_INVALID_INDEX);
     assert_eq!(arg(ArgCase::RegisterIndexRange) - before, 1);
+}
+
+#[test]
+fn hdr_setting_automatic_by_default_reports_hdr_only_with_windows_hdr_on_and_hdr10_offered_and_off_reports_sdr() {
+    use ash::vk;
+    let sdr_only = [vk::ColorSpaceKHR::SRGB_NONLINEAR];
+    let with_scrgb = [vk::ColorSpaceKHR::SRGB_NONLINEAR, vk::ColorSpaceKHR::EXTENDED_SRGB_LINEAR_EXT];
+    let with_hdr = [vk::ColorSpaceKHR::SRGB_NONLINEAR, vk::ColorSpaceKHR::HDR10_ST2084_EXT];
+    // Automatic is the default (nothing stored), Off is stored 1.
+    let automatic = crate::pcsettings::hdr_allowed_for(None);
+    let off = crate::pcsettings::hdr_allowed_for(Some(1));
+    assert!(automatic && !off);
+    // Off reports SDR on every made-up display state and device report.
+    for offered in [&with_hdr[..], &sdr_only[..], &with_scrgb[..], &[][..]] {
+        for monitor in [Some(true), Some(false), None] {
+            let r = range::reported_range(None, off, monitor, range::hdr_transfer_proven_on(offered));
+            assert_eq!((r.range, r.hdr_withheld), (RANGE_SDR, false), "Off {monitor:?}");
+        }
+    }
+    // Automatic: HDR only with Windows' HDR on and the device offering HDR10.
+    for (offered, monitor, want) in [
+        (&with_hdr[..], Some(true), RANGE_HDR),
+        (&with_hdr[..], Some(false), RANGE_SDR),
+        (&with_hdr[..], None, RANGE_SDR),
+        (&sdr_only[..], Some(true), RANGE_SDR),
+        (&with_scrgb[..], Some(true), RANGE_SDR),
+        (&[][..], Some(true), RANGE_SDR),
+    ] {
+        let r = range::reported_range(None, automatic, monitor, range::hdr_transfer_proven_on(offered));
+        assert_eq!(r.range, want, "Automatic {offered:?} {monitor:?}");
+    }
 }

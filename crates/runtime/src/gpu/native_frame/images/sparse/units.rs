@@ -178,6 +178,43 @@ pub fn units_of(layout: &NativeLayout, base: u64, layers: u32, levels: u32, span
     Ok(out)
 }
 
+/// The guest bytes of `part` as one contiguous `[start, end)` (a level of a layer; a 64 KiB tile of one in `block_mode`; the hull of a layer's mip tail
+/// levels, layer 0's with `SINGLE_MIPTAIL`): the change feed meets a map range against it. None for a part outside the image or a layout that does not
+/// say what bytes a level holds. Cost: a few additions.
+pub fn guest_extent(layout: &NativeLayout, base: u64, levels: u32, fs: &FormatSparse, block_mode: bool, part: Part) -> Option<(u64, u64)> {
+    match part {
+        Part::Unit(u) => {
+            let at = base + u64::from(u.layer) * layout.slice_size;
+            let (off, len) = layout.level_bytes(u.level)?;
+            match u.block {
+                None => Some((at + off, at + off + len)),
+                Some((bx, by)) if block_mode => {
+                    let m = layout.mips.get(u.level as usize)?;
+                    let tiles_x = m.pitch / layout.block_w.max(1);
+                    let t = u64::from(by) * u64::from(tiles_x) + u64::from(bx);
+                    let lo = at + off + (t << layout.block_log2);
+                    Some((lo, lo + (1u64 << layout.block_log2)))
+                }
+                Some(_) => None,
+            }
+        }
+        Part::Tail(t) => {
+            let tf = tail_first(fs, levels);
+            let ranges = tail_ranges(layout, tf, levels)?;
+            let at = base + u64::from(t.layer) * layout.slice_size;
+            Some((at + ranges.first()?.0, at + ranges.last()?.1))
+        }
+    }
+}
+
+/// The levels the part `part` holds, as `(first, last)`: a level for a unit, the levels from the tail's first for a tail.
+pub fn part_levels(fs: &FormatSparse, levels: u32, part: Part) -> (u32, u32) {
+    match part {
+        Part::Unit(u) => (u.level, u.level),
+        Part::Tail(_) => (tail_first(fs, levels), levels.saturating_sub(1)),
+    }
+}
+
 /// Which levels of which layers hold memory: for the upload, which regions are copied (a write to a non-resident region is discarded, so it is
 /// not made) and the ledger's per-layer view. A level of a layer is resident when any unit that holds it is.
 #[derive(Clone, Debug, PartialEq, Eq)]

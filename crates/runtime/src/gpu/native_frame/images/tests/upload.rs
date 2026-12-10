@@ -319,7 +319,7 @@ fn an_image_over_gpu_written_memory_takes_the_device_path_for_every_layout() {
 }
 
 #[test]
-fn a_non_resident_span_reads_as_zero_only_where_every_fetch_is_proven_and_else_the_layer_is_named() {
+fn a_non_resident_span_is_read_as_zero_bytes_and_never_named() {
     use crate::gpu::native_frame::issue::seam::fakes::OneRun;
     let s = texture_spec(&view_tsharp(6, 1, 5, 2)).unwrap();
     let layout = s.layout.as_ref().unwrap();
@@ -327,22 +327,17 @@ fn a_non_resident_span_reads_as_zero_only_where_every_fetch_is_proven_and_else_t
     let slice = layout.slice_size;
     // Two layers of poison; the save names layer 1 non-resident (the whole slice), layer 0 resident.
     let arena = NonRes { run: OneRun { base, bytes: vec![0xEEu8; 2 * slice as usize], save_holes: Vec::new() }, nonres: vec![(base + slice, base + 2 * slice)] };
-    // Proven: the layer is read, its bytes the zero of the span (nothing of the poison reaches the staging of layer 1).
     let (mut names, mut staging, mut regions) = (BTreeSet::new(), Vec::new(), Vec::new());
-    let done = upload_layers_from(0, base, 2, layout, None, true, &arena, &mut names, &mut staging, &mut regions);
-    assert!(names.is_empty(), "{names:?}");
+    let done = upload_layers_from(0, base, 2, layout, None, &arena, &mut names, &mut staging, &mut regions);
+    assert!(names.is_empty(), "no name for a layer over a non-resident span: {names:?}");
     assert_eq!(done.len(), 2);
     for r in regions.iter().filter(|r| r.layer == 1) {
         let end = staging.len().min(r.buffer_offset as usize + (r.width * r.height * 4) as usize);
-        assert!(staging[r.buffer_offset as usize..end].iter().all(|b| *b == 0), "layer 1 mip {} is the zero texel", r.mip);
+        assert!(staging[r.buffer_offset as usize..end].iter().all(|b| *b == 0), "layer 1 mip {} is the zero bytes", r.mip);
     }
     assert!(regions.iter().any(|r| r.layer == 0), "the resident layer 0 is read");
-    // Not proven (a fetch with the bit clear, a load, TFE): layer 1 is not read and the refusal is named; layer 0 (resident) still is.
-    let (mut names, mut staging, mut regions) = (BTreeSet::new(), Vec::new(), Vec::new());
-    let done = upload_layers_from(0, base, 2, layout, None, false, &arena, &mut names, &mut staging, &mut regions);
-    assert_eq!(names.iter().map(String::as_str).collect::<Vec<_>>(), [name::PRT_NONRESIDENT_VALUE_UNPROVEN]);
-    assert_eq!(done.into_iter().collect::<Vec<_>>(), [0]);
-    assert!(regions.iter().all(|r| r.layer == 0));
+    // The layer is the one the image marks as the device's value.
+    assert_eq!(device_value_layers(0, base, 2, layout, None, &done, &arena), vec![(1, 2)]);
 }
 
 /// An NFSAVE3 record of a block-compressed image is the image itself: saved in its own `VkFormat`, a level `ceil(w/4) x ceil(h/4)`

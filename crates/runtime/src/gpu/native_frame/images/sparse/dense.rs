@@ -36,6 +36,7 @@
 //! creation's upload does.
 
 use super::super::*;
+use super::feed::MapLog;
 use super::{MapEvent, SparseOffer};
 use std::ops::Range;
 
@@ -82,22 +83,14 @@ pub fn route_of(fallback: Option<&str>) -> Route {
 /// (`prt_sparse_single_miptail`, `prt_bind_granularity`) and the page pool (`prt_page_pool_full`) are decided where those facts are known
 /// (prtb2make, prtb3bind) and come to [`route_of`] by name. Pure: no card, vendor or driver key.
 pub fn offer_fallback(offer: &SparseOffer, volume: bool) -> Option<&'static str> {
-    let image_type = if volume { offer.image3d } else { offer.image2d };
-    if !offer.binding || !image_type {
-        Some(name::PRT_SPARSE_UNSUPPORTED)
-    } else if offer.queue_family.is_none() {
-        Some(name::PRT_SPARSE_NO_QUEUE)
-    } else if !offer.strict {
-        Some(name::PRT_DEVICE_NOT_STRICT)
-    } else {
-        None
-    }
+    // The one rule is the offer's own (`SparseOffer::fallback`, prtb1dev).
+    offer.fallback(if volume { super::offer::ImageKind::Image3D } else { super::offer::ImageKind::Image2D })
 }
 
-/// What the device offers for sparse images. Until the device facts are read (prtb1dev: `Ctx::sparse`), the default offer, which offers
-/// nothing: every PRT image takes this route, as an image on a device without sparse support does.
+/// What the device offers for sparse images, as it reports it (`Ctx::sparse`, prtb1dev: the features, `residencyNonResidentStrict` and the family that
+/// binds). No card, vendor or driver key (owner G372).
 pub fn device_offer() -> SparseOffer {
-    SparseOffer::default()
+    crate::gpu::vk::ctx().sparse
 }
 
 /// The route of an image of `layers` layers of `slice` bytes at `base`: route C only for an image whose span holds a non-resident byte (a
@@ -241,7 +234,7 @@ pub fn zero_plan(layout: &NativeLayout, mips: &Range<usize>, layers: &[u32]) -> 
 pub fn refill(arena: &dyn Arena, layout: &NativeLayout, d: &Dense, layers: &[u32], staging: &mut Vec<u8>, regions: &mut Vec<Region>) -> (Vec<u32>, BTreeSet<String>) {
     let (mut read, mut names) = (Vec::new(), BTreeSet::new());
     for &layer in layers {
-        let done = upload_layers_from(layer, d.base, layer + 1, layout, d.view.as_ref(), true, arena, &mut names, staging, regions);
+        let done = upload_layers_from(layer, d.base, layer + 1, layout, d.view.as_ref(), arena, &mut names, staging, regions);
         if done.contains(&layer) {
             read.push(layer);
         }
@@ -286,7 +279,7 @@ pub fn copy_aspect(format: vk::Format, aspect: vk::ImageAspectFlags) -> vk::Imag
     }
 }
 
-fn copy_of(r: &Region, aspect: vk::ImageAspectFlags) -> vk::BufferImageCopy {
+pub(super) fn copy_of(r: &Region, aspect: vk::ImageAspectFlags) -> vk::BufferImageCopy {
     vk::BufferImageCopy::default()
         .buffer_offset(r.buffer_offset)
         .image_subresource(vk::ImageSubresourceLayers { aspect_mask: aspect, mip_level: r.mip, base_array_layer: r.layer, layer_count: 1 })
@@ -298,8 +291,14 @@ impl NativeImages {
     /// its layers match. Returns the record for the entry.
     pub(in crate::gpu::native_frame::images) fn dense_record(&mut self, arena: &dyn Arena, p: &Plan, fallback: &'static str) -> Option<Dense> {
         let layout = p.layout.as_ref().ok()?;
+        // The change feed follows the image (its layers are zeroed or read again by `dense_apply` from the same log): the generation is read before the
+        // spans are asked, so a change after it reaches the image at the feed's next poll.
+        let generation = super::feed::KernelLog.generation();
         let spans = arena.non_resident_spans(GuestRange { base: p.base, len: layout.slice_size.saturating_mul(u64::from(p.layers)) });
         self.fill_line(format!("{fallback}: surface {:#x} {:?} {}x{} lv{} x{} made dense, {} non-resident span(s) uploaded as zero bytes", p.base, p.format, p.width, p.height, p.levels, p.layers, spans.len()));
+        if let Some(lane) = &self.sparse.lane {
+            lane.with(|feed, _| feed.register_dense(p.base, generation));
+        }
         Some(Dense::new(p, layout, fallback, spans))
     }
 

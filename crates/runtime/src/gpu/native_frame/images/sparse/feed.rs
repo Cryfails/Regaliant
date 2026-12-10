@@ -82,6 +82,24 @@ pub trait Pages {
 pub trait Binder: Pages + SparseBinds {}
 impl<T: Pages + SparseBinds> Binder for T {}
 
+/// The binder of a lane that has none: no pages, nothing queued.
+struct NoBinder;
+
+impl Pages for NoBinder {
+    fn place(&mut self, _image: SparseId, _part: Part) -> Result<PageRef, &'static str> {
+        Err(name::PRT_SPARSE_UNSUPPORTED)
+    }
+}
+
+impl SparseBinds for NoBinder {
+    fn queue(&mut self, _image: vk::Image, _list: BindList) -> u64 {
+        0
+    }
+    fn try_queue(&mut self, _image: vk::Image, _list: BindList) -> Result<u64, &'static str> {
+        Err(name::PRT_SPARSE_UNSUPPORTED)
+    }
+}
+
 /// One sparse image the feed follows: its guest span `base..end`, its Vulkan handle, its units and the residency last bound.
 struct FeedImage {
     id: SparseId,
@@ -112,6 +130,9 @@ pub struct FeedOut {
     /// Images (or units of them) left as they were, with the name: `prt_bind_granularity` (a map edge cuts a unit), `prt_sparse_single_miptail`,
     /// `prt_page_pool_full`.
     pub refused: Vec<(SparseId, &'static str)>,
+    /// The changes of the log this poll read (every merged range as an event), kept only while a dense image (route C) is followed: its layers are
+    /// zeroed or read again by `NativeImages::dense_apply` from the same log. An overflowed log gives one event over the whole address space.
+    pub events: Vec<MapEvent>,
 }
 
 /// The counted notes of the feed (`take_notes` hands them over and clears them).
@@ -134,7 +155,7 @@ pub struct FeedGate {
 }
 
 impl FeedGate {
-    /// Whether the map moved since the feed last looked and there is a sparse image to look at: two atomic loads, no lock, no allocation.
+    /// Whether the map moved since the feed last looked and there is an image (sparse or dense) to look at: two atomic loads, no lock, no allocation.
     pub fn moved(&self, log: &dyn MapLog) -> bool {
         let now = log.generation();
         now != self.seen.load(Ordering::Relaxed) && self.images.load(Ordering::Acquire) != 0
@@ -163,6 +184,8 @@ fn merged_ranges(pairs: impl Iterator<Item = (u64, u64)>) -> Vec<(u64, u64)> {
 /// The feed: the sparse images it follows and the generation it has seen.
 pub struct Feed {
     gate: Arc<FeedGate>,
+    /// The dense images (route C) followed by their guest base: they take no binds from the feed, only the events (`FeedOut::events`).
+    dense: BTreeMap<u64, u32>,
     /// By guest base and id (aliased images may share a base).
     images: BTreeMap<(u64, SparseId), FeedImage>,
     /// The longest guest span of any image: a range meets only images that start within it below the range.
@@ -181,7 +204,7 @@ impl Default for Feed {
 
 impl Feed {
     pub fn new() -> Feed {
-        Feed { gate: Arc::new(FeedGate { seen: AtomicU64::new(0), images: AtomicUsize::new(0) }), images: BTreeMap::new(), max_len: 0, notes: FeedNotes::default(), epoch: 0, replay_done: None }
+        Feed { gate: Arc::new(FeedGate { seen: AtomicU64::new(0), images: AtomicUsize::new(0) }), dense: BTreeMap::new(), images: BTreeMap::new(), max_len: 0, notes: FeedNotes::default(), epoch: 0, replay_done: None }
     }
 
     /// The lock-free side the submission path checks first.
@@ -197,13 +220,39 @@ impl Feed {
     /// `gen_before_query` is `log.generation()` read BEFORE the creation asked for the non-resident spans: a change after it is applied by the
     /// next poll (a change the query already saw gives no diff).
     pub fn register(&mut self, id: SparseId, image: vk::Image, base: u64, end: u64, map: Box<dyn UnitMap + Send>, state: Vec<(Part, Residency)>, gen_before_query: u64) {
-        if self.images.is_empty() || gen_before_query < self.gate.seen.load(Ordering::Relaxed) {
+        if (self.images.is_empty() && self.dense.is_empty()) || gen_before_query < self.gate.seen.load(Ordering::Relaxed) {
             self.gate.seen.store(gen_before_query, Ordering::Relaxed);
         }
         self.max_len = self.max_len.max(end.saturating_sub(base));
         self.images.insert((base, id), FeedImage { id, image, base, end, map, state: state.into_iter().collect() });
         self.epoch += 1;
-        self.gate.images.store(self.images.len(), Ordering::Release);
+        self.store_count();
+    }
+
+    /// Follows a dense image (route C) made at guest `base`: its layers are kept in step with the game's map by `NativeImages::dense_apply` from the
+    /// events of the same log (`FeedOut::events`). `gen_before_query`: as for [`Feed::register`].
+    pub fn register_dense(&mut self, base: u64, gen_before_query: u64) {
+        if (self.images.is_empty() && self.dense.is_empty()) || gen_before_query < self.gate.seen.load(Ordering::Relaxed) {
+            self.gate.seen.store(gen_before_query, Ordering::Relaxed);
+        }
+        *self.dense.entry(base).or_insert(0) += 1;
+        self.store_count();
+    }
+
+    /// Stops following a dense image of guest `base` (made again, or retired).
+    pub fn unregister_dense(&mut self, base: u64) {
+        if let Some(n) = self.dense.get_mut(&base) {
+            *n -= 1;
+            if *n == 0 {
+                self.dense.remove(&base);
+            }
+        }
+        self.store_count();
+    }
+
+    fn store_count(&self) {
+        let dense: u32 = self.dense.values().sum();
+        self.gate.images.store(self.images.len() + dense as usize, Ordering::Release);
     }
 
     /// Stops following an image (it was destroyed or reshaped).
@@ -211,7 +260,7 @@ impl Feed {
         self.images.retain(|_, i| i.id != id);
         self.max_len = self.images.values().map(|i| i.end.saturating_sub(i.base)).max().unwrap_or(0);
         self.epoch += 1;
-        self.gate.images.store(self.images.len(), Ordering::Release);
+        self.store_count();
     }
 
     pub fn take_notes(&mut self) -> FeedNotes {
@@ -240,18 +289,25 @@ impl Feed {
         if now == self.gate.seen.load(Ordering::Relaxed) {
             return out;
         }
-        if self.images.is_empty() {
+        if self.images.is_empty() && self.dense.is_empty() {
             self.gate.seen.store(now, Ordering::Relaxed);
             return out;
         }
         let (to, keys) = match log.changes_since(self.gate.seen.load(Ordering::Relaxed)) {
             Some((to, events)) => {
                 let ranges = merged_ranges(events.iter().map(|e| (e.start, e.end)));
-                (to, self.meeting(&ranges))
+                let keys = self.meeting(&ranges);
+                if !self.dense.is_empty() {
+                    out.events = events;
+                }
+                (to, keys)
             }
             None => {
                 // The ring no longer reaches back: nothing is known of what changed, so every image is asked again in full.
                 self.notes.overflow += 1;
+                if !self.dense.is_empty() {
+                    out.events = vec![MapEvent { map_gen: now, start: 0, end: u64::MAX }];
+                }
                 (now, self.images.keys().copied().collect())
             }
         };
@@ -318,14 +374,12 @@ fn requery(img: &mut FeedImage, nonres: &dyn Fn(GuestRange) -> Vec<(u64, u64)>, 
     for &(part, _) in changed.iter().filter(|c| c.1 == Residency::NonResident) {
         list.unbind(part);
         unmapped.push(part);
-        img.state.insert(part, Residency::NonResident);
     }
     for &(part, _) in changed.iter().filter(|c| c.1 == Residency::Resident) {
         match io.place(img.id, part) {
             Ok(pages) => {
                 list.bind(part, pages);
                 mapped.push(part);
-                img.state.insert(part, Residency::Resident);
             }
             Err(n) => out.refused.push((img.id, n)),
         }
@@ -333,8 +387,23 @@ fn requery(img: &mut FeedImage, nonres: &dyn Fn(GuestRange) -> Vec<(u64, u64)>, 
     if list.is_empty() {
         return None;
     }
-    let bind_value = io.queue(img.image, list);
-    Some(ImageChange { id: img.id, image: img.image, mapped, unmapped, bind_value })
+    // A list the binder refuses leaves the image's recorded residency as it was (the binder returns the pages it was given) and is named; the next
+    // change that meets the image asks again.
+    match io.try_queue(img.image, list) {
+        Ok(bind_value) => {
+            for &p in &unmapped {
+                img.state.insert(p, Residency::NonResident);
+            }
+            for &p in &mapped {
+                img.state.insert(p, Residency::Resident);
+            }
+            Some(ImageChange { id: img.id, image: img.image, mapped, unmapped, bind_value })
+        }
+        Err(n) => {
+            out.refused.push((img.id, n));
+            None
+        }
+    }
 }
 
 /// The non-resident spans of `r` in the process's own memory: the unmapped runs (`unmapped(lo, hi)`: `mem::unmapped_runs`) inside the PRT
@@ -409,9 +478,11 @@ impl SparseLane {
         let g = &mut *g;
         let mut out = FeedOut::default();
         if moved {
-            if let Some(io) = g.io.as_deref_mut() {
-                out = g.feed.poll(log, nonres, io);
-            }
+            // With no binder (a device that offers no sparse images) only the dense images are followed: nothing is bound.
+            out = match g.io.as_deref_mut() {
+                Some(io) => g.feed.poll(log, nonres, io),
+                None => g.feed.poll(log, nonres, &mut NoBinder),
+            };
         }
         g.feed.replay_changes(replay);
         let notes = g.feed.take_notes();

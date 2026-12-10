@@ -480,7 +480,6 @@ impl NativeImages {
                 dcc_saved,
                 dcc_clear: None,
                 skip_layers: 0,
-                prt_zero: false,
             };
             // The rows the ledger kept for the imported depth plane (what the read image's writers did) outlive the new image's
             // own creation records, as `grow` keeps them.

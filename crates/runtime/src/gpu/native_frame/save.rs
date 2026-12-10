@@ -66,9 +66,11 @@ pub trait GuestMem: Send + Sync {
     /// The end of the mapping holding `a`: the cap for pointers no descriptor sizes.
     fn vma_end(&self, a: u64) -> Option<u64>;
     /// Whether every byte of [a, a + len) lies inside one partially-resident-texture aperture the title set
-    /// (`sceKernelSetPrtAperture`): unmapped pages there are non-resident. The value a fetch of one returns is not defined by
-    /// the sources (only `BLEND_ZERO_PRT` set defines zero; the title never sets it; `PRT_DEFAULT` does not exist; KB R548, R553), so
-    /// the engine refuses such reads by name (`prt_nonresident_value_unproven`) until console evidence. No aperture: false.
+    /// (`sceKernelSetPrtAperture`): unmapped pages there are non-resident. No source defines what the console returns for a fetch of one
+    /// (only `BLEND_ZERO_PRT` set defines zero; the title never sets it; `PRT_DEFAULT` does not exist; KB R548, R553), and owner G391 (12-10) rules
+    /// that the engine does not stop for want of a console: the read is accepted and gets the device's value for a non-resident region (Vulkan
+    /// `residencyNonResidentStrict`: "as if the resource was populated with 0"), counted by image format as `prt_nonresident_device_value`.
+    /// No aperture: false.
     fn prt(&self, _a: u64, _len: u64) -> bool {
         false
     }
@@ -829,8 +831,8 @@ pub struct Touch {
     pub meta_base: Vec<(u64, u64)>,
     /// The same pairs with the metadata's kind (`metab.<i>.<k>` lines of the save): (metadata address, the image's base, "dcc" or "htile").
     pub meta_pairs: Vec<(u64, u64, &'static str)>,
-    /// Spans of texture memory not mapped that lie inside a PRT aperture (`Collector::texture`): non-resident (the value of a fetch is not
-    /// defined by the sources; the replay's own zero fill is the engine's, see `prt_nonresident_value_unproven`).
+    /// Spans of texture memory not mapped that lie inside a PRT aperture (`Collector::texture`): non-resident (a fetch of one gets the device's
+    /// value, see `prt_nonresident_device_value`; the replay reads them as zero bytes, the value of a strict sparse device).
     pub nonresident: Vec<(u64, u64)>,
 }
 
@@ -1106,12 +1108,12 @@ impl Collector {
     }
 
     /// The unmapped spans of a texture: those inside a PRT aperture are non-resident pages (the
-    /// title's `sceKernelSetPrtAperture`; the value a fetch of one returns is not defined by the sources except with `BLEND_ZERO_PRT` set,
+    /// title's `sceKernelSetPrtAperture`; a source defines the value of a fetch of one only with `BLEND_ZERO_PRT` set,
     /// which the title never sets, KB R548, R553; RDNA 2 ISA, sampler word `blend_zero_prt`: "For PRT fetches, zero out texel if not
     /// resident"; a Vulkan sparse image's non-resident reads are "as if the resource was populated with 0",
     /// `residencyNonResidentStrict`). They are recorded as such (`Touch::nonresident`) and are no hole of the save; the replay keeps the
-    /// zero only where every fetch of the image has the proof (`ImageUses::prt_zero_ok`, `prt_zero_exact`) and names
-    /// `prt_nonresident_value_unproven` elsewhere. Returns the first byte of the first span outside every aperture: that is
+    /// zero bytes for every fetch (the device's value for a non-resident region) and counts each read of such a layer as
+    /// `prt_nonresident_device_value` (the census suffixes keep the S# `BLEND_ZERO_PRT` and TFE differences visible). Returns the first byte of the first span outside every aperture: that is
     /// `texture_unmapped` (what the GPU returns there is not known).
     fn unresolved(&self, t: &mut Touch, gaps: &[(u64, u64)]) -> Option<u64> {
         let mut first = None;

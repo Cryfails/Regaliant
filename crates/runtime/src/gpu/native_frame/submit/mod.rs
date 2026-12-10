@@ -750,6 +750,12 @@ impl Spine {
             return Err(Stop(f));
         }
         let _form = self.bind_form.lock();
+        // The game's own map or unmap of memory an image already used (`ImageBindOp::ordered`): a draw it recorded before the change must run before the
+        // bind, but every batch not yet submitted waits the bind (below). So the work recorded so far goes to the device first, the bind waits its values
+        // and the batches recorded after it wait the bind: the game's order holds. A creation's or a release's bind needs none of this.
+        if images.iter().any(|i| i.ordered) {
+            self.submit_recorded_work()?;
+        }
         {
             let mut b = self.binds.lock();
             if let Some(open) = b.open.as_mut() {
@@ -776,6 +782,25 @@ impl Spine {
         b.open = Some(batch);
         self.bind_open_a.store(true, Ordering::Release);
         Ok(value)
+    }
+
+    /// Closes every queue's open batch that holds work and submits the closed batches that are ready (an open bind batch first, since a closed batch may wait
+    /// it). Cost: the one lock of each of the eight queues a change set already takes; nothing when no batch holds work. A batch that cannot be submitted yet
+    /// (it waits another queue's value that is not submitted) stays closed: it then waits the bind queued next, and the order of its work against the change is
+    /// the game's own label order (a game does not unmap what work it has not seen finish still reads).
+    fn submit_recorded_work(&self) -> Result<(), Stop> {
+        self.seal_binds()?;
+        for slot in 0..MAX_QUEUES {
+            let mut q = self.q(slot);
+            self.check(&q)?;
+            if q.open.has_work() {
+                self.close_open(slot, &mut q);
+            }
+            if !q.closed.is_empty() {
+                self.submit_closed(slot, &mut q)?;
+            }
+        }
+        Ok(())
     }
 
     /// Submits the open bind batch now (the end of a change set), then retries the queues that wait for it.

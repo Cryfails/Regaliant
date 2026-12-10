@@ -129,6 +129,7 @@ fn entry(base: u64, n: u64) -> Entry {
     let ss = l.slice_size;
     Entry {
         cube_ok: false,
+        device_value: Vec::new(),
         sparse: None,
         dense: None,
         image: img(n),

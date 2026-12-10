@@ -57,6 +57,9 @@ pub struct OpaqueBind {
 pub struct ImageBindOp {
     /// The raw `VkImage` handle.
     pub image: u64,
+    /// The change is the game's own map or unmap of memory the image already used (the change feed), not a creation's or a release's: every batch
+    /// the game recorded before it must run before it (`Spine::queue_bind` submits the work recorded so far first).
+    pub ordered: bool,
     pub blocks: Vec<BlockBind>,
     pub opaque: Vec<OpaqueBind>,
 }
@@ -68,6 +71,7 @@ impl ImageBindOp {
 
     /// Adds `later`'s binds; a range `later` binds again replaces the earlier bind of that range (the net result of the two change sets).
     fn merge(&mut self, later: ImageBindOp) {
+        self.ordered |= later.ordered;
         for b in later.blocks {
             self.blocks.retain(|e| e.key() != b.key());
             self.blocks.push(b);
@@ -122,8 +126,8 @@ mod tests {
 
     #[test]
     fn a_later_bind_of_a_range_replaces_the_earlier_one_in_a_merged_batch() {
-        let mut b = BindBatch { value: 3, waits: [0; super::super::MAX_QUEUES], images: vec![ImageBindOp { image: 7, blocks: vec![blk(0, 0, Some(0)), blk(0, 128, Some(0x10000))], opaque: vec![] }] };
-        b.merge(vec![ImageBindOp { image: 7, blocks: vec![blk(0, 0, None)], opaque: vec![OpaqueBind { resource_offset: 0x40000, size: 0x10000, memory: None }] }]);
+        let mut b = BindBatch { value: 3, waits: [0; super::super::MAX_QUEUES], images: vec![ImageBindOp { image: 7, blocks: vec![blk(0, 0, Some(0)), blk(0, 128, Some(0x10000))], opaque: vec![], ordered: false }] };
+        b.merge(vec![ImageBindOp { image: 7, blocks: vec![blk(0, 0, None)], opaque: vec![OpaqueBind { resource_offset: 0x40000, size: 0x10000, memory: None }], ordered: false }]);
         assert_eq!(b.images.len(), 1);
         let i = &b.images[0];
         assert_eq!(i.blocks.iter().filter(|e| e.offset[0] == 0).count(), 1, "a range is bound once in a batch");
@@ -135,7 +139,7 @@ mod tests {
     #[test]
     fn another_image_is_added_and_an_empty_op_is_dropped() {
         let mut b = BindBatch { value: 1, waits: [0; super::super::MAX_QUEUES], images: vec![] };
-        b.merge(vec![ImageBindOp { image: 1, blocks: vec![blk(0, 0, Some(0))], opaque: vec![] }, ImageBindOp { image: 2, ..Default::default() }, ImageBindOp { image: 3, blocks: vec![blk(1, 0, Some(0))], opaque: vec![] }]);
+        b.merge(vec![ImageBindOp { image: 1, blocks: vec![blk(0, 0, Some(0))], opaque: vec![], ordered: false }, ImageBindOp { image: 2, ..Default::default() }, ImageBindOp { image: 3, blocks: vec![blk(1, 0, Some(0))], opaque: vec![], ordered: false }]);
         assert_eq!(b.images.iter().map(|i| i.image).collect::<Vec<_>>(), vec![1, 3]);
     }
 }

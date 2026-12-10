@@ -27,11 +27,16 @@
 //! Per-frame cost: none. One `Arena::non_resident_spans` call per image made (a plain image: one binary search); everything else only for an image
 //! that is made sparse, once: one sparse requirements query, one walk of the spans, one page request and one bind list queued.
 
+use super::feed::SparseLane;
+use super::host::{PendingMaps, SharedBinder};
+use super::offer::{self, FormatEntry, ImageKind, ReqEntry};
 use super::units::{self, LevelGeom, LevelMask, Place};
-use super::{BindList, FormatSparse, PageRef, Part, Residency, SparseBinds, SparseId, SparseOffer};
+use super::{FormatSparse, Part, Residency, SparseId, SparseOffer};
 use crate::gpu::native_frame::images::name;
+use crate::gpu::native_frame::images::tsharp::ViewFill;
 use ash::vk;
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 /// What the image to make asks of the device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,16 +66,11 @@ pub trait Probe {
 }
 
 /// The offer and the probe against one ask: Ok, or the name of the first thing the device lacks (in the order the spec's rules come: the
-/// features, a queue family, strict reads, then the format).
+/// features, a queue family, strict reads: `SparseOffer::fallback`, prtb1dev; then the format).
 pub fn check_offer(offer: &SparseOffer, ask: &Ask, probe: &mut dyn Probe) -> Result<(), &'static str> {
-    if !offer.binding || !(if ask.volume { offer.image3d } else { offer.image2d }) {
-        return Err(name::PRT_SPARSE_UNSUPPORTED);
-    }
-    if offer.queue_family.is_none() {
-        return Err(name::PRT_SPARSE_NO_QUEUE);
-    }
-    if !offer.strict {
-        return Err(name::PRT_DEVICE_NOT_STRICT);
+    let kind = if ask.volume { ImageKind::Image3D } else { ImageKind::Image2D };
+    if let Some(n) = offer.fallback(kind) {
+        return Err(n);
     }
     probe.support(ask)
 }
@@ -105,38 +105,24 @@ pub fn verdict(has_spans: bool, attached: bool, thick: bool, offer: &SparseOffer
     Verdict::Sparse
 }
 
-/// The members of one `VkSparseImageMemoryRequirements` as the engine's [`FormatSparse`].
-pub fn format_sparse_of(r: &vk::SparseImageMemoryRequirements) -> FormatSparse {
-    let g = r.format_properties.image_granularity;
-    FormatSparse {
-        granularity: [g.width, g.height, g.depth],
-        flags: r.format_properties.flags,
-        first_tail_lod: r.image_mip_tail_first_lod,
-        tail_size: r.image_mip_tail_size,
-        tail_offset: r.image_mip_tail_offset,
-        tail_stride: r.image_mip_tail_stride,
+/// The format's sparse facts of an image whose aspects are `aspect`, from the device's own entries (`offer::format_sparse`, prtb1dev: the entries of
+/// `vkGetPhysicalDeviceSparseImageFormatProperties` `props` and of `vkGetImageSparseMemoryRequirements` `reqs` must agree, one entry, no metadata aspect,
+/// no zero block dimension) with the entry's aspect the image's own. Else `prt_sparse_format_unsupported`: the dense route.
+pub fn pick_requirements(reqs: &[vk::SparseImageMemoryRequirements], aspect: vk::ImageAspectFlags, props: &[FormatEntry]) -> Result<FormatSparse, &'static str> {
+    let entries: Vec<ReqEntry> = reqs.iter().map(ReqEntry::from_vk).collect();
+    if entries.len() == 1 && entries[0].format.aspect != aspect {
+        return Err(name::PRT_SPARSE_FORMAT_UNSUPPORTED);
     }
+    offer::format_sparse(props, &entries)
 }
 
-/// The one requirements entry of an image whose aspects are `aspect`: exactly one entry, of those aspects, no metadata (else
-/// `prt_sparse_format_unsupported`: the dense route).
-pub fn pick_requirements(reqs: &[vk::SparseImageMemoryRequirements], aspect: vk::ImageAspectFlags) -> Result<FormatSparse, &'static str> {
-    match reqs {
-        [one] if one.format_properties.aspect_mask == aspect => Ok(format_sparse_of(one)),
-        _ => Err(name::PRT_SPARSE_FORMAT_UNSUPPORTED),
-    }
+/// The units a creation or a remap binds: every resident part that has a place with memory, in the order of `units` (a part with no place or no bytes
+/// holds no memory: a format with no tail has none to bind). The binder takes the pages (`StoreBinder::set_residency`).
+pub fn initial_parts(units: &[(Part, Residency)], place: &dyn Fn(Part) -> Option<Place>) -> Vec<(Part, Residency)> {
+    units.iter().filter(|(p, r)| *r == Residency::Resident && place(*p).is_some_and(|pl| pl.bytes() > 0)).copied().collect()
 }
 
-/// Where the engine's sparse memory comes from: pages of its own pool, a contiguous extent per request. Implemented by the page pool piece
-/// (prtb3bind); a test double records the requests.
-pub trait PageSource: Send {
-    /// `bytes` (a multiple of `align`, the sparse block size) of memory of a type in `memory_type_bits`; `prt_page_pool_full` when the pool cannot grow.
-    fn take(&mut self, bytes: u64, align: u64, memory_type_bits: u32) -> Result<PageRef, &'static str>;
-    /// Gives extents back: the image they backed is destroyed (or never made) and no submission can use it.
-    fn give(&mut self, pages: &[(PageRef, u64)]);
-}
-
-/// What the store knows of one sparse image.
+/// What the store knows of one sparse image. The pages it holds are the binder's (`bind::Binder` tracks each resident part's extent).
 #[derive(Debug)]
 pub struct SparseRecord {
     pub image: vk::Image,
@@ -151,10 +137,8 @@ pub struct SparseRecord {
     pub geom: Vec<LevelGeom>,
     pub units: Vec<(Part, Residency)>,
     pub mask: LevelMask,
-    /// The pages each resident part holds (the extent and its size).
-    pub pages: BTreeMap<Part, (PageRef, u64)>,
-    /// The value of the bind timeline semaphore the initial binds signal (0: none queued).
-    pub bind_value: u64,
+    /// The T#'s view interval the creation's upload used (a later read of newly mapped units reads the same bytes).
+    pub view: Option<ViewFill>,
 }
 
 impl SparseRecord {
@@ -165,39 +149,6 @@ impl SparseRecord {
     pub fn resident_count(&self) -> usize {
         self.units.iter().filter(|u| u.1 == Residency::Resident).count()
     }
-    /// The extents the image holds, for giving back.
-    pub fn held(&self) -> Vec<(PageRef, u64)> {
-        self.pages.values().copied().collect()
-    }
-}
-
-/// The pages and the bind list of the resident units of an image: one extent per resident part, bound in the order of `units`. On the first part the
-/// pool cannot give, everything taken is given back and the pool's name is the answer.
-pub fn initial_binds(units: &[(Part, Residency)], place: &dyn Fn(Part) -> Option<Place>, block_bytes: u64, memory_type_bits: u32, pool: &mut dyn PageSource) -> Result<(BindList, BTreeMap<Part, (PageRef, u64)>), &'static str> {
-    let mut list = BindList::default();
-    let mut held: BTreeMap<Part, (PageRef, u64)> = BTreeMap::new();
-    for (part, r) in units {
-        if *r != Residency::Resident {
-            continue;
-        }
-        let bytes = match place(*part) {
-            Some(p) if p.bytes() > 0 => p.bytes(),
-            // A part with no place or no bytes holds no memory (a format with no tail has none to bind).
-            _ => continue,
-        };
-        match pool.take(bytes, block_bytes, memory_type_bits) {
-            Ok(page) => {
-                list.bind(*part, page);
-                held.insert(*part, (page, bytes));
-            }
-            Err(n) => {
-                let all: Vec<(PageRef, u64)> = held.values().copied().collect();
-                pool.give(&all);
-                return Err(n);
-            }
-        }
-    }
-    Ok((list, held))
 }
 
 /// The residency of a larger or reshaped image's units from the image it replaces: a unit the old image had keeps the old image's state (the state its
@@ -211,12 +162,16 @@ pub fn carry_units(new: &mut [(Part, Residency)], old: &[(Part, Residency)]) {
     }
 }
 
-/// The store's sparse state: what the device offers, where binds and pages go, the records, and the counted fallbacks.
+/// The store's sparse state: where binds and pages go, the records, and the counted fallbacks. What the device offers is `Ctx::sparse`
+/// (`dense::device_offer`), never a copy kept here.
 #[derive(Default)]
 pub struct State {
-    pub offer: SparseOffer,
-    pub binds: Option<Box<dyn SparseBinds + Send>>,
-    pub pages: Option<Box<dyn PageSource>>,
+    /// The binder (the page pool and the bind queue), shared with the change feed's lane; None where no spine binds (a replay with no live engine).
+    pub host: Option<SharedBinder>,
+    /// The change feed's lane (`LiveShared::sparse`): sparse and dense images are registered with it. None: nothing follows the game's map.
+    pub lane: Option<Arc<SparseLane>>,
+    /// The work the lane's polls left for the store (`PendingMaps`).
+    pub pending: Option<Arc<PendingMaps>>,
     pub records: HashMap<SparseId, SparseRecord>,
     next: u32,
     /// Each fallback name and the images it sent the dense route (a census; the reason is counted once per image).
@@ -226,34 +181,36 @@ pub struct State {
     memo: HashMap<(i32, u32, u32), Option<(u32, u32, u32)>>,
     /// Images made sparse (for the frame text and the tests).
     pub made: u64,
+    /// Retired sparse images and the bind value their unbinds are queued at: the image is destroyed only after the bind timeline passes it.
+    pub retiring: HashMap<vk::Image, u64>,
+    /// Sparse images a build made and could not fill, and the bind value their unbinds wait for: destroyed once the timeline passes it.
+    pub discarded: Vec<(vk::Image, u64)>,
 }
 
 impl State {
-    /// The device offers sparse images and the binds and the pages are attached: an image can be made sparse. (A device that offers nothing
-    /// sparse never reaches the probe: [`check_offer`] names it.)
+    /// The binder is attached: an image can be made sparse. (A device that offers nothing sparse never reaches the probe: [`check_offer`] names it.)
     pub fn attached(&self) -> bool {
-        self.binds.is_some() && self.pages.is_some()
+        self.host.is_some()
     }
     pub fn note(&mut self, why: &'static str) {
         *self.notes.entry(why).or_insert(0) += 1;
     }
-    pub fn insert(&mut self, rec: SparseRecord) -> SparseId {
+    /// The name the next sparse image takes (a plain index).
+    pub fn next_id(&mut self) -> SparseId {
         let id = SparseId(self.next);
         self.next += 1;
+        id
+    }
+    pub fn insert(&mut self, id: SparseId, rec: SparseRecord) {
         self.made += 1;
         self.records.insert(id, rec);
-        id
     }
     pub fn record(&self, id: SparseId) -> Option<&SparseRecord> {
         self.records.get(&id)
     }
-    /// Takes the record of a retired or failed image and gives its pages back to the pool.
-    pub fn release(&mut self, id: SparseId) -> Option<SparseRecord> {
-        let rec = self.records.remove(&id)?;
-        if let Some(p) = self.pages.as_mut() {
-            p.give(&rec.held());
-        }
-        Some(rec)
+    /// Takes the record of a retired or failed image (its pages are the binder's: `StoreBinder::release`).
+    pub fn take(&mut self, id: SparseId) -> Option<SparseRecord> {
+        self.records.remove(&id)
     }
     /// The device probe of this state (memoized by format, usage and flags).
     pub fn probe(&mut self) -> CtxProbe<'_> {
@@ -261,21 +218,29 @@ impl State {
     }
 }
 
-/// The real device's answer: `vkGetPhysicalDeviceImageFormatProperties` with the sparse flags (the creation limits of the combination, as
-/// `cube_supported` asks for the cube flag) and `vkGetPhysicalDeviceSparseImageFormatProperties` (some entry for this type and usage). Once per
-/// (format, usage, flags).
+/// The real device's answer: the format's own sparse entries (`Ctx::sparse_format_entries`, prtb1dev: the creation with the sparse flags and
+/// `vkGetPhysicalDeviceSparseImageFormatProperties2`, once per key) and the creation limits of the combination (`vkGetPhysicalDeviceImageFormatProperties`
+/// with the sparse flags, as `cube_supported` asks for the cube flag), once per (format, usage, flags).
 pub struct CtxProbe<'a> {
     memo: &'a mut HashMap<(i32, u32, u32), Option<(u32, u32, u32)>>,
 }
 
+impl CtxProbe<'_> {
+    /// The format's sparse entries for `ask` (single sample), or the name of the dense route.
+    pub fn entries(&mut self, ask: &Ask) -> Result<Vec<FormatEntry>, &'static str> {
+        let ty = if ask.volume { vk::ImageType::TYPE_3D } else { vk::ImageType::TYPE_2D };
+        crate::gpu::vk::ctx().sparse_format_entries(ask.format, ty, vk::SampleCountFlags::TYPE_1, ask.usage, ask.flags & !(vk::ImageCreateFlags::SPARSE_BINDING | vk::ImageCreateFlags::SPARSE_RESIDENCY))
+    }
+}
+
 impl Probe for CtxProbe<'_> {
     fn support(&mut self, ask: &Ask) -> Result<(), &'static str> {
+        self.entries(ask)?;
         let c = crate::gpu::vk::ctx();
         let ty = if ask.volume { vk::ImageType::TYPE_3D } else { vk::ImageType::TYPE_2D };
         let lim = *self.memo.entry((ask.format.as_raw(), ask.usage.as_raw(), ask.flags.as_raw())).or_insert_with(|| {
             let f = unsafe { c.instance.get_physical_device_image_format_properties(c.pdev, ask.format, ty, vk::ImageTiling::OPTIMAL, ask.usage, ask.flags) }.ok()?;
-            let sparse = unsafe { c.instance.get_physical_device_sparse_image_format_properties(c.pdev, ask.format, ty, vk::SampleCountFlags::TYPE_1, ask.usage, vk::ImageTiling::OPTIMAL) };
-            (!sparse.is_empty()).then_some((f.max_extent.width.min(f.max_extent.height), f.max_array_layers, f.max_mip_levels))
+            Some((f.max_extent.width.min(f.max_extent.height), f.max_array_layers, f.max_mip_levels))
         });
         match lim {
             Some((extent, layers, mips)) if ask.width <= extent && ask.height <= extent && ask.layers <= layers && ask.levels <= mips => Ok(()),
@@ -304,33 +269,6 @@ pub(crate) mod fakes {
             self.answer
         }
     }
-
-    /// A pool of `room` bytes that hands out consecutive extents and takes them back.
-    pub struct FakePool {
-        pub room: u64,
-        pub at: u64,
-        pub given: Vec<(PageRef, u64)>,
-        pub taken: Vec<(u64, u64, u32)>,
-    }
-    impl FakePool {
-        pub fn new(room: u64) -> FakePool {
-            FakePool { room, at: 0, given: Vec::new(), taken: Vec::new() }
-        }
-    }
-    impl PageSource for FakePool {
-        fn take(&mut self, bytes: u64, align: u64, bits: u32) -> Result<PageRef, &'static str> {
-            if self.at + bytes > self.room {
-                return Err(name::PRT_PAGE_POOL_FULL);
-            }
-            self.taken.push((bytes, align, bits));
-            let p = PageRef { chunk: 0, offset: self.at };
-            self.at += bytes;
-            Ok(p)
-        }
-        fn give(&mut self, pages: &[(PageRef, u64)]) {
-            self.given.extend_from_slice(pages);
-        }
-    }
 }
 
 #[cfg(test)]
@@ -341,7 +279,7 @@ mod tests {
     use crate::gpu::native_frame::images::sparse::Tail;
 
     fn offer() -> SparseOffer {
-        SparseOffer { binding: true, image2d: true, image3d: true, strict: true, std2d_shape: true, queue_family: Some(0) }
+        SparseOffer { binding: true, image2d: true, image3d: true, strict: true, std2d_shape: true, queue_family: Some(0), ..Default::default() }
     }
     fn ask(format: vk::Format, usage: vk::ImageUsageFlags, flags: vk::ImageCreateFlags) -> Ask {
         Ask { format, usage, flags: sparse_flags(flags), volume: false, width: 128, height: 128, layers: 192, levels: 8 }
@@ -431,20 +369,31 @@ mod tests {
         }
     }
 
+    /// The physical-device entry that agrees with `req(...)` (the two must agree: `offer::format_sparse`).
+    fn props_of(aspect: vk::ImageAspectFlags, flags: vk::SparseImageFormatFlags) -> Vec<FormatEntry> {
+        vec![FormatEntry { aspect, granularity: [64, 64, 1], flags }]
+    }
+
     #[test]
     fn the_requirements_become_the_format_facts_and_odd_shapes_go_dense() {
         let color = vk::ImageAspectFlags::COLOR;
-        let r = req(color, 3, 0x1_0000, vk::SparseImageFormatFlags::empty());
-        let f = pick_requirements(&[r], color).unwrap();
+        let none = vk::SparseImageFormatFlags::empty();
+        let r = req(color, 3, 0x1_0000, none);
+        let f = pick_requirements(&[r], color, &props_of(color, none)).unwrap();
         assert_eq!((f.granularity, f.first_tail_lod, f.tail_size, f.tail_offset, f.tail_stride), ([64, 64, 1], 3, 0x1_0000, 0x40_0000, 0x1_0000));
-        assert_eq!(pick_requirements(&[req(color, 0, 0, vk::SparseImageFormatFlags::SINGLE_MIPTAIL)], color).unwrap().single_miptail(), true);
-        // No entry, two entries, another aspect, a metadata entry: the dense route.
-        assert_eq!(pick_requirements(&[], color), Err("prt_sparse_format_unsupported"));
-        assert_eq!(pick_requirements(&[r, r], color), Err("prt_sparse_format_unsupported"));
-        assert_eq!(pick_requirements(&[req(vk::ImageAspectFlags::DEPTH, 0, 0, vk::SparseImageFormatFlags::empty())], color), Err("prt_sparse_format_unsupported"));
-        assert_eq!(pick_requirements(&[req(vk::ImageAspectFlags::METADATA, 0, 0, vk::SparseImageFormatFlags::empty())], color), Err("prt_sparse_format_unsupported"));
+        let single = vk::SparseImageFormatFlags::SINGLE_MIPTAIL;
+        assert!(pick_requirements(&[req(color, 0, 0, single)], color, &props_of(color, single)).unwrap().single_miptail());
+        // No entry, two entries, another aspect, a metadata entry, an entry the physical-device query did not give: the dense route.
+        assert_eq!(pick_requirements(&[], color, &props_of(color, none)), Err("prt_sparse_format_unsupported"));
+        assert_eq!(pick_requirements(&[r, r], color, &props_of(color, none)), Err("prt_sparse_format_unsupported"));
+        let depth = vk::ImageAspectFlags::DEPTH;
+        assert_eq!(pick_requirements(&[req(depth, 0, 0, none)], color, &props_of(depth, none)), Err("prt_sparse_format_unsupported"));
+        let meta = vk::ImageAspectFlags::METADATA;
+        assert_eq!(pick_requirements(&[req(meta, 0, 0, none)], color, &props_of(meta, none)), Err("prt_sparse_format_unsupported"));
+        assert_eq!(pick_requirements(&[r], color, &[]), Err("prt_sparse_format_unsupported"));
+        assert_eq!(pick_requirements(&[r], color, &props_of(color, single)), Err("prt_sparse_format_unsupported"), "the two queries disagree");
         // A depth image asks its own aspect.
-        assert!(pick_requirements(&[req(vk::ImageAspectFlags::DEPTH, 0, 0, vk::SparseImageFormatFlags::empty())], vk::ImageAspectFlags::DEPTH).is_ok());
+        assert!(pick_requirements(&[req(depth, 0, 0, none)], depth, &props_of(depth, none)).is_ok());
     }
 
     fn pool_layout() -> (NativeLayout, FormatSparse) {
@@ -453,7 +402,7 @@ mod tests {
     }
 
     #[test]
-    fn the_initial_binds_cover_the_resident_units_with_their_own_bytes() {
+    fn the_initial_parts_are_the_resident_units_with_their_own_bytes() {
         // 24 of 256 layers mapped: each resident layer holds 16 + 4 + 1 blocks and a tail, 22 extents of 64 KiB each: 1.375 MiB a layer.
         let (l, f) = pool_layout();
         let base = 0x10_8a50_0000u64;
@@ -461,40 +410,24 @@ mod tests {
         let units = units::units_of(&l, base, 256, 11, &spans, &f).unwrap();
         let geom = LevelGeom::of(&l);
         let bm = units::block_mode(&l, &f);
-        let mut pool = FakePool::new(u64::MAX);
-        let (list, held) = initial_binds(&units, &|p| units::place_of(p, &f, &geom, 0x1_0000, true, bm), 0x1_0000, 0b101, &mut pool).unwrap();
-        assert_eq!(list.0.len(), 24 * 22);
-        assert_eq!(held.values().map(|h| h.1).sum::<u64>(), 24 * 0x16_0000);
-        assert_eq!(held.len(), list.0.len());
-        // Every request is a multiple of the block size and carries the image's memory types.
-        assert!(pool.taken.iter().all(|t| t.0 % t.1 == 0 && t.1 == 0x1_0000 && t.2 == 0b101));
-        // The binds are binds (no unbind) and name only resident parts, none in a non-resident layer.
-        assert!(list.0.iter().all(|(p, pg)| pg.is_some() && matches!(p, Part::Unit(u) if u.layer < 24) || matches!(p, Part::Tail(Tail { layer }) if *layer < 24)));
+        let place = |p| units::place_of(p, &f, &geom, 0x1_0000, true, bm);
+        let parts = initial_parts(&units, &place);
+        assert_eq!(parts.len(), 24 * 22);
+        assert_eq!(parts.iter().map(|(p, _)| place(*p).unwrap().bytes()).sum::<u64>(), 24 * 0x16_0000);
+        // They are resident parts only, none in a non-resident layer.
+        assert!(parts.iter().all(|(p, r)| *r == Residency::Resident && (matches!(p, Part::Unit(u) if u.layer < 24) || matches!(p, Part::Tail(Tail { layer }) if *layer < 24))));
+        // A part with no place or no bytes holds no memory.
+        assert!(initial_parts(&units, &|_| None).is_empty());
+        assert!(initial_parts(&units, &|p| units::place_of(p, &f, &geom, 0, true, bm).filter(|pl| pl.bytes() > 0)).is_empty());
     }
 
     #[test]
-    fn a_pool_that_runs_out_gives_everything_back_and_names_itself() {
-        let (l, f) = pool_layout();
-        let base = 0x10_8a50_0000u64;
-        let units = units::units_of(&l, base, 4, 11, &[], &f).unwrap();
-        let geom = LevelGeom::of(&l);
-        let bm = units::block_mode(&l, &f);
-        // Room for three extents of the first layer only.
-        let mut pool = FakePool::new(3 * 0x1_0000);
-        let r = initial_binds(&units, &|p| units::place_of(p, &f, &geom, 0x1_0000, true, bm), 0x1_0000, 1, &mut pool);
-        assert_eq!(r.err(), Some("prt_page_pool_full"));
-        assert_eq!(pool.given.len(), 3, "what was taken goes back");
-    }
-
-    #[test]
-    fn a_non_resident_image_asks_the_pool_for_nothing() {
+    fn a_non_resident_image_asks_for_no_parts() {
         let (l, f) = pool_layout();
         let base = 0x10_8a50_0000u64;
         let units = units::units_of(&l, base, 8, 11, &[(base, base + 8 * l.slice_size)], &f).unwrap();
         let geom = LevelGeom::of(&l);
-        let mut pool = FakePool::new(0);
-        let (list, held) = initial_binds(&units, &|p| units::place_of(p, &f, &geom, 0x1_0000, true, true), 0x1_0000, 1, &mut pool).unwrap();
-        assert!(list.is_empty() && held.is_empty() && pool.taken.is_empty());
+        assert!(initial_parts(&units, &|p| units::place_of(p, &f, &geom, 0x1_0000, true, true)).is_empty());
     }
 
     #[test]
@@ -521,22 +454,21 @@ mod tests {
     }
 
     #[test]
-    fn the_state_counts_its_fallbacks_and_gives_pages_back_with_a_released_record() {
+    fn the_state_counts_its_fallbacks_and_names_its_images() {
         let mut s = State::default();
         assert!(!s.attached());
         s.note("prt_bind_granularity");
         s.note("prt_bind_granularity");
         s.note("prt_page_pool_full");
         assert_eq!(s.notes.get("prt_bind_granularity"), Some(&2));
-        s.pages = Some(Box::new(FakePool::new(u64::MAX)));
         let (l, f) = pool_layout();
         let units = units::units_of(&l, 0x1000_0000, 2, 11, &[], &f).unwrap();
         let mask = LevelMask::of(&units, 2, 11, &f);
-        let mut pages = BTreeMap::new();
-        pages.insert(units[0].0, (PageRef { chunk: 0, offset: 0 }, 0x1_0000));
-        let id = s.insert(SparseRecord { image: vk::Image::null(), fs: f, block_bytes: 0x1_0000, memory_type_bits: 1, levels: 11, layers: 2, compressed: true, block_mode: true, geom: LevelGeom::of(&l), units, mask, pages, bind_value: 0 });
-        assert_eq!((s.made, s.record(id).map(|r| r.resident_count() > 0)), (1, Some(true)));
-        assert!(s.release(id).is_some() && s.record(id).is_none() && s.release(id).is_none());
+        let (a, b) = (s.next_id(), s.next_id());
+        assert_ne!(a, b);
+        s.insert(a, SparseRecord { image: vk::Image::null(), fs: f, block_bytes: 0x1_0000, memory_type_bits: 1, levels: 11, layers: 2, compressed: true, block_mode: true, geom: LevelGeom::of(&l), units, mask, view: None });
+        assert_eq!((s.made, s.record(a).map(|r| r.resident_count() > 0)), (1, Some(true)));
+        assert!(s.take(a).is_some() && s.record(a).is_none() && s.take(a).is_none());
     }
 
     /// The slices of the game's eleven pools equal the span the game reserved over its layer count: the layout is the guest's own.

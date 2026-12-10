@@ -23,12 +23,6 @@ impl NativeImages {
     pub(super) fn build(&mut self, io: &mut Io<'_>, p: &Plan, name_holes: bool) -> Result<(Entry, bool, Vec<String>), &'static str> {
         let c = ctx();
         let store_only = std::mem::take(&mut self.store_only_maker);
-        // Route C of the sparse residency (`images/sparse/dense.rs`): a texture over non-resident memory that a named fallback sends here is
-        // made dense and every non-resident span is uploaded as zero bytes; any other image is made as before.
-        let route = match &p.layout {
-            Ok(l) => sparse::dense::route_for(io.arena, p.base, l.slice_size, p.layers, p.volume, &sparse::dense::device_offer()),
-            Err(_) => sparse::dense::Route::Normal,
-        };
         let depth = old::is_depth(p.format);
         let aspect = old::aspects(p.format);
         let usage = if p.volume { Self::usage_of(p.format, depth) & !vk::ImageUsageFlags::COLOR_ATTACHMENT } else { Self::usage_of(p.format, depth) };
@@ -61,9 +55,15 @@ impl NativeImages {
             Some(f) => ci.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(f),
             None => ci,
         };
-        // An image whose guest span holds bytes the game has not mapped is made sparse where the device offers it (`images/sparse`): it takes no
-        // placer bind, its resident units' memory is bound from the sparse page pool. Every other image is made as it always was.
-        let sparse_made = self.sparse_try(io, p, &ci, aspect);
+        // An image whose guest span holds bytes the game has not mapped is made sparse where the device offers it (route B, `images/sparse`): it takes no
+        // placer bind, its resident units' memory is bound from the sparse page pool. Where the device or the image cannot (one of the named fallbacks,
+        // `sparse::dense::FALLBACKS`) it is made dense with the zero bytes under every non-resident span (route C, `sparse/dense.rs`); every other image
+        // is made as it always was.
+        let (sparse_made, route) = match self.sparse_try(io, p, &ci, aspect) {
+            sparse::attempt::Made::Sparse(m) => (Some(m), sparse::dense::Route::Normal),
+            sparse::attempt::Made::Dense(n) => (None, sparse::dense::route_of(Some(n))),
+            sparse::attempt::Made::Plain => (None, sparse::dense::Route::Normal),
+        };
         let (image, memory) = match &sparse_made {
             Some(m) => (m.image, vk::DeviceMemory::null()),
             None => {
@@ -122,15 +122,15 @@ impl NativeImages {
                     range.layer_count = p.layers - p.skip_layers;
                 }
                 unsafe { c.device.cmd_clear_color_image(cmd, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[range]) };
-                Ok((Vec::new(), None))
+                Ok((Vec::new(), None, Vec::new()))
             }
             None => {
                 let arena: &dyn Arena = io.arena;
                 let stencil = if depth && p.stencil_hole { saved_stencil(arena, p) } else { None };
-                self.fill(io, image, p, aspect, depth, stencil, route.is_dense(), sparse_made.as_ref().map(|m| &m.mask))
+                self.fill(io, image, p, aspect, depth, stencil, sparse_made.as_ref().map(|m| &m.mask))
             }
         };
-        let (names, uploaded) = match names {
+        let (names, uploaded, device_value) = match names {
             Ok(n) => n,
             Err(e) => {
                 match &sparse_made {
@@ -222,6 +222,7 @@ impl NativeImages {
                 touched: self.frame_no,
                 native_made: false,
                 cube_ok,
+                device_value,
                 sparse: sparse_made.as_ref().map(|m| m.id),
                 dense,
                 created_holes,
@@ -271,12 +272,13 @@ impl NativeImages {
 
     /// The first contents of a new image: the proven bytes of each layer detiled, the hole pattern under everything
     /// that is not proven, the holes named.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn fill(&mut self, io: &mut Io<'_>, image: vk::Image, p: &Plan, aspect: vk::ImageAspectFlags, depth: bool, stencil: Option<&SavedTexels>, dense: bool, mask: Option<&super::sparse::units::LevelMask>) -> Result<(Vec<String>, Option<(u32, u32)>), &'static str> {
+    pub(super) fn fill(&mut self, io: &mut Io<'_>, image: vk::Image, p: &Plan, aspect: vk::ImageAspectFlags, depth: bool, stencil: Option<&SavedTexels>, mask: Option<&super::sparse::units::LevelMask>) -> Result<(Vec<String>, Option<(u32, u32)>, Vec<(u32, u32)>), &'static str> {
         let mut names: BTreeSet<String> = BTreeSet::new();
         let (mut staging, mut regions): (Vec<u8>, Vec<Region>) = (Vec::new(), Vec::new());
         let mut done: BTreeSet<u32> = BTreeSet::new();
         let mut uploaded: Option<(u32, u32)> = None;
+        // The layers read as the device's value for a non-resident region (`device_value_layers`), as runs.
+        let mut device_value: Vec<(u32, u32)> = Vec::new();
         let mut device_copies: Vec<(BufRef, vk::BufferImageCopy)> = Vec::new();
         let mut device_stage: Option<(vk::Buffer, Vec<Region>)> = None;
         match (&p.start_hole, &p.layout) {
@@ -291,19 +293,15 @@ impl NativeImages {
                 names.insert(hole::READ_BEFORE_WRITE.to_string());
             }
             (None, Ok(layout)) => {
-                // A dense image of the sparse route keeps the zero bytes under every non-resident span whatever the proof (`dense`: route C, owner G391);
-                // a sparse image (`mask` Some) skips the units that hold no memory (the device gives their value).
-                (done, uploaded) = match mask {
-                    Some(_) => first_upload_range_masked(p, layout, io.arena, mask, &mut names, &mut staging, &mut regions),
-                    None => first_upload_range_zero(p, p.prt_zero || dense, layout, io.arena, &mut names, &mut staging, &mut regions),
-                };
-                // The zero the upload kept under a non-resident span: later uses of this image answer for it (`prt_zero_filled`). A dense image of
-                // the sparse route is not marked: its zero is the value a strict device gives, and a read of it is not refused.
-                let whole = GuestRange { base: p.base, len: layout.slice_size.saturating_mul(p.layers as u64) };
-                if !dense && mask.is_none() && p.prt_zero && !done.is_empty() && io.arena.non_resident(whole) {
-                    self.prt_zero_filled.insert(p.base);
-                } else {
-                    self.prt_zero_filled.remove(&p.base);
+                // A sparse image (`mask` Some) skips the units that hold no memory (the device gives their value); a dense image (route C, the named
+                // fallback) uploads the arena's zero bytes under every non-resident span, which is the value a strict device gives (owner G391).
+                (done, uploaded) = first_upload_range_masked(p, layout, io.arena, mask, &mut names, &mut staging, &mut regions);
+                // The zero bytes the upload read under a span the save names non-resident are the device's value for a non-resident region
+                // (Vulkan, `residencyNonResidentStrict`; owner G391): the layers that hold them are marked (`Layer::DeviceValue`), no hole is named for them,
+                // and a later read that meets one is counted `prt_nonresident_device_value`. Texels taken from the old core's saved image are the save's,
+                // not the device's value, so no mark is made for them. Cost: one range test an image with no such byte, else a binary search a layer, once.
+                if uploaded.is_none() {
+                    device_value = device_value_layers(p.skip_layers, p.base, p.layers, layout, p.view.as_ref(), &done, io.arena);
                 }
                 // Bytes the GPU wrote of a LINEAR surface are the image's rows as they stand: they go from the device's copy of
                 // the memory into the image (`vkCmdCopyBufferToImage`), not through the CPU. Every other layer of memory the GPU wrote is
@@ -417,11 +415,7 @@ impl NativeImages {
                 .collect();
             unsafe { c.device.cmd_copy_buffer_to_image(io.rec.cmd(), *buffer, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copies) };
         }
-        if self.ledger.log_on && names.contains(name::PRT_NONRESIDENT_VALUE_UNPROVEN) {
-            // Replay test tool: the images made with the hole, by format.
-            *self.ledger.prt_images.entry(p.format.as_raw()).or_default() += 1;
-        }
-        Ok((names.into_iter().collect(), uploaded))
+        Ok((names.into_iter().collect(), uploaded, device_value))
     }
 
     /// Whether memory two images hold has two homes: a recorded write through another image whose memory meets `[lo, hi)` that is
@@ -546,7 +540,7 @@ mod route_tests {
         for (refused, takes) in [(DESC_GPU_WRITTEN_LOAD, true), (DESC_BLOCK_GPU_WRITTEN, true), ("arena_gap", false), ("desc_block_unreadable", false)] {
             let arena = Pending(OneRun { base, bytes: vec![0; 2 * layout.slice_size as usize], save_holes: Vec::new() }, refused);
             let (mut names, mut staging, mut regions) = (BTreeSet::new(), Vec::new(), Vec::new());
-            let done = upload_layers_from(0, base, 2, &layout, None, false, &arena, &mut names, &mut staging, &mut regions);
+            let done = upload_layers_from(0, base, 2, &layout, None, &arena, &mut names, &mut staging, &mut regions);
             assert!(done.is_empty(), "{refused}: nothing read");
             assert_eq!(names, set(&[refused]), "{refused}");
             assert_eq!(take_pending_write_name(&mut names), takes, "{refused}");

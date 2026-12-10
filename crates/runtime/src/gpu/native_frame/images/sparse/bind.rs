@@ -26,18 +26,20 @@ use ash::vk::{self, Handle};
 use std::collections::BTreeMap;
 
 use super::pool::Pools;
+use super::units::{self, LevelGeom, Place};
 use super::{BindList, FormatSparse, PageRef, Part, Residency, SparseBinds, Tail, Unit};
 use crate::gpu::native_frame::images::name;
 use crate::gpu::native_frame::submit::Spine;
 use crate::gpu::native_frame::submit::binds::{BlockBind, ChunkRef, ImageBindOp, OpaqueBind};
 use std::sync::Arc;
 
-/// What the binder needs of one sparse image: its size and levels, the one aspect, what the device says of its blocks and tail, the size of a block in
-/// bytes, and the memory type its pages come from. Filled when the image is made (prtb2make) from the creation info and the device's answers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What the binder needs of one sparse image: its levels, the one aspect, what the device says of its blocks and tail, the size of a block in bytes, and
+/// the memory type its pages come from. Filled when the image is made (`NativeImages::sparse_try`) from the layout and the device's answers. The place of a
+/// unit is `units::place_of` (the one geometry rule of the mechanism: prtb2make's), not a second one here.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImageGeom {
-    /// Level 0's size in texels (depth 1 for a 2D image).
-    pub extent: [u32; 3],
+    /// The size of each level (`LevelGeom::of(layout)`): texels, and elements (texels, or 4x4 compressed blocks, which `imageGranularity` counts in).
+    pub levels: Vec<LevelGeom>,
     pub mip_levels: u32,
     pub array_layers: u32,
     /// `VkImageAspectFlags` raw bits of the image's one aspect.
@@ -47,6 +49,10 @@ pub struct ImageGeom {
     pub block_bytes: u64,
     /// The memory type of the pool the pages come from (`pool::pick_memory_type` over the image's `memoryTypeBits`).
     pub memory_type: u32,
+    /// The layout's elements are 4x4 texel blocks (a block-compressed format): `imageGranularity` is then in those.
+    pub compressed: bool,
+    /// The layout's 64 KiB tiles are the device's blocks (`units::block_mode`): a block unit exists.
+    pub block_mode: bool,
 }
 
 /// One bind region of a unit: the texel offset and extent of a sparse block (the edge block is cut at the level's size).
@@ -69,62 +75,49 @@ impl Shape {
 }
 
 impl ImageGeom {
-    /// Level `level`'s size in texels.
-    pub fn level_extent(&self, level: u32) -> [u32; 3] {
-        [(self.extent[0] >> level).max(1), (self.extent[1] >> level).max(1), (self.extent[2] >> level).max(1)]
-    }
-
-    /// The regions or range a part binds. Err `prt_bind_granularity`: the part is not one the image's blocks can express (a level in the mip tail, a layer
-    /// or block outside the image, a tail that is not a whole number of blocks, a block shape of zero).
+    /// The regions or range a part binds, from `units::place_of`. A whole-level unit is cut into one region per sparse block (each at a multiple of the
+    /// block's size in texels, the edge block cut at the level's size), so no bind depends on how an implementation lays several blocks of one bind out
+    /// in memory. Err `prt_bind_granularity`: the part is not one the image's blocks can express (a level in the mip tail, a layer or block outside the
+    /// image, a tail that is not a whole number of blocks, a block shape of zero).
     fn shape(&self, part: Part) -> Result<Shape, &'static str> {
         let bad = Err(name::PRT_BIND_GRANULARITY);
         let g = self.fs.granularity;
         if g.contains(&0) || self.block_bytes == 0 {
             return bad;
         }
-        match part {
-            Part::Unit(Unit { layer, level, block }) => {
+        let Some(place) = units::place_of(part, &self.fs, &self.levels, self.block_bytes, self.compressed, self.block_mode) else { return bad };
+        match (part, place) {
+            (Part::Unit(Unit { layer, level, .. }), Place::Blocks { offset, extent, .. }) => {
                 if layer >= self.array_layers || level >= self.mip_levels || level >= self.fs.first_tail_lod {
                     return bad;
                 }
-                let ext = self.level_extent(level);
-                let n = [ext[0].div_ceil(g[0]), ext[1].div_ceil(g[1]), ext[2].div_ceil(g[2])];
-                let one = |x: u32, y: u32, z: u32| -> Region {
-                    let off = [x * g[0], y * g[1], z * g[2]];
-                    (off, [g[0].min(ext[0] - off[0]), g[1].min(ext[1] - off[1]), g[2].min(ext[2] - off[2])])
-                };
-                let regions = match block {
-                    Some((bx, by)) => {
-                        if bx >= n[0] || by >= n[1] {
-                            return bad;
-                        }
-                        vec![one(bx, by, 0)]
+                // The block's size in texels: `imageGranularity` counts elements.
+                let tex = if self.compressed { 4 } else { 1 };
+                let (bw, bh) = (g[0].saturating_mul(tex), g[1].saturating_mul(tex));
+                let mut regions = Vec::new();
+                let (mut y, mut x);
+                y = 0;
+                while y < extent[1] {
+                    x = 0;
+                    while x < extent[0] {
+                        regions.push(([offset[0] + x, offset[1] + y, 0], [bw.min(extent[0] - x), bh.min(extent[1] - y), 1]));
+                        x += bw;
                     }
-                    None => {
-                        let mut v = Vec::with_capacity((n[0] * n[1] * n[2]) as usize);
-                        for z in 0..n[2] {
-                            for y in 0..n[1] {
-                                for x in 0..n[0] {
-                                    v.push(one(x, y, z));
-                                }
-                            }
-                        }
-                        v
-                    }
-                };
+                    y += bh;
+                }
                 Ok(Shape::Blocks { level, layer, regions })
             }
-            Part::Tail(Tail { layer }) => {
+            (Part::Tail(Tail { layer }), Place::Opaque { resource_offset, bytes }) => {
                 // With SINGLE_MIPTAIL there is one tail (layer 0); without it every layer has its own.
                 if (self.fs.single_miptail() && layer != 0) || layer >= self.array_layers {
                     return bad;
                 }
-                let (Some(offset), size) = (self.fs.tail_offset_of(layer), self.fs.tail_size) else { return bad };
-                if size == 0 || size % self.block_bytes != 0 {
+                if bytes == 0 || bytes % self.block_bytes != 0 {
                     return bad;
                 }
-                Ok(Shape::Opaque { offset, size })
+                Ok(Shape::Opaque { offset: resource_offset, size: bytes })
             }
+            _ => bad,
         }
     }
 }
@@ -253,14 +246,21 @@ impl<S: BindSink> Binder<S> {
         r
     }
 
-    /// Queues a list of binds and unbinds with pages the caller took (`SparseBinds::queue`). Returns the batch's bind value (0: the list changed nothing).
+    /// Queues a list of binds and unbinds with pages the caller took (a creation's, grow's or release's change set: no game work is ordered before it).
+    /// Returns the batch's bind value (0: the list changed nothing).
     pub fn apply(&mut self, image: vk::Image, list: BindList) -> Result<u64, &'static str> {
+        self.apply_with(image, list, false)
+    }
+
+    /// [`Binder::apply`] for `ordered` change sets: the game's own map and unmap calls (`SparseBinds::queue`). A draw the game recorded before such a change
+    /// must run before it (the spine submits the work recorded so far first, `Spine::queue_bind`), so the game's order holds.
+    pub fn apply_with(&mut self, image: vk::Image, list: BindList, ordered: bool) -> Result<u64, &'static str> {
         let img = self.images.get_mut(&image.as_raw()).ok_or(name::PRT_SPARSE_UNSUPPORTED)?;
         let mut net: BTreeMap<Part, Option<PageRef>> = BTreeMap::new();
         for (p, at) in list.0 {
             net.insert(p, at);
         }
-        let mut op = ImageBindOp { image: image.as_raw(), ..Default::default() };
+        let mut op = ImageBindOp { image: image.as_raw(), ordered, ..Default::default() };
         // (part, new state, the pages that part held and now frees).
         let mut change: Vec<(Part, Option<(PageRef, u64)>, Option<(PageRef, u64)>)> = Vec::new();
         for (&part, &at) in &net {
@@ -302,9 +302,32 @@ impl<S: BindSink> Binder<S> {
         Ok(value)
     }
 
+    /// The pages for `part` of `image` from the pool (the change feed takes them before it lists the bind: `Pages::place`). Err: `prt_page_pool_full`,
+    /// `prt_bind_granularity` (a part the image's blocks cannot express), `prt_sparse_unsupported` (the image is not registered).
+    pub fn take_pages(&mut self, image: vk::Image, part: Part) -> Result<PageRef, &'static str> {
+        let img = self.images.get(&image.as_raw()).ok_or(name::PRT_SPARSE_UNSUPPORTED)?;
+        let bytes = img.geom.shape(part)?.bytes(img.geom.block_bytes);
+        let sink = &self.sink;
+        self.pools.alloc(img.geom.memory_type, bytes, img.geom.block_bytes, &mut || sink.bind_done(), &mut |t, c, b| sink.grow(t, c, b))
+    }
+
     /// The end of a change set: submits the open bind batch (every `set_residency` of the gap is in it).
     pub fn submit(&mut self) -> Result<(), &'static str> {
         self.sink.submit_binds()
+    }
+
+    /// The newest bind value the device has executed.
+    pub fn bind_done(&self) -> u64 {
+        self.sink.bind_done()
+    }
+
+    /// The image is destroyed with the device idle: its pages return to the pool now and nothing is queued (nothing can still use them).
+    pub fn forget(&mut self, image: vk::Image) {
+        if let Some(img) = self.images.remove(&image.as_raw()) {
+            for (_, (at, bytes)) in img.resident {
+                self.pools.free_now(at, bytes);
+            }
+        }
     }
 
     /// The image goes away: unbinds every resident part (its pages return when the batch passes) and forgets it. Returns the bind value that the image's
@@ -329,7 +352,21 @@ impl<S: BindSink> SparseBinds for Binder<S> {
     }
 
     fn try_queue(&mut self, image: vk::Image, list: BindList) -> Result<u64, &'static str> {
-        self.apply(image, list)
+        // The pages of the binds were taken by the caller (`take_pages`): a list that is refused returns them, and a bind of a part already at that page keeps them.
+        let taken: Vec<(Part, PageRef)> = list.0.iter().filter_map(|(p, at)| at.map(|a| (*p, a))).collect();
+        let r = self.apply_with(image, list, true);
+        if r.is_err() {
+            for (part, at) in taken {
+                let Some(img) = self.images.get(&image.as_raw()) else { continue };
+                if img.resident.get(&part).map(|h| h.0) == Some(at) {
+                    continue;
+                }
+                if let Ok(shape) = img.geom.shape(part) {
+                    self.pools.free_now(at, shape.bytes(img.geom.block_bytes));
+                }
+            }
+        }
+        r
     }
 }
 
@@ -385,10 +422,15 @@ mod tests {
 
     const ASPECT: u32 = 1;
 
-    /// BC3-like: 256x256 texel blocks of 64 KiB, 1024x1024, 11 levels, the tail from level 3 (128 texels), per-layer tails.
+    /// The levels of an image of `extent` texels (uncompressed elements: one per texel).
+    fn levels_of(extent: [u32; 2], mips: u32) -> Vec<LevelGeom> {
+        (0..mips).map(|l| { let (w, h) = ((extent[0] >> l).max(1), (extent[1] >> l).max(1)); LevelGeom { texel_w: w, texel_h: h, width: w, height: h } }).collect()
+    }
+
+    /// 256x256 texel blocks of 64 KiB, 1024x1024, 11 levels, the tail from level 3 (128 texels), per-layer tails.
     fn geom(single_tail: bool) -> ImageGeom {
         ImageGeom {
-            extent: [1024, 1024, 1],
+            levels: levels_of([1024, 1024], 11),
             mip_levels: 11,
             array_layers: 4,
             aspect: ASPECT,
@@ -402,6 +444,8 @@ mod tests {
             },
             block_bytes: PAGE,
             memory_type: 1,
+            compressed: false,
+            block_mode: true,
         }
     }
     const IMG: u64 = 0x77;
@@ -423,7 +467,7 @@ mod tests {
         assert_eq!(g.shape(unit(0, 1, None)).unwrap().bytes(g.block_bytes), 4 * PAGE);
         assert_eq!(g.shape(unit(0, 2, None)).unwrap().bytes(g.block_bytes), PAGE);
         // A level smaller than a block (a 300x300 image's level 1 is 150x150): one block, cut at the edge.
-        let small = ImageGeom { extent: [300, 300, 1], ..g };
+        let small = ImageGeom { levels: levels_of([300, 300], 11), ..g.clone() };
         let Shape::Blocks { regions, .. } = small.shape(unit(0, 0, None)).unwrap() else { panic!() };
         assert_eq!(regions.iter().map(|r| r.1[0]).collect::<Vec<_>>(), vec![256, 44, 256, 44], "offset + extent reaches the edge of the level");
         let Shape::Blocks { regions, .. } = small.shape(unit(0, 1, None)).unwrap() else { panic!() };
@@ -438,7 +482,7 @@ mod tests {
         for bad in [unit(2, 0, Some((4, 0))), unit(2, 0, Some((0, 4))), unit(4, 0, None), unit(0, 3, None), unit(0, 11, None), Part::Tail(Tail { layer: 4 })] {
             assert_eq!(g.shape(bad), Err(name::PRT_BIND_GRANULARITY), "{bad:?}");
         }
-        let zero = ImageGeom { fs: FormatSparse { granularity: [0, 256, 1], ..g.fs }, ..g };
+        let zero = ImageGeom { fs: FormatSparse { granularity: [0, 256, 1], ..g.fs }, ..g.clone() };
         assert_eq!(zero.shape(unit(0, 0, None)), Err(name::PRT_BIND_GRANULARITY));
     }
 
@@ -450,7 +494,7 @@ mod tests {
         let s = geom(true);
         assert_eq!(s.shape(Part::Tail(Tail { layer: 0 })).unwrap(), Shape::Opaque { offset: 0x100_0000, size: 0x1_0000 }, "the stride is never read");
         assert_eq!(s.shape(Part::Tail(Tail { layer: 1 })), Err(name::PRT_BIND_GRANULARITY), "one tail for the whole image");
-        let odd = ImageGeom { fs: FormatSparse { tail_size: 0x1_8000, ..g.fs }, ..g };
+        let odd = ImageGeom { fs: FormatSparse { tail_size: 0x1_8000, ..g.fs }, ..g.clone() };
         assert_eq!(odd.shape(Part::Tail(Tail { layer: 0 })), Err(name::PRT_BIND_GRANULARITY), "a tail is a whole number of blocks");
     }
 

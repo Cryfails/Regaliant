@@ -1542,7 +1542,9 @@ pub struct LiveShared {
     /// Flips, consumer calls and their time, draw lanes made.
     counts: Counts,
     /// The change feed of the sparse images (`images/sparse/feed`): the game's map and unmap calls become their binds, at the start of a submission.
-    sparse: super::images::sparse::feed::SparseLane,
+    sparse: Arc<super::images::sparse::feed::SparseLane>,
+    /// What the polls of the change feed left for the image store (taken at a texture fetch).
+    pending_maps: Arc<super::images::sparse::host::PendingMaps>,
 }
 
 /// What a feed that added a note or an unknown writer returns: its record sequence and the cause of the unknown writer it raised, if it raised one.
@@ -1920,13 +1922,29 @@ impl LiveShared {
             draws_refused: Mutex::new(None),
             flight,
             counts: Counts::default(),
-            sparse: super::images::sparse::feed::SparseLane::new(),
+            sparse: Arc::new(super::images::sparse::feed::SparseLane::new()),
+            pending_maps: Arc::new(super::images::sparse::host::PendingMaps::default()),
         })
     }
 
     /// The sparse lane: where the images made sparse are followed and the binder (page pool and bind queue) is set.
     pub fn sparse(&self) -> &super::images::sparse::feed::SparseLane {
         &self.sparse
+    }
+
+    /// Gives the image store the sparse binder (the page pool and the bind queue over the spine), the change feed's lane and the pending changes: the
+    /// store registers its sparse and dense images with the lane, and the lane binds through the same binder. Done once, when the engine is built, on a
+    /// device whose offer is usable (`SparseOffer::usable`); without it every image with non-resident bytes takes its named dense route.
+    fn attach_sparse(&self, spine: &Arc<Spine>) {
+        use super::images::sparse::host::{HostBinder, LaneBinder, SharedBinder};
+        let binder: SharedBinder = Arc::new(Mutex::new(HostBinder::new(spine.clone())));
+        self.sparse.set_binder(Box::new(LaneBinder(binder.clone())));
+        self.lock_images().0.attach_sparse(binder, self.sparse.clone(), self.pending_maps.clone());
+    }
+
+    /// The image store has the game's map changes to apply: one relaxed atomic load.
+    fn maps_waiting(&self) -> bool {
+        self.pending_maps.waiting()
     }
 
     /// The start of a game submission (`LiveCp::before_submission`): the map changes since the last one reach the sparse images; a replay host counts
@@ -1938,6 +1956,9 @@ impl LiveShared {
         for (_, why) in &out.refused {
             TOTALS.note_by(why, 1);
         }
+        // The game's map and unmap calls reach the image store at its next texture fetch: dense images are zeroed or read again from the events, the
+        // units that became resident of a sparse image are read from the arena (`images/sparse/remap`).
+        self.pending_maps.push(out.events, out.changes);
         TOTALS.note_by(super::images::name::PRT_CHANGE_LOG_OVERFLOW, notes.overflow);
         TOTALS.note_by(super::images::name::PRT_REPLAY_MAP_CHANGE, notes.replay_units);
     }
@@ -2308,6 +2329,10 @@ impl ImageStore for LockedImages {
     fn texture(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool) -> Result<Surface, &'static str> {
         let mut g = self.shared.lock_images();
         g.0.live_caller(self.slot);
+        // The game's map changes since the last fetch (the change feed's poll at the start of a submission) reach the store with this fetch's recorder.
+        if self.shared.maps_waiting() {
+            g.0.map_work(io);
+        }
         let r = g.0.texture(io, tsharp, write);
         Self::fetched(&mut self.fetched, r)
     }
@@ -2315,6 +2340,10 @@ impl ImageStore for LockedImages {
     fn texture_used(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> Result<Surface, &'static str> {
         let mut g = self.shared.lock_images();
         g.0.live_caller(self.slot);
+        // The game's map changes since the last fetch (the change feed's poll at the start of a submission) reach the store with this fetch's recorder.
+        if self.shared.maps_waiting() {
+            g.0.map_work(io);
+        }
         let r = g.0.texture_used(io, tsharp, write, uses);
         Self::fetched(&mut self.fetched, r)
     }
@@ -2330,6 +2359,10 @@ impl ImageStore for LockedImages {
     fn texture_copy(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], uses: ImageUses) -> Result<Surface, &'static str> {
         let mut g = self.shared.lock_images();
         g.0.live_caller(self.slot);
+        // The game's map changes since the last fetch (the change feed's poll at the start of a submission) reach the store with this fetch's recorder.
+        if self.shared.maps_waiting() {
+            g.0.map_work(io);
+        }
         let r = g.0.texture_copy(io, tsharp, uses);
         Self::fetched(&mut self.fetched, r)
     }
@@ -3566,6 +3599,11 @@ fn build(spine: &Arc<Spine>, root: &std::path::Path) -> Result<Arc<Global>, Stri
     GONE_ON.store(true, Ordering::Release);
     let make: DrawMaker = Box::new(|| DrawLane::live_shared_mapped().map(|l| Box::new(l) as Box<dyn DrawSkip>));
     let shared = LiveShared::new(arena.clone(), Arc::new(store.clone()), Box::new(images), Some(Box::new(draw)), make);
+    // The sparse binder, where the device offers sparse images (`Ctx::sparse`, usable: sparse binding, a family that binds, strict reads, a residency
+    // feature): the image store makes the images over non-resident memory sparse (route B). Else it makes them dense under the named fallback (route C).
+    if crate::gpu::vk::try_ctx().is_some_and(|c| c.sparse.usable()) {
+        shared.attach_sparse(spine);
+    }
     // The GPU refusal rings: a command whose descriptors or arguments a shader wrote needs one (the resolver appends what it refuses). A device
     // that gives them no address or no memory leaves the engine as it was: such a command is refused by name.
     match super::live_ring::host_rings() {

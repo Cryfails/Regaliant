@@ -51,13 +51,13 @@ type Out = (BTreeSet<String>, Vec<u8>, Vec<Region>, BTreeSet<u32>);
 
 fn upload(layout: &NativeLayout, arena: &Mapped, layers: u32, mask: Option<&LevelMask>) -> Out {
     let (mut names, mut staging, mut regions) = (BTreeSet::new(), Vec::new(), Vec::new());
-    let done = upload_layers_masked(0, BASE, layers, layout, None, false, arena, mask, &mut names, &mut staging, &mut regions);
+    let done = upload_layers_masked(0, BASE, layers, layout, None, arena, mask, &mut names, &mut staging, &mut regions);
     (names, staging, regions, done)
 }
 
 #[test]
 fn a_sparse_upload_reads_and_stages_only_the_resident_layers_and_names_nothing() {
-    // 6 layers, 3 mapped: today the other three name prt_nonresident_value_unproven; sparse they are done, unread and unnamed.
+    // 6 layers, 3 mapped: dense, the other three are read as zero bytes; sparse they are done, unread and unnamed.
     let (layout, arena) = pool(6, 3);
     let units = units_of(&layout, BASE, 6, 3, &arena.nonres, &tail_fs()).unwrap();
     let mask = LevelMask::of(&units, 6, 3, &tail_fs());
@@ -71,10 +71,14 @@ fn a_sparse_upload_reads_and_stages_only_the_resident_layers_and_names_nothing()
     let (n3, s3, r3, _) = upload(&l3, &a3, 3, None);
     assert!(n3.is_empty());
     assert_eq!((staging, regions), (s3, r3));
-    // The dense route still names what it always named.
-    let (names, _, regions, done) = upload(&layout, &arena, 6, None);
-    assert_eq!(names, BTreeSet::from([name::PRT_NONRESIDENT_VALUE_UNPROVEN.to_string()]));
-    assert_eq!((regions.len(), done.len()), (9, 3));
+    // The dense route (no mask) reads every layer: the non-resident ones as the arena's zero bytes (the value a strict device gives), named nothing.
+    let (names, staging, regions, done) = upload(&layout, &arena, 6, None);
+    assert!(names.is_empty(), "{names:?}");
+    assert_eq!((regions.len(), done.len()), (18, 6));
+    for r in regions.iter().filter(|r| r.layer >= 3) {
+        let end = (r.buffer_offset as usize + (r.width * r.height * 4) as usize).min(staging.len());
+        assert!(staging[r.buffer_offset as usize..end].iter().all(|b| *b == 0), "layer {} mip {}: zero bytes", r.layer, r.mip);
+    }
 }
 
 #[test]
@@ -87,7 +91,7 @@ fn an_image_with_no_mask_or_a_mask_of_all_resident_uploads_as_before() {
     let plain = upload(&layout, &arena, 4, None);
     assert_eq!(upload(&layout, &arena, 4, Some(&mask)), plain);
     let (mut names, mut staging, mut regions) = (BTreeSet::new(), Vec::new(), Vec::new());
-    let done = upload_layers_from(0, BASE, 4, &layout, None, false, &arena, &mut names, &mut staging, &mut regions);
+    let done = upload_layers_from(0, BASE, 4, &layout, None, &arena, &mut names, &mut staging, &mut regions);
     assert_eq!((names, staging, regions, done), plain);
     // The first-upload entry point with no mask is the old one.
     let s = texture_spec(&view_tsharp(6, 1, 5, 3)).unwrap();

@@ -480,6 +480,7 @@ impl NativeImages {
     /// [`NativeImages::reap_evict`] against `report`.
     pub(super) fn reap_with(&mut self, gate: &dyn super::issue::seam::RetireGate, report: &dyn Report) -> Pass {
         let mut pass = Pass::default();
+        self.sparse_reap_discards();
         let batch = self.reap_retired(gate);
         if !self.live_retire {
             debug_assert!(batch.is_empty());
@@ -491,7 +492,7 @@ impl NativeImages {
         let sv = self.placer.survey(&images);
         for (e, info) in batch.into_iter().zip(sv.images.iter()) {
             // A sparse image's pages go back to the pool: the retire gate has passed, no submission uses the image any more.
-            self.sparse_release_of(e.sparse);
+            self.sparse_release_of(e.image, e.sparse);
             self.evict.ready.push(Dead::of(e, *info));
         }
         let heap_of = |ty: u32| (report.heap_of(ty) as usize).min(SLOTS);
@@ -552,8 +553,21 @@ impl NativeImages {
     /// Hands the reaper up to `REAP_BYTES_PER_FLIP` of the retired images that are ready (one larger alone), and the idle rule; with
     /// nothing ready and no idle blocks to free, nothing. The images sent: how many.
     fn hand_off(&mut self, idle: Idle, idle_due: bool, sent_idle: &mut Option<Idle>) -> usize {
+        // A retired sparse image whose unbinds the bind timeline has not passed is not destroyed yet (a bind that names a destroyed image is invalid):
+        // it goes after the ready ones. Cost: nothing when no sparse image is retiring.
+        let mut waiting: std::collections::HashSet<vk::Image> = std::collections::HashSet::new();
+        if !self.sparse.retiring.is_empty() {
+            let images: Vec<vk::Image> = self.evict.ready.iter().map(|d| d.image).collect();
+            waiting = images.into_iter().filter(|i| self.sparse_unbind_pending(*i)).collect();
+            if !waiting.is_empty() {
+                self.evict.ready.sort_by_key(|d| waiting.contains(&d.image));
+            }
+        }
         let (mut take, mut bytes) = (0, 0u64);
         for d in &self.evict.ready {
+            if waiting.contains(&d.image) {
+                break;
+            }
             if take > 0 && bytes.saturating_add(d.bytes) > REAP_BYTES_PER_FLIP {
                 break;
             }

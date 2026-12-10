@@ -96,13 +96,6 @@ impl VkBackend {
         family::on_compute(slot, ctx.compute.as_ref().map(|c| c.family))
     }
 
-    /// The queue that binds sparse memory. Vulkan requires `VK_QUEUE_SPARSE_BINDING_BIT` on its family; the sparse offer (`SparseOffer::queue_family`,
-    /// prtb1dev) names the family, the main family's queue when it has the flag (the offer's first choice). One place to change when the offer's queue
-    /// is created beside the main one.
-    fn bind_queue(&self) -> &Mutex<vk::Queue> {
-        &self.ctx.queue
-    }
-
     fn family(ctx: &Ctx, slot: usize) -> u32 {
         family::family_for(slot, ctx.queue_family, ctx.compute.as_ref().map(|c| c.family))
     }
@@ -244,8 +237,12 @@ impl Backend for VkBackend {
         let signal_vals = [batch.value];
         let mut tl = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wait_vals).signal_semaphore_values(&signal_vals);
         let info = vk::BindSparseInfo::default().wait_semaphores(&wait_sems).signal_semaphores(&signal).image_binds(&image_infos).image_opaque_binds(&opaque_infos).push_next(&mut tl);
-        let q = self.bind_queue().lock();
-        unsafe { self.ctx.device.queue_bind_sparse(*q, std::slice::from_ref(&info), vk::Fence::null()) }.map_err(|e| map(e, "vkQueueBindSparse"))
+        // The queue the device report chose (`SparseOffer::queue_family`, `Ctx::with_sparse_queue`): a queue of a family with `VK_QUEUE_SPARSE_BINDING_BIT`
+        // ("queues in this queue family support sparse memory management operations"), called under that queue's lock. None: the offer is not usable.
+        self.ctx
+            .with_sparse_queue(|q| unsafe { self.ctx.device.queue_bind_sparse(q, std::slice::from_ref(&info), vk::Fence::null()) })
+            .ok_or(BackendError::Failed("no queue binds sparse memory"))?
+            .map_err(|e| map(e, "vkQueueBindSparse"))
     }
 
     fn bind_value(&self) -> Result<u64, BackendError> {

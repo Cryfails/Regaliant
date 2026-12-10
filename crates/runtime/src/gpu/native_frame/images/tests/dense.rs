@@ -6,7 +6,20 @@ use crate::gpu::native_frame::issue::seam::fakes::OneRun;
 /// Route C, the dense image of the sparse route's named fallbacks (piece prtb6dense). The pure parts are tested here: which names route to
 /// it, which images enter, which layers a map change zeroes or reads again, the copies it records and the first upload's zero bytes.
 
-const ALL: SparseOffer = SparseOffer { binding: true, image2d: true, image3d: true, strict: true, std2d_shape: true, queue_family: Some(0) };
+const ALL: SparseOffer = SparseOffer {
+    binding: true,
+    image2d: true,
+    image3d: true,
+    samples2: false,
+    samples4: false,
+    samples8: false,
+    samples16: false,
+    strict: true,
+    std2d_shape: true,
+    std2d_ms_shape: false,
+    std3d_shape: false,
+    queue_family: Some(0),
+};
 
 fn spec3() -> TextureSpec {
     texture_spec(&view_tsharp(6, 1, 5, 3)).unwrap()
@@ -39,7 +52,7 @@ fn each_fallback_name_routes_here_and_no_other_name_does() {
         assert!(dense::route_of(Some(n)).is_dense());
     }
     // Must change nothing: no name, the notes, the value name, the old refusal and anything else keep today's path.
-    for n in [None, Some(""), Some(name::PRT_REPLAY_MAP_CHANGE), Some(name::PRT_CHANGE_LOG_OVERFLOW), Some(name::PRT_NONRESIDENT_DEVICE_VALUE), Some(name::PRT_NONRESIDENT_VALUE_UNPROVEN), Some("prt_sparse_unsupported "), Some("image_create_failed")] {
+    for n in [None, Some(""), Some(name::PRT_REPLAY_MAP_CHANGE), Some(name::PRT_CHANGE_LOG_OVERFLOW), Some(name::PRT_NONRESIDENT_DEVICE_VALUE), Some("prt_nonresident_value_unproven"), Some("prt_sparse_unsupported "), Some("image_create_failed")] {
         assert_eq!(dense::route_of(n), Route::Normal, "{n:?}");
         assert!(!dense::route_of(n).is_dense());
     }
@@ -70,7 +83,7 @@ fn the_devices_own_report_gives_the_fallback_name() {
             for i3 in [false, true] {
                 for st in [false, true] {
                     for q in [None, Some(3)] {
-                        let o = SparseOffer { binding: b, image2d: i2, image3d: i3, strict: st, std2d_shape: false, queue_family: q };
+                        let o = SparseOffer { binding: b, image2d: i2, image3d: i3, strict: st, std2d_shape: false, queue_family: q, ..SparseOffer::default() };
                         for vol in [false, true] {
                             if let Some(n) = dense::offer_fallback(&o, vol) {
                                 assert_eq!(dense::route_of(Some(n)), Route::Dense(n), "{o:?}");
@@ -107,22 +120,22 @@ fn only_an_image_over_a_non_resident_byte_enters() {
     assert_eq!(dense::route_for(&prt, base, slice, 0, false, &SparseOffer::default()), Route::Normal);
 }
 
-/// The first upload: with the dense route's zero the non-resident layer is read as zero bytes and no refusal is named; without it the
-/// layer is named and left out, as before; an image with no non-resident byte reads the same either way.
+/// The first upload of a dense image: the non-resident layer is read as zero bytes (the value a strict device gives, owner G391) and no refusal is
+/// named; the layers are marked as holding the device's value; an image with no non-resident byte reads as it always did.
 #[test]
-fn the_first_upload_keeps_the_zero_only_where_the_route_says() {
+fn the_first_upload_keeps_the_zero_under_a_non_resident_layer_and_names_nothing() {
     let s = spec3();
     let layout = s.layout.as_ref().unwrap();
     let (base, slice) = (s.t.base, layout.slice_size);
     let p = plan_of(&s);
     let bytes = vec![0xEEu8; 3 * slice as usize];
     let prt = NonRes { run: OneRun { base, bytes: bytes.clone(), save_holes: Vec::new() }, nonres: vec![(base + slice, base + 2 * slice)] };
-    let take = |zero: bool, arena: &NonRes| {
+    let take = |arena: &NonRes| {
         let (mut names, mut staging, mut regions) = (BTreeSet::new(), Vec::new(), Vec::new());
-        let (done, _) = first_upload_range_zero(&p, zero, layout, arena, &mut names, &mut staging, &mut regions);
+        let (done, _) = first_upload_range(&p, layout, arena, &mut names, &mut staging, &mut regions);
         (names.into_iter().collect::<Vec<_>>(), done.into_iter().collect::<Vec<_>>(), staging, regions)
     };
-    let (names, done, staging, regions) = take(true, &prt);
+    let (names, done, staging, regions) = take(&prt);
     assert!(names.is_empty(), "{names:?}");
     assert_eq!(done, [0, 1, 2]);
     for r in regions.iter().filter(|r| r.layer == 1) {
@@ -130,19 +143,15 @@ fn the_first_upload_keeps_the_zero_only_where_the_route_says() {
         assert!(staging[r.buffer_offset as usize..end].iter().all(|b| *b == 0), "layer 1 mip {}: zero bytes", r.mip);
     }
     assert!(regions.iter().any(|r| r.layer == 0 && staging[r.buffer_offset as usize..].iter().take(4).any(|b| *b == 0xEE)));
-    // Not the route's: the old behaviour, name and all.
-    let (names, done, _, _) = take(false, &prt);
-    assert_eq!(names, [name::PRT_NONRESIDENT_VALUE_UNPROVEN.to_string()]);
-    assert_eq!(done, [0, 2]);
-    // The wrapper over the plan's own proof is the old function (plan_of: prt_zero false).
-    let (mut n1, mut s1, mut r1) = (BTreeSet::new(), Vec::new(), Vec::new());
-    let (d1, _) = first_upload_range(&p, layout, &prt, &mut n1, &mut s1, &mut r1);
-    assert_eq!((n1.into_iter().collect::<Vec<_>>(), d1.into_iter().collect::<Vec<_>>()), (vec![name::PRT_NONRESIDENT_VALUE_UNPROVEN.to_string()], vec![0, 2]));
-    // Must change nothing: no non-resident byte.
+    // The layer is the one marked as holding the device's value.
+    let mut all = BTreeSet::new();
+    all.extend(0..3);
+    assert_eq!(device_value_layers(0, base, 3, layout, None, &all, &prt), vec![(1, 2)]);
+    // Must change nothing: no non-resident byte reads the same bytes and marks nothing.
     let plain = NonRes { run: OneRun { base, bytes, save_holes: Vec::new() }, nonres: Vec::new() };
-    let (a, b) = (take(true, &plain), take(false, &plain));
+    let a = take(&plain);
     assert!(a.0.is_empty() && a.1 == [0, 1, 2]);
-    assert_eq!(a, b);
+    assert!(device_value_layers(0, base, 3, layout, None, &all, &plain).is_empty());
 }
 
 #[test]

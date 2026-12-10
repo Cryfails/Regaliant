@@ -19,6 +19,7 @@
 //! Patterns within 90 flips after a `press r3` control and 30 after a `stick` control (camera
 //! snaps and turn starts) are ignored (`guard`). Without the variable nothing of this runs.
 
+use super::present::imgmem::ImgMem;
 use ash::vk;
 use std::collections::VecDeque;
 use std::io::Write;
@@ -164,7 +165,7 @@ fn init_env() {
 
 pub struct Watch {
     image: vk::Image,
-    memory: vk::DeviceMemory,
+    mem: ImgMem,
     /// One read-back buffer per presenter slot, and the log time of the frame recorded into it.
     bufs: Vec<(vk::Buffer, vk::DeviceMemory, *mut u8)>,
     pending: Vec<Option<f64>>,
@@ -183,7 +184,7 @@ pub struct Watch {
     file: Option<std::fs::File>,
     logged: u32,
     /// The last frames at RWxRH (`SAVE`): images, their memory, the log time each holds.
-    ring: Vec<(vk::Image, vk::DeviceMemory)>,
+    ring: Vec<(vk::Image, ImgMem)>,
     ring_t: Vec<f64>,
     ring_next: usize,
     /// The kept frames' size (`RW`x`RH`, or `SPK_W`x`SPK_H` with `SPIKE`).
@@ -218,14 +219,13 @@ impl Watch {
                 .tiling(vk::ImageTiling::OPTIMAL)
                 .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC);
             let image = c.device.create_image(&ici, None).map_err(|e| e.to_string())?;
-            let memory = match c.alloc(c.device.get_image_memory_requirements(image), vk::MemoryPropertyFlags::DEVICE_LOCAL) {
+            let mem = match ImgMem::bind(c, image) {
                 Ok(m) => m,
                 Err(e) => {
                     c.device.destroy_image(image, None);
                     return Err(e);
                 }
             };
-            c.device.bind_image_memory(image, memory, 0).map_err(|e| e.to_string())?;
             let mut bufs = Vec::new();
             for _ in 0..slots {
                 bufs.push(c.host_buffer((W * H * 4) as u64, vk::BufferUsageFlags::TRANSFER_DST)?);
@@ -248,8 +248,13 @@ impl Watch {
                 for _ in 0..ring_n {
                     let ici = ici.extent(vk::Extent3D { width: ring_w, height: ring_h, depth: 1 });
                     let img = c.device.create_image(&ici, None).map_err(|e| e.to_string())?;
-                    let mem = c.alloc(c.device.get_image_memory_requirements(img), vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
-                    c.device.bind_image_memory(img, mem, 0).map_err(|e| e.to_string())?;
+                    let mem = match ImgMem::bind(c, img) {
+                        Ok(m) => m,
+                        Err(e) => {
+                            c.device.destroy_image(img, None);
+                            return Err(e);
+                        }
+                    };
                     ring.push((img, mem));
                 }
             }
@@ -260,7 +265,7 @@ impl Watch {
             );
             Ok(Watch {
                 image,
-                memory,
+                mem,
                 bufs,
                 pending: vec![None; slots],
                 pending_flip: vec![0; slots],
@@ -646,10 +651,10 @@ impl Watch {
                 c.device.free_memory(m, None);
             }
             c.device.destroy_image(self.image, None);
-            c.device.free_memory(self.memory, None);
+            self.mem.release(c, self.image);
             for (i, m) in self.ring {
                 c.device.destroy_image(i, None);
-                c.device.free_memory(m, None);
+                m.release(c, i);
             }
             if let Some((_, f)) = self.one_shot {
                 c.device.destroy_fence(f, None);

@@ -133,8 +133,11 @@ impl PresentOps for VkPresentOps {
                 .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC);
             // (The ring lives as long as the process, as the engine's other long-lived images do not: no handle to free it with is kept.)
             let image = unsafe { c.device.create_image(&ici, None) }.map_err(|e| format!("create present image {w}x{h}: {e}"))?;
-            let memory = c.alloc(unsafe { c.device.get_image_memory_requirements(image) }, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
-            unsafe { c.device.bind_image_memory(image, memory, 0) }.map_err(|e| format!("bind present image: {e}"))?;
+            // Device-local memory from the shared image placer (a range of a block, or an allocation of its own where the device requires one).
+            if let Err(e) = super::images::SharedPlacer::default().bind_on(c, image) {
+                unsafe { c.device.destroy_image(image, None) };
+                return Err(format!("present image memory: {e}"));
+            }
             out.push(image);
         }
         Ok(out)

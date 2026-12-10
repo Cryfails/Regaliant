@@ -5,7 +5,8 @@
 //! four stores are written by every session: the pipeline files (`pcache`: `write_file`, the
 //! start-up prune and conversion, the last-use marks, the crash and in-flight lists), the translations (`trcache`: the start-up prune of other translator
 //! versions and the deflated writes), the learned specs and codes (`precompile`: `store_line`,
-//! `keep_code`) and the pipeline uses (`pipeuse`: the 10 s appends and the compaction). Two
+//! `keep_code`) and the pipeline uses (`pipeuse`: the 10 s appends and the compaction; the level sets file
+//! (`levelset`: `record` and `flush`) is appended with them and gated the same way). Two
 //! processes on one root can collide (the pipeline files' temporary name is per thread id, the
 //! translations' is the key) and one exe's translator hash makes another's translations go
 //! (`trcache::set_dir`).

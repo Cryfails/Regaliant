@@ -54,7 +54,7 @@ impl NativeImages {
                     }
                 }
             }
-            rec.mask = LevelMask::of(&rec.units, rec.layers, rec.levels, &rec.fs);
+            rec.mask = LevelMask::of_planes(&rec.units, rec.layers, rec.levels, &rec.fs, &rec.extra);
             let (layers, levels, fs, view, mask) = (rec.layers, rec.levels, rec.fs, rec.view, rec.mask.clone());
             // The layers that hold the device's value for a non-resident region follow the arena (a read of one is counted `prt_nonresident_device_value`).
             let all: BTreeSet<u32> = (0..layers).collect();

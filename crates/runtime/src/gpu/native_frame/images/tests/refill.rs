@@ -58,9 +58,12 @@ fn layout_of(sw_mode: u32, format: u16, width: u32, height: u32, levels: u32, sl
 }
 
 /// A surface the store holds at `base`, with no device image (the handles are null).
-fn entry(base: u64, layout: NativeLayout, format: vk::Format, made: Made, levels: u32, layers: u32) -> Entry {
+pub(super) fn entry(base: u64, layout: NativeLayout, format: vk::Format, made: Made, levels: u32, layers: u32) -> Entry {
     let ss = layout.slice_size;
     let depth = old::is_depth(format);
+    let (width, height) = (layout.mips[0].texel_w, layout.mips[0].texel_h);
+    let desc = SurfaceDesc { sw_mode: layout.sw, width, height, levels, slices: layers, format: layout_format(1 << layout.elem_log2), linear_pitch: None };
+    let depth_layout = depth.then(|| DepthLayout { depth: depth_layout::PlaneLayout::from_native(base, desc, &layout, 1), stencil: None });
     Entry {
         cube_ok: false,
         sparse: None,
@@ -70,8 +73,8 @@ fn entry(base: u64, layout: NativeLayout, format: vk::Format, made: Made, levels
         image: vk::Image::null(),
         memory: vk::DeviceMemory::null(),
         format,
-        width: 512,
-        height: 512,
+        width,
+        height,
         levels,
         layers,
         sw_mode: layout.sw,
@@ -105,7 +108,8 @@ fn entry(base: u64, layout: NativeLayout, format: vk::Format, made: Made, levels
         stencil_absorbed: false,
         stencil_tiled: false,
         stencil_sw_mode: 0,
-        stencil_binding: None,
+        depth_layout,
+        depth_contents: None,
         samples: 1,
         locations: false,
         msaa_storage: false,
@@ -736,7 +740,7 @@ fn the_watch_keeps_the_uses_of_one_resolve_and_stops_when_asked() {
     s.refill_watch_begin();
     s.refill_for_target(&mut Io { arena: &a, rec: &mut rec, holes: &mut sink }, BASE, (0, 2)).unwrap();
     let words = [BASE as u32, 0, 0, 0, 0, 0, 0, 0];
-    s.refill_for_texture(&mut Io { arena: &a, rec: &mut rec, holes: &mut sink }, &words, true, ImageUses::default()).unwrap();
+    s.refill_for_texture(&mut Io { arena: &a, rec: &mut rec, holes: &mut sink }, &words, true, ImageUses::default(), None).unwrap();
     let got = s.refill_watch_end();
     assert_eq!(got, vec![RefillUse::Target { base: BASE, layers: (0, 2) }, RefillUse::Texture { tsharp: words, write: true, uses: ImageUses::default() }]);
     s.refill_for_target(&mut Io { arena: &a, rec: &mut rec, holes: &mut sink }, BASE, (0, 2)).unwrap();
@@ -765,7 +769,15 @@ fn depth_with_plane() -> (NativeImages, Arn) {
     let ss = layout.slice_size;
     let mut s = NativeImages::new();
     let mut e = entry(BASE, layout, vk::Format::D32_SFLOAT_S8_UINT, Made::Depth, 1, 1);
+    let desc = SurfaceDesc { sw_mode: 5, width: 64, height: 64, levels: 1, slices: 1, format: layout_format(1), linear_pitch: None };
+    let s_layout = NativeLayout::for_game(&desc).unwrap();
+    assert_eq!(s_layout.slice_size, 0x1000);
+    let mut proof = e.depth_layout.unwrap();
+    proof.stencil = Some(depth_layout::PlaneLayout::from_native(PLANE, desc, &s_layout, 1));
+    e.depth_layout = Some(proof);
+    e.aspect |= vk::ImageAspectFlags::STENCIL;
     e.stencil = Some((PLANE, 0x1000));
+    e.stencil_sw_mode = 5;
     s.surf_insert(BASE, e);
     s.stencil_of.insert(PLANE, BASE);
     (s, Arn::new(BASE, 2 * ss as usize))
@@ -775,6 +787,8 @@ fn depth_with_plane() -> (NativeImages, Arn) {
 fn plane_t() -> [u32; 8] {
     let mut w = t_of(0, 0, 1);
     w[0] = (PLANE >> 8) as u32;
+    w[1] = (w[1] & !(0x1ff << 20)) | (5 << 20);
+    w[3] = (w[3] & !(31 << 20)) | (5 << 20);
     w
 }
 
@@ -802,9 +816,12 @@ fn a_write_over_a_stencil_plane_makes_a_use_of_the_plane_owe_the_resolve_again_u
     let was = s.refill.epoch;
     write(&mut s, &a, PLANE + 0x1000, PLANE + 0x1100);
     assert_eq!(s.refill.epoch, was);
-    // The resolve that asks for the plane is the one that decides it: the mark is spent, no copy is recorded for the plane (it is no cell).
+    // The direct refill refuses an unabsorbed stencil write and leaves the mark owed.
+    assert_eq!(s.refill_for_texture(&mut Io { arena: &a, rec: &mut rec, holes: &mut sink }, &plane_t(), false, S, None), Err(name::IMAGE_PLANE_BUFFER_WRITE));
+    assert!(s.refill_owed(&use_of));
+    s.surfaces.get_mut(&BASE).unwrap().note_stencil_fill(0xa5);
     s.refill_watch_begin();
-    s.refill_for_texture(&mut Io { arena: &a, rec: &mut rec, holes: &mut sink }, &plane_t(), false, S).unwrap();
+    s.refill_for_texture(&mut Io { arena: &a, rec: &mut rec, holes: &mut sink }, &plane_t(), false, S, None).unwrap();
     assert_eq!(s.refill_watch_end(), vec![RefillUse::Texture { tsharp: plane_t(), write: false, uses: S }]);
     assert!(s.refill.stencil.is_empty());
     assert!(!s.refill_owed(&use_of));
@@ -968,8 +985,12 @@ fn a_texture_use_whatever_its_route_is_refused_by_the_refills_name_before_any_co
     let (mut sink, mut rec) = (Sink, NoteRecorder::default());
     let (lo, hi) = span(&s, BASE, 1, 0);
     write(&mut s, &a, lo, hi);
+    let mut matching = t_of(1, 1, 1);
+    // The held D32 plane takes an R32_SFLOAT view (T# code 22), not RGBA8.
+    matching[1] = (matching[1] & !(0x1ff << 20)) | (22 << 20);
+    matching[3] = (matching[3] & !(0x1f << 20)) | (27 << 20);
     for write_use in [false, true] {
-        let got = ImageStore::texture_used(&mut s, &mut Io { arena: &a, rec: &mut rec, holes: &mut sink }, &t_of(1, 1, 1), write_use, S).err();
+        let got = ImageStore::texture_used(&mut s, &mut Io { arena: &a, rec: &mut rec, holes: &mut sink }, &matching, write_use, S).err();
         assert_eq!(got, Some(IMAGE_REFILL_DEPTH_RANGE), "write {write_use}");
     }
     // A view of the cell's other level owes nothing: the refill check passes it on (the resolver, which needs a device, is next).
@@ -1015,7 +1036,7 @@ fn a_write_over_a_compressed_surface_after_its_group_began_ends_the_group_and_th
         // The group began: it resolved the target and a texture view of the surface while nothing was marked, and watched both uses.
         s.refill_watch_begin();
         assert_eq!(s.refill_for_target(&mut Io { arena: &a, rec: &mut rec, holes: &mut sink }, BASE, (0, 2)), Ok(()));
-        assert_eq!(s.refill_for_texture(&mut Io { arena: &a, rec: &mut rec, holes: &mut sink }, &t_of(0, 2, 2), false, S), Ok(()));
+        assert_eq!(s.refill_for_texture(&mut Io { arena: &a, rec: &mut rec, holes: &mut sink }, &t_of(0, 2, 2), false, S, None), Ok(()));
         let uses = s.refill_watch_end();
         assert_eq!(uses.len(), 2);
         assert!(!s.refill_owed(&uses), "nothing was written since");
@@ -1028,7 +1049,7 @@ fn a_write_over_a_compressed_surface_after_its_group_began_ends_the_group_and_th
         assert!(!s.refill_owed(&uses[..1]), "a target is level 0: the written cell is not its own");
         // The resolve that follows is refused by the name of what cannot be given, whatever its route, before any command is recorded.
         for write_use in [false, true] {
-            let got = s.refill_for_texture(&mut Io { arena: &a, rec: &mut rec, holes: &mut sink }, &t_of(1, 1, 1), write_use, S);
+            let got = s.refill_for_texture(&mut Io { arena: &a, rec: &mut rec, holes: &mut sink }, &t_of(1, 1, 1), write_use, S, None);
             assert_eq!(got, Err(name::IMAGE_GUEST_BYTES_COMPRESSED), "depth {depth} write {write_use}");
         }
         assert_eq!(s.refill_view(&mut Io { arena: &a, rec: &mut rec, holes: &mut sink }, BASE, (0, 2), (0, 2)), Err(name::IMAGE_GUEST_BYTES_COMPRESSED));
@@ -1161,20 +1182,20 @@ fn a_dispatch_that_stores_a_whole_level_has_the_owed_cell_of_a_compressed_surfac
     write(&mut s, &a, lo, hi);
     assert_eq!(marked(&s, BASE), vec![(1, 0)]);
     // Without the proof the bind is refused by name (rule P2: bytes of a compressed surface are never texels).
-    assert_eq!(s.refill_for_texture(&mut io(&a, &mut rec, &mut sink), &t_of(1, 1, 1), true, S), Err(name::IMAGE_GUEST_BYTES_COMPRESSED));
+    assert_eq!(s.refill_for_texture(&mut io(&a, &mut rec, &mut sink), &t_of(1, 1, 1), true, S, None), Err(name::IMAGE_GUEST_BYTES_COMPRESSED));
     // With it (armed before the bind) the bind passes, records nothing, and the mark stays until the dispatch is recorded.
     s.refill_overwrite(&t_of(1, 1, 1), &|| vec![(0, L1)]);
     assert_eq!(s.refill.armed, vec![(BASE, 1, 0)]);
-    assert_eq!(s.refill_for_texture(&mut io(&a, &mut rec, &mut sink), &t_of(1, 1, 1), true, S), Ok(()));
+    assert_eq!(s.refill_for_texture(&mut io(&a, &mut rec, &mut sink), &t_of(1, 1, 1), true, S, None), Ok(()));
     assert!(rec.0.is_empty(), "{:?}", rec.0);
     assert!(s.refill.armed.is_empty() && s.refill.skip.is_empty(), "the arming is for that one bind");
     assert_eq!(marked(&s, BASE), vec![(1, 0)]);
     // The arming did not outlive the bind: the next bind of the cell is refused again, a reader of the same dispatch included.
-    assert_eq!(s.refill_for_texture(&mut io(&a, &mut rec, &mut sink), &t_of(1, 1, 1), false, S), Err(name::IMAGE_GUEST_BYTES_COMPRESSED));
+    assert_eq!(s.refill_for_texture(&mut io(&a, &mut rec, &mut sink), &t_of(1, 1, 1), false, S, None), Err(name::IMAGE_GUEST_BYTES_COMPRESSED));
     // The dispatch was recorded: the cell holds the image's own bytes, nothing is owed, and a later read or draw is not refused.
     s.refill_overwritten(BASE, 1, &|| vec![(0, L1)]);
     assert!(s.refill.is_idle());
-    assert_eq!(s.refill_for_texture(&mut io(&a, &mut rec, &mut sink), &t_of(1, 1, 1), false, S), Ok(()));
+    assert_eq!(s.refill_for_texture(&mut io(&a, &mut rec, &mut sink), &t_of(1, 1, 1), false, S, None), Ok(()));
     assert_eq!(s.refill_view(&mut io(&a, &mut rec, &mut sink), BASE, (0, 2), (0, 2)), Ok(()));
     assert!(!s.refill_owed(&texture_use(t_of(1, 1, 1), false)));
     assert!(rec.0.is_empty(), "{:?}", rec.0);
@@ -1188,7 +1209,7 @@ fn a_dispatch_refused_between_the_bind_and_the_record_leaves_the_cell_owed() {
     let (lo, hi) = span(&s, BASE, 1, 0);
     write(&mut s, &a, lo, hi);
     s.refill_overwrite(&t_of(1, 1, 1), &|| vec![(0, L1)]);
-    assert_eq!(s.refill_for_texture(&mut io(&a, &mut rec, &mut sink), &t_of(1, 1, 1), true, S), Ok(()));
+    assert_eq!(s.refill_for_texture(&mut io(&a, &mut rec, &mut sink), &t_of(1, 1, 1), true, S, None), Ok(()));
     // (The dispatch is refused after the bind: `refill_overwritten` is never called.) A later use still finds the cell owed and is refused.
     assert_eq!(marked(&s, BASE), vec![(1, 0)]);
     assert_eq!(s.refill_view(&mut io(&a, &mut rec, &mut sink), BASE, (1, 1), (0, 1)), Err(name::IMAGE_GUEST_BYTES_COMPRESSED));
@@ -1204,14 +1225,14 @@ fn a_store_that_covers_only_part_of_the_cell_leaves_it_refused_and_two_halves_co
     for part in [vec![(0, (0, 0, 128, 256))], vec![(0, (0, 0, 256, 255))], vec![(1, L1)], Vec::new()] {
         s.refill_overwrite(&t_of(1, 1, 1), &|| part.clone());
         assert!(s.refill.armed.is_empty(), "{part:?}");
-        assert_eq!(s.refill_for_texture(&mut io(&a, &mut rec, &mut sink), &t_of(1, 1, 1), true, S), Err(name::IMAGE_GUEST_BYTES_COMPRESSED), "{part:?}");
+        assert_eq!(s.refill_for_texture(&mut io(&a, &mut rec, &mut sink), &t_of(1, 1, 1), true, S, None), Err(name::IMAGE_GUEST_BYTES_COMPRESSED), "{part:?}");
         // (A dispatch recorded with a partial store drops nothing.)
         s.refill_overwritten(BASE, 1, &|| part.clone());
         assert_eq!(marked(&s, BASE), vec![(1, 0)], "{part:?}");
     }
     let halves = vec![(0, (0, 0, 128, 256)), (0, (128, 0, 256, 256))];
     s.refill_overwrite(&t_of(1, 1, 1), &|| halves.clone());
-    assert_eq!(s.refill_for_texture(&mut io(&a, &mut rec, &mut sink), &t_of(1, 1, 1), true, S), Ok(()));
+    assert_eq!(s.refill_for_texture(&mut io(&a, &mut rec, &mut sink), &t_of(1, 1, 1), true, S, None), Ok(()));
     s.refill_overwritten(BASE, 1, &|| halves.clone());
     assert!(s.refill.is_idle());
     done(s);
@@ -1231,7 +1252,7 @@ fn a_view_of_two_layers_is_served_or_refused_for_the_layer_the_stores_do_not_cov
     // Only layer 0 is stored whole: layer 1 is still owed and refuses the view; layer 1's mark stays.
     s.refill_overwrite(&two, &|| vec![(0, L1)]);
     assert_eq!(s.refill.armed, vec![(BASE, 1, 0)]);
-    assert_eq!(s.refill_for_texture(&mut io(&a, &mut rec, &mut sink), &two, true, S), Err(name::IMAGE_GUEST_BYTES_COMPRESSED));
+    assert_eq!(s.refill_for_texture(&mut io(&a, &mut rec, &mut sink), &two, true, S, None), Err(name::IMAGE_GUEST_BYTES_COMPRESSED));
     s.refill_overwritten(BASE, 1, &|| vec![(0, L1)]);
     assert_eq!(marked(&s, BASE), vec![(1, 1)], "layer 0 dropped, layer 1 owed");
     // Both layers stored whole (a store with the slice axis): the view passes and both are dropped.
@@ -1240,7 +1261,7 @@ fn a_view_of_two_layers_is_served_or_refused_for_the_layer_the_stores_do_not_cov
     let both = vec![(0, L1), (1, L1)];
     s.refill_overwrite(&two, &|| both.clone());
     assert_eq!(s.refill.armed, vec![(BASE, 1, 0), (BASE, 1, 1)]);
-    assert_eq!(s.refill_for_texture(&mut io(&a, &mut rec, &mut sink), &two, true, S), Ok(()));
+    assert_eq!(s.refill_for_texture(&mut io(&a, &mut rec, &mut sink), &two, true, S, None), Ok(()));
     s.refill_overwritten(BASE, 1, &|| both.clone());
     assert!(s.refill.is_idle());
     // A rectangle of a layer the view does not name arms nothing for the view.
@@ -1317,7 +1338,7 @@ fn what_cannot_be_overwritten_whole_asks_for_nothing_a_read_bind_takes_the_armin
     c.refill_overwrite(&t_of(1, 1, 1), &|| vec![(0, L1)]);
     assert_eq!(c.refill.armed.len(), 1);
     let (mut sink, mut rec) = (Sink, NoteRecorder::default());
-    assert_eq!(c.refill_for_texture(&mut io(&ac, &mut rec, &mut sink), &t_of(1, 1, 1), false, S), Err(name::IMAGE_GUEST_BYTES_COMPRESSED));
+    assert_eq!(c.refill_for_texture(&mut io(&ac, &mut rec, &mut sink), &t_of(1, 1, 1), false, S, None), Err(name::IMAGE_GUEST_BYTES_COMPRESSED));
     assert!(c.refill.armed.is_empty() && c.refill.skip.is_empty());
     assert_eq!(marked(&c, BASE), vec![(1, 0)]);
     done(c);
@@ -1379,7 +1400,7 @@ fn a_compression_flag_set_by_a_use_lasts_and_marks_a_surface_whose_start_was_pro
     // P1 serves such a surface as it serves one with a frame-start hole: the cell the dispatch overwrites is neither refused nor copied.
     let (mut sink, mut rec) = (Sink, NoteRecorder::default());
     s.refill_overwrite(&t_of(1, 1, 1), &|| vec![(0, L1)]);
-    assert_eq!(s.refill_for_texture(&mut io(&a, &mut rec, &mut sink), &t_of(1, 1, 1), true, S), Ok(()));
+    assert_eq!(s.refill_for_texture(&mut io(&a, &mut rec, &mut sink), &t_of(1, 1, 1), true, S, None), Ok(()));
     s.refill_overwritten(BASE, 1, &|| vec![(0, L1)]);
     assert_eq!(marked(&s, BASE), vec![(0, 1)]);
     assert_eq!(s.refill_view(&mut io(&a, &mut rec, &mut sink), BASE, (0, 0), (1, 1)), Err(name::IMAGE_GUEST_BYTES_COMPRESSED));

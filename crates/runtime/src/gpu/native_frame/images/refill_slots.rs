@@ -47,7 +47,7 @@ impl NativeImages {
     /// Whether a use of the view `v` of a bindless slot owes a refill: a marked cell of its levels and layers, or its stencil plane marked.
     fn refill_slot_owed(&self, v: &ViewInfo) -> bool {
         if v.aspect == vk::ImageAspectFlags::STENCIL.as_raw() {
-            return self.surfaces.get(&v.base).and_then(|e| e.stencil).is_some_and(|(plane, _)| self.refill.stencil.contains(&plane));
+            return self.surfaces.get(&v.base).is_none_or(|e| e.image != v.image || e.stencil.is_none_or(|(plane, _)| self.refill.stencil.contains(&plane)));
         }
         let hi = v.levels.0.saturating_add(v.levels.1.max(1) - 1);
         self.refill_view_owed(v.base, (v.levels.0, hi), v.layers)
@@ -72,26 +72,35 @@ impl NativeImages {
 
     /// [`NativeImages::refill_for_slots`] over the views `views` (the slots' views; a test gives its own).
     pub(super) fn refill_for_views(&mut self, io: &mut Io<'_>, views: &[ViewInfo]) -> Result<(), &'static str> {
-        let mut seen: HashSet<(u64, (u32, u32), (u32, u32), u32)> = HashSet::new();
+        let mut seen = HashSet::new();
+        let mut plans = Vec::new();
+        let mut served_stencil = Vec::new();
         for v in views {
-            if !seen.insert((v.base, v.levels, v.layers, v.aspect)) {
+            if !seen.insert((v.image, v.base, v.levels, v.layers, v.aspect)) {
                 continue;
             }
+            let e = self.surfaces.get(&v.base);
             if v.aspect == vk::ImageAspectFlags::STENCIL.as_raw() {
-                let Some(e) = self.surfaces.get(&v.base) else { continue };
-                let Some((plane, len)) = e.stencil else { continue };
-                if self.refill.stencil.contains(&plane) {
-                    // The refusal the plane's own resolve gives (`stencil_surface`), asked of the same facts.
-                    let in_image = !e.stencil_tiled && e.stencil_absorbed;
-                    if let Some(n) = stencil_plane_refusal(io.arena.gpu_written(GuestRange { base: plane, len }), in_image) {
-                        return Err(n);
-                    }
-                    self.refill.stencil.remove(&plane);
-                }
+                let e = e.ok_or(name::TARGET_STENCIL_LAYOUT_CHANGED)?;
+                let base = e.check_stencil_read(io.arena, v.image, v.levels, v.layers)?;
+                served_stencil.push(base);
                 continue;
             }
-            let hi = v.levels.0.saturating_add(v.levels.1.max(1) - 1);
-            self.refill_view(io, v.base, (v.levels.0, hi), v.layers)?;
+            if v.aspect == vk::ImageAspectFlags::DEPTH.as_raw() {
+                e.ok_or(name::TARGET_DEPTH_LAYOUT_CHANGED)?.checked_plane(DsPlane::Depth, v.image, v.levels, v.layers)?;
+            }
+            if self.refill_will_serve(v.base) {
+                let hi = v.levels.0.saturating_add(v.levels.1.max(1) - 1);
+                if let Some(plan) = self.refill_plan(io.arena, v.base, (v.levels.0, hi), v.layers, self.transfer_caps(), &super::gpudetile::available)? {
+                    plans.push((v.base, plan));
+                }
+            }
+        }
+        for (base, plan) in plans {
+            self.refill_run(io, base, plan)?;
+        }
+        for base in served_stencil {
+            self.refill.stencil.remove(&base);
         }
         if let Some(w) = self.refill.watch.as_mut() {
             w.push(RefillUse::Slots { epoch: self.refill.epoch });

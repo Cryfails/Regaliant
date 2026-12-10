@@ -70,7 +70,7 @@ pub fn compressed_hole_mips(width: u32, height: u32, mips: impl IntoIterator<Ite
 }
 
 /// The save hole kind a GPU-written texture's base carries; the save tool reads such an image back when it can (`gimg-<i>.bin`).
-const GPU_IMAGE_HOLE: &str = "gpu_image_contents";
+pub(super) const GPU_IMAGE_HOLE: &str = "gpu_image_contents";
 
 /// Whether the saved texels are the contents of a native image of this spec: native's own format, size and layer count, the
 /// texel size that format has, and levels that reach `last_level` (the last level the view reads). Nothing is converted.
@@ -230,60 +230,6 @@ pub fn saved_depth_fits(t: &SavedTexels, format: vk::Format, width: u32, height:
     old::Images::depth_family(class).contains(&format) && t.depth.max(1) == 1 && t.levels >= 1 && (t.width, t.height) == (width, height) && t.layers >= layers && t.texel_bytes() == Some(bytes)
 }
 
-/// The saved texels a new depth image is made from (see [`saved_depth_fits`]): the save names the depth contents GPU
-/// contents at the target's base and the save tool read the old core's image back at that base.
-pub(super) fn saved_depth<'a>(arena: &'a dyn Arena, base: u64, format: vk::Format, width: u32, height: u32, layers: u32) -> Option<&'a SavedTexels> {
-    if !saved_kind_ok(arena.save_hole_at(base), &["target_depth"]) {
-        return None;
-    }
-    arena.gpu_image_where(base, &|t| saved_depth_fits(t, format, width, height, layers))
-}
-
-/// The saved stencil plane a new depth image of the plan takes (`Plan::stencil_base` names it): the old core holds the stencil
-/// aspect of a depth and stencil image as the image's stencil plane, and the save tool reads it back as `R8_UINT` texels at the
-/// plane's own guest base, one level, the image's size and layers (`Images::read_back_cached`: `vkCmdCopyImageToBuffer` of the
-/// stencil aspect). `vkCmdCopyBufferToImage` on the stencil aspect of a `*_S8_UINT` format reads one byte a texel (Vulkan spec,
-/// "Buffer and Image Addressing": a stencil aspect's texel size is 1 byte), so nothing is converted. The save names the plane's
-/// contents at its base `target_stencil` or, for a save that did not, `gpu_image_contents`.
-pub(super) fn saved_stencil<'a>(arena: &'a dyn Arena, p: &Plan) -> Result<Option<&'a SavedTexels>, &'static str> {
-    let Some(request) = &p.stencil_saved else { return Ok(None) };
-    if p.samples != 1 || !matches!(arena.save_hole_at(request.base), Some(GPU_IMAGE_HOLE | "target_stencil")) {
-        return Ok(None);
-    }
-    let refusal = std::cell::Cell::new(None);
-    let saved = arena.gpu_image_stencil_where(request.base, &|t, layout| {
-        if t.base != request.base || t.vkformat != vk::Format::R8_UINT.as_raw() || t.depth.max(1) != 1 || t.levels == 0
-            || (t.width, t.height, t.layers) != (p.width, p.height, p.layers) || t.texel_bytes() != Some(1)
-        {
-            return false;
-        }
-        // Vulkan Copy Commands, "Depth/Stencil Aspect Copy": a packed stencil
-        // copy uses S8_UINT. Its format cannot identify the guest allocation.
-        let proof = request.layout.and_then(|wanted| {
-            let captured = layout.ok_or(name::TARGET_STENCIL_LAYOUT_CHANGED)?;
-            let backing = |l: SavedStencilLayout| l.htile.map(|h| (h.base, h.pipe_aligned));
-            if backing(captured) != backing(wanted) {
-                Err(name::TARGET_STENCIL_STORAGE_CHANGED)
-            } else if captured != wanted || t.levels != 1 {
-                Err(name::TARGET_STENCIL_LAYOUT_CHANGED)
-            } else {
-                Ok(())
-            }
-        });
-        if let Err(why) = proof {
-            if refusal.get().is_none() {
-                refusal.set(Some(why));
-            }
-            return false;
-        }
-        true
-    });
-    match (saved, refusal.get()) {
-        (None, Some(why)) => Err(why),
-        _ => Ok(saved),
-    }
-}
-
 /// The first contents of a texture that has a layout: a texture the GPU wrote (the save names `gpu_image_contents` at its
 /// base) takes the texels the save tool read back from the old core's image when they are this image's spec
 /// (`saved_texels_fit`: nothing converted, no hole named); else, and for every other texture, what the save proves read
@@ -306,6 +252,7 @@ pub(super) fn first_upload_range(p: &Plan, layout: &NativeLayout, arena: &dyn Ar
 pub(super) fn first_upload_range_masked(p: &Plan, layout: &NativeLayout, arena: &dyn Arena, mask: Option<&LevelMask>, names: &mut BTreeSet<String>, staging: &mut Vec<u8>, regions: &mut Vec<Region>) -> (BTreeSet<u32>, Option<(u32, u32)>) {
     let kind = arena.save_hole_at(p.base);
     let uint_route = arena.uint_block_route();
+    let color = !old::is_depth(p.format);
     let kind_ok = match p.made {
         Made::Texture => saved_kind_ok(kind, &["target_contents"]),
         Made::Color => p.dcc_saved && saved_kind_ok(kind, &["target_contents"]),
@@ -327,7 +274,7 @@ pub(super) fn first_upload_range_masked(p: &Plan, layout: &NativeLayout, arena: 
     // A repacked layout (10_10_10_2) never takes a saved record: the record holds the old core's texels as it made them (guest bits as they
     // lie, in the Vulkan format of another reading of the same memory), and "nothing is converted" would put them in the image unrotated.
     // (No saved texels for a multisampled plan: the save names a multisampled image, it does not hold its texels, `gpu_image_msaa_not_saved`.)
-    let saved = if kind_ok && !rewritten && !layout.repack && p.samples == 1 { arena.gpu_image_where(p.base, &spec_fits).or_else(|| arena.gpu_image(p.base)) } else { None };
+    let saved = if color && kind_ok && !rewritten && !layout.repack && p.samples == 1 { arena.gpu_image_where(p.base, &spec_fits).or_else(|| arena.gpu_image(p.base)) } else { None };
     if let Some(r) = saved.and_then(|t| upload_record(p, t, first, last, uint_route, mask, staging, regions)) {
         return r;
     }
@@ -342,7 +289,7 @@ pub(super) fn first_upload_range_masked(p: &Plan, layout: &NativeLayout, arena: 
     // block compressed). It reads saved files only. The record counts only while no command of an earlier frame wrote the
     // surface (`Arena::gpu_image_where`) and no buffer write recorded since replaced it (`rewritten`); a surface with a hole of
     // its own (`start_hole`) is not this rule's.
-    if done.is_empty() && !rewritten && !layout.repack && p.start_hole.is_none() && !read_names.is_empty() && read_names.iter().all(|n| n == hole::ARENA_GAP) {
+    if color && done.is_empty() && !rewritten && !layout.repack && p.start_hole.is_none() && !read_names.is_empty() && read_names.iter().all(|n| n == hole::ARENA_GAP) {
         if let Some(r) = arena.gpu_image_where(p.base, &spec_fits).and_then(|t| {
             staging.truncate(staged);
             regions.truncate(planned);
@@ -356,6 +303,33 @@ pub(super) fn first_upload_range_masked(p: &Plan, layout: &NativeLayout, arena: 
         names.insert(name::GPU_IMAGE_SAVED_SPEC_DIFFERS.to_string());
     }
     (done, None)
+}
+
+/// A depth upload uses the chosen packed record, or the actual arena bytes.
+/// A saved record can replace the arena only when every attempted range is a gap.
+pub(super) fn first_depth_upload(
+    p: &Plan, layout: &NativeLayout, arena: &dyn Arena, mask: Option<&LevelMask>, picked: Option<&SavedTexels>,
+    priority_checked: bool, caps: TransferCaps, names: &mut BTreeSet<String>, staging: &mut Vec<u8>, regions: &mut Vec<Region>,
+) -> Result<(BTreeSet<u32>, Option<(u32, u32)>), &'static str> {
+    let (first, last) = p.view.as_ref().map_or((0, p.levels - 1), |v| (v.base_level, v.last_level));
+    if let Some(record) = picked {
+        return upload_record(p, record, first, last, false, mask, staging, regions).ok_or(name::TARGET_DEPTH_LAYOUT_CHANGED);
+    }
+    let mut arena_names = BTreeSet::new();
+    let done = upload_layers_masked(p.skip_layers, p.base, p.layers, layout, p.view.as_ref(), arena, mask, &mut arena_names, staging, regions);
+    if !priority_checked && done.is_empty() && arena_names.len() == 1 && arena_names.contains(hole::ARENA_GAP) && p.depth_layout.is_some() {
+        if let Some(record) = depth_layout::select_saved_plane(arena, p, DsPlane::Depth, &|| caps, mask)? {
+            return upload_record(p, record, first, last, false, mask, staging, regions).ok_or(name::TARGET_DEPTH_LAYOUT_CHANGED);
+        }
+    }
+    if depth_aspect_texel(p.format) == Some(4) && !caps.depth_range_unrestricted && regions.iter().any(|r| {
+        let end = r.buffer_offset + u64::from(r.width) * u64::from(r.height) * u64::from(r.depth) * 4;
+        !depth_layout::depth_floats_in_range(&staging[r.buffer_offset as usize..end as usize])
+    }) {
+        return Err(IMAGE_REFILL_DEPTH_RANGE);
+    }
+    names.extend(arena_names);
+    Ok((done, None))
 }
 
 /// Whether the plan is a texture made as the depth twin of its colour format (`depth_twin`): a texture whose format is a depth format.
@@ -376,7 +350,7 @@ fn depth_twin_fits(p: &Plan, t: &SavedTexels, last: u32) -> bool {
 /// image holds all the levels the plan has, every level is uploaded, so no view of this image reads a level nothing filled, else
 /// the view's levels. Returns the layers uploaded and the level range, None when the record is not this plan's spec.
 #[allow(clippy::too_many_arguments)]
-fn upload_record(p: &Plan, t: &SavedTexels, first: u32, last: u32, uint_route: bool, mask: Option<&LevelMask>, staging: &mut Vec<u8>, regions: &mut Vec<Region>) -> Option<(BTreeSet<u32>, Option<(u32, u32)>)> {
+pub(super) fn upload_record(p: &Plan, t: &SavedTexels, first: u32, last: u32, uint_route: bool, mask: Option<&LevelMask>, staging: &mut Vec<u8>, regions: &mut Vec<Region>) -> Option<(BTreeSet<u32>, Option<(u32, u32)>)> {
     // A depth image takes level 0 of every layer of the saved depth plane (it has one level).
     if p.made == Made::Depth {
         if !saved_depth_fits(t, p.format, p.width, p.height, p.layers) {

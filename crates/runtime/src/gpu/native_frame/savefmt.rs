@@ -638,6 +638,57 @@ pub struct SavedStencilHtile {
     pub pipe_aligned: bool,
 }
 
+/// Optional per-record depth provenance. The native reader understands the
+/// field when present. The protected capture producer still emits its old records.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SavedDepthLayout {
+    pub sw_mode: u32,
+    pub bytes: u64,
+    pub linear_pitch: Option<u32>,
+    pub htile: Option<(SavedStencilHtile, bool)>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SavedPlaneLayouts {
+    pub depth: Option<SavedDepthLayout>,
+    pub stencil: Option<SavedStencilLayout>,
+}
+
+pub fn parse_saved_depth(line: &str) -> Result<Option<SavedDepthLayout>, String> {
+    let mut terms = line.split_whitespace().filter_map(|t| t.strip_prefix("depth_layout="));
+    let Some(term) = terms.next() else { return Ok(None) };
+    if terms.next().is_some() {
+        return Err("duplicate depth_layout".into());
+    }
+    let parse = || {
+        let mut f = term.split(',');
+        let sw_mode: u32 = f.next()?.parse().ok()?;
+        let bytes: u64 = f.next()?.parse().ok()?;
+        let linear_pitch = match f.next()? {
+            "-" => None,
+            pitch => Some(pitch.parse::<u32>().ok().filter(|&pitch| pitch != 0)?),
+        };
+        let htile = match f.next() {
+            None => None,
+            Some(base) => {
+                let meta = SavedStencilHtile {
+                    base: u64::from_str_radix(base, 16).ok()?,
+                    bytes: f.next()?.parse().ok()?,
+                    depth_sw_mode: f.next()?.parse().ok()?,
+                    pipe_aligned: f.next()?.parse().ok()?,
+                };
+                if meta.base == 0 || meta.bytes == 0 || meta.base.checked_add(meta.bytes).is_none() || meta.depth_sw_mode >= 32 {
+                    return None;
+                }
+                Some((meta, f.next()?.parse().ok()?))
+            }
+        };
+        (f.next().is_none() && sw_mode < 32 && bytes != 0 && (sw_mode == 0) == linear_pitch.is_some())
+            .then_some(SavedDepthLayout { sw_mode, bytes, linear_pitch, htile })
+    };
+    parse().map(Some).ok_or_else(|| "bad depth_layout".into())
+}
+
 impl SavedStencilLayout {
     fn parse(text: &str) -> Option<Self> {
         let mut fields = text.split(',');
@@ -652,7 +703,9 @@ impl SavedStencilLayout {
                 pipe_aligned: fields.next()?.parse().ok()?,
             }),
         };
-        fields.next().is_none().then_some(Self { sw_mode, bytes, htile })
+        (fields.next().is_none() && sw_mode < 32 && bytes != 0 && htile.is_none_or(|h| {
+            h.base != 0 && h.bytes != 0 && h.base.checked_add(h.bytes).is_some() && h.depth_sw_mode < 32
+        })).then_some(Self { sw_mode, bytes, htile })
     }
 
     fn text(self) -> String {

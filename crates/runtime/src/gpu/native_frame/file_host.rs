@@ -85,6 +85,7 @@ pub struct Meta {
     /// Per frame: the GPU image texels `gimg-<i>.bin` holds (`frame.<i>.gimg=...` and its `gimg.<i>.<k>` lines); `None`: the
     /// save has no such file for the frame.
     pub gimg: Vec<Option<super::savefmt::GimgMeta>>,
+    saved_depth_layouts: Vec<Vec<Option<super::savefmt::SavedDepthLayout>>>,
     /// Per frame: the spans of texture memory that were not mapped and lie in a PRT aperture (`nonres.<i>.<k>=<start hex> <end hex>`):
     /// non-resident pages (a fetch of one gets the device's value for a non-resident region, Vulkan `residencyNonResidentStrict`: "as if the
     /// resource was populated with 0"; counted `prt_nonresident_device_value`, owner G391).
@@ -131,7 +132,9 @@ impl Meta {
                 continue;
             }
             let (k, v) = line.split_once('=').ok_or_else(|| format!("meta.txt: line without '=': {line:?}"))?;
-            kv.insert(k.trim(), v.trim());
+            if kv.insert(k.trim(), v.trim()).is_some() && k.trim().starts_with("gimg.") {
+                return Err(format!("meta.txt: duplicate {}", k.trim()));
+            }
         }
         let get = |k: &str| kv.get(k).copied().ok_or_else(|| format!("meta.txt: missing {k}"));
         let format = get("format")?;
@@ -144,6 +147,7 @@ impl Meta {
         let mut holes = Vec::new();
         let mut cpuv = Vec::new();
         let mut gimg = Vec::new();
+        let mut saved_depth_layouts = Vec::new();
         let mut nonres = Vec::new();
         let (mut metab, mut notes, mut cpur) = (Vec::new(), Vec::new(), Vec::new());
         let (mut maps, mut prt, mut mapchg) = (Vec::new(), Vec::new(), Vec::new());
@@ -199,6 +203,10 @@ impl Meta {
             prt.push(super::savefmt::parse_prt(i, &|k| kv.get(k).copied())?);
             mapchg.push(super::savefmt::parse_mapchg(i, &|k| kv.get(k).copied())?);
             let g = super::savefmt::parse_gimg(i, &|k| kv.get(k).copied())?;
+            let layouts = (0..g.as_ref().map_or(0, |m| m.recs.len())).map(|k| {
+                super::savefmt::parse_saved_depth(kv[format!("gimg.{i}.{k}").as_str()])
+            }).collect::<Result<Vec<_>, _>>()?;
+            saved_depth_layouts.push(layouts);
             let mut hs = Vec::new();
             for k in 0.. {
                 let Some(v) = kv.get(format!("hole.{i}.{k}").as_str()) else { break };
@@ -259,7 +267,7 @@ impl Meta {
             }
             notes.push(ns);
         }
-        Ok(Meta { format: format.to_string(), screen: get("screen")?.to_string(), exe: get("exe")?.to_string(), frames, flip, display, holes, cpuv, gimg, nonres, metab, notes, cpur, cpuh, gpuw, maps, prt, mapchg })
+        Ok(Meta { format: format.to_string(), screen: get("screen")?.to_string(), exe: get("exe")?.to_string(), frames, flip, display, holes, cpuv, gimg, saved_depth_layouts, nonres, metab, notes, cpur, cpuh, gpuw, maps, prt, mapchg })
     }
 }
 
@@ -573,14 +581,35 @@ impl Save {
         Ok(Some(cls))
     }
 
-    /// GPU image texels and their per-record stencil provenance. A frame with no gimg file has no records. A file named by
-    /// the metadata that is missing, cut or does not match its checksums is an error.
-    pub fn gpu_images(&self, i: usize) -> Result<Vec<(super::savefmt::SavedTexels, Option<super::savefmt::SavedStencilLayout>)>, String> {
-        match self.meta.gimg.get(i) {
-            Some(Some(m)) => Ok(super::savefmt::read_gimg(&self.dir, i, m)?
-                .into_iter().zip(m.recs.iter().map(|r| r.stencil_layout)).collect()),
-            _ => Ok(Vec::new()),
+    /// The packed values and layout evidence of each requesting hold's own record.
+    pub fn gpu_images(&self, i: usize) -> Result<Vec<(super::savefmt::SavedTexels, super::savefmt::SavedPlaneLayouts)>, String> {
+        use super::savefmt::{GimgRec, SavedPlaneLayouts};
+        let Some(Some(m)) = self.meta.gimg.get(i) else { return Ok(Vec::new()) };
+        let identity = |r: &GimgRec| {
+            ((r.base, r.vkformat, r.width, r.height, r.layers, r.depth, r.levels), (r.offset, r.bytes, r.fnv))
+        };
+        let mut origins = HashMap::new();
+        for (k, r) in m.recs.iter().enumerate() {
+            let Some(frame) = r.from else { continue };
+            let records = origins.entry(frame).or_insert_with(|| self.meta.gimg.get(frame as usize)
+                .and_then(Option::as_ref)
+                .into_iter().flat_map(|m| &m.recs).filter(|r| r.from.is_none())
+                .map(identity).collect::<std::collections::HashSet<_>>());
+            // 'from' deduplicates packed bytes. Its origin's layout is never used.
+            if !records.contains(&identity(r)) {
+                return Err(format!("gimg.{i}.{k} has no matching stored record in frame {frame}"));
+            }
         }
+        let seeds = if m.recs.iter().any(|r| r.stencil_layout.is_some()) { self.regs(i)? } else { None };
+        let mut gfx = seeds.iter().flatten().filter(|(queue, _)| *queue == crate::gpu::GFX);
+        let db = gfx.next().filter(|_| gfx.next().is_none()).map(|(_, seed)| seed);
+        let records = super::savefmt::read_gimg(&self.dir, i, m)?;
+        Ok(records.into_iter().zip(m.recs.iter().zip(&self.meta.saved_depth_layouts[i])).map(|(texels, (r, depth))| {
+            let stencil = r.stencil_layout.map(|link| {
+                db.and_then(|seed| super::images::depth_layout::stencil_from_saved_db(seed, &texels, link)).unwrap_or(link)
+            });
+            (texels, SavedPlaneLayouts { depth: *depth, stencil })
+        }).collect())
     }
 
     /// The command trace of frame `i` (`cmd-<i>.nftrace`).

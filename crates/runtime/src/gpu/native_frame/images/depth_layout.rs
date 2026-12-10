@@ -1,0 +1,662 @@
+//! Guest allocation identity for Vulkan's depth and stencil aspects.
+use super::*;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DsPlane {
+    Depth,
+    Stencil,
+}
+
+impl DsPlane {
+    pub(super) fn layout_error(self) -> &'static str {
+        match self {
+            Self::Depth => name::TARGET_DEPTH_LAYOUT_CHANGED,
+            Self::Stencil => name::TARGET_STENCIL_LAYOUT_CHANGED,
+        }
+    }
+
+    pub(super) fn storage_error(self) -> &'static str {
+        match self {
+            Self::Depth => name::TARGET_DEPTH_STORAGE_CHANGED,
+            Self::Stencil => name::TARGET_STENCIL_STORAGE_CHANGED,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Htile {
+    base: u64,
+    stride: u64,
+    depth_sw_mode: u32,
+    pipe_aligned: bool,
+    stencil: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PlaneLayout {
+    base: u64,
+    // A normalized description of a single slice. The native layout decoder
+    // derives every mip offset, the pipe mapping and slice XOR from these fields.
+    desc: SurfaceDesc,
+    stride: u64,
+    samples: u32,
+    layers: u32,
+    htile: Option<Htile>,
+}
+
+fn checked_range(base: u64, stride: u64, first: u32, count: u32) -> Option<GuestRange> {
+    if base == 0 || stride == 0 || count == 0 {
+        return None;
+    }
+    let base = base.checked_add(stride.checked_mul(u64::from(first))?)?;
+    let len = stride.checked_mul(u64::from(count))?;
+    base.checked_add(len)?;
+    Some(GuestRange { base, len })
+}
+
+fn intersects(a: GuestRange, b: GuestRange) -> bool {
+    a.base < b.base.saturating_add(b.len) && b.base < a.base.saturating_add(a.len)
+}
+
+impl PlaneLayout {
+    fn new(base: u64, mut desc: SurfaceDesc, stride: u64, samples: u32, htile: Option<Htile>) -> Self {
+        let layers = desc.slices;
+        desc.slices = 1;
+        Self { base, desc, stride, samples, layers, htile }
+    }
+
+    pub(super) fn from_native(base: u64, mut desc: SurfaceDesc, layout: &NativeLayout, samples: u32) -> Self {
+        let bytes = 1 << layout.elem_log2;
+        desc.format = layout_format(bytes);
+        desc.linear_pitch = layout.linear.then(|| layout.mips[0].pitch);
+        Self::new(base, desc, layout.slice_size, samples, None)
+    }
+
+    pub(super) fn range(self) -> GuestRange {
+        checked_range(self.base, self.stride, 0, self.layers).expect("checked plane layout")
+    }
+
+    pub(super) fn sw_mode(self) -> u32 {
+        self.desc.sw_mode
+    }
+
+    pub(super) fn slice_stride(self) -> u64 {
+        self.stride
+    }
+
+    pub(super) fn colour_source(self, plane: DsPlane, base: u64, colour: &Entry) -> Result<(), &'static str> {
+        if colour.compressed() || !self.is_plain() {
+            return Err(plane.storage_error());
+        }
+        let native = colour.layout.as_ref().map_err(|r| r.name())?;
+        if native.repack || colour.volume {
+            return Err(plane.layout_error());
+        }
+        let desc = SurfaceDesc {
+            sw_mode: colour.sw_mode, format: self.desc.format, width: colour.width, height: colour.height,
+            levels: colour.levels, slices: colour.layers, linear_pitch: None,
+        };
+        let ask = Self::from_native(base, desc, native, colour.samples);
+        let r = self.check(plane, ask, (0, colour.levels), (0, colour.layers))?;
+        if colour.range != Some((r.base, r.len)) || colour.slice != Some(self.stride) {
+            return Err(plane.layout_error());
+        }
+        Ok(())
+    }
+
+    fn meta_plane(self) -> Option<Self> {
+        self.htile.map(|h| Self { base: h.base, stride: h.stride, htile: None, ..self })
+    }
+
+    pub(super) fn layers_meeting(self, write: GuestRange) -> Option<(u32, u32)> {
+        let data = self.range();
+        if write.len == 0 || !intersects(data, write) {
+            return None;
+        }
+        let first = (write.base.saturating_sub(data.base) / self.stride) as u32;
+        let end = (write.base.saturating_add(write.len).min(data.base + data.len) - data.base).div_ceil(self.stride) as u32;
+        Some((first, end))
+    }
+
+    fn meta_range(self) -> Option<GuestRange> {
+        self.htile.and_then(|h| checked_range(h.base, h.stride, 0, self.layers))
+    }
+
+    /// Vulkan VkImageViewCreateInfo: subresourceRange selects "the set of mipmap
+    /// levels and array layers to be accessible to the view".
+    pub(super) fn check(self, plane: DsPlane, requested: Self, levels: (u32, u32), layers: (u32, u32)) -> Result<GuestRange, &'static str> {
+        if self.htile != requested.htile {
+            return Err(plane.storage_error());
+        }
+        let lo = plane.layout_error();
+        if (self.base, self.desc, self.stride, self.samples) != (requested.base, requested.desc, requested.stride, requested.samples)
+            || levels.1 == 0 || levels.0.checked_add(levels.1).is_none_or(|end| end > self.desc.levels)
+            || layers.0.checked_add(layers.1).is_none_or(|end| end > self.layers.min(requested.layers))
+        {
+            return Err(lo);
+        }
+        checked_range(self.base, self.stride, layers.0, layers.1).ok_or(lo)
+    }
+
+    fn check_saved(self, which: DsPlane, t: &SavedTexels, proof: SavedPlaneLayouts, first_layer: u32) -> Result<(), &'static str> {
+        let known = match which {
+            DsPlane::Depth => proof.depth.map(|p| (p.sw_mode, p.bytes, p.linear_pitch, p.htile)),
+            DsPlane::Stencil => proof.stencil.map(|p| (p.sw_mode, p.bytes, None, p.htile.map(|h| (h, true)))),
+        };
+        let (sw_mode, bytes, linear_pitch, htile) = known.ok_or(which.layout_error())?;
+        let backing = htile.map(|(h, _)| (h.base, h.pipe_aligned));
+        if self.htile.map(|h| (h.base, h.pipe_aligned)) != backing {
+            return Err(which.storage_error());
+        }
+        if t.layers == 0 || bytes % u64::from(t.layers) != 0 || t.levels != self.desc.levels {
+            return Err(which.layout_error());
+        }
+        let mut asked = Self {
+            stride: bytes / u64::from(t.layers),
+            desc: SurfaceDesc { sw_mode, linear_pitch, ..self.desc },
+            layers: t.layers,
+            ..self
+        };
+        if let Some((h, stencil)) = htile {
+            if h.bytes % u64::from(t.layers) != 0 {
+                return Err(which.layout_error());
+            }
+            asked.htile = Some(Htile { base: h.base, stride: h.bytes / u64::from(t.layers), depth_sw_mode: h.depth_sw_mode, pipe_aligned: h.pipe_aligned, stencil });
+            if asked.htile != self.htile {
+                return Err(which.layout_error());
+            }
+        }
+        self.check(which, asked, (0, self.desc.levels), (first_layer, self.layers - first_layer))?;
+        Ok(())
+    }
+
+    pub(super) fn is_plain(self) -> bool {
+        self.htile.is_none()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct DepthLayout {
+    pub(super) depth: PlaneLayout,
+    pub(super) stencil: Option<PlaneLayout>,
+}
+
+impl DepthLayout {
+    fn checked(self) -> Result<Self, &'static str> {
+        let z = checked_range(self.depth.base, self.depth.stride, 0, self.depth.layers).ok_or(name::TARGET_DEPTH_LAYOUT_CHANGED)?;
+        let s = self.stencil.map(|s| checked_range(s.base, s.stride, 0, s.layers).ok_or(name::TARGET_STENCIL_LAYOUT_CHANGED)).transpose()?;
+        if s.is_some_and(|s| intersects(z, s)) {
+            return Err(name::TARGET_STENCIL_LAYOUT_CHANGED);
+        }
+        if self.depth.htile.is_some() {
+            let meta = self.depth.meta_range().ok_or(metaclear::name::EXTENT_UNPROVEN)?;
+            if intersects(z, meta) || s.is_some_and(|s| intersects(s, meta)) {
+                return Err(metaclear::name::EXTENT_UNPROVEN);
+            }
+        }
+        Ok(self)
+    }
+
+    pub(super) fn for_target(t: &TargetSpec, meta: Option<&MetaBind>, stencil: Option<GuestRange>) -> Result<Self, &'static str> {
+        // AMD gc_10_3_0_sh_mask.h: DB_Z_INFO.TILE_SURFACE_ENABLE selects
+        // HTILE. DB_STENCIL_INFO.TILE_STENCIL_DISABLE excludes stencil.
+        let htile = if t.compressed {
+            let (bind, h) = meta.and_then(|m| m.htile_layout().map(|h| (m, h))).ok_or(name::TARGET_DEPTH_STORAGE_CHANGED)?;
+            let stride = htile_stride(t, h.pipe_aligned)?;
+            if t.stencil && t.stencil_tiled == h.stencil_disabled {
+                return Err(name::TARGET_STENCIL_STORAGE_CHANGED);
+            }
+            let expected = stride.checked_mul(u64::from(t.layers)).ok_or(metaclear::name::EXTENT_UNPROVEN)?;
+            if bind.size? != expected {
+                return Err(metaclear::name::EXTENT_UNPROVEN);
+            }
+            Some(Htile { base: h.base, stride, depth_sw_mode: t.sw_mode, pipe_aligned: h.pipe_aligned, stencil: !h.stencil_disabled })
+        } else {
+            None
+        };
+        let depth = target_bytes(t, true)?;
+        let stride = |r: GuestRange, plane: DsPlane| {
+            if t.layers == 0 || r.len % u64::from(t.layers) != 0 {
+                return Err(plane.layout_error());
+            }
+            Ok(r.len / u64::from(t.layers))
+        };
+        let s = if t.stencil {
+            let r = stencil.filter(|r| r.base == t.stencil_base).ok_or(name::TARGET_STENCIL_LAYOUT_CHANGED)?;
+            let desc = stencil_desc(t);
+            if stencil_bytes(t, t.stencil_sw_mode << 4, r.base)? != r {
+                return Err(name::TARGET_STENCIL_LAYOUT_CHANGED);
+            }
+            Some(PlaneLayout::new(r.base, desc, stride(r, DsPlane::Stencil)?, t.samples, htile.filter(|_| t.stencil_tiled)))
+        } else {
+            None
+        };
+        let layout = Self {
+            depth: PlaneLayout::new(depth.base, target_desc(t, true), stride(depth, DsPlane::Depth)?, t.samples, htile),
+            stencil: s,
+        }.checked()?;
+        layout.bind_view(t)?;
+        Ok(layout)
+    }
+
+    pub(super) fn for_twin(s: &TextureSpec) -> Result<Self, &'static str> {
+        if s.dcc || s.samples != 1 || s.dim == Dim::D3 || depth_twin(s.format).is_none() {
+            return Err(name::TARGET_DEPTH_LAYOUT_CHANGED);
+        }
+        let native = s.layout.as_ref().map_err(|r| r.name())?;
+        let plane = PlaneLayout::from_native(s.t.base, s.desc, native, s.samples);
+        plane.check(DsPlane::Depth, plane, (s.base_level, s.view_levels), (s.base_layer, s.view_layers))?;
+        Self { depth: plane, stencil: None }.checked()
+    }
+
+    fn bind_view(self, t: &TargetSpec) -> Result<(), &'static str> {
+        self.depth.check(DsPlane::Depth, self.depth, (0, 1), (t.slice, t.slice_count))?;
+        if let Some(s) = self.stencil {
+            s.check(DsPlane::Stencil, s, (0, 1), (t.slice, t.slice_count))?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn resized(self, layers: u32) -> Result<Self, &'static str> {
+        let resize = |p: PlaneLayout, side| -> Result<PlaneLayout, &'static str> {
+            let next = PlaneLayout { layers, ..p };
+            let prefix = p.layers.min(layers);
+            p.check(side, next, (0, p.desc.levels), (0, prefix))?;
+            Ok(next)
+        };
+        Self {
+            depth: resize(self.depth, DsPlane::Depth)?,
+            stencil: self.stencil.map(|s| resize(s, DsPlane::Stencil)).transpose()?,
+        }.checked()
+    }
+
+    pub(super) fn check_rebind(self, next: Self) -> Result<(), &'static str> {
+        // Keep the existing stencil refusal precedence when both aspects change.
+        match (self.stencil, next.stencil) {
+            (Some(old), Some(new)) => {
+                old.check(DsPlane::Stencil, new, (0, 1), (0, old.layers.min(new.layers)))?;
+            }
+            (None, None) => {}
+            _ => return Err(name::TARGET_STENCIL_LAYOUT_CHANGED),
+        }
+        self.depth.check(DsPlane::Depth, next.depth, (0, 1), (0, self.depth.layers.min(next.depth.layers)))?;
+        Ok(())
+    }
+
+    pub(super) fn plane(self, which: DsPlane) -> Result<PlaneLayout, &'static str> {
+        match which {
+            DsPlane::Depth => Ok(self.depth),
+            DsPlane::Stencil => self.stencil.ok_or(which.layout_error()),
+        }
+    }
+
+    pub(super) fn matches_target(self, t: &TargetSpec, h: Option<HtileLayout>) -> bool {
+        let matches_plane = |p: PlaneLayout, base, sw| {
+            (p.base, p.desc.sw_mode, p.desc.width, p.desc.height, p.samples) == (base, sw, t.width, t.height, t.samples)
+        };
+        let backing = self.depth.htile.map(|m| HtileLayout { base: m.base, pipe_aligned: m.pipe_aligned, stencil_disabled: !m.stencil });
+        matches_plane(self.depth, t.base, t.sw_mode) && h == backing && t.layers <= self.depth.layers
+            && match (self.stencil, t.stencil) {
+                (Some(p), true) => matches_plane(p, t.stencil_base, t.stencil_sw_mode) && p.htile.is_some() == t.stencil_tiled,
+                (None, false) => true,
+                _ => false,
+            }
+            && self.bind_view(t).is_ok()
+    }
+
+    pub(super) fn written_dependencies(self, layers: (u32, u32), aspects: vk::ImageAspectFlags) -> [Option<GuestRange>; 2] {
+        let (first, count) = layers;
+        let depth = aspects.contains(vk::ImageAspectFlags::DEPTH);
+        let stencil = aspects.contains(vk::ImageAspectFlags::STENCIL);
+        let range = |p: PlaneLayout| checked_range(p.base, p.stride, first, count);
+        [
+            self.stencil.filter(|_| stencil).and_then(range),
+            self.depth.meta_plane().filter(|_| depth || (stencil && self.stencil.is_some_and(|p| !p.is_plain()))).and_then(range),
+        ]
+    }
+
+    pub(super) fn metadata_layers_meeting(self, write: GuestRange) -> Option<(u32, u32)> {
+        self.depth.meta_plane()?.layers_meeting(write)
+    }
+
+    pub(super) fn metadata(self) -> Option<GuestRange> {
+        self.depth.meta_range()
+    }
+}
+
+impl NativeImages {
+    pub(super) fn invalidate_unknown_depth_writes(&mut self) {
+        let bases: Vec<_> = self.surfaces.iter().filter_map(|(b, e)| e.depth_layout.is_some().then_some(*b)).collect();
+        for base in bases {
+            self.take_from_partner(base, super::alias::Marks::Whole);
+        }
+        for p in self.parked.values_mut().flatten() {
+            p.shadowed |= p.e.depth_layout.is_some();
+        }
+    }
+
+    pub(super) fn preflight_growth(&self, base: u64, layers: u32, locations: bool) -> Result<Option<DepthLayout>, &'static str> {
+        let Some(e) = self.surfaces.get(&base) else { return Ok(None) };
+        if !e.aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL) {
+            return Ok(None);
+        }
+        e.checked_plane(DsPlane::Depth, e.image, (0, e.levels), (0, e.layers))?;
+        if e.aspect.contains(vk::ImageAspectFlags::STENCIL) {
+            e.checked_plane(DsPlane::Stencil, e.image, (0, e.levels), (0, e.layers))?;
+        }
+        // VK_EXT_sample_locations makes contents undefined under locations
+        // different from those of their last render. A flag alone cannot prove
+        // the old prefix for a remake with a new pattern.
+        if e.samples > 1 && (locations || e.locations) {
+            return Err(name::IMAGE_DEPTH_LOCATIONS);
+        }
+        if layers < e.layers {
+            return Err(name::TARGET_DEPTH_LAYOUT_CHANGED);
+        }
+        e.depth_layout.ok_or(name::TARGET_DEPTH_LAYOUT_CHANGED)?.resized(layers).map(Some)
+    }
+
+    pub(super) fn preflight_texture_planes(&self, arena: &dyn Arena, words: &[u32; 8], write: bool, uses: ImageUses) -> Result<Option<TextureSpec>, &'static str> {
+        let base = Tsharp::decode(words).base;
+        let (which, owner) = if let Some(&owner) = self.stencil_of.get(&base) {
+            (DsPlane::Stencil, owner)
+        } else if self.surfaces.get(&base).is_some_and(|e| e.aspect.contains(vk::ImageAspectFlags::DEPTH)) {
+            (DsPlane::Depth, base)
+        } else {
+            return Ok(None);
+        };
+        let e = self.surfaces.get(&owner).ok_or(which.layout_error())?;
+        if which == DsPlane::Stencil && !e.stencil_tiled && words[6] & DCC_ENABLE != 0 {
+            return Err(name::TEXTURE_STENCIL_COMPRESSION_ON_PLAIN_PLANE);
+        }
+        let uses = if write { ImageUses { store: true, ..uses } } else { uses };
+        let s = texture_spec_view(words, self.lax_unread, uses, write)?;
+        e.check_texture_plane(which, &s, write)?;
+        if which == DsPlane::Stencil {
+            e.check_stencil_read(arena, e.image, (s.base_level, s.view_levels), (s.base_layer, s.view_layers))?;
+        }
+        Ok(Some(s))
+    }
+}
+
+/// Each candidate must independently prove its layout. More than one
+/// matching record is usable only when the selected packed subresources agree.
+pub(super) fn select_saved_plane<'a>(
+    arena: &'a dyn Arena, p: &Plan, which: DsPlane, caps: &dyn Fn() -> TransferCaps, mask: Option<&sparse::units::LevelMask>,
+) -> Result<Option<&'a SavedTexels>, &'static str> {
+    if p.samples != 1 || p.skip_layers >= p.layers {
+        return Ok(None);
+    }
+    let layout = p.depth_layout.ok_or(which.layout_error())?.plane(which)?;
+    let mips = if which == DsPlane::Depth {
+        p.view.as_ref().map_or((0, p.levels - 1), |v| (v.base_level, v.last_level))
+    } else {
+        (0, 0)
+    };
+    let range = checked_range(layout.base, layout.stride, p.skip_layers, p.layers - p.skip_layers)
+        .ok_or(which.layout_error())?;
+    if arena.gpu_written(range) || layout.meta_range().is_some_and(|r| arena.gpu_written(r) || arena.gpu_image_dirty(r)) {
+        return Ok(None);
+    }
+    if mask.is_some_and(|m| !(p.skip_layers..p.layers).any(|l| m.layer_any(l, mips.0, mips.1))) {
+        return Ok(None);
+    }
+
+    let compatible = |t: &SavedTexels| {
+        t.base == layout.base && match which {
+            DsPlane::Depth => t.levels > mips.1 && saved_depth_fits(t, p.format, p.width, p.height, p.layers),
+            DsPlane::Stencil => t.vkformat == vk::Format::R8_UINT.as_raw() && t.depth.max(1) == 1 && t.levels != 0
+                && (t.width, t.height, t.layers) == (p.width, p.height, p.layers) && t.texel_bytes() == Some(1),
+        }
+    };
+    let mut selected = None;
+    let mut ambiguous = false;
+    let mut refusals = BTreeSet::new();
+    arena.gpu_plane_records(layout.base, &mut |record, proof| {
+        if !compatible(record) {
+            return;
+        }
+        if let Err(why) = layout.check_saved(which, record, proof, p.skip_layers) {
+            refusals.insert(why);
+            return;
+        }
+        if let Some(other) = selected {
+            // A complete chain is uploaded for a complete record. A proof
+            // also requires the recorded level count to match that layout.
+            if !packed_agrees(other, record, (0, p.levels - 1), p.skip_layers..p.layers, mask) {
+                ambiguous = true;
+            }
+        } else {
+            selected = Some(record);
+        }
+    });
+    if ambiguous {
+        return Err(which.layout_error());
+    }
+    if let Some(record) = selected {
+        if which == DsPlane::Depth && depth_aspect_texel(p.format) == Some(4) && !caps().depth_range_unrestricted
+            && !(p.skip_layers..p.layers).all(|layer| (0..p.levels).all(|mip| {
+                mask.is_some_and(|m| !m.resident(layer, mip)) || packed_level(record, layer, mip).is_some_and(depth_floats_in_range)
+            }))
+        {
+            return Err(IMAGE_REFILL_DEPTH_RANGE);
+        }
+        return Ok(Some(record));
+    }
+    if refusals.contains(which.storage_error()) {
+        Err(which.storage_error())
+    } else if !refusals.is_empty() {
+        Err(which.layout_error())
+    } else {
+        Ok(None)
+    }
+}
+
+fn packed_level(t: &SavedTexels, layer: u32, mip: u32) -> Option<&[u8]> {
+    let (off, _, _) = t.region(mip, layer)?;
+    let end = off.checked_add(t.level_len(mip)?)?;
+    t.data.get(usize::try_from(off).ok()?..usize::try_from(end).ok()?)
+}
+
+fn packed_agrees(a: &SavedTexels, b: &SavedTexels, mips: (u32, u32), layers: std::ops::Range<u32>, mask: Option<&sparse::units::LevelMask>) -> bool {
+    layers.into_iter().all(|layer| (mips.0..=mips.1).all(|mip| {
+        mask.is_some_and(|m| !m.resident(layer, mip)) || packed_level(a, layer, mip) == packed_level(b, layer, mip)
+    }))
+}
+
+/// Vulkan Copy Commands: values outside [0,1] copied to a depth aspect
+/// without VK_EXT_depth_range_unrestricted "will be written as poison".
+pub(super) fn depth_floats_in_range(bytes: &[u8]) -> bool {
+    bytes.len() % 4 == 0 && bytes.chunks_exact(4).all(|v| {
+        (0.0..=1.0).contains(&f32::from_le_bytes(v.try_into().expect("one float")))
+    })
+}
+
+/// A hold's DB state is corroboration only for an existing record link.
+/// The saved stencil layout field supplies that link. A matching base or
+/// even an identical packed value cannot attach registers to a legacy record.
+pub(in crate::gpu::native_frame) fn stencil_from_saved_db(
+    seed: &savefmt::RegSeed,
+    record: &SavedTexels,
+    link: SavedStencilLayout,
+) -> Option<SavedStencilLayout> {
+    let word = |addr: u32| seed.ctx.get(((addr - 0x28000) / 4) as usize).copied();
+    for addr in [0x28008, 0x2801C, 0x28040, 0x28044, 0x28048, 0x2804C, 0x28068, 0x2806C] {
+        word(addr)?;
+    }
+    if word(0x28040)? & (1 << 12) != 0 || word(0x28044)? & (1 << 12) != 0 {
+        return None;
+    }
+    if depth_htile_enabled(word(0x28040)?) {
+        for addr in [0x28014, 0x28078, 0x28ABC] {
+            word(addr)?;
+        }
+        if word(0x28ABC)? & (3 << 19) != 0 {
+            return None;
+        }
+    }
+    let mut regs = Regs::new();
+    regs.ctx.clone_from(&seed.ctx);
+    let t = depth_target_spec(&regs).ok()?;
+    if !t.stencil || t.samples != 1 || record.vkformat != vk::Format::R8_UINT.as_raw()
+        || record.levels != 1 || record.depth != 1
+        || (t.stencil_base, t.width, t.height, t.layers) != (record.base, record.width, record.height, record.layers)
+    {
+        return None;
+    }
+    let plane = stencil_bytes(&t, word(0x28044)?, t.stencil_base).ok()?;
+    let meta = t.compressed.then(|| htile_bind(&regs, &t));
+    let p = DepthLayout::for_target(&t, meta.as_ref(), Some(plane)).ok()?.stencil?;
+    let derived = SavedStencilLayout {
+        sw_mode: p.desc.sw_mode,
+        bytes: p.range().len,
+        htile: p.htile.zip(p.meta_range()).map(|(h, r)| SavedStencilHtile {
+            base: r.base, bytes: r.len, depth_sw_mode: h.depth_sw_mode, pipe_aligned: h.pipe_aligned,
+        }),
+    };
+    // A different DB surface can be bound at the hold. Any unmatched seed
+    // contributes no provenance, and never replaces the explicit record.
+    (derived == link).then_some(derived)
+}
+
+pub(super) fn htile_stride(t: &TargetSpec, pipe_aligned: bool) -> Result<u64, &'static str> {
+    // AMD AddrLib Gfx10Lib::HwlComputeHtileInfo, through metaclear::htile_size.
+    // Its local derivation covers one sample and a single-level thin surface.
+    if t.samples != 1 || t.layers == 0 {
+        return Err(metaclear::name::EXTENT_UNPROVEN);
+    }
+    metaclear::htile_size(t.width, t.height, 1, t.sw_mode, pipe_aligned)
+}
+
+/// Layer contents left open by creation or growth, independently of the
+/// allocation identity. Depth-only HTILE and stencil may be cleared separately.
+#[derive(Clone, Default)]
+pub(super) struct DepthContents {
+    pub(super) depth: RangeSet,
+    pub(super) stencil: RangeSet,
+}
+
+impl DepthContents {
+    pub(super) fn initial(p: &Plan, depth_hole: bool, stencil_hole: bool) -> Option<Box<Self>> {
+        if p.depth_layout.is_none() || (!depth_hole && !stencil_hole) {
+            return None;
+        }
+        let mut contents = Box::new(Self::default());
+        let (lo, hi) = (u64::from(p.skip_layers), u64::from(p.layers));
+        if depth_hole {
+            contents.depth.add(lo, hi);
+        }
+        if stencil_hole {
+            contents.stencil.add(lo, hi);
+        }
+        Some(contents)
+    }
+
+    pub(super) fn extend(&mut self, older: &Self) {
+        self.depth.union_with(&older.depth);
+        self.stencil.union_with(&older.stencil);
+    }
+
+    pub(super) fn clear(&mut self, layers: (u32, u32), aspects: vk::ImageAspectFlags) {
+        let (lo, end) = (u64::from(layers.0), u64::from(layers.0) + u64::from(layers.1));
+        if aspects.contains(vk::ImageAspectFlags::DEPTH) {
+            self.depth.remove(lo, end);
+        }
+        if aspects.contains(vk::ImageAspectFlags::STENCIL) {
+            self.stencil.remove(lo, end);
+        }
+    }
+
+    pub(super) fn missing(&self, plane: DsPlane, (first, count): (u32, u32)) -> bool {
+        let (lo, hi) = (u64::from(first), u64::from(first) + u64::from(count));
+        match plane {
+            DsPlane::Depth => self.depth.overlaps(lo, hi),
+            DsPlane::Stencil => self.stencil.overlaps(lo, hi),
+        }
+    }
+}
+
+impl Entry {
+    pub(super) fn backing_ranges(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.range.into_iter().chain(self.stencil).chain(self.metadata_range())
+    }
+
+    pub(super) fn metadata_range(&self) -> Option<(u64, u64)> {
+        self.depth_layout?.metadata().map(|r| (r.base, r.len))
+    }
+
+    pub(super) fn checked_plane(
+        &self, plane: DsPlane, image: vk::Image, levels: (u32, u32), layers: (u32, u32),
+    ) -> Result<PlaneLayout, &'static str> {
+        let aspect = match plane {
+            DsPlane::Depth => vk::ImageAspectFlags::DEPTH,
+            DsPlane::Stencil => vk::ImageAspectFlags::STENCIL,
+        };
+        if self.image != image || !self.aspect.contains(aspect) {
+            return Err(plane.layout_error());
+        }
+        let p = self.depth_layout.ok_or(plane.layout_error())?.plane(plane)?;
+        p.check(plane, p, levels, layers)?;
+        let range = p.range();
+        let held = if plane == DsPlane::Depth { self.range } else { self.stencil };
+        if held != Some((range.base, range.len)) || p.layers != self.layers || p.samples != self.samples {
+            return Err(plane.layout_error());
+        }
+        Ok(p)
+    }
+
+    pub(super) fn stencil_clear_proved(&self) -> bool {
+        self.checked_plane(DsPlane::Stencil, self.image, (0, self.levels), (0, self.layers)).is_ok_and(|p| p.is_plain())
+    }
+
+    pub(super) fn check_stencil_read(&self, arena: &dyn Arena, image: vk::Image, levels: (u32, u32), layers: (u32, u32)) -> Result<u64, &'static str> {
+        let plane = self.checked_plane(DsPlane::Stencil, image, levels, layers)?;
+        let r = plane.range();
+        if let Some(why) = stencil_plane_refusal(arena.gpu_written(r), plane.is_plain() && self.stencil_absorbed) {
+            return Err(why);
+        }
+        Ok(r.base)
+    }
+
+    pub(super) fn check_texture_plane(&self, plane: DsPlane, s: &TextureSpec, write: bool) -> Result<(), &'static str> {
+        let p = self.checked_plane(plane, self.image, (0, self.levels), (0, self.layers))?;
+        let allowed = match plane {
+            DsPlane::Depth => matches!(s.dim, Dim::D2 | Dim::D2Array | Dim::D2Msaa | Dim::D2MsaaArray)
+                || (self.made == Made::Texture && matches!(s.dim, Dim::Cube | Dim::CubeArray)),
+            DsPlane::Stencil => !write && s.format == vk::Format::R8_UINT && s.dim == Dim::D2 && s.samples == 1
+                && (s.base_level, s.view_levels, s.levels, s.base_layer, s.view_layers, s.layers) == (0, 1, 1, 0, 1, 1),
+        };
+        if plane == DsPlane::Stencil && p.is_plain() && s.dcc {
+            return Err(name::TEXTURE_STENCIL_COMPRESSION_ON_PLAIN_PLANE);
+        }
+        if !allowed || (plane == DsPlane::Depth && !old::Images::depth_family(s.format).contains(&self.format)) {
+            return Err(name::SURFACE_ALIAS);
+        }
+        // Mesa gfx10-rsrc.json SQ_IMG_RSRC_WORD3/4: SW_MODE addresses memory,
+        // and DST_SEL independently maps the components of an accessible texel.
+        let layout = s.layout.as_ref().map_err(|r| r.name())?;
+        let mut ask = PlaneLayout::from_native(s.t.base, s.desc, layout, s.samples);
+        match (p.htile, s.dcc) {
+            (None, false) => {}
+            (Some(meta), true) if !write => {
+                // Mesa ac_set_mutable_tex_desc_fields: META_DATA_ADDRESS is
+                // in 256-byte units. TC-compatible MSAA HTILE requires ITERATE_256.
+                let words = &s.t.raw;
+                let base = (u64::from(words[6] >> 24) << 8) | (u64::from(words[7]) << 16);
+                let pipe_aligned = words[6] & (1 << 19) != 0;
+                if (base, pipe_aligned) != (meta.base, meta.pipe_aligned) || p.samples != 1 || words[6] & (1 << 20) != 0 {
+                    return Err(plane.storage_error());
+                }
+                ask.htile = Some(meta);
+            }
+            _ => return Err(plane.storage_error()),
+        }
+        let candidate = if plane == DsPlane::Depth && self.made == Made::Depth && ask.layers > p.layers {
+            self.depth_layout.ok_or(plane.layout_error())?.resized(ask.layers)?.depth
+        } else {
+            p
+        };
+        candidate.check(plane, ask, (s.base_level, s.view_levels), (s.base_layer, s.view_layers))?;
+        Ok(())
+    }
+}

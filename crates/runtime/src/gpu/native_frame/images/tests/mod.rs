@@ -4,6 +4,7 @@
 use super::*;
 
 mod dense;
+mod depthslice4;
 mod tsharp;
 mod target_spec;
 mod planes;
@@ -446,7 +447,7 @@ fn saved_rgba(base: u64, vkformat: i32) -> SavedTexels {
 }
 
 fn plan_of(s: &TextureSpec) -> Plan {
-    Plan { base: s.t.base, format: s.format, width: s.t.width, height: s.t.height, levels: s.levels, layers: s.layers, sw_mode: s.t.sw_mode, cube: false, volume: s.dim == Dim::D3, depth: s.depth, made: Made::Texture, layout: s.layout.clone(), slice_extent: slice_extent(&s.layout, &s.desc), start_hole: None, stencil_hole: false, stencil_saved: None, stencil_plane: None, view: view_fill(s), dcc_saved: false, dcc_clear: None, skip_layers: 0, samples: s.samples, locations: false }
+    Plan { base: s.t.base, format: s.format, width: s.t.width, height: s.t.height, levels: s.levels, layers: s.layers, sw_mode: s.t.sw_mode, cube: false, volume: s.dim == Dim::D3, depth: s.depth, made: Made::Texture, layout: s.layout.clone(), slice_extent: slice_extent(&s.layout, &s.desc), start_hole: None, stencil_hole: false, depth_layout: None, stencil_plane: None, view: view_fill(s), dcc_saved: false, dcc_clear: None, skip_layers: 0, samples: s.samples, locations: false }
 }
 
 

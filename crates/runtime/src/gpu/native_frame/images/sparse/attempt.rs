@@ -239,7 +239,7 @@ impl NativeImages {
                 return fail(self, n);
             }
         }
-        let mask = LevelMask::of(&units, p.layers, p.levels, &fs);
+        let mask = LevelMask::of_planes(&units, p.layers, p.levels, &fs, &extra);
         debug_assert!(units.iter().any(|u| u.1 == Residency::Resident) || parts.is_empty());
         // The change feed follows the image: the game's map and unmap calls become its binds (`feed`).
         if let Some(lane) = &self.sparse.lane {

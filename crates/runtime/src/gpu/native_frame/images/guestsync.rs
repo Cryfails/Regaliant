@@ -40,6 +40,8 @@ pub(super) struct Homes {
     spans: Vec<(u64, u64, u64)>,
     /// The greatest end among `spans[..=i]`: a backward scan from a position stops when it reaches no further than the query.
     reach: Vec<u64>,
+    aux: Vec<(u64, u64, bool)>,
+    aux_reach: Vec<u64>,
 }
 
 /// Whether the census tool asked for the frame's counts (`--native-replay`: `images::census_counts_on`). The game never sets it. Read once a
@@ -228,6 +230,17 @@ impl NativeImages {
                 m
             }).collect();
             h.spans = spans;
+            let mut aux: Vec<_> = self.surfaces.values().flat_map(|e| {
+                e.stencil.map(|(b, l)| (b, b.saturating_add(l), false))
+                    .into_iter().chain(e.metadata_range().map(|(b, l)| (b, b.saturating_add(l), true)))
+            }).collect();
+            aux.sort_unstable();
+            let mut end = 0;
+            h.aux_reach = aux.iter().map(|&(_, hi, _)| {
+                end = end.max(hi);
+                end
+            }).collect();
+            h.aux = aux;
             h.epoch = epoch;
             h.built = true;
         }
@@ -246,6 +259,15 @@ impl NativeImages {
             }
         }
         out
+    }
+
+    fn auxiliary_meeting(&self, r: GuestRange) -> Option<(u64, &'static str)> {
+        let h = self.index();
+        let first = h.aux_reach.partition_point(|&end| end <= r.base);
+        let stop = r.base.saturating_add(r.len);
+        h.aux[first..].iter().take_while(|&&(a, _, _)| a < stop).find_map(|&(a, b, meta)| {
+            (b > r.base).then_some((a.max(r.base), if meta { name::IMAGE_GUEST_BYTES_COMPRESSED } else { name::IMAGE_GUEST_DEPTH_UNSERVED }))
+        })
     }
 
     /// The stamp of the latest recorded write of layer `layer` of the surface at `base` (0: none this frame; a volume is one layer).
@@ -305,7 +327,12 @@ impl NativeImages {
         // `image_guest_bytes_compressed_merged`. Best evidence, G391: the buffer's bytes are the game's own writes over the memory, the newest by
         // the stamps, and the engine never writes them; the image's plain bytes are what a raw reader of the rest means to see (as above).
         // A depth surface (HTILE or not) gives the depth plane's plain texels by the same rule (`guest_plane`); a stencil plane is not one of them.
-        let Some((_, plane_bytes)) = guest_plane(e) else { return Verdict::Refuse(name::IMAGE_GUEST_DEPTH_UNSERVED) };
+        let Some((aspect, plane_bytes)) = guest_plane(e) else { return Verdict::Refuse(name::IMAGE_GUEST_DEPTH_UNSERVED) };
+        if aspect == vk::ImageAspectFlags::DEPTH {
+            if let Err(why) = e.checked_plane(DsPlane::Depth, e.image, (0, e.levels), (layer, 1)) {
+                return Verdict::Refuse(why);
+            }
+        }
         let Ok(layout) = &e.layout else { return Verdict::Refuse(name::IMAGE_GUEST_LAYOUT_UNKNOWN) };
         if u64::from(plane_bytes) != 1u64 << layout.elem_log2 {
             return Verdict::Refuse(name::IMAGE_GUEST_FORMAT);
@@ -319,7 +346,7 @@ impl NativeImages {
             return Verdict::Refuse(name::IMAGE_MSAA_STORAGE);
         }
         // Contents the image holds must be proven (a command that ran wrote them, or the save does), as for any read of them.
-        if let Some((n, _)) = self.ledger.unproven(base, 0, e.levels.saturating_sub(1), (layer, 1), e.holes(), e.incomplete) {
+        if let Some((n, _)) = self.ledger.unproven(base, 0, e.levels.saturating_sub(1), (layer, 1), e.holes_for_plane(DsPlane::Depth, (layer, 1)), e.incomplete) {
             return Verdict::Refuse(n);
         }
         // A level no upload and no command filled holds nothing of the memory's: it is not synced, and so the memory is not the image's.
@@ -376,7 +403,7 @@ impl NativeImages {
         let end = base.saturating_add(super::super::compute::UNBOUNDED_MAX);
         // The surfaces that reach above `base` inside the window a pointer can be bound to: the first of their layers above `base` whose
         // newest bytes are an image's is where the arena's bytes stop being the memory's.
-        let mut best: Option<u64> = None;
+        let mut best = self.auxiliary_meeting(GuestRange { base, len: end - base }).map(|(at, _)| at);
         for b in self.over(base.saturating_add(1), end) {
             let Some(e) = self.surfaces.get(&b) else { continue };
             let Some((elo, ss, layers)) = geometry(e) else { continue };
@@ -424,7 +451,7 @@ impl NativeImages {
         let end = r.base.saturating_add(r.len);
         let over = self.over(r.base, end);
         let met = !over.is_empty();
-        let owed = over.into_iter().any(|b| self.first_owed(arena, b, r).is_some()) || self.uncovered_hole(arena, r).is_some();
+        let owed = over.into_iter().any(|b| self.first_owed(arena, b, r).is_some()) || self.auxiliary_meeting(r).is_some() || self.uncovered_hole(arena, r).is_some();
         // A reader that met no surface and read memory no recorded write covered read the arena's bytes of memory some image the store does not
         // hold yet may own: kept for when one is made (`early_readers_named`).
         let keep = !met && !owed && !arena.gpu_written_newer(r, 0);
@@ -480,7 +507,7 @@ impl NativeImages {
                 }
             }
         }
-        self.uncovered_hole(arena, r)
+        self.auxiliary_meeting(r).map(|(_, why)| why).or_else(|| self.uncovered_hole(arena, r))
     }
 
     /// See [`ImageStore::sync_to_arena`].
@@ -489,7 +516,7 @@ impl NativeImages {
             return Ok(0);
         }
         let end = r.base.saturating_add(r.len);
-        if let Some(n) = self.uncovered_hole(io.arena, r) {
+        if let Some(n) = self.auxiliary_meeting(r).map(|(_, why)| why).or_else(|| self.uncovered_hole(io.arena, r)) {
             return Err(n);
         }
         // The layers owed, by surface: every layer of a surface that meets `r` and whose newest bytes are the image's (a layer the arena
@@ -814,7 +841,8 @@ mod tests {
             stencil_absorbed: false,
             stencil_tiled: false,
             stencil_sw_mode: 0,
-            stencil_binding: None,
+            depth_layout: None,
+            depth_contents: None,
             samples: 1,
             msaa_storage: false,
             locations: false,

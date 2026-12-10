@@ -36,6 +36,7 @@ mod cover;
 mod create;
 mod createinfo;
 mod dccflag;
+pub(super) mod depth_layout;
 mod envelope;
 mod evict;
 mod fresh;
@@ -65,6 +66,7 @@ use super::dccextent;
 // The moved items name native_frame's modules as `super::x`; the children reach the same modules through these.
 use super::{bindless, compute, detile, file_host, gpudetile, imagelife, issue, memstat, savefmt};
 
+use depth_layout::{DepthContents, DepthLayout, DsPlane};
 use alias::{in_device_runs, AliasHoles, CreatedHoles, Extent, Reach};
 use cover::Cover;
 use createinfo::*;
@@ -80,7 +82,7 @@ use crate::gpu::desc::Tsharp;
 use crate::gpu::native_pass::rres_sampler::{self, SamplerCaps};
 use crate::gpu::vk::ctx;
 use crate::gpu::images as old;
-use super::savefmt::{SavedStencilHtile, SavedStencilLayout, SavedTexels};
+use super::savefmt::{SavedPlaneLayouts, SavedStencilHtile, SavedStencilLayout, SavedTexels};
 use ash::vk;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -341,6 +343,8 @@ pub mod name {
     pub const TARGET_STENCIL_STORAGE_CHANGED: &str = "target_stencil_storage_changed";
     /// A stencil aspect cannot be reused without proof of the same guest layout.
     pub const TARGET_STENCIL_LAYOUT_CHANGED: &str = "target_stencil_layout_changed";
+    pub const TARGET_DEPTH_LAYOUT_CHANGED: &str = "target_depth_layout_changed";
+    pub const TARGET_DEPTH_STORAGE_CHANGED: &str = "target_depth_storage_changed";
     /// A proven fill of a surface's memory whose byte has no exact clear value in the surface's format (a float or snorm
     /// format with the byte 0xFF).
     pub const FILL_CLEAR_INEXACT: &str = "fill_clear_inexact";
@@ -650,8 +654,9 @@ struct Entry {
     /// The swizzle mode of the stencil plane's memory (DB_STENCIL_INFO, [`TargetSpec::stencil_sw_mode`]): what an image that
     /// takes the plane (`depth_plane_to_colour`) is made with, so the depth bind that follows finds it (`holds_stencil_plane`).
     stencil_sw_mode: u32,
-    /// The guest stencil backing of the most recent target bind, carried with its native texels.
-    stencil_binding: Option<StencilBinding>,
+    /// Checked allocation identity for every native depth or stencil aspect.
+    depth_layout: Option<DepthLayout>,
+    depth_contents: Option<Box<DepthContents>>,
     /// Samples per pixel: 1, or 2, 4 or 8 for a multisampled image (`msaaimg`).
     samples: u32,
     /// A multisampled colour image made with the storage use (the engine's kernels can write and read its fragments); false for a plain image.
@@ -972,8 +977,7 @@ struct Plan {
     start_hole: Option<&'static str>,
     /// A depth image's stencil plane exists and its contents are a hole.
     stencil_hole: bool,
-    /// The guest layout a saved stencil record must prove before its packed texels can be uploaded.
-    stencil_saved: Option<StencilSaveRequest>,
+    depth_layout: Option<DepthLayout>,
     /// A depth target's stencil plane in the game's memory: its guest base and DB_STENCIL_INFO swizzle mode (one byte a texel, `levels` 1, `layers` as the image's), set
     /// whether or not its contents are a hole. The sparse path (`sparse::attempt`) follows the plane's own residency; None where the target names no plane of its own.
     stencil_plane: Option<(u64, u32)>,
@@ -1195,7 +1199,7 @@ impl NativeImages {
     /// Retires every surface and parked image that meets `gone` (sorted, joined); how many.
     fn retire_meeting(&mut self, gone: &[(u64, u64)]) -> u64 {
         let meets = |r: Option<(u64, u64)>| r.is_some_and(|(b, l)| meets_sorted(gone, b, b.saturating_add(l)));
-        let bases: Vec<u64> = self.surfaces.iter().filter(|(_, e)| meets(e.range) || meets(e.stencil)).map(|(b, _)| *b).collect();
+        let bases: Vec<u64> = self.surfaces.iter().filter(|(_, e)| e.backing_ranges().any(|r| meets(Some(r)))).map(|(b, _)| *b).collect();
         let n = bases.len() as u64;
         for b in bases {
             self.srgb_family.remove(&b);
@@ -1208,11 +1212,11 @@ impl NativeImages {
     fn retire_parked_meeting(&mut self, gone: &[(u64, u64)]) -> u64 {
         let meets = |r: Option<(u64, u64)>| r.is_some_and(|(b, l)| meets_sorted(gone, b, b.saturating_add(l)));
         let mut n = 0;
-        let parked_bases: Vec<u64> = self.parked.iter().filter(|(_, v)| v.iter().any(|p| meets(p.e.range) || meets(p.e.stencil))).map(|(b, _)| *b).collect();
+        let parked_bases: Vec<u64> = self.parked.iter().filter(|(_, v)| v.iter().any(|p| p.e.backing_ranges().any(|r| meets(Some(r))))).map(|(b, _)| *b).collect();
         for b in parked_bases {
             self.srgb_family.remove(&b);
             let Some(list) = self.parked.remove(&b) else { continue };
-            let (go, keep): (Vec<Parked>, Vec<Parked>) = list.into_iter().partition(|p| meets(p.e.range) || meets(p.e.stencil));
+            let (go, keep): (Vec<Parked>, Vec<Parked>) = list.into_iter().partition(|p| p.e.backing_ranges().any(|r| meets(Some(r))));
             if !keep.is_empty() {
                 self.parked.insert(b, keep);
             }
@@ -1445,9 +1449,10 @@ impl ImageStore for NativeImages {
     fn texture_used(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> Result<Surface, &'static str> {
         // The T#'s compression flag is set before the first check of the use (`dccflag.rs`), then the cells a buffer write left the arena
         // newer bytes of are served before it (outside any rendering instance).
+        let checked = self.preflight_texture_planes(io.arena, tsharp, write, uses)?;
         self.note_texture_compression(tsharp)?;
-        self.refill_for_texture(io, tsharp, write, uses)?;
-        let s = self.texture_surface(io, tsharp, write, uses)?;
+        self.refill_for_texture(io, tsharp, write, uses, checked.as_ref())?;
+        let s = self.texture_surface(io, tsharp, write, uses, checked)?;
         self.note_compression(s.base, tsharp[6] & DCC_ENABLE != 0);
         // A read of a surface only refused or skipped writers touched: the frame did not produce its contents. A depth
         // image's two planes are read by their own bases (the stencil plane's base is not the image's), each named once.
@@ -1545,8 +1550,25 @@ impl ImageStore for NativeImages {
         NativeImages::refill_for_slots(self, io)
     }
 
+    fn depth_start_holes(&self, base: u64, layers: (u32, u32), stencil: bool) -> Vec<Hole> {
+        let mut holes = self.start_holes(base);
+        if let Some(contents) = self.surfaces.get(&base).and_then(|e| e.depth_contents.as_deref()) {
+            let plane = if stencil { DsPlane::Stencil } else { DsPlane::Depth };
+            if !contents.missing(plane, layers) {
+                holes.retain(|h| if stencil { h.name != name::TARGET_STENCIL } else { !matches!(h.name.as_str(), name::TARGET_HTILE | "target_depth") });
+            }
+        }
+        holes
+    }
+
+    fn group_refill_owed(&self, uses: &[RefillUse], depth: Option<Surface>) -> bool {
+        depth.is_some_and(|s| self.surfaces.get(&s.base)
+            .is_none_or(|e| e.image != s.image || e.depth_layout.is_none() || e.touched != self.frame_no))
+            || NativeImages::refill_owed(self, uses)
+    }
+
     fn depth_planned(&self, regs: &Regs) -> bool {
-        let Ok(t) = depth_target_spec(regs) else { return true };
+        let Ok(t) = depth_target_spec(regs) else { return false };
         if t.compressed && !self.meta.is_empty() {
             let m = htile_bind(regs, &t);
             if self.meta.find(m.base, m.size.map_or(u64::MAX, |size| m.base + size)) != metaclear::Found::None {
@@ -1554,11 +1576,11 @@ impl ImageStore for NativeImages {
             }
         }
         let stencil_ok = t.stencil_base == 0 || self.stencil_of.get(&t.stencil_base) == Some(&t.base);
-        let htile = (t.stencil && t.stencil_tiled).then(|| htile_layout(regs, ctx_reg(regs, 0x28044)));
+        let htile = t.compressed.then(|| htile_layout(regs, ctx_reg(regs, 0x28044)));
         stencil_ok
             && self.surfaces.get(&t.base).is_some_and(|e| {
                 e.touched == self.frame_no && !e.volume && (e.format, e.width, e.height, e.levels, e.sw_mode, e.samples) == (t.format, t.width, t.height, 1, t.sw_mode, t.samples) && e.layers >= t.layers
-                    && e.stencil_binding == t.stencil_binding(htile)
+                    && e.depth_layout.is_some_and(|proof| proof.matches_target(&t, htile))
             })
     }
 
@@ -1625,6 +1647,7 @@ impl ImageStore for NativeImages {
         }
         self.fills.clear();
         self.meta = metaclear::Pending::default();
+        self.invalidate_unknown_depth_writes();
     }
 
     fn unrun_texture_write(&mut self, tsharp: &[u32; 8]) {
@@ -1818,6 +1841,16 @@ impl ImageStore for NativeImages {
         self.fills_subtract_written(base, Some((lo, hi, layers)));
     }
 
+    fn mark_depth_cover(&mut self, base: u64, layers: (u32, u32), aspects: vk::ImageAspectFlags, must: Must) {
+        self.alias_depth_dependencies(base, layers, aspects);
+        if aspects.contains(vk::ImageAspectFlags::DEPTH) {
+            self.mark_written_cover(base, 0, 0, layers, must);
+        } else {
+            self.stand.epoch += 1;
+            self.ledger.record_plane_cover(base, (0, 0), layers, &Must::Nothing, false);
+        }
+    }
+
     fn refused_write_levels(&mut self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) {
         self.alias_write_extent(base, Some((lo, hi, layers)));
         let base = self.canon(base);
@@ -1892,17 +1925,21 @@ impl ImageStore for NativeImages {
     fn unproven_contents(&self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) -> Option<(&'static str, u32)> {
         let image = self.canon(base);
         let e = self.surfaces.get(&image)?;
+        let which = if image == base { DsPlane::Depth } else { DsPlane::Stencil };
+        let plane_holes = e.holes_for_plane(which, layers);
         if self.ledger.log_on {
-            let r = self.ledger.unproven_of_why(image, base, lo, hi, layers, e.holes(), e.incomplete);
+            let r = self.ledger.unproven_of_why(image, base, lo, hi, layers, plane_holes, e.incomplete);
             self.ledger.log_check(image, base, lo, hi, layers, e.created_holes, e.alias_holes.len(), e.incomplete, r);
         }
-        self.ledger.unproven_of(image, base, lo, hi, layers, e.holes(), e.incomplete)
+        self.ledger.unproven_of(image, base, lo, hi, layers, plane_holes, e.incomplete)
     }
 
     fn unproven_contents_why(&self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) -> Option<(&'static str, u32, bool)> {
         let image = self.canon(base);
         let e = self.surfaces.get(&image)?;
-        let r = self.ledger.unproven_of_why(image, base, lo, hi, layers, e.holes(), e.incomplete);
+        let which = if image == base { DsPlane::Depth } else { DsPlane::Stencil };
+        let plane_holes = e.holes_for_plane(which, layers);
+        let r = self.ledger.unproven_of_why(image, base, lo, hi, layers, plane_holes, e.incomplete);
         self.ledger.log_check(image, base, lo, hi, layers, e.created_holes, e.alias_holes.len(), e.incomplete, r);
         r
     }
@@ -1940,12 +1977,16 @@ impl ImageStore for NativeImages {
         if let Err(n) = view_min_lod(t, s.view_levels, write, crate::gpu::vk::image_view_min_lod()) {
             return vec![n];
         }
-        if self.stencil_of.contains_key(&t.base) {
-            return Vec::new();
+        if let Some(owner) = self.stencil_of.get(&t.base) {
+            return self.surfaces.get(owner).ok_or(name::TARGET_STENCIL_LAYOUT_CHANGED)
+                .and_then(|e| e.check_texture_plane(DsPlane::Stencil, &s, write)).err().into_iter().collect();
         }
         let (Some(e), Some(f)) = (self.surfaces.get(&t.base), self.facts(t.base)) else { return Vec::new() };
         if e.touched != self.frame_no {
             return Vec::new();
+        }
+        if e.aspect.contains(vk::ImageAspectFlags::DEPTH) {
+            return e.check_texture_plane(DsPlane::Depth, &s, write).err().into_iter().collect();
         }
         let plane_of_held = reads_depth_plane(&f, &s);
         if plane_of_held {
@@ -1993,7 +2034,7 @@ impl ImageStore for NativeImages {
     }
 
     fn held_ranges(&self) -> Vec<(u64, u64)> {
-        self.surfaces.values().filter_map(|e| e.range).collect()
+        self.surfaces.values().flat_map(Entry::backing_ranges).collect()
     }
 
     fn set_live_retire(&mut self) {
@@ -2081,12 +2122,12 @@ impl ImageStore for NativeImages {
                 e.native_made = true;
             }
             // What native holds of a surface is complete only where every command that may have written it ran.
-            if e.native_made && carried_incomplete(&f.prev, *base, e.range, e.stencil, any_layer(&self.ledger.refused, *base)) {
+            if e.native_made && carried_incomplete(&f.prev, *base, e.range, e.stencil, any_layer(&self.ledger.refused, *base) || e.metadata_range().is_some_and(|(b, l)| f.prev.ranges.overlaps(b, b.saturating_add(l)))) {
                 e.incomplete = true;
             }
             // A surface made from the save's GPU texels that no command recorded a write to: the device holds those texels, unless
             // a command of the frame that did not run (or one that was fetched for writing and not recorded) may have written it.
-            if e.saved_gpu && !e.native_made && carried_incomplete(&f.prev, *base, e.range, e.stencil, any_layer(&self.ledger.refused, *base) || any_level(&self.ledger.attempted, *base)) {
+            if e.saved_gpu && !e.native_made && carried_incomplete(&f.prev, *base, e.range, e.stencil, any_layer(&self.ledger.refused, *base) || e.metadata_range().is_some_and(|(b, l)| f.prev.ranges.overlaps(b, b.saturating_add(l))) || any_level(&self.ledger.attempted, *base)) {
                 e.incomplete = true;
             }
             // Memory something other than a recorded image write changed since the session started (a shader, copy or DMA write to a
@@ -2094,31 +2135,25 @@ impl ImageStore for NativeImages {
             // texels are not what it holds.
             if e.saved_gpu && !e.native_made && !e.incomplete {
                 let meets = |(start, len): (u64, u64)| f.memory.overlaps(start, start.saturating_add(len)) || self.session_written_ranges.overlaps(start, start.saturating_add(len));
-                if e.range.map_or(f.memory.len() > 0, meets) || e.stencil.is_some_and(meets) {
+                if e.range.is_none() && f.memory.len() > 0 || e.backing_ranges().any(meets) {
                     e.incomplete = true;
                 }
             }
-            match e.range {
-                Some((start, len)) => e.stale |= meets_block(&f.changed, start, len),
-                None => e.stale = true,
-            }
+            e.stale |= e.range.is_none() || e.backing_ranges().any(|(b, l)| meets_block(&f.changed, b, l));
         }
         // The rows of an image parked this frame are of this frame too.
         for (base, list) in self.parked.iter_mut() {
             for p in list.iter_mut() {
                 if !p.rows.recorded.is_empty() {
                     p.e.native_made = true;
-                    if carried_incomplete(&f.prev, *base, p.e.range, p.e.stencil, !p.rows.refused.is_empty()) {
+                    if carried_incomplete(&f.prev, *base, p.e.range, p.e.stencil, !p.rows.refused.is_empty() || p.e.metadata_range().is_some_and(|(b, l)| f.prev.ranges.overlaps(b, b.saturating_add(l)))) {
                         p.e.incomplete = true;
                     }
                 }
                 p.rows = Rows::default();
                 // The next frame's save says what the memory holds at its start; the image's own first touch checks it against that.
                 p.shadowed = false;
-                match p.e.range {
-                    Some((start, len)) => p.e.stale |= meets_block(&f.changed, start, len),
-                    None => p.e.stale = true,
-                }
+                p.e.stale |= p.e.range.is_none() || p.e.backing_ranges().any(|(b, l)| meets_block(&f.changed, b, l));
             }
         }
         // The surfaces this frame's commands wrote or tried to write: the save's texels are no longer theirs.
@@ -2130,11 +2165,9 @@ impl ImageStore for NativeImages {
             }
         }
         for b in &now {
-            let shapes = self.surfaces.get(b).into_iter().map(|e| (e.range, e.stencil)).chain(self.parked.get(b).into_iter().flatten().map(|p| (p.e.range, p.e.stencil)));
-            for (range, plane) in shapes {
-                for (start, len) in range.into_iter().chain(plane) {
-                    self.session_written_ranges.add(start, start.saturating_add(len));
-                }
+            let shapes = self.surfaces.get(b).into_iter().chain(self.parked.get(b).into_iter().flatten().map(|p| &p.e));
+            for (start, len) in shapes.flat_map(Entry::backing_ranges) {
+                self.session_written_ranges.add(start, start.saturating_add(len));
             }
         }
         self.session_written.extend(now);

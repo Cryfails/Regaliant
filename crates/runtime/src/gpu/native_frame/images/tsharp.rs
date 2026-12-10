@@ -892,8 +892,8 @@ impl NativeImages {
     }
 
     /// The surface of a T# (made at its first use), without the read check of [`ImageStore::texture`].
-    pub(super) fn texture_surface(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> Result<Surface, &'static str> {
-        match self.texture_surface_of(io, tsharp, write, uses) {
+    pub(super) fn texture_surface(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool, uses: ImageUses, checked: Option<TextureSpec>) -> Result<Surface, &'static str> {
+        match self.texture_surface_of(io, tsharp, write, uses, checked) {
             // `--run-all`: a reader of memory another description of it made or a buffer wrote gets an image of its own description
             // made from the arena's bytes (`side_texture`); a strict run keeps the refusal.
             // (A force-degamma use is refused: the made image has no sRGB view, `texture_force_degamma_no_view_format`.)
@@ -905,12 +905,15 @@ impl NativeImages {
         }
     }
 
-    fn texture_surface_of(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> Result<Surface, &'static str> {
+    fn texture_surface_of(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool, uses: ImageUses, checked: Option<TextureSpec>) -> Result<Surface, &'static str> {
         // A storage view reads existing contents only when its instructions also read.
         // The view reads when its uses say so; no declared use is taken as a read.
         let reads = uses.sample || uses.gather || uses.fetch || uses.other || ImageUses { array_form: false, plain_form: false, ..uses } == ImageUses::default();
         let uses = if write { ImageUses { store: true, ..uses } } else { uses };
-        let s = self.spec_face(tsharp, uses, write)?;
+        let s = match checked {
+            Some(s) => s,
+            None => self.spec_face(tsharp, uses, write)?,
+        };
         // A storage view keeps the identity mapping (`name::TEXTURE_STORAGE_CHANNEL_ORDER`): a format whose stored channels sit in other
         // components has no storage view that reads or writes them in the shader's order.
         if let Some(why) = storage_view_refusal(&s, write) {
@@ -1087,7 +1090,7 @@ impl NativeImages {
                 slice_extent: slice_extent(&s.layout, &s.desc),
                 start_hole: (s.dcc && !dcc_saved && dcc_clear.is_none() && !gpu_produced(io.arena.save_hole_at(t.base))).then_some(name::TEXTURE_DCC),
                 stencil_hole: false,
-                stencil_saved: None,
+                depth_layout: twin.map(|_| DepthLayout::for_twin(&s)).transpose()?,
                 stencil_plane: None,
                 view: view_fill(&s),
                 dcc_saved,
@@ -1183,6 +1186,7 @@ impl NativeImages {
     fn depth_plane_surface(&mut self, base: u64, s: &TextureSpec, min_lod: u32) -> Result<Surface, &'static str> {
         let t = &s.t;
         let e = self.surfaces.get(&base).ok_or(name::IMAGE_CREATE)?;
+        e.check_texture_plane(DsPlane::Depth, s, false)?;
         let (image, format, image_aspect) = (e.image, e.format, e.aspect);
         let ty = match s.dim {
             Dim::D2 => vk::ImageViewType::TYPE_2D,
@@ -1213,16 +1217,8 @@ impl NativeImages {
             return Err(name::SURFACE_ALIAS);
         }
         let e = &self.surfaces[&dbase];
-        // A recorded buffer write over the plane's memory is not in the image, unless it is a whole-plane one-byte fill the
-        // image's stencil aspect was cleared to (the title memsets the plane with a compute program).
-        if let Some((base, len)) = e.stencil.filter(|(base, _)| *base == s.t.base) {
-            let in_image = !e.stencil_tiled && e.stencil_absorbed;
-            if let Some(n) = stencil_plane_refusal(io.arena.gpu_written(GuestRange { base, len }), in_image) {
-                return Err(n);
-            }
-        } else {
-            return Err(name::SURFACE_ALIAS);
-        }
+        e.check_texture_plane(DsPlane::Stencil, s, write)?;
+        e.check_stencil_read(io.arena, e.image, (s.base_level, s.view_levels), (s.base_layer, s.view_layers))?;
         let (image, format, image_aspect) = (e.image, e.format, e.aspect);
         let key = ViewKey {
             ty: vk::ImageViewType::TYPE_2D.as_raw(),

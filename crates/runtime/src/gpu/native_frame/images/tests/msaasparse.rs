@@ -260,7 +260,7 @@ fn ms_plan(layout: &NativeLayout, frags: u32, layers: u32) -> Plan {
         slice_extent: None,
         start_hole: None,
         stencil_hole: false,
-        stencil_saved: None,
+        depth_layout: None,
         stencil_plane: None,
         view: None,
         dcc_saved: false,

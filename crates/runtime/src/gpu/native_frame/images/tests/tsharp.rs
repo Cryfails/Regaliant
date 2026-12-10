@@ -579,7 +579,7 @@ fn a_square_array_of_six_layers_or_more_is_cube_compatible() {
         slice_extent: None,
         start_hole: None,
         stencil_hole: false,
-        stencil_saved: None,
+        depth_layout: None,
         stencil_plane: None,
         view: None,
         dcc_saved: false,

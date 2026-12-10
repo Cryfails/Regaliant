@@ -134,6 +134,16 @@ impl Entry {
         CreatedHoles { whole: self.created_holes, alias: (!self.alias_holes.is_empty()).then_some(&self.alias_holes), device: &self.device_value }
     }
 
+    pub(super) fn holes_for_plane(&self, plane: DsPlane, layers: (u32, u32)) -> CreatedHoles<'_> {
+        let mut holes = self.holes();
+        if let Some(contents) = &self.depth_contents {
+            if !self.pending.is_empty() && self.pending.iter().all(|n| matches!(n.as_str(), name::TARGET_HTILE | "target_depth" | name::TARGET_STENCIL)) {
+                holes.whole = contents.missing(plane, layers);
+            }
+        }
+        holes
+    }
+
     /// The bytes of `level` inside one array slice, as offsets from the slice's start: from the level's own offset to the next
     /// larger offset of the chain (the tail's levels: the tail block). The whole slice where the layout does not say.
     fn level_span(&self, level: u32) -> (u64, u64) {
@@ -198,6 +208,14 @@ impl Entry {
         }
         let end = lo.saturating_add(len);
         let mut cells = BTreeSet::new();
+        if let Some(proof) = self.depth_layout {
+            for &(start, stop) in spans {
+                let r = GuestRange { base: start, len: stop.saturating_sub(start) };
+                for (first, end) in [proof.stencil.and_then(|p| p.layers_meeting(r)), proof.metadata_layers_meeting(r)].into_iter().flatten() {
+                    cells.extend((first..end).map(|y| (0, y)));
+                }
+            }
+        }
         if last.1 <= lo || first.0 >= end {
             return Some(cells);
         }
@@ -244,7 +262,13 @@ impl NativeImages {
         self.ledger.homes.set_last(key);
         self.shadow_parked_by(canon, &spans);
         let Some(partners) = self.overlap.get(&canon).cloned() else { return };
-        let reach = self.surfaces.get(&canon).map_or(Reach::Unknown, |e| e.reach(extent));
+        let reach = self.surfaces.get(&canon).map_or(Reach::Unknown, |e| {
+            if e.depth_layout.is_some() {
+                Reach::Spans(spans)
+            } else {
+                e.reach(extent)
+            }
+        });
         for b in partners {
             let Some(p) = self.surfaces.get(&b) else { continue };
             let marks = match &reach {
@@ -255,9 +279,28 @@ impl NativeImages {
         }
     }
 
+    pub(super) fn alias_depth_dependencies(&mut self, base: u64, layers: (u32, u32), aspects: vk::ImageAspectFlags) {
+        let Some(layout) = self.surfaces.get(&base).and_then(|e| e.depth_layout) else { return };
+        for r in layout.written_dependencies(layers, aspects).into_iter().flatten() {
+            let end = r.base + r.len;
+            self.ledger.homes.put(r.base, end, Home::Unknown(name::IMAGE_GUEST_DEPTH_UNSERVED), super::issue::arena::write_stamp());
+            self.shadow_parked(r.base, end);
+            self.fills_subtract(r.base, end);
+            self.meta.subtract(r.base, end);
+            if let Some(partners) = self.overlap.get(&base).cloned() {
+                for partner in partners {
+                    if let Some(e) = self.surfaces.get(&partner) {
+                        let marks = e.cells_meeting(&[(r.base, end)]).map_or(Marks::Whole, Marks::Cells);
+                        self.take_from_partner(partner, marks);
+                    }
+                }
+            }
+        }
+    }
+
     /// What a write that reached `marks` of the surface at `b` takes from it: the recorded rows and covers of those subresources (the whole
     /// image: of every one) no longer prove them, and a read of one is `image_contents_unproven` until a write of its own is recorded.
-    fn take_from_partner(&mut self, b: u64, marks: Marks) {
+    pub(super) fn take_from_partner(&mut self, b: u64, marks: Marks) {
         // A write through another alias cannot change what a non-resident layer of the partner gives: the memory is not mapped (Vulkan, a sparse
         // image's non-resident region reads "as if the resource was populated with 0"; the write is discarded), so those cells keep the device's value.
         let marks = match marks {
@@ -368,7 +411,7 @@ impl NativeImages {
                 continue;
             }
             for p in list.iter_mut() {
-                if p.e.range.is_some_and(|(pb, pl)| spans.iter().any(|&(a, e)| pb < e && a < pb.saturating_add(pl))) {
+                if p.e.backing_ranges().any(|(pb, pl)| spans.iter().any(|&(a, e)| pb < e && a < pb.saturating_add(pl))) {
                     p.shadowed = true;
                 }
             }
@@ -518,7 +561,8 @@ mod tests {
             stencil_absorbed: false,
             stencil_tiled: false,
             stencil_sw_mode: 0,
-            stencil_binding: None,
+            depth_layout: None,
+            depth_contents: None,
             samples: 1,
             msaa_storage: false,
             locations: false,

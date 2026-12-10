@@ -2739,17 +2739,24 @@ fn cover_of(pair: &StagePair, regs: &Regs, issue: &Issue, instances: u32, state:
 
 /// Records a draw's write of a target: the layers are touched; the proved rectangle (when there is one) is proved of the first layer
 /// at level 0 and nothing of the others (`images::cover`: a rectangle is texels of one layer's level).
-fn mark_cover(images: &mut dyn super::issue::seam::ImageStore, base: u64, layers: (u32, u32), proved: Option<reads::Rect>) {
+fn mark_cover(images: &mut dyn super::issue::seam::ImageStore, base: u64, layers: (u32, u32), proved: Option<reads::Rect>, ds: Option<vk::ImageAspectFlags>) {
     use super::images::Must;
+    let mut mark = |layers, must| {
+        if let Some(aspects) = ds {
+            images.mark_depth_cover(base, layers, aspects, must);
+        } else {
+            images.mark_written_cover(base, 0, 0, layers, must);
+        }
+    };
     match proved {
         Some((x0, y0, x1, y1)) => {
             let rect = (x0.max(0) as u32, y0.max(0) as u32, x1.max(0) as u32, y1.max(0) as u32);
-            images.mark_written_cover(base, 0, 0, (layers.0, 1), Must::Rect { rect, extent: (0, 0) });
+            mark((layers.0, 1), Must::Rect { rect, extent: (0, 0) });
             if layers.1 > 1 {
-                images.mark_written_cover(base, 0, 0, (layers.0 + 1, layers.1 - 1), Must::Nothing);
+                mark((layers.0 + 1, layers.1 - 1), Must::Nothing);
             }
         }
-        None => images.mark_written_cover(base, 0, 0, layers, Must::Nothing),
+        None => mark(layers, Must::Nothing),
     }
 }
 
@@ -3838,7 +3845,7 @@ impl DrawLane {
         };
         self.dev.begin_rendering(cb, &views);
         self.dev.end_rendering(cb);
-        mark_cover(&mut *cx.images, dst.base, (0, 1), None);
+        mark_cover(&mut *cx.images, dst.base, (0, 1), None, None);
         Ok(Drawn::default())
     }
 
@@ -4253,7 +4260,7 @@ impl DrawLane {
         // refill. A copy cannot be recorded inside a rendering instance (Vulkan, vkCmdCopyBufferToImage: "This command must only be
         // called outside of a render pass instance"), so a draw that would join ends the group; the next one resolves its resources
         // again and serves the cell before it begins (`begin_group`). One emptiness test per joining draw while nothing is marked.
-        let owed = joins && self.group.as_ref().is_some_and(|g| cx.images.refill_owed(&g.refill));
+        let owed = joins && self.group.as_ref().is_some_and(|g| cx.images.group_refill_owed(&g.refill, g.depth));
         self.refill_breaks += u64::from(owed);
         let same = joins && !owed;
         if same {
@@ -4998,7 +5005,7 @@ impl DrawLane {
                 // What the draw's geometry covers is proved only for a draw `coverproof` proved, over a slot it overwrites (no blend,
                 // every channel): the write is recorded as touching the layers and proves the proved rectangle of the view's first
                 // layer (a draw writes no other layer: VS_OUT_LAYER is refused). Else it proves none of their texels.
-                mark_cover(&mut *cx.images, s.base, layers, proved.filter(|_| over.color[i]));
+                mark_cover(&mut *cx.images, s.base, layers, proved.filter(|_| over.color[i]), None);
             }
         }
         if let Some(d) = group.depth.filter(|_| facts.z_write || facts.s_write || facts.clear_z || facts.clear_s) {
@@ -5011,7 +5018,14 @@ impl DrawLane {
             if clear && proved.is_some() {
                 coverproof::note(coverproof::name::DEPTH_CLEAR);
             }
-            mark_cover(&mut *cx.images, d.base, layers, proved.filter(|_| planes && !clear));
+            let mut aspects = vk::ImageAspectFlags::empty();
+            if facts.z_write || facts.clear_z {
+                aspects |= vk::ImageAspectFlags::DEPTH;
+            }
+            if facts.s_write || facts.clear_s {
+                aspects |= vk::ImageAspectFlags::STENCIL;
+            }
+            mark_cover(&mut *cx.images, d.base, layers, proved.filter(|_| planes && !clear), Some(aspects));
         }
         for item in &p_items {
             if let Item::StorageImage { res, .. } = *item {
@@ -5115,10 +5129,15 @@ impl DrawLane {
             name(cx, s.base, &names);
         }
         if let Some(d) = &group.depth {
-            let all: Vec<String> = cx.images.start_holes(d.base).into_iter().map(|h| h.name).collect();
+            let layers = group.targets.depth.map_or((0, 1), |t| (t.slices.0, t.slices.1 - t.slices.0 + 1));
             for (why, plane) in [(reads.depth, reads::Plane::Depth), (reads.stencil, reads::Plane::Stencil)] {
-                let names = reads::plane_names(all.clone(), plane == reads::Plane::Stencil);
-                if why.is_none() || names.is_empty() || self.wrote.covers(d.base, plane, reads::view_word(regs, plane, 0), rect) {
+                if why.is_none() {
+                    continue;
+                }
+                let stencil = plane == reads::Plane::Stencil;
+                let all = cx.images.depth_start_holes(d.base, layers, stencil).into_iter().map(|h| h.name);
+                let names = reads::plane_names(all, stencil);
+                if names.is_empty() || self.wrote.covers(d.base, plane, reads::view_word(regs, plane, 0), rect) {
                     continue;
                 }
                 refused = true;

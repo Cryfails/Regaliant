@@ -2485,6 +2485,16 @@ mod tests {
     }
 
     #[test]
+    fn depthslice4_db_copies_refuse_and_inert_htile_controls_pass() {
+        for word in [1 << 2, 1 << 3, 1 << 7, 1 << 8, 1 << 9, 1 << 10, 1 << 11] {
+            assert_eq!(db_control(word, true, 0x1070, refusal::DB_RENDER_CONTROL_UNSUPPORTED), Err(refusal::DB_RENDER_CONTROL_UNSUPPORTED));
+        }
+        for word in [1 << 4, 1 << 5, 1 << 6, 1 << 12] {
+            assert_eq!(db_control(word, true, 0x1070, refusal::DB_RENDER_CONTROL_UNSUPPORTED), Ok(()));
+        }
+    }
+
+    #[test]
     fn a_cb_resolve_is_two_surfaces_of_one_format_and_every_other_form_is_named() {
         use crate::gpu::native_frame::msaa::refusal as mr;
         let r = resolve_regs();
@@ -2509,6 +2519,7 @@ mod tests {
             ("another size", Box::new(|r| set(r, 0x28EC0 + 4, (127 << 14) | 127)), mr::RESOLVE_FORM),
             ("layers", Box::new(|r| set(r, 0x28C6C, 1 << 13)), mr::RESOLVE_FORM),
             ("depth plane", Box::new(|r| set(r, 0x28040, 3)), mr::RESOLVE_FORM),
+            ("stencil plane", Box::new(|r| set(r, 0x28044, 1)), mr::RESOLVE_FORM),
             ("mask", Box::new(|r| set(r, 0x28238, 0x0F)), mr::RESOLVE_FORM),
             ("blend", Box::new(|r| set(r, 0x28784, 1 << 30)), mr::RESOLVE_FORM),
             ("rop", Box::new(|r| set(r, 0x28808, 0x00AA0030)), mr::RESOLVE_FORM),

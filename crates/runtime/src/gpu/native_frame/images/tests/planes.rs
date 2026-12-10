@@ -620,8 +620,10 @@ mod fast_clear {
         fn locate(&self, r: GuestRange) -> Result<BufRef, &'static str> { self.inner.locate(r) }
         fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> { self.inner.read(r, out) }
         fn save_hole(&self, r: GuestRange) -> Option<&str> { self.inner.save_hole(r) }
-        fn gpu_image_stencil_where(&self, base: u64, fits: &dyn Fn(&SavedTexels, Option<SavedStencilLayout>) -> bool) -> Option<&SavedTexels> {
-            self.records.iter().find(|(t, layout)| t.base == base && fits(t, *layout)).map(|(t, _)| t)
+        fn gpu_plane_records<'a>(&'a self, base: u64, visit: &mut dyn FnMut(&'a SavedTexels, SavedPlaneLayouts)) {
+            for (record, stencil) in self.records.iter().filter(|(t, _)| t.base == base) {
+                visit(record, SavedPlaneLayouts { stencil: *stencil, depth: None });
+            }
         }
     }
 
@@ -761,7 +763,10 @@ mod fast_clear {
     }
 
     fn depth_spec(format: vk::Format, layers: u32, slice: u32, slice_count: u32) -> TargetSpec {
-        TargetSpec { base: DEPTH_BASE, format, width: SIDE, height: SIDE, layers, slice, slice_count, sw_mode: 24, compressed: true, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples: 1 }
+        TargetSpec {
+            base: DEPTH_BASE, format, width: SIDE, height: SIDE, layers, slice, slice_count, sw_mode: 24, compressed: true,
+            stencil: old::has_stencil(format), stencil_base: STENCIL_BASE, stencil_tiled: false, stencil_sw_mode: 24, samples: 1,
+        }
     }
 
     fn color_spec() -> TargetSpec {
@@ -794,7 +799,12 @@ mod fast_clear {
         draw: u32,
     }
 
-    fn bind(t: TargetSpec, made: Made, fills: &[(u64, u64, u32)], meta: Option<MetaBind>) -> Run {
+    fn bind(mut t: TargetSpec, made: Made, fills: &[(u64, u64, u32)], meta: Option<MetaBind>) -> Run {
+        if made == Made::Depth {
+            t.compressed = meta.is_some();
+            t.stencil_tiled = t.stencil && meta.as_ref().and_then(MetaBind::htile_layout).is_some_and(|h| !h.stencil_disabled);
+        }
+        let stencil = t.stencil.then(|| stencil_bytes(&t, t.stencil_sw_mode << 4, t.stencil_base).unwrap());
         let arena = OneRun { base: 0, bytes: Vec::new(), save_holes: Vec::new() };
         let mut holes = HoleList::default();
         let mut rec = Rec::new();
@@ -805,7 +815,7 @@ mod fast_clear {
         let before_bind = rec.events.len();
         let surface = {
             let mut io = Io { arena: &arena, rec: &mut rec, holes: &mut holes };
-            im.target(&mut io, t, made, meta, None)
+            im.target(&mut io, t, made, meta, stencil)
         };
         let after_bind = rec.events.len();
         let draw = rec.draw();

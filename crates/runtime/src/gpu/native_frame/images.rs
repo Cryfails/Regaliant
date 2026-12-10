@@ -1391,8 +1391,8 @@ impl ImageStore for NativeImages {
         let (lo, hi) = (r.base, r.base.saturating_add(r.len));
         self.shadow_parked(lo, hi);
         self.fills_add(lo, hi, byte);
-        // The surfaces this frame has used whose whole memory the fill covers.
-        let bases: Vec<u64> = self.surfaces.iter().filter(|(_, e)| e.touched == self.frame_no && !e.metadata && e.range.is_some_and(|(b, l)| lo <= b && b + l <= hi)).map(|(b, _)| *b).collect();
+        // The surfaces this frame has used whose whole memory the fill covers and whose bytes are texels (`dccflag.rs`).
+        let bases = self.fill_clear_bases(lo, hi);
         let (mut cleared, mut refused) = (0u32, 0u32);
         for base in bases {
             let Some(e) = self.surfaces.get_mut(&base) else { continue };

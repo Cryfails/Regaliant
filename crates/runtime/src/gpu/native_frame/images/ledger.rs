@@ -816,7 +816,7 @@ impl NativeImages {
             return;
         }
         // A surface of an earlier frame whose whole memory a recorded dispatch filled since: made again (cleared).
-        let refilled = !metadata && !e.metadata && e.range.is_some_and(|(b, l)| self.fill_over(b, b + l).is_some_and(|byte| fill_clear_value(e.format, byte).is_ok()));
+        let refilled = self.touch_refilled(e, metadata);
         let layers: Vec<Layer> = (0..e.layers as u64)
             .map(|l| match (metadata, e.slice) {
                 (false, Some(size)) => {

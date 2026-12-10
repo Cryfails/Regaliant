@@ -95,6 +95,17 @@ pub struct Meta {
     /// Per frame: the wait-release versions `cpur-<i>.bin` holds (`frame.<i>.cpur=cpur-<i>.bin releases=<n> versions=<m>`),
     /// NFSAVE3; `None`: no such file for the frame.
     pub cpur: Vec<Option<(u64, u64)>>,
+    /// Per frame: the page count of `cpuh-<i>.pages` (`frame.<i>.cpuh=cpuh-<i>.pages pages=<n>`); `None`: the save has none for the frame.
+    pub cpuh: Vec<Option<u64>>,
+    /// Per frame: the (ranges, bytes) of `gpuw-<i>.ranges` (`frame.<i>.gpuw=gpuw-<i>.ranges ranges=<n> bytes=<b>`); `None`: none.
+    pub gpuw: Vec<Option<(u64, u64)>>,
+    /// Per frame: the kernel map table `maps-<i>.bin` and block classes `cls-<i>.bin` (`frame.<i>.maps=...`); `None`: the save
+    /// has none for the frame (a save from before the writer took them).
+    pub maps: Vec<Option<super::savefmt::MapsMeta>>,
+    /// Per frame: the PRT apertures the title had set at the hold (`prt.<i>.<k>=<index 0..=2> <base hex> <size hex>`).
+    pub prt: Vec<Vec<(u32, u64, u64)>>,
+    /// Per frame: the mapping changes between the hold and the frame's end (`mapchg.<i>.<k>=<generation> <start hex> <end hex>`).
+    pub mapchg: Vec<Vec<(u64, u64, u64)>>,
 }
 
 fn parse_num(s: &str) -> Option<u64> {
@@ -134,6 +145,8 @@ impl Meta {
         let mut gimg = Vec::new();
         let mut nonres = Vec::new();
         let (mut metab, mut notes, mut cpur) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut maps, mut prt, mut mapchg) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut cpuh, mut gpuw) = (Vec::new(), Vec::new());
         for i in 0..frames {
             let f = get(&format!("frame.{i}.flip"))?;
             flip.push(parse_num(f).ok_or_else(|| format!("meta.txt: frame.{i}.flip={f:?} is not a number"))?);
@@ -170,6 +183,20 @@ impl Meta {
                     Some((field("releases=").ok_or_else(bad)?, field("versions=").ok_or_else(bad)?))
                 }
             });
+            cpuh.push(match kv.get(format!("frame.{i}.cpuh").as_str()).copied() {
+                None => None,
+                Some(v) => Some(super::savefmt::parse_cpuh(i, v)?),
+            });
+            gpuw.push(match kv.get(format!("frame.{i}.gpuw").as_str()).copied() {
+                None => None,
+                Some(v) => Some(super::savefmt::parse_gpuw(i, v)?),
+            });
+            maps.push(match kv.get(format!("frame.{i}.maps").as_str()).copied() {
+                None => None,
+                Some(v) => Some(super::savefmt::MapsMeta::parse(i, v)?),
+            });
+            prt.push(super::savefmt::parse_prt(i, &|k| kv.get(k).copied())?);
+            mapchg.push(super::savefmt::parse_mapchg(i, &|k| kv.get(k).copied())?);
             let g = super::savefmt::parse_gimg(i, &|k| kv.get(k).copied())?;
             let mut hs = Vec::new();
             for k in 0.. {
@@ -231,7 +258,7 @@ impl Meta {
             }
             notes.push(ns);
         }
-        Ok(Meta { format: format.to_string(), screen: get("screen")?.to_string(), exe: get("exe")?.to_string(), frames, flip, display, holes, cpuv, gimg, nonres, metab, notes, cpur })
+        Ok(Meta { format: format.to_string(), screen: get("screen")?.to_string(), exe: get("exe")?.to_string(), frames, flip, display, holes, cpuv, gimg, nonres, metab, notes, cpur, cpuh, gpuw, maps, prt, mapchg })
     }
 }
 
@@ -484,6 +511,65 @@ impl Save {
             }
             _ => Ok(None),
         }
+    }
+
+    /// The pages the CPU's write marks held at frame `i`'s hold (`cpuh-<i>.pages`, sorted, 4 KiB page addresses): None for a save with no
+    /// such file for the frame. A file the meta names that is missing, cut, unsorted, not page aligned or holds another count is an
+    /// error, never an empty list.
+    pub fn cpu_hold_pages(&self, i: usize) -> Result<Option<Vec<u64>>, String> {
+        match self.meta.cpuh.get(i) {
+            Some(Some(n)) => {
+                let pages = super::savefmt::read_cpuh_pages(&self.dir, i)?;
+                super::savefmt::check_cpuh(i, &pages, *n)?;
+                Ok(Some(pages))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// The guest ranges frame `i`'s GPU work declared it writes (`gpuw-<i>.ranges`, half-open `(start, end)`, sorted and merged): None for
+    /// a save with no such file for the frame. A file the meta names that is missing, cut, unsorted, overlapping or holds another count
+    /// or byte total is an error, never an empty list.
+    pub fn gpu_writes(&self, i: usize) -> Result<Option<Vec<(u64, u64)>>, String> {
+        match self.meta.gpuw.get(i) {
+            Some(Some(m)) => {
+                let r = super::savefmt::read_gpuw_ranges(&self.dir, i)?;
+                super::savefmt::check_gpuw(i, &r, *m)?;
+                Ok(Some(r))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// The kernel's mapping table at frame `i`'s hold (`maps-<i>.bin`): None for a save with no such file for the frame. A file the meta
+    /// names that is missing, cut, unsorted, overlapping or holds another count of records is an error, never an empty list.
+    pub fn maps(&self, i: usize) -> Result<Option<Vec<crate::mem::MapRec>>, String> {
+        match self.meta.maps.get(i) {
+            Some(Some(m)) => {
+                let v = super::savefmt::read_maps(&self.dir, i)?;
+                if v.len() as u64 != m.records {
+                    return Err(format!("maps-{i}.bin holds {} records, meta.txt says {}", v.len(), m.records));
+                }
+                Ok(Some(v))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// The class byte of each block of frame `i`'s `frame-<i>.blocks`, in its order (`cls-<i>.bin`, `savefmt::class_byte`): None for
+    /// a save with no map table for the frame. A file the meta names that is missing, has a byte no writer makes, or is not one byte
+    /// for each listed block is an error.
+    pub fn block_classes(&self, i: usize) -> Result<Option<Vec<u8>>, String> {
+        if !matches!(self.meta.maps.get(i), Some(Some(_))) {
+            return Ok(None);
+        }
+        let cls = super::savefmt::read_cls(&self.dir, i)?;
+        let path = self.dir.join(format!("frame-{i}.blocks"));
+        let listed = std::fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?.len() / super::savefmt::FRAME_BLOCK_BYTES as u64;
+        if cls.len() as u64 != listed {
+            return Err(format!("cls-{i}.bin holds {} bytes, frame-{i}.blocks lists {listed} blocks", cls.len()));
+        }
+        Ok(Some(cls))
     }
 
     /// The GPU image texels of frame `i` (`gimg-<i>.bin`): None for a save with no such file for the frame. A file the meta
@@ -2082,6 +2168,83 @@ frame.0.cpur=cpur-0.bin releases=2 versions=5
         assert_eq!(host.holes().len(), 5);
         assert_eq!(host.rd32(crate::mem::GUEST_END + 0x5_0014), 0);
         assert_eq!(host.holes().iter().find(|x| x.start == crate::mem::GUEST_END + 0x5_0000).unwrap().reads, 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// A save written with the map table reads back through `Save` (records, class bytes, apertures, changes); one without the lines
+    /// reads as before; an aperture index 3 or a missing file the meta names is refused.
+    #[test]
+    fn the_save_reads_the_map_table_and_old_saves_read_as_before() {
+        use crate::gpu::native_frame::savefmt as sf;
+        use crate::mem::{MapRec, VmaKind};
+        let dir = temp_dir("maps");
+        let stream = cat(&[flip()]);
+        let frame = |blocks: Vec<(u64, Vec<u8>)>| TestFrame { flip: 1, display: display(), trace: trace_of(B + 0x10_0000, &stream), blocks };
+        write(&dir, "title", &[frame(vec![(B + 0x1_0000, vec![1u8; 64]), (B + 0x3_0000, vec![2u8; 64])]), frame(vec![(B + 0x1_0000, vec![1u8; 64])])], Deflate::Zlib);
+        // No map lines yet: an old save.
+        let old = open(&dir);
+        assert_eq!((old.maps(0).unwrap(), old.block_classes(0).unwrap(), old.meta.maps.clone(), old.meta.prt.clone(), old.meta.mapchg.clone()), (None, None, vec![None, None], vec![vec![], vec![]], vec![vec![], vec![]]));
+        let recs = vec![
+            MapRec { start: B, size: 0x2_0000, phys: 0x10_0000, prot: 0x33, mtype: 3, kind: VmaKind::Direct.code(), flags: 0 },
+            MapRec { start: B + 0x2_0000, size: 0x1_0000, phys: 0, prot: 0x10, mtype: 0, kind: VmaKind::Flexible.code(), flags: 0 },
+        ];
+        sf::write_maps(&dir, 0, &recs).unwrap();
+        let cls = vec![sf::class_byte(VmaKind::Direct.code(), 0x33), sf::CLS_UNMAPPED];
+        sf::write_cls(&dir, 0, &cls).unwrap();
+        let meta = std::fs::read_to_string(dir.join("meta.txt")).unwrap();
+        let lines = "frame.0.maps=maps-0.bin records=2 gen=7..9 changes_known=1 cls=cls-0.bin\nprt.0.0=0 1000000000 ec00000000\nprt.0.1=2 4000 8000\nmapchg.0.0=8 10000 14000\n";
+        // (A frame's lines come before the next frame's keys: order does not matter to the reader.)
+        std::fs::write(dir.join("meta.txt"), format!("{meta}{lines}")).unwrap();
+        let s = open(&dir);
+        assert_eq!(s.maps(0).unwrap(), Some(recs.clone()));
+        assert_eq!(s.block_classes(0).unwrap(), Some(cls));
+        assert_eq!((s.maps(1).unwrap(), s.block_classes(1).unwrap()), (None, None), "frame 1 names none");
+        assert_eq!(s.meta.maps[0], Some(sf::MapsMeta { records: 2, gen0: 7, gen1: 9, changes_known: true }));
+        assert_eq!(s.meta.prt[0], vec![(0, 0x10_0000_0000, 0xec_0000_0000), (2, 0x4000, 0x8000)]);
+        assert_eq!(s.meta.mapchg[0], vec![(8, 0x1_0000, 0x1_4000)]);
+        // The same lines without the files, an index 3, and a wrong count are refused.
+        std::fs::remove_file(dir.join("cls-0.bin")).unwrap();
+        assert!(open(&dir).block_classes(0).is_err(), "a named file that is missing is not an empty list");
+        std::fs::write(dir.join("meta.txt"), format!("{meta}{}", lines.replace("prt.0.1=2", "prt.0.1=3"))).unwrap();
+        assert!(Save::open(&dir).is_err(), "an aperture index 3");
+        std::fs::write(dir.join("meta.txt"), format!("{meta}{}", lines.replace("records=2", "records=3"))).unwrap();
+        assert!(open(&dir).maps(0).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A save written with the hold pages and the GPU write ranges reads them back through `Save`; one without the lines reads None as
+    /// before; a count or a byte total the meta does not match, a missing file and an overlapping list are refused.
+    #[test]
+    fn the_save_reads_the_hold_pages_and_gpu_write_ranges_and_old_saves_read_none() {
+        use crate::gpu::native_frame::savefmt as sf;
+        let dir = temp_dir("holdw");
+        let stream = cat(&[flip()]);
+        let frame = |blocks: Vec<(u64, Vec<u8>)>| TestFrame { flip: 1, display: display(), trace: trace_of(B + 0x10_0000, &stream), blocks };
+        write(&dir, "title", &[frame(vec![(B + 0x1_0000, vec![1u8; 64])]), frame(vec![(B + 0x1_0000, vec![1u8; 64])])], Deflate::Zlib);
+        let old = open(&dir);
+        assert_eq!((old.cpu_hold_pages(0).unwrap(), old.gpu_writes(0).unwrap(), old.meta.cpuh.clone(), old.meta.gpuw.clone()), (None, None, vec![None, None], vec![None, None]));
+        let pages = sf::normalise_pages(&[B + 0x5000, B + 0x6000, B + 0x6008]);
+        let ranges = sf::merge_ranges(&[(B + 0x2_0000, 0x1000), (B + 0x2_0800, 0x1000), (B + 0x9_0000, 0x10)]);
+        sf::write_cpuh_pages(&dir, 0, &pages).unwrap();
+        sf::write_gpuw_ranges(&dir, 0, &ranges).unwrap();
+        let meta = std::fs::read_to_string(dir.join("meta.txt")).unwrap();
+        let lines = format!("frame.0.cpuh=cpuh-0.pages pages=2\nframe.0.gpuw=gpuw-0.ranges ranges=2 bytes={}\n", ranges.iter().map(|r| r.1 - r.0).sum::<u64>());
+        std::fs::write(dir.join("meta.txt"), format!("{meta}{lines}")).unwrap();
+        let s = open(&dir);
+        assert_eq!(s.cpu_hold_pages(0).unwrap(), Some(pages));
+        assert_eq!(s.gpu_writes(0).unwrap(), Some(ranges.clone()));
+        assert_eq!((s.cpu_hold_pages(1).unwrap(), s.gpu_writes(1).unwrap()), (None, None), "frame 1 names none");
+        assert_eq!((s.meta.cpuh[0], s.meta.gpuw[0]), (Some(2), Some((2, 0x1800 + 0x10))));
+        // A count the file does not hold, a byte total that differs, a file that is missing, an overlapping list.
+        std::fs::write(dir.join("meta.txt"), format!("{meta}{}", lines.replace("pages=2", "pages=3"))).unwrap();
+        assert!(open(&dir).cpu_hold_pages(0).is_err());
+        std::fs::write(dir.join("meta.txt"), format!("{meta}{}", lines.replace("ranges=2", "ranges=3"))).unwrap();
+        assert!(open(&dir).gpu_writes(0).is_err());
+        std::fs::write(dir.join("meta.txt"), format!("{meta}{lines}")).unwrap();
+        let le = |v: &[u64]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        std::fs::write(dir.join("gpuw-0.ranges"), le(&[0x1000, 0x3000, 0x2000, 0x4000])).unwrap();
+        assert!(open(&dir).gpu_writes(0).is_err(), "overlapping");
+        std::fs::remove_file(dir.join("cpuh-0.pages")).unwrap();
+        assert!(open(&dir).cpu_hold_pages(0).is_err(), "a named file that is missing is not an empty list");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -256,8 +256,24 @@ fn output_status_range_is_sdr_while_hdr_transfer_is_unproven_with_made_up_displa
     }
     assert!(!sdr(None, true, Some(true), true).forced_unproven);
     // The HDR display word is not proven by native, and the SDR word is.
-    assert!(!crate::gpu::native_frame::offscreen::transfer_proven(range::HDR_DISPLAY_WORD));
-    assert!(crate::gpu::native_frame::offscreen::transfer_proven(SDR_WORD));
+    // The same display rule as the live present, on made-up device reports: one without the HDR colour space, one offering it
+    // (offered but no path carries it yet: still refused), an empty one. The SDR word is shown on every report.
+    use crate::gpu::native_frame::offscreen::{display_for, Field};
+    use ash::vk;
+    let a2b10 = vk::Format::A2B10G10R10_UNORM_PACK32;
+    let sdr_only = [vk::ColorSpaceKHR::SRGB_NONLINEAR];
+    let with_hdr = [vk::ColorSpaceKHR::SRGB_NONLINEAR, vk::ColorSpaceKHR::HDR10_ST2084_EXT];
+    assert!(display_for(range::HDR_DISPLAY_WORD, a2b10, &sdr_only).is_err());
+    assert!(display_for(range::HDR_DISPLAY_WORD, a2b10, &with_hdr).is_err());
+    assert_eq!(display_for(range::HDR_DISPLAY_WORD, a2b10, &sdr_only), Err(Field::HdrNotOffered));
+    assert_eq!(display_for(range::HDR_DISPLAY_WORD, a2b10, &with_hdr), Err(Field::HdrNotCarried));
+    for offered in [&sdr_only[..], &with_hdr[..], &[][..]] {
+        assert!(display_for(SDR_WORD, a2b10, offered).is_ok());
+        // The host answer is the same decision (image format taken from the word).
+        assert_eq!(range::hdr_transfer_proven_on(offered), display_for(range::HDR_DISPLAY_WORD, a2b10, offered).is_ok());
+    }
+    assert!(!range::hdr_transfer_proven_on(&sdr_only));
+    assert!(!range::hdr_transfer_proven_on(&with_hdr));
 }
 
 #[test]

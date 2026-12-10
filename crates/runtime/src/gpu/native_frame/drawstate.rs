@@ -1288,6 +1288,29 @@ pub static FIELDS: &[Field] = &[
     // PA_SC_NGG_MODE_CNTL
     f!(Kind::Free, Need::Always, "ctx-0991", "PA_SC_NGG_MODE_CNTL.MAX_DEALLOCS_IN_WAVE", 0x28C50, 1, 0x0, 0, 11),
     f!(Kind::Free, Need::Always, "ctx-0992", "PA_SC_NGG_MODE_CNTL.MAX_FPOVS_IN_WAVE", 0x28C50, 1, 0x0, 16, 8),
+    // The registers Mesa's gfx10.json names and gfx103.json does not (rows ctx-1072..1085: names and bit positions from
+    // gfx10.json), each field zero only: PA_SC_RIGHT_VERT_GRID, PA_SC_LEFT_VERT_GRID, PA_SC_HORIZ_GRID (the quarter-pixel
+    // grid fields, every 8-bit value) and PA_CL_OBJPRIM_ID_CNTL. No source read here defines what a nonzero value does and the
+    // Vulkan specification has no state for any of them, so a nonzero value is refused by field name, never defaulted. Zero is
+    // the clear state of all four registers (the Agc default tables hold 0), so a game that never writes them is not refused.
+    // PA_SC_RIGHT_VERT_GRID
+    f!(Kind::Is(0), Need::Always, "ctx-1072", "PA_SC_RIGHT_VERT_GRID.LEFT_QTR", 0x283A0, 1, 0x0, 0, 8),
+    f!(Kind::Is(0), Need::Always, "ctx-1073", "PA_SC_RIGHT_VERT_GRID.LEFT_HALF", 0x283A0, 1, 0x0, 8, 8),
+    f!(Kind::Is(0), Need::Always, "ctx-1074", "PA_SC_RIGHT_VERT_GRID.RIGHT_HALF", 0x283A0, 1, 0x0, 16, 8),
+    f!(Kind::Is(0), Need::Always, "ctx-1075", "PA_SC_RIGHT_VERT_GRID.RIGHT_QTR", 0x283A0, 1, 0x0, 24, 8),
+    // PA_SC_LEFT_VERT_GRID
+    f!(Kind::Is(0), Need::Always, "ctx-1076", "PA_SC_LEFT_VERT_GRID.LEFT_QTR", 0x283A4, 1, 0x0, 0, 8),
+    f!(Kind::Is(0), Need::Always, "ctx-1077", "PA_SC_LEFT_VERT_GRID.LEFT_HALF", 0x283A4, 1, 0x0, 8, 8),
+    f!(Kind::Is(0), Need::Always, "ctx-1078", "PA_SC_LEFT_VERT_GRID.RIGHT_HALF", 0x283A4, 1, 0x0, 16, 8),
+    f!(Kind::Is(0), Need::Always, "ctx-1079", "PA_SC_LEFT_VERT_GRID.RIGHT_QTR", 0x283A4, 1, 0x0, 24, 8),
+    // PA_SC_HORIZ_GRID
+    f!(Kind::Is(0), Need::Always, "ctx-1080", "PA_SC_HORIZ_GRID.TOP_QTR", 0x283A8, 1, 0x0, 0, 8),
+    f!(Kind::Is(0), Need::Always, "ctx-1081", "PA_SC_HORIZ_GRID.TOP_HALF", 0x283A8, 1, 0x0, 8, 8),
+    f!(Kind::Is(0), Need::Always, "ctx-1082", "PA_SC_HORIZ_GRID.BOT_HALF", 0x283A8, 1, 0x0, 16, 8),
+    f!(Kind::Is(0), Need::Always, "ctx-1083", "PA_SC_HORIZ_GRID.BOT_QTR", 0x283A8, 1, 0x0, 24, 8),
+    // PA_CL_OBJPRIM_ID_CNTL
+    f!(Kind::Is(0), Need::Always, "ctx-1084", "PA_CL_OBJPRIM_ID_CNTL.OBJ_ID_SEL", 0x28834, 1, 0x0, 0, 1),
+    f!(Kind::Is(0), Need::Always, "ctx-1085", "PA_CL_OBJPRIM_ID_CNTL.ADD_PIPED_PRIM_ID", 0x28834, 1, 0x0, 1, 1),
 ];
 
 /// The Vulkan-expressible form of the registers the fields above stand for, per register: the bits that must hold `want`
@@ -1965,6 +1988,57 @@ mod tests {
             }
         }
         assert!(tried > 100);
+    }
+
+    /// Rows ctx-1072..1085 (the gfx10-only grid and object id registers): every value of every field, zero accepted and any other value
+    /// refused by the field's name; the neighbouring registers and the other fields of the same word change nothing.
+    #[test]
+    fn the_gfx10_only_grid_and_object_id_fields_are_zero_only_by_name() {
+        let rows: [(&str, u32, u32, u32, &str); 14] = [
+            ("ctx-1072", 0x283A0, 0, 8, "raster_state:PA_SC_RIGHT_VERT_GRID.LEFT_QTR"),
+            ("ctx-1073", 0x283A0, 8, 8, "raster_state:PA_SC_RIGHT_VERT_GRID.LEFT_HALF"),
+            ("ctx-1074", 0x283A0, 16, 8, "raster_state:PA_SC_RIGHT_VERT_GRID.RIGHT_HALF"),
+            ("ctx-1075", 0x283A0, 24, 8, "raster_state:PA_SC_RIGHT_VERT_GRID.RIGHT_QTR"),
+            ("ctx-1076", 0x283A4, 0, 8, "raster_state:PA_SC_LEFT_VERT_GRID.LEFT_QTR"),
+            ("ctx-1077", 0x283A4, 8, 8, "raster_state:PA_SC_LEFT_VERT_GRID.LEFT_HALF"),
+            ("ctx-1078", 0x283A4, 16, 8, "raster_state:PA_SC_LEFT_VERT_GRID.RIGHT_HALF"),
+            ("ctx-1079", 0x283A4, 24, 8, "raster_state:PA_SC_LEFT_VERT_GRID.RIGHT_QTR"),
+            ("ctx-1080", 0x283A8, 0, 8, "raster_state:PA_SC_HORIZ_GRID.TOP_QTR"),
+            ("ctx-1081", 0x283A8, 8, 8, "raster_state:PA_SC_HORIZ_GRID.TOP_HALF"),
+            ("ctx-1082", 0x283A8, 16, 8, "raster_state:PA_SC_HORIZ_GRID.BOT_HALF"),
+            ("ctx-1083", 0x283A8, 24, 8, "raster_state:PA_SC_HORIZ_GRID.BOT_QTR"),
+            ("ctx-1084", 0x28834, 0, 1, "raster_state:PA_CL_OBJPRIM_ID_CNTL.OBJ_ID_SEL"),
+            ("ctx-1085", 0x28834, 1, 1, "raster_state:PA_CL_OBJPRIM_ID_CNTL.ADD_PIPED_PRIM_ID"),
+        ];
+        for (row, addr, lo, bits, name) in rows {
+            let f = FIELDS.iter().find(|f| f.row == row).unwrap_or_else(|| panic!("{row} is in the table"));
+            assert_eq!((f.addr, f.lo, f.bits, f.refusal), (addr, lo, bits, name), "{row}");
+            assert!(matches!(f.kind, Kind::Is(0)) && f.when == Need::Always, "{row}");
+            for v in 0..1u32 << bits {
+                let mut r = raster_baseline();
+                put(&mut r, f, 0, v);
+                let got = raster_registers(&r, false, false);
+                if v == 0 {
+                    assert_eq!(got, Ok(()), "{row} = 0");
+                } else {
+                    assert_eq!(got, Err(name), "{row} = {v:#x}");
+                }
+            }
+        }
+        // Must change nothing: the neighbouring registers (0x2839C, 0x283AC, 0x283B0) and the other bits of
+        // PA_CL_OBJPRIM_ID_CNTL hold any value without a refusal from these rows.
+        for a in [0x2839C, 0x283AC, 0x283B0] {
+            let mut r = raster_baseline();
+            set(&mut r, a, 0xFFFF_FFFF);
+            assert_eq!(raster_registers(&r, false, false), Ok(()), "{a:#x}");
+        }
+        let mut r = raster_baseline();
+        set(&mut r, 0x28834, 0xFFFF_FFFC);
+        assert_eq!(raster_registers(&r, false, false), Ok(()));
+        // The first refused field of a word that holds two nonzero fields is the lowest.
+        let mut r = raster_baseline();
+        set(&mut r, 0x283A0, 0x0100_0100);
+        assert_eq!(raster_registers(&r, false, false), Err("raster_state:PA_SC_RIGHT_VERT_GRID.LEFT_HALF"));
     }
 
     #[test]

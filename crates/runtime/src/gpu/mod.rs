@@ -3565,6 +3565,7 @@ pub(crate) fn imports_may_cover(base: u64, len: u64) -> bool {
     exec::imports_may_cover(base, len)
 }
 pub mod pcache;
+pub mod storero;
 pub mod reconv;
 pub mod spirv_code;
 pub mod trcache;

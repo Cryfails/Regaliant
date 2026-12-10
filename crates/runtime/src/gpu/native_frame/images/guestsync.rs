@@ -194,7 +194,7 @@ fn geometry(e: &Entry) -> Option<(u64, u64, u32)> {
     })
 }
 
-impl NativeImages {
+impl<D: ImageDiagnostics> NativeImages<D> {
     /// `HashMap::insert` of a surface, noted for the registry's index.
     pub(super) fn surf_insert(&mut self, base: u64, e: Entry) -> Option<Entry> {
         self.surf_epoch += 1;

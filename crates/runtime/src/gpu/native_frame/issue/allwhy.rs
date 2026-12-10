@@ -1,9 +1,73 @@
 //! Command evidence from a single run-all replay. The original holes and verdicts still belong to the scheduler.
+#[cfg(test)]
+mod audit;
+
 use super::seam::{Hole, Reason};
 use crate::gpu::native_frame::compute::{At, GuestRange, Verdict, cmd_name};
+use crate::gpu::native_frame::images::{ImageDiagnostics, ImageDiagnosticsOn, NoDiag};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write;
 use std::sync::Arc;
+
+/// The diagnostic storage and hooks selected together before any replay frame.
+pub(crate) trait ReplayDiagnostics: 'static {
+    const ENABLED: bool;
+    type Images: ImageDiagnostics;
+    type Frame;
+    type Totals: Default;
+    type ReaderPacket: Default;
+
+    fn start(totals: &Self::Totals, index: usize) -> Self::Frame;
+    // Called only in a compile-time enabled arm.
+    fn collecting(frame: &mut Self::Frame) -> &mut Frame;
+    fn finish(frame: Self::Frame, totals: &mut Self::Totals) -> Option<String>;
+    fn text(totals: &Self::Totals) -> Option<String>;
+    // Only used in the enabled reader, including when returning from a nested buffer.
+    fn packet(slot: &mut Self::ReaderPacket) -> &mut Option<(At, u32, bool)>;
+}
+
+impl ReplayDiagnostics for NoDiag {
+    const ENABLED: bool = false;
+    type Images = NoDiag;
+    type Frame = ();
+    type Totals = ();
+    type ReaderPacket = ();
+
+    #[inline(always)]
+    fn start(_: &(), _: usize) {}
+
+    fn collecting(_: &mut ()) -> &mut Frame { unreachable!("diagnostics disabled") }
+
+    #[inline(always)]
+    fn finish(_: (), _: &mut ()) -> Option<String> { None }
+
+    #[inline(always)]
+    fn text(_: &()) -> Option<String> { None }
+
+    fn packet(_: &mut ()) -> &mut Option<(At, u32, bool)> { unreachable!("diagnostics disabled") }
+}
+
+pub(in crate::gpu::native_frame) struct Collect;
+
+impl ReplayDiagnostics for Collect {
+    const ENABLED: bool = true;
+    type Images = ImageDiagnosticsOn;
+    type Frame = Frame;
+    type Totals = Totals;
+    type ReaderPacket = Option<(At, u32, bool)>;
+
+    fn start(totals: &Totals, index: usize) -> Frame { totals.frame(index) }
+
+    fn collecting(frame: &mut Frame) -> &mut Frame { frame }
+
+    fn finish(frame: Frame, totals: &mut Totals) -> Option<String> {
+        Some(frame.report(totals))
+    }
+
+    fn text(totals: &Totals) -> Option<String> { Some(totals.text()) }
+
+    fn packet(slot: &mut Self::ReaderPacket) -> &mut Self::ReaderPacket { slot }
+}
 
 type Name = Arc<str>;
 type Names = Arc<parking_lot::Mutex<HashSet<Name>>>;
@@ -165,17 +229,21 @@ impl Evidence {
 
     pub(crate) fn taints(&mut self, taints: &[super::taint::TaintReason]) {
         for t in taints {
-            self.taint.insert(self.named(&t.kind));
-            if !t.kind.starts_with(super::taint::STAND_IN) {
-                if t.roots.is_empty() {
-                    self.actual_failure(&t.kind);
-                } else {
-                    // Legacy taint roots can be a capped list of possible writers of unknown
-                    // range, or every writer of a surface. Direct visitors supply precise edges.
-                    self.strict_entry(&t.kind).cascade = true;
-                }
-                self.strict_entry(&t.kind).observed_cause = true;
+            self.taint_name(&t.kind, !t.roots.is_empty());
+        }
+    }
+
+    pub(crate) fn taint_name(&mut self, name: &str, has_roots: bool) {
+        self.taint.insert(self.named(name));
+        if !name.starts_with(super::taint::STAND_IN) {
+            if has_roots {
+                // Legacy taint roots can be capped or cover an entire surface. The direct
+                // visitors supply the precise edges from command-time evidence.
+                self.strict_entry(name).cascade = true;
+            } else {
+                self.actual_failure(name);
             }
+            self.strict_entry(name).observed_cause = true;
         }
     }
 
@@ -192,7 +260,7 @@ impl Evidence {
         }
     }
 
-    pub(super) fn actual_holes(&mut self, at: At, holes: &[Hole]) {
+    pub(in crate::gpu::native_frame) fn actual_holes(&mut self, at: At, holes: &[Hole]) {
         for hole in holes.iter().filter(|hole| hole.at == Some(at)) {
             self.actual_failure(&hole.name);
             self.strict_entry(&hole.name).observed_cause = true;
@@ -209,6 +277,7 @@ struct Row {
     verdict: Option<Verdict>,
     first: Option<String>,
     reader_only: bool,
+    cp: bool,
     tainted: bool,
     evidence: Evidence,
 }
@@ -221,6 +290,7 @@ impl Row {
             verdict: None,
             first: None,
             reader_only: false,
+            cp: false,
             tainted: false,
             evidence: Evidence {
                 names: Some(names),
@@ -274,7 +344,7 @@ impl Frame {
         &mut self.rows[ix]
     }
 
-    pub(super) fn update_writes(&self, log: &[(u64, u64, u64, bool)]) {
+    pub(in crate::gpu::native_frame) fn update_writes(&self, log: &[(u64, u64, u64, bool)]) {
         self.writes.write().update(log);
     }
 
@@ -282,11 +352,36 @@ impl Frame {
         self.writes.read().before(len, base, end, true)
     }
 
-    pub(super) fn start(&mut self, at: At, opcode: u32) -> &mut Evidence {
+    pub(in crate::gpu::native_frame) fn start(&mut self, at: At, opcode: u32) -> &mut Evidence {
         &mut self.row(at, opcode).evidence
     }
 
-    pub(super) fn finish(
+    pub(super) fn reader_finding(&mut self, packet: Option<(At, u32, bool)>, name: &'static str, detail: u32) {
+        use super::super::{NO_DETAIL, effects, name as cp};
+        // These legacy Skips entries account for supported forms. They already appear in
+        // the reader's census. See the accepting paths in effects.rs and Reader::private.
+        if matches!(name, cp::BRANCH_MODE_CHAIN | cp::DMA_DATA_INDIRECT_FROM_BASE5
+            | cp::WAIT_OP_COND_AS_WAIT | cp::WAIT_OP_WRITE_REG_AS_WRITE_WAIT
+            | effects::DMA_DATA_SAS_IGNORED_WITH_SRC_SEL_L2)
+        {
+            return;
+        }
+        let Some((at, opcode, is_cp)) = packet else {
+            self.events.insert(super::super::render_name(name, detail));
+            return;
+        };
+        let row = self.row(at, opcode);
+        row.cp |= is_cp;
+        row.reader_only |= is_cp;
+        // Skips can describe a partially applied packet. There is no consumer
+        // verdict or writer proof. Keep the producer's name and full field value.
+        row.evidence.failure(name);
+        if detail != NO_DETAIL {
+            row.evidence.detail(name, format!("{detail:#x}"));
+        }
+    }
+
+    pub(in crate::gpu::native_frame) fn finish(
         &mut self,
         at: At,
         opcode: u32,
@@ -309,6 +404,12 @@ impl Frame {
 
     /// The ring/USE holes carry queue and sequence, and may carry the *data* address in At::packet.
     pub(crate) fn fenced(&mut self, hole: &Hole, writers: Option<Vec<u64>>) {
+        if hole.name == super::super::lodfeed::name::DEVICE_TAINT {
+            // The LOD_STATS kernel writes a zero sequence for the whole feedback interval.
+            // See rdna::translate::lodfeed::build_kernel's append of CODE_LOD_STATS_TAINT.
+            self.events.insert(hole.name.clone());
+            return;
+        }
         if let Some(ix) = hole.at.and_then(|a| self.index.get(&(a.queue, a.seq))) {
             let evidence = &mut self.rows[*ix].evidence;
             if let Some(writers) = writers {
@@ -320,14 +421,21 @@ impl Frame {
             }
             if let Some(failure) = evidence.strict.get_mut(hole.name.as_str()) {
                 failure.observed_cause = true;
+                if let Some(detail) = hole.detail {
+                    failure.details.insert(format!("{detail:#x}"));
+                }
             }
         } else {
             self.events.insert(hole.name.clone());
         }
     }
 
-    pub(super) fn include_actual_holes(&mut self, holes: &[Hole]) {
+    pub(in crate::gpu::native_frame) fn include_actual_holes(&mut self, holes: &[Hole]) {
         for hole in holes {
+            if hole.name == super::super::lodfeed::name::DEVICE_TAINT {
+                self.events.insert(hole.name.clone());
+                continue;
+            }
             let Some(index) = hole.at.and_then(|at| self.index.get(&(at.queue, at.seq))) else {
                 self.events.insert(hole.name.clone());
                 continue;
@@ -336,6 +444,11 @@ impl Frame {
             if !evidence.strict.contains_key(hole.name.as_str()) && !evidence.unknown.contains(hole.name.as_str()) {
                 evidence.actual_failure(&hole.name);
                 evidence.strict_entry(&hole.name).observed_cause = true;
+            }
+            if let Some(detail) = hole.detail
+                && let Some(failure) = evidence.strict.get_mut(hole.name.as_str())
+            {
+                failure.details.insert(format!("{detail:#x}"));
             }
         }
     }
@@ -459,7 +572,9 @@ impl Frame {
             } else {
                 "consumer"
             };
-            let kind = if matches!(
+            let kind = if row.cp {
+                "cp"
+            } else if matches!(
                 row.opcode,
                 crate::hle::libs::agc_cmd::op::DISPATCH_DIRECT
                     | crate::hle::libs::agc_cmd::op::DISPATCH_INDIRECT
@@ -608,7 +723,7 @@ impl Totals {
     }
 }
 
-pub(super) fn first_hole(holes: &[Hole], at: At, verdict: Verdict) -> Option<String> {
+pub(in crate::gpu::native_frame) fn first_hole(holes: &[Hole], at: At, verdict: Verdict) -> Option<String> {
     match verdict {
         Verdict::Skip(name) | Verdict::SkipDetail(name, _) => Some(
             holes
@@ -951,6 +1066,10 @@ mod tests {
     impl CommandHook for EarlyDraws {
         fn command(&mut self, _: &CommandCtx<'_>) {}
 
+        fn replay_reader_finding(&mut self, at: Option<(At, u32, bool)>, name: &'static str, detail: u32) {
+            self.0.lock().unwrap().get_or_insert_with(|| Frame::new(0)).reader_finding(at, name, detail);
+        }
+
         fn replay_reader_draw(&mut self, at: At, opcode: u32, reason: Option<(&'static str, u32)>) {
             let mut collected = self.0.lock().unwrap();
             let frame = collected.get_or_insert_with(|| Frame::new(0));
@@ -986,27 +1105,58 @@ mod tests {
         ];
         let base = 0x20_0000;
         host.put(base, &packet);
-        for mode in 0..3 {
+        fn walk<D: ReplayDiagnostics>(host: Arc<SparseHost>, base: u64, len: u32, live: bool) -> Option<Frame> {
             let collect = Arc::new(Mutex::new(None));
-            let mut reader = Reader::new(
-                "allwhy-reader-test",
-                crate::gpu::GFX,
-                false,
-                host.clone(),
-                Default::default(),
-            );
+            let mut reader = Reader::<D>::with_diagnostics("allwhy-reader-test", crate::gpu::GFX, false, host, Default::default());
             reader.hook = Some(Box::new(EarlyDraws(collect.clone())));
-            match mode {
-                0 => reader.run(base, packet.len() as u32),
-                1 => reader.run_submission(&[(base, packet.len() as u32)]),
-                _ => reader.run_all_replay(base, packet.len() as u32),
+            if live {
+                reader.run_submission(&[(base, len)]);
+            } else {
+                reader.run(base, len);
             }
             assert_eq!(reader.counts.draws, 1);
-            let collected = collect.lock().unwrap();
-            assert_eq!(
-                collected.as_ref().map(|f| f.rows.len()),
-                (mode == 2).then_some(1)
-            );
+            collect.lock().unwrap().take()
         }
+
+        let len = packet.len() as u32;
+        assert!(walk::<NoDiag>(host.clone(), base, len, false).is_none());
+        assert!(walk::<NoDiag>(host.clone(), base, len, true).is_none());
+        let observed = walk::<Collect>(host, base, len, false).expect("reader-only result");
+        assert_eq!(observed.rows.len(), 1);
+        assert_eq!(observed.rows[0].verdict, Some(Verdict::Done));
+        assert!(observed.rows[0].reader_only);
+    }
+
+    #[test]
+    fn reader_collects_independent_bad_fields_and_keeps_legacy_counts() {
+        use crate::gpu::native_frame::name::PREDICATION_FIELD_UNMODELLED;
+        let host = Arc::new(SparseHost::new());
+        let base = 0x20_0000;
+        // Four independent bad fields in one packet, then a proved clear and an unrelated unknown opcode.
+        host.put(base, &[
+            (3 << 30) | (2 << 16) | (op::SET_PREDICATION << 8), (5 << 16) | 1, 5, 1 << 16,
+            (3 << 30) | (2 << 16) | (op::SET_PREDICATION << 8), 0, 0, 0,
+            (3 << 30) | (0xff << 8), 0,
+        ]);
+        let observed = Arc::new(Mutex::new(None));
+        let mut ordinary = Reader::new("strict-test", 1, false, host.clone(), Default::default());
+        let mut reader = Reader::<Collect>::with_diagnostics("run-all-test", 1, false, host, Default::default());
+        reader.hook = Some(Box::new(EarlyDraws(observed.clone())));
+        ordinary.run(base, 10);
+        reader.run(base, 10);
+        let names = |skips: &crate::gpu::native_frame::Skips| {
+            let mut names = BTreeMap::new();
+            skips.add_into(&mut names);
+            names
+        };
+        assert_eq!(names(&ordinary.skips), names(&reader.skips));
+        let frame = observed.lock().unwrap().take().unwrap();
+        assert_eq!(frame.rows.len(), 2);
+        let first = &frame.rows[0];
+        assert_eq!((first.at.seq, first.at.packet, first.cp), (1, base, true));
+        assert_eq!(first.evidence.strict[PREDICATION_FIELD_UNMODELLED].details,
+            ["0x1", "0x2", "0x4", "0x5"].map(str::to_owned).into_iter().collect());
+        assert_eq!(frame.rows[1].at.seq, 3);
+        assert!(frame.rows[1].evidence.contains(crate::gpu::native_frame::name::UNKNOWN_OP_PREFIX));
     }
 }

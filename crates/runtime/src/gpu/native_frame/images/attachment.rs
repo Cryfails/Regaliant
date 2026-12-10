@@ -1,10 +1,10 @@
-use super::{Area, CoverRect, Hole, NativeImages, Surface, cover, hole, name};
+use super::{Area, CoverRect, Hole, ImageDiagnostics, NativeImages, Surface, cover, hole, name};
 use ash::vk;
 
 /// Vulkan Render Pass, Attachment Load Operations: “the previous contents of the image within the
 /// render area will be preserved as the initial values.” LOAD preserves the bound image; it cannot
 /// recover the result of a newer write through another image at overlapping guest addresses.
-pub(super) fn holes(images: &NativeImages, surface: &Surface, layer: u32, rect: CoverRect) -> Vec<Hole> {
+pub(super) fn holes<D: ImageDiagnostics>(images: &NativeImages<D>, surface: &Surface, layer: u32, rect: CoverRect) -> Vec<Hole> {
     let base = images.canon(surface.base);
     let Some(e) = images.surfaces.get(&base) else { return vec![Hole::new(hole::IMAGE_CONTENTS_UNPROVEN, surface.base)] };
     let extent = (surface.extent.width, surface.extent.height);

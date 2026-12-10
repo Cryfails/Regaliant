@@ -235,7 +235,7 @@ impl Entry {
     }
 }
 
-impl NativeImages {
+impl<D: ImageDiagnostics> NativeImages<D> {
     /// A write (recorded, or one a refused or skipped command would have made) of the surface at `base`, of `extent`: the bytes it
     /// reached are no longer those of the surfaces that share them at another base. Those subresources' contents are unproven
     /// until a write of their own is recorded, and what was recorded to them before no longer proves them. The one native rule

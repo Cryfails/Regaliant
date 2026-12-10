@@ -329,7 +329,7 @@ impl Drop for StagingBook {
     }
 }
 
-impl super::NativeImages {
+impl<D: super::ImageDiagnostics> super::NativeImages<D> {
     /// A live engine's store ties each upload's staging to its queue's timeline and hands it to `book` (`stamp_staging`) instead of holding
     /// it until the store goes. Called once before the first frame (`live::build`). A replay never calls it and is as it was.
     pub fn set_live_staging(&mut self, book: Arc<StagingBook>) {

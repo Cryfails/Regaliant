@@ -55,7 +55,7 @@ impl Entry {
     }
 }
 
-impl NativeImages {
+impl<D: ImageDiagnostics> NativeImages<D> {
     /// The surfaces a fill of the guest memory `lo..hi` clears as texels: used this frame, held whole inside the fill, and not compressed
     /// (a compressed surface's memory holds the console's compressed bytes, which a fill byte is not the texels of). One pass over the
     /// surfaces per fill, as before.
@@ -70,7 +70,7 @@ impl NativeImages {
     }
 }
 
-impl NativeImages {
+impl<D: ImageDiagnostics> NativeImages<D> {
     /// Depth images touched this frame with a plain stencil plane wholly inside `lo..hi`.
     pub(super) fn fill_stencil_planes(&self, lo: u64, hi: u64) -> Vec<u64> {
         self.surfaces

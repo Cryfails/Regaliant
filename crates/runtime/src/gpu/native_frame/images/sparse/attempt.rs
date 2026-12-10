@@ -48,7 +48,7 @@ use super::{Part, Residency, SparseId};
 use crate::gpu::native_frame::compute::GuestRange;
 use crate::gpu::native_frame::detile::{NativeLayout, SurfaceDesc};
 use crate::gpu::native_frame::hostlife::vk_lost;
-use crate::gpu::native_frame::images::{DsPlane, Io, NativeImages, Plan, ctx, is_compressed, name};
+use crate::gpu::native_frame::images::{DsPlane, ImageDiagnostics, Io, NativeImages, Plan, ctx, is_compressed, name};
 use ash::vk;
 
 /// A sparse image made by [`NativeImages::sparse_try`].
@@ -124,7 +124,7 @@ pub(in crate::gpu::native_frame::images) fn prt_case(slice: Option<u64>, has_spa
     }
 }
 
-impl NativeImages {
+impl<D: ImageDiagnostics> NativeImages<D> {
     /// Makes the image of `ci` sparse when the rule says so; else the named dense route or the plain path (the caller makes the dense image from the same
     /// `ci`). The returned image has no memory yet: its resident units' binds are queued, not done (every batch not yet submitted waits the bind's
     /// semaphore value, `Spine::queue_bind`, so the frame's uses run after it).
@@ -208,7 +208,7 @@ impl NativeImages {
                 return self.sparse_dense(name::PRT_SPARSE_FORMAT_UNSUPPORTED);
             }
         };
-        let fail = |this: &mut NativeImages, why: &'static str| -> Made {
+        let fail = |this: &mut NativeImages<D>, why: &'static str| -> Made {
             unsafe { c.device.destroy_image(image, None) };
             this.sparse_dense(why)
         };

@@ -357,7 +357,7 @@ pub(super) fn store_refusal_of(samples: u32, format: vk::Format, storage: bool) 
     sync_refusal(samples, vkformat::is_depth_stencil(format), storage)
 }
 
-impl NativeImages {
+impl<D: ImageDiagnostics> NativeImages<D> {
     /// A host buffer the kernel reads (`STORAGE_BUFFER`, device address) holding `bytes`, held to the frame's fence: its address.
     pub(super) fn msaa_stage(&mut self, bytes: &[u8]) -> Result<u64, &'static str> {
         let c = ctx();

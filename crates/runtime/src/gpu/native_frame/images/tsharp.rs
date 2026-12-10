@@ -832,7 +832,7 @@ pub(super) fn cube_compatible(p: &Plan) -> bool {
     super::createinfo::cube_shape(p.cube, p.volume, p.depth, p.layers, p.width, p.height)
 }
 
-impl NativeImages {
+impl<D: ImageDiagnostics> NativeImages<D> {
     fn texture_compare_candidate(s: &TextureSpec, write: bool, uses: ImageUses) -> Option<vk::Format> {
         if uses.compared && !write && !s.dcc && matches!(s.dim, Dim::D2 | Dim::D2Array | Dim::Cube | Dim::CubeArray) {
             depth_twin(s.format)

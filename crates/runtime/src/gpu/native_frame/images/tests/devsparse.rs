@@ -304,7 +304,7 @@ impl Rig {
     }
 
     /// The game maps or unmaps `range`: the arena's unmapped spans become `nonres`, the kernel's log moves, and the engine does what a game submission and the
-    /// next texture fetch do (`LiveShared::sparse_submission`, `NativeImages::map_work`).
+    /// next texture fetch do (`LiveShared::sparse_submission`, `NativeImages::<NoDiag>::map_work`).
     fn game_changes(&mut self, nonres: Vec<(u64, u64)>, range: (u64, u64)) {
         let holes = self.apply_game_change(nonres, range);
         assert!(holes.0.is_empty(), "no hole: {:?}", holes.0.iter().map(|h| h.name.clone()).collect::<Vec<_>>());
@@ -712,7 +712,7 @@ fn the_device_gives_the_sparse_facts_of_the_images_the_store_makes() {
     let c = ctx();
     for (w, h, levels, layers) in [(40u32, 24u32, 3u32, 3u32), (1024, 512, 6, 3)] {
         let format = vk::Format::R8G8B8A8_UNORM;
-        let usage = NativeImages::usage_of(format, false);
+        let usage = NativeImages::<NoDiag>::usage_of(format, false);
         let flags = sparse::make::sparse_flags(vk::ImageCreateFlags::empty());
         let ask = sparse::make::Ask { format, usage, flags, volume: false, samples: vk::SampleCountFlags::TYPE_1, width: w, height: h, depth: 1, layers, levels };
         let mut store = NativeImages::new();
@@ -782,7 +782,7 @@ fn a_depth_images_metadata_aspect_is_bound_with_the_metadata_flag_on_the_device(
     let c = ctx();
     let format = vk::Format::D32_SFLOAT;
     let (w, h, layers) = (512u32, 512u32, 4u32);
-    let usage = NativeImages::usage_of(format, true);
+    let usage = NativeImages::<NoDiag>::usage_of(format, true);
     let flags = sparse::make::sparse_flags(vk::ImageCreateFlags::empty());
     let ask = sparse::make::Ask { format, usage, flags, volume: false, samples: vk::SampleCountFlags::TYPE_1, width: w, height: h, depth: 1, layers, levels: 1 };
     let mut store = NativeImages::new();

@@ -4257,8 +4257,18 @@ impl SeamCompute {
         cx.unrun.taint_begin();
         let result = self.run_observation::<ALL_WHY>(at, d, program, regs, cx, &mut notes, evidence.as_deref_mut());
         if ALL_WHY {
+            let evidence = evidence.as_mut().expect("run-all evidence");
             if let Some(taint) = cx.unrun.taint() {
-                evidence.as_mut().expect("run-all evidence").taints(&taint.cur);
+                evidence.taints(&taint.cur);
+            }
+            if result.is_err() && cx.unrun.run_all() {
+                // The later bind or record refused before these word reads reached the taint log.
+                for &(_, kind) in self.lax.borrow().iter() {
+                    evidence.taint_name(kind, kind == refusal::UNRUN_WRITER_READ);
+                    if let Some(s) = super::issue::taint::stand_in_of_lax(kind) {
+                        evidence.stand_in(s.hole, &format!("{}{name}", super::issue::taint::STAND_IN, name = s.name));
+                    }
+                }
             }
         }
         match result {

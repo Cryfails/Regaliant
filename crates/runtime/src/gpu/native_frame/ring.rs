@@ -155,9 +155,41 @@ pub fn holes_from_bytes(b: &[u8]) -> Vec<Hole> {
     holes_from_bytes_with(b, &[])
 }
 
-/// As [`holes_from_bytes`], with the CPU's notes on the frame's image tables: an image table hole is named from the
-/// note of its command (`seq`), once for each distinct (command, entry or index).
+/// As [`holes_from_bytes`], with the CPU's notes on the frame's image tables. Legacy hole files fold table entries
+/// by sequence and entry or index.
 pub fn holes_from_bytes_with(b: &[u8], notes: &[TableNote]) -> Vec<Hole> {
+    read_holes::<LegacyTableKey>(b, notes)
+}
+
+trait TableKey {
+    type Key: Ord;
+    fn of(queue: u32, seq: u32, code: u32, value: u64) -> Self::Key;
+    fn matches(at: &At, queue: u32, seq: u32) -> bool;
+}
+
+struct LegacyTableKey;
+
+impl TableKey for LegacyTableKey {
+    type Key = (u32, u32, u64);
+
+    #[inline(always)]
+    fn of(_: u32, seq: u32, code: u32, value: u64) -> Self::Key { (seq, code, value) }
+
+    #[inline(always)]
+    fn matches(at: &At, _: u32, seq: u32) -> bool { at.seq == u64::from(seq) }
+}
+
+struct DiagnosticTableKey;
+
+impl TableKey for DiagnosticTableKey {
+    type Key = (u32, u32, u32, u64);
+
+    fn of(queue: u32, seq: u32, code: u32, value: u64) -> Self::Key { (queue, seq, code, value) }
+
+    fn matches(at: &At, queue: u32, seq: u32) -> bool { at.queue == queue && at.seq == u64::from(seq) }
+}
+
+fn read_holes<K: TableKey>(b: &[u8], notes: &[TableNote]) -> Vec<Hole> {
     let mut out = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     // The refusals a shader's gate may name more than once (a second value in a word of one, a command without a block): one hole for each
@@ -185,11 +217,12 @@ pub fn holes_from_bytes_with(b: &[u8], notes: &[TableNote]) -> Vec<Hole> {
     for i in 0..count.min(room) as usize {
         let o = HEADER_BYTES + i * ENTRY_BYTES;
         let (seq, code, addr, detail, kind) = (u32_at(b, o), u32_at(b, o + 4), u64_at(b, o + 8), u32_at(b, o + 16), u32_at(b, o + 20));
-        let note = notes.iter().find(|n| n.at.seq == u64::from(seq));
+        // rdna::translate::mem::ring_name_function carries the queue separately from the packet sequence.
+        let note = notes.iter().find(|n| K::matches(&n.at, detail, seq));
         match (kind, code_name(code)) {
             (KIND_USE, _) => {}
             (KIND_HOLE, Some(IMAGE_TABLE_INDEX_OUT_OF_RANGE)) => {
-                if seen.insert((seq, code, addr)) {
+                if seen.insert(K::of(detail, seq, code, addr)) {
                     let mut h = Hole::new(IMAGE_TABLE_INDEX_OUT_OF_RANGE, addr);
                     h.at = Some(note.map_or(At { queue: detail, submit: 0, packet: 0, seq: u64::from(seq) }, |n| n.at));
                     out.push(h);
@@ -197,7 +230,7 @@ pub fn holes_from_bytes_with(b: &[u8], notes: &[TableNote]) -> Vec<Hole> {
             }
             (KIND_HOLE, Some(_)) if code == CODE_IMAGE_TABLE_ENTRY => {
                 let entry = u64_at(b, o + 24) as u32;
-                if seen.insert((seq, code, u64::from(entry))) {
+                if seen.insert(K::of(detail, seq, code, u64::from(entry))) {
                     out.push(table_entry(seq, detail, entry, note));
                 }
             }
@@ -205,7 +238,7 @@ pub fn holes_from_bytes_with(b: &[u8], notes: &[TableNote]) -> Vec<Hole> {
             (KIND_HOLE, None) if code == CODE_IMAGE_TABLE_ENTRY_MASK => {
                 let mask = u64_at(b, o + 24);
                 for entry in (0..64u32).filter(|e| mask >> e & 1 != 0) {
-                    if seen.insert((seq, CODE_IMAGE_TABLE_ENTRY, u64::from(entry))) {
+                    if seen.insert(K::of(detail, seq, CODE_IMAGE_TABLE_ENTRY, u64::from(entry))) {
                         out.push(table_entry(seq, detail, entry, note));
                     }
                 }
@@ -485,6 +518,13 @@ impl Ring {
         (holes_from_bytes_with(&b, &self.notes.take()), uses_from_bytes(&b))
     }
 
+    /// The diagnostic replay uses the same mapped ring bytes and drained notes as the legacy report.
+    pub(super) fn after_fence_with_diagnostics(&self) -> (Vec<Hole>, Vec<UseEntry>, Vec<Hole>) {
+        let b = self.bytes();
+        let notes = self.notes.take();
+        (holes_from_bytes_with(&b, &notes), uses_from_bytes(&b), read_holes::<DiagnosticTableKey>(&b, &notes))
+    }
+
     /// Test seed: bytes written into the mapped ring as a shader would have left them.
     #[cfg(test)]
     pub fn seed(&self, b: &[u8]) {
@@ -754,6 +794,28 @@ mod tests {
         let names: Vec<(&str, u64)> = h.iter().map(|h| (h.name.as_str(), h.addr)).collect();
         assert_eq!(names, [("image_table_entry:texture_unmapped", 0xa000), ("image_table_entry:beyond_entries", 0), ("image_table_entry:beyond_entries", 0)]);
         assert!(h.iter().all(|h| h.at == Some(at)));
+    }
+
+    #[test]
+    fn table_holes_with_equal_sequence_and_entry_keep_both_original_queues() {
+        let a = At { queue: 0, submit: 1, packet: 0x1000, seq: 9 };
+        let b = At { queue: 0x50, packet: 0x2000, ..a };
+        let notes = [
+            TableNote { at: b, entries: 1, failed: vec![(0, "texture_format".into(), 0x8000)] },
+            TableNote { at: a, entries: 1, failed: vec![(0, "texture_unmapped".into(), 0x9000)] },
+        ];
+        let mut bytes = ring_bytes(3, 8, 0, &[
+            (9, CODE_IMAGE_TABLE_ENTRY_MASK, 0, a.queue, KIND_HOLE),
+            (9, CODE_IMAGE_TABLE_ENTRY, 0, b.queue, KIND_HOLE),
+            (9, CODE_IMAGE_TABLE_ENTRY, 0, a.queue, KIND_HOLE),
+        ]);
+        bytes[HEADER_BYTES + 24] = 1;
+        assert_eq!(holes_from_bytes_with(&bytes, &notes).len(), 1, "legacy fold");
+        let holes = read_holes::<DiagnosticTableKey>(&bytes, &notes);
+        assert_eq!(holes.iter().map(|h| (h.at, h.name.as_str(), h.addr)).collect::<Vec<_>>(), [
+            (Some(a), "image_table_entry:texture_unmapped", 0x9000),
+            (Some(b), "image_table_entry:texture_format", 0x8000),
+        ]);
     }
 
     #[test]

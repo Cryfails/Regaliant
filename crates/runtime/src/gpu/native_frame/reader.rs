@@ -16,7 +16,9 @@ use super::regs::{REG_VGT_INDEX_TYPE, Regs, Space, regdisp};
 use super::savefmt::{CpuVer, DataBase, IndirectSeed, RegSeed};
 use super::submit::{Spine, Stop};
 use super::trace::TraceWriter;
-use super::{Counts, FlipSink, Skips, name};
+use super::{Counts, FlipSink, NO_DETAIL, Skips, name};
+use super::images::NoDiag;
+use super::issue::allwhy::ReplayDiagnostics;
 use crate::hle::libs::agc_cmd::{DS_MAGIC, op, pop};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -217,6 +219,7 @@ pub struct CommandCtx<'a> {
 pub trait CommandHook: Send {
     fn command(&mut self, c: &CommandCtx);
     fn replay_dispatch_packet(&mut self, _at: At, _opcode: u32, _regs: &Regs, _packet: &Result<DispatchPacket, &'static str>) {}
+    fn replay_reader_finding(&mut self, _packet: Option<(At, u32, bool)>, _name: &'static str, _detail: u32) {}
     fn replay_reader_draw(&mut self, _at: At, _opcode: u32, _reason: Option<(&'static str, u32)>) {}
 }
 
@@ -262,7 +265,8 @@ impl Fetched {
     }
 }
 
-pub struct Reader {
+pub struct Reader<D: ReplayDiagnostics = NoDiag> {
+    diagnostic_packet: D::ReaderPacket,
     pub name: String,
     pub queue: u32,
     pub compute: bool,
@@ -328,8 +332,15 @@ pub struct Reader {
 }
 
 impl Reader {
-    pub fn new(name: &str, queue: u32, compute: bool, host: Arc<dyn Host>, book: Arc<LabelBook>) -> Reader {
-        Reader {
+    pub fn new(name: &str, queue: u32, compute: bool, host: Arc<dyn Host>, book: Arc<LabelBook>) -> Self {
+        Self::with_diagnostics(name, queue, compute, host, book)
+    }
+}
+
+impl<D: ReplayDiagnostics> Reader<D> {
+    pub(super) fn with_diagnostics(name: &str, queue: u32, compute: bool, host: Arc<dyn Host>, book: Arc<LabelBook>) -> Self {
+        Self {
+            diagnostic_packet: D::ReaderPacket::default(),
             name: name.to_string(),
             queue,
             compute,
@@ -467,7 +478,7 @@ impl Reader {
             t.record(self.queue, super::trace::KIND_SUBMISSION_START, self.counts.submits, &[]);
         }
         for &(addr, size) in bufs {
-            self.walk_buffer::<false>(addr, size);
+            self.walk_buffer(addr, size);
         }
         // The register census of the whole submission, once (R13 `reg_*`): the writes of every buffer above were only counted.
         regdisp::fold(&mut self.regs.pending, &mut self.skips);
@@ -482,23 +493,39 @@ impl Reader {
     /// Walks one command buffer (`size` dwords at `addr`); the reader's CPU time (without the
     /// time it waited) is added to `counts.busy_ns`.
     pub fn run(&mut self, addr: u64, size: u32) {
-        self.walk_buffer::<false>(addr, size);
+        self.walk_buffer(addr, size);
         regdisp::fold(&mut self.regs.pending, &mut self.skips);
     }
 
-    /// `run` without the register census fold: a submission walks all its buffers and folds once (`run_submission`).
-    pub(super) fn run_all_replay(&mut self, addr: u64, size: u32) {
-        self.walk_buffer::<true>(addr, size);
-        regdisp::fold(&mut self.regs.pending, &mut self.skips);
-    }
-
-    fn walk_buffer<const ALL_WHY: bool>(&mut self, addr: u64, size: u32) {
+    fn walk_buffer(&mut self, addr: u64, size: u32) {
         let t = Instant::now();
         self.in_wait_ns = 0;
         self.abandon = false;
-        self.walk::<ALL_WHY>(addr, size, 0);
+        self.walk(addr, size, 0);
         let wall = t.elapsed().as_nanos() as u64;
         self.counts.busy_ns += wall.saturating_sub(self.in_wait_ns);
+    }
+
+    #[inline(always)]
+    pub(super) fn note_skip(&mut self, name: &'static str) {
+        self.note_skip_detail(name, NO_DETAIL);
+    }
+
+    #[inline(always)]
+    pub(super) fn note_skip_detail(&mut self, name: &'static str, detail: u32) {
+        self.skips.note_detail(name, detail);
+        if D::ENABLED {
+            let packet = *D::packet(&mut self.diagnostic_packet);
+            if let Some(hook) = &mut self.hook {
+                hook.replay_reader_finding(packet, name, detail);
+            }
+        }
+    }
+
+    fn replay_unindexed_finding(&mut self, name: &'static str, detail: u32) {
+        if let Some(hook) = &mut self.hook {
+            hook.replay_reader_finding(None, name, detail);
+        }
     }
 
     pub(super) fn stop(&mut self, why: &'static str, at: u64) {
@@ -511,7 +538,7 @@ impl Reader {
     }
 
     /// A buffer reached through an indirect-buffer packet or a branch.
-    fn nested<const ALL_WHY: bool>(&mut self, base: u64, size: u32, at: u64) {
+    fn nested(&mut self, base: u64, size: u32, at: u64) {
         if size == 0 {
             return;
         }
@@ -519,11 +546,11 @@ impl Reader {
             self.stop(name::STOP_INDIRECT_DEPTH, at);
             return;
         }
-        self.walk::<ALL_WHY>(base, size, 1);
+        self.walk(base, size, 1);
     }
 
     /// `kind`: 0 a title submission's buffer, 1 an indirect buffer (the trace's record kinds).
-    fn walk<const ALL_WHY: bool>(&mut self, addr: u64, size: u32, kind: u32) {
+    fn walk(&mut self, addr: u64, size: u32, kind: u32) {
         if size == 0 {
             return;
         }
@@ -579,6 +606,9 @@ impl Reader {
                 0 => {
                     let n = ((h >> 16) & 0x3FFF) as u64 + 1;
                     self.skips.note(name::TYPE0_PACKET);
+                    if D::ENABLED {
+                        self.replay_unindexed_finding(name::TYPE0_PACKET, NO_DETAIL);
+                    }
                     cur += 4 * (n + 1);
                     continue;
                 }
@@ -603,6 +633,9 @@ impl Reader {
             if next > end {
                 if host.valid(cur, 4 * (n + 1)) {
                     self.skips.note_detail(name::PACKET_PAST_RANGE_END, opcode);
+                    if D::ENABLED {
+                        self.replay_unindexed_finding(name::PACKET_PAST_RANGE_END, opcode);
+                    }
                 } else {
                     self.stop(name::STOP_PACKET_OVERRUN, cur);
                 }
@@ -624,7 +657,7 @@ impl Reader {
             let view = if f.words.is_empty() { host.view(cur + 4, n) } else { None };
             let flow = if let Some(v) = view {
                 let p = |i: u64| if (i as usize) < v.len() { v.get(i as usize) } else { f.rd(&*host, at + 4 * (1 + i)) };
-                self.packet::<ALL_WHY>(opcode, h, at, n, &p)
+                self.packet(opcode, h, at, n, &p)
             } else {
                 // The packet as the CP fetches it on reaching it, before it executes: handlers that
                 // wait read their arguments as fetched, not as the title rewrote the buffer meanwhile.
@@ -634,7 +667,7 @@ impl Reader {
                     *w = host.rd32(cur + 4 * (1 + i as u64));
                 }
                 let p = |i: u64| if (i as usize) < fetched { pk[i as usize] } else { f.rd(&*host, at + 4 * (1 + i)) };
-                self.packet::<ALL_WHY>(opcode, h, at, n, &p)
+                self.packet(opcode, h, at, n, &p)
             };
             if opcode == op::REWIND && !self.abandon {
                 // The CPU streams packets behind a REWIND: read them live.
@@ -693,20 +726,33 @@ impl Reader {
     /// One packet. A packet that carries the predicate bit under a SET_PREDICATION (and is not a draw or dispatch, which test it) is applied as
     /// if it had none, so whether it ran is not known: the registers it writes keep the value and lose their proof bit (`Regs::unproven_writes`).
     /// Cost: one compare and two stores per packet.
-    fn packet<const ALL_WHY: bool>(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32) -> Flow {
+    fn packet(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32) -> Flow {
         self.regs.unproven_writes = h & 1 != 0 && self.pred.is_some() && !draw_or_dispatch(opcode);
-        let flow = self.packet_body::<ALL_WHY>(opcode, h, at, n, p);
+        let previous = if D::ENABLED {
+            let command = At { queue: self.queue, submit: self.counts.submits, packet: at, seq: self.counts.packets };
+            D::packet(&mut self.diagnostic_packet).replace((command, opcode, !draw_or_dispatch(opcode)))
+        } else {
+            None
+        };
+        let flow = self.packet_body(opcode, h, at, n, p);
+        if D::ENABLED {
+            *D::packet(&mut self.diagnostic_packet) = previous;
+        }
         self.regs.unproven_writes = false;
         flow
     }
 
-    fn packet_body<const ALL_WHY: bool>(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32) -> Flow {
+    fn packet_body(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32) -> Flow {
         // A packet with fewer payload dwords than its opcode's minimum (`pm4_min::PAYLOAD_MIN`, PAL's packet sizes) is named
         // `packet_payload_short:<op>` and not run: its handler would read its arguments from the next packet. One table load and one compare.
         if n < pm4_min::PAYLOAD_MIN[opcode as usize & 0xFF] as u64 {
             self.skips.note_detail(name::PACKET_PAYLOAD_SHORT, opcode);
-            if ALL_WHY && draw_or_dispatch(opcode) {
-                self.replay_reader_skip(at, opcode, Some((name::PACKET_PAYLOAD_SHORT, opcode)));
+            if D::ENABLED {
+                if draw_or_dispatch(opcode) {
+                    self.replay_reader_skip(at, opcode, Some((name::PACKET_PAYLOAD_SHORT, opcode)));
+                } else if let Some(hook) = &mut self.hook {
+                    hook.replay_reader_finding(*D::packet(&mut self.diagnostic_packet), name::PACKET_PAYLOAD_SHORT, opcode);
+                }
             }
             return Flow::Next;
         }
@@ -714,13 +760,18 @@ impl Reader {
         // draws and dispatches alone (`draw`, `dispatch`: `predication_not_applied`, then `draw_predicated` in the consumers): every
         // other packet is applied as if it had no predicate bit, so one that carries it under a SET_PREDICATION is named, with its opcode.
         if h & 1 != 0 && self.pred.is_some() && !draw_or_dispatch(opcode) && !private_draw(opcode, n, p) {
-            self.skips.note_detail(name::PREDICATED_PACKET_UNMODELLED, opcode);
+            self.note_skip_detail(name::PREDICATED_PACKET_UNMODELLED, opcode);
         }
         match opcode {
             op::NOP => {
                 if n >= 2 && p(0) == DS_MAGIC {
                     let operation = p(1);
-                    return self.private::<ALL_WHY>(operation, h, at, n - 2, &|i| p(2 + i));
+                    if D::ENABLED && operation == pop::DRAW_INDEX_MULTI_INSTANCED {
+                        let (_, kind, cp) = D::packet(&mut self.diagnostic_packet).as_mut().expect("counted packet");
+                        *kind = operation;
+                        *cp = false;
+                    }
+                    return self.private(operation, h, at, n - 2, &|i| p(2 + i));
                 }
             }
             // PAL `PM4_PFP_SET_CONTEXT_REG` ordinal2: reg_offset 15:0, reserved1 31:16: a reserved bit set is a write this walk does not carry
@@ -728,18 +779,18 @@ impl Reader {
             // such packet is named and writes nothing (as `reg_index_unmodelled` already does for the SH and UCONFIG forms).
             op::SET_CONTEXT_REG => {
                 if p(0) >> 16 != 0 {
-                    self.skips.note_detail(name::REG_INDEX_UNMODELLED, pm4_min::CTX_RESERVED_DETAIL | p(0) >> 16);
+                    self.note_skip_detail(name::REG_INDEX_UNMODELLED, pm4_min::CTX_RESERVED_DETAIL | p(0) >> 16);
                 } else {
                     self.set_range(Space::Ctx, p(0), n, p);
                 }
             }
-            op::SET_CONTEXT_REG_INDEX => self.skips.note_detail(name::REG_INDEX_UNMODELLED, pm4_min::CTX_INDEX_FORM_DETAIL | p(0) >> 16),
+            op::SET_CONTEXT_REG_INDEX => self.note_skip_detail(name::REG_INDEX_UNMODELLED, pm4_min::CTX_INDEX_FORM_DETAIL | p(0) >> 16),
             // PAL `PM4_ME_SET_SH_REG` / `PM4_MEC_SET_SH_REG` ordinal2: reg_offset 15:0, vmid_shift 27:23 (compute engine), index 31:28 (1 insert_vmid,
             // 3 apply_kmd_cu_and_mask: the value is changed by the driver's CU mask or a VMID): any of those bits set is a write this walk does not
             // carry out, named with the field above bit 22.
             op::SET_SH_REG | op::SET_SH_REG_INDEX => {
                 if p(0) >> 23 != 0 {
-                    self.skips.note_detail(name::REG_INDEX_UNMODELLED, p(0) >> 23);
+                    self.note_skip_detail(name::REG_INDEX_UNMODELLED, p(0) >> 23);
                     // The registers it would write take values this walk does not compute: they are not proven.
                     let first = p(0) & 0xFFFF;
                     let count = n.saturating_sub(1);
@@ -753,7 +804,7 @@ impl Reader {
             // PAL `PM4_ME_SET_UCONFIG_REG` / `PM4_PFP_SET_UCONFIG_REG` ordinal2: reg_offset 15:0, reserved1 31:16: as for SET_CONTEXT_REG.
             op::SET_UCONFIG_REG => {
                 if p(0) >> 16 != 0 {
-                    self.skips.note_detail(name::REG_INDEX_UNMODELLED, p(0) >> 16);
+                    self.note_skip_detail(name::REG_INDEX_UNMODELLED, p(0) >> 16);
                 } else {
                     self.set_range(Space::Uc, p(0), n, p);
                 }
@@ -763,7 +814,7 @@ impl Reader {
             // `PM4_PFP_SET_UCONFIG_REG_INDEX` ordinal2 (gfx9_plus_merged_f32_pfp_pm4_packets.h): reg_offset 15:0, reserved1 27:16, index 31:28. A bit set in
             // reserved1 is a write this walk does not carry out: named with the field (dword 1 bits 27:16), nothing written, whatever the index.
             // Cost: one mask test per SET_UCONFIG_REG_INDEX.
-            op::SET_UCONFIG_REG_INDEX if (p(0) >> 16) & 0xFFF != 0 => self.skips.note_detail(name::REG_INDEX_UNMODELLED, (p(0) >> 16) & 0xFFF),
+            op::SET_UCONFIG_REG_INDEX if (p(0) >> 16) & 0xFFF != 0 => self.note_skip_detail(name::REG_INDEX_UNMODELLED, (p(0) >> 16) & 0xFFF),
             op::SET_UCONFIG_REG_INDEX => match p(0) >> 28 {
                 0 | 2 => {
                     self.set_range(Space::Uc, p(0) & 0xFFFF, n, p);
@@ -775,7 +826,7 @@ impl Reader {
                     }
                 }
                 other => {
-                    self.skips.note_detail(name::REG_INDEX_UNMODELLED, other);
+                    self.note_skip_detail(name::REG_INDEX_UNMODELLED, other);
                     let first = p(0) & 0xFFFF;
                     let count = n.saturating_sub(1);
                     if self.regs.run_fits(Space::Uc, first, count) {
@@ -784,11 +835,11 @@ impl Reader {
                 }
             },
             // (The config registers are in none of the three files.)
-            op::SET_CONFIG_REG => self.skips.note(name::SET_CONFIG_REG),
+            op::SET_CONFIG_REG => self.note_skip(name::SET_CONFIG_REG),
             // PAL `PM4_PFP_SET_SH_REG_OFFSET` has reg_offset (ordinal2 15:0) and an offset into a buffer, and no register count: which SH
             // registers it writes is not defined by the packet, so none of them is proven afterwards.
             op::SET_SH_REG_OFFSET => {
-                self.skips.note(name::SET_SH_REG_OFFSET);
+                self.note_skip(name::SET_SH_REG_OFFSET);
                 self.regs.unprove(Space::Sh);
             }
             // The three LOAD packets of the title's library (`sceAgcDcbSet{Cx,Sh,Uc}RegistersIndirect`): [address low, address high, pair count] and a table
@@ -806,7 +857,7 @@ impl Reader {
             // with a shadow area). All zero is a packet that does nothing; any bit set asks for a load or shadow of register state that is not modelled.
             op::CONTEXT_CONTROL => {
                 if p(0) != 0 || (n > 1 && p(1) != 0) {
-                    self.skips.note(name::CONTEXT_CONTROL_BITS_UNMODELLED);
+                    self.note_skip(name::CONTEXT_CONTROL_BITS_UNMODELLED);
                 }
                 // PM4_ME_CONTEXT_CONTROL ordinal2: load_per_context_state bit 1, load_global_uconfig bit 15, load_gfx_sh_regs bit 16,
                 // load_cs_sh_regs bit 24 (the load of a register file from the shadow area: the values are not known). The shadow enables
@@ -833,11 +884,11 @@ impl Reader {
                 let index = (first >> 8) & 0xF;
                 let mut named = true;
                 if occlusion_event(event) {
-                    self.skips.note_detail(name::OCCLUSION_EVENT_UNMODELLED, event);
+                    self.note_skip_detail(name::OCCLUSION_EVENT_UNMODELLED, event);
                 } else if event == EVENT_SAMPLE_PIPELINESTAT {
-                    self.skips.note(name::PIPELINE_STAT_EVENT_UNMODELLED);
+                    self.note_skip(name::PIPELINE_STAT_EVENT_UNMODELLED);
                 } else if streamout_stat_event(event) {
-                    self.skips.note_detail(name::STREAMOUT_STAT_EVENT_UNMODELLED, event);
+                    self.note_skip_detail(name::STREAMOUT_STAT_EVENT_UNMODELLED, event);
                 } else {
                     named = false;
                 }
@@ -847,19 +898,19 @@ impl Reader {
                 // engine does with its own barriers. Any other index with a type that has no rule for it (5 to 7, 12 to 15, GFX11 8 to 11, or
                 // 1 to 3 with a type that does not carry that form) is named. Cost: two compares per EVENT_WRITE.
                 if !named && index != 0 && index != 4 && event_address_index(event) != Some(index) {
-                    self.skips.note_detail(name::EVENT_INDEX_UNMODELLED, index);
+                    self.note_skip_detail(name::EVENT_INDEX_UNMODELLED, index);
                 }
                 // One rule for every event type that carries an address (`event_address_index`): with its index and fewer than 3
                 // payload dwords the address words are missing; with a high dword past bit 47 the address is not one the engine reads.
                 if event_address_index(event) == Some((first >> 8) & 0xF) {
                     if n < 3 {
-                        self.skips.note_detail(name::OCCLUSION_EVENT_NO_ADDRESS, event);
+                        self.note_skip_detail(name::OCCLUSION_EVENT_NO_ADDRESS, event);
                     } else if address_beyond_48_bits(p(2)) {
-                        self.skips.note_detail(name::EVENT_ADDRESS_HIGH_BITS, event);
+                        self.note_skip_detail(name::EVENT_ADDRESS_HIGH_BITS, event);
                     }
                     // PAL `PM4_ME_EVENT_WRITE` ordinal3: reserved1 2:0 below address_lo 31:3. One AND per address-carrying event.
                     if n >= 3 && p(1) & 7 != 0 {
-                        self.skips.note_detail(name::EVENT_WRITE_ADDRESS_RESERVED_BITS, event);
+                        self.note_skip_detail(name::EVENT_WRITE_ADDRESS_RESERVED_BITS, event);
                     }
                 }
             }
@@ -898,7 +949,7 @@ impl Reader {
                         self.bases_unknown &= !1;
                     }
                 } else {
-                    self.skips.note_detail(name::SET_BASE_UNKNOWN, p(0) & 0xF | (h >> 1 & 1) << 4);
+                    self.note_skip_detail(name::SET_BASE_UNKNOWN, p(0) & 0xF | (h >> 1 & 1) << 4);
                     self.bases_unknown = 3;
                 }
             }
@@ -910,7 +961,7 @@ impl Reader {
             }
             op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT => {
                 self.probe_cmd("dispatch", opcode, self.counts.dispatches + 1);
-                self.dispatch::<ALL_WHY>(opcode, h, n, p);
+                self.dispatch(opcode, h, n, p);
                 self.notify(opcode, h, at, n, p);
             }
             op::WRITE_DATA => {
@@ -938,7 +989,7 @@ impl Reader {
                 let a = addr64(p(0), p(1));
                 let skip = p(3) & 0x3FFF;
                 if !self.host.mapped(a, 4) {
-                    self.skips.note(name::COND_EXEC_UNREADABLE);
+                    self.note_skip(name::COND_EXEC_UNREADABLE);
                 } else {
                     if !self.before_cpu_read(a, 4) {
                         return Flow::Stop;
@@ -956,17 +1007,17 @@ impl Reader {
                 // four values defined), pre_resume 30. pre_ena only enables a preemption the walk never does. A nonzero vmid is another address
                 // space and pre_resume a buffer resumed after a preemption: neither is carried out, the buffer is named and not followed.
                 if (c >> 24) & 0xF != 0 {
-                    self.skips.note_detail(name::INDIRECT_BUFFER_FIELD_UNMODELLED, 1);
+                    self.note_skip_detail(name::INDIRECT_BUFFER_FIELD_UNMODELLED, 1);
                     return Flow::Next;
                 }
                 if c & (1 << 30) != 0 {
-                    self.skips.note_detail(name::INDIRECT_BUFFER_FIELD_UNMODELLED, 2);
+                    self.note_skip_detail(name::INDIRECT_BUFFER_FIELD_UNMODELLED, 2);
                     return Flow::Next;
                 }
                 if c & (1 << 20) != 0 {
                     return Flow::Chain(a, size);
                 }
-                self.nested::<ALL_WHY>(a, size, at);
+                self.nested(a, size, at);
             }
             op::REWIND => {
                 // The parser stalls until the CPU marks the packet valid.
@@ -981,7 +1032,7 @@ impl Reader {
                     }
                 }
             }
-            _ => self.skips.note_detail(name::UNKNOWN_OP_PREFIX, opcode),
+            _ => self.note_skip_detail(name::UNKNOWN_OP_PREFIX, opcode),
         }
         Flow::Next
     }
@@ -1004,23 +1055,23 @@ impl Reader {
         let pop = (ctl >> 16) & 7;
         const FIELDS: u32 = 7 << 16 | 1 << 12 | 1 << 8 | 1 << 31;
         if ctl & !FIELDS != 0 {
-            self.skips.note_detail(name::PREDICATION_FIELD_UNMODELLED, PRED_FIELD_CONTROL_BITS);
+            self.note_skip_detail(name::PREDICATION_FIELD_UNMODELLED, PRED_FIELD_CONTROL_BITS);
         }
         if pop > 4 {
-            self.skips.note_detail(name::PREDICATION_FIELD_UNMODELLED, PRED_FIELD_OPERATION);
+            self.note_skip_detail(name::PREDICATION_FIELD_UNMODELLED, PRED_FIELD_OPERATION);
         }
         if pop == 0 {
             self.pred = None;
             return;
         }
         if n < 3 {
-            self.skips.note_detail(name::PREDICATION_FIELD_UNMODELLED, PRED_FIELD_NO_ADDRESS);
+            self.note_skip_detail(name::PREDICATION_FIELD_UNMODELLED, PRED_FIELD_NO_ADDRESS);
         } else {
             if p(1) & 0xF != 0 {
-                self.skips.note_detail(name::PREDICATION_FIELD_UNMODELLED, PRED_FIELD_ADDRESS_ALIGNMENT);
+                self.note_skip_detail(name::PREDICATION_FIELD_UNMODELLED, PRED_FIELD_ADDRESS_ALIGNMENT);
             }
             if address_beyond_48_bits(p(2)) {
-                self.skips.note_detail(name::PREDICATION_FIELD_UNMODELLED, PRED_FIELD_ADDRESS_HIGH_BITS);
+                self.note_skip_detail(name::PREDICATION_FIELD_UNMODELLED, PRED_FIELD_ADDRESS_HIGH_BITS);
             }
         }
         self.pred = Some(Pred {
@@ -1071,7 +1122,7 @@ impl Reader {
             _ => {}
         }
         if h & 1 != 0 && self.pred.is_some() {
-            self.skips.note(name::PREDICATION_NOT_APPLIED);
+            self.note_skip(name::PREDICATION_NOT_APPLIED);
         }
     }
 
@@ -1126,24 +1177,24 @@ impl Reader {
     /// initiator) and whose instance count is the packet's. `instances` 0 is a draw of no instance: counted, nothing to hand over.
     /// The ids table travels beside it (`CommandCtx::instance_ids`). A packet of another argument count has no defined field: named.
     /// Cost: one hook call per packet, a 5-word payload; nothing when no hook is installed.
-    fn draw_multi_instanced<const ALL_WHY: bool>(&mut self, h: u32, at: u64, n: u64, a: &dyn Fn(u64) -> u32) {
+    fn draw_multi_instanced(&mut self, h: u32, at: u64, n: u64, a: &dyn Fn(u64) -> u32) {
         self.note_unrun_writer();
         self.counts.draws += 1;
         self.counts.draw_multi_instanced += 1;
         if h & 1 != 0 && self.pred.is_some() {
-            self.skips.note(name::PREDICATION_NOT_APPLIED);
+            self.note_skip(name::PREDICATION_NOT_APPLIED);
         }
         if n != MULTI_INSTANCED_ARGS {
             let detail = n.min(u64::from(u32::MAX - 1)) as u32;
             self.skips.note_detail(name::DRAW_MULTI_INSTANCED_LAYOUT, detail);
-            if ALL_WHY {
+            if D::ENABLED {
                 self.replay_reader_skip(at, pop::DRAW_INDEX_MULTI_INSTANCED, Some((name::DRAW_MULTI_INSTANCED_LAYOUT, detail)));
             }
             return;
         }
         let (count, instances) = (a(0), a(5));
         if instances == 0 {
-            if ALL_WHY {
+            if D::ENABLED {
                 self.replay_reader_skip(at, pop::DRAW_INDEX_MULTI_INSTANCED, None);
             }
             return;
@@ -1160,7 +1211,7 @@ impl Reader {
         }
     }
 
-    fn dispatch<const ALL_WHY: bool>(&mut self, opcode: u32, h: u32, n: u64, p: &dyn Fn(u64) -> u32) {
+    fn dispatch(&mut self, opcode: u32, h: u32, n: u64, p: &dyn Fn(u64) -> u32) {
         // A live engine runs the dispatches its consumer records: only one it did not run keeps `complete_writes` back.
         if self.live.is_none() {
             self.note_unrun_writer();
@@ -1171,9 +1222,9 @@ impl Reader {
         }
         let predicated = h & 1 != 0 && self.pred.is_some();
         if predicated {
-            self.skips.note(name::PREDICATION_NOT_APPLIED);
+            self.note_skip(name::PREDICATION_NOT_APPLIED);
         }
-        let verdict = if self.cs.is_some() { self.cs_dispatch::<ALL_WHY>(opcode, predicated, n, p) } else { None };
+        let verdict = if self.cs.is_some() { self.cs_dispatch(opcode, predicated, n, p) } else { None };
         if self.live.is_some() && verdict != Some(Verdict::Done) {
             self.note_unrun_writer();
         }
@@ -1182,7 +1233,7 @@ impl Reader {
     /// The compute accounting of one dispatch: its program (by the registered content hash), direct or
     /// indirect, and the consumer if one is installed. The indirect arguments are not read here (the GPU
     /// writes them): the packet names their range.
-    fn cs_dispatch<const ALL_WHY: bool>(&mut self, opcode: u32, predicated: bool, n: u64, p: &dyn Fn(u64) -> u32) -> Option<Verdict> {
+    fn cs_dispatch(&mut self, opcode: u32, predicated: bool, n: u64, p: &dyn Fn(u64) -> u32) -> Option<Verdict> {
         let indirect = opcode == op::DISPATCH_INDIRECT;
         // Direct: [x, y, z, initiator]. Indirect, compute queues: [address lo, address hi, initiator];
         // graphics ring: [offset from the SET_BASE base, initiator] (as the old core reads them).
@@ -1202,7 +1253,7 @@ impl Reader {
             Err(refusal::PACKET_SHORT)
         };
         let at = At { queue: self.queue, submit: self.counts.submits, packet: self.cur_packet, seq: self.counts.packets };
-        if ALL_WHY {
+        if D::ENABLED {
             if let Some(hook) = self.hook.as_mut() {
                 hook.replay_dispatch_packet(at, opcode, &self.regs, &packet);
             }
@@ -1233,7 +1284,7 @@ impl Reader {
 
     fn set_range(&mut self, space: Space, first: u32, n: u64, p: &dyn Fn(u64) -> u32) -> bool {
         if !self.regs.set_run(space, first, n, p) {
-            self.skips.note_detail(name::REG_BEYOND_FILE, 1);
+            self.note_skip_detail(name::REG_BEYOND_FILE, 1);
             return false;
         }
         if space == Space::Sh && crate::heapprobe::on() {
@@ -1245,11 +1296,11 @@ impl Reader {
     /// Our indirect register packets: memory holds `n` {offset, value} pairs.
     fn load_packet(&mut self, space: Space, payload: u64, p: &dyn Fn(u64) -> u32) {
         if payload != 3 {
-            self.skips.note_detail(name::LOAD_PACKET_LAYOUT_UNMODELLED, payload as u32);
+            self.note_skip_detail(name::LOAD_PACKET_LAYOUT_UNMODELLED, payload as u32);
             // Which registers a load of another layout writes is not known.
             self.regs.unprove(space);
         } else if p(0) & 3 != 0 {
-            self.skips.note_detail(name::LOAD_PACKET_INDEX_UNMODELLED, p(0) & 3);
+            self.note_skip_detail(name::LOAD_PACKET_INDEX_UNMODELLED, p(0) & 3);
             self.regs.unprove(space);
         } else {
             self.load_pairs(space, addr64(p(0), p(1)), p(2));
@@ -1261,7 +1312,7 @@ impl Reader {
             return;
         }
         if !self.host.mapped(a, 8 * n as u64) {
-            self.skips.note(name::LOAD_PAIRS_UNREADABLE);
+            self.note_skip(name::LOAD_PAIRS_UNREADABLE);
             self.regs.unprove(space);
             return;
         }
@@ -1276,7 +1327,7 @@ impl Reader {
         pairs.clear();
         if pairs.try_reserve(n as usize).is_err() {
             self.load_pairs_scratch = pairs;
-            self.skips.note(name::LOAD_PAIRS_UNREADABLE);
+            self.note_skip(name::LOAD_PAIRS_UNREADABLE);
             self.regs.unprove(space);
             return;
         }
@@ -1286,7 +1337,7 @@ impl Reader {
             pairs.extend((0..n as u64).map(|i| (self.cpu_rd32(a + 8 * i), self.cpu_rd32(a + 8 * i + 4))));
         }
         if !self.regs.apply_pairs(space, &pairs) {
-            self.skips.note_detail(name::REG_BEYOND_FILE, regdisp::BEYOND_FILE_PAIR_DETAIL);
+            self.note_skip_detail(name::REG_BEYOND_FILE, regdisp::BEYOND_FILE_PAIR_DETAIL);
         } else if space == Space::Sh && crate::heapprobe::on() {
             for &(offset, _) in &pairs {
                 crate::heapprobe::note_sh(offset & 0xFFFF, 1, self.cur_packet);
@@ -1303,7 +1354,7 @@ impl Reader {
             2 => match self.ctx_stack.pop() {
                 Some(c) => self.regs.restore_context(c),
                 None => {
-                    self.skips.note(name::CONTEXT_POP_EMPTY);
+                    self.note_skip(name::CONTEXT_POP_EMPTY);
                     self.regs.unprove(Space::Ctx);
                 }
             },
@@ -1312,7 +1363,7 @@ impl Reader {
                 self.regs.clear_context();
             }
             other => {
-                self.skips.note_detail(unknown, other);
+                self.note_skip_detail(unknown, other);
                 self.regs.unprove(Space::Ctx);
             }
         }
@@ -1333,11 +1384,11 @@ impl Reader {
     fn branch_fields_defined(&mut self, ctl: u32) -> bool {
         let (func, mode) = ((ctl >> 8) & 7, ctl & 3);
         if func == BRANCH_FUNCTION_UNDEFINED {
-            self.skips.note_detail(BRANCH_FUNCTION_UNMODELLED, func);
+            self.note_skip_detail(BRANCH_FUNCTION_UNMODELLED, func);
             return false;
         }
         if mode > 1 {
-            self.skips.note_detail(name::BRANCH_MODE_UNDEFINED, mode);
+            self.note_skip_detail(name::BRANCH_MODE_UNDEFINED, mode);
             return false;
         }
         true
@@ -1352,17 +1403,17 @@ impl Reader {
         let src_sel = (c1 >> 29) & 3;
         if (c6 >> 26) & 1 != 0 && src_sel == 1 {
             self.counts.dma_data += 1;
-            self.skips.note_detail(DMA_DATA_SRC_SEL_SAS_UNMODELLED, src_sel);
+            self.note_skip_detail(DMA_DATA_SRC_SEL_SAS_UNMODELLED, src_sel);
             return false;
         }
         true
     }
 
     /// The private packets (`[NOP header, DS_MAGIC, op, args...]`).
-    fn private<const ALL_WHY: bool>(&mut self, operation: u32, h: u32, at: u64, n: u64, a: &dyn Fn(u64) -> u32) -> Flow {
+    fn private(&mut self, operation: u32, h: u32, at: u64, n: u64, a: &dyn Fn(u64) -> u32) -> Flow {
         // Fewer arguments than the library writes for the operation: named `packet_payload_short` with `PRIVATE_DETAIL | operation`, not run.
         if pm4_min::private_args_min(operation).is_some_and(|m| n < m as u64) {
-            self.skips.note_detail(name::PACKET_PAYLOAD_SHORT, pm4_min::PRIVATE_DETAIL | operation);
+            self.note_skip_detail(name::PACKET_PAYLOAD_SHORT, pm4_min::PRIVATE_DETAIL | operation);
             return Flow::Next;
         }
         match operation {
@@ -1375,7 +1426,7 @@ impl Reader {
                 // `sceAgcDcbGetLodStats` writes exactly four arguments: buffer lo, hi, size, flags. Refuse either a short or a long packet
                 // here so both lengths taint the interval and neither reads any payload words.
                 if n != 4 {
-                    self.skips.note(super::lodfeed::packet_name::LENGTH);
+                    self.note_skip(super::lodfeed::packet_name::LENGTH);
                     if self.lod.is_some() {
                         // The game asked for a report that is not made: the counts the next packet holds span more than one interval.
                         super::lodfeed::packet_refused();
@@ -1387,10 +1438,10 @@ impl Reader {
                     match &self.lod {
                         Some(sink) => {
                             if let Err(why) = sink.lod_stats(buffer, a(2), a(3)) {
-                                self.skips.note(why);
+                                self.note_skip(why);
                             }
                         }
-                        None => self.skips.note(name::LOD_STATS_NOT_WRITTEN),
+                        None => self.note_skip(name::LOD_STATS_NOT_WRITTEN),
                     }
                 }
             }
@@ -1410,7 +1461,7 @@ impl Reader {
                     return Flow::Next;
                 }
                 if pm4_min::branch_field_unmodelled(ctl, a(9), a(12)) {
-                    self.skips.note_detail(name::PRIVATE_FIELD_UNMODELLED, operation);
+                    self.note_skip_detail(name::PRIVATE_FIELD_UNMODELLED, operation);
                     return Flow::Next;
                 }
                 let cmp = addr64(a(1), a(2));
@@ -1418,7 +1469,7 @@ impl Reader {
                 let reference = addr64(a(5), a(6));
                 let readable = self.host.mapped(cmp, 8);
                 if !readable {
-                    self.skips.note(name::BRANCH_CONDITION_UNREADABLE);
+                    self.note_skip(name::BRANCH_CONDITION_UNREADABLE);
                 }
                 if readable && !self.before_cpu_read(cmp, 8) {
                     return Flow::Stop;
@@ -1429,19 +1480,19 @@ impl Reader {
                 let size = s & 0xF_FFFF;
                 // Mode 1 is a chain (`branch_fields_defined`): the buffer is continued in and the words after this packet never run.
                 if ctl & 3 == 1 {
-                    self.skips.note_detail(name::BRANCH_MODE_CHAIN, 1);
+                    self.note_skip_detail(name::BRANCH_MODE_CHAIN, 1);
                     if target != 0 && size != 0 {
                         return Flow::Chain(target, size);
                     }
-                    self.skips.note(name::BRANCH_CHAIN_NO_TARGET);
+                    self.note_skip(name::BRANCH_CHAIN_NO_TARGET);
                     return Flow::Stop;
                 }
                 if target != 0 && size != 0 {
-                    self.nested::<ALL_WHY>(target, size, at);
+                    self.nested(target, size, at);
                 }
             }
-            pop::DRAW_INDEX_MULTI_INSTANCED => self.draw_multi_instanced::<ALL_WHY>(h, at, n, a),
-            other => self.skips.note_detail(name::UNKNOWN_PRIVATE_PREFIX, other),
+            pop::DRAW_INDEX_MULTI_INSTANCED => self.draw_multi_instanced(h, at, n, a),
+            other => self.note_skip_detail(name::UNKNOWN_PRIVATE_PREFIX, other),
         }
         Flow::Next
     }

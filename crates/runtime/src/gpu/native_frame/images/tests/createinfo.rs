@@ -44,7 +44,9 @@ fn allwhy_reports_available_extent_usage_and_cube_rules_independently() {
     use crate::gpu::native_frame::issue::allwhy::Evidence;
     let cube = Request { cube: true, ..req(F::R8G8B8A8_UNORM, 64, 64, 1, 6) };
     let limits = CubeLimits { extent: 64, layers: 6, mips: 1 };
-    for (features, offered, fits) in [(NONE, None, false), (SAMPLE_ONLY, Some(limits), true)] {
+    for (features, offered, fits) in [NONE, SAMPLE_ONLY].into_iter().flat_map(|f| {
+        [None, Some(limits)].into_iter().flat_map(move |l| [false, true].map(|fits| (f, l, fits)))
+    }) {
         let mut evidence = Evidence::default();
         observe_request(&cube, features, |_| offered, |flag| {
             assert!(flag);
@@ -54,6 +56,13 @@ fn allwhy_reports_available_extent_usage_and_cube_rules_independently() {
         assert_eq!(evidence.contains(name::IMAGE_FORMAT_USAGE), !features.contains(Feat::SAMPLED_IMAGE));
         assert_eq!(evidence.contains(name::IMAGE_OVER_LIMIT), !fits);
     }
+    let plain = req(F::R8G8B8A8_UNORM, 64, 32, 1, 1);
+    let mut evidence = Evidence::default();
+    observe_request(&plain, SAMPLE_ONLY, never_asked, |cube| {
+        assert!(!cube);
+        Some(true)
+    }, None, &mut evidence);
+    assert!(!evidence.has_failure());
 }
 
 #[test]

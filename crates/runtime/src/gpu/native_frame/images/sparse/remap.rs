@@ -25,7 +25,7 @@ use super::{FormatSparse, Part, Residency};
 use crate::gpu::native_frame::images::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-impl NativeImages {
+impl<D: ImageDiagnostics> NativeImages<D> {
     /// Takes the work the change feed left and applies it (`dense_apply`, `sparse_remap`). Nothing waits: one relaxed atomic load. Called with the
     /// recorder of the fetch that follows the game's map change.
     pub(in crate::gpu::native_frame::images) fn apply_map_work(&mut self, io: &mut Io<'_>) -> Result<(), &'static str> {

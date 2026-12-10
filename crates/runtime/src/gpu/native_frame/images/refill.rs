@@ -177,7 +177,7 @@ pub(super) fn depth_refusal(format: vk::Format, elem_log2: u32, caps: TransferCa
     }
 }
 
-impl NativeImages {
+impl<D: ImageDiagnostics> NativeImages<D> {
     /// The surfaces (by base) whose guest range meets `[a, b)`, from the index built again when a surface came, went or grew.
     pub(super) fn refill_over(&mut self, a: u64, b: u64) -> Vec<u64> {
         let epoch = self.surf_epoch.wrapping_add(self.grown.wrapping_mul(1 << 32));
@@ -621,8 +621,8 @@ impl NativeImages {
             unsafe { c.device.cmd_copy_buffer_to_image(cmd, buffer, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copies) };
         }
         self.refill.counts[1] += plan.cells.len() as u64;
-        if let Some(observed) = &mut self.ledger.observed {
-            observed.completed.extend(plan.cells.iter().map(|cell| ImageWork::Refill(base, cell.level, cell.layer)));
+        if D::ENABLED {
+            self.note_refill(base, || plan.cells.iter().map(|cell| (cell.level, cell.layer)));
         }
         self.refill.counts[2] += bytes;
         self.stand.epoch += 1;
@@ -733,7 +733,12 @@ impl NativeImages {
     }
 }
 
-impl NativeImages {
+impl<D: ImageDiagnostics> NativeImages<D> {
+    #[inline(always)]
+    pub(super) fn note_refill<I: Iterator<Item = (u32, u32)>>(&mut self, base: u64, copied: impl FnOnce() -> I) {
+        self.ledger.diagnostics.record(|out| out.completed.extend(copied().map(|(level, layer)| ImageWork::Refill(base, level, layer))));
+    }
+
     /// See [`ImageStore::refill_watch_begin`].
     pub(super) fn refill_watch_begin(&mut self) {
         self.refill.watch = Some(Vec::new());

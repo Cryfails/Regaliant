@@ -1,0 +1,87 @@
+//! Image history for the diagnostic replay selected at session setup.
+
+use super::ledger::{Observed, ObservedRows};
+
+#[derive(Default)]
+pub(crate) struct NoDiag;
+
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for super::NoDiag {}
+    impl Sealed for super::Observed {}
+}
+
+pub(crate) trait Diagnostics: sealed::Sealed + Default + 'static {
+    const ENABLED: bool;
+    type Parked: Default;
+
+    /// The producer's diagnostic-only operands are evaluated inside this closure.
+    fn record(&mut self, event: impl FnOnce(&mut Observed));
+    fn state(&self) -> Option<&Observed>;
+    fn park(&mut self, base: u64) -> Self::Parked;
+    fn restore(&mut self, rows: Self::Parked);
+}
+
+impl Diagnostics for NoDiag {
+    const ENABLED: bool = false;
+    type Parked = ();
+
+    #[inline(always)]
+    fn record(&mut self, _: impl FnOnce(&mut Observed)) {}
+
+    #[inline(always)]
+    fn state(&self) -> Option<&Observed> { None }
+
+    #[inline(always)]
+    fn park(&mut self, _: u64) -> Self::Parked {}
+
+    #[inline(always)]
+    fn restore(&mut self, _: Self::Parked) {}
+
+}
+
+impl Diagnostics for Observed {
+    const ENABLED: bool = true;
+    type Parked = ObservedRows;
+
+    #[inline(always)]
+    fn record(&mut self, event: impl FnOnce(&mut Observed)) { event(self) }
+
+    fn state(&self) -> Option<&Observed> { Some(self) }
+
+    fn park(&mut self, base: u64) -> Self::Parked { self.take_rows(base) }
+
+    fn restore(&mut self, rows: Self::Parked) { self.restore_rows(rows); }
+
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpu::native_frame::images::{Ledger, NativeImages, Rows};
+    use crate::gpu::native_frame::issue::allwhy::{Collect, ImageWork, ReplayDiagnostics};
+    use std::mem::{size_of, size_of_val};
+
+    #[test]
+    fn ordinary_diagnostics_have_no_payload_and_do_not_evaluate_bind_or_copy_operands() {
+        assert_eq!(size_of::<NoDiag>(), 0);
+        assert_eq!(size_of::<<NoDiag as Diagnostics>::Parked>(), 0);
+        assert_eq!(size_of::<<NoDiag as ReplayDiagnostics>::Frame>(), 0);
+        assert_eq!(size_of::<<NoDiag as ReplayDiagnostics>::Totals>(), 0);
+        assert_eq!(size_of::<<NoDiag as ReplayDiagnostics>::ReaderPacket>(), 0);
+        let mut live = NativeImages::new();
+        let strict = NativeImages::<<NoDiag as ReplayDiagnostics>::Images>::with_diagnostics();
+        assert_eq!(size_of_val(&live.ledger.diagnostics), 0);
+        assert_eq!(size_of_val(&strict.ledger.diagnostics), 0);
+        assert!(size_of::<Ledger<Observed>>() > size_of::<Ledger<NoDiag>>());
+        assert!(size_of::<Rows<Observed>>() > size_of::<Rows<NoDiag>>());
+        live.note_bind(0, || panic!("checked a diagnostic bind result"), || panic!("copied a diagnostic bind key"));
+        live.note_refill::<std::iter::Empty<(u32, u32)>>(0, || panic!("walked diagnostic refill cells"));
+        live.refuse_view(0x1000, 0, 0, (0, 1));
+
+        let mut replay = NativeImages::<<Collect as ReplayDiagnostics>::Images>::with_diagnostics();
+        replay.note_bind(0, || true, || ImageWork::Target(None));
+        replay.note_refill(0, || [(1, 2)].into_iter());
+        assert_eq!(replay.ledger.diagnostics.completed.len(), 2);
+    }
+}

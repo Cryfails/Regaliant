@@ -48,7 +48,7 @@ pub fn covered_layers(extent: (u32, u32), rects: &[(u32, CoverRect)]) -> Vec<u32
         .collect()
 }
 
-impl NativeImages {
+impl<D: ImageDiagnostics> NativeImages<D> {
     /// The level extent of the cells of the image at `base` a dispatch can overwrite whole: None for a volume, a depth or stencil image or a level the
     /// image does not have (their cells are served or refused as before).
     pub(super) fn refill_overwrite_extent(&self, base: u64, level: u32) -> Option<(u32, u32)> {

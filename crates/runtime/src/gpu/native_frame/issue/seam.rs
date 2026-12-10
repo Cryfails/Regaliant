@@ -1573,7 +1573,7 @@ pub trait ImageStore {
         let _ = uses;
         self.texture(io, tsharp, write)
     }
-    /// `--run-all` (the replay's test side, set once before the first frame by `Session::set_run_all`; never set by a live
+    /// `--run-all` (the replay's test side, set once before the first frame by `Session::with_diagnostics`; never set by a live
     /// engine or a plain replay): where a strict fetch would refuse a surface for what it was made as (another format, size or
     /// tiling), for a T# word it does not prove, or for a binding kind it does not bind, the store makes a TEST-ONLY STAND-IN
     /// and notes it (`take_stand_ins`). Off by default: nothing here changes without it.

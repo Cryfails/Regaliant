@@ -320,7 +320,7 @@ impl Book {
 // The reader: COPY_DATA source 9
 // ---------------------------------------------------------------------------------------------
 
-impl super::reader::Reader {
+impl<D: super::issue::allwhy::ReplayDiagnostics> super::reader::Reader<D> {
     /// COPY_DATA source 9 (`gpu_clock_count`) or 10 (`system_clock_count`: the same counter, see the module doc) to `dst_sel` at `dst_a`, 64 bits when `wide` (count_sel) else the low 32: a top-of-pipe
     /// device timestamp at this place of the stream, written to memory when its batch is done. The batch is not closed (it is not an
     /// end-of-pipe packet): the effect rides the open batch, which holds the timestamp's command buffer. To a register the value would be
@@ -328,32 +328,32 @@ impl super::reader::Reader {
     pub(super) fn copy_data_stamp(&mut self, src_sel: u32, dst_sel: u32, dst_a: u64, wide: bool) {
         let bytes = if wide { 8 } else { 4 };
         match dst_sel {
-            0 => self.skips.note(name::TO_REGISTER),
+            0 => self.note_skip(name::TO_REGISTER),
             1 | 2 | 5 => {
                 if !self.host.mapped(dst_a, bytes) {
-                    self.skips.note(super::name::COPY_DATA_DST_OUTSIDE_MEMORY);
+                    self.note_skip(super::name::COPY_DATA_DST_OUTSIDE_MEMORY);
                     return;
                 }
                 self.count_clock_stamp(src_sel == 10, true);
                 let Some((s, slot)) = self.spine.clone() else {
-                    self.skips.note(name::NOT_MEASURED);
+                    self.note_skip(name::NOT_MEASURED);
                     return;
                 };
                 let at = match self.live.as_ref().map_or(Err(name::NOT_MEASURED), |l| l.stamp(true)) {
                     Ok(at) => at,
                     Err(n) => {
-                        self.skips.note(n);
+                        self.note_skip(n);
                         return;
                     }
                 };
                 match s.after_recorded(slot, super::submit::Effect::Stamp { addr: dst_a, at, wide }) {
                     Ok(true) => {}
                     // (The open batch holds the timestamp's command buffer, so the effect is attached; an idle queue would have none.)
-                    Ok(false) => self.skips.note(name::NOT_MEASURED),
+                    Ok(false) => self.note_skip(name::NOT_MEASURED),
                     Err(super::submit::Stop(n)) => self.stop(n, self.cur_packet),
                 }
             }
-            other => self.skips.note_detail(super::name::COPY_DATA_DST_UNSUPPORTED, other),
+            other => self.note_skip_detail(super::name::COPY_DATA_DST_UNSUPPORTED, other),
         }
     }
 }

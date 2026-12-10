@@ -55,7 +55,7 @@ pub(super) const DMA_DATA_OVERLAP_UNMODELLED: &str = "dma_data_overlap_unmodelle
 /// (`src_addr_using_l2`) it is not read (counted `dma_data_sas_ignored:3`), and with `src_sel` 2 (`data`) no source says what a set `sas` does.
 pub(super) const DMA_DATA_SAS_WITH_SRC_SEL_GDS: &str = "dma_data_src_sel_sas_unmodelled:1";
 /// `sas` with `src_sel` 3 (`src_addr_using_l2`): the packet runs as the memory copy and this is counted (not a refusal), once per packet.
-pub(super) const DMA_DATA_SAS_IGNORED_WITH_SRC_SEL_L2: &str = "dma_data_sas_ignored:3";
+pub(in crate::gpu::native_frame) const DMA_DATA_SAS_IGNORED_WITH_SRC_SEL_L2: &str = "dma_data_sas_ignored:3";
 pub(super) const DMA_DATA_SAS_WITH_SRC_SEL_DATA: &str = "dma_data_sas_with_src_sel_data";
 /// A fill, or a form with an increment flag, whose byte count is not whole dwords: the dword by dword forms have no source for the tail.
 pub(super) const DMA_DATA_BYTE_COUNT_NOT_DWORD_MULTIPLE: &str = "dma_data_byte_count_not_dword_multiple";
@@ -155,20 +155,20 @@ pub(super) fn plan_copy(dst: u64, src: u64, bytes: u64, saic: bool, daic: bool) 
     Ok(steps)
 }
 
-impl Reader {
+impl<D: super::super::issue::allwhy::ReplayDiagnostics> Reader<D> {
     /// A DMA_DATA memory copy with `saic` or `daic` behind recorded GPU work: in the stream (see the module comment). A step the
     /// stream refuses is named and the steps after it are not recorded (the live queue books the destination it could not record).
     pub(super) fn dma_copy_in_stream(&mut self, l: &Arc<dyn LiveCp>, dst: u64, src: u64, bytes: u64, saic: bool, daic: bool) {
         let steps = match plan_copy(dst, src, bytes, saic, daic) {
             Ok(s) => s,
             Err(n) => {
-                self.skips.note(n);
+                self.note_skip(n);
                 return;
             }
         };
         for (d, s, n) in steps {
             if let Err(why) = l.copy(d, s, n) {
-                self.skips.note(why);
+                self.note_skip(why);
                 return;
             }
         }
@@ -177,7 +177,7 @@ impl Reader {
     /// A DMA_DATA fill of `dwords` dwords with a value the CPU holds (a register's) behind recorded GPU work: one device fill.
     pub(super) fn dma_fill_in_stream(&mut self, l: &Arc<dyn LiveCp>, dst: u64, value: u32, dwords: u64) {
         if let Err(why) = l.fill(dst, value, dwords * 4) {
-            self.skips.note(why);
+            self.note_skip(why);
         }
     }
 }

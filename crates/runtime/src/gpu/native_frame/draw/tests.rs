@@ -6985,5 +6985,6 @@ fn allwhy_a_predicated_draw_also_names_unset_instances_and_keeps_its_verdict() {
     let baseline = run(true, false);
     assert_eq!(strict.0.refused(), 1);
     assert_eq!(strict.0.total(), 2);
+    assert_eq!(strict, run(false, true));
     assert_eq!(baseline, run(true, true));
 }

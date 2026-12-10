@@ -23,7 +23,7 @@
 
 use super::*;
 
-impl NativeImages {
+impl<D: ImageDiagnostics> NativeImages<D> {
     /// The image at `base` made again viewable as its format's sRGB twin, its contents carried over on the GPU (see the module doc). Ok with
     /// nothing changed where the image cannot be (or need not be) made so: the caller's `degamma_view_format` names the refusal. `Err`: the
     /// image is bound as a render target by the current command (`surface_alias`), or a Vulkan call failed (`image_create`).

@@ -10,7 +10,7 @@
 
 use super::*;
 
-impl NativeImages {
+impl<D: ImageDiagnostics> NativeImages<D> {
     /// A surface that is only a copy of the bytes it was made from: a texture, made from the guest's memory, that no recorded
     /// command wrote, that native did not make, that no command of an earlier frame wrote and that no writer tried to write. Its
     /// contents are the guest's bytes of then and nothing else, so an event naming its memory makes it stale and rebuilding it is

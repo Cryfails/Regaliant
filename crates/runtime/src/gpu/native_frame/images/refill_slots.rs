@@ -26,7 +26,7 @@ fn bindless_views() -> Vec<ViewInfo> {
     bindless::existing().map(|t| t.slot_views().into_iter().map(|(_, v)| v).collect()).unwrap_or_default()
 }
 
-impl NativeImages {
+impl<D: ImageDiagnostics> NativeImages<D> {
     /// A recorded write `r` over the memory of a stencil plane a depth image holds: the plane is marked. True when one was.
     pub(super) fn refill_mark_stencil(&mut self, r: GuestRange) -> bool {
         if self.stencil_of.is_empty() {

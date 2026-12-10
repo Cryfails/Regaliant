@@ -343,7 +343,7 @@ pub(super) fn copy_of(r: &Region, aspect: vk::ImageAspectFlags) -> vk::BufferIma
         .image_extent(vk::Extent3D { width: r.width, height: r.height, depth: r.depth })
 }
 
-impl NativeImages {
+impl<D: ImageDiagnostics> NativeImages<D> {
     pub(super) fn refuse_map_copy(&mut self, io: &mut Io<'_>, base: u64, why: &'static str) {
         let e = &self.surfaces[&base];
         io.holes.hole(Hole {

@@ -345,7 +345,7 @@ pub struct DepthClearJob {
     pub(super) value: metaclear::DepthClear,
 }
 
-impl NativeImages {
+impl<D: ImageDiagnostics> NativeImages<D> {
     pub(super) fn observe_target_bind(&self, arena: &dyn Arena, rec: &dyn Recorder, regs: &Regs, slot: Option<u32>, locations: Option<bool>, evidence: &mut super::super::issue::allwhy::Evidence) {
         let target = match slot {
             Some(slot) => color_target_spec(regs, slot),
@@ -574,7 +574,7 @@ pub(super) fn stencil_desc(t: &TargetSpec) -> SurfaceDesc {
     }
 }
 
-impl NativeImages {
+impl<D: ImageDiagnostics> NativeImages<D> {
     pub(super) fn remember(&mut self, s: Surface, written: bool) -> Surface {
         if let Some(e) = self.surfaces.get_mut(&s.base) {
             if written {

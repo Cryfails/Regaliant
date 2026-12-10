@@ -170,7 +170,7 @@ fn a_view_of_one_purpose_is_not_the_view_of_another() {
     let mut store = NativeImages::new();
     let mut sink = Sink;
     // The colour image of a plain 256x256 RGBA8 T#: sampled and storage are both in its usage (Vulkan requires both of this format).
-    let usage = NativeImages::usage_of(vk::Format::R8G8B8A8_UNORM, false);
+    let usage = NativeImages::<NoDiag>::usage_of(vk::Format::R8G8B8A8_UNORM, false);
     if !usage.contains(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::COLOR_ATTACHMENT) {
         eprintln!("a_view_of_one_purpose_is_not_the_view_of_another skipped: the device lacks sampled, storage or colour use of RGBA8 ({usage:?})");
         return;
@@ -202,7 +202,7 @@ fn a_view_of_one_purpose_is_not_the_view_of_another() {
         assert!(usage.contains(usage_of_purpose(k.purpose)), "{:?} is not in the image's usage {usage:?}", k.purpose);
     }
     // A depth image: its depth-attachment view and a sampled view of the same description are two views.
-    let depth_usage = NativeImages::usage_of(vk::Format::D32_SFLOAT, true);
+    let depth_usage = NativeImages::<NoDiag>::usage_of(vk::Format::D32_SFLOAT, true);
     let depth = store.target(&mut rig.io(&mut sink), depth_target(B, vk::Format::D32_SFLOAT), Made::Depth, None, None).unwrap();
     let attach_key = *store.surfaces[&B].views.keys().next().expect("the attachment key");
     assert_eq!(attach_key.purpose, Purpose::Depth);

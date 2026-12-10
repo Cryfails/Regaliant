@@ -12,6 +12,77 @@ use std::sync::Arc;
 
 const BASE: u64 = 0x10_0000;
 
+#[test]
+fn allwhy_completes_only_real_binds_and_recorded_refill_cells() {
+    use crate::gpu::native_frame::issue::allwhy::{Evidence, ImageWork};
+    let mut store = NativeImages::<ImageDiagnosticsOn>::with_diagnostics();
+    let t = good();
+    let works = [
+        ImageWork::Texture(t, false), ImageWork::Texture(t, true),
+        ImageWork::Target(Some(0)), ImageWork::Target(Some(7)), ImageWork::Target(None),
+        ImageWork::Refill(BASE, 0, 0), ImageWork::Refill(BASE, 1, 2),
+    ];
+    store.note_bind(0, || false, || panic!("a failed bind has no completion"));
+    store.stand_note("fixture", BASE, name::SURFACE_ALIAS);
+    store.note_bind(0, || true, || panic!("a substitute does not prove strict bind work"));
+    store.note_refill(BASE, std::iter::empty);
+    assert!(store.ledger.diagnostics.completed.is_empty());
+    for work in works[..5].iter().copied() {
+        store.note_bind(2, || true, || work);
+    }
+    store.note_refill(BASE, || [(0, 0), (1, 2)].into_iter());
+    assert!(store.ledger.diagnostics.completed.iter().copied().eq(works));
+    let mut evidence = Evidence::default();
+    store.observe_image_writes(1, false, &mut evidence);
+    assert!(evidence.contains(name::SURFACE_ALIAS));
+    assert!(store.ledger.diagnostics.completed.is_empty());
+}
+
+#[test]
+fn allwhy_carries_only_history_of_the_retained_image_and_keeps_parked_shapes_separate() {
+    use crate::gpu::native_frame::compute::At;
+    use crate::gpu::native_frame::issue::allwhy::{Evidence, WriterRef};
+    let mut store = std::mem::ManuallyDrop::new(NativeImages::<ImageDiagnosticsOn>::with_diagnostics());
+    let shape = |handle| {
+        let mut e = entry(BASE, layout_of(27, 56, 256, 256, 3, 2), vk::Format::R8G8B8A8_UNORM, Made::Texture, 3, 2);
+        e.image = vk::Image::from_raw(handle);
+        e
+    };
+    let first = At { queue: 0, submit: 1, seq: 7, packet: 0x100 }.cmd();
+    let second = At { queue: 1, submit: 1, seq: 7, packet: 0x100 }.cmd();
+    store.surf_insert(BASE, shape(1));
+    store.observe_image_frame(6);
+    store.set_command(first);
+    store.refused_write_levels(BASE, 1, 1, (0, 1));
+    let first_rows = store.ledger.take_rows(BASE);
+    store.surf_insert(BASE, shape(2));
+    store.set_command(second);
+    store.refused_write_levels(BASE, 1, 1, (0, 1));
+    let second_rows = store.ledger.take_rows(BASE);
+    store.surf_insert(BASE, shape(1));
+    store.ledger.put_rows(BASE, first_rows);
+    assert_eq!(store.observed_refused_writers(BASE, 1, 1, (0, 2)), [first]);
+    drop(second_rows); // The shadowed shape is discarded.
+
+    let frame = |frame| FrameStart { frame, changed: Default::default(), prev: Default::default(), memory: Default::default() };
+    store.begin_frame(&frame(7));
+    store.observe_image_frame(7);
+    assert_eq!(store.observed_carried_writers(BASE, 1, 1, (0, 1)), [WriterRef { frame: 6, cmd: first }]);
+    assert!(store.observed_carried_writers(BASE, 1, 1, (1, 1)).is_empty());
+    store.set_command(first);
+    store.ledger.record_command_write(BASE, 1, 1, (0, 1), Must::Nothing);
+    store.observe_image_writes(first, true, &mut Evidence::default());
+    assert_eq!(store.observed_carried_writers(BASE, 1, 1, (0, 1)).len(), 1);
+
+    store.refused_write_levels(BASE, 1, 1, (1, 1));
+    store.surf_insert(BASE, shape(3));
+    store.begin_frame(&frame(8));
+    assert!(store.observed_carried_writers(BASE, 1, 1, (0, 2)).is_empty());
+    store.surfaces.clear();
+    // Nothing the store held was a device image. Allow the empty store to drop normally.
+    drop(std::mem::ManuallyDrop::into_inner(store));
+}
+
 struct Sink;
 impl HoleSink for Sink {
     fn hole(&mut self, _h: Hole) {}

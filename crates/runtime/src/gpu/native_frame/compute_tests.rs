@@ -1502,6 +1502,10 @@ mod seam_consumer {
         fn graphics(&self, _key: &GraphicsKey) -> Result<Arc<GraphicsProgram>, &'static str> {
             Err(hole::STORE_MISS)
         }
+
+        fn observe_compute(&self, id: &ComputeId, _: ComputeLookup<'_>) -> Result<CsProgram, &'static str> {
+            self.compute(id)
+        }
     }
 
     #[derive(Default)]
@@ -1513,7 +1517,7 @@ mod seam_consumer {
         }
     }
 
-    #[derive(Default)]
+    #[derive(Debug, Default, PartialEq)]
     struct GpuLog {
         blocks: Vec<Vec<u32>>,
         runs: Vec<(Vec<Desc>, Launch)>,
@@ -3603,6 +3607,69 @@ mod seam_consumer {
     /// The writer's V# (in its table at +0x800) pointed at `base`, `bytes` long.
     fn writer_over(t: &mut Rig, base: u64, bytes: u32) {
         put(&mut t.arena.bytes, TABLE + 0x800, &vsharp(base, bytes));
+    }
+
+    #[test]
+    fn allwhy_cascade_keeps_dispatch_outcomes_and_recording_for_both_execution_policies() {
+        use super::super::issue::allwhy::{Collect, ReplayDiagnostics, Totals, first_hole};
+        use super::super::issue::sched::Tally;
+
+        let run = |run_all, observe| {
+            let mut t = rig(vec![]);
+            writer_over(&mut t, BUFFER, 0x40);
+            t.store.0.remove(&hash_of(&WRITER));
+            t.unrun.run_all = run_all;
+            let mut totals = Totals::default();
+            let mut frame = Collect::start(&totals, 2);
+            let mut tally = Tally::default();
+            let mut verdicts = Vec::new();
+            let opcode = crate::hle::libs::agc_cmd::op::DISPATCH_DIRECT;
+            for (seq, code, table) in [(1, WRITER_AT, TABLE + 0x800), (2, READER_AT, TABLE), (3, READER_AT, TABLE)] {
+                if seq == 3 {
+                    put(&mut t.arena.bytes, TABLE, &vsharp(BUFFER + 0x80, 64));
+                }
+                let writer = seq == 1;
+                let packet = DispatchPacket { predicated: writer, ..direct_packet([1, 1, 1], 0) };
+                let program = if writer { hash_of(&WRITER) } else { hash_of(&READER) };
+                let at = At { queue: if writer { 0 } else { 1 }, seq, packet: MEM + 4 * seq, ..at() };
+                t.unrun.cmd = at.cmd();
+                let start = t.holes.0.len();
+                let verdict = if observe {
+                    frame.update_writes(&t.unrun.log);
+                    let evidence = frame.start(at, opcode);
+                    let mut cx = Ctx::replay(Io { arena: &t.arena, rec: &mut t.rec, holes: &mut t.holes }, &mut t.images, &t.store, &mut t.unrun);
+                    let v = t.c.dispatch_observed(&at, &packet, program, &regs_for(code, table), &mut cx, evidence);
+                    let newly_named = &t.holes.0[start..];
+                    evidence.actual_holes(at, newly_named);
+                    frame.finish(at, opcode, v, first_hole(newly_named, at, v), t.unrun.taint.is_tainted(at.cmd()), false);
+                    v
+                } else {
+                    t.dispatch_at(&at, &packet, program, &regs_for(code, table))
+                };
+                tally.note_taint(verdict, t.unrun.taint.is_tainted(at.cmd()));
+                verdicts.push(verdict);
+            }
+            if observe {
+                frame.include_actual_holes(&t.holes.0);
+                let report = Collect::finish(frame, &mut totals).unwrap();
+                assert!(report.contains(&format!("strict:{:?}", refusal::STORE_MISS)), "{report}");
+                assert!(report.contains(&format!("root:{:?}", refusal::PREDICATION_UNPROVEN)), "{report}");
+                assert!(totals.text().contains(&format!("root_writer {:?}", refusal::PREDICATION_UNPROVEN)));
+            }
+            let named = t.holes.0.iter().map(ToString::to_string).collect::<Vec<_>>();
+            let legacy = t.holes.1.iter().map(|r| (r.first_text(), r.text())).collect::<Vec<_>>();
+            let gpu = std::mem::take(&mut *t.gpu.lock());
+            (verdicts, tally, named, legacy, t.unrun.log, t.unrun.taint, t.images.launch_notes, t.rec.log, gpu)
+        };
+
+        for run_all in [false, true] {
+            let ordinary = run(run_all, false);
+            assert_eq!(ordinary.0[0], Verdict::Skip(refusal::PREDICATION_UNPROVEN));
+            assert_eq!(ordinary.0[2], Verdict::Done);
+            assert_eq!(ordinary.1.refused(), if run_all { 1 } else { 2 });
+            assert_eq!(ordinary.1.tainted, u64::from(run_all));
+            assert_eq!(ordinary, run(run_all, true));
+        }
     }
 
     #[test]

@@ -11,6 +11,7 @@
 
 #[path = "effects_dma.rs"]
 mod dma_stream;
+pub(super) use dma_stream::DMA_DATA_SAS_IGNORED_WITH_SRC_SEL_L2;
 #[cfg(test)]
 #[path = "effects_dma_tests.rs"]
 mod dma_stream_tests;
@@ -784,7 +785,7 @@ pub(super) fn compare(func: u32, value: u64, reference: u64) -> bool {
     }
 }
 
-impl Reader {
+impl<D: super::issue::allwhy::ReplayDiagnostics> Reader<D> {
     /// The memory readers here are COPY_DATA (rd32/rd64), DMA_DATA (rd32 or copy), WAIT_REG_MEM
     /// (rd32/rd64 via the wait path), and REWIND (rd32). This file has no Host::view caller.
     pub(super) fn before_cpu_read(&mut self, addr: u64, len: u64) -> bool {
@@ -854,7 +855,7 @@ impl Reader {
             } else {
                 let r = l.stream_words(&words, label)?;
                 if let Some(n) = r.refused {
-                    self.skips.note(n);
+                    self.note_skip(n);
                 }
                 from = r.recorded;
                 if from == words.len() {
@@ -866,7 +867,7 @@ impl Reader {
         let batch = s.write_words_noted(slot, rest.clone(), if from == 0 { label } else { None }, bulk)?;
         if let (Some(l), Some(b)) = (&self.live, batch) {
             if let Err(n) = l.cpu_words(&rest, b, also_stream) {
-                self.skips.note(n);
+                self.note_skip(n);
             }
         }
         Ok(())
@@ -878,7 +879,7 @@ impl Reader {
         // CmdUtil::BuildWriteDataInternal encodes the core plus the transfer count. The encoding alone
         // gives no execution or confirmation rule for zero transfers. The AGC emitter sends no packet.
         if n == 3 {
-            self.skips.note(name::WRITE_DATA_ZERO_TRANSFER_UNPROVEN);
+            self.note_skip(name::WRITE_DATA_ZERO_TRANSFER_UNPROVEN);
             return;
         }
         let c = p(0);
@@ -891,20 +892,20 @@ impl Reader {
         // an effect behind the queue's batch is read only after it has published), cache_policy 26:25 (lru, stream, noa, bypass: all four
         // defined cache hints), engine_sel 31:30 (0 micro_engine, 1 prefetch_parser; 2 and 3 are not defined). None of them changes the words written.
         if c >> 30 > 1 {
-            self.skips.note_detail(name::CP_ENGINE_SEL_UNDEFINED, crate::hle::libs::agc_cmd::op::WRITE_DATA);
+            self.note_skip_detail(name::CP_ENGINE_SEL_UNDEFINED, crate::hle::libs::agc_cmd::op::WRITE_DATA);
             return;
         }
         // PAL `PM4_ME_WRITE_DATA` ordinal3 for a memory destination: reserved3 1:0 below dst_mem_addr_lo 31:2: a reserved bit set writes nothing.
         // Cost: one AND per WRITE_DATA.
         if matches!(dst, 1 | 2 | 5) && p(1) & 3 != 0 {
-            self.skips.note(name::WRITE_DATA_ADDRESS_RESERVED_BITS);
+            self.note_skip(name::WRITE_DATA_ADDRESS_RESERVED_BITS);
             return;
         }
         match dst {
             1 | 2 | 5 => {
                 let len = 4 * count;
                 if !self.host.mapped(a, len) {
-                    self.skips.note(name::WRITE_DATA_OUTSIDE_MEMORY);
+                    self.note_skip(name::WRITE_DATA_OUTSIDE_MEMORY);
                     return;
                 }
                 if let Some((s, slot)) = self.spine.clone() {
@@ -956,7 +957,7 @@ impl Reader {
                 }
             }
             0 => self.write_data_register(a, count, no_incr, p),
-            other => self.skips.note_detail(name::WRITE_DATA_DST_UNSUPPORTED, other),
+            other => self.note_skip_detail(name::WRITE_DATA_DST_UNSUPPORTED, other),
         }
     }
 
@@ -966,19 +967,19 @@ impl Reader {
         // payload DWORD per write. For dst_mmreg_addr, AMD's gfx_v10_0_write_data_to_reg
         // emits a DWORD register index, so an increment advances one register.
         if a > u64::from(REG_FIELD_MASK) {
-            self.skips.note_detail(name::REG_BEYOND_FILE, 2);
+            self.note_skip_detail(name::REG_BEYOND_FILE, 2);
             return;
         }
         let first = a as u32;
         // The former context/UCONFIG byte aliases have no packet encoding.
         // An overlapping SH byte address is a valid context DWORD index here.
         if first >= CTX_BASE && reg_in_windows(first) {
-            self.skips.note(name::WRITE_DATA_REGISTER_ADDRESS_FORM_UNPROVEN);
+            self.note_skip(name::WRITE_DATA_REGISTER_ADDRESS_FORM_UNPROVEN);
             return;
         }
         let address = 4 * first;
         if !reg_in_windows(address) {
-            self.skips.note_detail(name::REG_BEYOND_FILE, 2);
+            self.note_skip_detail(name::REG_BEYOND_FILE, 2);
             return;
         }
         let step = if no_incr { 0 } else { 4 };
@@ -991,7 +992,7 @@ impl Reader {
                 UC_BASE + 4 * UC_DWORDS as u32
             };
             if count > u64::from((end - address) / 4) {
-                self.skips.note_detail(name::REG_BEYOND_FILE, 2);
+                self.note_skip_detail(name::REG_BEYOND_FILE, 2);
                 return;
             }
         }
@@ -1004,9 +1005,9 @@ impl Reader {
     #[cold]
     fn note_unproven_reg_read(&mut self, address: u32) {
         if let Some(reason) = self.regs.clear_conflict_at(address) {
-            self.skips.note(reason);
+            self.note_skip(reason);
         } else {
-            self.skips.note_detail(super::regs::regvalid::REGISTER_UNWRITTEN, address);
+            self.note_skip_detail(super::regs::regvalid::REGISTER_UNWRITTEN, address);
         }
     }
 
@@ -1024,16 +1025,16 @@ impl Reader {
         // PAL `PM4_ME_COPY_DATA` ordinal2: src_cache_policy, dst_cache_policy (all four values defined cache hints), wr_confirm 20 (0 or 1) and
         // engine_sel 31:30 (0 micro_engine, 1 prefetch_parser; 2 and 3 undefined); pq_exe_status 29 is the compute engine's phase update.
         if c >> 30 > 1 {
-            self.skips.note_detail(name::CP_ENGINE_SEL_UNDEFINED, crate::hle::libs::agc_cmd::op::COPY_DATA);
+            self.note_skip_detail(name::CP_ENGINE_SEL_UNDEFINED, crate::hle::libs::agc_cmd::op::COPY_DATA);
             return;
         }
         if (c >> 29) & 1 != 0 {
-            self.skips.note(name::COPY_DATA_PQ_EXE_STATUS);
+            self.note_skip(name::COPY_DATA_PQ_EXE_STATUS);
             return;
         }
         // PAL `ME_COPY_DATA_count_sel_enum` 1 (64 bits) with `ME_COPY_DATA_dst_sel_enum` 0 (a memory mapped register): no register-pair form is defined.
         if wide && dst == 0 {
-            self.skips.note(name::COPY_DATA_WIDE_REGISTER);
+            self.note_skip(name::COPY_DATA_WIDE_REGISTER);
             return;
         }
         // PAL `PM4_ME_COPY_DATA`: a memory source (src_sel 1, 2) is `src_32b_addr_lo` (reserved 1:0) for count_sel 32 bits of data and `src_64b_addr_lo`
@@ -1041,25 +1042,25 @@ impl Reader {
         // Cost: two ANDs per COPY_DATA.
         let reserved = if wide { 7 } else { 3 };
         if (matches!(src, 1 | 2) && p(1) & reserved != 0) || (matches!(dst, 1 | 2 | 5) && p(3) & reserved != 0) {
-            self.skips.note(name::COPY_DATA_ADDRESS_RESERVED_BITS);
+            self.note_skip(name::COPY_DATA_ADDRESS_RESERVED_BITS);
             return;
         }
         if matches!(src, 1 | 2) && !self.host.mapped(src_v, if wide { 8 } else { 4 }) {
-            self.skips.note(name::COPY_DATA_SRC_UNREADABLE);
+            self.note_skip(name::COPY_DATA_SRC_UNREADABLE);
             return;
         }
         if !matches!(src, 0 | 1 | 2 | 5 | 9 | 10) {
             // GDS, performance counters and atomic returns: no value is proven for them; nothing is written.
-            self.skips.note_detail(name::COPY_DATA_SRC_UNSUPPORTED, src);
+            self.note_skip_detail(name::COPY_DATA_SRC_UNSUPPORTED, src);
             return;
         }
         if src == 0 {
             if occlusion_counter_reg(src_v as u32) {
-                self.skips.note(name::OCCLUSION_COUNTER_NOT_MEASURED);
+                self.note_skip(name::OCCLUSION_COUNTER_NOT_MEASURED);
                 return;
             }
             if !reg_in_windows(src_v as u32) {
-                self.skips.note_detail(name::REG_BEYOND_FILE, 3);
+                self.note_skip_detail(name::REG_BEYOND_FILE, 3);
                 return;
             }
         }
@@ -1079,12 +1080,12 @@ impl Reader {
             if matches!(src, 1 | 2) && matches!(dst, 1 | 2 | 5) {
                 let bytes = if wide { 8 } else { 4 };
                 if !self.host.mapped(dst_a, bytes) {
-                    self.skips.note(name::COPY_DATA_DST_OUTSIDE_MEMORY);
+                    self.note_skip(name::COPY_DATA_DST_OUTSIDE_MEMORY);
                     return;
                 }
                 self.book.note_block_write(dst_a, bytes);
                 if let Err(n) = l.copy(dst_a, src_v, bytes) {
-                    self.skips.note(n);
+                    self.note_skip(n);
                 }
                 return;
             }
@@ -1112,7 +1113,7 @@ impl Reader {
             1 | 2 | 5 => {
                 let bytes = if wide { 8 } else { 4 };
                 if !self.host.mapped(dst_a, bytes) {
-                    self.skips.note(name::COPY_DATA_DST_OUTSIDE_MEMORY);
+                    self.note_skip(name::COPY_DATA_DST_OUTSIDE_MEMORY);
                     return;
                 }
                 self.book.note_block_write(dst_a, bytes);
@@ -1134,10 +1135,10 @@ impl Reader {
             }
             0 => {
                 if !self.regs.write_by_addr(dst_a as u32, value as u32) {
-                    self.skips.note_detail(name::REG_BEYOND_FILE, 2);
+                    self.note_skip_detail(name::REG_BEYOND_FILE, 2);
                 }
             }
-            other => self.skips.note_detail(name::COPY_DATA_DST_UNSUPPORTED, other),
+            other => self.note_skip_detail(name::COPY_DATA_DST_UNSUPPORTED, other),
         }
     }
 
@@ -1159,7 +1160,7 @@ impl Reader {
         // `src_addr_using_l2` (3): the source is a memory address read through L2 and `sas` (the source address space of `src_addr_using_sas`)
         // is not read: the packet is the memory copy, counted. Two compares per packet.
         if src_sel == 3 && sas {
-            self.skips.note(dma_stream::DMA_DATA_SAS_IGNORED_WITH_SRC_SEL_L2);
+            self.note_skip(dma_stream::DMA_DATA_SAS_IGNORED_WITH_SRC_SEL_L2);
             sas = false;
         }
         // PAL `PM4_ME_DMA_DATA` ordinal2: engine_sel 0, src_indirect 1, dst_indirect 2, src_cache_policy 14:13, dst_cache_policy 26:25 (all four
@@ -1174,7 +1175,7 @@ impl Reader {
             let dst_is_memory = !das && (dst_sel == 0 || dst_sel == 3);
             let (src_ind, dst_ind) = (c1 & 2 != 0, c1 & 4 != 0 && dst_is_memory);
             if src_ind && !src_is_address {
-                self.skips.note(name::DMA_DATA_INDIRECT_NOT_ADDRESS);
+                self.note_skip(name::DMA_DATA_INDIRECT_NOT_ADDRESS);
                 return;
             }
             if src_ind || dst_ind {
@@ -1183,11 +1184,11 @@ impl Reader {
                 let base = match self.indirect_data_base[compute_type as usize] {
                     DataBase::Set(base) => base,
                     DataBase::Absent => {
-                        self.skips.note(name::DMA_DATA_INDIRECT_NO_BASE);
+                        self.note_skip(name::DMA_DATA_INDIRECT_NO_BASE);
                         return;
                     }
                     DataBase::Unrecorded => {
-                        self.skips.note(name::DMA_DATA_INDIRECT_BASE_NOT_IN_SEED);
+                        self.note_skip(name::DMA_DATA_INDIRECT_BASE_NOT_IN_SEED);
                         return;
                     }
                 };
@@ -1197,14 +1198,14 @@ impl Reader {
                 if dst_ind {
                     dst = dst.wrapping_add(base);
                 }
-                self.skips.note(name::DMA_DATA_INDIRECT_FROM_BASE5);
+                self.note_skip(name::DMA_DATA_INDIRECT_FROM_BASE5);
             }
         }
         if bytes == 0 {
             return;
         }
         if dst_sel == 1 || das {
-            self.skips.note(name::DMA_DATA_DST_REGISTER_OR_GDS);
+            self.note_skip(name::DMA_DATA_DST_REGISTER_OR_GDS);
             if das && dst_sel != 1 {
                 // PAL `PM4_ME_DMA_DATA` ordinal7 `das` 1 is a register destination (`daic` holds its address): the write is not carried out, so
                 // the registers it names (a byte address or an MMIO dword offset, as `write_by_addr` takes them) are no longer proven.
@@ -1224,12 +1225,12 @@ impl Reader {
         }
         // The source side checked against the PAL layout (`effects_dma.rs`): a form no source defines is named before anything is waited on or written.
         if let Some(why) = dma_stream::refuse_form(src_sel, sas, bytes, saic, daic) {
-            self.skips.note(why);
+            self.note_skip(why);
             return;
         }
         let dst_len = if daic { 4 } else { bytes };
         if !self.host.mapped(dst, dst_len) {
-            self.skips.note(name::DMA_DATA_DST_OUTSIDE_MEMORY);
+            self.note_skip(name::DMA_DATA_DST_OUTSIDE_MEMORY);
             return;
         }
         // The destination range is written only after a pending effect of the queue that writes it has published (a label an earlier RELEASE_MEM or
@@ -1255,7 +1256,7 @@ impl Reader {
                 } else if let Some(l) = &live {
                     // Behind recorded GPU work: in the stream, at its place.
                     if let Err(n) = l.fill(dst, v, bytes / 4 * 4) {
-                        self.skips.note(n);
+                        self.note_skip(n);
                     }
                 } else {
                     self.host.fill32(dst, v, bytes / 4);
@@ -1265,13 +1266,13 @@ impl Reader {
                 self.counts.copies += 1;
                 let src_len = if saic { 4 } else { bytes };
                 if !self.host.mapped(src, src_len) {
-                    self.skips.note(name::DMA_DATA_SRC_OUTSIDE_MEMORY);
+                    self.note_skip(name::DMA_DATA_SRC_OUTSIDE_MEMORY);
                     return;
                 }
                 if let (Some(l), false, false) = (&live, saic, daic) {
                     // A plain copy behind recorded GPU work: in the stream, not read and written by the CPU ahead of it.
                     if let Err(n) = l.copy(dst, src, bytes) {
-                        self.skips.note(n);
+                        self.note_skip(n);
                     }
                     return;
                 }
@@ -1311,16 +1312,16 @@ impl Reader {
             _ => {
                 // A register source (`sas`; GDS and the other forms were refused above by `refuse_form`): named, and the register file's value is written.
                 self.counts.copies += 1;
-                self.skips.note(name::DMA_DATA_SRC_REGISTER_OR_GDS);
+                self.note_skip(name::DMA_DATA_SRC_REGISTER_OR_GDS);
                 if !sas {
                     return;
                 }
                 if occlusion_counter_reg(src as u32) {
-                    self.skips.note(name::OCCLUSION_COUNTER_NOT_MEASURED);
+                    self.note_skip(name::OCCLUSION_COUNTER_NOT_MEASURED);
                     return;
                 }
                 if !reg_in_windows(src as u32) {
-                    self.skips.note_detail(name::REG_BEYOND_FILE, 3);
+                    self.note_skip_detail(name::REG_BEYOND_FILE, 3);
                     return;
                 }
                 if !self.regs.proven_addr(src as u32) {
@@ -1365,7 +1366,7 @@ impl Reader {
         // packet), cache_policy 26:25. Another event_index has no layout: the packet is named and not carried out.
         let event_index = (p(0) >> 8) & 0xF;
         if event_index != 5 && event_index != 6 {
-            self.skips.note_detail(name::RELEASE_MEM_EVENT_INDEX_UNMODELLED, event_index);
+            self.note_skip_detail(name::RELEASE_MEM_EVENT_INDEX_UNMODELLED, event_index);
             return;
         }
         let data_cntl = p(1);
@@ -1377,7 +1378,7 @@ impl Reader {
         self.counts.release_mem += 1;
         self.release_kinds[(data_sel * 8 + int_sel) as usize] += 1;
         if data_sel > 4 {
-            self.skips.note(name::RELEASE_MEM_GDS_DATA);
+            self.note_skip(name::RELEASE_MEM_GDS_DATA);
         }
         // PAL `ME_RELEASE_MEM_data_sel_enum`: 3 send_gpu_clock_counter and 4 send_system_clock_counter (Linux `nvd.h`: "4 - send 64bit sys counter value"): both a
         // device timestamp in the batch's command buffer (`gamestamp`). On a Navi+ part the system clock is the RLC reference clock, the GPU clock's own 100 MHz
@@ -1387,12 +1388,12 @@ impl Reader {
         // memory_controller and 1 tc_l2 write the memory; 2 and 3 are GFX11 queue write pointer forms.
         let int_sel_ok = !matches!(int_sel, 5..=7);
         if !int_sel_ok {
-            self.skips.note_detail(name::RELEASE_MEM_INT_SEL_UNMODELLED, int_sel);
+            self.note_skip_detail(name::RELEASE_MEM_INT_SEL_UNMODELLED, int_sel);
         }
         let dst_sel = (p(1) >> 16) & 3;
         let dst_ok = dst_sel < 2;
         if !dst_ok {
-            self.skips.note_detail(name::RELEASE_MEM_DST_SEL_UNMODELLED, dst_sel);
+            self.note_skip_detail(name::RELEASE_MEM_DST_SEL_UNMODELLED, dst_sel);
         }
         // PAL `PM4_ME_RELEASE_MEM` ordinal4: address_lo_32b (reserved 1:0) and address_lo_64b (reserved 2:0). The packet writes a 32-bit word for data_sel 1
         // and a 64-bit value for 2 and 3: the 32-bit layout's reserved bits (1:0) are reserved in both layouts and are refused for every write; bit 2 is
@@ -1401,7 +1402,7 @@ impl Reader {
         let reserved = if data_sel == 2 { 7 } else { 3 };
         let addr_ok = !matches!(data_sel, 1..=4) || p(2) & reserved == 0;
         if !addr_ok && dst_ok {
-            self.skips.note(name::RELEASE_MEM_ADDRESS_RESERVED_BITS);
+            self.note_skip(name::RELEASE_MEM_ADDRESS_RESERVED_BITS);
         }
         let write = matches!(data_sel, 1..=4) && dst_ok && addr_ok;
         if let Some((s, slot)) = self.spine.clone() {
@@ -1410,7 +1411,7 @@ impl Reader {
             let mut effects = Vec::new();
             if write {
                 if !self.host.mapped(a, 8) {
-                    self.skips.note(name::RELEASE_MEM_OUTSIDE_MEMORY);
+                    self.note_skip(name::RELEASE_MEM_OUTSIDE_MEMORY);
                     return;
                 }
                 match data_sel {
@@ -1428,7 +1429,7 @@ impl Reader {
                         self.count_clock_stamp(data_sel == 4, false);
                         match self.live.as_ref().map_or(Err(super::gamestamp::name::NOT_MEASURED), |l| l.stamp(false)) {
                             Ok(at) => effects.push(Effect::Stamp { addr: a, at, wide: true }),
-                            Err(n) => self.skips.note(n),
+                            Err(n) => self.note_skip(n),
                         }
                     }
                 }
@@ -1452,7 +1453,7 @@ impl Reader {
         }
         if write {
             if !self.host.mapped(a, 8) {
-                self.skips.note(name::RELEASE_MEM_OUTSIDE_MEMORY);
+                self.note_skip(name::RELEASE_MEM_OUTSIDE_MEMORY);
                 return;
             }
             match data_sel {
@@ -1470,7 +1471,7 @@ impl Reader {
                 }
                 // 3 and 4: the title's GPU timestamp: no device stream measures it here, named, not written.
                 _ => {
-                    self.skips.note(super::gamestamp::name::NOT_MEASURED);
+                    self.note_skip(super::gamestamp::name::NOT_MEASURED);
                     self.counts.timestamps += 1;
                     self.count_clock_stamp(data_sel == 4, false);
                 }
@@ -1539,7 +1540,7 @@ impl Reader {
                     self.skip_wait(a, name::WAIT_OP_COND_NOT_ME);
                     return Flow::Next;
                 }
-                self.skips.note(name::WAIT_OP_COND_AS_WAIT);
+                self.note_skip(name::WAIT_OP_COND_AS_WAIT);
             }
         }
         if engine > 1 || (engine == 1 && self.compute) {
@@ -1558,20 +1559,20 @@ impl Reader {
             }
             let (r1, r2) = ((a as u32) & REG_FIELD_MASK, ((a >> 32) as u32) & REG_FIELD_MASK);
             if !self.regs.write_by_addr(r1, reference as u32) {
-                self.skips.note_detail(name::REG_BEYOND_FILE, 2);
+                self.note_skip_detail(name::REG_BEYOND_FILE, 2);
                 return Flow::Next;
             }
-            self.skips.note(name::WAIT_OP_WRITE_REG_AS_WRITE_WAIT);
+            self.note_skip(name::WAIT_OP_WRITE_REG_AS_WRITE_WAIT);
             a = reg_byte_addr(r2) as u64;
         }
         let mem = space == 1;
         if !mem {
             if occlusion_counter_reg(a as u32) {
-                self.skips.note(name::OCCLUSION_COUNTER_NOT_MEASURED);
+                self.note_skip(name::OCCLUSION_COUNTER_NOT_MEASURED);
                 return Flow::Next;
             }
             if !reg_in_windows(a as u32) {
-                self.skips.note_detail(name::REG_BEYOND_FILE, 3);
+                self.note_skip_detail(name::REG_BEYOND_FILE, 3);
                 return Flow::Next;
             }
             if !self.regs.proven_addr(a as u32) {
@@ -1581,7 +1582,7 @@ impl Reader {
             }
             let v = self.regs.by_addr(a as u32) as u64;
             if !compare(func, v & mask, reference & mask) {
-                self.skips.note(name::WAIT_REG_UNMATCHED);
+                self.note_skip(name::WAIT_REG_UNMATCHED);
             }
             return Flow::Next;
         }
@@ -1664,7 +1665,7 @@ impl Reader {
             if self.skips.count(n) < 4 {
                 crate::warn!("native_frame[{}]: WAIT_REG_MEM at {:#x}: [{a:#x}] & {mask:#x} func {func} ref {reference:#x} not met after {} ms ({n}), value {value:#x}", self.name, self.cur_packet, waited / 1_000_000);
             }
-            self.skips.note(n);
+            self.note_skip(n);
         }
         Flow::Next
     }
@@ -1710,7 +1711,7 @@ impl Reader {
             self.counts.wait_ns += waited;
             self.in_wait_ns += waited;
             if r.as_ref().err() == Some(&ERR_FLIP_QUEUE_FULL) {
-                self.skips.note(name::FLIP_QUEUE_FULL_TIMEOUT);
+                self.note_skip(name::FLIP_QUEUE_FULL_TIMEOUT);
                 return;
             }
         }
@@ -1754,7 +1755,7 @@ impl Reader {
                     let words: Vec<String> = (0..n.min(9)).map(|k| format!("{:08x}", a(k))).collect();
                     crate::warn!("native_frame[{}]: flip of buffer {index} (handle {handle:#x}) failed ({error:#x}); packet at {:#x}: args {}", self.name, self.cur_packet, words.join(" "));
                 }
-                self.skips.note(name::FLIP_FAILED);
+                self.note_skip(name::FLIP_FAILED);
             }
         }
     }
@@ -1780,7 +1781,7 @@ impl Reader {
     /// A wait packet that is not carried out, by name; the walk goes on (`DS_HEAP_PROBE` records it with its queue).
     fn skip_wait(&mut self, a: u64, n: &'static str) {
         crate::heapprobe::wait_passed(self.spine.as_ref().map(|(_, slot)| *slot), a, n);
-        self.skips.note(n);
+        self.note_skip(n);
     }
 
     /// Lane S: WAIT_REG_MEM against guest memory, on the queue's timeline. A wait that cannot be met ends by name.
@@ -1809,7 +1810,7 @@ impl Reader {
                 }
                 // (`DS_HEAP_PROBE`: a relaxed flag read when off.)
                 crate::heapprobe::wait_passed(Some(slot), req.addr, n);
-                self.skips.note(n);
+                self.note_skip(n);
                 Flow::Next
             }
             WaitEnd::Shutdown => Flow::Stop,
@@ -1849,7 +1850,7 @@ impl Reader {
         self.counts.wait_ns += waited;
         self.in_wait_ns += waited;
         if !freed {
-            self.skips.note(name::DISPLAY_BUFFER_WAIT_TIMEOUT);
+            self.note_skip(name::DISPLAY_BUFFER_WAIT_TIMEOUT);
         }
         Flow::Next
     }

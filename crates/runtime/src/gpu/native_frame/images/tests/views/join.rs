@@ -29,7 +29,7 @@ const SWAPPED_DST: u32 = 5 | (4 << 3) | (6 << 6) | (7 << 9);
 const IDENTITY_RAW: [i32; 4] = [0; 4];
 
 fn rgba8_usable(what: &str) -> bool {
-    let usage = NativeImages::usage_of(vk::Format::R8G8B8A8_UNORM, false);
+    let usage = NativeImages::<NoDiag>::usage_of(vk::Format::R8G8B8A8_UNORM, false);
     let need = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::STORAGE;
     if !usage.contains(need) {
         eprintln!("{what} skipped: the device lacks sampled or storage use of RGBA8 ({usage:?})");
@@ -188,7 +188,7 @@ fn a_stored_cube_is_a_2d_array_view_of_its_faces() {
 fn a_target_reuses_a_texture_entry_of_the_same_family() {
     let what = "a_target_reuses_a_texture_entry_of_the_same_family";
     let Some(mut rig) = rig(what) else { return };
-    let usage = NativeImages::usage_of(vk::Format::R8G8B8A8_UNORM, false);
+    let usage = NativeImages::<NoDiag>::usage_of(vk::Format::R8G8B8A8_UNORM, false);
     if !usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED) {
         eprintln!("{what} skipped: the device lacks colour attachment use of RGBA8 ({usage:?})");
         return;
@@ -480,7 +480,7 @@ fn a_force_degamma_use_reads_the_image_through_its_srgb_twin() {
     let t = t_sharp(A, 1, 0, 0, IDENTITY_DST);
     let sample = ImageUses { sample: true, ..Default::default() };
     let degamma = ImageUses { degamma: true, ..sample };
-    let usage = NativeImages::usage_of(vk::Format::R8G8B8A8_UNORM, false);
+    let usage = NativeImages::<NoDiag>::usage_of(vk::Format::R8G8B8A8_UNORM, false);
     if store.srgb_pair_for(vk::Format::R8G8B8A8_UNORM, usage, false, false, (256, 256, 1, 1)).is_none() {
         eprintln!("{what} skipped: the device makes no RGBA8 image viewable as its sRGB twin ({:?})", store.srgb_limits);
         return;

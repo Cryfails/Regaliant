@@ -177,7 +177,7 @@ pub(super) fn plane_holes(pending: &[String], stencil: bool) -> impl Iterator<It
     })
 }
 
-impl NativeImages {
+impl<D: ImageDiagnostics> NativeImages<D> {
     /// Takes the image at `base` out of the store for good (its handles stay known to the recorder; the caller owns the
     /// entry): like [`NativeImages::retire`], which sends it to the graveyard, but the caller still needs it.
     pub(super) fn take_surface(&mut self, base: u64) -> Option<Entry> {

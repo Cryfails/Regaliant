@@ -460,7 +460,7 @@ fn device_free(placer: SharedPlacer) -> FreeFn {
     })
 }
 
-impl NativeImages {
+impl<D: ImageDiagnostics> NativeImages<D> {
     /// A texture was handed out (`texture_used`): it is the most recently used. A live store only.
     pub(super) fn stamp_use(&mut self, base: u64) {
         if self.live_retire {

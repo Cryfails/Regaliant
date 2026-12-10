@@ -4,7 +4,7 @@
 //! T# word it does not prove (resource level 0 outside the measured envelope, unread bits), for a plane a buffer write
 //! covered, or for a binding kind it does not bind. Under `--run-all` the replay wants every command to run, so that the
 //! next break shows. Each place that refuses checks `self.stand.on` (set only by `ImageStore::set_run_all`, which only the
-//! replay's `Session::set_run_all` calls) and makes a stand-in instead. A stand-in names itself (`stand_in:<name>`) and the
+//! replay's `Session::with_diagnostics` calls) and makes a stand-in instead. A stand-in names itself (`stand_in:<name>`) and the
 //! hole it covers in `State::notes`; the consumer notes both as taint reasons of its command, so the command and everything
 //! it writes is tainted for every later reader. Nothing here runs without `--run-all`: the strict path and the live game
 //! never set `on`.
@@ -101,11 +101,18 @@ fn plane(format: vk::Format, stencil: bool) -> (vk::ImageAspectFlags, u32) {
     (aspect, bytes.unwrap_or(0))
 }
 
-impl NativeImages {
+impl<D: ImageDiagnostics> NativeImages<D> {
     /// A stand-in was made: `stand_in:<name>` and the hole it covers, both about `addr`.
     pub(super) fn stand_note(&mut self, name: &str, addr: u64, hole: &str) {
-        self.stand.notes.push((format!("stand_in:{name}"), addr));
-        self.stand.notes.push((hole.to_string(), addr));
+        self.push_stand_note(format!("stand_in:{name}"), addr);
+        self.push_stand_note(hole.to_string(), addr);
+    }
+
+    fn push_stand_note(&mut self, kind: String, addr: u64) {
+        if D::ENABLED {
+            self.ledger.diagnostics.record(|out| out.taints.push(kind.clone()));
+        }
+        self.stand.notes.push((kind, addr));
     }
 
     /// The T# spec of a fetch. A T# word the strict decode refuses as not proven (a bit the decode does not read, a mip range
@@ -338,7 +345,7 @@ impl NativeImages {
             };
             let (entry, _, names) = self.build(io, &plan, false)?;
             for n in names {
-                self.stand.notes.push((n, t.base));
+                self.push_stand_note(n, t.base);
             }
             self.stand.side.insert(key, Side { entry, epoch: u64::MAX, copied: false });
         }

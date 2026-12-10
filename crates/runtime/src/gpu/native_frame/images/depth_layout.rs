@@ -381,7 +381,7 @@ impl DepthLayout {
     }
 }
 
-impl NativeImages {
+impl<D: ImageDiagnostics> NativeImages<D> {
     pub(super) fn invalidate_unknown_depth_writes(&mut self) {
         let bases: Vec<_> = self.surfaces.iter().filter_map(|(b, e)| e.depth_layout.is_some().then_some(*b)).collect();
         for base in bases {

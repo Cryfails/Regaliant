@@ -308,6 +308,14 @@ pub fn replay_main(args: &[String]) -> i32 {
 }
 
 fn replay(a: &ReplayArgs) -> Result<(), String> {
+    if a.run_all {
+        replay_with::<issue::allwhy::Collect, true>(a)
+    } else {
+        replay_with::<super::images::NoDiag, false>(a)
+    }
+}
+
+fn replay_with<D: issue::allwhy::ReplayDiagnostics, const RUN_ALL: bool>(a: &ReplayArgs) -> Result<(), String> {
     // The census tool: the image stores count the frame's guest-sync queries for its text (the game never asks, and then they count nothing).
     super::images::census_counts_on();
     super::stagedecode::census_ps_word_counts_on();
@@ -322,7 +330,7 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
         None if a.census || a.store_input.is_some() => vec![0],
         None => (0..save.meta.frames).collect(),
     };
-    if frames.is_empty() && a.run_all {
+    if frames.is_empty() && RUN_ALL {
         std::fs::create_dir_all(&a.out).map_err(|e| format!("{}: {e}", a.out.display()))?;
         return write_allwhy(a, &issue::allwhy::Totals::default().text());
     }
@@ -370,13 +378,13 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
     let headerless = shaders.as_ref().map_or_else(Vec::new, |s| super::issue::seam::ShaderStore::headerless_compute(s));
     let registry = Arc::new(issue::sched::SavedRegistry::unframed(host.clone(), headerless));
     if draws {
-        let mut images = super::images::NativeImages::new();
+        let mut images = super::images::NativeImages::<D::Images>::with_diagnostics();
         if !a.dump.is_empty() || a.compare_gimg {
             images.log_writers();
         }
         consumers.images = Box::new(images);
         let mut lane = if shared.is_some() { super::draw::DrawLane::live_shared(registry.clone()) } else { super::draw::DrawLane::live(registry.clone()) }.map_err(|e| format!("draw lane: {e}"))?;
-        lane.set_run_all(a.run_all);
+        lane.set_run_all(RUN_ALL);
         consumers.draw = Box::new(lane);
         if let Some(s) = &shaders {
             consumers.shaders = Box::new(s.clone());
@@ -387,10 +395,9 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
     // (nothing of the frame is mapped into this process), on each frame's own blocks.
     // The host's block memory takes the same inflate (the walk's first reads of a block then inflate nothing).
     host.set_adopt_inflated(true);
-    let session = issue::Session::new(&host, &frames, consumers, registry);
+    let session = issue::Session::<D, RUN_ALL>::with_diagnostics(&host, &frames, consumers, registry);
     host.set_adopt_inflated(false);
     let mut session = session.map_err(|e| format!("native issue: {e}"))?;
-    session.set_run_all(a.run_all);
     if !a.dump.is_empty() {
         session.set_dump(super::dump::DumpPlan { out: a.out.clone(), what: a.dump.clone() });
     }

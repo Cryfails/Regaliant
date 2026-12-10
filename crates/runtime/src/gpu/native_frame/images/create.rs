@@ -1,7 +1,7 @@
 use crate::gpu::native_frame::hostlife::vk_lost;
 use super::*;
 
-impl NativeImages {
+impl<D: ImageDiagnostics> NativeImages<D> {
     /// The families a new image is `CONCURRENT` over (`imagelife::sharing_families`; None: `EXCLUSIVE`), counted as made (`imagelife::note_made`).
     /// The live engine runs its compute queues on a family of their own where the device has one: an image used by queues of more than one
     /// family is `CONCURRENT` over exactly those families; the replay's one queue keeps `EXCLUSIVE`. Once for each image made.
@@ -44,7 +44,7 @@ impl NativeImages {
     }
 }
 
-impl NativeImages {
+impl<D: ImageDiagnostics> NativeImages<D> {
     /// Makes the image and fills it: clear and upload recorded through `io.rec`, holes named through `io.holes`.
     pub(super) fn create(&mut self, io: &mut Io<'_>, p: Plan) -> Result<(), &'static str> {
         let (entry, cleared, _) = self.build(io, &p, true)?;
@@ -780,7 +780,7 @@ impl NativeImages {
     }
 }
 
-impl NativeImages {
+impl<D: ImageDiagnostics> NativeImages<D> {
     /// Evaluate image creation's device offer without querying a create or a bind.
     pub(super) fn observe_create_request(&self, req: &Request, samples: u32, locations: bool, work: super::super::issue::allwhy::ImageWork,
         evidence: &mut super::super::issue::allwhy::Evidence) {

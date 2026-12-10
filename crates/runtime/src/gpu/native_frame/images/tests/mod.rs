@@ -8,6 +8,7 @@ mod target_spec;
 mod planes;
 mod ledger;
 mod upload;
+mod formats;
 mod fills;
 mod views;
 mod samplercap;

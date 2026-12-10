@@ -1384,6 +1384,7 @@ pub(super) type WbRanges = smallvec::SmallVec<[(u64, u64); 2]>;
 
 /// `alone_wb`'s ranges of a command's written ones (the pre-walk's too, `shadow::pre_stage`).
 pub(super) fn wb_filter(wranges: &[(u64, u64)]) -> WbRanges {
+    let _slab = walk_slab();
     let mut out = WbRanges::new();
     if !alone_wb_on() {
         return out;
@@ -1481,6 +1482,8 @@ fn note_writers(ranges: &[(u64, u64)], queue: u32) {
         }
     }
     let done = &done[..nd];
+    // (The writers' map lives long: never in a slab, `recslab`.)
+    let _p = crate::recslab::Pause::new();
     let mut g = ALONE_WRITERS.lock();
     let m = g.get_or_insert_with(HashMap::default);
     for &(b, lo, hi) in parts[..np].iter().chain(more.iter()) {
@@ -1762,6 +1765,8 @@ pub fn set_switch(name: &str, on: bool) -> Result<(), String> {
         "wwtax" => &AB_WW_TAX,
         "walkcore" => &super::shadow::AB_WALK_CORE,
         "recslab" => &super::shadow::AB_REC_SLAB,
+        "preslab" => &super::shadow::AB_PRE_SLAB,
+        "walkslab" => &AB_WALK_SLAB,
         "skipprogs" => &AB_SKIP_PROGS,
         "slowgpu" => &::native::exec::AB_SLOW_GPU,
         "skiploads" => &AB_SKIP_LOADS,
@@ -1770,7 +1775,7 @@ pub fn set_switch(name: &str, on: bool) -> Result<(), String> {
         "depthcmp" => &AB_DEPTHCMP,
         "hold" => &AB_HOLD,
         "recpar" => &AB_REC_PAR,
-        _ => return Err(format!("no switch {name} (hold, stretch, loadfilter, rereadcpu, recworker, arm, armcpu, slowexec, slowrec, slowwalk, leanwalk, takeruns, wwtax, walkcore, recslab, skipprogs, slowgpu, skiploads, skiptakes, nolock, depthcmp, recpar)")),
+        _ => return Err(format!("no switch {name} (hold, stretch, loadfilter, rereadcpu, recworker, arm, armcpu, slowexec, slowrec, slowwalk, leanwalk, takeruns, wwtax, walkcore, recslab, preslab, walkslab, skipprogs, slowgpu, skiploads, skiptakes, nolock, depthcmp, recpar)")),
     };
     v.store(on as u8, Ordering::Relaxed);
     SWITCH_GEN.fetch_add(1, Ordering::Relaxed);
@@ -3109,6 +3114,7 @@ fn fill_log(user: &[u32], el: Option<&FillElement>, groups: Groups) {
     }
     let v = crate::gpu::desc::Vsharp::decode(&user[0..4]);
     let key = (v.format as u32, v.stride, [user[4], user[5], user[6], user[7]]);
+    let _p = crate::recslab::Pause::new();
     let mut g = SEEN.lock();
     let seen = g.get_or_insert_with(HashSet::new);
     if seen.len() >= 40 || !seen.insert(key) {
@@ -3552,6 +3558,21 @@ pub static AB_LOAD_FILTER: std::sync::atomic::AtomicU8 = std::sync::atomic::Atom
 /// the records' workers write `DS_NATIVE_SLOW_REC_NS` (300) ns longer, each draw and dispatch the
 /// walk takes `DS_NATIVE_SLOW_WALK_NS` (300) ns longer. The rate's loss against the stage's added
 /// busy time tells how much of the stage's time is on the flip's path.
+/// `native set walkslab 0|1` (A/B; NATIVE-DESIGN.md 10 step 4, the front's allocator): the walk's
+/// blocks that leave with its ops (a draw's and a dispatch's lists, the item draws' joins, the
+/// packets' guest ops, the write-backs' ranges) from its slabs (`recslab`), the lister and the
+/// executor freeing them by one atomic decrement each; its own maps and the snapshots stay on the
+/// heap (`Pause`). On by default since 2026-12-10, with the pre-walk's (`preslab`): together +2.3%
+/// at window 2's spot (40 pairs, standard error 0.6; the walk 0.84 ms a flip lighter), each alone
+/// within the noise (NATIVE-FINDINGS.md 2026-12-10). `DS_NATIVE_WALK_SLAB=0` off.
+pub static AB_WALK_SLAB: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+/// The walk's slab scope while `walkslab` is on.
+#[inline]
+fn walk_slab() -> Option<crate::recslab::Scope> {
+    ::native::exec::ab(&AB_WALK_SLAB, || std::env::var("DS_NATIVE_WALK_SLAB").ok().as_deref() != Some("0")).then(|| crate::recslab::Scope::enter_as(3))
+}
+
 pub static AB_SLOW_EXEC: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 pub static AB_SLOW_REC: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 pub static AB_SLOW_WALK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -3747,6 +3768,12 @@ pub static AB_SKIP_TAKES: std::sync::atomic::AtomicU8 = std::sync::atomic::Atomi
 static LOADS_SKIPPED: AtomicU64 = AtomicU64::new(0);
 static TAKES_SKIPPED: AtomicU64 = AtomicU64::new(0);
 static BOUNDS_AT_PHASE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// The walk's commands' time so far (ns, `Front::stats.ns`), published at each submission's end
+/// for the A/B phases' lines.
+static WALK_CMD_NS: AtomicU64 = AtomicU64::new(0);
+/// The walk's time (`shadow::SUBMIT_NS`), its commands' and its waits for the records' lists
+/// (`shadow::LIST_WAITS`) at the last A/B phase's start.
+static WALK_AT_PHASE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// `native set nolock 0|1` (a bound, off by default, the picture perhaps wrong while on): the
 /// programs `DS_NATIVE_NOLOCK_PROGS` names (`<hash>+<hash>`; by default the six heaviest of the
@@ -6520,7 +6547,11 @@ fn op_box<T>(k: usize, local: &mut Vec<usize>, v: T) -> Box<T> {
             p.write(v);
             Box::from_raw(p)
         },
-        None => Box::new(v),
+        // (A box lives on in the pool: on the heap, `walkslab`.)
+        None => {
+            let _p = crate::recslab::Pause::new();
+            Box::new(v)
+        }
     }
 }
 
@@ -9457,6 +9488,7 @@ impl Front {
     /// The submission ends: its ops go to the executor.
     pub fn end(&mut self) {
         self.flush_takes();
+        WALK_CMD_NS.store(self.stats.ns, Ordering::Relaxed);
         self.stretch_start = 0;
         if self.dead || self.ops.is_empty() {
             self.ops.clear();
@@ -10121,6 +10153,7 @@ impl Front {
 
     #[allow(clippy::too_many_arguments)]
     fn dispatch_whole(&mut self, local: [u32; 3], rsrc2: u32, prog: &'static Prog, w: &'static Writer<'static>, pre: std::sync::Arc<super::shadow::PreRec>, groups: Groups, initiator: u32) {
+        let _slab = walk_slab();
         let out = &pre.outcome;
         let srcs = &pre.srcs;
         let (rec, user) = (&pre.rec, &pre.user);
@@ -10146,7 +10179,10 @@ impl Front {
         let ranges: &[(usize, u64, u64)] = &srcs.ranges;
         self.stats.ns_ranges += t_r.elapsed().as_nanos() as u64;
         if let Some(why) = why {
-            *self.stats.skipped.entry(why).or_insert(0) += 1;
+            {
+                let _p = crate::recslab::Pause::new();
+                *self.stats.skipped.entry(why).or_insert(0) += 1;
+            }
             // (Every frame drawn: each left-out program's first time, with why: the roots of what
             // the picture lacks and of the taint.)
             if continuous() && self.stats.left_out_logged.len() < 96 && self.stats.left_out_logged.insert((prog.hash, 0, why)) {
@@ -10352,7 +10388,9 @@ impl Front {
             }
         }
         if first_here {
-            self.rule.inputs.insert(prog.hash, (ins, ins_unreadable));
+            // (Kept for good: copied to the heap, `walkslab`.)
+            let _p = crate::recslab::Pause::new();
+            self.rule.inputs.insert(prog.hash, (ins.clone(), ins_unreadable));
         }
         // (`exec_takes`: the pages its record's load words come from, taken with its ranges, so
         // that the mirror holds the CPU's words beside the GPU's when they are copied from it.)
@@ -10665,6 +10703,7 @@ impl Front {
     }
 
     fn draw_end_inner(&mut self, from: Option<(&::native::pm4::Regs, &::native::pm4::DrawState, &::native::pm4::Command)>, planned: Option<Result<super::draws::Plan, &'static str>>) {
+        let _slab = walk_slab();
         let regs = from.map(|f| f.0);
         let stages = std::mem::take(&mut self.stages);
         if !self.active() {
@@ -10715,7 +10754,10 @@ impl Front {
             }
             Ok(p) => p,
             Err(why) => {
-                *self.stats.draw_skips.entry(why).or_insert(0) += 1;
+                {
+                    let _p = crate::recslab::Pause::new();
+                    *self.stats.draw_skips.entry(why).or_insert(0) += 1;
+                }
                 // (Every frame drawn: each left-out draw's first time, with why, as for dispatches.)
                 if continuous() && !matches!(why, "no targets and no memory writes" | "rasterization killed") {
                     let (vh, ph) = (vs.map_or(0, |i| stages[i].prog.hash), ps.map_or(0, |i| stages[i].prog.hash));
@@ -10784,7 +10826,10 @@ impl Front {
         };
         // (Indirect arguments or counts written by left-out work are not the console's: left out.)
         if plan.reads.iter().any(|&(a, n)| in_span(a, n) && self.rule.tainted.overlaps(a >> 12, ((a + n.max(1) - 1) >> 12) + 1)) {
-            *self.stats.draw_skips.entry("indirect arguments from left-out work").or_insert(0) += 1;
+            {
+                let _p = crate::recslab::Pause::new();
+                *self.stats.draw_skips.entry("indirect arguments from left-out work").or_insert(0) += 1;
+            }
             if regs.is_some_and(traced_depth_bound) {
                 crate::info!("native exec: trace depth: draw left out (indirect arguments from left-out work): vs {:016x}", vs.map_or(0, |i| stages[i].prog.hash));
             }
@@ -11053,7 +11098,9 @@ impl Front {
             _ => false,
         };
         if first_here {
-            self.rule.inputs.insert(draw_prog, (ins, ins_unreadable));
+            // (Kept for good: copied to the heap, `walkslab`.)
+            let _p = crate::recslab::Pause::new();
+            self.rule.inputs.insert(draw_prog, (ins.clone(), ins_unreadable));
         }
         // (Draws' rule and copies timed too: until 2026-11-28 only dispatches' were, ~11 ms a
         // flip of the walk unaccounted at the main menu.)
@@ -11123,6 +11170,8 @@ impl Front {
                 Some(&(old, _)) if meta_layers_on() && old.layers > s.key.layers && crate::gpu::images::ImageKey { layers: s.key.layers, ..old } == s.key => old,
                 _ => s.key,
             };
+            // (The walk's own maps, kept: on the heap, `walkslab`.)
+            let _p = crate::recslab::Pause::new();
             if s.meta != 0 && self.metas.insert(s.meta, (key, s.clear)).is_none_or(|old| old.0 != key) {
                 let per = meta_per(&key);
                 let n = if per.is_some() { key.layers.min(128) as u64 } else { 1 };
@@ -11632,6 +11681,7 @@ impl Front {
     }
 
     pub fn effect(&mut self, opc: u32, p: &[u32]) {
+        let _slab = walk_slab();
         if !self.active() {
             return;
         }
@@ -11683,7 +11733,7 @@ impl Front {
                         self.ops.push(Op::Guest(Box::new(GuestOp { addr: a64(w(1), w(2)), data, timestamp: false, interrupt: None, flip: None, copy: None, lod: None })));
                     }
                 } else {
-                    *self.stats.other.entry(opc).or_insert(0) += 1;
+                    { let _p = crate::recslab::Pause::new(); *self.stats.other.entry(opc).or_insert(0) += 1; };
                 }
             }
             op::WAIT_REG_MEM | op::WAIT_REG_MEM64 => {
@@ -11725,6 +11775,8 @@ impl Front {
                     let walk_value = guest_value(addr, wide);
                     let met_at_walk = walk_value.is_some_and(|v| compare(c & 7, v & mask, reference & mask));
                     let cp = (gate_met() && met_at_walk).then_some((self.queue, self.sub_index));
+                    // (The snapshots live on: on the heap, `walkslab`.)
+                    let _p = crate::recslab::Pause::new();
                     let mut g = SNAPS.lock();
                     g.insert(k, Snap { addr, wide, func: c & 7, reference, mask, created: Instant::now(), walk_value, spans: Vec::new(), seen: HashSet::new(), walk_hash: Vec::new(), copied: HashMap::new(), taking: false, done: false, cp, label: true, max_range: u64::MAX, own_spans: Vec::new(), own_seen: HashSet::new(), own_force: Vec::new(), own_force_seen: HashSet::new(), own_merge: Vec::new(), own_merge_seen: HashSet::new(), merged: Vec::new(), late: false, ww_epoch: super::ww::epoch() });
                     while continuous() && g.len() > SNAPS_MAX {
@@ -11748,7 +11800,7 @@ impl Front {
                 }
                 if dst_sel != 0 || das || daic || saic || bytes & 3 != 0 || !in_span(dst, bytes) {
                     dma_left_out(self.flips, c1, c6, src, dst, bytes);
-                    *self.stats.other.entry(opc).or_insert(0) += 1;
+                    { let _p = crate::recslab::Pause::new(); *self.stats.other.entry(opc).or_insert(0) += 1; };
                     return;
                 }
                 let mut ups = Vec::new();
@@ -11795,7 +11847,7 @@ impl Front {
                     }
                     _ => {
                         dma_left_out(self.flips, c1, c6, src, dst, bytes);
-                        *self.stats.other.entry(opc).or_insert(0) += 1
+                        { let _p = crate::recslab::Pause::new(); *self.stats.other.entry(opc).or_insert(0) += 1; }
                     }
                 }
             }
@@ -11803,7 +11855,7 @@ impl Front {
                 self.ops.push(Op::Barrier);
                 let ev = if opc == op::EVENT_WRITE { w(0) & 0x3F } else { 0x100 };
                 gc_note(self.queue, "barrier", ev as u64, &[]);
-                *self.stats.events.entry(ev).or_insert(0) += 1;
+                { let _p = crate::recslab::Pause::new(); *self.stats.events.entry(ev).or_insert(0) += 1; };
                 EVENTS[if ev == 0x100 { 64 } else { ev as usize & 63 }].fetch_add(1, Ordering::Relaxed);
             }
             // (Alone mode: COPY_DATA into memory, as main's command processor makes it: a value
@@ -11828,7 +11880,7 @@ impl Front {
                         self.ops.push(Op::Guest(Box::new(g)));
                     }
                 } else {
-                    *self.stats.other.entry(opc).or_insert(0) += 1;
+                    { let _p = crate::recslab::Pause::new(); *self.stats.other.entry(opc).or_insert(0) += 1; };
                 }
             }
             _ => {
@@ -11838,7 +11890,7 @@ impl Front {
                         crate::info!("native exec: alone mode: an effect left out at walk flip {}: opcode {opc:#x}, {} payload words", self.flips, p.len());
                     }
                 }
-                *self.stats.other.entry(opc).or_insert(0) += 1
+                { let _p = crate::recslab::Pause::new(); *self.stats.other.entry(opc).or_insert(0) += 1; }
             }
         }
     }
@@ -17107,10 +17159,12 @@ impl Run {
                     let (lo, ta, nk, dc) = (bound(0, &LOADS_SKIPPED), bound(1, &TAKES_SKIPPED), bound(2, &NOLOCK_DISPATCHES), bound(3, &DEPTHCMP_COMMANDS));
                     let hc = super::hold::counts();
                     let hd: Vec<u64> = (0..4).map(|k| hc[k].saturating_sub(HOLD_AT_PHASE[k].swap(hc[k], Ordering::Relaxed))).collect();
+                    let wk = [super::shadow::SUBMIT_NS.load(Ordering::Relaxed), WALK_CMD_NS.load(Ordering::Relaxed), super::shadow::LIST_WAITS[1].load(Ordering::Relaxed)];
+                    let wkd: Vec<u64> = (0..3).map(|k| wk[k].saturating_sub(WALK_AT_PHASE[k].swap(wk[k], Ordering::Relaxed))).collect();
                     let lw = [self.stats.look_waits, self.stats.look_wait_ns];
                     let lwd: Vec<u64> = (0..2).map(|k| lw[k].saturating_sub(LOOK_AT_PHASE[k].swap(lw[k], Ordering::Relaxed))).collect();
                     if f0 > 0 {
-                        let mut more = String::new();
+                        let mut more = format!(", the walk {:.2} ms a flip (its commands {:.2}, its waits for the records' lists {:.2})", wkd[0] as f64 / 1e6 / n as f64, wkd[1] as f64 / 1e6 / n as f64, wkd[2] as f64 / 1e6 / n as f64);
                         if dropped > 0 {
                             more += &format!(", {:.0} commands a flip dropped by skipprogs", dropped as f64 / n as f64);
                         }

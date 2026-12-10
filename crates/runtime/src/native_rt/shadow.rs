@@ -811,7 +811,7 @@ fn next_chunk(rx: &std::sync::mpsc::Receiver<(u64, u64, Vec<PreCmd>, bool)>) -> 
     }
 }
 /// The walk's waits for a chunk: count and nanoseconds.
-static LIST_WAITS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+pub(super) static LIST_WAITS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 fn pre_chunks() -> &'static (parking_lot::Mutex<std::sync::mpsc::Sender<(u64, u64, Vec<PreCmd>, bool)>>, parking_lot::Mutex<std::sync::mpsc::Receiver<(u64, u64, Vec<PreCmd>, bool)>>) {
     PRE_CHUNKS.get_or_init(|| {
@@ -1245,7 +1245,7 @@ fn rec_fill(ps: &mut PreState, s: &mut PreStage) {
     let t0 = super::exec::Tick::now();
     let prev = if cost { ps.last[(kind as usize).min(3)].clone() } else { None };
     let r = {
-        let _slab = rec_slab_on().then(crate::recslab::Scope::enter);
+        let _slab = rec_slab_on().then(|| crate::recslab::Scope::enter_as(1));
         pre_record_rec(ps, prog, w, kind, addr, user)
     };
     if cost {
@@ -3531,6 +3531,17 @@ fn pre_delay_ns() -> u64 {
     })
 }
 
+/// `native set preslab 0|1` (A/B; NATIVE-DESIGN.md 10 step 4, the front's allocator): the
+/// pre-walk's blocks (each command's stages and user words, its plan's lists, the chunks) from its
+/// slabs (`recslab`), as the records' workers' records: the walk frees them, one atomic decrement
+/// each. On by default since 2026-12-10 with the walk's (`exec::AB_WALK_SLAB`: together +2.3%).
+/// `DS_NATIVE_PRE_SLAB=0` off.
+pub(super) static AB_PRE_SLAB: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+fn pre_slab_on() -> bool {
+    ::native::exec::ab(&AB_PRE_SLAB, || std::env::var("DS_NATIVE_PRE_SLAB").ok().as_deref() != Some("0"))
+}
+
 fn prewalk_thread(rx: std::sync::mpsc::Receiver<(u32, Vec<(u64, u32)>, u64)>, ranges: bool, records: bool) {
     use std::sync::atomic::Ordering;
     crate::thread::pin_native();
@@ -3557,6 +3568,7 @@ fn prewalk_thread(rx: std::sync::mpsc::Receiver<(u32, Vec<(u64, u32)>, u64)>, ra
         }
     }
     while let Ok((q, b, hand)) = rx.recv() {
+        let _slab = pre_slab_on().then(|| crate::recslab::Scope::enter_as(2));
         let delay = if records { pre_delay_ns() } else { 0 };
         if delay > 0 {
             let (due, now) = (hand + delay, hand_clock_ns());
@@ -3572,6 +3584,7 @@ fn prewalk_thread(rx: std::sync::mpsc::Receiver<(u32, Vec<(u64, u32)>, u64)>, ra
             ps.run = Default::default();
             // (Records of submissions walked already, left by commands the walk did not take.)
             let walked = WALKED.load(Ordering::Acquire);
+            let _p = crate::recslab::Pause::new();
             let mut g = PRE_RECS.lock();
             if g.first_key_value().is_some_and(|(k, _)| k.0 < walked) {
                 let keep = g.split_off(&(walked, 0, 0));
@@ -3654,7 +3667,11 @@ pub(super) static SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 /// ranges into `sub`.
 fn pre_walk(ps: &mut PreState, queue: u32, addr: u64, dwords: u32, depth: u32, sub: &mut PreSub) {
     let (mut addr, mut dwords) = (addr, dwords);
-    let (mut regs, mut ds) = ps.queues.remove(&queue).unwrap_or_default();
+    // (A queue's state lives as long as the queue: never in a slab, `recslab`.)
+    let (mut regs, mut ds) = ps.queues.remove(&queue).unwrap_or_else(|| {
+        let _p = crate::recslab::Pause::new();
+        Default::default()
+    });
     let mut chains = 0u32;
     loop {
         if depth > 4 || addr == 0 || dwords == 0 || !crate::gpu::cp::guest_readable(addr, 4 * dwords as u64) {
@@ -3780,6 +3797,8 @@ fn pre_walk(ps: &mut PreState, queue: u32, addr: u64, dwords: u32, depth: u32, s
                 }
                 Some(Command::ClearState) => clear_context(&mut regs),
                 Some(Command::Private { op: 12, args }) => {
+                    // (The context stacks and what they hold become the queue's: on the heap.)
+                    let _p = crate::recslab::Pause::new();
                     let stack = ps.ctx_stacks.entry(queue).or_default();
                     match args.first().copied() {
                         Some(0) => clear_context(&mut regs),

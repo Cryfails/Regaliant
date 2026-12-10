@@ -167,6 +167,9 @@ unsafe impl std::alloc::GlobalAlloc for GuardedAlloc {
         if recslab::here() && recslab::fits(l.size(), l.align()) {
             let p = recslab::alloc(l.size(), l.align());
             if !p.is_null() {
+                if recslab::diag_on() {
+                    recslab::diag_alloc(p, l.size());
+                }
                 return p;
             }
         }
@@ -187,6 +190,9 @@ unsafe impl std::alloc::GlobalAlloc for GuardedAlloc {
             let p = recslab::alloc(l.size(), l.align());
             if !p.is_null() {
                 unsafe { std::ptr::write_bytes(p, 0, l.size()) };
+                if recslab::diag_on() {
+                    recslab::diag_alloc(p, l.size());
+                }
                 return p;
             }
         }
@@ -204,6 +210,9 @@ unsafe impl std::alloc::GlobalAlloc for GuardedAlloc {
     }
     unsafe fn dealloc(&self, p: *mut u8, l: std::alloc::Layout) {
         if recslab::owns(p) {
+            if recslab::diag_on() {
+                recslab::diag_free(p);
+            }
             recslab::free(p);
             return;
         }
@@ -221,6 +230,9 @@ unsafe impl std::alloc::GlobalAlloc for GuardedAlloc {
             let q = unsafe { self.alloc(nl) };
             if !q.is_null() {
                 unsafe { std::ptr::copy_nonoverlapping(p, q, l.size().min(new_size)) };
+                if recslab::diag_on() {
+                    recslab::diag_free(p);
+                }
                 recslab::free(p);
             }
             return q;
@@ -2680,6 +2692,7 @@ This happens when other software takes that range. Restart the PC and try again.
     prepplay::start();
     exception::install();
     heapsites::start();
+    recslab::start();
     hosted::init();
     hosted::self_test_maybe();
     if cfg.dispatch_bench {

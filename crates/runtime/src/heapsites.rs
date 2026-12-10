@@ -249,6 +249,45 @@ pub fn report() {
     crate::info!("{out}");
 }
 
+/// The tracked blocks `pick` chooses (called under the lock: no allocation), counted by site, the
+/// largest sites with their frames named: the slabs' diagnosis (`recslab::start_diag`).
+pub fn held_sites(pick: fn(usize) -> bool) -> String {
+    const TOP: usize = 12;
+    let mut n = vec![0u32; SITES];
+    let mut b = vec![0u64; SITES];
+    let mut top = [(0usize, 0u32); TOP];
+    let mut sites = [NO_SITE; TOP];
+    lock();
+    let t = unsafe { &*T.0.get() };
+    for e in t.ptrs.iter() {
+        if e.0 > GONE && e.2 > 0 && pick(e.0) {
+            n[e.2 as usize - 1] += 1;
+            b[e.2 as usize - 1] += e.1 as u64;
+        }
+    }
+    for (i, &c) in n.iter().enumerate() {
+        if c > top[TOP - 1].1 {
+            let mut k = TOP - 1;
+            while k > 0 && top[k - 1].1 < c {
+                top[k] = top[k - 1];
+                k -= 1;
+            }
+            top[k] = (i, c);
+        }
+    }
+    for k in 0..TOP {
+        sites[k] = t.sites[top[k].0];
+    }
+    unlock();
+    let mut out = String::from("; the sites of the blocks in slabs held over 10 s:");
+    for k in (0..TOP).filter(|&k| top[k].1 > 0) {
+        let s = &sites[k];
+        let names: Vec<String> = s.frames[..s.n as usize].iter().map(|&f| crate::exception::host_symbol(f as u64)).filter(|n| !["alloc::", "__rust", "recslab", "heapsites", "impl$0::alloc", "impl$0::realloc", "core::", "smallvec::", "hashbrown::"].iter().any(|k| n.contains(k))).take(6).collect();
+        out.push_str(&format!("\n    {} blocks ({} bytes): {}", top[k].1, b[top[k].0], names.join(" < ")));
+    }
+    out
+}
+
 /// Reads `DS_HEAP_SITES` and starts the reporting thread.
 pub fn start() {
     let Some(min) = std::env::var("DS_HEAP_SITES").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|&n| n > 0) else { return };

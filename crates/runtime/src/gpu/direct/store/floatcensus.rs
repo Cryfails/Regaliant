@@ -19,6 +19,9 @@ struct Census {
     /// Stages whose request for f32 denormals the device offers no mode for.
     left_to_device: u32,
     stages: u32,
+    /// The translated modules with at least one CLAMP instruction whose result's output denormals are enabled (by a hash of the module's
+    /// words, so a module the build translates twice counts once): the module's count of such instructions.
+    clamp_modules: BTreeMap<u64, u32>,
 }
 
 static CENSUS: Mutex<Option<Census>> = Mutex::new(None);
@@ -62,6 +65,20 @@ fn stage_note(label: &'static str, stage: Stage, pair: u32, rec: &StageRecord) {
     note(g.get_or_insert_with(Census::default), label, stage, rsrc1, spec_mode);
 }
 
+/// A module the build translated (any stage): the census row `clamp_with_out_denorm`, from the count its marker carries. A module with none
+/// costs one scan of its leading words; nothing here runs per frame.
+pub(super) fn note_module(spirv: &[u32]) {
+    let n = rdna::translate::floatmode::clamp_out_denorm_count(spirv);
+    if n == 0 {
+        return;
+    }
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    spirv.hash(&mut h);
+    let mut g = CENSUS.lock().unwrap_or_else(|e| e.into_inner());
+    g.get_or_insert_with(Census::default).clamp_modules.insert(h.finish(), n);
+}
+
 /// A graphics program as the build reads it: its vertex (NGG, RSRC1_GS) and pixel (RSRC1_PS) stage.
 pub(super) fn note_graphics(p: &Program) {
     stage_note("rsrc1_gs", Stage::Vertex, 0x8a, &p.vs);
@@ -85,7 +102,9 @@ pub(super) fn note_compute(header: &[u8]) {
 /// without its stage's RSRC1 is the refusal `float_mode_header_missing`), and the f32 denormal row.
 pub(super) fn lines() -> Vec<String> {
     let g = CENSUS.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(c) = g.as_ref() else { return vec!["A7 FLOAT_MODE_CENSUS stages=0".into()] };
+    let Some(c) = g.as_ref() else {
+        return vec!["A7 FLOAT_MODE_CENSUS stages=0".into(), format!("A7 FLOAT_CLAMP {}=0 modules=0", refusal::CLAMP_WITH_OUT_DENORM)];
+    };
     let stage_of = |label: &str| match label {
         "rsrc1_ps" => Stage::Fragment,
         "compute_pgm_rsrc1" => Stage::Compute,
@@ -110,5 +129,50 @@ pub(super) fn lines() -> Vec<String> {
         d.flush & 2 != 0,
         d.preserve & 2 != 0
     ));
+    out.push(format!(
+        "A7 FLOAT_CLAMP {}={} modules={} (instructions with CLAMP whose result's output denormals are enabled; applied as everywhere, RDNA 2 ISA 6.5)",
+        refusal::CLAMP_WITH_OUT_DENORM,
+        c.clamp_modules.values().sum::<u32>(),
+        c.clamp_modules.len()
+    ));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A module header and one `OpModuleProcessed` word run carrying `text` (the marker the translation writes).
+    fn module_with_marker(text: &str) -> Vec<u32> {
+        let mut bytes = text.as_bytes().to_vec();
+        bytes.push(0);
+        while bytes.len() % 4 != 0 {
+            bytes.push(0);
+        }
+        let mut words = vec![0x0723_0203, 0x0001_0500, 0, 1, 0];
+        words.push((1 + bytes.len() as u32 / 4) << 16 | 330);
+        words.extend(bytes.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])));
+        words
+    }
+
+    fn clamp_row() -> (u32, u32) {
+        let line = lines().into_iter().find(|l| l.starts_with("A7 FLOAT_CLAMP")).expect("the clamp row is always printed");
+        let field = |key: &str| line.split_whitespace().find_map(|t| t.strip_prefix(key)).and_then(|v| v.parse().ok()).unwrap();
+        (field("clamp_with_out_denorm="), field("modules="))
+    }
+
+    /// The census row `clamp_with_out_denorm`: a module whose marker carries a count adds it once (a module translated twice counts once); a module
+    /// with none, with a marker without the count, or with no marker adds nothing.
+    #[test]
+    fn the_clamp_row_counts_each_module_once() {
+        let (n0, m0) = clamp_row();
+        note_module(&module_with_marker("float_mode:1c0:f16"));
+        note_module(&module_with_marker("float_mode:1c0"));
+        note_module(&[0x0723_0203, 0x0001_0500, 0, 1, 0]);
+        assert_eq!(clamp_row(), (n0, m0));
+        let two = module_with_marker("float_mode:1c0:f16:clamp_with_out_denorm=2");
+        note_module(&two);
+        note_module(&two);
+        assert_eq!(clamp_row(), (n0 + 2, m0 + 1));
+    }
 }

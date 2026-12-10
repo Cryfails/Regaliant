@@ -986,6 +986,7 @@ pub(super) fn relayout(canon: &mut super::Program, push_fits: super::fromsave::P
     canon.push = push_fits(&outs) || vt.spec.bindless;
     (canon.flags, canon.sgpr_pc, canon.bindings) = super::layout::layout(&vt, pt.as_ref(), canon.push);
     let finish = |stage: &mut StageRecord, t: &crate::gpu::shaders::Translated| {
+        super::floatcensus::note_module(&t.out.spirv);
         stage.spirv_hash = super::words_hash(&crate::gpu::spirv_code::module_code_for_objects(&t.out.spirv));
         stage.write_bits = Some(t.plan.resources.iter().map(|resource| ResourceWriteBits {
             written: resource.written,

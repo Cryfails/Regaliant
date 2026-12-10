@@ -165,6 +165,10 @@ pub struct MemberParts {
     pub res: Vec<u32>,
     pub loads: Vec<(u32, u64, u32)>,
     pub gpu: Vec<(u64, u32)>,
+    /// Its record its run's first's but for its user words: its own words beyond them the first's
+    /// and its own resources resolved on the GPU (`Writer::gpu_resolved`), so that the executor
+    /// may write it from the first's record as placed (the runtime's item batches).
+    pub pure: bool,
 }
 
 /// Why `Writer::member` made no record (the whole writer writes it then).
@@ -794,6 +798,7 @@ impl<'a> Writer<'a> {
         parts.res.clear();
         parts.loads.clear();
         parts.gpu.clear();
+        parts.pure = false;
         // (The lists every member fills made once at their length, the first's: grown push by push
         // they were over half of a member's time on the records' thread, mimalloc's growths and
         // their copies, run -120051.)

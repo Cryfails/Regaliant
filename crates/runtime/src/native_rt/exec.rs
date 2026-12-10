@@ -1777,6 +1777,7 @@ pub fn set_switch(name: &str, on: bool) -> Result<(), String> {
         "hold" => &AB_HOLD,
         "recpar" => &AB_REC_PAR,
         "walkhelps" => &AB_WALK_HELPS,
+        "itembatch" => &AB_ITEM_BATCH,
         "lookearly" => &AB_LOOK_EARLY,
         "splitflat" => &AB_SPLIT_FLAT,
         "bytesfirst" => &AB_BYTES_FIRST,
@@ -3807,6 +3808,40 @@ pub static AB_REC_PAR: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8
 /// `native set walkhelps` (`shadow::walk_helps`, on by default): the walk writes a waiting
 /// chunk's records while the records' workers are behind.
 pub static AB_WALK_HELPS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+/// `native set itembatch 0|1` (`item_batch_on`, on unless `DS_NATIVE_ITEM_BATCH=0`): step 3's
+/// batches for the item runs (NATIVE-DESIGN.md 10): a run's members whose records are their
+/// first's but for their user words (`record::MemberParts::pure`, with `DS_NATIVE_GPU_CHAINS` for
+/// their programs) ride in their run's op instead of ops of their own (`Front::dispatch_member`),
+/// the order side checks their own load words with the op's (`Run::batch_split`) and the lister
+/// writes their records from their first's as placed (`Lister::dispatch_batch`). At the save's
+/// place the culls' ~2,430 members a flip: the order side 1.1 ms a flip less busy, the rate the
+/// same (ib_ab1 -102521, NATIVE-FINDINGS.md 2026-12-10).
+pub static AB_ITEM_BATCH: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+pub(super) fn item_batch_on() -> bool {
+    ::native::exec::ab(&AB_ITEM_BATCH, || std::env::var("DS_NATIVE_ITEM_BATCH").ok().as_deref() != Some("0"))
+}
+
+/// `DS_NATIVE_ITEM_BATCH=split|whole` (diagnosis): every batch split in two by the order side
+/// (`Run::batch_split`), or every member run by the lister as any dispatch (`Lister::dispatch_batch`),
+/// so that those paths are exercised: 1 and 2, else 0.
+fn item_batch_force() -> u8 {
+    static M: OnceLock<u8> = OnceLock::new();
+    *M.get_or_init(|| match std::env::var("DS_NATIVE_ITEM_BATCH").ok().as_deref() {
+        Some("split") => 1,
+        Some("whole") => 2,
+        _ => 0,
+    })
+}
+
+/// The item batches (`item_batch_on`): members folded by the walk, batches the order side split
+/// and their members sent apart, members the lister wrote from their first's record and those it
+/// ran as any dispatch, batches run.
+pub(super) static ITEM_BATCH_X: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// A batch's members at most (`Front::dispatch_member`).
+const ITEM_BATCH_MAX: usize = 256;
+static ITEM_BATCH_PREV: parking_lot::Mutex<[u64; 7]> = parking_lot::Mutex::new([0; 7]);
 
 /// `native set skipprogs 0|1` (a bound, off by default, the picture wrong while on): the
 /// pre-walk drops the draws and dispatches of the programs `DS_NATIVE_SKIP_PROGS` names
@@ -8074,6 +8109,13 @@ fn item_runs_report(fl: f64) {
         let n = |k: usize| d[2 * k + 1] as f64 / fl.max(1.0);
         crate::info!("native exec: item runs' cost, a flip in the last {fl:.0} flips: the records' thread {:.2} us a member ({:.0}, {:.2} ms) and {:.2} us a whole dispatch ({:.0}, {:.2} ms); the walk {:.2} us a member ({:.0}, {:.2} ms) and {:.2} a whole dispatch ({:.0}, {:.2} ms); the executor {:.2} us a member ({:.0}, {:.2} ms) and {:.2} a whole dispatch ({:.0}, {:.2} ms), each from its op's start (its snapshot's part with it)", us(0), n(0), ms(0), us(1), n(1), ms(1), us(2), n(2), ms(2), us(3), n(3), ms(3), us(4), n(4), ms(4), us(5), n(5), ms(5));
     }
+    if item_batch_on() {
+        let now: [u64; 7] = std::array::from_fn(|i| if i < 6 { ITEM_BATCH_X[i].load(Ordering::Relaxed) } else { super::shadow::ITEM_BATCH_PURE.load(Ordering::Relaxed) });
+        let mut pv = ITEM_BATCH_PREV.lock();
+        let d: [f64; 7] = std::array::from_fn(|i| now[i].saturating_sub(pv[i]) as f64 / fl.max(1.0));
+        *pv = now;
+        crate::info!("native exec: item batches (native set itembatch), a flip in the last {fl:.0} flips: the records' members found pure {:.0}; the walk's members in their run's op {:.0}; batches split by the order side {:.1}, their members sent apart {:.1}; batches run {:.1}, the lister's members from their first {:.0}, as any dispatch {:.1}", d[6], d[0], d[1], d[2], d[5], d[3], d[4]);
+    }
     let mb = MEMBERS_BATCHED.load(Ordering::Relaxed);
     let mb = mb.saturating_sub(MEMBERS_BATCHED_PREV.swap(mb, Ordering::Relaxed)) as f64 / fl.max(1.0);
     crate::info!("native exec: item runs, a flip in the last {fl:.0} flips: the records' thread {:.0} members, {:.0} runs begun; no member for the shape {:.1}, a failed read {:.1}, a written resource {:.1}, an image {:.1}, a format {:.1}, a buffer outside {:.1}; checked {:.0} as the whole writer's, {:.1} unlike it; the walk's members {:.0}; the executor's {:.0} over their run's first (checked {:.0} as the full path's, {:.1} unlike it; {mb:.0} with the batched pipeline over a first that ran with its own), {:.1} run as any dispatch", d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11], d[12], d[13], d[14]);
@@ -8130,6 +8172,8 @@ struct Disp {
     h: u64,
     /// (`gpu_loads_check`: its loads read on the GPU, with its program.)
     gpu: Vec<(u64, u32, u64)>,
+    /// Its run's members riding in it (`item_batch_on`), with their groups.
+    batch: Vec<(std::sync::Arc<super::shadow::PreRec>, Groups)>,
 }
 
 /// A draw as the executor runs it: its stages' programs, writers and
@@ -10203,8 +10247,23 @@ impl Front {
         if prog_census() {
             prog_census_note(0, prog.hash, 0, true, false, false);
         }
+        // (`item_batch_on`: a member whose record is its first's but for its user words rides in
+        // its run's op, its load words in the executor's own pages the op's: its pages taken above
+        // as any member's.)
+        if wranges.is_empty() && item_batch_on() && pre.member.as_deref().is_some_and(|m| m.pure) && continuous() && snaps_on() && snaps_every() {
+            if let Some(Op::Dispatch(d)) = self.ops.last_mut() {
+                if d.own_loads == own_loads && d.note.is_none() && d.gpu.is_empty() && d.snap.is_none() && d.cond.is_none() && d.rec.pre.run == pre.run && d.batch.len() < ITEM_BATCH_MAX {
+                    d.batch.push((pre, groups));
+                    self.stats.dispatches += 1;
+                    ITEM_RUNS_X[0].fetch_add(1, Ordering::Relaxed);
+                    ITEM_BATCH_X[0].fetch_add(1, Ordering::Relaxed);
+                    self.stats.ns += t.elapsed().as_nanos() as u64;
+                    return;
+                }
+            }
+        }
         let wb = if alone() && !wranges.is_empty() { alone_wb(&wranges, self.queue) } else { WbRanges::new() };
-        self.ops.push(Op::Dispatch(op_box(1, &mut self.disp_pool, Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: RecRef::new(pre), groups, cond: None, own_loads, snap: None, loads_done: false, note: None, wb, h: self.load_h, gpu: Vec::new() })));
+        self.ops.push(Op::Dispatch(op_box(1, &mut self.disp_pool, Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: RecRef::new(pre), groups, cond: None, own_loads, snap: None, loads_done: false, note: None, wb, h: self.load_h, gpu: Vec::new(), batch: Vec::new() })));
         self.stats.dispatches += 1;
         ITEM_RUNS_X[0].fetch_add(1, Ordering::Relaxed);
         if !wranges.is_empty() {
@@ -10587,7 +10646,7 @@ impl Front {
             let after = matches!(self.ops.last(), Some(Op::Dispatch(d)) if d.prog.hash == prog.hash);
             prog_census_note(0, prog.hash, 0, after, matches!(groups, Groups::Indirect(_)), false);
         }
-        self.ops.push(Op::Dispatch(op_box(1, &mut self.disp_pool, Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: RecRef::new(pre), groups, cond: self.cond, own_loads, snap, loads_done: false, note: (self.exact && super::images::traced(prog.hash)).then(|| wranges.to_vec()), wb: if alone() { alone_wb(&wranges, self.queue) } else { WbRanges::new() }, h: self.load_h, gpu })));
+        self.ops.push(Op::Dispatch(op_box(1, &mut self.disp_pool, Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: RecRef::new(pre), groups, cond: self.cond, own_loads, snap, loads_done: false, note: (self.exact && super::images::traced(prog.hash)).then(|| wranges.to_vec()), wb: if alone() { alone_wb(&wranges, self.queue) } else { WbRanges::new() }, h: self.load_h, gpu, batch: Vec::new() })));
         self.stats.dispatches += 1;
         let t_f = Tick::now();
         for (b, n) in wranges {
@@ -13870,6 +13929,36 @@ impl Run {
 
     /// A dispatch's record's load words made current before it runs (`snap_apply`'s).
     #[inline(never)]
+    /// `item_batch_on`: a batch's members from the first whose own load words are not clean at its
+    /// op (`loads_clean_counted`, as `snap_disp` checks its first's), split off to be sent apart:
+    /// their words then patched as any member's. Its first's loads are its members' other loads.
+    fn batch_split(&mut self, d: &mut Disp) -> Vec<(std::sync::Arc<super::shadow::PreRec>, Groups)> {
+        let check = exec_takes() && AB_SKIP_LOADS.load(Ordering::Relaxed) != 1;
+        let h = d.h;
+        let mut at = None;
+        for (i, (pre, _)) in d.batch.iter().enumerate() {
+            let Some(m) = pre.member.as_deref() else {
+                at = Some(i);
+                break;
+            };
+            if check && !m.loads.is_empty() && (!loads_foot() || self.loads_clean_counted(&m.loads, h) != 0) {
+                at = Some(i);
+                break;
+            }
+        }
+        if at.is_none() && item_batch_force() == 1 {
+            at = Some(d.batch.len() / 2);
+        }
+        match at {
+            Some(i) => {
+                ITEM_BATCH_X[1].fetch_add(1, Ordering::Relaxed);
+                ITEM_BATCH_X[2].fetch_add((d.batch.len() - i) as u64, Ordering::Relaxed);
+                d.batch.split_off(i)
+            }
+            None => Vec::new(),
+        }
+    }
+
     fn snap_disp(&mut self, d: &mut Disp) {
         if d.loads_done {
         } else if AB_SKIP_LOADS.load(Ordering::Relaxed) == 1 && d.snap.is_none() && !d.rec.srcs().loads.is_empty() {
@@ -17061,7 +17150,24 @@ impl Run {
                 }
                 let m0 = ITEM_RUNS_X[1].load(Ordering::Relaxed);
                 let r = if d.gpu.is_empty() {
-                    self.k.send(link::Item::Dispatch(d, unl));
+                    // (`item_batch_on`: the members of its batch from the first whose own load words
+                    // are not clean sent after it as ops of their own, `batch_split`.)
+                    let mut d = d;
+                    let rest = if d.batch.is_empty() { Vec::new() } else { self.batch_split(&mut d) };
+                    if rest.is_empty() {
+                        self.k.send(link::Item::Dispatch(d, unl));
+                    } else {
+                        let (prog, w, wave64, local, rsrc2, h, own) = (d.prog, d.w, d.wave64, d.local, d.rsrc2, d.h, d.own_loads.clone());
+                        self.k.send(link::Item::Dispatch(d, unl));
+                        for (pre, groups) in rest {
+                            let mut e = Disp { prog, w, wave64, local, rsrc2, rec: RecRef::new(pre), groups, cond: None, own_loads: own.clone(), snap: None, loads_done: false, note: None, wb: WbRanges::new(), h, gpu: Vec::new(), batch: Vec::new() };
+                            self.snap_disp(&mut e);
+                            e.own_loads.sort_unstable();
+                            e.own_loads.dedup();
+                            let unl = if prog.layout.handles.is_empty() { Vec::new() } else { self.unlanded_tsharps(&e.rec, None) };
+                            self.k.send(link::Item::Dispatch(Box::new(e), unl));
+                        }
+                    }
                     Ok(())
                 } else {
                     let mut d = d;
@@ -20844,6 +20950,146 @@ impl Lister {
     }
 
     fn dispatch(&mut self, mut d: Disp, unl: &[u32]) -> Result<(), String> {
+        if d.batch.is_empty() {
+            return self.dispatch_one(d, unl);
+        }
+        // (`item_batch_on`: its run's members riding in it, right after it.)
+        let batch = std::mem::take(&mut d.batch);
+        let own = d.own_loads.clone();
+        let (prog, w, wave64, local, rsrc2) = (d.prog, d.w, d.wave64, d.local, d.rsrc2);
+        let r = self.dispatch_one(d, unl);
+        let rb = self.dispatch_batch(prog, w, wave64, local, rsrc2, batch, own, unl);
+        r.and(rb)
+    }
+
+    /// `item_batch_on`: a run's members riding in its op (`Front::dispatch_member`), right after the
+    /// op's own dispatch: each its run's first as placed with its user words and its own load words
+    /// over it (`record::MemberParts::pure`: its other words its first's, its own buffers resolved
+    /// on the GPU), with its run's pipeline. Where that template is not there, a member runs as any
+    /// dispatch. With `shadow::item_runs` 2 the full path's words beside it, taken where they differ.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_batch(&mut self, prog: &'static Prog, w: &'static Writer<'static>, wave64: bool, local: [u32; 3], rsrc2: u32, batch: Vec<(std::sync::Arc<super::shadow::PreRec>, Groups)>, own: Vec<(u32, u64, u32)>, unl: &[u32]) -> Result<(), String> {
+        ITEM_BATCH_X[5].fetch_add(1, Ordering::Relaxed);
+        let run = batch[0].0.run;
+        let tpl_ok = self.member_tpl.as_ref().is_some_and(|t| t.run == run && t.op_n == self.op_n && t.queue == self.cur_queue) && order_watch().is_none() && !trace_read() && !skipped_prog(prog.hash);
+        // (Right after its first: its words as placed are the executor's last, `dispatch_member`.)
+        if tpl_ok && self.member_tpl.as_ref().is_some_and(|t| t.placed.is_none()) {
+            let placed = self.rec_bufs[0].clone();
+            if let Some(t) = self.member_tpl.as_mut() {
+                t.placed = Some(placed);
+            }
+        }
+        let (key, pkey, placed, twb) = match self.member_tpl.as_ref().filter(|_| tpl_ok) {
+            Some(t) => (Some(t.key), t.pkey, t.placed.clone().unwrap_or_default(), t.wb.clone()),
+            None => (None, Default::default(), Vec::new(), WbRanges::new()),
+        };
+        // (A small member's batched pipeline where its first ran with the program's own, as
+        // `dispatch_member` takes it.)
+        let bkey = key.filter(|k| !k.5 && members_batched_on() && runs_on() && alone() && runs_for(prog.hash) && self.batchable.contains(&pkey)).map(|k| (k.0, k.1, k.2, k.3, k.4, true)).filter(|b| self.pipes.get(b).is_some_and(|p| p.is_some()));
+        let check = super::shadow::item_runs() == 2;
+        let mut out = Ok(());
+        let mut rec = std::mem::take(&mut self.rec_bufs[0]);
+        for (pre, groups) in batch {
+            let fits = item_batch_force() != 2 && key.is_some() && !placed.is_empty() && placed.len() == pre.rec.len() && matches!(groups, Groups::Direct(_)) && pre.member.as_deref().is_some_and(|m| m.pure && m.words.first().is_some_and(|&(a, b)| a == 0 && b as usize <= placed.len()) && m.loads.iter().all(|&(at, _, n)| (at + n) as usize <= placed.len()));
+            let small = matches!(groups, Groups::Direct(g) if g[1] == 1 && g[2] == 1 && g[0] >= 1 && g[0] <= ::native::exec::RUN_SMALL);
+            let k = match (key, bkey) {
+                (Some(_), Some(b)) if small => Some(b),
+                (k, _) => k,
+            };
+            if !fits || !k.is_some_and(|k| self.pipes.get(&k).is_some_and(|p| p.is_some())) {
+                // (As any dispatch: its record whole.)
+                ITEM_BATCH_X[4].fetch_add(1, Ordering::Relaxed);
+                let e = Disp { prog, w, wave64, local, rsrc2, rec: RecRef::new(pre), groups, cond: None, own_loads: own.clone(), snap: None, loads_done: true, note: None, wb: WbRanges::new(), h: 0, gpu: Vec::new(), batch: Vec::new() };
+                self.rec_bufs[0] = rec;
+                let r = self.dispatch_one(e, unl);
+                rec = std::mem::take(&mut self.rec_bufs[0]);
+                if out.is_ok() {
+                    out = r;
+                }
+                continue;
+            }
+            let Some(m) = pre.member.as_deref() else { continue };
+            rec.clear();
+            rec.extend_from_slice(&placed);
+            let n = m.words[0].1 as usize;
+            rec[..n].copy_from_slice(&pre.rec[..n]);
+            for &(at, _, c) in &m.loads {
+                let (a, b) = (at as usize, (at + c) as usize);
+                rec[a..b].copy_from_slice(&pre.rec[a..b]);
+            }
+            if check {
+                let mut rr = RecRef::new(pre.clone());
+                if continuous() && !prog.layout.handles.is_empty() {
+                    self.redo_tsharps(w, &mut rr, None, unl);
+                }
+                let mut full = rr.words().to_vec();
+                for &(at, _, c) in &pre.srcs.loads {
+                    let (a, b) = (at as usize, ((at + c) as usize).min(full.len()));
+                    if a < b && b <= placed.len() && !m.loads.iter().any(|&(o, _, _)| o == at) {
+                        // (Its first's loads as the executor patched them: its other loads.)
+                        full[a..b].copy_from_slice(&placed[a..b]);
+                    }
+                }
+                if self.ex.place(w, &prog.plan, &mut full).is_ok() && full.len() == rec.len() {
+                    let differ: Vec<usize> = (0..rec.len()).filter(|&i| rec[i] != full[i]).collect();
+                    if differ.is_empty() {
+                        ITEM_RUNS_X[2].fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        let c = ITEM_RUNS_X[3].fetch_add(1, Ordering::Relaxed);
+                        if c < 24 {
+                            let at: Vec<String> = differ.iter().take(6).map(|&i| format!("@{i} {:#x} (full {:#x})", rec[i], full[i])).collect();
+                            crate::info!("native exec: item batch: a member of {:016x} at flip {} unlike the full path's words (taken instead): {} words [{}]; its own words {:?}, loads {:?}", prog.hash, self.flips, differ.len(), at.join(", "), m.words, m.loads);
+                        }
+                        rec.clear();
+                        rec.extend_from_slice(&full);
+                    }
+                }
+            }
+            if self.streak.0 == pkey {
+                self.streak.1 += 1;
+            } else {
+                self.streak = (pkey, 1);
+            }
+            let Some(pipe) = k.and_then(|k| self.pipes.get(&k)).and_then(|p| p.as_ref()) else { continue };
+            if bkey.is_some() && k == bkey {
+                MEMBERS_BATCHED.fetch_add(1, Ordering::Relaxed);
+            }
+            self.ex.when = None;
+            if !own.is_empty() {
+                self.ex.rec_loads[0].clear();
+                self.ex.rec_loads[0].extend_from_slice(&own);
+            }
+            self.ex.disp_writes.clear();
+            self.ex.disp_writes.extend_from_slice(&twb);
+            self.ex.label_next(prog.hash);
+            let r = self.ex.dispatch(pipe, &rec, groups);
+            self.ex.disp_writes.clear();
+            self.ex.checkpoint(prog.hash, false);
+            self.img.probe_after(&mut self.ex);
+            self.ex.rec_loads[0].clear();
+            if r.is_ok() {
+                self.stats.dispatches += 1;
+                ITEM_RUNS_X[1].fetch_add(1, Ordering::Relaxed);
+                ITEM_BATCH_X[3].fetch_add(1, Ordering::Relaxed);
+            } else if out.is_ok() {
+                out = r;
+            }
+            if grave_on() {
+                self.grave.push(pre);
+                if self.grave.len() >= GRAVE_BATCH {
+                    self.grave_flush();
+                }
+            }
+        }
+        self.rec_bufs[0] = rec;
+        if let Some(t) = self.member_tpl.as_mut().filter(|t| t.run == run) {
+            t.op_n = self.op_n;
+        }
+        out
+    }
+
+    fn dispatch_one(&mut self, mut d: Disp, unl: &[u32]) -> Result<(), String> {
         // (A run's member right after its run's dispatch: over its first as placed, `dispatch_member`.)
         if d.rec.pre.member.is_some() {
             match self.dispatch_member(d, unl) {

@@ -163,6 +163,8 @@ fn main() {
                 println!("{} ({}): {} instructions, wave64 {}, user {}, local {:?}, rsrc2 {:#x}", b.path, o.kind().name(), pp.insts.len(), pp.spec.wave64, pp.spec.user_sgprs, pp.spec.cs_local_size, pp.spec.cs_rsrc2);
                 println!("resources: {:?}", pp.plan.resources.iter().map(|r| (r.kind, r.written, r.atomic)).collect::<Vec<_>>());
                 println!("loads: {:?}", pp.plan.loads);
+                println!("data-only loads: {:?}", pp.plan.load_data.iter().enumerate().filter(|e| *e.1).map(|e| e.0).collect::<Vec<_>>());
+                println!("resources' descriptor provenance: {:?}", pp.plan.resources.iter().map(|r| r.dwords.first().cloned()).collect::<Vec<_>>());
                 println!("table loads: {:?}", pp.plan.table_loads.keys().collect::<Vec<_>>());
                 if std::env::args().any(|a| a == "--dis") {
                     for i in &pp.insts {

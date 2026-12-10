@@ -4068,6 +4068,9 @@ pub(super) fn item_runs_written() -> bool {
 /// as the whole writer's and unlike it.
 pub(super) static ITEM_RUN_REC: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
 
+/// The records' workers' members found pure (`MemberParts::pure`, `exec::item_batch_on`).
+pub(super) static ITEM_BATCH_PURE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// `DS_NATIVE_ITEM_RUNS_CENSUS=1` (diagnosis): the item runs' members and the records no member, by
 /// program and why (`NotMember`'s six, then members), for the item runs' report.
 pub(super) fn item_runs_census() -> bool {
@@ -4191,6 +4194,14 @@ fn member_rec(ps: &mut PreState, prog: &'static Prog, w: &'static Writer<'static
             return Err(user);
         }
         ITEM_RUN_REC[8].fetch_add(1, Relaxed);
+    }
+    // (`exec::item_batch_on`: a member whose record is its first's but for its user words, its own
+    // resources resolved on the GPU, rides in its run's op, `exec::Front::dispatch_member`.)
+    if super::exec::item_batch_on() {
+        parts.pure = parts.res.iter().all(|&r| w.gpu_resolved(r as usize)) && parts.words.iter().all(|&(a, b)| a == 0 || buf.get(a as usize..b as usize) == first.rec.get(a as usize..b as usize));
+        if parts.pure {
+            ITEM_BATCH_PURE.fetch_add(1, Relaxed);
+        }
     }
     ITEM_RUN_REC[0].fetch_add(1, Relaxed);
     item_runs_note(prog.hash, 6);

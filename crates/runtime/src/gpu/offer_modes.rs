@@ -68,7 +68,9 @@ pub struct Modes {
     /// `STENCIL_TEST_VAL_EXPORT_ENABLE` bit 1, `STENCIL_OP_VAL_EXPORT_ENABLE` bit 2) keeps the export in its module
     /// (`StencilExportEXT`, `FragStencilRefEXT`). Where it does not, every such module drops the export (the named fallback,
     /// `Spec::stencil_dropped`), whatever the draw's state: one module per program on a device. The draw that consumes the exported
-    /// reference is refused by name (`targets::refusal::STENCIL_EXPORT_UNSUPPORTED`). True for [`Modes::NONE`] (no device: nothing is
+    /// reference runs where this is true and only the test value is exported (bit 1 alone: `FragStencilRefEXT`, exact when no operation that can
+    /// run stores the reference, else `targets::refusal::STENCIL_EXPORT_REPLACE_OPVAL`); it is refused by name where the device does not offer
+    /// it or the op value is exported (`targets::refusal::STENCIL_EXPORT_UNSUPPORTED`). True for [`Modes::NONE`] (no device: nothing is
     /// left out, the program is translated as it writes).
     pub stencil_export: bool,
 }

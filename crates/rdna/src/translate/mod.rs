@@ -8620,6 +8620,88 @@ mod tests {
         assert!(w.iter().any(|x| x.contains("mrtz compressed export with EN")), "{w:?}");
     }
 
+    /// The value `FragStencilRefEXT` is stored with, per export format (Mesa `ac_export_mrt_z`, the layout `mem::mrtz` cites): the plain
+    /// export (Z format with a 32-bit stencil channel) stores its second source dword, G, as it is; the compressed export (`UINT16_ABGR`)
+    /// stores bits 23:16 of its first source dword (`OpBitFieldUExtract` of offset 16 and count 8), and neither reads the other's source.
+    /// Walks the value's defining instructions back from the store to the output variable; the stencil's own instructions are the same
+    /// whether the Z export also carries the depth and the mask or not.
+    #[test]
+    fn the_stencil_output_is_stored_from_the_stencil_channel_of_each_export_format() {
+        use std::collections::{HashMap, HashSet};
+        // The instruction count, extract offset and count constants of what the FragStencilRefEXT store reads.
+        let cone = |en: u32, compr: bool| {
+            let words = [0xF800_0000 | (8 << 4) | en | (u32::from(compr) << 10) | (1 << 11), 0x0302_0100, 0xBF81_0000];
+            let code = crate::decode_program(&words).unwrap();
+            let plan = crate::analysis::analyze(&code, 2, 0);
+            let out = translate(&code, &plan, &ps_spec(&[])).unwrap();
+            assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+            let mut loader = rspirv::dr::Loader::new();
+            rspirv::binary::parse_words(&out.spirv, &mut loader).unwrap();
+            let m = loader.module();
+            let var = m
+                .annotations
+                .iter()
+                .find(|i| i.class.opcode == spirv::Op::Decorate && i.operands.iter().any(|o| matches!(o, rspirv::dr::Operand::BuiltIn(spirv::BuiltIn::FragStencilRefEXT))))
+                .and_then(|i| match i.operands[0] {
+                    rspirv::dr::Operand::IdRef(id) => Some(id),
+                    _ => None,
+                })
+                .expect("a FragStencilRefEXT output");
+            let consts: HashMap<u32, u32> = m
+                .types_global_values
+                .iter()
+                .filter(|i| i.class.opcode == spirv::Op::Constant)
+                .filter_map(|i| match (i.result_id, i.operands.first()) {
+                    (Some(id), Some(rspirv::dr::Operand::LiteralBit32(v))) => Some((id, *v)),
+                    _ => None,
+                })
+                .collect();
+            let insts: Vec<&rspirv::dr::Instruction> = m.functions.iter().flat_map(|f| f.blocks.iter()).flat_map(|b| b.instructions.iter()).collect();
+            let defs: HashMap<u32, &rspirv::dr::Instruction> = insts.iter().filter_map(|i| i.result_id.map(|id| (id, *i))).collect();
+            let stores: Vec<&&rspirv::dr::Instruction> = insts
+                .iter()
+                .filter(|i| i.class.opcode == spirv::Op::Store && matches!(i.operands[0], rspirv::dr::Operand::IdRef(id) if id == var))
+                .collect();
+            assert_eq!(stores.len(), 1, "one store of the stencil value");
+            let mut seen = HashSet::new();
+            let mut todo = vec![match stores[0].operands[1] {
+                rspirv::dr::Operand::IdRef(id) => id,
+                _ => panic!("store value"),
+            }];
+            let mut extracts = Vec::new();
+            let mut count = 0usize;
+            while let Some(id) = todo.pop() {
+                if !seen.insert(id) {
+                    continue;
+                }
+                let Some(i) = defs.get(&id) else { continue };
+                count += 1;
+                let ids: Vec<u32> = i.operands.iter().filter_map(|o| if let rspirv::dr::Operand::IdRef(x) = o { Some(*x) } else { None }).collect();
+                if i.class.opcode == spirv::Op::BitFieldUExtract {
+                    extracts.push((consts.get(&ids[1]).copied(), consts.get(&ids[2]).copied()));
+                }
+                todo.extend(ids);
+            }
+            (count, extracts)
+        };
+        // Plain export: the stencil is the second source as it is, whatever else the Z export carries.
+        for en in [0x2, 0x3, 0x6, 0x7] {
+            let (count, extracts) = cone(en, false);
+            assert!(extracts.is_empty(), "plain EN {en:#x}: no field extract");
+            assert!(count >= 1);
+        }
+        // Compressed export: bits 23:16 of the first source dword, with and without the mask in the second.
+        for en in [0x3, 0xF] {
+            let (_, extracts) = cone(en, true);
+            assert_eq!(extracts, vec![(Some(16), Some(8))], "compressed EN {en:#x}");
+        }
+        // The same stencil value whatever the other channels are: the plain cone is one size for every combination.
+        let sizes: Vec<usize> = [0x2, 0x3, 0x6, 0x7].iter().map(|&en| cone(en, false).0).collect();
+        assert!(sizes.windows(2).all(|w| w[0] == w[1]), "{sizes:?}");
+        let sizes: Vec<usize> = [0x3, 0xF].iter().map(|&en| cone(en, true).0).collect();
+        assert!(sizes.windows(2).all(|w| w[0] == w[1]), "{sizes:?}");
+    }
+
     /// `Spec::stencil_dropped`: the Z export's stencil channel is left out of the module (no `StencilExportEXT` capability, no
     /// `SPV_EXT_shader_stencil_export` extension, no `FragStencilRefEXT` output, no `StencilRefReplacingEXT` mode) for every form of the
     /// export (plain and compressed, alone and with the depth and the mask), and the depth and the mask stay. The early-fragment-test

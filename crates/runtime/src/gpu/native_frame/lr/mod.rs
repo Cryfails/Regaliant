@@ -2,6 +2,7 @@
 //! Each submodule is filled by the piece named in its own first line.
 
 pub(crate) mod host;
+pub(crate) mod maps;
 pub(crate) mod count;
 pub(crate) mod shot;
 pub(crate) mod time;

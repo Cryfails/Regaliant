@@ -9,6 +9,8 @@ use crate::hle::libs::agc_cmd::{DS_MAGIC, op, pop};
 use parking_lot::Mutex;
 use std::sync::Arc;
 
+mod agc_packets;
+
 const BASE: u64 = 0x4_0000_0000;
 
 fn pkt(opcode: u32, payload: &[u32]) -> Vec<u32> {
@@ -55,6 +57,9 @@ struct Rig {
     host: Arc<SparseHost>,
     reader: Reader,
     next: u64,
+    /// The register census lines (round R13, `regs::regdisp`: `reg_unlisted_0x0B008` ...) of the registers these streams write by the way. `run` moves them
+    /// here, out of `reader.skips`, so the tests of the packets keep asserting their own names; the R13 tests below read them.
+    registers: Skips,
 }
 
 impl Rig {
@@ -65,7 +70,7 @@ impl Rig {
     fn named(name: &str, queue: u32) -> Rig {
         let host = Arc::new(SparseHost::new());
         let reader = Reader::new(name, queue, queue != crate::gpu::GFX, host.clone(), Arc::new(LabelBook::default()));
-        Rig { host, reader, next: BASE }
+        Rig { host, reader, next: BASE, registers: Skips::default() }
     }
 
     /// Places a buffer in memory (page aligned) and returns its address.
@@ -79,6 +84,15 @@ impl Rig {
     fn run(&mut self, words: &[u32]) {
         let at = self.place(words);
         self.reader.run(at, words.len() as u32);
+        self.move_register_names();
+    }
+
+    fn move_register_names(&mut self) {
+        let keys: Vec<_> = self.reader.skips.map.keys().filter(|(n, _)| super::regs::regdisp::is_census_name(n)).copied().collect();
+        for k in keys {
+            let c = self.reader.skips.map.remove(&k).unwrap_or(0);
+            *self.registers.map.entry(k).or_insert(0) += c;
+        }
     }
 
     fn counts(&self) -> Counts {
@@ -568,6 +582,32 @@ fn native_frame_display_buffer_wait_ends_when_the_buffer_is_free() {
     rig.host.set_wait_budget(std::time::Duration::from_millis(20));
     rig.run(&private(pop::WAIT_SAFE_FOR_RENDERING, &[1, 5]));
     assert_eq!(rig.skip(name::DISPLAY_BUFFER_WAIT_TIMEOUT), 1);
+}
+
+/// The LOD_STATS packet of a reader with a feedback sink (`lodfeed::LodSink`, a live engine's queue) goes to the sink with its words; what the
+/// sink refuses is the reader's skip by the sink's name; no buffer goes nowhere; a reader without a sink keeps `lod_stats_not_written`.
+#[test]
+fn the_lod_stats_packet_goes_to_the_feedback_sink() {
+    use super::lodfeed::LodSink;
+    use std::sync::Mutex;
+    struct Sink(Mutex<Vec<(u64, u32, u32)>>, Mutex<Result<(), &'static str>>);
+    impl LodSink for Sink {
+        fn lod_stats(&self, addr: u64, size: u32, flags: u32) -> Result<(), &'static str> {
+            self.0.lock().unwrap().push((addr, size, flags));
+            *self.1.lock().unwrap()
+        }
+    }
+    let sink = Arc::new(Sink(Mutex::new(Vec::new()), Mutex::new(Ok(()))));
+    let mut rig = Rig::new();
+    rig.reader.lod = Some(sink.clone());
+    rig.run(&cat(&[private(pop::LOD_STATS, &[lo(BASE), hi(BASE), 0x1000, 0x80000]), private(pop::LOD_STATS, &[0, 0, 0x1000, 0x80000])]));
+    assert_eq!(*sink.0.lock().unwrap(), vec![(BASE, 0x1000, 0x80000)]);
+    assert_eq!(rig.skip(name::LOD_STATS_NOT_WRITTEN), 0);
+    *sink.1.lock().unwrap() = Err("lod_stats_flags_unproven");
+    rig.run(&private(pop::LOD_STATS, &[lo(BASE), hi(BASE), 0x1000, 0]));
+    assert_eq!(rig.skip("lod_stats_flags_unproven"), 1);
+    assert_eq!(rig.skip(name::LOD_STATS_NOT_WRITTEN), 0);
+    assert_eq!(sink.0.lock().unwrap().len(), 2);
 }
 
 #[test]
@@ -2082,4 +2122,96 @@ fn r12_a_flip_queue_that_stays_full_is_refused_by_name_when_the_budget_is_spent(
     assert_eq!(named_skips(&rig), vec![("flip_queue_full_timeout".to_string(), 1)]);
     assert_eq!(rig.host.flips.load(std::sync::atomic::Ordering::Relaxed), 0, "no flip was queued");
     assert_eq!(rig.counts().draws, 1, "the walk goes on");
+}
+
+/// Round R13 (the register disposition table), through the reader: the registers a walk writes that the table names are counted in `reader.skips` once the
+/// command buffer is done (`Reader::run` folds them), by the SET_*_REG forms, the LOAD_*_REG pair tables and the register-form WRITE_DATA alike, with the
+/// address in the name; a write to an applied register names nothing. (These tests call `reader.run` themselves: `Rig::run` moves these lines aside.)
+#[test]
+fn r13_the_walk_names_the_registers_the_table_names_and_only_those() {
+    let table = BASE + 0xA_0000;
+    let mut rig = Rig::new();
+    rig.host.put(table, &[0xDB, 7, 0x10, 9, 0x2000, 1]);
+    let stream = cat(&[
+        pkt(op::SET_CONTEXT_REG, &[0xDB, 5]), // CONTEXT_RESERVED_REG0: reg_reserved
+        pkt(op::SET_CONTEXT_REG, &[0x10, 1]), // applied: nothing
+        pkt(op::SET_UCONFIG_REG, &[0x24A, 0]), // GE_INDX_OFFSET: reg_value_unsourced
+        pkt(op::SET_SH_REG, &[6, 0x55]),      // SPI_SHADER_PGM_CHKSUM_PS: no effect, nothing
+        pkt(op::LOAD_CONTEXT_REG_INDEX, &[lo(table), hi(table), 3]), // 0xDB again, 0x10, and an index past the file
+        pkt(op::WRITE_DATA, &[0, 0xB000, 0, 3]),                     // SH dword 0 by address: reg_unlisted
+    ]);
+    let at = rig.place(&stream);
+    rig.reader.run(at, stream.len() as u32);
+    let mut got = std::collections::BTreeMap::new();
+    rig.reader.skips.add_into(&mut got);
+    let want: std::collections::BTreeMap<String, u64> = [
+        ("reg_reserved_0x2836C", 2),
+        ("reg_value_unsourced_0x30928", 1),
+        ("reg_unlisted_0x0B000", 1),
+        ("reg_beyond_file:4", 1),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v))
+    .collect();
+    assert_eq!(got, want);
+    assert!(rig.reader.regs.pending.is_empty(), "the fold empties the pending list");
+    // Every value is kept.
+    assert_eq!(rig.reader.reg(Space::Ctx, 0xDB), 7);
+    assert_eq!(rig.reader.reg(Space::Sh, 0), 3);
+    // `Rig::run` keeps these lines aside and leaves `reader.skips` to the packets' own names.
+    let mut aside = Rig::new();
+    aside.run(&pkt(op::SET_CONTEXT_REG, &[0xDB, 5]));
+    assert!(aside.reader.skips.is_empty());
+    assert_eq!(super::regs::regdisp::count(&aside.registers, super::regs::regdisp::Class::Reserved), 1);
+}
+
+/// CLEAR_STATE and the private CONTEXT_STATE with op 0 or 3 load the Agc default table, which came from a public research table: each is named once and
+/// names the refused registers among the defaults; a push and a pop name nothing (the values come back as they were).
+#[test]
+fn r13_a_clear_names_the_unsourced_clear_state_values_and_a_push_or_pop_does_not() {
+    use super::regs::regdisp::{CLEAR_STATE_VALUES_UNSOURCED as CLEARED, Class, class_of_addr, count};
+    // The refused registers among the nonzero defaults, by class (the context file's reset values: `regs::context_defaults`).
+    let mut want = std::collections::HashMap::new();
+    for &(i, _) in super::regs::context_defaults() {
+        if let Some(c) = class_of_addr(CTX_BASE + 4 * i) {
+            *want.entry(c).or_insert(0u64) += 1;
+        }
+    }
+    assert!(want.get(&Class::Reserved) >= Some(&1) && want.get(&Class::Unlisted) >= Some(&2), "{want:?}");
+    for words in [pkt(op::CLEAR_STATE, &[0]), pkt(op::CLEAR_STATE, &[3]), private(pop::CONTEXT_STATE, &[0]), private(pop::CONTEXT_STATE, &[3])] {
+        let mut rig = Rig::new();
+        let at = rig.place(&words);
+        rig.reader.run(at, words.len() as u32);
+        assert_eq!(rig.reader.skips.count(CLEARED), 1);
+        for c in Class::IN_FILE {
+            assert_eq!(count(&rig.reader.skips, c), want.get(&c).copied().unwrap_or(0), "{c:?}");
+        }
+    }
+    for words in [pkt(op::CLEAR_STATE, &[1]), pkt(op::CLEAR_STATE, &[2]), private(pop::CONTEXT_STATE, &[1])] {
+        let mut rig = Rig::new();
+        let at = rig.place(&words);
+        rig.reader.run(at, words.len() as u32);
+        assert_eq!(rig.reader.skips.count(CLEARED), 0);
+        assert_eq!(count(&rig.reader.skips, Class::Reserved) + count(&rig.reader.skips, Class::Unlisted), 0);
+    }
+}
+
+/// A saved frame's seed: the registers it holds that the table names are named once, when the reader is seeded and the first buffer is done.
+#[test]
+fn r13_a_seeded_reader_names_the_nonzero_refused_registers_it_starts_with() {
+    let mut rig = Rig::new();
+    let mut seed = rig.reader.state();
+    seed.ctx[0xDB] = 0x2000;
+    seed.ctx[0xEB] = 0xFF00_FF00;
+    seed.sh[0x10C] = 9; // gated: not named
+    seed.uc[0x2D3] = 1;
+    rig.reader.seed(&seed);
+    rig.run(&pkt(op::NOP, &[0]));
+    let mut got = std::collections::BTreeMap::new();
+    rig.registers.add_into(&mut got);
+    let want: std::collections::BTreeMap<String, u64> = [("reg_reserved_0x2836C", 1), ("reg_unlisted_0x283AC", 1), ("reg_unlisted_0x30B4C", 1)]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+    assert_eq!(got, want);
 }

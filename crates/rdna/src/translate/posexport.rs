@@ -322,15 +322,7 @@ pub(super) fn export(tr: &mut T, ins: &Inst, w: u32, vals: &[Word]) -> R<()> {
     match vector {
         Vector::Misc => {
             if l.point_size() && channel(tr, 0, "the point size") {
-                let f = tr.t.f32;
-                let var = match tr.out_psize {
-                    Some(v) => v,
-                    None => {
-                        let v = tr.output(f, Some(BuiltIn::PointSize), None);
-                        tr.out_psize = Some(v);
-                        v
-                    }
-                };
+                let var = point_size_var(tr);
                 let x = tr.to_f(vals[0])?;
                 ok(tr.b.store(var, x, None, []))?;
                 tr.pos_seen |= SEEN_PSIZE;
@@ -426,6 +418,28 @@ pub(super) fn export(tr: &mut T, ins: &Inst, w: u32, vals: &[Word]) -> R<()> {
 fn viewport_layer_capability(tr: &mut T) {
     tr.b.capability(spirv::Capability::ShaderViewportIndexLayerEXT);
     tr.b.extension("SPV_EXT_shader_viewport_index_layer");
+}
+
+/// The stage's one `PointSize` output, made at its first writer: the program's export of the size (USE_VTX_POINT_SIZE) or, where the layout does
+/// not have it, the draw's size (`mem::point_size`, `Spec::clip_planes`). Vulkan has one `PointSize` per stage, so the two sources share it.
+pub(super) fn point_size_var(tr: &mut T) -> Word {
+    match tr.out_psize {
+        Some(v) => v,
+        None => {
+            let f = tr.t.f32;
+            let v = tr.output(f, Some(BuiltIn::PointSize), None);
+            tr.out_psize = Some(v);
+            v
+        }
+    }
+}
+
+/// Whether the stage's program is the source of its point size: PA_CL_VS_OUT_CNTL.USE_VTX_POINT_SIZE (bit 16) is set in the layout the draw gave
+/// (`Spec::vs_out`). Then the position export writes `PointSize` and the draw's own size (`Spec::clip_planes`) is not written; without the bit
+/// the program's misc vector, if exported, is not read for the size and the draw's size is the one write. Either way `PointSize` is written
+/// once per stage.
+pub fn program_sets_point_size(vs_out: Option<u32>) -> bool {
+    vs_out.is_some_and(|w| Layout::of(w).point_size())
 }
 
 /// The end of a vertex stage's translation: an output the layout enables that no export wrote is a named refusal (the hardware would
@@ -683,7 +697,8 @@ mod tests {
     fn the_stages_own_clip_distances_follow_the_two_z_planes() {
         let word = 1 << 22 | 0b101;
         let m = module(&vertex(Some(word), true, &[(13, 0b0101, false)]));
-        assert_eq!(builtins(&m), want(&[("ClipDistance", 4)]));
+        // (and the draw's `PointSize`, the same form's: no layout bit 16, so no program size)
+        assert_eq!(builtins(&m), want(&[("ClipDistance", 4), ("PointSize", 0)]));
         // Where the layout has no distance the module is the stage's own, whatever the word holds.
         let plain = vertex(None, true, &[]);
         for w in [0, 1 << 21, 0xD0000 | 1 << 21] {
@@ -695,9 +710,48 @@ mod tests {
                 assert!(with.warnings.is_empty());
             }
         }
-        assert_eq!(builtins(&module(&plain)), want(&[("ClipDistance", 2)]));
+        assert_eq!(builtins(&module(&plain)), want(&[("ClipDistance", 2), ("PointSize", 0)]));
         // Without the planes the stage's own distances are the whole array.
         assert_eq!(builtins(&module(&vertex(Some(word), false, &[(13, 0b0101, false)]))), want(&[("ClipDistance", 2)]));
+    }
+
+    /// The stores to the module's `PointSize` variables: (the number of variables, the number of stores to them).
+    fn point_size_writes(m: &Module) -> (usize, usize) {
+        let vars: Vec<u32> = m.annotations.iter().filter(|i| i.class.opcode == spirv::Op::Decorate).filter_map(|d| match (d.operands.first(), d.operands.get(2)) {
+            (Some(Operand::IdRef(v)), Some(Operand::BuiltIn(spirv::BuiltIn::PointSize))) => Some(*v),
+            _ => None,
+        }).collect();
+        let stores = m.functions.iter().flat_map(|f| f.blocks.iter().flat_map(|b| b.instructions.iter()))
+            .filter(|i| i.class.opcode == spirv::Op::Store && matches!(i.operands.first(), Some(Operand::IdRef(v)) if vars.contains(v))).count();
+        (vars.len(), stores)
+    }
+
+    /// One `PointSize` write per vertex stage, whichever sources the stage has (the program's misc export under USE_VTX_POINT_SIZE, bit 16, and the
+    /// draw's size under `clip_planes`): the program's where the bit is set (the draw's dword is not read for it), the draw's where it is not, none
+    /// where neither applies; the one variable has one store.
+    #[test]
+    fn a_stage_with_both_point_size_sources_writes_one() {
+        let misc = 1 << 21;
+        let program = [(13, 0b0101, false)];
+        for planes in [false, true] {
+            // Bit 16 set: the program is the source, a draw size alongside it or not.
+            let m = module(&vertex(Some(misc | 1 << 16), planes, &program));
+            assert_eq!(point_size_writes(&m), (1, 1), "program size, planes {planes}");
+            // Bit 16 clear (the misc vector enabled for the layer): the draw's size where the stage has it, else no PointSize.
+            let out = vertex(Some(misc | 1 << 18), planes, &program);
+            assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+            assert_eq!(point_size_writes(&module(&out)), if planes { (1, 1) } else { (0, 0) }, "draw size, planes {planes}");
+            // No layout at all: the draw's size alone.
+            assert_eq!(point_size_writes(&module(&vertex(None, planes, &[]))), if planes { (1, 1) } else { (0, 0) }, "no layout, planes {planes}");
+        }
+        // The program's export enables no point size channel: a named warning, and the draw's size is not a stand-in for it.
+        let out = vertex(Some(misc | 1 << 16), true, &[(13, 0b0100, false)]);
+        assert!(out.warnings.iter().any(|w| w.contains("export_pos_channel_disabled")), "{:?}", out.warnings);
+        assert!(out.warnings.iter().any(|w| w.contains("export_pos_missing")), "{:?}", out.warnings);
+        assert_eq!(point_size_writes(&module(&out)), (0, 0));
+        let with = module(&vertex(Some(misc | 1 << 16), true, &program));
+        assert_eq!(builtins(&with).get("PointSize"), Some(&0));
+        assert!(program_sets_point_size(Some(misc | 1 << 16)) && !program_sets_point_size(Some(misc)) && !program_sets_point_size(None));
     }
 
     /// What no source defines is a named refusal: an export no enabled vector lands in, a channel the layout needs and the export does

@@ -136,9 +136,11 @@ fn batch_map(entries: *const BatchEntry, n: i32, out: *mut i32, flags: i32) -> i
                 r
             }
             3 => flexible(&mut a, e.length, e.protection as i32, flags | MAP_FIXED, "batch-flex"),
+            // ORBIS_KERNEL_MAP_OP_TYPE_PROTECT (shadPS4 `memory.h` `MemoryOpTypes`): protection and memory type over the range.
+            // Census label `mtype_change_recorded`.
             4 => {
-                let t = crate::memtrail::begin("batch protect (op 4)", || format!("entry {i}, start {:#x}, len {:#x}, prot {:#x}", e.start, e.length, e.protection), e.start, e.start + e.length, false);
-                let r = match MEM.lock().protect(e.start, e.start + e.length, e.protection as u32) {
+                let t = crate::memtrail::begin("batch type protect (op 4, mtype_change_recorded)", || format!("entry {i}, start {:#x}, len {:#x}, prot {:#x}, type {}", e.start, e.length, e.protection, e.mtype), e.start, e.start + e.length, false);
+                let r = match MEM.lock().protect_type(e.start, e.start + e.length, e.protection as u32, e.mtype as i32) {
                     Ok(()) => 0,
                     Err(_) => sce(EINVAL),
                 };
@@ -147,8 +149,12 @@ fn batch_map(entries: *const BatchEntry, n: i32, out: *mut i32, flags: i32) -> i
                 }
                 r
             }
+            // The public enum ends at 4: a larger value is a named refusal (EINVAL), `batch_map_op_invalid`.
             op => {
-                crate::error!("sceKernelBatchMap: unsupported operation {op}");
+                let t = crate::memtrail::begin("batch_map_op_invalid", || format!("entry {i}, operation {op}"), e.start, e.start.saturating_add(e.length), false);
+                if let Some(t) = t {
+                    t.end(sce(EINVAL) as i64, "", None);
+                }
                 sce(EINVAL)
             }
         };
@@ -286,7 +292,14 @@ sysv! {
         r
     }
     fn sceKernelMtypeprotect(addr: u64, len: u64, mtype: i32, prot: i32) -> i32 {
-        sceKernelMprotect(addr, len, prot)
+        let start = mem::align_down(addr, PAGE);
+        let end = mem::align_up(addr + len, PAGE);
+        let t = crate::memtrail::begin("type protect (mtype_change_recorded)", || format!("addr {addr:#x}, len {len:#x}, type {mtype}, prot {prot:#x}"), start, end, false);
+        let r = match MEM.lock().protect_type(start, end, prot as u32, mtype) { Ok(()) => 0, Err(_) => sce(EINVAL) };
+        if let Some(t) = t {
+            t.end(r as i64, "", None);
+        }
+        r
     }
     fn sceKernelReserveVirtualRange(addr: *mut u64, len: u64, flags: i32, align: u64) -> i32 {
         map_common(addr, len, 0, flags, VmaKind::Reserved, 0, align, "reserved")
@@ -394,4 +407,156 @@ pub fn register(r: &mut Registry) {
         sceKernelIsStack,
     ]);
     reg!(r, "libScePosix", [mmap, munmap, mprotect, msync, madvise, getpagesize]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mem::{DmemBlock, PROT_CPU_READ, PROT_CPU_WRITE, Vma};
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+
+    const RW: u32 = PROT_CPU_READ | PROT_CPU_WRITE;
+    const PHYS: u64 = 0x100_0000;
+
+    /// What `sceKernelVirtualQuery` answers at `a`: (start, end, offset, protection, memory type).
+    unsafe fn query(a: u64) -> (u64, u64, u64, i32, i32) {
+        let mut q = std::mem::MaybeUninit::<VirtualQueryInfo>::zeroed();
+        assert_eq!(sceKernelVirtualQuery(a, 0, q.as_mut_ptr() as *mut u8, std::mem::size_of::<VirtualQueryInfo>() as u64), 0);
+        let q = q.assume_init();
+        (q.start, q.end, q.offset, q.protection, q.memory_type)
+    }
+
+    /// What `sceKernelGetDirectMemoryType` answers at physical `p`: (type, block start, block end).
+    unsafe fn dmem_type(p: u64) -> (i32, i64, i64) {
+        let (mut t, mut s, mut e) = (-1i32, 0i64, 0i64);
+        assert_eq!(sceKernelGetDirectMemoryType(p as i64, &mut t, &mut s, &mut e), 0);
+        (t, s, e)
+    }
+
+    /// Real committed host memory under a direct mapping of `pages` pages at `base` (physical `PHYS`, one block of type 3) and a
+    /// flexible mapping of 2 pages after it; a block of type 2 follows the direct one in physical memory.
+    fn setup(base: u64, pages: u64) -> (u64, u64) {
+        let size = (pages + 2) * PAGE;
+        assert!(!unsafe { VirtualAlloc(base as _, size as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.is_null());
+        let vma = |start: u64, size: u64, kind: VmaKind, phys: u64, name: &str| Vma { start, size, kind, prot: RW, phys, mtype: 0, name: name.into(), slots: 0, off: 0, born: 0 };
+        let mut st = MEM.lock();
+        st.vmas.insert(base, vma(base, pages * PAGE, VmaKind::Direct, PHYS, "d"));
+        st.vmas.insert(base + pages * PAGE, vma(base + pages * PAGE, 2 * PAGE, VmaKind::Flexible, 0, "f"));
+        st.dmem.insert(PHYS, DmemBlock { size: pages * PAGE, mtype: 3 });
+        st.dmem.insert(PHYS + pages * PAGE, DmemBlock { size: PAGE, mtype: 2 });
+        (base, PHYS)
+    }
+
+    fn entry(start: u64, length: u64, protection: u8, mtype: u8, operation: i32) -> BatchEntry {
+        BatchEntry { start, offset: 0, length, protection, mtype, reserved: 0, operation }
+    }
+
+    fn run(entries: &[BatchEntry]) -> (i32, i32) {
+        let mut done = -1;
+        let r = batch_map(entries.as_ptr(), entries.len() as i32, &mut done, MAP_FIXED);
+        (r, done)
+    }
+
+    /// Operation 4 over part of a direct mapping changes protection and type of that part only (the mapping splits at both ends);
+    /// the pieces before and after, the neighbours and the physical blocks outside the range keep theirs. Every value of the
+    /// type byte is recorded; each protection (none, read, read-write) is applied; operation 2 over the same range keeps the type.
+    #[test]
+    fn batch_op4_sets_type_and_protection_of_its_range_only() {
+        if !crate::mem::test_state::isolated(concat!(module_path!(), "::batch_op4_sets_type_and_protection_of_its_range_only")) {
+            return;
+        }
+        let (a, p) = setup(0x7F12_0000_0000, 8);
+        unsafe {
+            assert_eq!(run(&[entry(a + 2 * PAGE, 2 * PAGE, PROT_CPU_READ as u8, 5, 4)]), (0, 1));
+            assert_eq!(query(a), (a, a + 2 * PAGE, p, RW as i32, 0), "before the range: untouched");
+            assert_eq!(query(a + 3 * PAGE), (a + 2 * PAGE, a + 4 * PAGE, p + 2 * PAGE, PROT_CPU_READ as i32, 5), "the range: type and protection");
+            assert_eq!(query(a + 4 * PAGE), (a + 4 * PAGE, a + 8 * PAGE, p + 4 * PAGE, RW as i32, 0), "after the range: untouched");
+            assert_eq!(dmem_type(p + PAGE), (3, p as i64, (p + 2 * PAGE) as i64));
+            assert_eq!(dmem_type(p + 2 * PAGE + 5), (5, (p + 2 * PAGE) as i64, (p + 4 * PAGE) as i64), "the physical block answers with the new type");
+            assert_eq!(dmem_type(p + 7 * PAGE), (3, (p + 4 * PAGE) as i64, (p + 8 * PAGE) as i64));
+            assert_eq!(dmem_type(p + 8 * PAGE), (2, p as i64 + 8 * PAGE as i64, p as i64 + 9 * PAGE as i64), "the next block");
+            assert_eq!(query(a + 8 * PAGE).4, 0, "the flexible neighbour");
+            // Nochange: operation 2 over the range changes the protection and keeps the type, in the mapping and the block.
+            assert_eq!(run(&[entry(a + 2 * PAGE, 2 * PAGE, RW as u8, 0, 2)]), (0, 1));
+            assert_eq!(query(a + 2 * PAGE), (a + 2 * PAGE, a + 4 * PAGE, p + 2 * PAGE, RW as i32, 5), "op 2 keeps the type");
+            assert_eq!(dmem_type(p + 2 * PAGE).0, 5);
+            // Every protection and every value of the type byte, over the first page.
+            for prot in [0u8, PROT_CPU_READ as u8, RW as u8] {
+                for t in 0..=255u8 {
+                    assert_eq!(run(&[entry(a, PAGE, prot, t, 4)]), (0, 1));
+                    assert_eq!(query(a), (a, a + PAGE, p, prot as i32, t as i32));
+                    assert_eq!(dmem_type(p).0, t as i32);
+                    assert_eq!(dmem_type(p + PAGE).0, 3, "the page after keeps its block");
+                }
+            }
+            // A flexible mapping records the type too (no physical block); two entries run in order and both count.
+            assert_eq!(run(&[entry(a + 8 * PAGE, 2 * PAGE, RW as u8, 7, 4), entry(a + 4 * PAGE, PAGE, PROT_CPU_READ as u8, 9, 4)]), (0, 2));
+            assert_eq!(query(a + 9 * PAGE).4, 7);
+            assert_eq!(query(a + 4 * PAGE), (a + 4 * PAGE, a + 5 * PAGE, p + 4 * PAGE, PROT_CPU_READ as i32, 9));
+            assert_eq!(dmem_type(p + 8 * PAGE).0, 2, "a flexible mapping touches no physical block");
+        }
+    }
+
+    /// `sceKernelMtypeprotect` does the same as operation 4: type and protection of the range, an unaligned range widened to
+    /// pages, a reserved piece in the range keeps its answers.
+    #[test]
+    fn mtypeprotect_records_the_type_with_the_protection() {
+        if !crate::mem::test_state::isolated(concat!(module_path!(), "::mtypeprotect_records_the_type_with_the_protection")) {
+            return;
+        }
+        let (a, p) = setup(0x7F13_0000_0000, 4);
+        {
+            let mut st = MEM.lock();
+            let r = a + 6 * PAGE;
+            st.vmas.insert(r, Vma { start: r, size: 2 * PAGE, kind: VmaKind::Reserved, prot: 0, phys: 0, mtype: 0, name: "r".into(), slots: 0, off: 0, born: 0 });
+        }
+        unsafe {
+            // Unaligned: bytes 0x10..0x20 into page 1 widen to that page.
+            assert_eq!(sceKernelMtypeprotect(a + PAGE + 0x10, 0x10, 10, PROT_CPU_READ as i32), 0);
+            assert_eq!(query(a + PAGE), (a + PAGE, a + 2 * PAGE, p + PAGE, PROT_CPU_READ as i32, 10));
+            assert_eq!(query(a), (a, a + PAGE, p, RW as i32, 0), "the page before");
+            assert_eq!(query(a + 2 * PAGE).4, 0, "the page after");
+            assert_eq!(dmem_type(p + PAGE + 1), (10, (p + PAGE) as i64, (p + 2 * PAGE) as i64));
+            assert_eq!(dmem_type(p).0, 3);
+            // Across the mapped end and into the flexible mapping and the reserved range: mapped pieces change, the reserved one keeps its type.
+            assert_eq!(sceKernelMtypeprotect(a + 3 * PAGE, 5 * PAGE, 4, RW as i32), 0);
+            assert_eq!(query(a + 3 * PAGE).4, 4);
+            assert_eq!(query(a + 4 * PAGE).4, 4);
+            assert_eq!(query(a + 6 * PAGE).4, 0, "reserved");
+            assert_eq!(dmem_type(p + 3 * PAGE).0, 4);
+            assert_eq!(dmem_type(p + 4 * PAGE).0, 2, "the block after the mapping");
+            // Every value of the type argument, negative included, is answered as given.
+            for t in [0, 1, 2, 3, 255, 256, i32::MAX, -1] {
+                assert_eq!(sceKernelMtypeprotect(a, PAGE, t, RW as i32), 0);
+                assert_eq!(query(a).4, t);
+                assert_eq!(dmem_type(p).0, t);
+            }
+            // Nochange: mprotect over the same page keeps the type.
+            assert_eq!(sceKernelMprotect(a, PAGE, PROT_CPU_READ as i32), 0);
+            assert_eq!(query(a).3, PROT_CPU_READ as i32);
+            assert_eq!(query(a).4, -1);
+        }
+    }
+
+    /// Operations above 4 (and a negative one) are refused with EINVAL, named `batch_map_op_invalid`, before anything changes; the
+    /// entries before them count as done; operations 0..=4 are not refused.
+    #[test]
+    fn batch_ops_above_4_are_invalid_and_change_nothing() {
+        if !crate::mem::test_state::isolated(concat!(module_path!(), "::batch_ops_above_4_are_invalid_and_change_nothing")) {
+            return;
+        }
+        let (a, p) = setup(0x7F14_0000_0000, 4);
+        unsafe {
+            for op in [5, 6, 7, 100, -1, i32::MAX] {
+                assert_eq!(run(&[entry(a, PAGE, PROT_CPU_READ as u8, 9, op)]), (sce(EINVAL), 0), "op {op}");
+                assert_eq!(query(a), (a, a + 4 * PAGE, p, RW as i32, 0), "op {op} changed nothing");
+                assert_eq!(dmem_type(p).0, 3);
+            }
+            // After a good op 4 entry: it counts, the refused one stops the batch and the later entry does not run.
+            assert_eq!(run(&[entry(a, PAGE, PROT_CPU_READ as u8, 6, 4), entry(a + PAGE, PAGE, PROT_CPU_READ as u8, 8, 5), entry(a + 2 * PAGE, PAGE, PROT_CPU_READ as u8, 8, 4)]), (sce(EINVAL), 1));
+            assert_eq!(query(a).4, 6);
+            assert_eq!(query(a + PAGE).4, 0, "the refused entry");
+            assert_eq!(query(a + 2 * PAGE).4, 0, "the entry after it never ran");
+        }
+    }
 }

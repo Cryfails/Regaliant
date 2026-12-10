@@ -4809,6 +4809,46 @@ impl MemState {
         Ok(())
     }
 
+    /// Protection and memory type over `[start, end)` (`sceKernelMtypeprotect`, and `sceKernelBatchMap` operation 4,
+    /// ORBIS_KERNEL_MAP_OP_TYPE_PROTECT; shadPS4 `memory.h` `MemoryOpTypes`). Pieces are split at both ends as `protect` does.
+    /// The type is recorded on every mapped (not reserved) piece in the range and, for direct memory, on the physical blocks
+    /// they map, so `sceKernelVirtualQuery` and `sceKernelGetDirectMemoryType` answer with it. On a PC the type changes no host
+    /// attribute (the engine owns GPU coherence); only the answers the title reads. Cost: one protect plus a walk of the
+    /// pieces and blocks in the range, at the call, nothing per frame.
+    pub fn protect_type(&mut self, start: u64, end: u64, prot: u32, mtype: i32) -> Result<(), MemError> {
+        self.protect(start, end, prot)?;
+        let mut phys: Vec<(u64, u64)> = Vec::new();
+        for (_, v) in self.vmas.range_mut(start..end) {
+            if v.kind == VmaKind::Reserved {
+                continue;
+            }
+            v.mtype = mtype;
+            if v.kind == VmaKind::Direct {
+                phys.push((v.phys, v.phys + v.size));
+            }
+        }
+        for (lo, hi) in phys {
+            self.dmem_set_type(lo, hi, mtype);
+        }
+        Ok(())
+    }
+
+    /// The type of the allocated direct memory in `[lo, hi)` (blocks split at the ends; unallocated gaps stay unallocated).
+    fn dmem_set_type(&mut self, lo: u64, hi: u64, mtype: i32) {
+        let keys: Vec<u64> = self.dmem.range(..hi).filter(|(s, b)| **s + b.size > lo).map(|(s, _)| *s).collect();
+        for s in keys {
+            let b = self.dmem.remove(&s).unwrap();
+            let e = s + b.size;
+            if s < lo {
+                self.dmem.insert(s, DmemBlock { size: lo - s, mtype: b.mtype });
+            }
+            if e > hi {
+                self.dmem.insert(hi, DmemBlock { size: e - hi, mtype: b.mtype });
+            }
+            self.dmem.insert(s.max(lo), DmemBlock { size: e.min(hi) - s.max(lo), mtype });
+        }
+    }
+
     pub fn dmem_allocate(&mut self, search_start: u64, search_end: u64, len: u64, align: u64, mtype: i32) -> Option<u64> {
         let align = align.max(PAGE);
         let end_limit = search_end.min(DMEM_SIZE);
@@ -4992,6 +5032,28 @@ mod tests {
         }
         let g2 = MAP_GEN.load(std::sync::atomic::Ordering::SeqCst);
         assert!(!revalidate(&mut runs, g1, g2), "changes no longer all known");
+    }
+
+    /// `dmem_set_type`: blocks split at both ends of the range and the covered parts take the type; a gap of unallocated
+    /// physical memory stays unallocated; blocks outside the range and a range holding no block change nothing.
+    #[test]
+    fn dmem_set_type_splits_blocks_and_leaves_gaps() {
+        let mut st = MemState::for_test();
+        st.dmem.insert(0, DmemBlock { size: 0x8000, mtype: 3 });
+        st.dmem.insert(0x10000, DmemBlock { size: 0x8000, mtype: 2 });
+        let blocks = |st: &MemState| st.dmem.iter().map(|(s, b)| (*s, b.size, b.mtype)).collect::<Vec<_>>();
+        st.dmem_set_type(0x4000, 0x14000, 9);
+        assert_eq!(blocks(&st), vec![(0, 0x4000, 3), (0x4000, 0x4000, 9), (0x10000, 0x4000, 9), (0x14000, 0x4000, 2)]);
+        // A range wholly inside the gap, and one past every block: nothing.
+        let before = blocks(&st);
+        st.dmem_set_type(0x8000, 0x10000, 5);
+        st.dmem_set_type(0x20000, 0x30000, 5);
+        assert_eq!(blocks(&st), before);
+        // A range inside one block: three pieces; a range equal to a block: no split.
+        st.dmem_set_type(0x1000, 0x2000, 7);
+        assert_eq!(blocks(&st)[..4], [(0, 0x1000, 3), (0x1000, 0x1000, 7), (0x2000, 0x2000, 3), (0x4000, 0x4000, 9)]);
+        st.dmem_set_type(0x14000, 0x18000, 1);
+        assert_eq!(*blocks(&st).last().unwrap(), (0x14000, 0x4000, 1));
     }
 
     fn vma_of(start: u64, size: u64, kind: VmaKind, prot: u32, phys: u64, mtype: i32, name: &str) -> Vma {

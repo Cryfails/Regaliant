@@ -1553,7 +1553,7 @@ unsafe fn run_once(run: usize, outdir: &Path, v: &mut Vec<(String, Verdict)>) ->
         let code = build_shader(kd, ui);
         if run == 0 {
             if let Ok(val) = std::env::var("RL_SPIRV_VAL") {
-                let p = std::env::temp_dir().join(format!("rlprobe-{i}-{}.spv", std::process::id()));
+                let p = std::env::temp_dir().join(format!("lodcnt-{i}-{}.spv", std::process::id()));
                 std::fs::write(&p, words_bytes(&code)).ok();
                 let o = std::process::Command::new(&val).args(["--target-env", "vulkan1.3"]).arg(&p).output();
                 let _ = std::fs::remove_file(&p);

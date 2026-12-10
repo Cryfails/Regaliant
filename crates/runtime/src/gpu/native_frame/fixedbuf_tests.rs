@@ -22,14 +22,11 @@ use ash::vk;
 use rspirv::binary::Assemble;
 use rspirv::dr::{Builder, Operand};
 use rspirv::spirv::{self, BuiltIn, Capability, Decoration, ExecutionMode, ExecutionModel, FunctionControl, StorageClass};
-use std::sync::Mutex;
 
 /// Bytes of the page (`ZERO_PAGE_BYTES` of both owners).
 const PAGE: usize = 4096;
 /// A pattern no page may hold: what dirtied memory and a not yet written host buffer carry.
 const POISON: u32 = 0xDEAD_BEEF;
-
-static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
 /// The device, or why not.
 fn device() -> Option<&'static gvk::Ctx> {
@@ -283,7 +280,7 @@ fn submits() -> u64 {
 #[test]
 #[ignore = "device test: run on the lead's cycle under the shared machine lock"]
 fn the_draws_zero_page_reads_back_zero_after_its_first_use() {
-    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = crate::mem::test_state::DEVICE.lock();
     let Some(c) = device() else { return };
     let probe = Probe::new(c);
     let mut dev = match VkDraw::new() {
@@ -308,7 +305,7 @@ fn the_draws_zero_page_reads_back_zero_after_its_first_use() {
 #[test]
 #[ignore = "device test: run on the lead's cycle under the shared machine lock"]
 fn a_draw_device_that_reads_nothing_by_address_never_makes_the_page() {
-    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = crate::mem::test_state::DEVICE.lock();
     let Some(c) = device() else { return };
     let before = submits();
     let dev = match VkDraw::new() {
@@ -331,7 +328,7 @@ fn a_draw_device_that_reads_nothing_by_address_never_makes_the_page() {
 #[test]
 #[ignore = "device test: run on the lead's cycle under the shared machine lock"]
 fn the_dispatchs_zero_page_reads_back_zero_after_its_first_use() {
-    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = crate::mem::test_state::DEVICE.lock();
     let Some(c) = device() else { return };
     let probe = Probe::new(c);
     let mut gpu = VkGpu::new();
@@ -359,7 +356,7 @@ fn the_dispatchs_zero_page_reads_back_zero_after_its_first_use() {
 #[test]
 #[ignore = "device test: run on the lead's cycle under the shared machine lock"]
 fn a_first_command_buffer_that_is_never_submitted_leaves_no_unfilled_page() {
-    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = crate::mem::test_state::DEVICE.lock();
     let Some(c) = device() else { return };
     let probe = Probe::new(c);
     // Dirty device memory of the page's kind and size and give it back, so a page allocated next may sit on it.

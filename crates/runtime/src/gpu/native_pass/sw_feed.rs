@@ -178,6 +178,7 @@ mod tests {
 
     #[test]
     fn the_seam_is_inert_and_logs_in_order() {
+        let _body = crate::mem::test_state::MEM_BODY.lock();
         let key = PassKey { epoch: 1, producer: 2, bind_serial: 3 };
         let _ = log::take();
         publish_pass(key);

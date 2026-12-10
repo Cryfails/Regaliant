@@ -23,7 +23,8 @@ fn copy_tree(from: &Path, to: &Path, crlf: bool) {
 #[test]
 fn crlf_and_lf_checkouts_hash_alike() {
     assert_eq!(build::eol_normalized(b"a\r\nb\rc\n\r\r\n"), b"a\nb\rc\n\r\n".to_vec());
-    let base = Path::new(env!("CARGO_TARGET_TMPDIR")).join("rdna_hash_eol");
+    // (The process id is in the name: two runs on one target dir at once never delete each other's folder.)
+    let base = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("rdna_hash_eol-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     copy_tree(Path::new("src"), &base.join("lf/src"), false);
     copy_tree(Path::new("src"), &base.join("crlf/src"), true);

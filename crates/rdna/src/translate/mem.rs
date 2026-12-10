@@ -130,7 +130,15 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
                         }
                         8..=10 => {
                             let c = e(tr.b.composite_extract(tr.t.f32, None, fcv, [(bit - 8) as u32]))?;
-                            tr.to_u(c)?
+                            // SPI_BARYC_CNTL.POS_FLOAT_ULC 1 (`Spec::ps_words`): the upper-left corner of the pixel, a half pixel
+                            // before Vulkan's FragCoord, which is the pixel's center (x and y; z is the depth either way).
+                            if tr.spec.ps_words.pos_ulc && bit < 10 {
+                                let half = tr.f(0.5);
+                                let c = e(tr.b.f_sub(tr.t.f32, None, c, half))?;
+                                tr.to_u(c)?
+                            } else {
+                                tr.to_u(c)?
+                            }
                         }
                         // POS_W_FLOAT holds the clip-space W (the view depth
                         // the title's soft particles and fog lookups read; AMD's
@@ -145,10 +153,18 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
                         }
                         12 => {
                             let f = e(tr.b.load(tr.t.bool_, None, ff, None, []))?;
-                            let one = tr.f(1.0);
-                            let m1 = tr.f(-1.0);
-                            let s = e(tr.b.select(tr.t.f32, None, f, one, m1))?;
-                            tr.to_u(s)?
+                            if tr.spec.ps_words.front_all_bits {
+                                // SPI_BARYC_CNTL.FRONT_FACE_ALL_BITS 1 (`PsWords::front_all_bits`): every bit of the VGPR is the facing,
+                                // read by the game's programs as an integer nonzero test. One select, as the float form.
+                                let all = tr.u(u32::MAX);
+                                let none = tr.u(0);
+                                e(tr.b.select(tr.t.u32, None, f, all, none))?
+                            } else {
+                                let one = tr.f(1.0);
+                                let m1 = tr.f(-1.0);
+                                let s = e(tr.b.select(tr.t.f32, None, f, one, m1))?;
+                                tr.to_u(s)?
+                            }
                         }
                         14 => tr.u(1),
                         _ => tr.u(0),
@@ -1163,6 +1179,22 @@ fn by_presence(tr: &mut T, attr: u32, chan: u32, val: Word) -> R<Word> {
     e(tr.b.select(f, None, present, val, c))
 }
 
+/// One vertex's value `x` of a cylindrically wrapped channel (SPI_PS_INPUT_CNTL.CYL_WRAP, PAL "Cylindrical wrap control"), taken the
+/// shorter way round the [0, 1] circle from vertex 0's value `p0`: `x - 1` when it lies more than half a turn above `p0`, `x + 1`
+/// when more than half a turn below, else `x`. The interpolated value may leave [0, 1] (a wrapped texture coordinate repeats).
+/// Cost per use: one more vertex load, one subtract, two compares and two selects, only in a stage that has a wrapped channel.
+fn cyl_wrap_vertex(tr: &mut T, x: Word, p0: Word) -> R<Word> {
+    let (f, bt) = (tr.t.f32, tr.t.bool_);
+    let d = e(tr.b.f_sub(f, None, x, p0))?;
+    let (half, mhalf, one) = (tr.f(0.5), tr.f(-0.5), tr.f(1.0));
+    let above = e(tr.b.f_ord_greater_than(bt, None, d, half))?;
+    let below = e(tr.b.f_ord_less_than(bt, None, d, mhalf))?;
+    let down = e(tr.b.f_sub(f, None, x, one))?;
+    let up = e(tr.b.f_add(f, None, x, one))?;
+    let y = e(tr.b.select(f, None, below, up, x))?;
+    e(tr.b.select(f, None, above, down, y))
+}
+
 /// Interpolation of an attribute whose location is read per vertex (see
 /// `per_vertex_locations`): v_interp_mov returns P0 = vertex 0's value and
 /// P10/P20 = vertex 1's / 2's (flat-shaded inputs keep raw values) or their
@@ -1213,7 +1245,7 @@ fn interp_per_vertex(tr: &mut T, ins: &Inst, attr: u32, chan: u32) -> R<()> {
     // (The per-vertex array's constants in their old order: translations
     // with fragment barycentrics keep their SPIR-V, and their stored
     // pipelines their fingerprints.)
-    let vert = |tr: &mut T, k: u32| -> R<Word> {
+    let raw = |tr: &mut T, k: u32| -> R<Word> {
         let p = match vars {
             Ok(arr) => {
                 let kk = tr.u(k);
@@ -1226,6 +1258,17 @@ fn interp_per_vertex(tr: &mut T, ins: &Inst, attr: u32, chan: u32) -> R<()> {
             }
         };
         e(tr.b.load(f, None, p, None, []))
+    };
+    // SPI_PS_INPUT_CNTL.CYL_WRAP bit `chan` (`Spec::ps_words`, `cyl_wrap_vertex`): vertices 1 and 2 of a smooth channel are
+    // taken the shorter way round [0, 1] from vertex 0.
+    let wrap = !flat && tr.spec.ps_words.wrap_of(attr) >> chan & 1 != 0;
+    let vert = |tr: &mut T, k: u32| -> R<Word> {
+        let x = raw(tr, k)?;
+        if !wrap || k == 0 {
+            return Ok(x);
+        }
+        let p0 = raw(tr, 0)?;
+        cyl_wrap_vertex(tr, x, p0)
     };
     let val = if ins.base_name() == Some("v_interp_mov_f32") {
         match ins.intrp_vsrc() & 3 {

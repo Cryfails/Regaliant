@@ -24,10 +24,7 @@ pub(super) const KEY_FILE: &str = "driver-key.txt";
 pub(super) const RECORD_FILE: &str = "complete.txt";
 const KEY_MAGIC: &str = "DSA7K001";
 const RECORD_MAGIC: &str = "DSA7C001";
-const KEY_FIELDS: [&str; 8] = [
-    "deviceUUID", "vendorID", "deviceID", "driverID", "driverVersion",
-    "pipelineCacheUUID", "shaderBinaryUUID", "shaderBinaryVersion",
-];
+const KEY_FIELDS: [&str; 5] = ["deviceUUID", "pipelineCacheUUID", "shaderBinaryUUID", "shaderBinaryVersion", "modes"];
 /// Startup admits this many programs (startup.rs MAX_PROGRAMS); more are not required here.
 pub(super) const ADMISSION_CAP: usize = super::startup::MAX_PROGRAMS;
 /// The prepare flow never runs the timing nonce pass, so it adds no second set of SPIR-V objects.
@@ -681,9 +678,7 @@ mod tests {
 
     fn identity() -> Identity {
         Identity {
-            device_uuid: [0x2b; 16], uuid: [0x1a; 16], binary_version: 11, vendor: 2, device: 3,
-            driver_version: 4, driver_id: 5, driver_info: "fake".into(),
-            pipeline_cache_uuid: [7; 16], max_reconvergence: false, nan_preserve: false, nan_preserve_widths: 0, float_controls: 0,
+            device_uuid: [0x2b; 16], uuid: [0x1a; 16], binary_version: 11, pipeline_cache_uuid: [7; 16], modes: 0xabc,
         }
     }
 
@@ -884,7 +879,7 @@ mod tests {
             let edited = lines.join("\n") + "\n";
             assert_eq!(compare_key(&live, edited.as_bytes()), KeyState::Mismatch(vec![name]), "{name}");
         }
-        for bad in ["", "DSA7K001\n", "junk", &live.replace("vendorID", "vendorid"), &(live.clone() + "x=1\n"),
+        for bad in ["", "DSA7K001\n", "junk", &live.replace("modes", "mode"), &(live.clone() + "x=1\n"),
             &live.replace("DSA7K001", "DSA7K002"), &live[..live.len() - 1]] {
             assert_eq!(compare_key(&live, bad.as_bytes()), KeyState::Malformed, "{bad:?}");
         }
@@ -896,10 +891,10 @@ mod tests {
         let fx = Fixture::new(3);
         assert!(run(&fx.env(), &mut fx.fake()).ready);
         let live = fs::read_to_string(fx.key()).unwrap();
-        fs::write(fx.key(), live.replace("deviceID=3", "deviceID=9")).unwrap();
+        fs::write(fx.key(), live.replace("shaderBinaryVersion=11", "shaderBinaryVersion=9")).unwrap();
         let mut fake = fx.fake();
         let outcome = run(&fx.env(), &mut fake);
-        assert!(has(&outcome, "A7 STORE_KEY result=mismatch fields=deviceID load=1 reason=-"), "{:?}", rows(&outcome));
+        assert!(has(&outcome, "A7 STORE_KEY result=mismatch fields=shaderBinaryVersion load=1 reason=-"), "{:?}", rows(&outcome));
         assert!(has(&outcome, "A7 STORE_BUILD mode=rebuild programs=3 built=3 verified=3 refused=0"), "{:?}", rows(&outcome));
         assert!(outcome.ready && outcome.load);
         assert_eq!(fake.built.len(), 3);
@@ -926,7 +921,7 @@ mod tests {
         let fx = Fixture::new(programs);
         assert!(run(&fx.env(), &mut fx.fake()).ready);
         let live = fs::read_to_string(fx.key()).unwrap();
-        fs::write(fx.key(), live.replace("vendorID=2", "vendorID=7")).unwrap();
+        fs::write(fx.key(), live.replace("modes=0000000000000abc", "modes=0000000000000def")).unwrap();
         fx
     }
 
@@ -1012,7 +1007,7 @@ mod tests {
         let env = Env { rebuild: false, ..fx.env() };
         let outcome = run(&env, &mut Fake::default());
         skipped(&outcome, "key_mismatch_rebuild_off");
-        assert!(has(&outcome, "A7 STORE_REFUSED reason=key_mismatch_rebuild_off fields=vendorID"), "{:?}", rows(&outcome));
+        assert!(has(&outcome, "A7 STORE_REFUSED reason=key_mismatch_rebuild_off fields=modes"), "{:?}", rows(&outcome));
         // A matching key is unaffected by the switch.
         let fresh = Fixture::new(1);
         assert!(run(&Env { rebuild: false, ..fresh.env() }, &mut fresh.fake()).ready);

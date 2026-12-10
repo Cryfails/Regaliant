@@ -114,6 +114,21 @@ impl Device {
         required_subgroup_size: Option<u32>,
         full: bool,
     ) -> Result<vk::ShaderEXT, vk::Result> {
+        // Every shader object passes here: a module that declares what the device does not offer (`Offer::module_missing`) is not
+        // handed to the driver. The named refusal is made where the translation is (`stagedecode`, the compute store); this stop is
+        // for a module that came from a store another device made. Once per object creation (never per draw).
+        if code_type == vk::ShaderCodeTypeEXT::SPIRV {
+            if let Some(missing) = crate::gpu::offer::current().and_then(|o| o.module_missing_bytes(bytes)) {
+                static NOTED: std::sync::Mutex<Vec<(&str, &str)>> = std::sync::Mutex::new(Vec::new());
+                if let Ok(mut noted) = NOTED.lock() {
+                    if !noted.contains(&(missing.name, missing.what)) {
+                        noted.push((missing.name, missing.what));
+                        crate::warn!("shader object not made: {missing} (the device's report)");
+                    }
+                }
+                return Err(vk::Result::ERROR_FEATURE_NOT_PRESENT);
+            }
+        }
         let mut info = vk::ShaderCreateInfoEXT::default()
             .stage(stage)
             .next_stage(next_stage)

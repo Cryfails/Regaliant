@@ -472,7 +472,9 @@ fn depth_of(regs: &Regs) -> Result<(Option<DepthTarget>, DsFacts), &'static str>
     // The exported test and op values reach a result only through the stencil test and its operations. With both faces
     // comparing ALWAYS and every operation KEEP (`stencil_consumed` false, the same case the native part proves), neither value
     // is read and the stencil planes and the test outcome are those of the game's words whatever the shader exports.
-    // Otherwise the draw is refused: the NVIDIA device has no VK_EXT_shader_stencil_export, and the translation ignores the export.
+    // Otherwise the draw is refused on every device, by name: no native form of the stencil export is proven (a device that does not
+    // list VK_EXT_shader_stencil_export, as the first reference report does not, could not take it at all: `Offer::module_missing`
+    // names StencilExportEXT), and the translation ignores the export.
     if facts.s_test && ctx(regs, 0x2880C) & 6 != 0 && stencil_consumed(ctx(regs, 0x28800), stencil_control(regs)) {
         return Err(refusal::STENCIL_EXPORT_UNSUPPORTED);
     }

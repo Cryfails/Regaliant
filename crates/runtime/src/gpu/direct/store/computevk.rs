@@ -156,6 +156,13 @@ fn create(c: &runtime_vk::Ctx, d: &Device, program: &ComputeProgram, code_type: 
         crate::gpu::spirv_code::float_check(&words).map_err(Refusal::new)?;
     }
     let regs = program.regs()?;
+    // The device's own limits and what the module declares (`Offer`): a store built on another device is checked on this one.
+    compute::device_workgroup_fits([regs.num_thread[0] & 0xFFFF, regs.num_thread[1] & 0xFFFF, regs.num_thread[2] & 0xFFFF], regs.lds_dwords())?;
+    if code_type == vk::ShaderCodeTypeEXT::SPIRV {
+        if let Some(missing) = crate::gpu::offer::current().and_then(|o| o.module_missing_bytes(bytes)) {
+            return Err(Refusal::with(missing.name, missing.what));
+        }
+    }
     let (set_layout, pipeline_layout) = layouts(c, program)?;
     let (bindless, addresses, lod_stats) = program.cs.key_spec().map_or((false, false, false), |s| (s.bindless, s.addresses, s.lod_stats));
     let table = if bindless { crate::gpu::native_frame::bindless::set_layout().unwrap_or_default() } else { vk::DescriptorSetLayout::null() };

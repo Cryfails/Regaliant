@@ -1580,14 +1580,6 @@ pub fn first_changed(p: &Prepared) -> Option<(u64, u32)> {
     None
 }
 
-/// Whether an image table entry's T# format is one a view can be made of: the old table's (`images::vk_format`, nothing asked of the
-/// device) or the native map's (`native_frame::images::vkformat::resolve`: the format the device offers for the layouts the old table
-/// lacks, 2_10_10_10 SNORM and SINT, 1_5_5_5, 5_5_5_1, 4_4_4_4 and 10_10_10_2). An entry the native path views is not dropped here
-/// whatever the old image cache makes of it. Cost: the old table's lookup, as before, for every format it maps.
-fn table_format_usable(format: u16) -> bool {
-    super::native_frame::images::vkformat::resolve(format).is_ok()
-}
-
 fn num_class(format: u16) -> NumClass {
     match rdna::format::gfx10(format).map(|f| f.num) {
         Some(rdna::format::Num::Uint) => NumClass::Uint,
@@ -5434,7 +5426,7 @@ fn prepare(addr: u64, insts: Instructions, code_hash: u64, user: &[u32], spec: &
                         super::lodstats::note(&t.raw);
                     }
                     let dim = ImageDim::from_type(t.ty, t.depth);
-                    let usable = ok && t.base != 0 && table_format_usable(t.format) && dim.is_some() && first.is_none_or(|(fd, _)| Some(fd) == dim);
+                    let usable = ok && t.base != 0 && super::images::vk_format(t.format).is_some() && dim.is_some() && first.is_none_or(|(fd, _)| Some(fd) == dim);
                     if !usable && stop {
                         break;
                     }
@@ -5709,42 +5701,4 @@ fn prepare(addr: u64, insts: Instructions, code_hash: u64, user: &[u32], spec: &
     prep_lap(9);
     prep_lap_end();
     Ok(prepared)
-}
-
-#[cfg(test)]
-mod table_format_tests {
-    use super::*;
-    use crate::gpu::native_frame::images::vkformat::made_up_device;
-    use ash::vk;
-
-    /// An image table entry is usable when the old table maps its format (nothing asked of the device) or the native map offers it on this
-    /// device (`vkformat`): the made-up device reports decide the rest, per format, never a near format; the scaled 10_10_10_2 kinds and the
-    /// formats no table has stay unusable on every device.
-    #[test]
-    fn an_image_table_entry_is_usable_by_the_old_table_or_the_native_map_the_device_offers() {
-        let full = vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR | vk::FormatFeatureFlags::TRANSFER_SRC | vk::FormatFeatureFlags::TRANSFER_DST;
-        let added = [44u16, 45, 48, 49, 51, 55, 134, 135, 136];
-        let never = [46u16, 47, 52, 53, 0, 3, 30, 37, 100];
-        let old = [1u16, 20, 36, 50, 54, 56, 71, 130, 133, 169];
-        made_up_device(None);
-        for id in old.into_iter().chain(added) {
-            assert!(table_format_usable(id), "format {id}, a device that offers everything");
-        }
-        for id in never {
-            assert!(!table_format_usable(id), "format {id}");
-        }
-        // A device that reports nothing: the old table's formats are still usable and none of the added ones is.
-        made_up_device(Some((true, std::collections::HashMap::new())));
-        for id in old {
-            assert!(table_format_usable(id), "format {id}, a device that offers nothing");
-        }
-        for id in added {
-            assert!(!table_format_usable(id), "format {id}, a device that offers nothing");
-        }
-        // A device that offers only the A2B10G10R10 integer and unsigned forms: 10_10_10_2 UINT and UNORM, 2_10_10_10 SINT.
-        made_up_device(Some((true, [vk::Format::A2B10G10R10_UINT_PACK32, vk::Format::A2B10G10R10_UNORM_PACK32, vk::Format::A2B10G10R10_SINT_PACK32].into_iter().map(|f| (f, full)).collect())));
-        let usable: Vec<u16> = added.into_iter().filter(|&id| table_format_usable(id)).collect();
-        assert_eq!(usable, vec![44, 48, 49, 55]);
-        made_up_device(None);
-    }
 }

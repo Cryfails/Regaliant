@@ -110,7 +110,7 @@ pub fn verdict(has_spans: bool, attached: bool, unitless: bool, offer: &SparseOf
 }
 
 /// The format's sparse facts of an image whose aspects are `aspect`, from the device's own entries (`offer::format_sparse`, prtb1dev: the entries of
-/// `vkGetPhysicalDeviceSparseImageFormatProperties` `props` and of `vkGetImageSparseMemoryRequirements` `reqs` must agree, one entry, no metadata aspect,
+/// `vkGetPhysicalDeviceSparseImageFormatProperties` `props` and of `vkGetImageSparseMemoryRequirements` `reqs`: the query offers the entry's aspect and block, the flags are the image's; one entry, no metadata aspect,
 /// no zero block dimension) with the entry's aspect the image's own. Else `prt_sparse_format_unsupported`: the dense route.
 pub fn pick_requirements(reqs: &[vk::SparseImageMemoryRequirements], aspect: vk::ImageAspectFlags, props: &[FormatEntry]) -> Result<FormatSparse, &'static str> {
     let entries: Vec<ReqEntry> = reqs.iter().map(ReqEntry::from_vk).collect();
@@ -399,7 +399,7 @@ mod tests {
         }
     }
 
-    /// The physical-device entry that agrees with `req(...)` (the two must agree: `offer::format_sparse`).
+    /// The physical-device entry that offers the aspect and block of `req(...)` (`offer::format_sparse`: the query is the gate, the flags are the image's).
     fn props_of(aspect: vk::ImageAspectFlags, flags: vk::SparseImageFormatFlags) -> Vec<FormatEntry> {
         vec![FormatEntry { aspect, granularity: [64, 64, 1], flags }]
     }
@@ -421,7 +421,14 @@ mod tests {
         let meta = vk::ImageAspectFlags::METADATA;
         assert_eq!(pick_requirements(&[req(meta, 0, 0, none)], color, &props_of(meta, none)), Err("prt_sparse_format_unsupported"));
         assert_eq!(pick_requirements(&[r], color, &[]), Err("prt_sparse_format_unsupported"));
-        assert_eq!(pick_requirements(&[r], color, &props_of(color, single)), Err("prt_sparse_format_unsupported"), "the two queries disagree");
+        // The flags are the image's own (the Vulkan specification's per-image requirements), the format query is the gate: a query that gives other flags
+        // for the same aspect and block is no disagreement (both shapes), a block the query does not offer is.
+        let got = pick_requirements(&[r], color, &props_of(color, single)).unwrap();
+        assert!(!got.single_miptail(), "the image reports no single mip tail, the query's flag is not taken");
+        let got = pick_requirements(&[req(color, 0, 0, single)], color, &props_of(color, none)).unwrap();
+        assert!(got.single_miptail(), "the image reports a single mip tail, the query reports none: the image's flag is taken");
+        let other_block = vec![FormatEntry { aspect: color, granularity: [32, 32, 1], flags: none }];
+        assert_eq!(pick_requirements(&[r], color, &other_block), Err("prt_sparse_format_unsupported"), "the query offers another block shape");
         // A depth image asks its own aspect.
         assert!(pick_requirements(&[req(depth, 0, 0, none)], depth, &props_of(depth, none)).is_ok());
     }

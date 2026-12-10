@@ -7,6 +7,9 @@
 //! - the late unmap: an image fully resident when made (its span lies in a PRT aperture, no byte non-resident) is followed by the feed (route B) or by the
 //!   dense route's events (route C, the named fallback of a store with no binder) when the game unmaps it later.
 //! - the evict gating (`sparse_unbind_pending`): a retired sparse image is held until the real bind timeline has passed the value its unbinds were queued at.
+//! - the metadata aspect (piece prtb9join): a real `vkQueueBindSparse` with `VK_SPARSE_MEMORY_BIND_METADATA_BIT` for a depth image whose device reports a metadata
+//!   aspect (skipped by name when it reports none), then a real use of the image.
+//! - a volume (piece prtb9join): the masked upload (`upload_layers_masked`) into 3D units the game maps later, read back from the real image.
 //!
 //! The made-up device reports are the pure tests' (`late.rs`, `join.rs`); here the report is the machine's own.
 
@@ -15,8 +18,8 @@ use super::*;
 use crate::gpu::native_frame::detile::SurfaceDesc;
 use crate::gpu::native_frame::images::sparse::bind::BindSink;
 use crate::gpu::native_frame::images::sparse::feed::{KernelLog, MapLog, SparseLane};
-use crate::gpu::native_frame::images::sparse::host::{HostBinder, LaneBinder, PendingMaps, SharedBinder};
-use crate::gpu::native_frame::images::sparse::MapEvent;
+use crate::gpu::native_frame::images::sparse::host::{HostBinder, LaneBinder, PendingMaps, SharedBinder, StoreBinder};
+use crate::gpu::native_frame::images::sparse::{MapEvent, Part, SparseId};
 use crate::gpu::native_frame::issue::arena::Written;
 use crate::gpu::native_frame::issue::barrier::VkRecorder;
 use crate::gpu::native_frame::issue::seam::{Hole, HoleSink, Recorder};
@@ -143,6 +146,8 @@ struct Rig {
     arena: Arc<DevArena>,
     layout: NativeLayout,
     shape: Shape,
+    /// 1 for an image of array layers; a volume's depth in slices (`shape.layers` is then 1).
+    depth: u32,
     lane: Arc<SparseLane>,
     pending: Arc<PendingMaps>,
     rec: VkRecorder,
@@ -157,11 +162,23 @@ impl Rig {
     fn new(shape: Shape, sparse: bool) -> Rig {
         crate::gpu::vk::init().unwrap();
         let layout = NativeLayout::for_game(&SurfaceDesc { sw_mode: 9, format: 56, width: shape.w, height: shape.h, levels: shape.levels, slices: shape.layers, linear_pitch: None }).unwrap();
-        let ss = layout.slice_size;
         let mut bytes = Vec::new();
         for l in 0..shape.layers {
             bytes.extend_from_slice(&slice_bytes(&layout, l, 0));
         }
+        Rig::assemble(shape, layout, bytes, 1, sparse)
+    }
+
+    /// A store as [`Rig::new`] over a volume of `w` x `h` x `d` RGBA8 texels (the thick 64 KiB S layout), every texel a pattern of its position.
+    fn volume(w: u32, h: u32, d: u32, sparse: bool) -> Rig {
+        crate::gpu::vk::init().unwrap();
+        let layout = NativeLayout::for_game_3d(&SurfaceDesc { sw_mode: 9, format: 56, width: w, height: h, levels: 1, slices: d, linear_pitch: None }).unwrap();
+        let bytes = volume_bytes(&layout, w, h, 0..d, 0, vec![0u8; layout.slice_size as usize]);
+        Rig::assemble(Shape { w, h, levels: 1, layers: 1 }, layout, bytes, d, sparse)
+    }
+
+    fn assemble(shape: Shape, layout: NativeLayout, bytes: Vec<u8>, depth: u32, sparse: bool) -> Rig {
+        let ss = layout.slice_size;
         let total = ss * u64::from(shape.layers);
         let arena = Arc::new(DevArena { bytes: Mutex::new(bytes), nonres: Mutex::new(Vec::new()), aperture: (BASE - 0x1_0000, BASE + total + 0x1_0000) });
         let spine = submit::global().unwrap();
@@ -177,7 +194,7 @@ impl Rig {
         let rec = VkRecorder::new(Vec::new(), Arc::new(Written::default())).unwrap();
         let gen_made = KernelLog.generation();
         let log = GameLog { gen_now: Cell::new(gen_made), events: RefCell::new(Vec::new()) };
-        Rig { s, arena, layout, shape, lane, pending, rec, spine, last, log, salt: 0 }
+        Rig { s, arena, layout, shape, depth, lane, pending, rec, spine, last, log, salt: 0 }
     }
 
     fn plan(&self) -> Plan {
@@ -190,14 +207,15 @@ impl Rig {
             layers: self.shape.layers,
             sw_mode: self.layout.sw,
             cube: false,
-            volume: false,
-            depth: 1,
+            volume: self.depth > 1,
+            depth: self.depth,
             made: Made::Texture,
             layout: Ok(self.layout.clone()),
             slice_extent: None,
             start_hole: None,
             stencil_hole: false,
             stencil_base: 0,
+            stencil_plane: None,
             view: None,
             dcc_saved: false,
             dcc_clear: None,
@@ -281,6 +299,29 @@ impl Rig {
         self.arena.bytes.lock().clone()
     }
 
+    /// Reads back the whole volume (tightly packed x, y, z): the work recorded so far runs first, then one copy out.
+    fn read_back_volume(&mut self) -> Vec<u8> {
+        let c = ctx();
+        let (image, aspect) = self.s.surfaces.get(&BASE).map(|e| (e.image, e.aspect)).expect("the image is in the store");
+        let len = self.shape.w as usize * self.shape.h as usize * self.depth as usize * 4;
+        let (buf, _mem, ptr) = c.host_buffer(len as u64 + 16, vk::BufferUsageFlags::TRANSFER_DST).unwrap();
+        self.rec.image_use(image, aspect, Use::TransferSrc);
+        let copy = vk::BufferImageCopy::default()
+            .image_subresource(vk::ImageSubresourceLayers { aspect_mask: aspect, mip_level: 0, base_array_layer: 0, layer_count: 1 })
+            .image_extent(vk::Extent3D { width: self.shape.w, height: self.shape.h, depth: self.depth });
+        unsafe { c.device.cmd_copy_image_to_buffer(self.rec.cmd(), image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, buf, &[copy]) };
+        self.rec.submit_wait().unwrap();
+        unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec()
+    }
+
+    /// The game streams new texels into the slices `z` of the volume before it maps them; the arena's bytes after.
+    fn restream_volume(&mut self, z: std::ops::Range<u32>, salt: u32) -> Vec<u8> {
+        let old = self.arena.bytes.lock().clone();
+        let new = volume_bytes(&self.layout, self.shape.w, self.shape.h, z, salt, old);
+        *self.arena.bytes.lock() = new.clone();
+        new
+    }
+
     fn layer_span(&self, layer: u32) -> (u64, u64) {
         let ss = self.layout.slice_size;
         (BASE + u64::from(layer) * ss, BASE + u64::from(layer + 1) * ss)
@@ -307,6 +348,27 @@ impl Rig {
             }
         }
     }
+}
+
+/// `bytes` (a volume's thick layout, `w` x `h`) with the texels of the slices `z` set to a pattern of (x, y, z, `salt`).
+fn volume_bytes(layout: &NativeLayout, w: u32, h: u32, z: std::ops::Range<u32>, salt: u32, mut bytes: Vec<u8>) -> Vec<u8> {
+    for z in z {
+        for y in 0..h {
+            for x in 0..w {
+                let o = layout.offset_3d(x, y, z) as usize;
+                let v = (x * 7 + y * 13 + z * 29 + salt * 101) | 0x0100_0001;
+                bytes[o..o + 4].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+    }
+    bytes
+}
+
+/// The texels (tightly packed x, y, z) a volume holds when the guest bytes are `bytes`: the detile the upload path does.
+fn volume_expected(layout: &NativeLayout, w: u32, h: u32, d: u32, bytes: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; w as usize * h as usize * d as usize * 4];
+    layout.detile_volume_into(bytes, &mut out);
+    out
 }
 
 fn zeros(v: &[u8]) -> bool {
@@ -436,6 +498,28 @@ fn an_image_outside_every_aperture_is_made_plain_on_the_device() {
     r.end();
 }
 
+/// An image smaller than one block (wholly in its mip tail) takes route B on the device (piece prtb9join): this machine's device reports `SINGLE_MIPTAIL` for it in
+/// the image's own requirements where its format query reports none; the image's flags are the authority (`offer::format_sparse`), so it is made sparse, bound as
+/// its one tail, and holds the arena's texels as made. (A device that reports the two alike changes nothing: the large shapes above.)
+#[test]
+#[ignore = "needs the device"]
+fn a_sub_block_image_is_made_sparse_by_its_own_flags_on_the_device() {
+    if !offered() {
+        return;
+    }
+    let mut r = Rig::new(Shape { w: 40, h: 24, levels: 3, layers: 3 }, true);
+    r.make();
+    let e = &r.s.surfaces[&BASE];
+    let id = e.sparse.unwrap_or_else(|| panic!("made sparse (route B), not dense or plain: dense {:?}, notes {:?}", e.dense.as_ref().map(|d| d.fallback), r.s.sparse.notes));
+    let rec = r.s.sparse.record(id).unwrap();
+    assert!(rec.units.iter().all(|u| matches!(u.0, Part::Tail(_))), "wholly in the tail: {:?}", rec.units);
+    assert_eq!(rec.resident_count(), rec.units.len());
+    r.settle();
+    let want = expected(&r.layout, 3, &r.arena_bytes());
+    check(&r.read_back(), &want, &[], "sub-block image as made");
+    r.end();
+}
+
 /// The evict gating on the real bind timeline: a retired sparse image is held while the device has not executed its unbinds (`sparse_unbind_pending`), and is
 /// free to be destroyed once it has; a plain image is never held.
 #[test]
@@ -482,7 +566,7 @@ fn the_device_gives_the_sparse_facts_of_the_images_the_store_makes() {
         let format = vk::Format::R8G8B8A8_UNORM;
         let usage = NativeImages::usage_of(format, false);
         let flags = sparse::make::sparse_flags(vk::ImageCreateFlags::empty());
-        let ask = sparse::make::Ask { format, usage, flags, volume: false, width: w, height: h, layers, levels };
+        let ask = sparse::make::Ask { format, usage, flags, volume: false, width: w, height: h, depth: 1, layers, levels };
         let mut store = NativeImages::new();
         let props = store.sparse.probe().entries(&ask);
         let ci = vk::ImageCreateInfo::default()
@@ -503,12 +587,216 @@ fn the_device_gives_the_sparse_facts_of_the_images_the_store_makes() {
         eprintln!(" -> {r:?}");
         unsafe { c.device.destroy_image(image, None) };
         // An image smaller than one block lies wholly in its mip tail. This machine's device reports SINGLE_MIPTAIL for it in `vkGetImageSparseMemoryRequirements`
-        // where its format query reports none, so the two do not agree and `format_sparse` names the dense route
-        // (`prt_sparse_format_unsupported`, route C): a named fallback, never a wrong bind. Every image with blocks must agree.
-        if w >= 128 && h >= 128 {
-            assert!(r.is_ok(), "{w}x{h}: {r:?}");
-        } else {
-            assert!(r.is_ok() || r == Err(name::PRT_SPARSE_FORMAT_UNSUPPORTED), "{w}x{h}: {r:?}");
+        // where its format query reports none: the flags are the image's own (`offer::format_sparse`, the per-image requirements are the authority for the image; the
+        // format query is the gate), so both sizes are taken and route B is open to the small image too.
+        let got = r.unwrap_or_else(|n| panic!("{w}x{h}: {n}"));
+        let per_image = reqs[0].format_properties.flags.contains(vk::SparseImageFormatFlags::SINGLE_MIPTAIL);
+        assert_eq!(got.single_miptail(), per_image, "{w}x{h}: the flag is the image's, whatever the format query says");
+    }
+}
+
+/// The bind sink of the spine that also counts the batches that bind a metadata range.
+struct MetaTrack {
+    inner: Track,
+    metadata_binds: Arc<AtomicU64>,
+}
+
+impl BindSink for MetaTrack {
+    fn queue_bind(&self, op: crate::gpu::native_frame::submit::binds::ImageBindOp) -> Result<u64, &'static str> {
+        if op.opaque.iter().any(|o| o.metadata && o.memory.is_some()) {
+            self.metadata_binds.fetch_add(1, Ordering::SeqCst);
         }
+        self.inner.queue_bind(op)
+    }
+    fn submit_binds(&self) -> Result<(), &'static str> {
+        self.inner.submit_binds()
+    }
+    fn bind_done(&self) -> u64 {
+        self.inner.bind_done()
+    }
+    fn grow(&self, t: u32, c: u32, b: u64) -> bool {
+        self.inner.grow(t, c, b)
+    }
+}
+
+/// A real `vkQueueBindSparse` with `VK_SPARSE_MEMORY_BIND_METADATA_BIT` (piece prtb9join). Vulkan, `VkSparseMemoryBind`: "When binding memory explicitly for the
+/// VK_IMAGE_ASPECT_METADATA_BIT the application must use the VK_SPARSE_MEMORY_BIND_METADATA_BIT in the VkSparseMemoryBind::flags field when binding memory", and
+/// "All metadata must be bound prior to device use of the sparse image". A depth image (D32, four layers) is made on the machine's device; where the device's
+/// requirements for it name a metadata aspect, the units are formed as the creation forms them (`pick_aspects`, `units_of_planes`), the binder binds them on the
+/// real bind queue, the metadata with its flag, and the image is then used for real: every layer is cleared and read back. The device that reports no metadata
+/// aspect (or one of no bytes) for this image has nothing to bind: the test is skipped by the name `SKIPPED depth_metadata_bind` and says why.
+#[test]
+#[ignore = "needs the device"]
+fn a_depth_images_metadata_aspect_is_bound_with_the_metadata_flag_on_the_device() {
+    if !offered() {
+        return;
+    }
+    let c = ctx();
+    let format = vk::Format::D32_SFLOAT;
+    let (w, h, layers) = (512u32, 512u32, 4u32);
+    let usage = NativeImages::usage_of(format, true);
+    let flags = sparse::make::sparse_flags(vk::ImageCreateFlags::empty());
+    let ask = sparse::make::Ask { format, usage, flags, volume: false, width: w, height: h, depth: 1, layers, levels: 1 };
+    let mut store = NativeImages::new();
+    let props = match store.sparse.probe().entries(&ask) {
+        Ok(p) => p,
+        Err(n) => {
+            eprintln!("SKIPPED depth_metadata_bind: the device offers no sparse entries for {format:?} ({n})");
+            return;
+        }
+    };
+    let offer = sparse::dense::device_offer();
+    let sharing = crate::gpu::native_frame::imagelife::sparse_sharing_families(&[c.queue_family], offer.queue_family);
+    let ci = vk::ImageCreateInfo::default()
+        .flags(flags)
+        .image_type(vk::ImageType::TYPE_2D)
+        .format(format)
+        .extent(vk::Extent3D { width: w, height: h, depth: 1 })
+        .mip_levels(1)
+        .array_layers(layers)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .tiling(vk::ImageTiling::OPTIMAL)
+        .usage(usage)
+        .initial_layout(vk::ImageLayout::UNDEFINED);
+    let ci = match &sharing {
+        Some(f) => ci.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(f),
+        None => ci,
+    };
+    let image = unsafe { c.device.create_image(&ci, None) }.unwrap_or_else(|e| panic!("vkCreateImage {format:?} with the sparse flags: {e}"));
+    let reqs = unsafe { c.device.get_image_sparse_memory_requirements(image) };
+    eprintln!("{format:?} {w}x{h} x{layers}: usage {usage:?}\n entries {props:?}\n reqs {reqs:?}");
+    let named = reqs.iter().any(|r| r.format_properties.aspect_mask.contains(vk::ImageAspectFlags::METADATA));
+    let asp = sparse::make::pick_aspects(&reqs, vk::ImageAspectFlags::DEPTH, &props);
+    let meta = match (&asp, named) {
+        (Ok(a), true) if a.meta.is_some() => a.meta,
+        (a, named) => {
+            eprintln!("SKIPPED depth_metadata_bind: this device's requirements for {format:?} name a metadata aspect: {named}; the aspects taken: {a:?}");
+            unsafe { c.device.destroy_image(image, None) };
+            return;
+        }
+    };
+    let asp = asp.unwrap();
+    let layout = NativeLayout::for_game(&SurfaceDesc { sw_mode: 24, format: 22, width: w, height: h, levels: 1, slices: layers, linear_pitch: None }).unwrap();
+    let fs = asp.primary.fs;
+    let units = sparse::units::units_of_planes(&layout, BASE, layers, 1, &[], &fs, None, meta.as_ref()).expect("the depth image's units");
+    let mem = unsafe { c.device.get_image_memory_requirements(image) };
+    let types: Vec<vk::MemoryPropertyFlags> = c.mem_props.memory_types[..c.mem_props.memory_type_count as usize].iter().map(|t| t.property_flags).collect();
+    let memory_type = sparse::pool::pick_memory_type(mem.memory_type_bits, &types).expect("a device-local memory type for the pages");
+    let extra = sparse::units::Aspects { stencil: None, meta };
+    let geom = sparse::bind::ImageGeom {
+        levels: sparse::units::LevelGeom::of(&layout),
+        mip_levels: 1,
+        array_layers: layers,
+        aspect: asp.primary.aspect.as_raw(),
+        fs,
+        block_bytes: mem.alignment,
+        memory_type,
+        compressed: false,
+        block_mode: sparse::units::block_mode(&layout, &fs),
+        extra: extra.clone(),
+    };
+    let place = |p| sparse::units::place_of_in(p, &fs, &geom.levels, mem.alignment, false, geom.block_mode, &extra);
+    let parts = sparse::make::initial_parts(&units, &place);
+    assert!(parts.iter().any(|(p, _)| matches!(p, Part::Meta(_))), "the metadata part is among the resident parts: {parts:?}");
+    let spine = submit::global().unwrap();
+    let last = Arc::new(AtomicU64::new(0));
+    let metadata_binds = Arc::new(AtomicU64::new(0));
+    let mut host = HostBinder::new(MetaTrack { inner: Track { spine: spine.clone(), last: last.clone() }, metadata_binds: metadata_binds.clone() });
+    let id = SparseId(1);
+    host.register(id, image, geom);
+    host.set_residency(image, &parts).expect("the binds are queued");
+    let settle = |last: &AtomicU64| {
+        spine.submit_binds().unwrap();
+        let want = last.load(Ordering::SeqCst);
+        let t = Instant::now();
+        while spine.bind_done() < want {
+            assert!(t.elapsed() < Duration::from_secs(20), "the bind timeline stopped at {} short of {want}", spine.bind_done());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    settle(&last);
+    assert!(metadata_binds.load(Ordering::SeqCst) >= 1, "a batch bound the metadata range with its flag");
+    // The image is used for real after the bind: every layer cleared to a depth, then read back.
+    let mut rec = VkRecorder::new(Vec::new(), Arc::new(Written::default())).unwrap();
+    let texels = w as usize * h as usize;
+    let (buf, _mem, ptr) = c.host_buffer((texels * 4 * layers as usize) as u64 + 16, vk::BufferUsageFlags::TRANSFER_DST).unwrap();
+    rec.image_use(image, vk::ImageAspectFlags::DEPTH, Use::TransferDst);
+    let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::DEPTH, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: layers };
+    unsafe { c.device.cmd_clear_depth_stencil_image(rec.cmd(), image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &vk::ClearDepthStencilValue { depth: 0.25, stencil: 0 }, &[range]) };
+    rec.image_use(image, vk::ImageAspectFlags::DEPTH, Use::TransferSrc);
+    let copies: Vec<vk::BufferImageCopy> = (0..layers)
+        .map(|l| {
+            vk::BufferImageCopy::default()
+                .buffer_offset(l as u64 * texels as u64 * 4)
+                .image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::DEPTH, mip_level: 0, base_array_layer: l, layer_count: 1 })
+                .image_extent(vk::Extent3D { width: w, height: h, depth: 1 })
+        })
+        .collect();
+    unsafe { c.device.cmd_copy_image_to_buffer(rec.cmd(), image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, buf, &copies) };
+    rec.submit_wait().unwrap();
+    let got = unsafe { std::slice::from_raw_parts(ptr as *const f32, texels * layers as usize) };
+    assert!(got.iter().all(|v| *v == 0.25), "every texel of every layer holds the cleared depth");
+    // The release unbinds everything, the metadata with its flag too; the image is destroyed once the timeline has passed.
+    let before = metadata_binds.load(Ordering::SeqCst);
+    host.release(id, image).expect("the unbinds are queued");
+    settle(&last);
+    assert_eq!(metadata_binds.load(Ordering::SeqCst), before, "an unbind carries no memory: not counted as a bind");
+    unsafe {
+        c.wait_idle();
+        c.device.destroy_image(image, None);
+    }
+}
+
+/// The masked volume upload on the device (piece prtb9join): a volume (64x64x32 RGBA8, the thick 64 KiB layout) is made sparse in an aperture with its second z
+/// slab unmapped (or all of it); `upload_layers_masked` writes the resident part (what the device keeps) and the non-resident texels read zero
+/// (`residencyNonResidentStrict`); the game then streams new texels into the slab and maps it, and `sparse_remap` reads the volume again from the arena through
+/// the same masked upload and copies it into the newly bound 3D units: the whole volume reads back as the arena's texels. A change that moves no unit binds
+/// nothing and changes no texel (must change nothing). Vulkan, `vkCmdCopyBufferToImage` for a 3D image: one region of `imageExtent.depth` slices.
+#[test]
+#[ignore = "needs the device"]
+fn a_volume_takes_the_masked_upload_into_its_newly_mapped_3d_units_on_the_device() {
+    crate::gpu::vk::init().unwrap();
+    let c = ctx();
+    if !(c.sparse.usable() && c.sparse.image3d) {
+        eprintln!("SKIPPED volume_masked_upload: this device offers no usable sparse 3D residency ({:?})", c.sparse);
+        return;
+    }
+    let (w, h, d) = (64u32, 64u32, 32u32);
+    // Case 0: the second slab (z 16..32) is unmapped at creation; case 1: the whole volume is.
+    for case in 0..2u32 {
+        let mut r = Rig::volume(w, h, d, true);
+        let ss = r.layout.slice_size;
+        let top = (BASE + ss / 2, BASE + ss);
+        let hole = if case == 0 { top } else { (BASE, BASE + ss) };
+        *r.arena.nonres.lock() = vec![hole];
+        r.make();
+        let e = &r.s.surfaces[&BASE];
+        let id = e.sparse.unwrap_or_else(|| panic!("case {case}: made sparse (route B): dense {:?}, notes {:?}", e.dense.as_ref().map(|d| d.fallback), r.s.sparse.notes));
+        r.settle();
+        let plane = w as usize * h as usize * 4;
+        let (lo, hi) = (0usize, if case == 0 { 16usize } else { 0 });
+        let want0 = volume_expected(&r.layout, w, h, d, &r.arena_bytes());
+        let got = r.read_back_volume();
+        assert!(got[lo * plane..hi * plane] == want0[lo * plane..hi * plane], "case {case}: the resident slab holds the arena's texels");
+        assert!(zeros(&got[hi * plane..]), "case {case}: the non-resident slices read zero");
+        let rec = r.s.sparse.record(id).unwrap();
+        assert!(rec.resident_count() < rec.units.len(), "case {case}: some unit is non-resident");
+        // Must change nothing: an event over the volume that moves no unit.
+        let ops = r.last.load(Ordering::SeqCst);
+        r.game_changes(vec![hole], (BASE, BASE + 16));
+        r.settle();
+        assert_eq!(r.last.load(Ordering::SeqCst), ops, "case {case}: no bind for a change that moves no unit");
+        assert!(r.read_back_volume() == got, "case {case}: no texel changed");
+        // The game streams new texels into the unmapped slices, then maps them: the units that became resident take the masked upload.
+        let new = r.restream_volume(16..d, 1);
+        r.game_changes(Vec::new(), hole);
+        r.settle();
+        let want1 = volume_expected(&r.layout, w, h, d, &new);
+        let got1 = r.read_back_volume();
+        assert!(got1 == want1, "case {case}: the volume reads the arena's texels after the map (first difference at {:?})", got1.iter().zip(&want1).position(|(a, b)| a != b));
+        assert!(want1[16 * plane..] != want0[16 * plane..], "case {case}: the new texels differ from the old");
+        let rec = r.s.sparse.record(id).unwrap();
+        assert_eq!(rec.resident_count(), rec.units.len(), "case {case}: every unit resident");
+        r.end();
     }
 }

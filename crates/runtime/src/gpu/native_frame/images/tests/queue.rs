@@ -22,7 +22,7 @@ fn report(families: Vec<SparseFamily>) -> SparseReport {
 }
 
 fn ask() -> Ask {
-    Ask { format: vk::Format::R8G8B8A8_UNORM, usage: vk::ImageUsageFlags::SAMPLED, flags: make::sparse_flags(vk::ImageCreateFlags::empty()), volume: false, width: 128, height: 128, layers: 4, levels: 8 }
+    Ask { format: vk::Format::R8G8B8A8_UNORM, usage: vk::ImageUsageFlags::SAMPLED, flags: make::sparse_flags(vk::ImageCreateFlags::empty()), volume: false, width: 128, height: 128, depth: 1, layers: 4, levels: 8 }
 }
 
 /// What `attempt::sparse_try` composes: the families in use (the gfx family, and in the live engine the compute family), the bind family, the route.

@@ -64,6 +64,8 @@ fn entry(base: u64, layout: NativeLayout, format: vk::Format, made: Made, levels
     Entry {
         cube_ok: false,
         sparse: None,
+        dense: None,
+        device_value: Vec::new(),
         image: vk::Image::null(),
         memory: vk::DeviceMemory::null(),
         format,

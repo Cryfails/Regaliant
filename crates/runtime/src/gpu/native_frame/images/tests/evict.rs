@@ -901,7 +901,7 @@ fn small(layers: u32) -> (NativeLayout, FormatSparse) {
 }
 
 fn geom_of(l: &NativeLayout, f: &FormatSparse, layers: u32) -> ImageGeom {
-    ImageGeom { levels: LevelGeom::of(l), mip_levels: 3, array_layers: layers, aspect: 1, fs: *f, block_bytes: 0x1_0000, memory_type: 0, compressed: false, block_mode: units::block_mode(l, f) }
+    ImageGeom { levels: LevelGeom::of(l), mip_levels: 3, array_layers: layers, aspect: 1, fs: *f, block_bytes: 0x1_0000, memory_type: 0, compressed: false, block_mode: units::block_mode(l, f), extra: units::Aspects::default() }
 }
 
 // ---------------------------------------------------------------------------------------------

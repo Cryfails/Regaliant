@@ -344,7 +344,7 @@ fn the_unit_map_of_the_planes_gives_every_aspect_its_guest_bytes() {
     let map = ImagePlanes { primary, stencil: Some(StencilGuest { layout: s.clone(), base: STENCIL_BASE, split: None }), meta: m.asp.meta };
     assert_eq!(map.extent(Part::Meta(Tail { layer: 0 })), None);
     assert_eq!(map.second_extent(Part::Meta(Tail { layer: 0 })), None);
-    let u = Part::Unit(Unit { layer: 1, level: 0, block: None });
+    let u = Part::Unit(Unit { layer: 1, level: 0, block: None, slab: 0 });
     let (a, b) = map.second_extent(u).unwrap();
     assert_eq!((a, b), (STENCIL_BASE + s.slice_size, STENCIL_BASE + 2 * s.slice_size), "the stencil plane's level of the unit's layer");
 }

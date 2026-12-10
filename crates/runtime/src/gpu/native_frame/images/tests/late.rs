@@ -174,6 +174,8 @@ fn a_sparse_image_made_fully_resident_follows_the_games_later_unmap_and_map() {
     assert!(ch.unmapped.iter().all(|p| match p {
         Part::Unit(u) => u.layer == 1,
         Part::Tail(t) => t.layer == 1,
+        // A plain colour image has no stencil or metadata part.
+        Part::Stencil(_) | Part::StencilTail(_) | Part::Meta(_) => false,
     }));
     {
         let ops = sink.ops.lock();

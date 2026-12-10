@@ -918,12 +918,12 @@ mod aspect_tests {
         let geom = LevelGeom::of(&d);
         let at = |p| place_of_in(p, &fd, &geom, 0x1_0000, false, true, &extra);
         // The first entry's parts are `place_of`'s.
-        let u = Part::Unit(Unit { layer: 1, level: 0, block: Some((1, 2)) });
+        let u = Part::Unit(Unit { layer: 1, level: 0, block: Some((1, 2)), slab: 0 });
         assert_eq!(at(u), place_of(u, &fd, &geom, 0x1_0000, false, true));
-        assert_eq!(at(u), Some(Place::Blocks { mip_level: 0, array_layer: 1, offset: [128, 256], extent: [128, 128], bytes: 0x1_0000 }));
+        assert_eq!(at(u), Some(Place::Blocks { mip_level: 0, array_layer: 1, offset: [128, 256, 0], extent: [128, 128, 1], bytes: 0x1_0000 }));
         // A stencil block is 256 x 256 texels of the stencil plane, whatever the depth block is.
-        let su = Part::Stencil(Unit { layer: 1, level: 0, block: Some((1, 1)) });
-        assert_eq!(at(su), Some(Place::Blocks { mip_level: 0, array_layer: 1, offset: [256, 256], extent: [256, 256], bytes: 0x1_0000 }));
+        let su = Part::Stencil(Unit { layer: 1, level: 0, block: Some((1, 1)), slab: 0 });
+        assert_eq!(at(su), Some(Place::Blocks { mip_level: 0, array_layer: 1, offset: [256, 256, 0], extent: [256, 256, 1], bytes: 0x1_0000 }));
         // The stencil entry's tail and the metadata region are opaque ranges of their own entries (the metadata one with its own place kind).
         let ext = |p| place_of_in(p, &fd, &geom, 0x1_0000, false, true, &Aspects { stencil: Some(PlaneGeom { fs: fsn, ..extra.stencil.clone().unwrap() }), meta: Some(meta) });
         assert_eq!(ext(Part::StencilTail(Tail { layer: 2 })), Some(Place::Opaque { resource_offset: 0x30_0000 + 2 * 0x2_0000, bytes: 0x1_0000 }));

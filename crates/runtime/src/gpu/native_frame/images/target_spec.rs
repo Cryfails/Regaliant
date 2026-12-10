@@ -67,6 +67,26 @@ pub(in crate::gpu::native_frame) fn depth_view_slices(view: u32) -> (u32, u32) {
     ((view & 0x7FF) | (((view >> 11) & 3) << 11), ((view >> 13) & 0x7FF) | (((view >> 30) & 3) << 11))
 }
 
+/// Validate the view at draw decode as well as at bind, since a draw can reuse an open rendering instance.
+pub(in crate::gpu::native_frame) fn color_target_view(view: u32, attrib2: u32, attrib3: u32) -> Result<(u32, u32), &'static str> {
+    let (first, last) = color_view_slices(view);
+    // AMD gc_10_3_0_sh_mask.h: CB_COLORn_VIEW.MIP_LEVEL (29:26), CB_COLORn_ATTRIB2.MAX_MIP (31:28)
+    // and CB_COLORn_ATTRIB3.RESOURCE_TYPE (25:24).
+    if view & 0x3C00_0000 != 0 || attrib2 >> 28 != 0 || (attrib3 >> 24) & 3 == 2 || last < first {
+        return Err(name::TARGET_VIEW);
+    }
+    Ok((first, last))
+}
+
+pub(in crate::gpu::native_frame) fn depth_target_view(view: u32, zinfo: u32) -> Result<(u32, u32), &'static str> {
+    let (first, last) = depth_view_slices(view);
+    // AMD gc_10_3_0_sh_mask.h: DB_DEPTH_VIEW.MIPID (bits 29:26) and DB_Z_INFO.MAXMIP (bits 19:16).
+    if view & 0x3C00_0000 != 0 || zinfo & 0xF_0000 != 0 || last < first {
+        return Err(name::TARGET_VIEW);
+    }
+    Ok((first, last))
+}
+
 #[cfg(test)]
 mod view_tests {
     use super::*;
@@ -89,6 +109,23 @@ mod view_tests {
         // SLICE_START: 12:0 of the colour view, 10:0 plus 12:11 of the depth view (the same slices).
         assert_eq!(color_view_slices(0x1FFF).0, depth_view_slices(0x1FFF).0);
     }
+
+    #[test]
+    fn depthslice_view_decodes_each_endpoint_including_the_high_bits() {
+        for slice in 0..=0x1FFF {
+            let depth_end = ((slice & 0x7FF) << 13) | ((slice >> 11) << 30);
+            assert_eq!(depth_target_view(depth_end, 0), Ok((0, slice)));
+            assert_eq!(depth_target_view(depth_end | slice, 0), Ok((slice, slice)));
+            let color_end = slice << 13;
+            assert_eq!(color_target_view(color_end, 0, 0), Ok((0, slice)));
+            assert_eq!(color_target_view(color_end | slice, 0, 0), Ok((slice, slice)));
+        }
+        for flags in 0..=3 {
+            // Depth read-only state and the unused high color bits do not select another view.
+            assert_eq!(depth_target_view(flags << 24, 0), Ok((0, 0)));
+            assert_eq!(color_target_view(flags << 30, 0, 0), Ok((0, 0)));
+        }
+    }
 }
 
 /// Colour target `slot` from CB_COLORn_*: a named refusal, or the spec. A 2D surface with a view of its first mip
@@ -97,17 +134,16 @@ pub fn color_target_spec(regs: &Regs, slot: u32) -> Result<TargetSpec, &'static 
     if slot >= 8 {
         return Err(name::TARGET_UNBOUND);
     }
-    let one = |slot: u32| -> Option<(u64, u32, u32, u32, u32)> {
+    let one = |slot: u32| -> Option<(u64, u32, u32, u32)> {
         let r = |o: u32| ctx_reg(regs, 0x28C60 + 0x3C * slot + o);
         let info = r(0x10);
         if (info >> 2) & 0x1F == 0 {
             return None;
         }
         let base = ((r(0) as u64) << 8) | ((ctx_reg(regs, 0x28E40 + 4 * slot) as u64 & 0xFF) << 40);
-        let (first, last) = color_view_slices(r(0xC));
-        Some((base, info, first, last, (ctx_reg(regs, 0x28EE0 + 4 * slot) & 0x1FFF) + 1))
+        Some((base, info, r(0xC), (ctx_reg(regs, 0x28EE0 + 4 * slot) & 0x1FFF) + 1))
     };
-    let (base, info, first, last, a3_layers) = one(slot).ok_or(name::TARGET_UNBOUND)?;
+    let (base, info, view, a3_layers) = one(slot).ok_or(name::TARGET_UNBOUND)?;
     // CB_COLORn_INFO bits 1:0 are ENDIAN (Linux gc_10_3_0_sh_mask.h `CB_COLOR0_INFO__ENDIAN_MASK` 0x3): a swapped colour
     // is not a Vulkan format, so any value but 0 is refused before the format is looked up.
     if info & 3 != 0 {
@@ -121,10 +157,7 @@ pub fn color_target_spec(regs: &Regs, slot: u32) -> Result<TargetSpec, &'static 
     let r = |o: u32| ctx_reg(regs, 0x28C60 + 0x3C * slot + o);
     let a2 = ctx_reg(regs, 0x28EC0 + 4 * slot);
     let a3 = ctx_reg(regs, 0x28EE0 + 4 * slot);
-    let (levels, ty3d, mip) = ((a2 >> 28) + 1, (a3 >> 24) & 3 == 2, (r(0xC) >> 26) & 0xF);
-    if ty3d || levels != 1 || mip != 0 || last < first {
-        return Err(name::TARGET_VIEW);
-    }
+    let (first, last) = color_target_view(view, a2, a3)?;
     // The image must hold every slice any slot on this base views.
     // CB_COLORn_ATTRIB (0x28C74 + 0x3C n) NUM_SAMPLES bits 14:12 and NUM_FRAGMENTS bits 16:15 (AMD's gfx10.3 register database, `CB_COLOR0_ATTRIB`): each
     // the log2 of its count. One fragment per sample is plain multisampling (`MsaaLayout`: one plane per sample); more samples than fragments is EQAA,
@@ -137,7 +170,11 @@ pub fn color_target_spec(regs: &Regs, slot: u32) -> Result<TargetSpec, &'static 
     if log_frags != 0 && info & ((1 << 13) | (1 << 14)) != 0 {
         return Err(name::TARGET_MSAA_METADATA);
     }
-    let layers = (0..8).filter_map(one).filter(|o| o.0 == base).map(|o| (o.3 + 1).max(o.4)).max().unwrap_or(1).max(last + 1).max(a3_layers);
+    let layers = (0..8)
+        .filter_map(one)
+        .filter(|o| o.0 == base)
+        .map(|(_, _, view, layers)| (color_view_slices(view).1 + 1).max(layers))
+        .max().unwrap_or(1).max(last + 1).max(a3_layers);
     Ok(TargetSpec { base, format, width: ((a2 >> 14) & 0x3FFF) + 1, height: (a2 & 0x3FFF) + 1, layers, slice: first, slice_count: last - first + 1, sw_mode: (a3 >> 14) & 0x1F, compressed: info & (1 << 28) != 0, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples: 1 << log_frags })
 }
 
@@ -158,12 +195,7 @@ pub fn depth_target_spec(regs: &Regs) -> Result<TargetSpec, &'static str> {
     let stencil_base = ((ctx_reg(regs, 0x2804C) as u64) << 8) | ((ctx_reg(regs, 0x2806C) as u64 & 0xFF) << 40);
     let base = if zinfo & 3 != 0 { ((ctx_reg(regs, 0x28048) as u64) << 8) | ((ctx_reg(regs, 0x28068) as u64 & 0xFF) << 40) } else { stencil_base };
     let size = ctx_reg(regs, 0x2801C);
-    let view = ctx_reg(regs, 0x28008);
-    let (slice, slice_max) = depth_view_slices(view);
-    let (levels, mip) = (((zinfo >> 16) & 0xF) + 1, (view >> 26) & 0xF);
-    if slice_max < slice || mip != 0 || levels != 1 {
-        return Err(name::TARGET_VIEW);
-    }
+    let (slice, slice_max) = depth_target_view(ctx_reg(regs, 0x28008), zinfo)?;
     Ok(TargetSpec {
         base,
         format,

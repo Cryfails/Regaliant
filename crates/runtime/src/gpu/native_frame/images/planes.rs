@@ -1,5 +1,49 @@
 use super::*;
 
+fn grow_copy_regions(aspect: vk::ImageAspectFlags, levels: u32, layers: u32, width: u32, height: u32) -> Vec<vk::ImageCopy> {
+    // vkCmdCopyImage (00142, 00143, 12201): each mask "must specify aspects present" and depth/stencil masks
+    // "must match". Growth preserves the format, so one region can copy both aspects. The single-bit rule
+    // (VUID-VkBufferImageCopy-aspectMask-09103) applies to copies between a buffer and an image.
+    (0..levels)
+        .map(|level| {
+            let sub = vk::ImageSubresourceLayers { aspect_mask: aspect, mip_level: level, base_array_layer: 0, layer_count: layers };
+            vk::ImageCopy::default()
+                .src_subresource(sub)
+                .dst_subresource(sub)
+                .extent(vk::Extent3D { width: (width >> level).max(1), height: (height >> level).max(1), depth: 1 })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+#[test]
+fn depthslice_grow_copy_uses_matching_aspects_present_in_both_images() {
+    use vk::{Format, ImageAspectFlags as A};
+    for (format, expected, levels) in [
+        (Format::D16_UNORM, A::DEPTH, 1),
+        (Format::D32_SFLOAT, A::DEPTH, 1),
+        (Format::S8_UINT, A::STENCIL, 1),
+        (Format::D32_SFLOAT_S8_UINT, A::DEPTH | A::STENCIL, 1),
+        (Format::R8G8B8A8_UNORM, A::COLOR, 3),
+    ] {
+        // regrow gives both images the old format and copies only the original layers.
+        let present = old::aspects(format);
+        let regions = grow_copy_regions(present, levels, 3, 17, 9);
+        assert_eq!(regions.len(), levels as usize);
+        for (level, region) in regions.into_iter().enumerate() {
+            let src = region.src_subresource;
+            let dst = region.dst_subresource;
+            assert!(present.contains(src.aspect_mask) && present.contains(dst.aspect_mask));
+            assert_eq!(src.aspect_mask, expected, "{format:?}");
+            assert_eq!(dst.aspect_mask, src.aspect_mask, "{format:?}");
+            for sub in [src, dst] {
+                assert_eq!((sub.mip_level, sub.base_array_layer, sub.layer_count), (level as u32, 0, 3));
+            }
+            assert_eq!((region.extent.width, region.extent.height, region.extent.depth), (17 >> level, 9 >> level, 1));
+        }
+    }
+}
+
 /// What the store knows of a surface it holds, for the rules below.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct SurfaceFacts {
@@ -550,12 +594,7 @@ impl NativeImages {
         new.prior_shape_wrote = old.prior_shape_wrote;
         io.rec.image_use(old.image, old.aspect, Use::TransferSrc);
         io.rec.image_use(new.image, new.aspect, Use::TransferDst);
-        let regions: Vec<vk::ImageCopy> = (0..old.levels)
-            .map(|level| {
-                let sub = vk::ImageSubresourceLayers { aspect_mask: old.aspect, mip_level: level, base_array_layer: 0, layer_count: old.layers };
-                vk::ImageCopy { src_subresource: sub, src_offset: vk::Offset3D::default(), dst_subresource: sub, dst_offset: vk::Offset3D::default(), extent: vk::Extent3D { width: (old.width >> level).max(1), height: (old.height >> level).max(1), depth: 1 } }
-            })
-            .collect();
+        let regions = grow_copy_regions(old.aspect, old.levels, old.layers, old.width, old.height);
         let cmd = io.rec.cmd();
         unsafe { c.device.cmd_copy_image(cmd, old.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, new.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &regions) };
         for n in &old.pending {

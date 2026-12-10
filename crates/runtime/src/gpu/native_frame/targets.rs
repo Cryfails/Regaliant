@@ -186,6 +186,11 @@ pub struct DepthTarget {
     pub format: vk::Format,
     pub has_depth: bool,
     pub has_stencil: bool,
+    /// DB_DEPTH_VIEW SLICE_START and SLICE_MAX, including the high bits. VkImageSubresourceRange:
+    /// "baseArrayLayer is the first array layer accessible to the view."
+    pub slices: (u32, u32),
+    /// The guest layout of each bound plane (AMD gc_10_3_0_sh_mask.h: DB_Z_INFO and DB_STENCIL_INFO SW_MODE).
+    pub sw_modes: [u8; 2],
 }
 
 /// The attachments of one draw. Equal values share a rendering instance (a pass group).
@@ -422,6 +427,9 @@ fn color_slot(regs: &Regs, n: u32, log2: u32) -> Result<Option<ColorTarget>, &'s
     let a2 = ctx(regs, 0x28EC0 + 4 * n);
     let a3 = ctx(regs, 0x28EE0 + 4 * n);
     let (width, height) = (((a2 >> 14) & 0x3FFF) + 1, (a2 & 0x3FFF) + 1);
+    let slices = super::images::color_target_view(ctx(regs, 0x28C6C + 0x3C * n), a2, a3)
+        // On refusal, keep the bind's precedence for a slot with more than one invalid field.
+        .or_else(|why| Err(super::images::color_target_spec(regs, n).err().unwrap_or(why)))?;
     Ok(Some(ColorTarget {
         slot: n as u8,
         base: ((ctx(regs, 0x28C60 + 0x3C * n) as u64) << 8) | ((ctx(regs, 0x28E40 + 4 * n) as u64 & 0xFF) << 40),
@@ -429,7 +437,7 @@ fn color_slot(regs: &Regs, n: u32, log2: u32) -> Result<Option<ColorTarget>, &'s
         height,
         format,
         sw_mode: (a3 >> 14) & 0x1F,
-        slices: super::images::color_view_slices(ctx(regs, 0x28C6C + 0x3C * n)),
+        slices,
     }))
 }
 
@@ -540,6 +548,8 @@ fn depth_of(regs: &Regs, modes: &Modes) -> Result<(Option<DepthTarget>, DsFacts)
     let size = ctx(regs, 0x2801C);
     let stencil_base = ((ctx(regs, 0x2804C) as u64) << 8) | ((ctx(regs, 0x2806C) as u64 & 0xFF) << 40);
     let base = if has_depth { ((ctx(regs, 0x28048) as u64) << 8) | ((ctx(regs, 0x28068) as u64 & 0xFF) << 40) } else { stencil_base };
+    let slices = super::images::depth_target_view(ctx(regs, 0x28008), zinfo)
+        .or_else(|why| Err(super::images::depth_target_spec(regs).err().unwrap_or(why)))?;
     Ok((
         Some(DepthTarget {
             base,
@@ -549,6 +559,8 @@ fn depth_of(regs: &Regs, modes: &Modes) -> Result<(Option<DepthTarget>, DsFacts)
             format,
             has_depth,
             has_stencil: stencil,
+            slices,
+            sw_modes: [((zinfo >> 4) & 0x1F) as u8, if stencil { ((sinfo >> 4) & 0x1F) as u8 } else { 0 }],
         }),
         facts,
     ))

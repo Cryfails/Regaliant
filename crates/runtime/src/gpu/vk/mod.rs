@@ -1144,12 +1144,13 @@ fn init_inner() -> Result<(), String> {
         // binaries another process made, `pcache::binaries_off_for`.)
         let cache_id: String = props.pipeline_cache_uuid.iter().map(|b| format!("{b:02x}")).collect();
         let tool = direct::tool_enabled();
+        // (The device's shader binary id, as the offer reports it; the old store's identity and its mode file are keyed by it.)
+        let binary_id: String = offer.report.shader_binary_uuid.map_or_else(|| "none".to_string(), |u| u.iter().map(|b| format!("{b:02x}")).collect());
         // (A native boot has no old pipeline store: no identity, no binaries mode, no pipeline binaries, `native_frame::boot`.)
         let native_boot = !tool && crate::gpu::native_frame::boot::down(crate::gpu::native_frame::boot::Old::PipelineCache);
         let store_off = if tool || native_boot {
             None
         } else {
-            let binary_id = offer.report.shader_binary_uuid.map_or_else(|| "none".to_string(), |u| u.iter().map(|b| format!("{b:02x}")).collect());
             crate::gpu::pcache::set_identity(&binary_id, &cache_id);
             crate::gpu::pcache::binaries_off_for(&binary_id, &cache_id)
         };

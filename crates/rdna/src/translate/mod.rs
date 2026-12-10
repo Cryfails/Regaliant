@@ -7626,6 +7626,96 @@ mod tests {
         }
     }
 
+    /// A raw texel store (`mem::raw_encode`) has its scaled conversion (the one body of `v_cvt_u32_f32` and `v_cvt_i32_f32`, which compares with
+    /// `OpFOrdGreaterThanEqual`) only inside a structured branch (`OpSelectionMerge` then `OpBranchConditional`) of each component, and every
+    /// `OpPhi` of the module names blocks that are the predecessors of its own (an invalid phi crashed the driver's compiler, 2026-11-10; there
+    /// is no `spirv-val` here). Loads, which have no such conversion, have none of these blocks.
+    #[test]
+    fn a_raw_texel_stores_scaled_conversion_is_in_a_branch_of_its_own() {
+        use crate::tables::*;
+        use rspirv::spirv::Op;
+        let op = |t: &[(u16, &str)], n: &str| t.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
+        let mubuf = |opc: u32, vaddr: u32, vdata: u32, srsrc: u32| [(0x38 << 26) | (opc << 18) | (1 << 13), vaddr | vdata << 8 | (srsrc / 4) << 16 | 0x80 << 24];
+        let build = |name: &str| {
+            let mut words = Vec::new();
+            words.extend(mubuf(op(MUBUF, name), 0, 4, 0));
+            words.push(0xBF81_0000);
+            let code = crate::decode_program(&words).unwrap();
+            let plan = crate::analysis::analyze(&code, 8, 0);
+            let mut spec = cs_spec([64, 1, 1]);
+            spec.user_sgprs = 8;
+            spec.bindless = true;
+            spec.addresses = true;
+            spec.resources = plan.resources.iter().map(|r| match r.kind {
+                ResKind::Global => ResSpec::Global,
+                _ if r.formatted => ResSpec::Buffer { format: FORMAT_NATIVE, dst_sel: 0xFAC },
+                _ => ResSpec::Buffer { format: 0, dst_sel: 0 },
+            }).collect();
+            let o = translate(&code, &plan, &spec).unwrap();
+            assert!(o.warnings.is_empty(), "{:?}", o.warnings);
+            rspirv::dr::load_words(&o.spirv).expect("the module parses")
+        };
+        let id_of = |ins: &rspirv::dr::Instruction, k: usize| match ins.operands[k] {
+            rspirv::dr::Operand::IdRef(id) => id,
+            ref other => panic!("an id was expected, not {other:?}"),
+        };
+        for (name, comps) in [("buffer_store_format_x", 1usize), ("buffer_store_format_xyz", 3), ("buffer_store_format_xyzw", 4)] {
+            let m = build(name);
+            let blocks: Vec<&rspirv::dr::Block> = m.functions.iter().flat_map(|f| f.blocks.iter()).collect();
+            let label = |b: &rspirv::dr::Block| b.label.as_ref().and_then(|l| l.result_id).unwrap();
+            // Each block's successors, and the blocks that are the body of a structured conditional (`OpSelectionMerge`, `OpBranchConditional`).
+            let mut preds: std::collections::BTreeMap<u32, Vec<u32>> = std::collections::BTreeMap::new();
+            let mut bodies = std::collections::BTreeSet::new();
+            for b in &blocks {
+                let mut merge = false;
+                for ins in &b.instructions {
+                    match ins.class.opcode {
+                        Op::SelectionMerge => merge = true,
+                        Op::Branch => preds.entry(id_of(ins, 0)).or_default().push(label(b)),
+                        Op::BranchConditional => {
+                            for k in [1, 2] {
+                                preds.entry(id_of(ins, k)).or_default().push(label(b));
+                            }
+                            if merge {
+                                bodies.insert(id_of(ins, 1));
+                            }
+                        }
+                        Op::Switch => {
+                            preds.entry(id_of(ins, 1)).or_default().push(label(b));
+                            for k in (3..ins.operands.len()).step_by(2) {
+                                preds.entry(id_of(ins, k)).or_default().push(label(b));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let mut conversions = 0;
+            for b in &blocks {
+                let has = b.instructions.iter().filter(|i| i.class.opcode == Op::FOrdGreaterThanEqual).count();
+                if has > 0 {
+                    conversions += 1;
+                    assert!(bodies.contains(&label(b)), "{name}: a block with the scaled conversion is not the body of a structured branch");
+                    assert_eq!(has, 2, "{name}: the unsigned and the signed conversion of one component are in the one block");
+                }
+                for ins in b.instructions.iter().filter(|i| i.class.opcode == Op::Phi) {
+                    for pair in ins.operands.chunks(2) {
+                        let from = match pair[1] {
+                            rspirv::dr::Operand::IdRef(id) => id,
+                            ref other => panic!("{name}: a phi parent was expected, not {other:?}"),
+                        };
+                        assert!(preds.get(&label(b)).is_some_and(|p| p.contains(&from)), "{name}: a phi names a block that is not a predecessor of its own");
+                    }
+                }
+            }
+            assert_eq!(conversions, comps, "{name}: one branch of the scaled conversion for each component stored");
+        }
+        // A load has none of them.
+        let m = build("buffer_load_format_xyz");
+        let n = m.functions.iter().flat_map(|f| f.blocks.iter()).flat_map(|b| b.instructions.iter()).filter(|i| i.class.opcode == Op::FOrdGreaterThanEqual).count();
+        assert_eq!(n, 0, "a texel load has no scaled conversion");
+    }
+
     /// A vertex attribute load (`fmtplan::AttrFetch`) of a stage that reads buffers by address has the raw side beside the input variable
     /// (`mem::native_formatted`, the bind word's `FMT_RAW` bit: vertex pulling); the module parses and the input variables stay declared at
     /// their Locations (the draw's vertex input state describes them either way).

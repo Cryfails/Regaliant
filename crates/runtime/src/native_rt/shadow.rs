@@ -4625,6 +4625,27 @@ fn submit_now(queue: u32, buffers: &[(u64, u32)]) {
     let tf = timeline_flip();
     let tl = TIMELINE_LEN.load(std::sync::atomic::Ordering::Relaxed);
     TIMELINE_ON.store(tf != 0 && flip >= tf && flip < tf + tl, std::sync::atomic::Ordering::Relaxed);
+    // (The GPU's spans by submission kept three flips longer, for the last ones to retire, then
+    // logged at once, so that their lines cost the stages nothing within the timeline.)
+    ::native::exec::TL_GPU.store(tf != 0 && flip >= tf && flip < tf + tl + 3, std::sync::atomic::Ordering::Relaxed);
+    if tf != 0 && flip == tf + tl + 3 {
+        static DUMPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if DUMPED.swap(tf, std::sync::atomic::Ordering::Relaxed) != tf {
+            let spans = ::native::exec::take_gpu_spans();
+            crate::info!("native shadow: submit timeline: the GPU's spans by submission, {} of them (the GPU's clock in ns), the executor's clock {} ns at the log's {:.3} ms", spans.len(), ::native::exec::clock_ns(), crate::log::elapsed_ms());
+            for (v, a, b, sub) in spans {
+                crate::info!("native shadow: submit timeline: the GPU ran value {v} from {a} to {b}, submitted at {sub}");
+            }
+            { let sw: Vec<u64> = ::native::exec::SAT_WAITS.iter().map(|a| a.load(std::sync::atomic::Ordering::Relaxed)).collect(); crate::info!("native shadow: submit timeline: the submissions' waits so far: {} left out as passed, {} taken on the host ({:.1} ms, the longest {:.2} ms), {} kept for the GPU", sw[0], sw[1], sw[3] as f64 / 1e6, sw[4] as f64 / 1e6, sw[2]); }
+            let (subs, binds) = ::native::exec::take_gpu_subs();
+            for (v, w) in subs.iter().filter(|e| !e.1.is_empty()) {
+                crate::info!("native shadow: submit timeline: value {v} waited for {w:?}");
+            }
+            for (bv, a, b, n) in binds {
+                crate::info!("native shadow: submit timeline: a sparse bind to value {bv} from {a} to {b}: the mirror's pages {} bound, {} unbound, the written-bit map's {}, textures' parts {}, tails {}", n[0], n[1], n[2], n[3], n[4]);
+            }
+        }
+    }
     if tf != 0 && flip >= tf && flip < tf + tl {
         static T0: parking_lot::Mutex<Option<(std::time::Instant, std::time::Instant)>> = parking_lot::Mutex::new(None);
         let mut t = T0.lock();

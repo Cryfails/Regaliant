@@ -1781,6 +1781,7 @@ pub fn set_switch(name: &str, on: bool) -> Result<(), String> {
         "lookearly" => &AB_LOOK_EARLY,
         "splitflat" => &AB_SPLIT_FLAT,
         "bytesfirst" => &AB_BYTES_FIRST,
+        "satwaits" => &::native::exec::AB_SAT_WAITS,
         _ => return Err(format!("no switch {name} (hold, stretch, loadfilter, rereadcpu, recworker, arm, armcpu, slowexec, slowrec, slowwalk, leanwalk, takeruns, wwtax, walkcore, recslab, preslab, walkslab, skipprogs, slowgpu, skiploads, skiptakes, nolock, depthcmp, recpar, lookearly, splitflat)")),
     };
     v.store(on as u8, Ordering::Relaxed);
@@ -3809,6 +3810,14 @@ pub static AB_REC_PAR: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8
 /// chunk's records while the records' workers are behind.
 pub static AB_WALK_HELPS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
 
+/// `DS_NATIVE_TIMELINE_WAITS=0` (diagnosis): the submit timeline without the order side's line for
+/// every wait it meets and passes (~250 a flip at the save's place, their logging on the order
+/// side's own thread), so that the order side's pace in it is its own.
+fn timeline_waits() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_TIMELINE_WAITS").ok().as_deref() != Some("0"))
+}
+
 /// `native set itembatch 0|1` (`item_batch_on`, on unless `DS_NATIVE_ITEM_BATCH=0`): step 3's
 /// batches for the item runs (NATIVE-DESIGN.md 10): a run's members whose records are their
 /// first's but for their user words (`record::MemberParts::pure`, with `DS_NATIVE_GPU_CHAINS` for
@@ -5519,7 +5528,14 @@ fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<Guest
             .name("native-guest".into())
             .spawn(move || {
                 crate::thread::pin_native();
+                let mut tr = Instant::now();
                 while let Ok((v, acts, m)) = rx.recv() {
+                    // (The submit timeline: a value's effects that came 0.2 ms or more after the
+                    // last were applied, the guest thread without work meanwhile.)
+                    let got = tr.elapsed();
+                    if super::shadow::TIMELINE_ON.load(Ordering::Relaxed) && got >= Duration::from_micros(200) {
+                        crate::info!("native exec: timeline: the guest thread had value {v}'s effects after {:.3} ms without", got.as_secs_f64() * 1e3);
+                    }
                     let (sems, vals) = ([sem], [v]);
                     let tw = Instant::now();
                     loop {
@@ -5544,10 +5560,12 @@ fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<Guest
                     }
                     // (A lost device's timeline reads as the largest value on this driver, and
                     // waits on it pass at once: `GUEST_SAW_LOST`.)
+                    let mut counter = 0u64;
                     if !GUEST_SAW_LOST.load(Ordering::Relaxed) {
                         match unsafe { dev.get_semaphore_counter_value(sem) } {
                             Ok(u64::MAX) => guest_saw_lost(v, "the timeline read as the largest value"),
                             Err(ash::vk::Result::ERROR_DEVICE_LOST) => guest_saw_lost(v, "the timeline's read failed"),
+                            Ok(c) => counter = c,
                             _ => {}
                         }
                     }
@@ -5569,7 +5587,7 @@ fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<Guest
                             GuestDone::Written(v) => format!("{} written ranges told to main", v.len()),
                             GuestDone::Gather(..) => "the gathered dwords".to_string(),
                         }).collect();
-                        crate::info!("native exec: alone mode: the GPU passed {v}: {}", what.join(", "));
+                        crate::info!("native exec: alone mode: the GPU passed {v}: {}; the counter {counter}; waited {:.3} ms", what.join(", "), waited.as_secs_f64() * 1e3);
                     }
                     for a in acts {
                         let (k, t1) = (guest_kind(&a), Instant::now());
@@ -5692,6 +5710,13 @@ fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<Guest
                             hitch::note(hitch::Kind::Mirror, mid, end, || format!("the guest thread's effects of timeline value {v} (the GPU's results into guest memory)"));
                         }
                     }
+                    // (The submit timeline: effects of 0.2 ms or more by kind, with the wait for the
+                    // value's message before them.)
+                    if super::shadow::TIMELINE_ON.load(Ordering::Relaxed) && applied >= Duration::from_micros(200) {
+                        let names = ["writes", "timestamps", "interrupts", "flip commits", "copies", "LOD statistics", "write-backs", "submissions done", "written ranges told to main", "gathered dwords"];
+                        let what: Vec<String> = by_kind.iter().zip(names).filter(|p| *p.0 > 0).map(|(t, n)| format!("{n} {:.3}", *t as f64 / 1e6)).collect();
+                        crate::info!("native exec: timeline: the guest thread applied value {v} in {:.3} ms: {}", applied.as_secs_f64() * 1e3, what.join(", "));
+                    }
                     if applied >= Duration::from_millis(20) {
                         static SLOW: AtomicU64 = AtomicU64::new(0);
                         if SLOW.fetch_add(1, Ordering::Relaxed) < 40 {
@@ -5704,6 +5729,7 @@ fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<Guest
                     }
                     GUEST_V_DONE.fetch_max(v, Ordering::Release);
                     GUEST_M_DONE.fetch_max(m, Ordering::Release);
+                    tr = Instant::now();
                 }
             })
             .expect("native guest thread");
@@ -12726,6 +12752,10 @@ struct XStats {
     /// The thread's time by kind of op (`OP_KINDS`), and the snapshots' applying before ops
     /// (`snap_apply`: a mark's wait and upload, the patches of uploads and records).
     t_kinds: [Duration; 16],
+    /// The ops run by kind (`OP_KINDS`; the submit timeline's lines), and the ops' whole time
+    /// from `run_op`'s start (the snapshots' applying and the account around them included).
+    n_kinds: [u64; 16],
+    t_ops_whole: Duration,
     /// `take_owners`: the takes by the engine allocator owning their pages: looks, looks that
     /// found pages written, pages copied, pages read, pages a take with no look would copy, looks
     /// of a window looked at before in the same flip, and of those the ones finding writes.
@@ -13918,7 +13948,7 @@ impl Run {
             }
         }
         self.blocked.insert(q, Instant::now());
-        if super::shadow::TIMELINE_ON.load(Ordering::Relaxed) {
+        if super::shadow::TIMELINE_ON.load(Ordering::Relaxed) && timeline_waits() {
             if let Some(&Op::Wait { addr, .. }) = self.queues.get(&q).and_then(|v| v.front()) {
                 crate::info!("native exec: timeline: queue {q:#x} waits at {addr:#x} (executor flip {})", self.flips);
             }
@@ -14586,6 +14616,8 @@ impl Run {
                     format!("{}, {}, {}, {}, {}, {} (by owner: {nv})", m(n[0]), m(n[1]), m(n[2]), m(n[3]), m(n[4]), m(n[5]))
                 };
                 { let lx = self.k.sync(); crate::info!("native exec: the mirror: {} MiB of pages bound in {} MiB of blocks ({} MiB of free slots; the pages by the walk's last touch in its last 2, 8, 30 and 120 flips, before, never: {ages} MiB); pages untouched for long proposed for giving back so far {}, unbound {} (kept for GPU results not landed {}, for the executor's own {}); blocks emptied for their memory: {} rounds, {} pages moved on the GPU, {} blocks freed, {} binds after the work before them; the written-bit map's pages bound {} (zeroed so far {} MiB)", (lx.ex.mirror.pages * lx.ex.mirror.page) >> 20, lx.ex.mirror.held_bytes() >> 20, lx.ex.mirror.holes() >> 20, self.lsnap.mirror_proposed, MIRROR_UNBOUND.load(Ordering::Relaxed), self.stats.mirror_kept_gpu, MIRROR_KEPT_OWN.load(Ordering::Relaxed), self.stats.mirror_compact_rounds, lx.ex.stats.mirror_moved_pages, lx.ex.stats.mirror_blocks_freed, lx.ex.stats.binds_after_work, lx.ex.mirror.marks.as_ref().map_or("dense".to_string(), |m| format!("{} MiB, {} given back so far", m.bytes >> 20, m.given_back)), lx.ex.stats.marks_zeroed >> 20); }
+                { let sw: Vec<u64> = ::native::exec::SAT_WAITS.iter().map(|a| a.load(Ordering::Relaxed)).collect(); crate::info!("native exec: the submissions' waits so far at flip {}: {} left out as passed, {} taken on the host ({:.1} ms, the longest {:.2} ms), {} kept for the GPU (`native set satwaits`)", self.flips, sw[0], sw[1], sw[3] as f64 / 1e6, sw[4] as f64 / 1e6, sw[2]); }
+                { let rc: Vec<u64> = ::native::gpu::RECLAIMS.iter().map(|a| a.load(Ordering::Relaxed)).collect(); crate::info!("native exec: the mirror's pages bound so far at flip {}: {} given back before (since under 0.25 s {}, 1 s {}, 4 s {}, 30 s {}, longer {}), {} never given back", self.flips, rc[..5].iter().sum::<u64>(), rc[0], rc[1], rc[2], rc[3], rc[4], rc[5]); }
             }
         }
         self.last_rep = Some(cur);
@@ -17188,7 +17220,7 @@ impl Run {
                 // (Its labels' due by its mark: delivered once the guest thread has passed a point
                 // after it, `GUEST_M_DONE`, NATIVE-DESIGN.md 10.)
                 let m = self.next_mark();
-                if super::shadow::TIMELINE_ON.load(Ordering::Relaxed) {
+                if super::shadow::TIMELINE_ON.load(Ordering::Relaxed) && timeline_waits() {
                     let now = Instant::now();
                     for k in 0..data.len() as u64 {
                         self.label_by.insert(addr + 4 * k, (q, now));
@@ -17323,7 +17355,7 @@ impl Run {
                     self.stats.waits_floor += 1;
                     self.look_floor = LOOK_CLOCK.fetch_add(1, Ordering::SeqCst) + 1;
                 }
-                if super::shadow::TIMELINE_ON.load(Ordering::Relaxed) {
+                if super::shadow::TIMELINE_ON.load(Ordering::Relaxed) && timeline_waits() {
                     crate::info!("native exec: timeline: queue {q:#x} passed its wait at {addr:#x} (function {func}, reference {reference:#x}, mask {mask:#x}; the walk's value {walk:x?}, the executor's own {:x?} fresh {}, guest memory's {:x?}){}", self.wait_value(addr, wide), self.is_fresh(addr, wide), guest_value(addr, wide), self.label_by.get(&addr).map_or(String::new(), |&(wq, t)| format!("; its label last written here by queue {wq:#x} {:.2} ms before", t.elapsed().as_secs_f64() * 1e3)));
                 }
                 Ok(())
@@ -18230,7 +18262,23 @@ impl Run {
                 self.stats.subs_in_frame += 1;
                 if super::shadow::TIMELINE_ON.load(Ordering::Relaxed) {
                     let queued: usize = self.queues.values().map(|v| v.len()).sum();
-                    crate::info!("native exec: timeline: queue {q:#x} submission recorded ({queued} ops queued, executor flip {})", self.flips);
+                    // (The order side's time by kind of op since the last submission's end, its
+                    // ops counted, and the wall time between: what it spent where, the timeline's
+                    // stretches read by kind.)
+                    static PREV: parking_lot::Mutex<Option<([Duration; 16], [u64; 16], Duration, Duration, Instant, Duration, Duration)>> = parking_lot::Mutex::new(None);
+                    let now = Instant::now();
+                    let cur = (self.stats.t_kinds, self.stats.n_kinds, self.stats.idle, self.stats.blocked, now, self.stats.t_ops_whole, self.stats.t_snap_apply);
+                    let by = match PREV.lock().replace(cur) {
+                        Some((k0, n0, i0, b0, t0, w0, s0)) => {
+                            let mut v: Vec<(usize, Duration, u64)> = (0..16).map(|i| (i, cur.0[i].saturating_sub(k0[i]), cur.1[i] - n0[i])).filter(|x| x.2 > 0).collect();
+                            v.sort_by(|a, b| b.1.cmp(&a.1));
+                            let parts: Vec<String> = v.iter().map(|(i, t, n)| format!("{} {:.3}/{n}", OP_KINDS[*i], t.as_secs_f64() * 1e3)).collect();
+                            let ms = |d: Duration| d.as_secs_f64() * 1e3;
+                            format!("; since the last end {:.3} ms (idle {:.3}, blocked {:.3}, the ops whole {:.3}, the snapshots' applying {:.3}): {}", ms(now.duration_since(t0)), ms(cur.2.saturating_sub(i0)), ms(cur.3.saturating_sub(b0)), ms(cur.5.saturating_sub(w0)), ms(cur.6.saturating_sub(s0)), parts.join(", "))
+                        }
+                        None => String::new(),
+                    };
+                    crate::info!("native exec: timeline: queue {q:#x} submission recorded ({queued} ops queued, executor flip {}){by}", self.flips);
                 }
                 if look_every_end() {
                     self.look_floor = LOOK_CLOCK.fetch_add(1, Ordering::SeqCst) + 1;
@@ -18254,6 +18302,7 @@ impl Run {
         self.k.want.prev_draw = is_draw;
         let took = tk.elapsed();
         self.stats.t_kinds[ok] += took;
+        self.stats.n_kinds[ok] += 1;
         let n = self.stats.t_queue_n;
         let qi = match self.stats.t_queue_ids[..n].iter().position(|&x| x == q) {
             Some(i) => Some(i),
@@ -18317,6 +18366,7 @@ impl Run {
         if let (Some(what), Some(wa)) = (watched, watch_at()) {
             self.watch(wa, q, &what);
         }
+        self.stats.t_ops_whole += t0.elapsed();
     }
 
 

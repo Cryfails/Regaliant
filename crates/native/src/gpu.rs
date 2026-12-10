@@ -387,6 +387,12 @@ pub fn queue_lock() -> std::sync::MutexGuard<'static, ()> {
 /// guest addresses map linearly onto device addresses (`device_address`).
 /// One thread uses it: claims add binds, `bind` submits them in one
 /// `vkQueueBindSparse` and waits.
+/// Diagnosis: the mirror's pages given back (`Mirror::unclaim`) and when, for `RECLAIMS`.
+static GIVEN_AT: std::sync::Mutex<Option<std::collections::HashMap<u64, std::time::Instant>>> = std::sync::Mutex::new(None);
+/// The mirror's pages claimed and bound: those given back before, by the time since (under
+/// 0.25 s, 1 s, 4 s, 30 s, longer), and those never given back.
+pub static RECLAIMS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
 pub struct Mirror {
     pub buffer: vk::Buffer,
     /// The device address of the span's first byte.
@@ -737,6 +743,14 @@ impl Mirror {
             };
             let memory = self.blocks[bi as usize];
             self.pending.push(vk::SparseMemoryBind { resource_offset: p * self.page, size: self.page, memory, memory_offset: off, flags: vk::SparseMemoryBindFlags::empty() });
+            {
+                let given = GIVEN_AT.lock().ok().and_then(|mut g| g.as_mut().and_then(|m| m.remove(&p)));
+                let k = given.map_or(5, |t| {
+                    let e = t.elapsed().as_secs_f64();
+                    if e < 0.25 { 0 } else if e < 1.0 { 1 } else if e < 4.0 { 2 } else if e < 30.0 { 3 } else { 4 }
+                });
+                RECLAIMS[k].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             self.slot.insert(p, (bi, off));
             self.live[bi as usize] += 1;
             self.bound[w] |= 1 << b;
@@ -768,6 +782,12 @@ impl Mirror {
                 continue;
             }
             let Some((bi, off)) = self.slot.remove(&p) else { continue };
+            if let Ok(mut g) = GIVEN_AT.lock() {
+                let m = g.get_or_insert_with(std::collections::HashMap::new);
+                if m.len() < 1 << 20 {
+                    m.insert(p, std::time::Instant::now());
+                }
+            }
             // (Bound in this batch and not yet submitted: dropped instead.)
             if let Some(i) = self.pending.iter().position(|x| x.resource_offset == p * self.page && x.memory != vk::DeviceMemory::null()) {
                 self.pending.remove(i);

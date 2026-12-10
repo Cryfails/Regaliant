@@ -73,6 +73,22 @@ pub const PAST_LIMITS: &str = "past the device's limits";
 /// longest (ns), and those of them with sparse textures' binds (calls, time).
 pub static BIND_TIMES: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
+/// `native set satwaits 0|1` (on unless `DS_NATIVE_SAT_WAITS=0`): a submission's waits taken on
+/// the host by the submission thread before it (with one lane, the waits for the sparse binds'
+/// timeline), the GPU given none. The binds run on the OS's paging queue, and a submission
+/// waiting for one held the GPU's signals of the submissions around it: the guest thread saw them
+/// 0.5-4 ms after the GPU had ended them, and the title's next hand-over waited for that
+/// (NATIVE-FINDINGS.md 2026-12-10).
+pub static AB_SAT_WAITS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+fn sat_waits_on() -> bool {
+    ab(&AB_SAT_WAITS, || std::env::var("DS_NATIVE_SAT_WAITS").ok().as_deref() != Some("0"))
+}
+
+/// `sat_waits_on`'s counts: the waits left out as passed, those waited for on the host, those
+/// kept for the GPU (the host's wait failed), the host's time waiting and its longest wait (ns).
+pub static SAT_WAITS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
 pub static PIPE_PHASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The mirror's pages bound by the records' buffer claims (`Exec::place`), bytes: 0 by V#s'
@@ -238,6 +254,25 @@ fn wait_host_writes(mark: u64) {
 pub static WB_RING_N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(WB_RING_RECORDS);
 /// Whether the gather's ring is in cached host memory (`Gpu::buffer_cached`; logged by the runtime).
 pub static WB_RING_CACHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The runtime's submit timeline (a diagnosis): while on, each submission's GPU span as its
+/// timestamps give it (its timeline value, start and end in ns of the GPU's clock) kept for the
+/// runtime to log (`take_gpu_spans`).
+pub static TL_GPU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static TL_SPANS: std::sync::Mutex<Vec<(u64, u64, u64, u64)>> = std::sync::Mutex::new(Vec::new());
+
+/// The GPU spans kept while `TL_GPU` was on, since the last call.
+/// While `TL_GPU` is on: each submission's value and the values it waits for (with one lane, the
+/// binds' timeline), and each sparse bind's value on the binds' timeline with its clock (`clock_ns`)
+/// before and after the call.
+static TL_SUBS: std::sync::Mutex<Vec<(u64, Vec<u64>)>> = std::sync::Mutex::new(Vec::new());
+static TL_BINDS: std::sync::Mutex<Vec<(u64, u64, u64, [usize; 5])>> = std::sync::Mutex::new(Vec::new());
+pub fn take_gpu_subs() -> (Vec<(u64, Vec<u64>)>, Vec<(u64, u64, u64, [usize; 5])>) {
+    (TL_SUBS.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default(), TL_BINDS.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default())
+}
+pub fn take_gpu_spans() -> Vec<(u64, u64, u64, u64)> {
+    TL_SPANS.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default()
+}
 
 /// Exact write-backs: the gather's pipeline and its ring (host-visible: the header's head,
 /// consumed, dropped and list count, then the records).
@@ -832,6 +867,20 @@ impl Submitter {
                                 crate::gpu::driver_call(0, || unsafe { device.queue_bind_sparse(bind_queue, &info, vk::Fence::null()) }).map_err(|e| format!("bind sparse: {e:?}"))
                             };
                             sub_log(SubRec { queue: bind_queue, waits: waits.clone(), sem, value, bind: true });
+                            if TL_GPU.load(Ordering::Relaxed) {
+                                if let Ok(mut v) = TL_BINDS.lock() {
+                                    if v.len() < 100_000 {
+                                        let n = [
+                                            sb.binds.iter().filter(|b| b.memory != vk::DeviceMemory::null()).count(),
+                                            sb.binds.iter().filter(|b| b.memory == vk::DeviceMemory::null()).count(),
+                                            sb.marks.as_ref().map_or(0, |m| m.1.len()),
+                                            sb.images.iter().map(|i| i.1.len()).sum(),
+                                            sb.tails.iter().map(|i| i.1.len()).sum(),
+                                        ];
+                                        v.push((value, clock_ns() - tb.elapsed().as_nanos() as u64, clock_ns(), n));
+                                    }
+                                }
+                            }
                             let ns = tb.elapsed().as_nanos() as u64;
                             BIND_TIMES[0].fetch_add(1, Ordering::Relaxed);
                             BIND_TIMES[1].fetch_add(ns, Ordering::Relaxed);
@@ -871,6 +920,32 @@ impl Submitter {
                                     }
                                 }
                             }
+                            // (Waits taken on the host, `sat_waits_on`: those already passed left
+                            // out, the others waited for here first.)
+                            let waits: Vec<(vk::Semaphore, u64)> = if !waits.is_empty() && sat_waits_on() {
+                                waits
+                                    .into_iter()
+                                    .filter(|&(s, v)| {
+                                        let passed = unsafe { device.get_semaphore_counter_value(s) }.is_ok_and(|c| c >= v && c != u64::MAX);
+                                        if passed {
+                                            SAT_WAITS[0].fetch_add(1, Ordering::Relaxed);
+                                            return false;
+                                        }
+                                        let tw = Instant::now();
+                                        let (ss, vv) = ([s], [v]);
+                                        let ok = unsafe { device.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&ss).values(&vv), 1_000_000_000) }.is_ok()
+                                            && unsafe { device.get_semaphore_counter_value(s) }.is_ok_and(|c| c >= v && c != u64::MAX);
+                                        let ns = tw.elapsed().as_nanos() as u64;
+                                        waited += ns;
+                                        SAT_WAITS[if ok { 1 } else { 2 }].fetch_add(1, Ordering::Relaxed);
+                                        SAT_WAITS[3].fetch_add(ns, Ordering::Relaxed);
+                                        SAT_WAITS[4].fetch_max(ns, Ordering::Relaxed);
+                                        !ok
+                                    })
+                                    .collect()
+                            } else {
+                                waits
+                            };
                             let ws: Vec<vk::Semaphore> = waits.iter().map(|w| w.0).collect();
                             let wv: Vec<u64> = waits.iter().map(|w| w.1).collect();
                             let stages = vec![vk::PipelineStageFlags::ALL_COMMANDS; ws.len()];
@@ -886,6 +961,13 @@ impl Submitter {
                                 unsafe { device.queue_submit(queue, &si, vk::Fence::null()) }.map_err(|e| format!("submit: {e:?}"))
                             };
                             sub_log(SubRec { queue, waits: waits.clone(), sem, value, bind: false });
+                            if TL_GPU.load(Ordering::Relaxed) {
+                                if let Ok(mut v) = TL_SUBS.lock() {
+                                    if v.len() < 100_000 {
+                                        v.push((value, waits.iter().map(|w| w.1).collect()));
+                                    }
+                                }
+                            }
                             let i = (value % 4096) as usize;
                             SUB_VALUE[i].store(0, Ordering::Release);
                             SUB_NS[i].store(clock_ns(), Ordering::Release);
@@ -2974,6 +3056,13 @@ impl Exec {
                 // (The union of the command buffers' spans: they overlap on the GPU, their sum was
                 // more than the time between flips.)
                 if unsafe { self.gpu.device.get_query_pool_results(pool, 2 * slot, &mut t, vk::QueryResultFlags::TYPE_64) }.is_ok() && t[1] >= t[0] {
+                    if TL_GPU.load(std::sync::atomic::Ordering::Relaxed) {
+                        if let Ok(mut v) = TL_SPANS.lock() {
+                            if v.len() < 100_000 {
+                                v.push((f.value, (t[0] as f64 * period) as u64, (t[1] as f64 * period) as u64, submitted_at(f.value).unwrap_or(0)));
+                            }
+                        }
+                    }
                     let from = t[0].max(self.tq_covered);
                     if t[1] > from {
                         let own = ((t[1] - from) as f64 * period) as u64;

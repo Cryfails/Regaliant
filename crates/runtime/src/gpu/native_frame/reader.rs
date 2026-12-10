@@ -9,7 +9,7 @@
 //! semantics. Draws and dispatches are decoded and counted (by form), not run, and their indirect
 //! arguments are not read (the GPU writes them, and no GPU work runs: no unproven read).
 
-use super::compute::{At, ComputeBook, DispatchPacket, GuestRange, ProgramRegistry, refusal};
+use super::compute::{At, ComputeBook, DispatchPacket, GuestRange, ProgramRegistry, Verdict, refusal};
 use super::effects::{Host, LabelBook, addr64, compare};
 use super::regs::{REG_VGT_INDEX_TYPE, Regs, Space};
 use super::savefmt::{CpuVer, RegSeed};
@@ -63,18 +63,46 @@ pub(crate) fn occlusion_event(event_type: u32) -> bool {
 /// primitive counts, the invocation counts) to memory; they are not modelled, so the event is named, not counted silently.
 const EVENT_SAMPLE_PIPELINESTAT: u32 = 0x1e;
 
+/// PAL `VGT_EVENT_TYPE` `SAMPLE_STREAMOUTSTATS1`, `2`, `3` (0x01 to 0x03) and `SAMPLE_STREAMOUTSTATS` (0x20): each writes the streamout
+/// counters to memory; the streamout stage is not modelled, so the event is named, not counted silently.
+fn streamout_stat_event(event_type: u32) -> bool {
+    matches!(event_type, 0x01..=0x03 | 0x20)
+}
+
+/// The event index (PAL `PM4_ME_EVENT_WRITE` ordinal2 `event_index`, bits 11:8) with which an event type's packet carries an address
+/// (`address_lo` bits 31:3 and `address_hi`: ordinal3 and ordinal4, so 3 payload dwords), or None when the fetched sources define no
+/// address for the type. One rule for every type:
+///  - ZPASS_DONE (0x15, gfx10) and PIXEL_PIPE_STAT_DUMP (0x39): index 1. Mesa `radv_emit_event_write`: `PKT3(PKT3_EVENT_WRITE, 2, 0)`,
+///    `EVENT_TYPE(V_028A90_PIXEL_PIPE_STAT_DUMP) | EVENT_INDEX(1)` or `EVENT_TYPE(V_028A90_ZPASS_DONE) | EVENT_INDEX(1)`, then `va`, `va >> 32`;
+///  - SAMPLE_PIPELINESTAT (0x1e): index 2, the same function (`EVENT_INDEX(2)`);
+///  - SAMPLE_STREAMOUTSTATS (0x20) and 1 to 3: index 3, the same function (`EVENT_INDEX(3)`); PAL
+///    `event_index__me_event_write__sample_streamoutstats__GFX10` = 3.
+/// PIXEL_PIPE_STAT_CONTROL (0x38) has no address: PAL `PM4_ME_EVENT_WRITE` `bitfieldsB` gives ordinal3 as `counter_id`, `stride` and
+/// `instance_enable`, and Mesa `ac_cmdbuf.c` writes `PIXEL_PIPE_STATE_CNTL_COUNTER_ID | STRIDE | INSTANCE_EN_LO` and `INSTANCE_EN_HI` there.
+/// PIXEL_PIPE_STAT_RESET (0x3a): the fetched sources define no payload for it (unconfirmed), so it has no rule here.
+fn event_address_index(event_type: u32) -> Option<u32> {
+    match event_type {
+        0x15 | 0x39 => Some(1),
+        EVENT_SAMPLE_PIPELINESTAT => Some(2),
+        e if streamout_stat_event(e) => Some(3),
+        _ => None,
+    }
+}
+
+/// A packet's address high dword with a bit above 47 set. PAL defines `address_hi` and `start_addr_hi` as the whole dword (no width), and
+/// the fetched PM4 sources give no width of the address space a packet's address may name; the RDNA 2 ISA's 48-bit pointers (the V# base
+/// bits 47:0, the 48-bit PC) are the width the engine already holds every guest pointer to (`guest::pointer_address`), so a wider value
+/// is named and never read as an address or masked. Cost: one shift and compare per SET_PREDICATION or address-carrying event packet.
+fn address_beyond_48_bits(hi: u32) -> bool {
+    hi >> 16 != 0
+}
+
 /// The details of `predication_field_unmodelled`: the SET_PREDICATION field whose value has no rule.
 const PRED_FIELD_CONTROL_BITS: u32 = 1;
 const PRED_FIELD_OPERATION: u32 = 2;
 const PRED_FIELD_NO_ADDRESS: u32 = 3;
 const PRED_FIELD_ADDRESS_ALIGNMENT: u32 = 4;
-
-/// An occlusion dump (ZPASS_DONE 0x15, PIXEL_PIPE_STAT_DUMP 0x39) with event index 1 (PAL `PM4_ME_EVENT_WRITE` ordinal2 `event_index`,
-/// bits 11:8: 1 for the pixel pipe stat control or dump events and ZPASS_DONE) whose packet has fewer than 3 payload dwords: the
-/// packet's address words (`address_lo`, `address_hi`: ordinal3 and ordinal4) are missing, so there is no place to write the count.
-fn dump_without_address(event: u32, first: u32, payload_dwords: u64) -> bool {
-    matches!(event, 0x15 | 0x39) && (first >> 8) & 0xF == 1 && payload_dwords < 3
-}
+const PRED_FIELD_ADDRESS_HIGH_BITS: u32 = 5;
 
 /// The packets whose predicate bit the reader tests (`draw`, `dispatch`).
 fn draw_or_dispatch(opcode: u32) -> bool {
@@ -239,6 +267,9 @@ pub struct Reader {
     sub_stopped: bool,
     /// Compute dispatch accounting and the dispatch consumer (`compute.rs`); None: dispatches are only counted by form.
     pub cs: Option<ComputeBook>,
+    /// M3 (live consumers, `live.rs`): the queue's CP operations that go in its command stream, and the guard of what the
+    /// consumers read. None (the default, and every replay): the reader runs its CP operations on the CPU as before.
+    pub live: Option<Arc<dyn super::effects::LiveCp>>,
     pub(super) index_base: u64,
     pub(super) index_count: u32,
     pub(super) num_instances: u32,
@@ -282,6 +313,7 @@ impl Reader {
             spine_error: None,
             sub_stopped: false,
             cs: None,
+            live: None,
             index_base: 0,
             index_count: 0,
             num_instances: 1,
@@ -597,28 +629,84 @@ impl Reader {
                 }
             }
             op::SET_CONTEXT_REG | op::SET_CONTEXT_REG_INDEX => self.set_range(Space::Ctx, p(0) & 0xFFFF, n, p),
-            op::SET_SH_REG | op::SET_SH_REG_INDEX => self.set_range(Space::Sh, p(0) & 0xFFFF, n, p),
-            op::SET_UCONFIG_REG | op::SET_UCONFIG_REG_INDEX => self.set_range(Space::Uc, p(0) & 0xFFFF, n, p),
+            // PAL `PM4_ME_SET_SH_REG` / `PM4_MEC_SET_SH_REG` ordinal2: reg_offset 15:0, vmid_shift 27:23 (compute engine), index 31:28 (1 insert_vmid,
+            // 3 apply_kmd_cu_and_mask: the value is changed by the driver's CU mask or a VMID): any of those bits set is a write this walk does not
+            // carry out, named with the field above bit 22.
+            op::SET_SH_REG | op::SET_SH_REG_INDEX => {
+                if p(0) >> 23 != 0 {
+                    self.skips.note_detail(name::REG_INDEX_UNMODELLED, p(0) >> 23);
+                } else {
+                    self.set_range(Space::Sh, p(0) & 0xFFFF, n, p)
+                }
+            }
+            op::SET_UCONFIG_REG => self.set_range(Space::Uc, p(0) & 0xFFFF, n, p),
+            // PAL `PFP_SET_UCONFIG_REG_INDEX_index_enum`: 0 default, 2 index_type (the register VGT_INDEX_TYPE, written like INDEX_TYPE), 3
+            // num_instances (the register is VGT_NUM_INSTANCES: the reader's instance count is set as NUM_INSTANCES sets it); another index is named.
+            op::SET_UCONFIG_REG_INDEX => match p(0) >> 28 {
+                0 | 2 => self.set_range(Space::Uc, p(0) & 0xFFFF, n, p),
+                3 => {
+                    self.set_range(Space::Uc, p(0) & 0xFFFF, n, p);
+                    if n >= 2 {
+                        self.num_instances = p(1).max(1);
+                    }
+                }
+                other => self.skips.note_detail(name::REG_INDEX_UNMODELLED, other),
+            },
             op::SET_CONFIG_REG => self.skips.note(name::SET_CONFIG_REG),
             op::SET_SH_REG_OFFSET => self.skips.note(name::SET_SH_REG_OFFSET),
-            op::LOAD_CONTEXT_REG_INDEX => self.load_pairs(Space::Ctx, addr64(p(0), p(1)), p(2)),
-            op::LOAD_SH_REG_INDEX => self.load_pairs(Space::Sh, addr64(p(0), p(1)), p(2)),
-            op::LOAD_UCONFIG_REG => self.load_pairs(Space::Uc, addr64(p(0), p(1)), p(2)),
-            op::CLEAR_STATE => self.regs.clear_context(),
-            op::CONTEXT_CONTROL | op::PFP_SYNC_ME => {}
+            // The three LOAD packets of the title's library (`sceAgcDcbSet{Cx,Sh,Uc}RegistersIndirect`): [address low, address high, pair count] and a table
+            // of {offset, value} pairs. PAL's layout of the same opcodes has four payload dwords (`PM4_PFP_LOAD_*_INDEX` ordinal2 index 1:0 and address, ordinal3
+            // address high, ordinal4 reg_offset and data_format, ordinal5 num_dwords): a packet of another payload length is named and not loaded, and so is an
+            // address word whose PAL `index` bits are not 0 (direct_addr). Cost: two compares per LOAD packet.
+            op::LOAD_CONTEXT_REG_INDEX => self.load_packet(Space::Ctx, n, p),
+            op::LOAD_SH_REG_INDEX => self.load_packet(Space::Sh, n, p),
+            op::LOAD_UCONFIG_REG => self.load_packet(Space::Uc, n, p),
+            // PAL `PFP_CLEAR_STATE_cmd_enum`: 0 clear_state, 1 push_state, 2 pop_state, 3 push_clear_state (the same four operations as the
+            // private CONTEXT_STATE packet); the field is bits 3:0 of the one payload dword. Another value is named, nothing is done.
+            op::CLEAR_STATE => self.context_state(p(0) & 0xF, name::CLEAR_STATE_CMD_UNKNOWN),
+            op::PFP_SYNC_ME => {}
+            // PAL `PM4_ME_CONTEXT_CONTROL`: dword 1 the load enables, dword 2 the shadow enables (what the CP loads and saves across a context switch
+            // with a shadow area). All zero is a packet that does nothing; any bit set asks for a load or shadow of register state that is not modelled.
+            op::CONTEXT_CONTROL => {
+                if p(0) != 0 || (n > 1 && p(1) != 0) {
+                    self.skips.note(name::CONTEXT_CONTROL_BITS_UNMODELLED);
+                }
+            }
             // Partial flushes, cache actions and acquires order GPU work; none runs here.
             op::ACQUIRE_MEM => self.counts.events += 1,
             op::EVENT_WRITE => {
                 self.counts.events += 1;
-                // Bits 5:0 of the first payload dword are the event type (PAL `PM4_ME_EVENT_WRITE`, ordinal2 `event_type : 6`).
-                let event = p(0) & 0x3F;
+                // Bits 5:0 of the first payload dword are the event type, bits 11:8 the event index (PAL `PM4_ME_EVENT_WRITE`,
+                // ordinal2 `event_type : 6`, `reserved1 : 2`, `event_index : 4`).
+                let first = p(0);
+                let event = first & 0x3F;
+                let index = (first >> 8) & 0xF;
+                let mut named = true;
                 if occlusion_event(event) {
                     self.skips.note_detail(name::OCCLUSION_EVENT_UNMODELLED, event);
-                    if dump_without_address(event, p(0), n) {
-                        self.skips.note_detail(name::OCCLUSION_EVENT_NO_ADDRESS, event);
-                    }
                 } else if event == EVENT_SAMPLE_PIPELINESTAT {
                     self.skips.note(name::PIPELINE_STAT_EVENT_UNMODELLED);
+                } else if streamout_stat_event(event) {
+                    self.skips.note_detail(name::STREAMOUT_STAT_EVENT_UNMODELLED, event);
+                } else {
+                    named = false;
+                }
+                // The packet's layout is defined only for the indices of PAL `ME_EVENT_WRITE_event_index_enum`: 0 (other) and 4
+                // (cs_vs_ps_partial_flush) carry no address (ordinal3 and ordinal4 are defined for indices 1 to 3 only), so such an event
+                // writes nothing to memory; the event type is a flush, sync, trace or counter control of the GPU itself, which a native
+                // engine does with its own barriers. Any other index with a type that has no rule for it (5 to 7, 12 to 15, GFX11 8 to 11, or
+                // 1 to 3 with a type that does not carry that form) is named. Cost: two compares per EVENT_WRITE.
+                if !named && index != 0 && index != 4 && event_address_index(event) != Some(index) {
+                    self.skips.note_detail(name::EVENT_INDEX_UNMODELLED, index);
+                }
+                // One rule for every event type that carries an address (`event_address_index`): with its index and fewer than 3
+                // payload dwords the address words are missing; with a high dword past bit 47 the address is not one the engine reads.
+                if event_address_index(event) == Some((first >> 8) & 0xF) {
+                    if n < 3 {
+                        self.skips.note_detail(name::OCCLUSION_EVENT_NO_ADDRESS, event);
+                    } else if address_beyond_48_bits(p(2)) {
+                        self.skips.note_detail(name::EVENT_ADDRESS_HIGH_BITS, event);
+                    }
                 }
             }
             op::INDEX_TYPE => {
@@ -661,13 +749,26 @@ impl Reader {
                 self.notify(opcode, h, at, n, p);
             }
             op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT => {
+                self.probe_cmd("dispatch", opcode, self.counts.dispatches + 1);
                 self.dispatch(opcode, h, n, p);
                 self.notify(opcode, h, at, n, p);
             }
-            op::WRITE_DATA => self.write_data(n, p),
-            op::COPY_DATA => self.copy_data(p),
-            op::DMA_DATA => self.dma_data(p),
-            op::RELEASE_MEM => self.release_mem(p),
+            op::WRITE_DATA => {
+                self.probe_cmd("cp write_data", opcode, self.counts.write_data + 1);
+                self.write_data(n, p)
+            }
+            op::COPY_DATA => {
+                self.probe_cmd("cp copy_data", opcode, self.counts.copy_data + 1);
+                self.copy_data(p)
+            }
+            op::DMA_DATA => {
+                self.probe_cmd("cp dma_data", opcode, self.counts.dma_data + 1);
+                self.dma_data(p)
+            }
+            op::RELEASE_MEM => {
+                self.probe_cmd("cp release_mem", opcode, self.counts.release_mem + 1);
+                self.release_mem(p)
+            }
             op::WAIT_REG_MEM => return self.wait_reg_mem(p(0), addr64(p(1), p(2)), false, p(3) as u64, p(4) as u64),
             op::WAIT_REG_MEM64 => return self.wait_reg_mem(p(0), addr64(p(1), p(2)), true, addr64(p(3), p(4)), addr64(p(5), p(6))),
             op::COND_EXEC => {
@@ -689,6 +790,17 @@ impl Reader {
                 let a = addr64(p(0) & !3, p(1));
                 let c = p(2);
                 let size = c & 0xF_FFFF;
+                // PAL `PM4_PFP_INDIRECT_BUFFER` ordinal4: ib_size 19:0, chain 20, pre_ena 21, vmid 27:24, cache_policy 29:28 (a cache hint, all
+                // four values defined), pre_resume 30. pre_ena only enables a preemption the walk never does. A nonzero vmid is another address
+                // space and pre_resume a buffer resumed after a preemption: neither is carried out, the buffer is named and not followed.
+                if (c >> 24) & 0xF != 0 {
+                    self.skips.note_detail(name::INDIRECT_BUFFER_FIELD_UNMODELLED, 1);
+                    return Flow::Next;
+                }
+                if c & (1 << 30) != 0 {
+                    self.skips.note_detail(name::INDIRECT_BUFFER_FIELD_UNMODELLED, 2);
+                    return Flow::Next;
+                }
                 if c & (1 << 20) != 0 {
                     return Flow::Chain(a, size);
                 }
@@ -713,14 +825,18 @@ impl Reader {
     }
 
     /// SET_PREDICATION: the whole packet is kept, so a later route (conditional rendering) needs no new decode. PAL
-    /// `PM4_PFP_SET_PREDICATION`: ordinal2 holds `pred_bool` (bit 8: 1 draws when the predicate is true, 0 when false), `hint`
-    /// (bit 12: wait or no-wait for the result), `pred_op` (bits 18:16) and `continue_bit` (bit 31); ordinal3 and ordinal4 are the
-    /// 16-byte-aligned address (`start_addr_lo` bits 31:4, `start_addr_hi`); this title's command library writes a fourth payload
-    /// dword (the dwords the predicate covers) that PAL does not define, kept as `count`. `pred_op` 0 clears, 1 is ZPASS (occlusion
-    /// counts), 2 PRIMCOUNT (streamout), 3 BOOL32 and 4 BOOL64 (a memory value). A value with no rule (an operation of 5 to 7, a
-    /// control bit outside the four fields, an address with its low four bits set, an address missing) is named
-    /// `predication_field_unmodelled` with the field (the packet's state is still kept as written). A draw or dispatch under it still
-    /// refuses as `draw_predicated`.
+    /// `PM4_PFP_SET_PREDICATION` (`gfx9_plus_merged_f32_pfp_pm4_packets.h`), ordinal2: `reserved1 : 8`, `pred_bool : 1` (bit 8; 0
+    /// `draw_if_not_visible_or_overflow`, 1 `draw_if_visible_or_no_overflow`), `reserved2 : 3`, `hint : 1` (bit 12; 0
+    /// `wait_until_final_zpass_written`, 1 `draw_if_not_final_zpass_written`), `reserved3 : 3`, `pred_op : 3` (bits 18:16), `reserved4 : 12`,
+    /// `continue_bit : 1` (bit 31; 0 `new_set_predication`, 1 `continue_set_predication`); ordinal3: `reserved1 : 4`, `start_addr_lo : 28`
+    /// (so a 16-byte-aligned address), ordinal4: `start_addr_hi`, 4 dwords with the header. `pred_op`: 0 `clear_predicate`, 1
+    /// `set_zpass_predicate`, 2 `set_primcount_predicate`, 3 `DX12`, 4 `Vulkan`; Mesa `sid.h` names them `PREDICATION_OP_CLEAR`, `_ZPASS`,
+    /// `_PRIMCOUNT`, `PREDICATION_OP_BOOL64 V_201_DX12` and `PREDICATION_OP_BOOL32 V_201_VULKAN`: 3 is a 64-bit value in memory and 4 a
+    /// 32-bit one. The title's own command library (`sceAgcDcbSetPredication`, the module the game ships) writes exactly these four dwords;
+    /// a fourth payload dword, which neither PAL's packet nor that library has (saves taken from an earlier port writer carry one), is kept as `count`. A value with no
+    /// rule (an operation of 5 to 7, a control bit outside the four fields, an address with its low four bits set, an address missing or
+    /// with a high dword past bit 47) is named `predication_field_unmodelled` with the field (the packet's state is still kept as
+    /// written). A draw or dispatch under it still refuses as `draw_predicated`.
     fn set_predication(&mut self, n: u64, p: &dyn Fn(u64) -> u32) {
         let ctl = p(0);
         let pop = (ctl >> 16) & 7;
@@ -737,8 +853,13 @@ impl Reader {
         }
         if n < 3 {
             self.skips.note_detail(name::PREDICATION_FIELD_UNMODELLED, PRED_FIELD_NO_ADDRESS);
-        } else if p(1) & 0xF != 0 {
-            self.skips.note_detail(name::PREDICATION_FIELD_UNMODELLED, PRED_FIELD_ADDRESS_ALIGNMENT);
+        } else {
+            if p(1) & 0xF != 0 {
+                self.skips.note_detail(name::PREDICATION_FIELD_UNMODELLED, PRED_FIELD_ADDRESS_ALIGNMENT);
+            }
+            if address_beyond_48_bits(p(2)) {
+                self.skips.note_detail(name::PREDICATION_FIELD_UNMODELLED, PRED_FIELD_ADDRESS_HIGH_BITS);
+            }
         }
         self.pred = Some(Pred {
             op: pop,
@@ -797,7 +918,9 @@ impl Reader {
     /// core's stage prepare or raw memory, not through `Host`, so `before_cpu_read` does not see them. A reader that has
     /// one holds every ordered cross-queue wait until the writer's batch has published (`Spine::wait_mem_for`).
     pub(super) fn consumers_read_unguarded(&self) -> bool {
-        self.hook.is_some() || self.cs.as_ref().is_some_and(|c| c.sink.is_some())
+        // (A live engine's consumers read through its arena, which refuses a word a pending GPU write has not published and
+        // answers an unpublished CP word from its overlay: that is their guard.)
+        self.live.is_none() && (self.hook.is_some() || self.cs.as_ref().is_some_and(|c| c.sink.is_some()))
     }
 
     /// Hands a draw or dispatch to the hook (one `Option` test when there is none).
@@ -824,7 +947,10 @@ impl Reader {
     }
 
     fn dispatch(&mut self, opcode: u32, h: u32, n: u64, p: &dyn Fn(u64) -> u32) {
-        self.note_unrun_writer();
+        // A live engine runs the dispatches its consumer records: only one it did not run keeps `complete_writes` back.
+        if self.live.is_none() {
+            self.note_unrun_writer();
+        }
         self.counts.dispatches += 1;
         if opcode == op::DISPATCH_INDIRECT {
             self.counts.indirect_dispatches += 1;
@@ -833,15 +959,16 @@ impl Reader {
         if predicated {
             self.skips.note(name::PREDICATION_NOT_APPLIED);
         }
-        if self.cs.is_some() {
-            self.cs_dispatch(opcode, predicated, n, p);
+        let verdict = if self.cs.is_some() { self.cs_dispatch(opcode, predicated, n, p) } else { None };
+        if self.live.is_some() && verdict != Some(Verdict::Done) {
+            self.note_unrun_writer();
         }
     }
 
     /// The compute accounting of one dispatch: its program (by the registered content hash), direct or
     /// indirect, and the consumer if one is installed. The indirect arguments are not read here (the GPU
     /// writes them): the packet names their range.
-    fn cs_dispatch(&mut self, opcode: u32, predicated: bool, n: u64, p: &dyn Fn(u64) -> u32) {
+    fn cs_dispatch(&mut self, opcode: u32, predicated: bool, n: u64, p: &dyn Fn(u64) -> u32) -> Option<Verdict> {
         let indirect = opcode == op::DISPATCH_INDIRECT;
         // Direct: [x, y, z, initiator]. Indirect, compute queues: [address lo, address hi, initiator];
         // graphics ring: [offset from the SET_BASE base, initiator] (as the old core reads them).
@@ -862,9 +989,8 @@ impl Reader {
         };
         let at = At { queue: self.queue, submit: self.counts.submits, packet: self.cur_packet, seq: self.counts.packets };
         let addr = super::compute::program_address(&self.regs);
-        if let Some(cs) = self.cs.as_mut() {
-            cs.dispatch(&*self.host, &at, packet, addr, &self.regs, indirect);
-        }
+        let cs = self.cs.as_mut()?;
+        cs.dispatch(&*self.host, &at, packet, addr, &self.regs, indirect)
     }
 
     /// Lane S: a draw or dispatch was decoded and not run (nothing runs yet): `complete_writes` stays below this submission.
@@ -875,13 +1001,38 @@ impl Reader {
         }
     }
 
+    /// `DS_HEAP_PROBE`: the command whose GPU writes follow (one relaxed flag read when the probe is off).
+    #[inline]
+    fn probe_cmd(&self, what: &'static str, opcode: u32, number: u64) {
+        if crate::heapprobe::on() {
+            crate::heapprobe::set_cmd(crate::heapprobe::Cmd { what, queue: self.queue, submit: self.counts.submits, seq: self.counts.packets, opcode, packet: self.cur_packet, number, program: 0 });
+        }
+    }
+
     fn set_range(&mut self, space: Space, first: u32, n: u64, p: &dyn Fn(u64) -> u32) {
+        if space == Space::Sh && crate::heapprobe::on() {
+            crate::heapprobe::note_sh(first, n.saturating_sub(1) as u32, self.cur_packet);
+        }
+        // One compare per packet: an index past the register file is named (the writes inside it are still done).
+        if first as u64 + n.saturating_sub(1) > self.regs.array_mut(space).len() as u64 {
+            self.skips.note_detail(name::REG_BEYOND_FILE, 1);
+        }
         for i in 1..n {
             self.regs.set(space, first + (i - 1) as u32, p(i));
         }
     }
 
     /// Our indirect register packets: memory holds `n` {offset, value} pairs.
+    fn load_packet(&mut self, space: Space, payload: u64, p: &dyn Fn(u64) -> u32) {
+        if payload != 3 {
+            self.skips.note_detail(name::LOAD_PACKET_LAYOUT_UNMODELLED, payload as u32);
+        } else if p(0) & 3 != 0 {
+            self.skips.note_detail(name::LOAD_PACKET_INDEX_UNMODELLED, p(0) & 3);
+        } else {
+            self.load_pairs(space, addr64(p(0), p(1)), p(2));
+        }
+    }
+
     fn load_pairs(&mut self, space: Space, a: u64, n: u32) {
         if n == 0 {
             return;
@@ -893,10 +1044,19 @@ impl Reader {
         if !self.before_cpu_read(a, 8 * n as u64) {
             return;
         }
+        if space == Space::Sh && crate::heapprobe::on() {
+            for i in 0..n as u64 {
+                crate::heapprobe::note_sh(self.host.rd32(a + 8 * i) & 0xFFFF, 1, self.cur_packet);
+            }
+        }
         // A table on a page the CPU rewrote in this frame is read as this submission saw it, dword by dword.
         let versioned = self.cpu_pages.as_ref().is_some_and(|c| c.touches(a, 8 * n as u64));
         // The whole table in one pass into the register array (the one `mapped` check is above).
         if let Some(t) = self.host.view(a, 2 * n as u64).filter(|_| !versioned) {
+            #[cfg(test)]
+            for i in 0..n as usize {
+                self.regs.mark_written(space, t.get(2 * i) & 0xFFFF);
+            }
             let arr = self.regs.array_mut(space);
             for i in 0..n as usize {
                 if let Some(slot) = arr.get_mut((t.get(2 * i) & 0xFFFF) as usize) {
@@ -912,6 +1072,23 @@ impl Reader {
         }
     }
 
+    /// The four context-state operations (0 clear, 1 push, 2 pop, 3 push then clear) of CLEAR_STATE and of the private CONTEXT_STATE packet.
+    fn context_state(&mut self, cmd: u32, unknown: &'static str) {
+        match cmd {
+            0 => self.regs.clear_context(),
+            1 => self.ctx_stack.push(self.regs.save_context()),
+            2 => match self.ctx_stack.pop() {
+                Some(c) => self.regs.restore_context(c),
+                None => self.skips.note(name::CONTEXT_POP_EMPTY),
+            },
+            3 => {
+                self.ctx_stack.push(self.regs.save_context());
+                self.regs.clear_context();
+            }
+            other => self.skips.note_detail(unknown, other),
+        }
+    }
+
     /// The private packets (`[NOP header, DS_MAGIC, op, args...]`).
     fn private(&mut self, operation: u32, at: u64, n: u64, a: &dyn Fn(u64) -> u32) -> Flow {
         match operation {
@@ -924,19 +1101,7 @@ impl Reader {
                     self.skips.note(name::LOD_STATS_NOT_WRITTEN);
                 }
             }
-            pop::CONTEXT_STATE => match a(0) {
-                0 => self.regs.clear_context(),
-                1 => self.ctx_stack.push(self.regs.save_context()),
-                2 => match self.ctx_stack.pop() {
-                    Some(c) => self.regs.restore_context(c),
-                    None => self.skips.note(name::CONTEXT_POP_EMPTY),
-                },
-                3 => {
-                    self.ctx_stack.push(self.regs.save_context());
-                    self.regs.clear_context();
-                }
-                other => self.skips.note_detail(name::CONTEXT_OP_UNKNOWN, other),
-            },
+            pop::CONTEXT_STATE => self.context_state(a(0), name::CONTEXT_OP_UNKNOWN),
             pop::ACB_RESET => self.regs.clear_sh(),
             pop::PUSH_MARKER | pop::SET_MARKER => {
                 if operation == pop::PUSH_MARKER {
@@ -968,6 +1133,8 @@ impl Reader {
                 self.note_unrun_writer();
                 self.counts.draws += 1;
                 self.counts.draw_multi_instanced += 1;
+                // The title's own packet (`sceAgcDcbDrawIndexMultiInstanced`: count, index address, ids address, instances): no consumer draws it.
+                self.skips.note(name::DRAW_MULTI_INSTANCED_UNMODELLED);
             }
             other => self.skips.note_detail(name::UNKNOWN_PRIVATE_PREFIX, other),
         }

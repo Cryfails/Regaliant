@@ -71,7 +71,7 @@ const STOP_BYTES: u64 = 60_000_000_000;
 const ENUMERATOR_VERSION: u32 = 5;
 
 /// The cap a build uses: `DS_WHOLE_PAIR_CAP` (records one pair may make), else `PAIR_CAP`.
-fn pair_cap() -> u64 {
+pub(super) fn pair_cap() -> u64 {
     std::env::var("DS_WHOLE_PAIR_CAP").ok().and_then(|v| v.parse().ok()).unwrap_or(PAIR_CAP)
 }
 
@@ -106,11 +106,19 @@ pub(super) fn load_set(game: &Path) -> Result<GameSet, String> {
     let mut set = GameSet::default();
     let files = wholeset::scan(game, |folder, bytes| set.add_bundle(folder, bytes))?;
     println!("A7 WHOLE_FILES files={files} bundles={} distinct_vertex={} distinct_pixel={} pairs={} vertex_only={} pixel_unpaired={} compute_programs={} seconds={:.1}",
-        set.bundles,
-        set.stages.iter().filter(|s| s.kind == wholeset::BUNDLE_VERTEX).count(),
-        set.stages.iter().filter(|s| s.kind == wholeset::BUNDLE_PIXEL).count(),
+        set.bundles, set.file_stages(wholeset::BUNDLE_VERTEX), set.file_stages(wholeset::BUNDLE_PIXEL),
         set.pairs.len(), set.vertex_only.len(), set.pixel_unpaired.len(),
         set.programs_by_kind.get(&wholeset::BUNDLE_COMPUTE).copied().unwrap_or(0), start.elapsed().as_secs_f64());
+    // The executable's built-in vertex and pixel objects, as stages and pairs (the two lines above counted the files' alone).
+    let eboot = super::ebootset::read(game);
+    let (files_vertex_only, files_pixel_unpaired) = (set.vertex_only.len(), set.pixel_unpaired.len());
+    set.add_eboot(&eboot);
+    println!("A7 WHOLE_EBOOT_GRAPHICS objects={} stages_new={} also_in_files={} vertex={} pixel={} adjacent_pairs={} join_listed={} join_refused_by_interface={} unresolved={} layout_only={} (vertex_only {}->{}, pixel_unpaired {}->{})",
+        eboot.graphics.len(), set.eboot.len(), set.eboot_in_files,
+        set.eboot.iter().filter(|&&i| set.stages[i].kind == wholeset::BUNDLE_VERTEX).count(),
+        set.eboot.iter().filter(|&&i| set.stages[i].kind == wholeset::BUNDLE_PIXEL).count(),
+        set.eboot_adjacent, set.all_pairs().len() - set.pairs.len() - join_of_files(&set), set.eboot_join_refused(),
+        eboot.graphics_unresolved, eboot.graphics_layout_only, files_vertex_only, set.vertex_only.len(), files_pixel_unpaired, set.pixel_unpaired.len());
     let kinds: Vec<String> = set.programs_by_kind.iter().map(|(k, n)| format!("{k}={n}")).collect();
     println!("A7 WHOLE_PROGRAMS_BY_STAGE {}", kinds.join(","));
     let refused: Vec<String> = set.refused.iter().map(|(k, n)| format!("{k}={n}")).collect();
@@ -119,6 +127,12 @@ pub(super) fn load_set(game: &Path) -> Result<GameSet, String> {
         println!("A7 WHOLE_FOLDER {folder} files={files}");
     }
     Ok(set)
+}
+
+/// The join pairs of the files' stages alone (a vertex stage that stands alone in its bundle with a pixel stage that does): a vertex-only
+/// stage is in no pair, so none of these is also a pair a bundle names.
+fn join_of_files(set: &GameSet) -> usize {
+    set.vertex_only.iter().filter(|i| !set.eboot.contains(i)).count() * set.pixel_unpaired.iter().filter(|i| !set.eboot.contains(i)).count()
 }
 
 /// Every distinct stage's entry (facts, forms, resource variants), made on `threads` threads.
@@ -241,6 +255,31 @@ pub(super) fn run_dry(game: &Path, existing: Option<&Path>, device: DeviceFacts)
             }
         }
         for row in census.rows("whole_dry") {
+            println!("A7 {row} seconds={:.1}", start.elapsed().as_secs_f64());
+        }
+        // The executable's built-in programs, each lowered in its one form as the file's are (a separate census: the lines above
+        // count the files' programs only).
+        println!("A7 WHOLE_EBOOT_SET programs={} unresolved={} layout_only={} graphics_objects={} also_in_files={} unread={} refused=[{}]",
+            compute.eboot_programs, compute.eboot_unresolved, compute.eboot_layout_only, compute.eboot_graphics_objects, compute.eboot_also_in_files,
+            compute.eboot_unread.unwrap_or("-"), compute.eboot_refused.iter().map(|(k, n)| format!("{k}={n}")).collect::<Vec<_>>().join(","));
+        {
+            let e = super::ebootset::read(game);
+            println!("A7 WHOLE_EBOOT_PLACED objects_by_slot={} by_code={} by_both={} layout_agrees={} layout_differs={} (every object the game's own slots or code place; the layout only checks)", e.by_slot, e.by_code, e.by_both, e.layout_agrees, e.layout_differs);
+        }
+        if compute.eboot_unresolved != 0 {
+            println!("A7 WHOLE_EBOOT_REFUSED name={} count={}", super::ebootset::UNRESOLVED, compute.eboot_unresolved);
+        }
+        if compute.eboot_layout_only != 0 {
+            println!("A7 WHOLE_EBOOT_REFUSED name={} count={}", super::ebootset::LAYOUT_ONLY, compute.eboot_layout_only);
+        }
+        let start = Instant::now();
+        let records: Vec<&ComputeRecord> = compute.eboot.iter().collect();
+        let lowered = parallel(&records, threads(), |r| super::compute::lower(&r.capture, r.wave64, Some(&r.specs)));
+        let mut census = super::compute::Census::default();
+        for l in &lowered {
+            census.note(l);
+        }
+        for row in census.rows("whole_dry_eboot") {
             println!("A7 {row} seconds={:.1}", start.elapsed().as_secs_f64());
         }
     }
@@ -745,6 +784,9 @@ pub(crate) enum Verb {
     /// `whole-compute <game-folder> <capture-input-folder>`: the proof that a compute program made from the game's file is
     /// the program a capture of the game's own registration holds (read only, nothing built).
     Compute,
+    /// `whole-cover <game-folder> <list-file>`: every program the sources in the list name, classed against the game's own programs
+    /// (`wholecover`; read only).
+    Cover,
 }
 
 impl Verb {
@@ -753,6 +795,7 @@ impl Verb {
             "whole-dry" => Some(Self::Dry),
             "whole" => Some(Self::Build),
             "whole-compute" => Some(Self::Compute),
+            "whole-cover" => Some(Self::Cover),
             _ => None,
         }
     }
@@ -766,6 +809,10 @@ pub(super) struct ComputeRecord {
     pub specs: Vec<ResSpec>,
 }
 
+/// A program of the game's files the facts or the capture refused: its (registered content hash, wave size) and the name. A
+/// refusal before a capture exists (the object does not read) has no hash and is only counted.
+pub(super) type CodeRefusal = (u64, bool, &'static str);
+
 /// The compute programs of the game's files, each distinct one once.
 #[derive(Default)]
 pub(super) struct ComputeSet {
@@ -777,6 +824,21 @@ pub(super) struct ComputeSet {
     pub buffers_rt: u32,
     pub image_programs: u32,
     pub wave64: u32,
+    /// The programs a refusal named, with their hashes (the cover verb's classes; the counts above are unchanged).
+    pub refused_codes: Vec<CodeRefusal>,
+    /// The built-in programs of the executable (`ebootset`), kept apart from `records`, which the dry run's lines count as before.
+    pub eboot: Vec<ComputeRecord>,
+    /// Compute programs of the executable that made a record, the compute objects no slot pairs with code, the objects that are
+    /// not compute, the programs that are a file program too (the same capture), and why the executable was not read.
+    pub eboot_programs: u32,
+    pub eboot_unresolved: u32,
+    pub eboot_layout_only: u32,
+    pub eboot_graphics_objects: u32,
+    pub eboot_also_in_files: u32,
+    pub eboot_unread: Option<&'static str>,
+    /// The executable's programs a refusal named (the object does not read, the facts refuse), with their hashes when they have one.
+    pub eboot_refused: BTreeMap<&'static str, u32>,
+    pub eboot_refused_codes: Vec<CodeRefusal>,
 }
 
 /// The wave size of a compute program: the game dispatches it with the DISPATCH_MODIFIER of its own object (the specials
@@ -787,7 +849,6 @@ pub(super) fn compute_wave64(capture: &super::compute::ComputeCapture) -> bool {
 }
 
 pub(super) fn compute_set(game: &Path) -> Result<ComputeSet, String> {
-    use super::compute::ComputeRegs;
     let mut set = ComputeSet::default();
     let mut seen: BTreeSet<u64> = BTreeSet::new();
     let mut captures = Vec::new();
@@ -806,22 +867,7 @@ pub(super) fn compute_set(game: &Path) -> Result<ComputeSet, String> {
         }
     })?;
     // The facts of each distinct program (decode, plan, images): on the threads.
-    let made = parallel(&captures, threads(), |cap| {
-        let regs = ComputeRegs::read(&cap.header).map_err(|_| "compute_header_unreadable")?;
-        let facts = wholeset::facts_of(&cap.code, regs.user_sgprs() as u16, 0);
-        if facts.plan_error.is_some() {
-            return Err("stage_plan_errors");
-        }
-        if facts.images.values().any(|u| u.dims.is_empty()) {
-            return Err("image_dim_not_named");
-        }
-        let mut variants = wholeset::resource_variants(&facts).ok_or("variant_product_not_listed")?;
-        if variants.len() != 1 {
-            // (An image table is one form too: `wholeset::image_choices`. More than one is more than one dimension the code names.)
-            return Err("image_forms_differ");
-        }
-        Ok((variants.remove(0), facts.formatted.len() as u32, !facts.images.is_empty()))
-    });
+    let made = parallel(&captures, threads(), compute_facts);
     for (cap, made) in captures.into_iter().zip(made) {
         match made {
             Ok((specs, formatted, images)) => {
@@ -831,10 +877,66 @@ pub(super) fn compute_set(game: &Path) -> Result<ComputeSet, String> {
                 set.wave64 += u32::from(wave64);
                 set.records.push(ComputeRecord { capture: cap, wave64, specs });
             }
-            Err(name) => *set.refused.entry(name).or_default() += 1,
+            Err(name) => {
+                *set.refused.entry(name).or_default() += 1;
+                set.refused_codes.push((cap.code_hash, compute_wave64(&cap), name));
+            }
         }
     }
+    // The built-in programs of the executable, in the same one form (a program the files hold with the same capture is that program).
+    let eboot = super::ebootset::read(game);
+    set.eboot_unread = eboot.unread;
+    set.eboot_unresolved = eboot.unresolved;
+    set.eboot_layout_only = eboot.layout_only;
+    set.eboot_graphics_objects = eboot.graphics_objects;
+    let mut caps = Vec::new();
+    for p in &eboot.programs {
+        match wholeset::compute_capture(&p.raw) {
+            Ok(cap) => {
+                if seen.insert(cap.id()) {
+                    caps.push(cap);
+                } else {
+                    set.eboot_also_in_files += 1;
+                }
+            }
+            Err(name) => *set.eboot_refused.entry(name).or_default() += 1,
+        }
+    }
+    let made = parallel(&caps, threads(), compute_facts);
+    for (cap, made) in caps.into_iter().zip(made) {
+        match made {
+            Ok((specs, _, _)) => {
+                let wave64 = compute_wave64(&cap);
+                set.eboot.push(ComputeRecord { capture: cap, wave64, specs });
+            }
+            Err(name) => {
+                *set.eboot_refused.entry(name).or_default() += 1;
+                set.eboot_refused_codes.push((cap.code_hash, compute_wave64(&cap), name));
+            }
+        }
+    }
+    set.eboot_programs = set.eboot.len() as u32;
     Ok(set)
+}
+
+/// The resource specs of one compute program in its one form, how many of its buffers are typed, and whether it has images; or the
+/// name that refuses it (`wholeset::facts_of` over its own code, the same rule for a file's program and the executable's).
+fn compute_facts(cap: &super::compute::ComputeCapture) -> Result<(Vec<ResSpec>, u32, bool), &'static str> {
+    use super::compute::ComputeRegs;
+    let regs = ComputeRegs::read(&cap.header).map_err(|_| "compute_header_unreadable")?;
+    let facts = wholeset::facts_of(&cap.code, regs.user_sgprs() as u16, 0);
+    if facts.plan_error.is_some() {
+        return Err("stage_plan_errors");
+    }
+    if facts.images.values().any(|u| u.dims.is_empty()) {
+        return Err("image_dim_not_named");
+    }
+    let mut variants = wholeset::resource_variants(&facts).ok_or("variant_product_not_listed")?;
+    if variants.len() != 1 {
+        // (An image table is one form too: `wholeset::image_choices`. More than one is more than one dimension the code names.)
+        return Err("image_forms_differ");
+    }
+    Ok((variants.remove(0), facts.formatted.len() as u32, !facts.images.is_empty()))
 }
 
 /// The compute programs of the game's files against the shapes of capture inputs (`input` is one input folder or a folder of
@@ -915,6 +1017,7 @@ pub(crate) fn run_verb(verb: Verb, game: &Path, root: &Path) -> Result<(), Strin
         Verb::Dry => run_dry(game, (!root.as_os_str().is_empty()).then_some(root), device),
         Verb::Build => run_build(game, root, device),
         Verb::Compute => run_compute_proof(game, root),
+        Verb::Cover => super::wholecover::run(game, root, device),
     }
 }
 
@@ -930,13 +1033,13 @@ const SET_MAGIC: &str = "DSA7S001";
 
 /// One pair's programs: (key, record), the keys whose translation refuses them by name (`wholeset::relayout`), and the variants it
 /// refused by name.
-struct Made {
-    programs: Vec<(u64, Program)>,
-    named: Vec<(u64, &'static str)>,
-    refused: BTreeMap<&'static str, u32>,
+pub(super) struct Made {
+    pub programs: Vec<(u64, Program)>,
+    pub named: Vec<(u64, &'static str)>,
+    pub refused: BTreeMap<&'static str, u32>,
 }
 
-fn make_programs(plan: &PairPlan<'_>, device: DeviceFacts) -> Made {
+pub(super) fn make_programs(plan: &PairPlan<'_>, device: DeviceFacts) -> Made {
     use super::shared::SharedKey;
     let mut made = Made { programs: Vec::new(), named: Vec::new(), refused: BTreeMap::new() };
     let none: Vec<Vec<ResSpec>> = vec![Vec::new()];
@@ -991,7 +1094,7 @@ fn set_id(set: &GameSet, cap: u64) -> u64 {
 }
 
 /// The record text: the set id, the driver identity, the counts, one `verified` count, then the seal (`complete.txt`'s form).
-fn record_text(id: u64, identity: &str, cap: u64, keys: u64, entries: u64, refused: u64) -> String {
+fn record_text(id: u64, identity: &str, cap: u64, keys: u64, entries: u64, refused: u64, timer: &str) -> String {
     use std::fmt::Write;
     let mut text = String::new();
     let _ = writeln!(text, "{SET_MAGIC}");
@@ -999,6 +1102,10 @@ fn record_text(id: u64, identity: &str, cap: u64, keys: u64, entries: u64, refus
     let _ = writeln!(text, "identity={:016x}", super::checksum(identity.as_bytes()));
     let _ = writeln!(text, "enumerator={ENUMERATOR_VERSION} pair_cap={cap}");
     let _ = writeln!(text, "keys={keys} entries={entries} refused={refused} state=verified");
+    // Not read back (`parse_record_text` stops at the counts): the build's own timer line, under the same seal.
+    if !timer.is_empty() {
+        let _ = writeln!(text, "timer {timer}");
+    }
     let seal = format!("{:016x}", super::checksum(text.as_bytes()));
     let _ = writeln!(text, "seal={seal}");
     text
@@ -1006,6 +1113,24 @@ fn record_text(id: u64, identity: &str, cap: u64, keys: u64, entries: u64, refus
 
 /// A record is valid when its seal holds and it names this set and this driver. The lines of counts it gives back.
 fn check_record_text(bytes: &[u8], id: u64, identity: &str, cap: u64) -> Option<(u64, u64, u64)> {
+    let rec = parse_record_text(bytes, identity)?;
+    (rec.set == id && rec.pair_cap == cap).then_some((rec.keys, rec.entries, rec.refused))
+}
+
+/// What a completion record says (`record_text`), read after its seal, this driver and this enumerator version held.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct SetRecord {
+    /// The set id: the game's bundles, the enumerator version and the cap (`set_id`).
+    pub set: u64,
+    pub pair_cap: u64,
+    pub keys: u64,
+    pub entries: u64,
+    pub refused: u64,
+}
+
+/// The record of `bytes` when its seal holds and it is for `identity` (this card and driver) and this enumerator's version, whatever set
+/// it names (a load that has not read the game's files cannot know the set id: the start compares it, `check_record_text`).
+fn parse_record_text(bytes: &[u8], identity: &str) -> Option<SetRecord> {
     let text = std::str::from_utf8(bytes).ok()?;
     let cut = text.strip_suffix('\n')?.rfind('\n')? + 1;
     let (body, seal) = text.split_at(cut);
@@ -1013,15 +1138,31 @@ fn check_record_text(bytes: &[u8], id: u64, identity: &str, cap: u64) -> Option<
         return None;
     }
     let mut lines = body.lines();
-    if lines.next()? != SET_MAGIC || lines.next()? != format!("set={id:016x}") {
+    if lines.next()? != SET_MAGIC {
         return None;
     }
-    if lines.next()? != format!("identity={:016x}", super::checksum(identity.as_bytes())) || lines.next()? != format!("enumerator={ENUMERATOR_VERSION} pair_cap={cap}") {
+    let set = u64::from_str_radix(lines.next()?.strip_prefix("set=")?, 16).ok()?;
+    if lines.next()? != format!("identity={:016x}", super::checksum(identity.as_bytes())) {
         return None;
     }
+    let pair_cap = lines.next()?.strip_prefix(&format!("enumerator={ENUMERATOR_VERSION} pair_cap="))?.parse::<u64>().ok()?;
     let counts = lines.next()?.strip_suffix(" state=verified")?;
     let mut n = counts.split(' ').map(|f| f.split_once('=').and_then(|(_, v)| v.parse::<u64>().ok()));
-    Some((n.next()??, n.next()??, n.next()??))
+    Some(SetRecord { set, pair_cap, keys: n.next()??, entries: n.next()??, refused: n.next()?? })
+}
+
+/// The whole-game set's completion record under `root` for this card and driver, or why there is none: `complete_set_missing` (no
+/// record: the set is built at the start), `complete_set_invalid` (its seal fails, or it is for another driver or enumerator
+/// version: stale, built again at the start). The key list is checked against its counts: a set whose list lost a key is invalid.
+pub(in crate::gpu::native_pass::direct) fn trusted_record(root: &Path, identity: &super::vulkan::Identity) -> Result<SetRecord, &'static str> {
+    let path = root.join(identity.folder_name()).join(SET_RECORD);
+    let bytes = std::fs::read(&path).map_err(|_| "complete_set_missing")?;
+    let rec = parse_record_text(&bytes, &identity.text()).ok_or("complete_set_invalid")?;
+    let list = super::shared::KeyList::read(root, SET_NAME).map_err(|_| "complete_set_invalid")?;
+    if rec.keys != list.graphics.len() as u64 {
+        return Err("complete_set_invalid");
+    }
+    Ok(rec)
 }
 
 fn run_build(game: &Path, root: &Path, device: DeviceFacts) -> Result<(), String> {
@@ -1031,9 +1172,16 @@ fn run_build(game: &Path, root: &Path, device: DeviceFacts) -> Result<(), String
     use crate::gpu::vk as runtime_vk;
     let begun = Instant::now();
     let root = shared::check_location(root)?;
+    // The one form is the bindless one (`Spec::bindless`), as the dry run and the cover run make it, and the store of that form lives
+    // in a root named `m1-store/bindless-*` (`shared::is_bindless_root`): any other root is refused here, before a stage is read.
+    if !shared::is_bindless_root(&root) {
+        return Err(format!("the whole-game store is built in the bindless form: its root must be a new folder m1-store/bindless-<name>, not {}", root.display()));
+    }
+    tool::set_bindless_records(true);
     let c = runtime_vk::ctx();
     let d = c.direct.as_ref().ok_or("VK_EXT_shader_object is unavailable")?;
     let identity = Identity::query(c);
+    super::reuse::install(c, &identity, &root, true)?;
     let cap = pair_cap();
     let heaps_before = c.heap_report();
     let set = load_set(game)?;
@@ -1196,14 +1344,17 @@ fn run_build(game: &Path, root: &Path, device: DeviceFacts) -> Result<(), String
     }
     // The compute programs of the files, each lowered once in its one form and published like a graphics entry. `DS_WHOLE_SAMPLE`
     // takes every n-th, as it does for the pairs.
+    let gfx_added = u64::from(added);
+    let mut cmp_added = 0u64;
     {
         let start = Instant::now();
         let compute = compute_set(game)?;
-        let mut records: Vec<&ComputeRecord> = compute.records.iter().collect();
+        // The files' programs, then the executable's built-in ones (`ebootset`): one form each, one record each.
+        let mut records: Vec<&ComputeRecord> = compute.records.iter().chain(compute.eboot.iter()).collect();
         if let Some(n) = std::env::var("DS_WHOLE_SAMPLE").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&n| n > 1) {
             records = records.into_iter().enumerate().filter(|(i, _)| i % n == 0).map(|(_, r)| r).collect();
         }
-        let lowered = parallel(&records, threads(), |r| super::compute::lower(&r.capture, r.wave64, Some(&r.specs)));
+        let lowered = parallel(&records, threads(), |r| super::timer::time(super::timer::Phase::CmpTranslate, || super::compute::lower(&r.capture, r.wave64, Some(&r.specs))));
         let mut refused: BTreeMap<String, u32> = BTreeMap::new();
         let mut todo: Vec<(u64, super::compute::Lowered)> = Vec::new();
         let mut seen: BTreeSet<u64> = BTreeSet::new();
@@ -1234,8 +1385,9 @@ fn run_build(game: &Path, root: &Path, device: DeviceFacts) -> Result<(), String
             }
         }
         errors += cerrors;
-        println!("A7 WHOLE_COMPUTE_BUILD programs={} distinct_records={} lowered_distinct={} added={added} have={have} lowering_refused=[{}] errors={cerrors} seconds={:.1}",
-            compute.programs, compute.records.len(), todo.len(),
+        cmp_added = u64::from(added);
+        println!("A7 WHOLE_COMPUTE_BUILD programs={} distinct_records={} eboot_records={} lowered_distinct={} added={added} have={have} lowering_refused=[{}] errors={cerrors} seconds={:.1}",
+            compute.programs, compute.records.len(), compute.eboot.len(), todo.len(),
             refused.iter().map(|(k, n)| format!("{k}={n}")).collect::<Vec<_>>().join(","), start.elapsed().as_secs_f64());
         for e in first_errors.iter().filter(|e| e.starts_with("compute")) {
             println!("A7 WHOLE_ERROR {e}");
@@ -1247,8 +1399,11 @@ fn run_build(game: &Path, root: &Path, device: DeviceFacts) -> Result<(), String
     println!("A7 WHOLE_STORE entries={entries_n} refusals={refusals_n} keys_listed={} bytes={bytes} files={files} conflict_keys={} tmp_left={}",
         listed.graphics.len(), shared.conflict_keys()?.len(), shared.stage_leftovers());
     // The completion record: only when every key of the list is built or named (no error).
+    // The timer line (translator and driver time, graphics and compute): printed, and kept in the completion record as its own line.
+    let timer = super::timer::fields(gfx_added, cmp_added);
+    println!("A7 STORE_TIMER tool=whole {timer}");
     if errors == 0 {
-        let text = record_text(id, &identity.text(), cap, listed.graphics.len() as u64, entries_n as u64, refusals_n as u64);
+        let text = record_text(id, &identity.text(), cap, listed.graphics.len() as u64, entries_n as u64, refusals_n as u64, &timer);
         super::atomic_write(&record_path, text.as_bytes()).map_err(|e| e.to_string())?;
         println!("A7 WHOLE_RECORD written set={id:016x} bytes={}", text.len());
     }
@@ -1279,7 +1434,7 @@ mod tests {
 
     #[test]
     fn the_completion_record_is_valid_only_for_its_set_driver_and_cap_and_a_change_breaks_the_seal() {
-        let text = record_text(0xabc, "driver", 16, 100, 90, 10);
+        let text = record_text(0xabc, "driver", 16, 100, 90, 10, "gfx_entries=1");
         let ok = check_record_text(text.as_bytes(), 0xabc, "driver", 16);
         assert_eq!(ok, Some((100, 90, 10)));
         // Another game file set, driver or enumerator cap makes it stale.
@@ -1294,7 +1449,26 @@ mod tests {
     }
 
     #[test]
+    fn a_load_reads_the_record_for_its_driver_whatever_the_set_and_a_stale_one_is_not_read() {
+        let text = record_text(0xabc, "driver", 64, 100, 90, 10, "");
+        // The load has not read the game's files: it knows the card and driver and the enumerator, not the set id.
+        assert_eq!(parse_record_text(text.as_bytes(), "driver"), Some(SetRecord { set: 0xabc, pair_cap: 64, keys: 100, entries: 90, refused: 10 }));
+        assert_eq!(parse_record_text(text.as_bytes(), "another driver"), None);
+        assert_eq!(parse_record_text(text.replace("keys=100", "keys=99").as_bytes(), "driver"), None);
+        // Another enumerator version made it: stale.
+        let old = text.replace(&format!("enumerator={ENUMERATOR_VERSION}"), "enumerator=1");
+        assert_eq!(parse_record_text(old.as_bytes(), "driver"), None);
+        // No record on disk, or none for a folder: named, never read as valid.
+        let identity = super::super::vulkan::Identity {
+            device_uuid: [0xcd; 16], uuid: [0xab; 16], binary_version: 27, vendor: 1, device: 2, driver_version: 3, driver_id: 4,
+            driver_info: "driver".into(), pipeline_cache_uuid: [0; 16], max_reconvergence: false, nan_preserve: false, nan_preserve_widths: 0, float_controls: 0,
+        };
+        assert_eq!(trusted_record(Path::new("no-such-store-root-for-the-test"), &identity), Err("complete_set_missing"));
+    }
+
+    #[test]
     fn the_verbs_parse_and_the_pair_plan_counts_the_product_of_its_axes() {
+        assert_eq!(Verb::parse("whole-cover"), Some(Verb::Cover));
         assert_eq!(Verb::parse("whole"), Some(Verb::Build));
         assert_eq!(Verb::parse("whole-dry"), Some(Verb::Dry));
         assert_eq!(Verb::parse("shared"), None);

@@ -16,7 +16,10 @@ mod gpu;
 mod guestprof;
 mod hostprof;
 mod heap;
+mod heapcode;
+mod heapprobe;
 mod heapsites;
+mod heapwatch;
 mod hosted;
 mod hostcensus;
 mod placement;
@@ -26,6 +29,7 @@ mod input;
 mod loader;
 mod pspad;
 mod mem;
+mod memtrail;
 mod sections;
 mod spatial;
 mod patch;
@@ -298,11 +302,11 @@ fn parse_args(native_tool: bool) -> Config {
     let mut prepare_deadline = None;
     let mut args = std::env::args().skip(1).peekable();
     while let Some(a) = args.next() {
-        if native_tool && !matches!(a.as_str(), "--native-objects" | "--headless" | "--no-host" | "--root" | "--cache") {
+        if native_tool && !matches!(a.as_str(), "--native-objects" | "--headless" | "--no-host" | "--root" | "--cache" | "--reuse-from") {
             native_objects = Some(Err(format!("unexpected native-objects argument {a}")));
             break;
         }
-        if native_tool && matches!(a.as_str(), "--root" | "--cache")
+        if native_tool && matches!(a.as_str(), "--root" | "--cache" | "--reuse-from")
             && args.peek().is_none_or(|value| value.is_empty() || value.starts_with("--"))
         {
             native_objects = Some(Err(format!("{a} needs a directory")));
@@ -364,6 +368,14 @@ fn parse_args(native_tool: bool) -> Config {
                 let request = gpu::native_pass::direct::store::tool::Request::parse(&mut args);
                 native_objects = Some(if native_objects.is_some() { Err("--native-objects was given twice".into()) } else { request });
                 if native_objects.as_ref().is_some_and(Result::is_err) {
+                    break;
+                }
+            }
+            "--reuse-from" => {
+                // Build-time reuse of an old store's driver binaries (`store::reuse`); the shared and whole builds read it.
+                let root = args.next().expect("--reuse-from needs a store folder");
+                if let Err(e) = gpu::native_pass::direct::store::reuse::set_flag(root.into()) {
+                    native_objects = Some(Err(e));
                     break;
                 }
             }
@@ -542,6 +554,7 @@ impl ControlPoll {
 ///   convars                  the PC settings' title console variables and their values
 ///   convar <name> <value>    one of them set (`title`: the title's own again; tests)
 ///   shot <name>              screenshot of the next presented flip -> <name>.png (the run directory)
+///   nshot <n> <path>         the native present image of the n-th flip from now -> <path> (PNG; live native frame)
 ///   burst <name> <n> [x y w h] [half]  shots of the next n flips, each one (cropped, at half size) -> <name>_NNN.png
 ///   dump                     dump all GPU images at the next flip
 ///   trace                    log every draw/dispatch of an upcoming flip (FRAME lines)
@@ -848,6 +861,18 @@ fn poll_control(path: &Path, state: &mut ControlPoll) {
                 // with DS_CAMDEBUG=1, its rigs.
                 info!("cam: {}", camhook::describe());
                 Ok(())
+            }
+            "nshot" => {
+                // `nshot <n> <path>`: the native present image (the live engine's copy of the display buffer) of the n-th flip the
+                // present worker shows from now, as a PNG at `path` (test side: the worker writes it, never the reader).
+                let n = parts.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(1);
+                match parts.next() {
+                    Some(path) => {
+                        gpu::native_frame::livepresent::arm_nshot(n, std::path::PathBuf::from(path));
+                        Ok(())
+                    }
+                    None => Err("nshot <n> <path>".to_string()),
+                }
             }
             "wshot" => {
                 // The next presented frame as the window shows it
@@ -2162,6 +2187,9 @@ pub const EXIT_MEMORY: u32 = 7;
 /// No usable Vulkan device at start (told by `fatal_exit`): a lost GPU that
 /// needs Windows restarted, a missing or old driver.
 pub const EXIT_NO_GPU: u32 = 11;
+/// The live engine refused a CPU read of GPU output (`gpu::native_frame::live::refuse_cpu_read`): the STOP line and the heap watch's report
+/// are in the log and `crash.txt`; the game was handed no value.
+pub const EXIT_LIVE_STOP: u32 = 0xD503;
 
 /// Whether this run has no window (`--headless`): no message boxes then.
 pub static HEADLESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -2736,6 +2764,8 @@ This happens when other software takes that range. Restart the PC and try again.
         player_error(&format!("The game could not write its log in {}.\n\n{e}", cfg.run_dir.display()));
         std::process::exit(1);
     }
+    // (`DS_MEM_TRAIL`: the memory calls' trail, research only; before any guest memory call.)
+    memtrail::init();
     let _ = gpu::tune::native_pass();
     if gpu::native_pass::requested_at_boot() {
         let existing_shaders = || cfg.cache.clone().unwrap_or_else(|| cfg.paths.shaders());
@@ -2913,10 +2943,13 @@ This happens when other software takes that range. Restart the PC and try again.
     let pipe_dir = std::env::var("DS_PIPELINE_DIR").ok().filter(|d| !d.is_empty() && d.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
     // A translator switch makes other SPIR-V under the same pipeline keys:
     // no pipeline store then unless one is named for the experiment.
-    match (pipe_dir, gpu::trcache::translator_switch()) {
-        (Some(d), _) => gpu::pcache::set_dir(cache_root.join(d)),
-        (None, Some(v)) => info!("pipeline store: off while {v} is set (DS_PIPELINE_DIR=<name> keeps one)"),
-        (None, None) => gpu::pcache::set_dir(cache_root.join("pipelines")),
+    // (A native boot, `DS_NATIVE_FRAME=1`, never opens the old pipeline store: the native store stands in, `native_frame::boot`.)
+    if !gpu::native_frame::boot::down(gpu::native_frame::boot::Old::PipelineCache) {
+        match (pipe_dir, gpu::trcache::translator_switch()) {
+            (Some(d), _) => gpu::pcache::set_dir(cache_root.join(d)),
+            (None, Some(v)) => info!("pipeline store: off while {v} is set (DS_PIPELINE_DIR=<name> keeps one)"),
+            (None, None) => gpu::pcache::set_dir(cache_root.join("pipelines")),
+        }
     }
     if !cfg.headless {
         if let Err(e) = gpu::vk::present::init("Regaliant - Demon's Souls") {

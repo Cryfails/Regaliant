@@ -22,6 +22,9 @@ pub(in crate::gpu::native_pass::direct) struct Identity {
     pub max_reconvergence: bool,
     pub nan_preserve: bool,
     pub nan_preserve_widths: u32,
+    /// What the device offers for float controls (`spirv_code::FloatFacts::key`): the modes a module may declare, so a store built where a
+    /// device offered other modes is never used on this one.
+    pub float_controls: u32,
 }
 
 impl Identity {
@@ -48,6 +51,7 @@ impl Identity {
             max_reconvergence: runtime_vk::max_reconvergence(),
             nan_preserve: runtime_vk::nan_preserve(),
             nan_preserve_widths: runtime_vk::nan_preserve_widths(),
+            float_controls: runtime_vk::float_facts().key(),
         }
     }
 
@@ -61,10 +65,10 @@ impl Identity {
 
     pub fn text(&self) -> String {
         format!(
-            "shaderBinaryUUID={}\nshaderBinaryVersion={}\nvendorID={:x}\ndeviceID={:x}\ndriverVersion={:x}\ndriverID={}\ndriverInfo={}\npipelineCacheUUID={}\nSOURCE_HASH={}\nmax_reconvergence={}\nnan_preserve={}\nnan_preserve_widths={}\n",
+            "shaderBinaryUUID={}\nshaderBinaryVersion={}\nvendorID={:x}\ndeviceID={:x}\ndriverVersion={:x}\ndriverID={}\ndriverInfo={}\npipelineCacheUUID={}\nSOURCE_HASH={}\nmax_reconvergence={}\nnan_preserve={}\nnan_preserve_widths={}\nfloat_controls={:x}\n",
             self.uuid_hex(), self.binary_version, self.vendor, self.device, self.driver_version, self.driver_id,
             self.driver_info.escape_default(), hex(&self.pipeline_cache_uuid), rdna::SOURCE_HASH,
-            self.max_reconvergence, self.nan_preserve, self.nan_preserve_widths,
+            self.max_reconvergence, self.nan_preserve, self.nan_preserve_widths, self.float_controls,
         )
     }
 }
@@ -225,6 +229,36 @@ fn create_layout(c: &runtime_vk::Ctx, program: &Program) -> Result<PreparedObjec
     })
 }
 
+/// The set layouts a program's stages are created against, as their create infos state them (`reuse::SetShape`): the bindless
+/// table's, or the program's own (built from the same bindings `create_layout` gives the driver).
+fn set_shapes(program: &Program) -> Vec<super::reuse::SetShape> {
+    if program.bindless() {
+        return vec![super::reuse::SetShape::table()];
+    }
+    vec![super::reuse::SetShape {
+        flags: program.flags,
+        bindings: program.bindings.iter().map(|b| (b.slot, b.kind as i32, b.count, b.stages, None)).collect(),
+    }]
+}
+
+/// The `.dri` bytes (`reuse::dri`) of a program's vertex stage and of its pixel stage: everything `create_objects` gives
+/// `vkCreateShadersEXT` for them except the SPIR-V. None when the device cannot be stated (no key, nothing reused). The
+/// stage fields are `headers`', the layouts and push ranges are those of `create_layout`.
+pub(super) fn driver_inputs(c: &runtime_vk::Ctx, program: &Program, headers: Headers) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+    let sets = set_shapes(program);
+    let push: &[vk::PushConstantRange] = if program.bindless() { &crate::gpu::native_frame::bindless::PUSH_RANGE } else { ranges(program.sgpr_pc) };
+    let one = |head: BinaryHeader| super::reuse::dri(c, &super::reuse::StageInput {
+        stage: head.stage, next_stage: head.next_stage, full: false,
+        subgroup: (head.subgroup_size != 0).then_some(head.subgroup_size), sets: &sets, push,
+    });
+    let vs = one(headers.vs)?;
+    let fs = match headers.fs {
+        Some(head) => Some(one(head)?),
+        None => None,
+    };
+    Some((vs, fs))
+}
+
 #[derive(Clone, Copy)]
 pub(in crate::gpu::native_pass::direct) struct Headers {
     pub vs: BinaryHeader,
@@ -335,6 +369,9 @@ pub(super) struct CheckedSources {
     pub hashes_match: bool,
     pub input_hashes_match: bool,
     pub sources: Result<Sources, &'static str>,
+    /// The translation's own wall nanoseconds and calling-thread cycles (the span `translate_us` is made from; `timer`).
+    pub translate_ns: u64,
+    pub translate_cycles: u64,
 }
 
 impl Sources {
@@ -347,6 +384,7 @@ impl Sources {
 
     pub(super) fn check(program: &Program) -> Result<CheckedSources, String> {
         let start = Instant::now();
+        let cycles_before = super::timer::now_cycles();
         let translate = |p: &super::StageRecord| shaders::translate_code_unkept(&p.code, p.code_hash, p.key_spec()?);
         let vs = translate(&program.vs)?;
         let fs = program.ps.as_ref().map(translate).transpose()?;
@@ -356,6 +394,7 @@ impl Sources {
         let fs_words = fs.as_ref().map(module);
         let ps_facts = program.ps.as_ref().zip(fs.as_ref()).map(|(stage, t)| pixel_facts(stage, t, program.classes_explicit())).transpose()?;
         let translate_us = start.elapsed().as_micros();
+        let (translate_ns, translate_cycles) = (start.elapsed().as_nanos() as u64, super::timer::now_cycles().wrapping_sub(cycles_before));
         let vs_hash = words_hash(&vs_words);
         let fs_hash = fs_words.as_deref().map(words_hash);
         let hashes_match = vs_hash == program.vs.spirv_hash && fs_hash == program.ps.as_ref().map(|p| p.spirv_hash);
@@ -365,13 +404,19 @@ impl Sources {
             if (flags, sgpr_pc, &bindings) != (program.flags, program.sgpr_pc, &program.bindings) {
                 return Err("translated layout differs from the capture");
             }
+            // The device check of each module's float controls, once at load (`spirv_code::float_check`): a request the device does not offer is
+            // refused by name.
+            spirv_code::float_check(&vs.out.spirv)?;
+            if let Some(fs) = &fs {
+                spirv_code::float_check(&fs.out.spirv)?;
+            }
             let recipes = Recipes {
                 vs: recipe::project(&vs, &program.vs, &bindings)?,
                 fs: fs.as_ref().zip(program.ps.as_ref()).map(|(t, p)| recipe::project(t, p, &bindings)).transpose()?,
             };
             Ok(Self { vs: vs_words, fs: fs_words, recipes, translate_us, ps_facts })
         })();
-        Ok(CheckedSources { hashes_match, input_hashes_match, sources })
+        Ok(CheckedSources { hashes_match, input_hashes_match, sources, translate_ns, translate_cycles })
     }
 
     pub fn create<'a>(
@@ -513,7 +558,7 @@ mod tests {
         Identity {
             device_uuid: [0xcd; 16], uuid: [0xab; 16], binary_version: 27,
             vendor: 1, device: 2, driver_version: 3, driver_id: 4, driver_info: "driver".into(),
-            pipeline_cache_uuid: [0; 16], max_reconvergence: false, nan_preserve: false, nan_preserve_widths: 0,
+            pipeline_cache_uuid: [0; 16], max_reconvergence: false, nan_preserve: false, nan_preserve_widths: 0, float_controls: 0,
         }
     }
 

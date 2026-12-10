@@ -389,6 +389,24 @@ fn shift_ceil(v: u32, s: u32) -> u32 {
 }
 
 impl NativeLayout {
+    /// The bytes (offset within an array slice, length) mip `level` occupies in guest memory, from this layout's own rule: a tiled
+    /// mip fills its padded pitch and height; the mips in the mip tail share the one block at the start of the slice; a linear surface
+    /// is its one level. None for a level the layout does not size (a level past the chain, a thick 3D volume). Cost: a few integer
+    /// operations.
+    pub fn level_bytes(&self, level: u32) -> Option<(u64, u64)> {
+        if self.thick.is_some() {
+            return None;
+        }
+        let m = self.mips.get(level as usize)?;
+        if m.tail.is_some() {
+            return Some((0, 1u64 << self.block_log2));
+        }
+        if self.linear {
+            return Some((m.offset, self.slice_size));
+        }
+        Some((m.offset, (m.pitch as u64 * m.padded_height as u64) << self.elem_log2))
+    }
+
     /// The layout of `desc` under the pipe input, or the refusal by name.
     ///
     /// Refuses `detile_tail_rule_unproven` (256 B modes with several mips) and
@@ -1349,6 +1367,29 @@ mod tests {
 
     /// Every lifted (mode, element) case: the native address equals the game's own record terms
     /// over several 64 KiB blocks in x and in y (in-block offset and block index).
+    /// `level_bytes` sizes every level of a mip chain inside the slice: the levels outside the tail do not overlap each other or
+    /// the tail block at the start of the slice, the tail levels are that block, and a chain of one level is the whole slice.
+    #[test]
+    fn level_bytes_are_the_guest_bytes_of_each_level_of_the_slice() {
+        let &(_, sw, el, ..) = GAME_RECORDS.first().unwrap();
+        let l = NativeLayout::for_game(&desc(sw, FMT_BY_LOG2[el as usize], 1920, 1080, 6)).unwrap();
+        let mut spans: Vec<(u64, u64)> = Vec::new();
+        for (i, m) in l.mips.iter().enumerate() {
+            let (off, len) = l.level_bytes(i as u32).unwrap();
+            assert!(off + len <= l.slice_size, "level {i} lies inside the slice");
+            if m.tail.is_some() {
+                assert_eq!((off, len), (0, 1u64 << l.block_log2), "a tail level is the tail block");
+            } else {
+                spans.push((off, off + len));
+            }
+        }
+        spans.sort_unstable();
+        assert!(spans.windows(2).all(|w| w[0].1 <= w[1].0), "levels outside the tail do not overlap: {spans:?}");
+        assert!(l.level_bytes(l.mips.len() as u32).is_none(), "a level past the chain has no size");
+        let one = NativeLayout::for_game(&desc(sw, FMT_BY_LOG2[el as usize], 1920, 1080, 1)).unwrap();
+        assert_eq!(one.level_bytes(0), Some((0, one.slice_size)));
+    }
+
     #[test]
     fn lifted_game_cases_match_the_game_record_terms_over_several_blocks() {
         let mut checked = 0u64;
@@ -1539,5 +1580,125 @@ mod tests {
         let mut tiled = vec![0u8; l.size(1) as usize];
         l.tile_mip(&lin, 0, 0, &mut tiled).unwrap();
         assert_eq!(l.detile_mip(&tiled, 0, 0), lin);
+    }
+    /// R16 (coverage rows ctx 96, 109, 1059; desc 33, 35, 38 to 41; mem 87 to 121): what every value of the 5-bit swizzle mode field
+    /// (T# word 3 [24:20], DB_Z_INFO and DB_STENCIL_INFO SW_MODE [8:4], CB_COLOR*_ATTRIB3 COLOR_SW_MODE [18:14]) does through the
+    /// console's own layout path, at every element size. The expected answer is derived from the sources, not read back from the code:
+    /// a mode has a pattern table only if Mesa's `gfx10SwizzlePattern.h` (the generated `swizzle_tables.rs`) holds one for it and its
+    /// block size is fixed (modes 28 and 31, VAR_Z_X and VAR_R_X, have RB+ tables only and a block size that is chip configuration, not
+    /// in any source held for the console); a mode that depends on the pipe count (16 to 27, addrlib `IsXor`) is built only where the
+    /// game's own record table (eboot+0x2783780, modes 24 and 27) has a record. Cost: none per frame (pure address math, run once
+    /// per image spec; the table walk below is test-only).
+    #[test]
+    fn r16_every_value_of_the_swizzle_mode_field_is_handled_or_refused_by_name() {
+        // Modes with a pattern table in the generated Mesa tables (non-RB+ and RB+): AddrSwizzleMode names from addrtypes.h.
+        const WITH_TABLE: [(u32, &str); 14] = [
+            (1, "ADDR_SW_256B_S"),
+            (2, "ADDR_SW_256B_D"),
+            (5, "ADDR_SW_4KB_S"),
+            (6, "ADDR_SW_4KB_D"),
+            (9, "ADDR_SW_64KB_S"),
+            (10, "ADDR_SW_64KB_D"),
+            (17, "ADDR_SW_64KB_S_T"),
+            (18, "ADDR_SW_64KB_D_T"),
+            (21, "ADDR_SW_4KB_S_X"),
+            (22, "ADDR_SW_4KB_D_X"),
+            (24, "ADDR_SW_64KB_Z_X"),
+            (25, "ADDR_SW_64KB_S_X"),
+            (26, "ADDR_SW_64KB_D_X"),
+            (27, "ADDR_SW_64KB_R_X"),
+        ];
+        for sw in 0..32u32 {
+            let table = WITH_TABLE.iter().any(|&(m, _)| m == sw);
+            assert_eq!(tables(sw).is_some(), table, "mode {sw}: a pattern table exists exactly for the 14 modes");
+            assert_eq!(MAPPED_MODES.contains(&sw), table, "mode {sw}");
+            // addrtypes.h: 256 B = 1..=3, 4 KiB = 4..=7 and 20..=23, 64 KiB = 8..=11, 16..=19 and 24..=27; 12..=15 are reserved and
+            // 28..=31 are the variable-size block (VAR_Z_X, two reserved, VAR_R_X): no fixed block size, so no layout.
+            assert_eq!(block_log2(sw).is_some(), (1..=11).contains(&sw) || (16..=27).contains(&sw), "mode {sw}");
+        }
+        // Mode 0 (linear): the T# gives no pitch (the pitch rows are refused at the decode); with one the layout is built.
+        for el in 0..5usize {
+            let mut d = desc(0, FMT_BY_LOG2[el], 100, 10, 1);
+            assert_eq!(NativeLayout::for_game(&d).unwrap_err(), Refusal::LinearPitchMissing, "linear elem {el}");
+            d.linear_pitch = Some(99);
+            assert_eq!(NativeLayout::for_game(&d).unwrap_err(), Refusal::LinearPitchShort, "linear elem {el}");
+            d.linear_pitch = Some(100);
+            let l = NativeLayout::for_game(&d).unwrap();
+            assert!(l.linear && l.slice_size == 100 * 10 << el, "linear elem {el}");
+            d.levels = 2;
+            assert_eq!(NativeLayout::for_game(&d).unwrap_err(), Refusal::LinearLevels, "linear elem {el}");
+        }
+        for sw in 1..32u32 {
+            for el in 0..5usize {
+                let one = NativeLayout::for_game(&desc(sw, FMT_BY_LOG2[el], 512, 512, 1));
+                let many = NativeLayout::for_game(&desc(sw, FMT_BY_LOG2[el], 512, 512, 6));
+                let table = tables(sw).is_some();
+                let proven = game_record_proven(sw, el as u32);
+                let why = format!("mode {sw} elem {el}");
+                if !table {
+                    // 3, 4, 7, 8, 11, 12..=16, 19, 20, 23 and 28..=31: no pattern table, so no layout.
+                    assert_eq!(one.unwrap_err().name(), "detile_mode_unmapped", "{why}");
+                    assert_eq!(many.unwrap_err().name(), "detile_mode_unmapped", "{why}");
+                } else if is_xor(sw) && !proven {
+                    // 17, 18, 21, 22, 25, 26 at every size and 24 at 16 B: the pipe input is not proven for the console.
+                    assert_eq!(one.unwrap_err().name(), "detile_pipes_unproven", "{why}");
+                    assert_eq!(many.unwrap_err().name(), "detile_pipes_unproven", "{why}");
+                } else {
+                    // 1, 2, 5, 6, 9, 10 (no pipe input) and 24 (1 to 8 B), 27 (1 to 16 B) with the game's record.
+                    let one = one.unwrap_or_else(|e| panic!("{why}: {e}"));
+                    assert!(!one.linear && one.block_log2 == block_log2(sw).unwrap(), "{why}");
+                    if LAYOUT_DIVERGENCE_256B.contains(&sw) {
+                        // 256 B modes with several mips: where the tail holds its mips is not proven.
+                        assert_eq!(many.unwrap_err().name(), "detile_tail_rule_unproven", "{why}");
+                    } else {
+                        assert!(many.unwrap().mips.len() > 1, "{why}");
+                    }
+                }
+            }
+        }
+        // The game's own address library (RE-ADDRLIB-PASS section 1) supports modes 0, 1, 2, 5, 9, 17, 24 and 27 only; of those the
+        // record is lifted for 24 and 27: nothing else is.
+        for sw in 0..32u32 {
+            for el in 0..5u32 {
+                assert_eq!(game_record_proven(sw, el), (sw == 27) || (sw == 24 && el <= 3), "mode {sw} elem {el}");
+            }
+        }
+    }
+
+    /// R16 (mem 119): an element size that is not 1, 2, 4, 8 or 16 bytes, an unknown format, and a size past the 16 B tables.
+    #[test]
+    fn r16_element_sizes_outside_the_tables_are_refused_by_name() {
+        for f in [72u16, 74, 9999, 0] {
+            assert_eq!(NativeLayout::for_game(&desc(27, f, 64, 64, 1)).unwrap_err().name(), "detile_format_unmapped", "format {f}");
+        }
+        // The pattern tables hold five element sizes (log2 0 to 4).
+        assert_eq!(pattern(9, 5, Pipes::Unproven).unwrap_err().name(), "detile_format_unmapped");
+        for el in 0..5u32 {
+            assert!(pattern(9, el, Pipes::Unproven).is_ok(), "elem {el}");
+        }
+    }
+
+    /// R16 (mem 120, 121): the mip tail rule of a 256 B mode and the above-block XOR terms stay refused by name where the proof lacks
+    /// them, and a pattern that carries a sample field stays refused as `detile_slice_xor_unmodeled`.
+    #[test]
+    fn r16_tail_xor_and_sample_rules_are_named() {
+        let p16 = Pipes::NonRbPlus { pipes_log2: 4 };
+        for sw in [1u32, 2] {
+            for f in FMT_BY_LOG2 {
+                assert_eq!(NativeLayout::new(&desc(sw, f, 300, 200, 4), p16).unwrap_err().name(), "detile_tail_rule_unproven", "mode {sw} fmt {f}");
+            }
+        }
+        // Mode 21 at 4 B has high terms at 16 pipes (DIVERGENCE_AT_16_PIPES): refused unless the game's record proves it.
+        assert!(!high_terms(21, 2, p16).unwrap().is_empty());
+        assert_eq!(NativeLayout::new(&desc(21, 56, 512, 512, 1), p16).unwrap_err().name(), "detile_xor_unproven");
+        // The sample field: no 1xaa row of the generated tables has one at the sizes the game uses, so the refusal is reached only
+        // by a table that does; the rows that are built never carry it.
+        for sw in MAPPED_MODES {
+            for el in 0..5u32 {
+                if let Ok(p) = pattern(sw, el, GAME_PIPES) {
+                    assert!(p[..block_log2(sw).unwrap() as usize].iter().all(|b| b >> 48 == 0), "mode {sw} elem {el}");
+                }
+            }
+        }
     }
 }

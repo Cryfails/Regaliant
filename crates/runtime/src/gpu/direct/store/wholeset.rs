@@ -41,6 +41,10 @@ const PS_PGM_LO: u32 = 0x8;
 /// SH dword indices: `mm + 0x1260 - 0x2c00` (`stagedecode::sh_index`).
 const GS_RSRC2_PAIR: u32 = 0x8b;
 const PS_RSRC2_PAIR: u32 = 0x0b;
+/// The SH pairs of SPI_SHADER_PGM_RSRC1_GS and SPI_SHADER_PGM_RSRC1_PS: the register before each RSRC2 (the SPI_SHADER_PGM block is
+/// LO, HI, RSRC1, RSRC2: `PS_PGM_LO` 0x8, RSRC2_PS 0x0b; Mesa gfx103 byte offsets 0xB028 and 0xB02C, 0xB228 and 0xB22C).
+const GS_RSRC1_PAIR: u32 = 0x8a;
+const PS_RSRC1_PAIR: u32 = 0x0a;
 
 /// One program of a bundle, as the file has it.
 #[derive(Clone)]
@@ -95,6 +99,8 @@ pub(super) struct ObjectView {
     pub user_sgprs: u16,
     /// The RSRC2 pair's TRAP_PRESENT bit (`rdna::translate::RSRC2_TRAP_PRESENT`), the rest of the word cleared.
     pub trap_present: u32,
+    /// The stage's own float mode, from the RSRC1 pair of its header (`rdna::translate::floatmode`).
+    pub float_mode: rdna::translate::floatmode::FloatMode,
 }
 
 /// `SPI_SHADER_PGM_RSRC2_{GS,PS}__USER_SGPR_MASK` 0x3E (bits 5:1) and `__USER_SGPR_MSB_MASK` 0x08000000 (bit 27), as
@@ -149,12 +155,19 @@ impl ObjectView {
         let (pair, rsrc2) = if kind == BUNDLE_VERTEX { ("vs_rsrc2", GS_RSRC2_PAIR) } else { ("ps_rsrc2", PS_RSRC2_PAIR) };
         let sh = usize::from(object[0x5c]);
         let sh_at = section(object, 0x20, 8 * sh)?;
-        let mut found = object[sh_at].chunks_exact(8).filter(|p| rd32(p, 0) == Some(rsrc2)).map(|p| rd32(p, 4).unwrap());
+        let mut found = object[sh_at.clone()].chunks_exact(8).filter(|p| rd32(p, 0) == Some(rsrc2)).map(|p| rd32(p, 4).unwrap());
         let value = match (found.next(), found.next()) {
             (Some(v), None) => v,
             _ => return Err(if pair == "vs_rsrc2" { "vs_rsrc2_pair" } else { "ps_rsrc2_pair" }),
         };
-        Ok(Self { header, registered, user_sgprs: user_count(value), trap_present: value & rdna::translate::RSRC2_TRAP_PRESENT })
+        // The stage's RSRC1 (FLOAT_MODE, DX10_CLAMP, IEEE_MODE, FP16_OVFL): a header without it refuses by name.
+        let (rsrc1_pair, stage) = if kind == BUNDLE_VERTEX { (GS_RSRC1_PAIR, rdna::translate::Stage::Vertex) } else { (PS_RSRC1_PAIR, rdna::translate::Stage::Fragment) };
+        let mut found = object[sh_at].chunks_exact(8).filter(|p| rd32(p, 0) == Some(rsrc1_pair)).map(|p| rd32(p, 4).unwrap());
+        let float_mode = match (found.next(), found.next()) {
+            (Some(v), None) => rdna::translate::floatmode::FloatMode::from_rsrc1(stage, v),
+            _ => return Err(rdna::translate::floatmode::refusal::HEADER_MISSING),
+        };
+        Ok(Self { header, registered, user_sgprs: user_count(value), trap_present: value & rdna::translate::RSRC2_TRAP_PRESENT, float_mode })
     }
 
     pub(super) fn vertex(&self) -> Option<VertexInputs> {
@@ -278,8 +291,25 @@ pub(super) struct GameSet {
     pub pixel_unpaired: BTreeSet<usize>,
     /// Bundles by the folder under the game's root that names their kind.
     pub by_folder: BTreeMap<String, (u32, u32)>,
-    /// The hash of every bundle's bytes, in the scan's (sorted) order: what the set id is made from.
+    /// The hash of every bundle's bytes, in the scan's (sorted) order, then the executable's built-in programs (`add_eboot`): what the
+    /// set id is made from.
     pub files_hash: u64,
+    /// The stages that came from the executable's built-in vertex and pixel objects (`add_eboot`) and are not a file's. They are also in
+    /// `vertex_only` and `pixel_unpaired`, joined only where the translator's Location matching accepts the pair (`all_pairs`).
+    pub eboot: BTreeSet<usize>,
+    /// Executable stages whose content is a file stage's (the file's stands for it).
+    pub eboot_in_files: u32,
+    /// Pairs of header-adjacent vertex and pixel objects of the executable's table (in `pairs`).
+    pub eboot_adjacent: u32,
+}
+
+/// Whether the translator's Location matching accepts a vertex stage's outputs joined with a pixel stage's inputs
+/// (`rdna::translate::semantic`): what a pair of two stages needs of the interface. Read from the two objects' own semantic words.
+pub(super) fn interface_accepts(v: &Stage, p: &Stage) -> bool {
+    use rdna::translate::semantic as sem;
+    use super::super::store_id::recorded_semantics;
+    let (Some(outputs), Some(inputs)) = (recorded_semantics(&v.view.header), recorded_semantics(&p.view.header)) else { return false };
+    sem::check(&outputs, &inputs).and_then(|()| sem::ps_inputs(&inputs)).is_ok()
 }
 
 impl GameSet {
@@ -287,16 +317,91 @@ impl GameSet {
     /// bundle joined with each pixel stage that stands alone in its bundle (the game's programs take their two stages from
     /// separate bundles; a pair of the two the files do not name together is still one the game can form, and the draw
     /// side asks the store for it by the stages' code). A pair the translator cannot build is refused by name at the build.
+    ///
+    /// The executable's built-in stages are in the same two sets, but the game's data names no partner for them (the built-in table lists
+    /// the objects only), so a pair with one of them is listed only where the Location matching accepts it (`interface_accepts`): the
+    /// others are not built, and `eboot_join_refused` counts them.
     pub(super) fn all_pairs(&self) -> Vec<(usize, usize)> {
         let mut out: Vec<(usize, usize)> = self.pairs.iter().copied().collect();
         for &v in &self.vertex_only {
             for &p in &self.pixel_unpaired {
-                if !self.pairs.contains(&(v, p)) {
+                if !self.pairs.contains(&(v, p)) && self.joinable(v, p) {
                     out.push((v, p));
                 }
             }
         }
         out
+    }
+
+    /// A join pair: two stages of the files always; a pair with a stage of the executable only where the interface is accepted.
+    fn joinable(&self, v: usize, p: usize) -> bool {
+        (!self.eboot.contains(&v) && !self.eboot.contains(&p)) || interface_accepts(&self.stages[v], &self.stages[p])
+    }
+
+    /// The join pairs with a stage of the executable the Location matching refuses (named `eboot_join_interface_refused`, not built).
+    pub(super) fn eboot_join_refused(&self) -> usize {
+        let mut n = 0;
+        for &v in &self.vertex_only {
+            for &p in &self.pixel_unpaired {
+                n += usize::from(!self.pairs.contains(&(v, p)) && !self.joinable(v, p));
+            }
+        }
+        n
+    }
+
+    /// The vertex and pixel stages of the files (the executable's are not counted).
+    pub(super) fn file_stages(&self, kind: u32) -> usize {
+        self.stages.iter().enumerate().filter(|(i, s)| s.kind == kind && !self.eboot.contains(i)).count()
+    }
+
+    /// The executable's built-in vertex and pixel objects (`ebootset`), placed by the game's own data, as stages: each distinct one is a
+    /// stage (one the files hold with the same content is the file's), a vertex object followed at once in memory by a pixel object is
+    /// a pair as in a bundle, and every one of them is a vertex-only or an unpaired-pixel stage, joined where the interface fits
+    /// (`all_pairs`). A stage that does not read is counted by name. The objects and codes go into the set id.
+    pub(super) fn add_eboot(&mut self, e: &super::ebootset::EbootSet) {
+        let mut hash = super::Fnv::new();
+        hash.u64(self.files_hash);
+        for g in e.programs.iter().chain(&e.graphics) {
+            hash.u64(g.object_at);
+            hash.u64(g.raw.object.len() as u64);
+            hash.bytes(&g.raw.object);
+            hash.u64(g.raw.code.len() as u64);
+            hash.bytes(&g.raw.code);
+        }
+        self.files_hash = hash.finish();
+        let mut made: Vec<Option<usize>> = Vec::with_capacity(e.graphics.len());
+        for g in &e.graphics {
+            let before = self.stages.len();
+            match self.add_stage(&g.raw) {
+                Ok(i) if i >= before || self.eboot.contains(&i) => {
+                    self.eboot.insert(i);
+                    made.push(Some(i));
+                }
+                Ok(_) => {
+                    self.eboot_in_files += 1;
+                    made.push(None);
+                }
+                Err(name) => {
+                    self.note(name);
+                    made.push(None);
+                }
+            }
+        }
+        for (k, g) in e.graphics.iter().enumerate() {
+            let Some(i) = made[k] else { continue };
+            if g.raw.kind == BUNDLE_VERTEX {
+                self.vertex_only.insert(i);
+                // The next object in memory, a pixel object: the pair a bundle's neighbours are.
+                if let (Some(next), Some(Some(p))) = (e.graphics.get(k + 1), made.get(k + 1)) {
+                    if next.raw.kind == BUNDLE_PIXEL && next.object_at == g.object_at + g.raw.object.len() as u64 {
+                        self.pairs.insert((i, *p));
+                        self.eboot_adjacent += 1;
+                    }
+                }
+            } else {
+                self.pixel_unpaired.insert(i);
+            }
+        }
     }
 
     fn add_stage(&mut self, raw: &RawStage) -> Result<usize, &'static str> {
@@ -755,6 +860,7 @@ pub(super) fn build_program(
     use super::{NativeTag, NativeTags, Program, StageRecord};
     let vertex = vs.stage.view.vertex().ok_or("object_stage_kind")?;
     let mut vspec = file_vertex_spec(device, vs.stage.view.user_sgprs, vs.stage.view.trap_present, vertex.wave64, form);
+    vspec.float_mode = Some(vs.stage.view.float_mode);
     vspec.clip_planes = true;
     vspec.resources = vs_resources.to_vec();
     let record = |stage: &Stage, spec: &rdna::translate::Spec| StageRecord {
@@ -765,6 +871,7 @@ pub(super) fn build_program(
         Some((entry, classes, resources)) => {
             let px = entry.stage.view.pixel().ok_or("object_stage_kind")?;
             let mut spec = file_pixel_spec(device, entry.stage.view.user_sgprs, entry.stage.view.trap_present, px.wave64, px.input_addr, px.early_tests, px.export_formats, *classes, Vec::new());
+            spec.float_mode = Some(entry.stage.view.float_mode);
             spec.resources = resources.to_vec();
             Some((record(&entry.stage, &spec), entry.stage.clone()))
         }
@@ -823,7 +930,10 @@ pub(super) fn relayout(canon: &mut super::Program, push_fits: super::fromsave::P
         crate::gpu::shaders::translate_code_unkept(&stage.code, stage.code_hash, stage.key_spec().map_err(|_| "spec_not_canonical")?)
             .map_err(|e| super::shared::intern(&format!("translate_failed:{}", super::compute::normalized(&e))))
     };
-    let (vt, pt) = match translate(&canon.vs).and_then(|vt| Ok((vt, canon.ps.as_ref().map(translate).transpose()?))) {
+    let span = super::timer::begin();
+    let translated = translate(&canon.vs).and_then(|vt| Ok((vt, canon.ps.as_ref().map(translate).transpose()?)));
+    span.end(super::timer::Phase::GfxTranslate);
+    let (vt, pt) = match translated {
         Ok(both) => both,
         // The one fixed layout does not come from the translation: a stage that does not translate has its key all the same, and
         // the refusal is stored under it (a draw names it, not `store_miss`).
@@ -1036,6 +1146,151 @@ mod tests {
         assert_eq!(image_choices(&umax, false), vec![ResSpec::Image { dim: ImageDim::D1, class: NumClass::Uint, depth: false }]);
         assert_eq!(image_classes(&umax), &[NumClass::Uint]);
         assert!(!umax.class_agnostic());
+    }
+
+    /// A minimal vertex (NGG) object as the files lay it out: the registration prefix (`RegisteredStage::read`), the SH pairs of the
+    /// program address and RSRC2 at 0x60, and the 0x30-byte specials block at 0x80 (its third word 0x2d5). `code_bytes` is the code
+    /// size the object states and `stage` its stage byte (2 vertex, 1 pixel).
+    fn vertex_object(code_bytes: u32, stage: u8) -> Vec<u8> {
+        let mut o = vec![0u8; 0xb0];
+        o[0..4].copy_from_slice(&0x3433_3231u32.to_le_bytes());
+        o[4..8].copy_from_slice(&0x18u32.to_le_bytes());
+        let len = o.len() as u32;
+        o[0x40..0x44].copy_from_slice(&len.to_le_bytes());
+        o[0x44..0x48].copy_from_slice(&code_bytes.to_le_bytes());
+        o[0x58] = 0x30;
+        o[0x5a] = stage;
+        o[0x5c] = 4;
+        // The pointer fields hold the offset from their own address: the SH pairs at 0x60, the specials at 0x80.
+        o[0x20..0x28].copy_from_slice(&0x40u64.to_le_bytes());
+        o[0x28..0x30].copy_from_slice(&0x58u64.to_le_bytes());
+        for (i, (reg, value)) in [(NGG_PGM_LO, 0u32), (NGG_PGM_LO + 1, 0), (GS_RSRC1_PAIR, 0x402c_0000), (GS_RSRC2_PAIR, 0x1234)].into_iter().enumerate() {
+            o[0x60 + 8 * i..0x64 + 8 * i].copy_from_slice(&reg.to_le_bytes());
+            o[0x64 + 8 * i..0x68 + 8 * i].copy_from_slice(&value.to_le_bytes());
+        }
+        o[0x88..0x8c].copy_from_slice(&0x2d5u32.to_le_bytes());
+        o
+    }
+
+    /// Row proof-0194 (a program file whose stage kind is not graphics or compute) and proof-0193 (code size and empty code), by the
+    /// rules `Stage::from_raw`, `ObjectView::parse` and `compute_capture` state: each refusal is raised for its own cause and a
+    /// program that meets the rules is built.
+    #[test]
+    fn a_file_program_that_is_not_a_stage_the_store_builds_is_named_by_its_own_cause() {
+        let end = 0xBF81_0000u32.to_le_bytes().repeat(2);
+        let raw = |kind: u32, code: &[u8], object: Vec<u8>| RawStage { kind, code: code.to_vec(), object };
+        // The rule holds for a vertex program that meets it: its code hash is the hash of its decoded words.
+        let good = Stage::from_raw(&raw(BUNDLE_VERTEX, &end, vertex_object(8, 2))).ok().expect("a well formed vertex object is a stage");
+        assert_eq!(good.kind, BUNDLE_VERTEX);
+        assert_eq!(good.code_hash, hash_words(&good.code));
+        // 0194: a stage number that is neither pixel (1) nor vertex (2) is no graphics stage (3 is the one the game's files hold; 0 is compute).
+        for kind in [0, 3, 4, u32::MAX] {
+            assert_eq!(Stage::from_raw(&raw(kind, &end, vertex_object(8, 2))).err(), Some("stage_not_graphics"), "stage {kind}");
+        }
+        // 0194: the stage number says vertex (or pixel) and the object's own stage byte does not.
+        assert_eq!(Stage::from_raw(&raw(BUNDLE_VERTEX, &end, vertex_object(8, 1))).err(), Some("object_stage_kind"));
+        assert_eq!(Stage::from_raw(&raw(BUNDLE_PIXEL, &end, vertex_object(8, 2))).err(), Some("object_stage_kind"));
+        assert_eq!(Stage::from_raw(&raw(BUNDLE_VERTEX, &end, vertex_object(8, 0))).err(), Some("object_stage_kind"));
+        assert_eq!(Stage::from_raw(&raw(BUNDLE_VERTEX, &end, vec![0; 0x5f])).err(), Some("object_stage_kind"));
+        // 0194, compute side: a program that is not stage 0, or whose object's stage byte is not compute.
+        let compute_object = |code_bytes: u32| {
+            let mut o = vec![0u8; 0x60];
+            o[0x40..0x44].copy_from_slice(&0x60u32.to_le_bytes());
+            o[0x44..0x48].copy_from_slice(&code_bytes.to_le_bytes());
+            o
+        };
+        assert_eq!(compute_capture(&raw(BUNDLE_VERTEX, &end, compute_object(8))).err(), Some("object_stage_kind"));
+        let mut not_compute = compute_object(8);
+        not_compute[0x5a] = 2;
+        assert_eq!(compute_capture(&raw(BUNDLE_COMPUTE, &end, not_compute)).err(), Some("object_stage_kind"));
+        // 0193: code that is not whole words (the graphics and the compute rule), and an empty program, which the registration
+        // range (4 bytes to 256 KiB, `RegisteredStage::read`) refuses before `code_empty` could be asked.
+        assert_eq!(Stage::from_raw(&raw(BUNDLE_VERTEX, &end[..6], vertex_object(6, 2))).err(), Some("code_size"));
+        assert_eq!(compute_capture(&raw(BUNDLE_COMPUTE, &end[..6], compute_object(6))).err(), Some("code_size"));
+        assert_eq!(Stage::from_raw(&raw(BUNDLE_VERTEX, &[], vertex_object(0, 2))).err(), Some("object_registration"));
+        assert!(rdna::decode_program(&[]).map_or(true, |insts| insts.is_empty()), "a program with no instruction is what `code_empty` names");
+    }
+
+    /// Row miss-0002 (a vertex program of the executable's own code): the executable's vertex objects, placed by the game's own data
+    /// (`ebootset`), are stages of the set under their code hash, one that a file holds with the same content is the file's, and each
+    /// is a vertex stage with no pixel partner of its own (`all_pairs` joins it where the interface fits).
+    #[test]
+    fn an_executable_vertex_object_is_a_stage_of_the_set_under_its_code_hash_and_a_files_equal_one_is_the_files() {
+        use super::super::ebootset::{EbootProgram, EbootSet, Proof};
+        let code = |first: u32| [first, 0xBF81_0000u32].iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+        let raw = |first: u32| RawStage { kind: BUNDLE_VERTEX, code: code(first), object: vertex_object(8, 2) };
+        let program = |at: u64, first: u32| EbootProgram { object_at: at, code_at: 0x9000 + at, raw: raw(first), proof: Proof::Slot };
+        let mut set = GameSet::default();
+        let in_files = set.add_stage(&raw(0xBF80_0001)).unwrap();
+        let e = EbootSet { graphics: vec![program(0x1000, 0xBF80_0002), program(0x2000, 0xBF80_0001)], ..Default::default() };
+        set.add_eboot(&e);
+        // The first is a new stage of the executable's, under the hash of its decoded words; the second is the file's.
+        assert_eq!((set.stages.len(), set.eboot.len(), set.eboot_in_files), (2, 1, 1));
+        let made = *set.eboot.iter().next().unwrap();
+        assert_ne!(made, in_files);
+        assert_eq!((set.stages[made].kind, set.stages[made].code_hash), (BUNDLE_VERTEX, hash_words(&[0xBF80_0002, 0xBF81_0000])));
+        assert!(set.vertex_only.contains(&made) && !set.vertex_only.contains(&in_files));
+        assert_eq!(set.file_stages(BUNDLE_VERTEX), 1);
+        // An object that does not read is counted by its name and makes no stage.
+        let mut bad = program(0x3000, 0xBF80_0003);
+        bad.raw.object[0x5a] = 1;
+        set.add_eboot(&EbootSet { graphics: vec![bad], ..Default::default() });
+        assert_eq!((set.stages.len(), set.refused.get("object_stage_kind").copied()), (2, Some(1)));
+    }
+
+    /// Research probe (ignored; `DS_R4_GAME` names the game's folder): the executable's built-in programs and the three game files
+    /// the whole set refuses, as lines `R4 ...` for the coverage round that reads them.
+    #[test]
+    #[ignore = "reads the game's files, named by DS_R4_GAME"]
+    fn r4_probe() {
+        let game = std::path::PathBuf::from(std::env::var("DS_R4_GAME").expect("DS_R4_GAME"));
+        let eboot = super::super::ebootset::read(&game);
+        println!("R4 EBOOT compute={} graphics={} unresolved={} layout_only={} unread={:?}", eboot.programs.len(), eboot.graphics.len(), eboot.unresolved, eboot.layout_only, eboot.unread);
+        for g in &eboot.graphics {
+            match Stage::from_raw(&g.raw) {
+                Ok(s) => println!("R4 EBOOT_GFX object_at={:#x} code_at={:#x} kind={} code_hash={:016x} words={} code_bytes={}", g.object_at, g.code_at, s.kind, s.code_hash, s.code.len(), g.raw.code.len()),
+                Err(name) => println!("R4 EBOOT_GFX object_at={:#x} code_at={:#x} refused={name}", g.object_at, g.code_at),
+            }
+        }
+        let mut seen = BTreeMap::<(String, u16), u32>::new();
+        for p in &eboot.programs {
+            match compute_capture(&p.raw) {
+                Ok(cap) => {
+                    let regs = super::super::compute::ComputeRegs::read(&cap.header).unwrap();
+                    let insts = rdna::decode_program(&cap.code).unwrap();
+                    for i in &insts {
+                        *seen.entry((format!("{:?}", i.enc), i.op)).or_default() += 1;
+                    }
+                    println!("R4 EBOOT_CS code_hash={:016x} words={} insts={} threads={:?} user_sgprs={} lds_dwords={} rsrc2={:#x}", cap.code_hash, cap.code.len(), insts.len(), regs.num_thread, regs.user_sgprs(), regs.lds_dwords(), regs.rsrc2);
+                }
+                Err(name) => println!("R4 EBOOT_CS refused={name} object_at={:#x}", p.object_at),
+            }
+        }
+        for ((enc, op), n) in &seen {
+            println!("R4 EBOOT_OP {enc} {op} {n}");
+        }
+        let (mut files, mut refused) = (0u32, 0u32);
+        wholeset_scan_for_probe(&game, &mut files, &mut refused);
+        println!("R4 FILES scanned={files} refused_programs={refused}");
+    }
+
+    fn wholeset_scan_for_probe(game: &Path, files: &mut u32, refused: &mut u32) {
+        let mut shown = BTreeSet::new();
+        *files = scan(game, |folder, bytes| {
+            let Ok(stages) = read_bundle(bytes) else { return };
+            for raw in &stages {
+                if raw.kind == BUNDLE_COMPUTE {
+                    continue;
+                }
+                if let Err(name) = ObjectView::parse(raw.kind, &raw.object, &raw.code) {
+                    if matches!(name, "stage_not_graphics" | "object_stage_kind") && shown.insert((raw.kind, raw.code.len(), raw.object.len())) {
+                        *refused += 1;
+                        println!("R4 FILE_REFUSED {name} folder={folder} stage_number={} object_stage_byte={:?} object_bytes={} code_bytes={} code_hash={:016x}",
+                            raw.kind, raw.object.get(0x5a), raw.object.len(), raw.code.len(), hash_words(&raw.code.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect::<Vec<_>>()));
+                    }
+                }
+            }
+        }).unwrap_or(0);
     }
 
     #[test]

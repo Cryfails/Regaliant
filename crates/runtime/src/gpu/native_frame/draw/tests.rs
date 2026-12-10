@@ -33,9 +33,22 @@ struct FakeDev {
     joins: Rc<Cell<bool>>,
     /// The device's maxFramebufferWidth and maxFramebufferHeight.
     max_fb: Rc<Cell<u32>>,
+    /// `DrawDevice::rendering_open`: whether the instance the device began is still open (a live engine ends one from outside the lane).
+    open: Rc<Cell<bool>>,
+    /// What `DrawDevice::draw_start` answers.
+    start: Rc<Cell<Option<&'static str>>>,
 }
 
 impl DrawDevice for FakeDev {
+    fn rendering_open(&self, _cb: vk::CommandBuffer) -> bool {
+        self.open.get()
+    }
+    fn draw_start(&mut self) -> Result<(), &'static str> {
+        match self.start.get() {
+            Some(n) => Err(n),
+            None => Ok(()),
+        }
+    }
     fn null_descriptors(&self) -> bool {
         true
     }
@@ -185,7 +198,13 @@ impl Stages for FakeStages {
 /// A recorder whose command buffer the test can change, noting every use.
 struct Rec {
     cb: Rc<RefCell<u64>>,
+    /// `Recorder::recording`: another number each time a batch's command buffer is begun again.
+    recording: Rc<Cell<u64>>,
+    /// The next this many image uses close the batch (another command buffer, another recording), as another queue's image wait does.
+    splits: Rc<Cell<u32>>,
     log: Log,
+    /// The uses declared since the last `cmd()`: a split carries them into the new batch (as `SpineRecorder::carry` does).
+    pending: Vec<String>,
     /// What `would_barrier` answers.
     barrier: Rc<Cell<bool>>,
     /// What a read back returns (the bytes from its start; the rest 0); None: the read back fails.
@@ -194,16 +213,34 @@ struct Rec {
 
 impl Recorder for Rec {
     fn cmd(&mut self) -> vk::CommandBuffer {
+        self.pending.clear();
         vk::CommandBuffer::from_raw(*self.cb.borrow())
     }
     fn buffer_use(&mut self, b: BufRef, u: Use) {
-        self.log.borrow_mut().push(format!("use buffer {:#x}+{:#x} {u:?}", b.offset, b.len));
+        let line = format!("use buffer {:#x}+{:#x} {u:?}", b.offset, b.len);
+        self.log.borrow_mut().push(line.clone());
+        self.pending.push(line);
     }
     fn would_barrier(&self, _b: BufRef, _u: Use) -> bool {
         self.barrier.get()
     }
+    fn recording(&self) -> u64 {
+        self.recording.get()
+    }
     fn image_use(&mut self, image: vk::Image, _aspect: vk::ImageAspectFlags, u: Use) {
-        self.log.borrow_mut().push(format!("use image {} {u:?}", image.as_raw()));
+        if self.splits.get() > 0 {
+            self.splits.set(self.splits.get() - 1);
+            *self.cb.borrow_mut() += 10;
+            self.recording.set(self.recording.get() + 1);
+            self.log.borrow_mut().push("batch closed".into());
+            // (The recorder declares the command's earlier uses again in the new batch, before this one.)
+            for l in self.pending.clone() {
+                self.log.borrow_mut().push(l);
+            }
+        }
+        let line = format!("use image {} {u:?}", image.as_raw());
+        self.log.borrow_mut().push(line.clone());
+        self.pending.push(line);
     }
     fn cp_write(&mut self, _dst: BufRef, _words: &[u32]) -> Result<(), &'static str> {
         Ok(())
@@ -289,6 +326,8 @@ struct Imgs {
     stencil_words: Vec<u32>,
     /// What the lane told the store about writes: ("written" | "refused", base).
     writes: Vec<(&'static str, u64)>,
+    /// What the lane told the store a write proved (`mark_written_cover`): (base, the layers, the proof).
+    covers: Vec<(u64, (u32, u32), crate::gpu::native_frame::images::Must)>,
     /// The frame-start holes of targets: (base, name).
     start: Vec<(u64, &'static str)>,
     /// Surfaces whose contents nothing proved: (base, the refusal name).
@@ -360,12 +399,16 @@ impl seam::ImageStore for Imgs {
     fn refused_write(&mut self, base: u64) {
         self.writes.push(("refused", base));
     }
+    fn mark_written_cover(&mut self, base: u64, _lo: u32, _hi: u32, layers: (u32, u32), must: crate::gpu::native_frame::images::Must) {
+        self.covers.push((base, layers, must));
+        self.writes.push(("written", base));
+    }
     fn unproven_contents(&self, base: u64, lo: u32, _hi: u32, _layers: (u32, u32)) -> Option<(&'static str, u32)> {
         self.unproven.iter().find(|(b, _)| *b == base).map(|(_, n)| (*n, lo))
     }
     fn start_holes(&self, base: u64) -> Vec<Hole> {
         let area = Some(Area { surface: base, x: 0, y: 0, w: 3840, h: 2160 });
-        self.start.iter().filter(|(b, _)| *b == base).map(|(b, n)| Hole { name: n.to_string(), addr: *b, at: None, area, detail: None }).collect()
+        self.start.iter().filter(|(b, _)| *b == base).map(|(b, n)| Hole { name: n.to_string(), addr: *b, at: None, area, detail: None, span: None }).collect()
     }
 }
 
@@ -415,6 +458,7 @@ fn program(bindings: Vec<(GfxStage, CsBinding)>, pixel: bool) -> Arc<GraphicsPro
         storage_images: Vec::new(),
         compare_samplers: Vec::new(),
         ps_early_tests: false,
+        denorm32_left: [false; 2],
         push: true,
         mrt: [None; 8],
         objects: None,
@@ -464,6 +508,10 @@ struct Rig {
     joins: Rc<Cell<bool>>,
     /// What `DrawDevice::max_framebuffer` answers (both limits).
     max_fb: Rc<Cell<u32>>,
+    /// `DrawDevice::rendering_open`, `DrawDevice::draw_start`, and the recorder's batch splits (`Rec::splits`).
+    open: Rc<Cell<bool>>,
+    start: Rc<Cell<Option<&'static str>>>,
+    splits: Rc<Cell<u32>>,
     /// INDEX_BASE, INDEX_BUFFER_SIZE and the SET_BASE of draw arguments, as the reader holds them.
     index_base: u64,
     index_count: u32,
@@ -487,16 +535,17 @@ fn rig() -> Rig {
     let count_feature = Rc::new(Cell::new(true));
     let joins = Rc::new(Cell::new(false));
     let max_fb = Rc::new(Cell::new(16384u32));
+    let (open, start, splits) = (Rc::new(Cell::new(true)), Rc::new(Cell::new(None)), Rc::new(Cell::new(0u32)));
     Rig {
-        lane: DrawLane::new(Box::new(FakeDev { log: log.clone(), uploads: uploads.clone(), storage_align: 256, indirect: indirect.clone(), args_at: 0, count_feature: count_feature.clone(), joins: joins.clone(), max_fb: max_fb.clone() }), Box::new(FakeStages(script.clone(), instance.clone()))),
+        lane: DrawLane::new(Box::new(FakeDev { log: log.clone(), uploads: uploads.clone(), storage_align: 256, indirect: indirect.clone(), args_at: 0, count_feature: count_feature.clone(), joins: joins.clone(), max_fb: max_fb.clone(), open: open.clone(), start: start.clone() }), Box::new(FakeStages(script.clone(), instance.clone()))),
         log: log.clone(),
         uploads,
         script,
         cb: cb.clone(),
         arena: Spy { inner: OneRun { base: 0x10_0000, bytes: vec![0; 0x4000], save_holes: Vec::new() }, reads: Default::default(), gpu_written: Vec::new(), stamp: Cell::new(1), rewrites: Default::default(), vers: Vec::new() },
-        rec: Rec { cb, log: log.clone(), barrier: barrier.clone(), readback: None },
+        rec: Rec { cb, recording: Rc::new(Cell::new(1)), splits: splits.clone(), log: log.clone(), pending: Vec::new(), barrier: barrier.clone(), readback: None },
         holes: HoleList::default(),
-        imgs: Imgs { log, fail_texture: None, depth_words: Vec::new(), stencil_words: Vec::new(), writes: Vec::new(), start: Vec::new(), unproven: Vec::new() },
+        imgs: Imgs { log, fail_texture: None, depth_words: Vec::new(), stencil_words: Vec::new(), writes: Vec::new(), covers: Vec::new(), start: Vec::new(), unproven: Vec::new() },
         store: Store(Ok(program(vec![], true))),
         unrun: Unrun::default(),
         live: false,
@@ -506,6 +555,9 @@ fn rig() -> Rig {
         count_feature,
         joins,
         max_fb,
+        open,
+        start,
+        splits,
         index_base: 0,
         index_count: 0,
         draw_indirect_base: 0,
@@ -562,8 +614,8 @@ fn set(r: &mut Regs, a: u32, v: u32) {
 fn regs_with(base: u64) -> Regs {
     let mut r = Regs::new();
     r.set(Space::Uc, 0x242, 4);
-    // PA_CL_VTE_CNTL: the viewport transform on.
-    set(&mut r, 0x28818, 0x3F);
+    // PA_CL_VTE_CNTL: the viewport transform on (bits 0-5) and VTX_W0_FMT (bit 10), which the raster state table holds at 1.
+    set(&mut r, 0x28818, 0x43F);
     for (a, v) in [(0x2843C, 1920.0f32), (0x28440, 1920.0), (0x28444, 1080.0), (0x28448, 1080.0), (0x2844C, 1.0), (0x28450, 0.0)] {
         set(&mut r, a, v.to_bits());
     }
@@ -582,6 +634,16 @@ fn regs_with(base: u64) -> Regs {
     set(&mut r, 0x28C70, (5 << 2) | (7 << 8));
     set(&mut r, 0x28EC0, ((3840 - 1) << 14) | (2160 - 1));
     set(&mut r, 0x28EE0, 27 << 14);
+    // VGT_SHADER_STAGES_EN of the saved draws (PRIMGEN_EN and PRIMGEN_PASSTHRU_EN: the merged NGG stage, no tessellation or geometry
+    // stage) and VGT_GS_OUT_PRIM_TYPE TRISTRIP for the triangle list: the form `vgt::gate` draws.
+    set(&mut r, 0x28B54, 0x0200_2000);
+    set(&mut r, 0x28A6C, 2);
+    // The raster state table (`drawstate::raster_registers`): PA_SU_VTX_CNTL.PIX_CENTER (bit 0) held at 1 and the four guard band
+    // factors at 1.0 (the factors that keep the viewport's whole extent).
+    set(&mut r, 0x28BE4, 1);
+    for a in [0x28BE8, 0x28BEC, 0x28BF0, 0x28BF4] {
+        set(&mut r, a, 1f32.to_bits());
+    }
     r
 }
 
@@ -641,6 +703,7 @@ fn io(code_hash: u64, bindings: Vec<tr::Binding>, resources: Vec<Resolved>) -> S
         mrt_at: [0; 8],
         mrt_count: 0,
         fmt: Default::default(),
+        cover: Default::default(),
     }
 }
 
@@ -652,7 +715,11 @@ fn named(stage: GfxStage, res: u32, kind: BindKind) -> (GfxStage, CsBinding) {
 fn textured(texture_word: u32, buffer_at: u64) -> (StageIo, Option<StageIo>, Vec<(GfxStage, CsBinding)>) {
     let mut vs = io(0xaa, vec![bind(0, BindingKind::SgprData), bind(1, BindingKind::Buffer(0))], vec![vsharp(buffer_at, 64)]);
     vs.sgpr_pc = Some(0);
-    let ps = io(0xbb, vec![bind(2, BindingKind::SgprData), bind(3, BindingKind::Image(0)), bind(4, BindingKind::Sampler(1))], vec![tsharp(texture_word), Resolved::Sampler([2, 0, 0, 0])]);
+    let mut ps = io(0xbb, vec![bind(2, BindingKind::SgprData), bind(3, BindingKind::Image(0)), bind(4, BindingKind::Sampler(1))], vec![tsharp(texture_word), Resolved::Sampler([2, 0, 0, 0])]);
+    // The draw cover proof (`coverproof`) of the stand-in stages: the big triangle of three vertices over the viewport, and a pixel
+    // stage that kills nothing, so a draw of the rig covers what its scissor and viewport bound (a stage with no proof is `Deferred`).
+    vs.cover = StageCover::Vertex(Ok(Arc::new(coverproof::tests::big_triangle())));
+    ps.cover = StageCover::Pixel(Ok(()));
     let named = vec![named(GfxStage::Vertex, 0, BindKind::Buffer), named(GfxStage::Pixel, 0, BindKind::Image), named(GfxStage::Pixel, 1, BindKind::Sampler)];
     (vs, Some(ps), named)
 }
@@ -848,6 +915,66 @@ fn a_draw_with_other_targets_ends_the_instance_and_begins_another() {
     let end0 = log.iter().position(|l| l.starts_with("end")).unwrap();
     let begin1 = log.iter().rposition(|l| l.starts_with("begin")).unwrap();
     assert!(end0 < begin1);
+}
+
+#[test]
+fn a_batch_that_closes_while_the_uses_are_declared_has_the_draw_recorded_in_the_new_one() {
+    // F1 of the live plan: an image use that waits on another queue closes the batch; the draw must be recorded into the batch that is open
+    // after the uses, not into the (ended) one it took first.
+    let mut r = rig();
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    r.splits.set(1);
+    assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Done);
+    r.close();
+    let log = r.take();
+    assert_eq!(count(&log, "batch closed"), 1, "{log:#?}");
+    // (The first use is the one that waited: nothing was declared before it, so there is nothing to carry.)
+    assert_eq!(log.iter().filter(|l| l.starts_with("use image")).count(), 2, "{log:#?}");
+    let closed = log.iter().position(|l| l == "batch closed").unwrap();
+    let begin = log.iter().position(|l| l.starts_with("begin")).unwrap();
+    assert!(closed < begin, "the instance begins after the close: {log:#?}");
+    assert!(log.iter().any(|l| l.starts_with("begin cb11 ")), "the rendering instance is in the new command buffer: {log:#?}");
+    assert!(!log.iter().any(|l| l.starts_with("state cb1 ") || l.starts_with("draw cb1 ") || l.starts_with("end cb1 ")), "nothing is recorded into the old one: {log:#?}");
+}
+
+#[test]
+fn a_batch_that_closes_again_carries_the_uses_again_and_the_draw_is_recorded_in_the_last_batch() {
+    let mut r = rig();
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    // Two image uses (the texture and the colour target), both wait: the batch closes at each, the second carries the first.
+    r.splits.set(2);
+    assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Done);
+    r.close();
+    let log = r.take();
+    assert_eq!(count(&log, "batch closed"), 2, "{log:#?}");
+    assert_eq!(log.iter().filter(|l| l.starts_with("use image")).count(), 3, "the texture is declared again with the second close: {log:#?}");
+    assert!(log.iter().any(|l| l.starts_with("begin cb21 ")), "the instance is in the last batch: {log:#?}");
+    assert!(!log.iter().any(|l| l.starts_with("draw cb1 ") || l.starts_with("draw cb11 ")), "{log:#?}");
+}
+
+#[test]
+fn a_rendering_instance_ended_from_outside_the_lane_is_not_joined() {
+    // F2: a CP operation, a barrier or a batch end ended the instance (`DrawDevice::rendering_open`): the next draw begins another, it is
+    // not recorded into the dead one.
+    let mut r = rig();
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    let regs = regs_with(0x10d0980000);
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    r.open.set(false);
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    r.close();
+    let log = r.take();
+    assert_eq!(count(&log, "begin"), 2, "{log:#?}");
+}
+
+#[test]
+fn a_device_that_cannot_start_a_draw_refuses_it_by_name_before_anything_is_recorded() {
+    let mut r = rig();
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    r.start.set(Some("draw_ring_full"));
+    assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Skip("draw_ring_full"));
+    let log = r.take();
+    assert!(!log.iter().any(|l| l.starts_with("begin") || l.starts_with("draw") || l.starts_with("use ")), "{log:#?}");
 }
 
 #[test]
@@ -1478,6 +1605,11 @@ fn regs_with_depth(color: u64, dctl: u32, stencil: bool) -> Regs {
     set(&mut r, 0x28068, (DEPTH_BASE >> 40) as u32);
     set(&mut r, 0x2804C, (0x1102790000u64 >> 8) as u32);
     set(&mut r, 0x2806C, (0x1102790000u64 >> 40) as u32);
+    // The write bases are the read bases (DB_Z_WRITE_BASE, DB_STENCIL_WRITE_BASE and their HI words; `targets::decode`).
+    set(&mut r, 0x28050, (DEPTH_BASE >> 8) as u32);
+    set(&mut r, 0x28070, (DEPTH_BASE >> 40) as u32);
+    set(&mut r, 0x28054, (0x1102790000u64 >> 8) as u32);
+    set(&mut r, 0x28074, (0x1102790000u64 >> 40) as u32);
     set(&mut r, 0x28430, 0x00FF_00FF);
     set(&mut r, 0x28434, 0x00FF_00FF);
     set(&mut r, 0x2842C, 0x11);
@@ -1802,7 +1934,9 @@ fn a_depth_only_draw_has_no_colour_attachment_and_no_pixel_stage() {
     set(&mut regs, 0x2801C, (511 << 16) | 1023);
     set(&mut regs, 0x28048, (0x1102590000u64 >> 8) as u32);
     set(&mut regs, 0x28068, (0x1102590000u64 >> 40) as u32);
-    set(&mut regs, 0x28818, 0x3F);
+    set(&mut regs, 0x28050, (0x1102590000u64 >> 8) as u32);
+    set(&mut regs, 0x28070, (0x1102590000u64 >> 40) as u32);
+    set(&mut regs, 0x28818, 0x43F);
     for (a, v) in [(0x2843C, 512.0f32), (0x28440, 512.0), (0x28444, 256.0), (0x28448, 256.0)] {
         set(&mut regs, a, v.to_bits());
     }
@@ -2301,7 +2435,7 @@ fn offset_2_refuses_what_it_cannot_prove_by_name() {
     assert_eq!(r.offset2(&index_regs(1), 64, 0, 6), Verdict::Skip(refusal::INDEX_BASE_MISALIGNED));
     assert_eq!(r.offset2(&index_regs(0), 64, 0, 6), Verdict::Done);
     r.index_base = INDEX_AT;
-    assert_eq!(r.draw(&index_regs(0), op::DRAW_INDEX_OFFSET_2, &[64, 0, 6, 2], 1, false), Verdict::Skip(refusal::DRAW_INITIATOR));
+    assert_eq!(r.draw(&index_regs(0), op::DRAW_INDEX_OFFSET_2, &[64, 0, 6, 2], 1, false), Verdict::Skip("draw_initiator_unsupported:source_select"));
     // One instance and no predicate, as for DRAW_INDEX_AUTO.
     assert_eq!(r.draw(&index_regs(0), op::DRAW_INDEX_OFFSET_2, &[64, 0, 6, 0], 2, false), Verdict::Done);
     assert_eq!(r.draw(&index_regs(0), op::DRAW_INDEX_OFFSET_2, &[64, 0, 6, 0], 1, true), Verdict::Skip(refusal::DRAW_PREDICATED));
@@ -2318,7 +2452,7 @@ fn draw_index_2_is_the_offset_draw_over_the_index_base_it_carries() {
     // A count past the max size, a base that is not a multiple of the index width, and a draw initiator that is not the plain one.
     assert_eq!(r.draw(&regs, op::DRAW_INDEX_2, &[4, lo, hi, 6, 0], 1, false), Verdict::Skip(refusal::INDEX_PAST_MAX_SIZE));
     assert_eq!(r.draw(&regs, op::DRAW_INDEX_2, &[64, lo + 1, hi, 6, 0], 1, false), Verdict::Skip(refusal::INDEX_BASE_MISALIGNED));
-    assert_eq!(r.draw(&regs, op::DRAW_INDEX_2, &[64, lo, hi, 6, 2], 1, false), Verdict::Skip(refusal::DRAW_INITIATOR));
+    assert_eq!(r.draw(&regs, op::DRAW_INDEX_2, &[64, lo, hi, 6, 2], 1, false), Verdict::Skip("draw_initiator_unsupported:source_select"));
     // No indices: nothing to draw, nothing refused.
     assert_eq!(r.draw(&regs, op::DRAW_INDEX_2, &[64, lo, hi, 0, 0], 1, false), Verdict::Done);
 }
@@ -2456,8 +2590,8 @@ fn indirect_packets_that_name_registers_or_flags_native_does_not_issue_refuse() 
     for payload in [[0x40, 1, 0, 0], [0x40, 0x10000, 0, 0], [0x40, 0, 4, 0]] {
         assert_eq!(r.draw(&regs, op::DRAW_INDEX_INDIRECT, &payload, 1, false), Verdict::Skip(refusal::INDIRECT_SGPR_LOCS), "{payload:?}");
     }
-    assert_eq!(r.draw(&regs, op::DRAW_INDEX_INDIRECT, &[0x40, 0, 0, 2], 1, false), Verdict::Skip(refusal::DRAW_INITIATOR));
-    assert_eq!(r.draw(&regs, op::DRAW_INDIRECT, &[0x40, 0, 0, 0], 1, false), Verdict::Skip(refusal::DRAW_INITIATOR));
+    assert_eq!(r.draw(&regs, op::DRAW_INDEX_INDIRECT, &[0x40, 0, 0, 2], 1, false), Verdict::Skip("draw_initiator_unsupported:source_select"));
+    assert_eq!(r.draw(&regs, op::DRAW_INDIRECT, &[0x40, 0, 0, 0], 1, false), Verdict::Skip("draw_initiator_unsupported:source_select"));
     for (flags, name) in [
         (1, refusal::INDIRECT_SGPR_LOCS),
         (1 << 28, refusal::INDIRECT_SGPR_LOCS),
@@ -3027,6 +3161,55 @@ fn a_reading_draw_inside_what_an_earlier_draw_overwrote_is_not_refused() {
     assert_eq!(r.auto(&regs), Verdict::Skip(refusal::TARGET_READ));
 }
 
+/// What a draw told the image store it proved (`coverproof`), by the first layer of its view.
+fn proved_covers(r: &Rig, base: u64) -> Vec<((u32, u32), crate::gpu::native_frame::images::Must)> {
+    r.imgs.covers.iter().filter(|(b, _, _)| *b == base).map(|(_, l, m)| (*l, *m)).collect()
+}
+
+#[test]
+fn a_draw_the_proof_covers_tells_the_store_its_rectangle_and_one_it_cannot_prove_tells_it_nothing() {
+    use crate::gpu::native_frame::images::Must;
+    let base = 0x10d0980000;
+    // The rig's stages are the big triangle over the viewport: the scissor's rectangle is proved, of the view's first layer.
+    let mut r = rig();
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    let mut regs = regs_with(base);
+    set(&mut regs, 0x28204, (10 << 16) | 20);
+    set(&mut regs, 0x28208, (90 << 16) | 100);
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    assert_eq!(proved_covers(&r, base), [((0, 1), Must::Rect { rect: (20, 10, 100, 90), extent: (0, 0) })]);
+    // Blend on: the old contents are read, nothing is overwritten and nothing is proved.
+    let mut r = rig();
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    let mut regs = regs_with(base);
+    blend_on(&mut regs);
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    assert_eq!(proved_covers(&r, base), [((0, 1), Must::Nothing)]);
+    // Only red written: the same.
+    let mut r = rig();
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    let mut regs = regs_with(base);
+    set(&mut regs, 0x28238, 0x1);
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    assert_eq!(proved_covers(&r, base), [((0, 1), Must::Nothing)]);
+    // A stage with no proof (the stand-in of a draw known only by its analysis): touched, proving nothing.
+    let mut r = rig();
+    let (mut vs, ps, named) = textured(0x1000, 0x10_0100);
+    vs.cover = StageCover::Deferred;
+    *r.script.borrow_mut() = Some(Ok((vs, ps)));
+    r.store = Store(Ok(program(named, true)));
+    assert_eq!(r.auto(&regs_with(base)), Verdict::Done);
+    assert_eq!(proved_covers(&r, base), [((0, 1), Must::Nothing)]);
+    // A pixel stage the proof refused: the same.
+    let mut r = rig();
+    let (vs, mut ps, named) = textured(0x1000, 0x10_0100);
+    ps.as_mut().unwrap().cover = StageCover::Pixel(Err(coverproof::name::PS_EXEC));
+    *r.script.borrow_mut() = Some(Ok((vs, ps)));
+    r.store = Store(Ok(program(named, true)));
+    assert_eq!(r.auto(&regs_with(base)), Verdict::Done);
+    assert_eq!(proved_covers(&r, base), [((0, 1), Must::Nothing)]);
+}
+
 #[test]
 fn an_earlier_overwrite_of_a_smaller_scissor_does_not_cover() {
     let base = 0x10d0980000;
@@ -3080,6 +3263,8 @@ fn depth_regs(base: u64, stencil: bool) -> Regs {
     set(&mut r, 0x2801C, ((2160 - 1) << 16) | (3840 - 1));
     set(&mut r, 0x28048, (base >> 8) as u32);
     set(&mut r, 0x28068, (base >> 40) as u32);
+    set(&mut r, 0x28050, (base >> 8) as u32);
+    set(&mut r, 0x28070, (base >> 40) as u32);
     r
 }
 
@@ -4229,4 +4414,46 @@ fn a_fetch_is_proven_for_the_prt_zero_only_as_a_sampler_fetch_with_the_bit_and_n
     // A query of the size or the lod fetches no texel.
     assert_eq!(prt_fetch(Some("image_get_resinfo"), 1 << 16, false), PrtFetch::NoTexel);
     assert_eq!(prt_fetch(Some("image_get_lod"), 0, false), PrtFetch::NoTexel);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Round R9: the hardware stages and the draw initiator (`vgt`)
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn a_draw_under_stage_registers_the_engine_has_no_form_for_refuses_by_name() {
+    let mut r = rig();
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    let regs = regs_with(0x10d0980000);
+    // The registers of the saved draws, a size field at another value, and the index type register's disable-packing bit: drawn.
+    let mut sized = regs.clone();
+    set(&mut sized, 0x28A44, !0);
+    sized.set(Space::Uc, 0x243, 1 << 14);
+    assert_eq!(r.draw(&regs, op::DRAW_INDEX_AUTO, &[3, 2], 1, false), Verdict::Done);
+    assert_eq!(r.draw(&sized, op::DRAW_INDEX_AUTO, &[3, 2], 1, false), Verdict::Done);
+    // A geometry stage, a tessellation stage, the primitive generator off, stream output buffers, stereo, a primitive class that is
+    // not the draw's: each a named refusal and the draw is not recorded.
+    let refuse = |r: &mut Rig, f: &dyn Fn(&mut Regs), name: &'static str| {
+        let mut x = regs.clone();
+        f(&mut x);
+        assert_eq!(r.draw(&x, op::DRAW_INDEX_AUTO, &[3, 2], 1, false), Verdict::Skip(name));
+    };
+    refuse(&mut r, &|x| set(x, 0x28B54, 0x0200_2000 | 1 << 5), "vgt_stage_unsupported:gs_en");
+    refuse(&mut r, &|x| set(x, 0x28B54, 0x0200_2000 | 1 << 2), "vgt_stage_unsupported:hs_en");
+    refuse(&mut r, &|x| set(x, 0x28B54, 0x0200_0000), "vgt_stage_unsupported:primgen_off");
+    refuse(&mut r, &|x| set(x, 0x28B98, 1), "vgt_state_unproven:VGT_STRMOUT_BUFFER_CONFIG");
+    refuse(&mut r, &|x| { x.set(Space::Uc, (0x3097C - 0x30000) / 4, 1 << 8); }, "vgt_state_unproven:GE_STEREO_CNTL");
+    refuse(&mut r, &|x| set(x, 0x28A6C, 0), super::vgt::OUT_PRIM_DIFFERS);
+    // DRAW_INDEX_AUTO's draw initiator is the plain auto-index form: another source, or a set field, is named.
+    for (initiator, name) in [(0, "source_select"), (1, "source_select"), (2 | 0x40, "use_opaque"), (2 | 0x20, "not_eop"), (2 | 4, "major_mode")] {
+        let want = match name {
+            "source_select" => "draw_initiator_unsupported:source_select",
+            "use_opaque" => "draw_initiator_unsupported:use_opaque",
+            "not_eop" => "draw_initiator_unsupported:not_eop",
+            _ => "draw_initiator_unsupported:major_mode",
+        };
+        assert_eq!(r.draw(&regs, op::DRAW_INDEX_AUTO, &[3, initiator], 1, false), Verdict::Skip(want));
+    }
+    // A packet without its initiator word is no draw of the form.
+    assert_eq!(r.draw(&regs, op::DRAW_INDEX_AUTO, &[3], 1, false), Verdict::Skip(refusal::DRAW_OPCODE_UNSUPPORTED));
 }

@@ -117,12 +117,18 @@ impl NativeImages {
     /// `HashMap::insert` of a surface, noted for the registry's index.
     pub(super) fn surf_insert(&mut self, base: u64, e: Entry) -> Option<Entry> {
         self.surf_epoch += 1;
+        if self.ledger.log_on {
+            self.ledger.log_removal(base, format!("surf_insert: image {:?} {}x{} pending {:?} created_holes {} incomplete {} native_made {} prior_shape_wrote {}", e.format, e.width, e.height, e.pending, e.created_holes, e.incomplete, e.native_made, e.prior_shape_wrote));
+        }
         self.surfaces.insert(base, e)
     }
 
     /// `HashMap::remove` of a surface, noted for the registry's index.
     pub(super) fn surf_remove(&mut self, base: &u64) -> Option<Entry> {
         self.surf_epoch += 1;
+        if self.ledger.log_on && self.surfaces.contains_key(base) {
+            self.ledger.log_removal(*base, "surf_remove: the image leaves the store (park, retire or take)".to_string());
+        }
         self.surfaces.remove(base)
     }
 
@@ -214,7 +220,7 @@ impl NativeImages {
             return Verdict::Refuse(name::IMAGE_GUEST_FORMAT);
         }
         // Contents the image holds must be proven (a command that ran wrote them, or the save does), as for any read of them.
-        if let Some((n, _)) = self.ledger.unproven(base, 0, e.levels.saturating_sub(1), (layer, 1), e.created_holes, e.incomplete) {
+        if let Some((n, _)) = self.ledger.unproven(base, 0, e.levels.saturating_sub(1), (layer, 1), e.holes(), e.incomplete) {
             return Verdict::Refuse(n);
         }
         // A level no upload and no command filled holds nothing of the memory's: it is not synced, and so the memory is not the image's.
@@ -351,7 +357,7 @@ impl NativeImages {
         let hi = lo.saturating_add(len);
         let n = self.readers.borrow().iter().filter(|&&(a, b)| a > lo && a < hi && b > lo).count();
         if n > 0 {
-            io.holes.hole(Hole { name: name::IMAGE_GUEST_READ_BEFORE_REGISTERED.to_string(), addr: base, at: None, area: Some(Area { surface: base, x: 0, y: 0, w: e.width, h: e.height }), detail: Some(n.min(u32::MAX as usize) as u32) });
+            io.holes.hole(Hole { name: name::IMAGE_GUEST_READ_BEFORE_REGISTERED.to_string(), addr: base, at: None, area: Some(Area { surface: base, x: 0, y: 0, w: e.width, h: e.height }), detail: Some(n.min(u32::MAX as usize) as u32), span: None });
         }
     }
 
@@ -606,11 +612,13 @@ mod tests {
             last: None,
             bound_writer: None,
             pending: Vec::new(),
+            deferred: Vec::new(),
             filled: (0, levels - 1),
             metadata: false,
             touched: 0,
             native_made: false,
             created_holes: false,
+            alias_holes: Default::default(),
             prior_shape_wrote: false,
             stale: false,
             incomplete: false,
@@ -692,10 +700,32 @@ mod tests {
         assert_eq!(Counts::get(&s.counts.queries), [2, 1, 1]);
         // Two layers judged by `verdicts`, and the owed query judged its layers too.
         assert!(Counts::get(&s.counts.verdicts)[1] >= 2 && Counts::get(&s.counts.verdicts)[0] == 0);
-        let line = s.fill_notes().pop().unwrap();
+        // (The sync line is found by its name: `fill_notes` ends with the t_resource_level_0 commands line when the counts are on.)
+        let line = s.fill_notes().into_iter().find(|l| l.starts_with("guest_syncs")).unwrap();
         assert!(line.contains("buffer readers asked 2, over a registered surface 1, owing 1;"), "{line}");
         s.counts.new_frame();
         assert_eq!(Counts::get(&s.counts.queries), [0; 3]);
+        done(s);
+    }
+
+    /// The census row `float_denorm32_device_choice` (G374): the modules a frame's draws and dispatches ran whose f32 denormals the device decides, once
+    /// each by handle, only when the census tool asked, from zero each frame.
+    #[test]
+    fn the_float_denorm32_row_counts_each_module_once_a_frame_and_only_when_asked() {
+        let row = |s: &NativeImages| s.census_names().into_iter().find(|(n, _)| *n == name::FLOAT_DENORM32_DEVICE_CHOICE).map(|(_, c)| c);
+        let (mut s, _a, _ss) = store(|_| {});
+        s.counts.on = false;
+        s.note_float_module(7);
+        assert_eq!(row(&s), None, "nothing is kept or printed unless the census tool asked");
+        s.counts.on = true;
+        assert_eq!(row(&s), Some(0), "the row is always printed when asked, with its count");
+        for h in [7, 7, 9, 7, 9] {
+            s.note_float_module(h);
+        }
+        assert_eq!(row(&s), Some(2), "two modules, however many commands ran them");
+        s.float_left.clear(); // (`begin_frame` does this with the other counts)
+        assert_eq!(row(&s), Some(0));
+        assert_eq!(name::FLOAT_DENORM32_DEVICE_CHOICE, "float_denorm32_device_choice");
         done(s);
     }
 

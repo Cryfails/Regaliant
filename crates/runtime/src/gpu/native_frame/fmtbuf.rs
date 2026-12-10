@@ -28,6 +28,36 @@ use ash::vk;
 use rdna::format::{self, Num};
 use rdna::translate::NumClass;
 
+/// The once-per-key log of refused texel buffers: a refusal is logged with its detail the first time its key (refusal name, V# format,
+/// DST_SEL, stride, accesses; not NUM_RECORDS, which is the range's size) is seen, and every later refusal of the key is counted. `repeats`
+/// hands the counts over at the end of a frame (each key's count since the last call, then zero). The refusal and the census counts are not
+/// touched. Cost: one key string and one map lookup per refused dispatch (the refusal path only); nothing on a dispatch that is not refused.
+#[derive(Default)]
+pub struct RefusalLog {
+    keys: std::collections::BTreeMap<String, (String, u64)>,
+}
+
+impl RefusalLog {
+    /// Notes one refusal; true when its key is new (the caller logs `detail` then).
+    pub fn note(&mut self, key: String, detail: &str) -> bool {
+        match self.keys.get_mut(&key) {
+            Some(e) => {
+                e.1 += 1;
+                false
+            }
+            None => {
+                self.keys.insert(key, (detail.to_string(), 0));
+                true
+            }
+        }
+    }
+
+    /// The keys refused again since the last call, with the repeat count of each (in key order); the counts start again.
+    pub fn repeats(&mut self) -> Vec<(String, u64)> {
+        self.keys.values_mut().filter(|e| e.1 > 0).map(|e| (e.0.clone(), std::mem::take(&mut e.1))).collect()
+    }
+}
+
 /// The refusal names of this file, and for each what serves the access now and what stays refused with its primary source (round 7 of
 /// lane vtx: no saved frame has a row under any of these names, `pint12f3` and `pvtx8` census; the rules below hold for any game).
 ///
@@ -45,6 +75,11 @@ use rdna::translate::NumClass;
 ///   5_6_5, 1_5_5_5, 4_4_4_4, 8_24 and 11_11_10 / 10_10_10_2 / 10_11_11 non-float layouts. The ISA's format table (RDNA 2 ISA, 8.1.8, "Buffer
 ///   Resource Descriptor", Format) lists their ids but its buffer text gives no conversion for them; Vulkan has no buffer format for them
 ///   (VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER is not a feature the specification requires of a block format).
+/// * `buffer_type_not_buffer` and `buffer_words_unmapped` (round R10, `v_sharp_fields`): a V# whose TYPE is not 0, or with a bit set that no source lists
+///   (the sources are on `refusal::TYPE_NOT_BUFFER` and `refusal::WORDS_UNMAPPED`). Read where the V# is read for a typed access (`texel_view`,
+///   `unpacked_ok`, `attribute_swizzle`) or for a swizzled layout (`swizzled_bytes`). A V# used only through untyped buffer accesses is decoded by
+///   the stage decode and the dispatch (`stagedecode.rs`, `compute.rs`, `draw.rs`), which another round owns: the call is listed as a gap.
+///   RESOURCE_LEVEL, CACHE_SWIZZLE and LLC_NOALLOC are read by `desc::Vsharp` and change nothing (their sources are on the accessors).
 /// * `buffer_swizzle_unsupported`, a DST_SEL of 2 or 3, which "0=0, 1=1, 4=R, 5=G, 6=B, 7=A" (Table 37, Dst_sel) does not define, and a swizzle
 ///   on a store (the ISA gives the store-format instructions no text on what DST_SEL does to the data written).
 /// * `buffer_swizzled_addressing` (round 9: SERVED where the stage reads its buffers by address; the name stays for a stage with no address
@@ -102,6 +137,13 @@ use rdna::translate::NumClass;
 ///   names above; `raw_ok` false: a stage with no address block or bind block, `fmtplan::refusal::VERTEX_INPUT_OVER_LIMIT`) keep the name.
 /// * `vertex_input_unavailable`: the device lacks `VK_EXT_vertex_input_dynamic_state` (shader objects need it).
 pub mod refusal {
+    /// A V# whose TYPE (bits 127:126) is not 0: RDNA2 ISA 8.1.8, Table 37, "Type: Value == 0 for buffer. Overlaps upper two bits of
+    /// four-bit TYPE field in 128-bit V# resource"; Mesa `gfx10-rsrc.json` `SQ_BUF_RSRC_WORD3` "must be 0". The words are an image's (a T#
+    /// of type 8 and up has bit 31 set), and no source gives a buffer with that value a meaning (`Vsharp::unmapped_field`).
+    pub const TYPE_NOT_BUFFER: &str = crate::gpu::desc::V_TYPE_NOT_BUFFER;
+    /// A V# with a bit set at 116:115 or 121 (word 3 bits 20:19 and 25): RDNA2 ISA Table 37 has no row there and Mesa `gfx10-rsrc.json`
+    /// (`SQ_BUF_RSRC_WORD3` and `_gfx103`) names none, so no source says what the bit asks for (`Vsharp::unmapped_field`).
+    pub const WORDS_UNMAPPED: &str = crate::gpu::desc::V_WORDS_UNMAPPED;
     pub const FORMAT_UNSUPPORTED: &str = "buffer_format_unsupported";
     pub const SWIZZLE_UNSUPPORTED: &str = "buffer_swizzle_unsupported";
     pub const SWIZZLED_ADDRESSING: &str = "buffer_swizzled_addressing";
@@ -406,6 +448,7 @@ pub fn swizzle_kind(v: &crate::gpu::desc::Vsharp) -> u32 {
 /// Refused by name: a stride that is not a multiple of 4 (`buffer_swizzled_stride`) and ADD_TID with no SWIZZLE_ENABLE under select 3
 /// (`buffer_add_tid_raw_units`).
 pub fn swizzled_bytes(v: &crate::gpu::desc::Vsharp, reach: Option<SwzReach>, wave: u32) -> Result<Option<u64>, &'static str> {
+    v_sharp_fields(v)?;
     let sw = v.swizzle_en();
     if sw && v.stride % 4 != 0 {
         return Err(refusal::SWIZZLED_STRIDE);
@@ -613,9 +656,19 @@ pub fn texel_binding_as(l: &Limits, storage: bool, m: &Mapped, stride: u32, offs
 /// The checks of a V# whose MTBUF loads take raw dwords and a standard unpack (`fmtplan::Form::Unpacked`): its layout is the linear one.
 /// Its DST_SEL is not read: an MTBUF load's DST_SEL is the identity (RDNA 2 ISA, Table 31, "TBUFFER_LOAD_FORMAT_*  instruction
 /// identity"), and a component its format lacks keeps the default a buffer format load gives. Cost: a few comparisons per draw and resource.
-pub fn unpacked_ok(_v: &crate::gpu::desc::Vsharp, _mine: &[&rdna::translate::fmtplan::UnpackFetch]) -> Result<(), &'static str> {
+pub fn unpacked_ok(v: &crate::gpu::desc::Vsharp, _mine: &[&rdna::translate::fmtplan::UnpackFetch]) -> Result<(), &'static str> {
     // (A swizzled V# is served by the swizzled side of the load: `mem::swz_branch`; its bound is the caller's, `swizzled_bytes`.)
-    Ok(())
+    v_sharp_fields(v)
+}
+
+/// The V# fields that make a descriptor not a buffer's or that no source lists: TYPE other than 0 (`refusal::TYPE_NOT_BUFFER`) and a bit at 116:115
+/// or 121 (`refusal::WORDS_UNMAPPED`). Cost: one shift and one mask test per V# the caller reads, where it prepares a stage's buffers
+/// (CPU, per binding of a draw or dispatch; nothing per element, lane or submission, and nothing on the GPU).
+pub fn v_sharp_fields(v: &crate::gpu::desc::Vsharp) -> Result<(), &'static str> {
+    match v.unmapped_field() {
+        Some(name) => Err(name),
+        None => Ok(()),
+    }
 }
 
 /// How a V#'s texel accesses reach memory (`texel_view`).
@@ -652,6 +705,7 @@ pub fn texel_view(
 ) -> Result<(TexelBind, NumClass, TexelInfo), &'static str> {
     // A swizzled V# has no view: a texel buffer view is a run of elements of the V#'s linear range. Its accesses take the raw route by device address,
     // which computes the swizzled address of each dword of the element (`mem::raw_texel_position`).
+    v_sharp_fields(v)?;
     let sw = swizzled(v);
     let own = mine.iter().find_map(|t| t.own_format);
     let used = mine.iter().map(|t| t.comps).max().unwrap_or(4);
@@ -916,6 +970,7 @@ pub fn bind_word_raw(class_word: Option<u32>, swizzle: u16, layout: u32, uncheck
 /// resource's bind block needs when an access is of `NumClass::Any` (the V#'s own format's class, which input the load reads).
 /// `v` is the V#.
 pub fn attribute_swizzle(v: &crate::gpu::desc::Vsharp, mine: &[&rdna::translate::fmtplan::AttrFetch]) -> Result<(u16, u8, Option<u32>), &'static str> {
+    v_sharp_fields(v)?;
     let used = mine.iter().filter(|a| a.own_format.is_none()).map(|a| a.comps).max();
     let Some(used) = used else { return Ok((0, 4, None)) };
     let m = map_used(u16::from(v.format), v.dst_sel, used)?;
@@ -957,6 +1012,21 @@ pub fn class_of(format: u16) -> Option<NumClass> {
 
 #[cfg(test)]
 mod tests {
+    /// A key logs once; a new key logs again; the repeats are counted and handed over once per frame; nothing is dropped.
+    #[test]
+    fn refusal_log_logs_a_key_once_and_counts_the_repeats() {
+        let mut log = RefusalLog::default();
+        assert!(log.note("a|1|0x688|4|load4".into(), "A"));
+        assert!(!log.note("a|1|0x688|4|load4".into(), "A"));
+        assert!(!log.note("a|1|0x688|4|load4".into(), "A"));
+        assert!(log.note("a|1|0x688|8|load4".into(), "B"), "a new stride is a new key");
+        assert!(log.note("b|1|0x688|4|load4".into(), "C"), "a new refusal name is a new key");
+        assert_eq!(log.repeats(), vec![("A".to_string(), 2)]);
+        assert!(log.repeats().is_empty(), "the counts start again");
+        assert!(!log.note("a|1|0x688|4|load4".into(), "A"), "a key seen in an earlier frame is not logged again");
+        assert_eq!(log.repeats(), vec![("A".to_string(), 1)]);
+    }
+
     use super::*;
 
     const SELS: [u16; 6] = [0, 1, 4, 5, 6, 7];
@@ -1508,6 +1578,133 @@ mod tests {
         assert_eq!(texel_view(&l, &all, &vsharp(74), &[&access(false, 3)], NumClass::Any, false, 12, 1200, 6).unwrap_err(), refusal::TEXEL_OFFSET_ALIGNMENT);
     }
 
+
+    /// desc-0155, desc-0157: a V# whose TYPE is not 0 or that has a bit set no source lists is a named refusal in every path that reads a V# for
+    /// a typed access or a swizzled layout; the three fields read and ignored (CACHE_SWIZZLE, RESOURCE_LEVEL, LLC_NOALLOC; desc-0128, desc-0149,
+    /// desc-0150) leave every answer of every one of those paths as it was.
+    #[test]
+    fn a_v_sharp_with_a_type_or_an_unlisted_bit_is_refused_by_name_and_the_ignored_fields_change_nothing() {
+        use rdna::translate::fmtplan::{AttrFetch, UnpackFetch};
+        let l = Limits::GUARANTEED;
+        let all = |_: vk::Format, _: vk::FormatFeatureFlags| true;
+        let none = |_: vk::Format, _: vk::FormatFeatureFlags| false;
+        let with = |w1: u32, w3: u32| {
+            let mut v = vsharp(56);
+            v.raw = [0x1000, w1, 1200, w3];
+            v
+        };
+        let attr = AttrFetch { pc: 0, res: 0, location: 0, class: NumClass::Any, comps: 4, instance: false, base: None, offset: 0, own_format: None };
+        let unpack = UnpackFetch { pc: 0, res: 0, unpack: rdna::translate::fmtplan::Unpack::Unorm8x4, comps: 4 };
+        // One answer per path, for a V# of these words.
+        let answer = |v: &crate::gpu::desc::Vsharp| {
+            let (a, b, c) = (v_sharp_fields(v), unpacked_ok(v, &[&unpack]), attribute_swizzle(v, &[&attr]).map(|_| ()));
+            let view = texel_view(&l, &all, v, &[&access(false, 4)], NumClass::Any, false, 4, 400, 0).map(|r| (r.1, r.2.count));
+            let raw = texel_view(&l, &none, v, &[&access(false, 4)], NumClass::Any, false, 4, 400, 0).map(|r| (r.1, r.2.count));
+            let bytes = swizzled_bytes(v, None, 32);
+            (a, b, c, view, raw, bytes)
+        };
+        let plain = answer(&with(0, 0));
+        assert_eq!((plain.0, plain.1, plain.2), (Ok(()), Ok(()), Ok(())));
+        assert!(plain.3.is_ok() && plain.4.is_ok());
+        // Must change nothing: every value of the three ignored fields, and every one at once.
+        for cs in [0u32, 1] {
+            for level in [0u32, 1] {
+                for llc in 0..4u32 {
+                    assert_eq!(answer(&with(cs << 30, level << 24 | llc << 26)), plain, "cache_swizzle {cs} level {level} llc {llc}");
+                }
+            }
+        }
+        // TYPE 1, 2, 3 and each unlisted bit refuse in every path that reads the V#.
+        for (w3, name) in [(1u32 << 30, refusal::TYPE_NOT_BUFFER), (2 << 30, refusal::TYPE_NOT_BUFFER), (3 << 30, refusal::TYPE_NOT_BUFFER), (1 << 19, refusal::WORDS_UNMAPPED), (1 << 20, refusal::WORDS_UNMAPPED), (1 << 25, refusal::WORDS_UNMAPPED)] {
+            let a = answer(&with(0, w3));
+            assert_eq!((a.0, a.1, a.2), (Err(name), Err(name), Err(name)), "word 3 {w3:#x}");
+            assert_eq!((a.3, a.4, a.5), (Err(name), Err(name), Err(name)), "word 3 {w3:#x}");
+            assert_eq!(raw_attribute(&l, &with(0, w3), &[&attr], 4, 400, 0).unwrap_err(), name);
+        }
+    }
+
+    /// fmt-0332, fmt-0362 to 0381, fmt-0410, desc-0139 to desc-0142: the V# and MTBUF formats with no Vulkan format and no raw layout of the
+    /// translator are refused by name. Names and values: RDNA2 ISA Table 47 (ids 0, 43 to 45 and 48 to 49 of this list; the table has no
+    /// rows for 30 to 35, 37 to 42, 46 and 47) and Mesa `gfx10-rsrc.json` `GFX10_FORMAT` (all of them). Names list the components from the most
+    /// significant bits down (`rdna::format`), so `10_11_11` has its 11-bit X at bit 0, `11_11_10` its 10-bit X at bit 0 and `10_10_10_2` its
+    /// 2-bit X at bit 0. The Vulkan packed formats ("Formats", `VK_FORMAT_B10G11R11_UFLOAT_PACK32`: 11-bit R at bits 0..10, 11-bit G, 10-bit B;
+    /// `VK_FORMAT_A2B10G10R10_*_PACK32`: 2-bit A at bits 30..31) cover 10_11_11 FLOAT (36) and 2_10_10_10 (50 to 55) only: none has an unsigned
+    /// normalized, signed normalized, scaled or integer 10_11_11 or 11_11_10 element, a float 11_11_10 element (10-bit X) or a 10_10_10_2 element
+    /// (2-bit X). The ids 78 to 127 have no name in either source. The formats that map (36, 50 to 55, and every other served id) are
+    /// checked unchanged.
+    #[test]
+    fn a_buffer_format_with_no_vulkan_or_raw_layout_is_refused_by_name() {
+        let named: [(u16, &str); 20] = [
+            (30, "10_11_11_UNORM"), (31, "10_11_11_SNORM"), (32, "10_11_11_USCALED"), (33, "10_11_11_SSCALED"), (34, "10_11_11_UINT"), (35, "10_11_11_SINT"),
+            (37, "11_11_10_UNORM"), (38, "11_11_10_SNORM"), (39, "11_11_10_USCALED"), (40, "11_11_10_SSCALED"), (41, "11_11_10_UINT"), (42, "11_11_10_SINT"),
+            (43, "11_11_10_FLOAT"), (44, "10_10_10_2_UNORM"), (45, "10_10_10_2_SNORM"), (46, "10_10_10_2_USCALED"), (47, "10_10_10_2_SSCALED"), (48, "10_10_10_2_UINT"),
+            (49, "10_10_10_2_SINT"), (0, "INVALID"),
+        ];
+        for (id, name) in named {
+            // (Id 0 has no entry in the format table: INVALID.)
+            if id != 0 {
+                assert_eq!(format::gfx10(id).map(|f| f.name), Some(name), "format {id}");
+            } else {
+                assert!(format::gfx10(0).is_none());
+            }
+            assert!(vulkan(id).is_none(), "format {id} {name}");
+            assert!(rdna::translate::fmtplan::raw_word_of(id).is_none(), "format {id} {name}");
+            for dst in [IDENTITY, 0] {
+                assert_eq!(map(id, dst).unwrap_err(), refusal::FORMAT_UNSUPPORTED, "format {id} {name}");
+                assert_eq!(map_used(id, dst, 1).unwrap_err(), refusal::FORMAT_UNSUPPORTED, "format {id} {name}");
+            }
+            // The texel route refuses it the same (the V# of that format, a view the card would offer or not).
+            let v = vsharp(id);
+            for card in [true, false] {
+                let r = texel_view(&Limits::GUARANTEED, &|_, _| card, &v, &[&access(false, 4)], NumClass::Any, false, 4, 400, 0);
+                assert_eq!(r.unwrap_err(), refusal::FORMAT_UNSUPPORTED, "format {id} {name}");
+            }
+        }
+        // The 7-bit values neither source names.
+        for id in 78..128u16 {
+            assert!(format::gfx10(id).is_none() && vulkan(id).is_none(), "format {id}");
+            assert_eq!(map(id, IDENTITY).unwrap_err(), refusal::FORMAT_UNSUPPORTED, "format {id}");
+        }
+        // Must change nothing: the packed formats the engine serves keep their Vulkan format and raw layout.
+        for id in [36u16, 50, 51, 52, 53, 54, 55] {
+            assert!(vulkan(id).is_some() && map(id, IDENTITY).is_ok() && rdna::translate::fmtplan::raw_word_of(id).is_some(), "format {id}");
+        }
+    }
+
+    /// desc-0137: a DST_SEL component of 2 or 3 (not defined by Table 37: "0=0, 1=1, 4=R, 5=G, 6=B, 7=A") is refused for a component the
+    /// program takes and not seen for one it does not; the six defined values of every component are not refused.
+    #[test]
+    fn a_dst_sel_of_two_or_three_is_refused_for_the_components_taken() {
+        for comp in 0..4u32 {
+            for bad in [2u16, 3] {
+                let dst = (IDENTITY & !(7 << (3 * comp))) | bad << (3 * comp);
+                for used in 1..=4u8 {
+                    let r = map_used(56, dst, used);
+                    if u32::from(used) > comp {
+                        assert_eq!(r.unwrap_err(), refusal::SWIZZLE_UNSUPPORTED, "component {comp} value {bad} used {used}");
+                    } else {
+                        assert!(r.is_ok(), "component {comp} value {bad} used {used}");
+                    }
+                }
+            }
+            for good in [0u16, 1, 4, 5, 6, 7] {
+                let dst = (IDENTITY & !(7 << (3 * comp))) | good << (3 * comp);
+                assert!(map_used(56, dst, 4).is_ok(), "component {comp} value {good}");
+            }
+        }
+    }
+
+    /// proof-0120: a raw texel buffer range that holds no whole element is `texel_range_empty` (the raw route has no null slot); the view route
+    /// binds its null slot instead, unchanged.
+    #[test]
+    fn an_empty_raw_texel_range_is_named_and_a_view_binds_the_null_slot() {
+        let l = Limits::GUARANTEED;
+        let none = |_: vk::Format, _: vk::FormatFeatureFlags| false;
+        let all = |_: vk::Format, _: vk::FormatFeatureFlags| true;
+        assert_eq!(texel_view(&l, &none, &vsharp(56), &[&access(false, 4)], NumClass::Any, false, 4, 0, 0).unwrap_err(), refusal::TEXEL_RANGE_EMPTY);
+        let (bind, _, info) = texel_view(&l, &all, &vsharp(56), &[&access(false, 4)], NumClass::Any, false, 4, 0, 0).unwrap();
+        assert!(matches!(bind, TexelBind::View { range: 0, .. }) && info.count == 0);
+    }
 }
 
 #[cfg(test)]

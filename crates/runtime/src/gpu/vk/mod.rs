@@ -71,6 +71,11 @@ pub struct Ctx {
     /// [minSubgroupSize, maxSubgroupSize], compute among `requiredSubgroupSizeStages`): what the translation's lane
     /// identity needs (`Spec::lane_identity`). Without it the native store refuses those programs, `lane_identity_device`.
     pub compute_full32: bool,
+    /// What the device was created with, as bytes: the application info, the instance layers and extensions, the device
+    /// extensions and every enabled feature structure (`device_digest`). The store tools' driver input key holds it
+    /// (`store::reuse`). None: the creation chain held a structure this function does not know the size of, so no key can
+    /// state the device and nothing is reused.
+    pub device_digest: Option<Vec<u8>>,
     /// VK_EXT_calibrated_timestamps with the device and performance-counter
     /// time domains (`gpu::timeline`: GPU timestamps on the CPU clock).
     pub calibrated: Option<ash::ext::calibrated_timestamps::Device>,
@@ -132,6 +137,12 @@ pub struct Ctx {
     /// (`VkBufferUsageFlags2CreateInfo`, `bindless::Table::texel`), as the spec asks of a view whose format serves only some of
     /// the buffer's texel usages.
     pub maintenance5: bool,
+}
+
+/// Whether the device is made with the shader-object features: for a tool, for the live native frame or for the old
+/// native_pass store's route, each on its own.
+pub(crate) fn direct_boot(tool: bool, live_frame: bool, old_route: bool) -> bool {
+    tool || live_frame || old_route
 }
 
 /// The pipeline store keeps the driver's pipeline binaries (VK_KHR_pipeline_binary,
@@ -226,6 +237,14 @@ static NAN_PRESERVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32
 /// The widths the device lets a module declare SignedZeroInfNanPreserve for, whether or not the
 /// translated shaders declare it (the NaN rules check runs both ways: `reconv::nan_check`).
 static NAN_OFFERED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// What the device lets a module declare about floats (`VkPhysicalDeviceFloatControlsProperties`, Vulkan 1.2 core), kept as the module-load
+/// check's input (`spirv_code::float_check`); set when the device is made. All zero (nothing offered) until then.
+static FLOAT_FACTS: std::sync::Mutex<crate::gpu::spirv_code::FloatFacts> = std::sync::Mutex::new(crate::gpu::spirv_code::FloatFacts::NONE);
+
+pub fn float_facts() -> crate::gpu::spirv_code::FloatFacts {
+    *FLOAT_FACTS.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// The widths the device offers for SignedZeroInfNanPreserve (bit 0: 16, bit 1: 32, bit 2: 64).
 pub fn nan_preserve_offered() -> u32 {
@@ -395,6 +414,9 @@ pub fn try_ctx() -> Option<&'static Ctx> {
     CTX.get()
 }
 
+/// Error messages the validation layer reported (`DS_VK_VALIDATION=1`): a device test checks it did not grow.
+pub static VALIDATION_ERRORS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 unsafe extern "system" fn debug_cb(
     sev: vk::DebugUtilsMessageSeverityFlagsEXT,
     _ty: vk::DebugUtilsMessageTypeFlagsEXT,
@@ -407,6 +429,7 @@ unsafe extern "system" fn debug_cb(
     let what = CREATING.with(|c| c.borrow().clone());
     let msg = if what.is_empty() { msg.into_owned() } else { format!("{msg} [while creating {what}]") };
     if sev.contains(vk::DebugUtilsMessageSeverityFlagsEXT::ERROR) {
+        VALIDATION_ERRORS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         crate::error!("vulkan: {msg}");
     } else {
         crate::warn!("vulkan: {msg}");
@@ -449,6 +472,83 @@ pub fn init() -> Result<(), String> {
     let r = init_inner();
     init_stage(INIT_STAGES.len() as u8 - 1);
     r
+}
+
+/// What a device was created with, as bytes (the store tools' key of the driver's input, `store::reuse`): the application info, the
+/// instance layers and extensions, the device extensions, the queue families, the enabled core features and every structure of the
+/// creation chain (its fields after the type and next pointers, in chain order). None when the chain holds a structure type this
+/// function has no size for: the creation then cannot be stated, and a store build reuses nothing. Read once, at device creation.
+unsafe fn device_digest(app: &vk::ApplicationInfo<'_>, layers: &[*const c_char], exts: &[*const c_char], dci: &vk::DeviceCreateInfo<'_>) -> Option<Vec<u8>> {
+    fn put(out: &mut Vec<u8>, bytes: &[u8]) {
+        out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(bytes);
+    }
+    unsafe fn names(out: &mut Vec<u8>, list: *const *const c_char, n: u32) {
+        out.extend_from_slice(&n.to_le_bytes());
+        for i in 0..n as usize {
+            put(out, unsafe { CStr::from_ptr(*list.add(i)) }.to_bytes());
+        }
+    }
+    let mut out = b"DSA7V001".to_vec();
+    unsafe {
+        put(&mut out, CStr::from_ptr(app.p_application_name).to_bytes());
+        put(&mut out, CStr::from_ptr(app.p_engine_name).to_bytes());
+        out.extend_from_slice(&app.application_version.to_le_bytes());
+        out.extend_from_slice(&app.engine_version.to_le_bytes());
+        out.extend_from_slice(&app.api_version.to_le_bytes());
+        names(&mut out, layers.as_ptr(), layers.len() as u32);
+        names(&mut out, exts.as_ptr(), exts.len() as u32);
+        names(&mut out, dci.pp_enabled_extension_names, dci.enabled_extension_count);
+        out.extend_from_slice(&dci.queue_create_info_count.to_le_bytes());
+        for i in 0..dci.queue_create_info_count as usize {
+            let q = &*dci.p_queue_create_infos.add(i);
+            out.extend_from_slice(&q.queue_family_index.to_le_bytes());
+            out.extend_from_slice(&q.queue_count.to_le_bytes());
+        }
+        // The core features (all Bool32): the structure's bytes.
+        if dci.p_enabled_features.is_null() {
+            out.push(0);
+        } else {
+            out.push(1);
+            out.extend_from_slice(std::slice::from_raw_parts(dci.p_enabled_features.cast::<u8>(), std::mem::size_of::<vk::PhysicalDeviceFeatures>()));
+        }
+        // The chain: each structure's fields after `sType` and `pNext` (16 bytes on a 64-bit target), its size by its type.
+        let mut node = dci.p_next.cast::<vk::BaseInStructure>();
+        macro_rules! sized {
+            ($s:expr, $($t:ty),* $(,)?) => {{
+                let s = $s;
+                $(if s == <$t as vk::TaggedStructure>::STRUCTURE_TYPE { Some(std::mem::size_of::<$t>()) } else)* { None }
+            }};
+        }
+        while !node.is_null() {
+            let s = (*node).s_type;
+            let size = sized!(s,
+                vk::PhysicalDeviceVulkan11Features<'static>, vk::PhysicalDeviceVulkan12Features<'static>, vk::PhysicalDeviceVulkan13Features<'static>,
+                vk::PhysicalDeviceMutableDescriptorTypeFeaturesEXT<'static>, vk::PhysicalDeviceRobustness2FeaturesEXT<'static>,
+                vk::PhysicalDevicePresentIdFeaturesKHR<'static>, vk::PhysicalDevicePresentWaitFeaturesKHR<'static>,
+                vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR<'static>, vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR<'static>,
+                vk::PhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR<'static>, vk::PhysicalDeviceFaultFeaturesEXT<'static>,
+                vk::PhysicalDeviceImageViewMinLodFeaturesEXT<'static>, vk::PhysicalDeviceDynamicRenderingLocalReadFeaturesKHR<'static>,
+                vk::PhysicalDeviceNonSeamlessCubeMapFeaturesEXT<'static>, vk::PhysicalDeviceBorderColorSwizzleFeaturesEXT<'static>,
+                vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR<'static>, vk::PhysicalDeviceMaintenance5FeaturesKHR<'static>,
+                vk::PhysicalDeviceShaderObjectFeaturesEXT<'static>, vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT<'static>,
+                vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT<'static>, vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT<'static>,
+                vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT<'static>, vk::PhysicalDeviceDepthClipEnableFeaturesEXT<'static>,
+                vk::PhysicalDeviceDepthClipControlFeaturesEXT<'static>, vk::PhysicalDeviceProvokingVertexFeaturesEXT<'static>,
+                direct::LegacyVertexAttributesFeatures,
+            ).or_else(|| match s.as_raw() {
+                // The two structures of the depth clamp control and pipeline binary extensions this port declares itself (no ash binding).
+                1_000_582_000 => Some(std::mem::size_of::<direct::DepthClampControlFeatures>()),
+                x if x == pbin::ST_FEATURES => Some(std::mem::size_of::<pbin::Features>()),
+                x if x == pbin::ST_CACHE_CONTROL => Some(std::mem::size_of::<pbin::CacheControl>()),
+                _ => None,
+            })?;
+            out.extend_from_slice(&s.as_raw().to_le_bytes());
+            out.extend_from_slice(std::slice::from_raw_parts(node.cast::<u8>().add(16), size - 16));
+            node = (*node).p_next;
+        }
+    }
+    Some(out)
 }
 
 /// The validation layer of a Vulkan SDK copied into the project
@@ -979,6 +1079,29 @@ fn init_inner() -> Result<(), String> {
             let on = forced.unwrap_or(!checked) && widths & 2 != 0;
             NAN_PRESERVE.store(if on { widths } else { 0 }, std::sync::atomic::Ordering::Relaxed);
             NAN_OFFERED.store(widths, std::sync::atomic::Ordering::Relaxed);
+            {
+                // (The modes per width, bit 0: 16, bit 1: 32, bit 2: 64, and how independently the device lets a module set them.)
+                use crate::gpu::spirv_code::{FloatFacts, Independence};
+                let w = |a: vk::Bool32, b: vk::Bool32, c: vk::Bool32| b_(a) | b_(b) << 1 | b_(c) << 2;
+                fn b_(x: vk::Bool32) -> u32 {
+                    u32::from(x != 0)
+                }
+                let indep = |i: vk::ShaderFloatControlsIndependence| match i {
+                    vk::ShaderFloatControlsIndependence::ALL => Independence::All,
+                    vk::ShaderFloatControlsIndependence::NONE => Independence::None,
+                    _ => Independence::Only32,
+                };
+                *FLOAT_FACTS.lock().unwrap_or_else(|e| e.into_inner()) = FloatFacts {
+                    snz: widths,
+                    preserve: w(p12.shader_denorm_preserve_float16, p12.shader_denorm_preserve_float32, p12.shader_denorm_preserve_float64),
+                    flush: w(p12.shader_denorm_flush_to_zero_float16, p12.shader_denorm_flush_to_zero_float32, p12.shader_denorm_flush_to_zero_float64),
+                    rte: w(p12.shader_rounding_mode_rte_float16, p12.shader_rounding_mode_rte_float32, p12.shader_rounding_mode_rte_float64),
+                    rtz: w(p12.shader_rounding_mode_rtz_float16, p12.shader_rounding_mode_rtz_float32, p12.shader_rounding_mode_rtz_float64),
+                    denorm_independence: indep(p12.denorm_behavior_independence),
+                    rounding_independence: indep(p12.rounding_mode_independence),
+                    shader: 0,
+                };
+            }
             crate::info!(
                 "Vulkan: NaN, infinity and signed-zero preservation {} ({}; DS_NAN_PRESERVE=1 or 0 overrides)",
                 if on { "declared by every translated shader" } else { "not declared" },
@@ -1092,6 +1215,17 @@ fn init_inner() -> Result<(), String> {
             let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f12_supported).push_next(&mut f11_supported);
             instance.get_physical_device_features2(pdev, &mut f2);
         }
+        // The shader types a module may declare, as the device reports them (`spirv_code::FloatFacts::shader`): a module that declares a
+        // capability the device does not report is refused by name at load (`spirv_code::float_check`), never by the driver.
+        {
+            use crate::gpu::spirv_code::FloatFacts;
+            let bit = |on: bool, b: u32| if on { b } else { 0 };
+            FLOAT_FACTS.lock().unwrap_or_else(|e| e.into_inner()).shader = bit(f12_supported.shader_float16 != 0, FloatFacts::FLOAT16)
+                | bit(core.shader_float64 != 0, FloatFacts::FLOAT64)
+                | bit(core.shader_int64 != 0, FloatFacts::INT64)
+                | bit(core.shader_int16 != 0, FloatFacts::INT16)
+                | bit(f12_supported.shader_int8 != 0, FloatFacts::INT8);
+        }
         let draw_parameters = f11_supported.shader_draw_parameters != 0;
         let mut f11 = vk::PhysicalDeviceVulkan11Features::default().shader_draw_parameters(draw_parameters);
         let nonuniform = f12_supported.shader_sampled_image_array_non_uniform_indexing != 0;
@@ -1144,7 +1278,7 @@ fn init_inner() -> Result<(), String> {
             .descriptor_binding_update_unused_while_pending(bindless_ok)
             .timeline_semaphore(true)
             .scalar_block_layout(true)
-            .shader_float16(true)
+            .shader_float16(f12_supported.shader_float16 != 0)
             .storage_buffer8_bit_access(true)
             .uniform_and_storage_buffer8_bit_access(true)
             .shader_int8(true);
@@ -1167,7 +1301,9 @@ fn init_inner() -> Result<(), String> {
         // binaries another process made, `pcache::binaries_off_for`.)
         let cache_id: String = props.pipeline_cache_uuid.iter().map(|b| format!("{b:02x}")).collect();
         let tool = direct::tool_enabled();
-        let store_off = if tool {
+        // (A native boot has no old pipeline store: no identity, no binaries mode, no pipeline binaries, `native_frame::boot`.)
+        let native_boot = !tool && crate::gpu::native_frame::boot::down(crate::gpu::native_frame::boot::Old::PipelineCache);
+        let store_off = if tool || native_boot {
             None
         } else {
             crate::gpu::pcache::set_identity(&device_name, &cache_id);
@@ -1176,7 +1312,7 @@ fn init_inner() -> Result<(), String> {
         if let Some(why) = &store_off {
             crate::info!("Vulkan pipeline binaries: off for this store's card and driver (binaries-mode.txt: {why}): the store keeps cache data, the driver's own cache on");
         }
-        let want_pbins = !tool && pipeline_binaries();
+        let want_pbins = !tool && !native_boot && pipeline_binaries();
         let pbins = want_pbins && store_off.is_none() && has_m5 && pbin::supported(&instance, pdev);
         if want_pbins && store_off.is_none() && !pbins {
             crate::warn!("Vulkan: pipeline binaries asked for but not available (maintenance5 {has_m5}): the pipeline store keeps cache data only");
@@ -1193,7 +1329,11 @@ fn init_inner() -> Result<(), String> {
         let mut pb_feat = pbin::Features { s_type: pbin::ST_FEATURES, p_next: std::ptr::null_mut(), pipeline_binaries: 1 };
         let mut pb_cache = pbin::CacheControl { s_type: pbin::ST_CACHE_CONTROL, p_next: std::ptr::null(), disable_internal_cache: 1 };
         crate::gpu::upscale::apply_features(&mut features, &mut f11, &mut f12, &mut f13, &up_dev);
-        let direct_boot = tool || (super::native_pass::direct::store::startup::enabled() && super::native_pass::nonzero_level_at_boot());
+        // The shader-object device: the tools' (`tool`), the live native frame's (`DS_NATIVE_FRAME=1` with `DS_NATIVE_STORE`,
+        // whatever the old native_pass level is) or the old native_pass store's (`old_route`).
+        let live_frame = !tool && crate::gpu::native_frame::live_device_wanted();
+        let old_route = !tool && super::native_pass::direct::store::startup::enabled() && super::native_pass::nonzero_level_at_boot();
+        let direct_boot = direct_boot(tool, live_frame, old_route);
         let mut direct_features = direct_boot.then(|| direct::Enable::query(&instance, pdev, dev_has, &features, &props.limits)).flatten();
         if let Some(enabled) = &direct_features {
             enabled.add_extensions(&mut dexts);
@@ -1259,6 +1399,7 @@ fn init_inner() -> Result<(), String> {
         if let Some(enabled) = &mut direct_features {
             dci = enabled.chain(dci);
         }
+        let device_digest = device_digest(&app, &layers, &exts, &dci);
         init_stage(3);
         let device = instance.create_device(pdev, &dci, None).map_err(|e| format!("vkCreateDevice: {e}"))?;
         // The upscalers get the device (Streamline's DLSS starts on a thread of its own).
@@ -1342,6 +1483,9 @@ fn init_inner() -> Result<(), String> {
             }
         }
         let direct = if direct_boot { direct::Enable::finish(direct_features, &instance, pdev, &device) } else { None };
+        if live_frame && direct.is_none() {
+            crate::warn!("native_frame live: VK_EXT_shader_object (or its shaderObject feature) is not offered by this card: the live consumers are refused");
+        }
         let mut ctx = Ctx {
             direct,
             pbin,
@@ -1392,6 +1536,7 @@ fn init_inner() -> Result<(), String> {
             subgroup_size,
             subgroup32,
             compute_full32,
+            device_digest,
         };
         crate::info!("Vulkan device: {} (queue family {qf}, validation {}; {driver_desc})", ctx.device_name, validation);
         if let Some(v) = gpu_compat() {
@@ -1414,7 +1559,7 @@ fn init_inner() -> Result<(), String> {
                 ctx.limits.max_memory_allocation_count
             );
         }
-        if direct_boot && !tool {
+        if old_route {
             use super::native_pass::direct::store::{ready, startup::NativeStore};
             let started = ready::begin();
             let native = if ready::prepare(&ctx) {
@@ -2376,6 +2521,19 @@ impl Ctx {
     /// buffer (VK_EXT_external_memory_host): the GPU reads and writes it in place.
     /// The third value is the buffer's GPU address (0 without bufferDeviceAddress).
     pub fn import_host(&self, ptr: u64, size: u64, usage: vk::BufferUsageFlags) -> Result<(vk::Buffer, vk::DeviceMemory, u64), String> {
+        self.import_host_mode(ptr, size, usage, false)
+    }
+
+    /// [`Ctx::import_host`] for work whose results the game's CPU reads in place (native frame, live): the import is only
+    /// of a host-visible, host-coherent memory type, so a GPU write is visible to the CPU once the batch that made it is
+    /// done (Vulkan 1.3, "Host Write Ordering Guarantees" and "Memory Domains": host-coherent memory needs no
+    /// vkInvalidateMappedMemoryRanges, and a memory barrier to the HOST stage makes the write available). A type that is
+    /// not coherent is refused as `import_not_coherent` and the buffer is not created.
+    pub fn import_host_coherent(&self, ptr: u64, size: u64, usage: vk::BufferUsageFlags) -> Result<(vk::Buffer, vk::DeviceMemory, u64), String> {
+        self.import_host_mode(ptr, size, usage, true)
+    }
+
+    fn import_host_mode(&self, ptr: u64, size: u64, usage: vk::BufferUsageFlags, coherent_only: bool) -> Result<(vk::Buffer, vk::DeviceMemory, u64), String> {
         let usage = if self.device_addresses { usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS } else { usage };
         let ext = self.ext_host.as_ref().ok_or("VK_EXT_external_memory_host not available")?;
         let ht = vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT;
@@ -2391,13 +2549,11 @@ impl Ctx {
             let req = self.device.get_buffer_memory_requirements(buf);
             let bits = req.memory_type_bits & props.memory_type_bits;
             let hv = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
-            let ty = self
-                .memory_type(bits, hv | vk::MemoryPropertyFlags::HOST_CACHED)
-                .or_else(|| self.memory_type(bits, hv))
-                .or_else(|| self.memory_type(bits, vk::MemoryPropertyFlags::empty()));
+            let ty = self.memory_type(bits, hv | vk::MemoryPropertyFlags::HOST_CACHED).or_else(|| self.memory_type(bits, hv));
+            let ty = if coherent_only { ty } else { ty.or_else(|| self.memory_type(bits, vk::MemoryPropertyFlags::empty())) };
             let Some(ty) = ty else {
                 self.device.destroy_buffer(buf, None);
-                return Err(format!("no memory type for imported host memory (bits {bits:#x})"));
+                return Err(if coherent_only { "import_not_coherent".to_string() } else { format!("no memory type for imported host memory (bits {bits:#x})") });
             };
             if self.sim_host_fails(ty, size) {
                 self.device.destroy_buffer(buf, None);

@@ -490,10 +490,15 @@ impl Lanes {
             out: Rc::new(std::cell::RefCell::new(TaintOut::default())),
             collect: false,
         };
-        // The thread ids of the launch: in the lanes the hardware launched, VGPR `k` holds a value of `0..=tid_max[k]`.
+        // The thread ids of the launch: in every lane that runs, VGPR `k` holds a value of `0..=tid_max[k]`. The piece covers every lane,
+        // not only the lanes EXEC started with. The native translation makes one invocation per thread of the group and cuts the
+        // guest's thread ids from the invocation's index (`T::identity`; Vulkan spec, built-in variables, LocalInvocationId: "Each
+        // component ranges from zero through to the size of the workgroup in that dimension minus one"), so a lane that has no thread
+        // has no invocation and executes nothing, and every lane that does run has ids in range, whatever mask the program's own
+        // writes give EXEC (`s_bfm_b64 exec_lo, 10, 0`, a mask built from SGPRs). Without a launch there is no piece at all.
         for (k, max) in seeds.tid_max.iter().enumerate() {
             if let (Some(max), true) = (max, l.live(k as u16)) {
-                l.pieces.push(Piece { reg: k as u16, mask: Set::atom(ENTRY_ATOM), lo: 0, hi: *max });
+                l.pieces.push(Piece { reg: k as u16, mask: Set::full(), lo: 0, hi: *max });
             }
         }
         l
@@ -684,6 +689,25 @@ impl Lanes {
     /// VGPRs `lo..lo+n` are written with something not followed, in every lane.
     fn drop_regs(&mut self, lo: u16, n: u16) {
         self.pieces.retain(|p| p.reg < lo || p.reg >= lo.saturating_add(n));
+    }
+
+    /// The VGPRs `v_movrels_b32`, `v_swap_b32` and the other relative or swap moves write (RDNA 2 ISA, section 12.8, VOP1): `V_MOVRELS_B32` is
+    /// `addr = VGPR address in SRC0; addr += M0.u[31:0]; D.u = VGPR[addr].u`, so only its destination register is written (the indexed one is read);
+    /// `V_SWAP_B32` is `tmp = D.u; D.u = S0.u; S0.u = tmp`, so the destination and the VGPR of SRC0 are written. `V_MOVRELD_B32` (`VGPR[addr]` with
+    /// `addr` the DST field plus M0), `V_MOVRELSD_B32`, `V_MOVRELSD_2_B32` and `V_SWAPREL_B32` write a register M0 names at run time: no fact about any
+    /// VGPR is kept past them. Cost: static, at store build, one retain over the pieces; nothing per frame.
+    fn relative_or_swap(&mut self, ins: &Inst, name: &str) {
+        match name {
+            "v_movrels_b32" => self.drop_regs(ins.vdst(), 1),
+            "v_swap_b32" => match operand_code(ins, 0).filter(|&op| op >= OP_VGPR0) {
+                Some(src) => {
+                    self.drop_regs(ins.vdst(), 1);
+                    self.drop_regs(src - OP_VGPR0, 1);
+                }
+                None => self.pieces.clear(),
+            },
+            _ => self.pieces.clear(),
+        }
     }
 
     /// The values VGPR `reg` holds in the lanes of `x` that can occur: None when some of them are not covered by a piece.
@@ -1106,7 +1130,7 @@ impl Lanes {
                 }
                 // Results in VGPRs.
                 if name.starts_with("v_swap") || name.starts_with("v_movrel") {
-                    self.pieces.clear();
+                    self.relative_or_swap(ins, name);
                     return;
                 }
                 // v_writelane writes one lane whatever EXEC says.
@@ -1508,5 +1532,165 @@ mod tests {
             }
         }
         assert!(!built);
+    }
+
+    // ---- Coverage round R3: what the lane facts follow and what they give up, each named value with its test ----
+
+    fn tab_op(t: &[(u16, &str)], name: &str) -> u32 {
+        t.iter().find(|(_, x)| x.split('/').next() == Some(name)).unwrap_or_else(|| panic!("{name}")).0 as u32
+    }
+
+    /// VOP1 `name vdst, src0` with src0 a VGPR (`vsrc`) or the inline constant `128 + k` (`vsrc` = None, `k`).
+    fn vop1(name: &str, vdst: u32, src0: u32) -> u32 {
+        0x7e00_0000 | vdst << 17 | tab_op(crate::tables::VOP1, name) << 9 | src0
+    }
+
+    /// The proven extent of `global_load_dword v1, v1, s48 offset:12` after `body` (the words that set up v1 and others): the analysis the lane
+    /// facts feed. `body` may make the load's address unknown (None) or known (the bytes it reaches).
+    fn reach_after(body: &[u32]) -> Option<u32> {
+        let mut words = vec![0xf408_0c00, 0xfa00_0008];
+        words.extend_from_slice(body);
+        words.extend_from_slice(&[0xdc30_800c, 0x0130_0001, 0xbf81_0000]);
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 2, 0);
+        let g: Vec<_> = plan.resources.iter().filter(|r| r.kind == crate::analysis::ResKind::Global && r.dwords.len() == 2).collect();
+        assert_eq!(g.len(), 1, "{:?}", plan.resources);
+        g[0].proven_extent
+    }
+
+    /// Row proof-0038 (RDNA 2 ISA 12.8, VOP1): `v_movrels_b32` is `D.u = VGPR[SRC0 + M0].u`, so it writes its destination register only;
+    /// `v_swap_b32` writes D and S0; `v_movreld_b32`, `v_movrelsd_b32`, `v_movrelsd_2_b32` and `v_swaprel_b32` write a register M0 names at run time.
+    /// With `v1 = 0` known and the other register of the instruction away from v1, the fact survives the first two forms and the global load at
+    /// `v1` reaches `0 + 12 + 4` bytes; a form that writes v1 (or any register) leaves none. (Cost: static, nothing per frame.)
+    #[test]
+    fn the_relative_and_swap_moves_drop_only_the_registers_the_isa_says_they_write() {
+        let v = |n: u32| 256 + n;
+        let set = vop1("v_mov_b32", 1, 128);
+        // writes v2 only (reads VGPR[v3 + M0]).
+        assert_eq!(reach_after(&[set, vop1("v_movrels_b32", 2, v(3))]), Some(16));
+        // swaps v2 and v3.
+        assert_eq!(reach_after(&[set, vop1("v_swap_b32", 2, v(3))]), Some(16));
+        // writes v1 (the destination), and v1 (the S0 of a swap of v2 with v1).
+        assert_eq!(reach_after(&[set, vop1("v_movrels_b32", 1, v(3))]), None);
+        assert_eq!(reach_after(&[set, vop1("v_swap_b32", 2, v(1))]), None);
+        assert_eq!(reach_after(&[set, vop1("v_swap_b32", 1, v(2))]), None);
+        // a register M0 names: any register may be written.
+        assert_eq!(reach_after(&[set, vop1("v_movreld_b32", 2, v(3))]), None);
+        assert_eq!(reach_after(&[set, vop1("v_movrelsd_b32", 2, v(3))]), None);
+        assert_eq!(reach_after(&[set, vop1("v_swaprel_b32", 2, v(3))]), None);
+        // The same load with no move at all (the known fact the moves above must not lose or invent).
+        assert_eq!(reach_after(&[set]), Some(16));
+    }
+
+    /// VOP3 `v_add_u32 v1, 4, v1` (a VOP2 op in the VOP3 encoding: opcode 0x100 + the VOP2 opcode; RDNA 2 ISA 13.3): `w0` flag bits are added.
+    fn vop3_add(w0_flags: u32, w1_flags: u32) -> [u32; 2] {
+        [0xd500_0000 | (0x100 + tab_op(crate::tables::VOP2, "v_add_u32")) << 16 | 1 | w0_flags, 132 | 257 << 9 | w1_flags]
+    }
+
+    /// Row proof-0036: a VOP3 instruction with abs, neg, clamp, omod or opsel, a SDWA operand that selects a sub-dword and a DPP operand give no
+    /// range (the plain VOP3 form of the same add does: `0 + 4` then `+ 12 + 4`).
+    #[test]
+    fn a_vop3_modifier_a_sub_dword_select_and_a_dpp_operand_give_no_range() {
+        let set = vop1("v_mov_b32", 1, 128);
+        let with = |w: [u32; 2]| {
+            let mut body = vec![set];
+            body.extend_from_slice(&w);
+            reach_after(&body)
+        };
+        assert_eq!(with(vop3_add(0, 0)), Some(20));
+        assert_eq!(with(vop3_add(1 << 15, 0)), None, "clamp");
+        assert_eq!(with(vop3_add(1 << 8, 0)), None, "abs of src0");
+        assert_eq!(with(vop3_add(0, 1 << 29)), None, "neg of src0");
+        assert_eq!(with(vop3_add(0, 1 << 27)), None, "omod");
+        assert_eq!(with(vop3_add(1 << 11, 0)), None, "opsel");
+        // v_mov_b32 v1, v2 (v2 = 0) as SDWA with src0_sel WORD_0 (4): a sub-dword select; and as DPP quad_perm identity (dpp_ctrl 0xe4).
+        let set2 = vop1("v_mov_b32", 2, 128);
+        let mov = vop1("v_mov_b32", 1, 0xf9);
+        let sdwa = [mov, 2 | 6 << 8 | 4 << 16];
+        let dpp = [vop1("v_mov_b32", 1, 0xfa), 2 | 0xe4 << 8 | 0xf << 24 | 0xf << 28];
+        for w in [sdwa, dpp] {
+            let mut body = vec![set, set2];
+            body.extend_from_slice(&w);
+            assert_eq!(reach_after(&body), None, "{w:x?}");
+        }
+    }
+
+    /// Row proof-0035: the value range of a VALU result is followed only for the listed integer ops (`alu_range`): `v_add_u32` of 0 and 4 is 4
+    /// and the load reaches 20 bytes; the float add, the int24 multiply-add and a float-to-int conversion give an unknown range, so the address
+    /// built from them has no reach.
+    #[test]
+    fn a_valu_result_outside_the_followed_integer_ops_has_no_range() {
+        let set = vop1("v_mov_b32", 1, 128);
+        // VOP2 v_add_u32 v1, 4, v1; v_add_f32 v1, 4, v1.
+        let vop2 = |name: &str| tab_op(crate::tables::VOP2, name) << 25 | 1 << 17 | 257 << 9 | 132;
+        assert_eq!(reach_after(&[set, vop2("v_add_u32")]), Some(20));
+        assert_eq!(reach_after(&[set, vop2("v_add_f32")]), None);
+        // v_cvt_u32_f32 v1, v1 (VOP1).
+        assert_eq!(reach_after(&[set, vop1("v_cvt_u32_f32", 1, 257)]), None);
+        // v_mad_i32_i24 v1, v1, v1, 0 (VOP3: v1 * v1 + 0 in 24-bit signed products).
+        let mad = [0xd500_0000 | tab_op(crate::tables::VOP3, "v_mad_i32_i24") << 16 | 1, 257 | 257 << 9 | 128 << 18];
+        assert_eq!(reach_after(&[set, mad[0], mad[1]]), None);
+    }
+
+    /// Row proof-0042: a VGPR is tracked only if it can reach a global address, a buffer index or offset, a readfirstlane source or a 2D-array
+    /// slice (`relevant_vgprs`); the address of a FLAT or SCRATCH access and the registers of an LDS write are not tracked, and a program with
+    /// none of the tracked uses tracks nothing (`None`).
+    #[test]
+    fn only_the_registers_that_reach_a_tracked_use_are_tracked() {
+        // v_mov_b32 v1, 0; v_mov_b32 v5, 3; global_load_dword v1, v1, s48 offset:12; ds_write_b32 v5, v6;
+        // flat_load_dword v6, v[7:8]; s_endpgm.
+        let flat = 0xdc00_0000 | tab_op(crate::tables::FLAT, "flat_load_dword") << 18;
+        let words = [vop1("v_mov_b32", 1, 128), vop1("v_mov_b32", 5, 131), 0xdc30_800c, 0x0130_0001, 0xd834_0000, 0x0000_0605, flat, 0x0600_0007, 0xbf81_0000];
+        let code = crate::decode_program(&words).unwrap();
+        let names: Vec<_> = code.iter().map(|i| i.name().unwrap_or("")).collect();
+        assert_eq!(&names[2..6], ["global_load_dword", "ds_write_b32", "flat_load_dword", "s_endpgm"], "{names:?}");
+        let live = relevant_vgprs(&code).expect("a global access takes its address register");
+        assert!(live[1], "the global address");
+        assert!(!live[5] && !live[6], "the LDS write's registers");
+        assert!(!live[7] && !live[8], "the FLAT address pair");
+        // Without the global load nothing is tracked.
+        let none = crate::decode_program(&[vop1("v_mov_b32", 5, 131), 0xd834_0000, 0x0000_0605, flat, 0x0600_0007, 0xbf81_0000]).unwrap();
+        assert!(relevant_vgprs(&none).is_none());
+    }
+
+    /// Row proof-0040: the limits (`MAX_ATOMS` 14, `MAX_CUBES` 48, `MAX_LITS` 400, `MAX_REG_PIECES` 24, `MAX_PIECES` 512, and the truth-table
+    /// `BUDGET`): past each of them the question is not answered or the fact is dropped (never a wrong claim): 15 atoms build no truth table, 49 cubes
+    /// or 401 literals build no set, a register keeps 24 pieces and the analysis 512, and a spent budget answers no question.
+    #[test]
+    fn the_lane_facts_drop_what_passes_their_limits() {
+        // Atoms: 14 build a table, 15 do not.
+        let a = atoms(15);
+        assert!(Tables::new(&a[..14].iter().collect::<Vec<_>>()).is_some());
+        assert!(Tables::new(&a.iter().collect::<Vec<_>>()).is_none());
+        // Cubes: x0 | x1 | ... has one cube each: 48 build, the 49th does not.
+        let mut acc = Set::empty();
+        for i in 0..48 {
+            acc = acc.or(&Set::atom(4 * i)).unwrap();
+        }
+        assert!(acc.or(&Set::atom(4 * 48)).is_none());
+        // Literals: nine-atom cubes cost 10 each: 40 of them are 400 literals (built), the 41st is not.
+        let cube = |k: u32| (0..9).fold(Set::full(), |c, j| c.and(&Set::atom(4 * (9 * k + j))).unwrap());
+        let mut acc = Set::empty();
+        for k in 0..40 {
+            acc = acc.or(&cube(k)).unwrap();
+        }
+        assert!(acc.or(&cube(40)).is_none());
+        // Pieces: one register keeps 24 and the analysis 512.
+        let mut l = Lanes::new(Some(vec![true; 256]), false, &Seeds::default(), None);
+        for i in 0..40 {
+            l.write_range(1, &Set::atom(4 * i), Some((i, i)));
+        }
+        assert_eq!(l.pieces.iter().filter(|p| p.reg == 1).count(), MAX_REG_PIECES);
+        for r in 2..40u16 {
+            for i in 0..30 {
+                l.write_range(r, &Set::atom(1000 + 4 * (u32::from(r) * 30 + i)), Some((0, 0)));
+            }
+        }
+        assert!(l.pieces.len() <= MAX_PIECES, "{}", l.pieces.len());
+        // The budget: a table question is answered, the whole budget then spent, and the next question is not answered.
+        let (x, y) = (Set::atom(0), Set::atom(4));
+        assert!(l.tt(&[&x, &y], |_, _| ()).is_some());
+        assert!(!l.charge(BUDGET + 1));
+        assert!(l.tt(&[&x, &y], |_, _| ()).is_none());
     }
 }

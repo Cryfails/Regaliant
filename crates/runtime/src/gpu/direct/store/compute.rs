@@ -41,6 +41,8 @@ const MAX_PROGRAM_BYTES: usize = 8 * (MAX_CODE_WORDS + MAX_HEADER_BYTES) + 16 * 
 pub(crate) const REG_PGM_LO: u32 = 0x20C;
 pub(crate) const REG_NUM_THREAD_X: u32 = 0x207;
 pub(crate) const REG_RSRC2: u32 = 0x213;
+/// COMPUTE_PGM_RSRC1 (Mesa gfx103 byte offset 0xB848, the register before COMPUTE_PGM_RSRC2 0xB84C): the program's float mode.
+pub(crate) const REG_RSRC1: u32 = 0x212;
 /// RSRC2 bits: USER_SGPR count 1..5, TGID_X/Y/Z_EN 7..9, TG_SIZE_EN 10, TIDIG_COMP_CNT 11..12, LDS_SIZE 15..23.
 const RSRC2_USER_SGPRS: (u32, u32) = (1, 0x1F);
 const RSRC2_TG_SIZE_EN: u32 = 1 << 10;
@@ -150,12 +152,12 @@ impl ComputeCapture {
 
     /// The capture of a program with no shader object, from the registers its dispatches ran with: the
     /// 0x1e fixed bytes all zero (no stage facts), then the SH pairs the lowering reads (the program
-    /// address pair zeroed as `normalize_header` leaves it, the thread counts, RSRC2). The caller proves
+    /// address pair zeroed as `normalize_header` leaves it, the thread counts, RSRC1, RSRC2). The caller proves
     /// the dispatches agree; the modifier is absent.
-    pub(crate) fn from_dispatch_registers(code: &[u32], rsrc2: u32, num_thread: [u32; 3]) -> Result<Self, Refusal> {
+    pub(crate) fn from_dispatch_registers(code: &[u32], rsrc1: u32, rsrc2: u32, num_thread: [u32; 3]) -> Result<Self, Refusal> {
         let mut header = vec![0u8; 0x1e];
         let pairs = [(REG_PGM_LO, 0), (REG_PGM_LO + 1, 0), (REG_NUM_THREAD_X, num_thread[0]), (REG_NUM_THREAD_X + 1, num_thread[1]),
-            (REG_NUM_THREAD_X + 2, num_thread[2]), (REG_RSRC2, rsrc2)];
+            (REG_NUM_THREAD_X + 2, num_thread[2]), (REG_RSRC1, rsrc1), (REG_RSRC2, rsrc2)];
         header[0x1c] = pairs.len() as u8;
         for (reg, value) in pairs {
             header.extend_from_slice(&reg.to_le_bytes());
@@ -229,6 +231,7 @@ impl ComputeCapture {
 /// `unwrap_or(1)` read them leniently: `hle/libs/agc.rs`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ComputeRegs {
+    pub rsrc1: u32,
     pub rsrc2: u32,
     pub num_thread: [u32; 3],
 }
@@ -264,7 +267,17 @@ impl ComputeRegs {
             Ok(value)
         };
         let num_thread = [one(REG_NUM_THREAD_X)?, one(REG_NUM_THREAD_X + 1)?, one(REG_NUM_THREAD_X + 2)?];
-        Ok(Self { rsrc2: one(REG_RSRC2)?, num_thread })
+        // COMPUTE_PGM_RSRC1 holds the program's float mode: a header without it refuses by name (`float_mode_header_missing`).
+        let rsrc1 = match one(REG_RSRC1) {
+            Err(r) if r.name == refusal::HEADER_REG_MISSING => return Err(Refusal::with(rdna::translate::floatmode::refusal::HEADER_MISSING, format!("{REG_RSRC1:#x}"))),
+            other => other?,
+        };
+        Ok(Self { rsrc1, rsrc2: one(REG_RSRC2)?, num_thread })
+    }
+
+    /// The program's float mode (RSRC1's FLOAT_MODE, DX10_CLAMP, IEEE_MODE, FP16_OVFL).
+    pub(crate) fn float_mode(&self) -> rdna::translate::floatmode::FloatMode {
+        rdna::translate::floatmode::FloatMode::from_rsrc1(Stage::Compute, self.rsrc1)
     }
 
     pub(crate) fn user_sgprs(&self) -> u32 {
@@ -345,6 +358,7 @@ pub(crate) fn native_spec(regs: &ComputeRegs, wave64: bool, resources: Vec<ResSp
         out_semantics: Vec::new(),
         lane_identity: true,
         vertex_input_limit: None,
+        float_mode: Some(regs.float_mode()),
         mark_twice: false,
         touch_twice: false,
         part_twice: false,
@@ -370,6 +384,23 @@ pub(crate) struct Resource {
     pub res: u32,
     pub kind: contract::BindKind,
     pub writes: bool,
+}
+
+/// The resource list of a stored program, read from its recipe's Resource rows (`recipe::resource_rows`), as `lower_with` lists it
+/// from the translation's plan: the same indices, kinds and write flags. None when the rows are not in plan order (index 0, 1, ...).
+pub(crate) fn resources_of_recipe(rows: &[RecipeRow]) -> Option<Vec<Resource>> {
+    recipe::resource_rows(rows).into_iter().enumerate().map(|(i, (index, kind, writes))| {
+        (index as usize == i).then_some(Resource {
+            res: index,
+            kind: match kind {
+                recipe::RowKind::Buffer => contract::BindKind::Buffer,
+                recipe::RowKind::Image => contract::BindKind::Image,
+                recipe::RowKind::ImageTable => contract::BindKind::ImageTable,
+                recipe::RowKind::Sampler => contract::BindKind::Sampler,
+            },
+            writes,
+        })
+    }).collect()
 }
 
 /// The result of lowering one compute registration for one wave size and resource spec.
@@ -427,6 +458,17 @@ pub(super) fn normalized(text: &str) -> String {
     }
     flush(&mut word, &mut out);
     out.chars().take(60).collect()
+}
+
+/// Whether the translation's first binding is the program's SGPR block in a form the store reads: the uniform buffer, or (the fixed
+/// layout of the bindless form) the data read by its device address as push constants, no uniform buffer. Anything else, or no
+/// binding, is `sgpr_block_not_uniform`.
+fn sgpr_block_is_read_as_the_store_reads_it(first: Option<BindingKind>, bindless: bool) -> bool {
+    match first {
+        Some(BindingKind::SgprUniform) => true,
+        Some(BindingKind::SgprData) => bindless,
+        _ => false,
+    }
 }
 
 /// The default specs of the resources a program needs no descriptor facts for: plain buffers (no
@@ -571,11 +613,8 @@ pub(crate) fn lower_with(capture: &ComputeCapture, wave64: bool, resources: Opti
             return Err(Refusal::with(refusal::BINDING_UNSUPPORTED, name));
         }
     }
-    match translated.out.bindings.first().map(|b| b.kind) {
-        Some(BindingKind::SgprUniform) => {}
-        // The fixed layout: the block is read by its device address (push constants), no uniform buffer.
-        Some(BindingKind::SgprData) if spec.bindless => {}
-        _ => return Err(Refusal::new(refusal::SGPR_BLOCK_NOT_UNIFORM)),
+    if !sgpr_block_is_read_as_the_store_reads_it(translated.out.bindings.first().map(|b| b.kind), spec.bindless) {
+        return Err(Refusal::new(refusal::SGPR_BLOCK_NOT_UNIFORM));
     }
     // Push descriptors while every descriptor of the set (array elements counted) fits the least `maxPushDescriptors` a
     // device may report (VK_KHR_push_descriptor: the limit's minimum is 32), so one stored program serves every device;
@@ -624,6 +663,17 @@ pub(crate) fn lower_with(capture: &ComputeCapture, wave64: bool, resources: Opti
 // ---------------------------------------------------------------------------------------------
 // The built record
 // ---------------------------------------------------------------------------------------------
+
+/// What `ComputeProgram::peek` names of a stored program.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Peek {
+    pub code_hash: u64,
+    /// None when the record's spec text is not one this translator reads.
+    pub wave64: Option<bool>,
+    pub rsrc2: u32,
+    pub local: [u32; 3],
+    pub modifier: u32,
+}
 
 /// A built compute program: the stage record (header, code, canonical spec, SPIR-V hash, write bits)
 /// and the layout the translation needs. Its own magic and files; never the graphics `.a7p`.
@@ -786,6 +836,31 @@ impl ComputeProgram {
         Ok(program)
     }
 
+    /// What a record names of its program, read for a report and nothing else (the cover verb): the sealed file, its registered
+    /// content hash, header registers and wave size, with no check of the translator that made it (a record of an earlier
+    /// translator still says which program it is). Never a store lookup: the loader reads `decode`.
+    pub(crate) fn peek(bytes: &[u8]) -> Result<Peek, String> {
+        let mut input = Bytes::checked(bytes, PROGRAM_MAGIC)?;
+        input.bytes(128)?;
+        input.u64()?;
+        for _ in 0..3 {
+            input.boolean()?;
+        }
+        input.u32()?;
+        let modifier = input.u32()?;
+        let count = input.len(MAX_BINDINGS)?;
+        input.take(count * 16)?;
+        input.u32()?;
+        let header: Vec<u8> = input.bytes(MAX_HEADER_BYTES)?.into();
+        let words = input.len(MAX_CODE_WORDS)?;
+        input.take(words * 4)?;
+        let code_hash = input.u64()?;
+        let spec = std::str::from_utf8(input.bytes(256 * 1024)?).map_err(|_| "invalid spec text")?.to_owned();
+        let regs = ComputeRegs::read(&header).map_err(|e| e.to_string())?;
+        let record = StageRecord { header, code: Vec::new(), code_hash, spec, spirv_hash: 0, original_modules: Vec::new(), write_bits: None };
+        Ok(Peek { code_hash, wave64: record.key_spec().ok().map(|s| s.wave64), rsrc2: regs.rsrc2, local: regs.num_thread, modifier })
+    }
+
     pub(crate) fn write(&self, store: &Path) -> Result<(), String> {
         let dir = child(store, "compute")?;
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -861,10 +936,10 @@ impl Census {
 /// The contract types, the ones the dispatch consumer declares (`native_frame::compute`, merged from
 /// rperf-s2-dispatch f05d908f): this module implements that trait, it does not copy it.
 pub(crate) mod contract {
-    pub use crate::gpu::native_frame::compute::{BindKind, ComputeId, ComputeObject, ComputeSlotSource, ComputeSlots, ComputeSpec, ComputeStore, CsBinding, CsProgram, DispatchSpecs, ResSlot};
+    pub use crate::gpu::native_frame::compute::{BindKind, ComputeId, ComputeObject, ComputeSlotSource, ComputeSlots, ComputeSpec, ComputeStore, CsBinding, CsProgram, DispatchHeader, DispatchSpecs, ResSlot};
 }
 
-use contract::{BindKind, ComputeId, ComputeObject, ComputeSlotSource, ComputeSlots, ComputeStore, CsBinding, CsProgram, DispatchSpecs, ResSlot};
+use contract::{BindKind, ComputeId, ComputeObject, ComputeSlotSource, ComputeSlots, ComputeStore, CsBinding, CsProgram, DispatchHeader, DispatchSpecs, ResSlot};
 
 /// What the store knows of one stored compute program, without a device.
 #[derive(Clone, Debug)]
@@ -889,6 +964,9 @@ pub(crate) struct Facts {
     pub spirv_hash: u64,
     /// The dyn_buffers form (`Spec::addresses`): the program reads its buffers by device address.
     pub addresses: bool,
+    /// The module's f32 denormals are the device's (`spirv_code::denorm32_left` of the program's own float mode against what the device
+    /// reports it offers; the store's key holds those offers).
+    pub denorm32_left: bool,
 }
 
 impl Facts {
@@ -912,6 +990,8 @@ pub(crate) mod lookup {
     /// contract's `ComputeId` carries no header, so the lookup cannot tell which the game's dispatch
     /// means. The dispatch consumer's header check (`cs_regs_differ_header`) cannot help: it runs after.
     pub const STORE_HEADER_AMBIGUOUS: &str = "store_header_ambiguous";
+    /// The id has stored programs, none with the dispatch's own RSRC2 and thread counts (`ComputeIndex::facts_by_header`).
+    pub const STORE_HEADER_UNMATCHED: &str = "store_header_unmatched";
     /// More than one stored program of one header for one (content hash, wave size), differing in the
     /// resource facts their translations were made for: `ComputeId` carries no resource facts.
     pub const STORE_SPEC_AMBIGUOUS: &str = "store_resource_spec_ambiguous";
@@ -958,6 +1038,7 @@ impl ComputeIndex {
             spec: program.cs.spec.clone(),
             spirv_hash: program.cs.spirv_hash,
             addresses: spec.addresses,
+            denorm32_left: spec.float_mode.is_some_and(|fm| crate::gpu::spirv_code::denorm32_left(fm, &crate::gpu::vk::float_facts())),
         };
         let id = ComputeId { cs, spec: contract::ComputeSpec { wave64: spec.wave64 } };
         let entry = self.by_id.entry(id).or_default();
@@ -986,6 +1067,23 @@ impl ComputeIndex {
             // contract's `ComputeId` carries none. Never the first of them by chance.
             _ => Err(lookup::STORE_SPEC_AMBIGUOUS),
         }
+    }
+
+    /// The stored program of `id` whose header is the dispatch's own: the stored programs of the id are compared by (RSRC2, thread
+    /// counts) with the dispatch's registers, and the ones that agree must be one program (`one_of`: the same translation under
+    /// several record ids is one). None that agree is `STORE_HEADER_UNMATCHED`, which is never a guess of the nearest. The cost is one
+    /// compare per stored program of the id (two for the two ids of the game's files that have more than one); the lookup by id alone
+    /// (`facts`) is unchanged and is what a dispatch asks first.
+    pub(crate) fn facts_by_header(&self, id: &ComputeId, header: &DispatchHeader) -> Result<&Facts, &'static str> {
+        let many: Vec<&Facts> = self.by_id.get(id).into_iter().flatten().collect();
+        if many.is_empty() {
+            return Err(lookup::STORE_MISS);
+        }
+        let same: Vec<&Facts> = many.into_iter().filter(|f| f.rsrc2 == header.rsrc2 && f.local_size == header.local).collect();
+        if same.is_empty() {
+            return Err(lookup::STORE_HEADER_UNMATCHED);
+        }
+        Self::one_of(&same)
     }
 
     /// `facts`, and when the id is ambiguous in resource specs (`STORE_SPEC_AMBIGUOUS`), the one stored program whose
@@ -1040,7 +1138,7 @@ impl ComputeIndex {
 impl ComputeIndex {
     fn program_of(&self, facts: &Facts) -> Result<CsProgram, &'static str> {
         let object = *self.objects.get(&facts.program_id).ok_or(lookup::STORE_NOT_READY)?;
-        Ok(CsProgram { object, bindings: facts.bindings.clone(), rsrc2: facts.rsrc2 })
+        Ok(CsProgram { object, bindings: facts.bindings.clone(), rsrc2: facts.rsrc2, denorm32_left: facts.denorm32_left })
     }
 
     fn slots_of(&self, facts: &Facts) -> Result<ComputeSlots, &'static str> {
@@ -1070,6 +1168,10 @@ impl ComputeStore for ComputeIndex {
         self.program_of(self.facts(id)?)
     }
 
+    fn compute_by_header(&self, id: &ComputeId, header: &DispatchHeader) -> Result<CsProgram, &'static str> {
+        self.program_of(self.facts_by_header(id, header)?)
+    }
+
     fn compute_for(&self, id: &ComputeId, specs: &DispatchSpecs, addresses: bool) -> Result<CsProgram, &'static str> {
         self.program_of(self.facts_for(id, specs, addresses)?)
     }
@@ -1078,6 +1180,10 @@ impl ComputeStore for ComputeIndex {
 impl ComputeSlotSource for ComputeIndex {
     fn slots(&self, id: &ComputeId) -> Result<ComputeSlots, &'static str> {
         self.slots_of(self.facts(id)?)
+    }
+
+    fn slots_by_header(&self, id: &ComputeId, header: &DispatchHeader) -> Result<ComputeSlots, &'static str> {
+        self.slots_of(self.facts_by_header(id, header)?)
     }
 
     fn slots_for(&self, id: &ComputeId, specs: &DispatchSpecs, addresses: bool) -> Result<ComputeSlots, &'static str> {
@@ -1101,28 +1207,67 @@ pub(crate) fn load_programs(store: &Path) -> Result<(Vec<Lowered>, Census), Stri
     load_programs_at(paths)
 }
 
+/// Where `load_programs_at` spent its time: microseconds summed over its threads, and the pass's own wall clock.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct RecordPhases {
+    /// `ComputeProgram::read`: the record file read and decoded.
+    pub read_us: u128,
+    /// The record's key spec, the capture and the lowering again (decode, lane scan, analysis, translation: `lower_with`).
+    pub lower_us: u128,
+    /// The check that the lowering equals the record.
+    pub compare_us: u128,
+    /// The wall clock of the threaded pass, and the threads it ran on.
+    pub wall_us: u128,
+    pub threads: usize,
+}
+
 /// `load_programs` over the record files named (the shared store's entries).
 pub(crate) fn load_programs_at(paths: Vec<PathBuf>) -> Result<(Vec<Lowered>, Census), String> {
+    load_programs_timed(paths, super::startup::load_threads()).map(|(loaded, census, _)| (loaded, census))
+}
+
+/// `load_programs_at` on `threads` threads, with where the time went (the live store line prints it).
+pub(crate) fn load_programs_timed(paths: Vec<PathBuf>, threads: usize) -> Result<(Vec<Lowered>, Census, RecordPhases), String> {
     let mut loaded = Vec::new();
     let mut census = Census::default();
-    for path in paths.into_iter().take(MAX_COMPUTE_PROGRAMS + 1) {
-        if loaded.len() == MAX_COMPUTE_PROGRAMS {
-            census.note(&Err(Refusal::new("compute_bound")));
-            break;
-        }
+    let paths: Vec<PathBuf> = paths.into_iter().take(MAX_COMPUTE_PROGRAMS + 1).collect();
+    let mut phases = RecordPhases { threads: threads.max(1), ..Default::default() };
+    let wall = std::time::Instant::now();
+    // Each record is read and lowered again on the load threads (the live boot's 769 programs took 53 s one after the other,
+    // before the first flip); the outcomes are merged here in path order, so the result is what a single thread would make.
+    let outcomes = super::wholetool::parallel(&paths, threads, |path| {
+        let mut us = [0u128; 3];
+        let t = std::time::Instant::now();
         let outcome = (|| -> Result<Lowered, Refusal> {
-            let program = ComputeProgram::read(&path).map_err(|e| Refusal::with("compute_record_unreadable", e))?;
+            let program = ComputeProgram::read(path).map_err(|e| Refusal::with("compute_record_unreadable", e))?;
+            us[0] = t.elapsed().as_micros();
+            let t = std::time::Instant::now();
             let capture = ComputeCapture {
                 header: program.cs.header.clone(), code: program.cs.code.clone(), code_hash: program.cs.code_hash,
                 modifier: program.modifier, from_registers: program.from_registers,
             };
             let spec = program.cs.key_spec().map_err(Refusal::new)?;
             let again = lower_with(&capture, spec.wave64, Some(&spec.resources), spec.bindless, spec.addresses, true)?;
-            if again.program != program {
+            us[1] = t.elapsed().as_micros();
+            let t = std::time::Instant::now();
+            let same = again.program == program;
+            us[2] = t.elapsed().as_micros();
+            if !same {
                 return Err(Refusal::new("compute_record_differs"));
             }
             Ok(again)
         })();
+        (outcome, us)
+    });
+    phases.wall_us = wall.elapsed().as_micros();
+    for (outcome, us) in outcomes {
+        phases.read_us += us[0];
+        phases.lower_us += us[1];
+        phases.compare_us += us[2];
+        if loaded.len() == MAX_COMPUTE_PROGRAMS {
+            census.note(&Err(Refusal::new("compute_bound")));
+            break;
+        }
         match outcome {
             Ok(again) => {
                 census.items += 1;
@@ -1132,7 +1277,7 @@ pub(crate) fn load_programs_at(paths: Vec<PathBuf>) -> Result<(Vec<Lowered>, Cen
             Err(refusal) => census.note(&Err(refusal)),
         }
     }
-    Ok((loaded, census))
+    Ok((loaded, census, phases))
 }
 
 /// `load_programs`, indexed by the registered content hash and the wave size (no device objects yet).
@@ -1255,7 +1400,7 @@ mod tests {
 
     pub(super) fn regs(rsrc2: u32, local: [u32; 3]) -> Vec<(u32, u32)> {
         vec![(REG_PGM_LO, 0), (REG_PGM_LO + 1, 0), (REG_NUM_THREAD_X, local[0]), (REG_NUM_THREAD_X + 1, local[1]),
-            (REG_NUM_THREAD_X + 2, local[2]), (REG_RSRC2, rsrc2)]
+            (REG_NUM_THREAD_X + 2, local[2]), (REG_RSRC1, 0x402c_0000), (REG_RSRC2, rsrc2)]
     }
 
     /// RSRC2 for `users` user SGPRs, TGID x enabled, `lds` 128-dword units.
@@ -1280,7 +1425,9 @@ mod tests {
             let mut pairs = full.clone();
             pairs.remove(i);
             let err = ComputeCapture::new(header(&pairs), &[END], 0).err().unwrap();
-            assert_eq!((err.name.as_str(), err.detail.as_str()), (refusal::HEADER_REG_MISSING, format!("{reg:#x}").as_str()));
+            // (RSRC1 is the program's float mode: its absence has its own name.)
+            let name = if *reg == REG_RSRC1 { rdna::translate::floatmode::refusal::HEADER_MISSING } else { refusal::HEADER_REG_MISSING };
+            assert_eq!((err.name.as_str(), err.detail.as_str()), (name, format!("{reg:#x}").as_str()));
         }
         let mut twice = full.clone();
         twice.push((REG_RSRC2, 0));
@@ -1322,6 +1469,16 @@ mod tests {
         assert_eq!(ok(rsrc2(2, 0) | RSRC2_TG_SIZE_EN, [64, 1, 1]), refusal::TG_SIZE_SGPR);
         assert_eq!(ok(rsrc2(2, 96), [64, 1, 1]), "");
         assert_eq!(ok(rsrc2(2, 97), [64, 1, 1]), refusal::LDS_OVER_LIMIT);
+    }
+
+    /// Row proof-0132, the code bound: a program of `MAX_CODE_WORDS` words is captured and one word more is `compute_code_too_large`
+    /// (s_nop is one word, so the program's extent is its length).
+    #[test]
+    fn code_past_the_word_limit_is_refused_by_name_and_code_at_it_is_not() {
+        const NOP: u32 = 0xbf80_0000;
+        let capture = |words: usize| ComputeCapture::new(header(&regs(rsrc2(2, 0), [64, 1, 1])), &vec![NOP; words], 0);
+        assert_eq!(capture(MAX_CODE_WORDS).ok().map(|c| c.code.len()), Some(MAX_CODE_WORDS));
+        assert_eq!(capture(MAX_CODE_WORDS + 1).err().map(|r| r.name), Some(refusal::CODE_TOO_LARGE.to_string()));
     }
 
     #[test]
@@ -1428,6 +1585,57 @@ mod tests {
         assert!(index.facts(&id).is_ok());
         index.insert(&b.program, &b.resources).unwrap();
         assert_eq!(index.facts(&id).err(), Some(lookup::STORE_HEADER_AMBIGUOUS));
+    }
+
+    #[test]
+    fn a_stored_programs_resource_list_is_read_from_its_recipe_rows_as_the_lowering_made_it() {
+        // S4: the load does not lower again, so the list the index takes must be the one the lowering made.
+        for specs in [Some(vec![buffer(20, 4), buffer(20, 4)]), None] {
+            let Ok(lowered) = lower(&loop_capture(), true, specs.as_deref()) else { continue };
+            let read = resources_of_recipe(&lowered.recipe).expect("rows in plan order");
+            assert_eq!(read.iter().map(|r| (r.res, r.kind, r.writes)).collect::<Vec<_>>(),
+                lowered.resources.iter().map(|r| (r.res, r.kind, r.writes)).collect::<Vec<_>>());
+            assert!(!read.is_empty());
+        }
+        let empty = lower(&capture(rsrc2(2, 0), [64, 1, 1]), true, None).ok().unwrap();
+        assert_eq!(resources_of_recipe(&empty.recipe).unwrap().len(), empty.resources.len());
+        // Rows out of plan order are not a resource list.
+        let mut rows = lower(&loop_capture(), true, Some(&[buffer(20, 4), buffer(20, 4)])).ok().unwrap().recipe;
+        let at: Vec<usize> = rows.iter().enumerate().filter(|(_, r)| r.op == recipe::RecipeOp::Resource).map(|(i, _)| i).collect();
+        rows.swap(at[0], at[1]);
+        assert!(resources_of_recipe(&rows).is_none());
+    }
+
+    #[test]
+    fn the_dispatchs_own_header_picks_among_two_stored_headers_and_no_equal_header_is_named() {
+        use crate::gpu::native_frame::regs::{Regs, Space};
+        let mut index = ComputeIndex::new();
+        let a = lower(&capture(rsrc2(2, 0), [64, 1, 1]), true, None).ok().unwrap();
+        let b = lower(&capture(rsrc2(3, 0), [64, 1, 1]), true, None).ok().unwrap();
+        let c = lower(&capture(rsrc2(2, 0), [32, 2, 1]), true, None).ok().unwrap();
+        for l in [&a, &b, &c] {
+            index.insert(&l.program, &l.resources).unwrap();
+        }
+        let id = ComputeId { cs: std::num::NonZeroU64::new(a.program.cs.code_hash).unwrap(), spec: contract::ComputeSpec { wave64: true } };
+        // The lookup by id alone is ambiguous by name, as it was.
+        assert_eq!(index.facts(&id).err(), Some(lookup::STORE_HEADER_AMBIGUOUS));
+        let by = |rsrc, local| index.facts_by_header(&id, &DispatchHeader { rsrc2: rsrc, local }).map(|f| f.program_id);
+        assert_eq!(by(rsrc2(2, 0), [64, 1, 1]), Ok(a.program.id()));
+        assert_eq!(by(rsrc2(3, 0), [64, 1, 1]), Ok(b.program.id()));
+        assert_eq!(by(rsrc2(2, 0), [32, 2, 1]), Ok(c.program.id()));
+        // A header no stored program has is named, never the nearest; an id that is not stored is a miss.
+        assert_eq!(by(rsrc2(4, 0), [64, 1, 1]).err(), Some(lookup::STORE_HEADER_UNMATCHED));
+        let miss = ComputeId { cs: std::num::NonZeroU64::new(1).unwrap(), spec: contract::ComputeSpec { wave64: true } };
+        assert_eq!(index.facts_by_header(&miss, &DispatchHeader { rsrc2: 0, local: [1, 1, 1] }).err(), Some(lookup::STORE_MISS));
+        // The header is read from the dispatch's own registers; a partial group is named.
+        let mut regs = Regs::new();
+        regs.set(Space::Sh, crate::gpu::native_frame::compute::REG_NUM_THREAD_X, 64);
+        regs.set(Space::Sh, crate::gpu::native_frame::compute::REG_NUM_THREAD_X + 1, 1);
+        regs.set(Space::Sh, crate::gpu::native_frame::compute::REG_NUM_THREAD_X + 2, 1);
+        regs.set(Space::Sh, crate::gpu::native_frame::compute::REG_RSRC2, rsrc2(3, 0));
+        assert_eq!(DispatchHeader::read(&regs), Ok(DispatchHeader { rsrc2: rsrc2(3, 0), local: [64, 1, 1] }));
+        regs.set(Space::Sh, crate::gpu::native_frame::compute::REG_NUM_THREAD_X, 0x1_0040);
+        assert_eq!(DispatchHeader::read(&regs), Err(crate::gpu::native_frame::compute::refusal::PARTIAL_GROUP));
     }
 
     #[test]
@@ -1621,7 +1829,7 @@ mod tests {
 
     #[test]
     fn a_program_without_a_shader_object_is_built_from_its_dispatch_registers_and_says_so() {
-        let cap = ComputeCapture::from_dispatch_registers(&EBOOT_CODE, 0x90, [64, 1, 1]).unwrap();
+        let cap = ComputeCapture::from_dispatch_registers(&EBOOT_CODE, 0x402c_0000, 0x90, [64, 1, 1]).unwrap();
         assert!(cap.from_registers);
         assert_eq!(cap.modifier, 0);
         assert_eq!(cap.code_hash, hash_words(&EBOOT_CODE));
@@ -2030,19 +2238,52 @@ mod tests {
         let spec = l.program.cs.key_spec().unwrap();
         assert!(spec.bindless);
         recipe::validate(&l.recipe, &spec, &l.program.cs, &l.program.recipe_bindings()).unwrap();
-        // The module appends to the ring (OpAtomicIAdd) and holds the push constants of the ring (OpTypePointer PushConstant).
-        let (mut atomic, mut push) = (0, 0);
+        // The module appends to the ring (OpAtomicIAdd, once, in the module's one refusal function), each refusal's site calls that function
+        // (OpFunctionCall), and it holds the push constants of the ring (OpTypePointer PushConstant).
+        let (mut atomic, mut calls, mut push) = (0, 0, 0);
         let mut at = 5;
         while at < l.spirv.len() {
             let (op, len) = (l.spirv[at] & 0xFFFF, (l.spirv[at] >> 16) as usize);
             atomic += usize::from(op == 234);
+            calls += usize::from(op == 57);
             push += usize::from(op == 32 && l.spirv[at + 2] == 9);
             at += len.max(1);
         }
-        assert!(atomic >= 2, "the table's two refusals each append once");
+        assert!(atomic >= 1, "the refusal function appends");
+        assert!(calls >= 2, "the table's two refusals each call it");
         assert!(push >= 1);
         // Lowered again from its record, it is the same program.
         let again = lower_in(&cap, true, Some(&spec.resources), true).ok().unwrap();
         assert_eq!(again.program, l.program);
+    }
+
+    /// Rows proof-0133, proof-0135 and proof-0136: each refusal is raised for its own cause.
+    #[test]
+    fn a_translator_warning_a_missing_spec_and_a_block_that_is_not_the_sgpr_block_each_refuse_by_their_own_name() {
+        use crate::gpu::lane_probe::asm;
+        // proof-0136: s_getreg_b32 reads a hardware register the translation does not model and warns ("returns 0"); a compute
+        // translation with a warning is refused by name, and the same program without that instruction lowers.
+        let with = |code: &[u32]| ComputeCapture::new(header(&regs(rsrc2(2, 0), [64, 1, 1])), code, 0).unwrap();
+        let mut warns = asm::sopk("s_getreg_b32", 0, 1);
+        warns.push(END);
+        let refused = lower(&with(&warns), true, None).err().expect("a warning refuses");
+        assert_eq!(refused.name, refusal::TRANSLATOR_WARNING);
+        assert!(refused.detail.contains("s_getreg_b32"), "{}", refused.detail);
+        assert_eq!(name(lower(&with(&[END]), true, None)), "");
+        // proof-0133: a resource the plan needs descriptor facts for (an image) has no default spec: without the dispatch's own
+        // specs it is refused by name and the index of the resource.
+        let cap = ComputeCapture::new(title_header(), &TITLE_CODE, 1).unwrap();
+        let unknown = lower(&cap, true, None).err().expect("images have no default spec");
+        assert_eq!(unknown.name, refusal::RESOURCE_SPEC_UNKNOWN);
+        // proof-0135: the first binding is the SGPR block as a uniform buffer in either form, as push-constant data only in the
+        // bindless form (the fixed layout), and anything else, or none, is not the block.
+        assert!(sgpr_block_is_read_as_the_store_reads_it(Some(BindingKind::SgprUniform), false));
+        assert!(sgpr_block_is_read_as_the_store_reads_it(Some(BindingKind::SgprUniform), true));
+        assert!(!sgpr_block_is_read_as_the_store_reads_it(Some(BindingKind::SgprData), false));
+        assert!(sgpr_block_is_read_as_the_store_reads_it(Some(BindingKind::SgprData), true));
+        for other in [BindingKind::Buffer(0), BindingKind::Image(0), BindingKind::Sampler(0), BindingKind::ImageArray(0)] {
+            assert!(!sgpr_block_is_read_as_the_store_reads_it(Some(other), true) && !sgpr_block_is_read_as_the_store_reads_it(Some(other), false));
+        }
+        assert!(!sgpr_block_is_read_as_the_store_reads_it(None, true));
     }
 }

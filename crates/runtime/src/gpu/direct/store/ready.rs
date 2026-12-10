@@ -683,7 +683,7 @@ mod tests {
         Identity {
             device_uuid: [0x2b; 16], uuid: [0x1a; 16], binary_version: 11, vendor: 2, device: 3,
             driver_version: 4, driver_id: 5, driver_info: "fake".into(),
-            pipeline_cache_uuid: [7; 16], max_reconvergence: false, nan_preserve: false, nan_preserve_widths: 0,
+            pipeline_cache_uuid: [7; 16], max_reconvergence: false, nan_preserve: false, nan_preserve_widths: 0, float_controls: 0,
         }
     }
 

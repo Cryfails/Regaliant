@@ -66,9 +66,12 @@
 mod active;
 mod alu;
 pub mod export_class;
+pub mod floatmode;
 pub mod fmtplan;
 pub mod gs;
 mod mem;
+/// The merged wave info (s3) the NGG vertex stage starts with (`mem::stage_inputs`): the native cover proof reads the program's EXEC set-up from it.
+pub use mem::NGG_WAVE_INFO;
 pub mod native;
 pub mod semantic;
 mod waveor;
@@ -876,6 +879,10 @@ pub struct Spec {
     /// `addresses` (else the stage is refused by name, `fmtplan::refusal::VERTEX_INPUT_OVER_LIMIT`). Part of the spec's words and hash only
     /// when set.
     pub vertex_input_limit: Option<u32>,
+    /// The program's own float mode, from its stage's RSRC1 (`floatmode::FloatMode`): the module declares its own Vulkan float controls
+    /// and the OMOD, CLAMP and MODE rules follow it. None: no mode (the old core's translations, tests): the module declares none. Part of
+    /// the spec's words and hash only when set.
+    pub float_mode: Option<floatmode::FloatMode>,
 }
 
 /// The guest page table of GPU-resolved chains (`Spec::gpu_loads`,
@@ -1053,6 +1060,10 @@ impl std::hash::Hash for Spec {
         if let Some(n) = self.vertex_input_limit {
             0x5649_4C4Du32.hash(state);
             n.hash(state);
+        }
+        if let Some(fm) = self.float_mode {
+            0x464C_4D44u32.hash(state);
+            fm.hash(state);
         }
         if let Some((t, tag)) = self.outlier {
             0x4F55_544Cu32.hash(state);
@@ -1564,6 +1575,10 @@ pub mod ring {
     pub const CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE: u32 = 2;
     /// An image table entry that holds the null slot: `extra` is the entry's index.
     pub const CODE_IMAGE_TABLE_ENTRY: u32 = 3;
+    /// Several image table entries of 0 to 63 that hold the null slot, named together (`extra` holds one bit for each entry): the host
+    /// reads each bit as the `CODE_IMAGE_TABLE_ENTRY` of that entry, once for each (command, entry). Never named by a program of the
+    /// ungated layout; the shader appends it for the entries a command's gate has not named yet.
+    pub const CODE_IMAGE_TABLE_ENTRY_MASK: u32 = 29;
     /// A GPU-resolved chain reached memory no run of the arena's run table holds (a gap, or a range that straddles two runs).
     pub const CODE_DESC_GPU_UNMAPPED: u32 = 16;
     /// A T# a shader wrote that the key table (C4) holds no view of (`desc_gpu_image_unregistered`): the engine made no view of those
@@ -1606,97 +1621,139 @@ pub mod ring {
     /// Byte offset of the ring's device address in the push constants.
     pub const PUSH_ADDR: u32 = 16;
 
-    /// The claim table: after the ring's entries (at `HEADER_BYTES + cap * ENTRY_BYTES`), `CLAIM_SLOTS` slots of `CLAIM_SLOT_BYTES`, zeroed with the
-    /// header at each frame start. A lane that is about to name a refusal first claims the refusal's tuple here; a lane that finds the same
-    /// tuple claimed already names nothing (the reader keeps one hole for each (command, code, entry) too: `ring.rs`
-    /// `holes_from_bytes_with`), so the ring holds one entry for each distinct refusal, not one for each lane that hit it.
-    ///
-    /// A slot holds the whole tuple, never a shortened key: word 0 the tag, words 1 to 3 the command's sequence number, its queue and the
-    /// refusal's detail, each a full 32 bits (`claim_detail`). The tag is the claim itself, taken with one compare-exchange from 0: bits 25 to 30
-    /// the code (1 to `CLAIM_CODE_MAX`), bits 0 to 24 bits of the tuple's hash, bit 31 (`CLAIM_READY`) clear. The lane that took the slot writes words 1
-    /// to 3, then sets `CLAIM_READY` after a memory barrier; a lane that finds its tag with the bit set compares the three words and skips only
-    /// when all are equal (a tag shared by two tuples goes on to the next slot, so no refusal is taken for another); a lane that finds its tag
-    /// without the bit (another invocation took the slot in the same moment and has not published it) names the refusal: a name too many
-    /// is read as one by the reader, a name too few would lose a refusal. A lane tries `CLAIM_PROBES` slots from the hash's first one;
-    /// a tuple whose slots all hold other tuples is named by every lane that hits it (the ring is then the one that overflows, and says so:
-    /// `ring_overflow` with the count of the lanes that asked and the first command that found the ring full).
-    pub const CLAIM_SLOTS: u32 = 16384;
-    /// Bytes of a claim slot.
-    pub const CLAIM_SLOT_BYTES: u32 = 16;
-    /// Bytes of the claim table.
-    pub const CLAIM_BYTES: u32 = CLAIM_SLOTS * CLAIM_SLOT_BYTES;
-    /// Slots a tuple may take, linear from its first one.
-    pub const CLAIM_PROBES: u32 = 32;
-    /// Set in a slot's tag once its words 1 to 3 are written.
-    pub const CLAIM_READY: u32 = 1 << 31;
-    /// The tag's code field: bits 25 to 30.
-    pub const CLAIM_CODE_SHIFT: u32 = 25;
-    /// The largest code a tag holds; a shader never names a refusal with a larger code (the translation refuses one that is).
-    pub const CLAIM_CODE_MAX: u32 = 63;
-    /// The multipliers of the hash (the first is Knuth's 2^32 / golden ratio, the others murmur3's finalizer).
-    pub const CLAIM_MUL: u32 = 0x9E37_79B1;
-    pub const CLAIM_MUL2: u32 = 0x85EB_CA6B;
-    pub const CLAIM_MUL3: u32 = 0xC2B2_AE35;
+    /// Byte offset of the command's gate block in the push constants (the device address of its first block: the vertex or compute
+    /// stage's own block; a pixel stage's is `GATE_BYTES` after it; 0 when the command has none).
+    pub const PUSH_GATE: u32 = 40;
     /// The graphics queue's number in the ring entry's `detail`.
     pub const QUEUE_GFX: u32 = u32::MAX;
 
-    /// The detail a refusal's claim holds: for the out-of-range image table index (`addr` is the index; the reader keeps one hole for each
-    /// distinct index) the index; for every other code (the reader keeps one hole for each entry or resource, `extra`) the `extra`. The first
-    /// claimant's `addr` is the one the entry keeps for a code whose tuple leaves it out. Every 32-bit value is a detail.
-    pub fn claim_detail(code: u32, addr: u32, extra: u32) -> u32 {
-        if code == CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE { addr } else { extra }
+    /// The ring names each distinct refusal once, not once for each lane that hit it, through the command's gate block: a few words of
+    /// device-local memory the host zeroes at each frame start (`native_frame::ring::Gates`) and never reads. A stage's block is
+    /// [`GATE_WORDS`] words, and the pixel stage's block follows the vertex stage's (a compute stage has one). Each refusal site tests the
+    /// gate of its own kind before it appends, with the subgroup's operations (one lane acts for the lanes of its tangle that name the
+    /// same refusal) and one atomic for each tangle that has something new to say; no lane loops, calls or waits. A gate only turns away a
+    /// refusal whose exact key is held already by a lane that appended it, so no refusal is lost, whatever its value; a key a gate has
+    /// no room for (a second value in a one-value word) is appended by every tangle that names it, never skipped, and the host folds
+    /// the repeats (`native_frame::ring::holes_from_bytes_with`).
+    ///
+    /// The words of a block: 0 and 1 hold one bit for each resource 0 to 63 (a global pointer's or buffer's `CODE_GLOBAL_OUT_OF_EXTENT` or
+    /// `CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT`: one resource is one kind, so one bit is one key); 2 and 3 one bit for each image table entry 0 to
+    /// 63 (`CODE_IMAGE_TABLE_ENTRY`, named together in a `CODE_IMAGE_TABLE_ENTRY_MASK` entry); 4 holds the one entry of 64 or more and 5 the
+    /// one index past the table (`CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE`), 6 the one layer count (`CODE_IMAGE_SLICE_OUT_OF_RANGE`) and 7 the
+    /// one resource of 64 or more, each as the value plus one (0: none yet).
+    pub const GATE_WORDS: u32 = 8;
+    /// Bytes of a stage's gate block.
+    pub const GATE_BYTES: u32 = GATE_WORDS * 4;
+    /// Resources a bit stands for in words 0 and 1.
+    pub const GATE_RES_BITS: u32 = 64;
+    /// Word of the first of the two entry-mask words.
+    pub const GATE_MASK_AT: u32 = 2;
+    /// Table entries a bit stands for in the entry-mask words.
+    pub const GATE_MASK_BITS: u32 = 64;
+    /// Word of the one table entry of `GATE_MASK_BITS` or more.
+    pub const GATE_ENTRY_AT: u32 = 4;
+    /// Word of the one index past the table.
+    pub const GATE_INDEX_AT: u32 = 5;
+    /// Word of the one layer count.
+    pub const GATE_LAYERS_AT: u32 = 6;
+    /// Word of the one resource of `GATE_RES_BITS` or more.
+    pub const GATE_RES_AT: u32 = 7;
+
+    /// The key a refusal site gives its gate.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    pub enum Gate {
+        /// A resource's extent refusal (the plan's resource index).
+        Res(u32),
+        /// An image table entry the CPU left at the null slot.
+        Entry(u32),
+        /// An image table index past the table.
+        Index(u32),
+        /// A slice outside the view's layers (the view's layer count).
+        Layers(u32),
     }
 
-    /// The hash of a tuple (the shader's own sequence: `mem::ring_claim_function`).
-    pub fn claim_hash(seq: u32, queue: u32, code: u32, detail: u32) -> u32 {
-        let mut a = seq.wrapping_mul(CLAIM_MUL);
-        a ^= queue;
-        a = a.wrapping_mul(CLAIM_MUL2);
-        a ^= detail;
-        a = a.wrapping_mul(CLAIM_MUL3);
-        a ^= code;
-        a ^= a >> 15;
-        a = a.wrapping_mul(CLAIM_MUL);
-        a ^ (a >> 13)
-    }
-
-    /// The tag of a tuple whose hash is `hash` (never 0 and never with `CLAIM_READY`: a code is at least 1), or None for a code that does
-    /// not fit its field.
-    pub fn claim_tag(code: u32, hash: u32) -> Option<u32> {
-        (1..=CLAIM_CODE_MAX).contains(&code).then(|| code << CLAIM_CODE_SHIFT | (hash >> 7) & ((1 << CLAIM_CODE_SHIFT) - 1))
-    }
-
-    /// The slot of the `probe`th try of a hash.
-    pub fn claim_slot(hash: u32, probe: u32) -> u32 {
-        hash.wrapping_add(probe) & (CLAIM_SLOTS - 1)
-    }
-
-    /// What a lane that is about to name a refusal does (the shader's own sequence, as plain code for the tests): true when the refusal
-    /// is named already (its tuple is in the table, published) and the lane names nothing. `table` is the claim table's words
-    /// (`CLAIM_BYTES / 4` of them).
-    pub fn claim(table: &mut [u32], seq: u32, queue: u32, code: u32, detail: u32) -> bool {
-        let hash = claim_hash(seq, queue, code, detail);
-        let Some(tag) = claim_tag(code, hash) else { return false };
-        for p in 0..CLAIM_PROBES {
-            let at = claim_slot(hash, p) as usize * 4;
-            let cur = table[at];
-            if cur == 0 {
-                // One compare-exchange takes the slot; the words, then the ready bit.
-                table[at] = tag;
-                table[at + 1..at + 4].copy_from_slice(&[seq, queue, detail]);
-                table[at] |= CLAIM_READY;
-                return false;
+    /// What a tangle (the lanes of one subgroup that name a refusal of one site together) appends for `keys`, one for each lane, as plain
+    /// code (the shader's own sequence, `mem::ring_hole`, for the tests): `words` is the command's gate block, and the result the ring
+    /// entries the tangle appends in order, each (code, key or mask). A gate that is `None` has no block: every lane appends.
+    pub fn gate_tangle(words: Option<&mut [u32; GATE_WORDS as usize]>, keys: &[Gate]) -> Vec<(u32, u64)> {
+        let mut out = Vec::new();
+        let Some(w) = words else {
+            for k in keys {
+                out.push(match *k {
+                    Gate::Res(r) => (0, u64::from(r)),
+                    Gate::Entry(v) => (CODE_IMAGE_TABLE_ENTRY, u64::from(v)),
+                    Gate::Index(v) => (CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE, u64::from(v)),
+                    Gate::Layers(v) => (CODE_IMAGE_SLICE_OUT_OF_RANGE, u64::from(v)),
+                });
             }
-            if cur & !CLAIM_READY == tag {
-                if cur & CLAIM_READY == 0 {
-                    return false;
-                }
-                if table[at + 1..at + 4] == [seq, queue, detail] {
-                    return true;
+            return out;
+        };
+        // A value gate: the first lane's value is tried by one lane, any other value by each of its lanes.
+        let value = |w: &mut u32, v: u32, code: u32, out: &mut Vec<(u32, u64)>| {
+            let key = v.wrapping_add(1);
+            let old = *w;
+            if old == 0 {
+                *w = key;
+            }
+            // A lane skips only when the word holds its own key, set by a lane that named it (a word of 0 holds none: the key that wraps to 0
+            // is named by every tangle).
+            if !(old == key && old != 0) {
+                out.push((code, u64::from(v)));
+            }
+        };
+        // Bits first (one lane acts for the tangle), then the values.
+        let (mut res_bits, mut mask_bits) = ([0u32; 2], [0u32; 2]);
+        for k in keys {
+            match *k {
+                Gate::Res(r) if r < GATE_RES_BITS => res_bits[(r / 32) as usize] |= 1 << (r % 32),
+                Gate::Entry(v) if v < GATE_MASK_BITS => mask_bits[(v / 32) as usize] |= 1 << (v % 32),
+                _ => {}
+            }
+        }
+        for (i, bits) in res_bits.iter().enumerate() {
+            if *bits != 0 {
+                // The tangle's lanes name one resource each (a site has one): one entry for each new bit.
+                let new = bits & !w[i];
+                w[i] |= bits;
+                for b in (0..32).filter(|b| new >> b & 1 != 0) {
+                    out.push((0, u64::from(i as u32 * 32 + b)));
                 }
             }
         }
-        false
+        let new: Vec<u32> = (0..2).map(|i| mask_bits[i] & !w[GATE_MASK_AT as usize + i]).collect();
+        for i in 0..2 {
+            w[GATE_MASK_AT as usize + i] |= mask_bits[i];
+        }
+        if new.iter().any(|&n| n != 0) {
+            out.push((CODE_IMAGE_TABLE_ENTRY_MASK, u64::from(new[1]) << 32 | u64::from(new[0])));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for k in keys {
+            match *k {
+                Gate::Res(r) if r >= GATE_RES_BITS => {
+                    if seen.insert((GATE_RES_AT, r)) {
+                        value(&mut w[GATE_RES_AT as usize], r, 0, &mut out);
+                    }
+                }
+                Gate::Entry(v) if v >= GATE_MASK_BITS => {
+                    if seen.insert((GATE_ENTRY_AT, v)) {
+                        value(&mut w[GATE_ENTRY_AT as usize], v, CODE_IMAGE_TABLE_ENTRY, &mut out);
+                    }
+                }
+                Gate::Index(v) => {
+                    if seen.insert((GATE_INDEX_AT, v)) {
+                        value(&mut w[GATE_INDEX_AT as usize], v, CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE, &mut out);
+                    }
+                }
+                Gate::Layers(v) => {
+                    if seen.insert((GATE_LAYERS_AT, v)) {
+                        value(&mut w[GATE_LAYERS_AT as usize], v, CODE_IMAGE_SLICE_OUT_OF_RANGE, &mut out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
     }
 
 }
@@ -1775,6 +1832,7 @@ pub fn sgpr_data_dwords(plan: &Plan) -> u32 {
 
 pub(crate) struct Types {
     pub bool_: Word,
+    pub void: Word,
     pub u32: Word,
     pub i32: Word,
     pub f32: Word,
@@ -1811,6 +1869,8 @@ pub(crate) struct ImageRes {
 
 pub(crate) struct T<'a> {
     pub b: Builder,
+    /// The float mode's f16 types (`floatmode`).
+    pub fm: floatmode::FmState,
     pub t: Types,
     pub glsl: Word,
     pub spec: &'a Spec,
@@ -1860,6 +1920,16 @@ pub(crate) struct T<'a> {
     /// `ring_writes`: the push constant block variable holding the command's sequence number and the refusal ring's
     /// address (`ring::PUSH_SEQ`, `ring::PUSH_ADDR`), and the members of the two in it.
     pub ring_push: Option<(Word, u32, u32)>,
+    /// The member of the push constant block holding the command's gate block address (`ring::PUSH_GATE`); none in the layouts that have
+    /// no gate (every lane then appends, as the ring's contract had it before the claim).
+    pub ring_gate: Option<u32>,
+    /// What the refusal ring's sites pass their call (`mem::ring_load_push`, read once in the entry block): the command's sequence number, its
+    /// queue (0 where the layout has none), the ring's address and the gate block's address (0: none).
+    pub ring_vals: Option<(Word, Word, Word, Word)>,
+    /// The module's one refusal function (`mem::ring_name_function`), made before the program's own function when the translation carries the ring.
+    pub ring_fn: Option<Word>,
+    /// The refusal function uses subgroup operations: the capabilities are declared after the check of the program's own cross-lane code.
+    pub ring_caps: bool,
     /// The member of the push constant block holding the command's queue (the fixed layout's pad word), written to a HOLE's `detail`.
     pub ring_queue: Option<u32>,
     pub table_offsets: HashMap<u32, Word>,
@@ -2006,9 +2076,6 @@ pub(crate) struct T<'a> {
     /// The module's one function that converts a raw formatted element (`mem::raw_load_function`), made before the program's own function
     /// when the program has formatted buffers and the raw side (bindless, addresses).
     pub raw_fn: Option<Word>,
-    /// The module's one function that claims a refusal in the ring's claim table (`mem::ring_claim_function`), made before the program's own function
-    /// when the translation carries the refusal ring.
-    pub claim_fn: Option<Word>,
     pub attr_vars: HashMap<u32, (Word, Word)>,
     /// A vertex attribute of `NumClass::Any`: its sint and uint inputs (`attr_vars` holds the float one).
     pub attr_alts: HashMap<u32, [(Word, Word); 2]>,
@@ -3773,6 +3840,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     let v4i = b.type_vector(i32t, 4);
     let t = Types {
         bool_,
+        void,
         u32: u32t,
         i32: i32t,
         f32: f32t,
@@ -3894,7 +3962,10 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         fmt_table: None,
         fmt_plan: None,
         raw_fn: None,
-        claim_fn: None,
+        ring_gate: None,
+        ring_vals: None,
+        ring_fn: None,
+        ring_caps: false,
         attr_vars: HashMap::default(),
         attr_alts: HashMap::default(),
         texel: HashMap::default(),
@@ -3941,6 +4012,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         complete: if wave_masks { crate::wavemask::complete_masks(code, spec.wave64) } else { Default::default() },
         own_bit: None,
         warnings: Vec::new(),
+        fm: Default::default(),
         params: 0,
         mrt_mask: 0,
         pc_var: 0,
@@ -4280,9 +4352,12 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     if tr.spec.addresses && tr.spec.bindless && tr.spec.resources.iter().any(|r| matches!(r, ResSpec::Buffer { format: FORMAT_NATIVE, .. })) {
         tr.raw_fn = Some(mem::raw_load_function(&mut tr)?);
     }
+    // The refusal ring's one function (a program with sites calls it from each).
     if ring_writes {
-        tr.claim_fn = Some(mem::ring_claim_function(&mut tr)?);
+        tr.ring_fn = Some(mem::ring_name_function(&mut tr)?);
     }
+    // The program's float mode: the refusals its value and code give (`floatmode`).
+    floatmode::check_program(&mut tr, code);
     // Function.
     let fn_ty = tr.b.type_function(void, []);
     let func = e(tr.b.begin_function(void, None, spirv::FunctionControl::NONE, fn_ty))?;
@@ -4537,13 +4612,20 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         // members at these offsets): the stage's SGPR data offset (when it has one), the command's sequence number, the refusal
         // ring's address and the SGPR data's device address (one for the vertex or compute stage, one for the pixel stage).
         let st = tr.b.id();
-        tr.b.type_struct_id(Some(st), [tr.t.u32, tr.t.u32, tr.t.u32, tr.t.u64, tr.t.u64]);
+        if ring_writes {
+            tr.b.type_struct_id(Some(st), [tr.t.u32, tr.t.u32, tr.t.u32, tr.t.u64, tr.t.u64, tr.t.u64]);
+        } else {
+            tr.b.type_struct_id(Some(st), [tr.t.u32, tr.t.u32, tr.t.u32, tr.t.u64, tr.t.u64]);
+        }
         tr.b.decorate(st, Decoration::Block, []);
         tr.b.member_decorate(st, 0, Decoration::Offset, [Operand::LiteralBit32(spec.sgpr_pc.unwrap_or(0))]);
         tr.b.member_decorate(st, 1, Decoration::Offset, [Operand::LiteralBit32(ring::PUSH_SEQ)]);
         tr.b.member_decorate(st, 2, Decoration::Offset, [Operand::LiteralBit32(ring::PUSH_QUEUE)]);
         tr.b.member_decorate(st, 3, Decoration::Offset, [Operand::LiteralBit32(ring::PUSH_ADDR)]);
         tr.b.member_decorate(st, 4, Decoration::Offset, [Operand::LiteralBit32(push_sgpr_addr_offset(spec.stage))]);
+        if ring_writes {
+            tr.b.member_decorate(st, 5, Decoration::Offset, [Operand::LiteralBit32(ring::PUSH_GATE)]);
+        }
         let pt = tr.b.type_pointer(None, StorageClass::PushConstant, st);
         let var = tr.global_var(pt, StorageClass::PushConstant);
         let pu = tr.b.type_pointer(None, StorageClass::PushConstant, tr.t.u32);
@@ -4558,6 +4640,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         if ring_writes {
             tr.ring_push = Some((var, 1, 3));
             tr.ring_queue = Some(2);
+            tr.ring_gate = Some(5);
         }
     } else if let Some(off) = spec.sgpr_pc {
         // A struct type of its own (rspirv merges identical ones, and
@@ -4594,6 +4677,9 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         tr.b.member_decorate(st, 1, Decoration::Offset, [Operand::LiteralBit32(ring::PUSH_ADDR)]);
         let pt = tr.b.type_pointer(None, StorageClass::PushConstant, st);
         tr.ring_push = Some((tr.global_var(pt, StorageClass::PushConstant), 0, 1));
+    }
+    if tr.ring_push.is_some() && tr.ring_fn.is_some() {
+        mem::ring_load_push(&mut tr)?;
     }
     // Initial state: all registers defined (zero), this lane active.
     let f = tr.bool_c(false);
@@ -4725,6 +4811,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     };
     let iface = tr.interface.clone();
     tr.b.entry_point(model, func, "main", iface);
+    floatmode::declare(&mut tr, func);
     // Hardware rounds every float multiply and add (v_mad_f32 / v_mac_f32
     // are not fused): keep the driver from contracting them into FMAs, which
     // changes results in the last bit (texture coordinates on texel
@@ -4766,6 +4853,13 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
             "lane identity: a group of {} threads is not a whole number of 32-lane subgroups, and Vulkan does not say which invocations its partial subgroup holds: subgroup operations here are not proven",
             spec.cs_local_size.iter().map(|&x| u64::from(x.max(1))).product::<u64>()
         ));
+    }
+    // The refusal function's subgroup operations (an elected lane, a broadcast, an OR over the lanes that name a refusal together) are correct
+    // for any set of lanes, so a partial subgroup does not make them unproven: declared after the check above, which is of the program's own.
+    if tr.ring_caps {
+        tr.b.capability(spirv::Capability::GroupNonUniform);
+        tr.b.capability(spirv::Capability::GroupNonUniformBallot);
+        tr.b.capability(spirv::Capability::GroupNonUniformArithmetic);
     }
     let spirv = tr.b.module().assemble();
     let param_mask = tr.out_params.keys().filter(|&&p| p < 32).fold(0u32, |m, &p| m | 1 << p);
@@ -5899,6 +5993,13 @@ fn translate_one(tr: &mut T, ins: &Inst) -> R<()> {
         Enc::Mimg => mem::image(tr, ins),
         Enc::Exp => mem::export(tr, ins),
         Enc::Ds => mem::ds(tr, ins),
+        // RDNA 2 ISA, section 13.8.1 (FLAT fields): "LDS: 0 = normal, 1 = transfer data between LDS and memory instead of VGPRs and memory". The
+        // translation moves the data to and from VGPRs, so the LDS form is a named refusal, never read as the plain access. One bit test per
+        // instruction at translation; nothing in the shader.
+        Enc::Global if crate::bits(ins.w0, 13, 1) != 0 => {
+            tr.warn(format!("{:#x}: {} with the LDS bit (data goes to LDS, not VGPRs) unsupported", ins.pc, ins.name().unwrap_or("global")));
+            Ok(())
+        }
         Enc::Global => mem::global(tr, ins),
         Enc::Flat | Enc::Scratch => {
             tr.warn(format!("{:#x}: {} unsupported", ins.pc, ins.name().unwrap_or("flat/scratch")));
@@ -5993,6 +6094,7 @@ impl Spec {
             out_semantics,
             lane_identity,
             vertex_input_limit,
+            float_mode,
         } = self;
         let flags = [
             *wave64,
@@ -6102,6 +6204,9 @@ impl Spec {
         }
         if let Some(n) = vertex_input_limit {
             w.push(format!("a{n}"));
+        }
+        if let Some(fm) = float_mode {
+            w.push(format!("m{:x}", fm.word()));
         }
         w.join(" ")
     }
@@ -6260,6 +6365,11 @@ impl Spec {
             vertex_input_limit = Some(n.parse::<u32>().ok()?);
             rest = t.next();
         }
+        let mut float_mode = None;
+        if let Some(w) = rest.and_then(|w| w.strip_prefix('m')) {
+            float_mode = Some(floatmode::FloatMode::from_word(u32::from_str_radix(w, 16).ok()?)?);
+            rest = t.next();
+        }
         if rest.is_some() {
             return None;
         }
@@ -6321,6 +6431,7 @@ impl Spec {
             out_semantics,
             lane_identity: f(35),
             vertex_input_limit,
+            float_mode,
         })
     }
 }
@@ -6721,7 +6832,182 @@ mod tests {
         assert!(e.warnings.iter().any(|w| w.contains("unsupported s_trap")), "{:?}", e.warnings);
     }
 
-    fn cs_spec(local: [u32; 3]) -> Spec {
+    /// s_sendmsg (RDNA 2 ISA 12.5.1): the NGG stage's GS alloc req (message 9, no operand bits) is the one message that emits nothing; every other
+    /// message of the table, a message the table does not define, a message 9 with operand bits, the message 9 in a stage that is not the NGG
+    /// stage, and `s_sendmsghalt` are refused by name.
+    #[test]
+    fn s_sendmsg_gs_alloc_req_is_a_nop_in_the_ngg_stage_and_every_other_message_is_refused() {
+        let tr = |w1: u32, stage: Stage| {
+            let code = crate::decode_program(&[w1, 0xBF810000]).unwrap();
+            let plan = crate::analysis::analyze(&code, 2, 0);
+            let mut spec = cs_spec([1, 1, 1]);
+            spec.stage = stage;
+            translate(&code, &plan, &spec).unwrap()
+        };
+        let sendmsg = |simm: u32| 0xBF90_0000 | simm;
+        let nop = tr(0xBF800000, Stage::Vertex);
+        let a = tr(sendmsg(9), Stage::Vertex);
+        assert!(a.warnings.is_empty(), "{:?}", a.warnings);
+        assert_eq!(a.spirv, nop.spirv);
+        // Every other message id 0..=15 in the NGG stage.
+        for id in (0..=15).filter(|&id| id != 9) {
+            let r = tr(sendmsg(id), Stage::Vertex);
+            let name = match id { 0 => "message_none", 2 => "message_gs", 3 => "message_gs_done", 4 => "message_save_wave", 5 => "message_stall_wave_gen", 6 => "message_halt_waves", 7 => "message_ordered_ps_done", _ => "message_undefined" };
+            assert!(r.warnings.iter().any(|w| w.contains(&format!("unsupported s_sendmsg {name}"))), "id {id}: {:?}", r.warnings);
+        }
+        // The operation and stream bits (SIMM16[9:4]) belong to the GS messages: on message 9 they are not defined.
+        let b = tr(sendmsg(0x109), Stage::Vertex);
+        assert!(b.warnings.iter().any(|w| w.contains("unsupported s_sendmsg message_gs_alloc_req_with_operand_bits")), "{:?}", b.warnings);
+        let b = tr(sendmsg(0x19), Stage::Vertex);
+        assert!(b.warnings.iter().any(|w| w.contains("message_gs_alloc_req_with_operand_bits")), "{:?}", b.warnings);
+        // Not the NGG stage.
+        for stage in [Stage::Fragment, Stage::Compute] {
+            let c = tr(sendmsg(9), stage);
+            assert!(c.warnings.iter().any(|w| w.contains("unsupported s_sendmsg message_gs_alloc_req")), "{stage:?}: {:?}", c.warnings);
+        }
+        // s_sendmsghalt also halts the wave: never a nop.
+        let d = tr(0xBF91_0009, Stage::Vertex);
+        assert!(d.warnings.iter().any(|w| w.contains("unsupported s_sendmsghalt")), "{:?}", d.warnings);
+    }
+
+    /// Runs the straight-line SPIR-V of a translation for one active lane: every id's 32-bit value where it is known (constants, the
+    /// registers the program stored, bitcasts, float add, subtract, multiply and negate), `None` where it is not (builtins, anything
+    /// else). A select of an unknown condition takes its true side (the lane is active).
+    fn lane_values(m: &rspirv::dr::Module) -> std::collections::HashMap<Word, Option<u32>> {
+        use rspirv::dr::Operand as O;
+        use rspirv::spirv::Op;
+        use std::collections::HashMap;
+        let id = |o: &O| match o {
+            O::IdRef(i) => *i,
+            other => panic!("{other:?}"),
+        };
+        fn known(val: &HashMap<Word, Option<u32>>, o: &O) -> Option<u32> {
+            match o {
+                O::IdRef(i) => val.get(i).copied().flatten(),
+                _ => None,
+            }
+        }
+        let mut val: HashMap<Word, Option<u32>> = HashMap::new();
+        let mut ptr: HashMap<Word, (Word, Vec<u32>)> = HashMap::new();
+        let mut mem: HashMap<(Word, Vec<u32>), Option<u32>> = HashMap::new();
+        let body = m.functions.iter().flat_map(|f| f.blocks.iter()).flat_map(|b| b.instructions.iter());
+        for ins in m.types_global_values.iter().chain(body) {
+            let Some(r) = ins.result_id else {
+                if ins.class.opcode == Op::Store {
+                    if let Some(k) = ptr.get(&id(&ins.operands[0])) {
+                        mem.insert(k.clone(), known(&val, &ins.operands[1]));
+                    }
+                }
+                continue;
+            };
+            let f = |o: &O| f32::from_bits(known(&val, o).unwrap_or(0));
+            let both = |a: &O, b: &O| known(&val, a).is_some() && known(&val, b).is_some();
+            let v = match ins.class.opcode {
+                Op::Constant => match ins.operands.first() {
+                    Some(O::LiteralBit32(v)) => Some(*v),
+                    _ => None,
+                },
+                Op::ConstantTrue => Some(1),
+                Op::ConstantFalse => Some(0),
+                Op::Variable => {
+                    ptr.insert(r, (r, Vec::new()));
+                    None
+                }
+                Op::AccessChain => {
+                    let (base, mut path) = ptr.get(&id(&ins.operands[0])).cloned().unwrap_or((id(&ins.operands[0]), Vec::new()));
+                    for o in &ins.operands[1..] {
+                        path.push(known(&val, o).unwrap_or(u32::MAX));
+                    }
+                    ptr.insert(r, (base, path));
+                    None
+                }
+                Op::Load => ptr.get(&id(&ins.operands[0])).and_then(|k| mem.get(k).copied().flatten()),
+                Op::Bitcast => known(&val, &ins.operands[0]),
+                Op::FMul if both(&ins.operands[0], &ins.operands[1]) => Some((f(&ins.operands[0]) * f(&ins.operands[1])).to_bits()),
+                Op::FAdd if both(&ins.operands[0], &ins.operands[1]) => Some((f(&ins.operands[0]) + f(&ins.operands[1])).to_bits()),
+                Op::FSub if both(&ins.operands[0], &ins.operands[1]) => Some((f(&ins.operands[0]) - f(&ins.operands[1])).to_bits()),
+                Op::FNegate => known(&val, &ins.operands[0]).map(|b| b ^ 0x8000_0000),
+                Op::Select => match known(&val, &ins.operands[0]) {
+                    Some(0) => known(&val, &ins.operands[2]),
+                    _ => known(&val, &ins.operands[1]),
+                },
+                _ => None,
+            };
+            val.insert(r, v);
+        }
+        val
+    }
+
+    /// Translates `words` as a compute program for one active lane and returns the float the last float add made, after checking that
+    /// the program has one separately rounded multiply and one add (the add of the multiply's result), both decorated NoContraction,
+    /// and no fused multiply-add.
+    fn mad_result(words: &[u32]) -> f32 {
+        use rspirv::dr::Operand as O;
+        use rspirv::spirv::Op;
+        let code = crate::decode_program(words).unwrap();
+        let plan = crate::analysis::analyze(&code, 2, 0);
+        let mut spec = cs_spec([1, 1, 1]);
+        spec.known_active = true;
+        let out = translate(&code, &plan, &spec).unwrap();
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+        let m = rspirv::dr::load_words(&out.spirv).expect("a module");
+        let body: Vec<&rspirv::dr::Instruction> = m.functions.iter().flat_map(|f| f.blocks.iter()).flat_map(|b| b.instructions.iter()).collect();
+        let of = |op: Op| body.iter().filter(|i| i.class.opcode == op).collect::<Vec<_>>();
+        let (muls, adds) = (of(Op::FMul), of(Op::FAdd));
+        assert_eq!((muls.len(), adds.len()), (1, 1), "one multiply and one add");
+        assert_eq!(adds[0].operands[0], O::IdRef(muls[0].result_id.unwrap()), "the add takes the multiply's result");
+        for i in muls.iter().chain(&adds) {
+            let id = i.result_id.unwrap();
+            assert!(
+                m.annotations.iter().any(|a| a.class.opcode == Op::Decorate && a.operands[0] == O::IdRef(id) && a.operands[1] == O::Decoration(Decoration::NoContraction)),
+                "NoContraction on {id}"
+            );
+        }
+        // GLSL.std.450 Fma is extended instruction 50.
+        assert!(!body.iter().any(|i| i.class.opcode == Op::ExtInst && i.operands.get(1) == Some(&O::LiteralExtInstInteger(50))), "no fused multiply-add");
+        let val = lane_values(&m);
+        f32::from_bits(val[&adds[0].result_id.unwrap()].expect("the add's value is known"))
+    }
+
+    /// The four previous-generation multiply-add instructions (RDNA 1.0 ISA, Table 73 and Table 80; the RDNA 2 ISA lists them as removed): the
+    /// operation each defines, with the operands in their roles, rounded as a multiply and then an add (not fused), the MAD forms' denormal
+    /// flush and the output-modifier rules left to the module-wide float mode:
+    /// v_mac_f32 D = S0 * S1 + D, v_madmk_f32 D = S0 * K + S1, v_madak_f32 D = S0 * S1 + K, v_mad_f32 D = S0 * S1 + S2.
+    #[test]
+    fn the_previous_generations_multiply_add_instructions_follow_their_definitions() {
+        use crate::tables::{Table, VOP1, VOP2, VOP3};
+        let op = |t: Table, n: &str| t.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap_or_else(|| panic!("{n}")).0 as u32;
+        let mov = |d: u32, bits: f32| vec![(0x3F << 25) | (d << 17) | (op(VOP1, "v_mov_b32") << 9) | 255, bits.to_bits()];
+        let movb = |d: u32, bits: u32| vec![(0x3F << 25) | (d << 17) | (op(VOP1, "v_mov_b32") << 9) | 255, bits];
+        let vop2 = |name: &str, vdst: u32, src0: u32, vsrc1: u32| (op(VOP2, name) << 25) | (vdst << 17) | (vsrc1 << 9) | src0;
+        let vop3 = |name: &str, vdst: u32, s: [u32; 3]| vec![(0x35 << 26) | (op(VOP3, name) << 16) | vdst, s[0] | (s[1] << 9) | (s[2] << 18)];
+        let end = vec![0xBF81_0000u32];
+        let join = |parts: Vec<Vec<u32>>| parts.concat();
+        const TWO: u32 = 244; // inline constant 2.0 (RDNA 2 ISA, Table 41, the same operand codes in RDNA 1.0)
+        const V1: u32 = 256 + 1;
+        const V2: u32 = 256 + 2;
+        // v_mac_f32 v2, 2.0, v1 with v1 = 3, v2 = 5: 2 * 3 + 5 (the accumulator is the destination's old value).
+        let mac = join(vec![mov(1, 3.0), mov(2, 5.0), vec![vop2("v_mac_f32", 2, TWO, 1)], end.clone()]);
+        assert_eq!(mad_result(&mac), 11.0);
+        // v_madmk_f32 v3, 2.0, K = 7, v2 with v2 = 5: S0 * K + S1 (K is the literal after the instruction).
+        let madmk = join(vec![mov(2, 5.0), vec![vop2("v_madmk_f32", 3, TWO, 2), 7.0f32.to_bits()], end.clone()]);
+        assert_eq!(mad_result(&madmk), 19.0);
+        // v_madak_f32 v3, 2.0, v2, K = 7 with v2 = 5: S0 * S1 + K.
+        let madak = join(vec![mov(2, 5.0), vec![vop2("v_madak_f32", 3, TWO, 2), 7.0f32.to_bits()], end.clone()]);
+        assert_eq!(mad_result(&madak), 17.0);
+        // v_mad_f32 v3, 2.0, v1, v2 with v1 = 3, v2 = 5: S0 * S1 + S2.
+        let mad = join(vec![mov(1, 3.0), mov(2, 5.0), vop3("v_mad_f32", 3, [TWO, V1, V2]), end.clone()]);
+        assert_eq!(mad_result(&mad), 11.0);
+        // Not fused: (1 + 2^-13) * (1 - 2^-13) = 1 - 2^-26 rounds to 1.0, and 1.0 - 1.0 = 0 (a fused multiply-add gives -2^-26).
+        let (a, b, c) = (0x3F80_0400u32, 0x3F7F_F800u32, 0xBF80_0000u32);
+        assert_ne!(f32::from_bits(a).mul_add(f32::from_bits(b), f32::from_bits(c)), 0.0);
+        let unfused = join(vec![movb(1, a), movb(2, b), movb(4, c), vop3("v_mad_f32", 3, [V1, V2, 256 + 4]), end.clone()]);
+        assert_eq!(mad_result(&unfused), 0.0);
+        let unfused_mac = join(vec![movb(1, a), movb(2, b), movb(3, c), vec![vop2("v_mac_f32", 3, V1, 2)], end]);
+        assert_eq!(mad_result(&unfused_mac), 0.0);
+    }
+
+    pub(super) fn cs_spec(local: [u32; 3]) -> Spec {
         Spec {
             stage: Stage::Compute,
             user_sgprs: 2,
@@ -6780,6 +7066,7 @@ mod tests {
             out_semantics: Vec::new(),
             lane_identity: false,
             vertex_input_limit: None,
+            float_mode: None,
         }
     }
 
@@ -6934,123 +7221,119 @@ mod tests {
         assert_eq!((plain.0, plain.1), (true, false));
     }
 
-    /// The claim holds the whole tuple: every value of the sequence number, the queue, the detail and every code a shader names is a tuple of
-    /// its own (no value is left out of it, no refusal is named by every lane for want of a key that fits), and the detail is what the reader
-    /// tells refusals apart by (`claim_detail`).
+    /// The gate names a key once however many lanes hit it, and loses none, whatever its value (the shader's own sequence as plain code,
+    /// `ring::gate_tangle`): a tangle of a million lanes of one entry names it once, the 64 entries of the mask are one entry, and every
+    /// value at the edges of what a key can hold is named at least once.
     #[test]
-    fn a_refusals_claim_holds_every_value_of_what_the_reader_tells_refusals_apart_by() {
+    fn a_gate_names_each_refusal_once_and_never_loses_one_for_any_value() {
         use super::ring as rg;
-        let codes = [rg::CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE, rg::CODE_IMAGE_TABLE_ENTRY, rg::CODE_GLOBAL_OUT_OF_EXTENT, rg::CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT, rg::CODE_IMAGE_SLICE_OUT_OF_RANGE, rg::CODE_DESC_GPU_DST_SEL_ONE];
-        let words = || vec![0u32; (rg::CLAIM_BYTES / 4) as usize];
-        // Each code is its own claim, at any value of the other fields (the widest ones too).
-        for edge in [0u32, 1, 255, 256, 1 << 17, u32::MAX - 1, u32::MAX] {
-            let mut t = words();
-            for &code in &codes {
-                assert!(!rg::claim(&mut t, edge, edge, code, edge), "code {code} at {edge:#x}: the first lane names it");
+        let fresh = || [0u32; rg::GATE_WORDS as usize];
+        // One entry of a million lanes: one mask entry for the first tangle, none for the rest.
+        let mut w = fresh();
+        let lanes = vec![rg::Gate::Entry(4); 1_000_000];
+        assert_eq!(rg::gate_tangle(Some(&mut w), &lanes), [(rg::CODE_IMAGE_TABLE_ENTRY_MASK, 1 << 4)]);
+        assert!(rg::gate_tangle(Some(&mut w), &lanes).is_empty());
+        // All 64 entries of the mask in one tangle: one entry holding every bit; a later tangle with a new entry names only that one.
+        let mut w = fresh();
+        let all: Vec<_> = (0..64).map(rg::Gate::Entry).collect();
+        assert_eq!(rg::gate_tangle(Some(&mut w), &all), [(rg::CODE_IMAGE_TABLE_ENTRY_MASK, u64::MAX)]);
+        assert!(rg::gate_tangle(Some(&mut w), &all).is_empty());
+        let mut w = fresh();
+        rg::gate_tangle(Some(&mut w), &[rg::Gate::Entry(3), rg::Gate::Entry(40)]);
+        assert_eq!(rg::gate_tangle(Some(&mut w), &[rg::Gate::Entry(3), rg::Gate::Entry(41), rg::Gate::Entry(63)]), [(rg::CODE_IMAGE_TABLE_ENTRY_MASK, 1 << 41 | 1 << 63)]);
+        // The edge values of each value gate: the first tangle names the value, the second does not (a key of u32::MAX plus one is 0, which
+        // reads as no key: every tangle names it, never fewer).
+        for edge in [0, 1, 63, 64, 65, 16_383, 16_384, u32::MAX - 1, u32::MAX] {
+            for (gate, code) in [
+                (rg::Gate::Entry(edge), rg::CODE_IMAGE_TABLE_ENTRY),
+                (rg::Gate::Index(edge), rg::CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE),
+                (rg::Gate::Layers(edge), rg::CODE_IMAGE_SLICE_OUT_OF_RANGE),
+            ] {
+                let mut w = fresh();
+                let first = rg::gate_tangle(Some(&mut w), &[gate, gate, gate]);
+                let again = rg::gate_tangle(Some(&mut w), &[gate]);
+                if matches!(gate, rg::Gate::Entry(v) if v < rg::GATE_MASK_BITS) {
+                    assert_eq!((first, again.len()), (vec![(rg::CODE_IMAGE_TABLE_ENTRY_MASK, 1 << edge)], 0), "{gate:?}");
+                } else if edge == u32::MAX {
+                    assert_eq!((first.len(), again.len()), (1, 1), "{gate:?}: the key that wraps is named by every tangle");
+                    assert_eq!(first[0], (code, u64::from(edge)));
+                } else {
+                    assert_eq!((first, again.len()), (vec![(code, u64::from(edge))], 0), "{gate:?}");
+                }
             }
-            for &code in &codes {
-                assert!(rg::claim(&mut t, edge, edge, code, edge), "code {code} at {edge:#x}: the second lane does not");
-            }
         }
-        // Values that differ in one field only: the sequence number past 2^17, the queue (every value, the graphics queue's among them), the
-        // detail of 256 and more are each their own claim; none is taken for another.
-        let mut t = words();
-        let tuples: Vec<(u32, u32, u32, u32)> = vec![
-            (9, u32::MAX, rg::CODE_IMAGE_TABLE_ENTRY, 5),
-            (9 + (1 << 17), u32::MAX, rg::CODE_IMAGE_TABLE_ENTRY, 5),
-            (9 + (1 << 31), u32::MAX, rg::CODE_IMAGE_TABLE_ENTRY, 5),
-            (9, 0, rg::CODE_IMAGE_TABLE_ENTRY, 5),
-            (9, 6, rg::CODE_IMAGE_TABLE_ENTRY, 5),
-            (9, 7, rg::CODE_IMAGE_TABLE_ENTRY, 5),
-            (9, 0x50, rg::CODE_IMAGE_TABLE_ENTRY, 5),
-            (9, u32::MAX, rg::CODE_IMAGE_TABLE_ENTRY, 6),
-            (9, u32::MAX, rg::CODE_IMAGE_TABLE_ENTRY, 5 + 256),
-            (9, u32::MAX, rg::CODE_IMAGE_TABLE_ENTRY, 5 + (1 << 20)),
-            (9, u32::MAX, rg::CODE_GLOBAL_OUT_OF_EXTENT, 5),
-        ];
-        for &(s, q, c, d) in &tuples {
-            assert!(!rg::claim(&mut t, s, q, c, d), "{s:#x} {q:#x} {c} {d:#x}");
-        }
-        for &(s, q, c, d) in &tuples {
-            assert!(rg::claim(&mut t, s, q, c, d), "{s:#x} {q:#x} {c} {d:#x}");
-        }
-        // The entry (`extra`) tells two entries of one table apart; `addr` does not (the first claimant's is the one kept).
-        assert_eq!(rg::claim_detail(rg::CODE_IMAGE_TABLE_ENTRY, 123, 5), rg::claim_detail(rg::CODE_IMAGE_TABLE_ENTRY, 0, 5));
-        assert_ne!(rg::claim_detail(rg::CODE_IMAGE_TABLE_ENTRY, 0, 5), rg::claim_detail(rg::CODE_IMAGE_TABLE_ENTRY, 0, 6));
-        // An out-of-range index is the detail (`addr`): 63, 64, 70, 255 and a 32-bit one are each their own; `extra` is not.
-        let ix = |i: u32| rg::claim_detail(rg::CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE, i, 0);
-        let all: std::collections::BTreeSet<u32> = [63, 64, 70, 255, 0xFFFF_FFF0].into_iter().map(ix).collect();
-        assert_eq!(all.len(), 5);
-        assert_eq!(rg::claim_detail(rg::CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE, 70, 7), rg::claim_detail(rg::CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE, 70, 0));
-        // The tag: a code in 1 to 63 fits, no other does (a shader never names one: the translation refuses it).
-        assert!(rg::claim_tag(0, 1).is_none() && rg::claim_tag(64, 1).is_none());
-        assert!(rg::claim_tag(63, u32::MAX).is_some_and(|t| t & rg::CLAIM_READY == 0 && t != 0));
-        assert!(rg::claim_tag(1, 0).is_some_and(|t| t != 0));
-        // Every code of the ring's table that a shader names fits.
-        assert!(codes.iter().all(|&c| rg::claim_tag(c, 0).is_some()));
+        // Two values in one command: the second is named though the word holds the first; the first stays quiet.
+        let mut w = fresh();
+        assert_eq!(rg::gate_tangle(Some(&mut w), &[rg::Gate::Index(70)]).len(), 1);
+        assert_eq!(rg::gate_tangle(Some(&mut w), &[rg::Gate::Index(71), rg::Gate::Index(70)]).len(), 1, "71 is named, 70 is not");
+        assert!(rg::gate_tangle(Some(&mut w), &[rg::Gate::Index(70)]).is_empty());
+        // A resource: bits for 0 to 63 (one entry each), a value for the rest.
+        let mut w = fresh();
+        assert_eq!(rg::gate_tangle(Some(&mut w), &[rg::Gate::Res(5); 1000]), [(0, 5)]);
+        assert!(rg::gate_tangle(Some(&mut w), &[rg::Gate::Res(5)]).is_empty());
+        assert_eq!(rg::gate_tangle(Some(&mut w), &[rg::Gate::Res(63)]), [(0, 63)]);
+        assert_eq!(rg::gate_tangle(Some(&mut w), &[rg::Gate::Res(64), rg::Gate::Res(64)]), [(0, 64)]);
+        assert!(rg::gate_tangle(Some(&mut w), &[rg::Gate::Res(64)]).is_empty());
+        assert_eq!(rg::gate_tangle(Some(&mut w), &[rg::Gate::Res(900)]).len(), 1);
+        // A command with no block: every lane names its own.
+        assert_eq!(rg::gate_tangle(None, &[rg::Gate::Entry(4); 7]).len(), 7);
     }
 
-    /// One refusal named by 100000 lanes is one name; distinct ones each their own (none lost), with a second lane of each silent; a tag two
-    /// tuples share is not one claim; a slot a lane has not published names the refusal (a name too many, never one too few); a tuple whose
-    /// every probe is taken by other tuples is named by every lane.
+    /// No key the lanes name is lost over many tangles in any order: every distinct key a lane named is among the entries the gate let
+    /// through (a mask bit counts as its entry), and no key is named twice while its value is the one the word holds.
     #[test]
-    fn a_refusal_is_named_once_however_many_lanes_hit_it() {
+    fn a_gate_loses_no_key_over_many_tangles() {
         use super::ring as rg;
-        let words = || vec![0u32; (rg::CLAIM_BYTES / 4) as usize];
-        let mut table = words();
-        let named = (0..100_000).filter(|_| !rg::claim(&mut table, 50006, rg::QUEUE_GFX, rg::CODE_IMAGE_TABLE_ENTRY, 3)).count();
-        assert_eq!(named, 1);
-        // Distinct refusals: each names itself once, none is lost, and a second lane of each is silent.
-        let mut table = words();
-        let tuples: Vec<(u32, u32)> = (0..1000u32).map(|i| (i * 977 + (i << 20), i % 64)).collect();
-        let first = tuples.iter().filter(|&&(s, d)| !rg::claim(&mut table, s, rg::QUEUE_GFX, rg::CODE_IMAGE_TABLE_ENTRY, d)).count();
-        let second = tuples.iter().filter(|&&(s, d)| !rg::claim(&mut table, s, rg::QUEUE_GFX, rg::CODE_IMAGE_TABLE_ENTRY, d)).count();
-        assert_eq!((first, second), (1000, 0));
-        // A table of 4096 distinct refusals (the ring's whole capacity) names each once too, the second time none.
-        let mut table = words();
-        let many: Vec<(u32, u32)> = (0..4096u32).map(|i| (i.wrapping_mul(2_654_435_761), i.wrapping_mul(40_503))).collect();
-        assert_eq!(many.iter().filter(|&&(s, d)| !rg::claim(&mut table, s, 3, rg::CODE_GLOBAL_OUT_OF_EXTENT, d)).count(), 4096);
-        assert_eq!(many.iter().filter(|&&(s, d)| !rg::claim(&mut table, s, 3, rg::CODE_GLOBAL_OUT_OF_EXTENT, d)).count(), 0);
-        // A code no tag holds is named every time (the shader never asks: its translation refuses the code).
-        assert!((0..5).all(|_| !rg::claim(&mut table, 1, 1, 0, 1)));
-        // A tuple that finds every slot of its probes taken by other tuples is named every time, and never taken for one of them.
-        let (s, q, c, d) = (7u32, 2u32, rg::CODE_IMAGE_TABLE_ENTRY, 1u32);
-        let h = rg::claim_hash(s, q, c, d);
-        let mut full = words();
-        for p in 0..rg::CLAIM_PROBES {
-            let at = rg::claim_slot(h, p) as usize * 4;
-            full[at..at + 4].copy_from_slice(&[0x7000_0000 | 1, 0, 0, 0]);
-            full[at] |= rg::CLAIM_READY;
+        let mut state = 0x2545_F491_4F6C_DD1D_u64;
+        let mut next = move |n: u32| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 33) as u32 % n
+        };
+        for round in 0..200 {
+            let mut w = [0u32; rg::GATE_WORDS as usize];
+            let mut named = std::collections::BTreeSet::new();
+            let mut asked = std::collections::BTreeSet::new();
+            for _ in 0..30 {
+                let lanes = 1 + next(40);
+                let keys: Vec<rg::Gate> = (0..lanes)
+                    .map(|_| {
+                        let v = [0, 1, 5, 63, 64, 70, 16_383, u32::MAX][next(8) as usize];
+                        match next(4) {
+                            0 => rg::Gate::Entry(v),
+                            1 => rg::Gate::Index(v),
+                            2 => rg::Gate::Layers(v),
+                            _ => rg::Gate::Res(v % 200),
+                        }
+                    })
+                    .collect();
+                for k in &keys {
+                    asked.insert(*k);
+                }
+                for (code, key) in rg::gate_tangle(Some(&mut w), &keys) {
+                    if code == rg::CODE_IMAGE_TABLE_ENTRY_MASK {
+                        for b in (0..64).filter(|b| key >> b & 1 != 0) {
+                            named.insert(rg::Gate::Entry(b));
+                        }
+                    } else {
+                        named.insert(match code {
+                            rg::CODE_IMAGE_TABLE_ENTRY => rg::Gate::Entry(key as u32),
+                            rg::CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE => rg::Gate::Index(key as u32),
+                            rg::CODE_IMAGE_SLICE_OUT_OF_RANGE => rg::Gate::Layers(key as u32),
+                            _ => rg::Gate::Res(key as u32),
+                        });
+                    }
+                }
+            }
+            assert_eq!(asked, named, "round {round}: every key asked for is named");
         }
-        assert!(!rg::claim(&mut full, s, q, c, d) && !rg::claim(&mut full, s, q, c, d));
-        // The tuple finds its own slot after other tuples on the first ones.
-        let mut t = words();
-        t[rg::claim_slot(h, 0) as usize * 4] = 1 << rg::CLAIM_CODE_SHIFT | rg::CLAIM_READY;
-        assert!(!rg::claim(&mut t, s, q, c, d));
-        let at = rg::claim_slot(h, 1) as usize * 4;
-        assert_eq!(t[at + 1..at + 4], [s, q, d]);
-        assert!(t[at] & rg::CLAIM_READY != 0);
-        assert!(rg::claim(&mut t, s, q, c, d));
-        // Two tuples with one tag: the second finds the slot of the first with other words, goes on, and takes the next slot.
-        let mut t = words();
-        let tag = rg::claim_tag(c, h).unwrap();
-        let at = rg::claim_slot(h, 0) as usize * 4;
-        t[at] = tag | rg::CLAIM_READY;
-        t[at + 1..at + 4].copy_from_slice(&[s ^ 1, q, d]);
-        assert!(!rg::claim(&mut t, s, q, c, d), "the first lane of this tuple names it");
-        assert!(rg::claim(&mut t, s, q, c, d), "the second does not");
-        assert_eq!(t[rg::claim_slot(h, 1) as usize * 4 + 1..][..3], [s, q, d]);
-        // A slot another invocation took and has not published (no ready bit): the lane names the refusal, every time.
-        let mut t = words();
-        t[at] = tag;
-        t[at + 1..at + 4].copy_from_slice(&[s, q, d]);
-        assert!(!rg::claim(&mut t, s, q, c, d) && !rg::claim(&mut t, s, q, c, d));
     }
 
-    /// A bindless translation with the refusal ring (a V# that checks no offset) carries the claim: one `OpAtomicCompareExchange` for the
-    /// claim of each probe and one for the overflow word, more than the append of the plain ring has (which had none); the plain layout has no ring.
+    /// A bindless translation with the refusal ring (a V# that checks no offset) names a refusal through the gate: a call of the module's one
+    /// refusal function at each site, which holds the subgroup operations and the atomics, no loop and no barrier; the plain layout has no ring.
     #[test]
-    fn the_refusal_ring_shader_claims_before_it_names() {
+    fn the_refusal_ring_shader_gates_before_it_names() {
         let words = vec![0xBE87_03FF, 0x1000_5004, 0xBE86_0390, 0xBE84_0380, 0xBE85_0380, (0x38 << 26) | (12 << 18) | (1 << 12), 1 | 1 << 16 | 0x80 << 24, 0xBF8C_0F70, 0xBF81_0000];
         let code = crate::decode_program(&words).unwrap();
         let plan = crate::analysis::analyze(&code, 2, 0);
@@ -7061,7 +7344,7 @@ mod tests {
             spec.resources = vec![ResSpec::Buffer { format: 0, dst_sel: 0xFAC }];
             translate(&code, &plan, &spec).unwrap().spirv
         };
-        // OpAtomicCompareExchange is opcode 230, OpFunctionCall 57, OpMemoryBarrier 225 (SPIR-V 3.52.20, 3.52.9, 3.52.20).
+        // OpFunctionCall is opcode 57, OpMemoryBarrier 225, OpAtomicOr 241, OpGroupNonUniformElect 333, OpLoopMerge 246 (SPIR-V 3.52).
         let count = |w: &[u32], opcode: u32| {
             let mut n = 0;
             let mut i = 5;
@@ -7072,15 +7355,15 @@ mod tests {
             }
             n
         };
-        assert_eq!(count(&make(false), 230), 0);
-        assert_eq!(count(&make(false), 57), 0);
-        // The claim is one function of the module (its one compare-exchange for the slot, two barriers on the paths that read it, one that
-        // publishes), called once for each place the program names a refusal; each such place also has the overflow word's compare-exchange.
+        assert_eq!((count(&make(false), 57), count(&make(false), 241), count(&make(false), 333)), (0, 0, 0));
+        // The gate is one function of the module (OpFunction is opcode 54): its one atomic OR for a resource's bit and two for the entry mask,
+        // elected lanes, and no loop or barrier; each site is a call.
         let ring = make(true);
-        let (calls, cmpx, barriers) = (count(&ring, 57), count(&ring, 230), count(&ring, 225));
-        assert!(calls > 0, "{calls}");
-        assert_eq!(cmpx, 1 + calls, "one compare-exchange in the claim function and the overflow word's at each site");
-        assert_eq!(barriers, 3, "the claim function's own, none at the sites");
+        assert_eq!(count(&ring, 54), 2, "the program's function and the refusal function");
+        assert!(count(&ring, 57) > 0, "a call at each site");
+        assert_eq!(count(&ring, 241), 2, "two ORs for the bits of a resource or an entry (the lanes' bits combined)");
+        assert!(count(&ring, 333) > 0, "elected lanes");
+        assert_eq!((count(&ring, 225), count(&ring, 246)), (0, 0), "no barrier, no loop in the module");
     }
 
     /// `Spec::write_marks`: a program with buffer stores gets the marks
@@ -7679,7 +7962,7 @@ mod tests {
         assert!(!kinds(&straight, 0).contains(&BindingKind::Watchdog));
     }
 
-    fn ps_spec(inputs: &[(u8, bool)]) -> Spec {
+    pub(super) fn ps_spec(inputs: &[(u8, bool)]) -> Spec {
         let mut s = cs_spec([1, 1, 1]);
         s.stage = Stage::Fragment;
         s.barycentric = true;
@@ -7831,7 +8114,8 @@ mod tests {
         };
         let translated = |code: &[Inst], plan: &Plan, bindless: bool| translated_as(code, plan, bindless, ImageDim::D2Array);
         const IMAGE_QUERY_SIZE_LOD: u32 = 103;
-        const ATOMIC_I_ADD: u32 = 234;
+        // (A refusal site is a call of the module's refusal function: OpFunctionCall, opcode 57.)
+        const ATOMIC_I_ADD: u32 = 57;
         // As the game has it, the slice is an interpolated attribute: not proven, and a form the translation checks.
         let (code, plan, facts) = facts_of(&words);
         assert_eq!(facts[&0].dims.iter().copied().collect::<Vec<_>>(), vec![5]);
@@ -7903,7 +8187,8 @@ mod tests {
             n
         };
         const IMAGE_QUERY_SIZE: u32 = 104;
-        const ATOMIC_I_ADD: u32 = 234;
+        // (A refusal site is a call of the module's refusal function: OpFunctionCall, opcode 57.)
+        const ATOMIC_I_ADD: u32 = 57;
         let (code, plan) = program("image_store", false);
         let f = &mimg_facts(&code, &plan)[&0];
         assert!(plan.resources[0].written && f.slice_unproven && !f.slice_unguarded, "{f:?}");
@@ -8217,5 +8502,287 @@ mod tests {
         let Some(words) = crate::title_words("count_kernel") else { return };
         let code = crate::decode_program(&words).unwrap();
         assert!(lane0_elections(&code, &cs_spec([8, 8, 1])).is_empty());
+    }
+
+    // ---- Coverage round R3: translation rules of the global form, the cache-policy bits, the wave64 lane read and the layout refusals ----
+
+    fn r3_op(t: &[(u16, &str)], name: &str) -> u32 {
+        t.iter().find(|(_, x)| x.split('/').next() == Some(name)).unwrap_or_else(|| panic!("{name}")).0 as u32
+    }
+
+    /// Opcodes of one kind in a SPIR-V module (OpFunctionCall is 57: the refusal ring's one function is called at each site).
+    fn r3_count(spirv: &[u32], opcode: u32) -> usize {
+        let (mut i, mut n) = (5, 0);
+        while i < spirv.len() {
+            n += usize::from(spirv[i] & 0xFFFF == opcode);
+            i += ((spirv[i] >> 16) as usize).max(1);
+        }
+        n
+    }
+
+    /// `s_load_dwordx4 s[48:51], s[0:1], 0x8` and, when `known`, `v_mov_b32 v1, 0`, then `load` (a GLOBAL/FLAT/SCRATCH instruction of two words)
+    /// and s_endpgm: the translation of it as a compute stage of the plain layout (`bindless`, `addresses`: the fixed layout with the ring).
+    fn r3_translate_global(known: bool, load: [u32; 2], bindless: bool, addresses: bool) -> (Plan, R<Output>) {
+        let mut words = vec![0xf408_0c00, 0xfa00_0008];
+        if known {
+            words.push(0x7e00_0000 | 1 << 17 | r3_op(crate::tables::VOP1, "v_mov_b32") << 9 | 128);
+        }
+        words.extend_from_slice(&load);
+        words.push(0xbf81_0000);
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 2, 0);
+        let mut spec = cs_spec([64, 1, 1]);
+        spec.bindless = bindless;
+        spec.addresses = addresses;
+        spec.resources = plan.resources.iter().map(|r| if r.kind == ResKind::Global { ResSpec::Global } else { ResSpec::Buffer { format: 0, dst_sel: 0xFAC } }).collect();
+        let out = translate(&code, &plan, &spec);
+        (plan, out)
+    }
+
+    /// Row isa-1166 (RDNA 2 ISA 13.8.1, Table 102, the FLAT fields): of a `global_load_dword v1, v1, s48 offset:12` every field the 9205 programs of the
+    /// game's files use is handled: SEG 2 with the SGPR base SADDR, the signed 12-bit OFFSET, and GLC, SLC and DLC (cache-policy bits: the loaded value
+    /// is the one the memory holds, so the module is the same with and without them; a global atomic's GLC returns the old value, see the MUBUF test
+    /// below). The other values are named refusals: LDS = 1 (the data goes to LDS), SADDR NULL or exec_hi (a 64-bit VGPR address: 0 programs in
+    /// 20,879), the ADDTID forms, SEG 0 (FLAT) and SEG 1 (SCRATCH): 0 programs. Per frame: no cost beyond the access itself (the bits are read at
+    /// translation).
+    #[test]
+    fn a_global_access_translates_by_its_fields_and_refuses_the_values_it_has_no_form_for() {
+        let plain = [0xdc30_800c, 0x0130_0001];
+        let ok = |load: [u32; 2]| {
+            let out = r3_translate_global(true, load, false, false).1.unwrap();
+            assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+            out.spirv
+        };
+        let warns = |known: bool, load: [u32; 2], what: &str| {
+            let w = r3_translate_global(known, load, false, false).1.unwrap().warnings;
+            assert!(w.iter().any(|m| m.contains(what)), "{what}: {w:?}");
+        };
+        let base = ok(plain);
+        // DLC (bit 12), GLC (16) and SLC (17): the module does not change.
+        assert_eq!(ok([plain[0] | 1 << 12 | 1 << 16 | 1 << 17, plain[1]]), base);
+        // The signed OFFSET is a field of the access: -4 (0xffc) is another module.
+        assert_ne!(ok([plain[0] & !0xfff | 0xffc, plain[1]]), base);
+        // LDS = 1; the ADDTID form; SADDR NULL (0x7d: a 64-bit VGPR address); FLAT and SCRATCH.
+        warns(true, [plain[0] | 1 << 13, plain[1]], "LDS bit");
+        warns(true, [0xdc00_800c | r3_op(crate::tables::GLOBAL, "global_load_dword_addtid") << 18, plain[1]], "unsupported");
+        warns(true, [plain[0], 0x017d_0001], "64-bit VGPR address");
+        let flat = 0xdc00_000c | r3_op(crate::tables::FLAT, "flat_load_dword") << 18;
+        warns(true, [flat, 0x0600_0007], "unsupported");
+        let scratch = 0xdc00_4000 | r3_op(crate::tables::SCRATCH, "scratch_load_dword") << 18;
+        warns(true, [scratch, 0x0600_0007], "unsupported");
+    }
+
+    /// Row proof-0207 (MUBUF GLC, SLC, DLC): the cache-policy bits of a buffer load change no value (RDNA 2 ISA 13.7, MUBUF fields: GLC "globally
+    /// coherent (bypass L0 cache) or for atomics, return pre-op value to VGPR", SLC "system level coherent, used in conjunction with DLC to determine
+    /// L2 cache policies"), and coherence between waves of a Vulkan shader is made by barriers and the memory model, not by a cache bit: the load
+    /// module is the same with and without the three bits. The one value they carry is an atomic's GLC: with it the old value goes to the VGPR, without
+    /// it the instruction returns nothing, so the modules differ. Per frame: no cost (read at translation).
+    #[test]
+    fn the_cache_policy_bits_of_a_buffer_load_change_nothing_and_an_atomics_glc_returns_the_old_value() {
+        use crate::tables::MUBUF;
+        // s_mov_b32 s7, <word 3>; s_mov_b32 s6, 16; s_mov_b32 s4, 0; s_mov_b32 s5, 0; <mubuf>; s_waitcnt; s_endpgm.
+        let make = |name: &str, bits: u32| {
+            let words = vec![0xBE87_03FF, 0x1000_5004, 0xBE86_0390, 0xBE84_0380, 0xBE85_0380, (0x38 << 26) | (r3_op(MUBUF, name) << 18) | (1 << 12) | bits, 1 | 1 << 16 | 0x80 << 24, 0xBF8C_0F70, 0xBF81_0000];
+            let code = crate::decode_program(&words).unwrap();
+            assert_eq!(code[4].base_name(), Some(name));
+            let plan = crate::analysis::analyze(&code, 2, 0);
+            let mut spec = cs_spec([64, 1, 1]);
+            spec.resources = vec![ResSpec::Buffer { format: 0, dst_sel: 0xFAC }];
+            let out = translate(&code, &plan, &spec).unwrap();
+            assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+            out.spirv
+        };
+        // GLC bit 14, DLC bit 15, SLC bit 17.
+        let bits = 1 << 14 | 1 << 15 | 1 << 17;
+        assert_eq!(make("buffer_load_dword", 0), make("buffer_load_dword", bits));
+        assert_eq!(make("buffer_load_dwordx4", 0), make("buffer_load_dwordx4", bits));
+        assert_ne!(make("buffer_atomic_add", 0), make("buffer_atomic_add", 1 << 14));
+        // SLC and DLC alone leave an atomic as it is.
+        assert_eq!(make("buffer_atomic_add", 0), make("buffer_atomic_add", 1 << 15 | 1 << 17));
+    }
+
+    /// Row sh-0225 (MEM_ORDERED, RSRC1 of every stage): the field says in which order the hardware's `s_waitcnt` counters report completions
+    /// (LLVM AMDGPUUsage, COMPUTE_PGM_RSRC1: "If 0 vmcnt reports completion of load and atomic with return out of order with sample instructions ...
+    /// If 1 vmcnt reports completion of load, atomic with return and sample instructions in order"). The translation runs every memory instruction in
+    /// program order, gives its result to the next instruction at once, and `s_waitcnt` is no instruction: the module of a program with loads, an
+    /// atomic with return and waits is the same for MEM_ORDERED 0 and 1 and for any wait count. Per frame: no cost (nothing is read at run time).
+    #[test]
+    fn mem_ordered_changes_no_module() {
+        use crate::tables::MUBUF;
+        use floatmode::FloatMode;
+        // s_mov_b32 s7, <word 3>; s_mov_b32 s6, 16; s_mov_b32 s4, 0; s_mov_b32 s5, 0; <load>; s_waitcnt <w>; <atomic with return (GLC)>; s_waitcnt <w>; s_endpgm.
+        let make = |rsrc1: u32, wait: u32| {
+            let mubuf = |name: &str, bits: u32| [(0x38 << 26) | (r3_op(MUBUF, name) << 18) | (1 << 12) | bits, 1 | 1 << 16 | 0x80 << 24];
+            let mut words = vec![0xBE87_03FF, 0x1000_5004, 0xBE86_0390, 0xBE84_0380, 0xBE85_0380];
+            words.extend(mubuf("buffer_load_dword", 0));
+            words.push(0xBF8C_0000 | wait);
+            words.extend(mubuf("buffer_atomic_add", 1 << 14));
+            words.push(0xBF8C_0000 | wait);
+            words.push(0xBF81_0000);
+            let code = crate::decode_program(&words).unwrap();
+            let plan = crate::analysis::analyze(&code, 2, 0);
+            let mut spec = cs_spec([64, 1, 1]);
+            spec.resources = vec![ResSpec::Buffer { format: 0, dst_sel: 0xFAC }];
+            spec.float_mode = Some(FloatMode::from_rsrc1(Stage::Compute, rsrc1));
+            let out = translate(&code, &plan, &spec).unwrap();
+            assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+            out.spirv
+        };
+        let game = (192u32 << 12) | (1 << 21);
+        let ordered = game | 1 << 30;
+        let reference = make(game, 0x0F70);
+        assert_eq!(reference, make(ordered, 0x0F70), "MEM_ORDERED 1");
+        // vmcnt(3), vmcnt(0) with expcnt(0), and no counter wait at all (the default max counts): the same module.
+        assert_eq!(reference, make(game, 0x0F73));
+        assert_eq!(reference, make(ordered, 0x0F00));
+        assert_eq!(reference, make(game, 0x3F7F));
+    }
+
+    /// Row proof-0099: a wave64 program's lane read (`v_readlane_b32` with a lane the code does not fix) in a pixel stage reads within the
+    /// 32-lane subgroup the card runs it in: Vulkan gives a subgroup operation only the invocations of the subgroup (spec, "Subgroups"; the subgroup
+    /// size is the device's), so a lane above 31 of a 64-lane wave is no invocation here, and the stage is refused by name
+    /// (`wave64 lane read within the 32-lane subgroup`). The same program in a wave32 stage reads its lane and says nothing. (The compute and the
+    /// subgroup-wave forms exchange through workgroup memory or are subgroup waves: `subgroup_waves`.)
+    #[test]
+    fn a_wave64_pixel_stage_refuses_a_lane_read_it_cannot_make_in_its_subgroup() {
+        // v_readlane_b32 s8, v0, s4; s_endpgm.
+        let words = [0xd500_0000 | r3_op(crate::tables::VOP3, "v_readlane_b32_e64") << 16 | 8, 0x100 | 4 << 9, 0xbf81_0000];
+        let code = crate::decode_program(&words).unwrap();
+        assert_eq!(code[0].base_name(), Some("v_readlane_b32"));
+        let plan = crate::analysis::analyze(&code, 2, 0);
+        let run = |wave64: bool, stage: Stage| {
+            let mut spec = ps_spec(&[]);
+            spec.stage = stage;
+            spec.wave64 = wave64;
+            translate(&code, &plan, &spec).unwrap().warnings
+        };
+        let refused = |w: &[String]| w.iter().any(|m| m.contains("wave64 lane read within the 32-lane subgroup"));
+        assert!(refused(&run(true, Stage::Fragment)));
+        assert!(!refused(&run(false, Stage::Fragment)));
+    }
+
+    /// Rows proof-0197 and proof-0199: a GPU-resolved stage (`Spec::gpu_loads`, `gpu_res`) needs the device addresses (`Spec::addresses`) and reads a
+    /// buffer it does not write (a V#: not a global base, not an image); a batched pixel stage whose own input is the batch varying's location is
+    /// refused (the runtime prepares that pair unbatched). Each is a named `Err`, and the neighbouring value of each (addresses on, a read-only
+    /// buffer, another input location) is not refused.
+    #[test]
+    fn a_gpu_resolved_stage_and_a_batched_pixel_stage_are_refused_by_name_for_what_they_cannot_hold() {
+        let message = |r: R<Output>| r.err().unwrap_or_default();
+        let code = crate::decode_program(&[0xf408_0c00, 0xfa00_0008, 0x7e02_0280, 0xdc30_800c, 0x0130_0001, 0xbf81_0000]).unwrap();
+        let plan = crate::analysis::analyze(&code, 2, 0);
+        assert_eq!(plan.resources.iter().map(|r| r.kind).collect::<Vec<_>>(), vec![ResKind::Global]);
+        let mut spec = cs_spec([64, 1, 1]);
+        spec.gpu_loads = 1;
+        assert!(message(translate(&code, &plan, &spec)).contains("GPU-resolved chains need device addresses"));
+        // With the addresses, a resource that is not a read-only buffer (a global base) is refused.
+        spec.addresses = true;
+        spec.gpu_loads = 0;
+        spec.gpu_res = 1;
+        assert!(message(translate(&code, &plan, &spec)).contains("GPU-resolved resource 0 is not a read-only buffer"));
+        // A batched pixel stage that reads the batch varying's location (BATCH_VARYING) as its own input.
+        let ps = crate::decode_program(&[0xbf81_0000]).unwrap();
+        let ps_plan = crate::analysis::analyze(&ps, 2, 0);
+        let batched = |param: u32| {
+            let mut spec = ps_spec(&[(param as u8, false)]);
+            spec.batched = true;
+            message(translate(&ps, &ps_plan, &spec))
+        };
+        assert!(batched(BATCH_VARYING).contains("a batched pixel stage reads parameter"));
+        assert!(!batched(0).contains("a batched pixel stage reads parameter"));
+    }
+
+    /// Row proof-0198: the fixed layout (`Spec::bindless`) has no form for a batched translation or for a written buffer's marks (and, in
+    /// `the_fixed_layout_reads_the_sgpr_data_by_address_and_refuses_a_descriptor_buffer`, a buffer with no device address): each is the named
+    /// `layout_fixed_unsupported:<why>`, and the same stage of the plain layout is not refused.
+    #[test]
+    fn the_fixed_layout_refuses_a_batched_translation_and_marks_by_name() {
+        let code = crate::decode_program(&[0xBF81_0000]).unwrap();
+        let mut plan = crate::analysis::analyze(&code, 4, 0);
+        let mut fixed = cs_spec([64, 1, 1]);
+        fixed.bindless = true;
+        fixed.batched = true;
+        assert_eq!(translate(&code, &plan, &fixed).err().as_deref(), Some("layout_fixed_unsupported:batched"));
+        let mut plain = cs_spec([64, 1, 1]);
+        plain.batched = true;
+        assert!(!translate(&code, &plan, &plain).err().unwrap_or_default().contains("layout_fixed_unsupported"));
+        // A written buffer with write marks.
+        plan.resources.push(crate::analysis::Resource {
+            kind: ResKind::Buffer,
+            dwords: Vec::new(),
+            written: true,
+            read: false,
+            formatted: false,
+            atomic: false,
+            table: None,
+            extent: None,
+            proven_extent: None,
+            proven_index: 0,
+            proven_voffset: 0,
+            proven_soffset: 0,
+            scalar: false,
+        });
+        let mut marks = cs_spec([64, 1, 1]);
+        marks.bindless = true;
+        marks.write_marks = true;
+        assert_eq!(translate(&code, &plan, &marks).err().as_deref(), Some("layout_fixed_unsupported:marks"));
+    }
+
+    /// Row proof-0162 (and the fixed-layout rule behind it, `global_ring_of_form`): a global pointer whose accesses the analysis could not bound
+    /// (`unproven_global`) is read and written by address in the fixed layout with the refusal ring: each access is a call of the module's refusal
+    /// function for a lane outside the extent the CPU binds (`CODE_GLOBAL_OUT_OF_EXTENT`, compare and branch per access, one append for a lane that
+    /// fails). A pointer the code bounds (v1 = 0) has no ring; neither has the plain layout or a layout with no device addresses.
+    #[test]
+    fn an_unbounded_global_pointer_in_the_fixed_layout_names_a_lane_outside_its_extent() {
+        let load = [0xdc30_800c, 0x0130_0001];
+        let calls = |known: bool, bindless: bool, addresses: bool| {
+            let (plan, out) = r3_translate_global(known, load, bindless, addresses);
+            assert_eq!(unproven_global(&plan.resources[0]), !known);
+            assert_eq!(global_ring_of_form(&plan, &{ let mut s = cs_spec([64, 1, 1]); s.addresses = addresses; s }, bindless), !known && bindless && addresses);
+            out.map(|o| r3_count(&o.spirv, 57))
+        };
+        assert!(calls(false, true, true).unwrap() > 0, "a call at the unproven access");
+        assert_eq!(calls(true, true, true), Ok(0), "proven by the code: no ring");
+        assert_eq!(calls(false, false, false), Ok(0), "the plain layout has no ring");
+        // The fixed layout without device addresses has no form for a global base at all: the named refusal.
+        assert_eq!(calls(false, true, false), Err("layout_fixed_unsupported:buffer_descriptor".to_string()));
+    }
+
+    /// Rows proof-0160 and proof-0161: an image table (an `ImageTable` resource: `s_load_dwordx8` at a run-time offset) in the fixed layout names a
+    /// lane whose index is at or past `IMAGE_TABLE_LEN` (`CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE`: one compare and a branch per access) and a lane
+    /// whose entry holds the null slot (`CODE_IMAGE_TABLE_ENTRY`): the module has calls of the refusal function that the plain layout's has not.
+    #[test]
+    fn an_image_table_in_the_fixed_layout_names_an_index_past_the_table_and_an_empty_entry() {
+        use crate::tables::{MIMG, MUBUF, SOP2};
+        // s_and_b32 s2, s2, 3; s_lshl_b32 s2, s2, 5; s_load_dwordx8 s[8:15], s[0:1], s2; s_waitcnt; image_load v[4:7], v[0:2], s[8:15];
+        // buffer_store_dwordx4 v[4:7], v0, s[4:7]; s_endpgm.
+        let words = [
+            (0b10 << 30) | (r3_op(SOP2, "s_and_b32") << 23) | (2 << 16) | ((128 + 3) << 8) | 2,
+            (0b10 << 30) | (r3_op(SOP2, "s_lshl_b32") << 23) | (2 << 16) | ((128 + 5) << 8) | 2,
+            0xf40c_0200,
+            0x0400_0000,
+            0xbf8c_c07f,
+            (0x3C << 26) | (r3_op(MIMG, "image_load") << 18) | (0xF << 8) | (1 << 3),
+            4 << 8 | 2 << 16,
+            (0x38 << 26) | (r3_op(MUBUF, "buffer_store_dwordx4") << 18) | (1 << 13),
+            4 << 8 | 1 << 16 | 0x80 << 24,
+            0xBF81_0000,
+        ];
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze_opts(&code, 8, 0, false);
+        assert_eq!(plan.resources.iter().map(|r| r.kind).collect::<Vec<_>>(), vec![ResKind::Global, ResKind::ImageTable, ResKind::Buffer]);
+        let make = |bindless: bool| {
+            let mut spec = cs_spec([64, 1, 1]);
+            spec.user_sgprs = 8;
+            spec.bindless = bindless;
+            spec.addresses = bindless;
+            spec.resources = vec![ResSpec::Global, ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false }, ResSpec::Buffer { format: 0, dst_sel: 0xFAC }];
+            translate(&code, &plan, &spec)
+        };
+        let fixed = make(true).unwrap();
+        assert!(r3_count(&fixed.spirv, 57) >= 2, "an index site and an entry site: {}", r3_count(&fixed.spirv, 57));
+        // (The plain layout has no ring: its module, where it is made, has no call of the refusal function.)
+        if let Ok(plain) = make(false) {
+            assert_eq!(r3_count(&plain.spirv, 57), 0);
+        }
     }
 }

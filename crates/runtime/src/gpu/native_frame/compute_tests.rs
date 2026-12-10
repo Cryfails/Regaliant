@@ -337,6 +337,7 @@ fn program(bindings: Vec<CsBinding>) -> CsProgram {
         },
         bindings,
         rsrc2: RSRC2,
+        denorm32_left: false,
     }
 }
 
@@ -885,7 +886,7 @@ mod seam_consumer {
         fn bind_table(&mut self, _cb: vk::CommandBuffer, _object: &ComputeObject, _recording: u64) {
             self.0.lock().binds += 1;
         }
-        fn push_fixed(&mut self, _cb: vk::CommandBuffer, _object: &ComputeObject, seq: u32, _queue: u32, ring: u64, _sgpr: u64) {
+        fn push_fixed(&mut self, _cb: vk::CommandBuffer, _object: &ComputeObject, seq: u32, _queue: u32, ring: u64, _gate: u64, _sgpr: u64) {
             self.0.lock().pushes.push((seq, ring));
         }
         fn address_of(&mut self, buffer: vk::Buffer) -> Result<u64, &'static str> {
@@ -1713,6 +1714,41 @@ mod seam_consumer {
         assert!(!spec_fits(img(ImageDim::CubeArray, NumClass::Float), img(ImageDim::Cube, NumClass::Uint)));
         assert!(!spec_fits(img(ImageDim::D2, NumClass::Any), img(ImageDim::Cube, NumClass::Float)));
         assert!(!spec_fits(img(ImageDim::Cube, NumClass::Any), img(ImageDim::D2, NumClass::Float)));
+    }
+
+    /// A plain image takes the T# its stored spec takes by the rule of a table's entries, and a 2D T# on a stored 2D-array form is the
+    /// one-layer array view only where every slice is proven 0 or checked; everything else is a different spec.
+    #[test]
+    fn a_plain_image_fits_by_the_tables_rule_and_a_2d_t_number_on_a_2d_array_form_only_where_its_slices_are_checked() {
+        let img = |dim, class| ResSpec::Image { dim, class, depth: false };
+        let facts = |dims: &[u8], unproven: bool, unguarded: bool| rdna::translate::MimgFacts { dims: dims.iter().copied().collect(), slice_unproven: unproven, slice_unguarded: unguarded, ..Default::default() };
+        let fit = |slot, have, f: Option<&rdna::translate::MimgFacts>, ring| plain_image_fit(slot, have, f, ring);
+        // The same spec, a spec of no one class, a cube on the cube array form.
+        assert_eq!(fit(img(ImageDim::D2, NumClass::Float), img(ImageDim::D2, NumClass::Float), None, true), PlainFit::Fits);
+        assert_eq!(fit(img(ImageDim::D2, NumClass::Any), img(ImageDim::D2, NumClass::Uint), None, true), PlainFit::Fits);
+        assert_eq!(fit(img(ImageDim::CubeArray, NumClass::Any), img(ImageDim::Cube, NumClass::Float), None, true), PlainFit::Fits);
+        assert_eq!(fit(img(ImageDim::D2Array, NumClass::Any), img(ImageDim::D2Array, NumClass::Sint), None, true), PlainFit::Fits);
+        // A class, a depth flag or a dimension the stored spec does not take.
+        assert_eq!(fit(img(ImageDim::D2, NumClass::Float), img(ImageDim::D2, NumClass::Uint), None, true), PlainFit::No);
+        // The depth flag is the code's (a depth-comparison sample): a T#'s own spec never has it, and a spec without it never takes a compared image.
+        assert_eq!(fit(ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: true }, img(ImageDim::D2, NumClass::Float), None, true), PlainFit::Fits);
+        assert_eq!(fit(ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: true }, img(ImageDim::D2, NumClass::Uint), None, true), PlainFit::No);
+        assert_eq!(fit(img(ImageDim::D2, NumClass::Float), ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: true }, None, true), PlainFit::No);
+        assert_eq!(fit(img(ImageDim::D2, NumClass::Any), img(ImageDim::D3, NumClass::Float), None, true), PlainFit::No);
+        assert_eq!(fit(img(ImageDim::D2, NumClass::Any), img(ImageDim::D2Array, NumClass::Float), None, true), PlainFit::No);
+        assert_eq!(fit(img(ImageDim::Cube, NumClass::Any), img(ImageDim::D2, NumClass::Float), None, true), PlainFit::No);
+        // A 2D T# on a 2D-array form: the code names only DIM 5 and every slice is proven or checked.
+        let (slot, t) = (img(ImageDim::D2Array, NumClass::Any), img(ImageDim::D2, NumClass::Float));
+        assert_eq!(fit(slot, t, Some(&facts(&[5], false, false)), false), PlainFit::ArrayOf2D);
+        // An unproven slice is checked only where the translation has the refusal ring.
+        assert_eq!(fit(slot, t, Some(&facts(&[5], true, false)), true), PlainFit::ArrayOf2D);
+        assert_eq!(fit(slot, t, Some(&facts(&[5], true, false)), false), PlainFit::Unguarded);
+        // A slice of a form the translation does not check, another dimension the code names, no facts: not the view.
+        assert_eq!(fit(slot, t, Some(&facts(&[5], true, true)), true), PlainFit::Unguarded);
+        assert_eq!(fit(slot, t, Some(&facts(&[1, 5], false, false)), true), PlainFit::Unguarded);
+        assert_eq!(fit(slot, t, None, true), PlainFit::Unguarded);
+        // The array form's own class and depth still decide.
+        assert_eq!(fit(img(ImageDim::D2Array, NumClass::Float), img(ImageDim::D2, NumClass::Uint), Some(&facts(&[5], false, false)), true), PlainFit::No);
     }
 
     /// A table of more than `IMAGE_TABLE_LEN` entries has the rest of them after the block's fixed part: the table's row of the bind

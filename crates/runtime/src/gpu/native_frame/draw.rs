@@ -45,6 +45,7 @@
 #![allow(dead_code)]
 
 use super::compute::{At, BindKind, GuestRange, Verdict, refusal as cs_refusal};
+use super::coverproof::{self, StageCover};
 #[cfg(feature = "loop-watchdog")]
 use super::compute::{LOOP_WATCHDOG_STOPPED, LOOP_WATCHDOG_UNREAD, WATCHDOG_SLOT_BYTES, WATCHDOG_SLOTS};
 use super::forms::{self, FormKey, FormRequest};
@@ -75,6 +76,11 @@ use rdna::translate::{self as tr, BindingKind};
 pub mod refusal {
     pub const DRAW_OPCODE_UNSUPPORTED: &str = "draw_opcode_unsupported";
     pub const DRAW_PREDICATED: &str = "draw_predicated_unproven";
+    /// A live engine: the batch the draw records into closed while its image uses were declared (another queue's image had to be
+    /// waited for), twice running. Vulkan (`vkEndCommandBuffer`): nothing is recorded into an ended command buffer.
+    pub const DRAW_BATCH_SPLIT: &str = "draw_batch_split";
+    /// A live engine: the queue could not give a command buffer for the draw (its ring stayed full, or the device is lost).
+    pub const DRAW_NO_COMMAND_BUFFER: &str = "draw_no_command_buffer";
     pub const DRAW_INSTANCES: &str = "draw_instances_unsupported";
     pub const STAGE_PREPARE_FAILED: &str = "stage_prepare_failed";
     /// A stage address whose code hashed to another value in an earlier frame of the session: the registration the
@@ -383,6 +389,9 @@ pub struct StageIo {
     /// What the stage's formatted buffers are to the card's own units (`rdna::translate::fmtplan`): its vertex input attributes
     /// and texel buffer accesses.
     pub fmt: std::sync::Arc<rdna::translate::fmtplan::FormatPlan>,
+    /// What the stage's draw coverage proof made (`coverproof`), once per program by its code hash: the vertex stage's position, the
+    /// pixel stage's no-kill proof. A stage known only by its analysis has none (`cover_stage_deferred`).
+    pub cover: StageCover,
 }
 
 /// What the stage's fetches of each of its image resources depend on (`StageIo::fetch`): from the stage's own code, made on the first
@@ -489,6 +498,7 @@ impl StageIo {
             mrt_count: 0,
             form: None,
             fmt: Default::default(),
+            cover: StageCover::Deferred,
         }
     }
 
@@ -515,6 +525,7 @@ impl StageIo {
         compare_pairs.dedup();
         let mut image_uses = form_uses(super::images::image_uses(insts, &tr.plan), &tr.spec.resources, &tr.plan);
         prt_zero_uses(insts, &tr.plan, &resources, &mut image_uses);
+        level_reach_uses(insts, &tr.plan, &resources, &mut image_uses);
         let store_form = super::stagedecode::store_form_bindless(&tr.spec);
         StageIo {
             code_hash,
@@ -576,6 +587,7 @@ impl StageIo {
             mrt_count: tr::mrt_location_count(&tr.spec.mrt, tr.out.mrt_mask),
             form: None,
             fmt: tr.format_plan(insts),
+            cover: StageCover::Deferred,
         }
     }
 }
@@ -847,6 +859,12 @@ pub trait Stages {
     fn code_only(&mut self, _regs: &Regs, _mem: &StageMem<'_>) -> Result<Vec<CodeStore>, &'static str> {
         Err("draw_stages_unprepared")
     }
+    /// Whether the code of every stage of the draw is a closed program that stores nothing (no store, atomic or write of any
+    /// kind, bounded or not): such a draw writes nothing through its stages, whatever it binds. False when a stage cannot be read
+    /// or stores. The answer for a program is kept by its code hash. Used for a draw that does not run (`note_skipped_writes`).
+    fn stores_nothing(&mut self, _regs: &Regs, _mem: &StageMem<'_>) -> bool {
+        false
+    }
     /// The next frame of a session starts.
     fn begin_frame(&mut self) {}
     /// `--run-all` (a replay only): a word the save does not prove is read as the arena holds it, and the lane names the
@@ -931,6 +949,24 @@ pub trait DrawDevice {
     }
     fn begin_rendering(&mut self, cb: vk::CommandBuffer, views: &PassViews);
     fn end_rendering(&mut self, cb: vk::CommandBuffer);
+    /// Whether the rendering instance this device began in `cb` is still open. A live engine ends an instance from outside the draw
+    /// lane (a batch end, a CP operation, an image barrier: none can be recorded inside one), so the lane's own `rendering` flag can
+    /// be stale; the replay's device never ends one but through the lane, and always answers true.
+    fn rendering_open(&self, _cb: vk::CommandBuffer) -> bool {
+        true
+    }
+    /// A draw is about to be prepared: nothing of it is recorded yet and no command buffer is held. A live engine rotates its
+    /// per-frame resources here (`live_draw`), or refuses the draw by name when the next set is still in use by the device.
+    fn draw_start(&mut self) -> Result<(), &'static str> {
+        Ok(())
+    }
+    /// A live engine's flip: the device moves to the next frame's resources, once the device is done with them (nothing for the
+    /// replay's device, which starts over in `begin_frame`).
+    fn flipped(&mut self) {}
+    /// The rendering-instance leaf a live device shares with its queue's recorder (`live_draw::RenderLeaf`).
+    fn leaf(&self) -> Option<Arc<super::live_draw::RenderLeaf>> {
+        None
+    }
     /// The state commands from `old` to `new`.
     fn set_state(&mut self, cb: vk::CommandBuffer, old: Option<&EmitState>, new: &EmitState);
     fn bind_shaders(&mut self, cb: vk::CommandBuffer, vertex: vk::ShaderEXT, pixel: Option<vk::ShaderEXT>);
@@ -953,8 +989,8 @@ pub trait DrawDevice {
     }
     /// A bindless program's fixed push range (`bindless::PUSH_RANGE`): the two stages' SGPR bases, the draw's sequence number
     /// and the GPU refusal ring's address. The default is `push_sgpr_bases`.
-    fn push_bindless_constants(&mut self, cb: vk::CommandBuffer, layout: vk::PipelineLayout, bases: [u32; 2], seq: u32, queue: u32, ring: u64, sgpr: [u64; 2]) {
-        let _ = (seq, queue, ring, sgpr);
+    fn push_bindless_constants(&mut self, cb: vk::CommandBuffer, layout: vk::PipelineLayout, bases: [u32; 2], seq: u32, queue: u32, ring: u64, gate: u64, sgpr: [u64; 2]) {
+        let _ = (seq, queue, ring, gate, sgpr);
         self.push_sgpr_bases(cb, layout, bases);
     }
     fn draw(&mut self, cb: vk::CommandBuffer, vertices: u32, instances: u32);
@@ -1027,6 +1063,8 @@ pub trait DrawDevice {
 
 /// Bytes of the SGPR data ring: a draw's stages take a few KiB each.
 const RING_BYTES: u64 = 16 << 20;
+/// A live segment is started over at a draw's start once more than this of its data ring is used (three quarters).
+const RING_PRESSED: u64 = RING_BYTES / 4 * 3;
 /// SPI_SHADER_USER_DATA_GS_0 as a draw packet's location field names it: its dword offset from the SH register base
 /// (the offset a SET_SH_REG of it carries). The GS stage has 32 user words from there; an NGG draw's vertex stage is it.
 const GS_USER_DATA: u32 = 0x8C;
@@ -1092,6 +1130,13 @@ impl VkDraw {
         }
         let (ring, _mem, mapped) = c.host_buffer(RING_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::UNIFORM_BUFFER)?;
         Ok(VkDraw { ring, mapped, used: 0, sets: Default::default(), resolver: resolve::Resolver::new(), #[cfg(feature = "loop-watchdog")] watchdog: None, zero: None })
+    }
+}
+
+impl VkDraw {
+    /// Whether more than three quarters of a ring this device fills is used (`live_draw::Segment`): two compares.
+    pub(super) fn ring_pressed(&self) -> bool {
+        self.used > RING_PRESSED || self.resolver.pressed()
     }
 }
 
@@ -1322,7 +1367,7 @@ impl DrawDevice for VkDraw {
         push_set(cb, layout, tr::PUSH_SET, writes);
     }
 
-    fn push_bindless_constants(&mut self, cb: vk::CommandBuffer, layout: vk::PipelineLayout, bases: [u32; 2], seq: u32, queue: u32, ring: u64, sgpr: [u64; 2]) {
+    fn push_bindless_constants(&mut self, cb: vk::CommandBuffer, layout: vk::PipelineLayout, bases: [u32; 2], seq: u32, queue: u32, ring: u64, gate: u64, sgpr: [u64; 2]) {
         let mut bytes = [0u8; super::bindless::PUSH_BYTES as usize];
         bytes[..4].copy_from_slice(&bases[0].to_le_bytes());
         bytes[4..8].copy_from_slice(&bases[1].to_le_bytes());
@@ -1331,6 +1376,7 @@ impl DrawDevice for VkDraw {
         bytes[16..24].copy_from_slice(&ring.to_le_bytes());
         bytes[24..32].copy_from_slice(&sgpr[0].to_le_bytes());
         bytes[32..40].copy_from_slice(&sgpr[1].to_le_bytes());
+        bytes[40..48].copy_from_slice(&gate.to_le_bytes());
         // Every stage of the range (Vulkan, vkCmdPushConstants: stageFlags names all stages of each range the bytes meet).
         unsafe { crate::gpu::vk::ctx().device.cmd_push_constants(cb, layout, super::bindless::PUSH_RANGE[0].stage_flags, 0, &bytes) };
     }
@@ -1485,6 +1531,7 @@ pub(in crate::gpu) fn state_of_faces(regs: &Regs, t: &Targets, facts: &DsFacts, 
     ds::points(topology, polygon, ctx(regs, 0x2881C), ctx(regs, 0x28A00), ctx(regs, 0x28A04))?;
     ds::assembly(mode, ctx(regs, 0x28200), ctx(regs, 0x2881C), ctx(regs, 0x28B94), ctx(regs, 0x2820C), lines)?;
     ds::shader_control(ctx(regs, 0x2880C))?;
+    ds::raster_registers(regs, lines, topology == vk::PrimitiveTopology::POINT_LIST || polygon == vk::PolygonMode::POINT)?;
     let dctl = ctx(regs, 0x28800);
     let restart = ds::restart(ctx(regs, 0x28A94), topology, indexed)?;
     // Whether the depth test can fail for the stencil operation that runs on a depth failure: from the one rule of the tests that can
@@ -1989,7 +2036,7 @@ pub(in crate::gpu) fn inert_regs(regs: &Regs) -> bool {
 /// Whether a table entry's T# reads what a skipped command may have written (a replay only: the draw's own check for an
 /// `Image` item, `check_unrun_reads`, but a table entry that fails it is the null slot, not a refusal of the draw). A
 /// dispatch's table entries ask the same.
-pub(super) fn table_entry_unproven(unrun: &super::issue::seam::UnrunBook<'_>, images: &dyn super::issue::seam::ImageStore, t: &[u32; 8]) -> Option<&'static str> {
+pub(super) fn table_entry_unproven(unrun: &super::issue::seam::UnrunBook<'_>, images: &dyn super::issue::seam::ImageStore, t: &[u32; 8], reach: super::issue::seam::LevelReach) -> Option<&'static str> {
     if !unrun.is_replay() {
         return None;
     }
@@ -1998,7 +2045,8 @@ pub(super) fn table_entry_unproven(unrun: &super::issue::seam::UnrunBook<'_>, im
     }
     // Level by level over the view, as `check_unrun_reads` asks for an `Image` item.
     let d = Tsharp::decode(t);
-    images.unproven_contents(d.base, d.base_level, d.last_level, super::images::texture_layers(t)).map(|(name, _level)| name)
+    let (lo, hi) = reach.levels(d.base_level, d.last_level, d.min_lod);
+    images.unproven_contents(d.base, lo, hi, super::images::texture_layers(t)).map(|(name, _level)| name)
 }
 
 /// The layout a sampled view of a draw is bound in, and the key purpose of its slot: the layout the draw's declared use leaves
@@ -2171,6 +2219,22 @@ fn prt_zero_uses(insts: &[rdna::Inst], plan: &rdna::analysis::Plan, resources: &
             PrtFetch::Proven => slot.prt_proven = true,
             PrtFetch::Unproven => slot.prt_unproven = true,
         }
+    }
+}
+
+/// The mip levels each image resource's fetches can reach (`ImageUses::reach`), from the stage's instructions and the S# words it
+/// resolved: the one level rule of every read (`LevelReach`). A sampling instruction (`image_sample*`, compare or not) through a sampler
+/// that decodes reaches the levels Vulkan's level selection gives the sampler object made from that S# (`rres_sampler::lod_interval` and
+/// its mip filter); a gather reaches the base level; `image_get_resinfo` and `image_get_lod` fetch no texel; every other use (a load, a
+/// store, an atomic, a sampling instruction whose sampler the stage cannot read or does not decode, an unnamed opcode) keeps the whole
+/// view. Cost: one pass over the stage's image instructions when the stage is built, nothing per draw.
+fn level_reach_uses(insts: &[rdna::Inst], plan: &rdna::analysis::Plan, resources: &[Resolved], uses: &mut [ImageUses]) {
+    let sampler = |s: usize| match resources.get(s) {
+        Some(Resolved::Sampler(w)) => Some(*w),
+        _ => None,
+    };
+    for (slot, f) in uses.iter_mut().zip(super::images::fetches(insts, plan)) {
+        slot.reach = super::images::reach_of_fetches(&f, sampler);
     }
 }
 
@@ -2383,6 +2447,9 @@ fn own_plane(facts: &DsFacts, aspect: vk::ImageAspectFlags, fetched: impl FnOnce
 /// One open rendering instance and what its draws have declared and resolved.
 struct Group {
     cb: vk::CommandBuffer,
+    /// The recorder's `recording()` when the instance began: a pooled command buffer keeps its handle from one batch to the next, so the
+    /// handle alone does not say the group's commands are in the batch that is open now.
+    rec: u64,
     rendering: bool,
     targets: Targets,
     colors: Vec<Option<Surface>>,
@@ -2422,15 +2489,17 @@ pub struct DrawLane {
     last: Option<(vk::CommandBuffer, EmitState)>,
     #[cfg(feature = "loop-watchdog")]
     wd: WatchdogBook,
-    /// The guest bases of the images the last prepared draw's stages store to (a refused draw names them to the
-    /// image store: `ImageStore::refused_write`).
-    stored: Vec<u64>,
+    /// The T#s of the images the last prepared draw's stages store to (a refused draw names them to the image store:
+    /// `ImageStore::refused_write_levels`, by the levels and layers each T# reaches).
+    stored: Vec<[u32; 8]>,
     /// The start holes already named in this frame (surface, name): a surface's holes are named once.
     named: BTreeSet<(u64, String)>,
     /// What this frame's recorded draws wrote without reading (see `reads::Wrote`).
     wrote: reads::Wrote,
     /// The command buffer the bindless set was last bound in (a command buffer's bindings are undefined when it begins again).
     bindless_in: Option<vk::CommandBuffer>,
+    /// The (command buffer, recording) the state above belongs to: another one forgets it (`draw_checked`).
+    at_rec: Option<(vk::CommandBuffer, u64)>,
     /// The vertex input the last draw set in its command buffer (`vtxin`).
     vin: Option<(vk::CommandBuffer, super::vtxin::VertexInput)>,
     /// `--run-all`: the stand-ins this draw took (`instance_slot_from_packet`, `stage_stand_ins`); they taint it when it is recorded.
@@ -2504,6 +2573,48 @@ enum Issue {
     /// The indirect forms: `count` argument records `stride` bytes apart; an indexed one also fetches its indices.
     /// `count_word`: the count the packet reads from memory (COUNT_INDIRECT_ENABLE; `count` is then the most it may be).
     Indirect { indexed: bool, args: Place, count: u32, stride: u32, index: Option<(vk::IndexType, Place)>, start_loc: u32, count_word: Option<Place> },
+}
+
+/// The rectangle of its target a replayed draw is proved to cover (`coverproof::must_rect`), or the name of why not. Only an auto
+/// draw of at most six vertices is asked: an indexed or an indirect one has no proof, and nothing is guessed from the size of its
+/// issue. `split`: a draw made once for each face has the state of one face only.
+fn cover_of(pair: &StagePair, regs: &Regs, issue: &Issue, instances: u32, state: &EmitState, tgt: &Targets, split: bool) -> Result<reads::Rect, &'static str> {
+    let Issue::Auto(vertices) = issue else { return Err(coverproof::name::DRAW_KIND) };
+    if split {
+        return Err(coverproof::name::STATE);
+    }
+    let vs = match &pair.vertex.cover {
+        StageCover::Vertex(Ok(v)) => v,
+        StageCover::Vertex(Err(e)) => return Err(e),
+        _ => return Err(coverproof::name::DEFERRED),
+    };
+    match pair.pixel.as_ref().map(|p| &p.cover) {
+        None | Some(StageCover::Pixel(Ok(()))) => {}
+        Some(StageCover::Pixel(Err(e))) => return Err(e),
+        Some(_) => return Err(coverproof::name::DEFERRED),
+    }
+    let area = tgt.area().ok_or(coverproof::name::STATE)?;
+    let raster = coverproof::Raster::of(state, area);
+    let user = super::stagedecode::vertex_user(regs);
+    // DB_SHADER_CONTROL.KILL_ENABLE (bit 6).
+    let kill_enable = targets::ctx(regs, 0x2880C) & (1 << 6) != 0;
+    coverproof::must_rect(&coverproof::Draw { vs, user: &user, vertices: *vertices, instances, raster: &raster, kill_enable })
+}
+
+/// Records a draw's write of a target: the layers are touched; the proved rectangle (when there is one) is proved of the first layer
+/// at level 0 and nothing of the others (`images::cover`: a rectangle is texels of one layer's level).
+fn mark_cover(images: &mut dyn super::issue::seam::ImageStore, base: u64, layers: (u32, u32), proved: Option<reads::Rect>) {
+    use super::images::Must;
+    match proved {
+        Some((x0, y0, x1, y1)) => {
+            let rect = (x0.max(0) as u32, y0.max(0) as u32, x1.max(0) as u32, y1.max(0) as u32);
+            images.mark_written_cover(base, 0, 0, (layers.0, 1), Must::Rect { rect, extent: (0, 0) });
+            if layers.1 > 1 {
+                images.mark_written_cover(base, 0, 0, (layers.0 + 1, layers.1 - 1), Must::Nothing);
+            }
+        }
+        None => images.mark_written_cover(base, 0, 0, layers, Must::Nothing),
+    }
 }
 
 impl Issue {
@@ -2719,7 +2830,22 @@ fn unrun_findings(cx: &Ctx<'_>, pair: &StagePair, items: [&[Item]; 2], issue: &I
                         }
                         // The image's own contents, level by level over the view: nothing that ran wrote them and the save does
                         // not prove them.
-                        if let Some((name, _level, refused)) = cx.images.unproven_contents_why(d.base, d.base_level, d.last_level, super::images::texture_layers(&t)) {
+                        // Only the levels a fetch through the stage's samplers can reach (`LevelReach`).
+                        let res = match *item { Item::Image { res, .. } | Item::ImageTable { res, .. } => res, _ => unreachable!() };
+                        let reach = io.image_uses_of(res).reach;
+                        let (lo, hi) = reach.levels(d.base_level, d.last_level, d.min_lod);
+                        cx.images.log_read(d.base, &|| {
+                            let mut smps: Vec<[u32; 4]> = Vec::new();
+                            for u in io.sample_uses.iter().filter(|u| u.0 == res) {
+                                if let Some(Resolved::Sampler(w)) = io.resources.get(u.1) {
+                                    if !smps.contains(w) {
+                                        smps.push(*w);
+                                    }
+                                }
+                            }
+                            super::images::describe_read(&d, io.image_uses_of(res), (lo, hi), &smps)
+                        });
+                        if let Some((name, _level, refused)) = cx.images.unproven_contents_why(d.base, lo, hi, super::images::texture_layers(&t)) {
                             found!(name, d.base, if refused { image_roots(cx, d.base, bytes) } else { Vec::new() }, refused);
                         }
                         // `--run-all`: something tainted or refused wrote the surface, whatever the ledger says of it now.
@@ -2813,7 +2939,7 @@ fn note_stage_writes(io: &StageIo, cx: &mut Ctx<'_>, unknown: &mut Option<&'stat
             }
             Some(Resolved::Global(..)) => { unknown.get_or_insert("stage_store_pointer"); },
             Some(Resolved::Image(t)) => {
-                cx.images.refused_write_levels(t.base, 0, 0, super::images::texture_layers(&t.raw));
+                cx.images.refused_write_levels(t.base, t.base_level, t.last_level.max(t.base_level), super::images::texture_layers(&t.raw));
                 cx.images.unrun_texture_write(&t.raw);
                 cx.unrun.taint_image(t.base, taint::ALL);
                 match super::images::texture_write_bytes(&t.raw) {
@@ -2834,6 +2960,8 @@ fn note_target_writes(regs: &Regs, cx: &mut Ctx<'_>, unknown: &mut Option<&'stat
     use targets::ctx;
     let msaa = ctx(regs, 0x28BE0) & 7 != 0;
     let cb_mode = (ctx(regs, 0x28808) >> 4) & 7;
+    #[cfg(feature = "live5-timing")]
+    let _tc = super::live5time::part(super::live5time::Part::TColor);
     let sel = ColorSelect::of(regs, 0xFF);
     if cb_mode > 1 {
         // A decompress or fast-clear eliminate pass rewrites the colour metadata of any bound target: every slot's DCC is void.
@@ -2846,11 +2974,23 @@ fn note_target_writes(regs: &Regs, cx: &mut Ctx<'_>, unknown: &mut Option<&'stat
             if sel.mask(i) == 0 {
                 continue;
             }
-            cx.images.unrun_target_write(regs, Some(i as u32));
+            {
+                #[cfg(feature = "live5-timing")]
+                let _t = super::live5time::part(super::live5time::Part::TImages);
+                cx.images.unrun_target_write(regs, Some(i as u32));
+            }
             match super::images::color_target_spec(regs, i as u32) {
                 Ok(spec) => {
-                    cx.images.refused_write_layers(spec.base, (spec.slice, spec.slice_count));
+                    {
+                        #[cfg(feature = "live5-timing")]
+                        let _t = super::live5time::part(super::live5time::Part::TImages);
+                        cx.images.refused_write_layers(spec.base, (spec.slice, spec.slice_count));
+                    }
+                    #[cfg(feature = "live5-timing")]
+                    let _t = super::live5time::part(super::live5time::Part::TTaint);
                     cx.unrun.taint_image(spec.base, rect);
+                    #[cfg(feature = "live5-timing")]
+                    drop(_t);
                     match super::images::target_bytes(&spec, false) {
                         Ok(_) if msaa => { unknown.get_or_insert("target_msaa_extent"); },
                         Ok(r) => cx.unrun.note_image(r),
@@ -2863,15 +3003,27 @@ fn note_target_writes(regs: &Regs, cx: &mut Ctx<'_>, unknown: &mut Option<&'stat
             }
         }
     }
+    #[cfg(feature = "live5-timing")]
+    drop(_tc);
+    #[cfg(feature = "live5-timing")]
+    let _td = super::live5time::part(super::live5time::Part::TDepth);
     let (zinfo, sinfo) = (ctx(regs, 0x28040), ctx(regs, 0x28044));
     let (depth_bound, stencil_bound) = (zinfo & 3 != 0, sinfo & 1 != 0);
     if depth_bound || stencil_bound {
         let f = targets::ds_regs(regs, depth_bound, stencil_bound).facts();
         if f.z_write || f.s_write || f.clear_z || f.clear_s {
-            cx.images.unrun_target_write(regs, None);
+            {
+                #[cfg(feature = "live5-timing")]
+                let _t = super::live5time::part(super::live5time::Part::TDepthImages);
+                cx.images.unrun_target_write(regs, None);
+            }
             match super::images::depth_target_spec(regs) {
                 Ok(spec) => {
-                    cx.images.refused_write_layers(spec.base, (spec.slice, spec.slice_count));
+                    {
+                        #[cfg(feature = "live5-timing")]
+                        let _t = super::live5time::part(super::live5time::Part::TDepthImages);
+                        cx.images.refused_write_layers(spec.base, (spec.slice, spec.slice_count));
+                    }
                     cx.unrun.taint_image(spec.base, rect);
                     let stencil_base = ((ctx(regs, 0x2804C) as u64) << 8) | ((ctx(regs, 0x2806C) as u64 & 0xFF) << 40);
                     // The depth plane when it is bound; the stencil plane is memory of its own (a stencil-only
@@ -2919,7 +3071,7 @@ fn indirect_slot(pair: &StagePair, start_loc: u32) -> Result<bool, &'static str>
 
 impl DrawLane {
     pub fn new(dev: Box<dyn DrawDevice>, stages: Box<dyn Stages>) -> DrawLane {
-        DrawLane { dev, stages, group: None, last: None, #[cfg(feature = "loop-watchdog")] wd: WatchdogBook::default(), stored: Vec::new(), named: BTreeSet::new(), wrote: reads::Wrote::default(), bindless_in: None, vin: None, stood: Vec::new() }
+        DrawLane { dev, stages, group: None, last: None, #[cfg(feature = "loop-watchdog")] wd: WatchdogBook::default(), stored: Vec::new(), named: BTreeSet::new(), wrote: reads::Wrote::default(), bindless_in: None, at_rec: None, vin: None, stood: Vec::new() }
     }
 
     /// The real lane: the process's Vulkan device and the native stage decode, which finds the shader objects of its stages through
@@ -2933,13 +3085,68 @@ impl DrawLane {
         Ok(DrawLane::new(Box::new(VkDraw::new()?), Box::new(super::stagedecode::NativeStages::on_saved(true, super::stagedecode::DeviceFacts::of_device(), registry))))
     }
 
+    /// `live_shared` for the running game: the stage decode finds the shader objects through the process's mapped guest memory (no saved
+    /// registry: there is no save), the shared store's keys made with the live store's facts (`savedstore::store_key_facts`), the ones the
+    /// capture makes keys with.
+    pub fn live_shared_mapped() -> Result<DrawLane, String> {
+        Ok(DrawLane::new(Box::new(VkDraw::new()?), Box::new(super::stagedecode::NativeStages::with_device(true, super::savedstore::store_key_facts()))))
+    }
+
     /// `--run-all` (the replay's test side): the stage preparation reads a word the save does not prove as the arena holds it, and
     /// the lane taints the draw instead of refusing it. Off by default.
     pub fn set_run_all(&mut self, on: bool) {
         self.stages.set_run_all(on);
     }
 
-    /// Whether a rendering instance is open (tests).
+    /// A draw the live engine does not run (M3 slice 1: draws are not recorded yet): nothing of it is recorded, what it would
+    /// have written goes on the book exactly as a skipped replay draw's does (its stages' stores, its targets), and the hole
+    /// `name` is named at the draw. The verdict for the rows.
+    pub fn not_run(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, name: &'static str) -> Verdict {
+        self.note_skipped_writes(at, c, cx, None, name, taint::ALL);
+        let mut h = Hole::new(name, c.at);
+        h.at = Some(*at);
+        cx.io.holes.hole(h);
+        Verdict::Skip(name)
+    }
+
+    /// A live engine's flip: the frame's instance and state are dropped (the batch ended at the flip, and with it the instance), what the
+    /// lane keeps per frame starts over (the same as `begin_frame`, which the live device must not run: it would start a ring over that the
+    /// device may still read), and the device moves to its next frame's resources.
+    pub fn live_flip(&mut self) {
+        self.end_group();
+        self.last = None;
+        self.bindless_in = None;
+        self.at_rec = None;
+        self.vin = None;
+        self.named.clear();
+        self.wrote.clear();
+        self.stages.begin_frame();
+        self.dev.flipped();
+    }
+
+    /// The leaf of the live device (None: the replay's).
+    pub fn device_leaf(&self) -> Option<Arc<super::live_draw::RenderLeaf>> {
+        self.dev.leaf()
+    }
+
+    /// The live lane: three frames in flight of the data ring, set pool and resolver (`live_draw::LiveDrawDev`), the leaf its device shares
+    /// with the gfx recorder, the gfx queue's timeline, and the stage decode over the process's mapped guest memory (as `live_shared_mapped`).
+    pub fn live_engine(leaf: Arc<super::live_draw::RenderLeaf>, clock: Box<dyn super::live_draw::Timeline>) -> Result<DrawLane, String> {
+        let segs = (0..super::live_draw::SEGMENTS).map(|_| VkDraw::new()).collect::<Result<Vec<_>, _>>()?;
+        let dev = super::live_draw::LiveDrawDev::new(segs, leaf, clock);
+        Ok(DrawLane::new(Box::new(dev), Box::new(super::stagedecode::NativeStages::with_device(true, super::savedstore::store_key_facts()))))
+    }
+
+    /// A live engine's non-draw command on the gfx queue (a dispatch): the replay's `close`, without a context.
+    pub fn live_close(&mut self) {
+        self.end_group();
+        self.last = None;
+        self.bindless_in = None;
+        self.at_rec = None;
+        self.vin = None;
+    }
+
+    /// Whether a draw group is open (a rendering instance, when it has begun one): it draws into its surfaces after the call that began it.
     pub fn is_open(&self) -> bool {
         self.group.is_some()
     }
@@ -2981,10 +3188,21 @@ impl DrawLane {
     /// modelled) raises `unknown`, with its cause.
     fn note_skipped_writes(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, prepared: Option<&StagePair>, refusal_name: &'static str, rect: taint::Rect) {
         let fresh;
+        // A stage whose code stores nothing names nothing here, and the stages are not prepared for a draw that does not run when
+        // neither stage of it stores (the code's own fact, kept by its hash): what a native engine would not decode for work it
+        // does not do. A stage that stores, or whose code cannot be read as a closed program, is prepared as it was.
+        let stages_store_nothing = prepared.is_none()
+            && refusal_name != refusal::STAGE_PREPARE_FAILED
+            && self.stages.stores_nothing(c.regs, &StageMem { arena: cx.io.arena, images: &*cx.images, sub: cx.io.arena.submission(at.queue, at.submit), shaders: Some(cx.shaders) });
         let pair = match prepared {
             Some(p) => Some(p),
             None if refusal_name == refusal::STAGE_PREPARE_FAILED => None,
-            None => match self.stages.prepare(c.regs, &StageMem { arena: cx.io.arena, images: &*cx.images, sub: cx.io.arena.submission(at.queue, at.submit), shaders: Some(cx.shaders) }) {
+            None if stages_store_nothing => None,
+            None => match {
+                #[cfg(feature = "live5-timing")]
+                let _t = super::live5time::part(super::live5time::Part::Prepare);
+                self.stages.prepare(c.regs, &StageMem { arena: cx.io.arena, images: &*cx.images, sub: cx.io.arena.submission(at.queue, at.submit), shaders: Some(cx.shaders) })
+            } {
                 Ok(p) => {
                     fresh = p;
                     Some(&fresh)
@@ -2995,14 +3213,25 @@ impl DrawLane {
         let mut unknown = None;
         match pair {
             Some(p) => {
+                #[cfg(feature = "live5-timing")]
+                let _t = super::live5time::part(super::live5time::Part::StageWrites);
                 note_stage_writes(&p.vertex, cx, &mut unknown);
                 if let Some(px) = &p.pixel {
                     note_stage_writes(px, cx, &mut unknown);
                 }
             }
-            None => self.note_code_writes(at, c, cx, &mut unknown),
+            None if stages_store_nothing => {}
+            None => {
+                #[cfg(feature = "live5-timing")]
+                let _t = super::live5time::part(super::live5time::Part::CodeWrites);
+                self.note_code_writes(at, c, cx, &mut unknown)
+            }
         }
-        note_target_writes(c.regs, cx, &mut unknown, rect);
+        {
+            #[cfg(feature = "live5-timing")]
+            let _t = super::live5time::part(super::live5time::Part::TargetWrites);
+            note_target_writes(c.regs, cx, &mut unknown, rect);
+        }
         // One command, one unknown: the first thing about it that cannot be bounded.
         if let Some(why) = unknown {
             cx.unrun.raise(why);
@@ -3085,7 +3314,10 @@ impl DrawLane {
             match s {
                 Store::Buffer(r) => cx.unrun.note(r),
                 Store::Image(w) => {
-                    cx.images.refused_write(Tsharp::decode(&w).base);
+                    // The levels and layers the T# reaches (a store names its level from the T#'s base level, and a mip store up to its
+                    // last level: RDNA2 ISA, image instructions), as a refused dispatch's store is named.
+                    let d = Tsharp::decode(&w);
+                    cx.images.refused_write_levels(d.base, d.base_level, d.last_level.max(d.base_level), super::images::texture_layers(&w));
                     cx.images.unrun_texture_write(&w);
                     match super::images::texture_write_bytes(&w) {
                         Ok(r) => cx.unrun.note_image(r),
@@ -3101,9 +3333,7 @@ impl DrawLane {
     fn plan_offset(&mut self, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Result<Option<Issue>, Skip> {
         let regs = c.regs;
         let Some(&[max_size, offset, count, initiator]) = c.payload.get(..4) else { return Err(Skip { detail: Some(c.opcode), ..Skip::of(refusal::DRAW_OPCODE_UNSUPPORTED) }) };
-        if initiator != 0 {
-            return Err(Skip::of(refusal::DRAW_INITIATOR));
-        }
+        vgt::initiator(initiator, 0)?;
         let (ty, width) = index_type_of(regs)?;
         if c.index_base % width != 0 {
             return Err(Skip::of(refusal::INDEX_BASE_MISALIGNED));
@@ -3129,9 +3359,7 @@ impl DrawLane {
     fn plan_index2(&mut self, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Result<Option<Issue>, Skip> {
         let regs = c.regs;
         let Some(&[max_size, lo, hi, count, initiator]) = c.payload.get(..5) else { return Err(Skip { detail: Some(c.opcode), ..Skip::of(refusal::DRAW_OPCODE_UNSUPPORTED) }) };
-        if initiator != 0 {
-            return Err(Skip::of(refusal::DRAW_INITIATOR));
-        }
+        vgt::initiator(initiator, 0)?;
         let (ty, width) = index_type_of(regs)?;
         let base = u64::from(lo) | (u64::from(hi) << 32);
         if base % width != 0 {
@@ -3168,9 +3396,7 @@ impl DrawLane {
         let p = |i: usize| c.payload[i];
         // The initiator the saved frames carry: DMA source for the indexed forms, auto index for the others.
         let initiator = if multi { p(8) } else { p(3) };
-        if initiator != if indexed { 0 } else { 2 } {
-            return Err(Skip::of(refusal::DRAW_INITIATOR));
-        }
+        vgt::initiator(initiator, if indexed { 0 } else { 2 })?;
         // The base vertex location is 0 (the record's word then reaches no shader: the args job refuses a nonzero one). The
         // start instance location is 0 or one of the 32 GS user-data registers (the vertex stage's header says which one it
         // is: `check_indirect`).
@@ -3332,6 +3558,7 @@ impl DrawLane {
 
     fn run(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, prepared: &mut Option<StagePair>) -> Result<Drawn, Skip> {
         let _ = at;
+        self.dev.draw_start()?;
         let direct = matches!(c.opcode, op::DRAW_INDEX_AUTO | op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDEX_2);
         let indirect = matches!(c.opcode, op::DRAW_INDEX_INDIRECT | op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT | op::DRAW_INDIRECT_MULTI);
         if !direct && !indirect {
@@ -3340,9 +3567,13 @@ impl DrawLane {
         if c.predicated {
             return Err(Skip::of(refusal::DRAW_PREDICATED));
         }
+        // The hardware stages and input assembly the registers describe (`vgt`): refused by name when not the form the engine draws.
+        vgt::gate(c.regs)?;
         let planned = match c.opcode {
             op::DRAW_INDEX_AUTO => {
                 let vertices = c.payload.first().copied().ok_or(refusal::DRAW_OPCODE_UNSUPPORTED)?;
+                // The packet's draw initiator (dw2) is the plain auto-index form the saved draws carry (`vgt::initiator`).
+                vgt::initiator(c.payload.get(1).copied().ok_or(refusal::DRAW_OPCODE_UNSUPPORTED)?, 2)?;
                 (vertices != 0).then_some(Issue::Auto(vertices))
             }
             op::DRAW_INDEX_OFFSET_2 => self.plan_offset(c, cx)?,
@@ -3383,7 +3614,7 @@ impl DrawLane {
                         continue;
                     }
                     if let Ok(t) = io.storage_texture(res) {
-                        self.stored.push(Tsharp::decode(&t).base);
+                        self.stored.push(t);
                     }
                 }
             }
@@ -3469,6 +3700,10 @@ impl DrawLane {
                 // The clip volume Vulkan holds only approximately (`drawstate::clip_volume`): drawn, with the named hole.
                 if pair.vertex.clip_info.is_none() && super::drawstate::clip_approximated(targets::ctx(regs, 0x28810)) {
                     notes.push(super::drawstate::refusal::CLIP_PLANES_DIFFER);
+                }
+                // The scissor reaches outside the viewport: the console's guard band may keep geometry Vulkan's clip volume removes there.
+                if tgt.area().is_some_and(|a| super::drawstate::scissor_beyond_viewport(regs, a)) {
+                    notes.push(super::drawstate::refusal::SCISSOR_BEYOND_VIEWPORT);
                 }
                 // The depth bias of the two faces, when Vulkan's one state is the front face's (`drawstate::depth_bias`): not a hole
                 // when the draw was made once for each face (`Recorded::Split`).
@@ -3572,6 +3807,14 @@ impl DrawLane {
             _ => None,
         };
         let shaders = GraphicsShaders { vertex: program.vertex, geometry: vk::ShaderEXT::null(), fragment: program.pixel.unwrap_or_default() };
+        // The modules whose f32 denormals the device decides (`float_denorm32_device_choice`), by handle: counted once a frame by the census tool.
+        // Where the device offers the modes no flag is set and this is two bool tests.
+        if program.denorm32_left[0] {
+            cx.images.note_float_module(ash::vk::Handle::as_raw(program.vertex));
+        }
+        if let (true, Some(px)) = (program.denorm32_left[1], program.pixel) {
+            cx.images.note_float_module(ash::vk::Handle::as_raw(px));
+        }
         state.validate(caps, shaders)?;
         if let Some(back) = &back {
             back.validate(caps, shaders)?;
@@ -3712,7 +3955,14 @@ impl DrawLane {
         // The rendering instance goes on only when the targets are the same and every use is already declared
         // (a barrier or an upload cannot be recorded inside it). An index range or argument records not yet declared
         // may be declared inside it when the recorder says no barrier is owed for them.
-        let cb = cx.io.rec.cmd();
+        let mut cb = cx.io.rec.cmd();
+        if let Some(n) = cx.io.rec.failed() {
+            return Err(n);
+        }
+        if cb == vk::CommandBuffer::null() {
+            return Err(refusal::DRAW_NO_COMMAND_BUFFER);
+        }
+        let rec0 = cx.io.rec.recording();
         // A draw whose descriptors the device resolves stays in the open instance when its resolve joins the open batch (no
         // dispatch to record); it ends the instance (here or below, if the batch turns out closed) when it must dispatch.
         // An image whose descriptor a shader wrote is sampled with no use declared: the images written before it must be visible
@@ -3722,10 +3972,10 @@ impl DrawLane {
         let join_runs = if job_count != 0 { cx.io.arena.device_runs() } else { None };
         let joinable = join_runs.as_ref().is_some_and(|runs| {
             let stamp = resolve::Stamp { recording: cx.io.rec.recording(), start: epoch0, now: cx.io.rec.write_epoch() };
-            self.dev.resolve_joins(cb, stamp, job_count, cx.ring, runs, cx.unrun.is_replay())
+            self.dev.resolve_joins(cb, stamp, job_count, cx.ring, runs, cx.unrun.records_uses())
         });
         let same = self.group.as_ref().is_some_and(|g| {
-            (job_count == 0 || joinable) && g.rendering && g.cb == cb
+            (job_count == 0 || joinable) && g.rendering && g.cb == cb && g.rec == rec0 && self.dev.rendering_open(cb)
                 && !(image_jobs && cx.io.rec.would_sync_unbounded_images(storage_jobs))
                 && g.targets == *tgt
                 // A group that samples its own depth target holds the plane it samples read-only: a draw that writes
@@ -3751,10 +4001,34 @@ impl DrawLane {
             if image_jobs {
                 cx.io.rec.sync_unbounded_images(storage_jobs);
             }
-            self.begin_group(cx, regs, tgt, facts, &needs, &uses, cb, pair, &v_items, &p_items, job_count == 0 || joinable, program.bindless)?;
+            // (The batch the group's uses were declared in is the open one when this returns: `begin_group` takes the command buffer after
+            // its image uses, which may close the batch.)
+            cb = self.begin_group(cx, regs, tgt, facts, &needs, &uses, (cb, rec0), pair, &v_items, &p_items, job_count == 0, job_count == 0 || joinable, program.bindless)?;
+        }
+        // The state last recorded belongs to one batch's command buffer: another batch of the same pooled handle starts from nothing.
+        {
+            let key = (cb, cx.io.rec.recording());
+            if self.at_rec != Some(key) {
+                self.last = None;
+                self.bindless_in = None;
+                self.vin = None;
+                self.at_rec = Some(key);
+            }
         }
         let reads = reads::reads_of(&state, tgt, sel);
         let (over, rect) = (reads::overwrites_of(&state, tgt, sel, &reads), reads::rect_of(&state));
+        // The pixels this draw is proved to cover (`coverproof`), replay only and only when some plane is overwritten at all: what the
+        // ledger's cover and `Wrote` may record. Every outcome is counted by name.
+        let proved = if cx.unrun.is_replay() && (over.color.iter().any(|&b| b) || over.depth || over.stencil) {
+            let r = cover_of(pair, regs, issue, c.num_instances, &state, tgt, back.is_some());
+            coverproof::note(match &r {
+                Ok(_) => coverproof::name::PROVED,
+                Err(e) => *e,
+            });
+            r.ok()
+        } else {
+            None
+        };
         self.refuse_old_reads(cx, regs, &reads, rect)?;
         // `--run-all`: the image store's stand-ins this draw's fetches made are reasons it is tainted.
         if cx.unrun.run_all() {
@@ -4055,7 +4329,7 @@ impl DrawLane {
                                 failed.push((k as u32, "unusable_in_prepare".to_string(), 0));
                                 continue;
                             };
-                            if let Some(name) = table_entry_unproven(&cx.unrun, &*cx.images, &t.raw) {
+                            if let Some(name) = table_entry_unproven(&cx.unrun, &*cx.images, &t.raw, io.image_uses_of(res).reach) {
                                 failed.push((k as u32, name.to_string(), t.base));
                             } else if let Some((_, s)) = group.textures.iter().find(|(k, _)| *k == (t.raw, array)) {
                                 let depth = group.depth_read.contains(&t.raw) || s.image_aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL);
@@ -4283,7 +4557,7 @@ impl DrawLane {
                     return Err(resolve::refusal::LOAD_ADDRESS_UNPROVEN);
                 }
             }
-            let uses = cx.unrun.is_replay();
+            let uses = cx.unrun.records_uses();
             let stamp = resolve::Stamp { recording: cx.io.rec.recording(), start: epoch0, now: cx.io.rec.write_epoch() };
             // A dispatch cannot be recorded inside a rendering instance (Vulkan, vkCmdDispatch): if this resolve cannot join the
             // open batch (a key or layout changed while the draw was prepared, say) the instance pauses and goes on after it.
@@ -4332,7 +4606,9 @@ impl DrawLane {
             if !writes.is_empty() {
                 return Err(refusal::BINDING_MISMATCH);
             }
-            self.dev.push_bindless_constants(cb, program.pipeline_layout, [0, 0], at.seq as u32, at.queue, cx.ring, sgpr_addrs);
+            // The draw's gate blocks (`ring::Gates`): the vertex stage's, and the pixel stage's right after it.
+            let gate = if cx.ring != 0 { cx.gates.take(2) } else { 0 };
+            self.dev.push_bindless_constants(cb, program.pipeline_layout, [0, 0], at.seq as u32, at.queue, cx.ring, gate, sgpr_addrs);
         } else {
             // A plain program with more descriptors than a push set holds (an image table is no part of this form) has an
             // ordinary set layout: its set is allocated for the draw, written and bound.
@@ -4380,19 +4656,31 @@ impl DrawLane {
         for (i, color) in group.colors.iter().enumerate() {
             if let Some(s) = color.filter(|_| sel.mask(i) != 0) {
                 let layers = super::images::color_target_spec(regs, i as u32).map_or((0, 1), |t| (t.slice, t.slice_count));
-                cx.images.mark_written_layers(s.base, layers);
+                // What the draw's geometry covers is proved only for a draw `coverproof` proved, over a slot it overwrites (no blend,
+                // every channel): the write is recorded as touching the layers and proves the proved rectangle of the view's first
+                // layer (a draw writes no other layer: VS_OUT_LAYER is refused). Else it proves none of their texels.
+                mark_cover(&mut *cx.images, s.base, layers, proved.filter(|_| over.color[i]));
             }
         }
         if let Some(d) = group.depth.filter(|_| facts.z_write || facts.s_write || facts.clear_z || facts.clear_s) {
             let layers = super::images::depth_target_spec(regs).map_or((0, 1), |t| (t.slice, t.slice_count));
-            cx.images.mark_written_layers(d.base, layers);
+            // The ledger's cover is per image, not per plane: every plane the image holds must be overwritten. A depth clear draw
+            // (`cover_depth_clear`) proves nothing.
+            let (has_depth, has_stencil) = tgt.depth.map_or((false, false), |d| (d.has_depth, d.has_stencil));
+            let planes = (has_depth || has_stencil) && (!has_depth || over.depth) && (!has_stencil || over.stencil);
+            let clear = facts.clear_z || facts.clear_s;
+            if clear && proved.is_some() {
+                coverproof::note(coverproof::name::DEPTH_CLEAR);
+            }
+            mark_cover(&mut *cx.images, d.base, layers, proved.filter(|_| planes && !clear));
         }
         for item in &p_items {
             if let Item::StorageImage { res, .. } = *item {
                 if let Some(io) = pair.pixel.as_ref() {
                     let t = io.storage_texture(res)?;
                     if let Some((_, s)) = group.storage.iter().find(|(k, _)| *k == (t, io.image_uses_of(res).array_form)) {
-                        cx.images.mark_written_levels(s.base, 0, 0, super::images::texture_layers(&t));
+                        let level = Tsharp::decode(&t).base_level;
+                        cx.images.mark_written_cover(s.base, level, level, super::images::texture_layers(&t), super::images::Must::Nothing);
                     }
                 }
             }
@@ -4460,7 +4748,7 @@ impl DrawLane {
             for n in names {
                 if self.named.insert((base, n.clone())) {
                     let area = cx.images.start_holes(base).into_iter().find(|h| &h.name == n).and_then(|h| h.area);
-                    cx.io.holes.hole(Hole { name: n.clone(), addr: base, at: None, area, detail: None });
+                    cx.io.holes.hole(Hole { name: n.clone(), addr: base, at: None, area, detail: None, span: None });
                 }
             }
         };
@@ -4522,9 +4810,10 @@ impl DrawLane {
     /// the recorder, then begins.
     #[allow(clippy::too_many_arguments)]
     fn begin_group(
-        &mut self, cx: &mut Ctx<'_>, regs: &Regs, tgt: &Targets, facts: &DsFacts, needs: &[UseKey], uses: &[(UseKey, BufRef, Use)], cb: vk::CommandBuffer,
-        pair: &StagePair, v_items: &[Item], p_items: &[Item], open: bool, bindless: bool,
-    ) -> Result<(), &'static str> {
+        &mut self, cx: &mut Ctx<'_>, regs: &Regs, tgt: &Targets, facts: &DsFacts, needs: &[UseKey], uses: &[(UseKey, BufRef, Use)], seen: (vk::CommandBuffer, u64),
+        pair: &StagePair, v_items: &[Item], p_items: &[Item], no_jobs: bool, open: bool, bindless: bool,
+    ) -> Result<vk::CommandBuffer, &'static str> {
+        let (cb, rec0) = seen;
         let mut colors: Vec<Option<Surface>> = Vec::new();
         for slot in 0..tgt.color_count() {
             colors.push(match tgt.colors[slot] {
@@ -4537,7 +4826,7 @@ impl DrawLane {
             None => None,
         };
         let mut grown = cx.images.grown();
-        let mut g = Group { cb, rendering: false, targets: *tgt, colors, depth, textures: Vec::new(), depth_read: Vec::new(), depth_sampled: vk::ImageAspectFlags::empty(), copied: Vec::new(), form: DepthForm::Attachment, storage: Vec::new(), samplers: Vec::new(), buffers: Vec::new(), declared: Vec::new(), table_failed: Vec::new(), index: None, locations: None };
+        let mut g = Group { cb, rec: rec0, rendering: false, targets: *tgt, colors, depth, textures: Vec::new(), depth_read: Vec::new(), depth_sampled: vk::ImageAspectFlags::empty(), copied: Vec::new(), form: DepthForm::Attachment, storage: Vec::new(), samplers: Vec::new(), buffers: Vec::new(), declared: Vec::new(), table_failed: Vec::new(), index: None, locations: None };
         // The images a stage stores to first: they are made for writing, and may be no target and no sampled texture.
         for (io, items) in [(Some(&pair.vertex), v_items), (pair.pixel.as_ref(), p_items)] {
             let Some(io) = io else { continue };
@@ -4686,59 +4975,90 @@ impl DrawLane {
                 }
             }
         }
-        // Uses, before the rendering begins.
-        for n in needs {
-            match *n {
-                UseKey::Buffer { base, len, write } => {
-                    if let Some((_, b)) = g.buffers.iter().find(|(k, _)| *k == (base, len)).filter(|(_, b)| !is_null_buffer(b)) {
-                        cx.io.rec.buffer_use(*b, if write { Use::Write } else { Use::Read });
-                        if write {
-                            cx.images.memory_written(GuestRange { base, len });
+        // Uses, before the rendering begins, and before the command buffer is taken: an image use may have to wait for another queue's
+        // batch, which closes this queue's open one (`Recorder::image_use`), and a draw recorded into the closed buffer would be recorded
+        // into an ended command buffer (Vulkan, vkEndCommandBuffer: it is ended when the batch is submitted). The barriers and layouts
+        // a closed batch got are given back at its end (`imagelife`), so when the recording changed while the uses were declared they are
+        // all declared again in the new one by the recorder itself (`Recorder::image_use` carries a command's earlier uses across a split, as it
+        // does for every command, once or as often as the waits close the batch); a recording that changes after the uses were declared (seen
+        // by `cmd()` below) refuses the draw.
+        cx.io.rec.cmd();
+        if let Some(n) = cx.io.rec.failed() {
+            return Err(n);
+        }
+        {
+            g.declared.clear();
+            for n in needs {
+                match *n {
+                    UseKey::Buffer { base, len, write } => {
+                        if let Some((_, b)) = g.buffers.iter().find(|(k, _)| *k == (base, len)).filter(|(_, b)| !is_null_buffer(b)) {
+                            cx.io.rec.buffer_use(*b, if write { Use::Write } else { Use::Read });
+                            if write {
+                                cx.images.memory_written(GuestRange { base, len });
+                            }
+                        }
+                    }
+                    UseKey::Texture(t) => {
+                        // A depth-read texture is the depth attachment's image: its one use is the `Use::Depth` below, which
+                        // already leaves it in DEPTH_STENCIL_READ_ONLY_OPTIMAL; a `Use::Read` would add a conflicting change.
+                        for (_, s) in g.textures.iter().filter(|(k, _)| k.0 == t).filter(|_| !g.depth_read.contains(&t)) {
+                            cx.io.rec.image_use(s.image, s.image_aspect, Use::Read);
+                        }
+                    }
+                    // The draw's own ranges are in `uses`.
+                    UseKey::Index { .. } | UseKey::Args { .. } => {}
+                    UseKey::StorageTexture(t) => {
+                        for (_, s) in g.storage.iter().filter(|(k, _)| k.0 == t) {
+                            cx.io.rec.image_use(s.image, s.image_aspect, Use::Write);
+                        }
+                    }
+                    #[cfg(feature = "loop-watchdog")]
+                    UseKey::Watchdog => {
+                        if let Some(buffer) = self.wd.buffer {
+                            cx.io.rec.buffer_use(BufRef { buffer, offset: 0, len: WATCHDOG_SLOTS * WATCHDOG_SLOT_BYTES }, Use::Write);
                         }
                     }
                 }
-                UseKey::Texture(t) => {
-                    // A depth-read texture is the depth attachment's image: its one use is the `Use::Depth` below, which
-                    // already leaves it in DEPTH_STENCIL_READ_ONLY_OPTIMAL; a `Use::Read` would add a conflicting change.
-                    for (_, s) in g.textures.iter().filter(|(k, _)| k.0 == t).filter(|_| !g.depth_read.contains(&t)) {
-                        cx.io.rec.image_use(s.image, s.image_aspect, Use::Read);
-                    }
-                }
-                // The draw's own ranges are in `uses`.
-                UseKey::Index { .. } | UseKey::Args { .. } => {}
-                UseKey::StorageTexture(t) => {
-                    for (_, s) in g.storage.iter().filter(|(k, _)| k.0 == t) {
-                        cx.io.rec.image_use(s.image, s.image_aspect, Use::Write);
-                    }
-                }
-                #[cfg(feature = "loop-watchdog")]
-                UseKey::Watchdog => {
-                    if let Some(buffer) = self.wd.buffer {
-                        cx.io.rec.buffer_use(BufRef { buffer, offset: 0, len: WATCHDOG_SLOTS * WATCHDOG_SLOT_BYTES }, Use::Write);
-                    }
-                }
+                g.declared.push(*n);
             }
-            g.declared.push(*n);
+            for (k, b, u) in uses {
+                cx.io.rec.buffer_use(*b, *u);
+                g.declared.push(*k);
+            }
+            for s in g.colors.iter().flatten() {
+                cx.io.rec.image_use(s.image, s.image_aspect, Use::Color);
+            }
+            g.form = DepthForm::of(g.depth_sampled, ds_writes(facts));
+            if let Some(d) = &g.depth {
+                // The use of the whole rendering instance, not of this draw alone: later draws join the instance with their own
+                // depth and stencil writes (the pass's targets are equal, its writes are not part of that), and the instance has
+                // one layout (`rendering_layouts`), the form's.
+                cx.io.rec.image_use(d.image, d.image_aspect, depth_use(g.form));
+            }
         }
-        for (k, b, u) in uses {
-            cx.io.rec.buffer_use(*b, *u);
-            g.declared.push(*k);
+        if let Some(n) = cx.io.rec.failed() {
+            return Err(n);
         }
-        for s in g.colors.iter().flatten() {
-            cx.io.rec.image_use(s.image, s.image_aspect, Use::Color);
+        let seen_rec = cx.io.rec.recording();
+        let cb_now = cx.io.rec.cmd();
+        if let Some(n) = cx.io.rec.failed() {
+            return Err(n);
         }
-        g.form = DepthForm::of(g.depth_sampled, ds_writes(facts));
-        if let Some(d) = &g.depth {
-            // The use of the whole rendering instance, not of this draw alone: later draws join the instance with their own
-            // depth and stencil writes (the pass's targets are equal, its writes are not part of that), and the instance has
-            // one layout (`rendering_layouts`), the form's.
-            cx.io.rec.image_use(d.image, d.image_aspect, depth_use(g.form));
+        if cb_now == vk::CommandBuffer::null() {
+            return Err(refusal::DRAW_NO_COMMAND_BUFFER);
         }
+        if cx.io.rec.recording() != seen_rec {
+            return Err(refusal::DRAW_BATCH_SPLIT);
+        }
+        let moved = cb_now != cb || seen_rec != rec0;
+        g.cb = cb_now;
+        g.rec = seen_rec;
         self.group = Some(g);
-        if open {
+        // (A draw whose resolve jobs did not join the open batch opens its instance after them: the batch it joined is not this one.)
+        if open && (!moved || no_jobs) {
             self.open_group()?;
         }
-        Ok(())
+        Ok(cb_now)
     }
 
     fn open_group(&mut self) -> Result<(), &'static str> {
@@ -4930,6 +5250,11 @@ fn place_buffer(
 }
 
 impl DrawConsumer for DrawLane {
+    #[cfg(feature = "live5-timing")]
+    fn not_run(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Verdict {
+        DrawLane::not_run(self, at, c, cx, name_live_not_run())
+    }
+
     fn draw(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Verdict {
         self.stood.clear();
         let mut prepared = None;
@@ -4975,11 +5300,12 @@ impl DrawConsumer for DrawLane {
                     },
                 };
                 // Report only, before this command's own unknown writes are booked: every other reason it fails for.
-                let reasons = cx.unrun.is_replay().then(|| self.survey(at, c, cx, pair, prepare_err, s.name));
+                let reasons = (cx.unrun.is_replay() && cx.io.holes.wants_reasons()).then(|| self.survey(at, c, cx, pair, prepare_err, s.name));
                 // (No stages: they were just tried, so the notes need not try again.)
                 self.note_skipped_writes(at, c, cx, pair, if pair.is_none() { refusal::STAGE_PREPARE_FAILED } else { s.name }, area_to_taint(s.area));
-                for base in std::mem::take(&mut self.stored) {
-                    cx.images.refused_write(base);
+                for t in std::mem::take(&mut self.stored) {
+                    let d = Tsharp::decode(&t);
+                    cx.images.refused_write_levels(d.base, d.base_level, d.last_level.max(d.base_level), super::images::texture_layers(&t));
                 }
                 // A stage that did not prepare names its cause (`stage_prepare_failed:<detail>`); the verdict keeps the name.
                 let mut h = match self.stages.last_refusal() {
@@ -5043,13 +5369,19 @@ impl DrawLane {
         for (at, slot) in self.wd.slots.iter().zip(bytes.chunks_exact(WATCHDOG_SLOT_BYTES as usize)) {
             let word = |i: usize| u32::from_le_bytes([slot[4 * i], slot[4 * i + 1], slot[4 * i + 2], slot[4 * i + 3]]);
             if word(0) != 0 {
-                cx.io.holes.hole(Hole { name: LOOP_WATCHDOG_STOPPED.to_string(), addr: word(1) as u64 | (word(2) as u64) << 32, at: Some(*at), area: None, detail: None });
+                cx.io.holes.hole(Hole { name: LOOP_WATCHDOG_STOPPED.to_string(), addr: word(1) as u64 | (word(2) as u64) << 32, at: Some(*at), area: None, detail: None, span: None });
             }
         }
     }
 }
 
 pub mod reads;
+mod vgt;
 mod survey;
 #[cfg(test)]
 mod tests;
+
+#[cfg(feature = "live5-timing")]
+fn name_live_not_run() -> &'static str {
+    super::live::name::LIVE_DRAW_NOT_RUN
+}

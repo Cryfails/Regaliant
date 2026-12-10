@@ -50,7 +50,7 @@ fn addr_vgpr(ins: &Inst, k: u32) -> u32 {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Effect {
+pub(super) enum Effect {
     None,
     /// VGPRs `lo..lo + 8` are written.
     Vgprs(usize),
@@ -59,7 +59,7 @@ enum Effect {
 }
 
 /// What an instruction may change of the state the walk follows (the VGPR constants and EXEC).
-fn effect(i: &Inst) -> Effect {
+pub(super) fn effect(i: &Inst) -> Effect {
     let name = i.name().unwrap_or("");
     let exec = |reg: u16| matches!(reg, rdna::OP_EXEC_LO | rdna::OP_EXEC_HI);
     if name.is_empty() || name.contains("exec") || name.contains("lane") {
@@ -197,6 +197,26 @@ mod tests {
         assert_eq!(code[0xc0 / 4] >> 16, 0xbf88);
         code[0xc0 / 4] = (code[0xc0 / 4] & 0xffff_0000) | 11;
         assert_eq!(written(&code), Err(LEVEL_UNPROVEN));
+    }
+
+    /// proof-0129: the other refusals of the proof, each by its name (the program of the title with one word changed): an operation on the image
+    /// that is not a store (`storage_mips_other_op`: here the first `image_store` made an `image_load`), a packed (A16) address on a mip store
+    /// (`storage_mips_packed_address`) and a jump through a register (`storage_mips_indirect_jump`: the first word made `s_setpc_b64 s[0:1]`).
+    #[test]
+    fn r5_an_other_op_a_packed_address_and_an_indirect_jump_are_refused_by_name() {
+        let mut other = DOWNSAMPLE;
+        assert_eq!(other[28], 0xf0200f08);
+        other[28] = 0xf0000f08;
+        assert_eq!(written(&other), Err(OTHER_OP));
+        let mut packed = DOWNSAMPLE;
+        let at = packed.iter().position(|&w| w == 0xf0240f08).unwrap();
+        packed[at + 1] |= 1 << 30;
+        assert_eq!(written(&packed), Err(PACKED_ADDRESS));
+        let mut jump = DOWNSAMPLE;
+        jump[0] = 0xbe80_2000;
+        assert_eq!(written(&jump), Err(INDIRECT_JUMP));
+        // Must change nothing: the unchanged program still proves its levels.
+        assert_eq!(written(&DOWNSAMPLE), Ok(vec![0, 1, 2]));
     }
 
     #[test]

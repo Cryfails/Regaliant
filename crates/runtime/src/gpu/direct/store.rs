@@ -12,7 +12,12 @@ use crate::gpu::shaders::hash_words;
 use rdna::translate::{Spec, Stage};
 
 pub(crate) mod compute;
+#[cfg(test)]
+mod covscan;
+#[cfg(test)]
+mod covscan3;
 pub(crate) mod computevk;
+mod ebootset;
 pub(crate) mod fromsave;
 pub(in crate::gpu::native_pass) mod kinds;
 mod lanes;
@@ -20,12 +25,16 @@ pub(crate) mod lax;
 pub(crate) mod layout;
 mod native;
 pub(crate) mod census;
+mod floatcensus;
 pub(in crate::gpu::native_pass) mod recipe;
 pub(crate) mod ready;
 pub(crate) mod shared;
+pub(crate) mod wholecover;
 pub(crate) mod wholeset;
 pub(crate) mod wholetool;
+pub(crate) mod reuse;
 mod sharedtool;
+mod timer;
 pub(crate) mod startup;
 pub(crate) mod tool;
 pub(in crate::gpu::native_pass::direct) mod vulkan;
@@ -387,6 +396,25 @@ impl Program {
         Ok(program)
     }
 
+    /// The registered code hashes of a stored pair (vertex, pixel), read for a report and nothing else (the cover verb): the sealed
+    /// file's two stage records with no check of the translator that made it. Never a store lookup: the loader reads `decode`.
+    pub(super) fn peek_code_hashes(bytes: &[u8]) -> Result<(u64, Option<u64>), String> {
+        let magic = [PROGRAM_MAGIC, PROGRAM_MAGIC_V3, PROGRAM_MAGIC_V2, PROGRAM_MAGIC_V1].into_iter()
+            .find(|m| bytes.starts_with(&m[..])).ok_or("no program magic")?;
+        let mut input = Bytes::checked(bytes, magic)?;
+        input.bytes(128)?;
+        input.u64()?;
+        let has_ps = input.boolean()?;
+        input.boolean()?;
+        input.boolean()?;
+        input.u32()?;
+        let count = input.len(MAX_BINDINGS)?;
+        input.take(count * 16)?;
+        let vs = StageRecord::decode(&mut input)?;
+        let ps = has_ps.then(|| StageRecord::decode(&mut input)).transpose()?;
+        Ok((vs.code_hash, ps.map(|p| p.code_hash)))
+    }
+
     pub(super) fn read(input: &Path, id: u64) -> Result<Self, String> {
         let path = child(input, Path::new("programs").join(format!("{id:016x}.a7p")))?;
         let bytes = read_limited(&path, MAX_PROGRAM_BYTES).map_err(|e| format!("{id:016x}: {e}"))?;
@@ -516,6 +544,23 @@ pub(super) fn read_binary(
         return Err("shader binary header differs or payload is empty".into());
     }
     Ok((rows, binary.into()))
+}
+
+/// The driver payload of a saved binary of this envelope (`DSA7B005`), read for a reuse (`reuse`): the magic and the seal checked,
+/// the driver identity text, the header and the recipe skipped (the reusing build writes its own), the payload non-empty and the
+/// file to its end. A file of an older envelope or one that does not read is an error.
+pub(super) fn read_payload(path: &Path) -> Result<Vec<u8>, String> {
+    let bytes = read_limited(path, MAX_BINARY_BYTES + 8 * 1024 + 80 + 16 * recipe::MAX_ROWS).map_err(|e| e.to_string())?;
+    let mut input = Bytes::checked(&bytes, BINARY_MAGIC)?;
+    input.bytes(8 * 1024)?;
+    let _ = (input.u32()?, input.u32()?, input.u64()?, input.u64()?, input.u32()?, input.u32()?, input.u64()?);
+    recipe::read(&mut input)?;
+    let binary = input.bytes(MAX_BINARY_BYTES)?;
+    input.end()?;
+    if binary.is_empty() {
+        return Err("shader binary payload is empty".into());
+    }
+    Ok(binary.into())
 }
 
 /// The recipe rows of a saved binary, from its bytes, as the loader reads them but without checking

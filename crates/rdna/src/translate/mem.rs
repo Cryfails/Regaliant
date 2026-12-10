@@ -12,6 +12,21 @@ use rspirv::spirv::{self, BuiltIn, Capability, Decoration, GlslStd450Op as GLOp,
 /// PS input VGPR counts per SPI_PS_INPUT_ADDR bit.
 const PS_INPUT_VGPRS: [u32; 16] = [2, 2, 2, 3, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1];
 
+/// COMPUTE_PGM_RSRC2.LDS_SIZE counts 128 dwords: AMD's PAL (`GPUOpen-Drivers/pal`, `src/core/hw/gfxip/gfx9/gfx9Chip.h`, shared by the
+/// GFX10 parts), under the comment "Gfx9 interpretation of the LDS_SIZE register field: the granularity of the value in DWORDs and the
+/// amount of bits to shift": `Gfx9LdsDwGranularity = 128`, `Gfx9LdsDwGranularityShift = 7`. The field is bits 23:15 (Mesa
+/// `gfx103.json`, COMPUTE_PGM_RSRC2.LDS_SIZE).
+pub const LDS_UNIT_DWORDS: u32 = 128;
+/// The most workgroup memory a translation declares: 12288 dwords (48 KiB). The RDNA 2 ISA guide (section 2.3.1) lets "a single
+/// workgroup ... allocate up to 64kB of LDS space", and Vulkan's `maxComputeSharedMemorySize` is a device limit (the least it may
+/// report is 16 KiB), so what a device takes is checked where the pipeline is made; this bound is the one the store's compute path
+/// refuses above too (`store/compute.rs` `MAX_LDS_DWORDS`), 96 field units. A larger LDS_SIZE is the named refusal
+/// `lds_size_over_limit` (the translation keeps the old clamp so the old path is unchanged; the warning refuses the program).
+pub const LDS_MAX_DWORDS: u32 = 12_288;
+
+/// COMPUTE_PGM_RSRC2.TG_SIZE_EN (Mesa `gfx103.json`: bit 10).
+const RSRC2_TG_SIZE_EN: u32 = 1 << 10;
+
 /// The merged wave info (s3) the vertex stage starts with: ES threads in [7:0], GS threads in [15:8], wave id in the group 0 (a
 /// stage is one wave). `export_class` proves scalar constants from it.
 pub const NGG_WAVE_INFO: u32 = 0x4040;
@@ -218,10 +233,8 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
                     s += 1;
                 }
             }
-            if tr.spec.cs_rsrc2 & (1 << 10) != 0 {
-                // TG_SIZE: wave id in group [5:0], wave count [11:6]
-                // (single-lane waves: report one wave).
-                let v = tr.u(1 << 6);
+            if tr.spec.cs_rsrc2 & RSRC2_TG_SIZE_EN != 0 {
+                let v = tg_size_sgpr(tr, idx)?;
                 tr.set_sreg(s, v)?;
             }
             tr.local_index = Some(idx);
@@ -230,11 +243,11 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
                 let km = tr.u(if tr.spec.wave64 { 63 } else { 31 });
                 tr.lane_id = Some(e(tr.b.bitwise_and(tr.t.u32, None, idx, km))?);
             }
-            let lds_dwords = ((tr.spec.cs_rsrc2 >> 15) & 0x1FF) * 128;
+            let lds_dwords = ((tr.spec.cs_rsrc2 >> 15) & 0x1FF) * LDS_UNIT_DWORDS;
             if lds_dwords > 0 {
-                let n = lds_dwords.min(12288);
+                let n = lds_dwords.min(LDS_MAX_DWORDS);
                 if n < lds_dwords {
-                    tr.warn(format!("LDS of {lds_dwords} dwords clamped to {n}"));
+                    tr.warn(format!("lds_size_over_limit: LDS of {lds_dwords} dwords clamped to {n}"));
                 }
                 let len = tr.u(n);
                 let arr = tr.b.type_array(tr.t.u32, len);
@@ -245,6 +258,45 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
         }
     }
     Ok(())
+}
+
+/// The thread-group info SGPR of a compute stage with COMPUTE_PGM_RSRC2.TG_SIZE_EN set, as the RDNA 2 ISA guide (section 3.12,
+/// "Initial Wave State", Compute Shader table) lays it out: `{first_wave, 6'h00, wave_id_in_group[4:0], 2'h0, ordered_append_term[11:0],
+/// threadgroup_size_in_waves[5:0]}`, that is `[5:0]` the waves of the group, `[24:20]` this wave's id in it, `[31]` set on the first
+/// wave (id 0). Each invocation is a wave of its own scalars, so the value is made per invocation from its group index: the guest's
+/// wave is `wave_size` consecutive indices (x fastest, as the translation numbers lanes: `lane_id = index & (wave_size - 1)`), so
+/// the wave id is `index / wave_size` and the count is `ceil(threads / wave_size)` of the dispatch's local size. `ordered_append_term`
+/// is 0: the guide names it and uses it nowhere but the ordered-append unit (`ds_ordered_count`, section 11.2 table of DS opcodes),
+/// and `gds` refuses that opcode by warning. Subgroup waves (`Spec::sg_waves`) make the host's subgroup the wave, whose size and
+/// numbering the device chooses, so the guest's wave count is not known: the named refusal `tg_size_subgroup_waves`. More than 32
+/// waves do not fit the 5-bit wave id: `tg_size_waves_over_field`. Cost: none per frame; per invocation one shift, one compare, one
+/// select and two ors at the start of the shader, or a constant when the group is one wave.
+fn tg_size_sgpr(tr: &mut T, idx: Word) -> R<Word> {
+    let u = tr.t.u32;
+    let threads: u32 = tr.spec.cs_local_size.iter().map(|&x| x.max(1)).product();
+    let (wave_size, shift) = if tr.spec.wave64 { (64u32, 6u32) } else { (32, 5) };
+    let waves = threads.div_ceil(wave_size);
+    if tr.sg_waves {
+        tr.warn("tg_size_subgroup_waves: TG_SIZE_EN with subgroup waves (the guest wave is the host subgroup, its count unknown)".to_string());
+    }
+    if waves > 32 {
+        tr.warn(format!("tg_size_waves_over_field: TG_SIZE_EN with {waves} waves (wave id is 5 bits)"));
+    }
+    let first = 1u32 << 31;
+    if waves <= 1 {
+        return Ok(tr.u(first | waves));
+    }
+    let k_shift = tr.u(shift);
+    let wid = e(tr.b.shift_right_logical(u, None, idx, k_shift))?;
+    let k20 = tr.u(20);
+    let at = e(tr.b.shift_left_logical(u, None, wid, k20))?;
+    let zero = tr.u(0);
+    let is_first = e(tr.b.i_equal(tr.t.bool_, None, wid, zero))?;
+    let kf = tr.u(first);
+    let top = e(tr.b.select(u, None, is_first, kf, zero))?;
+    let kw = tr.u(waves);
+    let low = e(tr.b.bitwise_or(u, None, at, kw))?;
+    e(tr.b.bitwise_or(u, None, top, low))
 }
 
 // ---------------------------------------------------------------------------
@@ -344,8 +396,7 @@ fn addr_ref(tr: &mut T, r: usize, off: Word, ty: Word, bytes: u32) -> R<(Word, W
             Some(q) => e(tr.b.logical_and(b, None, out, q))?,
             None => out,
         };
-        let rc = tr.u(r as u32);
-        tr.guarded(out, &mut |tr| ring_hole(tr, super::ring::CODE_GLOBAL_OUT_OF_EXTENT, off, rc))?;
+        tr.guarded(out, &mut |tr| ring_hole_res(tr, super::ring::CODE_GLOBAL_OUT_OF_EXTENT, off, r))?;
     }
     // A buffer whose V# does not check the byte offset (`ADDR_RANGE_UNCHECKED`, known when the command runs; RDNA2 ISA 8.1, Table 35,
     // OOB_SELECT 1 and 2): the engine binds the arena run behind its base, where the hardware reads memory past the bytes the V# states, so
@@ -368,13 +419,12 @@ fn addr_ref(tr: &mut T, r: usize, off: Word, ty: Word, bytes: u32) -> R<(Word, W
             Some(ok) => e(tr.b.logical_and(b, None, out, ok))?,
             None => out,
         };
-        let rc = tr.u(r as u32);
         tr.guarded(out, &mut |tr| {
             let kind = tr.addr_info(r, 4)?;
             let unchecked = tr.u(super::ADDR_RANGE_UNCHECKED);
             let kind = e(tr.b.bitwise_and(tr.t.u32, None, kind, unchecked))?;
             let set = e(tr.b.i_equal(tr.t.bool_, None, kind, unchecked))?;
-            tr.guarded(set, &mut |tr| ring_hole(tr, super::ring::CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT, off, rc))
+            tr.guarded(set, &mut |tr| ring_hole_res(tr, super::ring::CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT, off, r))
         })?;
     }
     Ok((p, inr))
@@ -3342,12 +3392,11 @@ fn name_unchecked_lane(tr: &mut T, bind_word: Word, inr: Word, index_ok: Word, b
     let out = e(tr.b.logical_not(b, None, inr))?;
     let out = e(tr.b.logical_and(b, None, out, act))?;
     let out = e(tr.b.logical_and(b, None, out, index_ok))?;
-    let rc = tr.u(r as u32);
     tr.guarded(out, &mut |tr| {
         let flag = tr.u(super::FMT_UNCHECKED);
         let bits = e(tr.b.bitwise_and(tr.t.u32, None, bind_word, flag))?;
         let set = e(tr.b.i_equal(tr.t.bool_, None, bits, flag))?;
-        tr.guarded(set, &mut |tr| ring_hole(tr, super::ring::CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT, bytes, rc))
+        tr.guarded(set, &mut |tr| ring_hole_res(tr, super::ring::CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT, bytes, r))
     })
 }
 
@@ -3400,8 +3449,7 @@ fn name_unchecked_attribute(tr: &mut T, ins: &Inst, r: usize, acc: &super::fmtpl
         let out = e(tr.b.logical_and(b, None, out, act))?;
         let out = e(tr.b.logical_and(b, None, out, not_past))?;
         let at_byte = e(tr.b.u_convert(u, None, start))?;
-        let rc = tr.u(r as u32);
-        tr.guarded(out, &mut |tr| ring_hole(tr, super::ring::CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT, at_byte, rc))
+        tr.guarded(out, &mut |tr| ring_hole_res(tr, super::ring::CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT, at_byte, r))
     })?;
     Ok(Some(past))
 }
@@ -4452,7 +4500,7 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
     let (a16, d16) = (ins.mimg_a16(), ins.mimg_d16());
     let packed_ok = matches!(name, "image_load" | "image_load_mip" | "image_store" | "image_store_mip");
     if (a16 || d16) && !packed_ok {
-        tr.warn(format!("{:#x}: {name} with a16/d16 unsupported", ins.pc));
+        tr.warn(format!("{:#x}: {name} with a16/d16 unsupported: image_a16_d16_unsupported (translated for image_load, image_load_mip, image_store, image_store_mip only)", ins.pc));
         return Ok(());
     }
     let idim = inst_dim(ins.mimg_dim());
@@ -4676,7 +4724,7 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
                 return Err(format!("{:#x}: {name} needs a 32-bit integer storage image (class {class:?})", ins.pc));
             };
             if !matches!(op, "swap" | "cmpswap" | "add" | "sub" | "smin" | "umin" | "smax" | "umax" | "and" | "or" | "xor") {
-                tr.warn(format!("{:#x}: unsupported {name}", ins.pc));
+                tr.warn(format!("{:#x}: unsupported {name}: image_atomic_form_unsupported (translated: swap, cmpswap, add, sub, smin, umin, smax, umax, and, or, xor)", ins.pc));
                 return Ok(());
             }
             let mut cs = Vec::new();
@@ -4945,187 +4993,34 @@ fn table_slot_class(tr: &mut T, ins: &Inst, pc: u32, r: usize) -> R<(Word, Word)
     Ok((slot, class))
 }
 
-/// Whether this lane's refusal is named already in the ring (the claim table after the ring's entries: `super::ring::CLAIM_SLOTS`): the call
-/// of the module's one claim function (`ring_claim_function`) with the refusal's whole tuple, the command's sequence number and queue, the code
-/// and the code's detail, each a full 32 bits (`super::ring::claim_detail`). Nothing of the tuple is left out, so no refusal is named by every
-/// lane for want of a key that fits.
-fn ring_claim(tr: &mut T, ring: Word, seq: Word, queue: Option<Word>, code: u32, addr: Word, extra: Word) -> R<Word> {
-    use super::ring as rg;
-    if code == 0 || code > rg::CLAIM_CODE_MAX {
-        return Err(format!("refusal code {code} does not fit the claim table's tag"));
-    }
-    let (u, bt) = (tr.t.u32, tr.t.bool_);
-    let f = tr.claim_fn.ok_or("a refusal's claim without the module's claim function")?;
-    let detail = if code == rg::CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE { addr } else { extra };
-    let zero = tr.u(0);
-    let queue = queue.unwrap_or(zero);
-    let code = tr.u(code);
-    let skip = e(tr.b.function_call(u, None, f, [ring, seq, queue, code, detail]))?;
-    e(tr.b.i_not_equal(bt, None, skip, zero))
-}
-
-/// The module's one function that claims a refusal (`super::ring::claim` is the same sequence as plain code): the ring's address, the command's
-/// sequence number, its queue, the code and the detail, to 1 when the refusal is named already (the lane names nothing) and 0 when the lane
-/// names it. Defined once before the program's own function and called by every site that names a refusal, so a program with many such
-/// sites does not carry the probing loop once for each. The slots are read and written with atomics only (`OpAtomicLoad`, `OpAtomicStore`,
-/// `OpAtomicCompareExchange`, `OpAtomicOr`, all relaxed) and the words of a slot are published by `OpMemoryBarrier` (acquire and release, the
-/// storage buffer class): the lane that takes a slot (the compare-exchange of its tag from 0) writes the tuple, barriers and sets the ready
-/// bit; a lane that finds its tag barriers and reads the ready bit, then the tuple; no lane waits for another, a lane that finds its tag not
-/// yet ready names the refusal (a name too many, never one too few). Cost: nothing to a lane that names no refusal; to one that does,
-/// one atomic load and, the first time for a tuple, one compare-exchange, four stores and two barriers (a lane that finds the tuple
-/// named: two atomic loads, two barriers and three atomic loads), and one more of the same for each slot of another tuple in its way.
-pub fn ring_claim_function(tr: &mut T) -> R<Word> {
-    use super::ring as rg;
-    let (u, u64t, bt) = (tr.t.u32, tr.t.u64, tr.t.bool_);
-    let fn_ty = tr.b.type_function(u, [u64t, u, u, u, u]);
-    let f = e(tr.b.begin_function(u, None, spirv::FunctionControl::DONT_INLINE, fn_ty))?;
-    let ring = e(tr.b.function_parameter(u64t))?;
-    let seq = e(tr.b.function_parameter(u))?;
-    let queue = e(tr.b.function_parameter(u))?;
-    let code = e(tr.b.function_parameter(u))?;
-    let detail = e(tr.b.function_parameter(u))?;
-    e(tr.b.begin_block(None))?;
-    let zero = tr.u(0);
-    let one = tr.u(1);
-    let probe_v = tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(zero));
-    let done_v = tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(zero));
-    let skip_v = tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(zero));
-    // The hash (`rg::claim_hash`) and the tag (`rg::claim_tag`).
-    let (m1, m2, m3) = (tr.u(rg::CLAIM_MUL), tr.u(rg::CLAIM_MUL2), tr.u(rg::CLAIM_MUL3));
-    let (k15, k13, k7) = (tr.u(15), tr.u(13), tr.u(7));
-    let a = e(tr.b.i_mul(u, None, seq, m1))?;
-    let a = e(tr.b.bitwise_xor(u, None, a, queue))?;
-    let a = e(tr.b.i_mul(u, None, a, m2))?;
-    let a = e(tr.b.bitwise_xor(u, None, a, detail))?;
-    let a = e(tr.b.i_mul(u, None, a, m3))?;
-    let a = e(tr.b.bitwise_xor(u, None, a, code))?;
-    let sh = e(tr.b.shift_right_logical(u, None, a, k15))?;
-    let a = e(tr.b.bitwise_xor(u, None, a, sh))?;
-    let a = e(tr.b.i_mul(u, None, a, m1))?;
-    let sh = e(tr.b.shift_right_logical(u, None, a, k13))?;
-    let hash = e(tr.b.bitwise_xor(u, None, a, sh))?;
-    let hbits = tr.u((1 << rg::CLAIM_CODE_SHIFT) - 1);
-    let hpart = e(tr.b.shift_right_logical(u, None, hash, k7))?;
-    let hpart = e(tr.b.bitwise_and(u, None, hpart, hbits))?;
-    let cshift = tr.u(rg::CLAIM_CODE_SHIFT);
-    let cpart = e(tr.b.shift_left_logical(u, None, code, cshift))?;
-    let tag = e(tr.b.bitwise_or(u, None, cpart, hpart))?;
-    // The table: after the header and the `cap` entries (`cap` is the header's word 1).
-    let p32 = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u);
-    let kcap = tr.u64c(4);
-    let at = e(tr.b.i_add(u64t, None, ring, kcap))?;
-    let cap_p = e(tr.b.convert_u_to_ptr(p32, None, at))?;
-    let (ma, ops) = aligned(4);
-    let cap = e(tr.b.load(u, None, cap_p, ma, ops))?;
-    let cap64 = e(tr.b.u_convert(u64t, None, cap))?;
-    let esz = tr.u64c(u64::from(rg::ENTRY_BYTES));
-    let span = e(tr.b.i_mul(u64t, None, cap64, esz))?;
-    let head = tr.u64c(u64::from(rg::HEADER_BYTES));
-    let span = e(tr.b.i_add(u64t, None, span, head))?;
-    let table = e(tr.b.i_add(u64t, None, ring, span))?;
-    let scope = tr.u(spirv::Scope::Device as u32);
-    let relaxed = tr.u(0);
-    let fence = tr.u((spirv::MemorySemantics::ACQUIRE_RELEASE | spirv::MemorySemantics::UNIFORM_MEMORY).bits());
-    let ready = tr.u(rg::CLAIM_READY);
-    let not_ready = tr.u(!rg::CLAIM_READY);
-    let slot_mask = tr.u(rg::CLAIM_SLOTS - 1);
-    let probes = tr.u(rg::CLAIM_PROBES);
-    // The loop over the probes.
-    let (head_b, check, body, cont, merge) = (tr.b.id(), tr.b.id(), tr.b.id(), tr.b.id(), tr.b.id());
-    ok(tr.b.branch(head_b))?;
-    e(tr.b.begin_block(Some(head_b)))?;
-    ok(tr.b.loop_merge(merge, cont, spirv::LoopControl::NONE, []))?;
-    ok(tr.b.branch(check))?;
-    e(tr.b.begin_block(Some(check)))?;
-    let p = e(tr.b.load(u, None, probe_v, None, []))?;
-    let d = e(tr.b.load(u, None, done_v, None, []))?;
-    let more = e(tr.b.u_less_than(bt, None, p, probes))?;
-    let open = e(tr.b.i_equal(bt, None, d, zero))?;
-    let go = e(tr.b.logical_and(bt, None, more, open))?;
-    ok(tr.b.branch_conditional(go, body, merge, []))?;
-    e(tr.b.begin_block(Some(body)))?;
-    let p = e(tr.b.load(u, None, probe_v, None, []))?;
-    let idx = e(tr.b.i_add(u, None, hash, p))?;
-    let idx = e(tr.b.bitwise_and(u, None, idx, slot_mask))?;
-    let idx64 = e(tr.b.u_convert(u64t, None, idx))?;
-    let ssz = tr.u64c(u64::from(rg::CLAIM_SLOT_BYTES));
-    let off = e(tr.b.i_mul(u64t, None, idx64, ssz))?;
-    let slot = e(tr.b.i_add(u64t, None, table, off))?;
-    let mut word = |tr: &mut T, k: u64| -> R<Word> {
-        let kk = tr.u64c(4 * k);
-        let at = e(tr.b.i_add(u64t, None, slot, kk))?;
-        e(tr.b.convert_u_to_ptr(p32, None, at))
-    };
-    let (w0, w1, w2, w3) = (word(tr, 0)?, word(tr, 1)?, word(tr, 2)?, word(tr, 3)?);
-    let cur = e(tr.b.atomic_load(u, None, w0, scope, relaxed))?;
-    let empty = e(tr.b.i_equal(bt, None, cur, zero))?;
-    // An empty slot is taken with one compare-exchange; the lane that swaps writes the tuple and publishes it.
-    tr.guarded(empty, &mut |tr| {
-        let old = e(tr.b.atomic_compare_exchange(u, None, w0, scope, relaxed, relaxed, tag, zero))?;
-        let won = e(tr.b.i_equal(bt, None, old, zero))?;
-        tr.guarded(won, &mut |tr| {
-            ok(tr.b.atomic_store(w1, scope, relaxed, seq))?;
-            ok(tr.b.atomic_store(w2, scope, relaxed, queue))?;
-            ok(tr.b.atomic_store(w3, scope, relaxed, detail))?;
-            ok(tr.b.memory_barrier(scope, fence))?;
-            e(tr.b.atomic_or(u, None, w0, scope, relaxed, ready))?;
-            ok(tr.b.store(done_v, one, None, []))?;
-            Ok(())
-        })
-    })?;
-    // Every lane that did not take the slot reads it again, after the lane that did has published (in the same wave the taker's block
-    // above ran first).
-    let d = e(tr.b.load(u, None, done_v, None, []))?;
-    let pending = e(tr.b.i_equal(bt, None, d, zero))?;
-    tr.guarded(pending, &mut |tr| {
-        ok(tr.b.memory_barrier(scope, fence))?;
-        let cur = e(tr.b.atomic_load(u, None, w0, scope, relaxed))?;
-        let body_tag = e(tr.b.bitwise_and(u, None, cur, not_ready))?;
-        let same = e(tr.b.i_equal(bt, None, body_tag, tag))?;
-        let rd = e(tr.b.bitwise_and(u, None, cur, ready))?;
-        let published = e(tr.b.i_not_equal(bt, None, rd, zero))?;
-        let named = e(tr.b.logical_and(bt, None, same, published))?;
-        let unpublished = e(tr.b.logical_not(bt, None, published))?;
-        let unsure = e(tr.b.logical_and(bt, None, same, unpublished))?;
-        tr.guarded(named, &mut |tr| {
-            ok(tr.b.memory_barrier(scope, fence))?;
-            let s = e(tr.b.atomic_load(u, None, w1, scope, relaxed))?;
-            let q = e(tr.b.atomic_load(u, None, w2, scope, relaxed))?;
-            let dt = e(tr.b.atomic_load(u, None, w3, scope, relaxed))?;
-            let e1 = e(tr.b.i_equal(bt, None, s, seq))?;
-            let e2 = e(tr.b.i_equal(bt, None, q, queue))?;
-            let e3 = e(tr.b.i_equal(bt, None, dt, detail))?;
-            let e12 = e(tr.b.logical_and(bt, None, e1, e2))?;
-            let all = e(tr.b.logical_and(bt, None, e12, e3))?;
-            // The same tuple: named already. A tag two tuples share goes on to the next slot.
-            tr.guarded(all, &mut |tr| {
-                ok(tr.b.store(skip_v, one, None, []))?;
-                ok(tr.b.store(done_v, one, None, []))
-            })
-        })?;
-        // The slot is taken for the same tuple by a lane that has not published it: this lane names the refusal.
-        tr.guarded(unsure, &mut |tr| ok(tr.b.store(done_v, one, None, [])))
-    })?;
-    ok(tr.b.branch(cont))?;
-    e(tr.b.begin_block(Some(cont)))?;
-    let p = e(tr.b.load(u, None, probe_v, None, []))?;
-    let p1 = e(tr.b.i_add(u, None, p, one))?;
-    ok(tr.b.store(probe_v, p1, None, []))?;
-    ok(tr.b.branch(head_b))?;
-    e(tr.b.begin_block(Some(merge)))?;
-    let skip = e(tr.b.load(u, None, skip_v, None, []))?;
-    ok(tr.b.ret_value(skip))?;
-    ok(tr.b.end_function())?;
-    Ok(f)
-}
-
-/// Appends a HOLE entry to the GPU refusal ring (`super::ring`): one atomic add on the header's count takes a slot; a
-/// slot at or past the header's cap sets its overflow word instead (the ring's contract C1). The entry is `{seq, code,
-/// addr, detail 0, kind HOLE, extra}`. The ring's address and the sequence number come from the push constants. A refusal
-/// the ring names already (`ring_claim`) is not named again: the ring holds one entry for each distinct refusal, not one
-/// for each lane that hit it, so a draw whose every lane selects an empty table entry takes one slot, not a slot a lane.
+/// Names a refusal in the GPU refusal ring (`super::ring`) once for each distinct refusal of a command, not once for each lane that hit it: a
+/// call of the module's one refusal function (`ring_name_function`, defined once before the program's own function and called by every
+/// site, so a program with many sites does not carry the gate once for each; the driver compiles it once). The call carries the command's
+/// sequence number, queue, the ring's and the gate block's addresses (read from the push constants once, at the function's start,
+/// `ring_load_push`), the code, and the site's two values: `addr` the lane's own address and `extra` the key (the entry, the resource, the
+/// layer count; for an out-of-range index `addr` is the key). A site costs a call and its argument words; a lane that names nothing costs
+/// nothing.
 fn ring_hole(tr: &mut T, code: u32, addr: Word, extra: Word) -> R<()> {
-    let (u, u64t, bt) = (tr.t.u32, tr.t.u64, tr.t.bool_);
+    let (seq, queue, ring, gate) = tr.ring_vals.ok_or("the refusal ring's push constants were not read")?;
+    let f = tr.ring_fn.ok_or("a refusal's call without the module's refusal function")?;
+    let code = tr.u(code);
+    let void = tr.t.void;
+    e(tr.b.function_call(void, None, f, [seq, queue, ring, gate, code, addr, extra]))?;
+    Ok(())
+}
+
+/// `ring_hole` of a resource's extent refusal (`CODE_GLOBAL_OUT_OF_EXTENT` or `CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT`): `addr` is the lane's byte
+/// offset, the key the plan's resource `r`.
+fn ring_hole_res(tr: &mut T, code: u32, addr: Word, r: usize) -> R<()> {
+    let rc = tr.u(r as u32);
+    ring_hole(tr, code, addr, rc)
+}
+
+/// Reads the push constants the refusal ring's sites share, once, in the function's entry block (which dominates every site): the command's
+/// sequence number, its queue (0 in a layout with none), the ring's address and the gate block's address (0: none, so every lane names its
+/// refusal).
+pub fn ring_load_push(tr: &mut T) -> R<()> {
+    let (u, u64t) = (tr.t.u32, tr.t.u64);
     let (var, m_seq, m_addr) = tr.ring_push.ok_or("the refusal ring's push constants were not declared")?;
     let pu = tr.b.type_pointer(None, StorageClass::PushConstant, u);
     let pq = tr.b.type_pointer(None, StorageClass::PushConstant, u64t);
@@ -5137,20 +5032,227 @@ fn ring_hole(tr: &mut T, code: u32, addr: Word, extra: Word) -> R<()> {
         Some(m) => {
             let im = tr.u(m);
             let pq32 = e(tr.b.access_chain(pu, None, var, [im]))?;
-            Some(e(tr.b.load(u, None, pq32, None, []))?)
+            e(tr.b.load(u, None, pq32, None, []))?
         }
-        None => None,
+        None => tr.u(0),
     };
     let pa = e(tr.b.access_chain(pq, None, var, [i2]))?;
     let ring = e(tr.b.load(u64t, None, pa, None, []))?;
-    let skip = ring_claim(tr, ring, seq, queue, code, addr, extra)?;
-    let go = e(tr.b.logical_not(bt, None, skip))?;
-    tr.guarded(go, &mut |tr| ring_append(tr, ring, seq, queue, code, addr, extra))
+    let gate = match tr.ring_gate {
+        Some(m) => {
+            let im = tr.u(m);
+            let pg = e(tr.b.access_chain(pq, None, var, [im]))?;
+            e(tr.b.load(u64t, None, pg, None, []))?
+        }
+        None => tr.u64c(0),
+    };
+    tr.ring_vals = Some((seq, queue, ring, gate));
+    Ok(())
 }
 
+/// The module's one refusal function (see `ring_hole`): `(seq, queue, ring, gate, code, addr, extra)`. The lanes that reach it name a refusal;
+/// it lets through the first lane of each key and appends its entry (`ring_append`), the rest name nothing:
+/// * `gate` is the command's gate block address (`super::ring::GATE_WORDS`; the pixel stage's follows the vertex stage's); 0 means the command has
+///   none (the host's capacity ran out, or the layout has none), and every lane then appends, as the ring's contract had it before gates.
+/// * A gate only turns away a refusal whose exact key is held already by a lane that appended it, so no refusal is lost, whatever its value; a
+///   key a one-value word has no room for is appended by every tangle that names it, and the reader folds the repeats.
+/// * A resource's extent (`CODE_GLOBAL_OUT_OF_EXTENT`, `CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT`, key `extra`): one bit for each resource 0 to 63, one
+///   elected lane and one atomic OR for the tangle; a resource of 64 or more, one value.
+/// * An image table entry (`CODE_IMAGE_TABLE_ENTRY`, key `extra`): 0 to 63 one bit in two words, the tangle's bits combined by subgroup OR, one
+///   elected lane's two atomic ORs, one entry for the bits no lane had named (`CODE_IMAGE_TABLE_ENTRY_MASK`); 64 or more, one value.
+/// * The index past the table (key `addr`) and the layer count (key `extra`): one value each. A value gate keeps the key plus one in its word
+///   (0: none yet), one compare-exchange from 0 by the elected lane of the tangle's first value (a lane of any other value goes alone); a lane
+///   skips only when it finds its own key there, so the one value whose key wraps to 0 (`u32::MAX`) is named by every tangle.
+/// * Vulkan, "Helper Invocations": "Stores and atomics performed by helper invocations must not have any effect on memory, and values returned
+///   by atomic instructions in helper invocations are undefined." So a pixel stage's helper lanes name nothing (the lane a gate elects must not
+///   be one): a non-helper lane of the same refusal names it.
+/// No loop, no barrier. The subgroup operations are the translator's own already (`GroupNonUniform*`; the capabilities are declared after
+/// the check of the program's own cross-lane code, which these do not touch: a tangle of any lanes is correct).
+pub fn ring_name_function(tr: &mut T) -> R<Word> {
+    use super::ring as rg;
+    let (u, u64t, bt, void) = (tr.t.u32, tr.t.u64, tr.t.bool_, tr.t.void);
+    let fn_ty = tr.b.type_function(void, [u, u, u64t, u64t, u, u, u]);
+    let f = e(tr.b.begin_function(void, None, spirv::FunctionControl::DONT_INLINE, fn_ty))?;
+    let seq = e(tr.b.function_parameter(u))?;
+    let queue = e(tr.b.function_parameter(u))?;
+    let ring = e(tr.b.function_parameter(u64t))?;
+    let gate = e(tr.b.function_parameter(u64t))?;
+    let code = e(tr.b.function_parameter(u))?;
+    let addr = e(tr.b.function_parameter(u))?;
+    let extra = e(tr.b.function_parameter(u))?;
+    e(tr.b.begin_block(None))?;
+    let zero = tr.u(0);
+    let one = tr.u(1);
+    let zero64 = tr.u64c(0);
+    // What this lane does after the gate: 0 nothing, 1 append the refusal, 2 append the entry mask (`mask_v`).
+    let want_v = tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(zero));
+    let fn_u64 = tr.b.type_pointer(None, StorageClass::Function, u64t);
+    let mask_v = tr.b.variable(fn_u64, None, StorageClass::Function, Some(zero64));
+    tr.ring_caps = true;
+    let stage_at = if tr.spec.stage == Stage::Fragment { u64::from(rg::GATE_BYTES) } else { 0 };
+    let fragment = tr.spec.stage == Stage::Fragment;
+    let body = |tr: &mut T| -> R<()> {
+        let p32 = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u);
+        let sg = tr.u(spirv::Scope::Subgroup as u32);
+        let scope = tr.u(spirv::Scope::Device as u32);
+        let sem = tr.u(0);
+        let zero = tr.u(0);
+        let one = tr.u(1);
+        let has = e(tr.b.i_not_equal(bt, None, gate, zero64))?;
+        let bare = e(tr.b.logical_not(bt, None, has))?;
+        tr.guarded(bare, &mut |tr| ok(tr.b.store(want_v, one, None, [])))?;
+        tr.guarded(has, &mut |tr| {
+            let blk = if stage_at == 0 {
+                gate
+            } else {
+                let k = tr.u64c(stage_at);
+                e(tr.b.i_add(u64t, None, gate, k))?
+            };
+            // The word `k` of the block (`k` an id of a 32-bit value).
+            let word_at = |tr: &mut T, k: Word| -> R<Word> {
+                let k64 = e(tr.b.u_convert(u64t, None, k))?;
+                let two = tr.u(2);
+                let off = e(tr.b.shift_left_logical(u64t, None, k64, two))?;
+                let a = e(tr.b.i_add(u64t, None, blk, off))?;
+                e(tr.b.convert_u_to_ptr(p32, None, a))
+            };
+            let word = |tr: &mut T, k: u32| -> R<Word> {
+                let kk = tr.u(k);
+                word_at(tr, kk)
+            };
+            let name = |tr: &mut T| -> R<()> { ok(tr.b.store(want_v, one, None, [])) };
+            // A gate of one value in word `w`: the key is `v` plus one.
+            let value_gate = |tr: &mut T, w: Word, v: Word| -> R<()> {
+                let try_key = |tr: &mut T, v: Word| -> R<()> {
+                    let one = tr.u(1);
+                    let key = e(tr.b.i_add(u, None, v, one))?;
+                    let old = e(tr.b.atomic_compare_exchange(u, None, w, scope, sem, sem, key, zero))?;
+                    let known = e(tr.b.i_equal(bt, None, old, key))?;
+                    let held = e(tr.b.i_not_equal(bt, None, old, zero))?;
+                    let skip = e(tr.b.logical_and(bt, None, known, held))?;
+                    let fresh = e(tr.b.logical_not(bt, None, skip))?;
+                    tr.guarded(fresh, &mut |tr| name(tr))
+                };
+                let first = e(tr.b.group_non_uniform_broadcast_first(u, None, sg, v))?;
+                let same = e(tr.b.i_equal(bt, None, v, first))?;
+                tr.guarded(same, &mut |tr| {
+                    let el = e(tr.b.group_non_uniform_elect(bt, None, sg))?;
+                    tr.guarded(el, &mut |tr| try_key(tr, first))
+                })?;
+                let other = e(tr.b.logical_not(bt, None, same))?;
+                tr.guarded(other, &mut |tr| try_key(tr, v))
+            };
+            let is = |tr: &mut T, c: u32| -> R<Word> {
+                let k = tr.u(c);
+                e(tr.b.i_equal(bt, None, code, k))
+            };
+            let c27 = is(tr, rg::CODE_GLOBAL_OUT_OF_EXTENT)?;
+            let c28 = is(tr, rg::CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT)?;
+            let res = e(tr.b.logical_or(bt, None, c27, c28))?;
+            let c2 = is(tr, rg::CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE)?;
+            let c40 = is(tr, rg::CODE_IMAGE_SLICE_OUT_OF_RANGE)?;
+            let c3 = is(tr, rg::CODE_IMAGE_TABLE_ENTRY)?;
+            // The key is `extra` (the resource, the entry, the layer count), but the index past the table's is `addr`.
+            let a1 = e(tr.b.logical_or(bt, None, res, c2))?;
+            let a2 = e(tr.b.logical_or(bt, None, c40, c3))?;
+            let known = e(tr.b.logical_or(bt, None, a1, a2))?;
+            let key = e(tr.b.select(u, None, c2, addr, extra))?;
+            // A resource of 0 to 63 or an entry of 0 to 63: one bit in the two words of its kind (a resource's 0 and 1, an entry's 2 and 3).
+            let kbits = tr.u(rg::GATE_RES_BITS);
+            let small = e(tr.b.u_less_than(bt, None, extra, kbits))?;
+            let bit_kind = e(tr.b.logical_or(bt, None, res, c3))?;
+            let bits = e(tr.b.logical_and(bt, None, bit_kind, small))?;
+            tr.guarded(bits, &mut |tr| {
+                let (k31, k32) = (tr.u(31), tr.u(32));
+                let sh = e(tr.b.bitwise_and(u, None, extra, k31))?;
+                let bit = e(tr.b.shift_left_logical(u, None, one, sh))?;
+                let in_lo = e(tr.b.u_less_than(bt, None, extra, k32))?;
+                let lo_bit = e(tr.b.select(u, None, in_lo, bit, zero))?;
+                let hi_bit = e(tr.b.select(u, None, in_lo, zero, bit))?;
+                let mlo = e(tr.b.group_non_uniform_bitwise_or(u, None, sg, spirv::GroupOperation::Reduce, lo_bit, None))?;
+                let mhi = e(tr.b.group_non_uniform_bitwise_or(u, None, sg, spirv::GroupOperation::Reduce, hi_bit, None))?;
+                let at = tr.u(rg::GATE_MASK_AT);
+                let base = e(tr.b.select(u, None, res, zero, at))?;
+                let w_lo = word_at(tr, base)?;
+                let b1 = e(tr.b.i_add(u, None, base, one))?;
+                let w_hi = word_at(tr, b1)?;
+                let el = e(tr.b.group_non_uniform_elect(bt, None, sg))?;
+                tr.guarded(el, &mut |tr| {
+                    let old_lo = e(tr.b.atomic_or(u, None, w_lo, scope, sem, mlo))?;
+                    let old_hi = e(tr.b.atomic_or(u, None, w_hi, scope, sem, mhi))?;
+                    let nlo = e(tr.b.not(u, None, old_lo))?;
+                    let nhi = e(tr.b.not(u, None, old_hi))?;
+                    let new_lo = e(tr.b.bitwise_and(u, None, mlo, nlo))?;
+                    let new_hi = e(tr.b.bitwise_and(u, None, mhi, nhi))?;
+                    let any = e(tr.b.bitwise_or(u, None, new_lo, new_hi))?;
+                    let fresh = e(tr.b.i_not_equal(bt, None, any, zero))?;
+                    tr.guarded(fresh, &mut |tr| {
+                        // A resource's extent: this lane names it (its own address). An entry: the bits no lane named before, in one entry.
+                        let (lo64, hi64) = (e(tr.b.u_convert(u64t, None, new_lo))?, e(tr.b.u_convert(u64t, None, new_hi))?);
+                        let k32w = tr.u(32);
+                        let hi64 = e(tr.b.shift_left_logical(u64t, None, hi64, k32w))?;
+                        let both = e(tr.b.bitwise_or(u64t, None, lo64, hi64))?;
+                        ok(tr.b.store(mask_v, both, None, []))?;
+                        let two = tr.u(2);
+                        let how = e(tr.b.select(u, None, res, one, two))?;
+                        ok(tr.b.store(want_v, how, None, []))
+                    })
+                })
+            })?;
+            // Any other key (a resource or an entry of 64 or more, the index past the table, the layer count): one value in its own word.
+            let not_small = e(tr.b.logical_not(bt, None, bits))?;
+            let value = e(tr.b.logical_and(bt, None, known, not_small))?;
+            tr.guarded(value, &mut |tr| {
+                let (at_res, at_entry, at_index, at_layers) = (tr.u(rg::GATE_RES_AT), tr.u(rg::GATE_ENTRY_AT), tr.u(rg::GATE_INDEX_AT), tr.u(rg::GATE_LAYERS_AT));
+                let wi = e(tr.b.select(u, None, c3, at_entry, at_res))?;
+                let wi = e(tr.b.select(u, None, c40, at_layers, wi))?;
+                let wi = e(tr.b.select(u, None, c2, at_index, wi))?;
+                let w = word_at(tr, wi)?;
+                value_gate(tr, w, key)
+            })?;
+            // A code with no gate: every lane names it.
+            let other = e(tr.b.logical_not(bt, None, known))?;
+            tr.guarded(other, &mut |tr| name(tr))
+        })?;
+        // The one append, by the lanes the gate let through: the refusal itself (1) or the entry mask (2).
+        let wv = e(tr.b.load(u, None, want_v, None, []))?;
+        let named = e(tr.b.i_not_equal(bt, None, wv, zero))?;
+        tr.guarded(named, &mut |tr| {
+            let two = tr.u(2);
+            let masked = e(tr.b.i_equal(bt, None, wv, two))?;
+            let both = e(tr.b.load(u64t, None, mask_v, None, []))?;
+            let own = e(tr.b.u_convert(u64t, None, extra))?;
+            let wide = e(tr.b.select(u64t, None, masked, both, own))?;
+            let mask_code = tr.u(rg::CODE_IMAGE_TABLE_ENTRY_MASK);
+            let code_out = e(tr.b.select(u, None, masked, mask_code, code))?;
+            let addr_out = e(tr.b.select(u, None, masked, zero, addr))?;
+            ring_append(tr, ring, seq, queue, code_out, addr_out, extra, Some(wide))
+        })
+    };
+    if fragment {
+        let hv = match tr.helper_var {
+            Some(v) => v,
+            None => {
+                let v = tr.input(bt, Some(BuiltIn::HelperInvocation), None);
+                tr.helper_var = Some(v);
+                v
+            }
+        };
+        let h = e(tr.b.load(bt, None, hv, None, []))?;
+        let nh = e(tr.b.logical_not(bt, None, h))?;
+        tr.guarded(nh, &mut |tr| body(tr))?;
+    } else {
+        body(tr)?;
+    }
+    ok(tr.b.ret())?;
+    ok(tr.b.end_function())?;
+    Ok(f)
+}
+
+
 /// The append of `ring_hole`: the slot, the overflow word (the first sequence number that found the ring full, plus one: the reader
-/// names it) and the entry.
-fn ring_append(tr: &mut T, ring: Word, seq: Word, queue: Option<Word>, code: u32, addr: Word, extra: Word) -> R<()> {
+/// names it) and the entry. `wide`: the entry's `extra` as 64 bits (the entry mask), where `extra` holds 32.
+fn ring_append(tr: &mut T, ring: Word, seq: Word, queue: Word, code: Word, addr: Word, extra: Word, wide: Option<Word>) -> R<()> {
     use super::ring as rg;
     let (u, u64t, bt) = (tr.t.u32, tr.t.u64, tr.t.bool_);
     let p32 = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u);
@@ -5191,12 +5293,14 @@ fn ring_append(tr: &mut T, ring: Word, seq: Word, queue: Option<Word>, code: u32
             let a = e(tr.b.i_add(u64t, None, entry, k))?;
             e(tr.b.convert_u_to_ptr(ptr_ty, None, a))
         };
-        let code_c = tr.u(code);
-        let zero = tr.u(0);
-        let detail = queue.unwrap_or(zero);
+        let code_c = code;
+        let detail = queue;
         let hole = tr.u(rg::KIND_HOLE);
         let addr64 = e(tr.b.u_convert(u64t, None, addr))?;
-        let extra64 = e(tr.b.u_convert(u64t, None, extra))?;
+        let extra64 = match wide {
+            Some(w) => w,
+            None => e(tr.b.u_convert(u64t, None, extra))?,
+        };
         for (by, wide, v) in [(0u64, false, seq), (4, false, code_c), (8, true, addr64), (16, false, detail), (20, false, hole), (24, true, extra64)] {
             let p = field(tr, if wide { p64 } else { p32 }, by)?;
             let (ma, ops) = aligned(if wide { 8 } else { 4 });
@@ -6039,6 +6143,9 @@ fn mrtz(tr: &mut T, ins: &Inst, vals: &[Word], act: Word) -> R<()> {
 }
 
 pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
+    // The DONE flag ("the final pixel shader or vertex-position export of the program ... set to zero for parameters", RDNA 2 ISA
+    // guide, Table 56) marks the last export for the hardware's output unit; it carries no data, so it changes nothing in the
+    // translation (`exp_done` is read by no rule: both values give the same module). Cost: none.
     let tgt = ins.exp_target();
     let en = ins.exp_en();
     let f = tr.t.f32;
@@ -6062,6 +6169,12 @@ pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
     match tgt {
         0..=7 => {
             let mrt = tr.spec.mrt[tgt as usize];
+            // SPI_SHADER_COL_FORMAT is a 4-bit field whose enum (Mesa `gfx103.json`, SPI_SHADER_EX_FORMAT) names 0 to 9; 10 to 15 name
+            // nothing, so an export to a slot with one is the named refusal `export_format_undefined` (it used to be taken as FP16).
+            if mrt.export_format > 9 {
+                tr.warn(format!("{:#x}: export to mrt{tgt} with SPI_SHADER_COL_FORMAT {} ignored: export_format_undefined (the enum names 0 to 9)", ins.pc, mrt.export_format));
+                return Ok(());
+            }
             let comps: Vec<Word> = if ins.exp_compr() {
                 let mut c = Vec::new();
                 for &w in vals.iter().take(2) {
@@ -6264,7 +6377,10 @@ pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
                 clip_distances(tr, cs[2], cs[3])?;
             }
         }
-        13..=15 => tr.warn(format!("export to pos{} ignored", tgt - 12)),
+        // The guide's target list has "12-16 Position 0..4" (Table 56) and says what only POS0 carries (x, y, z, w); what the channels
+        // of POS1 to POS4 hold (point size, layer, viewport index, clip distances ...) is in no source this port holds, so the export
+        // is a named refusal: `export_pos_channels_undefined`.
+        13..=16 => tr.warn(format!("export to pos{} ignored: export_pos_channels_undefined (the guide defines the target, not its channels)", tgt - 12)),
         32..=63 => {
             let p = tgt - 32;
             // The interface by semantic: a parameter is written at its semantic's Location, and one no semantic names is not.
@@ -6290,7 +6406,8 @@ pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
             let pv = e(tr.b.composite_construct(tr.t.v4f, None, cs))?;
             ok(tr.b.store(var, pv, None, []))?;
         }
-        _ => tr.warn(format!("export target {tgt} ignored")),
+        // Targets the guide's list (Table 56: 0..7, 8, 9, 12..16, 20, 32..63) does not name: 10, 11, 17..19, 21..31.
+        _ => tr.warn(format!("export target {tgt} ignored: export_target_undefined (not in the guide's target list)")),
     }
     Ok(())
 }
@@ -6790,3 +6907,6 @@ pub fn ds(tr: &mut T, ins: &Inst) -> R<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

@@ -637,6 +637,18 @@ const FIXES: &[Fix] = &[
         why: "the port counts the engine's readbacks of GPU memory by caller and allocator (census)",
         only_with: Some("@native_observe"),
     },
+    // ... and in a live boot (the live engine, no observation, no census) the same entry holds the rule for a CPU read of GPU output
+    // (`engine::rb_live_hook`): the read is answered after the readers have taken every earlier submission and the range's writers are
+    // done, and a read of output whose writer was refused or skipped stops the session with the writer named.
+    Fix {
+        name: "engine readback of GPU output after its writers (live)",
+        offset: 0x909970,
+        from: (6, 0x46dff7a8af79963b),
+        change: Change::Hook { at: 0, handler: crate::engine::rb_live_hook },
+        kind: "live engine (CPU read rule)",
+        why: "a CPU read of GPU output is answered only after the GPU work that writes it has run; output whose work did not run is a named stop",
+        only_with: Some("@live_reads"),
+    },
     // A static model section's hand-off of a mesh item to the GPU-driven batches
     // (eboot+0xa21e10) at its program check (`mov rax,[rbx+20h]; cmp dword ptr [rax+3D8h],4`,
     // then `jne` past the hand-off): `DS_CPU_DRAW_PATH=1` keeps every item on the title's CPU
@@ -910,6 +922,14 @@ fn selected(predicate: Option<&str>) -> bool {
         None => match n.strip_prefix('@') {
             Some("native_observe") => crate::gpu::native_observe::boot_level() != 0,
             Some("tex_chunk_mark") => crate::gpu::tune::tex_chunk_mark() != 0,
+            // A live engine is asked for (native frame and a shader store) and nothing else holds the readback helper's entry: the
+            // observation and the census hooks there make the same check themselves.
+            Some("live_reads") => {
+                crate::gpu::native_frame::selected()
+                    && crate::gpu::native_frame::live::requested()
+                    && crate::gpu::native_observe::boot_level() == 0
+                    && std::env::var_os("DS_RB_CENSUS").is_none()
+            }
             Some(_) => false,
             None => match n.split_once('=') {
                 Some((k, value)) => std::env::var(k).ok().as_deref() == Some(value),

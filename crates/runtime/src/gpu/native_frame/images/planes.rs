@@ -1,0 +1,785 @@
+use super::*;
+
+/// What the store knows of a surface it holds, for the rules below.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SurfaceFacts {
+    pub(super) made: Made,
+    pub(super) format: vk::Format,
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) levels: u32,
+    pub(super) layers: u32,
+    pub(super) sw_mode: u32,
+    /// A volume (`TYPE_3D`): never a depth plane or a stencil plane. Its depth in slices.
+    pub(super) volume: bool,
+    /// A recorded or attempted write of this frame, or recorded work of an earlier frame wrote it.
+    pub(super) written: bool,
+}
+
+/// Whether a T# reads the depth plane of a depth image: a float (or 16-bit unorm) texture of the image's own size over
+/// the memory of a depth format of its family (R32 over D32 and D32 with stencil, R16 over D16). The view is of the
+/// image's depth aspect.
+pub(super) fn reads_depth_plane(e: &SurfaceFacts, s: &TextureSpec) -> bool {
+    !e.volume && s.dim != Dim::D3 && old::is_depth(e.format) && (e.width, e.height, e.sw_mode) == (s.t.width, s.t.height, s.t.sw_mode) && old::Images::depth_family(s.format).contains(&e.format)
+}
+
+/// The depth format whose bytes are the colour format's, for an image that is sampled with depth comparison: D16_UNORM holds
+/// 16-bit unorm texels (R16_UNORM's bytes) and D32_SFLOAT 32-bit float texels (R32_SFLOAT's). Vulkan: "VK_FORMAT_D16_UNORM: a
+/// one-component, 16-bit unsigned normalized format that has a single 16-bit depth component", "VK_FORMAT_D32_SFLOAT: a
+/// one-component, 32-bit signed floating-point format that has 32-bits in the depth component"; `vkCmdCopyBufferToImage` on the
+/// depth aspect of either reads those texels as they are (`saved_depth_fits`). The same family `old::Images::depth_family` reads.
+/// Any other colour format has no depth twin: its compare read is the named refusal `compare_on_color_format`.
+pub(super) fn depth_twin(format: vk::Format) -> Option<vk::Format> {
+    match format {
+        vk::Format::R16_UNORM => Some(vk::Format::D16_UNORM),
+        vk::Format::R32_SFLOAT => Some(vk::Format::D32_SFLOAT),
+        _ => None,
+    }
+}
+
+/// A depth bind over a surface an earlier read made: the read made a colour image (R32 over the depth plane) because no
+/// bind had come yet (the first frame of a session, or a one-frame replay). It is replaced by the depth image when
+/// everything that image holds came from reads only (never written, by a recorded or an attempted write, in this frame
+/// or an earlier one), its format is the depth family's colour format, and its size is the target's. The
+/// depth image is filled from the same source (the save), and has as many layers as the larger of the read's and the
+/// target's (one array image, each slice rendered through a layer view). Anything else keeps `surface_alias_mismatch`.
+pub(super) fn replaces_depth_read(e: &SurfaceFacts, t: &TargetSpec) -> bool {
+    !e.written && holds_depth_plane(e, t)
+}
+
+/// The image a read made of a depth target's depth plane (see [`replaces_depth_read`]) whether or not a command wrote it: a
+/// colour image of the depth family's colour format, the target's size and swizzle mode, one level. A written one hands its
+/// bytes to the depth image (`NativeImages::import_plane`); an unwritten one is the save's, which the depth image is made
+/// from. Another shape of the memory is the reshape rule's.
+pub(super) fn holds_depth_plane(e: &SurfaceFacts, t: &TargetSpec) -> bool {
+    e.made == Made::Texture
+        && !e.volume
+        && e.format != t.format
+        && old::Images::depth_family(e.format).contains(&t.format)
+        && (e.width, e.height, e.levels, e.sw_mode) == (t.width, t.height, 1, t.sw_mode)
+}
+
+/// A depth bind whose stencil plane has an image of its own made by a read (an 8-bit texture of the plane's memory):
+/// replaced by the stencil aspect of the depth image under the same rule as [`replaces_depth_read`].
+pub(super) fn replaces_stencil_read(e: &SurfaceFacts, t: &TargetSpec) -> bool {
+    !e.written && holds_stencil_plane(e, t)
+}
+
+/// The image a read or a clear made of a depth target's stencil plane, written or not: an 8-bit unsigned texture of the
+/// target's size with one level and one layer, in the stencil plane's own swizzle mode (DB_STENCIL_INFO). A written one
+/// hands its bytes to the stencil aspect of the depth image (`NativeImages::import_plane`).
+pub(super) fn holds_stencil_plane(e: &SurfaceFacts, t: &TargetSpec) -> bool {
+    e.made == Made::Texture && !e.volume && e.format == vk::Format::R8_UINT && (e.width, e.height, e.levels, e.layers) == (t.width, t.height, 1, 1) && e.sw_mode == t.stencil_sw_mode
+}
+
+/// Whether a T# at a depth image's stencil base reads that image's stencil plane: a plain 8-bit unsigned 2D texture of
+/// the image's own size, one level and one layer, read and not stored to. Vulkan reads the stencil aspect of a depth and
+/// stencil format as an unsigned integer image of 8 bits, so the T#'s class is the aspect's.
+pub(super) fn stencil_fits(e: &SurfaceFacts, s: &TextureSpec, write: bool) -> bool {
+    !write && s.format == vk::Format::R8_UINT && s.dim == Dim::D2 && (s.t.width, s.t.height) == (e.width, e.height) && s.levels == 1 && s.layers == 1 && e.layers >= 1
+}
+
+/// A target's frame-start names after a metadata clear: the names of the metadata cleared (`dropped`) are gone, and so is
+/// [`name::CARRY_INCOMPLETE`] when the clear covered every aspect of the image (`whole`): a whole-image clear writes what
+/// the earlier frame's native draws may have left unwritten, so nothing of the carried contents is read any more.
+pub(super) fn pending_after_meta_clear(pending: &[String], dropped: &[&str], whole: bool) -> Vec<String> {
+    pending.iter().filter(|n| !dropped.contains(&n.as_str()) && !(whole && n.as_str() == name::CARRY_INCOMPLETE)).cloned().collect()
+}
+
+/// The start holes of a depth image that matter to a read of one plane: the stencil plane's contents are
+/// `target_stencil`, the depth plane's `target_depth`; the others are of the surface as a whole.
+pub(super) fn plane_holes(pending: &[String], stencil: bool) -> impl Iterator<Item = &String> {
+    pending.iter().filter(move |n| match n.as_str() {
+        name::TARGET_STENCIL => stencil,
+        "target_depth" => !stencil,
+        _ => true,
+    })
+}
+
+impl NativeImages {
+    /// Takes the image at `base` out of the store for good (its handles stay known to the recorder; the caller owns the
+    /// entry): like [`NativeImages::retire`], which sends it to the graveyard, but the caller still needs it.
+    pub(super) fn take_surface(&mut self, base: u64) -> Option<Entry> {
+        let old = self.surf_remove(&base)?;
+        self.stencil_of.retain(|_, d| *d != base);
+        Some(old)
+    }
+
+    /// An image taken by [`NativeImages::take_surface`] for a depth bind that did not happen: back in the store, and the
+    /// depth image the bind made (if it got that far) in the graveyard. Returns the refusal to give.
+    pub(super) fn put_back_planes(&mut self, planes: Vec<(u64, PlaneOf, Entry)>, why: &'static str) -> &'static str {
+        for (base, plane, old) in planes {
+            if plane == PlaneOf::Depth {
+                self.retire(base);
+            }
+            self.surf_insert(base, old);
+        }
+        why
+    }
+
+    /// The ledger's recorded and refused rows of `base` for layers below `layers` (a plane image's writers).
+    pub(super) fn keep_rows(&self, base: u64, layers: u32) -> KeptRows {
+        let of = |set: &BTreeSet<(u64, u32, u32)>| -> Vec<(u64, u32, u32)> { set.range((base, 0, 0)..=(base, u32::MAX, u32::MAX)).filter(|k| k.2 < layers).copied().collect() };
+        KeptRows { recorded: of(&self.ledger.recorded), refused: of(&self.ledger.refused), cover: self.ledger.cover_below(base, layers), layers }
+    }
+
+    /// Puts the rows [`NativeImages::keep_rows`] kept back over what the creation of the image recorded.
+    pub(super) fn restore_rows(&mut self, base: u64, kept: KeptRows) {
+        let layers = kept.layers;
+        let of = |set: &BTreeSet<(u64, u32, u32)>| -> Vec<(u64, u32, u32)> { set.range((base, 0, 0)..=(base, u32::MAX, u32::MAX)).filter(|k| k.2 < layers).copied().collect() };
+        for k in of(&self.ledger.recorded) {
+            self.ledger.recorded.remove(&k);
+        }
+        for k in of(&self.ledger.refused) {
+            self.ledger.refused.remove(&k);
+        }
+        self.ledger.recorded.extend(kept.recorded);
+        self.ledger.refused.extend(kept.refused);
+        self.ledger.put_cover_below(base, layers, kept.cover);
+    }
+
+    /// The planes of a depth target that colour images held (`holds_depth_plane`, `holds_stencil_plane`): the bytes of each
+    /// written one are copied into the depth image's depth or stencil aspect, and its flags carry over. An image only reads
+    /// made (nothing wrote it) is the save's own, and the depth image already holds the save, so it only leaves.
+    ///
+    /// The copy is the one a native engine makes between a colour image and a depth or stencil aspect: Vulkan does not allow
+    /// `vkCmdCopyImage` between them (VUID-vkCmdCopyImage-srcImage-01548: the formats must match), but a buffer carries
+    /// the texels: `vkCmdCopyImageToBuffer` of the colour image, a transfer barrier, then `vkCmdCopyBufferToImage` into the
+    /// aspect. The buffer's texels are the plane's format (R32_SFLOAT and D32_SFLOAT are both 32-bit floats, R16_UNORM and
+    /// D16_UNORM both 16-bit unorm, R8_UINT and the stencil aspect both 8 bits; Vulkan spec, "Depth/Stencil Aspect
+    /// Copies"). Cost: once per plane when the depth image is first bound over a written plane image, one device-local
+    /// buffer of the plane's bytes and two transfer commands; a carried frame pays nothing.
+    pub(super) fn import_planes(&mut self, io: &mut Io<'_>, t: &TargetSpec, planes: Vec<(u64, PlaneOf, Entry)>) -> Result<(), &'static str> {
+        let mut rest = planes;
+        while let Some((base, plane, old)) = rest.pop() {
+            let written = self.wrote(base, &old);
+            if !written {
+                self.bury(old);
+                continue;
+            }
+            if let Err(why) = self.import_plane(io, t, plane, &old) {
+                // The depth image holds the save, not what the plane image held: it is not kept, and the images go back.
+                rest.push((base, plane, old));
+                return Err(self.put_back_planes(rest, why));
+            }
+            if let Some(new) = self.surfaces.get_mut(&t.base) {
+                if plane == PlaneOf::Stencil {
+                    // The aspect now holds the plane image's bytes, not the byte a whole-plane fill cleared it to.
+                    new.stencil_fill = None;
+                    new.stencil_absorbed = false;
+                }
+                new.created_holes |= old.any_created_holes();
+                new.native_made |= old.native_made;
+                new.prior_shape_wrote |= old.prior_shape_wrote;
+                new.stale |= old.stale;
+                new.incomplete |= old.incomplete;
+            }
+            self.bury(old);
+        }
+        Ok(())
+    }
+
+    /// A shader store through a float T# (R32 over D32, R16_UNORM over D16) into the depth plane of the depth image held at the
+    /// base: a native engine cannot store into a depth image (a depth format has no storage-image feature, Vulkan spec,
+    /// "Format Features": `VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT` is not required of the depth formats), and an image of another
+    /// format over the same memory reads it as undefined (Vulkan spec, "Memory Aliasing": the contents of aliased images of
+    /// different formats are undefined). So the depth image gives its plane to a colour image of the T#: the bytes go over on
+    /// the GPU, through a buffer, `vkCmdCopyImageToBuffer` of the depth aspect, a transfer barrier, `vkCmdCopyBufferToImage`
+    /// into the colour image (Vulkan spec, "Depth/Stencil Aspect Copies": the depth aspect of D32_SFLOAT and of
+    /// D32_SFLOAT_S8_UINT is packed 32-bit float, of D16_UNORM and D16_UNORM_S8_UINT 16-bit unorm; the texel sizes of the two
+    /// planes are the same, checked here). A depth image with a stencil plane gives that plane as well, as the 8-bit colour
+    /// image of the plane's memory that a read of the plane makes (`holds_stencil_plane`: R8_UINT, the target's size, the
+    /// stencil plane's own swizzle mode): the stencil aspect is one byte a texel (Vulkan spec, "Depth/Stencil Aspect Copies",
+    /// `VK_IMAGE_ASPECT_STENCIL_BIT` is 8-bit unsigned integer), copied the same way. The depth image goes to the graveyard,
+    /// its flags and the ledger's rows of its writers carry to the colour images (the stencil plane's refused rows too); a
+    /// later depth bind over these images takes the bytes back (`import_planes`, the same copies the other way, the depth
+    /// image's stencil aspect from the 8-bit image). Not taken, and named `surface_alias_mismatch`: a stencil plane that HTILE
+    /// carries (`stencil_tiled`: its bytes are not a plane of memory of their own), one the image does not know the memory of,
+    /// a stencil plane of an image with more than one layer, more than one level or a base level over the T#'s, a T# with DCC,
+    /// a volume or cube. Layers: an image with fewer layers than the T# names is made larger first (`grow`, the caller).
+    /// Cost: once per swap, one device-local buffer of the plane's bytes per plane (8 MiB for 1920x1080 D32, 2 MiB for its
+    /// stencil) and two transfer commands each, no CPU read and no upload (the colour images are cleared, not made from the
+    /// save: the copy overwrites every texel); a frame that does not store into a depth plane pays nothing.
+    pub(super) fn depth_plane_to_colour(&mut self, io: &mut Io<'_>, s: &TextureSpec) -> Result<(), &'static str> {
+        let base = s.t.base;
+        let Some(e) = self.surfaces.get(&base) else { return Err(name::SURFACE_ALIAS) };
+        let Some(texel) = depth_aspect_texel(e.format) else { return Err(name::SURFACE_ALIAS) };
+        if e.made != Made::Depth
+            || e.volume
+            || e.levels != 1
+            || s.levels != 1
+            || s.base_level != 0
+            || e.layers < s.layers
+            || s.dcc
+            || !matches!(s.dim, Dim::D2 | Dim::D2Array)
+            || old::texel_bytes(s.format) != texel
+            || e.bound_writer == Some((self.frame_no, self.ledger.cmd))
+        {
+            return Err(name::SURFACE_ALIAS);
+        }
+        // The stencil plane of a depth-and-stencil image: its memory, when it is a plane of its own that another image does not hold.
+        let stencil_at: Option<u64> = if e.aspect.contains(vk::ImageAspectFlags::STENCIL) {
+            match e.stencil {
+                Some((sbase, _)) if sbase != base && !e.stencil_tiled && e.layers == 1 && !self.surfaces.contains_key(&sbase) && self.parked.get(&sbase).is_none_or(Vec::is_empty) => Some(sbase),
+                _ => return Err(name::SURFACE_ALIAS),
+            }
+        } else {
+            None
+        };
+        let (layers, extent, stencil_sw) = (e.layers, (e.width, e.height), e.stencil_sw_mode);
+        let Some(old_entry) = self.take_surface(base) else { return Err(name::SURFACE_ALIAS) };
+        // The colour images are made by a clear, not from the save (`dcc_clear`): the copies overwrite every texel, so nothing of
+        // the save is read, nothing is uploaded and no hole is named for the creation.
+        let zero = vk::ClearColorValue { uint32: [0; 4] };
+        let mut made: Vec<u64> = Vec::new();
+        let mut fail = |this: &mut Self, old_entry: Entry, made: &[u64], why: &'static str| -> &'static str {
+            for b in made {
+                this.retire(*b);
+            }
+            this.surf_insert(base, old_entry);
+            if let Some(sbase) = stencil_at {
+                this.stencil_of.insert(sbase, base);
+            }
+            why
+        };
+        if let Some(sbase) = stencil_at {
+            let desc = SurfaceDesc { sw_mode: stencil_sw, format: layout_format(1), width: extent.0, height: extent.1, levels: 1, slices: 1, linear_pitch: None };
+            let layout = NativeLayout::for_game(&desc);
+            let plan = Plan {
+                base: sbase,
+                format: vk::Format::R8_UINT,
+                width: extent.0,
+                height: extent.1,
+                levels: 1,
+                layers: 1,
+                sw_mode: stencil_sw,
+                cube: false,
+                volume: false,
+                depth: 1,
+                made: Made::Texture,
+                slice_extent: slice_extent(&layout, &desc),
+                layout,
+                start_hole: None,
+                stencil_hole: false,
+                stencil_base: 0,
+                view: None,
+                dcc_saved: false,
+                dcc_clear: Some(zero),
+                skip_layers: 0,
+                prt_zero: false,
+            };
+            let kept = self.keep_rows(sbase, 1);
+            if let Err(why) = self.create_reshaped(io, plan, None) {
+                return Err(fail(self, old_entry, &made, why));
+            }
+            self.restore_rows(sbase, kept);
+            made.push(sbase);
+        }
+        let plan = Plan {
+            base,
+            format: s.format,
+            width: s.t.width,
+            height: s.t.height,
+            levels: 1,
+            layers,
+            sw_mode: s.t.sw_mode,
+            cube: false,
+            volume: false,
+            depth: s.depth,
+            made: Made::Texture,
+            layout: s.layout.clone(),
+            slice_extent: slice_extent(&s.layout, &s.desc),
+            start_hole: None,
+            stencil_hole: false,
+            stencil_base: 0,
+            view: view_fill(s),
+            dcc_saved: false,
+            dcc_clear: Some(zero),
+            skip_layers: 0,
+            prt_zero: false,
+        };
+        let kept = self.keep_rows(base, layers);
+        if let Err(why) = self.create_reshaped(io, plan, None) {
+            return Err(fail(self, old_entry, &made, why));
+        }
+        self.restore_rows(base, kept);
+        made.push(base);
+        if let Err(why) = self.export_plane(io, &old_entry, base, vk::ImageAspectFlags::DEPTH) {
+            return Err(fail(self, old_entry, &made, why));
+        }
+        if let Some(sbase) = stencil_at {
+            if let Err(why) = self.export_plane(io, &old_entry, sbase, vk::ImageAspectFlags::STENCIL) {
+                return Err(fail(self, old_entry, &made, why));
+            }
+        }
+        if let Some(new) = self.surfaces.get_mut(&base) {
+            // The copy overwrote every texel of the plane: what the colour image holds, and what is unproven of it, is what the
+            // depth image held (the clear that made the image is not its contents).
+            new.created_holes = old_entry.any_created_holes();
+            new.native_made |= old_entry.native_made;
+            new.prior_shape_wrote |= old_entry.prior_shape_wrote;
+            new.stale = old_entry.stale;
+            new.incomplete |= old_entry.incomplete;
+            new.pending = old_entry.pending.clone();
+            new.touched = self.frame_no;
+        }
+        if let Some(sbase) = stencil_at {
+            // The stencil plane holds what the depth image's stencil aspect held: a hole where it was one, and every writer of the
+            // depth image that was refused or skipped (the ledger does not tell the planes apart, so the plane is named for all of them).
+            let refused = self.ledger.refused.range((base, 0, 0)..=(base, u32::MAX, u32::MAX)).next().is_some();
+            let hole = old_entry.any_created_holes() || old_entry.stencil_hole || old_entry.pending.iter().any(|n| n == name::TARGET_STENCIL);
+            if refused {
+                self.ledger.refused.insert((sbase, 0, 0));
+            }
+            if let Some(new) = self.surfaces.get_mut(&sbase) {
+                new.created_holes = hole;
+                // The bytes are the image's, not the save's: the depth bind that follows takes them (`import_planes`).
+                new.native_made = true;
+                new.prior_shape_wrote |= old_entry.prior_shape_wrote;
+                new.stale = old_entry.stale;
+                new.incomplete |= old_entry.incomplete;
+                new.touched = self.frame_no;
+            }
+        }
+        self.bury(old_entry);
+        self.grown += 1;
+        self.fill_line(format!(
+            "plane export of {base:#x}: depth plane {}x{} x{} copied through a buffer to a colour image{}",
+            s.t.width,
+            s.t.height,
+            layers,
+            stencil_at.map_or(String::new(), |b| format!(", stencil plane {b:#x} to an 8-bit colour image"))
+        ));
+        Ok(())
+    }
+
+    /// The copy of [`NativeImages::depth_plane_to_colour`]: the `aspect` (depth or stencil) of `old` into the colour image now held
+    /// at `base`.
+    fn export_plane(&mut self, io: &mut Io<'_>, old: &Entry, base: u64, aspect: vk::ImageAspectFlags) -> Result<(), &'static str> {
+        let Some(new) = self.surfaces.get(&base) else { return Err(name::IMAGE_CREATE) };
+        let texel = u64::from(old::texel_bytes(new.format));
+        let (new_image, new_aspect) = (new.image, new.aspect);
+        let layers_n = if aspect == vk::ImageAspectFlags::STENCIL { 1 } else { old.layers };
+        let bytes = old.width as u64 * old.height as u64 * layers_n as u64 * texel;
+        let c = ctx();
+        let buffer = self.scratch_for(io, bytes).map_err(|e| {
+            crate::warn!("native images: plane copy buffer {bytes} bytes: {e}");
+            name::IMAGE_UPLOAD
+        })?;
+        io.rec.image_use(old.image, old.aspect, Use::TransferSrc);
+        io.rec.image_use(new_image, new_aspect, Use::TransferDst);
+        let extent = vk::Extent3D { width: old.width, height: old.height, depth: 1 };
+        let layers = |aspect_mask| vk::ImageSubresourceLayers { aspect_mask, mip_level: 0, base_array_layer: 0, layer_count: layers_n };
+        let out = vk::BufferImageCopy::default().image_subresource(layers(aspect)).image_extent(extent);
+        let back = vk::BufferImageCopy::default().image_subresource(layers(vk::ImageAspectFlags::COLOR)).image_extent(extent);
+        let cmd = io.rec.cmd();
+        let barrier = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ);
+        unsafe {
+            c.device.cmd_copy_image_to_buffer(cmd, old.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, buffer, &[out]);
+            c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[barrier], &[], &[]);
+            c.device.cmd_copy_buffer_to_image(cmd, buffer, new_image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[back]);
+        }
+        Ok(())
+    }
+
+    fn import_plane(&mut self, io: &mut Io<'_>, t: &TargetSpec, plane: PlaneOf, old: &Entry) -> Result<(), &'static str> {
+        let (aspect, texel) = match plane {
+            PlaneOf::Depth => (vk::ImageAspectFlags::DEPTH, if t.format == vk::Format::D16_UNORM { 2 } else { 4 }),
+            PlaneOf::Stencil => (vk::ImageAspectFlags::STENCIL, 1),
+        };
+        let Some(new) = self.surfaces.get(&t.base) else { return Err(name::IMAGE_CREATE) };
+        if !new.aspect.contains(aspect) || old.levels != 1 {
+            return Err(name::SURFACE_ALIAS);
+        }
+        let (new_image, new_aspect) = (new.image, new.aspect);
+        let bytes = old.width as u64 * old.height as u64 * old.layers as u64 * texel;
+        let c = ctx();
+        let buffer = self.scratch_for(io, bytes).map_err(|e| {
+            crate::warn!("native images: plane copy buffer {bytes} bytes: {e}");
+            name::IMAGE_UPLOAD
+        })?;
+        io.rec.image_use(old.image, vk::ImageAspectFlags::COLOR, Use::TransferSrc);
+        io.rec.image_use(new_image, new_aspect, Use::TransferDst);
+        let extent = vk::Extent3D { width: old.width, height: old.height, depth: 1 };
+        let layers = |aspect_mask| vk::ImageSubresourceLayers { aspect_mask, mip_level: 0, base_array_layer: 0, layer_count: old.layers };
+        let out = vk::BufferImageCopy::default().image_subresource(layers(vk::ImageAspectFlags::COLOR)).image_extent(extent);
+        let back = vk::BufferImageCopy::default().image_subresource(layers(aspect)).image_extent(extent);
+        let cmd = io.rec.cmd();
+        let barrier = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ);
+        unsafe {
+            c.device.cmd_copy_image_to_buffer(cmd, old.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, buffer, &[out]);
+            c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[barrier], &[], &[]);
+            c.device.cmd_copy_buffer_to_image(cmd, buffer, new_image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[back]);
+        }
+        self.fill_line(format!("plane import {aspect:?} of {:#x}: {:?} {}x{} x{} copied through a buffer ({} KiB)", t.base, old.format, old.width, old.height, old.layers, bytes >> 10));
+        Ok(())
+    }
+
+    /// The image at `base` made larger: the same base, format, size and level count with `layers` layers (a later slice's
+    /// bind, or a read of the whole array, named more layers than the image the first bind made). A native engine
+    /// makes one 2D-array image and renders each slice through a layer view; the registers of a bind carry no array
+    /// size, so the image grows when a later bind or read names more.
+    ///
+    /// The new image is made as the first was (its layers from the save or the hole pattern, its holes named), and the
+    /// old layers are copied into it on the GPU with `vkCmdCopyImage`, outside a rendering instance (the caller ended
+    /// the group). Vulkan spec, VUID-vkCmdCopyImage-srcImage-01548: the source and destination formats are the same,
+    /// so they are size-compatible, and `aspectMask` of both is the old image's own aspects. The old image goes to the
+    /// graveyard. The surface's holes are the union of both images' (its new layers' start holes stay named), its other
+    /// flags carry over, and the write ledger (by base, level and layer) is kept: a layer nothing wrote stays unproven.
+    /// Cost: once per surface and growth; a carried frame pays nothing.
+    pub(super) fn grow(&mut self, io: &mut Io<'_>, base: u64, layers: u32) -> Result<(), &'static str> {
+        if self.surfaces.get(&base).is_some_and(|e| e.bound_writer == Some((self.frame_no, self.ledger.cmd))) {
+            return Err(name::SURFACE_ALIAS);
+        }
+        // (Another live queue's call may hold the old image: the copy below is recorded through `image_use`, which makes this queue wait on
+        // the GPU for every other queue's recorded last use of it; the old image is then buried, and a use of it by that call after the
+        // reshape is refused by name, `surface_used_after_reshape`, never sent to an image no one reads.)
+        let Some(old) = self.surf_remove(&base) else { return Ok(()) };
+        // The copied layers hold what the old image held, so their ledger stays what it was: a clear `create` makes of
+        // the new image records every layer, the copied ones too, and would drop a refused writer of one of them.
+        let old_layers = old.layers;
+        let of_old = |set: &BTreeSet<(u64, u32, u32)>| -> Vec<(u64, u32, u32)> { set.range((base, 0, 0)..=(base, u32::MAX, u32::MAX)).filter(|k| k.2 < old_layers).copied().collect() };
+        let (kept_recorded, kept_refused, kept_cover) = (of_old(&self.ledger.recorded), of_old(&self.ledger.refused), self.ledger.cover_below(base, old_layers));
+        // The grown image's layers are made as a target's are (`target`): a colour or depth target the save holds whole at this size
+        // (every layer, plain values: no DCC or HTILE byte is decoded) takes the saved texels, and the old layers are copied over them
+        // below, so the layers the earlier image held keep what it held and the new ones start as the old core's image did.
+        let no_fill = old.layout.as_ref().is_ok_and(|l| self.fill_over(base, base + l.slice_size * layers as u64).is_none());
+        let dcc_saved = no_fill
+            && match old.made {
+                Made::Depth => saved_depth(io.arena, base, old.format, old.width, old.height, layers).is_some(),
+                Made::Color => saved_whole(io.arena, Made::Color, true, base, old.format, old.width, old.height, layers, 1, 1).is_some(),
+                Made::Texture => false,
+            };
+        let plan = Plan {
+            base,
+            format: old.format,
+            width: old.width,
+            height: old.height,
+            levels: old.levels,
+            layers,
+            sw_mode: old.sw_mode,
+            cube: false,
+            volume: false,
+            depth: 1,
+            made: old.made,
+            layout: old.layout.clone(),
+            slice_extent: old.slice_extent,
+            start_hole: (old.metadata && !dcc_saved).then_some(match old.made {
+                Made::Depth => name::TARGET_HTILE,
+                Made::Color => name::TARGET_DCC,
+                Made::Texture => name::TEXTURE_DCC,
+            }),
+            // A new layer's stencil was not cleared by the fill: it stays a named hole.
+            stencil_hole: old.stencil_hole || old.stencil_fill.is_some(),
+            stencil_base: 0,
+            view: None,
+            dcc_saved,
+            dcc_clear: None,
+            skip_layers: old_layers.min(layers),
+            prt_zero: false,
+        };
+        if let Err(e) = self.create(io, plan) {
+            self.surf_insert(base, old);
+            return Err(e);
+        }
+        for k in of_old(&self.ledger.recorded) {
+            self.ledger.recorded.remove(&k);
+        }
+        for k in of_old(&self.ledger.refused) {
+            self.ledger.refused.remove(&k);
+        }
+        self.ledger.recorded.extend(kept_recorded);
+        self.ledger.refused.extend(kept_refused);
+        self.ledger.put_cover_below(base, old_layers, kept_cover);
+        let c = ctx();
+        let Some(new) = self.surfaces.get_mut(&base) else { return Err(name::IMAGE_CREATE) };
+        new.prior_shape_wrote = old.prior_shape_wrote;
+        io.rec.image_use(old.image, old.aspect, Use::TransferSrc);
+        io.rec.image_use(new.image, new.aspect, Use::TransferDst);
+        let regions: Vec<vk::ImageCopy> = (0..old.levels)
+            .map(|level| {
+                let sub = vk::ImageSubresourceLayers { aspect_mask: old.aspect, mip_level: level, base_array_layer: 0, layer_count: old.layers };
+                vk::ImageCopy { src_subresource: sub, src_offset: vk::Offset3D::default(), dst_subresource: sub, dst_offset: vk::Offset3D::default(), extent: vk::Extent3D { width: (old.width >> level).max(1), height: (old.height >> level).max(1), depth: 1 } }
+            })
+            .collect();
+        let cmd = io.rec.cmd();
+        unsafe { c.device.cmd_copy_image(cmd, old.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, new.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &regions) };
+        for n in &old.pending {
+            if !new.pending.contains(n) {
+                new.pending.push(n.clone());
+            }
+        }
+        // The image grown keeps the holes of its old bytes not yet named (they are the same bytes' holes).
+        for n in &old.deferred {
+            if !new.deferred.contains(n) {
+                new.deferred.push(n.clone());
+            }
+        }
+        new.created_holes |= old.any_created_holes();
+        new.native_made = old.native_made;
+        new.stale = old.stale;
+        new.incomplete = old.incomplete;
+        // The old bound stencil range covers only the copied layers. A bind with the new extent must prove a new range.
+        new.stencil = None;
+        new.touched = self.frame_no;
+        let (from, to, bytes) = (old.layers, layers, old.range.map_or(0, |(_, l)| l));
+        self.bury(old);
+        self.grown += 1;
+        self.fill_line(format!("grow surface {base:#x}: {from} -> {to} layers, {} MiB copied on the GPU", bytes >> 20));
+        Ok(())
+    }
+
+    /// A fill of the metadata a target binds was found and could not be turned into a clear (`why`): the game fast-cleared
+    /// some or all of the image's tiles to a state native has no value for, so the contents the image holds (made from the
+    /// save, or carried from an earlier frame) are no longer what the game's image holds. The image is named `why` for
+    /// the draws that read it, unless its metadata start hole already names it.
+    fn meta_unresolved(&mut self, base: u64, why: &'static str) {
+        let Some(e) = self.surfaces.get_mut(&base) else { return };
+        if e.pending.iter().any(|n| n == name::TARGET_HTILE || n == name::TARGET_DCC || n == why) {
+            return;
+        }
+        e.pending.push(why.to_string());
+        e.created_holes = true;
+        self.ledger.log_removal(base, format!("meta_unresolved {why}: created_holes now true"));
+    }
+
+    /// A target bound its DCC or HTILE: a fill of exactly that metadata, proven earlier and not yet taken by a target,
+    /// is a clear of the whole image to the value its word means (`metaclear.rs`), recorded before the draw as a Vulkan
+    /// clear of this image. The target's start hole for the metadata is gone and the surface counts as written. Any
+    /// refusal is a line of the frame's text and leaves the surface as it was.
+    pub(super) fn meta_clear(&mut self, io: &mut Io<'_>, t: &TargetSpec, m: MetaBind) {
+        let what = if matches!(m.kind, MetaKind::Dcc { .. }) { "dcc" } else { "htile" };
+        let Ok(size) = m.size else {
+            // An unbounded metadata write can spoil later pending fills. Its base still bounds it from below.
+            let found = self.meta.find(m.base, u64::MAX);
+            if let (metaclear::Found::Whole(f) | metaclear::Found::Partial(f), Err(why)) = (found, m.size) {
+                let (lo, hi) = m.void_range();
+                self.meta.take(lo, hi);
+                self.fill_line(format!("meta fill #{} {what} {:#x}: target {:#x} {:?} {}x{} sw_mode {} pipe_aligned {} not cleared ({why})", f.index, m.base, t.base, t.format, t.width, t.height, t.sw_mode, m.pipe_aligned as u8));
+                self.meta_unresolved(t.base, why);
+            }
+            return;
+        };
+        let (lo, hi) = (m.base, m.base + size);
+        let found = self.meta.find(lo, hi);
+        // A target bound to some slices of an array (a shadow map's faces are cleared and drawn one slice at a time) has the
+        // metadata of those slices cleared: addrlib sizes DCC and HTILE as the bytes of one slice times the slices
+        // (`dcc_size_chain`, `htile_size`), each slice in its own run. A fill that holds the whole run of the bound slices
+        // clears those layers of the image.
+        let mut slices: Option<(u32, u32)> = None;
+        let found = match found {
+            metaclear::Found::Partial(_) => match slice_run(lo, size, t.layers, t.slice, t.slice_count) {
+                Some((slo, shi)) => match self.meta.find(slo, shi) {
+                    metaclear::Found::Whole(f) => {
+                        slices = Some((t.slice, t.slice_count));
+                        metaclear::Found::Whole(f)
+                    }
+                    _ => found,
+                },
+                None => found,
+            },
+            other => other,
+        };
+        if found != metaclear::Found::None {
+            // A bind of writable metadata may overwrite any byte in this extent, including a pending fill after a gap.
+            self.meta.take(lo, hi);
+        }
+        let f = match found {
+            metaclear::Found::Whole(f) => f,
+            metaclear::Found::Partial(f) => {
+                self.fill_line(format!("meta fill #{} {what} {lo:#x}+{size:#x}: target {:#x} {:?} not cleared ({})", f.index, t.base, t.format, metaclear::name::FILL_PARTIAL));
+                self.meta_unresolved(t.base, metaclear::name::FILL_PARTIAL);
+                return;
+            }
+            metaclear::Found::None => return,
+        };
+        let head = format!("meta fill #{} {what} {lo:#x}+{size:#x} word {:#010x}: target {:#x} {:?}", f.index, f.word, t.base, t.format);
+        let c = ctx();
+        let Some(e) = self.surfaces.get_mut(&t.base) else { return };
+        // Addrlib reports metadata bytes for the described slices only. A smaller bind cannot clear a larger held image.
+        let aspect = if matches!(m.kind, MetaKind::Htile { .. }) { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR };
+        if e.layers != t.layers || !e.aspect.contains(aspect) {
+            self.fill_line(format!("{head} not cleared ({})", metaclear::name::EXTENT_UNPROVEN));
+            self.meta_unresolved(t.base, metaclear::name::EXTENT_UNPROVEN);
+            return;
+        }
+        match m.kind {
+            MetaKind::Dcc { comp_swap, words, shared } => {
+                let range = layers_range(full_range(e.aspect, e.levels, e.layers), slices);
+                let value = if shared { Err(metaclear::name::DCC_SHARED_UNRESOLVED) } else { metaclear::dcc_code(f.word).and_then(|code| metaclear::dcc_clear(code, t.format, comp_swap, Some(words))) };
+                let value = match value {
+                    Ok(v) => v,
+                    Err(why) => {
+                        let line = format!("{head} not cleared ({why})");
+                        self.fill_line(line);
+                        self.meta_unresolved(t.base, why);
+                        return;
+                    }
+                };
+                io.rec.image_use(e.image, e.aspect, Use::TransferDst);
+                let cmd = io.rec.cmd();
+                unsafe { c.device.cmd_clear_color_image(cmd, e.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[range]) };
+                // The colour plane is the image's only aspect: the clear covers the whole image, or the bound slices of it.
+                e.pending = pending_after_meta_clear(&e.pending, &[name::TARGET_DCC], slices.is_none());
+                let bits = unsafe { value.uint32 };
+                let line = format!("{head} cleared to {bits:08x?}{}", slices.map_or(String::new(), |s| format!(" (slices {}..{})", s.0, s.0 + s.1)));
+                self.after_meta_clear(t.base, Some(slices.unwrap_or((0, 0))));
+                self.fill_line(line);
+            }
+            MetaKind::Htile { depth_bits, stencil_clear, tile_stencil_disabled } => {
+                let c2 = match metaclear::htile_clear(f.word, depth_bits, stencil_clear, tile_stencil_disabled, t.format) {
+                    Ok(c2) => c2,
+                    Err(why) => {
+                        let line = format!("{head} not cleared ({why})");
+                        self.fill_line(line);
+                        self.meta_unresolved(t.base, why);
+                        return;
+                    }
+                };
+                // The layout without stencil results covers the depth plane only: the stencil plane is not touched.
+                let aspect = if c2.stencil.is_some() { vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL } else { vk::ImageAspectFlags::DEPTH };
+                io.rec.image_use(e.image, e.aspect, Use::TransferDst);
+                let cmd = io.rec.cmd();
+                let value = vk::ClearDepthStencilValue { depth: c2.depth, stencil: c2.stencil.unwrap_or(0) };
+                unsafe { c.device.cmd_clear_depth_stencil_image(cmd, e.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[layers_range(full_range(aspect, e.levels, e.layers), slices)]) };
+                // The clear covers the whole image when every aspect it has is cleared: the depth plane always, the stencil
+                // plane when HTILE proves it or an independent whole-plane fill still proves it.
+                let stencil_proven = c2.stencil.is_some() || (e.stencil.is_some() && !e.stencil_tiled && e.stencil_absorbed);
+                let whole = stencil_proven || !e.aspect.contains(vk::ImageAspectFlags::STENCIL);
+                let dropped: &[&str] = if stencil_proven { &[name::TARGET_HTILE, "target_depth", name::TARGET_STENCIL] } else { &[name::TARGET_HTILE, "target_depth"] };
+                if c2.stencil.is_some() {
+                    e.stencil_fill = None;
+                    e.stencil_absorbed = false;
+                }
+                e.pending = pending_after_meta_clear(&e.pending, dropped, whole && slices.is_none());
+                let line = format!("{head} cleared to depth {} stencil {:?}{}", c2.depth, c2.stencil, slices.map_or(String::new(), |s| format!(" (slices {}..{})", s.0, s.0 + s.1)));
+                self.after_meta_clear(t.base, if whole { slices.or(Some((0, 0))) } else { None });
+                self.fill_line(line);
+            }
+        }
+    }
+
+    /// The stencil aspect of the depth image at `base` cleared to `byte`: a whole-plane one-byte fill of its stencil plane
+    /// (the plane is one byte a texel, so every sample's stencil is `byte`). Only the stencil aspect is cleared. Cost: one
+    /// clear command per fill and image.
+    pub(super) fn clear_stencil_plane(&mut self, io: &mut Io<'_>, base: u64, byte: u8) {
+        let Some(e) = self.surfaces.get_mut(&base) else { return };
+        if !e.aspect.contains(vk::ImageAspectFlags::STENCIL) {
+            return;
+        }
+        let (value, aspect) = stencil_plane_clear(byte);
+        io.rec.image_use(e.image, e.aspect, Use::TransferDst);
+        let cmd = io.rec.cmd();
+        unsafe { ctx().device.cmd_clear_depth_stencil_image(cmd, e.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[full_range(aspect, e.levels, e.layers)]) };
+        e.stencil_fill = Some(byte);
+        e.stencil_absorbed = true;
+        if e.pending.iter().any(|n| n == name::TARGET_STENCIL) {
+            e.pending.retain(|n| n != name::TARGET_STENCIL);
+            e.created_holes = !e.pending.is_empty();
+        }
+        self.fill_line(format!("fill byte {byte:#04x}: depth image {base:#x} stencil plane made by a stencil-aspect clear"));
+    }
+
+    pub(super) fn clear_texture_dcc(&mut self, io: &mut Io<'_>, base: u64, value: vk::ClearColorValue) {
+        let e = self.surfaces.get_mut(&base).expect("texture DCC clear needs a matching image");
+        io.rec.image_use(e.image, e.aspect, Use::TransferDst);
+        let cmd = io.rec.cmd();
+        unsafe { ctx().device.cmd_clear_color_image(cmd, e.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[full_range(e.aspect, e.levels, e.layers)]) };
+        e.pending = pending_after_meta_clear(&e.pending, &[name::TEXTURE_DCC, name::TARGET_DCC], true);
+        self.after_meta_clear(base, Some((0, 0)));
+    }
+
+    /// A metadata clear establishes whole-image provenance only when it proves every aspect. The level ledger has no planes.
+    /// `cleared`: None, the clear did not cover every aspect; Some((0, 0)), it wrote every byte of the image; Some((first,
+    /// count)), it wrote every byte of those layers (the other layers keep what they held and their names).
+    fn after_meta_clear(&mut self, base: u64, cleared: Option<(u32, u32)>) {
+        let Some(e) = self.surfaces.get_mut(&base) else { return };
+        let range = e.range;
+        match cleared {
+            Some((0, 0)) => {
+                e.filled = (0, e.levels.saturating_sub(1));
+                // The clear wrote every byte of the image: what another shape's writer left under it is gone.
+                e.pending.retain(|n| n != hole::IMAGE_CONTENTS_UNPROVEN);
+                e.deferred.clear();
+                e.alias_holes.clear();
+                e.created_holes = !e.pending.is_empty();
+                e.incomplete = false;
+                self.ledger.record_levels(base, 0, e.levels.saturating_sub(1), (0, e.layers));
+            }
+            Some(layers) => {
+                e.created_holes = !e.pending.is_empty();
+                e.alias_holes.retain_layers(layer_span(layers));
+                self.ledger.record_levels(base, 0, e.levels.saturating_sub(1), layers);
+            }
+            None => {}
+        }
+        if let Some((b, l)) = range {
+            self.fills_subtract(b, b + l);
+        }
+    }
+
+    /// Whether a proven fill of this frame touches the metadata a DCC texture's T# names (its extent `texture_dcc_meta`, else the
+    /// first byte the T# names): the fill ran after the frame start, so the old core's saved image of the texture is no longer what
+    /// the memory holds. Cost: a binary search when a fill is held, nothing otherwise.
+    pub(super) fn dcc_meta_touched(&self, s: &TextureSpec) -> bool {
+        if !s.dcc || self.meta.is_empty() {
+            return false;
+        }
+        let first = ((u64::from(s.t.raw[6] >> 24)) | (u64::from(s.t.raw[7]) << 8)) << 8;
+        if first == 0 {
+            return false;
+        }
+        let hi = texture_dcc_meta(s).map_or(first + 1, |(lo, size)| lo + size);
+        !matches!(self.meta.find(first, hi), metaclear::Found::None)
+    }
+
+    /// A texture whose T# has `Compression Enable` and whose metadata a proven fill of the frame cleared whole: the value the
+    /// image holds. The fill is the dispatch the dataflow proved (`fillproof.rs`) writing one word over the T#'s own metadata
+    /// range, exactly its extent (`texture_dcc_meta`); the word is a DCC clear code (`metaclear::dcc_code`). Only code 0x00 is
+    /// taken: every bit zero is a zero in every format, so it does not depend on which format the surface was written in
+    /// (the T# names the view's format; "1" and the register colour are the surface's format and the CB registers, which
+    /// no T# carries). A fill that does not match stays pending for a target that binds it, and the texture keeps
+    /// `texture_dcc`, the frame's text naming why. Cost: once per DCC texture made, a few comparisons and one clear.
+    pub(super) fn texture_dcc_clear(&mut self, s: &TextureSpec) -> Option<vk::ClearColorValue> {
+        let t = &s.t;
+        let (lo, size) = match texture_dcc_meta(s) {
+            Ok(m) => m,
+            Err(why) => {
+                // Only a T# whose metadata a fill holds has a line (the survey of every other one is the hole itself).
+                let first = if s.dcc { ((u64::from(t.raw[6] >> 24)) | (u64::from(t.raw[7]) << 8)) << 8 } else { 0 };
+                if first != 0 {
+                    if let metaclear::Found::Whole(f) | metaclear::Found::Partial(f) = self.meta.find(first, first + 1) {
+                        self.fill_line(format!("meta fill #{} dcc {first:#x}: texture {:#x} {:?} {}x{} lv{} sw_mode {} not cleared ({why})", f.index, t.base, s.format, t.width, t.height, s.levels, t.sw_mode));
+                    }
+                }
+                return None;
+            }
+        };
+        let hi = lo + size;
+        let f = match self.meta.find(lo, hi) {
+            metaclear::Found::None => return None,
+            metaclear::Found::Whole(f) if f.lo == lo && f.hi == hi => f,
+            metaclear::Found::Whole(f) | metaclear::Found::Partial(f) => {
+                self.fill_line(format!("meta fill #{} dcc {lo:#x}+{size:#x}: texture {:#x} {:?} not cleared ({})", f.index, t.base, s.format, name::TEXTURE_DCC_CLEAR));
+                return None;
+            }
+        };
+        let head = format!("meta fill #{} dcc {lo:#x}+{size:#x} word {:#010x}: texture {:#x} {:?}", f.index, f.word, t.base, s.format);
+        match metaclear::dcc_code(f.word) {
+            Ok(metaclear::DccCode::C0000) => {
+                self.meta.take(lo, hi);
+                let value = metaclear::dcc_clear(metaclear::DccCode::C0000, s.format, 0, None).ok()?;
+                self.fill_line(format!("{head} cleared to zero"));
+                Some(value)
+            }
+            Ok(_) => {
+                self.fill_line(format!("{head} not cleared ({}: a nonzero clear code means the writing target's format and registers, which a T# does not carry)", name::TEXTURE_DCC_WRITER));
+                None
+            }
+            Err(why) => {
+                self.fill_line(format!("{head} not cleared ({why})"));
+                None
+            }
+        }
+    }
+}

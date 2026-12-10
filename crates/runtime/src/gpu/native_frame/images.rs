@@ -197,6 +197,11 @@ pub mod name {
     /// extent of a recorded fill (the extent is addrlib's for the allocation the T# describes: `texture_dcc_meta`). The
     /// frame's text says which.
     pub const TEXTURE_DCC_CLEAR: &str = "texture_dcc_clear_unproven";
+    /// A DCC texture whose metadata the T# names was touched by a fill that does not cover the whole metadata range (it starts after
+    /// the first byte of the range or ends before the last one): the fill stays pending for a target that binds the image, the
+    /// texture keeps `texture_dcc`, and nothing is cleared. A named refusal with its own census count (once per metadata range and
+    /// frame, counted only when the census tool asked); a fill that covers the range and more is `TEXTURE_DCC_CLEAR`.
+    pub const TEXTURE_DCC_FILL_PARTIAL: &str = "texture_dcc_fill_partial";
     /// Census count, never a refusal (G391, `cgimgdcctex`): a DCC texture whose metadata a proven fill holds with the clear code 0x40,
     /// 0x80 or 0xC0 was cleared to the value that code means in the T#'s own format and number kind (`metaclear::dcc_clear_view`:
     /// "1" is 1.0 for a normalized or float channel, the maximum for an unsigned and the maximum of size minus one bits for a
@@ -608,6 +613,9 @@ pub struct NativeImages {
     float_left: BTreeSet<u64>,
     /// The frame's census count of the DCC textures cleared by a nonzero code in the T#'s own format (`name::TEXTURE_DCC_CLEAR_VIEW_FORMAT`): counted only when the census tool asked.
     dcc_view_clears: u64,
+    /// The frame's DCC textures whose metadata a fill covers in part only (`name::TEXTURE_DCC_FILL_PARTIAL`), by the first byte of the metadata range:
+    /// the census count is the number of ranges, so a texture met by several draws counts once. Kept only when the census tool asked.
+    dcc_partial: BTreeSet<u64>,
     /// The frame's buffer readers over memory no surface of the store held when they ran and no recorded write covered: (first byte, end).
     /// Pushed by a reader that is kept, read by `early_readers_named` when an image is made over a save-named GPU base. No lock: one queue
     /// thread uses the store at a time.
@@ -891,7 +899,7 @@ pub fn first_touch(f: &TouchFacts<'_>) -> Touch {
 
 impl NativeImages {
     pub fn new() -> NativeImages {
-        NativeImages { lax_unread: false, store_only_maker: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), prt_zero_filled: BTreeSet::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), placer: Default::default(), evict: Default::default(), doomed: Vec::new(), flight: None, life: None, live_retire: false, reaps: 0, stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: (0, None), stand: standin::State::default(), cube_limits: HashMap::new(), surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), counts: { let mut c = guestsync::Counts::default(); c.new_frame(); c }, rl_uses: Default::default(), rl_cmds: Default::default(), readers: std::cell::RefCell::new(Vec::new()), float_left: BTreeSet::new(), dcc_view_clears: 0, syncs: [0; 3], transfer_caps: None, refill: refill::Refill::default() }
+        NativeImages { lax_unread: false, store_only_maker: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), prt_zero_filled: BTreeSet::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), placer: Default::default(), evict: Default::default(), doomed: Vec::new(), flight: None, life: None, live_retire: false, reaps: 0, stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: (0, None), stand: standin::State::default(), cube_limits: HashMap::new(), surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), counts: { let mut c = guestsync::Counts::default(); c.new_frame(); c }, rl_uses: Default::default(), rl_cmds: Default::default(), readers: std::cell::RefCell::new(Vec::new()), float_left: BTreeSet::new(), dcc_view_clears: 0, dcc_partial: BTreeSet::new(), syncs: [0; 3], transfer_caps: None, refill: refill::Refill::default() }
     }
 
 
@@ -1449,6 +1457,7 @@ impl ImageStore for NativeImages {
             (name::NOTED_T_USES, self.rl_uses[1].get()),
             (name::FLOAT_DENORM32_DEVICE_CHOICE, self.float_left.len() as u64),
             (name::TEXTURE_DCC_CLEAR_VIEW_FORMAT, self.dcc_view_clears),
+            (name::TEXTURE_DCC_FILL_PARTIAL, self.dcc_partial.len() as u64),
         ]
     }
 
@@ -1818,6 +1827,7 @@ impl ImageStore for NativeImages {
         self.counts.new_frame();
         self.rl_uses = Default::default();
         self.dcc_view_clears = 0;
+        self.dcc_partial.clear();
         self.rl_cmds.get_mut().clear();
         self.float_left.clear();
         self.frame_no += 1;

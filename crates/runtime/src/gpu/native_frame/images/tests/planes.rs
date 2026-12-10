@@ -105,19 +105,35 @@ fn a_fill_over_a_dcc_textures_metadata_comes_after_the_saved_image() {
 }
 
 /// A DCC texture of T# format number `format` (64KB_R_X, 3840x2160, one level), the metadata extent its own, and a fill of exactly that extent
-/// holding the code byte `code` in every byte: what `texture_dcc_clear` gives for it, and whether the fill is still held afterwards.
+/// holding the code byte `code` in every byte: what `texture_dcc_clear` gives for it, and whether the fill is still held afterwards. The T#'s
+/// word 6 has `Alpha is on MSB` set (the game sets it for a surface whose swap is not reversed).
 fn dcc_texture_clear(format: u32, code: u8) -> (Option<vk::ClearColorValue>, bool, Vec<String>) {
+    dcc_texture_fill(format, DCC_ALPHA_ON_MSB, |lo, size| (lo, lo + size), code, false).0
+}
+
+/// [`dcc_texture_clear`] with the T#'s word 6 `extra` bits, a fill `span(lo, size)` of the metadata (a range that is not the whole extent
+/// is a partial fill), and the census asked (`on`): also the census row count of the partial fills.
+fn dcc_texture_fill(format: u32, extra: u32, span: impl Fn(u64, u64) -> (u64, u64), code: u8, on_census: bool) -> ((Option<vk::ClearColorValue>, bool, Vec<String>), u64) {
     let dst = 4 | (5 << 3) | (6 << 6) | (7 << 9);
     let (width, height) = (3840u32 - 1, 2160u32 - 1);
-    let on = DCC_ENABLE | DCC_PIPE_ALIGNED;
+    let on = DCC_ENABLE | DCC_PIPE_ALIGNED | extra;
     let words = [0x0010_0000, (format << 20) | ((width & 3) << 30), (width >> 2) | (height << 14), dst | (27 << 20) | (9 << 28), 0, 0, on | (0x80 << 24), 0x0010_ea7f];
     let s = texture_spec(&words).unwrap();
     let (lo, size) = texture_dcc_meta(&s).unwrap();
+    if on_census {
+        census_counts_on();
+    }
     let mut im = NativeImages::new();
-    im.meta.add(lo, lo + size, u32::from_ne_bytes([code; 4]));
+    let (a, b) = span(lo, size);
+    im.meta.add(a, b, u32::from_ne_bytes([code; 4]));
     let got = im.texture_dcc_clear(&s);
+    if got.is_none() {
+        // A second look at the same texture (a later draw of the frame) adds nothing to the count.
+        im.texture_dcc_clear(&s);
+    }
     let held = !matches!(im.meta.find(lo, lo + size), metaclear::Found::None);
-    (got, held, im.fill_lines.clone())
+    let partial = im.census_names().into_iter().find(|(n, _)| *n == name::TEXTURE_DCC_FILL_PARTIAL).map_or(0, |(_, c)| c);
+    ((got, held, im.fill_lines.clone()), partial)
 }
 
 /// A DCC texture whose metadata a proven fill holds with the code 0x40, 0x80 or 0xC0 is cleared to the code's value in the T#'s own format and number
@@ -167,6 +183,71 @@ fn a_dcc_texture_is_cleared_by_the_code_in_its_own_format() {
     }
     // The old name is gone: nothing of the frame's text names a writer's format.
     assert!(!dcc_texture_clear(56, 0xC0).2.iter().any(|l| l.contains("writer_unproven")));
+}
+
+/// A mixed code (0x40, 0x80) reads the alpha channel as the last one only when the T# says the surface's swap is not reversed (word 6 bit 22,
+/// RDNA2 ISA Table 45 "Alpha is on MSB"). A reversed one has no clear by that guess: the named refusal, the fill pending. The codes that name no
+/// alpha (0xC0, 0x00) do not depend on the bit (must change nothing).
+#[test]
+fn a_dcc_texture_with_a_reversed_swap_is_refused_by_name_and_proven_when_not() {
+    // 56 RGBA8 UNORM, 54 RGB10A2 UINT, 71 RGBA16 float, 14 RG8 UNORM (two channels: the second is the alpha), 60 RGBA8 UINT.
+    for f in [56u32, 54, 71, 14, 60] {
+        for code in [0x40u8, 0x80] {
+            let (v, held, lines) = dcc_texture_fill(f, 0, |lo, size| (lo, lo + size), code, false).0;
+            assert!(v.is_none() && held, "format {f} code {code:#x}: reversed swap, nothing cleared and the fill pending");
+            assert!(lines.iter().any(|l| l.contains(metaclear::name::TEXTURE_DCC_ALPHA_SWAP_UNPROVEN)), "{lines:?}");
+            assert_eq!(metaclear::name::TEXTURE_DCC_ALPHA_SWAP_UNPROVEN, "texture_dcc_alpha_swap_unproven");
+            // The same surface with the bit set: the proven position, the clear is made and the fill taken.
+            let (v, held, lines) = dcc_texture_fill(f, DCC_ALPHA_ON_MSB, |lo, size| (lo, lo + size), code, false).0;
+            assert!(v.is_some() && !held, "format {f} code {code:#x}");
+            assert!(!lines.iter().any(|l| l.contains(metaclear::name::TEXTURE_DCC_ALPHA_SWAP_UNPROVEN)), "{lines:?}");
+        }
+        // 0xC0 and 0x00 name no alpha: the bit changes nothing.
+        for code in [0xC0u8, 0x00] {
+            let (a, ha, _) = dcc_texture_fill(f, 0, |lo, size| (lo, lo + size), code, false).0;
+            let (b, hb, _) = dcc_texture_fill(f, DCC_ALPHA_ON_MSB, |lo, size| (lo, lo + size), code, false).0;
+            assert!(a.is_some() && b.is_some() && !ha && !hb, "format {f} code {code:#x}");
+            unsafe { assert_eq!(a.unwrap().uint32, b.unwrap().uint32, "format {f} code {code:#x}") };
+        }
+    }
+    // A format with no alpha channel to name keeps its own name whatever the bit says (the channel count is judged first).
+    for bit in [0, DCC_ALPHA_ON_MSB] {
+        let (v, held, lines) = dcc_texture_fill(20, bit, |lo, size| (lo, lo + size), 0x40, false).0;
+        assert!(v.is_none() && held);
+        assert!(lines.iter().any(|l| l.contains(metaclear::name::TEXTURE_DCC_ALPHA_UNPROVEN)), "{lines:?}");
+    }
+}
+
+/// A fill that covers the metadata of a DCC texture in part only (it starts after the first byte of the range, or ends before the last one) is the
+/// named refusal `texture_dcc_fill_partial`: nothing is cleared, the fill stays pending, and the census counts the range once however often it is
+/// looked at. A fill of the whole range (must change nothing) is the clear and counts nothing; a fill that covers the range and more is
+/// `texture_dcc_clear_unproven` as before and is not a partial one.
+#[test]
+fn a_partial_fill_of_a_dcc_textures_metadata_is_counted_and_stays_pending() {
+    for span in [(0x100u64, 0u64), (0, 0x100)] {
+        let ((v, held, lines), partial) = dcc_texture_fill(56, DCC_ALPHA_ON_MSB, |lo, size| if span.0 != 0 { (lo + span.0, lo + size) } else { (lo, lo + size - span.1) }, 0xC0, true);
+        assert!(v.is_none() && held, "{span:?}");
+        assert!(lines.iter().any(|l| l.contains(name::TEXTURE_DCC_FILL_PARTIAL)), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.contains(name::TEXTURE_DCC_CLEAR)), "{lines:?}");
+        assert_eq!(partial, 1, "{span:?}: counted once for two looks");
+    }
+    assert_eq!(name::TEXTURE_DCC_FILL_PARTIAL, "texture_dcc_fill_partial");
+    // The whole range: cleared, nothing counted.
+    let ((v, held, _), partial) = dcc_texture_fill(56, DCC_ALPHA_ON_MSB, |lo, size| (lo, lo + size), 0xC0, true);
+    assert!(v.is_some() && !held);
+    assert_eq!(partial, 0);
+    // A fill that covers the range and more: the old refusal, not the partial one (must change nothing).
+    let ((v, held, lines), partial) = dcc_texture_fill(56, DCC_ALPHA_ON_MSB, |lo, size| (lo, lo + size + 0x1000), 0xC0, true);
+    assert!(v.is_none() && held);
+    assert!(lines.iter().any(|l| l.contains(name::TEXTURE_DCC_CLEAR)), "{lines:?}");
+    assert_eq!(partial, 0);
+    // The count restarts with the frame.
+    census_counts_on();
+    let mut im = NativeImages::new();
+    im.dcc_partial.insert(0x1000);
+    assert_eq!(im.census_names().into_iter().find(|(n, _)| *n == name::TEXTURE_DCC_FILL_PARTIAL).unwrap().1, 1);
+    im.dcc_partial.clear();
+    assert_eq!(im.census_names().into_iter().find(|(n, _)| *n == name::TEXTURE_DCC_FILL_PARTIAL).unwrap().1, 0);
 }
 
 #[test]

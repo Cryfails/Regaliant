@@ -52,6 +52,10 @@ const UNMAPPED: [&[(u32, &str)]; 8] = [
 /// texture fetch returns the values written; with it set, the DCC fields (w6 bits 15 and up, all of w7) are read.
 pub const DCC_ENABLE: u32 = 1 << 21;
 
+/// T# word 6 bit 22: "Alpha is on MSB" (RDNA2 ISA Table 45, bit 214: "Set to 1 if the surface's component swap is not reversed
+/// (DCC)"). Read by the DCC texture clear for a mixed code (`metaclear::dcc_clear_view`); the other bits of the DCC fields stay unread.
+pub const DCC_ALPHA_ON_MSB: u32 = 1 << 22;
+
 /// The first nonzero unread T# bit, as (field name, bits). For the rows; the refusal itself is [`name::TEXTURE_WORDS`].
 pub fn unread_field(words: &[u32; 8]) -> Option<(&'static str, u32)> {
     let mut words = *words;

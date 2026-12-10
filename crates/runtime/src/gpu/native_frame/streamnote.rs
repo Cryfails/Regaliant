@@ -77,6 +77,14 @@ pub fn row() -> String {
     )
 }
 
+/// A pure copy registered with the table: its handle, the ranges it was registered over and whether a skipped label write may
+/// have touched it before it was.
+struct Held {
+    id: copyfresh::CopyId,
+    ranges: Vec<(u64, u64)>,
+    gap: bool,
+}
+
 /// One image store's position in a table's event log, and the ranges it has read and not yet retired.
 pub struct Cursor {
     table: &'static Freshness,
@@ -88,6 +96,9 @@ pub struct Cursor {
     lost: bool,
     /// The stamp of each pure copy held at a base: the event number before its bytes were read (`stamp`).
     born: std::collections::HashMap<u64, u64>,
+    /// The pure copies registered with the table (`Freshness::hold`), by base: label-class CPU writes over their granules are
+    /// events (`copyfresh_label`). Registered at the first judgement after the copy is made.
+    held: std::cell::RefCell<std::collections::HashMap<u64, Held>>,
     /// Reads of the log (a pull that found news).
     pub pulls: u64,
 }
@@ -100,7 +111,7 @@ impl Cursor {
 
     /// A cursor over `table` at its present end.
     pub fn over(table: &'static Freshness) -> Cursor {
-        Cursor { table, seen: table.latest(), pending: Vec::new(), lost: false, born: Default::default(), pulls: 0 }
+        Cursor { table, seen: table.latest(), pending: Vec::new(), lost: false, born: Default::default(), held: Default::default(), pulls: 0 }
     }
 
     /// Whether the table has an event this cursor has not read: one atomic load.
@@ -148,6 +159,30 @@ impl Cursor {
     pub fn born_now(&mut self, base: u64) {
         let st = self.table.latest();
         self.born.insert(base, st);
+        // A new copy is about to be made at this base: the old one's registration goes.
+        if let Some(h) = self.held.get_mut().remove(&base) {
+            self.table.release(h.id);
+        }
+    }
+
+    /// The pure copy at `base`, made of `ranges` after its stamp (`born_of`), is held by the table, so a label-class CPU write over
+    /// it is an event (`Host::note_cpu_label`). Idempotent while the ranges are the same: one hash lookup and a compare per call; the
+    /// first call registers it. True when a label write the table skipped since its stamp may have touched it: it is stale, never
+    /// fresh. A copy of no known extent cannot be held (the named hole `live_copy_freshness_unproven` stays for it).
+    pub fn hold(&self, base: u64, ranges: &[(u64, u64)]) -> bool {
+        if ranges.iter().all(|r| r.1 == 0) {
+            return false;
+        }
+        let mut held = self.held.borrow_mut();
+        if let Some(h) = held.get(&base) {
+            if h.ranges == ranges {
+                return h.gap;
+            }
+            self.table.release(h.id);
+        }
+        let (id, gap) = self.table.hold(ranges, self.born_of(base), copyfresh::Basis::WritablePages);
+        held.insert(base, Held { id, ranges: ranges.to_vec(), gap });
+        gap
     }
 
     /// The stamp of the copy held at `base`; 0 (older than every event) for a copy no use of the store saw being made.
@@ -158,6 +193,14 @@ impl Cursor {
     /// Forgets the stamps of bases no surface is held at (`held` says which are).
     pub fn prune(&mut self, held: &dyn Fn(u64) -> bool) {
         self.born.retain(|b, _| held(*b));
+        let table = self.table;
+        self.held.get_mut().retain(|b, h| {
+            let keep = held(*b);
+            if !keep {
+                table.release(h.id);
+            }
+            keep
+        });
     }
 
     /// Whether the events read and not yet taken meet `[start, end)`.
@@ -174,6 +217,14 @@ impl Cursor {
     /// The joined ranges to retire at the flip, and whether events were lost; clears both.
     pub fn take(&mut self) -> (Vec<(u64, u64)>, bool) {
         (std::mem::take(&mut self.pending), std::mem::replace(&mut self.lost, false))
+    }
+}
+
+impl Drop for Cursor {
+    fn drop(&mut self) {
+        for (_, h) in self.held.get_mut().drain() {
+            self.table.release(h.id);
+        }
     }
 }
 

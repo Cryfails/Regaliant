@@ -97,6 +97,11 @@ pub trait Host: Send + Sync {
     /// the held-copy table (`copyfresh`), after the write, at its real writer. Default: nothing (a host with no live
     /// consumers). `copy` and `fill32` of a live host note their own range; this is for the writes that go dword by dword.
     fn note_cpu_write(&self, _a: u64, _bytes: u64) {}
+    /// The CP executor's CPU effect has just written a label-class word at guest `[a, a + bytes)` (a one-dword or 64-bit
+    /// WRITE_DATA, a COPY_DATA immediate, a constant-destination or one-dword DMA_DATA, the data or the timestamp of a RELEASE_MEM:
+    /// fence words). Told after the write, at the real writer, like `note_cpu_write`, but asked cheaply: the table makes an event only
+    /// when a held copy covers the word's granule (`Freshness::invalidate_label`). Default: nothing (a host with no live consumers).
+    fn note_cpu_label(&self, _a: u64, _bytes: u64) {}
     /// Whether the value this host holds at `a..a+len` is not the word's value when the commands that read it run: the
     /// CPU wrote the word's page during the frame (the save's `cpuw` pages; a wait reads the frame-start block, never a
     /// version of the page) and no write of the walk covers the word since. The frame-start bytes are then the ones before the CPU's write (a label
@@ -258,10 +263,12 @@ impl Host for LiveHost {
         for i in 0..dwords {
             unsafe { std::ptr::write_volatile((a + 4 * i) as *mut [u8; 4], v.to_ne_bytes()) }
         }
-        // One event for the whole fill, after it. A fill of one dword is the DMA_DATA dword class (a label by the packet's
-        // purpose: the named hole `L1-trw-0014`, never an event per word).
+        // One event for the whole fill, after it. A fill of one dword is the DMA_DATA dword class: a label by the packet's
+        // purpose, asked of the table cheaply (`note_cpu_label`), never an event per word.
         if dwords > 1 {
             self.note_cpu_write(a, 4 * dwords);
+        } else if dwords == 1 {
+            self.note_cpu_label(a, 4);
         }
     }
 
@@ -273,6 +280,11 @@ impl Host for LiveHost {
     fn note_cpu_write(&self, a: u64, bytes: u64) {
         // (`invalidate` ignores an empty range.) The port's own CPU effect wrote these bytes: copies held over them are stale.
         self.fresh.invalidate(a, bytes, super::copyfresh::Event::PortWrite);
+    }
+
+    fn note_cpu_label(&self, a: u64, bytes: u64) {
+        // A fence word: an event only over a granule some held copy covers (a lock and a lookup otherwise, no event).
+        self.fresh.invalidate_label(a, bytes, super::copyfresh::Event::PortWrite);
     }
 
     fn clock(&self) -> u64 {
@@ -563,8 +575,12 @@ impl Reader {
     /// recorded GPU work or other pending work of the queue: see `put_words`.
     fn live_words(&mut self, words: Vec<(u64, u32)>) {
         let Some((s, slot)) = self.spine.clone() else {
+            let run = words.iter().map(|w| w.0).min().zip(words.iter().map(|w| w.0).max());
             for (a, v) in words {
                 self.host.wr32(a, v);
+            }
+            if let Some((lo, hi)) = run {
+                self.host.note_cpu_label(lo, hi + 4 - lo);
             }
             return;
         };
@@ -671,6 +687,7 @@ impl Reader {
                     if count == 2 {
                         self.book.note(a + 4);
                     }
+                    self.host.note_cpu_label(a, 4 * count);
                 } else {
                     // The bulk forms: one event after the run, the range the words went to (one dword when there is no increment).
                     self.host.note_cpu_write(a, if no_incr { 4 } else { 4 * count });
@@ -752,8 +769,10 @@ impl Reader {
                     self.live_words(words);
                 } else if wide {
                     self.host.wr64(dst_a, value);
+                    self.host.note_cpu_label(dst_a, 8);
                 } else {
                     self.host.wr32(dst_a, value as u32);
+                    self.host.note_cpu_label(dst_a, 4);
                 }
             }
             0 => {
@@ -801,6 +820,7 @@ impl Reader {
                         self.live_words(vec![(dst, v)]);
                     } else {
                         self.host.wr32(dst, v);
+                        self.host.note_cpu_label(dst, 4);
                     }
                 } else if let Some(l) = &live {
                     // Behind recorded GPU work: in the stream, at its place.
@@ -838,9 +858,13 @@ impl Reader {
                         self.host.wr32(d, v);
                     }
                     // A copy by dword to a destination that moves is a bulk write: one event after the loop. (A destination
-                    // that does not move is one dword written again and again: the label class, the named hole.)
-                    if !daic && dwords != 0 {
-                        self.host.note_cpu_write(dst, 4 * dwords);
+                    // that does not move is one dword written again and again: the label class, asked of the table cheaply.)
+                    if dwords != 0 {
+                        if daic {
+                            self.host.note_cpu_label(dst, 4);
+                        } else {
+                            self.host.note_cpu_write(dst, 4 * dwords);
+                        }
                     }
                 } else {
                     if !self.before_live_cpu_read(src, bytes) {
@@ -856,6 +880,7 @@ impl Reader {
                 let v = if sas { self.regs.by_addr(src as u32) } else { 0 };
                 if daic {
                     self.host.wr32(dst, v);
+                    self.host.note_cpu_label(dst, 4);
                 } else {
                     self.host.fill32(dst, v, (bytes / 4).max(1));
                 }
@@ -926,11 +951,13 @@ impl Reader {
             match data_sel {
                 1 => {
                     self.host.wr32(a, data as u32);
+                    self.host.note_cpu_label(a, 4);
                     self.counts.labels += 1;
                     self.book.note(a);
                 }
                 2 => {
                     self.host.wr64(a, data);
+                    self.host.note_cpu_label(a, 8);
                     self.counts.labels += 1;
                     self.book.note(a);
                 }
@@ -938,6 +965,7 @@ impl Reader {
                 _ => {
                     let t = self.host.clock();
                     self.host.wr64(a, t);
+                    self.host.note_cpu_label(a, 8);
                     self.counts.timestamps += 1;
                 }
             }

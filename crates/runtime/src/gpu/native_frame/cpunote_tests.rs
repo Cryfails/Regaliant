@@ -1,8 +1,9 @@
 //! Tests of the CP executor's CPU effect writes as events of the held-copy table (`Host::note_cpu_write`, `LiveHost::copy`,
-//! `LiveHost::fill32`, the spine's `run_plain`): no game, no GPU. A recording host over a sparse memory for the reader's
+//! `LiveHost::fill32`, the spine's `run_plain`) and of its label-class writes (`Host::note_cpu_label`: asked of the table, an event
+//! only over a held copy; row `L1-trw-0014`): no game, no GPU. A recording host over a sparse memory for the reader's
 //! calls, the live host over a heap buffer and a table of its own for the events, a fake device for the deferred words.
 
-use super::super::copyfresh::{Basis, Cause, Freshness, Since, Source, Verdict};
+use super::super::copyfresh::{self, Basis, Cause, Event, Freshness, Since, Source, Verdict};
 use super::super::reader::Reader;
 use super::super::submit::{Backend, BackendError, CmdId, Cfg, Effect, MAX_QUEUES, Spine, SubmitItem};
 use super::{FlipInfo, Host, LabelBook, LiveCp, LiveHost, SparseHost, StreamWords, Stop};
@@ -58,6 +59,8 @@ enum Call {
     Copy(u64, u64, u64),
     Fill(u64, u32, u64),
     Note(u64, u64),
+    /// A label-class write the host was told of (`note_cpu_label`).
+    Label(u64, u64),
 }
 
 /// A sparse memory whose bulk calls are recorded (`LiveHost::copy` and `fill32` note their own range, `note_cpu_write` is
@@ -65,11 +68,17 @@ enum Call {
 struct Probe {
     mem: SparseHost,
     calls: Mutex<Vec<Call>>,
+    /// The table the notes are events of, when the test wants the verdicts too (what `LiveHost` does with its own).
+    table: Option<&'static Freshness>,
 }
 
 impl Probe {
     fn new() -> Arc<Probe> {
-        Arc::new(Probe { mem: SparseHost::new(), calls: Mutex::new(Vec::new()) })
+        Arc::new(Probe { mem: SparseHost::new(), calls: Mutex::new(Vec::new()), table: None })
+    }
+
+    fn over(t: &'static Freshness) -> Arc<Probe> {
+        Arc::new(Probe { mem: SparseHost::new(), calls: Mutex::new(Vec::new()), table: Some(t) })
     }
 
     fn calls(&self) -> Vec<Call> {
@@ -106,6 +115,15 @@ impl Host for Probe {
     }
     fn note_cpu_write(&self, a: u64, bytes: u64) {
         self.calls.lock().push(Call::Note(a, bytes));
+        if let Some(t) = self.table {
+            t.invalidate(a, bytes, Event::PortWrite);
+        }
+    }
+    fn note_cpu_label(&self, a: u64, bytes: u64) {
+        self.calls.lock().push(Call::Label(a, bytes));
+        if let Some(t) = self.table {
+            t.invalidate_label(a, bytes, Event::PortWrite);
+        }
     }
     fn clock(&self) -> u64 {
         self.mem.clock()
@@ -141,7 +159,10 @@ struct Rig {
 
 impl Rig {
     fn new() -> Rig {
-        let host = Probe::new();
+        Rig::on(Probe::new())
+    }
+
+    fn on(host: Arc<Probe>) -> Rig {
         let reader = Reader::new("gpu-gfx", crate::gpu::GFX, false, host.clone(), Arc::new(LabelBook::default()));
         Rig { host, reader, next: BASE + 0x100_0000 }
     }
@@ -190,11 +211,12 @@ fn write_data_without_increment_notes_the_one_dword_it_writes() {
 }
 
 #[test]
-fn a_label_class_write_data_notes_nothing() {
-    // One dword (with or without increment), and two dwords with increment (a 64-bit value): the named hole (row 0014).
-    for (no_incr, data) in [(false, vec![7u32]), (true, vec![7]), (false, vec![7, 8])] {
-        let (calls, rig) = run(write_data(5, no_incr, DST, &data));
-        assert_eq!(calls, vec![], "no_incr {no_incr}, {} dwords", data.len());
+fn a_label_class_write_data_is_told_as_a_label_and_not_as_a_bulk_run() {
+    // One dword (with or without increment), and two dwords with increment (a 64-bit value): row 0014.
+    for (dst_sel, no_incr, data) in [(5u32, false, vec![7u32]), (5, true, vec![7]), (5, false, vec![7, 8]), (1, false, vec![7]), (2, true, vec![7])] {
+        let (calls, rig) = run(write_data(dst_sel, no_incr, DST, &data));
+        let bytes = if data.len() == 2 { 8 } else { 4 };
+        assert_eq!(calls, vec![Call::Label(DST, bytes)], "destination {dst_sel}, no_incr {no_incr}, {} dwords", data.len());
         assert_eq!(rig.reader.counts.labels, 1);
         assert_eq!(rig.host.mem.get(DST), 7);
     }
@@ -235,11 +257,11 @@ fn dma_data_copy_by_dword_notes_a_destination_that_moves_and_not_one_that_stays(
     let (calls, rig) = run(dma(0, SRC, DST, 16 | SAIC));
     assert_eq!(calls, vec![Call::Note(DST, 16)]);
     assert_eq!(rig.host.mem.get(DST + 12), 1, "the constant source dword went to every place");
-    // Destination constant: one dword written again and again: the label class (the named hole), no note.
+    // Destination constant: one dword written again and again: the label class, told as one dword.
     let (calls, _) = run(dma(0, SRC, DST, 16 | DAIC));
-    assert_eq!(calls, vec![]);
+    assert_eq!(calls, vec![Call::Label(DST, 4)]);
     let (calls, _) = run(dma(0, SRC, DST, 16 | SAIC | DAIC));
-    assert_eq!(calls, vec![]);
+    assert_eq!(calls, vec![Call::Label(DST, 4)]);
     // A run of less than a dword is nothing.
     let (calls, _) = run(dma(0, SRC, DST, 3 | SAIC));
     assert_eq!(calls, vec![]);
@@ -250,9 +272,9 @@ fn dma_data_fill_asks_the_host_for_one_fill_and_a_constant_destination_is_a_dwor
     let (calls, rig) = run(dma(FILL, 0xAB, DST, 64));
     assert_eq!(calls, vec![Call::Fill(DST, 0xAB, 16)]);
     assert_eq!(rig.host.mem.get(DST + 60), 0xAB);
-    // A fill with a constant destination is one dword (the label class): a single write, no fill and no note.
+    // A fill with a constant destination is one dword (the label class): a single write, no fill, told as a label.
     let (calls, rig) = run(dma(FILL, 0xAB, DST, 64 | DAIC));
-    assert_eq!(calls, vec![]);
+    assert_eq!(calls, vec![Call::Label(DST, 4)]);
     assert_eq!(rig.host.mem.get(DST), 0xAB);
 }
 
@@ -298,6 +320,9 @@ impl Backend for Dev {
     }
 }
 
+/// Where `SpineRig::pend` puts its label.
+const PEND: u64 = BASE + 0x7000;
+
 struct SpineRig {
     host: Arc<Probe>,
     spine: Arc<Spine>,
@@ -308,7 +333,10 @@ struct SpineRig {
 
 impl SpineRig {
     fn new() -> SpineRig {
-        let host = Probe::new();
+        SpineRig::on(Probe::new())
+    }
+
+    fn on(host: Arc<Probe>) -> SpineRig {
         let spine = Spine::new(Arc::new(Dev::default()), host.clone(), Cfg::default());
         let slot = spine.attach(crate::gpu::GFX, "gfx").unwrap();
         let mut reader = Reader::new("gpu-gfx", crate::gpu::GFX, false, host.clone(), Arc::new(LabelBook::default()));
@@ -318,7 +346,12 @@ impl SpineRig {
 
     /// A pending end-of-pipe effect ahead of everything the reader writes next: its words are deferred behind it.
     fn pend(&self) {
-        self.spine.release(self.slot, vec![Effect::Label { addr: BASE + 0x7000, value: 1, wide: false }]).unwrap();
+        self.spine.release(self.slot, vec![Effect::Label { addr: PEND, value: 1, wide: false }]).unwrap();
+    }
+
+    /// What the host was told, without the pending effect's own label.
+    fn calls(&self) -> Vec<Call> {
+        self.host.calls().into_iter().filter(|c| *c != Call::Label(PEND, 4)).collect()
     }
 
     fn run(&mut self, words: &[u32]) {
@@ -341,10 +374,10 @@ fn deferred_bulk_words_are_noted_when_they_are_written_and_not_before() {
     r.pend();
     r.run(&write_data(5, false, DST, &[11, 12, 13, 14]));
     assert_eq!(r.host.mem.get(DST), 0, "the words wait behind the pending effect");
-    assert_eq!(r.host.calls(), vec![], "no event until the memory changes");
+    assert_eq!(r.calls(), vec![], "no event until the memory changes");
     r.finish();
     assert_eq!(r.host.mem.get(DST + 12), 14);
-    assert_eq!(r.host.calls(), vec![Call::Note(DST, 16)], "one event for the run, after the write");
+    assert_eq!(r.calls(), vec![Call::Note(DST, 16)], "one event for the run, after the write");
 }
 
 #[test]
@@ -352,18 +385,18 @@ fn bulk_words_written_at_once_by_a_queue_are_noted_once() {
     let mut r = SpineRig::new();
     r.run(&write_data(5, false, DST, &[11, 12, 13]));
     assert_eq!(r.host.mem.get(DST + 8), 13);
-    assert_eq!(r.host.calls(), vec![Call::Note(DST, 12)]);
+    assert_eq!(r.calls(), vec![Call::Note(DST, 12)]);
     // No increment: the one dword.
     let mut r = SpineRig::new();
     r.pend();
     r.run(&write_data(5, true, DST, &[5, 6, 7]));
     r.finish();
     assert_eq!(r.host.mem.get(DST), 7);
-    assert_eq!(r.host.calls(), vec![Call::Note(DST, 4)]);
+    assert_eq!(r.calls(), vec![Call::Note(DST, 4)]);
 }
 
 #[test]
-fn label_class_words_of_a_queue_note_nothing_written_at_once_or_deferred() {
+fn label_class_words_of_a_queue_are_told_as_labels_written_at_once_or_deferred() {
     for pend in [false, true] {
         for (no_incr, data) in [(false, vec![7u32]), (true, vec![7]), (false, vec![7, 8])] {
             let mut r = SpineRig::new();
@@ -373,7 +406,8 @@ fn label_class_words_of_a_queue_note_nothing_written_at_once_or_deferred() {
             r.run(&write_data(5, no_incr, DST, &data));
             r.finish();
             assert_eq!(r.host.mem.get(DST), 7, "pend {pend} no_incr {no_incr}");
-            assert_eq!(r.host.calls(), vec![], "pend {pend} no_incr {no_incr} {} dwords", data.len());
+            let bytes = if data.len() == 2 { 8 } else { 4 };
+            assert_eq!(r.calls(), vec![Call::Label(DST, bytes)], "pend {pend} no_incr {no_incr} {} dwords", data.len());
         }
     }
 }
@@ -390,7 +424,7 @@ fn the_words_of_a_copy_data_immediate_a_cpu_effect_writes_are_the_label_class() 
     r.finish();
     assert_eq!(*live.ops.lock(), vec!["words", "cpu_words"]);
     assert_eq!(r.host.mem.get(DST), 0xAAAA, "the CPU effect wrote them");
-    assert_eq!(r.host.calls(), vec![]);
+    assert_eq!(r.calls(), vec![Call::Label(DST, 8)], "a label class run: told as a label, not as a bulk run");
 }
 
 /// A live engine's CP interface that records every operation in the stream.
@@ -434,7 +468,7 @@ fn packets_recorded_into_the_stream_note_nothing() {
     r.run(&dma(FILL, 9, DST + 0x200, 64));
     r.finish();
     assert_eq!(*live.ops.lock(), vec!["words", "copy", "fill"]);
-    assert_eq!(r.host.calls(), vec![], "the host copied, filled and noted nothing");
+    assert_eq!(r.calls(), vec![], "the host copied, filled and noted nothing");
     assert_eq!(r.host.mem.get(DST), 0, "the CPU wrote none of it");
 }
 
@@ -450,7 +484,7 @@ fn a_run_the_stream_took_in_part_notes_only_the_words_the_cpu_wrote() {
     assert_eq!(*live.ops.lock(), vec!["words", "cpu_words"]);
     assert_eq!(r.host.mem.get(DST), 0, "the stream's words are not written by the CPU");
     assert_eq!(r.host.mem.get(DST + 8), 3);
-    assert_eq!(r.host.calls(), vec![Call::Note(DST + 8, 8)]);
+    assert_eq!(r.calls(), vec![Call::Note(DST + 8, 8)]);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -556,4 +590,420 @@ fn a_copy_over_a_held_surface_retires_it_and_a_copy_elsewhere_changes_nothing() 
     assert_eq!(t.reuse(again, RO), Verdict::Fresh);
     host.fill32(b + 0x210, 3, 4);
     assert_eq!(t.reuse(again, RO), Verdict::Rebuild(Cause::Event));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Label-class writes (row L1-trw-0014): every form is told at its real writer; the table makes an event only over a held copy
+// ---------------------------------------------------------------------------------------------
+
+/// COPY_DATA: source select, destination select, 64-bit, the source value or address, the destination address.
+fn copy_data(src: u32, dst: u32, wide: bool, src_v: u64, dst_a: u64) -> Vec<u32> {
+    pkt(op::COPY_DATA, &[src | (dst << 8) | ((wide as u32) << 16), lo(src_v), hi(src_v), lo(dst_a), hi(dst_a)])
+}
+
+/// RELEASE_MEM: the data select (1 a 32-bit label, 2 a 64-bit label, 3 and 4 the GPU clock) with no interrupt.
+fn release_mem(data_sel: u32, a: u64, data: u64) -> Vec<u32> {
+    pkt(op::RELEASE_MEM, &[0, data_sel << 29, lo(a), hi(a), lo(data), hi(data), 0])
+}
+
+/// Every label form a CP effect writes on the CPU with no spine: the packet, and the guest bytes it writes.
+fn label_forms() -> Vec<(&'static str, Vec<u32>, (u64, u64))> {
+    let d = DST;
+    let mut v = vec![
+        ("write_data one dword", write_data(5, false, d, &[7]), (d, 4)),
+        ("write_data one dword, no increment", write_data(5, true, d, &[7]), (d, 4)),
+        ("write_data 64-bit pair", write_data(5, false, d, &[7, 8]), (d, 8)),
+        ("write_data one dword, destination 1", write_data(1, false, d, &[7]), (d, 4)),
+        ("write_data one dword, destination 2", write_data(2, false, d, &[7]), (d, 4)),
+        ("dma_data copy by dword, constant destination", dma(0, SRC, d, 16 | DAIC), (d, 4)),
+        ("dma_data copy, constant source and destination", dma(0, SRC, d, 16 | SAIC | DAIC), (d, 4)),
+        ("dma_data fill, constant destination", dma(FILL, 0xAB, d, 64 | DAIC), (d, 4)),
+        ("dma_data register source, constant destination", dma(1 << 29, 0, d, 16 | DAIC), (d, 4)),
+    ];
+    // COPY_DATA of every source the executor runs (register 0, memory 1 and 2, immediate 5, the clock 9), 32 and 64 bits, to memory 1, 2, 5.
+    for (name, src, src_v) in [("register", 0u32, 0x1234u64), ("memory 1", 1, SRC), ("memory 2", 2, SRC), ("immediate", 5, 0x77), ("clock", 9, 0)] {
+        for (wide, bytes) in [(false, 4u64), (true, 8)] {
+            for dst in [1u32, 2, 5] {
+                let n: &'static str = Box::leak(format!("copy_data {name} -> destination {dst}, {} bits", bytes * 8).into_boxed_str());
+                v.push((n, copy_data(src, dst, wide, src_v, d), (d, bytes)));
+            }
+        }
+    }
+    // RELEASE_MEM: the 32-bit label, the 64-bit label, and the GPU clock written as data selects 3 and 4.
+    for (sel, bytes) in [(1u32, 4u64), (2, 8), (3, 8), (4, 8)] {
+        let n: &'static str = Box::leak(format!("release_mem data select {sel}").into_boxed_str());
+        v.push((n, release_mem(sel, d, 0xCAFE_F00D), (d, bytes)));
+    }
+    v
+}
+
+/// A held copy over the page `DST` is in, and one far away.
+fn held(t: &Freshness) -> (copyfresh::CopyId, copyfresh::CopyId) {
+    let near = t.insert_copy(&[(DST & !0xFFF, 0x1000)], t.stamp(), Basis::ReadOnlyPages);
+    let far = t.insert_copy(&[(0x6c00_0000_0000, 0x1000)], t.stamp(), Basis::ReadOnlyPages);
+    (near, far)
+}
+
+#[test]
+fn each_label_form_over_a_held_copy_invalidates_it_with_an_event_of_exactly_the_word() {
+    for (name, packet, (a, bytes)) in label_forms() {
+        let t = table();
+        let (near, far) = held(t);
+        let mut rig = Rig::on(Probe::over(t));
+        rig.host.mem.put(SRC, &[1, 2, 3, 4]);
+        rig.run(&packet);
+        assert_eq!(t.reuse(near, RO), Verdict::Rebuild(Cause::Event), "{name}");
+        assert_eq!(t.reuse(far, RO), Verdict::Fresh, "{name}");
+        assert_eq!(events(t), vec![(a, a + bytes)], "{name}: one event, the bytes the packet wrote");
+        assert_eq!(t.label_counts(), (1, 0), "{name}");
+    }
+}
+
+#[test]
+fn each_label_form_elsewhere_inserts_nothing() {
+    for (name, packet, _) in label_forms() {
+        let t = table();
+        // The only held copies are far from the word.
+        let far = t.insert_copy(&[(0x6c00_0000_0000, 0x2000)], t.stamp(), Basis::ReadOnlyPages);
+        let mut rig = Rig::on(Probe::over(t));
+        rig.host.mem.put(SRC, &[1, 2, 3, 4]);
+        rig.run(&packet);
+        assert_eq!(t.reuse(far, RO), Verdict::Fresh, "{name}");
+        assert_eq!(events(t), vec![], "{name}: no event");
+        assert_eq!(t.cost().0, 0, "{name}: no interval insert");
+        assert_eq!(t.latest(), 0, "{name}: no cursor sees news");
+        assert_eq!(t.label_counts(), (0, 1), "{name}: one skipped write");
+        assert!(rig.host.calls().iter().all(|c| matches!(c, Call::Label(..))), "{name}: told as a label, never as a bulk run");
+    }
+}
+
+#[test]
+fn each_label_form_a_queue_writes_is_an_event_over_a_held_copy_and_none_elsewhere() {
+    // Written at once and deferred behind a pending effect: the completion pass is the writer. The pending effect's own label is the
+    // 4 bytes at PEND (a label too: a miss here, since nothing is held over it).
+    let forms: Vec<(&str, Vec<u32>, (u64, u64))> = vec![
+        ("write_data one dword", write_data(5, false, DST, &[7]), (DST, 4)),
+        ("write_data one dword, no increment", write_data(5, true, DST, &[7]), (DST, 4)),
+        ("write_data 64-bit pair", write_data(5, false, DST, &[7, 8]), (DST, 8)),
+        ("release_mem 32-bit label", release_mem(1, DST, 5), (DST, 4)),
+        ("release_mem 64-bit label", release_mem(2, DST, 5), (DST, 8)),
+        ("release_mem clock, select 3", release_mem(3, DST, 0), (DST, 8)),
+        ("release_mem clock, select 4", release_mem(4, DST, 0), (DST, 8)),
+    ];
+    for pend in [false, true] {
+        for (name, packet, (a, bytes)) in &forms {
+            // Over a held copy.
+            let t = table();
+            let (near, far) = held(t);
+            let mut r = SpineRig::on(Probe::over(t));
+            if pend {
+                r.pend();
+            }
+            r.run(packet);
+            r.finish();
+            assert_eq!(t.reuse(near, RO), Verdict::Rebuild(Cause::Event), "{name}, pend {pend}");
+            assert_eq!(t.reuse(far, RO), Verdict::Fresh, "{name}, pend {pend}");
+            let ev = events(t);
+            assert_eq!(ev.last(), Some(&(*a, a + bytes)), "{name}, pend {pend}: the event is the bytes written");
+            assert_eq!(ev.len(), 1, "{name}, pend {pend}: one event for the one word (the pending label is a miss)");
+            // Elsewhere.
+            let t = table();
+            let far = t.insert_copy(&[(0x6c00_0000_0000, 0x2000)], t.stamp(), Basis::ReadOnlyPages);
+            let mut r = SpineRig::on(Probe::over(t));
+            if pend {
+                r.pend();
+            }
+            r.run(packet);
+            r.finish();
+            assert_eq!(t.reuse(far, RO), Verdict::Fresh, "{name}, pend {pend}");
+            assert_eq!((events(t), t.cost().0), (vec![], 0), "{name}, pend {pend}: nothing inserted");
+        }
+    }
+}
+
+#[test]
+fn a_label_class_run_the_cpu_writes_for_a_live_queue_is_asked_cheaply_too() {
+    // COPY_DATA immediate and a constant-destination DMA fill behind pending work of a live queue whose stream takes none of them.
+    for (name, packet, bytes) in [
+        ("copy_data immediate, 64 bits", pkt(op::COPY_DATA, &[5 | (5 << 8) | (1 << 16), 0xAAAA, 0xBBBB, lo(DST), hi(DST)]), 8u64),
+        ("copy_data immediate, 32 bits", pkt(op::COPY_DATA, &[5 | (5 << 8), 0xAAAA, 0, lo(DST), hi(DST)]), 4),
+        ("dma_data fill, constant destination", dma(FILL, 0xAB, DST, 64 | DAIC), 4),
+    ] {
+        let t = table();
+        let (near, far) = held(t);
+        let mut r = SpineRig::on(Probe::over(t));
+        r.reader.live = Some(Arc::new(StreamAll { recorded: 0, ops: Mutex::new(Vec::new()) }));
+        r.pend();
+        r.run(&packet);
+        r.finish();
+        assert_eq!(t.reuse(near, RO), Verdict::Rebuild(Cause::Event), "{name}");
+        assert_eq!(t.reuse(far, RO), Verdict::Fresh, "{name}");
+        assert_eq!(events(t).last(), Some(&(DST, DST + bytes)), "{name}");
+    }
+}
+
+#[test]
+fn a_label_form_that_writes_no_guest_memory_tells_nothing() {
+    // A register destination, a destination outside memory, a release with no data (select 0) and one with the GDS data selects.
+    let mut rig = Rig::new();
+    rig.run(&copy_data(5, 0, false, 5, 0x2000));
+    rig.run(&release_mem(0, DST, 1));
+    rig.run(&release_mem(5, DST, 1));
+    rig.run(&release_mem(6, DST, 1));
+    rig.run(&write_data(0, false, DST, &[1]));
+    assert_eq!(rig.host.calls(), vec![]);
+    let mut rig = Rig::new();
+    rig.host.mem.set_limits(u64::MAX, BASE + 0x1000_0000);
+    rig.run(&copy_data(5, 5, false, 5, BASE + 0x2000_0000));
+    rig.run(&release_mem(1, BASE + 0x2000_0000, 1));
+    rig.run(&dma(FILL, 1, BASE + 0x2000_0000, 8 | DAIC));
+    assert_eq!(rig.host.calls(), vec![]);
+}
+
+#[test]
+fn the_bulk_forms_note_as_before_and_ask_no_label_question() {
+    // Must change nothing: more than two dwords, no increment with two, a DMA copy that moves, a DMA fill of more than one dword.
+    for (name, packet, note) in [
+        ("write_data four dwords", write_data(5, false, DST, &[1, 2, 3, 4]), (DST, 16u64)),
+        ("write_data two dwords, no increment", write_data(5, true, DST, &[1, 2]), (DST, 4)),
+        ("dma_data copy by dword to a moving destination", dma(0, SRC, DST, 16 | SAIC), (DST, 16)),
+    ] {
+        let t = table();
+        let mut rig = Rig::on(Probe::over(t));
+        rig.host.mem.put(SRC, &[1, 2, 3, 4]);
+        rig.run(&packet);
+        assert_eq!(rig.host.calls(), vec![Call::Note(note.0, note.1)], "{name}");
+        assert_eq!(events(t), vec![(note.0, note.0 + note.1)], "{name}: an event with no copy held at all");
+        assert_eq!(t.label_counts(), (0, 0), "{name}: never asked as a label");
+    }
+    let t = table();
+    let mut rig = Rig::on(Probe::over(t));
+    rig.run(&dma(FILL, 0xAB, DST, 64));
+    assert_eq!(rig.host.calls(), vec![Call::Fill(DST, 0xAB, 16)]);
+    // On a queue: deferred bulk words stay one note of the run.
+    let t = table();
+    let mut r = SpineRig::on(Probe::over(t));
+    r.pend();
+    r.run(&write_data(5, false, DST, &[1, 2, 3]));
+    r.finish();
+    assert_eq!(r.calls(), vec![Call::Note(DST, 12)]);
+    assert_eq!(t.label_counts(), (0, 1), "only the pending effect's own label was asked");
+}
+
+// ---------------------------------------------------------------------------------------------
+// The table's question: held granules, hits, misses, the registration window
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn a_label_is_an_event_only_when_a_held_copy_covers_a_granule_of_it() {
+    let t = table();
+    let b = 0x7000_0000_0000u64;
+    let id = t.insert_copy(&[(b + 0x1100, 0x200)], t.stamp(), Basis::ReadOnlyPages);
+    // On the copy's bytes, at its edges, and across its first byte from the granule before.
+    for (a, n) in [(b + 0x1100, 4u64), (b + 0x12FC, 4), (b + 0x1180, 8)] {
+        let t = table();
+        let id = t.insert_copy(&[(b + 0x1100, 0x200)], t.stamp(), Basis::ReadOnlyPages);
+        assert!(t.invalidate_label(a, n, Event::PortWrite), "{a:#x}");
+        assert_eq!(t.reuse(id, RO), Verdict::Rebuild(Cause::Event), "{a:#x}");
+    }
+    // In the same 4 KiB granule but not on its bytes: the table is asked and an event is made, the copy stays fresh (the event is exactly the word).
+    assert!(t.invalidate_label(b + 0x1010, 4, Event::PortWrite));
+    assert_eq!(t.reuse(id, RO), Verdict::Fresh);
+    assert_eq!(events(t), vec![(b + 0x1010, b + 0x1014)]);
+    // In the next granule: no event. Zero bytes: nothing at all.
+    assert!(!t.invalidate_label(b + 0x2000, 4, Event::PortWrite));
+    assert!(!t.invalidate_label(b + 0x1100, 0, Event::PortWrite));
+    assert_eq!(events(t).len(), 1);
+    assert_eq!(t.label_counts(), (1, 1));
+    // A word that crosses into the held granule from the one before.
+    let t = table();
+    let id = t.insert_copy(&[(b + 0x1100, 0x200)], t.stamp(), Basis::ReadOnlyPages);
+    assert!(t.invalidate_label(b + 0x0FFE, 4, Event::PortWrite));
+    assert_eq!(t.reuse(id, RO), Verdict::Fresh, "it touched the granule, not the copy's bytes");
+}
+
+#[test]
+fn held_granules_are_counted_per_copy_and_leave_with_the_copy() {
+    let t = table();
+    let b = 0x7100_0000_0000u64;
+    assert_eq!(t.held_granules(), 0);
+    let one = t.insert_copy(&[(b, 0x2000)], t.stamp(), Basis::ReadOnlyPages);
+    let two = t.insert_copy(&[(b + 0x1000, 0x2000)], t.stamp(), Basis::ReadOnlyPages);
+    assert_eq!(t.held_granules(), 3, "granules b, b+0x1000 (both copies), b+0x2000");
+    t.release(one);
+    assert!(t.invalidate_label(b + 0x1800, 4, Event::PortWrite), "still covered by the second copy");
+    assert!(!t.invalidate_label(b + 0x80, 4, Event::PortWrite), "the first copy's own granule is gone");
+    t.release(two);
+    assert_eq!(t.held_granules(), 0);
+    assert!(!t.invalidate_label(b + 0x1800, 4, Event::PortWrite));
+    t.release(two);
+    assert_eq!(t.held_granules(), 0, "a copy released twice changes nothing");
+    // A copy of no bytes holds nothing.
+    let nil = t.insert_copy(&[(b, 0)], t.stamp(), Basis::ReadOnlyPages);
+    assert_eq!(t.held_granules(), 0);
+    t.release(nil);
+}
+
+#[test]
+fn a_label_that_missed_before_a_copy_was_held_makes_that_copy_stale_when_it_could_have_read_it() {
+    let b = 0x7200_0000_0000u64;
+    // The registration window: the stamp, the bytes read, a label written, the copy held.
+    let t = table();
+    let s = t.stamp();
+    assert!(!t.invalidate_label(b + 0x40, 4, Event::PortWrite), "no copy yet: a miss");
+    let (id, gap) = t.hold(&[(b, 0x1000)], s, Basis::ReadOnlyPages);
+    assert!(gap);
+    assert_eq!(t.reuse(id, RO), Verdict::Rebuild(Cause::Event), "never fresh");
+    // A miss over other bytes does not touch it.
+    let t = table();
+    let s = t.stamp();
+    t.invalidate_label(b + 0x2040, 4, Event::PortWrite);
+    let (id, gap) = t.hold(&[(b, 0x1000)], s, Basis::ReadOnlyPages);
+    assert!(!gap);
+    assert_eq!(t.reuse(id, RO), Verdict::Fresh);
+    // A miss before the stamp, with an event between, is older than the copy: not a gap. (A miss numbered the same as the stamp is
+    // taken as after it: the safe side.)
+    let t = table();
+    t.invalidate_label(b + 0x40, 4, Event::PortWrite);
+    t.invalidate(0x1000, 4, Event::PortWrite);
+    let (_, gap) = t.hold(&[(b, 0x1000)], t.stamp(), Basis::ReadOnlyPages);
+    assert!(!gap);
+    let t = table();
+    t.invalidate_label(b + 0x40, 4, Event::PortWrite);
+    let (_, gap) = t.hold(&[(b, 0x1000)], t.stamp(), Basis::ReadOnlyPages);
+    assert!(gap, "no event separates the miss from the stamp");
+    // Once held, a label over it is an event and the copy is judged by the log as any other.
+    let t = table();
+    let (id, gap) = t.hold(&[(b, 0x1000)], t.stamp(), Basis::ReadOnlyPages);
+    assert!(!gap);
+    assert!(t.invalidate_label(b + 0x40, 4, Event::PortWrite));
+    assert_eq!(t.reuse(id, RO), Verdict::Rebuild(Cause::Event));
+}
+
+#[test]
+fn a_ring_that_dropped_misses_since_a_stamp_makes_a_copy_registered_with_it_stale() {
+    let b = 0x7300_0000_0000u64;
+    let t = table();
+    let s = t.stamp();
+    for i in 0..(copyfresh::MISSES_MAX as u64 + 8) {
+        // Distinct words far from the copy: the ring fills and drops its oldest.
+        t.invalidate_label(0x7400_0000_0000 + 8 * i, 4, Event::PortWrite);
+    }
+    let (_, gap) = t.hold(&[(b, 0x1000)], s, Basis::ReadOnlyPages);
+    assert!(gap, "the ring cannot say it was not touched");
+    // A stamp taken after an event that came after the drops is newer than everything dropped.
+    t.invalidate(0x10, 4, Event::PortWrite);
+    let (_, gap) = t.hold(&[(b, 0x1000)], t.stamp(), Basis::ReadOnlyPages);
+    assert!(!gap);
+    // The same word written again and again is one slot, not a ring full.
+    let t = table();
+    for _ in 0..(3 * copyfresh::MISSES_MAX) {
+        t.invalidate_label(0x7500_0000_0000, 4, Event::PortWrite);
+    }
+    let (_, gap) = t.hold(&[(b, 0x1000)], 0, Basis::ReadOnlyPages);
+    assert!(!gap);
+    assert_eq!(t.label_counts(), (0, 3 * copyfresh::MISSES_MAX as u64));
+}
+
+#[test]
+fn the_cost_of_a_label_write_is_a_lookup_on_a_miss_and_an_insert_on_a_hit() {
+    let t = table();
+    let b = 0x7600_0000_0000u64;
+    t.insert_copy(&[(b, 0x4000)], t.stamp(), Basis::ReadOnlyPages);
+    let (i0, _) = t.cost();
+    for i in 0..1000u64 {
+        t.invalidate_label(0x7700_0000_0000 + 8 * (i % 7), 8, Event::PortWrite);
+    }
+    assert_eq!(t.cost().0 - i0, 0, "1000 label writes elsewhere: no interval insert");
+    assert_eq!(t.latest(), 0, "and no cursor wakes");
+    for i in 0..10u64 {
+        t.invalidate_label(b + 8 * i, 8, Event::PortWrite);
+    }
+    assert_eq!(t.cost().0 - i0, 10, "ten over the copy: one insert each");
+    assert_eq!(t.label_counts(), (10, 1000));
+    // The measured time of each (a debug build: only the order of the two matters).
+    let n = 20_000u64;
+    let t0 = Instant::now();
+    for i in 0..n {
+        t.invalidate_label(0x7700_0000_0000 + 8 * (i % 7), 8, Event::PortWrite);
+    }
+    let miss = t0.elapsed();
+    let t0 = Instant::now();
+    for i in 0..n {
+        t.invalidate_label(b + 8 * (i % 512), 8, Event::PortWrite);
+    }
+    let hit = t0.elapsed();
+    eprintln!("label write cost, debug build: miss {} ns, hit {} ns", miss.as_nanos() as u64 / n, hit.as_nanos() as u64 / n);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The live host, and the store's cursor that holds its pure copies
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn live_host_labels_are_events_over_a_held_copy_and_a_fill_of_one_dword_is_a_label() {
+    let t = table();
+    let host = LiveHost::with_table(t);
+    let mut mem = vec![0u8; 0x3000];
+    let a = (mem.as_mut_ptr() as u64 + 0xFFF) & !0xFFF;
+    let off = (a - mem.as_ptr() as u64) as usize;
+    let id = t.insert_copy(&[(a + 0x100, 0x40)], t.stamp(), Basis::ReadOnlyPages);
+    // Elsewhere (the next granule): nothing. Over the copy: one event, the word.
+    host.note_cpu_label(a + 0x1000, 4);
+    assert_eq!(events(t), vec![]);
+    assert_eq!(t.reuse(id, RO), Verdict::Fresh);
+    host.note_cpu_label(a + 0x110, 8);
+    assert_eq!(events(t), vec![(a + 0x110, a + 0x118)]);
+    assert_eq!(t.reuse(id, RO), Verdict::Rebuild(Cause::Event));
+    // A fill of one dword is a label (written, then asked); of two or more a bulk event whatever is held; of none nothing.
+    let t = table();
+    let host = LiveHost::with_table(t);
+    let id = t.insert_copy(&[(a + 0x100, 0x40)], t.stamp(), Basis::ReadOnlyPages);
+    host.fill32(a + 0x1000, 9, 1);
+    assert_eq!(events(t), vec![]);
+    host.fill32(a + 0x2000, 9, 0);
+    host.fill32(a + 0x2000, 9, 2);
+    assert_eq!(events(t), vec![(a + 0x2000, a + 0x2008)], "two dwords: the bulk event, with no question asked");
+    host.fill32(a + 0x120, 7, 1);
+    assert_eq!(t.reuse(id, RO), Verdict::Rebuild(Cause::Event));
+    assert_eq!(&mem[off + 0x120..off + 0x124], &7u32.to_ne_bytes(), "written before it is told");
+    assert_eq!(t.label_counts(), (1, 1));
+}
+
+#[test]
+fn a_cursor_holds_its_pure_copy_so_a_label_over_it_is_stale_and_one_elsewhere_is_not() {
+    use super::super::streamnote::Cursor;
+    let t = table();
+    let host = LiveHost::with_table(t);
+    let mut c = Cursor::over(t);
+    let b = 0x7800_0000_0000u64;
+    let ranges = [(b + 0x100, 0x400u64), (b + 0x9000, 0x100)];
+    // The store stamps before it reads the bytes, then makes the copy.
+    c.born_now(b);
+    let stamp = c.born_of(b);
+    // The first judgement holds it (the registration window is checked there).
+    assert!(!c.hold(b, &ranges));
+    assert!(!c.hold(b, &ranges), "idempotent");
+    assert_eq!(t.held(), 1);
+    host.note_cpu_label(b + 0x5000, 4);
+    assert!(!c.changed_since(&ranges, stamp), "a fence word elsewhere is no news");
+    host.note_cpu_label(b + 0x9040, 4);
+    assert!(c.changed_since(&ranges, stamp), "a label over the second range");
+    // A new copy at the base lets the old registration go; pruning does too.
+    c.born_now(b);
+    assert_eq!(t.held(), 0);
+    c.hold(b, &ranges);
+    assert_eq!(t.held(), 1);
+    c.prune(&|_| false);
+    assert_eq!(t.held(), 0);
+    // A label that landed between the stamp and the first judgement: stale at that judgement, never fresh.
+    let mut c = Cursor::over(t);
+    c.born_now(b);
+    host.note_cpu_label(b + 0x120, 4);
+    assert!(c.hold(b, &ranges));
+    // Dropping the cursor releases what it held; a copy of no known extent is not held.
+    assert_eq!(t.held(), 1);
+    assert!(!c.hold(b + 0x10_0000, &[]));
+    drop(c);
+    assert_eq!(t.held(), 0);
 }

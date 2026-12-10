@@ -901,11 +901,16 @@ impl Spine {
                 self.hist_note_batch(slot, batch, a, v, wide, rseq, acc);
                 acc.label_writes += 1;
             }
-            // A bulk packet's words the CPU wrote: one event for the run, after the last of them (the words are consecutive, or
-            // all at one address when the packet has no increment).
-            if *note && !*gpu {
+            // The words the CPU wrote: one event for the run, after the last of them (the words are consecutive, or all at one
+            // address when the packet has no increment). A bulk packet's run is an event; any other words (a label: one dword, a
+            // 64-bit pair, a COPY_DATA immediate, a constant-destination DMA_DATA dword) ask the table cheaply (`note_cpu_label`).
+            if !*gpu {
                 if let (Some(lo), Some(hi)) = (words.iter().map(|w| w.0).min(), words.iter().map(|w| w.0).max()) {
-                    self.host.note_cpu_write(lo, hi + 4 - lo);
+                    if *note {
+                        self.host.note_cpu_write(lo, hi + 4 - lo);
+                    } else {
+                        self.host.note_cpu_label(lo, hi + 4 - lo);
+                    }
                 }
             }
         }
@@ -1197,6 +1202,7 @@ impl Spine {
                 } else {
                     self.host.wr32(*addr, *value as u32);
                 }
+                self.host.note_cpu_label(*addr, if *wide { 8 } else { 4 });
                 let v = if *wide { *value } else { *value as u32 as u64 };
                 crate::heapprobe::word_write(crate::heapprobe::WordStage::Written { gpu: false }, *addr, v, slot, batch);
                 self.hist_note_batch(slot, batch, *addr, v, *wide, rseq, acc);
@@ -1208,6 +1214,7 @@ impl Spine {
             }
             Effect::Stamp { addr } => {
                 self.host.wr64(*addr, self.host.clock());
+                self.host.note_cpu_label(*addr, 8);
                 acc.timestamps += 1;
                 late(acc);
             }

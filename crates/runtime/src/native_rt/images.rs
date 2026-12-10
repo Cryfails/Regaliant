@@ -3082,6 +3082,19 @@ impl Reg {
         (self.written_at.get(k).copied(), self.written.get(k).copied())
     }
 
+    /// The executor's image behind heap index `i`'s view (`storage`: a storage view's) and its
+    /// key: the T# registered there, resolved (the upscalers' inputs and outputs, found by a
+    /// record's handles).
+    pub fn image_at(&self, i: u32, storage: bool) -> Option<(ImageKey, &::native::exec::NImage)> {
+        if i == 0 {
+            return None;
+        }
+        let (raw, _) = self.registered(i, storage)?;
+        let k = Images::key_of(&Tsharp::decode(&raw))?;
+        let rk = self.resolved(&k);
+        self.images.get(&rk).map(|img| (rk, &img.n))
+    }
+
     /// The class of the view registered at heap index `i` (`exec::Run::image_classes`).
     pub fn view_class(&self, i: u32, storage: bool) -> Option<NumClass> {
         if i == 0 {

@@ -1,0 +1,120 @@
+//! The vendors' libraries: each loaded from the upscalers folder by its full path (the libraries
+//! it loads in turn found beside it), and only once its Authenticode signature verifies and its
+//! signer is its vendor (`signer`). `DS_UPSCALER_UNSIGNED=1` skips the check, for development
+//! copies only.
+
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use windows_sys::Win32::Foundation::HMODULE;
+
+/// A loaded library, kept for the run (never freed: its contexts and the driver's work may still
+/// use it at exit).
+pub struct Lib {
+    h: HMODULE,
+    pub path: PathBuf,
+    /// Its signer's name (or why it was not checked).
+    pub signer: String,
+}
+
+// SAFETY: a module handle is a process-wide value; the library's functions are called under
+// each SDK's own rules.
+unsafe impl Send for Lib {}
+unsafe impl Sync for Lib {}
+
+fn wide(p: &Path) -> Vec<u16> {
+    p.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+}
+
+impl Lib {
+    /// `path` loaded if its signer's name holds one of `vendors` (each a part of the name, as
+    /// "NVIDIA Corporation" holds "NVIDIA").
+    pub fn load(path: &Path, vendors: &[&str]) -> Result<Lib, String> {
+        if !path.is_file() {
+            return Err(format!("{} is not there", path.display()));
+        }
+        let signer = if std::env::var("DS_UPSCALER_UNSIGNED").ok().as_deref() == Some("1") {
+            "not checked (DS_UPSCALER_UNSIGNED=1)".to_string()
+        } else {
+            let who = signer(path)?;
+            if !vendors.iter().any(|v| who.contains(v)) {
+                return Err(format!("{} is signed by {who}, not by {}", path.display(), vendors.join(" or ")));
+            }
+            who
+        };
+        use windows_sys::Win32::System::LibraryLoader::{LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
+        let w = wide(path);
+        // SAFETY: a NUL-terminated wide path; the library's own initialization runs here.
+        let h = unsafe { LoadLibraryExW(w.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
+        if h.is_null() {
+            // SAFETY: reads this thread's last error.
+            let e = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+            return Err(format!("{} could not be loaded (Windows error {e})", path.display()));
+        }
+        Ok(Lib { h, path: path.to_path_buf(), signer })
+    }
+
+    /// The function `name` as the function pointer type `F` (the caller's declaration must be
+    /// the library's).
+    pub fn sym<F: Copy>(&self, name: &str) -> Result<F, String> {
+        assert_eq!(std::mem::size_of::<F>(), std::mem::size_of::<usize>());
+        let c = std::ffi::CString::new(name).map_err(|e| e.to_string())?;
+        // SAFETY: a NUL-terminated name in a loaded module.
+        let p = unsafe { windows_sys::Win32::System::LibraryLoader::GetProcAddress(self.h, c.as_ptr() as *const u8) };
+        match p {
+            // SAFETY: F is a function pointer type of the pointer's size (asserted above).
+            Some(f) => Ok(unsafe { std::mem::transmute_copy::<_, F>(&f) }),
+            None => Err(format!("{} has no {name}", self.path.display())),
+        }
+    }
+}
+
+/// The name of the signer of `path`'s Authenticode signature, once WinVerifyTrust finds the
+/// signature valid and its chain trusted (no revocation check: offline PCs play too).
+pub fn signer(path: &Path) -> Result<String, String> {
+    use windows_sys::Win32::Security::Cryptography::{CERT_NAME_SIMPLE_DISPLAY_TYPE, CertGetNameStringW};
+    use windows_sys::Win32::Security::WinTrust::{
+        WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0, WINTRUST_FILE_INFO, WTD_CHOICE_FILE, WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
+        WTHelperGetProvSignerFromChain, WTHelperProvDataFromStateData, WinVerifyTrust,
+    };
+    let w = wide(path);
+    let mut file = WINTRUST_FILE_INFO { cbStruct: std::mem::size_of::<WINTRUST_FILE_INFO>() as u32, pcwszFilePath: w.as_ptr(), ..Default::default() };
+    let mut data = WINTRUST_DATA {
+        cbStruct: std::mem::size_of::<WINTRUST_DATA>() as u32,
+        dwUIChoice: WTD_UI_NONE,
+        fdwRevocationChecks: WTD_REVOKE_NONE,
+        dwUnionChoice: WTD_CHOICE_FILE,
+        Anonymous: WINTRUST_DATA_0 { pFile: &mut file },
+        dwStateAction: WTD_STATEACTION_VERIFY,
+        ..Default::default()
+    };
+    let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    // SAFETY: the structures above live through both calls; the state is closed below.
+    let r = unsafe { WinVerifyTrust(std::ptr::null_mut(), &mut action, &mut data as *mut _ as *mut core::ffi::c_void) };
+    let mut name = None;
+    if r == 0 {
+        // SAFETY: the provider data of the verification just made, read before it is closed.
+        unsafe {
+            let pd = WTHelperProvDataFromStateData(data.hWVTStateData);
+            if !pd.is_null() {
+                let sg = WTHelperGetProvSignerFromChain(pd, 0, 0, 0);
+                if !sg.is_null() && (*sg).csCertChain > 0 && !(*sg).pasCertChain.is_null() {
+                    let cert = (*(*sg).pasCertChain).pCert;
+                    if !cert.is_null() {
+                        let mut buf = [0u16; 256];
+                        let n = CertGetNameStringW(cert, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, std::ptr::null(), buf.as_mut_ptr(), buf.len() as u32);
+                        if n > 1 {
+                            name = Some(String::from_utf16_lossy(&buf[..n as usize - 1]));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    data.dwStateAction = WTD_STATEACTION_CLOSE;
+    // SAFETY: closes the state the verification opened.
+    unsafe { WinVerifyTrust(std::ptr::null_mut(), &mut action, &mut data as *mut _ as *mut core::ffi::c_void) };
+    if r != 0 {
+        return Err(format!("{} has no valid signature (WinVerifyTrust {:#x})", path.display(), r as u32));
+    }
+    name.ok_or_else(|| format!("{}: its signer's name could not be read", path.display()))
+}

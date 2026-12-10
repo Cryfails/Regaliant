@@ -25,6 +25,7 @@ pub mod present;
 pub mod ww;
 pub mod shadow;
 pub mod tex;
+pub mod upscale;
 pub mod prep;
 pub mod libprep;
 pub mod watch;

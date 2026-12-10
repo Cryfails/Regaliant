@@ -1242,7 +1242,7 @@ pub fn build(app: &mut App) {
     unsafe {
         let r = (16, 62, 748, 62);
         let about = if crate::native_renderer() {
-            "The game compiles each shader the first time it needs it, which makes play stutter. Preparing them here compiles every shader from the game's files ahead. Nothing of it shows or sounds, but the processor is busy. It takes about 20 minutes once on a fast PC, and longer on others. This page then says how long."
+            "The game compiles each shader the first time it needs it, which makes play stutter. Preparing them here compiles every shader from the game's files ahead. Nothing of it shows or sounds, but the processor is busy. It takes about 30 minutes once on a fast PC, and longer on others. This page then says how long."
         } else {
             "The game compiles each shader the first time it needs it, which makes play stutter. Preparing them here lets the game play by itself in the background: a new game, then every level with its enemies and bosses. Nothing of it shows or sounds, but the graphics card is busy. It takes about an hour once on a fast PC, and longer on others. This page then says how long."
         };
@@ -1276,7 +1276,7 @@ pub fn show_folder(app: &App) {
     let where_ = format!(
         "Prepared shaders and logs are kept in {}. Prepared shaders take up to 5 GB. Preparing uses up to {} of this PC's {} processor threads.",
         ui::short(&app.paths.cache, 70),
-        sys::compute_threads(),
+        if crate::native_renderer() { sys::native_threads() } else { sys::compute_threads() },
         sys::threads()
     );
     unsafe { ui::set_text(h(app.shaders.folder), &where_) };

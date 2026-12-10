@@ -1816,7 +1816,13 @@ impl Gpu {
             shader_storage_image_array_dynamic_indexing: base.shader_storage_image_array_dynamic_indexing,
             ..Default::default()
         };
-        let mut f11 = vk::PhysicalDeviceVulkan11Features::default().shader_draw_parameters(have11.shader_draw_parameters == vk::TRUE);
+        // (The 16-bit, non-uniform indexing and subgroup-size features the upscalers' own programs
+        // use where the device has them (FSR's Vulkan path chooses its programs by what the device
+        // offers), turned on with it: NATIVE-UPSCALERS.md.)
+        let mut f11 = vk::PhysicalDeviceVulkan11Features::default()
+            .shader_draw_parameters(have11.shader_draw_parameters == vk::TRUE)
+            .storage_buffer16_bit_access(have11.storage_buffer16_bit_access == vk::TRUE)
+            .uniform_and_storage_buffer16_bit_access(have11.uniform_and_storage_buffer16_bit_access == vk::TRUE);
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
             .buffer_device_address(true)
             .runtime_descriptor_array(true)
@@ -1830,9 +1836,17 @@ impl Gpu {
             .timeline_semaphore(true)
             .draw_indirect_count(have12.draw_indirect_count == vk::TRUE)
             .scalar_block_layout(have12.scalar_block_layout == vk::TRUE)
-            .sampler_mirror_clamp_to_edge(have12.sampler_mirror_clamp_to_edge == vk::TRUE);
+            .sampler_mirror_clamp_to_edge(have12.sampler_mirror_clamp_to_edge == vk::TRUE)
+            .shader_float16(have12.shader_float16 == vk::TRUE)
+            .shader_storage_buffer_array_non_uniform_indexing(have12.shader_storage_buffer_array_non_uniform_indexing == vk::TRUE);
         let cache_control = have13.pipeline_creation_cache_control == vk::TRUE;
-        let mut f13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true).synchronization2(true).maintenance4(have13.maintenance4 == vk::TRUE).pipeline_creation_cache_control(cache_control);
+        let mut f13 = vk::PhysicalDeviceVulkan13Features::default()
+            .dynamic_rendering(true)
+            .synchronization2(true)
+            .maintenance4(have13.maintenance4 == vk::TRUE)
+            .pipeline_creation_cache_control(cache_control)
+            .subgroup_size_control(have13.subgroup_size_control == vk::TRUE)
+            .compute_full_subgroups(have13.compute_full_subgroups == vk::TRUE);
         // Optional extensions the modules may use.
         let exts = vkr(unsafe { instance.enumerate_device_extension_properties(pick) }, "device extensions")?;
         let has_ext = |n: &std::ffi::CStr| exts.iter().any(|e| e.extension_name_as_c_str().is_ok_and(|x| x == n));

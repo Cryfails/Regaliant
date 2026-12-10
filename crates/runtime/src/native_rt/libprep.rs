@@ -190,9 +190,14 @@ pub fn run(code_dir: &str, progress: Option<&std::path::Path>) -> i32 {
     if !exact {
         crate::warn!("native prepare: exact write-back marks off (not in alone mode): play in alone mode will not use these modules; run the preparation with play's variables (std-alone.txt's and DS_NATIVE_ALONE=1)");
     }
-    let parts_n = do_cs as u64 + do_gfx as u64;
-    PROGRESS.parts.store(parts_n.max(1), Ordering::Relaxed);
+    // (The parts weighted by their times in the cold preparation of 2026-12-10 night, compute
+    // 1,200 s and graphics 355 s, NATIVE-FINDINGS.md: in thousandths of the whole.)
+    let (w_cs, w_gfx) = match (do_cs, do_gfx) {
+        (true, true) => (770, 230),
+        _ => (1000, 1000),
+    };
     if do_cs {
+        PROGRESS.cur_w.store(w_cs, Ordering::Relaxed);
         let forms = prepare_compute(&f, &store, base, part, threads, library(&bundles));
         if !stopped() {
             check(&forms);
@@ -200,6 +205,7 @@ pub fn run(code_dir: &str, progress: Option<&std::path::Path>) -> i32 {
         }
     }
     if do_gfx && !stopped() {
+        PROGRESS.cur_w.store(w_gfx, Ordering::Relaxed);
         prepare_gfx(&f, &store, base, part, threads, &bundles);
         if !stopped() {
             PROGRESS.part_done();
@@ -295,18 +301,28 @@ fn write_marker(dev: &(String, String), key: &str, bundles: usize, bad: usize, s
     }
 }
 
-/// The preparation's progress for the launcher (`--progress <file>`): each part's jobs, the parts
-/// weighted alike, written as the compute step writes its own (`<done> <of>` twice, in
-/// thousandths); its stop file (`<file>.stop`) read beside it.
+/// The preparation's progress for the launcher (`--progress <file>`): the parts done and the
+/// running part's jobs, each part by its weight (`cur_w`, thousandths of the whole) and each job
+/// by its expected compile time (`job_weight`), written as the compute step writes its own
+/// (`<done> <of>` twice, in thousandths); its stop file (`<file>.stop`) read beside it. (Counted
+/// by jobs alike, the biggest programs first, a quarter of the compute part's time showed as
+/// ~1% of it, and the launcher's estimate from the progress ran long.)
 struct Progress {
-    parts: AtomicU64,
-    parts_done: AtomicU64,
+    done_w: AtomicU64,
+    cur_w: AtomicU64,
     jobs: AtomicU64,
     jobs_done: AtomicU64,
     stop: AtomicBool,
 }
 
-static PROGRESS: Progress = Progress { parts: AtomicU64::new(1), parts_done: AtomicU64::new(0), jobs: AtomicU64::new(0), jobs_done: AtomicU64::new(0), stop: AtomicBool::new(false) };
+static PROGRESS: Progress = Progress { done_w: AtomicU64::new(0), cur_w: AtomicU64::new(1000), jobs: AtomicU64::new(0), jobs_done: AtomicU64::new(0), stop: AtomicBool::new(false) };
+
+/// A job's weight in its part's progress: its code's words to the power 1.5 (the driver's
+/// compile grew about so with the size: 0.44 s for 875 instructions, 19 s for 8,762, made alone
+/// in the runtime's forms, 2026-12-10 night).
+fn job_weight(words: usize) -> u64 {
+    ((words.max(1) as f64).powf(1.5) / 16.0).max(1.0) as u64
+}
 static PROGRESS_FILE: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
 static PROGRESS_RUN: AtomicBool = AtomicBool::new(false);
 /// When the stop file was seen, and how long the jobs at work then have.
@@ -331,14 +347,14 @@ impl Progress {
         Progress::write();
     }
 
-    /// A part's jobs begun: `n` of them.
-    fn part(n: usize) {
+    /// A part's jobs begun: their weights' sum `w` (`job_weight`).
+    fn part(w: u64) {
         PROGRESS.jobs_done.store(0, Ordering::Relaxed);
-        PROGRESS.jobs.store(n as u64, Ordering::Relaxed);
+        PROGRESS.jobs.store(w, Ordering::Relaxed);
     }
 
     fn part_done(&self) {
-        self.parts_done.fetch_add(1, Ordering::Relaxed);
+        self.done_w.fetch_add(self.cur_w.load(Ordering::Relaxed), Ordering::Relaxed);
         self.jobs.store(0, Ordering::Relaxed);
         self.jobs_done.store(0, Ordering::Relaxed);
     }
@@ -365,9 +381,9 @@ impl Progress {
             // SAFETY: ends this process; the pseudo handle needs no close.
             unsafe { windows_sys::Win32::System::Threading::TerminateProcess(windows_sys::Win32::System::Threading::GetCurrentProcess(), STOPPED as u32) };
         }
-        let (parts, done) = (PROGRESS.parts.load(Ordering::Relaxed).max(1), PROGRESS.parts_done.load(Ordering::Relaxed));
+        let (done, cur) = (PROGRESS.done_w.load(Ordering::Relaxed), PROGRESS.cur_w.load(Ordering::Relaxed));
         let (jobs, jdone) = (PROGRESS.jobs.load(Ordering::Relaxed), PROGRESS.jobs_done.load(Ordering::Relaxed));
-        let frac = (done as f64 + if jobs > 0 { jdone.min(jobs) as f64 / jobs as f64 } else { 0.0 }) / parts as f64;
+        let frac = (done as f64 + if jobs > 0 { cur as f64 * jdone.min(jobs) as f64 / jobs as f64 } else { 0.0 }) / 1000.0;
         let k = ((frac * 1000.0) as u64).min(1000);
         let tmp = f.with_extension("tmp");
         if std::fs::write(&tmp, format!("{k} 1000\n{k} 1000\n")).is_ok() {
@@ -384,7 +400,7 @@ fn stopped() -> bool {
 /// Runs `job` for each of `n` jobs (the biggest first) on `threads` workers, taken by memory
 /// (`Gate`; `size`: a job's program words), the progress every 10 s through `line`.
 fn on_workers(n: usize, threads: usize, size: &(dyn Fn(usize) -> usize + Sync), line: &(dyn Fn(usize, f64) -> String + Sync), job: &(dyn Fn(usize) + Sync)) {
-    Progress::part(n);
+    Progress::part((0..n).map(|i| job_weight(size(i))).sum());
     let gate = Gate::new(n);
     let done = AtomicBool::new(false);
     let t1 = Instant::now();
@@ -407,7 +423,7 @@ fn on_workers(n: usize, threads: usize, size: &(dyn Fn(usize) -> usize + Sync), 
                     while let Some((i, mib)) = gate.take(size) {
                         job(i);
                         gate.end(mib);
-                        PROGRESS.jobs_done.fetch_add(1, Ordering::Relaxed);
+                        PROGRESS.jobs_done.fetch_add(job_weight(size(i)), Ordering::Relaxed);
                     }
                 })
             })

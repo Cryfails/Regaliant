@@ -2002,6 +2002,10 @@ fn take_ahead(key: (u64, u8, u16)) -> Option<(&'static Prog, &'static Writer<'st
 }
 
 /// The program at `addr` for this stage, decoded and laid out once.
+/// The post chain's programs by their code's addresses in 01.007.000 (main's pass map, FINDINGS.md
+/// 2026-11-26): the TAA, the scene's composite and the output pass.
+const POST_PROGS: [(u64, &str); 3] = [(0x10_0893_aa00, "TAA"), (0x10_0889_0d00, "scene's composite"), (0x10_0888_d100, "output pass")];
+
 fn program(st: &mut State, kind: u8, addr: u64, user_sgprs: u16) -> Option<(&'static Prog, &'static Writer<'static>)> {
     if let Some(p) = st.progs.get(&(addr, kind, user_sgprs)) {
         return *p;
@@ -2021,6 +2025,12 @@ fn program(st: &mut State, kind: u8, addr: u64, user_sgprs: u16) -> Option<(&'st
     }
     if let Ok((p, _)) = &made {
         note_made(kind, p.id);
+        // (The post chain's programs the upscalers take the place of or draw again, named by their
+        // code's addresses in 01.007.000 (main's pass map): their hashes, NATIVE-UPSCALERS.md.)
+        if let Some(i) = POST_PROGS.iter().position(|x| x.0 == addr) {
+            crate::info!("native shadow: the {} is stage {kind}'s program at {addr:#x}: {:016x} ({} instructions, {} user dwords)", POST_PROGS[i].1, p.hash, p.insts.len(), user_sgprs);
+            super::upscale::note_post(i, p.hash);
+        }
     }
     let made = match made {
         Ok(x) => Some(x),

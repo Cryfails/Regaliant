@@ -25,6 +25,8 @@
 //!   binaries).
 //! - [`store`]: the pipeline store, a file of the driver's cache data a
 //!   pipeline (NATIVE-DESIGN.md 9 step 3).
+//! - [`upscale`]: native's upscalers, each vendor's SDK through its C
+//!   interface, and native's own kernels around them (NATIVE-UPSCALERS.md).
 
 pub mod addrbook;
 pub mod capture;
@@ -39,6 +41,7 @@ pub mod record;
 pub mod shaderlib;
 pub mod store;
 pub mod survey;
+pub mod upscale;
 
 /// The game's folder as this checkout names it (`local-data/game.txt`, the
 /// first line), searched from `start` upwards.

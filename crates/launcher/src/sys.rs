@@ -264,6 +264,12 @@ pub fn compute_threads() -> usize {
     threads().saturating_sub(1).min(by_mem).clamp(2, 32)
 }
 
+/// The threads the native renderer's preparation compiles on (the runtime's `--native-prepare`
+/// takes all but two; it begins a job only while its memory fits, so no limit by memory here).
+pub fn native_threads() -> usize {
+    threads().saturating_sub(2).clamp(1, 32)
+}
+
 /// Whether process `pid` runs and is the game (`regaliant.exe`, or `dsport.exe` or the native
 /// line's `dsnative.exe` in a checkout): a
 /// running marker left by a session that crashed can name a process id Windows gave another

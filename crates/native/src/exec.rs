@@ -49,6 +49,7 @@ pub fn submitted_at(value: u64) -> Option<u64> {
     (SUB_VALUE[i].load(Ordering::Acquire) == value && t != 0).then_some(t)
 }
 pub use share::{share_usage, SlotHandle, SHARE_SLOTS};
+pub use defer::Hook;
 pub use gfx::{build_gfx, gpl_in_play, shared_sets_on, BuiltGfx, RECT_PAD, DrawArgs, DynState, GfxDesc, GfxLibs, GfxPipe, Targets, JOIN_EXAMPLE, JOIN_WHY};
 pub use images::{block_of, tex_less, views_ahead, views_ahead_on, ImageArena, ImageDesc, NImage, Paged, SLAB_BYTES, TOP_ALONE_VIEWS};
 use ash::vk;
@@ -2041,6 +2042,10 @@ pub struct Exec {
     /// image put back, `page_in`), destroyed with their memory (a null buffer for a block).
     retire_mem_pending: Vec<(vk::DeviceMemory, vk::Buffer)>,
     retire_mem_queue: VecDeque<(u64, (vk::DeviceMemory, vk::Buffer))>,
+    /// Ends of things a hook's work used (`retire_fn`: an upscaler's context), run once the GPU has
+    /// passed the work recorded before them, as the images' and memory's.
+    retire_fn_pending: Vec<Box<dyn FnOnce() + Send>>,
+    retire_fn_queue: VecDeque<(u64, Box<dyn FnOnce() + Send>)>,
     free: Vec<vk::CommandBuffer>,
     pub stats: Stats,
     /// The memory of its images (`make_image`).
@@ -2314,7 +2319,7 @@ impl Exec {
         let period = unsafe { gpu.instance.get_physical_device_properties(gpu.pdev) }.limits.timestamp_period as f64;
         let tq = unsafe { gpu.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2 * TQ_PAIRS), None) }.ok().map(|p| (p, period));
         let rc = defer::Recorder::new(gpu.device.clone(), gpu.cond.clone(), gpu.ckpt.clone(), gpu.marker.clone());
-        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, dirty_site: 0, marks_open: Vec::new(), cp_open: Vec::new(), light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), released_pins: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), img_binds: (Vec::new(), Vec::new()), bind_after_work: false, sparse_fmt: std::collections::HashMap::new(), sparse_why: std::collections::HashMap::new(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, slow_fill: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, flip_now: 0, sub_at: SubWhat::default(), sub_gn: 0, heavy: Vec::new(), gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new(), gq: 0, batch_spare: Vec::new(), draw_copies: Vec::new(), istretch: None, rec_ctx: None, rec: None, rec_failed: false, detour: false, segs: Vec::new(), lane: 0, lane_other: None, ring_base: 0, ring_size: ring_bytes(), st_base: 0, st_size: staging_bytes(), l1_timeline: vk::Semaphore::null(), l1_value: 0, tl_done: [0; 2], idle_site: None, l1_in_flight: VecDeque::new(), waits: [None, None], waited_l1: 0, waited_sub: [0, 0], marked_since: [false, false], mdi_last_sig: 0, ring_vram, ring_dev, ring_copied: 0, ring_pending: Vec::new(), wbc: None, wbc_on: false, wbc_tag: 0, sub: None, join, bind_waited: [0, 0], rc, defer: false, label_next: None, spin: None, shared_sets: Default::default() })
+        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, dirty_site: 0, marks_open: Vec::new(), cp_open: Vec::new(), light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), released_pins: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), retire_fn_pending: Vec::new(), retire_fn_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), img_binds: (Vec::new(), Vec::new()), bind_after_work: false, sparse_fmt: std::collections::HashMap::new(), sparse_why: std::collections::HashMap::new(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, slow_fill: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, flip_now: 0, sub_at: SubWhat::default(), sub_gn: 0, heavy: Vec::new(), gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new(), gq: 0, batch_spare: Vec::new(), draw_copies: Vec::new(), istretch: None, rec_ctx: None, rec: None, rec_failed: false, detour: false, segs: Vec::new(), lane: 0, lane_other: None, ring_base: 0, ring_size: ring_bytes(), st_base: 0, st_size: staging_bytes(), l1_timeline: vk::Semaphore::null(), l1_value: 0, tl_done: [0; 2], idle_site: None, l1_in_flight: VecDeque::new(), waits: [None, None], waited_l1: 0, waited_sub: [0, 0], marked_since: [false, false], mdi_last_sig: 0, ring_vram, ring_dev, ring_copied: 0, ring_pending: Vec::new(), wbc: None, wbc_on: false, wbc_tag: 0, sub: None, join, bind_waited: [0, 0], rc, defer: false, label_next: None, spin: None, shared_sets: Default::default() })
     }
 
     /// The pipeline of a program for these group size, RSRC2 and wave size
@@ -2856,6 +2861,9 @@ impl Exec {
         for m in self.retire_mem_pending.drain(..) {
             self.retire_mem_queue.push_back((self.value, m));
         }
+        for f in self.retire_fn_pending.drain(..) {
+            self.retire_fn_queue.push_back((self.value, f));
+        }
         self.images.pages.submitted(self.value);
         self.st_marks.submitted(self.st_head, self.value);
         self.ring_marks.submitted(self.ring_head, self.value);
@@ -2905,6 +2913,9 @@ impl Exec {
         }
         for m in self.retire_mem_pending.drain(..) {
             self.retire_mem_queue.push_back((jv, m));
+        }
+        for f in self.retire_fn_pending.drain(..) {
+            self.retire_fn_queue.push_back((jv, f));
         }
         self.images.pages.submitted(jv);
         self.stats.joins += 1;
@@ -3024,6 +3035,10 @@ impl Exec {
             Some(j) => vkr(unsafe { self.gpu.device.get_semaphore_counter_value(j.sem) }, "the join's value")?,
             None => done,
         };
+        while self.retire_fn_queue.front().is_some_and(|r| r.0 <= rdone) {
+            let (_, f) = self.retire_fn_queue.pop_front().unwrap();
+            f();
+        }
         while self.retire_mem_queue.front().is_some_and(|r| r.0 <= rdone) {
             let (_, (m, b)) = self.retire_mem_queue.pop_front().unwrap();
             unsafe {
@@ -3123,6 +3138,42 @@ impl Exec {
     fn upload_barrier(&self, cb: vk::CommandBuffer) {
         let mb = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE | vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE | vk::AccessFlags::INDIRECT_COMMAND_READ)];
         unsafe { self.rc.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &mb, &[], &[]) };
+    }
+
+    /// A hook's work at this place among the executor's commands (the upscalers' evaluations,
+    /// `defer::Hook`): after the open batch, run or stretch and a barrier over all the work before
+    /// it, with a barrier over its own after it; the dispatches after it bind their pipelines and
+    /// sets again (the hook's work binds its own).
+    pub fn hook(&mut self, f: defer::Hook) -> Result<(), String> {
+        let cb = self.cb()?;
+        self.full_barrier(cb);
+        unsafe { self.rc.cmd_hook(cb, f) };
+        self.full_barrier(cb);
+        self.stats.full_barriers += 2;
+        self.cbind = None;
+        Ok(())
+    }
+
+    /// `f` run once the GPU has passed the work recorded so far (an upscaler's context ended
+    /// after the last evaluation recorded on it).
+    pub fn retire_fn(&mut self, f: Box<dyn FnOnce() + Send>) {
+        self.retire_fn_pending.push(f);
+    }
+
+    /// Views of images that are not the caller's (alive meanwhile) no longer used: destroyed once
+    /// the GPU has passed the work recorded so far, as `retire_image`'s.
+    pub fn retire_views(&mut self, views: Vec<vk::ImageView>) {
+        if views.is_empty() {
+            return;
+        }
+        let desc = ImageDesc { format: vk::Format::UNDEFINED, width: 0, height: 0, layers: 0, levels: 0, ty3d: false, cube: false };
+        let none = NImage { image: vk::Image::null(), desc, aspect: vk::ImageAspectFlags::empty(), storage: false, bytes: 0, mem: vk::DeviceMemory::null(), shared: false, pin: None, slab: None, sparse: None };
+        self.retire_pending.push((none, views));
+    }
+
+    /// The executor's device (the hooks' work records on it).
+    pub fn device(&self) -> &ash::Device {
+        &self.gpu.device
     }
 
     fn full_barrier(&self, cb: vk::CommandBuffer) {
@@ -4278,6 +4329,9 @@ impl Exec {
             }
             for m in self.retire_mem_pending.drain(..) {
                 self.retire_mem_queue.push_back((self.value, m));
+            }
+            for f in self.retire_fn_pending.drain(..) {
+                self.retire_fn_queue.push_back((self.value, f));
             }
             self.images.pages.submitted(self.value);
         }

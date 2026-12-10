@@ -2504,6 +2504,33 @@ pub fn request_counts() {
 
 static COUNTS_REQ: AtomicBool = AtomicBool::new(false);
 
+/// Walk flips within which an image sharing a metadata block with the newest binding must have
+/// been bound to take a write of the block too (`Front::metas`; issue #6's pair is bound every
+/// frame, main's images.rs keeps the same four frames).
+const META_SHARE_RECENT: u64 = 4;
+
+/// Whether `e` of the images sharing a metadata block (`l`, the newest binding first) takes a
+/// write reaching the block: the newest always, another only of the newest's format (a colour
+/// image's fill words mean other things to a depth surface's) and bound within
+/// `META_SHARE_RECENT` flips of `flips` (a block the title has since given another target).
+fn meta_shares(l: &[(crate::gpu::images::ImageKey, [u32; 2], u64)], e: &(crate::gpu::images::ImageKey, [u32; 2], u64), flips: u64) -> bool {
+    let first = &l[0];
+    std::ptr::eq(first, e) || (e.0.format == first.0.format && e.2 + META_SHARE_RECENT >= flips)
+}
+
+/// The longest program run as one subgroup (`Spec::wave_sg`), in instructions:
+/// `DS_NATIVE_WAVESG_MAX_INSTS`, 3,000 by default. Each wave is translated twice in that form, and
+/// NVIDIA's compiler took superlinearly longer for the largest: a particle program of 8,762
+/// instructions made in 141.4 s as one subgroup against 19.0 s without (modules of 1.83 and
+/// 0.88 million words; the cold preparation's slowest compiles 144-506 s each beside 21 others,
+/// 2026-12-10 night). The programs it was measured to speed up are 342-1,273 instructions long
+/// (2026-12-08, the GPU's stamps at the heaviest spot); 521 of the 8,921 compute programs are
+/// longer than 3,000.
+fn wave_sg_max() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_NATIVE_WAVESG_MAX_INSTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(3000))
+}
+
 /// A compute pipeline's spec (`Run::pipe_spec`; the preparation's, `build_prepared`).
 pub(super) fn cs_spec(prog: &Prog, wave64: bool, local: [u32; 3], rsrc2: u32, classes: &[(usize, rdna::translate::NumClass)], batched: bool, partitioned: bool) -> rdna::translate::Spec {
     let mut spec = prog.spec.clone();
@@ -2513,8 +2540,9 @@ pub(super) fn cs_spec(prog: &Prog, wave64: bool, local: [u32; 3], rsrc2: u32, cl
     apply_classes(&mut spec, classes);
     spec.wave64 = wave64;
     // (The programs lockstep mode takes run each wave as one subgroup where every compute
-    // subgroup of the device is 32 wide, `gpu::WAVE_SG`, NATIVE-DESIGN.md 10.)
-    spec.wave_sg = ::native::gpu::WAVE_SG.load(Ordering::Relaxed);
+    // subgroup of the device is 32 wide, `gpu::WAVE_SG`, NATIVE-DESIGN.md 10; up to
+    // `wave_sg_max` instructions long.)
+    spec.wave_sg = ::native::gpu::WAVE_SG.load(Ordering::Relaxed) && prog.insts.len() <= wave_sg_max();
     // (The lean loads, `Spec::lean_loads`: the scalar loads of the programs run as one subgroup
     // or per lane read whole, on by default since 2026-12-08; `DS_NATIVE_LEAN_LOADS=0` the
     // earlier form, for A/Bs.)
@@ -8673,6 +8701,8 @@ struct FStats {
     arg_traces: u64,
     /// Fast-clear ops after writes that reached metadata (`fast_clears`).
     fast_clears: u64,
+    /// Bindings of a metadata address another image's metadata already starts at (`metas`).
+    meta_shared: u64,
     /// Draws whose stages were not recorded whole, reported (`draw_end`).
     whole_reports: u64,
     /// Every frame drawn: the left-out programs logged once each, by (program or vertex
@@ -8891,9 +8921,17 @@ pub struct Front {
     cond: Option<u64>,
     /// Traced programs' read ranges and their hashes at the walk (`DS_NATIVE_EXEC_TRACE`).
     traced_ranges: Vec<(u64, u64, u64, u64)>,
-    /// Each fast-clear metadata block the draws bound and its surface
-    /// (`fast_clears`; the last binding of an address wins).
-    metas: BTreeMap<u64, (crate::gpu::images::ImageKey, [u32; 2])>,
+    /// Each fast-clear metadata block the draws bound and its surfaces (`fast_clears`): every
+    /// image whose metadata starts at the address, the newest binding first, four at most, each
+    /// with its clear words and the walk flip it was last bound at. (Above 2,048 render lines
+    /// the title gives two targets of one format one metadata block, and its clear of the block
+    /// is both targets' clear: kept as the last binding alone, the other was never cleared, the
+    /// smeared and washed-out picture players saw at 4K with main, its issue #6; 2026-12-10,
+    /// NATIVE-HARDWARE.md 5.)
+    metas: BTreeMap<u64, smallvec::SmallVec<[(crate::gpu::images::ImageKey, [u32; 2], u64); 2]>>,
+    /// Each image's metadata address in `metas` (by its base): an image bound with another
+    /// address leaves the old one's list.
+    meta_at: HashMap<u64, u64>,
     /// The 64 KiB blocks holding a metadata block's start or a layer's (`fast_clears` looks at
     /// `metas` only for a write over one of them: the search for every range every dispatch
     /// writes was ~5% of the walk's thread in heavy views, run -062400). Only added to.
@@ -8971,7 +9009,7 @@ impl Front {
         if ww_wanted() {
             super::ww::enable(SPAN_BASE, SPAN_END);
         }
-        Front { draw_pool: Vec::new(), disp_pool: Vec::new(), stretch_no: 1, take_pages: Vec::new(), take_seen: vec![(0, 0, 0); 1024].into_boxed_slice(), take_gen: 1, stretch_takes: Vec::new(), stretch_start: 0, take_stamp: 0, early_sent: 0, early_stamp: 0, load_h: 0, tx, rule: Rule::default(), queue: 0, ops: Vec::new(), ops_hint: HashMap::new(), upload_bytes: 0, flips: 0, check_due: None, checks: 0, compare_next: false, resync: false, resync_now: false, paused: false, pending: None, exact: false, dumps_done: false, target_dumped: false, depth_frames: 0, dumped: HashSet::new(), frame_ids: Vec::new(), last_unreadable: 0, flips_sent: 0, cmd_owners: Vec::new(), image_census: HashMap::new(), idx_base: HashMap::new(), stages: Default::default(), cond: None, traced_ranges: Vec::new(), metas: BTreeMap::new(), meta_blocks: Default::default(), image_bases: BTreeSet::new(), conds: 0, cond_effects: 0, held: Vec::new(), frame_read: Pages::default(), release_due: false, rewritten: false, pending_views: (Vec::new(), Vec::new()), snap_of: HashMap::new(), sub_index: 0, sub_snap: None, own_memo: HashSet::new(), own_now_ver: 0, dead: false, stats: FStats::default() }
+        Front { draw_pool: Vec::new(), disp_pool: Vec::new(), stretch_no: 1, take_pages: Vec::new(), take_seen: vec![(0, 0, 0); 1024].into_boxed_slice(), take_gen: 1, stretch_takes: Vec::new(), stretch_start: 0, take_stamp: 0, early_sent: 0, early_stamp: 0, load_h: 0, tx, rule: Rule::default(), queue: 0, ops: Vec::new(), ops_hint: HashMap::new(), upload_bytes: 0, flips: 0, check_due: None, checks: 0, compare_next: false, resync: false, resync_now: false, paused: false, pending: None, exact: false, dumps_done: false, target_dumped: false, depth_frames: 0, dumped: HashSet::new(), frame_ids: Vec::new(), last_unreadable: 0, flips_sent: 0, cmd_owners: Vec::new(), image_census: HashMap::new(), idx_base: HashMap::new(), stages: Default::default(), cond: None, traced_ranges: Vec::new(), metas: BTreeMap::new(), meta_at: HashMap::new(), meta_blocks: Default::default(), image_bases: BTreeSet::new(), conds: 0, cond_effects: 0, held: Vec::new(), frame_read: Pages::default(), release_due: false, rewritten: false, pending_views: (Vec::new(), Vec::new()), snap_of: HashMap::new(), sub_index: 0, sub_snap: None, own_memo: HashSet::new(), own_now_ver: 0, dead: false, stats: FStats::default() }
     }
 
     /// Whether the checked frame's flip was walked and its held submissions
@@ -11432,13 +11470,50 @@ impl Front {
             // draws named, so that the title's clears of later layers' metadata are known. Keyed
             // by the last draw's alone, the shadow atlas's layers past the slice drawn last were
             // never cleared and kept every frame's shadow casters, NATIVE-FINDINGS.md 2026-12-09.)
-            let key = match self.metas.get(&s.meta) {
-                Some(&(old, _)) if meta_layers_on() && old.layers > s.key.layers && crate::gpu::images::ImageKey { layers: s.key.layers, ..old } == s.key => old,
-                _ => s.key,
-            };
+            if s.meta == 0 {
+                self.image_bases.insert(s.key.base);
+                continue;
+            }
             // (The walk's own maps, kept: on the heap, `walkslab`.)
             let _p = crate::recslab::Pause::new();
-            if s.meta != 0 && self.metas.insert(s.meta, (key, s.clear)).is_none_or(|old| old.0 != key) {
+            if let Some(old) = self.meta_at.insert(s.key.base, s.meta).filter(|&m| m != s.meta) {
+                if let Some(l) = self.metas.get_mut(&old) {
+                    l.retain(|(k, _, _)| k.base != s.key.base);
+                    if l.is_empty() {
+                        self.metas.remove(&old);
+                    }
+                }
+            }
+            let flip = self.flips;
+            let list = self.metas.entry(s.meta).or_default();
+            let at = list.iter().position(|(k, _, _)| k.base == s.key.base);
+            let key = match at.map(|i| list[i].0) {
+                Some(old) if meta_layers_on() && old.layers > s.key.layers && crate::gpu::images::ImageKey { layers: s.key.layers, ..old } == s.key => old,
+                _ => s.key,
+            };
+            let changed = match at {
+                Some(i) => {
+                    let changed = list[i].0 != key;
+                    list.remove(i);
+                    list.insert(0, (key, s.clear, flip));
+                    changed
+                }
+                None => {
+                    list.insert(0, (key, s.clear, flip));
+                    if let Some((k, _, _)) = (list.len() > 4).then(|| list.pop()).flatten() {
+                        self.meta_at.remove(&k.base);
+                    }
+                    if list.len() > 1 {
+                        self.stats.meta_shared += 1;
+                        if self.stats.meta_shared <= 4 {
+                            let others: Vec<String> = list[1..].iter().map(|(k, _, f)| format!("{:#x} {}x{}x{} {:?} (bound at flip {f})", k.base, k.width, k.height, k.layers, k.format)).collect();
+                            crate::info!("native exec: metadata at {:#x} shared at walk flip {}: {:#x} {}x{}x{} {:?} beside {} (a clear of it clears each of its format bound within {} flips)", s.meta, flip, key.base, key.width, key.height, key.layers, key.format, others.join(", "), META_SHARE_RECENT);
+                        }
+                    }
+                    true
+                }
+            };
+            if changed {
                 let per = meta_per(&key);
                 let n = if per.is_some() { key.layers.min(128) as u64 } else { 1 };
                 for j in 0..n {
@@ -11844,10 +11919,9 @@ impl Front {
     /// A label or CP data write: performed in the mirror, its values the
     /// executor's promises; its page stays guest memory's (labels share
     /// pages with the CPU's frame data, and waits read the promises).
-    /// The fast clears a write of [b, e) makes (main's `meta_reach`, without
-    /// its sharing of a block between images): an op after the write for
-    /// each surface whose metadata it reaches (`known`: a fill's value; a
-    /// fill must cover a block's first dword).
+    /// The fast clears a write of [b, e) makes: an op after the write for each surface whose
+    /// metadata it reaches (`known`: a fill's value; a fill must cover a block's first dword),
+    /// the images sharing a block as `meta_shares` has them.
     fn fast_clears(&mut self, b: u64, e: u64, known: Option<u32>, writer: u64) {
         if self.metas.is_empty() || e <= b {
             return;
@@ -11856,7 +11930,7 @@ impl Front {
         // whether it makes a clear or not.)
         let t = trace_target().0;
         if t != 0 {
-            if let Some((&m, &(k, _))) = self.metas.iter().find(|(_, (k, _))| k.base == t) {
+            if let Some((m, k)) = self.metas.iter().find_map(|(&m, l)| l.iter().find(|(k, _, _)| k.base == t).map(|&(k, _, _)| (m, k))) {
                 let per = meta_per(&k).unwrap_or(0);
                 if b < m + per.max(64) * 128 && e > m && trace_target_on(self.flips) {
                     let layer = if per > 0 { (b.max(m) - m) / per } else { 0 };
@@ -11871,24 +11945,29 @@ impl Front {
         }
         let fill = known.is_some();
         let mut hits: Vec<(u64, crate::gpu::images::ImageKey, [u32; 2], u128)> = Vec::new();
-        for (&m, &(k, c)) in self.metas.range(..b).rev().take(8) {
-            if let Some(per) = meta_per(&k) {
-                let mask = layers_reached(m, per, k.layers, b, e, fill);
-                if mask != 0 {
-                    hits.push((m, k, c, mask));
-                }
-            }
-        }
-        for (&m, &(k, c)) in self.metas.range(b..e) {
-            match meta_per(&k) {
-                Some(per) => {
+        let flips = self.flips;
+        for (&m, l) in self.metas.range(..b).rev().take(8) {
+            for &(k, c, _) in l.iter().filter(|e| meta_shares(l, e, flips)) {
+                if let Some(per) = meta_per(&k) {
                     let mask = layers_reached(m, per, k.layers, b, e, fill);
                     if mask != 0 {
                         hits.push((m, k, c, mask));
                     }
                 }
-                None if !fill || m + 4 <= e => hits.push((m, k, c, 0)),
-                None => {}
+            }
+        }
+        for (&m, l) in self.metas.range(b..e) {
+            for &(k, c, _) in l.iter().filter(|e| meta_shares(l, e, flips)) {
+                match meta_per(&k) {
+                    Some(per) => {
+                        let mask = layers_reached(m, per, k.layers, b, e, fill);
+                        if mask != 0 {
+                            hits.push((m, k, c, mask));
+                        }
+                    }
+                    None if !fill || m + 4 <= e => hits.push((m, k, c, 0)),
+                    None => {}
+                }
             }
         }
         for (meta, key, clear, layers) in hits {
@@ -21189,6 +21268,81 @@ impl Lister {
         out
     }
 
+    /// The post chain's program `pi` (`upscale::POST`) just dispatched: the images and buffers its
+    /// record names (a buffer's first four floats as the mirror holds them now), logged at its
+    /// first dispatch and whenever its images change, six times at most a program: which resource
+    /// is which, for the upscalers (NATIVE-UPSCALERS.md).
+    fn post_seen(&mut self, pi: usize, prog: &'static Prog, ranges: Vec<(usize, u64, u64)>, rec: &[u32]) {
+        use rdna::translate::native::HandleKind as H;
+        use std::hash::{Hash, Hasher};
+        let mut parts: Vec<String> = Vec::new();
+        for h in &prog.layout.handles {
+            let storage = matches!(h.kind, H::Storage { .. } | H::StorageMips { .. });
+            let i = rec.get(h.at as usize).copied().unwrap_or(0);
+            let what = match self.img.image_at(i, storage) {
+                Some((k, _)) => format!("{:?} {}x{}x{} L{} at {:#x}", k.format, k.width, k.height, k.layers, k.levels, k.base),
+                None => "no image".into(),
+            };
+            parts.push(format!("r{} {} #{i}: {what}", h.resource, if storage { "storage" } else { "sampled" }));
+        }
+        let mut sig = std::collections::hash_map::DefaultHasher::new();
+        parts.hash(&mut sig);
+        let sig = sig.finish();
+        {
+            let mut seen = super::upscale::POST_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(e) = seen.get_mut(pi) else { return };
+            if e.1 == sig || e.0 >= 6 {
+                return;
+            }
+            *e = (e.0 + 1, sig);
+        }
+        for (r, base, size) in ranges {
+            let mut b = [0u8; 16];
+            let first = if self.ex.mirror.contains(base, 16) && self.ex.read(base, &mut b).is_ok() {
+                let f: Vec<String> = b.chunks_exact(4).map(|c| format!("{}", f32::from_le_bytes([c[0], c[1], c[2], c[3]]))).collect();
+                format!(" [{}]", f.join(" "))
+            } else {
+                String::new()
+            };
+            parts.push(format!("r{r} buffer {base:#x}+{size:#x}{first}"));
+        }
+        crate::info!("native exec: the {} ({:016x}) at flip {}: {}", super::upscale::POST_NAMES[pi], prog.hash, self.flips, parts.join("; "));
+    }
+
+    /// After the title's TAA dispatch with an upscaler chosen (`upscale::after_taa`): its colour,
+    /// depth, motion vectors and output found by the record's handles (`upscale::taa_res`), a
+    /// storage view of its output, and its exposure's device address in the mirror.
+    fn upscale_taa(&mut self, prog: &'static Prog, constants: Option<u64>, rec: &[u32]) {
+        let res = super::upscale::taa_res();
+        let at = |r: usize| prog.layout.handles.iter().find(|h| h.resource == r).and_then(|h| rec.get(h.at as usize).copied());
+        let img = &self.img;
+        let find = |r: usize, storage: bool| at(r).and_then(|i| img.image_at(i, storage)).map(|(k, n)| (k, super::upscale::img_of(n)));
+        let (Some(c), Some(dp), Some(m), Some(o)) = (find(res[0], false), find(res[1], false), find(res[2], false), find(res[3], true)) else {
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Ordering::Relaxed) {
+                crate::warn!("native upscaler: the TAA's images were not all found by its record's handles (resources {:?}): the title's TAA alone this frame", &res[..4]);
+            }
+            return;
+        };
+        let view = {
+            let Some((_, n)) = at(res[3]).and_then(|i| self.img.image_at(i, true)) else { return };
+            match self.ex.image_view(n, ash::vk::ImageViewType::TYPE_2D, n.desc.format, ash::vk::ComponentMapping::default(), 0, 1, 0, 1, true) {
+                Ok(v) => v,
+                Err(e) => {
+                    static SAID: AtomicBool = AtomicBool::new(false);
+                    if !SAID.swap(true, Ordering::Relaxed) {
+                        crate::warn!("native upscaler: no storage view of the TAA output ({:?}): {e}", n.desc.format);
+                    }
+                    return;
+                }
+            }
+        };
+        let mirror = &self.ex.mirror;
+        let exposure = constants.filter(|&b| mirror.contains(b, 4)).map_or(0, |b| mirror.address + (b - mirror.base));
+        let t = super::upscale::TaaInputs { color: c, depth: dp, motion: m, output: o, output_view: view, exposure };
+        super::upscale::after_taa(&mut self.ex, self.flips, &t);
+    }
+
     fn dispatch_one(&mut self, mut d: Disp, unl: &[u32]) -> Result<(), String> {
         // (A run's member right after its run's dispatch: over its first as placed, `dispatch_member`.)
         if d.rec.pre.member.is_some() {
@@ -21546,6 +21700,14 @@ impl Lister {
             let r = exact_split(&d.wb, pipe.marked);
             self.wb_pending.extend_from_slice(&r);
         }
+        // (The post chain's programs' buffers while the record's words are at hand: `post_seen`,
+        // while it still logs.)
+        let post = super::upscale::post_index(d.prog.hash).filter(|&pi| super::upscale::post_logging(pi)).map(|pi| (pi, d.w.buffer_ranges(d.rec.user(), d.rec.code(), &mut super::shadow::Guest)));
+        // (The title's TAA with an upscaler chosen: its constants' address, the exposure's.)
+        let taa_k = (super::upscale::choice() != super::upscale::Choice::Off && super::upscale::post_index(d.prog.hash) == Some(0)).then(|| {
+            let k = super::upscale::taa_res()[4];
+            d.w.buffer_ranges(d.rec.user(), d.rec.code(), &mut super::shadow::Guest).into_iter().find(|r| r.0 == k).map(|r| r.1)
+        });
         let mut rec = d.rec.into_vec_in(std::mem::take(&mut self.rec_bufs[0]), grave_on().then_some(&mut self.grave));
         let t0 = Tick::now();
         self.ex.place(d.w, &d.prog.plan, &mut rec)?;
@@ -21640,6 +21802,12 @@ impl Lister {
         }
         self.ex.when = None;
         self.ex.rec_loads[0].clear();
+        if let Some((pi, ranges)) = post {
+            self.post_seen(pi, d.prog, ranges, &rec);
+        }
+        if let (Some(k), true) = (taa_k, r.is_ok()) {
+            self.upscale_taa(d.prog, k, &rec);
+        }
         if let (Some(b), true) = (replay, r.is_ok()) {
             self.replay_after(d.prog, d.wave64, d.local, d.rsrc2, b);
         }

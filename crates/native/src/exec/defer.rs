@@ -26,6 +26,11 @@ pub(crate) fn is_deferred(cb: vk::CommandBuffer) -> bool {
     cb.as_raw() == DEFER_RAW
 }
 
+/// Work recorded by a hook at its place among the executor's commands (`Exec::hook`, the
+/// upscalers' evaluations): called with the command buffer being recorded then, on the recording
+/// worker when the recording is deferred.
+pub type Hook = Box<dyn FnOnce(vk::CommandBuffer) + Send>;
+
 /// The commands the executor records outside its batches of draws: on the device (recorded at
 /// once) or on the `Recorder` (into its list when the command buffer is `deferred_cb`).
 #[allow(clippy::too_many_arguments)]
@@ -150,6 +155,8 @@ enum DCmd {
     /// A label range's start, named by its program (`crate::gpu::labels`), and its end.
     Label(u64),
     LabelEnd,
+    /// A hook's work (`DList::hooks`' entry).
+    Hook(u32),
 }
 
 /// Begins a label range named `cs <hash>` (`crate::gpu::labels`).
@@ -180,6 +187,8 @@ pub(crate) struct DList {
     bimgs: Vec<vk::BufferImageCopy>,
     icopies: Vec<vk::ImageCopy>,
     ranges: Vec<vk::ImageSubresourceRange>,
+    /// The hooks' work, each taken when the list is replayed.
+    hooks: Vec<std::sync::Mutex<Option<Hook>>>,
 }
 
 fn span<T: Clone>(v: &mut Vec<T>, s: &[T]) -> (u32, u32) {
@@ -260,6 +269,12 @@ impl DList {
                 }
                 DCmd::Label(h) => label_begin(cb, h),
                 DCmd::LabelEnd => label_end(cb),
+                DCmd::Hook(i) => {
+                    let f = self.hooks.get(i as usize).and_then(|m| m.lock().unwrap_or_else(|e| e.into_inner()).take());
+                    if let Some(f) = f {
+                        f(cb);
+                    }
+                }
             }
         }
     }
@@ -289,6 +304,18 @@ impl Recorder {
         let mut l = self.list.borrow_mut();
         let c = f(&mut l);
         l.cmds.push(c);
+    }
+
+    /// A hook's work: recorded now on a real command buffer, else into the list.
+    pub(crate) unsafe fn cmd_hook(&self, cb: vk::CommandBuffer, f: Hook) {
+        if is_deferred(cb) {
+            self.push(|l| {
+                l.hooks.push(std::sync::Mutex::new(Some(f)));
+                DCmd::Hook(l.hooks.len() as u32 - 1)
+            });
+        } else {
+            f(cb);
+        }
     }
 
     /// A checkpoint's marker (`Exec::checkpoint`), where the device has checkpoints.

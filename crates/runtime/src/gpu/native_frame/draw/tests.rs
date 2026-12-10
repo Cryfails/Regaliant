@@ -704,6 +704,9 @@ fn io(code_hash: u64, bindings: Vec<tr::Binding>, resources: Vec<Resolved>) -> S
         mrt_count: 0,
         fmt: Default::default(),
         cover: Default::default(),
+        lod_on: false,
+        lod_forms: std::sync::Arc::from([]),
+        lod_info_at: 0,
     }
 }
 
@@ -3864,6 +3867,9 @@ fn an_unchecked_v_sharps_vertex_binding_is_its_arena_run() {
     }
     assert_eq!(bound(&stage(0, None)), Ok(vec![(vk::Buffer::null(), 256, 32)]));
 }
+
+#[path = "../readinplace_draw_tests.rs"]
+mod readinplace_draw_tests;
 
 /// Vertex pulling (`vtxin`): a vertex fetch the vertex input unit cannot serve is not refused when the raw route has the V#'s layout: the
 /// resource is a raw buffer by device address (`VertexInput::raw`, the layout and the byte-position info block), its Locations are

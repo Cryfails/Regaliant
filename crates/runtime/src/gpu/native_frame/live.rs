@@ -1351,7 +1351,14 @@ static TOTALS: HoleTotals = HoleTotals(Mutex::new(BTreeMap::new()));
 
 impl HoleTotals {
     fn note(&self, name: &'static str) {
-        *self.0.lock().entry(name).or_insert(0) += 1;
+        self.note_by(name, 1);
+    }
+
+    /// `n` of a hole at once (nothing for 0).
+    fn note_by(&self, name: &'static str, n: u64) {
+        if n != 0 {
+            *self.0.lock().entry(name).or_insert(0) += n;
+        }
     }
 
     /// The totals line of the holes noted since the last call (None: none were), and forgets them.
@@ -1534,6 +1541,8 @@ pub struct LiveShared {
     flight: Arc<Flight>,
     /// Flips, consumer calls and their time, draw lanes made.
     counts: Counts,
+    /// The change feed of the sparse images (`images/sparse/feed`): the game's map and unmap calls become their binds, at the start of a submission.
+    sparse: super::images::sparse::feed::SparseLane,
 }
 
 /// What a feed that added a note or an unknown writer returns: its record sequence and the cause of the unknown writer it raised, if it raised one.
@@ -1911,7 +1920,26 @@ impl LiveShared {
             draws_refused: Mutex::new(None),
             flight,
             counts: Counts::default(),
+            sparse: super::images::sparse::feed::SparseLane::new(),
         })
+    }
+
+    /// The sparse lane: where the images made sparse are followed and the binder (page pool and bind queue) is set.
+    pub fn sparse(&self) -> &super::images::sparse::feed::SparseLane {
+        &self.sparse
+    }
+
+    /// The start of a game submission (`LiveCp::before_submission`): the map changes since the last one reach the sparse images; a replay host counts
+    /// the save's `mapchg` ranges instead. Nothing moved: two atomic loads and a slice test, no lock.
+    fn sparse_submission(&self) {
+        use super::images::sparse::feed::KernelLog;
+        let host = &self.arena.host;
+        let Some((out, notes)) = self.sparse.submission(&KernelLog, host.sparse_follows_map_log(), host.replay_map_changes(), &|r| Arena::non_resident_spans(&*self.arena, r)) else { return };
+        for (_, why) in &out.refused {
+            TOTALS.note_by(why, 1);
+        }
+        TOTALS.note_by(super::images::name::PRT_CHANGE_LOG_OVERFLOW, notes.overflow);
+        TOTALS.note_by(super::images::name::PRT_REPLAY_MAP_CHANGE, notes.replay_units);
     }
 
     /// Gives the shared engine its refusal rings (once, when the device made them).
@@ -2614,6 +2642,10 @@ impl super::lodfeed::LodSink for LiveQueue {
 impl LiveCp for LiveQueue {
     fn recording(&self) -> bool {
         self.spine.holds_work(self.slot)
+    }
+
+    fn before_submission(&self) {
+        self.shared.sparse_submission();
     }
 
     fn stream_words(&self, words: &[(u64, u32)], label: Option<(u64, u64, bool)>) -> Result<StreamWords, Stop> {

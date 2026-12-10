@@ -1160,6 +1160,40 @@ pub fn gpu_visible_totals() -> (u64, u64, u64) {
     (direct, flexible, n)
 }
 
+/// The parts of [lo, hi) that are not mapped, as sorted, disjoint [start, end) runs: a byte is mapped when a mapping that is not Reserved
+/// and has a protection holds it (the test of `mapped`, `readable` and `mapped_span`; a Reserved or protection-less mapping holds no bytes
+/// the guest can use, so it counts as unmapped here too). Pure over the table.
+fn unmapped_runs_in(vmas: &BTreeMap<u64, Vma>, lo: u64, hi: u64) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    if lo >= hi {
+        return out;
+    }
+    // (The mapping holding `lo`, if any, then the ones that start inside the range: one ordered walk, no allocation but the output.)
+    let from = vmas.range(..=lo).next_back().filter(|(_, v)| lo < v.end()).map_or(lo, |(&k, _)| k);
+    let mut at = lo;
+    for (_, v) in vmas.range(from..hi) {
+        if v.kind == VmaKind::Reserved || v.prot == 0 {
+            continue;
+        }
+        if v.start > at {
+            out.push((at, v.start));
+        }
+        at = at.max(v.end().min(hi));
+    }
+    if at < hi {
+        out.push((at, hi));
+    }
+    out
+}
+
+/// The parts of [lo, hi) that are not mapped (`unmapped_runs_in`), under one `MEM` lock: what the sparse residency of a partially-resident
+/// texture reads as its non-resident pages (the unmapped pages of a PRT aperture, `ps5::PRT_APERTURES`). One lock take and one walk of the
+/// mappings the range meets; the caller asks for a texture's span, never the whole address space.
+pub fn unmapped_runs(lo: u64, hi: u64) -> Vec<(u64, u64)> {
+    let st = MEM.lock();
+    unmapped_runs_in(&st.vmas, lo, hi)
+}
+
 /// The mapped, readable mapping containing `a` as [start, end), if any.
 pub fn mapped_span(a: u64) -> Option<(u64, u64)> {
     let st = MEM.lock();
@@ -4986,6 +5020,32 @@ mod tests {
         }
         let g2 = MAP_GEN.load(std::sync::atomic::Ordering::SeqCst);
         assert!(!revalidate(&mut runs, g1, g2), "changes no longer all known");
+    }
+
+    /// `unmapped_runs_in`: gaps between mappings, a Reserved and a protection-less mapping count as unmapped, the range's own edges cut the
+    /// runs, adjacent mappings leave no run, and an empty or reversed range has none.
+    #[test]
+    fn unmapped_runs_are_the_gaps_a_reserved_and_a_protectionless_mapping_and_the_edges() {
+        let mut t: BTreeMap<u64, Vma> = BTreeMap::new();
+        let mut put = |start: u64, size: u64, kind: VmaKind, prot: u32| {
+            t.insert(start, vma_of(start, size, kind, prot, 0, 0, "t"));
+        };
+        put(0x1_0000, 0x1_0000, VmaKind::Flexible, 3); // 1_0000..2_0000 mapped
+        put(0x2_0000, 0x1_0000, VmaKind::Direct, 1); // adjacent: no run between
+        put(0x4_0000, 0x1_0000, VmaKind::Reserved, 3); // reserved: unmapped
+        put(0x5_0000, 0x1_0000, VmaKind::Flexible, 0); // no protection: unmapped
+        put(0x7_0000, 0x1_0000, VmaKind::Flexible, 3);
+        assert_eq!(unmapped_runs_in(&t, 0, 0x9_0000), vec![(0, 0x1_0000), (0x3_0000, 0x7_0000), (0x8_0000, 0x9_0000)]);
+        // cut to the range, from inside a mapping and ending inside one
+        assert_eq!(unmapped_runs_in(&t, 0x1_8000, 0x7_8000), vec![(0x3_0000, 0x7_0000)]);
+        assert_eq!(unmapped_runs_in(&t, 0x2_8000, 0x3_8000), vec![(0x3_0000, 0x3_8000)]);
+        // wholly mapped, wholly unmapped, empty, reversed
+        assert!(unmapped_runs_in(&t, 0x1_0000, 0x3_0000).is_empty());
+        assert_eq!(unmapped_runs_in(&t, 0x4_1000, 0x4_2000), vec![(0x4_1000, 0x4_2000)]);
+        assert!(unmapped_runs_in(&t, 0x1_0000, 0x1_0000).is_empty() && unmapped_runs_in(&t, 0x2_0000, 0x1_0000).is_empty());
+        assert_eq!(unmapped_runs_in(&BTreeMap::new(), 0x1000, 0x3000), vec![(0x1000, 0x3000)]);
+        // must change nothing: a range wholly inside one mapping has no run
+        assert!(unmapped_runs_in(&t, 0x1_2000, 0x1_4000).is_empty());
     }
 
     fn vma_of(start: u64, size: u64, kind: VmaKind, prot: u32, phys: u64, mtype: i32, name: &str) -> Vma {

@@ -44,6 +44,7 @@ pub(crate) use memplace::SharedPlacer;
 mod planes;
 mod samplercap;
 mod sheet;
+pub mod sparse;
 mod standin;
 mod target_spec;
 mod tsharp;
@@ -155,6 +156,29 @@ pub mod name {
     /// format or view does not make the zero a zero texel (`prt_zero_exact`, `prt_view_ok`): what a fetch of a non-resident texel returns
     /// is not defined by a source the port holds. The image is not made, or a later use of one made with the zero is refused,
     pub const PRT_NONRESIDENT_VALUE_UNPROVEN: &str = "prt_nonresident_value_unproven";
+    // ---- sparse residency of partially-resident textures (`images/sparse`; DRAFT-B, owner G391: a read of a non-resident layer is accepted
+    // and counted, never refused for want of a console; an image the device cannot make sparse takes the named dense route, never a refusal of the read).
+    /// A read of a non-resident layer of a PRT texture, given the value the device gives (Vulkan `residencyNonResidentStrict`: "as if the
+    /// resource was populated with 0"); counted by image format, never refused. Replaces `prt_nonresident_value_unproven`.
+    pub const PRT_NONRESIDENT_DEVICE_VALUE: &str = "prt_nonresident_device_value";
+    /// The device does not report `residencyNonResidentStrict` (`VkPhysicalDeviceSparseProperties`): Vulkan leaves a non-resident read undefined, so the image takes the dense route.
+    pub const PRT_DEVICE_NOT_STRICT: &str = "prt_device_not_strict";
+    /// The device offers no `sparseBinding`, or no `sparseResidencyImage2D` (`sparseResidencyImage3D` for a volume, `sparseResidencyImageNSamples` for MSAA): dense route.
+    pub const PRT_SPARSE_UNSUPPORTED: &str = "prt_sparse_unsupported";
+    /// `vkGetPhysicalDeviceSparseImageFormatProperties` returns no entry for the image's format, type, samples, usage and tiling: dense route.
+    pub const PRT_SPARSE_FORMAT_UNSUPPORTED: &str = "prt_sparse_format_unsupported";
+    /// No queue family has `VK_QUEUE_SPARSE_BINDING_BIT` (`vkQueueBindSparse` needs one): dense route.
+    pub const PRT_SPARSE_NO_QUEUE: &str = "prt_sparse_no_queue";
+    /// The format has `VK_SPARSE_IMAGE_FORMAT_SINGLE_MIPTAIL_BIT` ("a single mip tail region for all array layers") on an array whose layers differ in residency: one tail cannot be per layer; dense route.
+    pub const PRT_SPARSE_SINGLE_MIPTAIL: &str = "prt_sparse_single_miptail";
+    /// A map or unmap edge cuts a residency unit (a sparse image block, or a level's or layer's mip tail): Vulkan binds whole blocks and whole tails only; dense route for the image.
+    pub const PRT_BIND_GRANULARITY: &str = "prt_bind_granularity";
+    /// The engine's sparse page pool cannot grow (device memory refused): dense route for the image.
+    pub const PRT_PAGE_POOL_FULL: &str = "prt_page_pool_full";
+    /// Replay note, not a fallback: a `mapchg` line of the save meets a sparse image; the save gives ranges, not the state after, so the units keep their frame-start residency and are counted.
+    pub const PRT_REPLAY_MAP_CHANGE: &str = "prt_replay_map_change";
+    /// Live note, not a fallback: the kernel's change log overflowed between two reads, so every sparse image is queried again in full.
+    pub const PRT_CHANGE_LOG_OVERFLOW: &str = "prt_change_log_overflow";
     /// the device has no buffer device addresses or the kernel's pipeline could not be made,
     pub const IMAGE_GPU_DETILE_UNAVAILABLE: &str = "image_gpu_detile_unavailable";
     /// and memory that has two homes: a recorded storage-image write to the same memory (another image's store) and a recorded buffer
@@ -390,6 +414,9 @@ enum Purpose {
 struct Entry {
     /// The image was made with `CUBE_COMPATIBLE`: a CUBE or CUBE_ARRAY view of it can be made.
     cube_ok: bool,
+    /// The image's sparse-residency record (`images/sparse`): None for every image made as before (placer-bound dense memory). Set only by the
+    /// sparse creation path (piece prtb2make); until then it is None everywhere.
+    sparse: Option<sparse::SparseId>,
     image: vk::Image,
     memory: vk::DeviceMemory,
     format: vk::Format,
@@ -769,6 +796,12 @@ pub enum Layer {
     Gpu,
     /// The save names another hole kind there (its bytes are held but not proven).
     Other,
+    /// A non-resident layer of a sparse image (`images/sparse`): no bytes are uploaded and none are proven; a read of it gives the value the
+    /// device gives for a non-resident region (Vulkan, `VkPhysicalDeviceSparseProperties::residencyNonResidentStrict`: "access to
+    /// non-resident regions of resources will be guaranteed to return values as if the resource was populated with 0"), counted under
+    /// `prt_nonresident_device_value`. Nothing produces it yet (`classify_layer` never returns it); `first_touch` treats it like `Other`
+    /// (replace) until the piece that proves reads of it (prtb5value) says more.
+    DeviceValue,
 }
 
 /// The class of a layer's range: the first save hole on it, and whether the arena holds all of it.

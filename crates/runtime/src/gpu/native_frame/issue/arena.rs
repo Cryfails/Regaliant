@@ -772,6 +772,40 @@ pub fn non_resident_of(nonres: &[(u64, u64)], r: GuestRange) -> bool {
     nonres.get(first).is_some_and(|s| s.0 < end)
 }
 
+/// The parts of `nonres` (`(start, end)`, sorted by start, disjoint) inside `r`, each cut to `r`, sorted: the exact spans behind
+/// [`non_resident_of`] (one binary search and one step per span met). For `r.len > 0` the result is empty exactly when `non_resident_of` is
+/// false; a zero-length `r` holds no byte, so it has no span.
+pub fn non_resident_spans_of(nonres: &[(u64, u64)], r: GuestRange) -> Vec<(u64, u64)> {
+    let end = r.base.saturating_add(r.len);
+    let first = nonres.partition_point(|s| s.1 <= r.base);
+    nonres[first..].iter().take_while(|s| s.0 < end).map(|s| (s.0.max(r.base), s.1.min(end))).filter(|s| s.0 < s.1).collect()
+}
+
+/// The spans of `r` for which `any` (the answer of `Arena::non_resident` or `Host::non_resident`: some byte of the range is non-resident) holds,
+/// found by halving: the exact byte spans, sorted, adjacent ones joined. The default of `Arena::non_resident_spans` for an arena that answers
+/// only the yes or no; one `any` call per halving step (about `2 * 64` per span met), so an arena that holds its spans answers with
+/// [`non_resident_spans_of`] instead.
+pub fn non_resident_spans_by(r: GuestRange, any: &dyn Fn(GuestRange) -> bool) -> Vec<(u64, u64)> {
+    fn go(lo: u64, hi: u64, any: &dyn Fn(GuestRange) -> bool, out: &mut Vec<(u64, u64)>) {
+        if lo >= hi || !any(GuestRange { base: lo, len: hi - lo }) {
+            return;
+        }
+        if hi - lo == 1 {
+            match out.last_mut() {
+                Some(last) if last.1 == lo => last.1 = hi,
+                _ => out.push((lo, hi)),
+            }
+            return;
+        }
+        let mid = lo + (hi - lo) / 2;
+        go(lo, mid, any, out);
+        go(mid, hi, any, out);
+    }
+    let mut out = Vec::new();
+    go(r.base, r.base.saturating_add(r.len), any, &mut out);
+    out
+}
+
 /// The least base of `sorted` that is `base` or above (one binary search).
 pub fn first_at_or_above(sorted: &[u64], base: u64) -> Option<u64> {
     sorted.get(sorted.partition_point(|b| *b < base)).copied()
@@ -1362,6 +1396,10 @@ impl Arena for GpuArena {
 
     fn non_resident(&self, r: GuestRange) -> bool {
         non_resident_of(&self.nonres, r)
+    }
+
+    fn non_resident_spans(&self, r: GuestRange) -> Vec<(u64, u64)> {
+        non_resident_spans_of(&self.nonres, r)
     }
 
     fn gpu_written(&self, r: GuestRange) -> bool {

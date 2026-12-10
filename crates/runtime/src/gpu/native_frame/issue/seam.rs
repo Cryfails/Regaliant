@@ -379,6 +379,13 @@ pub trait Arena {
     fn non_resident(&self, _r: GuestRange) -> bool {
         false
     }
+    /// The parts of `r` the save names non-resident (each cut to `r`, sorted, disjoint): the byte spans behind [`Arena::non_resident`], which
+    /// the sparse residency of a PRT texture (`images/sparse`) turns into units. The default finds them from `non_resident` alone by halving
+    /// (`arena::non_resident_spans_by`), so it agrees with it for every range of one byte or more; an arena that holds the spans answers directly
+    /// (`arena::non_resident_spans_of`).
+    fn non_resident_spans(&self, r: GuestRange) -> Vec<(u64, u64)> {
+        super::arena::non_resident_spans_by(r, &|x| self.non_resident(x))
+    }
     /// The parts of `r` recorded device work wrote (each cut to `r`): what a read back of `r` into the CPU view replaces.
     /// `--run-all` names the draws that read them. Empty by default.
     fn gpu_written_pieces(&self, _r: GuestRange) -> Vec<(u64, u64)> {

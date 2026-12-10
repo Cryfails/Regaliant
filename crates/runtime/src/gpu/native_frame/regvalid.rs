@@ -1,28 +1,20 @@
 //! Register proof bits: which registers of a queue's context, SH and UCONFIG files the command stream (or a saved frame) wrote.
 //!
-//! The register file holds 32-bit words. A register nothing wrote reads 0, and a draw or dispatch that applies it would take that 0
-//! for the game's value. The proof is one bit per register of the three files (context 0x2000, SH 0x400, UCONFIG 0x4000 registers:
+//! The register file holds 32-bit words. Proof says which of those words a consumer can apply.
+//! The proof is one bit per register of the three files (context 0x2000, SH 0x400, UCONFIG 0x4000 registers:
 //! 128 + 16 + 256 words of 64 bits, 3,200 bytes a queue), set by every write path (`Regs::set`, a LOAD pair table, a register-form
-//! WRITE_DATA, COPY_DATA or DMA_DATA through `Regs::write_by_addr`), cleared by the writes the walk does not carry out, and carried
+//! WRITE_DATA or COPY_DATA through `Regs::write_by_addr`), cleared when the packet leaves an unknown value, and carried
 //! with the values by the context push and pop. A draw or dispatch whose applied register has a clear bit refuses by that register's
 //! name: `register_unwritten:<name>`, no value applied.
 //!
-//! What the bits start as, and what a reset leaves, follows the console first (`regvalid_console.rs` has the rules and the sources):
+//! The proof sources at queue start and across resets (`regvalid_console.rs`):
 //!  - A new queue (`Regs::fresh`) holds the register values the console's default tables name (`hle::libs::agc_defaults`, what the game
 //!    sees on the console) and proves exactly those registers in the SH and UCONFIG files; the live path starts here. Its context file takes the
-//!    state a CLEAR_STATE leaves, in the same order of sources: the console's values (proven as written, `ctx`), then for each other register of
-//!    Mesa's clear state Mesa's value, then AMD's reset value (`Proof::ctx_start`, proven apart); only a register no source names stays 0 and
-//!    unproven. A draw that applies one of the `ctx_start` registers the game has not written counts `register_queue_start_default:<NAME>` once
-//!    (`DrawProof::note_defaults`), never a refusal. Evidence for the order: the game's own streams start every frame with CLEAR_STATE
-//!    (`sceAgcDcbResetQueue`: 18 of 18 saved frames hold exactly one, and none of 56,892 draws saw a register it had neither cleared nor
-//!    written) and the library's submit adds no preamble (`agcdriver.rs`), so the state before the first CLEAR_STATE is one the game does not
-//!    rely on; the library that would say what a console queue holds is not supplied (owner G391: best evidence, named). A CLEAR_STATE ends it.
-//!  - CLEAR_STATE (PAL `PFP_CLEAR_STATE_cmd_enum` 0, the private CONTEXT_STATE 0, and the clear of 3): each context register the console
-//!    defaults name takes that value and is proven; each other register of Mesa's `gfx103_emulate_clear_state`
-//!    (`src/amd/common/ac_shadowed_regs.c`, AMD copyright, "Set context registers same as CLEAR_STATE to initialize shadow memory", the same
-//!    14 ranges as its `Gfx103ContextShadowRange`) takes Mesa's value and is proven, except PA_SC_TILE_STEERING_OVERRIDE (0x2835C), whose
-//!    value Mesa takes from the device (`info->pa_sc_tile_steering_override`) unless the console names it; every register in neither is 0
-//!    and unproven. The SH and UCONFIG files are not touched (Mesa emulates context registers only).
+//!    queue-start assumptions (console defaults, then AMD's GFX10.3 clear image, then power-on
+//!    defaults). Replay names use of the latter two via DrawProof::note_defaults.
+//!  - CLEAR_STATE (PAL PFP_CLEAR_STATE_cmd_enum operations 0 and 3, or private CONTEXT_STATE
+//!    operations 0 and 3): only AMD's GFX10.3 clear image provides proof of context values.
+//!    PA_SC_TILE_STEERING_OVERRIDE depends on the guest device. SH and UCONFIG are untouched.
 //!  - ACB_RESET (the private packet `pop::ACB_RESET`, what `sceAgcAcbResetQueue` emits): no primary source says what it does to the SH registers
 //!    (AMD's public register headers and PAL/Mesa have no such packet; the old core's fill with 0 cites nothing). The owner's decision (12-09, "take the
 //!    console default") defines it as leaving the console default state (`regvalid_acbreset.rs`): each SH register the console's default table names takes
@@ -34,25 +26,18 @@
 //! Which registers a draw or dispatch applies is `DRAW_CTX`, `DRAW_SH`, `DRAW_UC` and `CS_SH` (the generated tables): every register the
 //! draw path or the compute path reads, with the condition under which it reads it (`Gate`). A register the game never reaches under
 //! a condition (the line width of a triangle draw, the colour registers of a depth-only draw) is not asked for. The
-//! register proof includes the documented reset-only context words when geometry applies them.
+//! proof gate applies the same rules in live and replay. Replay alone collects the queue-start
+//! labels on successful draws.
 //!
-//! Cost (CPU only, the reader thread; no GPU work): one bit set per register written (about 0.3 ns, `plan-R13` measured +0.29 ns per
-//! write for one bit test), one 1 KiB bitmap copy, one 1 KiB zero fill (`ctx_start`) and about 230 constant stores per CLEAR_STATE, two 128 B bitmap copies and about 10 stores per ACB_RESET (the console-named SH registers proven, the others marked reset-unset), 1 KiB more per pushed context. Per draw: one bool test for the queue-start count (`Proof::start_live`, false on every queue after its first CLEAR_STATE; while true, a draw whose
-//! context masks fail re-tests them with `ctx_start` ORed in (1 KiB OR) and counts its labels over the applied context table: cold, never reached by a
-//! frame of the game), about
-//! 60 word tests (`always`) and the gated ones the draw's state asks for, and three run tests (a user-data or interpolant count
-//! of up to 32 bits is at most two word tests): about 50 to 150 ns, an estimate from the counts, not measured. Per dispatch about 5
-//! word tests. Memory 4,224 bytes a queue (3,200 and the 1 KiB `ctx_start`, plus the flag); the pushed context carries 1 KiB more.
+//! CLEAR_STATE writes the image and replaces the context proof at packet time. Draw validation
+//! tests the applied register masks. The cold queue-start path can retry the masks with its
+//! queue-start proof merged in. A dispatch uses the SH proof. There is no GPU work for proof.
 
 use super::{CTX_BASE, CTX_DWORDS, SH_BASE, SH_DWORDS, Space, UC_BASE, UC_DWORDS, Regs};
 use std::sync::OnceLock;
 
 /// The refusal of a draw or dispatch, and the name of a skipped register read (detail: the register's byte address).
 pub const REGISTER_UNWRITTEN: &str = "register_unwritten";
-
-/// The label a draw counts when it applies a context register that only AMD's reset value proves (the game never wrote it, a CLEAR_STATE
-/// left it, no console default and no Mesa clear-state value names it), followed by `:<NAME>`. A label, never a refusal.
-pub const REGISTER_RESET_DEFAULT: &str = "register_reset_default";
 
 /// The label a draw counts when it applies a context register that only the queue-start default proves (a new queue the game has not cleared
 /// or written it on: Mesa's clear-state value, else AMD's reset value; no console default names it), followed by `:<NAME>`. A label, never a refusal.
@@ -139,15 +124,9 @@ pub struct Proof {
     /// Set by `Regs::clear_sh` only; every later loss of an SH proof bit (`unset`, `unset_run`, `unset_all`, a pair table's unproven write) clears it,
     /// so a register unproven for another reason keeps the plain name.
     pub sh_reset: [u64; SH_WORDS],
-    /// The context registers a CLEAR_STATE left at AMD's reset value (`regvalid_console.rs`, the third source: no console default and no Mesa value
-    /// names them) that nothing has written or lost the proof of since (one bit each, 1 KiB). Their `ctx` bit stays clear: a write sets it, so
-    /// `ctx` is "the game wrote it" and this is "the reset value stands"; `test` accepts either and `reset_test` tells them apart. Set by
-    /// `console::clear_context` and `Regs::restore_context` only; every loss of a context proof bit (`unset`, `unset_run`, `unset_all`, a pair
-    /// table's unproven write) clears it.
-    pub ctx_reset: [u64; CTX_WORDS],
     /// The context registers a new queue holds at their queue-start default (`regvalid_console.rs`: Mesa's clear-state value, else AMD's reset value; the
     /// registers the console names are in `ctx` as always) that nothing has written or lost the proof of since (one bit each, 1 KiB). Their `ctx` bit is
-    /// clear: a write sets it, so `test` accepts either and `start_test` tells them apart (the same arrangement as `ctx_reset`). Set by `console::fresh`
+    /// clear: a write sets it, so `test` accepts either and `start_test` tells them apart. Set by `console::fresh`
     /// (a new queue) and `Regs::restore_context` only; every loss of a context proof bit clears it, a CLEAR_STATE clears all of it.
     pub ctx_start: [u64; CTX_WORDS],
     /// Some `ctx_start` bit may still be set (false: none is). Kept so the draw path pays one bool test, not a 1 KiB scan, while no queue-start
@@ -158,12 +137,12 @@ pub struct Proof {
 impl Proof {
     /// No register written.
     pub const fn none() -> Proof {
-        Proof { ctx: [0; CTX_WORDS], sh: [0; SH_WORDS], uc: [0; UC_WORDS], sh_reset: [0; SH_WORDS], ctx_reset: [0; CTX_WORDS], ctx_start: [0; CTX_WORDS], start_live: false }
+        Proof { ctx: [0; CTX_WORDS], sh: [0; SH_WORDS], uc: [0; UC_WORDS], sh_reset: [0; SH_WORDS], ctx_start: [0; CTX_WORDS], start_live: false }
     }
 
     /// Every register proven (a saved frame's state; a test's).
     pub const fn all() -> Proof {
-        Proof { ctx: [!0; CTX_WORDS], sh: [!0; SH_WORDS], uc: [!0; UC_WORDS], sh_reset: [0; SH_WORDS], ctx_reset: [0; CTX_WORDS], ctx_start: [0; CTX_WORDS], start_live: false }
+        Proof { ctx: [!0; CTX_WORDS], sh: [!0; SH_WORDS], uc: [!0; UC_WORDS], sh_reset: [0; SH_WORDS], ctx_start: [0; CTX_WORDS], start_live: false }
     }
 
     #[inline]
@@ -184,23 +163,16 @@ impl Proof {
         }
     }
 
-    /// Register `index` of `space` has a value a draw may apply: the game wrote it, or (a context register) a CLEAR_STATE left it at AMD's reset
-    /// value. An index past the file has none.
+    /// Register `index` of `space` has proven state or a context queue-start default.
     #[inline]
     pub fn test(&self, space: Space, index: u32) -> bool {
-        self.written(space, index) || (space == Space::Ctx && (self.reset_test(index) || self.start_test(index)))
+        self.written(space, index) || (space == Space::Ctx && self.start_test(index))
     }
 
-    /// Register `index` of `space` is proven by a write, a console default or Mesa's clear state (not by AMD's reset value alone).
+    /// Register `index` is proven by a write, a console default at queue start, or the CLEAR_STATE image.
     #[inline]
     pub fn written(&self, space: Space, index: u32) -> bool {
         self.words(space).get((index >> 6) as usize).is_some_and(|w| w >> (index & 63) & 1 != 0)
-    }
-
-    /// Context register `index` holds AMD's reset value, left by a CLEAR_STATE, and has not been written since (see `ctx_reset`).
-    #[inline]
-    pub fn reset_test(&self, index: u32) -> bool {
-        !self.written(Space::Ctx, index) && self.ctx_reset.get((index >> 6) as usize).is_some_and(|w| w >> (index & 63) & 1 != 0)
     }
 
     /// Context register `index` holds its queue-start default (a new queue, no CLEAR_STATE since) and has not been written since (see `ctx_start`).
@@ -224,9 +196,6 @@ impl Proof {
         if space == Space::Sh && let Some(w) = self.sh_reset.get_mut((index >> 6) as usize) {
             *w &= !(1 << (index & 63));
         }
-        if space == Space::Ctx && let Some(w) = self.ctx_reset.get_mut((index >> 6) as usize) {
-            *w &= !(1 << (index & 63));
-        }
         if space == Space::Ctx && let Some(w) = self.ctx_start.get_mut((index >> 6) as usize) {
             *w &= !(1 << (index & 63));
         }
@@ -246,7 +215,6 @@ impl Proof {
         }
         if space == Space::Ctx {
             for i in first..end.max(first) {
-                self.ctx_reset[(i >> 6) as usize] &= !(1 << (i & 63));
                 self.ctx_start[(i >> 6) as usize] &= !(1 << (i & 63));
             }
         }
@@ -259,7 +227,6 @@ impl Proof {
             self.sh_reset.fill(0);
         }
         if space == Space::Ctx {
-            self.ctx_reset.fill(0);
             self.ctx_start.fill(0);
             self.start_live = false;
         }
@@ -278,10 +245,9 @@ impl Proof {
             return true;
         }
         let words = self.words(space);
-        // A context word also holds the registers AMD's reset value stands for (`ctx_reset`) and the queue-start defaults (`ctx_start`).
         let word = |k: usize| {
             words.get(k).copied().unwrap_or(0)
-                | if space == Space::Ctx { self.ctx_reset.get(k).copied().unwrap_or(0) | if self.start_live { self.ctx_start.get(k).copied().unwrap_or(0) } else { 0 } } else { 0 }
+                | if space == Space::Ctx && self.start_live { self.ctx_start.get(k).copied().unwrap_or(0) } else { 0 }
         };
         let (w, o) = ((first >> 6) as usize, first & 63);
         let need = if n >= 64 { !0u64 } else { (1u64 << n) - 1 };
@@ -345,16 +311,7 @@ struct Run {
     first: u32,
 }
 
-/// An applied context register a CLEAR_STATE can leave at AMD's reset value alone (no console default and no Mesa value names it), and the
-/// label a draw that relies on that value counts: `register_reset_default:<NAME>`.
-struct ResetEnt {
-    ent: Ent,
-    label: &'static str,
-}
-
 struct Table {
-    /// The applied registers AMD's reset value alone can prove, checked separately from the masks.
-    reset: Vec<ResetEnt>,
     ctx: Masks,
     sh: Masks,
     uc: Masks,
@@ -372,11 +329,8 @@ fn index_of(space: Space, addr: u32) -> u32 {
     }
 }
 
-/// `reset_only`: the context registers a CLEAR_STATE proves by AMD's reset value alone (`console::clear_state().reset`); a table with no context
-/// entry takes none.
-fn compile(ents: &[(Space, &[Ent])], reset_only: &[u64; CTX_WORDS]) -> Table {
+fn compile(ents: &[(Space, &[Ent])]) -> Table {
     let mut t = Table {
-        reset: Vec::new(),
         ctx: Masks::default(),
         sh: Masks::default(),
         uc: Masks::default(),
@@ -393,15 +347,6 @@ fn compile(ents: &[(Space, &[Ent])], reset_only: &[u64; CTX_WORDS]) -> Table {
                 Space::Sh => &mut t.sh,
                 Space::Uc => &mut t.uc,
             };
-            // A context register only AMD's reset value proves is tested apart (`Proof::test`), and a draw that relies on it counts the label.
-            // (A counted family keeps its run: `run_set` accepts the reset bits.)
-            if space == Space::Ctx && reset_only[(i >> 6) as usize] >> (i & 63) & 1 != 0 {
-                let tail = e.name.strip_prefix("register_unwritten:").unwrap_or(e.name);
-                t.reset.push(ResetEnt { ent: *e, label: &*Box::leak(format!("{REGISTER_RESET_DEFAULT}:{tail}").into_boxed_str()) });
-                if !matches!(e.gate, Gate::PsIn(_) | Gate::GsUser(_) | Gate::PsUser(_) | Gate::CsUser(_)) {
-                    continue;
-                }
-            }
             match e.gate {
                 Gate::Always => Masks::add(&mut masks.always, i),
                 Gate::PsIn(0) => t.ps_in = Run { first: i },
@@ -418,7 +363,7 @@ fn compile(ents: &[(Space, &[Ent])], reset_only: &[u64; CTX_WORDS]) -> Table {
 
 fn draw_table() -> &'static Table {
     static T: OnceLock<Table> = OnceLock::new();
-    T.get_or_init(|| compile(&[(Space::Ctx, DRAW_CTX), (Space::Sh, DRAW_SH), (Space::Uc, DRAW_UC)], &console::clear_state().reset))
+    T.get_or_init(|| compile(&[(Space::Ctx, DRAW_CTX), (Space::Sh, DRAW_SH), (Space::Uc, DRAW_UC)]))
 }
 
 struct ResolveTable {
@@ -492,7 +437,7 @@ fn resolve_proof(regs: &Regs) -> Result<ResolveInputs, &'static str> {
 
 fn cs_table() -> &'static Table {
     static T: OnceLock<Table> = OnceLock::new();
-    T.get_or_init(|| compile(&[(Space::Sh, CS_SH)], &[0; CTX_WORDS]))
+    T.get_or_init(|| compile(&[(Space::Sh, CS_SH)]))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -616,7 +561,7 @@ fn conditional_masks_ok(m: &Masks, bits: &[u64], gates: &Gates) -> bool {
     true
 }
 
-/// The active proof conditions of a draw, retained for the reset-source labels.
+/// The active proof conditions of a draw. Replay uses them for queue-start labels.
 pub struct DrawProof(DrawInputs);
 
 enum DrawInputs {
@@ -634,9 +579,6 @@ impl DrawProof {
     }
 
     pub fn note_defaults(&self, regs: &Regs, notes: &mut Vec<&'static str>) {
-        if let DrawInputs::Geometry(g) = &self.0 {
-            note_reset_defaults(draw_table(), regs, g, notes);
-        }
         if regs.proof.start_live {
             note_queue_start_defaults(regs, self, notes);
         }
@@ -656,8 +598,8 @@ pub fn draw(regs: &Regs, opcode: u32) -> Result<DrawProof, &'static str> {
 
 fn geometry_proof(t: &Table, regs: &Regs, opcode: u32) -> Result<Gates, &'static str> {
     let p = &regs.proof;
-    let g = match draw_masks(t, regs, opcode, &p.ctx) {
-        Some(g) => g,
+    match draw_masks(t, regs, opcode, &p.ctx) {
+        Some(g) => Ok(g),
         // A new queue's first draws: the registers its queue-start defaults stand for are not in `ctx`; tested again with them (cold, only while
         // `start_live`; no other draw reaches it).
         None if p.start_live => {
@@ -665,22 +607,10 @@ fn geometry_proof(t: &Table, regs: &Regs, opcode: u32) -> Result<Gates, &'static
             for (m, s) in merged.iter_mut().zip(&p.ctx_start) {
                 *m |= *s;
             }
-            match draw_masks(t, regs, opcode, &merged) {
-                Some(g) => g,
-                None => return Err(draw_name(regs, opcode)),
-            }
+            draw_masks(t, regs, opcode, &merged).ok_or_else(|| draw_name(regs, opcode))
         }
-        None => return Err(draw_name(regs, opcode)),
-    };
-    // The registers only AMD's reset value proves: applied when their condition holds, written or left at the reset value.
-    if !t.reset.is_empty() {
-        for r in &t.reset {
-            if g.applies(&r.ent) && !p.test(Space::Ctx, index_of(Space::Ctx, r.ent.addr)) {
-                return Err(r.ent.name);
-            }
-        }
+        None => Err(draw_name(regs, opcode)),
     }
-    Ok(g)
 }
 
 /// The masks of a draw against the proof words of the context file `ctx`: the conditions when every applied register of every file is proven, else None.
@@ -702,11 +632,6 @@ fn draw_masks(t: &Table, regs: &Regs, opcode: u32, ctx: &[u64; CTX_WORDS]) -> Op
         return None;
     }
     Some(g)
-}
-
-/// Reset-source labels are appended to the draw's existing notes using the original gate decision.
-fn note_reset_defaults(t: &Table, regs: &Regs, g: &Gates, out: &mut Vec<&'static str>) {
-    out.extend(t.reset.iter().filter(|r| g.applies(&r.ent) && regs.proof.reset_test(index_of(Space::Ctx, r.ent.addr))).map(|r| r.label));
 }
 
 #[cold]

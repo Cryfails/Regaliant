@@ -595,6 +595,7 @@ struct Rig {
     ring: u64,
     /// The command number of the next draw.
     seq: u64,
+    live_log: Option<Arc<parking_lot::Mutex<super::super::live::HoleLog>>>,
 }
 
 const PS_INVOKE_DISABLE: u32 = super::super::targetstate::PS_INVOKE_DISABLE;
@@ -641,6 +642,7 @@ fn rig() -> Rig {
         bases_unknown: 0,
         ring: 0,
         seq: 3,
+        live_log: None,
     }
 }
 
@@ -670,7 +672,12 @@ impl Rig {
             predicated,
             instance_ids,
         };
-        let io = Io { arena: &self.arena, rec: &mut self.rec, holes: &mut self.holes };
+        let mut live_holes = self.live_log.clone().map(super::super::live::LiveHoles::new);
+        let holes: &mut dyn HoleSink = match &mut live_holes {
+            Some(holes) => holes,
+            None => &mut self.holes,
+        };
+        let io = Io { arena: &self.arena, rec: &mut self.rec, holes };
         let mut cx = if self.live { Ctx::live(io, &mut self.imgs, &self.store) } else { Ctx::replay(io, &mut self.imgs, &self.store, &mut self.unrun) };
         cx.ring = self.ring;
         self.lane.draw(&at, &c, &mut cx)
@@ -3073,6 +3080,39 @@ fn draw_index_2_is_the_offset_draw_over_the_index_base_it_carries() {
     assert_eq!(r.draw(&regs, op::DRAW_INDEX_2, &[64, lo, hi, 6, 2], 1, false), Verdict::Skip("draw_initiator_unsupported:source_select"));
     // No indices: nothing to draw, nothing refused.
     assert_eq!(r.draw(&regs, op::DRAW_INDEX_2, &[64, lo, hi, 0, 0], 1, false), Verdict::Done);
+}
+
+#[test]
+fn cp3resid2_successful_live_draw_leaves_the_hole_log_empty() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let mut regs = index_regs(0);
+    let address = 0x28408;
+    let label = "register_queue_start_default:VGT_INDX_OFFSET";
+    let first = Regs::fresh();
+    let index = (address - 0x28000) / 4;
+    assert!(first.proof.start_test(index));
+    assert_eq!(regs.by_addr(address), first.by_addr(address));
+    regs.unprove_addr(address);
+    regs.proof.ctx_start = first.proof.ctx_start;
+    regs.proof.start_live = true;
+
+    let mut live = indexed_rig();
+    let hole_log = Arc::new(parking_lot::Mutex::new(super::super::live::HoleLog::default()));
+    live.live = true;
+    live.live_log = Some(hole_log.clone());
+    assert_eq!(live.offset2(&regs, 64, 0, 6), Verdict::Done);
+    live.close();
+    assert!(live.take().iter().any(|event| event.starts_with("draw_indexed")));
+    assert_eq!(hole_log.lock().take().values().sum::<u64>(), 0);
+
+    let mut replay = indexed_rig();
+    assert_eq!(replay.offset2(&regs, 64, 0, 6), Verdict::Done);
+    assert_eq!(replay.holes.0.iter().filter(|hole| hole.name == label).count(), 1);
+
+    regs.unprove_addr(address);
+    let reason = "register_unwritten:VGT_INDX_OFFSET";
+    assert_eq!(live.offset2(&regs, 64, 0, 6), Verdict::Skip(reason));
+    assert_eq!(hole_log.lock().take().get(reason), Some(&1));
 }
 
 #[test]

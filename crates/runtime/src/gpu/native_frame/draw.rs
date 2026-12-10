@@ -3729,7 +3729,9 @@ impl DrawLane {
         // CB_COLOR_CONTROL.MODE=CB_RESOLVE consumes the two surface views and no geometry.
         if proof.is_resolve() {
             let mut drawn = self.resolve_cb(cx, c.regs)?;
-            proof.note_defaults(c.regs, &mut drawn.notes);
+            if cx.unrun.is_replay() {
+                proof.note_defaults(c.regs, &mut drawn.notes);
+            }
             return Ok(drawn);
         }
         vgt::gate(c.regs, proof.indexed())?;
@@ -3937,7 +3939,9 @@ impl DrawLane {
                 Ok(Drawn::default())
             }
             Ok(recorded) => {
-                proof.note_defaults(regs, &mut notes);
+                if cx.unrun.is_replay() {
+                    proof.note_defaults(regs, &mut notes);
+                }
                 // The census rows of the target state rules (`targetstate`): one relaxed load a draw unless the census tool asked.
                 super::targetstate::note_draw(regs, &tgt, sel);
                 // The clip volume Vulkan holds only approximately (`drawstate::clip_volume`): drawn, with the named hole.

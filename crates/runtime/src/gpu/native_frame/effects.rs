@@ -16,6 +16,7 @@ mod dma_stream;
 mod dma_stream_tests;
 
 use super::reader::{Flow, Reader};
+use super::regs::Regs;
 use super::submit::{Effect, Stop, WaitEnd, WaitReq};
 use super::name;
 use super::savefmt::DataBase;
@@ -955,11 +956,20 @@ impl Reader {
                 }
             }
             0 => {
+                // PAL PM4_ME_WRITE_DATA defines an 18-bit register address and no high
+                // address for this destination. Keep the reader's byte and MMIO aliases.
+                let stride = if no_incr { 0 } else { 4 };
+                let base = a as u32;
+                let destinations = if no_incr { 1 } else { count as u32 };
+                if a > u64::from(REG_FIELD_MASK) || !(0..destinations).all(|i| {
+                    let r = base + stride * i;
+                    (!reg_in_windows(r) || r & 3 == 0) && Regs::resolve(r).is_some()
+                }) {
+                    self.skips.note_detail(name::REG_BEYOND_FILE, 2);
+                    return;
+                }
                 for i in 0..count {
-                    let r = (a as u32).wrapping_add(if no_incr { 0 } else { 4 * i as u32 });
-                    if !self.regs.write_by_addr(r, p(3 + i)) {
-                        self.skips.note_detail(name::REG_BEYOND_FILE, 2);
-                    }
+                    self.regs.write_by_addr(base + stride * i as u32, p(3 + i));
                 }
             }
             other => self.skips.note_detail(name::WRITE_DATA_DST_UNSUPPORTED, other),

@@ -494,27 +494,30 @@ fn native_frame_register_pairs_and_context_state_packets() {
 fn native_frame_a_register_table_on_a_page_the_cpu_rewrote_is_read_as_its_submission_saw_it() {
     use super::savefmt::CpuVer;
     let page = BASE + 0xB_0000;
-    let words = |a: u32, b: u32| {
+    let words = |a: u32, offset: u32, b: u32| {
         let mut bytes = vec![0u8; 4096];
-        bytes[..16].copy_from_slice(&[5u32, a, 6, b].iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>());
+        bytes[..16].copy_from_slice(&[5u32, a, offset, b].iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>());
         bytes
     };
     // The frame-start bytes are the first reader's (all zero here); submission 1 sees the CPU's later write; submission 0 the first.
     let vers = Arc::new(vec![
-        CpuVer { page, first_sub: 0, last_sub: 0, bytes: words(0, 0) },
-        CpuVer { page, first_sub: 1, last_sub: u32::MAX, bytes: words(0x111, 0x222) },
+        CpuVer { page, first_sub: 0, last_sub: 0, bytes: words(0, 6, 0) },
+        CpuVer { page, first_sub: 1, last_sub: 1, bytes: words(0x111, 6, 0x222) },
+        CpuVer { page, first_sub: 2, last_sub: u32::MAX, bytes: words(0x333, 0xffff, 0x444) },
     ]);
     let holes = vec![("cpu_rewrote_between_reads".to_string(), page)];
-    let subs: std::collections::HashMap<(u32, u64), u32> = [((crate::gpu::GFX, 1), 0), ((crate::gpu::GFX, 2), 1)].into_iter().collect();
+    let subs: std::collections::HashMap<(u32, u64), u32> = [((crate::gpu::GFX, 1), 0), ((crate::gpu::GFX, 2), 1), ((crate::gpu::GFX, 3), 2)].into_iter().collect();
     let stream = pkt(op::LOAD_CONTEXT_REG_INDEX, &[lo(page), hi(page), 2]);
-    for (submit, want) in [(1u64, (0u32, 0u32)), (2, (0x111, 0x222))] {
+    for (submit, want, refused) in [(1u64, (0u32, 0u32), 0), (2, (0x111, 0x222), 0), (3, (17, 0), 1)] {
         let mut rig = Rig::new();
+        rig.reader.regs.set(Space::Ctx, 5, 17);
         rig.host.put(page, &[5, 9, 6, 9]);
         rig.reader.cpu_pages = super::reader::CpuPages::new(vers.clone(), &holes, subs.clone()).map(Arc::new);
         assert!(rig.reader.cpu_pages.is_some());
         rig.reader.counts.submits = submit;
         rig.run(&stream);
         assert_eq!((rig.reader.reg(Space::Ctx, 5), rig.reader.reg(Space::Ctx, 6)), want, "submission {submit}");
+        assert_eq!(rig.skip(name::REG_BEYOND_FILE), refused, "submission {submit}");
     }
     // A page the gate does not let through (a second hole kind names it) is read as the host holds it.
     let holes = vec![("cpu_rewrote_between_reads".to_string(), page), ("texture_unmapped".to_string(), page)];
@@ -1926,13 +1929,13 @@ fn r12_wait_reg_mem_function_hints_and_register_space() {
     }
 }
 
-/// Row pm4-370 (SET_*_REG): a register index past the file is named once for the packet and the writes inside the file are still done.
+/// Row pm4-370 (SET_*_REG): one out-of-range index refuses the entire packet.
 #[test]
-fn r12_a_set_register_packet_past_the_file_is_named_and_its_inside_part_is_written() {
+fn r12_a_set_register_packet_past_the_file_is_refused_whole() {
     let mut rig = Rig::new();
     let last = crate::gpu::native_frame::regs::SH_DWORDS as u32 - 1;
     rig.run(&pkt(op::SET_SH_REG, &[last, 5, 6]));
-    assert_eq!(rig.reader.reg(Space::Sh, last), 5);
+    assert_eq!(rig.reader.reg(Space::Sh, last), 0);
     assert_eq!(named_skips(&rig), vec![("reg_beyond_file:1".to_string(), 1)]);
     let mut inside = Rig::new();
     inside.run(&cat(&[pkt(op::SET_SH_REG, &[last, 5]), pkt(op::SET_CONTEXT_REG, &[0x10, 1, 2, 3])]));
@@ -2171,8 +2174,8 @@ fn r13_the_walk_names_the_registers_the_table_names_and_only_those() {
     let mut got = std::collections::BTreeMap::new();
     rig.reader.skips.add_into(&mut got);
     let want: std::collections::BTreeMap<String, u64> = [
-        ("reg_reserved_0x2836C", 2),
-        ("register_layout_one_table:0x2836C", 2), // gfx103.json names CONTEXT_RESERVED_REG0, gfx10.json has no register there
+        ("reg_reserved_0x2836C", 1),
+        ("register_layout_one_table:0x2836C", 1), // gfx103.json names CONTEXT_RESERVED_REG0, gfx10.json has no register there
         ("reg_value_unsourced_0x30928", 1),
         ("reg_unlisted_0x0B000", 1),
         ("reg_beyond_file:4", 1),
@@ -2182,8 +2185,8 @@ fn r13_the_walk_names_the_registers_the_table_names_and_only_those() {
     .collect();
     assert_eq!(got, want);
     assert!(rig.reader.regs.pending.is_empty(), "the fold empties the pending list");
-    // Every value is kept.
-    assert_eq!(rig.reader.reg(Space::Ctx, 0xDB), 7);
+    // The valid writes are kept. The refused LOAD packet has no effect.
+    assert_eq!(rig.reader.reg(Space::Ctx, 0xDB), 5);
     assert_eq!(rig.reader.reg(Space::Sh, 0), 3);
     // `Rig::run` keeps these lines aside and leaves `reader.skips` to the packets' own names.
     let mut aside = Rig::new();
@@ -2192,11 +2195,10 @@ fn r13_the_walk_names_the_registers_the_table_names_and_only_those() {
     assert_eq!(super::regs::regdisp::count(&aside.registers, super::regs::regdisp::Class::Reserved), 1);
 }
 
-/// CLEAR_STATE and the private CONTEXT_STATE with op 0 or 3 load the Agc default table, which came from a public research table: each is named once and
-/// names the refused registers among the defaults; a push and a pop name nothing (the values come back as they were).
+/// Clearing can write known values to registers the disposition table names.
 #[test]
-fn r13_a_clear_names_the_unsourced_clear_state_values_and_a_push_or_pop_does_not() {
-    use super::regs::regdisp::{CLEAR_STATE_VALUES_UNSOURCED as CLEARED, Class, class_of_addr, count};
+fn r13_a_clear_names_its_register_dispositions_and_a_push_or_pop_does_not() {
+    use super::regs::regdisp::{Class, class_of_addr, count};
     // The refused registers among the nonzero defaults, by class (the non-zero values CLEAR_STATE stores: `regvalid::console::clear_state`).
     let mut want = std::collections::HashMap::new();
     for &(i, _) in &super::regs::regvalid::console::clear_state().words {
@@ -2204,13 +2206,10 @@ fn r13_a_clear_names_the_unsourced_clear_state_values_and_a_push_or_pop_does_not
             *want.entry(c).or_insert(0u64) += 1;
         }
     }
-    // (The reserved register 0x2836C has two console values, so the clear stores none: no reserved write is counted.)
-    assert!(want.get(&Class::Reserved).is_none() && want.get(&Class::Unlisted) >= Some(&2), "{want:?}");
     for words in [pkt(op::CLEAR_STATE, &[0]), pkt(op::CLEAR_STATE, &[3]), private(pop::CONTEXT_STATE, &[0]), private(pop::CONTEXT_STATE, &[3])] {
         let mut rig = Rig::new();
         let at = rig.place(&words);
         rig.reader.run(at, words.len() as u32);
-        assert_eq!(rig.reader.skips.count(CLEARED), 1);
         for c in Class::IN_FILE {
             assert_eq!(count(&rig.reader.skips, c), want.get(&c).copied().unwrap_or(0), "{c:?}");
         }
@@ -2219,7 +2218,6 @@ fn r13_a_clear_names_the_unsourced_clear_state_values_and_a_push_or_pop_does_not
         let mut rig = Rig::new();
         let at = rig.place(&words);
         rig.reader.run(at, words.len() as u32);
-        assert_eq!(rig.reader.skips.count(CLEARED), 0);
         assert_eq!(count(&rig.reader.skips, Class::Reserved) + count(&rig.reader.skips, Class::Unlisted), 0);
     }
 }

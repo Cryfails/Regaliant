@@ -310,6 +310,8 @@ pub struct Reader {
     pub(super) indirect_data_base: [DataBase; 2],
     pub(super) pred: Option<Pred>,
     ctx_stack: Vec<super::regs::ContextState>,
+    /// The validated LOAD_*_REG input, reused by the next packet on this queue.
+    load_pairs_scratch: Vec<(u32, u32)>,
     pub(super) markers: u32,
     depth: u32,
     /// The packet being executed.
@@ -356,6 +358,7 @@ impl Reader {
             indirect_data_base: [DataBase::Absent; 2],
             pred: None,
             ctx_stack: Vec::new(),
+            load_pairs_scratch: Vec::new(),
             markers: 0,
             depth: 0,
             cur_packet: 0,
@@ -717,7 +720,7 @@ impl Reader {
                 if p(0) >> 16 != 0 {
                     self.skips.note_detail(name::REG_INDEX_UNMODELLED, pm4_min::CTX_RESERVED_DETAIL | p(0) >> 16);
                 } else {
-                    self.set_range(Space::Ctx, p(0), n, p)
+                    self.set_range(Space::Ctx, p(0), n, p);
                 }
             }
             op::SET_CONTEXT_REG_INDEX => self.skips.note_detail(name::REG_INDEX_UNMODELLED, pm4_min::CTX_INDEX_FORM_DETAIL | p(0) >> 16),
@@ -728,9 +731,13 @@ impl Reader {
                 if p(0) >> 23 != 0 {
                     self.skips.note_detail(name::REG_INDEX_UNMODELLED, p(0) >> 23);
                     // The registers it would write take values this walk does not compute: they are not proven.
-                    self.regs.unprove_range(Space::Sh, p(0) & 0xFFFF, n.saturating_sub(1) as u32);
+                    let first = p(0) & 0xFFFF;
+                    let count = n.saturating_sub(1);
+                    if self.regs.run_fits(Space::Sh, first, count) {
+                        self.regs.unprove_range(Space::Sh, first, count as u32);
+                    }
                 } else {
-                    self.set_range(Space::Sh, p(0) & 0xFFFF, n, p)
+                    self.set_range(Space::Sh, p(0) & 0xFFFF, n, p);
                 }
             }
             // PAL `PM4_ME_SET_UCONFIG_REG` / `PM4_PFP_SET_UCONFIG_REG` ordinal2: reg_offset 15:0, reserved1 31:16: as for SET_CONTEXT_REG.
@@ -738,7 +745,7 @@ impl Reader {
                 if p(0) >> 16 != 0 {
                     self.skips.note_detail(name::REG_INDEX_UNMODELLED, p(0) >> 16);
                 } else {
-                    self.set_range(Space::Uc, p(0), n, p)
+                    self.set_range(Space::Uc, p(0), n, p);
                 }
             }
             // PAL `PFP_SET_UCONFIG_REG_INDEX_index_enum`: 0 default, 2 index_type (the register VGT_INDEX_TYPE, written like INDEX_TYPE), 3
@@ -748,17 +755,22 @@ impl Reader {
             // Cost: one mask test per SET_UCONFIG_REG_INDEX.
             op::SET_UCONFIG_REG_INDEX if (p(0) >> 16) & 0xFFF != 0 => self.skips.note_detail(name::REG_INDEX_UNMODELLED, (p(0) >> 16) & 0xFFF),
             op::SET_UCONFIG_REG_INDEX => match p(0) >> 28 {
-                0 | 2 => self.set_range(Space::Uc, p(0) & 0xFFFF, n, p),
-                3 => {
+                0 | 2 => {
                     self.set_range(Space::Uc, p(0) & 0xFFFF, n, p);
-                    if n >= 2 {
+                }
+                3 => {
+                    if self.set_range(Space::Uc, p(0) & 0xFFFF, n, p) && n >= 2 {
                         self.num_instances = p(1).max(1);
                         self.num_instances_set = true;
                     }
                 }
                 other => {
                     self.skips.note_detail(name::REG_INDEX_UNMODELLED, other);
-                    self.regs.unprove_range(Space::Uc, p(0) & 0xFFFF, n.saturating_sub(1) as u32);
+                    let first = p(0) & 0xFFFF;
+                    let count = n.saturating_sub(1);
+                    if self.regs.run_fits(Space::Uc, first, count) {
+                        self.regs.unprove_range(Space::Uc, first, count as u32);
+                    }
                 }
             },
             // (The config registers are in none of the three files.)
@@ -1190,15 +1202,15 @@ impl Reader {
         }
     }
 
-    fn set_range(&mut self, space: Space, first: u32, n: u64, p: &dyn Fn(u64) -> u32) {
+    fn set_range(&mut self, space: Space, first: u32, n: u64, p: &dyn Fn(u64) -> u32) -> bool {
+        if !self.regs.set_run(space, first, n, p) {
+            self.skips.note_detail(name::REG_BEYOND_FILE, 1);
+            return false;
+        }
         if space == Space::Sh && crate::heapprobe::on() {
             crate::heapprobe::note_sh(first, n.saturating_sub(1) as u32, self.cur_packet);
         }
-        // One compare per packet: an index past the register file is named (the writes inside it are still done).
-        if first as u64 + n.saturating_sub(1) > self.regs.array_mut(space).len() as u64 {
-            self.skips.note_detail(name::REG_BEYOND_FILE, 1);
-        }
-        self.regs.set_run(space, first, n, p);
+        true
     }
 
     /// Our indirect register packets: memory holds `n` {offset, value} pairs.
@@ -1228,37 +1240,36 @@ impl Reader {
             self.regs.unprove(space);
             return;
         }
-        if space == Space::Sh && crate::heapprobe::on() {
-            for i in 0..n as u64 {
-                crate::heapprobe::note_sh(self.host.rd32(a + 8 * i) & 0xFFFF, 1, self.cur_packet);
-            }
-        }
-        // A table on a page the CPU rewrote in this frame is read as this submission saw it, dword by dword.
+        // AGC emits a pointer and a pair count (`set_regs_indirect`). Snapshot that table once:
+        // a live view reads volatile memory, and a saved page can have a submission-specific version.
         let versioned = self.cpu_pages.as_ref().is_some_and(|c| c.touches(a, 8 * n as u64));
-        // The whole table in one pass into the register array (the one `mapped` check is above).
-        if let Some(t) = self.host.view(a, 2 * n as u64).filter(|_| !versioned) {
-            // One bit test per write (the register disposition table) and one proof bit; an index past the file is named.
-            for _ in 0..self.regs.apply_pairs(space, n as usize, |k| t.get(k)) {
-                self.skips.note_detail(name::REG_BEYOND_FILE, regdisp::BEYOND_FILE_PAIR_DETAIL);
-            }
+        let mut pairs = std::mem::take(&mut self.load_pairs_scratch);
+        pairs.clear();
+        if pairs.try_reserve(n as usize).is_err() {
+            self.load_pairs_scratch = pairs;
+            self.skips.note(name::LOAD_PAIRS_UNREADABLE);
+            self.regs.unprove(space);
             return;
         }
-        for i in 0..n as u64 {
-            let o = self.cpu_rd32(a + 8 * i);
-            let v = self.cpu_rd32(a + 8 * i + 4);
-            if !self.regs.set(space, o & 0xFFFF, v) {
-                self.skips.note_detail(name::REG_BEYOND_FILE, regdisp::BEYOND_FILE_PAIR_DETAIL);
+        if let Some(t) = (!versioned).then(|| self.host.view(a, 2 * n as u64)).flatten() {
+            pairs.extend((0..n as usize).map(|i| (t.get(2 * i), t.get(2 * i + 1))));
+        } else {
+            pairs.extend((0..n as u64).map(|i| (self.cpu_rd32(a + 8 * i), self.cpu_rd32(a + 8 * i + 4))));
+        }
+        if !self.regs.apply_pairs(space, &pairs) {
+            self.skips.note_detail(name::REG_BEYOND_FILE, regdisp::BEYOND_FILE_PAIR_DETAIL);
+        } else if space == Space::Sh && crate::heapprobe::on() {
+            for &(offset, _) in &pairs {
+                crate::heapprobe::note_sh(offset & 0xFFFF, 1, self.cur_packet);
             }
         }
+        self.load_pairs_scratch = pairs;
     }
 
     /// The four context-state operations (0 clear, 1 push, 2 pop, 3 push then clear) of CLEAR_STATE and of the private CONTEXT_STATE packet.
     fn context_state(&mut self, cmd: u32, unknown: &'static str) {
         match cmd {
-            0 => {
-                self.regs.clear_context();
-                self.skips.note(regdisp::CLEAR_STATE_VALUES_UNSOURCED);
-            }
+            0 => self.regs.clear_context(),
             1 => self.ctx_stack.push(self.regs.save_context()),
             2 => match self.ctx_stack.pop() {
                 Some(c) => self.regs.restore_context(c),
@@ -1270,7 +1281,6 @@ impl Reader {
             3 => {
                 self.ctx_stack.push(self.regs.save_context());
                 self.regs.clear_context();
-                self.skips.note(regdisp::CLEAR_STATE_VALUES_UNSOURCED);
             }
             other => {
                 self.skips.note_detail(unknown, other);

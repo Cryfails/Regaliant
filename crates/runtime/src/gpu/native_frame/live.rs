@@ -1519,7 +1519,7 @@ pub struct First {
 pub struct LiveHoles(Arc<Mutex<HoleLog>>, Option<First>);
 
 impl LiveHoles {
-    fn new(log: Arc<Mutex<HoleLog>>) -> LiveHoles {
+    pub(super) fn new(log: Arc<Mutex<HoleLog>>) -> LiveHoles {
         LiveHoles(log, None)
     }
 }

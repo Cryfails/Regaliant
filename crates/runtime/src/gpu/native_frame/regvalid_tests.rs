@@ -7,16 +7,6 @@ fn draw(regs: &Regs, opcode: u32) -> Result<(), &'static str> {
     super::draw(regs, opcode).map(|_| ())
 }
 
-fn draw_in(t: &Table, regs: &Regs, opcode: u32) -> Result<(), &'static str> {
-    geometry_proof(t, regs, opcode).map(|_| ())
-}
-
-fn reset_reliance_in(t: &Table, regs: &Regs, opcode: u32) -> Vec<&'static str> {
-    let mut notes = Vec::new();
-    note_reset_defaults(t, regs, &Gates::of_draw(regs, opcode), &mut notes);
-    notes
-}
-
 fn queue_start_reliance(regs: &Regs, opcode: u32) -> Vec<&'static str> {
     let mut notes = Vec::new();
     super::draw(regs, opcode).unwrap().note_defaults(regs, &mut notes);
@@ -465,23 +455,20 @@ fn the_tables_hold_the_sources_counts_and_are_consistent() {
     r.clear_context();
     let mut want = shadow.clone();
     want.retain(|&i| i != ctx_index(0x2835C));
-    // CLEAR_STATE proves those 644 and the registers only the console defaults name (`clear_state_takes_console_values_first...`).
-    let proven = bits(&r, Space::Ctx);
-    assert!(want.iter().all(|i| proven.contains(i)));
-    assert!(proven.len() > want.len());
-    // Applied tables are sorted and identify each context register backed by a documented clear or reset source.
+    assert_eq!(bits(&r, Space::Ctx), want);
+    // Applied tables stay sorted. Every applied word missing from the image stays unproven.
     for (list, space) in [(DRAW_CTX, Space::Ctx), (DRAW_SH, Space::Sh), (DRAW_UC, Space::Uc), (CS_SH, Space::Sh)] {
         assert!(list.windows(2).all(|w| w[0].addr < w[1].addr));
         assert!(list.iter().all(|e| e.name.starts_with("register_unwritten:") && e.name.len() > 19));
         assert!(list.iter().all(|e| index_of(space, e.addr) < file_len(space) && e.addr % 4 == 0));
         if space == Space::Ctx {
-            let mut reset_only = Vec::new();
+            let mut missing = Vec::new();
             for e in list.iter().filter(|e| !in_shadow(e.addr)) {
                 let i = ctx_index(e.addr);
-                assert!(r.proof.reset_test(i), "{:#x} {}", e.addr, e.name);
-                reset_only.push(e.addr);
+                assert!(!r.proven(space, i), "{:#x} {}", e.addr, e.name);
+                missing.push(e.addr);
             }
-            assert_eq!(reset_only, [0x28400, 0x28404, 0x28408, 0x28a14, 0x28a94]);
+            assert_eq!(missing, [0x28400, 0x28404, 0x28408, 0x28a14, 0x28a94]);
         }
     }
     let mut names: Vec<&str> = DRAW_CTX.iter().chain(DRAW_SH).chain(DRAW_UC).map(|e| e.name).collect();
@@ -602,34 +589,95 @@ fn a_set_register_run_sets_exactly_the_bits_of_its_registers() {
     rig.run(&pkt(op::INDEX_TYPE, &[2]));
     assert_eq!(rig.bits(Space::Uc), [REG_VGT_INDEX_TYPE]);
     assert!(rig.bits(Space::Ctx).is_empty() && rig.bits(Space::Sh).is_empty());
-    // A run past the end of the file sets only the registers inside it (the others are named, not written).
-    let mut rig = Rig::new();
-    rig.run(&pkt(op::SET_SH_REG, &[SH_DWORDS as u32 - 2, 1, 2, 3, 4]));
-    assert_eq!(rig.bits(Space::Sh), [SH_DWORDS as u32 - 2, SH_DWORDS as u32 - 1]);
-    assert_eq!(rig.reader.skips.count(name::REG_BEYOND_FILE), 1);
 }
 
 #[test]
-fn a_load_pair_table_sets_exactly_the_bits_of_its_offsets() {
+fn cp3resid2_set_ranges_commit_only_if_every_destination_fits() {
+    for (opcode, space, mode) in [
+        (op::SET_CONTEXT_REG, Space::Ctx, 0),
+        (op::SET_SH_REG, Space::Sh, 0),
+        (op::SET_SH_REG_INDEX, Space::Sh, 0),
+        (op::SET_UCONFIG_REG, Space::Uc, 0),
+        (op::SET_UCONFIG_REG_INDEX, Space::Uc, 0),
+        (op::SET_UCONFIG_REG_INDEX, Space::Uc, 2 << 28),
+        (op::SET_UCONFIG_REG_INDEX, Space::Uc, 3 << 28),
+    ] {
+        let mut rig = Rig::new();
+        let last = file_len(space) - 1;
+        rig.reader.regs.set(space, last, 44);
+        let proof = rig.reader.regs.proof.clone();
+        rig.run(&pkt(opcode, &[mode | (last - 1), 1, 2, 3]));
+        assert_eq!(rig.reader.skips.count(name::REG_BEYOND_FILE), 1);
+        assert_eq!((rig.reader.reg(space, last - 1), rig.reader.reg(space, last)), (0, 44));
+        assert!(rig.reader.regs.proof == proof);
+        assert_eq!((rig.reader.num_instances, rig.reader.num_instances_set), (1, false));
+
+        rig.run(&pkt(opcode, &[mode | (last - 1), 8, 9]));
+        assert_eq!((rig.reader.reg(space, last - 1), rig.reader.reg(space, last)), (8, 9));
+        assert_eq!(rig.bits(space), [last - 1, last]);
+        assert_eq!(rig.reader.skips.count(name::REG_BEYOND_FILE), 1);
+        if mode == 3 << 28 {
+            assert_eq!((rig.reader.num_instances, rig.reader.num_instances_set), (8, true));
+        }
+    }
+}
+
+#[test]
+fn cp3resid2_load_pair_tables_commit_only_if_every_destination_fits() {
     for (opcode, space) in [(op::LOAD_CONTEXT_REG_INDEX, Space::Ctx), (op::LOAD_SH_REG_INDEX, Space::Sh), (op::LOAD_UCONFIG_REG, Space::Uc)] {
         let mut rig = Rig::new();
         let end = file_len(space);
-        // Offsets use the low 16 bits; a pair past the file is dropped.
-        let table = rig.place(&[0x30, 111, 0x12_0031, 222, end + 5, 333, 0x7, 444]);
+        rig.reader.regs.set(space, 0x30, 5);
+        let proof = rig.reader.regs.proof.clone();
+        let table = rig.place(&[0x30, 111, 0x12_0031, 222, end, 333, 0x7, 444]);
         rig.run(&pkt(opcode, &[lo(table), hi(table), 4]));
-        assert_eq!(rig.bits(space), [0x7, 0x30, 0x31], "{space:?}");
-        assert_eq!(rig.reader.reg(space, 0x31), 222);
+        assert_eq!(rig.reader.skips.count(name::REG_BEYOND_FILE), 1);
+        assert_eq!((rig.reader.reg(space, 0x30), rig.reader.reg(space, 0x31), rig.reader.reg(space, 0x7)), (5, 0, 0));
+        assert!(rig.reader.regs.proof == proof);
+        // The valid prefix retains its low-16-bit offset interpretation.
+        rig.run(&pkt(opcode, &[lo(table), hi(table), 2]));
+        assert_eq!(rig.bits(space), [0x30, 0x31]);
+        assert_eq!((rig.reader.reg(space, 0x30), rig.reader.reg(space, 0x31)), (111, 222));
+        assert_eq!(rig.reader.skips.count(name::REG_BEYOND_FILE), 1);
     }
-    // The same pass over a table the host views (`Regs::apply_pairs`), and the same pass when the packet is predicated (the values go in, the
-    // bits do not).
-    let mut r = Regs::unwritten();
-    let words = [0x30u32, 111, 0x31, 222, 0xFFFF_FFFF, 5];
-    r.apply_pairs(Space::Ctx, 3, |k| words[k]);
-    assert_eq!((r.get(Space::Ctx, 0x30), r.get(Space::Ctx, 0x31)), (111, 222));
-    assert_eq!(bits(&r, Space::Ctx), [0x30, 0x31]);
-    r.unproven_writes = true;
-    r.apply_pairs(Space::Ctx, 1, |k| words[k]);
-    assert_eq!(bits(&r, Space::Ctx), [0x31]);
+}
+
+#[test]
+fn cp3resid2_register_write_data_preflights_incrementing_and_repeated_destinations() {
+    let packet = |control, address, words: &[u32]| {
+        let mut payload = vec![control, lo(address), hi(address)];
+        payload.extend_from_slice(words);
+        pkt(op::WRITE_DATA, &payload)
+    };
+    // The last two in-window dwords must retain their values and proof when the third is bad.
+    let mut rig = Rig::new();
+    put(&mut rig.reader.regs, 0x3fff8, 17);
+    let proof = rig.reader.regs.proof.clone();
+    rig.run(&packet(0, 0x3fff8, &[1, 2, 3]));
+    assert_eq!(rig.reader.skips.count(name::REG_BEYOND_FILE), 1);
+    assert_eq!((rig.reader.regs.by_addr(0x3fff8), rig.reader.regs.by_addr(0x3fffc)), (17, 0));
+    assert!(rig.reader.regs.proof == proof);
+    rig.run(&packet(0, 0x3fff8, &[1, 2]));
+    assert_eq!((rig.reader.regs.by_addr(0x3fff8), rig.reader.regs.by_addr(0x3fffc)), (1, 2));
+    assert!(rig.reader.regs.proven_addr(0x3fff8) && rig.reader.regs.proven_addr(0x3fffc));
+
+    for control in [0, 1 << 16] {
+        let mut rig = Rig::new();
+        for address in [0x40000, 0x1_0002_8000, 0x28001] {
+            rig.run(&packet(control, address, &[4, 5]));
+        }
+        assert_eq!(rig.reader.skips.count(name::REG_BEYOND_FILE), 3);
+        assert!(rig.bits(Space::Ctx).is_empty());
+        // This AGC compatibility form addresses a register by its MMIO alias.
+        rig.run(&packet(control, 0xa001, &[4, 5]));
+        if control == 0 {
+            assert_eq!((rig.reader.regs.by_addr(0x28004), rig.reader.regs.by_addr(0x28014)), (4, 5));
+        } else {
+            assert_eq!((rig.reader.regs.by_addr(0x28004), rig.reader.regs.by_addr(0x28014)), (5, 0));
+            assert_eq!(rig.bits(Space::Ctx), [1]);
+        }
+        assert_eq!(rig.reader.skips.count(name::REG_BEYOND_FILE), 3);
+    }
 }
 
 #[test]
@@ -687,9 +735,9 @@ fn no_source_register() -> u32 {
         .unwrap()
 }
 
-/// What CLEAR_STATE leaves of context register `i` by the rule: the console's value when the defs agree on one, else Mesa's (but the device's
+/// What a new queue holds in context register `i` by the rule: the console's value when the defs agree on one, else Mesa's (but the device's
 /// register, PA_SC_TILE_STEERING_OVERRIDE), else AMD's reset value (`RESET_CTX`), else 0 unproven. (value, proven)
-fn expected_clear(i: u32) -> (u32, bool) {
+fn expected_queue_start(i: u32) -> (u32, bool) {
     let c = console_values(Space::Ctx, i);
     if let Some(&v) = c.first() {
         if c.iter().all(|&x| x == v) {
@@ -705,90 +753,38 @@ fn expected_clear(i: u32) -> (u32, bool) {
     }
 }
 
-/// The four forms of CLEAR_STATE: every context register the console defaults name holds that value and is proven (CB_TARGET_MASK and
-/// PA_CL_VPORT_XSCALE_0 are two where Mesa says otherwise); the rest of Mesa's clear state holds Mesa's value and is proven; every register
-/// neither names but AMD's reset table does holds AMD's reset value and is proven by it; every other register is 0 and unproven; the SH and
-/// UCONFIG files are untouched. Every one of the 8,192 context registers is checked.
+/// Both clear forms and both push-clear forms replace proof for the whole context file
+/// while writing only values present in the primary-source GFX10.3 image.
 #[test]
-fn clear_state_takes_console_values_first_then_mesas_and_proves_both() {
+fn cp3resid2_clear_state_restores_only_the_gfx103_image_words() {
+    let stale = 0xdead_beef;
+    let expected = CLEAR_103.into_iter().filter(|&(i, _)| u32::from(i) != ctx_index(0x2835C))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    assert_eq!(expected.len(), 644);
     for clear in [pkt(op::CLEAR_STATE, &[0]), private(pop::CONTEXT_STATE, &[0]), private(pop::CONTEXT_STATE, &[3]), pkt(op::CLEAR_STATE, &[3])] {
         let mut rig = Rig::new();
+        rig.reader.regs = all_applied();
         rig.reader.regs.set(Space::Sh, 0x20C, 7);
         rig.reader.regs.set(Space::Uc, 0x242, 4);
-        // A context register outside both tables is written, then the clear takes its value and its proof.
-        rig.reader.regs.set(Space::Ctx, ctx_index(0x28A94), 1);
+        let before = rig.reader.regs.proof.clone();
+        rig.reader.regs.ctx.fill(stale);
         rig.run(&clear);
+        let regs = &rig.reader.regs;
         for i in 0..CTX_DWORDS as u32 {
-            let (v, p) = expected_clear(i);
-            assert_eq!((rig.reader.reg(Space::Ctx, i), rig.reader.regs.proven(Space::Ctx, i)), (v, p), "{i:#x}");
+            let value = expected.get(&(i as u16)).copied();
+            assert_eq!((regs.get(Space::Ctx, i), regs.proven(Space::Ctx, i)), (value.unwrap_or(stale), value.is_some()), "{i:#x}");
         }
-        // The SH and UCONFIG files are untouched by it.
-        assert_eq!((rig.bits(Space::Sh), rig.bits(Space::Uc)), (vec![0x20C], vec![0x242]));
-        assert_eq!((rig.reader.reg(Space::Sh, 0x20C), rig.reader.reg(Space::Uc, 0x242)), (7, 4));
-    }
-    // The named cases. CB_TARGET_MASK and CB_SHADER_MASK: the console says 0, Mesa 0xFFFFFFFF. PA_CL_VPORT_XSCALE_0 (0x2843C): the console 1.0,
-    // Mesa 0. PA_SC_SCREEN_SCISSOR_BR (0x28034), which both name, is 0x40004000.
-    let mut r = Regs::unwritten();
-    r.clear_context();
-    let mesa = |a: u32| CLEAR_103.iter().find(|e| e.0 as u32 == ctx_index(a)).unwrap().1;
-    for (addr, console, mesa_value) in [(0x28238, 0, 0xFFFF_FFFF), (0x2823C, 0, 0xFFFF_FFFF), (0x2843C, 0x3F80_0000, 0), (0x28034, 0x4000_4000, 0x4000_4000)] {
-        assert_eq!(mesa(addr), mesa_value, "{addr:#x}");
-        assert_eq!(console_values(Space::Ctx, ctx_index(addr)), [console], "{addr:#x}");
-        assert_eq!((r.get(Space::Ctx, ctx_index(addr)), r.proven(Space::Ctx, ctx_index(addr))), (console, true), "{addr:#x}");
-    }
-    // A register only Mesa names (the console does not) takes Mesa's value (the first with a non-zero one):
-    let only_mesa = CLEAR_103.iter().find(|e| e.1 != 0 && console_values(Space::Ctx, e.0 as u32).is_empty() && e.0 as u32 != ctx_index(0x2835C)).unwrap();
-    assert_eq!((r.get(Space::Ctx, only_mesa.0 as u32), r.proven(Space::Ctx, only_mesa.0 as u32)), (only_mesa.1, true));
-    // A register both name with two values has no console value: Mesa's (context indices 0x94 and 0x95) and a reserved register
-    // that Mesa does not name (0xDB) takes AMD's reset value (0).
-    for i in [0x94u32, 0x95] {
-        let c = console_values(Space::Ctx, i);
-        assert!(c.iter().any(|&x| x != c[0]), "{i:#x}");
-        assert_eq!((r.get(Space::Ctx, i), r.proven(Space::Ctx, i)), (CLEAR_103.iter().find(|e| e.0 as u32 == i).unwrap().1, true));
-    }
-    assert!(!console_values(Space::Ctx, 0xDB).windows(2).all(|w| w[0] == w[1]));
-    assert_eq!((r.get(Space::Ctx, 0xDB), r.proven(Space::Ctx, 0xDB), r.proof.reset_test(0xDB)), (0, true, true));
-    // The device's register (Mesa's value is the device's) takes AMD's reset value; so does one neither the console nor Mesa names.
-    assert_eq!((r.get(Space::Ctx, ctx_index(0x2835C)), r.proven(Space::Ctx, ctx_index(0x2835C)), r.proof.reset_test(ctx_index(0x2835C))), (0, true, true));
-    assert!(r.proven(Space::Ctx, ctx_index(0x28A94)) && r.proof.reset_test(ctx_index(0x28A94)) && r.get(Space::Ctx, ctx_index(0x28A94)) == 0);
-    // A register no source names (the console, Mesa and AMD's table all lack it) is 0 and unproven.
-    let none = no_source_register();
-    assert_eq!((r.get(Space::Ctx, none), r.proven(Space::Ctx, none), r.proof.reset_test(none)), (0, false, false));
-    // The counts of the rule: registers that take a console value, a Mesa value, AMD's reset value, and are left unproven.
-    let s = console::clear_state();
-    assert_eq!((s.console, s.mesa, s.amd, s.unproven), (488, 165, 36, 7503));
-    // The proof bits hold the written ones (console, Mesa); AMD's reset value is the other bitmap, and `proven` is both.
-    assert_eq!(r.proof.ctx.iter().map(|w| w.count_ones() as usize).sum::<usize>(), s.console + s.mesa);
-    assert_eq!(r.proof.ctx_reset.iter().map(|w| w.count_ones() as usize).sum::<usize>(), s.amd);
-    assert_eq!(bits(&r, Space::Ctx).len(), s.console + s.mesa + s.amd);
-    // A clear leaves a draw's registers proven that are in the clear state (the viewport scissor corner, the blend registers), and not a
-    // register that is not (the UCONFIG primitive type, which a clear does not touch).
-    let mut rig = Rig::new();
-    rig.run(&pkt(op::CLEAR_STATE, &[0]));
-    assert!(rig.reader.regs.proven(Space::Ctx, ctx_index(0x28034)));
-    assert_eq!(draw(&rig.reader.regs, AUTO), Err(first_uc()));
-}
-
-/// Every applied draw register in the context file is proven after CLEAR_STATE (the tables Mesa and the console name together cover them): a
-/// clear never leaves a context register refused that Mesa's clear state alone proved.
-#[test]
-fn clear_state_loses_no_proof_mesas_clear_state_gave() {
-    let mut r = Regs::unwritten();
-    r.clear_context();
-    for e in CLEAR_103.iter() {
-        assert!(r.proven(Space::Ctx, e.0 as u32), "{:#x}", e.0);
-        if e.0 as u32 != ctx_index(0x2835C) {
-            // Must change nothing: a register Mesa or the console names is proven by that, not by AMD's reset value.
-            assert!(r.proof.written(Space::Ctx, e.0 as u32) && !r.proof.reset_test(e.0 as u32), "{:#x}", e.0);
-        }
-    }
-    for e in DRAW_CTX {
-        assert!(r.proven(Space::Ctx, ctx_index(e.addr)), "{}", e.name);
+        assert_eq!((regs.proof.sh, regs.proof.uc), (before.sh, before.uc));
+        assert_eq!((regs.get(Space::Sh, 0x20C), regs.get(Space::Uc, 0x242)), (7, 4));
+        assert!(!regs.proof.start_live);
+        // CB_TARGET_MASK differs from AGC's default. It is the packet's value that is proven.
+        assert_eq!(regs.by_addr(0x28238), u32::MAX);
+        assert_eq!(draw(regs, AUTO), Err("register_unwritten:VGT_MAX_VTX_INDX"));
     }
 }
 
 /// A new queue (a live boot, no seed) holds the console defaults of all three files, proven, and the context registers the console does not
-/// name at the queue-start default (`a_new_queue_takes_the_clear_states_three_tiers_and_counts_the_reliance`): in the SH and UCONFIG files every
+/// name at the queue-start default (`a_new_queue_retains_its_three_default_sources`): in the SH and UCONFIG files every
 /// register the console names has its console value and its bit, every other register is 0 and unproven; a dispatch with COMPUTE_START
 /// unwritten is not refused for it, and a register in neither table (COMPUTE_NUM_THREAD_X, the first SH register after) still refuses by its
 /// own name.
@@ -802,7 +798,7 @@ fn a_new_queue_holds_the_console_defaults() {
             let (v, p) = one.map_or((0, false), |v| (v, true));
             if space == Space::Ctx {
                 // The console's registers are written ones (`ctx`); the others take the clear state's value and are proven apart.
-                assert_eq!((r.get(space, i), r.proven(space, i)), expected_clear(i), "{space:?} {i:#x}");
+                assert_eq!((r.get(space, i), r.proven(space, i)), expected_queue_start(i), "{space:?} {i:#x}");
                 assert_eq!(r.proof.written(space, i), p, "{space:?} {i:#x}");
                 if p {
                     assert_eq!(r.get(space, i), v, "{space:?} {i:#x}");
@@ -952,7 +948,7 @@ fn a_register_unproven_after_the_reset_for_another_reason_keeps_the_plain_name()
             3 => r.unprove_addr(0xB000 + 4 * 0x208),
             _ => {
                 r.unproven_writes = true;
-                r.apply_pairs(Space::Sh, 1, |i| if i == 0 { 0x208 } else { 7 });
+                assert!(r.apply_pairs(Space::Sh, &[(0x208, 7)]));
             }
         }
         assert!(!r.proof.sh_reset_test(0x208), "how {how}");
@@ -980,8 +976,8 @@ fn push_and_pop_carry_the_bits_with_the_values_and_an_empty_or_unknown_one_prove
     let mut rig = Rig::new();
     let outside = no_source_register();
     rig.run(&cat(&[pkt(op::SET_CONTEXT_REG, &[outside, 7]), private(pop::CONTEXT_STATE, &[1]), private(pop::CONTEXT_STATE, &[0])]));
-    // After the clear the register outside the clear state is 0 and not proven; after the pop it is 7 and proven again.
-    assert_eq!(rig.reader.reg(Space::Ctx, outside), 0);
+    // The clear invalidates the proof of a word it does not cover. The pop restores that proof.
+    assert_eq!(rig.reader.reg(Space::Ctx, outside), 7);
     assert!(!rig.reader.regs.proven(Space::Ctx, outside));
     rig.run(&private(pop::CONTEXT_STATE, &[2]));
     assert_eq!(rig.reader.reg(Space::Ctx, outside), 7);
@@ -1275,13 +1271,19 @@ fn cp3resid_vgt_proof_follows_clear_set_predication_and_context_restore() {
     assert!(notes.contains(&"register_queue_start_default:VGT_MULTI_PRIM_IB_RESET_EN"));
     rig.run(&pkt(op::CLEAR_STATE, &[0]));
     for addr in added {
-        assert_eq!(rig.reader.regs.by_addr(addr), 0);
-        assert!(rig.reader.regs.proof.reset_test(ctx_index(addr)));
+        assert!(!rig.reader.regs.proven_addr(addr));
     }
-    let mut notes = Vec::new();
-    super::draw(&rig.reader.regs, INDEXED).unwrap().note_defaults(&rig.reader.regs, &mut notes);
-    assert!(notes.contains(&"register_reset_default:VGT_INDX_OFFSET"));
-    assert!(notes.contains(&"register_reset_default:VGT_MULTI_PRIM_IB_RESET_EN"));
+    for (address, reason) in [
+        (0x28400, "register_unwritten:VGT_MAX_VTX_INDX"),
+        (0x28404, "register_unwritten:VGT_MIN_VTX_INDX"),
+        (0x28a14, "register_unwritten:VGT_HOS_CNTL"),
+        (0x28408, "register_unwritten:VGT_INDX_OFFSET"),
+        (0x28a94, "register_unwritten:VGT_MULTI_PRIM_IB_RESET_EN"),
+    ] {
+        assert_eq!(draw(&rig.reader.regs, INDEXED), Err(reason));
+        put(&mut rig.reader.regs, address, 0);
+    }
+    assert_eq!(draw(&rig.reader.regs, INDEXED), Ok(()));
     rig.run(&private(pop::CONTEXT_STATE, &[1]));
     let pred_addr = BASE + 0x100;
     rig.run(&cat(&[
@@ -1291,11 +1293,11 @@ fn cp3resid_vgt_proof_follows_clear_set_predication_and_context_restore() {
     assert_eq!(rig.reader.regs.by_addr(0x28408), 2);
     assert_eq!(draw(&rig.reader.regs, INDEXED), Err("register_unwritten:VGT_INDX_OFFSET"));
     rig.run(&private(pop::CONTEXT_STATE, &[2]));
-    assert!(rig.reader.regs.proof.reset_test(0x102));
+    assert!(rig.reader.regs.proof.written(Space::Ctx, 0x102));
+    assert_eq!(rig.reader.regs.by_addr(0x28408), 0);
     assert_eq!(draw(&rig.reader.regs, INDEXED), Ok(()));
     rig.run(&pkt(op::SET_CONTEXT_REG, &[0x102, 0]));
     assert!(rig.reader.regs.proof.written(Space::Ctx, 0x102));
-    assert!(!rig.reader.regs.proof.reset_test(0x102));
     let name = "register_unwritten:VGT_INDX_OFFSET";
     let copy_zero = pkt(op::COPY_DATA, &[0, 0x28408, 0, 0x28a94, 0]);
     let register_write = pkt(op::WRITE_DATA, &[0, 0x28408, 0, 0]);
@@ -1489,169 +1491,6 @@ fn the_reset_table_holds_the_gfxdec0_block_and_its_three_non_zero_values() {
     assert_eq!(named("PA_SC_TILE_STEERING_OVERRIDE"), [(0xD7, 0)]);
     assert_eq!(named("PA_SC_RASTER_CONFIG"), [(0xD4, 0x2A00_126A)]);
     assert_eq!(named("CP_PIPEID"), [(0xD9, 0)]);
-    assert_eq!(console::reset_default(0xD9).map(|e| e.0), Some(0));
-    assert_eq!(console::reset_default(0x3C0), None);
-}
-
-/// CLEAR_STATE on the four forms: the registers neither the console nor Mesa names hold AMD's reset value, are proven by it (not as written), and
-/// are exactly the table's registers less the other two sources (36). Must change nothing: every register the console or Mesa names keeps its
-/// value and its written proof, and the three non-zero AMD values are Mesa's (0) there.
-#[test]
-fn clear_state_proves_the_registers_only_amds_table_names_by_the_reset_value() {
-    for clear in [pkt(op::CLEAR_STATE, &[0]), private(pop::CONTEXT_STATE, &[0]), private(pop::CONTEXT_STATE, &[3]), pkt(op::CLEAR_STATE, &[3])] {
-        let mut rig = Rig::new();
-        rig.run(&clear);
-        let r = &rig.reader.regs;
-        let mut amd_only = 0;
-        for &(i, v, name) in RESET_CTX.iter() {
-            let i = u32::from(i);
-            let other = !console_values(Space::Ctx, i).is_empty() && console_values(Space::Ctx, i).windows(2).all(|w| w[0] == w[1])
-                || CLEAR_103.iter().any(|e| e.0 as u32 == i && i != ctx_index(0x2835C));
-            if other {
-                assert!(r.proof.written(Space::Ctx, i) && !r.proof.reset_test(i), "{name}");
-            } else {
-                assert_eq!((r.get(Space::Ctx, i), r.proof.written(Space::Ctx, i), r.proof.reset_test(i), r.proven(Space::Ctx, i)), (v, false, true, true), "{name}");
-                amd_only += 1;
-            }
-        }
-        // CP_PIPEID and CP_RINGID share an index: counted once.
-        assert_eq!(amd_only, 37);
-        assert_eq!(console::clear_state().amd, 36);
-        // The three registers whose AMD value is not 0 are named by the console or Mesa too: their value is that source's, not AMD's.
-        for (n, _) in RESET_NONZERO {
-            let e = RESET_CTX.iter().find(|e| e.2 == n).unwrap();
-            let (want, _) = expected_clear(u32::from(e.0));
-            assert_eq!((r.get(Space::Ctx, u32::from(e.0)), r.proof.reset_test(u32::from(e.0))), (want, false), "{n}");
-            assert!(r.proof.written(Space::Ctx, u32::from(e.0)), "{n}");
-        }
-    }
-}
-
-/// A register's own write, an unproven write, a pair table and a context pop each end the reset value's standing; a push and pop carries it.
-#[test]
-fn a_write_or_a_lost_proof_ends_the_reset_value_and_a_pushed_context_carries_it() {
-    let amd_only = |r: &Regs| (0..CTX_DWORDS as u32).find(|&i| r.proof.reset_test(i)).unwrap();
-    let mut r = Regs::unwritten();
-    r.clear_context();
-    let i = amd_only(&r);
-    // A write: the game's value, proven as written.
-    r.set(Space::Ctx, i, 7);
-    assert_eq!((r.get(Space::Ctx, i), r.proof.written(Space::Ctx, i), r.proof.reset_test(i), r.proven(Space::Ctx, i)), (7, true, false, true));
-    // A predicated write (not known to have run): neither the written nor the reset proof.
-    r.clear_context();
-    r.unproven_writes = true;
-    r.set(Space::Ctx, i, 7);
-    r.unproven_writes = false;
-    assert_eq!((r.proof.written(Space::Ctx, i), r.proof.reset_test(i), r.proven(Space::Ctx, i)), (false, false, false));
-    // A pair table (written and unwritten forms).
-    r.clear_context();
-    r.apply_pairs(Space::Ctx, 1, |k| [i, 9][k]);
-    assert_eq!((r.get(Space::Ctx, i), r.proof.written(Space::Ctx, i), r.proof.reset_test(i)), (9, true, false));
-    r.clear_context();
-    r.unproven_writes = true;
-    r.apply_pairs(Space::Ctx, 1, |k| [i, 9][k]);
-    r.unproven_writes = false;
-    assert_eq!((r.proof.written(Space::Ctx, i), r.proof.reset_test(i)), (false, false));
-    // A lost proof of a run, of one register, of the file.
-    for k in 0..3 {
-        r.clear_context();
-        assert!(r.proof.reset_test(i));
-        match k {
-            0 => r.unprove_range(Space::Ctx, i, 1),
-            1 => r.unprove_addr(CTX_BASE + 4 * i),
-            _ => r.unprove(Space::Ctx),
-        }
-        assert!(!r.proof.reset_test(i) && !r.proven(Space::Ctx, i), "{k}");
-    }
-    // A push before a write and a pop after it: the reset value stands again.
-    r.clear_context();
-    let saved = r.save_context();
-    r.set(Space::Ctx, i, 5);
-    assert!(!r.proof.reset_test(i));
-    r.restore_context(saved);
-    assert_eq!((r.get(Space::Ctx, i), r.proof.reset_test(i), r.proven(Space::Ctx, i)), (0, true, true));
-    // A full saved context has written proof for all words and retains no reset defaults.
-    r.restore_context(ContextState::from_words(vec![3; CTX_DWORDS]));
-    assert!(r.proof.ctx_reset.iter().all(|&w| w == 0) && r.proof.ctx.iter().all(|&w| w == !0));
-}
-
-/// A table whose applied registers include `addr` (a context register only AMD's reset value proves), over the real tables.
-fn table_with(extra: Ent) -> Table {
-    let mut ctx = DRAW_CTX.to_vec();
-    ctx.push(extra);
-    compile(&[(Space::Ctx, &ctx[..]), (Space::Sh, DRAW_SH), (Space::Uc, DRAW_UC)], &console::clear_state().reset)
-}
-
-/// The first context register only AMD's reset value proves, as an applied register of every draw.
-fn amd_only_ent(gate: Gate) -> Ent {
-    let r = console::clear_state();
-    let &(i, _, name) = RESET_CTX.iter().find(|&&(i, _, _)| {
-        let index = usize::from(i);
-        r.reset[index >> 6] >> (index & 63) & 1 != 0 && !DRAW_CTX.iter().any(|e| e.addr == CTX_BASE + 4 * index as u32)
-    }).unwrap();
-    let i = u32::from(i);
-    Ent { addr: CTX_BASE + 4 * i, gate, name: Box::leak(format!("register_unwritten:{name}").into_boxed_str()) }
-}
-
-/// A draw after CLEAR_STATE that applies a register only the reset table covers draws with 0 and counts `register_reset_default:<NAME>` once per
-/// draw; the game's own write ends it (no label, its value applied); an unwritten file refuses it by name; a register the console or Mesa covers
-/// counts nothing; the condition of the register's gate decides whether it is applied.
-#[test]
-fn a_draw_that_applies_a_register_only_the_reset_table_covers_draws_with_its_value_and_counts_one_label() {
-    let e = amd_only_ent(Gate::Always);
-    let t = table_with(e);
-    let label = format!("register_reset_default:{}", e.name.strip_prefix("register_unwritten:").unwrap());
-    let i = ctx_index(e.addr);
-    let mut r = all_applied();
-    r.clear_context();
-    assert_eq!(r.get(Space::Ctx, i), 0);
-    // Draws with the reset value, one label each, whatever the draw count.
-    for _ in 0..3 {
-        assert_eq!(draw_in(&t, &r, AUTO), Ok(()));
-        assert!(reset_reliance_in(&t, &r, AUTO).contains(&label.as_str()));
-        assert_eq!(draw_in(&t, &r, INDEXED), Ok(()));
-    }
-    // The real table now has three reset-only inputs on a non-indexed draw. The synthetic row remains outside it.
-    assert_eq!(draw(&r, AUTO), Ok(()));
-    let mut labels = Vec::new();
-    super::draw(&r, AUTO).unwrap().note_defaults(&r, &mut labels);
-    assert_eq!(labels, [
-        "register_reset_default:VGT_MAX_VTX_INDX",
-        "register_reset_default:VGT_MIN_VTX_INDX",
-        "register_reset_default:VGT_HOS_CNTL",
-    ]);
-    // Written by the game: its own value, no label.
-    r.set(Space::Ctx, i, 0x55);
-    assert_eq!((draw_in(&t, &r, AUTO), r.get(Space::Ctx, i)), (Ok(()), 0x55));
-    assert!(!reset_reliance_in(&t, &r, AUTO).contains(&label.as_str()));
-    // The next clear returns the register to the reset value, and the count with it.
-    r.clear_context();
-    assert_eq!(r.get(Space::Ctx, i), 0);
-    assert!(reset_reliance_in(&t, &r, AUTO).contains(&label.as_str()));
-    // A file no clear reached refuses by the register's name, as before.
-    let mut w = all_applied();
-    assert_eq!(draw_in(&t, &w, AUTO), Err(e.name));
-    w.set(Space::Ctx, i, 1);
-    assert_eq!(draw_in(&t, &w, AUTO), Ok(()));
-    // A register the console or Mesa covers (the first applied one) is proven by that: never counted, with the extra register written too.
-    let mut m = all_applied();
-    m.clear_context();
-    m.set(Space::Ctx, i, 1);
-    assert_eq!(draw_in(&t, &m, AUTO), Ok(()));
-    assert!(!reset_reliance_in(&t, &m, AUTO).contains(&label.as_str()));
-    // A gated register: applied (and counted) only while its condition holds.
-    let g = amd_only_ent(Gate::Points);
-    let tg = table_with(g);
-    let mut p = all_applied();
-    p.clear_context();
-    assert!(!reset_reliance_in(&tg, &p, AUTO).contains(&label.as_str()));
-    p.set(Space::Ctx, ctx_index(0x28814), 1 << 3);
-    assert!(reset_reliance_in(&tg, &p, AUTO).contains(&label.as_str()));
-    // The refusal of an unproven gated register: only where it is applied.
-    let mut q = all_applied();
-    assert_eq!(draw_in(&tg, &q, AUTO), Ok(()));
-    q.set(Space::Ctx, ctx_index(0x28814), 1 << 3);
-    assert_eq!(draw_in(&tg, &q, AUTO), Err(g.name));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1687,40 +1526,25 @@ fn expected_start_labels(r: &Regs, opcode: u32, written: &[u32]) -> Vec<String> 
     out
 }
 
-/// A new queue's context file is the state a CLEAR_STATE leaves, tier by tier: the console's registers are written ones (`ctx`), the Mesa and
-/// AMD registers are proven apart (`ctx_start`, not `ctx_reset`), a register no source names is 0 and unproven. Every one of the 8,192 registers
-/// is checked, for the value and for the bits; a CLEAR_STATE then ends the queue-start state and leaves what it always left.
+/// CLEAR_STATE ends the queue-start defaults. The queue initialization itself retains
+/// the same precedence and proof disposition for every word.
 #[test]
-fn a_new_queue_takes_the_clear_states_three_tiers_and_counts_the_reliance() {
+fn a_new_queue_retains_its_three_default_sources() {
     let r = Regs::fresh();
-    let s = console::clear_state();
-    let mut cleared = r.clone();
-    cleared.clear_context();
-    let (mut console_n, mut start_n) = (0, 0);
     for i in 0..CTX_DWORDS as u32 {
-        let (v, p) = expected_clear(i);
+        let (v, p) = expected_queue_start(i);
         let c = console_values(Space::Ctx, i);
         let named = c.first().is_some_and(|&v| c.iter().all(|&x| x == v));
         assert_eq!((r.get(Space::Ctx, i), r.proven(Space::Ctx, i)), (v, p), "{i:#x}");
-        // The same value as the cleared file holds, whatever its tier.
-        assert_eq!(r.get(Space::Ctx, i), cleared.get(Space::Ctx, i), "{i:#x}");
-        assert_eq!((r.proof.written(Space::Ctx, i), r.proof.start_test(i), r.proof.reset_test(i)), (named, p && !named, false), "{i:#x}");
-        console_n += usize::from(named);
-        start_n += usize::from(p && !named);
+        assert_eq!((r.proof.written(Space::Ctx, i), r.proof.start_test(i)), (named, p && !named), "{i:#x}");
     }
-    assert_eq!((console_n, start_n), (s.console, s.mesa + s.amd));
-    assert_eq!(r.proof.ctx.iter().map(|w| w.count_ones() as usize).sum::<usize>(), s.console);
-    assert_eq!(r.proof.ctx_start.iter().map(|w| w.count_ones() as usize).sum::<usize>(), s.mesa + s.amd);
-    assert!(r.proof.start_live && r.proof.ctx_reset.iter().all(|&w| w == 0));
-    // Must change nothing: the clear leaves the proof it left before (`ctx` the console and Mesa, `ctx_reset` AMD's), and no queue-start bit.
-    assert_eq!((cleared.proof.ctx, cleared.proof.ctx_reset), (s.proof, s.reset));
+    assert_eq!(bits(&r, Space::Ctx).len(), 689);
+    assert!(r.proof.start_live);
+    let mut cleared = r.clone();
+    cleared.clear_context();
+    assert_eq!(cleared.proof.ctx, console::clear_state().proof);
     assert!(!cleared.proof.start_live && cleared.proof.ctx_start.iter().all(|&w| w == 0));
     assert_eq!((cleared.proof.sh, cleared.proof.uc), (r.proof.sh, r.proof.uc));
-    // The SH and UCONFIG files are the console's alone: the first applied SH register nothing names still refuses by name.
-    assert_eq!(draw(&r, AUTO), Err("register_unwritten:SPI_SHADER_PGM_HI_ES_GS"));
-    // A register no source names is 0 and unproven on a new queue.
-    let none = no_source_register();
-    assert_eq!((r.get(Space::Ctx, none), r.proven(Space::Ctx, none)), (0, false));
 }
 
 /// A draw on a queue that has had no CLEAR_STATE runs on the queue-start default and counts one `register_queue_start_default:<NAME>` for each
@@ -1737,8 +1561,6 @@ fn a_draw_on_a_new_queue_runs_on_the_queue_start_default_and_counts_one_label_fo
         assert_eq!(queue_start_reliance(&r, AUTO), want.iter().map(String::as_str).collect::<Vec<_>>());
         assert_eq!(draw(&r, AUTO), Ok(()));
     }
-    // The reset-default label is the other path's: nothing is counted there for the queue-start state.
-    assert!(reset_reliance_in(draw_table(), &r, AUTO).is_empty());
     // A register the game writes is the game's value from then on: its label goes, the others stay (a register no condition reads, so the gates
     // stay as they were).
     let gate_regs = [0x28814u32, 0x28238, 0x2823C, 0x28714, 0x28040, 0x28044, 0x28800, 0x28A48, 0x286D8];
@@ -1773,11 +1595,11 @@ fn a_draw_on_a_new_queue_runs_on_the_queue_start_default_and_counts_one_label_fo
     let all = expected_start_labels(&o, INDEXED, &written);
     assert!(all.iter().any(|l| !want.contains(l)), "the opened gates apply registers the closed ones do not");
     assert_eq!(queue_start_reliance(&o, INDEXED), all.iter().map(String::as_str).collect::<Vec<_>>());
-    // A CLEAR_STATE ends the queue-start state: nothing counted, the cleared file's own rules, the draw still runs.
+    // A clear removes the queue-start proof, so an omitted input must be written by the game.
     let mut c = fresh_with_sh_and_uc_written();
     c.clear_context();
-    assert_eq!((draw(&c, AUTO), draw(&c, INDEXED)), (Ok(()), Ok(())));
-    assert!(queue_start_reliance(&c, AUTO).is_empty() && queue_start_reliance(&c, INDEXED).is_empty());
+    assert_eq!(draw(&c, AUTO), Err("register_unwritten:VGT_MAX_VTX_INDX"));
+    assert!(!c.proof.start_live);
     // A register that nothing proves still refuses by its own name on a new queue (an applied one made unproven).
     let mut u = fresh_with_sh_and_uc_written();
     u.proof.unset(Space::Ctx, i);
@@ -1802,11 +1624,11 @@ fn a_write_or_a_lost_proof_ends_the_queue_start_default_and_a_pushed_context_car
     assert_eq!((r.proof.written(Space::Ctx, i), r.proof.start_test(i), r.proven(Space::Ctx, i)), (false, false, false));
     // A pair table, written and not carried out.
     let mut r = Regs::fresh();
-    r.apply_pairs(Space::Ctx, 1, |k| [i, 9][k]);
+    assert!(r.apply_pairs(Space::Ctx, &[(i, 9)]));
     assert_eq!((r.get(Space::Ctx, i), r.proof.written(Space::Ctx, i), r.proof.start_test(i)), (9, true, false));
     let mut r = Regs::fresh();
     r.unproven_writes = true;
-    r.apply_pairs(Space::Ctx, 1, |k| [i, 9][k]);
+    assert!(r.apply_pairs(Space::Ctx, &[(i, 9)]));
     r.unproven_writes = false;
     assert_eq!((r.proof.written(Space::Ctx, i), r.proof.start_test(i)), (false, false));
     // A lost proof of a run, of one register, of the file.

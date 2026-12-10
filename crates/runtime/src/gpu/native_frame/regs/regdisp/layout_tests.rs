@@ -328,7 +328,8 @@ fn every_route_counts_each_write_of_a_run_alike_and_keeps_the_values() {
             let mut run = Regs::new();
             run.set_run(space, first, len as u64 + 1, &|i| writes[i as usize - 1].1);
             let mut pairs = Regs::new();
-            assert_eq!(apply_pairs(&mut pairs, space, len, |k| (0x1_0000 | writes[k].0, writes[k].1)), 0);
+            let table = writes.iter().map(|&(offset, value)| (0x1_0000 | offset, value)).collect::<Vec<_>>();
+            assert!(pairs.apply_pairs(space, &table));
             assert_eq!((&run.ctx, &run.sh, &run.uc), (&one_by_one.ctx, &one_by_one.sh, &one_by_one.uc), "values are kept as written");
             assert_eq!((&pairs.ctx, &pairs.sh, &pairs.uc), (&one_by_one.ctx, &one_by_one.sh, &one_by_one.uc));
             assert_eq!(layout_lines(&mut one_by_one), want, "set {:#x} round {round}", e.addr);
@@ -340,30 +341,23 @@ fn every_route_counts_each_write_of_a_run_alike_and_keeps_the_values() {
 }
 
 /// Must change nothing: runs and tables whose values set only bits both tables define alike (the values the saves write) count nothing by any route,
-/// and a run that reaches past the end of the file drops the writes outside it and counts only the ones inside, as `set` does.
+/// and an invalid range or pair table changes nothing.
 #[test]
-fn a_run_or_table_of_shared_bits_counts_nothing_and_a_run_past_the_file_is_cut() {
+fn a_run_or_table_of_shared_bits_counts_nothing_and_a_run_past_the_file_is_refused() {
     let ps = (0x28644 - CTX_BASE) / 4;
     let mut r = Regs::new();
     r.set_run(Space::Ctx, ps, 33, &|i| 0x3F | (1 << 10) | (i as u32 & 7));
     assert!(r.pending.is_empty());
     let table: Vec<(u32, u32)> = (0..32u32).map(|n| (ps + n, 0x3F)).collect();
     let mut t = Regs::new();
-    assert_eq!(apply_pairs(&mut t, Space::Ctx, 32, |i| table[i]), 0);
+    assert!(t.apply_pairs(Space::Ctx, &table));
     assert!(t.pending.is_empty());
-    // A run past the end: the last register of the SH window, a counted value in each slot; only the register inside the file counts.
     let last = SH_DWORDS as u32 - 1;
-    let mut a = Regs::new();
-    a.set_run(Space::Sh, last, 4, &|_| 1 << 5);
-    let mut b = Regs::new();
-    assert!(b.set(Space::Sh, last, 1 << 5));
-    assert_eq!((a.sh.clone(), lines_of(&mut a)), (b.sh.clone(), lines_of(&mut b)));
-    // A first index past the file writes nothing and counts nothing; a pair whose index is past the file is the caller's `beyond` count.
-    let mut c = Regs::new();
-    c.set_run(Space::Sh, SH_DWORDS as u32 + 5, 3, &|_| u32::MAX);
-    assert!(c.pending.is_empty() && c.sh.iter().all(|&v| v == 0));
-    assert_eq!(apply_pairs(&mut c, Space::Sh, 2, |i| (SH_DWORDS as u32 + i as u32, u32::MAX)), 2);
-    assert!(c.pending.is_empty());
+    let mut r = Regs::new();
+    assert!(!r.set_run(Space::Sh, last, 4, &|_| 1 << 5));
+    assert!(!r.set_run(Space::Sh, last + 5, 3, &|_| u32::MAX));
+    assert!(!r.apply_pairs(Space::Sh, &[(last, 1), (last + 1, u32::MAX)]));
+    assert!(r.pending.is_empty() && r.sh.iter().all(|&v| v == 0));
 }
 
 /// A LOAD_*_REG pair table counts the same lines as the SET path, in one pass.
@@ -371,7 +365,7 @@ fn a_run_or_table_of_shared_bits_counts_nothing_and_a_run_past_the_file_is_cut()
 fn a_pair_table_counts_layout_labels_like_a_set() {
     let table: Vec<(u32, u32)> = (0..32u32).map(|n| ((0x28644 - CTX_BASE) / 4 + n, if n % 2 == 0 { 1 << 11 } else { 0x3F })).chain([((0x28C70 - CTX_BASE) / 4, 1 << 31)]).collect();
     let mut by_pairs = Regs::new();
-    assert_eq!(apply_pairs(&mut by_pairs, Space::Ctx, table.len(), |i| table[i]), 0);
+    assert!(by_pairs.apply_pairs(Space::Ctx, &table));
     let mut by_set = Regs::new();
     for &(o, v) in &table {
         by_set.set(Space::Ctx, o, v);
@@ -415,8 +409,10 @@ fn clear_state_defaults_and_the_seed_pass_count_no_layout_label() {
     let e = entry_at(a).unwrap();
     assert_ne!(e.flags(0x21), 0, "bit 5 SRBSL_ENABLE is gfx10 only");
     let mut r = Regs::new();
+    r.ctx[index as usize] = 0x21;
     r.clear_context();
-    assert_eq!(r.get(space, index), 0x21, "the default is kept as the table gives it");
+    assert_eq!(r.get(space, index), 0, "AMD's GFX10.3 clear image writes zero here");
+    assert!(r.proven(space, index));
     assert!(r.pending.is_empty() || lines_of(&mut r).keys().all(|k| !k.starts_with(NAME_PREFIX)));
     let mut seeded = Regs::new();
     seeded.ctx[index as usize] = 0x21;
@@ -677,7 +673,7 @@ fn regdisp_bench() {
     }));
     let mine_p = best(Box::new(|| {
         for (sp, t) in &tables {
-            apply_pairs(&mut r, *sp, t.len(), |i| t[i]);
+            r.apply_pairs(*sp, t);
         }
         std::hint::black_box(&r);
     }));

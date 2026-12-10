@@ -19,9 +19,11 @@
 //! Rows (the NFRAME rows, once per armed NPASS window, token order append-only, lane T scores
 //! them): see `render_rows`.
 
+pub mod boot;
 pub(crate) mod detile;
 pub(crate) mod dccextent;
 pub mod bindless;
+pub mod readinplace;
 pub mod census;
 #[cfg(test)]
 mod cmdscan;
@@ -34,12 +36,24 @@ pub mod gimgcmp;
 pub mod compute;
 pub mod effects;
 pub mod file_host;
+pub mod copyfresh;
 pub mod copyproof;
 pub mod fillproof;
 mod guest;
+pub mod imagelife;
+pub mod flipstats;
+pub mod gputime;
+pub mod lockstat;
 pub mod images;
 pub mod gpudetile;
 pub mod issue;
+pub mod live;
+pub mod live_draw;
+pub mod live_ring;
+pub mod lodfeed;
+pub(crate) mod livepresent;
+pub(crate) mod lr;
+pub(crate) mod importrule;
 pub mod memstat;
 pub mod metaclear;
 pub mod mipproof;
@@ -61,12 +75,16 @@ pub mod setpool;
 pub mod savefmt;
 pub mod storecap;
 pub mod submit;
+pub mod wordbook;
 pub mod targets;
 pub mod trace;
 pub(crate) mod worker;
+pub mod wwprobe;
+#[cfg(feature = "live5-timing")]
+pub mod live5time;
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 pub use effects::{FlipInfo, Host, LabelBook, LiveHost, SparseHost};
@@ -93,6 +111,38 @@ pub fn enabled_by(value: Option<&str>) -> bool {
     value == Some("1")
 }
 
+/// Whether the Vulkan device is made with the shader-object features for the live native frame: the native reader is
+/// selected (`DS_NATIVE_FRAME=1`) and live consumers are asked for (`DS_NATIVE_STORE` set to a non-empty value, as
+/// `live::install` reads it). Nothing else decides it: not the old native_pass level, not its hooks. Pure on its inputs.
+pub fn live_device_wanted_by(frame: Option<&str>, store: Option<&str>) -> bool {
+    enabled_by(frame) && live::store_path_from(store).is_some()
+}
+
+/// `live_device_wanted_by` on the process environment: asked by `vk::init` before the device is made (the window's
+/// startup calls it ahead of `exec::enabled`, so `live::before_device` there comes too late).
+pub fn live_device_wanted() -> bool {
+    selected() && live::store_path_from(std::env::var("DS_NATIVE_STORE").ok().as_deref()).is_some()
+}
+
+/// The one boot line of the live native frame (the first queue worker's install result decides it): whether the
+/// shader-object device is up, whether the live consumers are installed and the store loaded, or the named reason not.
+/// `took` is that worker's install time (the store load is in it; the other queues wait on the same load).
+fn boot_line(result: &Result<bool, String>, took: std::time::Duration) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let device = if crate::gpu::vk::try_ctx().is_some_and(|c| c.direct.is_some()) { "shader_object" } else { "none" };
+        let ms = took.as_millis();
+        match result {
+            Ok(true) => crate::info!("NFRAME LIVE boot: device={device} consumers=installed store=loaded install_ms={ms}"),
+            Ok(false) => {
+                let why = if live::store_path_from(std::env::var("DS_NATIVE_STORE").ok().as_deref()).is_none() { "DS_NATIVE_STORE is not set" } else { "the reader has no spine slot or compute book" };
+                crate::info!("NFRAME LIVE boot: device={device} consumers=not installed store=not loaded reason={why}");
+            }
+            Err(e) => crate::info!("NFRAME LIVE boot: device={device} consumers=not installed store=not loaded reason={e} install_ms={ms}"),
+        }
+    });
+}
+
 // ---------------------------------------------------------------------------------------------
 // Present hook (lane P)
 // ---------------------------------------------------------------------------------------------
@@ -104,6 +154,11 @@ pub fn enabled_by(value: Option<&str>) -> bool {
 /// pixel format code. It must return at once (the reader never waits for the display).
 pub trait FlipSink: Send + Sync {
     fn flip(&self, ordinal: u64, address: u64, width: u32, height: u32, format: u32);
+    /// `flip`, with the native present image the live engine copied the display buffer into (L4: `livepresent`); None: no picture was
+    /// made for this flip. A sink that does not show native images ignores the ticket.
+    fn flip_with(&self, ordinal: u64, address: u64, width: u32, height: u32, format: u32, _ticket: Option<livepresent::Ticket>) {
+        self.flip(ordinal, address, width, height, format);
+    }
 }
 
 struct NoSink;
@@ -242,6 +297,13 @@ impl Skips {
         *self.map.entry((name, detail)).or_insert(0) += 1;
     }
 
+    /// `n` refusals of `name` at once (the live consumers' holes, counted by name between two submissions).
+    pub fn note_count(&mut self, name: &'static str, n: u64) {
+        if n > 0 {
+            *self.map.entry((name, NO_DETAIL)).or_insert(0) += n;
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.map.is_empty()
     }
@@ -282,8 +344,19 @@ fn render_name(n: &str, detail: u32) -> String {
             || n == name::OCCLUSION_EVENT_NO_ADDRESS
             || n == name::EVENT_ADDRESS_HIGH_BITS
             || n == name::STREAMOUT_STAT_EVENT_UNMODELLED
+            || n == name::CP_ENGINE_SEL_UNDEFINED
             || n == name::PREDICATED_PACKET_UNMODELLED => format!("{n}:{d:#04x}"),
-        d if n == name::PREDICATION_FIELD_UNMODELLED => format!("{n}:{d}"),
+        d if n == name::PREDICATION_FIELD_UNMODELLED
+            || n == name::EVENT_INDEX_UNMODELLED
+            || n == name::CLEAR_STATE_CMD_UNKNOWN
+            || n == name::INDIRECT_BUFFER_FIELD_UNMODELLED
+            || n == name::RELEASE_MEM_INT_SEL_UNMODELLED
+            || n == name::RELEASE_MEM_DST_SEL_UNMODELLED
+            || n == name::RELEASE_MEM_EVENT_INDEX_UNMODELLED
+            || n == name::REG_INDEX_UNMODELLED
+            || n == name::LOAD_PACKET_LAYOUT_UNMODELLED
+            || n == name::LOAD_PACKET_INDEX_UNMODELLED
+            || n == name::REG_BEYOND_FILE => format!("{n}:{d}"),
         d => format!("{n}{d}"),
     }
 }
@@ -322,6 +395,13 @@ pub mod name {
     pub const PREDICATION_NOT_APPLIED: &str = "predication_not_applied";
     pub const COND_EXEC_UNREADABLE: &str = "cond_exec_unreadable";
     pub const LOAD_PAIRS_UNREADABLE: &str = "load_pairs_unreadable";
+    /// A LOAD_CONTEXT_REG_INDEX, LOAD_SH_REG_INDEX or LOAD_UCONFIG_REG whose payload is not the three dwords the title's library emits (address low, address
+    /// high, pair count; `agc_cmd.rs set_regs_indirect`): PAL's layout of these packets has four payload dwords (index, address, reg_offset and data_format,
+    /// num_dwords) and is not decoded, nothing is loaded. The detail is the payload dword count.
+    pub const LOAD_PACKET_LAYOUT_UNMODELLED: &str = "load_packet_layout_unmodelled";
+    /// A LOAD packet whose address word has a nonzero PAL `index` (bits 1:0 of dword 1: 1 offset, 2 indirect_addr): the address is not a direct one, nothing is
+    /// loaded. The detail is the index.
+    pub const LOAD_PACKET_INDEX_UNMODELLED: &str = "load_packet_index_unmodelled";
     pub const WRITE_DATA_OUTSIDE_MEMORY: &str = "write_data_outside_memory";
     pub const WRITE_DATA_DST_UNSUPPORTED: &str = "write_data_dst_";
     pub const COPY_DATA_SRC_UNREADABLE: &str = "copy_data_src_unreadable";
@@ -364,6 +444,49 @@ pub mod name {
     pub const FLIP_FAILED: &str = "flip_failed";
     pub const FLIP_QUEUE_FULL_TIMEOUT: &str = "flip_queue_full_timeout";
     pub const LOD_STATS_NOT_WRITTEN: &str = "lod_stats_not_written";
+    /// An EVENT_WRITE whose event index is not 0 (other) or 4 (cs_vs_ps_partial_flush) and is not the index the event type's own
+    /// address-carrying form uses (PAL `ME_EVENT_WRITE_event_index_enum`: 1 pixel_pipe_stat_control_or_dump, 2 sample_pipelinestat, 3
+    /// sample_streamoutstats; 5 to 7 and 12 to 15 undefined, 8 to 11 GFX11): no layout of the packet is defined for it. The detail is the index.
+    pub const EVENT_INDEX_UNMODELLED: &str = "event_index_unmodelled";
+    /// A CLEAR_STATE whose cmd field (dword 1 bits 3:0) is above 3 (PAL `PFP_CLEAR_STATE_cmd_enum` defines 0 to 3). The detail is the value.
+    pub const CLEAR_STATE_CMD_UNKNOWN: &str = "clear_state_cmd_unknown";
+    /// An INDIRECT_BUFFER with a field the walk does not carry out: the detail is 1 for a nonzero vmid (another address space), 2 for
+    /// pre_resume (a buffer resumed after a preemption). The buffer is not followed.
+    pub const INDIRECT_BUFFER_FIELD_UNMODELLED: &str = "indirect_buffer_field_unmodelled";
+    /// The private DRAW_INDEX_MULTI_INSTANCED packet: counted as a draw and handed to no consumer.
+    pub const DRAW_MULTI_INSTANCED_UNMODELLED: &str = "draw_multi_instanced_unmodelled";
+    /// A RELEASE_MEM int_sel of 5 or 6 (a conditional interrupt on a compare) or 7 (undefined): the interrupt is not sent. The detail is int_sel.
+    pub const RELEASE_MEM_INT_SEL_UNMODELLED: &str = "release_mem_int_sel_unmodelled";
+    /// A RELEASE_MEM whose event_index (dword 1 bits 11:8) is neither 5 (end_of_pipe) nor 6 (shader_done), the two PAL `ME_RELEASE_MEM_event_index_enum`
+    /// defines: the packet is not carried out. The detail is the index.
+    pub const RELEASE_MEM_EVENT_INDEX_UNMODELLED: &str = "release_mem_event_index_unmodelled";
+    /// A SET_SH_REG, SET_SH_REG_INDEX or SET_UCONFIG_REG_INDEX with an index or vmid_shift field the walk does not carry out (PAL: SH `index` 1 insert_vmid,
+    /// 3 apply_kmd_cu_and_mask, `vmid_shift` bits 27:23; UCONFIG index other than 0, 2, 3): not written. The detail is the field (SH: dword 1 bits 31:23).
+    pub const REG_INDEX_UNMODELLED: &str = "reg_index_unmodelled";
+    /// A CONTEXT_CONTROL with a load, shadow or update enable bit set: the loads and shadows of register state across a context switch are not modelled.
+    pub const CONTEXT_CONTROL_BITS_UNMODELLED: &str = "context_control_bits_unmodelled";
+    /// A RELEASE_MEM data_sel 4 (send_system_clock_counter): no source separates its value or unit from the GPU clock counter; nothing is written.
+    pub const RELEASE_MEM_SYSTEM_CLOCK: &str = "release_mem_system_clock_unproven";
+    /// A RELEASE_MEM data_sel 3 (send_gpu_clock_counter) or COPY_DATA src_sel 9 (gpu_clock_count): the word written is the host's one monotonic counter taken when the
+    /// batch is done (`Host::clock`, 10 ns steps); no source defines the unit of the console's GPU clock, so the value is a stand-in in time order only.
+    pub const GPU_CLOCK_UNIT_UNPROVEN: &str = "gpu_clock_unit_unproven";
+    /// A RELEASE_MEM dst_sel of 2 or 3 (GFX11 queue write pointer forms, undefined on this console's GPU): nothing is written. The detail is dst_sel.
+    pub const RELEASE_MEM_DST_SEL_UNMODELLED: &str = "release_mem_dst_sel_unmodelled";
+    /// A WAIT_REG_MEM function of 7 (PAL defines 0 to 6): the packet is not carried out, no wait is spent.
+    pub const WAIT_FUNCTION_UNDEFINED: &str = "wait_function_undefined";
+    /// A register address a WRITE_DATA, COPY_DATA or SET_* packet names outside the three register windows or past the register file: the write
+    /// is not done and a read gives no value. The detail is 1 for a SET_* index past the file, 2 for a WRITE_DATA or COPY_DATA register write, 3
+    /// for a register read.
+    pub const REG_BEYOND_FILE: &str = "reg_beyond_file";
+    /// A read of a hardware occlusion counter register (DB_OCCLUSION_COUNTn_LOW/HI, DB_ZPASS_COUNT_LOW/HI): the counts are not measured.
+    pub const OCCLUSION_COUNTER_NOT_MEASURED: &str = "occlusion_counter_not_measured";
+    /// A WRITE_DATA or COPY_DATA whose engine_sel is neither 0 (micro engine) nor 1 (prefetch parser). The detail is the opcode.
+    pub const CP_ENGINE_SEL_UNDEFINED: &str = "cp_engine_sel_undefined";
+    /// A DMA_DATA with src_indirect (dword 1 bit 1) or dst_indirect (bit 2): PAL defines the bits and nothing the port holds says what an
+    /// indirect address does; the packet is not carried out.
+    pub const DMA_DATA_INDIRECT_UNMODELLED: &str = "dma_data_indirect_unmodelled";
+    /// A COPY_DATA with pq_exe_status (bit 29, the compute engine's phase update): not carried out.
+    pub const COPY_DATA_PQ_EXE_STATUS: &str = "copy_data_pq_exe_status_unmodelled";
     pub const CONTEXT_POP_EMPTY: &str = "context_state_pop_empty";
     pub const CONTEXT_OP_UNKNOWN: &str = "context_state_op_";
     pub const BRANCH_CONDITION_UNREADABLE: &str = "branch_condition_unreadable";
@@ -638,6 +761,12 @@ pub fn status_rows() -> Vec<String> {
         };
         render_rows(&end)
     };
+    if let Some(r) = live::row() {
+        rows.push(r);
+    }
+    if let Some(r) = live::locks_row() {
+        rows.push(r);
+    }
     let seen = FLIPS_SEEN.load(Ordering::Relaxed);
     match PRESENT_TOTALS.read().as_ref() {
         Some(totals) => {
@@ -677,11 +806,16 @@ pub(super) fn intake(queue_id: u32, buffers: Vec<(u64, u32)>) {
     enqueue(super::queue(queue_id), buffers);
 }
 
+/// Submissions the title has made in this process, all queues (one relaxed add each): what a live hook's cached verdict is keyed by
+/// (`live::Hooks`), so a verdict is not reused once the title has submitted work its readers have not yet taken.
+pub(crate) static SUBMIT_TOTAL: AtomicU64 = AtomicU64::new(0);
+
 /// Numbers and queues one submission; None for an empty one.
 fn enqueue(q: &super::Queue, buffers: Vec<(u64, u32)>) -> Option<u64> {
     if buffers.is_empty() {
         return None;
     }
+    SUBMIT_TOTAL.fetch_add(1, Ordering::Release);
     let mut g = q.pending.lock();
     let index = q.submitted.fetch_add(1, Ordering::SeqCst) + 1;
     g.push_back(super::Submission {
@@ -713,7 +847,9 @@ pub(super) fn worker(q: &'static super::Queue, name: &str) {
     } else {
         super::prio::set_compute(q.id);
     }
-    let mut reader = Reader::new(name, q.id, q.id != super::GFX, Arc::new(LiveHost::new()), LABELS.get_or_init(Default::default).clone());
+    // (The game's host, or the one a no-game run installed; the register state the run starts the queue from, if it set one.)
+    let mut reader = Reader::new(name, q.id, q.id != super::GFX, live::host(), LABELS.get_or_init(Default::default).clone());
+    live::seed_start(&mut reader, q.id);
     reader.wait_flag = Some(&q.cp_waiting);
     reader.trace = trace::global();
     // Lane S: this queue's labels, interrupts and waits go through its native timeline. This worker only runs when
@@ -722,9 +858,22 @@ pub(super) fn worker(q: &'static super::Queue, name: &str) {
         Ok(spine) => reader.attach_spine(spine),
         Err(n) => reader.spine_error = Some(n),
     }
+    // The reader is an engine thread of its queue: its blocked time and its CPU time are booked to the queue (`flipstats`).
+    if let Some((_, slot)) = &reader.spine {
+        flipstats::register_thread(flipstats::reader_role(*slot));
+    }
     let mut cs = compute::ComputeBook::live();
     cs.spine = reader.spine.clone();
     reader.cs = Some(cs);
+    // M3: with DS_NATIVE_STORE set, the readback compute runs live (a draw is named, not run); unset, nothing is installed.
+    let installing = std::time::Instant::now();
+    let installed = live::install(&mut reader);
+    boot_line(&installed, installing.elapsed());
+    match installed {
+        Ok(true) => crate::info!("native_frame[{name}]: live consumers installed"),
+        Ok(false) => {}
+        Err(e) => crate::error!("native_frame[{name}]: live consumers not installed: {e}"),
+    }
     loop {
         super::prio::apply();
         let batch = {
@@ -733,12 +882,18 @@ pub(super) fn worker(q: &'static super::Queue, name: &str) {
                 if let Some(b) = g.pop_front() {
                     break b;
                 }
+                // (The reader has nothing to take: idle, booked by site and queue.)
+                let idle = std::time::Instant::now();
                 q.cv.wait(&mut g);
+                flipstats::blocked_since(flipstats::SITE_FEED_IDLE, idle);
             }
         };
         if batch.ctl.is_none() {
             window_step(&mut reader, true);
             reader.run_submission(&batch.bufs);
+            if let Some(l) = reader.live.clone() {
+                l.end_submission(&mut reader.skips);
+            }
             window_step(&mut reader, false);
         }
         // (A replay control entry has nothing to do here: no GPU work to complete, no state to keep.)
@@ -757,3 +912,7 @@ mod compute_tests;
 mod source_wall;
 #[cfg(test)]
 mod fmtbuf_device_tests;
+#[cfg(test)]
+mod live_window_tests;
+#[cfg(test)]
+mod fixedbuf_tests;

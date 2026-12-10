@@ -204,7 +204,8 @@ fn spec_diff(a: &Spec, b: &Spec) -> String {
 
 /// Where learned specs are kept (`main`: DS_SPECS, else under local-data).
 pub fn set_store(path: std::path::PathBuf) {
-    if let Some(dir) = path.parent() {
+    // (A read-only session, `DS_STORE_READONLY` (`storero`), makes no folder.)
+    if let Some(dir) = path.parent().filter(|_| !super::storero::active()) {
         let _ = std::fs::create_dir_all(dir);
     }
     super::pipeuse::set_path(&path);
@@ -498,8 +499,14 @@ fn keep_code(addr: u64, h: u64) {
         m.insert(h, std::sync::Arc::new(words));
     }
     STATS[CODES_KEPT].fetch_add(1, Ordering::Relaxed);
-    if let Some(p) = code_path() {
-        let _ = std::fs::OpenOptions::new().create(true).append(true).open(p).and_then(|mut f| f.write_all(&rec));
+    append_code(&rec);
+}
+
+/// Appends a code record to the code file (not in a read-only session, `DS_STORE_READONLY`
+/// (`storero`): the code is kept in memory only (`CODES`)).
+fn append_code(rec: &[u8]) {
+    if let Some(p) = code_path().filter(|_| !super::storero::active()) {
+        let _ = std::fs::OpenOptions::new().create(true).append(true).open(p).and_then(|mut f| f.write_all(rec));
     }
 }
 
@@ -628,7 +635,9 @@ fn gfx_learned<R>(f: impl FnOnce(&mut GfxLearned) -> R) -> R {
 fn store_line(line: &str) {
     // (Lines written together count each: the next learned spec's rank.)
     LINES.fetch_add(line.matches('\n').count().max(1) as u64, Ordering::Relaxed);
-    if let Some(p) = STORE.get() {
+    // (A read-only session, `DS_STORE_READONLY` (`storero`), learns in memory only: nothing is
+    // appended, not even the newline a store cut short would get.)
+    if let Some(p) = STORE.get().filter(|_| !super::storero::active()) {
         // (A store whose last line was cut short, by a power loss: this session's first line on a
         // line of its own, not glued to it. Until the first line is written the appends go one
         // at a time, so the first written is the one that gets the newline, spent only once
@@ -677,6 +686,9 @@ fn store_line(line: &str) {
 
 /// The title created a compute shader object for the program at `addr`.
 pub fn created(addr: u64, rsrc2: u32, local: [u32; 3], modifier: u32) {
+    if super::native_frame::boot::down(super::native_frame::boot::Old::Precompile) {
+        return;
+    }
     STATS[OBJECTS].fetch_add(1, Ordering::Relaxed);
     // (`DS_COMPILE_TRACE=1`: when, against the program's first dispatch,
     // the lead a pipeline made from the object would have.)
@@ -701,6 +713,9 @@ pub fn created(addr: u64, rsrc2: u32, local: [u32; 3], modifier: u32) {
 /// at `addr`: learned graphics pipelines of its program are made once the
 /// other stage's program has an object too.
 pub fn created_graphics(addr: u64) {
+    if super::native_frame::boot::down(super::native_frame::boot::Old::Precompile) {
+        return;
+    }
     if super::tune::precompile() >= 2 {
         QUEUE.lock().fresh.push_back(addr);
         CV.notify_one();
@@ -1902,5 +1917,32 @@ mod tests {
         nops.ps_seen = None;
         let line = format_gfx(&nops);
         assert!(parse_gfx(line.trim_end().strip_prefix("G ").unwrap()).unwrap() == nops);
+    }
+}
+
+/// The read-only session's child process (`storero`'s tests).
+#[cfg(test)]
+mod storero_tests {
+    use super::*;
+
+    #[test]
+    fn child() {
+        let Some((ro, root)) = crate::gpu::storero::child() else { return };
+        let store = root.join("specs").join("shader-specs.txt");
+        set_store(store.clone());
+        let lines = LINES.load(Ordering::Relaxed);
+        store_line("G a learned line\n");
+        // (The rank of the next learned spec counts the line either way: it is learned in memory.)
+        assert_eq!(LINES.load(Ordering::Relaxed), lines + 1);
+        let words = [1u32, 2, 3];
+        let mut rec = super::super::shaders::hash_words(&words).to_le_bytes().to_vec();
+        rec.extend_from_slice(&(words.len() as u32).to_le_bytes());
+        for w in words {
+            rec.extend_from_slice(&w.to_le_bytes());
+        }
+        append_code(&rec);
+        let text = std::fs::read_to_string(&store).unwrap_or_default();
+        assert_eq!(text.contains("a learned line"), !ro);
+        assert_eq!(code_path().unwrap().exists(), !ro);
     }
 }

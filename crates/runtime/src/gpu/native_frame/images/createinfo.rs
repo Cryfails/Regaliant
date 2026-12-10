@@ -181,7 +181,8 @@ pub(super) enum CreateStage {
     /// The memory for the image was not allocated: the driver refused, or the refusal window (`vk::gate_refuses`: video memory ran
     /// out in the last 250 ms and the request is no smaller than the one that failed) refused with no driver call.
     Memory,
-    /// `vkBindImageMemory` returned an error.
+    /// `vkBindImageMemory` returned an error. The create path binds through `SharedPlacer::bind_on` (place, then bind, the placement released on a
+    /// bind error), which reports a bind error with a placement one: both are `Memory` there; this stage names the bind step where a caller binds apart.
     Bind,
 }
 
@@ -244,6 +245,17 @@ pub(super) fn start_pattern(format: vk::Format, whole: bool, partial: bool, sten
 }
 
 impl NativeImages {
+    /// The usage a 2D image of `format` is made with on this device (`usage_by_features` over the device's `optimalTilingFeatures`: one
+    /// driver call). `depth` is whether the format is a depth or stencil format (`old::is_depth`), as the callers hold it. For the tests of
+    /// what a view may ask of an image; the create path asks through `create_spec`.
+    #[cfg(test)]
+    pub(super) fn usage_of(format: vk::Format, depth: bool) -> vk::ImageUsageFlags {
+        debug_assert_eq!(depth, old::is_depth(format));
+        let c = ctx();
+        let features = unsafe { c.instance.get_physical_device_format_properties(c.pdev, format) }.optimal_tiling_features;
+        usage_by_features(features, format, false)
+    }
+
     /// The create info of a plan on this device: the format's `optimalTilingFeatures` (one driver call) and, for a cube compatible shape
     /// of a (format, usage) pair not asked before, the device's cube limits (one driver call, kept). Vulkan spec,
     /// `vkGetPhysicalDeviceImageFormatProperties`: it returns `VK_ERROR_FORMAT_NOT_SUPPORTED` "if the combination of parameters is not

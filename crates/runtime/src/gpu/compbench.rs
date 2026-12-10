@@ -479,7 +479,8 @@ pub fn translation_fingerprint_cached(src: &dsconfig::zar::Source, dir: Option<&
     let misses = FP_MISSES.load(std::sync::atomic::Ordering::Relaxed);
     if misses > 0 {
         crate::warn!("translation fingerprint: {misses} shader files or sampled programs could not be read or translated: not cached");
-    } else if let Some(f) = file {
+    } else if let Some(f) = file.filter(|_| !super::storero::active()) {
+        // (`DS_STORE_READONLY`: the fingerprint is made for this session, the file not written.)
         let _ = std::fs::write(&f, format!("# The translation fingerprint and what it holds for (the game's check, 2026-11-21 night)\nkey = {key}\ntranslation = {fp}\n"));
     }
     Ok(fp)

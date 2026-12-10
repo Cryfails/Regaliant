@@ -153,7 +153,10 @@ const VGT_PRIMITIVE_TYPE: usize = 0x242;
 //   field's `src`), and is refused by name when the source defines it and the translation has no form for it (the extra
 //   SGPRs of RSRC2, 16-bit and point sprite interpolants); a value no source defines is refused as undefined. No value is
 //   taken because a saved command stream writes it (owner G272): `r8_every_taken_value_is_defined_by_the_fields_source`.
-// * `Any`: no value changes anything a program can read. RSRC1's VGPRS and SGPRS, the CU masks, wave limits, request
+// * `Vgprs`: RSRC1's VGPRS of the pixel and NGG stages (sh-0020, sh-0118) is the program's own allocation: every value is taken and sets
+//   `Spec::vgprs` (`rdna::vgprs::Allocation::of_field`), which the translation of an M0-relative VGPR index checks against (RDNA 2 ISA 3.6.1).
+//   It changes nothing else of the spec. Cost: one mask, one add and two multiplies per stage per draw.
+// * `Any`: no value changes anything a program can read. RSRC1's SGPRS, the CU masks, wave limits, request
 //   throttling, accumulation weights and late-allocation limits only size and place the hardware's waves; ISA section 3.12
 //   gives the complete initial state of a wave and none of these is in it. SPI_TMPRING_SIZE sizes the scratch ring, which a
 //   stage reads only with SCRATCH_EN (ISA 3.12.2), and SCRATCH_EN is `Only(0)`. VS_EXPORT_COUNT and PRIM_EXPORT_COUNT size the
@@ -188,6 +191,9 @@ enum Rule {
     Any,
     Gated,
     FollowAddr,
+    /// VGPRS of the PS and NGG RSRC1: taken whatever the value, and it sets `Spec::vgprs` (the program's own allocation, `rdna::vgprs`) and
+    /// nothing else of the spec.
+    Vgprs,
     Only(&'static [u32]),
 }
 
@@ -239,6 +245,7 @@ mod src {
     pub const POS: &str = "Mesa gfx103.json enum SPI_SHADER_FORMAT; RADV radv_emit_hw_ngg writes POS0 4COMP and POS1..3 4COMP when the program exports that many positions, NONE otherwise; what position exports 1 to 4 carry comes from PA_CL_VS_OUT_CNTL (raster rows)";
     pub const COL: &str = "Mesa gfx103.json enum SPI_SHADER_EX_FORMAT (0 ZERO, 1 32_R, 2 32_GR, 3 32_AR, 4 FP16_ABGR, 5 UNORM16_ABGR, 6 SNORM16_ABGR, 7 UINT16_ABGR, 8 SINT16_ABGR, 9 32_ABGR): the export format of each colour slot, which the translation reads (MrtSpec.export_format)";
     pub const SIZING: &str = "RDNA 2 ISA 3.12 Initial Wave State lists the complete state of a wave and none of this field is in it: it sizes or places waves, or sizes the parameter cache for exports the program makes";
+    pub const VGPRS: &str = "LLVM AMDGPUUsage GRANULATED_WORKITEM_VGPR_COUNT (GFX10-GFX12: max(0, ceil(vgprs_used / g) - 1), g 4 wave64 / 8 wave32) and RDNA 2 ISA 3.6.1 (an M0-relative VGPR index at or past the allocation reads VGPR0 or drops the write): the field is the program's own VGPR allocation, which the translation of an M0-relative access checks against (`Spec::vgprs`); RDNA 2 ISA 3.12 Initial Wave State has none of it, so no other part of the spec depends on it";
     pub const GATE: &str = "Mesa gfx103.json enums VGT_STAGES_*_EN name the stages; a register of a stage that is off is not read by the decode (no saved source says the hardware ignores it: refused by name)";
     pub const CUGRP: &str = "Mesa gfx103.json names CU_GROUP_DISABLE (pixel) and CU_GROUP_ENABLE (NGG); neither RADV 23.1.0 nor PAL's ABI path writes them; no source defines value 1";
     pub const FMTR: &str = "FLOAT_MODE, DX10_CLAMP, IEEE_MODE, FP16_OVFL: owned by the float-mode lane (tree Regaliant-fmtr), left refused here; RADV writes DX10_CLAMP 1 and the shader's FLOAT_MODE (radv_postprocess_config)";
@@ -369,7 +376,7 @@ static FIELDS: &[Fld] = &[
     Fld { row: "sh-0017", sp: Sp::Sh, addr: 0xB028, lo: 10, w: 2, inst: 1, stride: 4, def: Def::All, src: src::PRIO, rule: Rule::Any, refusal: "" },
     Fld { row: "sh-0018", sp: Sp::Sh, addr: 0xB028, lo: 20, w: 1, inst: 1, stride: 4, def: Def::List(&[0, 1]), src: src::PRIV, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
     Fld { row: "sh-0019", sp: Sp::Sh, addr: 0xB028, lo: 6, w: 4, inst: 1, stride: 4, def: Def::All, src: src::SIZING, rule: Rule::Any, refusal: "" },
-    Fld { row: "sh-0020", sp: Sp::Sh, addr: 0xB028, lo: 0, w: 6, inst: 1, stride: 4, def: Def::All, src: src::SIZING, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0020", sp: Sp::Sh, addr: 0xB028, lo: 0, w: 6, inst: 1, stride: 4, def: Def::All, src: src::VGPRS, rule: Rule::Vgprs, refusal: "" },
     Fld { row: "sh-0021", sp: Sp::Sh, addr: 0xB02C, lo: 16, w: 9, inst: 1, stride: 4, def: Def::All, src: src::EXCP, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
     Fld { row: "sh-0022", sp: Sp::Sh, addr: 0xB02C, lo: 8, w: 8, inst: 1, stride: 4, def: Def::All, src: src::SIZING, rule: Rule::Any, refusal: "" },
     Fld { row: "sh-0023", sp: Sp::Sh, addr: 0xB02C, lo: 25, w: 1, inst: 1, stride: 4, def: Def::List(&[0, 1]), src: src::COLLISION, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
@@ -456,7 +463,7 @@ static FIELDS: &[Fld] = &[
     Fld { row: "sh-0115", sp: Sp::Sh, addr: 0xB228, lo: 10, w: 2, inst: 1, stride: 4, def: Def::All, src: src::PRIO, rule: Rule::Any, refusal: "" },
     Fld { row: "sh-0116", sp: Sp::Sh, addr: 0xB228, lo: 20, w: 1, inst: 1, stride: 4, def: Def::List(&[0, 1]), src: src::PRIV, rule: Rule::Only(&[0]), refusal: "ngg_rsrc_bits" },
     Fld { row: "sh-0117", sp: Sp::Sh, addr: 0xB228, lo: 6, w: 4, inst: 1, stride: 4, def: Def::All, src: src::SIZING, rule: Rule::Any, refusal: "" },
-    Fld { row: "sh-0118", sp: Sp::Sh, addr: 0xB228, lo: 0, w: 6, inst: 1, stride: 4, def: Def::All, src: src::SIZING, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0118", sp: Sp::Sh, addr: 0xB228, lo: 0, w: 6, inst: 1, stride: 4, def: Def::All, src: src::VGPRS, rule: Rule::Vgprs, refusal: "" },
     Fld { row: "sh-0119", sp: Sp::Sh, addr: 0xB228, lo: 27, w: 1, inst: 1, stride: 4, def: Def::List(&[0, 1]), src: src::WGP, rule: Rule::Only(&[0, 1]), refusal: "ngg_rsrc_bits" },
     Fld { row: "sh-0120", sp: Sp::Sh, addr: 0xB22C, lo: 16, w: 2, inst: 1, stride: 4, def: Def::All, src: src::ESCOMP, rule: Rule::Only(&[3, 0]), refusal: "ngg_rsrc_bits" },
     Fld { row: "sh-0121", sp: Sp::Sh, addr: 0xB22C, lo: 7, w: 9, inst: 1, stride: 4, def: Def::All, src: src::EXCP, rule: Rule::Only(&[0]), refusal: "ngg_rsrc_bits" },
@@ -725,6 +732,8 @@ pub struct DeviceFacts {
     pub robust2_null: bool,
     pub subgroup_partitioned: bool,
     pub max_push: u32,
+    /// What the device offers the LOD feedback of the fixed layout, by stage kind (`lodfeed::offer`: reported features only).
+    pub lod: rdna::translate::lodfeed::LodOffer,
 }
 
 impl DeviceFacts {
@@ -739,6 +748,7 @@ impl DeviceFacts {
                 robust2_null: c.robust2_null,
                 subgroup_partitioned: crate::gpu::vk::subgroup_partitioned(),
                 max_push: c.max_push,
+                lod: super::lodfeed::device_offer(),
             },
             None => DeviceFacts::default(),
         }
@@ -1302,6 +1312,8 @@ pub struct NativeStages {
     cover_ps: HashMap<u64, Result<(), &'static str>>,
     /// The arena-reading part of the stage decodes of this frame, by everything it is a function of.
     memo: HashMap<MemoKey, Memo>,
+    /// Whether the code of a program (by its hash) is closed and stores nothing (`Stages::stores_nothing`).
+    store_free: HashMap<u64, bool>,
     /// Words the decode reads, in order (address, bytes): one stage's.
     log: RefCell<Vec<(u64, u64)>>,
     /// The unrun book a draw's reads are not asked (`Guest::log`); the lane checks the logged ranges itself.
@@ -1382,6 +1394,7 @@ pub(crate) fn common_spec_of(device: &DeviceFacts, stage: StageKind) -> Spec {
         lane_identity: false,
         vertex_input_limit: None,
         float_mode: None,
+        vgprs: None,
     }
 }
 
@@ -1671,6 +1684,8 @@ pub(crate) fn one_form_recorded_spec(code: &[u32], spec: &mut Spec, vertex: bool
     }
     spec.addresses = addressable(&plan);
     let ring = store_ring(spec);
+    // The LOD feedback: as the decode of a draw's stage gives it (`stage_pre`), from the same device offer.
+    (spec.lod_stats, spec.lod_lean) = (super::lodfeed::stage_wants(&DeviceFacts::of_device().lod, ring, &insts, spec.stage), false);
     one_form_images(&mut spec.resources, &images, compared, ring).map_err(str::to_string)
 }
 
@@ -1723,6 +1738,7 @@ impl NativeStages {
             cover_vs: HashMap::new(),
             cover_ps: HashMap::new(),
             memo: HashMap::new(),
+            store_free: HashMap::new(),
             log: RefCell::new(Vec::new()),
             none: Unrun::default(),
             run_all: false,
@@ -1852,6 +1868,7 @@ impl NativeStages {
         spec.float_mode = Some(translate::floatmode::FloatMode::from_rsrc1(StageKind::Vertex, sh(regs, GS_RSRC1)));
         spec.user_base = NGG_USER_BASE;
         spec.wave64 = (stages >> 22) & 1 == 0;
+        spec.vgprs = Some(rdna::vgprs::Allocation::of_field(sh(regs, GS_RSRC1), spec.wave64));
         spec.base_instance_sgpr = base_instance.map(|k| NGG_USER_BASE + k);
         Ok(spec)
     }
@@ -1883,6 +1900,7 @@ impl NativeStages {
         spec.float_mode = Some(translate::floatmode::FloatMode::from_rsrc1(StageKind::Fragment, sh(regs, PS_RSRC1)));
         spec.user_base = 0;
         spec.wave64 = (in_control >> 15) & 1 == 0;
+        spec.vgprs = Some(rdna::vgprs::Allocation::of_field(sh(regs, PS_RSRC1), spec.wave64));
         spec.ps_input_addr = ctx(SPI_PS_INPUT_ADDR);
         spec.barycentric = self.device.barycentric;
         spec.bary_gs = self.device.bary_gs;
@@ -1939,6 +1957,8 @@ impl NativeStages {
             _ => one_form_mrt(&mut spec.mrt, &code.insts),
         }
         let ring = store_ring(&spec);
+        // The LOD feedback of the fixed layout (`lodfeed`): the stage that samples and the device that offers it (the store tool's spec says the same).
+        spec.lod_stats = super::lodfeed::stage_wants(&self.device.lod, ring, &code.insts, spec.stage);
         one_form_images(&mut spec.resources, &planned.images, planned.compared, ring).map_err(failed)?;
         Ok(Pre { code, planned, spec, facts })
     }
@@ -2033,7 +2053,7 @@ impl NativeStages {
         self.lax_scratch.borrow_mut().clear();
         let stood_extent: RefCell<Vec<StandIn>> = RefCell::new(Vec::new());
         let out = (|| -> Result<Arc<Facts>, Refuse> {
-            let guest = Guest { arena: &tried, stale: &Default::default(), unrun: Some(&self.none), blanket: false, log: Some(&self.log), sub: mem.sub, lax: self.run_all.then_some(&self.lax_scratch) };
+            let guest = Guest { arena: &tried, stale: &Default::default(), unrun: Some(super::issue::seam::BookRef::Plain(&self.none)), blanket: false, log: Some(&self.log), sub: mem.sub, lax: self.run_all.then_some(&self.lax_scratch) };
             let (spec_resources, resources, gpu) = self.resolve(&guest, planned, user, addr, &stood_extent)?;
             let sgpr = Self::sgpr_block(&guest, &planned.plan, user, addr);
             let reads = std::mem::take(&mut *self.log.borrow_mut());
@@ -2189,7 +2209,10 @@ impl NativeStages {
         if let Some(found) = self.translations.get(&(code.hash, spec_hash)).and_then(|v| v.iter().find(|t| t.spec == spec)) {
             return Ok(found.clone());
         }
-        let out = translate::translate(&code.insts, plan, &spec).map_err(|e| {
+        // The decode is the plain form, which has the old core's LOD binding where `lod_stats` is set: the feedback of the fixed layout is the
+        // stored translation's (`lodfeed`), so the plain translation here is made without it. The spec as given is kept for the key.
+        let plain = if spec.lod_stats { Spec { lod_stats: false, lod_lean: false, ..spec.clone() } } else { spec.clone() };
+        let out = translate::translate(&code.insts, plan, &plain).map_err(|e| {
             // A refusal of the formatted-buffer plan keeps its own name (`rdna::translate::fmtplan::refusal`); any other translator
             // error is `translate_failed`, its text noted once for each.
             use translate::fmtplan::refusal as fr;
@@ -2452,6 +2475,27 @@ impl Stages for NativeStages {
             }
         }
         Ok(stores)
+    }
+
+    fn stores_nothing(&mut self, regs: &Regs, mem: &StageMem<'_>) -> bool {
+        let vs_addr = program_addr(sh(regs, ES_PGM_LO), sh(regs, ES_PGM_HI));
+        let ps_addr = program_addr(sh(regs, PS_PGM_LO), sh(regs, PS_PGM_HI));
+        for (k, addr) in [vs_addr, ps_addr].into_iter().enumerate() {
+            // (A draw with no pixel stage has none to read.)
+            if k == 1 && addr == 0 {
+                continue;
+            }
+            let Ok(code) = self.program(mem, addr) else { return false };
+            let hash = code.hash;
+            let free = *self.store_free.entry(hash).or_insert_with(|| {
+                // The same three facts `code_only` states for a stage it leaves out of its answer.
+                closed_prefix(&code.insts) && rdna::analysis::unbounded_store(&code.insts).is_none() && !rdna::analysis::has_store(&code.insts)
+            });
+            if !free {
+                return false;
+            }
+        }
+        true
     }
 
     fn begin_frame(&mut self) {
@@ -3499,6 +3543,11 @@ mod r8_tests {
                         if f.row == "sh-0027" || f.row == "sh-0126" {
                             assert_eq!(spec.cs_rsrc2, x << 6, "{note}: the trap bit is kept");
                             assert_eq!(Spec { cs_rsrc2: 0, ..spec }, Spec { cs_rsrc2: 0, ..want.clone() }, "{note}");
+                        } else if matches!(f.rule, Rule::Vgprs) {
+                            // VGPRS is the program's own allocation (Spec::vgprs, RDNA 2 ISA 3.6.1): a taken value sets it and nothing else.
+                            let alloc = rdna::vgprs::Allocation::of_field(x, spec.wave64);
+                            assert_eq!(spec.vgprs, Some(alloc), "{note}: VGPRS sets Spec::vgprs");
+                            assert_eq!(&Spec { vgprs: want.vgprs, ..spec }, want, "{note}: a taken value changes nothing else");
                         } else {
                             assert_eq!(&spec, want, "{note}: a taken value changes nothing else");
                         }

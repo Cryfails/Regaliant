@@ -65,11 +65,12 @@ struct Img {
     height: u32,
     levels: u32,
     layers: u32,
+    samples: u32,
 }
 
 impl Img {
     fn of(e: &Entry) -> Img {
-        Img { image: e.image, aspect: e.aspect, format: e.format, width: e.width, height: e.height, levels: e.levels, layers: e.layers }
+        Img { image: e.image, aspect: e.aspect, format: e.format, width: e.width, height: e.height, levels: e.levels, layers: e.layers, samples: e.samples }
     }
 }
 
@@ -162,7 +163,8 @@ impl NativeImages {
     /// both have. False: nothing was copied (the texel sizes differ, or no plane can be copied).
     fn copy_plane(&mut self, io: &mut Io<'_>, src: Img, src_plane: (vk::ImageAspectFlags, u32), dst: Img, dst_plane: (vk::ImageAspectFlags, u32)) -> bool {
         let bytes = u64::from(src_plane.1);
-        if bytes == 0 || src_plane.1 != dst_plane.1 {
+        // A multisampled image takes no buffer copy (Vulkan: `vkCmdCopyImageToBuffer` and `vkCmdCopyBufferToImage` need a one-sample image).
+        if bytes == 0 || src_plane.1 != dst_plane.1 || src.samples > 1 || dst.samples > 1 {
             return false;
         }
         let levels = src.levels.min(dst.levels);
@@ -241,6 +243,9 @@ impl NativeImages {
 
     /// The image `side_texture` hands out and whether it holds a copy of the surface's plane (else the arena's bytes), with no note.
     fn side_image(&mut self, io: &mut Io<'_>, s: &TextureSpec) -> Result<(Surface, bool), &'static str> {
+        if s.samples > 1 {
+            return Err(name::IMAGE_MSAA_COPY);
+        }
         let t = &s.t;
         let key = SideKey { base: t.base, format: s.format.as_raw(), width: t.width, height: t.height, levels: s.levels, layers: s.layers, volume: s.dim == Dim::D3, depth: s.depth, cube: matches!(s.dim, Dim::Cube | Dim::CubeArray) };
         let epoch = self.stand.epoch;
@@ -270,6 +275,8 @@ impl NativeImages {
                 dcc_clear: None,
                 skip_layers: 0,
                 prt_zero: false,
+                samples: s.samples,
+                locations: false,
             };
             let (entry, _, names) = self.build(io, &plan, false)?;
             for n in names {
@@ -291,7 +298,8 @@ impl NativeImages {
         }
         let copied = self.stand.side.get(&key).is_some_and(|sd| sd.copied);
         let ty = match s.dim {
-            Dim::D2 => vk::ImageViewType::TYPE_2D,
+            Dim::D2 | Dim::D2Msaa => vk::ImageViewType::TYPE_2D,
+            Dim::D2MsaaArray => vk::ImageViewType::TYPE_2D_ARRAY,
             Dim::D2Array => vk::ImageViewType::TYPE_2D_ARRAY,
             Dim::Cube => vk::ImageViewType::CUBE,
             Dim::CubeArray => vk::ImageViewType::CUBE_ARRAY,

@@ -364,6 +364,10 @@ impl NativeImages {
         if want.is_empty() {
             return Ok(None);
         }
+        // A stale cell of a multisampled image is refilled by no buffer copy (Vulkan: they take a one-sample image).
+        if e.samples > 1 {
+            return Err(name::IMAGE_MSAA_COPY);
+        }
         // The cells a dispatch is proven to overwrite whole need no bytes of the arena (`refill_overwrite.rs`).
         if !self.refill.skip.is_empty() {
             want.retain(|&(l, y)| !self.refill.skip.contains(&(base, l, y)));

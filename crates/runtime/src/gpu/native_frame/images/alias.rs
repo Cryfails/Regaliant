@@ -491,6 +491,9 @@ mod tests {
             stencil_absorbed: false,
             stencil_tiled: false,
             stencil_sw_mode: 0,
+            samples: 1,
+            msaa_storage: false,
+            locations: false,
             alias_holes: AliasHoles::default(),
         }
     }
@@ -1212,7 +1215,7 @@ mod tests {
     // The transfer decision of R18 step 3 (upload.rs, not called until the read path asks it); its tests sit here with the others of the round.
 
     fn fam(format: vk::Format, sw_mode: u32, w: u32) -> Family {
-        Family { format, width: w, height: w, volume_depth: None, levels: 1, sw_mode, repack: false }
+        Family { format, width: w, height: w, volume_depth: None, levels: 1, sw_mode, repack: false, samples: 1 }
     }
 
     #[test]

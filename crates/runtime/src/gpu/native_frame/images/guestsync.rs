@@ -174,6 +174,10 @@ impl NativeImages {
     /// `HashMap::insert` of a surface, noted for the registry's index.
     pub(super) fn surf_insert(&mut self, base: u64, e: Entry) -> Option<Entry> {
         self.surf_epoch += 1;
+        // The census row `detile_pipes_chip_wide`: one flag test a surface when the census tool did not ask.
+        if self.counts.on() && e.layout.as_ref().is_ok_and(|l| crate::gpu::native_frame::detile::pipes_chip_wide(l.sw, l.elem_log2)) {
+            self.pipes_wide.insert(base);
+        }
         if self.ledger.log_on {
             self.ledger.log_removal(base, format!("surf_insert: image {:?} {}x{} pending {:?} created_holes {} incomplete {} native_made {} prior_shape_wrote {}", e.format, e.width, e.height, e.pending, e.created_holes, e.incomplete, e.native_made, e.prior_shape_wrote));
         }
@@ -284,12 +288,20 @@ impl NativeImages {
         if u64::from(plane_bytes) != 1u64 << layout.elem_log2 {
             return Verdict::Refuse(name::IMAGE_GUEST_FORMAT);
         }
+        if layout.thick.is_some() && layout.mips.iter().any(|m| m.tail.is_some()) {
+            return Verdict::Refuse(name::IMAGE_GUEST_VOLUME_TAIL);
+        }
+        // A multisampled image is read back by the engine's own kernel (`msaaimg`): it needs the storage use the image was made with and a device that
+        // enables multisampled storage images (Vulkan: `vkCmdCopyImageToBuffer` takes only a one-sample image). Cost: one comparison for a one-sample image.
+        if e.samples > 1 && !(e.msaa_storage && msaaimg::available()) {
+            return Verdict::Refuse(name::IMAGE_MSAA_STORAGE);
+        }
         // Contents the image holds must be proven (a command that ran wrote them, or the save does), as for any read of them.
         if let Some((n, _)) = self.ledger.unproven(base, 0, e.levels.saturating_sub(1), (layer, 1), e.holes(), e.incomplete) {
             return Verdict::Refuse(n);
         }
         // A level no upload and no command filled holds nothing of the memory's: it is not synced, and so the memory is not the image's.
-        let mips = if layout.thick.is_some() { 1 } else { layout.mips.len() };
+        let mips = layout.mips.len();
         if mips > e.levels as usize || (0..mips as u32).any(|l| !(l >= e.filled.0 && l <= e.filled.1 || self.ledger.level_recorded(base, l, (layer, 1)))) {
             return Verdict::Refuse(name::TEXTURE_VIEW_UNFILLED);
         }
@@ -495,12 +507,22 @@ impl NativeImages {
             plane: vk::ImageAspectFlags,
             /// The layers given in part only (newer buffer writes hold the rest) of a compressed surface.
             merged: u64,
+            /// The fragment count and the plane stride of a multisampled image (its layers are read by `msaaimg`'s kernel, one region a layer, the
+            /// words in part-major, sample-minor order), and the storage view the kernel binds.
+            msaa: Option<(u32, u64, vk::ImageView, u32)>,
             /// Per layer: the arena range, its buffer, and per mip the region and the kernel's words.
             /// (A layer whose bytes a newer buffer write holds in places is given in the parts the image owns: one set of words per part.)
             layers: Vec<(GuestRange, BufRef, Vec<(Region, Vec<[u32; 28]>)>)>,
         }
         let mut copies: Vec<ToSync> = Vec::new();
         let mut staged = 0u64;
+        // The storage views the multisampled images' kernel binds (made once each).
+        let mut ms_views: HashMap<u64, vk::ImageView> = HashMap::new();
+        for (base, _) in &plan {
+            if self.surfaces[base].samples > 1 {
+                ms_views.insert(*base, self.msaa_storage_view(*base)?);
+            }
+        }
         for (base, owed) in &plan {
             let e = &self.surfaces[base];
             let (lo, ss, _) = geometry(e).expect("a surface with a layer owed has a geometry");
@@ -520,7 +542,7 @@ impl NativeImages {
                     return Err(name::IMAGE_GPU_WRITTEN_NONRESIDENT);
                 }
                 let buf = io.arena.locate(range).map_err(|_| name::IMAGE_GPU_WRITTEN_RANGE)?;
-                let mips = if layout.thick.is_some() { 1 } else { layout.mips.len() };
+                let mips = layout.mips.len();
                 // The parts of the layer the image owns: the layer less what buffer writes newer than the image's own wrote (a layer none
                 // wrote over is one part). Ordered writes only: `layer_verdict` refused the layer otherwise.
                 let stamp = self.layer_stamp(*base, e, l);
@@ -531,17 +553,32 @@ impl NativeImages {
                 }
                 merged += u64::from(!theirs.is_empty() && e.compressed());
                 let mut each = Vec::new();
+                if let Some(ms) = layout.msaa.as_deref() {
+                    // One region a layer: the fragment planes, `plane_stride` apart; the words of every part and sample, part-major.
+                    let stride = msaaimg::plane_stride(ms.width, ms.height, ms.elem_log2);
+                    let mut words: Vec<[u32; 28]> = Vec::new();
+                    for &(lo, hi) in &mine {
+                        for s in 0..ms.frags {
+                            words.push(ms.plane_words(s, l, lo, hi).ok_or(name::IMAGE_GPU_WRITTEN_RANGE)?);
+                        }
+                    }
+                    each.push((Region { mip: 0, layer: l, buffer_offset: staged, width: ms.width, height: ms.height, depth: ms.frags }, words));
+                    staged += stride * u64::from(ms.frags);
+                    layers.push((range, buf, each));
+                    continue;
+                }
                 for mip in 0..mips {
                     let m = &layout.mips[mip];
                     let words: Vec<[u32; 28]> = mine.iter().map(|&(lo, hi)| layout.device_words(mip, l, lo, hi).ok_or(name::IMAGE_GPU_WRITTEN_RANGE)).collect::<Result<_, _>>()?;
-                    let depth = layout.thick.as_ref().map_or(1, |t| t.depth);
+                    let depth = layout.thick.as_ref().map_or(1, |t| t.mip_depth[mip]);
                     let region = Region { mip: mip as u32, layer: l, buffer_offset: staged, width: m.texel_w, height: m.texel_h, depth };
                     staged += super::super::gpudetile::slot_bytes(words[0][7]);
                     each.push((region, words));
                 }
                 layers.push((range, buf, each));
             }
-            copies.push(ToSync { image: e.image, aspect: e.aspect, base: *base, first_layer: owed.first() == Some(&0), plane, merged, layers });
+            let msaa = layout.msaa.as_deref().map(|ms| (ms.frags, msaaimg::plane_stride(ms.width, ms.height, ms.elem_log2), ms_views[base], ms.elem_log2));
+            copies.push(ToSync { image: e.image, aspect: e.aspect, base: *base, first_layer: owed.first() == Some(&0), plane, merged, msaa, layers });
         }
         let c = ctx();
         let (staging, memory, addr) = c.device_buffer_addressed(staged, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST).map_err(|e| {
@@ -554,12 +591,28 @@ impl NativeImages {
         // memory are ordered before it and later readers after it (`buffer_use`), as every writing command declares its ranges.
         let mut jobs = Vec::new();
         for cp in &copies {
-            io.rec.image_use(cp.image, cp.aspect, Use::TransferSrc);
+            // (A multisampled image is read by a storage-image kernel: `GENERAL`, not a transfer source.)
+            io.rec.image_use(cp.image, cp.aspect, if cp.msaa.is_some() { Use::Write } else { Use::TransferSrc });
             for (_, buf, _) in &cp.layers {
                 io.rec.buffer_use(*buf, Use::Write);
             }
         }
+        let mut loads: Vec<msaaimg::Job> = Vec::new();
         for cp in &copies {
+            if let Some((frags, stride, view, elem_log2)) = cp.msaa {
+                // The fragment planes of each layer written to the staging, `stride` bytes apart; then each plane scattered into the guest
+                // layout by `tile_native` with the plane's words (`MsaaLayout::plane_words`).
+                for (_, buf, each) in &cp.layers {
+                    let dst = c.buffer_address(buf.buffer).wrapping_add(buf.offset);
+                    for (r, ws) in each {
+                        loads.push(msaaimg::Job { view, addr: addr + r.buffer_offset, width: r.width, height: r.height, frags, elem_log2, layer: r.layer, stride });
+                        for (i, w) in ws.iter().enumerate() {
+                            jobs.push(super::super::gpudetile::Job { src: addr + r.buffer_offset + (i as u64 % u64::from(frags)) * stride, dst, words: *w });
+                        }
+                    }
+                }
+                continue;
+            }
             // Vulkan, vkCmdCopyImageToBuffer: the rows of each mip and layer are written tightly packed (`bufferRowLength` and
             // `bufferImageHeight` 0 mean the image extent's own), the same rows `detile_native` writes.
             let regions: Vec<vk::BufferImageCopy> = cp
@@ -583,6 +636,7 @@ impl NativeImages {
                 }
             }
         }
+        msaaimg::record(io.rec.cmd(), &loads, true)?;
         super::super::gpudetile::record_tile(io.rec.cmd(), &jobs)?;
         let mut n_layers = 0u64;
         let mut bytes = 0u64;
@@ -734,6 +788,9 @@ mod tests {
             stencil_absorbed: false,
             stencil_tiled: false,
             stencil_sw_mode: 0,
+            samples: 1,
+            msaa_storage: false,
+            locations: false,
         }
     }
 
@@ -827,6 +884,40 @@ mod tests {
         s.float_left.clear(); // (`begin_frame` does this with the other counts)
         assert_eq!(row(&s), Some(0));
         assert_eq!(name::FLOAT_DENORM32_DEVICE_CHOICE, "float_denorm32_device_choice");
+        done(s);
+    }
+
+    /// The census row `detile_pipes_chip_wide` (G391): the surfaces the frame put in the store whose layout takes the chip-wide pipe input without a
+    /// game record of its own, once each by base, only when the census tool asked, from zero each frame. Not counted: the cases the game's records
+    /// cover (modes 24 at 1 to 8 bytes and 27), a mode that is not XOR, and a linear surface.
+    #[test]
+    fn the_pipes_chip_wide_row_counts_surfaces_without_a_game_record_only_when_asked() {
+        let row = |s: &NativeImages| s.census_names().into_iter().find(|(n, _)| *n == name::DETILE_PIPES_CHIP_WIDE).map(|(_, c)| c);
+        let mut s = NativeImages::new();
+        s.counts.on = false;
+        let put = |s: &mut NativeImages, i: u64, sw: u32, fmt: u16| {
+            let base = 0x10_0000 * (i + 1);
+            s.surf_insert(base, entry(base, layout_of(sw, fmt, 64, 64, 1, 1), 1, 1));
+        };
+        put(&mut s, 0, 25, 56);
+        assert_eq!(row(&s), None, "nothing is kept or printed unless the census tool asked");
+        s.counts.on = true;
+        assert_eq!(row(&s), Some(0), "the row is always printed when asked, with its count; the surface made while off was not kept");
+        // (mode, FORMAT, counted): XOR modes with a table and no record of their own, then the covered and the unaffected cases.
+        let cases = [(25u32, 56u16, true), (26, 64, true), (17, 1, true), (18, 77, true), (21, 14, true), (22, 56, true), (24, 77, true), (27, 56, false), (27, 77, false), (24, 56, false), (24, 64, false), (9, 56, false), (10, 64, false), (1, 56, false), (0, 56, false)];
+        let mut want = 0;
+        for (i, &(sw, fmt, counted)) in cases.iter().enumerate() {
+            put(&mut s, i as u64 + 1, sw, fmt);
+            want += u64::from(counted);
+            assert_eq!(row(&s), Some(want), "mode {sw} format {fmt}");
+        }
+        // A surface put in again (a park and a take, a re-insert after a refused remake) is the same base: counted once.
+        put(&mut s, 1, 25, 56);
+        put(&mut s, 1, 25, 56);
+        assert_eq!(row(&s), Some(want));
+        s.pipes_wide.clear(); // (`begin_frame` does this with the other counts)
+        assert_eq!(row(&s), Some(0));
+        assert_eq!(name::DETILE_PIPES_CHIP_WIDE, "detile_pipes_chip_wide");
         done(s);
     }
 

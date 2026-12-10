@@ -1735,6 +1735,17 @@ mod tests {
     }
 
     #[test]
+    fn msaa_image_kernels_assemble() {
+        for (name, w) in [("msaa_image_store", super::msaa_image_store()), ("msaa_image_load", super::msaa_image_load())] {
+            assert_eq!(w[0], 0x0723_0203, "{name}");
+            if let Ok(dir) = std::env::var("RDNA_KERNEL_DUMP") {
+                let bytes: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+                std::fs::write(std::path::Path::new(&dir).join(format!("{name}.spv")), bytes).unwrap();
+            }
+        }
+    }
+
+    #[test]
     fn detile_kernel_assembles() {
         let w = super::detile();
         assert_eq!(w[0], 0x0723_0203);
@@ -4872,6 +4883,272 @@ fn build_desc_resolve() -> Rr<Vec<u32>> {
 
 /// The one place every kernel is finished: the module is taken out of the builder, its function-scope variables are placed as the
 /// SPIR-V rule requires, and it is assembled. Every kernel built now or later ends here.
+/// Push-constant dwords of [`msaa_image_store`] and [`msaa_image_load`].
+pub static MSAA_IMAGE_PC_WORDS: usize = 16;
+/// Workgroup size of the multisampled image kernels (one invocation a fragment).
+pub static MSAA_IMAGE_LOCAL_SIZE: u32 = 64;
+/// Fragments one row of the dispatch covers (`groups_x` of at most 65535 groups, then `groups_y` rows).
+pub static MSAA_IMAGE_ROW: u32 = 65535 * 64;
+
+/// The engine's own writer of a multisampled image's contents: one invocation a fragment, from the tightly packed fragment planes
+/// `MsaaLayout::detile_slice_into` makes (sample-major rows, `((s * height + y) * width + x) * element bytes`, a plane `plane_stride`
+/// bytes after the one before it) at a buffer device address, to array layer `layer` of a multisampled 2D-array storage image. Vulkan cannot
+/// copy a buffer into such an image (`vkCmdCopyBufferToImage`: "dstImage must have a sample count equal to VK_SAMPLE_COUNT_1_BIT"), and
+/// a storage image of several samples is written by `OpImageWrite` with the `Sample` operand (`shaderStorageImageMultisample`,
+/// VUID-VkImageCreateInfo-usage-00968). The image is bound through a view of the unsigned integer format of the element's size (R8, R16,
+/// R32, R32G32 or R32G32B32A32 UINT, size-compatible with the image's own format: `VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT`), so a fragment's
+/// bytes are written as they are and nothing is converted: the module is `Unknown` format (`shaderStorageImageWriteWithoutFormat`) and the
+/// texel is the element's bytes as up to four dwords (an element of 1 or 2 bytes in the low bits of the first).
+///
+/// Push constants: {buffer address (low, high), width, height, fragments, log2 element bytes, layer, plane stride in bytes, count =
+/// fragments * width * height}. The image is descriptor set 0, binding 0. Dispatch `count` invocations in groups of
+/// [`MSAA_IMAGE_LOCAL_SIZE`], `MSAA_IMAGE_ROW` fragments a row of groups.
+pub fn msaa_image_store() -> Vec<u32> {
+    build_msaa_image(false).expect("multisampled image store kernel")
+}
+
+/// The inverse of [`msaa_image_store`]: the fragments of a multisampled 2D-array storage image (`OpImageRead` with the `Sample` operand,
+/// `shaderStorageImageReadWithoutFormat`, a view of the size-compatible unsigned integer format) written as the same tightly packed
+/// planes to the buffer (an element of 1 or 2 bytes by byte stores through the buffer address, as `tile_native` does). Vulkan cannot copy
+/// such an image to a buffer either (`vkCmdCopyImageToBuffer`: "srcImage must have a sample count equal to VK_SAMPLE_COUNT_1_BIT").
+/// The same push constants and binding.
+pub fn msaa_image_load() -> Vec<u32> {
+    build_msaa_image(true).expect("multisampled image load kernel")
+}
+
+fn build_msaa_image(load: bool) -> Result<Vec<u32>, rspirv::dr::Error> {
+    use rspirv::spirv::{Dim, ImageFormat, ImageOperands};
+    let lit = Operand::LiteralBit32;
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    b.capability(Capability::Shader);
+    b.capability(Capability::Int64);
+    b.capability(Capability::PhysicalStorageBufferAddresses);
+    b.capability(Capability::StorageImageMultisample);
+    b.capability(Capability::ImageMSArray);
+    b.extension("SPV_KHR_physical_storage_buffer");
+    if load {
+        b.capability(Capability::StorageImageReadWithoutFormat);
+        b.capability(Capability::Int8);
+        b.capability(Capability::StorageBuffer8BitAccess);
+        b.extension("SPV_KHR_8bit_storage");
+    } else {
+        b.capability(Capability::StorageImageWriteWithoutFormat);
+    }
+    b.memory_model(spirv::AddressingModel::PhysicalStorageBuffer64, spirv::MemoryModel::GLSL450);
+    let void = b.type_void();
+    let bool_ = b.type_bool();
+    let u32t = b.type_int(32, 0);
+    let i32t = b.type_int(32, 1);
+    let u64t = b.type_int(64, 0);
+    let v3u = b.type_vector(u32t, 3);
+    let v3i = b.type_vector(i32t, 3);
+    let v4u = b.type_vector(u32t, 4);
+    let p_dev = b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u32t);
+    let (u8t, p_dev8) = if load {
+        let t = b.type_int(8, 0);
+        (t, b.type_pointer(None, StorageClass::PhysicalStorageBuffer, t))
+    } else {
+        (0, 0)
+    };
+    let img = b.type_image(u32t, Dim::Dim2D, 0, 1, 1, 2, ImageFormat::Unknown, None);
+    let p_img = b.type_pointer(None, StorageClass::UniformConstant, img);
+    let pc = b.type_struct(vec![u32t; MSAA_IMAGE_PC_WORDS]);
+    b.decorate(pc, Decoration::Block, []);
+    for i in 0..MSAA_IMAGE_PC_WORDS as u32 {
+        b.member_decorate(pc, i, Decoration::Offset, [lit(4 * i)]);
+    }
+    let p_pc = b.type_pointer(None, StorageClass::PushConstant, pc);
+    let p_pcu = b.type_pointer(None, StorageClass::PushConstant, u32t);
+    let p_in = b.type_pointer(None, StorageClass::Input, v3u);
+    let gid = global(&mut b, p_in, StorageClass::Input);
+    b.decorate(gid, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::GlobalInvocationId)]);
+    let pcv = global(&mut b, p_pc, StorageClass::PushConstant);
+    let image = global(&mut b, p_img, StorageClass::UniformConstant);
+    b.decorate(image, Decoration::DescriptorSet, [lit(0)]);
+    b.decorate(image, Decoration::Binding, [lit(0)]);
+    let k: Vec<Word> = (0..=16).map(|i| b.constant_bit32(u32t, i)).collect();
+    let k_row = b.constant_bit32(u32t, MSAA_IMAGE_ROW);
+    let k_not3 = b.constant_bit32(u32t, !3);
+    let k_ff = b.constant_bit32(u32t, 0xFF);
+    let k_ffff = b.constant_bit32(u32t, 0xFFFF);
+    let k32_64 = b.constant_bit64(u64t, 32);
+    let fty = b.type_function(void, []);
+    let f = b.begin_function(void, None, FunctionControl::NONE, fty)?;
+    b.begin_block(None)?;
+    let mut pcw = Vec::with_capacity(MSAA_IMAGE_PC_WORDS);
+    for i in 0..MSAA_IMAGE_PC_WORDS {
+        let p = b.access_chain(p_pcu, None, pcv, [k[i]])?;
+        pcw.push(b.load(u32t, None, p, None, [])?);
+    }
+    let (w, h, elog, layer, stride, count) = (pcw[2], pcw[3], pcw[5], pcw[6], pcw[7], pcw[8]);
+    let lo = b.u_convert(u64t, None, pcw[0])?;
+    let hi = b.u_convert(u64t, None, pcw[1])?;
+    let hi = b.shift_left_logical(u64t, None, hi, k32_64)?;
+    let base = b.bitwise_or(u64t, None, lo, hi)?;
+    let g = b.load(v3u, None, gid, None, [])?;
+    let gx = b.composite_extract(u32t, None, g, [0])?;
+    let gy = b.composite_extract(u32t, None, g, [1])?;
+    let row = b.i_mul(u32t, None, gy, k_row)?;
+    let o = b.i_add(u32t, None, row, gx)?;
+    let inside = b.u_less_than(bool_, None, o, count)?;
+    let (l_body, l_end) = (b.id(), b.id());
+    b.selection_merge(l_end, SelectionControl::NONE)?;
+    b.branch_conditional(inside, l_body, l_end, [])?;
+    b.begin_block(Some(l_body))?;
+    // The fragment: x, y of its plane and its sample.
+    let x = b.u_mod(u32t, None, o, w)?;
+    let t = b.u_div(u32t, None, o, w)?;
+    let y = b.u_mod(u32t, None, t, h)?;
+    let s = b.u_div(u32t, None, t, h)?;
+    // Its first byte in the buffer: `s * stride + ((y * w + x) << elog)`.
+    let yw = b.i_mul(u32t, None, y, w)?;
+    let el = b.i_add(u32t, None, yw, x)?;
+    let eb = b.shift_left_logical(u32t, None, el, elog)?;
+    let plane = b.i_mul(u32t, None, s, stride)?;
+    let at32 = b.i_add(u32t, None, plane, eb)?;
+    let at = b.u_convert(u64t, None, at32)?;
+    let addr = b.i_add(u64t, None, base, at)?;
+    let xi = b.bitcast(i32t, None, x)?;
+    let yi = b.bitcast(i32t, None, y)?;
+    let li = b.bitcast(i32t, None, layer)?;
+    let coord = b.composite_construct(v3i, None, [xi, yi, li])?;
+    let ptr_at = |b: &mut Builder, a: Word| -> Result<Word, rspirv::dr::Error> { b.convert_u_to_ptr(p_dev, None, a) };
+    let dword = |b: &mut Builder, i: usize| -> Result<Word, rspirv::dr::Error> {
+        let c = b.constant_bit64(u64t, 4 * i as u64);
+        let a = b.i_add(u64t, None, addr, c)?;
+        let p = ptr_at(b, a)?;
+        b.load(u32t, None, p, Some(spirv::MemoryAccess::ALIGNED), [lit(4)])
+    };
+    let wide = |b: &mut Builder, n: u32| -> Result<Word, rspirv::dr::Error> { b.u_greater_than_equal(bool_, None, elog, k[n as usize]) };
+    let img_v = b.load(img, None, image, None, [])?;
+    if !load {
+        // The element as up to four dwords; an element of 1 or 2 bytes is picked out of the dword it lies in.
+        let aligned32 = b.bitwise_and(u32t, None, at32, k_not3)?;
+        let a64 = b.u_convert(u64t, None, aligned32)?;
+        let d0_at = b.i_add(u64t, None, base, a64)?;
+        let p0 = ptr_at(&mut b, d0_at)?;
+        let w0 = b.load(u32t, None, p0, Some(spirv::MemoryAccess::ALIGNED), [lit(4)])?;
+        let low2 = b.bitwise_and(u32t, None, at32, k[3])?;
+        let sh = b.shift_left_logical(u32t, None, low2, k[3])?;
+        let byte = b.shift_right_logical(u32t, None, w0, sh)?;
+        let byte = b.bitwise_and(u32t, None, byte, k_ff)?;
+        let half = b.shift_right_logical(u32t, None, w0, sh)?;
+        let half = b.bitwise_and(u32t, None, half, k_ffff)?;
+        let is1 = b.i_equal(bool_, None, elog, k[0])?;
+        let is2 = b.i_equal(bool_, None, elog, k[1])?;
+        let v0 = b.select(u32t, None, is2, half, w0)?;
+        let v0 = b.select(u32t, None, is1, byte, v0)?;
+        // Dwords 1 to 3 are the element's own only where it has them (8 and 16 bytes): read under a branch, zero otherwise.
+        let p_fn = b.type_pointer(None, StorageClass::Function, u32t);
+        let vars = [b.variable(p_fn, None, StorageClass::Function, None), b.variable(p_fn, None, StorageClass::Function, None), b.variable(p_fn, None, StorageClass::Function, None)];
+        for v in vars {
+            b.store(v, k[0], None, [])?;
+        }
+        let cond8 = wide(&mut b, 3)?;
+        let (l_a, l_a_end) = (b.id(), b.id());
+        b.selection_merge(l_a_end, SelectionControl::NONE)?;
+        b.branch_conditional(cond8, l_a, l_a_end, [])?;
+        b.begin_block(Some(l_a))?;
+        let d1 = dword(&mut b, 1)?;
+        b.store(vars[0], d1, None, [])?;
+        b.branch(l_a_end)?;
+        b.begin_block(Some(l_a_end))?;
+        let cond16 = wide(&mut b, 4)?;
+        let (l_b, l_b_end) = (b.id(), b.id());
+        b.selection_merge(l_b_end, SelectionControl::NONE)?;
+        b.branch_conditional(cond16, l_b, l_b_end, [])?;
+        b.begin_block(Some(l_b))?;
+        let d2 = dword(&mut b, 2)?;
+        let d3 = dword(&mut b, 3)?;
+        b.store(vars[1], d2, None, [])?;
+        b.store(vars[2], d3, None, [])?;
+        b.branch(l_b_end)?;
+        b.begin_block(Some(l_b_end))?;
+        let v1 = b.load(u32t, None, vars[0], None, [])?;
+        let v2 = b.load(u32t, None, vars[1], None, [])?;
+        let v3 = b.load(u32t, None, vars[2], None, [])?;
+        let texel = b.composite_construct(v4u, None, [v0, v1, v2, v3])?;
+        b.image_write(img_v, coord, texel, Some(ImageOperands::SAMPLE), [Operand::IdRef(s)])?;
+    } else {
+        let texel = b.image_read(v4u, None, img_v, coord, Some(ImageOperands::SAMPLE), [Operand::IdRef(s)])?;
+        let v0 = b.composite_extract(u32t, None, texel, [0])?;
+        let store_byte = |b: &mut Builder, a: Word, val: Word| -> Result<(), rspirv::dr::Error> {
+            let p = b.convert_u_to_ptr(p_dev8, None, a)?;
+            let v8 = b.u_convert(u8t, None, val)?;
+            b.store(p, v8, Some(spirv::MemoryAccess::ALIGNED), [lit(1)])
+        };
+        let (l_wide, l_narrow, l_end2) = (b.id(), b.id(), b.id());
+        let is_wide = b.u_greater_than_equal(bool_, None, elog, k[2])?;
+        b.selection_merge(l_end2, SelectionControl::NONE)?;
+        b.branch_conditional(is_wide, l_wide, l_narrow, [])?;
+        b.begin_block(Some(l_wide))?;
+        {
+            // 4, 8 or 16 bytes: dwords 0..n.
+            // dword 0 always; dword 1 from 8 bytes; dwords 2, 3 from 16 bytes.
+            let c = b.constant_bit64(u64t, 0);
+            let a0 = b.i_add(u64t, None, addr, c)?;
+            let p0 = ptr_at(&mut b, a0)?;
+            b.store(p0, v0, Some(spirv::MemoryAccess::ALIGNED), [lit(4)])?;
+            let v1 = b.composite_extract(u32t, None, texel, [1])?;
+            let v2 = b.composite_extract(u32t, None, texel, [2])?;
+            let v3 = b.composite_extract(u32t, None, texel, [3])?;
+            let c8 = wide(&mut b, 3)?;
+            let (l_c, l_c_end) = (b.id(), b.id());
+            b.selection_merge(l_c_end, SelectionControl::NONE)?;
+            b.branch_conditional(c8, l_c, l_c_end, [])?;
+            b.begin_block(Some(l_c))?;
+            let c4 = b.constant_bit64(u64t, 4);
+            let a1 = b.i_add(u64t, None, addr, c4)?;
+            let p1 = ptr_at(&mut b, a1)?;
+            b.store(p1, v1, Some(spirv::MemoryAccess::ALIGNED), [lit(4)])?;
+            b.branch(l_c_end)?;
+            b.begin_block(Some(l_c_end))?;
+            let c16 = wide(&mut b, 4)?;
+            let (l_d, l_d_end) = (b.id(), b.id());
+            b.selection_merge(l_d_end, SelectionControl::NONE)?;
+            b.branch_conditional(c16, l_d, l_d_end, [])?;
+            b.begin_block(Some(l_d))?;
+            let c8b = b.constant_bit64(u64t, 8);
+            let c12 = b.constant_bit64(u64t, 12);
+            let a2 = b.i_add(u64t, None, addr, c8b)?;
+            let a3 = b.i_add(u64t, None, addr, c12)?;
+            let p2 = ptr_at(&mut b, a2)?;
+            let p3 = ptr_at(&mut b, a3)?;
+            b.store(p2, v2, Some(spirv::MemoryAccess::ALIGNED), [lit(4)])?;
+            b.store(p3, v3, Some(spirv::MemoryAccess::ALIGNED), [lit(4)])?;
+            b.branch(l_d_end)?;
+            b.begin_block(Some(l_d_end))?;
+        }
+        b.branch(l_end2)?;
+        b.begin_block(Some(l_narrow))?;
+        {
+            // 1 or 2 bytes: byte stores (two fragments of a dword are written by different invocations).
+            store_byte(&mut b, addr, v0)?;
+            let two = b.i_equal(bool_, None, elog, k[1])?;
+            let (l_e, l_e_end) = (b.id(), b.id());
+            b.selection_merge(l_e_end, SelectionControl::NONE)?;
+            b.branch_conditional(two, l_e, l_e_end, [])?;
+            b.begin_block(Some(l_e))?;
+            let c1 = b.constant_bit64(u64t, 1);
+            let a1 = b.i_add(u64t, None, addr, c1)?;
+            let hi8 = b.shift_right_logical(u32t, None, v0, k[8])?;
+            store_byte(&mut b, a1, hi8)?;
+            b.branch(l_e_end)?;
+            b.begin_block(Some(l_e_end))?;
+        }
+        b.branch(l_end2)?;
+        b.begin_block(Some(l_end2))?;
+    }
+    b.branch(l_end)?;
+    b.begin_block(Some(l_end))?;
+    b.ret()?;
+    b.end_function()?;
+    b.entry_point(ExecutionModel::GLCompute, f, "main", [gid]);
+    b.execution_mode(f, ExecutionMode::LocalSize, [MSAA_IMAGE_LOCAL_SIZE, 1, 1]);
+    Ok(finish(b))
+}
+
 fn finish(b: Builder) -> Vec<u32> {
     let mut module = b.module();
     hoist_function_variables(&mut module);

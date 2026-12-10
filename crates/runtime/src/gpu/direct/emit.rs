@@ -6,6 +6,7 @@ use super::part::{DsFacts, RasterFacts, Seven};
 use super::shaders::GraphicsShaders;
 use crate::gpu::vk::defer::{self, ShaderState};
 use ash::vk;
+use crate::gpu::native_frame::msaa::{self, Locations};
 
 /// Floating-point values are compared by their recorded bits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -78,6 +79,11 @@ pub(crate) struct State {
     /// Front, then back.
     pub stencil: [StencilFace; 2],
     pub samples: vk::SampleCountFlags,
+    /// Where the samples are (VK_EXT_sample_locations when not `Standard`, `msaa::Locations`). `Standard` for every one-sample draw.
+    pub sample_locations: Locations,
+    /// A depth or stencil plane is attached to the rendering this draw is in (the device's framebuffer sample counts differ for colour and
+    /// depth: `validate`). False for the old core's states, which are one sample.
+    pub depth_attached: bool,
     pub sample_mask: [vk::SampleMask; 2],
     pub alpha_to_coverage: bool,
     pub alpha_to_one: bool,
@@ -148,7 +154,7 @@ impl State {
             depth_bounds_test: fixed.depth_bounds_test, depth_bounds: state.depth_bounds,
             depth_clamp: fixed.depth_clamp, depth_clip: fixed.depth_clip, clip_negative_one: false, provoking_last: false, line_mode: vk::LineRasterizationModeEXT::DEFAULT, clamp_range: None,
             stencil_test: state.stencil_test, stencil: state.stencil,
-            samples: state.samples, sample_mask: fixed.sample_mask,
+            samples: state.samples, sample_locations: Locations::Standard, depth_attached: false, sample_mask: fixed.sample_mask,
             alpha_to_coverage: fixed.alpha_to_coverage, alpha_to_one: fixed.alpha_to_one,
             colors, color_count: state.color_count, blend_constants: state.blend_constants,
             logic_enable: fixed.logic_op_enable, logic_op: state.logic_op,
@@ -175,7 +181,7 @@ impl State {
             stencil: raster.stencil.map(|face| StencilFace {
                 ops: face.ops, compare_mask: face.compare_mask, write_mask: face.write_mask, reference: face.reference,
             }),
-            samples: emission.samples, sample_mask: seven.sample_mask,
+            samples: emission.samples, sample_locations: Locations::Standard, depth_attached: false, sample_mask: seven.sample_mask,
             alpha_to_coverage: seven.alpha_to_coverage, alpha_to_one: seven.alpha_to_one,
             colors: [BlendSlot::default(); 8], color_count: 0, blend_constants: None,
             logic_enable: seven.logic_enable, logic_op: seven.logic_op,
@@ -226,6 +232,9 @@ impl State {
         if self.samples.as_raw().count_ones() != 1 || self.samples.as_raw() > 64 {
             return Err("sample_count");
         }
+        if self.samples != vk::SampleCountFlags::TYPE_1 {
+            self.validate_samples(caps)?;
+        }
         if (!caps.depth_bounds && self.depth_bounds_test)
             || (!caps.depth_clamp && self.depth_clamp)
             || (!caps.depth_clip && self.depth_clip == self.depth_clamp)
@@ -250,6 +259,46 @@ impl State {
             return Err("shader_stage_unavailable");
         }
         Ok(())
+    }
+
+    /// What a multisampled draw asks of the device, each from the device's own report (`Capabilities`, never a card name). Vulkan: the
+    /// rasterization sample count of a draw with attachments is the attachments' and one the device lists for the framebuffer
+    /// (`framebufferColorSampleCounts`, `framebufferDepthSampleCounts` and `framebufferStencilSampleCounts`; with none,
+    /// `framebufferNoAttachmentsSampleCounts`); custom sample locations need VK_EXT_sample_locations with the count in
+    /// `sampleLocationSampleCounts`, a grid within `maxSampleLocationGridSize`, `sampleLocationSubPixelBits` of 4 or more (the hardware's
+    /// sixteenths) and a coordinate range of 0.0 to 0.9375; the standard locations are the device's only where `standardSampleLocations` is
+    /// true, else the standard table is set as custom locations where the device offers them. Each is a named refusal at recording.
+    fn validate_samples(&self, caps: Capabilities) -> Result<(), &'static str> {
+        let n = self.samples;
+        let has = |c: vk::SampleCountFlags| c.contains(n);
+        let counts_ok = if self.color_count == 0 && !self.depth_attached {
+            has(caps.no_attachment_sample_counts)
+        } else {
+            (self.color_count == 0 || has(caps.color_sample_counts)) && (!self.depth_attached || has(caps.depth_sample_counts))
+        };
+        if !counts_ok {
+            return Err("sample_count_not_offered");
+        }
+        match self.sample_locations {
+            Locations::Custom { grid2, .. } => {
+                let g = if grid2 { 2 } else { 1 };
+                if !(caps.sample_locations && has(caps.sample_location_counts) && caps.sample_location_grid[0] >= g && caps.sample_location_grid[1] >= g) {
+                    return Err("sample_locations_not_offered");
+                }
+            }
+            Locations::Standard => {
+                if !caps.standard_sample_locations && !(caps.sample_locations && has(caps.sample_location_counts)) {
+                    return Err("standard_sample_locations_not_offered");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The custom locations to set for this draw, None for none: the game's own, or, on a device whose standard locations are not the
+    /// Vulkan table's (`standardSampleLocations` false), the table itself. One sample: never.
+    fn locations_to_set(&self, caps: Capabilities) -> Option<(bool, [u8; 32])> {
+        msaa::locations_to_set(self.samples.as_raw(), &self.sample_locations, caps.standard_sample_locations)
     }
 
     /// Records the commands that take a command buffer from `old` (None: nothing is known to be set) to `self`.
@@ -329,6 +378,16 @@ impl State {
             C::Extension(S::SampleMask(self.samples, self.sample_mask))
         );
         change!(alpha_to_coverage => C::Extension(S::AlphaToCoverage(self.alpha_to_coverage.into())));
+        // Custom sample locations (VK_EXT_sample_locations): only a device that offers them has the state, then the enable is set where the
+        // previous draw's differs (the first draw of a command buffer sets it), and the locations only while on.
+        if caps.sample_locations {
+            let new = self.locations_to_set(caps);
+            let prev = old.map(|p| (p.locations_to_set(caps), p.samples));
+            change!(prev.is_some_and(|(p, _)| p.is_some() == new.is_some()), C::Extension(S::SampleLocationsEnable(new.is_some().into())));
+            if let Some((grid2, packed)) = new {
+                change!(prev.is_some_and(|(p, s)| p == new && s == self.samples), C::Extension(S::SampleLocations { samples: self.samples, grid2, packed }));
+            }
+        }
         if caps.alpha_to_one {
             change!(alpha_to_one => C::Extension(S::AlphaToOne(self.alpha_to_one.into())));
         }
@@ -407,7 +466,7 @@ mod line_mode_tests {
             cull: vk::CullModeFlags::NONE, front: vk::FrontFace::COUNTER_CLOCKWISE, line_width: 1f32.to_bits(), depth_bias_enable: false, depth_bias: [0; 3],
             depth_test: false, depth_write: false, depth_compare: vk::CompareOp::ALWAYS, depth_bounds_test: false, depth_bounds: [0; 2],
             depth_clamp: false, depth_clip: true, clip_negative_one: false, provoking_last: false, line_mode, clamp_range: None,
-            stencil_test: false, stencil: [face; 2], samples: vk::SampleCountFlags::TYPE_1, sample_mask: [!0; 2], alpha_to_coverage: false,
+            stencil_test: false, stencil: [face; 2], samples: vk::SampleCountFlags::TYPE_1, sample_locations: Locations::Standard, depth_attached: false, sample_mask: [!0; 2], alpha_to_coverage: false,
             alpha_to_one: false, colors: [BlendSlot::default(); 8], color_count: 0, blend_constants: None, logic_enable: false, logic_op: None,
         }
     }
@@ -420,6 +479,7 @@ mod line_mode_tests {
             max_indirect_count: 1, draw_indirect_first_instance: false, depth_bias_clamp: false, fill_mode_non_solid: false, wide_lines: false,
             legacy_vertex_attributes: false, depth_range_unrestricted: false, depth_clip_control: false, provoking_last: false,
             depth_clamp_control: false, line_bresenham: bresenham, line_rectangular: rectangular,
+            ..Capabilities::OFF
         }
     }
 
@@ -471,5 +531,184 @@ mod line_mode_tests {
         assert_eq!(calls.recorded, 0);
         let first = default.visit(None, caps(false, false), |_| {}).recorded;
         assert_eq!(default.visit(None, on, |_| {}).recorded, first + 1);
+    }
+}
+
+#[cfg(test)]
+mod ms_tests {
+    use super::*;
+
+    fn face() -> StencilFace {
+        StencilFace { ops: (vk::StencilOp::KEEP, vk::StencilOp::KEEP, vk::StencilOp::KEEP, vk::CompareOp::ALWAYS), compare_mask: 0xFF, write_mask: 0xFF, reference: 0 }
+    }
+
+    /// A one-sample state with one colour slot, the shape of every draw of the saved frames.
+    fn base() -> State {
+        State {
+            viewport: Viewport([0, 0, 1f32.to_bits(), 1f32.to_bits(), 0, 1f32.to_bits()]),
+            scissor: vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: 4, height: 4 } },
+            topology: vk::PrimitiveTopology::TRIANGLE_LIST, primitive_restart: false, rasterizer_discard: false, polygon_mode: vk::PolygonMode::FILL,
+            cull: vk::CullModeFlags::NONE, front: vk::FrontFace::CLOCKWISE, line_width: 1f32.to_bits(), depth_bias_enable: false, depth_bias: [0; 3],
+            depth_test: false, depth_write: false, depth_compare: vk::CompareOp::ALWAYS, depth_bounds_test: false, depth_bounds: [0; 2],
+            depth_clamp: false, depth_clip: true, clip_negative_one: false, provoking_last: false, line_mode: vk::LineRasterizationModeEXT::DEFAULT, clamp_range: None, stencil_test: false, stencil: [face(), face()],
+            samples: vk::SampleCountFlags::TYPE_1, sample_locations: Locations::Standard, depth_attached: false, sample_mask: [!0; 2],
+            alpha_to_coverage: false, alpha_to_one: false, colors: [BlendSlot::default(); 8], color_count: 1, blend_constants: None, logic_enable: false, logic_op: None,
+        }
+    }
+
+    const ALL: vk::SampleCountFlags = vk::SampleCountFlags::from_raw(0b1_1111);
+    use ash::vk::Handle as _;
+    fn shaders() -> GraphicsShaders {
+        GraphicsShaders { vertex: vk::ShaderEXT::from_raw(1), geometry: vk::ShaderEXT::null(), fragment: vk::ShaderEXT::null() }
+    }
+
+    /// Device reports, made up: what a device lists and nothing else.
+    fn report(color: vk::SampleCountFlags, depth: vk::SampleCountFlags, none: vk::SampleCountFlags, standard: bool, locs: Option<(vk::SampleCountFlags, u32)>) -> Capabilities {
+        Capabilities {
+            depth_clip: true, depth_range_unrestricted: true,
+            color_sample_counts: color, depth_sample_counts: depth, no_attachment_sample_counts: none, standard_sample_locations: standard,
+            sample_locations: locs.is_some(), sample_location_counts: locs.map_or(vk::SampleCountFlags::empty(), |l| l.0), sample_location_grid: locs.map_or([0, 0], |l| [l.1, l.1]),
+            ..Capabilities::OFF
+        }
+    }
+
+    fn custom(grid2: bool) -> Locations {
+        let mut packed = [0u8; 32];
+        packed[0] = 0x13;
+        Locations::Custom { grid2, packed }
+    }
+
+    fn commands(state: &State, old: Option<&State>, caps: Capabilities) -> (Vec<Command>, StateCalls) {
+        let mut out = Vec::new();
+        let calls = state.visit(old, caps, |c| out.push(c));
+        (out, calls)
+    }
+
+    fn locs_commands(v: &[Command]) -> (usize, usize) {
+        let e = v.iter().filter(|c| matches!(c, Command::Extension(ShaderState::SampleLocationsEnable(_)))).count();
+        let l = v.iter().filter(|c| matches!(c, Command::Extension(ShaderState::SampleLocations { .. }))).count();
+        (e, l)
+    }
+
+    #[test]
+    fn a_made_up_report_decides_each_sample_count_by_its_own_lists() {
+        for n in [2u32, 4, 8, 16] {
+            let samples = vk::SampleCountFlags::from_raw(n);
+            let mut s = base();
+            s.samples = samples;
+            // Colour only: the colour list decides; depth's does not.
+            for (color, depth, ok) in [(ALL, vk::SampleCountFlags::empty(), true), (vk::SampleCountFlags::TYPE_1, ALL, false), (ALL ^ samples, ALL, false)] {
+                let c = report(color, depth, vk::SampleCountFlags::empty(), true, None);
+                assert_eq!(s.validate(c, shaders()), if ok { Ok(()) } else { Err("sample_count_not_offered") }, "{n} colour {color:?}");
+            }
+            // With a depth plane both lists decide.
+            s.depth_attached = true;
+            for (color, depth, ok) in [(ALL, ALL, true), (ALL, ALL ^ samples, false), (ALL ^ samples, ALL, false)] {
+                let c = report(color, depth, vk::SampleCountFlags::empty(), true, None);
+                assert_eq!(s.validate(c, shaders()), if ok { Ok(()) } else { Err("sample_count_not_offered") }, "{n} depth {depth:?}");
+            }
+            // No attachment at all: the no-attachment list decides.
+            s.depth_attached = false;
+            s.color_count = 0;
+            for (none, ok) in [(ALL, true), (ALL ^ samples, false), (vk::SampleCountFlags::empty(), false)] {
+                let c = report(ALL, ALL, none, true, None);
+                assert_eq!(s.validate(c, shaders()), if ok { Ok(()) } else { Err("sample_count_not_offered") }, "{n} none {none:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn custom_locations_need_the_extension_the_count_and_the_grid_and_standard_ones_need_a_standard_device() {
+        let four = vk::SampleCountFlags::TYPE_4;
+        let mut s = base();
+        s.samples = four;
+        s.sample_locations = custom(false);
+        // The extension absent, the count missing from its list, a grid too small: each by name.
+        assert_eq!(s.validate(report(ALL, ALL, ALL, true, None), shaders()), Err("sample_locations_not_offered"));
+        assert_eq!(s.validate(report(ALL, ALL, ALL, true, Some((vk::SampleCountFlags::TYPE_8, 1))), shaders()), Err("sample_locations_not_offered"));
+        assert_eq!(s.validate(report(ALL, ALL, ALL, true, Some((ALL, 0))), shaders()), Err("sample_locations_not_offered"));
+        assert_eq!(s.validate(report(ALL, ALL, ALL, true, Some((ALL, 1))), shaders()), Ok(()));
+        s.sample_locations = custom(true);
+        assert_eq!(s.validate(report(ALL, ALL, ALL, true, Some((ALL, 1))), shaders()), Err("sample_locations_not_offered"));
+        assert_eq!(s.validate(report(ALL, ALL, ALL, true, Some((ALL, 2))), shaders()), Ok(()));
+        // Standard locations: a device whose own locations are the standard ones needs nothing; one whose are not needs the extension to set them.
+        s.sample_locations = Locations::Standard;
+        assert_eq!(s.validate(report(ALL, ALL, ALL, true, None), shaders()), Ok(()));
+        assert_eq!(s.validate(report(ALL, ALL, ALL, false, None), shaders()), Err("standard_sample_locations_not_offered"));
+        assert_eq!(s.validate(report(ALL, ALL, ALL, false, Some((ALL, 1))), shaders()), Ok(()));
+        assert_eq!(s.validate(report(ALL, ALL, ALL, false, Some((vk::SampleCountFlags::TYPE_2, 1))), shaders()), Err("standard_sample_locations_not_offered"));
+    }
+
+    #[test]
+    fn the_locations_commands_follow_the_state_and_the_device() {
+        let on = report(ALL, ALL, ALL, true, Some((ALL, 2)));
+        let mut one = base();
+        let mut four = base();
+        four.samples = vk::SampleCountFlags::TYPE_4;
+        // A device with the extension: the first draw of a command buffer sets the enable (off), later equal draws nothing.
+        let (first, _) = commands(&one, None, on);
+        assert_eq!(locs_commands(&first), (1, 0));
+        assert!(first.iter().any(|c| matches!(c, Command::Extension(ShaderState::SampleLocationsEnable(0)))));
+        let (again, _) = commands(&one, Some(&one), on);
+        assert_eq!(locs_commands(&again), (0, 0));
+        // Standard locations on a standard device: the enable stays off and no locations are set.
+        let (std4, _) = commands(&four, Some(&one), on);
+        assert_eq!(locs_commands(&std4), (0, 0));
+        // Custom: the enable on and the locations, once; the same again nothing; back to one sample the enable off.
+        four.sample_locations = custom(false);
+        let (c1, _) = commands(&four, Some(&one), on);
+        assert_eq!(locs_commands(&c1), (1, 1));
+        assert!(c1.iter().any(|c| matches!(c, Command::Extension(ShaderState::SampleLocationsEnable(1)))));
+        let (c2, _) = commands(&four, Some(&four), on);
+        assert_eq!(locs_commands(&c2), (0, 0));
+        let mut other = four.clone();
+        other.sample_locations = custom(true);
+        let (c3, _) = commands(&other, Some(&four), on);
+        assert_eq!(locs_commands(&c3), (0, 1));
+        let (back, _) = commands(&one, Some(&four), on);
+        assert_eq!(locs_commands(&back), (1, 0));
+        // A device whose standard locations are not the table's, with the extension: the standard table is set as the locations.
+        let odd = report(ALL, ALL, ALL, false, Some((ALL, 1)));
+        four.sample_locations = Locations::Standard;
+        let (t, _) = commands(&four, Some(&one), odd);
+        assert_eq!(locs_commands(&t), (1, 1));
+        let set = t.iter().find_map(|c| match c { Command::Extension(ShaderState::SampleLocations { samples, grid2, packed }) => Some((*samples, *grid2, *packed)), _ => None }).unwrap();
+        assert_eq!((set.0, set.1), (vk::SampleCountFlags::TYPE_4, false));
+        assert_eq!(set.2[..4], msaa::standard(4).unwrap()[..4]);
+        // Eight samples need all eight, sixteen all sixteen of their own table.
+        one.samples = vk::SampleCountFlags::TYPE_8;
+        let (e, _) = commands(&one, None, odd);
+        assert_eq!(locs_commands(&e), (1, 1));
+        one.samples = vk::SampleCountFlags::TYPE_16;
+        let (s16, _) = commands(&one, None, odd);
+        assert_eq!(locs_commands(&s16), (1, 1));
+        let set = s16.iter().find_map(|c| match c { Command::Extension(ShaderState::SampleLocations { samples, grid2, packed }) => Some((*samples, *grid2, *packed)), _ => None }).unwrap();
+        assert_eq!((set.0, set.1), (vk::SampleCountFlags::TYPE_16, false));
+        assert_eq!(set.2[..16], msaa::standard(16).unwrap()[..16]);
+        // A device that lists no 16-sample locations refuses the state by name, as for any count.
+        let eight = report(ALL, ALL, ALL, false, Some((vk::SampleCountFlags::from_raw(0b1111), 1)));
+        assert_eq!(one.validate(eight, shaders()), Err("standard_sample_locations_not_offered"));
+    }
+
+    #[test]
+    fn a_one_sample_state_records_the_same_commands_as_before_on_a_device_without_the_extension() {
+        let none = report(ALL, ALL, ALL, true, None);
+        let one = base();
+        // With the extension absent the state records no locations command whatever the state holds (a custom one is refused in `validate`).
+        for s in [one.clone(), { let mut s = one.clone(); s.sample_locations = custom(true); s }] {
+            let (v, calls) = commands(&s, None, none);
+            assert_eq!(locs_commands(&v), (0, 0));
+            assert_eq!(calls.skipped, 0);
+            // Every command of the first draw plus none: the same count with the extension (one more: the enable) as without.
+            let (w, _) = commands(&s, None, report(ALL, ALL, ALL, true, Some((ALL, 1))));
+            assert_eq!(w.len(), v.len() + 1);
+        }
+        // A one-sample draw never sets locations even when the state asks for custom ones: the draw has no multisample state.
+        let mut s = one.clone();
+        s.sample_locations = custom(false);
+        let (v, _) = commands(&s, None, report(ALL, ALL, ALL, true, Some((ALL, 2))));
+        assert_eq!(locs_commands(&v), (1, 0));
+        // And its validation is the old one: sample count one asks nothing of the multisample lists.
+        assert_eq!(base().validate(report(vk::SampleCountFlags::empty(), vk::SampleCountFlags::empty(), vk::SampleCountFlags::empty(), false, None), shaders()), Ok(()));
     }
 }

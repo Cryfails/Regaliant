@@ -44,6 +44,19 @@ pub(crate) struct Capabilities {
     pub line_bresenham: bool,
     /// The same with `rectangularLines`: `VK_LINE_RASTERIZATION_MODE_RECTANGULAR` is offered.
     pub line_rectangular: bool,
+    /// The sample counts of a framebuffer with colour attachments, with depth attachments (the limits' depth and stencil counts both), and
+    /// with no attachment (`VkPhysicalDeviceLimits::framebufferColorSampleCounts` and the others): what a multisampled draw may ask for.
+    pub color_sample_counts: vk::SampleCountFlags,
+    pub depth_sample_counts: vk::SampleCountFlags,
+    pub no_attachment_sample_counts: vk::SampleCountFlags,
+    /// `VkPhysicalDeviceLimits::standardSampleLocations`: the device's sample locations are the Vulkan standard table's.
+    pub standard_sample_locations: bool,
+    /// VK_EXT_sample_locations is enabled with its dynamic state (`extendedDynamicState3SampleLocationsEnable`), its command loaded, and the
+    /// device's `sampleLocationSubPixelBits` is 4 or more and its `sampleLocationCoordinateRange` covers 0.0 to 0.9375 (the hardware's sixteenths).
+    pub sample_locations: bool,
+    /// `VkPhysicalDeviceSampleLocationsPropertiesEXT::sampleLocationSampleCounts` and `maxSampleLocationGridSize` (zero without the extension).
+    pub sample_location_counts: vk::SampleCountFlags,
+    pub sample_location_grid: [u32; 2],
 }
 
 impl Capabilities {
@@ -51,6 +64,15 @@ impl Capabilities {
     pub const fn line_modes(&self) -> bool {
         self.line_bresenham || self.line_rectangular
     }
+
+    /// A device report that offers nothing optional and has no multisample counts: the base of the made-up reports of the tests (`..Capabilities::OFF`).
+    pub const OFF: Capabilities = Capabilities {
+        geometry_shader: false, depth_bounds: false, depth_clamp: false, depth_bias_clamp: false, depth_clip: false, alpha_to_one: false, logic_op: false,
+        max_indirect_count: 1, draw_indirect_first_instance: false, fill_mode_non_solid: false, wide_lines: false, legacy_vertex_attributes: false,
+        depth_range_unrestricted: false, depth_clip_control: false, provoking_last: false, depth_clamp_control: false, line_bresenham: false, line_rectangular: false,
+        color_sample_counts: vk::SampleCountFlags::empty(), depth_sample_counts: vk::SampleCountFlags::empty(), no_attachment_sample_counts: vk::SampleCountFlags::empty(),
+        standard_sample_locations: false, sample_locations: false, sample_location_counts: vk::SampleCountFlags::empty(), sample_location_grid: [0, 0],
+    };
 }
 
 /// VkPhysicalDeviceDepthClampControlFeaturesEXT (VK_EXT_depth_clamp_control; the ash this port builds with has no binding for it).
@@ -76,6 +98,12 @@ impl DepthClampControlFeatures {
 /// `vkCmdSetDepthClampRangeEXT(commandBuffer, depthClampMode, pDepthClampRange)`, loaded when the device enables the extension.
 pub(in crate::gpu) type SetDepthClampRange = unsafe extern "system" fn(vk::CommandBuffer, i32, *const [f32; 2]);
 static CLAMP_RANGE: std::sync::OnceLock<SetDepthClampRange> = std::sync::OnceLock::new();
+static SAMPLE_LOCATIONS: std::sync::OnceLock<vk::PFN_vkCmdSetSampleLocationsEXT> = std::sync::OnceLock::new();
+
+/// `vkCmdSetSampleLocationsEXT`, loaded when the device enables VK_EXT_sample_locations.
+pub(in crate::gpu) fn set_sample_locations() -> Option<vk::PFN_vkCmdSetSampleLocationsEXT> {
+    SAMPLE_LOCATIONS.get().copied()
+}
 
 pub(in crate::gpu) fn set_depth_clamp_range() -> Option<SetDepthClampRange> {
     CLAMP_RANGE.get().copied()
@@ -201,7 +229,22 @@ impl Enable {
         if object.shader_object == vk::FALSE {
             return None;
         }
+        // VK_EXT_sample_locations: its properties (counts, grid, precision, range), asked only where the extension and its dynamic state are.
+        let mut locs = vk::PhysicalDeviceSampleLocationsPropertiesEXT::default();
+        let has_locs = has(ext::sample_locations::NAME) && has_eds3 && eds3.extended_dynamic_state3_sample_locations_enable != vk::FALSE;
+        if has_locs {
+            let mut query = vk::PhysicalDeviceProperties2::default().push_next(&mut locs);
+            unsafe { instance.get_physical_device_properties2(physical, &mut query) };
+        }
+        let locs_ok = has_locs && locs.sample_location_sub_pixel_bits >= 4 && locs.sample_location_coordinate_range[0] <= 0.0 && locs.sample_location_coordinate_range[1] >= 0.9375;
         let capabilities = Capabilities {
+            color_sample_counts: limits.framebuffer_color_sample_counts,
+            depth_sample_counts: limits.framebuffer_depth_sample_counts & limits.framebuffer_stencil_sample_counts,
+            no_attachment_sample_counts: limits.framebuffer_no_attachments_sample_counts,
+            standard_sample_locations: limits.standard_sample_locations != vk::FALSE,
+            sample_locations: locs_ok,
+            sample_location_counts: if locs_ok { locs.sample_location_sample_counts } else { vk::SampleCountFlags::empty() },
+            sample_location_grid: if locs_ok { [locs.max_sample_location_grid_size.width, locs.max_sample_location_grid_size.height] } else { [0, 0] },
             geometry_shader: core.geometry_shader != vk::FALSE,
             depth_bounds: core.depth_bounds != vk::FALSE,
             depth_clamp: core.depth_clamp != vk::FALSE,
@@ -243,7 +286,8 @@ impl Enable {
                 .extended_dynamic_state3_color_write_mask(eds3.extended_dynamic_state3_color_write_mask != vk::FALSE)
                 .extended_dynamic_state3_depth_clip_negative_one_to_one(capabilities.depth_clip_control)
                 .extended_dynamic_state3_provoking_vertex_mode(capabilities.provoking_last)
-                .extended_dynamic_state3_line_rasterization_mode(capabilities.line_modes()),
+                .extended_dynamic_state3_line_rasterization_mode(capabilities.line_modes())
+                .extended_dynamic_state3_sample_locations_enable(capabilities.sample_locations),
             vertex: vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT::default().vertex_input_dynamic_state(vertex.vertex_input_dynamic_state != vk::FALSE),
             legacy_vertex: LegacyVertexAttributesFeatures { legacy_vertex_attributes: vk::Bool32::from(capabilities.legacy_vertex_attributes), ..Default::default() },
             clip: vk::PhysicalDeviceDepthClipEnableFeaturesEXT::default().depth_clip_enable(capabilities.depth_clip),
@@ -275,6 +319,7 @@ impl Enable {
             (self.capabilities.provoking_last, c"VK_EXT_provoking_vertex"),
             (self.capabilities.line_modes(), self.line_name),
             (self.capabilities.depth_clamp_control, c"VK_EXT_depth_clamp_control"),
+            (self.capabilities.sample_locations, ext::sample_locations::NAME),
         ]
         .into_iter()
         .filter_map(|(on, name)| on.then_some(name))
@@ -337,7 +382,18 @@ impl Enable {
         });
         let uuid: String = props.shader_binary_uuid.iter().map(|b| format!("{b:02x}")).collect();
         crate::info!("DIRECT DEVICE enabled={names} shader_binary_version={} shader_binary_uuid={uuid}", props.shader_binary_version);
-        enabled.map(|features| {
+        enabled.map(|mut features| {
+            if features.capabilities.sample_locations {
+                // SAFETY: the name is the extension's command and the device enabled it; the signature is the specification's. A device that
+                // does not give the command offers no custom locations.
+                let f = unsafe { instance.get_device_proc_addr(device.handle(), c"vkCmdSetSampleLocationsEXT".as_ptr()) };
+                match f {
+                    Some(f) => {
+                        let _ = SAMPLE_LOCATIONS.set(unsafe { std::mem::transmute::<unsafe extern "system" fn(), vk::PFN_vkCmdSetSampleLocationsEXT>(f) });
+                    }
+                    None => features.capabilities.sample_locations = false,
+                }
+            }
             if features.capabilities.depth_clamp_control {
                 // SAFETY: the name is the extension's command and the device enabled it; the signature is the specification's.
                 let f = unsafe { instance.get_device_proc_addr(device.handle(), c"vkCmdSetDepthClampRangeEXT".as_ptr()) };

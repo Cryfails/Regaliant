@@ -433,7 +433,7 @@ fn saved_rgba(base: u64, vkformat: i32) -> SavedTexels {
 }
 
 fn plan_of(s: &TextureSpec) -> Plan {
-    Plan { base: s.t.base, format: s.format, width: s.t.width, height: s.t.height, levels: s.levels, layers: s.layers, sw_mode: s.t.sw_mode, cube: false, volume: s.dim == Dim::D3, depth: s.depth, made: Made::Texture, layout: s.layout.clone(), slice_extent: slice_extent(&s.layout, &s.desc), start_hole: None, stencil_hole: false, stencil_base: 0, view: view_fill(s), dcc_saved: false, dcc_clear: None, skip_layers: 0, prt_zero: false }
+    Plan { base: s.t.base, format: s.format, width: s.t.width, height: s.t.height, levels: s.levels, layers: s.layers, sw_mode: s.t.sw_mode, cube: false, volume: s.dim == Dim::D3, depth: s.depth, made: Made::Texture, layout: s.layout.clone(), slice_extent: slice_extent(&s.layout, &s.desc), start_hole: None, stencil_hole: false, stencil_base: 0, view: view_fill(s), dcc_saved: false, dcc_clear: None, skip_layers: 0, prt_zero: false, samples: s.samples, locations: false }
 }
 
 
@@ -456,7 +456,7 @@ fn a_pointer_with_bits_63_to_48_set_is_no_address() {
 
 /// What the store holds of one image, as the planning rules ask.
 fn held(made: Made, format: vk::Format, written: bool) -> SurfaceFacts {
-    SurfaceFacts { made, format, width: 3840, height: 2160, levels: 1, layers: 1, sw_mode: 24, volume: false, written }
+    SurfaceFacts { made, format, width: 3840, height: 2160, levels: 1, layers: 1, sw_mode: 24, samples: 1, volume: false, written }
 }
 
 /// The title's depth target: D32 with stencil, 3840x2160, one layer, HTILE on, its stencil plane at 0x10c9860000.
@@ -475,6 +475,7 @@ fn title_depth() -> TargetSpec {
         stencil_base: 0x10c9860000,
         stencil_tiled: false,
         stencil_sw_mode: 24,
+        samples: 1,
     }
 }
 
@@ -507,7 +508,7 @@ fn plane_tsharp(base: u64, fmt: u32) -> TextureSpec {
 
 
 fn fam(format: vk::Format, w: u32, h: u32) -> Family {
-    Family { format, width: w, height: h, volume_depth: None, levels: 1, sw_mode: 24, repack: false }
+    Family { format, width: w, height: h, volume_depth: None, levels: 1, sw_mode: 24, repack: false, samples: 1 }
 }
 
 

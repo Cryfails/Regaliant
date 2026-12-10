@@ -120,6 +120,8 @@ pub mod refusal {
     pub const COMPARE_SAMPLER_SWIZZLE: &str = "compare_sampler_swizzle_unsupported";
     /// An opaque black S# is used with an image whose T# the device reads (or the S# is read by the device and an image needs a border
     /// mapping): the sampler object the view needs cannot be chosen on the CPU.
+    /// A CB RESOLVE whose two slots are one image: Vulkan resolves into another image (VUID-VkRenderingAttachmentInfo-imageView-06861).
+    pub const COLOR_SLOTS_ALIAS_RESOLVE: &str = "msaa_resolve_same_image";
     pub const SAMPLER_BORDER_MAP_GPU_RESOLVED: &str = "sampler_border_map_gpu_resolved";
     /// A stage without pair rows (the fixed layout: one sampler binding per S#) whose images need different border mappings of one S#.
     pub const SAMPLER_BORDER_FIXED_LAYOUT: &str = "sampler_border_fixed_layout";
@@ -312,6 +314,8 @@ pub struct StageIo {
     pub unchecked_res: u64,
     /// `Output::mrt_mask` (the pixel stage's exports).
     pub mrt_mask: u32,
+    /// The program exports a sample mask in its Z export (`rdna::translate::exports_sample_mask`): the `SampleMask` output of its translation.
+    pub writes_sample_mask: bool,
     /// Address mode the lane has no form for (GPU-resolved loads or written-bit marks: the stage reads through the page table,
     /// or an address block the lane does not write). The dyn_buffers form (`Spec::addresses`) is [`Addressing`].
     pub address_mode: bool,
@@ -478,6 +482,7 @@ impl StageIo {
             hw_bounds: false,
             unchecked_res: 0,
             mrt_mask: 0,
+            writes_sample_mask: false,
             address_mode: marks,
             addressing: Addressing::default(),
             batched: false,
@@ -552,6 +557,7 @@ impl StageIo {
             hw_bounds: tr.spec.hw_bounds,
             unchecked_res: tr.out.unchecked_res,
             mrt_mask: tr.out.mrt_mask,
+            writes_sample_mask: rdna::translate::exports_sample_mask(insts),
             address_mode: (d.zero_page && !tr.spec.addresses) || d.has_marks || d.gpu_res != 0 || d.gpu_loads != 0,
             addressing: if tr.spec.addresses {
                 Addressing { on: true, addr_info: d.addr_info as usize, specs: tr.spec.resources.clone(), formatted: tr.plan.resources.iter().map(|r| r.formatted).collect() }
@@ -1279,7 +1285,15 @@ impl DrawDevice for VkDraw {
     fn begin_rendering(&mut self, cb: vk::CommandBuffer, views: &PassViews) {
         // The layouts are the recorder's own for these uses (`rendering_layouts`): one source for the barriers and this info.
         let (color_layout, depth_layout) = rendering_layouts(views.depth_form);
-        let colors: Vec<vk::RenderingAttachmentInfo> = views.colors.iter().map(|v| targets::attachment(*v, color_layout)).collect();
+        let colors: Vec<vk::RenderingAttachmentInfo> = views
+            .colors
+            .iter()
+            .enumerate()
+            .map(|(i, v)| match views.resolves.get(i).copied().flatten() {
+                Some((r, mode)) => targets::attachment_resolve(*v, Some(r), mode, color_layout),
+                None => targets::attachment(*v, color_layout),
+            })
+            .collect();
         let depth = views.depth.map(|(v, d, s)| (targets::attachment(Some(v), depth_layout), d, s));
         let mut ri = vk::RenderingInfo::default()
             .render_area(vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: views.area.0, height: views.area.1 } })
@@ -1548,7 +1562,7 @@ pub(in crate::gpu) fn state_of_faces(regs: &Regs, t: &Targets, facts: &DsFacts, 
     ds::points(topology, polygon, ctx(regs, 0x2881C), ctx(regs, 0x28A00), ctx(regs, 0x28A04))?;
     ds::assembly(mode, ctx(regs, 0x28200), ctx(regs, 0x2881C), ctx(regs, 0x28B94), ctx(regs, 0x2820C), lines)?;
     ds::shader_control(ctx(regs, 0x2880C))?;
-    ds::raster_registers(regs, lines, topology == vk::PrimitiveTopology::POINT_LIST || polygon == vk::PolygonMode::POINT)?;
+    ds::raster_registers_ms(regs, lines, topology == vk::PrimitiveTopology::POINT_LIST || polygon == vk::PolygonMode::POINT, t.raster.samples > 1)?;
     let dctl = ctx(regs, 0x28800);
     let restart = ds::restart(ctx(regs, 0x28A94), topology, indexed)?;
     // Whether the depth test can fail for the stencil operation that runs on a depth failure: from the one rule of the tests that can
@@ -1600,13 +1614,16 @@ pub(in crate::gpu) fn state_of_faces(regs: &Regs, t: &Targets, facts: &DsFacts, 
         discard,
         polygon,
         line_width: ds::line_width(ctx(regs, 0x28A08), lines)?,
-        samples: vk::SampleCountFlags::TYPE_1,
+        // The rasterizer's samples (`msaa::decide`, in `Targets::raster`): the count of the bound attachments, one for every draw of the saved frames.
+        samples: vk::SampleCountFlags::from_raw(t.raster.samples),
     };
     let mut state = EmitState::from_facts(topology, viewport, scissor, &raster, facts, depth_clamp, &seven, emission);
     state.clip_negative_one = negative_one;
     state.provoking_last = ds::provoking_last(mode);
     state.line_mode = ds::line_mode(ctx(regs, 0x28BDC), lines)?;
     state.clamp_range = clamp_range;
+    state.sample_locations = t.raster.locations;
+    state.depth_attached = t.depth.is_some();
     let count = t.color_count();
     state.color_count = count as u8;
     // The logic op (one for the draw in Vulkan) applies to the slots whose CB_BLENDn_CONTROL.DISABLE_ROP3 (bit 31) is clear:
@@ -2045,6 +2062,11 @@ pub(in crate::gpu) fn inert_regs(regs: &Regs) -> bool {
                 return false;
             }
         }
+        // FMASK_DECOMPRESS (5): the card rewrites a multisampled surface's samples to its fragment-mask-free layout. A native multisampled image
+        // has no fragment mask (Vulkan, Image Layouts and "Resource Memory Association": the arrangement of an optimal-tiling image is
+        // implementation-dependent; RADV `radv_expand_fmask_image_inplace` runs on layout transitions only, never for a draw), and every read of
+        // it is one `OpImageFetch` of a sample: the draw has nothing to do. A guest read of the FMASK or CMASK words is `target_cmask_fmask_unmodeled`.
+        5 => {}
         _ => return false,
     }
     let f = targets::ds_regs(regs, ctx(0x28040) & 3 != 0, ctx(0x28044) & 1 != 0).facts();
@@ -3605,6 +3627,10 @@ impl DrawLane {
         super::regs::regvalid::draw(c.regs, c.opcode)?;
         // The hardware stages and input assembly the registers describe (`vgt`): refused by name when not the form the engine draws.
         vgt::gate(c.regs)?;
+        // A CB RESOLVE draw (CB_COLOR_CONTROL.MODE 3) is no draw of geometry: its two surfaces are a Vulkan resolve (`resolve_cb`), whatever its stages are.
+        if (targets::ctx(c.regs, 0x28808) >> 4) & 7 == targets::CB_MODE_RESOLVE {
+            return self.resolve_cb(cx, c.regs);
+        }
         let planned = match c.opcode {
             op::DRAW_INDEX_AUTO => {
                 let vertices = c.payload.first().copied().ok_or(refusal::DRAW_OPCODE_UNSUPPORTED)?;
@@ -3671,6 +3697,45 @@ impl DrawLane {
             return Err(Skip::of(refusal::STAGE_PREPARE_FAILED));
         }
         self.issue(at, c, cx, pair, issue)
+    }
+
+    /// A CB RESOLVE as Vulkan's own resolve: a rendering instance of the multisampled source (slot 0, contents kept) whose colour attachment resolves
+    /// into the one-sample destination (slot 1, VK_RESOLVE_MODE_AVERAGE_BIT) when it ends, and no draw in it (`targets::decode_resolve`). The open instance
+    /// ends first (the uses are declared outside one); the destination counts as written, with no cover proved. Cost: one empty rendering instance.
+    fn resolve_cb(&mut self, cx: &mut Ctx<'_>, regs: &Regs) -> Result<Drawn, Skip> {
+        let pair = targets::decode_resolve(regs)?;
+        self.end_group();
+        cx.images.refill_watch_begin();
+        let src = cx.images.color_target(&mut cx.io, regs, 0);
+        let dst = cx.images.color_target(&mut cx.io, regs, 1);
+        let _ = cx.images.refill_watch_end();
+        let (src, dst) = (src?, dst?);
+        if src.image == dst.image {
+            return Err(Skip::of(refusal::COLOR_SLOTS_ALIAS_RESOLVE));
+        }
+        cx.io.rec.image_use(src.image, src.image_aspect, Use::Color);
+        cx.io.rec.image_use(dst.image, dst.image_aspect, Use::Color);
+        if let Some(n) = cx.io.rec.failed() {
+            return Err(Skip::of(n));
+        }
+        let cb = cx.io.rec.cmd();
+        if let Some(n) = cx.io.rec.failed() {
+            return Err(Skip::of(n));
+        }
+        if cb == vk::CommandBuffer::null() {
+            return Err(Skip::of(refusal::DRAW_NO_COMMAND_BUFFER));
+        }
+        let views = PassViews {
+            area: (pair.source.width, pair.source.height),
+            colors: vec![Some(src.view)],
+            resolves: vec![Some((dst.view, pair.mode))],
+            depth: None,
+            depth_form: DepthForm::Attachment,
+        };
+        self.dev.begin_rendering(cb, &views);
+        self.dev.end_rendering(cb);
+        mark_cover(&mut *cx.images, dst.base, (0, 1), None);
+        Ok(Drawn::default())
     }
 
     /// The depth surface an inert draw binds, planned (see the comment in `run`): made, or made again over an image only a
@@ -3793,6 +3858,8 @@ impl DrawLane {
         let epoch0 = cx.io.rec.write_epoch();
         let regs = c.regs;
         let caps = self.dev.caps();
+        // DB_SHADER_CONTROL.MASK_EXPORT_ENABLE is the program's own mask export (`drawstate::mask_export`).
+        super::drawstate::mask_export(targets::ctx(regs, 0x2880C), pair.pixel.as_ref().is_some_and(|p| p.writes_sample_mask))?;
         // A draw whose two faces have different state (`drawstate::faces_differ`) is two draws of the same command, one for each
         // face, when no order of their fragments can show (`drawstate::faces_commute`, and stages that write nothing); else the
         // one draw with the front face's state and its named hole (the polygon types: the refusal).
@@ -4886,8 +4953,17 @@ impl DrawLane {
                 None => None,
             });
         }
+        // A multisampled depth plane rendered under sample locations (the game's own, or the standard table where the device's standard is not the
+        // Vulkan one: `msaa::locations_to_set`) is an image made for them (`ImageStore::depth_locations`, once per surface), and its layout transitions say
+        // which (`Recorder::image_locations`, below). Nothing is asked for a draw of one sample or of the device's own standard locations.
+        let set_locations = super::msaa::locations_to_set(tgt.raster.samples, &tgt.raster.locations, self.dev.caps().standard_sample_locations);
         let depth = match tgt.depth {
-            Some(_) => Some(cx.images.depth_target(&mut cx.io, regs)?),
+            Some(_) => {
+                if set_locations.is_some() {
+                    cx.images.depth_locations();
+                }
+                Some(cx.images.depth_target(&mut cx.io, regs)?)
+            }
             None => None,
         };
         let mut grown = cx.images.grown();
@@ -5104,6 +5180,9 @@ impl DrawLane {
                 // The use of the whole rendering instance, not of this draw alone: later draws join the instance with their own
                 // depth and stencil writes (the pass's targets are equal, its writes are not part of that), and the instance has
                 // one layout (`rendering_layouts`), the form's.
+                if set_locations.is_some() {
+                    cx.io.rec.image_locations(d.image, d.image_aspect, tgt.raster.samples, set_locations);
+                }
                 cx.io.rec.image_use(d.image, d.image_aspect, depth_use(g.form));
             }
         }
@@ -5138,6 +5217,7 @@ impl DrawLane {
         let views = PassViews {
             area: tgt.area().ok_or(targets::refusal::TARGET_SIZE)?,
             colors: g.colors.iter().map(|s| s.map(|s| s.view)).collect(),
+            resolves: Vec::new(),
             depth: match (&g.depth, tgt.depth) {
                 (Some(s), Some(d)) => Some((s.view, d.has_depth, d.has_stencil)),
                 _ => None,

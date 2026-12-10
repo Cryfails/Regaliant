@@ -19,6 +19,11 @@ pub(in crate::gpu) enum ShaderState {
     RasterSamples(vk::SampleCountFlags),
     SampleMask(vk::SampleCountFlags, [vk::SampleMask; 2]),
     AlphaToCoverage(vk::Bool32),
+    /// VK_EXT_sample_locations' enable and the locations of a draw: `packed[8 * pixel + sample]` hold the hardware's signed 4-bit x (low nibble) and y
+    /// (high nibble) in sixteenths from the pixel centre, `grid2` a 2x2 grid of pixels (`msaa::Locations::Custom`). 36 bytes the deferred list
+    /// holds only for a draw that sets them.
+    SampleLocationsEnable(vk::Bool32),
+    SampleLocations { samples: vk::SampleCountFlags, grid2: bool, packed: [u8; 32] },
     AlphaToOne(vk::Bool32),
     LogicOpEnable(vk::Bool32),
     LogicOp(vk::LogicOp),
@@ -46,6 +51,28 @@ impl ShaderState {
                 Self::RasterSamples(samples) => (f.cmd_set_rasterization_samples_ext)(cb, samples),
                 Self::SampleMask(samples, mask) => (f.cmd_set_sample_mask_ext)(cb, samples, mask.as_ptr()),
                 Self::AlphaToCoverage(enable) => (f.cmd_set_alpha_to_coverage_enable_ext)(cb, enable),
+                Self::SampleLocationsEnable(enable) => (f.cmd_set_sample_locations_enable_ext)(cb, enable),
+                Self::SampleLocations { samples, grid2, packed } => {
+                    if let Some(set) = crate::gpu::native_pass::direct::device::set_sample_locations() {
+                        // The location of sample `k` of the pixel at (x, y) of the grid is entry `(x + y * width) * samples + k` (Vulkan,
+                        // VkSampleLocationsInfoEXT; RADV `radv_convert_user_sample_locs`), the pixels in hardware order X0Y0, X1Y0, X0Y1, X1Y1.
+                        let per = samples.as_raw() as usize;
+                        let pixels = if grid2 { 4 } else { 1 };
+                        let mut locs = [vk::SampleLocationEXT { x: 0.0, y: 0.0 }; 32];
+                        for p in 0..pixels {
+                            for k in 0..per {
+                                let (x, y) = crate::gpu::native_frame::msaa::vulkan_location(packed[8 * p + k]);
+                                locs[p * per + k] = vk::SampleLocationEXT { x, y };
+                            }
+                        }
+                        let g = if grid2 { 2 } else { 1 };
+                        let info = vk::SampleLocationsInfoEXT::default()
+                            .sample_locations_per_pixel(samples)
+                            .sample_location_grid_size(vk::Extent2D { width: g, height: g })
+                            .sample_locations(&locs[..pixels * per]);
+                        set(cb, &info);
+                    }
+                }
                 Self::AlphaToOne(enable) => (f.cmd_set_alpha_to_one_enable_ext)(cb, enable),
                 Self::LogicOpEnable(enable) => (f.cmd_set_logic_op_enable_ext)(cb, enable),
                 Self::LogicOp(op) => (f.cmd_set_logic_op_ext)(cb, op),

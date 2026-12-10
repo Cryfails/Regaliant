@@ -9,6 +9,7 @@
 
 use super::arena::{RangeSet, Written};
 use super::seam::{BufRef, Recorder, Use};
+use crate::gpu::native_frame::msaa;
 use crate::gpu::native_frame::ring::Ring;
 use crate::gpu::vk::ctx;
 use ash::vk;
@@ -355,6 +356,8 @@ pub struct VkRecorder {
     submitted: bool,
     hazards: Hazards,
     images: HashMap<vk::Image, ImgState>,
+    /// The sample locations (count, grid 2x2, words) each depth image was last rendered under (`Recorder::image_locations`): its layout transitions carry them.
+    locs: HashMap<vk::Image, (u32, bool, [u8; 32])>,
     /// The images now in a layout the descriptor a shader wrote may not name (`Watched`): the ones the bindless table can reach are
     /// moved to the layout their descriptor names before a command that reads or writes through a descriptor a shader wrote.
     watched: Watched,
@@ -431,7 +434,7 @@ impl VkRecorder {
                     return Err(format!("recorder ring: {e}"));
                 }
             };
-            Ok(VkRecorder { pool, cmd, fence, open: false, submitted: false, hazards: Hazards::default(), images: HashMap::new(), watched: Watched::default(), runs, written, dirty: RangeSet::default(), staging: None, submits: 0, ring, ring_reset: true, unb: Unbounded::default(), all_dirty: false, all_written: false, snaps: None, gpu: None })
+            Ok(VkRecorder { pool, cmd, fence, open: false, submitted: false, hazards: Hazards::default(), images: HashMap::new(), locs: HashMap::new(), watched: Watched::default(), runs, written, dirty: RangeSet::default(), staging: None, submits: 0, ring, ring_reset: true, unb: Unbounded::default(), all_dirty: false, all_written: false, snaps: None, gpu: None })
         }
     }
 
@@ -951,7 +954,15 @@ impl Recorder for VkRecorder {
         let Some(s) = step else { return };
         let c = ctx();
         let (src_access, src_stage) = if s.after_write { (vk::AccessFlags2::MEMORY_WRITE, vk::PipelineStageFlags2::ALL_COMMANDS) } else { (vk::AccessFlags2::empty(), vk::PipelineStageFlags2::ALL_COMMANDS) };
-        let ib = [vk::ImageMemoryBarrier2::default()
+        // A depth image rendered under sample locations says which in the transition (`image_locations`); every other image's barrier is as it was.
+        let held = self.locs.get(&image).copied().filter(|_| aspect.contains(vk::ImageAspectFlags::DEPTH));
+        let (locs, count) = held.map_or(([vk::SampleLocationEXT { x: 0.0, y: 0.0 }; 32], 0), |(n, g, p)| msaa::vulkan_locations(n, g, &p));
+        let grid = if held.is_some_and(|h| h.1) { 2 } else { 1 };
+        let mut info = vk::SampleLocationsInfoEXT::default()
+            .sample_locations_per_pixel(held.map_or(vk::SampleCountFlags::TYPE_1, |h| vk::SampleCountFlags::from_raw(h.0)))
+            .sample_location_grid_size(vk::Extent2D { width: grid, height: grid })
+            .sample_locations(&locs[..count]);
+        let mut b = vk::ImageMemoryBarrier2::default()
             .src_stage_mask(src_stage)
             .src_access_mask(src_access)
             .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
@@ -961,7 +972,45 @@ impl Recorder for VkRecorder {
             .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
             .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
             .image(image)
-            .subresource_range(vk::ImageSubresourceRange { aspect_mask: aspect, base_mip_level: 0, level_count: vk::REMAINING_MIP_LEVELS, base_array_layer: 0, layer_count: vk::REMAINING_ARRAY_LAYERS })];
+            .subresource_range(vk::ImageSubresourceRange { aspect_mask: aspect, base_mip_level: 0, level_count: vk::REMAINING_MIP_LEVELS, base_array_layer: 0, layer_count: vk::REMAINING_ARRAY_LAYERS });
+        if held.is_some() {
+            b = b.push_next(&mut info);
+        }
+        let ib = [b];
+        unsafe { c.device.cmd_pipeline_barrier2(self.cmd, &vk::DependencyInfo::default().image_memory_barriers(&ib)) };
+    }
+
+    fn image_locations(&mut self, image: vk::Image, aspect: vk::ImageAspectFlags, samples: u32, locations: Option<(bool, [u8; 32])>) {
+        let Some((grid2, packed)) = locations else { return };
+        let new = (samples, grid2, packed);
+        if self.locs.get(&image) == Some(&new) {
+            return;
+        }
+        self.locs.insert(image, new);
+        // The image made under other locations (or under none, and now rendered under these) holds what the locations made it hold: it is taken
+        // again in the layout it is in, with the new locations, its contents undefined (Vulkan, VK_EXT_sample_locations: a game that changes locations clears the
+        // depth first). An image no command has used has no layout to take it from: its first transition carries them.
+        let Some(layout) = self.images.get(&image).map(|s| s.layout).filter(|l| *l != vk::ImageLayout::UNDEFINED) else { return };
+        self.begin();
+        let c = ctx();
+        let (locs, count) = msaa::vulkan_locations(samples, grid2, &packed);
+        let g = if grid2 { 2 } else { 1 };
+        let mut info = vk::SampleLocationsInfoEXT::default()
+            .sample_locations_per_pixel(vk::SampleCountFlags::from_raw(samples))
+            .sample_location_grid_size(vk::Extent2D { width: g, height: g })
+            .sample_locations(&locs[..count]);
+        let ib = [vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
+            .old_layout(vk::ImageLayout::UNDEFINED)
+            .new_layout(layout)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(image)
+            .subresource_range(vk::ImageSubresourceRange { aspect_mask: aspect, base_mip_level: 0, level_count: vk::REMAINING_MIP_LEVELS, base_array_layer: 0, layer_count: vk::REMAINING_ARRAY_LAYERS })
+            .push_next(&mut info)];
         unsafe { c.device.cmd_pipeline_barrier2(self.cmd, &vk::DependencyInfo::default().image_memory_barriers(&ib)) };
     }
 

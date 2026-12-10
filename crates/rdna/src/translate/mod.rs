@@ -392,6 +392,23 @@ pub fn mrt_exports(code: &[Inst]) -> u32 {
     code.iter().filter(|i| i.enc == crate::Enc::Exp && i.exp_target() < 8).fold(0u32, |m, i| m | 1 << i.exp_target())
 }
 
+/// Whether the pixel program exports a sample mask: an export to the Z target (target 8) that carries it, as `mem::mrtz` reads the export (Mesa
+/// `ac_export_mrt_z`): enabled channel 2 (EN bit 2) of an uncompressed export, or the Y dword (EN 0xC, valid with EN 0x0 or 0x3 for the X dword) of a compressed
+/// one. An export `mrtz` refuses with a warning (an EN no table allows) has no mask. Cost: one pass over the program's instructions at stage preparation.
+pub fn exports_sample_mask(code: &[Inst]) -> bool {
+    code.iter().any(|i| {
+        if i.enc != crate::Enc::Exp || i.exp_target() != 8 {
+            return false;
+        }
+        let en = i.exp_en();
+        if i.exp_compr() {
+            en & !0xF == 0 && matches!(en & 3, 0 | 3) && en & 0xC == 0xC
+        } else {
+            en & 4 != 0
+        }
+    })
+}
+
 /// The class of each untyped colour slot of the program, from its own data flow (`export_class`): the `MrtSpec::class` the slot
 /// takes in the one form of the stage. A typed slot (an export format that names its type) keeps `MrtSpec::class` as the
 /// caller has it, so this is for the slots whose `mrt_untyped(export_format)` holds.
@@ -604,6 +621,23 @@ pub enum ResSpec {
     Global,
 }
 
+/// How a pixel stage meets the samples of its pixel (`Spec::sample_mode`, the draw's multisample state as the pixel program sees it).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SampleMode {
+    /// One invocation covers the whole pixel, and the stage reads nothing of the samples: every one-sample draw, and a multisampled draw whose
+    /// program reads no coverage. Nothing of the stage depends on the sample count. The key of every stage of the saved frames.
+    #[default]
+    Single,
+    /// A multisampled draw whose program reads SAMPLE_COVERAGE (SPI_PS_INPUT_ADDR bit 14): the coverage VGPR holds the pixel's covered samples, the
+    /// SPIR-V `SampleMask` input ("a bitmask of the set of samples covered by the primitive", Vulkan, interfaces, SampleMask) instead of the one-sample
+    /// constant 1.
+    Multi,
+    /// The pixel stage runs once for every sample (PS_ITER_SAMPLES the sample count): sample shading, which a shader-object stage has by reading
+    /// `SampleId` ("Sample Shading is considered enabled with a minSampleShading value of 1.0", Vulkan, interfaces, SamplePosition and SampleId), and
+    /// the ANCILLARY VGPR holds the sample id in bits 11:8 (AMD's LLPC, `LowerInOut.cpp` `BuiltInSampleId`: "gl_SampleID = Ancillary[11:8]").
+    PerSample,
+}
+
 /// Bit 6 of COMPUTE_PGM_RSRC2 and of SPI_SHADER_PGM_RSRC2_{PS,VS,GS} (TRAP_PRESENT): a trap handler is enabled.
 pub const RSRC2_TRAP_PRESENT: u32 = 1 << 6;
 
@@ -622,6 +656,9 @@ pub struct Spec {
     pub wave64: bool,
     pub ps_input_addr: u32,
     pub ps_inputs: Vec<PsInput>,
+    /// Pixel stage: how the stage meets the samples of its pixel (`SampleMode`). `Single` for every stage of a one-sample draw; hashed and written
+    /// only when it is not, so no key of a one-sample stage changes (the words grammar's `r` token: `r1` Multi, `r2` PerSample).
+    pub sample_mode: SampleMode,
     /// Fragment barycentrics and per-vertex inputs are available
     /// (VK_KHR_fragment_shader_barycentric): the barycentric VGPRs hold the
     /// real (i, j) and v_interp_mov reads each vertex's value.
@@ -1120,6 +1157,10 @@ impl std::hash::Hash for Spec {
         if !self.ps_words.is_default() {
             0x5053_5744u32.hash(state);
             self.ps_words.hash(state);
+        }
+        if self.sample_mode != SampleMode::Single {
+            0x5341_4D50u32.hash(state);
+            self.sample_mode.hash(state);
         }
         if let Some((t, tag)) = self.outlier {
             0x4F55_544Cu32.hash(state);
@@ -6125,6 +6166,7 @@ impl Spec {
             wave64,
             ps_input_addr,
             ps_inputs,
+            sample_mode,
             barycentric,
             bary_gs,
             mrt,
@@ -6298,6 +6340,12 @@ impl Spec {
             let cyl = if ps_words.cyl_wrap.iter().all(|&m| m == 0) { "-".to_string() } else { ps_words.cyl_wrap.iter().map(|m| format!("{m:x}")).collect() };
             // The first digit is the flags: bit 0 POS_FLOAT_ULC, bit 1 FRONT_FACE_ALL_BITS (a word of an earlier form has 0 or 1).
             w.push(format!("p{}.{cyl}", ps_words.pos_ulc as u8 | (ps_words.front_all_bits as u8) << 1));
+        }
+        // One token only for a stage that meets samples (the key of a one-sample stage is as it was): `r1` Multi, `r2` PerSample.
+        match sample_mode {
+            SampleMode::Single => {}
+            SampleMode::Multi => w.push("r1".into()),
+            SampleMode::PerSample => w.push("r2".into()),
         }
         w.join(" ")
     }
@@ -6488,6 +6536,18 @@ impl Spec {
             }
             rest = t.next();
         }
+        let mut sample_mode = SampleMode::Single;
+        match rest {
+            Some("r1") => {
+                sample_mode = SampleMode::Multi;
+                rest = t.next();
+            }
+            Some("r2") => {
+                sample_mode = SampleMode::PerSample;
+                rest = t.next();
+            }
+            _ => {}
+        }
         if rest.is_some() {
             return None;
         }
@@ -6499,6 +6559,7 @@ impl Spec {
             wave64: f(0),
             ps_input_addr,
             ps_inputs,
+            sample_mode,
             barycentric: f(1),
             bary_gs: f(2),
             mrt,
@@ -7136,6 +7197,7 @@ mod tests {
             wave64: true,
             ps_input_addr: 0,
             ps_inputs: Vec::new(),
+            sample_mode: Default::default(),
             barycentric: false,
             bary_gs: false,
             mrt: [MrtSpec::default(); 8],
@@ -8696,6 +8758,101 @@ mod tests {
         assert!(w.iter().any(|x| x.contains("mrtz alpha export")), "{w:?}");
         let (_, _, _, _, w) = run(0x1, true);
         assert!(w.iter().any(|x| x.contains("mrtz compressed export with EN")), "{w:?}");
+    }
+
+    /// What a pixel stage's translation says of the samples: (SampleId input, SampleMask input, SampleMask output, SampleRateShading capability,
+    /// SAMPLE_COVERAGE warning), for `ps_input_addr` and `mode`, of a program that only ends.
+    fn sample_facts(addr: u32, mode: SampleMode) -> (bool, bool, bool, bool, bool, Vec<u32>) {
+        let code = crate::decode_program(&[0xBF81_0000]).unwrap();
+        let plan = crate::analysis::analyze(&code, 2, 0);
+        let mut spec = ps_spec(&[]);
+        spec.ps_input_addr = addr;
+        spec.sample_mode = mode;
+        let out = translate(&code, &plan, &spec).unwrap();
+        let mut loader = rspirv::dr::Loader::new();
+        rspirv::binary::parse_words(&out.spirv, &mut loader).unwrap();
+        let m = loader.module();
+        let has = |b: spirv::BuiltIn| m.annotations.iter().any(|i| i.class.opcode == spirv::Op::Decorate
+            && i.operands.iter().any(|o| matches!(o, rspirv::dr::Operand::BuiltIn(x) if *x == b)));
+        let cap = m.capabilities.iter().any(|c| matches!(c.operands.first(), Some(rspirv::dr::Operand::Capability(spirv::Capability::SampleRateShading))));
+        // The SampleMask built-in is an input here exactly when a variable of the Input class is decorated with it: the output form is the Z export's.
+        let storage_of = |b: spirv::BuiltIn| -> Vec<spirv::StorageClass> {
+            let ids: Vec<u32> = m.annotations.iter().filter(|i| i.class.opcode == spirv::Op::Decorate
+                && i.operands.iter().any(|o| matches!(o, rspirv::dr::Operand::BuiltIn(x) if *x == b))).filter_map(|i| match i.operands[0] { rspirv::dr::Operand::IdRef(id) => Some(id), _ => None }).collect();
+            m.types_global_values.iter().filter(|i| i.class.opcode == spirv::Op::Variable && i.result_id.is_some_and(|r| ids.contains(&r)))
+                .filter_map(|i| match i.operands[0] { rspirv::dr::Operand::StorageClass(c) => Some(c), _ => None }).collect()
+        };
+        let mask_in = storage_of(spirv::BuiltIn::SampleMask).contains(&spirv::StorageClass::Input);
+        let warn = out.warnings.iter().any(|w| w.contains("sample coverage VGPR"));
+        (has(spirv::BuiltIn::SampleId), mask_in, has(spirv::BuiltIn::SampleMask) && !mask_in, cap, warn, vec![])
+    }
+
+    /// The samples of a pixel stage, by `SampleMode`: `Single` is the translation it always was, whatever the input word (no SampleId, no SampleMask
+    /// input, no capability); `Multi` reads the covered samples where the stage reads SAMPLE_COVERAGE (bit 14); `PerSample` reads SampleId (always: it is
+    /// what makes the stage run for every sample) and gives ANCILLARY (bit 13) the id; the words grammar writes a token only for the last two.
+    #[test]
+    fn the_samples_of_a_pixel_stage_follow_its_sample_mode() {
+        let (anc, cov) = (1u32 << 13, 1u32 << 14);
+        for addr in [0x2u32, 0x2 | anc, 0x2 | cov, 0x2 | anc | cov] {
+            let (id, mask_in, mask_out, cap, warn, _) = sample_facts(addr, SampleMode::Single);
+            assert_eq!((id, mask_in, mask_out, cap, warn), (false, false, false, false, false), "Single {addr:#x}");
+        }
+        // Multi: the SampleMask input only where the coverage VGPR is read.
+        assert_eq!(sample_facts(0x2, SampleMode::Multi).1, false);
+        assert_eq!(sample_facts(0x2 | anc, SampleMode::Multi).1, false);
+        let (id, mask_in, _, cap, warn, _) = sample_facts(0x2 | cov, SampleMode::Multi);
+        assert_eq!((id, mask_in, cap, warn), (false, true, false, false));
+        // PerSample: SampleId and the capability whatever the VGPRs, no mask input; the coverage VGPR is a warning (a refusal).
+        for (addr, want_warn) in [(0x2u32, false), (0x2 | anc, false), (0x2 | cov, true), (0x2 | anc | cov, true)] {
+            let (id, mask_in, _, cap, warn, _) = sample_facts(addr, SampleMode::PerSample);
+            assert_eq!((id, mask_in, cap, warn), (true, false, true, want_warn), "PerSample {addr:#x}");
+        }
+        // The words grammar: no token for Single, `r1` and `r2` for the others, back to the same spec; a Single spec's words end as they did.
+        let mut spec = ps_spec(&[]);
+        let single = spec.to_words();
+        assert!(!single.split(' ').any(|w| w.starts_with('r')));
+        for (mode, token) in [(SampleMode::Multi, "r1"), (SampleMode::PerSample, "r2")] {
+            spec.sample_mode = mode;
+            let words = spec.to_words();
+            assert_eq!(words, format!("{single} {token}"));
+            assert_eq!(Spec::from_words(&words).unwrap(), spec);
+            // The keys of two modes differ, and neither is the Single key.
+        }
+        spec.sample_mode = SampleMode::Single;
+        assert_eq!(Spec::from_words(&single).unwrap(), spec);
+        assert!(Spec::from_words(&format!("{single} r3")).is_none());
+        let hash = |m: SampleMode| {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            Spec { sample_mode: m, ..ps_spec(&[]) }.hash(&mut h);
+            h.finish()
+        };
+        assert_ne!(hash(SampleMode::Single), hash(SampleMode::Multi));
+        assert_ne!(hash(SampleMode::Multi), hash(SampleMode::PerSample));
+        assert_ne!(hash(SampleMode::Single), hash(SampleMode::PerSample));
+    }
+
+    /// `exports_sample_mask` agrees with the translation: the SampleMask output exists exactly when it says so, for every EN of both forms.
+    #[test]
+    fn the_program_that_exports_a_mask_is_the_one_whose_translation_has_a_sample_mask_output() {
+        for compr in [false, true] {
+            for en in 0..16u32 {
+                let words = [0xF800_0000 | (8 << 4) | en | (u32::from(compr) << 10) | (1 << 11), 0x0302_0100, 0xBF81_0000];
+                let code = crate::decode_program(&words).unwrap();
+                let plan = crate::analysis::analyze(&code, 2, 0);
+                let out = translate(&code, &plan, &ps_spec(&[])).unwrap();
+                let mut loader = rspirv::dr::Loader::new();
+                rspirv::binary::parse_words(&out.spirv, &mut loader).unwrap();
+                let m = loader.module();
+                let has = m.annotations.iter().any(|i| i.class.opcode == spirv::Op::Decorate
+                    && i.operands.iter().any(|o| matches!(o, rspirv::dr::Operand::BuiltIn(x) if *x == spirv::BuiltIn::SampleMask)));
+                assert_eq!(exports_sample_mask(&code), has, "compressed {compr} EN {en:#x}");
+            }
+        }
+        // Another target's export, or no export, has none.
+        let words = [0xF800_0000 | 0xF, 0x0302_0100, 0xBF81_0000];
+        assert!(!exports_sample_mask(&crate::decode_program(&words).unwrap()));
+        assert!(!exports_sample_mask(&crate::decode_program(&[0xBF81_0000]).unwrap()));
     }
 
     /// The colour outputs (Location, Index, component type) of a pixel stage that exports slots 0, 1 and 2, under `mrt`: a form

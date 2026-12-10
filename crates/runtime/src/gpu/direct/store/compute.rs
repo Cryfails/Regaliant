@@ -324,6 +324,7 @@ pub(crate) fn native_spec(regs: &ComputeRegs, wave64: bool, resources: Vec<ResSp
         wave64,
         ps_input_addr: 0,
         ps_inputs: Vec::new(),
+        sample_mode: Default::default(),
         barycentric: false,
         bary_gs: false,
         mrt: [MrtSpec::default(); 8],

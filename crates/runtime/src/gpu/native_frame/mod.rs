@@ -79,6 +79,7 @@ pub mod storecap;
 pub mod submit;
 pub mod wordbook;
 pub mod targets;
+pub mod msaa;
 pub mod trace;
 pub(crate) mod worker;
 pub mod wwprobe;

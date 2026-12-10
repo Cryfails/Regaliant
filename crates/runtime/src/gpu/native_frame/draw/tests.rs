@@ -727,6 +727,7 @@ fn io(code_hash: u64, bindings: Vec<tr::Binding>, resources: Vec<Resolved>) -> S
         hw_bounds: false,
         unchecked_res: 0,
         mrt_mask: 1,
+        writes_sample_mask: false,
         address_mode: false,
         addressing: Default::default(),
         batched: false,
@@ -2289,7 +2290,19 @@ fn a_draw_with_any_effect_is_not_inert() {
     // A colour channel: the ordinary draw (CB_NORMAL, masks 0xF, col_format 4), and CB modes other than 0 and 1.
     assert!(!inert(&regs_with(0x10d0980000), &[&vs, &ps]));
     let mut regs = decompress_regs();
-    set(&mut regs, 0x28808, 0x00CC0000 | (2 << 4));
+    for mode in [2u32, 3, 4, 6, 7] {
+        set(&mut regs, 0x28808, 0x00CC0000 | (mode << 4));
+        assert!(!inert(&regs, &[&vs, &ps]), "CB mode {mode}");
+    }
+    // FMASK_DECOMPRESS (5) rewrites a multisampled surface's fragment mask, which a native surface does not have: the draw has nothing to do. With
+    // a colour slot written or a depth write it still has an effect of its own to refuse, as before.
+    set(&mut regs, 0x28808, 0x00CC0000 | (5 << 4));
+    assert!(inert(&regs, &[&vs, &ps]));
+    set(&mut regs, 0x28B94, 1);
+    assert!(!inert(&regs, &[&vs, &ps]));
+    let mut regs = decompress_regs();
+    set(&mut regs, 0x28808, 0x00CC0000 | (5 << 4));
+    set(&mut regs, 0x28000, 0x60 | 0x1000);
     assert!(!inert(&regs, &[&vs, &ps]));
     // CB_NORMAL with a slot written, and with none written.
     let mut regs = regs_with(0x10d0980000);
@@ -3067,7 +3080,7 @@ fn a_skipped_draw_whose_writes_cannot_be_bounded_raises_unknown_once_with_its_ca
     let mut r = indexed_rig();
     r.store = Store(Err(hole::STORE_MISS));
     let mut regs = regs_with(0x10d0980000);
-    set(&mut regs, 0x28EE0, 25 << 14);
+    set(&mut regs, 0x28EE0, 3 << 14);
     r.auto(&regs);
     assert_eq!(r.unrun.unknown, 1, "{:?}", r.unrun.why);
     // A draw nothing of which is inside the scissor still runs its vertex stage's stores.
@@ -4473,10 +4486,17 @@ fn an_attachless_draw_still_refuses_a_test_order_it_cannot_prove_and_its_other_r
     let mut regs = attachless_regs();
     set(&mut regs, 0x2880C, 1 << 12);
     assert_eq!(r.auto(&regs), Verdict::Skip(refusal::PS_EARLY_TESTS_DIFFER));
-    // Several samples are still refused by name, with or without an attachment.
+    // Several samples with the rest of the multisample state a draw has to carry (`msaa::decide`) are refused by name, with or without an attachment:
+    // here MSAA_ENABLE is clear (sixteen samples are decided as the others are); a count the register database does not name has no layout.
     let mut r = storing_rig(false);
     let mut regs = attachless_regs();
     set(&mut regs, 0x28BE0, 2);
+    assert_eq!(r.auto(&regs), Verdict::Skip(super::super::msaa::refusal::MSAA_DISABLED));
+    let mut r = storing_rig(false);
+    set(&mut regs, 0x28BE0, 4);
+    assert_eq!(r.auto(&regs), Verdict::Skip(super::super::msaa::refusal::MSAA_DISABLED));
+    let mut r = storing_rig(false);
+    set(&mut regs, 0x28BE0, 5);
     assert_eq!(r.auto(&regs), Verdict::Skip(targets::refusal::MSAA_UNSUPPORTED));
 }
 

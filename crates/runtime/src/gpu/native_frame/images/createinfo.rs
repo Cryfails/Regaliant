@@ -11,7 +11,7 @@
 //! - "If imageType is VK_IMAGE_TYPE_2D, extent.depth must be 1" and "If imageType is VK_IMAGE_TYPE_3D, arrayLayers must be 1".
 //! - "mipLevels must be less than or equal to floor(log2(max(extent.width, extent.height, extent.depth))) + 1".
 //! - "initialLayout must be VK_IMAGE_LAYOUT_UNDEFINED or VK_IMAGE_LAYOUT_PREINITIALIZED"; the images are made UNDEFINED.
-//! - "If samples is not VK_SAMPLE_COUNT_1_BIT": the engine makes one sample (MSAA is `texture_type_unmapped`, `tsharp.rs`).
+//! - "If samples is not VK_SAMPLE_COUNT_1_BIT": a one-sample image is made by `decide`; a multisampled one by `decide_msaa`, with the count the device lists (`msaaimg::shape`).
 //! - VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT: "imageType must be VK_IMAGE_TYPE_2D, extent.width and extent.height must be equal,
 //!   arrayLayers must be greater than or equal to 6".
 //! - Usage and format features: an image of tiling OPTIMAL may be used as STORAGE only if the format's `optimalTilingFeatures`
@@ -143,6 +143,25 @@ pub(super) fn decide(req: &Request, features: vk::FormatFeatureFlags, cube_limit
         initial_layout: vk::ImageLayout::UNDEFINED,
         cube_ok,
     })
+}
+
+/// The create info of a multisampled image: the plan's shape with the `usage`, `flags` and sample count the device listed for it
+/// (`msaaimg::shape`), never cube compatible (Vulkan VUID-VkImageCreateInfo-samples-02257: samples above one need `TYPE_2D`, one level and no
+/// `CUBE_COMPATIBLE`). Pure; the device's list was asked by the caller.
+pub(super) fn decide_msaa(req: &Request, usage: vk::ImageUsageFlags, flags: vk::ImageCreateFlags, samples: vk::SampleCountFlags) -> CreateSpec {
+    CreateSpec {
+        flags,
+        image_type: vk::ImageType::TYPE_2D,
+        format: req.format,
+        extent: vk::Extent3D { width: req.width, height: req.height, depth: req.depth },
+        mip_levels: req.levels,
+        array_layers: req.layers,
+        samples,
+        tiling: vk::ImageTiling::OPTIMAL,
+        usage,
+        initial_layout: vk::ImageLayout::UNDEFINED,
+        cube_ok: false,
+    }
 }
 
 /// The first Vulkan valid-usage rule (above) a create info breaks, as text; None when it breaks none. Not on the create path (the

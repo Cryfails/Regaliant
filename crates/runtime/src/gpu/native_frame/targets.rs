@@ -182,6 +182,10 @@ pub struct Targets {
     /// game's scissors (`attachless_area`). None for every draw that has an attachment, so those draws' equality, and with it their
     /// pass identity, is what it was.
     pub attachless: Option<(u32, u32)>,
+    /// The rasterizer's samples and where they are (`msaa::decide`): one sample for every draw of the saved frames. Part of the pass identity: a
+    /// draw of another sample count or other sample locations cannot share a rendering instance (Vulkan: every attachment has the rasterization
+    /// count, and with `variableSampleLocations` false the locations hold for the whole instance).
+    pub raster: super::msaa::Raster,
 }
 
 impl Targets {
@@ -242,16 +246,15 @@ pub(in crate::gpu) fn ds_regs(regs: &Regs, depth_aspect: bool, stencil_aspect: b
 /// the register database's (Mesa `gfx103.json`, AMD's `gc_10_3_0_sh_mask.h` names), the consequence is Vulkan's: the native image is a
 /// plain single-sample image of `sw_mode`'s layout with no colour-clear or fragment-mask metadata (the DCC metadata is the image
 /// rule's, `images::target_spec`).
-fn slot_fields(regs: &Regs, n: u32) -> Result<(), &'static str> {
+fn slot_fields(regs: &Regs, n: u32, log2: u32) -> Result<(), &'static str> {
     let info = ctx(regs, 0x28C70 + 0x3C * n);
     if info & (1 << 7) != 0 {
         return Err(refusal::TARGET_LINEAR_GENERAL_UNMODELED);
     }
     let attrib = ctx(regs, 0x28C74 + 0x3C * n);
-    // CB_COLORn_ATTRIB NUM_SAMPLES (bits 14:12) and NUM_FRAGMENTS (16:15): a sample or fragment count above one is MSAA or EQAA.
-    if attrib & ((7 << 12) | (3 << 15)) != 0 {
-        return Err(refusal::MSAA_UNSUPPORTED);
-    }
+    // CB_COLORn_ATTRIB NUM_SAMPLES (bits 14:12) and NUM_FRAGMENTS (16:15), each a log2: both the rasterizer's count (`msaa::slot_samples`);
+    // more samples than fragments is EQAA. With a one-sample rasterizer this is the refusal of every count above one it always was.
+    super::msaa::slot_samples(attrib, log2)?;
     if attrib & (1 << 17) != 0 {
         return Err(refusal::TARGET_FORCE_DST_ALPHA_UNSUPPORTED);
     }
@@ -313,7 +316,7 @@ fn slot_fields(regs: &Regs, n: u32) -> Result<(), &'static str> {
 /// The state fields of a draw (not of one surface) that no native draw can express, refused by name once per draw: one read each of
 /// CB_COLOR_CONTROL, SX_PS_DOWNCONVERT, CB_COVERAGE_OUT_CONTROL, DB_DEPTH_CONTROL, DB_SHADER_CONTROL, DB_VRS_OVERRIDE_CNTL and, with a
 /// plane bound, DB_Z_INFO, DB_STENCIL_INFO and DB_HTILE_SURFACE. `colors` are the written slots, `facts` the depth decision.
-fn draw_fields(regs: &Regs, colors: &[Option<ColorTarget>; MAX_COLOR], facts: &DsFacts) -> Result<(), &'static str> {
+fn draw_fields(regs: &Regs, colors: &[Option<ColorTarget>; MAX_COLOR], facts: &DsFacts, log2: u32) -> Result<(), &'static str> {
     let any_color = colors.iter().any(Option::is_some);
     if any_color {
         if ctx(regs, 0x28808) & (1 << 3) != 0 {
@@ -363,9 +366,10 @@ fn draw_fields(regs: &Regs, colors: &[Option<ColorTarget>; MAX_COLOR], facts: &D
     if any_color && (over & (1 << 10) != 0 || over2 & (1 << 7) != 0) {
         return Err(refusal::TARGET_COLOR_KILL_UNMODELED);
     }
-    // DB_EQAA (0x28804): every named field (bits 2:0, 6:4, 10:8, 14:12, 16 to 21, 26:24, 27).
-    if (any_color || ctx(regs, 0x28040) & 3 != 0 || ctx(regs, 0x28044) & 1 != 0) && ctx(regs, 0x28804) & 0x0F3F_7777 != 0 {
-        return Err(refusal::TARGET_EQAA_UNMODELED);
+    // DB_EQAA (0x28804): every named field (bits 2:0, 6:4, 10:8, 14:12, 16 to 21, 26:24, 27) clear for a one-sample draw; a multisampled draw's
+    // is `msaa::decide`'s.
+    if log2 == 0 && (any_color || ctx(regs, 0x28040) & 3 != 0 || ctx(regs, 0x28044) & 1 != 0) {
+        super::msaa::eqaa_single(ctx(regs, 0x28804))?;
     }
     if ctx(regs, 0x28064) & 7 != 0 {
         return Err(refusal::VRS_UNSUPPORTED);
@@ -373,9 +377,10 @@ fn draw_fields(regs: &Regs, colors: &[Option<ColorTarget>; MAX_COLOR], facts: &D
     let (zinfo, sinfo) = (ctx(regs, 0x28040), ctx(regs, 0x28044));
     let (z_bound, s_bound) = (zinfo & 3 != 0, sinfo & 1 != 0);
     if z_bound || s_bound {
-        // DB_Z_INFO NUM_SAMPLES (bits 3:2).
-        if z_bound && zinfo & (3 << 2) != 0 {
-            return Err(refusal::MSAA_UNSUPPORTED);
+        // DB_Z_INFO NUM_SAMPLES (bits 3:2, a log2) of a bound depth plane is the rasterizer's, whether or not the draw attaches it (with a
+        // one-sample rasterizer: the refusal of every count above one it always was).
+        if z_bound {
+            super::msaa::plane_samples(zinfo, log2)?;
         }
         if (z_bound && zinfo & (1 << 12) != 0) || (s_bound && sinfo & (1 << 12) != 0) {
             return Err(refusal::TARGET_PARTIALLY_RESIDENT);
@@ -396,9 +401,68 @@ fn draw_fields(regs: &Regs, colors: &[Option<ColorTarget>; MAX_COLOR], facts: &D
     Ok(())
 }
 
+/// One colour slot from its registers (`log2`: the rasterizer's sample count): None when its format is 0 (no surface), else the target or the
+/// refusal of a field of it.
+fn color_slot(regs: &Regs, n: u32, log2: u32) -> Result<Option<ColorTarget>, &'static str> {
+    let info = ctx(regs, 0x28C70 + 0x3C * n);
+    let fmt = (info >> 2) & 0x1F;
+    if fmt == 0 {
+        return Ok(None);
+    }
+    let format = tables::color_format(fmt, (info >> 8) & 7, (info >> 11) & 3).map_err(|_| refusal::COLOR_FORMAT_UNMAPPED)?;
+    slot_fields(regs, n, log2)?;
+    let a2 = ctx(regs, 0x28EC0 + 4 * n);
+    let a3 = ctx(regs, 0x28EE0 + 4 * n);
+    let (width, height) = (((a2 >> 14) & 0x3FFF) + 1, (a2 & 0x3FFF) + 1);
+    Ok(Some(ColorTarget {
+        slot: n as u8,
+        base: ((ctx(regs, 0x28C60 + 0x3C * n) as u64) << 8) | ((ctx(regs, 0x28E40 + 4 * n) as u64 & 0xFF) << 40),
+        width,
+        height,
+        format,
+        sw_mode: (a3 >> 14) & 0x1F,
+        slices: super::images::color_view_slices(ctx(regs, 0x28C6C + 0x3C * n)),
+    }))
+}
+
+/// CB_COLOR_CONTROL.MODE of a CB RESOLVE draw (the register database's CB_RESOLVE).
+pub const CB_MODE_RESOLVE: u32 = 3;
+
+/// The surfaces of a CB RESOLVE draw (`msaa::ResolvePair`), from the one form of registers radeonsi writes for it (`si_do_CB_resolve`: two
+/// colour buffers, the multisampled source in slot 0 and the one-sample destination in slot 1, the surface's full size, no blending, no depth plane).
+/// Anything else is `msaa_resolve_form_unmodeled`; EQAA (more samples than fragments) the EQAA refusal. Vulkan's form of it is a render pass
+/// resolve attachment (`PassViews::resolves`; the mode is `msaa::resolve_mode` of the format: AVERAGE, SAMPLE_ZERO for an integer one).
+pub fn decode_resolve(regs: &Regs) -> Result<super::msaa::ResolvePair, &'static str> {
+    use super::msaa::refusal as mr;
+    let a0 = ctx(regs, 0x28C74);
+    let (ns, nf) = ((a0 >> 12) & 7, (a0 >> 15) & 3);
+    if ns != nf {
+        return Err(refusal::TARGET_EQAA_UNMODELED);
+    }
+    if !(1..=3).contains(&nf) {
+        return Err(mr::RESOLVE_FORM);
+    }
+    let (Some(source), Some(dest)) = (color_slot(regs, 0, nf)?, color_slot(regs, 1, 0)?) else { return Err(mr::RESOLVE_FORM) };
+    let single_layer = |t: &ColorTarget| t.slices.0 == t.slices.1;
+    let no_depth = ctx(regs, 0x28040) & 3 == 0 && ctx(regs, 0x28044) & 1 == 0;
+    // CB_TARGET_MASK slot 1's four channels (nibble 1), CB_BLEND1_CONTROL.ENABLE (bit 30), the logic op of CB_COLOR_CONTROL.ROP3 (bits 23:16: COPY, 0xCC).
+    if (source.format, source.width, source.height) != (dest.format, dest.width, dest.height)
+        || !single_layer(&source)
+        || !single_layer(&dest)
+        || !no_depth
+        || (ctx(regs, 0x28238) >> 4) & 0xF != 0xF
+        || ctx(regs, 0x28784) & (1 << 30) != 0
+        || (ctx(regs, 0x28808) >> 16) & 0xFF != 0xCC
+    {
+        return Err(mr::RESOLVE_FORM);
+    }
+    let mode = super::msaa::resolve_mode(super::drawstate::is_integer(source.format));
+    Ok(super::msaa::ResolvePair { source, dest, samples: 1 << nf, mode })
+}
+
 /// The colour slots a draw writes. `Ok(all None)`: colour is disabled (CB_COLOR_CONTROL.MODE 0) or no slot is
 /// written.
-fn colors_of(regs: &Regs, sel: ColorSelect) -> Result<[Option<ColorTarget>; MAX_COLOR], &'static str> {
+fn colors_of(regs: &Regs, sel: ColorSelect, log2: u32) -> Result<[Option<ColorTarget>; MAX_COLOR], &'static str> {
     let mut out = [None; MAX_COLOR];
     let cb_mode = (ctx(regs, 0x28808) >> 4) & 7;
     if cb_mode > 1 {
@@ -411,26 +475,7 @@ fn colors_of(regs: &Regs, sel: ColorSelect) -> Result<[Option<ColorTarget>; MAX_
         if sel.mask(i) == 0 {
             continue;
         }
-        let n = i as u32;
-        let info = ctx(regs, 0x28C70 + 0x3C * n);
-        let fmt = (info >> 2) & 0x1F;
-        if fmt == 0 {
-            continue;
-        }
-        let format = tables::color_format(fmt, (info >> 8) & 7, (info >> 11) & 3).map_err(|_| refusal::COLOR_FORMAT_UNMAPPED)?;
-        slot_fields(regs, n)?;
-        let a2 = ctx(regs, 0x28EC0 + 4 * n);
-        let a3 = ctx(regs, 0x28EE0 + 4 * n);
-        let (width, height) = (((a2 >> 14) & 0x3FFF) + 1, (a2 & 0x3FFF) + 1);
-        *slot = Some(ColorTarget {
-            slot: i as u8,
-            base: ((ctx(regs, 0x28C60 + 0x3C * n) as u64) << 8) | ((ctx(regs, 0x28E40 + 4 * n) as u64 & 0xFF) << 40),
-            width,
-            height,
-            format,
-            sw_mode: (a3 >> 14) & 0x1F,
-            slices: super::images::color_view_slices(ctx(regs, 0x28C6C + 0x3C * n)),
-        });
+        *slot = color_slot(regs, i as u32, log2)?;
     }
     // Two written slots on one surface and the same layers: the hole `color_slots_alias`. Slots on one base whose slice
     // ranges are disjoint render to different layers of one array image (the G-buffer: CB_COLORn_VIEW selects the
@@ -563,14 +608,14 @@ pub fn tests_can_reject(dctl: u32, t: &Targets) -> Rejects {
 /// The attachments of a draw and its depth and stencil decision. Errors are hole names. A draw with no colour slot and no depth or
 /// stencil plane to test or write is no refusal: it renders with no attachment (`Targets::attachless`).
 pub(in crate::gpu) fn decode(regs: &Regs, sel: ColorSelect) -> Result<(Targets, DsFacts), &'static str> {
-    // MSAA: PA_SC_AA_CONFIG (0x28BE0) MSAA_NUM_SAMPLES in bits 2:0.
-    if ctx(regs, 0x28BE0) & 7 != 0 {
-        return Err(refusal::MSAA_UNSUPPORTED);
-    }
-    let colors = colors_of(regs, sel)?;
+    // MSAA: PA_SC_AA_CONFIG (0x28BE0) MSAA_NUM_SAMPLES in bits 2:0, the log2 of the rasterizer's sample count (`msaa`).
+    let log2 = super::msaa::log2_samples(regs)?;
+    let colors = colors_of(regs, sel, log2)?;
     let (depth, facts) = depth_of(regs)?;
-    draw_fields(regs, &colors, &facts)?;
-    let mut t = Targets { colors, depth, attachless: None };
+    draw_fields(regs, &colors, &facts, log2)?;
+    let zinfo = ctx(regs, 0x28040);
+    let raster = super::msaa::decide(regs, log2, depth.is_some(), if zinfo & 3 != 0 { (zinfo >> 2) & 3 } else { 0 })?;
+    let mut t = Targets { colors, depth, attachless: None, raster };
     match t.area() {
         Some((w, h)) => {
             if w == 0 || h == 0 || w > 16384 || h > 16384 {
@@ -585,7 +630,7 @@ pub(in crate::gpu) fn decode(regs: &Regs, sel: ColorSelect) -> Result<(Targets, 
                 return Err(refusal::DB_RENDER_CONTROL_UNSUPPORTED);
             }
         }
-        // (One sample: the MSAA refusal above is the only sample count a draw has, so the instance's is one.)
+        // (An instance with no attachment has the rasterizer's sample count: `raster.samples`.)
         None => {
             // DB_RENDER_CONTROL (0x28000): only bits 4 to 6 (RESUMMARIZE_ENABLE, STENCIL_COMPRESS_DISABLE, DEPTH_COMPRESS_DISABLE) are
             // left out of the clears, copies and DECOMPRESS_ENABLE (the set `inert_regs` calls effects, AMD field names, gc_10_1_0_sh_mask.h).
@@ -604,6 +649,10 @@ pub(in crate::gpu) fn decode(regs: &Regs, sel: ColorSelect) -> Result<(Targets, 
 pub struct PassViews {
     pub area: (u32, u32),
     pub colors: Vec<Option<vk::ImageView>>,
+    /// The view each colour attachment is resolved into when the instance ends, and the resolve mode (VkRenderingAttachmentInfo::resolveImageView,
+    /// `msaa::resolve_mode`: AVERAGE, or SAMPLE_ZERO for an integer format): empty for a draw, one entry for each attachment of a CB RESOLVE
+    /// (`decode_resolve`).
+    pub resolves: Vec<Option<(vk::ImageView, vk::ResolveModeFlags)>>,
     pub depth: Option<(vk::ImageView, bool, bool)>,
     /// How the depth and stencil attachment is held (the image is also sampled by the draws when it is not `Attachment`: `DescWrite::DepthRead`).
     pub depth_form: DepthForm,
@@ -678,6 +727,17 @@ pub fn attachment(view: Option<vk::ImageView>, layout: vk::ImageLayout) -> vk::R
     }
 }
 
+/// `attachment` of a colour attachment that is resolved into `resolve` when the instance ends, by `mode` (`msaa::resolve_mode`: AVERAGE for a non-integer
+/// colour format, SAMPLE_ZERO for an integer one; VUID-VkRenderingAttachmentInfo-imageView-06129 and the resolve mode rules); the resolve view's layout
+/// is the attachment's. The multisampled contents are kept (STORE): a later draw of the surface reads them.
+pub fn attachment_resolve(view: Option<vk::ImageView>, resolve: Option<vk::ImageView>, mode: vk::ResolveModeFlags, layout: vk::ImageLayout) -> vk::RenderingAttachmentInfo<'static> {
+    let a = attachment(view, layout);
+    match (view, resolve) {
+        (Some(_), Some(r)) => a.resolve_mode(mode).resolve_image_view(r).resolve_image_layout(layout),
+        _ => a,
+    }
+}
+
 /// One row of coverage round R6: a field of a colour or depth target register, with what the decode does with its value.
 /// `count` instances `stride` bytes apart (CB_COLORn_*); the field is bits `lo..=hi`; `name` is the register database's name for it
 /// (Mesa `gfx103.json`, the register type of `reg`).
@@ -726,7 +786,7 @@ impl Why {
             Why::SResults => "a parameter of the stencil-results compare, active only with its ENABLE bit, which is refused (`db_sresults_compare_unmodeled`)",
             Why::Preload => "the region the depth block preloads into its cache: a cache preload hint, not a value",
             Why::PopsGated => "the sample count of primitive-ordered pixel shaders: those are refused (`pops_unsupported`)",
-            Why::MsaaGated => "the one-fragment pixel-stage invoke of a multi-fragment surface: a surface with more than one sample or fragment is refused (`msaa_unsupported`)",
+            Why::MsaaGated => "the one-fragment pixel-stage invoke of a multi-fragment surface: a pixel stage that runs once for a pixel of a multisampled target is the Vulkan default (sample shading off); the iteration count that would make it run for each sample is refused (`ps_sample_rate_unmodeled`)",
             Why::ResourceLevel => "the descriptor's RESOURCE_LEVEL, written 1 by every driver builder and absent from Vulkan: the same rule as the T# bit (`images/tsharp.rs`: ISA Table 45 \"Set to 1\", PAL and Mesa write 1, Vulkan has no such field)",
             Why::Legacy => "the index into the gfx6 to gfx8 tile-mode table; the swizzle mode (CB_COLORn_ATTRIB3.COLOR_SW_MODE) gives the layout on this chip family",
             Why::FetchSize => "limits the colour fetch size of the card's memory access (a granularity hint), not a value",
@@ -752,7 +812,7 @@ impl Why {
             Why::SResults => "Mesa gfx103.json types DB_SRESULTS_COMPARE_STATE0 and 1 (COMPAREFUNCn enum CompareFrag, COMPAREVALUEn, COMPAREMASKn, ENABLEn)",
             Why::Preload => "Mesa gfx103.json type DB_PRELOAD_CONTROL (START_X, START_Y, MAX_X, MAX_Y)",
             Why::PopsGated => "Mesa gfx103.json DB_SHADER_CONTROL.POPS_OVERLAP_NUM_SAMPLES beside PRIMITIVE_ORDERED_PIXEL_SHADER; draw_fields' POPS_UNSUPPORTED gate",
-            Why::MsaaGated => "Mesa gfx103.json CB_COLOR_CONTROL.ENABLE_1FRAG_PS_INVOKE; slot_fields' MSAA_UNSUPPORTED gate (CB_COLORn_ATTRIB NUM_SAMPLES, NUM_FRAGMENTS)",
+            Why::MsaaGated => "Mesa gfx103.json CB_COLOR_CONTROL.ENABLE_1FRAG_PS_INVOKE; `msaa::decide`'s PS_ITER_SAMPLES gate (DB_EQAA, PA_SC_MODE_CNTL_1.PS_ITER_SAMPLE); Vulkan, interfaces, SampleId: sample shading is on only when the stage reads SampleId or SamplePosition",
             Why::ResourceLevel => "RDNA2 ISA Table 45 (bit \"Resource level, Set to 1\"), PAL gfx9Device.cpp and Mesa ac_gpu_info.c as cited in images/tsharp.rs; Mesa gfx103.json CB_COLOR0_ATTRIB3.RESOURCE_LEVEL; the saves write 1 on every written slot of every draw",
             Why::Legacy => "Mesa gfx103.json CB_COLOR0_ATTRIB.TILE_MODE_INDEX beside CB_COLOR0_ATTRIB3.COLOR_SW_MODE",
             Why::FetchSize => "Mesa gfx103.json CB_COLOR0_ATTRIB.LIMIT_COLOR_FETCH_TO_256B_MAX",
@@ -857,7 +917,7 @@ pub(in crate::gpu) const FIELDS: &[Field] = &[
     Field { id: "ctx-0092", reg: "DB_RESERVED_REG_2", name: "FIELD_7", addr: 0x2803C, count: 1, stride: 0x0, lo: 19, hi: 20, disp: Disp::Inert(Why::Reserved) },
     Field { id: "ctx-0093", reg: "DB_RESERVED_REG_2", name: "RESOURCE_LEVEL", addr: 0x2803C, count: 1, stride: 0x0, lo: 28, hi: 31, disp: Disp::Inert(Why::Reserved) },
     Field { id: "ctx-0094", reg: "DB_Z_INFO", name: "FORMAT", addr: 0x28040, count: 1, stride: 0x0, lo: 0, hi: 1, disp: Disp::Refused(refusal::DEPTH_FORMAT_UNMAPPED) },
-    Field { id: "ctx-0095", reg: "DB_Z_INFO", name: "NUM_SAMPLES", addr: 0x28040, count: 1, stride: 0x0, lo: 2, hi: 3, disp: Disp::Refused(refusal::MSAA_UNSUPPORTED) },
+    Field { id: "ctx-0095", reg: "DB_Z_INFO", name: "NUM_SAMPLES", addr: 0x28040, count: 1, stride: 0x0, lo: 2, hi: 3, disp: Disp::Applied("nf/msaa.rs (the rasterizer count, every target equal or a named refusal)") },
     Field { id: "ctx-0097", reg: "DB_Z_INFO", name: "FAULT_BEHAVIOR", addr: 0x28040, count: 1, stride: 0x0, lo: 9, hi: 10, disp: Disp::Inert(Why::PrtGated) },
     Field { id: "ctx-0098", reg: "DB_Z_INFO", name: "ITERATE_FLUSH", addr: 0x28040, count: 1, stride: 0x0, lo: 11, hi: 11, disp: Disp::Inert(Why::HtileEncoding) },
     Field { id: "ctx-0099", reg: "DB_Z_INFO", name: "PARTIALLY_RESIDENT", addr: 0x28040, count: 1, stride: 0x0, lo: 12, hi: 12, disp: Disp::Refused(refusal::TARGET_PARTIALLY_RESIDENT) },
@@ -1024,7 +1084,7 @@ pub(in crate::gpu) const FIELDS: &[Field] = &[
     Field { id: "ctx-0795", reg: "DB_PRELOAD_CONTROL", name: "START_Y", addr: 0x28AC8, count: 1, stride: 0x0, lo: 8, hi: 15, disp: Disp::Inert(Why::Preload) },
     Field { id: "ctx-0796", reg: "DB_PRELOAD_CONTROL", name: "MAX_X", addr: 0x28AC8, count: 1, stride: 0x0, lo: 16, hi: 23, disp: Disp::Inert(Why::Preload) },
     Field { id: "ctx-0797", reg: "DB_PRELOAD_CONTROL", name: "MAX_Y", addr: 0x28AC8, count: 1, stride: 0x0, lo: 24, hi: 31, disp: Disp::Inert(Why::Preload) },
-    Field { id: "ctx-0902", reg: "PA_SC_AA_CONFIG", name: "MSAA_NUM_SAMPLES", addr: 0x28BE0, count: 1, stride: 0x0, lo: 0, hi: 2, disp: Disp::Refused(refusal::MSAA_UNSUPPORTED) },
+    Field { id: "ctx-0902", reg: "PA_SC_AA_CONFIG", name: "MSAA_NUM_SAMPLES", addr: 0x28BE0, count: 1, stride: 0x0, lo: 0, hi: 2, disp: Disp::Applied("nf/msaa.rs (the rasterizer count, every target equal or a named refusal)") },
     Field { id: "ctx-0996", reg: "CB_COLORn_PITCH", name: "TILE_MAX", addr: 0x28C64, count: 8, stride: 0x3C, lo: 0, hi: 10, disp: Disp::Refused(refusal::TARGET_PITCH_SLICE_UNMODELED) },
     Field { id: "ctx-0997", reg: "CB_COLORn_PITCH", name: "FMASK_TILE_MAX", addr: 0x28C64, count: 8, stride: 0x3C, lo: 20, hi: 30, disp: Disp::Inert(Why::MetaAbsent) },
     Field { id: "ctx-0998", reg: "CB_COLORn_SLICE", name: "TILE_MAX", addr: 0x28C68, count: 8, stride: 0x3C, lo: 0, hi: 21, disp: Disp::Refused(refusal::TARGET_PITCH_SLICE_UNMODELED) },
@@ -1049,8 +1109,8 @@ pub(in crate::gpu) const FIELDS: &[Field] = &[
     Field { id: "ctx-1021", reg: "CB_COLORn_ATTRIB", name: "TILE_MODE_INDEX", addr: 0x28C74, count: 8, stride: 0x3C, lo: 0, hi: 4, disp: Disp::Inert(Why::Legacy) },
     Field { id: "ctx-1022", reg: "CB_COLORn_ATTRIB", name: "FMASK_TILE_MODE_INDEX", addr: 0x28C74, count: 8, stride: 0x3C, lo: 5, hi: 9, disp: Disp::Inert(Why::MetaAbsent) },
     Field { id: "ctx-1023", reg: "CB_COLORn_ATTRIB", name: "FMASK_BANK_HEIGHT", addr: 0x28C74, count: 8, stride: 0x3C, lo: 10, hi: 11, disp: Disp::Inert(Why::MetaAbsent) },
-    Field { id: "ctx-1024", reg: "CB_COLORn_ATTRIB", name: "NUM_SAMPLES", addr: 0x28C74, count: 8, stride: 0x3C, lo: 12, hi: 14, disp: Disp::Refused(refusal::MSAA_UNSUPPORTED) },
-    Field { id: "ctx-1025", reg: "CB_COLORn_ATTRIB", name: "NUM_FRAGMENTS", addr: 0x28C74, count: 8, stride: 0x3C, lo: 15, hi: 16, disp: Disp::Refused(refusal::MSAA_UNSUPPORTED) },
+    Field { id: "ctx-1024", reg: "CB_COLORn_ATTRIB", name: "NUM_SAMPLES", addr: 0x28C74, count: 8, stride: 0x3C, lo: 12, hi: 14, disp: Disp::Applied("nf/msaa.rs (the rasterizer count, every target equal or a named refusal)") },
+    Field { id: "ctx-1025", reg: "CB_COLORn_ATTRIB", name: "NUM_FRAGMENTS", addr: 0x28C74, count: 8, stride: 0x3C, lo: 15, hi: 16, disp: Disp::Applied("nf/msaa.rs (the rasterizer count, every target equal or a named refusal)") },
     Field { id: "ctx-1026", reg: "CB_COLORn_ATTRIB", name: "FORCE_DST_ALPHA_1", addr: 0x28C74, count: 8, stride: 0x3C, lo: 17, hi: 17, disp: Disp::Refused(refusal::TARGET_FORCE_DST_ALPHA_UNSUPPORTED) },
     Field { id: "ctx-1027", reg: "CB_COLORn_ATTRIB", name: "DISABLE_FMASK_NOFETCH_OPT", addr: 0x28C74, count: 8, stride: 0x3C, lo: 18, hi: 18, disp: Disp::Inert(Why::MetaAbsent) },
     Field { id: "ctx-1028", reg: "CB_COLORn_ATTRIB", name: "LIMIT_COLOR_FETCH_TO_256B_MAX", addr: 0x28C74, count: 8, stride: 0x3C, lo: 19, hi: 19, disp: Disp::Inert(Why::FetchSize) },
@@ -1494,8 +1554,17 @@ mod tests {
         assert_eq!(decode(&r, sel(&r)), Err(refusal::STENCIL_EXPORT_UNSUPPORTED));
         set(&mut r, 0x2880C, 0);
         set(&mut r, 0x28800, 1);
+        // A rasterizer of 4 samples over a one-sample slot: Vulkan's rule that every attachment has the rasterization count.
         set(&mut r, 0x28BE0, 2);
-        assert_eq!(decode(&r, sel(&r)), Err(refusal::MSAA_UNSUPPORTED));
+        assert_eq!(decode(&r, sel(&r)), Err(crate::gpu::native_frame::msaa::refusal::TARGET_SAMPLES_DIFFER));
+        // 16 samples over one-sample slots: the rule every attachment has (a draw with attachments is at most 8 samples, `msaa::decide`); the values the
+        // register database does not name: no layout and no image.
+        set(&mut r, 0x28BE0, 4);
+        assert_eq!(decode(&r, sel(&r)), Err(crate::gpu::native_frame::msaa::refusal::TARGET_SAMPLES_DIFFER));
+        for l in 5..8 {
+            set(&mut r, 0x28BE0, l);
+            assert_eq!(decode(&r, sel(&r)), Err(refusal::MSAA_UNSUPPORTED), "{l}");
+        }
     }
 
     #[test]
@@ -1588,7 +1657,7 @@ mod tests {
         let count = |pred: fn(&Disp) -> bool| FIELDS.iter().filter(|f| pred(&f.disp)).count();
         assert_eq!(
             (count(|d| matches!(d, Disp::Applied(_))), count(|d| matches!(d, Disp::Refused(_))), count(|d| matches!(d, Disp::Inert(_))), count(|d| matches!(d, Disp::Unsourced(_)))),
-            (4, 96, 189, 4)
+            (8, 92, 189, 4)
         );
         // Every row has a Mesa name and a stated reason; an inert group has a reason and a source, an owner question has its text.
         for f in FIELDS {
@@ -1878,7 +1947,8 @@ mod tests {
         set(&mut r, 0x28C70 + 0x3C * 3, ((5 << 2) | (7 << 8)) | (1 << 13));
         set(&mut r, 0x28C74 + 0x3C * 3, 1 << 12);
         assert_eq!(decode(&r, ColorSelect::of(&r, 0x01)), Ok(ok));
-        assert_eq!(decode(&r, all_sel(&r)), Err(refusal::MSAA_UNSUPPORTED));
+        // (2 samples of 1 fragment: EQAA.)
+        assert_eq!(decode(&r, all_sel(&r)), Err(refusal::TARGET_EQAA_UNMODELED));
         // No colour slot: DEGAMMA, coverage out and the depth-result colour writes have no colour write to act on.
         let mut r = all_targets();
         set(&mut r, 0x28808, 0x00CC0018);
@@ -1942,5 +2012,161 @@ mod tests {
         let mut r = all_targets();
         set(&mut r, 0x28754, 0xFFFF_FFF0);
         assert!(decode(&r, ColorSelect::of(&r, 0x01)).is_ok());
+    }
+
+    /// Slot 0 and the depth plane of `all_targets` as a multisampled draw of `1 << l` samples with RADV's words for the state.
+    fn multisampled(l: u32) -> Regs {
+        let mut r = all_targets();
+        crate::gpu::native_frame::msaa::radv_words(&mut r, l);
+        for n in 0..8u32 {
+            let a = ctx(&r, 0x28C74 + 0x3C * n) & !((7 << 12) | (3 << 15)) | (l << 12) | (l << 15);
+            set(&mut r, 0x28C74 + 0x3C * n, a);
+        }
+        let z = ctx(&r, 0x28040) & !(3 << 2) | (l << 2);
+        set(&mut r, 0x28040, z);
+        r
+    }
+
+    #[test]
+    fn a_multisampled_draw_decodes_to_the_rasterizer_samples_and_every_target_must_hold_them() {
+        use crate::gpu::native_frame::msaa::{Locations, Raster, refusal as mr};
+        for l in 1..=3u32 {
+            let r = multisampled(l);
+            let (t, _) = decode(&r, all_sel(&r)).unwrap();
+            assert_eq!(t.raster, Raster { samples: 1 << l, locations: Locations::Standard, per_sample: false }, "{} samples", 1 << l);
+            // One written slot over a one-sample slot, or a slot of another count: the Vulkan rule.
+            for bad in [0u32, l % 3 + 1] {
+                let mut r = multisampled(l);
+                let a = ctx(&r, 0x28C74 + 0x3C * 2) & !((7 << 12) | (3 << 15)) | (bad << 12) | (bad << 15);
+                set(&mut r, 0x28C74 + 0x3C * 2, a);
+                assert_eq!(decode(&r, all_sel(&r)), Err(mr::TARGET_SAMPLES_DIFFER), "{} samples, slot of {bad}", 1 << l);
+            }
+            // The same slot not written: no refusal.
+            let mut r2 = multisampled(l);
+            let a = ctx(&r2, 0x28C74 + 0x3C * 2) & !((7 << 12) | (3 << 15));
+            set(&mut r2, 0x28C74 + 0x3C * 2, a);
+            let sel = ColorSelect::of(&r2, 0xFF & !(1 << 2));
+            assert_eq!(decode(&r2, sel).unwrap().0.raster.samples, 1 << l);
+            // EQAA: fewer fragments than samples on a written slot.
+            let mut r = multisampled(l);
+            let a = ctx(&r, 0x28C74) & !(3 << 15);
+            set(&mut r, 0x28C74, a);
+            assert_eq!(decode(&r, all_sel(&r)), Err(refusal::TARGET_EQAA_UNMODELED));
+            // The depth plane of another count.
+            let mut r = multisampled(l);
+            let z = ctx(&r, 0x28040) & !(3 << 2) | (((l % 3) + 1) << 2);
+            set(&mut r, 0x28040, z);
+            assert_eq!(decode(&r, all_sel(&r)), Err(mr::TARGET_SAMPLES_DIFFER));
+            // The passes of two sample counts are two passes.
+            let one = decode(&all_targets(), all_sel(&all_targets())).unwrap().0;
+            assert_ne!(one, t);
+        }
+    }
+
+    #[test]
+    fn a_one_sample_draw_decodes_as_it_did_and_a_stale_multisample_word_changes_nothing() {
+        use crate::gpu::native_frame::msaa::Raster;
+        let base = all_targets();
+        let want = decode(&base, all_sel(&base)).unwrap();
+        assert_eq!(want.0.raster, Raster::ONE);
+        // Every multisample word a one-sample draw may still hold (MSAA_ENABLE clear, the locations and centroid priorities of an earlier draw):
+        // not read, so not a field of the draw.
+        let mut r = all_targets();
+        for (a, v) in [(0x28BF8u32, 0x1234_5678u32), (0x28C08, 0x1111_1111), (0x28BD4, 0xFFFF_FFFF), (0x28BD8, 0x7654_3210), (0x28A4C, 1 << 16)] {
+            set(&mut r, a, v);
+        }
+        // (PA_SC_AA_CONFIG's other fields and PS_ITER are checked by the raster table, not here.)
+        assert_eq!(decode(&r, all_sel(&r)), Ok(want));
+        // DB_EQAA of a one-sample draw: any named field refuses as it did.
+        set(&mut r, 0x28804, 1 << 20);
+        assert_eq!(decode(&r, all_sel(&r)), Err(refusal::TARGET_EQAA_UNMODELED));
+    }
+
+    fn resolve_regs() -> Regs {
+        let mut r = Regs::new();
+        for (n, l) in [(0u32, 2u32), (1, 0)] {
+            let base = 0x1100_0000u64 + 0x40_0000 * u64::from(n);
+            set(&mut r, 0x28C60 + 0x3C * n, (base >> 8) as u32);
+            set(&mut r, 0x28E40 + 4 * n, (base >> 40) as u32);
+            set(&mut r, 0x28C70 + 0x3C * n, 10 << 2);
+            set(&mut r, 0x28C74 + 0x3C * n, (l << 12) | (l << 15));
+            set(&mut r, 0x28EC0 + 4 * n, (255 << 14) | 127);
+            set(&mut r, 0x28EE0 + 4 * n, 27 << 14);
+        }
+        set(&mut r, 0x28808, 0x00CC0000 | (CB_MODE_RESOLVE << 4));
+        set(&mut r, 0x28238, 0xFF);
+        r
+    }
+
+    #[test]
+    fn a_cb_resolve_is_two_surfaces_of_one_format_and_every_other_form_is_named() {
+        use crate::gpu::native_frame::msaa::refusal as mr;
+        let r = resolve_regs();
+        let p = decode_resolve(&r).unwrap();
+        assert_eq!((p.samples, p.source.slot, p.dest.slot), (4, 0, 1));
+        assert_eq!((p.source.format, p.source.width, p.source.height), (p.dest.format, p.dest.width, p.dest.height));
+        assert_ne!(p.source.base, p.dest.base);
+        // The sample counts 2 and 8.
+        for l in [1u32, 3] {
+            let mut r = resolve_regs();
+            set(&mut r, 0x28C74, (l << 12) | (l << 15));
+            assert_eq!(decode_resolve(&r).unwrap().samples, 1 << l);
+        }
+        // A one-sample source, a destination of several samples, EQAA, a missing slot, other formats or sizes, layers, depth, mask, blend, ROP.
+        let cases: Vec<(&str, Box<dyn Fn(&mut Regs)>, &str)> = vec![
+            ("one-sample source", Box::new(|r| set(r, 0x28C74, 0)), mr::RESOLVE_FORM),
+            ("multisampled destination", Box::new(|r| set(r, 0x28C74 + 0x3C, (2 << 12) | (2 << 15))), mr::TARGET_SAMPLES_DIFFER),
+            ("EQAA source", Box::new(|r| set(r, 0x28C74, 2 << 12)), refusal::TARGET_EQAA_UNMODELED),
+            ("no destination", Box::new(|r| set(r, 0x28C70 + 0x3C, 0)), mr::RESOLVE_FORM),
+            ("no source", Box::new(|r| set(r, 0x28C70, 0)), mr::RESOLVE_FORM),
+            ("another format", Box::new(|r| set(r, 0x28C70 + 0x3C, (5 << 2) | (7 << 8))), mr::RESOLVE_FORM),
+            ("another size", Box::new(|r| set(r, 0x28EC0 + 4, (127 << 14) | 127)), mr::RESOLVE_FORM),
+            ("layers", Box::new(|r| set(r, 0x28C6C, 1 << 13)), mr::RESOLVE_FORM),
+            ("depth plane", Box::new(|r| set(r, 0x28040, 3)), mr::RESOLVE_FORM),
+            ("mask", Box::new(|r| set(r, 0x28238, 0x0F)), mr::RESOLVE_FORM),
+            ("blend", Box::new(|r| set(r, 0x28784, 1 << 30)), mr::RESOLVE_FORM),
+            ("rop", Box::new(|r| set(r, 0x28808, 0x00AA0030)), mr::RESOLVE_FORM),
+        ];
+        for (what, edit, name) in cases {
+            let mut r = resolve_regs();
+            edit(&mut r);
+            assert_eq!(decode_resolve(&r), Err(name), "{what}");
+        }
+        // The resolve mode follows the format: an integer one resolves by sample zero (the one mode Vulkan has for it), any other by the average.
+        let mut modes = Vec::new();
+        for number in 0..8u32 {
+            let mut r = resolve_regs();
+            for n in 0..2u32 {
+                set(&mut r, 0x28C70 + 0x3C * n, (10 << 2) | (number << 8));
+            }
+            if let Ok(p) = decode_resolve(&r) {
+                assert_eq!(p.mode, crate::gpu::native_frame::msaa::resolve_mode(crate::gpu::native_frame::drawstate::is_integer(p.source.format)), "number type {number}");
+                modes.push((number, p.mode));
+            }
+        }
+        assert!(modes.contains(&(4, vk::ResolveModeFlags::SAMPLE_ZERO)) && modes.contains(&(5, vk::ResolveModeFlags::SAMPLE_ZERO)), "UINT and SINT: {modes:?}");
+        assert!(modes.contains(&(0, vk::ResolveModeFlags::AVERAGE)), "UNORM: {modes:?}");
+        // Every other check is unchanged for an integer pair: a different size is still the form refusal.
+        let mut r = resolve_regs();
+        for n in 0..2u32 {
+            set(&mut r, 0x28C70 + 0x3C * n, (10 << 2) | (4 << 8));
+        }
+        set(&mut r, 0x28EC0 + 4, (127 << 14) | 127);
+        assert_eq!(decode_resolve(&r), Err(mr::RESOLVE_FORM));
+    }
+
+    #[test]
+    fn the_resolve_attachment_resolves_into_the_given_view_by_the_given_mode() {
+        use ash::vk::Handle;
+        let (v, d) = (vk::ImageView::from_raw(5), vk::ImageView::from_raw(6));
+        let z = attachment_resolve(Some(v), Some(d), vk::ResolveModeFlags::SAMPLE_ZERO, vk::ImageLayout::GENERAL);
+        assert_eq!((z.resolve_mode, z.resolve_image_view), (vk::ResolveModeFlags::SAMPLE_ZERO, d));
+        let a = attachment_resolve(Some(v), Some(d), vk::ResolveModeFlags::AVERAGE, vk::ImageLayout::GENERAL);
+        assert_eq!((a.image_view, a.resolve_image_view, a.resolve_mode, a.resolve_image_layout), (v, d, vk::ResolveModeFlags::AVERAGE, vk::ImageLayout::GENERAL));
+        assert_eq!((a.load_op, a.store_op), (vk::AttachmentLoadOp::LOAD, vk::AttachmentStoreOp::STORE));
+        // No resolve view: the plain attachment of a draw, byte for byte.
+        let p = attachment_resolve(Some(v), None, vk::ResolveModeFlags::AVERAGE, vk::ImageLayout::GENERAL);
+        let q = attachment(Some(v), vk::ImageLayout::GENERAL);
+        assert_eq!((p.resolve_mode, p.resolve_image_view, p.image_view, p.load_op, p.store_op), (q.resolve_mode, q.resolve_image_view, q.image_view, q.load_op, q.store_op));
     }
 }

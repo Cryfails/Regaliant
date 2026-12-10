@@ -111,6 +111,34 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
             } else {
                 None
             };
+            // The samples of the pixel (`SampleMode`). A stage that runs for every sample reads `SampleId`, which is what makes a shader-object
+            // fragment shader run that way ("If a fragment shader entry point's interface includes an input variable decorated with SampleId, Sample
+            // Shading is considered enabled with a minSampleShading value of 1.0", Vulkan, interfaces; the capability is SampleRateShading), and the
+            // ANCILLARY VGPR carries the id in bits 11:8 (AMD's LLPC `BuiltInSampleId`: "gl_SampleID = Ancillary[11:8]"; the other fields of the VGPR
+            // are zero here, and a draw whose program may read them is refused by the draw's decode, `stagedecode`). A multisampled stage that reads
+            // SAMPLE_COVERAGE takes the SPIR-V `SampleMask` input, "a bitmask of the set of samples covered by the primitive" (Vulkan, interfaces,
+            // SampleMask). Neither is made for a `Single` stage, so its translation is what it always was.
+            let sample_id = if tr.spec.sample_mode == super::SampleMode::PerSample {
+                tr.b.capability(rspirv::spirv::Capability::SampleRateShading);
+                let v = tr.input(tr.t.i32, Some(BuiltIn::SampleId), None);
+                tr.b.decorate(v, Decoration::Flat, []);
+                let id = e(tr.b.load(tr.t.i32, None, v, None, []))?;
+                Some(tr.to_u(id)?)
+            } else {
+                None
+            };
+            let coverage_in = if tr.spec.sample_mode == super::SampleMode::Multi && tr.spec.ps_input_addr & (1 << 14) != 0 {
+                let one = tr.u(1);
+                let arr = tr.b.type_array(tr.t.u32, one);
+                let v = tr.input(arr, Some(BuiltIn::SampleMask), None);
+                tr.b.decorate(v, Decoration::Flat, []);
+                let p = tr.b.type_pointer(None, StorageClass::Input, tr.t.u32);
+                let z = tr.u(0);
+                let elem = e(tr.b.access_chain(p, None, v, [z]))?;
+                Some(e(tr.b.load(tr.t.u32, None, elem, None, []))?)
+            } else {
+                None
+            };
             let mut vg = 0u32;
             let addr = if tr.spec.ps_input_addr == 0 { 0x2 } else { tr.spec.ps_input_addr };
             for bit in 0..16 {
@@ -165,6 +193,19 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
                                 let s = e(tr.b.select(tr.t.f32, None, f, one, m1))?;
                                 tr.to_u(s)?
                             }
+                        }
+                        // ANCILLARY: the sample id in bits 11:8 under per-sample shading, else the zero it has always been given.
+                        13 if sample_id.is_some() => {
+                            let id = sample_id.unwrap();
+                            let k8 = tr.u(8);
+                            e(tr.b.shift_left_logical(tr.t.u32, None, id, k8))?
+                        }
+                        // SAMPLE_COVERAGE: the covered samples of a multisampled draw, the one sample of every other (a per-sample stage's
+                        // coverage is the decode's refusal: no source gives its value, so it is a warning here).
+                        14 if coverage_in.is_some() => coverage_in.unwrap(),
+                        14 if sample_id.is_some() => {
+                            tr.warn("sample coverage VGPR of a per-sample pixel stage (no source for its value)".to_string());
+                            tr.u(0)
                         }
                         14 => tr.u(1),
                         _ => tr.u(0),

@@ -51,6 +51,7 @@ const CAPS: Capabilities = Capabilities {
     fill_mode_non_solid: true,
     wide_lines: true,
     legacy_vertex_attributes: false, depth_range_unrestricted: true, depth_clip_control: false, provoking_last: false, depth_clamp_control: false, line_bresenham: false, line_rectangular: false,
+    ..Capabilities::OFF
 };
 const WINDOW: Window = Window {
     flip: 25,

@@ -261,8 +261,7 @@ fn record_code(rec: &ComputeRecord) -> Option<RecordCode> {
     plan.errors.is_empty().then(|| RecordCode { kinds: plan.resources.iter().map(|r| r.kind).collect(), mimg: rdna::translate::mimg_facts(&insts, &plan) })
 }
 
-/// The dispatch's compare of every image resource of a captured shape against the whole record's spec (`ring`: the whole set's records
-/// are the bindless form, which has the refusal ring a checked slice writes to). A plain image takes `plain_image_fit`, a table's entry
+/// The dispatch's compare of every image resource of a captured shape against the whole record's spec (A plain image takes `plain_image_fit`, a table's entry
 /// `spec_fits`; the buffers and samplers are not compared by T# here.
 fn shape_fit(record: &[ResSpec], shape: &[ResSpec], code: &RecordCode) -> ShapeFit {
     use crate::gpu::native_frame::compute::{plain_image_fit, spec_fits, PlainFit};
@@ -276,7 +275,7 @@ fn shape_fit(record: &[ResSpec], shape: &[ResSpec], code: &RecordCode) -> ShapeF
         }
         let fit = match code.kinds[i] {
             rdna::analysis::ResKind::ImageTable => if spec_fits(*slot, *have) { PlainFit::Fits } else { PlainFit::No },
-            _ => plain_image_fit(*slot, *have, code.mimg.get(&i), true),
+            _ => plain_image_fit(*slot, *have, code.mimg.get(&i)),
         };
         match fit {
             PlainFit::Fits => {}

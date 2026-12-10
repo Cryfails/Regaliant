@@ -68,13 +68,13 @@ impl Default for Pend {
 }
 
 /// The ranges the CPU writes when `e`'s batch is done: the words of a deferred WRITE_DATA (not words the queue's stream wrote
-/// alone, `gpu: true`), a label (32 or 64 bits) or a clock stamp (64 bits). Nothing for an interrupt or a flip ticket.
+/// alone, `gpu: true`), a label (32 or 64 bits) or a clock stamp (64 bits when `wide`, else the low 32). Nothing for an interrupt or a flip ticket.
 pub(super) fn cpu_ranges(e: &Effect) -> Vec<(u64, u64)> {
     match e {
         Effect::Words { words, gpu: false, .. } => words.iter().map(|&(a, _)| (a, a + 4)).collect(),
         Effect::Words { gpu: true, .. } => Vec::new(),
         Effect::Label { addr, wide, .. } => vec![(*addr, *addr + if *wide { 8 } else { 4 })],
-        Effect::Stamp { addr } => vec![(*addr, *addr + 8)],
+        Effect::Stamp { addr, wide, .. } => vec![(*addr, *addr + if *wide { 8 } else { 4 })],
         Effect::Eop { .. } | Effect::FlipReady { .. } => Vec::new(),
     }
 }

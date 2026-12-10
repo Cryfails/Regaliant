@@ -7,7 +7,7 @@ use crate::gpu::native_frame::effects::{LabelBook, SparseHost};
 use crate::gpu::native_frame::reader::Reader;
 use crate::gpu::native_frame::savefmt::RegSeed;
 use crate::gpu::native_frame::name;
-use crate::gpu::native_frame::regs::REG_VGT_INDEX_TYPE;
+use crate::gpu::native_frame::regs::{ContextState, REG_VGT_INDEX_TYPE};
 use crate::hle::libs::agc_cmd::{DS_MAGIC, op, pop};
 use std::sync::Arc;
 
@@ -645,8 +645,15 @@ fn console_values(space: Space, index: u32) -> Vec<u32> {
     out
 }
 
-/// What CLEAR_STATE leaves of context register `i` by the rule: the console's value when the defs agree on one, else Mesa's, else 0
-/// unproven; the device's register is Mesa's but unproven. (value, proven)
+/// A context register no source names (the console, Mesa's clear state and AMD's reset table all lack it): a clear leaves it 0 and unproven.
+fn no_source_register() -> u32 {
+    (0..CTX_DWORDS as u32)
+        .find(|&i| console_values(Space::Ctx, i).is_empty() && !CLEAR_103.iter().any(|e| e.0 as u32 == i) && !RESET_CTX.iter().any(|e| e.0 as u32 == i))
+        .unwrap()
+}
+
+/// What CLEAR_STATE leaves of context register `i` by the rule: the console's value when the defs agree on one, else Mesa's (but the device's
+/// register, PA_SC_TILE_STEERING_OVERRIDE), else AMD's reset value (`RESET_CTX`), else 0 unproven. (value, proven)
 fn expected_clear(i: u32) -> (u32, bool) {
     let c = console_values(Space::Ctx, i);
     if let Some(&v) = c.first() {
@@ -654,18 +661,19 @@ fn expected_clear(i: u32) -> (u32, bool) {
             return (v, true);
         }
     }
-    if i == ctx_index(0x2835C) {
-        return (0, false);
+    if i != ctx_index(0x2835C) && let Some(e) = CLEAR_103.iter().find(|e| e.0 as u32 == i) {
+        return (e.1, true);
     }
-    match CLEAR_103.iter().find(|e| e.0 as u32 == i) {
+    match RESET_CTX.iter().find(|e| e.0 as u32 == i) {
         Some(e) => (e.1, true),
         None => (0, false),
     }
 }
 
 /// The four forms of CLEAR_STATE: every context register the console defaults name holds that value and is proven (CB_TARGET_MASK and
-/// PA_CL_VPORT_XSCALE_0 are two where Mesa says otherwise); the rest of Mesa's clear state holds Mesa's value and is proven; every other
-/// register is 0 and unproven; the SH and UCONFIG files are untouched. Every one of the 8,192 context registers is checked.
+/// PA_CL_VPORT_XSCALE_0 are two where Mesa says otherwise); the rest of Mesa's clear state holds Mesa's value and is proven; every register
+/// neither names but AMD's reset table does holds AMD's reset value and is proven by it; every other register is 0 and unproven; the SH and
+/// UCONFIG files are untouched. Every one of the 8,192 context registers is checked.
 #[test]
 fn clear_state_takes_console_values_first_then_mesas_and_proves_both() {
     for clear in [pkt(op::CLEAR_STATE, &[0]), private(pop::CONTEXT_STATE, &[0]), private(pop::CONTEXT_STATE, &[3]), pkt(op::CLEAR_STATE, &[3])] {
@@ -697,21 +705,27 @@ fn clear_state_takes_console_values_first_then_mesas_and_proves_both() {
     let only_mesa = CLEAR_103.iter().find(|e| e.1 != 0 && console_values(Space::Ctx, e.0 as u32).is_empty() && e.0 as u32 != ctx_index(0x2835C)).unwrap();
     assert_eq!((r.get(Space::Ctx, only_mesa.0 as u32), r.proven(Space::Ctx, only_mesa.0 as u32)), (only_mesa.1, true));
     // A register both name with two values has no console value: Mesa's (context indices 0x94 and 0x95) and a reserved register
-    // that Mesa does not name (0xDB) is 0 and unproven.
+    // that Mesa does not name (0xDB) takes AMD's reset value (0).
     for i in [0x94u32, 0x95] {
         let c = console_values(Space::Ctx, i);
         assert!(c.iter().any(|&x| x != c[0]), "{i:#x}");
         assert_eq!((r.get(Space::Ctx, i), r.proven(Space::Ctx, i)), (CLEAR_103.iter().find(|e| e.0 as u32 == i).unwrap().1, true));
     }
     assert!(!console_values(Space::Ctx, 0xDB).windows(2).all(|w| w[0] == w[1]));
-    assert_eq!((r.get(Space::Ctx, 0xDB), r.proven(Space::Ctx, 0xDB)), (0, false));
-    // The device's register and one in neither table are unproven.
-    assert!(!r.proven(Space::Ctx, ctx_index(0x2835C)));
-    assert!(!r.proven(Space::Ctx, ctx_index(0x28A94)) && r.get(Space::Ctx, ctx_index(0x28A94)) == 0);
-    // The counts of the rule: registers that take a console value, a Mesa value, and are left unproven.
+    assert_eq!((r.get(Space::Ctx, 0xDB), r.proven(Space::Ctx, 0xDB), r.proof.reset_test(0xDB)), (0, true, true));
+    // The device's register (Mesa's value is the device's) takes AMD's reset value; so does one neither the console nor Mesa names.
+    assert_eq!((r.get(Space::Ctx, ctx_index(0x2835C)), r.proven(Space::Ctx, ctx_index(0x2835C)), r.proof.reset_test(ctx_index(0x2835C))), (0, true, true));
+    assert!(r.proven(Space::Ctx, ctx_index(0x28A94)) && r.proof.reset_test(ctx_index(0x28A94)) && r.get(Space::Ctx, ctx_index(0x28A94)) == 0);
+    // A register no source names (the console, Mesa and AMD's table all lack it) is 0 and unproven.
+    let none = no_source_register();
+    assert_eq!((r.get(Space::Ctx, none), r.proven(Space::Ctx, none), r.proof.reset_test(none)), (0, false, false));
+    // The counts of the rule: registers that take a console value, a Mesa value, AMD's reset value, and are left unproven.
     let s = console::clear_state();
-    assert_eq!((s.console, s.mesa, s.unproven), (488, 165, 7539));
-    assert_eq!(bits(&r, Space::Ctx).len(), s.console + s.mesa);
+    assert_eq!((s.console, s.mesa, s.amd, s.unproven), (488, 165, 36, 7503));
+    // The proof bits hold the written ones (console, Mesa); AMD's reset value is the other bitmap, and `proven` is both.
+    assert_eq!(r.proof.ctx.iter().map(|w| w.count_ones() as usize).sum::<usize>(), s.console + s.mesa);
+    assert_eq!(r.proof.ctx_reset.iter().map(|w| w.count_ones() as usize).sum::<usize>(), s.amd);
+    assert_eq!(bits(&r, Space::Ctx).len(), s.console + s.mesa + s.amd);
     // A clear leaves a draw's registers proven that are in the clear state (the viewport scissor corner, the blend registers), and not a
     // register that is not (the UCONFIG primitive type, which a clear does not touch).
     let mut rig = Rig::new();
@@ -727,8 +741,10 @@ fn clear_state_loses_no_proof_mesas_clear_state_gave() {
     let mut r = Regs::unwritten();
     r.clear_context();
     for e in CLEAR_103.iter() {
+        assert!(r.proven(Space::Ctx, e.0 as u32), "{:#x}", e.0);
         if e.0 as u32 != ctx_index(0x2835C) {
-            assert!(r.proven(Space::Ctx, e.0 as u32), "{:#x}", e.0);
+            // Must change nothing: a register Mesa or the console names is proven by that, not by AMD's reset value.
+            assert!(r.proof.written(Space::Ctx, e.0 as u32) && !r.proof.reset_test(e.0 as u32), "{:#x}", e.0);
         }
     }
     for e in DRAW_CTX {
@@ -916,7 +932,7 @@ fn a_register_unproven_after_the_reset_for_another_reason_keeps_the_plain_name()
 #[test]
 fn push_and_pop_carry_the_bits_with_the_values_and_an_empty_or_unknown_one_proves_nothing() {
     let mut rig = Rig::new();
-    let outside = ctx_index(0x28A94);
+    let outside = no_source_register();
     rig.run(&cat(&[pkt(op::SET_CONTEXT_REG, &[outside, 7]), private(pop::CONTEXT_STATE, &[1]), private(pop::CONTEXT_STATE, &[0])]));
     // After the clear the register outside the clear state is 0 and not proven; after the pop it is 7 and proven again.
     assert_eq!(rig.reader.reg(Space::Ctx, outside), 0);
@@ -1287,4 +1303,183 @@ fn a_new_queue_and_clear_state_are_unchanged_and_never_take_the_reset_name() {
     // A context register unwritten is still the plain name after a reset.
     unprove(&mut d, DRAW_CTX.iter().find(|e| e.gate == Gate::Always).unwrap().addr);
     assert!(draw(&d, op::DRAW_INDEX_AUTO).unwrap_err().starts_with("register_unwritten:"));
+}
+
+// ---------------------------------------------------------------------------------------------
+// AMD's reset value: the third source of what a CLEAR_STATE leaves (`regvalid_console.rs`)
+// ---------------------------------------------------------------------------------------------
+
+/// The table is Linux `gc_10_3_0_default.h`'s `gc_gfxdec0` block: 641 registers on 640 indices (CP_PIPEID and CP_RINGID share one), sorted, every
+/// value 0 but the three listed; the registers the owner's brief names read 0.
+#[test]
+fn the_reset_table_holds_the_gfxdec0_block_and_its_three_non_zero_values() {
+    assert_eq!(RESET_CTX.len(), 641);
+    assert!(RESET_CTX.windows(2).all(|w| w[0].0 <= w[1].0));
+    assert_eq!(RESET_CTX.iter().map(|e| e.0).collect::<std::collections::BTreeSet<_>>().len(), 640);
+    assert!(RESET_CTX.iter().all(|e| (e.0 as usize) < 0x400));
+    let named = |n: &str| RESET_CTX.iter().filter(|e| e.2 == n).map(|e| (e.0, e.1)).collect::<Vec<_>>();
+    let nonzero: Vec<(&str, u32)> = RESET_CTX.iter().filter(|e| e.1 != 0).map(|e| (e.2, e.1)).collect();
+    assert_eq!(nonzero.len(), RESET_NONZERO.len());
+    for (n, v) in RESET_NONZERO {
+        assert!(nonzero.contains(&(n, v)), "{n}");
+    }
+    // Spot checks against the header's own lines (mmCB_COLOR_CONTROL_DEFAULT, mmPA_SC_EDGERULE_DEFAULT, mmPA_SC_TILE_STEERING_OVERRIDE_DEFAULT: 0).
+    assert_eq!(named("CB_COLOR_CONTROL"), [(0x202, 0)]);
+    assert_eq!(named("PA_SC_EDGERULE"), [(0x8C, 0)]);
+    assert_eq!(named("PA_SC_TILE_STEERING_OVERRIDE"), [(0xD7, 0)]);
+    assert_eq!(named("PA_SC_RASTER_CONFIG"), [(0xD4, 0x2A00_126A)]);
+    assert_eq!(named("CP_PIPEID"), [(0xD9, 0)]);
+    assert_eq!(console::reset_default(0xD9).map(|e| e.0), Some(0));
+    assert_eq!(console::reset_default(0x3C0), None);
+}
+
+/// CLEAR_STATE on the four forms: the registers neither the console nor Mesa names hold AMD's reset value, are proven by it (not as written), and
+/// are exactly the table's registers less the other two sources (36). Must change nothing: every register the console or Mesa names keeps its
+/// value and its written proof, and the three non-zero AMD values are Mesa's (0) there.
+#[test]
+fn clear_state_proves_the_registers_only_amds_table_names_by_the_reset_value() {
+    for clear in [pkt(op::CLEAR_STATE, &[0]), private(pop::CONTEXT_STATE, &[0]), private(pop::CONTEXT_STATE, &[3]), pkt(op::CLEAR_STATE, &[3])] {
+        let mut rig = Rig::new();
+        rig.run(&clear);
+        let r = &rig.reader.regs;
+        let mut amd_only = 0;
+        for &(i, v, name) in RESET_CTX.iter() {
+            let i = u32::from(i);
+            let other = !console_values(Space::Ctx, i).is_empty() && console_values(Space::Ctx, i).windows(2).all(|w| w[0] == w[1])
+                || CLEAR_103.iter().any(|e| e.0 as u32 == i && i != ctx_index(0x2835C));
+            if other {
+                assert!(r.proof.written(Space::Ctx, i) && !r.proof.reset_test(i), "{name}");
+            } else {
+                assert_eq!((r.get(Space::Ctx, i), r.proof.written(Space::Ctx, i), r.proof.reset_test(i), r.proven(Space::Ctx, i)), (v, false, true, true), "{name}");
+                amd_only += 1;
+            }
+        }
+        // CP_PIPEID and CP_RINGID share an index: counted once.
+        assert_eq!(amd_only, 37);
+        assert_eq!(console::clear_state().amd, 36);
+        // The three registers whose AMD value is not 0 are named by the console or Mesa too: their value is that source's, not AMD's.
+        for (n, _) in RESET_NONZERO {
+            let e = RESET_CTX.iter().find(|e| e.2 == n).unwrap();
+            let (want, _) = expected_clear(u32::from(e.0));
+            assert_eq!((r.get(Space::Ctx, u32::from(e.0)), r.proof.reset_test(u32::from(e.0))), (want, false), "{n}");
+            assert!(r.proof.written(Space::Ctx, u32::from(e.0)), "{n}");
+        }
+    }
+}
+
+/// A register's own write, an unproven write, a pair table and a context pop each end the reset value's standing; a push and pop carries it.
+#[test]
+fn a_write_or_a_lost_proof_ends_the_reset_value_and_a_pushed_context_carries_it() {
+    let amd_only = |r: &Regs| (0..CTX_DWORDS as u32).find(|&i| r.proof.reset_test(i)).unwrap();
+    let mut r = Regs::unwritten();
+    r.clear_context();
+    let i = amd_only(&r);
+    // A write: the game's value, proven as written.
+    r.set(Space::Ctx, i, 7);
+    assert_eq!((r.get(Space::Ctx, i), r.proof.written(Space::Ctx, i), r.proof.reset_test(i), r.proven(Space::Ctx, i)), (7, true, false, true));
+    // A predicated write (not known to have run): neither the written nor the reset proof.
+    r.clear_context();
+    r.unproven_writes = true;
+    r.set(Space::Ctx, i, 7);
+    r.unproven_writes = false;
+    assert_eq!((r.proof.written(Space::Ctx, i), r.proof.reset_test(i), r.proven(Space::Ctx, i)), (false, false, false));
+    // A pair table (written and unwritten forms).
+    r.clear_context();
+    r.apply_pairs(Space::Ctx, 1, |k| [i, 9][k]);
+    assert_eq!((r.get(Space::Ctx, i), r.proof.written(Space::Ctx, i), r.proof.reset_test(i)), (9, true, false));
+    r.clear_context();
+    r.unproven_writes = true;
+    r.apply_pairs(Space::Ctx, 1, |k| [i, 9][k]);
+    r.unproven_writes = false;
+    assert_eq!((r.proof.written(Space::Ctx, i), r.proof.reset_test(i)), (false, false));
+    // A lost proof of a run, of one register, of the file.
+    for k in 0..3 {
+        r.clear_context();
+        assert!(r.proof.reset_test(i));
+        match k {
+            0 => r.unprove_range(Space::Ctx, i, 1),
+            1 => r.unprove_addr(CTX_BASE + 4 * i),
+            _ => r.unprove(Space::Ctx),
+        }
+        assert!(!r.proof.reset_test(i) && !r.proven(Space::Ctx, i), "{k}");
+    }
+    // A push before a write and a pop after it: the reset value stands again.
+    r.clear_context();
+    let saved = r.save_context();
+    r.set(Space::Ctx, i, 5);
+    assert!(!r.proof.reset_test(i));
+    r.restore_context(saved);
+    assert_eq!((r.get(Space::Ctx, i), r.proof.reset_test(i), r.proven(Space::Ctx, i)), (0, true, true));
+    // A saved frame's context stack proves every register as written: none is a reset value.
+    r.restore_context(ContextState::from_words(vec![3; 16]));
+    assert!(r.proof.ctx_reset.iter().all(|&w| w == 0) && r.proof.ctx.iter().all(|&w| w == !0));
+}
+
+/// A table whose applied registers include `addr` (a context register only AMD's reset value proves), over the real tables.
+fn table_with(extra: Ent) -> Table {
+    let mut ctx = DRAW_CTX.to_vec();
+    ctx.push(extra);
+    compile(&[(Space::Ctx, &ctx[..]), (Space::Sh, DRAW_SH), (Space::Uc, DRAW_UC)], &console::clear_state().reset)
+}
+
+/// The first context register only AMD's reset value proves, as an applied register of every draw.
+fn amd_only_ent(gate: Gate) -> Ent {
+    let r = console::clear_state();
+    let i = (0..CTX_DWORDS as u32).find(|&i| r.reset[(i >> 6) as usize] >> (i & 63) & 1 != 0).unwrap();
+    let name = RESET_CTX.iter().find(|e| u32::from(e.0) == i).unwrap().2;
+    Ent { addr: CTX_BASE + 4 * i, gate, name: Box::leak(format!("register_unwritten:{name}").into_boxed_str()) }
+}
+
+/// A draw after CLEAR_STATE that applies a register only the reset table covers draws with 0 and counts `register_reset_default:<NAME>` once per
+/// draw; the game's own write ends it (no label, its value applied); an unwritten file refuses it by name; a register the console or Mesa covers
+/// counts nothing; the condition of the register's gate decides whether it is applied.
+#[test]
+fn a_draw_that_applies_a_register_only_the_reset_table_covers_draws_with_its_value_and_counts_one_label() {
+    let e = amd_only_ent(Gate::Always);
+    let t = table_with(e);
+    let label = format!("register_reset_default:{}", e.name.strip_prefix("register_unwritten:").unwrap());
+    let i = ctx_index(e.addr);
+    let mut r = all_applied();
+    r.clear_context();
+    assert_eq!(r.get(Space::Ctx, i), 0);
+    // Draws with the reset value, one label each, whatever the draw count.
+    for _ in 0..3 {
+        assert_eq!(draw_in(&t, &r, AUTO), Ok(()));
+        assert_eq!(reset_reliance_in(&t, &r, AUTO), [label.as_str()]);
+        assert_eq!(draw_in(&t, &r, INDEXED), Ok(()));
+    }
+    // The real table applies no such register: nothing counted, nothing changed.
+    assert_eq!(draw(&r, AUTO), Ok(()));
+    assert!(reset_reliance(&r, AUTO).is_empty());
+    // Written by the game: its own value, no label.
+    r.set(Space::Ctx, i, 0x55);
+    assert_eq!((draw_in(&t, &r, AUTO), r.get(Space::Ctx, i)), (Ok(()), 0x55));
+    assert!(reset_reliance_in(&t, &r, AUTO).is_empty());
+    // The next clear returns the register to the reset value, and the count with it.
+    r.clear_context();
+    assert_eq!((r.get(Space::Ctx, i), reset_reliance_in(&t, &r, AUTO).len()), (0, 1));
+    // A file no clear reached refuses by the register's name, as before.
+    let mut w = all_applied();
+    assert_eq!(draw_in(&t, &w, AUTO), Err(e.name));
+    w.set(Space::Ctx, i, 1);
+    assert_eq!(draw_in(&t, &w, AUTO), Ok(()));
+    // A register the console or Mesa covers (the first applied one) is proven by that: never counted, with the extra register written too.
+    let mut m = all_applied();
+    m.clear_context();
+    m.set(Space::Ctx, i, 1);
+    assert_eq!(draw_in(&t, &m, AUTO), Ok(()));
+    assert!(reset_reliance_in(&t, &m, AUTO).is_empty());
+    // A gated register: applied (and counted) only while its condition holds.
+    let g = amd_only_ent(Gate::Points);
+    let tg = table_with(g);
+    let mut p = all_applied();
+    p.clear_context();
+    assert!(reset_reliance_in(&tg, &p, AUTO).is_empty());
+    p.set(Space::Ctx, ctx_index(0x28814), 1 << 3);
+    assert_eq!(reset_reliance_in(&tg, &p, AUTO).len(), 1);
+    // The refusal of an unproven gated register: only where it is applied.
+    let mut q = all_applied();
+    assert_eq!(draw_in(&tg, &q, AUTO), Ok(()));
+    q.set(Space::Ctx, ctx_index(0x28814), 1 << 3);
+    assert_eq!(draw_in(&tg, &q, AUTO), Err(g.name));
 }

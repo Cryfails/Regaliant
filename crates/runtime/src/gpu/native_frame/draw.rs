@@ -3717,6 +3717,9 @@ impl DrawLane {
                 Ok(Drawn::default())
             }
             Ok(recorded) => {
+                // A register the draw applied that only AMD's reset value proves (no console default, no Mesa clear-state value, the game wrote
+                // nothing since its CLEAR_STATE): drawn with that value, counted once per draw and register as `register_reset_default:<NAME>`.
+                notes.extend(super::regs::regvalid::reset_reliance(regs, c.opcode));
                 // The clip volume Vulkan holds only approximately (`drawstate::clip_volume`): drawn, with the named hole.
                 if pair.vertex.clip_info.is_none() && super::drawstate::clip_approximated(targets::ctx(regs, 0x28810)) {
                     notes.push(super::drawstate::refusal::CLIP_PLANES_DIFFER);

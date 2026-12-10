@@ -56,6 +56,8 @@ pub struct Regs {
 pub struct ContextState {
     words: Vec<u32>,
     proof: [u64; CTX_DWORDS / 64],
+    /// The registers AMD's reset value stands for (`Proof::ctx_reset`).
+    reset: [u64; CTX_DWORDS / 64],
     #[cfg(test)]
     wstat: Vec<u8>,
 }
@@ -68,6 +70,7 @@ impl ContextState {
         ContextState {
             words,
             proof: [!0; CTX_DWORDS / 64],
+            reset: [0; CTX_DWORDS / 64],
             #[cfg(test)]
             wstat: vec![2; CTX_DWORDS],
         }
@@ -238,6 +241,7 @@ impl Regs {
             Space::Uc => (&mut self.uc[..], &mut self.proof.uc[..]),
         };
         let reset = &mut self.proof.sh_reset;
+        let ctx_reset = &mut self.proof.ctx_reset;
         let mut beyond = 0;
         for i in 0..n {
             let o = (word(2 * i) & 0xFFFF) as usize;
@@ -251,6 +255,10 @@ impl Regs {
                     // An SH register that loses its proof here is no longer one the reset left (`Proof::sh_reset`).
                     if space == Space::Sh {
                         reset[w] &= !b;
+                    }
+                    // A context register that loses its proof here no longer holds AMD's reset value (`Proof::ctx_reset`).
+                    if space == Space::Ctx {
+                        ctx_reset[w] &= !b;
                     }
                 }
                 if regdisp::attn(space, o as u32) {
@@ -309,6 +317,7 @@ impl Regs {
         ContextState {
             words: self.ctx.clone(),
             proof: self.proof.ctx,
+            reset: self.proof.ctx_reset,
             #[cfg(test)]
             wstat: self.wstat.clone(),
         }
@@ -317,6 +326,7 @@ impl Regs {
     pub fn restore_context(&mut self, saved: ContextState) {
         self.ctx = saved.words;
         self.proof.ctx = saved.proof;
+        self.proof.ctx_reset = saved.reset;
         #[cfg(test)]
         {
             self.wstat = saved.wstat;
@@ -324,8 +334,9 @@ impl Regs {
     }
 
     /// CLEAR_STATE: the context registers the console's defaults name take their console values and are proven; every other register of Mesa's
-    /// `gfx103_emulate_clear_state` takes Mesa's value and is proven (but PA_SC_TILE_STEERING_OVERRIDE, the device's); the rest is 0 and
-    /// unproven (`regvalid::console::clear_context`). The SH and UCONFIG files are untouched.
+    /// `gfx103_emulate_clear_state` takes Mesa's value and is proven (but PA_SC_TILE_STEERING_OVERRIDE, the device's); every register neither names
+    /// takes AMD's reset value and holds it (`Proof::ctx_reset`); the rest, which no source names, is 0 and unproven
+    /// (`regvalid::console::clear_context`). The SH and UCONFIG files are untouched.
     pub fn clear_context(&mut self) {
         regvalid::console::clear_context(&mut self.ctx, &mut self.proof);
         // Each non-zero value the clear stores is a write like any other: one the disposition table names is counted (`regdisp::fold`).

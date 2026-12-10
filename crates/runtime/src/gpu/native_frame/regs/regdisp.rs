@@ -110,7 +110,26 @@ pub enum Gate {
 pub enum NoEffect {
     /// SPI_SHADER_PGM_CHKSUM_{PS,VS,GS,HS} and COMPUTE_SHADER_CHKSUM: shader profiling for power (PAL `supportSpp`), see the module doc.
     Chksum,
+    /// PA_SC_TILE_STEERING_OVERRIDE (ENABLE, NUM_SE, NUM_RB_PER_SE, NUM_SC, NUM_RB_PER_SC, NUM_PACKER_PER_SC: Mesa `gfx103.json`): how the card spreads
+    /// raster work over its render backends, the device's own layout. Mesa's CLEAR_STATE emulation (`ac_shadowed_regs.c`) writes the value from
+    /// the device's properties (`info->pa_sc_tile_steering_override`), not from the game. Vulkan has no such state, and the drawn result is defined
+    /// in rasterization order whatever the card's layout is (`drawstate.rs`, `Kind::Free`: the layout of the card): the written value changes
+    /// nothing. Label `REGISTER_DEVICE_TUNING`.
+    DeviceTuning,
 }
+
+impl NoEffect {
+    /// The label of the reason, where the owner's rows name one (a write names nothing either way).
+    pub const fn label(self) -> Option<&'static str> {
+        match self {
+            NoEffect::Chksum => None,
+            NoEffect::DeviceTuning => Some(REGISTER_DEVICE_TUNING),
+        }
+    }
+}
+
+/// The label of a register that tunes the card (`NoEffect::DeviceTuning`): PA_SC_TILE_STEERING_OVERRIDE. Never a refusal, never counted per write.
+pub const REGISTER_DEVICE_TUNING: &str = "register_device_tuning";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Disp {

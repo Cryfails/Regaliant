@@ -1775,6 +1775,7 @@ pub fn set_switch(name: &str, on: bool) -> Result<(), String> {
         "depthcmp" => &AB_DEPTHCMP,
         "hold" => &AB_HOLD,
         "recpar" => &AB_REC_PAR,
+        "walkhelps" => &AB_WALK_HELPS,
         "lookearly" => &AB_LOOK_EARLY,
         "splitflat" => &AB_SPLIT_FLAT,
         "bytesfirst" => &AB_BYTES_FIRST,
@@ -3802,6 +3803,9 @@ pub(super) fn take_runs_of(prog: &Prog, kind: u8, pre: &super::shadow::PreRec) -
 /// `native set recpar 0|1`: the records written by two workers (`shadow::rec_par_on`, 2 as
 /// `DS_NATIVE_REC_PAR` says: on unless it is 0).
 pub static AB_REC_PAR: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+/// `native set walkhelps` (`shadow::walk_helps`, on by default): the walk writes a waiting
+/// chunk's records while the records' workers are behind.
+pub static AB_WALK_HELPS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
 
 /// `native set skipprogs 0|1` (a bound, off by default, the picture wrong while on): the
 /// pre-walk drops the draws and dispatches of the programs `DS_NATIVE_SKIP_PROGS` names
@@ -17384,6 +17388,13 @@ impl Run {
                         let mut more = format!(", the walk {:.2} ms a flip (its commands {:.2}, its waits for the records' lists {:.2})", wkd[0] as f64 / 1e6 / n as f64, wkd[1] as f64 / 1e6 / n as f64, wkd[2] as f64 / 1e6 / n as f64);
                         if dropped > 0 {
                             more += &format!(", {:.0} commands a flip dropped by skipprogs", dropped as f64 / n as f64);
+                        }
+                        {
+                            // (`native set walkhelps`: the chunks whose records the walk wrote, so far.)
+                            let ww = [super::shadow::WALK_WROTE[0].load(Ordering::Relaxed), super::shadow::WALK_WROTE[1].load(Ordering::Relaxed)];
+                            if ww[0] > 0 {
+                                more += &format!(", the walk's own records so far {} chunks in {:.1} ms", ww[0], ww[1] as f64 / 1e6);
+                            }
                         }
                         if lo > 0 {
                             more += &format!(", {:.0} ops' load words a flip left out by skiploads", lo as f64 / n as f64);

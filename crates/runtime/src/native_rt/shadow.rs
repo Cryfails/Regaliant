@@ -825,6 +825,8 @@ static CHUNK_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new
 static CHUNKS_AHEAD: Mutex<(u64, std::collections::BTreeMap<u64, (u64, Vec<PreCmd>, bool)>)> = Mutex::new((0, std::collections::BTreeMap::new()));
 
 /// The walk's next chunk in the pre-walk's order (`CHUNKS_AHEAD`): (submission, chunk, last).
+/// With `walk_helps`, a chunk the records' workers have not begun is written by the walk itself
+/// while the one it needs is not done (`walk_writes`).
 fn next_chunk(rx: &std::sync::mpsc::Receiver<(u64, u64, Vec<PreCmd>, bool)>) -> Option<(u64, Vec<PreCmd>, bool)> {
     let mut g = CHUNKS_AHEAD.lock();
     loop {
@@ -833,7 +835,20 @@ fn next_chunk(rx: &std::sync::mpsc::Receiver<(u64, u64, Vec<PreCmd>, bool)>) -> 
             g.0 += 1;
             return Some(c);
         }
-        let (n, s, chunk, last) = rx.recv().ok()?;
+        // (Only while the workers are behind by more than the chunks they hold: at window 2's
+        // spot, where the walk sets the pace, a chunk taken at each short wait cost it more than
+        // the waits, -0.5%, wh2 -075200.)
+        let behind = CHUNK_N.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(next + g.1.len() as u64);
+        let got = match rx.try_recv() {
+            Ok(c) => Some(c),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => return None,
+            Err(std::sync::mpsc::TryRecvError::Empty) if behind >= WALK_HELP_BEHIND => walk_writes(),
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+        };
+        let (n, s, chunk, last) = match got {
+            Some(c) => c,
+            None => rx.recv().ok()?,
+        };
         if n == next {
             g.0 += 1;
             return Some((s, chunk, last));
@@ -920,6 +935,92 @@ fn rec_par_on() -> bool {
 /// records written in order, each submission's last record of each kind given out again as the
 /// pre-walk gives it (`pre_record_rec`). A chunk after one the other worker took begins its runs
 /// and last records afresh, so a run's members always follow their first in the walk's order.
+/// `native set walkhelps 0|1` (on by default, `DS_NATIVE_WALK_HELPS=0` off; section 10 step 4):
+/// the walk, waiting for its next chunk's records while the workers are behind
+/// (`WALK_HELP_BEHIND`), writes those of a chunk the records' workers have not begun itself
+/// (`walk_writes`), on its own core. At the save's place it waited ~2.4 ms a flip for them, most
+/// of it in part B, and more workers on the shared cores had cost the other stages more than
+/// they gave (NATIVE-TRIED.md). +0.7% there (wh1 -074725, wh4 -080119), the same at window 2's
+/// spot (wh3 -075733; NATIVE-FINDINGS.md 2026-12-10).
+fn walk_helps() -> bool {
+    ::native::exec::ab(&super::exec::AB_WALK_HELPS, || std::env::var("DS_NATIVE_WALK_HELPS").ok().as_deref() != Some("0"))
+}
+
+/// The chunks the pre-walk has handed on past the walk's next before the walk writes one itself
+/// (`walk_helps`): the two the workers hold and two more waiting.
+const WALK_HELP_BEHIND: u64 = 4;
+
+/// The chunks the walk wrote itself (`walk_writes`): count and nanoseconds.
+pub(super) static WALK_WROTE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+thread_local! {
+    /// The walk's own records' state for `walk_writes`: its writer's state, the submission and
+    /// the number of the last chunk it wrote.
+    static WALK_PS: std::cell::RefCell<Option<(PreState, u64, u64)>> = const { std::cell::RefCell::new(None) };
+    /// The time `walk_writes` took since the walk last asked (`take_walk_wrote_ns`).
+    static WALK_WROTE_NS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The nanoseconds the walk spent writing records since it last asked (not a wait for its lists).
+pub(super) fn take_walk_wrote_ns() -> u64 {
+    WALK_WROTE_NS.with(|c| c.replace(0))
+}
+
+/// One chunk the records' workers have not begun, its records written on the walk's thread as a
+/// worker writes them (`rec_thread`, without its diagnoses), or none to take.
+fn walk_writes() -> Option<(u64, u64, Vec<PreCmd>, bool)> {
+    use std::sync::atomic::Ordering;
+    if !walk_helps() || !rec_thread_on() || rec_census_on() || rec_wait_on() {
+        return None;
+    }
+    let got = {
+        let rx = rec_chunks().1.try_lock()?;
+        rx.try_recv().ok()?
+    };
+    let t = super::exec::Tick::now();
+    let (n, s, mut chunk, last) = got;
+    WALK_PS.with(|w| {
+        let mut w = w.borrow_mut();
+        let (ps, seq, prev_n) = w.get_or_insert_with(|| {
+            let mut ps = PreState { records: true, list_on: true, ..Default::default() };
+            ps.tpl_links.reserve(4096);
+            ps.member_vary.reserve(4096);
+            (ps, u64::MAX, u64::MAX)
+        });
+        if s != *seq || n != prev_n.wrapping_add(1) {
+            *seq = s;
+            ps.last = Default::default();
+            ps.run = Default::default();
+        }
+        *prev_n = n;
+        let mut flip = false;
+        for c in chunk.iter_mut() {
+            match c {
+                PreCmd::Dispatch { stage, .. } => rec_fill(ps, stage),
+                PreCmd::Draw { stages, .. } | PreCmd::DrawRaw { stages, .. } => {
+                    for st in stages.iter_mut() {
+                        rec_fill(ps, st);
+                    }
+                }
+                PreCmd::Flip { .. } => {
+                    flip = true;
+                    ps.flips += 1;
+                }
+                _ => {}
+            }
+        }
+        if flip {
+            stamp_flips(&mut chunk, 1);
+        }
+        ps.cost.clear();
+    });
+    let ns = t.elapsed().as_nanos() as u64;
+    WALK_WROTE[0].fetch_add(1, Ordering::Relaxed);
+    WALK_WROTE[1].fetch_add(ns, Ordering::Relaxed);
+    WALK_WROTE_NS.with(|c| c.set(c.get() + ns));
+    Some((n, s, chunk, last))
+}
+
 fn rec_thread(worker: usize) {
     use std::sync::atomic::Ordering;
     crate::thread::pin_native();
@@ -4543,7 +4644,7 @@ fn submit_locked(g: &mut Option<State>, queue: u32, buffers: &[(u64, u32)]) {
         loop {
             let t = Instant::now();
             let Some((s, chunk, last)) = next_chunk(&rx) else { break };
-            let waited = t.elapsed();
+            let waited = t.elapsed().saturating_sub(std::time::Duration::from_nanos(take_walk_wrote_ns()));
             if waited > std::time::Duration::from_micros(20) {
                 LIST_WAITS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 LIST_WAITS[1].fetch_add(waited.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);

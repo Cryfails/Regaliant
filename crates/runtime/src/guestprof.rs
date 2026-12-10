@@ -107,6 +107,11 @@ fn sampler() {
             if t != 0 {
                 threads.push((t, "native-imports".to_string()));
             }
+            // (The recording worker, the submission thread and the other native threads placed
+            // by `thread::pin_native`.)
+            if let Some(v) = crate::thread::NATIVE_OTHERS.try_lock() {
+                threads.extend(v.iter().cloned());
+            }
         }
         let mut samples: Vec<(String, String, u64)> = Vec::with_capacity(threads.len());
         for (tid, name) in threads {

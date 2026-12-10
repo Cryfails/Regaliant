@@ -217,12 +217,20 @@ pub fn pin_native() {
             }
             live
         });
+        if matches!(name.as_str(), "native-record" | "native-submit" | "native-guest" | "native-snaps" | "native-grave") {
+            NATIVE_OTHERS.lock().push((unsafe { GetCurrentThreadId() }, name.clone()));
+        }
         v.push((h as usize, name));
     }
 }
 
 /// The native threads `pin_native` placed: a handle of each and its name (`walk_core`).
 static NATIVE_PINNED: Mutex<Vec<(usize, String)>> = Mutex::new(Vec::new());
+
+/// The native threads `pin_native` placed whose names the guest profiler does not list itself
+/// (`guestprof`, `DS_PROFILE_EXEC=1`): their host thread ids and names, the recording worker's
+/// and the submission thread's among them.
+pub static NATIVE_OTHERS: Mutex<Vec<(u32, String)>> = Mutex::new(Vec::new());
 
 /// The walk's core (`walk_core`) while it has one: its logical CPUs; 0 none.
 static WALK_CORE: AtomicU64 = AtomicU64::new(0);

@@ -35,47 +35,13 @@ const OUTPUT_RESOLUTION: u32 = 1;
 /// Only with `tune uncapped_hz` 0 (on the display's grid); otherwise that switch's rate (1000) on the
 /// vblank thread's own timer.
 pub const UNCAPPED_HZ: f64 = 240.0;
-/// Dynamic range values of the output status: SDR, and HDR (HDR10).
-const RANGE_SDR: u32 = 1;
-const RANGE_HDR: u32 = 2;
+mod answers;
+pub mod names;
+mod range;
+#[cfg(test)]
+mod tests;
 
-/// The dynamic range reported to the title: HDR while the window's monitor is in Windows' HDR
-/// mode (checked at most every 2 s), else SDR; `DS_HDR_STATUS=<n>` reports `n` (tests).
-pub fn dynamic_range() -> u32 {
-    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-    static FORCED: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
-    if let Some(v) = *FORCED.get_or_init(|| std::env::var("DS_HDR_STATUS").ok().and_then(|v| v.trim().parse().ok())) {
-        // (Tests: the PC tab's HDR Off still reports SDR.)
-        return if crate::pcsettings::hdr_allowed() { v } else { RANGE_SDR };
-    }
-    static LAST: AtomicU32 = AtomicU32::new(RANGE_SDR);
-    static CHECKED_MS: AtomicU64 = AtomicU64::new(0);
-    let now = crate::log::elapsed_ms() as u64;
-    let at = CHECKED_MS.load(Ordering::Relaxed);
-    if at == 0 || now.saturating_sub(at) >= 2000 {
-        CHECKED_MS.store(now.max(1), Ordering::Relaxed);
-        let monitor = crate::gpu::vk::window::current_monitor();
-        let hdr = crate::pcsettings::hdr_allowed() && monitor.as_ref().and_then(|(_, dev)| crate::display::hdr_now(dev)).is_some();
-        let v = if hdr { RANGE_HDR } else { RANGE_SDR };
-        // The monitor's signal as Windows drives it, logged when it changes (a washed-out
-        // picture can be a YCbCr or limited signal the driver chose for a mode).
-        if let Some((_, dev)) = monitor {
-            static SIGNAL: parking_lot::Mutex<Option<(String, &'static str, u32)>> = parking_lot::Mutex::new(None);
-            if let Some((enc, bits)) = dsconfig::display::signal(&dev) {
-                let mut g = SIGNAL.lock();
-                if g.as_ref() != Some(&(dev.clone(), enc, bits)) {
-                    crate::info!("display: {dev} receives {enc} at {bits} bits per channel");
-                    *g = Some((dev, enc, bits));
-                }
-            }
-        }
-        if LAST.swap(v, Ordering::Relaxed) != v || at == 0 {
-            crate::info!("videoout: output reported as {}", if hdr { "HDR" } else { "SDR" });
-        }
-        return v;
-    }
-    LAST.load(Ordering::Relaxed)
-}
+pub use range::dynamic_range;
 const REFRESH_59_94HZ: u64 = 3;
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -623,150 +589,31 @@ unsafe fn read_attr(attr: *const u8) -> BufferAttr {
 
 sysv! {
     fn sceVideoOutOpen(user: i32, bus: i32, index: i32, param: *const u8) -> i32 {
-        if bus != 0 { return ERR_INVALID_VALUE; }
-        let mut g = PORT.lock();
-        if g.is_some() { return ERR_RESOURCE_BUSY; }
-        static NEXT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let generation = if crate::gpu::native_observe::boot_level() != 0
-            || crate::gpu::flightrec::measurement_owned_by(crate::gpu::flightrec::MeasurementOwner::NativePass)
-        {
-            NEXT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        } else {
-            0
-        };
-        *g = Some(Port::new(generation));
-        drop(g);
+        if let Err(e) = answers::make_port(bus) { return e; }
         crate::thread::spawn_host("vblank", 1 << 20, Box::new(vblank_thread)).expect("vblank thread");
         crate::info!("sceVideoOutOpen -> 1");
         1
     }
-    fn sceVideoOutClose(h: i32) -> i32 { port(h, |_| 0).unwrap_or_else(|e| e) }
-    fn sceVideoOutSetFlipRate(h: i32, rate: i32) -> i32 {
-        port(h, |p| {
-            p.flip_rate = rate.clamp(0, 2) as u32;
-            crate::info!("sceVideoOutSetFlipRate({rate})");
-            0
-        }).unwrap_or_else(|e| e)
-    }
-    fn sceVideoOutColorSettingsSetGamma_(settings: *mut f32, gamma: f32, size: u64) -> i32 {
-        if settings.is_null() { return ERR_INVALID_ADDRESS; }
-        if !(0.1..=2.0).contains(&gamma) { return ERR_INVALID_VALUE; }
-        *settings = gamma;
-        0
-    }
-    fn sceVideoOutAdjustColor_(h: i32, settings: *const f32, size: u64) -> i32 {
-        if settings.is_null() { return ERR_INVALID_ADDRESS; }
-        let gamma = *settings;
-        port(h, |p| {
-            p.gamma = gamma;
-            crate::info!("sceVideoOutAdjustColor: gamma {gamma} (recorded; not applied to presentation yet)");
-            0
-        }).unwrap_or_else(|e| e)
-    }
-    fn sceVideoOutGetOutputStatus(h: i32, st: *mut u8) -> i32 {
-        if st.is_null() { return ERR_INVALID_ADDRESS; }
-        port(h, |_| {
-            std::ptr::write_bytes(st, 0, 0x30);
-            *(st as *mut u32) = OUTPUT_RESOLUTION;
-            *(st.add(4) as *mut u32) = dynamic_range();
-            *(st.add(8) as *mut u64) = REFRESH_59_94HZ;
-            0
-        }).unwrap_or_else(|e| e)
-    }
+    fn sceVideoOutClose(h: i32) -> i32 { answers::close(h) }
+    fn sceVideoOutSetFlipRate(h: i32, rate: i32) -> i32 { answers::set_flip_rate(h, rate) }
+    fn sceVideoOutColorSettingsSetGamma_(settings: *mut f32, gamma: f32, size: u64) -> i32 { answers::set_gamma(settings, gamma) }
+    fn sceVideoOutAdjustColor_(h: i32, settings: *const f32, size: u64) -> i32 { answers::adjust_color(h, settings) }
+    fn sceVideoOutGetOutputStatus(h: i32, st: *mut u8) -> i32 { answers::output_status(h, st, dynamic_range()) }
     fn sceVideoOutSetBufferAttribute2(attr: *mut u8, pixel_format: u64, tiling: u32, width: u32, height: u32, option: u64, dcc_control: u32, dcc_clear: u64) {
-        if attr.is_null() { return; }
-        std::ptr::write_bytes(attr, 0, 0x50);
-        *(attr.add(0x04) as *mut u32) = tiling;
-        *(attr.add(0x08) as *mut u32) = 0; // aspect ratio 16:9
-        *(attr.add(0x0C) as *mut u32) = width;
-        *(attr.add(0x10) as *mut u32) = height;
-        *(attr.add(0x14) as *mut u32) = width; // pitch in pixels
-        *(attr.add(0x18) as *mut u64) = option;
-        *(attr.add(0x20) as *mut u64) = pixel_format;
-        *(attr.add(0x28) as *mut u64) = dcc_clear;
-        *(attr.add(0x30) as *mut u32) = dcc_control;
+        answers::set_buffer_attribute(attr, pixel_format, tiling, width, height, option, dcc_control, dcc_clear)
     }
     fn sceVideoOutRegisterBuffers2(h: i32, set: i32, start: i32, bufs: *const u64, num: i32, attr: *const u8, category: i32, option: u64) -> i32 {
-        if bufs.is_null() || attr.is_null() { return ERR_INVALID_ADDRESS; }
-        if !(0..16).contains(&set) || start < 0 || num <= 0 || start + num > 16 { return ERR_INVALID_INDEX; }
-        let a = read_attr(attr);
-        port(h, |p| {
-            p.sets[set as usize] = Some(a);
-            let mut addrs = Vec::new();
-            for i in 0..num as usize {
-                // SceVideoOutBuffers entries: {data, metadata, reserved[2]}
-                // (32 bytes; the title fills them at eboot+0x90a99b/0x90a9c6).
-                let data = *bufs.add(i * 4);
-                let meta = *bufs.add(i * 4 + 1);
-                p.buffers[start as usize + i] = Some(DisplayBuffer { addr: data, metadata: meta, set });
-                addrs.push((data, meta));
-            }
-            crate::info!(
-                "sceVideoOutRegisterBuffers2 set {set} [{start}..{}) {}x{} pitch {} format {:#x} tiling {} option {:#x} dcc {:#x} category {category} buffers {:x?}",
-                start + num, a.width, a.height, a.pitch, a.pixel_format, a.tiling, a.option, a.dcc_control, addrs
-            );
-            0
-        }).unwrap_or_else(|e| e)
+        answers::register_buffers(h, set, start, bufs, num, attr, category, option)
     }
     fn sceVideoOutSubmitChangeBufferAttribute2(h: i32, set: i32, attr: *const u8, option: u64) -> i32 {
-        if attr.is_null() { return ERR_INVALID_ADDRESS; }
-        if !(0..16).contains(&set) { return ERR_INVALID_INDEX; }
-        let a = read_attr(attr);
-        port(h, |p| {
-            p.sets[set as usize] = Some(a);
-            crate::info!("sceVideoOutSubmitChangeBufferAttribute2 set {set}: {}x{} format {:#x}", a.width, a.height, a.pixel_format);
-            0
-        }).unwrap_or_else(|e| e)
+        answers::submit_change_attribute(h, set, attr, option)
     }
-    fn sceVideoOutUnregisterBuffers(h: i32, set: i32) -> i32 {
-        if !(0..16).contains(&set) { return ERR_INVALID_INDEX; }
-        port(h, |p| {
-            p.sets[set as usize] = None;
-            for b in p.buffers.iter_mut() {
-                if b.is_some_and(|x| x.set == set) { *b = None; }
-            }
-            0
-        }).unwrap_or_else(|e| e)
-    }
-    fn sceVideoOutSubmitFlip(h: i32, index: i32, mode: u32, arg: i64) -> i32 {
-        submit_flip(h, index, arg)
-    }
-    fn sceVideoOutIsFlipPending(h: i32) -> i32 {
-        let _c = crate::hle::waitcensus::scope(crate::gpu::flightrec::GK_FLIP, || "flip pending poll".into(), 0);
-        port(h, |p| p.pending.len() as i32).unwrap_or_else(|e| e)
-    }
-    fn sceVideoOutWaitVblank(h: i32) -> i32 {
-        if h != 1 { return ERR_INVALID_HANDLE; }
-        let _c = crate::hle::waitcensus::scope(crate::gpu::flightrec::GK_FLIP, || "wait vblank".into(), 0);
-        let mut g = PORT.lock();
-        let Some(start) = g.as_ref().map(|p| p.vblanks) else { return ERR_INVALID_HANDLE };
-        while g.as_ref().is_some_and(|p| p.vblanks == start) {
-            VBLANK_CV.wait_for(&mut g, Duration::from_millis(50));
-        }
-        0
-    }
-    fn sceVideoOutGetFlipStatus(h: i32, st: *mut u8) -> i32 {
-        if st.is_null() { return ERR_INVALID_ADDRESS; }
-        let _c = crate::hle::waitcensus::scope(crate::gpu::flightrec::GK_FLIP, || "flip status poll".into(), 0);
-        port(h, |p| {
-            std::ptr::write_bytes(st, 0, 0x88);
-            *(st as *mut u64) = p.count;
-            *(st.add(0x08) as *mut u64) = p.process_time;
-            *(st.add(0x18) as *mut i64) = p.flip_arg;
-            *(st.add(0x28) as *mut u64) = p.tsc;
-            *(st.add(0x30) as *mut i32) = 0; // gcQueueNum
-            *(st.add(0x34) as *mut i32) = p.pending.len() as i32;
-            *(st.add(0x38) as *mut i32) = p.current;
-            *(st.add(0x40) as *mut u64) = p.submit_tsc;
-            0
-        }).unwrap_or_else(|e| e)
-    }
-    fn sceVideoOutSetWindowModeMargins(h: i32, top: i32, bottom: i32) -> i32 {
-        port(h, |_| {
-            crate::info!("sceVideoOutSetWindowModeMargins(top {top}, bottom {bottom}) (recorded only)");
-            0
-        }).unwrap_or_else(|e| e)
-    }
+    fn sceVideoOutUnregisterBuffers(h: i32, set: i32) -> i32 { answers::unregister_buffers(h, set) }
+    fn sceVideoOutSubmitFlip(h: i32, index: i32, mode: u32, arg: i64) -> i32 { answers::submit_flip_call(h, index, mode, arg) }
+    fn sceVideoOutIsFlipPending(h: i32) -> i32 { answers::is_flip_pending(h) }
+    fn sceVideoOutWaitVblank(h: i32) -> i32 { answers::wait_vblank(h) }
+    fn sceVideoOutGetFlipStatus(h: i32, st: *mut u8) -> i32 { answers::get_flip_status(h, st) }
+    fn sceVideoOutSetWindowModeMargins(h: i32, top: i32, bottom: i32) -> i32 { answers::set_window_mode_margins(h, top, bottom) }
 }
 
 pub fn register(r: &mut Registry) {
@@ -1020,6 +867,7 @@ mod receipt_tests {
                 *PORT.lock() = None;
             }
         }
+        let _serial = super::tests::PORT_LOCK.lock();
         let _reset = ResetPort;
         let mut p = Port::new(7);
         p.count = 500;

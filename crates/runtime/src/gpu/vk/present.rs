@@ -552,7 +552,9 @@ unsafe fn create_swapchain(p: &mut Presenter) -> Result<(), String> {
     let c = ctx();
     unsafe {
         let caps = c.surface_i.get_physical_device_surface_capabilities(c.pdev, p.surface).map_err(|e| format!("surface caps: {e}"))?;
-        let formats = c.surface_i.get_physical_device_surface_formats(c.pdev, p.surface).map_err(|e| format!("surface formats: {e}"))?;
+        let formats = c.surface_i.get_physical_device_surface_formats(c.pdev, p.surface);
+        crate::gpu::native_frame::livepresent::spaces::record(formats.as_deref().map_err(|e| *e));
+        let formats = formats.map_err(|e| format!("surface formats: {e}"))?;
         {
             // (Once: the formats and color spaces the display offers; HDR10's appear while
             // Windows' HDR is on for it.)

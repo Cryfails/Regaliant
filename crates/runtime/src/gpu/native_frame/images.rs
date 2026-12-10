@@ -167,10 +167,15 @@ pub mod name {
     /// write over it, with no order between them (the arena's written set holds no stamps and the arena holds no image writes), so the
     /// device's copy of the memory is not the one true contents.
     pub const IMAGE_TWO_HOMES: &str = "image_two_homes";
-    /// A buffer reader meets memory whose newest bytes are an image's, and the image's guest-layout bytes cannot be given exactly: the
-    /// memory is DCC, HTILE, FMASK/CMASK or MSAA-metadata compressed and no recorded decompress made it plain (the console's compressor
-    /// produced those bytes; the engine cannot reproduce them).
+    /// A buffer reader meets memory whose newest bytes cannot be given as the image's plain guest-layout bytes: FMASK/CMASK or DCC/HTILE
+    /// memory the save holds with no image of the store over it (no image, so no plain contents), a layer of a DCC or HTILE surface whose
+    /// bytes are in part newer buffer writes (the game's own bytes over the compressed memory), or bytes the game wrote over a compressed
+    /// surface that a use would take as texels (`refill.rs`: the console's compressed bytes, which the engine does not decode).
     pub const IMAGE_GUEST_BYTES_COMPRESSED: &str = "image_guest_bytes_compressed";
+    /// A buffer reader meets a DCC or HTILE surface whose newest bytes are the engine's own image: the engine keeps no compression, so the
+    /// image's plain guest-layout bytes are given as for an uncompressed surface (census row: layers served; best evidence, G391: PAL and
+    /// Mesa decompress before a raw access, the DCC encoding is not public).
+    pub const IMAGE_GUEST_BYTES_COMPRESSED_AS_PLAIN: &str = "image_guest_bytes_compressed_as_plain";
     /// A buffer reader meets memory the save names GPU-image memory (`gpu_image_contents`, a target's contents) at a base no image of the
     /// store covers yet, so no layout (swizzle, pitch, mip chain) says where its texels lie: the save's `gimg` lines carry none.
     pub const IMAGE_GUEST_LAYOUT_UNKNOWN: &str = "image_guest_layout_unknown";
@@ -1445,6 +1450,7 @@ impl ImageStore for NativeImages {
             (name::NOTED_T_RESOURCE_LEVEL_0_COMMANDS, self.rl_cmds.borrow().len() as u64),
             (name::NOTED_T_USES, self.rl_uses[1].get()),
             (name::FLOAT_DENORM32_DEVICE_CHOICE, self.float_left.len() as u64),
+            (name::IMAGE_GUEST_BYTES_COMPRESSED_AS_PLAIN, self.counts.plain()),
         ]
     }
 

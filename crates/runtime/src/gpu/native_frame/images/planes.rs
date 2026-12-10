@@ -698,7 +698,7 @@ impl NativeImages {
     /// A metadata clear establishes whole-image provenance only when it proves every aspect. The level ledger has no planes.
     /// `cleared`: None, the clear did not cover every aspect; Some((0, 0)), it wrote every byte of the image; Some((first,
     /// count)), it wrote every byte of those layers (the other layers keep what they held and their names).
-    fn after_meta_clear(&mut self, base: u64, cleared: Option<(u32, u32)>) {
+    pub(super) fn after_meta_clear(&mut self, base: u64, cleared: Option<(u32, u32)>) {
         let Some(e) = self.surfaces.get_mut(&base) else { return };
         let range = e.range;
         match cleared {

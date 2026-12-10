@@ -11,7 +11,12 @@
 //! (`Arena::gpu_written_newer`, `gpu_written_none_newer`). The image newer: sync. The arena newer: nothing (round 8's detile fill serves a
 //! later image read of those bytes). Neither orderable: `image_two_homes`. The engine's own registry of images (`surfaces`) gives the
 //! bounds, so an image made during the frame is found as one the save names is; the save's hole list is one more input (a hole base
-//! no image covers is `image_guest_layout_unknown`, or `image_guest_bytes_compressed` for DCC and HTILE).
+//! no image covers is `image_guest_layout_unknown`, or `image_guest_bytes_compressed` for DCC and HTILE: no image, so no plain contents).
+//!
+//! A DCC or HTILE surface (`Entry::compressed`) whose newest bytes are the engine's image is given like an uncompressed one: the engine
+//! keeps no compression, its image holds the plain contents, and a reader gets them in the guest layout (`image_guest_bytes_compressed_as_plain`
+//! counts the layers; best evidence, G391: PAL and Mesa decompress before raw access, the DCC encoding is not public). Cost: the same as
+//! an uncompressed sync, plus one flag test and one add per synced surface when the census tool asked.
 //!
 //! Cost. The queries are one sorted lookup per buffer reader (the registry's index is built again only when a surface came or went)
 //! and, for each surface that meets the range, per layer one walk of the arena's stamped writes inside the layer. A sync costs, per
@@ -51,6 +56,8 @@ pub(super) struct Counts {
     queries: [std::cell::Cell<u64>; 3],
     /// The layers asked about, by verdict: the arena's, the image's, refused.
     verdicts: [std::cell::Cell<u64>; 3],
+    /// The layers of compressed surfaces (`Entry::compressed`) a sync gave as plain guest-layout bytes (`image_guest_bytes_compressed_as_plain`).
+    plain: std::cell::Cell<u64>,
 }
 
 impl Counts {
@@ -68,6 +75,12 @@ impl Counts {
         for c in self.queries.iter().chain(self.verdicts.iter()) {
             c.set(0);
         }
+        self.plain.set(0);
+    }
+
+    /// The layers a sync gave as plain bytes of compressed surfaces this frame (the census row `image_guest_bytes_compressed_as_plain`).
+    pub(super) fn plain(&self) -> u64 {
+        self.plain.get()
     }
 
     /// Whether the counts are kept this frame.
@@ -209,8 +222,17 @@ impl NativeImages {
         if !arena.gpu_written_none_newer(lr, stamp) && arena.gpu_written_newer_pieces(lr, stamp).is_none() {
             return Verdict::Refuse(name::IMAGE_TWO_HOMES);
         }
-        // One compressed-surface rule (`dccflag.rs`): a surface whose start was proven or saved but whose use said compression is on is compressed too.
-        if e.compressed() {
+        // A compressed surface (`Entry::compressed`: DCC or HTILE, by the frame-start hole or by a use) is the engine's own plain image: the engine
+        // keeps no DCC or HTILE (a proven fast clear is a Vulkan clear of the image, `metaclear.rs`; draws and dispatches write texels), so the
+        // image holds the surface's contents in plain form, and its guest-layout bytes are given as for an uncompressed image, counted
+        // `image_guest_bytes_compressed_as_plain` (`sync_to_arena_of`). Sources: PAL and Mesa decompress (DCC decompress, HTILE expand, fast-clear
+        // eliminate) before any raw access to the memory of a compressed surface, so what a raw reader of that memory means to see is the plain
+        // contents; the DCC block encoding is not public, so the console's compressed bytes are not made. A recorded decompress or any buffer
+        // write that covers the layer leaves the arena's bytes the memory's (the checks above). Contents nothing proved stay refused below
+        // (`ledger.unproven`: the frame-start hole is a named hole until a command wrote every texel).
+        // What stays refused here: buffer writes newer than the image's over only part of the layer. Those bytes are the game's own writes over
+        // the compressed memory, which cannot be said to be plain, so the layer is no mix of the image's plain bytes and them.
+        if e.compressed() && !arena.gpu_written_none_newer(lr, stamp) {
             return Verdict::Refuse(name::IMAGE_GUEST_BYTES_COMPRESSED);
         }
         if e.made == Made::Depth || e.aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL) {
@@ -508,6 +530,7 @@ impl NativeImages {
         let mut bytes = 0u64;
         for cp in &copies {
             n_layers += cp.layers.len() as u64;
+            self.note_plain_synced(cp.base, cp.layers.len() as u64);
             bytes += cp.layers.iter().map(|l| l.0.len).sum::<u64>();
             // The save's hole at the surface's base describes the bytes the device no longer holds there, once its first layer is the image's.
             if cp.first_layer {
@@ -518,6 +541,14 @@ impl NativeImages {
         self.syncs[1] += n_layers;
         self.syncs[2] += bytes;
         Ok(copies.len() as u32)
+    }
+
+    /// `layers` layers of the surface at `base` went out as guest bytes: a compressed surface's are counted `image_guest_bytes_compressed_as_plain`,
+    /// only when the census tool asked (one flag test, and one lookup and one add then).
+    fn note_plain_synced(&self, base: u64, layers: u64) {
+        if self.counts.on && self.surfaces.get(&base).is_some_and(|e| e.compressed()) {
+            self.counts.plain.set(self.counts.plain.get() + layers);
+        }
     }
 
     /// The frame's sync line for the census (`ImageStore::fill_notes`).
@@ -832,18 +863,10 @@ mod tests {
         done(s);
     }
 
-    /// What the engine cannot give exactly is refused by name: compressed (DCC or HTILE metadata on), depth, and contents nothing proved.
+    /// What the engine cannot give exactly is refused by name: depth, a format it converted, and contents nothing proved (a compressed surface is
+    /// given as plain bytes, see `a_compressed_surface_is_given_as_plain_guest_bytes`).
     #[test]
     fn what_cannot_be_given_exactly_is_refused_by_name() {
-        let (mut s, a, ss) = store(|e| e.metadata = true);
-        s.ledger.record_levels(BASE, 0, 2, (0, 2));
-        assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Refuse(name::IMAGE_GUEST_BYTES_COMPRESSED); 2]);
-        let all = GuestRange { base: BASE, len: 2 * ss };
-        assert_eq!(s.guest_sync_refusal_of(&a, all), Some(name::IMAGE_GUEST_BYTES_COMPRESSED));
-        let (mut rec, mut sink) = (NoteRecorder::default(), Sink);
-        assert_eq!(s.sync_to_arena_of(&mut Io { arena: &a, rec: &mut rec, holes: &mut sink }, all), Err(name::IMAGE_GUEST_BYTES_COMPRESSED));
-        assert!(rec.0.is_empty(), "nothing is recorded for a refused sync: {:?}", rec.0);
-        done(s);
         let (mut s, a, ss) = store(|e| e.aspect = vk::ImageAspectFlags::DEPTH);
         s.ledger.record_levels(BASE, 0, 2, (0, 2));
         assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Refuse(name::IMAGE_GUEST_DEPTH_UNSERVED); 2]);
@@ -865,42 +888,153 @@ mod tests {
         done(s);
     }
 
-    /// The compression flag a use set (`Entry::dcc`) is compressed like the frame-start hole (`Entry::metadata`), whatever the start was
-    /// (proven or saved: `metadata` false): every layer is refused `image_guest_bytes_compressed`, the sync of the range too, and nothing
-    /// is recorded. A plain surface (neither) is given as before.
+    /// The `image_guest_bytes_compressed_as_plain` rule (cgimgguestcomp, BEST.md decision 7): a surface the engine holds compressed
+    /// (`Entry::compressed`: the frame-start hole `metadata`, the use's flag `dcc`, or both, whatever the start was) whose newest bytes are the
+    /// image's gives the image's plain guest-layout bytes, like an uncompressed one: every layer is the image's, no refusal, the sync
+    /// of the range is owed and is not refused by compression. The arena's newer writes are still the memory's (as for any surface).
     #[test]
-    fn a_surface_with_the_compression_flag_and_a_proven_start_is_refused_like_one_with_metadata() {
+    fn a_compressed_surface_is_given_as_plain_guest_bytes() {
+        // Each form of the flag: the frame-start hole alone, the use's flag alone (a proven start), the saved start with the flag, both.
+        let forms: [(&str, fn(&mut Entry)); 4] = [
+            ("metadata", |e| e.metadata = true),
+            ("dcc", |e| e.dcc = true),
+            ("dcc over a saved start", |e| {
+                e.dcc = true;
+                e.saved_gpu = true;
+            }),
+            ("both", |e| {
+                e.dcc = true;
+                e.metadata = true;
+            }),
+        ];
+        for (what, edit) in forms {
+            let (mut s, a, ss) = store(edit);
+            assert!(s.surfaces[&BASE].compressed(), "{what}");
+            s.ledger.record_levels(BASE, 0, 2, (0, 2));
+            assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Image; 2], "{what}");
+            let all = GuestRange { base: BASE, len: 2 * ss };
+            assert_eq!(s.guest_sync_refusal_of(&a, all), None, "{what}");
+            assert!(s.guest_sync_owed_of(&a, all), "{what}: the image is newest, a sync is owed");
+            // A pointer inside a layer is served by the sync, not cut (it was cut by the refusal).
+            assert_eq!(s.guest_cut_of(&a, BASE - 0x1000), Some(BASE), "{what}");
+            assert_eq!(s.guest_cut_of(&a, BASE + ss + 0x100), None, "{what}");
+            // (`sync_to_arena_of` itself is run on a device by `a_synced_image_equals_tile_mip_on_the_device`, for each form of the flag.)
+            done(s);
+        }
+        // The arena's newer writes over the whole layer are the memory's whatever the flag says (a recorded decompress is such a write).
         let (s, a, ss) = store(|e| {
             e.dcc = true;
             e.saved_gpu = true;
         });
-        assert!(!s.surfaces[&BASE].metadata);
         a.w.add(BASE, BASE + 2 * ss);
-        // The arena's writes are newer: the arena's bytes are the memory's, whatever the flag says.
         assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Arena; 2]);
         done(s);
-        // The image holds the newest bytes (a command wrote them): the flag refuses, as `metadata` does.
-        let (mut s, a, ss) = store(|e| e.dcc = true);
-        s.ledger.record_levels(BASE, 0, 2, (0, 2));
-        assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Refuse(name::IMAGE_GUEST_BYTES_COMPRESSED); 2]);
-        let all = GuestRange { base: BASE, len: 2 * ss };
-        assert_eq!(s.guest_sync_refusal_of(&a, all), Some(name::IMAGE_GUEST_BYTES_COMPRESSED));
-        let (mut rec, mut sink) = (NoteRecorder::default(), Sink);
-        assert_eq!(s.sync_to_arena_of(&mut Io { arena: &a, rec: &mut rec, holes: &mut sink }, all), Err(name::IMAGE_GUEST_BYTES_COMPRESSED));
-        assert!(rec.0.is_empty(), "nothing is recorded for a refused sync: {:?}", rec.0);
-        done(s);
-        // Both set: the same refusal. Neither set (must change nothing): the layers are the image's, as before.
+        // The fast-clear value: a proven fill of the metadata is a clear of the engine's own image (`metaclear.rs`, `after_meta_clear`), which is
+        // the image's newest write: the surface that held a frame-start hole (`created_holes`, pending) is given only once the clear wrote it.
         let (mut s, a, ss) = store(|e| {
+            e.metadata = true;
+            e.created_holes = true;
+            e.pending = vec![hole::IMAGE_CONTENTS_UNPROVEN.to_string()];
+            e.native_made = true;
+        });
+        assert!(matches!(verdicts(&s, &a, ss)[0], Verdict::Refuse(n) if n != name::IMAGE_GUEST_BYTES_COMPRESSED), "before the clear: the hole, by its own name");
+        s.after_meta_clear(BASE, Some((0, 0)));
+        assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Image; 2], "after the proven clear: the image's clear value, as plain bytes");
+        done(s);
+        // A clear of only the first layer: that layer is given, the other keeps its hole.
+        let (mut s, a, ss) = store(|e| {
+            e.metadata = true;
+            e.created_holes = true;
+            e.pending = vec![hole::IMAGE_CONTENTS_UNPROVEN.to_string()];
+            e.native_made = true;
+        });
+        s.after_meta_clear(BASE, Some((0, 1)));
+        let v = verdicts(&s, &a, ss);
+        assert_eq!(v[0], Verdict::Image);
+        assert!(matches!(v[1], Verdict::Refuse(n) if n != name::IMAGE_GUEST_BYTES_COMPRESSED), "{:?}", v[1]);
+        done(s);
+    }
+
+    /// What stays refused for a compressed surface, each by name: contents nothing proved (the frame-start hole until a command wrote every
+    /// texel, by the hole's own name), a layer whose bytes are in part the game's newer buffer writes (no mix of plain image bytes and bytes
+    /// written over compressed memory), a depth (HTILE) surface (the engine gives colour only: `image_guest_depth_unserved`), and the save's
+    /// DCC or HTILE memory no image covers. A plain surface is given as before (must change nothing).
+    #[test]
+    fn a_compressed_surface_keeps_its_other_refusals_and_a_plain_one_is_unchanged() {
+        // Written in part only (the surface is made with its frame-start hole): the unwritten part is not bytes.
+        let (mut s, a, ss) = store(|e| {
+            e.metadata = true;
+            e.created_holes = true;
+        });
+        s.ledger.record_levels(BASE, 0, 1, (0, 2));
+        assert!(matches!(verdicts(&s, &a, ss)[0], Verdict::Refuse(n) if n != name::IMAGE_GUEST_BYTES_COMPRESSED));
+        // Levels never filled.
+        let (mut s2, a2, ss2) = store(|e| {
             e.dcc = true;
+            e.filled = (0, 0);
+        });
+        s2.ledger.record_levels(BASE, 0, 0, (0, 2));
+        assert_eq!(verdicts(&s2, &a2, ss2), vec![Verdict::Refuse(name::TEXTURE_VIEW_UNFILLED); 2]);
+        done(s);
+        done(s2);
+        // A buffer write newer than the image's over part of layer 0: the compressed surface is refused by compression, the plain one is given
+        // in the parts the image owns (must change nothing for it).
+        for (compressed, want) in [(true, Verdict::Refuse(name::IMAGE_GUEST_BYTES_COMPRESSED)), (false, Verdict::Image)] {
+            let (mut s, a, ss) = store(|e| e.dcc = compressed);
+            s.ledger.record_levels(BASE, 0, 2, (0, 2));
+            a.w.add(BASE + ss / 4, BASE + ss / 2);
+            let v = verdicts(&s, &a, ss);
+            assert_eq!(v[0], want, "compressed {compressed}");
+            assert_eq!(v[1], Verdict::Image, "compressed {compressed}: the other layer has no newer write");
+            done(s);
+        }
+        // A depth surface with HTILE is a depth image: the engine gives no depth guest bytes (its own name, not compression).
+        let (mut s, a, ss) = store(|e| {
+            e.aspect = vk::ImageAspectFlags::DEPTH;
             e.metadata = true;
         });
         s.ledger.record_levels(BASE, 0, 2, (0, 2));
-        assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Refuse(name::IMAGE_GUEST_BYTES_COMPRESSED); 2]);
+        assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Refuse(name::IMAGE_GUEST_DEPTH_UNSERVED); 2]);
         done(s);
+        // No image covers the save's DCC or HTILE memory: there are no plain contents to give.
+        let holes = vec![(GuestRange { base: BASE, len: 1 }, "target_dcc".to_string()), (GuestRange { base: BASE + 0x40000, len: 1 }, "target_htile".to_string())];
+        let s = NativeImages::new();
+        let a = Stamped::new(BASE, 0x80000, holes);
+        assert_eq!(s.guest_sync_refusal_of(&a, GuestRange { base: BASE, len: 0x1000 }), Some(name::IMAGE_GUEST_BYTES_COMPRESSED));
+        assert_eq!(s.guest_sync_refusal_of(&a, GuestRange { base: BASE + 0x40000, len: 0x1000 }), Some(name::IMAGE_GUEST_BYTES_COMPRESSED));
+        // Neither flag (must change nothing): the layers are the image's, the sync is owed and not refused.
         let (mut s, a, ss) = store(|_| {});
         s.ledger.record_levels(BASE, 0, 2, (0, 2));
         assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Image; 2]);
         assert_eq!(s.guest_sync_refusal_of(&a, GuestRange { base: BASE, len: 2 * ss }), None);
+        done(s);
+    }
+
+    /// The census row `image_guest_bytes_compressed_as_plain`: the layers of compressed surfaces a sync gave, counted only when the census
+    /// tool asked, from zero each frame, and never for a plain surface.
+    #[test]
+    fn the_plain_count_is_kept_only_when_asked_and_only_for_compressed_surfaces() {
+        let row = |s: &NativeImages| s.census_names().into_iter().find(|(n, _)| *n == name::IMAGE_GUEST_BYTES_COMPRESSED_AS_PLAIN).map(|(_, c)| c);
+        assert_eq!(name::IMAGE_GUEST_BYTES_COMPRESSED_AS_PLAIN, "image_guest_bytes_compressed_as_plain");
+        let (mut s, _a, _ss) = store(|e| e.dcc = true);
+        s.counts.on = false;
+        assert_eq!(row(&s), None, "not asked: no row");
+        s.note_plain_synced(BASE, 2);
+        assert_eq!(s.counts.plain(), 0, "not asked: nothing is added");
+        s.counts.on = true;
+        assert_eq!(row(&s), Some(0), "asked: the row is printed with its count");
+        s.note_plain_synced(BASE, 2);
+        s.note_plain_synced(BASE, 1);
+        assert_eq!(row(&s), Some(3));
+        s.counts.new_frame();
+        s.counts.on = true;
+        assert_eq!(row(&s), Some(0), "from zero each frame");
+        done(s);
+        // A plain surface adds nothing.
+        let (mut s, _a, _ss) = store(|_| {});
+        s.counts.on = true;
+        s.note_plain_synced(BASE, 2);
+        assert_eq!(row(&s), Some(0));
         done(s);
     }
 
@@ -1084,7 +1218,9 @@ mod tests {
             let ss = layout.slice_size;
             let mips = layout.mips.len() as u32;
             assert_eq!(u64::from(old::texel_bytes(vkf)), 1u64 << layout.elem_log2, "{name}: the test's format is the layout's element");
-            for source in 0..2 {
+            // (source of the image's bytes, compression the surface says: 0 none, 1 the use's flag, 2 the frame-start hole): the bytes given are the
+            // same plain bytes whatever the surface says (`image_guest_bytes_compressed_as_plain`).
+            for (source, flag) in [(0, 0), (1, 0), (0, 1), (0, 2), (1, 1)] {
                 if source == 1 && !saved_ok {
                     continue;
                 }
@@ -1201,13 +1337,17 @@ mod tests {
                 e.width = w;
                 e.height = h;
                 e.saved_gpu = source == 1;
+                e.dcc = flag == 1;
+                e.metadata = flag == 2;
+                s.counts.on = flag != 0;
                 s.surf_insert(BASE, e);
                 if source == 0 {
                     s.ledger.record_levels(BASE, 0, mips - 1, (0, layers));
                 }
                 let all = GuestRange { base: BASE, len: total };
                 // A buffer write newer than the image's over the middle of layer 0 (a recorded image write only): the sync leaves those bytes alone.
-                let kept = (source == 0).then(|| (ss / 4, ss / 2));
+                // (A compressed surface with such a write is refused by compression: no mix of plain image bytes and the game's bytes over compressed memory.)
+                let kept = (source == 0 && flag == 0).then(|| (ss / 4, ss / 2));
                 if let Some((lo, hi)) = kept {
                     dev.w.add(BASE + lo, BASE + hi);
                 }
@@ -1230,6 +1370,7 @@ mod tests {
                 assert!(dev.save_hole(all).is_none());
                 assert!(!s.guest_sync_owed_of(&dev, all), "{name} source {source}: the arena holds the newer bytes now: no second sync");
                 assert_eq!(s.syncs, [1, u64::from(layers), total]);
+                assert_eq!(s.counts.plain(), if flag != 0 { u64::from(layers) } else { 0 }, "{name} source {source} flag {flag}: the plain count");
                 s.surfaces.clear();
                 unsafe {
                     c.wait_idle();

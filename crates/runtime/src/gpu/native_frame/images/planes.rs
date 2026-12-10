@@ -507,7 +507,11 @@ impl NativeImages {
             skip_layers: old_layers.min(layers),
             prt_zero: false,
         };
-        if let Err(e) = self.create(io, plan) {
+        // A larger image over a sparse one carries its units' state: the old layers' binds are what they are (`sparse::make::carry_units`).
+        self.sparse.carry = self.sparse_units_of(old.sparse);
+        let made = self.create(io, plan);
+        self.sparse.carry = None;
+        if let Err(e) = made {
             self.surf_insert(base, old);
             return Err(e);
         }

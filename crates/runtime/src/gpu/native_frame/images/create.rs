@@ -61,17 +61,26 @@ impl NativeImages {
             Some(f) => ci.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(f),
             None => ci,
         };
-        let image = unsafe { c.device.create_image(&ci, None) }.map_err(|e| {
-            crate::warn!("native images: vkCreateImage {:?} {}x{} lv{} x{}: {e}", p.format, p.width, p.height, p.levels, p.layers);
-            name::IMAGE_CREATE
-        })?;
-        // Device-local memory from a block, or an allocation of its own where the device requires one (`memplace`).
-        let memory = match self.placer.bind_on(c, image) {
-            Ok(m) => m,
-            Err(e) => {
-                crate::warn!("native images: image memory: {e}");
-                unsafe { c.device.destroy_image(image, None) };
-                return Err(name::IMAGE_CREATE);
+        // An image whose guest span holds bytes the game has not mapped is made sparse where the device offers it (`images/sparse`): it takes no
+        // placer bind, its resident units' memory is bound from the sparse page pool. Every other image is made as it always was.
+        let sparse_made = self.sparse_try(io, p, &ci, aspect);
+        let (image, memory) = match &sparse_made {
+            Some(m) => (m.image, vk::DeviceMemory::null()),
+            None => {
+                let image = unsafe { c.device.create_image(&ci, None) }.map_err(|e| {
+                    crate::warn!("native images: vkCreateImage {:?} {}x{} lv{} x{}: {e}", p.format, p.width, p.height, p.levels, p.layers);
+                    name::IMAGE_CREATE
+                })?;
+                // Device-local memory from a block, or an allocation of its own where the device requires one (`memplace`).
+                let memory = match self.placer.bind_on(c, image) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        crate::warn!("native images: image memory: {e}");
+                        unsafe { c.device.destroy_image(image, None) };
+                        return Err(name::IMAGE_CREATE);
+                    }
+                };
+                (image, memory)
             }
         };
         let (range, slice) = match &p.layout {
@@ -118,16 +127,21 @@ impl NativeImages {
             None => {
                 let arena: &dyn Arena = io.arena;
                 let stencil = if depth && p.stencil_hole { saved_stencil(arena, p) } else { None };
-                self.fill(io, image, p, aspect, depth, stencil, route.is_dense())
+                self.fill(io, image, p, aspect, depth, stencil, route.is_dense(), sparse_made.as_ref().map(|m| &m.mask))
             }
         };
         let (names, uploaded) = match names {
             Ok(n) => n,
             Err(e) => {
-                unsafe {
-                    c.device.destroy_image(image, None);
+                match &sparse_made {
+                    Some(m) => self.sparse_discard(m),
+                    None => {
+                        unsafe {
+                            c.device.destroy_image(image, None);
+                        }
+                        self.placer.release_on(c, image);
+                    }
                 }
-                self.placer.release_on(c, image);
                 return Err(e);
             }
         };
@@ -208,7 +222,7 @@ impl NativeImages {
                 touched: self.frame_no,
                 native_made: false,
                 cube_ok,
-                sparse: None,
+                sparse: sparse_made.as_ref().map(|m| m.id),
                 dense,
                 created_holes,
                 alias_holes: AliasHoles::default(),
@@ -257,7 +271,8 @@ impl NativeImages {
 
     /// The first contents of a new image: the proven bytes of each layer detiled, the hole pattern under everything
     /// that is not proven, the holes named.
-    pub(super) fn fill(&mut self, io: &mut Io<'_>, image: vk::Image, p: &Plan, aspect: vk::ImageAspectFlags, depth: bool, stencil: Option<&SavedTexels>, dense: bool) -> Result<(Vec<String>, Option<(u32, u32)>), &'static str> {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn fill(&mut self, io: &mut Io<'_>, image: vk::Image, p: &Plan, aspect: vk::ImageAspectFlags, depth: bool, stencil: Option<&SavedTexels>, dense: bool, mask: Option<&super::sparse::units::LevelMask>) -> Result<(Vec<String>, Option<(u32, u32)>), &'static str> {
         let mut names: BTreeSet<String> = BTreeSet::new();
         let (mut staging, mut regions): (Vec<u8>, Vec<Region>) = (Vec::new(), Vec::new());
         let mut done: BTreeSet<u32> = BTreeSet::new();
@@ -276,12 +291,16 @@ impl NativeImages {
                 names.insert(hole::READ_BEFORE_WRITE.to_string());
             }
             (None, Ok(layout)) => {
-                // A dense image of the sparse route keeps the zero bytes under every non-resident span whatever the proof (`dense`: route C, owner G391).
-                (done, uploaded) = first_upload_range_zero(p, p.prt_zero || dense, layout, io.arena, &mut names, &mut staging, &mut regions);
+                // A dense image of the sparse route keeps the zero bytes under every non-resident span whatever the proof (`dense`: route C, owner G391);
+                // a sparse image (`mask` Some) skips the units that hold no memory (the device gives their value).
+                (done, uploaded) = match mask {
+                    Some(_) => first_upload_range_masked(p, layout, io.arena, mask, &mut names, &mut staging, &mut regions),
+                    None => first_upload_range_zero(p, p.prt_zero || dense, layout, io.arena, &mut names, &mut staging, &mut regions),
+                };
                 // The zero the upload kept under a non-resident span: later uses of this image answer for it (`prt_zero_filled`). A dense image of
                 // the sparse route is not marked: its zero is the value a strict device gives, and a read of it is not refused.
                 let whole = GuestRange { base: p.base, len: layout.slice_size.saturating_mul(p.layers as u64) };
-                if !dense && p.prt_zero && !done.is_empty() && io.arena.non_resident(whole) {
+                if !dense && mask.is_none() && p.prt_zero && !done.is_empty() && io.arena.non_resident(whole) {
                     self.prt_zero_filled.insert(p.base);
                 } else {
                     self.prt_zero_filled.remove(&p.base);
@@ -308,6 +327,7 @@ impl NativeImages {
             (Some(v), Ok(_)) if p.start_hole.is_none() => (0..p.levels).filter(|m| *m < v.base_level || *m > v.last_level).filter(|m| uploaded.is_none_or(|(a, b)| *m < a || *m > b)).collect(),
             _ => Vec::new(),
         };
+        // A sparse image's non-resident layers count as done: nothing is written under them (the device drops it).
         let whole = done.len() as u32 == p.layers;
         // The stencil plane the old core's image held (`saved_stencil`): its bytes are the plane's contents, uploaded into the
         // stencil aspect after the depth plane (a stencil hole only when the save has no such texels).
@@ -339,12 +359,20 @@ impl NativeImages {
             // for the layers that did, for the levels outside the view.
             let bb = old::texel_bytes(p.format);
             for layer in 0..p.layers {
+                if mask.is_some_and(|m| !m.layer_any(layer, 0, p.levels.saturating_sub(1))) {
+                    // A sparse image's layer that holds no memory: no pattern is written under it.
+                    continue;
+                }
                 if done.contains(&layer) {
                     compressed_hole_mips(p.width, p.height, outside.iter().copied(), layer, bb, &mut staging, &mut regions);
                 } else {
                     compressed_hole_mips(p.width, p.height, 0..p.levels, layer, bb, &mut staging, &mut regions);
                 }
             }
+        }
+        if let Some(m) = mask {
+            // The hole pattern of a compressed format is bytes copied by region: none for a level that holds no memory.
+            regions.retain(|r| m.resident(r.layer, r.mip));
         }
         if cleared && (!regions.is_empty() || !device_copies.is_empty() || device_stage.is_some()) {
             // The clear and the copies both write the image.

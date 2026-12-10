@@ -30,7 +30,10 @@
 
 #![allow(dead_code)]
 
+pub mod attempt;
+pub mod make;
 pub mod offer;
+pub mod units;
 
 use ash::vk;
 

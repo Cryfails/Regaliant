@@ -10,6 +10,8 @@ pub mod window;
 
 use super::exec::submission_prefix::{C4_CENSUS, C4_IMPORT_NONCOHERENT, C4_IMPORT_TOTAL};
 use super::native_pass::direct::device as direct;
+use crate::gpu::native_frame::images::sparse::SparseOffer;
+use crate::gpu::native_frame::images::sparse::offer::{self as sparse_offer, FormatEntry, FormatKey, QueuePlan, SparseMemo, SparseReport};
 use ash::vk;
 use parking_lot::Mutex;
 use std::ffi::{CStr, c_char};
@@ -102,6 +104,14 @@ pub struct Ctx {
     /// sparseBinding and sparseResidencyBuffer enabled (`DS_RESIDENT=1`:
     /// the residency mirror, `gpu::resident`).
     pub sparse_buffers: bool,
+    /// What the device offers for sparse images (partially-resident textures; `native_frame::images::sparse`), as it reports it: the sparse features,
+    /// `residencyNonResidentStrict`, the block shape facts and the family that binds. The features are enabled when the offer is usable
+    /// (`SparseOffer::usable`), independent of `sparse_buffers` (the old core's gate). An image asks `sparse_format_entries` first.
+    pub sparse: SparseOffer,
+    /// The queue that binds sparse memory (None: the offer is not usable); see `with_sparse_queue`.
+    sparse_queue: Option<SparseQueue>,
+    /// The answers of the sparse format queries, once per key (`sparse_format_entries`).
+    sparse_formats: Mutex<SparseMemo<FormatKey, Vec<FormatEntry>>>,
     /// shaderDrawParameters and drawIndirectFirstInstance enabled: vertex
     /// shaders of indirect draws take the start instance from
     /// gl_BaseInstance (`tune cpu_args_base`).
@@ -186,6 +196,15 @@ pub fn async_compute_boot() -> bool {
 }
 
 /// A transfer-only queue for batch-start copies, and its timeline.
+/// Where sparse binds go: the queue of a family with `VK_QUEUE_SPARSE_BINDING_BIT` (`Ctx::with_sparse_queue`). Chosen at device creation by
+/// `sparse::offer::plan_queue`: the main queue, the copy or compute queue when their family has the flag, else one queue made for it.
+enum SparseQueue {
+    Main,
+    Copy,
+    Compute,
+    Own(Mutex<vk::Queue>),
+}
+
 pub struct CopyQueue {
     pub family: u32,
     pub queue: Mutex<vk::Queue>,
@@ -752,6 +771,16 @@ fn init_inner() -> Result<(), String> {
         } else {
             None
         };
+        // What the device offers for sparse images, read from what it reports (no card, vendor or driver key), and the queue that binds:
+        // the main queue when its family has the flag, the copy or compute queue's family when that has it, else one more queue.
+        let sparse = sparse_offer::offer_of(&SparseReport::from_vk(
+            &instance.get_physical_device_features(pdev),
+            &props.sparse_properties,
+            &instance.get_physical_device_queue_family_properties(pdev),
+            qf,
+        ));
+        let sparse_plan = sparse_offer::plan_queue(&sparse, qf, copy_family, compute_family);
+        let sparse_en = sparse.enable();
         // (Two queues of the graphics family when it has them: the second for the hidden
         // present, `Ctx::present_queue`.)
         let prio2 = [1.0f32, 0.5];
@@ -762,6 +791,9 @@ fn init_inner() -> Result<(), String> {
             qci.push(vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(&prio));
         }
         if let Some(f) = compute_family {
+            qci.push(vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(&prio));
+        }
+        if let Some(QueuePlan::New(f)) = sparse_plan {
             qci.push(vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(&prio));
         }
         let host_import = instance
@@ -1207,8 +1239,14 @@ fn init_inner() -> Result<(), String> {
             .fragment_stores_and_atomics(core.fragment_stores_and_atomics != 0)
             .multi_draw_indirect(core.multi_draw_indirect != 0)
             .sample_rate_shading(core.sample_rate_shading != 0)
-            .sparse_binding(sparse_buffers)
-            .sparse_residency_buffer(sparse_buffers);
+            .sparse_binding(sparse_buffers || sparse_en.binding)
+            .sparse_residency_buffer(sparse_buffers)
+            .sparse_residency_image2_d(sparse_en.image2d)
+            .sparse_residency_image3_d(sparse_en.image3d)
+            .sparse_residency2_samples(sparse_en.samples2)
+            .sparse_residency4_samples(sparse_en.samples4)
+            .sparse_residency8_samples(sparse_en.samples8)
+            .sparse_residency16_samples(sparse_en.samples16);
         // Image tables are indexed per invocation (non-uniform indexing).
         let mut f12_supported = vk::PhysicalDeviceVulkan12Features::default();
         let mut f11_supported = vk::PhysicalDeviceVulkan11Features::default();
@@ -1448,6 +1486,28 @@ fn init_inner() -> Result<(), String> {
         if let Some(c) = &copy {
             crate::info!("Vulkan: copy queue in family {} (batch-start copies beside the main queue)", c.family);
         }
+        let sparse_queue = sparse_plan.and_then(|p| match p {
+            QueuePlan::Main => Some(SparseQueue::Main),
+            QueuePlan::Copy => copy.is_some().then_some(SparseQueue::Copy),
+            QueuePlan::Compute => compute.is_some().then_some(SparseQueue::Compute),
+            QueuePlan::New(f) => Some(SparseQueue::Own(Mutex::new(device.get_device_queue(f, 0)))),
+        });
+        crate::info!(
+            "Vulkan sparse images: {} (sparseBinding {}, residency 2D {} 3D {} MSAA 2/4/8/16 {}/{}/{}/{}, residencyNonResidentStrict {}, standard block shapes 2D {} MSAA {} 3D {}, binding family {:?}; a kind it does not offer takes the dense route by name)",
+            if sparse_queue.is_some() { "on" } else { "off" },
+            sparse.binding,
+            sparse.image2d,
+            sparse.image3d,
+            sparse.samples2,
+            sparse.samples4,
+            sparse.samples8,
+            sparse.samples16,
+            sparse.strict,
+            sparse.std2d_shape,
+            sparse.std2d_ms_shape,
+            sparse.std3d_shape,
+            sparse.queue_family
+        );
         // Formats the title samples with depth comparison: which support it
         // (VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_DEPTH_COMPARISON_BIT).
         {
@@ -1512,6 +1572,9 @@ fn init_inner() -> Result<(), String> {
             robust2_null: r2_supported.robust_buffer_access2 != 0 && r2_supported.null_descriptor != 0,
             draw_indirect_count,
             sparse_buffers,
+            sparse,
+            sparse_queue,
+            sparse_formats: Mutex::new(SparseMemo::default()),
             draw_parameters: draw_parameters && first_instance,
             families,
             copy,
@@ -1582,6 +1645,49 @@ fn init_inner() -> Result<(), String> {
 }
 
 impl Ctx {
+    /// Runs `f` with the queue that binds sparse memory, under that queue's lock (None: the device offers no usable sparse residency, or the queue
+    /// is the copy or compute queue and that one was not made). `vkQueueBindSparse` is called inside `f`.
+    #[allow(dead_code)]
+    pub fn with_sparse_queue<R>(&self, f: impl FnOnce(vk::Queue) -> R) -> Option<R> {
+        match self.sparse_queue.as_ref()? {
+            SparseQueue::Main => Some(f(*self.queue.lock())),
+            SparseQueue::Copy => self.copy.as_ref().map(|c| f(*c.queue.lock())),
+            SparseQueue::Compute => self.compute.as_ref().map(|c| f(*c.queue.lock())),
+            SparseQueue::Own(q) => Some(f(*q.lock())),
+        }
+    }
+
+    /// What the device says of a sparse image of this format, type, samples, usage and create flags: its `VkSparseImageFormatProperties` entries
+    /// (the aspects' block shapes and flags), once per key. Err is the census name of the dense route: the offer does not allow the kind
+    /// (`prt_sparse_unsupported`, `prt_sparse_no_queue`, `prt_device_not_strict`), or `vkGetPhysicalDeviceImageFormatProperties2` with the
+    /// sparse binding and residency create flags refuses the combination, or `vkGetPhysicalDeviceSparseImageFormatProperties2` has no entry
+    /// (`prt_sparse_format_unsupported`). The image's tail comes after creation from `vkGetImageSparseMemoryRequirements2`
+    /// (`sparse::offer::format_sparse`). Not for per-frame use: the first ask of a key makes two queries under a lock; later asks are a map lookup.
+    #[allow(dead_code)]
+    pub fn sparse_format_entries(&self, format: vk::Format, ty: vk::ImageType, samples: vk::SampleCountFlags, usage: vk::ImageUsageFlags, flags: vk::ImageCreateFlags) -> Result<Vec<FormatEntry>, &'static str> {
+        use crate::gpu::native_frame::images::name;
+        let kind = sparse_offer::kind_of(ty, samples)?;
+        if let Some(n) = self.sparse.fallback(kind) {
+            return Err(n);
+        }
+        let key = FormatKey::new(format, ty, samples, usage, flags);
+        self.sparse_formats.lock().get_or_query(&key, |_| unsafe {
+            let info = vk::PhysicalDeviceImageFormatInfo2::default().format(format).ty(ty).tiling(vk::ImageTiling::OPTIMAL).usage(usage).flags(flags | vk::ImageCreateFlags::SPARSE_BINDING | vk::ImageCreateFlags::SPARSE_RESIDENCY);
+            let mut out = vk::ImageFormatProperties2::default();
+            if self.instance.get_physical_device_image_format_properties2(self.pdev, &info, &mut out).is_err() || !out.image_format_properties.sample_counts.contains(samples) {
+                return Err(name::PRT_SPARSE_FORMAT_UNSUPPORTED);
+            }
+            let sinfo = vk::PhysicalDeviceSparseImageFormatInfo2::default().format(format).ty(ty).samples(samples).usage(usage).tiling(vk::ImageTiling::OPTIMAL);
+            let n = self.instance.get_physical_device_sparse_image_format_properties2_len(self.pdev, &sinfo);
+            let mut got = vec![vk::SparseImageFormatProperties2::default(); n];
+            self.instance.get_physical_device_sparse_image_format_properties2(self.pdev, &sinfo, &mut got);
+            if got.is_empty() {
+                return Err(name::PRT_SPARSE_FORMAT_UNSUPPORTED);
+            }
+            Ok(got.iter().map(|p| FormatEntry::from_vk(&p.properties)).collect())
+        })
+    }
+
     /// Whether pipelines give `stage` 32-lane subgroups (`subgroup32`): chain
     /// `subgroup32_info()` into its stage create info.
     pub fn wants_subgroup32(&self, stage: vk::ShaderStageFlags) -> bool {

@@ -1439,7 +1439,7 @@ impl ComputeConsumer {
 use super::issue::arena::RangeSet;
 use super::issue::seam::{Arena, BufRef, Ctx, DispatchConsumer, Hole, ImageStore, Surface, Unrun, Use, hole};
 use crate::gpu::desc::{Tsharp, Vsharp};
-use crate::gpu::native_pass::rres_sampler::{self, SampleUses};
+use compare::SampleUses;
 use rdna::analysis::{Plan, ResKind};
 use rdna::translate::{self as tr, ImageDim, NumClass, ResSpec};
 
@@ -1752,42 +1752,6 @@ enum Bound {
     /// An image table of a bindless program: `binding` is the array its entries are elements of; each usable entry has
     /// its surface, the others their reason (index, why, T# base) for the refusal ring's notes.
     Table { res: usize, binding: u32, spec: ResSpec, entries: Vec<(u32, [u32; 8], Surface)>, failed: Vec<(u32, String, u64)>, len: u32, classed: Option<[u32; 3]>, over: u32 },
-}
-
-/// What a dispatch proves of the views the sampler resource `res` samples, for the decode of its S# (`rres_sampler::SampleUses`; only the two
-/// fields the decode reads of them, `non_volume` and `perf_mod`; the border mapping is the caller's). Every use of the sampler is an image
-/// resource whose T#s the CPU holds (a bound image, or the entries of a bound table), none is a volume (T# type 10) and none of the image's
-/// instructions names the 3D dimension (the MIMG dim of `analysed.mimg`, 2 is 3D): the same proof `draw.rs` `StageIo::uses_of` makes. The
-/// perf_mod is asked only when the S# has a secondary LOD bias (`lod_bias_sec_raw`). Cost: a pass over the program's sample instructions
-/// and the bound images once per dispatch, and only for an S# that `rres_sampler::reads_uses`.
-fn sampler_uses(plan: &Plan, mimg: &BTreeMap<usize, tr::MimgFacts>, bound: &[Bound], res: usize, words: [u32; 4]) -> SampleUses {
-    let mut imgs: Vec<usize> = plan.inst_res.values().filter(|(_, smp)| *smp == Some(res)).map(|(img, _)| *img).collect();
-    imgs.sort_unstable();
-    imgs.dedup();
-    // The T#s of an image resource (None: a T# the CPU does not hold).
-    let ts_of = |img: usize| -> Vec<Option<[u32; 8]>> {
-        bound
-            .iter()
-            .find_map(|b| match b {
-                Bound::Image { res: r, words, .. } | Bound::Mips { res: r, words, .. } if *r == img => Some(vec![Some(*words)]),
-                Bound::Table { res: r, entries, .. } if *r == img => Some(entries.iter().map(|(_, t, _)| Some(*t)).collect()),
-                _ => None,
-            })
-            .unwrap_or_else(|| vec![None])
-    };
-    let non_volume = !imgs.is_empty()
-        && imgs.iter().all(|&img| {
-            let dims_ok = mimg.get(&img).is_some_and(|m| !m.dims.is_empty() && !m.dims.contains(&2));
-            let ts = ts_of(img);
-            dims_ok && !ts.is_empty() && ts.iter().all(|t| t.is_some_and(|t| (t[3] >> 28) != 10))
-        });
-    let perf_mod = if rres_sampler::lod_bias_sec_raw(words) != 0 {
-        let all: Vec<Option<[u32; 8]>> = imgs.iter().flat_map(|&img| ts_of(img)).collect();
-        rres_sampler::common_perf_mod(all.iter().map(|t| t.as_ref()))
-    } else {
-        None
-    };
-    SampleUses { non_volume, perf_mod, ..Default::default() }
 }
 
 /// How an image table's entries are had: read by the CPU (every word of them in the save, or written by a command the CPU has the
@@ -3035,9 +2999,9 @@ impl SeamCompute {
                     let s = [w[0], w[1], w[2], w[3]];
                     // One bound sampler for each row of the S# the program has: the plain form, the comparing form, or both.
                     for row in compare::sampler_rows(&slots, i) {
-                        // An S# whose decode reads what the dispatch proves of its images (`rres_sampler::reads_uses`: a z filter apart from the xy
+                        // An S# whose decode reads what the dispatch proves of its images (`compare::reads_uses`: a z filter apart from the xy
                         // request, a secondary LOD bias) is made below, once every image is bound.
-                        let sampler = if rres_sampler::reads_uses(s) {
+                        let sampler = if compare::reads_uses(s) {
                             vk::Sampler::null()
                         } else {
                             compare::sampler_of(&mut *cx.images, &s, row.compare, SampleUses::default()).map_err(|n| Why::named(refusal::SAMPLER_UNRESOLVED, n, at.packet))?
@@ -3166,8 +3130,8 @@ impl SeamCompute {
                 // What the dispatch proves of the views this S# samples (the images are all bound by now): the proof that none is a volume
                 // and the one perf_mod of their T#s, which the decode reads for the z filter count and the secondary LOD bias. The S#
                 // words that read neither are not looked at (one `reads_uses` test); their sampler was made above, as before.
-                let reads = rres_sampler::reads_uses(words);
-                let base = if reads { sampler_uses(plan, &analysed.mimg, &bound, res, words) } else { SampleUses::default() };
+                let reads = compare::reads_uses(words);
+                let base = if reads { compare::sampler_uses(plan, &analysed.mimg, &bound, res, words) } else { SampleUses::default() };
                 // The mapping an S# needs with a view: the named refusal for a custom border under a view that remaps it, and for a view
                 // whose T# the device reads when the S# border is opaque black or addresses with its border (the view's format is unknown).
                 let unresolved = |t: Option<[u32; 8]>| -> Result<Option<(u16, bool)>, Why> {

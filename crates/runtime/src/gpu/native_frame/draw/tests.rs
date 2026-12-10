@@ -1195,6 +1195,87 @@ fn sampler_uses_carry_the_perf_mod_only_when_the_sampler_has_a_secondary_bias() 
     assert!(u.non_volume && u.plain_2d_only == false);
 }
 
+/// A sampler held per pair (the translation reads its index from the pair's row: one S# with two image resources or an image table) scales
+/// its secondary LOD bias (RDNA2 ISA Table 46: "lod bias sec ... scaled by T#.perf_modulation") by the perf_mod of each image's own T#
+/// (T# word 5 bits 22:20): one sampler object for each (border mapping, perf_mod) its images need, whatever mix of perf_mods they hold; the
+/// S# as a whole has no one value (a bind row's sampler of the fixed layout refuses by name). An image table's null slot (an entry with no
+/// T#) takes the perf_mod of the table's first entry with one. The must-change-nothing case: an S# without a secondary bias has no perf_mod
+/// anywhere and the keys it had.
+#[test]
+fn a_sampler_held_per_pair_takes_the_perf_mod_of_each_image() {
+    let t = |k: u32| Tsharp::decode(&[0x1000, 0, 0, 9 << 28, 0, k << 20, 0, 0]);
+    let (sec, none) = ([2u32, 0, 1 << 14, 0], [2u32, 0, 0, 0]);
+    let build = |s: [u32; 4], table: Vec<Option<Tsharp>>| {
+        let mut io = io(0xbb, vec![], vec![Resolved::Image(t(7)), Resolved::Image(t(0)), Resolved::ImageTable(table), Resolved::Sampler(s)]);
+        io.sample_uses = vec![(0, 3, true, 1), (1, 3, true, 1), (2, 3, true, 1)];
+        io.pairs = (0..3).map(|img| PairRow { img, smp: 3, at: 100 + 2 * img, table: img == 2, plain: true, compare: true }).collect();
+        io
+    };
+    let keys = |io: &StageIo, p: usize| io.pair_uses(&io.pairs[p]).unwrap().into_iter().map(|(k, u)| {
+        assert_eq!((u.perf_mod, u.border_dst_sel), (k.1, k.0), "the key is what the sampler is made under");
+        k
+    }).collect::<Vec<_>>();
+    let io = build(sec, vec![Some(t(5)), None, Some(t(3)), Some(t(5))]);
+    assert!(io.paired(true, 3));
+    assert_eq!(io.uses_of(3, false, true).unwrap().perf_mod, None, "no one value for the S# across images of 7, 0, 5 and 3");
+    assert_eq!(keys(&io, 0), vec![(None, Some(7))]);
+    assert_eq!(keys(&io, 1), vec![(None, Some(0))]);
+    assert_eq!(keys(&io, 2), vec![(None, Some(5)), (None, Some(3))], "the null slot takes the first entry's perf_mod");
+    assert_eq!(io.null_perf(3, io.table(2).unwrap()), Some(5));
+    // Entries that agree: one object. A table with no entry that has a T#: the null slot has none to take (the decode refuses by name).
+    assert_eq!(keys(&build(sec, vec![Some(t(2)), None, Some(t(2))]), 2), vec![(None, Some(2))]);
+    assert_eq!(keys(&build(sec, vec![None, None]), 2), vec![(None, None)]);
+    // An S# without a secondary bias: no perf_mod anywhere, one key for each pair.
+    let io = build(none, vec![Some(t(5)), None, Some(t(3))]);
+    for p in 0..3 {
+        assert_eq!(keys(&io, p), vec![(None, None)], "pair {p}");
+    }
+    // An image the device reads (no T# here) has no perf_mod to give: its sampler refuses by name where it is made.
+    let mut io = build(sec, vec![Some(t(5))]);
+    io.resources[1] = Resolved::Image(t(0));
+    io.resources[0] = Resolved::Sampler(sec);
+    assert_eq!(keys(&io, 0), vec![(None, None)]);
+}
+
+/// `force_degamma` (S# word 0 bit 20, RDNA2 ISA Table 46: "force format to srgb if data_format allows") is read by the sampler of a stage only when
+/// every image resource it samples is read through force-degamma samplers alone (`ImageUses::srgb_view`: the view is the sRGB twin of the
+/// format); an image that is also read another way is `texture_force_degamma_mixed_uses`, and so is a sampler no instruction uses. An S#
+/// without the bit has `degamma_view` false whatever its images are (the must-change-nothing case: the proof is read for the bit only).
+#[test]
+fn a_force_degamma_sampler_is_read_only_when_all_its_images_are_viewed_as_srgb() {
+    let t = || Tsharp::decode(&[0x1000, 0, 0, 9 << 28, 0, 0, 0, 0]);
+    let (set, clear) = ([2u32 | (1 << 20), 0, 0, 0], [2u32, 0, 0, 0]);
+    let srgb = ImageUses { sample: true, degamma: true, ..Default::default() };
+    let mixed = ImageUses { no_degamma: true, ..srgb };
+    let plain = ImageUses { sample: true, ..Default::default() };
+    let build = |s: [u32; 4], uses: [ImageUses; 2]| {
+        let mut io = io(0xbb, vec![], vec![Resolved::Image(t()), Resolved::Image(t()), Resolved::Sampler(s)]);
+        io.sample_uses = vec![(0, 2, true, 1), (1, 2, true, 1)];
+        io.image_uses = uses.to_vec();
+        io
+    };
+    let degamma = |io: &StageIo| io.uses_of(2, false, true).map(|u| u.degamma_view);
+    assert_eq!(degamma(&build(set, [srgb, srgb])), Ok(true));
+    assert_eq!(degamma(&build(set, [srgb, mixed])), Err(crate::gpu::native_frame::images::name::TEXTURE_DEGAMMA_MIXED));
+    assert_eq!(degamma(&build(set, [srgb, plain])), Err(crate::gpu::native_frame::images::name::TEXTURE_DEGAMMA_MIXED));
+    assert_eq!(degamma(&build(set, [plain, plain])), Err(crate::gpu::native_frame::images::name::TEXTURE_DEGAMMA_MIXED));
+    let mut unused = build(set, [srgb, srgb]);
+    unused.sample_uses.clear();
+    assert_eq!(degamma(&unused), Err(crate::gpu::native_frame::images::name::TEXTURE_DEGAMMA_MIXED));
+    // No bit: false, whatever the images are, and the rest of the uses are what they were.
+    for uses in [[srgb, srgb], [srgb, mixed], [plain, plain]] {
+        assert_eq!(degamma(&build(clear, uses)), Ok(false));
+    }
+    let u = build(clear, [plain, plain]).uses_of(2, false, true).unwrap();
+    assert!(u.non_volume && !u.degamma_view && u.perf_mod.is_none());
+    // A paired sampler is read the same way (every image resource of the S#).
+    let mut paired = build(set, [srgb, srgb]);
+    paired.pairs = (0..2).map(|img| PairRow { img, smp: 2, at: 100 + 2 * img, table: false, plain: true, compare: false }).collect();
+    assert!(paired.pair_uses(&paired.pairs[0]).unwrap().iter().all(|(_, u)| u.degamma_view));
+    paired.image_uses[1] = plain;
+    assert_eq!(paired.pair_uses(&paired.pairs[0]).unwrap_err(), crate::gpu::native_frame::images::name::TEXTURE_DEGAMMA_MIXED);
+}
+
 /// One image (res 0) whose T# has `dst_sel` and one sampler (res 1) of this border type (S# word 3, bits 30 and 31), one plain sample.
 fn border_io(dst_sel: u32, border: u32) -> StageIo {
     let t = Resolved::Image(Tsharp::decode(&[0x1000, 0, 0, (9 << 28) | dst_sel, 0, 0, 0, 0]));
@@ -1243,7 +1324,7 @@ fn a_sampler_held_per_pair_takes_the_mapping_of_each_use() {
     assert!(io.paired(true, 3) && !io.paired(true, 0) && !io.paired(false, 3));
     // Not a bind row's: every S# border mapping comes from its pair.
     assert_eq!(io.uses_of(3, true, true).unwrap().border_dst_sel, None);
-    let maps = |io: &StageIo, p: &PairRow| io.pair_uses(p).unwrap().into_iter().map(|(m, u)| (m, u.border_dst_sel)).collect::<Vec<_>>();
+    let maps = |io: &StageIo, p: &PairRow| io.pair_uses(p).unwrap().into_iter().map(|(m, u)| (m.0, u.border_dst_sel)).collect::<Vec<_>>();
     assert_eq!(maps(&io, &io.pairs[0]), vec![(None, None)]);
     assert_eq!(maps(&io, &io.pairs[1]), vec![(Some((0x1a4, false)), Some((0x1a4, false)))]);
     assert_eq!(maps(&io, &io.pairs[2]), vec![(None, None), (Some((0x1a4, false)), Some((0x1a4, false)))]);
@@ -1252,7 +1333,7 @@ fn a_sampler_held_per_pair_takes_the_mapping_of_each_use() {
         for p in &io.pairs {
             assert_eq!(maps(&io, p).len(), 1, "border {border}");
         }
-        assert_eq!(io.pair_uses(&io.pairs[1]).unwrap()[0].0, None);
+        assert_eq!(io.pair_uses(&io.pairs[1]).unwrap()[0].0, (None, None));
     }
 }
 

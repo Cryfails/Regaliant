@@ -33,8 +33,20 @@ impl NativeImages {
         if p.cube && !cube_ok {
             return Err(name::IMAGE_CUBE_UNSUPPORTED);
         }
+        // An image of a format with an sRGB twin is made viewable as the twin: a force-degamma S# (S# word 0 bit 20, RDNA2 ISA Table 46) reads
+        // the image through an sRGB view of it, the native PC way (Vulkan: `VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT` and a view of the compatible
+        // sRGB format). The format list names exactly the two formats (`VkImageFormatListCreateInfo`), which lets the driver keep the image
+        // compressed. Cost: a flag and one list on creation of each image of such a format (no per-frame work); a device that does not offer
+        // image format lists makes the image as before. A depth image has no twin.
+        let srgb_pair = if depth { None } else { self.srgb_pair_for(p.format, usage, cube_ok, p.volume, (p.width, p.height, p.layers, p.levels)) };
+        let view_formats = [p.format, srgb_pair.unwrap_or(p.format)];
+        let mut format_list = vk::ImageFormatListCreateInfo::default().view_formats(&view_formats);
+        let mut flags = if cube_ok { vk::ImageCreateFlags::CUBE_COMPATIBLE } else { vk::ImageCreateFlags::empty() };
+        if srgb_pair.is_some() {
+            flags |= vk::ImageCreateFlags::MUTABLE_FORMAT;
+        }
         let ci = vk::ImageCreateInfo::default()
-            .flags(if cube_ok { vk::ImageCreateFlags::CUBE_COMPATIBLE } else { vk::ImageCreateFlags::empty() })
+            .flags(flags)
             .image_type(if p.volume { vk::ImageType::TYPE_3D } else { vk::ImageType::TYPE_2D })
             .format(p.format)
             .extent(vk::Extent3D { width: p.width, height: p.height, depth: p.depth })
@@ -55,6 +67,7 @@ impl NativeImages {
             Some(f) => ci.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(f),
             None => ci,
         };
+        let ci = if srgb_pair.is_some() { ci.push_next(&mut format_list) } else { ci };
         let image = unsafe { c.device.create_image(&ci, None) }.map_err(|e| {
             crate::warn!("native images: vkCreateImage {:?} {}x{} lv{} x{}: {e}", p.format, p.width, p.height, p.levels, p.layers);
             name::IMAGE_CREATE
@@ -198,6 +211,7 @@ impl NativeImages {
                 touched: self.frame_no,
                 native_made: false,
                 cube_ok,
+                srgb_pair,
                 created_holes,
                 alias_holes: AliasHoles::default(),
                 prior_shape_wrote: false,

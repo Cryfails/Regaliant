@@ -336,6 +336,82 @@ fn mimg_dims(dims: &[u8]) -> tr::MimgFacts {
     tr::MimgFacts { dims: dims.iter().copied().collect(), ..Default::default() }
 }
 
+/// A dispatch whose sampler is held per pair (`sampler_row_proof`): the bind row of the sampler, which the program never reads, takes the
+/// perf_mod of the first T# the CPU holds when its images differ (each pair row has the sampler of its own image, `perf_mod_of_use`); with one
+/// perf_mod, or an S# with no secondary bias, or a sampler not held per pair, the row is what `sampler_uses` found. `force_degamma` (S# word 0
+/// bit 20, RDNA2 ISA Table 46) is read only when every image resource of the S# is viewed as the sRGB twin (`srgb`), else it is
+/// `texture_force_degamma_mixed_uses`; an S# without the bit never is, whatever `srgb` holds (the must-change-nothing case).
+#[test]
+fn a_dispatch_gives_the_bind_row_of_a_paired_sampler_a_perf_mod_and_reads_force_degamma_under_the_srgb_views() {
+    let mut plan = Plan::default();
+    plan.inst_res.insert(0, (0, Some(5)));
+    plan.inst_res.insert(2, (1, Some(5)));
+    plan.inst_res.insert(4, (2, Some(5)));
+    let image = |res: usize, t: [u32; 8]| Bound::Image { res, binding: 0, surface: bare_surface(), written: false, words: t };
+    let table = |res: usize, ts: &[[u32; 8]]| Bound::Table {
+        res, binding: 0, spec: ResSpec::Buffer { format: 0, dst_sel: 0 },
+        entries: ts.iter().enumerate().map(|(k, t)| (k as u32, *t, bare_surface())).collect(), failed: Vec::new(), len: ts.len() as u32, classed: None, over: 0,
+    };
+    let (plain, sec) = ([0u32; 4], [0u32, 0, 1 << 14, 0]);
+    let set = [1u32 << 20, 0, 0, 0];
+    let mixed = vec![image(0, t_of(9, 7)), image(1, t_of(9, 5)), table(2, &[t_of(9, 3)])];
+    let base = SampleUses::default();
+    let proof = |bound: &[Bound], srgb: &[bool], words: [u32; 4], paired: bool| sampler_row_proof(&plan, bound, srgb, 5, words, paired, base);
+    // Images of perf_mod 7, 5 and 3: no one value (`sampler_uses` found none); a paired sampler's bind row takes the first, a fixed one stays none.
+    assert_eq!(proof(&mixed, &[], sec, true).unwrap().perf_mod, Some(7));
+    assert_eq!(proof(&mixed, &[], sec, false).unwrap().perf_mod, None);
+    // A value `sampler_uses` found is kept; no secondary bias gives none; no T# the CPU holds gives none.
+    let found = SampleUses { perf_mod: Some(2), ..Default::default() };
+    assert_eq!(sampler_row_proof(&plan, &mixed, &[], 5, sec, true, found).unwrap().perf_mod, Some(2));
+    assert_eq!(proof(&mixed, &[], plain, true).unwrap(), base);
+    assert_eq!(proof(&[], &[], sec, true).unwrap().perf_mod, None);
+    // A table's first entry is the first T# of a table image.
+    assert_eq!(sampler_row_proof(&plan, &[table(0, &[t_of(9, 4), t_of(9, 6)])], &[], 5, sec, true, base).unwrap().perf_mod, Some(4));
+    // force_degamma: every image resource of sampler 5 (0, 1 and 2) must be an sRGB view.
+    assert!(proof(&mixed, &[true, true, true], set, false).unwrap().degamma_view);
+    for srgb in [&[true, true, false][..], &[true, false, true], &[][..], &[false, false, false]] {
+        assert_eq!(proof(&mixed, srgb, set, false), Err(crate::gpu::native_frame::images::name::TEXTURE_DEGAMMA_MIXED), "{srgb:?}");
+    }
+    // No instruction uses a sampler 6: nothing to view, refused.
+    assert_eq!(sampler_row_proof(&plan, &mixed, &[true, true, true], 6, set, false, base), Err(crate::gpu::native_frame::images::name::TEXTURE_DEGAMMA_MIXED));
+    // No bit: unchanged whatever the views hold.
+    for srgb in [&[true, true, true][..], &[], &[false, true, false]] {
+        assert!(!proof(&mixed, srgb, plain, false).unwrap().degamma_view);
+    }
+}
+
+/// The `force_degamma` flags of a dispatch's image (`dispatch_degamma`): from the program's fetches of the image and the S# words every dword
+/// of which is a proven value; a sampler whose words are not known is not a force-degamma use.
+#[test]
+fn a_dispatch_flags_the_force_degamma_uses_of_an_image() {
+    use crate::gpu::native_frame::images::Fetch;
+    use rdna::analysis::{Prov, ResKind};
+    let mut plan = Plan::default();
+    let sampler = |dwords: Vec<Prov>| rdna::analysis::Resource {
+        kind: ResKind::Sampler, dwords, written: false, read: false, formatted: false, atomic: false, table: None, extent: None,
+        proven_extent: None, proven_index: 0, proven_voffset: 0, proven_soffset: 0, scalar: false,
+    };
+    // Resource 0 is no sampler; 1 holds the proven words of a force-degamma S#, 2 a clear one, 3 words that are not proven (a user dword).
+    let known = |w: u32| Prov::Const(w);
+    let mut image = sampler(vec![]);
+    image.kind = ResKind::Image;
+    plan.resources = vec![image, sampler(vec![known(1 << 20), known(0), known(0), known(0)]), sampler(vec![known(0); 4]), sampler(vec![Prov::User(2), known(0), known(0), known(0)])];
+    let word = |p: &Prov| match p {
+        Prov::Const(w) => Some(*w),
+        _ => None,
+    };
+    let f = |fetches: &[Fetch]| dispatch_degamma(Some(&fetches.to_vec()), &plan, word);
+    assert_eq!(f(&[Fetch::Sample(1)]), (true, false));
+    assert_eq!(f(&[Fetch::Sample(1), Fetch::SampleLz(2)]), (true, true));
+    assert_eq!(f(&[Fetch::Sample(2)]), (false, false));
+    assert_eq!(f(&[Fetch::Sample(1), Fetch::Whole]), (true, true));
+    assert_eq!(f(&[Fetch::Sample(3)]), (false, false), "a sampler whose words are not all known");
+    assert_eq!(f(&[Fetch::Sample(0)]), (false, false), "a resource that is no sampler");
+    assert_eq!(dispatch_degamma(None, &plan, word), (false, false));
+    // Words that are not proven values: not known, so not a force-degamma use.
+    assert_eq!(dispatch_degamma(Some(&vec![Fetch::Sample(1)]), &plan, |_| None), (false, false));
+}
+
 /// What a dispatch proves of the views one sampler samples (`sampler_uses`): none is a volume (T# type 10 or MIMG dim 2) -> `non_volume`;
 /// the perf_mod of the T#s, only when the S# has a secondary LOD bias; a table's entries all count; nothing known proves nothing. The
 /// must-change-nothing cases: a 3D T#, a 3D instruction, a T# the CPU does not hold, and no use at all prove nothing.

@@ -89,6 +89,9 @@ pub(in crate::gpu::native_pass) const RULE_BORDER_PTR_UNUSED: &str = "sampler_bo
 /// `lod_bias_sec` nonzero with the perf_mod of every T# the sampler is used with the same and known: the secondary bias, scaled by the
 /// T#'s `perf_mod` (`lod_bias_sec_scaled`), is added to the LOD bias of the Vulkan sampler (`mipLodBias`).
 pub(in crate::gpu::native_pass) const RULE_LOD_BIAS_SEC_FOLDED: &str = "sampler_lod_bias_sec_folded";
+/// `force_degamma` (S# word 0 bit 20) set and the caller proved that every image it samples is viewed through the sRGB twin of its format
+/// (`SampleUses::degamma_view`): the sampler is the sampler of the same words with the bit clear, and the sRGB view does the conversion.
+pub(in crate::gpu::native_pass) const RULE_FORCE_DEGAMMA_SRGB_VIEW: &str = "sampler_force_degamma_srgb_view";
 /// The startup list holds more distinct samplers than the cap.
 pub(in crate::gpu::native_pass) const CAP: &str = "rres_sampler_cap";
 
@@ -210,8 +213,9 @@ const UNMAPPED: [&[(u32, &str)]; 4] = [
         // VkSamplerCreateInfo::unnormalizedCoordinates: has shader-side limits nobody has proved here.
         (1 << 15, "force_unnormalized"),
         // RDNA2 ISA Table 46: "force format to srgb if data_format allows": the sampled texels of an 8-bit UNORM view are read as its sRGB twin.
-        // Vulkan has no sampler state for it: the route is an sRGB view of the image (`VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT`, made with the image),
-        // which is the image store's decision per image (cost: the flag on every image with an sRGB twin) and is not built: named.
+        // Vulkan has no sampler state for it: the route is an sRGB view of the image (`VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT` and a format list,
+        // made with the image: `images/create.rs`). The decode reads it only when the caller proves that every image the S# samples is viewed
+        // that way (`SampleUses::degamma_view`, `decode_for`); every other caller keeps the refusal, which stays the name of a use no view covers.
         (1 << 20, "force_degamma"),
         // VK_EXT_non_seamless_cube_map is not enabled.
         // Taken when the device has VK_EXT_non_seamless_cube_map (`SamplerCaps::non_seamless`, `decode_for`).
@@ -263,11 +267,28 @@ pub(in crate::gpu) fn lod_bias_sec_raw(s: [u32; 4]) -> i32 {
     ((field(s[2], 14, 6) << 26) as i32) >> 26
 }
 
+/// The S# `force_degamma` field (word 0 bit 20, RDNA2 ISA Table 46: "force format to srgb if data_format allows"; Mesa `gfx10-rsrc.json`
+/// SQ_IMG_SAMP_WORD0 FORCE_DEGAMMA, bit 20). Pure.
+pub(in crate::gpu) fn force_degamma(s: [u32; 4]) -> bool {
+    s[0] & (1 << 20) != 0
+}
+
 /// Whether the decode of the S# reads what a caller proves of its uses (`SampleUses`): a z filter that is not the xy request (the count
-/// names inert or as_xy by `non_volume`) or a secondary LOD bias (scaled by `perf_mod`). A caller that makes the sampler before it knows
-/// its images may do so for every other S#. Pure.
+/// names inert or as_xy by `non_volume`), a secondary LOD bias (scaled by `perf_mod`) or `force_degamma` (the views of its images,
+/// `degamma_view`). A caller that makes the sampler before it knows its images may do so for every other S#. Pure.
 pub(in crate::gpu) fn reads_uses(s: [u32; 4]) -> bool {
-    (field(s[2], 24, 2) != 0 && !z_filter_is_xy_request(s)) || lod_bias_sec_raw(s) != 0
+    (field(s[2], 24, 2) != 0 && !z_filter_is_xy_request(s)) || lod_bias_sec_raw(s) != 0 || force_degamma(s)
+}
+
+/// The T# `perf_mod` a sampler of this S# is scaled by for one image: `Some(perf_mod)` when the S# has a secondary LOD bias and the image's
+/// T# is known, else None (no bias: the memo key has no perf_mod, so a sampler without the field stays one entry; or a T# the device reads).
+/// One image is one use: a bound sampler that is held per image (`rdna::translate::sampler_pairs`) takes the perf_mod of its own image, so
+/// one S# used with images of different perf_mod is one sampler object for each. Pure.
+pub(in crate::gpu) fn perf_mod_of_use(s: [u32; 4], t: Option<&[u32; 8]>) -> Option<u8> {
+    if lod_bias_sec_raw(s) == 0 {
+        return None;
+    }
+    t.map(t_perf_mod)
 }
 
 /// The T# `perf_mod` (word 5 bits 22:20; RDNA2 ISA T# table: "perf mod ... scales sampler's perf Z, perf mip, aniso-bias, lod-bias-sec";
@@ -414,6 +435,10 @@ pub(in crate::gpu) struct SampleUses {
     /// The T# `perf_mod` every use of the S# has (`common_perf_mod`), set only when the S# `lod_bias_sec` is not 0 (it is what the decode
     /// reads it for, and a sampler without that field stays one memo entry whatever its images say). None: not needed, or not known.
     pub perf_mod: Option<u8>,
+    /// Every image the S# is used with is viewed as the sRGB twin of its format (the caller made the views, `ImageUses::srgb_view`): the
+    /// decode then takes `force_degamma` (word 0 bit 20) as that view and makes the sampler of the words with the bit clear. False for every
+    /// caller that has no such views: the decode keeps its refusal of the bit (`rres_sampler_bits_unmapped:force_degamma`).
+    pub degamma_view: bool,
 }
 
 /// Whether the z filter is the same request as the xy filters, so it maps exactly: PAL documents it as used for volume texture filtering,
@@ -536,6 +561,9 @@ pub(in crate::gpu::native_pass) fn rule_notes(s: [u32; 4], caps: SamplerCaps, us
     if lod_bias_sec_raw(s) != 0 && uses.perf_mod.is_some() {
         out.push(RULE_LOD_BIAS_SEC_FOLDED);
     }
+    if force_degamma(s) && uses.degamma_view {
+        out.push(RULE_FORCE_DEGAMMA_SRGB_VIEW);
+    }
     out
 }
 
@@ -559,6 +587,9 @@ pub(in crate::gpu) fn decode_for(s: [u32; 4], compare: bool, caps: SamplerCaps, 
     for (word, table) in s.iter().zip(UNMAPPED.iter()) {
         for &(mask, name) in *table {
             if name == "disable_cube_wrap" && caps.non_seamless {
+                continue;
+            }
+            if name == "force_degamma" && uses.degamma_view {
                 continue;
             }
             if word & mask != 0 {
@@ -1692,5 +1723,63 @@ mod tests {
         let got = const_keys(&list);
         assert_eq!(got.keys, vec![([1, 2, 3, 4], false), ([1, 2, 3, 4], true)]);
         assert_eq!(got.load_sourced, 2);
+    }
+
+    /// `force_degamma` (S# word 0 bit 20, RDNA2 ISA Table 46: "force format to srgb if data_format allows"): without the caller's proof that every image
+    /// is viewed as its sRGB twin the decode refuses it by name, as it always did (the must-change-nothing case: every caller that makes no such
+    /// view); with the proof (`SampleUses::degamma_view`) the sampler is the sampler of the same words with the bit clear, for both values of the
+    /// field and with every other field it can be combined with, and the rule is counted. An S# without the bit never counts the rule.
+    #[test]
+    fn rres_sampler_force_degamma_is_read_only_under_the_proof_of_the_srgb_views() {
+        let proof = SampleUses { degamma_view: true, ..Default::default() };
+        let clear = plain();
+        let set = with(plain(), 0, plain()[0] | (1 << 20));
+        assert!(!force_degamma(clear) && force_degamma(set));
+        assert!(!reads_uses(clear) && reads_uses(set), "a force-degamma S# is made after its images are bound");
+        // No proof (default uses, or every use without the view): the refusal of the bit.
+        assert_eq!(refusal(decode(set, false, CAPS)), (BITS_UNMAPPED, "force_degamma"));
+        assert_eq!(refusal(decode_for(set, true, CAPS, SampleUses { non_volume: true, perf_mod: Some(7), ..Default::default() })), (BITS_UNMAPPED, "force_degamma"));
+        assert_eq!(refusal_name(decode(set, false, CAPS).unwrap_err()), "rres_sampler_bits_unmapped:force_degamma");
+        // The proof: the spec of the words with the bit clear (the sRGB view does the conversion), compare or not.
+        for compare in [false, true] {
+            assert_eq!(decode_for(set, compare, CAPS, proof).unwrap(), decode(clear, compare, CAPS).unwrap(), "compare {compare}");
+        }
+        assert_eq!(create_info(&decode_for(set, false, CAPS, proof).unwrap()).mip_lod_bias, create_info(&decode(clear, false, CAPS).unwrap()).mip_lod_bias);
+        // The rule is counted with the proof, once per S#, and never for words without the bit (the proof alone changes nothing).
+        assert_eq!(rule_notes(set, CAPS, proof), [RULE_FORCE_DEGAMMA_SRGB_VIEW]);
+        assert!(rule_notes(set, CAPS, SampleUses::default()).is_empty());
+        assert!(rule_notes(clear, CAPS, proof).is_empty());
+        assert_eq!(decode_for(clear, false, CAPS, proof).unwrap(), decode(clear, false, CAPS).unwrap());
+        // Every other unread field still refuses beside it, in the order of the table: the proof reads the one bit only.
+        for (word, bit, name) in [(0usize, 1u32 << 15, "force_unnormalized"), (0, 1 << 28, "disable_cube_wrap"), (0, 1 << 29, "filter_mode"), (0, 1 << 31, "skip_degamma"), (3, 1 << 12, "s3_reserved")] {
+            let words = with(set, word, set[word] | bit);
+            assert_eq!(refusal(decode_for(words, false, CAPS, proof)), (BITS_UNMAPPED, name), "word {word} bit {bit:#x}");
+        }
+        // The unread-field list (the capture's) still names it, and a sampler used with a view is the one place the bit is read.
+        assert!(unread_fields(set).iter().any(|f| f.name == "force_degamma"));
+    }
+
+    /// The perf_mod a sampler held per pair takes for one of its images (`perf_mod_of_use`): the image's own T# `perf_mod` (T# word 5 bits 22:20),
+    /// every value 0 to 7, and only when the S# has a secondary LOD bias; an unknown T# gives none. Two images of different perf_mod give two
+    /// samplers whose folded bias differs by the scale `perf_mod / 7` (owner G391: no PS5 to check, the scale stays), the S# words the same.
+    #[test]
+    fn rres_sampler_perf_mod_of_use_is_the_images_own_for_every_value() {
+        let sec = with(plain(), 2, plain()[2] | (16 << 14));
+        let tsharp = |k: u32| [0x1000, 0, 0, 9 << 28, 0, k << 20, 0, 0];
+        for k in 0..8u32 {
+            let t = tsharp(k);
+            assert_eq!(perf_mod_of_use(sec, Some(&t)), Some(k as u8), "perf_mod {k}");
+            // No secondary bias: none, whatever the image holds (the sampler is one memo entry).
+            assert_eq!(perf_mod_of_use(plain(), Some(&t)), None);
+            let spec = decode_for(sec, false, CAPS, SampleUses { perf_mod: perf_mod_of_use(sec, Some(&t)), ..Default::default() }).unwrap();
+            assert_eq!(spec.lod_bias, lod_bias_sec_scaled(16, k as u8), "perf_mod {k}: the folded bias of its own image");
+        }
+        assert_eq!(perf_mod_of_use(sec, None), None);
+        assert_eq!(perf_mod_of_use(plain(), None), None);
+        // 16 sixteenths of a LOD is a whole LOD: the full bias at 7 and none at 0, so two images differ.
+        let (full, none) = (decode_for(sec, false, CAPS, SampleUses { perf_mod: Some(7), ..Default::default() }).unwrap(), decode_for(sec, false, CAPS, SampleUses { perf_mod: Some(0), ..Default::default() }).unwrap());
+        assert_eq!((full.lod_bias, none.lod_bias), (256, 0));
+        // A field that has no bias is never read for the proof of a perf_mod: the plain S# is one spec for every image.
+        assert_eq!(decode_for(plain(), false, CAPS, SampleUses { perf_mod: Some(3), ..Default::default() }).unwrap(), decode(plain(), false, CAPS).unwrap());
     }
 }

@@ -138,6 +138,9 @@ impl NativeImages {
         if !self.stand.on {
             return Err("image_unresolved");
         }
+        if uses.degamma {
+            return Err(name::TEXTURE_DEGAMMA_NO_VIEW_FORMAT);
+        }
         let s = self.spec_face(tsharp, uses, false)?;
         self.side_texture(io, &s, "texture_is_target")
     }
@@ -148,6 +151,10 @@ impl NativeImages {
     /// draw's first fragment finds them, which the proof says is what every read of the draw finds. A plane the copy cannot hold (the texel
     /// sizes differ, so `copy_plane` copied nothing) is refused: an image made from the arena would not be the plane.
     pub(super) fn pre_draw_copy(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], uses: ImageUses) -> Result<Surface, &'static str> {
+        // (A copy has no sRGB view: a force-degamma use of it is refused, `texture_force_degamma_no_view_format`.)
+        if uses.degamma {
+            return Err(name::TEXTURE_DEGAMMA_NO_VIEW_FORMAT);
+        }
         let s = texture_spec_view(tsharp, self.lax_unread, uses, false)?;
         let (surface, copied) = self.side_image(io, &s)?;
         if !copied {

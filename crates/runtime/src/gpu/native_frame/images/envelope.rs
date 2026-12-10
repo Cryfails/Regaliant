@@ -120,7 +120,9 @@ pub fn reach_of_fetches(fetches: &[Fetch], sampler: impl Fn(usize) -> Option<[u3
         acc.merge_use(match *f {
             Fetch::Gather => LevelReach::GATHER,
             Fetch::Whole => LevelReach::WHOLE,
-            Fetch::Sample(s) | Fetch::SampleLz(s) => match sampler(s).and_then(|w| rs::decode(w, false, caps).ok()) {
+            // (The reach of a force-degamma S# is the reach of its words: the sRGB view it asks for reads the same levels. A draw or a dispatch
+            // whose images are not all viewed that way refuses the sampler by name where it makes it, `StageIo::uses_of`.)
+            Fetch::Sample(s) | Fetch::SampleLz(s) => match sampler(s).and_then(|w| rs::decode_for(w, false, caps, rs::SampleUses { degamma_view: true, ..Default::default() }).ok()) {
                 Some(spec) => {
                     let (lo, hi) = rs::lod_interval(&spec);
                     let linear = spec.mip == rs::Mip::Linear;
@@ -138,6 +140,23 @@ pub fn reach_of_fetches(fetches: &[Fetch], sampler: impl Fn(usize) -> Option<[u3
             },
         })
     })
+}
+
+/// The two flags of `ImageUses` about `force_degamma` (S# word 0 bit 20, RDNA2 ISA Table 46: "force format to srgb if data_format allows")
+/// for one image resource, from its fetches (`fetches`) and the S# words the stage or dispatch resolved: `(degamma, no_degamma)`. A sampling
+/// fetch (`image_sample*`, not a gather) through a sampler whose S# has the bit is a degamma use; any other fetch (a sampler without the
+/// bit, a sampler whose words are not known, a gather, a load, a store, an atomic, an unnamed opcode) is not. `no_degamma` is set only when
+/// there is a degamma use too, so an image no force-degamma sampler reads keeps `ImageUses` as it was. Pure; cost: one pass over the
+/// resource's distinct fetches, once per stage build or dispatch.
+pub fn degamma_of_fetches(fetches: &[Fetch], sampler: impl Fn(usize) -> Option<[u32; 4]>) -> (bool, bool) {
+    let (mut degamma, mut other) = (false, false);
+    for f in fetches {
+        match *f {
+            Fetch::Sample(s) | Fetch::SampleLz(s) if sampler(s).is_some_and(crate::gpu::native_pass::rres_sampler::force_degamma) => degamma = true,
+            _ => other = true,
+        }
+    }
+    (degamma, degamma && other)
 }
 
 /// Replay test tool (`--dump-image`): the S# fields that decide the levels a fetch reaches, read straight from the words (RDNA2 / Mesa

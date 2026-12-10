@@ -243,6 +243,12 @@ pub enum Purpose {
     StorageArray = 8,
     DepthReadArray = 9,
     SampledReadOnlyArray = 10,
+    /// The sRGB view of a T# a force-degamma S# samples (`ImageUses::srgb_view`): another view of the same image, so a key of its own
+    /// ([`Purpose::srgb_of`]); one purpose for each sampled purpose above. The GPU resolver asks the plain purposes only.
+    SampledSrgb = 11,
+    SampledReadOnlySrgb = 12,
+    SampledArraySrgb = 13,
+    SampledReadOnlyArraySrgb = 14,
 }
 
 impl Purpose {
@@ -254,6 +260,20 @@ impl Purpose {
             Purpose::Storage => Purpose::StorageArray,
             Purpose::DepthRead => Purpose::DepthReadArray,
             Purpose::SampledReadOnly => Purpose::SampledReadOnlyArray,
+            other => other,
+        }
+    }
+}
+
+impl Purpose {
+    /// The purpose of the sRGB view of the T# in the same form and layout (`ImageUses::srgb_view`): a view of its own, so a key of its own
+    /// (the plain and the sRGB view of one image are two slots; one key must name one). Every other purpose has no sRGB form.
+    pub fn srgb_of(self) -> Purpose {
+        match self {
+            Purpose::Sampled => Purpose::SampledSrgb,
+            Purpose::SampledReadOnly => Purpose::SampledReadOnlySrgb,
+            Purpose::SampledArray => Purpose::SampledArraySrgb,
+            Purpose::SampledReadOnlyArray => Purpose::SampledReadOnlyArraySrgb,
             other => other,
         }
     }

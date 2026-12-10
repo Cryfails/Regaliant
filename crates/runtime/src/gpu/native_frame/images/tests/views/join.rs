@@ -448,4 +448,80 @@ fn the_sampler_memo_keeps_the_non_volume_proof_apart() {
     let plain: [u32; 4] = [0, 2048 << 12, (2 << 26) | (1 << 22) | (1 << 20), 0];
     let a = store.sampler_inner(&plain, false, none).unwrap();
     assert_eq!(store.sampler_inner(&plain, false, proof).unwrap(), a);
+    // force_degamma (S# word 0 bit 20): refused without the proof of the sRGB views, and under it the very Vulkan sampler of the same words
+    // with the bit clear (the view does the conversion): no second object, two memo entries. An S# without the bit is unchanged by the proof.
+    let set = [plain[0] | (1 << 20), plain[1], plain[2], plain[3]];
+    let degamma = rres_sampler::SampleUses { degamma_view: true, ..Default::default() };
+    assert_eq!(store.sampler_inner(&set, false, none), Err("rres_sampler_bits_unmapped:force_degamma"));
+    let (memo, states) = (store.samplers.len(), store.sampler_states.len());
+    assert_eq!(store.sampler_inner(&set, false, degamma).unwrap(), a);
+    assert_eq!((store.samplers.len(), store.sampler_states.len()), (memo + 1, states));
+    assert_eq!(store.sampler_inner(&plain, false, degamma).unwrap(), a);
+    assert_eq!(store.sampler_states.len(), states);
+}
+
+/// `force_degamma` on a real image (S# word 0 bit 20, RDNA2 ISA Table 46: "force format to srgb if data_format allows"). Vulkan spec,
+/// VkImageCreateInfo (`VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT`, `VkImageFormatListCreateInfo`) and VkImageViewCreateInfo (the view's format is
+/// compatible with the image's and in its format list): the image of an 8-bit UNORM format is made with the flag and the list {UNORM, SRGB};
+/// a force-degamma use reads it through a view of the sRGB twin (its own view key, the sampled usage), a plain use of the same T# keeps its
+/// UNORM view (nothing changes for it), a use that is also read another way is refused by name, and a device without image format lists
+/// makes the image as before so the use is refused by its name.
+#[test]
+fn a_force_degamma_use_reads_the_image_through_its_srgb_twin() {
+    let what = "a_force_degamma_use_reads_the_image_through_its_srgb_twin";
+    let Some(mut rig) = rig(what) else { return };
+    if !gvk::image_format_list() {
+        eprintln!("{what} skipped: the device offers no image format lists");
+        return;
+    }
+    let mut store = NativeImages::new();
+    let mut sink = Sink;
+    let t = t_sharp(A, 1, 0, 0, IDENTITY_DST);
+    let sample = ImageUses { sample: true, ..Default::default() };
+    let degamma = ImageUses { degamma: true, ..sample };
+    // A plain use makes the image, viewable as its twin where the device creates such an image.
+    let plain = store.texture_used(&mut rig.io(&mut sink), &t, false, sample).unwrap_or_else(|e| panic!("plain: {e}"));
+    let pair = store.surfaces[&A].srgb_pair;
+    if pair.is_none() {
+        eprintln!("{what} skipped: the device makes no RGBA8 image viewable as its sRGB twin ({:?})", store.srgb_limits);
+        return;
+    }
+    assert_eq!(pair, Some(vk::Format::R8G8B8A8_SRGB));
+    assert_eq!(store.surfaces[&A].format, vk::Format::R8G8B8A8_UNORM);
+    let formats = |store: &NativeImages| {
+        let mut f: Vec<(i32, Purpose)> = views_of(store, A).iter().map(|k| (k.format, k.purpose)).collect();
+        f.sort_by_key(|k| k.0);
+        f
+    };
+    assert_eq!(formats(&store), vec![(vk::Format::R8G8B8A8_UNORM.as_raw(), Purpose::Sampled)]);
+    // The force-degamma use: the sRGB view of the same image, a view of its own, the image's own format kept in the surface.
+    next_command(&mut store);
+    let srgb = store.texture_used(&mut rig.io(&mut sink), &t, false, degamma).unwrap_or_else(|e| panic!("degamma: {e}"));
+    assert_eq!(srgb.image, plain.image, "one image");
+    assert_ne!(srgb.view, plain.view, "an sRGB view is not the plain view");
+    assert_eq!(srgb.format, vk::Format::R8G8B8A8_UNORM);
+    assert_eq!(formats(&store), vec![(vk::Format::R8G8B8A8_UNORM.as_raw(), Purpose::Sampled), (vk::Format::R8G8B8A8_SRGB.as_raw(), Purpose::Sampled)]);
+    // The view is made once, and the plain use after it still finds its UNORM view (the sRGB view is no image's representative one).
+    next_command(&mut store);
+    assert_eq!(store.texture_used(&mut rig.io(&mut sink), &t, false, degamma).unwrap().view, srgb.view);
+    assert_eq!(store.texture_used(&mut rig.io(&mut sink), &t, false, sample).unwrap().view, plain.view);
+    assert_eq!(store.surfaces[&A].views.len(), 2);
+    // A use that is also read another way, or a store through the view: one view cannot be both.
+    assert_eq!(store.texture_used(&mut rig.io(&mut sink), &t, false, ImageUses { no_degamma: true, ..degamma }), Err(name::TEXTURE_DEGAMMA_MIXED));
+    assert_eq!(store.texture_used(&mut rig.io(&mut sink), &t, true, degamma), Err(name::TEXTURE_DEGAMMA_MIXED));
+    // A format with no sRGB twin (RGBA16F, T# format 71): refused by name before any image is made.
+    let mut float = t_sharp(B, 1, 0, 0, IDENTITY_DST);
+    float[1] = (float[1] & !(0x1ff << 20)) | (71 << 20);
+    assert_eq!(store.texture_used(&mut rig.io(&mut sink), &float, false, degamma), Err(name::TEXTURE_DEGAMMA_NO_PAIR));
+    assert!(!store.surfaces.contains_key(&B));
+    // A device without image format lists makes the image as before (no flag, no pair): the force-degamma use is refused by its name, the
+    // plain use of the same image is exactly what it was.
+    let _none = crate::mem::test_state::device_report::set_image_format_list(false);
+    let t2 = t_sharp(C, 1, 0, 0, IDENTITY_DST);
+    let p2 = store.texture_used(&mut rig.io(&mut sink), &t2, false, sample).unwrap_or_else(|e| panic!("plain, no lists: {e}"));
+    assert_eq!(store.surfaces[&C].srgb_pair, None);
+    assert_eq!(store.texture_used(&mut rig.io(&mut sink), &t2, false, degamma), Err(name::TEXTURE_DEGAMMA_NO_VIEW_FORMAT));
+    assert_eq!(store.texture_used(&mut rig.io(&mut sink), &t2, false, sample).unwrap().view, p2.view);
+    assert_eq!(store.surfaces[&C].views.len(), 1);
+    rig.flush(&mut store);
 }

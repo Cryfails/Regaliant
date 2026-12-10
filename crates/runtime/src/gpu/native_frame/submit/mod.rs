@@ -25,10 +25,13 @@
 //! * the completion thread publishes a batch's CPU effects after the writers it waits on have published theirs.
 
 pub mod device;
+pub mod family;
 pub mod rows;
 pub mod waits;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod shutdown_tests;
 
 use super::effects::{Host, compare};
 use parking_lot::{Condvar, Mutex, MutexGuard};
@@ -92,6 +95,8 @@ pub mod name {
     pub const STOP_NO_DEVICE: &str = "submit_no_device";
     pub const STOP_QUEUE_TABLE_FULL: &str = "submit_queue_table_full";
     pub const STOP_DEVICE_SETUP: &str = "submit_device_setup";
+    /// The process is shutting down: no further vkQueueSubmit2 (an open or closed batch is never submitted).
+    pub const STOP_SHUTDOWN: &str = "shutdown";
     // complete_through refusals.
     pub const REFUSED_NONE: &str = "none";
     pub const REFUSED_READER_STOPPED: &str = "reader_stopped";
@@ -183,6 +188,9 @@ pub enum Effect {
     Stamp { addr: u64 },
     /// RELEASE_MEM end-of-pipe interrupt (after the write).
     Eop { ctx: u32 },
+    /// A FLIP packet's video-out ticket (`Host::flip_reserved`): the flip is shown and reported to the title when the batch holding this effect is
+    /// done, that is when the GPU work of the queue before the flip is done.
+    FlipReady { ticket: u64 },
 }
 
 impl Effect {
@@ -196,7 +204,7 @@ impl Effect {
             Effect::Words { words, .. } => words.iter().any(|&(addr, _)| overlaps(addr, 4)),
             Effect::Label { addr, wide, .. } => overlaps(*addr, if *wide { 8 } else { 4 }),
             Effect::Stamp { addr } => overlaps(*addr, 8),
-            Effect::Eop { .. } => false,
+            Effect::Eop { .. } | Effect::FlipReady { .. } => false,
         }
     }
 }
@@ -543,9 +551,17 @@ impl Spine {
         self.qs[slot].lock()
     }
 
+    /// The one place every flush and mark pass (and every recording call). Vulkan specification, vkQueueSubmit2 and vkDeviceWaitIdle
+    /// "Host Synchronization" (quoted at `gpu::vk::Ctx::wait_idle`): teardown holds every VkQueue's lock while it waits for idle and
+    /// then destroys the device, so a submit after teardown began would use a queue of a device being destroyed. Once the process is
+    /// shutting down nothing is submitted: the open batch is not closed into a submission and the reader stops by name. Cost: one
+    /// relaxed atomic load per call (per flush, mark or recording call, not per command word).
     fn check(&self, q: &Q) -> Result<(), Stop> {
         if let Some(f) = self.fatal.get() {
             return Err(Stop(f));
+        }
+        if self.host.shutting_down() {
+            return Err(Stop(name::STOP_SHUTDOWN));
         }
         match q.dead {
             Some(d) => Err(Stop(d)),
@@ -852,6 +868,32 @@ impl Spine {
             self.cpu_read_pending.fetch_or(1 << slot, Ordering::Release);
         }
         Ok(Some(value))
+    }
+
+    /// An effect that runs once everything the queue has recorded so far is done (a flip's video-out ticket): attached to the open batch when it
+    /// holds work (the flip closes it next), else to the newest closed or in-flight batch (no batch of its own), else, when the queue is idle, not
+    /// attached: Ok(false), the caller runs it at once. Costs a lock of the queue and one effect.
+    pub fn after_recorded(&self, slot: usize, e: Effect) -> Result<bool, Stop> {
+        let mut q = self.q(slot);
+        self.check(&q)?;
+        let open_empty = !q.open.has_work() && q.open.waits == [0; MAX_QUEUES];
+        if open_empty && q.last_value <= self.done_a[slot].load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        q.pending += 1;
+        let rseq = self.next_rseq();
+        if open_empty && !q.closed.is_empty() {
+            q.closed.back_mut().unwrap().push_effect(e, rseq);
+        } else if open_empty && !q.inflight.is_empty() {
+            q.inflight.back_mut().unwrap().push_effect(e, rseq);
+        } else {
+            q.open.push_effect(e, rseq);
+            if open_empty {
+                // Only a batch that is being published holds the work: the effect rides a batch of its own after it.
+                self.close_open(slot, &mut q);
+            }
+        }
+        Ok(true)
     }
 
     /// RELEASE_MEM end-of-pipe effects (label, stamp, interrupt, in this order): attached to the open batch, which closes
@@ -1223,6 +1265,10 @@ impl Spine {
                 acc.eop += 1;
                 late(acc);
             }
+            Effect::FlipReady { ticket } => {
+                self.host.commit_flip(*ticket);
+                late(acc);
+            }
         }
     }
 
@@ -1434,6 +1480,30 @@ impl Spine {
         for p in pending {
             if self.done_a[p.slot].load(Ordering::Acquire) < p.value && self.batch_writes(p, start, end) {
                 targets[p.slot] = targets[p.slot].max(p.value);
+            }
+        }
+        self.await_published(slot, &targets)
+    }
+
+    /// Holds the reader until every effect of its own queue that has not published yet and writes any byte of `[start, start + len)` (a label of an
+    /// earlier RELEASE_MEM, WRITE_DATA words the stream did not take) has: a later write of the range by the reader (a DMA fill or copy) is then the
+    /// last one, as it is in the command stream. Returns at once, with one lock of the queue and a scan of its pending effects, when none overlaps.
+    pub fn before_cpu_write(&self, slot: usize, start: u64, len: u64) -> Result<(), Stop> {
+        if len == 0 {
+            return Ok(());
+        }
+        let end = start.saturating_add(len);
+        let mut targets = [0; MAX_QUEUES];
+        {
+            let q = self.q(slot);
+            let over = |b: &Batch| b.effects.iter().any(|e| !matches!(e, Effect::Words { gpu: true, .. }) && e.writes(start, end));
+            for b in q.publishing.iter().flat_map(|bs| bs.iter()).chain(&q.inflight).chain(&q.closed) {
+                if over(b) {
+                    targets[slot] = targets[slot].max(b.value);
+                }
+            }
+            if over(&q.open) {
+                targets[slot] = q.last_value + 1;
             }
         }
         self.await_published(slot, &targets)

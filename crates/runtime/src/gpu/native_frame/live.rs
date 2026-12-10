@@ -28,6 +28,7 @@ use super::effects::{FlipInfo, Host, LiveCp, LiveHost, StreamWords, Words};
 use super::imagelife::{BindlessReach, ImageLife, Need, Refuse};
 use super::live_draw::{self, RenderLeaf};
 use super::live_ring::LiveRings;
+use super::lr::count;
 use super::issue::arena::{DevRun, DeviceRuns};
 use super::issue::barrier::{Hazards, ImgStep};
 use super::issue::seam::{Arena, BufRef, CompareFacts, Ctx, DispatchConsumer, DumpFacts, FrameStart, Hole, HoleSink, ImageStore, ImageUses, Io, LiveBook, Recorder, ShaderStore, Span, Surface, Unrun, UnrunBook, Use, hole};
@@ -1250,6 +1251,8 @@ fn hole_line_wanted(lines: &AtomicU64, max: u64, totals: &HoleTotals, name: &'st
 impl HoleLog {
     pub fn note(&mut self, name: &'static str, n: u64) {
         *self.counts.entry(name).or_insert(0) += n;
+        // The census count (`lr::count`): every hole a queue's consumers or its CP operations name passes here once, whatever the log's line cap says.
+        count::note_holes(name, n);
     }
 
     pub fn take(&mut self) -> BTreeMap<&'static str, u64> {
@@ -1299,6 +1302,7 @@ impl HoleSink for LiveHoles {
 /// A hole a GPU refusal ring named (`live_ring`): logged as the first holes are, counted by name past the line cap (the flip's totals line).
 fn note_ring_hole(h: &Hole) {
     let name = intern(&h.name);
+    count::note_hole(name);
     if hole_line_wanted(&HOLE_LINES, HOLE_LINES_MAX, &TOTALS, name) {
         crate::info!("NFRAME LIVE {h}");
     }
@@ -2411,6 +2415,9 @@ pub struct LiveQueue {
     draw: DrawCell,
     /// The gfx queue's present ring (`livepresent`); no use on another queue.
     present: Mutex<super::livepresent::Presenter>,
+    /// The reader's refusals as they stood at the last submission end (after the consumers' holes were merged into them): what is new at
+    /// the next one is the reader's own stops (`lr::count`). Touched by the queue's reader at a submission end only.
+    stops_seen: Mutex<super::Skips>,
 }
 
 /// Runs of adjacent ascending addresses of `words`: (address, values).
@@ -2555,8 +2562,19 @@ impl LiveCp for LiveQueue {
     }
 
     fn end_submission(&self, skips: &mut super::Skips) {
+        // The reader's own stops since the last submission end (its `skips` only grow) are holes of the census count; the holes the
+        // consumers named were counted when they were named (`HoleLog::note`) and are merged below, after the stops are told apart.
+        let stops = if skips.is_empty() { None } else { Some(skips.since(&self.stops_seen.lock())) };
         for (n, c) in self.holes.lock().take() {
             skips.note_count(n, c);
+        }
+        if let Some(stops) = stops {
+            let mut named = BTreeMap::new();
+            stops.add_into(&mut named);
+            for (n, c) in named {
+                count::note_holes(intern(&n), c);
+            }
+            *self.stops_seen.lock() = skips.clone();
         }
     }
 }
@@ -2608,6 +2626,7 @@ impl DispatchSink for LiveDispatch {
             Verdict::Done => (false, "dispatch_not_run"),
             Verdict::Skip(n) | Verdict::SkipDetail(n, _) => (true, *n),
         };
+        count_dispatch(&verdict);
         sh.book_command(self.images.attempted(), self.images.written(), &delta, self.slot, &self.spine, Some(at), program, holes.1, why, skipped);
         sh.call_time(self.slot);
         verdict
@@ -2620,6 +2639,8 @@ impl DispatchSink for LiveDispatch {
         let mut rec = self.rec.lock();
         rec.begin_call();
         let mut holes = LiveHoles::new(self.holes.clone());
+        // (A dispatch the book skipped before the sink has no verdict of the sink's: it is a refused dispatch.)
+        count::note_dispatch(false);
         {
             let mut cx = Ctx::live_call(Io { arena: &*sh.arena, rec: &mut *rec, holes: &mut holes }, &mut self.images, &*sh.shaders, UnrunBook::live_call(&sh.book, &mut delta));
             sh.arm(&mut cx);
@@ -2629,6 +2650,11 @@ impl DispatchSink for LiveDispatch {
         sh.book_command(self.images.attempted(), self.images.written(), &delta, self.slot, &self.spine, Some(at), 0, holes.1, why, true);
         sh.call_time(self.slot);
     }
+}
+
+/// A dispatch's verdict in the census count (`lr::count`): it ran, or it was refused or skipped (a name the hole counts hold).
+fn count_dispatch(v: &Verdict) {
+    count::note_dispatch(matches!(v, Verdict::Done));
 }
 
 /// The reader's command hook: a draw goes to the live draw lane (L4), which records it on the gfx queue's recorder; a draw the lane
@@ -2711,6 +2737,8 @@ impl CommandHook for LiveDraws {
                 DRAWS_DONE.fetch_add(1, Ordering::Relaxed);
             }
         }
+        // The census count (`lr::count`): a draw with no lane to run it is a refused draw too (`skipped` starts true).
+        count::note_draw(!skipped);
         drop(lane);
         // An open draw group still draws into its surfaces after this call: it keeps them pinned until the lane closes (a dispatch on
         // the gfx queue, the flip), so no other queue makes one larger or replaces it under the group.
@@ -2727,7 +2755,7 @@ pub fn queue_parts(
     let rec = Arc::new(Mutex::new(SpineRecorder::new(spine.clone(), slot, shared.arena.clone(), ops, shared.leaf.clone())));
     let holes = Arc::new(Mutex::new(HoleLog::default()));
     let draw: DrawCell = Arc::new(Mutex::new(None));
-    let queue = Arc::new(LiveQueue { shared: shared.clone(), spine: spine.clone(), slot, gfx, rec: rec.clone(), holes: holes.clone(), draw: draw.clone(), present: Mutex::new(super::livepresent::Presenter::new(Box::new(super::livepresent::VkPresentOps))) });
+    let queue = Arc::new(LiveQueue { shared: shared.clone(), spine: spine.clone(), slot, gfx, rec: rec.clone(), holes: holes.clone(), draw: draw.clone(), present: Mutex::new(super::livepresent::Presenter::new(Box::new(super::livepresent::VkPresentOps))), stops_seen: Mutex::new(super::Skips::default()) });
     let dispatch = LiveDispatch { shared: shared.clone(), spine: spine.clone(), slot, gfx, rec: rec.clone(), holes: holes.clone(), consumer: SeamCompute::new_live(slots, gpu), images: LockedImages::new(shared.clone(), slot), draw: draw.clone() };
     let draws = LiveDraws { images: LockedImages::new(shared.clone(), slot), shared, spine, slot, gfx, rec, holes, draw };
     (queue, dispatch, draws)
@@ -5650,10 +5678,15 @@ mod tests {
             m.extend(e);
         }
         // The first flip ends epoch 0 (nothing is complete yet: epoch 1 has not ended), the second completes it.
+        let base = count::snapshot();
         r.queue.shared.end_epoch(&r.spine);
         assert!(rings.row().contains("drained=0"), "{}", rings.row());
+        assert_eq!(count::snapshot().since(&base), count::Snapshot::default(), "nothing drained: nothing counted");
         r.queue.shared.end_epoch(&r.spine);
         assert!(rings.row().contains("rotations=2 drained=1 entries=1 holes=1"), "{}", rings.row());
+        // The ring's hole is in the census count by its name, once.
+        let d = count::snapshot().since(&base);
+        assert_eq!(d.holes.iter().map(|(n, c)| (*n, *c)).collect::<Vec<_>>(), vec![("desc_gpu_unmapped", 1)]);
         assert_eq!(mems[0].lock().len(), 16, "the ring was recycled");
     }
 
@@ -5669,5 +5702,143 @@ mod tests {
         let line = stop_line(0x909970, BASE + 0x1000, 0x1008, &w, &r.queue.shared.ring.lock(), 12);
         assert!(line.contains("root q4294967295 #16516 program none desc_gpu_resolver_no_ring (after 0 steps) cause target_msaa_extent chain "), "{line}");
         assert!(!line.contains("root unknown"), "{line}");
+    }
+
+    // ---- the census counts (`lr::count`): every hole by name, every draw and dispatch by verdict ----
+
+    #[test]
+    fn live_count_a_consumer_hole_a_ring_hole_and_a_cp_hole_are_counted_by_name_and_none_is_lost_past_the_line_cap() {
+        let base = count::snapshot();
+        // (A call that names nothing counts nothing: must change nothing.)
+        let log = Arc::new(Mutex::new(HoleLog::default()));
+        drop(LiveHoles::new(log.clone()));
+        assert_eq!(count::snapshot().since(&base), count::Snapshot::default());
+        // A consumer's holes: more than the line cap of the process, all counted; the queue's own log keeps its count as before.
+        let mut h = LiveHoles::new(log.clone());
+        for _ in 0..HOLE_LINES_MAX + 20 {
+            h.hole(Hole::new("rcount_test_consumer_hole", 0x1000));
+        }
+        h.hole(Hole::new("rcount_test_other_hole", 0x2000));
+        assert!(HOLE_LINES.load(Ordering::Relaxed) > HOLE_LINES_MAX, "the line cap was passed");
+        // A ring hole (the refusal ring's drain).
+        note_ring_hole(&Hole::new("rcount_test_ring_hole", 0x3000));
+        note_ring_hole(&Hole::new("rcount_test_ring_hole", 0x3000));
+        // A hole a CP operation names straight into the queue's log.
+        log.lock().note("rcount_test_cp_hole", 3);
+        let d = count::snapshot().since(&base);
+        let got: Vec<(&str, u64)> = d.holes.iter().map(|(n, c)| (*n, *c)).collect();
+        assert_eq!(got, vec![("rcount_test_consumer_hole", HOLE_LINES_MAX + 20), ("rcount_test_cp_hole", 3), ("rcount_test_other_hole", 1), ("rcount_test_ring_hole", 2)]);
+        // The queue's log holds what it held before this piece: the consumer's and the CP's holes by name, not the ring's.
+        let taken = log.lock().take();
+        assert_eq!(taken.get("rcount_test_consumer_hole"), Some(&(HOLE_LINES_MAX + 20)));
+        assert_eq!(taken.get("rcount_test_cp_hole"), Some(&3));
+        assert!(!taken.contains_key("rcount_test_ring_hole"));
+        // Taking the log counts nothing again.
+        assert_eq!(count::snapshot().since(&base), d);
+    }
+
+    #[test]
+    fn live_count_a_dispatch_run_and_a_dispatch_skip_count_in_their_verdict() {
+        let base = count::snapshot();
+        count_dispatch(&Verdict::Done);
+        count_dispatch(&Verdict::Done);
+        count_dispatch(&Verdict::Skip("rcount_test"));
+        count_dispatch(&Verdict::SkipDetail("rcount_test", 7));
+        let d = count::snapshot().since(&base);
+        assert_eq!((d.dispatches_clean, d.dispatches_refused, d.draws_clean, d.draws_refused), (2, 2, 0, 0));
+        // The sink's own refusals: no program in the store (a Skip verdict), and a dispatch the book skipped before the sink.
+        let r = Rig::new(true);
+        let at = At { queue: crate::gpu::GFX, submit: 3, packet: 0x500, seq: 7 };
+        let dp = DispatchPacket { groups: Some([1, 1, 1]), indirect: None, initiator: 0, predicated: false };
+        let base = count::snapshot();
+        let v = r.dispatch.lock().dispatch(&at, &dp, 0xd07cc984c3426d63, &Regs::new());
+        assert!(matches!(v, Verdict::Skip(_)), "{v:?}");
+        let d = count::snapshot().since(&base);
+        assert_eq!((d.dispatches_clean, d.dispatches_refused), (0, 1));
+        r.dispatch.lock().skipped(&at, 0x4000, &Regs::new(), "rcount_test_pgm");
+        let d = count::snapshot().since(&base);
+        assert_eq!((d.dispatches_clean, d.dispatches_refused, d.draws_clean, d.draws_refused), (0, 2, 0, 0));
+    }
+
+    /// A draw lane that runs every draw to its end.
+    struct DoneDraw;
+
+    impl DrawSkip for DoneDraw {
+        fn skip(&mut self, _at: &At, _c: &CommandCtx<'_>, _cx: &mut Ctx<'_>, name: &'static str) -> Verdict {
+            Verdict::Skip(name)
+        }
+        fn runs(&self) -> bool {
+            true
+        }
+        fn run(&mut self, _at: &At, _c: &CommandCtx<'_>, _cx: &mut Ctx<'_>) -> Verdict {
+            Verdict::Done
+        }
+    }
+
+    #[test]
+    fn live_count_a_draw_that_ran_and_a_draw_that_was_skipped_or_had_no_lane_count_in_their_verdict() {
+        let regs = Regs::new();
+        let base = count::snapshot();
+        // A lane that does not run draws, and a lane whose run is refused: refused draws.
+        let r = Rig::new(true);
+        r.draws.lock().command(&command_ctx(&regs, crate::gpu::GFX, 1));
+        let r2 = Rig::with(true, true);
+        r2.draws.lock().command(&command_ctx(&regs, crate::gpu::GFX, 1));
+        let d = count::snapshot().since(&base);
+        assert_eq!((d.draws_clean, d.draws_refused, d.dispatches_clean, d.dispatches_refused), (0, 2, 0, 0));
+        // A lane that runs the draw: a clean draw, and the draw status counter agrees.
+        *r2.draws.lock().draw.lock() = Some(SendDraw(Box::new(DoneDraw)));
+        let done = DRAWS_DONE.load(Ordering::Relaxed);
+        r2.draws.lock().command(&command_ctx(&regs, crate::gpu::GFX, 2));
+        r2.draws.lock().command(&command_ctx(&regs, crate::gpu::GFX, 3));
+        let d = count::snapshot().since(&base);
+        assert_eq!((d.draws_clean, d.draws_refused), (2, 2));
+        assert!(DRAWS_DONE.load(Ordering::Relaxed) >= done + 2);
+        // Another queue's draw is refused by name (`draw_not_on_graphics_queue`): the lane never runs it.
+        let slot2 = r2.spine.attach(7, "acb").unwrap();
+        let ring = FakeRing { used: 0, cap: u64::MAX, resets: Arc::new(AtomicU64::new(0)) };
+        let (_q, _d, mut other) = queue_parts(r2.queue.shared.clone(), r2.spine.clone(), slot2, false, Arc::new(NoSlots), Box::new(LogOps(r2.log.clone(), r2.fake.clone())), Box::new(ring));
+        other.command(&command_ctx(&regs, 7, 4));
+        let d = count::snapshot().since(&base);
+        assert_eq!((d.draws_clean, d.draws_refused), (2, 3));
+        // No draw lane could be made: the draw is not run, and it is a refused draw (its hole is counted by name).
+        let make: DrawMaker = Box::new(|| Err("rcount test: no lane".to_string()));
+        let shared = LiveShared::new(r2.arena.clone(), Arc::new(NoShaders), Box::new(NoImages), None, make);
+        let slot3 = r2.spine.attach(9, "acb2").unwrap();
+        let ring = FakeRing { used: 0, cap: u64::MAX, resets: Arc::new(AtomicU64::new(0)) };
+        let (_q, _d, mut nolane) = queue_parts(shared, r2.spine.clone(), slot3, true, Arc::new(NoSlots), Box::new(LogOps(r2.log.clone(), r2.fake.clone())), Box::new(ring));
+        nolane.command(&command_ctx(&regs, 9, 5));
+        let d = count::snapshot().since(&base);
+        assert_eq!((d.draws_clean, d.draws_refused), (2, 4));
+        assert_eq!(d.holes.get(name::LIVE_DRAW_LANE_UNAVAILABLE), Some(&1));
+    }
+
+    #[test]
+    fn live_count_the_readers_own_stops_are_counted_once_at_the_submission_end_and_the_consumers_holes_are_not_counted_twice() {
+        use super::super::Skips;
+        let r = Rig::new(true);
+        let base = count::snapshot();
+        let mut skips = Skips::default();
+        // Nothing noted: nothing counted (must change nothing).
+        r.queue.end_submission(&mut skips);
+        assert_eq!(count::snapshot().since(&base), count::Snapshot::default());
+        // The reader stopped twice by one name, once by another with a detail; a consumer named a hole in the same submission.
+        skips.note("rcount_test_stop_a");
+        skips.note_detail("rcount_test_stop_b", 5);
+        skips.note_detail("rcount_test_stop_b", 5);
+        LiveHoles::new(r.queue.holes.clone()).hole(Hole::new("rcount_test_cons_hole", 0x10));
+        r.queue.end_submission(&mut skips);
+        let d = count::snapshot().since(&base);
+        let got: Vec<(&str, u64)> = d.holes.iter().map(|(n, c)| (*n, *c)).collect();
+        assert_eq!(got, vec![("rcount_test_cons_hole", 1), ("rcount_test_stop_a", 1), ("rcount_test_stop_b5", 2)], "the hole once, the stops once each");
+        assert_eq!(skips.count("rcount_test_cons_hole"), 1, "the reader's refusals still hold the consumer's hole as before");
+        // A later submission with nothing new counts nothing; one new stop counts only itself.
+        r.queue.end_submission(&mut skips);
+        assert_eq!(count::snapshot().since(&base), d);
+        skips.note("rcount_test_stop_a");
+        r.queue.end_submission(&mut skips);
+        let d2 = count::snapshot().since(&base);
+        assert_eq!(d2.holes.get("rcount_test_stop_a"), Some(&2));
+        assert_eq!((d2.holes.get("rcount_test_stop_b5"), d2.holes.get("rcount_test_cons_hole")), (Some(&2), Some(&1)));
     }
 }

@@ -2599,8 +2599,9 @@ enum Issue {
 
 /// The rectangle of its target a replayed draw is proved to cover (`coverproof::must_rect`), or the name of why not. Only an auto
 /// draw of at most six vertices is asked: an indexed or an indirect one has no proof, and nothing is guessed from the size of its
-/// issue. `split`: a draw made once for each face has the state of one face only.
-fn cover_of(pair: &StagePair, regs: &Regs, issue: &Issue, instances: u32, state: &EmitState, tgt: &Targets, split: bool) -> Result<reads::Rect, &'static str> {
+/// issue. `split`: a draw made once for each face has the state of one face only. `mem`: the save's bytes for a position fetched from a
+/// vertex buffer (`coverproof::SaveBytes`, a strict replay's only; None: such a draw stays `cover_vs_load`).
+fn cover_of(pair: &StagePair, regs: &Regs, issue: &Issue, instances: u32, state: &EmitState, tgt: &Targets, split: bool, mem: Option<&dyn coverproof::FetchMem>) -> Result<reads::Rect, &'static str> {
     let Issue::Auto(vertices) = issue else { return Err(coverproof::name::DRAW_KIND) };
     if split {
         return Err(coverproof::name::STATE);
@@ -2620,7 +2621,7 @@ fn cover_of(pair: &StagePair, regs: &Regs, issue: &Issue, instances: u32, state:
     let user = super::stagedecode::vertex_user(regs);
     // DB_SHADER_CONTROL.KILL_ENABLE (bit 6).
     let kill_enable = targets::ctx(regs, 0x2880C) & (1 << 6) != 0;
-    coverproof::must_rect(&coverproof::Draw { vs, user: &user, vertices: *vertices, instances, raster: &raster, kill_enable })
+    coverproof::must_rect(&coverproof::Draw { vs, user: &user, vertices: *vertices, instances, raster: &raster, kill_enable, mem })
 }
 
 /// Records a draw's write of a target: the layers are touched; the proved rectangle (when there is one) is proved of the first layer
@@ -4054,7 +4055,15 @@ impl DrawLane {
         // The pixels this draw is proved to cover (`coverproof`), replay only and only when some plane is overwritten at all: what the
         // ledger's cover and `Wrote` may record. Every outcome is counted by name.
         let proved = if cx.unrun.is_replay() && (over.color.iter().any(|&b| b) || over.depth || over.stencil) {
-            let r = cover_of(pair, regs, issue, c.num_instances, &state, tgt, back.is_some());
+            // A position fetched from a vertex buffer is read from the save's bytes in a strict replay only (not `--run-all`, whose reads are
+            // stand-ins, and not a live call): at most six fetches of at most 16 bytes, once per asked draw.
+            let r = {
+                let (arena, images, unrun) = (cx.io.arena, &*cx.images, &cx.unrun);
+                let (unrun_has, image_newer) = (|r: GuestRange| unrun.covers(r), |r: GuestRange| images.guest_sync_owed(arena, r));
+                let save = coverproof::SaveBytes { arena, unrun: &unrun_has, image_newer: &image_newer };
+                let strict = cx.unrun.records_uses() && !cx.unrun.run_all();
+                cover_of(pair, regs, issue, c.num_instances, &state, tgt, back.is_some(), if strict { Some(&save) } else { None })
+            };
             coverproof::note(match &r {
                 Ok(_) => coverproof::name::PROVED,
                 Err(e) => *e,

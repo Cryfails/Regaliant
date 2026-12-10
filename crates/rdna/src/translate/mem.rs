@@ -238,6 +238,17 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
                 tr.set_sreg(s, v)?;
             }
             tr.local_index = Some(idx);
+            // A padded group (`Spec::lane_pad`): an invocation past the group's threads is a lane with no work-item, which starts with its
+            // EXEC bit 0 (RDNA 2 ISA, section 3.12.1, Table 6: EXEC is "workitem valid mask") and so writes nothing until the program turns
+            // its bit on. In wave-mask mode the entry masks are the valid masks already (`translate`), the lane's own bit in them is 0.
+            if tr.pad_threads != 0 && !tr.wave_masks {
+                let threads: u32 = tr.spec.cs_local_size.iter().map(|&x| x.max(1)).product();
+                let kt = tr.u(threads);
+                let valid = e(tr.b.u_less_than(tr.t.bool_, None, idx, kt))?;
+                let (one, zero) = (tr.u(1), tr.u(0));
+                let lo = e(tr.b.select(tr.t.u32, None, valid, one, zero))?;
+                tr.set_sreg(crate::OP_EXEC_LO as u32, lo)?;
+            }
             // (Subgroup waves: lanes numbered within the subgroup, `T::lane`.)
             if !tr.sg_waves {
                 let km = tr.u(if tr.spec.wave64 { 63 } else { 31 });

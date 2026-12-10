@@ -416,6 +416,8 @@ fn decode(b: &[u8], plan_key: u64, spec_hash: u64) -> Option<Output> {
         in_mask,
         bary_gs,
         first_lane: Vec::new(),
+        pad_needed: false,
+        group_padded_lanes: 0,
     })
 }
 
@@ -445,6 +447,8 @@ mod tests {
             in_mask: 0b1011,
             bary_gs: Some(rdna::translate::gs::BaryIo { per_vertex: vec![(1, [4, 5])], bary: [6, 7] }),
             first_lane: Vec::new(),
+            pad_needed: false,
+            group_padded_lanes: 0,
         };
         let b = encode(&o, 0x1234, 0x5678);
         let d = decode(&b, 0x1234, 0x5678).expect("decodes");
@@ -492,6 +496,8 @@ mod storero_tests {
             in_mask: 0,
             bary_gs: None,
             first_lane: Vec::new(),
+            pad_needed: false,
+            group_padded_lanes: 0,
         };
         store(1, 2, &out);
         if ro {

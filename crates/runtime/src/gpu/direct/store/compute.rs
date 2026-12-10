@@ -362,6 +362,7 @@ pub(crate) fn native_spec(regs: &ComputeRegs, wave64: bool, resources: Vec<ResSp
         clip_planes: false,
         out_semantics: Vec::new(),
         lane_identity: true,
+        lane_pad: false,
         vertex_input_limit: None,
         float_mode: Some(regs.float_mode()),
         vgprs: Some(regs.vgprs(wave64)),
@@ -417,6 +418,8 @@ pub(crate) struct Lowered {
     pub recipe: Vec<RecipeRow>,
     pub resources: Vec<Resource>,
     pub warnings: Vec<String>,
+    /// The invocations the program's group has past its threads (`Spec::lane_pad`): 0 for a group that is not padded.
+    pub group_padded_lanes: u32,
 }
 
 fn binding_refusal(kind: BindingKind, bindless: bool, addresses: bool) -> Option<&'static str> {
@@ -604,9 +607,20 @@ pub(crate) fn lower_with(capture: &ComputeCapture, wave64: bool, resources: Opti
     spec.bindless = bindless;
     // The fixed layout has no storage buffer descriptor: a program with a buffer or a global base reads it by address.
     spec.addresses = addresses || (bindless && plan.resources.iter().any(|r| matches!(r.kind, ResKind::Buffer | ResKind::Global)));
-    let spec_words = spec.to_words();
-    let translated = shaders::translate_code_unkept(&capture.code, capture.code_hash, spec.clone())
+    let mut translated = shaders::translate_code_unkept(&capture.code, capture.code_hash, spec.clone())
         .map_err(|e| Refusal::with(refusal::TRANSLATE_REFUSED, normalized(&e)))?;
+    // A group that is not a whole number of 32-lane subgroups, whose program uses subgroup operations or lane reads, runs padded to whole
+    // subgroups with the lanes past the group's threads starting with EXEC off (`Spec::lane_pad`; ISA 3.12.1 Table 6; Vulkan
+    // REQUIRE_FULL_SUBGROUPS). Translated again with the flag; the flag is part of the program's spec words, so a stored program is
+    // lowered the same way when it is read back, and its pipeline is made with full 32-lane subgroups (`computevk::whole_subgroups`).
+    // Cost: translation time only, once per such program (a second translation); at run time the extra invocations of the last
+    // subgroup (fewer than 32 per group, lanes of a wave that is launched whole on a 32-lane device anyway).
+    if translated.out.pad_needed {
+        spec.lane_pad = true;
+        translated = shaders::translate_code_unkept(&capture.code, capture.code_hash, spec.clone())
+            .map_err(|e| Refusal::with(refusal::TRANSLATE_REFUSED, normalized(&e)))?;
+    }
+    let spec_words = spec.to_words();
     // The first-lane reads the scan left to the translation: each must have been translated by the path that is proven.
     if let Some(form) = super::lanes::first_lane_unproven(&lanes.first_lane, &lanes.first_lane_uniform, &translated.out.first_lane) {
         return Err(Refusal::with(refusal::CROSS_LANE_UNPROVEN, form));
@@ -663,7 +677,7 @@ pub(crate) fn lower_with(capture: &ComputeCapture, wave64: bool, resources: Opti
         kinds.push(Resource { res: index as u32, kind, writes: res.written });
     }
     let program = ComputeProgram { cs: record, modifier: capture.modifier, from_registers: capture.from_registers, push, sgpr_pc, flags, bindings, watchdog };
-    Ok(Lowered { program, spirv, recipe: rows, resources: kinds, warnings: translated.out.warnings.clone() })
+    Ok(Lowered { program, spirv, recipe: rows, resources: kinds, warnings: translated.out.warnings.clone(), group_padded_lanes: translated.out.group_padded_lanes })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -896,14 +910,27 @@ pub(crate) struct Census {
     /// Detail counts for the names that carry a reason (`translate_refused`, `translator_warning`,
     /// `compute_binding_unsupported`).
     pub details: BTreeMap<(String, String), u64>,
+    /// Programs that run padded (`Spec::lane_pad`) and the invocations they add per group, summed: the count row
+    /// `group_padded_lanes`.
+    pub group_padded_programs: u64,
+    pub group_padded_lanes: u64,
 }
 
 impl Census {
+    /// Counts a padded program (`Lowered::group_padded_lanes` not 0).
+    pub(crate) fn note_padded(&mut self, lowered: &Lowered) {
+        if lowered.group_padded_lanes != 0 {
+            self.group_padded_programs += 1;
+            self.group_padded_lanes += u64::from(lowered.group_padded_lanes);
+        }
+    }
+
     pub(crate) fn note(&mut self, outcome: &Result<Lowered, Refusal>) {
         self.items += 1;
         match outcome {
-            Ok(_) => {
+            Ok(lowered) => {
                 self.lowered += 1;
+                self.note_padded(lowered);
             }
             Err(refusal) => {
                 *self.refused.entry(refusal.name.clone()).or_default() += 1;
@@ -931,6 +958,7 @@ impl Census {
         for ((name, detail), count) in details.into_iter().take(40) {
             rows.push(format!("COMPUTE CENSUS {label} detail name={name} count={count} reason=[{detail}]"));
         }
+        rows.push(format!("COMPUTE CENSUS {label} count name=group_padded_lanes programs={} lanes={}", self.group_padded_programs, self.group_padded_lanes));
         rows
     }
 }
@@ -1284,6 +1312,7 @@ pub(crate) fn load_programs_timed(paths: Vec<PathBuf>, threads: usize) -> Result
             Ok(again) => {
                 census.items += 1;
                 census.lowered += 1;
+                census.note_padded(&again);
                 loaded.push(again);
             }
             Err(refusal) => census.note(&Err(refusal)),
@@ -1718,6 +1747,85 @@ mod tests {
         census.note(&lower(&capture(rsrc2(17, 0), [64, 1, 1]), true, None));
         assert_eq!((census.items, census.lowered, census.refused.get(refusal::USER_SGPR_OVER_16)), (3, 1, Some(&2)));
         assert!(census.rows("t")[0].contains("items=3 lowered=1"));
+        // The count row of the padded groups is there, 0 where none is padded.
+        assert!(census.rows("t").last().unwrap().ends_with("count name=group_padded_lanes programs=0 lanes=0"), "{:?}", census.rows("t"));
+    }
+
+    /// `v_readfirstlane_b32 s8, v1; s_endpgm` (a ballot in every wave size), or `v_mov_b32 v2, 1.0; s_endpgm` (no subgroup operation).
+    fn group_capture(local: [u32; 3], subgroup_op: bool) -> ComputeCapture {
+        use crate::gpu::lane_probe::asm;
+        let code = if subgroup_op { [asm::vop1("v_readfirstlane_b32", 8, asm::v(1)), vec![END]].concat() } else { [asm::vop1("v_mov_b32", 2, asm::k(0)), vec![END]].concat() };
+        ComputeCapture::new(header(&regs(rsrc2(2, 0), local)), &code, 0x12).unwrap()
+    }
+
+    /// The local size the module declares (OpExecutionMode LocalSize).
+    fn module_local_size(spirv: &[u32]) -> Vec<u32> {
+        let mut i = 5;
+        while i < spirv.len() {
+            let (wc, opcode) = ((spirv[i] >> 16) as usize, spirv[i] & 0xFFFF);
+            if opcode == 16 && spirv[i + 2] == 17 {
+                return spirv[i + 3..i + wc].to_vec();
+            }
+            i += wc.max(1);
+        }
+        panic!("no LocalSize")
+    }
+
+    /// A group that is not a whole number of 32-lane subgroups, whose program uses a subgroup operation, is lowered padded: the spec says so
+    /// (`Spec::lane_pad`, so a stored program is lowered the same way), the module's local size is the thread count rounded up to 32, the
+    /// pipeline is made with full subgroups, the census counts the lanes. A whole group, and a partial one with no subgroup operation, are as
+    /// they were (no flag, no padded lane).
+    #[test]
+    fn a_partial_group_with_a_subgroup_operation_is_lowered_padded_and_the_others_are_not() {
+        let mut census = Census::default();
+        for (local, wave64, padded) in [([20u32, 1, 1], false, 12u32), ([48, 1, 1], true, 16), ([5, 3, 2], false, 2), ([100, 1, 1], true, 28), ([1, 2, 1], false, 30)] {
+            let lowered = lower(&group_capture(local, true), wave64, None).ok().unwrap_or_else(|| panic!("{local:?} wave64 {wave64}"));
+            let threads: u32 = local.iter().product();
+            assert_eq!(lowered.group_padded_lanes, padded, "{local:?}");
+            assert_eq!(module_local_size(&lowered.spirv), vec![threads + padded, 1, 1], "{local:?}");
+            assert!(lowered.warnings.is_empty(), "{local:?}: {:?}", lowered.warnings);
+            let spec = lowered.program.cs.key_spec().unwrap();
+            assert!(spec.lane_pad && spec.lane_identity, "{local:?}");
+            assert!(super::super::computevk::whole_subgroups(&lowered.program), "{local:?}");
+            // The stored record read back is lowered the same way (`load_programs`): the flag is in its spec words.
+            let again = lower_with(&group_capture(local, true), spec.wave64, Some(&spec.resources), spec.bindless, spec.addresses, true).ok().unwrap();
+            assert_eq!(again.program, lowered.program, "{local:?}");
+            census.note(&Ok(lowered));
+        }
+        assert_eq!((census.group_padded_programs, census.group_padded_lanes), (5, 12 + 16 + 2 + 28 + 30));
+        assert!(census.rows("t").last().unwrap().ends_with("count name=group_padded_lanes programs=5 lanes=88"));
+        // Must change nothing: whole groups (3D too), and partial groups with no subgroup operation.
+        for (local, wave64) in [([32u32, 1, 1], false), ([64, 1, 1], true), ([96, 1, 1], false), ([96, 1, 1], true), ([8, 4, 3], false)] {
+            let lowered = lower(&group_capture(local, true), wave64, None).ok().unwrap();
+            let spec = lowered.program.cs.key_spec().unwrap();
+            assert!(!spec.lane_pad && lowered.group_padded_lanes == 0, "{local:?}");
+            assert_eq!(module_local_size(&lowered.spirv), vec![local.iter().product::<u32>(), 1, 1]);
+            assert!(super::super::computevk::whole_subgroups(&lowered.program));
+        }
+        for (local, wave64) in [([20u32, 1, 1], false), ([48, 1, 1], true), ([1, 1, 1], false)] {
+            let lowered = lower(&group_capture(local, false), wave64, None).ok().unwrap();
+            let spec = lowered.program.cs.key_spec().unwrap();
+            assert!(!spec.lane_pad && lowered.group_padded_lanes == 0, "{local:?}");
+            assert_eq!(module_local_size(&lowered.spirv), vec![local[0], local[1], local[2]]);
+            assert!(!super::super::computevk::whole_subgroups(&lowered.program), "{local:?}");
+        }
+    }
+
+    /// A made-up device report: 32-lane full subgroups offered or not (`Ctx::compute_full32`). A padded program needs them, as a whole-subgroup
+    /// program does; a device without them refuses it by the one name (`lane_identity_device`); a partial program with no subgroup operation
+    /// does not need them and runs on either.
+    #[test]
+    fn a_padded_program_needs_the_devices_full_subgroups_and_a_device_without_them_refuses_it_by_name() {
+        use super::super::computevk::full_subgroups;
+        let padded = lower(&group_capture([20, 1, 1], true), false, None).ok().unwrap().program;
+        let whole = lower(&group_capture([64, 1, 1], true), true, None).ok().unwrap().program;
+        let plain = lower(&group_capture([20, 1, 1], false), false, None).ok().unwrap().program;
+        for program in [&padded, &whole] {
+            assert_eq!(full_subgroups(program, true), Ok(true));
+            assert_eq!(full_subgroups(program, false).err().map(|r| r.name), Some(super::super::computevk::refusal::LANE_IDENTITY_DEVICE.to_string()));
+        }
+        assert_eq!(full_subgroups(&plain, true), Ok(false));
+        assert_eq!(full_subgroups(&plain, false), Ok(false));
     }
 
     #[test]

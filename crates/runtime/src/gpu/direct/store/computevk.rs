@@ -69,12 +69,26 @@ impl BuildRow {
 /// Whether the program's group is a whole number of 32-lane subgroups, which its lane identity (`Spec::lane_identity`) is built on:
 /// the object is then made with a required subgroup size of 32 and full subgroups (Vulkan spec, VkPipelineShaderStageCreateFlagBits
 /// REQUIRE_FULL_SUBGROUPS, VkPipelineShaderStageRequiredSubgroupSizeCreateInfo; the local size in X, one row of all the threads
-/// (`T::identity`), a multiple of 32).
-fn whole_subgroups(program: &ComputeProgram) -> bool {
+/// (`T::identity`), a multiple of 32). A group that is not (threads not a multiple of 32) is one too when the program was translated
+/// padded (`Spec::lane_pad`): its module declares the thread count rounded up to a multiple of 32 as the local size in X. A device that
+/// does not offer 32-lane full subgroups (`Ctx::compute_full32`) refuses such a program by name (`lane_identity_device`), as any
+/// whole-subgroup program.
+pub(super) fn whole_subgroups(program: &ComputeProgram) -> bool {
     program.regs().map_or(false, |regs| {
         let threads: u64 = regs.num_thread.iter().map(|&x| u64::from((x & 0xFFFF).max(1))).product();
-        threads % 32 == 0
+        threads % 32 == 0 || program.cs.key_spec().is_ok_and(|s| s.lane_pad)
     })
+}
+
+/// Whether the program's pipeline is made with 32-lane full subgroups, given what the device offers (`Ctx::compute_full32`, the reported
+/// computeFullSubgroups and requiredSubgroupSize 32 for compute): a whole-subgroup or padded program needs them, and a device that does not
+/// offer them refuses it by name (`lane_identity_device`), the one named fallback. Any other program needs neither.
+pub(super) fn full_subgroups(program: &ComputeProgram, compute_full32: bool) -> Result<bool, Refusal> {
+    let whole = whole_subgroups(program);
+    if whole && !compute_full32 {
+        return Err(Refusal::new(refusal::LANE_IDENTITY_DEVICE));
+    }
+    Ok(whole)
 }
 
 fn header(c: &runtime_vk::Ctx, program: &ComputeProgram) -> BinaryHeader {
@@ -165,12 +179,13 @@ fn create(c: &runtime_vk::Ctx, d: &Device, program: &ComputeProgram, code_type: 
         push_ranges: if bindless { &crate::gpu::native_frame::bindless::PUSH_RANGE } else { &[] },
         layout_generation: 0,
     };
-    let whole = whole_subgroups(program);
-    if whole && !c.compute_full32 {
-        destroy_layouts(c, set_layout, pipeline_layout);
-        return Err(Refusal::new(refusal::LANE_IDENTITY_DEVICE));
-    }
-    let full = whole && c.compute_full32;
+    let full = match full_subgroups(program, c.compute_full32) {
+        Ok(full) => full,
+        Err(refusal) => {
+            destroy_layouts(c, set_layout, pipeline_layout);
+            return Err(refusal);
+        }
+    };
     let subgroup = (full || c.wants_subgroup32(vk::ShaderStageFlags::COMPUTE)).then_some(32);
     match unsafe { d.create_stage_full(&interface, vk::ShaderStageFlags::COMPUTE, vk::ShaderStageFlags::empty(), code_type, bytes, subgroup, full) } {
         Ok(shader) => Ok(ComputeObject {
@@ -230,11 +245,7 @@ fn driver_input(c: &runtime_vk::Ctx, program: &ComputeProgram) -> Option<Vec<u8>
     if program.sgpr_pc || program.regs().is_err() {
         return None;
     }
-    let whole = whole_subgroups(program);
-    if whole && !c.compute_full32 {
-        return None;
-    }
-    let full = whole && c.compute_full32;
+    let full = full_subgroups(program, c.compute_full32).ok()?;
     let bindless = program.cs.key_spec().is_ok_and(|s| s.bindless);
     let sets = if bindless {
         vec![super::reuse::SetShape::table()]

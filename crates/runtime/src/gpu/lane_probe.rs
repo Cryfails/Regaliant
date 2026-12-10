@@ -338,13 +338,21 @@ struct Guest<'a> {
 struct Lowering {
     spirv_words: usize,
     warnings: Vec<String>,
+    /// The invocations the group has past its threads (`Spec::lane_pad`).
+    padded_lanes: u32,
 }
 
 /// Lowers (`compute::lower`, wave64, native spec) and runs `g` on the device with a required subgroup size
 /// (None: the driver's default). Returns each buffer's words after the run.
 unsafe fn run(ctx: &Ctx, g: &Guest, subgroup: Option<u32>) -> R<(Vec<Vec<u32>>, Lowering)> {
+    run_group(ctx, g, subgroup, [64, 1, 1], true, false)
+}
+
+/// `run` for a group of `local` threads, wave64 or wave32; `checked`: lowered by `lower` (the cross-lane check runs) instead of
+/// `lower_unchecked_lanes`.
+unsafe fn run_group(ctx: &Ctx, g: &Guest, subgroup: Option<u32>, local: [u32; 3], wave64: bool, checked: bool) -> R<(Vec<Vec<u32>>, Lowering)> {
     let rsrc2 = 16 << 1 | g.lds_units << 15;
-    let cap = ComputeCapture::from_dispatch_registers(g.code, 0x402c_0000, rsrc2, [64, 1, 1]).map_err(|e| e.to_string())?;
+    let cap = ComputeCapture::from_dispatch_registers(g.code, 0x402c_0000, rsrc2, local).map_err(|e| e.to_string())?;
     let regs = ComputeRegs::read(&cap.header).map_err(|e| e.to_string())?;
     let insts = rdna::decode_program(&cap.code).map_err(|e| e.0)?;
     let plan = rdna::analysis::analyze_opts(&insts, regs.user_sgprs() as u16, 0, false);
@@ -353,8 +361,10 @@ unsafe fn run(ctx: &Ctx, g: &Guest, subgroup: Option<u32>) -> R<(Vec<Vec<u32>>, 
         ResKind::Global => ResSpec::Global,
         other => panic!("probe program uses {other:?}"),
     }).collect();
-    let lowered = lower_unchecked_lanes(&cap, true, Some(&specs)).map_err(|e| format!("lower refused: {e}"))?;
-    let translated = shaders::translate_code_unkept(&cap.code, cap.code_hash, native_spec(&regs, true, specs.clone()))?;
+    let lowered = if checked { lower(&cap, wave64, Some(&specs)) } else { lower_unchecked_lanes(&cap, wave64, Some(&specs)) }.map_err(|e| format!("lower refused: {e}"))?;
+    let mut spec = native_spec(&regs, wave64, specs.clone());
+    spec.lane_pad = lowered.group_padded_lanes != 0;
+    let translated = shaders::translate_code_unkept(&cap.code, cap.code_hash, spec)?;
 
     // The SGPR block: user data, resource info (bias 0, stride 0, bytes, no index limit), code base 0.
     let dwords = tr::sgpr_data_dwords(&translated.plan) as usize;
@@ -449,7 +459,7 @@ unsafe fn run(ctx: &Ctx, g: &Guest, subgroup: Option<u32>) -> R<(Vec<Vec<u32>>, 
     }
     ctx.free_buf(ubo);
     ctx.free_buf(wd);
-    Ok((out, Lowering { spirv_words: lowered.spirv.len(), warnings: lowered.warnings }))
+    Ok((out, Lowering { spirv_words: lowered.spirv.len(), warnings: lowered.warnings, padded_lanes: lowered.group_padded_lanes }))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1018,5 +1028,107 @@ fn lane_probe_forms() {
                 }
             }
         }
+    }
+}
+
+/// A group that is not a whole number of 32-lane subgroups, run padded on the iGPU (`Spec::lane_pad`): the module's workgroup is the
+/// thread count rounded up to a multiple of 32, the invocations past the group start with EXEC off (they write nothing: their
+/// output words keep the sentinel), and a ballot read as a value is the valid mask, bit for bit. Run: `cargo test -p dsport
+/// padded_group -- --ignored --nocapture` (AMD iGPU only; skips where there is none).
+#[cfg(test)]
+mod padded_group {
+    use super::*;
+
+    const SENTINEL: u32 = 0xDEAD_BEEF;
+    const SG: u32 = 16;
+
+    /// Guest: v2 = tid * 4; v1 = A[tid] (tid + 1); EXEC at entry, the ballot of A != 0, readlane of the lanes the user SGPRs name, a
+    /// neighbour swap in the quad (DPP or ds_swizzle); results stored to regions of `n` dwords of the output buffer (s[4:7]) under the
+    /// EXEC the program was launched with. User data: s8 = a lane that exists, s9 = a lane past the group.
+    fn guest(wave64: bool, swap: Vec<u32>, wait_lgkm: bool) -> Vec<u32> {
+        let mut p = Vec::new();
+        p.extend(asm::sop1(if wave64 { "s_mov_b64" } else { "s_mov_b32" }, 20, EXEC));
+        p.extend(asm::vop2("v_lshlrev_b32", 2, k(2), v(0)));
+        p.extend(asm::buffer("buffer_load_dword", 1, 2, 0, true, 0));
+        p.push(S_WAITCNT_VM0);
+        p.extend(asm::vopc("v_cmp_lg_u32", ZERO, v(1)));
+        p.extend(asm::sop1(if wave64 { "s_mov_b64" } else { "s_mov_b32" }, 22, VCC));
+        p.extend(asm::vop3("v_readlane_b32_e64", 24, v(1), 8, 0, 0));
+        p.extend(asm::vop3("v_readlane_b32_e64", 25, v(1), 9, 0, 0));
+        p.extend(swap);
+        if wait_lgkm {
+            p.push(0xBF8C_C07F);
+        }
+        for (n, s) in [20u32, 21, 22, 23, 24, 25].iter().enumerate() {
+            p.extend(asm::vop1("v_mov_b32", 4 + n as u32, *s));
+        }
+        for (n, r) in [3u32, 4, 5, 6, 7, 8, 9].iter().enumerate() {
+            p.extend(asm::buffer("buffer_store_dword", *r, 2, 4, true, 256 * n as u32));
+        }
+        p.extend(asm::sopp("s_endpgm", 0));
+        p
+    }
+
+    fn run_it(ctx: &Ctx, code: &[u32], threads: u32, wave64: bool) -> R<(Vec<u32>, Lowering)> {
+        let a: Vec<u32> = (0..64).map(|t| if t < threads { t + 1 } else { 0x7777_0000 + t }).collect();
+        let user = [0, 0, 0, 0, 0, 0, 0, 0, 5, if wave64 { 55 } else { 25 }];
+        let g = Guest { code, user: &user, lds_units: 0, bufs: &[(0, a), (4, vec![SENTINEL; 7 * 64])] };
+        let (out, lw) = unsafe { run_group(ctx, &g, Some(32), [threads, 1, 1], wave64, true)? };
+        Ok((out[1].clone(), lw))
+    }
+
+    fn region(out: &[u32], n: usize) -> &[u32] {
+        &out[n * 64..n * 64 + 64]
+    }
+
+    #[test]
+    #[ignore]
+    fn padded_group_wave64_48_threads_on_the_device() {
+        let Ok(ctx) = (unsafe { Ctx::new() }) else { println!("PADDED skipped: no AMD iGPU"); return };
+        let swap = asm::vop1_dpp("v_mov_b32", 3, 1, 0xB1, 0, 1, 0xF, 0xF);
+        let code = guest(true, swap, false);
+        let (out, lw) = run_it(&ctx, &code, 48, true).expect("run");
+        assert_eq!(lw.padded_lanes, 16, "{:?}", lw.warnings);
+        assert!(lw.warnings.is_empty(), "{:?}", lw.warnings);
+        for t in 0..48usize {
+            // The neighbour in the pair (quad_perm [1,0,3,2]), FI 1.
+            assert_eq!(region(&out, 0)[t], (t as u32 ^ 1) + 1, "dpp lane {t}");
+            // EXEC at entry: the valid mask of the 48 work-items.
+            assert_eq!((region(&out, 1)[t], region(&out, 2)[t]), (0xFFFF_FFFF, 0x0000_FFFF), "exec lane {t}");
+            // The ballot of A != 0, read as a value: the 48-bit valid mask.
+            assert_eq!((region(&out, 3)[t], region(&out, 4)[t]), (0xFFFF_FFFF, 0x0000_FFFF), "ballot lane {t}");
+            // A lane that exists, and one that has no work-item (0).
+            assert_eq!((region(&out, 5)[t], region(&out, 6)[t]), (6, 0), "readlane lane {t}");
+        }
+        // Past the group: nothing written (EXEC 0 from the start).
+        for r in 0..7 {
+            for t in 48..64 {
+                assert_eq!(region(&out, r)[t], SENTINEL, "region {r} lane {t}");
+            }
+        }
+        println!("PADDED wave64 48: ok");
+    }
+
+    #[test]
+    #[ignore]
+    fn padded_group_wave32_20_threads_on_the_device() {
+        let Ok(ctx) = (unsafe { Ctx::new() }) else { println!("PADDED skipped: no AMD iGPU"); return };
+        let swap = asm::ds("ds_swizzle_b32", 0, 1, 3, 0xB1, 0x80);
+        let code = guest(false, swap, true);
+        let (out, lw) = run_it(&ctx, &code, 20, false).expect("run");
+        assert_eq!(lw.padded_lanes, 12, "{:?}", lw.warnings);
+        assert!(lw.warnings.is_empty(), "{:?}", lw.warnings);
+        for t in 0..20usize {
+            assert_eq!(region(&out, 0)[t], (t as u32 ^ 1) + 1, "swizzle lane {t}");
+            assert_eq!(region(&out, 1)[t], 0x000F_FFFF, "exec lane {t}");
+            assert_eq!(region(&out, 3)[t], 0x000F_FFFF, "ballot lane {t}");
+            assert_eq!((region(&out, 5)[t], region(&out, 6)[t]), (6, 0), "readlane lane {t}");
+        }
+        for r in 0..7 {
+            for t in 20..32 {
+                assert_eq!(region(&out, r)[t], SENTINEL, "region {r} lane {t}");
+            }
+        }
+        println!("PADDED wave32 20: ok");
     }
 }

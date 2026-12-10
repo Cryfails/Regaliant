@@ -22,8 +22,11 @@
 //!   REQUIRE_FULL_SUBGROUPS, required subgroup size, SubgroupId, SubgroupLocalInvocationId; quoted in the translator). No
 //!   relation between `LocalInvocationIndex` and `SubgroupLocalInvocationId` is used, so nothing here rests on a card's
 //!   behaviour; a card that cannot create such a pipeline refuses the program by name (`lane_identity_device`). A group
-//!   that is not a whole number of 32-lane subgroups has no such numbering: the translation warns of any subgroup
-//!   operation in it, which is a refusal.
+//!   that is not a whole number of 32-lane subgroups runs padded (`Spec::lane_pad`, `compute::lower_with`): its workgroup is
+//!   declared with the thread count rounded up to the next multiple of 32, so every subgroup is whole (REQUIRE_FULL_SUBGROUPS),
+//!   and the invocations past the group start with their guest EXEC bit 0, as the work-item valid mask starts the last wave
+//!   (ISA 3.12.1, Table 6). Their thread ids lie past the group; the lane numbering of the others is the one above. A read of a
+//!   lane that has no work-item, by a lane select the code does not fix, returns 0 (`T::wave_read`).
 //!
 //! The rules, by form (guide sections in brackets; RDNA2 ISA reference guide, AMD, 30 November 2020):
 //! - DPP16 on a VOP1 or VOP2 op, any op (6.9; 13.3.9, Table 90 and 91): control `quad_perm` (0x000-0x0FF), `row_shl`
@@ -59,7 +62,8 @@
 //!   32 lanes the lane is in (a wave64's halves are independent, 10.4.4), which is one Vulkan subgroup. The swizzle takes
 //!   every offset mode the guide defines: FFT, rotate, quad and the and/or/xor mask (`@rotate_mask_not_defined`: the
 //!   guide's rotate examples with a nonzero mask differ from its pseudocode). The permutes take any index, offset1 zero
-//!   (`@offset1_not_defined`). A group that is not a whole number of subgroups is `@partial_subgroup`. Every EXEC: an
+//!   (`@offset1_not_defined`). A group that is not a whole number of subgroups is padded to whole subgroups (above): the lanes
+//!   past the group are lanes with EXEC off, which an exchange reads as 0 and does not write. Every EXEC: an
 //!   off source lane reads 0 and an off lane is not written (the translation, `permute_exact`, `swizzle_exact`).
 //!
 //! The scan keeps three facts: whether EXEC is known all ones (the work-items of every wave exist and are on), which SGPR pair
@@ -197,16 +201,11 @@ pub(crate) fn judge(i: &Inst, g: &Group) -> Option<(String, Verdict)> {
                     return why("source_not_vgpr");
                 }
                 // Lane is S1 mod the wave size (guide 12.12, V_READLANE_B32). An SGPR select is the wave's one value (SGPRs are
-                // per wave, guide chapter 3) and the translation masks it as the guide does; which lane it names is not known
-                // here, so the group must have every lane of every wave (`@lane_unknown_in_partial_wave`).
+                // per wave, guide chapter 3) and the translation masks it as the guide does. Which lane it names is not known
+                // here: in a group that is not a whole number of waves it may name a lane with no work-item, which the guide gives
+                // no register value; the translation reads 0 there (`T::wave_read`), so the group needs no refusal for it.
                 let Some(c) = c else {
-                    return if !is_scalar(i.src(1)) {
-                        why("lane_not_scalar")
-                    } else if !g.whole_waves() {
-                        why("lane_unknown_in_partial_wave")
-                    } else {
-                        Ok(Need::Any)
-                    };
+                    return if !is_scalar(i.src(1)) { why("lane_not_scalar") } else { Ok(Need::Any) };
                 };
                 let lane = u64::from(c) % g.wave();
                 // The last wave of a group that is not a whole number of waves has no work-item in the higher lanes.
@@ -256,10 +255,8 @@ pub(crate) fn judge(i: &Inst, g: &Group) -> Option<(String, Verdict)> {
             let key = if name == "ds_swizzle_b32" { format!("{name}:{off:#x}") } else { name.to_string() };
             let why = |r: &str| Err(format!("{key}@{r}"));
             // Every lane read is inside the group of 32 lanes the lane belongs to, which is one Vulkan subgroup (header,
-            // "Lane numbers"); the groups the translation can number that way have a whole number of subgroups.
-            let verdict = if g.threads % 32 != 0 {
-                why("partial_subgroup")
-            } else if name == "ds_swizzle_b32" {
+            // "Lane numbers"); a group that is not a whole number of subgroups runs padded to whole ones.
+            let verdict = if name == "ds_swizzle_b32" {
                 // Guide 12.13.1: every offset has a definition, except rotate with a mask (its examples and pseudocode differ).
                 if (0xC000..0xE000).contains(&off) && off & 0x1F != 0 { why("rotate_mask_not_defined") } else { Ok(Need::Any) }
             } else if i.ds_offset1() != 0 {
@@ -861,7 +858,10 @@ mod tests {
         assert_eq!(refused(&partial(lane(39)), false, 40), None);
         // An SGPR lane select, a VGPR source that is not a VGPR.
         assert_eq!(refused(&partial(asm::vop3("v_readlane_b32_e64", 28, v(1), 4, 0, 0)), true, 64), None);
-        assert_eq!(refused(&partial(asm::vop3("v_readlane_b32_e64", 28, v(1), 4, 0, 0)), true, 40).as_deref(), Some("readlane@lane_unknown_in_partial_wave"));
+        // (A group that is not a whole number of waves: the lane it names may have no work-item, the translation reads 0.)
+        for threads in [8, 40, 48, 96, 100] {
+            assert_eq!(refused(&partial(asm::vop3("v_readlane_b32_e64", 28, v(1), 4, 0, 0)), true, threads), None, "{threads}");
+        }
         assert_eq!(refused(&partial(asm::vop3("v_readlane_b32_e64", 28, v(1), 126, 0, 0)), true, 64).as_deref(), Some("readlane@lane_not_scalar"));
         assert_eq!(refused(&partial(asm::vop3("v_readlane_b32_e64", 28, 7, k(3), 0, 0)), true, 64).as_deref(), Some("readlane:imm3@source_not_vgpr"));
     }
@@ -902,8 +902,13 @@ mod tests {
         assert_eq!(one("ds_bpermute_b32", 0x40, 64), None);
         assert_eq!(one("ds_permute_b32", 0, 32), None);
         assert_eq!(one("ds_permute_b32", 0x100, 64).as_deref(), Some("ds_permute_b32@offset1_not_defined"));
-        // A group that is not a whole number of 32-lane subgroups has no subgroup numbering.
-        assert_eq!(one("ds_bpermute_b32", 0, 8).as_deref(), Some("ds_bpermute_b32@partial_subgroup"));
+        // A group that is not a whole number of 32-lane subgroups runs padded to whole ones: the same forms hold in it.
+        for threads in [1, 8, 20, 48, 100] {
+            assert_eq!(one("ds_bpermute_b32", 0, threads), None, "{threads}");
+            assert_eq!(one("ds_permute_b32", 0, threads), None, "{threads}");
+            assert_eq!(one("ds_swizzle_b32", 0x041F, threads), None, "{threads}");
+            assert_eq!(one("ds_bpermute_b32", 0x100, threads).as_deref(), Some("ds_bpermute_b32@offset1_not_defined"), "{threads}");
+        }
         // No cross-lane form: nothing to refuse.
         assert_eq!(refused(&with(vec![], asm::vop2("v_or_b32", 1, v(1), 1)), true, 8), None);
     }

@@ -6068,6 +6068,11 @@ fn clip_distances(tr: &mut T, z: Word, w: Word) -> R<()> {
 /// the compiler above emits them, so the same bits go to the same built-ins. Which channels the hardware reads is the stage's
 /// SPI_SHADER_Z_FORMAT (`Spec` does not carry it: the store build checks each MRTZ export against the format its pixel shader's
 /// header records, `wholeset::relayout`).
+///
+/// With `Spec::stencil_dropped` the stencil channel is not emitted: no value, no output, no `StencilExportEXT` capability or
+/// extension and no `StencilRefReplacingEXT` mode (the runtime sets it only for a draw whose stencil test reads no exported value;
+/// Vulkan: the exported value "will be used as the stencil reference value used in stencil testing", so nothing reads it). The
+/// export is noted in `T::stencil_dropped` for the early-fragment-test decision. The depth and the mask are emitted as before.
 fn mrtz(tr: &mut T, ins: &Inst, vals: &[Word], act: Word) -> R<()> {
     let en = ins.exp_en();
     let (u, f) = (tr.t.u32, tr.t.f32);
@@ -6079,10 +6084,14 @@ fn mrtz(tr: &mut T, ins: &Inst, vals: &[Word], act: Word) -> R<()> {
             return Ok(());
         }
         if en & 3 != 0 {
-            let x = tr.to_u(vals[0])?;
-            let k16 = tr.u(16);
-            let k8 = tr.u(8);
-            stencil = Some(e(tr.b.bit_field_u_extract(u, None, x, k16, k8))?);
+            if tr.spec.stencil_dropped {
+                tr.stencil_dropped = true;
+            } else {
+                let x = tr.to_u(vals[0])?;
+                let k16 = tr.u(16);
+                let k8 = tr.u(8);
+                stencil = Some(e(tr.b.bit_field_u_extract(u, None, x, k16, k8))?);
+            }
         }
         if en & 0xC != 0 {
             let y = tr.to_u(vals[1])?;
@@ -6095,7 +6104,11 @@ fn mrtz(tr: &mut T, ins: &Inst, vals: &[Word], act: Word) -> R<()> {
             depth = Some(tr.to_f(vals[0])?);
         }
         if en & 2 != 0 {
-            stencil = Some(tr.to_u(vals[1])?);
+            if tr.spec.stencil_dropped {
+                tr.stencil_dropped = true;
+            } else {
+                stencil = Some(tr.to_u(vals[1])?);
+            }
         }
         if en & 4 != 0 {
             mask = Some(tr.to_u(vals[2])?);

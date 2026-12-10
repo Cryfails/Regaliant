@@ -13,28 +13,20 @@ pub(in crate::gpu::native_pass::direct) struct Identity {
     pub device_uuid: [u8; vk::UUID_SIZE],
     pub uuid: [u8; vk::UUID_SIZE],
     pub binary_version: u32,
-    pub vendor: u32,
-    pub device: u32,
-    pub driver_version: u32,
-    pub driver_id: i32,
-    pub driver_info: String,
     pub pipeline_cache_uuid: [u8; vk::UUID_SIZE],
-    pub max_reconvergence: bool,
-    pub nan_preserve: bool,
-    pub nan_preserve_widths: u32,
-    /// What the device offers for float controls (`spirv_code::FloatFacts::key`): the modes a module may declare, so a store built where a
-    /// device offered other modes is never used on this one.
-    pub float_controls: u32,
+    /// The digest of the modes the translation is declared with (`offer_modes::Modes::digest_bits`: maximal reconvergence, NaN preservation,
+    /// the 32-lane subgroup stages, the float controls and shader types the device offers): a store built where a device offered other
+    /// modes is never used on this one (owner G374 c). The store is keyed by what the device offers and by Vulkan's own validity ids
+    /// (the shader binary and pipeline cache UUIDs), never by a vendor id, a device id or a driver version.
+    pub modes: u64,
 }
 
 impl Identity {
     pub fn query(c: &runtime_vk::Ctx) -> Self {
         let mut object = vk::PhysicalDeviceShaderObjectPropertiesEXT::default();
-        let mut driver = vk::PhysicalDeviceDriverProperties::default();
         let mut card = vk::PhysicalDeviceIDProperties::default();
         let props = {
-            let mut all = vk::PhysicalDeviceProperties2::default()
-                .push_next(&mut object).push_next(&mut driver).push_next(&mut card);
+            let mut all = vk::PhysicalDeviceProperties2::default().push_next(&mut object).push_next(&mut card);
             unsafe { c.instance.get_physical_device_properties2(c.pdev, &mut all) };
             all.properties
         };
@@ -42,16 +34,8 @@ impl Identity {
             device_uuid: card.device_uuid,
             uuid: object.shader_binary_uuid,
             binary_version: object.shader_binary_version,
-            vendor: props.vendor_id,
-            device: props.device_id,
-            driver_version: props.driver_version,
-            driver_id: driver.driver_id.as_raw(),
-            driver_info: driver.driver_info_as_c_str().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
             pipeline_cache_uuid: props.pipeline_cache_uuid,
-            max_reconvergence: runtime_vk::max_reconvergence(),
-            nan_preserve: runtime_vk::nan_preserve(),
-            nan_preserve_widths: runtime_vk::nan_preserve_widths(),
-            float_controls: runtime_vk::float_facts().key(),
+            modes: crate::gpu::offer_modes::current().digest_bits(),
         }
     }
 
@@ -59,22 +43,21 @@ impl Identity {
         hex(&self.uuid)
     }
 
+    /// The store's folder: the shader binary id and version, and the modes' digest (two offers never share a folder).
     pub fn folder_name(&self) -> String {
-        format!("{}-{}", self.uuid_hex(), self.binary_version)
+        format!("{}-{}-{:016x}", self.uuid_hex(), self.binary_version, self.modes)
     }
 
     pub fn text(&self) -> String {
         format!(
-            "shaderBinaryUUID={}\nshaderBinaryVersion={}\nvendorID={:x}\ndeviceID={:x}\ndriverVersion={:x}\ndriverID={}\ndriverInfo={}\npipelineCacheUUID={}\nSOURCE_HASH={}\nmax_reconvergence={}\nnan_preserve={}\nnan_preserve_widths={}\nfloat_controls={:x}\n",
-            self.uuid_hex(), self.binary_version, self.vendor, self.device, self.driver_version, self.driver_id,
-            self.driver_info.escape_default(), hex(&self.pipeline_cache_uuid), rdna::SOURCE_HASH,
-            self.max_reconvergence, self.nan_preserve, self.nan_preserve_widths, self.float_controls,
+            "shaderBinaryUUID={}\nshaderBinaryVersion={}\npipelineCacheUUID={}\nSOURCE_HASH={}\nmodes={:016x}\n",
+            self.uuid_hex(), self.binary_version, hex(&self.pipeline_cache_uuid), rdna::SOURCE_HASH, self.modes,
         )
     }
 }
 
 impl Identity {
-    /// The driver key file (`DSA7K001`): the card id and the driver fields, one `name=value` per line.
+    /// The driver key file (`DSA7K001`): the card id, the cache ids and the modes' digest, one `name=value` per line.
     /// None when the card id or the shader binary id reads all zero, so the key proves nothing.
     pub fn key_text(&self) -> Option<String> {
         if self.device_uuid == [0; vk::UUID_SIZE] || self.uuid == [0; vk::UUID_SIZE] {
@@ -83,16 +66,12 @@ impl Identity {
         Some(format!(
             "DSA7K001
 deviceUUID={}
-vendorID={:x}
-deviceID={:x}
-driverID={}
-driverVersion={:x}
 pipelineCacheUUID={}
 shaderBinaryUUID={}
 shaderBinaryVersion={}
+modes={:016x}
 ",
-            hex(&self.device_uuid), self.vendor, self.device, self.driver_id, self.driver_version,
-            hex(&self.pipeline_cache_uuid), self.uuid_hex(), self.binary_version,
+            hex(&self.device_uuid), hex(&self.pipeline_cache_uuid), self.uuid_hex(), self.binary_version, self.modes,
         ))
     }
 }
@@ -556,9 +535,7 @@ mod tests {
 
     pub(super) fn identity() -> Identity {
         Identity {
-            device_uuid: [0xcd; 16], uuid: [0xab; 16], binary_version: 27,
-            vendor: 1, device: 2, driver_version: 3, driver_id: 4, driver_info: "driver".into(),
-            pipeline_cache_uuid: [0; 16], max_reconvergence: false, nan_preserve: false, nan_preserve_widths: 0, float_controls: 0,
+            device_uuid: [0xcd; 16], uuid: [0xab; 16], binary_version: 27, pipeline_cache_uuid: [0; 16], modes: 0,
         }
     }
 
@@ -599,27 +576,33 @@ mod tests {
     #[test]
     fn binary_uuid_and_version_name_the_folder() {
         let id = identity();
-        assert_eq!(id.folder_name(), "abababababababababababababababab-27");
+        assert_eq!(id.folder_name(), "abababababababababababababababab-27-0000000000000000");
+        // Another offer, another folder.
+        let mut other = identity();
+        other.modes = 0x5a;
+        assert_eq!(other.folder_name(), "abababababababababababababababab-27-000000000000005a");
     }
 
     #[test]
-    fn key_text_has_the_card_id_and_every_driver_field() {
+    fn key_text_has_the_card_id_the_cache_ids_and_the_modes_and_no_vendor_device_or_driver_version() {
         let mut id = identity();
         id.pipeline_cache_uuid = [0x11; 16];
+        id.modes = 0xabc;
         assert_eq!(id.key_text().unwrap(), format!(
             "DSA7K001
 deviceUUID={}
-vendorID=1
-deviceID=2
-driverID=4
-driverVersion=3
 pipelineCacheUUID={}
 shaderBinaryUUID={}
 shaderBinaryVersion=27
+modes=0000000000000abc
 ",
             "cd".repeat(16), "11".repeat(16), "ab".repeat(16)));
+        let text = id.text();
+        for gone in ["vendorID", "deviceID", "driverVersion", "driverID", "driverInfo"] {
+            assert!(!text.contains(gone) && !id.key_text().unwrap().contains(gone), "{gone}");
+        }
         // The old identity text and with it every file name stay as they were.
-        assert!(!id.text().contains("deviceUUID"));
+        assert!(!text.contains("deviceUUID"));
         id.device_uuid = [0; 16];
         assert_eq!(id.key_text(), None);
         id.device_uuid = [1; 16];

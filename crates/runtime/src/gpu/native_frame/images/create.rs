@@ -33,6 +33,24 @@ impl NativeImages {
         if p.cube && !cube_ok {
             return Err(name::IMAGE_CUBE_UNSUPPORTED);
         }
+        // The device's own limits first (`maxImageDimension2D`, `3D`, `Cube`, `maxImageArrayLayers`), by name.
+        if let Some(o) = crate::gpu::offer::current() {
+            let kind = if p.volume { vk::ImageType::TYPE_3D } else { vk::ImageType::TYPE_2D };
+            if !o.image_extent_fits(kind, cube_ok, [p.width, p.height, p.depth], p.layers) {
+                crate::warn!("native images: {:?} {}x{}x{} x{} layers is above the device's image limits", p.format, p.width, p.height, p.depth, p.layers);
+                return Err(name::IMAGE_OVER_LIMIT);
+            }
+        }
+        // The format's features against the usage (`Offer::image_usage_refusal`); `usage_of` has already left out what they lack,
+        // except the sampled usage every image asks for.
+        {
+            let features = unsafe { c.instance.get_physical_device_format_properties(c.pdev, p.format) }.optimal_tiling_features;
+            if let Some(refusal) = crate::gpu::offer::Offer::image_usage_refusal(usage, features) {
+                crate::warn!("native images: {:?} lacks a feature of the usage {usage:?}", p.format);
+                debug_assert_eq!(refusal, name::IMAGE_FORMAT_USAGE);
+                return Err(name::IMAGE_FORMAT_USAGE);
+            }
+        }
         let ci = vk::ImageCreateInfo::default()
             .flags(if cube_ok { vk::ImageCreateFlags::CUBE_COMPATIBLE } else { vk::ImageCreateFlags::empty() })
             .image_type(if p.volume { vk::ImageType::TYPE_3D } else { vk::ImageType::TYPE_2D })

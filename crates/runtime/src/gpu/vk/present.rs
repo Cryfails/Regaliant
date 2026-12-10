@@ -613,6 +613,16 @@ unsafe fn create_swapchain(p: &mut Presenter) -> Result<(), String> {
         // Fullscreen), and never taken by the driver on its own for a window or borderless
         // fullscreen (a driver may change a display's mode for a window that covers it).
         let exclusive = if c.fse.is_some() { window::exclusive_wanted() } else { None };
+        // What the blit into the swapchain needs, as the surface and its format report it (`Offer::surface_lacks`); a surface that
+        // lacks one ends the swapchain by name, not by the driver's text.
+        let lacks = crate::gpu::offer::Offer::surface_lacks(
+            caps.supported_usage_flags,
+            caps.supported_composite_alpha,
+            c.instance.get_physical_device_format_properties(c.pdev, fmt.format).optimal_tiling_features,
+        );
+        if !lacks.is_empty() {
+            return Err(format!("the surface does not offer {}", lacks.join(", ")));
+        }
         let mut fse_info = vk::SurfaceFullScreenExclusiveInfoEXT::default().full_screen_exclusive(if exclusive.is_some() {
             vk::FullScreenExclusiveEXT::APPLICATION_CONTROLLED
         } else {

@@ -1631,6 +1631,10 @@ pub(in crate::gpu) fn state_of_faces(regs: &Regs, t: &Targets, facts: &DsFacts, 
                     return Err(ds::refusal::BLEND_INTEGER);
                 }
             } else {
+                // Only a format whose features say it can blend (the device's report, not the format's class alone).
+                if !ds::blendable(slot.format) {
+                    return Err(ds::refusal::BLEND_FORMAT);
+                }
                 // A factor that reads the second source (`SRC1_*`) is served by the program's dual-source form (`form_need`).
                 blend.enable = true;
                 blend.color = (e.src_color, e.dst_color, e.color_op);

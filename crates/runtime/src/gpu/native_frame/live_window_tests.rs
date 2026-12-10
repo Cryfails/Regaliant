@@ -124,6 +124,7 @@ fn spec(resources: Vec<ResSpec>) -> Spec {
         clip_planes: false,
         out_semantics: Vec::new(),
         lane_identity: false,
+        stencil_dropped: false,
         vertex_input_limit: None,
         float_mode: None,
         vgprs: None,

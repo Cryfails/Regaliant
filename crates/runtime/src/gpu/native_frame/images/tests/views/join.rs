@@ -286,8 +286,9 @@ fn retire_leaves_no_view_bindless_slot_or_stencil_link() {
     let has_stencil = unsafe { c.instance.get_physical_device_format_properties(c.pdev, depth_format) }.optimal_tiling_features.contains(need);
     let mut stencil_made = false;
     if has_stencil {
-        let spec = TargetSpec { stencil: true, stencil_base: plane, ..depth_target(C, depth_format) };
-        match store.target(&mut rig.io(&mut sink), spec, Made::Depth, None, Some(GuestRange { base: plane, len: 64 * 64 })) {
+        let spec = TargetSpec { stencil: true, stencil_base: plane, stencil_sw_mode: 5, ..depth_target(C, depth_format) };
+        let stencil = stencil_bytes(&spec, spec.stencil_sw_mode << 4, plane).expect("stencil extent");
+        match store.target(&mut rig.io(&mut sink), spec, Made::Depth, None, Some(stencil)) {
             Ok(_) => stencil_made = store.stencil_of.get(&plane) == Some(&C),
             // The device offers the format, so the bind is the engine's to make: a refusal here is a failure, not a skip.
             Err(e) => panic!("{what}: the stencil target was not made: {e}"),

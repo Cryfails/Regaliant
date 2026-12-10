@@ -339,7 +339,7 @@ impl Targets {
     fn text(&self) -> String {
         let mut s = Vec::new();
         for c in &self.colors {
-            let fmt = crate::gpu::images::cb_format(c.format, c.number_type, 0).map_or("unmapped".to_string(), |f| format!("{f:?}"));
+            let fmt = super::images::format_table::color_target(c.format, c.number_type, 0).map_or_else(|_| "unmapped".to_string(), |f| format!("{f:?}"));
             s.push(format!("color{} {:#x} {}x{} cbfmt {} nt {} ({fmt}) sw_mode {}{}", c.slot, c.base, c.width, c.height, c.format, c.number_type, c.sw_mode, if c.dcc { " dcc" } else { "" }));
         }
         if let Some(d) = &self.depth {
@@ -601,7 +601,7 @@ fn tex_of(index: usize, t: &Tsharp, written: bool, gpu_holes: &BTreeSet<u64>) ->
         Ok(_) => "yes".to_string(),
         Err(r) => r.name().to_string(),
     };
-    let size = crate::gpu::images::guest_size(t);
+    let size = super::images::texture_bytes(&t.raw).ok().map(|range| range.len);
     let mut state = state_of(t.base, size.unwrap_or(0), gpu_holes);
     if size.is_none() {
         state = format!("texture_size_unknown+{state}");

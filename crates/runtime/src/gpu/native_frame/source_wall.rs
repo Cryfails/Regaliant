@@ -425,3 +425,215 @@ let k = 1;
     assert_eq!(upscale_module_hits(&code_of("let a = upscale::active();\n")).len(), 1);
     assert_eq!(hits(&code_of("let a = x.taa_upscale(1);\n")).len(), 1);
 }
+
+const OLD_IMAGE_SIDE: &[(&str, &str, &str)] = &[
+    ("native_frame/save.rs", "texture", "guest_view_extent"),
+    ("native_frame/save.rs", "texture", "guest_size"),
+    ("native_frame/save.rs", "live_gpu_image", "with"),
+];
+
+/// Tokenize paths and use trees across lines. The source wall already strips
+/// test items and comments, so an offline oracle never grants an exception.
+fn path_tokens(code: &str) -> Vec<(&str, usize)> {
+    let ident = |c: char| c.is_alphanumeric() || c == '_';
+    let mut tokens = Vec::new();
+    for (line, text) in code.lines().enumerate() {
+        let mut rest = text;
+        while let Some(ch) = rest.chars().next() {
+            let len = if ident(ch) {
+                rest.find(|c: char| !ident(c)).unwrap_or(rest.len())
+            } else if rest.starts_with("::") {
+                2
+            } else {
+                ch.len_utf8()
+            };
+            if !ch.is_whitespace() {
+                tokens.push((&rest[..len], line + 1));
+            }
+            rest = &rest[len..];
+        }
+    }
+    tokens
+}
+
+fn path_word(word: &str) -> bool {
+    word.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+}
+
+fn walk_use<'a>(
+    tokens: &[(&'a str, usize)],
+    at: &mut usize,
+    prefix: &mut Vec<&'a str>,
+    visit: &mut impl FnMut(&[&'a str], usize, Option<&'a str>),
+) {
+    let len = prefix.len();
+    let line = tokens.get(*at).map_or(0, |t| t.1);
+    if tokens.get(*at).is_some_and(|t| t.0 == "::") {
+        *at += 1;
+    }
+    while let Some(&(word, _)) = tokens.get(*at) {
+        if word == "{" {
+            *at += 1;
+            while tokens.get(*at).is_some_and(|t| t.0 != "}") {
+                let start = *at;
+                walk_use(tokens, at, prefix, visit);
+                if tokens.get(*at).is_some_and(|t| t.0 == ",") {
+                    *at += 1;
+                } else if *at == start {
+                    break;
+                }
+            }
+            if tokens.get(*at).is_some_and(|t| t.0 == "}") {
+                *at += 1;
+            }
+            break;
+        }
+        if !path_word(word) && word != "*" {
+            break;
+        }
+        *at += 1;
+        if word != "self" || prefix.is_empty() {
+            prefix.push(word);
+        }
+        if tokens.get(*at).is_some_and(|t| t.0 == "::") {
+            *at += 1;
+            continue;
+        }
+        let alias = if tokens.get(*at).is_some_and(|t| t.0 == "as") {
+            let alias = tokens.get(*at + 1).map(|t| t.0);
+            *at += 2;
+            alias
+        } else {
+            None
+        };
+        visit(prefix, line, alias);
+        break;
+    }
+    prefix.truncate(len);
+}
+
+fn old_image_hits(code: &str, module_depth: usize) -> Vec<(usize, &str)> {
+    let tokens = path_tokens(code);
+    let mut uses = Vec::new();
+    let mut in_use = vec![false; tokens.len()];
+    for (at, &(word, _)) in tokens.iter().enumerate() {
+        if word != "use" || in_use[at] {
+            continue;
+        }
+        let mut end = at + 1;
+        walk_use(&tokens, &mut end, &mut Vec::new(), &mut |path, line, alias| {
+            uses.push((path.to_vec(), line, alias));
+        });
+        in_use[at..end].fill(true);
+    }
+
+    let split_root = |path: &[&str]| {
+        if path.starts_with(&["crate", "gpu"]) {
+            return Some(2);
+        }
+        let parents = path.iter().take_while(|&&word| word == "super").count();
+        (parents == module_depth).then_some(parents)
+    };
+    let mut roots = vec!["gpu"];
+    let mut found = Vec::new();
+    for (path, _, alias) in &uses {
+        if let Some(&root) = alias.as_ref() {
+            if split_root(path) == Some(path.len()) {
+                roots.push(root);
+            }
+        }
+    }
+    let old_member = |path: &[&str]| {
+        let at = split_root(path).or_else(|| roots.contains(path.first()?).then_some(1))?;
+        matches!(path.get(at).copied(), Some("images" | "*")).then_some(at + 1)
+    };
+    for (path, line, _) in &uses {
+        if let Some(member) = old_member(path) {
+            found.push((*line, path.get(member).copied().unwrap_or("images")));
+        }
+    }
+
+    for (start, &(word, line)) in tokens.iter().enumerate() {
+        if in_use[start] || !path_word(word) || start > 0 && matches!(tokens[start - 1].0, "." | "::" ) {
+            continue;
+        }
+        let mut path = vec![word];
+        let mut end = start + 1;
+        while tokens.get(end).is_some_and(|t| t.0 == "::")
+            && tokens.get(end + 1).is_some_and(|t| path_word(t.0))
+        {
+            path.push(tokens[end + 1].0);
+            end += 2;
+        }
+        if let Some(member) = old_member(&path) {
+            found.push((line, path.get(member).copied().unwrap_or("images")));
+        }
+    }
+    found
+}
+
+fn format_wall_source(path: &str, module_depth: usize, source: &str) -> Vec<(usize, String)> {
+    let code = code_of(source);
+    let mut found = Vec::new();
+    for (line, member) in old_image_hits(&code, module_depth) {
+        let function = code.lines().take(line).filter_map(|s| s.split_once("fn ").map(|(_, name)| name))
+            .last().and_then(|name| name.split_once('(').map(|(name, _)| name));
+        let allowed = OLD_IMAGE_SIDE.iter().any(|&(file, name, item)| file == path && function == Some(name) && member == item);
+        if !allowed {
+            found.push((line, member.to_string()));
+        }
+    }
+    found
+}
+
+#[test]
+fn native_format_paths_use_no_old_image_module() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/gpu");
+    let mut files = Vec::new();
+    for dir in ["native_frame", "direct"] {
+        rust_files(&root.join(dir), &mut files);
+    }
+    // Native recording also calls the shared descriptor, admission,
+    // sampler, register decode and Vulkan device/present helpers.
+    files.extend([
+        "desc.rs", "offer.rs", "native_pass/rres_sampler.rs", "native_pass/tables.rs",
+        "vk/mod.rs", "vk/gate.rs", "vk/present.rs",
+    ].map(|name| root.join(name)));
+    let mut bad = Vec::new();
+    for file in files {
+        let rel = file.strip_prefix(&root).unwrap();
+        let path = rel.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/");
+        let depth = rel.components().count() - usize::from(rel.file_name().is_some_and(|name| name == "mod.rs"));
+        let code = std::fs::read_to_string(&file).unwrap();
+        let hits = format_wall_source(&path, depth, &code);
+        if !hits.is_empty() {
+            bad.push((path, hits));
+        }
+    }
+    assert!(bad.is_empty(), "old image dependency reachable from native recording: {bad:?}");
+}
+
+#[test]
+fn the_format_wall_follows_old_imports_and_finds_shared_wrappers() {
+    let bad = "
+pub use crate::gpu::{desc, images::{vk_format as decode}};
+use super::super::images as old;
+use crate::gpu as aliased;
+fn helper() { old::texel_bytes(f); }
+fn wrapped() { aliased :: images :: guest_size(t); }
+fn direct() { crate :: gpu :: images :: aspects(f); }
+";
+    let hits = format_wall_source("native_frame/example.rs", 2, bad);
+    assert_eq!(hits.into_iter().map(|(_, word)| word).collect::<Vec<_>>(), ["vk_format", "images", "guest_size", "aspects"]);
+    let good = "
+use crate::gpu::{native_frame::{images as native}, desc};
+fn layout() { super::images::layout_format(4); native::vkformat::image_aspects(f); }
+#[cfg(test)]
+use crate::gpu::images as oracle;
+";
+    assert!(format_wall_source("native_frame/example.rs", 2, good).is_empty());
+    let shared = "fn bridge() { super::images::texel_bytes(f); }";
+    assert_eq!(format_wall_source("desc.rs", 1, shared), [(1, "texel_bytes".to_string())]);
+    let capture = "fn texture() { crate::gpu::images::guest_view_extent(t); }\nfn replay() { crate::gpu::images::guest_view_extent(t); }";
+    assert_eq!(format_wall_source("native_frame/save.rs", 2, capture), [(2, "guest_view_extent".to_string())]);
+}

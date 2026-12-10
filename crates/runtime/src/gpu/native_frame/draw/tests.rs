@@ -457,8 +457,11 @@ impl seam::ImageStore for Imgs {
     }
     fn depth_target(&mut self, _io: &mut Io<'_>, regs: &Regs) -> Result<Surface, &'static str> {
         let base = ((targets::ctx(regs, 0x28048) as u64) << 8) | ((targets::ctx(regs, 0x28068) as u64 & 0xFF) << 40);
-        self.log.borrow_mut().push(format!("depth_target {base:#x}"));
-        Ok(surface(base, vk::Format::D32_SFLOAT, vk::ImageAspectFlags::DEPTH))
+        let (first, last) = crate::gpu::native_frame::images::depth_view_slices(targets::ctx(regs, 0x28008));
+        self.log.borrow_mut().push(format!("depth_target {base:#x} slices {first}..={last}"));
+        let mut depth = surface(base, vk::Format::D32_SFLOAT, vk::ImageAspectFlags::DEPTH);
+        depth.view = vk::ImageView::from_raw(depth.view.as_raw() + ((first as u64) << 32) + ((last as u64) << 45));
+        Ok(depth)
     }
     fn sampler(&mut self, s: &[u32; 4]) -> Result<vk::Sampler, &'static str> {
         Ok(vk::Sampler::from_raw(7000 + s[0] as u64))
@@ -2419,6 +2422,151 @@ fn regs_with_depth(color: u64, dctl: u32, stencil: bool) -> Regs {
 
 const DEPTH_WORD: u32 = (DEPTH_BASE >> 8) as u32;
 const DEPTH_IMAGE: u64 = DEPTH_BASE >> 8;
+
+#[test]
+fn depthslice_draws_rebind_each_changed_range_and_reuse_the_same_range() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let mut r = rig();
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    let mut regs = regs_with_depth(0x10d0980000, zctl(1), false);
+    let ranges = [(0, 0), (3, 3), (3, 5), (4, 5), (2048, 4096), (8191, 8191)];
+    for (first, last) in ranges {
+        set(&mut regs, 0x28008, first | ((last & 0x7FF) << 13) | ((last >> 11) << 30));
+        assert_eq!(r.auto(&regs), Verdict::Done);
+        assert_eq!(r.auto(&regs), Verdict::Done);
+    }
+    r.close();
+    let log = r.take();
+    let bound: Vec<_> = log.iter().filter(|l| l.starts_with("depth_target ")).cloned().collect();
+    let expected: Vec<_> = ranges.iter().map(|(first, last)| format!("depth_target {DEPTH_BASE:#x} slices {first}..={last}")).collect();
+    assert_eq!(bound, expected);
+    assert_eq!((count(&log, "begin "), count(&log, "end "), count(&log, "draw ")), (ranges.len(), ranges.len(), 2 * ranges.len()));
+    let begins: std::collections::HashSet<_> = log.iter().filter(|l| l.starts_with("begin ")).collect();
+    assert_eq!(begins.len(), ranges.len(), "{log:#?}");
+}
+
+#[test]
+fn depthslice_key_tracks_both_bound_plane_layouts() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let mut regs = regs_with_depth(0x10d0980000, zctl(1), true);
+    let key = |regs: &Regs| targets::decode(regs, ColorSelect::of(regs, 1)).unwrap().0;
+    let initial = key(&regs);
+    for (addr, format) in [(0x28040, 3), (0x28044, 1)] {
+        for mode in 1..32 {
+            set(&mut regs, addr, format | (mode << 4));
+            assert_ne!(key(&regs), initial, "{addr:#x}, SW_MODE {mode}");
+        }
+        set(&mut regs, addr, format);
+        assert_eq!(key(&regs), initial);
+    }
+    set(&mut regs, 0x28044, 0);
+    let depth_only = key(&regs);
+    set(&mut regs, 0x28044, 31 << 4);
+    assert_eq!(key(&regs), depth_only);
+}
+
+#[test]
+fn depthslice_stencil_and_htile_changes_split_open_groups() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let mut r = rig();
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    let mut regs = regs_with_depth(0x10d0980000, zctl(1), true);
+    // TILE_SURFACE_ENABLE, TILE_STENCIL_DISABLE, HTILE base low/high, PIPE_ALIGNED, stencil SW_MODE.
+    let cases = [
+        (false, false, 0, 0, false, 24, true),
+        (false, true, 1, 1, true, 24, false), // Disabled HTILE names no backing.
+        (true, true, 1, 1, true, 24, true),   // Depth-only HTILE.
+        (true, false, 1, 1, true, 24, true),  // HTILE also backs stencil.
+        (true, false, 2, 1, true, 24, true),
+        (true, false, 2, 2, true, 24, true),
+        (true, false, 2, 2, false, 24, true),
+        (false, false, 2, 2, false, 24, true),
+        (false, false, 2, 2, false, 27, true),
+        (false, false, 2, 2, false, 27, false),
+    ];
+    let mut groups = 0;
+    for (enabled, disabled, lo, hi, aligned, sw, rebind) in cases {
+        set(&mut regs, 0x28040, 3 | (u32::from(enabled) << 29));
+        set(&mut regs, 0x28044, 1 | (sw << 4) | (u32::from(disabled) << 29));
+        set(&mut regs, 0x28014, lo);
+        set(&mut regs, 0x28078, hi);
+        set(&mut regs, 0x28ABC, u32::from(aligned) << 18);
+        assert_eq!(r.auto(&regs), Verdict::Done);
+        assert_eq!(r.auto(&regs), Verdict::Done);
+        groups += rebind as usize;
+        assert_eq!(count(&r.imgs.log.borrow(), "depth_target "), groups);
+    }
+    r.close();
+    let log = r.take();
+    assert_eq!((count(&log, "begin "), count(&log, "end "), count(&log, "draw ")), (groups, groups, 2 * cases.len()));
+}
+
+#[test]
+fn depthslice_color_already_rebinds_each_changed_range() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let mut r = rig();
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    let mut regs = regs_with(0x10d0980000);
+    let last = 1 | (2 << 13);
+    for view in [0, 2 << 13, last, last] {
+        set(&mut regs, 0x28C6C, view);
+        assert_eq!(r.auto(&regs), Verdict::Done);
+    }
+    // The fields select the same slice range, but the draw still proves the
+    // whole register. AMD gfx103 CB_COLOR0_VIEW leaves bits 31:30 reserved.
+    for reserved in 1..=3 {
+        set(&mut regs, 0x28C6C, last | (reserved << 30));
+        assert_eq!(r.auto(&regs), Verdict::Skip("reserved_bits:CB_COLORn_VIEW"));
+    }
+    r.close();
+    let log = r.take();
+    assert_eq!((count(&log, "color_target "), count(&log, "begin "), count(&log, "draw ")), (3, 3, 4), "{log:#?}");
+}
+
+#[test]
+fn depthslice_an_open_group_cannot_bypass_the_target_view_refusal() {
+    use crate::gpu::native_frame::images::name::TARGET_VIEW;
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let check = |addr, bits| {
+        let mut regs = regs_with_depth(0x10d0980000, zctl(1), false);
+        let mut r = rig();
+        script_textured(&mut r, 0x1000, 0x10_0100);
+        assert_eq!(r.auto(&regs), Verdict::Done);
+        assert!(r.lane.is_open());
+        let saved = targets::ctx(&regs, addr);
+        set(&mut regs, addr, saved | bits);
+        assert_eq!(r.auto(&regs), Verdict::Skip(TARGET_VIEW), "{addr:#x}, bits {bits:#x}");
+        r.close();
+        let log = r.take();
+        assert_eq!((count(&log, "begin "), count(&log, "draw ")), (1, 1), "{log:#?}");
+    };
+    for (addr, shift) in [(0x28008, 26), (0x28C6C, 26), (0x28040, 16), (0x28EC0, 28)] {
+        for value in 1..=15 {
+            check(addr, value << shift);
+        }
+    }
+    for (addr, bits) in [(0x28008, 1), (0x28C6C, 1), (0x28EE0, 2 << 24)] {
+        check(addr, bits);
+    }
+}
+
+#[test]
+fn depthslice_view_refusals_keep_the_binds_format_precedence() {
+    use crate::gpu::native_frame::images::name::{TARGET_ENDIAN, TARGET_ZS_FORMAT};
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let sel = |r: &Regs| ColorSelect::of(r, 1);
+    let mut color = regs_with(0x10d0980000);
+    let info = targets::ctx(&color, 0x28C70);
+    set(&mut color, 0x28C70, info | 1);
+    set(&mut color, 0x28C6C, 1 << 26);
+    assert_eq!(targets::decode(&color, sel(&color)), Err(TARGET_ENDIAN));
+    for zfmt in [0, 1] {
+        let mut ds = regs_with_depth(0x10d0980000, zctl(1) | 1, true);
+        set(&mut ds, 0x28040, zfmt);
+        set(&mut ds, 0x28008, 1 << 26);
+        assert_eq!(targets::decode(&ds, sel(&ds)), Err(TARGET_ZS_FORMAT));
+    }
+}
 
 #[test]
 fn a_texture_that_is_the_draws_read_only_depth_target_draws_with_one_depth_read_descriptor() {

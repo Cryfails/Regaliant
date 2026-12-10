@@ -194,6 +194,13 @@ pub struct DepthTarget {
     pub format: vk::Format,
     pub has_depth: bool,
     pub has_stencil: bool,
+    /// DB_DEPTH_VIEW SLICE_START and SLICE_MAX, including the high bits. VkImageSubresourceRange:
+    /// "baseArrayLayer is the first array layer accessible to the view."
+    pub slices: (u32, u32),
+    /// The guest layout of each bound plane (AMD gc_10_3_0_sh_mask.h: DB_Z_INFO and DB_STENCIL_INFO SW_MODE).
+    pub sw_modes: [u8; 2],
+    /// Guest metadata backing is part of the binding only while TILE_SURFACE_ENABLE is set.
+    pub(in crate::gpu::native_frame) htile: Option<super::images::HtileLayout>,
 }
 
 /// The attachments of one draw. Equal values share a rendering instance (a pass group).
@@ -674,6 +681,9 @@ fn color_slot(regs: &Regs, n: u32, log2: u32) -> Result<Option<ColorTarget>, &'s
     let a2 = ctx(regs, 0x28EC0 + 4 * n);
     let a3 = ctx(regs, 0x28EE0 + 4 * n);
     let (width, height) = (((a2 >> 14) & 0x3FFF) + 1, (a2 & 0x3FFF) + 1);
+    let slices = super::images::color_target_view(ctx(regs, 0x28C6C + 0x3C * n), a2, a3)
+        // On refusal, keep the bind's precedence for a slot with more than one invalid field.
+        .or_else(|why| Err(super::images::color_target_spec(regs, n).err().unwrap_or(why)))?;
     Ok(Some(ColorTarget {
         slot: n as u8,
         base: ((ctx(regs, 0x28C60 + 0x3C * n) as u64) << 8) | ((ctx(regs, 0x28E40 + 4 * n) as u64 & 0xFF) << 40),
@@ -681,7 +691,7 @@ fn color_slot(regs: &Regs, n: u32, log2: u32) -> Result<Option<ColorTarget>, &'s
         height,
         format,
         sw_mode: (a3 >> 14) & 0x1F,
-        slices: super::images::color_view_slices(ctx(regs, 0x28C6C + 0x3C * n)),
+        slices,
     }))
 }
 
@@ -815,6 +825,8 @@ fn depth_of(regs: &Regs, modes: &Modes) -> Result<(Option<DepthTarget>, DsFacts)
     let size = ctx(regs, 0x2801C);
     let stencil_base = ((ctx(regs, 0x2804C) as u64) << 8) | ((ctx(regs, 0x2806C) as u64 & 0xFF) << 40);
     let base = if has_depth { ((ctx(regs, 0x28048) as u64) << 8) | ((ctx(regs, 0x28068) as u64 & 0xFF) << 40) } else { stencil_base };
+    let slices = super::images::depth_target_view(ctx(regs, 0x28008), zinfo)
+        .or_else(|why| Err(super::images::depth_target_spec(regs).err().unwrap_or(why)))?;
     Ok((
         Some(DepthTarget {
             base,
@@ -824,6 +836,9 @@ fn depth_of(regs: &Regs, modes: &Modes) -> Result<(Option<DepthTarget>, DsFacts)
             format,
             has_depth,
             has_stencil: stencil,
+            slices,
+            sw_modes: [((zinfo >> 4) & 0x1F) as u8, if stencil { ((sinfo >> 4) & 0x1F) as u8 } else { 0 }],
+            htile: super::images::depth_htile_enabled(zinfo).then(|| super::images::htile_layout(regs, sinfo)),
         }),
         facts,
     ))
@@ -2799,6 +2814,16 @@ mod tests {
     }
 
     #[test]
+    fn depthslice4_db_copies_refuse_and_inert_htile_controls_pass() {
+        for word in [1 << 2, 1 << 3, 1 << 7, 1 << 8, 1 << 9, 1 << 10, 1 << 11] {
+            assert_eq!(db_control(word, true, 0x1070, refusal::DB_RENDER_CONTROL_UNSUPPORTED), Err(refusal::DB_RENDER_CONTROL_UNSUPPORTED));
+        }
+        for word in [1 << 4, 1 << 5, 1 << 6, 1 << 12] {
+            assert_eq!(db_control(word, true, 0x1070, refusal::DB_RENDER_CONTROL_UNSUPPORTED), Ok(()));
+        }
+    }
+
+    #[test]
     fn a_cb_resolve_is_two_surfaces_of_one_format_and_every_other_form_is_named() {
         use crate::gpu::native_frame::msaa::refusal as mr;
         let r = resolve_regs();
@@ -2823,6 +2848,7 @@ mod tests {
             ("another size", Box::new(|r| set(r, 0x28EC0 + 4, (127 << 14) | 127)), mr::RESOLVE_FORM),
             ("layers", Box::new(|r| set(r, 0x28C6C, 1 << 13)), mr::RESOLVE_FORM),
             ("depth plane", Box::new(|r| set(r, 0x28040, 3)), mr::RESOLVE_FORM),
+            ("stencil plane", Box::new(|r| set(r, 0x28044, 1)), mr::RESOLVE_FORM),
             ("mask", Box::new(|r| set(r, 0x28238, 0x0F)), mr::RESOLVE_FORM),
             ("blend", Box::new(|r| set(r, 0x28784, 1 << 30)), mr::RESOLVE_FORM),
             ("rop", Box::new(|r| set(r, 0x28808, 0x00AA0030)), mr::RESOLVE_FORM),

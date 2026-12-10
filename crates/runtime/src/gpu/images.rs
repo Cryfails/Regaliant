@@ -3413,30 +3413,8 @@ pub static IMAGE_FAILS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 pub static ZERO_PLACEMENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static LAST_IMAGE_FAIL: parking_lot::Mutex<Option<ImageKey>> = parking_lot::Mutex::new(None);
 
-/// Video memory under pressure until this time (`pressure_clock_ms`): set when evicting textures
-/// left this process over the high mark (`maybe_evict`), read by the mirror's cold-page thread
-/// (`resident::maybe_unback`), which then gives cold pages back sooner. And how often it was set.
-static PRESSURE_UNTIL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-pub static PRESSURE_SPELLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// How long a pressure reading holds (the eviction checks come every `EVICT_CHECK_MS`).
-const PRESSURE_HOLD_MS: u64 = 10_000;
+pub use super::vk::{PRESSURE_SPELLS, note_pressure, under_pressure};
 
-fn pressure_clock_ms() -> u64 {
-    static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    T0.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
-}
-
-/// A device-memory allocation failed (the mirror, shadows, batches): video memory under pressure
-/// from now on for `PRESSURE_HOLD_MS`. A spell begun is counted in `PRESSURE_SPELLS` (until
-/// 2026-11-21 night every call was: 5 million in one session, each a failure that the refusal
-/// window, `vk::refuse_alloc`, now spares the driver; the failures are `vk::GATE_STATS`).
-pub fn note_pressure() {
-    use std::sync::atomic::Ordering::Relaxed;
-    let now = pressure_clock_ms();
-    if PRESSURE_UNTIL_MS.swap(now + PRESSURE_HOLD_MS, Relaxed) <= now {
-        PRESSURE_SPELLS.fetch_add(1, Relaxed);
-    }
-}
 /// The highest share of its video-memory budget this process used, per mille, and that budget in
 /// MiB (`maybe_evict`'s readings, every `EVICT_CHECK_MS`; the preparation's health line).
 pub static VRAM_PEAK: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
@@ -3454,10 +3432,6 @@ pub fn pressure_line() -> String {
     )
 }
 
-/// Whether video memory is under pressure now (`PRESSURE_UNTIL_MS`).
-pub fn under_pressure() -> bool {
-    PRESSURE_UNTIL_MS.load(std::sync::atomic::Ordering::Relaxed) > pressure_clock_ms()
-}
 
 /// What holds this process's video memory when it is over its budget: images (slabs and their
 /// own), the mirror's blocks, the batch slots, and the rest (the driver's own memory for

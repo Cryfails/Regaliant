@@ -453,7 +453,7 @@ mod tests {
     use rdna::translate::{ImageDim, NumClass};
 
     fn entry(ty: u32) -> [u32; 8] {
-        [0, 0, 0, ty << 28, 0, 0, 0, 0]
+        [0, 56 << 20, 0, ty << 28, 0, 0, 0, 0]
     }
 
     /// RDNA2 ISA T# type: 9 is 2D, 11 is cube. A table of cubes and the game's 2D placeholder, against a cube spec: the cubes fit, the

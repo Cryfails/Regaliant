@@ -233,8 +233,7 @@ fn rgba(format: vk::Format) -> Option<(Num, u32)> {
 }
 
 fn is_int(format: vk::Format) -> bool {
-    let n = format!("{format:?}");
-    n.contains("UINT") || n.contains("SINT")
+    super::images::format_table::is_integer_color(format)
 }
 
 /// A clear value of `num` and `width` whose four channels are `v` (1 = the "1" of the format, 0 = zero).
@@ -718,7 +717,7 @@ mod tests {
 
     /// The T# FORMAT id of a Vulkan format, through the engine's own T# table (`vk_format`).
     fn id(f: vk::Format) -> u16 {
-        (0u16..256).find(|i| crate::gpu::images::vk_format(*i) == Some(f)).unwrap_or_else(|| panic!("{f:?} has no T# id"))
+        (0u16..256).find(|i| super::super::images::format_table::base_format(*i) == Some(f)).unwrap_or_else(|| panic!("{f:?} has no T# id"))
     }
 
     /// A texture is the first user of the image: its T#'s format reads the code. Every code, every number kind, every width.

@@ -1908,13 +1908,22 @@ pub trait CsGpu {
     }
 }
 
-/// The number class of a T# format (`NumClass`): integer formats by their number kind, every other one float.
-pub fn num_class(format: u16) -> NumClass {
-    match rdna::format::gfx10(format).map(|f| f.num) {
-        Some(rdna::format::Num::Uint) => NumClass::Uint,
-        Some(rdna::format::Num::Sint) => NumClass::Sint,
+fn class_of(kind: rdna::format::Num) -> NumClass {
+    match kind {
+        rdna::format::Num::Uint => NumClass::Uint,
+        rdna::format::Num::Sint => NumClass::Sint,
         _ => NumClass::Float,
     }
+}
+
+/// The historical class contract used by the old C2W path.
+pub fn num_class(format: u16) -> NumClass {
+    super::images::format_table::guest(format).map_or(NumClass::Float, |row| class_of(row.num))
+}
+
+/// The shader number class of a T# with an admitted image encoding.
+pub(super) fn image_num_class(format: u16) -> Result<NumClass, &'static str> {
+    super::images::vkformat::kind(format).map(class_of)
 }
 
 /// The spec of a buffer resource: the one rule the store builds a program's resource facts by and this consumer
@@ -1934,7 +1943,7 @@ pub fn buffer_spec(formatted: bool, _v: &Vsharp) -> ResSpec {
 /// depth view. A TYPE that names no dimension refuses `image_type_unknown`.
 pub fn image_spec(t: &Tsharp) -> Result<ResSpec, &'static str> {
     let dim = ImageDim::from_type(t.ty, t.depth).ok_or(refusal::IMAGE_TYPE_UNKNOWN)?;
-    Ok(ResSpec::Image { dim, class: num_class(t.format), depth: false })
+    Ok(ResSpec::Image { dim, class: image_num_class(t.format)?, depth: false })
 }
 
 /// The spec of an image table resource: the dimension and number class of its first usable entry (the rule the store
@@ -1942,7 +1951,7 @@ pub fn image_spec(t: &Tsharp) -> Result<ResSpec, &'static str> {
 /// None when no entry is usable.
 pub fn table_spec(entries: &[Option<Tsharp>]) -> Option<ResSpec> {
     let t = entries.iter().flatten().next()?;
-    Some(ResSpec::Image { dim: ImageDim::from_type(t.ty, t.depth)?, class: num_class(t.format), depth: false })
+    Some(ResSpec::Image { dim: ImageDim::from_type(t.ty, t.depth)?, class: image_num_class(t.format).ok()?, depth: false })
 }
 
 /// A buffer resource placed on the device.
@@ -3258,7 +3267,9 @@ impl SeamCompute {
                     // A program of no one class for this image (`NumClass::Any`) reads the class of the bound T# from the resource's info block
                     // (`tr::IMAGE_CLASS_INFO`, as a draw writes it, `draw::put_image_class`): one dword per such image.
                     if matches!(slot.spec, ResSpec::Image { class: NumClass::Any, .. }) && analysed.class_agnostic.binary_search(&i).is_ok() {
-                        block[ri + tr::RES_INFO_DWORDS as usize * i + tr::IMAGE_CLASS_INFO as usize] = num_class(t.format).code();
+                        if let ResSpec::Image { class, .. } = want {
+                            block[ri + tr::RES_INFO_DWORDS as usize * i + tr::IMAGE_CLASS_INFO as usize] = class.code();
+                        }
                     }
                     uses.reach = dispatch_reach(analysed.fetches.get(i), plan, |p| match guest.chain_prov(p, &user, code_base) { Ok(Val::Known(x)) => Some(x), _ => None });
                     (uses.degamma, uses.no_degamma) = dispatch_degamma(analysed.fetches.get(i), plan, |p| match guest.chain_prov(p, &user, code_base) { Ok(Val::Known(x)) => Some(x), _ => None });

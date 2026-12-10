@@ -21,7 +21,7 @@ impl NativeImages {
 
     /// The guest ranges a surface's contents were read from, `(start, len)`: its memory and a depth image's stencil plane.
     fn fresh_ranges(e: &Entry) -> Vec<(u64, u64)> {
-        e.range.into_iter().chain(e.stencil).collect()
+        e.backing_ranges().collect()
     }
 
     /// Whether an event named the memory a pure copy was made of since its stamp (a copy of unknown extent is named by any event
@@ -94,7 +94,7 @@ impl NativeImages {
                     stale
                 } else {
                     let meets = |r: Option<(u64, u64)>| r.is_some_and(|(s, l)| meets_sorted(&gone, s, s.saturating_add(l)));
-                    meets(e.range) || meets(e.stencil)
+                    e.backing_ranges().any(|r| meets(Some(r)))
                 }
             })
             .map(|(b, _)| *b)

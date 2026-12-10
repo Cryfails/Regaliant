@@ -165,7 +165,7 @@ pub(super) struct Plan {
 /// poison". 16-bit unorm depth lies in [0, 1] whatever the bits. A packing `depth_aspect_texel` does not give (24 bit) or one whose
 /// texel is not the layout's element has no buffer copy of its plane. None: the cell can be refilled.
 pub(super) fn depth_refusal(format: vk::Format, elem_log2: u32, caps: TransferCaps) -> Option<&'static str> {
-    if !old::is_depth(format) {
+    if !vkformat::is_depth_stencil(format) {
         return None;
     }
     match depth_aspect_texel(format) {
@@ -178,10 +178,12 @@ pub(super) fn depth_refusal(format: vk::Format, elem_log2: u32, caps: TransferCa
 
 impl NativeImages {
     /// The surfaces (by base) whose guest range meets `[a, b)`, from the index built again when a surface came, went or grew.
-    fn refill_over(&mut self, a: u64, b: u64) -> Vec<u64> {
+    pub(super) fn refill_over(&mut self, a: u64, b: u64) -> Vec<u64> {
         let epoch = self.surf_epoch.wrapping_add(self.grown.wrapping_mul(1 << 32));
         if self.refill.index.epoch != Some(epoch) {
-            let mut spans: Vec<(u64, u64, u64)> = self.surfaces.iter().filter_map(|(base, e)| e.range.map(|(lo, len)| (lo, lo.saturating_add(len), *base))).collect();
+            let mut spans: Vec<(u64, u64, u64)> = self.surfaces.iter().flat_map(|(base, e)| {
+                e.range.into_iter().chain(e.metadata_range()).map(|(lo, len)| (lo, lo.saturating_add(len), *base))
+            }).collect();
             spans.sort_unstable();
             let mut m = 0u64;
             let reach: Vec<u64> = spans.iter().map(|s| {
@@ -217,7 +219,12 @@ impl NativeImages {
         let end = r.base.saturating_add(r.len);
         let grown = self.grown;
         let mut marked = self.refill_mark_stencil(r);
-        for base in self.refill_over(r.base, end) {
+        let mut bases = self.refill_over(r.base, end);
+        if bases.len() > 1 {
+            bases.sort_unstable();
+            bases.dedup();
+        }
+        for base in bases {
             let Some(e) = self.surfaces.get(&base) else { continue };
             let compressed = e.compressed();
             let cells = e.cells_meeting(&[(r.base, end)]);
@@ -227,7 +234,7 @@ impl NativeImages {
             let image = e.image.as_raw();
             let rec = self.refill.stale.entry(base).or_insert_with(|| Record { image, grown, all: false, cells: BTreeSet::new() });
             if rec.image != image {
-                if rec.grown == grown {
+                if rec.grown == grown || e.aspect.contains(vk::ImageAspectFlags::DEPTH) {
                     *rec = Record { image, grown, all: false, cells: BTreeSet::new() };
                 } else {
                     rec.image = image;
@@ -316,13 +323,25 @@ impl NativeImages {
     /// Whether a record of `base` is still of the image the store holds there. An image made again since the marks (retired, replaced,
     /// parked and made anew) was made from the arena's bytes, which hold the write: its record is dropped. An image grown since carried
     /// its old layers over: the record is kept for the new image.
+    pub(super) fn refill_will_serve(&self, base: u64) -> bool {
+        let (Some(rec), Some(e)) = (self.refill.stale.get(&base), self.surfaces.get(&base)) else { return false };
+        rec.image == e.image.as_raw() || (!e.aspect.contains(vk::ImageAspectFlags::DEPTH) && rec.grown != self.grown)
+    }
+
+    pub(super) fn refill_carry_growth(&mut self, base: u64, old: vk::Image, new: vk::Image) {
+        if let Some(mark) = self.refill.stale.get_mut(&base).filter(|mark| mark.image == old.as_raw()) {
+            mark.image = new.as_raw();
+            mark.grown = self.grown;
+        }
+    }
+
     pub(super) fn refill_current(&mut self, base: u64) -> bool {
         let Some(rec) = self.refill.stale.get(&base) else { return false };
         let Some(e) = self.surfaces.get(&base) else { return false };
         if rec.image == e.image.as_raw() {
             return true;
         }
-        if rec.grown == self.grown {
+        if rec.grown == self.grown || e.aspect.contains(vk::ImageAspectFlags::DEPTH) {
             self.refill.stale.remove(&base);
             return false;
         }
@@ -375,6 +394,10 @@ impl NativeImages {
                 return Ok(None);
             }
         }
+        if e.aspect.contains(vk::ImageAspectFlags::DEPTH) {
+            let count = levels.1.checked_sub(levels.0).and_then(|d| d.checked_add(1)).ok_or(name::TARGET_DEPTH_LAYOUT_CHANGED)?;
+            e.checked_plane(DsPlane::Depth, e.image, (levels.0, count), layers)?;
+        }
         // What the cell's bytes are and where they lie: a layout and a layer stride, or the write cannot be applied. A surface whose compression is on (the
         // frame-start hole `metadata`, or `dcc`, which a proven or saved start does not clear) holds the console's compressed bytes, not texels.
         // This is the write direction (the game's bytes into the image), which stays refused by name: bytes the game wrote over compressed memory
@@ -390,7 +413,9 @@ impl NativeImages {
         if let Some(n) = depth_refusal(e.format, layout.elem_log2, caps) {
             return Err(n);
         }
-        if !old::is_depth(e.format) && u64::from(old::texel_bytes(e.format)) != 1u64 << layout.elem_log2 {
+        if !vkformat::is_depth_stencil(e.format)
+            && format_table::aspect_bytes(e.format, vk::ImageAspectFlags::COLOR).map(u64::from) != Some(1u64 << layout.elem_log2)
+        {
             return Err(name::IMAGE_GUEST_FORMAT);
         }
         let mut plan = Plan::default();
@@ -430,7 +455,7 @@ impl NativeImages {
     /// Records a plan: the owed syncs, the detile dispatches of the cells the device holds (one list, one barrier pair), the CPU detile
     /// of the others, one layout use of the image and one buffer-to-image copy per source buffer. Nothing is recorded before every cell's
     /// source is known to be readable, so a refusal leaves no half-served image.
-    fn refill_run(&mut self, io: &mut Io<'_>, base: u64, plan: Plan) -> Result<(), &'static str> {
+    pub(super) fn refill_run(&mut self, io: &mut Io<'_>, base: u64, plan: Plan) -> Result<(), &'static str> {
         for r in &plan.sync {
             self.sync_to_arena_of(io, *r)?;
             self.refill.counts[3] += 1;
@@ -442,7 +467,7 @@ impl NativeImages {
             let Some(e) = self.surfaces.get(&base) else { return Ok(()) };
             let Ok(layout) = &e.layout else { return Err(name::IMAGE_MEMORY_WRITE_NOT_APPLIED) };
             let Some((lo, _)) = e.range else { return Err(name::IMAGE_MEMORY_WRITE_NOT_APPLIED) };
-            let copy_aspect = if old::is_depth(e.format) { vk::ImageAspectFlags::DEPTH } else { e.aspect };
+            let copy_aspect = if e.aspect.contains(vk::ImageAspectFlags::DEPTH) { vk::ImageAspectFlags::DEPTH } else { e.aspect };
             for c in &plan.cells {
                 let view = ViewFill { lo: c.window.0, hi: c.window.1, base_level: c.level, last_level: c.level };
                 let abs = GuestRange { base: lo + u64::from(c.layer) * layout.slice_size + c.window.0, len: c.window.1 - c.window.0 };
@@ -546,18 +571,22 @@ impl NativeImages {
     pub(super) fn refill_texture_view(&self, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> Option<TextureUse> {
         let uses = if write { ImageUses { store: true, ..uses } } else { uses };
         let s = texture_spec_view(tsharp, self.lax_unread, uses, write).ok()?;
+        Some(self.refill_use_of_spec(&s, write))
+    }
+
+    fn refill_use_of_spec(&self, s: &TextureSpec, write: bool) -> TextureUse {
         if self.stencil_of.contains_key(&s.t.base) {
-            return Some(TextureUse::Plane(s.t.base));
+            return TextureUse::Plane(s.t.base);
         }
         let last = if write { s.base_level } else { s.base_level.saturating_add(s.view_levels.max(1) - 1) };
-        Some(TextureUse::Cells(s.t.base, (s.base_level, last), (s.base_layer, s.view_layers.max(1))))
+        TextureUse::Cells(s.t.base, (s.base_level, last), (s.base_layer, s.view_layers))
     }
 
     /// The T# of a texture or storage use, before the surface is resolved: the cells of the view the arena holds newer bytes of are
     /// served first (a store through the view writes some texels of a cell, so a cell owed bytes is served before it too). A T# the
     /// decode refuses, a stencil plane (`image_plane_buffer_write` names it) and a base no image is held at are left to the resolver.
     /// The use is noted for the draw lane's group while it watches (`ImageStore::refill_watch_begin`).
-    pub(super) fn refill_for_texture(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> Result<(), &'static str> {
+    pub(super) fn refill_for_texture(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool, uses: ImageUses, checked: Option<&TextureSpec>) -> Result<(), &'static str> {
         if let Some(w) = self.refill.watch.as_mut() {
             w.push(RefillUse::Texture { tsharp: *tsharp, write, uses });
         }
@@ -569,17 +598,28 @@ impl NativeImages {
         if write {
             self.refill.skip = skip;
         }
-        let served = self.refill_for_texture_view(io, tsharp, write, uses);
+        let served = self.refill_for_texture_view(io, tsharp, write, uses, checked);
         self.refill.skip.clear();
         served
     }
 
-    fn refill_for_texture_view(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> Result<(), &'static str> {
-        match self.refill_texture_view(tsharp, write, uses) {
-            Some(TextureUse::Cells(base, levels, layers)) => self.refill_view(io, base, levels, layers),
-            // The resolve that follows decides the plane (`stencil_surface`): the mark has done its work, a group that began on this answer
-            // ends again only when a write reaches the plane after it.
+    fn refill_for_texture_view(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool, uses: ImageUses, checked: Option<&TextureSpec>) -> Result<(), &'static str> {
+        let requested = checked.map(|s| self.refill_use_of_spec(s, write)).or_else(|| self.refill_texture_view(tsharp, write, uses));
+        match requested {
+            Some(TextureUse::Cells(base, levels, mut layers)) => {
+                // The caller proved both allocations before a growth; only
+                // the existing prefix can owe a refill before it is copied.
+                if let Some(e) = self.surfaces.get(&base).filter(|_| checked.is_some()) {
+                    layers.1 = layers.1.min(e.layers.saturating_sub(layers.0));
+                    if layers.1 == 0 {
+                        return Ok(());
+                    }
+                }
+                self.refill_view(io, base, levels, layers)
+            }
             Some(TextureUse::Plane(base)) => {
+                let e = self.stencil_of.get(&base).and_then(|d| self.surfaces.get(d)).ok_or(name::TARGET_STENCIL_LAYOUT_CHANGED)?;
+                e.check_stencil_read(io.arena, e.image, (0, 1), (0, 1))?;
                 self.refill.stencil.remove(&base);
                 Ok(())
             }
@@ -638,7 +678,8 @@ impl NativeImages {
                 Some(TextureUse::Plane(base)) => self.refill.stencil.contains(&base),
                 None => false,
             },
-            RefillUse::Target { base, layers } => self.refill_view_owed(base, (0, 0), layers),
+            RefillUse::Target { base, layers } => self.refill_view_owed(base, (0, 0), layers)
+                || self.surfaces.get(&base).and_then(|e| e.stencil).is_some_and(|(plane, _)| self.refill.stencil.contains(&plane)),
             RefillUse::Slots { epoch } => self.refill_slots_owed(epoch),
         })
     }

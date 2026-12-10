@@ -1,5 +1,5 @@
-//! The native path's own map from a T# FORMAT to the Vulkan format of its image, for the colour layouts a target writes that the old
-//! core's table (`crate::gpu::images::vk_format`) has no entry for, taken only where the device offers the format.
+//! T# image formats, device admission for optional packs, and the
+//! component mapping Vulkan views need for those packs.
 //!
 //! The old table keeps its meaning (a T# format it maps is mapped the same here, with the identity channel order and no device
 //! question: it changes nothing). A T# the table leaves out is looked up here:
@@ -43,6 +43,21 @@ use super::*;
 /// The channel order of a Vulkan format that holds the stored channels as they are (stored channel i is component i).
 pub const IDENTITY_CHAN: [u8; 4] = [0, 1, 2, 3];
 
+use super::format_table::{self, base_format};
+pub(in crate::gpu::native_frame::images) use format_table::depth_family;
+
+pub(crate) fn image_aspects(format: vk::Format) -> vk::ImageAspectFlags {
+    format_table::aspects(format).unwrap_or_default()
+}
+
+pub(crate) fn is_depth_stencil(format: vk::Format) -> bool {
+    image_aspects(format).intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL)
+}
+
+pub(in crate::gpu::native_frame::images) fn has_stencil(format: vk::Format) -> bool {
+    image_aspects(format).contains(vk::ImageAspectFlags::STENCIL)
+}
+
 /// The Vulkan format of a T# format, and where its stored channels sit in the format's components.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NativeFormat {
@@ -55,48 +70,46 @@ pub struct NativeFormat {
 struct Cand {
     format: vk::Format,
     chan: [u8; 4],
-    /// The format needs `VK_KHR_maintenance5` (or Vulkan 1.4) to be named at all.
-    maintenance5: bool,
 }
 
 const REVERSED: [u8; 4] = [3, 2, 1, 0];
 
 /// The formats a T# FORMAT may be made as when the old table has none, best first.
-fn candidates(id: u16) -> &'static [Cand] {
+fn candidates(id: u16) -> Option<(usize, &'static [Cand])> {
     use vk::Format as F;
-    const SNORM: &[Cand] = &[Cand { format: F::A2B10G10R10_SNORM_PACK32, chan: IDENTITY_CHAN, maintenance5: false }];
-    const SINT: &[Cand] = &[Cand { format: F::A2B10G10R10_SINT_PACK32, chan: IDENTITY_CHAN, maintenance5: false }];
+    const SNORM: &[Cand] = &[Cand { format: F::A2B10G10R10_SNORM_PACK32, chan: IDENTITY_CHAN }];
+    const SINT: &[Cand] = &[Cand { format: F::A2B10G10R10_SINT_PACK32, chan: IDENTITY_CHAN }];
     const A1555: &[Cand] = &[
-        Cand { format: F::A1B5G5R5_UNORM_PACK16_KHR, chan: IDENTITY_CHAN, maintenance5: true },
-        Cand { format: F::A1R5G5B5_UNORM_PACK16, chan: [2, 1, 0, 3], maintenance5: false },
+        Cand { format: F::A1B5G5R5_UNORM_PACK16_KHR, chan: IDENTITY_CHAN },
+        Cand { format: F::A1R5G5B5_UNORM_PACK16, chan: [2, 1, 0, 3] },
     ];
-    const A5551: &[Cand] = &[Cand { format: F::R5G5B5A1_UNORM_PACK16, chan: REVERSED, maintenance5: false }];
+    const A5551: &[Cand] = &[Cand { format: F::R5G5B5A1_UNORM_PACK16, chan: REVERSED }];
     // 10_10_10_2 repacked (see the module doc): stored channel 0 (2 bits) is the A component, stored 1, 2, 3 are R, G, B.
     const REPACKED: [u8; 4] = [3, 0, 1, 2];
-    const P_UNORM: &[Cand] = &[Cand { format: F::A2B10G10R10_UNORM_PACK32, chan: REPACKED, maintenance5: false }];
-    const P_SNORM: &[Cand] = &[Cand { format: F::A2B10G10R10_SNORM_PACK32, chan: REPACKED, maintenance5: false }];
-    const P_UINT: &[Cand] = &[Cand { format: F::A2B10G10R10_UINT_PACK32, chan: REPACKED, maintenance5: false }];
-    const P_SINT: &[Cand] = &[Cand { format: F::A2B10G10R10_SINT_PACK32, chan: REPACKED, maintenance5: false }];
-    const A4444: &[Cand] = &[Cand { format: F::A4B4G4R4_UNORM_PACK16, chan: IDENTITY_CHAN, maintenance5: false }, Cand { format: F::R4G4B4A4_UNORM_PACK16, chan: REVERSED, maintenance5: false }];
-    match id {
-        44 => P_UNORM,
-        45 => P_SNORM,
-        48 => P_UINT,
-        49 => P_SINT,
-        51 => SNORM,
-        55 => SINT,
-        134 => A1555,
-        135 => A5551,
-        136 => A4444,
-        _ => &[],
-    }
+    const P_UNORM: &[Cand] = &[Cand { format: F::A2B10G10R10_UNORM_PACK32, chan: REPACKED }];
+    const P_SNORM: &[Cand] = &[Cand { format: F::A2B10G10R10_SNORM_PACK32, chan: REPACKED }];
+    const P_UINT: &[Cand] = &[Cand { format: F::A2B10G10R10_UINT_PACK32, chan: REPACKED }];
+    const P_SINT: &[Cand] = &[Cand { format: F::A2B10G10R10_SINT_PACK32, chan: REPACKED }];
+    const A4444: &[Cand] = &[Cand { format: F::A4B4G4R4_UNORM_PACK16, chan: IDENTITY_CHAN }, Cand { format: F::R4G4B4A4_UNORM_PACK16, chan: REVERSED }];
+    Some(match id {
+        44 => (0, P_UNORM),
+        45 => (1, P_SNORM),
+        48 => (2, P_UINT),
+        49 => (3, P_SINT),
+        51 => (4, SNORM),
+        55 => (5, SINT),
+        134 => (6, A1555),
+        135 => (7, A5551),
+        136 => (8, A4444),
+        _ => return None,
+    })
 }
 
-/// Whether the T# format keeps its 2-bit channel in the least significant bits (10_10_10_2, every number kind: `rdna::format` bits
+/// Whether the guest layout keeps its 2-bit channel in the least significant bits (10_10_10_2, every number kind: `rdna::format` bits
 /// `[2, 10, 10, 10]` from the least significant bits up), the layout no Vulkan format has. The native image holds its texels rotated right
 /// by two bits (the module doc): `detile.rs` makes the layout carry it, from this one rule.
 pub fn is_repacked(id: u16) -> bool {
-    rdna::format::gfx10(id).is_some_and(|f| f.bits == [2, 10, 10, 10] && !f.block)
+    matches!(id, 44..=49)
 }
 
 /// The texel `guest` (as the guest memory holds a 10_10_10_2 element) in the repacked form the Vulkan image holds: rotated right by two
@@ -113,6 +126,7 @@ pub const fn unpack_texel(image: u32) -> u32 {
 /// What the device reports: `VK_KHR_maintenance5` (or Vulkan 1.4), and the features of a format for optimal tiling.
 pub struct DeviceOffer<'a> {
     pub maintenance5: bool,
+    pub core_4444: bool,
     pub features: &'a dyn Fn(vk::Format) -> vk::FormatFeatureFlags,
 }
 
@@ -120,7 +134,7 @@ pub struct DeviceOffer<'a> {
 /// transfers (the upload and the clear), and linear filtering for a format that is not an integer one.
 fn required(format: vk::Format) -> vk::FormatFeatureFlags {
     let base = vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::TRANSFER_SRC | vk::FormatFeatureFlags::TRANSFER_DST;
-    if matches!(format, vk::Format::A2B10G10R10_SINT_PACK32 | vk::Format::A2B10G10R10_UINT_PACK32) {
+    if format_table::is_integer_color(format) {
         base
     } else {
         base | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR
@@ -130,18 +144,43 @@ fn required(format: vk::Format) -> vk::FormatFeatureFlags {
 /// The Vulkan format of the T# format `id` for a device that reports `offer`: the old table's format with the identity order (no
 /// question asked of the device: unchanged), else the first candidate the device offers.
 pub fn resolve_with(id: u16, offer: &DeviceOffer<'_>) -> Result<NativeFormat, &'static str> {
-    if let Some(format) = old::vk_format(id) {
+    if let Some(format) = base_format(id) {
         return Ok(NativeFormat { format, chan: IDENTITY_CHAN });
     }
-    let cands = candidates(id);
-    if cands.is_empty() {
-        return Err(name::TEXTURE_FORMAT);
-    }
-    cands
+    let (_, cands) = candidates(id).ok_or(name::TEXTURE_FORMAT)?;
+    choose(cands, offer)
+}
+
+fn choose(candidates: &[Cand], offer: &DeviceOffer<'_>) -> Result<NativeFormat, &'static str> {
+    candidates
         .iter()
-        .find(|c| (!c.maintenance5 || offer.maintenance5) && (offer.features)(c.format).contains(required(c.format)))
+        .find(|c| {
+            // Vulkan 1.3 promoted the 4444 format enumerants with optional
+            // runtime support. Vulkan 1.4 or maintenance5 supplies A1B5G5R5.
+            let legal = match c.format {
+                vk::Format::A1B5G5R5_UNORM_PACK16_KHR => offer.maintenance5,
+                vk::Format::A4B4G4R4_UNORM_PACK16 => offer.core_4444,
+                _ => true,
+            };
+            legal && (offer.features)(c.format).contains(required(c.format))
+        })
         .map(|c| NativeFormat { format: c.format, chan: c.chan })
         .ok_or(name::TEXTURE_FORMAT_NOT_OFFERED)
+}
+
+type SampledResult = Result<NativeFormat, &'static str>;
+
+/// Bounded cache owned by the logical device. Base formats bypass it.
+pub(crate) struct SampledFormatCache([std::sync::OnceLock<SampledResult>; 9]);
+
+impl SampledFormatCache {
+    pub(crate) const fn new() -> Self {
+        Self([const { std::sync::OnceLock::new() }; 9])
+    }
+
+    fn resolve(&self, index: usize, candidates: &[Cand], offer: &DeviceOffer<'_>) -> SampledResult {
+        *self.0[index].get_or_init(|| choose(candidates, offer))
+    }
 }
 
 #[cfg(test)]
@@ -158,34 +197,47 @@ pub fn made_up_device(report: Option<(bool, HashMap<vk::Format, vk::FormatFeatur
 
 /// [`resolve_with`] for the device of this process (kept per format after the first question).
 pub fn resolve(id: u16) -> Result<NativeFormat, &'static str> {
-    if let Some(format) = old::vk_format(id) {
+    if let Some(format) = base_format(id) {
         return Ok(NativeFormat { format, chan: IDENTITY_CHAN });
     }
     #[cfg(test)]
     {
         return MADE_UP.with(|m| match &*m.borrow() {
-            Some((m5, feats)) => resolve_with(id, &DeviceOffer { maintenance5: *m5, features: &|f| feats.get(&f).copied().unwrap_or_default() }),
-            None => resolve_with(id, &DeviceOffer { maintenance5: true, features: &|_| vk::FormatFeatureFlags::from_raw(!0) }),
+            Some((m5, feats)) => resolve_with(id, &DeviceOffer { maintenance5: *m5, core_4444: true, features: &|f| feats.get(&f).copied().unwrap_or_default() }),
+            None => resolve_with(id, &DeviceOffer { maintenance5: true, core_4444: true, features: &|_| vk::FormatFeatureFlags::from_raw(!0) }),
         });
     }
     #[cfg(not(test))]
     {
-        static KEPT: std::sync::Mutex<Vec<(u16, Result<NativeFormat, &'static str>)>> = std::sync::Mutex::new(Vec::new());
-        let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, r)) = kept.iter().find(|(i, _)| *i == id) {
-            return *r;
-        }
+        let (index, candidates) = candidates(id).ok_or(name::TEXTURE_FORMAT)?;
         let c = ctx();
-        let r = resolve_with(id, &DeviceOffer { maintenance5: c.maintenance5, features: &|f| unsafe { c.instance.get_physical_device_format_properties(c.pdev, f) }.optimal_tiling_features });
-        kept.push((id, r));
-        r
+        let offer = DeviceOffer {
+            maintenance5: c.maintenance5,
+            core_4444: c.core_4444,
+            features: &|format| unsafe { c.instance.get_physical_device_format_properties(c.pdev, format) }.optimal_tiling_features,
+        };
+        c.sampled_formats.resolve(index, candidates, &offer)
     }
 }
 
 /// The Vulkan format a T# format is made as when only its kind matters (an integer or sRGB view, a byte size): the old table's, else the
 /// best candidate. Every candidate of a format has the same number kind.
 pub fn kind_format(id: u16) -> Option<vk::Format> {
-    old::vk_format(id).or_else(|| candidates(id).first().map(|c| c.format))
+    preferred(id).ok().map(|format| format.format)
+}
+
+pub(super) fn preferred(id: u16) -> Result<NativeFormat, &'static str> {
+    if let Some(format) = base_format(id) {
+        return Ok(NativeFormat { format, chan: IDENTITY_CHAN });
+    }
+    let (_, formats) = candidates(id).ok_or(name::TEXTURE_FORMAT)?;
+    let first = &formats[0];
+    Ok(NativeFormat { format: first.format, chan: first.chan })
+}
+
+pub(crate) fn kind(id: u16) -> Result<rdna::format::Num, &'static str> {
+    let format = preferred(id)?.format;
+    format_table::color(format).map(|c| c.kind).ok_or(name::TEXTURE_FORMAT)
 }
 
 /// A view's component mapping put through the format's channel order: a selector of stored channel `i` (R, G, B, A of the mapping stand for
@@ -224,6 +276,7 @@ pub fn view_dst_sel(t: &Tsharp) -> u16 {
 mod tests {
     use super::*;
     use vk::FormatFeatureFlags as Ff;
+    use crate::gpu::images as oracle;
 
     fn full() -> Ff {
         Ff::SAMPLED_IMAGE | Ff::SAMPLED_IMAGE_FILTER_LINEAR | Ff::TRANSFER_SRC | Ff::TRANSFER_DST
@@ -234,7 +287,24 @@ mod tests {
     }
 
     fn resolve_in(id: u16, dev: &(bool, HashMap<vk::Format, Ff>)) -> Result<NativeFormat, &'static str> {
-        resolve_with(id, &DeviceOffer { maintenance5: dev.0, features: &|f| dev.1.get(&f).copied().unwrap_or_default() })
+        resolve_with(id, &DeviceOffer { maintenance5: dev.0, core_4444: true, features: &|f| dev.1.get(&f).copied().unwrap_or_default() })
+    }
+
+    #[test]
+    fn depthslice_db_plane_view_formats_match_the_prior_guest_encodings() {
+        use vk::Format as F;
+        let rows = [(5, F::R8_UINT), (7, F::R16_UNORM), (22, F::R32_SFLOAT)];
+        let device = offer(false, &[]);
+        for (id, format) in rows.into_iter().chain([(56, F::R8G8B8A8_UNORM)]) {
+            assert_eq!(resolve_in(id, &device), Ok(NativeFormat { format, chan: IDENTITY_CHAN }));
+            assert_eq!(kind_format(id), Some(format));
+        }
+        for (format, bytes) in [(F::R8_UINT, 1), (F::R16_UNORM, 2), (F::R32_SFLOAT, 4), (F::R8G8B8A8_UNORM, 4)] {
+            assert_eq!(format_table::aspect_bytes(format, vk::ImageAspectFlags::COLOR), Some(bytes));
+        }
+        for id in 140..=143 {
+            assert_eq!(resolve_in(id, &device), Err(name::TEXTURE_FORMAT));
+        }
     }
 
     /// Every colour layout a target writes that the old table has no entry for: each T# format of it has a native mapping or a named
@@ -251,7 +321,7 @@ mod tests {
         }
         for id in [1u16, 20, 56, 50, 54, 71, 133, 36, 130] {
             let r = resolve_in(id, &none).unwrap();
-            assert_eq!((Some(r.format), r.chan), (old::vk_format(id), IDENTITY_CHAN), "id {id}");
+            assert_eq!((Some(r.format), r.chan), (oracle::vk_format(id), IDENTITY_CHAN), "id {id}");
         }
         // A device that offers everything.
         let r = |id| resolve_in(id, &all).unwrap();
@@ -335,7 +405,7 @@ mod tests {
         // Must change nothing: the old table's 2_10_10_10 UNORM and UINT (50, 54) ask nothing of the device and keep the identity order.
         for id in [50u16, 54] {
             let r = resolve_in(id, &offer(true, &[])).unwrap();
-            assert_eq!((Some(r.format), r.chan), (old::vk_format(id), IDENTITY_CHAN), "id {id}");
+            assert_eq!((Some(r.format), r.chan), (oracle::vk_format(id), IDENTITY_CHAN), "id {id}");
             assert!(!is_repacked(id));
         }
         // The repack: c0 = 1 (bits 0..1), c1 = 2, c2 = 3, c3 = 4 (10 bits each) becomes A = 1, R = 2, G = 3, B = 4 of A2B10G10R10
@@ -403,5 +473,60 @@ mod tests {
         made_up_device(Some((true, HashMap::new())));
         assert_eq!(view_dst_sel(&t(136, dst([7, 6, 5, 4]))), dst([7, 6, 5, 4]));
         made_up_device(None);
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn device_cache_checks_each_offer_once_and_skips_illegal_enumerants() {
+        use vk::Format as F;
+        let (index, choices) = candidates(136).unwrap();
+        let calls = Cell::new(0);
+        let features = |f| {
+            calls.set(calls.get() + 1);
+            assert_eq!(f, F::R4G4B4A4_UNORM_PACK16);
+            required(f)
+        };
+        let portable = DeviceOffer { maintenance5: false, core_4444: false, features: &features };
+        let first = SampledFormatCache::new();
+        assert_eq!(first.resolve(index, choices, &portable).unwrap().chan, REVERSED);
+        assert_eq!(first.resolve(index, choices, &portable).unwrap().chan, REVERSED);
+        assert_eq!(calls.get(), 1);
+
+        let second = SampledFormatCache::new();
+        let core = DeviceOffer { core_4444: true, features: &required, ..portable };
+        assert_eq!(second.resolve(index, choices, &core).unwrap().format, F::A4B4G4R4_UNORM_PACK16);
+        assert_eq!(first.resolve(index, choices, &core).unwrap().format, F::R4G4B4A4_UNORM_PACK16);
+
+        let never_query = |_| panic!("maintenance5-only enumerant");
+        let no_m5 = DeviceOffer { maintenance5: false, core_4444: true, features: &never_query };
+        // The core A1R5G5B5 fallback is queryable even without maintenance5.
+        let record = Cell::new(false);
+        let one_fallback = |f| {
+            assert_eq!(f, F::A1R5G5B5_UNORM_PACK16);
+            record.set(true);
+            required(f)
+        };
+        let no_m5 = DeviceOffer { features: &one_fallback, ..no_m5 };
+        assert_eq!(resolve_with(134, &no_m5).unwrap().chan, [2, 1, 0, 3]);
+        assert!(record.get());
+    }
+
+    #[test]
+    fn each_required_sampled_feature_is_checked() {
+        use vk::Format as F;
+        use vk::FormatFeatureFlags as B;
+        for (id, fmt) in [(44, F::A2B10G10R10_UNORM_PACK32), (48, F::A2B10G10R10_UINT_PACK32)] {
+            for bit in [B::SAMPLED_IMAGE, B::TRANSFER_SRC, B::TRANSFER_DST, B::SAMPLED_IMAGE_FILTER_LINEAR] {
+                let full = required(fmt);
+                let without = |f| { assert_eq!(f, fmt); full & !bit };
+                let offer = DeviceOffer { maintenance5: false, core_4444: false, features: &without };
+                assert_eq!(resolve_with(id, &offer).is_ok(), !full.contains(bit), "ID {id}: {bit:?}");
+            }
+        }
     }
 }

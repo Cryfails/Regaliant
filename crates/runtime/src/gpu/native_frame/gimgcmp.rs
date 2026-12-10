@@ -130,11 +130,6 @@ fn layout_of(f: vk::Format) -> Option<(u32, u32, El)> {
     Some((w / 8 * c, c, el))
 }
 
-/// Bytes per texel of a format this tool reads numerically (the recorder's frame-start snapshot uses the same layout).
-pub(super) fn texel_bytes(f: vk::Format) -> Option<u32> {
-    layout_of(f).map(|l| l.0)
-}
-
 /// Whether the two formats may be compared raw: the same format, an sRGB and a UNORM of one layout, or a colour float format and
 /// the depth format of the same width. Others (channel order, width, type) differ for a reason and are named, not compared.
 fn raw_compatible(saved: vk::Format, native: vk::Format) -> bool {
@@ -889,7 +884,7 @@ mod tests {
     #[test]
     fn next_record_pairs_same_shape_only() {
         use super::super::savefmt::{GimgMeta, GimgRec};
-        let rec = |base, fmt, w| GimgRec { base, vkformat: fmt, width: w, height: 4, layers: 1, depth: 1, levels: 1, srcs: None, offset: 0, bytes: 64, fnv: 0, from: None };
+        let rec = |base, fmt, w| GimgRec { base, vkformat: fmt, width: w, height: 4, layers: 1, depth: 1, levels: 1, srcs: None, offset: 0, bytes: 64, fnv: 0, from: None, stencil_layout: None };
         let r = rec(0x1000, 37, 4);
         let m = GimgMeta { bytes: 128, recs: vec![rec(0x1000, 37, 4), rec(0x2000, 37, 4)] };
         assert!(next_record(Some(&m), 3, &r).is_ok());
@@ -909,7 +904,7 @@ mod tests {
         // Frame 0 stored `a` then `b`; frame 1 stored only `c` and refers to `b` in frame 0 (the writer's `from=0`).
         std::fs::write(dir.join("gimg-0.bin"), [a.clone(), b.clone()].concat()).unwrap();
         std::fs::write(dir.join("gimg-1.bin"), &c).unwrap();
-        let rec = |offset, bytes: &[u8], from| GimgRec { base: 0x1000, vkformat: 37, width: 4, height: 4, layers: 1, depth: 1, levels: 1, srcs: None, offset, bytes: bytes.len() as u64, fnv: fnv1a64(bytes), from };
+        let rec = |offset, bytes: &[u8], from| GimgRec { base: 0x1000, vkformat: 37, width: 4, height: 4, layers: 1, depth: 1, levels: 1, srcs: None, offset, bytes: bytes.len() as u64, fnv: fnv1a64(bytes), from, stencil_layout: None };
         let mut files = GimgFiles::new(&dir);
         // A record with no `from` is in the file of its own frame (the old set's lines), at its offset.
         assert_eq!(files.read(0, 0, &rec(0, &a, None)).unwrap(), a);

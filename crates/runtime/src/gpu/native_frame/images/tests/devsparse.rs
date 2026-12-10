@@ -228,7 +228,7 @@ impl Rig {
             slice_extent: None,
             start_hole: None,
             stencil_hole: false,
-            stencil_base: 0,
+            depth_layout: None,
             stencil_plane: None,
             view: None,
             dcc_saved: false,
@@ -306,6 +306,11 @@ impl Rig {
     /// The game maps or unmaps `range`: the arena's unmapped spans become `nonres`, the kernel's log moves, and the engine does what a game submission and the
     /// next texture fetch do (`LiveShared::sparse_submission`, `NativeImages::map_work`).
     fn game_changes(&mut self, nonres: Vec<(u64, u64)>, range: (u64, u64)) {
+        let holes = self.apply_game_change(nonres, range);
+        assert!(holes.0.is_empty(), "no hole: {:?}", holes.0.iter().map(|h| h.name.clone()).collect::<Vec<_>>());
+    }
+
+    fn apply_game_change(&mut self, nonres: Vec<(u64, u64)>, range: (u64, u64)) -> Holes {
         *self.arena.nonres.lock() = nonres;
         let g = self.log.gen_now.get() + 1;
         self.log.gen_now.set(g);
@@ -316,7 +321,7 @@ impl Rig {
         }
         let mut holes = Holes::default();
         self.s.apply_map_work(&mut Io { arena: &*self.arena, rec: &mut self.rec, holes: &mut holes }).expect("the map work is recorded");
-        assert!(holes.0.is_empty(), "no hole: {:?}", holes.0.iter().map(|h| h.name.clone()).collect::<Vec<_>>());
+        holes
     }
 
     /// Reads back every (mip, layer) of the image: the work recorded so far runs first, then the copies out.
@@ -462,6 +467,86 @@ fn offered() -> bool {
 
 /// Two images with blocks and a mip tail each (an image smaller than one block is wholly in its tail: `the_device_gives_the_sparse_facts_of_the_images_the_store_makes`).
 const SHAPES: [Shape; 2] = [Shape { w: 512, h: 256, levels: 4, layers: 2 }, Shape { w: 1024, h: 512, levels: 6, layers: 3 }];
+
+#[test]
+fn depthslice5_sparse_remap_uses_the_proved_depth_and_refuses_a_mismatch() {
+    depth_map_copy(true);
+}
+
+#[test]
+fn depthslice5_dense_fallback_uses_the_proved_depth_and_refuses_a_mismatch() {
+    depth_map_copy(false);
+}
+
+fn depth_map_copy(sparse: bool) {
+    let _one = crate::mem::test_state::DEVICE.lock();
+    if sparse && !offered() {
+        return;
+    }
+    crate::gpu::vk::init().unwrap();
+    let (w, h, layers) = (256, 256, 2);
+    let t = TargetSpec {
+        base: BASE, width: w, height: h, layers, slice: 0, slice_count: layers,
+        format: vk::Format::D32_SFLOAT, sw_mode: 24, compressed: false,
+        stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples: 1,
+    };
+    let desc = target_desc(&t, true).unwrap();
+    let layout = NativeLayout::for_game(&desc).unwrap();
+    let bytes = 0.25f32.to_le_bytes().repeat(layout.size(layers) as usize / 4);
+    let mut r = Rig::assemble(Shape { w, h, layers, levels: 1 }, layout, bytes, 1, sparse);
+    r.s.transfer_caps = Some(TransferCaps::of_device(false));
+    let mut p = r.plan();
+    p.format = t.format;
+    p.made = Made::Depth;
+    p.depth_layout = Some(DepthLayout::for_target(&t, None, None).unwrap());
+    let mut holes = Holes::default();
+    let (e, _, _) = r.s.build(&mut Io { arena: &*r.arena, rec: &mut r.rec, holes: &mut holes }, &p, true).unwrap();
+    let image = e.image;
+    let aspect = e.aspect;
+    let sparse_made = e.sparse.is_some();
+    let dense_made = e.dense.is_some();
+    r.s.surf_insert(BASE, e);
+    r.settle();
+    r.rec.submit_wait().unwrap();
+    r.s.release_staging();
+    assert!(holes.0.is_empty(), "{:?}", holes.0.iter().map(|h| &h.name).collect::<Vec<_>>());
+    if sparse && !sparse_made {
+        eprintln!("no sparse D32 route on this device");
+        assert!(dense_made);
+        r.end();
+        return;
+    }
+    assert_eq!((sparse_made, dense_made), (sparse, !sparse));
+
+    let span = r.layer_span(1);
+    let byte = (span.0 - BASE) as usize;
+    r.game_changes(vec![span], span);
+    r.settle();
+    r.rec.submit_wait().unwrap();
+    r.s.release_staging();
+    for texel in r.arena.bytes.lock()[byte..].chunks_exact_mut(4) {
+        texel.copy_from_slice(&0.75f32.to_le_bytes());
+    }
+    r.game_changes(Vec::new(), span);
+    r.settle();
+    let size = u64::from(w) * u64::from(h) * 4;
+    let got = r.rec.read_image_regions(image, aspect, vk::ImageAspectFlags::DEPTH, &[(0, 0, w, h, 0), (0, 1, w, h, size)], 2 * size).unwrap();
+    r.s.release_staging();
+    assert!(got[..size as usize].chunks_exact(4).all(|t| t == 0.25f32.to_le_bytes()));
+    assert!(got[size as usize..].chunks_exact(4).all(|t| t == 0.75f32.to_le_bytes()));
+
+    r.game_changes(vec![span], span);
+    r.settle();
+    r.rec.submit_wait().unwrap();
+    r.s.release_staging();
+    let wrong = NativeLayout::for_game(&SurfaceDesc { sw_mode: 27, ..desc }).unwrap();
+    r.s.surfaces.get_mut(&BASE).unwrap().layout = Ok(wrong);
+    let refused = r.apply_game_change(Vec::new(), span);
+    r.settle();
+    assert_eq!(refused.0.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(), [name::TARGET_DEPTH_LAYOUT_CHANGED]);
+    assert!(r.s.staging.is_empty() && !r.s.surfaces.contains_key(&BASE));
+    r.end();
+}
 
 /// Route B on the device, every shape (images with blocks and mip tails): an image fully resident in an aperture is
 /// made sparse with every layer holding its texels; the game unmaps layer 1 later (the late unmap) and layer 1 reads zero while the others keep their texels;

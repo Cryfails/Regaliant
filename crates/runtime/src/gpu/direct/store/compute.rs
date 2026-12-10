@@ -2440,9 +2440,9 @@ mod tests {
     // The resource-spec rule of the build and of the dispatch check (lane H)
     // ---------------------------------------------------------------------------------------
 
-    /// A T# with TYPE `ty`, `layers` layers and format 0.
+    /// A T# with TYPE `ty`, `layers` layers and RGBA8 UNORM.
     fn tsharp(ty: u32, layers: u32) -> Tsharp {
-        Tsharp::decode(&[0x1000, 0, 0, ty << 28, layers - 1, 0, 0, 0])
+        Tsharp::decode(&[0x1000, 56 << 20, 0, ty << 28, layers - 1, 0, 0, 0])
     }
 
     fn image(dim: ImageDim) -> ResSpec {
@@ -2462,7 +2462,7 @@ mod tests {
             assert_ne!(image_spec(&tsharp(ty, 1)), Ok(image(ImageDim::D3OrD2)), "type {ty}");
         }
         // The class is the format's number kind, and the view is not a depth view.
-        let t = Tsharp::decode(&[0x1000, 0, 0, 9 << 28, 0, 0, 0, 0]);
+        let t = Tsharp::decode(&[0x1000, 5 << 20, 0, 9 << 28, 0, 0, 0, 0]);
         assert_eq!(image_spec(&t), Ok(ResSpec::Image { dim: ImageDim::D2, class: num_class(t.format), depth: false }));
     }
 

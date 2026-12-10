@@ -359,7 +359,7 @@ impl SlotPass {
         };
         let format = tables::depth_format(zinfo & 3, sinfo & 1 != 0)
             .map_err(|_| Refused::state(Refusal::Target, "pass.depth_words"))?;
-        let aspects = crate::gpu::images::aspects(format);
+        let aspects = crate::gpu::native_frame::images::vkformat::image_aspects(format);
         if !aspects.contains(vk::ImageAspectFlags::DEPTH) { return Err(Refused::state(Refusal::Target, "pass.depth_words")); }
         Ok(CheckedPass {
             extent, viewport, scissor, samples, depth_clamp, controls, zinfo, db_render, stencil,

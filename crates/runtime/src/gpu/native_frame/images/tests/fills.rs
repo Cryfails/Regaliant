@@ -160,15 +160,21 @@ fn two_unknown_writes_leave_no_fill() {
 /// VK_FORMAT_D16_UNORM and VK_FORMAT_R16_UNORM are 16-bit unsigned normalized texels; D32_SFLOAT and R32_SFLOAT 32-bit floats.
 #[test]
 fn d16_over_r16_is_the_depth_family() {
-    use vk::Format as F;
-    assert_eq!(old::Images::depth_family(F::R16_UNORM), &[F::D16_UNORM, F::D16_UNORM_S8_UINT]);
-    assert_eq!(old::Images::depth_family(F::D16_UNORM), old::Images::depth_family(F::R16_UNORM));
-    assert_eq!(old::Images::depth_family(F::D16_UNORM_S8_UINT), old::Images::depth_family(F::R16_UNORM));
-    assert_eq!(old::Images::depth_family(F::R32_SFLOAT), &[F::D32_SFLOAT, F::D32_SFLOAT_S8_UINT]);
-    // The families do not mix, and a colour format of another kind has none.
-    assert!(!old::Images::depth_family(F::R16_UNORM).contains(&F::D32_SFLOAT));
-    assert!(!old::Images::depth_family(F::R32_SFLOAT).contains(&F::D16_UNORM));
-    assert!(old::Images::depth_family(F::R16_SFLOAT).is_empty() && old::Images::depth_family(F::R8_UNORM).is_empty());
+    use vk::{Format as F, ImageAspectFlags as A};
+    // Pin the prior values without calling the reference core.
+    let d16: &[F] = &[F::D16_UNORM, F::D16_UNORM_S8_UINT];
+    let d32: &[F] = &[F::D32_SFLOAT, F::D32_SFLOAT_S8_UINT];
+    let ds = A::DEPTH | A::STENCIL;
+    for (format, family, aspects) in [
+        (F::R16_UNORM, d16, A::COLOR), (F::D16_UNORM, d16, A::DEPTH), (F::D16_UNORM_S8_UINT, d16, ds),
+        (F::R32_SFLOAT, d32, A::COLOR), (F::D32_SFLOAT, d32, A::DEPTH), (F::D32_SFLOAT_S8_UINT, d32, ds),
+        (F::S8_UINT, &[], A::STENCIL), (F::D24_UNORM_S8_UINT, &[], ds),
+        (F::R8_UINT, &[], A::COLOR), (F::R16_SFLOAT, &[], A::COLOR), (F::R8_UNORM, &[], A::COLOR),
+    ] {
+        assert_eq!(vkformat::depth_family(format), family, "{format:?}");
+        assert_eq!(vkformat::image_aspects(format), aspects, "{format:?}");
+    }
+    assert!(vkformat::depth_family(F::X8_D24_UNORM_PACK32).is_empty());
     // The plane read: an R16_UNORM T# of the image's size over a D16 image reads its depth plane, as R32 does over D32.
     let r16 = plane_tsharp(0x10c7880000, 7);
     assert_eq!(r16.format, F::R16_UNORM);

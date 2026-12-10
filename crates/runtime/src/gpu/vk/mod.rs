@@ -5,6 +5,7 @@ pub mod defer;
 mod device_digest_tests;
 pub mod framewatch;
 mod gate;
+pub use gate::{PRESSURE_SPELLS, note_pressure, under_pressure};
 #[cfg(test)]
 mod gate_tests;
 pub mod import_type;
@@ -160,6 +161,8 @@ pub struct Ctx {
     /// (`VkBufferUsageFlags2CreateInfo`, `bindless::Table::texel`), as the spec asks of a view whose format serves only some of
     /// the buffer's texel usages.
     pub maintenance5: bool,
+    pub(crate) core_4444: bool,
+    pub(crate) sampled_formats: super::native_frame::images::vkformat::SampledFormatCache,
 }
 
 /// Whether the device is made with the shader-object features: for a tool, for the live native frame or for the old
@@ -1414,8 +1417,9 @@ fn init_inner() -> Result<(), String> {
         // (pipelineCreationCacheControl, required in 1.3: `pcache::pb_check` asks the driver to
         // serve a pipeline from cache data or fail.)
         let mut f13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true).synchronization2(true).maintenance4(true).subgroup_size_control(!subgroup32.is_empty() || modes.compute_lanes != 0).compute_full_subgroups(modes.compute_lanes != 0).private_data(private_data).pipeline_creation_cache_control(true);
-        // Pipeline binaries (`pipeline_binaries`): VK_KHR_maintenance5 (for
-        // the capture flag) and VK_KHR_pipeline_binary with its feature.
+        // Vulkan Features requires maintenance5 when VK_KHR_maintenance5
+        // is supported. The enabled extension supplies the optional A1B5G5R5
+        // format enumerant and the pipeline binary capture flag.
         let has_m5 = instance.enumerate_device_extension_properties(pdev).unwrap_or_default().iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == ash::khr::maintenance5::NAME);
         let cache_id: String = props.pipeline_cache_uuid.iter().map(|b| format!("{b:02x}")).collect();
         let tool = direct::tool_enabled();
@@ -1622,6 +1626,8 @@ fn init_inner() -> Result<(), String> {
             direct,
             pbin,
             maintenance5: has_m5,
+            core_4444: dev_version >= vk::API_VERSION_1_3,
+            sampled_formats: super::native_frame::images::vkformat::SampledFormatCache::new(),
             batches,
             cpu_done,
             surface_i: ash::khr::surface::Instance::new(&entry, &instance),
@@ -1903,7 +1909,7 @@ impl Ctx {
 
     /// A failed allocation of `size` bytes in memory type `ty`: in the largest device-local heap
     /// the refusal window begins (inside one, it takes the smaller size) and video memory counts
-    /// as under pressure (`images::note_pressure`).
+    /// as under pressure (`gate::note_pressure`).
     pub fn note_alloc_fail(&self, ty: u32, size: u64) {
         use std::sync::atomic::Ordering::Relaxed;
         if !self.in_main_heap(ty) {
@@ -1921,7 +1927,7 @@ impl Ctx {
             }
         }
         GATE_STATS[1].fetch_add(1, Relaxed);
-        super::images::note_pressure();
+        gate::note_pressure();
     }
 
     /// The size of the largest device-local heap, bytes (at most

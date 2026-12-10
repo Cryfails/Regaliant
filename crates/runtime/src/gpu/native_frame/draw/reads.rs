@@ -59,18 +59,11 @@ impl Reads {
     }
 }
 
-/// The channels (bit 0 red .. bit 3 alpha) a colour format has: a write mask must hold all of them to write the
-/// whole pixel. A format this table does not know needs all four.
+/// The channels (bit 0 red through bit 3 alpha) in the Vulkan colour
+/// format. Unknown formats conservatively require the full write mask.
 pub fn format_channels(format: vk::Format) -> u8 {
-    use vk::Format as F;
-    match format {
-        F::R8_UNORM | F::R8_SNORM | F::R8_UINT | F::R8_SINT | F::R8_SRGB | F::R16_UNORM | F::R16_SNORM | F::R16_UINT | F::R16_SINT | F::R16_SFLOAT
-        | F::R32_UINT | F::R32_SINT | F::R32_SFLOAT => 0b0001,
-        F::R8G8_UNORM | F::R8G8_SNORM | F::R8G8_UINT | F::R8G8_SINT | F::R8G8_SRGB | F::R16G16_UNORM | F::R16G16_SNORM | F::R16G16_UINT | F::R16G16_SINT
-        | F::R16G16_SFLOAT | F::R32G32_UINT | F::R32G32_SINT | F::R32G32_SFLOAT => 0b0011,
-        F::B10G11R11_UFLOAT_PACK32 | F::B5G6R5_UNORM_PACK16 => 0b0111,
-        _ => 0b1111,
-    }
+    crate::gpu::native_frame::images::format_table::color(format)
+        .map_or(0b1111, |c| (1 << c.channels) - 1)
 }
 
 /// Whether a stencil face's result is independent of the old stencil value: the test always passes, every operation

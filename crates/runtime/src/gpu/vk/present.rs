@@ -1342,7 +1342,7 @@ pub fn present_with(src: Source, out: Output) -> bool {
         if let Some((buf, mem, ptr, w, h)) = shot {
             c.device.wait_for_fences(&[p.fences[f]], true, 5_000_000_000).map_err(vk_lost("vkWaitForFences")).ok();
             let raw = std::slice::from_raw_parts(ptr, (w * h * 4) as usize).to_vec();
-            if let Some(rgba) = crate::gpu::images::to_rgba8(p.format, &raw) {
+            if let Some(rgba) = crate::gpu::native_frame::images::tool_rgba8(p.format, &raw) {
                 if let Some(dir) = crate::run_dir() {
                     let path = dir.join(format!("window-{}.png", p.frame));
                     if std::fs::write(&path, crate::gpu::png::encode(w, h, &rgba)).is_ok() {

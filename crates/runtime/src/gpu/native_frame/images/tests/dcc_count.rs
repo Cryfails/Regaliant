@@ -361,8 +361,8 @@ impl Walk {
         if t.base == 0 {
             return;
         }
-        if let Some(len) = crate::gpu::images::guest_size(t) {
-            self.uses.push(Use { base: t.base, len, cmd, compressed: t.raw[6] & T_COMPRESSION != 0, clears });
+        if let Ok(range) = crate::gpu::native_frame::images::texture_bytes(&t.raw) {
+            self.uses.push(Use { base: range.base, len: range.len, cmd, compressed: t.raw[6] & T_COMPRESSION != 0, clears });
         }
     }
 

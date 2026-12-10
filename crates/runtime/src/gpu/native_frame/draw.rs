@@ -2272,7 +2272,7 @@ enum Bound {
 /// The table index of resource `res` of `stage`: the slot of its view or sampler, which must be in the array the stored
 /// translation declared for the resource (an exact compare: any difference is a named refusal, never another array's slot).
 /// The array of the stored translation a resource's table index is in: one entry for a plain resource; for a class-agnostic one
-/// (`NumClass::Any`) one array per class, and the one of the bound T#'s class (`compute::num_class`: 0 float, 1 sint, 2 uint) is
+/// (`NumClass::Any`) one array per class, and the one of the bound T#'s class (`compute::image_num_class`: 0 float, 1 sint, 2 uint) is
 /// taken. No array of that class is the first entry (a view of another class is then `bindless_binding_differs`).
 fn bindless_binding_of(slots: &[(GfxStage, u32, u32)], stage: GfxStage, res: usize, class: Option<u32>) -> Option<u32> {
     let mut named = slots.iter().filter(|(s, r, _)| *s == stage && *r as usize == res).map(|b| b.2);
@@ -2859,17 +2859,24 @@ fn cover_color_exports(pair: &StagePair, tgt: &Targets, sel: ColorSelect, over: 
 
 /// Records a draw's write of a target: the layers are touched; the proved rectangle (when there is one) is proved of the first layer
 /// at level 0 and nothing of the others (`images::cover`: a rectangle is texels of one layer's level).
-fn mark_cover(images: &mut dyn super::issue::seam::ImageStore, base: u64, layers: (u32, u32), proved: Option<reads::Rect>) {
+fn mark_cover(images: &mut dyn super::issue::seam::ImageStore, base: u64, layers: (u32, u32), proved: Option<reads::Rect>, ds: Option<vk::ImageAspectFlags>) {
     use super::images::Must;
+    let mut mark = |layers, must| {
+        if let Some(aspects) = ds {
+            images.mark_depth_cover(base, layers, aspects, must);
+        } else {
+            images.mark_written_cover(base, 0, 0, layers, must);
+        }
+    };
     match proved {
         Some((x0, y0, x1, y1)) => {
             let rect = (x0.max(0) as u32, y0.max(0) as u32, x1.max(0) as u32, y1.max(0) as u32);
-            images.mark_written_cover(base, 0, 0, (layers.0, 1), Must::Rect { rect, extent: (0, 0) });
+            mark((layers.0, 1), Must::Rect { rect, extent: (0, 0) });
             if layers.1 > 1 {
-                images.mark_written_cover(base, 0, 0, (layers.0 + 1, layers.1 - 1), Must::Nothing);
+                mark((layers.0 + 1, layers.1 - 1), Must::Nothing);
             }
         }
-        None => images.mark_written_cover(base, 0, 0, layers, Must::Nothing),
+        None => mark(layers, Must::Nothing),
     }
 }
 
@@ -3968,7 +3975,7 @@ impl DrawLane {
         };
         self.dev.begin_rendering(cb, &views);
         self.dev.end_rendering(cb);
-        mark_cover(&mut *cx.images, dst.base, (0, 1), None);
+        mark_cover(&mut *cx.images, dst.base, (0, 1), None, None);
         Ok(Drawn::default())
     }
 
@@ -4474,7 +4481,7 @@ impl DrawLane {
         // refill. A copy cannot be recorded inside a rendering instance (Vulkan, vkCmdCopyBufferToImage: "This command must only be
         // called outside of a render pass instance"), so a draw that would join ends the group; the next one resolves its resources
         // again and serves the cell before it begins (`begin_group`). One emptiness test per joining draw while nothing is marked.
-        let owed = joins && self.group.as_ref().is_some_and(|g| cx.images.refill_owed(&g.refill));
+        let owed = joins && self.group.as_ref().is_some_and(|g| cx.images.group_refill_owed(&g.refill, g.depth));
         self.refill_breaks += u64::from(owed);
         let same = joins && !owed;
         if same {
@@ -4783,7 +4790,7 @@ impl DrawLane {
                         // The sRGB view of a force-degamma use is a view of its own, so a key of its own (`Purpose::srgb_of`).
                         let purpose = if io.image_uses_of(res).srgb_view() { purpose.srgb_of() } else { purpose };
                         if program.bindless {
-                            data[bind_at + tr::BIND_INFO_DWORDS as usize * res] = bindless_index(program, stage, res, Bound::Sampled(s.view, layout, super::bindless::Key::tsharp(&t, purpose)), Some(super::compute::num_class(Tsharp::decode(&t).format).code()))?;
+                            data[bind_at + tr::BIND_INFO_DWORDS as usize * res] = bindless_index(program, stage, res, Bound::Sampled(s.view, layout, super::bindless::Key::tsharp(&t, purpose)), Some(super::compute::image_num_class(Tsharp::decode(&t).format)?.code()))?;
                         } else {
                             stage_writes.push(if depth { DescWrite::DepthRead { binding, view: s.view } } else { DescWrite::Image { binding, view: s.view, layout } });
                         }
@@ -4823,7 +4830,7 @@ impl DrawLane {
                         let (_, s) = group.storage.iter().find(|(k, _)| *k == (t, array)).ok_or(refusal::BINDING_MISMATCH)?;
                         let purpose = if array && group.storage.iter().any(|(k, _)| *k == (t, false)) { super::bindless::Purpose::StorageArray } else { super::bindless::Purpose::Storage };
                         if program.bindless {
-                            data[bind_at + tr::BIND_INFO_DWORDS as usize * res] = bindless_index(program, stage, res, Bound::Storage(s.view, super::bindless::Key::tsharp(&t, purpose)), Some(super::compute::num_class(Tsharp::decode(&t).format).code()))?;
+                            data[bind_at + tr::BIND_INFO_DWORDS as usize * res] = bindless_index(program, stage, res, Bound::Storage(s.view, super::bindless::Key::tsharp(&t, purpose)), Some(super::compute::image_num_class(Tsharp::decode(&t).format)?.code()))?;
                         } else {
                             stage_writes.push(DescWrite::StorageImage { binding, view: s.view });
                         }
@@ -5247,7 +5254,7 @@ impl DrawLane {
                 // every channel): the write is recorded as touching the layers and proves the proved rectangle of the view's first
                 // layer (a draw with a layer or viewport index output overwrites nothing and proves none, above). Else it proves none of their texels.
                 let cover = proved.filter(|_| overwrites.as_ref().is_some_and(|over| over.color[i]));
-                mark_cover(&mut *cx.images, s.base, layers, cover);
+                mark_cover(&mut *cx.images, s.base, layers, cover, None);
             }
         }
         if let Some(d) = group.depth.filter(|_| facts.z_write || facts.s_write || facts.clear_z || facts.clear_s) {
@@ -5264,7 +5271,14 @@ impl DrawLane {
                     (has_depth || has_stencil) && (!has_depth || over.depth) && (!has_stencil || over.stencil)
                 })
             });
-            mark_cover(&mut *cx.images, d.base, layers, cover);
+            let mut aspects = vk::ImageAspectFlags::empty();
+            if facts.z_write || facts.clear_z {
+                aspects |= vk::ImageAspectFlags::DEPTH;
+            }
+            if facts.s_write || facts.clear_s {
+                aspects |= vk::ImageAspectFlags::STENCIL;
+            }
+            mark_cover(&mut *cx.images, d.base, layers, cover, Some(aspects));
         }
         for item in &p_items {
             if let Item::StorageImage { res, .. } = *item {
@@ -5386,10 +5400,15 @@ impl DrawLane {
             }
         }
         if let Some(d) = &group.depth {
-            let all: Vec<String> = cx.images.start_holes(d.base).into_iter().map(|h| h.name).collect();
+            let layers = group.targets.depth.map_or((0, 1), |t| (t.slices.0, t.slices.1 - t.slices.0 + 1));
             for (why, plane) in [(reads.depth, reads::Plane::Depth), (reads.stencil, reads::Plane::Stencil)] {
-                let names = reads::plane_names(all.clone(), plane == reads::Plane::Stencil);
-                if why.is_none() || names.is_empty() || rect.is_some_and(|r| self.wrote.covers(d.base, plane, reads::view_word(regs, plane, 0), r)) {
+                if why.is_none() {
+                    continue;
+                }
+                let stencil = plane == reads::Plane::Stencil;
+                let all = cx.images.depth_start_holes(d.base, layers, stencil).into_iter().map(|h| h.name);
+                let names = reads::plane_names(all, stencil);
+                if names.is_empty() || rect.is_some_and(|r| self.wrote.covers(d.base, plane, reads::view_word(regs, plane, 0), r)) {
                     continue;
                 }
                 refused = true;
@@ -5875,12 +5894,12 @@ fn global_extent_stand_in(pair: &mut StagePair, cx: &mut Ctx<'_>, run_all: bool)
     }
 }
 
-/// The class of a bound T# for a class-agnostic image: its format's number class (`compute::num_class`), as the info block
+/// The class of a bound T# for a class-agnostic image: its format's number class (`compute::image_num_class`), as the info block
 /// word the shader's switch reads (0 float, 1 sint, 2 uint). Per draw: one dword written per class-agnostic image.
 fn put_image_class(io: &StageIo, res: usize, raw: &[u32; 8], data: &mut [u32]) -> Result<(), &'static str> {
     if io.class_agnostic.binary_search(&res).is_ok() {
         let at = io.res_info + tr::RES_INFO_DWORDS as usize * res + tr::IMAGE_CLASS_INFO as usize;
-        *data.get_mut(at).ok_or(refusal::BINDING_MISMATCH)? = super::compute::num_class(Tsharp::decode(raw).format).code();
+        *data.get_mut(at).ok_or(refusal::BINDING_MISMATCH)? = super::compute::image_num_class(Tsharp::decode(raw).format)?.code();
     }
     Ok(())
 }

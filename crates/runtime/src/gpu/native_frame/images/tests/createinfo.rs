@@ -308,7 +308,7 @@ fn the_start_is_the_upload_or_the_pattern_never_a_zero_stand_in() {
             for partial in [false, true] {
                 for stencil_open in [false, true] {
                     let p = start_pattern(f, whole, partial, stencil_open);
-                    let depth = old::is_depth(f);
+                    let depth = vkformat::is_depth_stencil(f);
                     let hole = !whole || partial || (depth && stencil_open);
                     assert_eq!(p.is_some(), hole, "{f:?} whole={whole} partial={partial} stencil_open={stencil_open}");
                     if let Some(p) = p {

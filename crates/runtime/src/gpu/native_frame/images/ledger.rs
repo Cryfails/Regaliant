@@ -197,11 +197,17 @@ impl WriteLedger {
     /// writer's mark clears only when the cover of its (level, layer) is the whole level: the texels it would have written are
     /// not known to be the texels this write overwrote.
     pub(super) fn record_levels_must(&mut self, base: u64, lo: u32, hi: u32, layers: (u32, u32), must: &Must) {
+        self.record_plane_cover(base, (lo, hi), layers, must, true);
+    }
+
+    pub(super) fn record_plane_cover(&mut self, base: u64, (lo, hi): (u32, u32), layers: (u32, u32), must: &Must, data_written: bool) {
         self.note_span(Span { base, lo, hi: hi.max(lo), first: layers.0, count: layers.1.max(1) }, true);
-        let stamp = super::issue::arena::write_stamp();
-        self.latest.insert(base, stamp);
-        for y in layer_span(layers) {
-            self.latest_layer.insert((base, y), stamp);
+        if data_written {
+            let stamp = super::issue::arena::write_stamp();
+            self.latest.insert(base, stamp);
+            for y in layer_span(layers) {
+                self.latest_layer.insert((base, y), stamp);
+            }
         }
         for l in lo..=hi.max(lo) {
             self.attempted.insert((base, l));
@@ -480,11 +486,7 @@ pub(super) struct Family {
 /// plane by a buffer copy: D32_SFLOAT and D32_SFLOAT_S8_UINT are packed 32-bit float, D16_UNORM and D16_UNORM_S8_UINT 16-bit
 /// unorm (Vulkan spec, "Depth/Stencil Aspect Copies"). Any other depth format (a 24-bit packing) is not taken.
 pub(super) fn depth_aspect_texel(format: vk::Format) -> Option<u32> {
-    match format {
-        vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT => Some(4),
-        vk::Format::D16_UNORM | vk::Format::D16_UNORM_S8_UINT => Some(2),
-        _ => None,
-    }
+    format_table::guest_depth_bytes(format)
 }
 
 /// What the store knows of the image at a base, for [`reshape_of`].
@@ -848,7 +850,7 @@ impl NativeImages {
     /// A recorded write or fill of `lo..hi` happened: the memory of every parked image over it is no longer theirs.
     pub(super) fn shadow_parked(&mut self, lo: u64, hi: u64) {
         for p in self.parked.values_mut().flatten() {
-            if p.e.range.is_some_and(|(b, l)| b < hi && lo < b + l) {
+            if p.e.backing_ranges().any(|(b, l)| b < hi && lo < b.saturating_add(l)) {
                 p.shadowed = true;
             }
         }
@@ -918,9 +920,12 @@ impl NativeImages {
                 }
             }
         }
-        let Some((lo, len)) = self.surfaces.get(&base).and_then(|e| e.range) else { return };
-        let hi = lo.saturating_add(len);
-        let partners: Vec<u64> = self.surfaces.iter().filter(|(b, e)| **b != base && e.range.is_some_and(|(rb, rl)| rb < hi && lo < rb.saturating_add(rl))).map(|(b, _)| *b).collect();
+        let Some(current) = self.surfaces.get(&base) else { return };
+        let partners: Vec<u64> = self.surfaces.iter().filter(|(b, e)| {
+            **b != base && current.backing_ranges().any(|(lo, len)| {
+                e.backing_ranges().any(|(rb, rl)| rb < lo.saturating_add(len) && lo < rb.saturating_add(rl))
+            })
+        }).map(|(b, _)| *b).collect();
         for b in &partners {
             self.overlap.entry(*b).or_default().push(base);
         }

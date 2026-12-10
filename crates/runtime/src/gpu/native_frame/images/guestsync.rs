@@ -40,6 +40,8 @@ pub(super) struct Homes {
     spans: Vec<(u64, u64, u64)>,
     /// The greatest end among `spans[..=i]`: a backward scan from a position stops when it reaches no further than the query.
     reach: Vec<u64>,
+    aux: Vec<(u64, u64, bool)>,
+    aux_reach: Vec<u64>,
 }
 
 /// Whether the census tool asked for the frame's counts (`--native-replay`: `images::census_counts_on`). The game never sets it. Read once a
@@ -171,7 +173,7 @@ fn owned_parts(range: GuestRange, theirs: &[(u64, u64)]) -> Vec<(u64, u64)> {
 /// image) has no guest layout of the console's depth formats: None.
 fn guest_plane(e: &Entry) -> Option<(vk::ImageAspectFlags, u32)> {
     if e.made != Made::Depth && !e.aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL) {
-        return Some((vk::ImageAspectFlags::COLOR, old::texel_bytes(e.format)));
+        return format_table::aspect_bytes(e.format, vk::ImageAspectFlags::COLOR).map(|bytes| (vk::ImageAspectFlags::COLOR, bytes));
     }
     if !e.aspect.contains(vk::ImageAspectFlags::DEPTH) {
         return None;
@@ -228,6 +230,17 @@ impl NativeImages {
                 m
             }).collect();
             h.spans = spans;
+            let mut aux: Vec<_> = self.surfaces.values().flat_map(|e| {
+                e.stencil.map(|(b, l)| (b, b.saturating_add(l), false))
+                    .into_iter().chain(e.metadata_range().map(|(b, l)| (b, b.saturating_add(l), true)))
+            }).collect();
+            aux.sort_unstable();
+            let mut end = 0;
+            h.aux_reach = aux.iter().map(|&(_, hi, _)| {
+                end = end.max(hi);
+                end
+            }).collect();
+            h.aux = aux;
             h.epoch = epoch;
             h.built = true;
         }
@@ -246,6 +259,15 @@ impl NativeImages {
             }
         }
         out
+    }
+
+    fn auxiliary_meeting(&self, r: GuestRange) -> Option<(u64, &'static str)> {
+        let h = self.index();
+        let first = h.aux_reach.partition_point(|&end| end <= r.base);
+        let stop = r.base.saturating_add(r.len);
+        h.aux[first..].iter().take_while(|&&(a, _, _)| a < stop).find_map(|&(a, b, meta)| {
+            (b > r.base).then_some((a.max(r.base), if meta { name::IMAGE_GUEST_BYTES_COMPRESSED } else { name::IMAGE_GUEST_DEPTH_UNSERVED }))
+        })
     }
 
     /// The stamp of the latest recorded write of layer `layer` of the surface at `base` (0: none this frame; a volume is one layer).
@@ -305,7 +327,12 @@ impl NativeImages {
         // `image_guest_bytes_compressed_merged`. Best evidence, G391: the buffer's bytes are the game's own writes over the memory, the newest by
         // the stamps, and the engine never writes them; the image's plain bytes are what a raw reader of the rest means to see (as above).
         // A depth surface (HTILE or not) gives the depth plane's plain texels by the same rule (`guest_plane`); a stencil plane is not one of them.
-        let Some((_, plane_bytes)) = guest_plane(e) else { return Verdict::Refuse(name::IMAGE_GUEST_DEPTH_UNSERVED) };
+        let Some((aspect, plane_bytes)) = guest_plane(e) else { return Verdict::Refuse(name::IMAGE_GUEST_DEPTH_UNSERVED) };
+        if aspect == vk::ImageAspectFlags::DEPTH {
+            if let Err(why) = e.checked_plane(DsPlane::Depth, e.image, (0, e.levels), (layer, 1)) {
+                return Verdict::Refuse(why);
+            }
+        }
         let Ok(layout) = &e.layout else { return Verdict::Refuse(name::IMAGE_GUEST_LAYOUT_UNKNOWN) };
         if u64::from(plane_bytes) != 1u64 << layout.elem_log2 {
             return Verdict::Refuse(name::IMAGE_GUEST_FORMAT);
@@ -319,7 +346,7 @@ impl NativeImages {
             return Verdict::Refuse(name::IMAGE_MSAA_STORAGE);
         }
         // Contents the image holds must be proven (a command that ran wrote them, or the save does), as for any read of them.
-        if let Some((n, _)) = self.ledger.unproven(base, 0, e.levels.saturating_sub(1), (layer, 1), e.holes(), e.incomplete) {
+        if let Some((n, _)) = self.ledger.unproven(base, 0, e.levels.saturating_sub(1), (layer, 1), e.holes_for_plane(DsPlane::Depth, (layer, 1)), e.incomplete) {
             return Verdict::Refuse(n);
         }
         // A level no upload and no command filled holds nothing of the memory's: it is not synced, and so the memory is not the image's.
@@ -376,7 +403,7 @@ impl NativeImages {
         let end = base.saturating_add(super::super::compute::UNBOUNDED_MAX);
         // The surfaces that reach above `base` inside the window a pointer can be bound to: the first of their layers above `base` whose
         // newest bytes are an image's is where the arena's bytes stop being the memory's.
-        let mut best: Option<u64> = None;
+        let mut best = self.auxiliary_meeting(GuestRange { base, len: end - base }).map(|(at, _)| at);
         for b in self.over(base.saturating_add(1), end) {
             let Some(e) = self.surfaces.get(&b) else { continue };
             let Some((elo, ss, layers)) = geometry(e) else { continue };
@@ -424,7 +451,7 @@ impl NativeImages {
         let end = r.base.saturating_add(r.len);
         let over = self.over(r.base, end);
         let met = !over.is_empty();
-        let owed = over.into_iter().any(|b| self.first_owed(arena, b, r).is_some()) || self.uncovered_hole(arena, r).is_some();
+        let owed = over.into_iter().any(|b| self.first_owed(arena, b, r).is_some()) || self.auxiliary_meeting(r).is_some() || self.uncovered_hole(arena, r).is_some();
         // A reader that met no surface and read memory no recorded write covered read the arena's bytes of memory some image the store does not
         // hold yet may own: kept for when one is made (`early_readers_named`).
         let keep = !met && !owed && !arena.gpu_written_newer(r, 0);
@@ -480,7 +507,7 @@ impl NativeImages {
                 }
             }
         }
-        self.uncovered_hole(arena, r)
+        self.auxiliary_meeting(r).map(|(_, why)| why).or_else(|| self.uncovered_hole(arena, r))
     }
 
     /// See [`ImageStore::sync_to_arena`].
@@ -489,7 +516,7 @@ impl NativeImages {
             return Ok(0);
         }
         let end = r.base.saturating_add(r.len);
-        if let Some(n) = self.uncovered_hole(io.arena, r) {
+        if let Some(n) = self.auxiliary_meeting(r).map(|(_, why)| why).or_else(|| self.uncovered_hole(io.arena, r)) {
             return Err(n);
         }
         // The layers owed, by surface: every layer of a surface that meets `r` and whose newest bytes are the image's (a layer the arena
@@ -814,6 +841,8 @@ mod tests {
             stencil_absorbed: false,
             stencil_tiled: false,
             stencil_sw_mode: 0,
+            depth_layout: None,
+            depth_contents: None,
             samples: 1,
             msaa_storage: false,
             locations: false,
@@ -841,6 +870,58 @@ mod tests {
     /// Without any device (the surfaces are made of null handles), a store drops without freeing.
     fn done(mut s: NativeImages) {
         s.surfaces.clear();
+    }
+
+    // These fixtures own guest bookkeeping only. They must dispose of their
+    // null image entries even when an assertion unwinds.
+    struct GuestDepthFixture(NativeImages);
+
+    impl std::ops::Deref for GuestDepthFixture {
+        type Target = NativeImages;
+
+        fn deref(&self) -> &NativeImages { &self.0 }
+    }
+
+    impl std::ops::DerefMut for GuestDepthFixture {
+        fn deref_mut(&mut self) -> &mut NativeImages { &mut self.0 }
+    }
+
+    impl Drop for GuestDepthFixture {
+        fn drop(&mut self) {
+            self.0.surfaces.clear();
+        }
+    }
+
+    impl GuestDepthFixture {
+        fn target(format: vk::Format, stencil: bool, htile: bool) -> (Self, Stamped, u64) {
+            let t = TargetSpec {
+                base: BASE, format, width: 64, height: 64, layers: 2, slice: 0, slice_count: 2,
+                sw_mode: 24, compressed: htile, stencil, stencil_base: if stencil { BASE + 0x40000 } else { 0 },
+                stencil_sw_mode: if stencil { 24 } else { 0 }, stencil_tiled: htile && stencil, samples: 1,
+            };
+            let stencil_range = stencil.then(|| stencil_bytes(&t, t.stencil_sw_mode << 4, t.stencil_base).unwrap());
+            let meta = htile.then(|| MetaBind {
+                base: BASE + 0x80000, pipe_aligned: true,
+                size: depth_layout::htile_stride(&t, true).map(|stride| stride * u64::from(t.layers)),
+                kind: MetaKind::Htile { depth_bits: 0, stencil_clear: 0, tile_stencil_disabled: !stencil },
+            });
+            let proof = DepthLayout::for_target(&t, meta.as_ref(), stencil_range).unwrap();
+            let layout = NativeLayout::for_game(&target_desc(&t, true).unwrap()).unwrap();
+            let ss = layout.slice_size;
+            let mut e = entry(BASE, layout, 1, t.layers);
+            e.made = Made::Depth;
+            e.format = format;
+            e.aspect = vk::ImageAspectFlags::DEPTH;
+            if let Some(r) = stencil_range {
+                e.aspect |= vk::ImageAspectFlags::STENCIL;
+                e.stencil = Some((r.base, r.len));
+            }
+            e.metadata = htile;
+            e.depth_layout = Some(proof);
+            let mut s = Self(NativeImages::new());
+            s.surf_insert(BASE, e);
+            (s, Stamped::new(BASE, 2 * ss as usize, Vec::new()), ss)
+        }
     }
 
     /// The case that must change nothing: a store with no surface, or surfaces nothing wrote and the save does not hold, owes no sync, cuts
@@ -1408,35 +1489,24 @@ mod tests {
     /// colour surface is judged as before (must change nothing).
     #[test]
     fn a_depth_surface_gives_the_depth_plane_s_guest_bytes() {
-        fn depth32(e: &mut Entry) {
-            e.made = Made::Depth;
-            e.aspect = vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL;
-            e.format = vk::Format::D32_SFLOAT_S8_UINT;
-        }
-        for (what, edit) in [
-            ("d32 with stencil", depth32 as fn(&mut Entry)),
-            ("d32", |e: &mut Entry| {
-                depth32(e);
-                e.aspect = vk::ImageAspectFlags::DEPTH;
-                e.format = vk::Format::D32_SFLOAT;
-            }),
-            ("d32 with htile", |e: &mut Entry| {
-                depth32(e);
-                e.metadata = true;
-            }),
-            ("d32 with the use's flag", |e: &mut Entry| {
-                depth32(e);
+        use vk::Format as F;
+        for (what, format, stencil, htile) in [
+            ("d32 with stencil", F::D32_SFLOAT_S8_UINT, true, false),
+            ("d32", F::D32_SFLOAT, false, false),
+            ("d32 with htile", F::D32_SFLOAT_S8_UINT, true, true),
+            ("d32 with the use's flag", F::D32_SFLOAT_S8_UINT, true, false),
+            ("d32 texture twin", F::D32_SFLOAT, false, false),
+        ] {
+            let (mut s, a, ss) = GuestDepthFixture::target(format, stencil, htile);
+            let e = s.surfaces.get_mut(&BASE).unwrap();
+            if what == "d32 with the use's flag" {
                 e.dcc = true;
                 e.saved_gpu = true;
-            }),
-            ("d32 texture twin", |e: &mut Entry| {
+            }
+            if what == "d32 texture twin" {
                 e.made = Made::Texture;
-                e.aspect = vk::ImageAspectFlags::DEPTH;
-                e.format = vk::Format::D32_SFLOAT;
-            }),
-        ] {
-            let (mut s, a, ss) = store(edit);
-            s.ledger.record_levels(BASE, 0, 2, (0, 2));
+            }
+            s.ledger.record_levels(BASE, 0, 0, (0, 2));
             assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Image; 2], "{what}");
             let all = GuestRange { base: BASE, len: 2 * ss };
             assert_eq!(s.guest_sync_refusal_of(&a, all), None, "{what}");
@@ -1446,22 +1516,13 @@ mod tests {
             assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Image; 2], "{what}: merged");
             a.w.add(BASE, BASE + ss);
             assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Arena, Verdict::Image], "{what}: the arena's");
-            done(s);
         }
         // Z_16: a 16-bit layout (`layout_format(2)`) under D16, and the same layout under D32 is a format the engine does not give (the texel is not the element).
-        let l16 = layout_of(5, 14, 64, 64, 1, 2);
-        let ss16 = l16.slice_size;
-        for (format, want) in [(vk::Format::D16_UNORM, Verdict::Image), (vk::Format::D16_UNORM_S8_UINT, Verdict::Image), (vk::Format::D32_SFLOAT, Verdict::Refuse(name::IMAGE_GUEST_FORMAT))] {
-            let mut e = entry(BASE, l16.clone(), 1, 2);
-            e.made = Made::Depth;
-            e.aspect = vk::ImageAspectFlags::DEPTH;
-            e.format = format;
-            let mut s = NativeImages::new();
-            s.surf_insert(BASE, e);
+        for (format, want) in [(F::D16_UNORM, Verdict::Image), (F::D16_UNORM_S8_UINT, Verdict::Image), (F::D32_SFLOAT, Verdict::Refuse(name::IMAGE_GUEST_FORMAT))] {
+            let (mut s, a, ss16) = GuestDepthFixture::target(F::D16_UNORM, false, false);
+            s.surfaces.get_mut(&BASE).unwrap().format = format;
             s.ledger.record_levels(BASE, 0, 0, (0, 2));
-            let a = Stamped::new(BASE, 2 * ss16 as usize, Vec::new());
             assert_eq!(verdicts(&s, &a, ss16), vec![want; 2], "{format:?}");
-            done(s);
         }
         // What stays refused, each by name: a format with no console depth layout, a stencil-only image, a depth made image with no depth aspect.
         for (what, edit) in [
@@ -1481,21 +1542,19 @@ mod tests {
                 e.format = vk::Format::D24_UNORM_S8_UINT;
             }),
         ] {
-            let (mut s, a, ss) = store(edit);
+            let (s, a, ss) = store(edit);
+            let mut s = GuestDepthFixture(s);
             s.ledger.record_levels(BASE, 0, 2, (0, 2));
             assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Refuse(name::IMAGE_GUEST_DEPTH_UNSERVED); 2], "{what}");
             assert_eq!(s.guest_sync_refusal_of(&a, GuestRange { base: BASE, len: 2 * ss }), Some(name::IMAGE_GUEST_DEPTH_UNSERVED), "{what}");
-            done(s);
         }
         // Contents nothing proved (the surface was made with a hole and no command wrote it): the hole's own name, as for a colour surface.
-        let (mut s, a, ss) = store(|e| {
-            depth32(e);
-            e.metadata = true;
-            e.created_holes = true;
-        });
-        s.ledger.record_levels(BASE, 0, 1, (0, 2));
-        assert!(matches!(verdicts(&s, &a, ss)[0], Verdict::Refuse(n) if n != name::IMAGE_GUEST_DEPTH_UNSERVED && n != name::IMAGE_GUEST_BYTES_COMPRESSED));
-        done(s);
+        let (mut s, a, ss) = GuestDepthFixture::target(F::D32_SFLOAT_S8_UINT, true, true);
+        let e = s.surfaces.get_mut(&BASE).unwrap();
+        e.created_holes = true;
+        e.pending.push(name::TARGET_HTILE.into());
+        e.saved_gpu = true;
+        assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Refuse(hole::IMAGE_CONTENTS_UNPROVEN); 2]);
     }
 
     /// The base of a depth image's stencil plane (`stencil_of`) that the save names GPU-image memory is refused `image_guest_depth_unserved`
@@ -1698,16 +1757,11 @@ mod tests {
             let Ok(layout) = NativeLayout::new_evidence(&SurfaceDesc { sw_mode: sw, format: fmt, width: w, height: h, levels, slices: layers, linear_pitch: (sw == 0).then(|| w.next_multiple_of(64)) }, GAME_PIPES) else { continue };
             let ss = layout.slice_size;
             let mips = layout.mips.len() as u32;
-            let depth = old::is_depth(vkf);
-            // The depth plane's texel (`guest_plane`), or the colour format's.
-            let texel = match vkf {
-                vk::Format::D16_UNORM => 2,
-                vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT => 4,
-                f => u64::from(old::texel_bytes(f)),
-            };
-            assert_eq!(texel, 1u64 << layout.elem_log2, "{name}: the test's format is the layout's element");
-            let aspects = old::aspects(vkf);
+            let depth = vkformat::is_depth_stencil(vkf);
+            let aspects = format_table::aspects(vkf).unwrap();
             let plane = if depth { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR };
+            let texel = u64::from(format_table::aspect_bytes(vkf, plane).unwrap());
+            assert_eq!(texel, 1u64 << layout.elem_log2, "{name}: the test's format is the layout's element");
             // (source of the image's bytes, compression the surface says: 0 none, 1 the use's flag, 2 the frame-start hole): the bytes given are the
             // same plain bytes whatever the surface says (`image_guest_bytes_compressed_as_plain`), and a buffer write over part of layer 0 is kept
             // whatever the surface says (`image_guest_bytes_compressed_merged`).

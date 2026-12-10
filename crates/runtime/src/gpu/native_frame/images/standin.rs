@@ -51,6 +51,8 @@ pub(super) struct SideKey {
     volume: bool,
     depth: u32,
     cube: bool,
+    proven_source: Option<vk::Image>,
+    plane_swizzle: Option<u32>,
 }
 
 pub(super) struct Side {
@@ -62,7 +64,7 @@ pub(super) struct Side {
 
 /// What a copy needs of an image.
 #[derive(Clone, Copy)]
-struct Img {
+pub(super) struct Img {
     image: vk::Image,
     aspect: vk::ImageAspectFlags,
     format: vk::Format,
@@ -82,18 +84,21 @@ impl Img {
 /// The plane a copy reads or writes in `format` and the bytes of one of its texels: the colour of a colour format, the depth
 /// or the stencil of a depth format. 0 bytes: no plane this copy can reinterpret (compressed formats, 24-bit depth).
 fn plane(format: vk::Format, stencil: bool) -> (vk::ImageAspectFlags, u32) {
-    use vk::Format as F;
-    if stencil {
-        return (vk::ImageAspectFlags::STENCIL, if old::has_stencil(format) { 1 } else { 0 });
-    }
-    match format {
-        F::S8_UINT => (vk::ImageAspectFlags::STENCIL, 1),
-        F::D16_UNORM | F::D16_UNORM_S8_UINT => (vk::ImageAspectFlags::DEPTH, 2),
-        F::D32_SFLOAT | F::D32_SFLOAT_S8_UINT => (vk::ImageAspectFlags::DEPTH, 4),
-        F::D24_UNORM_S8_UINT => (vk::ImageAspectFlags::DEPTH, 0),
-        f if is_compressed(f) => (vk::ImageAspectFlags::COLOR, 0),
-        f => (vk::ImageAspectFlags::COLOR, old::texel_bytes(f)),
-    }
+    use vk::ImageAspectFlags as A;
+    let aspects = vkformat::image_aspects(format);
+    let aspect = if stencil || aspects == A::STENCIL {
+        A::STENCIL
+    } else if aspects.contains(A::DEPTH) {
+        A::DEPTH
+    } else {
+        A::COLOR
+    };
+    let bytes = match aspect {
+        A::DEPTH => depth_aspect_texel(format),
+        A::COLOR => format_table::color(format).filter(|f| !f.compressed()).map(|f| f.block.bytes),
+        _ => format_table::aspect_bytes(format, aspect),
+    };
+    (aspect, bytes.unwrap_or(0))
 }
 
 impl NativeImages {
@@ -164,7 +169,7 @@ impl NativeImages {
             return Err(name::TEXTURE_DEGAMMA_NO_VIEW_FORMAT);
         }
         let s = texture_spec_view(tsharp, self.lax_unread, uses, false)?;
-        let (surface, copied) = self.side_image(io, &s)?;
+        let (surface, copied) = self.side_image(io, &s, true)?;
         if !copied {
             return Err(PLANE_COPY_UNAVAILABLE);
         }
@@ -253,22 +258,52 @@ impl NativeImages {
     /// (again whenever something was written since), else from the arena bytes at the reader's address as a new surface is.
     /// `why`: the refusal it stands in for.
     pub(super) fn side_texture(&mut self, io: &mut Io<'_>, s: &TextureSpec, why: &'static str) -> Result<Surface, &'static str> {
-        let (surface, copied) = self.side_image(io, s)?;
+        let (surface, copied) = self.side_image(io, s, false)?;
         self.stand_note(if copied { "alias_copy" } else { "alias_arena" }, s.t.base, why);
         Ok(surface)
     }
 
+    pub(super) fn preflight_side_plane(&self, arena: &dyn Arena, s: &TextureSpec) -> Result<(Img, (vk::ImageAspectFlags, u32)), &'static str> {
+        let owner = self.canon(s.t.base);
+        let e = self.surfaces.get(&owner).ok_or(PLANE_COPY_UNAVAILABLE)?;
+        let which = if owner == s.t.base { DsPlane::Depth } else { DsPlane::Stencil };
+        if e.samples != 1 {
+            return Err(name::IMAGE_MSAA_COPY);
+        }
+        e.check_texture_plane(which, s, false)?;
+        // The copy uses the source aspect's packed format (Vulkan Copy
+        // Commands, Depth/Stencil Aspect Copy), over the complete destination.
+        e.checked_plane(which, e.image, (0, s.levels), (0, s.layers))?;
+        if which == DsPlane::Stencil {
+            e.check_stencil_read(arena, e.image, (0, s.levels), (0, s.layers))?;
+        } else if e.depth_layout.is_some_and(|d| arena.gpu_written(d.depth.range())) {
+            return Err(name::IMAGE_PLANE_BUFFER_WRITE);
+        }
+        if let Some((why, _)) = self.ledger.unproven_of(owner, s.t.base, 0, s.levels - 1, (0, s.layers), e.holes_for_plane(which, (0, s.layers)), e.incomplete) {
+            return Err(why);
+        }
+        let src_plane = plane(e.format, which == DsPlane::Stencil);
+        if src_plane.1 == 0 || src_plane.1 != plane(s.format, false).1 {
+            return Err(PLANE_COPY_UNAVAILABLE);
+        }
+        Ok((Img::of(e), src_plane))
+    }
+
     /// The image `side_texture` hands out and whether it holds a copy of the surface's plane (else the arena's bytes), with no note.
-    fn side_image(&mut self, io: &mut Io<'_>, s: &TextureSpec) -> Result<(Surface, bool), &'static str> {
+    fn side_image(&mut self, io: &mut Io<'_>, s: &TextureSpec, strict: bool) -> Result<(Surface, bool), &'static str> {
         if s.samples > 1 {
             return Err(name::IMAGE_MSAA_COPY);
         }
         let t = &s.t;
-        let key = SideKey { base: t.base, format: s.format.as_raw(), width: t.width, height: t.height, levels: s.levels, layers: s.layers, volume: s.dim == Dim::D3, depth: s.depth, cube: matches!(s.dim, Dim::Cube | Dim::CubeArray) };
-        let epoch = self.stand.epoch;
-        // The surface whose memory the reader reads: the image of this base, or the depth image whose stencil plane it is.
         let image_base = self.canon(t.base);
-        let src = self.surfaces.get(&image_base).map(|e| (Img::of(e), plane(e.format, image_base != t.base)));
+        let strict_source = strict.then(|| self.preflight_side_plane(io.arena, s)).transpose()?;
+        let key = SideKey {
+            base: t.base, format: s.format.as_raw(), width: t.width, height: t.height, levels: s.levels,
+            layers: s.layers, volume: s.dim == Dim::D3, depth: s.depth, cube: matches!(s.dim, Dim::Cube | Dim::CubeArray),
+            proven_source: strict_source.map(|s| s.0.image), plane_swizzle: strict_source.map(|_| t.sw_mode),
+        };
+        let epoch = self.stand.epoch;
+        let src = strict_source.or_else(|| self.surfaces.get(&image_base).map(|e| (Img::of(e), plane(e.format, image_base != t.base))));
         if src.is_some_and(|(image, _)| image.samples > 1) {
             // This path copies a rectangular plane through a buffer. Neither Vulkan buffer-copy
             // command accepts multisampled images, and a partial plane has no replacement history.
@@ -291,12 +326,13 @@ impl NativeImages {
                 slice_extent: slice_extent(&s.layout, &s.desc),
                 start_hole: None,
                 stencil_hole: false,
-                stencil_base: 0,
+                depth_layout: None,
                 stencil_plane: None,
                 view: None,
                 dcc_saved: false,
                 dcc_clear: None,
-                skip_layers: 0,
+                // The checked copy supplies every subresource of this image.
+                skip_layers: if strict { s.layers } else { 0 },
                 samples: s.samples,
                 locations: false,
             };

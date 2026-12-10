@@ -160,6 +160,8 @@ mod tests {
             stencil_absorbed: false,
             stencil_tiled: false,
             stencil_sw_mode: 0,
+            depth_layout: None,
+            depth_contents: None,
         };
         edit(&mut e);
         e
@@ -253,7 +255,8 @@ mod tests {
     /// hole or its definition (see the module doc). A compression check is `Entry::compressed()`, never one of these.
     const HOLE_SITES: &[(&str, &str)] = &[
         ("images.rs", "metadata: bool,"),
-        ("create.rs", "metadata: p.start_hole.is_some(),"),
+        // A proved packed depth upload can resolve the plan's start hole.
+        ("create.rs", "metadata: start_hole.is_some(),"),
         ("dccflag.rs", "self.metadata || self.dcc"),
         // The sRGB twin of a held image (`srgbpair.rs`) carries the entry's start-hole flag over with the rest of what the entry knows.
         ("srgbpair.rs", "metadata: e.metadata,"),
@@ -416,7 +419,7 @@ mod tests {
         ("planes.rs", "|| s.dcc", Dcc::Use),
         ("planes.rs", "if !s.dcc || self.meta.is_empty() {", Dcc::Use),
         ("planes.rs", "let first = if s.dcc { ((u64::from(t.raw[6] >> 24)) | (u64::from(t.raw[7]) << 8)) << 8 } else { 0 };", Dcc::Use),
-        ("tsharp.rs", "if !s.dcc || s.dim == Dim::D3 || t.base_level != 0 || is_compressed(s.format) || old::is_depth(s.format) {", Dcc::Use),
+        ("tsharp.rs", "if !s.dcc || s.dim == Dim::D3 || t.base_level != 0 || is_compressed(s.format) || vkformat::is_depth_stencil(s.format) {", Dcc::Use),
         ("tsharp.rs", "let twin = (uses.compared && !write && !s.dcc && matches!(s.dim, Dim::D2 | Dim::D2Array | Dim::Cube | Dim::CubeArray))", Dcc::Use),
         ("tsharp.rs", "self.touch(io, t.base, same, s.dcc);", Dcc::Use),
         ("tsharp.rs", "if s.dcc && !self.meta.is_empty() {", Dcc::Use),

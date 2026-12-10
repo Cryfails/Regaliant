@@ -53,12 +53,12 @@ fn ssharp(func: u32) -> [u32; 4] {
     [func << 12, 2048 << 12, (2 << 26) | (1 << 22) | (1 << 20), 0]
 }
 
-/// A T# of image `k`: type 2D (9), DST_SEL_X R (4), a base of its own.
+/// A T# of image `k`: 2D (9), R32_SFLOAT (22), DST_SEL_X R (4), a base of its own.
 fn tsharp(k: u32) -> [u32; 8] {
-    [0x1000 + k, 0, 0, (9 << 28) | 4, 0, 0, 0, 0]
+    [0x1000 + k, 22 << 20, 0, (9 << 28) | 4, 0, 0, 0, 0]
 }
 
-/// A T# of entry `k` of an image table: as `tsharp`, with a format (an entry with format 0 is no usable entry of a table), a float one.
+/// A T# of entry `k` of an image table with the R8_UNORM format.
 fn entry(k: u32) -> [u32; 8] {
     [0x1000 + k, 1 << 20, 0, (9 << 28) | 4, 0, 0, 0, 0]
 }

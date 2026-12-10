@@ -684,7 +684,13 @@ pub fn table_block_classed(
         if e.index as usize >= block.len() {
             block.resize(e.index as usize + 1, 0);
         }
-        let class = super::compute::num_class(crate::gpu::desc::Tsharp::decode(&e.words).format).code();
+        let class = match super::compute::image_num_class(crate::gpu::desc::Tsharp::decode(&e.words).format) {
+            Ok(class) => class.code(),
+            Err(name) => {
+                failed.push((e.index, name.to_string(), e.base));
+                continue;
+            }
+        };
         let binding = by_class[class as usize];
         if binding == 0 {
             failed.push((e.index, BINDING_DIFFERS.to_string(), e.base));
@@ -1692,7 +1698,7 @@ mod tests {
     #[test]
     fn a_classed_table_block_holds_each_entrys_slot_with_its_class() {
         use rdna::translate::NumClass;
-        let format_of = |want: NumClass| (0u16..512).find(|&f| super::super::compute::num_class(f) == want && rdna::format::gfx10(f).is_some()).expect("a format of the class");
+        let format_of = |want: NumClass| (0u16..512).find(|&f| super::super::compute::image_num_class(f) == Ok(want)).expect("a format of the class");
         let words = |class: NumClass, n: u32| { let mut w = [n; 8]; w[1] = u32::from(format_of(class)) << 20; w };
         let by_class = [10u32, 11, 12];
         let mut asked = Vec::new();

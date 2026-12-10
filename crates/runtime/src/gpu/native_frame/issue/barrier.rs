@@ -927,7 +927,10 @@ impl Recorder for VkRecorder {
         if !self.snaps.as_ref().is_some_and(|s| s.bases.contains(&base)) {
             return;
         }
-        let Some(tb) = super::super::gimgcmp::texel_bytes(format) else { return };
+        let Some((copy_aspect, tb)) = super::super::images::format_table::snapshot_plane(format) else { return };
+        if !aspect.contains(copy_aspect) {
+            return;
+        }
         let mut regions = Vec::new();
         let mut off = 0u64;
         for l in 0..levels {
@@ -949,8 +952,6 @@ impl Recorder for VkRecorder {
                 return;
             }
         };
-        let depth = matches!(format, vk::Format::D16_UNORM | vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT);
-        let copy_aspect = if depth { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR };
         self.image_use(image, aspect, Use::TransferSrc);
         let cmd = self.cmd();
         let copies: Vec<vk::BufferImageCopy> = regions

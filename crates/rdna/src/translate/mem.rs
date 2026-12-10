@@ -6057,6 +6057,34 @@ fn clip_distances(tr: &mut T, z: Word, w: Word) -> R<()> {
     ok(tr.b.store(var, v, None, []))
 }
 
+/// The point size of the draw (`Spec::clip_planes`): `PointSize` is the size the draw's control dword (`clip_info_offset`, bits 16..31) holds in
+/// 12.4 fixed point of the half size (PA_SU_POINT_SIZE after PA_SU_POINT_MINMAX; radeonsi `si_state.c`: "HEIGHT = WIDTH = size * 8" for a size of
+/// `size` pixels), i.e. bits / 8 pixels. A word of 0 is Vulkan's default (Built-in Variables, PointSize: "If PointSize is not written, a default
+/// value of 1.0 is used"). Vulkan clamps the written value to pointSizeRange and supports a size other than 1.0 only with largePoints; the draw
+/// refuses (`point_size_unoffered`) a size the device does not offer. Per vertex: one load of the dword, a shift, a convert, a divide and a select.
+fn point_size(tr: &mut T) -> R<()> {
+    let (u, f, bt) = (tr.t.u32, tr.t.f32, tr.t.bool_);
+    let var = match tr.point_var {
+        Some(v) => v,
+        None => {
+            let v = tr.output(f, Some(BuiltIn::PointSize), None);
+            tr.point_var = Some(v);
+            v
+        }
+    };
+    let info = tr.sgpr_data(super::clip_info_offset(&tr.plan, tr.spec.bindless))?;
+    let sixteen = tr.u(16);
+    let half = e(tr.b.shift_right_logical(u, None, info, sixteen))?;
+    let zero = tr.u(0);
+    let unset = e(tr.b.i_equal(bt, None, half, zero))?;
+    let x = e(tr.b.convert_u_to_f(f, None, half))?;
+    let eight = tr.f(8.0);
+    let size = e(tr.b.f_div(f, None, x, eight))?;
+    let one = tr.f(1.0);
+    let v = e(tr.b.select(f, None, unset, one, size))?;
+    ok(tr.b.store(var, v, None, []))
+}
+
 /// An export to the Z target (MRTZ, target 8): the pixel's depth, stencil reference and coverage mask.
 ///
 /// The ISA guide defines the target ("8: Z") and the EN bits, and says nothing of what each channel carries. The channels are
@@ -6391,6 +6419,7 @@ pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
             ok(tr.b.store(var, p, None, []))?;
             if tr.spec.clip_planes {
                 clip_distances(tr, cs[2], cs[3])?;
+                point_size(tr)?;
             }
         }
         // The guide's target list has "12-16 Position 0..4" (Table 56) and says what only POS0 carries (x, y, z, w); what the channels

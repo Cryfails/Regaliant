@@ -1,5 +1,8 @@
 use super::*;
 
+pub(super) mod homes;
+pub(super) use homes::{Home, WriteHomes, CELL_LIMIT};
+
 /// [`NativeImages::two_homes`] on the other surfaces' (base, memory range), the ledger's recorded writes and the stamp of each
 /// surface's latest one (a surface with rows and no stamp counts as the newest), and `buffer_newer(start, end, stamp)`: whether buffer
 /// writes newer than `stamp` cover all of `start..end`. A write through another image counts when it meets `[lo, hi)` and buffer writes
@@ -41,6 +44,9 @@ pub(super) struct WriteLedger {
     /// The same stamp by (surface, array layer): the latest recorded write that reached the layer. A layer no write of this frame
     /// reached has none (0: older than every write of the frame). 16 bytes per layer written, one more map insert per layer written.
     pub(super) latest_layer: BTreeMap<(u64, u32), u64>,
+    /// Which home holds the newest bytes of each guest span, by the same stamps (`images/ledger/homes.rs`). Bookkeeping of the
+    /// engine's own writes only; nothing reads GPU memory to fill it.
+    pub(super) homes: WriteHomes,
     /// A (level, layer) a refused or skipped writer would have written since the last recorded write of it (a recorded
     /// write clears it: that command ran, and the contents are what the commands that ran left).
     pub(super) refused: BTreeSet<(u64, u32, u32)>,
@@ -70,7 +76,18 @@ pub(super) struct WriteLedger {
     pub(super) named_by_image: std::cell::RefCell<BTreeMap<u64, (&'static str, u32, Vec<u64>)>>,
     /// With `log_on` (`--compare-gimg`): the images (guest bases) each command read through a texture, by command key.
     pub(super) reads: BTreeMap<u64, BTreeSet<u64>>,
+    /// Live host only (`ImageStore::track_writers`): the bases fetched for writing or refused since the host last took them
+    /// (`take_attempted`). Bounded by `ATTEMPTS_MAX`; never filled in a replay.
+    pub(super) track: bool,
+    /// Per queue slot (the slot whose call is running: `slot`, set by `live_caller`): queues record at the same time, each its own lists:
+    /// the spans fetched for writing or refused (`fresh`), and the spans recorded work went into (`wrote`).
+    pub(super) fresh: Vec<Vec<Span>>,
+    pub(super) wrote: Vec<Vec<Span>>,
+    pub(super) slot: usize,
 }
+
+/// Most bases the live host's per-command list holds (one command names a few targets; past it the rest are not listed).
+pub(super) const ATTEMPTS_MAX: usize = 1024;
 
 /// The ledger rows of one base: kept with an image that another shape of the base took the place of.
 #[derive(Default)]
@@ -103,6 +120,24 @@ impl WriteLedger {
     /// A surface fetched for writing, levels not known: level 0 stands for it.
     pub(super) fn attempt(&mut self, base: u64) {
         self.attempted.insert((base, 0));
+        // (No level or layer is named: any of them may be written.)
+        self.note_span(Span::whole(base), false);
+    }
+
+    /// Live host only (`track`): `base` was fetched for writing, or a refused or skipped writer would have written it, by the command the
+    /// host is running. One flag read when off; when on, a push of a base unless it repeats the last one (at most `ATTEMPTS_MAX` kept per call).
+    fn note_span(&mut self, span: Span, recorded: bool) {
+        if !self.track {
+            return;
+        }
+        let lists = if recorded { &mut self.wrote } else { &mut self.fresh };
+        if lists.len() <= self.slot {
+            lists.resize_with(self.slot + 1, Vec::new);
+        }
+        let list = &mut lists[self.slot];
+        if list.len() < ATTEMPTS_MAX && list.last() != Some(&span) {
+            list.push(span);
+        }
     }
 
     /// Work was recorded to levels `lo..=hi` and the layers `layers` (first, count) and overwrote all of them.
@@ -115,6 +150,7 @@ impl WriteLedger {
     /// writer's mark clears only when the cover of its (level, layer) is the whole level: the texels it would have written are
     /// not known to be the texels this write overwrote.
     pub(super) fn record_levels_must(&mut self, base: u64, lo: u32, hi: u32, layers: (u32, u32), must: &Must) {
+        self.note_span(Span { base, lo, hi: hi.max(lo), first: layers.0, count: layers.1.max(1) }, true);
         let stamp = super::issue::arena::write_stamp();
         self.latest.insert(base, stamp);
         for y in layer_span(layers) {
@@ -147,6 +183,7 @@ impl WriteLedger {
 
     /// A writer of levels `lo..=hi` and the layers `layers` (first, count) was refused or skipped.
     pub(super) fn refuse_levels(&mut self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) {
+        self.note_span(Span { base, lo, hi: hi.max(lo), first: layers.0, count: layers.1.max(1) }, false);
         for l in lo..=hi.max(lo) {
             self.attempted.insert((base, l));
             for y in layer_span(layers) {
@@ -473,6 +510,18 @@ pub(super) fn reshape_of(held: &HeldShape, ask: &AskedShape, parked: &[(Family, 
     }
 }
 
+/// The name a read of memory a command wrote through another shape (`Reshape::Refuse`) is refused by. A native engine moves the bytes
+/// between the two images by the transfer `upload::transfer_between` decides (a direct copy, or a write back and a refill through the
+/// arena); a transfer Vulkan leaves undefined here is refused by its own name (`image_refill_depth_range`, `image_refill_depth_packing`),
+/// and where a transfer is decided but not yet made the read stays `surface_alias_mismatch` (R18 steps 2 to 4 make it). Cost: a few
+/// comparisons, once per refused read.
+pub(super) fn reshape_refusal(held: &Family, ask: &Family, caps: TransferCaps) -> &'static str {
+    match transfer_between(held, ask, caps) {
+        Transfer::Refuse(n) => n,
+        Transfer::Direct | Transfer::ViaArena => name::SURFACE_ALIAS,
+    }
+}
+
 /// Whether the held shape's latest writers ran (`HeldShape::recorded`): a recorded write or a native image, with no refused
 /// or skipped writer since (a recorded write clears the ledger's refused rows).
 pub(super) fn held_recorded(recorded_rows: bool, native_made: bool, refused_rows: bool) -> bool {
@@ -610,6 +659,13 @@ impl NativeImages {
         any_level(&self.ledger.attempted, base) || e.native_made || e.prior_shape_wrote
     }
 
+    /// What the device offers the transfers between images: the device's own report (Vulkan features and extensions it enabled), or the
+    /// report a test gave. `VK_EXT_depth_range_unrestricted` as the device enabled it; `VK_KHR_maintenance8` is not enabled, so a depth
+    /// cell is never copied to a colour cell directly (the buffer route is used). Cost: one field read.
+    pub(super) fn transfer_caps(&self) -> TransferCaps {
+        self.transfer_caps.unwrap_or_else(|| TransferCaps::of_device(crate::gpu::vk::ctx().direct.as_ref().is_some_and(|d| d.capabilities.depth_range_unrestricted)))
+    }
+
     /// The family and parked facts [`reshape_of`] decides on for `base`; None when no image is held there.
     pub(super) fn reshape_facts(&self, base: u64) -> Option<(HeldShape, Vec<(Family, bool)>)> {
         let e = self.surfaces.get(&base)?;
@@ -653,11 +709,10 @@ impl NativeImages {
             return Err(name::SURFACE_ALIAS);
         }
         let Some((held, parked)) = self.reshape_facts(base) else { return Ok(None) };
-        match reshape_of(&held, ask, &parked) {
+        let verdict = reshape_of(&held, ask, &parked);
+        match verdict {
             Reshape::Keep => Ok(None),
-            Reshape::Refuse => {
-                Err(name::SURFACE_ALIAS)
-            }
+            Reshape::Refuse => Err(reshape_refusal(&held.family, &ask.family, self.transfer_caps())),
             Reshape::Restore(i) => {
                 let p = self.parked.get_mut(&base).map(|v| v.remove(i)).ok_or(name::SURFACE_ALIAS)?;
                 self.ledger.log_removal(base, "reshape Restore: park_current took the held image's rows, the parked image's rows put back".to_string());

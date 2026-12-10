@@ -432,7 +432,7 @@ fn read_into(file_id: u32, dest: u64, size: u64, offset: u64) -> Result<(), i32>
         }
         let buf = unsafe { std::slice::from_raw_parts_mut(dest as *mut u8, size as usize) };
         match crate::hle::kernel::fs::read_archive_into(&f.path, a, *node, buf, offset) {
-            Ok(n) if n as u64 == size => {}
+            Ok(n) if n as u64 == size => crate::gpu::native_frame::wwprobe::note_port_write(dest, size),
             _ => return Err(EIO),
         }
         STATS[1].fetch_add(1, Ordering::Relaxed);

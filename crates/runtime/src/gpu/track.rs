@@ -782,6 +782,10 @@ pub const REMAP_PROTECT: u8 = 2;
 /// on re-arming) and overlapping regions are dirty.
 pub fn remapped(base: u64, len: u64, op: u8) {
     note_event(["commit", "decommit", "protection"][(op as usize).min(2)], base, len);
+    // A live native engine retires the surfaces over memory the game gave back (a leaf-lock push; the engine acts at its next flip).
+    if op == REMAP_DECOMMIT {
+        super::native_frame::live::note_decommit(base, len);
+    }
     super::exec::note_remap_over_imports(base, len, op);
     super::precache::invalidate(base, len);
     super::homes::remapped(base, len);

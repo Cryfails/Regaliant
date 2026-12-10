@@ -5402,7 +5402,7 @@ enum LodHow {
 }
 
 /// The coordinate of a level-of-detail query: without the array layer.
-fn lod_coord(tr: &mut T, coord: Word, rdim: ImageDim) -> R<Word> {
+pub(super) fn lod_coord(tr: &mut T, coord: Word, rdim: ImageDim) -> R<Word> {
     let f = tr.t.f32;
     let n = match rdim {
         ImageDim::D1Array | ImageDim::D2Array => 2,
@@ -5581,7 +5581,7 @@ fn record_lod(tr: &mut T, ins: &Inst, image: Word, simg: Word, coord: Word, rdim
 /// from its position, 8-pixel tiles (pixel stage), its workgroup and wave
 /// (compute), its vertex (vertex stage), so that neighbouring subgroups add
 /// to different slots.
-fn lod_count_slot(tr: &mut T) -> R<Word> {
+pub(super) fn lod_count_slot(tr: &mut T) -> R<Word> {
     let u = tr.t.u32;
     let k3 = tr.u(3);
     let k5 = tr.u(5);
@@ -5909,7 +5909,15 @@ fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Word, si: Opt
     };
     // After the sample (its sampled image is consumed in this block; the
     // statistics open blocks of their own).
-    if tr.lod_stats_var.is_some() && !gather && !has_c {
+    if tr.spec.bindless && tr.spec.lod_stats {
+        // The fixed layout: the feedback buffer by address, the level the card's own (`lodfeed`); the forms it has no rule for add nothing
+        // (the runtime names a counted T# they read, at the packet).
+        let msaa = matches!(rdim, ImageDim::D2Msaa | ImageDim::D2MsaaArray);
+        let form = super::lodfeed::lod_form(name, tr.spec.stage, msaa);
+        if form.handled() {
+            super::lodfeed::after_sample(tr, ins, simg, coord, rdim, form, bias, lod_or_clamp)?;
+        }
+    } else if tr.lod_stats_var.is_some() && !gather && !has_c {
         let how = match (&derivs, cube) {
             (Some((dx, dy)), false) => LodHow::Grad(dx.clone(), dy.clone()),
             _ if has_l => LodHow::Explicit(lod_or_clamp.unwrap()),

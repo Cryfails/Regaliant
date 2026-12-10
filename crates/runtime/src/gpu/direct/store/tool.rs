@@ -484,8 +484,9 @@ fn canonical_plain(mut program: Program, modes: &crate::gpu::offer_modes::Modes)
         // live decode (`stagedecode::pixel_spec`) makes the same decision from the same word, so the store's key and the live key agree and
         // a program has one module on a device (`Modes::drops_stencil_export`).
         spec.stencil_dropped = modes.drops_stencil_export(u32::from(inputs.export_control));
-        // Native recipes do not admit the LOD-statistics binding.
-        (spec.lod_stats, spec.lod_lean) = (false, false);
+        // (The LOD feedback of the fixed layout is `one_form_recorded_spec`'s: `Spec::lod_stats` where the code and the device have it. The old
+        // core's LOD-statistics binding is not admitted: `lod_lean` stays off.)
+        spec.lod_lean = false;
         // The one form: the export formats of the stage's record, each slot's class the program's own (`mrt_export_classes`).
         spec.mrt = std::array::from_fn(|slot| MrtSpec { export_format: ((inputs.export_formats >> (4 * slot)) & 0xf) as u8, class: 0 });
         crate::gpu::native_frame::stagedecode::one_form_mrt(&mut spec.mrt, &code);

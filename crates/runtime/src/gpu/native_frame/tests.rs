@@ -2150,6 +2150,7 @@ fn r13_the_walk_names_the_registers_the_table_names_and_only_those() {
     rig.reader.skips.add_into(&mut got);
     let want: std::collections::BTreeMap<String, u64> = [
         ("reg_reserved_0x2836C", 2),
+        ("register_layout_one_table:0x2836C", 2), // gfx103.json names CONTEXT_RESERVED_REG0, gfx10.json has no register there
         ("reg_value_unsourced_0x30928", 1),
         ("reg_unlisted_0x0B000", 1),
         ("reg_beyond_file:4", 1),

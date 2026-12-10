@@ -104,11 +104,27 @@ impl Regs {
                 if regdisp::attn(space, index) {
                     self.pending.note(space, index);
                 }
+                // A single write (WRITE_DATA, INDEX_TYPE, the versioned pair fallback): probed and counted at once (`regdisp::layout`).
+                if regdisp::layout::probe(regdisp::flag_word(space, index as usize), value) != 0 {
+                    self.pending.note_layout(space, index, value);
+                }
                 #[cfg(test)]
                 self.mark_written(space, index);
                 true
             }
             None => false,
+        }
+    }
+
+    /// One SET packet's run: `p(i)` for `i` in `1..n` is written to registers `first`, `first + 1`, ... (an index past the file is dropped, as
+    /// `set` does). The same writes as one `set` each, but the register layout label (`regdisp::layout`) is probed per write into one word and
+    /// looked at once after the run: a run whose values set no bit only one table defines is done; any other is read again by `regdisp::rescan`.
+    #[inline]
+    pub fn set_run(&mut self, space: Space, first: u32, n: u64, p: &dyn Fn(u64) -> u32) {
+        regdisp::set_run(self, space, first, n, p);
+        #[cfg(test)]
+        for i in 1..n {
+            self.mark_written(space, first.wrapping_add((i - 1) as u32));
         }
     }
 
@@ -176,8 +192,15 @@ impl Regs {
     /// for ordinary draws).
     pub fn clear_context(&mut self) {
         self.ctx.fill(0);
+        // The defaults are the clear state's own values, not writes of the game's stream: a refused register among them is named (as
+        // before), and a default that sets a bit only one register table defines is not counted as a layout write (`regdisp::layout`).
         for &(i, val) in context_defaults() {
-            self.set(Space::Ctx, i, val);
+            if let Some(slot) = self.ctx.get_mut(i as usize) {
+                *slot = val;
+                if regdisp::attn(Space::Ctx, i) {
+                    self.pending.note(Space::Ctx, i);
+                }
+            }
         }
         #[cfg(test)]
         self.wstat.fill(0);

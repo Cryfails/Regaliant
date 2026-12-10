@@ -12,8 +12,14 @@
 //!   not a draw refusal: a draw still refuses only where a decode reads the register.
 //!
 //! Hot path: one bit test per register write against a 3,200 byte bitmap (`ATTN_*`, built at compile time from the table). A set bit means
-//! `Refused`. The cold path only counts the address in `Pending` (in `Regs`); `fold` moves the counts into the reader's `Skips` once per
+//! `Refused`. The cold path counts the address in `Pending` (in `Regs`); `fold` moves the counts into the reader's `Skips` once per
 //! walked command buffer, never per write. No GPU cost and no per-draw cost.
+//!
+//! The register layout label (`layout`, owners G369 and G391: `register_layout_one_table:<address>`, a label, never a refusal and never a
+//! changed value) is not on this bitmap. The write path is the one above; a batch of writes (a SET packet's run, a pair table) ORs one probe
+//! per write into one word and looks at it once, after the batch (`layout::probe`); only a batch whose word is not 0 is read again, write by
+//! write, off the hot path (`rescan`). The batch loops read the refused bit from the same flag word (`flag_word`: the refused bit and the layout
+//! key of each register dword) that gives the probe, so the one load serves both. See `layout.rs` for the cost.
 //!
 //! Sources (primary text; the generator `Range::rows` field names the coverage list rows each run came from):
 //! - Mesa `src/amd/registers/gfx103.json` and `gfx10.json`: register names and fields (a name with no field list defines no meaning).
@@ -29,7 +35,11 @@
 //! Cost per register write: one shift and one test of a bit in a 64-bit word (measured in plan-R13.md: +0.29 ns per write, +0.113 ms per
 //! frame on the 383,839 writes of 1-1, none on the GPU).
 
+pub mod layout;
+mod layout_table;
 mod table;
+#[cfg(test)]
+mod layout_tests;
 #[cfg(test)]
 mod rows;
 #[cfg(test)]
@@ -160,6 +170,39 @@ const fn bit(bits: &[u64], index: usize) -> bool {
     index >> 6 < bits.len() && bits[index >> 6] >> (index & 63) & 1 != 0
 }
 
+/// Bit 33 of a flag word: the register is `Refused` (the attention bitmap's bit; the batch loops read it from the word they load for the layout
+/// probe anyway, so one load serves both). Bit 32 is `layout::EVERY_WRITE`, bits 0 to 31 the layout key.
+const REFUSED_BIT: u64 = 1 << 33;
+
+/// The flag word of every register dword of a window: the layout key (`layout::build_keys`) and `REFUSED_BIT` where the bitmap has the bit.
+const fn build_flags<const N: usize, const W: usize>(space: Space, bits: &[u64; W]) -> [u64; N] {
+    const { assert!(W * 64 == N) };
+    let mut out = layout::build_keys::<N>(space);
+    let mut i = 0;
+    while i < N {
+        if bits[i >> 6] >> (i & 63) & 1 != 0 {
+            out[i] |= REFUSED_BIT;
+        }
+        i += 1;
+    }
+    out
+}
+
+static FLAGS_CTX: [u64; CTX_DWORDS] = build_flags::<CTX_DWORDS, { CTX_DWORDS / 64 }>(Space::Ctx, &ATTN_CTX);
+static FLAGS_SH: [u64; SH_DWORDS] = build_flags::<SH_DWORDS, { SH_DWORDS / 64 }>(Space::Sh, &ATTN_SH);
+static FLAGS_UC: [u64; UC_DWORDS] = build_flags::<UC_DWORDS, { UC_DWORDS / 64 }>(Space::Uc, &ATTN_UC);
+
+/// The flag word of register `index` of `space` (0 past the file): `REFUSED_BIT`, and the layout key (`layout::probe`).
+#[inline(always)]
+pub fn flag_word(space: Space, index: usize) -> u64 {
+    let t: &[u64] = match space {
+        Space::Ctx => &FLAGS_CTX,
+        Space::Sh => &FLAGS_SH,
+        Space::Uc => &FLAGS_UC,
+    };
+    t.get(index).copied().unwrap_or(0)
+}
+
 /// The bitmap of a window.
 #[inline(always)]
 pub fn bits(space: Space) -> &'static [u64] {
@@ -245,6 +288,13 @@ pub const BEYOND_FILE_PAIR_DETAIL: u32 = 4;
 #[derive(Clone, Default, Debug)]
 pub struct Pending {
     map: HashMap<u32, u32>,
+    /// Writes that set a bit or enum value only one of the two register tables defines (`layout`): byte address -> count.
+    layout: HashMap<u32, u32>,
+}
+
+fn bump(m: &mut HashMap<u32, u32>, addr: u32) {
+    let c = m.entry(addr).or_insert(0);
+    *c = c.saturating_add(1);
 }
 
 impl Pending {
@@ -252,18 +302,43 @@ impl Pending {
     #[cold]
     #[inline(never)]
     pub fn note(&mut self, space: Space, index: u32) {
-        let c = self.map.entry(base(space) + 4 * index).or_insert(0);
-        *c = c.saturating_add(1);
+        bump(&mut self.map, base(space) + 4 * index);
+    }
+
+    /// Counts one write of `value` to register `index` of `space` as `register_layout_one_table` when it sets a bit or an enum value only one
+    /// table defines (or the offset is in one table only). The value is never changed. Called after `layout::probe` said the write may count.
+    #[cold]
+    #[inline(never)]
+    pub fn note_layout(&mut self, space: Space, index: u32, value: u32) {
+        if layout::flags(space, index, value) != 0 {
+            bump(&mut self.layout, base(space) + 4 * index);
+        }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
+        self.map.is_empty() && self.layout.is_empty()
     }
 }
 
-/// Moves the pending counts into `skips` as `<class>_<address>` lines. Once per walked command buffer, never per write.
+/// The second look at a batch of writes whose probe word (`layout::probe` or-ed over the batch) was not 0: every write of the batch again, in
+/// order, `at(k)` giving the register index and value of write `k` (an index past the file is skipped, as the write was). Each write that
+/// counts is counted by `Pending::note_layout`, so the counts are the ones the writes would give one by one. Cold: only a batch with a write whose
+/// value sets a bit of a register's key gets here (0.3% of the SET packets of 1-1).
+#[cold]
+#[inline(never)]
+pub fn rescan(pending: &mut Pending, space: Space, file_len: usize, n: usize, at: impl Fn(usize) -> (usize, u32)) {
+    for k in 0..n {
+        let (index, value) = at(k);
+        if index < file_len && layout::probe(flag_word(space, index), value) != 0 {
+            pending.note_layout(space, index as u32, value);
+        }
+    }
+}
+
+/// Moves the pending counts into `skips` as `<class>_<address>` and `register_layout_one_table:<address>` lines. Once per walked command
+/// buffer, never per write.
 pub fn fold(pending: &mut Pending, skips: &mut Skips) {
-    if pending.map.is_empty() {
+    if pending.is_empty() {
         return;
     }
     for (addr, n) in pending.map.drain() {
@@ -271,11 +346,15 @@ pub fn fold(pending: &mut Pending, skips: &mut Skips) {
             *skips.map.entry((name_of(class, addr), NO_DETAIL)).or_insert(0) += u64::from(n);
         }
     }
+    for (addr, n) in pending.layout.drain() {
+        *skips.map.entry((layout::layout_name(addr), NO_DETAIL)).or_insert(0) += u64::from(n);
+    }
 }
 
-/// Is `name` a census line of this table (`<class>_0x<address>` of one of the in-file classes)?
+/// Is `name` a census line of this table (`<class>_0x<address>` of one of the in-file classes, or `register_layout_one_table:0x<address>`)?
 pub fn is_census_name(name: &str) -> bool {
     Class::IN_FILE.iter().any(|c| name.strip_prefix(c.name()).is_some_and(|rest| rest.starts_with("_0x")))
+        || name.strip_prefix(layout::NAME_PREFIX).is_some_and(|rest| rest.starts_with("0x"))
 }
 
 /// How many writes the skips hold for `class` (any address).
@@ -288,31 +367,88 @@ pub fn count(skips: &Skips, class: Class) -> u64 {
 }
 
 /// A LOAD_*_REG pair table written into the register array in one pass: `pair(i)` is the (offset word, value) of entry `i`; the register
-/// index is the low 16 bits of the offset word. One bit test per write; an index past the file is dropped and counted in the return value
-/// (the caller names it `reg_beyond_file`, detail `BEYOND_FILE_PAIR_DETAIL`).
+/// index is the low 16 bits of the offset word. One flag word load per write (the refused bit, and the layout probe or-ed into a word the table
+/// keeps: `layout::probe`); an index past the file is dropped and counted in the return value (the caller names it `reg_beyond_file`, detail
+/// `BEYOND_FILE_PAIR_DETAIL`).
 #[inline]
 pub fn apply_pairs(regs: &mut Regs, space: Space, n: usize, pair: impl Fn(usize) -> (u32, u32)) -> usize {
-    let bits = bits(space);
-    let (arr, pending) = match space {
-        Space::Ctx => (&mut regs.ctx, &mut regs.pending),
-        Space::Sh => (&mut regs.sh, &mut regs.pending),
-        Space::Uc => (&mut regs.uc, &mut regs.pending),
+    let done = match space {
+        Space::Ctx => <&mut [u32; CTX_DWORDS]>::try_from(regs.ctx.as_mut_slice()).map(|a| pairs_in(a, &mut regs.pending, space, &FLAGS_CTX, n, &pair)),
+        Space::Sh => <&mut [u32; SH_DWORDS]>::try_from(regs.sh.as_mut_slice()).map(|a| pairs_in(a, &mut regs.pending, space, &FLAGS_SH, n, &pair)),
+        Space::Uc => <&mut [u32; UC_DWORDS]>::try_from(regs.uc.as_mut_slice()).map(|a| pairs_in(a, &mut regs.pending, space, &FLAGS_UC, n, &pair)),
     };
+    match done {
+        Ok(beyond) => beyond,
+        // A register file that is not the size of its window (`Regs` never builds one): write by write, each as `Regs::set` does.
+        Err(_) => (0..n).filter(|&i| !regs.set(space, pair(i).0 & 0xFFFF, pair(i).1)).count(),
+    }
+}
+
+/// `apply_pairs` for one window of `N` dwords. The file and the flag table are arrays of the window's size, so a register index below `N` needs no
+/// bounds test on either; one load of the flag word gives both the refused bit and the layout key.
+#[inline(always)]
+fn pairs_in<const N: usize>(arr: &mut [u32; N], pending: &mut Pending, space: Space, flags: &[u64; N], n: usize, pair: &impl Fn(usize) -> (u32, u32)) -> usize {
     let mut beyond = 0;
+    let mut probed = 0u64;
     for i in 0..n {
         let (o, v) = pair(i);
         let index = (o & 0xFFFF) as usize;
-        match arr.get_mut(index) {
-            Some(slot) => {
-                *slot = v;
-                if bit(bits, index) {
-                    pending.note(space, index as u32);
-                }
+        if index < N {
+            arr[index] = v;
+            let f = flags[index];
+            if f & REFUSED_BIT != 0 {
+                pending.note(space, index as u32);
             }
-            None => beyond += 1,
+            probed |= layout::probe(f, v);
+        } else {
+            beyond += 1;
         }
     }
+    if probed != 0 {
+        rescan(pending, space, N, n, |i| {
+            let (o, v) = pair(i);
+            ((o & 0xFFFF) as usize, v)
+        });
+    }
     beyond
+}
+
+/// One SET packet's run (`Regs::set_run`): `p(i)` for `i` in `1..n` goes to registers `first`, `first + 1`, ...; an index past the file is dropped.
+#[inline]
+pub fn set_run(regs: &mut Regs, space: Space, first: u32, n: u64, p: &dyn Fn(u64) -> u32) {
+    let done = match space {
+        Space::Ctx => <&mut [u32; CTX_DWORDS]>::try_from(regs.ctx.as_mut_slice()).map(|a| run_in(a, &mut regs.pending, space, &FLAGS_CTX, first, n, p)),
+        Space::Sh => <&mut [u32; SH_DWORDS]>::try_from(regs.sh.as_mut_slice()).map(|a| run_in(a, &mut regs.pending, space, &FLAGS_SH, first, n, p)),
+        Space::Uc => <&mut [u32; UC_DWORDS]>::try_from(regs.uc.as_mut_slice()).map(|a| run_in(a, &mut regs.pending, space, &FLAGS_UC, first, n, p)),
+    };
+    if done.is_err() {
+        for i in 1..n {
+            regs.set(space, first.wrapping_add((i - 1) as u32), p(i));
+        }
+    }
+}
+
+#[inline(always)]
+fn run_in<const N: usize>(arr: &mut [u32; N], pending: &mut Pending, space: Space, flags: &[u64; N], first: u32, n: u64, p: &dyn Fn(u64) -> u32) {
+    let at = first as usize;
+    if at >= N {
+        return;
+    }
+    let count = (n.saturating_sub(1) as usize).min(N - at);
+    let mut probed = 0u64;
+    for k in 0..count {
+        let index = at + k;
+        let v = p(k as u64 + 1);
+        arr[index] = v;
+        let f = flags[index];
+        if f & REFUSED_BIT != 0 {
+            pending.note(space, index as u32);
+        }
+        probed |= layout::probe(f, v);
+    }
+    if probed != 0 {
+        rescan(pending, space, N, count, |k| (at + k, p(k as u64 + 1)));
+    }
 }
 
 /// The seed pass: a register file seeded from a saved frame (`Reader::seed`) holds values no write in the frame set ("written 0, in

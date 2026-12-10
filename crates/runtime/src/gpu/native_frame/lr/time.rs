@@ -1,7 +1,8 @@
 //! Piece rtime: per-interval busy and blocked time by role for the live replay.
 //!
 //! One line per played frame (LIVE-REPLAY-PLAN rule 13, owner G381 item 13):
-//! `live_time frame <n> wall_ms W gpu_ms q<slot>=G... cpu_busy_ms <role>=B... sum=S max=M process_cpu_ms P cold`.
+//! `live_time frame <n> wall_ms W gpu_ms q<slot>=G... cpu_busy_ms <role>=B... sum=S max=M process_cpu_ms P <mark>`, the mark being the last
+//! word: `cold` (frame 0, or a frame played alone), `warmup` (a frame that has a later one) or `warm` (the last frame of a session).
 //!
 //! * wall: `Instant` (Windows QueryPerformanceCounter) from the end of `Interval::start` to the start of `Interval::end`.
 //! * GPU: the engine's always-on batch timestamps (`gputime`; the device's timestampPeriod is applied there). `end` drains once, never
@@ -48,8 +49,38 @@ pub(crate) struct Times {
     pub busy: [Busy; ROLES],
     /// The process CPU time over the interval in us, None when it could not be read.
     pub process_cpu_us: Option<u64>,
-    /// The frame was played alone in a fresh process (image creation, imports and first uploads fall inside it).
-    pub cold: bool,
+    /// What kind of frame the interval measured: the last word of its line.
+    pub mark: Mark,
+}
+
+/// The kind of frame an interval measured (the last word of the `live_time` line, `Mark::word`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Mark {
+    /// The frame was played alone, or is frame 0 of a session (image creation, imports and first uploads fall inside it).
+    Cold,
+    /// A frame of a session that a later frame follows (the engine carries its state on).
+    Warmup,
+    /// The last frame of a session: the one the merge's timing report reads.
+    Warm,
+}
+
+impl Mark {
+    /// The word the line ends with.
+    pub(crate) fn word(self) -> &'static str {
+        match self {
+            Mark::Cold => "cold",
+            Mark::Warmup => "warmup",
+            Mark::Warm => "warm",
+        }
+    }
+}
+
+impl Times {
+    /// The same numbers, marked as the player's frame is (an interval ends marked cold: the frame played alone).
+    pub(crate) fn marked(mut self, mark: Mark) -> Times {
+        self.mark = mark;
+        self
+    }
 }
 
 /// An interval's start: the clock, the blocked counters and the process CPU time.
@@ -70,7 +101,7 @@ impl Interval {
     }
 
     /// The interval's end: the clock is read first, then the counters, then the GPU spans are drained once (never a wait). The frame is
-    /// marked cold (it is played alone).
+    /// marked cold (it is played alone); a session's player marks it with `Times::marked`.
     pub(crate) fn end(self, spine: &Spine) -> Times {
         let t1 = Instant::now();
         let snap = flipstats::snapshot();
@@ -112,7 +143,7 @@ impl Interval {
                 (Some(a), Some(b)) => Some(b.saturating_sub(a)),
                 _ => None,
             },
-            cold: true,
+            mark: Mark::Cold,
         }
     }
 }
@@ -159,9 +190,8 @@ pub(crate) fn fmt_line(frame: u64, t: &Times) -> String {
         Some(us) => o.push_str(&format!(" process_cpu_ms {:.3}", us as f64 / 1000.0)),
         None => o.push_str(" process_cpu_ms n/a"),
     }
-    if t.cold {
-        o.push_str(" cold");
-    }
+    o.push(' ');
+    o.push_str(t.mark.word());
     o
 }
 
@@ -193,7 +223,7 @@ mod tests {
             flips_read: 1,
             busy: [Busy::Absent; ROLES],
             process_cpu_us: Some(31_250),
-            cold: true,
+            mark: Mark::Cold,
         };
         t.gpu_ns[0] = 7_250_000;
         t.gpu_batches[0] = 2;
@@ -214,8 +244,38 @@ mod tests {
         );
     }
 
+    /// The last word is the mark, for every value of it; the rest of the line does not depend on the mark; an interval ends marked cold
+    /// (the frame played alone, as before this piece) and `marked` changes nothing else.
+    #[test]
+    fn the_last_word_is_cold_warmup_or_warm_by_mark() {
+        let t = times();
+        assert_eq!(t.mark, Mark::Cold);
+        let body = fmt_line(3, &t);
+        assert!(body.ends_with(" process_cpu_ms 31.250 cold"), "{body}");
+        let stem = body.strip_suffix(" cold").unwrap();
+        for (mark, word) in [(Mark::Cold, "cold"), (Mark::Warmup, "warmup"), (Mark::Warm, "warm")] {
+            assert_eq!(mark.word(), word);
+            let m = t.marked(mark);
+            assert_eq!(m.mark, mark);
+            assert_eq!(fmt_line(3, &m), format!("{stem} {word}"), "{word}");
+            assert_eq!(fmt_line(3, &m).split_whitespace().last(), Some(word));
+            assert_eq!(Times { mark: Mark::Cold, ..m }, t, "only the mark differs");
+        }
+        // An interval's own end marks it cold.
+        let s = Snap::default();
+        let iv = interval(s, 0, None);
+        let t1 = iv.t0 + Duration::from_millis(1);
+        assert_eq!(iv.finish(t1, s, None, 0, &[]).mark, Mark::Cold);
+        // A line with no GPU read and no role still ends in its mark.
+        let mut n = t.marked(Mark::Warmup);
+        n.flips_read = 0;
+        n.busy = [Busy::Absent; ROLES];
+        n.process_cpu_us = None;
+        assert!(fmt_line(1, &n).ends_with(" sum=none max=none process_cpu_ms n/a warmup"));
+    }
+
     /// Each other form of each field: no GPU read, an incomplete GPU read, a late and an absent role, no role at all, no process reading,
-    /// a frame that is not cold.
+    /// a frame that is warm.
     #[test]
     fn the_line_names_what_was_not_measured() {
         let mut t = times();
@@ -238,9 +298,9 @@ mod tests {
         assert!(fmt_line(1, &t).contains(" sum=none max=none "));
         let mut t = times();
         t.process_cpu_us = None;
-        t.cold = false;
+        t.mark = Mark::Warm;
         let l = fmt_line(9, &t);
-        assert!(l.ends_with(" max=12.500 process_cpu_ms n/a"), "{l}");
+        assert!(l.ends_with(" max=12.500 process_cpu_ms n/a warm"), "{l}");
         let mut t = times();
         t.gpu_batches = [0; MAX_QUEUES];
         assert!(fmt_line(9, &t).contains(" gpu_ms cpu_busy_ms "), "a read flip with no timed batch names no queue");

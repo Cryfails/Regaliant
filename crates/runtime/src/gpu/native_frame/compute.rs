@@ -1505,7 +1505,7 @@ pub const READ_BACK_MAX: u64 = 1 << 20;
 /// The words of the SGPR block a uniform binding holds (`translate::SGPR_UBO_MAX_DWORDS`).
 const SGPR_BLOCK_MAX: u32 = tr::SGPR_UBO_MAX_DWORDS;
 // The per-frame ring the SGPR blocks are copied into (one block per dispatch, 256-byte aligned): `sgprring.rs`.
-use super::sgprring::{SGPR_RING_BYTES, SGPR_WINDOW_BYTES};
+use super::sgprring::{SGPR_ALIGN, SGPR_RING_BYTES, SGPR_WINDOW_BYTES};
 /// The loop watchdog's scratch buffer: one slot of `WATCHDOG_SLOT_BYTES` for each dispatch of a program with a loop
 /// (the translation's record is `WATCHDOG_DWORDS` dwords at the start of its slot; the slot's offset is aligned to
 /// what a storage-buffer offset may be, at most 256 bytes by the Vulkan limits).

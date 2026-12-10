@@ -5,16 +5,19 @@
 //! [`pattern_picture`], which makes a display-format image on the device, fills it with the hole pattern and reads
 //! it back through the recorder (the same read back the final copy of a drawn display buffer takes).
 //!
-//! The display format word (`meta.txt frame.<i>.display`, the video-out pixel format as the title set it): its
-//! colour space bits (bits 32 to 47) are zero for the title's SDR format (`0x8100000022000000`) and set for an HDR
-//! one (`0x8100070422000000`, PQ-encoded BT.2020; `videoout::is_hdr_format`). SDR proves that the buffer holds the
-//! values the display shows, so the conversion to the PNG is the format's own channel scaling and nothing else. Any
-//! other word is not proven here: the transfer is the hole `display_transfer`, not a guess.
+//! The display format word (`meta.txt frame.<i>.display`, the video-out pixel format as the title set it) is decoded by field in
+//! [`display_word`] (sources and refusals named there): the layout it names must be the image's, and the transfer decides whether the
+//! buffer holds the values the display shows, so the conversion to the PNG is the format's own channel scaling and nothing else. A
+//! value of a field that no source defines is the hole `display_transfer:<field>`, not a guess.
 
+use super::images::SharedPlacer;
 use super::issue::barrier::VkRecorder;
 use super::issue::seam::Area;
 use crate::gpu::vk::ctx;
 use ash::vk;
+
+mod display_word;
+pub use display_word::{decode, decode_sdk32, Decoded, Field, Transfer};
 
 /// The channel order of a display buffer's pixels as the device holds them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,10 +51,16 @@ impl DisplayLayout {
     }
 }
 
-/// Whether the display format word proves that the buffer holds display values (an SDR word: no colour space bits).
-pub fn transfer_proven(format_word: u64) -> bool {
-    (format_word >> 32) & 0xFFFF == 0
+/// Whether a display buffer of image format `image` shows under the format word `word` on a device that offers the swapchain colour
+/// spaces `offered`: the word is decoded by field ([`display_word`]: every field value has its source or is refused by the field's
+/// name, `display_transfer:<field>`), the image's layout must be the one the word names, an SDR word is shown as it is and an HDR one
+/// only where the device offers `HDR10_ST2084_EXT`. The one decision of the live present and the final copy.
+pub fn display_for(word: u64, image: vk::Format, offered: &[vk::ColorSpaceKHR]) -> Result<DisplayLayout, Field> {
+    display_word::decide(word, image, offered).map(|d| d.layout)
 }
+
+/// The colour spaces the final copy's picture can show: the PNG has no swapchain, so only the SDR one.
+pub const PICTURE_SPACES: [vk::ColorSpaceKHR; 1] = [vk::ColorSpaceKHR::SRGB_NONLINEAR];
 
 #[inline]
 fn to8(v: u32) -> u8 {
@@ -117,25 +126,29 @@ pub fn pattern_picture(rec: &mut VkRecorder, width: u32, height: u32, layout: Di
             .tiling(vk::ImageTiling::OPTIMAL)
             .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC);
         let image = c.device.create_image(&ici, None).map_err(|e| format!("create display image {width}x{height}: {e}"))?;
-        let memory = match c.alloc(c.device.get_image_memory_requirements(image), vk::MemoryPropertyFlags::DEVICE_LOCAL) {
-            Ok(m) => m,
+        // Device-local memory from the shared placer (a range of a block, or an allocation of its own where the device requires
+        // one). The range goes back with the image; the block stays for the next picture and goes with the store's blocks
+        // (`NativeImages::drop` frees every block no image is in).
+        let placer = SharedPlacer::default();
+        let placed = match placer.place_on(c, image) {
+            Ok(p) => p,
             Err(e) => {
                 c.device.destroy_image(image, None);
                 return Err(e);
             }
         };
-        let free = |image: vk::Image, memory: vk::DeviceMemory| {
+        let free = |image: vk::Image| {
             c.device.destroy_image(image, None);
-            c.device.free_memory(memory, None);
+            placer.release_on(c, image);
         };
-        if let Err(e) = c.device.bind_image_memory(image, memory, 0) {
-            free(image, memory);
+        if let Err(e) = c.device.bind_image_memory(image, placed.memory, placed.offset) {
+            free(image);
             return Err(format!("bind display image: {e}"));
         }
         let (buf, bmem, ptr) = match c.host_buffer(bytes, vk::BufferUsageFlags::TRANSFER_SRC) {
             Ok(x) => x,
             Err(e) => {
-                free(image, memory);
+                free(image);
                 return Err(e);
             }
         };
@@ -154,7 +167,7 @@ pub fn pattern_picture(rec: &mut VkRecorder, width: u32, height: u32, layout: Di
         let out = rec.read_image(image, vk::ImageAspectFlags::COLOR, vk::Extent3D { width, height, depth: 1 }, bytes);
         c.device.destroy_buffer(buf, None);
         c.device.free_memory(bmem, None);
-        free(image, memory);
+        free(image);
         out.map_err(|e| format!("display read back: {e}"))
     }
 }
@@ -190,9 +203,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_title_sdr_word_proves_the_transfer_and_the_hdr_word_does_not() {
-        assert!(transfer_proven(0x8100_0000_2200_0000));
-        assert!(!transfer_proven(0x8100_0704_2200_0000));
+    fn the_saved_word_passes_under_its_layout_and_the_hdr_word_does_not() {
+        let sdr = [vk::ColorSpaceKHR::SRGB_NONLINEAR];
+        assert_eq!(display_for(0x8100_0000_2200_0000, vk::Format::A2B10G10R10_UNORM_PACK32, &sdr), Ok(DisplayLayout::A2B10G10R10));
+        assert_eq!(display_for(0x8100_0704_2200_0000, vk::Format::A2B10G10R10_UNORM_PACK32, &PICTURE_SPACES), Err(Field::HdrNotOffered));
+    }
+
+    #[test]
+    fn the_words_layout_is_cross_checked_against_the_images_layout() {
+        let sdr = 0x8100_0000_2200_0000;
+        for other in [vk::Format::A2R10G10B10_UNORM_PACK32, vk::Format::R8G8B8A8_UNORM, vk::Format::B8G8R8A8_UNORM, vk::Format::R16G16B16A16_SFLOAT, vk::Format::UNDEFINED] {
+            assert_eq!(display_for(sdr, other, &PICTURE_SPACES), Err(Field::ImageFormat), "{other:?}");
+        }
+        // Another word is refused by its field whatever the image is.
+        for word in [0x8100_0000_2200_0001u64, 0x8100_0000_2300_0000, 0x8100_0000_0000_0000, 0x8000_0000_2200_0000, 0, u64::MAX] {
+            assert!(display_for(word, vk::Format::A2B10G10R10_UNORM_PACK32, &PICTURE_SPACES).is_err(), "{word:#018x}");
+        }
     }
 
     #[test]

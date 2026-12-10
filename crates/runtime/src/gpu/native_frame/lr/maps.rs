@@ -16,10 +16,15 @@
 //!   known to be the frame's (SAVETOOL-BRIEF section 3).
 //! * `lr_map_block_unmapped_at_hold`: class byte 0xFE, no record under the block.
 //! * `lr_map_changed_during_frame`: the block overlaps a `mapchg` range, memory the title mapped or unmapped after the hold.
-//! * `lr_map_prot_bits_unproven`: the block overlaps a record whose flags bit 2 says its protection word has bits outside the five
-//!   the kernel acts on (`PROT_KNOWN`). No source on disk defines those bits, so the live host does not map what it cannot name.
 //! * `lr_map_block_in_reserved`: the block overlaps a Reserved record; reserved memory holds no bytes, so there is nothing to place.
 //! * `lr_map_block_partly_unmapped`: class byte 0xFF over a gap in the table; the bytes over the gap have no mapping to live in.
+//!
+//! A record whose flags bit 2 says its protection word has bits outside the five the kernel acts on (`PROT_KNOWN`) is NOT refused: a
+//! boot passed that word to `MemState::map`, which acts on the five bits (`win_prot`, `gpu_write_class_in`) and keeps the word as given,
+//! so the live host passes the same word, verbatim, and the engine sees the mapping a boot made. No source on disk gives the other
+//! bits (0x40, 0x80 in the title save) a meaning, so none is given one here: they are counted, never acted on. `FramePlan::extra_prot`
+//! counts the mapped records and blocks that carry them and the extra-bit words seen, and `ExtraProt::note_line` is the one named note
+//! line (`lr_map_prot_extra_bits`).
 //! A class byte 0xFF over records of different class (module segments of different protection meeting inside one block) is NOT
 //! refused: the block is mapped by its records, one call each.
 //!
@@ -28,13 +33,14 @@
 //!
 //! Cost per frame (CPU, once, at load; nothing per draw or dispatch, no GPU work): one pass over the frame's blocks (about 12,600 in the
 //! title save), each one binary search of the table (about 4,800 records) and a walk over the records it spans, then a sort of the
-//! accepted pieces; one `MemState::map` per merged run. The save's `maps` and `cls` files are read once per frame.
+//! accepted pieces; one `MemState::map` per merged run. The extra-bit count adds one mask test per record walked and one push per
+//! mapped block that touches such a record (a sort of those record indices at the end): no allocation per block. The save's `maps` and `cls` files are read once per frame.
 
 #![allow(dead_code)]
 
 use crate::gpu::native_frame::file_host::{BLOCK_BYTES, Save};
 use crate::gpu::native_frame::savefmt::{CLS_MIXED, CLS_UNMAPPED, FRAME_BLOCK_BYTES, class_byte};
-use crate::mem::{MAP_FLAG_EXTRA_PROT, MAP_FLAG_FILE, MapRec, MemError, MemState, PROT_CPU_READ, PROT_CPU_WRITE, VmaKind, win_prot};
+use crate::mem::{MAP_FLAG_FILE, MapRec, MemError, MemState, PROT_CPU_READ, PROT_CPU_WRITE, PROT_KNOWN, VmaKind, win_prot};
 
 /// The name a mapping from a table record carries (`MemState::map`'s `name`; the table does not hold names).
 pub(crate) const SAVED_NAME: &str = "replay-saved";
@@ -49,7 +55,8 @@ pub(crate) const LEGACY_NAME: &str = "census";
 pub(crate) const REFUSE_CHANGES_UNKNOWN: &str = "lr_map_changes_unknown";
 pub(crate) const REFUSE_UNMAPPED: &str = "lr_map_block_unmapped_at_hold";
 pub(crate) const REFUSE_CHANGED: &str = "lr_map_changed_during_frame";
-pub(crate) const REFUSE_EXTRA_PROT: &str = "lr_map_prot_bits_unproven";
+/// The name of the one note line that counts the mapped records with protection bits outside the five the kernel acts on.
+pub(crate) const NOTE_EXTRA_PROT: &str = "lr_map_prot_extra_bits";
 pub(crate) const REFUSE_RESERVED: &str = "lr_map_block_in_reserved";
 pub(crate) const REFUSE_GAP: &str = "lr_map_block_partly_unmapped";
 
@@ -108,9 +115,34 @@ pub(crate) struct BlockRefusal {
     pub name: &'static str,
 }
 
+/// The mapped records whose protection word has bits outside the five the kernel acts on (`PROT_KNOWN`): a count, not a refusal.
+/// The word itself goes to `MemState::map` whole (`MapCall::prot`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ExtraProt {
+    /// Records of the table with such a word that at least one mapped block touches.
+    pub records: usize,
+    /// Mapped blocks that touch at least one such record.
+    pub blocks: usize,
+    /// The distinct extra-bit words (`prot & !PROT_KNOWN`) those records carry, ascending.
+    pub values: Vec<u32>,
+}
+
+impl ExtraProt {
+    /// The one note line, None when no mapped record has extra bits (no line then).
+    pub fn note_line(&self) -> Option<String> {
+        if self.records == 0 {
+            return None;
+        }
+        let values: Vec<String> = self.values.iter().map(|v| format!("{v:#x}")).collect();
+        Some(format!("{NOTE_EXTRA_PROT}: records={} blocks={} extra_bits=[{}]", self.records, self.blocks, values.join(",")))
+    }
+}
+
 /// What `plan` makes of one saved frame.
 #[derive(Debug, Default)]
 pub(crate) struct FramePlan {
+    /// The mapped records and blocks with protection bits outside the five the kernel acts on (`note_line` names them).
+    pub extra_prot: ExtraProt,
     /// The map calls, by address, disjoint.
     pub calls: Vec<MapCall>,
     /// The apertures to set (index 0 to 2, `(base, size)`, `(0, 0)` where the save names none): None for a save with no table.
@@ -226,6 +258,9 @@ pub(crate) fn plan_from_table(
     let mut out = FramePlan { prt: Some(table), from_table: true, ..Default::default() };
     // (record index, start, end) of every accepted piece.
     let mut pieces: Vec<(usize, u64, u64)> = Vec::new();
+    // The records with extra protection bits that a mapped block touches (indices into `recs`), and how many such blocks there are.
+    let mut extra_recs: Vec<usize> = Vec::new();
+    let mut extra_blocks = 0usize;
     for (b, &c) in list.iter().zip(cls) {
         let len = match b.len {
             Ok(l) => l as u64,
@@ -236,7 +271,7 @@ pub(crate) fn plan_from_table(
         };
         let end = b.addr.checked_add(len).ok_or_else(|| format!("block {:#x} runs past the address space", b.addr))?;
         let first = recs.partition_point(|r| r.end() <= b.addr);
-        let (mut at, mut seen, mut differ, mut gap, mut extra, mut reserved, mut last) = (b.addr, None::<u8>, false, false, false, false, first);
+        let (mut at, mut seen, mut differ, mut gap, mut reserved, mut last) = (b.addr, None::<u8>, false, false, false, first);
         for (k, r) in recs[first..].iter().enumerate().take_while(|(_, r)| r.start < end) {
             if VmaKind::from_code(r.kind).is_none() {
                 return Err(format!("the record at {:#x} has the unknown kind {}", r.start, r.kind));
@@ -245,7 +280,6 @@ pub(crate) fn plan_from_table(
             gap |= r.start > at;
             differ |= seen.is_some_and(|s| s != rc);
             seen = Some(rc);
-            extra |= r.flags & MAP_FLAG_EXTRA_PROT != 0;
             reserved |= r.kind == VmaKind::Reserved.code();
             at = r.end();
             last = first + k + 1;
@@ -265,8 +299,6 @@ pub(crate) fn plan_from_table(
             Some(REFUSE_UNMAPPED)
         } else if chg.iter().any(|&(_, lo, hi)| lo < end && b.addr < hi) {
             Some(REFUSE_CHANGED)
-        } else if extra {
-            Some(REFUSE_EXTRA_PROT)
         } else if reserved {
             Some(REFUSE_RESERVED)
         } else if gap {
@@ -279,9 +311,14 @@ pub(crate) fn plan_from_table(
             continue;
         }
         out.blocks.push(PlannedBlock { addr: b.addr, hash: b.hash, len: len as u32 });
+        let before = extra_recs.len();
         for (k, r) in recs[first..last].iter().enumerate() {
             pieces.push((first + k, r.start.max(b.addr), r.end().min(end)));
+            if r.prot & !PROT_KNOWN != 0 {
+                extra_recs.push(first + k);
+            }
         }
+        extra_blocks += (extra_recs.len() > before) as usize;
     }
     out.blocks.sort_unstable_by_key(|b| b.addr);
     out.refused.sort_unstable_by_key(|b| b.addr);
@@ -291,6 +328,12 @@ pub(crate) fn plan_from_table(
     if let Some(w) = out.refused.windows(2).find(|w| w[0].addr == w[1].addr) {
         return Err(format!("block {:#x} is listed twice", w[0].addr));
     }
+    extra_recs.sort_unstable();
+    extra_recs.dedup();
+    let mut values: Vec<u32> = extra_recs.iter().map(|&k| recs[k].prot & !PROT_KNOWN).collect();
+    values.sort_unstable();
+    values.dedup();
+    out.extra_prot = ExtraProt { records: extra_recs.len(), blocks: extra_blocks, values };
     pieces.sort_unstable_by_key(|p| p.1);
     let mut merged: Vec<(usize, u64, u64)> = Vec::with_capacity(pieces.len());
     for p in pieces {
@@ -361,7 +404,7 @@ mod tests {
     const B: u64 = BLOCK_BYTES;
 
     fn rec(start: u64, size: u64, kind: VmaKind, prot: u32) -> MapRec {
-        MapRec { start, size, phys: 0, prot, mtype: 0, kind: kind.code(), flags: if prot & !crate::mem::PROT_KNOWN != 0 { MAP_FLAG_EXTRA_PROT } else { 0 } }
+        MapRec { start, size, phys: 0, prot, mtype: 0, kind: kind.code(), flags: if prot & !crate::mem::PROT_KNOWN != 0 { crate::mem::MAP_FLAG_EXTRA_PROT } else { 0 } }
     }
 
     fn blk(addr: u64) -> ListedBlock {
@@ -482,8 +525,11 @@ mod tests {
             rec(base + 0x10_0000, 2 * B, VmaKind::Flexible, GPU),
             rec(base + 0x20_0000, B, VmaKind::Module, PROT_CPU_READ | PROT_CPU_EXEC),
             rec(base + 0x30_0000, B, VmaKind::Internal, RW),
+            // Protection words with bits outside the five (0xf3 is the title's Direct word), kept whole by the kernel table.
+            MapRec { phys: 0x100_0000, mtype: 1, ..rec(base + 0x40_0000, 2 * B, VmaKind::Direct, RW | GPU | 0xC0) },
+            rec(base + 0x50_0000, B, VmaKind::Flexible, RW | 0x100),
         ];
-        let list = vec![blk(base + B), blk(base + 2 * B), blk(base + 0x10_0000), blk(base + 0x20_0000), blk(base + 0x30_0000)];
+        let list = vec![blk(base + B), blk(base + 2 * B), blk(base + 0x10_0000), blk(base + 0x20_0000), blk(base + 0x30_0000), blk(base + 0x40_0000), blk(base + 0x40_0000 + B), blk(base + 0x50_0000)];
         let p = plan_of(&list, &recs, true, &[]);
         let problems = p.apply(|_| {}, |c| c.map_into(&mut crate::mem::MEM.lock()).map(|_| ()).map_err(|e| format!("{e:?}")));
         assert!(problems.is_empty(), "{problems:?}");
@@ -497,6 +543,9 @@ mod tests {
             assert_eq!((v.kind, v.prot), (VmaKind::Module, PROT_CPU_READ | PROT_CPU_EXEC));
             let v = st.find(base + 0x30_0000).unwrap();
             assert_eq!((v.kind, v.prot), (VmaKind::Internal, RW));
+            let v = st.find(base + 0x40_0000).unwrap();
+            assert_eq!((v.kind, v.prot, v.size, v.phys, v.mtype), (VmaKind::Direct, 0xF3, 2 * B, 0x100_0000, 1), "the extra bits are kept as a boot keeps them");
+            assert_eq!(st.find(base + 0x50_0000).unwrap().prot, RW | 0x100);
             assert!(st.find(base).is_none() && st.find(base + 3 * B).is_none() && st.find(base + 0x10_0000 + B).is_none(), "unsaved bytes are in no mapping");
         }
         // The module's pages are read-only to the process; the bytes go in through the bracket and the protection comes back.
@@ -514,8 +563,7 @@ mod tests {
         }
     }
 
-    /// Each refusal by its own name, with the blocks around it still mapped: a block no record is under (0xFE), a record with flags bit
-    /// 2, a mapchg range (inside, spanning, and touching without overlap), a Reserved record (and the host-hole one), a block over a gap;
+    /// Each refusal by its own name, with the blocks around it still mapped: a block no record is under (0xFE), a mapchg range (inside, spanning, and touching without overlap), a Reserved record (and the host-hole one), a block over a gap;
     /// and with `changes_known=0` every block.
     #[test]
     fn blocks_are_refused_by_name_and_the_others_still_map() {
@@ -532,7 +580,7 @@ mod tests {
             blk(0x10_0003_0000), // inside a change
             blk(0x10_0004_0000), // the change spans it
             blk(0x10_0005_0000), // starts where the change ends: mapped
-            blk(0x11_0000_0000), // prot bits outside the five
+            blk(0x11_0000_0000), // prot bits outside the five: mapped, as a boot did (not a refusal)
             blk(0x12_0000_0000), // reserved
             blk(0x12_1000_0000), // the host's own reservation
             blk(0x14_0000_0000), // under no record
@@ -548,24 +596,27 @@ mod tests {
         assert_eq!(name(0x10_0003_0000), Some(REFUSE_CHANGED));
         assert_eq!(name(0x10_0004_0000), Some(REFUSE_CHANGED));
         assert_eq!(name(0x10_0005_0000), None, "a change that ends where the block starts does not overlap it");
-        assert_eq!(name(0x11_0000_0000), Some(REFUSE_EXTRA_PROT));
+        assert_eq!(name(0x11_0000_0000), None, "extra protection bits are not a refusal");
         assert_eq!(name(0x12_0000_0000), Some(REFUSE_RESERVED));
         assert_eq!(name(0x12_1000_0000), Some(REFUSE_RESERVED));
         assert_eq!(name(0x14_0000_0000), Some(REFUSE_UNMAPPED));
         assert_eq!(name(0x13_0000_0000), None);
         assert_eq!(name(0x13_0001_0000), Some(REFUSE_GAP));
-        assert_eq!(p.refused.len(), 7);
+        assert_eq!(p.refused.len(), 6);
         let blocks: Vec<u64> = p.blocks.iter().map(|b| b.addr).collect();
-        assert_eq!(blocks, vec![0x10_0000_0000, 0x10_0001_0000, 0x10_0002_0000, 0x10_0005_0000, 0x13_0000_0000]);
+        assert_eq!(blocks, vec![0x10_0000_0000, 0x10_0001_0000, 0x10_0002_0000, 0x10_0005_0000, 0x11_0000_0000, 0x13_0000_0000]);
         // Calls: the first three blocks run together, the fifth alone; nothing over a refused block.
-        assert_eq!(p.calls.iter().map(|c| (c.start, c.size)).collect::<Vec<_>>(), vec![(0x10_0000_0000, 3 * B), (0x10_0005_0000, B), (0x13_0000_0000, B)]);
+        assert_eq!(p.calls.iter().map(|c| (c.start, c.size)).collect::<Vec<_>>(), vec![(0x10_0000_0000, 3 * B), (0x10_0005_0000, B), (0x11_0000_0000, B), (0x13_0000_0000, B)]);
+        assert_eq!(p.calls[2].prot, RW | GPU | 0xC0, "the word goes to the call whole");
+        assert_eq!(p.extra_prot, ExtraProt { records: 1, blocks: 1, values: vec![0xC0] });
         let counts = p.refusal_counts();
-        let want: std::collections::BTreeMap<&str, usize> = [(REFUSE_CHANGED, 2), (REFUSE_UNMAPPED, 1), (REFUSE_GAP, 1), (REFUSE_EXTRA_PROT, 1), (REFUSE_RESERVED, 2)].into_iter().collect();
+        let want: std::collections::BTreeMap<&str, usize> = [(REFUSE_CHANGED, 2), (REFUSE_UNMAPPED, 1), (REFUSE_GAP, 1), (REFUSE_RESERVED, 2)].into_iter().collect();
         assert_eq!(counts.into_iter().collect::<std::collections::BTreeMap<_, _>>(), want);
         // changes_known = 0: every block, none mapped.
         let q = plan_of(&list, &recs, false, &[]);
         assert!(q.calls.is_empty() && q.blocks.is_empty());
         assert_eq!(q.refusal_counts(), vec![(REFUSE_CHANGES_UNKNOWN, list.len())]);
+        assert_eq!(q.extra_prot, ExtraProt::default(), "a refused block is not counted");
         // A block with a short length ends at its own length: it is under the record, the full-size one would not be.
         let short = ListedBlock { len: Ok(0x8000), ..blk(0x13_0001_0000) };
         let r = plan_of(&[short], &recs, true, &[]);
@@ -625,6 +676,59 @@ mod tests {
         let cls = vec![good[0], 0];
         let p = plan_from_table(&both, &cls, &recs, true, &[], &[]).unwrap();
         assert_eq!((p.calls.len(), p.refusal_at(0x10_0001_0000)), (1, Some("block_missing")));
+    }
+
+    /// A record whose protection word has bits outside the five maps verbatim and is counted in one note line, never refused: every
+    /// extra bit alone (bit 3, 0x40, 0x80, 0x100, the top bit), the title's Direct word 0xf3, the whole word; a record under two blocks
+    /// counts once, two records that differ only in the extra bits map by their own word, a Direct piece moves its physical address on;
+    /// and a table with only known bits changes nothing (no count, no note line, the same calls).
+    #[test]
+    fn extra_protection_bits_map_verbatim_and_are_counted_not_refused() {
+        let words = [RW | 0x8, RW | 0x40, RW | 0x80, RW | 0x100, RW | 0x8000_0000, RW | GPU | 0xC0, 0xFFFF_FFFF, 0xC0, 0x8];
+        let mut recs: Vec<MapRec> = words.iter().enumerate().map(|(i, &w)| rec(0x50_0000_0000 + i as u64 * 0x10_0000, B, VmaKind::Module, w)).collect();
+        // One Direct record under two blocks (one record, two blocks, the second piece's physical address moved on).
+        recs.push(MapRec { phys: 0x2000_0000, mtype: 3, ..rec(0x60_0000_0000, 2 * B, VmaKind::Direct, RW | GPU | 0xC0) });
+        // Two records of one class in one block that differ only in the extra bits (the class byte does not hold them).
+        recs.push(rec(0x70_0000_0000, B / 2, VmaKind::Flexible, RW | 0x40));
+        recs.push(rec(0x70_0000_0000 + B / 2, B / 2, VmaKind::Flexible, RW | 0x80));
+        recs.sort_by_key(|r| r.start);
+        let mut list: Vec<ListedBlock> = words.iter().enumerate().map(|(i, _)| blk(0x50_0000_0000 + i as u64 * 0x10_0000)).collect();
+        list.extend([blk(0x60_0000_0000), blk(0x60_0000_0000 + B), blk(0x70_0000_0000)]);
+        let p = plan_of(&list, &recs, true, &[]);
+        assert!(p.refused.is_empty(), "{:?}", p.refused);
+        assert_eq!(p.blocks.len(), list.len());
+        for (i, &w) in words.iter().enumerate() {
+            let c = p.calls.iter().find(|c| c.start == 0x50_0000_0000 + i as u64 * 0x10_0000).unwrap();
+            assert_eq!((c.kind, c.prot, c.size), (VmaKind::Module, w, B), "word {w:#x} goes to the call as it is");
+        }
+        let d = p.calls.iter().find(|c| c.start == 0x60_0000_0000).unwrap();
+        assert_eq!((d.size, d.prot, d.phys, d.mtype), (2 * B, RW | GPU | 0xC0, 0x2000_0000, 3), "two blocks of one record are one call");
+        let halves: Vec<(u64, u64, u32)> = p.calls.iter().filter(|c| c.start >= 0x70_0000_0000).map(|c| (c.start, c.size, c.prot)).collect();
+        assert_eq!(halves, vec![(0x70_0000_0000, B / 2, RW | 0x40), (0x70_0000_0000 + B / 2, B / 2, RW | 0x80)]);
+        // Records: 9 words + the Direct one + 2 halves = 12; blocks: 9 + 2 + 1 = 12.
+        assert_eq!(p.extra_prot.records, 12);
+        assert_eq!(p.extra_prot.blocks, 12);
+        let mut want: Vec<u32> = vec![0x8, 0x40, 0x80, 0x100, 0x8000_0000, 0xC0, 0xFFFF_FFC8];
+        want.sort_unstable();
+        assert_eq!(p.extra_prot.values, want);
+        assert_eq!(p.extra_prot.note_line().unwrap(), "lr_map_prot_extra_bits: records=12 blocks=12 extra_bits=[0x8,0x40,0x80,0xc0,0x100,0x80000000,0xffffffc8]");
+        // The same table with the extra bits taken off: the same calls but for the word, no count and no note line.
+        let known: Vec<MapRec> = recs.iter().map(|r| MapRec { prot: r.prot & crate::mem::PROT_KNOWN, flags: 0, ..*r }).collect();
+        let q = plan_of(&list, &known, true, &[]);
+        assert_eq!(q.extra_prot, ExtraProt::default());
+        assert_eq!(q.extra_prot.note_line(), None);
+        assert_eq!(q.calls.len(), p.calls.len());
+        assert!(q.calls.iter().all(|c| c.prot & !crate::mem::PROT_KNOWN == 0));
+        // The other refusals still apply to a record with extra bits, and such a block is not counted.
+        let res = rec(0x80_0000_0000, B, VmaKind::Reserved, 0x40);
+        let chg_rec = rec(0x81_0000_0000, B, VmaKind::Flexible, RW | 0x80);
+        let ok_rec = rec(0x82_0000_0000, B, VmaKind::Flexible, RW | 0x80);
+        let recs2 = vec![res, chg_rec, ok_rec];
+        let list2 = vec![blk(0x80_0000_0000), blk(0x81_0000_0000), blk(0x82_0000_0000), blk(0x83_0000_0000)];
+        let r = plan_of(&list2, &recs2, true, &[(1, 0x81_0000_0000, 0x81_0000_1000)]);
+        assert_eq!((r.refusal_at(0x80_0000_0000), r.refusal_at(0x81_0000_0000), r.refusal_at(0x82_0000_0000), r.refusal_at(0x83_0000_0000)), (Some(REFUSE_RESERVED), Some(REFUSE_CHANGED), None, Some(REFUSE_UNMAPPED)));
+        assert_eq!(r.extra_prot, ExtraProt { records: 1, blocks: 1, values: vec![0x80] });
+        assert_eq!(r.extra_prot.note_line().unwrap(), "lr_map_prot_extra_bits: records=1 blocks=1 extra_bits=[0x80]");
     }
 
     /// One test save on disk: blocks, and optionally a map table with class bytes, apertures and changes.
@@ -722,6 +826,7 @@ mod tests {
                 p.prt,
                 t.elapsed()
             );
+            eprintln!("lrrmap frame {frame}: {}", p.extra_prot.note_line().unwrap_or_else(|| format!("{NOTE_EXTRA_PROT}: none")));
         }
     }
 }

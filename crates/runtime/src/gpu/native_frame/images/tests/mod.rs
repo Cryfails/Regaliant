@@ -411,6 +411,10 @@ impl Arena for WithTexels {
     fn gpu_image(&self, base: u64) -> Option<&SavedTexels> {
         self.texels.iter().find(|t| t.base == base)
     }
+    /// The first record at the base that `fits`, in the order the save lists them (as the replay arena does).
+    fn gpu_image_where(&self, base: u64, fits: &dyn Fn(&SavedTexels) -> bool) -> Option<&SavedTexels> {
+        self.texels.iter().filter(|t| t.base == base).find(|t| fits(t))
+    }
 }
 
 /// The saved image of `view_tsharp(6, ..)`'s texture: 256x256 RGBA8, 6 levels, 3 layers; every byte says its level and layer.

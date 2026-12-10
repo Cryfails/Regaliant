@@ -233,15 +233,15 @@ pub(super) fn first_upload_range(p: &Plan, layout: &NativeLayout, arena: &dyn Ar
         Made::Color => p.dcc_saved && saved_kind_ok(kind, &["target_contents"]),
         Made::Depth => p.dcc_saved && saved_kind_ok(kind, &["target_depth"]),
     };
-    // (The image of the spec when the save holds one at this base; else the first saved there, which the spec check below names.)
+    let last = p.view.as_ref().map_or(p.levels.saturating_sub(1), |v| v.last_level);
+    // (The image of the spec when the save holds one at this base; else the first saved there, which the spec check below names.
+    // A depth twin texture judges every record with the depth fit test, as `upload_record` takes it: `saved_texels_fit` refuses a
+    // depth format, so the record of the colour class (R32 under D32) placed after another record at the base would be missed.)
     let spec_fits = |t: &SavedTexels| match p.made {
         Made::Depth => saved_depth_fits(t, p.format, p.width, p.height, p.layers),
-        _ => {
-            let last = p.view.as_ref().map_or(p.levels.saturating_sub(1), |v| v.last_level);
-            saved_texels_fit(t, p.format, p.width, p.height, p.layers, p.depth, last) || (uint_route && saved_block_fits(t, p.format, p.width, p.height, p.layers, last))
-        }
+        _ if depth_twin_plan(p) => depth_twin_fits(p, t, last),
+        _ => saved_texels_fit(t, p.format, p.width, p.height, p.layers, p.depth, last) || (uint_route && saved_block_fits(t, p.format, p.width, p.height, p.layers, last)),
     };
-    let last = p.view.as_ref().map_or(p.levels.saturating_sub(1), |v| v.last_level);
     let first = p.view.as_ref().map_or(0, |v| v.base_level);
     // The texels are the frame's start: a buffer write recorded over the memory since is not in them (the layers read from memory
     // below name it).
@@ -277,6 +277,18 @@ pub(super) fn first_upload_range(p: &Plan, layout: &NativeLayout, arena: &dyn Ar
     (done, None)
 }
 
+/// Whether the plan is a texture made as the depth twin of its colour format (`depth_twin`): a texture whose format is a depth format.
+fn depth_twin_plan(p: &Plan) -> bool {
+    p.made == Made::Texture && old::is_depth(p.format) && p.depth <= 1
+}
+
+/// Whether the saved record is the depth plane of a depth twin plan with the levels the view reads (`saved_depth_fits` and a record
+/// that reaches `last`): the one test of both the record pick (`first_upload_range`) and the record's upload (`upload_record`).
+/// One compare per saved record at image creation; nothing per frame.
+fn depth_twin_fits(p: &Plan, t: &SavedTexels, last: u32) -> bool {
+    t.levels > last && saved_depth_fits(t, p.format, p.width, p.height, p.layers)
+}
+
 /// A saved record of the old core's image taken as the first contents of the plan's image: the levels and layers it holds, by the
 /// kind of the image. A depth image takes level 0 of every layer of the saved depth plane (it has one level); a block-compressed
 /// image the old core holds as its blocks (`saved_block_fits`) takes every level it has, as does any saved image: when the saved
@@ -294,9 +306,10 @@ fn upload_record(p: &Plan, t: &SavedTexels, first: u32, last: u32, uint_route: b
     // A texture made as the depth twin of its colour format (`depth_twin`) takes the saved texels of its levels as a depth image
     // does: the same bytes, copied through the depth aspect (`saved_depth_fits`); every level the plan has when the saved image
     // holds them all, else the view's.
-    if p.made == Made::Texture && old::is_depth(p.format) && p.depth <= 1 && t.levels > last && saved_depth_fits(t, p.format, p.width, p.height, p.layers) {
+    if depth_twin_plan(p) && depth_twin_fits(p, t, last) {
         let range = if t.levels >= p.levels { (0, p.levels.saturating_sub(1)) } else { (first, last) };
-        upload_saved(t, range.0..=range.1, staging, regions);
+        // (Only the layers the plan has, past the layers an older image supplies: a record of more layers is a prefix.)
+        upload_saved_layers(t, range.0..=range.1, p.skip_layers..p.layers, staging, regions);
         return Some(((0..p.layers).collect(), Some(range)));
     }
     // A block-compressed image the old core holds as its blocks (`saved_block_fits`): every level it has, as for any saved image.

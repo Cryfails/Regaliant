@@ -98,7 +98,8 @@ unsafe impl Send for SendPtr {}
 impl ShotOps for VkShotOps {
     fn submit(&self, t: &Ticket) -> Result<Finish, String> {
         let c = ctx();
-        let bytes = 4 * t.width as u64 * t.height as u64;
+        let bpp = DisplayLayout::of(avk::Format::from_raw(t.format)).map_or(4, |l| l.bytes_per_pixel());
+        let bytes = bpp * t.width as u64 * t.height as u64;
         let (buf, mem, ptr) = c.host_buffer(bytes, avk::BufferUsageFlags::TRANSFER_DST)?;
         let free_buf = || unsafe {
             c.device.destroy_buffer(buf, None);
@@ -417,7 +418,7 @@ mod tests {
 
     #[test]
     fn a_format_that_is_not_a_display_format_is_refused_before_any_device_work() {
-        for format in [avk::Format::R32_SFLOAT, avk::Format::R16G16B16A16_SFLOAT, avk::Format::UNDEFINED, avk::Format::R8G8B8A8_SRGB] {
+        for format in [avk::Format::R32_SFLOAT, avk::Format::R16G16B16A16_SNORM, avk::Format::UNDEFINED, avk::Format::R8G8B8A8_SRGB] {
             let f = Fake::new(vec![0; 16]);
             let err = submit_with(&Ops(f.clone()), &ticket(format, 2, 2)).err().expect("refused");
             assert_eq!(err, "not a display format", "{format:?}");

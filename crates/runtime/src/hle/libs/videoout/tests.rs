@@ -158,18 +158,22 @@ fn gamma_write_at_offset_zero_and_identity_only_is_applied() {
 }
 
 #[test]
-fn margins_and_nonidentity_gamma_are_counted_not_applied() {
+fn margins_are_a_flip_window_label_and_nonidentity_gamma_is_counted_not_applied() {
     let _f = open();
-    // Margins: every call is counted, answered 0, recorded only (the title passes 108 and 108).
-    let m0 = names::rule_count(Rule::MarginsNotApplied);
+    // Margins: every call is counted as `window_margins_flip_window_only`, answered 0, recorded only (the title passes 108 and 108): they
+    // bound the tear windows of flip mode 3 only (etaHEN global.h), so no picture state changes.
+    assert_eq!(names::WINDOW_MARGINS_FLIP_WINDOW_ONLY, "window_margins_flip_window_only");
+    let state0 = port(1, |p| (p.pending.len(), p.count, p.current, p.flip_rate, p.gamma)).unwrap();
+    let m0 = names::rule_count(Rule::MarginsFlipWindowOnly);
     assert_eq!(answers::set_window_mode_margins(1, 108, 108), 0);
     assert_eq!(answers::set_window_mode_margins(1, 0, 0), 0);
     assert_eq!(answers::set_window_mode_margins(1, -1, 4000), 0);
-    assert_eq!(names::rule_count(Rule::MarginsNotApplied) - m0, 3);
+    assert_eq!(names::rule_count(Rule::MarginsFlipWindowOnly) - m0, 3);
+    assert_eq!(port(1, |p| (p.pending.len(), p.count, p.current, p.flip_rate, p.gamma)).unwrap(), state0, "margins change no other state");
     // Another handle: the error, counted as an argument, not as a margin.
     let h0 = arg(ArgCase::HandleSetWindowModeMargins);
     assert_eq!(answers::set_window_mode_margins(2, 108, 108), ERR_INVALID_HANDLE);
-    assert_eq!(names::rule_count(Rule::MarginsNotApplied) - m0, 3);
+    assert_eq!(names::rule_count(Rule::MarginsFlipWindowOnly) - m0, 3);
     assert_eq!(arg(ArgCase::HandleSetWindowModeMargins) - h0, 1);
     // Gamma other than 1: counted each time, the answer is 0; 1 counts nothing.
     let g0 = names::rule_count(Rule::GammaNotIdentity);
@@ -188,29 +192,32 @@ fn margins_and_nonidentity_gamma_are_counted_not_applied() {
 // Output status and the dynamic range
 // ---------------------------------------------------------------------------------------------
 
+/// The three u32/u64 codes of a status block.
+fn codes(buf: &[u8]) -> (u32, u32, u64) {
+    (u32::from_le_bytes(buf[0..4].try_into().unwrap()), u32::from_le_bytes(buf[4..8].try_into().unwrap()), u64::from_le_bytes(buf[8..16].try_into().unwrap()))
+}
+
 #[test]
-fn output_status_layout_0x30_and_codes_1_and_3_pinned() {
+fn output_status_layout_0x30_and_the_default_output_is_1080p_at_59_94() {
     let _f = open();
     let mut buf = [0xAAu8; 0x40];
     for (range, word) in [(RANGE_SDR, 1u32), (RANGE_HDR, 2)] {
         buf.fill(0xAA);
+        // No window in the tests: the PC tab's lower output stays the default (resolution 1, refresh 3).
         assert_eq!(unsafe { answers::output_status(1, buf.as_mut_ptr(), range) }, 0);
-        assert_eq!(u32::from_le_bytes(buf[0..4].try_into().unwrap()), 1); // resolution: 1080p
-        assert_eq!(u32::from_le_bytes(buf[4..8].try_into().unwrap()), word); // dynamic range
-        assert_eq!(u64::from_le_bytes(buf[8..16].try_into().unwrap()), 3); // refresh: 59.94 Hz
+        assert_eq!(codes(&buf), (1, word, 3));
         assert!(buf[16..0x30].iter().all(|&b| b == 0)); // reserved: zero
         assert!(buf[0x30..].iter().all(|&b| b == 0xAA)); // past the block: untouched
     }
-    // The pinned codes build the block; any other code is output_code_unproven and builds nothing.
-    assert!(answers::output_status_block(1, 1, 3).is_ok());
-    assert!(answers::output_status_block(1, 2, 3).is_ok());
-    let c0 = names::rule_count(Rule::OutputCodeUnproven);
-    let bad: [(u32, u32, u64); 9] = [(0, 1, 3), (2, 1, 3), (3, 1, 3), (u32::MAX, 1, 3), (1, 0, 3), (1, 3, 3), (1, 1, 0), (1, 1, 1), (1, 1, 4)];
+    assert_eq!(range::output_codes(None), (1, 3));
+    // A code the SDK enums do not name builds nothing: the guard `output_code_test_value_invalid`.
+    let c0 = names::rule_count(Rule::OutputCodeTestValueInvalid);
+    let bad: [(u32, u32, u64); 10] = [(0, 1, 3), (3, 1, 3), (u32::MAX, 1, 3), (1, 0, 3), (1, 3, 3), (1, 1, 4), (1, 1, 36), (1, 1, 12), (1, 1, 14), (1, 1, u64::MAX)];
     for (res, rng, refresh) in bad {
-        assert_eq!(answers::output_status_block(res, rng, refresh), Err("output_code_unproven"), "{res} {rng} {refresh}");
+        assert_eq!(answers::output_status_block(res, rng, refresh), Err("output_code_test_value_invalid"), "{res} {rng} {refresh}");
     }
-    assert_eq!(names::rule_count(Rule::OutputCodeUnproven) - c0, 9);
-    // The call with a range code that is not pinned: the error stays and the caller's block is untouched.
+    assert_eq!(names::rule_count(Rule::OutputCodeTestValueInvalid) - c0, 10);
+    // The call with a range code that is not an SDK one (a test value): the error stays and the caller's block is untouched.
     buf.fill(0xAA);
     assert_eq!(unsafe { answers::output_status(1, buf.as_mut_ptr(), 7) }, ERR_INVALID_VALUE);
     assert!(buf.iter().all(|&b| b == 0xAA));
@@ -219,6 +226,77 @@ fn output_status_layout_0x30_and_codes_1_and_3_pinned() {
     assert_eq!(unsafe { answers::output_status(1, std::ptr::null_mut(), RANGE_SDR) }, ERR_INVALID_ADDRESS);
     assert_eq!(unsafe { answers::output_status(2, buf.as_mut_ptr(), RANGE_SDR) }, ERR_INVALID_HANDLE);
     assert_eq!((arg(ArgCase::OutputStatusNull) - n0, arg(ArgCase::HandleGetOutputStatus) - h0), (1, 1));
+}
+
+#[test]
+fn output_status_codes_follow_the_pc_output_with_made_up_displays_and_every_sdk_code_is_accepted() {
+    let _f = open();
+    let mut buf = [0u8; 0x30];
+    // (width, height, Hz) -> (resolution, refresh): 4K and above is 2, the rest 1; the rate is the SDK enum value.
+    let displays: [((u32, u32, u32), (u32, u64)); 14] = [
+        ((1920, 1080, 60), (1, 3)),
+        ((3840, 2160, 120), (2, 13)),
+        ((2560, 1440, 50), (1, 2)),
+        ((1280, 720, 23), (1, 1)),
+        ((1280, 720, 24), (1, 1)),
+        ((3840, 2160, 59), (2, 3)),
+        ((3840, 2160, 60), (2, 3)),
+        ((7680, 4320, 90), (2, 35)),
+        ((3840, 2160, 89), (2, 35)),
+        ((1920, 1080, 119), (1, 13)),
+        ((1920, 1080, 144), (1, 0)),
+        ((1920, 1080, 30), (1, 0)),
+        ((3840, 2159, 60), (1, 3)),
+        ((3839, 2160, 60), (1, 3)),
+    ];
+    for (display, (res, refresh)) in displays {
+        assert_eq!(range::output_codes(Some(display)), (res, refresh), "{display:?}");
+        for range in [RANGE_SDR, RANGE_HDR] {
+            buf.fill(0xAA);
+            assert_eq!(unsafe { answers::output_status_for(1, buf.as_mut_ptr(), range, Some(display)) }, 0, "{display:?}");
+            assert_eq!(codes(&buf), (res, range, refresh), "{display:?} range {range}");
+            assert!(buf[16..].iter().all(|&b| b == 0xAA || b == 0), "reserved bytes are not set past 16");
+        }
+    }
+    // Every SDK refresh code, every resolution code and range code builds a block (the SDK values of shadPS4 video_out.h).
+    for refresh in [0u64, 1, 2, 3, 13, 35] {
+        for res in [1u32, 2] {
+            for range in [RANGE_SDR, RANGE_HDR] {
+                assert!(answers::output_status_block(res, range, refresh).is_ok(), "{res} {range} {refresh}");
+            }
+        }
+    }
+    // The refresh enum: every integer rate maps to one SDK code from the six, and none outside them.
+    for hz in 0..=1000u32 {
+        assert!(range::REFRESH_CODES.contains(&range::refresh_code(hz)), "{hz}");
+    }
+    assert_eq!([23, 50, 59, 60, 89, 90, 119, 120].map(range::refresh_code), [1, 2, 3, 3, 35, 35, 13, 13]);
+    // An unknown display keeps the default (must change nothing).
+    buf.fill(0);
+    assert_eq!(unsafe { answers::output_status_for(1, buf.as_mut_ptr(), RANGE_SDR, None) }, 0);
+    assert_eq!(codes(&buf), (1, 1, 3));
+}
+
+#[test]
+fn flip_modes_other_than_1_follow_the_pc_vsync_setting_and_only_values_outside_the_sdk_are_arg_counted() {
+    let _f = open();
+    let (v0, o0) = (names::rule_count(Rule::FlipModeFollowsPcVsync), arg(ArgCase::SubmitFlipModeOutsideSdk));
+    // Mode 1, the title's own: counts nothing (must change nothing).
+    assert_eq!(answers::submit_flip_call(1, -1, 1, 0), 0);
+    assert_eq!((names::rule_count(Rule::FlipModeFollowsPcVsync) - v0, arg(ArgCase::SubmitFlipModeOutsideSdk) - o0), (0, 0));
+    // Modes 2 (ASAP), 3 (WINDOW) and 4 (VSYNC_MULTI) are the SDK's: the PC VSync setting decides tearing.
+    for mode in [2u32, 3, 4] {
+        assert_eq!(answers::submit_flip_call(1, -1, mode, 0), 0, "mode {mode}");
+    }
+    assert_eq!((names::rule_count(Rule::FlipModeFollowsPcVsync) - v0, arg(ArgCase::SubmitFlipModeOutsideSdk) - o0), (3, 0));
+    assert_eq!(names::FLIP_MODE_FOLLOWS_PC_VSYNC, "flip_mode_follows_pc_vsync");
+    // SLAVE 8, MASTER 9 and any other value have no stated meaning: counted as an argument, the flip is still a vsync flip.
+    for mode in [0u32, 5, 8, 9, 100, u32::MAX] {
+        assert_eq!(answers::submit_flip_call(1, -1, mode, 0), 0, "mode {mode}");
+    }
+    assert_eq!((names::rule_count(Rule::FlipModeFollowsPcVsync) - v0, arg(ArgCase::SubmitFlipModeOutsideSdk) - o0), (3, 6));
+    // A refused flip keeps its own count and error.
+    assert_eq!(answers::submit_flip_call(1, 15, 3, 1), ERR_INVALID_INDEX);
 }
 
 #[test]
@@ -252,10 +330,10 @@ fn output_status_range_is_sdr_while_hdr_transfer_is_unproven_with_made_up_displa
     // A forced code that is neither SDR nor HDR is the named refusal and reports SDR.
     for v in [0, 3, 7, u32::MAX] {
         let r = sdr(Some(v), true, Some(true), true);
-        assert_eq!((r.range, r.forced_unproven), (RANGE_SDR, true));
+        assert_eq!((r.range, r.forced_invalid), (RANGE_SDR, true));
     }
-    assert!(!sdr(None, true, Some(true), true).forced_unproven);
-    // The HDR display word is not proven by native, and the SDR word is.
+    assert!(!sdr(None, true, Some(true), true).forced_invalid);
+    // The HDR display word is not carried by native yet, and the SDR word is.
     // The same display rule as the live present, on made-up device reports: one without the HDR colour space, one offering it
     // (offered but no path carries it yet: still refused), an empty one. The SDR word is shown on every report.
     use crate::gpu::native_frame::offscreen::{display_for, Field};
@@ -654,7 +732,7 @@ fn refused_rows() -> Vec<Row> {
         (HandleSubmitChange, Box::new(move || unsafe { answers::submit_change_attribute(2, 0, attr_p as *const u8, 0) }), ERR_INVALID_HANDLE),
         (UnregisterSetRange, Box::new(|| answers::unregister_buffers(1, 16)), ERR_INVALID_INDEX),
         (HandleUnregister, Box::new(|| answers::unregister_buffers(2, 0)), ERR_INVALID_HANDLE),
-        (SubmitFlipModeNot1, Box::new(flipped(1, -1, 0)), 0),
+        (SubmitFlipModeOutsideSdk, Box::new(flipped(1, -1, 0)), 0),
         (SubmitFlipRefused, Box::new(flipped(1, 15, 1)), ERR_INVALID_INDEX),
         (HandleIsFlipPending, Box::new(|| answers::is_flip_pending(2)), ERR_INVALID_HANDLE),
         (HandleWaitVblank, Box::new(|| answers::wait_vblank(2)), ERR_INVALID_HANDLE),

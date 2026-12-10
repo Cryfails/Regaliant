@@ -19,17 +19,6 @@ use parking_lot::{Condvar, Mutex};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-/// The named refusals (owner G378): every argument error and every never-seen call or value is counted by a stable name.
-pub mod names;
-use names::{Refusal, refuse};
-
-/// The kept videoout's calls into the old core's observation, upscale, capture, timeline, image probe and image reads run only
-/// outside a native boot (`DS_NATIVE_FRAME=1`): one atomic load. The list of those calls and their gates is `names::OLD_HOOKS`.
-#[inline]
-fn old_core_hooks() -> bool {
-    !crate::gpu::native_frame::selected()
-}
-
 const ERR_INVALID_VALUE: i32 = 0x8029_0001u32 as i32;
 const ERR_INVALID_ADDRESS: i32 = 0x8029_0002u32 as i32;
 const ERR_INVALID_INDEX: i32 = 0x8029_0004u32 as i32;
@@ -46,47 +35,13 @@ const OUTPUT_RESOLUTION: u32 = 1;
 /// Only with `tune uncapped_hz` 0 (on the display's grid); otherwise that switch's rate (1000) on the
 /// vblank thread's own timer.
 pub const UNCAPPED_HZ: f64 = 240.0;
-/// Dynamic range values of the output status: SDR, and HDR (HDR10).
-const RANGE_SDR: u32 = 1;
-const RANGE_HDR: u32 = 2;
+mod answers;
+pub mod names;
+mod range;
+#[cfg(test)]
+mod tests;
 
-/// The dynamic range reported to the title: HDR while the window's monitor is in Windows' HDR
-/// mode (checked at most every 2 s), else SDR; `DS_HDR_STATUS=<n>` reports `n` (tests).
-pub fn dynamic_range() -> u32 {
-    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-    static FORCED: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
-    if let Some(v) = *FORCED.get_or_init(|| std::env::var("DS_HDR_STATUS").ok().and_then(|v| v.trim().parse().ok())) {
-        // (Tests: the PC tab's HDR Off still reports SDR.)
-        return if crate::pcsettings::hdr_allowed() { v } else { RANGE_SDR };
-    }
-    static LAST: AtomicU32 = AtomicU32::new(RANGE_SDR);
-    static CHECKED_MS: AtomicU64 = AtomicU64::new(0);
-    let now = crate::log::elapsed_ms() as u64;
-    let at = CHECKED_MS.load(Ordering::Relaxed);
-    if at == 0 || now.saturating_sub(at) >= 2000 {
-        CHECKED_MS.store(now.max(1), Ordering::Relaxed);
-        let monitor = crate::gpu::vk::window::current_monitor();
-        let hdr = crate::pcsettings::hdr_allowed() && monitor.as_ref().and_then(|(_, dev)| crate::display::hdr_now(dev)).is_some();
-        let v = if hdr { RANGE_HDR } else { RANGE_SDR };
-        // The monitor's signal as Windows drives it, logged when it changes (a washed-out
-        // picture can be a YCbCr or limited signal the driver chose for a mode).
-        if let Some((_, dev)) = monitor {
-            static SIGNAL: parking_lot::Mutex<Option<(String, &'static str, u32)>> = parking_lot::Mutex::new(None);
-            if let Some((enc, bits)) = dsconfig::display::signal(&dev) {
-                let mut g = SIGNAL.lock();
-                if g.as_ref() != Some(&(dev.clone(), enc, bits)) {
-                    crate::info!("display: {dev} receives {enc} at {bits} bits per channel");
-                    *g = Some((dev, enc, bits));
-                }
-            }
-        }
-        if LAST.swap(v, Ordering::Relaxed) != v || at == 0 {
-            crate::info!("videoout: output reported as {}", if hdr { "HDR" } else { "SDR" });
-        }
-        return v;
-    }
-    LAST.load(Ordering::Relaxed)
-}
+pub use range::dynamic_range;
 const REFRESH_59_94HZ: u64 = 3;
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -117,6 +72,8 @@ struct Flip {
     ready: bool,
     /// Unique per reserved flip (0: submitted ready).
     ticket: u64,
+    /// Submitted by the title itself (`sceVideoOutSubmitFlip`: a CPU flip), not by a GPU FLIP packet.
+    cpu: bool,
 }
 
 pub struct Port {
@@ -163,6 +120,15 @@ impl Port {
 
 static PORT: Mutex<Option<Port>> = Mutex::new(None);
 
+mod pace;
+#[cfg(test)]
+mod clock_tests;
+#[cfg(test)]
+mod wall_tests;
+/// Tests that set `PORT` or read `QUEUED_FLIP` hold this, so they do not race each other.
+#[cfg(test)]
+pub(super) static PORT_TEST: Mutex<()> = Mutex::new(());
+
 /// The flips shown lately, for the game's step (`gamestep`): each one's number and the
 /// instant of the vblank it was shown at (the tick's own time on a grid: the display's
 /// vblank or the timer's; the moment itself off the grid).
@@ -175,18 +141,87 @@ pub static PACE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 
 /// The last flip shown: its number and instant, and the time since the flip before it.
 pub fn latest_flip() -> Option<(u64, Instant, Duration)> {
-    let g = FLIP_TIMES.lock();
-    let &(n, at) = g.back()?;
-    let before = g.iter().rev().nth(1).map_or(Duration::ZERO, |&(_, b)| at.saturating_duration_since(b));
-    Some((n, at, before))
+    pace::latest_in(&FLIP_TIMES.lock())
 }
 
 /// When flip `n` was shown (the last 256 flips are kept).
 pub fn flip_time(n: u64) -> Option<Instant> {
-    let g = FLIP_TIMES.lock();
-    let &(last, _) = g.back()?;
-    let back = last.checked_sub(n)? as usize;
-    g.iter().rev().nth(back).filter(|e| e.0 == n).map(|e| e.1)
+    pace::flip_time_in(&FLIP_TIMES.lock(), n)
+}
+
+/// Flips the title submitted itself (`sceVideoOutSubmitFlip`) that showed nothing, by name:
+/// `cpu_flip_blank` (no buffer) and `cpu_flip_not_presented` (a buffer, in a native boot, where
+/// only GPU FLIP packets are presented).
+static CPU_FLIP_BLANK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CPU_FLIP_NOT_PRESENTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// (`cpu_flip_blank`, `cpu_flip_not_presented`) counted so far.
+#[cfg_attr(not(test), allow(dead_code))] // (read by the tests and by status when it asks)
+pub(crate) fn cpu_flip_counts() -> (u64, u64) {
+    (CPU_FLIP_BLANK.load(std::sync::atomic::Ordering::Relaxed), CPU_FLIP_NOT_PRESENTED.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Counts a CPU flip by its name (one relaxed add) and logs the first four of each.
+fn count_cpu_flip(name: &'static str, flip: u64) -> u64 {
+    let counter = if name == "cpu_flip_blank" { &CPU_FLIP_BLANK } else { &CPU_FLIP_NOT_PRESENTED };
+    let n = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n <= 4 {
+        crate::info!("videoout: {name}: flip #{flip} from sceVideoOutSubmitFlip, nothing shown ({n})");
+    }
+    n
+}
+
+/// A shown flip the title submitted itself (a CPU flip) that shows nothing is counted by name:
+/// `native` is asked only for a CPU flip with a buffer. Returns the name (None: a GPU flip, or a
+/// CPU flip the old presenter shows). One bool test per shown GPU flip, one relaxed add per CPU flip.
+fn note_cpu_flip(f: &Flip, count: u64, native: impl FnOnce() -> bool) -> Option<&'static str> {
+    if !f.cpu {
+        return None;
+    }
+    let name = pace::cpu_flip_name(f.index, true, f.index >= 0 && native())?;
+    count_cpu_flip(name, count);
+    Some(name)
+}
+
+/// A native boot's present worker (or the selected native frame) is the only presenter of flips.
+fn native_presents() -> bool {
+    pace::present_stands_down(crate::gpu::native_frame::present::started(), crate::gpu::native_frame::selected())
+}
+
+/// The old core's observation and upscale hooks of the vblank thread run only when the native
+/// frame is not selected (`DS_NATIVE_FRAME=1`): no old-core code runs beside a native frame
+/// (rule `videoout_old_hook_inert`, STAGE 2 rule 4). The `wall_tests` source test lists every
+/// call the thread and the screenshot path make into that code and requires its gate.
+fn old_core_hooks() -> bool {
+    !crate::gpu::native_frame::selected()
+}
+
+/// At each flip, outside the display's lock (the completion thread needs it): the timeline's
+/// flip mark, and the upscalers' retired contexts freed (issue #26).
+fn old_hooks_at_flip(n: u64) {
+    if !old_core_hooks() {
+        return;
+    }
+    crate::gpu::timeline::flipped(n);
+    crate::gpu::upscale::free_retired();
+}
+
+/// The display size a shown flip's buffer set is registered with, for the old capture's watched pixel.
+fn old_hook_display_size(attr: Option<BufferAttr>) {
+    if !old_core_hooks() {
+        return;
+    }
+    if let Some(a) = attr {
+        crate::gpu::capture::note_display_size(a.width, a.height);
+    }
+}
+
+/// The flip shown, for the old presenter's frame watch.
+fn old_hook_shown_flip(n: u64) {
+    if !old_core_hooks() {
+        return;
+    }
+    crate::gpu::vk::framewatch::SHOWN_FLIP.store(n, std::sync::atomic::Ordering::Relaxed);
 }
 static FLIP_CV: Condvar = Condvar::new();
 static VBLANK_CV: Condvar = Condvar::new();
@@ -201,30 +236,19 @@ fn vblank_thread() {
     // a vblank (the title flips at every vblank, `sceVideoOutSetFlipRate(0)`;
     // it may pace or time its frames by them: not for behavior checks).
     let hz = std::env::var("DS_VBLANK_HZ").ok().and_then(|v| v.parse::<f64>().ok()).filter(|h| (30.0..=1000.0).contains(h));
-    let base = match hz {
-        Some(h) => {
-            crate::info!("vblank at {h} Hz (DS_VBLANK_HZ, diagnosis)");
-            Duration::from_nanos((1e9 / h) as u64)
-        }
-        None => Duration::from_nanos(16_683_333), // 59.94 Hz
-    };
+    if let Some(h) = hz {
+        crate::info!("vblank at {h} Hz (DS_VBLANK_HZ, diagnosis)");
+    }
+    let base = pace::base_period(hz);
     // The uncapped frame rate (`tune uncapped`): on the thread's own timer the vblanks come at
     // UNCAPPED_HZ while it is on (an explicit DS_VBLANK_HZ stays the rate).
     // `tune uncapped_hz` (default 1000, clamped 120..=2000): that rate on the thread's own timer,
     // not on the display's grid (flips on 1 ms steps, not the display's 4.17 ms at 240 Hz); 0:
     // UNCAPPED_HZ on the display's grid as before.
-    let own_hz = || crate::gpu::tune::uncapped_hz().clamp(120, 2000);
-    let unc_on = || hz.is_none() && crate::gpu::tune::uncapped();
-    let own_timer = || unc_on() && crate::gpu::tune::uncapped_hz() != 0;
-    let period_now = || {
-        if !unc_on() {
-            base
-        } else if own_timer() {
-            Duration::from_nanos((1e9 / own_hz() as f64) as u64)
-        } else {
-            Duration::from_nanos((1e9 / UNCAPPED_HZ) as u64)
-        }
-    };
+    let own_hz = || pace::own_hz(crate::gpu::tune::uncapped_hz());
+    let unc_on = || pace::uncapped_on(hz, crate::gpu::tune::uncapped());
+    let own_timer = || pace::own_timer(unc_on(), crate::gpu::tune::uncapped_hz());
+    let period_now = || pace::period(base, unc_on(), crate::gpu::tune::uncapped_hz(), UNCAPPED_HZ);
     let mut period = period_now();
     if unc_on() {
         if own_timer() {
@@ -245,7 +269,6 @@ fn vblank_thread() {
     //   own timer.
     // - On the thread's own timer (no window, or no steady second of the display's vblanks
     //   yet; a diagnosis rate): at its ticks, as the title's flip rate and `tune frame_cap` ask.
-    const LOCK_DELAY: Duration = Duration::from_micros(300);
     let mut next = Instant::now() + period;
     // The last flip's own time: its tick's on a grid, its place on the limit's line off it.
     let mut last_flip = Instant::now();
@@ -278,9 +301,9 @@ fn vblank_thread() {
         }
         // The rate changed (`tune uncapped`): the next vblank one new period from now.
         let p_now = period_now();
-        if p_now != period {
+        if let Some(restart) = pace::rate_restart(period, p_now, Instant::now()) {
             period = p_now;
-            next = Instant::now() + period;
+            next = restart;
             if own_timer() {
                 crate::info!("vblank at {} Hz (the frame rate uncapped, own timer)", own_hz());
             } else {
@@ -290,41 +313,27 @@ fn vblank_thread() {
         let uncapped = unc_on();
         let vrr = hz.is_none() && crate::vrr::active();
         // (Uncapped on its own timer: not the display's grid.)
-        let lock = if hz.is_none() && !vrr && !own_timer() { crate::displayclock::lock() } else { None };
-        match lock {
-            Some(s) => {
-                if locked.is_none() {
-                    crate::displayclock::LOCKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    lock_target = 0;
-                }
-                locked = Some(s.period);
-                // (At the start, or behind by two or more: the display's next vblank.)
-                if lock_target == 0 || lock_target + 2 <= s.count {
-                    lock_target = s.count + 1;
-                }
-                let due = s.last + s.period * lock_target.saturating_sub(s.count) as u32;
-                // (`tune tick_lead`: that long before the vblank instead, so the flip made at
-                // the tick can be shown at it; PACING.md "Open" 3.)
-                let lead = crate::gpu::tune::tick_lead();
-                next = if lead == 0 { due + LOCK_DELAY } else { due.checked_sub(Duration::from_micros(lead)).unwrap_or(due) };
-            }
-            None if locked.is_some() => {
-                locked = None;
-                next = Instant::now() + period;
-            }
-            None => {}
+        let lock = if pace::may_lock(hz.is_some(), vrr, own_timer()) { crate::displayclock::lock() } else { None };
+        // (A lock gained counts in `displayclock::LOCKS`; a lock lost falls back to the own timer;
+        // `tune tick_lead`: the tick that long before the display's vblank instead of 300 us
+        // after it, so the flip made at the tick can be shown at it; PACING.md "Open" 3.)
+        if let Some(n) = pace::lock_pass(
+            &mut locked,
+            &mut lock_target,
+            lock,
+            period,
+            crate::gpu::tune::tick_lead,
+            || {
+                crate::displayclock::LOCKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            },
+            Instant::now,
+        ) {
+            next = n;
         }
         let grid = crate::gpu::tune::flip_grid() && !vrr;
         // The frame limit off the grid: the least time between flips (the title's flip rate
         // and `tune frame_cap` count there as on the timer's grid).
-        let limit_gap = |flip_rate: u32| -> Duration {
-            if uncapped {
-                return Duration::ZERO;
-            }
-            let cap = crate::gpu::tune::frame_cap();
-            let own = base * (flip_rate + 1);
-            if cap > 0 { own.max(Duration::from_secs_f64(1.0 / cap as f64)) } else { own }
-        };
+        let limit_gap = |flip_rate: u32| -> Duration { pace::limit_gap(uncapped, base, flip_rate, crate::gpu::tune::frame_cap()) };
         let now = Instant::now();
         if grid {
             if next > now {
@@ -351,25 +360,13 @@ fn vblank_thread() {
         // thread woken a grid step or more late (held up by the presenter) is at a later
         // tick's time: on the display's grid the one whose next vblank shows what is
         // presented now.
-        let tick_at = {
-            let step = locked.unwrap_or(period);
-            let late = now.saturating_duration_since(next) + if locked.is_some() { LOCK_DELAY } else { Duration::ZERO };
-            next + step * (late.as_secs_f64() / step.as_secs_f64()) as u32
-        };
+        let tick_at = pace::tick_at(next, now, locked, period);
         if tick {
             ticked = true;
-            if locked.is_some() {
-                lock_target += 1;
-                // (Recomputed from the display's vblanks at the next pass.)
-                next = now + period;
-            } else {
-                next += period;
-                // Uncapped, a thread held up (the presenter waiting for the display) skips
-                // the vblanks it missed instead of ticking them in a burst.
-                if uncapped && next < now {
-                    next = now + period;
-                }
-            }
+            // (Locked: recomputed from the display's vblanks at the next pass. Uncapped, a
+            // thread held up, the presenter waiting for the display, skips the vblanks it missed
+            // instead of ticking them in a burst.)
+            next = pace::after_tick(locked.is_some(), uncapped, next, now, period, &mut lock_target);
         }
         let mut show: Option<DisplayBuffer> = None;
         let mut flipped = None;
@@ -377,37 +374,20 @@ fn vblank_thread() {
             let mut g = PORT.lock();
             let Some(p) = g.as_mut() else { continue };
             if tick {
-                p.vblanks += 1;
-                p.vblank_time = crate::hle::kernel::time::process_time_us();
-                p.vblank_tsc = unsafe { core::arch::x86_64::_rdtsc() };
+                pace::note_tick(p, crate::hle::kernel::time::process_time_us(), unsafe { core::arch::x86_64::_rdtsc() });
             }
             let cap = crate::gpu::tune::frame_cap();
             // The frame limit in frames a second (None: uncapped): the title's own flip rate
             // (every vblank of its 59.94 Hz, or every second or third), `tune frame_cap` under it.
-            let limit_fps: Option<f64> = (!uncapped).then(|| {
-                let own = 1.0 / (base * (p.flip_rate + 1)).as_secs_f64();
-                if cap > 0 { own.min(cap as f64) } else { own }
-            });
+            let limit_fps = pace::limit_fps(uncapped, base, p.flip_rate, cap);
             // Flips apart in ticks on a grid, and the time between flips the limit asks for.
-            let (interval, pace): (u64, Duration) = match locked {
-                Some(display) if grid => {
-                    let n = crate::displayclock::forced_refreshes().unwrap_or_else(|| limit_fps.map_or(1, |f| crate::displayclock::refreshes_for(1.0 / display.as_secs_f64(), f))) as u64;
-                    (n, display * n as u32)
-                }
-                _ if !grid => (1, limit_gap(p.flip_rate)),
-                _ => {
-                    // The thread's own timer: the title's flip rate in its vblanks, and under
-                    // a frame cap the whole number of them that keeps under it.
-                    let mut interval = p.flip_rate as u64 + 1;
-                    let min_gap = if cap > 0 { Duration::from_secs_f64(1.0 / cap as f64) } else { Duration::ZERO };
-                    if cap > 0 {
-                        interval = interval.max((min_gap.as_secs_f64() / period.as_secs_f64() - 0.01).ceil().max(1.0) as u64);
-                    }
-                    (interval, if uncapped || hz.is_some() { Duration::ZERO } else { period * interval as u32 })
-                }
-            };
+            let (interval, pace_gap): (u64, Duration) = pace::interval_pace(
+                &pace::Pass { base, period, uncapped, diag: hz.is_some(), grid, locked, cap, flip_rate: p.flip_rate },
+                limit_fps,
+                crate::displayclock::forced_refreshes,
+            );
             // (The limit's time to the tenth of a millisecond: a display's measured period wanders.)
-            let kind = (if !grid { 3 } else if locked.is_some() { 2 } else { 1 }, if locked.is_some() && grid { interval as u32 } else { 0 }, (pace.as_micros() as u64 + 50) / 100);
+            let kind = (if !grid { 3 } else if locked.is_some() { 2 } else { 1 }, if locked.is_some() && grid { interval as u32 } else { 0 }, (pace_gap.as_micros() as u64 + 50) / 100);
             if kind != logged || cap != last_cap {
                 logged = kind;
                 last_cap = cap;
@@ -418,47 +398,23 @@ fn vblank_thread() {
                         let rhz = 1.0 / display.as_secs_f64();
                         crate::info!("pacing: the display's grid ({rhz:.3} Hz measured): the title's vblank at each of its vblanks, flips at least {interval} apart ({:.2} frames a second at most; {limit})", rhz / interval as f64);
                     }
-                    (3, _) => crate::info!("pacing: off the grid ({}): a ready frame is shown {}; the title's vblank on its own {:.2} Hz timer", if vrr { "variable refresh" } else { "`tune flip_grid` 0" }, if pace.is_zero() { "at once".to_string() } else { format!("{:.3} ms after the last at the earliest ({limit})", pace.as_secs_f64() * 1e3) }, 1.0 / period.as_secs_f64()),
+                    (3, _) => crate::info!("pacing: off the grid ({}): a ready frame is shown {}; the title's vblank on its own {:.2} Hz timer", if vrr { "variable refresh" } else { "`tune flip_grid` 0" }, if pace_gap.is_zero() { "at once".to_string() } else { format!("{:.3} ms after the last at the earliest ({limit})", pace_gap.as_secs_f64() * 1e3) }, 1.0 / period.as_secs_f64()),
                     _ => crate::info!("pacing: the vblank thread's own {:.2} Hz timer: flips at least {interval} vblank(s) apart ({limit}{})", 1.0 / period.as_secs_f64(), if cap > 0 { format!(", `tune frame_cap` {cap}") } else { String::new() }),
                 }
             }
             // On a grid: at a tick, `interval` ticks after the last flip. Off it: once the
             // limit's time has passed since the last flip's place on the line.
-            let due = if grid { tick && p.vblanks - p.last_flip_vblank >= interval } else { now + Duration::from_micros(50) >= last_flip + pace };
-            if p.pending.front().is_some_and(|f| f.ready) && due {
-                let f = p.pending.pop_front().unwrap();
-                p.current = f.index;
-                p.count += 1;
-                p.flip_arg = f.arg;
-                p.submit_tsc = f.submit_tsc;
-                if tick {
-                    p.process_time = p.vblank_time;
-                    p.tsc = p.vblank_tsc;
-                } else {
-                    p.process_time = crate::hle::kernel::time::process_time_us();
-                    p.tsc = unsafe { core::arch::x86_64::_rdtsc() };
-                }
-                p.last_flip_vblank = p.vblanks;
+            let due = pace::due(grid, tick, p.vblanks, p.last_flip_vblank, interval, now, last_flip, pace_gap);
+            if let Some(f) = pace::show_front(p, due, tick, || (crate::hle::kernel::time::process_time_us(), unsafe { core::arch::x86_64::_rdtsc() })) {
                 // The flip's own time: the tick's on a grid; off it the next place on the
                 // limit's line while the frame is on time (within a millisecond), else now.
-                last_flip = if grid {
-                    tick_at
-                } else if !pace.is_zero() && now.saturating_duration_since(last_flip + pace) < Duration::from_millis(1) {
-                    last_flip + pace
-                } else {
-                    now
-                };
-                {
-                    let mut t = FLIP_TIMES.lock();
-                    t.push_back((p.count, last_flip));
-                    while t.len() > 256 {
-                        t.pop_front();
-                    }
-                }
-                PACE_NS.store(pace.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                last_flip = pace::flip_place(grid, tick_at, now, last_flip, pace_gap);
+                pace::record_flip(&mut FLIP_TIMES.lock(), p.count, last_flip);
+                PACE_NS.store(pace_gap.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                 if p.count <= 3 || p.count % 600 == 0 {
                     crate::info!("flip #{} -> buffer {} (arg {:#x})", p.count, f.index, f.arg);
                 }
+                note_cpu_flip(&f, p.count, native_presents);
                 if f.index >= 0 {
                     show = p.buffers[f.index as usize];
                 }
@@ -475,22 +431,15 @@ fn vblank_thread() {
             }
         }
         if let Some((n, _)) = flipped {
-            if old_core_hooks() {
-                crate::gpu::timeline::flipped(n as u64);
-                // (The upscalers' contexts of earlier sizes or of one no longer chosen, issue #26:
-                // outside the display's lock, which the completion thread needs.)
-                crate::gpu::upscale::free_retired();
-            }
+            old_hooks_at_flip(n);
         }
         if let Some(b) = show {
             let (n, generation, attr) = PORT.lock().as_ref()
                 .map(|p| (p.count, p.generation, p.sets.get(b.set as usize).copied().flatten()))
                 .unwrap_or((0, 0, None));
-            if let Some(a) = attr.filter(|_| old_core_hooks()) {
-                crate::gpu::capture::note_display_size(a.width, a.height);
-            }
+            old_hook_display_size(attr);
             maybe_screenshot(&b, n);
-            crate::gpu::vk::framewatch::SHOWN_FLIP.store(n as u64, std::sync::atomic::Ordering::Relaxed);
+            old_hook_shown_flip(n);
             crate::displayclock::note_present();
             let shown = present_buffer(&b);
             if crate::gpu::flightrec::on() || crate::gpu::flightrec::measurement_on() {
@@ -509,35 +458,6 @@ fn port<R>(handle: i32, f: impl FnOnce(&mut Port) -> R) -> Result<R, i32> {
     match g.as_mut() {
         Some(p) => Ok(f(p)),
         None => Err(ERR_INVALID_HANDLE),
-    }
-}
-
-/// `port`, counting a bad handle or a missing port under `bad` (one relaxed add on that path only).
-fn port_counted<R>(handle: i32, bad: Refusal, f: impl FnOnce(&mut Port) -> R) -> Result<R, i32> {
-    let r = port(handle, f);
-    if r.is_err() {
-        refuse(bad, format_args!("handle {handle}"));
-    }
-    r
-}
-
-/// Counts the attribute fields the title was never seen to set (L1-vo-0053, 0054, 0056, 0057, 0059): tiling, aspect, a pitch other
-/// than the width, option and DCC control other than 0. Nothing is changed; the attribute is stored as read.
-fn note_attr(a: &BufferAttr) {
-    if a.tiling != 0 {
-        refuse(Refusal::AttrTiling, format_args!("tiling {}", a.tiling));
-    }
-    if a.aspect != 0 {
-        refuse(Refusal::AttrAspect, format_args!("aspect {}", a.aspect));
-    }
-    if a.pitch != a.width {
-        refuse(Refusal::AttrPitch, format_args!("pitch {} width {}", a.pitch, a.width));
-    }
-    if a.option != 0 {
-        refuse(Refusal::AttrOption, format_args!("option {:#x}", a.option));
-    }
-    if a.dcc_control != 0 {
-        refuse(Refusal::AttrDcc, format_args!("dcc control {:#x}", a.dcc_control));
     }
 }
 
@@ -563,13 +483,19 @@ pub(crate) struct FlipReceipt {
     pub(crate) ticket: Option<u64>,
 }
 
-/// Queues a flip of `index` (-1 = blank). Used by sceVideoOutSubmitFlip and by
-/// GPU flips (sceAgcDcbSetFlip) when the command processor reaches them.
+/// Queues a flip of `index` (-1 = blank) for sceVideoOutSubmitFlip: a CPU flip (the title's own;
+/// GPU flips come by `submit_flip_receipt` or `reserve_flip`).
 pub fn submit_flip(handle: i32, index: i32, arg: i64) -> i32 {
-    submit_flip_receipt(handle, index, arg).map_or_else(|error| error, |_| 0)
+    queue_ready(handle, index, arg, true).map_or_else(|error| error, |_| 0)
 }
 
+/// A GPU flip (a FLIP packet the command processor reached) queued ready.
 pub(crate) fn submit_flip_receipt(handle: i32, index: i32, arg: i64) -> Result<FlipReceipt, i32> {
+    queue_ready(handle, index, arg, false)
+}
+
+/// Queues a flip ready; `cpu`: the title submitted it itself (`sceVideoOutSubmitFlip`).
+fn queue_ready(handle: i32, index: i32, arg: i64, cpu: bool) -> Result<FlipReceipt, i32> {
     port(handle, |p| {
         if index >= 16 || (index >= 0 && p.buffers[index as usize].is_none()) {
             return Err(ERR_INVALID_INDEX);
@@ -577,7 +503,7 @@ pub(crate) fn submit_flip_receipt(handle: i32, index: i32, arg: i64) -> Result<F
         if p.pending.len() >= 16 {
             return Err(ERR_FLIP_QUEUE_FULL);
         }
-        p.pending.push_back(Flip { index, arg, submit_tsc: unsafe { core::arch::x86_64::_rdtsc() }, ready: true, ticket: 0 });
+        p.pending.push_back(Flip { index, arg, submit_tsc: unsafe { core::arch::x86_64::_rdtsc() }, ready: true, ticket: 0, cpu });
         let display_ordinal = p.count as u64 + p.pending.len() as u64;
         QUEUED_FLIP.store(display_ordinal, std::sync::atomic::Ordering::Relaxed);
         note_ready(p);
@@ -607,7 +533,7 @@ pub(crate) fn reserve_flip_receipt(handle: i32, index: i32, arg: i64) -> Result<
             return Err(ERR_FLIP_QUEUE_FULL);
         }
         let ticket = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        p.pending.push_back(Flip { index, arg, submit_tsc: unsafe { core::arch::x86_64::_rdtsc() }, ready: false, ticket });
+        p.pending.push_back(Flip { index, arg, submit_tsc: unsafe { core::arch::x86_64::_rdtsc() }, ready: false, ticket, cpu: false });
         let display_ordinal = p.count as u64 + p.pending.len() as u64;
         QUEUED_FLIP.store(display_ordinal, std::sync::atomic::Ordering::Relaxed);
         if crate::gpu::flightrec::on() {
@@ -665,230 +591,31 @@ unsafe fn read_attr(attr: *const u8) -> BufferAttr {
 
 sysv! {
     fn sceVideoOutOpen(user: i32, bus: i32, index: i32, param: *const u8) -> i32 {
-        if bus != 0 {
-            refuse(Refusal::OpenBus, format_args!("bus {bus}"));
-            return ERR_INVALID_VALUE;
-        }
-        let mut g = PORT.lock();
-        if g.is_some() {
-            refuse(Refusal::OpenSecond, format_args!("user {user} bus {bus} index {index}"));
-            return ERR_RESOURCE_BUSY;
-        }
-        static NEXT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let generation = if crate::gpu::native_observe::boot_level() != 0
-            || crate::gpu::flightrec::measurement_owned_by(crate::gpu::flightrec::MeasurementOwner::NativePass)
-        {
-            NEXT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        } else {
-            0
-        };
-        *g = Some(Port::new(generation));
-        drop(g);
+        if let Err(e) = answers::make_port(bus) { return e; }
         crate::thread::spawn_host("vblank", 1 << 20, Box::new(vblank_thread)).expect("vblank thread");
         crate::info!("sceVideoOutOpen -> 1");
         1
     }
-    fn sceVideoOutClose(h: i32) -> i32 {
-        match port(h, |_| 0) {
-            Ok(v) => {
-                refuse(Refusal::CloseCalled, format_args!("handle {h}"));
-                v
-            }
-            Err(e) => {
-                refuse(Refusal::CloseHandle, format_args!("handle {h}"));
-                e
-            }
-        }
-    }
-    fn sceVideoOutSetFlipRate(h: i32, rate: i32) -> i32 {
-        port_counted(h, Refusal::FlipRateHandle, |p| {
-            if !(0..=2).contains(&rate) {
-                refuse(Refusal::FlipRateRange, format_args!("rate {rate} (clamped to 0..=2)"));
-            }
-            p.flip_rate = rate.clamp(0, 2) as u32;
-            crate::info!("sceVideoOutSetFlipRate({rate})");
-            0
-        }).unwrap_or_else(|e| e)
-    }
-    fn sceVideoOutColorSettingsSetGamma_(settings: *mut f32, gamma: f32, size: u64) -> i32 {
-        if settings.is_null() {
-            refuse(Refusal::SetGammaNull, format_args!("gamma {gamma}"));
-            return ERR_INVALID_ADDRESS;
-        }
-        if !(0.1..=2.0).contains(&gamma) {
-            refuse(Refusal::SetGammaRange, format_args!("gamma {gamma}"));
-            return ERR_INVALID_VALUE;
-        }
-        *settings = gamma;
-        0
-    }
-    fn sceVideoOutAdjustColor_(h: i32, settings: *const f32, size: u64) -> i32 {
-        if settings.is_null() {
-            refuse(Refusal::AdjustNull, format_args!("handle {h}"));
-            return ERR_INVALID_ADDRESS;
-        }
-        let gamma = *settings;
-        port_counted(h, Refusal::AdjustHandle, |p| {
-            // Gamma 1 is the one value seen (identity, so the display copy without an output pass is exact); another needs an
-            // output pass this port has not got: counted, recorded as before, not applied.
-            if gamma != 1.0 {
-                refuse(Refusal::GammaNotIdentity, format_args!("gamma {gamma} (not applied: the display copy has no output pass)"));
-            }
-            p.gamma = gamma;
-            crate::info!("sceVideoOutAdjustColor: gamma {gamma} (recorded; not applied to presentation yet)");
-            0
-        }).unwrap_or_else(|e| e)
-    }
-    fn sceVideoOutGetOutputStatus(h: i32, st: *mut u8) -> i32 {
-        if st.is_null() {
-            refuse(Refusal::StatusNull, format_args!("handle {h}"));
-            return ERR_INVALID_ADDRESS;
-        }
-        port_counted(h, Refusal::StatusHandle, |_| {
-            std::ptr::write_bytes(st, 0, 0x30);
-            *(st as *mut u32) = OUTPUT_RESOLUTION;
-            *(st.add(4) as *mut u32) = dynamic_range();
-            *(st.add(8) as *mut u64) = REFRESH_59_94HZ;
-            0
-        }).unwrap_or_else(|e| e)
-    }
+    fn sceVideoOutClose(h: i32) -> i32 { answers::close(h) }
+    fn sceVideoOutSetFlipRate(h: i32, rate: i32) -> i32 { answers::set_flip_rate(h, rate) }
+    fn sceVideoOutColorSettingsSetGamma_(settings: *mut f32, gamma: f32, size: u64) -> i32 { answers::set_gamma(settings, gamma) }
+    fn sceVideoOutAdjustColor_(h: i32, settings: *const f32, size: u64) -> i32 { answers::adjust_color(h, settings) }
+    fn sceVideoOutGetOutputStatus(h: i32, st: *mut u8) -> i32 { answers::output_status(h, st, dynamic_range()) }
     fn sceVideoOutSetBufferAttribute2(attr: *mut u8, pixel_format: u64, tiling: u32, width: u32, height: u32, option: u64, dcc_control: u32, dcc_clear: u64) {
-        if attr.is_null() {
-            refuse(Refusal::SetAttrNull, format_args!("format {pixel_format:#x} {width}x{height}"));
-            return;
-        }
-        std::ptr::write_bytes(attr, 0, 0x50);
-        *(attr.add(0x04) as *mut u32) = tiling;
-        *(attr.add(0x08) as *mut u32) = 0; // aspect ratio 16:9
-        *(attr.add(0x0C) as *mut u32) = width;
-        *(attr.add(0x10) as *mut u32) = height;
-        *(attr.add(0x14) as *mut u32) = width; // pitch in pixels
-        *(attr.add(0x18) as *mut u64) = option;
-        *(attr.add(0x20) as *mut u64) = pixel_format;
-        *(attr.add(0x28) as *mut u64) = dcc_clear;
-        *(attr.add(0x30) as *mut u32) = dcc_control;
+        answers::set_buffer_attribute(attr, pixel_format, tiling, width, height, option, dcc_control, dcc_clear)
     }
     fn sceVideoOutRegisterBuffers2(h: i32, set: i32, start: i32, bufs: *const u64, num: i32, attr: *const u8, category: i32, option: u64) -> i32 {
-        if bufs.is_null() || attr.is_null() {
-            refuse(Refusal::RegisterNull, format_args!("buffers null {} attribute null {}", bufs.is_null(), attr.is_null()));
-            return ERR_INVALID_ADDRESS;
-        }
-        if !(0..16).contains(&set) || start < 0 || num <= 0 || start.saturating_add(num) > 16 {
-            refuse(Refusal::RegisterRange, format_args!("set {set} start {start} num {num}"));
-            return ERR_INVALID_INDEX;
-        }
-        let a = read_attr(attr);
-        port_counted(h, Refusal::RegisterHandle, |p| {
-            if category != 0 {
-                refuse(Refusal::RegisterCategory, format_args!("category {category}"));
-            }
-            if option != 0 {
-                refuse(Refusal::RegisterOption, format_args!("option {option:#x}"));
-            }
-            note_attr(&a);
-            p.sets[set as usize] = Some(a);
-            let mut addrs = Vec::new();
-            for i in 0..num as usize {
-                // SceVideoOutBuffers entries: {data, metadata, reserved[2]}
-                // (32 bytes; the title fills them at eboot+0x90a99b/0x90a9c6).
-                let data = *bufs.add(i * 4);
-                let meta = *bufs.add(i * 4 + 1);
-                if meta != 0 {
-                    refuse(Refusal::BufferMetadata, format_args!("buffer {i} data {data:#x} metadata {meta:#x}"));
-                }
-                p.buffers[start as usize + i] = Some(DisplayBuffer { addr: data, metadata: meta, set });
-                addrs.push((data, meta));
-            }
-            crate::info!(
-                "sceVideoOutRegisterBuffers2 set {set} [{start}..{}) {}x{} pitch {} format {:#x} tiling {} option {:#x} dcc {:#x} category {category} buffers {:x?}",
-                start + num, a.width, a.height, a.pitch, a.pixel_format, a.tiling, a.option, a.dcc_control, addrs
-            );
-            0
-        }).unwrap_or_else(|e| e)
+        answers::register_buffers(h, set, start, bufs, num, attr, category, option)
     }
     fn sceVideoOutSubmitChangeBufferAttribute2(h: i32, set: i32, attr: *const u8, option: u64) -> i32 {
-        if attr.is_null() {
-            refuse(Refusal::ChangeNull, format_args!("set {set}"));
-            return ERR_INVALID_ADDRESS;
-        }
-        if !(0..16).contains(&set) {
-            refuse(Refusal::ChangeSet, format_args!("set {set}"));
-            return ERR_INVALID_INDEX;
-        }
-        let a = read_attr(attr);
-        port(h, |p| {
-            note_attr(&a);
-            p.sets[set as usize] = Some(a);
-            crate::info!("sceVideoOutSubmitChangeBufferAttribute2 set {set}: {}x{} format {:#x}", a.width, a.height, a.pixel_format);
-            0
-        }).unwrap_or_else(|e| e)
+        answers::submit_change_attribute(h, set, attr, option)
     }
-    fn sceVideoOutUnregisterBuffers(h: i32, set: i32) -> i32 {
-        if !(0..16).contains(&set) {
-            refuse(Refusal::UnregisterSet, format_args!("set {set}"));
-            return ERR_INVALID_INDEX;
-        }
-        port(h, |p| {
-            p.sets[set as usize] = None;
-            for b in p.buffers.iter_mut() {
-                if b.is_some_and(|x| x.set == set) { *b = None; }
-            }
-            0
-        }).unwrap_or_else(|e| e)
-    }
-    fn sceVideoOutSubmitFlip(h: i32, index: i32, mode: u32, arg: i64) -> i32 {
-        if mode != 1 {
-            refuse(Refusal::FlipMode, format_args!("mode {mode}"));
-        }
-        submit_flip(h, index, arg)
-    }
-    fn sceVideoOutIsFlipPending(h: i32) -> i32 {
-        let _c = crate::hle::waitcensus::scope(crate::gpu::flightrec::GK_FLIP, || "flip pending poll".into(), 0);
-        port_counted(h, Refusal::PendingHandle, |p| p.pending.len() as i32).unwrap_or_else(|e| e)
-    }
-    fn sceVideoOutWaitVblank(h: i32) -> i32 {
-        if h != 1 {
-            refuse(Refusal::VblankHandle, format_args!("handle {h}"));
-            return ERR_INVALID_HANDLE;
-        }
-        let _c = crate::hle::waitcensus::scope(crate::gpu::flightrec::GK_FLIP, || "wait vblank".into(), 0);
-        let mut g = PORT.lock();
-        let Some(start) = g.as_ref().map(|p| p.vblanks) else {
-            refuse(Refusal::VblankPort, format_args!("handle {h}"));
-            return ERR_INVALID_HANDLE;
-        };
-        while g.as_ref().is_some_and(|p| p.vblanks == start) {
-            VBLANK_CV.wait_for(&mut g, Duration::from_millis(50));
-        }
-        0
-    }
-    fn sceVideoOutGetFlipStatus(h: i32, st: *mut u8) -> i32 {
-        if st.is_null() {
-            refuse(Refusal::FlipStatusNull, format_args!("handle {h}"));
-            return ERR_INVALID_ADDRESS;
-        }
-        let _c = crate::hle::waitcensus::scope(crate::gpu::flightrec::GK_FLIP, || "flip status poll".into(), 0);
-        port_counted(h, Refusal::FlipStatusHandle, |p| {
-            refuse(Refusal::FlipStatusCalled, format_args!("handle {h}"));
-            std::ptr::write_bytes(st, 0, 0x88);
-            *(st as *mut u64) = p.count;
-            *(st.add(0x08) as *mut u64) = p.process_time;
-            *(st.add(0x18) as *mut i64) = p.flip_arg;
-            *(st.add(0x28) as *mut u64) = p.tsc;
-            *(st.add(0x30) as *mut i32) = 0; // gcQueueNum
-            *(st.add(0x34) as *mut i32) = p.pending.len() as i32;
-            *(st.add(0x38) as *mut i32) = p.current;
-            *(st.add(0x40) as *mut u64) = p.submit_tsc;
-            0
-        }).unwrap_or_else(|e| e)
-    }
-    fn sceVideoOutSetWindowModeMargins(h: i32, top: i32, bottom: i32) -> i32 {
-        port_counted(h, Refusal::MarginsHandle, |_| {
-            refuse(Refusal::MarginsNotApplied, format_args!("top {top}, bottom {bottom} (no source says what the margins do)"));
-            crate::info!("sceVideoOutSetWindowModeMargins(top {top}, bottom {bottom}) (recorded only)");
-            0
-        }).unwrap_or_else(|e| e)
-    }
+    fn sceVideoOutUnregisterBuffers(h: i32, set: i32) -> i32 { answers::unregister_buffers(h, set) }
+    fn sceVideoOutSubmitFlip(h: i32, index: i32, mode: u32, arg: i64) -> i32 { answers::submit_flip_call(h, index, mode, arg) }
+    fn sceVideoOutIsFlipPending(h: i32) -> i32 { answers::is_flip_pending(h) }
+    fn sceVideoOutWaitVblank(h: i32) -> i32 { answers::wait_vblank(h) }
+    fn sceVideoOutGetFlipStatus(h: i32, st: *mut u8) -> i32 { answers::get_flip_status(h, st) }
+    fn sceVideoOutSetWindowModeMargins(h: i32, top: i32, bottom: i32) -> i32 { answers::set_window_mode_margins(h, top, bottom) }
 }
 
 pub fn register(r: &mut Registry) {
@@ -918,13 +645,13 @@ fn registered_size(b: &DisplayBuffer) -> Option<(u32, u32)> {
 fn present_buffer(b: &DisplayBuffer) -> bool {
     // Native frame (`DS_NATIVE_FRAME=1`): its present worker shows each flip on the same swapchain; a black frame
     // presented here too would alternate with its clear and share its acquire and present times.
-    if crate::gpu::native_frame::present::started() {
+    if pace::present_stands_down(crate::gpu::native_frame::present::started(), crate::gpu::native_frame::selected()) {
         return false;
     }
     if crate::gpu::vk::try_ctx().is_none() {
         return false;
     }
-    if old_core_hooks() && crate::gpu::exec::enabled() {
+    if crate::gpu::exec::enabled() {
         let size = registered_size(b);
         if let Some((image, format, width, height)) = crate::gpu::images::with(|im| im.rendered_at(b.addr, size)) {
             // Diagnosis: the image each buffer presents, logged when it changes.
@@ -1054,7 +781,7 @@ fn maybe_screenshot(b: &DisplayBuffer, flip: u64) {
         r
     };
     if let Some((_, u, v)) = probe {
-        if crate::gpu::vk::try_ctx().is_some() && old_core_hooks() && crate::gpu::exec::enabled() {
+        if old_core_hooks() && crate::gpu::vk::try_ctx().is_some() && crate::gpu::exec::enabled() {
             let lines = crate::gpu::images::with(|im| im.probe_used(u, v));
             crate::info!("probe flip {flip}: {} image(s)\n    {}", lines.len(), lines.join("\n    "));
         }
@@ -1085,7 +812,7 @@ fn maybe_screenshot(b: &DisplayBuffer, flip: u64) {
     // flips ~0.5 s per 4K shot (the boss fights' worst frames, 2026-11-01
     // night).
     let read = || -> Result<(Vec<u8>, ash::vk::Format, u32, u32, std::path::PathBuf), String> {
-        if crate::gpu::vk::try_ctx().is_none() || !old_core_hooks() || !crate::gpu::exec::enabled() {
+        if !old_core_hooks() || crate::gpu::vk::try_ctx().is_none() || !crate::gpu::exec::enabled() {
             return Err("GPU execution is off (DS_GPU=1 renders frames)".into());
         }
         let (raw, format, w, h) = crate::gpu::images::with(|im| -> Result<(Vec<u8>, ash::vk::Format, u32, u32), String> {
@@ -1136,13 +863,14 @@ mod receipt_tests {
 
     #[test]
     fn accepts_exact_ordinals_after_foreign_enqueue_and_full_queue_retry() {
+        let _serial = PORT_TEST.lock();
         struct ResetPort;
         impl Drop for ResetPort {
             fn drop(&mut self) {
                 *PORT.lock() = None;
             }
         }
-        let _lock = names::test_lock();
+        let _serial = super::tests::PORT_LOCK.lock();
         let _reset = ResetPort;
         let mut p = Port::new(7);
         p.count = 500;
@@ -1178,6 +906,3 @@ mod receipt_tests {
         assert_eq!(port(1, |p| p.pending.back().unwrap().index), Ok(-1));
     }
 }
-
-#[cfg(test)]
-mod refuse_tests;

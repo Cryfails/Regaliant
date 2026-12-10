@@ -313,6 +313,10 @@ pub struct LiveArena {
     fresh_any: std::sync::atomic::AtomicBool,
     /// The one range a hook keeps a cached verdict for (`watch`).
     watched: Watch,
+    /// GPU reads refused as `gpu_read_of_pending_cp_effect` (`QueueArena::locate`) since the last `take_cp_effect_reads`.
+    cp_effect_reads: AtomicU64,
+    /// The same, over the process's life (the NFRAME LIVE row).
+    cp_effect_reads_total: AtomicU64,
 }
 
 /// A range whose native writes are counted for a cached hook verdict: `seq` is even while the range is stable and grows by 2 with every native
@@ -343,7 +347,20 @@ impl LiveArena {
             fresh: Mutex::new(Vec::new()),
             fresh_any: std::sync::atomic::AtomicBool::new(false),
             watched: Watch::default(),
+            cp_effect_reads: AtomicU64::new(0),
+            cp_effect_reads_total: AtomicU64::new(0),
         }
+    }
+
+    /// A GPU read was refused as `gpu_read_of_pending_cp_effect`.
+    fn note_cp_effect_read(&self) {
+        self.cp_effect_reads.fetch_add(1, Ordering::Relaxed);
+        self.cp_effect_reads_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The refusals not yet named in a skip list (`LiveCp::end_submission`).
+    pub fn take_cp_effect_reads(&self) -> u64 {
+        self.cp_effect_reads.swap(0, Ordering::AcqRel)
     }
 
     /// Watches `[start, start + len)` for the cached verdict of a hook and returns the watch's sequence (even): while it stays the
@@ -533,6 +550,52 @@ impl Arena for LiveArena {
     /// (`resolve.rs`). Without it a draw or dispatch whose descriptors or arguments a shader wrote is refused (`desc_gpu_resolver_no_ring`).
     fn device_runs(&self) -> Option<DeviceRuns> {
         self.win.device_runs()
+    }
+}
+
+/// The arena as one queue's GPU readers see it (what a draw or dispatch of the queue is given): [`LiveArena`], with one rule added to
+/// `locate`: a range that a CPU effect pending in any queue (a RELEASE_MEM label or stamp, a deferred word) will write, and that
+/// this queue's recorded work is not ordered after, is refused by name (`gpu_read_of_pending_cp_effect`, `submit/pending.rs`).
+/// A binding is a window the GPU may read, so one the shader also writes is refused the same. The CP's own stream writes
+/// (`LiveQueue::locate`) do not pass through here. Cost per range: one relaxed load when no CPU effect is pending (see
+/// `Spine::gpu_read_hits_cp_effect`).
+pub struct QueueArena<'a> {
+    inner: &'a LiveArena,
+    spine: &'a Spine,
+    slot: usize,
+}
+
+impl<'a> QueueArena<'a> {
+    pub fn new(inner: &'a LiveArena, spine: &'a Spine, slot: usize) -> QueueArena<'a> {
+        QueueArena { inner, spine, slot }
+    }
+}
+
+impl Arena for QueueArena<'_> {
+    fn locate(&self, r: GuestRange) -> Result<BufRef, &'static str> {
+        if let Some(end) = r.base.checked_add(r.len) {
+            if self.spine.gpu_read_hits_cp_effect(self.slot, r.base, end) {
+                self.inner.note_cp_effect_read();
+                return Err(super::submit::pending::GPU_READ_OF_PENDING_CP_EFFECT);
+            }
+        }
+        self.inner.locate(r)
+    }
+
+    fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
+        self.inner.read(r, out)
+    }
+
+    fn save_hole(&self, r: GuestRange) -> Option<&str> {
+        self.inner.save_hole(r)
+    }
+
+    fn gpu_written(&self, r: GuestRange) -> bool {
+        self.inner.gpu_written(r)
+    }
+
+    fn device_runs(&self) -> Option<DeviceRuns> {
+        self.inner.device_runs()
     }
 }
 
@@ -2654,6 +2717,8 @@ impl LiveCp for LiveQueue {
                 return Err(self.unrecorded(r, if n == hole::ARENA_GAP { name::CP_NOT_RECORDED } else { n }));
             }
         }
+        // (The stream wrote them at their place: this queue's later GPU reads of them are ordered after that write.)
+        self.spine.mark_streamed(self.slot, batch, words);
         Ok(())
     }
 
@@ -2728,6 +2793,9 @@ impl LiveCp for LiveQueue {
         for (n, c) in self.holes.lock().take() {
             skips.note_count(n, c);
         }
+        // Named apart from the holes: GPU reads refused over a pending CPU effect, and addresses the write history could not record.
+        skips.note_count(super::submit::pending::GPU_READ_OF_PENDING_CP_EFFECT, self.shared.arena.take_cp_effect_reads());
+        skips.note_count(super::submit::pending::WRITE_HISTORY_FULL, self.spine.take_hist_full(self.slot));
     }
 }
 
@@ -2769,7 +2837,8 @@ impl DispatchSink for LiveDispatch {
         // (A descriptor word a pending GPU write covers is refused by the arena, `desc_block_gpu_written`, and the dispatch is a
         // named hole; nothing is read back.)
         let verdict = {
-            let mut cx = Ctx::live_call(Io { arena: &*sh.arena, rec: &mut *rec, holes: &mut holes }, &mut self.images, &*sh.shaders, UnrunBook::live_call(&sh.book, &mut delta));
+            let qa = QueueArena::new(&sh.arena, &self.spine, self.slot);
+            let mut cx = Ctx::live_call(Io { arena: &qa, rec: &mut *rec, holes: &mut holes }, &mut self.images, &*sh.shaders, UnrunBook::live_call(&sh.book, &mut delta));
             sh.arm(&mut cx);
             self.consumer.dispatch(at, d, program, regs, &mut cx)
         };
@@ -2791,7 +2860,8 @@ impl DispatchSink for LiveDispatch {
         rec.begin_call();
         let mut holes = LiveHoles::new(self.holes.clone());
         {
-            let mut cx = Ctx::live_call(Io { arena: &*sh.arena, rec: &mut *rec, holes: &mut holes }, &mut self.images, &*sh.shaders, UnrunBook::live_call(&sh.book, &mut delta));
+            let qa = QueueArena::new(&sh.arena, &self.spine, self.slot);
+            let mut cx = Ctx::live_call(Io { arena: &qa, rec: &mut *rec, holes: &mut holes }, &mut self.images, &*sh.shaders, UnrunBook::live_call(&sh.book, &mut delta));
             sh.arm(&mut cx);
             self.consumer.skipped_before(at, addr, regs, why, &mut cx);
         }
@@ -2854,7 +2924,8 @@ impl CommandHook for LiveDraws {
         let mut fallback = name::LIVE_DRAW_NOT_RUN;
         let mut skipped = true;
         if let Some(SendDraw(draw)) = lane.as_mut() {
-            let mut cx = Ctx::live_call(Io { arena: &*sh.arena, rec: &mut *rec, holes: &mut holes }, &mut self.images, &*sh.shaders, UnrunBook::live_call(&sh.book, &mut delta));
+            let qa = QueueArena::new(&sh.arena, &self.spine, self.slot);
+            let mut cx = Ctx::live_call(Io { arena: &qa, rec: &mut *rec, holes: &mut holes }, &mut self.images, &*sh.shaders, UnrunBook::live_call(&sh.book, &mut delta));
             sh.arm(&mut cx);
             // What the lane does with the draw: runs it (the gfx queue's), or skips it by a name.
             let refused = if !draw.runs() {
@@ -3244,7 +3315,7 @@ impl Hooks {
     pub fn row(&self) -> String {
         let (gpu, cp) = self.arena.pending();
         format!(
-            "NFRAME LIVE imports={} import_bytes={} import_fails={} hook_calls={} hook_cached={} hook_slow={} hook_slow_us={} hook_catch_up_waits={} hook_catch_up_us={} {}={} {}={} {}={} unknown_writer={} hook_waits={} hook_wait_ms={} {}={} pending_gpu_writes={gpu} pending_cp_words={cp} world_takes=0 world_contended=0 world_wait_ms=0 world_wait_max_us=0 copy_book_takes={} import_snapshots={} import_snapshot_bytes={} import_code_pages={} import_mixed_protection={}",
+            "NFRAME LIVE imports={} import_bytes={} import_fails={} hook_calls={} hook_cached={} hook_slow={} hook_slow_us={} hook_catch_up_waits={} hook_catch_up_us={} {}={} {}={} {}={} unknown_writer={} hook_waits={} hook_wait_ms={} {}={} pending_gpu_writes={gpu} pending_cp_words={cp} world_takes=0 world_contended=0 world_wait_ms=0 world_wait_max_us=0 copy_book_takes={} import_snapshots={} import_snapshot_bytes={} import_code_pages={} import_mixed_protection={} gpu_read_of_pending_cp_effect={}",
             VK_COUNTS.imports.load(Ordering::Relaxed),
             VK_COUNTS.import_bytes.load(Ordering::Relaxed),
             VK_COUNTS.import_fails.load(Ordering::Relaxed),
@@ -3270,6 +3341,7 @@ impl Hooks {
             VK_COUNTS.snapshot_bytes.load(Ordering::Relaxed),
             VK_COUNTS.refused_code.load(Ordering::Relaxed),
             VK_COUNTS.refused_mixed.load(Ordering::Relaxed),
+            self.arena.cp_effect_reads_total.load(Ordering::Relaxed),
         )
     }
 }
@@ -4149,6 +4221,85 @@ mod tests {
         r.fake.complete_all();
         r.spine.step(std::time::Instant::now());
         assert!(!r.spine.cpu_effect_over(r.slot, &[(w, 0)]));
+    }
+
+    // ---- ex3refuse: gpu_read_of_pending_cp_effect and write_history_full, as the live queue names them ----
+
+    #[test]
+    fn live_gpu_read_over_a_pending_cp_effect_is_refused_by_name_and_counted_once() {
+        use super::super::submit::pending::GPU_READ_OF_PENDING_CP_EFFECT as NAME;
+        let r = Rig::new(true);
+        let (w, other) = (BASE + 0x2000, BASE + 0x3000);
+        let qa = QueueArena::new(&r.arena, &r.spine, r.slot);
+        let range = |base, len| GuestRange { base, len };
+        // Nothing pending: every range is located as before.
+        assert!(qa.locate(range(w, 0x100)).is_ok());
+        r.spine.release(r.slot, vec![Effect::Label { addr: w, value: 5, wide: false }]).unwrap();
+        // A binding that meets the label's dword, an index range that ends in it, an argument that is it: refused by name.
+        assert_eq!(qa.locate(range(w - 0x40, 0x41)).err(), Some(NAME));
+        assert_eq!(qa.locate(range(w, 4)).err(), Some(NAME));
+        assert_eq!(qa.locate(range(w + 3, 0x100)).err(), Some(NAME));
+        // Must change nothing: ranges beside the dword, and another page, are located; the CP's own stream write is not a read.
+        assert!(qa.locate(range(w + 4, 0x100)).is_ok());
+        assert!(qa.locate(range(w - 0x40, 0x40)).is_ok());
+        assert!(qa.locate(range(other, 0x100)).is_ok());
+        assert!(r.queue.locate(range(w, 4)).is_ok());
+        // The skip list names the three refusals once.
+        let mut skips = crate::gpu::native_frame::Skips::default();
+        r.queue.end_submission(&mut skips);
+        assert_eq!(skips.count(NAME), 3);
+        r.queue.end_submission(&mut skips);
+        assert_eq!(skips.count(NAME), 3);
+        assert_eq!(skips.count(super::super::submit::pending::WRITE_HISTORY_FULL), 0);
+        // Written: located again.
+        r.spine.end_submission(r.slot, 1, true).unwrap();
+        r.fake.complete_all();
+        r.spine.step(std::time::Instant::now());
+        assert!(qa.locate(range(w, 4)).is_ok());
+    }
+
+    #[test]
+    fn live_cpu_words_the_stream_also_wrote_do_not_refuse_their_own_queue() {
+        use super::super::submit::pending::GPU_READ_OF_PENDING_CP_EFFECT as NAME;
+        let r = Rig::new(true);
+        let w = BASE + 0x2000;
+        r.queue.rec.lock().buffer_use(r.buf(BASE + 0x1000, 0x80), Use::Write);
+        r.spine.release(r.slot, vec![Effect::Label { addr: w, value: 5, wide: false }]).unwrap();
+        // A word to the label's address: the CPU effect stays its writer and the stream also writes it.
+        let batch = r.spine.write_words(r.slot, vec![(w, 7)], None).unwrap().unwrap();
+        r.queue.cpu_words(&[(w, 7)], batch, true).unwrap();
+        let own = QueueArena::new(&r.arena, &r.spine, r.slot);
+        // (The label at the same address is written first and the word last: the stream's value is the final one.)
+        assert!(own.locate(GuestRange { base: w, len: 4 }).is_ok());
+        // The label of a word the stream did not write is still refused.
+        r.spine.release(r.slot, vec![Effect::Label { addr: w + 0x80, value: 6, wide: false }]).unwrap();
+        assert_eq!(own.locate(GuestRange { base: w + 0x80, len: 4 }).err(), Some(NAME));
+        // A second word, past it, that the stream also wrote.
+        let w2 = w + 0x40;
+        let batch = r.spine.write_words(r.slot, vec![(w2, 1)], None).unwrap().unwrap();
+        r.queue.cpu_words(&[(w2, 1)], batch, true).unwrap();
+        assert!(own.locate(GuestRange { base: w2, len: 4 }).is_ok(), "the queue's own stream wrote it at its place");
+        // Another queue is not ordered by this queue's stream.
+        let c = r.spine.attach(0x77, "acb").unwrap();
+        let foreign = QueueArena::new(&r.arena, &r.spine, c);
+        assert_eq!(foreign.locate(GuestRange { base: w2, len: 4 }).err(), Some(NAME));
+    }
+
+    #[test]
+    fn live_a_full_write_history_is_named_in_the_skip_list() {
+        use super::super::submit::pending::WRITE_HISTORY_FULL as NAME;
+        let r = Rig::new(true);
+        r.spine.release(r.slot, vec![Effect::Label { addr: BASE + 0x2000, value: 1, wide: false }]).unwrap();
+        let words: Vec<(u64, u32)> = (0..(1u64 << 18) + 2).map(|i| (BASE + 0x100_0000 + 4 * i, 1)).collect();
+        r.spine.write_words(r.slot, words, None).unwrap();
+        r.spine.end_submission(r.slot, 1, true).unwrap();
+        r.fake.complete_all();
+        r.spine.step(std::time::Instant::now());
+        let mut skips = crate::gpu::native_frame::Skips::default();
+        r.queue.end_submission(&mut skips);
+        assert_eq!(skips.count(NAME), 3, "the label's address and two words did not fit");
+        r.queue.end_submission(&mut skips);
+        assert_eq!(skips.count(NAME), 3, "named once");
     }
 
     // ---- must change nothing: native options off ----

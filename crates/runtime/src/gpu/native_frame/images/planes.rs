@@ -86,6 +86,35 @@ pub(super) fn pending_after_meta_clear(pending: &[String], dropped: &[&str], who
     pending.iter().filter(|n| !dropped.contains(&n.as_str()) && !(whole && n.as_str() == name::CARRY_INCOMPLETE)).cloned().collect()
 }
 
+/// The fill a metadata bind clears, and the slices the clear covers (None: the whole image). A target bound to slices
+/// `slice..slice + count` of an array of `layers` slices whose metadata is `size` bytes from `lo`: addrlib sizes DCC and HTILE as
+/// the bytes of one slice times the slices (Gfx10Lib `HwlComputeDccInfo`, `HwlComputeHtileInfo`), each slice in its own run. The
+/// whole extent is looked up first (`Pending::find`); on a partial find the run of the bound slices (`slice_run`) is looked up, and
+/// a fill that holds all of it clears those slices only. When anything was found the whole extent is taken, so a later bind never
+/// sees it: a bind of writable metadata may overwrite any byte in it. Cost per bind: two interval lookups and one take over the
+/// pending fills (a short list), no allocation, no device work.
+pub(super) fn fill_pick(meta: &mut metaclear::Pending, lo: u64, size: u64, layers: u32, slice: u32, count: u32) -> (metaclear::Found, Option<(u32, u32)>) {
+    let found = meta.find(lo, lo + size);
+    let mut slices = None;
+    let found = match found {
+        metaclear::Found::Partial(_) => match slice_run(lo, size, layers, slice, count) {
+            Some((slo, shi)) => match meta.find(slo, shi) {
+                metaclear::Found::Whole(f) => {
+                    slices = Some((slice, count));
+                    metaclear::Found::Whole(f)
+                }
+                _ => found,
+            },
+            None => found,
+        },
+        other => other,
+    };
+    if found != metaclear::Found::None {
+        meta.take(lo, lo + size);
+    }
+    (found, slices)
+}
+
 /// The start holes of a depth image that matter to a read of one plane: the stencil plane's contents are
 /// `target_stencil`, the depth plane's `target_depth`; the others are of the surface as a whole.
 pub(super) fn plane_holes(pending: &[String], stencil: bool) -> impl Iterator<Item = &String> {
@@ -560,30 +589,10 @@ impl NativeImages {
             }
             return;
         };
-        let (lo, hi) = (m.base, m.base + size);
-        let found = self.meta.find(lo, hi);
+        let lo = m.base;
         // A target bound to some slices of an array (a shadow map's faces are cleared and drawn one slice at a time) has the
-        // metadata of those slices cleared: addrlib sizes DCC and HTILE as the bytes of one slice times the slices
-        // (`dcc_size_chain`, `htile_size`), each slice in its own run. A fill that holds the whole run of the bound slices
-        // clears those layers of the image.
-        let mut slices: Option<(u32, u32)> = None;
-        let found = match found {
-            metaclear::Found::Partial(_) => match slice_run(lo, size, t.layers, t.slice, t.slice_count) {
-                Some((slo, shi)) => match self.meta.find(slo, shi) {
-                    metaclear::Found::Whole(f) => {
-                        slices = Some((t.slice, t.slice_count));
-                        metaclear::Found::Whole(f)
-                    }
-                    _ => found,
-                },
-                None => found,
-            },
-            other => other,
-        };
-        if found != metaclear::Found::None {
-            // A bind of writable metadata may overwrite any byte in this extent, including a pending fill after a gap.
-            self.meta.take(lo, hi);
-        }
+        // metadata of those slices cleared (`fill_pick`): the choice between the run of the bound slices and the whole image.
+        let (found, slices) = fill_pick(&mut self.meta, lo, size, t.layers, t.slice, t.slice_count);
         let f = match found {
             metaclear::Found::Whole(f) => f,
             metaclear::Found::Partial(f) => {

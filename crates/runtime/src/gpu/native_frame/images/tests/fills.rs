@@ -2,31 +2,8 @@
 use super::*;
 use crate::gpu::native_frame::metaclear::{Found, MetaFill, Pending};
 
-/// What `NativeImages::meta_clear` (planes.rs) decides for a target bound to slices `slice..slice + count` of an array of `layers`
-/// slices whose metadata is `size` bytes from `lo`: the same calls in the same order (`Pending::find`, `slice_run` on a partial
-/// find, `Pending::take` of the whole extent when anything was found). Returns the find and the slices the clear covers (None: the
-/// whole image).
-fn bind(meta: &mut Pending, lo: u64, size: u64, layers: u32, slice: u32, count: u32) -> (Found, Option<(u32, u32)>) {
-    let found = meta.find(lo, lo + size);
-    let mut slices = None;
-    let found = match found {
-        Found::Partial(_) => match slice_run(lo, size, layers, slice, count) {
-            Some((slo, shi)) => match meta.find(slo, shi) {
-                Found::Whole(f) => {
-                    slices = Some((slice, count));
-                    Found::Whole(f)
-                }
-                _ => found,
-            },
-            None => found,
-        },
-        other => other,
-    };
-    if found != Found::None {
-        meta.take(lo, lo + size);
-    }
-    (found, slices)
-}
+/// The choice `NativeImages::meta_clear` makes between the run of the bound slices and the whole image is `fill_pick` (planes.rs),
+/// called here directly: no copy of it lives in the tests.
 
 const LO: u64 = 0x10_0000;
 const PER: u64 = 0x8000;
@@ -47,23 +24,23 @@ fn two_binds_of_different_slices_add_and_a_whole_image_clear_wins() {
     let mut meta = Pending::default();
     // The game clears slice 0, binds it and draws, then clears slice 2, binds it and draws: the clears of the two binds add up.
     meta.add(LO, LO + PER, 0);
-    let (found, slices) = bind(&mut meta, LO, size, 4, 0, 1);
+    let (found, slices) = fill_pick(&mut meta, LO, size, 4, 0, 1);
     assert!(matches!(found, Found::Whole(MetaFill { lo: LO, hi, .. }) if hi == LO + PER));
     assert_eq!(slices, Some((0, 1)));
     cover(&mut covered, slices);
     assert!(meta.is_empty(), "the bind took its extent");
     meta.add(LO + 2 * PER, LO + 3 * PER, 0);
-    let (_, slices) = bind(&mut meta, LO, size, 4, 2, 1);
+    let (_, slices) = fill_pick(&mut meta, LO, size, 4, 2, 1);
     assert_eq!(slices, Some((2, 1)));
     cover(&mut covered, slices);
     assert_eq!(covered, [true, false, true, false], "slices 0 and 2 cleared, 1 and 3 untouched");
     // A bind of a run of slices clears that run (slices 1 and 2 of four), by the fills that hold the run together.
     meta.add(LO + PER, LO + 2 * PER, 0);
     meta.add(LO + 2 * PER, LO + 3 * PER, 0);
-    assert_eq!(bind(&mut meta, LO, size, 4, 1, 2).1, Some((1, 2)));
+    assert_eq!(fill_pick(&mut meta, LO, size, 4, 1, 2).1, Some((1, 2)));
     // A fill of the whole extent is a whole-image clear whatever slice the bind names (count 1 of 4, slice 3).
     meta.add(LO, LO + size, 0);
-    let (found, slices) = bind(&mut meta, LO, size, 4, 3, 1);
+    let (found, slices) = fill_pick(&mut meta, LO, size, 4, 3, 1);
     assert!(matches!(found, Found::Whole(f) if f.lo == LO && f.hi == LO + size));
     assert_eq!(slices, None, "no slice run: the clear is the whole image");
     cover(&mut covered, slices);
@@ -72,7 +49,7 @@ fn two_binds_of_different_slices_add_and_a_whole_image_clear_wins() {
     for s in 0..4u64 {
         meta.add(LO + s * PER, LO + (s + 1) * PER, 0);
     }
-    assert_eq!(bind(&mut meta, LO, size, 4, 1, 1).1, None);
+    assert_eq!(fill_pick(&mut meta, LO, size, 4, 1, 1).1, None);
 }
 
 /// Must change nothing: a bind of the whole array with only some slices filled, a run that is not a proper part of the array, a
@@ -83,23 +60,67 @@ fn a_bind_that_is_not_a_proper_run_of_slices_clears_nothing_it_cannot_prove() {
     let mut meta = Pending::default();
     meta.add(LO, LO + PER, 0);
     // The whole array bound, slice 0 filled: partial, no slice run (count == layers).
-    let (found, slices) = bind(&mut meta, LO, size, 4, 0, 4);
+    let (found, slices) = fill_pick(&mut meta, LO, size, 4, 0, 4);
     assert!(matches!(found, Found::Partial(_)) && slices.is_none());
     // Slices 0 and 1 bound but only slice 0 filled: the run of two is partial.
     meta.add(LO, LO + PER, 0);
-    let (found, slices) = bind(&mut meta, LO, size, 4, 0, 2);
+    let (found, slices) = fill_pick(&mut meta, LO, size, 4, 0, 2);
     assert!(matches!(found, Found::Partial(_)) && slices.is_none());
     // A one-layer image has no slice run: a partial fill stays partial.
     meta.add(LO, LO + PER / 2, 0);
-    assert!(matches!(bind(&mut meta, LO, PER, 1, 0, 1), (Found::Partial(_), None)));
+    assert!(matches!(fill_pick(&mut meta, LO, PER, 1, 0, 1), (Found::Partial(_), None)));
     // Two pieces with different words are not one fill.
     meta.add(LO, LO + 2 * PER, 0);
     meta.add(LO + PER, LO + 2 * PER, 7);
-    assert!(matches!(bind(&mut meta, LO, 2 * PER, 2, 0, 2), (Found::Partial(_), None)));
+    assert!(matches!(fill_pick(&mut meta, LO, 2 * PER, 2, 0, 2), (Found::Partial(_), None)));
     // No fill: nothing found, nothing taken.
-    assert_eq!(bind(&mut meta, LO, size, 4, 1, 1), (Found::None, None));
+    assert_eq!(fill_pick(&mut meta, LO, size, 4, 1, 1), (Found::None, None));
     // A bytes count the slices do not divide.
     assert_eq!(slice_run(LO, 4 * PER + 1, 4, 1, 1), None);
+}
+
+/// Every value of the bind fields reaches the pure choice as the code defines it: a count of zero, a count of the whole array, a
+/// run past the end, and a bytes count that does not divide are no slice run (the partial find stays, and is taken); a fill the
+/// bound extent does not touch is no find. Must change nothing: the fills outside the extent stay pending after a bind. Sources:
+/// addrlib `HwlComputeDccInfo` and `HwlComputeHtileInfo` (one slice's bytes times the slices).
+#[test]
+fn the_fill_pick_covers_every_form_of_the_bind_and_takes_only_its_extent() {
+    let size = 4 * PER;
+    for (slice, count) in [(0u32, 0u32), (0, 4), (1, 4), (3, 2), (4, 1), (u32::MAX, 2)] {
+        let mut meta = Pending::default();
+        meta.add(LO, LO + PER, 0);
+        let (found, slices) = fill_pick(&mut meta, LO, size, 4, slice, count);
+        assert!(matches!(found, Found::Partial(_)) && slices.is_none(), "slice {slice} count {count}");
+        assert!(meta.is_empty(), "a partial find takes its extent");
+    }
+    // The bytes of the extent do not divide by the slices: the run is unknown, the find stays partial.
+    let mut meta = Pending::default();
+    meta.add(LO, LO + PER, 0);
+    assert!(matches!(fill_pick(&mut meta, LO, 4 * PER + 2, 4, 0, 1), (Found::Partial(_), None)));
+    // Every proper run of a four-slice array is picked when its own fill is pending.
+    for (slice, count) in [(0u32, 1u32), (1, 1), (2, 1), (3, 1), (0, 2), (1, 2), (2, 2), (0, 3), (1, 3)] {
+        let mut meta = Pending::default();
+        meta.add(LO + u64::from(slice) * PER, LO + u64::from(slice + count) * PER, 0);
+        let (found, slices) = fill_pick(&mut meta, LO, size, 4, slice, count);
+        assert!(matches!(found, Found::Whole(_)));
+        assert_eq!(slices, Some((slice, count)));
+        assert!(meta.is_empty());
+    }
+    // A single-layer image is never a slice run: a whole fill is the whole image.
+    let mut meta = Pending::default();
+    meta.add(LO, LO + PER, 3);
+    let (found, slices) = fill_pick(&mut meta, LO, PER, 1, 0, 1);
+    assert!(matches!(found, Found::Whole(f) if f.word == 3) && slices.is_none());
+    // Must change nothing: fills outside the bound extent are neither found nor taken; no fill at all is no find.
+    let mut meta = Pending::default();
+    meta.add(LO + 8 * PER, LO + 9 * PER, 0);
+    meta.add(LO - PER, LO, 0);
+    assert_eq!(fill_pick(&mut meta, LO, size, 4, 1, 1), (Found::None, None));
+    assert_eq!(meta.len(), 2, "the fills beside the extent stay pending");
+    // After the bind took its extent a second bind of it finds nothing.
+    meta.add(LO, LO + size, 0);
+    assert!(matches!(fill_pick(&mut meta, LO, size, 4, 0, 1).0, Found::Whole(_)));
+    assert_eq!(fill_pick(&mut meta, LO, size, 4, 0, 1), (Found::None, None));
 }
 
 /// Two writes in a row leave no fill: the first write removes the fills it overlaps (`Pending::subtract`) and the second has none to
@@ -123,7 +144,7 @@ fn two_unknown_writes_leave_no_fill() {
     meta.subtract(LO + 0x100, LO + 0x200);
     assert_eq!(meta.len(), once);
     assert!(matches!(meta.find(LO, LO + size), Found::Partial(_)), "a hole in the fill: partial, never whole");
-    assert_eq!(bind(&mut meta, LO, size, 2, 0, 1).1, None);
+    assert_eq!(fill_pick(&mut meta, LO, size, 2, 0, 1).1, None);
     // A write after a fill that does not touch it leaves the fill whole (must change nothing).
     let mut other = Pending::default();
     other.add(LO, LO + size, 0);

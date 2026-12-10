@@ -186,8 +186,19 @@ pub mod refusal {
     /// An indirect dispatch with a start offset (COMPUTE_START_X/Y/Z not 0): Vulkan has no indirect form of vkCmdDispatchBase, so
     /// the launch cannot be made without reading the arguments (a translator workgroup-base contract is the part that clears it).
     pub const INDIRECT_DISPATCH_START_OFFSET: &str = "indirect_dispatch_start_offset";
+    /// A direct dispatch with a nonzero COMPUTE_START_X/Y/Z (sh 0xB810, 0xB814, 0xB818 in the Linux register header, which gives the
+    /// field and no more). No primary source in hand defines how START enters the thread-group id (whether the shader's
+    /// WorkgroupId / global invocation id carry it), so the dispatch is not launched by a guess. A launch needs both that definition
+    /// and compute shader objects made with `VK_SHADER_CREATE_DISPATCH_BASE_BIT_EXT` (VK_EXT_shader_object: "specifies that a
+    /// shader can be used with vkCmdDispatchBase"; the engine makes them without it). Not reached by any saved frame.
+    pub const DISPATCH_START_OFFSET_UNPROVEN: &str = "dispatch_start_offset_unproven";
     /// A SET_BASE the reader does not decode came since the last one that set the base this dispatch reads (`reader.rs`).
     pub const SET_BASE_UNKNOWN: &str = "set_base_unknown";
+}
+
+/// COMPUTE_START_X/Y/Z as the registers hold them (three words).
+fn start_of(regs: &Regs) -> [u32; 3] {
+    [regs.get(Space::Sh, REG_START_X), regs.get(Space::Sh, REG_START_X + 1), regs.get(Space::Sh, REG_START_X + 2)]
 }
 
 /// How many entries an image table has, from its base's bytes (a V#'s range check, or the length the analysis proved for a
@@ -1045,6 +1056,11 @@ impl ComputeConsumer {
         if prog.bindings.iter().any(|b| b.kind == BindKind::Image) {
             return Err(Verdict::Skip(hole::IMAGE_CONTENTS_UNPROVEN));
         }
+        // One compare of three words per dispatch (`refusal::DISPATCH_START_OFFSET_UNPROVEN`); a direct launch only, an indirect one is
+        // the arguments' (this consumer reads them in `groups`).
+        if d.indirect.is_none() && start_of(regs) != [0, 0, 0] {
+            return Err(Verdict::Skip(refusal::DISPATCH_START_OFFSET_UNPROVEN));
+        }
         let groups = self.groups(d, local)?;
         let mut resolved = Vec::with_capacity(prog.bindings.len());
         for b in &prog.bindings {
@@ -1055,7 +1071,7 @@ impl ComputeConsumer {
             return Ok(());
         }
         let user_data: Vec<u32> = (0..user_sgprs).map(|i| regs.get(Space::Sh, REG_USER_DATA + i)).collect();
-        let start = [regs.get(Space::Sh, REG_START_X), regs.get(Space::Sh, REG_START_X + 1), regs.get(Space::Sh, REG_START_X + 2)];
+        let start = start_of(regs);
         let tick = self
             .recorder
             .record(&Recording { at, program: &prog, id, user_data: &user_data, bindings: &resolved, groups, start })
@@ -1288,8 +1304,8 @@ pub trait CsGpu {
         let _ = buffer;
         Err(refusal::BUFFER_UNRESOLVED)
     }
-    /// The device address of the zero page (4 KiB of zeros: what an access outside a range reads), made and zeroed in `cb` at
-    /// the first call.
+    /// The device address of the zero page (4 KiB of zeros: what an access outside a range reads), made at the first call and zeroed in a
+    /// submission of its own that has finished when this returns (`cb` takes no part: it may never be submitted).
     fn zero_page(&mut self, cb: vk::CommandBuffer) -> Result<u64, &'static str> {
         let _ = cb;
         Err(refusal::BUFFER_UNRESOLVED)
@@ -1399,8 +1415,9 @@ enum Bound {
     /// A storage image bound one view per level from the T#'s base: the view of each level (the last repeats past the T#'s
     /// last level) and the levels, counted from the base, the program's stores are proven to write.
     Mips { res: usize, binding: u32, surfaces: Vec<Surface>, levels: Vec<u32>, words: [u32; 8] },
-    /// `border`: the border colour mapping the sampler object carries (`images::border_map`).
-    Sampler { res: usize, binding: u32, sampler: vk::Sampler, words: [u32; 4], border: Option<(u16, bool)> },
+    /// `border`: the border colour mapping the sampler object carries (`images::border_map`). `compare`: the row of the comparing
+    /// form of the S# (`compare.rs`): the sampler has `compareEnable` and the S# DEPTH_COMPARE_FUNC as its `compareOp`.
+    Sampler { res: usize, binding: u32, sampler: vk::Sampler, words: [u32; 4], border: Option<(u16, bool)>, compare: bool },
     /// An image table of a bindless program: `binding` is the array its entries are elements of; each usable entry has
     /// its surface, the others their reason (index, why, T# base) for the refusal ring's notes.
     Table { res: usize, binding: u32, spec: ResSpec, entries: Vec<(u32, [u32; 8], Surface)>, failed: Vec<(u32, String, u64)>, len: u32, classed: Option<[u32; 3]>, over: u32 },
@@ -1527,8 +1544,8 @@ pub fn spec_fits(want: ResSpec, have: ResSpec) -> bool {
     };
     // The depth flag is the code's: a program that samples the image with a depth comparison has it set (`wholeset::image_choices`),
     // and a T#'s own spec (`image_spec`) never does, since no field of a T# says how the code samples it. A dispatch whose program
-    // compares through a sampler is the named refusal of its slot (`compare_sampler`, `refusal::BINDING_UNSUPPORTED`) before it gets here,
-    // and the image store reads the image as a depth format for the use (`ImageUses::compared`).
+    // compares through a sampler binds the comparing form of its S# (`compare.rs`), and the image store reads the image as a depth
+    // format for the use (`ImageUses::compared`).
     let depth_ok = |want: bool, have: bool| want == have || (want && !have);
     match (want, have) {
         (ResSpec::Image { dim, class: NumClass::Any, depth }, ResSpec::Image { dim: d, depth: dp, .. }) => dim == d && depth_ok(depth, dp),
@@ -1776,6 +1793,8 @@ pub struct Analysed {
     pub mimg: std::collections::BTreeMap<usize, rdna::translate::MimgFacts>,
     /// The plain image resources that take the class of their bound T# (`rdna::translate::class_agnostic_images`), ascending.
     pub class_agnostic: Vec<usize>,
+    /// The (image, sampler) resource pairs of the program's depth-comparing samples (`compare::compare_pairs`), ascending.
+    pub compare_pairs: Vec<(usize, usize)>,
 }
 
 /// The most jobs of one command (one for each of its resources and loads).
@@ -1906,7 +1925,8 @@ impl SeamCompute {
             let fmt = rdna::translate::fmtplan::format_plan(&insts, &plan, false);
             let mimg = rdna::translate::mimg_facts(&insts, &plan);
             let class_agnostic = rdna::translate::class_agnostic_images(&insts, &plan);
-            return Ok(Arc::new(Analysed { plan, image_uses, fetches, order_matters, fill, copy, unbounded_store, store_levels, stores, fmt, mimg, class_agnostic }));
+            let compare_pairs = compare::compare_pairs(&insts, &plan);
+            return Ok(Arc::new(Analysed { plan, image_uses, fetches, order_matters, fill, copy, unbounded_store, store_levels, stores, fmt, mimg, class_agnostic, compare_pairs }));
         }
         Err(if read_any { refusal::PGM_HASH_DIFFERS } else { refusal::PGM_UNREADABLE })
     }
@@ -2121,13 +2141,14 @@ impl SeamCompute {
         // The launch: direct groups, or the arguments. Arguments the device cannot use as they are (thread
         // dimensions, a start offset) are read as guest words: the CPU view, or what the walk read back of a
         // range a shader wrote.
-        let start = [regs.get(Space::Sh, REG_START_X), regs.get(Space::Sh, REG_START_X + 1), regs.get(Space::Sh, REG_START_X + 2)];
+        let start = start_of(regs);
         let thread_dims = d.initiator & INITIATOR_USE_THREAD_DIMENSIONS != 0;
         let mut args: Option<BufRef> = None;
         // Pages of the arguments the CPU rewrote between reads: this submission's version goes on the device before the launch.
         let mut args_pages: Vec<(u64, u32)> = Vec::new();
         let mut whole_threads = true;
         let mut groups = match (d.groups, d.indirect) {
+            (Some(_), None) if start != [0, 0, 0] => return Err(Why::new(refusal::DISPATCH_START_OFFSET_UNPROVEN)),
             (Some(g), None) => g,
             (None, Some(r)) => {
                 // An image's bytes the arguments lie in are put in the arena first (the args job reads them there).
@@ -2296,14 +2317,10 @@ impl SeamCompute {
             #[cfg(feature = "live5-timing")]
             super::live5time::mark(super::live5time::Part::DResDesc);
             let slot = slots.res.iter().find(|s| s.res as usize == i).ok_or(Why::new(refusal::SLOT_MISSING))?;
-            // `--run-all` stand-ins for a binding the lowering made that a dispatch cannot fill: the Vulkan descriptor the shader
-            // declares for the slot, with the resource made from the descriptor's decoded fields. `image_alt` stays refused.
-            let mut stand_binding: Option<&'static str> = None;
-            if let Some(n) = slot.unsupported {
-                if !(run_all && n == "compare_sampler") {
-                    return Err(Why::named(refusal::BINDING_UNSUPPORTED, n, at.packet));
-                }
-                stand_binding = Some(n);
+            // A binding the lowering made that a dispatch cannot fill is refused by its name. The comparing form of a sampler
+            // (`compare_sampler`) is bound where the program has a depth-comparing sample through it (`compare.rs`).
+            if let Some(n) = compare::unsupported(&slots, i, &analysed.compare_pairs) {
+                return Err(Why::named(refusal::BINDING_UNSUPPORTED, n, at.packet));
             }
             let mut w = [0u32; 8];
             let mut gpu_words: Vec<Src> = Vec::new();
@@ -2326,6 +2343,10 @@ impl SeamCompute {
                 let first = gpu_words.iter().find_map(|s| if let Src::Chain(c) = s { Some(c.base) } else { None }).unwrap_or(0);
                 if res.kind == ResKind::Global {
                     return Err(Why::at(refusal::DESC_GPU_GLOBAL_POINTER, first));
+                }
+                // The resolver looks an S# up for the plain use; its comparing form has no job (`compare.rs`).
+                if let Some(n) = compare::gpu_refusal(&slots, i) {
+                    return Err(Why::named(refusal::BINDING_UNSUPPORTED, n, first));
                 }
                 // A formatted access through it: the card's unit needs the format on the CPU, and the device-resolved V# has none.
                 if res.formatted {
@@ -2642,14 +2663,11 @@ impl SeamCompute {
                 }
                 ResKind::Sampler => {
                     let s = [w[0], w[1], w[2], w[3]];
-                    let sampler = if stand_binding == Some("compare_sampler") {
-                        // The S# bound as a comparing sampler (Vulkan `compareEnable`), the form the shader declares for the slot.
-                        cx.images.sampler_compare_stand_in(&s)
-                    } else {
-                        cx.images.sampler(&s)
+                    // One bound sampler for each row of the S# the program has: the plain form, the comparing form, or both.
+                    for row in compare::sampler_rows(&slots, i) {
+                        let sampler = compare::sampler_of(&mut *cx.images, &s, row.compare, None).map_err(|n| Why::named(refusal::SAMPLER_UNRESOLVED, n, at.packet))?;
+                        bound.push(Bound::Sampler { res: i, binding: row.binding, sampler, words: s, border: None, compare: row.compare });
                     }
-                    .map_err(|n| Why::named(refusal::SAMPLER_UNRESOLVED, n, at.packet))?;
-                    bound.push(Bound::Sampler { res: i, binding: slot.binding, sampler, words: s, border: None });
                 }
                 ResKind::ImageTable => {
                     // The entries of the table, each a view of the table's one kind (the stored program's spec) or the null
@@ -2763,8 +2781,8 @@ impl SeamCompute {
                 jobs[ji] = Job::sampler_mapped(words, out, binding, t.as_ref());
             }
             for k in 0..bound.len() {
-                let (res, words, binding) = match &bound[k] {
-                    Bound::Sampler { res, words, binding, .. } => (*res, *words, *binding),
+                let (res, words, binding, compare) = match &bound[k] {
+                    Bound::Sampler { res, words, binding, compare, .. } => (*res, *words, *binding, *compare),
                     _ => continue,
                 };
                 let named = |n: &'static str| Why::named(refusal::SAMPLER_UNRESOLVED, n, at.packet);
@@ -2795,7 +2813,7 @@ impl SeamCompute {
                         _ => return Err(Why::at(super::draw::refusal::SAMPLER_BORDER_FIXED_LAYOUT, at.packet)),
                     };
                     if map.is_some() {
-                        let made = cx.images.sampler_compare(&words, false, super::images::SampleUses { border_dst_sel: map, ..Default::default() }).map_err(named)?;
+                        let made = compare::sampler_of(&mut *cx.images, &words, compare, map).map_err(named)?;
                         if let Bound::Sampler { sampler, border, .. } = &mut bound[k] {
                             *sampler = made;
                             *border = map;
@@ -2809,24 +2827,25 @@ impl SeamCompute {
                     if let Some(&(_, s)) = made.iter().find(|(x, _)| *x == m) {
                         return Ok(s);
                     }
-                    let s = if m.is_some() {
-                        images.sampler_compare(&words, false, super::images::SampleUses { border_dst_sel: m, ..Default::default() })
-                    } else {
-                        images.sampler(&words)
-                    }
-                    .map_err(named)?;
-                    pair_samplers.push((binding, s, Key::ssharp(&words, false, m)));
+                    let s = compare::sampler_of(images, &words, compare, m).map_err(named)?;
+                    pair_samplers.push((binding, s, Key::ssharp(&words, compare, m)));
                     made.push((m, pair_samplers.len() - 1));
                     Ok(pair_samplers.len() - 1)
                 };
                 for (pk, &(img, _)) in pairs.iter().enumerate().filter(|(_, p)| p.1 == res) {
-                    let row = tr::pair_row_offset(plan, &pairs, pk) as usize;
-                    if plan.resources.get(img).is_some_and(|r| r.kind == ResKind::ImageTable) {
+                    // The comparing form's dwords of a pair are the second half of its row (`pair_block_offset`); a pair no depth-comparing
+                    // sample uses has none to fill.
+                    if compare && !analysed.compare_pairs.contains(&(img, res)) {
+                        continue;
+                    }
+                    let table = plan.resources.get(img).is_some_and(|r| r.kind == ResKind::ImageTable);
+                    let row = tr::pair_row_offset(plan, &pairs, pk) as usize + compare::pair_row_shift(compare, table);
+                    if table {
                         // One dword for each entry of the table: the unmapped sampler for an entry with no T# (its image is the null slot),
                         // the entry's own mapping otherwise. A table the device resolves has no T# the CPU knows: the border must need none.
                         let trow = tr::bind_info_offset(plan) as usize + tr::BIND_INFO_DWORDS as usize * img;
                         let (n, over) = (block[trow + tr::TABLE_ROW_LEN as usize] as usize, block[trow + tr::TABLE_ROW_OVERFLOW as usize] as usize);
-                        let col = tr::table_pair_over_column(&pairs, pk, false) as usize;
+                        let col = tr::table_pair_over_column(&pairs, pk, compare) as usize;
                         let at_of = |e: usize| if e < tr::IMAGE_TABLE_LEN as usize { row + e } else { over + col * (n - tr::IMAGE_TABLE_LEN as usize) + (e - tr::IMAGE_TABLE_LEN as usize) };
                         let entries = bound.iter().find_map(|b| match b {
                             Bound::Table { res: r, entries, .. } if *r == img => Some(entries),
@@ -2853,6 +2872,8 @@ impl SeamCompute {
                 }
             }
         }
+        // The views a depth-comparing sample reads (`compare.rs`): the draw lane's checks, per dispatch a few compares for each pair.
+        compare::check_views(&analysed.compare_pairs, &slots, &bound, &mut *cx.images)?;
         // A default build binds no watchdog: a program whose translation has one is refused by name.
         #[cfg(not(feature = "loop-watchdog"))]
         if slots.watchdog.is_some() {
@@ -2983,12 +3004,13 @@ impl SeamCompute {
                         }
                         block[bind_at + tr::BIND_INFO_DWORDS as usize * res] = slot.index;
                     }
-                    Bound::Sampler { res, binding, sampler, words, border } => {
-                        let slot = self.gpu.slot_sampler(*sampler, Key::ssharp(words, false, *border)).map_err(Why::new)?;
+                    Bound::Sampler { res, binding, sampler, words, border, compare } => {
+                        let slot = self.gpu.slot_sampler(*sampler, Key::ssharp(words, *compare, *border)).map_err(Why::new)?;
                         if slot.binding != *binding {
                             return Err(Why::new(super::bindless::BINDING_DIFFERS));
                         }
-                        block[bind_at + tr::BIND_INFO_DWORDS as usize * res] = slot.index;
+                        // The comparing form's index is the bind row's second dword (`Translator::sampler_value`).
+                        block[bind_at + tr::BIND_INFO_DWORDS as usize * res + usize::from(*compare)] = slot.index;
                     }
                     Bound::Table { res, binding, entries, failed, len, classed, over, .. } => {
                         let at_table = tr::table_block_offset(plan) as usize + tr::IMAGE_TABLE_LEN as usize * tr::table_slot(plan, *res) as usize;
@@ -3550,6 +3572,37 @@ impl Drop for VkGpu {
     }
 }
 
+/// Zeroes the zero page (`ZERO_PAGE_BYTES` of `buffer`) in a submission of its own and waits for it, once, when the page is made. A page whose
+/// fill sat in the first command buffer that asked for it would stay unfilled if that buffer were never submitted (a recorder torn down, a frame
+/// given up) and would not be ordered before a batch of another queue that reads it first. Here the page is complete before any command buffer
+/// can name its address, so every later read, on any queue, finds zeros (Vulkan, `vkCmdFillBuffer`: a transfer write; the barrier makes it
+/// visible to every later read, synchronization2 `VkMemoryBarrier2` TRANSFER_WRITE to MEMORY_READ, and the fence wait orders the submissions that
+/// follow). Cost: once per `VkGpu`, one small submission and a wait; nothing per frame, per dispatch or per submission after it.
+fn fill_zero_once(buffer: vk::Buffer) -> Result<(), String> {
+    let c = crate::gpu::vk::ctx();
+    unsafe {
+        let pool = c.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family).flags(vk::CommandPoolCreateFlags::TRANSIENT), None).map_err(|e| e.to_string())?;
+        let done = (|| -> Result<(), String> {
+            let cb = c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).map_err(|e| e.to_string())?[0];
+            c.device.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(|e| e.to_string())?;
+            let mb = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .dst_access_mask(vk::AccessFlags2::MEMORY_READ)];
+            c.device.cmd_fill_buffer(cb, buffer, 0, ZERO_PAGE_BYTES, 0);
+            c.device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&mb));
+            c.device.end_command_buffer(cb).map_err(|e| e.to_string())?;
+            let fence = c.device.create_fence(&vk::FenceCreateInfo::default(), None).map_err(|e| e.to_string())?;
+            let waited = c.submit(cb, &[], &[], fence).and_then(|()| c.device.wait_for_fences(&[fence], true, 120_000_000_000).map_err(|e| e.to_string()));
+            c.device.destroy_fence(fence, None);
+            waited
+        })();
+        c.device.destroy_command_pool(pool, None);
+        done
+    }
+}
+
 impl CsGpu for VkGpu {
     fn max_group_count(&self) -> [u32; 3] {
         crate::gpu::vk::ctx().limits.max_compute_work_group_count
@@ -3726,27 +3779,20 @@ impl CsGpu for VkGpu {
     }
 
     fn zero_page(&mut self, cb: vk::CommandBuffer) -> Result<u64, &'static str> {
+        // (The caller's command buffer takes no part: it may never be submitted, or be submitted after another queue's batch that reads.)
+        let _ = cb;
         if let Some((_, _, a)) = self.zero {
             return Ok(a);
         }
         let c = crate::gpu::vk::ctx();
         let (b, m, a) = c.device_buffer_addressed(ZERO_PAGE_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST).map_err(|_| refusal::BUFFER_UNRESOLVED)?;
-        if a == 0 {
+        let filled = a != 0 && fill_zero_once(b).is_ok();
+        if !filled {
             unsafe {
                 c.device.destroy_buffer(b, None);
                 c.device.free_memory(m, None);
             }
             return Err(refusal::BUFFER_UNRESOLVED);
-        }
-        // Zeroed in the stream, visible to every later read (the dispatch reads it through its address).
-        let mb = [vk::MemoryBarrier2::default()
-            .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
-            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-            .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-            .dst_access_mask(vk::AccessFlags2::MEMORY_READ)];
-        unsafe {
-            c.device.cmd_fill_buffer(cb, b, 0, ZERO_PAGE_BYTES, 0);
-            c.device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&mb));
         }
         self.zero = Some((b, m, a));
         Ok(a)
@@ -3884,5 +3930,8 @@ fn dispatch_reach(fetches: Option<&Vec<super::images::Fetch>>, plan: &Plan, word
     })
 }
 
+mod compare;
+#[cfg(test)]
+mod compare_tests;
 mod survey;
 mod teardown;

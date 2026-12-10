@@ -847,3 +847,7 @@ mod compute_tests;
 mod source_wall;
 #[cfg(test)]
 mod fmtbuf_device_tests;
+#[cfg(test)]
+mod live_window_tests;
+#[cfg(test)]
+mod fixedbuf_tests;

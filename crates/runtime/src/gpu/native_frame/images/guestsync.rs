@@ -13,6 +13,12 @@
 //! bounds, so an image made during the frame is found as one the save names is; the save's hole list is one more input (a hole base
 //! no image covers is `image_guest_layout_unknown`, or `image_guest_bytes_compressed` for DCC and HTILE: no image, so no plain contents).
 //!
+//! A depth surface gives the depth plane's guest bytes (`guest_plane`: Z_16 and Z_32_FLOAT texels, the depth aspect copied unconverted, in the
+//! depth plane's own swizzle layout; `image_guest_depth_plane_served`); the stencil plane is separate memory and stays refused by name. A
+//! compressed surface with newer buffer writes over only part of a layer is merged piecewise like an uncompressed one
+//! (`image_guest_bytes_compressed_merged`). Cost: a sync of a depth or merged layer is the colour sync's, plus one `guest_plane` match per layer
+//! judged; counts are added only when the census tool asked.
+//!
 //! A DCC or HTILE surface (`Entry::compressed`) whose newest bytes are the engine's image is given like an uncompressed one: the engine
 //! keeps no compression, its image holds the plain contents, and a reader gets them in the guest layout (`image_guest_bytes_compressed_as_plain`
 //! counts the layers; best evidence, G391: PAL and Mesa decompress before raw access, the DCC encoding is not public). Cost: the same as
@@ -58,6 +64,10 @@ pub(super) struct Counts {
     verdicts: [std::cell::Cell<u64>; 3],
     /// The layers of compressed surfaces (`Entry::compressed`) a sync gave as plain guest-layout bytes (`image_guest_bytes_compressed_as_plain`).
     plain: std::cell::Cell<u64>,
+    /// The layers of compressed surfaces a sync gave in part only, the rest being newer buffer writes' (`image_guest_bytes_compressed_merged`).
+    merged: std::cell::Cell<u64>,
+    /// The layers of depth surfaces a sync gave as the depth plane's plain guest bytes (`image_guest_depth_plane_served`).
+    depth: std::cell::Cell<u64>,
 }
 
 impl Counts {
@@ -76,11 +86,23 @@ impl Counts {
             c.set(0);
         }
         self.plain.set(0);
+        self.merged.set(0);
+        self.depth.set(0);
     }
 
     /// The layers a sync gave as plain bytes of compressed surfaces this frame (the census row `image_guest_bytes_compressed_as_plain`).
     pub(super) fn plain(&self) -> u64 {
         self.plain.get()
+    }
+
+    /// The layers of compressed surfaces a sync gave merged with newer buffer writes this frame (the census row `image_guest_bytes_compressed_merged`).
+    pub(super) fn merged(&self) -> u64 {
+        self.merged.get()
+    }
+
+    /// The layers of depth surfaces a sync gave as the depth plane's guest bytes this frame (the census row `image_guest_depth_plane_served`).
+    pub(super) fn depth(&self) -> u64 {
+        self.depth.get()
     }
 
     /// Whether the counts are kept this frame.
@@ -115,6 +137,28 @@ fn owned_parts(range: GuestRange, theirs: &[(u64, u64)]) -> Vec<(u64, u64)> {
         mine.push((at - range.base, range.len));
     }
     mine
+}
+
+/// The aspect of a surface's image whose texels its guest layout describes, with the guest bytes of one texel of it; None when the engine gives
+/// no guest bytes of the surface's image. A colour image: its colour aspect and the format's texel. A depth image (`Made::Depth`, or an image of
+/// a depth format): the depth aspect, whose texel Vulkan fixes (spec, "Buffer and Image Addressing", depth/stencil aspect copies: the depth aspect of
+/// `D16_UNORM` and `D16_UNORM_S8_UINT` is a 16-bit unorm, that of `D32_SFLOAT` and `D32_SFLOAT_S8_UINT` a 32-bit float, tightly packed), so the
+/// copy to a buffer gives the console's Z_16 and Z_32_FLOAT texels unconverted. The stencil plane is memory of its own (`Entry::stencil`: its base,
+/// its swizzle mode) and is not served: no write of the stencil aspect is recorded apart from the depth image's (`WriteLedger` has no planes), so
+/// which bytes of it are newest is not proven (`image_guest_depth_unserved`). Any other depth format (a packed 24-bit depth, a stencil-only
+/// image) has no guest layout of the console's depth formats: None.
+fn guest_plane(e: &Entry) -> Option<(vk::ImageAspectFlags, u32)> {
+    if e.made != Made::Depth && !e.aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL) {
+        return Some((vk::ImageAspectFlags::COLOR, old::texel_bytes(e.format)));
+    }
+    if !e.aspect.contains(vk::ImageAspectFlags::DEPTH) {
+        return None;
+    }
+    match e.format {
+        vk::Format::D16_UNORM | vk::Format::D16_UNORM_S8_UINT => Some((vk::ImageAspectFlags::DEPTH, 2)),
+        vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT => Some((vk::ImageAspectFlags::DEPTH, 4)),
+        _ => None,
+    }
 }
 
 /// The geometry of a surface's layers: (first byte, bytes of a layer, layers).
@@ -230,16 +274,14 @@ impl NativeImages {
         // contents; the DCC block encoding is not public, so the console's compressed bytes are not made. A recorded decompress or any buffer
         // write that covers the layer leaves the arena's bytes the memory's (the checks above). Contents nothing proved stay refused below
         // (`ledger.unproven`: the frame-start hole is a named hole until a command wrote every texel).
-        // What stays refused here: buffer writes newer than the image's over only part of the layer. Those bytes are the game's own writes over
-        // the compressed memory, which cannot be said to be plain, so the layer is no mix of the image's plain bytes and them.
-        if e.compressed() && !arena.gpu_written_none_newer(lr, stamp) {
-            return Verdict::Refuse(name::IMAGE_GUEST_BYTES_COMPRESSED);
-        }
-        if e.made == Made::Depth || e.aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL) {
-            return Verdict::Refuse(name::IMAGE_GUEST_DEPTH_UNSERVED);
-        }
+        // Buffer writes newer than the image's over only part of the layer: the same piecewise merge an uncompressed surface gets (the image's plain
+        // bytes outside the written parts, the buffer's bytes inside them: `sync_to_arena_of` writes only the first), counted
+        // `image_guest_bytes_compressed_merged`. Best evidence, G391: the buffer's bytes are the game's own writes over the memory, the newest by
+        // the stamps, and the engine never writes them; the image's plain bytes are what a raw reader of the rest means to see (as above).
+        // A depth surface (HTILE or not) gives the depth plane's plain texels by the same rule (`guest_plane`); a stencil plane is not one of them.
+        let Some((_, plane_bytes)) = guest_plane(e) else { return Verdict::Refuse(name::IMAGE_GUEST_DEPTH_UNSERVED) };
         let Ok(layout) = &e.layout else { return Verdict::Refuse(name::IMAGE_GUEST_LAYOUT_UNKNOWN) };
-        if u64::from(old::texel_bytes(e.format)) != 1u64 << layout.elem_log2 {
+        if u64::from(plane_bytes) != 1u64 << layout.elem_log2 {
             return Verdict::Refuse(name::IMAGE_GUEST_FORMAT);
         }
         // Contents the image holds must be proven (a command that ran wrote them, or the save does), as for any read of them.
@@ -277,17 +319,20 @@ impl NativeImages {
                 return None;
             }
             if self.over(b, b + 1).is_empty() {
-                return Some(Self::uncovered_name(arena, b));
+                return Some(self.uncovered_name(arena, b));
             }
             from = b.checked_add(1)?;
         }
         None
     }
 
-    /// The refusal for the GPU-image memory at `b` that no surface of the store covers.
-    fn uncovered_name(arena: &dyn Arena, b: u64) -> &'static str {
+    /// The refusal for the GPU-image memory at `b` that no surface of the store covers. The base of a depth image's stencil plane (`stencil_of`)
+    /// is not covered by the depth plane's range: the plane has its layout (R8 in `stencil_sw_mode`) but its newest bytes are not proven (see
+    /// `guest_plane`), so it is named `image_guest_depth_unserved`, not a layout nobody knows.
+    fn uncovered_name(&self, arena: &dyn Arena, b: u64) -> &'static str {
         match arena.save_hole_at(b) {
             Some("target_dcc" | "target_htile") => name::IMAGE_GUEST_BYTES_COMPRESSED,
+            _ if self.stencil_of.contains_key(&b) => name::IMAGE_GUEST_DEPTH_UNSERVED,
             _ => name::IMAGE_GUEST_LAYOUT_UNKNOWN,
         }
     }
@@ -446,6 +491,10 @@ impl NativeImages {
             aspect: vk::ImageAspectFlags,
             base: u64,
             first_layer: bool,
+            /// The aspect whose texels the guest layout describes (`guest_plane`): the copy's aspect.
+            plane: vk::ImageAspectFlags,
+            /// The layers given in part only (newer buffer writes hold the rest) of a compressed surface.
+            merged: u64,
             /// Per layer: the arena range, its buffer, and per mip the region and the kernel's words.
             /// (A layer whose bytes a newer buffer write holds in places is given in the parts the image owns: one set of words per part.)
             layers: Vec<(GuestRange, BufRef, Vec<(Region, Vec<[u32; 28]>)>)>,
@@ -456,6 +505,8 @@ impl NativeImages {
             let e = &self.surfaces[base];
             let (lo, ss, _) = geometry(e).expect("a surface with a layer owed has a geometry");
             let Ok(layout) = &e.layout else { continue };
+            let plane = guest_plane(e).map_or(vk::ImageAspectFlags::COLOR, |p| p.0);
+            let mut merged = 0u64;
             let mut layers = Vec::new();
             for &l in owed {
                 let range = GuestRange { base: lo + u64::from(l) * ss, len: ss };
@@ -472,6 +523,7 @@ impl NativeImages {
                 if mine.is_empty() {
                     continue;
                 }
+                merged += u64::from(!theirs.is_empty() && e.compressed());
                 let mut each = Vec::new();
                 for mip in 0..mips {
                     let m = &layout.mips[mip];
@@ -483,7 +535,7 @@ impl NativeImages {
                 }
                 layers.push((range, buf, each));
             }
-            copies.push(ToSync { image: e.image, aspect: e.aspect, base: *base, first_layer: owed.first() == Some(&0), layers });
+            copies.push(ToSync { image: e.image, aspect: e.aspect, base: *base, first_layer: owed.first() == Some(&0), plane, merged, layers });
         }
         let c = ctx();
         let (staging, memory, addr) = c.device_buffer_addressed(staged, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST).map_err(|e| {
@@ -511,7 +563,7 @@ impl NativeImages {
                 .map(|(r, _)| {
                     vk::BufferImageCopy::default()
                         .buffer_offset(r.buffer_offset)
-                        .image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: r.mip, base_array_layer: r.layer, layer_count: 1 })
+                        .image_subresource(vk::ImageSubresourceLayers { aspect_mask: cp.plane, mip_level: r.mip, base_array_layer: r.layer, layer_count: 1 })
                         .image_extent(vk::Extent3D { width: r.width, height: r.height, depth: r.depth })
                 })
                 .collect();
@@ -530,7 +582,7 @@ impl NativeImages {
         let mut bytes = 0u64;
         for cp in &copies {
             n_layers += cp.layers.len() as u64;
-            self.note_plain_synced(cp.base, cp.layers.len() as u64);
+            self.note_synced_rows(cp.base, cp.layers.len() as u64, cp.merged);
             bytes += cp.layers.iter().map(|l| l.0.len).sum::<u64>();
             // The save's hole at the surface's base describes the bytes the device no longer holds there, once its first layer is the image's.
             if cp.first_layer {
@@ -543,11 +595,21 @@ impl NativeImages {
         Ok(copies.len() as u32)
     }
 
-    /// `layers` layers of the surface at `base` went out as guest bytes: a compressed surface's are counted `image_guest_bytes_compressed_as_plain`,
-    /// only when the census tool asked (one flag test, and one lookup and one add then).
-    fn note_plain_synced(&self, base: u64, layers: u64) {
-        if self.counts.on && self.surfaces.get(&base).is_some_and(|e| e.compressed()) {
-            self.counts.plain.set(self.counts.plain.get() + layers);
+    /// `layers` layers of the surface at `base` went out as guest bytes, `merged` of them in part only (newer buffer writes hold the rest): a
+    /// compressed surface's are counted `image_guest_bytes_compressed_as_plain` and its merged ones `image_guest_bytes_compressed_merged`, a depth
+    /// surface's `image_guest_depth_plane_served`; only when the census tool asked (one flag test, and one lookup and up to three adds then).
+    fn note_synced_rows(&self, base: u64, layers: u64, merged: u64) {
+        if !self.counts.on {
+            return;
+        }
+        let Some(e) = self.surfaces.get(&base) else { return };
+        let add = |c: &std::cell::Cell<u64>, n: u64| c.set(c.get() + n);
+        if e.compressed() {
+            add(&self.counts.plain, layers);
+            add(&self.counts.merged, merged);
+        }
+        if guest_plane(e).is_some_and(|p| p.0 == vk::ImageAspectFlags::DEPTH) {
+            add(&self.counts.depth, layers);
         }
     }
 
@@ -956,9 +1018,9 @@ mod tests {
     }
 
     /// What stays refused for a compressed surface, each by name: contents nothing proved (the frame-start hole until a command wrote every
-    /// texel, by the hole's own name), a layer whose bytes are in part the game's newer buffer writes (no mix of plain image bytes and bytes
-    /// written over compressed memory), a depth (HTILE) surface (the engine gives colour only: `image_guest_depth_unserved`), and the save's
-    /// DCC or HTILE memory no image covers. A plain surface is given as before (must change nothing).
+    /// texel, by the hole's own name), writes of unknown extent over the layer (no order between the two homes), and the save's DCC or HTILE
+    /// memory no image covers. A layer in part newer buffer writes is merged, as a plain surface's is (the same verdicts, either way). A plain
+    /// surface is given as before (must change nothing).
     #[test]
     fn a_compressed_surface_keeps_its_other_refusals_and_a_plain_one_is_unchanged() {
         // Written in part only (the surface is made with its frame-start hole): the unwritten part is not bytes.
@@ -977,25 +1039,36 @@ mod tests {
         assert_eq!(verdicts(&s2, &a2, ss2), vec![Verdict::Refuse(name::TEXTURE_VIEW_UNFILLED); 2]);
         done(s);
         done(s2);
-        // A buffer write newer than the image's over part of layer 0: the compressed surface is refused by compression, the plain one is given
-        // in the parts the image owns (must change nothing for it).
-        for (compressed, want) in [(true, Verdict::Refuse(name::IMAGE_GUEST_BYTES_COMPRESSED)), (false, Verdict::Image)] {
-            let (mut s, a, ss) = store(|e| e.dcc = compressed);
+        // A buffer write newer than the image's over part of layer 0 (the write's extent known): the compressed surface is given in the parts the
+        // image owns, exactly as the plain one is (the verdicts are the same whatever the flag says; must change nothing for the plain one).
+        for flag in [0, 1, 2] {
+            let (mut s, a, ss) = store(|e| {
+                e.dcc = flag == 1;
+                e.metadata = flag == 2;
+            });
             s.ledger.record_levels(BASE, 0, 2, (0, 2));
             a.w.add(BASE + ss / 4, BASE + ss / 2);
             let v = verdicts(&s, &a, ss);
-            assert_eq!(v[0], want, "compressed {compressed}");
-            assert_eq!(v[1], Verdict::Image, "compressed {compressed}: the other layer has no newer write");
+            assert_eq!(v[0], Verdict::Image, "flag {flag}");
+            assert_eq!(v[1], Verdict::Image, "flag {flag}: the other layer has no newer write");
+            let all = GuestRange { base: BASE, len: 2 * ss };
+            assert_eq!(s.guest_sync_refusal_of(&a, all), None, "flag {flag}");
+            // The parts the sync writes (`sync_to_arena_of`): the layer less the written part, the same parts for every flag.
+            let stamp = s.layer_stamp(BASE, &s.surfaces[&BASE], 0);
+            let theirs = a.gpu_written_newer_pieces(GuestRange { base: BASE, len: ss }, stamp).unwrap();
+            assert_eq!(owned_parts(GuestRange { base: BASE, len: ss }, &theirs), vec![(0, ss / 4), (ss / 2, ss)], "flag {flag}");
+            // A write over the whole layer is the arena's; a write of unknown extent leaves no order (two homes), for a compressed surface too.
+            a.w.add(BASE + ss / 2, BASE + ss);
+            a.w.add(BASE, BASE + ss / 4);
+            assert_eq!(verdicts(&s, &a, ss)[0], Verdict::Arena, "flag {flag}");
+            done(s);
+            let (mut s, _, ss) = store(|e| e.dcc = flag != 0);
+            s.ledger.record_levels(BASE, 0, 2, (0, 2));
+            let c = Stamped::new(BASE, 4 * ss as usize, Vec::new());
+            c.w.add_unbounded(BASE, BASE + 4 * ss);
+            assert_eq!(verdicts(&s, &c, ss), vec![Verdict::Refuse(name::IMAGE_TWO_HOMES); 2], "flag {flag}");
             done(s);
         }
-        // A depth surface with HTILE is a depth image: the engine gives no depth guest bytes (its own name, not compression).
-        let (mut s, a, ss) = store(|e| {
-            e.aspect = vk::ImageAspectFlags::DEPTH;
-            e.metadata = true;
-        });
-        s.ledger.record_levels(BASE, 0, 2, (0, 2));
-        assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Refuse(name::IMAGE_GUEST_DEPTH_UNSERVED); 2]);
-        done(s);
         // No image covers the save's DCC or HTILE memory: there are no plain contents to give.
         let holes = vec![(GuestRange { base: BASE, len: 1 }, "target_dcc".to_string()), (GuestRange { base: BASE + 0x40000, len: 1 }, "target_htile".to_string())];
         let s = NativeImages::new();
@@ -1019,12 +1092,12 @@ mod tests {
         let (mut s, _a, _ss) = store(|e| e.dcc = true);
         s.counts.on = false;
         assert_eq!(row(&s), None, "not asked: no row");
-        s.note_plain_synced(BASE, 2);
+        s.note_synced_rows(BASE, 2, 0);
         assert_eq!(s.counts.plain(), 0, "not asked: nothing is added");
         s.counts.on = true;
         assert_eq!(row(&s), Some(0), "asked: the row is printed with its count");
-        s.note_plain_synced(BASE, 2);
-        s.note_plain_synced(BASE, 1);
+        s.note_synced_rows(BASE, 2, 0);
+        s.note_synced_rows(BASE, 1, 0);
         assert_eq!(row(&s), Some(3));
         s.counts.new_frame();
         s.counts.on = true;
@@ -1033,8 +1106,197 @@ mod tests {
         // A plain surface adds nothing.
         let (mut s, _a, _ss) = store(|_| {});
         s.counts.on = true;
-        s.note_plain_synced(BASE, 2);
+        s.note_synced_rows(BASE, 2, 0);
         assert_eq!(row(&s), Some(0));
+        done(s);
+    }
+
+    /// The census rows `image_guest_bytes_compressed_merged` and `image_guest_depth_plane_served`: counted only when the census tool asked, from zero
+    /// each frame; merged layers only for compressed surfaces, depth layers only for depth surfaces; a plain colour surface adds nothing.
+    #[test]
+    fn the_merged_and_depth_counts_are_kept_only_when_asked_and_for_their_own_surfaces() {
+        let row = |s: &NativeImages, n: &str| s.census_names().into_iter().find(|(m, _)| *m == n).map(|(_, c)| c);
+        assert_eq!(name::IMAGE_GUEST_BYTES_COMPRESSED_MERGED, "image_guest_bytes_compressed_merged");
+        assert_eq!(name::IMAGE_GUEST_DEPTH_PLANE_SERVED, "image_guest_depth_plane_served");
+        let (mut s, _a, _ss) = store(|e| e.dcc = true);
+        s.counts.on = false;
+        s.note_synced_rows(BASE, 2, 1);
+        assert_eq!((s.counts.merged(), s.counts.depth()), (0, 0), "not asked: nothing is added");
+        assert_eq!(row(&s, name::IMAGE_GUEST_BYTES_COMPRESSED_MERGED), None);
+        s.counts.on = true;
+        s.note_synced_rows(BASE, 2, 1);
+        s.note_synced_rows(BASE, 1, 1);
+        assert_eq!((row(&s, name::IMAGE_GUEST_BYTES_COMPRESSED_MERGED), row(&s, name::IMAGE_GUEST_BYTES_COMPRESSED_AS_PLAIN), row(&s, name::IMAGE_GUEST_DEPTH_PLANE_SERVED)), (Some(2), Some(3), Some(0)));
+        s.counts.new_frame();
+        s.counts.on = true;
+        assert_eq!((s.counts.merged(), s.counts.plain()), (0, 0), "from zero each frame");
+        done(s);
+        // A depth surface, compressed or not: its layers are counted as depth; merged only when it is compressed.
+        for compressed in [false, true] {
+            let (mut s, _a, _ss) = store(|e| {
+                e.made = Made::Depth;
+                e.aspect = vk::ImageAspectFlags::DEPTH;
+                e.format = vk::Format::D32_SFLOAT;
+                e.metadata = compressed;
+            });
+            s.counts.on = true;
+            s.note_synced_rows(BASE, 2, 1);
+            assert_eq!((s.counts.depth(), s.counts.merged(), s.counts.plain()), (2, u64::from(compressed), if compressed { 2 } else { 0 }), "compressed {compressed}");
+            done(s);
+        }
+        // A plain colour surface adds nothing.
+        let (mut s, _a, _ss) = store(|_| {});
+        s.counts.on = true;
+        s.note_synced_rows(BASE, 2, 0);
+        assert_eq!((s.counts.depth(), s.counts.merged(), s.counts.plain()), (0, 0, 0));
+        done(s);
+    }
+
+    /// `guest_plane`, for each form of the surface: a colour image (the colour aspect, the format's texel), each depth format the console has
+    /// (Z_16: D16 and D16 with stencil, a 16-bit texel; Z_32_FLOAT: D32 and D32 with stencil, a 32-bit texel, both the depth aspect), and what has no
+    /// console depth layout (a packed 24-bit depth, a stencil-only image, a depth made image whose aspect has no depth) which is None.
+    #[test]
+    fn the_guest_plane_of_each_form_of_surface() {
+        let (s, _, _) = store(|_| {});
+        assert_eq!(guest_plane(&s.surfaces[&BASE]), Some((vk::ImageAspectFlags::COLOR, 4)));
+        done(s);
+        let all = vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL;
+        let forms = [
+            (vk::Format::D16_UNORM, vk::ImageAspectFlags::DEPTH, Made::Depth, Some(2)),
+            (vk::Format::D16_UNORM_S8_UINT, all, Made::Depth, Some(2)),
+            (vk::Format::D32_SFLOAT, vk::ImageAspectFlags::DEPTH, Made::Depth, Some(4)),
+            (vk::Format::D32_SFLOAT_S8_UINT, all, Made::Depth, Some(4)),
+            // The depth twin of a colour read (an image made as a texture of a depth format) is a depth image too.
+            (vk::Format::D32_SFLOAT, vk::ImageAspectFlags::DEPTH, Made::Texture, Some(4)),
+            (vk::Format::D16_UNORM, vk::ImageAspectFlags::DEPTH, Made::Texture, Some(2)),
+            (vk::Format::D24_UNORM_S8_UINT, all, Made::Depth, None),
+            (vk::Format::S8_UINT, vk::ImageAspectFlags::STENCIL, Made::Depth, None),
+            (vk::Format::S8_UINT, vk::ImageAspectFlags::STENCIL, Made::Texture, None),
+            (vk::Format::D32_SFLOAT, vk::ImageAspectFlags::STENCIL, Made::Depth, None),
+            (vk::Format::D32_SFLOAT, vk::ImageAspectFlags::COLOR, Made::Depth, None),
+        ];
+        for (format, aspect, made, want) in forms {
+            let (s, _, _) = store(|e| {
+                e.format = format;
+                e.aspect = aspect;
+                e.made = made;
+            });
+            assert_eq!(guest_plane(&s.surfaces[&BASE]).map(|p| (p.0, p.1)), want.map(|b| (vk::ImageAspectFlags::DEPTH, b)), "{format:?} {aspect:?} {made:?}");
+            done(s);
+        }
+    }
+
+    /// A depth surface whose newest bytes are the engine's image gives the depth plane's guest bytes like a colour one: the sync of the range is
+    /// owed, not refused, for each depth format with a layout of its texel (Z_32_FLOAT as D32 and D32 with stencil: 4 bytes; Z_16 as D16: 2 bytes),
+    /// with HTILE or without, with newer buffer writes over part of a layer (merged) or all of it (the arena's). What it keeps refused, by name:
+    /// a format with no console depth layout, a stencil-only image, a layout whose element is not the depth texel's, contents nothing proved. A
+    /// colour surface is judged as before (must change nothing).
+    #[test]
+    fn a_depth_surface_gives_the_depth_plane_s_guest_bytes() {
+        fn depth32(e: &mut Entry) {
+            e.made = Made::Depth;
+            e.aspect = vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL;
+            e.format = vk::Format::D32_SFLOAT_S8_UINT;
+        }
+        for (what, edit) in [
+            ("d32 with stencil", depth32 as fn(&mut Entry)),
+            ("d32", |e: &mut Entry| {
+                depth32(e);
+                e.aspect = vk::ImageAspectFlags::DEPTH;
+                e.format = vk::Format::D32_SFLOAT;
+            }),
+            ("d32 with htile", |e: &mut Entry| {
+                depth32(e);
+                e.metadata = true;
+            }),
+            ("d32 with the use's flag", |e: &mut Entry| {
+                depth32(e);
+                e.dcc = true;
+                e.saved_gpu = true;
+            }),
+            ("d32 texture twin", |e: &mut Entry| {
+                e.made = Made::Texture;
+                e.aspect = vk::ImageAspectFlags::DEPTH;
+                e.format = vk::Format::D32_SFLOAT;
+            }),
+        ] {
+            let (mut s, a, ss) = store(edit);
+            s.ledger.record_levels(BASE, 0, 2, (0, 2));
+            assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Image; 2], "{what}");
+            let all = GuestRange { base: BASE, len: 2 * ss };
+            assert_eq!(s.guest_sync_refusal_of(&a, all), None, "{what}");
+            assert!(s.guest_sync_owed_of(&a, all), "{what}: the image is newest, a sync is owed");
+            // A buffer write over part of layer 0: the layer is the image's outside it (merged); over all of it: the arena's.
+            a.w.add(BASE + ss / 4, BASE + ss / 2);
+            assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Image; 2], "{what}: merged");
+            a.w.add(BASE, BASE + ss);
+            assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Arena, Verdict::Image], "{what}: the arena's");
+            done(s);
+        }
+        // Z_16: a 16-bit layout (`layout_format(2)`) under D16, and the same layout under D32 is a format the engine does not give (the texel is not the element).
+        let l16 = layout_of(5, 14, 64, 64, 1, 2);
+        let ss16 = l16.slice_size;
+        for (format, want) in [(vk::Format::D16_UNORM, Verdict::Image), (vk::Format::D16_UNORM_S8_UINT, Verdict::Image), (vk::Format::D32_SFLOAT, Verdict::Refuse(name::IMAGE_GUEST_FORMAT))] {
+            let mut e = entry(BASE, l16.clone(), 1, 2);
+            e.made = Made::Depth;
+            e.aspect = vk::ImageAspectFlags::DEPTH;
+            e.format = format;
+            let mut s = NativeImages::new();
+            s.surf_insert(BASE, e);
+            s.ledger.record_levels(BASE, 0, 0, (0, 2));
+            let a = Stamped::new(BASE, 2 * ss16 as usize, Vec::new());
+            assert_eq!(verdicts(&s, &a, ss16), vec![want; 2], "{format:?}");
+            done(s);
+        }
+        // What stays refused, each by name: a format with no console depth layout, a stencil-only image, a depth made image with no depth aspect.
+        for (what, edit) in [
+            ("d24 with stencil", (|e: &mut Entry| {
+                e.made = Made::Depth;
+                e.aspect = vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL;
+                e.format = vk::Format::D24_UNORM_S8_UINT;
+            }) as fn(&mut Entry)),
+            ("stencil only", |e: &mut Entry| {
+                e.made = Made::Depth;
+                e.aspect = vk::ImageAspectFlags::STENCIL;
+                e.format = vk::Format::S8_UINT;
+            }),
+            ("htile d24", |e: &mut Entry| {
+                e.metadata = true;
+                e.aspect = vk::ImageAspectFlags::DEPTH;
+                e.format = vk::Format::D24_UNORM_S8_UINT;
+            }),
+        ] {
+            let (mut s, a, ss) = store(edit);
+            s.ledger.record_levels(BASE, 0, 2, (0, 2));
+            assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Refuse(name::IMAGE_GUEST_DEPTH_UNSERVED); 2], "{what}");
+            assert_eq!(s.guest_sync_refusal_of(&a, GuestRange { base: BASE, len: 2 * ss }), Some(name::IMAGE_GUEST_DEPTH_UNSERVED), "{what}");
+            done(s);
+        }
+        // Contents nothing proved (the surface was made with a hole and no command wrote it): the hole's own name, as for a colour surface.
+        let (mut s, a, ss) = store(|e| {
+            depth32(e);
+            e.metadata = true;
+            e.created_holes = true;
+        });
+        s.ledger.record_levels(BASE, 0, 1, (0, 2));
+        assert!(matches!(verdicts(&s, &a, ss)[0], Verdict::Refuse(n) if n != name::IMAGE_GUEST_DEPTH_UNSERVED && n != name::IMAGE_GUEST_BYTES_COMPRESSED));
+        done(s);
+    }
+
+    /// The base of a depth image's stencil plane (`stencil_of`) that the save names GPU-image memory is refused `image_guest_depth_unserved`
+    /// (the plane's newest bytes are not proven), not as a layout nobody knows; any other uncovered GPU base keeps its name, and one that a depth
+    /// image's range covers is the depth plane's to say (must change nothing).
+    #[test]
+    fn a_stencil_plane_base_is_named_as_unserved_not_as_unknown() {
+        let stencil = BASE + 0x40000;
+        let holes = vec![(GuestRange { base: stencil, len: 1 }, "target_stencil".to_string()), (GuestRange { base: BASE + 0x80000, len: 1 }, "gpu_image_contents".to_string())];
+        let a = Stamped::new(BASE, 0x100000, holes);
+        let r = |at: u64| GuestRange { base: at, len: 0x1000 };
+        let mut s = NativeImages::new();
+        assert_eq!(s.guest_sync_refusal_of(&a, r(stencil)), Some(name::IMAGE_GUEST_LAYOUT_UNKNOWN), "no depth image holds a plane there: as before");
+        s.stencil_of.insert(stencil, BASE);
+        assert_eq!(s.guest_sync_refusal_of(&a, r(stencil)), Some(name::IMAGE_GUEST_DEPTH_UNSERVED));
+        assert_eq!(s.guest_sync_refusal_of(&a, r(BASE + 0x80000)), Some(name::IMAGE_GUEST_LAYOUT_UNKNOWN), "another GPU base keeps its name");
         done(s);
     }
 
@@ -1180,7 +1442,8 @@ mod tests {
 
     /// Needs a device: `cargo test ... a_synced_image_equals_tile_mip_on_the_device -- --ignored`. For each source of an image's bytes (an image
     /// a recorded command wrote, and an image made from the save's GPU texels, `upload_saved`), each layout the kernel takes (thin patterned modes with mip
-    /// tails, a linear surface, 1, 2, 4, 8 and 16 byte elements, BC1) and every (mip, layer): `sync_to_arena` puts the image's bytes in the arena's
+    /// tails, a linear surface, 1, 2, 4, 8 and 16 byte elements, BC1; and the depth plane of D16, D32 and D32 with stencil images, copied through the
+    /// depth aspect) and every (mip, layer): `sync_to_arena` puts the image's bytes in the arena's
     /// device buffer byte for byte as `tile_mip` makes them from the same rows, the padding and the bytes no element owns untouched; the arena
     /// then holds the newer bytes (the recorder's stamp for the write), so a second read owes nothing; the save's hole at the base is
     /// cleared.
@@ -1205,6 +1468,9 @@ mod tests {
         let mut compared = 0u64;
         // (name, swizzle mode, guest format, Vulkan format, width, height, levels, layers, saved texels fit)
         let cases = [
+            ("d32 mode 27", 27u32, 56u16, vk::Format::D32_SFLOAT, 100u32, 70u32, 3u32, 2u32, false),
+            ("d32 with stencil mode 9", 9, 56, vk::Format::D32_SFLOAT_S8_UINT, 130, 77, 1, 3, false),
+            ("d16 mode 5", 5, 14, vk::Format::D16_UNORM, 130, 77, 2, 1, false),
             ("rgba8 mode 27", 27u32, 56u16, vk::Format::R8G8B8A8_UNORM, 100u32, 70u32, 4u32, 2u32, true),
             ("r8 mode 1", 1, 1, vk::Format::R8_UNORM, 70, 40, 1, 3, true),
             ("r16 mode 5", 5, 14, vk::Format::R16_UINT, 130, 77, 5, 1, true),
@@ -1217,9 +1483,19 @@ mod tests {
             let Ok(layout) = NativeLayout::new_evidence(&SurfaceDesc { sw_mode: sw, format: fmt, width: w, height: h, levels, slices: layers, linear_pitch: (sw == 0).then(|| w.next_multiple_of(64)) }, GAME_PIPES) else { continue };
             let ss = layout.slice_size;
             let mips = layout.mips.len() as u32;
-            assert_eq!(u64::from(old::texel_bytes(vkf)), 1u64 << layout.elem_log2, "{name}: the test's format is the layout's element");
+            let depth = old::is_depth(vkf);
+            // The depth plane's texel (`guest_plane`), or the colour format's.
+            let texel = match vkf {
+                vk::Format::D16_UNORM => 2,
+                vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT => 4,
+                f => u64::from(old::texel_bytes(f)),
+            };
+            assert_eq!(texel, 1u64 << layout.elem_log2, "{name}: the test's format is the layout's element");
+            let aspects = old::aspects(vkf);
+            let plane = if depth { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR };
             // (source of the image's bytes, compression the surface says: 0 none, 1 the use's flag, 2 the frame-start hole): the bytes given are the
-            // same plain bytes whatever the surface says (`image_guest_bytes_compressed_as_plain`).
+            // same plain bytes whatever the surface says (`image_guest_bytes_compressed_as_plain`), and a buffer write over part of layer 0 is kept
+            // whatever the surface says (`image_guest_bytes_compressed_merged`).
             for (source, flag) in [(0, 0), (1, 0), (0, 1), (0, 2), (1, 1)] {
                 if source == 1 && !saved_ok {
                     continue;
@@ -1318,13 +1594,13 @@ mod tests {
                 }
                 let dev = Dev { buf: abuf, w: written, synced: Default::default(), hole: (BASE, "gpu_image_contents"), total };
                 // Upload through the recorder (the image in TRANSFER_DST).
-                rec.image_use(image, vk::ImageAspectFlags::COLOR, Use::TransferDst);
+                rec.image_use(image, aspects, Use::TransferDst);
                 let copies: Vec<vk::BufferImageCopy> = regions
                     .iter()
                     .map(|r| {
                         vk::BufferImageCopy::default()
                             .buffer_offset(r.buffer_offset)
-                            .image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: r.mip, base_array_layer: r.layer, layer_count: 1 })
+                            .image_subresource(vk::ImageSubresourceLayers { aspect_mask: plane, mip_level: r.mip, base_array_layer: r.layer, layer_count: 1 })
                             .image_extent(vk::Extent3D { width: r.width, height: r.height, depth: r.depth })
                     })
                     .collect();
@@ -1334,20 +1610,21 @@ mod tests {
                 e.image = image;
                 e.memory = memory;
                 e.format = vkf;
+                e.aspect = aspects;
+                e.made = if depth { Made::Depth } else { Made::Texture };
                 e.width = w;
                 e.height = h;
                 e.saved_gpu = source == 1;
                 e.dcc = flag == 1;
                 e.metadata = flag == 2;
-                s.counts.on = flag != 0;
+                s.counts.on = flag != 0 || depth;
                 s.surf_insert(BASE, e);
                 if source == 0 {
                     s.ledger.record_levels(BASE, 0, mips - 1, (0, layers));
                 }
                 let all = GuestRange { base: BASE, len: total };
                 // A buffer write newer than the image's over the middle of layer 0 (a recorded image write only): the sync leaves those bytes alone.
-                // (A compressed surface with such a write is refused by compression: no mix of plain image bytes and the game's bytes over compressed memory.)
-                let kept = (source == 0 && flag == 0).then(|| (ss / 4, ss / 2));
+                let kept = (source == 0).then(|| (ss / 4, ss / 2));
                 if let Some((lo, hi)) = kept {
                     dev.w.add(BASE + lo, BASE + hi);
                 }
@@ -1371,6 +1648,8 @@ mod tests {
                 assert!(!s.guest_sync_owed_of(&dev, all), "{name} source {source}: the arena holds the newer bytes now: no second sync");
                 assert_eq!(s.syncs, [1, u64::from(layers), total]);
                 assert_eq!(s.counts.plain(), if flag != 0 { u64::from(layers) } else { 0 }, "{name} source {source} flag {flag}: the plain count");
+                assert_eq!(s.counts.merged(), u64::from(flag != 0 && kept.is_some()), "{name} source {source} flag {flag}: the merged count (layer 0 only)");
+                assert_eq!(s.counts.depth(), if depth { u64::from(layers) } else { 0 }, "{name} source {source} flag {flag}: the depth count");
                 s.surfaces.clear();
                 unsafe {
                     c.wait_idle();

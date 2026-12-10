@@ -168,18 +168,27 @@ pub mod name {
     /// device's copy of the memory is not the one true contents.
     pub const IMAGE_TWO_HOMES: &str = "image_two_homes";
     /// A buffer reader meets memory whose newest bytes cannot be given as the image's plain guest-layout bytes: FMASK/CMASK or DCC/HTILE
-    /// memory the save holds with no image of the store over it (no image, so no plain contents), a layer of a DCC or HTILE surface whose
-    /// bytes are in part newer buffer writes (the game's own bytes over the compressed memory), or bytes the game wrote over a compressed
-    /// surface that a use would take as texels (`refill.rs`: the console's compressed bytes, which the engine does not decode).
+    /// memory the save holds with no image of the store over it (no image, so no plain contents), or bytes the game wrote over a compressed
+    /// surface that a use would take as texels (`refill.rs`: the console's compressed bytes, which the engine does not decode). (A layer of a
+    /// compressed surface whose bytes are in part newer buffer writes is given merged: `IMAGE_GUEST_BYTES_COMPRESSED_MERGED`.)
     pub const IMAGE_GUEST_BYTES_COMPRESSED: &str = "image_guest_bytes_compressed";
     /// A buffer reader meets a DCC or HTILE surface whose newest bytes are the engine's own image: the engine keeps no compression, so the
     /// image's plain guest-layout bytes are given as for an uncompressed surface (census row: layers served; best evidence, G391: PAL and
     /// Mesa decompress before a raw access, the DCC encoding is not public).
     pub const IMAGE_GUEST_BYTES_COMPRESSED_AS_PLAIN: &str = "image_guest_bytes_compressed_as_plain";
+    /// A buffer reader meets a DCC or HTILE surface whose layer is in part newer buffer writes: the layer is given merged, the image's plain
+    /// bytes outside the written parts and the buffer's inside them, as an uncompressed surface's (census row: layers merged).
+    pub const IMAGE_GUEST_BYTES_COMPRESSED_MERGED: &str = "image_guest_bytes_compressed_merged";
+    /// A buffer reader meets a depth surface (HTILE or not) whose newest bytes are the engine's image: the depth plane's guest bytes are given in its
+    /// swizzle layout, Z_16 or Z_32_FLOAT texels unconverted (census row: layers served).
+    pub const IMAGE_GUEST_DEPTH_PLANE_SERVED: &str = "image_guest_depth_plane_served";
     /// A buffer reader meets memory the save names GPU-image memory (`gpu_image_contents`, a target's contents) at a base no image of the
     /// store covers yet, so no layout (swizzle, pitch, mip chain) says where its texels lie: the save's `gimg` lines carry none.
     pub const IMAGE_GUEST_LAYOUT_UNKNOWN: &str = "image_guest_layout_unknown";
-    /// A buffer reader meets a depth or stencil image's memory: the engine gives guest bytes of colour images only.
+    /// A buffer reader meets a depth image's stencil plane, or an image of a depth format with no console layout (a packed 24-bit depth, a
+    /// stencil-only image): the engine gives guest bytes of colour images and of the depth plane of Z_16 and Z_32_FLOAT images
+    /// (`IMAGE_GUEST_DEPTH_PLANE_SERVED`). The stencil plane's newest bytes are not proven: no write of the stencil aspect is recorded apart from
+    /// the depth image's (`WriteLedger` has no planes).
     pub const IMAGE_GUEST_DEPTH_UNSERVED: &str = "image_guest_depth_unserved";
     /// A buffer reader meets an image whose texel size is not the guest element size of its layout (a format the engine converted).
     pub const IMAGE_GUEST_FORMAT: &str = "image_guest_format_unserved";
@@ -1451,6 +1460,8 @@ impl ImageStore for NativeImages {
             (name::NOTED_T_USES, self.rl_uses[1].get()),
             (name::FLOAT_DENORM32_DEVICE_CHOICE, self.float_left.len() as u64),
             (name::IMAGE_GUEST_BYTES_COMPRESSED_AS_PLAIN, self.counts.plain()),
+            (name::IMAGE_GUEST_BYTES_COMPRESSED_MERGED, self.counts.merged()),
+            (name::IMAGE_GUEST_DEPTH_PLANE_SERVED, self.counts.depth()),
         ]
     }
 

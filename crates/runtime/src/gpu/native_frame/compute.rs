@@ -2931,6 +2931,7 @@ impl SeamCompute {
                 }
                 ResKind::Image => {
                     let t = Tsharp::decode(&w);
+                    super::lodfeed::taint_compute_image(&t);
                     // The store builds its image specs by this rule (`image_spec`): the T#'s own type and format.
                     let want = image_spec(&t).map_err(|n| Why::named(refusal::SPEC_DIFFERS, n, t.base))?;
                     let mut uses = analysed.image_uses.get(i).copied().unwrap_or_default();
@@ -3025,6 +3026,7 @@ impl SeamCompute {
                             failed.push((k, why.to_string(), 0));
                             continue;
                         };
+                        super::lodfeed::taint_compute_image(t);
                         // An entry that is not the stored program's kind of view is never bound as another kind.
                         let bound_as = match image_spec(t) {
                             Ok(spec) if spec_fits(slot.spec, spec) => match super::draw::table_entry_unproven(&cx.unrun, &*cx.images, &t.raw, uses.reach) {

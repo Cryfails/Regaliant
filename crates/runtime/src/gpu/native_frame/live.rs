@@ -812,6 +812,18 @@ impl SpineRecorder {
         Ok(cb)
     }
 
+    /// The LOD_STATS packet's kernel (`lodfeed::record`): the entries of the game's buffer `dst` from the feedback buffer, which is reset. A shader
+    /// write of `dst` as far as the books go (the game's CPU does not see it until the batch is done).
+    fn cp_lod_stats(&mut self, dst: BufRef, plan: &super::lodfeed::PacketPlan, ring: u64) -> Result<(), &'static str> {
+        if dst.offset % 4 != 0 || dst.len != rdna::translate::lodfeed::GAME_BYTES {
+            return Err(CP_UNALIGNED);
+        }
+        super::lodfeed::ready()?;
+        let cb = self.order_cp()?;
+        self.use_buffer(dst, Use::Write, true, crate::heapprobe::KIND_FILL);
+        super::lodfeed::record(cb, &dst, plan, ring, self.slot as u32)
+    }
+
     /// A consumer call (a command the reader hands the engine) begins: the uses the lists hold are a command's that never took its command
     /// buffer (it was skipped or refused after declaring some), so they are dropped. A command's list is then its own uses and nothing
     /// else, however many it declares, and a carry is exact (one Vec clear per call).
@@ -2569,6 +2581,31 @@ impl LiveQueue {
     }
 }
 
+impl super::lodfeed::LodSink for LiveQueue {
+    /// The packet is a point in this queue's stream: the kernel that writes the game's entries and resets the feedback buffer is recorded here,
+    /// behind the draws and dispatches that counted before it. An interval with a taint writes nothing (reset only) and the packet is skipped
+    /// by the taint's name, the range of the game's buffer on the book as not written (a read of it stops, as a read of a refused writer's).
+    fn lod_stats(&self, addr: u64, size: u32, flags: u32) -> Result<(), &'static str> {
+        let Some(plan) = super::lodfeed::plan_process_packet(addr, size, flags)? else { return Ok(()) };
+        let d = GuestRange { base: addr, len: rdna::translate::lodfeed::GAME_BYTES };
+        let ring = self.shared.rings.get().map_or(0, |r| r.current().addr);
+        let done = (|| {
+            let b = self.locate(d)?;
+            self.rec.lock().cp_lod_stats(b, &plan, ring)
+        })();
+        match done {
+            Ok(()) => {
+                self.shared.cut_fresh(&self.spine);
+                match plan.taints.first() {
+                    Some(why) => Err(self.unrecorded(d, *why)),
+                    None => Ok(()),
+                }
+            }
+            Err(n) => Err(self.unrecorded(d, n)),
+        }
+    }
+}
+
 impl LiveCp for LiveQueue {
     fn recording(&self) -> bool {
         self.spine.holds_work(self.slot)
@@ -3771,6 +3808,7 @@ pub fn install(reader: &mut Reader) -> Result<bool, String> {
         cs.sink = Some(Box::new(dispatch));
     }
     reader.hook = Some(Box::new(draws));
+    reader.lod = Some(queue.clone());
     reader.live = Some(queue);
     Ok(true)
 }
@@ -4210,6 +4248,29 @@ mod tests {
         // A copy from clean memory notes nothing.
         r.queue.copy(a + 0x5000, a + 0x4000, 0x20).unwrap();
         assert!(!r.queue.shared.words.covers(a + 0x5000, 0x20));
+    }
+
+    // ---- the LOD_STATS packet (`lodfeed`): decided by its words, recorded only where the engine has its feedback buffer ----
+
+    #[test]
+    fn live_lod_stats_packet_is_named_when_it_cannot_be_done_and_the_range_stays_unwritten() {
+        use super::super::lodfeed::{LodSink, name as lname};
+        let r = Rig::new(true);
+        let a = BASE + 0x1000;
+        // Words the source gives no meaning: named, nothing recorded and nothing on the books.
+        assert_eq!(r.queue.lod_stats(a, 0x1000, 0), Err(lname::FLAGS));
+        assert_eq!(r.queue.lod_stats(a + 4, 0x1000, 0x80000), Err(lname::BUFFER_UNALIGNED));
+        assert_eq!(r.queue.lod_stats(a, 0x100, 0x80000), Err(lname::BUFFER_TOO_SMALL));
+        assert_eq!(r.queue.lod_stats(0, 0x1000, 0), Ok(()));
+        assert!(!r.queue.shared.words.covers(a, 0x840));
+        assert!(!r.queue.recording(), "no kernel was recorded");
+        // A handled packet where the engine has no feedback buffer (no device here): named, and the game's range is on the books as not
+        // written, so a read of it is refused by name (never a zero).
+        if super::super::lodfeed::ready().is_err() {
+            assert_eq!(r.queue.lod_stats(a, 0x1000, 0x80000), Err(lname::UNAVAILABLE));
+            assert!(r.queue.shared.words.covers(a + 0x40, 8));
+            assert!(!r.queue.recording(), "nothing was recorded for it either");
+        }
     }
 
     // ---- P1..P7: seven recorded operations, in order, ahead of the label that follows them ----

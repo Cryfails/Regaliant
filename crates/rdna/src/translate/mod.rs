@@ -70,6 +70,7 @@ pub mod floatmode;
 pub mod fmtplan;
 pub mod gs;
 mod mem;
+pub mod lodfeed;
 /// The merged wave info (s3) the NGG vertex stage starts with (`mem::stage_inputs`): the native cover proof reads the program's EXEC set-up from it.
 pub use mem::NGG_WAVE_INFO;
 pub mod native;
@@ -1191,9 +1192,19 @@ pub const LOD_STATS_DWORDS: u32 = 256 + 256 * LOD_COUNT_SLOTS;
 /// LOD information of a sampled image, filled from its T# when binding
 /// (resource info dword 0 of an image; one dword per entry of an image
 /// table from [`lod_info_offset`]): counting enabled (T# word 5 bit 25,
-/// LOD_HDW_CNT_EN) in bit 31, the T#'s base level in bits 8..11, the
-/// counter bank (word 6 bits 0..7) in bits 0..7.
+/// LOD_HDW_CNT_EN) in bit 31, the counter bank (word 6 bits 0..7) in
+/// bits 0..7. The old layout (`!Spec::bindless`) holds the T#'s base level
+/// in bits 8..11; the fixed layout's feedback (`lodfeed::info_word`) holds
+/// the view's level count minus one there and its minimum LOD in bits 12..23.
 pub const LOD_INFO_ENABLED: u32 = 1 << 31;
+
+/// Dword offset of the device address (low, high dword; 0: none) of the frame's LOD feedback buffer in the SGPR data of a fixed-layout
+/// stage translated with `Spec::lod_stats` (`lodfeed`): the dword after the stage's clip control or presence word, which sits at
+/// [`sgpr_data_dwords_bindless`] (a compute stage has none of them and leaves that dword unused). Put after them so that the offsets of every
+/// program that carries no feedback stay where they were (the stored translations' keys and layouts are unchanged).
+pub fn lod_feed_offset(plan: &Plan) -> u32 {
+    sgpr_data_dwords_bindless(plan) + 1
+}
 
 /// Probe register flags (see `Spec::probe`).
 pub const PROBE_SGPR: u32 = 1 << 12;
@@ -4081,9 +4092,6 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         }
         if spec.dump.is_some() && matches!(spec.stage, Stage::Compute | Stage::Vertex) || spec.outlier.is_some() && matches!(spec.stage, Stage::Vertex) {
             return own("debug");
-        }
-        if spec.lod_stats && code.iter().any(|i| i.name().is_some_and(|n| n.starts_with("image_sample"))) {
-            return own("lod_stats");
         }
         #[cfg(feature = "loop-watchdog")]
         if code.iter().any(|i| i.branch_target().is_some_and(|t| t <= i.pc)) {

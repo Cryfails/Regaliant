@@ -327,13 +327,20 @@ fn sopk(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
             tr.set_sreg(d, r)?;
         }
         "s_getreg_b32" => {
-            super::floatmode::mode_sop(tr, ins.pc, name, ins.simm16());
-            tr.warn(format!("{:#x}: s_getreg_b32 {:#x} returns 0", ins.pc, ins.simm16()));
-            let z = tr.u(0);
-            tr.set_sreg(d, z)?;
+            // RDNA2 ISA 5.8: MODE (id 1) of a program with a float mode is the program's static MODE word, whose field the SIMM16 names
+            // (size field = size - 1, `floatmode::HwReg`): a constant, no run-time cost. Any other register is not modeled.
+            let v = match super::floatmode::mode_getreg(tr, ins.pc, ins.simm16()) {
+                Some(got) => got.unwrap_or(0),
+                None => {
+                    tr.warn(format!("{:#x}: s_getreg_b32 {:#x} returns 0", ins.pc, ins.simm16()));
+                    0
+                }
+            };
+            let c = tr.u(v);
+            tr.set_sreg(d, c)?;
         }
-        // Mode/trap registers are not modeled except MODE's float fields of a program with a float mode (`floatmode::mode_sop`); waits are implicit.
-        "s_setreg_b32" | "s_setreg_imm32_b32" => super::floatmode::mode_sop(tr, ins.pc, name, ins.simm16()),
+        // Mode/trap registers are not modeled except MODE's float fields of a program with a float mode (`floatmode::mode_setreg`); waits are implicit.
+        "s_setreg_b32" | "s_setreg_imm32_b32" => super::floatmode::mode_setreg(tr, ins.pc, name, ins.simm16(), ins.lit),
         "s_waitcnt_vscnt" | "s_waitcnt_vmcnt" | "s_waitcnt_expcnt" | "s_waitcnt_lgkmcnt" | "s_version" => {}
         _ => unsupported(tr, ins),
     }

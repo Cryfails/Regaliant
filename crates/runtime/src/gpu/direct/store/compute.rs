@@ -640,6 +640,7 @@ pub(crate) fn lower_with(capture: &ComputeCapture, wave64: bool, resources: Opti
         },
     }).collect();
     let spirv = spirv_code::module_code_for_objects(&translated.out.spirv).into_owned();
+    super::floatcensus::note_module(&translated.out.spirv);
     let record = StageRecord {
         header: capture.header.clone(),
         code: capture.code.clone(),

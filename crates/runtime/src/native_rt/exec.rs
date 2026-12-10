@@ -1759,6 +1759,7 @@ pub fn set_switch(name: &str, on: bool) -> Result<(), String> {
         "armcpu" => &AB_ARM_CPU,
         "slowexec" => &AB_SLOW_EXEC,
         "slowflip" => &AB_SLOW_FLIP,
+        "slowlist" => &AB_SLOW_LIST,
         "slowrec" => &AB_SLOW_REC,
         "slowwalk" => &AB_SLOW_WALK,
         "leanwalk" => &AB_LEAN_WALK,
@@ -1783,7 +1784,7 @@ pub fn set_switch(name: &str, on: bool) -> Result<(), String> {
         "splitflat" => &AB_SPLIT_FLAT,
         "bytesfirst" => &AB_BYTES_FIRST,
         "satwaits" => &::native::exec::AB_SAT_WAITS,
-        _ => return Err(format!("no switch {name} (hold, stretch, loadfilter, rereadcpu, recworker, arm, armcpu, slowexec, slowrec, slowwalk, leanwalk, takeruns, wwtax, walkcore, recslab, preslab, walkslab, skipprogs, slowgpu, skiploads, skiptakes, nolock, depthcmp, recpar, lookearly, splitflat, slowflip)")),
+        _ => return Err(format!("no switch {name} (hold, stretch, loadfilter, rereadcpu, recworker, arm, armcpu, slowexec, slowrec, slowwalk, leanwalk, takeruns, wwtax, walkcore, recslab, preslab, walkslab, skipprogs, slowgpu, skiploads, skiptakes, nolock, depthcmp, recpar, lookearly, splitflat, slowflip, slowlist)")),
     };
     v.store(on as u8, Ordering::Relaxed);
     SWITCH_GEN.fetch_add(1, Ordering::Relaxed);
@@ -3632,6 +3633,10 @@ fn walk_slab() -> Option<crate::recslab::Scope> {
 pub static AB_SLOW_EXEC: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 pub static AB_SLOW_REC: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 pub static AB_SLOW_WALK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// `native set slowlist 0|1` (a probe): the lister's thread held `DS_NATIVE_SLOW_LIST_NS` (120)
+/// for each item of a batch it runs, after the batch: how much of a ms of the lister's work
+/// reaches the frame.
+pub static AB_SLOW_LIST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 /// `native set slowflip 0|1` (a probe): the order side's flip op held `DS_NATIVE_SLOW_FLIP_US`
 /// (500) after its first wait for the lister, the lister then idle: how much of a ms at the
 /// flip op reaches the frame (~0.76 at the save's place, 2026-12-10, NATIVE-FINDINGS.md).
@@ -4014,17 +4019,22 @@ pub fn set_form(n: u8) -> Result<(), String> {
 /// `shadow::SKIPPED` at the last A/B phase's start.
 static SKIP_AT_PHASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// `AB_SLOW_EXEC`, `AB_SLOW_REC`, `AB_SLOW_WALK` (`k` 0, 1, 2): spun `ns` while `s` is on.
+/// `AB_SLOW_EXEC`, `AB_SLOW_REC`, `AB_SLOW_WALK`, `AB_SLOW_LIST` (`k` 0-3): spun `ns` while `s` is on.
 #[inline]
 pub(super) fn slow_spin(s: &std::sync::atomic::AtomicU8, k: usize) {
-    if s.load(Ordering::Relaxed) != 1 {
+    slow_spin_n(s, k, 1);
+}
+
+/// `slow_spin` `n` times over in one spin.
+pub(super) fn slow_spin_n(s: &std::sync::atomic::AtomicU8, k: usize, n: u64) {
+    if s.load(Ordering::Relaxed) != 1 || n == 0 {
         return;
     }
-    static NS: OnceLock<[u64; 3]> = OnceLock::new();
+    static NS: OnceLock<[u64; 4]> = OnceLock::new();
     let ns = NS.get_or_init(|| {
         let v = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(d);
-        [v("DS_NATIVE_SLOW_EXEC_NS", 250), v("DS_NATIVE_SLOW_REC_NS", 300), v("DS_NATIVE_SLOW_WALK_NS", 300)]
-    })[k.min(2)];
+        [v("DS_NATIVE_SLOW_EXEC_NS", 250), v("DS_NATIVE_SLOW_REC_NS", 300), v("DS_NATIVE_SLOW_WALK_NS", 300), v("DS_NATIVE_SLOW_LIST_NS", 120)]
+    })[k.min(3)] * n;
     // (`DS_NATIVE_SLOW_BUSY=1`: the time spent in a chain of multiplies instead of the pause
     // instruction, which leaves an SMT sibling the core: added work, not only added latency.)
     static BUSY: OnceLock<bool> = OnceLock::new();

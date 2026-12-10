@@ -268,6 +268,7 @@ fn lister_thread(l: *mut Lister, rx: Receiver<Vec<Item>>, back: SyncSender<Vec<I
             }
             l.after_batch();
         }
+        super::slow_spin_n(&super::AB_SLOW_LIST, 3, n);
         LIST_BUSY_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
         LIST_ITEMS.fetch_add(n, Ordering::Relaxed);
         sh.done.fetch_add(1, Ordering::SeqCst);

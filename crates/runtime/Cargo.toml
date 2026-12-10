@@ -88,3 +88,7 @@ windows-sys = { version = "0.61", features = [
 
 [build-dependencies]
 cc = "1"
+
+[dev-dependencies]
+# Test builds only: `rdna::translate::set_swz_marks_unrolled` (the swizzled marks in the form before the counted loop, for the device test that compares both).
+rdna = { path = "../rdna", features = ["swz-marks-unrolled"] }

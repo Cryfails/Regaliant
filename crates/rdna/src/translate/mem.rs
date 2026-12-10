@@ -3636,8 +3636,8 @@ fn mark_dwords(tr: &mut T, r: usize, d0: Word, n: u32) -> R<()> {
         let d064 = e(tr.b.u_convert(u64t, None, d0))?;
         let mult64 = e(tr.b.u_convert(u64t, None, sw.mult))?;
         let two = tr.u(2);
-        for k in 0..n {
-            let kk = tr.u64c(u64::from(k));
+        // Dword `k` of the store, at its own physical dword (the lane's `ok_lane` guards its own mark).
+        let mut one = |tr: &mut T, kk: Word| -> R<()> {
             let d = e(tr.b.i_add(u64t, None, d064, kk))?;
             let step = e(tr.b.i_mul(u64t, None, d, mult64))?;
             let ph = e(tr.b.i_add(u64t, None, sw.p0, step))?;
@@ -3649,6 +3649,20 @@ fn mark_dwords(tr: &mut T, r: usize, d0: Word, n: u32) -> R<()> {
                     mark_dwords_once(tr, r, dw, 1)?;
                 }
                 Ok(())
+            })
+        };
+        // One body in one counted loop (`n` is a constant: every lane runs the same trips in step), not a copy of the body (about 400 words
+        // with the marks' options) for each of the `n` dwords. (With no map bound the bodies are empty: the guards stay as they were, unchanged;
+        // a test build can ask for the copies: `swz_marks_unrolled`.)
+        if n == 1 || tr.marks.is_none() || swz_marks_unrolled() {
+            for k in 0..n {
+                let kk = tr.u64c(u64::from(k));
+                one(tr, kk)?;
+            }
+        } else {
+            tr.counted_loop(n, &mut |tr, k| {
+                let kk = e(tr.b.u_convert(u64t, None, k))?;
+                one(tr, kk)
             })?;
         }
         return Ok(());
@@ -3658,6 +3672,28 @@ fn mark_dwords(tr: &mut T, r: usize, d0: Word, n: u32) -> R<()> {
         mark_dwords_once(tr, r, d0, n)?;
     }
     Ok(())
+}
+
+/// Test builds only (`cfg(test)`, or feature `swz-marks-unrolled`): the swizzled marks as one body per dword, the form before the counted
+/// loop, for the tests that compare the two (`set_swz_marks_unrolled`, per thread: tests run side by side). A default build has no switch.
+#[cfg(any(test, feature = "swz-marks-unrolled"))]
+thread_local! {
+    static SWZ_MARKS_UNROLLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(any(test, feature = "swz-marks-unrolled"))]
+pub fn set_swz_marks_unrolled(on: bool) {
+    SWZ_MARKS_UNROLLED.with(|x| x.set(on));
+}
+
+#[cfg(any(test, feature = "swz-marks-unrolled"))]
+fn swz_marks_unrolled() -> bool {
+    SWZ_MARKS_UNROLLED.with(|x| x.get())
+}
+
+#[cfg(not(any(test, feature = "swz-marks-unrolled")))]
+fn swz_marks_unrolled() -> bool {
+    false
 }
 
 fn mark_dwords_once(tr: &mut T, r: usize, d0: Word, n: u32) -> R<()> {

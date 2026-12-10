@@ -1,5 +1,6 @@
 //! Cells of an image the arena holds newer bytes of: marked at the write, refilled at the next read or write of the cell
-//! (R18 step 2; COVERAGE mem-0018, mem-0019, mem-0046 to mem-0049, ex7 rows 0003, 0005, 0160, 0161).
+//! (R18 step 2; COVERAGE mem-0018, mem-0019, mem-0046 to mem-0049, ex7 rows 0003, 0005, 0160, 0161; a surface with DCC or HTILE is marked
+//! too and its use is refused, `image_guest_bytes_compressed`, see `refill_mark`).
 //!
 //! A `VkImage` in optimal tiling is its own allocation: a buffer, CP, DMA or fill write over the guest memory it was made from
 //! is not in the image (Vulkan, "Memory Aliasing": two aliases of one memory interpret its contents consistently only when both are
@@ -22,7 +23,9 @@
 //!
 //! Where the refill cannot be done the read or write is refused by the reason's name, never silent: a layer the kernel cannot take, a
 //! depth cell on a device without `VK_EXT_depth_range_unrestricted` (`image_refill_depth_range`), a depth packing no buffer copy defines
-//! (`image_refill_depth_packing`), a cell whose guest bytes the layout does not give (`image_memory_write_not_applied`).
+//! (`image_refill_depth_packing`), a cell whose guest bytes the layout does not give (`image_memory_write_not_applied`), a cell of a
+//! surface whose data is DCC or HTILE compressed (`image_guest_bytes_compressed`: the bytes are the console's compressor's, and a native
+//! engine does not decode hardware compression).
 //!
 //! Cost. Per recorded buffer, CP, DMA or fill write: one binary search and, for each surface it meets, one pass over that surface's
 //! cells inside the write's reach. Per texture or target use: one hash-map emptiness test while nothing is marked, one lookup of the
@@ -74,8 +77,9 @@ struct Index {
 pub(super) struct Refill {
     stale: HashMap<u64, Record>,
     index: Index,
-    /// This frame's counts: cells marked, cells refilled, bytes refilled (the regions' bytes), layers synced first.
-    pub(super) counts: [u64; 4],
+    /// This frame's counts: cells marked, cells refilled, bytes refilled (the regions' bytes), layers synced first, and (a part of the
+    /// first) cells marked over a surface with DCC or HTILE, which a use refuses by name.
+    pub(super) counts: [u64; 5],
     /// The image uses a group's resolve asked for while the draw lane watches (`ImageStore::refill_watch_begin`); None: not watching.
     pub(super) watch: Option<Vec<RefillUse>>,
     /// The stencil planes (the plane's own T# base) a recorded write reached since a resolve last asked for the plane: a plane is no cell
@@ -102,13 +106,16 @@ impl Refill {
     /// or its image replaced or destroyed (`NativeImages::refill_prune`), whichever frame reads it next. (A frame that has changed the
     /// memory under an image makes the image stale and the store makes it again from the arena, which drops its marks.)
     pub(super) fn new_frame(&mut self) {
-        self.counts = [0; 4];
+        self.counts = [0; 5];
         self.watch = None;
     }
 
     /// The frame's census line, for the census tool.
     pub(super) fn line(&self) -> String {
-        format!("image_refills: {} cells marked, {} cells refilled ({} bytes), {} layers synced first", self.counts[0], self.counts[1], self.counts[2], self.counts[3])
+        format!(
+            "image_refills: {} cells marked ({} of compressed surfaces, refused where used), {} cells refilled ({} bytes), {} layers synced first",
+            self.counts[0], self.counts[4], self.counts[1], self.counts[2], self.counts[3]
+        )
     }
 }
 
@@ -192,8 +199,12 @@ impl NativeImages {
 
     /// A recorded buffer, CP, DMA or fill write of `r` (`ImageStore::memory_written`): the (level, layer) cells of every surface it
     /// meets hold older bytes than the arena. A surface whose cells its layout does not give is marked whole. A surface with DCC or
-    /// HTILE is not marked: its data bytes are not its texels (the console's compressor made them; mem-0051, mem-0052 stay named). A
-    /// write over memory no surface holds marks nothing. Cost: see the module text.
+    /// HTILE (`Entry::metadata`) is marked like any other: its data bytes are not its texels (the console's compressor made them, and a
+    /// native engine does not decode it; mem-0051, mem-0052), so a use of a marked cell cannot be served and is refused by
+    /// `image_guest_bytes_compressed` (`refill_plan`), and the draw lane's group that holds the surface ends at its next joining draw
+    /// (`refill_owed`) so the resolve decides again. Before this mark a write over such a surface after its group began was neither
+    /// refilled nor refused. A write over memory no surface holds marks nothing. Cost: see the module text; a compressed surface costs
+    /// the same as any other (one lookup, one pass over its cells inside the write's reach).
     pub(super) fn refill_mark(&mut self, r: GuestRange) {
         if r.len == 0 {
             return;
@@ -203,9 +214,7 @@ impl NativeImages {
         let mut marked = self.refill_mark_stencil(r);
         for base in self.refill_over(r.base, end) {
             let Some(e) = self.surfaces.get(&base) else { continue };
-            if e.metadata {
-                continue;
-            }
+            let compressed = e.metadata;
             let cells = e.cells_meeting(&[(r.base, end)]);
             if cells.as_ref().is_some_and(|c| c.is_empty()) {
                 continue;
@@ -224,9 +233,13 @@ impl NativeImages {
             match cells {
                 Some(c) => {
                     self.refill.counts[0] += c.len() as u64;
+                    self.refill.counts[4] += if compressed { c.len() as u64 } else { 0 };
                     rec.cells.extend(c);
                 }
-                None => rec.all = true,
+                None => {
+                    rec.all = true;
+                    self.refill.counts[4] += u64::from(compressed);
+                }
             }
         }
         self.refill.epoch += u64::from(marked);

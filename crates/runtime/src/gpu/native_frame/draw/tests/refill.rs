@@ -209,3 +209,6 @@ fn a_draw_without_a_shader_written_descriptor_never_asks_for_the_slots() {
     assert_eq!((count(&log, "slots"), count(&log, "refill")), (0, 0), "{log:#?}");
     r.close();
 }
+
+#[path = "refill_compressed.rs"]
+mod compressed;

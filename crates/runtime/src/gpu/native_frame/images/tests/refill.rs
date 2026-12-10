@@ -331,7 +331,7 @@ fn a_write_over_memory_no_image_holds_and_a_read_of_an_unwritten_cell_record_not
     write(&mut s, &a, BASE - 0x2000, BASE);
     write(&mut s, &a, end, end + 0x4000);
     ImageStore::memory_written(&mut s, GuestRange { base: BASE + 0x100, len: 0 });
-    assert!(s.refill.is_idle() && s.refill.counts == [0; 4]);
+    assert!(s.refill.is_idle() && s.refill.counts == [0; 5]);
     assert!(plan(&s, &a, BASE, (0, 2), (0, 2), TransferCaps::default()).unwrap().is_none());
     // A write over one cell: a read of another cell owes nothing, and the store's other surface (a second image) is not touched.
     let (lo, hi) = span(&s, BASE, 0, 0);
@@ -341,7 +341,7 @@ fn a_write_over_memory_no_image_holds_and_a_read_of_an_unwritten_cell_record_not
     // A new frame resets the counts and keeps the marks: the arena still holds the write (`a_mark_of_frame_n_is_owed_in_frame_n_plus_2`).
     s.refill.new_frame();
     s.refill_prune();
-    assert!(!s.refill.is_idle() && s.refill.counts == [0; 4]);
+    assert!(!s.refill.is_idle() && s.refill.counts == [0; 5]);
     assert_eq!(marked(&s, BASE), vec![(0, 0)]);
     done(s);
 }
@@ -366,7 +366,7 @@ fn nothing_is_keyed_on_an_address_a_save_or_a_hash() {
 }
 
 #[test]
-fn a_write_across_two_surfaces_marks_each_by_its_own_cells_and_a_dcc_surface_is_left_alone() {
+fn a_write_across_two_surfaces_marks_each_by_its_own_cells_a_dcc_surface_included() {
     let layout = layout_of(27, 56, 64, 64, 1, 1);
     let ss = layout.slice_size;
     let mut s = NativeImages::new();
@@ -381,8 +381,10 @@ fn a_write_across_two_surfaces_marks_each_by_its_own_cells_and_a_dcc_surface_is_
     write(&mut s, &a, b1 + ss / 2, b3 + 8);
     assert_eq!(marked(&s, b1), vec![(0, 0)]);
     assert_eq!(marked(&s, b2), vec![(0, 0)]);
-    assert!(s.refill.record(b3).is_none(), "its data bytes are the compressor's, not its texels (mem-0051, mem-0052)");
-    assert_eq!(s.refill.counts[0], 2);
+    // Its data bytes are the compressor's, not its texels (mem-0051, mem-0052): the write is marked all the same (never silent) and a use of
+    // the cell is refused by name where it is made (`a_write_over_a_compressed_surface_...`).
+    assert_eq!(marked(&s, b3), vec![(0, 0)]);
+    assert_eq!((s.refill.counts[0], s.refill.counts[4]), (3, 1), "three cells marked, one of them of the compressed surface");
     done(s);
 }
 
@@ -427,7 +429,7 @@ fn what_the_layout_does_not_give_is_refused_by_name_not_dropped() {
     u.surfaces.get_mut(&BASE).unwrap().format = vk::Format::R8_UNORM;
     write(&mut u, &c, lo, hi);
     assert_eq!(plan(&u, &c, BASE, (0, 2), (0, 2), TransferCaps::default()).err(), Some(name::IMAGE_GUEST_FORMAT));
-    // An image whose data is DCC or HTILE is never marked, so no use names it; one that became so after is named.
+    // An image that became DCC or HTILE after the write is named too (one that was so before it is marked: see below).
     let (mut v, d) = rgba(BASE);
     write(&mut v, &d, lo, hi);
     v.surfaces.get_mut(&BASE).unwrap().metadata = true;
@@ -610,7 +612,7 @@ fn a_mark_of_frame_n_is_owed_in_frame_n_plus_2() {
     // Two frames pass with no read of the cell: the mark and the count of the frame it was made in behave as before.
     next_frame(&mut s);
     next_frame(&mut s);
-    assert_eq!(s.refill.counts, [0; 4], "the counts are the frame's own");
+    assert_eq!(s.refill.counts, [0; 5], "the counts are the frame's own");
     assert_eq!(marked(&s, BASE), vec![(1, 0)], "the debt outlives the frame it was made in");
     // The read of frame N + 2 owes exactly that cell, from the same bytes.
     let p = plan(&s, &a, BASE, (0, 2), (0, 2), TransferCaps::default()).unwrap().expect("a plan");
@@ -933,3 +935,130 @@ fn a_cell_of_an_image_that_became_dcc_or_htile_after_the_write_is_refused_by_nam
     assert!(rec.0.is_empty(), "{:?}", rec.0);
     done(s);
 }
+
+/// A store holding one surface at `BASE` (as `rgba`) with DCC or HTILE on.
+fn compressed(depth: bool) -> (NativeImages, Arn) {
+    let layout = layout_of(27, 56, 512, 512, 3, 2);
+    let ss = layout.slice_size;
+    let mut s = NativeImages::new();
+    let (format, made) = if depth { (vk::Format::D32_SFLOAT, Made::Depth) } else { (vk::Format::R8G8B8A8_UNORM, Made::Color) };
+    let mut e = entry(BASE, layout, format, made, 3, 2);
+    e.metadata = true;
+    s.surf_insert(BASE, e);
+    s.transfer_caps = Some(TransferCaps::default());
+    (s, Arn::new(BASE, 4 * ss as usize))
+}
+
+#[test]
+fn a_write_over_a_compressed_surface_after_its_group_began_ends_the_group_and_the_reading_use_is_refused_by_name() {
+    // Colour with DCC and depth with HTILE: the same rule, whatever the surface's format, and for a buffer (device) or a CP (CPU) write alike.
+    for depth in [false, true] {
+        let (mut s, a) = compressed(depth);
+        let (mut sink, mut rec) = (Sink, NoteRecorder::default());
+        // The group began: it resolved the target and a texture view of the surface while nothing was marked, and watched both uses.
+        s.refill_watch_begin();
+        assert_eq!(s.refill_for_target(&mut Io { arena: &a, rec: &mut rec, holes: &mut sink }, BASE, (0, 2)), Ok(()));
+        assert_eq!(s.refill_for_texture(&mut Io { arena: &a, rec: &mut rec, holes: &mut sink }, &t_of(0, 2, 2), false, S), Ok(()));
+        let uses = s.refill_watch_end();
+        assert_eq!(uses.len(), 2);
+        assert!(!s.refill_owed(&uses), "nothing was written since");
+        // A recorded write over the data of level 1 of layer 0 after the group began: the group is owed the resolve again.
+        let (lo, hi) = span(&s, BASE, 1, 0);
+        write(&mut s, &a, lo, hi);
+        assert_eq!(marked(&s, BASE), vec![(1, 0)]);
+        assert_eq!((s.refill.counts[0], s.refill.counts[4]), (1, 1));
+        assert!(s.refill_owed(&uses[1..]), "the texture view holds the written cell");
+        assert!(!s.refill_owed(&uses[..1]), "a target is level 0: the written cell is not its own");
+        // The resolve that follows is refused by the name of what cannot be given, whatever its route, before any command is recorded.
+        for write_use in [false, true] {
+            let got = s.refill_for_texture(&mut Io { arena: &a, rec: &mut rec, holes: &mut sink }, &t_of(1, 1, 1), write_use, S);
+            assert_eq!(got, Err(name::IMAGE_GUEST_BYTES_COMPRESSED), "depth {depth} write {write_use}");
+        }
+        assert_eq!(s.refill_view(&mut Io { arena: &a, rec: &mut rec, holes: &mut sink }, BASE, (0, 2), (0, 2)), Err(name::IMAGE_GUEST_BYTES_COMPRESSED));
+        assert!(rec.0.is_empty(), "{:?}", rec.0);
+        // A use that does not reach the written cell is not refused (level 2; layer 1 of level 1), and the mark stays.
+        assert_eq!(s.refill_view(&mut Io { arena: &a, rec: &mut rec, holes: &mut sink }, BASE, (2, 2), (0, 2)), Ok(()));
+        assert_eq!(s.refill_view(&mut Io { arena: &a, rec: &mut rec, holes: &mut sink }, BASE, (1, 1), (1, 1)), Ok(()));
+        assert_eq!(marked(&s, BASE), vec![(1, 0)]);
+        // The CPU route (a CP write the arena's device copy does not hold) is refused the same: the bytes are not the image's texels.
+        let (mut t, b) = compressed(depth);
+        let (lo, hi) = span(&t, BASE, 0, 1);
+        ImageStore::memory_written(&mut t, range(lo, hi));
+        assert_eq!(t.refill_view(&mut Io { arena: &b, rec: &mut rec, holes: &mut sink }, BASE, (0, 0), (0, 2)), Err(name::IMAGE_GUEST_BYTES_COMPRESSED));
+        assert!(t.refill_owed(&[RefillUse::Target { base: BASE, layers: (1, 1) }]));
+        done(s);
+        done(t);
+    }
+}
+
+#[test]
+fn a_write_over_a_compressed_surface_whose_cells_the_layout_does_not_give_marks_it_whole_and_is_refused_by_the_same_name() {
+    let (mut s, a) = compressed(false);
+    s.surfaces.get_mut(&BASE).unwrap().slice = None;
+    write(&mut s, &a, BASE, BASE + 0x100);
+    assert!(s.refill.record(BASE).unwrap().all());
+    assert_eq!(s.refill.counts[4], 1);
+    // The metadata is named before the layout is asked for: the layout's own name does not hide it.
+    assert_eq!(plan(&s, &a, BASE, (0, 2), (0, 2), TransferCaps::default()).err(), Some(name::IMAGE_GUEST_BYTES_COMPRESSED));
+    done(s);
+}
+
+#[test]
+fn a_compressed_surface_a_write_does_not_reach_or_a_clear_covered_whole_owes_nothing() {
+    let (mut s, a) = compressed(false);
+    let end = s.surfaces[&BASE].range.map(|(b, l)| b + l).unwrap();
+    // Before the surface, after it, a zero-length write: nothing is marked and nothing is owed (the metadata's own bytes lie elsewhere).
+    write(&mut s, &a, BASE - 0x2000, BASE);
+    write(&mut s, &a, end, end + 0x4000);
+    ImageStore::memory_written(&mut s, GuestRange { base: BASE + 0x100, len: 0 });
+    assert!(s.refill.is_idle() && s.refill.counts == [0; 5]);
+    let (mut sink, mut rec) = (Sink, NoteRecorder::default());
+    assert_eq!(s.refill_view(&mut Io { arena: &a, rec: &mut rec, holes: &mut sink }, BASE, (0, 2), (0, 2)), Ok(()));
+    // A write over a cell, then the image written whole in exactly that cell (a clear): the arena's bytes are not owed it, nothing is refused.
+    let (lo, hi) = span(&s, BASE, 1, 0);
+    write(&mut s, &a, lo, hi);
+    s.refill_cleared(BASE, 1, 1, (0, 1));
+    assert!(s.refill.is_idle());
+    assert_eq!(s.refill_view(&mut Io { arena: &a, rec: &mut rec, holes: &mut sink }, BASE, (0, 2), (0, 2)), Ok(()));
+    // The image made again from the arena holds the write: its record is dropped, as for any surface.
+    write(&mut s, &a, lo, hi);
+    s.surfaces.get_mut(&BASE).unwrap().image = vk::Image::from_raw(9);
+    assert!(!s.refill_current(BASE));
+    assert_eq!(s.refill_view(&mut Io { arena: &a, rec: &mut rec, holes: &mut sink }, BASE, (0, 2), (0, 2)), Ok(()));
+    assert!(rec.0.is_empty(), "{:?}", rec.0);
+    done(s);
+}
+
+#[test]
+fn a_surface_without_metadata_is_refilled_as_before_beside_a_compressed_one() {
+    // Must change nothing: the same write over a surface without DCC or HTILE is planned and served, not refused, and the compressed
+    // surface beside it is refused by name by the same write.
+    let layout = layout_of(27, 56, 64, 64, 1, 1);
+    let ss = layout.slice_size;
+    let mut s = NativeImages::new();
+    let (plain, dcc) = (BASE, BASE + 0x40000);
+    assert!(ss < 0x40000);
+    s.surf_insert(plain, entry(plain, layout.clone(), vk::Format::R8G8B8A8_UNORM, Made::Color, 1, 1));
+    let mut e = entry(dcc, layout, vk::Format::R8G8B8A8_UNORM, Made::Color, 1, 1);
+    e.metadata = true;
+    s.surf_insert(dcc, e);
+    s.transfer_caps = Some(TransferCaps::default());
+    let a = Arn::new(plain, 0x80000);
+    write(&mut s, &a, plain + ss / 2, dcc + 8);
+    assert_eq!((s.refill.counts[0], s.refill.counts[4]), (2, 1));
+    let p = plan(&s, &a, plain, (0, 0), (0, 1), TransferCaps::default()).unwrap().expect("a plan");
+    assert_eq!(p.cells.len(), 1);
+    assert_eq!(plan(&s, &a, dcc, (0, 0), (0, 1), TransferCaps::default()).err(), Some(name::IMAGE_GUEST_BYTES_COMPRESSED));
+    // The group that holds only the plain surface is owed the resolve exactly as it was (the refill serves it); the compressed one ends it
+    // and the resolve refuses.
+    assert!(s.refill_owed(&[RefillUse::Target { base: plain, layers: (0, 1) }]));
+    assert!(s.refill_owed(&[RefillUse::Target { base: dcc, layers: (0, 1) }]));
+    let (mut sink, mut rec) = (Sink, NoteRecorder::default());
+    assert_eq!(s.refill_view(&mut Io { arena: &a, rec: &mut rec, holes: &mut sink }, dcc, (0, 0), (0, 1)), Err(name::IMAGE_GUEST_BYTES_COMPRESSED));
+    assert!(s.refill.line().contains("1 of compressed surfaces"));
+    done(s);
+}
+
+/// The count of the new refusals over the saved frames (test tool, CPU only; ignored: it needs a save).
+#[path = "dcc_count.rs"]
+mod dcc_count;

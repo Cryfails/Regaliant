@@ -6546,11 +6546,14 @@ fn swizzle(tr: &mut T, ins: &Inst) -> R<()> {
 /// "offset = offset1:offset0"; the swizzle works inside groups of 32 lanes, `j |= i & 0x20`, which is one Vulkan subgroup
 /// under `Spec::lane_identity`): FFT (offset >= 0xe000): `j = reverse_bits(i & 0x1f) >> count_ones(mask) | (i & mask)`;
 /// rotate (0xc000 to 0xdfff): `j = (i & mask) | ((i + rotate) & ~mask)`, offset[9:5] the rotation, negated when offset[10]
-/// is set; quad (offset[15]): lane i of each four reads lane offset[2 (i % 4) + 1 : 2 (i % 4)] of its four; else
-/// `j = (((i & 0x1f) & and_mask) | or_mask) ^ xor_mask` (and [4:0], or [9:5], xor [14:10]). The guide's rotate examples with
-/// a mask other than 0 do not follow its pseudocode (rotate left by 1, mask 1: the example gives lane 0 the value of lane 1,
-/// the pseudocode lane 0's own), so that one case is None (a named refusal), as the guide does not say which holds.
-fn swizzle_source(tr: &mut T, off: u32, l: Word) -> R<Option<Word>> {
+/// is set, mask offset[4:0], the result kept inside the lane's 32-lane half (`j |= i & 0x20` and section 10.4.4: a half-wave
+/// is its own wave32; the 5-bit lane number wraps, as the guide's mask 0 examples show). The guide's rotate examples with a
+/// mask other than 0 (rotate left by 1, mask 1: the example gives lane 0 the value of lane 1, the pseudocode lane 0's own)
+/// do not follow its pseudocode; the pseudocode is the guide's formal text and is what this takes (owner G391: the best
+/// evidence, named; the census row `swizzle_rotate_pseudocode` counts the programs that use a mask). Quad (offset[15]):
+/// lane i of each four reads lane offset[2 (i % 4) + 1 : 2 (i % 4)] of its four; else
+/// `j = (((i & 0x1f) & and_mask) | or_mask) ^ xor_mask` (and [4:0], or [9:5], xor [14:10]). Every offset has a lane map.
+fn swizzle_source(tr: &mut T, off: u32, l: Word) -> R<Word> {
     let u = tr.t.u32;
     let k = |tr: &mut T, v: u32| tr.u(v);
     let and = |tr: &mut T, a: Word, v: u32| -> R<Word> {
@@ -6578,18 +6581,23 @@ fn swizzle_source(tr: &mut T, off: u32, l: Word) -> R<Option<Word>> {
         let c = k(tr, mask.count_ones());
         let rev = e(tr.b.shift_right_logical(u, None, rev, c))?;
         let own = and(tr, l, mask)?;
-        return Ok(Some(e(tr.b.bitwise_or(u, None, rev, own))?));
+        return Ok(e(tr.b.bitwise_or(u, None, rev, own))?);
     }
     if off >= 0xC000 {
         let mask = off & 0x1F;
-        if mask != 0 {
-            return Ok(None);
-        }
         let r = (off >> 5) & 0x1F;
+        // -rotate in the 5-bit lane space (the half's 32 lanes wrap): 32 - r.
         let rot = if off & 0x400 != 0 { (32 - r) & 31 } else { r };
         let c = k(tr, rot);
         let t = e(tr.b.i_add(u, None, l, c))?;
-        return Ok(Some(and(tr, t, 31)?));
+        let t = and(tr, t, 31)?;
+        if mask == 0 {
+            return Ok(t);
+        }
+        // j = (i & mask) | ((i + rotate) & ~mask), inside the 5-bit lane number (mask 0x1f keeps the lane itself).
+        let own = and(tr, l, mask)?;
+        let moved = and(tr, t, !mask & 31)?;
+        return Ok(e(tr.b.bitwise_or(u, None, own, moved))?);
     }
     if off & 0x8000 != 0 {
         let three = k(tr, 3);
@@ -6600,14 +6608,14 @@ fn swizzle_source(tr: &mut T, off: u32, l: Word) -> R<Option<Word>> {
         let c = k(tr, off & 0xFF);
         let sel = e(tr.b.shift_right_logical(u, None, c, sh))?;
         let sel = e(tr.b.bitwise_and(u, None, sel, three))?;
-        return Ok(Some(e(tr.b.bitwise_or(u, None, base, sel))?));
+        return Ok(e(tr.b.bitwise_or(u, None, base, sel))?);
     }
     let (and_m, or_m, xor_m) = (off & 0x1F, (off >> 5) & 0x1F, (off >> 10) & 0x1F);
     let s = and(tr, l, and_m)?;
     let co = k(tr, or_m);
     let s = e(tr.b.bitwise_or(u, None, s, co))?;
     let cx = k(tr, xor_m);
-    Ok(Some(e(tr.b.bitwise_xor(u, None, s, cx))?))
+    Ok(e(tr.b.bitwise_xor(u, None, s, cx))?)
 }
 
 /// `ds_swizzle_b32` for `Spec::lane_identity` (every offset mode the guide defines, `swizzle_source`): a read of the
@@ -6618,10 +6626,7 @@ fn swizzle_exact(tr: &mut T, ins: &Inst) -> R<()> {
     let off = ins.ds_offset0() | (ins.ds_offset1() << 8);
     let v = tr.vreg(ins.ds_data0() as u32)?;
     let l = tr.subgroup_lane()?;
-    let Some(src) = swizzle_source(tr, off, l)? else {
-        tr.warn(format!("{:#x}: ds_swizzle_b32 rotate with mask {:#x}: the guide's pseudocode and its examples disagree", ins.pc, off & 0x1F));
-        return Ok(());
-    };
+    let src = swizzle_source(tr, off, l)?;
     let (r, _) = tr.lane_fetch_active(v, src)?;
     tr.set_vreg(ins.vdst() as u32, r)
 }
@@ -6918,3 +6923,6 @@ pub fn ds(tr: &mut T, ins: &Inst) -> R<()> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod lane_forms_tests;

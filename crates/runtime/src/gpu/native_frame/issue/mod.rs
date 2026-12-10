@@ -119,6 +119,7 @@ pub struct IssueRun {
     /// `holes-<i>.txt`.
     pub holes_txt: String,
     pub allreasons_txt: Option<String>,
+    pub census_holes: String,
     pub census_only: String,
     /// `native-<i>.png` (None: the save names no display for the frame).
     pub native_png: Option<Vec<u8>>,
@@ -366,7 +367,10 @@ impl Session {
         }
         // The consumers, the recorder and the arena go on to the next frame.
         let mut world = Shared::into_world(sh)?;
-        let allreasons_txt = world.allwhy.take().zip(self.allwhy.as_mut()).map(|(frame, totals)| frame.report(totals));
+        let allreasons_txt = world.allwhy.take().zip(self.allwhy.as_mut()).map(|(mut frame, totals)| {
+            frame.include_actual_holes(&holes);
+            frame.report(totals)
+        });
         let (consumers, mut rec, arena) = world.into_parts();
         rec.discard_gpu_time();
         // What the device work wrote, and what the walk wrote into the host's memory.
@@ -444,14 +448,14 @@ impl Session {
         let holes_png = display.map(|d| crate::gpu::png::encode(d.width, d.height, &offscreen::holes_picture(d.width, d.height, d.address, &areas)));
         let native_png = display.zip(picture).map(|(d, rgba)| crate::gpu::png::encode(d.width, d.height, &rgba));
         crate::info!("NFRAME SUBMITS_PER_FRAME frame={frame} vk_submits={} submits_per_frame={}", submits - submits_before, submits - submits_before);
-        // Counts by name that are not holes (the images store's `census_names`, only when the census tool asked): after the holes in the same list,
-        // so the cycle's census table carries them by name; `holes.len()` does not include them.
+        // Named refusals and counters have separate tables. A counter may share a refusal's name.
         let named: Vec<String> = counts.iter().map(|(n, c)| format!("{n} {c}")).collect();
         let census_only = census_rows(&noted);
+        let census_holes = serde_json::to_string(&counts).expect("hole names and integer counts serialize to JSON");
         let summary = format!("native issue: {} holes ({}), {} draws and {} dispatches", holes.len(), named.join(", "), draws.total(), dispatches.total());
         // The display pixels that depend on tainted or refused work: a buffer no recorded command wrote is all of them.
         let taint_map = display.map(|d| if display_written { unrun.taint.map(d.address, d.width, d.height) } else { vec![1u8; d.width as usize * d.height as usize] });
-        Ok(IssueRun { holes, holes_txt: txt, allreasons_txt, census_only, native_png, holes_png, summary, draws, dispatches, taint_map, display_written, dumped, gpu_time })
+        Ok(IssueRun { holes, holes_txt: txt, allreasons_txt, census_holes, census_only, native_png, holes_png, summary, draws, dispatches, taint_map, display_written, dumped, gpu_time })
     }
 }
 

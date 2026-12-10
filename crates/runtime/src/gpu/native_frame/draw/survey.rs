@@ -450,6 +450,9 @@ impl DrawLane {
             Some(true) => {
                 if super::super::regs::regvalid::draw(regs, c.opcode).is_ok() {
                     targets::observe_resolve(regs, evidence);
+                    for slot in [0, 1] {
+                        cx.images.observe_target(&cx.io, regs, Some(slot), None, evidence);
+                    }
                 } else {
                     evidence.unevaluated("resolve_attachments:register_proof");
                 }
@@ -644,6 +647,16 @@ impl DrawLane {
                 observe_result(indirect_slot(pair, loc), evidence);
             }
         }
+        if c.opcode == op::DRAW_INDEX_2 && pair.vertex.fetch.names_instance_id() != Ok(false) {
+            if let Some(table) = c.instance_ids.filter(|&table| table != 0) {
+                let _ = self.instance_id_table_checks(pair, table, |name| {
+                    evidence.failure(name);
+                    Ok(())
+                });
+                observe_range(cx, cx.io.arena.submission(at.queue, at.submit), GuestRange { base: table, len: u64::from(c.num_instances) * 4 },
+                    4, refusal::MULTI_INSTANCED_IDS_MISALIGNED, refusal::UNRUN_WRITER_READ, evidence);
+            }
+        }
         let mut pixel_invoked = None;
         match targets::decode_with(regs, sel, &modes) {
             Ok((t, facts)) => {
@@ -667,6 +680,17 @@ impl DrawLane {
                     }
                     }
                     Err(name) => evidence.reason(Reason::own(name)),
+                }
+                if super::super::regs::regvalid::draw(regs, c.opcode).is_ok() {
+                    for target in t.colors.iter().flatten() {
+                        cx.images.observe_target(&cx.io, regs, Some(u32::from(target.slot)), None, evidence);
+                    }
+                    if t.depth.is_some() {
+                        let custom = matches!(t.raster.locations, super::super::msaa::Locations::Custom { .. });
+                        cx.images.observe_target(&cx.io, regs, None, Some(custom), evidence);
+                    }
+                } else {
+                    evidence.unevaluated("draw_target_bindings:register_proof");
                 }
             }
             Err(name) => {
@@ -724,8 +748,8 @@ impl DrawLane {
             match item {
                 Item::Buffer { res, .. } | Item::Address { res } | Item::Formatted { res } => match io.buffer(res) {
                     Ok((r, ..)) if r.len != 0 => {
-                        if let Some(name) = cx.images.guest_sync_refusal(cx.io.arena, r) {
-                            evidence.failure(name);
+                        if io.is_read(res) {
+                            cx.images.observe_guest_sync_range(cx.io.arena, r, evidence);
                         }
                         observe_result(cx.io.arena.locate(r), evidence);
                         if io.is_read(res) && cx.unrun.covers(r) {
@@ -779,7 +803,7 @@ impl DrawLane {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn observe_bound_program(&self, c: &CommandCtx<'_>, cx: &Ctx<'_>, pair: &StagePair, program: &GraphicsProgram, tgt: &Targets, state: &EmitState, back: Option<&EmitState>, issue: &Issue, shaders: GraphicsShaders, pops: targets::PopsForm, evidence: &mut allwhy::Evidence) {
+    pub(super) fn observe_bound_program(&self, c: &CommandCtx<'_>, cx: &Ctx<'_>, pair: &StagePair, program: &GraphicsProgram, tgt: &Targets, facts: &DsFacts, state: &EmitState, back: Option<&EmitState>, issue: &Issue, shaders: GraphicsShaders, pops: targets::PopsForm, evidence: &mut allwhy::Evidence) {
         let sub = cx.io.arena.submission(c.queue, c.submit);
         let stage_unproved = |io: &StageIo| io.reads.iter().any(|&(base, len)| {
             let range = GuestRange { base, len };
@@ -805,9 +829,32 @@ impl DrawLane {
         if jobs != 0 && cx.ring == 0 { evidence.failure(resolve::refusal::NO_RING); }
         for (kind, io) in [(GfxStage::Vertex, Some(&pair.vertex)), (GfxStage::Pixel, pair.pixel.as_ref())] {
             let Some(io) = io else { continue };
+            let ps = if kind == GfxStage::Pixel {
+                match targets::ps_draw_of(c.regs, facts, tgt, io.writes_memory, crate::gpu::offer_modes::current().early_and_late) {
+                    Ok(ps) if ps.no_stage => continue,
+                    Ok(ps) => Some(ps.order),
+                    Err(name) => {
+                        evidence.failure(name);
+                        evidence.unevaluated("pixel_storage_test_order:shader_memory_writes");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
             match io.items() {
                 Ok(items) => {
                     observe_result(check_program(program, kind, &items), evidence);
+                    if items.iter().any(|item| matches!(item, Item::StorageImage { .. })) || stores_gpu_image(io) {
+                        if kind == GfxStage::Vertex {
+                            evidence.failure(refusal::STORAGE_IMAGE_VERTEX);
+                        } else {
+                            let _ = pixel_storage_checks(c.regs, tgt, program.ps_early_tests, ps, |name| {
+                                evidence.failure(name);
+                                Ok(())
+                            });
+                        }
+                    }
                     self.observe_samplers(cx, io, program.bindless, io.cpu_items(items), evidence);
                 }
                 Err(name) => evidence.failure(name),
@@ -889,6 +936,7 @@ impl DrawLane {
             }
             let first = group.targets.colors[i].expect("bound colour slot").slices.0;
             for layer in first..first + group.targets.layered.unwrap_or(1) {
+                cx.images.observe_attachment_history(s, layer, rect_to_taint(rect), evidence);
                 for h in cx.images.color_attachment_holes(s, layer, rect_to_taint(rect)) {
                     if h.name == hole::READ_BEFORE_WRITE {
                         let writers = cx.images.observed_refused_writers(s.base, 0, 0, (layer, 1));
@@ -914,6 +962,11 @@ impl DrawLane {
         if let Some(surface) = &group.depth {
             let layers = group.targets.depth.map_or((0, 1), |target| (target.slices.0, target.slices.1 - target.slices.0 + 1));
             for (why, plane) in [(reads.depth, reads::Plane::Depth), (reads.stencil, reads::Plane::Stencil)] {
+                if why.is_some() && plane == reads::Plane::Depth {
+                    for layer in layers.0..layers.0.saturating_add(layers.1) {
+                        cx.images.observe_attachment_history(surface, layer, rect_to_taint(rect), evidence);
+                    }
+                }
                 if why.is_none() || self.wrote.covers(surface.base, plane, reads::view_word(regs, plane, 0), rect) {
                     continue;
                 }
@@ -951,9 +1004,7 @@ fn observe_writers(cx: &Ctx<'_>, range: GuestRange, name: &'static str, evidence
 }
 
 fn observe_range(cx: &Ctx<'_>, sub: Option<u32>, range: GuestRange, align: u64, alignment: &'static str, writer_reason: &'static str, evidence: &mut allwhy::Evidence) {
-    if let Some(name) = cx.images.guest_sync_refusal(cx.io.arena, range) {
-        evidence.failure(name);
-    }
+    cx.images.observe_guest_sync_range(cx.io.arena, range, evidence);
     match cx.io.arena.locate(range) {
         Ok(buf) if buf.offset % align != 0 => evidence.failure(alignment),
         Ok(_) => {}
@@ -971,7 +1022,7 @@ fn observe_range(cx: &Ctx<'_>, sub: Option<u32>, range: GuestRange, align: u64, 
 }
 
 fn observe_image(cx: &Ctx<'_>, raw: &[u32; 8], write: bool, read: bool, uses: ImageUses, evidence: &mut allwhy::Evidence) {
-    cx.images.observe_texture(raw, write, uses, evidence);
+    cx.images.observe_texture(cx.io.arena, raw, write, uses, evidence);
     if !read { return; }
     let t = Tsharp::decode(raw);
     let (lo, hi) = if write { (t.base_level, t.base_level) } else { uses.reach.levels(t.base_level, t.last_level, t.min_lod) };

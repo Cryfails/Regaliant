@@ -346,6 +346,64 @@ pub struct DepthClearJob {
 }
 
 impl NativeImages {
+    pub(super) fn observe_target_bind(&self, arena: &dyn Arena, rec: &dyn Recorder, regs: &Regs, slot: Option<u32>, locations: Option<bool>, evidence: &mut super::super::issue::allwhy::Evidence) {
+        let target = match slot {
+            Some(slot) => color_target_spec(regs, slot),
+            None => depth_target_spec(regs),
+        };
+        let t = match target {
+            Ok(t) => t,
+            Err(name) => { evidence.failure(name); return; }
+        };
+        let layers = (t.slice, t.slice_count.max(1));
+        let held = self.surfaces.get(&t.base);
+        self.observe_refill_view(arena, t.base, (0, 0), layers, false, evidence);
+        if slot.is_none() {
+            let stencil = t.stencil.then(|| stencil_bytes(&t, ctx_reg(regs, 0x28044), t.stencil_base)).transpose();
+            let meta = t.compressed.then(|| htile_bind(regs, &t));
+            match stencil.and_then(|plane| DepthLayout::for_target(&t, meta.as_ref(), plane)) {
+                Ok(layout) => {
+                    if let Some(e) = held.filter(|e| e.made == Made::Depth) {
+                        match e.depth_layout {
+                            Some(held) => held.observe_rebind(layout, evidence),
+                            None => evidence.failure(name::TARGET_DEPTH_LAYOUT_CHANGED),
+                        }
+                        for plane in [Some(DsPlane::Depth), t.stencil.then_some(DsPlane::Stencil)].into_iter().flatten() {
+                            if let Err(n) = e.checked_plane(plane, e.image, (0, 1), (0, e.layers)) {
+                                evidence.failure(n);
+                            }
+                        }
+                        let remake = e.samples > 1 && !e.locations && locations == Some(true);
+                        if e.layers < t.layers || remake {
+                            if let Err(n) = self.preflight_growth_with(t.base, t.layers.max(e.layers), remake, rec, || locations == Some(true)) {
+                                evidence.failure(n);
+                            }
+                        }
+                    }
+                    let layers = self.facts(t.base).filter(|f| holds_depth_plane(f, &t)).map_or(t.layers, |f| t.layers.max(f.layers));
+                    if let Err(n) = layout.resized(layers).and_then(|layout| self.preflight_imports(&t, layout)) {
+                        evidence.failure(n);
+                    }
+                }
+                Err(name) => {
+                    evidence.failure(name);
+                    evidence.unevaluated("depth_target:plane_import_and_rebind");
+                }
+            }
+        }
+        if held.is_none() {
+            let work = super::super::issue::allwhy::ImageWork::Target(slot);
+            if slot.is_some() || t.samples == 1 || locations.is_some() {
+                let req = Request { format: t.format, volume: false, cube: false, width: t.width, height: t.height, depth: 1, levels: 1, layers: t.layers };
+                self.observe_create_request(&req, t.samples, locations.unwrap_or(false), work, evidence);
+            } else {
+                evidence.unevaluated("depth_target_create:sample_locations");
+            }
+            evidence.image_pending(work, "target_create:image_memory_bind");
+            evidence.image_pending(work, "target_create:initial_contents");
+        }
+    }
+
     pub(super) fn bind_depth(&mut self, io: &mut Io<'_>, regs: &Regs, defer: bool) -> Result<(Surface, Option<DepthClearJob>), &'static str> {
         let t = depth_target_spec(regs)?;
         let stencil = t.stencil.then(|| stencil_bytes(&t, ctx_reg(regs, 0x28044), t.stencil_base)).transpose()?;

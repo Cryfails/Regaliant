@@ -1567,6 +1567,11 @@ impl ImageStore for NativeImages {
                 io.holes.hole(Hole { name: n, addr: s.base, at: None, area: Some(Area { surface: s.base, x: 0, y: 0, w, h }), detail: None, span: None });
             }
         }
+        if let Some(observed) = &mut self.ledger.observed {
+            if self.stand.notes.is_empty() {
+                observed.completed.push(super::issue::allwhy::ImageWork::Texture(*tsharp, write));
+            }
+        }
         Ok(s)
     }
 
@@ -1578,6 +1583,11 @@ impl ImageStore for NativeImages {
         self.note_compression(s.base, t.compressed);
         // A draw writes some texels of a cell: a cell the arena holds newer bytes of is served before it.
         self.refill_for_target(io, s.base, (slice, count))?;
+        if let Some(observed) = &mut self.ledger.observed {
+            if self.stand.notes.is_empty() {
+                observed.completed.push(super::issue::allwhy::ImageWork::Target(Some(slot)));
+            }
+        }
         Ok(s)
     }
 
@@ -1691,13 +1701,7 @@ impl ImageStore for NativeImages {
     }
 
     fn depth_compare_format(&mut self, format: vk::Format) -> bool {
-        *self.compare_formats.entry(format).or_insert_with(|| {
-            let c = ctx();
-            let mut p3 = vk::FormatProperties3::default();
-            let mut p2 = vk::FormatProperties2::default().push_next(&mut p3);
-            unsafe { c.instance.get_physical_device_format_properties2(c.pdev, format, &mut p2) };
-            p3.optimal_tiling_features.contains(vk::FormatFeatureFlags2::SAMPLED_IMAGE_DEPTH_COMPARISON)
-        })
+        *self.compare_formats.entry(format).or_insert_with(|| Self::depth_compare_offer(format))
     }
 
     fn grown(&self) -> u64 {
@@ -1708,6 +1712,11 @@ impl ImageStore for NativeImages {
         self.depth_pattern = pattern;
         let surface = self.bind_depth(io, regs, defer);
         self.depth_pattern = None;
+        if let Some(observed) = &mut self.ledger.observed {
+            if surface.is_ok() && self.stand.notes.is_empty() {
+                observed.completed.push(super::issue::allwhy::ImageWork::Target(None));
+            }
+        }
         surface
     }
 
@@ -1960,6 +1969,9 @@ impl ImageStore for NativeImages {
             },
             m => m,
         };
+        if let Some(observed) = &mut self.ledger.observed {
+            observed.written(base, lo, hi, layers, must);
+        }
         self.ledger.record_levels_must(base, lo, hi, layers, &must);
         // A clear or a fill of exactly these cells wrote every texel: the arena's older bytes are not owed them.
         if must == Must::Whole {
@@ -2080,50 +2092,111 @@ impl ImageStore for NativeImages {
         self.survey_texture_impl::<false>(tsharp, write, uses, None)
     }
 
-    fn observe_texture(&self, tsharp: &[u32; 8], write: bool, uses: ImageUses, evidence: &mut super::issue::allwhy::Evidence) {
+    fn observe_texture(&self, arena: &dyn Arena, tsharp: &[u32; 8], write: bool, uses: ImageUses, evidence: &mut super::issue::allwhy::Evidence) {
+        use super::issue::allwhy::ImageWork;
         let uses = if write { ImageUses { store: true, ..uses } } else { uses };
         let Some(spec) = tsharp::observe_spec(tsharp, uses, write, evidence) else { return };
         let key = self.canon(spec.t.base);
-        if self.surfaces.get(&key).is_none_or(|e| e.touched != self.frame_no) {
-            evidence.unevaluated("texture_create_or_refill:current_allocation");
+        self.observe_texture_refill(arena, &spec, write, evidence);
+        let work = ImageWork::Texture(*tsharp, write);
+        if write && self.refill_will_serve(key) && self.refill_view_owed(key, (spec.base_level, spec.base_level), (spec.base_layer, spec.view_layers)) {
+            evidence.image_pending(work, "storage_refill:whole_overwrite_proof");
+        }
+        if let Err(name) = self.preflight_texture_planes(arena, tsharp, write, uses) {
+            evidence.failure(name);
+        }
+        if self.surfaces.get(&key).is_none() {
+            let cube = matches!(spec.dim, Dim::Cube | Dim::CubeArray);
+            let volume = spec.dim == Dim::D3;
+            let format = self.observed_texture_format(&spec, write, uses);
+            self.observe_create_request(&Request { format, cube, volume, width: spec.t.width, height: spec.t.height, depth: spec.depth, levels: spec.levels, layers: spec.layers }, spec.samples, false, work, evidence);
+            if !write || uses.fetch || uses.sample || uses.gather || uses.other {
+                evidence.image_pending(work, "texture_create:initial_contents");
+            }
+            evidence.image_pending(work, "texture_create:image_memory_bind");
+        } else if self.surfaces.get(&key).is_some_and(|e| e.touched != self.frame_no || e.layers < spec.layers || family_of(e) != family_of_spec(&spec)) {
+            evidence.image_pending(work, "texture_rebind:allocation_and_contents");
         }
         for name in self.survey_texture_impl::<true>(tsharp, write, uses, Some(spec)) {
             evidence.failure(name);
         }
     }
 
+    fn observe_target(&self, io: &Io<'_>, regs: &Regs, slot: Option<u32>, locations: Option<bool>, evidence: &mut super::issue::allwhy::Evidence) {
+        self.observe_target_bind(io.arena, &*io.rec, regs, slot, locations, evidence);
+    }
+
+    fn observe_refill_slots(&self, arena: &dyn Arena, evidence: &mut super::issue::allwhy::Evidence) {
+        self.observe_slot_refills(arena, evidence);
+    }
+
+    fn observe_guest_sync_range(&self, arena: &dyn Arena, range: GuestRange, evidence: &mut super::issue::allwhy::Evidence) {
+        self.observe_guest_sync(arena, range, evidence);
+    }
+
     fn observe_image_frame(&mut self, frame: usize) {
-        self.ledger.observed_frame = Some(frame);
-        self.ledger.observed_refused = Some(BTreeMap::new());
+        self.ledger.observed.get_or_insert_with(Box::default).frame = frame;
+    }
+
+    fn observe_image_writes(&mut self, cmd: u64, ran: bool, evidence: &mut super::issue::allwhy::Evidence) {
+        if let Some(observed) = &mut self.ledger.observed {
+            for work in observed.completed.drain(..) {
+                evidence.image_completed(work);
+            }
+            observed.finish(&self.surfaces, cmd, ran && evidence.has_failure());
+        }
     }
 
     fn observed_attachment_refused(&self, base: u64, layer: u32) -> bool {
         self.ledger.refused.contains(&(self.canon(base), 0, layer))
     }
 
+    fn observe_attachment_history(&self, surface: &Surface, layer: u32, rect: CoverRect, evidence: &mut super::issue::allwhy::Evidence) {
+        use ash::vk::Handle as _;
+        let base = self.canon(surface.base);
+        let extent = (surface.extent.width, surface.extent.height);
+        let Some(rect) = cover::clip(rect, extent) else { return };
+        if self.surfaces.get(&base).is_none_or(|e| e.image != surface.image || layer >= e.layers) {
+            return;
+        }
+        let Some(observed) = &self.ledger.observed else { return };
+        if let Some(cell) = observed.cells.get(&(base, 0, layer)) {
+            if cell.clean.as_ref().is_none_or(|c| !c.covers(rect, extent)) {
+                evidence.dependency(hole::READ_BEFORE_WRITE, cell.writers.iter().copied());
+                evidence.detail(hole::READ_BEFORE_WRITE, format!("attachment_layer:{layer}"));
+            }
+        }
+        if let Some(cell) = observed.carry.get(&(base, surface.image.as_raw(), 0, layer)) {
+            if cell.clean.as_ref().is_none_or(|c| !c.covers(rect, extent)) {
+                evidence.carried(name::CARRY_INCOMPLETE, cell.writers.iter().copied());
+            }
+        }
+    }
+
     fn observed_carried_writers(&self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) -> Vec<super::issue::allwhy::WriterRef> {
         use ash::vk::Handle as _;
         let base = self.canon(base);
-        let Some(e) = self.surfaces.get(&base).filter(|e| e.incomplete) else { return Vec::new() };
+        let Some(observed) = &self.ledger.observed else { return Vec::new() };
+        let Some(e) = self.surfaces.get(&base) else { return Vec::new() };
         let image = e.image.as_raw();
         let end = layers.0.saturating_add(layers.1.max(1));
-        self.ledger.observed_carry
+        observed.carry
             .range((base, image, lo, 0)..=(base, image, hi.max(lo), u32::MAX))
             .filter(|(key, _)| (layers.0..end).contains(&key.3))
-            .flat_map(|(_, ids)| ids.iter().copied())
+            .flat_map(|(_, cell)| cell.writers.iter().copied())
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect()
     }
 
     fn observed_refused_writers(&self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) -> Vec<u64> {
-        let Some(writers) = &self.ledger.observed_refused else { return Vec::new() };
+        let Some(observed) = &self.ledger.observed else { return Vec::new() };
         let base = self.canon(base);
         let end = layers.0.saturating_add(layers.1.max(1));
-        writers
+        observed.cells
             .range((base, lo, 0)..=(base, hi.max(lo), u32::MAX))
-            .filter(|(key, _)| (layers.0..end).contains(&key.2) && self.ledger.refused.contains(key))
-            .flat_map(|(_, ids)| ids.iter().copied())
+            .filter(|(key, _)| (layers.0..end).contains(&key.2))
+            .flat_map(|(_, cell)| cell.writers.iter().copied())
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect()
@@ -2301,10 +2374,14 @@ impl ImageStore for NativeImages {
         }
         self.session_written.extend(now);
         // `written()` and the final copy mean the frame's own writes: the record starts empty.
+        let observed = self.ledger.observed.take().map(|mut observed| {
+            observed.next_frame(&self.surfaces);
+            observed
+        });
         self.ledger = WriteLedger {
             log_on: self.ledger.log_on,
             cmd: Unrun::NO_CMD,
-            observed_carry: self.ledger.carried_writers(&self.surfaces),
+            observed,
             ..WriteLedger::default()
         };
         self.fills.clear();
@@ -2333,6 +2410,16 @@ impl ImageStore for NativeImages {
         if let Some(mut table) = super::bindless::existing() {
             table.frame_start(self.frame_no);
         }
+    }
+}
+
+impl NativeImages {
+    fn depth_compare_offer(format: vk::Format) -> bool {
+        let c = ctx();
+        let mut p3 = vk::FormatProperties3::default();
+        let mut p2 = vk::FormatProperties2::default().push_next(&mut p3);
+        unsafe { c.instance.get_physical_device_format_properties2(c.pdev, format, &mut p2) };
+        p3.optimal_tiling_features.contains(vk::FormatFeatureFlags2::SAMPLED_IMAGE_DEPTH_COMPARISON)
     }
 }
 

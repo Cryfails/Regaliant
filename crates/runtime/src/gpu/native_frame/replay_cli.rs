@@ -323,8 +323,8 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
         None => (0..save.meta.frames).collect(),
     };
     if frames.is_empty() && a.run_all {
-        print!("{}", issue::allwhy::Totals::default().text());
-        return Ok(());
+        std::fs::create_dir_all(&a.out).map_err(|e| format!("{}: {e}", a.out.display()))?;
+        return write_allwhy(a, &issue::allwhy::Totals::default().text());
     }
     std::fs::create_dir_all(&a.out).map_err(|e| format!("{}: {e}", a.out.display()))?;
     // The native draws use the shader-object device (`direct::device`): its switch is set before Vulkan comes up.
@@ -442,9 +442,14 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
             let path = a.out.join(format!("allreasons-{i}.txt"));
             std::fs::write(&path, allreasons).map_err(|e| format!("{}: {e}", path.display()))?;
         }
+        println!("frame {i}: census_holes {}", native.census_holes);
         for row in native.census_only.lines() {
             println!("frame {i}: {row}");
         }
+        println!(
+            "frame {i}: draws ran clean {}, ran tainted {}, refused {}; dispatches ran clean {}, ran tainted {}, refused {}",
+            native.draws.done, native.draws.tainted, native.draws.refused(), native.dispatches.done, native.dispatches.tainted, native.dispatches.refused()
+        );
         println!("frame {i}: memory at the frame's end: {}; {}", super::memstat::process_line(), super::memstat::report());
         println!("frame {i}: blocks inflated {} (inflate and check {:.0} ms, added up over every thread); blocks inflated again at a reset {} ({:.0} ms)", save.inflated.load(std::sync::atomic::Ordering::Relaxed), save.inflate_ns.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6, save.reinflated.load(std::sync::atomic::Ordering::Relaxed), save.reinflate_ns.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6);
         println!("frame {i}: pointer_canonical_high: {}", super::guest::take_pointer_canonical_high());
@@ -496,10 +501,6 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
                 Err(e) => println!("frame {i}: no compare-{i}.png: {e}"),
             }
         }
-        println!(
-            "frame {i}: draws ran clean {}, ran tainted {}, refused {}; dispatches ran clean {}, ran tainted {}, refused {}",
-            native.draws.done, native.draws.tainted, native.draws.refused(), native.dispatches.done, native.dispatches.tainted, native.dispatches.refused()
-        );
         if let Some(s) = &shaders {
             let (built, refused, held) = s.form_counts();
             println!("frame {i}: second_forms={built} refused={refused} held_draws={held}");
@@ -516,8 +517,16 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
         println!("frame {i}: {}{timing}; wall {:.1} s; wrote {}, {}, {} and {}", native.summary, frame_start.elapsed().as_secs_f64(), txt.display(), holes_txt.display(), png_path.display(), holes_png_path.display());
     }
     if let Some(all) = session.all_reasons() {
-        print!("{all}");
+        write_allwhy(a, &all)?;
     }
+    Ok(())
+}
+
+fn write_allwhy(a: &ReplayArgs, text: &str) -> Result<(), String> {
+    let filename = a.frame.map_or_else(|| "allwhy.txt".to_owned(), |i| format!("allwhy-{i}.txt"));
+    let path = a.out.join(filename);
+    std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
+    print!("{text}");
     Ok(())
 }
 

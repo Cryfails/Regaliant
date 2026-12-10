@@ -833,6 +833,20 @@ pub(super) fn cube_compatible(p: &Plan) -> bool {
 }
 
 impl NativeImages {
+    fn texture_compare_candidate(s: &TextureSpec, write: bool, uses: ImageUses) -> Option<vk::Format> {
+        if uses.compared && !write && !s.dcc && matches!(s.dim, Dim::D2 | Dim::D2Array | Dim::Cube | Dim::CubeArray) {
+            depth_twin(s.format)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn observed_texture_format(&self, s: &TextureSpec, write: bool, uses: ImageUses) -> vk::Format {
+        Self::texture_compare_candidate(s, write, uses)
+            .filter(|format| self.compare_formats.get(format).copied().unwrap_or_else(|| Self::depth_compare_offer(*format)))
+            .unwrap_or(s.format)
+    }
+
     /// A sampler from the S# and the recipe's compare flag (the seam's `sampler` has no flag: it passes false).
     pub fn sampler_cmp(&mut self, s: &[u32; 4], compare: bool) -> Result<vk::Sampler, &'static str> {
         self.sampler_inner(s, compare, rres_sampler::SampleUses::default())
@@ -1050,9 +1064,7 @@ impl NativeImages {
         // DCC and a colour format with a depth twin only; a T# a storage view writes (a depth format has no storage use, so one
         // image cannot be written as colour and read as depth: Vulkan leaves aliased images of different formats undefined), a
         // 3D one, one with DCC and any other format stay colour images and the draw's named refusal.
-        let twin = (uses.compared && !write && !s.dcc && matches!(s.dim, Dim::D2 | Dim::D2Array | Dim::Cube | Dim::CubeArray))
-            .then(|| depth_twin(s.format))
-            .flatten()
+        let twin = Self::texture_compare_candidate(&s, write, uses)
             .filter(|f| self.depth_compare_format(*f));
         // A colour image of this shape an earlier read of the frame made from the save, which nothing wrote: its bytes are the
         // save's, so the depth image made from the same save replaces it (the earlier reads used the old image, still alive).

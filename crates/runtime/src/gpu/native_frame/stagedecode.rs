@@ -13,6 +13,7 @@ use super::draw::{CodeStore, Instance, StageIo, StageMem, StagePair, Stages, cod
 use super::guest::{Addr, Guest, Val, Why};
 use super::coverproof::{self, StageCover};
 use super::issue::seam::{Arena, BufRef, StrictReplay, Unrun};
+use super::issue::allwhy::Evidence;
 use super::issue::taint::{StandIn, stand_in_of_lax};
 use super::regs::Regs;
 use super::resolve::{Chain, GpuRes, Job, Kind, Src};
@@ -707,17 +708,175 @@ fn iface_refusal(regs: &Regs, pins: &[Pin], choices: &[Choice]) -> Option<&'stat
 /// per-sample draw's POS_FLOAT_LOCATION and ANCILLARY bit, `pixel_spec`). No allocation; the slice is empty for every draw that is not per-sample.
 fn iface_refusal_free(regs: &Regs, pins: &[Pin], choices: &[Choice], free: &[(u32, u32)]) -> Option<&'static str> {
     for p in pins {
-        let mask = free.iter().filter(|f| f.0 == p.addr).fold(p.mask, |m, f| m & !f.1);
-        if iface_read(regs, p.sp, p.addr) & mask != p.want & mask {
+        if pin_refused(regs, p, free) {
             return Some(p.refusal);
         }
     }
     for c in choices {
-        if !c.values.contains(&((iface_read(regs, c.sp, c.addr) >> c.lo) & c.mask)) {
+        if choice_refused(regs, c) {
             return Some(c.refusal);
         }
     }
     None
+}
+
+fn pin_refused(regs: &Regs, pin: &Pin, free: &[(u32, u32)]) -> bool {
+    let mask = free.iter().filter(|f| f.0 == pin.addr).fold(pin.mask, |m, f| m & !f.1);
+    iface_read(regs, pin.sp, pin.addr) & mask != pin.want & mask
+}
+
+fn choice_refused(regs: &Regs, choice: &Choice) -> bool {
+    !choice.values.contains(&((iface_read(regs, choice.sp, choice.addr) >> choice.lo) & choice.mask))
+}
+
+fn vertex_legacy_stages(stages: u32) -> bool {
+    stages & VGT_STAGES_LEGACY != 0 || stages & VGT_STAGES_PRIMGEN_EN == 0
+}
+
+fn pixel_free_fields(per_sample: bool) -> &'static [(u32, u32)] {
+    if per_sample { &[(SPI_BARYC_CNTL, 3 << 16), (SPI_PS_INPUT_ADDR, 1 << 13)] } else { &[] }
+}
+
+fn sample_position_bad(baryc: u32) -> bool {
+    (baryc >> 16) & 3 != 2
+}
+
+fn sample_coverage_bad(input_addr: u32) -> bool {
+    input_addr & (1 << 14) != 0
+}
+
+fn pixel_input_count(control: u32) -> Option<u32> {
+    let count = control & 0x3f;
+    (count <= 32).then_some(count)
+}
+
+fn pixel_export_bad(col: u32, slot: u32) -> bool {
+    (col >> (4 * slot)) & 0xf > 9
+}
+
+fn pixel_input_offset_bad(control: u32) -> bool {
+    let off = control & 0x3f;
+    off > 0x20 || (off == 0x20 && control & (1 << 10) != 0)
+}
+
+fn pixel_input_wrap(control: u32) -> u8 {
+    if control & 0x3f == 0x20 || (control >> 10) & 1 != 0 { 0 } else { ((control >> 13) & 0xf) as u8 }
+}
+
+fn observe_stage_rule(detail: &str, field: impl std::fmt::Display, failed: Option<bool>, evidence: &mut Evidence) {
+    let name = format!("{}:{detail}", refusal::STAGE_PREPARE_FAILED);
+    match failed {
+        Some(true) => {
+            evidence.failure(&name);
+            evidence.detail(&name, field.to_string());
+        }
+        Some(false) => {}
+        None => evidence.unevaluated(format!("{name}:{field}:register_proof")),
+    }
+}
+
+fn stage_failure(error: Refuse, field: impl std::fmt::Display, evidence: &mut Evidence) {
+    if let Some(input) = error.detail.strip_prefix("unknown:") {
+        evidence.unevaluated(format!("{field}:{input}"));
+        return;
+    }
+    if error.detail == cs_refusal::UNRUN_WRITER_READ {
+        let writers = error.addr.map_or_else(Vec::new, |base| evidence.overlapping_writers(GuestRange { base, len: 4 }, true));
+        evidence.dependency(error.detail, writers);
+        evidence.detail(error.detail, field.to_string());
+        return;
+    }
+    let name = if error.name == refusal::STAGE_PREPARE_FAILED {
+        format!("{}:{}", error.name, error.detail)
+    } else {
+        error.name.to_owned()
+    };
+    evidence.failure(&name);
+    evidence.detail(&name, field.to_string());
+    if let Some(addr) = error.addr {
+        evidence.detail(&name, format!("operand:{addr:#x}"));
+    }
+}
+
+fn observe_interface(regs: &Regs, pins: &[Pin], choices: &[Choice], mode: Option<bool>, evidence: &mut Evidence) {
+    for pin in pins {
+        let depends_on_mode = pixel_free_fields(true).iter().any(|&(addr, mask)| addr == pin.addr && pin.mask & mask != 0);
+        let known = regs.proven_addr(pin.addr) && (mode.is_some() || !depends_on_mode);
+        observe_stage_rule(pin.refusal, format_args!("{:#x}", pin.addr),
+            known.then(|| pin_refused(regs, pin, pixel_free_fields(mode.unwrap_or(false)))), evidence);
+    }
+    for choice in choices {
+        observe_stage_rule(choice.refusal, format_args!("{:#x}", choice.addr),
+            regs.proven_addr(choice.addr).then(|| choice_refused(regs, choice)), evidence);
+    }
+}
+
+fn observe_stage_registers(regs: &Regs, barycentric: bool, evidence: &mut Evidence) {
+    use super::regs::Space;
+    let f = folded();
+    let ctx = |addr| regs.proven_addr(addr).then(|| targets::ctx(regs, addr));
+    observe_stage_rule(LEGACY_STAGE_ENABLED, "vgt_shader_stages_en", ctx(VGT_SHADER_STAGES_EN).map(vertex_legacy_stages), evidence);
+    observe_interface(regs, &f.vertex, &f.vertex_choices, Some(false), evidence);
+    if !regs.proven(Space::Sh, PS_PGM_LO) || !regs.proven(Space::Sh, PS_PGM_HI) {
+        evidence.unevaluated("pixel_stage:program_enable");
+        return;
+    }
+    if pixel_addr(regs) == 0 {
+        return;
+    }
+
+    let addr = ctx(SPI_PS_INPUT_ADDR);
+    let per_sample = match ctx(0x28be0).map(|_| super::msaa::log2_samples(regs)) {
+        Some(Ok(0) | Err(_)) => Some(false),
+        Some(Ok(_)) => ctx(0x28804).map(|v| (v >> 4) & 7 != 0),
+        None => None,
+    };
+    observe_interface(regs, &f.pixel, &f.pixel_choices, per_sample, evidence);
+    if per_sample != Some(false) {
+        let position = per_sample.zip(ctx(SPI_BARYC_CNTL)).map(|(_, word)| sample_position_bad(word));
+        let cover = per_sample.zip(addr).map(|(_, word)| sample_coverage_bad(word));
+        observe_stage_rule("ps_per_sample_pos_float_location", "spi_baryc_cntl", position, evidence);
+        observe_stage_rule("ps_per_sample_coverage", "spi_ps_input_addr", cover, evidence);
+    }
+    observe_stage_rule("ps_input_ena", "spi_ps_input_ena", ctx(SPI_PS_INPUT_ENA).zip(addr).map(|(a, b)| a != b), evidence);
+    for slot in 0..8 {
+        observe_stage_rule("spi_col_format", slot, ctx(SPI_SHADER_COL_FORMAT).map(|col| pixel_export_bad(col, slot)), evidence);
+    }
+    let control = ctx(SPI_PS_IN_CONTROL);
+    observe_stage_rule("ps_in_control_count", "spi_ps_in_control", control.map(|word| pixel_input_count(word).is_none()), evidence);
+    let Some(count) = control.and_then(pixel_input_count) else {
+        evidence.unevaluated("pixel_input_controls:interpolant_count");
+        return;
+    };
+    for slot in 0..count {
+        let word = ctx(SPI_PS_INPUT_CNTL_0 + 4 * slot);
+        observe_stage_rule("ps_input_control_bits", slot, word.map(|v| v & f.cntl_mask != 0), evidence);
+        observe_stage_rule("ps_input_offset", slot, word.map(pixel_input_offset_bad), evidence);
+        if !barycentric {
+            observe_stage_rule(translate::CYL_WRAP_UNOFFERED, slot,
+                word.filter(|&v| v & f.cntl_mask == 0 && !pixel_input_offset_bad(v)).map(|v| pixel_input_wrap(v) != 0), evidence);
+        }
+    }
+}
+
+#[test]
+fn allwhy_keeps_pixel_register_checks_when_vertex_and_earlier_interpolants_fail() {
+    use super::regs::Space;
+    let mut regs = Regs::new().proven_for_test();
+    regs.set(Space::Sh, PS_PGM_LO, 1);
+    regs.set(Space::Ctx, (SPI_PS_IN_CONTROL - 0x28000) / 4, 3);
+    regs.set(Space::Ctx, (SPI_PS_INPUT_CNTL_0 - 0x28000) / 4, 0x3f);
+    regs.set(Space::Ctx, (SPI_PS_INPUT_CNTL_0 - 0x28000) / 4 + 1, 1 << 13);
+    regs.set(Space::Ctx, (SPI_SHADER_COL_FORMAT - 0x28000) / 4, 0xf);
+    for (active, barycentric) in [(true, false), (true, true), (false, false)] {
+        regs.set(Space::Sh, PS_PGM_LO, u32::from(active));
+        let mut evidence = Evidence::default();
+        observe_stage_registers(&regs, barycentric, &mut evidence);
+        assert!(evidence.contains("stage_prepare_failed:legacy_stage_enabled"));
+        assert_eq!(evidence.contains("stage_prepare_failed:spi_col_format"), active);
+        assert_eq!(evidence.contains("stage_prepare_failed:ps_input_offset"), active);
+        assert_eq!(evidence.contains(&format!("stage_prepare_failed:{}", translate::CYL_WRAP_UNOFFERED)), active && !barycentric);
+    }
 }
 
 
@@ -832,7 +991,7 @@ pub fn take_ps_word_counts() -> String {
 ///   input has no interpolation to wrap, so its bits change nothing and are not kept. No wrapped channel: no `cyl_wrap` entry at all.
 /// A program whose registers hold none of these has the default words and so the key it always had. Cost: a few shifts per draw.
 pub(crate) fn ps_words_of(baryc: u32, input_addr: u32, controls: &[u32]) -> translate::PsWords {
-    let wraps: Vec<u8> = controls.iter().map(|&c| if c & 0x3F == 0x20 || (c >> 10) & 1 != 0 { 0 } else { ((c >> 13) & 0xF) as u8 }).collect();
+    let wraps: Vec<u8> = controls.iter().copied().map(pixel_input_wrap).collect();
     translate::PsWords {
         pos_ulc: (baryc >> 20) & 1 != 0 && input_addr & 0x300 != 0,
         front_all_bits: (baryc >> 24) & 1 != 0 && input_addr & 0x1000 != 0,
@@ -1350,6 +1509,9 @@ pub enum StageObject {
 pub trait StageObjects: Send + Sync {
     /// The shader object beside the code at `addr`.
     fn object(&self, addr: u64) -> StageObject;
+    fn inspect(&self, _addr: u64) -> Option<(StageObject, Lookup)> {
+        None
+    }
     /// The header record (`capture::saved_header`) of the header at `header` for a stage whose program register is `program_lo`.
     /// Err names why there is none: `refusal::SHADER_HEADER_UNREAD` when a word the record is made of is not in the memory, `store_miss`
     /// when the words are there and do not lay out as a record.
@@ -1998,10 +2160,21 @@ impl NativeStages {
     }
 
     fn read_program(&mut self, arena: &dyn Arena, addr: u64, lookup: Lookup) -> Result<Arc<Code>, &'static str> {
+        let words = Self::program_words(arena, addr, lookup)?;
+        let hash = content_hash(&words);
+        if let Some(known) = self.decoded.get(&hash) {
+            return Ok(known.clone());
+        }
+        let code = Self::decode_words(words, hash)?;
+        self.decoded.insert(hash, code.clone());
+        Ok(code)
+    }
+
+    fn program_words(arena: &dyn Arena, addr: u64, lookup: Lookup) -> Result<Vec<u32>, &'static str> {
         // A registered program has the size its `sceAgcCreateShader` call gave (the compute lane's `hash_program`
         // takes it the same way). An address no registration names is read to its first s_endpgm, which is proven to
         // be the program's end only where no branch leaves that prefix (`closed_prefix`).
-        let words = match lookup {
+        Ok(match lookup {
             Lookup::Registered { size, .. } => {
                 if size < 4 {
                     return Err(cs_refusal::PGM_UNREADABLE);
@@ -2017,17 +2190,14 @@ impl NativeStages {
             Lookup::Moving => return Err(cs_refusal::PGM_REGISTRATION_MOVED),
             Lookup::Refused(name) => return Err(name),
             Lookup::Absent => Self::unregistered_words(arena, addr)?,
-        };
-        let hash = content_hash(&words);
-        if let Some(known) = self.decoded.get(&hash) {
-            return Ok(known.clone());
-        }
+        })
+    }
+
+    fn decode_words(words: Vec<u32>, hash: u64) -> Result<Arc<Code>, &'static str> {
         let insts = rdna::decode_native_program(&words).map_err(|_| cs_refusal::PGM_UNDECODABLE)?;
         let writes_memory = translate::writes_memory(&insts);
         let mrtz_alpha = translate::mrtz_alpha(&insts);
-        let code = Arc::new(Code { hash, words, insts, writes_memory, mrtz_alpha });
-        self.decoded.insert(hash, code.clone());
-        Ok(code)
+        Ok(Arc::new(Code { hash, words, insts, writes_memory, mrtz_alpha }))
     }
 
     /// The words of an unregistered program: up to and including its first s_endpgm instruction, when no branch
@@ -2061,8 +2231,14 @@ impl NativeStages {
         if let Some(found) = self.plans.get(&key) {
             return found.clone().map_err(failed);
         }
+        let made = Self::make_plan(code, user_sgprs, user_base);
+        self.plans.insert(key, made.clone());
+        made.map_err(failed)
+    }
+
+    fn make_plan(code: &Code, user_sgprs: u16, user_base: u16) -> Result<Arc<Planned>, &'static str> {
         let plan = rdna::analysis::analyze_opts(&code.insts, user_sgprs, user_base, false);
-        let made = if plan.errors.is_empty() {
+        if plan.errors.is_empty() {
             let formats = if plan.resources.iter().any(|r| r.kind == ResKind::Buffer) { crate::gpu::desc::format_resources(&code.insts, &plan) } else { 0 };
             let compared = compared_images(&code.insts, &plan);
             let images = if plan.resources.iter().any(|r| r.kind == ResKind::Image) {
@@ -2074,16 +2250,14 @@ impl NativeStages {
             Ok(Arc::new(Planned { plan: Arc::new(plan), formats, fmt, compared, images }))
         } else {
             Err("plan_errors")
-        };
-        self.plans.insert(key, made.clone());
-        made.map_err(failed)
+        }
     }
 
     /// The translator's spec of the vertex (NGG) stage from the registers (the part before its resources).
     fn vertex_spec(&self, regs: &Regs, base_instance: Option<u16>) -> Result<Spec, Refuse> {
         let stages = targets::ctx(regs, VGT_SHADER_STAGES_EN);
         // The NGG stage only: no LS, HS, ES, GS or legacy VS stage on and NGG primitive generation on (`FIELDS`, `Gated`).
-        if stages & VGT_STAGES_LEGACY != 0 || stages & VGT_STAGES_PRIMGEN_EN == 0 {
+        if vertex_legacy_stages(stages) {
             return Err(failed(LEGACY_STAGE_ENABLED));
         }
         let f = folded();
@@ -2120,7 +2294,7 @@ impl NativeStages {
         // Ancillary[11:8]). Those two fields are this rule's, not the pinned zero of a one-sample draw; every other field of both words is pinned as ever.
         let mode = super::msaa::pixel_mode(regs, ctx(SPI_PS_INPUT_ADDR));
         let per_sample = mode == translate::SampleMode::PerSample;
-        let free: &[(u32, u32)] = if per_sample { &[(0x286E0, 3 << 16), (0x286D0, 1 << 13)] } else { &[] };
+        let free = pixel_free_fields(per_sample);
         if let Some(d) = iface_refusal_free(regs, &f.pixel, &f.pixel_choices, free) {
             return Err(failed(d));
         }
@@ -2128,10 +2302,10 @@ impl NativeStages {
             // POS_FLOAT_LOCATION 2 and nothing else (0 would put FragCoord at the pixel, 1 and 3 name no Vulkan state), and no SAMPLE_COVERAGE VGPR:
             // under sample shading Vulkan's SampleMask input holds the one sample's bit, and the hardware's VGPR is the pixel's coverage (LLPC masks it
             // to the sample), so the value a program would read is not the one Vulkan offers.
-            if (ctx(SPI_BARYC_CNTL) >> 16) & 3 != 2 {
+            if sample_position_bad(ctx(SPI_BARYC_CNTL)) {
                 return Err(failed("ps_per_sample_pos_float_location"));
             }
-            if ctx(SPI_PS_INPUT_ADDR) & (1 << 14) != 0 {
+            if sample_coverage_bad(ctx(SPI_PS_INPUT_ADDR)) {
                 return Err(failed("ps_per_sample_coverage"));
             }
         }
@@ -2139,11 +2313,11 @@ impl NativeStages {
         if ctx(SPI_PS_INPUT_ENA) != ctx(SPI_PS_INPUT_ADDR) {
             return Err(failed("ps_input_ena"));
         }
-        if in_control & 0x3F > 32 {
+        let Some(input_count) = pixel_input_count(in_control) else {
             return Err(failed("ps_in_control_count"));
-        }
+        };
         let col = ctx(SPI_SHADER_COL_FORMAT);
-        if (0..8).any(|m| (col >> (4 * m)) & 0xF > 9) {
+        if (0..8).any(|m| pixel_export_bad(col, m)) {
             return Err(failed("spi_col_format"));
         }
         let mut spec = self.common_spec(StageKind::Fragment);
@@ -2162,7 +2336,7 @@ impl NativeStages {
         // The input words (`Rule::Words`, `Spec::ps_words`, one rule for the draw and the whole-game store: `ps_words_of`).
         let baryc = ctx(SPI_BARYC_CNTL);
         let mut controls = Vec::new();
-        for n in 0..in_control & 0x3F {
+        for n in 0..input_count {
             let c = ctx(SPI_PS_INPUT_CNTL_0 + 4 * n);
             let off = c & 0x3F;
             if c & f.cntl_mask != 0 {
@@ -2172,7 +2346,7 @@ impl NativeStages {
             // OFFSET above 0x20 is a passthrough read of a parameter, and so is OFFSET 0x20 with FLAT_SHADE (RADV 23.1.0
             // `offset_to_ps_input`: the explicit form ORs bit 5 into parameter 0 and sets FLAT_SHADE; a DEFAULT_VAL constant has no
             // FLAT_SHADE): the translator has no passthrough form.
-            if off > 0x20 || (off == 0x20 && c & (1 << 10) != 0) {
+            if pixel_input_offset_bad(c) {
                 return Err(failed("ps_input_offset"));
             }
             spec.ps_inputs.push(PsInput { param: (off & 0x1F) as u8, flat: (c >> 10) & 1 != 0, default: (off == 0x20).then_some(((c >> 8) & 3) as u8) });
@@ -2332,17 +2506,15 @@ impl NativeStages {
         let tried = Tried::new(mem.arena);
         self.log.borrow_mut().clear();
         self.lax_scratch.borrow_mut().clear();
-        let stood_extent: RefCell<Vec<StandIn>> = RefCell::new(Vec::new());
         let out = (|| -> Result<Arc<Facts>, Refuse> {
             let guest = Guest { arena: &tried, stale: &Default::default(), unrun: Some(super::issue::seam::BookRef::Plain(&self.none)), blanket: false, log: Some(&self.log), sub: mem.sub, lax: self.run_all.then_some(&self.lax_scratch) };
-            let (spec_resources, resources, gpu) = self.resolve(&guest, planned, user, addr, &stood_extent)?;
-            let sgpr = Self::sgpr_block(&guest, &planned.plan, user, addr);
+            let (spec_resources, resources, gpu) = self.resolve(&guest, planned, user, addr, None)?;
+            let sgpr = Self::sgpr_block(&guest, &planned.plan, user, addr, None);
             let reads = std::mem::take(&mut *self.log.borrow_mut());
             // `--run-all`: what the reads took in place of a refusal (words in an arena gap read as zero, an unbounded pointer
             // given an extent).
             let mut stood: Vec<StandIn> = Vec::new();
             stood.extend(self.lax_scratch.borrow().iter().filter(|(_, k)| *k == "arena_gap").map(|&(a, k)| StandIn { addr: a, ..stand_in_of_lax(k).unwrap() }));
-            stood.extend(stood_extent.borrow().iter().copied());
             Ok(Arc::new(Facts { spec_resources, resources, gpu, sgpr, reads, stood }))
         })();
         if let Some(stamp) = stamp {
@@ -2369,111 +2541,154 @@ impl NativeStages {
     }
 
     /// The descriptors of the plan's resources, read through the arena, and their specs.
-    fn resolve(&self, guest: &Guest<'_>, planned: &Planned, user: &[u32], addr: u64, _stood: &RefCell<Vec<StandIn>>) -> Result<(Vec<ResSpec>, Vec<Resolved>, Vec<GpuRes>), Refuse> {
+    fn resolve<const OBSERVE: bool>(&self, guest: &super::guest::GuestReader<'_, OBSERVE>, planned: &Planned, user: &[u32], addr: u64,
+        mut observation: Option<(&str, &mut Evidence)>) -> Result<(Vec<ResSpec>, Vec<Resolved>, Vec<GpuRes>), Refuse> {
         let plan = &planned.plan;
         let mut resources = Vec::with_capacity(plan.resources.len());
         let mut specs: Vec<ResSpec> = Vec::with_capacity(plan.resources.len());
         let mut gpu: Vec<GpuRes> = Vec::new();
         for (i, res) in plan.resources.iter().enumerate() {
-            if res.kind == ResKind::ImageTable {
-                // The entries of an image table: 32 bytes each from the table's base, as many as `table_entries` proves (a V#'s
-                // range, or the length the analysis proved for a pointer; None, or more than the `IMAGE_TABLE_LEN` entries the
-                // translation indexes, is refused by name, never cut: an index past the cut would read an entry the shader never
-                // had). A table (or an entry) a shader of the frame wrote is resolved on the device over the same count, and
-                // its spec is the stored pair's, as for an image.
-                match compute::read_table(guest, res, user, addr, true).map_err(refused)? {
-                    compute::TableRead::Cpu(entries, _) => {
-                        let first = entries.iter().flatten().next().ok_or(failed("image_table_unusable"))?;
-                        let dim = ImageDim::from_type(first.ty, first.depth).ok_or(failed("image_table_unusable"))?;
-                        specs.push(ResSpec::Image { dim, class: compute::image_num_class(first.format).map_err(failed)?, depth: false });
-                        resources.push(Resolved::ImageTable(entries));
+            let result = (|| -> Result<(), Refuse> {
+                if res.kind == ResKind::ImageTable {
+                    // The entries of an image table: 32 bytes each from the table's base, as many as `table_entries` proves (a V#'s
+                    // range, or the length the analysis proved for a pointer; None, or more than the `IMAGE_TABLE_LEN` entries the
+                    // translation indexes, is refused by name, never cut: an index past the cut would read an entry the shader never
+                    // had). A table (or an entry) a shader of the frame wrote is resolved on the device over the same count, and
+                    // its spec is the stored pair's, as for an image.
+                    match compute::read_table(guest, res, user, addr, true).map_err(refused)? {
+                        compute::TableRead::Cpu(entries, _) => {
+                            let first = entries.iter().flatten().next().ok_or(failed("image_table_unusable"))?;
+                            let dim = ImageDim::from_type(first.ty, first.depth).ok_or(failed("image_table_unusable"))?;
+                            specs.push(ResSpec::Image { dim, class: compute::image_num_class(first.format).map_err(failed)?, depth: false });
+                            resources.push(Resolved::ImageTable(entries));
+                        }
+                        compute::TableRead::Device(entries) => {
+                            specs.push(ResSpec::Sampler);
+                            resources.push(Resolved::ImageTable(Vec::new()));
+                            gpu.push(GpuRes { res: i, kind: Kind::Image, words: entries.into_iter().flatten().collect(), table: true, written: res.written });
+                        }
                     }
-                    compute::TableRead::Device(entries) => {
-                        specs.push(ResSpec::Sampler);
-                        resources.push(Resolved::ImageTable(Vec::new()));
-                        gpu.push(GpuRes { res: i, kind: Kind::Image, words: entries.into_iter().flatten().collect(), table: true, written: res.written });
+                    return Ok(());
+                }
+                let mut w = [0u32; 8];
+                let mut words: Vec<Src> = Vec::with_capacity(res.dwords.len().min(8));
+                let mut any_gpu = false;
+                let mut missing_word = false;
+                for (k, p) in res.dwords.iter().take(8).enumerate() {
+                    let v = match guest.chain_prov(p, user, addr) {
+                        Ok(value) => value,
+                        Err(error) if OBSERVE => {
+                            let (stage, evidence) = observation.as_mut().expect("run-all evidence");
+                            stage_failure(refused(error), format_args!("{stage}:resource:{i}:word:{k}"), evidence);
+                            missing_word = true;
+                            continue;
+                        }
+                        Err(error) => return Err(refused(error)),
+                    };
+                    match &v {
+                        Val::Known(word) => w[k] = *word,
+                        Val::Gpu(_) => any_gpu = true,
                     }
+                    words.push(v.src());
                 }
-                continue;
-            }
-            let mut w = [0u32; 8];
-            let mut words: Vec<Src> = Vec::with_capacity(res.dwords.len().min(8));
-            let mut any_gpu = false;
-            for (k, p) in res.dwords.iter().take(8).enumerate() {
-                let v = guest.chain_prov(p, user, addr).map_err(refused)?;
-                match &v {
-                    Val::Known(word) => w[k] = *word,
-                    Val::Gpu(_) => any_gpu = true,
+                if OBSERVE && missing_word {
+                    let (stage, evidence) = observation.as_mut().expect("run-all evidence");
+                    evidence.unevaluated(format!("{stage}_stage_resource:{i}:descriptor_words"));
+                    return Ok(());
                 }
-                words.push(v.src());
-            }
-            if any_gpu {
-                // A descriptor a shader of the frame wrote is never decoded here: the device resolves it before the draw
-                // (`resolve.rs`), and what the CPU needs of it (its spec) comes from the stored pair (`stages`). A store through
-                // it runs: the device writes where the descriptor says, the CPU cannot bound it, and the draw is booked as a
-                // device-ranged writer (`Recorder::write_unbounded`). A Global pointer has no resolver job (it is no V# or T#).
-                if res.kind == ResKind::Global {
-                    return Err(failed(cs_refusal::DESC_GPU_GLOBAL_POINTER));
-                }
-                if res.written && res.kind == ResKind::ImageTable {
-                    return Err(failed(cs_refusal::DESC_GPU_WRITTEN_TABLE_STORE));
+                if any_gpu {
+                    // A descriptor a shader of the frame wrote is never decoded here: the device resolves it before the draw
+                    // (`resolve.rs`), and what the CPU needs of it (its spec) comes from the stored pair (`stages`). A store through
+                    // it runs: the device writes where the descriptor says, the CPU cannot bound it, and the draw is booked as a
+                    // device-ranged writer (`Recorder::write_unbounded`). A Global pointer has no resolver job (it is no V# or T#).
+                    if res.kind == ResKind::Global {
+                        return Err(failed(cs_refusal::DESC_GPU_GLOBAL_POINTER));
+                    }
+                    if res.written && res.kind == ResKind::ImageTable {
+                        return Err(failed(cs_refusal::DESC_GPU_WRITTEN_TABLE_STORE));
+                    }
+                    if OBSERVE {
+                        let (stage, evidence) = observation.as_mut().expect("run-all evidence");
+                        if res.kind == ResKind::Buffer && planned.formats & (1 << i.min(63)) != 0 {
+                            stage_failure(failed(cs_refusal::DESC_GPU_FORMATTED_BUFFER_WRITTEN), format_args!("{stage}:resource:{i}"), evidence);
+                        }
+                        evidence.unevaluated(format!("{stage}_stage_resource:{i}:device_selected_words"));
+                    }
+                    match res.kind {
+                        ResKind::Image => {
+                            specs.push(ResSpec::Sampler);
+                            resources.push(Resolved::Image(Tsharp::decode(&[0; 8])));
+                            gpu.push(GpuRes { res: i, kind: Kind::Image, words, table: false, written: res.written });
+                        }
+                        ResKind::Sampler => {
+                            specs.push(ResSpec::Sampler);
+                            resources.push(Resolved::Sampler([0; 4]));
+                            gpu.push(GpuRes { res: i, kind: Kind::Sampler, words, table: false, written: false });
+                        }
+                        // A buffer a shader wrote the V# of is read by its device address (the dyn_buffers form of the pair): the
+                        // device resolves it before the draw, and its spec is the stored pair's (`stages`).
+                        ResKind::Buffer => {
+                            specs.push(ResSpec::Buffer { format: 0, dst_sel: 0 });
+                            resources.push(Resolved::Buffer(Vsharp::decode(&[0; 4])));
+                            gpu.push(GpuRes { res: i, kind: Kind::Buffer, words, table: false, written: res.written });
+                        }
+                        ResKind::ImageTable => unreachable!("an image table is read above"),
+                        ResKind::Global => unreachable!("refused above"),
+                    }
+                    return Ok(());
                 }
                 match res.kind {
+                    ResKind::Buffer => {
+                        let v = Vsharp::decode(&w);
+                        // A V# whose TYPE is not 0 (RDNA2 ISA 8.1.8, Table 37 "Value == 0 for buffer") or that has a bit set no source lists (word 3 bits 20:19
+                        // and 25) is refused by name for every buffer a stage reads, typed or not, in a draw and in a dispatch (`fmtbuf::v_sharp_fields`; the
+                        // device resolver kernel refuses the same two in a V# a shader wrote). Cost: one shift and one mask test per V# at stage preparation.
+                        super::fmtbuf::v_sharp_fields(&v).map_err(failed)?;
+                        specs.push(compute::buffer_spec(planned.formats & (1 << i.min(63)) != 0, &v));
+                        resources.push(Resolved::Buffer(v));
+                    }
+                    ResKind::Global => {
+                        specs.push(ResSpec::Global);
+                        let base = u64::from(w[0]) | (u64::from(w[1]) << 32);
+                        // The span the analysis proves for every access of the pointer (`Resource::proven_extent`, as a dispatch binds it,
+                        // `compute::global_extent`); `Resource::extent` is the old core's, which only the scalar constant-offset loads give.
+                        let extent = compute::global_extent(res);
+                        // (No extent: the draw lane decides, `draw::global_extent_stand_in`. A stage translated with the refusal ring takes the arena run
+                        // behind the base in strict and in `--run-all` alike, a lane past it names `global_out_of_extent`; any other keeps the
+                        // refusal, in `--run-all` with its own named stand-in.)
+                        resources.push(Resolved::Global(base, extent));
+                    }
                     ResKind::Image => {
-                        specs.push(ResSpec::Sampler);
-                        resources.push(Resolved::Image(Tsharp::decode(&[0; 8])));
-                        gpu.push(GpuRes { res: i, kind: Kind::Image, words, table: false, written: res.written });
+                        let t = Tsharp::decode(&w);
+                        let dim = ImageDim::from_type(t.ty, t.depth).ok_or(failed(image_type_name(t.ty)))?;
+                        if OBSERVE {
+                            if let Some((_, facts)) = planned.images.iter().find(|(res, _)| *res == i).filter(|(_, facts)| !facts.dims.is_empty()) {
+                                let mut view = dim;
+                                if !dim_agrees(&mut view, facts) {
+                                    return Err(failed("image_type_not_dim"));
+                                }
+                            }
+                        }
+                        // `depth` is decided below for the images comparisons sample.
+                        specs.push(ResSpec::Image { dim, class: compute::image_num_class(t.format).map_err(failed)?, depth: !OPTIONS.cmp_emulate });
+                        resources.push(Resolved::Image(t));
                     }
                     ResKind::Sampler => {
                         specs.push(ResSpec::Sampler);
-                        resources.push(Resolved::Sampler([0; 4]));
-                        gpu.push(GpuRes { res: i, kind: Kind::Sampler, words, table: false, written: false });
-                    }
-                    // A buffer a shader wrote the V# of is read by its device address (the dyn_buffers form of the pair): the
-                    // device resolves it before the draw, and its spec is the stored pair's (`stages`).
-                    ResKind::Buffer => {
-                        specs.push(ResSpec::Buffer { format: 0, dst_sel: 0 });
-                        resources.push(Resolved::Buffer(Vsharp::decode(&[0; 4])));
-                        gpu.push(GpuRes { res: i, kind: Kind::Buffer, words, table: false, written: res.written });
+                        resources.push(Resolved::Sampler([w[0], w[1], w[2], w[3]]));
                     }
                     ResKind::ImageTable => unreachable!("an image table is read above"),
-                    ResKind::Global => unreachable!("refused above"),
                 }
-                continue;
-            }
-            match res.kind {
-                ResKind::Buffer => {
-                    let v = Vsharp::decode(&w);
-                    // A V# whose TYPE is not 0 (RDNA2 ISA 8.1.8, Table 37 "Value == 0 for buffer") or that has a bit set no source lists (word 3 bits 20:19
-                    // and 25) is refused by name for every buffer a stage reads, typed or not, in a draw and in a dispatch (`fmtbuf::v_sharp_fields`; the
-                    // device resolver kernel refuses the same two in a V# a shader wrote). Cost: one shift and one mask test per V# at stage preparation.
-                    super::fmtbuf::v_sharp_fields(&v).map_err(failed)?;
-                    specs.push(compute::buffer_spec(planned.formats & (1 << i.min(63)) != 0, &v));
-                    resources.push(Resolved::Buffer(v));
+                Ok(())
+            })();
+            if OBSERVE {
+                if let Err(error) = result {
+                    let (stage, evidence) = observation.as_mut().expect("run-all evidence");
+                    stage_failure(error, format_args!("{stage}:resource:{i}"), evidence);
+                    evidence.unevaluated(format!("{stage}_stage_resource:{i}:dependent_binding"));
                 }
-                ResKind::Global => {
-                    specs.push(ResSpec::Global);
-                    let base = u64::from(w[0]) | (u64::from(w[1]) << 32);
-                    // The span the analysis proves for every access of the pointer (`Resource::proven_extent`, as a dispatch binds it,
-                    // `compute::global_extent`); `Resource::extent` is the old core's, which only the scalar constant-offset loads give.
-                    let extent = compute::global_extent(res);
-                    // (No extent: the draw lane decides, `draw::global_extent_stand_in`. A stage translated with the refusal ring takes the arena run
-                    // behind the base in strict and in `--run-all` alike, a lane past it names `global_out_of_extent`; any other keeps the
-                    // refusal, in `--run-all` with its own named stand-in.)
-                    resources.push(Resolved::Global(base, extent));
-                }
-                ResKind::Image => {
-                    let t = Tsharp::decode(&w);
-                    let dim = ImageDim::from_type(t.ty, t.depth).ok_or(failed(image_type_name(t.ty)))?;
-                    // `depth` is decided below for the images comparisons sample.
-                    specs.push(ResSpec::Image { dim, class: compute::image_num_class(t.format).map_err(failed)?, depth: !OPTIONS.cmp_emulate });
-                    resources.push(Resolved::Image(t));
-                }
-                ResKind::Sampler => {
-                    specs.push(ResSpec::Sampler);
-                    resources.push(Resolved::Sampler([w[0], w[1], w[2], w[3]]));
-                }
-                ResKind::ImageTable => unreachable!("an image table is read above"),
+            } else {
+                result?;
             }
         }
         Ok((specs, resources, gpu))
@@ -2529,50 +2744,62 @@ impl NativeStages {
 
     /// The stage's SGPR data block: the user data, the scalar loads as read, the resource info blocks (their index
     /// range unchecked until the draw places them), the program's address.
-    fn sgpr_block(guest: &Guest<'_>, plan: &Plan, user: &[u32], addr: u64) -> Result<SgprBlock, Refuse> {
+    fn sgpr_block<const OBSERVE: bool>(guest: &super::guest::GuestReader<'_, OBSERVE>, plan: &Plan, user: &[u32], addr: u64,
+        mut observation: Option<(&str, &mut Evidence)>) -> Result<SgprBlock, Refuse> {
         let mut data = Vec::with_capacity((translate::sgpr_data_dwords(plan) as usize).max(translate::SGPR_DATA_USER as usize));
         let mut loads = Vec::new();
         data.extend_from_slice(user);
         data.resize(translate::SGPR_DATA_USER as usize, 0);
         data.resize(translate::sgpr_data_dwords(plan) as usize, 0);
-        for (load, out) in plan.loads.iter().zip(translate::load_offsets(plan)) {
-            let base = match guest.chain_ptr(&load.ptr, user, addr).map_err(refused)? {
-                Addr::Known(base) => base,
-                // The pointer itself is a word a shader wrote: the device follows the chain and copies the data (as a dispatch's
-                // load does). An address it cannot map is the kernel's `desc_gpu_unmapped`, a hole after the fence, with the
-                // data words zero.
-                Addr::Gpu(chain) => {
-                    loads.push(Job::load(Src::Chain(chain), load.offset, out, load.dwords));
-                    continue;
-                }
-            };
-            let base = base.checked_add(u64::from(load.offset)).ok_or(failed(super::resolve::refusal::LOAD_ADDRESS_UNPROVEN))?;
-            let limit = base.checked_add(4 * u64::from(load.dwords)).ok_or(failed(super::resolve::refusal::LOAD_ADDRESS_UNPROVEN))?;
-            let mut at = base;
-            while at < limit {
-                let start = at;
-                let dword = out + ((start - base) / 4) as u32;
-                match guest.word(at) {
-                    Ok(word) => {
-                        data[dword as usize] = word;
-                        at += 4;
+        for (index, (load, out)) in plan.loads.iter().zip(translate::load_offsets(plan)).enumerate() {
+            let result = (|| -> Result<(), Refuse> {
+                let base = match guest.chain_ptr(&load.ptr, user, addr).map_err(refused)? {
+                    Addr::Known(base) => base,
+                    // The pointer itself is a word a shader wrote: the device follows the chain and copies the data (as a dispatch's
+                    // load does). An address it cannot map is the kernel's `desc_gpu_unmapped`, a hole after the fence, with the
+                    // data words zero.
+                    Addr::Gpu(chain) => {
+                        loads.push(Job::load(Src::Chain(chain), load.offset, out, load.dwords));
+                        return Ok(());
                     }
-                    Err(why) if why.verdict == cs_refusal::DESC_GPU_WRITTEN_LOAD && guest.gpu_written(at, 4) => {
-                        at += 4;
-                        while at < limit && guest.gpu_written(at, 4) {
+                };
+                let base = base.checked_add(u64::from(load.offset)).ok_or(failed(super::resolve::refusal::LOAD_ADDRESS_UNPROVEN))?;
+                let limit = base.checked_add(4 * u64::from(load.dwords)).ok_or(failed(super::resolve::refusal::LOAD_ADDRESS_UNPROVEN))?;
+                let mut at = base;
+                while at < limit {
+                    let start = at;
+                    let dword = out + ((start - base) / 4) as u32;
+                    match guest.word(at) {
+                        Ok(word) => {
+                            data[dword as usize] = word;
                             at += 4;
                         }
-                        let range = GuestRange { base: start, len: at - start };
-                        // The draw checks this range's device address and skipped writers before issuing the copy.
-                        guest.arena.locate(range).map_err(failed)?;
-                        if let Some(kind) = guest.arena.save_hole(range) {
-                            return Err(failed(not_proven_detail(kind)));
+                        Err(why) if why.verdict == cs_refusal::DESC_GPU_WRITTEN_LOAD && guest.gpu_written(at, 4) => {
+                            at += 4;
+                            while at < limit && guest.gpu_written(at, 4) {
+                                at += 4;
+                            }
+                            let range = GuestRange { base: start, len: at - start };
+                            // The draw checks this range's device address and skipped writers before issuing the copy.
+                            guest.arena.locate(range).map_err(failed)?;
+                            if let Some(kind) = guest.arena.save_hole(range) {
+                                return Err(failed(not_proven_detail(kind)));
+                            }
+                            guest.note_read(range);
+                            loads.push(Job::load(Src::Chain(Chain { base: start, ops: Vec::new() }), 0, dword, (range.len / 4) as u32));
                         }
-                        guest.note_read(range);
-                        loads.push(Job::load(Src::Chain(Chain { base: start, ops: Vec::new() }), 0, dword, (range.len / 4) as u32));
+                        Err(why) => return Err(refused(why)),
                     }
-                    Err(why) => return Err(refused(why)),
                 }
+                Ok(())
+            })();
+            if OBSERVE {
+                if let Err(error) = result {
+                    let (stage, evidence) = observation.as_mut().expect("run-all evidence");
+                    stage_failure(error, format_args!("{stage}:scalar_load:{index}"), evidence);
+                }
+            } else {
+                result?;
             }
         }
         let cb = translate::code_base_offset(plan) as usize;
@@ -2718,6 +2945,86 @@ impl NativeStages {
 }
 
 impl Stages for NativeStages {
+    fn observe_registers(&self, regs: &Regs, evidence: &mut Evidence) {
+        observe_stage_registers(regs, self.device.barycentric, evidence);
+    }
+
+    fn observe_unprepared(&self, regs: &Regs, mem: &StageMem<'_>, unrun: Option<super::issue::seam::BookRef<'_>>, evidence: &mut Evidence) {
+        use super::regs::Space;
+        for (stage, pgm, rsrc, data, base) in [
+            ("vertex", ES_PGM_LO, GS_RSRC2, GS_USER_DATA, NGG_USER_BASE),
+            ("pixel", PS_PGM_LO, PS_RSRC2, PS_USER_DATA, 0),
+        ] {
+            let sh_proof = |reg| regs.proven(Space::Sh, reg);
+            if !sh_proof(pgm) || !sh_proof(pgm + 1) {
+                evidence.unevaluated(format!("{stage}_stage_program:register_address"));
+                continue;
+            }
+            let addr = program_addr(sh(regs, pgm), sh(regs, pgm + 1));
+            if stage == "pixel" && addr == 0 {
+                continue;
+            }
+            let Some((object, lookup)) = self.objects.inspect(addr) else {
+                evidence.unevaluated(format!("{stage}_stage_program:shader_registration"));
+                continue;
+            };
+            if let StageObject::Hole(name) = object {
+                evidence.failure(name);
+                evidence.detail(name, format!("{stage}:shader_object"));
+            }
+            let code = match Self::program_words(mem.arena, addr, lookup).and_then(|words| {
+                let hash = content_hash(&words);
+                match self.decoded.get(&hash) {
+                    Some(code) => Ok(code.clone()),
+                    None => Self::decode_words(words, hash),
+                }
+            }) {
+                Ok(code) => code,
+                Err(name) => {
+                    stage_failure(failed(name), stage, evidence);
+                    for check in ["shader_plan", "descriptor_words", "scalar_loads", "translation_key"] {
+                        evidence.unevaluated(format!("{stage}_{check}:program"));
+                    }
+                    continue;
+                }
+            };
+            if code_changed(self.book.seen.get(&addr).copied(), code.hash, self.book.frame) {
+                evidence.failure(refusal::STAGE_CODE_CHANGED);
+            }
+            if stage == "vertex" && regs.proven_addr(PA_CL_VS_OUT_CNTL) {
+                if let Err(error) = vs_out_spec(&code.insts, targets::ctx(regs, PA_CL_VS_OUT_CNTL), &self.device) {
+                    stage_failure(error, "vertex:output_layout", evidence);
+                }
+            }
+            if !sh_proof(rsrc) {
+                evidence.unevaluated(format!("{stage}_shader_plan:user_sgpr_count"));
+                continue;
+            }
+            let count = user_count(sh(regs, rsrc));
+            let key = (code.hash, count, base);
+            let planned = match self.plans.get(&key).cloned().unwrap_or_else(|| Self::make_plan(&code, count, base)) {
+                Ok(planned) => planned,
+                Err(name) => {
+                    stage_failure(failed(name), stage, evidence);
+                    evidence.unevaluated(format!("{stage}_descriptors_and_scalar_loads:shader_plan"));
+                    continue;
+                }
+            };
+            if let Err(name) = planned.fmt.as_ref() {
+                stage_failure(failed(name), format_args!("{stage}:formatted_buffers"), evidence);
+            }
+            if (data..data + u32::from(count)).any(|reg| !sh_proof(reg)) {
+                evidence.unevaluated(format!("{stage}_descriptors_and_scalar_loads:user_sgprs"));
+                continue;
+            }
+            let user = stage_user(regs, data, count);
+            let guest = super::guest::GuestReader::<true> { arena: mem.arena, stale: &Default::default(), unrun, blanket: false, log: None, sub: mem.sub, lax: None };
+            let _ = self.resolve(&guest, &planned, user, addr, Some((stage, evidence)));
+            let _ = Self::sgpr_block(&guest, &planned.plan, user, addr, Some((stage, evidence)));
+            evidence.unevaluated(format!("{stage}_translation_key:prepared_stage_spec"));
+        }
+    }
+
     fn prepare(&mut self, regs: &Regs, mem: &StageMem<'_>) -> Result<StagePair, &'static str> {
         self.prepare_stages(regs, mem).map(|(pair, ..)| pair)
     }

@@ -313,7 +313,11 @@ impl DepthLayout {
     }
 
     pub(super) fn check_rebind(self, next: Self) -> Result<(), &'static str> {
-        // Keep the existing stencil refusal precedence when both aspects change.
+        self.check_stencil_rebind(next)?;
+        self.check_depth_rebind(next)
+    }
+
+    fn check_stencil_rebind(self, next: Self) -> Result<(), &'static str> {
         match (self.stencil, next.stencil) {
             (Some(old), Some(new)) => {
                 old.check(DsPlane::Stencil, new, (0, 1), (0, old.layers.min(new.layers)))?;
@@ -321,8 +325,19 @@ impl DepthLayout {
             (None, None) => {}
             _ => return Err(name::TARGET_STENCIL_LAYOUT_CHANGED),
         }
-        self.depth.check(DsPlane::Depth, next.depth, (0, 1), (0, self.depth.layers.min(next.depth.layers)))?;
         Ok(())
+    }
+
+    fn check_depth_rebind(self, next: Self) -> Result<(), &'static str> {
+        self.depth.check(DsPlane::Depth, next.depth, (0, 1), (0, self.depth.layers.min(next.depth.layers))).map(|_| ())
+    }
+
+    pub(super) fn observe_rebind(self, next: Self, evidence: &mut super::super::issue::allwhy::Evidence) {
+        for check in [self.check_stencil_rebind(next), self.check_depth_rebind(next)] {
+            if let Err(name) = check {
+                evidence.failure(name);
+            }
+        }
     }
 
     pub(super) fn plane(self, which: DsPlane) -> Result<PlaneLayout, &'static str> {
@@ -378,6 +393,11 @@ impl NativeImages {
     }
 
     pub(super) fn preflight_growth(&self, base: u64, layers: u32, locations: bool, rec: &dyn Recorder) -> Result<Option<DepthLayout>, &'static str> {
+        self.preflight_growth_with(base, layers, locations, rec, || self.depth_pattern.is_some_and(|(_, custom)| custom))
+    }
+
+    pub(super) fn preflight_growth_with(&self, base: u64, layers: u32, locations: bool, rec: &dyn Recorder,
+        has_pattern: impl FnOnce() -> bool) -> Result<Option<DepthLayout>, &'static str> {
         let Some(e) = self.surfaces.get(&base) else { return Ok(None) };
         if !e.aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL) {
             return Ok(None);
@@ -391,7 +411,7 @@ impl NativeImages {
         // copy. A remake also needs the pattern validated by draw preflight.
         if e.samples > 1 {
             let missing_history = e.locations && rec.depth_image_initial(e.image).is_none();
-            let unproved_remake = locations && !self.depth_pattern.is_some_and(|(_, custom)| custom);
+            let unproved_remake = locations && !has_pattern();
             if missing_history || unproved_remake {
                 return Err(name::IMAGE_DEPTH_LOCATIONS);
             }

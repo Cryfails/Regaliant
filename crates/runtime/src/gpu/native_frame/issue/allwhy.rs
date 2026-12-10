@@ -1,6 +1,6 @@
 //! Command evidence from a single run-all replay. The original holes and verdicts still belong to the scheduler.
 use super::seam::{Hole, Reason};
-use crate::gpu::native_frame::compute::{At, GuestRange, Verdict};
+use crate::gpu::native_frame::compute::{At, GuestRange, Verdict, cmd_name};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write;
 use std::sync::Arc;
@@ -42,11 +42,19 @@ pub(crate) struct WriterRef {
     pub cmd: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ImageWork {
+    Texture([u32; 8], bool),
+    Target(Option<u32>),
+    Refill(u64, u32, u32),
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct Evidence {
     strict: BTreeMap<Name, Failure>,
     taint: BTreeSet<Name>,
     unknown: BTreeSet<Name>,
+    pending_images: BTreeMap<ImageWork, BTreeSet<&'static str>>,
     names: Option<Names>,
     writes: Option<Writes>,
 }
@@ -55,6 +63,10 @@ impl Evidence {
     #[cfg(test)]
     pub(crate) fn contains(&self, name: &str) -> bool {
         self.strict.contains_key(name)
+    }
+
+    pub(crate) fn has_failure(&self) -> bool {
+        !self.strict.is_empty()
     }
 
     fn named(&self, value: &str) -> Name {
@@ -97,6 +109,18 @@ impl Evidence {
         self.unknown.insert(self.named(check.as_ref()));
     }
 
+    pub(crate) fn evaluated(&mut self, check: &str) {
+        self.unknown.remove(check);
+    }
+
+    pub(crate) fn image_pending(&mut self, work: ImageWork, check: &'static str) {
+        self.pending_images.entry(work).or_default().insert(check);
+    }
+
+    pub(crate) fn image_completed(&mut self, work: ImageWork) {
+        self.pending_images.remove(&work);
+    }
+
     pub(crate) fn reason(&mut self, reason: Reason) {
         if let Some(check) = reason.name.strip_prefix("unknown:") {
             self.unevaluated(check);
@@ -134,7 +158,9 @@ impl Evidence {
 
     pub(crate) fn stand_in(&mut self, reason: &str, label: &str) {
         self.taint.insert(self.named(label));
-        self.strict_entry(reason).independent = true;
+        let failure = self.strict_entry(reason);
+        failure.independent = true;
+        failure.observed_cause = true;
     }
 
     pub(crate) fn taints(&mut self, taints: &[super::taint::TaintReason]) {
@@ -162,6 +188,16 @@ impl Evidence {
                 self.dependency(name, []);
             } else {
                 self.failure(name);
+            }
+        }
+    }
+
+    pub(super) fn actual_holes(&mut self, at: At, holes: &[Hole]) {
+        for hole in holes.iter().filter(|hole| hole.at == Some(at)) {
+            self.actual_failure(&hole.name);
+            self.strict_entry(&hole.name).observed_cause = true;
+            if let Some(detail) = hole.detail {
+                self.detail(&hole.name, format!("{detail:#x}"));
             }
         }
     }
@@ -290,6 +326,20 @@ impl Frame {
         }
     }
 
+    pub(super) fn include_actual_holes(&mut self, holes: &[Hole]) {
+        for hole in holes {
+            let Some(index) = hole.at.and_then(|at| self.index.get(&(at.queue, at.seq))) else {
+                self.events.insert(hole.name.clone());
+                continue;
+            };
+            let evidence = &mut self.rows[*index].evidence;
+            if !evidence.strict.contains_key(hole.name.as_str()) && !evidence.unknown.contains(hole.name.as_str()) {
+                evidence.actual_failure(&hole.name);
+                evidence.strict_entry(&hole.name).observed_cause = true;
+            }
+        }
+    }
+
     pub(crate) fn fenced_evidence(&mut self, queue: u32, seq: u64, input: &Evidence) {
         let Some(&row) = self.index.get(&(queue, seq)) else {
             return;
@@ -327,6 +377,10 @@ impl Frame {
             let mut incomplete = false;
             let mut rules = BTreeMap::new();
             let key_cmd = row.at.cmd();
+            let writer_here = RootWriter {
+                key: WriterRef { frame: self.frame, cmd: key_cmd },
+                packet: row.at.packet,
+            };
             for (name, failure) in row.evidence.strict {
                 let mut roots = BTreeSet::new();
                 let mut missing_root =
@@ -341,25 +395,26 @@ impl Frame {
                         totals.origins.get(&writer)
                     };
                     if let Some(cause) = cause {
-                        roots.extend(cause.names.iter().cloned());
-                        missing_root |= cause.incomplete || cause.names.is_empty();
+                        roots.extend(cause.roots.iter().cloned());
+                        missing_root |= cause.incomplete || cause.roots.is_empty();
                     } else {
                         missing_root = true;
                     }
                 }
                 // A producer's other independent blockers stay in its row. Only the observed
                 // cause of the refused/tainted write is a root of a consumer's refusal.
-                if failure.observed_cause {
+                if failure.observed_cause || (row.first.is_none() && failure.cascade && !roots.is_empty()) {
                     if failure.independent {
-                        origin.names.insert(name.clone());
+                        origin.roots.insert((name.clone(), writer_here));
                     }
-                    origin.names.extend(roots.iter().cloned());
+                    origin.roots.extend(roots.iter().cloned());
                     origin.incomplete |= missing_root;
                 }
                 incomplete |= missing_root;
                 rules.insert(name, (roots, missing_root, failure.details));
             }
             let mut unknown = row.evidence.unknown;
+            unknown.extend(row.evidence.pending_images.into_values().flatten().map(|check| intern(&self.names, check)));
             let no_verdict = row.verdict.is_none();
             if no_verdict {
                 unknown.insert(intern(&self.names, "verdict"));
@@ -370,12 +425,19 @@ impl Frame {
             for (name, (roots, _, _)) in &rules {
                 let count = totals.rules.entry(name.clone()).or_default();
                 count.hits += 1;
+                count.first += usize::from(row.first.as_deref() == Some(name.as_ref()));
                 count.sole += usize::from(rules.len() == 1 && unknown.is_empty());
-                for root in roots {
+                count.cascade += usize::from(!roots.is_empty());
+                let root_names: BTreeSet<_> = roots.iter().map(|(root, _)| root).collect();
+                for root in root_names {
                     *count.cascades.entry(root.clone()).or_default() += 1;
                 }
             }
-            if !origin.names.is_empty() || origin.incomplete {
+            let writers: BTreeSet<_> = rules.values().flat_map(|(roots, _, _)| roots.iter()).collect();
+            for writer in writers {
+                *totals.root_writers.entry(writer.clone()).or_default() += 1;
+            }
+            if !origin.roots.is_empty() || origin.incomplete {
                 totals.origins.insert(
                     WriterRef {
                         frame: self.frame,
@@ -428,8 +490,12 @@ impl Frame {
                 for detail in details {
                     let _ = write!(line, " field:{detail:?}");
                 }
-                for root in roots {
+                let root_names: BTreeSet<_> = roots.iter().map(|(root, _)| root).collect();
+                for root in root_names {
                     let _ = write!(line, " root:{root:?}");
+                }
+                for (root, writer) in roots {
+                    let _ = write!(line, " writer:{}:{root:?}", writer.label());
                 }
                 if incomplete {
                     line.push_str(" root:?");
@@ -467,14 +533,28 @@ impl Frame {
 
 #[derive(Clone, Default)]
 struct Origin {
-    names: BTreeSet<Name>,
+    roots: BTreeSet<(Name, RootWriter)>,
     incomplete: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct RootWriter {
+    key: WriterRef,
+    packet: u64,
+}
+
+impl RootWriter {
+    fn label(self) -> String {
+        format!("frame={}/{}@{:#x}", self.key.frame, cmd_name(self.key.cmd), self.packet)
+    }
 }
 
 #[derive(Default)]
 struct Counts {
+    first: usize,
     hits: usize,
     sole: usize,
+    cascade: usize,
     cascades: BTreeMap<Name, usize>,
 }
 
@@ -488,6 +568,7 @@ pub(crate) struct Totals {
     unknown: BTreeMap<Name, usize>,
     events: BTreeMap<Name, usize>,
     origins: BTreeMap<WriterRef, Origin>,
+    root_writers: BTreeMap<(Name, RootWriter), usize>,
 }
 
 impl Totals {
@@ -502,12 +583,17 @@ impl Totals {
         for (name, count) in &self.rules {
             let _ = writeln!(
                 out,
-                "strict {name:?} hits={} sole={}",
-                count.hits, count.sole
+                "strict {name:?} hits={} sole={} first={} cascade={}",
+                count.hits, count.sole, count.first, count.cascade
             );
             for (root, hits) in &count.cascades {
                 let _ = writeln!(out, "cascade {name:?} root={root:?} hits={hits}");
             }
+        }
+        let mut writers: Vec<_> = self.root_writers.iter().collect();
+        writers.sort_unstable_by_key(|(writer, count)| (std::cmp::Reverse(**count), *writer));
+        for ((root, writer), hits) in writers.into_iter().take(20) {
+            let _ = writeln!(out, "root_writer {root:?} {} hits={hits}", writer.label());
         }
         for (table, kind) in [
             (&self.taints, "taint"),
@@ -671,6 +757,10 @@ mod tests {
         assert!(lines.contains("q0 #10 submit=1 packet=0x1234"));
         let text = totals.text();
         assert!(text.contains("strict \"target_depth_storage_changed\" hits=1 sole=0"));
+        assert!(text.contains("strict \"target_depth_storage_changed\" hits=1 sole=0 first=1 cascade=0"));
+        assert!(text.contains("strict \"indirect_args_unrun_writer\" hits=1 sole=1 first=1 cascade=1"));
+        assert!(text.contains("root_writer \"target_depth_storage_changed\" frame=3/q80#9@0x1234 hits=2"));
+        assert!(lines.contains("writer:frame=3/q80#9@0x1234:\"target_depth_storage_changed\""));
         assert!(!text.contains("root=\"independent_producer_failure\""));
         for reason in [
             "indirect_args_unrun_writer",
@@ -792,6 +882,23 @@ mod tests {
         assert!(text.contains("strict \"store_miss\" hits=1 sole=1"));
         assert!(text.contains("taint \"stand_in:lax\" hits=1"));
         assert!(!text.contains("strict \"stand_in:lax\""));
+    }
+
+    #[test]
+    fn an_image_result_clears_only_the_pending_proof_for_its_use() {
+        let mut frame = Frame::new(3);
+        let at = at(0, 1);
+        let evidence = frame.start(at, op::DRAW_INDEX_AUTO);
+        let first = ImageWork::Refill(0x1000, 0, 0);
+        let second = ImageWork::Refill(0x1000, 1, 0);
+        evidence.image_pending(first, "image_refill:source_after_sync");
+        evidence.image_pending(second, "image_refill:source_after_sync");
+        evidence.image_pending(first, "image_refill:staging_allocation");
+        evidence.image_completed(first);
+        frame.finish(at, op::DRAW_INDEX_AUTO, Verdict::Done, None, false, false);
+        let text = frame.report(&mut Totals::default());
+        assert!(text.contains("unevaluated:\"image_refill:source_after_sync\""));
+        assert!(!text.contains("image_refill:staging_allocation"));
     }
 
     #[test]

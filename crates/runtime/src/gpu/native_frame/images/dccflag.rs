@@ -420,7 +420,7 @@ mod tests {
         ("planes.rs", "if !s.dcc || self.meta.is_empty() {", Dcc::Use),
         ("planes.rs", "let first = if s.dcc { ((u64::from(t.raw[6] >> 24)) | (u64::from(t.raw[7]) << 8)) << 8 } else { 0 };", Dcc::Use),
         ("tsharp.rs", "if !s.dcc || s.dim == Dim::D3 || t.base_level != 0 || is_compressed(s.format) || vkformat::is_depth_stencil(s.format) {", Dcc::Use),
-        ("tsharp.rs", "let twin = (uses.compared && !write && !s.dcc && matches!(s.dim, Dim::D2 | Dim::D2Array | Dim::Cube | Dim::CubeArray))", Dcc::Use),
+        ("tsharp.rs", "if uses.compared && !write && !s.dcc && matches!(s.dim, Dim::D2 | Dim::D2Array | Dim::Cube | Dim::CubeArray) {", Dcc::Use),
         ("tsharp.rs", "self.touch(io, t.base, same, s.dcc);", Dcc::Use),
         ("tsharp.rs", "if s.dcc && !self.meta.is_empty() {", Dcc::Use),
         ("tsharp.rs", "let no_data_fill = s.dcc && s.layout.as_ref().is_ok_and(|l| self.fill_over(t.base, t.base + l.slice_size * s.layers as u64).is_none());", Dcc::Use),

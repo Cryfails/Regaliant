@@ -134,13 +134,19 @@ pub(super) fn plane_stride(width: u32, height: u32, elem_log2: u32) -> u64 {
 
 /// The sample counts the device reports for the image shape `(format, usage, flags)`, asked once and kept: those of
 /// `vkGetPhysicalDeviceImageFormatProperties` for a 2D optimal-tiling image; a failed call is no counts.
+type SampleCounts = Mutex<std::collections::HashMap<(i32, u32, u32), vk::SampleCountFlags>>;
+static SAMPLE_COUNTS: OnceLock<SampleCounts> = OnceLock::new();
+
 pub(super) fn sample_counts(format: vk::Format, usage: vk::ImageUsageFlags, flags: vk::ImageCreateFlags) -> vk::SampleCountFlags {
-    static SEEN: OnceLock<Mutex<std::collections::HashMap<(i32, u32, u32), vk::SampleCountFlags>>> = OnceLock::new();
     let c = ctx();
-    let mut seen = SEEN.get_or_init(Default::default).lock().unwrap();
+    let mut seen = SAMPLE_COUNTS.get_or_init(Default::default).lock().unwrap();
     *seen.entry((format.as_raw(), usage.as_raw(), flags.as_raw())).or_insert_with(|| {
         unsafe { c.instance.get_physical_device_image_format_properties(c.pdev, format, vk::ImageType::TYPE_2D, vk::ImageTiling::OPTIMAL, usage, flags).map_err(vk_lost("vkGetPhysicalDeviceImageFormatProperties")) }.map_or(vk::SampleCountFlags::empty(), |f| f.sample_counts)
     })
+}
+
+pub(super) fn observed_sample_counts(format: vk::Format, usage: vk::ImageUsageFlags, flags: vk::ImageCreateFlags) -> Option<vk::SampleCountFlags> {
+    SAMPLE_COUNTS.get()?.lock().unwrap().get(&(format.as_raw(), usage.as_raw(), flags.as_raw())).copied()
 }
 
 /// How a multisampled image is made: its usage and creation flags, and what the device offers for it.

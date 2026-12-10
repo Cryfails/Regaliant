@@ -61,9 +61,7 @@ pub(super) struct WriteLedger {
     /// recorded write (a recorded write clears it).
     pub(super) first_refused: BTreeMap<(u64, u32, u32), u64>,
     /// Run-all replay's IDs for still-unproved cells. Legacy dump logs keep their original first-writer view.
-    pub(super) observed_refused: Option<BTreeMap<(u64, u32, u32), BTreeSet<u64>>>,
-    pub(super) observed_frame: Option<usize>,
-    pub(super) observed_carry: BTreeMap<(u64, u64, u32, u32), BTreeSet<super::issue::allwhy::WriterRef>>,
+    pub(super) observed: Option<Box<Observed>>,
     /// With `log_on`: what took the ledger rows of a base away (alias write, park, same-base reshape), in order, by base.
     pub(super) removals: BTreeMap<u64, Vec<String>>,
     /// With `log_on`: the reads (`unproven_contents`) of a base that named its contents unproven, by base, with the rows they met.
@@ -86,6 +84,120 @@ pub(super) struct WriteLedger {
     pub(super) fresh: Vec<Vec<Span>>,
     pub(super) wrote: Vec<Vec<Span>>,
     pub(super) slot: usize,
+}
+
+type Cell = (u64, u32, u32);
+type WriterRef = super::issue::allwhy::WriterRef;
+type ImageWork = super::issue::allwhy::ImageWork;
+type CarriedWriters = BTreeMap<(u64, u64, u32, u32), CarriedCell>;
+
+#[derive(Default)]
+pub(super) struct Observed {
+    pub(super) frame: usize,
+    pub(super) cells: BTreeMap<Cell, ObservedCell>,
+    pub(super) carry: CarriedWriters,
+    pending: Vec<(Span, Must)>,
+    pub(super) completed: Vec<ImageWork>,
+}
+
+#[derive(Default)]
+pub(super) struct ObservedCell {
+    pub(super) writers: BTreeSet<u64>,
+    pub(super) clean: Option<Cover>,
+}
+
+#[derive(Default)]
+pub(super) struct CarriedCell {
+    pub(super) writers: BTreeSet<WriterRef>,
+    pub(super) clean: Option<Cover>,
+}
+
+#[test]
+fn allwhy_image_writes_keep_the_producer_until_clean_coverage_overwrites_the_cell() {
+    let mut ledger = WriteLedger::default();
+    let base = 0x1000;
+    let surface_layer = (1, 1);
+    ledger.record_levels(base, 0, 0, surface_layer);
+    assert!(ledger.observed.is_none());
+    let mut observed = Observed::default();
+    let surfaces = HashMap::new();
+    observed.written(base, 0, 0, surface_layer, Must::Whole);
+    observed.finish(&surfaces, 10, true);
+    for (cmd, rect, is_clean) in [(12, (0, 0, 4, 8), false), (13, (4, 0, 8, 8), true)] {
+        observed.written(base, 0, 0, surface_layer, Must::Rect { rect, extent: (8, 8) });
+        observed.finish(&surfaces, cmd, false);
+        assert_eq!(observed.cells.get(&(base, 0, 1)).map(|cell| cell.writers.clone()), (!is_clean).then(|| BTreeSet::from([10])));
+    }
+    assert!(ledger.cover_full(&(base, 0, 1)));
+}
+
+impl Observed {
+    pub(super) fn written(&mut self, base: u64, lo: u32, hi: u32, layers: (u32, u32), must: Must) {
+        self.pending.push((Span { base, lo, hi: hi.max(lo), first: layers.0, count: layers.1.max(1) }, must));
+    }
+
+    fn refuse(&mut self, span: Span, cmd: u64) {
+        for level in span.lo..=span.hi {
+            for layer in layer_span((span.first, span.count)) {
+                let cell = self.cells.entry((span.base, level, layer)).or_default();
+                cell.writers.insert(cmd);
+                cell.clean = None;
+            }
+        }
+    }
+
+    pub(super) fn finish(&mut self, surfaces: &HashMap<u64, Entry>, cmd: u64, strict_failure: bool) {
+        use ash::vk::Handle as _;
+        let mut pending = std::mem::take(&mut self.pending);
+        for (span, must) in pending.drain(..) {
+            if strict_failure {
+                self.refuse(span, cmd);
+                continue;
+            }
+            if must == Must::Nothing {
+                continue;
+            }
+            let image = (!self.carry.is_empty()).then(|| surfaces.get(&span.base)).flatten().map(|e| e.image.as_raw());
+            for level in span.lo..=span.hi {
+                for layer in layer_span((span.first, span.count)) {
+                    let key = (span.base, level, layer);
+                    if let std::collections::btree_map::Entry::Occupied(mut held) = self.cells.entry(key) {
+                        let cell = held.get_mut();
+                        cell.clean = Cover::with(cell.clean.take(), &must);
+                        if cell.clean.as_ref().is_some_and(Cover::is_full) {
+                            held.remove();
+                        }
+                    }
+                    if let Some(image) = image
+                        && let std::collections::btree_map::Entry::Occupied(mut held) = self.carry.entry((span.base, image, level, layer))
+                    {
+                        let cell = held.get_mut();
+                        cell.clean = Cover::with(cell.clean.take(), &must);
+                        if cell.clean.as_ref().is_some_and(Cover::is_full) {
+                            held.remove();
+                        }
+                    }
+                }
+            }
+        }
+        self.pending = pending;
+    }
+
+    pub(super) fn next_frame(&mut self, surfaces: &HashMap<u64, Entry>) {
+        use ash::vk::Handle as _;
+        self.carry.retain(|&(base, image, _, _), _| surfaces.get(&base).is_some_and(|e| e.image.as_raw() == image));
+        for ((base, level, layer), cell) in std::mem::take(&mut self.cells) {
+            if let Some(e) = surfaces.get(&base) {
+                let carried = self.carry.entry((base, e.image.as_raw(), level, layer)).or_default();
+                carried.clean = cell.clean;
+                carried.writers.extend(
+                    cell.writers.into_iter().map(|cmd| WriterRef { frame: self.frame, cmd }),
+                );
+            }
+        }
+        self.pending.clear();
+        self.completed.clear();
+    }
 }
 
 /// Suffix bits of a `prt_nonresident_device_value` count (`name::PRT_DEVICE_VALUE_BLEND_ZERO_PRT`, `_TFE`, `_WRITE`).
@@ -125,7 +237,7 @@ pub(super) struct Rows {
     pub(super) writers: Vec<((u64, u32, u32), BTreeSet<u64>)>,
     pub(super) cover: Vec<((u64, u32, u32), Cover)>,
     pub(super) dropped: Vec<(u64, u32, u32)>,
-    observed_refused: Vec<((u64, u32, u32), BTreeSet<u64>)>,
+    observed: Option<Box<BTreeMap<Cell, ObservedCell>>>,
 }
 
 /// Whether `set` holds any level of the surface `base`.
@@ -206,7 +318,8 @@ impl WriteLedger {
     }
 
     pub(super) fn record_plane_cover(&mut self, base: u64, (lo, hi): (u32, u32), layers: (u32, u32), must: &Must, data_written: bool) {
-        self.note_span(Span { base, lo, hi: hi.max(lo), first: layers.0, count: layers.1.max(1) }, true);
+        let span = Span { base, lo, hi: hi.max(lo), first: layers.0, count: layers.1.max(1) };
+        self.note_span(span, true);
         if data_written {
             let stamp = super::issue::arena::write_stamp();
             self.latest.insert(base, stamp);
@@ -225,9 +338,6 @@ impl WriteLedger {
                         self.cover.insert(k, c);
                         if full {
                             let cleared = self.refused.remove(&k);
-                            if let (true, Some(writers)) = (cleared, &mut self.observed_refused) {
-                                writers.remove(&k);
-                            }
                             if cleared && self.log_on {
                                 self.log_removal(base, format!("recorded write (proved full cover) cleared the refused row of level {l} layer {y}"));
                             }
@@ -244,7 +354,11 @@ impl WriteLedger {
 
     /// A writer of levels `lo..=hi` and the layers `layers` (first, count) was refused or skipped.
     pub(super) fn refuse_levels(&mut self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) {
-        self.note_span(Span { base, lo, hi: hi.max(lo), first: layers.0, count: layers.1.max(1) }, false);
+        let span = Span { base, lo, hi: hi.max(lo), first: layers.0, count: layers.1.max(1) };
+        self.note_span(span, false);
+        if let Some(observed) = &mut self.observed {
+            observed.refuse(span, self.cmd);
+        }
         for l in lo..=hi.max(lo) {
             self.attempted.insert((base, l));
             for y in layer_span(layers) {
@@ -255,35 +369,11 @@ impl WriteLedger {
                 // changed any texel of it. Later writes prove their own texels again, and the mark clears when they are all.
                 self.cover.remove(&(base, l, y));
                 self.refused.insert((base, l, y));
-                if let Some(writers) = &mut self.observed_refused {
-                    writers.entry((base, l, y)).or_default().insert(self.cmd);
-                }
                 if self.log_on {
                     self.first_refused.entry((base, l, y)).or_insert(self.cmd);
                 }
             }
         }
-    }
-
-    pub(super) fn carried_writers(&mut self, surfaces: &HashMap<u64, Entry>) -> BTreeMap<(u64, u64, u32, u32), BTreeSet<super::issue::allwhy::WriterRef>> {
-        use ash::vk::Handle as _;
-        let mut carry = std::mem::take(&mut self.observed_carry);
-        let Some(frame) = self.observed_frame else { return carry };
-        // A replaced allocation cannot borrow the roots of an older image at the same base.
-        carry.retain(|&(base, image, _, _), _| surfaces.get(&base).is_some_and(|e| e.incomplete && e.image.as_raw() == image));
-        if let Some(refused) = &self.observed_refused {
-            for (&(base, level, layer), cmds) in refused {
-                if !self.refused.contains(&(base, level, layer)) {
-                    continue;
-                }
-                if let Some(e) = surfaces.get(&base).filter(|e| e.incomplete) {
-                    carry.entry((base, e.image.as_raw(), level, layer)).or_default().extend(
-                        cmds.iter().map(|&cmd| super::issue::allwhy::WriterRef { frame, cmd }),
-                    );
-                }
-            }
-        }
-        carry
     }
 
     pub(super) fn is_recorded(&self, base: u64) -> bool {
@@ -359,10 +449,11 @@ impl WriteLedger {
         for (k, _) in &writers {
             self.writers.remove(k);
         }
-        let observed_refused = self.observed_refused.as_mut().map_or_else(Vec::new, |map| {
-            refused.iter().filter_map(|cell| map.remove(cell).map(|commands| (*cell, commands))).collect()
+        let observed = self.observed.as_mut().and_then(|observed| {
+            let cells: Vec<_> = observed.cells.range((base, 0, 0)..=(base, u32::MAX, u32::MAX)).map(|(cell, _)| *cell).collect();
+            (!cells.is_empty()).then(|| Box::new(cells.into_iter().filter_map(|cell| observed.cells.remove(&cell).map(|value| (cell, value))).collect()))
         });
-        Rows { attempted, recorded, refused, named: self.named.remove(&base), writers, cover, dropped, observed_refused }
+        Rows { attempted, recorded, refused, named: self.named.remove(&base), writers, cover, dropped, observed }
     }
 
     /// Puts the rows of a parked image back (it is the image at its base again).
@@ -376,8 +467,8 @@ impl WriteLedger {
         self.writers.extend(r.writers);
         self.cover.extend(r.cover);
         self.dropped.extend(r.dropped);
-        if let Some(map) = &mut self.observed_refused {
-            map.extend(r.observed_refused);
+        if let (Some(observed), Some(cells)) = (&mut self.observed, r.observed) {
+            observed.cells.extend(*cells);
         }
     }
 
@@ -462,14 +553,16 @@ impl WriteLedger {
         for l in lo..=hi.max(lo) {
             for y in layer_span(layers) {
                 let cell = (base, l, y);
-                let refused = self.refused.contains(&cell);
-                let Some(name) = unproven_name(self.cover_full(&cell) && !refused, refused, named, holes.at(l, y), incomplete) else { continue };
+                let observed = self.observed.as_deref();
+                let writers = observed.and_then(|o| o.cells.get(&cell));
+                let carried = observed.and_then(|o| o.carry.get(&(base, image, l, y)));
+                let refused = self.refused.contains(&cell) || writers.is_some();
+                let Some(name) = unproven_name(self.cover_full(&cell) && !refused && carried.is_none(), refused, named, holes.at(l, y), incomplete || carried.is_some()) else { continue };
                 if refused {
-                    let writers = self.observed_refused.as_ref().and_then(|map| map.get(&cell));
-                    evidence.dependency(name, writers.into_iter().flatten().copied());
+                    evidence.dependency(name, writers.into_iter().flat_map(|cell| cell.writers.iter().copied()));
                 } else if name == name::CARRY_INCOMPLETE {
-                    if let Some(writers) = self.observed_carry.get(&(base, image, l, y)) {
-                        evidence.carried(name, writers.iter().copied());
+                    if let Some(cell) = carried {
+                        evidence.carried(name, cell.writers.iter().copied());
                     } else {
                         evidence.failure(name);
                     }

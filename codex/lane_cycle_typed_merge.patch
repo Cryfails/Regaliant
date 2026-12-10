@@ -1,0 +1,43 @@
+--- a/merge_round.sh
++++ b/merge_round.sh
+@@ -404,13 +404,18 @@
+     t = rd(path)
+     if t is None: return None
+     L = t.splitlines(); m = re.search(r'census, frame (\d+)', L[0] if L else '')
+-    r = {'frame': m.group(1) if m else None, 'clean': {}, 'names': {}, 'ncols': None}
++    r = {'frame': m.group(1) if m else None, 'clean': {}, 'names': {}, 'ncols': None, 'typed_strict': set()}
+     for l in L:
++        if typed := re.fullmatch(r'census_holes (\S+) strict', l):
++            r['typed_strict'].add(typed[1])
+         m = re.match(r'draws/dispatches (\S+) strict: clean/tainted/refused draws (\d+)/\d+/\d+ dispatches (\d+)/\d+/\d+', l)
+         if m: r['clean'][m.group(1)] = (int(m.group(2)), int(m.group(3)))
+     on = False
+     for l in L:
+-        if l.startswith('part | name |'): on = True; continue
++        if l.startswith('part | name |'):
++            on = True
++            r['ncols'] = len(l.split(' | ')) - 3
++            continue
+         if not on: continue
+         if not l.strip() or l.startswith('PER-PART'): break
+         f = [x.strip() for x in l.split(' | ')]
+@@ -471,13 +476,14 @@
+     for name, e in sorted(n['names'].items()):
+         if ign and re.search(ign, name): continue
+         be = b['names'].get(name)
+-        if re.search(cen, name):
+-            for i, s in enumerate(saves):
+-                bv = be['S'][i] if be else 0
+-                if e['S'][i] > bv: print('CENSUS %s %s %s %d -> %d (census count, not a refusal: not a fall)' % (name, sorted(e['files'])[0], s, bv, e['S'][i]))
+-            continue
++        legacy_counter = re.search(cen, name)
+         for i, s in enumerate(saves):
+             bv = be['S'][i] if be else 0
++            if legacy_counter and s not in n['typed_strict']:
++                if e['S'][i] > bv: print('CENSUS %s %s %s %d -> %d (census count, not a refusal: not a fall)' % (name, sorted(e['files'])[0], s, bv, e['S'][i]))
++                continue
++            if legacy_counter and s not in b['typed_strict']:
++                bv = 0
+             if e['S'][i] > bv and not (downs[s] or picd[s]):
+                 # lead 12-09: more holes on a save whose strict clean counts and pictures are equal is a sound tightening
+                 # (holes in commands already refused or tainted): reported in the merge line, not a fall (STRICT A3 counts clean commands)

@@ -158,6 +158,31 @@ fn done(mut s: NativeImages) {
 }
 
 #[test]
+fn allwhy_refill_observes_compression_and_format_without_changing_the_plan() {
+    use crate::gpu::native_frame::issue::allwhy::Evidence;
+    let (mut s, arena) = rgba(BASE);
+    s.transfer_caps = Some(TransferCaps::default());
+    let (lo, hi) = span(&s, BASE, 1, 0);
+    let e = s.surfaces.get_mut(&BASE).unwrap();
+    e.dcc = true;
+    e.format = vk::Format::R8_UNORM;
+    ImageStore::memory_written(&mut s, range(lo, hi));
+    let before = marked(&s, BASE);
+    assert!(!before.is_empty());
+    let mut evidence = Evidence::default();
+    s.observe_refill_view(&arena, BASE, (1, 1), (0, 1), false, &mut evidence);
+    assert!(evidence.contains(name::IMAGE_GUEST_BYTES_COMPRESSED));
+    assert!(evidence.contains(name::IMAGE_GUEST_FORMAT));
+    assert_eq!(plan(&s, &arena, BASE, (1, 1), (0, 1), TransferCaps::default()).unwrap_err(), name::IMAGE_GUEST_BYTES_COMPRESSED);
+    assert_eq!(marked(&s, BASE), before);
+    let mut unused = Evidence::default();
+    s.observe_refill_view(&arena, BASE + 8, (1, 1), (0, 1), false, &mut unused);
+    assert!(!unused.contains(name::IMAGE_GUEST_BYTES_COMPRESSED));
+    assert!(!unused.contains(name::IMAGE_GUEST_FORMAT));
+    done(s);
+}
+
+#[test]
 fn a_buffer_write_over_one_texture_level_marks_and_refills_only_that_cell() {
     let (mut s, a) = rgba(BASE);
     let (lo, hi) = span(&s, BASE, 1, 0);

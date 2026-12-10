@@ -104,15 +104,15 @@ impl NativeImages {
         };
         // The create info of a multisampled image is the plan's shape with the usage, flags and count the device listed (`createinfo::decide_msaa`:
         // never cube compatible); every other image is made as `create_spec` decides, as before.
+        let req = Request::of(p);
         let spec = match &ms {
-            Some(m) => createinfo::decide_msaa(&Request::of(p), m.usage, m.flags, m.offer.flag),
-            None => self.create_spec(&Request::of(p))?,
+            Some(m) => createinfo::decide_msaa(&req, m.usage, m.flags, m.offer.flag),
+            None => self.create_spec(&req)?,
         };
         let cube_ok = spec.cube_ok;
         // The device's own limits first (`maxImageDimension2D`, `3D`, `Cube`, `maxImageArrayLayers`), by name.
         if let Some(o) = crate::gpu::offer::current() {
-            let kind = if p.volume { vk::ImageType::TYPE_3D } else { vk::ImageType::TYPE_2D };
-            if !o.image_extent_fits(kind, cube_ok, [p.width, p.height, p.depth], p.layers) {
+            if !req.extent_fits(o, cube_ok) {
                 crate::warn!("native images: {:?} {}x{}x{} x{} layers is above the device's image limits", p.format, p.width, p.height, p.depth, p.layers);
                 return Err(name::IMAGE_OVER_LIMIT);
             }
@@ -777,6 +777,46 @@ impl NativeImages {
         }
         super::gpudetile::record(io.rec.cmd(), &jobs)?;
         Ok(Some((buffer, regions)))
+    }
+}
+
+impl NativeImages {
+    /// Evaluate image creation's device offer without querying a create or a bind.
+    pub(super) fn observe_create_request(&self, req: &Request, samples: u32, locations: bool, work: super::super::issue::allwhy::ImageWork,
+        evidence: &mut super::super::issue::allwhy::Evidence) {
+        let c = ctx();
+        let features = unsafe { c.instance.get_physical_device_format_properties(c.pdev, req.format) }.optimal_tiling_features;
+        let extent_fits = |cube| crate::gpu::offer::current().map(|offer| req.extent_fits(offer, cube));
+        let missing_sample_offer = std::cell::Cell::new(false);
+        let ms = (samples > 1).then(|| {
+            let depth = vkformat::is_depth_stencil(req.format);
+            let attach = features.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT) && !is_compressed(req.format);
+            let uint = format_table::color(req.format).filter(|f| !f.compressed()).and_then(|f| msaaimg::uint_format(f.block.bytes)).is_some();
+            msaaimg::shape(samples, depth, locations, attach, c.storage_image_multisample, uint, |u, flags| {
+                msaaimg::observed_sample_counts(req.format, u, flags).unwrap_or_else(|| {
+                    missing_sample_offer.set(true);
+                    vk::SampleCountFlags::empty()
+                })
+            })
+        });
+        if missing_sample_offer.get() {
+            evidence.image_pending(work, "image_create:sample_count_offer");
+            createinfo::observe_usage_and_extent(None, features, extent_fits(false), evidence);
+            return;
+        }
+        let mut cube_limits = None;
+        if ms.is_none() && createinfo::cube_shape(req.cube, req.volume, req.depth, req.layers, req.width, req.height) {
+            let usage = createinfo::usage_by_features(features, req.format, req.volume);
+            let Some(limits) = self.cube_limits.get(&(req.format.as_raw(), usage.as_raw())).copied() else {
+                evidence.image_pending(work, "image_create:cube_compatible_offer");
+                let (plain, cube) = (extent_fits(false), extent_fits(true));
+                let known = if req.cube || plain == cube { cube } else { None };
+                createinfo::observe_usage_and_extent(Some(usage), features, known, evidence);
+                return;
+            };
+            cube_limits = limits.map(|(extent, layers, mips)| createinfo::CubeLimits { extent, layers, mips });
+        }
+        createinfo::observe_request(req, features, |_| cube_limits, extent_fits, ms, evidence);
     }
 }
 

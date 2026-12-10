@@ -668,8 +668,11 @@ impl<const ALL_WHY: bool> CommandHook for Hook<ALL_WHY> {
             let start = w.holes.0.len();
             let mut evidence = std::mem::take(w.allwhy.as_mut().expect("run-all frame").start(at, opcode));
             let verdict = w.with_ctx(|cx, draw, _| draw.draw_observed(&at, c, cx, &mut evidence));
-            let first = super::allwhy::first_hole(&w.holes.0[start..], at, verdict);
+            let holes = &w.holes.0[start..];
+            let first = super::allwhy::first_hole(holes, at, verdict);
+            evidence.actual_holes(at, holes);
             let tainted = w.unrun.taint.is_tainted(at.cmd());
+            w.images.observe_image_writes(at.cmd(), verdict == Verdict::Done, &mut evidence);
             let observed = w.allwhy.as_mut().expect("run-all frame");
             *observed.start(at, opcode) = evidence;
             observed.finish(at, opcode, verdict, first, tainted, false);
@@ -778,9 +781,13 @@ impl<const ALL_WHY: bool> DispatchSink for DispatchAdapter<ALL_WHY> {
             w.tainted_at.push((*at, true));
         }
         if ALL_WHY {
-            let first = super::allwhy::first_hole(&w.holes.0[start..], *at, v);
+            let holes = &w.holes.0[start..];
+            let first = super::allwhy::first_hole(holes, *at, v);
+            let mut evidence = evidence.expect("run-all evidence");
+            evidence.actual_holes(*at, holes);
+            w.images.observe_image_writes(at.cmd(), v == Verdict::Done, &mut evidence);
             let observed = w.allwhy.as_mut().expect("run-all frame");
-            *observed.start(*at, opcode) = evidence.expect("run-all evidence");
+            *observed.start(*at, opcode) = evidence;
             observed.finish(*at, opcode, v, first, tainted, false);
         }
         if w.unrun.run_all && let Verdict::Skip(n) | Verdict::SkipDetail(n, _) = v {
@@ -1082,13 +1089,15 @@ impl SavedRegistry {
     /// (`agc::shader::program_register`). A header that is there but whose registers or specials the saved blocks do not hold
     /// is a named hole (`SHADER_HEADER_UNREAD`), one that names another program than the code it follows too
     /// (`SHADER_HEADER_PROGRAM_DIFFERS`); a stage with no header after its code stays unregistered.
-    fn find_stage(&self, code: u64) -> Staged {
+    fn find_stage<const OBSERVE: bool>(&self, code: u64) -> Staged {
         use crate::hle::libs::agc::shader::*;
         self.with_view(|v| {
             let absent = Staged { object: StageObject::Absent, lookup: Lookup::Absent };
             let Some(hd) = Self::header_after(v, code) else { return absent };
             let h = hd.at;
-            self.note_found(h, code);
+            if !OBSERVE {
+                self.note_found(h, code);
+            }
             let hole = |name| Staged { object: StageObject::Hole(name), lookup: Lookup::Absent };
             // A hole in the registration itself: the draw is refused by the name and so is the program's lookup.
             let refused = |name| Staged { object: StageObject::Hole(name), lookup: Lookup::Refused(name) };
@@ -1133,7 +1142,7 @@ impl SavedRegistry {
         if let Some(s) = self.stages.lock().get(&code) {
             return *s;
         }
-        let s = self.find_stage(code);
+        let s = self.find_stage::<false>(code);
         self.stages.lock().insert(code, s);
         s
     }
@@ -1166,6 +1175,12 @@ impl ProgramRegistry for SavedRegistry {
 impl StageObjects for SavedRegistry {
     fn object(&self, addr: u64) -> StageObject {
         self.staged(addr).object
+    }
+
+    fn inspect(&self, addr: u64) -> Option<(StageObject, Lookup)> {
+        let known = self.stages.lock().get(&addr).copied();
+        let stage = known.unwrap_or_else(|| self.find_stage::<true>(addr));
+        Some((stage.object, stage.lookup))
     }
 
     fn record(&self, header: u64, program_lo: u32) -> Result<Vec<u8>, &'static str> {

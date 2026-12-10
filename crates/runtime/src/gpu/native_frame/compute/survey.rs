@@ -166,9 +166,7 @@ impl SeamCompute {
                     out.push(Reason::unknown("indirect_args_words"));
                 }
                 if OBSERVE {
-                    if let Some(n) = cx.images.guest_sync_refusal(cx.io.arena, r) {
-                        out.push(Reason::own(n));
-                    }
+                    cx.images.observe_guest_sync_range(cx.io.arena, r, evidence.as_deref_mut().expect("run-all evidence"));
                     if let Some(kind) = cx.io.arena.save_hole(r) {
                         if super::super::guest::rewrote_pages(cx.io.arena, &self.written, cx.io.arena.submission(at.queue, at.submit), r).is_none() {
                             out.push(Reason::own(super::super::draw::save_kind_name(kind)));
@@ -352,7 +350,11 @@ impl SeamCompute {
                             // A read over an image's memory is served by a sync of the image's guest bytes into the arena
                             // (`ImageStore::sync_to_arena`): the reason is what that would refuse by, and the save's GPU-image holes it serves
                             // are no reason.
-                            let owed = res.read && placed.range.len > 0 && cx.images.guest_sync_owed(cx.io.arena, placed.range);
+                            let reads = res.read && placed.range.len > 0;
+                            if OBSERVE && reads {
+                                cx.images.observe_guest_sync_range(cx.io.arena, placed.range, evidence.as_deref_mut().expect("run-all evidence"));
+                            }
+                            let owed = !OBSERVE && reads && cx.images.guest_sync_owed(cx.io.arena, placed.range);
                             if owed {
                                 if let Some(n) = cx.images.guest_sync_refusal(cx.io.arena, placed.range) {
                                     out.push(Reason::own(n));
@@ -626,7 +628,7 @@ fn survey_image<const OBSERVE: bool>(cx: &Ctx<'_>, w: &[u32; 8], written: bool, 
         }
     }
     if OBSERVE {
-        cx.images.observe_texture(w, written, uses, evidence.as_deref_mut().expect("run-all evidence"));
+        cx.images.observe_texture(cx.io.arena, w, written, uses, evidence.as_deref_mut().expect("run-all evidence"));
     } else {
         for name in cx.images.survey_texture(w, written, uses) {
             out.push(Reason::own(name));

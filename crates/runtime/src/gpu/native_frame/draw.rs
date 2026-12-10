@@ -936,6 +936,9 @@ pub struct CodeStore {
 
 /// Where a draw's stages come from.
 pub trait Stages {
+    fn observe_registers(&self, _regs: &Regs, _evidence: &mut allwhy::Evidence) {}
+    fn observe_unprepared(&self, _regs: &Regs, _mem: &StageMem<'_>, _unrun: Option<super::issue::seam::BookRef<'_>>, _evidence: &mut allwhy::Evidence) {}
+
     /// The draw's two stages from its registers; `mem` is what the lane reads guest words and the frame's surfaces from.
     fn prepare(&mut self, regs: &Regs, mem: &StageMem<'_>) -> Result<StagePair, &'static str>;
     /// Prepare stages with the evidence used by strict attachment coverage checks.
@@ -2505,6 +2508,22 @@ fn has_image_jobs(pair: &StagePair) -> bool {
     [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten().any(|io| io.gpu_res.iter().any(|g| g.table || g.kind == resolve::Kind::Image))
 }
 
+fn stores_gpu_image(io: &StageIo) -> bool {
+    io.gpu_res.iter().any(|g| g.written && g.kind == resolve::Kind::Image && !g.table)
+}
+
+fn pixel_storage_checks(regs: &Regs, tgt: &Targets, early_tests: bool, order: Option<targets::PsOrder>,
+    mut refusal: impl FnMut(&'static str) -> Result<(), &'static str>) -> Result<(), &'static str> {
+    let early = targets::ctx(regs, 0x2880C) & (1 << 12) != 0;
+    if early != early_tests {
+        refusal(refusal::PS_EARLY_TESTS_DIFFER)?;
+    }
+    if !early && order == Some(targets::PsOrder::Unseen) && targets::tests_can_reject(targets::ctx(regs, 0x28800), tgt).any() {
+        refusal(refusal::PS_STORE_TEST_ORDER)?;
+    }
+    Ok(())
+}
+
 /// The texture the T# `t` names, fetched for the draw whose group is `g`: made once for every binding of the draw that
 /// names it (`table_uses`: what a table's instructions do with its entries, merged with the plain bindings' of the same T#),
 /// refused when it is a target of the draw or aliases one (the draw's own depth target is read in its read-only form).
@@ -3937,6 +3956,9 @@ impl DrawLane {
         if OBSERVE {
             let evidence = evidence.as_deref_mut().expect("run-all evidence");
             self.observe_stages(at, c, cx, pair, self.stood.is_empty(), evidence);
+            evidence.unevaluated("draw_recording:command_buffer");
+            evidence.unevaluated("draw_recording:target_and_resource_binding");
+            evidence.unevaluated("draw_recording:state_and_descriptor_record");
         }
         // A draw that is not inert needs the stored translation its stages were refused (`StagePair::deferred`).
         if pair.deferred.is_some() {
@@ -4017,18 +4039,23 @@ impl DrawLane {
         if pair.vertex.fetch.names_instance_id() == Ok(false) {
             return Ok(());
         }
-        if matches!(pair.instance, Instance::Slot(_)) || pair.vertex.clip_info.is_some() {
-            return Err(Skip::of(refusal::MULTI_INSTANCED_IDS_BASE_FORM));
-        }
-        if table % 4 != 0 {
-            return Err(Skip::of(refusal::MULTI_INSTANCED_IDS_MISALIGNED));
-        }
-        if !self.dev.caps().draw_indirect_first_instance {
-            return Err(Skip::of(refusal::INDIRECT_FIRST_INSTANCE_UNAVAILABLE));
-        }
+        self.instance_id_table_checks(pair, table, Err)?;
         let range = GuestRange { base: table, len: 4 * u64::from(c.num_instances) };
         self.serve_images(cx, range)?;
         *ids = Some(place(cx, range, 4, refusal::MULTI_INSTANCED_IDS_MISALIGNED, cx.io.arena.submission(c.queue, c.submit))?);
+        Ok(())
+    }
+
+    fn instance_id_table_checks(&self, pair: &StagePair, table: u64, mut refusal: impl FnMut(&'static str) -> Result<(), &'static str>) -> Result<(), &'static str> {
+        if matches!(pair.instance, Instance::Slot(_)) || pair.vertex.clip_info.is_some() {
+            refusal(refusal::MULTI_INSTANCED_IDS_BASE_FORM)?;
+        }
+        if table % 4 != 0 {
+            refusal(refusal::MULTI_INSTANCED_IDS_MISALIGNED)?;
+        }
+        if !self.dev.caps().draw_indirect_first_instance {
+            refusal(refusal::INDIRECT_FIRST_INSTANCE_UNAVAILABLE)?;
+        }
         Ok(())
     }
 
@@ -4215,6 +4242,12 @@ impl DrawLane {
         };
         if state.scissors_empty() {
             // Nothing of the draw is inside the scissor (of any viewport it can use): it draws no pixel.
+            if OBSERVE {
+                let evidence = evidence.as_deref_mut().expect("run-all evidence");
+                for check in ["draw_recording:command_buffer", "draw_recording:target_and_resource_binding", "draw_recording:state_and_descriptor_record"] {
+                    evidence.evaluated(check);
+                }
+            }
             return Ok(Recorded::Nothing);
         }
         // A rendering instance with no attachment has the render area of the scissors, which the device bounds
@@ -4232,6 +4265,10 @@ impl DrawLane {
             }
             None => program,
         };
+        if OBSERVE {
+            let shaders = GraphicsShaders { vertex: program.vertex, geometry: vk::ShaderEXT::null(), fragment: pair.bound_pixel(program).unwrap_or_default() };
+            self.observe_bound_program(c, cx, pair, program, tgt, facts, &state, back.as_ref(), issue, shaders, pops, evidence.as_mut().expect("run-all evidence"));
+        }
         // A stage whose pointers are bound by the arena run its stored translation checks (the refusal ring) is run only by a program
         // that has that translation: one bool test per stage.
         if !program.bindless && [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten().any(|io| io.ring_bound) {
@@ -4256,9 +4293,6 @@ impl DrawLane {
             _ => None,
         };
         let shaders = GraphicsShaders { vertex: program.vertex, geometry: vk::ShaderEXT::null(), fragment: pair.bound_pixel(program).unwrap_or_default() };
-        if OBSERVE {
-            self.observe_bound_program(c, cx, pair, program, tgt, &state, back.as_ref(), issue, shaders, pops, evidence.as_mut().expect("run-all evidence"));
-        }
         // The modules whose f32 denormals the device decides (`float_denorm32_device_choice`), by handle: counted once a frame by the census tool.
         // Where the device offers the modes no flag is set and this is two bool tests.
         if program.denorm32_left[0] {
@@ -4346,16 +4380,8 @@ impl DrawLane {
         // 6 ZFUNC where 7 is always), or the order is known (`order`: a program that writes memory has one, `ps_order`; one whose
         // memory writes the draw's own stage list contradicts does not).
         // A storage image whose T# a shader wrote is no item here (the device resolves it): it is the same store.
-        let stores_gpu_image = |io: &StageIo| io.gpu_res.iter().any(|g| g.written && g.kind == resolve::Kind::Image && !g.table);
         if p_items.iter().any(|i| matches!(i, Item::StorageImage { .. })) || pair.pixel.as_ref().is_some_and(stores_gpu_image) {
-            let early = targets::ctx(regs, 0x2880C) & (1 << 12) != 0;
-            if early != program.ps_early_tests {
-                return Err(refusal::PS_EARLY_TESTS_DIFFER);
-            }
-            let dctl = targets::ctx(regs, 0x28800);
-            if !early && order == targets::PsOrder::Unseen && targets::tests_can_reject(dctl, tgt).any() {
-                return Err(refusal::PS_STORE_TEST_ORDER);
-            }
+            pixel_storage_checks(regs, tgt, program.ps_early_tests, Some(order), Err)?;
         }
         if v_items.iter().any(|i| matches!(i, Item::StorageImage { .. })) || stores_gpu_image(&pair.vertex) {
             return Err(refusal::STORAGE_IMAGE_VERTEX);
@@ -4470,6 +4496,9 @@ impl DrawLane {
         // (a barrier or an upload cannot be recorded inside it). An index range or argument records not yet declared
         // may be declared inside it when the recorder says no barrier is owed for them.
         let mut cb = cx.io.rec.cmd();
+        if OBSERVE {
+            evidence.as_deref_mut().expect("run-all evidence").evaluated("draw_recording:command_buffer");
+        }
         if let Some(n) = cx.io.rec.failed() {
             return Err(n);
         }
@@ -4526,7 +4555,7 @@ impl DrawLane {
             if image_jobs {
                 cx.io.rec.sync_unbounded_images(storage_jobs);
             }
-            let begun = self.begin_group(cx, regs, tgt, facts, &needs, &uses, (cb, rec0), pair, &v_items, &p_items, job_count == 0, job_count == 0 || joinable, program.bindless, depth_draw.map(|(d, _)| d));
+            let begun = self.begin_group::<OBSERVE>(cx, regs, tgt, facts, &needs, &uses, (cb, rec0), pair, &v_items, &p_items, job_count == 0, job_count == 0 || joinable, program.bindless, depth_draw.map(|(d, _)| d), evidence.as_deref_mut());
             // A resolve that was refused keeps no list of its image uses (the watch stops with it, not at the next frame).
             if begun.is_err() {
                 let _ = cx.images.refill_watch_end();
@@ -4534,6 +4563,13 @@ impl DrawLane {
             // (The batch the group's uses were declared in is the open one when this returns: `begin_group` takes the command buffer after
             // its image uses, which may close the batch.)
             cb = begun?;
+        }
+        if OBSERVE {
+            let evidence = evidence.as_deref_mut().expect("run-all evidence");
+            evidence.evaluated("draw_recording:target_and_resource_binding");
+            if job_count != 0 {
+                evidence.unevaluated("draw_recording:device_resolve_record");
+            }
         }
         // The state last recorded belongs to one batch's command buffer: another batch of the same pooled handle starts from nothing.
         {
@@ -5166,6 +5202,9 @@ impl DrawLane {
                 self.pause_group();
             }
             self.dev.resolve_loads(cb, &jobs, stamp, at, cx.ring, &runs, uses)?;
+            if OBSERVE {
+                evidence.as_deref_mut().expect("run-all evidence").evaluated("draw_recording:device_resolve_record");
+            }
             cx.io.rec.read_unbounded();
             if uses {
                 resolve::note_proofs::<OBSERVE>(cx, at, &jobs, evidence.as_deref());
@@ -5239,6 +5278,9 @@ impl DrawLane {
         }
         let first = first_instance_of(issue, pair);
         self.record_draw(cb, c, issue, first, indirect_at);
+        if OBSERVE {
+            evidence.as_deref_mut().expect("run-all evidence").evaluated("draw_recording:state_and_descriptor_record");
+        }
         // The other face of a draw whose faces have different state (`drawstate::faces_differ`): the same command again with
         // that face's state (the cull mode, and the bias or polygon mode that differ); the bindings stay as they are. One more
         // draw call, up to three more state commands, and the vertex stage's work again for the draw.
@@ -5480,9 +5522,10 @@ impl DrawLane {
     /// Opens a rendering instance: resolves the targets and every resource the draw needs, declares their uses to
     /// the recorder, then begins.
     #[allow(clippy::too_many_arguments)]
-    fn begin_group(
+    fn begin_group<const OBSERVE: bool>(
         &mut self, cx: &mut Ctx<'_>, regs: &Regs, tgt: &Targets, facts: &DsFacts, needs: &[UseKey], uses: &[(UseKey, BufRef, Use)], seen: (vk::CommandBuffer, u64),
         pair: &StagePair, v_items: &[Item], p_items: &[Item], no_jobs: bool, open: bool, bindless: bool, depth_draw: Option<DepthDraw>,
+        evidence: Option<&mut allwhy::Evidence>,
     ) -> Result<vk::CommandBuffer, &'static str> {
         let (cb, rec0) = seen;
         // The image uses this resolve asks for are kept with the group (`Group::refill`).
@@ -5658,6 +5701,9 @@ impl DrawLane {
         // A descriptor a shader wrote names an image the device picks: every image of the bindless table's slots is served before the rendering
         // instance begins, or the draw is refused by the name of what cannot be given (`ImageStore::refill_for_slots`).
         if has_image_jobs(pair) {
+            if OBSERVE {
+                cx.images.observe_refill_slots(cx.io.arena, evidence.expect("run-all evidence"));
+            }
             cx.images.refill_for_slots(&mut cx.io)?;
         }
         g.refill = cx.images.refill_watch_end();
@@ -6043,6 +6089,9 @@ use super::issue::allwhy;
 impl DrawLane {
     fn draw_with<const OBSERVE: bool>(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, mut evidence: Option<&mut allwhy::Evidence>) -> Verdict {
         let applicable = OBSERVE && self.observe_prefix(at, c, cx, evidence.as_deref_mut().expect("run-all evidence"));
+        if applicable {
+            self.stages.observe_registers(c.regs, evidence.as_deref_mut().expect("run-all evidence"));
+        }
         self.stood.clear();
         let mut prepared = None;
         cx.unrun.taint_begin();
@@ -6078,7 +6127,13 @@ impl DrawLane {
                 // What was found for it as tainted is dropped: it does not run (the survey names its reasons).
                 cx.unrun.taint_discard();
                 if OBSERVE && applicable && prepared.is_none() && super::regs::regvalid::is_proof_refusal(s.name) {
-                    Self::unknown_stages(evidence.as_mut().expect("run-all evidence"), "register_proof");
+                    let evidence = evidence.as_mut().expect("run-all evidence");
+                    let mem = StageMem { arena: cx.io.arena, images: &*cx.images, sub: cx.io.arena.submission(at.queue, at.submit), shaders: Some(cx.shaders) };
+                    self.stages.observe_unprepared(c.regs, &mem, cx.unrun.book(), evidence);
+                    Self::unknown_stages(evidence, "register_proof");
+                }
+                if OBSERVE && applicable && prepared.is_none() {
+                    evidence.as_deref_mut().expect("run-all evidence").unevaluated("draw_recording:stage_and_packet_proof");
                 }
                 if super::regs::regvalid::is_proof_refusal(s.name) {
                     cx.unrun.raise(s.name);
@@ -6114,6 +6169,15 @@ impl DrawLane {
                         self.observe_stages(at, c, cx, pair, self.stages.stand_ins().is_empty(), evidence);
                         evidence.unevaluated("draw_store:unreached");
                     } else {
+                        let mem = StageMem { arena: cx.io.arena, images: &*cx.images, sub: cx.io.arena.submission(at.queue, at.submit), shaders: Some(cx.shaders) };
+                        self.stages.observe_unprepared(c.regs, &mem, cx.unrun.book(), evidence);
+                        if let Some(name) = prepare_err {
+                            if let (refusal::STAGE_PREPARE_FAILED, Some(detail)) = (name, self.stages.last_refusal()) {
+                                evidence.failure(format!("{name}:{detail}"));
+                            } else {
+                                evidence.failure(name);
+                            }
+                        }
                         Self::unknown_stages(evidence, "stage_prepare");
                     }
                 }

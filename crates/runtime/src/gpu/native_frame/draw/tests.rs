@@ -6949,10 +6949,10 @@ fn allwhy_a_predicated_draw_also_names_unset_instances_and_keeps_its_verdict() {
         dispatch_indirect_base: 0, bases_unknown: 0, num_instances: 1, num_instances_set: false,
         predicated: true, instance_ids: None,
     };
-    let run = |observe| {
+    let run = |run_all, observe| {
         let mut r = rig();
         script_textured(&mut r, 0x1000, 0x10_0100);
-        r.unrun.run_all = true;
+        r.unrun.run_all = run_all;
         let io = Io { arena: &r.arena, rec: &mut r.rec, holes: &mut r.holes };
         let mut cx = Ctx::replay(io, &mut r.imgs, &r.store, &mut r.unrun);
         let mut evidence = allwhy::Evidence::default();
@@ -6962,11 +6962,28 @@ fn allwhy_a_predicated_draw_also_names_unset_instances_and_keeps_its_verdict() {
         assert_eq!(r.holes.0.last().map(|h| h.name.as_str()), Some(refusal::DRAW_PREDICATED));
         assert_eq!(evidence.contains(refusal::DRAW_PREDICATED), observe);
         assert_eq!(evidence.contains(refusal::NUM_INSTANCES_UNSET), observe);
-        (r.holes.0.iter().map(ToString::to_string).collect::<Vec<_>>(), r.unrun.log, r.unrun.taint)
+        let mut tally = super::super::issue::sched::Tally::default();
+        tally.note_taint(verdict, r.unrun.taint.is_tainted(at.cmd()));
+        let mut clean_rig = rig();
+        script_textured(&mut clean_rig, 0x1000, 0x10_0100);
+        clean_rig.unrun.run_all = run_all;
+        let clean_at = At { packet: at.packet + 32, seq: at.seq + 1, ..at };
+        let clean = CommandCtx { predicated: false, num_instances_set: true, at: clean_at.packet, seq: clean_at.seq, ..c };
+        let mut cx = Ctx::replay(Io { arena: &clean_rig.arena, rec: &mut clean_rig.rec, holes: &mut clean_rig.holes },
+            &mut clean_rig.imgs, &clean_rig.store, &mut clean_rig.unrun);
+        let mut clean_evidence = allwhy::Evidence::default();
+        let clean = if observe { clean_rig.lane.draw_observed(&clean_at, &clean, &mut cx, &mut clean_evidence) } else { clean_rig.lane.draw(&clean_at, &clean, &mut cx) };
+        assert_eq!(clean, Verdict::Done);
+        tally.note_taint(clean, clean_rig.unrun.taint.is_tainted(clean_at.cmd()));
+        r.close();
+        clean_rig.close();
+        let holes = r.holes.0.iter().chain(&clean_rig.holes.0).map(ToString::to_string).collect::<Vec<_>>();
+        let operations = r.log.borrow().iter().chain(clean_rig.log.borrow().iter()).cloned().collect::<Vec<_>>();
+        (tally, holes, operations, r.unrun.log, r.unrun.taint)
     };
-    assert_eq!(run(false), run(true));
-
-    let mut r = rig();
-    script_textured(&mut r, 0x1000, 0x10_0100);
-    assert_eq!(r.auto(&regs), Verdict::Done);
+    let strict = run(false, false);
+    let baseline = run(true, false);
+    assert_eq!(strict.0.refused(), 1);
+    assert_eq!(strict.0.total(), 2);
+    assert_eq!(baseline, run(true, true));
 }

@@ -1790,13 +1790,23 @@ pub trait ImageStore {
     /// as the store can tell without making or changing anything. A texture whose surface the store would first have to make
     /// or take from an earlier frame is not simulated (the list is then empty). Empty by default.
     /// Run-all visitors use these read-only queries. Some legacy survey calls also update replay counters.
-    fn observe_texture(&self, _tsharp: &[u32; 8], _write: bool, _uses: ImageUses, _evidence: &mut super::allwhy::Evidence) {}
+    fn observe_texture(&self, _arena: &dyn Arena, _tsharp: &[u32; 8], _write: bool, _uses: ImageUses, _evidence: &mut super::allwhy::Evidence) {}
+
+    fn observe_target(&self, _io: &Io<'_>, _regs: &Regs, _slot: Option<u32>, _locations: Option<bool>, _evidence: &mut super::allwhy::Evidence) {}
+
+    fn observe_refill_slots(&self, _arena: &dyn Arena, _evidence: &mut super::allwhy::Evidence) {}
+
+    fn observe_guest_sync_range(&self, _arena: &dyn Arena, _range: GuestRange, _evidence: &mut super::allwhy::Evidence) {}
 
     fn observe_image_frame(&mut self, _frame: usize) {}
+
+    fn observe_image_writes(&mut self, _cmd: u64, _ran: bool, _evidence: &mut super::allwhy::Evidence) {}
 
     fn observed_attachment_refused(&self, _base: u64, _layer: u32) -> bool {
         false
     }
+
+    fn observe_attachment_history(&self, _surface: &Surface, _layer: u32, _rect: super::super::images::CoverRect, _evidence: &mut super::allwhy::Evidence) {}
 
     fn observed_carried_writers(&self, _base: u64, _lo: u32, _hi: u32, _layers: (u32, u32)) -> Vec<super::allwhy::WriterRef> {
         Vec::new()

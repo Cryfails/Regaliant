@@ -58,9 +58,15 @@ struct Pipe {
     layout: vk::PipelineLayout,
 }
 
+static GATHER: OnceLock<Result<Pipe, String>> = OnceLock::new();
+
+/// Run-all can reuse an offer or a result the real recording already obtained.
+pub(super) fn observed_available() -> Option<bool> {
+    GATHER.get().map(Result::is_ok).or_else(|| (!ctx().device_addresses).then_some(false))
+}
+
 /// The kernel of a direction: the gather (`detile_native`) or the scatter (`tile_native`), each its own module and pipeline over one layout.
 fn pipe_of(tile: bool) -> Result<&'static Pipe, &'static str> {
-    static GATHER: OnceLock<Result<Pipe, String>> = OnceLock::new();
     static SCATTER: OnceLock<Result<Pipe, String>> = OnceLock::new();
     (if tile { &SCATTER } else { &GATHER })
         .get_or_init(|| {

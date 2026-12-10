@@ -22,6 +22,7 @@
 
 use crate::gpu::native_frame::hostlife::vk_lost;
 use super::*;
+use super::super::issue::allwhy::Evidence;
 
 /// What a create asks, from the plan alone.
 #[derive(Clone, Copy, Debug)]
@@ -41,6 +42,14 @@ pub(super) struct Request {
 impl Request {
     pub(super) fn of(p: &Plan) -> Request {
         Request { format: p.format, volume: p.volume, cube: p.cube, width: p.width, height: p.height, depth: p.depth, levels: p.levels, layers: p.layers }
+    }
+
+    pub(super) fn kind(&self) -> vk::ImageType {
+        if self.volume { vk::ImageType::TYPE_3D } else { vk::ImageType::TYPE_2D }
+    }
+
+    pub(super) fn extent_fits(&self, offer: &crate::gpu::offer::Offer, cube: bool) -> bool {
+        offer.image_extent_fits(self.kind(), cube, [self.width, self.height, self.depth], self.layers)
     }
 }
 
@@ -134,7 +143,7 @@ pub(super) fn decide(req: &Request, features: vk::FormatFeatureFlags, cube_limit
     }
     Ok(CreateSpec {
         flags: if cube_ok { vk::ImageCreateFlags::CUBE_COMPATIBLE } else { vk::ImageCreateFlags::empty() },
-        image_type: if req.volume { vk::ImageType::TYPE_3D } else { vk::ImageType::TYPE_2D },
+        image_type: req.kind(),
         format: req.format,
         extent: vk::Extent3D { width: req.width, height: req.height, depth: req.depth },
         mip_levels: req.levels,
@@ -145,6 +154,41 @@ pub(super) fn decide(req: &Request, features: vk::FormatFeatureFlags, cube_limit
         initial_layout: vk::ImageLayout::UNDEFINED,
         cube_ok,
     })
+}
+
+pub(super) fn observe_request(req: &Request, features: vk::FormatFeatureFlags, cube_limits: impl FnOnce(vk::ImageUsageFlags) -> Option<CubeLimits>,
+    extent_fits: impl FnOnce(bool) -> Option<bool>, msaa: Option<Result<msaaimg::Shape, &'static str>>, evidence: &mut Evidence) {
+    let usage = match msaa {
+        Some(Ok(shape)) => Some((shape.usage, false)),
+        Some(Err(why)) => {
+            evidence.failure(why);
+            None
+        }
+        None => match decide(req, features, cube_limits) {
+            Ok(spec) => Some((spec.usage, spec.cube_ok)),
+            Err(why) => {
+                evidence.failure(why);
+                // Cube compatibility does not change the usage requirement.
+                (why == name::IMAGE_CUBE_UNSUPPORTED).then(|| (usage_by_features(features, req.format, req.volume), true))
+            }
+        }
+    };
+    if let Some((usage, cube)) = usage {
+        observe_usage_and_extent(Some(usage), features, extent_fits(cube), evidence);
+    } else {
+        evidence.unevaluated("image_create:usage_or_extent_flags");
+    }
+}
+
+pub(super) fn observe_usage_and_extent(usage: Option<vk::ImageUsageFlags>, features: vk::FormatFeatureFlags, extent_fits: Option<bool>, evidence: &mut Evidence) {
+    if let Some(why) = usage.and_then(|usage| crate::gpu::offer::Offer::image_usage_refusal(usage, features)) {
+        evidence.failure(why);
+    }
+    match extent_fits {
+        Some(false) => evidence.failure(name::IMAGE_OVER_LIMIT),
+        None => evidence.unevaluated("image_create:device_extent_limits"),
+        Some(true) => {}
+    }
 }
 
 /// The create info of a multisampled image: the plan's shape with the `usage`, `flags` and sample count the device listed for it

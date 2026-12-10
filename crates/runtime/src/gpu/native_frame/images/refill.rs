@@ -35,6 +35,7 @@
 //! and the same copy. A draw whose images have no marked cell pays nothing more.
 
 use super::*;
+use super::super::issue::allwhy::{Evidence, ImageWork};
 use ash::vk::Handle;
 
 /// The cells of one image whose newest bytes are the arena's.
@@ -368,6 +369,54 @@ impl NativeImages {
     /// What the use of the view owes (pure: nothing is recorded, nothing is changed). None: no cell of the view is marked. `detile_ok`:
     /// whether the device kernel can run (asked only when a cell needs it).
     pub(super) fn refill_plan(&self, arena: &dyn Arena, base: u64, levels: (u32, u32), layers: (u32, u32), caps: TransferCaps, detile_ok: &dyn Fn() -> bool) -> Result<Option<Plan>, &'static str> {
+        self.refill_plan_with::<false>(arena, base, levels, layers, caps, detile_ok, None)
+    }
+
+    pub(super) fn observe_refill_view(&self, arena: &dyn Arena, base: u64, levels: (u32, u32), layers: (u32, u32), write: bool, evidence: &mut Evidence) {
+        if !self.refill_will_serve(base) {
+            return;
+        }
+        if write && self.refill_view_owed(base, levels, layers) {
+            // The store proof that arms the overwrite exceptions may not have run for this binding.
+            // The multisample gate precedes the exception, so it is still decidable.
+            if self.surfaces.get(&base).is_some_and(|e| e.samples > 1) {
+                evidence.failure(name::IMAGE_MSAA_COPY);
+            }
+            return;
+        }
+        let result = self.refill_plan_with::<true>(arena, base, levels, layers, self.transfer_caps(), &|| false, Some(evidence));
+        match result {
+            Err(name) => evidence.failure(name),
+            Ok(Some(plan)) => {
+                for cell in plan.cells {
+                    let work = ImageWork::Refill(base, cell.level, cell.layer);
+                    evidence.image_pending(work, "image_refill:source_after_sync");
+                    evidence.image_pending(work, "image_refill:staging_allocation");
+                    evidence.image_pending(work, "image_refill:recorded_upload");
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn observe_texture_refill(&self, arena: &dyn Arena, s: &TextureSpec, write: bool, evidence: &mut Evidence) {
+        match self.refill_use_of_spec(s, write) {
+            TextureUse::Cells(base, levels, layers) => self.observe_refill_view(arena, base, levels, layers, write, evidence),
+            TextureUse::Plane(base) => {
+                if self.refill.is_idle() {
+                    return;
+                }
+                let result = self.stencil_of.get(&base).and_then(|depth| self.surfaces.get(depth)).ok_or(name::TARGET_STENCIL_LAYOUT_CHANGED)
+                    .and_then(|e| e.check_stencil_read(arena, e.image, (0, 1), (0, 1)));
+                if let Err(name) = result {
+                    evidence.failure(name);
+                }
+            }
+        }
+    }
+
+    fn refill_plan_with<const OBSERVE: bool>(&self, arena: &dyn Arena, base: u64, levels: (u32, u32), layers: (u32, u32), caps: TransferCaps,
+        detile_ok: &dyn Fn() -> bool, mut evidence: Option<&mut Evidence>) -> Result<Option<Plan>, &'static str> {
         let (Some(rec), Some(e)) = (self.refill.stale.get(&base), self.surfaces.get(&base)) else { return Ok(None) };
         let (layer_count, level_count) = (if e.volume { 1 } else { e.layers.max(1) }, e.levels.max(1));
         let (l_lo, l_hi) = (levels.0.min(level_count - 1), levels.1.min(level_count - 1).max(levels.0.min(level_count - 1)));
@@ -395,8 +444,12 @@ impl NativeImages {
             }
         }
         if e.aspect.contains(vk::ImageAspectFlags::DEPTH) {
-            let count = levels.1.checked_sub(levels.0).and_then(|d| d.checked_add(1)).ok_or(name::TARGET_DEPTH_LAYOUT_CHANGED)?;
-            e.checked_plane(DsPlane::Depth, e.image, (levels.0, count), layers)?;
+            let proof = levels.1.checked_sub(levels.0).and_then(|d| d.checked_add(1)).ok_or(name::TARGET_DEPTH_LAYOUT_CHANGED)
+                .and_then(|count| e.checked_plane(DsPlane::Depth, e.image, (levels.0, count), layers));
+            if let Err(name) = proof {
+                if !OBSERVE { return Err(name); }
+                evidence.as_deref_mut().expect("run-all evidence").failure(name);
+            }
         }
         // What the cell's bytes are and where they lie: a layout and a layer stride, or the write cannot be applied. A surface whose compression is on (the
         // frame-start hole `metadata`, or `dcc`, which a proven or saved start does not clear) holds the console's compressed bytes, not texels.
@@ -404,19 +457,22 @@ impl NativeImages {
         // are of unknown provenance and the DCC encoding is not public. The read direction (the image's bytes to a buffer reader) is given as plain
         // bytes (`guestsync.rs`, `image_guest_bytes_compressed_as_plain`).
         if e.compressed() {
-            return Err(name::IMAGE_GUEST_BYTES_COMPRESSED);
+            if !OBSERVE { return Err(name::IMAGE_GUEST_BYTES_COMPRESSED); }
+            evidence.as_deref_mut().expect("run-all evidence").failure(name::IMAGE_GUEST_BYTES_COMPRESSED);
         }
         let (Ok(layout), Some((lo, _)), Some(slice)) = (&e.layout, e.range, e.slice) else { return Err(name::IMAGE_MEMORY_WRITE_NOT_APPLIED) };
         if slice == 0 || slice != layout.slice_size || (e.volume && want.iter().any(|&(l, _)| l != 0)) {
             return Err(name::IMAGE_MEMORY_WRITE_NOT_APPLIED);
         }
         if let Some(n) = depth_refusal(e.format, layout.elem_log2, caps) {
-            return Err(n);
+            if !OBSERVE { return Err(n); }
+            evidence.as_deref_mut().expect("run-all evidence").failure(n);
         }
         if !vkformat::is_depth_stencil(e.format)
             && format_table::aspect_bytes(e.format, vk::ImageAspectFlags::COLOR).map(u64::from) != Some(1u64 << layout.elem_log2)
         {
-            return Err(name::IMAGE_GUEST_FORMAT);
+            if !OBSERVE { return Err(name::IMAGE_GUEST_FORMAT); }
+            evidence.as_deref_mut().expect("run-all evidence").failure(name::IMAGE_GUEST_FORMAT);
         }
         let mut plan = Plan::default();
         let mut sync_layers: BTreeSet<u32> = BTreeSet::new();
@@ -425,6 +481,12 @@ impl NativeImages {
             // The cell's bytes inside the layer, from the same reach the write marks were made with (`Entry::reach`).
             let window = match e.reach(Some((level, level, (layer, 1)))) {
                 Reach::Spans(s) if s.len() == 1 && s[0].0 >= layer_base && s[0].1 <= layer_base + slice && s[0].0 < s[0].1 => (s[0].0 - layer_base, s[0].1 - layer_base),
+                _ if OBSERVE => {
+                    let evidence = evidence.as_deref_mut().expect("run-all evidence");
+                    evidence.failure(name::IMAGE_MEMORY_WRITE_NOT_APPLIED);
+                    evidence.detail(name::IMAGE_MEMORY_WRITE_NOT_APPLIED, format!("mip:{level}:layer:{layer}"));
+                    continue;
+                }
                 _ => return Err(name::IMAGE_MEMORY_WRITE_NOT_APPLIED),
             };
             let abs = GuestRange { base: layer_base + window.0, len: window.1 - window.0 };
@@ -435,13 +497,26 @@ impl NativeImages {
                 sync_layers.insert(layer);
             }
             let route = if arena.gpu_written(abs) { Route::Device } else { Route::Cpu };
-            if route == Route::Device && !detile_ok() {
-                return Err(name::IMAGE_GPU_DETILE_UNAVAILABLE);
+            if route == Route::Device {
+                if OBSERVE {
+                    let evidence = evidence.as_deref_mut().expect("run-all evidence");
+                    match super::gpudetile::observed_available() {
+                        Some(false) => evidence.failure(name::IMAGE_GPU_DETILE_UNAVAILABLE),
+                        None => evidence.image_pending(ImageWork::Refill(base, level, layer), "image_refill:device_detile_pipeline"),
+                        Some(true) => {}
+                    }
+                } else if !detile_ok() {
+                    return Err(name::IMAGE_GPU_DETILE_UNAVAILABLE);
+                }
             }
             plan.cells.push(Cell { level, layer, window, route });
         }
         for layer in sync_layers {
             let r = GuestRange { base: lo + u64::from(layer) * slice, len: slice };
+            if OBSERVE {
+                self.observe_guest_sync(arena, r, evidence.as_deref_mut().expect("run-all evidence"));
+                continue;
+            }
             if let Some(n) = self.guest_sync_refusal_of(arena, r) {
                 return Err(n);
             }
@@ -546,6 +621,9 @@ impl NativeImages {
             unsafe { c.device.cmd_copy_buffer_to_image(cmd, buffer, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copies) };
         }
         self.refill.counts[1] += plan.cells.len() as u64;
+        if let Some(observed) = &mut self.ledger.observed {
+            observed.completed.extend(plan.cells.iter().map(|cell| ImageWork::Refill(base, cell.level, cell.layer)));
+        }
         self.refill.counts[2] += bytes;
         self.stand.epoch += 1;
         // The cells are the arena's bytes now: nothing is owed them.

@@ -293,6 +293,10 @@ impl NativeImages {
     }
 
     fn layer_verdict_of(&self, arena: &dyn Arena, base: u64, e: &Entry, layer: u32) -> Verdict {
+        self.layer_verdict_with(arena, base, e, layer, msaaimg::available)
+    }
+
+    fn layer_verdict_with(&self, arena: &dyn Arena, base: u64, e: &Entry, layer: u32, msaa_available: impl FnOnce() -> bool) -> Verdict {
         let Some((lo, ss, layers)) = geometry(e) else { return Verdict::Arena };
         if layer >= layers {
             return Verdict::Arena;
@@ -342,7 +346,7 @@ impl NativeImages {
         }
         // A multisampled image is read back by the engine's own kernel (`msaaimg`): it needs the storage use the image was made with and a device that
         // enables multisampled storage images (Vulkan: `vkCmdCopyImageToBuffer` takes only a one-sample image). Cost: one comparison for a one-sample image.
-        if e.samples > 1 && !(e.msaa_storage && msaaimg::available()) {
+        if e.samples > 1 && !(e.msaa_storage && msaa_available()) {
             return Verdict::Refuse(name::IMAGE_MSAA_STORAGE);
         }
         // Contents the image holds must be proven (a command that ran wrote them, or the save does), as for any read of them.
@@ -508,6 +512,39 @@ impl NativeImages {
             }
         }
         self.auxiliary_meeting(r).map(|(_, why)| why).or_else(|| self.uncovered_hole(arena, r))
+    }
+
+    pub(super) fn observe_guest_sync(&self, arena: &dyn Arena, r: GuestRange, evidence: &mut super::super::issue::allwhy::Evidence) {
+        if r.len == 0 {
+            return;
+        }
+        let end = r.base.saturating_add(r.len);
+        for base in self.over(r.base, end) {
+            let Some(e) = self.surfaces.get(&base) else { continue };
+            let Some((lo, ss, layers)) = geometry(e) else { continue };
+            let first = (r.base.max(lo) - lo) / ss;
+            let last = ((end.min(lo + ss * u64::from(layers)).saturating_sub(1)).saturating_sub(lo) / ss).min(u64::from(layers) - 1);
+            for layer in (first..=last).map(|l| l as u32) {
+                let mut needs_pipeline = false;
+                let answer = self.layer_verdict_with(arena, base, e, layer, || {
+                    needs_pipeline = true;
+                    true
+                });
+                if needs_pipeline {
+                    evidence.unevaluated("image_guest_sync:msaa_copy_pipeline");
+                }
+                if let Verdict::Refuse(name) = answer {
+                    evidence.failure(name);
+                    evidence.detail(name, format!("guest_sync:{base:#x}:layer:{layer}"));
+                }
+            }
+        }
+        if let Some((_, name)) = self.auxiliary_meeting(r) {
+            evidence.failure(name);
+        }
+        if let Some(name) = self.uncovered_hole(arena, r) {
+            evidence.failure(name);
+        }
     }
 
     /// See [`ImageStore::sync_to_arena`].

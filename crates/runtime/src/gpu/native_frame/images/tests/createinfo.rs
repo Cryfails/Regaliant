@@ -40,6 +40,23 @@ fn never_asked(_: U) -> Option<CubeLimits> {
 const BASE: U = U::from_raw(U::SAMPLED.as_raw() | U::TRANSFER_SRC.as_raw() | U::TRANSFER_DST.as_raw());
 
 #[test]
+fn allwhy_reports_available_extent_usage_and_cube_rules_independently() {
+    use crate::gpu::native_frame::issue::allwhy::Evidence;
+    let cube = Request { cube: true, ..req(F::R8G8B8A8_UNORM, 64, 64, 1, 6) };
+    let limits = CubeLimits { extent: 64, layers: 6, mips: 1 };
+    for (features, offered, fits) in [(NONE, None, false), (SAMPLE_ONLY, Some(limits), true)] {
+        let mut evidence = Evidence::default();
+        observe_request(&cube, features, |_| offered, |flag| {
+            assert!(flag);
+            Some(fits)
+        }, None, &mut evidence);
+        assert_eq!(evidence.contains(name::IMAGE_CUBE_UNSUPPORTED), offered.is_none());
+        assert_eq!(evidence.contains(name::IMAGE_FORMAT_USAGE), !features.contains(Feat::SAMPLED_IMAGE));
+        assert_eq!(evidence.contains(name::IMAGE_OVER_LIMIT), !fits);
+    }
+}
+
+#[test]
 fn a_volume_is_type_3d_with_depth_slices_and_no_color_attachment() {
     for f in COLOR {
         for offer in OFFERS {

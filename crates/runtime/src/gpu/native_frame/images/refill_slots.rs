@@ -64,6 +64,41 @@ impl NativeImages {
         self.refill_for_views(io, &bindless_views())
     }
 
+    pub(super) fn observe_slot_refills(&self, arena: &dyn Arena, evidence: &mut super::super::issue::allwhy::Evidence) {
+        if self.refill.is_idle() {
+            return;
+        }
+        let mut seen = HashSet::new();
+        for v in bindless_views() {
+            if !seen.insert((v.image, v.base, v.levels, v.layers, v.aspect)) {
+                continue;
+            }
+            match self.refill_check_plane(arena, &v) {
+                Ok(Some(_)) => continue,
+                Ok(None) => {
+                    let hi = v.levels.0.saturating_add(v.levels.1.max(1) - 1);
+                    self.observe_refill_view(arena, v.base, (v.levels.0, hi), v.layers, false, evidence);
+                }
+                Err(name) => {
+                    evidence.failure(name);
+                    evidence.detail(name, format!("refill_slot:{:#x}", v.base));
+                }
+            }
+        }
+    }
+
+    fn refill_check_plane(&self, arena: &dyn Arena, v: &ViewInfo) -> Result<Option<u64>, &'static str> {
+        let e = self.surfaces.get(&v.base);
+        if v.aspect == vk::ImageAspectFlags::STENCIL.as_raw() {
+            let e = e.ok_or(name::TARGET_STENCIL_LAYOUT_CHANGED)?;
+            return e.check_stencil_read(arena, v.image, v.levels, v.layers).map(Some);
+        }
+        if v.aspect == vk::ImageAspectFlags::DEPTH.as_raw() {
+            e.ok_or(name::TARGET_DEPTH_LAYOUT_CHANGED)?.checked_plane(DsPlane::Depth, v.image, v.levels, v.layers)?;
+        }
+        Ok(None)
+    }
+
     /// Test: whether any of `views` owes a refill.
     #[cfg(test)]
     pub(super) fn refill_views_owed_for_test(&self, views: &[ViewInfo]) -> bool {
@@ -79,15 +114,9 @@ impl NativeImages {
             if !seen.insert((v.image, v.base, v.levels, v.layers, v.aspect)) {
                 continue;
             }
-            let e = self.surfaces.get(&v.base);
-            if v.aspect == vk::ImageAspectFlags::STENCIL.as_raw() {
-                let e = e.ok_or(name::TARGET_STENCIL_LAYOUT_CHANGED)?;
-                let base = e.check_stencil_read(io.arena, v.image, v.levels, v.layers)?;
+            if let Some(base) = self.refill_check_plane(io.arena, v)? {
                 served_stencil.push(base);
                 continue;
-            }
-            if v.aspect == vk::ImageAspectFlags::DEPTH.as_raw() {
-                e.ok_or(name::TARGET_DEPTH_LAYOUT_CHANGED)?.checked_plane(DsPlane::Depth, v.image, v.levels, v.layers)?;
             }
             if self.refill_will_serve(v.base) {
                 let hi = v.levels.0.saturating_add(v.levels.1.max(1) - 1);

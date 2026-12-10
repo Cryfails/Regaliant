@@ -2753,6 +2753,12 @@ impl SeamCompute {
             cx.images.note_compute_launch(super::images::name::COMPUTE_SHADER_EN_CLEAR_NOOP);
             return Ok(());
         }
+        if ALL_WHY && d.groups.is_none_or(|groups| !groups.contains(&0)) {
+            let evidence = evidence.as_deref_mut().expect("run-all evidence");
+            evidence.unevaluated("dispatch_recording:command_buffer");
+            evidence.unevaluated("dispatch_recording:sgpr_upload");
+            evidence.unevaluated("dispatch_recording:descriptor_and_launch_record");
+        }
         let cs = NonZeroU64::new(program).ok_or(Why::new(refusal::PGM_EMPTY))?;
         let wave64 = d.initiator & INITIATOR_W32 == 0;
         let id = ComputeId { cs, spec: ComputeSpec { wave64 } };
@@ -3889,6 +3895,9 @@ impl SeamCompute {
         // images a descriptor can name are put in the layout it names (`Recorder::sync_unbounded_images`), before this command's own
         // uses are declared (so the layouts it declares are the ones it ends in).
         if jobs.iter().any(|j| j.kind == super::resolve::Kind::Image) {
+            if ALL_WHY {
+                cx.images.observe_refill_slots(cx.io.arena, evidence.as_deref_mut().expect("run-all evidence"));
+            }
             // The device picks the slot: every image a slot views has its owed cells refilled first (no rendering instance is open here: the
             // draw lane's group ends before a dispatch), or the dispatch is refused by the name of what cannot be given.
             cx.images.refill_for_slots(&mut cx.io).map_err(|n| Why::named(refusal::IMAGE_UNRESOLVED, n, at.packet))?;
@@ -3939,10 +3948,16 @@ impl SeamCompute {
             Some(cx.io.arena.device_runs().ok_or(Why::at(super::resolve::refusal::NO_RING, jobs[0].first_addr()))?)
         };
         let cb = cx.io.rec.cmd();
+        if ALL_WHY {
+            evidence.as_deref_mut().expect("run-all evidence").evaluated("dispatch_recording:command_buffer");
+        }
         if let Some(n) = cx.io.rec.failed() {
             return Err(Why::new(n));
         }
         let (ring, ring_at) = if jobs.is_empty() { self.gpu.upload(cb, &block) } else { self.gpu.upload_resolved(cb, &block) }.map_err(Why::new)?;
+        if ALL_WHY {
+            evidence.as_deref_mut().expect("run-all evidence").evaluated("dispatch_recording:sgpr_upload");
+        }
         for j in jobs.iter_mut().filter(|j| j.kind != super::resolve::Kind::Args) {
             j.block = (ring, ring_at);
         }
@@ -4017,6 +4032,9 @@ impl SeamCompute {
             self.gpu.push_fixed(cb, &prog.object, at.seq as u32, at.queue, cx.ring, gate, block_at);
         }
         self.gpu.dispatch(cb, &prog.object, &descs, launch).map_err(Why::new)?;
+        if ALL_WHY {
+            evidence.as_deref_mut().expect("run-all evidence").evaluated("dispatch_recording:descriptor_and_launch_record");
+        }
         // A store through a descriptor the device decoded: the dispatch may have written any byte of the arena. The next use of
         // anything waits for it (one global barrier), the CPU view of the arena is stale everywhere (`--run-all`: an unknown
         // writer, as before), and no fill proof holds.

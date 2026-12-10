@@ -14,9 +14,8 @@ use rspirv::spirv::{self, GlslStd450Op as GLOp, Word};
 /// RDNA2 ISA 3.6.1, "Out-of-Range behavior", VGPRs: "Out-of-range = (vgpr < 0 || (vgpr >= vgpr_size))", "If a source VGPR is out of range,
 /// VGPR0 is used. If a destination VGPR is out-of-range, the instruction is ignored and nothing is written (treated as an NOP)", and 6.2.6:
 /// "When the destination GPR is out-of-range, the instruction executes but does not write the results". The allocation is the
-/// program's own (`Spec::vgprs`, `Allocation::exact`), capped at the 256 the array holds; an allocation the two granule readings
-/// tell apart is refused (`vgprs::READING_UNPROVEN`), so a translation that gets here has the one answer both readings give.
-/// Without an allocation the index wraps at 256 as it always did (old core only).
+/// program's own (`Spec::vgprs`, `Allocation::range`: the encoded count rounded up to the gfx10.3 allocation granule, LLVM
+/// `getVGPRAllocGranule`), capped at the 256 the array holds. Without an allocation the index wraps at 256 as it always did (old core only).
 ///
 /// Cost: per relative instruction one compare and one select (the wrap's one AND before), in the shader; nothing on the CPU.
 fn relative_index(tr: &mut T, idx: Word) -> R<(Word, Option<Word>)> {
@@ -25,7 +24,7 @@ fn relative_index(tr: &mut T, idx: Word) -> R<(Word, Option<Word>)> {
         let k255 = tr.u(255);
         return Ok((e(tr.b.bitwise_and(u, None, idx, k255))?, None));
     };
-    let alloc = allocation.exact()?;
+    let alloc = allocation.range();
     let k = tr.u(alloc);
     let in_range = e(tr.b.u_less_than(tr.t.bool_, None, idx, k))?;
     let zero = tr.u(0);
@@ -2768,7 +2767,7 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
 mod relative_tests {
     use crate::tables::VOP1;
     use crate::translate::{tests::cs_spec, translate, Output};
-    use crate::vgprs::{Allocation, READING_UNPROVEN};
+    use crate::vgprs::Allocation;
     use rspirv::dr::{self, Operand as O};
     use rspirv::spirv::Op;
     use std::collections::HashMap;
@@ -2879,7 +2878,7 @@ mod relative_tests {
         }
     }
 
-    const AGREE_24: Allocation = Allocation { small: 24, large: 24 };
+    const AGREE_24: Allocation = Allocation { encoded: 24, allocated: 24 };
 
     /// Read (movrels, base v5): an index inside the allocation reaches its register, the first at it and any past it read VGPR0.
     #[test]
@@ -2930,32 +2929,58 @@ mod relative_tests {
         assert_eq!((two.reach(0, m0(16, 0) | 0xF << 10), two.reach(1, m0(0, 18) | 1 << 12)), ((23, None), (23, Some(true))));
     }
 
-    /// Both wave sizes: the allocation `VGPRS` gives under each reading, the cap at the file of 256 and the one answer both readings give only
-    /// where the smaller one fills the file; everywhere else a relative program is refused by name and any other program is not.
+    /// Both wave sizes, every VGPRS value: the allocation is the formula (the encoded count rounded up to the allocation granule), a
+    /// relative program always translates, and its range check follows the allocation: an index one inside the allocation reaches its
+    /// register, one at it reads VGPR0 (or drops the write) whatever the encoded count is, and every index of the gap in between is in range.
     #[test]
-    fn the_allocation_is_exact_only_where_both_readings_agree() {
-        let relative = vop1("v_movrels_b32", 3, 256 + 5);
+    fn the_range_check_follows_the_encoded_count_rounded_up_to_the_allocation_granule() {
+        let read_at = vop1("v_movrels_b32", 3, 256);
+        let write_at = vop1("v_movreld_b32", 0, 256 + 1);
         let plain = vop1("v_mov_b32", 3, 256 + 5);
         for wave64 in [true, false] {
-            let g = if wave64 { 4 } else { 8 };
+            let (enc, gran) = if wave64 { (4, 8) } else { (8, 16) };
             for field in 0..64u32 {
                 let a = Allocation::of_field(field, wave64);
-                assert_eq!((a.small, a.large), ((field + 1) * g, (field + 1) * g * 2), "wave64 {wave64} field {field}");
-                let exact = (field + 1) * g >= 256;
-                assert_eq!(a.exact(), if exact { Ok(256) } else { Err(READING_UNPROVEN) }, "wave64 {wave64} field {field}");
-                match make(&relative, wave64, Some(a)) {
-                    Ok(out) => {
-                        assert!(exact, "wave64 {wave64} field {field}");
-                        // The allocation is the file: the last register reached is v255, the next is out.
-                        let m = read(&out);
-                        assert_eq!((m.reach(0, 250).0, m.reach(0, 251).0), (255, 0));
-                    }
-                    Err(e) => assert!(!exact && e.contains(READING_UNPROVEN), "wave64 {wave64} field {field}: {e}"),
+                let encoded = (field + 1) * enc;
+                let allocated = (encoded + gran - 1) / gran * gran;
+                assert_eq!((a.encoded, a.allocated), (encoded, allocated), "wave64 {wave64} field {field}");
+                let range = allocated.min(256);
+                // Read, base v0: M0 is the register. Inside the range (the gap included) it is that register, at and past it VGPR0.
+                let m = read(&make(&read_at, wave64, Some(a)).unwrap());
+                assert_eq!(m.accesses.len(), 1);
+                for (m0, want) in [(0, 0), (range - 1, range - 1), (range, 0), (range + 1, 0), (1000, 0)] {
+                    assert_eq!(m.reach(0, m0), (want, None), "read wave64 {wave64} field {field} m0 {m0}");
                 }
+                // The gap [encoded, allocated): in range under this rule (the first index of it, and the last).
+                if encoded < range {
+                    for m0 in [encoded, range - 1] {
+                        assert_eq!(m.reach(0, m0), (m0, None), "gap read wave64 {wave64} field {field} m0 {m0}");
+                    }
+                }
+                // Write, base v0 (destination v0 + M0): the gap is written, the allocation's edge drops the write.
+                let m = read(&make(&write_at, wave64, Some(a)).unwrap());
+                assert_eq!(m.accesses.len(), 1);
+                assert_eq!(m.reach(0, range - 1), (range - 1, Some(true)), "write wave64 {wave64} field {field}");
+                assert_eq!(m.reach(0, range), (0, Some(false)), "write wave64 {wave64} field {field}");
+                assert_eq!(m.reach(0, range + 5), (0, Some(false)), "write wave64 {wave64} field {field}");
                 assert!(make(&plain, wave64, Some(a)).is_ok(), "a program with no relative access is never refused by the allocation");
             }
             // The field is the six bits of RSRC1[5:0] only.
             assert_eq!(Allocation::of_field(0x40 | 3, wave64), Allocation::of_field(3, wave64));
+        }
+    }
+
+    /// The first VGPRS value of each wave size, where the gap is widest relative to the file: wave64 VGPRS 0 encodes 4 and allocates 8, so
+    /// v4..v7 are in range for an M0-relative access; v8 is the first out (the old two readings refused this program).
+    #[test]
+    fn a_relative_access_into_the_gap_of_the_smallest_allocations_is_in_range() {
+        let read_at = vop1("v_movrels_b32", 3, 256);
+        for (wave64, encoded, allocated) in [(true, 4, 8), (false, 8, 16)] {
+            let m = read(&make(&read_at, wave64, Some(Allocation::of_field(0, wave64))).unwrap());
+            assert_eq!(m.reach(0, encoded - 1), (encoded - 1, None));
+            assert_eq!(m.reach(0, encoded), (encoded, None), "the first register of the gap");
+            assert_eq!(m.reach(0, allocated - 1), (allocated - 1, None), "the last register of the gap");
+            assert_eq!(m.reach(0, allocated), (0, None), "one past the allocation reads VGPR0");
         }
     }
 

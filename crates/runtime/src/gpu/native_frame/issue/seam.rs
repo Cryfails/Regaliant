@@ -1619,6 +1619,12 @@ pub trait ImageStore {
     fn note_float_module(&mut self, handle: u64) {
         let _ = handle;
     }
+    /// A draw met the pixel order: row `row` of `targets::ps_rows` (the census rows `ps_store_early_late`, `ps_store_late_fallback`,
+    /// `ps_noop_no_fragment_stage`, `ps_store_early_alpha_to_mask` and the split of the draws that write memory). Nothing by default and unless
+    /// the census tool asked.
+    fn note_ps_order(&mut self, row: usize) {
+        let _ = row;
+    }
     /// A draw that would have written the surface at `base` was refused or skipped: nothing of it was recorded, so
     /// a later read of the surface is of contents the frame's writer did not produce (named `read_before_write`).
     fn refused_write(&mut self, base: u64) {
@@ -1883,6 +1889,10 @@ pub struct GraphicsProgram {
     pub compare_samplers: Vec<(GfxStage, u32, u32)>,
     /// The pixel stage was built with the early depth and stencil tests (the game's own DEPTH_BEFORE_SHADER bit).
     pub ps_early_tests: bool,
+    /// The order of the depth and stencil tests the pixel stage was built to declare beyond the game's DEPTH_BEFORE_SHADER (`Spec::tests_declare`,
+    /// from the program's own DB_SHADER_CONTROL by `targets::tests_declare_of`): the draw's own word must give the same one, else the program
+    /// met two order values (`ps_shader_control_differs`).
+    pub ps_tests_declare: rdna::translate::TestsDeclare,
     /// Whether the vertex and the pixel module leave their f32 denormals to the device (`spirv_code::denorm32_left`): the draw tells the image
     /// store the modules it ran by their handles, for the replay census's row `float_denorm32_device_choice` (`ImageStore::note_float_module`).
     pub denorm32_left: [bool; 2],
@@ -1898,6 +1908,30 @@ pub struct GraphicsProgram {
     /// Set on a second form (`forms::FormService`): the form's colour outputs, which the draw maps its attachments by instead of
     /// the stage's stored form's (`StageIo::mrt_*`).
     pub form: Option<super::super::forms::MrtMap>,
+}
+
+impl GraphicsProgram {
+    /// The program of a draw built with no fragment stage (`targets::ps_no_consumer`, DB_SHADER_CONTROL.EXEC_ON_NOOP clear and no consumer of
+    /// the pixel program): the same vertex shader and layouts, nothing of the pixel stage bound or checked. A clone of the program's small
+    /// tables, made only for a draw that has no consumer.
+    pub fn without_pixel(&self) -> GraphicsProgram {
+        let mut p = self.clone();
+        p.pixel = None;
+        p.bindings.retain(|(s, _)| *s != GfxStage::Pixel);
+        p.bindless_slots.retain(|(s, ..)| *s != GfxStage::Pixel);
+        p.buffer_slots.retain(|(s, ..)| *s != GfxStage::Pixel);
+        p.addressed.retain(|(s, _)| *s != GfxStage::Pixel);
+        #[cfg(feature = "loop-watchdog")]
+        p.watchdogs.retain(|(s, _)| *s != GfxStage::Pixel);
+        p.storage_images.retain(|(s, ..)| *s != GfxStage::Pixel);
+        p.compare_samplers.retain(|(s, ..)| *s != GfxStage::Pixel);
+        p.ps_early_tests = false;
+        p.ps_tests_declare = rdna::translate::TestsDeclare::Nothing;
+        p.denorm32_left[1] = false;
+        p.mrt = [None; 8];
+        p.form = None;
+        p
+    }
 }
 
 /// Lane F: the native store built from this save (only under `temp/perf-runs/m1-store/`). Lookup only, nothing

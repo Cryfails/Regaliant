@@ -428,6 +428,7 @@ pub(crate) mod tests {
             storage_images: Vec::new(),
             compare_samplers: Vec::new(),
             ps_early_tests: false,
+            ps_tests_declare: rdna::translate::TestsDeclare::Nothing,
             denorm32_left: [false; 2],
             push: true,
             mrt: [None; 8],

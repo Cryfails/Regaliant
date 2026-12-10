@@ -733,7 +733,7 @@ pub struct DeviceFacts {
     pub subgroup_partitioned: bool,
     pub max_push: u32,
     /// The device offers `EarlyAndLateFragmentTests` (`offer_modes::Modes::early_and_late`): what a pixel program that writes memory
-    /// under an early-then-late Z_ORDER declares (`targets::pixel_order`).
+    /// under an early-then-late Z_ORDER declares (`targets::ps_order`).
     pub early_and_late: bool,
     /// What the device offers the LOD feedback of the fixed layout, by stage kind (`lodfeed::offer`: reported features only).
     pub lod: rdna::translate::lodfeed::LodOffer,
@@ -770,7 +770,7 @@ pub struct Code {
     pub words: Vec<u32>,
     pub insts: Vec<rdna::Inst>,
     /// Whether the program writes memory (`rdna::translate::writes_memory`), made once with the program: the order of the depth and
-    /// stencil tests against a pixel program matters only to one that does (`targets::pixel_order`).
+    /// stencil tests against a pixel program matters only to one that does (`targets::ps_order`).
     pub writes_memory: bool,
 }
 
@@ -1955,9 +1955,9 @@ impl NativeStages {
         };
         let user: [u32; 32] = std::array::from_fn(|i| sh(regs, user_data + i as u32));
         let code = self.program(mem, addr)?;
-        // The order of the depth and stencil tests against a program that writes memory (DB_SHADER_CONTROL's Z_ORDER, round R6c): the
-        // declaration is part of the program's form, so of its store key (`Spec::tests_declare`). A word and a bool test per pixel stage;
-        // what depends on the draw is the draw's own refusal (`targets::pixel_order_of`).
+        // The order of the depth and stencil tests against a program that writes memory (DB_SHADER_CONTROL's Z_ORDER and EXEC_ON_HIER_FAIL,
+        // `targets::ps_order`): the declaration is part of the program's form, so of its store key (`Spec::tests_declare`). A word and a bool
+        // test per pixel stage; what depends on the draw is the draw's own (`targets::ps_draw_of`).
         if kind == StageKind::Fragment {
             spec.tests_declare = targets::tests_declare_of(targets::ctx(regs, DB_SHADER_CONTROL), code.writes_memory, self.device.early_and_late);
         }

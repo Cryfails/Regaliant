@@ -458,6 +458,7 @@ fn program(bindings: Vec<(GfxStage, CsBinding)>, pixel: bool) -> Arc<GraphicsPro
         storage_images: Vec::new(),
         compare_samplers: Vec::new(),
         ps_early_tests: false,
+        ps_tests_declare: rdna::translate::TestsDeclare::Nothing,
         denorm32_left: [false; 2],
         push: true,
         mrt: [None; 8],
@@ -1406,10 +1407,16 @@ fn storing(texture_word: u32) -> (StageIo, Option<StageIo>) {
 }
 
 fn storing_rig(early_tests: bool) -> Rig {
+    storing_rig_declaring(early_tests, rdna::translate::TestsDeclare::Nothing)
+}
+
+/// `storing_rig` whose stored pixel stage declares the order of the tests `declares` (`Spec::tests_declare`).
+fn storing_rig_declaring(early_tests: bool, declares: rdna::translate::TestsDeclare) -> Rig {
     let mut r = rig();
     let mut p = (*program(vec![], true)).clone();
     p.storage_images = vec![(GfxStage::Pixel, 0, 3)];
     p.ps_early_tests = early_tests;
+    p.ps_tests_declare = declares;
     r.store = Store(Ok(Arc::new(p)));
     *r.script.borrow_mut() = Some(Ok(storing(0x1234)));
     r
@@ -1462,14 +1469,16 @@ fn a_store_to_an_image_without_the_early_tests_needs_tests_that_cannot_reject() 
     assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Skip(refusal::PS_EARLY_TESTS_DIFFER));
 }
 
-/// The order of the depth and stencil tests against a pixel program that writes memory (round R6c, `targets::pixel_order_of` in the draw): the
-/// declaration the program carries (EARLY_Z_THEN_LATE_Z) is the order the hardware has, so a store to an image that the tests may reject is no
-/// longer refused for its order; RE_Z and a program whose memory writes are not known are refused by name; a program that writes no memory
-/// is judged as it was.
+/// The order of the depth and stencil tests against a pixel program that writes memory (`targets::ps_order`, cgimgpsorder): a store to an image that
+/// the tests may reject is judged by the order the program carries. LATE_Z, RE_Z and EXEC_ON_HIER_FAIL give the late order (Vulkan's default, which
+/// is the hardware's), and an early-then-late order the program declares gives the hardware's order too (its early form must be what the draw's own
+/// word makes: `ps_shader_control_differs`). A program that writes no memory is judged as it was, and a stage whose memory writes are not known
+/// is refused by name.
 #[test]
-fn a_pixel_program_that_writes_memory_takes_the_order_of_the_tests_its_z_order_names() {
-    let run = |writes: Option<bool>, shader: u32| {
-        let mut r = storing_rig(false);
+fn a_pixel_program_that_writes_memory_takes_the_order_of_the_tests_its_word_names() {
+    use rdna::translate::TestsDeclare;
+    let run = |writes: Option<bool>, shader: u32, declares: TestsDeclare| {
+        let mut r = storing_rig_declaring(false, declares);
         let (vs, ps) = storing(0x1234);
         let mut ps = ps.unwrap();
         ps.writes_memory = writes;
@@ -1478,21 +1487,70 @@ fn a_pixel_program_that_writes_memory_takes_the_order_of_the_tests_its_z_order_n
         set(&mut regs, 0x2880C, shader);
         r.auto(&regs)
     };
-    // (Z_ORDER bits 5:4, EXEC_ON_NOOP bit 10.)
+    // (Z_ORDER bits 5:4, EXEC_ON_HIER_FAIL bit 9, EXEC_ON_NOOP bit 10, KILL_ENABLE bit 6.)
     let late = 0u32;
     let early_then_late = (1 << 4) | (1 << 10);
     let rez = (2 << 4) | (1 << 10);
-    // Must change nothing: LATE_Z, or a program that writes no memory under any Z_ORDER, still has its store to an image refused for the tests that may reject.
-    assert_eq!(run(Some(true), late), Verdict::Skip(refusal::PS_STORE_TEST_ORDER));
-    assert_eq!(run(Some(false), early_then_late), Verdict::Skip(refusal::PS_STORE_TEST_ORDER));
-    assert_eq!(run(Some(false), rez), Verdict::Skip(refusal::PS_STORE_TEST_ORDER));
-    // A program that writes memory under EARLY_Z_THEN_LATE_Z declares the early test: the order is the hardware's.
-    assert_eq!(run(Some(true), early_then_late), Verdict::Done);
-    // RE_Z has no source for such a program; EXEC_ON_NOOP clear with a colour slot written is a consumer, so it is no refusal.
-    assert_eq!(run(Some(true), rez), Verdict::Skip(crate::gpu::native_frame::targets::refusal::Z_ORDER_REZ_WITH_MEMORY_WRITES));
-    assert_eq!(run(Some(true), 1 << 4), Verdict::Done);
+    let early_then_rez = (3 << 4) | (1 << 10);
+    let hier_fail = (1 << 4) | (1 << 9) | (1 << 10);
+    let kill = early_then_late | (1 << 6);
+    let nothing = TestsDeclare::Nothing;
+    // Must change nothing: a program that writes no memory under any Z_ORDER still has its store to an image refused for the tests that may reject.
+    for w in [late, early_then_late, rez, early_then_rez, hier_fail] {
+        assert_eq!(run(Some(false), w, nothing), Verdict::Skip(refusal::PS_STORE_TEST_ORDER), "word {w:#x}");
+    }
+    // The late order for a program that writes memory: LATE_Z, RE_Z and EXEC_ON_HIER_FAIL with any Z_ORDER, nothing declared, no refusal.
+    for w in [late, rez, hier_fail, hier_fail | (3 << 4)] {
+        assert_eq!(run(Some(true), w, nothing), Verdict::Done, "word {w:#x}");
+    }
+    // Early then late (Z_ORDER 1 and 3, EXEC_ON_HIER_FAIL clear): the declaration the program carries is the hardware's order. (No device is up in
+    // a unit test, so the offer is absent: the early form where the program cannot kill, else the late fallback with nothing declared, counted.)
+    for w in [early_then_late, early_then_rez, 1 << 4] {
+        assert_eq!(run(Some(true), w, TestsDeclare::EarlyFragmentTests), Verdict::Done, "word {w:#x}");
+        // A program that declares what the draw's word does not give: one program met with two order values.
+        assert_eq!(run(Some(true), w, nothing), Verdict::Skip(crate::gpu::native_frame::targets::refusal::PS_SHADER_CONTROL_DIFFERS), "word {w:#x}");
+        assert_eq!(run(Some(true), w, TestsDeclare::EarlyAndLateFragmentTests), Verdict::Skip(crate::gpu::native_frame::targets::refusal::PS_SHADER_CONTROL_DIFFERS), "word {w:#x}");
+    }
+    assert_eq!(run(Some(true), kill, nothing), Verdict::Done);
+    assert_eq!(run(Some(true), kill, TestsDeclare::EarlyFragmentTests), Verdict::Skip(crate::gpu::native_frame::targets::refusal::PS_SHADER_CONTROL_DIFFERS));
+    // A program built under the late order met in a draw whose word is the early-then-late one (and the other way) differs too.
+    assert_eq!(run(Some(true), late, TestsDeclare::EarlyFragmentTests), Verdict::Skip(crate::gpu::native_frame::targets::refusal::PS_SHADER_CONTROL_DIFFERS));
     // A stage known only by its analysis has no answer: refused by name.
-    assert_eq!(run(None, late), Verdict::Skip(crate::gpu::native_frame::targets::refusal::PIXEL_WRITES_MEMORY_UNKNOWN));
+    assert_eq!(run(None, late, nothing), Verdict::Skip(crate::gpu::native_frame::targets::refusal::PIXEL_WRITES_MEMORY_UNKNOWN));
+}
+
+/// A draw with EXEC_ON_NOOP clear and no consumer of its pixel program is built with no fragment stage (`targets::ps_no_consumer`); every consumer, and
+/// EXEC_ON_NOOP set, keep the stage; the census counts it (`ps_noop_no_fragment_stage`).
+#[test]
+fn a_draw_with_exec_on_noop_clear_and_no_consumer_binds_no_fragment_stage() {
+    let run = |shader: u32, dctl: u32, targets_mask: u32| {
+        let mut r = rig();
+        *r.script.borrow_mut() = Some(Ok((io(0xaa, vec![], vec![]), Some(io(0xbb, vec![bind(2, BindingKind::SgprData)], vec![])))));
+        let mut regs = regs_with_depth(0x10d0980000, dctl, false);
+        set(&mut regs, 0x2880C, shader);
+        set(&mut regs, 0x28238, targets_mask);
+        let v = r.auto(&regs);
+        let log = r.take();
+        let shaders: Vec<String> = log.iter().filter(|l| l.starts_with("shaders ")).cloned().collect();
+        (v, shaders)
+    };
+    let zwrite = 0x2 | 0x4 | (1 << 4);
+    let (with_stage, without) = (vec!["shaders 11 Some(12)".to_string()], vec!["shaders 11 None".to_string()]);
+    // No colour slot written (CB_TARGET_MASK 0), EXEC_ON_NOOP clear: no stage, whatever Z_ORDER and the depth state say.
+    for z in 0..4u32 {
+        assert_eq!(run(z << 4, zwrite, 0), (Verdict::Done, without.clone()), "z {z}");
+    }
+    // A colour slot written is a consumer; EXEC_ON_NOOP set keeps the stage with no consumer.
+    assert_eq!(run(1 << 4, zwrite, 0xF), (Verdict::Done, with_stage.clone()));
+    assert_eq!(run((1 << 4) | (1 << 10), zwrite, 0), (Verdict::Done, with_stage.clone()));
+    // A kill is a consumer when the draw writes depth (when it only tests it nothing is drawn at all: the draw is inert,
+    // and `targets::ps_no_consumer` is tested for that case beside the rule).
+    // (KILL_ENABLE here; the two coverage exports are refused by name before the stage is judged, `ps_sample_mask_export`: the targets tests
+    // hold their rule.)
+    assert_eq!(run((1 << 4) | (1 << 6), zwrite, 0), (Verdict::Done, with_stage.clone()));
+    assert_eq!(run((1 << 4) | (1 << 7), zwrite, 0).0, Verdict::Skip("ps_sample_mask_export"));
+    // The default word with a colour slot: nothing changes for a draw.
+    assert_eq!(run(0, zwrite, 0xF), (Verdict::Done, with_stage));
 }
 
 #[test]
@@ -4404,9 +4462,10 @@ fn run_all_reads_of_a_rewritten_page_with_the_submissions_version_taint_nothing(
 // ---------------------------------------------------------------------------------------------
 
 /// The title's two attachless draws: a pixel stage that only stores to an image, no colour slot written, no plane bound, DB_DEPTH_CONTROL
-/// 0x007007f3, a 3840x2160 screen scissor.
+/// 0x007007f3, a 3840x2160 screen scissor, EXEC_ON_NOOP set (the stage stays: it has memory writes and no other consumer).
 fn attachless_regs() -> Regs {
     let mut r = regs_with(0x10d0980000);
+    set(&mut r, 0x2880C, 1 << 10);
     set(&mut r, 0x28238, 0);
     set(&mut r, 0x28800, 0x007007f3);
     set(&mut r, 0x28030, 0);
@@ -4469,7 +4528,7 @@ fn an_attachless_area_over_the_device_limit_refuses_by_name() {
     let mut r = storing_rig(true);
     r.max_fb.set(16);
     let mut regs = regs_with(0x10d0980000);
-    set(&mut regs, 0x2880C, 1 << 12);
+    set(&mut regs, 0x2880C, (1 << 12) | (1 << 10));
     assert_eq!(r.auto(&regs), Verdict::Done);
 }
 
@@ -4485,8 +4544,13 @@ fn an_attachless_draw_still_refuses_a_test_order_it_cannot_prove_and_its_other_r
     // The early-test bit the stored stage was not built with is still refused.
     let mut r = storing_rig(false);
     let mut regs = attachless_regs();
-    set(&mut regs, 0x2880C, 1 << 12);
+    set(&mut regs, 0x2880C, (1 << 12) | (1 << 10));
     assert_eq!(r.auto(&regs), Verdict::Skip(refusal::PS_EARLY_TESTS_DIFFER));
+    // EXEC_ON_NOOP clear with no consumer: the stage is gone, so there is nothing for its early tests to differ from.
+    let mut r = storing_rig(false);
+    let mut regs = attachless_regs();
+    set(&mut regs, 0x2880C, 1 << 12);
+    assert_eq!(r.auto(&regs), Verdict::Done);
     // Several samples are still refused by name, with or without an attachment.
     let mut r = storing_rig(false);
     let mut regs = attachless_regs();

@@ -235,8 +235,9 @@ pub mod refusal {
     /// An indirect packet's start-instance location is neither 0 nor the user-data register of the slot the vertex
     /// stage's header names (or the header names no slot): not the request the game made, so not issued.
     pub const INDIRECT_START_INSTANCE_LOC_MISMATCH: &str = "indirect_start_instance_loc_mismatch";
-    /// A pixel stage that stores to an image, whose depth and stencil tests may reject a fragment, built without the
-    /// early tests: where the hardware ran the shader for a rejected fragment is not proven.
+    /// A pixel stage that stores to an image, whose depth and stencil tests may reject a fragment, built without the early tests, and
+    /// whose program's memory writes the draw does not show (`StageIo::writes_memory` not true): the order of the tests against it is not
+    /// known (`targets::ps_order` gives every program that writes memory one).
     pub const PS_STORE_TEST_ORDER: &str = "ps_image_store_test_order_unproven";
     /// The draw's DEPTH_BEFORE_SHADER is not what the stored pixel stage was built with.
     pub const PS_EARLY_TESTS_DIFFER: &str = "ps_early_tests_differ_from_store";
@@ -393,7 +394,7 @@ pub struct StageIo {
     /// pixel stage's no-kill proof. A stage known only by its analysis has none (`cover_stage_deferred`).
     pub cover: StageCover,
     /// The stage's program writes memory (`rdna::translate::writes_memory`, made once with the program: `stagedecode::Code`): the order of
-    /// the depth and stencil tests against a pixel program matters only to one that does (`targets::pixel_order`). None: not known (a stage
+    /// the depth and stencil tests against a pixel program matters only to one that does (`targets::ps_order`). None: not known (a stage
     /// known only by its analysis, `of_plan`).
     pub writes_memory: Option<bool>,
     /// The stage's translation carries the LOD feedback (`Spec::lod_stats`, `lodfeed`): a draw writes the feedback buffer's address into its
@@ -669,6 +670,24 @@ impl StagePair {
     /// Whether a draw of these stages may write a buffer (a stage stores to a resource).
     pub fn writes_any(&self) -> bool {
         self.vertex.writes_any() || self.pixel.as_ref().is_some_and(StageIo::writes_any)
+    }
+
+    /// The pair of a draw built with no fragment stage (`targets::ps_no_consumer`): the vertex stage and the keys the store was asked by, no
+    /// pixel stage (nothing of it is bound, checked or recorded as written). Made only for a draw that has no consumer of its pixel program.
+    pub fn without_pixel(&self) -> StagePair {
+        StagePair {
+            vertex: self.vertex.clone(),
+            pixel: None,
+            instance: self.instance,
+            header: self.header,
+            slot_check: self.slot_check,
+            key: self.key,
+            key_indirect: self.key_indirect,
+            deferred: self.deferred,
+            key_rt: self.key_rt,
+            key_rt_indirect: self.key_rt_indirect,
+            presence: self.presence,
+        }
     }
 }
 
@@ -3712,7 +3731,20 @@ impl DrawLane {
         cx.unrun.note_program(|| format!("vs={:x} ps={} key={}", key.vertex, key.pixel.map_or("-".to_string(), |p| format!("{p:x}")), key.key.map_or("-".to_string(), |k| format!("{k:x}"))));
         let program = cx.shaders.graphics(&key)?;
         let (tgt, facts) = targets::decode(regs, sel)?;
-        match self.draw_checked(at, c, cx, pair, &program, &key, &tgt, &facts, sel, &issue) {
+        // A draw with EXEC_ON_NOOP clear and no consumer of its pixel program is built with no fragment stage (`targets::ps_no_consumer`, the
+        // hardware turns the stage off with its memory writes; Vulkan defines a pipeline with no fragment shader): the pair and the program
+        // lose their pixel parts for this draw. The census counts it. A draw with a consumer pays one word test and no copy.
+        let stripped;
+        let (pair, program) = if pair.pixel.is_some() && targets::ps_no_consumer(targets::ctx(regs, 0x2880C), targets::ctx(regs, 0x28B70), &facts, tgt.color_count() > 0) {
+            if cx.unrun.is_replay() {
+                cx.images.note_ps_order(targets::ps_rows::NO_STAGE);
+            }
+            stripped = (pair.without_pixel(), Arc::new(program.without_pixel()));
+            (&stripped.0, &stripped.1)
+        } else {
+            (pair, &program)
+        };
+        match self.draw_checked(at, c, cx, pair, program, &key, &tgt, &facts, sel, &issue) {
             Err(e) => Err(Skip { area: area_of(regs, &tgt, &facts, sel, indexed), ..Skip::of(e) }),
             Ok(Recorded::Nothing) => {
                 // Nothing is drawn, but the vertex stage runs whatever the scissor says: its stores are not recorded.
@@ -3871,18 +3903,40 @@ impl DrawLane {
             }
             None => Vec::new(),
         };
-        // The order of the depth and stencil tests against a pixel program that writes memory (DB_SHADER_CONTROL's Z_ORDER and EXEC_ON_NOOP,
-        // round R6c): the program carries the declaration (it is in its spec, so in its store key, `targets::tests_declare_of`); the draw's
-        // own part is refused by name here when no Vulkan form gives the hardware's result. A program that writes no memory returns at once.
-        let declared = match pair.pixel.as_ref() {
-            Some(p) => targets::pixel_order_of(regs, facts, tgt, p.writes_memory, crate::gpu::offer_modes::current().early_and_late)?,
-            None => targets::Declare::Nothing,
+        // The order of the depth and stencil tests against a pixel program that writes memory (DB_SHADER_CONTROL's Z_ORDER and EXEC_ON_HIER_FAIL,
+        // `targets::ps_order`): the program carries the declaration (it is in its spec, so in its store key, `targets::tests_declare_of`) and the
+        // draw's own word must give the same one (`ps_shader_control_differs`: one program met with two order values). The census counts the
+        // draws that write memory by the three fields and the order they got; a program that writes no memory returns at once.
+        let order = match pair.pixel.as_ref() {
+            Some(p) => {
+                let early_and_late = crate::gpu::offer_modes::current().early_and_late;
+                let ps = targets::ps_draw_of(regs, facts, tgt, p.writes_memory, early_and_late)?;
+                let shader = targets::ctx(regs, 0x2880C);
+                if program.ps_tests_declare != targets::tests_declare_of(shader, p.writes_memory == Some(true), early_and_late) {
+                    return Err(targets::refusal::PS_SHADER_CONTROL_DIFFERS);
+                }
+                // (The census counts a replay's draws only: a live draw takes no lock for it.)
+                if ps.order != targets::PsOrder::Unseen && cx.unrun.is_replay() {
+                    cx.images.note_ps_order(targets::ps_split_row(shader));
+                    match ps.order {
+                        targets::PsOrder::EarlyAndLate | targets::PsOrder::EarlyOnly => cx.images.note_ps_order(targets::ps_rows::EARLY_LATE),
+                        targets::PsOrder::LateFallback => cx.images.note_ps_order(targets::ps_rows::LATE_FALLBACK),
+                        _ => {}
+                    }
+                    if ps.early_alpha_to_mask {
+                        cx.images.note_ps_order(targets::ps_rows::EARLY_ALPHA_TO_MASK);
+                    }
+                }
+                ps.order
+            }
+            None => targets::PsOrder::Unseen,
         };
         // A pixel stage that stores to an image: where the shader runs against the depth and stencil tests decides what
         // it stores. The stored stage has the early tests exactly when the game's DEPTH_BEFORE_SHADER (DB_SHADER_CONTROL
         // bit 12) asked; the draw's own bit must be that. Without the early tests the order is proven only when the
         // tests cannot reject a fragment (DB_DEPTH_CONTROL bit 0 stencil, bit 1 depth test, bit 3 depth bounds, bits 4 to
-        // 6 ZFUNC where 7 is always), or the program declares the order the hardware has (`declared`: Z_ORDER's early test).
+        // 6 ZFUNC where 7 is always), or the order is known (`order`: a program that writes memory has one, `ps_order`; one whose
+        // memory writes the draw's own stage list contradicts does not).
         // A storage image whose T# a shader wrote is no item here (the device resolves it): it is the same store.
         let stores_gpu_image = |io: &StageIo| io.gpu_res.iter().any(|g| g.written && g.kind == resolve::Kind::Image && !g.table);
         if p_items.iter().any(|i| matches!(i, Item::StorageImage { .. })) || pair.pixel.as_ref().is_some_and(stores_gpu_image) {
@@ -3894,7 +3948,7 @@ impl DrawLane {
                 return Err(refusal::PS_EARLY_TESTS_DEPTH_EXPORT);
             }
             let dctl = targets::ctx(regs, 0x28800);
-            if !early && declared == targets::Declare::Nothing && targets::tests_can_reject(dctl, tgt).any() {
+            if !early && order == targets::PsOrder::Unseen && targets::tests_can_reject(dctl, tgt).any() {
                 return Err(refusal::PS_STORE_TEST_ORDER);
             }
         }

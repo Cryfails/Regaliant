@@ -47,8 +47,8 @@ pub struct Modes {
     pub float_controls: u32,
     /// Pixel stages whose program writes memory under a Z_ORDER that tests early and late declare `EarlyAndLateFragmentTestsAMD` (the
     /// device offers VK_AMD_shader_early_and_late_fragment_tests and its feature `shaderEarlyAndLateFragmentTests`). Where it does not
-    /// the named fallback is `EarlyFragmentTests` when the late test cannot change the result, else the draw is refused by name
-    /// (`targets::pixel_order`).
+    /// the named fallback is `EarlyFragmentTests` when the program cannot change the late test, else the late tests, counted
+    /// (`ps_store_late_fallback`; `targets::ps_order`).
     pub early_and_late: bool,
 }
 
@@ -84,7 +84,7 @@ impl Modes {
             format!("mode subgroup32 stages {:?}", self.subgroup32),
             format!("mode compute_full32 {}", self.compute_full32),
             format!("mode float_controls {:#x}", self.float_controls),
-            format!("mode early_and_late {}", if self.early_and_late { "offered: EarlyAndLateFragmentTests declared for programs that write memory under an early-then-late Z_ORDER" } else { "not offered: EarlyFragmentTests where the late test changes nothing, else refused by name" }),
+            format!("mode early_and_late {}", if self.early_and_late { "offered: EarlyAndLateFragmentTests declared for programs that write memory under an early-then-late Z_ORDER" } else { "not offered: EarlyFragmentTests where the program cannot change the late test, else late tests (ps_store_late_fallback)" }),
             format!("modes digest {}", self.digest()),
         ]
     }

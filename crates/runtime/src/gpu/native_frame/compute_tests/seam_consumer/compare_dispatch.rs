@@ -1,7 +1,9 @@
 //! Dispatch-level tests of the comparing sampler of a compute dispatch (`compute/compare.rs`), through the fake rig of
 //! `seam_consumer` (a real program decoded and analysed, a made-up store of the lowering's rows, fake image store and device): the
 //! whole `SeamCompute::dispatch` of a program that samples with a depth comparison, in each layout the sampler can be bound in (a fixed
-//! descriptor slot, a bindless bind row, a pair row of an image pair, a pair row of an image table), and the named refusals.
+//! descriptor slot, a bindless bind row, a pair row of an image pair, a pair row of an image table), and the named refusals, each also
+//! for an image table whose entries a shader of the frame wrote (`TableRead::Device`: every entry is a job of the resolver, no T# is
+//! bound by the CPU).
 //!
 //! Rules the tests state (primary sources):
 //! * RDNA2 ISA 8.2.7, Table 46 (S# DEPTH_COMPARE_FUNC, word 0 bits 14:12): 0 never, 1 less, 2 equal, 3 less or equal, 4 greater, 5 not
@@ -425,7 +427,9 @@ fn go(t: &mut Rig, st: &mut CmpStore, p: u64, regs: &Regs, stale: Option<GuestRa
             t.c.dispatch(&at(), &d, p, regs, &mut cx)
         }
         Some(range) => {
-            t.ring = 0x9000;
+            if t.ring == 0 {
+                t.ring = 0x9000;
+            }
             let run = std::mem::replace(&mut t.arena, memory(vec![]));
             let arena = StaleArena { run, stale: range };
             let mut cx = Ctx::replay(Io { arena: &arena, rec: &mut t.rec, holes: &mut t.holes }, st, &t.store, &mut t.unrun);
@@ -827,4 +831,94 @@ fn an_image_the_dispatch_also_stores_to_is_no_depth_compare_view_and_is_refused_
     let (mut t, r) = setup(&plain, true, ssharp(1));
     let mut st = CmpStore::device();
     assert_eq!(go(&mut t, &mut st, plain.p, &r, None), Verdict::Done, "{:?}", t.holes.0);
+}
+
+// ---- device-resolved image table ------------------------------------------------------------------------------------------
+
+/// The table's entries from `DESC + 0x100` (32 bytes each, four of them: the proven extent of `build_table`'s program).
+const TABLE_AT: u64 = DESC + 0x100;
+const TABLE_BYTES: u64 = 4 * 32;
+
+#[test]
+fn a_compare_pair_whose_image_table_a_shader_wrote_is_refused_by_name_whichever_bytes_of_it_were_written() {
+    // The table is resolved on the device as soon as any byte of its proven extent (`read_table`: `gpu_written(base, 32 * entries)`) was
+    // written by a shader: the whole table, one entry the CPU knows words of, a single word of an entry, or the last entry. The CPU then
+    // bound no T#, so there is no format to check for the comparing form: refused by name, in each form of the program's samples.
+    let stale = [
+        ("whole table", GuestRange { base: TABLE_AT, len: TABLE_BYTES }),
+        ("entry 1", GuestRange { base: TABLE_AT + 32, len: 32 }),
+        ("one word of entry 0", GuestRange { base: TABLE_AT + 12, len: 4 }),
+        ("last entry", GuestRange { base: TABLE_AT + 3 * 32, len: 32 }),
+        ("last word of the extent", GuestRange { base: TABLE_AT + TABLE_BYTES - 4, len: 4 }),
+    ];
+    for (form, compares) in [("compare only", vec![true]), ("plain and compare", vec![false, true])] {
+        let prog = build_table(&compares);
+        for (label, range) in stale {
+            for func in [0u32, 3, 7] {
+                let (mut t, r) = setup(&prog, true, ssharp(func));
+                let mut st = CmpStore::device();
+                let v = go(&mut t, &mut st, prog.p, &r, Some(range));
+                assert_eq!(v, Verdict::Skip(VIEW_UNRESOLVED), "{form}, {label}, func {func}: {:?}", t.holes.0);
+                // Nothing was launched or written to the command's blocks, and no entry was left for the resolver.
+                let g = t.gpu.lock();
+                assert!(g.runs.is_empty() && g.blocks.is_empty() && g.resolved.is_empty(), "{form}, {label}, func {func}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_comparing_image_table_sampler_a_shader_wrote_is_refused_by_name() {
+    // The S# of the table's pair, not its entries, is the stale part: the resolver has no job for the comparing form of an S#.
+    let s_words = GuestRange { base: DESC + 0x40, len: 16 };
+    for (form, compares) in [("compare only", vec![true]), ("plain and compare", vec![false, true])] {
+        let prog = build_table(&compares);
+        let (mut t, r) = setup(&prog, true, ssharp(3));
+        let mut st = CmpStore::device();
+        assert_eq!(go(&mut t, &mut st, prog.p, &r, Some(s_words)), Verdict::Skip(refusal::BINDING_UNSUPPORTED), "{form}");
+        assert_eq!(refused(&t).as_deref(), Some(GPU_RESOLVED), "{form}");
+        let g = t.gpu.lock();
+        assert!(g.runs.is_empty() && g.blocks.is_empty() && g.resolved.is_empty(), "{form}");
+    }
+}
+
+#[test]
+fn a_device_resolved_plain_image_table_and_bytes_past_a_comparing_table_change_nothing() {
+    // The must-change-nothing cases. (1) The same written table of a program with no depth comparison is the resolver's job as before:
+    // the dispatch runs, one resolver job for each of the four entries, and only the plain form of the S# is made.
+    let prog = build_table(&[false]);
+    for (label, range) in [("whole table", GuestRange { base: TABLE_AT, len: TABLE_BYTES }), ("entry 1", GuestRange { base: TABLE_AT + 32, len: 32 })] {
+        let words = ssharp(5);
+        let (mut t, r) = setup(&prog, true, words);
+        let mut st = CmpStore::device();
+        assert_eq!(go(&mut t, &mut st, prog.p, &r, Some(range)), Verdict::Done, "{label}: {:?}", t.holes.0);
+        assert_eq!(st.made, vec![Made::Plain(words)], "{label}");
+        assert!(st.reads.is_empty(), "{label}: the CPU binds no entry of a table the device resolves: {:?}", st.reads);
+        let g = t.gpu.lock();
+        assert_eq!(g.runs.len(), 1, "{label}");
+        assert_eq!(g.resolved.len(), 1, "{label}");
+        let entries = g.resolved[0].iter().filter(|j| j.flags & rdna::kernels::JOB_FLAG_TABLE_ENTRY != 0).count();
+        assert_eq!(entries, 4, "{label}");
+        assert!(g.requests.iter().all(|q| q.2 != Purpose::CompareSampler), "{label}");
+    }
+    // (2) The comparing table with bytes written just past its proven extent, and just before it (the V#), is no device-resolved table:
+    // the CPU binds both entries as compared uses, the comparing sampler is made, and the resolver has nothing to do.
+    let prog = build_table(&[true]);
+    let (_, plan) = prog.plan();
+    let (imgs, _) = prog.resources();
+    let table_row = tr::bind_info_offset(&plan) as usize + tr::BIND_INFO_DWORDS as usize * imgs[0];
+    for (label, range) in [("past the extent", GuestRange { base: TABLE_AT + TABLE_BYTES, len: 32 }), ("before the table", GuestRange { base: DESC + 0x50, len: 16 })] {
+        let words = ssharp(4);
+        let (mut t, r) = setup(&prog, true, words);
+        let mut st = CmpStore::device();
+        assert_eq!(go(&mut t, &mut st, prog.p, &r, Some(range)), Verdict::Done, "{label}: {:?}", t.holes.0);
+        assert_eq!(st.made, vec![Made::Compare(words, true, None)], "{label}");
+        let mut reads = st.reads.clone();
+        reads.sort();
+        assert_eq!(reads, vec![(entry(0), true), (entry(1), true)], "{label}");
+        let g = t.gpu.lock();
+        assert_eq!(g.runs.len(), 1, "{label}");
+        assert!(g.resolved.iter().all(|j| j.iter().all(|j| j.flags & rdna::kernels::JOB_FLAG_TABLE_ENTRY == 0)), "{label}");
+        assert!(g.blocks[0][table_row + tr::TABLE_ROW_LEN as usize] >= 2, "{label}");
+    }
 }

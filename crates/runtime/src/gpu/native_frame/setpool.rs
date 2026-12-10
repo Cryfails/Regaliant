@@ -128,7 +128,7 @@ impl Book {
 }
 
 /// The process's Vulkan device as a [`PoolDevice`].
-struct VkPools;
+pub(crate) struct VkPools;
 
 impl PoolDevice for VkPools {
     fn create(&mut self, sets: u32, sizes: &[vk::DescriptorPoolSize]) -> Result<vk::DescriptorPool, vk::Result> {

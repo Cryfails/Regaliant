@@ -4082,10 +4082,49 @@ const DETILE_INFLIGHT: u64 = 512 << 20;
 struct DetilePipe {
     pipeline: vk::Pipeline,
     layout: vk::PipelineLayout,
+    /// The set layout the pipeline layout is made from: the push layout where the device offers it (`push`), else an ordinary set
+    /// layout whose set each upload takes from `plainset` (`DetilePipe::plain_set`).
+    set_layout: vk::DescriptorSetLayout,
+    push: bool,
+}
+
+impl DetilePipe {
+    /// Where the push layout is not offered: the set of this upload's descriptors (the tiled bytes `tb`, the rows `lb`), written once
+    /// before anything is recorded (None where the descriptors are pushed). Err: no set could be given, nothing was recorded.
+    fn plain_set(&self, tb: vk::Buffer, lb: vk::Buffer) -> Result<Option<vk::DescriptorSet>, String> {
+        if self.push {
+            return Ok(None);
+        }
+        let (ti, li) = detile_infos(tb, lb);
+        super::plainset::prepare(self.set_layout, &detile_writes(&ti, &li)).map(Some).map_err(|e| format!("detile descriptor set: {e}"))
+    }
+
+    /// The descriptors in `cmd`: pushed, or the set `plain_set` made bound.
+    unsafe fn bind(&self, cmd: vk::CommandBuffer, set: Option<vk::DescriptorSet>, tb: vk::Buffer, lb: vk::Buffer) {
+        match set {
+            Some(set) => unsafe { super::plainset::bind_prepared(cmd, self.layout, set) },
+            None => {
+                let (ti, li) = detile_infos(tb, lb);
+                unsafe { ctx().push_descriptors(cmd, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &detile_writes(&ti, &li)) };
+            }
+        }
+    }
+}
+
+/// The detile kernel's buffers: binding 0 the tiled bytes, 1 the packed rows.
+fn detile_infos(tb: vk::Buffer, lb: vk::Buffer) -> ([vk::DescriptorBufferInfo; 1], [vk::DescriptorBufferInfo; 1]) {
+    ([vk::DescriptorBufferInfo { buffer: tb, offset: 0, range: vk::WHOLE_SIZE }], [vk::DescriptorBufferInfo { buffer: lb, offset: 0, range: vk::WHOLE_SIZE }])
+}
+
+fn detile_writes<'a>(ti: &'a [vk::DescriptorBufferInfo; 1], li: &'a [vk::DescriptorBufferInfo; 1]) -> [vk::WriteDescriptorSet<'a>; 2] {
+    [
+        vk::WriteDescriptorSet::default().dst_binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(ti),
+        vk::WriteDescriptorSet::default().dst_binding(1).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(li),
+    ]
 }
 
 /// The detiling kernel's pipeline (`rdna::kernels::detile`; push
-/// descriptors: binding 0 the tiled bytes, 1 the packed rows).
+/// descriptors where the device offers them, else an ordinary set: binding 0 the tiled bytes, 1 the packed rows).
 fn detile_pipe() -> Result<&'static DetilePipe, String> {
     static PIPE: std::sync::OnceLock<Result<DetilePipe, String>> = std::sync::OnceLock::new();
     PIPE.get_or_init(|| unsafe {
@@ -4094,8 +4133,9 @@ fn detile_pipe() -> Result<&'static DetilePipe, String> {
         let bindings: Vec<vk::DescriptorSetLayoutBinding> = (0..2)
             .map(|b| vk::DescriptorSetLayoutBinding::default().binding(b).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE))
             .collect();
+        let push = super::native_frame::setpool::push_switch();
         let set_layout = d
-            .create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR).bindings(&bindings), None)
+            .create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().flags(super::plainset::layout_flags(push)).bindings(&bindings), None)
             .map_err(|e| format!("detile set layout: {e}"))?;
         let ranges = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 4 * rdna::kernels::DETILE_PC_WORDS as u32 }];
         let layout = d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&[set_layout]).push_constant_ranges(&ranges), None).map_err(|e| format!("detile layout: {e}"))?;
@@ -4105,7 +4145,7 @@ fn detile_pipe() -> Result<&'static DetilePipe, String> {
         let ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
         let pipeline = d.work_compute_pipelines(vk::PipelineCache::null(), &[ci], None, Site::Images).map_err(|(_, e)| format!("detile pipeline: {e}"));
         d.destroy_shader_module(module, None);
-        Ok(DetilePipe { pipeline: pipeline?[0], layout })
+        Ok(DetilePipe { pipeline: pipeline?[0], layout, set_layout, push })
     })
     .as_ref()
     .map_err(|e| e.clone())
@@ -6354,6 +6394,13 @@ impl Images {
             }
         };
         let (tb, lb) = (tbuf.0, lbuf.0);
+        let dset = match pipe.plain_set(tb, lb) {
+            Ok(s) => s,
+            Err(e) => {
+                self.release_detile(vec![tbuf, lbuf]);
+                return Err(e);
+            }
+        };
         // (Rows, then the tiled bytes.)
         let readback = if gpu_detile_check() {
             match c.host_buffer(l_total.max(16) + t_total.max(256), vk::BufferUsageFlags::TRANSFER_DST) {
@@ -6405,13 +6452,7 @@ impl Images {
             let m = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
             c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &[m], &[], &[]);
             c.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
-            let ti = [vk::DescriptorBufferInfo { buffer: tb, offset: 0, range: vk::WHOLE_SIZE }];
-            let li = [vk::DescriptorBufferInfo { buffer: lb, offset: 0, range: vk::WHOLE_SIZE }];
-            let w = [
-                vk::WriteDescriptorSet::default().dst_binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&ti),
-                vk::WriteDescriptorSet::default().dst_binding(1).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&li),
-            ];
-            c.push_descriptors(cmd, vk::PipelineBindPoint::COMPUTE, pipe.layout, 0, &w);
+            pipe.bind(cmd, dset, tb, lb);
             for (pc, gx, gy) in &dispatches {
                 c.device.cmd_push_constants(cmd, pipe.layout, vk::ShaderStageFlags::COMPUTE, 0, pc);
                 c.device.cmd_dispatch(cmd, *gx, *gy, 1);
@@ -6957,6 +6998,13 @@ impl Images {
                 }
             };
             let (tb, lb) = (tbuf.0, lbuf.0);
+            let dset = match pipe.plain_set(tb, lb) {
+                Ok(s) => s,
+                Err(e) => {
+                    self.release_detile(vec![tbuf, lbuf]);
+                    return Err(e);
+                }
+            };
             // (`DS_GPU_DETILE_CHECK=1`: the rows, then the tiled bytes, read back.)
             let readback = if check {
                 match c.host_buffer(l_total.max(16) + t_total.max(256), vk::BufferUsageFlags::TRANSFER_DST) {
@@ -7002,13 +7050,7 @@ impl Images {
                 let m = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
                 c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &[m], &[], &[]);
                 c.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
-                let ti = [vk::DescriptorBufferInfo { buffer: tb, offset: 0, range: vk::WHOLE_SIZE }];
-                let li = [vk::DescriptorBufferInfo { buffer: lb, offset: 0, range: vk::WHOLE_SIZE }];
-                let w = [
-                    vk::WriteDescriptorSet::default().dst_binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&ti),
-                    vk::WriteDescriptorSet::default().dst_binding(1).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&li),
-                ];
-                c.push_descriptors(cmd, vk::PipelineBindPoint::COMPUTE, pipe.layout, 0, &w);
+                pipe.bind(cmd, dset, tb, lb);
                 for pc in &dispatches {
                     c.device.cmd_push_constants(cmd, pipe.layout, vk::ShaderStageFlags::COMPUTE, 0, pc);
                     c.device.cmd_dispatch(cmd, gx as u32, gy as u32, 1);

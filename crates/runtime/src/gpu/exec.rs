@@ -1550,14 +1550,22 @@ fn push_layout(bindings: &[vk::DescriptorSetLayoutBinding], push_mode: bool) -> 
     }
 }
 
+/// Whether pipelines may take push descriptor layouts at all: the tunable (`tune::push_desc`) and the device's offer
+/// (`native_frame::setpool::push_switch`: VK_KHR_push_descriptor enabled at device creation; a layout flag and a command the device
+/// does not have are undefined otherwise). A device that does not offer it takes the ordinary set layout for every pipeline, even one
+/// with no descriptors (`n <= max_push` alone holds at 0 <= 0).
+pub(in crate::gpu) fn push_on() -> bool {
+    super::tune::push_desc() && super::native_frame::setpool::push_switch()
+}
+
 /// Whether a pipeline of these stages gets a push descriptor layout: the
 /// switch on and all their descriptors within maxPushDescriptors.
 pub(in crate::gpu) fn push_fits_out(outs: &[&rdna::translate::Output]) -> bool {
-    super::tune::push_desc() && outs.iter().flat_map(|out| descriptor_bindings(out)).map(|b| binding_count(b.kind)).sum::<u32>() <= ctx().max_push
+    push_on() && outs.iter().flat_map(|out| descriptor_bindings(out)).map(|b| binding_count(b.kind)).sum::<u32>() <= ctx().max_push
 }
 
 pub(in crate::gpu) fn push_fits(stages: &[&Prepared]) -> bool {
-    super::tune::push_desc() && stages.iter().flat_map(|p| descriptor_bindings(&p.tr.out)).map(|b| binding_count(b.kind)).sum::<u32>() <= ctx().max_push
+    push_on() && stages.iter().flat_map(|p| descriptor_bindings(&p.tr.out)).map(|b| binding_count(b.kind)).sum::<u32>() <= ctx().max_push
 }
 
 /// Pipelines with push descriptor layouts are cached under keys of their
@@ -4888,7 +4896,7 @@ fn preload_compute(tr: &super::shaders::Translated) -> Preloaded {
 /// Whether a compute pipeline of this translation gets a push descriptor
 /// layout (`push_fits` of its stage).
 fn push_fits_tr(tr: &super::shaders::Translated) -> bool {
-    super::tune::push_desc() && descriptor_bindings(&tr.out).map(|b| binding_count(b.kind)).sum::<u32>() <= ctx().max_push
+    push_on() && descriptor_bindings(&tr.out).map(|b| binding_count(b.kind)).sum::<u32>() <= ctx().max_push
 }
 
 /// Creates the compute pipeline of a translation made from a shader object

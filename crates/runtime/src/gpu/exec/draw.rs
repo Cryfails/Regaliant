@@ -1192,7 +1192,7 @@ fn gfx_key_of(vs: StageTr, ps: Option<StageTr>, state: &GfxState) -> (GfxKey, u6
         state,
     );
     let bindings: u32 = super::descriptor_bindings(&vs.0.out).chain(ps.iter().flat_map(|p| super::descriptor_bindings(&p.0.out))).map(|b| super::binding_count(b.kind)).sum();
-    let push_mode = super::super::tune::push_desc() && bindings <= ctx().max_push;
+    let push_mode = super::push_on() && bindings <= ctx().max_push;
     let hkey = super::push_key(hash_gfx_key(&key), push_mode);
     (key, hkey, push_mode)
 }

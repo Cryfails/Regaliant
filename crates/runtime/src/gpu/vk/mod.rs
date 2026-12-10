@@ -1342,8 +1342,8 @@ fn init_inner() -> Result<(), String> {
             win32_i: ash::khr::win32_surface::Instance::new(&entry, &instance),
             swapchain_d: ash::khr::swapchain::Device::new(&instance, &device),
             // (Where the extension is not enabled its functions are not loaded: `ash` gives them a stub that panics by name when called,
-            // and no native path calls it, a program's `push` being false on such a device. The old core's push calls (`images`,
-            // `exec`, `dispbench`, `upmerge`) are made only in old-core boots.)
+            // and nothing calls it: a program's `push` is false on such a device, and the old core's helpers (`images`' detile, `exec`,
+            // `dispbench`, `upmerge`) take their layout from the same offer, `setpool::push_switch`, and an ordinary set without it.)
             push_desc: ash::khr::push_descriptor::Device::new(&instance, &device),
             max_push,
             ext_host: host_import.then(|| ash::ext::external_memory_host::Device::new(&instance, &device)),

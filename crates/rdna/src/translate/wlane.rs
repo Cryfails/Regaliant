@@ -4,12 +4,45 @@
 //! The lane select is taken modulo the program's wave size, so a wave32 program's lane operand 32 to 63 writes lane 0 to 31
 //! and a wave64 program's lane operand is taken modulo 64. The wave size is the program's own (`Spec::wave64`), not a fixed 64.
 //!
+//! `v_readlane_b32` takes its lane the same way: RDNA2 ISA, opcode 864 (`V_READLANE_B32`): "Lane is S1 % (32 if wave32, 64 if wave64)."
+//! with the pseudocode `VMEM[S0_ADDR][S1[4:0]]` for wave32 and `VMEM[S0_ADDR][S1[5:0]]` for wave64. The lane operations that take a
+//! lane select are `v_readlane_b32` and `v_writelane_b32` (both reduce S1 here), `v_readfirstlane_b32` (no lane select), the DPP
+//! controls and `v_permlane16_b32` / `v_permlanex16_b32` (fixed controls and 4-bit selects inside a row, no wave-size modulo) and the
+//! `ds_swizzle_b32` / `ds_bpermute_b32` / `ds_permute_b32` lane exchanges (an address or an offset, in `mem.rs`).
+//!
+//! The spill slots (`lane_slots`: one function variable per `(vgpr, lane)` a constant-lane `v_writelane_b32` writes, read back by a
+//! constant-lane `v_readlane_b32`) are keyed by the raw lane operand. In a wave32 program the operands 1 and 33 are the same hardware
+//! lane, so a write goes to every slot of that hardware lane and a read takes the slot of its own operand or else the lowest one.
+//!
 //! Cost: none per frame beyond what the instruction already costs. A constant lane (an inline constant 0 to 64) is reduced at
 //! translation time; a lane in an SGPR adds the one AND the translator already emitted, with a mask of 31 or 63 instead of 63.
 
 /// The hardware lane `v_writelane_b32` writes for a lane select `s1` in a wave of 32 (`wave64` false) or 64 lanes.
 pub(super) fn writelane_lane(s1: u32, wave64: bool) -> u32 {
     s1 & writelane_mask(wave64)
+}
+
+/// The hardware lane `v_readlane_b32` reads for a lane select `s1` (RDNA2 ISA V_READLANE_B32: `S1 % wave size`).
+pub(super) fn readlane_lane(s1: u32, wave64: bool) -> u32 {
+    writelane_lane(s1, wave64)
+}
+
+/// The slots of `lane_slots` that hold hardware lane `lane_op % wave size` of VGPR `vgpr`, ordered by their raw lane operand (so the
+/// order, and the SPIR-V, does not depend on the hash map). Compile time only: a program with no constant-lane write has none.
+pub(super) fn lane_slots_of(slots: &crate::HashMap<(u32, u32), u32>, vgpr: u32, lane_op: u32, wave64: bool) -> Vec<(u32, u32)> {
+    let lane = writelane_lane(lane_op, wave64);
+    let mut v: Vec<(u32, u32)> = slots.iter().filter(|((g, l), _)| *g == vgpr && writelane_lane(*l, wave64) == lane).map(|((_, l), &var)| (*l, var)).collect();
+    v.sort_unstable();
+    v
+}
+
+/// The slot a constant-lane `v_readlane_b32` of `(vgpr, lane_op)` loads: the slot of its own operand when there is one (a read of a lane
+/// below the wave size is as it was), else the lowest raw operand of the same hardware lane.
+pub(super) fn read_slot(slots: &crate::HashMap<(u32, u32), u32>, vgpr: u32, lane_op: u32, wave64: bool) -> Option<u32> {
+    if let Some(&var) = slots.get(&(vgpr, lane_op)) {
+        return Some(var);
+    }
+    lane_slots_of(slots, vgpr, lane_op, wave64).first().map(|&(_, var)| var)
 }
 
 /// The mask that takes a lane select modulo the wave size (32 or 64, a power of two).
@@ -25,7 +58,7 @@ pub(super) fn writelane_mask(wave64: bool) -> u32 {
 mod tests {
     use super::super::tests::{cs_spec, ps_spec};
     use super::super::*;
-    use super::writelane_lane;
+    use super::{lane_slots_of, read_slot, readlane_lane, writelane_lane};
 
     #[test]
     fn the_lane_is_the_select_modulo_the_wave_size() {
@@ -97,5 +130,119 @@ mod tests {
             assert!(has_const(&w32, 31) && !has_const(&w32, 63));
             assert!(has_const(&w64, 63) && !has_const(&w64, 31));
         }
+    }
+
+    /// `[v_writelane_b32 v1, s0, <wl>;] v_readlane_b32 s2, v1, <rl>; s_endpgm` with `wl` and `rl` raw source-1 operand fields.
+    fn read_words(wl: Option<u32>, rl: u32, wave64: bool, stage: Stage) -> (Vec<u32>, Vec<String>) {
+        let mut w = Vec::new();
+        if let Some(wl) = wl {
+            w.extend([0xd500_0000 | op("v_writelane_b32_e64") << 16 | 1, wl << 9]);
+        }
+        w.extend([0xd500_0000 | op("v_readlane_b32_e64") << 16 | 2, 257 | rl << 9, 0xbf81_0000]);
+        let code = crate::decode_program(&w).unwrap();
+        assert!(code.iter().any(|i| i.base_name() == Some("v_readlane_b32")));
+        let plan = crate::analysis::analyze(&code, 2, 0);
+        let mut spec = if stage == Stage::Compute { cs_spec([64, 1, 1]) } else { ps_spec(&[]) };
+        spec.wave64 = wave64;
+        let out = translate(&code, &plan, &spec).unwrap();
+        (out.spirv, out.warnings)
+    }
+
+    /// Opcodes in the module, to tell a spill-slot load (no subgroup shuffle) from a lane read (OpGroupNonUniformShuffle, 345).
+    fn count_op(spirv: &[u32], opcode: u32) -> usize {
+        let (mut i, mut n) = (5, 0);
+        while i < spirv.len() {
+            if spirv[i] & 0xFFFF == opcode {
+                n += 1;
+            }
+            i += ((spirv[i] >> 16) as usize).max(1);
+        }
+        n
+    }
+    const SHUFFLE: u32 = 345;
+
+    #[test]
+    fn the_readlane_lane_is_the_select_modulo_the_wave_size() {
+        for s1 in 0..=64u32 {
+            assert_eq!(readlane_lane(s1, false), s1 % 32, "wave32 select {s1}");
+            assert_eq!(readlane_lane(s1, true), s1 % 64, "wave64 select {s1}");
+        }
+        for s1 in [65u32, 95, 96, 127, 128, 0xffff_ffff, 0x8000_0020] {
+            assert_eq!(readlane_lane(s1, false), s1 % 32);
+            assert_eq!(readlane_lane(s1, true), s1 % 64);
+        }
+    }
+
+    #[test]
+    fn a_constant_readlane_reads_the_lane_modulo_the_wave_size() {
+        for stage in [Stage::Compute, Stage::Fragment] {
+            for n in 0..=64u32 {
+                // Wave32: operand n is lane n % 32, the same words as that operand.
+                assert_eq!(read_words(None, 128 + n, false, stage).0, read_words(None, 128 + n % 32, false, stage).0, "wave32 lane {n}");
+                // Wave64: operand n is lane n % 64 (64 is lane 0).
+                assert_eq!(read_words(None, 128 + n, true, stage).0, read_words(None, 128 + n % 64, true, stage).0, "wave64 lane {n}");
+            }
+            // The sizes differ where the modulo differs: lane 40 is lane 8 in wave32.
+            assert_eq!(read_words(None, 128 + 40, false, stage).0, read_words(None, 128 + 8, false, stage).0);
+            assert_ne!(read_words(None, 128 + 40, true, stage).0, read_words(None, 128 + 8, true, stage).0);
+            assert!(has_const(&read_words(None, 128 + 40, true, stage).0, 40));
+            // Must change nothing: a lane below 32 is read as the operand says, and reads by a subgroup shuffle.
+            for n in 0..32u32 {
+                let w = read_words(None, 128 + n, false, stage).0;
+                assert!(has_const(&w, n), "wave32 lane {n}");
+                assert_eq!(count_op(&w, SHUFFLE), 1, "wave32 lane {n}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_readlane_lane_in_an_sgpr_is_masked_with_the_wave_size() {
+        for stage in [Stage::Compute, Stage::Fragment] {
+            // Source 1 is s4 (and the negative inline constants 193 to 208: S1 is the 32-bit value -1 to -16). Wave32 masks with 31.
+            for s1 in std::iter::once(4u32).chain(193..=208) {
+                let w32 = read_words(None, s1, false, stage).0;
+                assert!(has_const(&w32, 31) && !has_const(&w32, 63), "wave32 operand {s1}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_writelane_then_a_readlane_of_the_same_hardware_lane_round_trips() {
+        for stage in [Stage::Compute, Stage::Fragment] {
+            // Wave32: write lane 1, read lane 33 (and the other way round, and 0/32, 31/63, 64/32): the slot is read, no shuffle,
+            // and the module is the one of the same lane operand written and read.
+            for (a, b) in [(1u32, 33u32), (33, 1), (0, 32), (32, 0), (0, 64), (64, 0), (31, 63), (63, 31), (5, 37)] {
+                let cross = read_words(Some(128 + a), 128 + b, false, stage).0;
+                assert_eq!(count_op(&cross, SHUFFLE), 0, "wave32 write {a} read {b} reads the slot");
+                let same = read_words(Some(128 + a), 128 + a, false, stage).0;
+                assert_eq!(cross, same, "wave32 write {a} read {b}");
+            }
+            // Must change nothing: the same operand written and read is the slot, and a lane written elsewhere is the shuffle.
+            assert_eq!(count_op(&read_words(Some(128 + 3), 128 + 3, false, stage).0, SHUFFLE), 0);
+            assert_eq!(count_op(&read_words(Some(128 + 3), 128 + 4, false, stage).0, SHUFFLE), 1);
+            // Wave64: lanes 1 and 33 are different lanes (the write of lane 1 does not feed a read of lane 33); 0 and 64 are the same.
+            // (A wave64 compute read may exchange through workgroup memory, so the lane read is told by the module, not by a shuffle.)
+            assert_ne!(read_words(Some(128 + 1), 128 + 33, true, stage).0, read_words(Some(128 + 1), 128 + 1, true, stage).0);
+            assert_eq!(count_op(&read_words(Some(128 + 1), 128 + 1, true, stage).0, SHUFFLE), 0);
+            assert_eq!(read_words(Some(128), 128 + 64, true, stage).0, read_words(Some(128), 128, true, stage).0);
+            assert_eq!(read_words(Some(128 + 64), 128, true, stage).0, read_words(Some(128), 128, true, stage).0);
+        }
+    }
+
+    #[test]
+    fn the_slots_of_one_hardware_lane_are_found_in_a_fixed_order() {
+        let mut m: crate::HashMap<(u32, u32), u32> = crate::HashMap::default();
+        for (i, l) in [33u32, 1, 65, 2].into_iter().enumerate() {
+            m.insert((7, l), 100 + i as u32);
+        }
+        m.insert((8, 1), 200);
+        assert_eq!(lane_slots_of(&m, 7, 1, false), vec![(1, 101), (33, 100), (65, 102)]);
+        assert_eq!(lane_slots_of(&m, 7, 97, false), vec![(1, 101), (33, 100), (65, 102)]);
+        assert_eq!(lane_slots_of(&m, 7, 1, true), vec![(1, 101), (65, 102)]);
+        assert_eq!(lane_slots_of(&m, 7, 33, true), vec![(33, 100)]);
+        assert_eq!(read_slot(&m, 7, 33, false), Some(100));
+        assert_eq!(read_slot(&m, 7, 97, false), Some(101));
+        assert_eq!(read_slot(&m, 7, 3, false), None);
+        assert_eq!(read_slot(&m, 9, 1, false), None);
     }
 }

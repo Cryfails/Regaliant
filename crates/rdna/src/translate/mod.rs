@@ -2051,6 +2051,9 @@ pub(crate) struct T<'a> {
     pub wave_masks: bool,
     /// Subgroup waves (`Spec::sg_waves`).
     pub sg_waves: bool,
+    /// The number of invocations in the subgroup the stage runs in, as the device offers it (Vulkan `subgroupSize`, or the required
+    /// subgroup size the stage's pipeline is made with), or 0 when the translation was not told (`translate`): see [`wlane::LaneRead`].
+    pub subgroup_lanes: u32,
     /// Lane identity by construction (`Spec::lane_identity`, compute, a group of a whole number of 32-lane subgroups, not
     /// subgroup waves). The guest's thread index in the group, and so its lane in its wave and its thread ids, are made
     /// from `SubgroupId` and `SubgroupLocalInvocationId` only, the workgroup is declared as one row (`LocalSize`
@@ -2902,13 +2905,7 @@ impl<'a> T<'a> {
             self.lds_state = 0;
         }
         if !exchange {
-            if self.spec.wave64 && !self.sg_waves {
-                self.warn(format!("{:#x}: wave64 lane read within the 32-lane subgroup", ins.pc));
-            }
-            // (Subgroup waves: lanes past the subgroup are absent, read 0.)
-            let k = self.u(if self.sg_waves { 63 } else { 31 });
-            let l = e(self.b.bitwise_and(u, None, lane, k))?;
-            return Ok(self.lane_fetch(v, l)?.0);
+            return wlane::unexchanged_read(self, ins, v, lane);
         }
         let li = self.local_index.unwrap();
         let xchg = match self.xchg {
@@ -2982,7 +2979,7 @@ impl<'a> T<'a> {
             return Ok(val);
         }
         if !(compute && self.uniformity.is_uniform(ins.pc) && self.local_index.is_some()) {
-            self.warn(format!("{:#x}: wave64 first-lane read within the 32-lane subgroup", ins.pc));
+            self.warn(wlane::first_lane_warning(self.subgroup_lanes, ins.pc));
             self.first_lane.push((ins.pc, FirstLane::SubgroupOnly));
             return Ok(val);
         }
@@ -3780,6 +3777,13 @@ fn block_starts(code: &[Inst]) -> BTreeSet<u32> {
 }
 
 pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
+    translate_for_subgroup(code, plan, spec, 0)
+}
+
+/// [`translate`] for a stage that runs in subgroups of `subgroup_lanes` invocations (the device's reported `subgroupSize`, or the
+/// required subgroup size of the stage's pipeline; 0: not told, the translation every caller had before). A wave64 lane read outside the
+/// workgroup exchange depends on it ([`wlane::LaneRead`]).
+pub fn translate_for_subgroup(code: &[Inst], plan: &Plan, spec: &Spec, subgroup_lanes: u32) -> R<Output> {
     if code.is_empty() {
         return Err("empty program".into());
     }
@@ -4008,6 +4012,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         in_locs: 0,
         wave_masks,
         sg_waves,
+        subgroup_lanes,
         identity: spec.lane_identity && spec.stage == Stage::Compute && !sg_waves && spec.cs_local_size.iter().map(|&x| u64::from(x.max(1))).product::<u64>() % 32 == 0,
         identity_unproven: spec.lane_identity && spec.stage == Stage::Compute && !sg_waves && spec.cs_local_size.iter().map(|&x| u64::from(x.max(1))).product::<u64>() % 32 != 0,
         complete: if wave_masks { crate::wavemask::complete_masks(code, spec.wave64) } else { Default::default() },

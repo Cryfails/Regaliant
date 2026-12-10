@@ -124,7 +124,7 @@ fn the_memory_a_surface_covers_counts_every_array_slice_and_names_what_it_cannot
     let s_x = SurfaceDesc { sw_mode: 25, ..one };
     assert_eq!(extent_bytes(&s_x), NativeLayout::for_game(&s_x).map(|l| l.slice_size).map_err(|r| r.name()));
     assert_eq!(extent_bytes(&s_x), Ok(slice));
-    assert_eq!(extent_bytes(&SurfaceDesc { sw_mode: 23, ..one }), Err("detile_mode_unmapped"));
+    assert_eq!(extent_bytes(&SurfaceDesc { sw_mode: 23, ..one }), Err("swizzle_mode_not_on_chip"));
     // A T# that is a volume has its own sizing (`a_volume_is_sized_by_the_thick_block_of_the_address_library`): 64x32 and
     // one slice round up to 64x32x16 elements of 4 bytes.
     assert_eq!(texture_bytes(&with(3, (good()[3] & 0x0fff_ffff) | (10 << 28))), Ok(GuestRange { base: 0x1000_0000, len: 64 * 32 * 16 * 4 }));

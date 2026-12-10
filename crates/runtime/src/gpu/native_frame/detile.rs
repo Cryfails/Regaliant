@@ -45,20 +45,32 @@
 //! (`firstMipIdInTail = numMipLevels`), every mip its own blocks (pitch aligned to the block width, height to the block height),
 //! laid smallest first from offset 0 (`LAYOUT_DIVERGENCE_256B` names where this differs from the old core).
 //!
-//! Unchanged from the old core: block sizes, the mip chain with its tail block (the 4 KiB and 64 KiB modes) and the 4x4 block element rule for BCn. Thick 3D volumes are `NativeLayout::for_game_3d` (64 KiB S only). Not covered (refused or absent, see `Refusal`): the
-//! other thick modes, the
-//! modes without a pattern table (3, 4, 7, 8, 11, 12..=15, 16, 19, 20, 23, 28..), MSAA, any
-//! pipe-bank XOR from the T# (the old core ignores it too), DCC/HTILE/CMASK metadata.
+//! Unchanged from the old core: block sizes, the mip chain with its tail block (the 4 KiB and 64 KiB modes) and the 4x4 block element rule for BCn.
+//!
+//! Which swizzle modes the chip offers (`on_chip_2d`, `volume_tables`; AMD addrlib `Gfx10Lib::ValidateSwModeParams`, masks in `gfx10addrlib.h`):
+//! the 14 thin 2D modes of `MAPPED_MODES` and linear. Every other value of the field (3, 4, 7, 8, 11 to 16, 19, 20, 23, 28 to 31, 32 up) is
+//! refused as `swizzle_mode_not_on_chip`: it is in no addrlib mask for a 2D resource, or (the VAR modes 28 and 31) needs `m_blockVarSizeLog2`,
+//! which addrlib sets only for the RB+ family while the console's library takes the non-RB+ input (`GAME_PIPES`). Volumes
+//! (`NativeLayout::for_game_3d`): the thick modes 5, 9, 17, 21, 25, 26 and the thin 24 and 27, one level. Multisampled surfaces
+//! (`MsaaLayout`, `for_game_msaa`): modes 24 and 27, 2, 4 or 8 fragments, one level, the slice and sample terms of the pattern together.
+//! Not covered (named refusals): thick and thin volumes with more than one level, linear volumes, BCn volumes and MSAA, any pipe-bank XOR
+//! from the T# (the old core ignores it too), DCC/HTILE/CMASK metadata.
 
 #![allow(dead_code)]
 
 use super::super::swizzle_tables as t;
 
+mod msaa;
+#[allow(unused_imports)]
+pub use msaa::{msaa_block_log2, MsaaLayout};
+
 /// Why a surface is not detiled. `name()` is the refusal's name in logs and rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Refusal {
-    /// The swizzle mode has no pattern table here.
-    ModeUnmapped,
+    /// The swizzle mode is not one the chip offers for this resource (AMD addrlib `Gfx10Lib::ValidateSwModeParams`, see
+    /// `on_chip_2d` and `volume_tables`): 3, 4, 7, 8, 11 to 16, 19, 20, 23, 28 to 31 and 32 up for a 2D surface, and a mode outside
+    /// the 3D mask for a volume. Never guessed: no table exists to lay such a mode out.
+    SwizzleModeNotOnChip,
     /// The FORMAT is unknown, special, or its element size is not 1, 2, 4, 8 or 16 bytes.
     FormatUnmapped,
     /// The mode's pattern depends on the pipe count and the caller's input names none (`Pipes::Unproven`): only an explicit
@@ -74,18 +86,21 @@ pub enum Refusal {
     LinearLevels,
     /// A tiled buffer too short for the elements written.
     BufferShort,
-    /// A pattern with a sample field (MSAA): the slice and sample parity terms are not modelled together. (The slice
-    /// parity itself is: `NativeLayout::slice_xor`.)
+    /// A single-sample pattern that carries a sample field: the slice and sample parity terms of a multisampled surface are
+    /// modelled together by `MsaaLayout` (`for_game_msaa`), not by this layout. (The slice parity itself is: `NativeLayout::slice_xor`.)
     SliceXorUnmodeled,
-    /// A thick 3D volume outside what is modelled: a mode other than 64 KiB S (9), more than one level, a block
-    /// format, or a pattern that has a bit above the block (see `NativeLayout::for_game_3d`).
+    /// A multisampled surface outside what addrlib defines (`for_game_msaa`): a fragment count other than 2, 4 or 8, more than one
+    /// level, a block format, a mode other than 24 and 27, or a 24 element wider than 4 bytes.
+    MsaaUnmodeled,
+    /// A volume outside what `NativeLayout::for_game_3d` models: linear, more than one level, a block format, an empty extent, or a pattern with
+    /// a sample bit.
     ThickUnmodeled,
 }
 
 impl Refusal {
     pub fn name(self) -> &'static str {
         match self {
-            Refusal::ModeUnmapped => "detile_mode_unmapped",
+            Refusal::SwizzleModeNotOnChip => "swizzle_mode_not_on_chip",
             Refusal::FormatUnmapped => "detile_format_unmapped",
             Refusal::PipesUnproven => "detile_pipes_unproven",
             Refusal::PipeIndexUnmapped => "detile_pipe_index_unmapped",
@@ -95,6 +110,7 @@ impl Refusal {
             Refusal::BufferShort => "detile_buffer_short",
             Refusal::SliceXorUnmodeled => "detile_slice_xor_unmodeled",
             Refusal::ThickUnmodeled => "detile_thick_unmodeled",
+            Refusal::MsaaUnmodeled => "detile_msaa_unmodeled",
         }
     }
 }
@@ -201,13 +217,84 @@ fn tables(sw: u32) -> Option<(&'static [[u16; 5]], &'static [[u16; 5]])> {
     })
 }
 
-/// The 20 address bits of the pattern, each with four 16-bit masks (x, y, slice, sample).
-pub fn pattern(sw: u32, elem_log2: u32, pipes: Pipes) -> Result<[u64; 20], Refusal> {
-    let (nonrb, rb) = tables(sw).ok_or(Refusal::ModeUnmapped)?;
+/// The swizzle modes the chip offers for a 2D surface, and the only ones this module lays out: linear and the 14 thin modes of
+/// `MAPPED_MODES`. Source: AMD addrlib `Gfx10Lib::ValidateSwModeParams` (`gfx10addrlib.cpp`) rejects a 2D mode whose bit is not in
+/// `Gfx10Rsrc2dSwModeMask` (`gfx10addrlib.h`) = `Gfx10LinearSwModeMask | Gfx10Blk256BSwModeMask | Gfx10Blk4KBSwModeMask |
+/// Gfx10Blk64KBSwModeMask | Gfx10BlkVarSwModeMask`, i.e. ADDR_SW_LINEAR, 256B_S/D, 4KB_S/D/S_X/D_X, 64KB_S/D/S_T/D_T/Z_X/S_X/D_X/R_X, and
+/// the two VAR modes (VAR_Z_X 28, VAR_R_X 31). The VAR modes need `m_blockVarSizeLog2`, which `Gfx10Lib::HwlInitGlobalParams` sets
+/// (`m_blockVarSizeLog2 = m_pipesLog2 + 14`) only `if (m_settings.supportRbPlus)`, and `ValidateSwModeParams` rejects
+/// `IsBlockVariable` when it is 0; `GetSwizzlePatternInfo` has VAR tables only in the RB+ family. The console's library takes the
+/// non-RB+ input (`GAME_PIPES`, proven by the game's own records), so the VAR modes are not on this chip. Every other value of the
+/// 5-bit field (3, 4, 7, 8, 11 to 16, 19, 20, 23, 29, 30) and 32 (ADDR_SW_LINEAR_GENERAL) is in no mask.
+pub fn on_chip_2d(sw: u32) -> bool {
+    sw == 0 || MAPPED_MODES.contains(&sw)
+}
+
+/// A volume (3D resource) swizzle mode this module lays out: (block bytes log2, thick, non-RB+ table, RB+ table). Source: AMD addrlib
+/// `Gfx10Lib::ValidateSwModeParams` accepts a 3D mode only in `Gfx10Rsrc3dSwModeMask` (LINEAR, 4KB_S, 64KB_S, 64KB_S_T, 4KB_S_X,
+/// 64KB_Z_X, 64KB_S_X, 64KB_D_X, 64KB_R_X and the VAR modes); `HwlIsThick` is true for a 3D resource in a standard (S) or display (D)
+/// mode (4KB_S, 64KB_S, 64KB_S_T, 4KB_S_X, 64KB_S_X, 64KB_D_X), thin for Z_X and R_X; `GetSwizzlePatternInfo` takes for a 3D resource the
+/// `4K_S3`, `64K_S3`, `64K_S3_T`, `4K_S3_X`, `64K_S3_X` tables for the S modes, `64K_D3_X` for D_X, and the 2D `64K_Z_X_1xaa` and
+/// `64K_R_X_1xaa` tables for the thin Z_X and R_X (`4KB_R_X` returns no table). Linear (0) and the VAR modes are not laid out here.
+fn volume_tables(sw: u32) -> Option<(u32, bool, &'static [[u16; 5]], &'static [[u16; 5]])> {
+    Some(match sw {
+        5 => (12, true, t::GFX10_SW_4K_S3_PATINFO, t::GFX10_SW_4K_S3_RBPLUS_PATINFO),
+        9 => (16, true, t::GFX10_SW_64K_S3_PATINFO, t::GFX10_SW_64K_S3_RBPLUS_PATINFO),
+        17 => (16, true, t::GFX10_SW_64K_S3_T_PATINFO, t::GFX10_SW_64K_S3_T_RBPLUS_PATINFO),
+        21 => (12, true, t::GFX10_SW_4K_S3_X_PATINFO, t::GFX10_SW_4K_S3_X_RBPLUS_PATINFO),
+        25 => (16, true, t::GFX10_SW_64K_S3_X_PATINFO, t::GFX10_SW_64K_S3_X_RBPLUS_PATINFO),
+        26 => (16, true, t::GFX10_SW_64K_D3_X_PATINFO, t::GFX10_SW_64K_D3_X_RBPLUS_PATINFO),
+        24 => (16, false, t::GFX10_SW_64K_Z_X_1xaa_PATINFO, t::GFX10_SW_64K_Z_X_1xaa_RBPLUS_PATINFO),
+        27 => (16, false, t::GFX10_SW_64K_R_X_1xaa_PATINFO, t::GFX10_SW_64K_R_X_1xaa_RBPLUS_PATINFO),
+        _ => return None,
+    })
+}
+
+/// Whether `NativeLayout::for_game_3d` lays a volume of this swizzle mode out (the modes of `volume_tables`).
+pub fn volume_mode(sw: u32) -> bool {
+    volume_tables(sw).is_some()
+}
+
+/// log2 of the block's width, height and depth in elements of a volume in `sw` (None: not a `volume_mode`): the thick block of
+/// `thick_block_log2` for a thick mode, the thin 2D block with depth 1 for Z_X and R_X. The same numbers `for_game_3d` aligns by.
+pub fn volume_block_log2(sw: u32, elem_log2: u32) -> Option<(u32, u32, u32)> {
+    let (block_log2, thick, ..) = volume_tables(sw)?;
     if elem_log2 > 4 {
-        return Err(Refusal::FormatUnmapped);
+        return None;
     }
-    let (table, group) = if is_xor(sw) {
+    Some(if thick {
+        thick_block_log2(elem_log2, block_log2)
+    } else {
+        let (lw, lh) = thin_block(block_log2, elem_log2);
+        (lw, lh, 0)
+    })
+}
+
+/// Whether a volume may be in this swizzle mode at all (`Gfx10Rsrc3dSwModeMask`: linear and the modes of `volume_tables`; the VAR modes
+/// are not on this chip, see `on_chip_2d`).
+pub fn on_chip_3d(sw: u32) -> bool {
+    sw == 0 || volume_mode(sw)
+}
+
+/// (non-RB+ table, RB+ table) of a thin swizzle mode at a fragment count (log2, 0 to 3): the single-sample `tables`, and for the MSAA modes
+/// (Z_X 24, R_X 27; `Gfx10MsaaSwModeMask` = Z and R modes) the `2xaa`, `4xaa` and `8xaa` tables `GetSwizzlePatternInfo` picks by `numFrag`.
+fn tables_aa(sw: u32, frags_log2: u32) -> Option<(&'static [[u16; 5]], &'static [[u16; 5]])> {
+    Some(match (sw, frags_log2) {
+        (_, 0) => return tables(sw),
+        (24, 1) => (t::GFX10_SW_64K_Z_X_2xaa_PATINFO, t::GFX10_SW_64K_Z_X_2xaa_RBPLUS_PATINFO),
+        (24, 2) => (t::GFX10_SW_64K_Z_X_4xaa_PATINFO, t::GFX10_SW_64K_Z_X_4xaa_RBPLUS_PATINFO),
+        (24, 3) => (t::GFX10_SW_64K_Z_X_8xaa_PATINFO, t::GFX10_SW_64K_Z_X_8xaa_RBPLUS_PATINFO),
+        (27, 1) => (t::GFX10_SW_64K_R_X_2xaa_PATINFO, t::GFX10_SW_64K_R_X_2xaa_RBPLUS_PATINFO),
+        (27, 2) => (t::GFX10_SW_64K_R_X_4xaa_PATINFO, t::GFX10_SW_64K_R_X_4xaa_RBPLUS_PATINFO),
+        (27, 3) => (t::GFX10_SW_64K_R_X_8xaa_PATINFO, t::GFX10_SW_64K_R_X_8xaa_RBPLUS_PATINFO),
+        _ => return None,
+    })
+}
+
+/// The pattern of one table pair for the pipe input and element size: AMD `GetSwizzlePatternInfo`'s row `IsXor ? colorBaseIndex +
+/// elemLog2 : elemLog2` (the group is the pipe input, `group * 5 + elem_log2`).
+fn row_pattern(nonrb: &[[u16; 5]], rb: &[[u16; 5]], xor: bool, elem_log2: u32, pipes: Pipes) -> Result<[u64; 20], Refusal> {
+    let (table, group) = if xor {
         match pipes {
             Pipes::Unproven => return Err(Refusal::PipesUnproven),
             Pipes::NonRbPlus { pipes_log2 } if pipes_log2 <= MAX_PIPES_LOG2 => (nonrb, pipes_log2),
@@ -226,6 +313,25 @@ pub fn pattern(sw: u32, elem_log2: u32, pipes: Pipes) -> Result<[u64; 20], Refus
     p[12..16].copy_from_slice(t::GFX10_SW_PATTERN_NIBBLE3.get(info[3] as usize).ok_or(Refusal::PipeIndexUnmapped)?);
     p[16..20].copy_from_slice(t::GFX10_SW_PATTERN_NIBBLE4.get(info[4] as usize).ok_or(Refusal::PipeIndexUnmapped)?);
     Ok(p)
+}
+
+/// The 20 address bits of the pattern, each with four 16-bit masks (x, y, slice, sample).
+pub fn pattern(sw: u32, elem_log2: u32, pipes: Pipes) -> Result<[u64; 20], Refusal> {
+    pattern_aa(sw, elem_log2, pipes, 0)
+}
+
+/// [`pattern`] of a multisampled surface: `frags_log2` is log2 of the fragment count (0 to 3), the table `GetSwizzlePatternInfo` takes for
+/// `numFrag` (only the modes 24 and 27 have one beyond `1xaa`).
+pub fn pattern_aa(sw: u32, elem_log2: u32, pipes: Pipes, frags_log2: u32) -> Result<[u64; 20], Refusal> {
+    let (nonrb, rb) = if frags_log2 == 0 {
+        tables(sw).ok_or(Refusal::SwizzleModeNotOnChip)?
+    } else {
+        tables_aa(sw, frags_log2).ok_or(Refusal::MsaaUnmodeled)?
+    };
+    if elem_log2 > 4 {
+        return Err(Refusal::FormatUnmapped);
+    }
+    row_pattern(nonrb, rb, is_xor(sw), elem_log2, pipes)
 }
 
 /// Offset contribution of coordinate `v` through field `field` (0 x, 1 y) of the first `bits`
@@ -271,7 +377,7 @@ impl HighTerm {
 /// size and pipe input. Empty: the two agree for every coordinate of every mip.
 pub fn high_terms(sw: u32, elem_log2: u32, pipes: Pipes) -> Result<Vec<HighTerm>, Refusal> {
     let p = pattern(sw, elem_log2, pipes)?;
-    let bl = block_log2(sw).ok_or(Refusal::ModeUnmapped)?;
+    let bl = block_log2(sw).ok_or(Refusal::SwizzleModeNotOnChip)?;
     let (lw, lh) = thin_block(bl, elem_log2);
     let mut out = Vec::new();
     for (i, &b) in p.iter().take(bl as usize).enumerate() {
@@ -433,34 +539,32 @@ impl NativeLayout {
         Self::build(desc, game_pipes(desc.sw_mode, elem_log2))
     }
 
-    /// The layout of a thick 3D volume in the 64 KiB S mode (9): one level, a plain element of 1 to 16 bytes. `desc.slices`
-    /// is the depth. The source is AMD's address library (Mesa `gfx10addrlib.cpp`): `GetSwizzlePatternInfo` takes
-    /// `GFX10_SW_64K_S3_PATINFO` for a 3D resource in this mode, `HwlIsThick` is true, and
-    /// `ComputeSurfaceAddrFromCoordMacroTiled` gives `sliceSize * blockSlices * (z / blockSlices) + ((y / blockHeight) *
-    /// pitchBlocks + x / blockWidth) << 16 + pattern(x, y, z)` with no pipe or bank XOR (`IsXor` is false for mode 9),
-    /// where the pattern's address bit i is the parity of `x & mask_x[i]`, `y & mask_y[i]` and `z & mask_z[i]`
-    /// (`Lib::ComputeOffsetFromSwizzlePattern`: the third 16-bit field is z, the fourth the sample). The first row of each
-    /// element size is read: every group of the table has the same five rows. Gate: refused as `detile_thick_unmodeled`
-    /// when any pattern bit takes a coordinate bit above the block, or a sample bit, so that the in-block rule is the whole
-    /// rule; and for a mode other than 9, a block format, an element that is not 1 to 16 bytes or more than one level.
+    /// The layout of a volume (3D resource) of one level, a plain element of 1 to 16 bytes, in a mode of `volume_tables` (5, 9, 17, 21, 25, 26
+    /// thick; 24, 27 thin). `desc.slices` is the depth. The source is AMD's address library (`gfx10addrlib.cpp`): `GetSwizzlePatternInfo`
+    /// takes the `S3`/`D3_X` table of the mode for a 3D resource (`volume_tables`), `ComputeBlockDimensionForSurf` the thick block
+    /// (`thick_block_log2`, 1 KiB micro block grown over the three axes) for a thick mode and the thin 2D block with depth 1 for Z_X and
+    /// R_X (`ComputeThinBlockDimension`), `ComputeSurfaceInfoMacroTiled` aligns pitch, height and slices to that block (`numSlices =
+    /// PowTwoAlign(numSlices, blockSlices)`) and `ComputeSurfaceAddrFromCoordMacroTiled` gives `sliceSize * sliceId + ((y / blockHeight) *
+    /// pitchBlocks + x / blockWidth) << blockLog2 + pattern(x, y, z)` with `sliceId = z / blockSlices` and `sliceSize * blockSlices` per
+    /// slab for a thick mode, `sliceId = z` for a thin one. The pattern's address bit i is the parity of `x & mask_x[i]`, `y & mask_y[i]` and
+    /// `z & mask_z[i]` (`Lib::ComputeOffsetFromSwizzlePattern`: the third 16-bit field is z, the fourth the sample), the full coordinates
+    /// as everywhere (bits above the block take part: the per-axis tables cover the padded extent). The XOR modes (17, 21, 25, 26, 24, 27)
+    /// take the chip's one pipe input (`game_pipes`); the S modes (5, 9) have no pipe term. A thin volume is a `Thick` with a block
+    /// depth of 1, its slices `slice_size` apart. Refused as `detile_thick_unmodeled`: linear (0), more than one level, a block
+    /// format, an element that is not 1, 2, 4, 8 or 16 bytes, an empty extent, a pattern with a sample bit (a volume has no
+    /// samples: `ValidateNonSwModeParams` rejects `msaa` for 1D and 3D); as `swizzle_mode_not_on_chip`: any other mode.
     pub fn for_game_3d(desc: &SurfaceDesc) -> Result<NativeLayout, Refusal> {
         let (elem_log2, block) = format_elem(desc.format)?;
-        if desc.sw_mode != 9 || block || desc.levels > 1 || desc.width == 0 || desc.height == 0 || desc.slices == 0 {
+        let Some((block_log2, _, nonrb, rb)) = volume_tables(desc.sw_mode) else {
+            return Err(if desc.sw_mode == 0 { Refusal::ThickUnmodeled } else { Refusal::SwizzleModeNotOnChip });
+        };
+        if block || desc.levels > 1 || desc.width == 0 || desc.height == 0 || desc.slices == 0 {
             return Err(Refusal::ThickUnmodeled);
         }
-        let block_log2 = 16;
-        let info = t::GFX10_SW_64K_S3_PATINFO.get(elem_log2 as usize).ok_or(Refusal::PipeIndexUnmapped)?;
-        let mut p = [0u64; 20];
-        p[..8].copy_from_slice(t::GFX10_SW_PATTERN_NIBBLE01.get(info[1] as usize).ok_or(Refusal::PipeIndexUnmapped)?);
-        p[8..12].copy_from_slice(t::GFX10_SW_PATTERN_NIBBLE2.get(info[2] as usize).ok_or(Refusal::PipeIndexUnmapped)?);
-        p[12..16].copy_from_slice(t::GFX10_SW_PATTERN_NIBBLE3.get(info[3] as usize).ok_or(Refusal::PipeIndexUnmapped)?);
-        p[16..20].copy_from_slice(t::GFX10_SW_PATTERN_NIBBLE4.get(info[4] as usize).ok_or(Refusal::PipeIndexUnmapped)?);
-        let (lw, lh, ld) = thick_block_log2(elem_log2, block_log2);
-        for b in p.iter().take(block_log2 as usize) {
-            let (mx, my, mz, ms) = ((b & 0xFFFF) as u32, ((b >> 16) & 0xFFFF) as u32, ((b >> 32) & 0xFFFF) as u32, (b >> 48) as u32);
-            if mx >> lw != 0 || my >> lh != 0 || mz >> ld != 0 || ms != 0 {
-                return Err(Refusal::ThickUnmodeled);
-            }
+        let p = row_pattern(nonrb, rb, is_xor(desc.sw_mode), elem_log2, game_pipes(desc.sw_mode, elem_log2))?;
+        let (lw, lh, ld) = volume_block_log2(desc.sw_mode, elem_log2).ok_or(Refusal::FormatUnmapped)?;
+        if p.iter().take(block_log2 as usize).any(|b| b >> 48 != 0) {
+            return Err(Refusal::ThickUnmodeled);
         }
         let (bw, bh, bd) = (1u32 << lw, 1u32 << lh, 1u32 << ld);
         let (pitch, ph, pd) = (desc.width.next_multiple_of(bw), desc.height.next_multiple_of(bh), desc.slices.next_multiple_of(bd));
@@ -520,7 +624,7 @@ impl NativeLayout {
         if desc.sw_mode == 0 {
             return Self::new_linear(desc, elem_log2, width, height);
         }
-        let block_log2 = block_log2(desc.sw_mode).ok_or(Refusal::ModeUnmapped)?;
+        let block_log2 = block_log2(desc.sw_mode).ok_or(Refusal::SwizzleModeNotOnChip)?;
         let p = pattern(desc.sw_mode, elem_log2, pipes)?;
         // AddrLib evaluates the masks only for `blockBits` address bits.
         let mut z_masks = [0; 16];
@@ -908,12 +1012,12 @@ mod tests {
         }
         let px = Pipes::NonRbPlus { pipes_log2: 4 };
         for sw in [3u32, 4, 7, 8, 11, 12, 15, 16, 19, 20, 23, 28, 31] {
-            assert_eq!(NativeLayout::new(&desc(sw, 56, 256, 256, 1), px).unwrap_err(), Refusal::ModeUnmapped, "mode {sw}");
+            assert_eq!(NativeLayout::new(&desc(sw, 56, 256, 256, 1), px).unwrap_err(), Refusal::SwizzleModeNotOnChip, "mode {sw}");
         }
         assert_eq!(NativeLayout::new(&desc(27, 72, 256, 256, 1), px).unwrap_err().name(), "detile_format_unmapped");
         assert_eq!(NativeLayout::new(&desc(27, 56, 256, 256, 1), Pipes::NonRbPlus { pipes_log2: 7 }).unwrap_err().name(), "detile_pipe_index_unmapped");
         assert_eq!(NativeLayout::new(&desc(27, 56, 256, 256, 1), Pipes::RbPlus { group: 15 }).unwrap_err().name(), "detile_pipe_index_unmapped");
-        assert_eq!(NativeLayout::new(&desc(3, 56, 256, 256, 1), px).unwrap_err().name(), "detile_mode_unmapped");
+        assert_eq!(NativeLayout::new(&desc(3, 56, 256, 256, 1), px).unwrap_err().name(), "swizzle_mode_not_on_chip");
         let mut d = desc(0, 56, 100, 10, 1);
         assert_eq!(NativeLayout::new(&d, px).unwrap_err().name(), "detile_linear_pitch_missing");
         d.linear_pitch = Some(99);
@@ -1653,7 +1757,7 @@ mod tests {
                 let table = tables(sw).is_some();
                 match pattern(sw, el, game_pipes(sw, el)) {
                     Ok(_) => assert!(table && el <= 4, "mode {sw} elem {el}"),
-                    Err(e) => assert_eq!(e, if !table { Refusal::ModeUnmapped } else { Refusal::FormatUnmapped }, "mode {sw} elem {el}"),
+                    Err(e) => assert_eq!(e, if !table { Refusal::SwizzleModeNotOnChip } else { Refusal::FormatUnmapped }, "mode {sw} elem {el}"),
                 }
                 assert_eq!(has_layout(sw), sw == 0 || table, "mode {sw}");
                 if game_record_proven(sw, el) {
@@ -1688,7 +1792,7 @@ mod tests {
         // An explicit input that names none still refuses by name (only `new` takes one).
         assert_eq!(NativeLayout::new(&desc(25, 56, 64, 64, 1), Pipes::Unproven).unwrap_err().name(), "detile_pipes_unproven");
         // A mode with no table, an unknown format and a pipe index past the tables keep their own names.
-        assert_eq!(NativeLayout::for_game(&desc(23, 56, 64, 64, 1)).unwrap_err().name(), "detile_mode_unmapped");
+        assert_eq!(NativeLayout::for_game(&desc(23, 56, 64, 64, 1)).unwrap_err().name(), "swizzle_mode_not_on_chip");
         assert_eq!(NativeLayout::for_game(&desc(25, 72, 64, 64, 1)).unwrap_err().name(), "detile_format_unmapped");
         assert_eq!(NativeLayout::new(&desc(25, 56, 64, 64, 1), Pipes::NonRbPlus { pipes_log2: 7 }).unwrap_err().name(), "detile_pipe_index_unmapped");
     }
@@ -1884,8 +1988,8 @@ mod tests {
                 let why = format!("mode {sw} elem {el}");
                 if !table {
                     // 3, 4, 7, 8, 11, 12..=16, 19, 20, 23 and 28..=31: no pattern table, so no layout.
-                    assert_eq!(one.unwrap_err().name(), "detile_mode_unmapped", "{why}");
-                    assert_eq!(many.unwrap_err().name(), "detile_mode_unmapped", "{why}");
+                    assert_eq!(one.unwrap_err().name(), "swizzle_mode_not_on_chip", "{why}");
+                    assert_eq!(many.unwrap_err().name(), "swizzle_mode_not_on_chip", "{why}");
                 } else {
                     // 1, 2, 5, 6, 9, 10 (no pipe input) and every XOR mode with a table (17, 18, 21, 22, 24 to 27) at every size: the console's one
                     // pipe input (`game_pipes`), the full-coordinate rule, and for the 256 B modes addrlib's micro-tiled chain.
@@ -1940,6 +2044,183 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// addrlib's `Lib::ComputeOffsetFromSwizzlePattern` over the four 16-bit fields of the pattern, written out bit by bit (the test oracle
+    /// for the table-driven layouts).
+    fn oracle(p: &[u64; 20], bits: u32, x: u32, y: u32, z: u32, s: u32) -> u32 {
+        let par = |v: u32, m: u64, f: u32| (v & ((m >> (16 * f)) & 0xFFFF) as u32).count_ones() & 1;
+        (0..bits).fold(0, |o, i| {
+            let b = p[i as usize];
+            o | ((par(x, b, 0) ^ par(y, b, 1) ^ par(z, b, 2) ^ par(s, b, 3)) << i)
+        })
+    }
+
+    /// Rule: which swizzle modes the chip offers (`Gfx10Rsrc2dSwModeMask`, VAR modes need the RB+ block size). Every value of the 5-bit
+    /// field and 32 up has a verdict: laid out, or `swizzle_mode_not_on_chip`; a pattern, a 2D layout and a volume layout agree.
+    #[test]
+    fn every_value_of_the_swizzle_mode_field_is_laid_out_or_not_on_chip() {
+        const ON_CHIP: [u32; 15] = [0, 1, 2, 5, 6, 9, 10, 17, 18, 21, 22, 24, 25, 26, 27];
+        const VOLUME: [u32; 8] = [5, 9, 17, 21, 24, 25, 26, 27];
+        for sw in 0..64u32 {
+            let on = ON_CHIP.contains(&sw);
+            assert_eq!(on_chip_2d(sw), on, "mode {sw}");
+            let mut d = desc(sw, 56, 64, 64, 1);
+            d.linear_pitch = Some(64);
+            match NativeLayout::for_game(&d) {
+                Ok(_) => assert!(on, "mode {sw}"),
+                Err(e) => {
+                    assert!(!on, "mode {sw}: {e}");
+                    assert_eq!(e.name(), "swizzle_mode_not_on_chip", "mode {sw}");
+                }
+            }
+            if sw != 0 {
+                assert_eq!(pattern(sw, 2, GAME_PIPES).is_ok(), on, "mode {sw}");
+            }
+            assert_eq!(volume_mode(sw), VOLUME.contains(&sw), "mode {sw}");
+            assert_eq!(on_chip_3d(sw), sw == 0 || VOLUME.contains(&sw), "mode {sw}");
+            let v = NativeLayout::for_game_3d(&SurfaceDesc { slices: 5, ..desc(sw, 56, 64, 64, 1) });
+            match (volume_mode(sw), sw) {
+                (true, _) => assert!(v.is_ok(), "volume mode {sw}"),
+                (false, 0) => assert_eq!(v.unwrap_err(), Refusal::ThickUnmodeled),
+                (false, _) => assert_eq!(v.unwrap_err().name(), "swizzle_mode_not_on_chip", "volume mode {sw}"),
+            }
+            // The VAR modes (28, 31) and the reserved ones have no fixed block, so no 2D layout and no multisampled one.
+            if !on {
+                assert_eq!(MsaaLayout::for_game(&desc(sw, 56, 64, 64, 1), 4).unwrap_err().name(), "swizzle_mode_not_on_chip", "mode {sw}");
+            }
+        }
+    }
+
+    /// Rule: volumes (`ComputeSurfaceInfoMacroTiled`, `ComputeSurfaceAddrFromCoordMacroTiled`): every volume mode at every element size takes the
+    /// block of addrlib, a bijection of one block onto 2^block_log2 bytes, and the address of `oracle` (the pattern bit by bit, full
+    /// coordinates), over coordinates that include the bits above the block.
+    #[test]
+    fn every_volume_mode_and_element_size_lays_out_by_the_addrlib_equation() {
+        // Block log2 (w, h, d) by element size: `Block1K_3d` grown by `ComputeThickBlockDimension` (64 KiB: 2 bits each way; 4 KiB:
+        // the 2 extra bits go to height and depth) and the thin 2D block (`ComputeThinBlockDimension`, one sample, depth 1).
+        const THICK_64K: [(u32, u32, u32); 5] = [(6, 5, 5), (5, 5, 5), (5, 5, 4), (5, 4, 4), (4, 4, 4)];
+        const THICK_4K: [(u32, u32, u32); 5] = [(4, 4, 4), (3, 4, 4), (3, 4, 3), (3, 3, 3), (2, 3, 3)];
+        const THIN_64K: [(u32, u32, u32); 5] = [(8, 8, 0), (8, 7, 0), (7, 7, 0), (7, 6, 0), (6, 6, 0)];
+        for sw in [5u32, 9, 17, 21, 24, 25, 26, 27] {
+            for el in 0..5usize {
+                let why = format!("mode {sw} elem {el}");
+                let (block_bits, want) = match sw {
+                    5 | 21 => (12, THICK_4K[el]),
+                    24 | 27 => (16, THIN_64K[el]),
+                    _ => (16, THICK_64K[el]),
+                };
+                assert_eq!(volume_block_log2(sw, el as u32), Some(want), "{why}");
+                assert_eq!(want.0 + want.1 + want.2 + el as u32, block_bits, "{why}: the block holds exactly 2^block_log2 bytes");
+                let (w, h, d) = (70u32, 45u32, 21u32);
+                let l = NativeLayout::for_game_3d(&SurfaceDesc { sw_mode: sw, format: FMT_BY_LOG2[el], width: w, height: h, levels: 1, slices: d, linear_pitch: None }).unwrap_or_else(|e| panic!("{why}: {e}"));
+                let t = l.thick.as_ref().unwrap();
+                assert_eq!((l.block_w, l.block_h, t.block_d), (1 << want.0, 1 << want.1, 1 << want.2), "{why}");
+                assert_eq!(l.block_log2, block_bits, "{why}");
+                let p = {
+                    let (_, _, nonrb, rb) = volume_tables(sw).unwrap();
+                    row_pattern(nonrb, rb, is_xor(sw), el as u32, GAME_PIPES).unwrap()
+                };
+                // The pattern reaches exactly the block: one block's coordinates map onto 0..2^block_log2 once each.
+                let mut seen = vec![false; 1 << (block_bits - el as u32)];
+                for z in 0..t.block_d {
+                    for y in 0..l.block_h {
+                        for x in 0..l.block_w {
+                            let o = oracle(&p, block_bits, x, y, z, 0) as usize;
+                            assert_eq!(o & ((1 << el) - 1), 0, "{why}: an element starts on its own size");
+                            assert!(!std::mem::replace(&mut seen[o >> el], true), "{why}: ({x},{y},{z}) collides");
+                            assert_eq!(l.offset_3d(x, y, z), o as u64, "{why}: ({x},{y},{z})");
+                        }
+                    }
+                }
+                assert!(seen.iter().all(|&b| b), "{why}: every element slot of the block is used");
+                // Coordinates of several blocks, above-block bits included.
+                let m = &l.mips[0];
+                let blocks_per_row = u64::from(m.pitch / l.block_w);
+                let slab = u64::from(m.pitch) * u64::from(m.padded_height) * u64::from(t.block_d) << el;
+                for z in (0..t.padded_depth).step_by(3) {
+                    for y in (0..m.padded_height).step_by(5) {
+                        for x in (0..m.pitch).step_by(7) {
+                            let blk = (u64::from(y / l.block_h) * blocks_per_row + u64::from(x / l.block_w)) << block_bits;
+                            let want = u64::from(z / t.block_d) * slab + blk + u64::from(oracle(&p, block_bits, x, y, z, 0));
+                            assert_eq!(l.offset_3d(x, y, z), want, "{why}: ({x},{y},{z})");
+                        }
+                    }
+                }
+                assert_eq!(l.slice_size, u64::from(m.pitch) * u64::from(m.padded_height) * u64::from(t.padded_depth) << el, "{why}");
+                // The volume reads back through its own addresses.
+                let e = 1usize << el;
+                let src = noise(l.slice_size as usize, sw as usize + el);
+                let mut out = vec![0u8; w as usize * h as usize * d as usize * e];
+                l.detile_volume_into(&src, &mut out);
+                for (x, y, z) in [(0u32, 0u32, 0u32), (w - 1, h - 1, d - 1), (33, 17, 11), (69, 0, 20), (1, 44, 1)] {
+                    let o = l.offset_3d(x, y, z) as usize;
+                    let at = ((z as usize * h as usize + y as usize) * w as usize + x as usize) * e;
+                    assert_eq!(out[at..at + e], src[o..o + e], "{why}: ({x},{y},{z})");
+                }
+            }
+        }
+    }
+
+    /// Rule: a thin volume (Z_X 24, R_X 27: `HwlIsThick` is false) is `sliceSize * slice` apart 2D slices with the pattern's slice bits: it
+    /// addresses exactly the element of the same 2D array layout (`for_game`), and the thick modes (5, 21) are no array (a thick slab differs).
+    #[test]
+    fn a_thin_volume_is_the_array_of_the_2d_layout() {
+        for sw in [24u32, 27] {
+            for el in 0..5usize {
+                let d = SurfaceDesc { sw_mode: sw, format: FMT_BY_LOG2[el], width: 150, height: 90, levels: 1, slices: 9, linear_pitch: None };
+                let vol = NativeLayout::for_game_3d(&d).unwrap();
+                let arr = NativeLayout::for_game(&d).unwrap();
+                assert_eq!(vol.thick.as_ref().unwrap().block_d, 1);
+                assert_eq!(vol.slice_size, arr.size(9), "mode {sw} elem {el}");
+                for z in 0..9 {
+                    for (x, y) in [(0u32, 0u32), (149, 89), (77, 33), (128, 64), (3, 70)] {
+                        assert_eq!(vol.offset_3d(x, y, z), arr.offset(0, z, x, y), "mode {sw} elem {el} ({x},{y},{z})");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Must change nothing: the mode 9 volume (the one the game's volumes use) keeps its geometry and addresses through the generalised builder.
+    #[test]
+    fn the_mode_9_volume_is_what_it_was() {
+        let l = NativeLayout::for_game_3d(&SurfaceDesc { sw_mode: 9, format: 56, width: 64, height: 64, levels: 1, slices: 32, linear_pitch: None }).unwrap();
+        assert_eq!((l.block_w, l.block_h, l.thick.as_ref().unwrap().block_d, l.block_log2), (32, 32, 16, 16));
+        assert_eq!(l.offset_3d(0, 0, 0), 0);
+        assert_eq!(l.offset_3d(32, 0, 0), 0x1_0000);
+        assert_eq!(l.offset_3d(0, 32, 0), 2 * 0x1_0000);
+        assert_eq!(l.offset_3d(0, 0, 16), 64 * 64 * 16 * 4);
+        // The 64 KiB S pattern has no bit above the block, and no pipe input is read.
+        for el in 0..5u32 {
+            let a = row_pattern(t::GFX10_SW_64K_S3_PATINFO, t::GFX10_SW_64K_S3_RBPLUS_PATINFO, false, el, GAME_PIPES).unwrap();
+            let b = row_pattern(t::GFX10_SW_64K_S3_PATINFO, t::GFX10_SW_64K_S3_RBPLUS_PATINFO, false, el, Pipes::Unproven).unwrap();
+            assert_eq!(a, b);
+        }
+    }
+
+    /// Rule: the MSAA tables and the one-sample tables are the same data set: `pattern_aa` at 0 is `pattern`, every table has the rows of its
+    /// layout (7 groups of 5 for the non-RB+, 15 of 5 for the RB+), and a table of `F` fragments uses exactly `log2 F` sample bits.
+    #[test]
+    fn the_msaa_pattern_tables_have_their_rows_and_use_the_sample_field_by_the_fragment_count() {
+        for sw in [24u32, 27] {
+            for el in 0..5u32 {
+                assert_eq!(pattern_aa(sw, el, GAME_PIPES, 0), pattern(sw, el, GAME_PIPES));
+                for fl in 1..=3u32 {
+                    let (nonrb, rb) = tables_aa(sw, fl).unwrap();
+                    assert_eq!((nonrb.len(), rb.len()), (35, 75), "mode {sw} frags {}", 1 << fl);
+                    for px in [GAME_PIPES, Pipes::NonRbPlus { pipes_log2: 0 }, Pipes::NonRbPlus { pipes_log2: 6 }, Pipes::RbPlus { group: 0 }, Pipes::RbPlus { group: 14 }] {
+                        let p = pattern_aa(sw, el, px, fl).unwrap();
+                        let used = p[..16].iter().fold(0u32, |m, b| m | (b >> 48) as u32);
+                        assert_eq!(used, (1 << fl) - 1, "mode {sw} elem {el} frags {} pipes {px:?}: the sample bits", 1 << fl);
+                    }
+                }
+            }
+        }
+        // Only Z_X and R_X have them; frags past 8 and a non-MSAA mode are `detile_msaa_unmodeled`.
+        assert_eq!(pattern_aa(25, 2, GAME_PIPES, 1).unwrap_err(), Refusal::MsaaUnmodeled);
+        assert_eq!(pattern_aa(27, 2, GAME_PIPES, 4).unwrap_err(), Refusal::MsaaUnmodeled);
+        assert_eq!(Refusal::MsaaUnmodeled.name(), "detile_msaa_unmodeled");
     }
 
     /// FNV-1a over a layout: sizes, every mip's geometry, and the offset of a strided grid of elements of every mip.

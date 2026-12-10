@@ -273,11 +273,13 @@ fn a_volume_is_sized_by_the_thick_block_of_the_address_library() {
     assert_eq!(texture_bytes(&volume(0x1000_0000, 4, 9)), Ok(GuestRange { base: 0x1000_0000, len: 256 * 256 * 16 * 4 }));
     assert_eq!(texture_bytes(&volume(0x1000_0000, 16, 9)), Ok(GuestRange { base: 0x1000_0000, len: 256 * 256 * 16 * 4 }));
     assert_eq!(texture_bytes(&volume(0x1000_0000, 17, 9)), Ok(GuestRange { base: 0x1000_0000, len: 256 * 256 * 32 * 4 }));
-    // The 4 KiB S mode has the same rule but is not covered.
-    assert_eq!(texture_bytes(&volume(0x1000_0000, 4, 5)), Err(name::TEXTURE_3D_MODE));
-    // Every other mode, a second level and a missing base are refused by name.
-    assert_eq!(texture_bytes(&volume(0x1000_0000, 4, 25)), Err(name::TEXTURE_3D_MODE));
-    assert_eq!(texture_bytes(&volume(0x1000_0000, 4, 27)), Err(name::TEXTURE_3D_MODE));
+    // The 4 KiB S mode (5) has the same rule with a 4 KiB block: 8x16x8 elements of 4 bytes, so 4 slices round up to 8. The XOR S mode
+    // (25) has the 64 KiB block of mode 9; the thin Z_X and R_X modes (24, 27) the 2D block of 128x128 elements with a depth of 1.
+    assert_eq!(texture_bytes(&volume(0x1000_0000, 4, 5)), Ok(GuestRange { base: 0x1000_0000, len: 256 * 256 * 8 * 4 }));
+    assert_eq!(texture_bytes(&volume(0x1000_0000, 4, 25)), Ok(GuestRange { base: 0x1000_0000, len: 256 * 256 * 16 * 4 }));
+    assert_eq!(texture_bytes(&volume(0x1000_0000, 4, 27)), Ok(GuestRange { base: 0x1000_0000, len: 256 * 256 * 4 * 4 }));
+    // A 2D-only mode, a second level and a missing base are refused by name.
+    assert_eq!(texture_bytes(&volume(0x1000_0000, 4, 6)), Err(name::TEXTURE_3D_MODE));
     let mut two = volume(0x1000_0000, 4, 9);
     two[5] |= 1 << 4;
     assert_eq!(texture_bytes(&two), Err(name::TEXTURE_3D_MIPS));
@@ -289,7 +291,8 @@ fn a_volume_is_sized_by_the_thick_block_of_the_address_library() {
     let s = texture_spec(&volume(0x1000_0000, 4, 9)).unwrap();
     assert_eq!((s.dim, s.depth, s.layers, s.view_layers), (Dim::D3, 4, 1, 1));
     assert_eq!(s.layout.as_ref().unwrap().slice_size, 256 * 256 * 16 * 4);
-    assert_eq!(texture_spec(&volume(0x1000_0000, 4, 5)).unwrap_err(), name::TEXTURE_3D_MODE);
+    assert_eq!(texture_spec(&volume(0x1000_0000, 4, 6)).unwrap_err(), name::TEXTURE_3D_MODE);
+    assert_eq!(texture_spec(&volume(0x1000_0000, 4, 5)).unwrap().layout.unwrap().slice_size, 256 * 256 * 8 * 4);
     assert_eq!(texture_spec(&two).unwrap_err(), name::TEXTURE_3D_MIPS);
     assert_eq!(texture_spec(&based).unwrap_err(), name::TEXTURE_3D_MIPS);
 }
@@ -316,8 +319,13 @@ fn the_thick_layout_is_sized_as_texture_3d_bytes_sizes_it() {
 #[test]
 fn the_thick_layout_refuses_what_it_does_not_model() {
     let d = |sw, levels, fmt| SurfaceDesc { sw_mode: sw, format: fmt, width: 40, height: 23, levels, slices: 9, linear_pitch: None };
-    assert_eq!(NativeLayout::for_game_3d(&d(5, 1, 56)).unwrap_err(), Refusal::ThickUnmodeled);
-    assert_eq!(NativeLayout::for_game_3d(&d(25, 1, 56)).unwrap_err(), Refusal::ThickUnmodeled);
+    // Linear and more than one level stay refused as thick; a mode the 3D mask does not hold is not on the chip for a volume; the other
+    // thick modes (5, 25) are laid out now (`detile::for_game_3d`, one test per mode in detile.rs).
+    assert_eq!(NativeLayout::for_game_3d(&d(0, 1, 56)).unwrap_err(), Refusal::ThickUnmodeled);
+    assert_eq!(NativeLayout::for_game_3d(&d(1, 1, 56)).unwrap_err(), Refusal::SwizzleModeNotOnChip);
+    assert_eq!(NativeLayout::for_game_3d(&d(23, 1, 56)).unwrap_err(), Refusal::SwizzleModeNotOnChip);
+    assert!(NativeLayout::for_game_3d(&d(5, 1, 56)).is_ok());
+    assert!(NativeLayout::for_game_3d(&d(25, 1, 56)).is_ok());
     assert_eq!(NativeLayout::for_game_3d(&d(9, 2, 56)).unwrap_err(), Refusal::ThickUnmodeled);
     // A block format (BC1) is refused by the T# decode before it gets here, and by the layout.
     assert_eq!(texture_spec(&volume_of(0x1000_0000, (8, 8, 8), 169)).unwrap_err(), name::TEXTURE_3D_MIPS);
@@ -799,7 +807,7 @@ fn r5_one_d_and_msaa_types_are_refused_by_name_whatever_the_last_level_holds() {
 fn r5_a_3d_t_sharp_is_refused_by_name_unless_it_is_the_modelled_volume() {
     let vol = volume_of(0x1000_0000, (8, 8, 8), 56);
     assert_eq!(texture_spec(&vol).unwrap().dim, Dim::D3);
-    for mode in (0..32u32).filter(|m| *m != 9) {
+    for mode in (0..32u32).filter(|m| !crate::gpu::native_frame::detile::volume_mode(*m)) {
         let mut w = vol;
         w[3] = (w[3] & !(0x1f << 20)) | (mode << 20);
         assert_eq!(texture_spec(&w).unwrap_err(), name::TEXTURE_3D_MODE, "mode {mode}");

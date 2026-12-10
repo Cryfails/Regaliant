@@ -29,6 +29,10 @@ pub(in crate::gpu::native_pass) const MIN_LOD: &str = "rres_texture_min_lod";
 pub(in crate::gpu::native_pass) const TYPE: &str = "rres_texture_type";
 /// The T# format has no Vulkan format.
 pub(in crate::gpu::native_pass) const FORMAT: &str = "rres_texture_format";
+/// The T# swizzle mode is one the chip does not offer for the resource (`detile::on_chip_2d`, `detile::on_chip_3d`): AMD addrlib's
+/// `Gfx10Lib::ValidateSwModeParams` accepts a 2D resource only in `Gfx10Rsrc2dSwModeMask` and a 3D one only in `Gfx10Rsrc3dSwModeMask`,
+/// and the VAR modes need the RB+ block size the console's library does not have. The name is `detile::Refusal::SwizzleModeNotOnChip`'s.
+pub(in crate::gpu::native_pass) const SWIZZLE_MODE_NOT_ON_CHIP: &str = "swizzle_mode_not_on_chip";
 
 /// One named refusal, with the field the row prints and, for unmapped words, the offending bits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,11 +92,12 @@ pub(in crate::gpu::native_pass) fn decode(words: &[u32]) -> Result<TextureDecode
     }
     let dim = ImageDim::from_type(t.ty, t.depth).ok_or(TextureRefusal { name: TYPE, field: "type", bits: t.ty })?;
     let format = images::vk_format(t.format).ok_or(TextureRefusal { name: FORMAT, field: "format", bits: u32::from(t.format) })?;
-    // An XOR mode (16 to 27) takes the chip's one pipe input like every other (`detile::game_pipes`: addrlib selects one pattern table per
-    // device), so its layout is `NativeLayout::for_game`'s whenever the mode has a pattern table (17, 18, 21, 22, 24 to 27).
-    // Swizzle modes the layout code has no table for (12 to 15, 16, 19, 20, 23, 28 to 31) are not guessed.
-    if !(matches!(t.sw_mode, 0..=11) || (detile::is_xor(t.sw_mode) && detile::has_layout(t.sw_mode))) {
-        return refuse(WORDS_UNMAPPED, "sw_mode", t.sw_mode);
+    // A mode the chip offers for this resource is taken: linear and the 14 thin modes (`detile::on_chip_2d`) for a surface, linear and the
+    // modes of `detile::on_chip_3d` for a volume (type 10). An XOR mode takes the chip's one pipe input (`detile::game_pipes`: addrlib selects
+    // one pattern table per device). Every other value of the field is addrlib's own refusal, named here and never guessed.
+    let on_chip = if t.ty == 10 { detile::on_chip_3d(t.sw_mode) } else { detile::on_chip_2d(t.sw_mode) };
+    if !on_chip {
+        return refuse(SWIZZLE_MODE_NOT_ON_CHIP, "sw_mode", t.sw_mode);
     }
     if t.last_level < t.base_level {
         return refuse(WORDS_UNMAPPED, "last_level_below_base", t.last_level);
@@ -176,28 +181,42 @@ mod tests {
     }
 
     #[test]
-    fn rres_texture_xor_modes_take_the_chip_wide_layout_and_unmapped_modes_stay_named() {
-        let at = |sw: u32| with(3, (good()[3] & !(0x1f << 20)) | (sw << 20));
-        // Every XOR mode with a pattern table is taken (it was `rres_texture_xor_unproven`), and the layout the decode names it for exists
-        // at every element size of the T# FORMAT table's 1 to 16 byte formats.
-        for sw in 16u32..=27 {
-            let has = detile::has_layout(sw);
-            assert_eq!(decode(&at(sw)).is_ok(), has, "mode {sw}");
-            if has {
-                for fmt in [1u16, 14, 56, 64, 77] {
-                    let d = detile::SurfaceDesc { sw_mode: sw, format: fmt, width: 64, height: 32, levels: 1, slices: 1, linear_pitch: None };
-                    assert!(detile::NativeLayout::for_game(&d).is_ok(), "mode {sw} format {fmt}");
+    fn rres_texture_every_value_of_the_swizzle_mode_field_is_taken_or_named() {
+        let at = |sw: u32, ty: u32| with(3, (good()[3] & !(0x1f << 20) & 0x0fff_ffff) | (sw << 20) | (ty << 28));
+        // A surface (type 9, 2D): the modes the chip offers (linear and the 14 of `MAPPED_MODES`) are taken, and each XOR mode's layout exists at
+        // every element size of the T# FORMAT table's 1 to 16 byte formats.
+        for sw in 0u32..32 {
+            let on_chip = sw == 0 || detile::MAPPED_MODES.contains(&sw);
+            assert_eq!(detile::on_chip_2d(sw), on_chip, "mode {sw}");
+            if on_chip {
+                assert!(decode(&at(sw, 9)).is_ok(), "mode {sw}");
+                if sw != 0 {
+                    for fmt in [1u16, 14, 56, 64, 77] {
+                        let d = detile::SurfaceDesc { sw_mode: sw, format: fmt, width: 64, height: 32, levels: 1, slices: 1, linear_pitch: None };
+                        assert!(detile::NativeLayout::for_game(&d).is_ok(), "mode {sw} format {fmt}");
+                    }
                 }
             } else {
-                assert_eq!(refusal(&at(sw)), (WORDS_UNMAPPED, "sw_mode"), "mode {sw}");
+                // 3, 4, 7, 8, 11 (they were taken by the old rule and refused later as no layout), 12 to 16, 19, 20, 23 and 28 to 31.
+                assert_eq!(refusal(&at(sw, 9)), (SWIZZLE_MODE_NOT_ON_CHIP, "sw_mode"), "mode {sw}");
+                assert_eq!(decode(&at(sw, 9)).unwrap_err().bits, sw, "mode {sw}");
             }
         }
-        // The modes the old rule took stay taken (0 to 11), and the layout code has no table for these: named, not guessed.
-        for sw in 0u32..=11 {
-            assert!(decode(&at(sw)).is_ok(), "mode {sw}");
+        // A volume (type 10): linear and the modes of the 3D mask; a 2D-only mode (1, 2, 6, 10, 18, 22) is named, and the answer matches what
+        // `for_game_3d` lays out (linear is the decode's own, the layout refuses it by its own name).
+        for sw in 0u32..32 {
+            let on_chip = sw == 0 || detile::volume_mode(sw);
+            assert_eq!(detile::on_chip_3d(sw), on_chip, "mode {sw}");
+            assert_eq!(decode(&at(sw, 10)).is_ok(), on_chip, "volume mode {sw}");
+            if !on_chip {
+                assert_eq!(refusal(&at(sw, 10)), (SWIZZLE_MODE_NOT_ON_CHIP, "sw_mode"), "volume mode {sw}");
+            }
         }
-        for sw in [12u32, 13, 14, 15, 28, 29, 30, 31] {
-            assert_eq!(refusal(&at(sw)), (WORDS_UNMAPPED, "sw_mode"), "mode {sw}");
+        for sw in [5u32, 9, 17, 21, 24, 25, 26, 27] {
+            assert!(detile::volume_mode(sw), "mode {sw}");
+        }
+        for sw in [1u32, 2, 6, 10, 18, 22] {
+            assert!(!detile::volume_mode(sw) && detile::on_chip_2d(sw), "mode {sw}");
         }
     }
 

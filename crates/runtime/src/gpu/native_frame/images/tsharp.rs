@@ -446,9 +446,9 @@ pub(super) fn texture_spec_levels(words: &[u32; 8], lax: bool, all_levels: bool,
         return Err(name::IMAGE_VIEW_FORMS_DIFFER);
     }
     if dim == Dim::D3 {
-        // The same refusals as `texture_3d_bytes`: the 64 KiB S mode (9) and one level. (The T#'s SRV or UAV bit, w5 bit 0,
+        // The same refusals as `texture_3d_bytes`: a mode `detile::volume_mode` lays out and one level. (The T#'s SRV or UAV bit, w5 bit 0,
         // is an unread bit here, so only a shader resource view reaches this point, where the ISA says "base_array ignored".)
-        if t.sw_mode != 9 {
+        if !super::detile::volume_mode(t.sw_mode) {
             return Err(name::TEXTURE_3D_MODE);
         }
         if (if t.max_mip > 0 { t.max_mip + 1 } else { t.last_level + 1 }) != 1 || t.base_level != 0 {
@@ -514,22 +514,19 @@ pub fn texture_write_bytes(words: &[u32; 8]) -> Result<super::compute::GuestRang
     }
 }
 
-/// A 3D volume's memory (single level, thick standard swizzle), from AMD's address library
-/// (`Lib::ComputeThickBlockDimension`, `Gfx10Lib::ComputeSurfaceInfoMacroTiled`): the block is `Block1K_3d[element]`
-/// grown evenly over width, height and depth (the odd bit to depth first, then height); the pitch and height round up
-/// to the block, the depth to the block's slices, and the surface is pitch x height x slices elements. Any other mode,
+/// A 3D volume's memory (single level), from AMD's address library (`Lib::ComputeBlockDimensionForSurf`, `Gfx10Lib::ComputeSurfaceInfoMacroTiled`):
+/// a thick mode (5, 9, 17, 21, 25, 26) has the block `Block1K_3d[element]` grown evenly over width, height and depth (the odd bit to depth
+/// first, then height), a thin mode (24, 27) the 2D block with depth 1 (`detile::volume_block_log2`); the pitch and height round up to the
+/// block, the depth to the block's slices, and the surface is pitch x height x slices elements. Any other mode (`volume_mode`),
 /// more than one level, or an element that is not 1 to 16 plain bytes is refused by name.
 fn texture_3d_bytes(words: &[u32; 8]) -> Result<super::compute::GuestRange, &'static str> {
     let t = Tsharp::decode(words);
     if t.base == 0 {
         return Err(name::TEXTURE_BASE);
     }
-    // 64 KiB S (9): the thick standard mode of the 64 KiB block (the one the game's volumes are in); the 4 KiB, the
-    // transposed and the XOR variants have the same sizing rule but are not covered here.
-    let block_log2 = match t.sw_mode {
-        9 => 16,
-        _ => return Err(name::TEXTURE_3D_MODE),
-    };
+    if !super::detile::volume_mode(t.sw_mode) {
+        return Err(name::TEXTURE_3D_MODE);
+    }
     // One level: the same rule the 2D decode reads the level count by (T# MAX_MIP, else the last level).
     let levels = if t.max_mip > 0 { t.max_mip + 1 } else { t.last_level + 1 };
     if levels != 1 || t.base_level != 0 {
@@ -539,11 +536,8 @@ fn texture_3d_bytes(words: &[u32; 8]) -> Result<super::compute::GuestRange, &'st
     if block {
         return Err(name::TEXTURE_3D_MIPS);
     }
-    const BLOCK_1K_3D: [(u32, u32, u32); 5] = [(16, 8, 8), (8, 8, 8), (8, 8, 4), (8, 4, 4), (4, 4, 4)];
-    let (w0, h0, d0) = BLOCK_1K_3D[elem_log2 as usize];
-    let in_1k = block_log2 - 10;
-    let (avg, rest) = (in_1k / 3, in_1k % 3);
-    let (bw, bh, bd) = (w0 << avg, h0 << (avg + rest / 2), d0 << (avg + u32::from(rest != 0)));
+    let (lw, lh, ld) = super::detile::volume_block_log2(t.sw_mode, elem_log2).ok_or(name::TEXTURE_3D_MODE)?;
+    let (bw, bh, bd) = (1u32 << lw, 1u32 << lh, 1u32 << ld);
     let (pitch, height, slices) = (u64::from(t.width.next_multiple_of(bw)), u64::from(t.height.next_multiple_of(bh)), u64::from(t.depth.next_multiple_of(bd)));
     let len = pitch.checked_mul(height).and_then(|v| v.checked_mul(slices)).and_then(|v| v.checked_mul(1 << elem_log2)).ok_or("extent_overflow")?;
     Ok(super::compute::GuestRange { base: t.base, len })

@@ -22,7 +22,8 @@
 //! recorded dispatch: one emptiness test, or one lookup. No GPU work: the copy that would have been recorded is not.
 //!
 //! The compression flag (`Entry::dcc`): a T# with `Compression Enable` (T# word 6 bit 21, RDNA2 ISA Table 45; `tsharp::DCC_ENABLE`) or a colour or
-//! depth target with DCC or HTILE on (`TargetSpec::compressed`) marks the surface for its whole life. `Entry::metadata` is the frame-start hole and
+//! depth target with DCC or HTILE on (`TargetSpec::compressed`) marks the corresponding colour or depth surface for its whole life.
+//! A mapped stencil plane takes its compression state from the target bind. `Entry::metadata` is the frame-start hole and
 //! a surface whose start is proven or saved has none: its owed cells were uploaded as plain texels with no check that the keys say plain. With the
 //! flag they are refused by `image_guest_bytes_compressed` unless P1 drops them (rule P2: bytes of a compressed surface are never taken for its
 //! texels without a proof that its keys are plain, and none is made here).
@@ -88,9 +89,23 @@ impl NativeImages {
         if !on {
             return;
         }
-        let base = self.canon(base);
         if let Some(e) = self.surfaces.get_mut(&base) {
             e.dcc = true;
         }
+    }
+
+    /// Validate a stencil-plane T# and note compression of other held textures before their first refill check.
+    /// Mesa gfx10-rsrc.json, SQ_IMG_RSRC_WORD6_gfx103, names bit 21 "COMPRESSION_EN". The target bind already tracks which
+    /// aspects HTILE carries. A stencil descriptor cannot set the colour or depth entry's compression flag.
+    pub(super) fn note_texture_compression(&mut self, tsharp: &[u32; 8]) -> Result<(), &'static str> {
+        if tsharp[6] & DCC_ENABLE == 0 {
+            return Ok(());
+        }
+        let base = Tsharp::decode(tsharp).base;
+        if let Some(e) = self.stencil_of.get(&base).and_then(|depth| self.surfaces.get(depth)) {
+            return if e.stencil_tiled { Ok(()) } else { Err(name::TEXTURE_STENCIL_COMPRESSION_ON_PLAIN_PLANE) };
+        }
+        self.note_compression(base, true);
+        Ok(())
     }
 }

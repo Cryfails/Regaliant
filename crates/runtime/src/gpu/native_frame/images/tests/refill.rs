@@ -856,6 +856,54 @@ fn a_stencil_plane_a_slot_views_is_refused_by_name_before_any_command_unless_the
 }
 
 #[test]
+fn refill_slots_accepts_a_plain_stencil_plane_cleared_under_depth_htile() {
+    let (mut s, a) = depth_with_plane();
+    let (mut sink, mut rec) = (Sink, NoteRecorder::default());
+    let stencil = view_of(BASE, (0, 1), (0, 1), vk::ImageAspectFlags::STENCIL);
+    let e = s.surfaces.get_mut(&BASE).unwrap();
+    e.pending = vec![name::TARGET_HTILE.to_string(), name::TARGET_STENCIL.to_string()];
+    e.created_holes = true;
+    s.note_compression(BASE, true);
+    write(&mut s, &a, PLANE, PLANE + 0x1000);
+    assert!(s.refill_views_owed_for_test(&[stencil]));
+    let clear = s.fill_stencil_planes(PLANE, PLANE + 0x1000);
+    assert_eq!(clear, vec![BASE]);
+    // Apply the provenance update made by clear_stencil_plane after the Vulkan clear is recorded.
+    s.surfaces.get_mut(&BASE).unwrap().note_stencil_fill(0xa5);
+    assert_eq!(s.surfaces[&BASE].pending, vec![name::TARGET_HTILE.to_string()]);
+    assert_eq!(s.refill_for_views(&mut Io { arena: &a, rec: &mut rec, holes: &mut sink }, &[stencil]), Ok(()));
+    assert!(s.refill.stencil.is_empty());
+    write(&mut s, &a, PLANE + 4, PLANE + 8);
+    assert!(s.fill_stencil_planes(PLANE + 4, PLANE + 8).is_empty());
+    assert_eq!(s.refill_for_views(&mut Io { arena: &a, rec: &mut rec, holes: &mut sink }, &[stencil]), Err(name::IMAGE_PLANE_BUFFER_WRITE));
+    assert!(rec.0.is_empty(), "{:?}", rec.0);
+    done(s);
+}
+
+#[test]
+fn a_stencil_descriptor_cannot_mark_the_depth_entry_compressed() {
+    let (mut s, a) = depth_with_plane();
+    let (mut sink, mut rec) = (Sink, NoteRecorder::default());
+    let plain = plane_t();
+    let mut compressed = plain;
+    compressed[6] |= DCC_ENABLE;
+    assert_eq!(s.note_texture_compression(&plain), Ok(()));
+    for storage in [false, true] {
+        let mut io = Io { arena: &a, rec: &mut rec, holes: &mut sink };
+        assert_eq!(s.texture(&mut io, &compressed, storage), Err(name::TEXTURE_STENCIL_COMPRESSION_ON_PLAIN_PLANE));
+    }
+    assert!(!s.surfaces[&BASE].compressed());
+    s.surfaces.get_mut(&BASE).unwrap().stencil_tiled = true;
+    assert_eq!(s.note_texture_compression(&plain), Ok(()));
+    assert_eq!(s.note_texture_compression(&compressed), Ok(()));
+    assert!(!s.surfaces[&BASE].compressed());
+    s.note_compression(BASE, true);
+    assert!(s.surfaces[&BASE].compressed(), "a depth bind still marks depth HTILE");
+    assert!(rec.0.is_empty(), "{:?}", rec.0);
+    done(s);
+}
+
+#[test]
 fn a_cell_a_slots_view_holds_is_reached_by_the_check_a_cell_it_does_not_hold_is_not() {
     // A depth cell on a device without the extension cannot be refilled: the use is refused by that name, with no command recorded.
     let layout = layout_of(27, 56, 64, 64, 1, 1);

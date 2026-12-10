@@ -139,6 +139,30 @@ fn the_memory_a_surface_covers_counts_every_array_slice_and_names_what_it_cannot
 }
 
 #[test]
+fn a_stencil_fill_must_cover_every_sample_and_layer() {
+    let mut regs = Regs::new();
+    let plane = 0x30_0000;
+    set(&mut regs, 0x28008, 1 << 13);
+    set(&mut regs, 0x2801C, 255 | (255 << 16));
+    set(&mut regs, 0x28048, 0x10_0000 >> 8);
+    set(&mut regs, 0x2804C, (plane >> 8) as u32);
+    for swizzle in [24, 27] {
+        let sinfo = 1 | (swizzle << 4) | (1 << 29);
+        set(&mut regs, 0x28044, sinfo);
+        for log_samples in 0..4 {
+            set(&mut regs, 0x28040, 3 | (log_samples << 2) | (1 << 29));
+            let target = depth_target_spec(&regs).unwrap();
+            let range = stencil_bytes(&target, sinfo, plane).unwrap();
+            assert_eq!(range.len, 2 * 256 * 256 * (1 << log_samples));
+            assert_eq!(target.stencil_fill(&[(plane, plane + range.len - 1, 0x80)], Some(range), 2), None);
+            assert_eq!(target.stencil_fill(&[(plane, plane + range.len, 0x80)], Some(range), 2), Some(0x80));
+        }
+    }
+    let target = depth_target_spec(&regs).unwrap();
+    assert_eq!(stencil_bytes(&target, 1, plane), Err("detile_msaa_unmodeled"));
+}
+
+#[test]
 fn modeled_slice_xor_keeps_the_surface_extent() {
     // An array of 4 slices of 3840x2160 R32_UINT in 64 KiB R_X (mode 27): the layout models the slice XOR, one slice is
     // 0x1fe0000 bytes, the stride of the game's own four fills of it, and no refusal is left to take an extent from.

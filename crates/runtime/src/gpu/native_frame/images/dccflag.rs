@@ -19,27 +19,13 @@
 //! check, not a hole definition: `planes.rs` asks [`Entry::grow_start_hole`], fdccflag5.) `touch`'s `metadata` argument is the use's own registers, not an entry test. The
 //! `no_entry_metadata_test_outside_the_hole_sites` test fails when a metadata test appears anywhere else.
 //!
-//! The same rule covers three more places that took a compressed surface's bytes for texels (fdccflag4): the stencil plane of a depth surface
-//! a whole-plane fill covers ([`NativeImages::fill_stencil_planes`]: a compressed surface's plane is not cleared by the fill, a read of the
-//! plane is then refused by the plane's own stop, `image_plane_buffer_write`, because the recorded fill is a buffer write the image does not
-//! hold), the layers of a surface's first touch in a frame ([`NativeImages::touch_layers`]: a layer of a compressed surface is never
-//! classified from the save's bytes, which are the console's compressed bytes, so the save is not given the win over the image), and the
-//! source test (`only_the_compressed_rule_tests_the_dcc_flag`: no `.dcc` test outside [`Entry::compressed`]).
+//! First touch classifies layers by the same rule ([`NativeImages::touch_layers`]), and growth keeps the flag and names the new layers'
+//! start hole ([`Entry::keep_compression_of`], [`Entry::grow_start_hole`]).
 //!
-//! The last two sites (fdccflag5): the new layers a surface's growth makes ([`Entry::grow_start_hole`]: a grown surface is compressed when the old
-//! one was, by either flag, so its new layers start as a named hole and not as the arena's compressed bytes taken for texels; the flag
-//! lasts the surface life, [`Entry::keep_compression_of`]), and the stencil plane a target bind clears from a fill
-//! ([`NativeImages::bind_stencil_fill`]: a plane of a compressed surface, by the entry or by the bind's own registers, is not cleared; for a
-//! new image the plane stays a named hole, for an existing one the plane stays what it was, and a read of it is refused by the plane's own
-//! stop as at a fill, `image_plane_buffer_write`).
-//!
-//! Cost per texture or storage bind: one test of a T# word; when `Compression Enable` is set, one T# base decode and one lookup (the
-//! lookup `note_compression` already makes). No CPU or GPU work per draw beyond that, nothing is recorded. Cost of the fdccflag4 rules: the
-//! stencil planes are found in the pass over the surfaces a fill already makes (no new pass, no GPU work: a refused plane records one
-//! text line, a clear is not recorded); a first touch classifies the layers once per surface per frame, and a compressed surface skips the
-//! per-layer save-hole lookups (`save_hole`, `locate`) the plain one makes. Cost of the fdccflag5 rules: a growth (once per surface and growth)
-//! tests the two flags it tested one of; a target bind with a plane fill tests two flags and records one text line (deduplicated) when the
-//! plane is not cleared, and a clear it no longer records is one `vkCmdClearDepthStencilImage` saved. No work per draw.
+//! Stencil has its own compression state (`TargetSpec::stencil_tiled`). A whole-plane fill clears a plain stencil plane using the stencil
+//! aspect alone, even when the depth plane uses HTILE. A T# asking for compressed access to a plain stencil plane is refused.
+//! Cost: the stencil fill uses the existing pass over surfaces and one clear per covered plane. A target bind with a fill drops
+//! the depth compression checks. A texture bind with Compression Enable set checks the existing stencil alias once before refill.
 
 use super::*;
 
@@ -70,24 +56,6 @@ impl Entry {
 }
 
 impl NativeImages {
-    /// The stencil byte a target bind clears the plane of the depth surface at `base` to, from the whole-plane fill the bind found (`fill`, from
-    /// `stencil_plane_fill`): none when there is none, and none when the surface is compressed: the entry says so ([`Entry::compressed`], for
-    /// an image already held) or the bind's own registers do (`use_compressed`, the HTILE bit of the bind, also for an image about to be made).
-    /// The fill is a write of the console's bytes over memory a compressed surface holds as metadata, not texels, so the plane is left as it
-    /// was (a new image: a named hole) and a read of it is refused by the plane's own stop. Cost: two flag tests; a line of text when the plane
-    /// is left (deduplicated by `fill_line`).
-    pub(super) fn bind_stencil_fill(&mut self, base: u64, use_compressed: bool, fill: Option<u8>) -> Option<u8> {
-        let byte = fill?;
-        if use_compressed || self.surfaces.get(&base).is_some_and(|e| e.compressed()) {
-            let line = format!("target bind of depth surface {base:#x}: stencil plane fill byte {byte:#04x} not applied ({}); a read of the plane is refused {}", name::IMAGE_GUEST_BYTES_COMPRESSED, name::IMAGE_PLANE_BUFFER_WRITE);
-            self.fill_line(line);
-            return None;
-        }
-        Some(byte)
-    }
-}
-
-impl NativeImages {
     /// The surfaces a fill of the guest memory `lo..hi` clears as texels: used this frame, held whole inside the fill, and not compressed
     /// (a compressed surface's memory holds the console's compressed bytes, which a fill byte is not the texels of). One pass over the
     /// surfaces per fill, as before.
@@ -103,24 +71,13 @@ impl NativeImages {
 }
 
 impl NativeImages {
-    /// The depth surfaces this frame has used whose stencil plane a fill of the guest memory `lo..hi` covers whole, split by what the
-    /// fill is to the plane: `(clear, refused)`. A plane of memory of its own (`stencil_tiled` false: HTILE does not carry it) of a plain
-    /// surface is `clear`: the fill byte is the plane's texels, cleared by a stencil-aspect clear. The plane of a compressed surface
-    /// ([`Entry::compressed`]) is `refused`: its bytes are not taken for texels, the plane stays what it was and a read of it is refused
-    /// `image_plane_buffer_write` (the fill is a recorded buffer write the image does not hold, `stencil_plane_refusal`). A plane HTILE
-    /// carries (`stencil_tiled`) is in neither list, as before. One pass over the surfaces per fill, the one the fill already made.
-    pub(super) fn fill_stencil_planes(&self, lo: u64, hi: u64) -> (Vec<u64>, Vec<u64>) {
-        let (mut clear, mut refused) = (Vec::new(), Vec::new());
-        for (b, e) in &self.surfaces {
-            if e.touched == self.frame_no && e.stencil.is_some_and(|(sb, l)| lo <= sb && sb.saturating_add(l) <= hi) && !e.stencil_tiled {
-                if e.compressed() {
-                    refused.push(*b);
-                } else {
-                    clear.push(*b);
-                }
-            }
-        }
-        (clear, refused)
+    /// Depth images touched this frame with a plain stencil plane wholly inside `lo..hi`.
+    pub(super) fn fill_stencil_planes(&self, lo: u64, hi: u64) -> Vec<u64> {
+        self.surfaces
+            .iter()
+            .filter(|(_, e)| e.touched == self.frame_no && !e.stencil_tiled && e.stencil.is_some_and(|(base, len)| len != 0 && lo <= base && base.saturating_add(len) <= hi))
+            .map(|(base, _)| *base)
+            .collect()
     }
 
     /// What this frame's save says of each layer of the surface `e` at `base`, for its first touch in a frame (`first_touch`). A layer of
@@ -141,18 +98,6 @@ impl NativeImages {
                 None => Layer::Gpu,
             })
             .collect()
-    }
-}
-
-impl NativeImages {
-    /// The T# of a texture or storage use says its compression is on: noted for the surface at its base, before the use's first check.
-    /// A T# without the bit, and a base no surface is held at, change nothing (a surface made by this use is noted after it is made).
-    pub(super) fn note_texture_compression(&mut self, tsharp: &[u32; 8]) {
-        if tsharp[6] & DCC_ENABLE == 0 {
-            return;
-        }
-        let base = Tsharp::decode(tsharp).base;
-        self.note_compression(base, true);
     }
 }
 
@@ -244,7 +189,8 @@ mod tests {
     /// that does not hold a surface whole, or a surface not used this frame, clears none.
     #[test]
     fn a_whole_memory_fill_clears_a_plain_surface_and_no_compressed_one() {
-        let s = store();
+        let mut s = store();
+        s.surfaces.get_mut(&(BASE + STEP)).unwrap().made = Made::Color;
         let all = (BASE, BASE + 4 * STEP);
         assert_eq!(sorted(s.fill_clear_bases(all.0, all.1)), vec![BASE], "only (metadata false, dcc false) is plain");
         assert!(s.fill_clear_bases(BASE + STEP, BASE + 2 * STEP).is_empty(), "the dcc surface with a proven start is not cleared as plain");
@@ -365,43 +311,32 @@ mod tests {
         let mut s = store();
         for i in 0..4u64 {
             let e = s.surfaces.get_mut(&(BASE + i * STEP)).expect("surface");
+            e.made = Made::Depth;
+            e.format = vk::Format::D32_SFLOAT_S8_UINT;
+            e.aspect = vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL;
             e.stencil = Some((PLANE + i * STEP, PLANE_LEN));
             e.stencil_tiled = tiled;
         }
         s
     }
 
-    /// A fill that covers a depth surface's stencil plane whole clears the plane of a plain surface and no compressed one, whichever flag says
-    /// compressed (the frame-start hole, or a use's T# or target registers, with a proven start); the compressed plane is listed as refused and
-    /// a read of it is stopped by the plane's own refusal. Must change nothing: the plain surface is cleared, a plane HTILE carries is in
-    /// neither list, a fill short of the plane clears none, a surface not used this frame is not touched.
+    /// Whole-plane fills select plain stencil planes with every combination of the depth entry's two flags.
     #[test]
-    fn a_whole_plane_fill_clears_the_stencil_of_a_plain_surface_and_no_compressed_one() {
-        let s = store_with_planes(false);
+    fn a_whole_plane_fill_clears_only_plain_stencil_independent_of_depth_compression() {
         let all = (PLANE, PLANE + 4 * STEP);
-        let (clear, refused) = s.fill_stencil_planes(all.0, all.1);
-        assert_eq!(sorted(clear), vec![BASE], "only (metadata false, dcc false) is plain");
-        assert_eq!(sorted(refused), vec![BASE + STEP, BASE + 2 * STEP, BASE + 3 * STEP], "dcc with a proven start, the frame-start hole, both");
-        // One surface at a time: the plane of each.
-        for (i, plain) in [true, false, false, false].into_iter().enumerate() {
-            let at = PLANE + i as u64 * STEP;
-            let (clear, refused) = s.fill_stencil_planes(at, at + PLANE_LEN);
-            assert_eq!((clear.len(), refused.len()), if plain { (1, 0) } else { (0, 1) }, "plane {i}");
+        let mut s = store_with_planes(false);
+        let all_bases: Vec<_> = (0..4).map(|i| BASE + i * STEP).collect();
+        assert_eq!(sorted(s.fill_stencil_planes(all.0, all.1)), all_bases);
+        for i in 0..4 {
+            let at = PLANE + i * STEP;
+            assert_eq!(s.fill_stencil_planes(at, at + PLANE_LEN), vec![BASE + i * STEP]);
+            assert!(s.fill_stencil_planes(at, at + PLANE_LEN - 1).is_empty());
         }
-        let (clear, refused) = s.fill_stencil_planes(PLANE, PLANE + PLANE_LEN - 1);
-        assert!(clear.is_empty() && refused.is_empty(), "a fill short of the plane covers none");
-        // The refusal a read of the skipped plane gets: a recorded buffer write the image does not hold (`stencil_absorbed` false).
-        assert_eq!(stencil_plane_refusal(true, !s.surfaces[&(BASE + STEP)].stencil_tiled && s.surfaces[&(BASE + STEP)].stencil_absorbed), Some(name::IMAGE_PLANE_BUFFER_WRITE));
-        assert_eq!(stencil_plane_refusal(true, true), None, "the plain plane a clear made is read");
+        s.frame_no = 1;
+        assert!(s.fill_stencil_planes(all.0, all.1).is_empty(), "a surface unused this frame is skipped");
         done(s);
         let s = store_with_planes(true);
-        let (clear, refused) = s.fill_stencil_planes(all.0, all.1);
-        assert!(clear.is_empty() && refused.is_empty(), "a plane HTILE carries is not a plane of memory of its own");
-        done(s);
-        let mut s = store_with_planes(false);
-        s.frame_no = 1;
-        let (clear, refused) = s.fill_stencil_planes(all.0, all.1);
-        assert!(clear.is_empty() && refused.is_empty(), "a surface not used this frame is not touched");
+        assert!(s.fill_stencil_planes(all.0, all.1).is_empty(), "HTILE stencil stays out of the clear list");
         done(s);
     }
 
@@ -568,44 +503,47 @@ mod tests {
         assert!(!body.contains(".metadata") && !body.contains(".dcc"), "grow tests no flag itself: {body}");
     }
 
-    /// A target bind clears the stencil plane from a whole-plane fill only for a plain surface: not when the entry says compressed (either
-    /// flag, an image already held), and not when the bind's own registers do (also an image about to be made). The plane left is
-    /// told in one line per surface. Must change nothing: with no fill nothing is cleared; a plain surface with a plain bind is cleared to the byte, and
-    /// a base no image is held at follows the bind's registers alone.
     #[test]
-    fn a_target_bind_clears_the_stencil_plane_of_a_plain_surface_and_no_compressed_one() {
-        let mut s = store();
-        let at = |i: u64| BASE + i * STEP;
-        for i in 0..4 {
-            for use_compressed in [false, true] {
-                let plain = i == 0 && !use_compressed;
-                assert_eq!(s.bind_stencil_fill(at(i), use_compressed, Some(0x5a)), plain.then_some(0x5a), "surface {i}, bind compressed {use_compressed}");
-                assert_eq!(s.bind_stencil_fill(at(i), use_compressed, None), None, "no fill: surface {i}, bind compressed {use_compressed}");
+    fn a_target_bind_clears_only_plain_stencil_independent_of_depth_compression() {
+        let s = store_with_planes(false);
+        for (base, entry) in &s.surfaces {
+            let (plane_base, len) = entry.stencil.unwrap();
+            let plane = GuestRange { base: plane_base, len };
+            let mut regs = Regs::new();
+            regs.ctx[(0x28048 - 0x28000) / 4] = (*base >> 8) as u32;
+            regs.ctx[(0x2804C - 0x28000) / 4] = (plane_base >> 8) as u32;
+            regs.ctx[(0x28008 - 0x28000) / 4] = (entry.layers - 1) << 13;
+            for htile in [false, true] {
+                for stencil_disable in [false, true] {
+                    regs.ctx[(0x28040 - 0x28000) / 4] = 3 | (u32::from(htile) << 29);
+                    regs.ctx[(0x28044 - 0x28000) / 4] = 1 | (u32::from(stencil_disable) << 29);
+                    let t = depth_target_spec(&regs).unwrap();
+                    assert_eq!(t.compressed, htile);
+                    assert_eq!(t.stencil_tiled, htile && !stencil_disable);
+                    for byte in u8::MIN..=u8::MAX {
+                        let fills = [(plane_base, plane_base + len, byte)];
+                        assert_eq!(t.stencil_fill(&fills, Some(plane), entry.layers), (!htile || stencil_disable).then_some(byte));
+                        assert_eq!(t.stencil_fill(&fills, Some(plane), entry.layers + 1), None);
+                    }
+                    assert_eq!(t.stencil_fill(&[], Some(plane), entry.layers), None);
+                    assert_eq!(t.stencil_fill(&[(plane_base, plane_base + len - 1, 0)], Some(plane), entry.layers), None);
+                }
             }
         }
-        assert_eq!(s.fill_lines.len(), 4, "one line per surface whose plane was left (the same text again is no new line), none for a cleared one");
-        assert!(s.fill_lines.iter().all(|l| l.contains(name::IMAGE_PLANE_BUFFER_WRITE)));
-        let lines = s.fill_lines.len();
-        let nowhere = BASE + 9 * STEP;
-        assert_eq!(s.bind_stencil_fill(nowhere, false, Some(1)), Some(1), "an image to be made by a plain bind");
-        assert_eq!(s.bind_stencil_fill(nowhere, true, Some(1)), None, "an image to be made by a compressed bind");
-        assert_eq!(s.fill_lines.len(), lines + 1);
         done(s);
     }
 
-    /// Both stencil-plane clears of `target` (the held image and the new one) take the byte through `bind_stencil_fill` (its body needs a
-    /// device): every `stencil_plane_fill(` call has its `bind_stencil_fill(` after it, and `clear_stencil_plane` is called with its result alone.
+    /// The existing-image and new-image target paths both record a clear from the tested stencil-only rule.
     #[test]
     fn target_clears_the_stencil_plane_only_through_the_rule() {
         // The whole file: `target_spec.rs` has a test module before `target`, where `sources()` cuts.
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/gpu/native_frame/images/target_spec.rs");
         let text = std::fs::read_to_string(path).expect("read target_spec.rs");
-        assert_eq!(text.matches("stencil_plane_fill(&self.fills").count(), 2);
-        assert_eq!(text.matches("self.bind_stencil_fill(t.base, t.compressed,").count(), 2);
+        assert_eq!(text.matches("t.stencil_fill(&self.fills").count(), 2);
         assert_eq!(text.matches("self.clear_stencil_plane(").count(), 2);
         let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(flat.contains("if let Some(b) = self.bind_stencil_fill(t.base, t.compressed, fill) { self.clear_stencil_plane(io, t.base, b);"));
-        assert!(flat.contains("let plane_fill = self.bind_stencil_fill(t.base, t.compressed, plane_fill);"));
+        assert!(flat.contains("if let Some(b) = t.stencil_fill(&self.fills, stencil, self.surfaces[&t.base].layers) { self.clear_stencil_plane(io, t.base, b);"));
+        assert!(flat.contains("let plane_fill = t.stencil_fill(&self.fills, stencil, layers);"));
         assert!(flat.contains("if let Some(b) = plane_fill { self.clear_stencil_plane(io, t.base, b);"));
     }
 }

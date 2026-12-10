@@ -1526,12 +1526,12 @@ mod tests {
             w
         };
         let (mut s, _, _) = store(|_| {});
-        s.note_texture_compression(&tsharp(BASE, false));
-        s.note_texture_compression(&tsharp(BASE + 0x1000_0000, true));
+        s.note_texture_compression(&tsharp(BASE, false)).unwrap();
+        s.note_texture_compression(&tsharp(BASE + 0x1000_0000, true)).unwrap();
         assert!(!s.surfaces[&BASE].dcc && !s.surfaces[&BASE].compressed(), "no bit, or another surface: nothing is marked");
-        s.note_texture_compression(&tsharp(BASE, true));
+        s.note_texture_compression(&tsharp(BASE, true)).unwrap();
         assert!(s.surfaces[&BASE].dcc && !s.surfaces[&BASE].metadata && s.surfaces[&BASE].compressed());
-        s.note_texture_compression(&tsharp(BASE, false));
+        s.note_texture_compression(&tsharp(BASE, false)).unwrap();
         assert!(s.surfaces[&BASE].dcc);
         done(s);
     }

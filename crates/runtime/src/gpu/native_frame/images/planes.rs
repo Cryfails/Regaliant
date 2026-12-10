@@ -704,8 +704,8 @@ impl NativeImages {
     }
 
     /// The stencil aspect of the depth image at `base` cleared to `byte`: a whole-plane one-byte fill of its stencil plane
-    /// (the plane is one byte a texel, so every sample's stencil is `byte`). Only the stencil aspect is cleared. Cost: one
-    /// clear command per fill and image.
+    /// (the plane is one byte a texel, so every sample's stencil is `byte`). Vulkan vkCmdClearDepthStencilImage says pRanges
+    /// names the "aspects to be cleared". The clear names VK_IMAGE_ASPECT_STENCIL_BIT alone. Cost: one clear per fill and image.
     pub(super) fn clear_stencil_plane(&mut self, io: &mut Io<'_>, base: u64, byte: u8) {
         let Some(e) = self.surfaces.get_mut(&base) else { return };
         if !e.aspect.contains(vk::ImageAspectFlags::STENCIL) {
@@ -715,12 +715,7 @@ impl NativeImages {
         io.rec.image_use(e.image, e.aspect, Use::TransferDst);
         let cmd = io.rec.cmd();
         unsafe { ctx().device.cmd_clear_depth_stencil_image(cmd, e.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[full_range(aspect, e.levels, e.layers)]) };
-        e.stencil_fill = Some(byte);
-        e.stencil_absorbed = true;
-        if e.pending.iter().any(|n| n == name::TARGET_STENCIL) {
-            e.pending.retain(|n| n != name::TARGET_STENCIL);
-            e.created_holes = !e.pending.is_empty();
-        }
+        e.note_stencil_fill(byte);
         self.fill_line(format!("fill byte {byte:#04x}: depth image {base:#x} stencil plane made by a stencil-aspect clear"));
     }
 
@@ -850,6 +845,18 @@ impl NativeImages {
                 self.fill_line(format!("{head} not cleared ({why})"));
                 None
             }
+        }
+    }
+}
+
+impl Entry {
+    /// Update stencil provenance after recording the plane clear.
+    pub(super) fn note_stencil_fill(&mut self, byte: u8) {
+        self.stencil_fill = Some(byte);
+        self.stencil_absorbed = true;
+        if self.pending.iter().any(|n| n == name::TARGET_STENCIL) {
+            self.pending.retain(|n| n != name::TARGET_STENCIL);
+            self.created_holes = !self.pending.is_empty();
         }
     }
 }

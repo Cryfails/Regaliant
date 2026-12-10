@@ -44,6 +44,16 @@ pub struct TargetSpec {
     pub samples: u32,
 }
 
+impl TargetSpec {
+    pub(super) fn stencil_fill(&self, fills: &[(u64, u64, u8)], plane: Option<GuestRange>, image_layers: u32) -> Option<u8> {
+        if !self.stencil || self.layers != image_layers || self.stencil_base == 0 || self.stencil_base == self.base {
+            return None;
+        }
+        let r = plane?;
+        stencil_plane_fill(fills, (r.base, r.len), self.stencil_tiled)
+    }
+}
+
 /// The slice range a CB_COLORn_VIEW names: (first, last). AMD's register database (Mesa `gfx103.json` type CB_COLOR0_VIEW): SLICE_START
 /// bits 12:0, SLICE_MAX bits 25:13, MIP_LEVEL bits 29:26; bits 31:30 are not a field and read as nothing. Two shifts and two masks per
 /// colour slot of a draw.
@@ -167,7 +177,10 @@ pub fn depth_target_spec(regs: &Regs) -> Result<TargetSpec, &'static str> {
         compressed: zinfo & (1 << 29) != 0,
         stencil: sinfo & 1 != 0,
         stencil_base: if sinfo & 1 != 0 { stencil_base } else { 0 },
-        // DB_STENCIL_INFO bit 29, TILE_STENCIL_DISABLE (the bit `htile_bind` reads).
+        // Linux gc_10_3_0_sh_mask.h gives TILE_STENCIL_DISABLE mask 0x20000000. Mesa gfx103.json names
+        // bit 29 "TILE_SURFACE_ENABLE" in DB_Z_INFO and "TILE_STENCIL_DISABLE" in DB_STENCIL_INFO.
+        // RADV radv_image_tile_stencil_disabled describes using "the entire HTILE buffer ... for depth".
+        // radv_get_htile_initial_value selects HTILE_Z_UNCOMPRESSED then, and HTILE_ZS_UNCOMPRESSED for regular Z/S HTILE.
         stencil_tiled: zinfo & (1 << 29) != 0 && sinfo & (1 << 29) == 0,
         // DB_STENCIL_INFO bits 8:4: the stencil plane's own swizzle mode (Mesa gfx103.json DB_STENCIL_INFO.SW_MODE).
         stencil_sw_mode: if sinfo & 1 != 0 { (sinfo >> 4) & 0x1F } else { 0 },
@@ -300,17 +313,22 @@ fn target_desc(t: &TargetSpec, depth: bool) -> SurfaceDesc {
 /// so it is made once per description on each thread and kept (at most [`EXTENT_MEMO_MAX`] descriptions, then the memo starts over).
 /// A draw the engine does not run names its targets' memory at every draw; a target repeats for thousands of them.
 pub fn extent_bytes(desc: &SurfaceDesc) -> Result<u64, &'static str> {
-    type Key = (u32, u16, u32, u32, u32, Option<u32>);
+    extent_bytes_with_samples(desc, 1)
+}
+
+fn extent_bytes_with_samples(desc: &SurfaceDesc, samples: u32) -> Result<u64, &'static str> {
+    type Key = (u32, u16, u32, u32, u32, Option<u32>, u32);
     thread_local! {
         static ONE_SLICE: std::cell::RefCell<std::collections::HashMap<Key, Result<u64, &'static str>>> = std::cell::RefCell::new(std::collections::HashMap::new());
     }
-    let key: Key = (desc.sw_mode, desc.format, desc.width, desc.height, desc.levels, desc.linear_pitch);
+    let key: Key = (desc.sw_mode, desc.format, desc.width, desc.height, desc.levels, desc.linear_pitch, samples);
     let slice = ONE_SLICE.with(|m| {
         if let Some(&hit) = m.borrow().get(&key) {
             return hit;
         }
         let one = SurfaceDesc { slices: 1, ..*desc };
-        let made = NativeLayout::for_game(&one).map_err(|r| r.name()).map(|l| l.slice_size);
+        let layout = if samples == 1 { NativeLayout::for_game(&one) } else { NativeLayout::for_game_msaa(&one, samples) };
+        let made = layout.map_err(|r| r.name()).map(|l| l.slice_size);
         let mut m = m.borrow_mut();
         if m.len() >= EXTENT_MEMO_MAX {
             m.clear();
@@ -349,7 +367,8 @@ pub fn target_bytes(t: &TargetSpec, depth: bool) -> Result<super::compute::Guest
 /// like DB_Z_INFO's), or why its extent is not known.
 pub fn stencil_bytes(t: &TargetSpec, sinfo: u32, base: u64) -> Result<super::compute::GuestRange, &'static str> {
     let desc = SurfaceDesc { sw_mode: (sinfo >> 4) & 0x1F, format: layout_format(1), width: t.width, height: t.height, levels: 1, slices: t.layers, linear_pitch: None };
-    Ok(super::compute::GuestRange { base, len: extent_bytes(&desc)? })
+    // AMD AddrLib, Gfx10Lib::ComputeSurfaceInfoMacroTiled: the padded slice size includes numFrags.
+    Ok(super::compute::GuestRange { base, len: extent_bytes_with_samples(&desc, t.samples)? })
 }
 
 impl NativeImages {
@@ -460,9 +479,8 @@ impl NativeImages {
             }
             // An image of an earlier frame this bind meets first, after a whole-plane fill of its stencil plane: the stencil
             // aspect is made the fill's byte.
-            if (first_use || stencil_changed) && self.surfaces[&t.base].layers == t.layers {
-                let fill = stencil.filter(|_| depth && t.stencil_base != 0 && t.stencil_base != t.base).and_then(|r| stencil_plane_fill(&self.fills, (t.stencil_base, r.len), t.stencil_tiled));
-                if let Some(b) = self.bind_stencil_fill(t.base, t.compressed, fill) {
+            if first_use || stencil_changed {
+                if let Some(b) = t.stencil_fill(&self.fills, stencil, self.surfaces[&t.base].layers) {
                     self.clear_stencil_plane(io, t.base, b);
                 }
             }
@@ -471,8 +489,7 @@ impl NativeImages {
             let layout = if t.samples > 1 { NativeLayout::for_game_msaa(&desc, t.samples) } else { NativeLayout::for_game(&desc) };
             // A whole-plane one-byte fill of the stencil plane the bind names: the stencil aspect is cleared to that byte
             // after the image is made, so the plane is no hole.
-            let plane_fill = stencil.filter(|_| depth && layers == t.layers && t.stencil_base != 0 && t.stencil_base != t.base).and_then(|r| stencil_plane_fill(&self.fills, (t.stencil_base, r.len), t.stencil_tiled));
-            let plane_fill = self.bind_stencil_fill(t.base, t.compressed, plane_fill);
+            let plane_fill = t.stencil_fill(&self.fills, stencil, layers);
             let slice_extent = slice_extent(&layout, &desc);
             // A colour target with DCC whose old-core image the save holds whole: the native image is plain and takes
             // the saved values; no DCC byte is decoded. Else the DCC start hole stays. A recorded one-byte fill over its

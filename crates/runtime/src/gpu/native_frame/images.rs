@@ -350,6 +350,7 @@ pub mod name {
     /// same bytes through a layout native does not model, so the read is refused by this name. The title's stencil
     /// plane is memset by a compute program (`cs_set_uint4_c`) just before it is read.
     pub const IMAGE_PLANE_BUFFER_WRITE: &str = "image_plane_buffer_write";
+    pub const TEXTURE_STENCIL_COMPRESSION_ON_PLAIN_PLANE: &str = "texture_stencil_compression_on_plain_plane";
     /// Why a depth surface whose HTILE the game bound stays `target_htile` (its reads name that): the game's depth
     /// contents at the start of the draws are a fast clear (HTILE = 0 is the driver library's fast-clear value for depth
     /// 0.0 with the stencil tiles off; the decompress draw then writes DB_DEPTH_CLEAR), and turning HTILE into a native
@@ -1438,7 +1439,7 @@ impl ImageStore for NativeImages {
     fn texture_used(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> Result<Surface, &'static str> {
         // The T#'s compression flag is set before the first check of the use (`dccflag.rs`), then the cells a buffer write left the arena
         // newer bytes of are served before it (outside any rendering instance).
-        self.note_texture_compression(tsharp);
+        self.note_texture_compression(tsharp)?;
         self.refill_for_texture(io, tsharp, write, uses)?;
         let s = self.texture_surface(io, tsharp, write, uses)?;
         self.note_compression(s.base, tsharp[6] & DCC_ENABLE != 0);
@@ -1680,16 +1681,9 @@ impl ImageStore for NativeImages {
                 }
             }
         }
-        // The depth images this frame has used whose stencil plane the fill covers whole: their stencil aspect is that byte, unless the
-        // surface is compressed (`dccflag.rs`: the plane's bytes are not taken for texels; a read of the plane is refused by its own stop).
-        let (planes, compressed_planes) = self.fill_stencil_planes(lo, hi);
-        for base in planes {
+        // Every sample of a wholly covered plain stencil plane gets the fill byte.
+        for base in self.fill_stencil_planes(lo, hi) {
             self.clear_stencil_plane(io, base, byte);
-        }
-        for base in compressed_planes {
-            refused += 1;
-            let line = format!("fill {lo:#x}+{:#x} byte {byte:#04x}: depth surface {base:#x} stencil plane not cleared ({}); a read of the plane is refused {}", hi - lo, name::IMAGE_GUEST_BYTES_COMPRESSED, name::IMAGE_PLANE_BUFFER_WRITE);
-            self.fill_line(line);
         }
         self.fill_line(format!("fill {lo:#x}+{:#x} byte {byte:#04x}: accepted by the proof, {cleared} surfaces cleared, {refused} refused", hi - lo));
     }

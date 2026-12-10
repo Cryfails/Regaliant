@@ -174,7 +174,9 @@ pub enum Effect {
     /// `gpu`: the words are written by the queue's own command stream, at their place in it (a live engine: the one writer
     /// of those words, into the game's memory imported in place); the effect is then the book of them (the history, the
     /// waits and the CPU reads that wait for their batch) and writes nothing when the batch is done.
-    Words { words: Vec<(u64, u32)>, label: Option<(u64, u64, bool)>, gpu: bool },
+    /// `note`: the words are the data of a bulk packet (not a label-class word) that the CPU writes: the host is told of the
+    /// run after the write (`Host::note_cpu_write`), at the write itself, so the event comes when the memory changes.
+    Words { words: Vec<(u64, u32)>, label: Option<(u64, u64, bool)>, gpu: bool, note: bool },
     /// RELEASE_MEM data_sel 1 or 2: a 32 or 64-bit label.
     Label { addr: u64, value: u64, wide: bool },
     /// RELEASE_MEM data_sel 3 or 4: the GPU clock, written at completion.
@@ -794,7 +796,7 @@ impl Spine {
         q.stats.data_deferred += 1;
         q.pending += 1;
         let rseq = self.next_rseq();
-        q.open.push_effect(Effect::Words { words, label, gpu: true }, rseq);
+        q.open.push_effect(Effect::Words { words, label, gpu: true, note: false }, rseq);
         let value = q.last_value + 1;
         let own = BatchPoint { slot, value };
         if !q.cpu_waits.contains(&own) {
@@ -812,9 +814,14 @@ impl Spine {
     /// The value of the batch whose effect list took the words (None: written at once): the words reach memory when that
     /// batch is done, and a live consumer reads them from its overlay until then (`live.rs`).
     pub fn write_words(&self, slot: usize, words: Vec<(u64, u32)>, label: Option<(u64, u64, bool)>) -> Result<Option<u64>, Stop> {
+        self.write_words_noted(slot, words, label, false)
+    }
+
+    /// `write_words` of the data words of a bulk packet when `note`: the host is told of the run after the write.
+    pub fn write_words_noted(&self, slot: usize, words: Vec<(u64, u32)>, label: Option<(u64, u64, bool)>, note: bool) -> Result<Option<u64>, Stop> {
         let mut q = self.q(slot);
         self.check(&q)?;
-        let e = Effect::Words { words, label, gpu: false };
+        let e = Effect::Words { words, label, gpu: false, note };
         if !self.words_defer(slot, &q) {
             q.stats.data_at_once += 1;
             drop(q);
@@ -879,7 +886,7 @@ impl Spine {
 
     /// An effect that needs no timeline check (WRITE_DATA words).
     fn run_plain(&self, slot: usize, batch: u64, e: &Effect, rseq: u64, acc: &mut QStats) {
-        if let Effect::Words { words, label, gpu } = e {
+        if let Effect::Words { words, label, gpu, note } = e {
             for &(a, v) in words {
                 if !*gpu {
                     self.host.wr32(a, v);
@@ -893,6 +900,13 @@ impl Spine {
             if let Some((a, v, wide)) = *label {
                 self.hist_note_batch(slot, batch, a, v, wide, rseq, acc);
                 acc.label_writes += 1;
+            }
+            // A bulk packet's words the CPU wrote: one event for the run, after the last of them (the words are consecutive, or
+            // all at one address when the packet has no increment).
+            if *note && !*gpu {
+                if let (Some(lo), Some(hi)) = (words.iter().map(|w| w.0).min(), words.iter().map(|w| w.0).max()) {
+                    self.host.note_cpu_write(lo, hi + 4 - lo);
+                }
             }
         }
     }

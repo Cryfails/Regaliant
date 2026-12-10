@@ -526,6 +526,10 @@ impl Host for QueueHost {
         }
     }
 
+    fn note_cpu_write(&self, a: u64, bytes: u64) {
+        self.sh.host.note_cpu_write(a, bytes);
+    }
+
     fn frame_start_stale(&self, a: u64, len: u64) -> bool {
         self.sh.host.frame_start_stale(a, len)
     }

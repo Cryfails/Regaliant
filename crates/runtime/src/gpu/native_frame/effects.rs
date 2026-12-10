@@ -92,6 +92,11 @@ pub trait Host: Send + Sync {
     }
     /// Copies bytes as memmove does.
     fn copy(&self, dst: u64, src: u64, bytes: u64);
+    /// The CP executor's CPU effect has just written guest `[a, a + bytes)` as a bulk run (the data words of a WRITE_DATA of
+    /// more than two dwords or with no increment, a DMA_DATA copy by dword). The host that holds the live memory tells
+    /// the held-copy table (`copyfresh`), after the write, at its real writer. Default: nothing (a host with no live
+    /// consumers). `copy` and `fill32` of a live host note their own range; this is for the writes that go dword by dword.
+    fn note_cpu_write(&self, _a: u64, _bytes: u64) {}
     /// Whether the value this host holds at `a..a+len` is not the word's value when the commands that read it run: the
     /// CPU wrote the word's page during the frame (the save's `cpuw` pages; a wait reads the frame-start block, never a
     /// version of the page) and no write of the walk covers the word since. The frame-start bytes are then the ones before the CPU's write (a label
@@ -194,13 +199,21 @@ impl LabelBook {
 
 pub struct LiveHost {
     budget: Duration,
+    /// The held-copy table the CP executor's bulk CPU writes are events of (`copyfresh::global()`).
+    fresh: &'static super::copyfresh::Freshness,
 }
 
 impl LiveHost {
     pub fn new() -> LiveHost {
         // DS_NATIVE_FRAME_WAIT_MS: how long a wait polls before it is refused by name (default 2000).
         let ms = std::env::var("DS_NATIVE_FRAME_WAIT_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(2000);
-        LiveHost { budget: Duration::from_millis(ms) }
+        LiveHost { budget: Duration::from_millis(ms), fresh: super::copyfresh::global() }
+    }
+
+    /// A live host whose CP effect writes are events of `table` (the tests' own table, so that the process's is not shared).
+    #[cfg(test)]
+    pub(super) fn with_table(table: &'static super::copyfresh::Freshness) -> LiveHost {
+        LiveHost { budget: Duration::from_millis(2000), fresh: table }
     }
 }
 
@@ -241,8 +254,25 @@ impl Host for LiveHost {
         unsafe { std::ptr::write_volatile(a as *mut [u8; 8], v.to_ne_bytes()) }
     }
 
+    fn fill32(&self, a: u64, v: u32, dwords: u64) {
+        for i in 0..dwords {
+            unsafe { std::ptr::write_volatile((a + 4 * i) as *mut [u8; 4], v.to_ne_bytes()) }
+        }
+        // One event for the whole fill, after it. A fill of one dword is the DMA_DATA dword class (a label by the packet's
+        // purpose: the named hole `L1-trw-0014`, never an event per word).
+        if dwords > 1 {
+            self.note_cpu_write(a, 4 * dwords);
+        }
+    }
+
     fn copy(&self, dst: u64, src: u64, bytes: u64) {
         unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, bytes as usize) }
+        self.note_cpu_write(dst, bytes);
+    }
+
+    fn note_cpu_write(&self, a: u64, bytes: u64) {
+        // (`invalidate` ignores an empty range.) The port's own CPU effect wrote these bytes: copies held over them are stale.
+        self.fresh.invalidate(a, bytes, super::copyfresh::Event::PortWrite);
     }
 
     fn clock(&self) -> u64 {
@@ -538,7 +568,7 @@ impl Reader {
             }
             return;
         };
-        if let Err(Stop(n)) = self.put_words(&s, slot, words, None) {
+        if let Err(Stop(n)) = self.put_words(&s, slot, words, None, false) {
             self.stop(n, self.cur_packet);
         }
     }
@@ -549,7 +579,11 @@ impl Reader {
     /// write keep the CPU effect: those the stream refused (named), and those a CPU effect still pending in the queue writes
     /// to the same address (the later word must not land ahead of it: the CPU effect stays their final writer, and the
     /// stream also writes them at their place for the GPU work recorded after them).
-    fn put_words(&mut self, s: &Arc<super::submit::Spine>, slot: usize, words: Vec<(u64, u32)>, label: Option<(u64, u64, bool)>) -> Result<(), Stop> {
+    ///
+    /// `bulk`: the words are the data of a bulk packet (not a label-class word): the words a CPU effect writes are an event of the
+    /// held-copy table at the write itself (`Host::note_cpu_write`, from the spine's `run_plain`, when the batch is done or at
+    /// once). The words the stream writes are device writes and are not noted.
+    fn put_words(&mut self, s: &Arc<super::submit::Spine>, slot: usize, words: Vec<(u64, u32)>, label: Option<(u64, u64, bool)>, bulk: bool) -> Result<(), Stop> {
         let mut from = 0;
         let mut also_stream = false;
         if let Some(l) = self.live.clone().filter(|_| s.would_defer_words(slot)) {
@@ -568,7 +602,7 @@ impl Reader {
             }
         }
         let rest = words[from..].to_vec();
-        let batch = s.write_words(slot, rest.clone(), if from == 0 { label } else { None })?;
+        let batch = s.write_words_noted(slot, rest.clone(), if from == 0 { label } else { None }, bulk)?;
         if let (Some(l), Some(b)) = (&self.live, batch) {
             if let Err(n) = l.cpu_words(&rest, b, also_stream) {
                 self.skips.note(n);
@@ -608,7 +642,9 @@ impl Reader {
                     if label.is_some() {
                         self.counts.labels += 1;
                     }
-                    if let Err(Stop(n)) = self.put_words(&s, slot, words, label) {
+                    // (`label` is None exactly for the bulk forms: more than two dwords, or no increment with two.)
+                    let bulk = label.is_none();
+                    if let Err(Stop(n)) = self.put_words(&s, slot, words, label, bulk) {
                         self.stop(n, self.cur_packet);
                         return;
                     }
@@ -635,6 +671,9 @@ impl Reader {
                     if count == 2 {
                         self.book.note(a + 4);
                     }
+                } else {
+                    // The bulk forms: one event after the run, the range the words went to (one dword when there is no increment).
+                    self.host.note_cpu_write(a, if no_incr { 4 } else { 4 * count });
                 }
             }
             0 => {
@@ -797,6 +836,11 @@ impl Reader {
                         let d = if daic { dst } else { dst + 4 * i };
                         let v = self.cpu_rd32(s);
                         self.host.wr32(d, v);
+                    }
+                    // A copy by dword to a destination that moves is a bulk write: one event after the loop. (A destination
+                    // that does not move is one dword written again and again: the label class, the named hole.)
+                    if !daic && dwords != 0 {
+                        self.host.note_cpu_write(dst, 4 * dwords);
                     }
                 } else {
                     if !self.before_live_cpu_read(src, bytes) {
@@ -1225,3 +1269,7 @@ impl Reader {
 
 /// The opcodes whose effects live here (documentation of what `Reader::packet` hands over).
 pub const EFFECT_OPS: [u32; 6] = [op::WRITE_DATA, op::COPY_DATA, op::DMA_DATA, op::RELEASE_MEM, op::WAIT_REG_MEM, op::WAIT_REG_MEM64];
+
+#[cfg(test)]
+#[path = "cpunote_tests.rs"]
+mod cpunote_tests;

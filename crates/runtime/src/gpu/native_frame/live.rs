@@ -2763,6 +2763,9 @@ impl Host for GuardHost {
     fn copy(&self, dst: u64, src: u64, bytes: u64) {
         self.inner.copy(dst, src, bytes)
     }
+    fn note_cpu_write(&self, a: u64, bytes: u64) {
+        self.inner.note_cpu_write(a, bytes)
+    }
     fn clock(&self) -> u64 {
         self.inner.clock()
     }

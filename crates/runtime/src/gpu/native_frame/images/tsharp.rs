@@ -592,6 +592,14 @@ pub(super) fn degamma_view_format(format: vk::Format, image_format: vk::Format, 
     if twin == image_format || pair == Some(twin) { Ok(twin) } else { Err(name::TEXTURE_DEGAMMA_NO_VIEW_FORMAT) }
 }
 
+/// Whether an image of Vulkan format `image_format` (declared viewable as `pair`) must be made again, viewable as the twin, before a
+/// force-degamma sampler reads a T# of `format` through the sRGB view (`degamma_view_format` would refuse it): the T# format has a twin
+/// that is neither the image's own format nor what it was declared with. An sRGB T# format, a format without a twin and an image already
+/// declared with its twin need nothing. Pure.
+pub(super) fn needs_srgb_pair(format: vk::Format, image_format: vk::Format, pair: Option<vk::Format>) -> bool {
+    !is_srgb_format(format) && srgb_twin(format).is_some_and(|twin| twin != image_format && pair != Some(twin))
+}
+
 /// The sRGB twin an image of `format` is declared viewable as when it is made (`MUTABLE_FORMAT` and a format list of exactly the format and
 /// its twin): the twin of `format` when the device offers image format lists (`vk::image_format_list`, Vulkan 1.2 core) and an image of the
 /// shape can be made so (`supported`); None otherwise (a device without lists keeps every image as it was: a force-degamma use of it is
@@ -852,6 +860,11 @@ impl NativeImages {
             if !is_srgb_format(s.format) && srgb_twin(s.format).is_none() {
                 return Err(name::TEXTURE_DEGAMMA_NO_PAIR);
             }
+            // The guest image is read through an sRGB view: from now on every image made of it is viewable as the twin (`srgb_family`), so an
+            // image made for this use has the pair at once and one held plain is made again by `srgb_remake`.
+            if srgb_twin(s.format).is_some() {
+                self.srgb_family.insert(t.base);
+            }
         }
         // The view's minimum LOD (the T# MIN_LOD field): a clamp on the sampled view, or a named refusal.
         let min_lod = view_min_lod(t, s.view_levels, write, crate::gpu::vk::image_view_min_lod())?;
@@ -1047,6 +1060,10 @@ impl NativeImages {
         let aspect = self.surfaces[&t.base].aspect;
         // The sRGB view of a force-degamma sampler: the twin of the T#'s format, which the image must have been declared with.
         let view_format = if uses.degamma {
+            // An image made plain is made again viewable as the twin, once, the first time a force-degamma sampler reads it (`srgb_remake`).
+            if self.surfaces.get(&t.base).is_some_and(|e| needs_srgb_pair(s.format, e.format, e.srgb_pair)) {
+                self.srgb_remake(io, t.base)?;
+            }
             let e = &self.surfaces[&t.base];
             degamma_view_format(s.format, e.format, e.srgb_pair)?
         } else {

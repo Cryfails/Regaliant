@@ -27,7 +27,8 @@
 
 use super::*;
 use crate::gpu::native_frame::draw::{compare_view_type, refusal as draw_refusal};
-use crate::gpu::native_pass::rres_sampler::SampleUses;
+use crate::gpu::native_pass::rres_sampler;
+pub(super) use crate::gpu::native_pass::rres_sampler::SampleUses;
 use std::collections::HashMap;
 
 /// The lowering's name of the comparing binding of a sampler (`recipe::dispatch_slots`).
@@ -100,6 +101,80 @@ pub(super) struct Row {
 /// The bindings of sampler resource `res`, in the store's order: one for the plain form, one for the comparing form, or both.
 pub(super) fn sampler_rows(slots: &ComputeSlots, res: usize) -> Vec<Row> {
     slots.res.iter().filter(|s| s.res as usize == res).map(|s| Row { binding: s.binding, compare: is_compare_row(s) }).collect()
+}
+
+/// Whether the decode of the S# `words` reads what a dispatch proves of its images (`rres_sampler::reads_uses`: a z filter apart from the xy
+/// request, a secondary LOD bias). Cost: a few word tests.
+pub(super) fn reads_uses(words: [u32; 4]) -> bool {
+    rres_sampler::reads_uses(words)
+}
+
+/// What a dispatch proves of the views the sampler resource `res` samples, for the decode of its S# (`SampleUses`; only the two
+/// fields the decode reads of them, `non_volume` and `perf_mod`; the border mapping is the caller's). Every use of the sampler is an image
+/// resource whose T#s the CPU holds (a bound image, or the entries of a bound table), none is a volume (T# type 10) and none of the image's
+/// instructions names the 3D dimension (the MIMG dim of `analysed.mimg`, 2 is 3D): the same proof `draw.rs` `StageIo::uses_of` makes. The
+/// perf_mod is asked only when the S# has a secondary LOD bias (`lod_bias_sec_raw`). Cost: a pass over the program's sample instructions
+/// and the bound images once per dispatch, and only for an S# that `rres_sampler::reads_uses`.
+pub(super) fn sampler_uses(plan: &Plan, mimg: &BTreeMap<usize, tr::MimgFacts>, bound: &[Bound], res: usize, words: [u32; 4]) -> SampleUses {
+    let mut imgs: Vec<usize> = plan.inst_res.values().filter(|(_, smp)| *smp == Some(res)).map(|(img, _)| *img).collect();
+    imgs.sort_unstable();
+    imgs.dedup();
+    // The T#s of an image resource (None: a T# the CPU does not hold).
+    let ts_of = |img: usize| -> Vec<Option<[u32; 8]>> {
+        bound
+            .iter()
+            .find_map(|b| match b {
+                Bound::Image { res: r, words, .. } | Bound::Mips { res: r, words, .. } if *r == img => Some(vec![Some(*words)]),
+                Bound::Table { res: r, entries, .. } if *r == img => Some(entries.iter().map(|(_, t, _)| Some(*t)).collect()),
+                _ => None,
+            })
+            .unwrap_or_else(|| vec![None])
+    };
+    let non_volume = !imgs.is_empty()
+        && imgs.iter().all(|&img| {
+            let dims_ok = mimg.get(&img).is_some_and(|m| !m.dims.is_empty() && !m.dims.contains(&2));
+            let ts = ts_of(img);
+            dims_ok && !ts.is_empty() && ts.iter().all(|t| t.is_some_and(|t| (t[3] >> 28) != 10))
+        });
+    let perf_mod = if rres_sampler::lod_bias_sec_raw(words) != 0 {
+        let all: Vec<Option<[u32; 8]>> = imgs.iter().flat_map(|&img| ts_of(img)).collect();
+        rres_sampler::common_perf_mod(all.iter().map(|t| t.as_ref()))
+    } else {
+        None
+    };
+    SampleUses { non_volume, perf_mod, ..Default::default() }
+}
+
+/// The perf_mod an image's T# gives the secondary LOD bias of the S# `words` (`rres_sampler::perf_mod_of_use`). Cost: a few word tests.
+pub(super) fn perf_mod_of_use(words: [u32; 4], t: Option<&[u32; 8]>) -> Option<u8> {
+    rres_sampler::perf_mod_of_use(words, t)
+}
+
+/// The part of the proof that is the sampler's own bind row and its `force_degamma` bit: `base` with the perf_mod of the bind row of a sampler
+/// held per pair (the program never reads that row; the pair rows hold the sampler of each image, with the perf_mod of the image's own T#,
+/// `perf_mod_of_use`, so the row takes the perf_mod of the first T# the CPU holds when the images differ), and with `degamma_view` when the S#
+/// has `force_degamma` (RDNA2 ISA Table 46: "force format to srgb if data_format allows") and every image resource it samples is viewed as the
+/// sRGB twin of its format (`srgb`: `ImageUses::srgb_view` of each image resource); else that use is `texture_force_degamma_mixed_uses`. (The
+/// T# formats are the image store's: `texture_force_degamma_no_srgb_pair`.) Cost: a pass over the program's sample instructions for a
+/// force-degamma S# or a paired S# with a secondary bias, nothing for any other.
+pub(super) fn sampler_row_proof(plan: &Plan, bound: &[Bound], srgb: &[bool], res: usize, words: [u32; 4], paired: bool, mut base: SampleUses) -> Result<SampleUses, &'static str> {
+    let imgs = || plan.inst_res.values().filter(|(_, smp)| *smp == Some(res)).map(|(img, _)| *img);
+    if paired && base.perf_mod.is_none() && rres_sampler::lod_bias_sec_raw(words) != 0 {
+        base.perf_mod = imgs().find_map(|img| {
+            bound.iter().find_map(|b| match b {
+                Bound::Image { res: r, words, .. } | Bound::Mips { res: r, words, .. } if *r == img => Some(rres_sampler::t_perf_mod(words)),
+                Bound::Table { res: r, entries, .. } if *r == img => entries.first().map(|(_, t, _)| rres_sampler::t_perf_mod(t)),
+                _ => None,
+            })
+        });
+    }
+    if rres_sampler::force_degamma(words) {
+        if imgs().next().is_none() || !imgs().all(|i| srgb.get(i).copied().unwrap_or(false)) {
+            return Err(crate::gpu::native_frame::images::name::TEXTURE_DEGAMMA_MIXED);
+        }
+        base.degamma_view = true;
+    }
+    Ok(base)
 }
 
 /// The sampler of an S# in its plain or comparing form, under what the dispatch proved of its uses (`SampleUses`: the border mapping its

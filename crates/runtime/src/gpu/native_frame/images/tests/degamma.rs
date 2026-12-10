@@ -192,3 +192,38 @@ fn the_survey_names_a_force_degamma_use_the_store_will_refuse() {
     // Must change nothing: the same float T# without the flag is not refused for its format.
     assert!(store.survey_texture(&float, false, sample).is_empty());
 }
+
+/// An image is made again viewable as the twin only for a T# whose format has a twin that the image was not declared with (piece
+/// cgshdsampler3): every other case needs nothing (an sRGB T# format, a format with no twin, an image already declared with the twin, an
+/// image made as the sRGB format itself) and `degamma_view_format` then answers as before.
+#[test]
+fn an_image_is_made_again_only_where_the_twin_is_missing() {
+    for (unorm, srgb) in PAIRS {
+        assert!(needs_srgb_pair(unorm, unorm, None), "{unorm:?}: a plain image of a format with a twin");
+        assert!(!needs_srgb_pair(unorm, unorm, Some(srgb)), "{unorm:?}: already declared with the twin");
+        assert!(!needs_srgb_pair(unorm, srgb, None), "{unorm:?}: the image is the sRGB format itself");
+        assert!(!needs_srgb_pair(srgb, srgb, None), "{srgb:?}: forcing sRGB on sRGB changes nothing");
+        assert!(!needs_srgb_pair(srgb, unorm, None), "{srgb:?}");
+        // A declared pair of another format is no pair of this one: the image is made again with the right one.
+        assert!(needs_srgb_pair(unorm, unorm, Some(F::R8G8B8A8_SRGB)) == (unorm != F::R8G8B8A8_UNORM), "{unorm:?}");
+    }
+    for f in NO_PAIR {
+        assert!(!needs_srgb_pair(f, f, None), "{f:?}: no twin, nothing to make (the refusal is `texture_force_degamma_no_srgb_pair`)");
+    }
+}
+
+/// The family flag is what makes an image of a base viewable as its twin: a store that no force-degamma sampler has read makes no pair, a
+/// base in `srgb_family` makes one where the device allows it, and a made-up device without image format lists makes none whatever the family.
+#[test]
+fn only_a_guest_image_a_force_degamma_sampler_read_is_made_viewable_as_its_twin() {
+    let mut store = NativeImages::new();
+    assert!(store.srgb_family.is_empty() && store.srgb_remade == 0, "a new store holds no flag");
+    // No device call is needed for the decision when the device reports no image format lists.
+    let _none = crate::mem::test_state::device_report::set_image_format_list(false);
+    store.srgb_family.insert(0x1000);
+    for (unorm, _) in PAIRS {
+        assert_eq!(store.srgb_pair_for(unorm, vk::ImageUsageFlags::SAMPLED, false, false, (16, 16, 1, 1)), None, "{unorm:?}");
+    }
+    assert!(store.srgb_limits.is_empty(), "no driver call without lists");
+    assert_eq!(store.srgb_remade, 0);
+}

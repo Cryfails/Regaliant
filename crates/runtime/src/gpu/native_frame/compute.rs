@@ -1439,7 +1439,7 @@ impl ComputeConsumer {
 use super::issue::arena::RangeSet;
 use super::issue::seam::{Arena, BufRef, Ctx, DispatchConsumer, Hole, ImageStore, Surface, Unrun, Use, hole};
 use crate::gpu::desc::{Tsharp, Vsharp};
-use crate::gpu::native_pass::rres_sampler::{self, SampleUses};
+use compare::SampleUses;
 use rdna::analysis::{Plan, ResKind};
 use rdna::translate::{self as tr, ImageDim, NumClass, ResSpec};
 
@@ -1752,69 +1752,6 @@ enum Bound {
     /// An image table of a bindless program: `binding` is the array its entries are elements of; each usable entry has
     /// its surface, the others their reason (index, why, T# base) for the refusal ring's notes.
     Table { res: usize, binding: u32, spec: ResSpec, entries: Vec<(u32, [u32; 8], Surface)>, failed: Vec<(u32, String, u64)>, len: u32, classed: Option<[u32; 3]>, over: u32 },
-}
-
-/// What a dispatch proves of the views the sampler resource `res` samples, for the decode of its S# (`rres_sampler::SampleUses`; only the two
-/// fields the decode reads of them, `non_volume` and `perf_mod`; the border mapping is the caller's). Every use of the sampler is an image
-/// resource whose T#s the CPU holds (a bound image, or the entries of a bound table), none is a volume (T# type 10) and none of the image's
-/// instructions names the 3D dimension (the MIMG dim of `analysed.mimg`, 2 is 3D): the same proof `draw.rs` `StageIo::uses_of` makes. The
-/// perf_mod is asked only when the S# has a secondary LOD bias (`lod_bias_sec_raw`). Cost: a pass over the program's sample instructions
-/// and the bound images once per dispatch, and only for an S# that `rres_sampler::reads_uses`.
-fn sampler_uses(plan: &Plan, mimg: &BTreeMap<usize, tr::MimgFacts>, bound: &[Bound], res: usize, words: [u32; 4]) -> SampleUses {
-    let mut imgs: Vec<usize> = plan.inst_res.values().filter(|(_, smp)| *smp == Some(res)).map(|(img, _)| *img).collect();
-    imgs.sort_unstable();
-    imgs.dedup();
-    // The T#s of an image resource (None: a T# the CPU does not hold).
-    let ts_of = |img: usize| -> Vec<Option<[u32; 8]>> {
-        bound
-            .iter()
-            .find_map(|b| match b {
-                Bound::Image { res: r, words, .. } | Bound::Mips { res: r, words, .. } if *r == img => Some(vec![Some(*words)]),
-                Bound::Table { res: r, entries, .. } if *r == img => Some(entries.iter().map(|(_, t, _)| Some(*t)).collect()),
-                _ => None,
-            })
-            .unwrap_or_else(|| vec![None])
-    };
-    let non_volume = !imgs.is_empty()
-        && imgs.iter().all(|&img| {
-            let dims_ok = mimg.get(&img).is_some_and(|m| !m.dims.is_empty() && !m.dims.contains(&2));
-            let ts = ts_of(img);
-            dims_ok && !ts.is_empty() && ts.iter().all(|t| t.is_some_and(|t| (t[3] >> 28) != 10))
-        });
-    let perf_mod = if rres_sampler::lod_bias_sec_raw(words) != 0 {
-        let all: Vec<Option<[u32; 8]>> = imgs.iter().flat_map(|&img| ts_of(img)).collect();
-        rres_sampler::common_perf_mod(all.iter().map(|t| t.as_ref()))
-    } else {
-        None
-    };
-    SampleUses { non_volume, perf_mod, ..Default::default() }
-}
-
-/// The part of the proof that is the sampler's own bind row and its `force_degamma` bit: `base` with the perf_mod of the bind row of a sampler
-/// held per pair (the program never reads that row; the pair rows hold the sampler of each image, with the perf_mod of the image's own T#,
-/// `perf_mod_of_use`, so the row takes the perf_mod of the first T# the CPU holds when the images differ), and with `degamma_view` when the S#
-/// has `force_degamma` (RDNA2 ISA Table 46: "force format to srgb if data_format allows") and every image resource it samples is viewed as the
-/// sRGB twin of its format (`srgb`: `ImageUses::srgb_view` of each image resource); else that use is `texture_force_degamma_mixed_uses`. (The
-/// T# formats are the image store's: `texture_force_degamma_no_srgb_pair`.) Cost: a pass over the program's sample instructions for a
-/// force-degamma S# or a paired S# with a secondary bias, nothing for any other.
-fn sampler_row_proof(plan: &Plan, bound: &[Bound], srgb: &[bool], res: usize, words: [u32; 4], paired: bool, mut base: SampleUses) -> Result<SampleUses, &'static str> {
-    let imgs = || plan.inst_res.values().filter(|(_, smp)| *smp == Some(res)).map(|(img, _)| *img);
-    if paired && base.perf_mod.is_none() && rres_sampler::lod_bias_sec_raw(words) != 0 {
-        base.perf_mod = imgs().find_map(|img| {
-            bound.iter().find_map(|b| match b {
-                Bound::Image { res: r, words, .. } | Bound::Mips { res: r, words, .. } if *r == img => Some(rres_sampler::t_perf_mod(words)),
-                Bound::Table { res: r, entries, .. } if *r == img => entries.first().map(|(_, t, _)| rres_sampler::t_perf_mod(t)),
-                _ => None,
-            })
-        });
-    }
-    if rres_sampler::force_degamma(words) {
-        if imgs().next().is_none() || !imgs().all(|i| srgb.get(i).copied().unwrap_or(false)) {
-            return Err(super::images::name::TEXTURE_DEGAMMA_MIXED);
-        }
-        base.degamma_view = true;
-    }
-    Ok(base)
 }
 
 /// How an image table's entries are had: read by the CPU (every word of them in the save, or written by a command the CPU has the
@@ -3067,9 +3004,9 @@ impl SeamCompute {
                     let s = [w[0], w[1], w[2], w[3]];
                     // One bound sampler for each row of the S# the program has: the plain form, the comparing form, or both.
                     for row in compare::sampler_rows(&slots, i) {
-                        // An S# whose decode reads what the dispatch proves of its images (`rres_sampler::reads_uses`: a z filter apart from the xy
+                        // An S# whose decode reads what the dispatch proves of its images (`compare::reads_uses`: a z filter apart from the xy
                         // request, a secondary LOD bias) is made below, once every image is bound.
-                        let sampler = if rres_sampler::reads_uses(s) {
+                        let sampler = if compare::reads_uses(s) {
                             vk::Sampler::null()
                         } else {
                             compare::sampler_of(&mut *cx.images, &s, row.compare, SampleUses::default()).map_err(|n| Why::named(refusal::SAMPLER_UNRESOLVED, n, at.packet))?
@@ -3200,9 +3137,9 @@ impl SeamCompute {
                 // What the dispatch proves of the views this S# samples (the images are all bound by now): the proof that none is a volume
                 // and the one perf_mod of their T#s, which the decode reads for the z filter count and the secondary LOD bias. The S#
                 // words that read neither are not looked at (one `reads_uses` test); their sampler was made above, as before.
-                let reads = rres_sampler::reads_uses(words);
+                let reads = compare::reads_uses(words);
                 let paired = pairs.iter().any(|p| p.1 == res);
-                let base = if reads { sampler_row_proof(plan, &bound, &srgb_res, res, words, paired, sampler_uses(plan, &analysed.mimg, &bound, res, words)).map_err(named)? } else { SampleUses::default() };
+                let base = if reads { compare::sampler_row_proof(plan, &bound, &srgb_res, res, words, paired, compare::sampler_uses(plan, &analysed.mimg, &bound, res, words)).map_err(named)? } else { SampleUses::default() };
                 // The mapping an S# needs with a view: the named refusal for a custom border under a view that remaps it, and for a view
                 // whose T# the device reads when the S# border is opaque black or addresses with its border (the view's format is unknown).
                 let unresolved = |t: Option<[u32; 8]>| -> Result<Option<(u16, bool)>, Why> {
@@ -3260,7 +3197,7 @@ impl SeamCompute {
                     made.push((key, pair_samplers.len() - 1));
                     Ok(pair_samplers.len() - 1)
                 };
-                let perf_of = |t: Option<&[u32; 8]>| rres_sampler::perf_mod_of_use(words, t);
+                let perf_of = |t: Option<&[u32; 8]>| compare::perf_mod_of_use(words, t);
                 for (pk, &(img, _)) in pairs.iter().enumerate().filter(|(_, p)| p.1 == res) {
                     // The comparing form's dwords of a pair are the second half of its row (`pair_block_offset`); a pair no depth-comparing
                     // sample uses has none to fill.

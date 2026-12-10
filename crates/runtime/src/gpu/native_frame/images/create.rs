@@ -1,5 +1,67 @@
 use super::*;
 
+/// The shape of an image `make_image` makes.
+pub(super) struct Shape {
+    pub format: vk::Format,
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    pub levels: u32,
+    pub layers: u32,
+    pub volume: bool,
+}
+
+impl NativeImages {
+    /// The Vulkan image of `shape` and its device-local memory (from a block, or an allocation of its own where the device requires one,
+    /// `memplace`), with nothing in it. `srgb_pair`: the image is made viewable as that format (Vulkan: `VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT`
+    /// and a `VkImageFormatListCreateInfo` naming exactly the format and its twin, which lets the driver keep the image compressed); None:
+    /// a plain image, no flag and no list. Cost: one image creation and one binding.
+    pub(super) fn make_image(&mut self, shape: &Shape, usage: vk::ImageUsageFlags, cube_ok: bool, srgb_pair: Option<vk::Format>) -> Result<(vk::Image, vk::DeviceMemory), &'static str> {
+        let c = ctx();
+        let view_formats = [shape.format, srgb_pair.unwrap_or(shape.format)];
+        let mut format_list = vk::ImageFormatListCreateInfo::default().view_formats(&view_formats);
+        let mut flags = if cube_ok { vk::ImageCreateFlags::CUBE_COMPATIBLE } else { vk::ImageCreateFlags::empty() };
+        if srgb_pair.is_some() {
+            flags |= vk::ImageCreateFlags::MUTABLE_FORMAT;
+        }
+        let ci = vk::ImageCreateInfo::default()
+            .flags(flags)
+            .image_type(if shape.volume { vk::ImageType::TYPE_3D } else { vk::ImageType::TYPE_2D })
+            .format(shape.format)
+            .extent(vk::Extent3D { width: shape.width, height: shape.height, depth: shape.depth })
+            .mip_levels(shape.levels)
+            .array_layers(shape.layers)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(usage)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        // The live engine runs its compute queues on a family of their own where the device has one: an image used by queues of more
+        // than one family is `CONCURRENT` over exactly those families (`imagelife::sharing_families`); the replay's one queue keeps
+        // `EXCLUSIVE`.
+        let mut families = vec![c.queue_family];
+        families.extend(c.compute.as_ref().map(|k| k.family));
+        let sharing = super::imagelife::sharing_families(self.live_retire, &families);
+        super::imagelife::note_made(&sharing);
+        let ci = match &sharing {
+            Some(f) => ci.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(f),
+            None => ci,
+        };
+        let ci = if srgb_pair.is_some() { ci.push_next(&mut format_list) } else { ci };
+        let image = unsafe { c.device.create_image(&ci, None) }.map_err(|e| {
+            crate::warn!("native images: vkCreateImage {:?} {}x{} lv{} x{}: {e}", shape.format, shape.width, shape.height, shape.levels, shape.layers);
+            name::IMAGE_CREATE
+        })?;
+        match self.placer.bind_on(c, image) {
+            Ok(m) => Ok((image, m)),
+            Err(e) => {
+                crate::warn!("native images: image memory: {e}");
+                unsafe { c.device.destroy_image(image, None) };
+                Err(name::IMAGE_CREATE)
+            }
+        }
+    }
+}
+
 impl NativeImages {
     /// Makes the image and fills it: clear and upload recorded through `io.rec`, holes named through `io.holes`.
     pub(super) fn create(&mut self, io: &mut Io<'_>, p: Plan) -> Result<(), &'static str> {
@@ -33,54 +95,11 @@ impl NativeImages {
         if p.cube && !cube_ok {
             return Err(name::IMAGE_CUBE_UNSUPPORTED);
         }
-        // An image of a format with an sRGB twin is made viewable as the twin: a force-degamma S# (S# word 0 bit 20, RDNA2 ISA Table 46) reads
-        // the image through an sRGB view of it, the native PC way (Vulkan: `VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT` and a view of the compatible
-        // sRGB format). The format list names exactly the two formats (`VkImageFormatListCreateInfo`), which lets the driver keep the image
-        // compressed. Cost: a flag and one list on creation of each image of such a format (no per-frame work); a device that does not offer
-        // image format lists makes the image as before. A depth image has no twin.
-        let srgb_pair = if depth { None } else { self.srgb_pair_for(p.format, usage, cube_ok, p.volume, (p.width, p.height, p.layers, p.levels)) };
-        let view_formats = [p.format, srgb_pair.unwrap_or(p.format)];
-        let mut format_list = vk::ImageFormatListCreateInfo::default().view_formats(&view_formats);
-        let mut flags = if cube_ok { vk::ImageCreateFlags::CUBE_COMPATIBLE } else { vk::ImageCreateFlags::empty() };
-        if srgb_pair.is_some() {
-            flags |= vk::ImageCreateFlags::MUTABLE_FORMAT;
-        }
-        let ci = vk::ImageCreateInfo::default()
-            .flags(flags)
-            .image_type(if p.volume { vk::ImageType::TYPE_3D } else { vk::ImageType::TYPE_2D })
-            .format(p.format)
-            .extent(vk::Extent3D { width: p.width, height: p.height, depth: p.depth })
-            .mip_levels(p.levels)
-            .array_layers(p.layers)
-            .samples(vk::SampleCountFlags::TYPE_1)
-            .tiling(vk::ImageTiling::OPTIMAL)
-            .usage(usage)
-            .initial_layout(vk::ImageLayout::UNDEFINED);
-        // The live engine runs its compute queues on a family of their own where the device has one: an image used by queues of more
-        // than one family is `CONCURRENT` over exactly those families (`imagelife::sharing_families`); the replay's one queue keeps
-        // `EXCLUSIVE`.
-        let mut families = vec![c.queue_family];
-        families.extend(c.compute.as_ref().map(|k| k.family));
-        let sharing = super::imagelife::sharing_families(self.live_retire, &families);
-        super::imagelife::note_made(&sharing);
-        let ci = match &sharing {
-            Some(f) => ci.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(f),
-            None => ci,
-        };
-        let ci = if srgb_pair.is_some() { ci.push_next(&mut format_list) } else { ci };
-        let image = unsafe { c.device.create_image(&ci, None) }.map_err(|e| {
-            crate::warn!("native images: vkCreateImage {:?} {}x{} lv{} x{}: {e}", p.format, p.width, p.height, p.levels, p.layers);
-            name::IMAGE_CREATE
-        })?;
-        // Device-local memory from a block, or an allocation of its own where the device requires one (`memplace`).
-        let memory = match self.placer.bind_on(c, image) {
-            Ok(m) => m,
-            Err(e) => {
-                crate::warn!("native images: image memory: {e}");
-                unsafe { c.device.destroy_image(image, None) };
-                return Err(name::IMAGE_CREATE);
-            }
-        };
+        // An image of a format with an sRGB twin is made viewable as the twin only when the guest image has been read through a force-degamma
+        // sampler (`srgb_family`, `srgbpair.rs`); every other image is made plain, as it always was. A depth image has no twin.
+        let srgb_pair = if depth || !self.srgb_family.contains(&p.base) { None } else { self.srgb_pair_for(p.format, usage, cube_ok, p.volume, (p.width, p.height, p.layers, p.levels)) };
+        let shape = Shape { format: p.format, width: p.width, height: p.height, depth: p.depth, levels: p.levels, layers: p.layers, volume: p.volume };
+        let (image, memory) = self.make_image(&shape, usage, cube_ok, srgb_pair)?;
         let (range, slice) = match &p.layout {
             Ok(l) => (Some((p.base, l.slice_size * p.layers as u64)), Some(l.slice_size)),
             Err(_) => (None, None),

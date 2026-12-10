@@ -33,6 +33,15 @@ const OVERRUN_DWORDS: u64 = 0x4000;
 /// Indirect-buffer nesting limit.
 const MAX_DEPTH: u32 = 8;
 
+/// The private BRANCH's compare function value that PAL's `ME_WAIT_REG_MEM_function_enum` (0 to 6) does not define. The detail is the value.
+const BRANCH_FUNCTION_UNDEFINED: u32 = 7;
+/// A BRANCH compare function no source defines (`branch_function_unmodelled:7`).
+const BRANCH_FUNCTION_UNMODELLED: &str = "branch_function_unmodelled:";
+/// A BRANCH with nonzero mode bits (`ctl & 3`; `branch_mode_unmodelled:<mode>`): no source gives them a meaning.
+const BRANCH_MODE_UNMODELLED: &str = "branch_mode_unmodelled:";
+/// A DMA_DATA with `sas` set and a `src_sel` of 1 (gds) or 3 (l2); the detail is the `src_sel` (`dma_data_src_sel_sas_unmodelled:1`).
+const DMA_DATA_SRC_SEL_SAS_UNMODELLED: &str = "dma_data_src_sel_sas_unmodelled:";
+
 /// The save hole kind of a page the CPU rewrote while the frame's submissions were read (`save.rs`).
 const REWROTE_KIND: &str = "cpu_rewrote_between_reads";
 /// The page of `cpuv-<i>.bin`.
@@ -763,7 +772,9 @@ impl Reader {
             }
             op::DMA_DATA => {
                 self.probe_cmd("cp dma_data", opcode, self.counts.dma_data + 1);
-                self.dma_data(p)
+                if self.dma_data_source_defined(p(0), p(5)) {
+                    self.dma_data(p)
+                }
             }
             op::RELEASE_MEM => {
                 self.probe_cmd("cp release_mem", opcode, self.counts.release_mem + 1);
@@ -1089,6 +1100,36 @@ impl Reader {
         }
     }
 
+    /// The private BRANCH's control dword (`mode | func << 8`, `sceAgcCbBranch` writes `mode & 3` and `func & 7`). The compare function is the
+    /// WAIT_REG_MEM function: PAL `ME_WAIT_REG_MEM_function_enum` defines 0 to 6 and no value 7 (`compare` has no answer for it). Nothing the port
+    /// holds gives the two mode bits (`ctl & 3`) a meaning. Either one makes the packet refuse by name: no condition is read and neither buffer
+    /// is taken (the walk goes on after the packet). Cost: two compares on the control dword already read.
+    fn branch_fields_defined(&mut self, ctl: u32) -> bool {
+        let (func, mode) = ((ctl >> 8) & 7, ctl & 3);
+        if func == BRANCH_FUNCTION_UNDEFINED {
+            self.skips.note_detail(BRANCH_FUNCTION_UNMODELLED, func);
+        }
+        if mode != 0 {
+            self.skips.note_detail(BRANCH_MODE_UNMODELLED, mode);
+        }
+        func != BRANCH_FUNCTION_UNDEFINED && mode == 0
+    }
+
+    /// DMA_DATA `src_sel` (dword 1 bits 30:29, PAL `ME_DMA_DATA_src_sel_enum`: 0 `src_addr_using_sas`, 1 `gds`, 2 `data`, 3 `src_addr_using_l2`)
+    /// and `sas` (dword 6 bit 26, `ME_DMA_DATA_sas_enum`: 0 memory, 1 register). PAL ties the address space to `src_addr_using_sas` only: with
+    /// `gds` there is no address, with `src_addr_using_l2` the address is an L2 one, and no source says what `sas` does for either. That
+    /// combination (`sceAgcDcbDmaData` can write it: `src & 3` and `(src >> 2) & 1` are independent) refuses by name and carries nothing out.
+    /// Every other value keeps its behaviour in `dma_data`. Cost: a shift and a compare on the two dwords already read.
+    fn dma_data_source_defined(&mut self, c1: u32, c6: u32) -> bool {
+        let src_sel = (c1 >> 29) & 3;
+        if (c6 >> 26) & 1 != 0 && (src_sel == 1 || src_sel == 3) {
+            self.counts.dma_data += 1;
+            self.skips.note_detail(DMA_DATA_SRC_SEL_SAS_UNMODELLED, src_sel);
+            return false;
+        }
+        true
+    }
+
     /// The private packets (`[NOP header, DS_MAGIC, op, args...]`).
     fn private(&mut self, operation: u32, at: u64, n: u64, a: &dyn Fn(u64) -> u32) -> Flow {
         match operation {
@@ -1111,6 +1152,9 @@ impl Reader {
             pop::POP_MARKER => self.markers = self.markers.saturating_sub(1),
             pop::BRANCH => {
                 let ctl = a(0);
+                if !self.branch_fields_defined(ctl) {
+                    return Flow::Next;
+                }
                 let cmp = addr64(a(1), a(2));
                 let mask = addr64(a(3), a(4));
                 let reference = addr64(a(5), a(6));

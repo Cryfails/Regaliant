@@ -308,3 +308,172 @@ fn r12_private_branch_picks_buffer_1_or_2_from_the_64_bit_word_under_the_mask() 
         assert!(rig.reader.skips.is_empty() && rig.reader.stops.is_empty());
     }
 }
+
+/// The private BRANCH's control dword is `mode | func << 8` (`sceAgcCbBranch` writes `mode & 3` and `func & 7`, so the game library can write func 7 and
+/// any mode). PAL `ME_WAIT_REG_MEM_function_enum` defines the function values 0 to 6 only, and no source gives the mode bits a meaning: func 7 and
+/// every nonzero mode value refuse by name (`branch_function_unmodelled:7`, `branch_mode_unmodelled:<mode>`), read no condition, take neither buffer
+/// and the walk goes on after the packet. Must change nothing: funcs 0 to 6 with mode 0 choose a buffer as before and name nothing.
+#[test]
+fn fuagcbranch_func_7_and_nonzero_mode_refuse_by_name_and_take_no_buffer() {
+    let (cond, l1, l2, after) = (BASE + 0x8_0000, BASE + 0x8_1000, BASE + 0x8_2000, BASE + 0x8_3000);
+    let buf1 = cat(&[write_label(l1, 0x11)]);
+    let buf2 = cat(&[write_label(l2, 0x22), pkt(op::DRAW_INDEX_AUTO, &[3, 0])]);
+    let branch = |ctl: u32, word: u64, reference: u64| {
+        let mut rig = Rig::new();
+        rig.host.put(cond, &[lo(word), hi(word)]);
+        let (b1, b2) = (rig.place(&buf1), rig.place(&buf2));
+        rig.run(&cat(&[
+            private(pop::BRANCH, &[ctl, lo(cond), hi(cond), !0, !0, lo(reference), hi(reference), lo(b1), hi(b1), buf1.len() as u32, lo(b2), hi(b2), buf2.len() as u32]),
+            write_label(after, 0x33),
+        ]));
+        rig
+    };
+    let taken = |rig: &Rig| (rig.host.get(l1) == 0x11, rig.host.get(l2) == 0x22);
+    // Func 7 with mode 0: both a word that is equal to and one that differs from the reference (the old answer was false, buffer 2, for both).
+    for (word, reference) in [(5u64, 5u64), (6, 5), (4, 5)] {
+        let rig = branch(7 << 8, word, reference);
+        assert_eq!(taken(&rig), (false, false), "func 7 word {word}");
+        assert_eq!(named_skips(&rig), vec![("branch_function_unmodelled:7".to_string(), 1)], "func 7 word {word}");
+        assert_eq!((rig.counts().draws, rig.host.get(after)), (0, 0x33), "the walk goes on after the packet");
+        assert!(rig.reader.stops.is_empty());
+    }
+    // Every nonzero mode value with every function (0 to 7): named by mode (and by function too when it is 7), no buffer, whatever the comparison says.
+    for mode in 1u32..=3 {
+        for func in 0u32..=7 {
+            let rig = branch((func << 8) | mode, 5, 5);
+            assert_eq!(taken(&rig), (false, false), "func {func} mode {mode}");
+            let mut want = vec![(format!("branch_mode_unmodelled:{mode}"), 1u64)];
+            if func == 7 {
+                want.insert(0, ("branch_function_unmodelled:7".to_string(), 1));
+            }
+            assert_eq!(named_skips(&rig), want, "func {func} mode {mode}");
+            assert_eq!((rig.counts().draws, rig.host.get(after)), (0, 0x33));
+        }
+    }
+    // The refusal reads nothing: with an unmapped condition word func 7 names only itself, not the unreadable condition.
+    let nowhere = BASE + 0x40_0000;
+    let mut rig = Rig::new();
+    rig.host.set_limits(u64::MAX, nowhere);
+    rig.run(&private(pop::BRANCH, &[7 << 8, lo(nowhere), hi(nowhere), !0, !0, 0, 0, 0, 0, 0, 0, 0, 0]));
+    assert_eq!(named_skips(&rig), vec![("branch_function_unmodelled:7".to_string(), 1)]);
+    // Must change nothing: funcs 0 to 6 with mode 0 take buffer 1 or 2 by the comparison and name nothing.
+    for func in 0u32..=6 {
+        for (word, reference) in [(4u64, 5u64), (5, 5), (6, 5)] {
+            let pass = match func {
+                0 => true,
+                1 => word < reference,
+                2 => word <= reference,
+                3 => word == reference,
+                4 => word != reference,
+                5 => word >= reference,
+                _ => word > reference,
+            };
+            let rig = branch(func << 8, word, reference);
+            assert_eq!(taken(&rig), (pass, !pass), "func {func} word {word}");
+            assert!(rig.reader.skips.is_empty(), "func {func}: {:?}", rig.reader.skips);
+            assert_eq!(rig.host.get(after), 0x33);
+        }
+    }
+}
+
+/// WRITE_DATA `dst_sel` (PAL `ME_WRITE_DATA_dst_sel_enum`, a 4-bit field: 0 mem_mapped_register, 1 memory_sync_across_grbm, 2 tc_l2, 3 gds, 5 memory;
+/// 4 and 6 to 15 are not defined). The reader carries out 0, 1, 2 and 5; every other value names `write_data_dst_<value>` and writes nothing.
+#[test]
+fn fuagcbranch_write_data_every_dst_sel_value_is_carried_out_or_named() {
+    let at = BASE + 0x8_0000;
+    let reg = SH_ADDR + 4 * 3;
+    for dst in 0u32..16 {
+        let mut rig = Rig::new();
+        let addr = if dst == 0 { reg as u64 } else { at };
+        rig.run(&pkt(op::WRITE_DATA, &[dst << 8, lo(addr), hi(addr), 0x1234]));
+        assert_eq!(rig.counts().write_data, 1, "dst {dst}");
+        match dst {
+            0 => {
+                assert_eq!(rig.reader.reg(Space::Sh, 3), 0x1234, "dst 0 writes the register");
+                assert!(rig.reader.skips.is_empty(), "{:?}", rig.reader.skips);
+            }
+            1 | 2 | 5 => {
+                assert_eq!(rig.host.get(at), 0x1234, "dst {dst} writes memory");
+                assert!(rig.reader.skips.is_empty(), "dst {dst}: {:?}", rig.reader.skips);
+            }
+            _ => {
+                assert_eq!(rig.host.get(at), 0, "dst {dst} writes nothing");
+                assert_eq!(rig.reader.reg(Space::Sh, 3), 0, "dst {dst} writes no register");
+                assert_eq!(named_skips(&rig), vec![(format!("write_data_dst_{dst}"), 1)], "dst {dst}");
+            }
+        }
+    }
+}
+
+/// DMA_DATA `src_sel` (dword 1 bits 30:29, PAL `ME_DMA_DATA_src_sel_enum`: 0 src_addr_using_sas, 1 gds, 2 data, 3 src_addr_using_l2) with `sas` (dword 6
+/// bit 26: 0 memory, 1 register), and `dst_sel` (bits 21:20, `ME_DMA_DATA_dst_sel_enum`: 0 dst_addr_using_das, 1 gds, 2 dst_nowhere, 3 dst_addr_using_l2)
+/// with `das` (bit 27). Carried out: src_sel 0 (memory or, with sas, the register file), 2 and 3 (memory); dst_sel 0 and 3 (memory), 2 (nowhere).
+/// Named: gds (src_sel 1, dst_sel 1) and a register destination (das); `sas` with src_sel 1 or 3 is a combination no source defines and is named
+/// `dma_data_src_sel_sas_unmodelled:<src_sel>`, with nothing written (it used to write the register file's value).
+#[test]
+fn fuagcbranch_dma_data_every_src_sel_and_dst_sel_value_is_carried_out_or_named() {
+    let (src, dst) = (BASE + 0x9_0000, BASE + 0x9_1000);
+    let reg_addr = 0x30000 + 4 * 0xC1;
+    // The packet: src_sel, dst_sel, sas, das; the source is memory words 0x11.. (or the immediate 0xAB for src_sel 2, or the register address for sas).
+    let run = |src_sel: u32, dst_sel: u32, sas: bool, das: bool| {
+        let mut rig = Rig::new();
+        rig.host.put(src, &[0x11, 0x22, 0x33, 0x44]);
+        let src_word = if src_sel == 2 { 0xAB } else if sas { reg_addr } else { lo(src) };
+        let c1 = (src_sel << 29) | (dst_sel << 20);
+        let c6 = 16 | ((sas as u32) << 26) | ((das as u32) << 27);
+        rig.run(&cat(&[pkt(op::SET_UCONFIG_REG, &[0xC1, 9]), pkt(op::DMA_DATA, &[c1, src_word, if src_sel == 2 || sas { 0 } else { hi(src) }, lo(dst), hi(dst), c6])]));
+        rig
+    };
+    let words = |rig: &Rig| [rig.host.get(dst), rig.host.get(dst + 4), rig.host.get(dst + 8), rig.host.get(dst + 12)];
+    let gds_or_register = ("dma_data_src_register_or_gds".to_string(), 1u64);
+    for src_sel in 0u32..4 {
+        for sas in [false, true] {
+            let rig = run(src_sel, 0, sas, false);
+            let ctx = format!("src_sel {src_sel} sas {sas}");
+            assert_eq!(rig.counts().dma_data, 1, "{ctx}");
+            match (src_sel, sas) {
+                (0, false) | (3, false) => {
+                    assert_eq!(words(&rig), [0x11, 0x22, 0x33, 0x44], "{ctx}: a memory copy");
+                    assert!(rig.reader.skips.is_empty(), "{ctx}: {:?}", rig.reader.skips);
+                }
+                (0, true) => {
+                    assert_eq!(words(&rig), [9; 4], "{ctx}: the register file's value");
+                    assert_eq!(named_skips(&rig), vec![gds_or_register.clone()], "{ctx}");
+                }
+                (2, _) => {
+                    assert_eq!(words(&rig), [0xAB; 4], "{ctx}: the immediate fill");
+                    assert!(rig.reader.skips.is_empty(), "{ctx}: {:?}", rig.reader.skips);
+                }
+                (1, false) => {
+                    assert_eq!(words(&rig), [0; 4], "{ctx}: gds has no value");
+                    assert_eq!(named_skips(&rig), vec![gds_or_register.clone()], "{ctx}");
+                }
+                (1, true) | (3, true) => {
+                    assert_eq!(words(&rig), [0; 4], "{ctx}: nothing written");
+                    assert_eq!(named_skips(&rig), vec![(format!("dma_data_src_sel_sas_unmodelled:{src_sel}"), 1)], "{ctx}");
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+    for dst_sel in 0u32..4 {
+        for das in [false, true] {
+            let rig = run(0, dst_sel, false, das);
+            let ctx = format!("dst_sel {dst_sel} das {das}");
+            match (dst_sel, das) {
+                (0, false) | (3, false) => {
+                    assert_eq!(words(&rig), [0x11, 0x22, 0x33, 0x44], "{ctx}");
+                    assert!(rig.reader.skips.is_empty(), "{ctx}");
+                }
+                (2, false) => {
+                    assert_eq!(words(&rig), [0; 4], "{ctx}: dst_nowhere");
+                    assert!(rig.reader.skips.is_empty(), "{ctx}");
+                }
+                _ => {
+                    assert_eq!(words(&rig), [0; 4], "{ctx}: nothing written");
+                    assert_eq!(named_skips(&rig), vec![("dma_data_dst_register_or_gds".to_string(), 1)], "{ctx}");
+                }
+            }
+        }
+    }
+}

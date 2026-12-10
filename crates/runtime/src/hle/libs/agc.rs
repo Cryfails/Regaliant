@@ -768,3 +768,175 @@ pub fn register(r: &mut Registry) {
         sceAgcCreateInterpolantMapping, sceAgcCreatePrimState, sceAgcUpdatePrimState,
     ]);
 }
+
+#[cfg(test)]
+mod input_control_tests {
+    use super::*;
+
+    // SPI_PS_INPUT_CNTL register fields (PAL/Mesa register layout, as the game library's own text above `ps_input_cntl`
+    // lists them): OFFSET[5:0] (bit 5 = use DEFAULT_VAL), DEFAULT_VAL[9:8], FLAT_SHADE[10], FP16_INTERP_MODE[19],
+    // USE_DEFAULT_ATTR1[20], DEFAULT_VAL_ATTR1[22:21], ATTR0_VALID[24], ATTR1_VALID[25].
+    const OFFSET_USE_DEFAULT: u32 = 1 << 5;
+    const FLAT_SHADE: u32 = 1 << 10;
+    const FP16_INTERP_MODE: u32 = 1 << 19;
+    const USE_DEFAULT_ATTR1: u32 = 1 << 20;
+    const ATTR0_VALID: u32 = 1 << 24;
+    const ATTR1_VALID: u32 = 1 << 25;
+
+    // The PS input semantic word (the game library's text): semantic[7:0], hardware_mapping[15:8], size[19:16], f16 halves
+    // mask[21:20], flat[22], linear[23], custom[24], default_value[29:28], default_value_hi[31:30].
+    fn ps_word(semantic: u32, mapping: u32, size: u32, f16: u32, flat: u32, linear: u32, custom: u32, default: u32, hi: u32) -> u32 {
+        semantic | mapping << 8 | size << 16 | f16 << 20 | flat << 22 | linear << 23 | custom << 24 | default << 28 | hi << 30
+    }
+
+    // A GS/VS output semantic word: semantic[7:0], hardware_mapping[15:8] (the parameter slot), size[19:16], f16 mask[21:20].
+    fn out_word(semantic: u32, param: u32, f16: u32) -> u32 {
+        semantic | param << 8 | f16 << 20
+    }
+
+    /// The rule written out field by field from the layout above, for every combination.
+    fn reference(ps: u32, gs: Option<u32>) -> u32 {
+        let semantic_default = (ps >> 28) & 3;
+        let flat = (ps >> 22) & 1 | (ps >> 24) & 1;
+        let f16 = (ps >> 20) & 3;
+        let mut value = semantic_default << 8;
+        value |= match gs { Some(g) => (g >> 8) & 0x1f, None => OFFSET_USE_DEFAULT };
+        if flat == 1 {
+            value |= FLAT_SHADE;
+        }
+        if f16 != 0 {
+            value |= FP16_INTERP_MODE;
+            if f16 & 1 != 0 { value |= ATTR0_VALID; }
+            if f16 & 2 != 0 { value |= ATTR1_VALID; }
+            value |= ((ps >> 30) & 3) << 21;
+            let produced = gs.map_or(0, |g| (g >> 20) & 3);
+            if f16 & 2 != 0 && produced & 2 == 0 { value |= USE_DEFAULT_ATTR1; }
+        }
+        value
+    }
+
+    #[test]
+    fn the_first_output_with_the_same_semantic_feeds_the_input() {
+        let ps = ps_word(0x05, 0, 0, 0, 0, 0, 0, 0, 0);
+        // A match at output 0.
+        let outputs = [out_word(0x05, 7, 0), out_word(0x06, 8, 0), out_word(0x07, 9, 0), out_word(0x08, 10, 0)];
+        assert_eq!(input_control(ps, outputs.into_iter()), 7);
+        // A match at output 3 (the others differ in the low byte).
+        let outputs = [out_word(0x01, 1, 0), out_word(0x02, 2, 0), out_word(0x03, 3, 0), out_word(0x05, 11, 0)];
+        assert_eq!(input_control(ps, outputs.into_iter()), 11);
+        // Two outputs with the same low byte: the first wins, in either order.
+        let outputs = [out_word(0x01, 1, 0), out_word(0x05, 12, 0), out_word(0x05, 13, 0)];
+        assert_eq!(input_control(ps, outputs.into_iter()), 12);
+        let outputs = [out_word(0x05, 13, 0), out_word(0x05, 12, 0)];
+        assert_eq!(input_control(ps, outputs.into_iter()), 13);
+        // The match reads the low byte only: the other bits of the two words do not take part.
+        let outputs = [(0xfff1_ff05 & !0xff00) | 14 << 8];
+        assert_eq!(input_control(ps_word(0x05, 3, 9, 0, 0, 0, 0, 0, 0), outputs.into_iter()) & 0x1f, 14);
+        // Every semantic low byte matches itself and no other.
+        for semantic in 0..=0xff_u32 {
+            let ps = ps_word(semantic, 0, 0, 0, 0, 0, 0, 0, 0);
+            let outputs: Vec<u32> = (0..=0xff_u32).map(|s| out_word(s, s & 0x1f, 0)).collect();
+            assert_eq!(input_control(ps, outputs.iter().copied()), semantic & 0x1f, "semantic {semantic:#x}");
+        }
+    }
+
+    #[test]
+    fn an_input_with_no_matching_output_uses_its_default() {
+        // Empty output list, and an output list with no equal low byte: OFFSET[5] set, nothing else.
+        for outputs in [vec![], vec![out_word(0x01, 1, 0), out_word(0x02, 2, 0), out_word(0x04, 4, 0)]] {
+            assert_eq!(input_control(ps_word(0x05, 0, 0, 0, 0, 0, 0, 0, 0), outputs.iter().copied()), OFFSET_USE_DEFAULT);
+            for default in 0..4 {
+                let ps = ps_word(0x05, 0, 0, 0, 0, 0, 0, default, 0);
+                assert_eq!(input_control(ps, outputs.iter().copied()), OFFSET_USE_DEFAULT | default << 8);
+            }
+        }
+    }
+
+    #[test]
+    fn every_field_of_the_input_word_and_the_register_follows_the_layout() {
+        let mapped = [out_word(0x05, 0, 0), out_word(0x05, 1, 1), out_word(0x05, 0x1f, 2), out_word(0x05, 0x13, 3)];
+        for semantic in [0x05u32, 0xff] {
+            for mapping in [0u32, 0xff] {
+                for size in [0u32, 0xf] {
+                    for f16 in 0..4 {
+                        for flat in 0..2 {
+                            for linear in 0..2 {
+                                for custom in 0..2 {
+                                    for default in 0..4 {
+                                        for hi in 0..4 {
+                                            let ps = ps_word(semantic, mapping, size, f16, flat, linear, custom, default, hi);
+                                            // No output carries this semantic (or it is absent): the default path.
+                                            let outputs: Vec<u32> = mapped.iter().map(|w| (w & !0xff) | ((semantic ^ 1) & 0xff)).collect();
+                                            assert_eq!(input_control(ps, outputs.iter().copied()), reference(ps, None), "none {ps:#x}");
+                                            // An output carries it, with every parameter slot and f16 mask.
+                                            for param in 0..=0xff {
+                                                for produced in 0..4 {
+                                                    let out = out_word(semantic, param, produced);
+                                                    let got = input_control(ps, [out].into_iter());
+                                                    assert_eq!(got, reference(ps, Some(out)), "ps {ps:#x} out {out:#x}");
+                                                    // OFFSET is the low five bits of the producer's hardware mapping: bit 5 never set.
+                                                    assert_eq!(got & 0x3f, param & 0x1f);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fields_the_rule_does_not_read_change_nothing() {
+        // hardware_mapping, size and linear of the input word, and the size and bits above bit 21 of the output word.
+        let out = out_word(0x05, 9, 0);
+        let base = input_control(ps_word(0x05, 0, 0, 0, 0, 0, 0, 0, 0), [out].into_iter());
+        for (mapping, size, linear) in [(0xff, 0, 0), (0, 0xf, 0), (0, 0, 1), (0xab, 7, 1)] {
+            assert_eq!(input_control(ps_word(0x05, mapping, size, 0, 0, linear, 0, 0, 0), [out].into_iter()), base);
+        }
+        for noise in [0xf_0000, 0xffc0_0000] {
+            assert_eq!(input_control(ps_word(0x05, 0, 0, 0, 0, 0, 0, 0, 0), [out | noise].into_iter()), base);
+        }
+        // With no f16 half the producer's f16 mask and the hi default do not appear in the register.
+        assert_eq!(input_control(ps_word(0x05, 0, 0, 0, 0, 0, 0, 0, 3), [out_word(0x05, 9, 3)].into_iter()), base);
+    }
+
+    #[test]
+    fn the_interpolant_mapping_writes_the_rule_and_the_identity_for_unused_slots() {
+        let gs_outputs = [out_word(0x01, 3, 0), out_word(0x02, 4, 0), out_word(0x03, 5, 0)];
+        let ps_inputs = [ps_word(0x03, 0, 0, 0, 0, 0, 0, 0, 0), ps_word(0x09, 0, 0, 0, 0, 0, 0, 2, 0), ps_word(0x01, 0, 0, 0, 1, 0, 0, 0, 0)];
+        // Header words at the offsets the call reads: n_in at +0x50, the input array at +INPUT_SEMANTICS, n_out (u16) at +0x56,
+        // the output array at +OUTPUT_SEMANTICS.
+        let mut gs = vec![0u64; 16];
+        let mut ps = vec![0u64; 16];
+        let (gs_base, ps_base) = (gs.as_mut_ptr() as u64, ps.as_mut_ptr() as u64);
+        let mut regs = vec![0u64; 32];
+        unsafe {
+            *((gs_base + 0x56) as *mut u16) = gs_outputs.len() as u16;
+            *((gs_base + shader::OUTPUT_SEMANTICS) as *mut u64) = gs_outputs.as_ptr() as u64;
+            *((ps_base + 0x50) as *mut u32) = ps_inputs.len() as u32;
+            *((ps_base + shader::INPUT_SEMANTICS) as *mut u64) = ps_inputs.as_ptr() as u64;
+            assert_eq!(interpolant_mapping(regs.as_mut_ptr() as u64, gs_base, ps_base), 0);
+        }
+        for i in 0..32u32 {
+            let (reg, value) = ((regs[i as usize] & 0xffff_ffff) as u32, (regs[i as usize] >> 32) as u32);
+            assert_eq!(reg, REG_SPI_PS_INPUT_CNTL_0 + i);
+            let expected = match i {
+                0 => 5,
+                1 => OFFSET_USE_DEFAULT | 2 << 8,
+                2 => 3 | FLAT_SHADE,
+                _ => i,
+            };
+            assert_eq!(value, expected, "slot {i}");
+        }
+        // No PS object: all 32 slots are the identity.
+        let mut regs = vec![0u64; 32];
+        unsafe { assert_eq!(interpolant_mapping(regs.as_mut_ptr() as u64, 0, 0), 0) };
+        for i in 0..32u32 {
+            assert_eq!((regs[i as usize] >> 32) as u32, i);
+        }
+    }
+}

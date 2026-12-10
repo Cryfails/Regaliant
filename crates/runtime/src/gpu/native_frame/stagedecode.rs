@@ -1302,6 +1302,8 @@ pub struct NativeStages {
     cover_ps: HashMap<u64, Result<(), &'static str>>,
     /// The arena-reading part of the stage decodes of this frame, by everything it is a function of.
     memo: HashMap<MemoKey, Memo>,
+    /// Whether the code of a program (by its hash) is closed and stores nothing (`Stages::stores_nothing`).
+    store_free: HashMap<u64, bool>,
     /// Words the decode reads, in order (address, bytes): one stage's.
     log: RefCell<Vec<(u64, u64)>>,
     /// The unrun book a draw's reads are not asked (`Guest::log`); the lane checks the logged ranges itself.
@@ -1724,6 +1726,7 @@ impl NativeStages {
             cover_vs: HashMap::new(),
             cover_ps: HashMap::new(),
             memo: HashMap::new(),
+            store_free: HashMap::new(),
             log: RefCell::new(Vec::new()),
             none: Unrun::default(),
             run_all: false,
@@ -2036,7 +2039,7 @@ impl NativeStages {
         self.lax_scratch.borrow_mut().clear();
         let stood_extent: RefCell<Vec<StandIn>> = RefCell::new(Vec::new());
         let out = (|| -> Result<Arc<Facts>, Refuse> {
-            let guest = Guest { arena: &tried, stale: &Default::default(), unrun: Some(&self.none), blanket: false, log: Some(&self.log), sub: mem.sub, lax: self.run_all.then_some(&self.lax_scratch) };
+            let guest = Guest { arena: &tried, stale: &Default::default(), unrun: Some(super::issue::seam::BookRef::Plain(&self.none)), blanket: false, log: Some(&self.log), sub: mem.sub, lax: self.run_all.then_some(&self.lax_scratch) };
             let (spec_resources, resources, gpu) = self.resolve(&guest, planned, user, addr, &stood_extent)?;
             let sgpr = Self::sgpr_block(&guest, &planned.plan, user, addr);
             let reads = std::mem::take(&mut *self.log.borrow_mut());
@@ -2455,6 +2458,27 @@ impl Stages for NativeStages {
             }
         }
         Ok(stores)
+    }
+
+    fn stores_nothing(&mut self, regs: &Regs, mem: &StageMem<'_>) -> bool {
+        let vs_addr = program_addr(sh(regs, ES_PGM_LO), sh(regs, ES_PGM_HI));
+        let ps_addr = program_addr(sh(regs, PS_PGM_LO), sh(regs, PS_PGM_HI));
+        for (k, addr) in [vs_addr, ps_addr].into_iter().enumerate() {
+            // (A draw with no pixel stage has none to read.)
+            if k == 1 && addr == 0 {
+                continue;
+            }
+            let Ok(code) = self.program(mem, addr) else { return false };
+            let hash = code.hash;
+            let free = *self.store_free.entry(hash).or_insert_with(|| {
+                // The same three facts `code_only` states for a stage it leaves out of its answer.
+                closed_prefix(&code.insts) && rdna::analysis::unbounded_store(&code.insts).is_none() && !rdna::analysis::has_store(&code.insts)
+            });
+            if !free {
+                return false;
+            }
+        }
+        true
     }
 
     fn begin_frame(&mut self) {

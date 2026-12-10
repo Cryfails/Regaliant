@@ -1,0 +1,179 @@
+//! Depth-comparing samples in a compute dispatch: the comparing form of a sampler resource.
+//!
+//! A program that samples an image with a depth comparison (`image_sample_c*`, `image_gather4_c*`) has, for the S# it samples with, a
+//! second binding of the lowering (`BindingKind::CompareSampler`, the recipe row `compare_sampler`; in the bindless form the second
+//! dword of the sampler's bind row and the second half of each pair row). The dispatch binds there a sampler made with Vulkan
+//! `compareEnable` and the S# DEPTH_COMPARE_FUNC as `compareOp` (`ImageStore::sampler_compare(S#, true, ..)`, the form `draw.rs` makes
+//! with `StageIo::build`), next to a view that can be depth-compared (the draw lane's checks):
+//!
+//! * RDNA2 ISA 8.2.7, Table 46 (S# DEPTH_COMPARE_FUNC, word 0 bits 14:12) and Mesa `gfx10-rsrc.json` `SQ_IMG_SAMP_WORD0`: 0 never,
+//!   1 less, 2 equal, 3 less or equal, 4 greater, 5 not equal, 6 greater or equal, 7 always; `rres_sampler::create_info` maps every
+//!   value to its `VkCompareOp`, and the sampler is made with it whole (this file adds no mapping).
+//! * Vulkan, textures chapter, "Depth Compare Operation": a sampler with `compareEnable` is used with `OpImage*Dref*`, and "Sampling
+//!   and depth comparison": the image view's format features must contain `VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_DEPTH_COMPARISON_BIT`
+//!   (VUID-vkCmdDispatch-None-06479); the Dref instructions "must not consume an image whose Dim is 3D"
+//!   (VUID-StandaloneSpirv-OpImage-04777) and a multisampled image is no image of them (SPIR-V `OpImageSampleDref*Lod`): a T# TYPE
+//!   other than 2D, cube and 2D array (RDNA2 ISA Table 45: 9, 11, 13) is no image of a comparison.
+//! * The comparison result is one value: the T# DST_SEL_X must select R (`4`), as the draw lane requires.
+//!
+//! Cost: one pass over the plan's image instructions per program at analysis (cached with the analysis, `Analysed::compare_pairs`);
+//! per dispatch one cached sampler lookup per row of a comparing S# (`ImageStore::sampler_compare`, a map hit after the first) and, for each
+//! compare pair, a few compares on the T# word 3 and the surface, plus one cached format-property answer per format. The GPU does
+//! nothing beyond the comparison sample.
+//!
+//! What is not handled is refused by name: a comparing row with no compare pair (`compare_sampler`), an S# or an image a shader of
+//! the frame wrote (`compare_sampler_gpu_resolved`, `compare_sampler_view_unresolved`: the resolver has no job for the comparing form and
+//! the CPU has no format to check), an image the dispatch also writes (`compare_sampler_image_written`).
+
+use super::*;
+use crate::gpu::native_frame::draw::{compare_view_type, refusal as draw_refusal};
+use crate::gpu::native_pass::rres_sampler::SampleUses;
+use std::collections::HashMap;
+
+/// The lowering's name of the comparing binding of a sampler (`recipe::dispatch_slots`).
+pub(super) const SLOT: &str = "compare_sampler";
+/// The S# of a comparing row is one a shader of the frame wrote: the resolver's jobs look up the plain form only.
+pub(super) const GPU_RESOLVED: &str = "compare_sampler_gpu_resolved";
+/// The image of a compare pair is one a shader of the frame wrote (or is not bound): its format cannot be checked on the CPU.
+pub(super) const VIEW_UNRESOLVED: &str = "compare_sampler_view_unresolved";
+/// The image of a compare pair is also stored to by the dispatch (a storage view is no depth-compare view).
+pub(super) const IMAGE_WRITTEN: &str = "compare_sampler_image_written";
+
+/// The (image, sampler) resource pairs of the depth-comparing samples of a plan, given each image instruction's name by its pc
+/// (`images::is_compare_sample`: the modifier `c` of a sample or gather). Sorted, each pair once. A plain sample pairs nothing here.
+pub(super) fn pairs_of<S>(inst_res: &HashMap<u32, (usize, Option<usize>), S>, name_of: impl Fn(u32) -> Option<&'static str>) -> Vec<(usize, usize)> {
+    let mut pairs: Vec<(usize, usize)> = inst_res
+        .iter()
+        .filter_map(|(&pc, &(img, smp))| {
+            let smp = smp?;
+            name_of(pc).filter(|n| crate::gpu::native_frame::images::is_compare_sample(n)).map(|_| (img, smp))
+        })
+        .collect();
+    pairs.sort_unstable();
+    pairs.dedup();
+    pairs
+}
+
+/// [`pairs_of`] over a decoded program (the form `draw::StageIo::build` uses: the plan's `inst_res` and the instruction's name).
+pub(super) fn compare_pairs(insts: &[rdna::Inst], plan: &Plan) -> Vec<(usize, usize)> {
+    pairs_of(&plan.inst_res, |pc| insts.binary_search_by_key(&pc, |i| i.pc).ok().and_then(|k| insts[k].name()))
+}
+
+fn is_compare_row(row: &ResSlot) -> bool {
+    row.unsupported == Some(SLOT)
+}
+
+fn has_compare_row(slots: &ComputeSlots, res: usize) -> bool {
+    slots.res.iter().any(|s| s.res as usize == res && is_compare_row(s))
+}
+
+/// Why the dispatch cannot fill the rows of resource `res`, or None. The first row's own name stands as it did (`image_alt`, ...); a
+/// comparing row of a sampler no compare pair names stays refused by its name (`compare_sampler`), the first row or a later one.
+pub(super) fn unsupported(slots: &ComputeSlots, res: usize, pairs: &[(usize, usize)]) -> Option<&'static str> {
+    let paired = pairs.iter().any(|&(_, smp)| smp == res);
+    let mut rows = slots.res.iter().filter(|s| s.res as usize == res);
+    let first = rows.next()?;
+    match first.unsupported {
+        Some(SLOT) if paired => {}
+        Some(name) => return Some(name),
+        None => {}
+    }
+    if !paired && rows.any(is_compare_row) {
+        return Some(SLOT);
+    }
+    None
+}
+
+/// Why a sampler resource whose S# a shader of the frame wrote cannot be bound: it has a comparing row.
+pub(super) fn gpu_refusal(slots: &ComputeSlots, res: usize) -> Option<&'static str> {
+    has_compare_row(slots, res).then_some(GPU_RESOLVED)
+}
+
+/// One binding of a sampler resource.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Row {
+    pub binding: u32,
+    /// The comparing form of the S#.
+    pub compare: bool,
+}
+
+/// The bindings of sampler resource `res`, in the store's order: one for the plain form, one for the comparing form, or both.
+pub(super) fn sampler_rows(slots: &ComputeSlots, res: usize) -> Vec<Row> {
+    slots.res.iter().filter(|s| s.res as usize == res).map(|s| Row { binding: s.binding, compare: is_compare_row(s) }).collect()
+}
+
+/// The sampler of an S# in its plain or comparing form, under the border mapping its image's view needs (`images::border_map`). The
+/// plain form with no mapping is `ImageStore::sampler`, as the lane always made it; the comparing form is made with `compareEnable` and the
+/// S# DEPTH_COMPARE_FUNC (Table 46) as the `compareOp`.
+pub(super) fn sampler_of(images: &mut dyn ImageStore, words: &[u32; 4], compare: bool, map: Option<(u16, bool)>) -> Result<vk::Sampler, &'static str> {
+    if compare || map.is_some() {
+        images.sampler_compare(words, compare, SampleUses { border_dst_sel: map, ..Default::default() })
+    } else {
+        images.sampler(words)
+    }
+}
+
+/// Where a pair's row of the pair block takes the form's dword: the plain form first, the comparing form after it (one dword for an image,
+/// `IMAGE_TABLE_LEN` for an image table: `rdna::translate::pair_block_offset`).
+pub(super) fn pair_row_shift(compare: bool, table: bool) -> usize {
+    match (compare, table) {
+        (false, _) => 0,
+        (true, false) => 1,
+        (true, true) => tr::IMAGE_TABLE_LEN as usize,
+    }
+}
+
+/// The checks of one view a depth comparison reads (`draw.rs`, the compare pair checks of the draw): the T# type, the format
+/// feature of the view's format (`depth_compare_format`: the device's own answer for `SAMPLED_IMAGE_DEPTH_COMPARISON`), the DST_SEL.
+pub(super) fn check_view(t: &[u32; 8], surface: &Surface, images: &mut dyn ImageStore) -> Result<(), &'static str> {
+    if !compare_view_type(t[3] >> 28) {
+        return Err(draw_refusal::COMPARE_SAMPLER_NOT_DEPTH);
+    }
+    let supported = images.depth_compare_format(surface.format);
+    if surface.aspect != vk::ImageAspectFlags::DEPTH {
+        // A colour view: Vulkan makes a Dref invalid only on a depth/stencil view without the depth aspect; a colour format that has
+        // SAMPLED_IMAGE_DEPTH_COMPARISON takes it, one that has not is the named hole.
+        if !supported {
+            return Err(draw_refusal::COMPARE_ON_COLOR_FORMAT);
+        }
+    } else if !supported {
+        return Err(draw_refusal::COMPARE_SAMPLER_FORMAT);
+    }
+    if (t[3] & 7) != 4 {
+        return Err(draw_refusal::COMPARE_SAMPLER_SWIZZLE);
+    }
+    Ok(())
+}
+
+/// The view checks of every compare pair whose sampler has a comparing row, against what the dispatch bound for the image (an image
+/// resource, or each usable entry of an image table). An image that is not bound by the CPU's own T# is the named refusal.
+pub(super) fn check_views(pairs: &[(usize, usize)], slots: &ComputeSlots, bound: &[Bound], images: &mut dyn ImageStore) -> Result<(), Why> {
+    for &(img, smp) in pairs {
+        if !has_compare_row(slots, smp) {
+            continue;
+        }
+        let mut seen = false;
+        for b in bound {
+            match b {
+                Bound::Image { res, surface, written, words, .. } if *res == img => {
+                    seen = true;
+                    if *written {
+                        return Err(Why::at(IMAGE_WRITTEN, surface.base));
+                    }
+                    check_view(words, surface, images).map_err(|n| Why::at(n, surface.base))?;
+                }
+                Bound::Table { res, entries, .. } if *res == img => {
+                    seen = true;
+                    for (_, words, surface) in entries {
+                        check_view(words, surface, images).map_err(|n| Why::at(n, surface.base))?;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !seen {
+            return Err(Why::new(VIEW_UNRESOLVED));
+        }
+    }
+    Ok(())
+}

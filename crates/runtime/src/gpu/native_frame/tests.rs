@@ -990,6 +990,28 @@ fn native_frame_replay_of_a_trace_file_named_in_the_environment() {
 }
 
 #[test]
+fn live_frame_asks_for_the_shader_object_device_on_its_own() {
+    use super::live_device_wanted_by as wanted;
+    // DS_NATIVE_FRAME=1 with DS_NATIVE_STORE: the device gets the shader-object features, and the old native_pass level (DS_NATIVE_PASS=0,
+    // no startup store, no old route) takes no part in it.
+    assert!(wanted(Some("1"), Some("store")));
+    assert!(crate::gpu::vk::direct_boot(false, wanted(Some("1"), Some("store")), false));
+    // Must change nothing: with DS_NATIVE_FRAME unset (or not 1) the decision is the old one, whatever DS_NATIVE_STORE says.
+    for frame in [None, Some(""), Some("0"), Some("true"), Some("2")] {
+        for store in [None, Some(""), Some("  "), Some("store")] {
+            assert!(!wanted(frame, store), "{frame:?} {store:?}");
+        }
+    }
+    // The selected frame without live consumers asked for leaves the device as it was.
+    assert!(!wanted(Some("1"), None) && !wanted(Some("1"), Some("")) && !wanted(Some("1"), Some("  ")));
+    // The decision itself: each route on its own, none by default.
+    for (tool, live, old) in [(false, false, false), (true, false, false), (false, true, false), (false, false, true), (true, true, true)] {
+        assert_eq!(crate::gpu::vk::direct_boot(tool, live, old), tool || live || old);
+    }
+    assert!(!crate::gpu::vk::direct_boot(false, wanted(None, Some("store")), false));
+}
+
+#[test]
 fn native_frame_selector_off_changes_nothing() {
     // Only the value 1 selects the native reader.
     assert!(!super::enabled_by(None));
@@ -1269,4 +1291,128 @@ fn native_frame_agc_driver_submit_callers_skip_the_old_preparation_in_a_native_b
     }
     let selected_one = &one[one.find("native_frame::selected()").unwrap()..one.find("let entry;").unwrap()];
     assert!(selected_one.contains("return;") && !selected_one.contains("take_attempt"));
+}
+
+/// The text of `src` without comment lines.
+fn code_only(src: &str) -> Vec<&str> {
+    src.lines().filter(|l| !l.trim_start().starts_with("//")).collect()
+}
+
+#[test]
+fn native_boot_gates_stay_down_by_name() {
+    use super::boot::{down_by, Old};
+    // The decision is the one switch: on in a native boot for every machine, off everywhere else (nothing changes then).
+    for what in Old::ALL {
+        assert!(down_by(true, what), "{what:?}");
+        assert!(!down_by(false, what), "{what:?}");
+    }
+    // Each gate has its own named log line (`native_boot: ...`), and a bit of its own for the once-only log.
+    let mut seen = std::collections::HashSet::new();
+    for what in Old::ALL {
+        assert!(what.line().starts_with("native_boot: "), "{what:?}");
+        assert!(seen.insert(what.line()), "{what:?} shares a line");
+    }
+    // This test process never selected the native reader: a gate stays up and logs nothing.
+    if std::env::var_os("DS_NATIVE_FRAME").is_none() {
+        for what in Old::ALL {
+            assert!(!super::boot::down(what));
+        }
+    }
+}
+
+#[test]
+fn native_boot_reaches_no_old_machinery() {
+    // Every start site of the old core's start-up machinery sits behind its `native_frame::boot` gate, so a native boot
+    // (DS_NATIVE_FRAME=1) never opens the old pipeline cache, runs the startup preload, or starts the resident mirror or front end 2.
+    const GATE: &str = "native_frame::boot::down(";
+    // The sites by file: nothing else in the crate may call them.
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut calls: Vec<(String, usize, String)> = Vec::new();
+    let mut stack = vec![root.clone()];
+    while let Some(dir) = stack.pop() {
+        for e in std::fs::read_dir(&dir).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                let name = p.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
+                // (Test files and the module that holds these names in its docs and strings are not start sites.)
+                if name.ends_with("tests.rs") || name.contains("_tests.rs") || name.starts_with("gpu/native_frame/boot.rs") {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&p).unwrap();
+                for (i, l) in code_only(&text).iter().enumerate() {
+                    for site in ["fe2::init()", "resident::init()", "preload::run()", "pcache::set_dir(", "pcache::set_identity("] {
+                        if l.contains(site) {
+                            calls.push((name.clone(), i, site.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut names: Vec<String> = calls.iter().map(|(f, _, s)| format!("{f} {s}")).collect();
+    names.sort();
+    names.dedup();
+    assert_eq!(
+        names,
+        [
+            "gpu/exec.rs fe2::init()",
+            "gpu/exec.rs resident::init()",
+            "gpu/vk/mod.rs pcache::set_identity(",
+            "main.rs pcache::set_dir(",
+            "main.rs preload::run()",
+        ],
+        "a start site was added or moved: gate it by `native_frame::boot` and list it here"
+    );
+    // main.rs: the pipeline store opens only inside `if !down(PipelineCache) {`; the preload runs only after its reason says no
+    // (`skip_reason` names the native boot first).
+    let main = code_only(include_str!("../../main.rs"));
+    let gate = main.iter().position(|l| l.contains(GATE) && l.contains("Old::PipelineCache")).expect("main.rs lost the pipeline cache gate");
+    assert!(main[gate].trim_start().starts_with("if !"), "{}", main[gate]);
+    let close = gate + main[gate..].iter().position(|l| *l == "    }").expect("gate block end");
+    for (f, i, s) in &calls {
+        if f == "main.rs" && s == "pcache::set_dir(" {
+            assert!(*i > gate && *i < close, "main.rs line {i}: pcache::set_dir outside the native boot gate");
+        }
+    }
+    let pre = code_only(include_str!("../preload.rs"));
+    let at = pre.iter().position(|l| l.contains("pub fn skip_reason(")).unwrap();
+    assert!(pre[at + 1].contains(GATE) && pre[at + 1].contains("Old::StartupPreload"), "{}", pre[at + 1]);
+    assert!(pre[at + 2].contains("native boot"), "the reason must say native boot: {}", pre[at + 2]);
+    let run = main.iter().position(|l| l.contains("preload::run()")).unwrap();
+    assert!(main[run - 2].contains("preload::skip_reason(") && main[run - 1].contains("Some(why)"), "preload::run is not behind skip_reason");
+    // vk::init: the old store's identity, binaries mode and pipeline binaries are skipped in a native boot.
+    let vk = code_only(include_str!("../vk/mod.rs"));
+    let nb = vk.iter().position(|l| l.contains("let native_boot =")).expect("vk lost the native boot flag");
+    assert!(vk[nb].contains(GATE) && vk[nb].contains("Old::PipelineCache"), "{}", vk[nb]);
+    let off = vk.iter().position(|l| l.contains("let store_off = if tool || native_boot {")).expect("store_off ignores the native boot");
+    assert!(off > nb && vk[off + 1].trim() == "None", "{}", vk[off + 1]);
+    let ident = vk.iter().position(|l| l.contains("pcache::set_identity(")).unwrap();
+    assert!(ident > off && vk[ident - 1].trim() == "} else {", "set_identity is not in the else branch");
+    let pb = vk.iter().position(|l| l.contains("let want_pbins =")).unwrap();
+    assert!(vk[pb].contains("!native_boot"), "{}", vk[pb]);
+    // exec::enabled: resident (and its self-tests) and front end 2 start only when their gate is up.
+    let exec = code_only(include_str!("../exec.rs"));
+    let en = exec.iter().position(|l| l.contains("pub fn enabled() -> bool {")).unwrap();
+    let body = &exec[en..en + 60];
+    let at = |s: &str| body.iter().position(|l| l.contains(s)).unwrap_or_else(|| panic!("exec::enabled lost {s}"));
+    let (r_down, f_down) = (at("let resident_down ="), at("let fe2_down ="));
+    assert!(body[r_down].contains("Old::Resident") && body[f_down].contains("Old::FrontEnd2"));
+    for (start, flag) in [("resident::init()", "if !resident_down {"), ("resident::section_test_maybe()", "if !resident_down {"), ("resident::mixed_test_maybe()", "if !resident_down {"), ("resident::protect_test_maybe()", "if !resident_down {"), ("fe2::init()", "if !fe2_down {")] {
+        let s = at(start);
+        let guard = body[..s].iter().rposition(|l| l.trim_start().starts_with("if ")).expect("an `if` before the start");
+        assert_eq!(body[guard].trim(), flag, "{start} is not behind {flag}");
+        assert!(guard > r_down.max(f_down), "{start}: its gate flag is taken after it");
+    }
+    // The old pipeline precompile threads: neither entry point queues a program or starts a worker in a native boot.
+    let pc = code_only(include_str!("../precompile.rs"));
+    for sig in ["pub fn created(addr: u64", "pub fn created_graphics(addr: u64"] {
+        let at = pc.iter().position(|l| l.contains(sig)).unwrap_or_else(|| panic!("precompile lost {sig}"));
+        assert!(pc[at + 1].contains(GATE) && pc[at + 1].contains("Old::Precompile"), "{sig}: {}", pc[at + 1]);
+    }
+    // The readback hooks (cullread) do not ask the old executor's table in a native boot.
+    let cull = code_only(include_str!("../../cullread.rs"));
+    let lw = cull.iter().position(|l| l.contains("fn live_wait(")).unwrap();
+    assert!(cull[lw..lw + 16].iter().any(|l| l.contains("None if crate::gpu::native_frame::selected()")), "live_wait does not stand in for the old table");
 }

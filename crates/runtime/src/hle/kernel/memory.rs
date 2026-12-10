@@ -40,7 +40,29 @@ fn choose_addr(st: &MemState, hint: u64, size: u64, align: u64, flags: i32) -> R
     st.find_free(start, size, align, mem::GUEST_END).ok_or(ENOMEM)
 }
 
+/// `DS_MEM_TRAIL`: the call's record, ended with its result and the address it chose.
 fn map_common(addr_io: *mut u64, len: u64, prot: i32, flags: i32, kind: VmaKind, phys: u64, align: u64, name: &str) -> i32 {
+    let hint = if addr_io.is_null() { 0 } else { unsafe { *addr_io } };
+    let t = crate::memtrail::begin(
+        match kind {
+            VmaKind::Direct => "map direct",
+            VmaKind::Reserved => "reserve",
+            _ => "map flexible",
+        },
+        || format!("hint {hint:#x}, len {len:#x}, prot {prot:#x}, flags {flags:#x}, phys {phys:#x}, align {align:#x}, name '{name}'"),
+        hint,
+        hint.saturating_add(mem::align_up(len, PAGE)),
+        false,
+    );
+    let r = map_common_call(addr_io, len, prot, flags, kind, phys, align, name);
+    if let Some(t) = t {
+        let a = if addr_io.is_null() { 0 } else { unsafe { *addr_io } };
+        t.end(r as i64, &format!("-> {a:#x}"), (r == 0).then(|| (a, a.saturating_add(mem::align_up(len, PAGE)))));
+    }
+    r
+}
+
+fn map_common_call(addr_io: *mut u64, len: u64, prot: i32, flags: i32, kind: VmaKind, phys: u64, align: u64, name: &str) -> i32 {
     if addr_io.is_null() || len == 0 {
         return sce(EINVAL);
     }
@@ -95,18 +117,36 @@ fn batch_map(entries: *const BatchEntry, n: i32, out: *mut i32, flags: i32) -> i
         let r = match e.operation {
             0 => map_common(&mut a, e.length, e.protection as i32, flags | MAP_FIXED, VmaKind::Direct, e.offset, 0, "batch"),
             1 => {
+                let t = crate::memtrail::begin("batch unmap", || format!("entry {i}, start {:#x}, len {:#x}", e.start, e.length), e.start, e.start + e.length, false);
                 MEM.lock().unmap_range(e.start, e.start + e.length);
+                if let Some(t) = t {
+                    t.end(0, "", None);
+                }
                 0
             }
-            2 => match MEM.lock().protect(e.start, e.start + e.length, e.protection as u32) {
-                Ok(()) => 0,
-                Err(_) => sce(EINVAL),
-            },
+            2 => {
+                let t = crate::memtrail::begin("batch protect", || format!("entry {i}, start {:#x}, len {:#x}, prot {:#x}", e.start, e.length, e.protection), e.start, e.start + e.length, false);
+                let r = match MEM.lock().protect(e.start, e.start + e.length, e.protection as u32) {
+                    Ok(()) => 0,
+                    Err(_) => sce(EINVAL),
+                };
+                if let Some(t) = t {
+                    t.end(r as i64, "", None);
+                }
+                r
+            }
             3 => flexible(&mut a, e.length, e.protection as i32, flags | MAP_FIXED, "batch-flex"),
-            4 => match MEM.lock().protect(e.start, e.start + e.length, e.protection as u32) {
-                Ok(()) => 0,
-                Err(_) => sce(EINVAL),
-            },
+            4 => {
+                let t = crate::memtrail::begin("batch protect (op 4)", || format!("entry {i}, start {:#x}, len {:#x}, prot {:#x}", e.start, e.length, e.protection), e.start, e.start + e.length, false);
+                let r = match MEM.lock().protect(e.start, e.start + e.length, e.protection as u32) {
+                    Ok(()) => 0,
+                    Err(_) => sce(EINVAL),
+                };
+                if let Some(t) = t {
+                    t.end(r as i64, "", None);
+                }
+                r
+            }
             op => {
                 crate::error!("sceKernelBatchMap: unsupported operation {op}");
                 sce(EINVAL)
@@ -139,7 +179,8 @@ sysv! {
     fn sceKernelGetDirectMemorySize() -> u64 { mem::DMEM_SIZE }
     fn sceKernelAllocateDirectMemory(start: i64, end: i64, len: u64, align: u64, mtype: i32, out: *mut i64) -> i32 {
         if out.is_null() || len == 0 || len % PAGE != 0 || (align != 0 && !align.is_power_of_two()) { return sce(EINVAL); }
-        match MEM.lock().dmem_allocate(start.max(0) as u64, end.max(0) as u64, len, align, mtype) {
+        let t = crate::memtrail::begin("allocate direct memory", || format!("search {start:#x}..{end:#x}, len {len:#x}, align {align:#x}, type {mtype}"), 0, 0, true);
+        let r = match MEM.lock().dmem_allocate(start.max(0) as u64, end.max(0) as u64, len, align, mtype) {
             Some(p) => {
                 *out = p as i64;
                 crate::debug!("dmem alloc {:#x}+{:#x} align {:#x} type {}", p, len, align, mtype);
@@ -149,17 +190,30 @@ sysv! {
                 crate::warn!("direct memory allocation failed: {:#x} bytes in [{:#x}, {:#x})", len, start, end);
                 sce(EAGAIN)
             }
+        };
+        if let Some(t) = t {
+            let p = if r == 0 { *out as u64 } else { 0 };
+            t.end(r as i64, &format!("-> physical {p:#x}"), (r == 0).then(|| (p, p + len)));
         }
+        r
     }
     fn sceKernelAllocateMainDirectMemory(len: u64, align: u64, mtype: i32, out: *mut i64) -> i32 {
         sceKernelAllocateDirectMemory(0, mem::DMEM_SIZE as i64, len, align, mtype, out)
     }
     fn sceKernelReleaseDirectMemory(start: i64, len: u64) -> i32 {
+        let t = crate::memtrail::begin("release direct memory", || format!("physical {start:#x}, len {len:#x}"), start as u64, (start as u64).saturating_add(len), true);
         MEM.lock().dmem_release(start as u64, len);
+        if let Some(t) = t {
+            t.end(0, "", None);
+        }
         0
     }
     fn sceKernelCheckedReleaseDirectMemory(start: i64, len: u64) -> i32 {
+        let t = crate::memtrail::begin("checked release direct memory", || format!("physical {start:#x}, len {len:#x}"), start as u64, (start as u64).saturating_add(len), true);
         MEM.lock().dmem_release(start as u64, len);
+        if let Some(t) = t {
+            t.end(0, "", None);
+        }
         0
     }
     fn sceKernelAvailableDirectMemorySize(start: i64, end: i64, align: u64, out_start: *mut i64, out_size: *mut u64) -> i32 {
@@ -200,7 +254,11 @@ sysv! {
         flexible(addr, len, prot, flags, cstr(name))
     }
     fn sceKernelReleaseFlexibleMemory(addr: u64, len: u64) -> i32 {
+        let t = crate::memtrail::begin("release flexible memory", || format!("addr {addr:#x}, len {len:#x}"), addr, addr.saturating_add(mem::align_up(len, PAGE)), false);
         MEM.lock().unmap_range(addr, addr + mem::align_up(len, PAGE));
+        if let Some(t) = t {
+            t.end(0, "", None);
+        }
         0
     }
     fn sceKernelAvailableFlexibleMemorySize(out: *mut u64) -> i32 {
@@ -210,13 +268,22 @@ sysv! {
     }
     fn sceKernelMunmap(addr: u64, len: u64) -> i32 {
         if addr % PAGE != 0 || len == 0 { return sce(EINVAL); }
+        let t = crate::memtrail::begin("unmap", || format!("addr {addr:#x}, len {len:#x}"), addr, addr.saturating_add(mem::align_up(len, PAGE)), false);
         MEM.lock().unmap_range(addr, addr + mem::align_up(len, PAGE));
+        if let Some(t) = t {
+            t.end(0, "", None);
+        }
         0
     }
     fn sceKernelMprotect(addr: u64, len: u64, prot: i32) -> i32 {
         let start = mem::align_down(addr, PAGE);
         let end = mem::align_up(addr + len, PAGE);
-        match MEM.lock().protect(start, end, prot as u32) { Ok(()) => 0, Err(_) => sce(EINVAL) }
+        let t = crate::memtrail::begin("protect", || format!("addr {addr:#x}, len {len:#x}, prot {prot:#x}"), start, end, false);
+        let r = match MEM.lock().protect(start, end, prot as u32) { Ok(()) => 0, Err(_) => sce(EINVAL) };
+        if let Some(t) = t {
+            t.end(r as i64, "", None);
+        }
+        r
     }
     fn sceKernelMtypeprotect(addr: u64, len: u64, mtype: i32, prot: i32) -> i32 {
         sceKernelMprotect(addr, len, prot)
@@ -225,26 +292,43 @@ sysv! {
         map_common(addr, len, 0, flags, VmaKind::Reserved, 0, align, "reserved")
     }
     fn sceKernelQueryMemoryProtection(addr: u64, start: *mut u64, end: *mut u64, prot: *mut u32) -> i32 {
+        let t = crate::memtrail::begin("query protection", || format!("addr {addr:#x}"), addr, addr.saturating_add(1), false);
         let st = MEM.lock();
-        match st.find(addr) {
+        let (r, note) = match st.find(addr) {
             Some(v) if v.kind != VmaKind::Reserved => {
                 if !start.is_null() { *start = v.start; }
                 if !end.is_null() { *end = v.end() - 1; }
                 if !prot.is_null() { *prot = v.prot; }
-                0
+                (0, if t.is_some() { format!("-> start {:#x}, last byte {:#x}, prot {:#x}", v.start, v.end() - 1, v.prot) } else { String::new() })
             }
-            _ => sce(EACCES),
+            _ => (sce(EACCES), String::new()),
+        };
+        drop(st);
+        if let Some(t) = t {
+            t.end(r as i64, &note, None);
         }
+        r
     }
     fn sceKernelVirtualQuery(addr: u64, flags: i32, info: *mut u8, size: u64) -> i32 {
         if info.is_null() || size < std::mem::size_of::<VirtualQueryInfo>() as u64 { return sce(EINVAL); }
+        let t = crate::memtrail::begin("virtual query", || format!("addr {addr:#x}, flags {flags:#x}"), addr, addr.saturating_add(1), false);
         let st = MEM.lock();
         let v = match st.find(addr) {
             Some(v) => Some(v.clone()),
             None if flags & 1 != 0 => st.vmas.range(addr..).next().map(|(_, v)| v.clone()),
             None => None,
         };
-        let Some(v) = v else { return sce(EACCES) };
+        let Some(v) = v else {
+            drop(st);
+            if let Some(t) = t {
+                t.end(sce(EACCES) as i64, "", None);
+            }
+            return sce(EACCES);
+        };
+        if let Some(t) = t {
+            drop(st);
+            t.end(0, &format!("-> {:?} {:#x}..{:#x} prot {:#x} type {} offset {:#x} '{}'", v.kind, v.start, v.end(), v.prot, v.mtype, v.phys, v.name), None);
+        }
         let mut q = VirtualQueryInfo { start: v.start, end: v.end(), offset: v.phys, protection: v.prot as i32, memory_type: v.mtype, bits: 0, name: [0; 32] };
         q.bits = match v.kind {
             VmaKind::Flexible => 1 | 0x10,

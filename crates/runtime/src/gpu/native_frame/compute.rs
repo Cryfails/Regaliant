@@ -1597,6 +1597,12 @@ pub trait CsGpu {
     fn storage_align(&self) -> u64;
     /// The largest storage-buffer range one binding may hold.
     fn max_range(&self) -> u64;
+    /// Where a dispatch of this lane stands to the LOD_STATS packet (`lodfeed`): None for the graphics queue's own stream (the packet is in
+    /// its order); `Some((queue slot, the batch value the dispatch completes at))` for work that is ordered against the packet only by
+    /// the game's own waits.
+    fn lod_point(&self) -> Option<(usize, u64)> {
+        None
+    }
     /// Called once per dispatch before anything of it is recorded (before the first command buffer use): a ring that must
     /// wait for earlier work to be done before it reuses a region does that here, since a wait must not sit between a
     /// command buffer being begun and used. `bytes` is the block's size. The default has nothing to do (a replay's ring
@@ -2931,7 +2937,7 @@ impl SeamCompute {
                 }
                 ResKind::Image => {
                     let t = Tsharp::decode(&w);
-                    super::lodfeed::taint_compute_image(&t);
+                    super::lodfeed::taint_compute_image(&t, self.gpu.lod_point());
                     // The store builds its image specs by this rule (`image_spec`): the T#'s own type and format.
                     let want = image_spec(&t).map_err(|n| Why::named(refusal::SPEC_DIFFERS, n, t.base))?;
                     let mut uses = analysed.image_uses.get(i).copied().unwrap_or_default();
@@ -3026,7 +3032,7 @@ impl SeamCompute {
                             failed.push((k, why.to_string(), 0));
                             continue;
                         };
-                        super::lodfeed::taint_compute_image(t);
+                        super::lodfeed::taint_compute_image(t, self.gpu.lod_point());
                         // An entry that is not the stored program's kind of view is never bound as another kind.
                         let bound_as = match image_spec(t) {
                             Ok(spec) if spec_fits(slot.spec, spec) => match super::draw::table_entry_unproven(&cx.unrun, &*cx.images, &t.raw, uses.reach) {

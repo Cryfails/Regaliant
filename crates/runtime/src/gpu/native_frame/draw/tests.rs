@@ -4500,3 +4500,57 @@ fn a_draw_under_stage_registers_the_engine_has_no_form_for_refuses_by_name() {
     // A packet without its initiator word is no draw of the form.
     assert_eq!(r.draw(&regs, op::DRAW_INDEX_AUTO, &[3], 1, false), Verdict::Skip(refusal::DRAW_OPCODE_UNSUPPORTED));
 }
+
+/// The info word of a bound T# (`put_lod_info`): a counted T# (word 5 bit 25) with the feedback on gets bank, level count and view minimum LOD in
+/// the stage's data and no taint; a T# that does not count (bit 25 clear, whatever its bank field and other bits hold) leaves the data as it was.
+#[test]
+fn a_counted_t_sharp_gets_its_info_word_and_a_plain_one_changes_nothing() {
+    use crate::gpu::native_frame::lodfeed::{ResForm, StageLod};
+    let mut stage = io(0xbb, vec![], vec![]);
+    stage.lod_forms = Arc::from(vec![ResForm { handled: true, chain: false, refused: None }]);
+    // T# words: base level 0, last level `levels - 1` (word 3 bits 16..19), word 5 bit 25 and the bank in word 6 bits 7:0.
+    let raw = |w5: u32, w6: u32, levels: u32| [0x1000, 0, 0, 9 << 28 | 0x924 | (levels - 1) << 16, 0, w5, w6, 0];
+    for bank in 0..=255u32 {
+        let mut data = vec![0xDEAD_BEEF_u32; 8];
+        put_lod_info(&stage, 0, &raw(1 << 25, bank, 4), 3, &mut data, StageLod::On).unwrap();
+        assert_eq!(data[3], rdna::translate::lodfeed::info_word(bank, 4, 0), "bank {bank}");
+        assert!(data.iter().enumerate().all(|(k, w)| k == 3 || *w == 0xDEAD_BEEF), "only its own word is written");
+        // Must change nothing: counting off, and other bits of words 5 and 6 set.
+        let mut data = vec![0xDEAD_BEEF_u32; 8];
+        put_lod_info(&stage, 0, &raw(!(1 << 25), bank | 0xFFFF_FF00, 4), 3, &mut data, StageLod::On).unwrap();
+        assert!(data.iter().all(|w| *w == 0xDEAD_BEEF), "bank {bank}");
+    }
+    // Where the word is out of the block: the draw's own named refusal.
+    assert_eq!(put_lod_info(&stage, 0, &raw(1 << 25, 1, 1), 99, &mut [0u32; 8], StageLod::On), Err(refusal::BINDING_MISMATCH));
+}
+
+/// A draw whose stage binds a counted T# is run (a verdict `Done`, no hole, nothing booked as an unrun writer): it was left out before. In a
+/// program of the plain form (no feedback in the stage) the T# is tainted by name and its info word stays 0; with the bit clear the data is
+/// what it always was. (The bindless form needs the process's descriptor table, a device: the info word itself is the test above.)
+#[test]
+fn a_draw_whose_stage_counts_runs_and_writes_the_info_word() {
+    use crate::gpu::native_frame::lodfeed::ResForm;
+    let run = |w5: u32, bank: u32| -> (Verdict, Vec<Vec<u32>>, usize) {
+        let mut r = rig();
+        let regs = regs_with(0x10d0980000);
+        let (vs, ps, named) = textured(0x1000, 0x10_0100);
+        let mut ps = ps.unwrap();
+        ps.resources[0] = Resolved::Image(Tsharp::decode(&[0x1000, 0, 0, 9 << 28 | 0x924, 0, w5, bank, 0]));
+        ps.lod_on = true;
+        ps.lod_forms = Arc::from(vec![ResForm { handled: true, chain: false, refused: None }, ResForm::default()]);
+        *r.script.borrow_mut() = Some(Ok((vs, Some(ps))));
+        r.store = Store(Ok(program(named, true)));
+        let v = r.auto(&regs);
+        let holes = r.holes.0.len();
+        let up = r.uploads.borrow().clone();
+        (v, up, holes)
+    };
+    let at = 32; // `io()`'s res_info, the first image's block
+    let (v, up, holes) = run(1 << 25, 7);
+    assert_eq!((v, holes), (Verdict::Done, 0));
+    assert!(up.iter().filter_map(|u| u.get(at)).all(|w| *w == 0), "{up:?}");
+    // Not counted: the same draw, the same data.
+    let (v2, up2, holes2) = run(0, 7);
+    assert_eq!((v2, holes2), (Verdict::Done, 0));
+    assert_eq!(up.len(), up2.len());
+}

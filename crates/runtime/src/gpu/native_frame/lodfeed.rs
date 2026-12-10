@@ -15,6 +15,7 @@
 //! a few comparisons. Per sampler resource of a stage with feedback: one hash lookup (the decode of the S# is made once per distinct S#).
 //! Per packet: one 256-invocation dispatch, two barriers, about 10 KB of traffic.
 
+use super::images::lod_counter;
 use super::issue::seam::BufRef;
 use crate::gpu::desc::Tsharp;
 use ash::vk;
@@ -30,6 +31,54 @@ pub use lf::name;
 /// report_and_reset 19, cache_policy 28..29): report and reset, with any cache policy (a hint: the bytes written are the same).
 pub const FLAGS_REPORT_AND_RESET: u32 = 1 << 19;
 pub const FLAGS_CACHE_POLICY: u32 = 3 << 28;
+
+/// The packet's own names (the packet, not a sample or a T#): what the reader and the queue name when a packet is not the one the source
+/// describes.
+pub mod packet_name {
+    /// The packet's argument count is not the library's four (`hle/libs/agc_cmd.rs` `sceAgcDcbGetLodStats` writes buffer lo, hi, size,
+    /// flags): another count would read the next packet's words as flags.
+    pub const LENGTH: &str = "lod_stats_packet_length";
+    /// PAL defines `GET_LOD_STATS` only in `gfx9_plus_merged_f32_me_pm4_packets.h` (the ME, the graphics engine, `PM4_ME_GET_LOD_STATS`); the
+    /// compute engine's (MEC) packet header has no such packet, and the library call is a Dcb (draw command buffer) call. A queue that is not
+    /// the graphics queue does not get the answer.
+    pub const NOT_GRAPHICS_QUEUE: &str = "lod_stats_not_graphics_queue";
+    /// An earlier packet of the game was refused after the game asked for its report: the feedback buffer was not reset by it, so the counts
+    /// the next packet holds span more than one interval.
+    pub const AFTER_REFUSED: &str = "lod_stats_after_refused_packet";
+}
+
+/// The packet's flags dword as PAL names its fields (`PM4_ME_GET_LOD_STATS` ordinal 5: interval bits 2..9, reset_cnt 10..17, reset_force
+/// 18, report_and_reset 19, cache_policy 28..29; the rest reserved) and as the library packs them (`hle/libs/agc_cmd.rs` `sceAgcDcbGetLodStats`:
+/// `(cache_policy & 3) << 28 | (report_and_reset & 1) << 19 | (reset_force & 1) << 18 | (reset_cnt & 0xFF) << 10 | (interval & 0xFF) << 2`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PacketFlags {
+    pub interval: u32,
+    pub reset_cnt: u32,
+    pub reset_force: bool,
+    pub report_and_reset: bool,
+    pub cache_policy: u32,
+    /// The bits PAL leaves reserved (0..1, 20..27, 30..31).
+    pub reserved: u32,
+}
+
+impl PacketFlags {
+    pub fn decode(flags: u32) -> PacketFlags {
+        const USED: u32 = 0xFF << 2 | 0xFF << 10 | 1 << 18 | 1 << 19 | 3 << 28;
+        PacketFlags {
+            interval: flags >> 2 & 0xFF,
+            reset_cnt: flags >> 10 & 0xFF,
+            reset_force: flags >> 18 & 1 != 0,
+            report_and_reset: flags >> 19 & 1 != 0,
+            cache_policy: flags >> 28 & 3,
+            reserved: flags & !USED,
+        }
+    }
+
+    /// The one combination the source gives a meaning (report and reset; every other field zero, any cache policy: a hint).
+    pub fn handled(&self) -> bool {
+        self.report_and_reset && !self.reset_force && self.reset_cnt == 0 && self.interval == 0 && self.reserved == 0
+    }
+}
 
 // ---------------------------------------------------------------------------------------------------------------------------------
 // The device offer
@@ -91,7 +140,13 @@ pub fn device_offer() -> lf::LodOffer {
     if crate::gpu::vk::try_ctx().is_none() {
         return lf::LodOffer::default();
     }
-    *OFFER.get_or_init(|| offer(&device_report()))
+    *OFFER.get_or_init(|| {
+        // The facts the offer rests on, once (they are the device's own report, never a card or driver name).
+        let report = device_report();
+        let o = offer(&report);
+        crate::info!("native_frame: LOD feedback device report {report:?}, offer {o:?}");
+        o
+    })
 }
 
 /// Whether a stage of `stage` kind, with this code, is translated with the feedback (`Spec::lod_stats`): the stored form is the fixed
@@ -106,24 +161,57 @@ pub fn stage_wants(offer: &lf::LodOffer, fixed_form: bool, code: &[rdna::Inst], 
 // ---------------------------------------------------------------------------------------------------------------------------------
 
 /// The reasons, since the last packet, that what the counters hold is not what the card would have counted. Each is a name from
-/// [`name`]. Few and distinct: a cap keeps a pathological frame from growing it.
+/// [`name`] (or [`packet_name`]). Few and distinct: a cap keeps a pathological frame from growing it.
+///
+/// An entry made by the graphics queue's own stream (a draw, or a dispatch of the graphics queue) is in the packet's stream order and is
+/// taken by the next packet. An entry of work on another queue (`at`: its slot and the batch value the work completes at) is not ordered
+/// against the packet but by the game's own waits: the packet takes it only when that work is complete at the time the packet is recorded,
+/// and keeps it otherwise (work not complete then may run on either side of the packet's kernel).
 #[derive(Debug, Default)]
 pub struct Interval {
-    taints: Vec<&'static str>,
+    taints: Vec<(&'static str, Option<(usize, u64)>)>,
 }
 
-/// The most distinct names one interval keeps.
+/// The most distinct entries one interval keeps.
 const TAINT_CAP: usize = 32;
 
 impl Interval {
+    /// A taint of the graphics stream (in the packet's order).
     pub fn note(&mut self, why: &'static str) {
-        if self.taints.len() < TAINT_CAP && !self.taints.contains(&why) {
-            self.taints.push(why);
+        self.note_at(why, None);
+    }
+
+    /// A taint of work on `at` = (queue slot, batch value it completes at); None: in the stream of the packet.
+    pub fn note_at(&mut self, why: &'static str, at: Option<(usize, u64)>) {
+        if let Some(e) = self.taints.iter_mut().find(|e| e.0 == why && e.1.map(|a| a.0) == at.map(|a| a.0)) {
+            // The same name from the same queue: the newest batch decides when it may be taken.
+            if let (Some(old), Some(new)) = (e.1.as_mut(), at) {
+                old.1 = old.1.max(new.1);
+            }
+            return;
+        }
+        if self.taints.len() < TAINT_CAP {
+            self.taints.push((why, at));
         }
     }
 
-    pub fn take(&mut self) -> Vec<&'static str> {
-        std::mem::take(&mut self.taints)
+    /// What the packet of queue `slot` takes: the stream's entries and the entries of `slot` itself, and the entries of another queue whose
+    /// work is done (`done(slot)` is that queue's newest completed batch value). The names are distinct, in the order they were noted. An
+    /// entry of another queue that is not done stays, and taints this packet too.
+    pub fn take_for(&mut self, slot: usize, done: &dyn Fn(usize) -> u64) -> Vec<&'static str> {
+        let mut out: Vec<&'static str> = Vec::new();
+        let mut keep = Vec::new();
+        for e in std::mem::take(&mut self.taints) {
+            if !out.contains(&e.0) {
+                out.push(e.0);
+            }
+            match e.1 {
+                Some((q, batch)) if q != slot && done(q) < batch => keep.push(e),
+                _ => {}
+            }
+        }
+        self.taints = keep;
+        out
     }
 
     #[cfg(test)]
@@ -137,6 +225,11 @@ static INTERVAL: Mutex<Interval> = Mutex::new(Interval { taints: Vec::new() });
 /// Notes a taint of the process's interval (the draw or dispatch that bound a counted T# it cannot count).
 pub fn taint(why: &'static str) {
     INTERVAL.lock().note(why);
+}
+
+/// Notes a taint of work on another queue (its slot and the batch value it completes at).
+pub fn taint_at(why: &'static str, at: Option<(usize, u64)>) {
+    INTERVAL.lock().note_at(why, at);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
@@ -155,29 +248,40 @@ pub struct PacketPlan {
 }
 
 /// The packet's decision (PAL `PM4_ME_GET_LOD_STATS`, the game's own reader eboot 0xac91ff, 0xac9209): `Ok(None)` for no buffer; a named
-/// skip for flags, alignment or size no source gives a meaning; else the plan, taking the interval's taints (a skipped packet leaves
-/// them and the feedback buffer as they were).
-pub fn plan_packet(iv: &mut Interval, addr: u64, size: u32, flags: u32) -> Result<Option<PacketPlan>, &'static str> {
+/// skip for flags, alignment or size no source gives a meaning; else the plan, taking the interval's taints (see [`Interval::take_for`]).
+/// A skipped packet (a buffer, and no answer) did not reset the feedback buffer, so it notes [`packet_name::AFTER_REFUSED`] into the
+/// interval: the next packet's counts span both and it resets only.
+pub fn plan_packet(iv: &mut Interval, addr: u64, size: u32, flags: u32, slot: usize, done: &dyn Fn(usize) -> u64) -> Result<Option<PacketPlan>, &'static str> {
     if addr == 0 {
         return Ok(None);
     }
-    if flags & !FLAGS_CACHE_POLICY != FLAGS_REPORT_AND_RESET {
-        return Err(name::FLAGS);
+    let refuse = |iv: &mut Interval, why: &'static str| {
+        iv.note(packet_name::AFTER_REFUSED);
+        Err(why)
+    };
+    if !PacketFlags::decode(flags & !FLAGS_CACHE_POLICY).handled() {
+        return refuse(iv, name::FLAGS);
     }
     // PAL: base_lo holds address bits 6..31, so bits 0..5 are not part of it.
     if addr & 0x3F != 0 {
-        return Err(name::BUFFER_UNALIGNED);
+        return refuse(iv, name::BUFFER_UNALIGNED);
     }
     if u64::from(size) < lf::GAME_BYTES {
-        return Err(name::BUFFER_TOO_SMALL);
+        return refuse(iv, name::BUFFER_TOO_SMALL);
     }
-    let taints = iv.take();
+    let taints = iv.take_for(slot, done);
     Ok(Some(PacketPlan { game: addr, write: taints.is_empty(), taints }))
 }
 
-/// The process's packet decision.
-pub fn plan_process_packet(addr: u64, size: u32, flags: u32) -> Result<Option<PacketPlan>, &'static str> {
-    plan_packet(&mut INTERVAL.lock(), addr, size, flags)
+/// The process's packet decision, for the packet of queue `slot` (`done`: a queue's newest completed batch value).
+pub fn plan_process_packet(addr: u64, size: u32, flags: u32, slot: usize, done: &dyn Fn(usize) -> u64) -> Result<Option<PacketPlan>, &'static str> {
+    plan_packet(&mut INTERVAL.lock(), addr, size, flags, slot, done)
+}
+
+/// A packet the sink could not answer after it was planned (no kernel, no placement): its interval was taken but the feedback buffer was not
+/// reset, so the next packet spans both ([`packet_name::AFTER_REFUSED`]).
+pub fn packet_refused() {
+    taint(packet_name::AFTER_REFUSED);
 }
 
 /// The sink a reader's LOD_STATS packet goes to (the live engine's queue: the kernel is recorded in the queue's stream).
@@ -420,9 +524,7 @@ impl StageLod {
 /// * a view minimum LOD with a fraction, read by a chain form: `VIEW_MIN_LOD_FRACTION` (Vulkan lets the device take the float or its
 ///   integer).
 pub fn tsharp_info(t: &Tsharp, form: &ResForm, stage: StageLod) -> (u32, Option<&'static str>) {
-    if (t.raw[5] >> 25) & 1 == 0 {
-        return (0, None);
-    }
+    let Some(bank) = lod_counter(&t.raw) else { return (0, None) };
     if t.base_level != 0 {
         return (0, Some(name::BASE_LEVEL));
     }
@@ -430,7 +532,7 @@ pub fn tsharp_info(t: &Tsharp, form: &ResForm, stage: StageLod) -> (u32, Option<
     if levels > 15 {
         return (0, Some(name::LEVEL_15));
     }
-    let info = lf::info_word(t.raw[6] & lf::INFO_BANK_MASK, levels, t.min_lod.min(0xFFF));
+    let info = lf::info_word(u32::from(bank), levels, t.min_lod.min(0xFFF));
     if let Some(why) = form.refused {
         return (info, Some(why));
     }
@@ -449,9 +551,10 @@ pub fn tsharp_info(t: &Tsharp, form: &ResForm, stage: StageLod) -> (u32, Option<
 
 /// A counted T# bound to a dispatch: the stored compute programs are the frozen set (`direct::store::compute::native_spec`), translated without the
 /// feedback, so what such a dispatch samples is not counted. Named (`FORM_NOT_FIXED`), never counted as nothing: the interval is tainted.
-pub fn taint_compute_image(t: &Tsharp) {
-    if (t.raw[5] >> 25) & 1 != 0 {
-        taint(name::FORM_NOT_FIXED);
+/// `at`: the dispatch's queue slot and the batch value it completes at when it is not in the packet's own stream order (`CsGpu::lod_point`).
+pub fn taint_compute_image(t: &Tsharp, at: Option<(usize, u64)>) {
+    if lod_counter(&t.raw).is_some() {
+        taint_at(name::FORM_NOT_FIXED, at);
     }
 }
 
@@ -528,6 +631,11 @@ pub fn cpu_resolve(feed: &mut [u32], game: &mut [u32], write: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The packet of the graphics queue (slot 0) with every other queue's work done.
+    fn plan_packet(iv: &mut Interval, addr: u64, size: u32, flags: u32) -> Result<Option<PacketPlan>, &'static str> {
+        super::plan_packet(iv, addr, size, flags, 0, &|_| u64::MAX)
+    }
 
     fn full() -> DeviceReport {
         DeviceReport {
@@ -611,12 +719,12 @@ mod tests {
         iv.note(name::GRADIENT);
         iv.note(name::GRADIENT);
         iv.note(name::BASE_LEVEL);
-        // A skipped packet leaves the taints.
+        // A skipped packet leaves the taints (and adds its own: the feedback buffer was not reset).
         assert_eq!(plan_packet(&mut iv, 0x4_0000_0000, 0x1000, 0), Err(name::FLAGS));
         assert!(!iv.is_clean());
         let p = plan_packet(&mut iv, 0x4_0000_0000, 0x1000, FLAGS_REPORT_AND_RESET).unwrap().unwrap();
         assert!(!p.write);
-        assert_eq!(p.taints, vec![name::GRADIENT, name::BASE_LEVEL]);
+        assert_eq!(p.taints, vec![name::GRADIENT, name::BASE_LEVEL, packet_name::AFTER_REFUSED]);
         // The packet took them: the next interval is clean.
         assert!(iv.is_clean());
         assert!(plan_packet(&mut iv, 0x4_0000_0000, 0x1000, FLAGS_REPORT_AND_RESET).unwrap().unwrap().write);
@@ -811,5 +919,145 @@ mod tests {
         let mut game = game_words();
         cpu_resolve(&mut feed, &mut game, true);
         assert_eq!(feed, fresh_feed());
+    }
+
+    /// The flags as `sceAgcDcbGetLodStats` packs them (`hle/libs/agc_cmd.rs`).
+    fn packed(cache_policy: u32, report_and_reset: u32, reset_force: u32, reset_cnt: u32, interval: u32) -> u32 {
+        (cache_policy & 3) << 28 | (report_and_reset & 1) << 19 | (reset_force & 1) << 18 | (reset_cnt & 0xFF) << 10 | (interval & 0xFF) << 2
+    }
+
+    #[test]
+    fn the_library_flags_round_trip() {
+        let game = 0x4_0000_0000u64;
+        for cp in 0..4u32 {
+            for rr in 0..2u32 {
+                for fr in 0..2u32 {
+                    for rc in [0u32, 1, 0x80, 0xFF] {
+                        for iv in [0u32, 1, 0x80, 0xFF] {
+                            let flags = packed(cp, rr, fr, rc, iv);
+                            let f = PacketFlags::decode(flags);
+                            assert_eq!((f.cache_policy, f.report_and_reset, f.reset_force, f.reset_cnt, f.interval, f.reserved), (cp, rr == 1, fr == 1, rc, iv, 0), "{flags:#x}");
+                            // Handled exactly for report and reset with every other field zero (any cache policy).
+                            let want = rr == 1 && fr == 0 && rc == 0 && iv == 0;
+                            let got = plan_packet(&mut Interval::default(), game, 0x1000, flags);
+                            if want {
+                                assert!(got.unwrap().is_some(), "{flags:#x}");
+                            } else {
+                                assert_eq!(got, Err(name::FLAGS), "{flags:#x}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Every reserved bit (0..1, 20..27, 30..31) is seen as reserved and is refused, with the report bit set.
+        for bit in [0u32, 1, 20, 21, 22, 23, 24, 25, 26, 27, 30, 31] {
+            let flags = FLAGS_REPORT_AND_RESET | 1 << bit;
+            assert_eq!(PacketFlags::decode(flags).reserved, 1 << bit);
+            assert_eq!(plan_packet(&mut Interval::default(), game, 0x1000, flags), Err(name::FLAGS), "bit {bit}");
+        }
+    }
+
+    #[test]
+    fn a_refused_packet_taints_the_next_interval() {
+        let game = 0x4_0000_0000u64;
+        let good = FLAGS_REPORT_AND_RESET;
+        for refused in [(game, 0x1000, 0), (game + 4, 0x1000, good), (game, 0x100, good)] {
+            let mut iv = Interval::default();
+            assert!(plan_packet(&mut iv, refused.0, refused.1, refused.2).is_err());
+            // The next good packet resets only and names the refusal.
+            let p = plan_packet(&mut iv, game, 0x1000, good).unwrap().unwrap();
+            assert_eq!((p.write, p.taints.as_slice()), (false, &[packet_name::AFTER_REFUSED][..]), "{refused:x?}");
+            // And the one after it is clean again.
+            assert!(plan_packet(&mut iv, game, 0x1000, good).unwrap().unwrap().write);
+        }
+        // Must change nothing: no buffer names nothing and notes nothing.
+        let mut iv = Interval::default();
+        assert_eq!(plan_packet(&mut iv, 0, 0x1000, 0), Ok(None));
+        assert!(iv.is_clean());
+    }
+
+    #[test]
+    fn a_taint_of_another_queue_stays_until_its_work_completed() {
+        let game = 0x4_0000_0000u64;
+        let good = FLAGS_REPORT_AND_RESET;
+        let mut iv = Interval::default();
+        // The graphics stream's own entry and an entry of the packet's own slot (batch not done: it is in the stream) are taken at once.
+        iv.note(name::GRADIENT);
+        iv.note_at(name::BASE_LEVEL, Some((0, 99)));
+        // Work of queue 1, batch 5.
+        iv.note_at(name::FORM_NOT_FIXED, Some((1, 5)));
+        iv.note_at(name::FORM_NOT_FIXED, Some((1, 3))); // the same name and queue: the newest batch decides
+        let p = super::plan_packet(&mut iv, game, 0x1000, good, 0, &|q| if q == 1 { 4 } else { 0 }).unwrap().unwrap();
+        assert!(!p.write);
+        assert_eq!(p.taints, vec![name::GRADIENT, name::BASE_LEVEL, name::FORM_NOT_FIXED]);
+        assert!(!iv.is_clean(), "queue 1's work is not complete: the entry stays");
+        // The next packet: still not complete (4), so it is tainted again and keeps the entry.
+        let p = super::plan_packet(&mut iv, game, 0x1000, good, 0, &|_| 4).unwrap().unwrap();
+        assert_eq!((p.write, p.taints.as_slice()), (false, &[name::FORM_NOT_FIXED][..]));
+        assert!(!iv.is_clean());
+        // Complete (5): tainted once more and the entry is taken.
+        let p = super::plan_packet(&mut iv, game, 0x1000, good, 0, &|_| 5).unwrap().unwrap();
+        assert_eq!((p.write, p.taints.as_slice()), (false, &[name::FORM_NOT_FIXED][..]));
+        assert!(iv.is_clean());
+        // The third packet is clean.
+        assert!(super::plan_packet(&mut iv, game, 0x1000, good, 0, &|_| 5).unwrap().unwrap().write);
+        // The packet of queue 1 takes the entries of its own slot at once, whatever is done.
+        iv.note_at(name::FORM_NOT_FIXED, Some((1, 50)));
+        let p = super::plan_packet(&mut iv, game, 0x1000, good, 1, &|_| 0).unwrap().unwrap();
+        assert_eq!(p.taints, vec![name::FORM_NOT_FIXED]);
+        assert!(iv.is_clean());
+        // Entries of different queues with one name are two entries.
+        iv.note_at(name::FORM_NOT_FIXED, Some((1, 5)));
+        iv.note_at(name::FORM_NOT_FIXED, Some((2, 6)));
+        let p = super::plan_packet(&mut iv, game, 0x1000, good, 0, &|q| if q == 1 { 5 } else { 0 }).unwrap().unwrap();
+        assert_eq!(p.taints, vec![name::FORM_NOT_FIXED]);
+        assert!(!iv.is_clean(), "queue 2's entry stays");
+    }
+
+    #[test]
+    fn two_packets_each_report_their_own_interval() {
+        let mut feed = fresh_feed();
+        let mut game_a = game_words();
+        let mut game_b = game_words();
+        cpu_record(&mut feed, 3, 2, 10, 0);
+        assert!(!cpu_resolve(&mut feed, &mut game_a, true));
+        cpu_record(&mut feed, 9, 4, 6, 1);
+        assert!(!cpu_resolve(&mut feed, &mut game_b, true));
+        let high = |g: &[u32], b: usize| g[16 + 2 * b + 1];
+        // The first packet holds bank 3 only, the second bank 9 only: no carry between them.
+        assert_eq!(high(&game_a, 3), 0xF000_0000 | 2 << 24 | 10);
+        assert_eq!(high(&game_a, 9), 0xF000_0000 | 15 << 24);
+        assert_eq!(high(&game_b, 3), 0xF000_0000 | 15 << 24);
+        assert_eq!(high(&game_b, 9), 0xF000_0000 | 4 << 24 | 6);
+    }
+
+    #[test]
+    fn the_reset_leaves_every_bank_at_15_and_0() {
+        let mut feed = fresh_feed();
+        let mut game = game_words();
+        for bank in 0..lf::FEED_BANKS {
+            cpu_record(&mut feed, bank, bank % 15, bank + 1, bank % lf::FEED_SLOTS);
+        }
+        assert_ne!(feed, fresh_feed());
+        cpu_resolve(&mut feed, &mut game, true);
+        assert_eq!(feed, fresh_feed());
+        assert!(feed[lf::FEED_MIPS_AT as usize..(lf::FEED_MIPS_AT + lf::FEED_BANKS) as usize].iter().all(|m| *m == lf::NO_MIP));
+        // A packet that only resets (a tainted interval) leaves them so too.
+        cpu_record(&mut feed, 5, 1, 1, 0);
+        cpu_resolve(&mut feed, &mut game, false);
+        assert_eq!(feed, fresh_feed());
+    }
+
+    #[test]
+    fn lod_counter_reads_every_bank_and_both_enables() {
+        for bank in 0..=255u32 {
+            // Counting off: no counter, whatever the bank field (and every other bit) holds.
+            assert_eq!(lod_counter(&[0, 0, 0, 0, 0, !(1 << 25), bank | 0xFFFF_FF00 & !0xFF, 0]), None);
+            // Counting on: the bank; every other bit of words 5 and 6 leaves it unchanged.
+            assert_eq!(lod_counter(&[0, 0, 0, 0, 0, 1 << 25, bank, 0]), Some(bank as u8));
+            assert_eq!(lod_counter(&[0, 0, 0, 0, 0, 0xFFFF_FFFF, bank | 0xFFFF_FF00, 0]), Some(bank as u8));
+            assert_eq!(lod_counter(&[0, 0, 0, 0, 0, 1 << 25 | 0x0100_0001, bank | 1 << 8, 0xFFFF_FFFF]), Some(bank as u8));
+        }
     }
 }

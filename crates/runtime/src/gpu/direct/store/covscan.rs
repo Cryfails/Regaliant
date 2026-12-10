@@ -338,7 +338,8 @@ fn slot_rows(insts: &[Inst], plan: &Plan, user_sgprs: u16, user_base: u16, tag: 
                 for d in &m.dims {
                     out.shape(tag, format!("image:dim{d}"));
                 }
-                for (on, name) in [(m.filtered, "filtered"), (m.compared, "compared"), (m.slice_unproven, "slice_unproven"), (m.slice_unguarded, "slice_unguarded")] {
+                // `slice_clamped`: some 2D-array instruction's slice is not proven 0, so it takes Vulkan's layer clamp (`mem::slice_clamp`).
+                for (on, name) in [(m.filtered, "filtered"), (m.compared, "compared"), (m.slice_clamped > 0, "slice_clamped")] {
                     if on {
                         out.shape(tag, format!("image:{name}"));
                     }

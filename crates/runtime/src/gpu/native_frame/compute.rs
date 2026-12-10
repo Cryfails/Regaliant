@@ -1898,18 +1898,17 @@ pub enum PlainFit {
 
 /// Whether the T# of a plain image resource (`have`, `image_spec`) is one the stored program's spec `slot` takes. The same rule as an
 /// image table's entries (`spec_fits`: the same spec, a spec of no one class of the same dimension, a cube read as the cube array),
-/// and a 2D T# the stored program reads as a 2D array is the one-layer 2D-array view of its layer only where every slice of the code is
-/// proven 0 or checked at run time (`rdna::translate::array_view_of_2d`; `ring` is whether the stored translation has the refusal ring the
-/// check writes to, the bindless form). Any other pair is a different spec. Cost: a compare per image; the code's facts only for a
+/// and a 2D T# the stored program reads as a 2D array is the one-layer 2D-array view of its layer where the code names only DIM 5
+/// (`rdna::translate::array_view_of_2d`; every slice the code does not prove is 0 takes Vulkan's layer clamp, `translate::mem::slice_clamp`). Any other pair is a different spec. Cost: a compare per image; the code's facts only for a
 /// 2D T# on a 2D-array spec.
-pub fn plain_image_fit(slot: ResSpec, have: ResSpec, facts: Option<&rdna::translate::MimgFacts>, ring: bool) -> PlainFit {
+pub fn plain_image_fit(slot: ResSpec, have: ResSpec, facts: Option<&rdna::translate::MimgFacts>) -> PlainFit {
     if spec_fits(slot, have) {
         return PlainFit::Fits;
     }
     match (slot, have) {
         (ResSpec::Image { dim: ImageDim::D2Array, .. }, ResSpec::Image { dim: ImageDim::D2, class, depth }) if spec_fits(slot, ResSpec::Image { dim: ImageDim::D2Array, class, depth }) => {
             match facts {
-                Some(f) if rdna::translate::array_view_of_2d(ImageDim::D2, f, ring) => PlainFit::ArrayOf2D,
+                Some(f) if rdna::translate::array_view_of_2d(ImageDim::D2, f) => PlainFit::ArrayOf2D,
                 _ => PlainFit::Unguarded,
             }
         }
@@ -2935,7 +2934,7 @@ impl SeamCompute {
                     // The store builds its image specs by this rule (`image_spec`): the T#'s own type and format.
                     let want = image_spec(&t).map_err(|n| Why::named(refusal::SPEC_DIFFERS, n, t.base))?;
                     let mut uses = analysed.image_uses.get(i).copied().unwrap_or_default();
-                    match plain_image_fit(slot.spec, want, analysed.mimg.get(&i), bindless) {
+                    match plain_image_fit(slot.spec, want, analysed.mimg.get(&i)) {
                         PlainFit::Fits => {}
                         PlainFit::ArrayOf2D if slot.mips => return Err(Why::named(refusal::SPEC_DIFFERS, "image_type_not_dim", t.base)),
                         PlainFit::ArrayOf2D => uses.array_form = true,

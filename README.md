@@ -1,12 +1,26 @@
+# Demon's Souls on Windows with Regaliant
+
+The game's CPU instructions run directly on the PC. Its graphics code sees a PS5-style GPU command interface. The old core, Regaliant's current graphics engine, reads the game's stream of GPU commands and state changes. It reads game memory to resolve the render settings and identify the buffers and textures bound to each draw. It then issues the work again as Vulkan commands.
+
+These steps can cause spikes in frame time. The CPU spends time reading draw state and checking whether earlier writes are visible to the GPU. A draw can wait for a buffer transfer or for another thread to hand off a job. When the CPU needs a result from the GPU, it can also stall until the GPU finishes the work and transfers the result back.
+
+## What this fork is for
+
+A native Vulkan renderer is in development to replace GPU emulation across the whole game. When the game marks a draw ready, the renderer will read its arguments, render state and resource versions directly from the game's data structures. It will build the Vulkan draw with its shader objects and resource bindings ready before command recording. Recording each draw will bypass console command decoding and shader or pipeline lookups.
+
+Shader preparation will use the existing translator. First setup will compile the full shader set for the installed graphics card and driver. Only a change of card or driver will trigger fresh compilation. Later runs will load compatible shader binaries before play. The target is zero on-demand shader compilation or loading during gameplay.
+
+Reusable buffers and textures will stay in device-local memory on the graphics card. Only changed data will be staged for transfer. The renderer will track CPU and GPU ownership for each resource version and explicitly order reads and writes. It will read GPU results back only when the game consumes them and process large groups of draws in bounded chunks. PC native graphical settings like shadow quality and draw distance will have their own controls within the game's settings menu.
+
 <p align="center"><img src="assets/regaliant-logo.png" alt="Regaliant" width="560"></p>
 
 <p align="center">
   <a href="https://discord.gg/rSr5JhxxtZ"><img src="https://img.shields.io/badge/Discord-Join%20the%20server-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Join the Discord" height="48"></a>
   &nbsp;&nbsp;
-  <a href="https://github.com/SulphurS16/Regaliant/releases/latest"><img src="https://img.shields.io/badge/Download-Latest%20release-2EA043?style=for-the-badge&logo=github&logoColor=white" alt="Download the latest release" height="48"></a>
+  <a href="https://github.com/SulphurS16/Regaliant/releases/latest"><img src="https://img.shields.io/badge/Download-Latest%20upstream%20release-2EA043?style=for-the-badge&logo=github&logoColor=white" alt="Download the latest upstream release" height="48"></a>
 </p>
 
-<p align="center"><b><a href="https://discord.gg/rSr5JhxxtZ">Join the Discord</a></b> for news, help and more ports. <b><a href="https://github.com/SulphurS16/Regaliant/releases/latest">Download the latest release</a></b> to play.</p>
+<p align="center"><b><a href="https://discord.gg/rSr5JhxxtZ">Join the Discord</a></b> for news, help and more ports. <b><a href="https://github.com/SulphurS16/Regaliant/releases/latest">Download the latest upstream release</a></b> to play.</p>
 
 ## What we are working on
 
@@ -26,7 +40,7 @@ Regaliant is an unofficial PC port of Demon's Souls (PS5) for Windows. It runs t
 
 Not affiliated with, endorsed or sponsored by Sony Interactive Entertainment, Bluepoint Games, FromSoftware or any other rights holder. Demon's Souls is a trademark of Sony Interactive Entertainment.
 
-This is an early version.
+The upstream release is an early version.
 
 ## Features
 
@@ -49,7 +63,7 @@ This is an early version.
 
 ## Performance
 
-The game runs at 60 fps or close to it in many places, and lower in the busiest ones: about 40 to 55 fps there on the main test PC (Ryzen 9 5900X, RTX 4090). The processor's single-core speed matters most.
+On the upstream base, the game runs at 60 fps or close to it in many places, and lower in the busiest ones: about 40 to 55 fps there on the main test PC (Ryzen 9 5900X, RTX 4090). The processor's single-core speed matters most.
 
 Shader preparation happens once. The first time you press Play, the game plays itself in the background, hidden and silent, to prepare its shaders: about an hour on a fast PC, longer on others. After that the game starts right away. After a graphics driver or port update, the launcher only compiles them again, without the self-play.
 
@@ -65,7 +79,7 @@ See [all known issues](docs/known-issues.md). Found a bug? Here is [how to repor
 
 ## Roadmap
 
-Goals, roughly in order. They are aims, not promises or dates.
+Upstream's goals, roughly in order. This list gives no promises or dates.
 
 - A steady 60 fps everywhere, the busiest places included, then higher frame rates for high-refresh screens.
 - Shorter shader preparation, then none. Shaders get compiled in the background while you play, without stutter.

@@ -45,9 +45,16 @@ impl Why {
 static POINTER_CANONICAL_HIGH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The census row `pointer_canonical_high`: how many guest pointers were taken at their low 48 bits since the last call, and clears it
-/// (the replay tool prints it per frame; the game never calls this).
+/// (the replay tool prints it per frame; the game never calls this). It holds the host walk's own and, added at the frame's close
+/// ([`add_pointer_canonical_high`]), the resolver kernel's.
 pub(super) fn take_pointer_canonical_high() -> u64 {
     POINTER_CANONICAL_HIGH.swap(0, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Adds the canonical pointers the resolver kernel took at their low 48 bits on the device (its USE entries `USE_POINTER_CANONICAL`, read from
+/// the ring after the frame's fence: a replay or test build) to the census row `pointer_canonical_high`. One add for a frame.
+pub(super) fn add_pointer_canonical_high(n: u64) {
+    POINTER_CANONICAL_HIGH.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// A pointer's value as an address to read or fetch through, by its bits 63:48 (`h`):
@@ -60,6 +67,9 @@ pub(super) fn take_pointer_canonical_high() -> u64 {
 ///   sign extension of anything): the named refusal [`refusal::POINTER_HIGH_BITS`] (the value is its detail), never a read at a masked
 ///   or an out of range address.
 ///
+/// The rule itself is `rdna::kernels::pointer_decode`, the one the resolver kernel's chain applies to each pointer it reads on the device
+/// (`desc_resolve`, after each `Op::Deref64`), so a pointer read by the host walk and one read by the device take one address.
+///
 /// See [`Guest::ptr_addr`]. Cost: one shift and compare per pointer read, at the walk; the canonical form adds one relaxed counter add.
 pub(super) fn pointer_address(value: u64) -> Result<u64, Why> {
     let (addr, canonical) = pointer_form(value)?;
@@ -71,12 +81,7 @@ pub(super) fn pointer_address(value: u64) -> Result<u64, Why> {
 
 /// [`pointer_address`] without the census: the address, and whether the value was the canonical high form (bits 63:48 set, taken at its low 48).
 fn pointer_form(value: u64) -> Result<(u64, bool), Why> {
-    const LOW_48: u64 = (1 << 48) - 1;
-    match value >> 48 {
-        0 => Ok((value, false)),
-        0xFFFF if value >> 47 & 1 == 1 => Ok((value & LOW_48, true)),
-        _ => Err(Why::at(refusal::POINTER_HIGH_BITS, value)),
-    }
+    rdna::kernels::pointer_decode(value).ok_or_else(|| Why::at(refusal::POINTER_HIGH_BITS, value))
 }
 
 /// Guest words as the walk may use them: proven by the save, and not written by a skipped command. A word a shader of
@@ -598,5 +603,32 @@ mod tests {
         refused(g.ptr_addr(&Ptr::User(0), &[0x1000, 0x0010_0000], 0), 0x0010_0000_0000_1000);
         // 0xFFFF in bits 63:48 with bit 47 clear is no sign extension: refused.
         refused(g.ptr_addr(&Ptr::User(0), &[0x1000, 0xFFFF_0000], 0), 0xFFFF_0000_0000_1000);
+    }
+
+    /// The chain the device follows (a pointer on the way a shader of the frame wrote): its known prefix is the decoded address, the same
+    /// address rule the kernel applies to each pointer it reads (`rdna::kernels::pointer_decode`). A canonical pointer stored in memory the CPU
+    /// holds is the chain's base at its low 48 bits; a plain one is unchanged; any other bits 63:48 are the refusal before any chain is made.
+    #[test]
+    fn a_chain_the_device_follows_starts_at_the_decoded_address_of_its_known_prefix() {
+        let mut mem = vec![0u32; 256];
+        mem[0x100 / 4..0x100 / 4 + 2].copy_from_slice(&[0x1000, 0xFFFF_8000]);
+        mem[0x110 / 4..0x110 / 4 + 2].copy_from_slice(&[0x1000, 0]);
+        mem[0x120 / 4..0x120 / 4 + 2].copy_from_slice(&[0x1000, 0x0010_0000]);
+        let arena = Words(mem);
+        let mut stale = RangeSet::default();
+        // A shader of the frame wrote the dwords 0x10 past each pointer's address.
+        stale.add(0x8000_0000_1010, 0x8000_0000_1020);
+        stale.add(0x1010, 0x1020);
+        let g = guest(&arena, &stale);
+        let through = |at: u32| g.chain_ptr(&Ptr::Mem(Box::new(Ptr::Mem(Box::new(Ptr::User(0)), 0)), 0x10), &[at, 0], 0);
+        match through(0x100).unwrap() {
+            Addr::Gpu(c) => assert_eq!((c.base, c.ops.len()), (0x8000_0000_1000, 1)),
+            Addr::Known(_) => panic!("a chain"),
+        }
+        match through(0x110).unwrap() {
+            Addr::Gpu(c) => assert_eq!((c.base, c.ops.len()), (0x1000, 1)),
+            Addr::Known(_) => panic!("a chain"),
+        }
+        refused(through(0x120), 0x0010_0000_0000_1000);
     }
 }

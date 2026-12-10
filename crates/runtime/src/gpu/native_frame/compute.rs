@@ -3941,6 +3941,16 @@ fn fill_zero_once(buffer: vk::Buffer) -> Result<(), String> {
     }
 }
 
+/// The storage-binding ceiling `place_capped` refuses over (`buffer_over_device_range`): `VkPhysicalDeviceLimits.maxStorageBufferRange`
+/// as the device reports it, read through the window seam (`WinDevice::max_storage_range`) so the compute lane and the windows act on
+/// one device fact. Vulkan spec, `maxStorageBufferRange`: "the maximum value that can be specified in the range member of any
+/// VkDescriptorBufferInfo structures passed to a call to vkUpdateDescriptorSets for descriptors of type
+/// VK_DESCRIPTOR_TYPE_STORAGE_BUFFER or VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC". Nothing is keyed to a card, a vendor or a driver.
+/// Cost: one limit read per `place_capped` call (a field of the cached limits), no allocation, no device call.
+pub(super) fn device_max_range(dev: &dyn super::live::winhost::WinDevice) -> u64 {
+    dev.max_storage_range()
+}
+
 impl CsGpu for VkGpu {
     fn max_group_count(&self) -> [u32; 3] {
         crate::gpu::vk::ctx().limits.max_compute_work_group_count
@@ -3951,7 +3961,7 @@ impl CsGpu for VkGpu {
     }
 
     fn max_range(&self) -> u64 {
-        u64::from(crate::gpu::vk::ctx().limits.max_storage_buffer_range)
+        device_max_range(&super::live::winhost::VkDevice)
     }
 
     fn upload(&mut self, cb: vk::CommandBuffer, words: &[u32]) -> Result<(vk::Buffer, u64), &'static str> {

@@ -169,6 +169,10 @@ pub trait Host: Send + Sync {
     fn non_resident_spans(&self, r: super::compute::GuestRange) -> Vec<(u64, u64)> {
         super::issue::arena::non_resident_spans_by(r, &|x| self.non_resident(x))
     }
+    /// Whether any byte of the range lies inside a partially-resident-texture aperture (memory the game may unmap later). See `Arena::prt_region`.
+    fn prt_region(&self, _r: super::compute::GuestRange) -> bool {
+        false
+    }
     /// Whether the residency of a sparse image follows the kernel's map change log (`images/sparse/feed`): the game's own map and unmap calls, live.
     /// A no-game run's residency is the save's frame-start state and never moves with the log (its own mapping at load is no game call).
     fn sparse_follows_map_log(&self) -> bool {
@@ -384,6 +388,11 @@ impl Host for LiveHost {
 
     fn non_resident_spans(&self, r: super::compute::GuestRange) -> Vec<(u64, u64)> {
         super::images::sparse::feed::live_non_resident_spans(r, &crate::hle::kernel::ps5::prt_apertures(), &crate::mem::unmapped_runs)
+    }
+
+    // The range meets an aperture the title set: the game can unmap it later (one lock of the three-entry table, no walk of the mappings).
+    fn prt_region(&self, r: super::compute::GuestRange) -> bool {
+        super::images::sparse::feed::in_prt_aperture(r, &crate::hle::kernel::ps5::prt_apertures())
     }
 }
 

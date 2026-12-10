@@ -184,6 +184,9 @@ pub mod name {
     pub const PRT_BIND_GRANULARITY: &str = "prt_bind_granularity";
     /// The engine's sparse page pool cannot grow (device memory refused): dense route for the image.
     pub const PRT_PAGE_POOL_FULL: &str = "prt_page_pool_full";
+    /// Note, not a fallback: an image whose first byte lies in a PRT aperture has no guest layout (its own refusal names why), so its span cannot be asked of the
+    /// map and no unit can be formed; it is made by the plain path and the game's map changes under it are not followed. The read keeps the layout's refusal.
+    pub const PRT_LAYOUT_UNAVAILABLE: &str = "prt_layout_unavailable";
     /// Replay note, not a fallback: a `mapchg` line of the save meets a sparse image; the save gives ranges, not the state after, so the units keep their frame-start residency and are counted.
     pub const PRT_REPLAY_MAP_CHANGE: &str = "prt_replay_map_change";
     /// Live note, not a fallback: the kernel's change log overflowed between two reads, so every sparse image is queried again in full.

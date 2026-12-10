@@ -281,9 +281,11 @@ mod tests {
         assert!(Unit { layer: 0, level: 0, block: Some((9, 9)), slab: 0 } < Unit { layer: 0, level: 0, block: Some((9, 9)), slab: 1 }, "the z block orders last");
     }
 
-    /// The ten names are the census names of DRAFT-B, exactly.
+    /// The ten names are the census names of DRAFT-B, exactly, and the one the join added (`prt_layout_unavailable`, a named plain case).
     #[test]
     fn the_sparse_names_are_the_drafts_ten() {
+        assert_eq!(super::super::name::PRT_LAYOUT_UNAVAILABLE, "prt_layout_unavailable");
+        assert!(!super::dense::FALLBACKS.contains(&super::super::name::PRT_LAYOUT_UNAVAILABLE), "a note, not a fallback");
         use super::super::name;
         assert_eq!(
             [name::PRT_NONRESIDENT_DEVICE_VALUE, name::PRT_DEVICE_NOT_STRICT, name::PRT_SPARSE_UNSUPPORTED, name::PRT_SPARSE_FORMAT_UNSUPPORTED, name::PRT_SPARSE_NO_QUEUE, name::PRT_SPARSE_SINGLE_MIPTAIL, name::PRT_BIND_GRANULARITY, name::PRT_PAGE_POOL_FULL, name::PRT_REPLAY_MAP_CHANGE, name::PRT_CHANGE_LOG_OVERFLOW],

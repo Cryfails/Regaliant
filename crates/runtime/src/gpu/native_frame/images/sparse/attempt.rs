@@ -1,11 +1,15 @@
 //! The sparse creation path of `NativeImages::build` (DRAFT-B, pieces prtb2make and prtb7join): decide, make the image, read its sparse requirements, form
 //! its units, have the binder take pages for the resident ones and queue the initial binds, and let the change feed follow the image.
 //!
-//! The rule: an image is sparse exactly when its guest span holds non-resident bytes (`Arena::non_resident_spans` is not empty), the device offers sparse
-//! images for its format, usage and flags (`Ctx::sparse` and the format's own entry, `make::check_offer`), the binder is attached, its layout names the
-//! bytes of its levels, and its units can be bound as they are (`units::units_of`). Any other image is made as before. A reason that sends an image to the
-//! dense route (route C, `dense.rs`) is a named fallback ([`Made::Dense`]): counted by name ([`make::State::notes`]) and noted once per image, the image
-//! is then made by the unchanged dense path, whole, and a read of it is never refused here.
+//! The rule ([`prt_case`], prtb7join gate gaps 1 and 2): an image is a PRT image exactly when its guest span holds non-resident bytes now
+//! (`Arena::non_resident_spans` is not empty) or can hold them later, because the span lies in a PRT aperture the game may unmap from
+//! (`Arena::prt_region`: only the pages of an aperture can be non-resident, `feed::live_non_resident_spans`, so an image over none can never gain
+//! a non-resident byte). A PRT image is sparse when the device offers sparse images for its format, usage and flags (`Ctx::sparse` and the format's
+//! own entry, `make::check_offer`), the binder is attached, its layout names the bytes of its levels, and its units can be bound as they are
+//! (`units::units_of`); an image fully resident at creation gets all its units resident, and the change feed (route B) or the dense route's events
+//! (route C) follow its later unmaps. Any other image is made as before. A reason that sends a PRT image to the dense route (route C, `dense.rs`) is
+//! a named fallback ([`Made::Dense`]): counted by name ([`make::State::notes`]) and noted once per image, the image is then made by the unchanged
+//! dense path, whole, and a read of it is never refused here.
 //!
 //! Aspects (piece prtb8ds): the requirements have one entry for each aspect the device separates and one for the metadata (`make::pick_aspects`). A depth
 //! and stencil image whose stencil plane the game keeps in memory of its own (`Plan::stencil_plane`) has that plane's spans asked as well, its units formed
@@ -13,9 +17,20 @@
 //! The metadata aspect's tail is bound with the first units. A shape the requirements do not give, or a stencil aspect with no plane known, is the named
 //! dense route (`prt_sparse_format_unsupported`, `prt_bind_granularity`).
 //!
-//! Per-frame cost: one `non_resident_spans` call per image made (two for a depth image with a stencil plane; a binary search when nothing is non-resident).
-//! The rest only for a sparse image, once at its creation: one sparse requirements query, one walk of the spans per plane, one bind change set (pages taken
-//! from the pool, binds queued, no wait), one lane registration. Per draw, per dispatch and per submission: nothing.
+//! The plain cases, each named or proven empty:
+//! - the layout is unavailable (`Plan::layout` is a refusal) and the image's first byte lies in a PRT aperture: [`name::PRT_LAYOUT_UNAVAILABLE`],
+//!   counted once for the image. No span can be formed without a layout, so the image is made by the plain path, its contents hole is the layout's own
+//!   refusal, and the game's map changes under it are not followed. Outside every aperture the image cannot be a PRT image: plain, no name.
+//! - the layout's slice has no byte (`slice_size` 0): an empty range holds no byte (`Arena::non_resident_spans` of one is empty for every arena), so
+//!   no byte of the image can be non-resident or become so; plain, nothing to name.
+//! - an aperture set after the image was made does not reach it: the image was outside every aperture when the rule asked, and a page outside every
+//!   aperture is no PRT page (`ps5::PRT_APERTURES`: "an unmapped page inside an aperture is non-resident"). A title sets its apertures before it
+//!   makes textures; the rule asks the apertures as they are at the image's creation.
+//!
+//! Per-frame cost: per image made, one `non_resident_spans` call (two for a depth image with a stencil plane; a binary search when nothing is non-resident) and,
+//! when none is, one `prt_region` test per plane (one lock of the three-entry aperture table; none for an image with a non-resident byte; false at once on a
+//! replay). The rest only for a sparse image, once at its creation: one sparse requirements query, one walk of the spans per plane, one bind change set (pages
+//! taken from the pool, binds queued, no wait), one lane registration. Per draw, per dispatch and per submission: nothing.
 
 use super::bind::ImageGeom;
 use super::feed::{KernelLog, MapLog};
@@ -77,30 +92,59 @@ fn stencil_plane_of(plane: Option<(u64, u32)>, width: u32, height: u32, levels: 
     }
 }
 
+/// What the creation rule says of an image before the device is asked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu::native_frame::images) enum Case {
+    /// Not a PRT image: made as it always was, nothing counted.
+    Plain,
+    /// Made as it always was, and counted under the name (a PRT image the rule cannot form units for).
+    PlainNamed(&'static str),
+    /// A PRT image (non-resident bytes now or later): sparse, or a named dense route.
+    Prt,
+}
+
+/// The creation rule (pure). `slice`: the layout's `slice_size`, None when the layout is unavailable. `has_spans`: the span holds a non-resident byte
+/// now (asked only for a layout with bytes). `region`: whether the image's span meets a PRT aperture (asked only when the answer decides: no byte is
+/// non-resident now, or the layout is unavailable).
+pub(in crate::gpu::native_frame::images) fn prt_case(slice: Option<u64>, has_spans: bool, region: &dyn Fn() -> bool) -> Case {
+    match slice {
+        None if region() => Case::PlainNamed(name::PRT_LAYOUT_UNAVAILABLE),
+        None | Some(0) => Case::Plain,
+        Some(_) if has_spans || region() => Case::Prt,
+        Some(_) => Case::Plain,
+    }
+}
+
 impl NativeImages {
     /// Makes the image of `ci` sparse when the rule says so; else the named dense route or the plain path (the caller makes the dense image from the same
     /// `ci`). The returned image has no memory yet: its resident units' binds are queued, not done (every batch not yet submitted waits the bind's
     /// semaphore value, `Spine::queue_bind`, so the frame's uses run after it).
     pub(in crate::gpu::native_frame::images) fn sparse_try(&mut self, io: &mut Io<'_>, p: &Plan, ci: &vk::ImageCreateInfo<'_>, aspect: vk::ImageAspectFlags) -> Made {
-        let Ok(layout) = p.layout.as_ref() else { return Made::Plain };
-        if layout.slice_size == 0 {
-            return Made::Plain;
-        }
-        let whole = GuestRange { base: p.base, len: layout.slice_size.saturating_mul(p.layers as u64) };
+        let slice = p.layout.as_ref().ok().map(|l| l.slice_size);
+        // The bytes the image's span covers: the layout's, else the extent a layout refusal still names, else its first byte.
+        let whole = GuestRange { base: p.base, len: slice.or(p.slice_extent).unwrap_or(1).saturating_mul(p.layers as u64) };
         // The generation the feed follows from: read before the spans are asked, so a change after it is applied by the feed's next poll.
         let generation = KernelLog.generation();
-        let mut spans = io.arena.non_resident_spans(whole);
-        // The stencil plane the game keeps beside the depth plane: its own span, asked the same way.
-        let stencil = stencil_plane_of(p.stencil_plane, p.width, p.height, p.levels, p.layers, aspect);
+        let mut spans = if slice.is_some_and(|s| s > 0) { io.arena.non_resident_spans(whole) } else { Vec::new() };
+        // The stencil plane the game keeps beside the depth plane: its own span, asked the same way (only for a layout with bytes).
+        let stencil = if slice.is_some_and(|s| s > 0) { stencil_plane_of(p.stencil_plane, p.width, p.height, p.levels, p.layers, aspect) } else { StencilPlane::Absent };
         let stencil_whole = match &stencil {
             StencilPlane::Known(l, base) => Some(GuestRange { base: *base, len: l.slice_size.saturating_mul(p.layers as u64) }),
             _ => None,
         };
         let stencil_spans = stencil_whole.map_or_else(Vec::new, |w| io.arena.non_resident_spans(w));
-        if spans.is_empty() && stencil_spans.is_empty() {
-            return Made::Plain;
+        // The rule asks either plane: a plane in a PRT aperture may be unmapped later.
+        match prt_case(slice, !spans.is_empty() || !stencil_spans.is_empty(), &|| io.arena.prt_region(whole) || stencil_whole.is_some_and(|w| io.arena.prt_region(w))) {
+            Case::Plain => return Made::Plain,
+            Case::PlainNamed(n) => {
+                self.sparse.note(n);
+                self.fill_line(format!("{n}: surface {:#x} {:?} {}x{} lv{} x{} made plain, its layout is unavailable and it lies in a PRT aperture", p.base, p.format, p.width, p.height, p.levels, p.layers));
+                return Made::Plain;
+            }
+            Case::Prt => {}
         }
-        // From here the image has bytes the game has not mapped: sparse, or a named dense route.
+        let Ok(layout) = p.layout.as_ref() else { return Made::Plain };
+        // From here the image has bytes the game has not mapped, or may unmap: sparse, or a named dense route.
         let ask = Ask { format: p.format, usage: ci.usage, flags: make::sparse_flags(ci.flags), volume: p.volume, width: p.width, height: p.height, depth: p.depth, layers: p.layers, levels: p.levels };
         let offer = super::dense::device_offer();
         let attached = self.sparse.attached();

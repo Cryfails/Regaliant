@@ -15,16 +15,16 @@ use ash::vk::Handle;
 use parking_lot::Mutex;
 use std::sync::Arc;
 
-const BASE: u64 = 0x10_0000;
+pub(super) const BASE: u64 = 0x10_0000;
 
 /// The device reports of the three kinds of device the route rule must serve.
-fn none() -> SparseOffer {
+pub(super) fn none() -> SparseOffer {
     SparseOffer::default()
 }
 fn non_strict() -> SparseOffer {
     SparseOffer { binding: true, image2d: true, image3d: true, strict: false, std2d_shape: true, queue_family: Some(0), ..SparseOffer::default() }
 }
-fn full() -> SparseOffer {
+pub(super) fn full() -> SparseOffer {
     SparseOffer { binding: true, image2d: true, image3d: true, strict: true, std2d_shape: true, queue_family: Some(0), ..SparseOffer::default() }
 }
 
@@ -97,8 +97,8 @@ fn the_route_depends_only_on_the_report() {
 
 /// A bind sink that records every op.
 #[derive(Default)]
-struct RecSink {
-    ops: Mutex<Vec<ImageBindOp>>,
+pub(super) struct RecSink {
+    pub(super) ops: Mutex<Vec<ImageBindOp>>,
 }
 
 impl BindSink for Arc<RecSink> {
@@ -119,19 +119,19 @@ impl BindSink for Arc<RecSink> {
 }
 
 /// 40x24 RGBA8, 3 mips, `layers` layers, and the sparse facts of a device whose block is 128x128 texels (the whole level in the tail).
-fn small(layers: u32) -> (NativeLayout, FormatSparse) {
+pub(super) fn small(layers: u32) -> (NativeLayout, FormatSparse) {
     let layout = NativeLayout::for_game(&SurfaceDesc { sw_mode: 9, format: 56, width: 40, height: 24, levels: 3, slices: layers, linear_pitch: None }).unwrap();
     let fs = FormatSparse { granularity: [128, 128, 1], flags: vk::SparseImageFormatFlags::empty(), first_tail_lod: 0, tail_size: 0x1_0000, tail_offset: 0, tail_stride: 0x1_0000 };
     (layout, fs)
 }
 
-fn geom_of(l: &NativeLayout, f: &FormatSparse, layers: u32) -> ImageGeom {
+pub(super) fn geom_of(l: &NativeLayout, f: &FormatSparse, layers: u32) -> ImageGeom {
     ImageGeom { levels: LevelGeom::of(l), mip_levels: 3, array_layers: layers, aspect: 1, fs: *f, block_bytes: 0x1_0000, memory_type: 0, compressed: false, block_mode: units::block_mode(l, f), extra: units::Aspects::default() }
 }
 
-struct Log {
-    gen_now: std::cell::Cell<u64>,
-    events: std::cell::RefCell<Vec<MapEvent>>,
+pub(super) struct Log {
+    pub(super) gen_now: std::cell::Cell<u64>,
+    pub(super) events: std::cell::RefCell<Vec<MapEvent>>,
 }
 
 impl MapLog for Log {

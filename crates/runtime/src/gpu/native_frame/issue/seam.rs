@@ -387,6 +387,13 @@ pub trait Arena {
     fn non_resident_spans(&self, r: GuestRange) -> Vec<(u64, u64)> {
         super::arena::non_resident_spans_by(r, &|x| self.non_resident(x))
     }
+    /// Whether any byte of `r` lies inside a partially-resident-texture aperture (`sceKernelSetPrtAperture`): memory the game may unmap later, so an
+    /// image over it can have non-resident bytes at any time, even when none is non-resident now (`images/sparse/attempt`, the late unmap). The
+    /// default says no: a replay's residency is the save's frame-start state and never moves (`Host::sparse_follows_map_log`), so no later unmap
+    /// reaches an image there.
+    fn prt_region(&self, _r: GuestRange) -> bool {
+        false
+    }
     /// The parts of `r` recorded device work wrote (each cut to `r`): what a read back of `r` into the CPU view replaces.
     /// `--run-all` names the draws that read them. Empty by default.
     fn gpu_written_pieces(&self, _r: GuestRange) -> Vec<(u64, u64)> {

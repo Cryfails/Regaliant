@@ -310,6 +310,16 @@ let e = shaders::prepare_ps_native(&r);
 }
 
 #[test]
+fn the_selector_names_no_old_path_in_its_log_lines() {
+    // `boot::Old` is the selector that keeps the old start-up pieces off. It is not exempt from the wall: the log text it prints
+    // for each piece names what stays down in words, never as an old path (a string is code to the wall). One line per piece.
+    for what in super::boot::Old::ALL {
+        let line = what.line();
+        assert!(hits(line).is_empty(), "the log line for {what:?} names an old path: {line}");
+    }
+}
+
+#[test]
 fn the_wall_names_the_old_upscaler_view() {
     // L1-im3-0104: the upscaler's view of a T# is the old core's present-side machinery; every identifier of it is a hit, a longer
     // identifier and a comment are not, and the native replay's `upscale::HELPER` flag (no upscaler library) is not.
@@ -366,6 +376,20 @@ let k = upscale :: Kind::Taa;
     for old in ["upscale::Tex", "upscale::Inputs", "upscale::record"] {
         assert_eq!(upscale_module_hits(&code_of(&format!("let a = {old};\n"))).len(), 1, "{old}");
     }
+}
+
+#[test]
+fn the_wall_still_names_a_real_start_site_of_the_old_machinery() {
+    // Must change nothing: a call into the old start-up (what the selector gates), or its path in a string, is still a hit, and a
+    // comment naming it is still not.
+    let text = "// resident::start() is gated by boot::down
+super::resident::start();
+super::fe2::start();
+let s = \"resident::start\";
+let t = \"fe2::start\";
+";
+    let found = hits(&code_of(text));
+    assert_eq!(found, vec![("resident::", 1), ("fe2::", 2), ("resident::", 3), ("fe2::", 4)]);
 }
 
 #[test]

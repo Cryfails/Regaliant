@@ -20,7 +20,7 @@
 //!   allocation, the deallocation distance, the tessellation distribution of a stage the gate keeps off): it has no Vulkan
 //!   counterpart and cannot change the pixels, so every value is accepted and nothing is read.
 //!
-//! Cost per draw: one compare of `VGT_SHADER_STAGES_EN` against a mask, one compare of the primitive class, and 55 context and 3
+//! Cost per draw: one compare of `VGT_SHADER_STAGES_EN` against a mask, one compare of the primitive class, and 55 context and 4
 //! uconfig register loads each ANDed with a mask and ORed into one accumulator (one load, one AND and one OR each, all from the
 //! register file already in cache: an estimate from the count, well under a microsecond a draw; not measured; no allocation, no
 //! GPU work). The name of the failing register is looked up only on a refusal.
@@ -215,8 +215,13 @@ const ZERO_CTX: &[(u32, u32, &str)] = &[
     (0x28B98, 0x0000FFFF, "vgt_state_unproven:VGT_STRMOUT_BUFFER_CONFIG"),
     (0x28B9C, 0x0FFFFC3F, "vgt_state_unproven:VGT_DMA_EVENT_INITIATOR"),
 ];
-/// The uconfig registers of the same kind (`GE_MULTI_PRIM_IB_RESET_EN`, `GE_STEREO_CNTL`, `GE_USER_VGPR_EN`).
+/// The uconfig registers of the same kind (`GE_INDX_OFFSET`, `GE_MULTI_PRIM_IB_RESET_EN`, `GE_STEREO_CNTL`, `GE_USER_VGPR_EN`).
+/// `GE_INDX_OFFSET` (0x30928, row L1-agc-0491): Mesa `gfx10.json` lists the register (`register_mappings`, mm 0x30928) with no
+/// `type_ref`, so no primary source in the saved tables gives its 32 bits a field or a meaning; Vulkan's only counterpart of an index
+/// offset is the `vertexOffset` of `vkCmdDrawIndexed`, and nothing proves this register is that value, so a nonzero value refuses by
+/// name (every saved draw carries 0). Cost: one more masked compare in the same loop, no GPU work.
 const ZERO_UC: &[(u32, u32, &str)] = &[
+    (0x30928, 0xFFFFFFFF, "vgt_state_unproven:GE_INDX_OFFSET"),
     (0x3092C, 0x00000003, "vgt_state_unproven:GE_MULTI_PRIM_IB_RESET_EN"),
     (0x3097C, 0x0000017F, "vgt_state_unproven:GE_STEREO_CNTL"),
     (0x30988, 0x00000007, "vgt_state_unproven:GE_USER_VGPR_EN"),
@@ -305,6 +310,26 @@ mod tests {
     }
 
     #[test]
+    fn ge_indx_offset_is_zero_only_and_every_single_bit_refuses_by_name() {
+        // The saved value 0 passes (also as an explicit write), every nonzero single bit refuses, and the other zero-only
+        // uconfig registers keep their own names.
+        let mut r = saved();
+        r.set(Space::Uc, 0x24A, 0);
+        assert_eq!(gate(&r), Ok(()));
+        for bit in 0..32u32 {
+            let mut r = saved();
+            r.set(Space::Uc, 0x24A, 1 << bit);
+            assert_eq!(gate(&r), Err("vgt_state_unproven:GE_INDX_OFFSET"), "bit {bit}");
+        }
+        let mut all = saved();
+        all.set(Space::Uc, 0x24A, u32::MAX);
+        assert_eq!(gate(&all), Err("vgt_state_unproven:GE_INDX_OFFSET"));
+        let mut other = saved();
+        other.set(Space::Uc, (0x30988 - 0x30000) / 4, 1);
+        assert_eq!(gate(&other), Err("vgt_state_unproven:GE_USER_VGPR_EN"));
+    }
+
+    #[test]
     fn every_row_of_the_round_is_exercised_by_its_value() {
         let mut done = 0;
         for &(row, space, addr, n, stride, lo, hi, class) in ROWS {
@@ -372,7 +397,7 @@ mod tests {
                 done += 1;
             }
         }
-        assert!(done >= 203, "the round's rows: {done}");
+        assert!(done >= 204, "the round's rows: {done}");
     }
 
     #[test]
@@ -597,6 +622,7 @@ const ROWS: &[(&str, Space, u32, u32, u32, u32, u32, Class)] = &[
     ("ctx-880", Space::Ctx, 0x28B9C, 1, 0x0, 27, 27, Class::Zero),
     ("ctx-993", Space::Ctx, 0x28C58, 1, 0x0, 0, 7, Class::Any),
     ("ctx-994", Space::Ctx, 0x28C5C, 1, 0x0, 0, 6, Class::Any),
+    ("L1-agc-0491", Space::Uc, 0x30928, 1, 0x0, 0, 31, Class::Zero),
     ("sh-619", Space::Uc, 0x3092C, 1, 0x0, 1, 1, Class::Zero),
     ("sh-620", Space::Uc, 0x3092C, 1, 0x0, 0, 0, Class::Zero),
     ("sh-623", Space::Uc, 0x30938, 1, 0x0, 0, 15, Class::Any),

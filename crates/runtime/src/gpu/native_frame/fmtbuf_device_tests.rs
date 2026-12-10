@@ -10,6 +10,7 @@
 
 use super::fmtbuf::{self, Limits, TexelBind, IDENTITY, refusal};
 use crate::gpu::desc::Vsharp;
+use crate::gpu::native_pass::direct::work::{DeviceWork, Site};
 use crate::gpu::native_frame::bindless;
 use crate::gpu::vk as gvk;
 use ash::vk;
@@ -206,6 +207,7 @@ fn base_spec(vertex: bool, resources: Vec<ResSpec>) -> Spec {
         lane_identity: false,
         vertex_input_limit: None,
         float_mode: None,
+        vgprs: None,
     }
 }
 
@@ -267,7 +269,7 @@ fn run(c: &gvk::Ctx, r: &Run, vertex: bool) {
     push[24..32].copy_from_slice(&sgpr.addr.to_le_bytes());
     let table = bindless::table().expect("table");
     unsafe {
-        let module = c.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&r.prog.spirv), None).expect("shader module");
+        let module = c.device.work_shader_module(&vk::ShaderModuleCreateInfo::default().code(&r.prog.spirv), None, Site::Test).expect("shader module");
         let layouts = [table.layout];
         let layout = c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts).push_constant_ranges(&bindless::PUSH_RANGE), None).expect("pipeline layout");
         let mut sg = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(32);
@@ -296,10 +298,10 @@ fn run(c: &gvk::Ctx, r: &Run, vertex: bool) {
                 .dynamic_state(&dy)
                 .layout(layout)
                 .push_next(&mut rendering);
-            c.device.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None).map_err(|(_, e)| e).expect("graphics pipeline")[0]
+            c.device.work_graphics_pipelines(vk::PipelineCache::null(), &[info], None, Site::Test).map_err(|(_, e)| e).expect("graphics pipeline")[0]
         } else {
             let info = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
-            c.device.create_compute_pipelines(vk::PipelineCache::null(), &[info], None).map_err(|(_, e)| e).expect("compute pipeline")[0]
+            c.device.work_compute_pipelines(vk::PipelineCache::null(), &[info], None, Site::Test).map_err(|(_, e)| e).expect("compute pipeline")[0]
         };
         let pool = c.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family), None).expect("pool");
         let cb = c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).expect("cb")[0];

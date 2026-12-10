@@ -776,7 +776,7 @@ mod tests {
     }
 
     /// A command declares its image uses, then takes its command buffer: a wait inside a use may close the batch, and a command buffer
-    /// taken before it would be the closed batch's. In `compute.rs` and `images.rs`, no command buffer bound before an `image_use` is
+    /// taken before it would be the closed batch's. In every source file of the native frame, no command buffer bound before an `image_use` is
     /// used after it (until the name is bound again).
     #[test]
     fn every_image_use_site_fetches_its_command_buffer_after_its_uses() {
@@ -799,8 +799,29 @@ mod tests {
             let (name, rest) = t.split_once(" = ")?;
             (rest.contains(".cmd()") && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')).then_some(name)
         }
+        // Every file of the native frame that records image uses, found in the source tree (not a hand list): a use site that moves to
+        // another file, or into a new one, stays under the rule. Test files and this file (which holds the pattern in its own text) are not sites.
+        fn source_files(dir: &std::path::Path, root: &std::path::Path, out: &mut Vec<(String, String)>) {
+            let mut entries: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).collect();
+            entries.sort();
+            for p in entries {
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+                if p.is_dir() {
+                    if name != "tests" && name != "fixtures" {
+                        source_files(&p, root, out);
+                    }
+                } else if name.ends_with(".rs") && name != "tests.rs" && !name.ends_with("_tests.rs") && name != "imagelife.rs" {
+                    let rel = p.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+                    out.push((rel, std::fs::read_to_string(&p).unwrap()));
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("gpu").join("native_frame");
+        let mut files = Vec::new();
+        source_files(&root, &root, &mut files);
+        assert!(files.iter().any(|(f, _)| f == "compute.rs") && files.iter().any(|(f, _)| f == "images/create.rs"), "the scan lists the native frame's source tree");
         let mut sites = 0;
-        for (file, src) in [("compute.rs", include_str!("compute.rs")), ("images.rs", include_str!("images.rs"))] {
+        for (file, src) in files.iter().map(|(f, s)| (f.as_str(), s.as_str())) {
             let lines: Vec<&str> = src.lines().collect();
             for (i, line) in lines.iter().enumerate() {
                 if !line.contains("rec.image_use(") || line.trim_start().starts_with("//") {

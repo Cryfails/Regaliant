@@ -46,6 +46,8 @@ impl Rig {
     fn named(&self) -> Vec<(String, u64)> {
         let mut m = std::collections::BTreeMap::new();
         self.reader.skips.add_into(&mut m);
+        // The register census lines (`regs::regdisp`, round R13: `reg_unlisted_0x0B008` for the SET_SH_REG write below) are not refusals of the packet.
+        m.retain(|n, _| !super::regs::regdisp::is_census_name(n));
         m.into_iter().collect()
     }
 }

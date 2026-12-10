@@ -2938,6 +2938,14 @@ This happens when other software takes that range. Restart the PC and try again.
     if cfg.pb_check.as_deref() == Some("probe") {
         gpu::pcache::set_read_only();
     }
+    // `DS_STORE_READONLY=1`: a session that only reads the prepared store (many live windows at
+    // once on one store root, `gpu::storero`): no write, no prune, no temporary file in the
+    // pipeline, translation, learned-spec and pipeline-use stores; a missing entry is made in
+    // memory for this session only.
+    if gpu::storero::requested(std::env::var("DS_STORE_READONLY").ok().as_deref()) {
+        gpu::storero::set();
+        info!("store read-only");
+    }
     // DS_PIPELINE_DIR=<directory name under the cache>: another pipeline
     // store (experiments that start without compiled pipelines).
     let pipe_dir = std::env::var("DS_PIPELINE_DIR").ok().filter(|d| !d.is_empty() && d.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));

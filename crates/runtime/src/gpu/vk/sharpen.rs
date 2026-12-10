@@ -5,6 +5,7 @@
 
 use crate::gpu::native_pass::direct::work::{DeviceWork, Site};
 use super::ctx;
+use super::present::imgmem::ImgMem;
 use ash::vk;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -20,7 +21,7 @@ const FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
 
 struct Img {
     image: vk::Image,
-    memory: vk::DeviceMemory,
+    mem: ImgMem,
     view: vk::ImageView,
 }
 
@@ -70,20 +71,26 @@ impl Sharpen {
                 .tiling(vk::ImageTiling::OPTIMAL)
                 .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::STORAGE);
             let image = c.device.create_image(&ici, None).map_err(|e| e.to_string())?;
-            let memory = match c.alloc(c.device.get_image_memory_requirements(image), vk::MemoryPropertyFlags::DEVICE_LOCAL) {
+            let mem = match ImgMem::bind(c, image) {
                 Ok(m) => m,
                 Err(e) => {
                     c.device.destroy_image(image, None);
                     return Err(e);
                 }
             };
-            c.device.bind_image_memory(image, memory, 0).map_err(|e| e.to_string())?;
             let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
-            let view = c
+            let view = match c
                 .device
                 .create_image_view(&vk::ImageViewCreateInfo::default().image(image).view_type(vk::ImageViewType::TYPE_2D).format(FORMAT).subresource_range(range), None)
-                .map_err(|e| e.to_string())?;
-            Ok(Img { image, memory, view })
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    c.device.destroy_image(image, None);
+                    mem.release(c, image);
+                    return Err(e.to_string());
+                }
+            };
+            Ok(Img { image, mem, view })
         }
     }
 
@@ -94,7 +101,7 @@ impl Sharpen {
                 unsafe {
                     c.device.destroy_image_view(i.view, None);
                     c.device.destroy_image(i.image, None);
-                    c.device.free_memory(i.memory, None);
+                    i.mem.release(c, i.image);
                 }
             }
         }
@@ -118,7 +125,7 @@ impl Sharpen {
                     let c = ctx();
                     c.device.destroy_image_view(a.view, None);
                     c.device.destroy_image(a.image, None);
-                    c.device.free_memory(a.memory, None);
+                    a.mem.release(c, a.image);
                     return Err(e);
                 }
             };

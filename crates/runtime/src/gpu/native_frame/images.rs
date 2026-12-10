@@ -35,8 +35,12 @@ mod alias;
 mod cover;
 mod create;
 mod envelope;
+mod evict;
+pub use evict::evict_counts;
 mod guestsync;
 mod ledger;
+mod memplace;
+pub(crate) use memplace::SharedPlacer;
 mod planes;
 mod refill;
 mod samplercap;
@@ -537,6 +541,11 @@ pub struct NativeImages {
     live_retire: bool,
     /// How many times `reap_retired` has run (a live engine's flips).
     reaps: u64,
+    /// Where the images' device memory is (`memplace`): blocks with free lists, dedicated allocations where the device asks. The
+    /// one placer of the process, shared with the worker's and the picture's images (the allocation count is the device's).
+    placer: SharedPlacer,
+    /// The memory budget rule's and the reaper's state (`images/evict.rs`).
+    evict: evict::State,
     /// The guest base of each depth image's stencil plane, to the depth image's base.
     stencil_of: HashMap<u64, u64>,
     /// This frame's first touches of surfaces of earlier frames: kept, kept named, replaced; and of those, by whether
@@ -627,20 +636,6 @@ pub fn retire_counts() -> (u64, u64, u64) {
 /// A surface retired at reap `at` may be freed from reap `at + 2` on, once the queues are done with it.
 fn retired_long_enough(at: u64, now: u64) -> bool {
     at.saturating_add(2) <= now
-}
-
-/// Destroys a surface's views and image and frees its memory. The caller knows no queue uses it any more.
-fn destroy_entry(e: &Entry) {
-    let c = ctx();
-    unsafe {
-        for v in e.views.values() {
-            super::bindless::forget_view(*v);
-            c.device.destroy_image_view(*v, None);
-        }
-        super::bindless::forget_image(e.image);
-        c.device.destroy_image(e.image, None);
-        c.device.free_memory(e.memory, None);
-    }
 }
 
 impl Default for NativeImages {
@@ -884,7 +879,7 @@ pub fn first_touch(f: &TouchFacts<'_>) -> Touch {
 
 impl NativeImages {
     pub fn new() -> NativeImages {
-        NativeImages { lax_unread: false, store_only_maker: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), prt_zero_filled: BTreeSet::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), doomed: Vec::new(), flight: None, life: None, live_retire: false, reaps: 0, stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: (0, None), stand: standin::State::default(), cube_limits: HashMap::new(), surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), counts: { let mut c = guestsync::Counts::default(); c.new_frame(); c }, rl_uses: Default::default(), rl_cmds: Default::default(), readers: std::cell::RefCell::new(Vec::new()), float_left: BTreeSet::new(), syncs: [0; 3], transfer_caps: None, refill: refill::Refill::default() }
+        NativeImages { lax_unread: false, store_only_maker: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), prt_zero_filled: BTreeSet::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), placer: Default::default(), evict: Default::default(), doomed: Vec::new(), flight: None, life: None, live_retire: false, reaps: 0, stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: (0, None), stand: standin::State::default(), cube_limits: HashMap::new(), surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), counts: { let mut c = guestsync::Counts::default(); c.new_frame(); c }, rl_uses: Default::default(), rl_cmds: Default::default(), readers: std::cell::RefCell::new(Vec::new()), float_left: BTreeSet::new(), syncs: [0; 3], transfer_caps: None, refill: refill::Refill::default() }
     }
 
 
@@ -954,9 +949,11 @@ impl NativeImages {
         DECOMMIT_RETIRED.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Frees the retired images the device is finished with. One pass over the retired list, which is short (images retired and
-    /// not yet free); no device call for an image that is not ready.
-    fn reap_retired(&mut self, gate: &dyn super::issue::seam::RetireGate) {
+    /// The retired images the device is finished with, for the reaper to free (`evict.rs`: the frees run on its thread, not here). One
+    /// pass over the retired list, which is short (images retired and not yet free); no device call. The recorder's gate forgets each
+    /// image here, before it can leave this store's books.
+    fn reap_retired(&mut self, gate: &dyn super::issue::seam::RetireGate) -> Vec<Entry> {
+        let mut ready = Vec::new();
         self.reaps += 1;
         let now = self.reaps;
         let mut i = 0;
@@ -978,13 +975,14 @@ impl NativeImages {
             if past && gate.passed(self.doomed[i].0.image) {
                 let (e, _, _) = self.doomed.swap_remove(i);
                 gate.forget(e.image);
-                destroy_entry(&e);
                 FREED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 WAITING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                ready.push(e);
             } else {
                 i += 1;
             }
         }
+        ready
     }
 
 
@@ -1156,15 +1154,6 @@ impl ImageStore for NativeImages {
         std::mem::take(&mut self.stand.notes)
     }
 
-    fn sampler_compare_stand_in(&mut self, ssharp: &[u32; 4]) -> Result<vk::Sampler, &'static str> {
-        if !self.stand.on {
-            return Err("sampler_unresolved");
-        }
-        let smp = self.sampler_cmp(ssharp, true)?;
-        self.stand_note("compare_sampler_bound", 0, "compare_sampler");
-        Ok(smp)
-    }
-
     fn texture_copy(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], uses: ImageUses) -> Result<Surface, &'static str> {
         self.copy_for_target_read(io, tsharp, uses)
     }
@@ -1184,6 +1173,7 @@ impl ImageStore for NativeImages {
         // A read of a surface only refused or skipped writers touched: the frame did not produce its contents. A depth
         // image's two planes are read by their own bases (the stencil plane's base is not the image's), each named once.
         let image = self.canon(s.base);
+        self.stamp_use(image);
         if self.ledger.log_on && !write {
             let cmd = self.ledger.cmd;
             self.ledger.reads.entry(cmd).or_default().insert(image);
@@ -1689,7 +1679,7 @@ impl ImageStore for NativeImages {
     }
 
     fn reap(&mut self, gate: &dyn super::issue::seam::RetireGate) {
-        self.reap_retired(gate);
+        self.reap_evict(gate);
     }
 
     fn retire_ranges(&mut self, gone: &[(u64, u64)]) {
@@ -1808,7 +1798,8 @@ impl ImageStore for NativeImages {
 
 impl Drop for NativeImages {
     fn drop(&mut self) {
-        if self.scratch.is_none() && self.surfaces.is_empty() && self.parked.is_empty() && self.graveyard.is_empty() && self.doomed.is_empty() && self.samplers.is_empty() && self.sampler_states.is_empty() && self.staging.is_empty() && self.stand.side.is_empty() {
+        self.stop_reaper();
+        if self.scratch.is_none() && self.surfaces.is_empty() && self.parked.is_empty() && self.graveyard.is_empty() && self.doomed.is_empty() && self.samplers.is_empty() && self.sampler_states.is_empty() && self.staging.is_empty() && self.stand.side.is_empty() && self.placer.is_empty() {
             return;
         }
         let c = ctx();
@@ -1820,8 +1811,12 @@ impl Drop for NativeImages {
                     c.device.destroy_image_view(*v, None);
                 }
                 c.device.destroy_image(e.image, None);
-                c.device.free_memory(e.memory, None);
+                // An image the placer placed gives its range back (its block is freed below); any other has memory of its own.
+                if !self.placer.release_on(c, e.image) {
+                    c.device.free_memory(e.memory, None);
+                }
             }
+            self.placer.free_idle_on(c);
             self.samplers.clear();
             for (_, s) in self.sampler_states.drain() {
                 c.device.destroy_sampler(s, None);

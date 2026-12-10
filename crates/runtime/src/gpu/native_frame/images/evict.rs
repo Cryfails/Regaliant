@@ -429,6 +429,8 @@ pub(super) fn free_batch(placer: &SharedPlacer, dev: &mut dyn Device, dead: &[De
         destroy(d);
         match held {
             Some(h) => placer.give_back(dev, h),
+            // (A sparse image has no memory of its own: its pages are the pool's and went back at the retire.)
+            None if d.memory == vk::DeviceMemory::null() => {}
             None => dev.free(d.memory),
         }
     }
@@ -488,6 +490,8 @@ impl NativeImages {
         let images: Vec<vk::Image> = batch.iter().map(|e| e.image).chain(self.doomed.iter().map(|d| d.0.image)).collect();
         let sv = self.placer.survey(&images);
         for (e, info) in batch.into_iter().zip(sv.images.iter()) {
+            // A sparse image's pages go back to the pool: the retire gate has passed, no submission uses the image any more.
+            self.sparse_release_of(e.sparse);
             self.evict.ready.push(Dead::of(e, *info));
         }
         let heap_of = |ty: u32| (report.heap_of(ty) as usize).min(SLOTS);

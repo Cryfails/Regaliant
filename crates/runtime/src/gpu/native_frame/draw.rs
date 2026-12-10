@@ -1916,6 +1916,18 @@ impl StageIo {
             any = true;
             plain && dim == 1 && matches!(self.resources.get(img), Some(Resolved::Image(t)) if (t.raw[3] >> 28) == 9)
         });
+        // The z filter of the S# has an axis only on a volume (RDNA2 ISA Table 46, "z filter ... Volume Filter"): every use must be an
+        // instruction whose MIMG dim is not 3D (2) on a resolved T# whose type is not 10 (3D), one T# or every entry of an image table.
+        // The tables' entries are what the stage resolved (`sampled_with`); an unplaced instruction (`u32::MAX`) or an unresolved
+        // image is no proof. Cost: one pass over the stage's sample uses per sampler, once per stage build of the draw.
+        let non_volume = self.sample_uses.iter().any(|u| u.1 == smp)
+            && self.sample_uses.iter().filter(|u| u.1 == smp).all(|&(img, _, _, dim)| {
+                dim != u32::MAX && dim != 2 && match self.resources.get(img) {
+                    Some(Resolved::Image(t)) => (t.raw[3] >> 28) != 10,
+                    Some(Resolved::ImageTable(e)) => e.iter().flatten().next().is_some() && e.iter().flatten().all(|t| (t.raw[3] >> 28) != 10),
+                    _ => false,
+                }
+            });
         let mut border_dst_sel = None;
         if !self.paired(bindless, smp) {
             let mut seen = Vec::new();
@@ -1931,7 +1943,7 @@ impl StageIo {
                 _ => return Err(refusal::SAMPLER_BORDER_FIXED_LAYOUT),
             }
         }
-        Ok(crate::gpu::native_pass::rres_sampler::SampleUses { plain_2d_only: any && ok, border_dst_sel })
+        Ok(crate::gpu::native_pass::rres_sampler::SampleUses { plain_2d_only: any && ok, border_dst_sel, non_volume })
     }
 
     /// The sampler uses of one pair row, each as the (S# words, uses) key of `group.samplers` and the border mapping it carries: for

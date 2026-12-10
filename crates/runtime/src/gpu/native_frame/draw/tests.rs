@@ -29,6 +29,8 @@ struct FakeDev {
     /// The next free byte of the fake indirect ring, and whether the device has drawIndirectCount.
     args_at: u64,
     count_feature: Rc<Cell<bool>>,
+    /// The device's (primitiveTopologyListRestart, VK_EXT_depth_bias_control FLOAT, largePoints), all off in the made-up report of a plain device.
+    features: Rc<Cell<[bool; 3]>>,
     /// Whether a resolve would join the open batch (record no dispatch, so it may be inside a rendering instance).
     joins: Rc<Cell<bool>>,
     /// The device's maxFramebufferWidth and maxFramebufferHeight.
@@ -82,7 +84,8 @@ impl DrawDevice for FakeDev {
         (self.max_fb.get(), self.max_fb.get())
     }
     fn caps(&self) -> Capabilities {
-        Capabilities { depth_clamp: true, depth_clip: true, depth_bounds: true, depth_bias_clamp: true, max_indirect_count: self.indirect.get().0, draw_indirect_first_instance: self.indirect.get().1, ..Default::default() }
+        let [list_restart, depth_bias_float, large_points] = self.features.get();
+        Capabilities { list_restart, depth_bias_float, large_points, depth_clamp: true, depth_clip: true, depth_bounds: true, depth_bias_clamp: true, max_indirect_count: self.indirect.get().0, draw_indirect_first_instance: self.indirect.get().1, ..Default::default() }
     }
     fn min_storage_alignment(&self) -> u64 {
         self.storage_align
@@ -546,6 +549,8 @@ struct Rig {
     indirect: Rc<Cell<(u32, bool)>>,
     /// Whether the device has drawIndirectCount.
     count_feature: Rc<Cell<bool>>,
+    /// The made-up device report of `FakeDev::features`.
+    features: Rc<Cell<[bool; 3]>>,
     /// What `DrawDevice::resolve_joins` answers.
     joins: Rc<Cell<bool>>,
     /// What `DrawDevice::max_framebuffer` answers (both limits).
@@ -575,11 +580,12 @@ fn rig() -> Rig {
     let barrier = Rc::new(Cell::new(true));
     let indirect = Rc::new(Cell::new((64u32, true)));
     let count_feature = Rc::new(Cell::new(true));
+    let features = Rc::new(Cell::new([false; 3]));
     let joins = Rc::new(Cell::new(false));
     let max_fb = Rc::new(Cell::new(16384u32));
     let (open, start, splits) = (Rc::new(Cell::new(true)), Rc::new(Cell::new(None)), Rc::new(Cell::new(0u32)));
     Rig {
-        lane: DrawLane::new(Box::new(FakeDev { log: log.clone(), uploads: uploads.clone(), storage_align: 256, indirect: indirect.clone(), args_at: 0, count_feature: count_feature.clone(), joins: joins.clone(), max_fb: max_fb.clone(), open: open.clone(), start: start.clone() }), Box::new(FakeStages(script.clone(), instance.clone()))),
+        lane: DrawLane::new(Box::new(FakeDev { log: log.clone(), uploads: uploads.clone(), storage_align: 256, indirect: indirect.clone(), args_at: 0, count_feature: count_feature.clone(), features: features.clone(), joins: joins.clone(), max_fb: max_fb.clone(), open: open.clone(), start: start.clone() }), Box::new(FakeStages(script.clone(), instance.clone()))),
         log: log.clone(),
         uploads,
         script,
@@ -595,6 +601,7 @@ fn rig() -> Rig {
         barrier,
         indirect,
         count_feature,
+        features,
         joins,
         max_fb,
         open,
@@ -2187,8 +2194,10 @@ fn what_the_registers_cannot_prove_refuses_by_name() {
     expect(&|r| { r.set(Space::Uc, 0x242, 20); }, ds::refusal::PRIMITIVE_QUAD);
     // The transform is off: the old core falls back to the render area; native names it.
     expect(&|r| set(r, 0x28818, 0), ds::refusal::VIEWPORT_TRANSFORM);
-    // The dual mode with both types points: the point size is the shader's, and the translated stages write none.
-    expect(&|r| set(r, 0x28814, 1 << 3), ds::refusal::POINT_SIZE);
+    // The dual mode with both types points: the point size is the register's (the rig's size words are zero: a point of no size is named).
+    expect(&|r| set(r, 0x28814, 1 << 3), ds::refusal::POINT_SIZE_ZERO);
+    // ... and the vertex stage's own size (USE_VTX_POINT_SIZE) is the position export's, still named.
+    expect(&|r| { set(r, 0x28814, 1 << 3); set(r, 0x2881C, 1 << 16); }, ds::refusal::POINT_SIZE);
     // The dual mode with another type for each face is not one Vulkan polygon mode.
     expect(&|r| set(r, 0x28814, (1 << 3) | (2 << 5) | (1 << 8)), ds::refusal::POLYGON_FACES);
     // The dual mode with triangles for both faces (the title frame's 0x1000248) is the fill.
@@ -2652,12 +2661,21 @@ fn a_restart_with_the_reset_index_of_the_width_is_the_vulkan_restart() {
     set(&mut regs, 0x28A94, 1);
     set(&mut regs, 0x2840C, 0xFFFF);
     assert_eq!(r.offset2(&regs, 64, 0, 6), Verdict::Done);
-    // A list with the restart bit on: Vulkan's restart is defined for strips and fans (a list needs a feature the device is
-    // not brought up with), and no source says where the hardware restarts a list: named.
+    // A list with the restart bit on and the reset index of the width: Vulkan's restart for a list needs primitiveTopologyListRestart. A device
+    // without it is a named device fallback; a device that offers it draws the list with the restart.
     let mut regs = index_regs(0);
     set(&mut regs, 0x28A94, 1);
+    set(&mut regs, 0x2840C, 0xFFFF);
+    assert_eq!(r.offset2(&regs, 64, 0, 6), Verdict::Skip("primitive_restart_list_unoffered"));
+    r.features.set([true, false, false]);
+    assert_eq!(r.offset2(&regs, 64, 0, 6), Verdict::Done);
+    // The reset index of a list is Vulkan's fixed one too.
     set(&mut regs, 0x2840C, 0x1234);
-    assert_eq!(r.offset2(&regs, 64, 0, 6), Verdict::Skip(ds::refusal::RESTART_LIST));
+    assert_eq!(r.offset2(&regs, 64, 0, 6), Verdict::Skip(refusal::RESTART_INDEX_UNSUPPORTED));
+    r.features.set([false; 3]);
+    let mut regs = index_regs(0);
+    set(&mut regs, 0x28A94, 1);
+    set(&mut regs, 0x2840C, 0xFFFF);
     // The restart bit off on a list: nothing to prove.
     set(&mut regs, 0x28A94, 0);
     assert_eq!(r.offset2(&regs, 64, 0, 6), Verdict::Done);
@@ -4674,3 +4692,111 @@ fn a_draw_under_stage_registers_the_engine_has_no_form_for_refuses_by_name() {
 }
 
 mod refill;
+
+// ---------------------------------------------------------------------------------------------
+// Raster state from the game's registers: the depth bias word, the point size, the gfx10-only registers
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn the_depth_bias_word_is_the_unit_of_the_draws_state_for_every_class_of_word() {
+    use crate::gpu::native_pass::direct::part::BiasUnit as U;
+    let with = |fmt: u32, d16: bool| {
+        let mut r = two_face_regs(6);
+        let (scale, offset) = (targets::ctx(&r, 0x28B80), targets::ctx(&r, 0x28B84));
+        set(&mut r, 0x28B88, scale);
+        set(&mut r, 0x28B8C, offset);
+        set(&mut r, 0x28B78, fmt);
+        if d16 {
+            set(&mut r, 0x28040, 1);
+        }
+        state(&r, 0)
+    };
+    // The saves' word for D32 float (-23, float): Vulkan's own unit, the factor as it is.
+    assert_eq!(with(0xE9 | (1 << 8), false).map(|s| (s.bias_unit, s.depth_bias_enable)), Ok((U::Format, true)));
+    // D16 with (-16, 0): the same, and (-24, 0) on a D32 float: a constant unit; a float word on D16 is the named Vulkan gap.
+    assert_eq!(with(0xF0, true).map(|s| s.bias_unit), Ok(U::Format));
+    assert_eq!(with(0xE8, false).map(|s| s.bias_unit), Ok(U::Constant { exp: -24, bits: 0 }));
+    assert_eq!(with(0xE9, true).map(|s| s.bias_unit), Ok(U::Constant { exp: -23, bits: 16 }));
+    assert_eq!(with(0xEC | (1 << 8), false).map(|s| s.bias_unit), Ok(U::Mantissa { exp: -20 }));
+    assert_eq!(with(0xE9 | (1 << 8), true).err(), Some(ds::refusal::DEPTH_BIAS_FLOAT_ON_UNORM));
+}
+
+#[test]
+fn a_constant_depth_bias_unit_is_exact_where_the_device_offers_the_float_representation() {
+    let run = |fmt: u32, feature: bool| {
+        let mut r = rig();
+        script_textured(&mut r, 0x1000, 0x10_0100);
+        r.features.set([false, feature, false]);
+        let mut regs = two_face_regs(6);
+        let (scale, offset) = (targets::ctx(&regs, 0x28B80), targets::ctx(&regs, 0x28B84));
+        set(&mut regs, 0x28B88, scale);
+        set(&mut regs, 0x28B8C, offset);
+        set(&mut regs, 0x28B78, fmt);
+        let v = r.auto(&regs);
+        (v, r.take())
+    };
+    // (-24, 0) on a D32 float: refused without VK_EXT_depth_bias_control (Vulkan's r is not constant there), drawn with it.
+    assert_eq!(run(0xE8, false).0, Verdict::Skip("depth_bias_unorm_word_on_float"));
+    assert_eq!(run(0xE8, true).0, Verdict::Done);
+    // (-23, 1) on a D32 float: Vulkan's own unit on any device, the same draw.
+    for feature in [false, true] {
+        let (v, log) = run(0xE9 | (1 << 8), feature);
+        assert_eq!(v, Verdict::Done, "{feature}");
+        assert!(log.iter().any(|l| l.starts_with("state cb1") && l.contains("bias true")), "{log:#?}");
+    }
+}
+
+/// The vertex stage's control dword of a draw: bits 0..1 the clip planes, bits 16..31 the point size (`Spec::clip_planes`).
+#[test]
+fn the_vertex_stages_control_dword_holds_the_point_size_of_the_registers() {
+    const AT: usize = 48;
+    let run = |setup: &dyn Fn(&mut Regs), features: [bool; 3]| {
+        let mut r = rig();
+        let (mut vs, ps, named) = textured(0x1000, 0x10_0110);
+        vs.clip_info = Some(AT);
+        *r.script.borrow_mut() = Some(Ok((vs, ps)));
+        r.store = Store(Ok(program(named, true)));
+        r.features.set(features);
+        let mut regs = regs_with(0x10d0980000);
+        setup(&mut regs);
+        let v = r.auto(&regs);
+        let word = r.uploads.borrow().first().map(|u| u[AT]);
+        (v, word, regs, r.holes.0.iter().map(|h| h.name.to_string()).collect::<Vec<_>>())
+    };
+    let points = |size: u32, minmax: u32| move |r: &mut Regs| {
+        r.set(Space::Uc, 0x242, 1);
+        // (A point list's draw is of the point class: VGT_GS_OUT_PRIM_TYPE 0.)
+        set(r, 0x28A6C, 0);
+        set(r, 0x28A00, size);
+        set(r, 0x28A04, minmax);
+    };
+    // A triangle list: one pixel (8) in bits 16..31, whatever the point registers say; no large point is asked of the device.
+    let (v, word, regs, _) = run(&|r| set(r, 0x28A00, 40 | (40 << 16)), [false; 3]);
+    assert_eq!(v, Verdict::Done);
+    assert_eq!(word, Some(ds::clip_plane_bits(targets::ctx(&regs, 0x28810)) | 8 << 16));
+    // A point list of one pixel needs nothing of the device; a size of 16 (two pixels) is PointSize 2.0 in the dword and needs largePoints.
+    let (v, word, regs, _) = run(&points(8 | (8 << 16), 0xFFFF_0000), [false; 3]);
+    assert_eq!((v, word), (Verdict::Done, Some(ds::clip_plane_bits(targets::ctx(&regs, 0x28810)) | 8 << 16)));
+    assert_eq!(run(&points(16 | (16 << 16), 0xFFFF_0000), [false; 3]).0, Verdict::Skip("point_size_unoffered"));
+    let (v, word, regs, _) = run(&points(16 | (16 << 16), 0xFFFF_0000), [false, false, true]);
+    assert_eq!((v, word), (Verdict::Done, Some(ds::clip_plane_bits(targets::ctx(&regs, 0x28810)) | 16 << 16)));
+    assert_eq!(f32::from(16u16) / 8.0, 2.0);
+    // The limits clamp it (min 24: three pixels); the point polygon mode (a triangle list) takes the same size.
+    let (_, word, _, _) = run(&points(16 | (16 << 16), 24 | (64 << 16)), [false, false, true]);
+    assert_eq!(word.map(|w| w >> 16), Some(24));
+    let mut poly = regs_with(0x10d0980000);
+    let mode = targets::ctx(&poly, 0x28814) | (1 << 3);
+    set(&mut poly, 0x28814, mode);
+    set(&mut poly, 0x28A00, 32 | (32 << 16));
+    set(&mut poly, 0x28A04, 0xFFFF_0000);
+    assert_eq!(state(&poly, 1).map(|s| (s.polygon_mode, s.point_size)), Ok((vk::PolygonMode::POINT, 32)));
+    // The refusals of the fields.
+    assert_eq!(run(&points(8 | (16 << 16), 0xFFFF_0000), [false, false, true]).0, Verdict::Skip("point_size_not_square"));
+    assert_eq!(run(&points(8 | (8 << 16), 16 | (8 << 16)), [false, false, true]).0, Verdict::Skip("point_size_limits_inverted"));
+    assert_eq!(run(&points(0, 0xFFFF_0000), [false, false, true]).0, Verdict::Skip("point_size_zero"));
+    // A register the console's layout does not have: counted as a hole, drawn.
+    let (v, _, _, holes) = run(&|r| set(r, 0x283A8, 0x0100), [false; 3]);
+    assert_eq!((v, holes), (Verdict::Done, vec!["register_layout_gfx10_only:PA_SC_HORIZ_GRID".to_string()]));
+    let (v, _, _, holes) = run(&|_| {}, [false; 3]);
+    assert_eq!((v, holes.len()), (Verdict::Done, 0));
+}

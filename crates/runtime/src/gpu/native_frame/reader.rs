@@ -127,6 +127,16 @@ fn draw_or_dispatch(opcode: u32) -> bool {
     )
 }
 
+/// The private multi-instanced draw (`[NOP, DS_MAGIC, DRAW_INDEX_MULTI_INSTANCED, ...]`): a draw, so its predicate bit is the draw's
+/// (`draw_multi_instanced`), not a packet the walk applies as if it had none.
+fn private_draw(opcode: u32, n: u64, p: &dyn Fn(u64) -> u32) -> bool {
+    opcode == op::NOP && n >= 2 && p(0) == DS_MAGIC && p(1) == pop::DRAW_INDEX_MULTI_INSTANCED
+}
+
+/// The arguments of a private DRAW_INDEX_MULTI_INSTANCED packet: count, index address low and high, ids address low and high, instances,
+/// draw initiator (what `sceAgcDcbDrawIndexMultiInstanced` writes).
+const MULTI_INSTANCED_ARGS: u64 = 7;
+
 impl CpuPages {
     /// The pages of `vers` the gate lets through, with the submission numbering of the frame's trace. None when no page does.
     pub fn new(vers: Arc<Vec<CpuVer>>, holes: &[(String, u64)], subs: HashMap<(u32, u64), u32>) -> Option<CpuPages> {
@@ -195,6 +205,9 @@ pub struct CommandCtx<'a> {
     pub num_instances: u32,
     /// The packet carries the predicate bit and a SET_PREDICATION is active.
     pub predicated: bool,
+    /// The private DRAW_INDEX_MULTI_INSTANCED draw (handed over as a DRAW_INDEX_2 whose `num_instances` is the packet's own instance
+    /// count): the address of its ids table (0: the packet names none). None for every other draw and dispatch.
+    pub instance_ids: Option<u64>,
 }
 
 /// Called for every draw and dispatch packet, after it is counted.
@@ -687,14 +700,14 @@ impl Reader {
         // One compare per packet (the header's predicate bit); the rest only for a predicated packet. The reader tests the predicate for
         // draws and dispatches alone (`draw`, `dispatch`: `predication_not_applied`, then `draw_predicated` in the consumers): every
         // other packet is applied as if it had no predicate bit, so one that carries it under a SET_PREDICATION is named, with its opcode.
-        if h & 1 != 0 && self.pred.is_some() && !draw_or_dispatch(opcode) {
+        if h & 1 != 0 && self.pred.is_some() && !draw_or_dispatch(opcode) && !private_draw(opcode, n, p) {
             self.skips.note_detail(name::PREDICATED_PACKET_UNMODELLED, opcode);
         }
         match opcode {
             op::NOP => {
                 if n >= 2 && p(0) == DS_MAGIC {
                     let operation = p(1);
-                    return self.private(operation, at, n - 2, &|i| p(2 + i));
+                    return self.private(operation, h, at, n - 2, &|i| p(2 + i));
                 }
             }
             // PAL `PM4_PFP_SET_CONTEXT_REG` ordinal2: reg_offset 15:0, reserved1 31:16: a reserved bit set is a write this walk does not carry
@@ -1033,25 +1046,61 @@ impl Reader {
 
     /// Hands a draw or dispatch to the hook (one `Option` test when there is none).
     fn notify(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32) {
-        let Some(mut hook) = self.hook.take() else { return };
+        if self.hook.is_none() {
+            return;
+        }
         let payload: Vec<u32> = (0..n.min(16)).map(p).collect();
+        self.notify_with(opcode, h, at, &payload, self.num_instances, None);
+    }
+
+    /// `notify` with the payload, instance count and ids table the caller names (the private multi-instanced draw hands its fields over
+    /// as a DRAW_INDEX_2 with the packet's own instance count; every other command holds the walk's NUM_INSTANCES).
+    fn notify_with(&mut self, opcode: u32, h: u32, at: u64, payload: &[u32], num_instances: u32, instance_ids: Option<u64>) {
+        let Some(mut hook) = self.hook.take() else { return };
         hook.command(&CommandCtx {
             queue: self.queue,
             submit: self.counts.submits,
             seq: self.counts.packets,
             opcode,
             at,
-            payload: &payload,
+            payload,
             regs: &self.regs,
             index_base: self.index_base,
             index_count: self.index_count,
             draw_indirect_base: self.draw_indirect_base,
             dispatch_indirect_base: self.dispatch_indirect_base,
             bases_unknown: self.bases_unknown,
-            num_instances: self.num_instances,
+            num_instances,
             predicated: h & 1 != 0 && self.pred.is_some(),
+            instance_ids,
         });
         self.hook = Some(hook);
+    }
+
+    /// The private DRAW_INDEX_MULTI_INSTANCED packet (`sceAgcDcbDrawIndexMultiInstanced`: count, index address low and high, ids address
+    /// low and high, instances, draw initiator): one indexed draw of `count` indices from the index address, `instances` times
+    /// (Vulkan `vkCmdDrawIndexed`: `indexCount`, `instanceCount`), handed to the consumer that draws DRAW_INDEX_2 as a DRAW_INDEX_2
+    /// whose payload is the library's own DrawIndex packet for the same arguments (`max_size` = `count`, the index address, `count`, the
+    /// initiator) and whose instance count is the packet's. `instances` 0 is a draw of no instance: counted, nothing to hand over.
+    /// The ids table travels beside it (`CommandCtx::instance_ids`). A packet of another argument count has no defined field: named.
+    /// Cost: one hook call per packet, a 5-word payload; nothing when no hook is installed.
+    fn draw_multi_instanced(&mut self, h: u32, at: u64, n: u64, a: &dyn Fn(u64) -> u32) {
+        self.note_unrun_writer();
+        self.counts.draws += 1;
+        self.counts.draw_multi_instanced += 1;
+        if h & 1 != 0 && self.pred.is_some() {
+            self.skips.note(name::PREDICATION_NOT_APPLIED);
+        }
+        if n != MULTI_INSTANCED_ARGS {
+            self.skips.note_detail(name::DRAW_MULTI_INSTANCED_LAYOUT, n.min(u64::from(u32::MAX - 1)) as u32);
+            return;
+        }
+        let (count, instances) = (a(0), a(5));
+        if instances == 0 {
+            return;
+        }
+        let payload = [count, a(1), a(2), count, a(6)];
+        self.notify_with(op::DRAW_INDEX_2, h, at, &payload, instances, Some(addr64(a(3), a(4))));
     }
 
     fn dispatch(&mut self, opcode: u32, h: u32, n: u64, p: &dyn Fn(u64) -> u32) {
@@ -1247,7 +1296,7 @@ impl Reader {
     }
 
     /// The private packets (`[NOP header, DS_MAGIC, op, args...]`).
-    fn private(&mut self, operation: u32, at: u64, n: u64, a: &dyn Fn(u64) -> u32) -> Flow {
+    fn private(&mut self, operation: u32, h: u32, at: u64, n: u64, a: &dyn Fn(u64) -> u32) -> Flow {
         // Fewer arguments than the library writes for the operation: named `packet_payload_short` with `PRIVATE_DETAIL | operation`, not run.
         if pm4_min::private_args_min(operation).is_some_and(|m| n < m as u64) {
             self.skips.note_detail(name::PACKET_PAYLOAD_SHORT, pm4_min::PRIVATE_DETAIL | operation);
@@ -1309,13 +1358,7 @@ impl Reader {
                     self.nested(target, size, at);
                 }
             }
-            pop::DRAW_INDEX_MULTI_INSTANCED => {
-                self.note_unrun_writer();
-                self.counts.draws += 1;
-                self.counts.draw_multi_instanced += 1;
-                // The title's own packet (`sceAgcDcbDrawIndexMultiInstanced`: count, index address, ids address, instances): no consumer draws it.
-                self.skips.note(name::DRAW_MULTI_INSTANCED_UNMODELLED);
-            }
+            pop::DRAW_INDEX_MULTI_INSTANCED => self.draw_multi_instanced(h, at, n, a),
             other => self.skips.note_detail(name::UNKNOWN_PRIVATE_PREFIX, other),
         }
         Flow::Next

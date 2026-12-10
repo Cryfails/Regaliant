@@ -856,10 +856,16 @@ sysv! {
         emit(cb, &[hdr(op::DRAW_INDEX_OFFSET_2, 4, DCB), offset.wrapping_add(count), offset, count, draw_initiator(modifier, 0)])
     }
     fn sceAgcDcbDrawIndexOffsetGetSize() -> u64 { 20 }
+    /// The arguments are the SysV order the title's own guard passes (cb rdi, count esi, index address rdx, ids table rcx, instances r8d,
+    /// modifier r9: the guard at eboot +0x1d0b120 tests `r9d` for the modifier's top three bits, as the other draw guards test theirs).
+    /// The modifier is the draw initiator exactly as `sceAgcDcbDrawIndex` makes it (DMA index source, select 0), so the reader hands the
+    /// draw to the consumer that draws DRAW_INDEX_2. Packet: [NOP header, DS_MAGIC, op, count, address lo, hi, ids lo, hi, instances, initiator].
     fn sceAgcDcbDrawIndexMultiInstanced(cb: u64, count: u32, addr: u64, ids: u64, instances: u32, modifier: u64) -> u64 {
-        private(cb, DCB, pop::DRAW_INDEX_MULTI_INSTANCED, &[count, lo(addr), hi(addr), lo(ids), hi(ids), instances])
+        draw_trace("DrawIndexMultiInstanced", count);
+        private(cb, DCB, pop::DRAW_INDEX_MULTI_INSTANCED, &[count, lo(addr), hi(addr), lo(ids), hi(ids), instances, draw_initiator(modifier, 0)])
     }
-    fn sceAgcDcbDrawIndexMultiInstancedGetSize() -> u64 { 36 }
+    /// 10 dwords: the NOP header, the magic, the operation and seven arguments.
+    fn sceAgcDcbDrawIndexMultiInstancedGetSize() -> u64 { 40 }
     /// SET_BASE base_index 1 = draw-indirect arguments (shader_type selects
     /// graphics/compute; compute uses index 2 here).
     fn sceAgcDcbSetBaseIndirectArgs(cb: u64, shader_type: u32, addr: u64) -> u64 {
@@ -1307,6 +1313,44 @@ mod native_writer_tests {
         assert_eq!(cb[2], top);
         let header = hdr(op::DRAW_INDEX_INDIRECT, 4, DCB);
         assert_eq!(words, [header, offset, 0, 0, 0x20, header, offset, 0, 0, 0]);
+    }
+
+    /// `sceAgcDcbDrawIndexMultiInstanced` writes seven private arguments: count, the index address, the ids address, the instances and the
+    /// modifier as the draw initiator exactly as `sceAgcDcbDrawIndex` makes it (the modifier's bit 8 reaches initiator bit 5 unless the
+    /// modifier's bit 32 is set); its size query is the packet's 40 bytes. `sceAgcDcbDrawIndex` itself is unchanged.
+    #[test]
+    fn multi_instanced_writer_carries_the_modifier_as_the_draw_initiator() {
+        // In a fresh process: the stamp epoch the other tests arm is a process-wide word the emit path reads.
+        const CHILD: &str = "MULTI_INSTANCED_WRITER_FIXTURE";
+        if std::env::var_os(CHILD).is_none() {
+            let (_, test) = concat!(module_path!(), "::multi_instanced_writer_carries_the_modifier_as_the_draw_initiator").split_once("::").unwrap();
+            let result = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", test, "--nocapture"]).env(CHILD, "1").output().unwrap();
+            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stdout));
+            return;
+        }
+        let written = |modifier: u64, size: usize| {
+            let mut words = vec![0u32; size];
+            let bottom = words.as_mut_ptr() as u64;
+            let mut cb = [bottom, bottom + 4 * size as u64, bottom, bottom + 4 * size as u64, 0, 0, 0];
+            let at = unsafe { sceAgcDcbDrawIndexMultiInstanced(cb.as_mut_ptr() as u64, 6, 0x1_2345_6780, 0x2_0000_1000, 3, modifier) };
+            assert_eq!(at, bottom);
+            words
+        };
+        let header = hdr(op::NOP, 9, DCB);
+        let head = [header, DS_MAGIC, pop::DRAW_INDEX_MULTI_INSTANCED, 6, 0x2345_6780, 1, 0x1000, 2, 3];
+        for (modifier, initiator) in [(0u64, 0u32), (0x100, 0x20), (0x100 | 1 << 32, 0), (1 << 32, 0)] {
+            let words = written(modifier, 10);
+            assert_eq!(words[..9], head, "modifier {modifier:#x}");
+            assert_eq!(words[9], initiator, "modifier {modifier:#x}");
+        }
+        assert_eq!(unsafe { sceAgcDcbDrawIndexMultiInstancedGetSize() }, 4 * 10);
+        // Must change nothing: DrawIndex writes its own five dwords as before (the plain modifier's initiator is 0).
+        let mut words = [0u32; 6];
+        let bottom = words.as_mut_ptr() as u64;
+        let mut cb = [bottom, bottom + 24, bottom, bottom + 24, 0, 0, 0];
+        unsafe { sceAgcDcbDrawIndex(cb.as_mut_ptr() as u64, 6, 0x1000, 0) };
+        assert_eq!(words[..6], [hdr(op::DRAW_INDEX_2, 5, DCB), 6, 0x1000, 0, 6, 0]);
+        assert_eq!(unsafe { sceAgcDcbDrawIndexGetSize() }, 24);
     }
 
     /// The graphics ring's wait argument goes to the PM4 engine field (bits 9:8), never to the operation field (bits 7:6),

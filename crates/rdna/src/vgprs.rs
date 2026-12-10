@@ -89,6 +89,8 @@ struct Acc {
     allow_relative: bool,
     /// An M0-relative instruction was walked.
     relative: bool,
+    /// The VGPRs named, one bit each (`names_vgpr`).
+    named: [u64; 4],
 }
 
 impl Acc {
@@ -102,13 +104,16 @@ impl Acc {
             return Err("vgpr_operand_past_v255");
         }
         self.extent = self.extent.max(first + width);
+        for r in first..first + width {
+            self.named[(r / 64) as usize] |= 1 << (r % 64);
+        }
         Ok(())
     }
 }
 
 /// The highest VGPR index the program names plus one (0 when it names none), or the refusal.
 pub fn vgpr_extent(code: &[Inst]) -> Result<u32, VgprRefusal> {
-    let mut acc = Acc { extent: 0, allow_relative: false, relative: false };
+    let mut acc = Acc { extent: 0, allow_relative: false, relative: false, named: [0; 4] };
     for i in code {
         inst_extent(i, &mut acc).map_err(|name| VgprRefusal { name, pc: i.pc })?;
     }
@@ -130,11 +135,24 @@ pub struct Extent {
 /// "VGPR Indexing" table: `VGPR[D+M0]`, `VGPR[S0+M0]`) are named as for any VOP1 and `relative` is set. The caller bounds the
 /// relative reach by the allocation (it cannot be bounded by the instructions).
 pub fn vgpr_extent_bounded(code: &[Inst]) -> Result<Extent, VgprRefusal> {
-    let mut acc = Acc { extent: 0, allow_relative: true, relative: false };
+    let mut acc = Acc { extent: 0, allow_relative: true, relative: false, named: [0; 4] };
     for i in code {
         inst_extent(i, &mut acc).map_err(|name| VgprRefusal { name, pc: i.pc })?;
     }
     Ok(Extent { fixed: acc.extent, relative: acc.relative })
+}
+
+/// Whether the program names VGPR `reg` in any operand (a source or a destination, at its sized width: a pair names both registers).
+/// A program that does not name a register cannot read the value the hardware started it with in that register. An M0-relative access
+/// (`v_movrel*`, `v_swaprel_b32`) reaches `VGPR[base + M0]` (RDNA2 ISA 12.8, "VGPR Indexing"), any register, so a program with one names
+/// every register. An operand the pass cannot size gives its named refusal (`VgprRefusal`). Cost: the one pass `vgpr_extent` makes, once
+/// per program by the caller; none per frame.
+pub fn names_vgpr(code: &[Inst], reg: u32) -> Result<bool, VgprRefusal> {
+    let mut acc = Acc { extent: 0, allow_relative: true, relative: false, named: [0; 4] };
+    for i in code {
+        inst_extent(i, &mut acc).map_err(|name| VgprRefusal { name, pc: i.pc })?;
+    }
+    Ok(acc.relative || (reg < 256 && acc.named[(reg / 64) as usize] >> (reg % 64) & 1 != 0))
 }
 
 /// `vgpr_extent_bounded` of program words (decoded with the crate's decoder).

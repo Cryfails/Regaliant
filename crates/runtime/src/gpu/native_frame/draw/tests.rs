@@ -106,7 +106,11 @@ impl DrawDevice for FakeDev {
         self.log.borrow_mut().push(format!("resolve {blocks:?}"));
         for j in jobs {
             match &j.args {
-                Some(a) => self.log.borrow_mut().push(format!("job Args form={} count={} flags={} src_stride={} index_elems={} guest={:#x} count_src={:#x} dst={}+{:#x}", a.form, a.count, a.flags, a.src_stride, a.index_elems, a.guest, a.count_src, j.block.0.as_raw(), j.block.1)),
+                Some(a) => {
+                    // (The ids form carries the draw's index count in its first limit.)
+                    let ids = if a.form == rdna::kernels::ARGS_FORM_IDS { format!(" ids_index_count={}", a.limits[0]) } else { String::new() };
+                    self.log.borrow_mut().push(format!("job Args form={} count={} flags={} src_stride={} index_elems={} guest={:#x} count_src={:#x} dst={}+{:#x}{ids}", a.form, a.count, a.flags, a.src_stride, a.index_elems, a.guest, a.count_src, j.block.0.as_raw(), j.block.1))
+                }
                 None => self.log.borrow_mut().push(format!("job {:?} out={} expect={}", j.kind, j.out, j.expect)),
             }
         }
@@ -642,6 +646,11 @@ fn rig() -> Rig {
 
 impl Rig {
     fn draw(&mut self, regs: &Regs, opcode: u32, payload: &[u32], instances: u32, predicated: bool) -> Verdict {
+        self.draw_ids(regs, opcode, payload, instances, predicated, None)
+    }
+
+    /// `draw` with the ids table of a private multi-instanced draw (`CommandCtx::instance_ids`).
+    fn draw_ids(&mut self, regs: &Regs, opcode: u32, payload: &[u32], instances: u32, predicated: bool, instance_ids: Option<u64>) -> Verdict {
         let at = At { queue: 0, submit: 1, packet: 0x2000, seq: self.seq };
         let c = CommandCtx {
             queue: at.queue,
@@ -658,6 +667,7 @@ impl Rig {
             bases_unknown: self.bases_unknown,
             num_instances: instances,
             predicated,
+            instance_ids,
         };
         let io = Io { arena: &self.arena, rec: &mut self.rec, holes: &mut self.holes };
         let mut cx = if self.live { Ctx::live(io, &mut self.imgs, &self.store) } else { Ctx::replay(io, &mut self.imgs, &self.store, &mut self.unrun) };
@@ -5119,4 +5129,154 @@ fn the_vertex_stages_control_dword_holds_the_point_size_of_the_registers() {
     assert_eq!((v, holes), (Verdict::Done, vec!["register_layout_gfx10_only:PA_SC_HORIZ_GRID".to_string()]));
     let (v, _, _, holes) = run(&|_| {}, [false; 3]);
     assert_eq!((v, holes.len()), (Verdict::Done, 0));
+}
+
+/// What the vertex stage of the rig's script says about the instance id: it names the instance-id VGPR (`Ok(true)`), names no such VGPR
+/// (`Ok(false)`), or cannot say (`Err`).
+fn script_names_instance_id(r: &Rig, v: Result<bool, &'static str>) {
+    let mut script = r.script.borrow_mut();
+    let Some(Ok((vs, _))) = script.as_mut() else { panic!("a stage script") };
+    vs.fetch = FetchProof::default().with_instance_id(v);
+}
+
+/// The private multi-instanced draw (the reader hands it over as a DRAW_INDEX_2 whose instance count is the packet's): `count` indices from
+/// the packet's index address, drawn `instances` times (Vulkan `vkCmdDrawIndexed`, `instanceCount`); every value of the ids field has its
+/// own outcome. Must change nothing: a DRAW_INDEX_2 of the same instance count draws the same and names nothing.
+#[test]
+fn a_multi_instanced_draw_is_one_indexed_draw_of_count_indices_instances_times() {
+    let regs = index_regs(0);
+    let (lo, hi) = (INDEX_AT as u32, (INDEX_AT >> 32) as u32);
+    let payload = [6, lo, hi, 6, 0];
+    // No ids table: drawn 3 times, nothing named (the table has nothing to be read by).
+    let mut r = indexed_rig();
+    assert_eq!(r.draw_ids(&regs, op::DRAW_INDEX_2, &payload, 3, false, Some(0)), Verdict::Done);
+    r.close();
+    let log = r.take();
+    assert_eq!(log.iter().filter(|l| l.starts_with("draw_indexed") && l.ends_with(" 6 x3")).count(), 1, "{log:#?}");
+    assert!(r.holes.0.is_empty(), "{:?}", r.holes.0.iter().map(|h| h.to_string()).collect::<Vec<_>>());
+    // One instance is the plain draw.
+    assert_eq!(r.draw_ids(&regs, op::DRAW_INDEX_2, &payload, 1, false, Some(0)), Verdict::Done);
+    r.close();
+    assert!(r.take().iter().any(|l| l.starts_with("draw_indexed") && l.ends_with(" 6")));
+    // Must change nothing: a DRAW_INDEX_2 of the walk's 3 instances draws the same and names nothing.
+    let mut same = indexed_rig();
+    assert_eq!(same.draw(&regs, op::DRAW_INDEX_2, &payload, 3, false), Verdict::Done);
+    same.close();
+    assert_eq!(same.take().iter().filter(|l| l.starts_with("draw_indexed") && l.ends_with(" 6 x3")).count(), 1);
+    assert!(same.holes.0.is_empty());
+    // The initiator and the index checks are the DRAW_INDEX_2 consumer's: a source select that is not the DMA one, a base the index width does
+    // not divide and a count past the max size are its named refusals.
+    let mut bad = indexed_rig();
+    assert_eq!(bad.draw_ids(&regs, op::DRAW_INDEX_2, &[6, lo, hi, 6, 2], 3, false, Some(0)), Verdict::Skip("draw_initiator_unsupported:source_select"));
+    assert_eq!(bad.draw_ids(&regs, op::DRAW_INDEX_2, &[6, lo + 1, hi, 6, 0], 3, false, Some(0)), Verdict::Skip(refusal::INDEX_BASE_MISALIGNED));
+    // A predicated one is refused as every predicated draw.
+    assert_eq!(bad.draw_ids(&regs, op::DRAW_INDEX_2, &payload, 3, true, Some(0)), Verdict::Skip(refusal::DRAW_PREDICATED));
+}
+
+/// The ids of a multi-instanced draw (a range of the rig's arena, in dwords: one per instance).
+const IDS_AT: u64 = 0x10_3000;
+
+/// An ids table whose vertex program names no instance-id VGPR is not read: drawn as one draw of its instances, with the label
+/// `draw_multi_instanced_ids_unread` once and no args job. Must change nothing: the same stages with no ids table (address 0) and a
+/// DRAW_INDEX_2 name nothing and draw the same.
+#[test]
+fn a_multi_instanced_ids_table_the_vertex_program_does_not_name_is_labelled_unread_and_drawn_plain() {
+    let regs = index_regs(0);
+    let payload = [6, INDEX_AT as u32, (INDEX_AT >> 32) as u32, 6, 0];
+    let names = |r: &Rig| r.holes.0.iter().map(|h| h.name.clone()).collect::<Vec<_>>();
+    let mut r = indexed_rig();
+    script_names_instance_id(&r, Ok(false));
+    assert_eq!(r.draw_ids(&regs, op::DRAW_INDEX_2, &payload, 2, false, Some(IDS_AT)), Verdict::Done);
+    r.close();
+    let log = r.take();
+    assert!(log.iter().any(|l| l.starts_with("draw_indexed") && l.ends_with(" 6 x2")), "{log:#?}");
+    assert!(!log.iter().any(|l| l.starts_with("job Args") || l.starts_with("draw_indexed_indirect")), "{log:#?}");
+    assert_eq!(names(&r), vec![refusal::MULTI_INSTANCED_IDS_UNREAD.to_string()]);
+    // The same stage, no ids table and then a plain DRAW_INDEX_2: nothing more is named and the draw is the same.
+    let before = r.holes.0.len();
+    assert_eq!(r.draw_ids(&regs, op::DRAW_INDEX_2, &payload, 2, false, Some(0)), Verdict::Done);
+    assert_eq!(r.draw(&regs, op::DRAW_INDEX_2, &payload, 2, false), Verdict::Done);
+    assert_eq!(r.holes.0.len(), before);
+    // A stage of the form that subtracts the start instance never reads the table either: still the label, not the form's refusal.
+    r.instance.set(Instance::Slot(2));
+    assert_eq!(r.draw_ids(&regs, op::DRAW_INDEX_2, &payload, 2, false, Some(IDS_AT)), Verdict::Done);
+}
+
+/// An ids table whose vertex program names the instance-id VGPR (or whose code the stage cannot say) is bound with no form of the program of
+/// its own: the args job makes one indexed record per instance (`rdna::kernels::ARGS_FORM_IDS`: the draw's index count, one instance, first
+/// instance = the table's dword) and one indirect draw runs them, `firstInstance` giving the plain form's `InstanceIndex` the id. No CPU
+/// read of the table (it may be a shader's output). Every value of each field: 1 and many instances, a table the GPU wrote, a device limited
+/// to one draw per call, a device without `drawIndirectFirstInstance` (a made-up device report).
+#[test]
+fn a_multi_instanced_ids_table_the_vertex_program_names_is_bound_by_an_args_job_and_one_indirect_draw() {
+    let regs = index_regs(0);
+    let payload = [6, INDEX_AT as u32, (INDEX_AT >> 32) as u32, 6, 0];
+    for (stage, instances) in [(Ok(true), 2u32), (Err("vgpr_vop3_interp_unsized"), 3), (Ok(true), 1)] {
+        let mut r = indexed_rig();
+        script_names_instance_id(&r, stage);
+        assert_eq!(r.draw_ids(&regs, op::DRAW_INDEX_2, &payload, instances, false, Some(IDS_AT)), Verdict::Done, "{stage:?}");
+        r.close();
+        let log = r.take();
+        let job = format!("job Args form=3 count={instances} flags=0 src_stride=4 index_elems=0 guest={IDS_AT:#x} count_src=0x0 dst=700+0x10 ids_index_count=6");
+        let at = log.iter().position(|l| *l == job).unwrap_or_else(|| panic!("{job} in {log:#?}"));
+        let draw = format!("draw_indexed_indirect cb1 700 0x10 {instances} 20");
+        assert!(at < log.iter().position(|l| *l == draw).unwrap_or_else(|| panic!("{draw} in {log:#?}")), "{stage:?}: the job before the draw");
+        // The table is declared as read by the device (an indirect use) before the rendering begins, the index range as a read.
+        let begin = log.iter().position(|l| l.starts_with("begin")).unwrap();
+        let used = format!("use buffer 0x3000+{:#x} Indirect", 4 * instances);
+        assert!(log.iter().position(|l| *l == used).unwrap_or_else(|| panic!("{used} in {log:#?}")) < begin);
+        assert!(!log.iter().any(|l| l.starts_with("draw_indexed ")), "no direct draw: {log:#?}");
+        // The vertex stage keeps its one form: no start-instance slot.
+        assert!(r.holes.0.is_empty(), "{:?}", r.holes.0.iter().map(|h| h.to_string()).collect::<Vec<_>>());
+        // No CPU read of the table.
+        assert!(r.arena.reads.borrow().iter().all(|g| g.base != IDS_AT), "{:?}", r.arena.reads.borrow());
+    }
+    // A table a shader wrote this frame is bound the same (no byte of it is read on the CPU).
+    let mut gpu = indexed_rig();
+    gpu.arena.gpu_written.push(GuestRange { base: IDS_AT, len: 0x100 });
+    assert_eq!(gpu.draw_ids(&regs, op::DRAW_INDEX_2, &payload, 2, false, Some(IDS_AT)), Verdict::Done);
+    gpu.close();
+    assert!(gpu.take().contains(&"draw_indexed_indirect cb1 700 0x10 2 20".to_string()));
+    // A device that draws one record per call (no multiDrawIndirect): one call each, the records 20 bytes apart.
+    let mut one = indexed_rig();
+    one.indirect.set((1, true));
+    assert_eq!(one.draw_ids(&regs, op::DRAW_INDEX_2, &payload, 3, false, Some(IDS_AT)), Verdict::Done);
+    one.close();
+    let log = one.take();
+    for at in ["0x10", "0x24", "0x38"] {
+        assert!(log.contains(&format!("draw_indexed_indirect cb1 700 {at} 1 20")), "{at} in {log:#?}");
+    }
+    // A device that lists drawIndirectFirstInstance off cannot draw a record's first instance: named, nothing recorded.
+    let mut off = indexed_rig();
+    off.indirect.set((64, false));
+    assert_eq!(off.draw_ids(&regs, op::DRAW_INDEX_2, &payload, 2, false, Some(IDS_AT)), Verdict::Skip(refusal::INDIRECT_FIRST_INSTANCE_UNAVAILABLE));
+    // Must change nothing: with the feature off, no table (address 0) and a DRAW_INDEX_2 draw directly as before.
+    assert_eq!(off.draw_ids(&regs, op::DRAW_INDEX_2, &payload, 2, false, Some(0)), Verdict::Done);
+    assert_eq!(off.draw(&regs, op::DRAW_INDEX_2, &payload, 2, false), Verdict::Done);
+    off.close();
+    assert_eq!(off.take().iter().filter(|l| l.starts_with("draw_indexed ") && l.ends_with(" 6 x2")).count(), 2);
+}
+
+/// The vertex stage of the form that counts the instance id from 0 (`Spec::base_instance_sgpr`: a start-instance slot; `Spec::clip_planes`)
+/// subtracts `firstInstance`, so no first instance gives it the table's id: the draw is refused by name. A table address that is not a
+/// multiple of 4 is named. Must change nothing: the same stages draw a table-less draw as any other.
+#[test]
+fn a_multi_instanced_ids_table_for_the_form_that_subtracts_the_start_instance_is_refused_by_name() {
+    let regs = index_regs(0);
+    let payload = [6, INDEX_AT as u32, (INDEX_AT >> 32) as u32, 6, 0];
+    let mut slot = indexed_rig();
+    script_names_instance_id(&slot, Ok(true));
+    slot.instance.set(Instance::Slot(2));
+    assert_eq!(slot.draw_ids(&regs, op::DRAW_INDEX_2, &payload, 2, false, Some(IDS_AT)), Verdict::Skip(refusal::MULTI_INSTANCED_IDS_BASE_FORM));
+    assert_eq!(slot.draw_ids(&regs, op::DRAW_INDEX_2, &payload, 2, false, Some(0)), Verdict::Done);
+    let mut clip = indexed_rig();
+    script_names_instance_id(&clip, Ok(true));
+    {
+        let mut script = clip.script.borrow_mut();
+        let Some(Ok((vs, _))) = script.as_mut() else { panic!("a stage script") };
+        vs.clip_info = Some(0);
+    }
+    assert_eq!(clip.draw_ids(&regs, op::DRAW_INDEX_2, &payload, 2, false, Some(IDS_AT)), Verdict::Skip(refusal::MULTI_INSTANCED_IDS_BASE_FORM));
+    let mut odd = indexed_rig();
+    assert_eq!(odd.draw_ids(&regs, op::DRAW_INDEX_2, &payload, 2, false, Some(IDS_AT + 2)), Verdict::Skip(refusal::MULTI_INSTANCED_IDS_MISALIGNED));
 }

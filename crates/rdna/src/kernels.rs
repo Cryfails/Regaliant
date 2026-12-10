@@ -3613,6 +3613,12 @@ pub static ARGS_COUNT_DST: u32 = 25;
 pub static ARGS_FORM_DRAW: u32 = 0;
 pub static ARGS_FORM_INDEXED: u32 = 1;
 pub static ARGS_FORM_DISPATCH: u32 = 2;
+/// The ids form (the private multi-instanced draw): `count` records of `VkDrawIndexedIndirectCommand` (20 bytes) made from a table of
+/// one dword per instance (`src_stride` 4), record `i` = (indexCount, 1, 0, 0, firstInstance = table[i]). The index count is the job's
+/// dword [`ARGS_IDS_INDEX_COUNT`]. Nothing is refused: the draw's index range is the whole of its own count.
+pub static ARGS_FORM_IDS: u32 = 3;
+/// The ids form's index count shares the dword of the group limit x (a dispatch's; the ids form is a draw, so the limits are unused).
+pub static ARGS_IDS_INDEX_COUNT: u32 = ARGS_LIMITS;
 /// Flags: the record's vertex word (first vertex, or the vertex offset of an indexed record) and its first instance word reach no
 /// shader (the packet's location for it is 0), so a nonzero one is refused; the dispatch's sizes are threads; the count word.
 pub static ARGS_ZERO_VERTEX: u32 = 1;
@@ -4006,6 +4012,25 @@ fn args_body(k: &mut K, job: Word, blk: Word, ai_v: Word, an_v: Word, w4v: Word)
                     Ok(())
                 },
                 |k| {
+                    let ids_form = {
+                        let c = k.c(ARGS_FORM_IDS);
+                        k.eq(form, c)?
+                    };
+                    k.if_else(
+                        ids_form,
+                        |k| {
+                            // The multi-instanced draw's ids table: one record per instance, drawn alone with that instance id as its first
+                            // instance (Vulkan, `VkDrawIndexedIndirectCommand`: indexCount, instanceCount, firstIndex, vertexOffset,
+                            // firstInstance).
+                            let id = k.ld_at(s, 0)?;
+                            let index_count = k.ld_at(job, 4 * u64::from(ARGS_IDS_INDEX_COUNT))?;
+                            for (j, v) in [index_count, one, zero, zero, id].into_iter().enumerate() {
+                                let a = k.at(d, 4 * j as u64)?;
+                                k.st(a, v)?;
+                            }
+                            Ok(())
+                        },
+                        |k| {
                     // The words of the record: (count, instances, first, [vertex offset,] first instance).
                     let w0 = k.ld_at(s, 0)?;
                     let w1 = k.ld_at(s, 4)?;
@@ -4050,6 +4075,8 @@ fn args_body(k: &mut K, job: Word, blk: Word, ai_v: Word, an_v: Word, w4v: Word)
                         let a = k.at(d, 16)?;
                         k.st(a, w4)
                     })
+                        },
+                    )
                 },
             )?;
             k.bump(ai_v)

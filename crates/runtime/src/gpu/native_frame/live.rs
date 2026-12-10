@@ -33,6 +33,7 @@ use super::issue::barrier::{Hazards, ImgStep, Unbounded, layout_of, note_layout}
 use super::issue::seam::{Arena, BufRef, CompareFacts, Ctx, DispatchConsumer, DumpFacts, FrameStart, Hole, HoleSink, ImageStore, ImageUses, Io, LiveBook, Recorder, ShaderStore, Span, Surface, Unrun, UnrunBook, Use, hole};
 use super::lockstat::{self, Counts, Flight, InCall};
 use super::reader::{CommandCtx, CommandHook, Reader};
+use super::savefmt::RegSeed;
 use super::regs::Regs;
 use super::submit::{MAX_QUEUES, Spine, Stop};
 use ash::vk::{self, Handle};
@@ -499,8 +500,26 @@ impl Arena for LiveArena {
         Ok(())
     }
 
-    fn save_hole(&self, _r: GuestRange) -> Option<&str> {
-        None
+    // The save's frame-start facts (refusal-only): the game's host has none (`LiveHost`: None, false); a no-game run's host answers them
+    // from the save (`lr::host::ReplayHost`). One host call each, where the arena already asked; no other answer of the arena changes.
+    fn save_hole(&self, r: GuestRange) -> Option<&str> {
+        self.host.save_hole(r)
+    }
+
+    fn save_hole_at(&self, base: u64) -> Option<&str> {
+        self.host.save_hole_at(base)
+    }
+
+    fn save_hole_besides(&self, r: GuestRange, kind: &str) -> Option<&str> {
+        self.host.save_hole_besides(r, kind)
+    }
+
+    fn gpu_image_from(&self, base: u64) -> Option<u64> {
+        self.host.gpu_image_from(base)
+    }
+
+    fn non_resident(&self, r: GuestRange) -> bool {
+        self.host.non_resident(r)
     }
 
     fn gpu_written(&self, r: GuestRange) -> bool {
@@ -3629,10 +3648,60 @@ pub fn before_device() {
     }
 }
 
+/// The game's side of the `Host` seam, when a no-game run installs one (`lr::host::ReplayHost`). The game never does: `LiveHost` is the game.
+static INSTALLED_HOST: OnceLock<Arc<dyn Host>> = OnceLock::new();
+
+/// Installs the host the live arena and every worker's reader use, before the engine is built and before the first worker starts. False:
+/// a host is installed already (the first one stays).
+pub fn set_host(h: Arc<dyn Host>) -> bool {
+    INSTALLED_HOST.set(h).is_ok()
+}
+
+/// The installed host, or the process's own (`LiveHost`) when none is.
+pub(super) fn host() -> Arc<dyn Host> {
+    host_or_live(INSTALLED_HOST.get())
+}
+
+fn host_or_live(installed: Option<&Arc<dyn Host>>) -> Arc<dyn Host> {
+    installed.cloned().unwrap_or_else(|| Arc::new(LiveHost::new()))
+}
+
+/// Each queue's frame-start register state, when a no-game run starts the queues from a saved frame (`lr` player). The game sets none.
+static START_SEEDS: OnceLock<Vec<(u32, RegSeed)>> = OnceLock::new();
+
+/// Sets the register states the queues' readers start from, before the first worker starts. False: set already (the first set stays).
+pub fn set_start_seeds(seeds: Vec<(u32, RegSeed)>) -> bool {
+    START_SEEDS.set(seeds).is_ok()
+}
+
+/// Once per worker thread start, after its reader is made: seeds the reader of queue `queue` when a seed names that queue. Whether it did.
+pub(super) fn seed_start(reader: &mut Reader, queue: u32) -> bool {
+    seed_from(START_SEEDS.get().map(Vec::as_slice), reader, queue)
+}
+
+fn seed_from(seeds: Option<&[(u32, RegSeed)]>, reader: &mut Reader, queue: u32) -> bool {
+    match seeds.and_then(|v| v.iter().find(|(q, _)| *q == queue)) {
+        Some((_, s)) => {
+            reader.seed(s);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Builds the engine now (the store at `DS_NATIVE_STORE` loaded, the arena, the windows, the consumers), as the first worker would at its
+/// install: for a player that loads the store before its frame clock starts. Done once; later calls and the workers' installs share the
+/// result. Err: no store is asked for, the spine or the engine could not be made.
+pub fn ensure_built() -> Result<(), String> {
+    let Some(root) = env_store() else { return Err("live engine: DS_NATIVE_STORE is not set".to_string()) };
+    let spine = super::submit::global().map_err(|n| format!("live engine: the spine could not be made ({n})"))?;
+    GLOBAL.get_or_init(|| build(&spine, &root)).clone().map(|_| ())
+}
+
 fn build(spine: &Arc<Spine>, root: &std::path::Path) -> Result<Arc<Global>, String> {
     let store = Arc::new(super::savedstore::SavedStore::open_live(root)?);
     let _ = STORE.set(store.clone());
-    let host: Arc<dyn Host> = Arc::new(LiveHost::new());
+    let host: Arc<dyn Host> = host();
     let windows = Arc::new(VkWindows::new());
     let _ = LIVE_WINDOWS.set(windows.clone());
     let arena = Arc::new(LiveArena::new(host, windows, spine.clone()));
@@ -5932,6 +6001,150 @@ mod tests {
         let r = Rig::new(true);
         let bare = LiveArena::new(r.host.clone(), Arc::new(OneWindow), r.spine.clone());
         assert!(Arena::device_runs(&bare).is_none());
+    }
+
+    // ---- the game's side of the Host seam (piece rhost)
+
+    /// The five save facts of a LiveArena are its host's answers: over a host built from a save's frame-start lists it answers them exactly as the
+    /// saved arena's tables do (`issue::arena::save_hole_of`, `save_hole_besides_of`, `gpu_hole_bases_of` with `first_at_or_above`,
+    /// `non_resident_of`), for every form of hole; the arena adds nothing of its own.
+    #[test]
+    fn live_a_live_arena_over_a_replay_host_answers_the_saves_facts_as_the_saved_arenas_tables_do() {
+        use super::super::issue::arena::{block_kind, first_at_or_above, gpu_hole_bases_of, non_resident_of, save_hole_besides_of, save_hole_of};
+        use super::super::lr::host::{ReplayHost, testing};
+        let (save, dir) = testing::save_with("lrrhost-arena", &format!("{}nonres.0.0=9000 a000\nnonres.0.1=1000 2000\n", testing::HOLE_LINES), true);
+        let holes = save.meta.holes[0].clone();
+        let spans = vec![(0x1000u64, 0x2000u64), (0x9000, 0xa000)];
+        let bases = gpu_hole_bases_of(&holes);
+        let r0 = Rig::new(true);
+        let host: Arc<dyn Host> = Arc::new(ReplayHost::over(Arc::new(SparseHost::new()), save.clone(), 0).unwrap());
+        let arena = LiveArena::new(host, Arc::new(OneWindow), r0.spine.clone());
+        let mut probes: Vec<u64> = vec![0, 1, 0x1000, 0x1fff, 0x2000, 0x8fff, 0x9000, 0x9fff, 0xa000, u64::MAX - 8];
+        for (_, a) in &holes {
+            for d in [0u64, 1, 0xfff, 0x1000, 0xffff, 0x1_0000] {
+                probes.push(a.saturating_add(d));
+                probes.push(a.saturating_sub(d));
+            }
+        }
+        probes.sort_unstable();
+        probes.dedup();
+        for a in probes {
+            for len in [1u64, 4, 0x1000, 0x1_0000, 0x10_0000] {
+                let r = GuestRange { base: a, len };
+                assert_eq!(Arena::save_hole(&arena, r), save_hole_of(&holes, r), "save_hole {a:#x}+{len:#x}");
+                assert_eq!(Arena::non_resident(&arena, r), non_resident_of(&spans, r), "non_resident {a:#x}+{len:#x}");
+                for kind in ["cpu_rewrote_between_reads", "target_dcc", "no_such_kind"] {
+                    assert_eq!(Arena::save_hole_besides(&arena, r, kind), save_hole_besides_of(&holes, r, kind), "besides {kind} {a:#x}+{len:#x}");
+                }
+            }
+            let at = holes.iter().find(|(n, b)| !block_kind(n) && *b == a).map(|(n, _)| n.as_str());
+            assert_eq!(Arena::save_hole_at(&arena, a), at, "save_hole_at {a:#x}");
+            assert_eq!(Arena::gpu_image_from(&arena, a), first_at_or_above(&bases, a), "gpu_image_from {a:#x}");
+        }
+        // By hand: a GPU-image base, a block kind, a page kind, the PRT span; and the arena still has no `synced` set (the facts stay the frame's).
+        assert_eq!(Arena::save_hole(&arena, GuestRange { base: 0x6100_0000, len: 4 }), Some("target_depth"));
+        assert_eq!(Arena::save_hole(&arena, GuestRange { base: 0x2000_0100, len: 4 }), Some("cpu_write_during_frame"));
+        assert_eq!(Arena::save_hole(&arena, GuestRange { base: 0x144a_906ff0, len: 4 }), Some("cpu_rewrote_between_reads"));
+        assert_eq!(Arena::gpu_image_from(&arena, 0x6100_0001), Some(0x6200_0000));
+        assert!(Arena::non_resident(&arena, GuestRange { base: 0x1800, len: 8 }) && !Arena::non_resident(&arena, GuestRange { base: 0x2000, len: 8 }));
+        Arena::note_synced(&arena, 0x6100_0000);
+        assert_eq!(Arena::save_hole_at(&arena, 0x6100_0000), Some("target_depth"));
+        drop((arena, save));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Must change nothing: over the game's host (`LiveHost`) or a plain host a LiveArena answers none and false to all five, whatever the range, as
+    /// it did when it returned None itself; its other answers are the same too.
+    #[test]
+    fn live_a_live_arena_over_the_games_host_answers_none_and_false_to_the_five_facts() {
+        let r0 = Rig::new(true);
+        let over_game: LiveArena = LiveArena::new(Arc::new(LiveHost::new()), Arc::new(OneWindow), r0.spine.clone());
+        let over_plain: LiveArena = LiveArena::new(r0.host.clone(), Arc::new(OneWindow), r0.spine.clone());
+        for arena in [&over_game, &over_plain, &*r0.arena] {
+            for a in [0u64, 0x1000, BASE, BASE + 0x9000, 0x6100_0000, u64::MAX - 8] {
+                for len in [0u64, 1, 0x1_0000, u64::MAX] {
+                    let r = GuestRange { base: a, len };
+                    assert_eq!(Arena::save_hole(arena, r), None);
+                    assert_eq!(Arena::save_hole_besides(arena, r, "target_dcc"), None);
+                    assert!(!Arena::non_resident(arena, r));
+                }
+                assert_eq!((Arena::save_hole_at(arena, a), Arena::gpu_image_from(arena, a)), (None, None));
+            }
+        }
+        // Another answer of the arena is not touched: the range check and the write table still answer from the host and the book.
+        assert!(!Arena::gpu_written(&*r0.arena, GuestRange { base: BASE, len: 4 }));
+        assert!(Arena::locate(&*r0.arena, GuestRange { base: BASE, len: 4 }).is_ok());
+    }
+
+    /// The host a worker's reader and the arena use: the installed one, or the process's own when none is installed.
+    #[test]
+    fn live_the_installed_host_is_the_one_asked_and_none_installed_is_the_games() {
+        use super::super::lr::host::{ReplayHost, testing};
+        // (The process-wide slot is not touched: `host()` reads it through this one function.)
+        let game = host_or_live(None);
+        assert!(!game.valid(0, 1) && game.valid(crate::mem::GUEST_BASE, 1), "LiveHost's own range");
+        assert_eq!((game.save_hole(GuestRange { base: 0x6100_0000, len: 4 }), game.gpu_image_from(0)), (None, None));
+        let (save, dir) = testing::save_with("lrrhost-installed", testing::HOLE_LINES, true);
+        let installed: Arc<dyn Host> = Arc::new(ReplayHost::over(Arc::new(SparseHost::new()), save.clone(), 0).unwrap());
+        let got = host_or_live(Some(&installed));
+        assert!(Arc::ptr_eq(&got, &installed));
+        assert_eq!(got.gpu_image_from(0), Some(0x6000_0000));
+        assert!(got.valid(0, 1), "the installed host's own range");
+        drop((got, installed, save));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn seed_with(base: &RegSeed) -> RegSeed {
+        let mut s = base.clone();
+        s.ctx[3] = 0xC0DE;
+        s.sh[2] = 0x5151;
+        s.uc[1] = 0xABCD;
+        s.index_base = 0x4_0001_0000;
+        s.index_count = 36;
+        s.num_instances = 5;
+        s.draw_indirect_base = 0x4_0002_0000;
+        s.dispatch_indirect_base = 0x4_0003_0000;
+        s
+    }
+
+    /// A start seed reaches the reader of its own queue once and every field of it is the reader's state; no seed, or one for another queue,
+    /// leaves the reader as `Reader::new` made it (the boot path).
+    #[test]
+    fn live_a_start_seed_reaches_the_reader_of_its_queue_and_none_set_changes_nothing() {
+        let fresh = |queue: u32| Reader::new("seed-test", queue, queue != crate::gpu::GFX, Arc::new(SparseHost::new()), Default::default());
+        let plain = fresh(crate::gpu::GFX).state();
+        let want = seed_with(&plain);
+        assert_ne!(want, plain);
+        // None set (the game): nothing changes, whichever the queue.
+        let mut a = fresh(crate::gpu::GFX);
+        assert!(!seed_from(None, &mut a, crate::gpu::GFX));
+        assert_eq!(a.state(), plain);
+        // A set that has no entry for this queue: nothing changes.
+        let seeds = vec![(1u32, want.clone())];
+        let mut b = fresh(crate::gpu::GFX);
+        assert!(!seed_from(Some(&seeds), &mut b, crate::gpu::GFX));
+        assert_eq!(b.state(), plain);
+        // The entry of the reader's queue, and only that queue's, is applied.
+        let mut c = fresh(1);
+        let other = fresh(1).state();
+        assert!(seed_from(Some(&seeds), &mut c, 1));
+        assert_eq!(c.state(), want);
+        assert_ne!(c.state(), other);
+        assert_eq!(c.reg(super::super::regs::Space::Ctx, 3), 0xC0DE);
+        // An empty set is no seed.
+        let mut d = fresh(1);
+        assert!(!seed_from(Some(&[]), &mut d, 1));
+        assert_eq!(d.state(), other);
+        // Through the process-wide slot the workers read (set once, before a worker starts): the first set stays, a second is refused.
+        assert!(START_SEEDS.get().is_none(), "no other test sets the slot");
+        assert!(set_start_seeds(seeds.clone()));
+        assert!(!set_start_seeds(vec![(crate::gpu::GFX, plain.clone())]));
+        let mut e = fresh(1);
+        assert!(seed_start(&mut e, 1));
+        assert_eq!(e.state(), want);
+        let mut f = fresh(2);
+        assert!(!seed_start(&mut f, 2));
+        assert_eq!(f.state(), fresh(2).state());
     }
 
     fn fake_rings(n: usize) -> (Arc<LiveRings>, Vec<Arc<Mutex<Vec<u8>>>>) {

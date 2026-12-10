@@ -1094,6 +1094,14 @@ impl FileHost {
     }
 }
 
+/// The answer to a flip of frame `frame`: the display the save names for it (the pitch is not in the save: 0). The save names no display
+/// for the frame: the flip fails (counted as flip_failed), no size is guessed. Shared by every host that plays a save's flips.
+pub(crate) fn flip_info(meta: &Meta, frame: usize) -> Result<FlipInfo, i32> {
+    let (flip, d) = (meta.flip[frame], meta.display[frame]);
+    let Some(d) = d else { return Err(ERR_NO_DISPLAY) };
+    Ok(FlipInfo { display_ordinal: flip, address: d.address, width: d.width, height: d.height, pitch: 0, pixel_format: d.format })
+}
+
 impl Host for FileHost {
     fn valid(&self, a: u64, len: u64) -> bool {
         a >= crate::mem::GUEST_BASE && a.checked_add(len).is_some_and(|e| e <= crate::mem::GUEST_END)
@@ -1220,10 +1228,7 @@ impl Host for FileHost {
         self.flip_log.lock().push((handle, index, arg));
         self.flips.fetch_add(1, Ordering::Relaxed);
         let i = self.st.lock().frame;
-        let (flip, d) = (self.save.meta.flip[i], self.save.meta.display[i]);
-        // The save names no display for this frame: the flip fails (counted as flip_failed), no size is guessed.
-        let Some(d) = d else { return Err(ERR_NO_DISPLAY) };
-        Ok(FlipInfo { display_ordinal: flip, address: d.address, width: d.width, height: d.height, pitch: 0, pixel_format: d.format })
+        flip_info(&self.save.meta, i)
     }
 
     fn display_busy(&self, _handle: i32, _index: i32) -> bool {

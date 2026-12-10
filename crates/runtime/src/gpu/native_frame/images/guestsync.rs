@@ -729,6 +729,30 @@ mod tests {
         done(s);
     }
 
+    /// The census rows of the compute launch (`dispatch_order_any_valid`, `compute_shader_en_clear_noop`, `dispatch_start_past_end`): one count per
+    /// dispatch, only when the census tool asked, always printed with their count then, from zero each frame.
+    #[test]
+    fn the_compute_launch_rows_count_each_dispatch_and_only_when_asked() {
+        let row = |s: &NativeImages, n: &str| s.census_names().into_iter().find(|(r, _)| *r == n).map(|(_, c)| c);
+        let (mut s, _a, _ss) = store(|_| {});
+        s.counts.on = false;
+        s.note_compute_launch(name::DISPATCH_ORDER_ANY_VALID);
+        assert_eq!(row(&s, name::DISPATCH_ORDER_ANY_VALID), None, "nothing is kept or printed unless the census tool asked");
+        s.counts.on = true;
+        for n in name::LAUNCH_ROWS {
+            assert_eq!(row(&s, n), Some(0), "{n}: printed with a zero when nothing took the rule");
+        }
+        for r in [name::DISPATCH_ORDER_ANY_VALID, name::DISPATCH_ORDER_ANY_VALID, name::COMPUTE_SHADER_EN_CLEAR_NOOP, name::DISPATCH_START_PAST_END, name::DISPATCH_ORDER_ANY_VALID] {
+            s.note_compute_launch(r);
+        }
+        s.note_compute_launch("some_other_row");
+        assert_eq!([name::LAUNCH_ROWS[0], name::LAUNCH_ROWS[1], name::LAUNCH_ROWS[2]].map(|n| row(&s, n)), [Some(3), Some(1), Some(1)]);
+        assert_eq!((name::DISPATCH_ORDER_ANY_VALID, name::COMPUTE_SHADER_EN_CLEAR_NOOP, name::DISPATCH_START_PAST_END), ("dispatch_order_any_valid", "compute_shader_en_clear_noop", "dispatch_start_past_end"));
+        s.launch_counts = [0; 3]; // (`begin_frame` does this with the other counts)
+        assert_eq!(row(&s, name::DISPATCH_ORDER_ANY_VALID), Some(0));
+        done(s);
+    }
+
     /// Needs nothing but the CPU: `cargo test ... the_query_path_costs -- --ignored --nocapture`. The reader query path at 20 thousand queries
     /// a frame (a debug build: read the ratios, not the nanoseconds): counts off against on, and the kept list's push without a lock against
     /// the lock round 12 took per kept reader.

@@ -44,23 +44,44 @@ pub const REG_RSRC2: u32 = 0x213;
 pub const REG_USER_DATA: u32 = 0x240;
 /// The most user-data dwords a compute program takes.
 pub const MAX_USER_SGPRS: u32 = 16;
-/// DISPATCH_INITIATOR bits the old core reads and acts on: USE_THREAD_DIMENSIONS (5) and CS_W32_EN (15).
-/// Two more are accepted because every dispatch of the saved title frame sets exactly them (0x41, and 0x61 with
-/// USE_THREAD_DIMENSIONS) and the old core runs them without reading them: COMPUTE_SHADER_EN (0, the enable of the
-/// dispatch itself) and ORDER_MODE (6). Any other set bit is refused `initiator_bits_unknown` with the bits as detail.
+/// COMPUTE_DISPATCH_INITIATOR bits (Mesa gfx103.json, the register's field list: COMPUTE_SHADER_EN 0, PARTIAL_TG_EN 1,
+/// FORCE_START_AT_000 2, ORDERED_APPEND_ENBL 3, ORDERED_APPEND_MODE 4, USE_THREAD_DIMENSIONS 5, ORDER_MODE 6, SCALAR_L1_INV_VOL 10,
+/// VECTOR_L1_INV_VOL 11, TUNNEL_ENABLE 13, RESTORE 14, CS_W32_EN 15) and what a dispatch does with each:
 ///
-/// ORDER_MODE, proven from AMD's own code: bit 6 = 1 is "unordered mode", set "to allow waves launch faster", and it
-/// "only applies to asynchronous compute pipe and the graphics pipe simply ignores it" (PAL,
-/// src/core/hw/gfxip/gfx9/gfx9CmdUtil.cpp, lines 1228-1231, commit c5e800072a32f68b6ccc4422936d96167c6e0728).
-/// So on an asynchronous compute queue the game gets no launch-order promise, which is what Vulkan gives too. On the
-/// graphics queue the bit is ignored and the launch order the game gets there is unproven: a dispatch on the graphics
-/// queue whose program's result can depend on the order its waves run is refused `gfx_dispatch_order_unproven`
-/// (`wave_order_can_matter`).
+/// * COMPUTE_SHADER_EN (0): clear launches no waves, set is an ordinary launch (`shader_en_clear_noop`; census `compute_shader_en_clear_noop`).
+/// * PARTIAL_TG_EN (1): taken as RADV uses it (radv_cmd_buffer.c `radv_get_dispatch_params`): it is set together with the
+///   COMPUTE_NUM_THREAD_PARTIAL fields (the high halves of COMPUTE_NUM_THREAD_X/Y/Z) holding the thread counts of the last group. The
+///   dispatch path reads those fields (`PARTIAL_GROUP`); set with all three zero, which RADV never writes, is named `partial_tg_en_without_counts`.
+/// * FORCE_START_AT_000 (2): the launch starts at group (0, 0, 0) whatever COMPUTE_START_X/Y/Z hold (`direct_launch`).
+/// * USE_THREAD_DIMENSIONS (5): DIM (and START) are in threads (`direct_launch`).
+/// * ORDER_MODE (6), proven from AMD's own code: bit 6 = 1 is "unordered mode", set "to allow waves launch faster", and it "only applies
+///   to asynchronous compute pipe and the graphics pipe simply ignores it" (PAL, src/core/hw/gfxip/gfx9/gfx9CmdUtil.cpp, lines
+///   1228-1231, commit c5e800072a32f68b6ccc4422936d96167c6e0728). The ISA promises no wave launch order at all, so a program whose result
+///   depends on the order its waves run in gets a valid result in any order: it runs as an ordinary dispatch on either queue
+///   (`WaveOrder::AnyValid`, census `dispatch_order_any_valid`). The ordered-count and GWS forms, whose order the ISA does define (lines
+///   703 and 11369 of the RDNA2 ISA text), keep their refusal on the graphics queue (`WaveOrder::Refused`, `gfx_dispatch_order_unproven`).
+/// * SCALAR_L1_INV_VOL (10), VECTOR_L1_INV_VOL (11): no effect. They invalidate the volatile lines of an L1 cache; every ordering this engine
+///   needs between one dispatch and the next is a Vulkan barrier (`issue/barrier.rs`), which makes the writes visible to the later reads.
+/// * CS_W32_EN (15): the wave size, in the program's id.
+///
+/// ORDERED_APPEND_ENBL/MODE (3, 4), TUNNEL_ENABLE (13), RESTORE (14) and every bit above 15 stay refused `initiator_bits_unknown` with the
+/// bits as detail: no source in hand defines what they do to the results of a launch.
 pub const INITIATOR_USE_THREAD_DIMENSIONS: u32 = 1 << 5;
 pub const INITIATOR_W32: u32 = 1 << 15;
 pub const INITIATOR_COMPUTE_SHADER_EN: u32 = 1;
+pub const INITIATOR_PARTIAL_TG_EN: u32 = 1 << 1;
+pub const INITIATOR_FORCE_START_AT_000: u32 = 1 << 2;
 pub const INITIATOR_ORDER_MODE: u32 = 1 << 6;
-pub const INITIATOR_KNOWN: u32 = INITIATOR_USE_THREAD_DIMENSIONS | INITIATOR_W32 | INITIATOR_COMPUTE_SHADER_EN | INITIATOR_ORDER_MODE;
+pub const INITIATOR_SCALAR_L1_INV_VOL: u32 = 1 << 10;
+pub const INITIATOR_VECTOR_L1_INV_VOL: u32 = 1 << 11;
+pub const INITIATOR_KNOWN: u32 = INITIATOR_USE_THREAD_DIMENSIONS
+    | INITIATOR_W32
+    | INITIATOR_COMPUTE_SHADER_EN
+    | INITIATOR_ORDER_MODE
+    | INITIATOR_PARTIAL_TG_EN
+    | INITIATOR_FORCE_START_AT_000
+    | INITIATOR_SCALAR_L1_INV_VOL
+    | INITIATOR_VECTOR_L1_INV_VOL;
 
 // ---------------------------------------------------------------------------------------------
 // The compute registers in force at a dispatch: what each field is allowed to hold (round R11)
@@ -342,24 +363,86 @@ fn vgpr_refusal(vgprs_field: u32, prog: &CsProgram, wave64: bool) -> Option<(&'s
     None
 }
 
-/// The dispatch initiator's own refusal: a bit no source defines (`INITIATOR_BITS_UNKNOWN`, the bits as the detail) or COMPUTE_SHADER_EN clear.
+/// The dispatch initiator's own refusal: a bit no source defines (`INITIATOR_BITS_UNKNOWN`, the bits as the detail).
 pub fn initiator_refusal(initiator: u32) -> Option<(&'static str, Option<u32>)> {
     let unknown = initiator & !INITIATOR_KNOWN;
-    if unknown != 0 {
-        return Some((refusal::INITIATOR_BITS_UNKNOWN, Some(unknown)));
+    (unknown != 0).then_some((refusal::INITIATOR_BITS_UNKNOWN, Some(unknown)))
+}
+
+/// COMPUTE_SHADER_EN clear: the dispatch launches no waves (the bit is the enable of the dispatch itself; Linux gc_10_3_0_sh_mask.h and
+/// Mesa gfx103.json name it). Only when no unknown bit is set: an unknown bit is refused first (`initiator_refusal`).
+pub fn shader_en_clear_noop(initiator: u32) -> bool {
+    initiator & INITIATOR_COMPUTE_SHADER_EN == 0 && initiator & !INITIATOR_KNOWN == 0
+}
+
+/// PARTIAL_TG_EN is set and the COMPUTE_NUM_THREAD_PARTIAL fields (the high halves of COMPUTE_NUM_THREAD_X/Y/Z) are all zero. The dispatch path
+/// refuses a nonzero partial field (`PARTIAL_GROUP`) before this is asked.
+pub fn partial_tg_en_without_counts(initiator: u32, regs: &Regs) -> bool {
+    initiator & INITIATOR_PARTIAL_TG_EN != 0 && (0..3).all(|k| regs.get(Space::Sh, REG_NUM_THREAD_X + k) >> 16 == 0)
+}
+
+/// A direct dispatch's launch: where it starts and how many groups it runs (`direct_launch`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirectLaunch {
+    /// The first group (`vkCmdDispatchBase`'s base); all 0 when COMPUTE_START is zero or FORCE_START_AT_000 is set.
+    pub base: [u32; 3],
+    /// The packet's end value in groups (the group count itself when `base` is zero).
+    pub end: [u32; 3],
+    /// Groups to run per axis: `end - base`.
+    pub count: [u32; 3],
+    /// DIM is below START on some axis: the launch is empty (`dispatch_start_past_end`).
+    pub past_end: bool,
+    /// Every DIM is a whole number of groups (only meaningful with USE_THREAD_DIMENSIONS).
+    pub whole_threads: bool,
+}
+
+/// A direct dispatch's groups from the packet's DIM, the COMPUTE_START registers and the initiator.
+///
+/// * FORCE_START_AT_000 (initiator bit 2) set, or START all zero: base (0, 0, 0), the DIM are group counts.
+/// * START set and FORCE_START_AT_000 clear: `vkCmdDispatchBase(base = START, count = DIM - START)`. RADV (radv_cmd_buffer.c
+///   `radv_get_dispatch_params`): "The blocks in the packet are not counts but end values", written as `dim[i] += start[i]` whenever a start is
+///   set, and FORCE_START_AT_000 is set only when the start is zero. Vulkan (`vkCmdDispatchBase`): "WorkgroupId values ranging from
+///   [baseGroup*, baseGroup* + groupCount*) in each component", so the launch the packet names is exactly START .. DIM.
+/// * USE_THREAD_DIMENSIONS: START and DIM are in threads; the groups are `START / group` and `ceil(DIM / group)` as RADV makes them
+///   (`params->start[i] /= cs_block_size[i]`, `DIV_ROUND_UP(dim, block)`). RADV asserts START is a whole number of groups there; a START
+///   that is not is refused `dispatch_start_not_group_aligned` (no source defines it).
+/// * DIM below START on any axis launches nothing (`past_end`).
+/// * Vulkan's valid usage for `vkCmdDispatchBase`: baseGroup less than `maxComputeWorkGroupCount` and groupCount at most
+///   `maxComputeWorkGroupCount` minus baseGroup, per axis (`max`, what the device reports); a launch past it is refused
+///   `dispatch_base_over_limit`. A launch with no base keeps the checks it always had.
+///
+/// Cost: a handful of integer compares per direct dispatch; nothing per frame.
+pub fn direct_launch(dim: [u32; 3], start: [u32; 3], initiator: u32, local: [u32; 3], max: [u32; 3]) -> Result<DirectLaunch, &'static str> {
+    let thread = initiator & INITIATOR_USE_THREAD_DIMENSIONS != 0;
+    let start = if initiator & INITIATOR_FORCE_START_AT_000 != 0 { [0; 3] } else { start };
+    let (mut base, mut end, mut whole_threads) = ([0u32; 3], [0u32; 3], true);
+    for k in 0..3 {
+        if thread {
+            let l = local[k].max(1);
+            if start[k] % l != 0 {
+                return Err(refusal::DISPATCH_START_NOT_GROUP_ALIGNED);
+            }
+            whole_threads &= dim[k] % l == 0;
+            base[k] = start[k] / l;
+            end[k] = dim[k].div_ceil(l);
+        } else {
+            base[k] = start[k];
+            end[k] = dim[k];
+        }
     }
-    if initiator & INITIATOR_COMPUTE_SHADER_EN == 0 {
-        return Some((refusal::SHADER_EN_CLEAR, None));
+    let past_end = (0..3).any(|k| dim[k] < start[k]);
+    let count = [end[0].saturating_sub(base[0]), end[1].saturating_sub(base[1]), end[2].saturating_sub(base[2])];
+    if base != [0; 3] && !past_end && !count.contains(&0) && (0..3).any(|k| base[k] >= max[k] || count[k] > max[k] - base[k]) {
+        return Err(refusal::DISPATCH_BASE_OVER_LIMIT);
     }
-    None
+    Ok(DirectLaunch { base, end, count, past_end, whole_threads })
 }
 
 /// Refusal names of the dispatch path (stable: lane T's scorer matches them).
 pub mod refusal {
-    /// COMPUTE_DISPATCH_INITIATOR bit 0 (COMPUTE_SHADER_EN, the enable of the dispatch itself) is clear: no source we hold says what a
-    /// dispatch with the shader disabled does (Mesa gfx103.json and Linux gc_10_3_0_sh_mask.h name the bit only), and every dispatch of
-    /// the saved frames sets it. Refused, never run as if it were set.
-    pub const SHADER_EN_CLEAR: &str = "compute_shader_en_clear";
+    /// PARTIAL_TG_EN is set and COMPUTE_NUM_THREAD_PARTIAL_X/Y/Z are all zero: RADV sets the bit only together with the thread counts of the
+    /// last group (1 to the group size), so no source defines this launch.
+    pub const PARTIAL_TG_EN_WITHOUT_COUNTS: &str = "partial_tg_en_without_counts";
     /// A field of the compute registers in force that no source we hold gives a meaning beyond its name (`FieldRule::Undefined`) is not
     /// zero, or a field holds a value the sources do not define (`FieldRule::AtMost`). Detail: the register's byte address.
     pub const REG_FIELD_UNDEFINED: &str = "cs_reg_field_undefined";
@@ -383,10 +466,9 @@ pub mod refusal {
     /// Registered, but its code is not mapped.
     pub const PGM_UNREADABLE: &str = "cs_pgm_unreadable";
     pub const PGM_UNDECODABLE: &str = "cs_pgm_undecodable";
-    /// A dispatch on the graphics queue, whose program's result can depend on the order its waves run in (a 64-bit,
-    /// inc, dec, csub or float atomic, a global-data-share, GWS or ordered-count instruction, a scalar-memory atomic,
-    /// or anything the decoder cannot classify: `wave_order_can_matter`). The graphics pipe ignores ORDER_MODE; the
-    /// order it gives is unproven.
+    /// A dispatch on the graphics queue whose program has a GWS or ordered-count instruction (the ISA defines the launch order of those, so
+    /// no unordered launch gives their result) or an instruction of a memory encoding the decoder cannot name (`WaveOrder::Refused`). Every
+    /// other program whose result can depend on the order of its waves runs as an ordinary dispatch (`WaveOrder::AnyValid`).
     pub const GFX_DISPATCH_ORDER_UNPROVEN: &str = "gfx_dispatch_order_unproven";
     pub const PGM_EMPTY: &str = "cs_pgm_empty";
     /// The registration changed twice while it was read.
@@ -501,12 +583,11 @@ pub mod refusal {
     /// An indirect dispatch with a start offset (COMPUTE_START_X/Y/Z not 0): Vulkan has no indirect form of vkCmdDispatchBase, so
     /// the launch cannot be made without reading the arguments (a translator workgroup-base contract is the part that clears it).
     pub const INDIRECT_DISPATCH_START_OFFSET: &str = "indirect_dispatch_start_offset";
-    /// A direct dispatch with a nonzero COMPUTE_START_X/Y/Z (sh 0xB810, 0xB814, 0xB818 in the Linux register header, which gives the
-    /// field and no more). No primary source in hand defines how START enters the thread-group id (whether the shader's
-    /// WorkgroupId / global invocation id carry it), so the dispatch is not launched by a guess. A launch needs both that definition
-    /// and compute shader objects made with `VK_SHADER_CREATE_DISPATCH_BASE_BIT_EXT` (VK_EXT_shader_object: "specifies that a
-    /// shader can be used with vkCmdDispatchBase"; the engine makes them without it). Not reached by any saved frame.
-    pub const DISPATCH_START_OFFSET_UNPROVEN: &str = "dispatch_start_offset_unproven";
+    /// USE_THREAD_DIMENSIONS with a COMPUTE_START that is not a whole number of groups: RADV asserts it is (`params->start[i] /= block`) and no source
+    /// defines what the hardware does otherwise.
+    pub const DISPATCH_START_NOT_GROUP_ALIGNED: &str = "dispatch_start_not_group_aligned";
+    /// A launch with a base group whose base or end is past `maxComputeWorkGroupCount` (Vulkan valid usage of `vkCmdDispatchBase`), per axis.
+    pub const DISPATCH_BASE_OVER_LIMIT: &str = "dispatch_base_over_limit";
     /// A SET_BASE the reader does not decode came since the last one that set the base this dispatch reads (`reader.rs`).
     pub const SET_BASE_UNKNOWN: &str = "set_base_unknown";
 }
@@ -1272,9 +1353,9 @@ pub struct Recording<'a> {
     /// The user-data dwords (COMPUTE_USER_DATA_0 up to the program's count).
     pub user_data: &'a [u32],
     pub bindings: &'a [Resolved],
-    /// Thread groups to run (USE_THREAD_DIMENSIONS already converted).
+    /// Thread groups to run from `start` (USE_THREAD_DIMENSIONS already converted, the start already taken off the packet's end values).
     pub groups: [u32; 3],
-    /// COMPUTE_START_X/Y/Z.
+    /// The first group (`vkCmdDispatchBase`'s base): COMPUTE_START_X/Y/Z, in groups, or 0 with FORCE_START_AT_000 (`direct_launch`).
     pub start: [u32; 3],
 }
 
@@ -1298,9 +1379,14 @@ pub struct ComputeConsumer {
 }
 
 impl ComputeConsumer {
-    fn groups(&mut self, d: &DispatchPacket, local: [u32; 3]) -> Result<[u32; 3], Verdict> {
+    /// The first group and the groups to run. A direct launch is `direct_launch` (this consumer has no device: no group-count limit); an
+    /// indirect one reads the arguments, and a start offset cannot be launched by them (`INDIRECT_DISPATCH_START_OFFSET`).
+    fn groups(&mut self, d: &DispatchPacket, regs: &Regs, local: [u32; 3]) -> Result<([u32; 3], [u32; 3]), Verdict> {
         let mut g = match (d.groups, d.indirect) {
-            (Some(g), None) => g,
+            (Some(g), None) => {
+                let l = direct_launch(g, start_of(regs), d.initiator, local, [u32::MAX; 3]).map_err(Verdict::Skip)?;
+                return Ok((l.base, if l.past_end { [0; 3] } else { l.count }));
+            }
             (None, Some(r)) => {
                 // Arguments the GPU wrote are read only when their writer is complete.
                 match self.mem.settled(r) {
@@ -1320,13 +1406,16 @@ impl ComputeConsumer {
             // The reader builds exactly one of them.
             _ => return Err(Verdict::Skip(refusal::PACKET_SHORT)),
         };
+        if d.initiator & INITIATOR_FORCE_START_AT_000 == 0 && start_of(regs) != [0; 3] {
+            return Err(Verdict::Skip(refusal::INDIRECT_DISPATCH_START_OFFSET));
+        }
         if d.initiator & INITIATOR_USE_THREAD_DIMENSIONS != 0 {
             // The sizes are threads: groups are their quotient, rounded up.
             for k in 0..3 {
                 g[k] = g[k].div_ceil(local[k].max(1));
             }
         }
-        Ok(g)
+        Ok(([0; 3], g))
     }
 }
 
@@ -1361,6 +1450,10 @@ impl ComputeConsumer {
             Some((n, None)) => return Err(Verdict::Skip(n)),
             None => {}
         }
+        // COMPUTE_SHADER_EN clear launches no waves.
+        if shader_en_clear_noop(d.initiator) {
+            return Ok(());
+        }
         // The dispatch must run the object as the game created it: the old core masks the high half of
         // NUM_THREAD and takes RSRC2 from the registers; native refuses what differs (counted, not guessed).
         let mut local = [0u32; 3];
@@ -1370,6 +1463,9 @@ impl ComputeConsumer {
                 return Err(Verdict::Skip(refusal::PARTIAL_GROUP));
             }
             *l = w & 0xFFFF;
+        }
+        if partial_tg_en_without_counts(d.initiator, regs) {
+            return Err(Verdict::Skip(refusal::PARTIAL_TG_EN_WITHOUT_COUNTS));
         }
         if local != prog.object.local_size || regs.get(Space::Sh, REG_RSRC2) != prog.rsrc2 {
             return Err(Verdict::Skip(refusal::REGS_DIFFER_HEADER));
@@ -1386,22 +1482,16 @@ impl ComputeConsumer {
         if prog.bindings.iter().any(|b| b.kind == BindKind::Image) {
             return Err(Verdict::Skip(hole::IMAGE_CONTENTS_UNPROVEN));
         }
-        // One compare of three words per dispatch (`refusal::DISPATCH_START_OFFSET_UNPROVEN`); a direct launch only, an indirect one is
-        // the arguments' (this consumer reads them in `groups`).
-        if d.indirect.is_none() && start_of(regs) != [0, 0, 0] {
-            return Err(Verdict::Skip(refusal::DISPATCH_START_OFFSET_UNPROVEN));
-        }
-        let groups = self.groups(d, local)?;
+        let (start, groups) = self.groups(d, regs, local)?;
         let mut resolved = Vec::with_capacity(prog.bindings.len());
         for b in &prog.bindings {
             resolved.push(self.resolver.resolve(at, regs, &prog, b).map_err(Verdict::Skip)?);
         }
         if groups.contains(&0) {
-            // Nothing to run (the old core counts a no-op too).
+            // Nothing to run (the old core counts a no-op too; a DIM below START launches nothing).
             return Ok(());
         }
         let user_data: Vec<u32> = (0..user_sgprs).map(|i| regs.get(Space::Sh, REG_USER_DATA + i)).collect();
-        let start = start_of(regs);
         let tick = self
             .recorder
             .record(&Recording { at, program: &prog, id, user_data: &user_data, bindings: &resolved, groups, start })
@@ -2032,14 +2122,36 @@ impl Bound {
 /// from were drawn or dispatched by the application." So the native result of such an atomic is the same set of
 /// original values the console gives, in an order neither promises.
 ///
-/// Anything else can depend on the order, and counts here: `_x2` (64-bit) atomics (the translator has no mapping), inc,
-/// dec, csub, compare-swap of floats and every float atomic (no equal SPIR-V operation), a global-data-share, GWS or
-/// ordered-count instruction (the ISA defines the launch order for ordered count and ordered append: lines 703 and
-/// 11369), a scalar-memory atomic, an atomic of the flat or image encodings unless it returns nothing and the program
-/// has only one kind of them (the rule before this one), and any instruction of a memory encoding the decoder cannot
-/// name. The local data share is the work-group's own. Only decoded words are read.
+/// Anything else can depend on the order and is `WaveOrder::AnyValid`: `_x2` (64-bit) atomics, inc, dec, csub, compare-swap of floats and
+/// every float atomic (no equal SPIR-V operation), a global-data-share instruction, a scalar-memory atomic, an atomic of the flat or image
+/// encodings unless it returns nothing and the program has only one kind of them (the rule before this one). A GWS or ordered-count
+/// instruction (the ISA defines the launch order for ordered count and ordered append: lines 703 and 11369) and any instruction of a memory
+/// encoding the decoder cannot name are `WaveOrder::Refused`. The local data share is the work-group's own. Only decoded words are read.
+///
+/// `wave_order_can_matter`: the program is not `Free`.
 pub fn wave_order_can_matter(insts: &[rdna::Inst]) -> bool {
+    wave_order(insts) != WaveOrder::Free
+}
+
+/// Whether the order a program's waves run in can reach its result, and what a dispatch does about it (`wave_order`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaveOrder {
+    /// Nothing in the program depends on the order of its waves.
+    Free,
+    /// The result can depend on the order, and any order is a valid one: the RDNA2 ISA promises no wave launch order, so a console result is
+    /// one of the orders too, and Vulkan's unordered dispatch gives another. The dispatch runs as an ordinary one (census `dispatch_order_any_valid`).
+    AnyValid,
+    /// A GWS or ordered-count instruction (the ISA defines the order those give) or a memory instruction the decoder cannot name: the
+    /// graphics queue refuses it (`gfx_dispatch_order_unproven`).
+    Refused,
+}
+
+/// The program's `WaveOrder`. The atomics the translator maps to a SPIR-V atomic (the 32-bit add, sub, min, max, and, or, xor, swap and
+/// compare-swap) leave the order free (see the paragraph above); every other atomic, the global data share and a scalar-memory atomic are
+/// `AnyValid`; GWS, ordered count and an instruction of a memory encoding the decoder cannot name are `Refused`. Only decoded words are read.
+pub fn wave_order(insts: &[rdna::Inst]) -> WaveOrder {
     use rdna::Enc;
+    let mut order = WaveOrder::Free;
     // The kind (the operation) of the flat and image atomics, which keep the rule that did not look at the order of
     // returns: no return value and one kind in the program.
     let mut other_kind: Option<&str> = None;
@@ -2047,13 +2159,16 @@ pub fn wave_order_can_matter(insts: &[rdna::Inst]) -> bool {
         let memory = matches!(i.enc, Enc::Smem | Enc::Mubuf | Enc::Mtbuf | Enc::Mimg | Enc::Flat | Enc::Global | Enc::Scratch);
         let Some(name) = i.name() else {
             if memory || i.enc == Enc::Ds {
-                return true;
+                return WaveOrder::Refused;
             }
             continue;
         };
         if i.enc == Enc::Ds {
-            if i.ds_gds() || name.contains("gws") || name.contains("ordered") {
-                return true;
+            if name.contains("gws") || name.contains("ordered") {
+                return WaveOrder::Refused;
+            }
+            if i.ds_gds() {
+                order = WaveOrder::AnyValid;
             }
             continue;
         }
@@ -2064,26 +2179,31 @@ pub fn wave_order_can_matter(insts: &[rdna::Inst]) -> bool {
             continue;
         }
         // A scalar-memory atomic is not one of the four the rule names: not classified.
-        let Some((_, op)) = name.split_once("_atomic_") else { return true };
+        let Some((_, op)) = name.split_once("_atomic_") else {
+            order = WaveOrder::AnyValid;
+            continue;
+        };
         if i.enc == Enc::Smem || op.ends_with("_x2") {
-            return true;
+            order = WaveOrder::AnyValid;
+            continue;
         }
         if matches!(i.enc, Enc::Mubuf | Enc::Global) {
             if !matches!(op, "swap" | "cmpswap" | "add" | "sub" | "smin" | "umin" | "smax" | "umax" | "and" | "or" | "xor") {
-                return true;
+                order = WaveOrder::AnyValid;
             }
             continue;
         }
         if i.glc() || !matches!(op, "add" | "sub" | "smin" | "umin" | "smax" | "umax" | "and" | "or" | "xor") {
-            return true;
+            order = WaveOrder::AnyValid;
+            continue;
         }
         match other_kind {
             None => other_kind = Some(op),
             Some(k) if k == op => {}
-            Some(_) => return true,
+            Some(_) => order = WaveOrder::AnyValid,
         }
     }
-    false
+    order
 }
 
 /// The name of a resolver ring code (`ring::code_name`).
@@ -2102,7 +2222,7 @@ pub struct Analysed {
     /// The texel fetches of each image resource (`images::fetches`): with the S# words a dispatch resolves they give the levels a read
     /// reaches (`ImageUses::reach`, per dispatch).
     pub fetches: Vec<Vec<super::images::Fetch>>,
-    pub order_matters: bool,
+    pub order: WaveOrder,
     /// What the program stores when it fills memory with its user data (`fillproof.rs`), or why it is not proven to.
     pub fill: Result<super::fillproof::FillShape, &'static str>,
     /// What the program stores when it copies dwords from one buffer to another by a rule of its user data (`copyproof.rs`), or
@@ -2240,7 +2360,7 @@ impl SeamCompute {
             if !plan.errors.is_empty() {
                 return Err(refusal::PLAN_ERRORS);
             }
-            let order_matters = wave_order_can_matter(&insts);
+            let order = wave_order(&insts);
             let image_uses = super::images::image_uses(&insts, &plan);
             let fetches = super::images::fetches(&insts, &plan);
             let fill = super::fillproof::prove(&insts, user_sgprs as u16);
@@ -2256,7 +2376,7 @@ impl SeamCompute {
             let mimg = rdna::translate::mimg_facts(&insts, &plan);
             let class_agnostic = rdna::translate::class_agnostic_images(&insts, &plan);
             let compare_pairs = compare::compare_pairs(&insts, &plan);
-            return Ok(Arc::new(Analysed { plan, image_uses, fetches, order_matters, fill, copy, unbounded_store, store_levels, stores, fmt, mimg, class_agnostic, compare_pairs }));
+            return Ok(Arc::new(Analysed { plan, image_uses, fetches, order, fill, copy, unbounded_store, store_levels, stores, fmt, mimg, class_agnostic, compare_pairs }));
         }
         Err(if read_any { refusal::PGM_HASH_DIFFERS } else { refusal::PGM_UNREADABLE })
     }
@@ -2378,6 +2498,12 @@ impl SeamCompute {
         if d.predicated {
             return Err(Why::new(refusal::PREDICATION_UNPROVEN));
         }
+        // COMPUTE_SHADER_EN clear: no waves launch, so there is nothing to look up, bind or record (an unknown initiator bit is refused first,
+        // below). Counted: `compute_shader_en_clear_noop`.
+        if shader_en_clear_noop(d.initiator) {
+            cx.images.note_compute_launch(super::images::name::COMPUTE_SHADER_EN_CLEAR_NOOP);
+            return Ok(());
+        }
         let cs = NonZeroU64::new(program).ok_or(Why::new(refusal::PGM_EMPTY))?;
         let wave64 = d.initiator & INITIATOR_W32 == 0;
         let id = ComputeId { cs, spec: ComputeSpec { wave64 } };
@@ -2459,6 +2585,9 @@ impl SeamCompute {
             }
             *l = w & 0xFFFF;
         }
+        if partial_tg_en_without_counts(d.initiator, regs) {
+            return Err(Why::new(refusal::PARTIAL_TG_EN_WITHOUT_COUNTS));
+        }
         if local != prog.object.local_size || regs.get(Space::Sh, REG_RSRC2) != prog.rsrc2 {
             return Err(Why::new(refusal::REGS_DIFFER_HEADER));
         }
@@ -2471,17 +2600,23 @@ impl SeamCompute {
         }
 
         // The launch: direct groups, or the arguments. Arguments the device cannot use as they are (thread
-        // dimensions, a start offset) are read as guest words: the CPU view, or what the walk read back of a
-        // range a shader wrote.
-        let start = start_of(regs);
+        // dimensions) are read as guest words: the CPU view, or what the walk read back of a range a shader wrote.
+        // The first group: COMPUTE_START unless FORCE_START_AT_000 is set (`direct_launch`; the direct form's own, below).
+        let mut start = if d.initiator & INITIATOR_FORCE_START_AT_000 != 0 { [0; 3] } else { start_of(regs) };
         let thread_dims = d.initiator & INITIATOR_USE_THREAD_DIMENSIONS != 0;
         let mut args: Option<BufRef> = None;
         // Pages of the arguments the CPU rewrote between reads: this submission's version goes on the device before the launch.
         let mut args_pages: Vec<(u64, u32)> = Vec::new();
         let mut whole_threads = true;
-        let mut groups = match (d.groups, d.indirect) {
-            (Some(_), None) if start != [0, 0, 0] => return Err(Why::new(refusal::DISPATCH_START_OFFSET_UNPROVEN)),
-            (Some(g), None) => g,
+        // `groups` is the end value of the launch in groups (the count itself without a start); `count` is what runs.
+        let mut count = [0u32; 3];
+        let mut past_end = false;
+        let groups = match (d.groups, d.indirect) {
+            (Some(g), None) => {
+                let l = direct_launch(g, start_of(regs), d.initiator, local, self.gpu.max_group_count()).map_err(Why::new)?;
+                (start, count, past_end, whole_threads) = (l.base, l.count, l.past_end, l.whole_threads);
+                l.end
+            }
             (None, Some(r)) => {
                 // An image's bytes the arguments lie in are put in the arena first (the args job reads them there).
                 serve_images(cx, r).map_err(|n| Why::at(n, r.base))?;
@@ -2517,13 +2652,12 @@ impl SeamCompute {
             _ => return Err(Why::new(refusal::PACKET_SHORT)),
         };
         if args.is_none() {
-            if thread_dims {
-                for k in 0..3 {
-                    whole_threads &= groups[k] % local[k].max(1) == 0;
-                    groups[k] = groups[k].div_ceil(local[k].max(1));
-                }
+            if past_end {
+                // DIM is below START: the launch is empty (`dispatch_start_past_end`).
+                cx.images.note_compute_launch(super::images::name::DISPATCH_START_PAST_END);
+                return Ok(());
             }
-            if groups.contains(&0) {
+            if count.contains(&0) {
                 // Nothing to run (the old core counts a no-op too).
                 return Ok(());
             }
@@ -2538,10 +2672,13 @@ impl SeamCompute {
         super::live5time::mark(super::live5time::Part::DSetup);
         let analysed = self.plan(cx.io.arena, program, code_base, prog.rsrc2, tid_seeds(regs))?;
         let plan = &analysed.plan;
-        // The graphics pipe ignores ORDER_MODE: what order it launches the waves in is unproven (`INITIATOR_ORDER_MODE`).
-        // An asynchronous compute queue is unordered, as Vulkan is.
-        if at.queue == crate::gpu::GFX && analysed.order_matters {
-            return Err(Why::at(refusal::GFX_DISPATCH_ORDER_UNPROVEN, code_base));
+        // The graphics pipe ignores ORDER_MODE and the ISA promises no launch order, so a program whose result depends on the order of its
+        // waves gets a valid result in any order (`WaveOrder::AnyValid`, counted); the forms whose order the ISA defines keep the refusal.
+        match analysed.order {
+            WaveOrder::Free => {}
+            WaveOrder::AnyValid => cx.images.note_compute_launch(super::images::name::DISPATCH_ORDER_ANY_VALID),
+            WaveOrder::Refused if at.queue == crate::gpu::GFX => return Err(Why::at(refusal::GFX_DISPATCH_ORDER_UNPROVEN, code_base)),
+            WaveOrder::Refused => {}
         }
         let same = plan.resources.len() == prog.bindings.len()
             && plan.resources.iter().zip(&prog.bindings).enumerate().all(|(i, (r, b))| {
@@ -3518,7 +3655,7 @@ impl SeamCompute {
         let direct = launch_args.is_none();
         let launch = match launch_args {
             Some((buffer, offset)) => Launch::Indirect { buffer, offset },
-            None if start != [0, 0, 0] => Launch::Base { start, count: [groups[0].saturating_sub(start[0]), groups[1].saturating_sub(start[1]), groups[2].saturating_sub(start[2])] },
+            None if start != [0, 0, 0] => Launch::Base { start, count },
             None => Launch::Direct(groups),
         };
         if bindless {

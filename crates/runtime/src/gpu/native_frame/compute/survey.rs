@@ -108,6 +108,9 @@ impl SeamCompute {
             }
             *l = w & 0xFFFF;
         }
+        if partial_tg_en_without_counts(d.initiator, regs) {
+            out.push(Reason::own(refusal::PARTIAL_TG_EN_WITHOUT_COUNTS));
+        }
         match &prog {
             Some(p) => {
                 if local != p.object.local_size || regs.get(Space::Sh, REG_RSRC2) != p.rsrc2 {
@@ -121,9 +124,13 @@ impl SeamCompute {
         }
 
         // The launch.
-        let start = [regs.get(Space::Sh, REG_START_X), regs.get(Space::Sh, REG_START_X + 1), regs.get(Space::Sh, REG_START_X + 2)];
+        let start = if d.initiator & INITIATOR_FORCE_START_AT_000 != 0 { [0; 3] } else { [regs.get(Space::Sh, REG_START_X), regs.get(Space::Sh, REG_START_X + 1), regs.get(Space::Sh, REG_START_X + 2)] };
         match (d.groups, d.indirect) {
-            (Some(_), None) => {}
+            (Some(g), None) => {
+                if let Err(n) = direct_launch(g, start, d.initiator, local, self.gpu.max_group_count()) {
+                    out.push(Reason::own(n));
+                }
+            }
             (None, Some(r)) => {
                 if let Err(n) = cx.io.arena.locate(r) {
                     out.push(Reason::own(n));
@@ -132,7 +139,9 @@ impl SeamCompute {
                     out.push(Reason::with(refusal::INDIRECT_ARGS_UNRUN_WRITER, true, cx.unrun.roots_or_unknown(r)));
                     out.push(Reason::unknown("indirect_args_words"));
                 }
-                let _ = start;
+                if start != [0; 3] {
+                    out.push(Reason::own(refusal::INDIRECT_DISPATCH_START_OFFSET));
+                }
             }
             _ => out.push(Reason::own(refusal::PACKET_SHORT)),
         }
@@ -151,7 +160,7 @@ impl SeamCompute {
             }
         };
         let plan = &analysed.plan;
-        if at.queue == crate::gpu::GFX && analysed.order_matters {
+        if at.queue == crate::gpu::GFX && analysed.order == WaveOrder::Refused {
             out.push(Reason::own(refusal::GFX_DISPATCH_ORDER_UNPROVEN));
         }
         let Some(prog) = prog else {

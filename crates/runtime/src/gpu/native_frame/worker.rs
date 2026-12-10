@@ -238,14 +238,17 @@ impl Clearer {
     /// Presents the native image of a ticket: the live engine's copy of the display buffer, in GENERAL (blitted in place), ordered after the
     /// copy by the queue (`livepresent`). True: the swapchain took the frame.
     fn show(&mut self, t: &Ticket) -> bool {
-        let ok = vk::present::present(vk::present::Source::Image {
-            image: <avk::Image as avk::Handle>::from_raw(t.image),
-            format: avk::Format::from_raw(t.format),
-            layout: avk::ImageLayout::GENERAL,
-            width: t.width,
-            height: t.height,
-            hdr: false,
-        });
+        let ok = vk::present::present_with(
+            vk::present::Source::Image {
+                image: <avk::Image as avk::Handle>::from_raw(t.image),
+                format: avk::Format::from_raw(t.format),
+                layout: avk::ImageLayout::GENERAL,
+                width: t.width,
+                height: t.height,
+                hdr: false,
+            },
+            t.output,
+        );
         self.presents += 1;
         ok
     }

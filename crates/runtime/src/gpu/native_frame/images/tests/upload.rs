@@ -383,3 +383,112 @@ fn a_layer_over_non_resident_memory_is_named_and_a_resident_one_is_not() {
     assert_eq!(device_layer(&arena, base, layout, None, 1).unwrap_err(), name::IMAGE_GPU_WRITTEN_NONRESIDENT);
     assert!(device_layer(&arena, base, layout, None, 0).is_ok(), "layer 0 holds no non-resident byte");
 }
+
+/// A texture plan made as the depth twin of a colour format (`Made::Texture`, a depth format), `w` x `h`, `layers` layers, one level.
+fn twin_plan(s: &TextureSpec, format: vk::Format, w: u32, h: u32, layers: u32) -> Plan {
+    Plan { format, width: w, height: h, levels: 1, layers, view: None, depth: 1, ..plan_of(s) }
+}
+
+/// A saved record: `w` x `h` x `layers`, one level, `texel` bytes a texel, in `vkformat`.
+fn record(base: u64, vkformat: vk::Format, w: u32, h: u32, layers: u32, texel: u32) -> SavedTexels {
+    SavedTexels { base, vkformat: vkformat.as_raw(), width: w, height: h, layers, depth: 1, levels: 1, data: (0..w * h * layers * texel).map(|i| (i as u8) | 1).collect() }
+}
+
+/// What a plan takes from the arena: (names, layers done, level range, regions, staged bytes).
+fn take_first(arena: &WithTexels, p: &Plan, slice: u64) -> (Vec<String>, usize, Option<(u32, u32)>, usize, usize) {
+    let s = texture_spec(&view_tsharp(6, 1, 5, 3)).unwrap();
+    let mut layout = s.layout.clone().unwrap();
+    layout.slice_size = slice;
+    let (mut names, mut staging, mut regions) = (BTreeSet::new(), Vec::new(), Vec::new());
+    let (done, range) = first_upload_range(p, &layout, arena, &mut names, &mut staging, &mut regions);
+    (names.into_iter().collect(), done.len(), range, regions.len(), staging.len())
+}
+
+#[test]
+fn a_depth_twin_texture_picks_the_record_of_its_depth_family_in_the_pick_and_the_frame_start_rule() {
+    use crate::gpu::native_frame::issue::seam::fakes::OneRun;
+    use vk::Format as F;
+    let s = texture_spec(&view_tsharp(6, 1, 5, 3)).unwrap();
+    let base = s.t.base;
+    let slice = 1u64 << 12;
+    // (a record the arena names GPU contents: the pick; no hole of the save at the base: the frame-start rule.)
+    let picked = |texels: Vec<SavedTexels>| WithTexels { run: OneRun { base, bytes: Vec::new(), save_holes: vec![(GuestRange { base, len: 4 * slice }, "target_contents".to_string())] }, texels };
+    let start = |texels: Vec<SavedTexels>| WithTexels { run: OneRun { base, bytes: Vec::new(), save_holes: Vec::new() }, texels };
+    let rgba16f = record(base, F::R16G16B16A16_SFLOAT, 16, 8, 1, 8);
+    let r32x4 = record(base, F::R32_SFLOAT, 8, 4, 4, 4);
+    // (1) The RGBA16F record first, the R32 record of the plan's extent and four layers second: the D32 twin takes the second,
+    // four layers, level range (0, 0), no name; the record order does not matter.
+    let twin = twin_plan(&s, F::D32_SFLOAT, 8, 4, 4);
+    for order in [vec![rgba16f.clone(), r32x4.clone()], vec![r32x4.clone(), rgba16f.clone()]] {
+        let (names, done, range, regions, staged) = take_first(&picked(order), &twin, slice);
+        assert_eq!((names, done, range, regions), (Vec::<String>::new(), 4, Some((0, 0)), 4));
+        assert!(staged >= 8 * 4 * 4 * 4);
+    }
+    // D32 with stencil is the same family and the same record.
+    let (names, done, range, _, _) = take_first(&picked(vec![rgba16f.clone(), r32x4.clone()]), &twin_plan(&s, F::D32_SFLOAT_S8_UINT, 8, 4, 4), slice);
+    assert_eq!((names, done, range), (Vec::<String>::new(), 4, Some((0, 0))));
+    // A plan of fewer layers takes the first layers of the four-layer record (any layer prefix).
+    let (names, done, _, regions, _) = take_first(&picked(vec![rgba16f.clone(), r32x4.clone()]), &twin_plan(&s, F::D32_SFLOAT, 8, 4, 2), slice);
+    assert_eq!((names, done, regions), (Vec::<String>::new(), 2, 2));
+    // (2) The same through the frame-start rule: no save hole at the base, every byte outside the save (arena_gap alone): the
+    // record is the start contents, no name.
+    for order in [vec![rgba16f.clone(), r32x4.clone()], vec![r32x4.clone(), rgba16f.clone()]] {
+        let (names, done, range, regions, _) = take_first(&start(order), &twin, slice);
+        assert_eq!((names, done, range, regions), (Vec::<String>::new(), 4, Some((0, 0)), 4));
+    }
+    // (3) An R16_UNORM record and the D16 twin; the R32 record is not a D16 plane.
+    let r16 = record(base, F::R16_UNORM, 8, 4, 1, 2);
+    let d16 = twin_plan(&s, F::D16_UNORM, 8, 4, 1);
+    for arena in [picked(vec![rgba16f.clone(), r16.clone()]), start(vec![rgba16f.clone(), r16.clone()])] {
+        let (names, done, range, regions, _) = take_first(&arena, &d16, slice);
+        assert_eq!((names, done, range, regions), (Vec::<String>::new(), 1, Some((0, 0)), 1));
+    }
+    let r32x1 = record(base, F::R32_SFLOAT, 8, 4, 1, 4);
+    assert_eq!(take_first(&picked(vec![rgba16f.clone(), r32x1.clone()]), &d16, slice).1, 0);
+    // (4) Only the RGBA16F record: no fit, today's names (gpu_image_saved_spec_differs beside the hole of the read; arena_gap
+    // alone's companion in the frame-start rule).
+    let (names, done, _, regions, _) = take_first(&picked(vec![rgba16f.clone()]), &twin, slice);
+    assert_eq!((names, done, regions), (vec![name::GPU_IMAGE_SAVED_SPEC_DIFFERS.to_string(), hole::READ_BEFORE_WRITE.to_string()], 0, 0));
+    let (names, done, _, regions, _) = take_first(&start(vec![rgba16f.clone()]), &twin, slice);
+    assert_eq!((names, done, regions), (vec![hole::ARENA_GAP.to_string(), name::GPU_IMAGE_SAVED_SPEC_DIFFERS.to_string()], 0, 0));
+    // (6) A two-layer record for a four-layer twin: no fit, whatever its position.
+    let r32x2 = record(base, F::R32_SFLOAT, 8, 4, 2, 4);
+    for arena in [picked(vec![rgba16f.clone(), r32x2.clone()]), start(vec![r32x2.clone(), rgba16f.clone()])] {
+        let (names, done, _, regions, _) = take_first(&arena, &twin, slice);
+        assert!(names.contains(&name::GPU_IMAGE_SAVED_SPEC_DIFFERS.to_string()), "{names:?}");
+        assert_eq!((done, regions), (0, 0));
+    }
+    // A record of another extent is no fit either.
+    assert_eq!(take_first(&picked(vec![record(base, F::R32_SFLOAT, 16, 4, 4, 4)]), &twin, slice).1, 0);
+    // A record whose levels stop short of the level the view reads is no fit (`t.levels > last`): a plan reading level 1.
+    let two_levels = Plan { levels: 2, view: Some(ViewFill { lo: 0, hi: slice, base_level: 0, last_level: 1 }), ..twin_plan(&s, F::D32_SFLOAT, 8, 4, 4) };
+    assert_eq!(take_first(&picked(vec![r32x4.clone()]), &two_levels, slice).1, 0);
+}
+
+#[test]
+fn a_colour_texture_plan_still_takes_the_record_of_its_own_format_and_a_depth_plane_is_not_a_colour_record() {
+    use crate::gpu::native_frame::issue::seam::fakes::OneRun;
+    use vk::Format as F;
+    let s = texture_spec(&view_tsharp(6, 1, 5, 3)).unwrap();
+    let base = s.t.base;
+    let slice = 1u64 << 12;
+    let picked = |texels: Vec<SavedTexels>| WithTexels { run: OneRun { base, bytes: Vec::new(), save_holes: vec![(GuestRange { base, len: 4 * slice }, "target_contents".to_string())] }, texels };
+    let rgba16f = record(base, F::R16G16B16A16_SFLOAT, 16, 8, 1, 8);
+    let r32x4 = record(base, F::R32_SFLOAT, 8, 4, 4, 4);
+    // (5) Must change nothing: an R32_SFLOAT colour plan takes the R32 record through `saved_texels_fit`, the RGBA16F record
+    // first; and takes the RGBA16F record when that is its own format, the R32 record first.
+    let colour = twin_plan(&s, F::R32_SFLOAT, 8, 4, 4);
+    let (names, done, range, regions, _) = take_first(&picked(vec![rgba16f.clone(), r32x4.clone()]), &colour, slice);
+    assert_eq!((names, done, range, regions), (Vec::<String>::new(), 4, Some((0, 0)), 4));
+    let rgba = twin_plan(&s, F::R16G16B16A16_SFLOAT, 16, 8, 1);
+    let (names, done, range, regions, _) = take_first(&picked(vec![r32x4.clone(), rgba16f.clone()]), &rgba, slice);
+    assert_eq!((names, done, range, regions), (Vec::<String>::new(), 1, Some((0, 0)), 1));
+    // A colour plan of a format that is a depth family's colour class does not take a record by the depth test: a colour R16
+    // plan over only the R32 record has no fit.
+    assert_eq!(take_first(&picked(vec![r32x4.clone()]), &twin_plan(&s, F::R16_UNORM, 8, 4, 4), slice).1, 0);
+    // A depth image (`Made::Depth`) still takes its record as before.
+    let depth = Plan { made: Made::Depth, dcc_saved: true, ..twin_plan(&s, F::D32_SFLOAT, 8, 4, 4) };
+    let arena = WithTexels { run: OneRun { base, bytes: Vec::new(), save_holes: vec![(GuestRange { base, len: 4 * slice }, "target_depth".to_string())] }, texels: vec![rgba16f, r32x4] };
+    let (names, done, range, _, _) = take_first(&arena, &depth, slice);
+    assert_eq!((names, done, range), (Vec::<String>::new(), 4, Some((0, 0))));
+}

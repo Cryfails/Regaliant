@@ -69,8 +69,15 @@ struct Presenter {
     exclusive: Option<isize>,
     /// The swapchain is HDR10 (ST 2084 PQ, BT.2020): the title's display buffers hold HDR.
     hdr: bool,
-    /// The frames shown are HDR (the title's display buffers' format; the next swapchain's).
-    want_hdr: bool,
+    /// The swapchain colour space the frames shown need (the next swapchain's): `SRGB_NONLINEAR`, the title's HDR (`HDR10_ST2084_EXT`)
+    /// or a linear float word (`EXTENDED_SRGB_LINEAR_EXT`). Where the surface offers no format for it the swapchain is SDR.
+    want: vk::ColorSpaceKHR,
+    /// The swapchain is `EXTENDED_SRGB_LINEAR_EXT` (linear float): the overlays' boxes are sRGB-format images, which a blit decodes to
+    /// linear.
+    scrgb: bool,
+    /// The live present's output pass (`output`), made on first use; `output_failed` after an error.
+    output: Option<super::output::OutputPass>,
+    output_failed: bool,
     /// The frame watch (`framewatch`: one-frame flashes), made on first use.
     watch: Option<super::framewatch::Watch>,
     watch_failed: bool,
@@ -216,6 +223,8 @@ struct TextBox {
     h: u32,
     staging: Vec<(vk::Buffer, vk::DeviceMemory, *mut u8)>,
     key: Option<(u64, u32, bool)>,
+    /// The image is `B8G8R8A8_SRGB` (the swapchain is linear float: a blit decodes the box's sRGB values to linear), else `B8G8R8A8_UNORM`.
+    srgb: bool,
 }
 
 impl TextBox {
@@ -236,9 +245,9 @@ impl TextBox {
 /// Makes `boxed` an image of `w` x `h` with a staging buffer per presenter slot unless it is
 /// one (the other slots' frames finished first: they may still read the old one); false when it
 /// cannot be made (`what` names it in the warning).
-unsafe fn ensure_box(fences: &[vk::Fence], slot: usize, boxed: &mut Option<TextBox>, w: u32, h: u32, what: &str) -> bool {
+unsafe fn ensure_box(fences: &[vk::Fence], slot: usize, boxed: &mut Option<TextBox>, w: u32, h: u32, srgb: bool, what: &str) -> bool {
     let c = ctx();
-    if boxed.as_ref().is_some_and(|t| (t.w, t.h) == (w, h)) {
+    if boxed.as_ref().is_some_and(|t| (t.w, t.h, t.srgb) == (w, h, srgb)) {
         return true;
     }
     unsafe {
@@ -249,7 +258,7 @@ unsafe fn ensure_box(fences: &[vk::Fence], slot: usize, boxed: &mut Option<TextB
         }
         let ici = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
-            .format(vk::Format::B8G8R8A8_UNORM)
+            .format(if srgb { vk::Format::B8G8R8A8_SRGB } else { vk::Format::B8G8R8A8_UNORM })
             .extent(vk::Extent3D { width: w, height: h, depth: 1 })
             .mip_levels(1)
             .array_layers(1)
@@ -267,12 +276,12 @@ unsafe fn ensure_box(fences: &[vk::Fence], slot: usize, boxed: &mut Option<TextB
                 Ok(b) => staging.push(b),
                 Err(e) => {
                     crate::warn!("{what}: no staging buffer ({e})");
-                    TextBox { image, mem, w, h, staging, key: None }.destroy();
+                    TextBox { image, mem, w, h, staging, key: None, srgb }.destroy();
                     return false;
                 }
             }
         }
-        *boxed = Some(TextBox { image, mem, w, h, staging, key: None });
+        *boxed = Some(TextBox { image, mem, w, h, staging, key: None, srgb });
         true
     }
 }
@@ -326,7 +335,7 @@ unsafe fn draw_text_box(p: &mut Presenter, cmd: vk::CommandBuffer, slot: usize, 
         return;
     }
     unsafe {
-        if !ensure_box(&p.fences, slot, &mut p.text_box, w, h, "text box") {
+        if !ensure_box(&p.fences, slot, &mut p.text_box, w, h, p.scrgb, "text box") {
             if FAILED.lock().replace(((w, h), std::time::Instant::now())).is_none_or(|(s, _)| s != (w, h)) {
                 crate::warn!("text box: no image of {w}x{h} for it (tried again every 2 s)");
             }
@@ -374,7 +383,7 @@ unsafe fn draw_test_menu(p: &mut Presenter, cmd: vk::CommandBuffer, slot: usize,
     }
     let c = ctx();
     unsafe {
-        if !ensure_box(&p.fences, slot, &mut p.menu_panel, w, h, "test menu") {
+        if !ensure_box(&p.fences, slot, &mut p.menu_panel, w, h, p.scrgb, "test menu") {
             if FAILED.lock().replace(((w, h), std::time::Instant::now())).is_none_or(|(sz, _)| sz != (w, h)) {
                 crate::warn!("test menu: no image of {w}x{h} for it (tried again every 2 s)");
             }
@@ -407,7 +416,7 @@ unsafe fn draw_test_menu(p: &mut Presenter, cmd: vk::CommandBuffer, slot: usize,
         if fw == 0 || fh == 0 || fw > cw || fh > ch || fw > rw || fh > rh {
             return;
         }
-        if !ensure_box(&p.fences, slot, &mut p.menu_float, cw, ch, "test menu tooltip") {
+        if !ensure_box(&p.fences, slot, &mut p.menu_float, cw, ch, p.scrgb, "test menu tooltip") {
             return;
         }
         let t = p.menu_float.as_mut().unwrap();
@@ -440,7 +449,7 @@ unsafe fn draw_perf(p: &mut Presenter, cmd: vk::CommandBuffer, slot: usize, dst:
     }
     let c = ctx();
     unsafe {
-        if !ensure_box(&p.fences, slot, &mut p.perf_box, w, h, "performance overlay") {
+        if !ensure_box(&p.fences, slot, &mut p.perf_box, w, h, p.scrgb, "performance overlay") {
             if FAILED.lock().replace(((w, h), std::time::Instant::now())).is_none_or(|(s, _)| s != (w, h)) {
                 crate::warn!("performance overlay: no image of {w}x{h} for it (tried again every 2 s)");
             }
@@ -474,7 +483,7 @@ unsafe fn draw_shader_note(p: &mut Presenter, cmd: vk::CommandBuffer, slot: usiz
     }
     let c = ctx();
     unsafe {
-        if !ensure_box(&p.fences, slot, &mut p.shader_box, w, h, "shader notice") {
+        if !ensure_box(&p.fences, slot, &mut p.shader_box, w, h, p.scrgb, "shader notice") {
             if FAILED.lock().replace(((w, h), std::time::Instant::now())).is_none_or(|(s, _)| s != (w, h)) {
                 crate::warn!("shader notice: no image of {w}x{h} for it (tried again every 2 s)");
             }
@@ -504,7 +513,7 @@ unsafe fn draw_menu_note(p: &mut Presenter, cmd: vk::CommandBuffer, slot: usize,
     }
     let c = ctx();
     unsafe {
-        if !ensure_box(&p.fences, slot, &mut p.menu_box, w, h, "test menu notice") {
+        if !ensure_box(&p.fences, slot, &mut p.menu_box, w, h, p.scrgb, "test menu notice") {
             if FAILED.lock().replace(((w, h), std::time::Instant::now())).is_none_or(|(s, _)| s != (w, h)) {
                 crate::warn!("test menu: no image of {w}x{h} for its notice (tried again every 2 s)");
             }
@@ -549,6 +558,65 @@ pub enum Source {
     Pixels { data: Vec<u8>, width: u32, height: u32 },
 }
 
+/// How a frame is shown, from its display word's decision (`offscreen::Decision`): the swapchain colour space and what the output pass
+/// does first. The default is the SDR path (the values as they are, `SRGB_NONLINEAR`, no pass).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Output {
+    /// The swapchain colour space that shows the frame: `SRGB_NONLINEAR`, `HDR10_ST2084_EXT` or `EXTENDED_SRGB_LINEAR_EXT`.
+    pub space: vk::ColorSpaceKHR,
+    /// The output pass encodes the linear values with the sRGB transfer function first.
+    pub encode_srgb: bool,
+    /// The output pass swaps red and blue first (a B-first float word).
+    pub swap_rb: bool,
+}
+
+impl Default for Output {
+    fn default() -> Output {
+        Output::SDR
+    }
+}
+
+impl Output {
+    /// The frame as it is, in `SRGB_NONLINEAR`: no pass.
+    pub const SDR: Output = Output { space: vk::ColorSpaceKHR::SRGB_NONLINEAR, encode_srgb: false, swap_rb: false };
+
+    /// The output pass this asks for (none: the present does no extra work).
+    pub fn pass(self) -> super::output::Pass {
+        super::output::Pass { encode_srgb: self.encode_srgb, swap_rb: self.swap_rb }
+    }
+
+    /// The swapchain colour space to make for a frame shown under this output (`hdr`: the old path's flag for HDR10 frames).
+    pub fn wanted_space(self, hdr: bool) -> vk::ColorSpaceKHR {
+        if self.space == vk::ColorSpaceKHR::EXTENDED_SRGB_LINEAR_EXT {
+            self.space
+        } else if self.space == vk::ColorSpaceKHR::HDR10_ST2084_EXT || hdr {
+            vk::ColorSpaceKHR::HDR10_ST2084_EXT
+        } else {
+            vk::ColorSpaceKHR::SRGB_NONLINEAR
+        }
+    }
+}
+
+/// The swapchain format and colour space for `want` from what the surface lists: HDR10 in a 10-bit format, `EXTENDED_SRGB_LINEAR_EXT` in
+/// `R16G16B16A16_SFLOAT` (the formats the present builds for those spaces); `None` where the surface lists none (the SDR formats follow).
+/// `colorspaces`: the instance has `VK_EXT_swapchain_colorspace`.
+pub fn space_format(formats: &[vk::SurfaceFormatKHR], want: vk::ColorSpaceKHR, colorspaces: bool) -> Option<vk::SurfaceFormatKHR> {
+    if !colorspaces {
+        return None;
+    }
+    formats
+        .iter()
+        .find(|f| {
+            f.color_space == want
+                && match want {
+                    vk::ColorSpaceKHR::HDR10_ST2084_EXT => matches!(f.format, vk::Format::A2B10G10R10_UNORM_PACK32 | vk::Format::A2R10G10B10_UNORM_PACK32),
+                    vk::ColorSpaceKHR::EXTENDED_SRGB_LINEAR_EXT => f.format == vk::Format::R16G16B16A16_SFLOAT,
+                    _ => false,
+                }
+        })
+        .copied()
+}
+
 unsafe fn create_swapchain(p: &mut Presenter) -> Result<(), String> {
     let c = ctx();
     unsafe {
@@ -573,14 +641,12 @@ unsafe fn create_swapchain(p: &mut Presenter) -> Result<(), String> {
         let srgb_space = |f: &&vk::SurfaceFormatKHR| f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR;
         // The title's HDR output (PQ-encoded BT.2020 in 10:10:10:2 display buffers) goes to an
         // HDR10 swapchain as it is, where the display offers one.
-        let hdr10 = p.want_hdr && c.colorspaces;
-        let hdr_fmt = formats
-            .iter()
-            .find(|f| hdr10 && f.color_space == vk::ColorSpaceKHR::HDR10_ST2084_EXT && matches!(f.format, vk::Format::A2B10G10R10_UNORM_PACK32 | vk::Format::A2R10G10B10_UNORM_PACK32))
-            .copied();
-        if p.want_hdr && hdr_fmt.is_none() {
+        // A linear float word (`EXTENDED_SRGB_LINEAR_EXT`, Vulkan: "extended sRGB color space, encoded using a linear transfer function")
+        // goes to a float swapchain in that space where the display offers one.
+        let hdr_fmt = space_format(&formats, p.want, c.colorspaces);
+        if p.want != vk::ColorSpaceKHR::SRGB_NONLINEAR && hdr_fmt.is_none() {
             static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| crate::warn!("present: the frames are HDR but the display offers no HDR10 format: shown as SDR values"));
+            ONCE.call_once(|| crate::warn!("present: the frames need the {:?} colour space but the display offers no format for it: shown as SDR values", p.want));
         }
         let ten = std::env::var("DS_PRESENT_10BIT").is_ok_and(|v| v == "1");
         let fmt = hdr_fmt
@@ -663,6 +729,7 @@ unsafe fn create_swapchain(p: &mut Presenter) -> Result<(), String> {
         p.swapchain = sc;
         p.present_id = 0;
         p.hdr = fmt.color_space == vk::ColorSpaceKHR::HDR10_ST2084_EXT;
+        p.scrgb = fmt.color_space == vk::ColorSpaceKHR::EXTENDED_SRGB_LINEAR_EXT;
         if p.hdr {
             if let Some(m) = c.hdr_metadata.as_ref() {
                 // HDR10's usual mastering description (BT.2020 primaries, D65 white); the title's
@@ -990,7 +1057,10 @@ pub fn init(title: &str) -> Result<(), String> {
             sharpen_failed: false,
             exclusive: None,
             hdr: false,
-            want_hdr: false,
+            want: vk::ColorSpaceKHR::SRGB_NONLINEAR,
+            scrgb: false,
+            output: None,
+            output_failed: false,
             watch: None,
             watch_failed: false,
             text_box: None,
@@ -1025,8 +1095,15 @@ fn barrier(c: &super::Ctx, cmd: vk::CommandBuffer, img: vk::Image, old: vk::Imag
     }
 }
 
-/// Presents one frame. Returns false if presentation is not possible (minimized).
+/// Presents one frame as it is (the SDR path, or HDR10 for `Source::Image`'s `hdr`). Returns false if presentation is not possible (minimized).
 pub fn present(src: Source) -> bool {
+    present_with(src, Output::SDR)
+}
+
+/// Presents one frame under the display word's decision `out`: the swapchain is in `out.space` (made again when it changes), and the
+/// output pass runs first when `out` asks for it (`out.pass().needed()`; one extra blit and one dispatch of the shown size, none when it
+/// does not). Returns false if presentation is not possible (minimized, or the output pass could not be made: `present_output_failed`).
+pub fn present_with(src: Source, out: Output) -> bool {
     let c = ctx();
     let mut g = PRESENTER.lock();
     let Some(p) = g.as_mut() else {
@@ -1040,11 +1117,12 @@ pub fn present(src: Source) -> bool {
         return false;
     };
     unsafe {
-        // HDR frames from SDR ones or back (the title's display buffers' format): a new swapchain.
+        // Frames in another colour space (HDR10, linear float, or SDR again): a new swapchain.
         if let Source::Image { hdr, .. } = &src {
-            if *hdr != p.want_hdr {
-                p.want_hdr = *hdr;
-                crate::info!("present: the title's frames are {}", if *hdr { "HDR10" } else { "SDR" });
+            let want = out.wanted_space(*hdr);
+            if want != p.want {
+                p.want = want;
+                crate::info!("present: the title's frames are shown in {want:?}");
                 window::RESIZED.store(true, std::sync::atomic::Ordering::SeqCst);
             }
         }
@@ -1056,6 +1134,23 @@ pub fn present(src: Source) -> bool {
             if let Err(e) = create_swapchain(p) {
                 crate::debug!("swapchain recreate: {e}");
                 return false;
+            }
+        }
+        // The output pass (a word that needs the sRGB encode or the red-blue swap): its image at the shown size, made before this frame's
+        // fence is taken so that a pass that cannot be made leaves no recorded or reset work behind.
+        let pass = out.pass();
+        let mut pass_image: Option<(vk::Image, bool)> = None;
+        if pass.needed() {
+            if let Source::Image { width, height, .. } = &src {
+                match output_image(p, *width, *height) {
+                    Ok(i) => pass_image = Some(i),
+                    Err(e) => {
+                        static ONCE: std::sync::Once = std::sync::Once::new();
+                        ONCE.call_once(|| crate::warn!("present: no output pass ({e}): the frames that need it are not shown"));
+                        OUTPUT_FAILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        return false;
+                    }
+                }
             }
         }
         let f = p.frame % FRAMES;
@@ -1128,6 +1223,14 @@ pub fn present(src: Source) -> bool {
             barrier(c, cmd, half, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
             (from, from_layout, fw, fh) = (half, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, hw, hh);
             level += 1;
+        }
+        // The output pass: the frame blitted at its shown size into the pass's float image, encoded or swapped there in place, and
+        // that image is what goes on (to the sharpening, the frame watch and the window).
+        if let (Some((img, fresh)), Some(o)) = (pass_image, p.output.as_ref()) {
+            o.begin(cmd, fresh);
+            blit_to(c, cmd, from, from_layout, (0, 0, fw, fh), img, vk::ImageLayout::GENERAL, (0, 0, rw, rh));
+            o.record(cmd, pass);
+            (from, from_layout, fw, fh) = (img, vk::ImageLayout::GENERAL, rw, rh);
         }
         // The PC settings' sharpening: the frame blitted at its shown size, sharpened, blitted
         // to the window.
@@ -1293,6 +1396,48 @@ pub fn present(src: Source) -> bool {
     }
 }
 
+/// Frames not shown because the output pass could not be made (`present_output_failed`).
+static OUTPUT_FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The output pass's image for a `sw`x`sh` frame at the size it is shown (the pass and the image are made on the first frame that needs
+/// them; a size change waits for the frames in flight): (image, made now).
+unsafe fn output_image(p: &mut Presenter, sw: u32, sh: u32) -> Result<(vk::Image, bool), String> {
+    if p.output_failed {
+        return Err("it could not be made before".into());
+    }
+    let c = ctx();
+    let (rw, rh) = if crate::gpu::tune::present_fit() {
+        let (_, _, w, h) = fit(sw, sh, p.extent.width, p.extent.height);
+        (w, h)
+    } else {
+        (p.extent.width, p.extent.height)
+    };
+    unsafe {
+        if p.output.is_none() {
+            match super::output::OutputPass::new() {
+                Ok(o) => p.output = Some(o),
+                Err(e) => {
+                    p.output_failed = true;
+                    return Err(e);
+                }
+            }
+        }
+        let fences = p.fences.clone();
+        let r = p.output.as_mut().unwrap().ensure(rw, rh, || {
+            c.device.wait_for_fences(&fences, true, u64::MAX).ok();
+        });
+        if r.is_err() {
+            p.output_failed = true;
+        }
+        r
+    }
+}
+
+/// The frames the output pass could not be made for and so were not shown.
+pub fn output_failed_count() -> u64 {
+    OUTPUT_FAILED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Where a `sw`x`sh` frame goes in a `dw`x`dh` window (x, y, width, height):
 /// as large as fits with its aspect kept, centred; the whole window when the
 /// aspects differ by under 1%.
@@ -1453,7 +1598,58 @@ unsafe fn upload_pixels(p: &mut Presenter, cmd: vk::CommandBuffer, data: &[u8], 
 
 #[cfg(test)]
 mod tests {
-    use super::{LAST_US, fit, last_times, note_time};
+    use super::{LAST_US, Output, fit, last_times, note_time, space_format};
+    use ash::vk;
+
+    const S: vk::ColorSpaceKHR = vk::ColorSpaceKHR::SRGB_NONLINEAR;
+    const X: vk::ColorSpaceKHR = vk::ColorSpaceKHR::EXTENDED_SRGB_LINEAR_EXT;
+    const H: vk::ColorSpaceKHR = vk::ColorSpaceKHR::HDR10_ST2084_EXT;
+
+    fn fmt(format: vk::Format, color_space: vk::ColorSpaceKHR) -> vk::SurfaceFormatKHR {
+        vk::SurfaceFormatKHR { format, color_space }
+    }
+
+    #[test]
+    fn the_default_output_is_the_sdr_path_with_no_pass_and_wants_the_srgb_space() {
+        assert_eq!(Output::default(), Output::SDR);
+        assert!(!Output::SDR.pass().needed());
+        assert_eq!(Output::SDR.wanted_space(false), S);
+        // The old path's HDR flag still asks for HDR10 under the default output.
+        assert_eq!(Output::SDR.wanted_space(true), H);
+    }
+
+    #[test]
+    fn each_output_wants_its_colour_space_and_asks_for_the_pass_only_when_it_has_a_switch() {
+        for (output, space, pass) in [
+            (Output { space: S, encode_srgb: true, swap_rb: false }, S, true),
+            (Output { space: S, encode_srgb: true, swap_rb: true }, S, true),
+            (Output { space: X, encode_srgb: false, swap_rb: false }, X, false),
+            (Output { space: X, encode_srgb: false, swap_rb: true }, X, true),
+            (Output { space: H, encode_srgb: false, swap_rb: false }, H, false),
+        ] {
+            assert_eq!((output.wanted_space(false), output.pass().needed()), (space, pass), "{output:?}");
+        }
+        // The linear float space is not turned into HDR10 by the old flag.
+        assert_eq!(Output { space: X, encode_srgb: false, swap_rb: false }.wanted_space(true), X);
+    }
+
+    #[test]
+    fn the_swapchain_format_for_a_colour_space_comes_only_from_what_the_surface_lists() {
+        let sdr = [fmt(vk::Format::B8G8R8A8_UNORM, S)];
+        let both = [fmt(vk::Format::B8G8R8A8_UNORM, S), fmt(vk::Format::R16G16B16A16_SFLOAT, X), fmt(vk::Format::A2B10G10R10_UNORM_PACK32, H)];
+        assert_eq!(space_format(&sdr, H, true), None);
+        assert_eq!(space_format(&sdr, X, true), None);
+        assert_eq!(space_format(&both, H, true), Some(both[2]));
+        assert_eq!(space_format(&both, X, true), Some(both[1]));
+        assert_eq!(space_format(&both, S, true), None, "the SDR formats are chosen by the present's own order, not here");
+        // Without VK_EXT_swapchain_colorspace nothing beyond SDR is made, whatever is listed.
+        assert_eq!(space_format(&both, H, false), None);
+        assert_eq!(space_format(&both, X, false), None);
+        // A colour space listed with a format the present does not build is not made (HDR10 in 8 bits, scRGB in 10).
+        let odd = [fmt(vk::Format::B8G8R8A8_UNORM, H), fmt(vk::Format::A2B10G10R10_UNORM_PACK32, X)];
+        assert_eq!((space_format(&odd, H, true), space_format(&odd, X, true)), (None, None));
+        assert_eq!(space_format(&[fmt(vk::Format::A2R10G10B10_UNORM_PACK32, H)], H, true).map(|f| f.format), Some(vk::Format::A2R10G10B10_UNORM_PACK32));
+    }
 
     #[test]
     fn fit_keeps_the_frame_shape() {

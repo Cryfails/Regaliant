@@ -10,14 +10,21 @@
 //! Why a copy and not the game's own image: the copy is the picture as it was at the flip, whatever the worker's timing and whatever the
 //! next frame's draws do to the surface. Nothing is read back by the CPU.
 //!
+//! Output: the display word's decision (`offscreen::decide_noted`) rides with the ticket as `vk::present::Output` (the swapchain colour
+//! space and the output pass's two switches: the sRGB encode of a linear word, the red-blue swap of a B-first float word). The worker
+//! makes the swapchain in that space (`EXTENDED_SRGB_LINEAR_EXT` and `HDR10_ST2084_EXT` where the surface lists them, else the named
+//! fallbacks of the decision) and runs the output pass (`vk::output`) only when a switch is set: a word that needs neither (the twelve SDR
+//! words, an HDR10 word) presents with no extra work. Cost on the reader's flip path: the decision is a few compares; the device's colour
+//! spaces are asked (a lock and a clone of a short list) only for a word that is not plain SDR.
+//!
 //! Order (Vulkan, vkCmdPipelineBarrier2: the scopes are "applied to operations that occurred earlier in submission order", and
 //! queue submissions to one VkQueue start in order): the copy is in a batch the spine submits on the main queue before the sink is
 //! called (`Spine::at_flip` waits for the submit), and the worker's present is submitted to the same VkQueue after it; its barrier makes the copy's
 //! writes visible to the blit. A later copy into the same image waits for the earlier blit by the barrier before it.
 //!
 //! Refusals, by name and counted: `present_not_written` (no command wrote the display surface: the worker shows the last picture again),
-//! `display_transfer` (a format not in `DisplayLayout`, a size that differs, or a format word that does not decode for the image: named by the field, `display_transfer:<field>`, as
-//! `offscreen/display_word.rs` has it), `present_ring_failed` (the images could not be made, or the sizes changed too often), `present_no_command_buffer`.
+//! `display_transfer` (a format not in `DisplayLayout`, a size that differs, or a word the live present cannot carry: named by the field, `display_transfer:<field>`, as
+//! `offscreen/display_word.rs` has it; a word outside the twelve public ones is not a refusal: it is drawn by the image's own format and counted `display_word_unlisted`), `present_ring_failed` (the images could not be made, or the sizes changed too often), `present_no_command_buffer`.
 
 use crate::gpu::native_frame::hostlife::vk_lost;
 use super::effects::FlipInfo;
@@ -57,6 +64,9 @@ pub struct Ticket {
     pub height: u32,
     /// The ring index (0..`RING`).
     pub index: u8,
+    /// How the worker shows the image: the swapchain colour space and the output pass the display word's decision asks for
+    /// (`offscreen::Decision`). `Output::SDR` (the saved word's) is the image as it is, with no pass.
+    pub output: crate::gpu::vk::present::Output,
 }
 
 /// Images in the ring: the worker may still blit one while the next flip's copy fills another and a third waits.
@@ -76,12 +86,13 @@ static NO_CB: AtomicU64 = AtomicU64::new(0);
 pub fn row() -> String {
     let (presented, dropped) = (*super::present::totals())();
     format!(
-        "present_ticketed={} present_not_written={} display_transfer={} present_ring_failed={} present_no_command_buffer={} presented={presented} present_dropped={dropped} {}",
+        "present_ticketed={} present_not_written={} display_transfer={} present_ring_failed={} present_no_command_buffer={} presented={presented} {} present_dropped={dropped} {}",
         TICKETED.load(Ordering::Relaxed),
         NOT_WRITTEN.load(Ordering::Relaxed),
         TRANSFER.load(Ordering::Relaxed),
         RING_FAILED.load(Ordering::Relaxed),
         NO_CB.load(Ordering::Relaxed),
+        offscreen::note_tokens(),
         super::present::lost_tokens(super::present::lost_counts())
     )
 }
@@ -249,14 +260,17 @@ impl Presenter {
             NOT_WRITTEN.fetch_add(1, Ordering::Relaxed);
             return Err(name::PRESENT_NOT_WRITTEN);
         };
-        // A surface written, but its format or size is not the display's, or the word does not decode for it (the decision `final_copy`
-        // takes too, `offscreen::display_for`): a refused word is named by its field and counted under its own word, on the refusal path
-        // only. The SDR spaces are all a word needs unless it is HDR, so the device is asked only then.
+        // A surface written, but its format or size is not the display's, or the word cannot be shown for it (the decision `final_copy`
+        // takes too, `offscreen::decide_noted`): a refused word is named by its field and counted under its own word, on the refusal path
+        // only. The SDR spaces are all a word needs unless it is HDR or linear float, so the device is asked only then. A word outside the
+        // twelve public ones is drawn by the image's own format and counted (`display_word_unlisted` and the field notes), once per flip.
         let fits = (s.extent.width, s.extent.height, s.extent.depth) == (info.width, info.height, 1);
-        let decided = match offscreen::display_for(info.pixel_format, s.format, &[vk::ColorSpaceKHR::SRGB_NONLINEAR]) {
-            Err(offscreen::Field::HdrNotOffered) => offscreen::display_for(info.pixel_format, s.format, &self.ops.colour_spaces()),
-            other => other,
-        };
+        let (mut decided, mut notes) = offscreen::decide_noted(info.pixel_format, s.format, &[vk::ColorSpaceKHR::SRGB_NONLINEAR]);
+        if matches!(decided, Err(offscreen::Field::HdrNotOffered | offscreen::Field::HdrNotCarried)) || decided.is_ok_and(|d| d.encode_srgb) {
+            (decided, notes) = offscreen::decide_noted(info.pixel_format, s.format, &self.ops.colour_spaces());
+        }
+        // The live present carries every decision: the swapchain colour space and the output pass (the sRGB encode, the red-blue swap) go
+        // with the ticket to the worker, which makes the swapchain in that space and runs the pass only when the decision asks for it.
         if decided.is_err() || !fits || s.aspect != vk::ImageAspectFlags::COLOR {
             TRANSFER.fetch_add(1, Ordering::Relaxed);
             return Err(match decided {
@@ -270,6 +284,7 @@ impl Presenter {
                 Ok(_) => name::DISPLAY_TRANSFER,
             });
         }
+        offscreen::count_notes(notes);
         let ring = self.ring_for(s.format, info.width, info.height)?;
         let idx = self.next % RING;
         // The surface goes to the layout a copy reads (a barrier from its writes, outside a rendering instance), and then the copy.
@@ -286,7 +301,8 @@ impl Presenter {
         r.used[idx] = true;
         self.ops.copy(cb, s.image, r.images[idx], info.width, info.height, first);
         TICKETED.fetch_add(1, Ordering::Relaxed);
-        Ok(Ticket { image: r.images[idx].as_raw(), format: r.format.as_raw(), width: info.width, height: info.height, index: idx as u8 })
+        let output = decided.map_or(crate::gpu::vk::present::Output::SDR, |d| crate::gpu::vk::present::Output { space: d.space, encode_srgb: d.encode_srgb, swap_rb: d.swap_rb });
+        Ok(Ticket { image: r.images[idx].as_raw(), format: r.format.as_raw(), width: info.width, height: info.height, index: idx as u8, output })
     }
 }
 
@@ -422,10 +438,9 @@ mod tests {
         let good = surface(vk::Format::A2B10G10R10_UNORM_PACK32, 1280, 720);
         // The size differs.
         assert_eq!(p.prepare(Some(good), &info(1920, 1080, SDR), &mut rec, &leaf()), Err(name::DISPLAY_TRANSFER));
-        // The format is not a display format.
-        assert_eq!(p.prepare(Some(surface(vk::Format::R16G16B16A16_SFLOAT, 1280, 720)), &info(1280, 720, SDR), &mut rec, &leaf()), Err("display_transfer:image_format"));
-        // A display format of another layout than the word's (the SDR word names A2B10G10R10).
-        assert_eq!(p.prepare(Some(surface(vk::Format::R8G8B8A8_UNORM, 1280, 720)), &info(1280, 720, SDR), &mut rec, &leaf()), Err("display_transfer:image_format"));
+        // The format is not a display layout.
+        assert_eq!(p.prepare(Some(surface(vk::Format::R32_SFLOAT, 1280, 720)), &info(1280, 720, SDR), &mut rec, &leaf()), Err("display_transfer:image_format"));
+        assert_eq!(p.prepare(Some(surface(vk::Format::R8G8B8A8_SRGB, 1280, 720)), &info(1280, 720, SDR), &mut rec, &leaf()), Err("display_transfer:image_format"));
         // The format word is HDR and this device (the fake's default report) offers no HDR colour space: the named fallback.
         assert_eq!(p.prepare(Some(good), &info(1280, 720, HDR), &mut rec, &leaf()), Err("display_transfer:hdr_colour_space_not_offered"));
         assert!(log.0.lock().is_empty(), "nothing is made or recorded for a refusal");
@@ -468,45 +483,40 @@ mod tests {
     }
 
     #[test]
-    fn the_saved_word_passes_and_every_other_word_is_refused_by_its_field() {
+    fn the_saved_word_passes_and_a_word_outside_the_twelve_is_drawn_and_counted_not_refused() {
         let log = Arc::new(Log::default());
         let mut p = Presenter::new(Box::new(Ops(log.clone(), Mutex::new(0))));
         let mut rec = Rec(log.clone(), false);
         let s = surface(vk::Format::A2B10G10R10_UNORM_PACK32, 1280, 720);
-        // The made-up words are this test's own (the refused-word list is process-wide and the tests run side by side).
-        let low_part = 0x8100_0000_2200_0001u64;
-        let other_low = 0x8100_0000_2300_0000u64;
-        let other_high = 0x8000_0000_2200_0000u64;
-        let flags = 0x8101_0000_2200_0000u64;
-        let colour = 0x8100_0001_2200_0000u64;
-        let zero = 0u64;
-        for (word, want) in [
-            (HDR, "display_transfer:hdr_colour_space_not_offered"),
-            (low_part, "display_transfer:low"),
-            (other_low, "display_transfer:pixel_format"),
-            (other_high, "display_transfer:tag"),
-            (flags, "display_transfer:flags"),
-            (colour, "display_transfer:colour_space"),
-            (zero, "display_transfer:tag"),
-            (u64::MAX, "display_transfer:tag"),
-        ] {
-            assert_eq!(p.prepare(Some(s), &info(1280, 720, word), &mut rec, &leaf()), Err(want), "{word:#018x}");
-        }
-        assert!(log.0.lock().is_empty(), "nothing is made or recorded for a refusal");
-        // Each refused word is counted under its own word: twice for the low-part word, once for the others.
-        assert_eq!(p.prepare(Some(s), &info(1280, 720, low_part), &mut rec, &leaf()), Err("display_transfer:low"));
-        let seen = refused_words();
-        let count = |w: u64| seen.iter().find(|(x, _)| *x == w).map(|(_, n)| *n);
-        assert_eq!(count(low_part), Some(2));
-        assert!(seen.len() <= REFUSED_WORDS_MAX);
-        assert!(!seen.iter().any(|(w, _)| *w == SDR), "the saved word is never on the refused list");
-        // The saved word over the image of its own layout is copied; and over a layout the word does not name it is not.
+        // The saved word: copied, with no note (it must change nothing; the counters are process-wide and other tests count, so the
+        // decision's own notes are checked, not the totals).
         assert!(p.prepare(Some(s), &info(1280, 720, SDR), &mut rec, &leaf()).is_ok());
-        assert_eq!(p.prepare(Some(surface(vk::Format::B8G8R8A8_UNORM, 1280, 720)), &info(1280, 720, SDR), &mut rec, &leaf()), Err("display_transfer:image_format"));
-        assert_eq!(count(SDR), None, "a word refused only for its image is not on the refused-word list");
+        assert_eq!(offscreen::decide_noted(SDR, s.format, &[vk::ColorSpaceKHR::SRGB_NONLINEAR]).1, offscreen::Notes::NONE);
+        let before = offscreen::note_counts();
+        // Every word of the table and of the game's other table words is copied under its image's own format and counted by note.
+        for word in [0x8100_0000_2200_0001u64, 0x8100_0000_2300_0000, 0x8200_0000_2200_0000, 0x8101_0000_2200_0000, 0x8100_0001_2200_0000, 0x4800_0006_2200_0000, 0, u64::MAX] {
+            assert!(p.prepare(Some(s), &info(1280, 720, word), &mut rec, &leaf()).is_ok(), "{word:#018x}");
+        }
+        let after = offscreen::note_counts();
+        assert!(after[0] >= before[0] + 8, "display_word_unlisted counted per flip");
+        assert!(refused_words().iter().all(|(w, _)| *w != SDR), "the saved word is never on the refused list");
+        // HDR is still refused by its own name where the device offers no HDR10 colour space: nothing recorded for it.
+        let n = log.0.lock().len();
+        assert_eq!(p.prepare(Some(s), &info(1280, 720, HDR), &mut rec, &leaf()), Err("display_transfer:hdr_colour_space_not_offered"));
+        assert_eq!(log.0.lock().len(), n, "nothing is made or recorded for a refusal");
+        // A linear word is carried with the output pass's encode (no longer a refusal); a B-first linear float word with the swap too.
+        let lin = p.prepare(Some(s), &info(1280, 720, 0x8100_0006_2200_0000), &mut rec, &leaf()).unwrap();
+        assert_eq!((lin.output.space, lin.output.encode_srgb, lin.output.swap_rb), (vk::ColorSpaceKHR::SRGB_NONLINEAR, true, false));
+        let f16 = surface(vk::Format::R16G16B16A16_SFLOAT, 64, 64);
+        let lin_bgr = p.prepare(Some(f16), &info(64, 64, 0xC001_0006_0000_0000), &mut rec, &leaf()).unwrap();
+        assert_eq!((lin_bgr.output.space, lin_bgr.output.encode_srgb, lin_bgr.output.swap_rb), (vk::ColorSpaceKHR::SRGB_NONLINEAR, true, true));
+        // A float image under an unlisted word is plain SDR: copied (the image's own format).
+        assert!(p.prepare(Some(f16), &info(64, 64, 0x4800_0000_2200_0000), &mut rec, &leaf()).is_ok());
+        // The image's layout is the image's own: the saved word over another display layout is drawn and counted a mismatch.
+        assert!(p.prepare(Some(surface(vk::Format::B8G8R8A8_UNORM, 1280, 720)), &info(1280, 720, SDR), &mut rec, &leaf()).is_ok());
     }
 
-    /// A device that offers the HDR10 colour space: the HDR word is still refused, by the path that cannot carry it (named, not shown as SDR).
+    /// A device that offers the HDR10 colour space: the HDR word is carried in it.
     struct HdrOps(Ops);
 
     impl PresentOps for HdrOps {
@@ -522,14 +532,16 @@ mod tests {
     }
 
     #[test]
-    fn an_hdr_word_on_a_device_that_offers_hdr10_names_the_missing_carrier_and_the_live_path_agrees_with_the_final_copy() {
+    fn an_hdr_word_on_a_device_that_offers_hdr10_is_carried_in_that_colour_space_and_the_live_path_agrees_with_the_final_copy() {
         let log = Arc::new(Log::default());
         let mut p = Presenter::new(Box::new(HdrOps(Ops(log.clone(), Mutex::new(0)))));
         let mut rec = Rec(log.clone(), false);
         let s = surface(vk::Format::A2B10G10R10_UNORM_PACK32, 64, 64);
-        assert_eq!(p.prepare(Some(s), &info(64, 64, HDR), &mut rec, &leaf()), Err("display_transfer:hdr_not_carried"));
-        // Both paths take `offscreen::display_for`: for every word of a table, the live decision (the device's spaces) and the final copy's
-        // (the picture's) agree on the word's own fields, and differ only on the HDR word's device fallback.
+        let t = p.prepare(Some(s), &info(64, 64, HDR), &mut rec, &leaf()).unwrap();
+        assert_eq!(t.output, crate::gpu::vk::present::Output { space: vk::ColorSpaceKHR::HDR10_ST2084_EXT, encode_srgb: false, swap_rb: false });
+        assert!(!t.output.pass().needed(), "the PQ values go to the HDR10 swapchain as they are");
+        // Both paths take the one decision: for every word of a table, the live decision (the device's spaces) and the final copy's
+        // (the picture's) agree on the layout, and differ only on the HDR word's device fallback.
         let table = [SDR, HDR, 0x8100_0000_2200_0001, 0x8100_0000_2300_0000, 0x8000_0000_2200_0000, 0x8101_0000_2200_0000, 0x8100_0001_2200_0000, 0, u64::MAX];
         for word in table {
             for format in [vk::Format::A2B10G10R10_UNORM_PACK32, vk::Format::R8G8B8A8_UNORM] {
@@ -565,8 +577,8 @@ mod tests {
             // The trait default (before the surface was asked) and an SDR-only surface: the HDR word is not offered, as it was.
             ("no surface asked", None, [Err("display_transfer:hdr_colour_space_not_offered"), Ok(())]),
             ("sdr only", Some(spaces::from_query(Ok(&sdr_report))), [Err("display_transfer:hdr_colour_space_not_offered"), Ok(())]),
-            // An HDR10 surface: the colour space is offered, and the word is refused by the path that cannot carry it, by its own name.
-            ("sdr and hdr10", Some(spaces::from_query(Ok(&hdr_report))), [Err("display_transfer:hdr_not_carried"), Ok(())]),
+            // An HDR10 surface: the colour space is offered and the word is carried in it.
+            ("sdr and hdr10", Some(spaces::from_query(Ok(&hdr_report))), [Ok(()), Ok(())]),
             // A failed query: the named fallback, which is the SDR-only answer.
             ("query failed", Some(spaces::from_query(Err(vk::Result::ERROR_SURFACE_LOST_KHR))), [Err("display_transfer:hdr_colour_space_not_offered"), Ok(())]),
         ];
@@ -583,6 +595,82 @@ mod tests {
                 assert_eq!(got, want, "{what}, word {word:#018x}");
             }
         }
+    }
+
+    /// A device that offers exactly the colour spaces it is given (a made-up `vkGetPhysicalDeviceSurfaceFormatsKHR` answer).
+    struct OfferOps(Ops, Vec<vk::ColorSpaceKHR>);
+
+    impl PresentOps for OfferOps {
+        fn make(&self, format: vk::Format, w: u32, h: u32) -> Result<Vec<vk::Image>, String> {
+            self.0.make(format, w, h)
+        }
+        fn copy(&self, cb: vk::CommandBuffer, src: vk::Image, dst: vk::Image, w: u32, h: u32, first: bool) {
+            self.0.copy(cb, src, dst, w, h, first)
+        }
+        fn colour_spaces(&self) -> Vec<vk::ColorSpaceKHR> {
+            self.1.clone()
+        }
+    }
+
+    #[test]
+    fn each_of_the_twelve_words_gets_its_colour_space_and_pass_on_devices_that_offer_sdr_only_scrgb_hdr10_or_both() {
+        const S: vk::ColorSpaceKHR = vk::ColorSpaceKHR::SRGB_NONLINEAR;
+        const X: vk::ColorSpaceKHR = vk::ColorSpaceKHR::EXTENDED_SRGB_LINEAR_EXT;
+        const H: vk::ColorSpaceKHR = vk::ColorSpaceKHR::HDR10_ST2084_EXT;
+        type Shown = Result<(vk::ColorSpaceKHR, bool, bool), &'static str>;
+        let reports: [(&str, Vec<vk::ColorSpaceKHR>); 4] = [("sdr only", vec![S]), ("scrgb", vec![S, X]), ("hdr10", vec![S, H]), ("both", vec![S, H, X])];
+        let a2b10 = vk::Format::A2B10G10R10_UNORM_PACK32;
+        let a2r10 = vk::Format::A2R10G10B10_UNORM_PACK32;
+        let f16 = vk::Format::R16G16B16A16_SFLOAT;
+        let not_offered = Err("display_transfer:hdr_colour_space_not_offered");
+        let not_carried = Err("display_transfer:hdr_not_carried");
+        let all = |v: Shown| [v; 4];
+        // (word, the image it names, the answer on each report in the order above)
+        let table: [(u64, vk::Format, [Shown; 4]); 12] = [
+            (0x8000_0000_2200_0000, vk::Format::R8G8B8A8_UNORM, all(Ok((S, false, false)))),
+            (0x8000_0000_0000_0000, vk::Format::B8G8R8A8_UNORM, all(Ok((S, false, false)))),
+            (0x8100_0006_2200_0000, a2b10, all(Ok((S, true, false)))),
+            (0x8100_0006_0000_0000, a2r10, all(Ok((S, true, false)))),
+            (0x8100_0000_2200_0000, a2b10, all(Ok((S, false, false)))),
+            (0x8100_0000_0000_0000, a2r10, all(Ok((S, false, false)))),
+            (0x8100_0704_2200_0000, a2b10, [not_offered, not_offered, Ok((H, false, false)), Ok((H, false, false))]),
+            (0x8100_0704_0000_0000, a2r10, [not_offered, not_offered, Ok((H, false, false)), Ok((H, false, false))]),
+            (0xC001_0006_2200_0000, f16, [Ok((S, true, false)), Ok((X, false, false)), Ok((S, true, false)), Ok((X, false, false))]),
+            (0xC001_0006_0000_0000, f16, [Ok((S, true, true)), Ok((X, false, true)), Ok((S, true, true)), Ok((X, false, true))]),
+            (0xC001_0707_2200_0000, f16, [not_carried, Ok((X, false, false)), not_carried, Ok((X, false, false))]),
+            (0xC001_0707_0000_0000, f16, [not_carried, Ok((X, false, true)), not_carried, Ok((X, false, true))]),
+        ];
+        for (word, image, want) in table {
+            for ((what, offered), want) in reports.iter().zip(want) {
+                let log = Arc::new(Log::default());
+                let mut p = Presenter::new(Box::new(OfferOps(Ops(log.clone(), Mutex::new(0)), offered.clone())));
+                let mut rec = Rec(log.clone(), false);
+                let got = p.prepare(Some(surface(image, 64, 64)), &info(64, 64, word), &mut rec, &leaf()).map(|t| (t.output.space, t.output.encode_srgb, t.output.swap_rb));
+                assert_eq!(got, want, "{what}, word {word:#018x}");
+                if let Ok(t) = p.prepare(Some(surface(image, 64, 64)), &info(64, 64, word), &mut rec, &leaf()) {
+                    // The pass is asked for exactly when the encode or the swap is; the SDR words are the image as it is.
+                    assert_eq!(t.output.pass().needed(), t.output.encode_srgb || t.output.swap_rb);
+                    if (word >> 32) as u16 == 0 || word == 0x8000_0000_2200_0000 {
+                        assert_eq!(t.output, crate::gpu::vk::present::Output::SDR, "{word:#018x} must change nothing");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_ring_images_and_the_recorded_work_of_an_sdr_word_do_not_depend_on_the_device_offer() {
+        // Must change nothing: the same log (one ring, one use, one copy) on every report, and no pass.
+        let mut logs = Vec::new();
+        for offered in [vec![vk::ColorSpaceKHR::SRGB_NONLINEAR], vec![vk::ColorSpaceKHR::SRGB_NONLINEAR, vk::ColorSpaceKHR::HDR10_ST2084_EXT, vk::ColorSpaceKHR::EXTENDED_SRGB_LINEAR_EXT]] {
+            let log = Arc::new(Log::default());
+            let mut p = Presenter::new(Box::new(OfferOps(Ops(log.clone(), Mutex::new(0)), offered)));
+            let t = p.prepare(Some(surface(vk::Format::A2B10G10R10_UNORM_PACK32, 64, 64)), &info(64, 64, SDR), &mut Rec(log.clone(), false), &leaf()).unwrap();
+            assert_eq!(t.output, crate::gpu::vk::present::Output::SDR);
+            logs.push(log.0.lock().clone());
+        }
+        assert_eq!(logs[0], logs[1]);
+        assert_eq!(logs[0].len(), 3, "make, use, copy: nothing for an output pass in the ticket's batch");
     }
 
     #[test]

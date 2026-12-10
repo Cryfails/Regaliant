@@ -6,9 +6,9 @@
 //! it back through the recorder (the same read back the final copy of a drawn display buffer takes).
 //!
 //! The display format word (`meta.txt frame.<i>.display`, the video-out pixel format as the title set it) is decoded by field in
-//! [`display_word`] (sources and refusals named there): the layout it names must be the image's, and the transfer decides whether the
-//! buffer holds the values the display shows, so the conversion to the PNG is the format's own channel scaling and nothing else. A
-//! value of a field that no source defines is the hole `display_transfer:<field>`, not a guess.
+//! [`display_word`] (the twelve public words and what shows each, named there): the buffer's layout is the image's own format, the word's
+//! transfer decides whether the values are shown as they are, encoded by the output pass (a linear word: [`display_rgba8_with`]) or
+//! carried to an HDR colour space. A word outside the twelve is drawn by its image's own format and counted, not refused.
 
 use crate::gpu::native_frame::hostlife::vk_lost;
 use super::images::SharedPlacer;
@@ -18,7 +18,7 @@ use crate::gpu::vk::ctx;
 use ash::vk;
 
 mod display_word;
-pub use display_word::{decode, decode_sdk32, Decoded, Field, Transfer};
+pub use display_word::{count as count_notes, note_counts, decide, decide_noted, decode, decode_sdk32, note_tokens, Decision, Decoded, Field, Notes, Transfer, Word};
 
 /// The channel order of a display buffer's pixels as the device holds them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,15 +29,26 @@ pub enum DisplayLayout {
     A2R10G10B10,
     Rgba8,
     Bgra8,
+    /// `R16G16B16A16_SFLOAT`: four half floats, red first.
+    Rgba16F,
 }
 
 impl DisplayLayout {
+    /// Bytes of one pixel in the device's image.
+    pub fn bytes_per_pixel(self) -> u64 {
+        match self {
+            DisplayLayout::Rgba16F => 8,
+            _ => 4,
+        }
+    }
+
     pub fn of(format: vk::Format) -> Option<DisplayLayout> {
         Some(match format {
             vk::Format::A2B10G10R10_UNORM_PACK32 => DisplayLayout::A2B10G10R10,
             vk::Format::A2R10G10B10_UNORM_PACK32 => DisplayLayout::A2R10G10B10,
             vk::Format::R8G8B8A8_UNORM => DisplayLayout::Rgba8,
             vk::Format::B8G8R8A8_UNORM => DisplayLayout::Bgra8,
+            vk::Format::R16G16B16A16_SFLOAT => DisplayLayout::Rgba16F,
             _ => return None,
         })
     }
@@ -48,14 +59,15 @@ impl DisplayLayout {
             DisplayLayout::A2R10G10B10 => vk::Format::A2R10G10B10_UNORM_PACK32,
             DisplayLayout::Rgba8 => vk::Format::R8G8B8A8_UNORM,
             DisplayLayout::Bgra8 => vk::Format::B8G8R8A8_UNORM,
+            DisplayLayout::Rgba16F => vk::Format::R16G16B16A16_SFLOAT,
         }
     }
 }
 
 /// Whether a display buffer of image format `image` shows under the format word `word` on a device that offers the swapchain colour
-/// spaces `offered`: the word is decoded by field ([`display_word`]: every field value has its source or is refused by the field's
-/// name, `display_transfer:<field>`), the image's layout must be the one the word names, an SDR word is shown as it is and an HDR one
-/// only where the device offers `HDR10_ST2084_EXT`. The one decision of the live present and the final copy.
+/// spaces `offered`, and its layout: the one decision of the live present and the final copy ([`display_word::decide`]: the image's own
+/// layout, an SDR word shown as it is, a linear word encoded by the output pass, an HDR word only where the device offers its colour
+/// space).
 pub fn display_for(word: u64, image: vk::Format, offered: &[vk::ColorSpaceKHR]) -> Result<DisplayLayout, Field> {
     display_word::decide(word, image, offered).map(|d| d.layout)
 }
@@ -68,19 +80,63 @@ fn to8(v: u32) -> u8 {
     ((v * 255 + 511) / 1023) as u8
 }
 
-/// The picture of a display buffer: RGBA8 from the device's bytes (4 bytes a pixel, row after row, no padding),
-/// alpha opaque (a display has none).
+/// A half float (IEEE 754 binary16) as an f32.
+fn f16_to_f32(h: u16) -> f32 {
+    let (sign, exp, frac) = ((h >> 15) as u32, ((h >> 10) & 0x1F) as i32, (h & 0x3FF) as u32);
+    let v = match exp {
+        0 => frac as f32 * (1.0 / 16384.0 / 1024.0), // subnormal: frac * 2^-24
+        31 if frac == 0 => f32::INFINITY,
+        31 => f32::NAN,
+        e => (1.0 + frac as f32 / 1024.0) * 2f32.powi(e - 15),
+    };
+    if sign == 1 { -v } else { v }
+}
+
+/// The sRGB transfer function (IEC 61966-2-1, the encode): linear [0,1] to sRGB-encoded [0,1].
+fn srgb_encode(l: f32) -> f32 {
+    if l <= 0.003_130_8 { 12.92 * l } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 }
+}
+
+/// One float channel as a byte: clamped to [0,1] (NaN is 0), encoded by the sRGB function when `encode_srgb`, scaled and rounded.
+fn float_to8(v: f32, encode_srgb: bool) -> u8 {
+    let c = if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) };
+    let c = if encode_srgb { srgb_encode(c) } else { c };
+    (c * 255.0 + 0.5) as u8
+}
+
+/// The picture of a display buffer: RGBA8 from the device's bytes (`bytes_per_pixel` a pixel, row after row, no padding),
+/// alpha opaque (a display has none). The values are shown as they are.
 pub fn display_rgba8(layout: DisplayLayout, raw: &[u8], width: u32, height: u32) -> Vec<u8> {
+    display_rgba8_with(layout, raw, width, height, false, false)
+}
+
+/// [`display_rgba8`] with what the decision asks of the output pass: `encode_srgb` encodes each channel with the sRGB transfer function
+/// (a linear word), `swap_rb` shows red and blue exchanged (a B-first float word). Cost: per pixel on the CPU, only in the final copy
+/// of a saved frame (no window); the live present has no such work.
+pub fn display_rgba8_with(layout: DisplayLayout, raw: &[u8], width: u32, height: u32, encode_srgb: bool, swap_rb: bool) -> Vec<u8> {
     let n = width as usize * height as usize;
     let mut out = Vec::with_capacity(4 * n);
-    for px in raw.chunks_exact(4).take(n) {
-        let w = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
-        match layout {
-            DisplayLayout::A2B10G10R10 => out.extend_from_slice(&[to8(w & 0x3FF), to8((w >> 10) & 0x3FF), to8((w >> 20) & 0x3FF), 255]),
-            DisplayLayout::A2R10G10B10 => out.extend_from_slice(&[to8((w >> 20) & 0x3FF), to8((w >> 10) & 0x3FF), to8(w & 0x3FF), 255]),
-            DisplayLayout::Rgba8 => out.extend_from_slice(&[px[0], px[1], px[2], 255]),
-            DisplayLayout::Bgra8 => out.extend_from_slice(&[px[2], px[1], px[0], 255]),
-        }
+    let enc = |v: u8| if encode_srgb { (srgb_encode(v as f32 / 255.0) * 255.0 + 0.5) as u8 } else { v };
+    let enc10 = |v: u32| if encode_srgb { (srgb_encode(v as f32 / 1023.0) * 255.0 + 0.5) as u8 } else { to8(v) };
+    let swap = |[r, g, b, a]: [u8; 4]| if swap_rb { [b, g, r, a] } else { [r, g, b, a] };
+    let bpp = layout.bytes_per_pixel() as usize;
+    for px in raw.chunks_exact(bpp).take(n) {
+        let rgba = match layout {
+            DisplayLayout::Rgba16F => {
+                let ch = |i: usize| float_to8(f16_to_f32(u16::from_le_bytes([px[2 * i], px[2 * i + 1]])), encode_srgb);
+                [ch(0), ch(1), ch(2), 255]
+            }
+            _ => {
+                let w = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
+                match layout {
+                    DisplayLayout::A2B10G10R10 => [enc10(w & 0x3FF), enc10((w >> 10) & 0x3FF), enc10((w >> 20) & 0x3FF), 255],
+                    DisplayLayout::A2R10G10B10 => [enc10((w >> 20) & 0x3FF), enc10((w >> 10) & 0x3FF), enc10(w & 0x3FF), 255],
+                    DisplayLayout::Rgba8 => [enc(px[0]), enc(px[1]), enc(px[2]), 255],
+                    _ => [enc(px[2]), enc(px[1]), enc(px[0]), 255],
+                }
+            }
+        };
+        out.extend_from_slice(&swap(rgba));
     }
     out
 }
@@ -106,6 +162,8 @@ pub fn pattern_bytes(layout: DisplayLayout, x: u32, y: u32) -> [u8; 4] {
         DisplayLayout::A2R10G10B10 => (3u32 << 30 | ten(r) << 20 | ten(g) << 10 | ten(b)).to_le_bytes(),
         DisplayLayout::Rgba8 => [r, g, b, 255],
         DisplayLayout::Bgra8 => [b, g, r, 255],
+        // (Never the hole pattern's layout; a half float pixel is 8 bytes, which this 4 byte form cannot hold.)
+        DisplayLayout::Rgba16F => unreachable!("the hole pattern is drawn in a 4 byte layout"),
     }
 }
 
@@ -115,6 +173,9 @@ pub fn pattern_bytes(layout: DisplayLayout, x: u32, y: u32) -> [u8; 4] {
 pub fn pattern_picture(rec: &mut VkRecorder, width: u32, height: u32, layout: DisplayLayout) -> Result<Vec<u8>, String> {
     use super::issue::seam::{Recorder, Use};
     let c = ctx();
+    if layout.bytes_per_pixel() != 4 {
+        return Err(format!("the hole pattern has no {layout:?} form"));
+    }
     let bytes = 4 * width as u64 * height as u64;
     unsafe {
         let ici = vk::ImageCreateInfo::default()
@@ -211,14 +272,70 @@ mod tests {
     }
 
     #[test]
-    fn the_words_layout_is_cross_checked_against_the_images_layout() {
+    fn the_layout_is_the_images_own_and_only_a_format_outside_the_layouts_is_refused() {
         let sdr = 0x8100_0000_2200_0000;
-        for other in [vk::Format::A2R10G10B10_UNORM_PACK32, vk::Format::R8G8B8A8_UNORM, vk::Format::B8G8R8A8_UNORM, vk::Format::R16G16B16A16_SFLOAT, vk::Format::UNDEFINED] {
-            assert_eq!(display_for(sdr, other, &PICTURE_SPACES), Err(Field::ImageFormat), "{other:?}");
+        for other in [vk::Format::A2R10G10B10_UNORM_PACK32, vk::Format::R8G8B8A8_UNORM, vk::Format::B8G8R8A8_UNORM, vk::Format::R16G16B16A16_SFLOAT] {
+            assert_eq!(display_for(sdr, other, &PICTURE_SPACES).map(|l| l.format()), Ok(other), "{other:?}");
         }
-        // Another word is refused by its field whatever the image is.
+        assert_eq!(display_for(sdr, vk::Format::UNDEFINED, &PICTURE_SPACES), Err(Field::ImageFormat));
+        // Any other word is drawn by the image's format too.
         for word in [0x8100_0000_2200_0001u64, 0x8100_0000_2300_0000, 0x8100_0000_0000_0000, 0x8000_0000_2200_0000, 0, u64::MAX] {
-            assert!(display_for(word, vk::Format::A2B10G10R10_UNORM_PACK32, &PICTURE_SPACES).is_err(), "{word:#018x}");
+            assert!(display_for(word, vk::Format::A2B10G10R10_UNORM_PACK32, &PICTURE_SPACES).is_ok(), "{word:#018x}");
+        }
+    }
+
+    fn halves(v: [f32; 4]) -> Vec<u8> {
+        // The test's own encoder for the values it uses (exact halves: 0, 0.25, 0.5, 1, 2, -1).
+        let h = |x: f32| -> u16 {
+            match x {
+                0.0 => 0x0000,
+                0.25 => 0x3400,
+                0.5 => 0x3800,
+                1.0 => 0x3C00,
+                2.0 => 0x4000,
+                -1.0 => 0xBC00,
+                _ => panic!("no half for {x}"),
+            }
+        };
+        v.iter().flat_map(|&x| h(x).to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn half_float_pixels_are_scaled_clamped_and_the_swizzle_exchanges_red_and_blue() {
+        assert_eq!(DisplayLayout::Rgba16F.bytes_per_pixel(), 8);
+        assert_eq!(DisplayLayout::of(vk::Format::R16G16B16A16_SFLOAT), Some(DisplayLayout::Rgba16F));
+        assert_eq!(f16_to_f32(0x3C00), 1.0);
+        assert_eq!(f16_to_f32(0x3800), 0.5);
+        assert_eq!(f16_to_f32(0xBC00), -1.0);
+        assert_eq!(f16_to_f32(0x0001), 2f32.powi(-24), "the smallest subnormal");
+        assert!(f16_to_f32(0x7C00).is_infinite() && f16_to_f32(0x7E00).is_nan());
+        let raw = halves([1.0, 0.5, 0.0, 1.0]);
+        assert_eq!(display_rgba8(DisplayLayout::Rgba16F, &raw, 1, 1), vec![255, 128, 0, 255]);
+        // Out of range values are clamped (2 is white, -1 black).
+        assert_eq!(display_rgba8(DisplayLayout::Rgba16F, &halves([2.0, -1.0, 0.0, 0.0]), 1, 1), vec![255, 0, 0, 255]);
+        // The B-first word's swizzle.
+        assert_eq!(display_rgba8_with(DisplayLayout::Rgba16F, &raw, 1, 1, false, true), vec![0, 128, 255, 255]);
+    }
+
+    #[test]
+    fn a_linear_word_is_encoded_by_the_srgb_function_in_every_layout_and_the_plain_path_changes_nothing() {
+        // sRGB encode (IEC 61966-2-1): 0 -> 0, 1 -> 1, 0.25 linear -> 0.5370 (137), 0.5 linear -> 0.7354 (188), 0.002 linear -> 12.92 * 0.002 (7 / 255 = 0.0275... rounds to 7).
+        let f = halves([0.25, 0.5, 1.0, 1.0]);
+        assert_eq!(display_rgba8_with(DisplayLayout::Rgba16F, &f, 1, 1, true, false), vec![137, 188, 255, 255]);
+        assert_eq!(display_rgba8_with(DisplayLayout::Rgba16F, &f, 1, 1, false, false), display_rgba8(DisplayLayout::Rgba16F, &f, 1, 1));
+        // 8-bit: 64/255 = 0.251 linear -> 137; 0 and 255 stay.
+        assert_eq!(display_rgba8_with(DisplayLayout::Rgba8, &[64, 0, 255, 9], 1, 1, true, false), vec![137, 0, 255, 255]);
+        assert_eq!(display_rgba8_with(DisplayLayout::Bgra8, &[64, 0, 255, 9], 1, 1, true, false), vec![255, 0, 137, 255]);
+        // 10-bit: red 1023 stays, 0 stays, 256/1023 = 0.2503 linear -> 137.
+        let w: u32 = 3 << 30 | 0 << 20 | 256 << 10 | 1023;
+        assert_eq!(display_rgba8_with(DisplayLayout::A2B10G10R10, &w.to_le_bytes(), 1, 1, true, false), vec![255, 137, 0, 255]);
+        assert_eq!(display_rgba8_with(DisplayLayout::A2B10G10R10, &w.to_le_bytes(), 1, 1, false, false), display_rgba8(DisplayLayout::A2B10G10R10, &w.to_le_bytes(), 1, 1));
+        // The encode is monotone over the whole range of a byte.
+        let mut last = 0;
+        for v in 0..=255u8 {
+            let e = display_rgba8_with(DisplayLayout::Rgba8, &[v, v, v, 0], 1, 1, true, false)[0];
+            assert!(e >= last && e >= v, "{v}");
+            last = e;
         }
     }
 

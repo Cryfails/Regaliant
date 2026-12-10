@@ -10,8 +10,16 @@
 //! * RDNA 2 ISA, 6.2.2 "Instruction Outputs": "Output modifiers are not compatible with output denormals: if output denormals are
 //!   enabled, then output modifiers are ignored. If output denormals are disabled, then the output modifier is applied and denormals are
 //!   flushed to zero. Output modifiers are not IEEE compatible: -0 is flushed to +0. Output modifiers are ignored if the IEEE mode bit is
-//!   set to 1." Whether "output modifiers" includes the CLAMP bit is not stated there (it names CLAMP after OMOD, "Optionally"): a CLAMP
-//!   where the result's output denormals are enabled is refused by name (`CLAMP_UNSTATED`).
+//!   set to 1." The sentence names the output modifiers; the ISA names the CLAMP bit apart from them (3.5 and 6.5 "ALU Clamp Bit Usage":
+//!   "For floating point operations, it clamps the result to the range: [0.0, 1.0]", with no condition on the denormal mode), and LLVM
+//!   ignores only OMOD under output denormals (SIFoldOperands isOMod: "If output denormals are enabled, omod is ignored."; its clamp
+//!   folding has no such check). So CLAMP is applied whatever the output-denormal mode, and the module counts the instructions that
+//!   have it with output denormals on (census row `clamp_with_out_denorm`, carried in the module's marker).
+//! * RDNA 2 ISA 5.8 "Access Instructions" (Table 15, Table 16): `SIMM16 = {size[4:0], offset[4:0], hwRegId[5:0]}; offset is 0..31, size
+//!   is 1..32`, `D.u32 = hardware_reg[id][offset+size-1:offset]`; hardware register id 1 is MODE. The five size bits hold size - 1 (the ISA
+//!   says "size is 1..32" in five bits; LLVM's gfx10 `gfx10_sopk` test shows it: `hwreg(52, 8, 3)` encodes 0x1234, whose bits 15:11 are 2,
+//!   and `hwreg(HW_REG_TBA_HI, 7, 25)` encodes 0xc1d1, whose bits 15:11 are 24). `s_getreg_b32` of MODE returns the program's static MODE
+//!   word (below); an `s_setreg` that writes the value already in force is no change.
 //! * Mesa `src/amd/registers` gfx10.json and gfx103.json, the `*_PGM_RSRC1` rows: FLOAT_MODE [19:12], DX10_CLAMP [21], IEEE_MODE [23] in
 //!   every stage; FP16_OVFL [26] compute, [29] pixel, [31] vertex and geometry (the two tables agree for every float field).
 //! * Vulkan, "Precision and Operation of SPIR-V Instructions" (Environment for SPIR-V): a module with no denorm mode gives denormals that
@@ -50,12 +58,14 @@ pub mod refusal {
     pub const FP16_OVFL_1: &str = "fp16_ovfl_1";
     /// f32 denormals preserved (FP_DENORM 3) with an instruction that flushes whatever the mode says (v_mad_f32, v_rcp_f32, v_rsq_f32).
     pub const FLUSH_OP_IN_PRESERVE: &str = "float_flush_op_in_preserve_mode";
-    /// A CLAMP on a result whose output denormals are enabled: the ISA does not say whether the clamp is then ignored.
-    pub const CLAMP_UNSTATED: &str = "clamp_mode_unstated";
+    /// The census row `clamp_with_out_denorm` (a count, never a refusal): the instructions with the CLAMP bit whose result's output denormals are
+    /// enabled; CLAMP is applied there as everywhere (RDNA 2 ISA 6.5).
+    pub const CLAMP_WITH_OUT_DENORM: &str = "clamp_with_out_denorm";
     /// A program that changes MODE (s_round_mode, s_denorm_mode to another value, any s_setreg of MODE): Vulkan's float controls are per module.
     pub const MODE_CHANGED: &str = "mode_changed_in_program";
-    /// An s_getreg_b32 of MODE: the SIMM16 size field's encoding is not proven by the guides (they print "size is 1..32" in five bits).
-    pub const MODE_GETREG: &str = "mode_getreg_unproven";
+    /// An s_getreg_b32 or s_setreg of MODE whose field runs past bit 31 (offset + size > 32): the ISA's `hardware_reg[id][offset+size-1:offset]`
+    /// names bits the 32-bit register does not have.
+    pub const HWREG_PAST_BIT_31: &str = "hwreg_field_past_bit_31";
     /// The program's object header has no RSRC1 of its stage (store build).
     pub const HEADER_MISSING: &str = "float_mode_header_missing";
     /// The device offers no rounding mode the module asks for (module load).
@@ -151,6 +161,14 @@ impl FloatMode {
         }
     }
 
+    /// The MODE register (RDNA 2 ISA 3.5, Table 4) as the program holds it, which no instruction of a translated program changes (every change is
+    /// `mode_changed_in_program`): FP_ROUND [3:0] and FP_DENORM [7:4] (`mode`), DX10_CLAMP 8, IEEE 9, FP16_OVFL 23. Every other bit (LOD_CLAMPED 10,
+    /// DEBUG 11, EXCP_EN 20:12, DISABLE_PERF 27, the reserved ones) is 0: the translation has no effect from them and the program, which cannot
+    /// change MODE, has nothing of its own in them (owner G391 best-evidence rule, PS5-gate shader answers 3).
+    pub fn mode_register(&self) -> u32 {
+        u32::from(self.mode) | u32::from(self.dx10_clamp) << 8 | u32::from(self.ieee) << 9 | u32::from(self.fp16_ovfl) << 23
+    }
+
     /// The MODE register's value at launch for the bits this mechanism knows: FP_ROUND and FP_DENORM (what s_round_mode and s_denorm_mode set).
     fn round_bits(&self) -> u32 {
         u32::from(self.mode & 0xF)
@@ -170,10 +188,59 @@ impl FloatMode {
     }
 }
 
+/// The hardware register id of MODE (RDNA 2 ISA 5.8, Table 16).
+pub const HWREG_MODE: u8 = 1;
+
+/// The SIMM16 of `s_getreg_b32`, `s_setreg_b32` and `s_setreg_imm32_b32` (RDNA 2 ISA 5.8: `SIMM16 = {size[4:0], offset[4:0], hwRegId[5:0]}`):
+/// the register id, the first bit and the width in bits. The size field holds size - 1 (LLVM `gfx10_sopk`: `hwreg(52, 8, 3)` is 0x1234).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HwReg {
+    /// SIMM16[5:0].
+    pub id: u8,
+    /// SIMM16[10:6], 0..31.
+    pub offset: u8,
+    /// SIMM16[15:11] + 1, 1..32.
+    pub size: u8,
+}
+
+impl HwReg {
+    pub fn decode(simm16: u16) -> HwReg {
+        HwReg { id: (simm16 & 0x3F) as u8, offset: (simm16 >> 6 & 0x1F) as u8, size: (simm16 >> 11) as u8 + 1 }
+    }
+
+    /// The SIMM16 of this field; None where a part is out of its range (id 0..63, offset 0..31, size 1..32).
+    pub fn encode(&self) -> Option<u16> {
+        (self.id < 64 && self.offset < 32 && (1..=32).contains(&self.size)).then(|| u16::from(self.id) | u16::from(self.offset) << 6 | u16::from(self.size - 1) << 11)
+    }
+
+    /// The register bits the field covers, in place (`hardware_reg[id][offset+size-1:offset]`); None where it runs past bit 31 (offset + size > 32).
+    pub fn mask(&self) -> Option<u32> {
+        let end = u32::from(self.offset) + u32::from(self.size);
+        (end <= 32).then(|| if self.size == 32 { u32::MAX } else { ((1u32 << self.size) - 1) << self.offset })
+    }
+}
+
+/// What `s_getreg_b32` of MODE returns: the field's bits of the program's static MODE register, at bit 0 (`D.u32 = hardware_reg[id][offset+size-1:offset]`).
+pub fn getreg_mode(fm: FloatMode, simm16: u16) -> Result<u32, &'static str> {
+    let hw = HwReg::decode(simm16);
+    let mask = hw.mask().ok_or(refusal::HWREG_PAST_BIT_31)?;
+    Ok((fm.mode_register() & mask) >> hw.offset)
+}
+
+/// Whether an `s_setreg` of MODE that writes the low `size` bits of `value` at `offset` leaves MODE as it is (then it is no change); an error where
+/// the field runs past bit 31.
+pub fn setreg_mode_is_no_change(fm: FloatMode, simm16: u16, value: u32) -> Result<bool, &'static str> {
+    let hw = HwReg::decode(simm16);
+    let mask = hw.mask().ok_or(refusal::HWREG_PAST_BIT_31)?;
+    Ok((value << hw.offset) & mask == fm.mode_register() & mask)
+}
+
 /// The translation's float-mode state: the f16 types, once made, and whether the module uses them.
 #[derive(Default)]
 pub(crate) struct FmState {
     f16: Option<(Word, Word)>,
+    /// The pcs of the instructions with CLAMP whose result's output denormals are enabled (census row `clamp_with_out_denorm`).
+    clamp_out_denorm: std::collections::BTreeSet<u32>,
 }
 
 /// `half` and `vec2<half>` types, made at first use (the module then declares Float16).
@@ -207,7 +274,8 @@ pub(crate) fn f_to_half(tr: &mut T, x: Word) -> R<Word> {
 
 /// An f32 result with the output modifier, CLAMP and the mode's rules (RDNA 2 ISA 6.2.2, 3.5): OMOD applies only where the result's output
 /// denormals are disabled (FP_DENORM 0) and IEEE_MODE is 0; then -0 is flushed to +0 (an integer test of the bits, which no driver folds).
-/// CLAMP is the range [0, 1] with DX10_CLAMP's NaN rule; where output denormals are enabled it is refused by name.
+/// CLAMP is the range [0, 1] with DX10_CLAMP's NaN rule, applied whatever the output-denormal mode (RDNA 2 ISA 6.5; LLVM ignores only OMOD under
+/// output denormals); with them enabled the instruction is counted (`clamp_with_out_denorm`).
 pub(crate) fn f32_result(tr: &mut T, fm: FloatMode, omod: u32, clamp: bool, x: Word) -> R<Word> {
     let mut x = x;
     let flushed = !fm.out_denorm32();
@@ -229,7 +297,7 @@ pub(crate) fn f32_result(tr: &mut T, fm: FloatMode, omod: u32, clamp: bool, x: W
     }
     if clamp {
         if !flushed {
-            tr.warn(format!("{}: CLAMP on an f32 result with output denormals enabled", refusal::CLAMP_UNSTATED));
+            tr.fm.clamp_out_denorm.insert(tr.cur_pc);
         }
         x = clamp01(tr, x)?;
     }
@@ -253,34 +321,59 @@ pub(crate) fn clamp01(tr: &mut T, x: Word) -> R<Word> {
 }
 
 /// The CLAMP of an f16 result op (v_fma_mixlo_f16, v_fma_mixhi_f16, v_cvt_f16_f32), applied to the f32 value before its conversion (0 and 1
-/// are exact halves and the clamp is monotonic): refused by name where the half result's output denormals are enabled.
+/// are exact halves and the clamp is monotonic): applied whatever the half result's output-denormal mode, counted where they are enabled.
 pub(crate) fn f16_result_clamp(tr: &mut T, x: Word) -> R<Word> {
     if tr.spec.float_mode.is_some_and(|fm| fm.out_denorm16()) {
-        tr.warn(format!("{}: CLAMP on an f16 result with output denormals enabled", refusal::CLAMP_UNSTATED));
+        tr.fm.clamp_out_denorm.insert(tr.cur_pc);
     }
     clamp01(tr, x)
 }
 
-/// A scalar instruction that sets MODE (RDNA 2 ISA 5.8, Table 15 and 16: `s_round_mode` and `s_denorm_mode` take SIMM16[3:0], the hardware
-/// register MODE is id 1): the value that equals the launch value is a no-op, any other is `mode_changed_in_program`. `s_setreg_b32` and
-/// `s_setreg_imm32_b32` of MODE are refused whatever their value (the size and offset encoding is not proven, `MODE_GETREG`).
+/// `s_round_mode` and `s_denorm_mode` (RDNA 2 ISA 5.8, Table 15: they take SIMM16[3:0]; the hardware register MODE is id 1): the value that
+/// equals the launch value is a no-op, any other is `mode_changed_in_program`. (`s_setreg` and `s_getreg` of MODE: `mode_setreg`, `mode_getreg`.)
 pub(crate) fn mode_sop(tr: &mut T, pc: u32, name: &str, simm16: u16) {
     let Some(fm) = tr.spec.float_mode else { return };
-    let (writes, same) = match name {
-        "s_round_mode" => (true, u32::from(simm16) & 0xF == fm.round_bits() && simm16 >> 4 == 0),
-        "s_denorm_mode" => (true, u32::from(simm16) & 0xF == fm.denorm_bits() && simm16 >> 4 == 0),
-        "s_setreg_b32" | "s_setreg_imm32_b32" => (simm16 & 0x3F == 1, false),
-        "s_getreg_b32" => {
-            if simm16 & 0x3F == 1 {
-                tr.warn(format!("{pc:#x}: {}: {name} {simm16:#x}", refusal::MODE_GETREG));
-            }
-            return;
-        }
+    let same = match name {
+        "s_round_mode" => u32::from(simm16) & 0xF == fm.round_bits() && simm16 >> 4 == 0,
+        "s_denorm_mode" => u32::from(simm16) & 0xF == fm.denorm_bits() && simm16 >> 4 == 0,
         _ => return,
     };
-    if writes && !same {
+    if !same {
         tr.warn(format!("{pc:#x}: {}: {name} {simm16:#x}", refusal::MODE_CHANGED));
     }
+}
+
+/// `s_setreg_b32` and `s_setreg_imm32_b32` (RDNA 2 ISA 5.8): of a register other than MODE, or in a program with no float mode, nothing here. Of MODE,
+/// the immediate form (`lit`: the 32-bit literal) that writes the bits already in force is no change; any other value is
+/// `mode_changed_in_program`, and so is the register form (its source SGPR is not a value the translation knows); a field past bit 31 is
+/// `hwreg_field_past_bit_31`.
+pub(crate) fn mode_setreg(tr: &mut T, pc: u32, name: &str, simm16: u16, lit: Option<u32>) {
+    let Some(fm) = tr.spec.float_mode else { return };
+    if HwReg::decode(simm16).id != HWREG_MODE {
+        return;
+    }
+    let verdict = match (name, lit) {
+        ("s_setreg_imm32_b32", Some(v)) => setreg_mode_is_no_change(fm, simm16, v).map(|same| (!same).then_some(refusal::MODE_CHANGED)),
+        _ => HwReg::decode(simm16).mask().map(|_| Some(refusal::MODE_CHANGED)).ok_or(refusal::HWREG_PAST_BIT_31),
+    };
+    match verdict {
+        Ok(None) => {}
+        Ok(Some(name_of)) | Err(name_of) => tr.warn(format!("{pc:#x}: {name_of}: {name} {simm16:#x}")),
+    }
+}
+
+/// `s_getreg_b32` of MODE in a program with a float mode: Some(the constant it returns, or the refusal for a field past bit 31). Of any other
+/// register, or in a program with no float mode: None (the caller keeps its `returns 0` refusal).
+pub(crate) fn mode_getreg(tr: &mut T, pc: u32, simm16: u16) -> Option<Result<u32, &'static str>> {
+    let fm = tr.spec.float_mode?;
+    if HwReg::decode(simm16).id != HWREG_MODE {
+        return None;
+    }
+    let got = getreg_mode(fm, simm16);
+    if let Err(name) = got {
+        tr.warn(format!("{pc:#x}: {name}: s_getreg_b32 {simm16:#x}"));
+    }
+    Some(got)
 }
 
 /// The instructions that flush denormals whatever the mode says (RDNA 1 ISA, Table 80 "v_mad_f32: denormals are flushed"; v_rcp_f32 and
@@ -331,11 +424,23 @@ pub(crate) fn declare(tr: &mut T, func: Word) {
             mode(tr, Capability::DenormFlushToZero, ExecutionMode::DenormFlushToZero, 16);
         }
     }
-    tr.b.module_processed(format!("{MARKER}{:x}{}", fm.word(), if used16 { ":f16" } else { "" }));
+    let clamps = tr.fm.clamp_out_denorm.len();
+    let clamp_tail = if clamps > 0 { format!(":{}={clamps}", refusal::CLAMP_WITH_OUT_DENORM) } else { String::new() };
+    tr.b.module_processed(format!("{MARKER}{:x}{}{clamp_tail}", fm.word(), if used16 { ":f16" } else { "" }));
 }
 
 /// What a module asked for, read from its `OpModuleProcessed` marker: the mode and whether the module uses 16-bit floats.
 pub fn read_marker(spirv: &[u32]) -> Option<(FloatMode, bool)> {
+    parse_marker(spirv).map(|(fm, f16, _)| (fm, f16))
+}
+
+/// The instructions of a module with CLAMP whose result's output denormals are enabled (census row `clamp_with_out_denorm`), from its marker; 0
+/// where it has none or no marker.
+pub fn clamp_out_denorm_count(spirv: &[u32]) -> u32 {
+    parse_marker(spirv).map_or(0, |m| m.2)
+}
+
+fn parse_marker(spirv: &[u32]) -> Option<(FloatMode, bool, u32)> {
     const OP_MODULE_PROCESSED: u32 = 330;
     const OP_FUNCTION: u32 = 54;
     if spirv.len() < 5 || spirv[0] != 0x0723_0203 {
@@ -350,11 +455,18 @@ pub fn read_marker(spirv: &[u32]) -> Option<(FloatMode, bool)> {
         if op == OP_MODULE_PROCESSED {
             let text: Vec<u8> = spirv[i + 1..i + wc].iter().flat_map(|w| w.to_le_bytes()).take_while(|&b| b != 0).collect();
             if let Some(rest) = std::str::from_utf8(&text).ok().and_then(|t| t.strip_prefix(MARKER)) {
-                let (word, f16) = match rest.split_once(':') {
-                    Some((w, tail)) => (w, tail == "f16"),
-                    None => (rest, false),
-                };
-                return FloatMode::from_word(u32::from_str_radix(word, 16).ok()?).map(|fm| (fm, f16));
+                let mut parts = rest.split(':');
+                let word = parts.next()?;
+                let (mut f16, mut clamps) = (false, 0);
+                let key = format!("{}=", refusal::CLAMP_WITH_OUT_DENORM);
+                for part in parts {
+                    if part == "f16" {
+                        f16 = true;
+                    } else if let Some(n) = part.strip_prefix(key.as_str()) {
+                        clamps = n.parse().ok()?;
+                    }
+                }
+                return FloatMode::from_word(u32::from_str_radix(word, 16).ok()?).map(|fm| (fm, f16, clamps));
             }
         }
         i += wc;
@@ -404,6 +516,38 @@ mod tests {
 
     fn sopk(name: &str, simm: u32) -> Vec<u32> {
         vec![(0xB << 28) | (op(SOPK, name) << 23) | (4 << 16) | simm, END]
+    }
+
+    /// `s_setreg_imm32_b32` with its 32-bit literal.
+    fn setreg_imm(simm: u32, lit: u32) -> Vec<u32> {
+        vec![(0xB << 28) | (op(SOPK, "s_setreg_imm32_b32") << 23) | simm, lit, END]
+    }
+
+    fn simm(id: u8, offset: u8, size: u8) -> u32 {
+        u32::from(HwReg { id, offset, size }.encode().expect("a field"))
+    }
+
+    /// The constants the program's `OpStore`s write (the register writes of constant values).
+    fn stored_consts(m: &dr::Module) -> Vec<u32> {
+        let consts: std::collections::HashMap<u32, u32> = m
+            .types_global_values
+            .iter()
+            .filter(|i| i.class.opcode == Op::Constant)
+            .filter_map(|i| match (i.result_id, i.operands.first()) {
+                (Some(id), Some(O::LiteralBit32(v))) => Some((id, *v)),
+                _ => None,
+            })
+            .collect();
+        m.functions
+            .iter()
+            .flat_map(|f| f.blocks.iter())
+            .flat_map(|b| b.instructions.iter())
+            .filter(|i| i.class.opcode == Op::Store)
+            .filter_map(|i| match i.operands.get(1) {
+                Some(O::IdRef(v)) => consts.get(v).copied(),
+                _ => None,
+            })
+            .collect()
     }
 
     fn spec(fm: Option<FloatMode>) -> Spec {
@@ -566,12 +710,49 @@ mod tests {
         let off = nclamp(FloatMode { dx10_clamp: false, ..GAME });
         assert_eq!(off.0, 1);
         assert!(off.1 == 1 && off.2 == 1, "one select and the NaN test's compare: {off:?}");
-        assert!(has_warning(&fma(0, true), with(0xF0), refusal::CLAMP_UNSTATED));
+        // The CLAMP of an f32 result with output denormals enabled (FP_DENORM f32 field 3 or 2) is applied as it is with them flushed (RDNA 2 ISA
+        // 6.5; LLVM ignores only OMOD there): no refusal, the same NClamp, and the instruction is counted in the module's marker.
+        let (words, w) = make(&fma(0, true), Some(with(0xF0)));
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(ext_count(&module(&words), spirv::GlslStd450Op::NClamp), 1);
+        assert_eq!(clamp_out_denorm_count(&words), 1);
+        // (FP_DENORM 2, flush input and allow output: refused by its own name, the CLAMP still applied and no refusal of it.)
+        let (words, w) = make(&fma(0, true), Some(with(0xE0)));
+        assert_eq!(w, vec!["float_denorm_partial: FLOAT_MODE 0xe0".to_string()]);
+        assert_eq!(ext_count(&module(&words), spirv::GlslStd450Op::NClamp), 1);
         // (The VOP1 instruction in its VOP3 form, opcode 0x180 + the VOP1 opcode, with CLAMP.)
         let cvt_f16 = vec![(0x35 << 26) | ((0x180 + op(VOP1, "v_cvt_f16_f32")) << 16) | 3 | 1 << 15, 257, END];
-        let cvt = |fm: FloatMode| make(&cvt_f16, Some(fm)).1;
-        assert!(cvt(GAME).iter().any(|w| w.contains(refusal::CLAMP_UNSTATED)));
-        assert!(cvt(with(0x00)).is_empty());
+        let cvt = |fm: FloatMode| make(&cvt_f16, Some(fm));
+        // The game's f16 mode allows output denormals: applied (NClamp before the conversion) and counted; with f16 denorm 0 applied, not counted.
+        let (words, w) = cvt(GAME);
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(ext_count(&module(&words), spirv::GlslStd450Op::NClamp), 1);
+        assert_eq!(clamp_out_denorm_count(&words), 1);
+        let (words, w) = cvt(with(0x00));
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(ext_count(&module(&words), spirv::GlslStd450Op::NClamp), 1);
+        assert_eq!(clamp_out_denorm_count(&words), 0);
+    }
+
+    /// The census row `clamp_with_out_denorm`: instructions with CLAMP and output denormals on, per module, from the marker; the marker of a module
+    /// with none is the one it had (must change nothing), and the count survives the f16 tail.
+    #[test]
+    fn clamp_with_out_denorm_is_counted_per_module() {
+        // None: CLAMP with f32 output denormals flushed (the game's f32 mode), no CLAMP at all, no float mode.
+        for (p, fm) in [(fma(0, true), Some(GAME)), (fma(0, false), Some(with(0xF0))), (fma(0, false), Some(GAME)), (fma(0, true), None)] {
+            let (words, w) = make(&p, fm);
+            assert!(w.is_empty(), "{w:?}");
+            assert_eq!(clamp_out_denorm_count(&words), 0);
+        }
+        // Two CLAMP instructions with output denormals: counted twice, with the f16 tail kept.
+        let cvt = |dst: u32| (0x35 << 26) | ((0x180 + op(VOP1, "v_cvt_f16_f32")) << 16) | dst | 1 << 15;
+        let words = vec![cvt(3), 257, cvt(4), 257, END];
+        let (out, w) = make(&words, Some(GAME));
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(clamp_out_denorm_count(&out), 2);
+        assert_eq!(read_marker(&out), Some((GAME, true)));
+        // A program with the CLAMP-with-denorms instruction and its f32 fma twin: the two modules differ only by the mode's own declarations.
+        assert_eq!(refusal::CLAMP_WITH_OUT_DENORM, "clamp_with_out_denorm");
     }
 
     /// One value class, MODE changes: s_denorm_mode and s_round_mode equal to the launch value translate; another value, any s_setreg of MODE and
@@ -585,9 +766,97 @@ mod tests {
         assert!(has_warning(&sopp("s_denorm_mode", 0x1C), GAME, refusal::MODE_CHANGED));
         assert!(has_warning(&sopp("s_round_mode", 0x3), GAME, refusal::MODE_CHANGED));
         assert!(has_warning(&sopk("s_setreg_b32", 1), GAME, refusal::MODE_CHANGED));
-        assert!(has_warning(&sopk("s_getreg_b32", 1), GAME, refusal::MODE_GETREG));
-        assert!(make(&sopk("s_setreg_b32", 2), Some(GAME)).1.is_empty(), "STATUS is not MODE");
         assert!(make(&sopp("s_denorm_mode", 0x3), None).1.is_empty());
+        assert!(make(&sopk("s_setreg_b32", 2), Some(GAME)).1.is_empty(), "STATUS is not MODE");
+        // The register form's source is not a value the translation knows: every MODE field of it is refused, `s_getreg` of MODE is not.
+        assert!(has_warning(&sopk("s_setreg_b32", simm(1, 0, 32)), GAME, refusal::MODE_CHANGED));
+        assert!(make(&sopk("s_getreg_b32", simm(1, 0, 32)), Some(GAME)).1.is_empty());
+    }
+
+    /// One value class, the hwreg SIMM16 (RDNA 2 ISA 5.8; LLVM `gfx10_sopk`): the lines of its gfx10 hwreg tests round-trip, every one of the 65536
+    /// words decodes to a field that encodes back to it, the size is the field plus one, and only a field past bit 31 has no mask.
+    #[test]
+    fn the_hwreg_simm16_holds_size_minus_one() {
+        // (id, offset, size, encoding) of every distinct hwreg line of gfx10_sopk.txt: `hwreg(52, 8, 3)` is [0x34, 0x12], `hwreg(HW_REG_TBA_HI, 7, 25)`
+        // is [0xd1, 0xc1] (TBA_HI is id 17, ISA Table 16).
+        for (id, offset, size, word) in [(52u8, 8u8, 3u8, 0x1234u16), (17, 7, 25, 0xc1d1)] {
+            assert_eq!(HwReg::decode(word), HwReg { id, offset, size }, "{word:#x}");
+            assert_eq!(HwReg { id, offset, size }.encode(), Some(word));
+        }
+        for word in 0..=u16::MAX {
+            let hw = HwReg::decode(word);
+            assert_eq!(hw.encode(), Some(word));
+            assert_eq!(u16::from(hw.size) - 1, word >> 11, "size = field + 1");
+            assert_eq!(hw.mask().is_some(), u32::from(hw.offset) + u32::from(hw.size) <= 32);
+        }
+        assert_eq!(HwReg { id: 1, offset: 0, size: 32 }.mask(), Some(u32::MAX));
+        assert_eq!(HwReg { id: 1, offset: 4, size: 4 }.mask(), Some(0xF0));
+        assert_eq!(HwReg { id: 1, offset: 31, size: 1 }.mask(), Some(1 << 31));
+        assert_eq!(HwReg { id: 1, offset: 31, size: 2 }.mask(), None);
+        assert_eq!(HwReg { id: 1, offset: 0, size: 33 }.encode(), None);
+        assert_eq!(HwReg { id: 1, offset: 32, size: 1 }.encode(), None);
+        assert_eq!(HwReg { id: 1, offset: 0, size: 0 }.encode(), None);
+    }
+
+    /// One value class, `s_getreg_b32` of MODE: for every FloatMode (all 2048 words) and every field that fits in 32 bits, the bits of MODE
+    /// (FP_ROUND [3:0], FP_DENORM [7:4], DX10_CLAMP 8, IEEE 9, FP16_OVFL 23, the rest 0) shifted to bit 0; a field past bit 31 is named.
+    #[test]
+    fn getreg_of_mode_returns_the_static_mode_bits() {
+        for w in 0..2048u32 {
+            let fm = FloatMode::from_word(w).unwrap();
+            let reference = u64::from(fm.mode) | u64::from(fm.dx10_clamp) << 8 | u64::from(fm.ieee) << 9 | u64::from(fm.fp16_ovfl) << 23;
+            for offset in 0..32u8 {
+                for size in 1..=32u8 {
+                    let word = HwReg { id: 1, offset, size }.encode().unwrap();
+                    let got = getreg_mode(fm, word);
+                    if u32::from(offset) + u32::from(size) > 32 {
+                        assert_eq!(got, Err(refusal::HWREG_PAST_BIT_31));
+                    } else {
+                        assert_eq!(u64::from(got.unwrap()), (reference >> offset) & ((1u64 << size) - 1), "{fm:?} offset {offset} size {size}");
+                    }
+                }
+            }
+        }
+        assert_eq!(getreg_mode(GAME, simm(1, 0, 32) as u16), Ok(0x1C0));
+        assert_eq!(getreg_mode(GAME, simm(1, 4, 4) as u16), Ok(0xC));
+        assert_eq!(getreg_mode(GAME, simm(1, 8, 1) as u16), Ok(1));
+        assert_eq!(getreg_mode(FloatMode { fp16_ovfl: true, ..GAME }, simm(1, 23, 1) as u16), Ok(1));
+    }
+
+    /// The translation of `s_getreg_b32` of MODE: no refusal, the program's MODE as a constant (the value stored in the destination); a getreg of a
+    /// field past bit 31 is named; of another register or in a program with no float mode it keeps its `returns 0` refusal.
+    #[test]
+    fn getreg_of_mode_translates_to_the_constant() {
+        for (fm, whole) in [(GAME, 0x1C0u32), (with(0xF3), 0x1F3), (FloatMode { fp16_ovfl: true, ..with(0xF3) }, 0x8001F3), (FloatMode { dx10_clamp: false, ..with(0xFF) }, 0xFF)] {
+            let (words, w) = make(&sopk("s_getreg_b32", simm(1, 0, 32)), Some(fm));
+            // (An FP16_OVFL program carries its own refusal for the mode; the getreg adds none.)
+            assert!(w.iter().all(|x| !x.contains("s_getreg")), "{w:?}");
+            assert!(stored_consts(&module(&words)).contains(&whole), "{whole:#x} in {:?}", stored_consts(&module(&words)));
+        }
+        let (words, w) = make(&sopk("s_getreg_b32", simm(1, 4, 4)), Some(with(0xF3)));
+        assert!(w.is_empty(), "{w:?}");
+        assert!(stored_consts(&module(&words)).contains(&0xF));
+        assert!(has_warning(&sopk("s_getreg_b32", simm(1, 31, 2)), GAME, refusal::HWREG_PAST_BIT_31));
+        assert!(has_warning(&sopk("s_getreg_b32", simm(2, 0, 32)), GAME, "returns 0"), "STATUS is not modeled");
+        assert!(make(&sopk("s_getreg_b32", simm(1, 0, 32)), None).1.iter().any(|x| x.contains("returns 0")), "no float mode: MODE is not known");
+    }
+
+    /// One value class, `s_setreg_imm32_b32` of MODE: the literal that leaves the field's bits as they are is no change (whole register or a field,
+    /// bits above `size` ignored); any other literal is `mode_changed_in_program`; a field past bit 31 is named; STATUS and a program with no mode
+    /// translate as before.
+    #[test]
+    fn setreg_of_mode_is_a_change_only_when_it_writes_another_value() {
+        // GAME: MODE = 0x1C0.
+        for (s, lit) in [(simm(1, 0, 32), 0x1C0), (simm(1, 4, 4), 0xC), (simm(1, 4, 4), 0xFFFF_FFFC), (simm(1, 8, 1), 1), (simm(1, 9, 1), 0), (simm(1, 23, 1), 0), (simm(1, 10, 22), 0), (simm(1, 0, 4), 0)] {
+            let (_, w) = make(&setreg_imm(s, lit), Some(GAME));
+            assert!(w.is_empty(), "{s:#x} <- {lit:#x}: {w:?}");
+        }
+        for (s, lit) in [(simm(1, 0, 32), 0x1C1), (simm(1, 0, 32), 0), (simm(1, 4, 4), 0xF), (simm(1, 8, 1), 0), (simm(1, 9, 1), 1), (simm(1, 23, 1), 1), (simm(1, 11, 1), 1), (simm(1, 0, 4), 3)] {
+            assert!(has_warning(&setreg_imm(s, lit), GAME, refusal::MODE_CHANGED), "{s:#x} <- {lit:#x}");
+        }
+        assert!(has_warning(&setreg_imm(simm(1, 31, 2), 0), GAME, refusal::HWREG_PAST_BIT_31));
+        assert!(make(&setreg_imm(simm(2, 0, 32), 0x1234), Some(GAME)).1.is_empty(), "STATUS is not MODE");
+        assert!(make(&setreg_imm(simm(1, 0, 32), 0x1234), None).1.is_empty(), "no float mode");
     }
 
     /// One value class, the instructions that flush whatever the mode says: refused with f32 denormals preserved, translated with them flushed.

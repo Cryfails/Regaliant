@@ -58,7 +58,19 @@ impl Spaces {
     }
 }
 
-/// The colour spaces of a `vkGetPhysicalDeviceSurfaceFormatsKHR` answer, each once, in the order the surface lists them.
+/// Whether the present builds a swapchain for this surface format: the formats it makes for each colour space beyond `SRGB_NONLINEAR`
+/// are `A2B10G10R10` or `A2R10G10B10` for `HDR10_ST2084_EXT` and `R16G16B16A16_SFLOAT` for `EXTENDED_SRGB_LINEAR_EXT` (`vk::present::space_format`).
+/// A colour space the surface lists only with other formats is not offered (the display word's named fallback follows). Any other space
+/// is listed as the surface reports it.
+fn builds(f: &vk::SurfaceFormatKHR) -> bool {
+    match f.color_space {
+        vk::ColorSpaceKHR::HDR10_ST2084_EXT => matches!(f.format, vk::Format::A2B10G10R10_UNORM_PACK32 | vk::Format::A2R10G10B10_UNORM_PACK32),
+        vk::ColorSpaceKHR::EXTENDED_SRGB_LINEAR_EXT => f.format == vk::Format::R16G16B16A16_SFLOAT,
+        _ => true,
+    }
+}
+
+/// The colour spaces of a `vkGetPhysicalDeviceSurfaceFormatsKHR` answer, each once, in the order the surface lists them (those the present builds a swapchain for).
 pub fn from_query(answer: Result<&[vk::SurfaceFormatKHR], vk::Result>) -> Spaces {
     match answer {
         Err(_) => Spaces::fallback(Source::QueryFailed),
@@ -66,7 +78,7 @@ pub fn from_query(answer: Result<&[vk::SurfaceFormatKHR], vk::Result>) -> Spaces
         Ok(formats) => {
             let mut list: Vec<vk::ColorSpaceKHR> = Vec::with_capacity(formats.len());
             for f in formats {
-                if !list.contains(&f.color_space) {
+                if builds(f) && !list.contains(&f.color_space) {
                     list.push(f.color_space);
                 }
             }
@@ -136,6 +148,19 @@ mod tests {
         // A surface that lists only an HDR space offers only it: nothing is added to what the device reported.
         let only = [fmt(vk::Format::A2B10G10R10_UNORM_PACK32, HDR10)];
         assert_eq!(from_query(Ok(&only)).list, vec![HDR10]);
+    }
+
+    #[test]
+    fn a_space_is_offered_only_with_a_format_the_present_builds_for_it() {
+        const SCRGB: vk::ColorSpaceKHR = vk::ColorSpaceKHR::EXTENDED_SRGB_LINEAR_EXT;
+        let r = [fmt(vk::Format::B8G8R8A8_UNORM, SRGB), fmt(vk::Format::R16G16B16A16_SFLOAT, SCRGB), fmt(vk::Format::A2R10G10B10_UNORM_PACK32, HDR10)];
+        assert_eq!(from_query(Ok(&r)).list, vec![SRGB, SCRGB, HDR10]);
+        // scRGB in a 10-bit format and HDR10 in 8 bits are not swapchains the present makes: not offered.
+        let odd = [fmt(vk::Format::B8G8R8A8_UNORM, SRGB), fmt(vk::Format::A2B10G10R10_UNORM_PACK32, SCRGB), fmt(vk::Format::B8G8R8A8_UNORM, HDR10)];
+        assert_eq!(from_query(Ok(&odd)).list, vec![SRGB]);
+        // A space with two formats is listed once, by the one that builds.
+        let two = [fmt(vk::Format::B8G8R8A8_UNORM, HDR10), fmt(vk::Format::A2B10G10R10_UNORM_PACK32, HDR10)];
+        assert_eq!(from_query(Ok(&two)).list, vec![HDR10]);
     }
 
     #[test]

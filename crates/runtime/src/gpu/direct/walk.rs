@@ -994,6 +994,9 @@ mod part_tests {
 
     #[test]
     fn p7_run_openers_push_arena_words_and_later_members_one_op_and_no_driver_call() {
+        if !crate::mem::test_state::isolated(concat!(module_path!(), "::p7_run_openers_push_arena_words_and_later_members_one_op_and_no_driver_call")) {
+            return;
+        }
         let device = defer::test_device();
         let direct = direct_device(&device);
         let stats = defer::test_stats();
@@ -1050,6 +1053,9 @@ mod part_tests {
 
     #[test]
     fn p7_only_the_viewport_and_scissor_arrays_of_the_state_commands_push_arena_words() {
+        if !crate::mem::test_state::isolated(concat!(module_path!(), "::p7_only_the_viewport_and_scissor_arrays_of_the_state_commands_push_arena_words")) {
+            return;
+        }
         let device = defer::test_device();
         let direct = direct_device(&device);
         let face = vk::StencilFaceFlags::FRONT;
@@ -1087,6 +1093,9 @@ mod part_tests {
 
     #[test]
     fn p7_a_reserve_of_exactly_the_measured_words_never_grows_and_one_extra_label_closes_the_part() {
+        if !crate::mem::test_state::isolated(concat!(module_path!(), "::p7_a_reserve_of_exactly_the_measured_words_never_grows_and_one_extra_label_closes_the_part")) {
+            return;
+        }
         let device = defer::test_device();
         let direct = direct_device(&device);
         let stats = defer::test_stats();

@@ -2158,9 +2158,14 @@ impl Drop for SaveGate {
     }
 }
 
+/// (Tests only.) The locks and helpers that keep one test's process-wide state from reaching another test.
+#[cfg(test)]
+#[path = "test_state.rs"]
+pub(crate) mod test_state;
+
 /// (Tests.) The tests that read or change the tool's debt and notes take this: they share the process.
 #[cfg(test)]
-pub(crate) static SAVE_STATE_TEST: Mutex<()> = Mutex::new(());
+pub(crate) use test_state::SAVE as SAVE_STATE_TEST;
 
 /// (Tests.) The debt's size and the notes held: both zero when no tool was ever armed.
 #[cfg(test)]
@@ -3335,7 +3340,8 @@ pub(crate) fn np12_unarmed_fixture(run: impl FnOnce(u64, u64)) {
     use std::sync::atomic::Ordering::{Acquire, AcqRel, Release};
     use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree};
 
-    let _guard = MEM.lock();
+    // MEM_BODY first (it excludes the tests that hold MEM only through their own code), then MEM, then the marker.
+    let _body = test_state::mem_body();
     // The early heap reserved the guest range before the harness started.
     let address = GUEST_END - (2 << 20);
     if mixed() { mixed_make(address, address + RG_GRAN).unwrap(); }
@@ -3755,7 +3761,7 @@ mod native_pass_walk_copy_tests {
 
     #[test]
     fn reads_in_table_and_rejects_outside_or_changed_mapping() {
-        let _mapping_lock = MEM.lock();
+        let _mapping_lock = test_state::mem_body();
         // Exercise the production grid without requiring Windows to give
         // this test process a specific address for its backing bytes.
         let start = GUEST_END - (1 << 20);
@@ -4951,7 +4957,7 @@ mod tests {
 
     #[test]
     fn diagnostic_copy_agrees_with_reason_on_success_and_refusal() {
-        let _mapping_lock = MEM.lock();
+        let _mapping_lock = test_state::mem_body();
         let source = [0x52, 0x45, 0x41, 0x44u8];
         let mut diagnostic = [0; 4];
         let mut reason = [0; 4];
@@ -4972,7 +4978,7 @@ mod tests {
     /// Cached readable runs survive mapping changes that do not touch them.
     #[test]
     fn readable_runs_survive_unrelated_changes() {
-        let _mapping_lock = MEM.lock();
+        let _mapping_lock = test_state::mem_body();
         let g0 = MAP_GEN.load(std::sync::atomic::Ordering::SeqCst);
         let mut runs = vec![(0x1_0000, 0x2_0000, true), (0x5_0000, 0x6_0000, false)];
         bump_gen(0x2_0000, 0x3_0000); // adjacent to the first run
@@ -5060,6 +5066,9 @@ mod tests {
     /// empties its per-thread cache.
     #[test]
     fn vma_bounds_follows_the_table() {
+        if !crate::mem::test_state::isolated(concat!(module_path!(), "::vma_bounds_follows_the_table")) {
+            return;
+        }
         let (a, n) = (0x7F12_0000_0000u64, 0x30_0000u64);
         let vma = |start: u64, size: u64, kind: VmaKind| Vma { start, size, kind, prot: 3, phys: 0, mtype: 0, name: "test".into(), slots: 0, off: 0, born: 0 };
         {

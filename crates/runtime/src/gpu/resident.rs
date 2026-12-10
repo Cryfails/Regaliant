@@ -4582,6 +4582,7 @@ mod tests {
     /// count there with residency on; skipped when that address is taken).
     #[test]
     fn takes_report_writes() {
+        let _locks = crate::mem::test_state::hold(&[&crate::mem::test_state::IMAGES, &crate::mem::test_state::BACKING, &crate::mem::test_state::MEM_BODY]);
         ON.store(true, Ordering::Release);
         let n = 16 * PAGE;
         let Some(a) = commit_at(MIRROR_END - (4 << 20), 8 * PAGE) else { return };

@@ -267,6 +267,7 @@ fn ms_plan(layout: &NativeLayout, frags: u32, layers: u32) -> Plan {
         dcc_clear: None,
         skip_layers: 0,
         samples: frags,
+        locations: false,
     }
 }
 

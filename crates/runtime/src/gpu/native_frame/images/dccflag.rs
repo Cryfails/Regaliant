@@ -170,6 +170,9 @@ mod tests {
         let ss = layout.slice_size;
         let mut e = Entry {
             cube_ok: false,
+            device_value: Vec::new(),
+            dense: None,
+            srgb_pair: None,
             image: vk::Image::null(),
             memory: vk::DeviceMemory::null(),
             format: vk::Format::R8G8B8A8_UNORM,
@@ -306,6 +309,10 @@ mod tests {
         ("images.rs", "metadata: bool,"),
         ("create.rs", "metadata: p.start_hole.is_some(),"),
         ("dccflag.rs", "self.metadata || self.dcc"),
+        // The sRGB twin of a held image (`srgbpair.rs`) carries the entry's start-hole flag over with the rest of what the entry knows.
+        ("srgbpair.rs", "metadata: e.metadata,"),
+        // The sparse opaque bind's own `metadata` field (`images/sparse/bind.rs`: a bind of the image's metadata part), not the entry's flag.
+        ("bind.rs", "Shape::Opaque { offset, size } => op.opaque.push(OpaqueBind { resource_offset: offset, size, memory: at.map(|a| ChunkRef { chunk: a.chunk, offset: a.offset }), metadata: matches!(part, Part::Meta(_)) }),"),
     ];
 
     fn names_metadata(line: &str) -> bool {

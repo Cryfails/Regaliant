@@ -327,14 +327,11 @@ impl State {
         if self.samples.as_raw().count_ones() != 1 || self.samples.as_raw() > 64 {
             return Err("sample_count");
         }
-        // A count the device offers for no attachment (`framebufferColorSampleCounts`, `framebufferDepthSampleCounts`): checked from the capability table
-        // (`validate_samples`, which also checks the sample locations) where the count is not one.
+        // A count the device offers for no attachment of the draw (`framebufferColorSampleCounts`, `framebufferDepthSampleCounts`,
+        // `framebufferNoAttachmentsSampleCounts`, each for the attachments the draw has: a stricter test than the union of the colour and depth lists) is
+        // refused `sample_count_not_offered` from the capability table, which also checks the sample locations; one sample is always offered.
         if self.samples != vk::SampleCountFlags::TYPE_1 {
             self.validate_samples(caps)?;
-        }
-        // The offer's own view of the same count: a count the device offers for no attachment is refused by name.
-        if offer.is_some_and(|o| !o.sample_count_offered(self.samples)) {
-            return Err("sample_count_not_offered");
         }
         // Without independentBlend every attachment's blend state is the same (Vulkan valid usage of the colour blend state); the
         // holes between attachments are the default slot and are not attachments.

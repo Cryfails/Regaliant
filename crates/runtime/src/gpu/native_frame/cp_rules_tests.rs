@@ -84,22 +84,23 @@ impl Rig {
     }
 }
 
-/// SET_CONTEXT_REG, SET_CONTEXT_REG_INDEX and SET_UCONFIG_REG (PAL `PM4_ME_SET_CONTEXT_REG`, `PM4_ME_SET_UCONFIG_REG` ordinal2: reg_offset 15:0, reserved1 31:16):
+/// SET_CONTEXT_REG and SET_UCONFIG_REG (PAL `PM4_ME_SET_CONTEXT_REG`, `PM4_ME_SET_UCONFIG_REG` ordinal2: reg_offset 15:0, reserved1 31:16):
 /// every single bit of the reserved half, and the whole half, names `reg_index_unmodelled` with the field and writes nothing; every reg_offset with the
-/// reserved half clear writes the register and names nothing.
+/// reserved half clear writes the register and names nothing. The context form's detail carries the form's tag (`pm4_min::CTX_RESERVED_DETAIL`, the
+/// walk's rule of cp1refuse that `pm4_min_tests` pins); SET_CONTEXT_REG_INDEX is that rule's own (named whatever it holds, nothing written), tested below.
 #[test]
 fn cp2_register_packets_refuse_every_reserved_bit_and_write_nothing() {
-    for (opcode, space) in [(op::SET_CONTEXT_REG, Space::Ctx), (op::SET_CONTEXT_REG_INDEX, Space::Ctx), (op::SET_UCONFIG_REG, Space::Uc)] {
+    for (opcode, space, tag) in [(op::SET_CONTEXT_REG, Space::Ctx, 0x1_0000u32), (op::SET_UCONFIG_REG, Space::Uc, 0)] {
         for bit in 16..32 {
             let mut rig = Rig::new();
             rig.run(&pkt(opcode, &[0x30 | 1 << bit, 7]));
             assert_eq!(rig.reader.reg(space, 0x30), 0, "{opcode:#x} bit {bit}");
-            assert!(rig.only(&format!("reg_index_unmodelled:{}", 1u32 << (bit - 16))), "{opcode:#x} bit {bit}: {:?}", rig.names());
+            assert!(rig.only(&format!("reg_index_unmodelled:{}", tag | (1u32 << (bit - 16)))), "{opcode:#x} bit {bit}: {:?}", rig.names());
         }
         let mut all = Rig::new();
         all.run(&pkt(opcode, &[0x30 | 0xFFFF_0000, 7]));
         assert_eq!(all.reader.reg(space, 0x30), 0);
-        assert!(all.only("reg_index_unmodelled:65535"));
+        assert!(all.only(&format!("reg_index_unmodelled:{}", tag | 0xFFFF)));
         // Must change nothing: every offset the field holds writes its register (kept whatever the table says). The only name is the table's own census line
         // for a register it refuses (R13: `reg_unlisted_0x..`, `reg_not_command_state_0x..`), never `reg_index_unmodelled`; an applied register names nothing.
         let (applied, refused) = applied_and_refused(space);
@@ -112,6 +113,23 @@ fn cp2_register_packets_refuse_every_reserved_bit_and_write_nothing() {
             assert_eq!(ok.names(), census(space, &[offset, offset + 1]), "{opcode:#x} offset {offset:#x}");
         }
     }
+}
+
+/// SET_CONTEXT_REG_INDEX (PAL lists the opcode and gives it no packet layout): every packet is named `reg_index_unmodelled` with the form's tag
+/// (`pm4_min::CTX_INDEX_FORM_DETAIL`) and the dword's high half, and writes nothing, whether the reserved half of its first dword is clear or set.
+#[test]
+fn cp2_set_context_reg_index_is_named_whatever_its_first_dword_holds_and_writes_nothing() {
+    for bit in 16..32 {
+        let mut rig = Rig::new();
+        rig.run(&pkt(op::SET_CONTEXT_REG_INDEX, &[0x30 | 1 << bit, 7]));
+        assert_eq!(rig.reader.reg(Space::Ctx, 0x30), 0, "bit {bit}");
+        assert!(rig.only(&format!("reg_index_unmodelled:{}", 0x2_0000 | (1u32 << (bit - 16)))), "bit {bit}: {:?}", rig.names());
+    }
+    // The reserved half clear is named too (nothing is written).
+    let mut clear = Rig::new();
+    clear.run(&pkt(op::SET_CONTEXT_REG_INDEX, &[0x30, 7]));
+    assert_eq!(clear.reader.reg(Space::Ctx, 0x30), 0);
+    assert!(clear.only("reg_index_unmodelled:131072"));
 }
 
 fn write_data(dst: u32, a: u64) -> Vec<u32> {
@@ -198,7 +216,8 @@ fn cp2_release_mem_refuses_reserved_address_bits_by_data_sel_and_still_sends_the
             assert_eq!(rig.counts_eop(), 1, "{tag}: the interrupt is sent whatever the address");
             if low & reserved != 0 {
                 assert_eq!(rig.count("release_mem_address_reserved_bits"), 1, "{tag}: {:?}", rig.names());
-                assert_eq!(rig.names().len(), if data_sel == 3 { 2 } else { 1 }, "{tag}: {:?}", rig.names());
+                // (Only the address name: the clock counter of data_sel 3 is named where a stamp is written, `gamestamp`, and none is.)
+                assert_eq!(rig.names().len(), 1, "{tag}: {:?}", rig.names());
                 for off in 0..4 {
                     assert_eq!(rig.host.get((DATA & !7) + 4 * off), 0, "{tag}: nothing written");
                 }

@@ -4132,7 +4132,10 @@ mod r8_tests {
             for with in [0, block] {
                 let mut regs = base.clone();
                 regs.ctx[word] = guard | with;
-                assert_eq!(pixel(&lane, &regs).err(), Some("ps_input_control_bits"), "{guard:#x} with block {with:#x}");
+                // CYL_WRAP (16:13) is the pixel stage's own input word rule (`PsWords`): refused `cyl_wrap_unoffered` where the device gives no
+                // per-vertex values; every other bit is refused as before.
+                let want = if guard & (0xF << 13) != 0 { translate::CYL_WRAP_UNOFFERED } else { "ps_input_control_bits" };
+                assert_eq!(pixel(&lane, &regs).err(), Some(want), "{guard:#x} with block {with:#x}");
             }
         }
     }

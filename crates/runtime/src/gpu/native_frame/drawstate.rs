@@ -820,6 +820,13 @@ pub fn blendable(format: vk::Format) -> bool {
     }
 }
 
+/// Whether a colour format is an integer one (`UINT` or `SINT`): blending is not defined for it and a resolve of it takes one sample
+/// (`msaa::resolve_mode`).
+pub fn is_integer(format: vk::Format) -> bool {
+    let n = format!("{format:?}");
+    n.contains("UINT") || n.contains("SINT")
+}
+
 /// Whether a blend factor reads the second fragment output (dual-source blending): the translator exports one colour
 /// output for each slot.
 pub fn dual_source(f: vk::BlendFactor) -> bool {

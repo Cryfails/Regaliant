@@ -747,6 +747,7 @@ fn io(code_hash: u64, bindings: Vec<tr::Binding>, resources: Vec<Resolved>) -> S
     let n = resources.len();
     StageIo {
         code_hash,
+        fetch: Default::default(),
         bindings,
         resources,
         written: vec![false; n],
@@ -1944,7 +1945,7 @@ fn the_arena_run_of_a_draw_buffer_ends_where_gpu_image_memory_begins() {
         vs.ring_buffer = true;
         vs.ring_global = true;
         vs.reach = vec![reach];
-        let mut pair = StagePair { vertex: vs, pixel: None, instance: Instance::NoSlot, header: None, slot_check: None, key: None, key_indirect: None, key_rt: None, key_rt_indirect: None, deferred: None, presence: u32::MAX };
+        let mut pair = StagePair { vertex: vs, pixel: None, instance: Instance::NoSlot, header: None, slot_check: None, key: None, key_indirect: None, key_rt: None, key_rt_indirect: None, deferred: None, pixel_off: None, presence: u32::MAX };
         let mut r = rig();
         r.imgs.cut = cut;
         {

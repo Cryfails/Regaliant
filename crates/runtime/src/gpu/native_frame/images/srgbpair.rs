@@ -105,10 +105,12 @@ impl NativeImages {
 /// An entry for the image `image` (made viewable as `twin`) with everything the held entry `e` knows about the guest image: the same shape,
 /// holes, proofs and ledger standing (the ledger is keyed by base and stays); no views yet, no representative surface.
 fn twin_of(e: &Entry, image: vk::Image, memory: vk::DeviceMemory, twin: vk::Format, frame: u64) -> Entry {
-    Entry {
+    let mut t = Entry {
         cube_ok: e.cube_ok,
+        device_value: e.device_value.clone(),
         sparse: None,
         srgb_pair: Some(twin),
+        dense: e.dense.clone(),
         image,
         memory,
         format: e.format,
@@ -128,7 +130,7 @@ fn twin_of(e: &Entry, image: vk::Image, memory: vk::DeviceMemory, twin: vk::Form
         deferred: e.deferred.clone(),
         filled: e.filled,
         metadata: e.metadata,
-        dcc: e.dcc,
+        dcc: false,
         touched: frame,
         native_made: e.native_made,
         created_holes: e.created_holes,
@@ -150,5 +152,8 @@ fn twin_of(e: &Entry, image: vk::Image, memory: vk::DeviceMemory, twin: vk::Form
         samples: e.samples,
         msaa_storage: e.msaa_storage,
         locations: e.locations,
-    }
+    };
+    // The compression flag is kept through the one method that does it (`dccflag.rs`), as for a grown surface.
+    t.keep_compression_of(e);
+    t
 }

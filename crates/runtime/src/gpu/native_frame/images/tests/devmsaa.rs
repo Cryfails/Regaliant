@@ -187,7 +187,7 @@ fn one(samples: u32, bytes: u32) -> bool {
     let features = unsafe { c.instance.get_physical_device_format_properties(c.pdev, format) }.optimal_tiling_features;
     let attach = features.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT);
     let uint = msaaimg::uint_format(bytes).is_some();
-    let shape = match msaaimg::shape(samples, false, attach, c.storage_image_multisample, uint, |u, f| msaaimg::sample_counts(format, u, f)) {
+    let shape = match msaaimg::shape(samples, false, false, attach, c.storage_image_multisample, uint, |u, f| msaaimg::sample_counts(format, u, f)) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("devmsaa: {samples} samples, {bytes} byte elements: the device lists no such image ({e}); skipped");

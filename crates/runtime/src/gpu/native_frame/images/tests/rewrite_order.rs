@@ -39,6 +39,9 @@ fn entry(base: u64, raw: u64) -> Entry {
     let ss = l.slice_size;
     Entry {
         cube_ok: false,
+        device_value: Vec::new(),
+        dense: None,
+        srgb_pair: None,
         image: vk::Image::from_raw(raw),
         memory: vk::DeviceMemory::null(),
         format: vk::Format::R8G8B8A8_UNORM,

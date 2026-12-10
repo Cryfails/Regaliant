@@ -323,7 +323,7 @@ impl Host for ReplayHost {
         false
     }
     fn replay_map_changes(&self) -> &[(u64, u64, u64)] {
-        self.save.meta.mapchg.get(self.frame).map_or(&[], |v| v.as_slice())
+        self.save.meta.mapchg.get(self.frame()).map_or(&[], |v| v.as_slice())
     }
 }
 

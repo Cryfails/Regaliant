@@ -235,6 +235,7 @@ impl Rig {
             dcc_clear: None,
             skip_layers: 0,
             samples: self.samples,
+            locations: false,
         }
     }
 

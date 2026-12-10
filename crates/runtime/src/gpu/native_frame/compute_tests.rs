@@ -764,8 +764,9 @@ fn cs_every_compute_register_field_follows_its_rule() {
 fn cs_dispatch_tunnel_every_value_of_both_fields_runs_the_dispatch_the_same() {
     let off = FIELDS.iter().find(|f| f.row == "sh-0289").unwrap();
     let imm = FIELDS.iter().find(|f| f.row == "sh-0288").unwrap();
-    assert_eq!((off.index, off.lo, off.bits, off.rule), (0x27D, 0, 10, FieldRule::NoEffect));
-    assert_eq!((imm.index, imm.lo, imm.bits, imm.rule), (0x27D, 10, 1, FieldRule::NoEffect));
+    // (WaveOnly: the rule that takes every value, never reads the field and counts a nonzero one, `cs_wave_sizing_fields_take_every_value`.)
+    assert_eq!((off.index, off.lo, off.bits, off.rule), (0x27D, 0, 10, FieldRule::WaveOnly));
+    assert_eq!((imm.index, imm.lo, imm.bits, imm.rule), (0x27D, 10, 1, FieldRule::WaveOnly));
     assert_eq!(off.address(), 0xB9F4);
     let run = |word: u32| {
         let mut r = regs();
@@ -2290,8 +2291,8 @@ mod seam_consumer {
         r.set(Space::Sh, 0x212, 0);
         assert_eq!(t.dispatch(&direct_packet([1, 1, 1], 0), p, &r), Verdict::SkipDetail(refusal::FLOAT_MODE_DIFFERS, 0xB848));
         let mut r = regs_for(READER_AT, TABLE);
-        r.set(Space::Sh, 0x20A, 1);
-        assert_eq!(t.dispatch(&direct_packet([1, 1, 1], 0), p, &r), Verdict::SkipDetail(refusal::REG_FIELD_UNDEFINED, 0xB828));
+        r.set(Space::Sh, 0x228, 1);
+        assert_eq!(t.dispatch(&direct_packet([1, 1, 1], 0), p, &r), Verdict::SkipDetail(refusal::REG_FIELD_UNDEFINED, 0xB8A0));
         assert_eq!(t.holes.0.len(), 2);
         assert!(t.gpu.lock().runs.is_empty());
         // Where it must change nothing: the registers of the saved frames run as before.

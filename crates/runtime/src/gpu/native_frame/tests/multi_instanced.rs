@@ -71,10 +71,16 @@ fn multi_instanced_with_no_instance_is_counted_and_draws_nothing() {
 }
 
 /// A packet of another argument count (the six an older library wrote, or one with an extra dword) has no defined field: counted, named with
-/// its argument count, handed to nothing. The control: the seven are handed on.
+/// its argument count, handed to nothing. The control: the seven are handed on. A packet with fewer than the six arguments the library always
+/// writes is `packet_payload_short` (the walk's rule of cp1refuse, `pm4_min::private_args_min`): not run, so not counted as a draw.
 #[test]
 fn multi_instanced_of_another_argument_count_is_named_and_handed_to_nothing() {
-    for args in [vec![], vec![6, 0x1000, 0, 0, 0, 2], vec![6, 0x1000, 0, 0, 0, 2, 0, 9]] {
+    let (mut rig, seen) = rig_with_hook();
+    rig.run(&private(pop::DRAW_INDEX_MULTI_INSTANCED, &[]));
+    assert_eq!(rig.counts().draw_multi_instanced, 0);
+    assert!(seen.lock().is_empty());
+    assert_eq!(named_skips(&rig), vec![(format!("packet_payload_short:{:#x}", crate::gpu::native_frame::pm4_min::PRIVATE_DETAIL | pop::DRAW_INDEX_MULTI_INSTANCED), 1)]);
+    for args in [vec![6, 0x1000, 0, 0, 0, 2], vec![6, 0x1000, 0, 0, 0, 2, 0, 9]] {
         let (mut rig, seen) = rig_with_hook();
         let n = args.len();
         rig.run(&private(pop::DRAW_INDEX_MULTI_INSTANCED, &args));

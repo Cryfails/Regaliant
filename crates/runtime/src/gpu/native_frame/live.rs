@@ -2869,6 +2869,14 @@ impl ImageStore for LockedImages {
         self.shared.lock_images().0.set_live_life(life)
     }
 
+    fn attach_sparse(&mut self, host: Option<super::images::sparse::host::SharedBinder>, lane: Arc<super::images::sparse::feed::SparseLane>, pending: Arc<super::images::sparse::host::PendingMaps>) {
+        self.shared.lock_images().0.attach_sparse(host, lane, pending)
+    }
+
+    fn map_work(&mut self, io: &mut Io<'_>) {
+        self.shared.lock_images().0.map_work(io)
+    }
+
     fn set_live_flight(&mut self, flight: Arc<super::lockstat::Flight>) {
         self.shared.lock_images().0.set_live_flight(flight)
     }
@@ -5117,7 +5125,7 @@ mod tests {
         let hooks = Hooks::new(r.spine.clone(), r.arena.clone());
         let a = BASE + 0x1000;
         let at = At { queue: crate::gpu::GFX, submit: 3, packet: 0x500, seq: 7 };
-        let d = DispatchPacket { groups: Some([1, 1, 1]), indirect: None, initiator: 0, predicated: false };
+        let d = DispatchPacket { groups: Some([1, 1, 1]), indirect: None, initiator: crate::gpu::native_frame::compute::INITIATOR_COMPUTE_SHADER_EN, predicated: false };
         // The store has no such program (NoSlots, NoShaders): the dispatch is refused by name and may have written anywhere.
         let v = r.dispatch.lock().dispatch(&at, &d, 0xd07cc984c3426d63, &Regs::new());
         assert!(matches!(v, Verdict::Skip(_)), "{v:?}");
@@ -6033,7 +6041,7 @@ mod tests {
         for (id, slot, _queue, mut dispatch) in queues {
             threads.push(std::thread::spawn(move || {
                 let regs = Regs::new();
-                let d = DispatchPacket { groups: Some([1, 1, 1]), indirect: None, initiator: 0, predicated: false };
+                let d = DispatchPacket { groups: Some([1, 1, 1]), indirect: None, initiator: crate::gpu::native_frame::compute::INITIATOR_COMPUTE_SHADER_EN, predicated: false };
                 let mut skips = 0u64;
                 for k in 0..per_queue {
                     let at = At { queue: id, submit: 1, packet: 0x500 + 4 * k, seq: 2 * k };
@@ -6549,7 +6557,7 @@ mod tests {
     fn live_draw_a_dispatch_on_the_gfx_queue_closes_the_draw_lane_and_another_queues_does_not() {
         let r = Rig::new(true);
         let at = At { queue: crate::gpu::GFX, submit: 3, packet: 0x500, seq: 7 };
-        let d = DispatchPacket { groups: Some([1, 1, 1]), indirect: None, initiator: 0, predicated: false };
+        let d = DispatchPacket { groups: Some([1, 1, 1]), indirect: None, initiator: crate::gpu::native_frame::compute::INITIATOR_COMPUTE_SHADER_EN, predicated: false };
         // (The queue's lane is made at its first draw: a dispatch before any draw has nothing to close.)
         let regs = Regs::new();
         r.draws.lock().command(&command_ctx(&regs, crate::gpu::GFX, 6));
@@ -7000,7 +7008,7 @@ mod tests {
     fn live_lvimgcmd_a_refused_command_with_unknown_writes_voids_the_fill_proofs_and_one_that_wrote_nothing_unknown_does_not() {
         let (r, log) = cmd_rig();
         let at = At { queue: crate::gpu::GFX, submit: 3, packet: 0x500, seq: 7 };
-        let d = DispatchPacket { groups: Some([1, 1, 1]), indirect: None, initiator: 0, predicated: false };
+        let d = DispatchPacket { groups: Some([1, 1, 1]), indirect: None, initiator: crate::gpu::native_frame::compute::INITIATOR_COMPUTE_SHADER_EN, predicated: false };
         // No program in the store (NoSlots, NoShaders): the dispatch is refused by name and may have written anywhere.
         let v = r.dispatch.lock().dispatch(&at, &d, 0xd07cc984c3426d63, &Regs::new());
         assert!(matches!(v, Verdict::Skip(_)), "{v:?}");
@@ -7112,7 +7120,7 @@ mod tests {
         // The sink's own refusals: no program in the store (a Skip verdict), and a dispatch the book skipped before the sink.
         let r = Rig::new(true);
         let at = At { queue: crate::gpu::GFX, submit: 3, packet: 0x500, seq: 7 };
-        let dp = DispatchPacket { groups: Some([1, 1, 1]), indirect: None, initiator: 0, predicated: false };
+        let dp = DispatchPacket { groups: Some([1, 1, 1]), indirect: None, initiator: crate::gpu::native_frame::compute::INITIATOR_COMPUTE_SHADER_EN, predicated: false };
         let base = count::snapshot();
         let v = r.dispatch.lock().dispatch(&at, &dp, 0xd07cc984c3426d63, &Regs::new());
         assert!(matches!(v, Verdict::Skip(_)), "{v:?}");

@@ -20,6 +20,15 @@
 //! gates sit at the stores' write sites, one relaxed load each, reached per translation, creation
 //! or learned spec, never per draw or dispatch).
 //!
+//! The same rule for the session's other files in the root (G272, the whole mechanism): Streamline's
+//! markers (`streamline-ok.txt`, `-deaths.txt`, `-crashed.txt`, `-loading-<pid>.txt`) are kept in
+//! memory by `Markers` and read back first, so the upscaler choice is the one a writable session
+//! makes; the running marker (`running.txt`), the preparation's stop file, the root folder's
+//! creation, the safe-mode scratch file (moved to the temp folder) and the translation
+//! fingerprint's cache file are not written. Run logs and dumps (the run's own folder) and the
+//! game's own writable folders (`runtime`: saves, temp, data, devlog) are the session's own
+//! output, one folder per process or per data folder, not the store, and are not gated.
+//!
 //! Not covered: the native shader object store and the A7 capture, which name their own folders
 //! through `DS_NATIVE_STORE`, `DS_NATIVE_INPUT` and `DS_A7_CAPTURE` (never the shared root).
 
@@ -42,6 +51,73 @@ pub fn set() {
 #[inline]
 pub fn active() -> bool {
     ACTIVE.load(Ordering::Relaxed)
+}
+
+/// Small marker files a session reads and changes in the root (Streamline's `streamline-ok.txt`,
+/// `streamline-deaths.txt`, `streamline-crashed.txt` and this start's `streamline-loading-<pid>.txt`,
+/// `gpu::upscale`): read from the disk, written and removed on it. With the switch nothing
+/// reaches the disk: what the session writes or removes is kept in memory and read back first, so
+/// the session sees the same files as a writable one would have left (the same upscaler choice),
+/// and the disk keeps what it had. Cost: a map lookup per marker read or write, a handful per
+/// start (DLSS's first load), none per frame.
+pub struct Markers {
+    /// `Some`: fixed (a test's); `None`: follows the session's switch (`active`).
+    fixed: Option<bool>,
+    /// Path -> what the session left there: `Some(text)` written, `None` removed.
+    overlay: parking_lot::Mutex<BTreeMap<PathBuf, Option<String>>>,
+}
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+impl Markers {
+    pub const fn new() -> Self {
+        Self { fixed: None, overlay: parking_lot::Mutex::new(BTreeMap::new()) }
+    }
+
+    #[cfg(test)]
+    pub fn with_read_only(read_only: bool) -> Self {
+        Self { fixed: Some(read_only), overlay: parking_lot::Mutex::new(BTreeMap::new()) }
+    }
+
+    /// Whether this session's marker changes stay in memory.
+    pub fn read_only(&self) -> bool {
+        self.fixed.unwrap_or_else(active)
+    }
+
+    /// The file's text: what the session left in memory, else the disk's (None: not there).
+    pub fn read(&self, path: &Path) -> Option<String> {
+        if self.read_only() {
+            if let Some(v) = self.overlay.lock().get(path) {
+                return v.clone();
+            }
+        }
+        std::fs::read_to_string(path).ok()
+    }
+
+    /// Writes the file (with the switch: in memory only). Whether it was written.
+    pub fn write(&self, path: &Path, text: &str) -> bool {
+        if self.read_only() {
+            self.overlay.lock().insert(path.to_path_buf(), Some(text.to_string()));
+            return true;
+        }
+        std::fs::write(path, text).is_ok()
+    }
+
+    /// Removes the file (with the switch: in memory only, the disk's copy read as gone).
+    pub fn remove(&self, path: &Path) {
+        if self.read_only() {
+            self.overlay.lock().insert(path.to_path_buf(), None);
+            return;
+        }
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// The session's marker files (`gpu::upscale`).
+pub fn markers() -> &'static Markers {
+    static M: Markers = Markers::new();
+    &M
 }
 
 #[cfg(test)]
@@ -151,6 +227,37 @@ mod tests {
         let before = snapshot(&root);
         run_child(&root, "ro");
         assert_eq!(snapshot(&root), before);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The marker handle: with the switch a write, a removal and a read stay in memory and shadow
+    /// the disk's file; without it they are the disk's.
+    #[test]
+    fn markers_stay_in_memory_with_the_switch_and_on_the_disk_without() {
+        let root = scratch("markers");
+        let (f, g) = (root.join("a.txt"), root.join("b.txt"));
+        std::fs::write(&f, "disk").unwrap();
+        let before = snapshot(&root);
+        let ro = Markers::with_read_only(true);
+        assert!(ro.read_only());
+        assert_eq!(ro.read(&f), Some("disk".to_string()), "a read sees the disk until the session changes it");
+        assert!(ro.write(&f, "mem"));
+        assert_eq!(ro.read(&f), Some("mem".to_string()));
+        ro.remove(&f);
+        assert_eq!(ro.read(&f), None, "a removed file reads as gone though the disk still has it");
+        assert!(ro.write(&g, "new"));
+        assert_eq!(ro.read(&g), Some("new".to_string()));
+        assert_eq!(snapshot(&root), before, "the disk changed");
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "disk");
+        let rw = Markers::with_read_only(false);
+        assert!(!rw.read_only());
+        assert_eq!(rw.read(&f), Some("disk".to_string()));
+        assert!(rw.write(&g, "new"));
+        assert_eq!(std::fs::read_to_string(&g).unwrap(), "new");
+        rw.remove(&f);
+        assert!(!f.exists());
+        assert_eq!(rw.read(&f), None);
+        assert!(!rw.write(&root.join("no-folder").join("c.txt"), "x"), "a write that fails says so");
         let _ = std::fs::remove_dir_all(&root);
     }
 

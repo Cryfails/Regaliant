@@ -97,7 +97,8 @@ pub(super) struct ObjectView {
     pub registered: RegisteredStage,
     /// The stage's user data dword count (its RSRC2 pair's USER_SGPR and USER_SGPR_MSB fields, `stagedecode::user_count`).
     pub user_sgprs: u16,
-    /// The RSRC2 pair's TRAP_PRESENT bit (`rdna::translate::RSRC2_TRAP_PRESENT`), the rest of the word cleared.
+    /// The RSRC2 pair's bits the stage's spec carries (`Spec::cs_rsrc2`), the rest of the word cleared: TRAP_PRESENT (`rdna::translate::RSRC2_TRAP_PRESENT`),
+    /// and for a pixel stage also the two POPS collision loads (`rdna::translate::RSRC2_PS_BITS`).
     pub trap_present: u32,
     /// The stage's own float mode, from the RSRC1 pair of its header (`rdna::translate::floatmode`).
     pub float_mode: rdna::translate::floatmode::FloatMode,
@@ -169,7 +170,7 @@ impl ObjectView {
             (Some(v), None) => (rdna::translate::floatmode::FloatMode::from_rsrc1(stage, v), (v & rdna::vgprs::FIELD_MASK) as u8),
             _ => return Err(rdna::translate::floatmode::refusal::HEADER_MISSING),
         };
-        Ok(Self { header, registered, user_sgprs: user_count(value), trap_present: value & rdna::translate::RSRC2_TRAP_PRESENT, float_mode, vgprs })
+        Ok(Self { header, registered, user_sgprs: user_count(value), trap_present: value & if kind == BUNDLE_VERTEX { rdna::translate::RSRC2_TRAP_PRESENT } else { rdna::translate::RSRC2_PS_BITS }, float_mode, vgprs })
     }
 
     pub(super) fn vertex(&self) -> Option<VertexInputs> {

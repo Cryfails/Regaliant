@@ -937,7 +937,12 @@ pub enum Kind {
     /// * the small primitive filter (PA_SU_SMALL_PRIM_FILTER_CNTL): it drops only primitives that cover no sample, which
     ///   rasterization turns into no fragment as well (RADV writes SMALL_PRIM_FILTER_ENABLE set for Vulkan, so Vulkan's result
     ///   holds with the filter on; with it off the same primitives rasterize to nothing);
-    /// * PA_CL_VTE_CNTL.PERFCOUNTER_REF: a performance counter reference.
+    /// * PA_CL_VTE_CNTL.PERFCOUNTER_REF: a performance counter reference;
+    /// * PA_SC_SHADER_CONTROL.LOAD_COLLISION_WAVEID and LOAD_INTRAWAVE_COLLISION: they make the scan converter hand the hardware's own
+    ///   primitive-ordering data to the wave. Mesa's POPS documentation (docs.mesa3d.org, drivers/amd/hw/pops): both these bits and the same
+    ///   fields of SPI_SHADER_PGM_RSRC2_PS "must be enabled" for the data to arrive. Whether the program reads the words is the program's own
+    ///   RSRC2 (the pixel stage's spec, `translate::RSRC2_LOAD_COLLISION_WAVEID`), and the translation seeds them as constants because the
+    ///   Vulkan interlock orders the program (`translate::POPS_COLLISION_SGPR`), so these two bits select nothing the translation reads.
     Free,
     /// The field is read only where another rule has already refused every value that makes it matter, so no value of the field
     /// is read: the user clip plane words behind PA_CL_CLIP_CNTL.UCP_ENA, the viewports above zero behind the vertex stage's
@@ -1270,8 +1275,8 @@ pub static FIELDS: &[Field] = &[
     f!(Kind::Gated, Need::Always, "ctx-0948", "PA_SC_AA_SAMPLE_LOCS_PIXEL_X#Y#_#.S15_Y", 0x28C04, 4, 0x10, 28, 4),
     // PA_SC_SHADER_CONTROL
     f!(Kind::Free, Need::Always, "ctx-0953", "PA_SC_SHADER_CONTROL.REALIGN_DQUADS_AFTER_N_WAVES", 0x28C40, 1, 0x0, 0, 2),
-    f!(Kind::Is(0), Need::Always, "ctx-0954", "PA_SC_SHADER_CONTROL.LOAD_COLLISION_WAVEID", 0x28C40, 1, 0x0, 2, 1),
-    f!(Kind::Is(0), Need::Always, "ctx-0955", "PA_SC_SHADER_CONTROL.LOAD_INTRAWAVE_COLLISION", 0x28C40, 1, 0x0, 3, 1),
+    f!(Kind::Free, Need::Always, "ctx-0954", "PA_SC_SHADER_CONTROL.LOAD_COLLISION_WAVEID", 0x28C40, 1, 0x0, 2, 1),
+    f!(Kind::Free, Need::Always, "ctx-0955", "PA_SC_SHADER_CONTROL.LOAD_INTRAWAVE_COLLISION", 0x28C40, 1, 0x0, 3, 1),
     f!(Kind::Free, Need::Always, "ctx-0956", "PA_SC_SHADER_CONTROL.WAVE_BREAK_REGION_SIZE", 0x28C40, 1, 0x0, 5, 2),
     // PA_SC_BINNER_CNTL_0
     f!(Kind::Free, Need::Always, "ctx-0957", "PA_SC_BINNER_CNTL_0.BINNING_MODE", 0x28C44, 1, 0x0, 0, 2),
@@ -2119,6 +2124,22 @@ mod tests {
             let mut r = raster_baseline();
             set(&mut r, addr, 1 << bit);
             assert_eq!(raster_registers(&r, false, false), Err(name));
+        }
+    }
+
+    /// PA_SC_SHADER_CONTROL.LOAD_COLLISION_WAVEID (bit 2) and LOAD_INTRAWAVE_COLLISION (bit 3), the two enables the console's primitive ordered pixel
+    /// shading needs beside the pixel stage's own (`translate::RSRC2_LOAD_COLLISION_WAVEID`): every value of the pair is taken (cgshdpopsxlate),
+    /// beside the other fields of the word (REALIGN_DQUADS_AFTER_N_WAVES bits 1:0, WAVE_BREAK_REGION_SIZE bits 6:5), which stay free as before.
+    #[test]
+    fn the_pops_collision_enables_of_pa_sc_shader_control_are_taken_in_every_combination() {
+        for word in 0u32..0x80 {
+            let mut r = raster_baseline();
+            set(&mut r, 0x28C40, word);
+            assert_eq!(raster_registers(&r, true, true), Ok(()), "{word:#x}");
+        }
+        for id in ["ctx-0954", "ctx-0955"] {
+            let f = FIELDS.iter().find(|f| f.row == id).unwrap_or_else(|| panic!("{id}"));
+            assert_eq!(f.kind, Kind::Free, "{id}");
         }
     }
 

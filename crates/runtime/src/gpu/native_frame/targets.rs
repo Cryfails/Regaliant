@@ -111,11 +111,7 @@ pub mod refusal {
     pub const TARGET_BLEND_BYPASS_WITH_BLEND: &str = "target_blend_bypass_with_blend";
     /// DB_RENDER_OVERRIDE.FORCE_COLOR_KILL (bit 10) or DB_RENDER_OVERRIDE2.DISABLE_COLOR_ON_VALIDATION (bit 7) with a colour slot written.
     pub const TARGET_COLOR_KILL_UNMODELED: &str = "target_color_kill_unmodeled";
-    /// DB_SHADER_CONTROL.EXEC_IF_OVERLAPPED (bit 17): the register database names it and no source read (Mesa, PAL, the RDNA 2 ISA, the
-    /// Linux headers) says what it does, and neither Mesa nor PAL ever sets it (radv sets PRIMITIVE_ORDERED_PIXEL_SHADER alone for POPS).
-    /// (EXEC_ON_HIER_FAIL and DB_RENDER_OVERRIDE.FORCE_SHADER_Z_ORDER are applied and
-    /// inert: `ps_order`.)
-    pub const DB_SHADER_ORDER_UNMODELED: &str = "db_shader_order_unmodeled";
+    /// (EXEC_ON_HIER_FAIL and DB_RENDER_OVERRIDE.FORCE_SHADER_Z_ORDER are applied and inert: `ps_order`. EXEC_IF_OVERLAPPED is inert: `exec_if_overlapped`.)
     /// DB_SHADER_CONTROL.CONSERVATIVE_Z_EXPORT value 3, EXPORT_RESERVED (0, 1 and 2 are the promises `ConservativeZExport` names).
     pub const CONSERVATIVE_Z_EXPORT_RESERVED: &str = "conservative_z_export_reserved";
     /// DB_SHADER_CONTROL.ALPHA_TO_MASK_DISABLE (bit 11) with DB_ALPHA_TO_MASK.ALPHA_TO_MASK_ENABLE (bit 0) set: alpha to mask is enabled and
@@ -499,7 +495,9 @@ pub(in crate::gpu) mod ps_rows {
     /// Draws whose primitive ordered pixel shading is declared as the pixel interlock, and those drawn in the plain order for want of the offer.
     pub const OVERLAP_INTERLOCK: usize = SPLIT + 18;
     pub const OVERLAP_UNOFFERED: usize = SPLIT + 19;
-    pub const COUNT: usize = SPLIT + 20;
+    /// Draws whose DB_SHADER_CONTROL has EXEC_IF_OVERLAPPED (bit 17) set: taken as no change, counted (`exec_if_overlapped`).
+    pub const EXEC_IF_OVERLAPPED: usize = SPLIT + 20;
+    pub const COUNT: usize = SPLIT + 21;
     /// The rows' names; the first three are printed whenever the census asks, the others when counted.
     pub const NAMES: [&str; COUNT] = [
         "ps_store_early_late", "ps_store_late_fallback", "ps_noop_no_fragment_stage", "ps_store_early_alpha_to_mask",
@@ -507,7 +505,7 @@ pub(in crate::gpu) mod ps_rows {
         "ps_mem_z1_hier0_noop0", "ps_mem_z1_hier0_noop1", "ps_mem_z1_hier1_noop0", "ps_mem_z1_hier1_noop1",
         "ps_mem_z2_hier0_noop0", "ps_mem_z2_hier0_noop1", "ps_mem_z2_hier1_noop0", "ps_mem_z2_hier1_noop1",
         "ps_mem_z3_hier0_noop0", "ps_mem_z3_hier0_noop1", "ps_mem_z3_hier1_noop0", "ps_mem_z3_hier1_noop1",
-        "ps_mem_depth_before_shader", "ps_export_inert_early", "ps_overlap_interlock", "ps_overlap_order_unoffered",
+        "ps_mem_depth_before_shader", "ps_export_inert_early", "ps_overlap_interlock", "ps_overlap_order_unoffered", "ps_exec_if_overlapped",
     ];
 }
 
@@ -531,7 +529,7 @@ pub(in crate::gpu) enum PopsForm {
 /// operations "must happen before interlocked operations in fragment shader invocations that execute later in rasterization order and cover at
 /// least one sample in the same pixel" and after the earlier ones. A pixel is the coarser granule than a sample, so it orders at least what
 /// any value 0 to 4 asks (the finer granularity of a sample interlock is a speed choice of the hardware, not an order the program lacks).
-/// Values 5 to 7 name no sample count in any source read: refused by name. EXEC_IF_OVERLAPPED (bit 17) is `decode`'s own refusal. Two bit
+/// Values 5 to 7 name no sample count in any source read: refused by name. EXEC_IF_OVERLAPPED (bit 17) is `exec_if_overlapped`'s. Two bit
 /// tests per draw with a pixel stage.
 pub(in crate::gpu) fn pops_form(shader: u32, pixel_interlock: bool) -> Result<PopsForm, &'static str> {
     if shader & (1 << 16) == 0 {
@@ -541,6 +539,19 @@ pub(in crate::gpu) fn pops_form(shader: u32, pixel_interlock: bool) -> Result<Po
         return Err(refusal::POPS_OVERLAP_SAMPLES_RESERVED);
     }
     Ok(if pixel_interlock { PopsForm::Interlock } else { PopsForm::Plain })
+}
+
+/// DB_SHADER_CONTROL.EXEC_IF_OVERLAPPED (bit 17), a register field of the console's primitive ordered pixel shading (Mesa `gfx103.json`, GFX9 to
+/// GFX10.3): the best evidence decides it, named, owner G391 (a refusal for want of a source is not allowed). Mesa's POPS documentation
+/// (docs.mesa3d.org, drivers/amd/hw/pops, "Unresearched options"): the field is among the "largely unresearched options found in the register
+/// declarations", "PAL doesn't use" it and "No effect was found" in testing; Mesa's own driver sets PRIMITIVE_ORDERED_PIXEL_SHADER and
+/// POPS_OVERLAP_NUM_SAMPLES for a program that orders and never this bit, nor does radeonsi. The saves set it on no draw (a scan of every pixel
+/// record of the saved stores, 20030 records, 0 with bit 17). So the rule is: the bit changes nothing the translation or the draw does (the
+/// interlock orders the program as it is, with or without it), and a draw that sets it is counted (`ps_rows::EXEC_IF_OVERLAPPED`) so a title that
+/// uses it shows. The risk is named: if the console runs a shader for a fragment that would otherwise be culled so that its ordered section
+/// still happens, the bit has a visible effect no source describes. Whether the bit is set is the only thing read; every value is taken.
+pub(in crate::gpu) fn exec_if_overlapped(shader: u32) -> bool {
+    shader & (1 << 17) != 0
 }
 
 /// DEPTH_BEFORE_SHADER (bit 12) with Z_EXPORT_ENABLE, STENCIL_TEST_VAL_EXPORT_ENABLE or STENCIL_OP_VAL_EXPORT_ENABLE (bits 0 to 2): the console forces
@@ -639,7 +650,7 @@ fn draw_fields(regs: &Regs, colors: &[Option<ColorTarget>; MAX_COLOR], facts: &D
     if shader & (1 << 23) != 0 {
         return Err(refusal::POST_DEPTH_COVERAGE_UNSUPPORTED);
     }
-    // Rows of round R6b. DB_SHADER_CONTROL (Mesa `gfx103.json`): EXEC_IF_OVERLAPPED bit 17 (refused: a primitive-ordered pixel shader's drain),
+    // Rows of round R6b. DB_SHADER_CONTROL (Mesa `gfx103.json`): EXEC_IF_OVERLAPPED bit 17 (taken as no change: `exec_if_overlapped`),
     // CONSERVATIVE_Z_EXPORT bits 14:13 (enum ConservativeZExport: 0 EXPORT_ANY_Z, 1 EXPORT_LESS_THAN_Z, 2 EXPORT_GREATER_THAN_Z, 3 EXPORT_RESERVED),
     // ALPHA_TO_MASK_DISABLE bit 11; DB_RENDER_OVERRIDE bit 10 (FORCE_COLOR_KILL), DB_RENDER_OVERRIDE2 bit 7 (DISABLE_COLOR_ON_VALIDATION).
     // (EXEC_ON_HIER_FAIL bit 9 and DB_RENDER_OVERRIDE bit 6, FORCE_SHADER_Z_ORDER, are `ps_order`'s: the first picks the late order, the second is a
@@ -648,9 +659,7 @@ fn draw_fields(regs: &Regs, colors: &[Option<ColorTarget>; MAX_COLOR], facts: &D
     // Fragment Operations: with those modes "the implementation may perform depth bounds test before fragment shading and perform an
     // additional depth test immediately after that using the interpolated depth value", an extra test that leaves the result alone.
     let (over, over2) = (ctx(regs, 0x2800C), ctx(regs, 0x28010));
-    if shader & (1 << 17) != 0 {
-        return Err(refusal::DB_SHADER_ORDER_UNMODELED);
-    }
+    // (EXEC_IF_OVERLAPPED, bit 17: taken as no change and counted, `exec_if_overlapped`.)
     if (shader >> 13) & 3 == 3 {
         return Err(refusal::CONSERVATIVE_Z_EXPORT_RESERVED);
     }
@@ -1017,7 +1026,7 @@ pub(in crate::gpu) enum Disp {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::gpu) enum Why {
     CacheControl, Reserved, Occlusion, DepthAccel, HtileEncoding, DccMetadata, MetaAbsent, PrtGated, VrsGated, CoverageGated, ShaderZOrderHint,
-    DownconvertGated, SxOptDisable, Dfsm, DualQuad, SResults, Preload, PopsGated, MsaaGated, ResourceLevel, Legacy, FetchSize,
+    DownconvertGated, SxOptDisable, Dfsm, DualQuad, SResults, Preload, PopsGated, ExecIfOverlapped, MsaaGated, ResourceLevel, Legacy, FetchSize,
 }
 
 impl Why {
@@ -1041,6 +1050,7 @@ impl Why {
             Why::SResults => "a parameter of the stencil-results compare, active only with its ENABLE bit, which is refused (`db_sresults_compare_unmodeled`)",
             Why::Preload => "the region the depth block preloads into its cache: a cache preload hint, not a value",
             Why::PopsGated => "the sample count of primitive-ordered pixel shaders: the interlock's pixel granule orders at least what any sample count asks (`pops_form`)",
+            Why::ExecIfOverlapped => "DB_SHADER_CONTROL.EXEC_IF_OVERLAPPED, an unresearched option of the console's own primitive ordering: no driver sets it and no test found an effect, so the pixel interlock orders the program as it is whatever it holds; counted (`exec_if_overlapped`, owner G391's best-evidence answer)",
             Why::MsaaGated => "the one-fragment pixel-stage invoke of a multi-fragment surface: a surface with more than one sample or fragment is refused (`msaa_unsupported`)",
             Why::ResourceLevel => "the descriptor's RESOURCE_LEVEL, written 1 by every driver builder and absent from Vulkan: the same rule as the T# bit (`images/tsharp.rs`: ISA Table 45 \"Set to 1\", PAL and Mesa write 1, Vulkan has no such field)",
             Why::Legacy => "the index into the gfx6 to gfx8 tile-mode table; the swizzle mode (CB_COLORn_ATTRIB3.COLOR_SW_MODE) gives the layout on this chip family",
@@ -1068,6 +1078,7 @@ impl Why {
             Why::SResults => "Mesa gfx103.json types DB_SRESULTS_COMPARE_STATE0 and 1 (COMPAREFUNCn enum CompareFrag, COMPAREVALUEn, COMPAREMASKn, ENABLEn)",
             Why::Preload => "Mesa gfx103.json type DB_PRELOAD_CONTROL (START_X, START_Y, MAX_X, MAX_Y)",
             Why::PopsGated => "Mesa gfx103.json DB_SHADER_CONTROL.POPS_OVERLAP_NUM_SAMPLES beside PRIMITIVE_ORDERED_PIXEL_SHADER; Mesa radv_cmd_buffer.c (0 for PixelInterlock, log2 of the samples for SampleInterlock); draw_fields' POPS_OVERLAP_SAMPLES_RESERVED gate",
+            Why::ExecIfOverlapped => "Mesa gfx103.json DB_SHADER_CONTROL.EXEC_IF_OVERLAPPED (GFX9 to GFX10.3); Mesa docs.mesa3d.org drivers/amd/hw/pops, \"Unresearched options\": PAL does not use it and no effect was found in testing",
             Why::MsaaGated => "Mesa gfx103.json CB_COLOR_CONTROL.ENABLE_1FRAG_PS_INVOKE; slot_fields' MSAA_UNSUPPORTED gate (CB_COLORn_ATTRIB NUM_SAMPLES, NUM_FRAGMENTS)",
             Why::ResourceLevel => "RDNA2 ISA Table 45 (bit \"Resource level, Set to 1\"), PAL gfx9Device.cpp and Mesa ac_gpu_info.c as cited in images/tsharp.rs; Mesa gfx103.json CB_COLOR0_ATTRIB3.RESOURCE_LEVEL; the saves write 1 on every written slot of every draw",
             Why::Legacy => "Mesa gfx103.json CB_COLOR0_ATTRIB.TILE_MODE_INDEX beside CB_COLOR0_ATTRIB3.COLOR_SW_MODE",
@@ -1315,7 +1326,7 @@ pub(in crate::gpu) const FIELDS: &[Field] = &[
     Field { id: "ctx-0507", reg: "DB_SHADER_CONTROL", name: "CONSERVATIVE_Z_EXPORT", addr: 0x2880C, count: 1, stride: 0x0, lo: 13, hi: 14, disp: Disp::Refused(refusal::CONSERVATIVE_Z_EXPORT_RESERVED) },
     Field { id: "ctx-0508", reg: "DB_SHADER_CONTROL", name: "DUAL_QUAD_DISABLE", addr: 0x2880C, count: 1, stride: 0x0, lo: 15, hi: 15, disp: Disp::Inert(Why::DualQuad) },
     Field { id: "ctx-0509", reg: "DB_SHADER_CONTROL", name: "PRIMITIVE_ORDERED_PIXEL_SHADER", addr: 0x2880C, count: 1, stride: 0x0, lo: 16, hi: 16, disp: Disp::Applied("targets.rs pops_form (the pixel interlock where offered, else the plain order counted)") },
-    Field { id: "ctx-0510", reg: "DB_SHADER_CONTROL", name: "EXEC_IF_OVERLAPPED", addr: 0x2880C, count: 1, stride: 0x0, lo: 17, hi: 17, disp: Disp::Refused(refusal::DB_SHADER_ORDER_UNMODELED) },
+    Field { id: "ctx-0510", reg: "DB_SHADER_CONTROL", name: "EXEC_IF_OVERLAPPED", addr: 0x2880C, count: 1, stride: 0x0, lo: 17, hi: 17, disp: Disp::Inert(Why::ExecIfOverlapped) },
     Field { id: "ctx-0511", reg: "DB_SHADER_CONTROL", name: "POPS_OVERLAP_NUM_SAMPLES", addr: 0x2880C, count: 1, stride: 0x0, lo: 20, hi: 22, disp: Disp::Inert(Why::PopsGated) },
     Field { id: "ctx-0512", reg: "DB_SHADER_CONTROL", name: "PRE_SHADER_DEPTH_COVERAGE_ENABLE", addr: 0x2880C, count: 1, stride: 0x0, lo: 23, hi: 23, disp: Disp::Refused(refusal::POST_DEPTH_COVERAGE_UNSUPPORTED) },
     Field { id: "ctx-0776", reg: "DB_HTILE_SURFACE", name: "RESERVED_FIELD_1", addr: 0x28ABC, count: 1, stride: 0x0, lo: 0, hi: 0, disp: Disp::Inert(Why::Reserved) },
@@ -2254,8 +2265,9 @@ mod tests {
         assert!(decode(&r, ColorSelect::of(&r, 0)).is_ok());
         let mut r = Regs::new();
         set(&mut r, 0x28034, (64 << 16) | 64);
+        // EXEC_IF_OVERLAPPED is taken as no change (`exec_if_overlapped`), not refused.
         set(&mut r, 0x2880C, 1 << 17);
-        assert_eq!(decode(&r, ColorSelect::of(&r, 0)), Err(refusal::DB_SHADER_ORDER_UNMODELED));
+        assert!(decode(&r, ColorSelect::of(&r, 0)).is_ok());
         // EXEC_ON_HIER_FAIL and FORCE_SHADER_Z_ORDER are the draw's order, not refusals.
         set(&mut r, 0x2880C, 1 << 9);
         set(&mut r, 0x2800C, 1 << 6);
@@ -2610,7 +2622,7 @@ mod tests {
         assert_eq!(ps_rows::NAMES[ps_rows::DEPTH_BEFORE_SHADER_SPLIT], "ps_mem_depth_before_shader");
         assert_eq!(ps_rows::NAMES[ps_rows::EXPORT_INERT_EARLY], "ps_export_inert_early");
         assert_eq!(ps_rows::EXPORT_INERT_EARLY, ps_rows::DEPTH_BEFORE_SHADER_SPLIT + 1);
-        assert_eq!(ps_rows::OVERLAP_UNOFFERED + 1, ps_rows::COUNT);
+        assert_eq!(ps_rows::EXEC_IF_OVERLAPPED + 1, ps_rows::COUNT);
         assert_eq!(seen.len(), 16);
         assert_eq!(&ps_rows::NAMES[..4], ["ps_store_early_late", "ps_store_late_fallback", "ps_noop_no_fragment_stage", "ps_store_early_alpha_to_mask"]);
     }
@@ -2643,7 +2655,7 @@ mod tests {
         assert_eq!(decode(&r, all_sel(&r)), Ok(want), "FORCE_SHADER_Z_ORDER");
         let mut r = all_targets();
         set(&mut r, 0x2880C, 1 << 17);
-        assert_eq!(decode(&r, all_sel(&r)), Err(refusal::DB_SHADER_ORDER_UNMODELED));
+        assert_eq!(decode(&r, all_sel(&r)), Ok(want), "EXEC_IF_OVERLAPPED changes nothing");
     }
 
     /// Primitive ordered pixel shading (cgshdpsorderjoin): every value of bit 16 and POPS_OVERLAP_NUM_SAMPLES, the pixel interlock offered and
@@ -2676,16 +2688,24 @@ mod tests {
         }
         set(&mut r, 0x2880C, (1 << 16) | (5 << 20));
         assert_eq!(decode(&r, ColorSelect::of(&r, 0)), Err(refusal::POPS_OVERLAP_SAMPLES_RESERVED));
-        set(&mut r, 0x2880C, (1 << 16) | (1 << 17));
-        assert_eq!(decode(&r, ColorSelect::of(&r, 0)), Err(refusal::DB_SHADER_ORDER_UNMODELED));
-        // The table: bit 16 is applied by `pops_form`, EXEC_IF_OVERLAPPED stays refused.
+        // EXEC_IF_OVERLAPPED beside bit 16 and alone: every value is taken (`exec_if_overlapped`: no change, counted).
+        for word in [(1 << 16) | (1 << 17), 1 << 17, (1 << 16) | (1 << 17) | (3 << 20)] {
+            set(&mut r, 0x2880C, word);
+            assert!(decode(&r, ColorSelect::of(&r, 0)).is_ok(), "{word:#x}");
+            assert_eq!(exec_if_overlapped(word), true);
+        }
+        for word in [0, 1 << 16, (1 << 16) | (4 << 20), !(1u32 << 17)] {
+            assert_eq!(exec_if_overlapped(word), false, "{word:#x}");
+        }
+        // The table: bit 16 is applied by `pops_form`, EXEC_IF_OVERLAPPED is inert and counted.
         let row = |id: &str| FIELDS.iter().find(|f| f.id == id).unwrap_or_else(|| panic!("{id}"));
         assert!(matches!(row("ctx-0509").disp, Disp::Applied(_)));
-        assert!(matches!(row("ctx-0510").disp, Disp::Refused(refusal::DB_SHADER_ORDER_UNMODELED)));
+        assert!(matches!(row("ctx-0510").disp, Disp::Inert(Why::ExecIfOverlapped)));
         // The census rows of the two forms and of the inert export are counted rows after the split, in this order.
         assert_eq!(ps_rows::NAMES[ps_rows::OVERLAP_INTERLOCK], "ps_overlap_interlock");
         assert_eq!(ps_rows::NAMES[ps_rows::OVERLAP_UNOFFERED], "ps_overlap_order_unoffered");
-        assert_eq!(ps_rows::OVERLAP_UNOFFERED + 1, ps_rows::COUNT);
+        assert_eq!(ps_rows::NAMES[ps_rows::EXEC_IF_OVERLAPPED], "ps_exec_if_overlapped");
+        assert_eq!(ps_rows::EXEC_IF_OVERLAPPED + 1, ps_rows::COUNT);
     }
 
     /// DEPTH_BEFORE_SHADER with an export (`early_export_is_inert`): every combination of bits 0 to 2 with the bit set is counted, the bit clear
@@ -2703,13 +2723,14 @@ mod tests {
 
     /// The rows this round owns, read from the table: all applied or inert, none unsourced.
     #[test]
-    fn the_pixel_order_rows_are_applied_or_inert_and_exec_if_overlapped_stays_refused() {
+    fn the_pixel_order_rows_are_applied_or_inert_and_exec_if_overlapped_is_inert_and_counted() {
         let row = |id: &str| FIELDS.iter().find(|f| f.id == id).unwrap_or_else(|| panic!("{id}"));
         for id in ["ctx-0499", "ctx-0503", "ctx-0504"] {
             assert!(matches!(row(id).disp, Disp::Applied(_)), "{id}");
         }
         assert!(matches!(row("ctx-0034").disp, Disp::Inert(Why::ShaderZOrderHint)));
-        assert!(matches!(row("ctx-0510").disp, Disp::Refused(refusal::DB_SHADER_ORDER_UNMODELED)));
+        assert!(matches!(row("ctx-0510").disp, Disp::Inert(Why::ExecIfOverlapped)));
+        assert!(row("ctx-0510").why().contains("EXEC_IF_OVERLAPPED"));
         assert!(row("ctx-0034").why().contains("RE_Z"));
     }
 }

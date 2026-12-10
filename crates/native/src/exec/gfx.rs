@@ -346,6 +346,25 @@ fn lib_index(kind: u8) -> usize {
     }
 }
 
+/// The locations a rect list's geometry stage outputs in a pipeline linked from libraries beside
+/// the vertex stage's own, zeros where it writes none: 0-15, so that the one library of a vertex
+/// stage serves every pixel stage reading there and the preparation makes it without knowing the
+/// pixel stage (`prepare_vertex`). Pixel stages read past their vertex stage's outputs where the
+/// engine draws with the registers' default inputs (input n at parameter n): 8 vertex stages'
+/// geometry stages made at their first use in the main walk with the exact locations (run
+/// -152237). With up to 32 locations a stage outputs at most 128 components (the desktop
+/// devices' limit); a pixel stage reading past these gets its own, made at its first use.
+pub const RECT_PAD: u32 = 0xFFFF;
+
+/// The output locations of a rect list's geometry stage linked to a pixel stage reading `ps_in`.
+fn rect_out(param_mask: u32, ps_in: u32) -> u32 {
+    if ps_in & !(param_mask | RECT_PAD) == 0 {
+        param_mask | RECT_PAD
+    } else {
+        param_mask | ps_in
+    }
+}
+
 impl GfxLibs {
     pub fn new(device: &ash::Device, heap_layout: vk::DescriptorSetLayout) -> Result<GfxLibs, String> {
         let b0: Vec<vk::DescriptorSetLayoutBinding> = (0..GFX_STAGE_BINDINGS).chain(GFX_PS_BASE..GFX_PS_BASE + GFX_STAGE_BINDINGS).map(|b| vk::DescriptorSetLayoutBinding::default().binding(b).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::ALL)).collect();
@@ -426,18 +445,19 @@ impl GfxLibs {
     /// The vertex stage's library (with a rect list's geometry stage), made at its first use.
     /// `ps_in`: the pixel stage's input locations (`Output::in_mask`), which a rect list's
     /// geometry stage outputs too, zeros where the vertex stage writes none, as the whole
-    /// pipeline's does (`build_gfx`). With the vertex stage's alone, a pixel stage reading a
-    /// location it does not write read an undefined value: the validation layer's
+    /// pipeline's does (`build_gfx`): `rect_out`. With the vertex stage's alone, a pixel stage
+    /// reading a location it does not write read an undefined value: the validation layer's
     /// VUID-RuntimeSpirv-OpEntryPoint-08743, 1,000 to 1,999 times in a walk (run -141706).
     pub fn vertex(&self, f: &super::PipeFactory, vo: &rdna::translate::Output, rect: bool, depth_clamp: bool, ps_in: u32) -> Result<vk::Pipeline, String> {
-        let gs = rect.then(|| rdna::translate::gs::rect_list_gs(vo.param_mask, vo.param_mask | ps_in));
+        let gs = rect.then(|| rdna::translate::gs::rect_list_gs(vo.param_mask, rect_out(vo.param_mask, ps_in)));
         let key = Self::vertex_key(vo, gs.as_deref(), depth_clamp);
         self.lib(b'v', key, &|| self.make_vertex(f, vo, gs.as_deref(), depth_clamp, key))
     }
 
-    /// The preparation's (`libprep`): the vertex stage's library made into the store, not kept.
+    /// The preparation's (`libprep`): the vertex stage's library made into the store, not kept;
+    /// a rect list's with the geometry stage every pixel stage reading inside `RECT_PAD` links to.
     pub fn prepare_vertex(&self, f: &super::PipeFactory, vo: &rdna::translate::Output, rect: bool, depth_clamp: bool) -> Result<(), String> {
-        let gs = rect.then(|| rdna::translate::gs::rect_list_gs(vo.param_mask, vo.param_mask));
+        let gs = rect.then(|| rdna::translate::gs::rect_list_gs(vo.param_mask, rect_out(vo.param_mask, 0)));
         let key = Self::vertex_key(vo, gs.as_deref(), depth_clamp);
         let p = self.make_vertex(f, vo, gs.as_deref(), depth_clamp, key)?;
         unsafe { f.device.destroy_pipeline(p, None) };
@@ -1492,5 +1512,20 @@ pub(crate) fn record_draw_with(ctx: &RecCtx, cb: vk::CommandBuffer, dr: &BatchDr
     }
     if dr.hash != 0 {
         mark(cb, super::GK_DRAW, dr.hash);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn rect_out_pads_to_one_form() {
+        // Inside the pad: the same locations whatever the pixel stage reads.
+        assert_eq!(super::rect_out(0b1010, 0b1011), 0b1010 | super::RECT_PAD);
+        assert_eq!(super::rect_out(0b1010, 0), 0b1010 | super::RECT_PAD);
+        assert_eq!(super::rect_out(1 << 20, 0b1), (1 << 20) | super::RECT_PAD);
+        // Past it: the pixel stage's own.
+        assert_eq!(super::rect_out(0, 1 << 20), 1 << 20);
+        let w = rdna::translate::gs::rect_list_gs(0b1010, super::rect_out(0b1010, 0));
+        assert_eq!(w[0], 0x0723_0203);
     }
 }

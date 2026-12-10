@@ -49,7 +49,7 @@ pub fn submitted_at(value: u64) -> Option<u64> {
     (SUB_VALUE[i].load(Ordering::Acquire) == value && t != 0).then_some(t)
 }
 pub use share::{share_usage, SlotHandle, SHARE_SLOTS};
-pub use gfx::{build_gfx, gpl_in_play, shared_sets_on, BuiltGfx, DrawArgs, DynState, GfxDesc, GfxLibs, GfxPipe, Targets, JOIN_EXAMPLE, JOIN_WHY};
+pub use gfx::{build_gfx, gpl_in_play, shared_sets_on, BuiltGfx, RECT_PAD, DrawArgs, DynState, GfxDesc, GfxLibs, GfxPipe, Targets, JOIN_EXAMPLE, JOIN_WHY};
 pub use images::{block_of, tex_less, views_ahead, views_ahead_on, ImageArena, ImageDesc, NImage, Paged, SLAB_BYTES, TOP_ALONE_VIEWS};
 use ash::vk;
 use defer::Cmds;

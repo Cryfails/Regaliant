@@ -486,6 +486,12 @@ fn prepare_gfx(f: &::native::exec::PipeFactory, store: &::native::store::Store, 
             if !clamp {
                 mk.bytes(b"unclamped");
             }
+            // (A rect list's geometry stage outputs `RECT_PAD`'s locations too since 2026-12-10:
+            // its libraries made again once.)
+            if vf.1 {
+                mk.bytes(b"rect pad");
+                mk.u64(::native::exec::RECT_PAD as u64);
+            }
         } else {
             s.forms[k].hash(&mut mk);
         }

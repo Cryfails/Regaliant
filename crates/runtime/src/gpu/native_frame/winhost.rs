@@ -674,6 +674,12 @@ impl<D: WinDevice + 'static, M: WinMap + 'static> Windows for HostWindows<D, M> 
         self.core.window_impl(r)
     }
 
+    fn buffer_size(&self, buffer: vk::Buffer) -> Option<u64> {
+        let state = self.state.lock();
+        let start = state.by_buffer.get(&buffer.as_raw())?;
+        Some(state.by_start.get(start)?.end - start)
+    }
+
     fn guest_of(&self, buffer: vk::Buffer) -> Option<u64> {
         self.state.lock().by_buffer.get(&buffer.as_raw()).copied()
     }

@@ -250,7 +250,7 @@ fn build_facts(program: &Program, old_vs: &rdna::translate::Spec, old_ps: Option
         differs.extend(spec_differs(old, new, true));
     }
     let clause = |stage: &StageRecord| -> Result<Option<&'static str>, String> {
-        let translated = crate::gpu::shaders::translate_code_unkept(&stage.code, stage.code_hash, stage.key_spec()?)?;
+        let translated = crate::gpu::shaders::translate_native_code_unkept(&stage.code, stage.code_hash, stage.key_spec()?)?;
         Ok(super::recipe::mode_clause(&translated))
     };
     match (clause(&canonical.vs), canonical.ps.as_ref().map(clause).transpose()) {
@@ -263,7 +263,7 @@ fn build_facts(program: &Program, old_vs: &rdna::translate::Spec, old_ps: Option
 /// as `recipe_unsupported_mode` was refused. A stage that does not translate gives none.
 pub(super) fn mode_clauses(program: &Program) -> (Option<&'static str>, Option<&'static str>) {
     let clause = |stage: &StageRecord| -> Option<&'static str> {
-        let translated = crate::gpu::shaders::translate_code_unkept(&stage.code, stage.code_hash, stage.key_spec().ok()?).ok()?;
+        let translated = crate::gpu::shaders::translate_native_code_unkept(&stage.code, stage.code_hash, stage.key_spec().ok()?).ok()?;
         super::recipe::mode_clause(&translated)
     };
     (clause(&program.vs), program.ps.as_ref().and_then(clause))
@@ -274,7 +274,7 @@ pub(super) fn mode_clauses(program: &Program) -> (Option<&'static str>, Option<&
 pub(super) fn has_watchdog(program: &Program) -> bool {
     let has = |stage: &StageRecord| -> bool {
         stage.key_spec().ok()
-            .and_then(|spec| crate::gpu::shaders::translate_code_unkept(&stage.code, stage.code_hash, spec).ok())
+            .and_then(|spec| crate::gpu::shaders::translate_native_code_unkept(&stage.code, stage.code_hash, spec).ok())
             .is_some_and(|t| t.out.bindings.iter().any(|b| b.kind == rdna::translate::BindingKind::Watchdog))
     };
     has(&program.vs) || program.ps.as_ref().is_some_and(has)

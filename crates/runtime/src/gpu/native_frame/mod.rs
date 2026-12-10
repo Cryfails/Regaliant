@@ -42,6 +42,7 @@ pub mod streamnote;
 pub mod copyproof;
 pub mod fillproof;
 mod guest;
+mod ranges;
 pub mod hostlife;
 pub mod imagelife;
 pub mod flipstats;

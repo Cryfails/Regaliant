@@ -380,7 +380,7 @@ impl Sources {
     pub(super) fn check(program: &Program) -> Result<CheckedSources, String> {
         let start = Instant::now();
         let cycles_before = super::timer::now_cycles();
-        let translate = |p: &super::StageRecord| shaders::translate_code_unkept(&p.code, p.code_hash, p.key_spec()?);
+        let translate = |p: &super::StageRecord| shaders::translate_native_code_unkept(&p.code, p.code_hash, p.key_spec()?);
         let vs = translate(&program.vs)?;
         let fs = program.ps.as_ref().map(translate).transpose()?;
         let (flags, sgpr_pc, bindings) = super::layout::layout(&vs, fs.as_ref(), program.push);
@@ -437,7 +437,7 @@ fn verify_original(stage: &super::StageRecord, rebuilt_hash: u64) -> Result<bool
             rebuilt_hash
         } else {
             let spec = rdna::translate::Spec::from_words(original).ok_or("invalid original shader spec")?;
-            let translated = shaders::translate_code_unkept(&stage.code, stage.code_hash, spec)?;
+            let translated = shaders::translate_native_code_unkept(&stage.code, stage.code_hash, spec)?;
             words_hash(&spirv_code::module_code_for_objects(&translated.out.spirv))
         };
         if hash != *saved { return Ok(false); }

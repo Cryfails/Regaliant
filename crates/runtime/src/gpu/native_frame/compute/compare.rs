@@ -64,7 +64,7 @@ fn is_compare_row(row: &ResSlot) -> bool {
     row.unsupported == Some(SLOT)
 }
 
-fn has_compare_row(slots: &ComputeSlots, res: usize) -> bool {
+pub(super) fn has_compare_row(slots: &ComputeSlots, res: usize) -> bool {
     slots.res.iter().any(|s| s.res as usize == res && is_compare_row(s))
 }
 
@@ -115,8 +115,8 @@ pub(super) fn reads_uses(words: [u32; 4]) -> bool {
 /// instructions names the 3D dimension (the MIMG dim of `analysed.mimg`, 2 is 3D): the same proof `draw.rs` `StageIo::uses_of` makes. The
 /// perf_mod is asked only when the S# has a secondary LOD bias (`lod_bias_sec_raw`). Cost: a pass over the program's sample instructions
 /// and the bound images once per dispatch, and only for an S# that `rres_sampler::reads_uses`.
-pub(super) fn sampler_uses(plan: &Plan, mimg: &BTreeMap<usize, tr::MimgFacts>, bound: &[Bound], res: usize, words: [u32; 4]) -> SampleUses {
-    let mut imgs: Vec<usize> = plan.inst_res.values().filter(|(_, smp)| *smp == Some(res)).map(|(img, _)| *img).collect();
+pub(super) fn sampler_uses(plan: &Plan, mimg: &BTreeMap<usize, tr::MimgFacts>, bound: &[Bound], res: usize, words: [u32; 4], empty_table: impl Fn(usize) -> bool) -> SampleUses {
+    let mut imgs: Vec<usize> = plan.inst_res.values().filter(|(img, smp)| *smp == Some(res) && !empty_table(*img)).map(|(img, _)| *img).collect();
     imgs.sort_unstable();
     imgs.dedup();
     // The T#s of an image resource (None: a T# the CPU does not hold).
@@ -157,8 +157,8 @@ pub(super) fn perf_mod_of_use(words: [u32; 4], t: Option<&[u32; 8]>) -> Option<u
 /// sRGB twin of its format (`srgb`: `ImageUses::srgb_view` of each image resource); else that use is `texture_force_degamma_mixed_uses`. (The
 /// T# formats are the image store's: `texture_force_degamma_no_srgb_pair`.) Cost: a pass over the program's sample instructions for a
 /// force-degamma S# or a paired S# with a secondary bias, nothing for any other.
-pub(super) fn sampler_row_proof(plan: &Plan, bound: &[Bound], srgb: &[bool], res: usize, words: [u32; 4], paired: bool, mut base: SampleUses) -> Result<SampleUses, &'static str> {
-    let imgs = || plan.inst_res.values().filter(|(_, smp)| *smp == Some(res)).map(|(img, _)| *img);
+pub(super) fn sampler_row_proof(plan: &Plan, bound: &[Bound], srgb: &[bool], res: usize, words: [u32; 4], paired: bool, mut base: SampleUses, empty_table: impl Fn(usize) -> bool) -> Result<SampleUses, &'static str> {
+    let imgs = || plan.inst_res.values().filter(|(img, smp)| *smp == Some(res) && !empty_table(*img)).map(|(img, _)| *img);
     if paired && base.perf_mod.is_none() && rres_sampler::lod_bias_sec_raw(words) != 0 {
         base.perf_mod = imgs().find_map(|img| {
             bound.iter().find_map(|b| match b {

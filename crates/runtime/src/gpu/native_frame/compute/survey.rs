@@ -167,7 +167,7 @@ impl SeamCompute {
         }
         let Some(prog) = prog else {
             out.push(Reason::unknown("store_slots"));
-            self.survey_resources(at, regs, cx, plan, &analysed.image_uses, &analysed.fetches, None, user_sgprs, code_base, out);
+            self.survey_resources(at, regs, cx, plan, &analysed.image_uses, &analysed.fetches, None, user_sgprs, code_base, false, d.initiator & super::INITIATOR_W32 == 0, out);
             return;
         };
         let same = plan.resources.len() == prog.bindings.len()
@@ -214,7 +214,7 @@ impl SeamCompute {
         } else {
             out.push(Reason::unknown("store_slots"));
         }
-        self.survey_resources(at, regs, cx, plan, &analysed.image_uses, &analysed.fetches, slots.as_ref(), user_sgprs, code_base, out);
+        self.survey_resources(at, regs, cx, plan, &analysed.image_uses, &analysed.fetches, slots.as_ref(), user_sgprs, code_base, prog.object.addresses, d.initiator & super::INITIATOR_W32 == 0, out);
     }
 
     /// The descriptors the program names and what each resolves to: words read as the walk reads them (the words a skipped
@@ -223,7 +223,7 @@ impl SeamCompute {
     #[allow(clippy::too_many_arguments)]
     fn survey_resources(
         &mut self, at: &At, regs: &Regs, cx: &mut Ctx<'_>, plan: &Plan, image_uses: &[crate::gpu::native_frame::issue::seam::ImageUses], fetches: &[Vec<crate::gpu::native_frame::images::Fetch>], slots: Option<&ComputeSlots>,
-        user_sgprs: u32, code_base: u64, out: &mut Vec<Reason>,
+        user_sgprs: u32, code_base: u64, addressed: bool, wave64: bool, out: &mut Vec<Reason>,
     ) {
         let replay = cx.unrun.is_replay();
         let run_all = cx.unrun.run_all();
@@ -243,13 +243,30 @@ impl SeamCompute {
                 Err(w) => out.push(word_reason(&w, cx)),
             }
         }
+        let recorded = super::super::ranges::RecordedBindings::new(plan);
+        let mut backings = super::super::ranges::TableBackings::new(plan);
+        let tables = plan.resources.iter().enumerate().filter(|(_, res)| res.kind == ResKind::ImageTable).map(|(i, _)| {
+            let source = super::prove_table_source(&guest, plan, i, &recorded, &user, code_base);
+            if let Ok(source) = &source {
+                source.include_backing(&mut backings, plan, i);
+            }
+            source
+        }).collect::<Vec<_>>();
+        let mut tables = tables.into_iter();
         let mut any_unread = false;
         let mut unknown_writers_done = false;
         for (i, res) in plan.resources.iter().enumerate() {
             let slot = slots.and_then(|s| s.res.iter().find(|s| s.res as usize == i));
             let mut w = [0u32; 8];
             let mut readable = true;
-            for (k, p) in res.dwords.iter().take(8).enumerate() {
+            let table_bytes = match backings.bytes(i) {
+                Ok(bytes) => bytes,
+                Err(name) => {
+                    out.push(Reason::own(name));
+                    continue;
+                }
+            };
+            for (k, p) in res.dwords.iter().take(8).enumerate().filter(|_| !matches!(res.kind, ResKind::ImageTable | ResKind::Global)) {
                 match guest.prov(p, &user, code_base) {
                     Ok(v) => w[k] = v,
                     Err(e) => {
@@ -272,18 +289,31 @@ impl SeamCompute {
                                 out.push(Reason::own(refusal::SPEC_DIFFERS));
                             }
                         }
-                        (v.base, super::buffer_bytes(&v, res))
+                        match super::buffer_range(&v, res, addressed, wave64) {
+                            Ok(size) => (if res.scalar { v.base & !3 } else { v.base }, size),
+                            Err(name) => {
+                                out.push(Reason::own(name));
+                                continue;
+                            }
+                        }
                     } else {
-                        // The pointer as `Guest::ptr_addr` takes it: bits 47:0 of a canonical one, the named refusal for other high bits.
-                        match crate::gpu::native_frame::guest::pointer_address(w[0] as u64 | (w[1] as u64) << 32) {
-                            Ok(pointer) => (pointer, super::global_extent(res)),
-                            Err(_) => {
-                                out.push(Reason::own(refusal::POINTER_HIGH_BITS));
+                        match recorded.global_range(&guest, res, &user, code_base, table_bytes) {
+                            Ok(range) => range,
+                            Err(e) => {
+                                out.push(word_reason(&e, cx));
+                                any_unread = true;
                                 continue;
                             }
                         }
                     };
-                    match self.place(cx.io.arena, base, size) {
+                    let len = match super::super::ranges::require_bytes(size, res.kind) {
+                        Ok(len) => len,
+                        Err(name) => {
+                            out.push(Reason::own(name));
+                            continue;
+                        }
+                    };
+                    match self.place(cx.io.arena, super::GuestRange { base, len }, !addressed) {
                         Err(e) => out.push(hole_name(&e)),
                         Ok(placed) => {
                             if replay && res.read && placed.range.len > 0 && cx.unrun.covers(placed.range) {
@@ -330,18 +360,12 @@ impl SeamCompute {
                 }
                 ResKind::ImageTable => {
                     // The entries as the dispatch reads them: T#s from the table's base, each against the store's spec.
-                    let (tbase, bytes) = if res.dwords.len() == 2 {
-                        (u64::from(w[0]) | (u64::from(w[1]) << 32), res.proven_extent.map(u64::from))
-                    } else {
-                        let v = Vsharp::decode(&w);
-                        (v.base, super::table_vsharp_bytes(&v))
-                    };
-                    match super::table_entries(res.dwords.len() == 2, res.written, bytes) {
-                        Err(super::refusal::IMAGE_TABLE_EXTENT) if res.dwords.len() == 2 => {}
-                        Err(n) => out.push(Reason::own(n)),
-                        Ok(n) => {
+                    match tables.next().expect("one result per table resource") {
+                        Err(e) => out.push(word_reason(&e, cx)),
+                        Ok(source) if matches!(source.addr, super::Addr::Known(_)) => {
+                            let tbase = source.base;
                             let uses = crate::gpu::native_frame::issue::seam::ImageUses { reach: super::dispatch_reach(fetches.get(i), plan, |p| guest.prov(p, &user, code_base).ok()), ..image_uses.get(i).copied().unwrap_or_default() };
-                            for k in 0..n {
+                            for k in 0..source.entries {
                                 let mut tw = [0u32; 8];
                                 let mut readable = true;
                                 for (j, dw) in tw.iter_mut().enumerate() {
@@ -367,6 +391,7 @@ impl SeamCompute {
                                 }
                             }
                         }
+                        Ok(_) => {}
                     }
                 }
             }

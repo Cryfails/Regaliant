@@ -324,6 +324,18 @@ struct Piece {
     mask: Set,
     lo: u32,
     hi: u32,
+    tz: u8,
+}
+
+fn int_order<T: Ord + Copy>(name: &str, a: T, b: T, c: T) -> T {
+    match name {
+        "v_min_u32" | "v_min_i32" => a.min(b),
+        "v_max_u32" | "v_max_i32" => a.max(b),
+        "v_min3_u32" | "v_min3_i32" => a.min(b).min(c),
+        "v_max3_u32" | "v_max3_i32" => a.max(b).max(c),
+        "v_med3_u32" | "v_med3_i32" => a.min(b).max(a.max(b).min(c)),
+        _ => unreachable!("integer order statistic"),
+    }
 }
 
 #[derive(Clone)]
@@ -498,7 +510,7 @@ impl Lanes {
         // writes give EXEC (`s_bfm_b64 exec_lo, 10, 0`, a mask built from SGPRs). Without a launch there is no piece at all.
         for (k, max) in seeds.tid_max.iter().enumerate() {
             if let (Some(max), true) = (max, l.live(k as u16)) {
-                l.pieces.push(Piece { reg: k as u16, mask: Set::full(), lo: 0, hi: *max });
+                l.pieces.push(Piece { reg: k as u16, mask: Set::full(), lo: 0, hi: *max, tz: if *max == 0 { 32 } else { 0 } });
             }
         }
         l
@@ -712,6 +724,10 @@ impl Lanes {
 
     /// The values VGPR `reg` holds in the lanes of `x` that can occur: None when some of them are not covered by a piece.
     fn range_over(&self, reg: u16, x: &Set) -> Option<(u32, u32)> {
+        self.range_aligned_over(reg, x).map(|(lo, hi, _)| (lo, hi))
+    }
+
+    fn range_aligned_over(&self, reg: u16, x: &Set) -> Option<(u32, u32, u8)> {
         let ps: Vec<&Piece> = self.pieces.iter().filter(|p| p.reg == reg).collect();
         if ps.is_empty() {
             return None;
@@ -725,6 +741,7 @@ impl Lanes {
             }
             let mut covered = vec![0u64; t.words];
             let (mut lo, mut hi) = (u32::MAX, 0u32);
+            let mut tz = 32;
             for (k, p) in ps.iter().enumerate() {
                 if (0..t.words).any(|w| v[2 + k][w] & need[w] != 0) {
                     for w in 0..t.words {
@@ -732,9 +749,10 @@ impl Lanes {
                     }
                     lo = lo.min(p.lo);
                     hi = hi.max(p.hi);
+                    tz = tz.min(p.tz);
                 }
             }
-            (0..t.words).all(|w| need[w] & !covered[w] == 0).then_some((lo, hi))
+            (0..t.words).all(|w| need[w] & !covered[w] == 0).then_some((lo, hi, tz))
         })
         .flatten()
     }
@@ -752,15 +770,19 @@ impl Lanes {
     /// exactly the mask the wave started with (`ENTRY_ATOM`), which holds the wave's valid work-items (RDNA 2 ISA 3.12.1, Table 6: "workitem
     /// valid mask. Indicates which workitems are valid for this wavefront"); a wave is launched for at least one. Any other EXEC may be zero
     /// at run time (lane 0 is then read, whatever it holds), so nothing is claimed.
-    pub(crate) fn first_lane_range(&self, reg: u16) -> Option<(u32, u32)> {
+    pub(crate) fn first_lane_range(&self, reg: u16) -> Option<(u32, u32, u8)> {
         if !self.on || self.exec() != Set::atom(ENTRY_ATOM) {
             return None;
         }
-        self.range_over(reg, &self.exec())
+        self.range_aligned_over(reg, &self.exec())
     }
 
     /// VGPR `reg` is written in the lanes of `x` with a value in `r`; lanes outside `x` keep theirs.
     fn write_range(&mut self, reg: u16, x: &Set, r: Option<(u32, u32)>) {
+        self.write_aligned_range(reg, x, r, 0);
+    }
+
+    fn write_aligned_range(&mut self, reg: u16, x: &Set, r: Option<(u32, u32)>, tz: u8) {
         if !self.live(reg) {
             return;
         }
@@ -778,7 +800,8 @@ impl Lanes {
         }
         self.pieces = kept;
         if let (Some((lo, hi)), false) = (r, x.is_empty()) {
-            self.pieces.push(Piece { reg, mask: x.clone(), lo, hi });
+            let tz = if lo == hi { lo.trailing_zeros() as u8 } else { tz };
+            self.pieces.push(Piece { reg, mask: x.clone(), lo, hi, tz });
             if let Some(i) = self.pieces.iter().position(|p| p.reg == reg).filter(|_| self.pieces.iter().filter(|p| p.reg == reg).count() > MAX_REG_PIECES) {
                 self.pieces.remove(i);
             }
@@ -860,7 +883,7 @@ impl Lanes {
             // relation; lanes where nothing is left cannot occur (their atom assignment leaves the care set). Lanes of EXEC
             // no piece covers pass with the full range of the register.
             let mine: Vec<Piece> = self.pieces.iter().filter(|p| p.reg == reg).cloned().collect();
-            let mut writes: Vec<(Set, (u32, u32))> = Vec::new();
+            let mut writes: Vec<(Set, (u32, u32), u8)> = Vec::new();
             let mut never: Vec<Set> = Vec::new();
             let mut covered = Set::empty();
             let mut exact = true;
@@ -882,7 +905,7 @@ impl Lanes {
                         continue;
                     }
                     match refine_range((p.lo, p.hi), other, signed, rel, holds) {
-                        Some(r) => writes.push((lanes, r)),
+                        Some(r) => writes.push((lanes, r, p.tz)),
                         None => never.push(lanes),
                     }
                 }
@@ -890,17 +913,17 @@ impl Lanes {
             if mine.is_empty() || !exact {
                 // Nothing per lane is known: the passing lanes hold what the relation allows of any value.
                 if let Some(r) = refine_range((0, u32::MAX), other, signed, rel, true) {
-                    writes.push((m.clone(), r));
+                    writes.push((m.clone(), r, 0));
                 }
             } else if let Some(rest) = covered.not().and_then(|n| m.and(&n)) {
                 if !rest.is_empty() {
                     if let Some(r) = refine_range((0, u32::MAX), other, signed, rel, true) {
-                        writes.push((rest, r));
+                        writes.push((rest, r, 0));
                     }
                 }
             }
-            for (x, r) in writes {
-                self.write_range(reg, &x, Some(r));
+            for (x, r, tz) in writes {
+                self.write_aligned_range(reg, &x, Some(r), tz);
             }
             for x in never {
                 if let Some(c) = self.imp.or(&x) {
@@ -969,13 +992,23 @@ impl Lanes {
                 let (a, b) = (r(0)?, r(1)?);
                 Some((0, next_mask(a.1.max(b.1))))
             }
-            "v_min_u32" => {
-                let (a, b) = (r(0)?, r(1)?);
-                Some((a.0.min(b.0), a.1.min(b.1)))
+            // RDNA2 ISA VOP2 and VOP3 integer MIN/MAX/MED3: each order statistic is monotone
+            // in every operand. A missing operand range is the full domain, not a missing result.
+            "v_min_u32" | "v_max_u32" | "v_min3_u32" | "v_max3_u32" | "v_med3_u32" => {
+                let a = r(0).unwrap_or((0, u32::MAX));
+                let b = r(1).unwrap_or((0, u32::MAX));
+                let c = r(2).unwrap_or((0, u32::MAX));
+                Some((int_order(name, a.0, b.0, c.0), int_order(name, a.1, b.1, c.1)))
             }
-            "v_max_u32" => {
-                let (a, b) = (r(0)?, r(1)?);
-                Some((a.0.max(b.0), a.1.max(b.1)))
+            "v_min_i32" | "v_max_i32" | "v_min3_i32" | "v_max3_i32" | "v_med3_i32" => {
+                let signed = |i| match r(i) {
+                    Some((lo, hi)) if (lo ^ hi) >> 31 == 0 => (lo as i32, hi as i32),
+                    _ => (i32::MIN, i32::MAX),
+                };
+                let (a, b, c) = (signed(0), signed(1), signed(2));
+                let lo = int_order(name, a.0, b.0, c.0);
+                let hi = int_order(name, a.1, b.1, c.1);
+                ((lo < 0) == (hi < 0)).then_some((lo as u32, hi as u32))
             }
             // D = S0.u[23:0] * S1.u[23:0] (low 32 bits), D = that + S2.
             "v_mul_u32_u24" | "v_mad_u32_u24" => {
@@ -1064,9 +1097,36 @@ impl Lanes {
         let d = ins.vdst();
         let n = valu_dwords(name);
         let range = self.alu_range(ins, name, &ex, sr);
-        self.write_range(d, &ex, range);
+        let tz = if range.is_some() { self.alu_alignment(ins, name, &ex, sr) } else { 0 };
+        self.write_aligned_range(d, &ex, range, tz);
         for k in 1..n {
             self.write_range(d + k, &ex, None);
+        }
+    }
+
+    /// Only called with an unmodified VALU instruction whose result range is known.
+    fn alu_alignment(&self, ins: &Inst, name: &str, x: &Set, sr: &[Option<(u32, u32)>; 3]) -> u8 {
+        let tz = |i: usize| match operand_code(ins, i) {
+            Some(op) if op >= OP_VGPR0 => self.range_aligned_over(op - OP_VGPR0, x).map_or(0, |(_, _, tz)| tz),
+            Some(_) => sr[i].filter(|(lo, hi)| lo == hi).map_or(0, |(value, _)| value.trailing_zeros() as u8),
+            None => 0,
+        };
+        let shift = |i| self.operand_range(ins, i, x, sr).filter(|(lo, hi)| lo == hi).map_or(0, |(value, _)| (value & 31) as u8);
+        match name {
+            "v_mov_b32" => tz(0),
+            "v_and_b32" => tz(0).max(tz(1)),
+            "v_add_u32" | "v_sub_u32" | "v_subrev_u32" | "v_or_b32" | "v_xor_b32"
+            | "v_min_u32" | "v_max_u32" | "v_min_i32" | "v_max_i32" => tz(0).min(tz(1)),
+            "v_min3_u32" | "v_max3_u32" | "v_med3_u32" | "v_min3_i32" | "v_max3_i32" | "v_med3_i32"
+            | "v_add3_u32" | "v_or3_b32" | "v_xad_u32" => tz(0).min(tz(1)).min(tz(2)),
+            "v_lshlrev_b32" => tz(1).saturating_add(shift(0)).min(32),
+            "v_lshrrev_b32" | "v_ashrrev_i32" => tz(1).saturating_sub(shift(0)),
+            "v_lshl_add_u32" | "v_lshl_or_b32" => tz(0).saturating_add(shift(1)).min(tz(2)),
+            "v_add_lshl_u32" => tz(0).min(tz(1)).saturating_add(shift(2)).min(32),
+            "v_and_or_b32" => tz(0).max(tz(1)).min(tz(2)),
+            "v_mul_lo_u32" | "v_mul_u32_u24" => tz(0).saturating_add(tz(1)).min(32),
+            "v_mad_u32_u24" => tz(0).saturating_add(tz(1)).min(tz(2)),
+            _ => 0,
         }
     }
 
@@ -1330,21 +1390,21 @@ impl Lanes {
                 out.extend(p1.into_iter().cloned());
                 continue;
             }
-            let push = |_this: &Lanes, mask: Option<Set>, lo: u32, hi: u32, out: &mut Vec<Piece>| {
+            let push = |mask: Option<Set>, lo: u32, hi: u32, tz: u8, out: &mut Vec<Piece>| {
                 if let Some(m) = mask {
-                    if !m.is_empty() && !out.iter().any(|p| p.reg == reg && p.mask == m && p.lo <= lo && p.hi >= hi) && out.iter().filter(|p| p.reg == reg).count() < MAX_REG_PIECES {
-                        out.push(Piece { reg, mask: m, lo, hi });
+                    if !m.is_empty() && !out.iter().any(|p| p.reg == reg && p.mask == m && p.lo <= lo && p.hi >= hi && p.tz <= tz) && out.iter().filter(|p| p.reg == reg).count() < MAX_REG_PIECES {
+                        out.push(Piece { reg, mask: m, lo, hi, tz });
                     }
                 }
             };
             for a in &p1 {
                 for b in &p2 {
-                    push(self, a.mask.and(&b.mask), a.lo.min(b.lo), a.hi.max(b.hi), &mut out);
+                    push(a.mask.and(&b.mask), a.lo.min(b.lo), a.hi.max(b.hi), a.tz.min(b.tz), &mut out);
                 }
-                push(self, a.mask.and(&o.imp), a.lo, a.hi, &mut out);
+                push(a.mask.and(&o.imp), a.lo, a.hi, a.tz, &mut out);
             }
             for b in &p2 {
-                push(self, b.mask.and(&self.imp), b.lo, b.hi, &mut out);
+                push(b.mask.and(&self.imp), b.lo, b.hi, b.tz, &mut out);
             }
         }
         out.truncate(MAX_PIECES);
@@ -1356,11 +1416,11 @@ impl Lanes {
 /// whose lanes lie inside those of a piece with a range that holds its own is dropped, and the order is fixed. The same facts
 /// then always have the same form, so a join that learns nothing new leaves the pieces as they were.
 fn canon_pieces(mut v: Vec<Piece>) -> Vec<Piece> {
-    v.sort_by_key(|p| (p.reg, p.lo, p.hi));
+    v.sort_by_key(|p| (p.reg, p.lo, p.hi, p.tz));
     let mut out: Vec<Piece> = Vec::with_capacity(v.len());
     for p in v {
         match out.last_mut() {
-            Some(q) if q.reg == p.reg && q.lo == p.lo && q.hi == p.hi => match q.mask.or(&p.mask) {
+            Some(q) if q.reg == p.reg && q.lo == p.lo && q.hi == p.hi && q.tz == p.tz => match q.mask.or(&p.mask) {
                 Some(m) => q.mask = m,
                 None => out.push(p),
             },
@@ -1370,7 +1430,8 @@ fn canon_pieces(mut v: Vec<Piece>) -> Vec<Piece> {
     let keep: Vec<bool> = (0..out.len())
         .map(|i| {
             !out.iter().enumerate().any(|(j, q)| {
-                j != i && q.reg == out[i].reg && q.lo <= out[i].lo && q.hi >= out[i].hi && (q.lo, q.hi) != (out[i].lo, out[i].hi) && out[i].mask.and(&q.mask).is_some_and(|m| m == out[i].mask)
+                j != i && q.reg == out[i].reg && q.lo <= out[i].lo && q.hi >= out[i].hi && q.tz <= out[i].tz
+                    && (q.lo, q.hi, q.tz) != (out[i].lo, out[i].hi, out[i].tz) && out[i].mask.and(&q.mask).is_some_and(|m| m == out[i].mask)
             })
         })
         .collect();

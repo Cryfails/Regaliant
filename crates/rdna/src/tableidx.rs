@@ -4,7 +4,7 @@
 //! entry of a table picked at run time. How long the table is, is what the offset register can hold at the load. This
 //! is a forward interval analysis of the scalar registers (RDNA 2 ISA, chapter 12: SOP1, SOP2, SOPK, SOPC, SOPP): every
 //! SGPR has an unsigned range `[lo, hi]` and the number of low bits that are known zero. A value the analysis cannot
-//! follow (a load, a lane read, an instruction it has no rule for) is the whole 32-bit range, so a bound is only ever
+//! follow (a load, an unproven lane read, an instruction it has no rule for) is the whole 32-bit range, so a bound is only ever
 //! given when every path to the load is proven; the table's length is then `hi` plus one entry, else None (the caller
 //! names the refusal). Ranges are narrowed on the edges of `s_cbranch_scc0/1` that follow a compare of a register
 //! against a constant or another bounded register, and a loop that keeps widening is cut to the whole range, then
@@ -24,22 +24,37 @@ const INLINE_NEG_ONE: u16 = 193;
 struct Iv {
     lo: u32,
     hi: u32,
+    /// A signed bound that crosses zero cannot be represented by one unsigned interval.
+    signed: Option<(i32, i32)>,
     /// Trailing zero bits every value in the range has (0 to 32; 32 only for the constant 0).
     tz: u8,
+    residue: Option<u8>,
 }
 
 impl Iv {
-    const TOP: Iv = Iv { lo: 0, hi: u32::MAX, tz: 0 };
+    const TOP: Iv = Iv { lo: 0, hi: u32::MAX, signed: None, tz: 0, residue: None };
 
     fn constant(c: u32) -> Iv {
-        Iv { lo: c, hi: c, tz: if c == 0 { 32 } else { c.trailing_zeros() as u8 } }
+        Iv { lo: c, hi: c, signed: None, tz: c.trailing_zeros() as u8, residue: Some((c & 31) as u8) }
     }
 
     fn range(lo: u64, hi: u64, tz: u8) -> Iv {
         if lo > hi || hi > u64::from(u32::MAX) {
             return Iv::TOP;
         }
-        Iv { lo: lo as u32, hi: hi as u32, tz: if lo == hi { Iv::constant(lo as u32).tz } else { tz.min(32) } }
+        if lo == hi {
+            return Iv::constant(lo as u32);
+        }
+        Iv { lo: lo as u32, hi: hi as u32, signed: None, tz: tz.min(32), residue: (tz >= 5).then_some(0) }
+    }
+
+    fn with_residue(mut self, residue: Option<u8>) -> Self {
+        self.residue = self.residue.or(residue.map(|r| r & 31));
+        self
+    }
+
+    fn residue_with(self, other: Self, op: impl FnOnce(u8, u8) -> u8) -> Option<u8> {
+        Some(op(self.residue?, other.residue?) & 31)
     }
 
     fn as_const(self) -> Option<u32> {
@@ -47,7 +62,28 @@ impl Iv {
     }
 
     fn join(self, o: Iv) -> Iv {
-        Iv { lo: self.lo.min(o.lo), hi: self.hi.max(o.hi), tz: self.tz.min(o.tz) }
+        let mut joined = Iv::range(u64::from(self.lo.min(o.lo)), u64::from(self.hi.max(o.hi)), self.tz.min(o.tz))
+            .with_residue((self.residue == o.residue).then_some(self.residue).flatten());
+        let (a, b) = (self.signed_bounds(), o.signed_bounds());
+        let signed = (a.0.min(b.0), a.1.max(b.1));
+        if signed != joined.signed_bounds() {
+            joined.signed = Some(signed);
+        }
+        joined
+    }
+
+    fn signed_bounds(self) -> (i32, i32) {
+        self.signed.unwrap_or_else(|| {
+            if (self.lo ^ self.hi) >> 31 == 0 { (self.lo as i32, self.hi as i32) } else { (i32::MIN, i32::MAX) }
+        })
+    }
+
+    fn from_signed(lo: i32, hi: i32, tz: u8) -> Self {
+        if lo < 0 && hi >= 0 {
+            Iv { signed: Some((lo, hi)), tz, ..Iv::TOP }
+        } else {
+            Iv::range(u64::from(lo as u32), u64::from(hi as u32), tz)
+        }
     }
 }
 
@@ -160,6 +196,8 @@ impl State {
                         j.lo = 0;
                     }
                     j.tz = 0;
+                    j.residue = None;
+                    j.signed = None;
                 }
                 *a = j;
                 changed = true;
@@ -224,14 +262,15 @@ fn sop2_value(name: &str, st: &State, ins: &Inst) -> Iv {
     let (la, ha, lb, hb) = (u64::from(a.lo), u64::from(a.hi), u64::from(b.lo), u64::from(b.hi));
     match name {
         // D = S0 + S1 (the carry goes to SCC): exact while the sum stays in 32 bits.
-        "s_add_u32" | "s_add_i32" => Iv::range(la + lb, ha + hb, a.tz.min(b.tz)),
-        "s_sub_u32" | "s_sub_i32" if la >= hb => Iv::range(la - hb, ha - lb, a.tz.min(b.tz)),
-        "s_mul_i32" => Iv::range(la * lb, ha * hb, a.tz.saturating_add(b.tz).min(32)),
+        "s_add_u32" | "s_add_i32" => Iv::range(la + lb, ha + hb, a.tz.min(b.tz)).with_residue(a.residue_with(b, u8::wrapping_add)),
+        "s_sub_u32" | "s_sub_i32" if la >= hb => Iv::range(la - hb, ha - lb, a.tz.min(b.tz)).with_residue(a.residue_with(b, u8::wrapping_sub)),
+        "s_mul_i32" => Iv::range(la * lb, ha * hb, a.tz.saturating_add(b.tz).min(32)).with_residue(a.residue_with(b, u8::wrapping_mul)),
         // D = S0 << S1[4:0] (ISA, SOP2: S_LSHL_B32).
         "s_lshl_b32" => match b.as_const() {
             Some(n) => {
                 let n = n & 31;
                 Iv::range(la << n, ha << n, a.tz.saturating_add(n as u8).min(32))
+                    .with_residue(if n >= 5 { Some(0) } else { a.residue.map(|r| (u32::from(r) << n) as u8) })
             }
             None => Iv::TOP,
         },
@@ -254,14 +293,21 @@ fn sop2_value(name: &str, st: &State, ins: &Inst) -> Iv {
             let n = u32::from(name.as_bytes()[7] - b'0');
             Iv::range((la << n) + lb, (ha << n) + hb, (a.tz.saturating_add(n as u8)).min(b.tz))
         }
-        // The result of an AND has no bit the narrower operand lacks: at most the smaller maximum; the bits both
-        // operands have zero stay zero.
+        // RDNA2 ISA §12.2: AND cannot set a bit either operand cleared. MIN and MAX select an
+        // operand, so the trailing zeros common to both survive. Keep signed bounds for either order of a clamp.
         "s_and_b32" => Iv::range(0, ha.min(hb), a.tz.max(b.tz)),
-        "s_or_b32" | "s_xor_b32" => Iv::range(0, u64::from(mask_above(a.hi | b.hi)), a.tz.min(b.tz)),
-        "s_min_u32" => Iv::range(la.min(lb), ha.min(hb), 0),
-        "s_max_u32" => Iv::range(la.max(lb), ha.max(hb), 0),
-        "s_min_i32" if a.hi <= i32::MAX as u32 && b.hi <= i32::MAX as u32 => Iv::range(la.min(lb), ha.min(hb), 0),
-        "s_max_i32" if a.hi <= i32::MAX as u32 && b.hi <= i32::MAX as u32 => Iv::range(la.max(lb), ha.max(hb), 0),
+        "s_andn2_b32" => b.as_const().map_or(Iv::range(0, ha, a.tz), |mask| {
+            Iv::range(0, ha.min(u64::from(!mask)), a.tz.max((!mask).trailing_zeros() as u8))
+        }),
+        "s_or_b32" | "s_xor_b32" => Iv::range(0, u64::from(mask_above(a.hi | b.hi)), a.tz.min(b.tz))
+            .with_residue(a.residue_with(b, |a, b| if name == "s_or_b32" { a | b } else { a ^ b })),
+        "s_min_u32" => Iv::range(la.min(lb), ha.min(hb), a.tz.min(b.tz)),
+        "s_max_u32" => Iv::range(la.max(lb), ha.max(hb), a.tz.min(b.tz)),
+        "s_min_i32" | "s_max_i32" => {
+            let ((la, ha), (lb, hb)) = (a.signed_bounds(), b.signed_bounds());
+            let select = if name == "s_min_i32" { i32::min } else { i32::max };
+            Iv::from_signed(select(la, lb), select(ha, hb), a.tz.min(b.tz))
+        }
         // D = (S0 >> S1[4:0]) & ((1 << S1[22:16]) - 1) (ISA, SOP2: S_BFE_U32).
         "s_bfe_u32" => match b.as_const() {
             Some(c) => {
@@ -276,7 +322,11 @@ fn sop2_value(name: &str, st: &State, ins: &Inst) -> Iv {
             None => Iv::TOP,
         },
         // S_CSELECT_B32: S0 when SCC, else S1.
-        "s_cselect_b32" => a.join(b),
+        "s_cselect_b32" => match st.cmp {
+            Some(cmp) => operand(&on_edge(st, cmp, true), ins, ins.ssrc0())
+                .join(operand(&on_edge(st, cmp, false), ins, ins.ssrc1())),
+            None => a.join(b),
+        },
         "s_and_b64" | "s_or_b64" => Iv::TOP,
         _ => Iv::TOP,
     }
@@ -390,7 +440,7 @@ fn narrow(a: Iv, rel: Rel, b: Iv) -> Iv {
         // This edge cannot be taken: leave the range as it was.
         return a;
     }
-    Iv::range(u64::from(lo), u64::from(hi), a.tz)
+    Iv::range(u64::from(lo), u64::from(hi), a.tz).with_residue(a.residue)
 }
 
 /// The state on an edge where the compare `c` is known to have come out `holds`.
@@ -412,7 +462,7 @@ fn on_edge(st: &State, c: Cmp, holds: bool) -> State {
 }
 
 /// One instruction's effect on the scalar registers.
-fn step(st: &mut State, ins: &Inst) {
+fn step(st: &mut State, ins: &Inst, lane_read: Option<(u32, u32, u8)>) {
     let name = ins.base_name().unwrap_or("");
     match ins.enc {
         Enc::Sop1 => {
@@ -482,6 +532,9 @@ fn step(st: &mut State, ins: &Inst) {
             }
             if matches!(name, "v_readfirstlane_b32" | "v_readlane_b32") {
                 st.kill(ins.vdst(), 1);
+                if let Some((lo, hi, tz)) = lane_read {
+                    st.set(ins.vdst(), Iv::range(u64::from(lo), u64::from(hi), tz));
+                }
             }
             if ins.enc == Enc::Vop3 {
                 if ins.is_vop3b() {
@@ -505,12 +558,34 @@ fn step(st: &mut State, ins: &Inst) {
 /// The largest value, and the trailing zero bits, of the offset register of each load in `loads` (the pcs of
 /// run-time-offset scalar loads), at the load. A load whose register is not bounded on every path is absent.
 pub fn offset_ranges(code: &[Inst], loads: &[u32]) -> HashMap<u32, (u32, u8)> {
+    offset_ranges_with_lane_reads(code, loads, &crate::HashMap::default(), false)
+}
+
+pub(crate) fn offset_ranges_with_lane_reads(
+    code: &[Inst], loads: &[u32], lane_reads: &crate::HashMap<u32, (u32, u32, u8)>, native: bool,
+) -> HashMap<u32, (u32, u8)> {
+    offset_facts(code, loads, lane_reads, native).into_iter()
+        .filter(|(_, (hi, _, _))| *hi != u32::MAX)
+        .map(|(pc, (hi, tz, _))| (pc, (hi, tz))).collect()
+}
+
+/// The high end and grid residue in the origin used by the table lookup.
+pub(crate) fn offset_facts(
+    code: &[Inst], loads: &[u32], lane_reads: &crate::HashMap<u32, (u32, u32, u8)>, native: bool,
+) -> HashMap<u32, (u32, u8, Option<u8>)> {
     let n = code.len();
     let mut found = HashMap::new();
     if n == 0 || loads.is_empty() {
         return found;
     }
     let index: HashMap<u32, usize> = code.iter().enumerate().map(|(i, ins)| (ins.pc, i)).collect();
+    if code.iter().any(|ins| {
+        matches!(ins.base_name(), Some("s_setpc_b64" | "s_swappc_b64" | "s_rfe_b64" | "s_call_b64"))
+            || (native && matches!(ins.base_name(), Some("s_memtime" | "s_memrealtime" | "s_get_waveid_in_workgroup")))
+            || ins.branch_target().is_some_and(|target| !index.contains_key(&target))
+    }) {
+        return found;
+    }
     let mut starts = BTreeSet::new();
     starts.insert(0usize);
     for (i, ins) in code.iter().enumerate() {
@@ -562,7 +637,7 @@ pub fn offset_ranges(code: &[Inst], loads: &[u32]) -> HashMap<u32, (u32, u8)> {
         let mut st = entry[b].clone().unwrap();
         st.cmp = None;
         for ins in &code[starts[b]..end(b)] {
-            step(&mut st, ins);
+            step(&mut st, ins, lane_reads.get(&ins.pc).copied());
         }
         let last = &code[end(b) - 1];
         let (taken, fall) = succ[b];
@@ -609,13 +684,26 @@ pub fn offset_ranges(code: &[Inst], loads: &[u32]) -> HashMap<u32, (u32, u8)> {
         for ins in &code[starts[b]..end(b)] {
             if loads.contains(&ins.pc) {
                 let off = ins.smem_soffset();
-                let iv = operand(&st, ins, off);
-                // Two paths to one load (it is in one block): a load seen once.
-                if iv.hi != u32::MAX {
-                    found.insert(ins.pc, (iv.hi, iv.tz));
+                let mut iv = operand(&st, ins, off);
+                let imm = ins.smem_offset();
+                if native {
+                    let scalar_descriptor = ins.base_name().is_some_and(|name| name.starts_with("s_buffer_load"));
+                    // The pointer form folds a nonnegative immediate into the
+                    // origin. SMEM ignores the low bits (RDNA2 ISA §7.2.1).
+                    let add = if scalar_descriptor { imm } else { (imm & !3).min(0) };
+                    let lo = i64::from(iv.lo) + i64::from(add);
+                    let hi = i64::from(iv.hi) + i64::from(add);
+                    let raw_end = hi + if scalar_descriptor { 0 } else { i64::from((imm & !3).max(0)) };
+                    if lo < 0 || raw_end > i64::from(u32::MAX) {
+                        iv = Iv::TOP;
+                    } else {
+                        iv = Iv::range(lo as u64, hi as u64, iv.tz.min(add.trailing_zeros() as u8))
+                            .with_residue(iv.residue.map(|r| r.wrapping_add(add as u8)));
+                    }
                 }
+                found.insert(ins.pc, (iv.hi, iv.tz, iv.residue.map(|r| r & !3)));
             }
-            step(&mut st, ins);
+            step(&mut st, ins, lane_reads.get(&ins.pc).copied());
         }
     }
     found
@@ -676,6 +764,67 @@ mod tests {
 
     fn table_load(offset_reg: u32) -> Vec<u32> {
         enc_smem_x8(8, 2, offset_reg).to_vec()
+    }
+
+    fn native_table(prefix: &[u32], immediate: i32) -> crate::analysis::Plan {
+        let mut words = prefix.to_vec();
+        let mut load = table_load(1);
+        load[1] |= immediate as u32 & 0x1f_ffff;
+        let mimg = (0x3c << 26) | (op_of(crate::tables::MIMG, "image_load") << 18) | (0xf << 8) | (1 << 3);
+        words.extend(load);
+        words.extend([0xbf8c_c07f, mimg, 4 << 8 | 2 << 16, ENDPGM]);
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze_native(&code, 6, 0, &Default::default());
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        plan
+    }
+
+    #[test]
+    fn scalar_min_masks_and_both_signed_clamp_orders_prove_the_native_table() {
+        let shift = sop2("s_lshl_b32", 1, 1, 133);
+        let yes = [
+            vec![sop2("s_and_b32", 1, 0, 135)],
+            vec![sop2("s_min_u32", 1, 0, 135)],
+            vec![sop2("s_max_i32", 1, 0, 128), sop2("s_min_i32", 1, 1, 135)],
+            vec![sop2("s_min_i32", 1, 0, 135), sop2("s_max_i32", 1, 1, 128)],
+            vec![sopc("s_cmp_lt_u32", 0, 135), sop2("s_cselect_b32", 1, 0, 135)],
+        ];
+        for mut prefix in yes {
+            prefix.push(shift);
+            let plan = native_table(&prefix, 0);
+            assert_eq!(plan.resources[plan.table_backings[0].0].proven_extent, Some(8 * 32), "{prefix:x?}");
+        }
+        for mut prefix in [vec![sop2("s_min_i32", 1, 0, 135)], vec![sop1("s_mov_b32", 1, 0)]] {
+            prefix.push(shift);
+            let plan = native_table(&prefix, 0);
+            assert_eq!(plan.resources[plan.table_backings[0].0].proven_extent, None, "{prefix:x?}");
+        }
+    }
+
+    #[test]
+    fn native_table_offsets_account_for_signed_smem_displacements() {
+        let prefix = [sop2("s_and_b32", 1, 0, 135), sop2("s_lshl_b32", 1, 1, 133), sop2("s_add_u32", 1, 1, 160)];
+        for (immediate, expected_bytes, delta) in [(-32, Some(8 * 32), 0), (0, Some(9 * 32), 0), (32, Some(9 * 32), 32), (-64, None, 0)] {
+            let plan = native_table(&prefix, immediate);
+            let (table, _, backing_delta) = plan.table_backings[0];
+            assert_eq!(plan.resources[table].proven_extent, expected_bytes, "immediate {immediate}");
+            assert_eq!(backing_delta, delta);
+        }
+    }
+
+    #[test]
+    fn a_first_lane_read_keeps_the_vector_clamp_and_the_alignment_of_the_entry_offset() {
+        let shift = (op_of(crate::tables::VOP2, "v_lshlrev_b32") << 25) | (1 << 17) | (1 << 9) | 133;
+        let firstlane = (0x3f << 25) | (1 << 17) | (op_of(crate::tables::VOP1, "v_readfirstlane_b32") << 9) | 257;
+        for op in ["v_min3_u32", "v_med3_u32", "v_med3_i32"] {
+            let (a, b) = if op == "v_min3_u32" { (135, 136) } else { (128, 135) };
+            let order = 0xd400_0000 | (op_of(crate::tables::VOP3, op) << 16) | 1;
+            let form = a << 9 | b << 18 | 256;
+            let good = native_table(&[order, form, shift, firstlane], 0);
+            let bad = native_table(&[order, form, firstlane], 0);
+            assert_eq!(good.resources[good.table_backings[0].0].proven_extent, Some(8 * 32), "{op}");
+            assert_eq!(bad.resources[bad.table_backings[0].0].proven_extent, None, "{op} result is not a whole-entry offset");
+        }
     }
 
     #[test]

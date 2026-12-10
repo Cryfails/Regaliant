@@ -266,6 +266,7 @@ impl Progress for Spine {
 pub trait Windows: Send + Sync {
     /// A window that holds the whole range: its buffer and the range's offset in it (named refusal otherwise).
     fn window(&self, r: GuestRange) -> Result<BufRef, &'static str>;
+    fn buffer_size(&self, _buffer: vk::Buffer) -> Option<u64> { None }
     /// The guest address of byte 0 of a buffer this has handed out.
     fn guest_of(&self, buffer: vk::Buffer) -> Option<u64>;
     /// Where guest memory lies on the device, as the run table the descriptor resolver kernel searches (`resolve.rs`): every window of
@@ -525,6 +526,10 @@ impl Arena for LiveArena {
         self.win.window(r)
     }
 
+    fn buffer_ends_at(&self, range: GuestRange, placed: BufRef) -> bool {
+        self.win.buffer_size(placed.buffer).is_some_and(|size| placed.offset.checked_add(range.len) == Some(size))
+    }
+
     fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
         if out.len() as u64 != r.len {
             return Err("arena_read_length");
@@ -612,6 +617,10 @@ impl Arena for QueueArena<'_> {
             }
         }
         self.inner.locate(r)
+    }
+
+    fn buffer_ends_at(&self, range: GuestRange, placed: BufRef) -> bool {
+        self.inner.buffer_ends_at(range, placed)
     }
 
     fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
@@ -2553,6 +2562,7 @@ impl LiveShared {
 pub struct LockedImages {
     shared: Arc<LiveShared>,
     slot: usize,
+    table_extent_census: bool,
     /// The call fetched a surface (the store lists the ones it fetched for writing, `take_attempted`).
     fetched: bool,
     /// The call named a surface a refused or skipped writer would have written (the store lists it for the host's book).
@@ -2573,7 +2583,7 @@ pub struct LockedImages {
 
 impl LockedImages {
     pub fn new(shared: Arc<LiveShared>, slot: usize) -> LockedImages {
-        LockedImages { shared, slot, fetched: false, touched: false, attempts: Vec::new(), wrote: Vec::new(), cmd: Unrun::NO_CMD, armed: None }
+        LockedImages { shared, slot, table_extent_census: super::images::census_requested(), fetched: false, touched: false, attempts: Vec::new(), wrote: Vec::new(), cmd: Unrun::NO_CMD, armed: None }
     }
 
     /// Arms the store again, under the lock the caller holds, for the bind that follows: the cells this queue's dispatch is proven to overwrite whole.
@@ -3025,6 +3035,14 @@ impl ImageStore for LockedImages {
 
     fn note_float_module(&mut self, handle: u64) {
         self.shared.lock_images().0.note_float_module(handle)
+    }
+
+    fn count_image_table_extents(&self) -> bool {
+        self.table_extent_census
+    }
+
+    fn note_image_table_extents(&self, counts: super::compute::TableExtentCounts) {
+        self.shared.lock_images().0.note_image_table_extents(counts);
     }
 
     fn note_arena_runs(&mut self, n: u32) {

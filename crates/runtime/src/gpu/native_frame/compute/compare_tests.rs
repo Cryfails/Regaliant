@@ -295,7 +295,7 @@ fn every_entry_of_an_image_table_read_with_a_comparing_sampler_is_checked() {
     let s = slots(vec![row(2, 5, Some(SLOT))]);
     let depth = surface(vk::Format::D32_SFLOAT, vk::ImageAspectFlags::DEPTH);
     let mut d32 = Device { depth_formats: vec![vk::Format::D32_SFLOAT], ..Default::default() };
-    let table = |entries: Vec<(u32, [u32; 8], Surface)>| Bound::Table { res: 0, binding: 3, spec: ResSpec::Buffer { format: 0, dst_sel: 0 }, entries, failed: Vec::new(), len: 64, classed: None, over: 0 };
+    let table = |entries: Vec<(u32, [u32; 8], Surface)>| Bound::Table { res: 0, binding: 3, spec: ResSpec::Buffer { format: 0, dst_sel: 0 }, entries, failed: Vec::new(), len: 64, classed: None };
     let ok = table(vec![(0, tsharp(9, 4), depth), (5, tsharp(13, 4), depth)]);
     assert_eq!(name_of(check_views(&[(0, 2)], &s, &[ok], &mut d32)), None);
     let bad = table(vec![(0, tsharp(9, 4), depth), (5, tsharp(9, 6), depth)]);
@@ -350,30 +350,30 @@ fn a_dispatch_gives_the_bind_row_of_a_paired_sampler_a_perf_mod_and_reads_force_
     let image = |res: usize, t: [u32; 8]| Bound::Image { res, binding: 0, surface: bare_surface(), written: false, words: t };
     let table = |res: usize, ts: &[[u32; 8]]| Bound::Table {
         res, binding: 0, spec: ResSpec::Buffer { format: 0, dst_sel: 0 },
-        entries: ts.iter().enumerate().map(|(k, t)| (k as u32, *t, bare_surface())).collect(), failed: Vec::new(), len: ts.len() as u32, classed: None, over: 0,
+        entries: ts.iter().enumerate().map(|(k, t)| (k as u32, *t, bare_surface())).collect(), failed: Vec::new(), len: ts.len() as u32, classed: None,
     };
     let (plain, sec) = ([0u32; 4], [0u32, 0, 1 << 14, 0]);
     let set = [1u32 << 20, 0, 0, 0];
     let mixed = vec![image(0, t_of(9, 7)), image(1, t_of(9, 5)), table(2, &[t_of(9, 3)])];
     let base = SampleUses::default();
-    let proof = |bound: &[Bound], srgb: &[bool], words: [u32; 4], paired: bool| sampler_row_proof(&plan, bound, srgb, 5, words, paired, base);
+    let proof = |bound: &[Bound], srgb: &[bool], words: [u32; 4], paired: bool| sampler_row_proof(&plan, bound, srgb, 5, words, paired, base, |_| false);
     // Images of perf_mod 7, 5 and 3: no one value (`sampler_uses` found none); a paired sampler's bind row takes the first, a fixed one stays none.
     assert_eq!(proof(&mixed, &[], sec, true).unwrap().perf_mod, Some(7));
     assert_eq!(proof(&mixed, &[], sec, false).unwrap().perf_mod, None);
     // A value `sampler_uses` found is kept; no secondary bias gives none; no T# the CPU holds gives none.
     let found = SampleUses { perf_mod: Some(2), ..Default::default() };
-    assert_eq!(sampler_row_proof(&plan, &mixed, &[], 5, sec, true, found).unwrap().perf_mod, Some(2));
+    assert_eq!(sampler_row_proof(&plan, &mixed, &[], 5, sec, true, found, |_| false).unwrap().perf_mod, Some(2));
     assert_eq!(proof(&mixed, &[], plain, true).unwrap(), base);
     assert_eq!(proof(&[], &[], sec, true).unwrap().perf_mod, None);
     // A table's first entry is the first T# of a table image.
-    assert_eq!(sampler_row_proof(&plan, &[table(0, &[t_of(9, 4), t_of(9, 6)])], &[], 5, sec, true, base).unwrap().perf_mod, Some(4));
+    assert_eq!(sampler_row_proof(&plan, &[table(0, &[t_of(9, 4), t_of(9, 6)])], &[], 5, sec, true, base, |_| false).unwrap().perf_mod, Some(4));
     // force_degamma: every image resource of sampler 5 (0, 1 and 2) must be an sRGB view.
     assert!(proof(&mixed, &[true, true, true], set, false).unwrap().degamma_view);
     for srgb in [&[true, true, false][..], &[true, false, true], &[][..], &[false, false, false]] {
         assert_eq!(proof(&mixed, srgb, set, false), Err(crate::gpu::native_frame::images::name::TEXTURE_DEGAMMA_MIXED), "{srgb:?}");
     }
     // No instruction uses a sampler 6: nothing to view, refused.
-    assert_eq!(sampler_row_proof(&plan, &mixed, &[true, true, true], 6, set, false, base), Err(crate::gpu::native_frame::images::name::TEXTURE_DEGAMMA_MIXED));
+    assert_eq!(sampler_row_proof(&plan, &mixed, &[true, true, true], 6, set, false, base, |_| false), Err(crate::gpu::native_frame::images::name::TEXTURE_DEGAMMA_MIXED));
     // No bit: unchanged whatever the views hold.
     for srgb in [&[true, true, true][..], &[], &[false, true, false]] {
         assert!(!proof(&mixed, srgb, plain, false).unwrap().degamma_view);
@@ -431,36 +431,35 @@ fn a_dispatch_proves_non_volume_views_and_the_perf_mod_of_the_images_a_sampler_s
         failed: Vec::new(),
         len: ts.len() as u32,
         classed: None,
-        over: 0,
     };
     let mimg: BTreeMap<usize, tr::MimgFacts> = [(0, mimg_dims(&[1])), (1, mimg_dims(&[1, 5])), (2, mimg_dims(&[2]))].into_iter().collect();
     let plain = [0u32, 0, 0, 0];
     let sec = [0u32, 0, 1 << 14, 0];
     let bound = vec![image(0, t_of(9, 7)), image(1, t_of(9, 7)), image(2, t_of(9, 3))];
     // Sampler 5: both images 2D, perf_mod 7 on both. Without a secondary bias the perf_mod is not asked for.
-    assert_eq!(sampler_uses(&plan, &mimg, &bound, 5, plain), SampleUses { non_volume: true, ..Default::default() });
-    assert_eq!(sampler_uses(&plan, &mimg, &bound, 5, sec), SampleUses { non_volume: true, perf_mod: Some(7), ..Default::default() });
+    assert_eq!(sampler_uses(&plan, &mimg, &bound, 5, plain, |_| false), SampleUses { non_volume: true, ..Default::default() });
+    assert_eq!(sampler_uses(&plan, &mimg, &bound, 5, sec, |_| false), SampleUses { non_volume: true, perf_mod: Some(7), ..Default::default() });
     // Sampler 6: its image has a 3D instruction (dim 2): not a proof, though the T# is 2D; the perf_mod is its own.
-    assert_eq!(sampler_uses(&plan, &mimg, &bound, 6, sec), SampleUses { non_volume: false, perf_mod: Some(3), ..Default::default() });
+    assert_eq!(sampler_uses(&plan, &mimg, &bound, 6, sec, |_| false), SampleUses { non_volume: false, perf_mod: Some(3), ..Default::default() });
     // A 3D T# (type 10) on one of the images: no proof.
     let bound3 = vec![image(0, t_of(9, 7)), image(1, t_of(10, 7)), image(2, t_of(9, 3))];
-    assert!(!sampler_uses(&plan, &mimg, &bound3, 5, plain).non_volume);
+    assert!(!sampler_uses(&plan, &mimg, &bound3, 5, plain, |_| false).non_volume);
     // Two perf_mods: none known (a fixed layout holds one sampler object).
     let mixed = vec![image(0, t_of(9, 7)), image(1, t_of(9, 5)), image(2, t_of(9, 3))];
-    assert_eq!(sampler_uses(&plan, &mimg, &mixed, 5, sec), SampleUses { non_volume: true, perf_mod: None, ..Default::default() });
+    assert_eq!(sampler_uses(&plan, &mimg, &mixed, 5, sec, |_| false), SampleUses { non_volume: true, perf_mod: None, ..Default::default() });
     // An image the CPU does not hold (not bound: a T# a shader wrote): no proof, no perf_mod.
     let unbound = vec![image(0, t_of(9, 7))];
-    assert_eq!(sampler_uses(&plan, &mimg, &unbound, 5, sec), SampleUses::default());
+    assert_eq!(sampler_uses(&plan, &mimg, &unbound, 5, sec, |_| false), SampleUses::default());
     // A sampler with no use at all proves nothing.
-    assert_eq!(sampler_uses(&plan, &mimg, &bound, 9, sec), SampleUses::default());
+    assert_eq!(sampler_uses(&plan, &mimg, &bound, 9, sec, |_| false), SampleUses::default());
     // An image table: every entry counts; an empty one proves nothing.
     let mut tplan = Plan::default();
     tplan.inst_res.insert(0, (0, Some(5)));
     let tmimg: BTreeMap<usize, tr::MimgFacts> = [(0, mimg_dims(&[1]))].into_iter().collect();
-    assert_eq!(sampler_uses(&tplan, &tmimg, &[table(0, &[t_of(9, 7), t_of(13, 7)])], 5, sec), SampleUses { non_volume: true, perf_mod: Some(7), ..Default::default() });
-    assert_eq!(sampler_uses(&tplan, &tmimg, &[table(0, &[t_of(9, 7), t_of(10, 7)])], 5, sec).non_volume, false);
-    assert_eq!(sampler_uses(&tplan, &tmimg, &[table(0, &[t_of(9, 7), t_of(9, 1)])], 5, sec).perf_mod, None);
-    assert_eq!(sampler_uses(&tplan, &tmimg, &[table(0, &[])], 5, sec), SampleUses::default());
+    assert_eq!(sampler_uses(&tplan, &tmimg, &[table(0, &[t_of(9, 7), t_of(13, 7)])], 5, sec, |_| false), SampleUses { non_volume: true, perf_mod: Some(7), ..Default::default() });
+    assert_eq!(sampler_uses(&tplan, &tmimg, &[table(0, &[t_of(9, 7), t_of(10, 7)])], 5, sec, |_| false).non_volume, false);
+    assert_eq!(sampler_uses(&tplan, &tmimg, &[table(0, &[t_of(9, 7), t_of(9, 1)])], 5, sec, |_| false).perf_mod, None);
+    assert_eq!(sampler_uses(&tplan, &tmimg, &[table(0, &[])], 5, sec, |_| false), SampleUses::default());
     // An image whose instructions name no dimension proves nothing.
-    assert!(!sampler_uses(&tplan, &BTreeMap::new(), &[image(0, t_of(9, 7))], 5, plain).non_volume);
+    assert!(!sampler_uses(&tplan, &BTreeMap::new(), &[image(0, t_of(9, 7))], 5, plain, |_| false).non_volume);
 }

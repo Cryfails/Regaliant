@@ -485,7 +485,9 @@ pub fn run(save: &Arc<Save>, host: &Arc<FileHost>, frame: usize, dir: &Path, lax
     crate::gpu::native_pass::direct::store::tool::set_bindless_records(true);
     let seeds = save.regs(frame)?.ok_or("the save holds no registers for this frame (NFSAVE1): a store input needs regs-<i>.bin")?;
     let (blocks, bytes, problems) = map_frame(save, frame)?;
-    let shared = Arc::new(Mutex::new(State { holes: save.meta.holes[frame].clone(), lax, ..State::default() }));
+    let mut state = State { holes: save.meta.holes[frame].clone(), lax, ..State::default() };
+    state.stages.capture_empty_image_tables();
+    let shared = Arc::new(Mutex::new(state));
     let records = save.records(frame).map_err(|e| format!("trace: {e}"))?;
     host.reset(frame)?;
     let mirror = Arc::new(MirrorHost { inner: host.clone() });

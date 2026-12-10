@@ -3412,22 +3412,42 @@ const LOOK_WAIT_MAX: Duration = Duration::from_millis(500);
 
 /// `native set lookearly 0|1` and `DS_NATIVE_LOOK_EARLY=<ranges>` (alone mode, the look thread
 /// on, the takes stamped by submission, `take_stamp_sub`): a stretch's take ranges handed to the
-/// look thread as the walk lists them, each time `<ranges>` more have come (64 when the switch is
-/// turned on live with no number), not only as the stretch closes. As the stretch closes the walk
-/// streams its ops with the take first, and the look thread got its ranges at the same moment: the
-/// executor met windows still under way there ~200 times a flip at window 2's spot (~1 ms a flip,
-/// run -011525). The early ranges carry the same stamp the take does, so a look made for them
-/// counts for the take.
+/// look thread as the walk lists them, each time `<ranges>` more have come (64 by default, 0 off),
+/// not only as the stretch closes. As the stretch closes the walk streams its ops with the take
+/// first, and the look thread got its ranges at the same moment: the executor met windows still
+/// under way there ~200 times a flip at window 2's spot (~1 ms a flip, run -011525). The early
+/// ranges carry the same stamp the take does, so a look made for them counts for the take. On by
+/// default since 2026-12-10: +1.0% at window 2's spot (40 pairs, le1 -013803; mean +1.2%,
+/// standard error 0.5), the order side 0.41 ms a flip lighter, its waits for looks ~205 -> ~30 a
+/// flip with ~130 hand-overs a flip, the walk's commands +0.08 ms. Each hand-over closing a part
+/// of the stretch with its own take gained nothing more (lc1 -014516, NATIVE-TRIED.md).
 pub static AB_LOOK_EARLY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
 
 /// `AB_LOOK_EARLY`'s ranges between two hand-overs, 0 while off.
 fn look_early() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
-    let n = *N.get_or_init(|| std::env::var("DS_NATIVE_LOOK_EARLY").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+    let n = *N.get_or_init(|| std::env::var("DS_NATIVE_LOOK_EARLY").ok().and_then(|v| v.parse().ok()).unwrap_or(64));
     if look_thread_on() && take_stamp_sub() && ::native::exec::ab(&AB_LOOK_EARLY, || n > 0) {
         if n > 0 { n } else { 64 }
     } else {
         0
+    }
+}
+
+/// Page ranges sorted and joined where they meet or overlap.
+fn join_ranges(t: &mut Vec<(u64, u64)>) {
+    if t.len() > 1 {
+        t.sort_unstable();
+        let mut j = 0;
+        for i in 1..t.len() {
+            if t[i].0 <= t[j].1 {
+                t[j].1 = t[j].1.max(t[i].1);
+            } else {
+                j += 1;
+                t[j] = t[i];
+            }
+        }
+        t.truncate(j + 1);
     }
 }
 
@@ -9520,19 +9540,7 @@ impl Front {
             }
             // (Sorted and joined here, on the walk's thread: in the executor's take they were ~2.4%
             // of its thread in heavy views, run -032744.)
-            if t.len() > 1 {
-                t.sort_unstable();
-                let mut j = 0;
-                for i in 1..t.len() {
-                    if t[i].0 <= t[j].1 {
-                        t[j].1 = t[j].1.max(t[i].1);
-                    } else {
-                        j += 1;
-                        t[j] = t[i];
-                    }
-                }
-                t.truncate(j + 1);
-            }
+            join_ranges(&mut t);
             let at = self.stretch_start.min(self.ops.len());
             if look_thread_on() && !rest {
                 look_ahead(&t, stamp);

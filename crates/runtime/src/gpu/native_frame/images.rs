@@ -2163,65 +2163,7 @@ impl ImageStore for NativeImages {
         // The uploads of the frame that ended completed with its final submit.
         self.release_staging();
         self.stand_begin_frame();
-        for (base, e) in self.surfaces.iter_mut() {
-            // The frame's fills end with it: the stencil aspect no longer holds a fill's byte as a proof.
-            e.stencil_fill = None;
-            e.stencil_absorbed = false;
-            if self.ledger.is_recorded(*base) {
-                e.native_made = true;
-            }
-            // What native holds of a surface is complete only where every command that may have written it ran.
-            if e.native_made && carried_incomplete(&f.prev, *base, e.range, e.stencil, any_layer(&self.ledger.refused, *base) || e.metadata_range().is_some_and(|(b, l)| f.prev.ranges.overlaps(b, b.saturating_add(l)))) {
-                e.incomplete = true;
-            }
-            // A surface made from the save's GPU texels that no command recorded a write to: the device holds those texels, unless
-            // a command of the frame that did not run (or one that was fetched for writing and not recorded) may have written it.
-            if e.saved_gpu && !e.native_made && carried_incomplete(&f.prev, *base, e.range, e.stencil, any_layer(&self.ledger.refused, *base) || e.metadata_range().is_some_and(|(b, l)| f.prev.ranges.overlaps(b, b.saturating_add(l))) || any_level(&self.ledger.attempted, *base)) {
-                e.incomplete = true;
-            }
-            // Memory something other than a recorded image write changed since the session started (a shader, copy or DMA write to a
-            // buffer over it, a CPU write, a block whose bytes changed, another surface's write over the same memory): the save's
-            // texels are not what it holds.
-            if e.saved_gpu && !e.native_made && !e.incomplete {
-                let meets = |(start, len): (u64, u64)| f.memory.overlaps(start, start.saturating_add(len)) || self.session_written_ranges.overlaps(start, start.saturating_add(len));
-                if e.range.is_none() && f.memory.len() > 0 || e.backing_ranges().any(meets) {
-                    e.incomplete = true;
-                }
-            }
-            e.stale |= e.range.is_none() || e.backing_ranges().any(|(b, l)| meets_block(&f.changed, b, l));
-        }
-        // The rows of an image parked this frame are of this frame too.
-        for (base, list) in self.parked.iter_mut() {
-            for p in list.iter_mut() {
-                if !p.rows.recorded.is_empty() {
-                    p.e.native_made = true;
-                    if carried_incomplete(&f.prev, *base, p.e.range, p.e.stencil, !p.rows.refused.is_empty() || p.e.metadata_range().is_some_and(|(b, l)| f.prev.ranges.overlaps(b, b.saturating_add(l)))) {
-                        p.e.incomplete = true;
-                    }
-                }
-                p.rows = Rows::default();
-                // The next frame's save says what the memory holds at its start; the image's own first touch checks it against that.
-                p.shadowed = false;
-                p.e.stale |= p.e.range.is_none() || p.e.backing_ranges().any(|(b, l)| meets_block(&f.changed, b, l));
-            }
-        }
-        // The surfaces this frame's commands wrote or tried to write: the save's texels are no longer theirs.
-        let l = &self.ledger;
-        let mut now: BTreeSet<u64> = l.attempted.iter().map(|k| k.0).chain(l.recorded.iter().map(|k| k.0)).chain(l.refused.iter().map(|k| k.0)).collect();
-        for (b, list) in &self.parked {
-            if list.iter().any(|p| !p.rows.attempted.is_empty() || !p.rows.recorded.is_empty() || !p.rows.refused.is_empty()) {
-                now.insert(*b);
-            }
-        }
-        for b in &now {
-            let shapes = self.surfaces.get(b).into_iter().chain(self.parked.get(b).into_iter().flatten().map(|p| &p.e));
-            for (start, len) in shapes.flat_map(Entry::backing_ranges) {
-                self.session_written_ranges.add(start, start.saturating_add(len));
-            }
-        }
-        self.session_written.extend(now);
-        // `written()` and the final copy mean the frame's own writes: the record starts empty.
-        self.ledger = WriteLedger { log_on: self.ledger.log_on, cmd: Unrun::NO_CMD, ..WriteLedger::default() };
+        self.begin_write_frame(f);
         self.fills.clear();
         self.voided = RangeSet::default();
         self.meta = metaclear::Pending::default();

@@ -3940,7 +3940,7 @@ impl DrawLane {
 
     /// A CB RESOLVE as Vulkan's own resolve: a rendering instance of the multisampled source (slot 0, contents kept) whose colour attachment resolves
     /// into the one-sample destination (slot 1, VK_RESOLVE_MODE_AVERAGE_BIT) when it ends, and no draw in it (`targets::decode_resolve`). The open instance
-    /// ends first (the uses are declared outside one); the destination counts as written, with no cover proved. Cost: one empty rendering instance.
+    /// ends first (the uses are declared outside one). Strict replay proves the source LOAD over the entire render area.
     fn resolve_cb(&mut self, cx: &mut Ctx<'_>, regs: &Regs) -> Result<Drawn, Skip> {
         let pair = targets::decode_resolve(regs)?;
         self.end_group();
@@ -3951,6 +3951,14 @@ impl DrawLane {
         let (src, dst) = (src?, dst?);
         if src.image == dst.image {
             return Err(Skip::of(refusal::COLOR_SLOTS_ALIAS_RESOLVE));
+        }
+        let area = (pair.source.width, pair.source.height);
+        let strict = cx.unrun.strict_replay().is_some();
+        if strict {
+            let holes = cx.images.color_attachment_holes(&src, pair.source.slices.0, (0, 0, area.0, area.1));
+            if Self::name_color_holes(&mut self.named, cx.io.holes, holes) {
+                return Err(Skip::of(refusal::TARGET_READ));
+            }
         }
         cx.io.rec.image_use(src.image, src.image_aspect, Use::Color);
         cx.io.rec.image_use(dst.image, dst.image_aspect, Use::Color);
@@ -3965,7 +3973,7 @@ impl DrawLane {
             return Err(Skip::of(refusal::DRAW_NO_COMMAND_BUFFER));
         }
         let views = PassViews {
-            area: (pair.source.width, pair.source.height),
+            area,
             layers: 1,
             colors: vec![Some(src.view)],
             resolves: vec![Some((dst.view, pair.mode))],
@@ -3975,7 +3983,10 @@ impl DrawLane {
         };
         self.dev.begin_rendering(cb, &views);
         self.dev.end_rendering(cb);
-        mark_cover(&mut *cx.images, dst.base, (0, 1), None, None);
+        // Vulkan Render Pass, Multisample Resolve Operations: “A final resolve operation for
+        // all pixels in the render area”. This render area is the destination's full selected layer.
+        let must = if strict { super::images::Must::Whole } else { super::images::Must::Nothing };
+        cx.images.mark_written_cover(dst.base, 0, 0, (pair.dest.slices.0, 1), must);
         Ok(Drawn::default())
     }
 
@@ -5350,8 +5361,18 @@ impl DrawLane {
         }
     }
 
-    /// A draw that reads the old contents of a target (see `reads`) whose frame-start contents the save does not prove
-    /// names those holes once per frame. Strict colour reads need proof of the scissored region of each rendering layer.
+    fn name_color_holes(named: &mut BTreeSet<(u64, String)>, sink: &mut dyn super::issue::seam::HoleSink, holes: Vec<Hole>) -> bool {
+        let found = !holes.is_empty();
+        for h in holes {
+            if named.insert((h.addr, h.name.clone())) {
+                sink.hole(h);
+            }
+        }
+        found
+    }
+
+    /// A draw that reads the old contents of a target (see `reads`) names holes once per frame.
+    /// Strict colour reads consume loaded pixels only at the intersection of the scissor and the render area.
     fn refuse_old_reads(&mut self, cx: &mut Ctx<'_>, regs: &Regs, reads: &reads::Reads, rect: Option<reads::Rect>, strict_color: Option<&EmitState>) -> Result<(), &'static str> {
         // Live calls can have unresolved image hazards in the shared store, but have no replay proof to discharge them.
         // Vulkan Fragment Operations, Logical Operations: these four operations are independent of d.
@@ -5378,16 +5399,15 @@ impl DrawLane {
                 if state.rasterizer_discard || !color_enabled(state.colors[i].write_mask.as_raw() as u8, s) || !(why.is_some() || logic_reads) {
                     continue;
                 }
-                // VkRenderingInfo::layerCount bounds which layers a primitive may choose.
+                // VkRenderingInfo::layerCount bounds which layers a primitive may choose. Vulkan
+                // Scissor Test says samples outside the scissor “will have their coverage set to 0.”
                 let first = group.targets.colors[i].expect("a bound colour slot has decoded target state").slices.0;
-                let rect = rect_to_taint(rect.expect("strict replay has a read bound"));
+                let (width, height) = group.targets.area().expect("rendering has an area");
+                let (x0, y0, x1, y1) = rect_to_taint(rect.expect("strict replay has a read bound"));
+                let rect = (x0, y0, x1.min(width), y1.min(height));
                 for layer in first..first + group.targets.layered.unwrap_or(1) {
-                    for h in cx.images.color_attachment_holes(s, layer, rect) {
-                        refused = true;
-                        if self.named.insert((s.base, h.name.clone())) {
-                            cx.io.holes.hole(h);
-                        }
-                    }
+                    let holes = cx.images.color_attachment_holes(s, layer, rect);
+                    refused |= Self::name_color_holes(&mut self.named, cx.io.holes, holes);
                 }
             } else if why.is_some() {
                 let names: Vec<String> = cx.images.start_holes(s.base).into_iter().map(|h| h.name).collect();
@@ -6041,6 +6061,24 @@ impl DrawConsumer for DrawLane {
                 cx.unrun.taint_discard();
                 if super::regs::regvalid::is_proof_refusal(s.name) {
                     cx.unrun.raise(s.name);
+                    let mut hole = Hole::new(s.name, c.at);
+                    hole.at = Some(*at);
+                    cx.io.holes.hole(hole);
+                    return Verdict::Skip(s.name);
+                }
+                // A proven fixed-function resolve with a refused LOAD has no shader stages.
+                // Its missing write is the selected destination layer, even if its byte extent is unavailable.
+                if s.name == refusal::TARGET_READ && targets::cb_mode(c.regs) == targets::CB_MODE_RESOLVE
+                    && let Ok(resolve) = targets::decode_resolve(c.regs)
+                {
+                    let dest = resolve.dest;
+                    cx.images.unrun_target_write(c.regs, Some(1));
+                    cx.images.refused_write_layers(dest.base, (dest.slices.0, 1));
+                    cx.unrun.taint_image(dest.base, (0, 0, dest.width, dest.height));
+                    match super::images::color_target_spec(c.regs, 1).and_then(|spec| super::images::target_bytes(&spec, false)) {
+                        Ok(range) => cx.unrun.note_image(range),
+                        Err(why) => cx.unrun.raise(why),
+                    }
                     let mut hole = Hole::new(s.name, c.at);
                     hole.at = Some(*at);
                     cx.io.holes.hole(hole);

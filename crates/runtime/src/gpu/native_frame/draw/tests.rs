@@ -4051,6 +4051,29 @@ fn cp3resid_cb_resolve_proves_surfaces_with_geometry_and_shaders_unavailable() {
     assert_eq!(count(&events, "begin"), 1);
     assert_eq!(count(&events, "draw"), 0);
 
+    // The resolve reads the whole render area even with no fragments. Only a complete source
+    // LOAD can prove the selected destination layer.
+    use super::super::images::Must;
+    let pair = targets::decode_resolve(&regs).unwrap();
+    let (width, height) = (pair.source.width, pair.source.height);
+    for covered in [0, width - 1, width] {
+        let mut r = rig();
+        r.imgs.start = vec![(0x10_0000, hole::IMAGE_CONTENTS_UNPROVEN)];
+        if covered != 0 {
+            r.imgs.covers.push((0x10_0000, (0, 1), Must::Rect { rect: (0, 0, covered, height), extent: (width, height) }));
+        }
+        if covered == width {
+            assert_eq!(r.auto(&regs), Verdict::Done);
+            assert_eq!(proved_covers(&r, 0x20_0000), [((0, 1), Must::Whole)]);
+        } else {
+            assert_eq!(r.auto(&regs), Verdict::Skip(refusal::TARGET_READ));
+            assert!(proved_covers(&r, 0x20_0000).is_empty());
+            assert_eq!(count(&r.take(), "begin"), 0);
+            assert!(r.imgs.writes.contains(&("refused", 0x20_0000)));
+            assert!(!r.imgs.writes.contains(&("refused", 0x10_0000)));
+        }
+    }
+
     // The fixed resolve still validates POPS fields. Valid fields do not require an interlock on a draw with no fragments.
     for samples in 0..=7 {
         let mut ordered = regs.clone();

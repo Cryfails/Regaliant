@@ -162,7 +162,7 @@ impl Entry {
     }
 
     /// The guest bytes of (level, layer): a span of the image's range. None when the image has no range or layer stride.
-    fn cell_span(&self, level: u32, layer: u32) -> Option<(u64, u64)> {
+    pub(super) fn cell_span(&self, level: u32, layer: u32) -> Option<(u64, u64)> {
         let ((lo, _), slice) = (self.range?, self.slice?);
         let (a, b) = self.level_span(level);
         let start = lo.checked_add(u64::from(layer).checked_mul(slice)?)?.checked_add(a)?;
@@ -571,6 +571,90 @@ mod tests {
     }
 
     const A: u64 = 0x1000_0000;
+
+    fn colorload_fixture() -> (std::mem::ManuallyDrop<NativeImages>, Surface, FrameStart) {
+        let mut images = NativeImages::new();
+        let mut e = entry(A, layout_of(27, 512, 512, 1, 4), 1, 4, Made::Color);
+        e.created_holes = true;
+        images.surf_insert(A, e);
+        let frame = FrameStart { frame: 1, changed: Arc::default(), prev: PrevWrites::default(), memory: Arc::default() };
+        let surface = covpairs_binding(&images, A);
+        (std::mem::ManuallyDrop::new(images), surface, frame)
+    }
+
+    #[test]
+    fn colorload_carries_clear_and_scissor_cover_per_layer() {
+        let (mut images, surface, frame) = colorload_fixture();
+        let full = (0, 0, 512, 512);
+        let left = (0, 0, 256, 512);
+        let right = (256, 0, 512, 512);
+        let rect = |rect| Must::Rect { rect, extent: (512, 512) };
+        let check = |images: &NativeImages, layer, rect| images.color_attachment_holes(&surface, layer, rect);
+
+        assert_eq!(check(&images, 1, full)[0].name, hole::IMAGE_CONTENTS_UNPROVEN);
+        images.mark_written_levels(A, 0, 0, (0, 2)); // Proved clear of the first two layers.
+        images.mark_written_cover(A, 0, 0, (2, 1), rect(left));
+        images.refused_write_levels(A, 0, 0, (0, 1));
+        assert_eq!(check(&images, 0, full)[0].name, hole::READ_BEFORE_WRITE);
+        assert!(check(&images, 1, full).is_empty());
+
+        images.begin_write_frame(&frame);
+        assert!(!images.ledger.is_recorded(A), "previous contents are not current-frame writes");
+        assert!(!check(&images, 0, full).is_empty());
+        assert!(check(&images, 1, full).is_empty());
+        assert!(check(&images, 2, left).is_empty());
+        assert!(!check(&images, 2, full).is_empty());
+        assert!(!check(&images, 3, full).is_empty());
+        images.mark_written_cover(A, 0, 0, (2, 1), rect(right));
+        assert!(check(&images, 2, full).is_empty(), "disjoint writes to the same layer complete the render area");
+        images.refused_write_levels(A, 0, 0, (2, 1));
+        images.mark_written_cover(A, 0, 0, (2, 1), rect(right));
+        assert_eq!(check(&images, 2, full)[0].name, hole::READ_BEFORE_WRITE);
+        assert!(check(&images, 2, right).is_empty());
+        done(std::mem::ManuallyDrop::into_inner(images));
+    }
+
+    #[test]
+    fn colorload_loses_the_cover_on_changed_bytes_alias_or_replacement() {
+        let (mut images, surface, mut frame) = colorload_fixture();
+        let full = (0, 0, 512, 512);
+        let check = |images: &NativeImages, layer| images.color_attachment_holes(&surface, layer, full);
+        images.mark_written_levels(A, 0, 0, (0, 4));
+        let slice = images.surfaces[&A].slice.unwrap();
+        Arc::make_mut(&mut frame.changed).insert(A + slice);
+        Arc::make_mut(&mut frame.prev.ranges).add(A + 2 * slice, A + 2 * slice + 8);
+        images.begin_write_frame(&frame);
+        assert!(check(&images, 0).is_empty());
+        assert!(!check(&images, 1).is_empty());
+        assert!(!check(&images, 2).is_empty());
+        assert!(check(&images, 3).is_empty());
+
+        images.take_from_partner(A, Marks::Cells([(0, 0)].into_iter().collect()));
+        assert!(!check(&images, 0).is_empty());
+        assert!(check(&images, 3).is_empty());
+        images.retire(A);
+        let mut replacement = entry(A, layout_of(27, 512, 512, 1, 4), 1, 4, Made::Color);
+        replacement.created_holes = true;
+        images.surf_insert(A, replacement);
+        assert!(!check(&images, 3).is_empty());
+        images.graveyard.clear();
+        done(std::mem::ManuallyDrop::into_inner(images));
+    }
+
+    #[test]
+    fn colorload_saved_contents_require_initialization_and_keep_the_same_read_rules() {
+        let (mut images, surface, _) = colorload_fixture();
+        let full = (0, 0, 512, 512);
+        let e = images.surfaces.get_mut(&A).unwrap();
+        e.created_holes = false;
+        assert!(images.color_attachment_holes(&surface, 0, full).is_empty());
+        let e = images.surfaces.get_mut(&A).unwrap();
+        e.levels = 2;
+        e.filled = (1, 1);
+        assert_eq!(images.color_attachment_holes(&surface, 0, full)[0].name, hole::IMAGE_CONTENTS_UNPROVEN);
+        assert!(images.color_attachment_holes(&surface, 0, (16, 16, 16, 16)).is_empty());
+        done(std::mem::ManuallyDrop::into_inner(images));
+    }
 
     /// 512x512 RGBA8 (64 KiB R_X), 4 levels: levels 0 to 2 lie in blocks of their own, level 3 is in the tail block.
     fn chain() -> NativeLayout {

@@ -9,7 +9,7 @@ const STENCIL: u64 = BASE + 0x20_0000;
 const W: u32 = 65;
 const H: u32 = 67;
 
-fn target_regs(log_samples: u32, z: u32, stencil: bool, mode: u32) -> Regs {
+pub(super) fn target_regs(log_samples: u32, z: u32, stencil: bool, mode: u32) -> Regs {
     let mut regs = Regs::new();
     for (address, value) in [
         (0x28008, 1 << 13), (0x2801c, ((H - 1) << 16) | (W - 1)),
@@ -23,7 +23,7 @@ fn target_regs(log_samples: u32, z: u32, stencil: bool, mode: u32) -> Regs {
     regs
 }
 
-fn plan(t: TargetSpec, d: DepthLayout) -> Plan {
+pub(super) fn plan(t: TargetSpec, d: DepthLayout) -> Plan {
     let desc = target_desc(&t, true).unwrap();
     Plan {
         base: t.base, format: t.format, width: t.width, height: t.height, levels: 1, layers: t.layers,
@@ -35,7 +35,7 @@ fn plan(t: TargetSpec, d: DepthLayout) -> Plan {
     }
 }
 
-fn proof(t: &TargetSpec, regs: &Regs) -> DepthLayout {
+pub(super) fn proof(t: &TargetSpec, regs: &Regs) -> DepthLayout {
     let s = t.stencil.then(|| stencil_bytes(t, ctx_reg(regs, 0x28044), t.stencil_base).unwrap());
     DepthLayout::for_target(t, None, s).unwrap()
 }
@@ -93,12 +93,12 @@ fn depthslice7_sample_sources() {
     }
 }
 
-fn pattern(layer: u32, x: u32, y: u32, sample: u32) -> (u32, u8) {
+pub(super) fn pattern(layer: u32, x: u32, y: u32, sample: u32) -> (u32, u8) {
     let n = layer * 23 + x * 5 + y * 7 + sample * 31;
     (((n % 251 + 1) as f32 / 256.0).to_bits(), n as u8)
 }
 
-fn sample_arena(d: DepthLayout, samples: u32) -> OneRun {
+pub(super) fn sample_arena(d: DepthLayout, samples: u32) -> OneRun {
     let stencil = d.stencil.unwrap().range();
     let mut arena = OneRun { base: BASE, bytes: vec![0; (stencil.base + stencil.len - BASE) as usize], save_holes: Vec::new() };
     for plane in [DsPlane::Depth, DsPlane::Stencil] {
@@ -159,7 +159,7 @@ fn depthslice7_restore_samples_on_device() {
         }
     }
     images.restore_samples_to_held(&mut io, BASE, &patch, &[depth_restore::Samples {
-        plane: DsPlane::Depth, layer: 0, rect: patch_rect, offset: 0, stride: 16,
+        plane: DsPlane::Depth, layer: 0, rect: patch_rect, offset: 0, stride: 16, mask: None,
     }]).unwrap();
     let image = images.surfaces[&BASE].image;
     io.rec.image_use(image, vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL, Use::Read);
@@ -187,7 +187,9 @@ fn depthslice7_restore_samples_on_device() {
     }
 }
 
-struct Probe {
+pub(super) struct Probe {
+    size_xy: (u32, u32),
+    layers: u32,
     view: vk::ImageView,
     buffer: vk::Buffer,
     memory: vk::DeviceMemory,
@@ -202,15 +204,21 @@ struct Probe {
 
 impl Probe {
     fn new(image: vk::Image, plane: DsPlane, samples: u32) -> Self {
+        let aspect = if plane == DsPlane::Stencil { vk::ImageAspectFlags::STENCIL } else { vk::ImageAspectFlags::DEPTH };
+        Self::of(image, vk::Format::D32_SFLOAT_S8_UINT, aspect, (W, H), 2, samples)
+    }
+
+    pub(super) fn of(image: vk::Image, format: vk::Format, aspect: vk::ImageAspectFlags, size_xy: (u32, u32), layers: u32, samples: u32) -> Self {
         let c = ctx();
         let d = &c.device;
-        let stencil = plane == DsPlane::Stencil;
-        let aspect = if stencil { vk::ImageAspectFlags::STENCIL } else { vk::ImageAspectFlags::DEPTH };
-        let size = (W * H * samples * 2 * 4) as usize;
+        let uint = aspect != vk::ImageAspectFlags::DEPTH;
+        let layout = if aspect == vk::ImageAspectFlags::COLOR { vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL }
+            else { vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL };
+        let size = (size_xy.0 * size_xy.1 * samples * layers * 4) as usize;
         unsafe {
             let view = d.create_image_view(&vk::ImageViewCreateInfo::default().image(image)
-                .view_type(vk::ImageViewType::TYPE_2D_ARRAY).format(vk::Format::D32_SFLOAT_S8_UINT)
-                .subresource_range(full_range(aspect, 1, 2)), None).unwrap();
+                .view_type(vk::ImageViewType::TYPE_2D_ARRAY).format(format)
+                .subresource_range(full_range(aspect, 1, layers)), None).unwrap();
             let (buffer, memory, ptr) = c.host_buffer(size as u64, vk::BufferUsageFlags::STORAGE_BUFFER).unwrap();
             let types = [vk::DescriptorType::SAMPLED_IMAGE, vk::DescriptorType::STORAGE_BUFFER];
             let bindings = std::array::from_fn::<_, 2, _>(|i| vk::DescriptorSetLayoutBinding::default().binding(i as u32)
@@ -220,29 +228,29 @@ impl Probe {
             let sizes = types.map(|ty| vk::DescriptorPoolSize { ty, descriptor_count: 1 });
             let pool = d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes), None).unwrap();
             let set = d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&sets)).unwrap()[0];
-            let sampled = [vk::DescriptorImageInfo::default().image_view(view).image_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL)];
+            let sampled = [vk::DescriptorImageInfo::default().image_view(view).image_layout(layout)];
             let storage = [vk::DescriptorBufferInfo::default().buffer(buffer).range(size as u64)];
             d.update_descriptor_sets(&[
                 vk::WriteDescriptorSet::default().dst_set(set).dst_binding(0).descriptor_type(types[0]).image_info(&sampled),
                 vk::WriteDescriptorSet::default().dst_set(set).dst_binding(1).descriptor_type(types[1]).buffer_info(&storage),
             ], &[]);
             let layout = d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&sets), None).unwrap();
-            let words = probe_shader(stencil, samples);
+            let words = probe_shader(uint, samples, size_xy);
             let module = d.work_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None, Site::Test).unwrap();
             let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
             let pipeline = d.work_compute_pipelines(vk::PipelineCache::null(),
                 &[vk::ComputePipelineCreateInfo::default().layout(layout).stage(stage)], None, Site::Test).unwrap()[0];
             d.destroy_shader_module(module, None);
-            Self { view, buffer, memory, ptr, size, pool, set_layout, set, layout, pipeline }
+            Self { size_xy, layers, view, buffer, memory, ptr, size, pool, set_layout, set, layout, pipeline }
         }
     }
 
-    fn record(&self, cmd: vk::CommandBuffer, samples: u32) {
+    pub(super) fn record(&self, cmd: vk::CommandBuffer, samples: u32) {
         let d = &ctx().device;
         unsafe {
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipeline);
             d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &[self.set], &[]);
-            d.cmd_dispatch(cmd, W, H, 2 * samples);
+            d.cmd_dispatch(cmd, self.size_xy.0, self.size_xy.1, self.layers * samples);
             let host = [vk::MemoryBarrier2::default().src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
                 .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE).dst_stage_mask(vk::PipelineStageFlags2::HOST)
                 .dst_access_mask(vk::AccessFlags2::HOST_READ)];
@@ -250,7 +258,7 @@ impl Probe {
         }
     }
 
-    fn words(&self) -> &[u32] {
+    pub(super) fn words(&self) -> &[u32] {
         unsafe { std::slice::from_raw_parts(self.ptr.cast(), self.size / 4) }
     }
 }
@@ -271,7 +279,7 @@ impl Drop for Probe {
     }
 }
 
-fn probe_shader(stencil: bool, samples: u32) -> Vec<u32> {
+fn probe_shader(uint: bool, samples: u32, size: (u32, u32)) -> Vec<u32> {
     use rspirv::binary::Assemble;
     use rspirv::dr::{Builder, Operand};
     use rspirv::spirv::{AddressingModel, BuiltIn, Capability, Decoration, Dim, ExecutionMode,
@@ -285,7 +293,7 @@ fn probe_shader(stencil: bool, samples: u32) -> Vec<u32> {
     let void = b.type_void();
     let u = b.type_int(32, 0);
     let f32t = b.type_float(32, None);
-    let elem = if stencil { u } else { f32t };
+    let elem = if uint { u } else { f32t };
     let v3 = b.type_vector(u, 3);
     let v4 = b.type_vector(elem, 4);
     let pt = b.type_pointer(None, StorageClass::Input, v3);
@@ -307,8 +315,8 @@ fn probe_shader(stencil: bool, samples: u32) -> Vec<u32> {
         b.decorate(v, Decoration::Binding, [lit(binding)]);
     }
     let k0 = b.constant_bit32(u, 0);
-    let width = b.constant_bit32(u, W);
-    let height = b.constant_bit32(u, H);
+    let width = b.constant_bit32(u, size.0);
+    let height = b.constant_bit32(u, size.1);
     let samples = b.constant_bit32(u, samples);
     let ty = b.type_function(void, []);
     let f = b.begin_function(void, None, FunctionControl::NONE, ty).unwrap();
@@ -323,7 +331,7 @@ fn probe_shader(stencil: bool, samples: u32) -> Vec<u32> {
     let image = b.load(img, None, sampled, None, []).unwrap();
     let value = b.image_fetch(v4, None, image, coord, Some(ImageOperands::SAMPLE), [Operand::IdRef(sample)]).unwrap();
     let value = b.composite_extract(elem, None, value, [0]).unwrap();
-    let value = if stencil { value } else { b.bitcast(u, None, value).unwrap() };
+    let value = if uint { value } else { b.bitcast(u, None, value).unwrap() };
     let row = b.i_mul(u, None, z, height).unwrap();
     let row = b.i_add(u, None, row, y).unwrap();
     let row = b.i_mul(u, None, row, width).unwrap();

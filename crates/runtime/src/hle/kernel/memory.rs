@@ -14,6 +14,32 @@ const MAP_FAILED: u64 = u64::MAX;
 /// PS5 default flexible memory budget (param.json has no kernel override).
 const FLEXIBLE_TOTAL: u64 = 1024 << 20;
 
+#[cfg(test)]
+pub(crate) mod depth_test_mapping {
+    use super::*;
+
+    pub fn alloc(size: u64, align: u64) -> i64 {
+        let mut physical = -1;
+        assert_eq!(unsafe { sceKernelAllocateDirectMemory(0, mem::DMEM_SIZE as i64, size, align, 0, &mut physical) }, 0);
+        physical
+    }
+
+    pub fn map(mut va: u64, size: u64, physical: i64) {
+        let expected = va;
+        let protection = mem::PROT_CPU_READ | mem::PROT_GPU_READ | mem::PROT_GPU_WRITE;
+        assert_eq!(unsafe { sceKernelMapDirectMemory(&mut va, size, protection as i32, MAP_FIXED, physical, PAGE) }, 0);
+        assert_eq!(va, expected);
+    }
+
+    pub fn unmap(va: u64, size: u64) {
+        assert_eq!(unsafe { sceKernelMunmap(va, size) }, 0);
+    }
+
+    pub fn release(physical: i64, size: u64) {
+        assert_eq!(unsafe { sceKernelReleaseDirectMemory(physical, size) }, 0);
+    }
+}
+
 /// Picks a virtual address for a new mapping following PS4 hint/fixed rules.
 fn choose_addr(st: &MemState, hint: u64, size: u64, align: u64, flags: i32) -> Result<u64, i32> {
     let align = align.max(PAGE);

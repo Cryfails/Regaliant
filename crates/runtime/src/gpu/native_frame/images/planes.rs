@@ -836,12 +836,12 @@ impl NativeImages {
                 }
                 let (lo, hi) = m.void_range();
                 self.meta.take(lo, hi);
-                self.after_htile_clear(t.base, c2, slices, &head);
+                self.after_htile_clear(t.base, c2, slices, f, &head);
             }
         }
     }
 
-    pub(super) fn after_htile_clear(&mut self, base: u64, clear: metaclear::DepthClear, slices: Option<(u32, u32)>, head: &str) {
+    pub(super) fn after_htile_clear(&mut self, base: u64, clear: metaclear::DepthClear, slices: Option<(u32, u32)>, fill: metaclear::MetaFill, head: &str) {
         let Some(e) = self.surfaces.get_mut(&base) else { return };
         // The plane-free ledger can mark a layer whole only when both aspects have proven contents.
         let stencil_proven = clear.stencil.is_some() || (e.stencil.is_some() && !e.stencil_tiled && e.stencil_absorbed);
@@ -870,6 +870,7 @@ impl NativeImages {
         self.refill_cleared(base, 0, 0, clear_layers);
         let line = format!("{head} cleared to depth {} stencil {:?}{}", clear.depth, clear.stencil, slices.map_or(String::new(), |s| format!(" (slices {}..{})", s.0, s.0 + s.1)));
         self.after_meta_clear(base, if whole { slices.or(Some((0, 0))) } else { None });
+        self.remember_htile_clear(base, clear_layers, clear, fill);
         self.fill_line(line);
     }
 

@@ -1653,7 +1653,7 @@ impl ImageStore for NativeImages {
         let Some(e) = self.surfaces.get(&clear.target.base).filter(|e| e.image == clear.image) else { return };
         let all = clear.slices == (0, e.layers);
         let head = format!("meta fill #{} htile {:#x} word {:#010x}: target {:#x} {:?}", clear.fill.index, clear.meta.base, clear.fill.word, clear.target.base, clear.target.format);
-        self.after_htile_clear(clear.target.base, clear.value, (!all).then_some(clear.slices), &head);
+        self.after_htile_clear(clear.target.base, clear.value, (!all).then_some(clear.slices), clear.fill, &head);
     }
 
     fn mark_written(&mut self, base: u64) {

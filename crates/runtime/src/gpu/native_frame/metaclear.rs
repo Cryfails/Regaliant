@@ -520,13 +520,12 @@ pub fn htile_clear(word: u32, depth_bits: u32, stencil_clear: u32, tile_stencil_
     match format {
         vk::Format::D32_SFLOAT => {}
         vk::Format::D32_SFLOAT_S8_UINT => {}
-        vk::Format::D16_UNORM => {
-            // Vulkan stores round(d * 65535); the value must come back as the same f32.
-            let code = (depth * 65535.0).round();
-            if (code / 65535.0).to_bits() != depth.to_bits() {
-                return Err(name::CLEAR_INEXACT);
-            }
-        }
+        // Vulkan Fundamentals, Conversion From Floating-Point to Normalized
+        // Fixed-Point: "If r is equal to an integer, then that integer value
+        // must be returned." The two endpoints are guaranteed. An original
+        // float and its lossy PAL HTILE word do not prove an interior D16 code.
+        vk::Format::D16_UNORM if matches!(depth, 0.0 | 1.0) => {}
+        vk::Format::D16_UNORM => return Err(name::CLEAR_INEXACT),
         _ => return Err(name::HTILE_WORD),
     }
     // The layout with stencil results needs the stencil plane to clear (SMem 0, SR 0xF: the stencil is the clear value).

@@ -622,6 +622,18 @@ impl Arena for QueueArena<'_> {
         self.inner.save_hole(r)
     }
 
+    fn non_resident(&self, r: GuestRange) -> bool {
+        self.inner.non_resident(r)
+    }
+
+    fn non_resident_spans(&self, r: GuestRange) -> Vec<(u64, u64)> {
+        self.inner.non_resident_spans(r)
+    }
+
+    fn prt_region(&self, r: GuestRange) -> bool {
+        self.inner.prt_region(r)
+    }
+
     fn gpu_written(&self, r: GuestRange) -> bool {
         self.inner.gpu_written(r)
     }
@@ -4273,6 +4285,9 @@ pub fn install(reader: &mut Reader) -> Result<bool, String> {
 // ---------------------------------------------------------------------------------------------
 
 #[cfg(test)]
+pub(super) use self::tests::DepthTestLive;
+
+#[cfg(test)]
 mod tests {
     use super::super::compute::{ComputeId, ComputeObject, ComputeSlots, ComputeStore, CsProgram, Desc, Launch};
     use super::super::effects::SparseHost;
@@ -4284,6 +4299,57 @@ mod tests {
     const BASE: u64 = 0x4_0000_0000;
     const WIN: u64 = 0x10;
     const LABEL: u64 = BASE + 0x9000;
+
+    /// Real live queue for the isolated depth relocation test. It has no
+    /// shader store and records only the test's engine utility work.
+    pub(in crate::gpu::native_frame) struct DepthTestLive {
+        queue: Arc<LiveQueue>,
+        spine: Arc<Spine>,
+        slot: usize,
+    }
+
+    impl DepthTestLive {
+        pub fn new(images: Box<dyn ImageStore>, sparse: bool) -> Self {
+            let spine = super::super::submit::global().unwrap();
+            spine.set_live();
+            let slot = spine.attach(crate::gpu::GFX, "gfx").unwrap();
+            let arena = Arc::new(LiveArena::new(host(), Arc::new(VkWindows::new()), spine.clone()));
+            let mut draw = NoDraw::plain();
+            draw.leaf = Arc::new(RenderLeaf::vk());
+            let shared = LiveShared::new(arena, Arc::new(NoShaders), images, Some(Box::new(draw)),
+                Box::new(|| Ok(Box::new(NoDraw::plain()))));
+            shared.attach_sparse(&spine, sparse);
+            let ring = FakeRing { used: 0, cap: u64::MAX, resets: Arc::new(AtomicU64::new(0)) };
+            let (queue, _, _) = queue_parts(shared, spine.clone(), slot, true, Arc::new(NoSlots), Box::new(VkOps), Box::new(ring));
+            Self { queue, spine, slot }
+        }
+
+        pub fn with_io<R>(&self, f: impl FnOnce(&mut Io<'_>) -> R) -> R {
+            let mut recorder = self.queue.rec.lock();
+            recorder.begin_call();
+            let arena = QueueArena::new(&self.queue.shared.arena, &self.spine, self.slot);
+            let mut sink = LiveHoles::new(self.queue.holes.clone());
+            f(&mut Io { arena: &arena, rec: &mut *recorder, holes: &mut sink })
+        }
+
+        pub fn new_submission(&self) { LiveCp::before_submission(&*self.queue); }
+
+        pub fn finish(&self) -> u64 {
+            let pending = self.spine.flush(self.slot).unwrap();
+            assert!(self.spine.wait_done(self.slot, pending, Duration::from_secs(10)));
+            self.spine.submit_binds().unwrap();
+            // A bare unbind may have no subsequent graphics batch yet.
+            // Wait for it on the actual device before inspecting its value.
+            unsafe { crate::gpu::vk::ctx().device.device_wait_idle().unwrap() };
+            self.spine.bind_done()
+        }
+
+        pub fn reap(&self) {
+            let done = |slot| self.spine.done(slot);
+            let gate = RetireGate { life: self.queue.shared.arena.life(), done: &done };
+            self.queue.shared.lock_images().0.reap(&gate);
+        }
+    }
 
     type Log = Arc<Mutex<Vec<(u64, String)>>>;
 

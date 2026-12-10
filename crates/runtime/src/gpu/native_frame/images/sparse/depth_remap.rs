@@ -4,21 +4,23 @@
 use crate::gpu::native_frame::images::*;
 use crate::gpu::native_frame::issue::barrier::{ClearEvidence, Held, Subresources};
 use crate::gpu::native_frame::issue::seam::RetireGate;
-use crate::mem::{DirectBacking, direct_backing_current, direct_backing_survived};
+use crate::mem::{BackingRun, DirectBacking, direct_backing_current, direct_backing_survived};
+use std::sync::Arc;
 use super::{Part, Residency, Tail, units};
 use super::make::SparseRecord;
 use super::feed::{ImageChange, UnitBacking};
 
 pub(super) const SOURCE_UNPROVEN: &str = "image_map_depth_stencil_source_unproven";
+pub(in crate::gpu::native_frame::images) const CLEAR_VALUE_UNPROVEN: &str = "image_map_htile_clear_value_unproven";
 const SCRATCH_BUDGET: u64 = 64 << 20;
 const SCRATCH_FULL: &str = "image_map_depth_stencil_scratch_budget";
 
 #[derive(Clone, Copy, Debug)]
-struct Rectangle {
-    plane: DsPlane,
-    layer: u32,
-    level: u32,
-    rect: vk::Rect2D,
+pub(in crate::gpu::native_frame::images) struct Rectangle {
+    pub plane: DsPlane,
+    pub layer: u32,
+    pub level: u32,
+    pub rect: vk::Rect2D,
 }
 
 fn part_rectangles(rec: &SparseRecord, part: Part, primary: DsPlane) -> Result<Vec<Rectangle>, &'static str> {
@@ -67,10 +69,6 @@ fn part_rectangles(rec: &SparseRecord, part: Part, primary: DsPlane) -> Result<V
 }
 
 impl Rectangle {
-    fn matches(self, other: Self) -> bool {
-        (self.plane, self.layer, self.level, self.rect.offset.x, self.rect.offset.y, self.rect.extent.width, self.rect.extent.height)
-            == (other.plane, other.layer, other.level, other.rect.offset.x, other.rect.offset.y, other.rect.extent.width, other.rect.extent.height)
-    }
     fn subresources(self) -> Subresources {
         Subresources { mip: self.level, levels: 1, layer: self.layer, layers: 1 }
     }
@@ -99,6 +97,271 @@ fn same_allocation(old: DirectBacking, new: DirectBacking) -> bool {
         && new.exposure == old.exposure.saturating_add(1)
 }
 
+pub(super) fn depth_meets(e: &Entry, events: &[super::MapEvent]) -> bool {
+    e.backing_ranges().any(|(lo, len)| events.iter().any(|ev| ev.start < lo + len && lo < ev.end))
+}
+
+pub(super) fn depth_runs(layout: DepthLayout, generation: u64) -> Option<Vec<BackingRun>> {
+    let ranges = [Some(layout.depth.range()), layout.stencil.map(|p| p.range()), layout.htile_range()];
+    let ranges: Vec<_> = ranges.into_iter().flatten().map(|r| (r.base, r.base + r.len)).collect();
+    crate::mem::direct_backing_runs(generation, &ranges)
+}
+
+fn plane_aspect(plane: DsPlane) -> vk::ImageAspectFlags {
+    match plane {
+        DsPlane::Depth => vk::ImageAspectFlags::DEPTH,
+        DsPlane::Stencil => vk::ImageAspectFlags::STENCIL,
+    }
+}
+
+fn all_samples(samples: u32) -> u32 { (1 << samples) - 1 }
+
+#[derive(Default)]
+struct Incoming {
+    staged: Vec<u8>,
+    transfers: Vec<vk::BufferImageCopy>,
+    multisample: Vec<depth_restore::Samples>,
+    clears: Vec<depth_restore::ClearRegion>,
+    refused: Vec<(Rectangle, &'static str)>,
+}
+
+impl Incoming {
+    fn push_samples(&mut self, region: Rectangle, job: depth_restore::Samples, samples: u32) {
+        if samples == 1 {
+            let copy = region.copy(false);
+            self.transfers.push(vk::BufferImageCopy::default().buffer_offset(job.offset)
+                .image_subresource(copy.dst_subresource).image_offset(copy.dst_offset).image_extent(copy.extent));
+        } else {
+            self.multisample.push(job);
+        }
+    }
+
+    fn zero_region(&mut self, layout: &NativeLayout, region: Rectangle, samples: u32, mask: u32) -> Result<(), &'static str> {
+        if mask == all_samples(samples) {
+            self.clears.push(depth_restore::ClearRegion { region, value: 0 });
+        } else {
+            let zero = [0; 4];
+            let bytes = zero.get(..1usize << layout.elem_log2).ok_or(region.plane.layout_error())?;
+            let job = stage_constant(layout, region, samples, mask, bytes, &mut self.staged)?;
+            self.push_samples(region, job, samples);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct DenseAction {
+    read: u32,
+    zero: u32,
+    departing: u32,
+    unknown: bool,
+}
+
+fn sample_address(layout: &NativeLayout, base: u64, level: usize, layer: u32, x: u32, y: u32, sample: u32) -> Option<u64> {
+    let m = layout.mips.get(level)?;
+    if x >= m.texel_w || y >= m.texel_h { return None }
+    let offset = match layout.msaa.as_deref() {
+        Some(m) if level == 0 && sample < m.frags => m.offset(layer, x, y, sample),
+        None if sample == 0 => layout.offset(level, layer, x, y),
+        _ => return None,
+    };
+    base.checked_add(offset)
+}
+
+fn dense_regions(
+    layout: &NativeLayout, base: u64, plane: DsPlane, layer: u32, level: usize, samples: u32,
+    changed: &RangeSet, htile: Option<GuestRange>, absent: &RangeSet, old: &[BackingRun], new: &[BackingRun], log_lost: bool,
+) -> Result<Vec<(Rectangle, DenseAction)>, &'static str> {
+    let fail = plane.layout_error();
+    let m = layout.mips.get(level).ok_or(fail)?;
+    let (width, height) = (m.texel_w, m.texel_h);
+    let elem = 1u64 << layout.elem_log2;
+    let (bw, bh) = if layout.linear { (width, 1) }
+        else if m.tail.is_some() { (width, height) }
+        else { (layout.block_w, layout.block_h) };
+    let mip_base = base.checked_add(layout.slice_size.checked_mul(u64::from(layer)).ok_or(fail)?)
+        .and_then(|at| at.checked_add(m.offset)).ok_or(fail)?;
+    let metadata_touched = htile.is_some_and(|r| changed.overlaps(r.base, r.base + r.len));
+    let mut out: Vec<(Rectangle, DenseAction)> = Vec::new();
+    let mut above: BTreeMap<(u32, u32), usize> = BTreeMap::new();
+    for y0 in (0..height).step_by(bh as usize) {
+        let mut blocks = Vec::new();
+        for x0 in (0..width).step_by(bw as usize) {
+            let start = sample_address(layout, base, level, layer, x0, y0, 0).ok_or(fail)?;
+            let block = if layout.linear { start }
+                else {
+                    let bytes = 1u64 << layout.block_log2;
+                    mip_base + (start.checked_sub(mip_base).ok_or(fail)? & !(bytes - 1))
+                };
+            let len = if layout.linear { u64::from(width) * elem } else { 1u64 << layout.block_log2 };
+            if metadata_touched || changed.overlaps(block, block.checked_add(len).ok_or(fail)?) {
+                blocks.push((x0, width.min(x0 + bw)));
+            }
+        }
+        if blocks.is_empty() {
+            above.clear();
+            continue;
+        }
+        for y in y0..height.min(y0 + bh) {
+            let mut strips: Vec<(u32, u32, DenseAction)> = Vec::new();
+            for &(lo, hi) in &blocks {
+                for x in lo..hi {
+                    let meta_changed = if metadata_touched {
+                        let r = htile.unwrap();
+                        let off = htile_offset(width, samples, layer, x, y).ok_or(metaclear::name::EXTENT_UNPROVEN)? as u64;
+                        if off.checked_add(4).is_none_or(|end| end > r.len) { return Err(metaclear::name::EXTENT_UNPROVEN) }
+                        changed.overlaps(r.base + off, r.base + off + 4)
+                    } else {
+                        false
+                    };
+                    let mut action = DenseAction::default();
+                    for sample in 0..samples {
+                        let start = sample_address(layout, base, level, layer, x, y, sample).ok_or(fail)?;
+                        let stop = start.checked_add(elem).ok_or(fail)?;
+                        let touched = changed.overlaps(start, stop);
+                        if !touched && !meta_changed { continue }
+                        let bit = 1 << sample;
+                        let old_id = super::feed::find_backing(old, start, stop);
+                        if absent.covers(start, stop) {
+                            action.zero |= bit;
+                            if old_id.is_some() { action.departing |= bit; }
+                            continue;
+                        }
+                        let new_id = super::feed::find_backing(new, start, stop);
+                        if touched && old_id.is_some() && old_id != new_id { action.departing |= bit; }
+                        if absent.overlaps(start, stop) || new_id.is_none()
+                            || (touched && !changed.covers(start, stop) && !meta_changed) {
+                            action.unknown = true;
+                            continue;
+                        }
+                        if !meta_changed && !log_lost {
+                            // Keep bytes only if their allocation and exposure
+                            // still identify the same resident component.
+                            if old_id.is_some() && old_id == new_id { continue }
+                        }
+                        action.read |= bit;
+                    }
+                    if action == DenseAction::default() { continue }
+                    if let Some((_, end, _)) = strips.last_mut().filter(|(_, end, last)| *end == x && *last == action) {
+                        *end += 1;
+                    } else {
+                        strips.push((x, x + 1, action));
+                    }
+                }
+            }
+            let mut row = BTreeMap::new();
+            for (x, end, action) in strips {
+                let key = (x, end);
+                let i = match above.get(&key).copied().filter(|&i| out[i].1 == action) {
+                    Some(i) => {
+                        out[i].0.rect.extent.height += 1;
+                        i
+                    }
+                    None => {
+                        let rect = vk::Rect2D { offset: vk::Offset2D { x: x as i32, y: y as i32 },
+                            extent: vk::Extent2D { width: end - x, height: 1 } };
+                        out.push((Rectangle { plane, layer, level: level as u32, rect }, action));
+                        out.len() - 1
+                    }
+                };
+                row.insert(key, i);
+            }
+            above = row;
+        }
+    }
+    Ok(out)
+}
+
+fn dense_region_backing(
+    layout: &NativeLayout, base: u64, r: Rectangle, samples: u32, runs: &[BackingRun],
+) -> Option<(DirectBacking, u64)> {
+    let mut lo = u64::MAX;
+    let mut hi = 0;
+    let elem = 1 << layout.elem_log2;
+    for y in 0..r.rect.extent.height {
+        for x in 0..r.rect.extent.width {
+            for sample in 0..samples {
+                let at = sample_address(layout, base, r.level as usize, r.layer,
+                    r.rect.offset.x as u32 + x, r.rect.offset.y as u32 + y, sample)?;
+                lo = lo.min(at);
+                hi = hi.max(at.checked_add(elem)?);
+            }
+        }
+    }
+    Some((super::feed::find_backing(runs, lo, hi)?, lo))
+}
+
+fn reserve_samples(
+    layout: &NativeLayout, r: Rectangle, samples: u32, mask: u32, staged: &mut Vec<u8>,
+) -> Result<depth_restore::Samples, &'static str> {
+    let fail = name::IMAGE_UPLOAD;
+    let (width, height) = (r.rect.extent.width, r.rect.extent.height);
+    let tight = (u64::from(width) * u64::from(height)).checked_shl(layout.elem_log2).ok_or(fail)?;
+    let stride = if samples == 1 { tight } else { tight.checked_next_multiple_of(16).ok_or(fail)? };
+    let stride = u32::try_from(stride).map_err(|_| fail)?;
+    let bytes = stride.checked_mul(samples).ok_or(fail)? as usize;
+    let at = staged.len().checked_next_multiple_of(upload::STAGE_ALIGN).ok_or(fail)?;
+    let end = at.checked_add(bytes).ok_or(fail)?;
+    if end as u64 > SCRATCH_BUDGET { return Err(SCRATCH_FULL) }
+    staged.try_reserve(end - staged.len()).map_err(|_| fail)?;
+    staged.resize(end, 0);
+    Ok(depth_restore::Samples { plane: r.plane, layer: r.layer, rect: r.rect, offset: at as u64, stride,
+        mask: (mask != all_samples(samples)).then_some(mask) })
+}
+
+fn stage_constant(
+    layout: &NativeLayout, r: Rectangle, samples: u32, mask: u32, value: &[u8], staged: &mut Vec<u8>,
+) -> Result<depth_restore::Samples, &'static str> {
+    let job = reserve_samples(layout, r, samples, mask, staged)?;
+    let tight = (r.rect.extent.width * r.rect.extent.height) as usize * value.len();
+    for s in (0..samples).filter(|s| mask & (1 << s) != 0) {
+        let at = job.offset as usize + s as usize * job.stride as usize;
+        for texel in staged[at..at + tight].chunks_exact_mut(value.len()) {
+            texel.copy_from_slice(value);
+        }
+    }
+    Ok(job)
+}
+
+fn gather_rectangle(
+    images: &NativeImages, arena: &dyn Arena, layout: &NativeLayout, base: u64, r: Rectangle, samples: u32,
+    mask: u32, staged: &mut Vec<u8>,
+) -> Result<depth_restore::Samples, &'static str> {
+    let job = reserve_samples(layout, r, samples, mask, staged)?;
+    let elem = 1usize << layout.elem_log2;
+    let (x0, y0) = (r.rect.offset.x as u32, r.rect.offset.y as u32);
+    let (width, height) = (r.rect.extent.width as usize, r.rect.extent.height as usize);
+    let sample_bits = (0..samples).filter(|s| mask & (1 << s) != 0);
+    // Bound the sorting scratch. A batch reads only consecutive requested
+    // component bytes, never padding or data from an unrelated sample.
+    let mut offsets = Vec::with_capacity(8192);
+    let mut input = Vec::new();
+    for index in (0..width * height).step_by(8192 / samples as usize) {
+        let end = (width * height).min(index + 8192 / samples as usize);
+        offsets.clear();
+        for s in sample_bits.clone() {
+            for at in index..end {
+                let address = sample_address(layout, base, r.level as usize, r.layer,
+                    x0 + (at % width) as u32, y0 + (at / width) as u32, s).ok_or(r.plane.layout_error())?;
+                let destination = job.offset as usize + s as usize * job.stride as usize + at * elem;
+                offsets.push((address, destination));
+            }
+        }
+        offsets.sort_unstable_by_key(|&(address, _)| address);
+        for run in offsets.chunk_by(|a, b| a.0 + elem as u64 == b.0) {
+            let len = run.len() * elem;
+            let range = GuestRange { base: run[0].0, len: len as u64 };
+            images.raw_source_check(arena, range).map_err(|_| SOURCE_UNPROVEN)?;
+            input.resize(len, 0);
+            arena.read(range, &mut input)?;
+            for ((_, destination), bytes) in run.iter().zip(input.chunks_exact(elem)) {
+                staged[*destination..*destination + elem].copy_from_slice(bytes);
+            }
+        }
+    }
+    Ok(job)
+}
+
 struct Scratch {
     image: vk::Image,
     memory: vk::DeviceMemory,
@@ -109,9 +372,9 @@ struct Scratch {
     format: vk::Format,
     aspects: vk::ImageAspectFlags,
     samples: u32,
-    shape: (u32, u32, u64, u32),
+    addressing: Addressing,
     pattern: Option<Held>,
-    source: (super::SparseId, u64),
+    source: (Option<super::SparseId>, u64),
     confirmed: bool,
 }
 
@@ -119,15 +382,87 @@ struct Scratch {
 pub(in crate::gpu::native_frame::images) struct DepthMoves {
     saved: Vec<Scratch>,
     retired: Vec<Scratch>,
+    clear_producers: Vec<ClearProducer>,
+    lost: Vec<(DsPlane, DirectBacking)>,
     bytes: u64,
 }
 
+struct ClearProducer {
+    data: DirectBacking,
+    metadata: DirectBacking,
+    plane: DsPlane,
+    format: vk::Format,
+    layout: depth_layout::PlaneLayout,
+    layer: u32,
+    generation: u64,
+    writer: u64,
+    word: u32,
+    value: u32,
+}
+
+#[derive(Clone)]
+struct Addressing {
+    layout: Arc<NativeLayout>,
+    plane_base: u64,
+    unit_base: u64,
+}
+
+impl Addressing {
+    fn at(&self, r: Rectangle, x: u32, y: u32, sample: u32, len: u64) -> Option<u64> {
+        let address = sample_address(&self.layout, self.plane_base, r.level as usize, r.layer,
+            u32::try_from(r.rect.offset.x).ok()?.checked_add(x)?,
+            u32::try_from(r.rect.offset.y).ok()?.checked_add(y)?, sample)?;
+        let offset = address.checked_sub(self.unit_base)?;
+        (offset.checked_add(1 << self.layout.elem_log2)? <= len).then_some(offset)
+    }
+
+    fn matches(&self, source: Rectangle, dst: &Self, dest: Rectangle, samples: u32, len: u64) -> bool {
+        if source.plane != dest.plane || source.rect.extent != dest.rect.extent || self.layout.elem_log2 != dst.layout.elem_log2 {
+            return false;
+        }
+        // AddrLib HwlComputeSurfaceAddrFromCoordTiled includes block pitch,
+        // slice XOR and fragment ordinal. Relative physical offsets must
+        // match for every component before an equal-N logical image copy.
+        (0..samples).all(|sample| (0..source.rect.extent.height).all(|y| (0..source.rect.extent.width).all(|x| {
+            self.at(source, x, y, sample, len).zip(dst.at(dest, x, y, sample, len)).is_some_and(|(a, b)| a == b)
+        })))
+    }
+}
+
+fn sparse_addressing(e: &Entry, rec: &SparseRecord, part: Part, primary: DsPlane, r: Rectangle, p: depth_layout::PlaneLayout) -> Result<Addressing, &'static str> {
+    let layout = if r.plane == primary { e.layout.as_ref().map_err(|e| e.name())? } else {
+        &rec.stencil.as_ref().ok_or(r.plane.layout_error())?.layout
+    };
+    let layout = if e.samples > 1 { p.raw_msaa_layout(r.plane)? } else { layout.clone() };
+    p.check_map_layout(r.plane, p.range().base, &layout, e.levels, e.layers)?;
+    let backing = part_read_range(rec, part, primary, p, &layout)?;
+    Ok(Addressing { layout: Arc::new(layout), plane_base: p.range().base, unit_base: backing.base })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu::native_frame::images) enum TileSource {
+    Expanded,
+    Clear(u32),
+    Unproven(&'static str),
+}
+
+#[derive(Default)]
+pub(in crate::gpu::native_frame::images) struct MetadataCache {
+    layers: HashMap<(u64, u64), Result<Vec<u8>, &'static str>>,
+}
+
 impl DepthMoves {
+    #[cfg(test)]
+    pub(in crate::gpu::native_frame::images) fn retired_count(&self) -> usize {
+        self.retired.len()
+    }
+
     pub(in crate::gpu::native_frame::images) fn is_empty(&self) -> bool {
         self.saved.is_empty() && self.retired.is_empty()
     }
 
     fn expire(&mut self) {
+        self.lost.retain(|&(_, backing)| direct_backing_survived(backing));
         let mut i = 0;
         while i < self.saved.len() {
             if direct_backing_survived(self.saved[i].backing) && self.saved[i].metadata.is_none_or(direct_backing_survived) {
@@ -143,7 +478,7 @@ impl DepthMoves {
             let mut i = 0;
             while i < self.saved.len() {
                 let item = &mut self.saved[i];
-                if item.source != (change.id, change.generation) {
+                if item.source != (Some(change.id), change.generation) {
                     i += 1;
                 } else if change.refusal.is_some() {
                     self.retired.push(self.saved.swap_remove(i));
@@ -202,6 +537,127 @@ fn pattern(e: &Entry, rec: &dyn Recorder, r: Rectangle) -> Result<Option<Held>, 
 }
 
 impl NativeImages {
+    pub(in crate::gpu::native_frame::images) fn remember_htile_clear(
+        &mut self, base: u64, layers: (u32, u32), clear: metaclear::DepthClear, fill: metaclear::MetaFill,
+    ) {
+        // A previously recorded word alone survives neither a later
+        // writer nor a different allocation behind the same VA.
+        let Some(e) = self.surfaces.get(&base) else { return };
+        let Some(layout) = e.depth_layout else { return };
+        let writer = self.stand.epoch;
+        let generation = crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire);
+        self.depth_moves.clear_producers.retain(|p| p.writer == writer);
+        for (which, value) in [(DsPlane::Depth, Some(clear.depth.to_bits())), (DsPlane::Stencil, clear.stencil)] {
+            let (Ok(p), Some(value)) = (layout.plane(which), value) else { continue };
+            for layer in layers.0..layers.0 + layers.1 {
+                let (Some(data), Ok(Some((metadata, _)))) = (p.layer_range(layer), p.raw_metadata(layer)) else { continue };
+                if metadata.base < fill.lo || metadata.base + metadata.len > fill.hi { continue }
+                let Some(data) = current_backing(data) else { continue };
+                let Some(metadata) = current_backing(metadata) else { continue };
+                if crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire) != generation { return }
+                self.depth_moves.clear_producers.push(ClearProducer {
+                    data, metadata, plane: which, format: e.format, layout: p, layer, generation, writer,
+                    word: fill.word, value,
+                });
+            }
+        }
+    }
+
+    pub(in crate::gpu::native_frame::images) fn htile_regions(
+        &self, arena: &dyn Arena, cache: &mut MetadataCache, p: depth_layout::PlaneLayout,
+        format: vk::Format, which: DsPlane, size: (u32, u32), samples: u32, layer: u32, rect: vk::Rect2D,
+    ) -> Result<Vec<(vk::Rect2D, TileSource)>, &'static str> {
+        let Some((range, tiled_stencil)) = p.raw_metadata(layer)? else {
+            return Ok(vec![(rect, TileSource::Expanded)]);
+        };
+        let generation = crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire);
+        let matches = |s: &ClearProducer| s.plane == which && s.format == format && s.layer == layer
+            && s.layout == p && s.writer == self.stand.epoch && s.generation <= generation;
+        let mut payload = None;
+        for s in self.depth_moves.clear_producers.iter().filter(|s| matches(s)) {
+            if current_backing(range).is_some_and(|now| now == s.metadata || same_allocation(s.metadata, now))
+                && p.layer_range(layer).and_then(current_backing).is_some_and(|now| now == s.data || same_allocation(s.data, now))
+                && crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire) == generation
+            {
+                let proven = (s.word, s.value);
+                if payload.is_some_and(|before| before != proven) {
+                    return Err(CLEAR_VALUE_UNPROVEN);
+                }
+                payload = Some(proven);
+            }
+        }
+        // CP fill evidence can prove a clear when there is no readable host
+        // texel array. Any later image/metadata write changes the writer epoch.
+        if let Some((word, value)) = payload {
+            return Ok(vec![(rect, classify_tile(word, which, tiled_stencil, Some((word, value))))]);
+        }
+        let bytes = cache.layers.entry((range.base, range.len)).or_insert_with(|| {
+            if self.meta.find(range.base, range.base + range.len) != metaclear::Found::None {
+                return Err(name::IMAGE_GUEST_BYTES_COMPRESSED);
+            }
+            self.raw_source_check(arena, range).map_err(|_| name::IMAGE_GUEST_BYTES_COMPRESSED)?;
+            let mut bytes = Vec::new();
+            let len = usize::try_from(range.len).map_err(|_| metaclear::name::EXTENT_UNPROVEN)?;
+            bytes.try_reserve_exact(len).map_err(|_| name::IMAGE_UPLOAD)?;
+            bytes.resize(len, 0);
+            arena.read(range, &mut bytes)?;
+            Ok(bytes)
+        });
+        classify_regions(bytes.as_ref().map_err(|&e| e)?, which, tiled_stencil, size, samples, layer, rect)
+    }
+
+    pub(in crate::gpu::native_frame::images) fn restore_single_sample_htile(&mut self, io: &mut Io<'_>, p: &Plan, e: &mut Entry) {
+        let (Some(contents), Some(proof)) = (&e.depth_contents, e.depth_layout) else { return };
+        let mut upload = Incoming::default();
+        let mut cache = MetadataCache::default();
+        let mut completed = Vec::new();
+        let rect = vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: e.width, height: e.height } };
+        for which in [DsPlane::Depth, DsPlane::Stencil] {
+            let Ok(plane) = proof.plane(which) else { continue };
+            if !contents.missing(which, (p.skip_layers, p.layers - p.skip_layers)) { continue }
+            for layer in p.skip_layers..p.layers {
+                if !contents.missing(which, (layer, 1)) { continue }
+                let r = Rectangle { plane: which, layer, level: 0, rect };
+                let result = (|| {
+                    let layout = plane.raw_db_layout(which, false)?;
+                    if !plane.is_plain() && e.levels != 1 { return Err(metaclear::name::EXTENT_UNPROVEN) }
+                    let before = upload.refused.len();
+                    self.ingest_incoming(io.arena, &mut cache, &mut upload, e, plane, &layout, r, (e.width, e.height), 1)?;
+                    if upload.refused.len() == before {
+                        completed.push((layer, plane_aspect(which)));
+                    }
+                    Ok(())
+                })();
+                if let Err(why) = result { upload.refused.push((r, why)); }
+            }
+        }
+        let record = (|| {
+            if !upload.transfers.is_empty() {
+                super::dense::check_map_copy_queue(e.aspect, io.rec.graphics_queue())?;
+                self.upload_single_sample_remap(io, e.image, e.aspect, &upload.staged, &upload.transfers)?;
+            }
+            depth_restore::record_clear_regions(io.rec, e, p.base, &upload.clears, None)
+        })();
+        if let Err(why) = record {
+            e.pending.push(why.into());
+            return;
+        }
+        let contents = e.depth_contents.as_mut().unwrap();
+        for (layer, aspect) in completed { contents.clear((layer, 1), aspect); }
+        let layers = (p.skip_layers, p.layers - p.skip_layers);
+        let depth_missing = contents.missing(DsPlane::Depth, layers);
+        e.stencil_hole = contents.missing(DsPlane::Stencil, layers);
+        if !depth_missing {
+            e.metadata = false;
+            e.pending.retain(|n| !matches!(n.as_str(), name::TARGET_HTILE | "target_depth"));
+        }
+        if !e.stencil_hole { e.pending.retain(|n| n != name::TARGET_STENCIL); }
+        e.created_holes = depth_missing || e.stencil_hole || !e.pending.is_empty();
+        for (_, why) in upload.refused {
+            if !e.pending.iter().any(|n| n == why) { e.pending.push(why.into()); }
+        }
+    }
+
     pub(in crate::gpu::native_frame) fn preserve_depth_remap(&mut self, io: &mut Io<'_>, change: &ImageChange) -> bool {
         self.depth_moves.expire();
         let Some(base) = self.surfaces.iter().find_map(|(&base, e)| (e.sparse == Some(change.id) && e.image == change.image).then_some(base)) else {
@@ -224,7 +680,18 @@ impl NativeImages {
                 {
                     continue;
                 }
-                if let Err(why) = self.preserve_rectangle(io, base, old, delta.old.metadata, r, (change.id, change.generation)) {
+                let prepared = (|| {
+                    let e = &self.surfaces[&base];
+                    let plane = e.checked_plane(r.plane, e.image, (r.level, 1), (r.layer, 1))?;
+                    let rec = self.sparse.records.get(&change.id).ok_or(SOURCE_UNPROVEN)?;
+                    let addressing = sparse_addressing(e, rec, delta.part, primary, r, plane)?;
+                    Ok::<_, &'static str>((addressing, if plane.is_plain() { None } else { delta.old.metadata }))
+                })();
+                let result = prepared.and_then(|(addressing, metadata)| {
+                    self.preserve_rectangle(io, base, old, metadata, r, addressing, (Some(change.id), change.generation))
+                });
+                if let Err(why) = result {
+                    self.depth_moves.lost.push((r.plane, old));
                     if why == SCRATCH_FULL {
                         io.holes.hole(Hole::new(why, base));
                     }
@@ -238,11 +705,11 @@ impl NativeImages {
 
     fn preserve_rectangle(
         &mut self, io: &mut Io<'_>, base: u64, backing: DirectBacking, metadata: Option<DirectBacking>, region: Rectangle,
-        transaction: (super::SparseId, u64),
+        addressing: Addressing, transaction: (Option<super::SparseId>, u64),
     ) -> Result<(), &'static str> {
         let e = &self.surfaces[&base];
         let plane = e.checked_plane(region.plane, e.image, (region.level, 1), (region.layer, 1))?;
-        if plane.is_plain() || !metadata.is_some_and(direct_backing_survived) {
+        if !plane.is_plain() && !metadata.is_some_and(direct_backing_survived) {
             return Err(SOURCE_UNPROVEN);
         }
         let range = plane.layer_range(region.layer).ok_or(region.plane.layout_error())?;
@@ -253,10 +720,12 @@ impl NativeImages {
         {
             return Err(SOURCE_UNPROVEN);
         }
-        if region.plane == DsPlane::Depth {
+        if region.plane == DsPlane::Depth && !plane.is_plain() {
             self.check_held_depth_texels(e, base, range, (region.level, 1), sub)?;
         } else {
-            e.check_stencil_read(io.arena, e.image, (region.level, 1), sub)?;
+            if region.plane == DsPlane::Stencil {
+                e.check_stencil_read(io.arena, e.image, (region.level, 1), sub)?;
+            }
             if let Some(meta) = plane.htile_layers(sub) {
                 if io.arena.gpu_written(meta) || self.meta.find(meta.base, meta.base + meta.len) != metaclear::Found::None
                     || self.ledger.homes.has_skipped_writer(meta.base, meta.base + meta.len)
@@ -281,7 +750,6 @@ impl NativeImages {
             initial_layout: vk::ImageLayout::UNDEFINED, cube_ok: false,
         };
         let (source, aspects, format, samples, custom) = (e.image, e.aspect, e.format, e.samples, e.locations);
-        let shape = (e.width, e.height, plane.slice_stride(), plane.sw_mode());
         let logical_bytes: u64 = [vk::ImageAspectFlags::DEPTH, vk::ImageAspectFlags::STENCIL]
             .into_iter().filter_map(|a| format_table::aspect_bytes(format, a)).map(u64::from).sum();
         let bytes = (u64::from(spec.extent.width) * u64::from(spec.extent.height) * u64::from(samples) * logical_bytes).next_multiple_of(65536);
@@ -291,7 +759,8 @@ impl NativeImages {
         let sharing = self.sharing_for_new_image();
         let (image, memory) = self.make_image(&spec, None, &sharing)?;
         let bytes = unsafe { ctx().device.get_image_memory_requirements(image) }.size;
-        let scratch = Scratch { image, memory, bytes, backing, metadata, region, format, aspects, samples, shape, pattern, source: transaction, confirmed: false };
+        let scratch = Scratch { image, memory, bytes, backing, metadata, region, format, aspects, samples,
+            addressing, pattern, source: transaction, confirmed: transaction.0.is_none() };
         if self.depth_moves.bytes.checked_add(bytes).is_none_or(|total| total > SCRATCH_BUDGET) {
             scratch.free(&self.placer);
             return Err(SCRATCH_FULL);
@@ -334,203 +803,320 @@ impl NativeImages {
         if e.image != change.image || (change.depth.is_empty() && change.generation != 0 && change.mapped.is_empty() && change.unmapped.is_empty()) {
             return Err(SOURCE_UNPROVEN);
         }
-        let mut staged = Vec::new();
-        let mut multisample = Vec::new();
-        let mut transfers = Vec::new();
+        let mut upload = Incoming::default();
         let mut copies = Vec::new();
+        let mut metadata = MetadataCache::default();
         for &part in &change.mapped {
             if matches!(part, Part::Meta(_)) { continue }
             let backing = change.depth.iter().find(|d| d.part == part).ok_or(SOURCE_UNPROVEN)?;
-            let rects = part_rectangles(rec, part, primary)?;
-            for r in rects {
+            for r in part_rectangles(rec, part, primary)? {
                 let old = backing_for(part, r.plane, primary, backing.old);
                 let incoming = backing_for(part, r.plane, primary, backing.incoming);
                 let plane = e.checked_plane(r.plane, change.image, (r.level, 1), (r.layer, 1))?;
                 let changed_meta = !plane.is_plain() && backing.metadata_replaced;
-                if incoming.is_some() && old == incoming && !changed_meta {
-                    // Only the sibling of this aspect changed. Its binding
-                    // and logical samples in this resident region survived.
+                if !changed_meta && incoming.is_some_and(|new| {
+                    old == incoming || old.is_some_and(|old| same_allocation(old, new) && direct_backing_current(new))
+                }) {
+                    // The binder kept the engine-owned page. Neither the
+                    // component's backing nor its interpretation changed.
                     continue;
                 }
-                if !changed_meta && old.zip(incoming).is_some_and(|(old, new)| same_allocation(old, new) && direct_backing_current(new)) {
-                    // Resident-to-resident remap of the same allocation:
-                    // the binder kept the engine-owned page in place.
-                    continue;
-                }
-                if let Some((index, src, incoming)) = incoming.and_then(|incoming| self.depth_moves.saved.iter().enumerate().filter(|(_, src)| {
-                    src.confirmed && same_allocation(src.backing, incoming)
-                        && src.metadata.zip(backing.incoming.metadata).is_some_and(|(old, new)| {
-                            (old == new || same_allocation(old, new)) && direct_backing_current(new)
-                        })
-                        && src.region.matches(r) && src.format == e.format && src.samples == e.samples
-                        && src.shape == (e.width, e.height, plane.slice_stride(), plane.sw_mode())
-                        && src.aspects == e.aspect
-                }).max_by_key(|(_, src)| src.source.1).map(|(index, src)| (index, src, incoming))) {
-                    let range = plane.layer_range(r.layer).ok_or(r.plane.layout_error())?;
-                    if !direct_backing_current(incoming) || pattern(e, io.rec, r)? != src.pattern
-                        || io.arena.gpu_written(range) || self.ledger.homes.has_skipped_writer(range.base, range.base + range.len)
-                    {
-                        return Err(SOURCE_UNPROVEN);
+                let addressing = sparse_addressing(e, rec, part, primary, r, plane)?;
+                let saved_copy = incoming.map(|data| {
+                    let meta = if plane.is_plain() { None } else { backing.incoming.metadata };
+                    self.select_preserved(io, e, data, meta, r, &addressing)
+                }).transpose();
+                match saved_copy {
+                    Ok(Some(Some(index))) => {
+                        copies.push((index, r));
+                        continue;
                     }
-                    copies.push((index, r));
-                    continue;
+                    Err(why) => {
+                        upload.refused.push((r, why));
+                        continue;
+                    }
+                    Ok(_) => {}
                 }
-                let guest = if r.plane == primary { e.layout.as_ref().map_err(|r| r.name())? } else {
-                    &rec.stencil.as_ref().ok_or(r.plane.layout_error())?.layout
-                };
-                plane.check_map_layout(r.plane, plane.range().base, guest, e.levels, e.layers)?;
-                let ms_layout;
-                let guest = if e.samples > 1 {
-                    ms_layout = plane.raw_msaa_layout(r.plane)?;
-                    &ms_layout
-                } else { guest };
-                let range = part_read_range(rec, part, primary, plane, guest, r)?;
-                self.raw_source_check(io.arena, range).map_err(|_| SOURCE_UNPROVEN)?;
-                if let Some((meta, tiled_stencil)) = plane.raw_metadata(r.layer)? {
-                    if incoming.is_none() { return Err(SOURCE_UNPROVEN) }
-                    self.expanded_depth_source(io.arena, r.plane, meta, tiled_stencil, e.width, e.samples, r.layer, r.rect)?;
-                }
-                let bytes = read_rectangle(io.arena, guest, plane.range().base, range, r, e.samples, &mut staged)?;
-                if e.samples > 1 {
-                    multisample.push(bytes);
-                } else {
-                    super::dense::check_copy_depth_range(e.format, r.layers(false).aspect_mask, &staged[bytes.offset as usize..], &|| self.transfer_caps())?;
-                    transfers.push(vk::BufferImageCopy::default().buffer_offset(bytes.offset).image_subresource(r.layers(false))
-                        .image_offset(r.copy(true).src_offset).image_extent(r.copy(true).extent));
-                }
+                let mip = addressing.layout.mips.get(r.level as usize).ok_or(r.plane.layout_error())?;
+                self.ingest_incoming(io.arena, &mut metadata, &mut upload, e, plane, &addressing.layout, r,
+                    (mip.texel_w, mip.texel_h), all_samples(e.samples))?;
             }
         }
-        // A concurrent map mutation invalidates the whole preflight, before
-        // any command can publish the wrong backing's bytes.
+        // A concurrent mutation invalidates the preflight before any write.
         if crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire) != change.generation {
             return Err(SOURCE_UNPROVEN);
         }
         let (image, aspects) = (e.image, e.aspect);
-        if !transfers.is_empty() || !copies.is_empty() {
+        if !copies.is_empty() {
             super::dense::check_map_copy_queue(aspects, io.rec.graphics_queue())?;
         }
-        if !transfers.is_empty() {
-            let c = ctx();
-            let size = staged.len() as u64;
-            let (buffer, memory, ptr) = c.host_buffer(size, vk::BufferUsageFlags::TRANSFER_SRC).map_err(|_| name::IMAGE_UPLOAD)?;
-            unsafe { std::ptr::copy_nonoverlapping(staged.as_ptr(), ptr, staged.len()) };
-            self.hold(memstat::Kind::Upload, buffer, memory, size);
-            io.rec.image_use(image, aspects, Use::TransferDst);
-            let cmd = io.rec.cmd();
-            if let Some(why) = io.rec.failed().or_else(|| (cmd == vk::CommandBuffer::null()).then_some(SOURCE_UNPROVEN)) {
-                return Err(why);
-            }
-            unsafe { c.device.cmd_copy_buffer_to_image(cmd, buffer, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &transfers) };
-        }
-        self.restore_samples_to_held(io, base, &staged, &multisample)?;
+        self.apply_incoming(io, base, image, aspects, upload)?;
         self.copy_preserved_rectangles(io, image, aspects, &copies)?;
         self.commit_depth_residency(io.arena, base, change);
         Ok(())
     }
 
-    /// Dense PRT fallback uses the same logical uploads and aspect-specific
-    /// proof. A map event that names only part of a layer gives no authority
-    /// to refill the entire Vulkan layer.
+    fn select_preserved(
+        &self, io: &Io<'_>, e: &Entry, data: DirectBacking, metadata: Option<DirectBacking>,
+        r: Rectangle, addressing: &Addressing,
+    ) -> Result<Option<usize>, &'static str> {
+        let mut exists = false;
+        let mut candidate = None;
+        for (i, src) in self.depth_moves.saved.iter().enumerate() {
+            if src.region.plane != r.plane || !same_allocation(src.backing, data) { continue }
+            exists = true;
+            let meta_matches = match (src.metadata, metadata) {
+                (None, None) => true,
+                (Some(old), Some(now)) => (old == now || same_allocation(old, now)) && direct_backing_current(now),
+                _ => false,
+            };
+            if !src.confirmed || !meta_matches || src.format != e.format || src.samples != e.samples || src.aspects != e.aspect {
+                continue;
+            }
+            if candidate.is_some_and(|(_, generation)| generation > src.source.1) { continue }
+            let expected = pattern(e, io.rec, r)?;
+            if expected != src.pattern || expected.is_some_and(|p| p.1 && (r.rect.offset.x | r.rect.offset.y) & 1 != 0) {
+                continue;
+            }
+            if !src.addressing.matches(src.region, addressing, r, e.samples, data.len) { continue }
+            candidate = Some((i, src.source.1));
+        }
+        if let Some((i, _)) = candidate {
+            let plane = e.checked_plane(r.plane, e.image, (r.level, 1), (r.layer, 1))?;
+            let range = plane.layer_range(r.layer).ok_or(r.plane.layout_error())?;
+            if !direct_backing_current(data) || io.arena.gpu_written(range)
+                || self.ledger.homes.has_skipped_writer(range.base, range.base + range.len)
+            {
+                return Err(SOURCE_UNPROVEN);
+            }
+            return Ok(Some(i));
+        }
+        if exists || self.depth_moves.lost.iter().any(|&(p, old)| p == r.plane && same_allocation(old, data)) {
+            return Err(SOURCE_UNPROVEN);
+        }
+        Ok(None)
+    }
+
+    pub(super) fn preserve_dense_departures(&mut self, io: &mut Io<'_>, bases: &[u64], events: &[super::MapEvent]) {
+        let Some(generation) = events.last().map(|e| e.map_gen) else { return };
+        if bases.is_empty() { return }
+        self.depth_moves.expire();
+        let mut changed = RangeSet::default();
+        for event in events { changed.add(event.start, event.end) }
+        for &base in bases {
+            let prepared = (|| {
+                let e = &self.surfaces[&base];
+                let d = e.dense.as_ref().ok_or(SOURCE_UNPROVEN)?;
+                let old = d.depth_runs.as_deref().ok_or(SOURCE_UNPROVEN)?;
+                let incoming = depth_runs(e.depth_layout.ok_or(SOURCE_UNPROVEN)?, generation).ok_or(SOURCE_UNPROVEN)?;
+                let mut jobs = Vec::new();
+                // After an overflow we cannot order an old image against
+                // the writers in the missing portion of the map log.
+                if events.iter().any(|e| e.start == 0 && e.end == u64::MAX) { return Err(SOURCE_UNPROVEN) }
+                for which in [DsPlane::Depth, DsPlane::Stencil] {
+                    if !e.aspect.contains(plane_aspect(which)) { continue }
+                    let p = e.checked_plane(which, e.image, (0, e.levels), (0, e.layers))?;
+                    let layout = Arc::new(dense_plane_layout(e, p, which)?);
+                    let plane = p.range();
+                    let mut absent = RangeSet::default();
+                    for (lo, hi) in io.arena.non_resident_spans(plane) { absent.add(lo, hi) }
+                    for layer in 0..e.layers {
+                        let range = p.layer_range(layer).ok_or(which.layout_error())?;
+                        if !changed.overlaps(range.base, range.base + range.len) { continue }
+                        let meta = p.htile_layers((layer, 1)).and_then(|r| super::feed::find_backing(old, r.base, r.base + r.len));
+                        for level in d.mips.clone() {
+                            let selected = dense_regions(&layout, plane.base, which, layer, level, e.samples, &changed,
+                                None, &absent, old, &incoming, false)?;
+                            for (r, action) in selected {
+                                if action.departing != all_samples(e.samples) { continue }
+                                if let Some((backing, unit_base)) = dense_region_backing(&layout, plane.base, r, e.samples, old) {
+                                    if direct_backing_survived(backing) {
+                                        jobs.push((r, backing, meta, Addressing { layout: layout.clone(), plane_base: plane.base, unit_base }));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok::<_, &'static str>(jobs)
+            })();
+            let Ok(jobs) = prepared else { continue };
+            for (r, backing, meta, addressing) in jobs {
+                if let Err(why) = self.preserve_rectangle(io, base, backing, meta, r, addressing, (None, generation)) {
+                    self.depth_moves.lost.push((r.plane, backing));
+                    if why == SCRATCH_FULL { io.holes.hole(Hole::new(why, base)); }
+                }
+            }
+        }
+    }
+
+    /// A dense image is updated only at samples corresponding to changed
+    /// guest components. Padding never becomes a Vulkan write.
     pub(super) fn dense_depth_remap(&mut self, io: &mut Io<'_>, base: u64, events: &[super::MapEvent]) -> Result<(u32, u32), &'static str> {
         let e = self.surfaces.get(&base).ok_or(SOURCE_UNPROVEN)?;
         let d = e.dense.as_ref().ok_or(SOURCE_UNPROVEN)?;
-        if e.volume || e.levels != 1 {
-            return Err(DsPlane::Depth.layout_error());
-        }
-        let mut clears = Vec::new();
-        let mut staged = Vec::new();
-        let mut transfers = Vec::new();
-        let mut multisample = Vec::new();
-        let mut count = 0;
+        let proof = e.depth_layout.ok_or(SOURCE_UNPROVEN)?;
+        if e.volume { return Err(DsPlane::Depth.layout_error()) }
+        let generation = events.last().map(|e| e.map_gen).ok_or(SOURCE_UNPROVEN)?;
+        let incoming = depth_runs(proof, generation).ok_or(SOURCE_UNPROVEN)?;
+        let mut changed = RangeSet::default();
+        for event in events { changed.add(event.start, event.end) }
+        let log_lost = events.iter().any(|e| e.start == 0 && e.end == u64::MAX);
+        let mut upload = Incoming::default();
+        let mut copies = Vec::new();
+        let mut count = (0, 0);
+        let mut metadata = MetadataCache::default();
         for which in [DsPlane::Depth, DsPlane::Stencil] {
-            let aspect = if which == DsPlane::Depth { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::STENCIL };
-            if !e.aspect.contains(aspect) { continue }
-            let p = e.checked_plane(which, e.image, (0, 1), (0, e.layers))?;
-            let ms = if e.samples > 1 { Some(p.raw_msaa_layout(which)?) } else { None };
-            let stencil_layout;
-            let data = if let Some(ms) = &ms { ms } else if which == DsPlane::Depth {
-                e.layout.as_ref().map_err(|why| why.name())?
-            } else {
-                let s = SurfaceDesc { sw_mode: p.sw_mode(), format: 1, width: e.width, height: e.height, levels: 1, slices: e.layers, linear_pitch: None };
-                stencil_layout = NativeLayout::for_game(&s).map_err(|why| why.name())?;
-                &stencil_layout
-            };
-            p.check_map_layout(which, p.range().base, data, 1, e.layers)?;
+            if !e.aspect.contains(plane_aspect(which)) { continue }
+            let p = e.checked_plane(which, e.image, (0, e.levels), (0, e.layers))?;
+            let native = Arc::new(dense_plane_layout(e, p, which)?);
+            let plane = p.range();
+            let mut absent = RangeSet::default();
+            for (lo, hi) in io.arena.non_resident_spans(plane) { absent.add(lo, hi) }
             for layer in 0..e.layers {
                 let range = p.layer_range(layer).ok_or(which.layout_error())?;
-                let end = range.base + range.len;
-                let mut touched = RangeSet::default();
-                for ev in events.iter().filter(|ev| ev.start < end && range.base < ev.end) {
-                    touched.add(ev.start.max(range.base), ev.end.min(end));
+                let htile = p.raw_metadata(layer)?;
+                if !changed.overlaps(range.base, range.base + range.len)
+                    && htile.is_none_or(|(r, _)| !changed.overlaps(r.base, r.base + r.len)) { continue }
+                for level in d.mips.clone() {
+                    let m = native.mips.get(level).ok_or(which.layout_error())?;
+                    let extent = (m.texel_w, m.texel_h);
+                    let selected = dense_regions(&native, plane.base, which, layer, level, e.samples, &changed,
+                        htile.map(|(r, _)| r), &absent, d.depth_runs.as_deref().unwrap_or(&[]), &incoming, log_lost)?;
+                    for (region, action) in selected {
+                        if action.unknown {
+                            upload.refused.push((region, SOURCE_UNPROVEN));
+                        }
+                        if action.zero != 0 {
+                            upload.zero_region(&native, region, e.samples, action.zero)?;
+                            count.0 += 1;
+                        }
+                        if action.read != 0 {
+                            if action.read == all_samples(e.samples) {
+                                if let Some((data, unit_base)) = dense_region_backing(&native, plane.base, region, e.samples, &incoming) {
+                                    let addressing = Addressing { layout: native.clone(), plane_base: plane.base, unit_base };
+                                    let meta = htile.and_then(|(r, _)| super::feed::find_backing(&incoming, r.base, r.base + r.len));
+                                    match self.select_preserved(io, e, data, meta, region, &addressing) {
+                                        Ok(Some(i)) => {
+                                            copies.push((i, region));
+                                            count.1 += 1;
+                                            continue;
+                                        }
+                                        Err(why) => {
+                                            upload.refused.push((region, why));
+                                            continue;
+                                        }
+                                        Ok(None) => {}
+                                    }
+                                }
+                            }
+                            self.ingest_incoming(io.arena, &mut metadata, &mut upload, e, p, &native, region, extent, action.read)?;
+                            count.1 += 1;
+                        }
+                    }
                 }
-                if !touched.overlaps(range.base, end) { continue }
-                let rect = vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: e.width, height: e.height } };
-                let r = Rectangle { layer, plane: which, level: 0, rect };
-                let missing = io.arena.non_resident_spans(range);
-                let mut absent = RangeSet::default();
-                for (lo, hi) in missing { absent.add(lo, hi) }
-                if absent.covers(range.base, end) {
-                    clears.push((r, pattern(e, io.rec, r)?));
-                    continue;
-                }
-                if absent.overlaps(range.base, end) || !touched.covers(range.base, end) {
-                    return Err(SOURCE_UNPROVEN);
-                }
-                self.raw_source_check(io.arena, range).map_err(|_| SOURCE_UNPROVEN)?;
-                if let Some((meta, tiled_stencil)) = p.raw_metadata(layer)? {
-                    if crate::mem::direct_backing(range.base, end).is_none() { return Err(SOURCE_UNPROVEN) }
-                    self.expanded_depth_source(io.arena, which, meta, tiled_stencil, e.width, e.samples, layer, rect)?;
-                }
-                let src = read_rectangle(io.arena, data, p.range().base, range, r, e.samples, &mut staged)?;
-                if e.samples > 1 {
-                    multisample.push(src);
-                } else {
-                    super::dense::check_copy_depth_range(e.format, aspect, &staged[src.offset as usize..], &|| self.transfer_caps())?;
-                    transfers.push(vk::BufferImageCopy::default().buffer_offset(src.offset).image_subresource(r.layers(false))
-                        .image_extent(r.copy(false).extent));
-                }
-                count += 1;
             }
         }
-        let generation = events.last().map(|e| e.map_gen).ok_or(SOURCE_UNPROVEN)?;
         if crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire) != generation {
             return Err(SOURCE_UNPROVEN);
         }
         let (image, aspects) = (e.image, e.aspect);
         let now = io.arena.non_resident_spans(d.range());
-        if !clears.is_empty() || !transfers.is_empty() {
-            super::dense::check_map_copy_queue(aspects, io.rec.graphics_queue())?;
-        }
-        if !transfers.is_empty() {
-            self.upload_single_sample_remap(io, image, aspects, &staged, &transfers)?;
-        }
-        self.restore_samples_to_held(io, base, &staged, &multisample)?;
-        for (r, pattern) in &clears {
-            let aspect = r.layers(false).aspect_mask;
-            let init = issue::barrier::Initialize { range: r.subresources(), aspects: aspect };
-            io.rec.image_initialize(image, aspects, init);
-            let cmd = io.rec.cmd();
-            if let Some(why) = io.rec.failed().or_else(|| (cmd == vk::CommandBuffer::null()).then_some(SOURCE_UNPROVEN)) {
-                return Err(why);
-            }
-            let range = vk::ImageSubresourceRange::default().aspect_mask(aspect).base_mip_level(r.level)
-                .level_count(1).base_array_layer(r.layer).layer_count(1);
-            // Dense residency fallback models the sparse nonresident value.
-            // The clear touches this aspect and array slice and no neighbour.
-            io.rec.clear_depth_stencil_image(cmd, image, range, vk::ClearDepthStencilValue { depth: 0.0, stencil: 0 });
-            io.rec.depth_image_cleared(image, init, (r.plane == DsPlane::Depth).then_some(0.0));
-            if let Some(p) = *pattern {
-                io.rec.depth_image_rendered(image, r.subresources(), p, aspect);
-            }
-        }
+        self.apply_incoming(io, base, image, aspects, upload)?;
+        self.copy_preserved_rectangles(io, image, aspects, &copies)?;
         if let Some(e) = self.surfaces.get_mut(&base) {
-            if let Some(d) = &mut e.dense { d.spans = now }
+            if let Some(d) = &mut e.dense {
+                d.spans = now;
+                d.depth_runs = Some(incoming);
+            }
             if let Ok(layout) = &e.layout {
                 let all = (0..e.layers).collect::<BTreeSet<_>>();
                 e.device_value = device_value_layers(0, base, e.layers, layout, None, &all, io.arena);
             }
         }
-        Ok((clears.len() as u32, count))
+        Ok(count)
+    }
+
+    fn ingest_incoming(
+        &self, arena: &dyn Arena, metadata: &mut MetadataCache, upload: &mut Incoming,
+        e: &Entry, plane: depth_layout::PlaneLayout, layout: &NativeLayout,
+        region: Rectangle, extent: (u32, u32), mask: u32,
+    ) -> Result<(), &'static str> {
+        let regions = self.htile_regions(arena, metadata, plane, e.format, region.plane, extent, e.samples, region.layer, region.rect);
+        let regions = match regions {
+            Ok(regions) => regions,
+            Err(why) => {
+                upload.refused.push((region, why));
+                return Ok(());
+            }
+        };
+        for (rect, source) in regions {
+            let r = Rectangle { rect, ..region };
+            match source {
+                TileSource::Expanded => {
+                    let staged = upload.staged.len();
+                    let result = gather_rectangle(self, arena, layout, plane.range().base, r, e.samples, mask, &mut upload.staged)
+                        .and_then(|job| {
+                            let data = &upload.staged[job.offset as usize..];
+                            if e.samples == 1 {
+                                super::dense::check_copy_depth_range(e.format, plane_aspect(r.plane),
+                                    data, &|| self.transfer_caps())?;
+                            } else {
+                                depth_restore::check_sample_region(e, r.plane, data)?;
+                            }
+                            upload.push_samples(r, job, e.samples);
+                            Ok(())
+                        });
+                    if let Err(why) = result {
+                        upload.staged.truncate(staged);
+                        upload.refused.push((r, why));
+                    }
+                }
+                TileSource::Clear(value) if mask == all_samples(e.samples) => {
+                    upload.clears.push(depth_restore::ClearRegion { region: r, value });
+                }
+                TileSource::Clear(value) => {
+                    // A historical clear holds the same value in every
+                    // sample, but only the remapped samples are written.
+                    let bytes = match (r.plane, format_table::aspect_bytes(e.format, plane_aspect(r.plane))) {
+                        (DsPlane::Depth, Some(2)) if value == 0 => 0u16.to_le_bytes().to_vec(),
+                        (DsPlane::Depth, Some(2)) if value == 1.0f32.to_bits() => u16::MAX.to_le_bytes().to_vec(),
+                        (DsPlane::Depth, Some(4)) => value.to_le_bytes().to_vec(),
+                        (DsPlane::Stencil, Some(1)) if value <= 255 => vec![value as u8],
+                        _ => {
+                            upload.refused.push((r, CLEAR_VALUE_UNPROVEN));
+                            continue;
+                        }
+                    };
+                    let job = stage_constant(layout, r, e.samples, mask, &bytes, &mut upload.staged)?;
+                    upload.push_samples(r, job, e.samples);
+                }
+                TileSource::Unproven(why) => upload.refused.push((r, why)),
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_incoming(&mut self, io: &mut Io<'_>, base: u64, image: vk::Image, aspects: vk::ImageAspectFlags, upload: Incoming) -> Result<(), &'static str> {
+        if !upload.transfers.is_empty() {
+            super::dense::check_map_copy_queue(aspects, io.rec.graphics_queue())?;
+            self.upload_single_sample_remap(io, image, aspects, &upload.staged, &upload.transfers)?;
+        }
+        self.restore_samples_to_held(io, base, &upload.staged, &upload.multisample)?;
+        self.clear_regions_to_held(io, base, &upload.clears)?;
+        for (r, why) in upload.refused {
+            io.holes.hole(Hole { name: why.into(), addr: base, at: None, detail: None, span: None,
+                area: Some(Area { surface: base, x: r.rect.offset.x as u32, y: r.rect.offset.y as u32, w: r.rect.extent.width, h: r.rect.extent.height }) });
+            if let Some(e) = self.surfaces.get_mut(&base) {
+                let contents = e.depth_contents.get_or_insert_with(Default::default);
+                let range = if r.plane == DsPlane::Depth { &mut contents.depth } else { &mut contents.stencil };
+                range.add(u64::from(r.layer), u64::from(r.layer) + 1);
+                e.created_holes = true;
+                let pending = if r.plane == DsPlane::Depth { "target_depth" } else { name::TARGET_STENCIL };
+                if !e.pending.iter().any(|n| n == pending) { e.pending.push(pending.into()); }
+            }
+        }
+        Ok(())
     }
 
     fn upload_single_sample_remap(
@@ -596,26 +1182,49 @@ impl NativeImages {
     }
 }
 
+fn dense_plane_layout(e: &Entry, p: depth_layout::PlaneLayout, plane: DsPlane) -> Result<NativeLayout, &'static str> {
+    if e.made == Made::Depth {
+        p.raw_db_layout(plane, e.samples > 1)
+    } else if plane == DsPlane::Depth {
+        e.layout.as_ref().map_err(|why| why.name()).cloned()
+    } else {
+        Err(plane.layout_error())
+    }
+}
+
+fn current_backing(range: GuestRange) -> Option<DirectBacking> {
+    let backing = crate::mem::direct_backing(range.base, range.base.checked_add(range.len)?)?;
+    direct_backing_current(backing).then_some(backing)
+}
+
 fn part_read_range(
-    rec: &SparseRecord, part: Part, primary: DsPlane, plane: depth_layout::PlaneLayout, layout: &NativeLayout, r: Rectangle,
+    rec: &SparseRecord, part: Part, primary: DsPlane, plane: depth_layout::PlaneLayout, layout: &NativeLayout,
 ) -> Result<GuestRange, &'static str> {
-    let which = r.plane.layout_error();
-    let base = plane.range().base;
-    let (unit, fs, block_mode) = match part {
-        Part::Unit(u) => if r.plane == primary { (u, rec.fs, rec.block_mode) }
-            else { (super::Unit { block: None, ..u }, rec.fs, false) },
+    let (part, fs, block_mode) = match part {
         Part::Stencil(u) => {
-            let st = rec.extra.stencil.as_ref().ok_or(which)?;
-            (u, st.fs, st.block_mode)
+            let st = rec.extra.stencil.as_ref().ok_or(DsPlane::Stencil.layout_error())?;
+            (Part::Unit(u), &st.fs, st.block_mode)
         }
-        _ => return plane.layer_range(r.layer).ok_or(which),
+        Part::StencilTail(t) => {
+            let st = rec.extra.stencil.as_ref().ok_or(DsPlane::Stencil.layout_error())?;
+            (Part::Tail(t), &st.fs, st.block_mode)
+        }
+        Part::Unit(u) if primary == DsPlane::Depth && rec.stencil.is_some() && plane.range().base == rec.stencil.as_ref().unwrap().base => {
+            (Part::Unit(super::Unit { block: None, ..u }), &rec.fs, false)
+        }
+        Part::Tail(_) if primary == DsPlane::Depth && rec.stencil.is_some() && plane.range().base == rec.stencil.as_ref().unwrap().base => {
+            (part, &rec.fs, false)
+        }
+        _ => (part, &rec.fs, rec.block_mode),
     };
-    let (base, end) = units::guest_extent(layout, base, rec.levels, &fs, block_mode, Part::Unit(unit)).ok_or(which)?;
+    let (base, end) = super::host::extent_of_plane(layout, plane.range().base, rec.layers, rec.levels, fs, block_mode, part)
+        .ok_or(primary.layout_error())?;
     Ok(GuestRange { base, len: end - base })
 }
 
-fn read_rectangle(
-    arena: &dyn Arena, layout: &NativeLayout, plane_base: u64, range: GuestRange, r: Rectangle, samples: u32, dst: &mut Vec<u8>,
+pub(in crate::gpu::native_frame::images) fn stage_rectangle(
+    layout: &NativeLayout, plane_base: u64, src_base: u64, src: &[u8],
+    r: Rectangle, samples: u32, dst: &mut Vec<u8>,
 ) -> Result<depth_restore::Samples, &'static str> {
     let why = r.plane.layout_error();
     let width = r.rect.extent.width;
@@ -628,11 +1237,6 @@ fn read_rectangle(
     let at = dst.len().checked_next_multiple_of(upload::STAGE_ALIGN).ok_or(why)?;
     let end = at.checked_add(size).ok_or(why)?;
     dst.try_reserve(end - dst.len()).map_err(|_| name::IMAGE_UPLOAD)?;
-    let len = usize::try_from(range.len).map_err(|_| why)?;
-    let mut src = Vec::new();
-    src.try_reserve_exact(len).map_err(|_| name::IMAGE_UPLOAD)?;
-    src.resize(len, 0);
-    arena.read(range, &mut src)?;
     dst.resize(end, 0);
     let x0 = r.rect.offset.x as u32;
     let y0 = r.rect.offset.y as u32;
@@ -641,7 +1245,7 @@ fn read_rectangle(
             for x in 0..width {
                 let off = if let Some(ms) = &layout.msaa { ms.offset(r.layer, x0 + x, y0 + y, sample) }
                     else { layout.offset(r.level as usize, r.layer, x0 + x, y0 + y) };
-                let offset = plane_base.checked_add(off).and_then(|a| a.checked_sub(range.base)).ok_or(why)?;
+                let offset = plane_base.checked_add(off).and_then(|a| a.checked_sub(src_base)).ok_or(why)?;
                 let offset = usize::try_from(offset).map_err(|_| why)?;
                 let texel = src.get(offset..offset.checked_add(elem).ok_or(why)?).ok_or(why)?;
                 let out = at + sample as usize * stride as usize + (y as usize * width as usize + x as usize) * elem;
@@ -649,13 +1253,102 @@ fn read_rectangle(
             }
         }
     }
-    Ok(depth_restore::Samples { plane: r.plane, layer: r.layer, rect: r.rect, offset: at as u64, stride })
+    Ok(depth_restore::Samples { plane: r.plane, layer: r.layer, rect: r.rect, offset: at as u64, stride, mask: None })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::gpu::native_frame::issue::seam::fakes::OneRun;
+
+    #[test]
+    fn depthslice8_htile_aspects_are_independent_and_clear_payloads_are_required() {
+        let a = 0.5f32;
+        let b = f32::from_bits(a.to_bits() + 1);
+        let word = metaclear::htile_word(a, true);
+        assert_eq!(word, metaclear::htile_word(b, true));
+        for (plane, value) in [(DsPlane::Depth, a.to_bits()), (DsPlane::Stencil, 0x51)] {
+            assert_eq!(classify_tile(word, plane, true, None), TileSource::Unproven(CLEAR_VALUE_UNPROVEN));
+            assert_eq!(classify_tile(word, plane, true, Some((word, value))), TileSource::Clear(value));
+            let changed_payload = if plane == DsPlane::Depth { b.to_bits() } else { 0x9a };
+            assert_eq!(classify_tile(word, plane, true, Some((word, changed_payload))), TileSource::Clear(changed_payload));
+        }
+        assert_eq!(classify_tile(word | 0xf, DsPlane::Depth, true, None), TileSource::Expanded);
+        assert_eq!(classify_tile(word | 0x300, DsPlane::Stencil, true, None), TileSource::Expanded);
+        assert_eq!(classify_tile(word | 0x1000, DsPlane::Depth, true, None), TileSource::Unproven(name::IMAGE_GUEST_BYTES_COMPRESSED));
+        assert_eq!(classify_tile(word | 0x200, DsPlane::Stencil, true, None), TileSource::Unproven(name::IMAGE_GUEST_BYTES_COMPRESSED));
+        let z_only = metaclear::htile_word(a, false);
+        assert_eq!(classify_tile(z_only, DsPlane::Depth, false, Some((z_only, a.to_bits()))), TileSource::Clear(a.to_bits()));
+        assert_eq!(classify_tile(z_only ^ (1 << 4), DsPlane::Depth, false, None), TileSource::Unproven(name::IMAGE_GUEST_BYTES_COMPRESSED));
+
+        let mut bytes = vec![0; BLOCK_BYTES as usize];
+        for (x, value) in [(0, word | 0xf), (8, word), (16, word | 0x1000)] {
+            let at = htile_offset(19, 4, 0, x, 8).unwrap();
+            bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        let rect = vk::Rect2D { offset: vk::Offset2D { x: 6, y: 9 }, extent: vk::Extent2D { width: 13, height: 4 } };
+        let tiles = classify_regions(&bytes, DsPlane::Depth, true, (19, 13), 4, 0, rect).unwrap();
+        assert_eq!(tiles.iter().map(|(r, state)| (r.offset.x, r.extent.width, r.extent.height, *state)).collect::<Vec<_>>(),
+            vec![(6, 2, 4, TileSource::Expanded), (8, 8, 4, TileSource::Unproven(CLEAR_VALUE_UNPROVEN)),
+                (16, 3, 4, TileSource::Unproven(name::IMAGE_GUEST_BYTES_COMPRESSED))]);
+    }
+
+    #[test]
+    fn depthslice8_dense_remaps_select_only_changed_components_and_ignore_padding() {
+        let base = 0x100000;
+        for samples in [1, 2, 4, 8] {
+            let desc = SurfaceDesc { sw_mode: 24, format: 22, width: 65, height: 67, levels: 1, slices: 2, linear_pitch: None };
+            let layout = if samples == 1 { NativeLayout::for_game(&desc) } else { NativeLayout::for_game_msaa(&desc, samples) }.unwrap();
+            let run = |physical, exposure| BackingRun { guest: base, writer_protected: true,
+                backing: DirectBacking { physical, exposure, len: 2 * layout.slice_size, lifetime: exposure } };
+            let old = [run(0x200000, 1)];
+            let new = [run(0x400000, 2)];
+            let (x, y) = (64, 66);
+            let last = samples - 1;
+            let offset = sample_address(&layout, base, 0, 1, x, y, last).unwrap();
+            let m = &layout.mips[0];
+            assert!(m.pitch > x + 1);
+            let padding = base + layout.msaa.as_deref().map_or_else(|| layout.offset(0, 1, x + 1, y), |l| l.offset(1, x + 1, y, last));
+            let mut changed = RangeSet::default();
+            let mut absent = RangeSet::default();
+            changed.add(offset, offset + 4);
+            changed.add(padding, padding + 4);
+            let select = |c: &RangeSet, a: &RangeSet, n: &[BackingRun]| {
+                dense_regions(&layout, base, DsPlane::Depth, 1, 0, samples, c, None, a, &old, n, false).unwrap()
+            };
+            let regions = select(&changed, &absent, &new);
+            assert_eq!(regions.len(), 1);
+            assert_eq!(regions[0].0.rect, vk::Rect2D { offset: vk::Offset2D { x: x as i32, y: y as i32 }, extent: vk::Extent2D { width: 1, height: 1 } });
+            assert_eq!(regions[0].1, DenseAction { read: 1 << last, zero: 0, departing: 1 << last, unknown: false });
+            assert!(select(&changed, &absent, &old).is_empty(), "same allocation and exposure");
+            absent.add(offset, offset + 4);
+            assert_eq!(select(&changed, &absent, &[])[0].1.zero, 1 << last);
+            absent = RangeSet::default();
+            changed = RangeSet::default();
+            changed.add(offset + 1, offset + 4);
+            let result = select(&changed, &absent, &new)[0].1;
+            assert!(result.unknown);
+            assert_eq!(result.read | result.zero, 0, "partial component stays unwritten");
+        }
+    }
+
+    #[test]
+    fn depthslice8_relocation_compares_per_sample_physical_offsets() {
+        // Same logical rectangle and sample order can move to another VA.
+        // A shifted pixel within the allocation is a different proof.
+        let d = SurfaceDesc { sw_mode: 24, format: 22, width: 96, height: 96, levels: 1, slices: 2, linear_pitch: None };
+        let layout = Arc::new(NativeLayout::for_game_msaa(&d, 4).unwrap());
+        let a = Addressing { layout: layout.clone(), plane_base: 0x100000, unit_base: 0x100000 };
+        let b = Addressing { layout, plane_base: 0x200000, unit_base: 0x200000 };
+        let r = Rectangle { plane: DsPlane::Depth, layer: 0, level: 0, rect: vk::Rect2D {
+            offset: vk::Offset2D::default(), extent: vk::Extent2D { width: 8, height: 8 },
+        } };
+        assert!(a.matches(r, &b, r, 4, 65536));
+        let mut moved = r;
+        moved.rect.offset.x = 1;
+        assert!(!a.matches(r, &b, moved, 4, 65536));
+        assert!(!a.matches(r, &b, r, 4, 16));
+    }
 
     #[test]
     fn depthslice7_remap_contents() {
@@ -730,7 +1423,79 @@ fn expanded(word: u32, plane: DsPlane, tiled_stencil: bool) -> bool {
     }
 }
 
-pub(in crate::gpu::native_frame::images) fn prove_expanded(
+fn classify_tile(word: u32, plane: DsPlane, tiled_stencil: bool, payload: Option<(u32, u32)>) -> TileSource {
+    if expanded(word, plane, tiled_stencil) {
+        return TileSource::Expanded;
+    }
+    // PAL Gfx9Htile::GetClearValue and GetPlaneMask. Equal depth
+    // bounds and the two stencil test results describe the clear shape,
+    // but neither gives the original depth/stencil value.
+    let (clear, mask) = match plane {
+        DsPlane::Depth if tiled_stencil => (word & 0x0003_f00f == 0, 0xffff_fc0f),
+        DsPlane::Depth => (word & 0xf == 0 && (word >> 18) == (word >> 4) & 0x3fff, u32::MAX),
+        DsPlane::Stencil => (tiled_stencil && word & 0x3f0 == 0xf0, 0x3f0),
+    };
+    if !clear {
+        return TileSource::Unproven(name::IMAGE_GUEST_BYTES_COMPRESSED);
+    }
+    match payload {
+        Some((encoded, value)) if (encoded ^ word) & mask == 0 => TileSource::Clear(value),
+        _ => TileSource::Unproven(CLEAR_VALUE_UNPROVEN),
+    }
+}
+
+fn classify_regions(
+    bytes: &[u8], plane: DsPlane, tiled_stencil: bool, (width, height): (u32, u32),
+    samples: u32, layer: u32, rect: vk::Rect2D,
+) -> Result<Vec<(vk::Rect2D, TileSource)>, &'static str> {
+    let extent = metaclear::name::EXTENT_UNPROVEN;
+    let x = u32::try_from(rect.offset.x).map_err(|_| extent)?;
+    let y = u32::try_from(rect.offset.y).map_err(|_| extent)?;
+    let r = x.checked_add(rect.extent.width).ok_or(extent)?;
+    let b = y.checked_add(rect.extent.height).ok_or(extent)?;
+    if x == r || y == b || r > width || b > height { return Err(extent) }
+    let mut regions: Vec<(vk::Rect2D, TileSource)> = Vec::new();
+    let mut above: BTreeMap<(i32, u32), usize> = BTreeMap::new();
+    for by in ((y / TILE_WIDTH * TILE_WIDTH)..b).step_by(TILE_WIDTH as usize) {
+        let mut strips: Vec<(vk::Rect2D, TileSource)> = Vec::new();
+        let top = y.max(by);
+        let bottom = b.min(by + TILE_WIDTH);
+        for bx in ((x / TILE_WIDTH * TILE_WIDTH)..r).step_by(TILE_WIDTH as usize) {
+            let at = htile_offset(width, samples, layer, bx, by).ok_or(extent)?;
+            let word = u32::from_le_bytes(bytes.get(at..at.checked_add(4).ok_or(extent)?)
+                .ok_or(extent)?.try_into().unwrap());
+            let state = classify_tile(word, plane, tiled_stencil, None);
+            let left = x.max(bx);
+            let right = r.min(bx + TILE_WIDTH);
+            if let Some((strip, _)) = strips.last_mut().filter(|(_, last)| *last == state) {
+                strip.extent.width += right - left;
+            } else {
+                strips.push((vk::Rect2D { offset: vk::Offset2D { x: left as i32, y: top as i32 },
+                    extent: vk::Extent2D { width: right - left, height: bottom - top } }, state));
+            }
+        }
+        let mut row = BTreeMap::new();
+        for (strip, source) in strips {
+            let key = (strip.offset.x, strip.extent.width);
+            let index = match above.get(&key).copied().filter(|&i| regions[i].1 == source) {
+                Some(i) => {
+                    regions[i].0.extent.height += strip.extent.height;
+                    i
+                }
+                None => {
+                    regions.push((strip, source));
+                    regions.len() - 1
+                }
+            };
+            row.insert(key, index);
+        }
+        above = row;
+    }
+    Ok(regions)
+}
+
+#[cfg(test)]
+fn prove_expanded(
     arena: &dyn Arena, plane: DsPlane, tiled_stencil: bool, range: GuestRange,
     width: u32, samples: u32, layer: u32, rect: vk::Rect2D,
 ) -> Result<(), &'static str> {

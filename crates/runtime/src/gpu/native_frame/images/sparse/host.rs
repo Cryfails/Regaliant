@@ -136,7 +136,7 @@ impl UnitMap for ImageUnits {
     }
 }
 
-fn extent_of_plane(layout: &NativeLayout, base: u64, layers: u32, levels: u32, fs: &FormatSparse, block_mode: bool, part: Part) -> Option<(u64, u64)> {
+pub(super) fn extent_of_plane(layout: &NativeLayout, base: u64, layers: u32, levels: u32, fs: &FormatSparse, block_mode: bool, part: Part) -> Option<(u64, u64)> {
     let (start, end) = units::guest_extent(layout, base, levels, fs, block_mode, part)?;
     // A single opaque tail covers all array layers, including their
     // separated runs of guest bytes, in the same Vulkan bind.

@@ -6,6 +6,7 @@ use super::*;
 mod dense;
 mod depthslice4;
 mod depthslice7;
+mod depthslice8;
 mod tsharp;
 mod target_spec;
 pub(super) mod planes;

@@ -104,6 +104,59 @@ pub(crate) struct DirectBacking {
     pub exposure: u64,
 }
 
+/// Direct memory visible at a guest interval while the map generation is stable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BackingRun {
+    pub guest: u64,
+    pub backing: DirectBacking,
+    pub writer_protected: bool,
+}
+
+impl BackingRun {
+    pub(crate) fn end(self) -> u64 { self.guest + self.backing.len }
+
+    pub(crate) fn covering(self, lo: u64, hi: u64) -> Option<DirectBacking> {
+        if lo < self.guest || hi > self.end() || lo >= hi { return None }
+        Some(DirectBacking { physical: self.backing.physical + lo - self.guest, len: hi - lo, ..self.backing })
+    }
+}
+
+/// Snapshot all requested direct runs under one kernel map lock. Unmapped
+/// and non-direct addresses have no run. Split at both VMA and allocation edges.
+pub(crate) fn direct_backing_runs(generation: u64, ranges: &[(u64, u64)]) -> Option<Vec<BackingRun>> {
+    let mem = MEM.lock();
+    let at = || MAP_GEN.load(std::sync::atomic::Ordering::Acquire);
+    if at() != generation { return None }
+    let mut runs = Vec::new();
+    for &(lo, hi) in ranges {
+        if lo >= hi { continue }
+        let first_vma = mem.vmas.range(..=lo).next_back().map_or(lo, |(&a, _)| a);
+        for v in mem.vmas.range(first_vma..hi).filter(|(_, v)| v.end() > lo && v.kind == VmaKind::Direct && v.prot != 0)
+            .map(|(_, v)| v)
+        {
+            let min = lo.max(v.start);
+            let max = hi.min(v.end());
+            let phys_lo = v.phys.checked_add(min - v.start)?;
+            let phys_hi = v.phys.checked_add(max - v.start)?;
+            let first = mem.dmem.range(..=phys_lo).next_back().map_or(phys_lo, |(&b, _)| b);
+            for (&base, block) in mem.dmem.range(first..phys_hi) {
+                let a = base.max(phys_lo);
+                let b = (base + block.size).min(phys_hi);
+                if a >= b || block.lifetime == 0 { continue }
+                runs.push(BackingRun {
+                    guest: min + (a - phys_lo),
+                    backing: DirectBacking {
+                        physical: a, len: b - a, lifetime: block.lifetime, exposure: block.image_exposure,
+                    },
+                    writer_protected: !block.image_writer_unproven,
+                });
+            }
+        }
+    }
+    runs.sort_unstable_by_key(|r| r.guest);
+    (at() == generation).then_some(runs)
+}
+
 /// Query just the requested range from the kernel's actual mapping table.
 pub(crate) fn direct_backing(start: u64, end: u64) -> Option<DirectBacking> {
     MEM.lock().direct_backing(start, end)

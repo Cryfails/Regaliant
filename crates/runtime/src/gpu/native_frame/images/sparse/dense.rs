@@ -153,6 +153,7 @@ pub struct Dense {
     pub mips: Range<usize>,
     /// The non-resident spans of the whole image the layers match now: sorted, disjoint.
     pub spans: Vec<(u64, u64)>,
+    pub(in crate::gpu::native_frame::images) depth_runs: Option<Vec<crate::mem::BackingRun>>,
 }
 
 impl Dense {
@@ -162,7 +163,7 @@ impl Dense {
             Some(v) => (v.lo, v.hi, v.base_level as usize..v.last_level as usize + 1),
             None => (0, layout.slice_size, 0..layout.mips.len()),
         };
-        Dense { fallback, base: p.base, slice: layout.slice_size, layers: p.layers, lo, hi, view: p.view, mips, spans }
+        Dense { fallback, base: p.base, slice: layout.slice_size, layers: p.layers, lo, hi, view: p.view, mips, spans, depth_runs: None }
     }
 
     /// The guest range of the whole image.
@@ -369,7 +370,9 @@ impl NativeImages {
         if let Some(lane) = &self.sparse.lane {
             lane.with(|feed, _| feed.register_dense(p.base, generation));
         }
-        Some(Dense::new(p, layout, fallback, spans))
+        let mut dense = Dense::new(p, layout, fallback, spans);
+        dense.depth_runs = p.depth_layout.and_then(|layout| super::depth_remap::depth_runs(layout, generation));
+        Some(dense)
     }
 
     /// The game mapped or unmapped inside the memory of dense images (`events`: the change log since the last call): each dense image a change
@@ -387,8 +390,8 @@ impl NativeImages {
         let mut depth = Vec::new();
         for (base, e) in self.surfaces.iter() {
             let Some(d) = &e.dense else { continue };
-            if e.depth_layout.is_some_and(|layout| e.samples > 1 || !layout.depth.is_plain() || layout.stencil.is_some_and(|s| !s.is_plain())) {
-                if d.meets(events) || e.stencil.is_some_and(|(start, len)| events.iter().any(|ev| ev.start < start + len && start < ev.end)) {
+            if e.depth_layout.is_some() {
+                if super::depth_remap::depth_meets(e, events) {
                     depth.push(*base);
                 }
                 continue;
@@ -457,6 +460,7 @@ impl NativeImages {
         for (base, why) in refused {
             self.refuse_map_copy(io, base, why);
         }
+        self.preserve_dense_departures(io, &depth, events);
         for base in depth {
             match self.dense_depth_remap(io, base, events) {
                 Ok((zeroed, refilled)) => {

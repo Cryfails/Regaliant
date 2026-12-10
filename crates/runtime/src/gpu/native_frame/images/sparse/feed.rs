@@ -50,6 +50,7 @@ pub trait MapLog {
     /// The generation the changes end at and the changes after `generation`, oldest first (`mem::changes_since`); None when the ring no longer reaches back.
     fn changes_since(&self, generation: u64) -> Option<(u64, Vec<MapEvent>)>;
     fn direct_backing(&self, _range: (u64, u64)) -> Option<crate::mem::DirectBacking> { None }
+    fn direct_runs(&self, _generation: u64, _ranges: &[(u64, u64)]) -> Option<Vec<crate::mem::BackingRun>> { None }
 }
 
 /// The process's own log: `mem::MAP_GEN` and `mem::changes_since`.
@@ -64,6 +65,11 @@ impl MapLog for KernelLog {
     }
     fn direct_backing(&self, (start, end): (u64, u64)) -> Option<crate::mem::DirectBacking> {
         crate::mem::direct_backing(start, end)
+    }
+    fn direct_runs(&self, generation: u64, ranges: &[(u64, u64)]) -> Option<Vec<crate::mem::BackingRun>> {
+        // Some(empty) means the kernel knows no current direct runs. Do
+        // not fall back to independent lookups on a changed generation.
+        Some(crate::mem::direct_backing_runs(generation, ranges).unwrap_or_default())
     }
 }
 
@@ -131,13 +137,28 @@ pub(super) struct UnitBacking {
 }
 
 impl UnitBacking {
-    fn of(log: &dyn MapLog, map: &dyn UnitMap, part: Part, metadata: Option<crate::mem::DirectBacking>) -> Self {
+    fn of(backing: &dyn Fn((u64, u64)) -> Option<crate::mem::DirectBacking>, map: &dyn UnitMap, part: Part, metadata: Option<crate::mem::DirectBacking>) -> Self {
         Self {
-            primary: map.extent(part).and_then(|range| log.direct_backing(range)),
-            stencil: map.second_extent(part).and_then(|range| log.direct_backing(range)),
+            primary: map.extent(part).and_then(backing),
+            stencil: map.second_extent(part).and_then(backing),
             metadata,
         }
     }
+}
+
+pub(super) fn find_backing(runs: &[crate::mem::BackingRun], lo: u64, hi: u64) -> Option<crate::mem::DirectBacking> {
+    let begin = runs.partition_point(|run| run.end() <= lo);
+    let first = runs.get(begin)?;
+    let start = first.covering(lo, hi.min(first.end()))?;
+    let mut end = first.end();
+    for run in runs[begin + 1..].iter().take_while(|r| r.guest < hi) {
+        if run.guest != end || run.backing.lifetime != start.lifetime || run.backing.exposure != start.exposure
+            || run.backing.physical != start.physical + end - lo {
+            return None;
+        }
+        end = run.end();
+    }
+    (end >= hi).then_some(crate::mem::DirectBacking { len: hi - lo, ..start })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -293,10 +314,15 @@ impl Feed {
     pub(super) fn register_depth(&mut self, log: &dyn MapLog, base: u64, id: SparseId, generation: u64, metadata: Option<(u64, u64)>) {
         let Some(img) = self.images.get_mut(&(base, id)) else { return };
         img.metadata = metadata;
-        let meta = metadata.and_then(|range| log.direct_backing(range));
+        let runs = log.direct_runs(generation, &img.planes);
+        let backing = |(lo, hi)| match &runs {
+            Some(runs) => find_backing(runs, lo, hi),
+            None => log.direct_backing((lo, hi)),
+        };
+        let meta = metadata.and_then(backing);
         let mut keys: BTreeMap<_, _> = img.state.iter().filter(|(part, state)| {
             !matches!(part, Part::Meta(_)) && **state == Residency::Resident
-        }).map(|(&part, _)| (part, UnitBacking::of(log, img.map.as_ref(), part, meta))).collect();
+        }).map(|(&part, _)| (part, UnitBacking::of(&backing, img.map.as_ref(), part, meta))).collect();
         if log.generation() != generation {
             keys.clear();
         }
@@ -471,7 +497,12 @@ fn requery(
     let mut replaced = Vec::new();
     let touched = |(lo, hi)| ranges.get(ranges.partition_point(|r| r.1 <= lo)).is_some_and(|r| r.0 < hi);
     let meta_touched = img.metadata.is_some_and(touched);
-    let metadata = img.metadata.and_then(|range| log.direct_backing(range));
+    let runs = img.depth.as_ref().and_then(|_| log.direct_runs(generation, &img.planes));
+    let backing = |(lo, hi)| match &runs {
+        Some(runs) => find_backing(runs, lo, hi),
+        None => log.direct_backing((lo, hi)),
+    };
+    let metadata = img.metadata.and_then(backing);
     for (part, state) in units {
         let old_state = img.state.get(&part).copied();
         let residency = old_state != Some(state);
@@ -482,7 +513,7 @@ fn requery(
                 continue;
             }
             let old = if complete { depth.get(&part).copied().unwrap_or_default() } else { UnitBacking::default() };
-            let mut incoming = if state == Residency::Resident { UnitBacking::of(log, img.map.as_ref(), part, metadata) } else { UnitBacking::default() };
+            let mut incoming = if state == Residency::Resident { UnitBacking::of(&backing, img.map.as_ref(), part, metadata) } else { UnitBacking::default() };
             if log.generation() != generation {
                 incoming = UnitBacking::default();
             }

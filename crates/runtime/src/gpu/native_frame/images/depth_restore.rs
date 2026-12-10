@@ -6,6 +6,7 @@ use crate::gpu::native_frame::issue::barrier::{ClearEvidence, Held, LocChain, Su
 use crate::gpu::native_frame::msaa;
 use rdna::kernels::depth_restore::{self as shaders, Output};
 use std::sync::OnceLock;
+use sparse::depth_remap::{MetadataCache, Rectangle, TileSource, stage_rectangle};
 
 const GRAPHICS_QUEUE: &str = "image_depth_restore_graphics_queue";
 const PIPELINE: &str = "image_depth_restore_pipeline_unavailable";
@@ -57,6 +58,7 @@ struct Key {
     samples: u32,
     output: Output,
     custom: bool,
+    sample_rate: bool,
     sample_mask: u32,
 }
 
@@ -103,28 +105,32 @@ fn prepare_pipelines() -> Result<Pipelines, &'static str> {
     for format in [vk::Format::D16_UNORM, vk::Format::D32_SFLOAT, vk::Format::D32_SFLOAT_S8_UINT] {
         for plane in [DsPlane::Depth, DsPlane::Stencil] {
             let Ok(output) = offer.output(format, plane) else { continue };
-            let fragment = fragments.entry(output).or_insert_with(|| module(&shaders::fragment(
-                output, offer.sample_rate, output == Output::Depth32 && offer.signed_zero,
-                output == Output::Depth32 && offer.denorm,
-            )));
-            let Ok(fragment) = *fragment else { continue };
-            let stages = [
-                vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vertex).name(c"main"),
-                vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(fragment).name(c"main"),
-            ];
-            for custom in [false, true] {
-                if custom && !custom_enabled { continue }
-                let counts = msaaimg::sample_counts(format, msaaimg::usage_ms(true, false, false), msaaimg::create_flags(true, false, custom));
-                for samples in [2, 4, 8] {
-                    let sample_flag = vk::SampleCountFlags::from_raw(samples);
-                    if !counts.contains(sample_flag) || (custom && !c.direct.as_ref().unwrap().capabilities.sample_location_counts.contains(sample_flag)) {
-                        continue;
-                    }
-                    for sample in samples_for(offer.sample_rate, samples) {
-                        let sample_mask = mask_for(offer.sample_rate, samples, sample);
-                        let key = Key { format, samples, output, custom, sample_mask };
-                        if let Some(pipe) = make_pipeline(device, layout, key, offer.sample_rate, &stages) {
-                            pipes.insert(key, pipe);
+            for sample_rate in [false, true] {
+                if sample_rate && !offer.sample_rate { continue }
+                let fragment = fragments.entry((output, sample_rate)).or_insert_with(|| module(&shaders::fragment(
+                    output, sample_rate, output == Output::Depth32 && offer.signed_zero,
+                    output == Output::Depth32 && offer.denorm,
+                )));
+                let Ok(fragment) = *fragment else { continue };
+                let stages = [
+                    vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vertex).name(c"main"),
+                    vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(fragment).name(c"main"),
+                ];
+                for custom in [false, true] {
+                    if custom && !custom_enabled { continue }
+                    let counts = msaaimg::sample_counts(format, msaaimg::usage_ms(true, false, false),
+                        msaaimg::create_flags(true, false, custom));
+                    for samples in [2, 4, 8] {
+                        let sample_flag = vk::SampleCountFlags::from_raw(samples);
+                        if !counts.contains(sample_flag) || (custom && !c.direct.as_ref().unwrap().capabilities.sample_location_counts.contains(sample_flag)) {
+                            continue;
+                        }
+                        for sample in samples_for(sample_rate, samples) {
+                            let sample_mask = mask_for(sample_rate, samples, sample);
+                            let key = Key { format, samples, output, custom, sample_rate, sample_mask };
+                            if let Some(pipe) = make_pipeline(device, layout, key, sample_rate, &stages) {
+                                pipes.insert(key, pipe);
+                            }
                         }
                     }
                 }
@@ -180,7 +186,9 @@ fn make_pipeline(
         .stencil_test_enable(!depth).front(stencil_state()).back(stencil_state());
     let mut dynamic = vec![vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
     if key.custom { dynamic.push(vk::DynamicState::SAMPLE_LOCATIONS_EXT) }
-    if key.output == Output::StencilBit { dynamic.push(vk::DynamicState::STENCIL_WRITE_MASK) }
+    if key.output == Output::StencilBit {
+        dynamic.extend([vk::DynamicState::STENCIL_WRITE_MASK, vk::DynamicState::STENCIL_REFERENCE]);
+    }
     let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic);
     let blend = vk::PipelineColorBlendStateCreateInfo::default();
     let mut attachments = if depth {
@@ -206,6 +214,10 @@ fn make_pipeline(
 /// Raw per-sample values must survive Vulkan attachment conversion. The spec's
 /// "Conversion From Floating-Point to Normalized Fixed-Point" only requires
 /// round-to-nearest as a recommendation. The endpoints are mandatory.
+/// A matching native image or a single-sample buffer can preserve raw bits
+/// by copying. Vulkan maintenance8 also specifies a cross-aspect bit copy
+/// with R16_UINT, but the multisample round trip did not preserve code 1
+/// during verification. Keep interior codes on the named refusal here.
 fn validate_values(output: Output, offer: Offer, bytes: &[u8]) -> Result<(), &'static str> {
     match output {
         Output::Depth16 if !bytes.chunks_exact(2).all(|b| b == [0, 0] || b == [0xff, 0xff]) => Err(PRECISION),
@@ -219,6 +231,11 @@ fn validate_values(output: Output, offer: Offer, bytes: &[u8]) -> Result<(), &'s
     }
 }
 
+pub(super) fn check_sample_region(e: &Entry, plane: DsPlane, bytes: &[u8]) -> Result<(), &'static str> {
+    let offer = PIPELINES.get().ok_or(PIPELINE)?.as_ref().map_err(|&why| why)?.offer;
+    validate_values(offer.output(e.format, plane)?, offer, bytes)
+}
+
 /// Logical upload data for a full layer, or a clipped sparse unit rectangle.
 #[derive(Clone, Copy)]
 pub(super) struct Samples {
@@ -227,13 +244,21 @@ pub(super) struct Samples {
     pub rect: vk::Rect2D,
     pub offset: u64,
     pub stride: u32,
+    /// None writes every sample. A subset uses the prewarmed one-bit masks.
+    pub mask: Option<u32>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ClearRegion {
+    pub region: Rectangle,
+    pub value: u32,
 }
 
 struct Draws {
     job: Samples,
     view: vk::ImageView,
     output: Output,
-    pipes: Vec<vk::Pipeline>,
+    pipes: Vec<(u32, vk::Pipeline)>,
 }
 
 struct DeviceSource {
@@ -246,11 +271,21 @@ fn rect(width: u32, height: u32) -> vk::Rect2D {
     vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width, height } }
 }
 
-fn draws(e: &mut Entry, base: u64, job: Samples, cache: &Pipelines) -> Result<Draws, &'static str> {
+fn draws(e: &mut Entry, base: u64, job: Samples, cache: &Pipelines, values: Option<&[u8]>) -> Result<Draws, &'static str> {
     let output = cache.offer.output(e.format, job.plane)?;
-    let pipes = samples_for(cache.offer.sample_rate, e.samples).map(|sample| {
-        let key = Key { format: e.format, samples: e.samples, output, custom: e.locations, sample_mask: mask_for(cache.offer.sample_rate, e.samples, sample) };
-        cache.pipes.get(&key).copied().ok_or(PIPELINE)
+    match values {
+        Some(bytes) => validate_values(output, cache.offer, bytes)?,
+        None if output == Output::Depth16 => return Err(PRECISION),
+        None if output == Output::Depth32 => return Err(IMAGE_REFILL_DEPTH_RANGE),
+        None => {}
+    }
+    let all = (1 << e.samples) - 1;
+    let mask = job.mask.unwrap_or(all);
+    if mask == 0 || mask & !all != 0 { return Err(name::IMAGE_MSAA_SAMPLES) }
+    let sample_rate = cache.offer.sample_rate && mask == all;
+    let pipes = samples_for(sample_rate, e.samples).filter(|&i| mask & (1 << i) != 0).map(|sample| {
+        let key = Key { format: e.format, samples: e.samples, output, custom: e.locations, sample_rate, sample_mask: mask_for(sample_rate, e.samples, sample) };
+        cache.pipes.get(&key).copied().map(|p| (sample, p)).ok_or(PIPELINE)
     }).collect::<Result<_, _>>()?;
     let view = NativeImages::view_in(e, base, ViewKey {
         ty: vk::ImageViewType::TYPE_2D.as_raw(), format: e.format.as_raw(), aspect: aspect(job.plane).as_raw(),
@@ -283,12 +318,20 @@ impl NativeImages {
     /// Make each aspect independently. Missing bytes in one aspect never
     /// overwrite the independently restored aspect or the grown image's prefix.
     pub(super) fn restore_saved_depth(&mut self, io: &mut Io<'_>, p: &Plan, e: &mut Entry) {
+        if e.samples == 1 {
+            self.restore_single_sample_htile(io, p, e);
+            return;
+        }
         let mut names = BTreeSet::new();
         let mut buffers = Vec::new();
         let mut jobs = Vec::new();
         let mut device_sources = Vec::new();
         let mut device_bytes = 0u64;
         let mut written = Vec::new();
+        let mut clears = Vec::new();
+        let mut mixed_jobs = Vec::new();
+        let mut mixed_complete = Vec::new();
+        let mut metadata = MetadataCache::default();
         let guard = || {
             if !io.rec.graphics_queue() { return Err(GRAPHICS_QUEUE) }
             let cache = PIPELINES.get().ok_or(PIPELINE)?.as_ref().map_err(|&why| why)?;
@@ -301,32 +344,74 @@ impl NativeImages {
                     if !e.aspect.contains(aspect(which)) { continue }
                     let plane = p.depth_layout.ok_or(which.layout_error()).and_then(|d| d.plane(which));
                     let layout = plane.and_then(|plane| plane.raw_msaa_layout(which));
-                    let output = cache.offer.output(p.format, which);
                     for layer in p.skip_layers..p.layers {
                         let result = (|| {
                             let plane = plane?;
                             let layout = layout.as_ref().map_err(|&why| why)?;
                             let ms = layout.msaa.as_deref().ok_or(which.layout_error())?;
                             let range = plane.layer_range(layer).ok_or(which.layout_error())?;
-                            if let Some((meta, tiled_stencil)) = plane.raw_metadata(layer)? {
-                                self.expanded_depth_source(io.arena, which, meta, tiled_stencil, p.width, p.samples, layer, rect(p.width, p.height))?;
-                            }
                             io.rec.depth_pattern_check(e.image, subresource(layer), pattern, ClearEvidence::PendingUnproven)?;
+                            if !plane.is_plain() {
+                                let full = rect(p.width, p.height);
+                                let regions = self.htile_regions(io.arena, &mut metadata, plane, e.format, which,
+                                    (p.width, p.height), p.samples, layer, full)?;
+                                if regions.as_slice() != [(full, TileSource::Expanded)] {
+                                    let mut complete = true;
+                                    let mut raw = None;
+                                    for (clip, source) in regions {
+                                        let region = Rectangle { plane: which, layer, level: 0, rect: clip };
+                                        let next = match source {
+                                            TileSource::Expanded => {
+                                                let raw = raw.get_or_insert_with(|| {
+                                                    self.raw_source_check(io.arena, range)?;
+                                                    let len = usize::try_from(range.len).map_err(|_| which.layout_error())?;
+                                                    let mut bytes = Vec::new();
+                                                    bytes.try_reserve_exact(len).map_err(|_| name::IMAGE_UPLOAD)?;
+                                                    bytes.resize(len, 0);
+                                                    io.arena.read(range, &mut bytes)?;
+                                                    Ok(bytes)
+                                                });
+                                                raw.as_ref().map_err(|&e| e).and_then(|data| {
+                                                    let start = buffers.len();
+                                                    let drawn = stage_rectangle(layout, plane.range().base, range.base, data,
+                                                        region, p.samples, &mut buffers).and_then(|job| {
+                                                            draws(e, p.base, job, cache, Some(&buffers[job.offset as usize..]))
+                                                        });
+                                                    if drawn.is_err() { buffers.truncate(start) }
+                                                    mixed_jobs.push(drawn?);
+                                                    Ok(())
+                                                })
+                                            }
+                                            TileSource::Clear(value) => {
+                                                clears.push(ClearRegion { region, value });
+                                                Ok(())
+                                            }
+                                            TileSource::Unproven(why) => Err(why),
+                                        };
+                                        if let Err(why) = next {
+                                            names.insert(why);
+                                            complete = false;
+                                        }
+                                    }
+                                    if complete {
+                                        mixed_complete.push((layer, aspect(which)));
+                                    }
+                                    return Ok(None);
+                                }
+                            }
                             let stride = u32::try_from(msaaimg::plane_stride(ms.width, ms.height, ms.elem_log2)).map_err(|_| which.layout_error())?;
                             let size = stride.checked_mul(p.samples).ok_or(which.layout_error())?;
                             if io.arena.gpu_written(range) {
-                                // All possible stencil byte values are valid. Unknown D32
-                                // replacement values and D16 quantization need other proof.
-                                if which != DsPlane::Stencil {
-                                    return Err(IMAGE_REFILL_DEPTH_RANGE);
-                                }
+                                // Unknown depth codes need an exact source and route.
+                                // All possible raw stencil bytes are exact in the stencil pipeline.
+                                let job = Samples {
+                                    plane: which, layer, rect: rect(p.width, p.height), offset: device_bytes, stride, mask: None,
+                                };
+                                let draw = draws(e, p.base, job, cache, None)?;
                                 let src = self.device_source(io.arena, p.base, range)?;
                                 let words = (0..p.samples).map(|sample| ms.plane_words(sample, layer, 0, layout.slice_size))
                                     .collect::<Option<Vec<_>>>().ok_or(which.layout_error())?;
-                                let offset = device_bytes;
-                                let end = offset.checked_add(u64::from(size)).ok_or(name::IMAGE_UPLOAD)?;
-                                let job = Samples { plane: which, layer, rect: rect(p.width, p.height), offset, stride };
-                                let draw = draws(e, p.base, job, cache)?;
+                                let end = device_bytes.checked_add(u64::from(size)).ok_or(name::IMAGE_UPLOAD)?;
                                 device_sources.push(DeviceSource { src, words, draw });
                                 device_bytes = end;
                                 return Ok(None);
@@ -341,8 +426,8 @@ impl NativeImages {
                             let mut regions = Vec::new();
                             upload::detile_slice_msaa(ms, &bytes, layer, &mut buffers, &mut regions);
                             let data = &buffers[regions[0].buffer_offset as usize..];
-                            let job = Samples { plane: which, layer, rect: rect(p.width, p.height), offset: regions[0].buffer_offset, stride };
-                            let result = validate_values(output?, cache.offer, data).and_then(|()| draws(e, p.base, job, cache));
+                            let job = Samples { plane: which, layer, rect: rect(p.width, p.height), offset: regions[0].buffer_offset, stride, mask: None };
+                            let result = draws(e, p.base, job, cache, Some(data));
                             if result.is_err() { buffers.truncate(start) }
                             result.map(Some)
                         })();
@@ -353,19 +438,29 @@ impl NativeImages {
                         }
                     }
                 }
-                if !jobs.is_empty() {
-                    match self.msaa_stage(&buffers).and_then(|addr| record(io.rec, e, cache, pattern, addr, &jobs)) {
+                let full = jobs.len();
+                jobs.extend(mixed_jobs);
+                let cpu_result = if !jobs.is_empty() {
+                    match self.msaa_stage(&buffers).and_then(|addr| {
+                        record(io.rec, e, cache, pattern, addr, &jobs)
+                    }) {
                         Ok(()) => {
-                            written.extend(jobs.iter().map(|d| (d.job.layer, aspect(d.job.plane))));
+                            written.extend(jobs[..full].iter().map(|d| (d.job.layer, aspect(d.job.plane))));
+                            Ok(())
                         }
+                        Err(why) => Err(why),
+                    }
+                } else { Ok(()) };
+                if !device_sources.is_empty() {
+                    match self.restore_device_sources(io.rec, e, cache, pattern, device_sources, device_bytes) {
+                        Ok(layers) => written.extend(layers),
                         Err(why) => { names.insert(why); }
                     }
                 }
-                if !device_sources.is_empty() {
-                    match self.restore_device_sources(io.rec, e, cache, pattern, device_sources, device_bytes) {
-                        Ok(layers) => written.extend(layers.into_iter().map(|l| (l, vk::ImageAspectFlags::STENCIL))),
-                        Err(why) => { names.insert(why); }
-                    }
+                let clear_result = record_clear_regions(io.rec, e, p.base, &clears, Some(pattern));
+                match cpu_result.and(clear_result) {
+                    Ok(()) => written.extend(mixed_complete),
+                    Err(why) => { names.insert(why); }
                 }
             }
             Err(why) => { names.insert(why); }
@@ -420,7 +515,7 @@ impl NativeImages {
 
     fn restore_device_sources(
         &mut self, rec: &mut dyn Recorder, e: &Entry, cache: &Pipelines, pattern: Held, sources: Vec<DeviceSource>, bytes: u64,
-    ) -> Result<Vec<u32>, &'static str> {
+    ) -> Result<Vec<(u32, vk::ImageAspectFlags)>, &'static str> {
         let c = ctx();
         // The graphics route's queue must also be able to run the existing
         // buffer detiler. No CPU reads are used to obtain device-written values.
@@ -450,14 +545,7 @@ impl NativeImages {
         gpudetile::record(cmd, &detile)?;
         rec.buffer_use(dst, Use::Read);
         record(rec, e, cache, pattern, addr, &draws)?;
-        Ok(draws.iter().map(|d| d.job.layer).collect())
-    }
-
-    pub(super) fn expanded_depth_source(
-        &self, arena: &dyn Arena, plane: DsPlane, range: GuestRange, tiled_stencil: bool, width: u32, samples: u32, layer: u32, rect: vk::Rect2D,
-    ) -> Result<(), &'static str> {
-        self.raw_source_check(arena, range).map_err(|_| name::IMAGE_GUEST_BYTES_COMPRESSED)?;
-        sparse::depth_remap::prove_expanded(arena, plane, tiled_stencil, range, width, samples, layer, rect)
+        Ok(draws.iter().map(|d| (d.job.layer, aspect(d.job.plane))).collect())
     }
 
     pub(super) fn restore_samples_to_held(&mut self, io: &mut Io<'_>, base: u64, bytes: &[u8], jobs: &[Samples]) -> Result<(), &'static str> {
@@ -469,39 +557,97 @@ impl NativeImages {
         let mut planned = Vec::with_capacity(jobs.len());
         for &job in jobs {
             io.rec.depth_pattern_check(e.image, subresource(job.layer), pattern, ClearEvidence::PendingUnproven)?;
-            let output = cache.offer.output(e.format, job.plane)?;
             let lo = usize::try_from(job.offset).map_err(|_| name::IMAGE_UPLOAD)?;
             let len = job.stride.checked_mul(e.samples).ok_or(name::IMAGE_UPLOAD)? as usize;
             let values = bytes.get(lo..lo.checked_add(len).ok_or(name::IMAGE_UPLOAD)?).ok_or(name::IMAGE_UPLOAD)?;
-            validate_values(output, cache.offer, values)?;
-            planned.push(draws(e, base, job, cache)?);
+            planned.push(draws(e, base, job, cache, Some(values))?);
         }
         let addr = self.msaa_stage(bytes)?;
         let e = self.surfaces.get(&base).ok_or(name::IMAGE_MSAA_DEPTH)?;
         record(io.rec, e, cache, pattern, addr, &planned)
     }
+
+    pub(super) fn clear_regions_to_held(&mut self, io: &mut Io<'_>, base: u64, jobs: &[ClearRegion]) -> Result<(), &'static str> {
+        if jobs.is_empty() { return Ok(()) }
+        let e = self.surfaces.get_mut(&base).ok_or(name::IMAGE_MSAA_DEPTH)?;
+        let pattern = (e.samples > 1).then(|| selected_pattern(e, io.rec, None)).transpose()?;
+        record_clear_regions(io.rec, e, base, jobs, pattern)
+    }
 }
 
+pub(super) fn record_clear_regions(
+    rec: &mut dyn Recorder, e: &mut Entry, base: u64, jobs: &[ClearRegion], pattern: Option<Held>,
+) -> Result<(), &'static str> {
+    if jobs.is_empty() { return Ok(()) }
+    if !rec.graphics_queue() { return Err(GRAPHICS_QUEUE) }
+    let mut planned = Vec::with_capacity(jobs.len());
+    for &ClearRegion { region, value } in jobs {
+        let plane = region.plane;
+        let clear = match plane {
+            DsPlane::Depth => {
+                let depth = f32::from_bits(value);
+                if !((0.0..=1.0).contains(&depth)) || depth.is_subnormal() || value == (-0.0f32).to_bits() {
+                    return Err(IMAGE_REFILL_DEPTH_RANGE);
+                }
+                if e.format == vk::Format::D16_UNORM && !matches!(depth, 0.0 | 1.0) { return Err(PRECISION) }
+                vk::ClearDepthStencilValue { depth, stencil: 0 }
+            }
+            DsPlane::Stencil if value <= 255 => vk::ClearDepthStencilValue { depth: 0.0, stencil: value },
+            DsPlane::Stencil => return Err(name::TARGET_STENCIL),
+        };
+        if let Some(pattern) = pattern {
+            rec.depth_pattern_check(e.image, subresource(region.layer), pattern, ClearEvidence::PendingUnproven)?;
+        }
+        let view = NativeImages::view_in(e, base, ViewKey {
+            ty: vk::ImageViewType::TYPE_2D.as_raw(), format: e.format.as_raw(), aspect: aspect(plane).as_raw(),
+            comps: [0; 4], levels: (region.level, 1), layers: (region.layer, 1), purpose: Purpose::Depth, min_lod: 0,
+        })?;
+        planned.push((region, clear, view));
+    }
+    let d = &ctx().device;
+    for (region, value, view) in planned {
+        rec.image_use(e.image, e.aspect, Use::Depth { write: true });
+        let cmd = rec.graphics_utility_cmd();
+        if let Some(why) = rec.failed().or_else(|| (cmd == vk::CommandBuffer::null()).then_some(GRAPHICS_QUEUE)) {
+            return Err(why);
+        }
+        order_depth_attachments(cmd);
+        let attachment = vk::RenderingAttachmentInfo::default().image_view(view)
+            .image_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+            .load_op(vk::AttachmentLoadOp::LOAD).store_op(vk::AttachmentStoreOp::STORE);
+        let info = vk::RenderingInfo::default().render_area(region.rect).layer_count(1);
+        let info = if region.plane == DsPlane::Depth { info.depth_attachment(&attachment) } else { info.stencil_attachment(&attachment) };
+        let written = aspect(region.plane);
+        let clear = vk::ClearAttachment::default().aspect_mask(written)
+            .clear_value(vk::ClearValue { depth_stencil: value });
+        let rect = vk::ClearRect::default().rect(region.rect).layer_count(1);
+        // Vulkan vkCmdClearAttachments clears all samples in the named
+        // rectangle and aspect. LOAD/STORE protects the rest of the image.
+        unsafe {
+            d.cmd_begin_rendering(cmd, &info);
+            d.cmd_clear_attachments(cmd, &[clear], &[rect]);
+            d.cmd_end_rendering(cmd);
+        }
+        if let Some(pattern) = pattern {
+            rec.depth_image_rendered(e.image, subresource(region.layer), pattern, written);
+        }
+    }
+    Ok(())
+}
 fn record(rec: &mut dyn Recorder, e: &Entry, cache: &Pipelines, pattern: Held, addr: u64, jobs: &[Draws]) -> Result<(), &'static str> {
     let device = &ctx().device;
-    rec.image_use(e.image, e.aspect, Use::Depth { write: true });
-    let cmd = rec.graphics_utility_cmd();
-    if let Some(why) = rec.failed().or_else(|| (cmd == vk::CommandBuffer::null()).then_some(GRAPHICS_QUEUE)) {
-        return Err(why);
-    }
-    // Independent rendering instances may LOAD a range an earlier draw
-    // wrote in the same layout. Attachment order within one instance does
-    // not replace the memory dependency between instances.
-    let tests = vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS;
-    let access = vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE;
-    let order = [vk::MemoryBarrier2::default().src_stage_mask(tests)
-        .src_access_mask(vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE)
-        .dst_stage_mask(tests).dst_access_mask(access)];
-    unsafe { device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&order)) };
     let locations = LocChain::new(pattern);
     let viewport = [vk::Viewport::default().width(e.width as f32).height(e.height as f32).min_depth(0.0).max_depth(1.0)];
     for draw in jobs {
         let job = draw.job;
+        rec.image_use(e.image, e.aspect, Use::Depth { write: true });
+        let cmd = rec.graphics_utility_cmd();
+        if let Some(why) = rec.failed().or_else(|| (cmd == vk::CommandBuffer::null()).then_some(GRAPHICS_QUEUE)) {
+            return Err(why);
+        }
+        // Ordered attachment use can elide a same-layout transition. A
+        // new instance's LOAD still needs visibility of the prior STORE.
+        order_depth_attachments(cmd);
         let scissor = [job.rect];
         let attachment = vk::RenderingAttachmentInfo::default().image_view(draw.view)
             .image_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
@@ -511,17 +657,26 @@ fn record(rec: &mut dyn Recorder, e: &Entry, cache: &Pipelines, pattern: Held, a
         let bit_passes = draw.output == Output::StencilBit;
         unsafe {
             device.cmd_begin_rendering(cmd, &info);
-            if bit_passes {
+            if bit_passes && job.mask.is_none() {
                 let clear = vk::ClearAttachment::default().aspect_mask(vk::ImageAspectFlags::STENCIL)
                     .clear_value(vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: 0.0, stencil: 0 } });
                 device.cmd_clear_attachments(cmd, &[clear], &[vk::ClearRect::default().rect(job.rect).layer_count(1)]);
             }
-            for (sample, &pipeline) in draw.pipes.iter().enumerate() {
+            for &(sample, pipeline) in &draw.pipes {
                 device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
                 device.cmd_set_viewport(cmd, 0, &viewport);
                 device.cmd_set_scissor(cmd, 0, &scissor);
                 if e.locations {
                     (set_sample_locations().unwrap())(cmd, &locations.info());
+                }
+                if bit_passes && job.mask.is_some() {
+                    // Reset only the selected samples before setting bits.
+                    device.cmd_set_stencil_write_mask(cmd, vk::StencilFaceFlags::FRONT_AND_BACK, 0xff);
+                    device.cmd_set_stencil_reference(cmd, vk::StencilFaceFlags::FRONT_AND_BACK, 0);
+                    push_draw(device, cmd, cache.layout, job, addr, sample, 0);
+                }
+                if bit_passes {
+                    device.cmd_set_stencil_reference(cmd, vk::StencilFaceFlags::FRONT_AND_BACK, 0xff);
                 }
                 for &bit in stencil_passes(bit_passes) {
                     // Vulkan Stencil Test: REPLACE sets reference, writeMask selects
@@ -529,12 +684,7 @@ fn record(rec: &mut dyn Recorder, e: &Entry, cache: &Pipelines, pattern: Held, a
                     if bit_passes {
                         device.cmd_set_stencil_write_mask(cmd, vk::StencilFaceFlags::FRONT_AND_BACK, u32::from(bit));
                     }
-                    let at = addr + job.offset;
-                    let pc = [at as u32, (at >> 32) as u32, job.stride, job.rect.extent.width, job.rect.extent.height,
-                        job.rect.offset.x as u32, job.rect.offset.y as u32, sample as u32 | (u32::from(bit) << 8)];
-                    let bytes = std::slice::from_raw_parts(pc.as_ptr().cast::<u8>(), std::mem::size_of_val(&pc));
-                    device.cmd_push_constants(cmd, cache.layout, vk::ShaderStageFlags::FRAGMENT, 0, bytes);
-                    device.cmd_draw(cmd, 3, 1, 0, 0);
+                    push_draw(device, cmd, cache.layout, job, addr, sample, bit);
                 }
             }
             device.cmd_end_rendering(cmd);
@@ -544,6 +694,24 @@ fn record(rec: &mut dyn Recorder, e: &Entry, cache: &Pipelines, pattern: Held, a
     Ok(())
 }
 
+unsafe fn push_draw(device: &ash::Device, cmd: vk::CommandBuffer, layout: vk::PipelineLayout, job: Samples, addr: u64, sample: u32, bit: u8) {
+    let at = addr + job.offset;
+    let pc = [at as u32, (at >> 32) as u32, job.stride, job.rect.extent.width, job.rect.extent.height,
+        job.rect.offset.x as u32, job.rect.offset.y as u32, sample | (u32::from(bit) << 8)];
+    let bytes = std::slice::from_raw_parts(pc.as_ptr().cast::<u8>(), std::mem::size_of_val(&pc));
+    device.cmd_push_constants(cmd, layout, vk::ShaderStageFlags::FRAGMENT, 0, bytes);
+    device.cmd_draw(cmd, 3, 1, 0, 0);
+}
+
+fn order_depth_attachments(cmd: vk::CommandBuffer) {
+    let tests = vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS;
+    let access = vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE;
+    let order = [vk::MemoryBarrier2::default().src_stage_mask(tests)
+        .src_access_mask(vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE)
+        .dst_stage_mask(tests).dst_access_mask(access)];
+    unsafe { ctx().device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&order)) };
+}
+
 fn stencil_passes(fallback: bool) -> &'static [u8] {
     if fallback { &[1, 2, 4, 8, 16, 32, 64, 128] } else { &[0] }
 }
@@ -551,6 +719,16 @@ fn stencil_passes(fallback: bool) -> &'static [u8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn depthslice8_d16_float_export_admits_only_exact_endpoints() {
+        let offer = Offer::enabled(&crate::gpu::offer::Report::default(), true);
+        for code in 0..=u16::MAX {
+            let bytes = code.to_le_bytes();
+            assert_eq!(validate_values(Output::Depth16, offer, &bytes),
+                if matches!(code, 0 | u16::MAX) { Ok(()) } else { Err(PRECISION) });
+        }
+    }
 
     #[test]
     fn depthslice7_device_routes() {

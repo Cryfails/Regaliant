@@ -263,6 +263,7 @@ pub(in crate::gpu::native_frame) struct HtileLayout {
     pub(super) base: u64,
     pub(super) pipe_aligned: bool,
     pub(super) stencil_disabled: bool,
+    pub(super) vrs_encoding: u8,
 }
 
 pub(in crate::gpu::native_frame) fn htile_layout(regs: &Regs, sinfo: u32) -> HtileLayout {
@@ -270,6 +271,7 @@ pub(in crate::gpu::native_frame) fn htile_layout(regs: &Regs, sinfo: u32) -> Hti
         base: htile_base(regs),
         pipe_aligned: ctx_reg(regs, 0x28ABC) & (1 << 18) != 0,
         stencil_disabled: htile_stencil_disabled(sinfo),
+        vrs_encoding: ((ctx_reg(regs, 0x28ABC) >> 19) & 3) as u8,
     }
 }
 
@@ -292,6 +294,8 @@ impl MetaBind {
                 base: self.base,
                 pipe_aligned: self.pipe_aligned,
                 stencil_disabled: tile_stencil_disabled,
+                // htile_bind supplies a size only for non-VRS metadata.
+                vrs_encoding: if self.size.is_ok() { 0 } else { u8::MAX },
             }),
             MetaKind::Dcc { .. } => None,
         }
@@ -427,10 +431,10 @@ pub(super) fn dcc_bind(regs: &Regs, slot: u32, t: &TargetSpec) -> MetaBind {
 /// The depth target's HTILE (DB_HTILE_DATA_BASE and its high bits, DB_HTILE_SURFACE.PIPE_ALIGNED, DB_DEPTH_CLEAR,
 /// DB_STENCIL_CLEAR, DB_STENCIL_INFO.TILE_STENCIL_DISABLE; Mesa gfx103.json).
 pub(super) fn htile_bind(regs: &Regs, t: &TargetSpec) -> MetaBind {
-    let HtileLayout { base, pipe_aligned, stencil_disabled } = htile_layout(regs, ctx_reg(regs, 0x28044));
+    let HtileLayout { base, pipe_aligned, stencil_disabled, vrs_encoding } = htile_layout(regs, ctx_reg(regs, 0x28044));
     // Mesa gfx103.json: DB_HTILE_SURFACE.VRS_HTILE_ENCODING selects a
     // metadata representation independent of the pipe alignment bit.
-    let size = if ctx_reg(regs, 0x28ABC) & (3 << 19) != 0 {
+    let size = if vrs_encoding != 0 {
         Err(metaclear::name::EXTENT_UNPROVEN)
     } else {
         depth_layout::htile_stride(t, pipe_aligned)

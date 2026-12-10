@@ -335,7 +335,7 @@ impl NativeImages {
                 locations: ms.is_some() && p.locations,
                 msaa_storage: ms.is_some_and(|m| m.usage.contains(vk::ImageUsageFlags::STORAGE)),
             };
-        if depth && p.samples > 1 {
+        if depth && (p.samples > 1 || (entry.metadata && p.depth_layout.is_some_and(|p| !p.depth.is_plain()))) {
             self.restore_saved_depth(io, p, &mut entry);
         }
         // A multisampled image's first planes go in through the engine's own kernel (`msaaimg`), once the image has its entry (its storage view).
@@ -461,7 +461,8 @@ impl NativeImages {
         let mut stencil_regions: Vec<Region> = Vec::new();
         let stencil_open = p.stencil_hole && stencil.is_none();
         if let Some(t) = stencil {
-            upload_saved_layers_in(t.texels, 0..=0, p.skip_layers..p.layers, mask.map(sparse::units::LevelMask::stencil_mask), &mut staging, &mut stencil_regions);
+            let (first, last) = p.view.as_ref().map_or((0, p.levels - 1), |v| (v.base_level, v.last_level));
+            upload_saved_layers_in(t.texels, first..=last, p.skip_layers..p.layers, mask.map(sparse::units::LevelMask::stencil_mask), &mut staging, &mut stencil_regions);
         }
         if stencil_open {
             names.insert(name::TARGET_STENCIL.to_string());

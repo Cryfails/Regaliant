@@ -161,7 +161,8 @@ fn fragment_module(output: Output, sample_rate: bool, signed_zero: bool, denorm:
     };
     let row = b.i_mul(u32t, None, y, width)?;
     let pixel = b.i_add(u32t, None, row, x)?;
-    let bytes = b.constant_bit32(u32t, match output { Output::Depth16 => 2, Output::Depth32 => 4, _ => 1 });
+    let half = output == Output::Depth16;
+    let bytes = b.constant_bit32(u32t, if half { 2 } else if output == Output::Depth32 { 4 } else { 1 });
     let pixel = b.i_mul(u32t, None, pixel, bytes)?;
     let plane = b.i_mul(u32t, None, s, stride)?;
     let offset = b.i_add(u32t, None, plane, pixel)?;
@@ -179,7 +180,7 @@ fn fragment_module(output: Output, sample_rate: bool, signed_zero: bool, denorm:
     } else {
         let byte = b.bitwise_and(u32t, None, offset, k3)?;
         let shift = b.i_mul(u32t, None, byte, k8)?;
-        let count = b.constant_bit32(u32t, if output == Output::Depth16 { 16 } else { 8 });
+        let count = b.constant_bit32(u32t, if half { 16 } else { 8 });
         b.bit_field_u_extract(u32t, None, word, shift, count)?
     };
     match output {
@@ -202,8 +203,10 @@ fn fragment_module(output: Output, sample_rate: bool, signed_zero: bool, denorm:
         }
         Output::StencilBit => {
             let bit = b.shift_right_logical(u32t, None, sample_and_bit, k8)?;
-            let bit = b.bitwise_and(u32t, None, word, bit)?;
-            let set = b.i_not_equal(boolt, None, bit, zero)?;
+            let reset = b.i_equal(boolt, None, bit, zero)?;
+            let masked = b.bitwise_and(u32t, None, word, bit)?;
+            let set = b.i_not_equal(boolt, None, masked, zero)?;
+            let set = b.logical_or(boolt, None, set, reset)?;
             let (discard, keep) = (b.id(), b.id());
             b.selection_merge(keep, SelectionControl::NONE)?;
             b.branch_conditional(set, keep, discard, [])?;
@@ -237,6 +240,15 @@ fn fragment_module(output: Output, sample_rate: bool, signed_zero: bool, denorm:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn depthslice8_stencil_masked_reset_draw_reads_the_pushed_sample() {
+        use spirv::Op;
+        let module = rspirv::dr::load_words(fragment(Output::StencilBit, false, false, false)).unwrap();
+        assert!(!module.capabilities.iter().any(|i| i.operands == [Operand::Capability(Capability::SampleRateShading)]));
+        assert!(module.all_inst_iter().any(|i| i.class.opcode == Op::BitwiseAnd));
+        assert!(module.all_inst_iter().any(|i| i.class.opcode == Op::LogicalOr));
+    }
 
     #[test]
     fn depthslice7_shader_routes() {

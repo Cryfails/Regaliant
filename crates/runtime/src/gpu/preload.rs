@@ -1,20 +1,34 @@
-//! The startup shader preload (2026-11-28): before the title starts, the pipelines the store
-//! holds binaries for (those recent sessions used, `pipeuse`, first) are made live on many
-//! threads, while the window shows "Preparing shaders" with a count. A player's sessions made 3,200-5,200
-//! stored pipelines at their first use in play (each a first-use miss on a command processor)
-//! and compiled up to 462 mid-play; the precompile at the session's start only stores
-//! (`precompile::early`), so a stored pipeline became live at its first draw or dispatch.
+//! The shader preload (2026-11-28, remade 2026-12-10): the pipelines the store holds binaries
+//! for (the jobs recent sessions learned, by learned rank) are made live on many threads, while
+//! the window shows "Preparing shaders" with a count, before the title starts; and again at every
+//! level load, off the frame. A player's sessions made 3,200-5,200 stored pipelines at their first
+//! use in play (each a first-use miss on a command processor) and compiled up to 462 mid-play; the
+//! precompile at the session's start only stores (`precompile::early`), so a stored pipeline became
+//! live at its first draw or dispatch.
 //!
-//! Two phases: 1 translates the learned jobs (the translation cache serves them) and keeps the
-//! keys whose binaries are stored; 2 makes the best of those live, the recent ones first (the
-//! latest session first), then the rest by learned order, up to a cap (`cap`). What the cap or
-//! the time cap leaves is made live after the first flip on 2 low-priority `gpu-prep-preload-bg`
-//! threads (`background`) while the pipeline budget and the memory allow. They are kept unused
-//! until their first draw or dispatch, and no eviction takes them before it (`exec::PRELOADED`). `DS_STARTUP_PRELOAD=0`
-//! skips all of it. The window closing, a time cap (`DS_STARTUP_PRELOAD_SECS`, 90), a lost
-//! device or 64 failures in a row end it early; a refused binary is compiled and counted.
+//! One pass per job (`process_job`): its translations are loaded from the translation cache and
+//! each pipeline whose binaries are stored is made live the moment its translation is loaded, not
+//! after every translation (two steps: the first ran 92-102 s over 11,039 jobs and hit the fixed
+//! 90 s cap, the second made none of the 4,100-4,700 stored pipelines, lw-t8 of 2026-12-10). The
+//! threads are sized from the CPUs the process may run on (`GetProcessAffinityMask`: 6 of the
+//! machine's 20 in the live waves, which sized 20 threads from `available_parallelism`), the time
+//! cap from the number of jobs the pass has (`time_cap_secs`), and the memory guard from this
+//! process's own commit against what the machine can give (`headroom`), not a quarter of the
+//! machine's memory kept free (a game and its guest memory hold that on their own: the background
+//! made 0, 64 and 85 pipelines). What the cap, the time cap or the guard leaves is made live after
+//! the first flip on low-priority `gpu-prep-preload-bg` threads (`background`), and again at each
+//! level load the title announces (`level_load`: the jobs not done yet, the pipelines the cap
+//! left), while the pipeline budget and the memory allow. A made pipeline is kept unused until
+//! its first draw or dispatch, and no eviction takes it before it (`exec::PRELOADED`).
+//! `DS_STARTUP_PRELOAD=0` skips all of it (`DS_LEVEL_PRELOAD=0` only the level loads). The window
+//! closing, a time cap (`DS_STARTUP_PRELOAD_SECS`), a lost device or 64 failures in a row end it
+//! early; a refused binary is compiled and counted. Nothing of it runs in a frame: a level load's
+//! cost is the background threads' CPU, at the lowest priority, raised while a command processor
+//! waits for a pipeline they make (`precompile::boost`).
 
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::Relaxed};
+use std::collections::HashSet;
+use parking_lot::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use super::exec::Preloaded;
@@ -63,22 +77,63 @@ fn each() -> u64 {
     if super::vk::ctx().pbin.is_some() { 2_914_877 } else { 500_000 }
 }
 
-/// (total, available) physical memory in bytes.
-fn memory() -> (u64, u64) {
-    let mut st: windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
-    st.dwLength = std::mem::size_of::<windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX>() as u32;
-    if unsafe { windows_sys::Win32::System::SystemInformation::GlobalMemoryStatusEx(&mut st) } != 0 { (st.ullTotalPhys, st.ullAvailPhys) } else { (16 << 30, 4 << 30) }
+/// How the machine's memory stands, and what this process holds of it.
+#[derive(Clone, Copy)]
+pub(crate) struct Mem {
+    /// Physical memory of the machine.
+    pub total: u64,
+    /// Physical memory free or in the standby lists (`ullAvailPhys`).
+    pub avail: u64,
+    /// What this process can still commit (`ullAvailPageFile`: "the maximum amount of memory the
+    /// current process can commit", MEMORYSTATUSEX; at most the machine's available commit).
+    pub avail_commit: u64,
+    /// What this process has committed (`PrivateUsage`, `GetProcessMemoryInfo`).
+    pub process: u64,
 }
 
-/// One more pipeline may be made while at least a quarter of the physical memory stays free after it.
+/// The process's committed private bytes (0 when the call fails).
+fn process_commit() -> u64 {
+    use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut c: PROCESS_MEMORY_COUNTERS_EX = unsafe { std::mem::zeroed() };
+    c.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+    let ok = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut c as *mut PROCESS_MEMORY_COUNTERS_EX as *mut PROCESS_MEMORY_COUNTERS, c.cb) };
+    if ok == 0 { 0 } else { c.PrivateUsage as u64 }
+}
+
+fn mem_now() -> Mem {
+    let mut st: windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    st.dwLength = std::mem::size_of::<windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX>() as u32;
+    let process = process_commit();
+    if unsafe { windows_sys::Win32::System::SystemInformation::GlobalMemoryStatusEx(&mut st) } != 0 {
+        Mem { total: st.ullTotalPhys, avail: st.ullAvailPhys, avail_commit: st.ullAvailPageFile, process }
+    } else {
+        Mem { total: 16 << 30, avail: 4 << 30, avail_commit: 4 << 30, process }
+    }
+}
+
+/// The bytes this process may still add: what the machine can give it (physical memory free and
+/// commit available, less a reserve of a sixteenth of the machine's memory, 1 to 4 GiB, left to the
+/// rest of the system), and what its own commit leaves of the machine's physical memory less that
+/// reserve (a process committing past the machine's memory pages against itself). The earlier
+/// rule kept a quarter of the machine's memory free whatever held it: the title's own memory
+/// alone left 21 GiB free of 64 GiB, under the 16 GiB quarter plus one pipeline after the first
+/// few, and the background made 0, 64 and 85 of 4,100-4,700.
+pub(crate) fn headroom(m: &Mem) -> u64 {
+    let reserve = (m.total / 16).clamp(1 << 30, 4 << 30);
+    let machine = m.avail.min(m.avail_commit).saturating_sub(reserve);
+    let own = m.total.saturating_sub(reserve).saturating_sub(m.process);
+    machine.min(own)
+}
+
+/// One more pipeline may be made while the machine can give this process its memory.
 fn memory_allows() -> bool {
-    let (total, avail) = memory();
-    avail >= total / 4 + each()
+    headroom(&mem_now()) >= each()
 }
 
 /// The most pipelines the gate makes live, and why: `DS_STARTUP_PRELOAD_MAX` if set; else the
 /// smaller of `DS_STARTUP_PRELOAD_CAP_SHARE` percent (default 100) of the pipeline budget
-/// (`exec::pipe_budget`) and what fits while a quarter of the physical memory stays free.
+/// (`exec::pipe_budget`) and what fits in the memory the machine can give this process (`headroom`).
 fn cap() -> (usize, String) {
     if let Some(n) = env_u64("DS_STARTUP_PRELOAD_MAX") {
         return (n as usize, "DS_STARTUP_PRELOAD_MAX".into());
@@ -86,13 +141,58 @@ fn cap() -> (usize, String) {
     let share = env_u64("DS_STARTUP_PRELOAD_CAP_SHARE").unwrap_or(100);
     let budget = super::exec::pipe_budget();
     let by_budget = (budget as u64 * share / 100) as usize;
-    let (total, avail) = memory();
-    let by_mem = (avail.saturating_sub(total / 4) / each()) as usize;
-    let why = if by_mem < by_budget { format!("free memory: {} MiB free of {} MiB, a quarter kept free", avail >> 20, total >> 20) } else { format!("{share}% of the pipeline budget {budget}") };
+    let m = mem_now();
+    let by_mem = (headroom(&m) / each()) as usize;
+    let why = if by_mem < by_budget {
+        format!("memory: {} MiB free of {} MiB, this process holds {} MiB", m.avail >> 20, m.total >> 20, m.process >> 20)
+    } else {
+        format!("{share}% of the pipeline budget {budget}")
+    };
     (by_budget.min(by_mem), why)
 }
 
-/// What a phase-2 thread did.
+/// The logical CPUs of a process affinity mask (0 when the mask is unknown: `parallelism`, what the
+/// system reports, stands in).
+pub(crate) fn cpus_of(process_mask: usize, parallelism: usize) -> usize {
+    match process_mask.count_ones() as usize {
+        0 => parallelism.max(1),
+        n => n,
+    }
+}
+
+/// The logical CPUs this process may run on (`GetProcessAffinityMask`, processor group 0). The
+/// launcher pins the title to a few (6 of 20 in the live waves, 2026-12-10), where
+/// `available_parallelism` reported the machine's.
+fn process_cpus() -> usize {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask};
+    let (mut process, mut system) = (0usize, 0usize);
+    let ok = unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut process, &mut system) } != 0;
+    cpus_of(if ok { process } else { 0 }, std::thread::available_parallelism().map_or(4, |n| n.get()))
+}
+
+/// The gate's threads for `cpus` CPUs: two fewer (the present thread and the title's host), 2 to 20.
+pub(crate) fn gate_threads(cpus: usize) -> usize {
+    cpus.saturating_sub(2).clamp(2, 20)
+}
+
+/// The background workers' threads (after the first flip and at level loads, the title running on
+/// the other CPUs) for `cpus` CPUs: a third of them, 1 to 6.
+pub(crate) fn level_threads(cpus: usize) -> usize {
+    (cpus / 3).clamp(1, 6)
+}
+
+/// CPU milliseconds one learned job takes to translate from the cache and make its pipelines:
+/// the first step of lw-t8 (2026-12-10) loaded 11,039 jobs' translations in about 92 s on the 6
+/// CPUs the process had (50 ms of CPU a job), the pipelines of a warm store 1.3 ms each; doubled.
+const JOB_MS: u64 = 100;
+
+/// The time cap, in seconds, of a pass over `jobs` jobs on `threads` threads: the pass's work
+/// at `JOB_MS` a job, 30 s at least and 15 minutes at most (`DS_STARTUP_PRELOAD_SECS` sets it).
+pub(crate) fn time_cap_secs(jobs: usize, threads: usize) -> u64 {
+    (jobs as u64 * JOB_MS / threads.max(1) as u64 / 1000 + 1).clamp(30, 900)
+}
+
+/// What a thread of a pass did.
 #[derive(Default)]
 struct Stats {
     made: [u64; 2],
@@ -180,6 +280,108 @@ fn frame(phase: &str, done: u64, total: u64, t0: Instant) {
     super::vk::present::present(super::vk::present::Source::Pixels { data, width: fw, height: fh });
 }
 
+/// Jobs of this process whose pass is over (resolved, their pipelines made or handed to `LEFT`),
+/// by `PreJob::id`: a later pass (`level_load`) takes the jobs not in it.
+static DONE: Mutex<Option<HashSet<(u8, u64)>>> = Mutex::new(None);
+/// Pipelines found (kind, key): one of each is made.
+static SEEN: Mutex<Option<HashSet<(char, u64)>>> = Mutex::new(None);
+/// Pipelines found with stored binaries that the cap or the guard did not let be made; the
+/// background and the level loads make them.
+static LEFT: Mutex<Vec<Cand>> = Mutex::new(Vec::new());
+/// [pipelines found with stored binaries, of them used by a recent session, jobs resolved].
+static FOUND: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Background threads running (`background`); a level load starts none while they do.
+static BG_RUNNING: AtomicUsize = AtomicUsize::new(0);
+/// A level load's pass is being set up or running its listing.
+static LEVEL_PASS: AtomicBool = AtomicBool::new(false);
+
+/// Whether this is the first sight of the pipeline; false: another job found it already.
+fn first_seen(kind: char, key: u64) -> bool {
+    SEEN.lock().get_or_insert_with(HashSet::new).insert((kind, key))
+}
+
+/// Notes a job's pass as over.
+fn mark_done(id: (u8, u64)) {
+    DONE.lock().get_or_insert_with(HashSet::new).insert(id);
+}
+
+/// The items whose id is not in `done` (a level load's jobs: those no pass has made yet).
+pub(crate) fn undone<T>(items: Vec<T>, id: impl Fn(&T) -> (u8, u64), done: &HashSet<(u8, u64)>) -> Vec<T> {
+    items.into_iter().filter(|x| !done.contains(&id(x))).collect()
+}
+
+/// Runs a job's pass: `resolve` hands each pipeline to its callback as its translation is loaded
+/// and `each` makes it there and then, before the next translation is loaded. `each` false: it
+/// did not make this one or asks to stop (the cap, the guard, the driver failing); the rest of the
+/// job's pipelines are still handed to it, which keeps them (`LEFT`). Returns whether every `each`
+/// said true.
+pub(crate) fn drive<J: ?Sized, C>(job: &J, resolve: impl FnOnce(&J, &mut dyn FnMut(C)), mut each: impl FnMut(C) -> bool) -> bool {
+    let mut go = true;
+    resolve(job, &mut |c| {
+        if !each(c) {
+            go = false;
+        }
+    });
+    go
+}
+
+/// Makes one candidate live; false when the driver failed 64 in a row.
+fn make_one(x: &Cand, st: &mut Stats, background: bool) -> bool {
+    match super::exec::preload(&x.item, background) {
+        Preloaded::Made => {
+            st.made[(x.kind == 'g') as usize] += 1;
+            st.streak = 0;
+        }
+        Preloaded::Had => {
+            st.had += 1;
+            st.streak = 0;
+        }
+        Preloaded::Skipped => st.skipped += 1,
+        Preloaded::Failed(e) => {
+            static LOGGED: AtomicUsize = AtomicUsize::new(0);
+            st.failed += 1;
+            st.streak += 1;
+            if LOGGED.fetch_add(1, Relaxed) < 8 {
+                crate::warn!("preload: {}{:016x} failed: {e}", x.kind, x.key);
+            }
+        }
+    }
+    st.streak < 64
+}
+
+/// One job's pass: each pipeline of its translations whose binaries are stored is made at once if
+/// `permit` allows (it is asked before each), else kept in `LEFT`. Returns false when `permit`
+/// refused or the driver kept failing: the thread stops.
+fn process_job(j: &PreJob, st: &mut Stats, permit: &dyn Fn() -> bool, background: bool) -> bool {
+    FOUND[2].fetch_add(1, Relaxed);
+    drive(
+        j,
+        |j, out| super::precompile::preload_resolve(j, &mut |c: Cand| out(c)),
+        |c: Cand| {
+            if !first_seen(c.kind, c.key) {
+                return true;
+            }
+            FOUND[0].fetch_add(1, Relaxed);
+            FOUND[1].fetch_add(c.last_session.is_some() as u64, Relaxed);
+            if !permit() {
+                LEFT.lock().push(c);
+                return false;
+            }
+            make_one(&c, st, background)
+        },
+    )
+}
+
+/// Pipelines left for the number of slots the gate may still use.
+struct Slots(AtomicUsize);
+
+impl Slots {
+    /// Takes a slot; false when none is left.
+    fn take(&self) -> bool {
+        self.0.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok()
+    }
+}
+
 /// Makes the pipelines live (see the module's text); returns when done, stopped or timed out.
 pub fn run() {
     struct Off;
@@ -193,58 +395,28 @@ pub fn run() {
     let _off = Off;
     // (The usage file is read once, before the threads.)
     let recent = super::pipeuse::recent_count();
-    let threads = env_u64("DS_STARTUP_PRELOAD_THREADS").map_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(2).clamp(2, 20), |n| (n as usize).clamp(1, 64));
-    let ((cap, cap_why), secs) = (cap(), env_u64("DS_STARTUP_PRELOAD_SECS").unwrap_or(90));
-    let deadline = t0 + Duration::from_secs(secs);
+    let cpus = process_cpus();
+    let threads = env_u64("DS_STARTUP_PRELOAD_THREADS").map_or_else(|| gate_threads(cpus), |n| (n as usize).clamp(1, 64));
     let jobs: Vec<PreJob> = super::precompile::preload_jobs();
-    // Phase 1: translate, keep the keys a recent session used whose binaries are stored.
-    let (found, _) = par_each(threads, &jobs, "step 1/2", t0, deadline, |j, out: &mut Vec<Cand>| {
-        super::precompile::preload_resolve(j, out);
-        true
+    let (cap, cap_why) = cap();
+    let (secs, secs_why) = match env_u64("DS_STARTUP_PRELOAD_SECS") {
+        Some(n) => (n, "DS_STARTUP_PRELOAD_SECS".to_string()),
+        None => (time_cap_secs(jobs.len(), threads), format!("{} jobs on {threads} threads", jobs.len())),
+    };
+    let deadline = t0 + Duration::from_secs(secs);
+    let refused0 = super::pcache::pb_refused();
+    // One pass: each job's translations loaded, each pipeline made as its translation is loaded.
+    let slots = Slots(AtomicUsize::new(cap));
+    let (results, taken): (Vec<Stats>, usize) = par_each(threads, &jobs, "pipelines", t0, deadline, |j: &PreJob, st: &mut Stats| {
+        let go = process_job(j, st, &|| slots.take(), false);
+        mark_done(j.id());
+        if st.streak >= 64 {
+            stop(4);
+            return false;
+        }
+        go
     });
     let p1 = t0.elapsed();
-    // The latest session's first, then by learned rank; one of each key; at most `cap`.
-    let mut c: Vec<Cand> = found.into_iter().flatten().collect();
-    c.sort_by_key(|x| (std::cmp::Reverse(x.last_session), x.rank));
-    let mut seen = std::collections::HashSet::new();
-    c.retain(|x| seen.insert((x.kind, x.key)));
-    let stored = c.len();
-    let recent_stored = c.iter().filter(|x| x.last_session.is_some()).count();
-    let gate_n = c.len().min(cap);
-    // Phase 2: make them live.
-    let refused0 = super::pcache::pb_refused();
-    let t1 = Instant::now();
-    let (results, taken): (Vec<Stats>, usize) = if STOP.load(Relaxed) {
-        (Vec::new(), 0)
-    } else {
-        par_each(threads, &c[..gate_n], "step 2/2", t0, deadline, |x: &Cand, st: &mut Stats| {
-            match super::exec::preload(&x.item, false) {
-                Preloaded::Made => {
-                    st.made[(x.kind == 'g') as usize] += 1;
-                    st.streak = 0;
-                }
-                Preloaded::Had => {
-                    st.had += 1;
-                    st.streak = 0;
-                }
-                Preloaded::Skipped => st.skipped += 1,
-                Preloaded::Failed(e) => {
-                    static LOGGED: AtomicUsize = AtomicUsize::new(0);
-                    st.failed += 1;
-                    st.streak += 1;
-                    if LOGGED.fetch_add(1, Relaxed) < 8 {
-                        crate::warn!("startup preload: {}{:016x} failed: {e}", x.kind, x.key);
-                    }
-                }
-            }
-            if st.streak >= 64 {
-                stop(4);
-                return false;
-            }
-            true
-        })
-    };
-    let p2 = t1.elapsed();
     let mut t = Stats::default();
     for r in &results {
         t.made[0] += r.made[0];
@@ -260,12 +432,16 @@ pub fn run() {
         4 => ", stopped: the driver kept failing",
         _ => "",
     };
+    let left = LEFT.lock().len();
     crate::info!(
-        "startup preload: {} pipelines made live ({} compute, {} graphics) of {stored} with stored binaries, {recent_stored} of them used recently ({} learned jobs looked at, {} of them skipped: no code, {recent} keys used recently, {} of those pipelines found through their translation-independent id only, cap {cap}: {cap_why}); {} live already, {} left out (crashed.txt), {} failed, {} binaries refused and compiled; phase 1 {} ms, phase 2 {} ms, {threads} threads{why}; gate ended at process time {:.0} ms",
+        "startup preload: {} pipelines made live ({} compute, {} graphics) of {} found with stored binaries, {} of them used recently ({} learned jobs, {} resolved of {taken} taken, {} of them skipped: no code, {recent} keys used recently, {} of those pipelines found through their translation-independent id only, count cap {cap}: {cap_why}); {} live already, {} left out (crashed.txt), {} failed, {} binaries refused and compiled, {left} kept for the background; {} ms on {threads} threads of the {cpus} CPUs of the process, time cap {secs} s ({secs_why}){why}; gate ended at process time {:.0} ms",
         t.made[0] + t.made[1],
         t.made[0],
         t.made[1],
+        FOUND[0].load(Relaxed),
+        FOUND[1].load(Relaxed),
         jobs.len(),
+        FOUND[2].load(Relaxed),
         super::precompile::preload_no_code(),
         super::pipeuse::found_by_id(),
         t.had,
@@ -273,35 +449,99 @@ pub fn run() {
         t.failed,
         super::pcache::pb_refused() - refused0,
         p1.as_millis(),
-        p2.as_millis(),
         crate::log::elapsed_ms()
     );
-    // What the cap or the time cap left goes on in the background after the first flip.
-    if matches!(WHY.load(Relaxed), 0 | 2) && !c.is_empty() {
-        c.drain(..taken.min(gate_n));
-        if !c.is_empty() {
-            background(c);
+    // What the cap, the time cap or the guard left goes on in the background after the first flip.
+    if matches!(WHY.load(Relaxed), 0 | 2) {
+        let work = remaining(jobs);
+        if !work.is_empty() {
+            background(work, "startup preload");
         }
     }
 }
 
-/// Makes the candidates the gate left live on 2 low-priority threads, after the first flip,
-/// while the pipeline budget and the memory (a quarter kept free) allow and the window is open.
-fn background(c: Vec<Cand>) {
-    use std::sync::atomic::AtomicU64;
+/// What a background or level pass has to make: the pipelines kept, then the jobs no pass has done.
+fn remaining(jobs: Vec<PreJob>) -> Vec<Work> {
+    let mut w: Vec<Work> = LEFT.lock().drain(..).map(Work::Cand).collect();
+    let done = DONE.lock();
+    let empty = HashSet::new();
+    w.extend(undone(jobs, |j| j.id(), done.as_ref().unwrap_or(&empty)).into_iter().map(Work::Job));
+    w
+}
+
+/// An item of a background pass.
+enum Work {
+    Cand(Cand),
+    Job(PreJob),
+}
+
+/// The title announced a level load (`fs::console_write`, "Loading world"): the pipelines no pass
+/// has made yet are made live on the background threads, at the lowest priority, while the pipeline
+/// budget and the memory allow. Nothing is made while an earlier pass still runs; a pass listing
+/// finds the jobs learned since (a growing store) as well. Never in the frame: the caller's cost
+/// is two atomic loads, a thread starts only when a pass may run, and its listing is a sort of the
+/// learned jobs (11,039 at most today) once per level load.
+pub fn level_load() {
+    if BG_RUNNING.load(Relaxed) > 0 || LEVEL_PASS.load(Relaxed) || skip_reason(false).is_some() || std::env::var("DS_LEVEL_PRELOAD").ok().as_deref().map(str::trim) == Some("0") {
+        return;
+    }
+    if LEVEL_PASS.swap(true, Relaxed) {
+        return;
+    }
+    let r = std::thread::Builder::new().name("gpu-prep-preload-lv".into()).spawn(|| {
+        crate::log::set_thread_name("gpu-prep-preload-lv");
+        let work = remaining(super::precompile::preload_jobs());
+        if work.is_empty() {
+            crate::info!("level load preload: nothing left to make");
+        } else {
+            background(work, "level load preload");
+        }
+        LEVEL_PASS.store(false, Relaxed);
+    });
+    if let Err(e) = r {
+        LEVEL_PASS.store(false, Relaxed);
+        crate::warn!("level load preload: no thread: {e}");
+    }
+}
+
+/// Why a background thread should stop now: the window closed, shutdown, the device lost, the
+/// pipeline budget reached, or the memory the machine can give this process used up.
+fn bg_stop(budget: usize) -> Option<&'static str> {
+    if super::vk::window::CLOSED.load(Relaxed) {
+        Some("the window closed")
+    } else if super::shutting_down() {
+        Some("shutdown")
+    } else if super::exec::DEVICE_LOST.load(Relaxed) {
+        Some("the device was lost")
+    } else if super::exec::live_pipes() >= budget {
+        Some("the pipeline budget was reached")
+    } else if !memory_allows() {
+        Some("the machine could give no more memory")
+    } else {
+        None
+    }
+}
+
+/// Makes `work` live on low-priority threads (`level_threads` of the process's CPUs), after the
+/// first flip, while the pipeline budget and the memory allow and the window is open. Returns once
+/// the threads run.
+fn background(work: Vec<Work>, label: &str) {
+    use std::cell::Cell;
     use std::sync::Arc;
-    let left = c.len();
-    let items = Arc::new(c);
+    let left = work.len();
+    let items = Arc::new(work);
     let next = Arc::new(AtomicUsize::new(0));
     // made, failed, threads running, the longest thread's ms
     let totals = Arc::new([AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)]);
-    const N: usize = 2;
-    totals[2].store(N as u64, Relaxed);
-    let budget = super::exec::pipe_budget();
-    crate::info!("startup preload: {left} more pipelines with stored binaries go on in the background after the first flip ({N} threads gpu-prep-preload-bg, budget {budget})");
-    for n in 0..N {
+    let (cpus, budget) = (process_cpus(), super::exec::pipe_budget());
+    let n_threads = level_threads(cpus);
+    totals[2].store(n_threads as u64, Relaxed);
+    BG_RUNNING.fetch_add(n_threads, Relaxed);
+    crate::info!("{label}: {left} more items (pipelines and jobs) go on in the background ({n_threads} threads gpu-prep-preload-bg of the {cpus} CPUs of the process, budget {budget}, {} MiB the machine can give)", headroom(&mem_now()) >> 20);
+    for n in 0..n_threads {
         let (items, next, totals_t) = (items.clone(), next.clone(), totals.clone());
         let name = format!("gpu-prep-preload-bg{n}");
+        let label_t = label.to_string();
         let r = std::thread::Builder::new().name(name.clone()).stack_size(8 << 20).spawn(move || {
             crate::log::set_thread_name(&name);
             // (Lowest priority, raised while a command processor waits for a pipeline it makes:
@@ -312,44 +552,39 @@ fn background(c: Vec<Cand>) {
                 std::thread::sleep(Duration::from_millis(50));
             }
             let t = Instant::now();
-            let (mut made, mut failed, mut streak, mut had, mut seen) = (0u64, 0u64, 0u32, 0u64, 0u32);
+            let mut st = Stats::default();
             let why = loop {
-                if super::vk::window::CLOSED.load(Relaxed) {
-                    break "the window closed";
+                if let Some(w) = bg_stop(budget) {
+                    break w;
                 }
-                if super::shutting_down() {
-                    break "shutdown";
-                }
-                if super::exec::DEVICE_LOST.load(Relaxed) {
-                    break "the device was lost";
-                }
-                if super::exec::live_pipes() >= budget {
-                    break "the pipeline budget was reached";
-                }
-                if seen % 32 == 0 && !memory_allows() {
-                    break "a quarter of the memory would not stay free";
-                }
-                seen += 1;
                 let i = next.fetch_add(1, Relaxed);
-                let Some(x) = items.get(i) else { break "all made" };
-                match super::exec::preload(&x.item, true) {
-                    Preloaded::Made => {
-                        made += 1;
-                        streak = 0;
-                    }
-                    Preloaded::Had => {
-                        had += 1;
-                        streak = 0;
-                    }
-                    Preloaded::Skipped => {}
-                    Preloaded::Failed(e) => {
-                        failed += 1;
-                        streak += 1;
-                        if failed <= 4 {
-                            crate::warn!("startup preload (background): {}{:016x} failed: {e}", x.kind, x.key);
-                        }
-                        if streak >= 64 {
+                let Some(w) = items.get(i) else { break "all made" };
+                match w {
+                    Work::Cand(x) => {
+                        if !make_one(x, &mut st, true) {
                             break "the driver kept failing";
+                        }
+                    }
+                    Work::Job(j) => {
+                        let stopped: Cell<Option<&'static str>> = Cell::new(None);
+                        let go = process_job(
+                            j,
+                            &mut st,
+                            &|| match bg_stop(budget) {
+                                Some(w) => {
+                                    stopped.set(Some(w));
+                                    false
+                                }
+                                None => true,
+                            },
+                            true,
+                        );
+                        mark_done(j.id());
+                        if st.streak >= 64 {
+                            break "the driver kept failing";
+                        }
+                        if !go {
+                            break stopped.get().unwrap_or("the driver kept failing");
                         }
                     }
                 }
@@ -357,18 +592,140 @@ fn background(c: Vec<Cand>) {
                 super::precompile::boostable_lowest();
                 std::thread::yield_now();
             };
-            totals_t[0].fetch_add(made, Relaxed);
-            totals_t[1].fetch_add(failed, Relaxed);
+            totals_t[0].fetch_add(st.made[0] + st.made[1], Relaxed);
+            totals_t[1].fetch_add(st.failed, Relaxed);
             totals_t[3].fetch_max(t.elapsed().as_millis() as u64, Relaxed);
             let last = totals_t[2].fetch_sub(1, Relaxed) == 1;
-            crate::info!("startup preload (background): {name} stopped: {why}; {made} made live, {had} live already, {failed} failed in {} ms", t.elapsed().as_millis());
+            BG_RUNNING.fetch_sub(1, Relaxed);
+            crate::info!("{label_t} (background): {name} stopped: {why}; {} made live, {} live already, {} failed in {} ms", st.made[0] + st.made[1], st.had, st.failed, t.elapsed().as_millis());
             if last {
-                crate::info!("startup preload (background): done, {} made live of {left}, {} failed, {} ms", totals_t[0].load(Relaxed), totals_t[1].load(Relaxed), totals_t[3].load(Relaxed));
+                crate::info!("{label_t} (background): done, {} made live of {left} items, {} failed, {} ms", totals_t[0].load(Relaxed), totals_t[1].load(Relaxed), totals_t[3].load(Relaxed));
             }
         });
         if let Err(e) = r {
             totals[2].fetch_sub(1, Relaxed);
-            crate::warn!("startup preload: no background thread: {e}");
+            BG_RUNNING.fetch_sub(1, Relaxed);
+            crate::warn!("{label}: no background thread: {e}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    const GIB: u64 = 1 << 30;
+
+    /// The threads follow the CPUs the process may run on, not the machine's: a made-up mask of 6
+    /// CPUs on a machine reporting 20 sizes 4 gate threads and 2 background threads.
+    #[test]
+    fn threads_follow_the_process_affinity_mask() {
+        assert_eq!(cpus_of(0b11_1111, 20), 6);
+        assert_eq!(cpus_of(0b1010_1010, 20), 4);
+        // (Not contiguous bits, the high half of 20: still the count.)
+        assert_eq!(cpus_of(0xF_C000, 20), 6);
+        assert_eq!(gate_threads(cpus_of(0b11_1111, 20)), 4);
+        assert_eq!(level_threads(cpus_of(0b11_1111, 20)), 2);
+        // The call failed or the mask is empty: what the system reports.
+        assert_eq!(cpus_of(0, 20), 20);
+        assert_eq!(cpus_of(0, 0), 1);
+        // Every size of the clamps: 1 CPU, 2, 3, 8, 20, 64.
+        assert_eq!([1, 2, 3, 8, 20, 64].map(gate_threads), [2, 2, 2, 6, 18, 20]);
+        assert_eq!([1, 2, 3, 8, 20, 64].map(level_threads), [1, 1, 1, 2, 6, 6]);
+    }
+
+    /// The time cap comes from the pass's job count and threads: more jobs, a longer cap; more
+    /// threads, a shorter one; a floor of 30 s and a ceiling of 15 minutes. The live waves' 11,039
+    /// jobs on 4 threads: 276 s, where the fixed 90 s ended a step that needed 92-102 s over them.
+    #[test]
+    fn time_cap_follows_the_set_size() {
+        assert_eq!(time_cap_secs(11_039, 4), 276);
+        assert_eq!(time_cap_secs(0, 4), 30);
+        assert_eq!(time_cap_secs(100, 4), 30);
+        assert!(time_cap_secs(11_039, 2) > time_cap_secs(11_039, 4));
+        assert!(time_cap_secs(22_000, 4) > time_cap_secs(11_039, 4));
+        assert_eq!(time_cap_secs(10_000_000, 4), 900);
+        // (No threads: not a division by zero.)
+        assert_eq!(time_cap_secs(1_000, 0), 101);
+    }
+
+    /// The guard follows what the machine can give this process, by its own commit.
+    #[test]
+    fn memory_guard_follows_the_process_commit() {
+        let m = |avail: u64, avail_commit: u64, process: u64| Mem { total: 64 * GIB, avail, avail_commit, process };
+        // The live waves' machine: 21 GiB free of 64, the title holding 30 GiB. The reserve is 4 GiB
+        // (a sixteenth of 64 GiB): 17 GiB may be added; the old quarter rule had 16 GiB to keep.
+        assert_eq!(headroom(&m(21 * GIB, 40 * GIB, 30 * GIB)), 17 * GIB);
+        // Free memory under the reserve: nothing.
+        assert_eq!(headroom(&m(3 * GIB, 40 * GIB, 30 * GIB)), 0);
+        // The commit this process may still make is the smaller limit.
+        assert_eq!(headroom(&m(21 * GIB, 10 * GIB, 30 * GIB)), 6 * GIB);
+        // The same free memory, a larger commit of its own: its own commit may not pass the
+        // machine's memory less the reserve (60 GiB): 5 GiB left of 60 at 55.
+        assert_eq!(headroom(&m(21 * GIB, 40 * GIB, 55 * GIB)), 5 * GIB);
+        assert_eq!(headroom(&m(21 * GIB, 40 * GIB, 61 * GIB)), 0);
+        // A small machine: the reserve is at least 1 GiB (a sixteenth of 8 GiB is 0.5 GiB).
+        assert_eq!(headroom(&Mem { total: 8 * GIB, avail: 3 * GIB, avail_commit: 9 * GIB, process: 2 * GIB }), 2 * GIB);
+        // A large one: at most 4 GiB (a sixteenth of 256 GiB would be 16).
+        assert_eq!(headroom(&Mem { total: 256 * GIB, avail: 100 * GIB, avail_commit: 200 * GIB, process: 20 * GIB }), 96 * GIB);
+    }
+
+    /// The pass makes each pipeline as its translation is loaded: translate a, make a, translate b,
+    /// make b, then the next job. A pipeline refused makes the pass report it and still hands the
+    /// rest of the job on (they are kept).
+    #[test]
+    fn pipelines_are_made_as_their_translations_load() {
+        let log = RefCell::new(Vec::<String>::new());
+        let resolve = |j: &u32, out: &mut dyn FnMut(u32)| {
+            for k in 0..2 {
+                log.borrow_mut().push(format!("translate {j}.{k}"));
+                out(j * 10 + k);
+            }
+        };
+        for j in [1u32, 2] {
+            let go = drive(&j, resolve, |c| {
+                log.borrow_mut().push(format!("make {c}"));
+                true
+            });
+            assert!(go);
+        }
+        assert_eq!(*log.borrow(), ["translate 1.0", "make 10", "translate 1.1", "make 11", "translate 2.0", "make 20", "translate 2.1", "make 21"]);
+        // A refusal (the cap): reported, the rest still handed over.
+        let handed = RefCell::new(Vec::new());
+        let go = drive(&3u32, resolve, |c| {
+            handed.borrow_mut().push(c);
+            false
+        });
+        assert!(!go);
+        assert_eq!(*handed.borrow(), [30, 31]);
+    }
+
+    /// Slots: the count cap lets exactly that many pipelines be made.
+    #[test]
+    fn slots_give_exactly_the_cap() {
+        let s = Slots(AtomicUsize::new(2));
+        assert_eq!([s.take(), s.take(), s.take(), s.take()], [true, true, false, false]);
+        assert!(!Slots(AtomicUsize::new(0)).take());
+    }
+
+    /// A level load makes only the jobs no pass has done; a made-up done set.
+    #[test]
+    fn a_level_pass_takes_the_jobs_not_done() {
+        let done: HashSet<(u8, u64)> = [(0, 7), (1, 3)].into_iter().collect();
+        let items = vec![(0u8, 7u64), (0, 8), (1, 3), (1, 4), (2, 7)];
+        assert_eq!(undone(items.clone(), |x| *x, &done), vec![(0, 8), (1, 4), (2, 7)]);
+        // Nothing done: all of them; all done: none.
+        assert_eq!(undone(items.clone(), |x| *x, &HashSet::new()).len(), 5);
+        assert!(undone(items.clone(), |x| *x, &items.iter().copied().collect()).is_empty());
+    }
+
+    /// One of each pipeline is made: a second finding of a key is not.
+    #[test]
+    fn a_pipeline_is_found_once() {
+        assert!(first_seen('c', 0xdead_0001_beef));
+        assert!(!first_seen('c', 0xdead_0001_beef));
+        // The same key as a graphics pipeline is another pipeline.
+        assert!(first_seen('g', 0xdead_0001_beef));
     }
 }

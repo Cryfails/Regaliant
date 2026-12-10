@@ -304,6 +304,10 @@ fn run_batched(slot: &Slot) {
             STATS[PREPARED].fetch_add(1, Ordering::Relaxed);
             let t = std::time::Instant::now();
             let r = super::exec::precompile(&p);
+            if r.is_some() {
+                // (Its key spec joins the program's learned specs: the next start makes this form at load.)
+                super::precompile::note_batched(addr, &p.tr.spec);
+            }
             if r == Some(true) {
                 STATS[COMPILED].fetch_add(1, Ordering::Relaxed);
                 STATS[COMPILE_NS].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);

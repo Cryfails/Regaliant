@@ -1008,6 +1008,19 @@ fn run_gfx(i: usize, keep_ok: bool) {
 /// A learned job for the startup preload (`gpu::preload`): its rank and what it makes.
 pub(crate) struct PreJob(u32, Job);
 
+impl PreJob {
+    /// What names the job in this process: (0, code hash) a compute program, (1, recipe index) a
+    /// learned graphics pipeline, (2, address) an object's job. The preload marks a job done by
+    /// it, so the pass at a level load makes only what is left (`gpu::preload`).
+    pub(crate) fn id(&self) -> (u8, u64) {
+        match self.1 {
+            Job::Code(h) => (0, h),
+            Job::Gfx(i) => (1, i as u64),
+            Job::Addr(a) => (2, a),
+        }
+    }
+}
+
 /// What a candidate of the startup preload makes: a compute translation, or a graphics pair
 /// with its state.
 pub(crate) enum Item {
@@ -1058,10 +1071,12 @@ pub(crate) fn preload_jobs() -> Vec<PreJob> {
     learned_jobs().into_iter().map(|(r, j)| PreJob(r, j)).collect()
 }
 
-/// Translates a job (from the on-disk cache when it holds the translation) and keeps the
-/// pipelines whose binaries the store holds, those a recent session used (`pipeuse`) marked: a
-/// compile is left to play, a file read is not.
-pub(crate) fn preload_resolve(j: &PreJob, out: &mut Vec<Cand>) {
+/// Translates a job (from the on-disk cache when it holds the translation) and hands each
+/// pipeline whose binaries the store holds to `out` the moment its translation is loaded, those
+/// a recent session used (`pipeuse`) marked: a compile is left to play, a file read is not. The
+/// caller makes the pipeline there and then (a pipeline per translation, not every translation
+/// first: the time cap of a long first step left the second with nothing, 2026-12-10).
+pub(crate) fn preload_resolve(j: &PreJob, out: &mut impl FnMut(Cand)) {
     let rank = j.0;
     let mut keep = |kind: char, key: u64, item: Item| {
         if super::pcache::stored_cheap(kind, key) {
@@ -1072,7 +1087,7 @@ pub(crate) fn preload_resolve(j: &PreJob, out: &mut Vec<Cand>) {
                 Item::G(vs, ps, state) => super::pipeuse::gfx_id(vs, ps.as_deref(), state),
             };
             let last_session = super::pipeuse::recent_session_or_id(key, id);
-            out.push(Cand { kind, key, rank, last_session, item });
+            out(Cand { kind, key, rank, last_session, item });
         }
     };
     match j.1 {
@@ -1464,7 +1479,17 @@ fn learn(code_hash: u64, spec: &Spec) {
     if !local_ok(spec.cs_local_size) {
         return;
     }
-    let s = Seen { rsrc2: spec.cs_rsrc2, local: spec.cs_local_size, wave64: spec.wave64, resources: spec.resources.clone(), batched: spec.batched };
+    learn_seen(code_hash, seen_of(spec));
+}
+
+/// What a compute translation's key spec adds to its program's learned specs (a final `B` in
+/// the store line when it is the batched form: `Spec::batched`, its own key).
+fn seen_of(spec: &Spec) -> Seen {
+    Seen { rsrc2: spec.cs_rsrc2, local: spec.cs_local_size, wave64: spec.wave64, resources: spec.resources.clone(), batched: spec.batched }
+}
+
+/// Adds `s` to the program's learned specs once, and to the store: true when it was new.
+fn learn_seen(code_hash: u64, s: Seen) -> bool {
     let new = learned(|m| {
         let rank = LINES.load(Ordering::Relaxed) as u32;
         let v = &mut m.entry(code_hash).or_insert_with(|| (rank, Vec::new())).1;
@@ -1476,13 +1501,32 @@ fn learn(code_hash: u64, spec: &Spec) {
         }
     });
     if !new {
-        return;
+        return false;
     }
     STATS[LEARNT].fetch_add(1, Ordering::Relaxed);
     store_line(&format_line(code_hash, &s));
     if let Some(a) = LEARN_ADDR.with(|c| c.get()) {
         keep_code(a, code_hash);
     }
+    true
+}
+
+/// A program's batched form was made (`compile::run_batched`; not its run-time variant, whose key
+/// spec is another form): its key
+/// spec is stored with the program's learned specs, so the next start makes the batched
+/// pipeline at load (`preload_resolve`) as it makes the unbatched one. Until 2026-12-10 the line
+/// was written only when the batched translation was missing at the moment of its first use
+/// (`first_translation`): one found cached, or one made through the run-time variant's path, left
+/// none, and the form was compiled in the background at every start. Once per spec (a set
+/// lookup); never in the frame.
+pub(crate) fn note_batched(addr: u64, spec: &Spec) {
+    if !spec.batched || super::tune::precompile() == 0 {
+        return;
+    }
+    let Ok(code_hash) = super::shaders::program_hash(addr) else { return };
+    LEARN_ADDR.with(|c| c.set(Some(addr)));
+    learn(code_hash, spec);
+    LEARN_ADDR.with(|c| c.set(None));
 }
 
 thread_local! {
@@ -1866,6 +1910,42 @@ mod tests {
         assert!(t == s);
         assert!(parse("zz 1 2 3 4 1").is_none());
         assert!(parse("12 84 64 1 1 1 q7").is_none());
+    }
+
+    /// The batched form's key spec is a learned variant of its own (`note_batched`): stored once,
+    /// beside the unbatched one, with the final `B` the preload reads back into a batched spec.
+    #[test]
+    fn batched_key_is_a_stored_variant() {
+        let words = "s1 c 12 0 0 0 614c01e1 64,1,1 152 0 - - - - 1 0 0 - 0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0 - b0.0,b20.4,b20.4";
+        let mut spec = Spec::from_words(words).expect("words read");
+        spec.batched = false;
+        let plain = seen_of(&spec);
+        spec.batched = true;
+        let batched = seen_of(&spec);
+        assert!(!plain.batched && batched.batched && plain != batched);
+        let h = 0x0ba7_c4ed_0000_0001u64;
+        assert!(learn_seen(h, plain.clone()));
+        assert!(learn_seen(h, batched.clone()));
+        assert!(!learn_seen(h, batched.clone()), "stored once");
+        assert_eq!(learned(|m| m[&h].1.iter().filter(|s| s.batched).count()), 1);
+        assert_eq!(learned(|m| m[&h].1.len()), 2);
+        let line = format_line(h, &batched);
+        assert!(line.trim_end().ends_with(" B") && !format_line(h, &plain).contains(" B"));
+        let (h2, back) = parse(line.trim_end()).unwrap();
+        assert!(h2 == h && back == batched && back.batched);
+        // (An unbatched spec is never noted as a batched form.)
+        spec.batched = false;
+        note_batched(0, &spec);
+        assert_eq!(learned(|m| m[&h].1.len()), 2);
+    }
+
+    /// A job names itself by kind and number: the preload marks it done by it.
+    #[test]
+    fn jobs_have_ids() {
+        assert_eq!(PreJob(5, Job::Code(0xabc)).id(), (0, 0xabc));
+        assert_eq!(PreJob(5, Job::Gfx(7)).id(), (1, 7));
+        assert_eq!(PreJob(5, Job::Addr(0x100)).id(), (2, 0x100));
+        assert_ne!(PreJob(1, Job::Code(7)).id(), PreJob(1, Job::Gfx(7)).id());
     }
 
     #[test]

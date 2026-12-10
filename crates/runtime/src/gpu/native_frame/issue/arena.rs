@@ -20,7 +20,7 @@
 use crate::gpu::native_frame::hostlife::vk_lost;
 use super::super::compute::{GuestRange, refusal};
 use super::super::file_host::{BLOCK_BYTES, FileHost};
-use super::super::savefmt::{CpuVer, SavedTexels};
+use super::super::savefmt::{CpuVer, SavedPlaneLayouts, SavedStencilLayout, SavedTexels};
 use super::seam::{Arena, BufRef, hole};
 use crate::gpu::vk::ctx;
 use ash::vk;
@@ -981,7 +981,7 @@ pub struct GpuArena {
     uint_block_route: bool,
     /// The GPU image texels the save holds for the session's first frame (`gimg-<i>.bin`), by base, several images at a base in
     /// the file's order; empty after that frame and for a save with none.
-    gpu_images: HashMap<u64, Vec<SavedTexels>>,
+    gpu_images: HashMap<u64, Vec<(SavedTexels, SavedPlaneLayouts)>>,
     /// What the frames of the session after the first carry of the texels in `gpu_images` (they are the session's start; the device
     /// holds them from then on, nothing loads them again): a skipped command of an earlier frame that may have written anywhere,
     /// the guest memory refused or skipped commands wrote, the surfaces they named, and the surfaces a command of an earlier
@@ -1212,8 +1212,8 @@ impl GpuArena {
         // one out only for a surface nothing wrote since: `carry_frame`).
         if first_load {
             self.gpu_images.clear();
-            for t in save.gpu_images(frame)?.unwrap_or_default() {
-                self.gpu_images.entry(t.base).or_default().push(t);
+            for (texels, layouts) in save.gpu_images(frame)? {
+                self.gpu_images.entry(texels.base).or_default().push((texels, layouts));
             }
         }
         self.subs.clear();
@@ -1495,7 +1495,7 @@ impl Arena for GpuArena {
         if self.carry.written.contains(&base) {
             return None;
         }
-        self.gpu_images.get(&base).and_then(|v| v.first())
+        self.gpu_images.get(&base)?.first().map(|(texels, _)| texels)
     }
 
     fn uint_block_route(&self) -> bool {
@@ -1506,7 +1506,22 @@ impl Arena for GpuArena {
         if self.carry.written.contains(&base) {
             return None;
         }
-        self.gpu_images.get(&base).and_then(|v| v.iter().find(|t| fits(t)))
+        self.gpu_images.get(&base)?.iter().map(|(texels, _)| texels).find(|texels| fits(texels))
+    }
+
+    fn gpu_image_stencil_where(&self, base: u64, fits: &dyn Fn(&SavedTexels, Option<SavedStencilLayout>) -> bool) -> Option<&SavedTexels> {
+        if self.carry.written.contains(&base) {
+            return None;
+        }
+        self.gpu_images.get(&base)?.iter().find(|(texels, layout)| fits(texels, layout.stencil)).map(|(texels, _)| texels)
+    }
+
+    fn gpu_plane_records<'a>(&'a self, base: u64, visit: &mut dyn FnMut(&'a SavedTexels, SavedPlaneLayouts)) {
+        if !self.carry.written.contains(&base) {
+            for (record, layouts) in self.gpu_images.get(&base).into_iter().flatten() {
+                visit(record, *layouts);
+            }
+        }
     }
 
     fn gpu_image_dirty(&self, r: GuestRange) -> bool {

@@ -304,11 +304,36 @@ struct MsJob {
 /// the buffer's bytes as the float, so zero bytes are 0.0; `fill` writes the creation's depth the same way), the stencil plane of a
 /// stencil-only image, the colour plane of any other. The stencil plane of a depth-stencil image keeps what it held.
 pub fn copy_aspect(format: vk::Format, aspect: vk::ImageAspectFlags) -> vk::ImageAspectFlags {
-    if old::is_depth(format) && aspect.contains(vk::ImageAspectFlags::DEPTH) {
+    if vkformat::image_aspects(format) != vk::ImageAspectFlags::COLOR && aspect.contains(vk::ImageAspectFlags::DEPTH) {
         vk::ImageAspectFlags::DEPTH
     } else {
         aspect
     }
+}
+
+pub(in crate::gpu::native_frame::images) fn check_map_copy_queue(aspects: vk::ImageAspectFlags, graphics_queue: bool) -> Result<(), &'static str> {
+    // VUID-vkCmdCopyBufferToImage-commandBuffer-07739: on a non-graphics
+    // family without maintenance10, the mask "must not be
+    // VK_IMAGE_ASPECT_DEPTH_BIT or VK_IMAGE_ASPECT_STENCIL_BIT".
+    // The native recorder offers no ordered handoff of this upload to a
+    // graphics command buffer in the middle of the consuming batch.
+    if !graphics_queue && aspects.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL) {
+        return Err(name::IMAGE_MAP_DEPTH_STENCIL_COPY_QUEUE);
+    }
+    Ok(())
+}
+
+pub(super) fn check_copy_depth_range(
+    format: vk::Format, aspect: vk::ImageAspectFlags, bytes: &[u8], caps: &dyn Fn() -> TransferCaps,
+) -> Result<(), &'static str> {
+    // Vulkan VUID-vkCmdCopyBufferToImage-pRegions-07931: depth data "must be
+    // in the range [0,1]" without VK_EXT_depth_range_unrestricted.
+    if aspect == vk::ImageAspectFlags::DEPTH && depth_aspect_texel(format) == Some(4) && !bytes.is_empty()
+        && !caps().depth_range_unrestricted && !depth_layout::depth_floats_in_range(bytes)
+    {
+        return Err(IMAGE_REFILL_DEPTH_RANGE);
+    }
+    Ok(())
 }
 
 pub(super) fn copy_of(r: &Region, aspect: vk::ImageAspectFlags) -> vk::BufferImageCopy {
@@ -319,6 +344,19 @@ pub(super) fn copy_of(r: &Region, aspect: vk::ImageAspectFlags) -> vk::BufferIma
 }
 
 impl NativeImages {
+    pub(super) fn refuse_map_copy(&mut self, io: &mut Io<'_>, base: u64, why: &'static str) {
+        let e = &self.surfaces[&base];
+        io.holes.hole(Hole {
+            name: why.into(), addr: base, at: None,
+            area: Some(Area { surface: base, x: 0, y: 0, w: e.width, h: e.height }),
+            detail: None, span: None,
+        });
+        // The map feed has advanced. The old image and its rows cannot
+        // witness the new residency state on the next bind.
+        self.take_from_partner(base, super::super::alias::Marks::Whole);
+        self.retire(base);
+    }
+
     /// Records the notes and the record of a dense image just made: the fallback name once per image (`fill_lines`), and the non-resident spans
     /// its layers match. Returns the record for the entry.
     pub(in crate::gpu::native_frame::images) fn dense_record(&mut self, arena: &dyn Arena, p: &Plan, fallback: &'static str) -> Option<Dense> {
@@ -345,6 +383,7 @@ impl NativeImages {
         }
         // What each image needs, before anything is recorded (the store is borrowed here, recording takes it mutably).
         let mut jobs: Vec<Job> = Vec::new();
+        let mut refused = Vec::new();
         for (base, e) in self.surfaces.iter() {
             let Some(d) = &e.dense else { continue };
             if !d.meets(events) {
@@ -353,11 +392,35 @@ impl NativeImages {
             let now = io.arena.non_resident_spans(d.range());
             let ch = changes(d, &now);
             done.images += 1;
-            let Ok(layout) = &e.layout else { continue };
+            let aspect = copy_aspect(e.format, e.aspect);
+            let layout = match &e.layout {
+                Ok(l) => l,
+                Err(why) => {
+                    if DsPlane::of_aspect(aspect).is_some() {
+                        refused.push((*base, why.name()));
+                    }
+                    continue;
+                }
+            };
+            if !ch.is_empty() {
+                let check = e.check_map_plane(e.image, d.base, layout, aspect, e.levels, d.layers).and_then(|()| {
+                    if let Some(which) = DsPlane::of_aspect(aspect) {
+                        if d.base != *base || d.slice != layout.slice_size || d.lo >= d.hi || d.hi > d.slice
+                            || d.mips.is_empty() || d.mips.end > e.levels as usize
+                        {
+                            return Err(which.layout_error());
+                        }
+                    }
+                    Ok(())
+                });
+                if let Err(why) = check {
+                    refused.push((*base, why));
+                    continue;
+                }
+            }
             let zero: Vec<u32> = ch.iter().filter(|c| c.1 == Action::Zero).map(|c| c.0).collect();
             let again: Vec<u32> = ch.iter().filter(|c| c.1 == Action::Refill).map(|c| c.0).collect();
             let (mut staging, mut regions) = (Vec::new(), Vec::new());
-            let aspect = copy_aspect(e.format, e.aspect);
             // A multisampled image: the kernels move its bytes, or the image says why they cannot (no layer is written, the layers keep what they held).
             if let Some(ms) = layout.msaa.as_deref() {
                 if let Some(why) = msaaimg::store_refusal(e) {
@@ -371,7 +434,21 @@ impl NativeImages {
                 continue;
             }
             let (read, unread) = refill(io.arena, layout, d, &again, &mut staging, &mut regions);
-            jobs.push(Job { base: *base, image: e.image, aspect, zero: zero_plan(layout, &d.mips, &zero), zeroed: zero.len() as u32, staging, refill: regions, refilled: read.len() as u32, unread, spans: now, area: (e.width, e.height), ms: None });
+            if let Err(why) = check_copy_depth_range(e.format, aspect, &staging, &|| self.transfer_caps()) {
+                refused.push((*base, why));
+                continue;
+            }
+            let zero_plan = zero_plan(layout, &d.mips, &zero);
+            if !zero_plan.regions.is_empty() || !regions.is_empty() {
+                if let Err(why) = check_map_copy_queue(aspect, io.rec.graphics_queue()) {
+                    refused.push((*base, why));
+                    continue;
+                }
+            }
+            jobs.push(Job { base: *base, image: e.image, aspect, zero: zero_plan, zeroed: zero.len() as u32, staging, refill: regions, refilled: read.len() as u32, unread, spans: now, area: (e.width, e.height), ms: None });
+        }
+        for (base, why) in refused {
+            self.refuse_map_copy(io, base, why);
         }
         if jobs.is_empty() {
             return Ok(done);

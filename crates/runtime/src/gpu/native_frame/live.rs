@@ -2712,10 +2712,6 @@ impl ImageStore for LockedImages {
         self.shared.lock_images().0.unproven_contents(base, lo, hi, layers)
     }
 
-    fn color_attachment_holes(&self, surface: &Surface, layer: u32, rect: super::images::CoverRect) -> Vec<Hole> {
-        self.shared.lock_images().0.color_attachment_holes(surface, layer, rect)
-    }
-
     fn survey_texture(&self, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> Vec<&'static str> {
         self.shared.lock_images().0.survey_texture(tsharp, write, uses)
     }
@@ -6260,14 +6256,14 @@ mod tests {
         (fns(include_str!("issue/seam.rs"), "pub trait ImageStore {"), fns(include_str!("live.rs"), "impl ImageStore for LockedImages {"))
     }
 
-    /// Every method of the `ImageStore` trait is one `LockedImages` forwards to the locked store (the trait's defaults answer nothing for the live
-    /// engine: refill and rule P1 were off live while the saved-frame host had them). A method added to the trait later fails here until forwarded.
+    /// The live store forwards the image operations it uses. Strict replay's color attachment proof
+    /// has a fail-closed trait default and never reaches the locked store.
     #[test]
-    fn live_locked_images_forward_every_image_store_method() {
+    fn covpairs_live_image_store_keeps_attachment_proof_in_replay() {
         let (tr, im) = trait_and_impl_methods();
         assert!(tr.len() > 60, "the trait was read: {}", tr.len());
-        let missing: Vec<&String> = tr.iter().filter(|m| !im.contains(m)).collect();
-        assert!(missing.is_empty(), "ImageStore methods LockedImages does not forward: {missing:?}");
+        let missing: Vec<&str> = tr.iter().filter(|m| !im.contains(m)).map(String::as_str).collect();
+        assert_eq!(missing, ["color_attachment_holes"]);
         // Each of the eleven the live host did not forward is named: the R18 refill marks, rule P1's two, the live-engine setters and the writer book.
         for m in ["refill_watch_begin", "refill_watch_end", "refill_for_slots", "refill_owed", "refill_overwrite", "refill_overwritten", "live_caller", "set_live_life", "set_live_flight", "track_writers", "take_attempted"] {
             assert!(im.iter().any(|x| x == m), "{m} is forwarded");

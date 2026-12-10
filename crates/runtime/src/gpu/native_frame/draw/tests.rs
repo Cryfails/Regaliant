@@ -597,6 +597,8 @@ struct Rig {
     unrun: Unrun,
     /// Draw through the live context (no unrun book) instead of the replay's.
     live: bool,
+    /// Draw through the running game's shared-book context.
+    live_book: Option<seam::LiveBook>,
     /// The vertex stage's start-instance slot the fake stages report.
     instance: Rc<Cell<Instance>>,
     /// What the recorder's `would_barrier` answers.
@@ -655,6 +657,7 @@ fn rig() -> Rig {
         store: Store(Ok(program(vec![], true))),
         unrun: Unrun::default(),
         live: false,
+        live_book: None,
         instance,
         barrier,
         indirect,
@@ -701,7 +704,13 @@ impl Rig {
             instance_ids,
         };
         let io = Io { arena: &self.arena, rec: &mut self.rec, holes: &mut self.holes };
-        let mut cx = if self.live { Ctx::live(io, &mut self.imgs, &self.store) } else { Ctx::replay(io, &mut self.imgs, &self.store, &mut self.unrun) };
+        let mut cx = if let Some(book) = &self.live_book {
+            Ctx::live_call(io, &mut self.imgs, &self.store, seam::UnrunBook::live_call(book, &mut self.unrun))
+        } else if self.live {
+            Ctx::live(io, &mut self.imgs, &self.store)
+        } else {
+            Ctx::replay(io, &mut self.imgs, &self.store, &mut self.unrun)
+        };
         cx.ring = self.ring;
         self.lane.draw(&at, &c, &mut cx)
     }
@@ -3988,6 +3997,32 @@ fn covpairs_a_partial_blend_uses_valid_prior_contents_and_never_extends_cover() 
 /// What a draw told the image store it proved (`coverproof`), by the first layer of its view.
 fn proved_covers(r: &Rig, base: u64) -> Vec<((u32, u32), crate::gpu::native_frame::images::Must)> {
     r.imgs.covers.iter().filter(|(b, _, _)| *b == base).map(|(_, l, m)| (*l, *m)).collect()
+}
+
+#[test]
+fn covpairs_live_draw_records_the_write_without_replay_coverage() {
+    use crate::gpu::native_frame::images::Must;
+
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let base = 0x10d0980000;
+    let regs = regs_with(base);
+    for live in [true, false] {
+        let mut r = rig();
+        if live {
+            r.live_book = Some(seam::LiveBook::default());
+        }
+        script_textured(&mut r, 0x1000, 0x10_0100);
+        assert_eq!(r.auto(&regs), Verdict::Done);
+        let written = proved_covers(&r, base);
+        assert_eq!(written.len(), 1);
+        assert_eq!(matches!(written[0].1, Must::Nothing), live);
+
+        // With prior contents known, both contexts can blend into the same Vulkan attachment.
+        let mut blend = regs_with(base);
+        blend_on(&mut blend);
+        assert_eq!(r.auto(&blend), Verdict::Done);
+        assert_eq!(proved_covers(&r, base)[1].1, Must::Nothing);
+    }
 }
 
 #[test]

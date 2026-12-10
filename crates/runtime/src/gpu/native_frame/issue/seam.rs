@@ -861,6 +861,9 @@ enum Kind<'a> {
     Live(&'a LiveBook, &'a mut Unrun),
 }
 
+/// Permission to ask for strict coverage evidence, issued only by the strict replay's book.
+pub struct StrictReplay(());
+
 /// The unrun book as a consumer sees it. In a replay it is the walk's book, where commands are skipped and a later reader of what they
 /// may have written cannot be proven. A live call holds its own delta: its notes go there, and a query asks the shared book (a short read
 /// lock, none while the book is clear) and the delta. [`UnrunBook::live`] is no book (`covers*` are false, `unknown` is 0).
@@ -980,6 +983,13 @@ impl<'a> UnrunBook<'a> {
     /// (`resolve::strict_check`): a replay only. A live call has no such check, and its entries would only fill the refusal ring.
     pub fn records_uses(&self) -> bool {
         matches!(self.0, Kind::Replay(_))
+    }
+
+    pub fn strict_replay(&self) -> Option<StrictReplay> {
+        match &self.0 {
+            Kind::Replay(u) if !u.run_all => Some(StrictReplay(())),
+            _ => None,
+        }
     }
 
     /// Skipped commands that may have written anywhere (0 without a book).

@@ -2,8 +2,8 @@
 //!
 //! The write ledger and `reads::Wrote` hold only what a recorded draw is proven to have overwritten. A draw overwrites a
 //! rectangle of its target when every pixel of it is covered by the draw's primitives and no later stage can drop the pixel.
-//! Nothing here reads the GPU or guest memory and nothing runs on a live or shipping path: the proofs are made once per
-//! program, and the rectangle per replayed draw.
+//! Strict replay makes the shader proofs once per program and the rectangle per candidate draw.
+//! Geometry can use saved bytes. Live draws leave rasterization and blending to Vulkan.
 //!
 //! * [`prove_vertex`] (once per vertex program): a walk over the decoded program in address order, like `storeproof::prove`,
 //!   that follows what each register holds as a node of a small expression DAG over the vertex id (VGPR 5 of the NGG vertex
@@ -40,8 +40,7 @@
 //!
 //! Cost: per program, one pass over its code; per replayed draw of at most six vertices, at most six evaluations of at most
 //! 64 nodes and a few f64 operations (no allocation, no GPU work), plus for each fetch of the position at most one 16 byte read
-//! of the save per vertex (at most four fetches a program). A live draw does none of it: the fetch needs [`Draw::mem`], which only
-//! a strict replay gives.
+//! of the save per vertex (at most four fetches a program). The fetch needs [`Draw::mem`], which only strict replay gives.
 
 use super::storeproof::{smem_width, vgprs_written};
 use crate::gpu::native_pass::direct::part::EmitState;

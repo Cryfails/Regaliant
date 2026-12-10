@@ -1562,6 +1562,12 @@ pub fn take_type_dim() -> Vec<String> {
     v.into_iter().map(|(k, n)| format!("{k} n={n}")).collect()
 }
 
+/// The spec the plain decode translates under: the plain form has the old core's LOD binding where `lod_stats` is set, and the feedback of the
+/// fixed layout is the stored translation's (`lodfeed`), so the plain translation here is made without it. The spec as given is kept for the key.
+pub(super) fn plain_spec(spec: &Spec) -> Spec {
+    if spec.lod_stats { Spec { lod_stats: false, lod_lean: false, ..spec.clone() } } else { spec.clone() }
+}
+
 /// Whether the stage's translation in the store has the refusal ring the slice check writes to (`translate::slice_ring`): the stage
 /// is of the fixed layout (the spec says so, or this process reads and builds a store of bindless programs, whose records are all of
 /// it: `tool::set_bindless_records`, decided by the store's folder name) and is not batched. One relaxed atomic load.
@@ -2201,7 +2207,7 @@ impl NativeStages {
         }
         // The decode is the plain form, which has the old core's LOD binding where `lod_stats` is set: the feedback of the fixed layout is the
         // stored translation's (`lodfeed`), so the plain translation here is made without it. The spec as given is kept for the key.
-        let plain = if spec.lod_stats { Spec { lod_stats: false, lod_lean: false, ..spec.clone() } } else { spec.clone() };
+        let plain = plain_spec(&spec);
         let out = translate::translate(&code.insts, plan, &plain).map_err(|e| {
             // A refusal of the formatted-buffer plan keeps its own name (`rdna::translate::fmtplan::refusal`); any other translator
             // error is `translate_failed`, its text noted once for each.
@@ -2520,6 +2526,42 @@ const _: NumClass = NumClass::Float;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The plain decode makes the stage without the LOD feedback, which is the stored fixed layout's: a spec with `lod_stats` set is translated
+    /// by the decode without it, so the old core's `LodStats` binding (`draw.rs` names it unsupported) is never reached from the native path;
+    /// a spec without it is unchanged.
+    #[test]
+    fn the_plain_decode_has_no_lod_binding() {
+        use translate::BindingKind;
+        // `image_sample v[4:7], v[0:1], s[0:7], s[8:11] dmask 0xf dim 2D; s_endpgm`: counted by the old core's form, not by the plain decode.
+        let op = rdna::tables::MIMG.iter().find(|(_, x)| x.split('/').next() == Some("image_sample")).unwrap().0 as u32;
+        let code = rdna::decode_program(&[(0x3C << 26) | (op << 18) | (0xF << 8) | (1 << 3), 4 << 8 | 2 << 21, 0xBF81_0000]).unwrap();
+        let plan = rdna::analysis::analyze(&code, 24, 0);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        let mut spec = common_spec_of(&DeviceFacts::default(), StageKind::Fragment);
+        spec.user_sgprs = 24;
+        spec.resources = plan
+            .resources
+            .iter()
+            .map(|r| match r.kind {
+                rdna::analysis::ResKind::Image => translate::ResSpec::Image { dim: translate::ImageDim::D2, class: translate::NumClass::Float, depth: false },
+                rdna::analysis::ResKind::Sampler => translate::ResSpec::Sampler,
+                _ => translate::ResSpec::Buffer { format: 0, dst_sel: 0 },
+            })
+            .collect();
+        assert_eq!(plain_spec(&spec), spec, "no feedback asked: the spec is as it was");
+        let has = |s: &Spec| translate::translate(&code, &plan, s).map(|o| o.bindings.iter().any(|b| matches!(b.kind, BindingKind::LodStats)));
+        assert_eq!(has(&spec), Ok(false));
+        let mut counted = spec.clone();
+        counted.lod_stats = true;
+        counted.lod_lean = true;
+        let plain = plain_spec(&counted);
+        assert!(!plain.lod_stats && !plain.lod_lean);
+        assert_eq!(plain, spec, "nothing else of the spec changes");
+        assert_eq!(has(&plain), Ok(false));
+        // (The spec as given, with the feedback, is the old core's form: it has the binding, which is why the decode never translates it.)
+        assert_eq!(has(&counted), Ok(true));
+    }
 
     /// The rings a draw binds an arena run for are those of the stored translation (`store_form_bindless`): the fixed layout, which the decode
     /// never says itself (`Spec::bindless` false), and never a batched stage. A global pointer needs the ring when the analysis proves no

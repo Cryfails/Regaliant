@@ -1,5 +1,13 @@
 use super::*;
 
+/// The hardware LOD counter of a T#: `Some(bank)` when LOD_HDW_CNT_EN (word 5 bit 25) is set, with COUNTER_BANK_ID (word 6 bits 7:0), else
+/// None. Mesa `gfx10-rsrc.json` names both fields; the RDNA2 ISA's Table 45 does not list them; the game's own test of the enable is
+/// eboot 0xac91d5 and its `bextr` of the bank 0xac91e9. One decode for the feedback (`lodfeed`), every other bit of either word leaves it
+/// unchanged. Cost: one bit test.
+pub fn lod_counter(raw: &[u32; 8]) -> Option<u8> {
+    (raw[5] >> 25 & 1 != 0).then_some((raw[6] & 0xFF) as u8)
+}
+
 /// The bits of each T# word the decode does not read, with the field's name. This is not the R-RES table of the pass
 /// close: w2 bit 31 (resource level) and
 /// w5 bits 22:20 (perf_mod, which only scales sampler fields that are refused when nonzero) are read here and ignored.

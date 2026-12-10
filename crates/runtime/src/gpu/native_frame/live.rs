@@ -1090,6 +1090,12 @@ impl CsGpu for LiveGpu {
         self.inner.storage_align()
     }
 
+    /// The queue and the batch this dispatch completes at: a LOD_STATS packet of that queue takes what the dispatch notes in its own stream
+    /// order; a packet of another queue takes it only once the batch is done (`lodfeed::Interval::take_for`). Two loads.
+    fn lod_point(&self) -> Option<(usize, u64)> {
+        Some((self.slot, self.spine.open_value(self.slot)))
+    }
+
     fn max_range(&self) -> u64 {
         self.inner.max_range()
     }
@@ -2434,8 +2440,34 @@ impl super::lodfeed::LodSink for LiveQueue {
     /// The packet is a point in this queue's stream: the kernel that writes the game's entries and resets the feedback buffer is recorded here,
     /// behind the draws and dispatches that counted before it. An interval with a taint writes nothing (reset only) and the packet is skipped
     /// by the taint's name, the range of the game's buffer on the book as not written (a read of it stops, as a read of a refused writer's).
+    ///
+    /// A packet that is refused (a queue that is not the graphics queue, words no source gives a meaning, no kernel) books the part of the
+    /// game's buffer the packet named as not written (a read of it stops by the refusal's name) and notes `lod_stats_after_refused_packet`
+    /// into the interval: the feedback buffer was not reset, so the next packet's counts span both. Per packet (about one a frame): one
+    /// decode, at most 32 interval entries compared, one `done_value` load for each entry of another queue.
     fn lod_stats(&self, addr: u64, size: u32, flags: u32) -> Result<(), &'static str> {
-        let Some(plan) = super::lodfeed::plan_process_packet(addr, size, flags)? else { return Ok(()) };
+        use super::lodfeed as lod;
+        if addr == 0 {
+            return Ok(());
+        }
+        // The part of the game's buffer the packet named (a refused packet writes none of it).
+        let named = GuestRange { base: addr, len: u64::from(size).min(rdna::translate::lodfeed::GAME_BYTES) };
+        let refused = |why: &'static str| {
+            if named.len != 0 {
+                self.unrecorded(named, why);
+            }
+            Err(why)
+        };
+        // PAL defines GET_LOD_STATS in the ME (graphics engine) packet header only; the MEC (compute) header has no such packet.
+        if !self.gfx {
+            lod::taint(lod::packet_name::AFTER_REFUSED);
+            return refused(lod::packet_name::NOT_GRAPHICS_QUEUE);
+        }
+        let plan = match lod::plan_process_packet(addr, size, flags, self.slot, &|q| self.spine.done_value(q)) {
+            Ok(Some(plan)) => plan,
+            Ok(None) => return Ok(()),
+            Err(why) => return refused(why),
+        };
         let d = GuestRange { base: addr, len: rdna::translate::lodfeed::GAME_BYTES };
         let ring = self.shared.rings.get().map_or(0, |r| r.current().addr);
         let done = (|| {
@@ -2450,7 +2482,10 @@ impl super::lodfeed::LodSink for LiveQueue {
                     None => Ok(()),
                 }
             }
-            Err(n) => Err(self.unrecorded(d, n)),
+            Err(n) => {
+                lod::packet_refused();
+                Err(self.unrecorded(d, n))
+            }
         }
     }
 }
@@ -4046,23 +4081,57 @@ mod tests {
     // ---- the LOD_STATS packet (`lodfeed`): decided by its words, recorded only where the engine has its feedback buffer ----
 
     #[test]
-    fn live_lod_stats_packet_is_named_when_it_cannot_be_done_and_the_range_stays_unwritten() {
-        use super::super::lodfeed::{LodSink, name as lname};
+    fn live_lod_stats_packet_is_named_when_it_cannot_be_done_and_the_range_it_named_stays_unwritten() {
+        use super::super::lodfeed::{LodSink, name as lname, packet_name as pname};
         let r = Rig::new(true);
         let a = BASE + 0x1000;
-        // Words the source gives no meaning: named, nothing recorded and nothing on the books.
+        // Words the source gives no meaning: named, nothing recorded, and the part of the game's buffer the packet named is on the books as
+        // not written (a read of it stops by name), up to the 0x840 bytes of entries.
         assert_eq!(r.queue.lod_stats(a, 0x1000, 0), Err(lname::FLAGS));
-        assert_eq!(r.queue.lod_stats(a + 4, 0x1000, 0x80000), Err(lname::BUFFER_UNALIGNED));
-        assert_eq!(r.queue.lod_stats(a, 0x100, 0x80000), Err(lname::BUFFER_TOO_SMALL));
+        assert!(r.queue.shared.words.covers(a + 0x40, 8) && r.queue.shared.words.covers(a + 0x838, 8));
+        assert_eq!(r.queue.lod_stats(a + 0x4004, 0x1000, 0x80000), Err(lname::BUFFER_UNALIGNED));
+        assert!(r.queue.shared.words.covers(a + 0x4004 + 0x40, 8));
+        // Too small: only the size it declared.
+        assert_eq!(r.queue.lod_stats(a + 0x8000, 0x100, 0x80000), Err(lname::BUFFER_TOO_SMALL));
+        assert!(r.queue.shared.words.covers(a + 0x8000 + 0xF8, 8));
+        assert!(!r.queue.shared.words.covers(a + 0x8000 + 0x100, 8));
+        // Size 0: nothing to book.
+        assert_eq!(r.queue.lod_stats(a + 0xC000, 0, 0x80000), Err(lname::BUFFER_TOO_SMALL));
+        assert!(!r.queue.shared.words.covers(a + 0xC000, 8));
+        // Must change nothing: no buffer names nothing and books nothing.
         assert_eq!(r.queue.lod_stats(0, 0x1000, 0), Ok(()));
-        assert!(!r.queue.shared.words.covers(a, 0x840));
+        assert!(!r.queue.shared.words.covers(0, 8));
         assert!(!r.queue.recording(), "no kernel was recorded");
+        // A queue that is not the graphics queue gets no answer (PAL has the packet in the ME header only), whatever the words say.
+        let other = LiveQueue {
+            shared: r.queue.shared.clone(),
+            spine: r.queue.spine.clone(),
+            slot: r.queue.slot,
+            gfx: false,
+            rec: r.queue.rec.clone(),
+            holes: r.queue.holes.clone(),
+            draw: r.queue.draw.clone(),
+            present: Mutex::new(super::super::livepresent::Presenter::new(Box::new(super::super::livepresent::VkPresentOps))),
+        };
+        let b = BASE + 0x20000;
+        assert_eq!(other.lod_stats(b, 0x1000, 0x80000), Err(pname::NOT_GRAPHICS_QUEUE));
+        assert!(r.queue.shared.words.covers(b + 0x40, 8));
+        assert_eq!(other.lod_stats(0, 0, 0), Ok(()));
+        assert!(!r.queue.recording());
         // A handled packet where the engine has no feedback buffer (no device here): named, and the game's range is on the books as not
-        // written, so a read of it is refused by name (never a zero).
+        // written, so a read of it is refused by name (never a zero). With a device the kernel is recorded for it.
+        let c = a + 0x6000;
         if super::super::lodfeed::ready().is_err() {
-            assert_eq!(r.queue.lod_stats(a, 0x1000, 0x80000), Err(lname::UNAVAILABLE));
-            assert!(r.queue.shared.words.covers(a + 0x40, 8));
+            assert_eq!(r.queue.lod_stats(c, 0x1000, 0x80000), Err(lname::UNAVAILABLE));
+            assert!(r.queue.shared.words.covers(c + 0x40, 8));
             assert!(!r.queue.recording(), "nothing was recorded for it either");
+        } else {
+            // (The process's interval is shared by the tests of the process, so the answer is Ok or a name of the lod_stats family.)
+            match r.queue.lod_stats(c, 0x1000, 0x80000) {
+                Ok(()) => {}
+                Err(why) => assert!(why.starts_with("lod_stats_"), "{why}"),
+            }
+            assert!(r.queue.recording(), "the kernel is in the stream");
         }
     }
 

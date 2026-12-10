@@ -5239,7 +5239,7 @@ fn put_image_class(io: &StageIo, res: usize, raw: &[u32; 8], data: &mut [u32]) -
 /// The LOD feedback's info word of a bound T# (`lodfeed::tsharp_info`): written at `at` when the T# counts, and the taint (if any) noted for the interval
 /// the next LOD_STATS packet reports. A T# that does not count (word 5 bit 25, LOD_HDW_CNT_EN) costs one bit test.
 fn put_lod_info(io: &StageIo, res: usize, raw: &[u32; 8], at: usize, data: &mut [u32], stage: super::lodfeed::StageLod) -> Result<(), &'static str> {
-    if (raw[5] >> 25) & 1 == 0 {
+    if super::images::lod_counter(raw).is_none() {
         return Ok(());
     }
     let t = Tsharp::decode(raw);

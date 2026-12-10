@@ -65,6 +65,7 @@ impl NativeImages {
     /// clear, and (with `name_holes` false: a `--run-all` stand-in's image) the names of the holes it was made with, which the
     /// caller notes as reasons of its command instead of naming them as holes of the frame.
     pub(super) fn build(&mut self, io: &mut Io<'_>, p: &Plan, name_holes: bool) -> Result<(Entry, bool, Vec<String>), &'static str> {
+        let stencil = saved_stencil(io.arena, p)?;
         let c = ctx();
         let store_only = std::mem::take(&mut self.store_only_maker);
         let depth = old::is_depth(p.format);
@@ -176,8 +177,6 @@ impl NativeImages {
                 Ok((Vec::new(), None, Vec::new()))
             }
             None => {
-                let arena: &dyn Arena = io.arena;
-                let stencil = if depth && p.stencil_hole { saved_stencil(arena, p) } else { None };
                 let mask = sparse_made.as_ref().map(|m| &m.mask);
                 match &ms {
                     Some(m) => self.fill_msaa(io, image, p, aspect, depth, m, mask).map(|(names, uploaded, device_value, fills)| {

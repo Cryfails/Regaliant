@@ -245,11 +245,43 @@ pub(super) fn saved_depth<'a>(arena: &'a dyn Arena, base: u64, format: vk::Forma
 /// stencil aspect). `vkCmdCopyBufferToImage` on the stencil aspect of a `*_S8_UINT` format reads one byte a texel (Vulkan spec,
 /// "Buffer and Image Addressing": a stencil aspect's texel size is 1 byte), so nothing is converted. The save names the plane's
 /// contents at its base `target_stencil` or, for a save that did not, `gpu_image_contents`.
-pub(super) fn saved_stencil<'a>(arena: &'a dyn Arena, p: &Plan) -> Option<&'a SavedTexels> {
-    if p.stencil_base == 0 || !matches!(arena.save_hole_at(p.stencil_base), Some(GPU_IMAGE_HOLE | "target_stencil")) {
-        return None;
+pub(super) fn saved_stencil<'a>(arena: &'a dyn Arena, p: &Plan) -> Result<Option<&'a SavedTexels>, &'static str> {
+    let Some(request) = &p.stencil_saved else { return Ok(None) };
+    if p.samples != 1 || !matches!(arena.save_hole_at(request.base), Some(GPU_IMAGE_HOLE | "target_stencil")) {
+        return Ok(None);
     }
-    arena.gpu_image_where(p.stencil_base, &|t| t.vkformat == vk::Format::R8_UINT.as_raw() && t.depth.max(1) == 1 && t.levels >= 1 && (t.width, t.height, t.layers) == (p.width, p.height, p.layers) && t.texel_bytes() == Some(1))
+    let refusal = std::cell::Cell::new(None);
+    let saved = arena.gpu_image_stencil_where(request.base, &|t, layout| {
+        if t.base != request.base || t.vkformat != vk::Format::R8_UINT.as_raw() || t.depth.max(1) != 1 || t.levels == 0
+            || (t.width, t.height, t.layers) != (p.width, p.height, p.layers) || t.texel_bytes() != Some(1)
+        {
+            return false;
+        }
+        // Vulkan Copy Commands, "Depth/Stencil Aspect Copy": a packed stencil
+        // copy uses S8_UINT. Its format cannot identify the guest allocation.
+        let proof = request.layout.and_then(|wanted| {
+            let captured = layout.ok_or(name::TARGET_STENCIL_LAYOUT_CHANGED)?;
+            let backing = |l: SavedStencilLayout| l.htile.map(|h| (h.base, h.pipe_aligned));
+            if backing(captured) != backing(wanted) {
+                Err(name::TARGET_STENCIL_STORAGE_CHANGED)
+            } else if captured != wanted || t.levels != 1 {
+                Err(name::TARGET_STENCIL_LAYOUT_CHANGED)
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(why) = proof {
+            if refusal.get().is_none() {
+                refusal.set(Some(why));
+            }
+            return false;
+        }
+        true
+    });
+    match (saved, refusal.get()) {
+        (None, Some(why)) => Err(why),
+        _ => Ok(saved),
+    }
 }
 
 /// The first contents of a texture that has a layout: a texture the GPU wrote (the save names `gpu_image_contents` at its

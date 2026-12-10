@@ -573,12 +573,13 @@ impl Save {
         Ok(Some(cls))
     }
 
-    /// The GPU image texels of frame `i` (`gimg-<i>.bin`): None for a save with no such file for the frame. A file the meta
-    /// names that is missing, cut or does not match its checksums is an error, never an empty list.
-    pub fn gpu_images(&self, i: usize) -> Result<Option<Vec<super::savefmt::SavedTexels>>, String> {
+    /// GPU image texels and their per-record stencil provenance. A frame with no gimg file has no records. A file named by
+    /// the metadata that is missing, cut or does not match its checksums is an error.
+    pub fn gpu_images(&self, i: usize) -> Result<Vec<(super::savefmt::SavedTexels, Option<super::savefmt::SavedStencilLayout>)>, String> {
         match self.meta.gimg.get(i) {
-            Some(Some(m)) => super::savefmt::read_gimg(&self.dir, i, m).map(Some),
-            _ => Ok(None),
+            Some(Some(m)) => Ok(super::savefmt::read_gimg(&self.dir, i, m)?
+                .into_iter().zip(m.recs.iter().map(|r| r.stencil_layout)).collect()),
+            _ => Ok(Vec::new()),
         }
     }
 

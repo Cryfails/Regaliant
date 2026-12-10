@@ -42,7 +42,7 @@
 use super::super::compute::{At, ComputeId, ComputeStore, CsBinding, DispatchPacket, DispatchSpecs, GuestRange, LaxProgram, Verdict};
 use super::super::reader::CommandCtx;
 use super::super::regs::Regs;
-use super::super::savefmt::SavedTexels;
+use super::super::savefmt::{SavedStencilLayout, SavedTexels};
 use crate::gpu::native_pass::direct::store_id::MrtClasses;
 use ash::vk;
 use std::collections::BTreeSet;
@@ -320,6 +320,10 @@ pub trait Arena {
     /// `fits` is asked of each, in the order the save lists them. Same rules as [`Arena::gpu_image`].
     fn gpu_image_where(&self, base: u64, fits: &dyn Fn(&SavedTexels) -> bool) -> Option<&SavedTexels> {
         self.gpu_image(base).filter(|t| fits(t))
+    }
+    /// The same records, together with each record's own stencil layout proof, if the producer recorded it.
+    fn gpu_image_stencil_where(&self, base: u64, fits: &dyn Fn(&SavedTexels, Option<SavedStencilLayout>) -> bool) -> Option<&SavedTexels> {
+        self.gpu_image_where(base, &|t| fits(t, None))
     }
     /// Whether a block-compressed texture may be made from saved uint texels of the same block size (`saved_block_fits`: the old
     /// core's transcoder views). True for an NFSAVE2 save, which holds no block-compressed record; an NFSAVE3 save records the

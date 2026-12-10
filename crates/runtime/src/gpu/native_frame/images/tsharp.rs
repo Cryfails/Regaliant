@@ -1087,7 +1087,7 @@ impl NativeImages {
                 slice_extent: slice_extent(&s.layout, &s.desc),
                 start_hole: (s.dcc && !dcc_saved && dcc_clear.is_none() && !gpu_produced(io.arena.save_hole_at(t.base))).then_some(name::TEXTURE_DCC),
                 stencil_hole: false,
-                stencil_base: 0,
+                stencil_saved: None,
                 stencil_plane: None,
                 view: view_fill(&s),
                 dcc_saved,

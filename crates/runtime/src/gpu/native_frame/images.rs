@@ -80,7 +80,7 @@ use crate::gpu::desc::Tsharp;
 use crate::gpu::native_pass::rres_sampler::{self, SamplerCaps};
 use crate::gpu::vk::ctx;
 use crate::gpu::images as old;
-use super::savefmt::SavedTexels;
+use super::savefmt::{SavedStencilHtile, SavedStencilLayout, SavedTexels};
 use ash::vk;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -339,7 +339,7 @@ pub mod name {
     pub const TARGET_STENCIL: &str = "target_stencil";
     /// A held stencil aspect cannot supply the values of another metadata backing.
     pub const TARGET_STENCIL_STORAGE_CHANGED: &str = "target_stencil_storage_changed";
-    /// A held stencil aspect cannot be reinterpreted under another guest swizzle.
+    /// A stencil aspect cannot be reused without proof of the same guest layout.
     pub const TARGET_STENCIL_LAYOUT_CHANGED: &str = "target_stencil_layout_changed";
     /// A proven fill of a surface's memory whose byte has no exact clear value in the surface's format (a float or snorm
     /// format with the byte 0xFF).
@@ -972,8 +972,8 @@ struct Plan {
     start_hole: Option<&'static str>,
     /// A depth image's stencil plane exists and its contents are a hole.
     stencil_hole: bool,
-    /// The guest base of the stencil plane when `stencil_hole` is set (the base the saved stencil texels lie at), else 0.
-    stencil_base: u64,
+    /// The guest layout a saved stencil record must prove before its packed texels can be uploaded.
+    stencil_saved: Option<StencilSaveRequest>,
     /// A depth target's stencil plane in the game's memory: its guest base and DB_STENCIL_INFO swizzle mode (one byte a texel, `levels` 1, `layers` as the image's), set
     /// whether or not its contents are a hole. The sparse path (`sparse::attempt`) follows the plane's own residency; None where the target names no plane of its own.
     stencil_plane: Option<(u64, u32)>,
@@ -1497,7 +1497,9 @@ impl ImageStore for NativeImages {
     }
 
     fn depth_target(&mut self, io: &mut Io<'_>, regs: &Regs) -> Result<Surface, &'static str> {
+        let locations = std::mem::take(&mut self.locations_wanted);
         let t = depth_target_spec(regs)?;
+        let stencil = t.stencil.then(|| stencil_bytes(&t, ctx_reg(regs, 0x28044), t.stencil_base)).transpose()?;
         let fills_pending = !self.meta.is_empty();
         let meta = (t.compressed || fills_pending).then(|| htile_bind(regs, &t));
         if let Some(m) = meta.as_ref().filter(|_| fills_pending) {
@@ -1509,9 +1511,8 @@ impl ImageStore for NativeImages {
             }
         }
         let meta = meta.filter(|_| t.compressed);
-        let stencil = if t.stencil && t.stencil_base != 0 { stencil_bytes(&t, ctx_reg(regs, 0x28044), t.stencil_base).ok() } else { None };
         let (slice, count) = (t.slice, t.slice_count.max(1));
-        self.locations_now = std::mem::take(&mut self.locations_wanted) && t.samples > 1;
+        self.locations_now = locations && t.samples > 1;
         let made = self.target(io, t, Made::Depth, meta, stencil);
         self.locations_now = false;
         let s = made?;
@@ -1556,7 +1557,7 @@ impl ImageStore for NativeImages {
         let htile = (t.stencil && t.stencil_tiled).then(|| htile_layout(regs, ctx_reg(regs, 0x28044)));
         stencil_ok
             && self.surfaces.get(&t.base).is_some_and(|e| {
-                e.touched == self.frame_no && !e.volume && (e.format, e.width, e.height, e.levels, e.sw_mode) == (t.format, t.width, t.height, 1, t.sw_mode) && e.layers >= t.layers
+                e.touched == self.frame_no && !e.volume && (e.format, e.width, e.height, e.levels, e.sw_mode, e.samples) == (t.format, t.width, t.height, 1, t.sw_mode, t.samples) && e.layers >= t.layers
                     && e.stencil_binding == t.stencil_binding(htile)
             })
     }

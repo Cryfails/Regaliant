@@ -228,7 +228,7 @@ impl Rig {
             slice_extent: None,
             start_hole: None,
             stencil_hole: false,
-            stencil_base: 0,
+            stencil_saved: None,
             stencil_plane: None,
             view: None,
             dcc_saved: false,

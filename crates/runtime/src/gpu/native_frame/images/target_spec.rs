@@ -250,6 +250,7 @@ pub(in crate::gpu::native_frame) fn htile_layout(regs: &Regs, sinfo: u32) -> Hti
 /// The stencil backing last accepted for a held depth/stencil image.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct StencilBinding {
+    base: u64,
     sw_mode: u32,
     htile: Option<HtileLayout>,
 }
@@ -257,6 +258,7 @@ pub(super) struct StencilBinding {
 impl TargetSpec {
     pub(super) fn stencil_binding(&self, htile: Option<HtileLayout>) -> Option<StencilBinding> {
         self.stencil.then_some(StencilBinding {
+            base: self.stencil_base,
             sw_mode: self.stencil_sw_mode,
             htile: htile.filter(|_| self.stencil_tiled),
         })
@@ -270,11 +272,37 @@ impl StencilBinding {
         // held stencil texels as values read from different guest backing or swizzle.
         if self.htile != next.htile {
             Err(name::TARGET_STENCIL_STORAGE_CHANGED)
-        } else if self.sw_mode != next.sw_mode {
+        } else if self.base != next.base || self.sw_mode != next.sw_mode {
             Err(name::TARGET_STENCIL_LAYOUT_CHANGED)
         } else {
             Ok(())
         }
+    }
+}
+
+/// A saved plane is tied to both the data allocation and, when it carries
+/// stencil, the HTILE allocation. The record's dimensions prove the geometry.
+pub(super) struct StencilSaveRequest {
+    pub base: u64,
+    pub layout: Result<SavedStencilLayout, &'static str>,
+}
+
+impl StencilBinding {
+    fn saved_layout(self, t: &TargetSpec, plane: GuestRange, meta: Option<&MetaBind>, layers: u32) -> Result<SavedStencilLayout, &'static str> {
+        if layers != t.layers {
+            return Err(name::TARGET_STENCIL_LAYOUT_CHANGED);
+        }
+        let htile = match self.htile {
+            Some(h) => {
+                let bytes = meta.ok_or(name::TARGET_STENCIL_STORAGE_CHANGED)?.size?;
+                if h.base == 0 || h.base.checked_add(bytes).is_none() {
+                    return Err(name::TARGET_STENCIL_STORAGE_CHANGED);
+                }
+                Some(SavedStencilHtile { base: h.base, bytes, depth_sw_mode: t.sw_mode, pipe_aligned: h.pipe_aligned })
+            }
+            None => None,
+        };
+        Ok(SavedStencilLayout { sw_mode: self.sw_mode, bytes: plane.len, htile })
     }
 }
 
@@ -489,8 +517,13 @@ impl NativeImages {
     pub(super) fn target(&mut self, io: &mut Io<'_>, t: TargetSpec, made: Made, meta: Option<MetaBind>, stencil: Option<GuestRange>) -> Result<Surface, &'static str> {
         let depth = made == Made::Depth;
         let stencil_binding = t.stencil_binding(meta.as_ref().and_then(MetaBind::htile_layout));
-        if depth && t.stencil && t.stencil_tiled && stencil_binding.is_some_and(|s| s.htile.is_none()) {
-            return Err(name::TARGET_STENCIL_STORAGE_CHANGED);
+        if let Some(binding) = stencil_binding {
+            if t.stencil_tiled && binding.htile.is_none_or(|h| h.stencil_disabled) {
+                return Err(name::TARGET_STENCIL_STORAGE_CHANGED);
+            }
+            if stencil.is_none_or(|r| r.base != binding.base || r.base == 0 || r.base == t.base || r.len == 0 || r.base.checked_add(r.len).is_none()) {
+                return Err(name::TARGET_STENCIL_LAYOUT_CHANGED);
+            }
         }
         // A bind of another format or size over memory an image of this base holds: a native engine's own image of the shape.
         // The planes of a depth target are the memory an earlier read or write made a colour image of (R32 over the depth
@@ -531,6 +564,17 @@ impl NativeImages {
                 if let Err(why) = prev.check_rebind(next) {
                     return Err(self.put_back_planes(planes, why));
                 }
+                if e.layers == t.layers && e.stencil.is_some_and(|(base, len)| stencil != Some(GuestRange { base, len })) {
+                    return Err(self.put_back_planes(planes, name::TARGET_STENCIL_LAYOUT_CHANGED));
+                }
+                // Layer growth copies the old prefix. The stencil data stride
+                // is fixed by the family and swizzle. Require a proven HTILE
+                // stride as well when stencil lives in the metadata.
+                if e.layers < t.layers && next.htile.is_some() {
+                    if let Some(Err(why)) = meta.as_ref().map(|m| m.size) {
+                        return Err(self.put_back_planes(planes, why));
+                    }
+                }
             }
         }
         // An image of an earlier frame this frame meets for the first time: a whole-plane fill of its stencil plane that came
@@ -543,8 +587,21 @@ impl NativeImages {
             }
             match self.facts(t.stencil_base) {
                 Some(f) if holds_stencil_plane(&f, &t) => {
-                    if self.surfaces.get(&t.stencil_base).is_some_and(|e| e.bound_writer == Some((self.frame_no, self.ledger.cmd))) {
+                    let e = &self.surfaces[&t.stencil_base];
+                    if e.bound_writer == Some((self.frame_no, self.ledger.cmd)) {
                         return Err(self.put_back_planes(planes, name::SURFACE_ALIAS));
+                    }
+                    if self.wrote(t.stencil_base, e) {
+                        // A colour image supplies a plain stencil plane. AMD
+                        // DB_STENCIL_INFO.TILE_STENCIL_DISABLE controls whether
+                        // the plane's bytes alone hold its values.
+                        if t.stencil_tiled || e.compressed() {
+                            return Err(self.put_back_planes(planes, name::TARGET_STENCIL_STORAGE_CHANGED));
+                        }
+                        let slice = stencil.map(|r| (r.base, r.len / u64::from(t.layers)));
+                        if e.range != slice || slice.is_none() {
+                            return Err(self.put_back_planes(planes, name::TARGET_STENCIL_LAYOUT_CHANGED));
+                        }
                     }
                     if let Some(old) = self.take_surface(t.stencil_base) {
                         planes.push((t.stencil_base, PlaneOf::Stencil, old));
@@ -571,7 +628,8 @@ impl NativeImages {
             let e = self.surfaces.get_mut(&t.base).expect("target image exists after growth");
             let mut stencil_changed = false;
             if depth && t.stencil {
-                let plane = stencil.filter(|_| e.layers == t.layers && t.stencil_base != 0 && t.stencil_base != t.base).map(|r| (r.base, r.len));
+                // A smaller view still reads the same plane at the same slice stride.
+                let plane = if e.layers == t.layers { stencil.map(|r| (r.base, r.len)) } else { e.stencil };
                 if e.stencil != plane || e.stencil_tiled != t.stencil_tiled || e.stencil_sw_mode != t.stencil_sw_mode {
                     stencil_changed = true;
                     e.stencil = plane;
@@ -599,6 +657,10 @@ impl NativeImages {
             // A whole-plane one-byte fill of the stencil plane the bind names: the stencil aspect is cleared to that byte
             // after the image is made, so the plane is no hole.
             let plane_fill = t.stencil_fill(&self.fills, stencil, layers);
+            let stencil_saved = stencil_binding.zip(stencil).filter(|_| plane_fill.is_none()).map(|(binding, plane)| StencilSaveRequest {
+                base: plane.base,
+                layout: binding.saved_layout(&t, plane, meta.as_ref(), layers),
+            });
             let slice_extent = slice_extent(&layout, &desc);
             // A colour target with DCC whose old-core image the save holds whole: the native image is plain and takes
             // the saved values; no DCC byte is decoded. Else the DCC start hole stays. A recorded one-byte fill over its
@@ -628,7 +690,7 @@ impl NativeImages {
                 slice_extent,
                 start_hole: (t.compressed && !dcc_saved).then_some(if depth { name::TARGET_HTILE } else { name::TARGET_DCC }),
                 stencil_hole: depth && t.stencil && plane_fill.is_none(),
-                stencil_base: if depth && t.stencil && plane_fill.is_none() { t.stencil_base } else { 0 },
+                stencil_saved,
                 stencil_plane: if depth && t.stencil && layers == t.layers && t.stencil_base != 0 && t.stencil_base != t.base { Some((t.stencil_base, t.stencil_sw_mode)) } else { None },
                 view: None,
                 dcc_saved,

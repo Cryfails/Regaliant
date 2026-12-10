@@ -620,6 +620,50 @@ pub fn fnv1a64(data: &[u8]) -> u64 {
     h
 }
 
+/// The guest layout recorded by the producer for a saved stencil plane. The
+/// image record supplies the plane base and dimensions. The byte counts here
+/// describe the guest allocations, independent of the packed readback size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SavedStencilLayout {
+    pub sw_mode: u32,
+    pub bytes: u64,
+    pub htile: Option<SavedStencilHtile>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SavedStencilHtile {
+    pub base: u64,
+    pub bytes: u64,
+    pub depth_sw_mode: u32,
+    pub pipe_aligned: bool,
+}
+
+impl SavedStencilLayout {
+    fn parse(text: &str) -> Option<Self> {
+        let mut fields = text.split(',');
+        let sw_mode = fields.next()?.parse().ok()?;
+        let bytes = fields.next()?.parse().ok()?;
+        let htile = match fields.next() {
+            None => None,
+            Some(base) => Some(SavedStencilHtile {
+                base: u64::from_str_radix(base, 16).ok()?,
+                bytes: fields.next()?.parse().ok()?,
+                depth_sw_mode: fields.next()?.parse().ok()?,
+                pipe_aligned: fields.next()?.parse().ok()?,
+            }),
+        };
+        fields.next().is_none().then_some(Self { sw_mode, bytes, htile })
+    }
+
+    fn text(self) -> String {
+        let mut text = format!("{},{}", self.sw_mode, self.bytes);
+        if let Some(h) = self.htile {
+            text.push_str(&format!(",{:x},{},{},{}", h.base, h.bytes, h.depth_sw_mode, h.pipe_aligned));
+        }
+        text
+    }
+}
+
 /// One image's line in `meta.txt` (`gimg.<i>.<k>`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GimgRec {
@@ -642,6 +686,8 @@ pub struct GimgRec {
     /// A block-compressed record's `src=` words (`LevelSrc`, two bits a level); None: the line has none (every record of a format
     /// of single texels, and every NFSAVE2 line).
     pub srcs: Option<u64>,
+    /// Optional producer provenance. A legacy record supplies no stencil layout proof.
+    pub stencil_layout: Option<SavedStencilLayout>,
 }
 
 /// What `meta.txt` says of a frame's `gimg-<i>.bin`.
@@ -668,13 +714,16 @@ impl GimgRec {
             self.fnv,
             self.from.map_or(String::new(), |j| format!(" from={j}")),
         ) + &self.srcs.map_or(String::new(), |b| format!(" src={}", srcs_text(b, self.levels)))
+            + &self.stencil_layout.map_or(String::new(), |layout| format!(" stencil_layout={}", layout.text()))
     }
 
     fn parse(text: &str) -> Result<GimgRec, String> {
         let mut kv: HashMap<&str, &str> = HashMap::new();
         for t in text.split_whitespace() {
             let (k, v) = t.split_once('=').ok_or_else(|| format!("{t:?} is not key=value"))?;
-            kv.insert(k, v);
+            if kv.insert(k, v).is_some() && k == "stencil_layout" {
+                return Err("duplicate stencil_layout".to_string());
+            }
         }
         let num = |k: &str| -> Result<u64, String> { kv.get(k).ok_or_else(|| format!("no {k}"))?.parse().map_err(|_| format!("{k} is not a number")) };
         let hex = |k: &str| -> Result<u64, String> { u64::from_str_radix(kv.get(k).ok_or_else(|| format!("no {k}"))?, 16).map_err(|_| format!("{k} is not hex")) };
@@ -692,6 +741,10 @@ impl GimgRec {
             from: if kv.contains_key("from") { Some(num("from")? as u32) } else { None },
             srcs: match kv.get("src") {
                 Some(t) => Some(parse_srcs(t, num("levels")? as u32)?),
+                None => None,
+            },
+            stencil_layout: match kv.get("stencil_layout") {
+                Some(text) => Some(SavedStencilLayout::parse(text).ok_or("bad stencil_layout")?),
                 None => None,
             },
         })
@@ -772,6 +825,7 @@ pub fn write_gimg_full(dir: &Path, i: usize, imgs: &[SavedTexels], refs: &[Optio
             fnv: fnv1a64(&t.data),
             from,
             srcs: srcs.get(k).copied().flatten(),
+            stencil_layout: None,
         });
     }
     w.flush()?;
@@ -1775,6 +1829,22 @@ frame.2.cpuv=cpuv-2.bin versions=3
         let empty_range = vec![CpuVer { first_sub: 5, last_sub: 4, ..vers[0].clone() }];
         assert!(decode_cpuv(&encode_cpuv(&empty_range)).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stencil_layout_is_optional_and_belongs_to_each_saved_image_record() {
+        let plain = "base=1000 vkformat=13 width=32 height=32 layers=1 levels=1 offset=0 bytes=1024 fnv=0000000000000000";
+        assert_eq!(GimgRec::parse(plain).unwrap().stencil_layout, None);
+        for layout in ["24,65536", "27,65536,20000,16384,24,true", "27,65536,20000,16384,24,false"] {
+            let record = GimgRec::parse(&format!("{plain} stencil_layout={layout}")).unwrap();
+            assert!(record.stencil_layout.is_some());
+            assert!(record.text().ends_with(&format!(" stencil_layout={layout}")));
+            assert_eq!(GimgRec::parse(&record.text()).unwrap(), record);
+        }
+        for bad in ["24", "24,65536,20000", "24,65536,20000,16384,24,maybe", "24,65536,20000,16384,24,true,0"] {
+            assert!(GimgRec::parse(&format!("{plain} stencil_layout={bad}")).is_err());
+        }
+        assert!(GimgRec::parse(&format!("{plain} stencil_layout=24,65536 stencil_layout=27,65536")).is_err());
     }
 
     /// Two images: 4x4 RGBA8 (VkFormat 37), 2 levels x 2 layers; and 5x3 R16 (VkFormat 70), 3 levels x 1 layer.

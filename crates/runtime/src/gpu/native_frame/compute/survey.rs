@@ -193,6 +193,10 @@ impl SeamCompute {
         if let Some(s) = &slots {
             for r in &s.res {
                 if let Some(n) = r.unsupported {
+                    // The comparing form of a sampler a depth-comparing sample reads is bound (`compare::unsupported`).
+                    if n == super::compare::SLOT && analysed.compare_pairs.iter().any(|&(_, smp)| smp == r.res as usize) {
+                        continue;
+                    }
                     out.push(Reason::own(n));
                 }
             }

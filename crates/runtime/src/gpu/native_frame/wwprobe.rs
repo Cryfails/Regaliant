@@ -58,8 +58,11 @@ const PORT_MAX: usize = 1 << 16;
 
 /// The port's own code wrote guest `[base, base + len)` (the kernel read path: `mem::kernel_io` into the guest, and the
 /// archive read of `hle/libs/ampr.rs`). A no-op unless the probe is on. This is what tells, of the pages written under an
-/// unchanged texture, which the port wrote (event driven: the code that filled the range knows it).
+/// unchanged texture, which the port wrote (event driven: the code that filled the range knows it). The same call is the
+/// port-event source of the held-copy freshness rule (`copyfresh::note_port_write`), on or off.
 pub fn note_port_write(base: u64, len: u64) {
+    // The engine's own rule first, whatever the probe's switch says (`copyfresh`: event driven, one range insert).
+    super::copyfresh::note_port_write(base, len);
     if !on() || len == 0 {
         return;
     }

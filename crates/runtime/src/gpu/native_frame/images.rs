@@ -237,6 +237,10 @@ pub mod name {
     /// modules, once each, of the frame's draws and dispatches whose f32 denormals were left to the device (`spirv_code::denorm32_left`). The
     /// same row, from the same name, is counted at module load and in a store build's output (`rdna::translate::floatmode::refusal`).
     pub const FLOAT_DENORM32_DEVICE_CHOICE: &str = rdna::translate::floatmode::refusal::DENORM32_DEVICE_CHOICE;
+    /// Census count, never a refusal (cgimgscaled, owner G391): the modules, once each, of the frame's draws and dispatches that store a
+    /// scaled texel buffer format (USCALED, SSCALED) through the raw route, which converts the float as the ISA's `V_CVT_U32_F32` /
+    /// `V_CVT_I32_F32` do and saturates to the component (`mem::raw_encode`); `fmtbuf::raw_is_scaled`.
+    pub const TEXEL_SCALED_STORE_CVT_RULE: &str = "texel_scaled_store_cvt_rule";
 }
 
 /// The census tool (`--native-replay`) asks every image store for its frame's guest-sync counts (`guestsync::Counts`); the game never calls this,
@@ -1415,7 +1419,12 @@ impl ImageStore for NativeImages {
             (name::NOTED_T_RESOURCE_LEVEL_0_COMMANDS, self.rl_cmds.borrow().len() as u64),
             (name::NOTED_T_USES, self.rl_uses[1].get()),
             (name::FLOAT_DENORM32_DEVICE_CHOICE, self.float_left.len() as u64),
+            (name::TEXEL_SCALED_STORE_CVT_RULE, self.counts.scaled_modules()),
         ]
+    }
+
+    fn note_scaled_store_module(&mut self, handle: u64) {
+        self.counts.note_scaled_module(handle);
     }
 
     fn note_float_module(&mut self, handle: u64) {

@@ -2392,6 +2392,10 @@ pub(super) trait Alu {
     fn a_s2f(&mut self, x: Self::W) -> R<Self::W>;
     fn a_f2u(&mut self, x: Self::W) -> R<Self::W>;
     fn a_f2s(&mut self, x: Self::W) -> R<Self::W>;
+    /// `x >= y` of two floats (ordered: false for a NaN).
+    fn a_fge(&mut self, x: Self::W, y: Self::W) -> R<Self::W>;
+    /// Whether the float `x` is a NaN, from its bits (`alu::nan_bits`: a driver free to assume no NaNs may fold `OpIsNan`).
+    fn a_isnan(&mut self, x: Self::W) -> R<Self::W>;
     fn a_fmul(&mut self, x: Self::W, y: Self::W) -> R<Self::W>;
     fn a_fdiv(&mut self, x: Self::W, y: Self::W) -> R<Self::W>;
     fn a_fmax(&mut self, x: Self::W, y: Self::W) -> R<Self::W>;
@@ -2479,6 +2483,12 @@ impl Alu for T<'_> {
     fn a_f2s(&mut self, x: Word) -> R<Word> {
         let i = e(self.b.convert_f_to_s(self.t.i32, None, x))?;
         e(self.b.bitcast(self.t.u32, None, i))
+    }
+    fn a_fge(&mut self, x: Word, y: Word) -> R<Word> {
+        e(self.b.f_ord_greater_than_equal(self.t.bool_, None, x, y))
+    }
+    fn a_isnan(&mut self, x: Word) -> R<Word> {
+        super::alu::nan_bits(self, x)
     }
     fn a_fmul(&mut self, x: Word, y: Word) -> R<Word> {
         e(self.b.f_mul(self.t.f32, None, x, y))
@@ -2616,6 +2626,43 @@ pub(super) fn small_float_encode<A: Alu>(a: &mut A, vbits: A::W, mb: A::W) -> R<
     a.a_sel(isnan, nanv, r)
 }
 
+/// `V_CVT_U32_F32` (RDNA 2 ISA, VOP1 opcode 7): "Convert from a single-precision float to an unsigned integer. 1ULP accuracy, out-of-range
+/// floating point values (including infinity) saturate. NaN is converted to 0", `D.u = (unsigned)S0.f` (truncation toward zero). The one
+/// body of the instruction (`alu.rs`) and of the store of a USCALED component (`raw_encode`). A value below 0 gives 0; 2^32 and above
+/// (infinity too) give 0xffffffff (NClamp's bound alone gives 0xffffff00); a NaN gives 0, tested on the source's bits.
+pub(super) fn cvt_u32_f32<A: Alu>(a: &mut A, x: A::W) -> R<A::W> {
+    let z = a.a_f(0.0);
+    let mx = a.a_f(4294967040.0);
+    let c = a.a_nclamp(x, z, mx)?;
+    let cv = a.a_f2u(c)?;
+    let top = a.a_f(4294967296.0);
+    let over = a.a_fge(x, top)?;
+    let all = a.a_u(u32::MAX);
+    let cv = a.a_sel(over, all, cv)?;
+    let n = a.a_isnan(x)?;
+    let zu = a.a_u(0);
+    a.a_sel(n, zu, cv)
+}
+
+/// `V_CVT_I32_F32` (RDNA 2 ISA, VOP1 opcode 8): "Convert from a single-precision float to a signed integer. 1ULP accuracy, out-of-range
+/// floating point values (including infinity) saturate. NaN is converted to 0". `x` is the value converted (the source itself, or the
+/// source rounded by the `v_cvt_rpi_i32_f32` and `v_cvt_flr_i32_f32` forms) and `src` the source whose bits are tested for a NaN. -2^31
+/// and below give 0x80000000, 2^31 and above (infinity too) 0x7fffffff (NClamp's bound alone gives 0x7fffff80), a NaN 0 (the D3D rule).
+/// The one body of the instructions (`alu.rs`) and of the store of an SSCALED component (`raw_encode`).
+pub(super) fn cvt_i32_f32<A: Alu>(a: &mut A, x: A::W, src: A::W) -> R<A::W> {
+    let lo = a.a_f(-2147483648.0);
+    let hi = a.a_f(2147483520.0);
+    let c = a.a_nclamp(x, lo, hi)?;
+    let cv = a.a_f2s(c)?;
+    let top = a.a_f(2147483648.0);
+    let over = a.a_fge(x, top)?;
+    let imax = a.a_u(0x7fff_ffff);
+    let cv = a.a_sel(over, imax, cv)?;
+    let n = a.a_isnan(src)?;
+    let z = a.a_u(0);
+    a.a_sel(n, z, cv)
+}
+
 /// The register value of one component of a raw texel buffer element (`raw`: its `width` bits, zero extended) of number format `kind`
 /// (`fmtplan::RawKind`): the 32-bit float or integer bits a buffer format load returns. Vulkan, "Conversion from Normalized
 /// Fixed-Point to Floating-Point": unorm `c / (2^b - 1)`, snorm `max(c / (2^(b-1) - 1), -1)`; the scaled formats are the integer converted to
@@ -2664,7 +2711,11 @@ pub(super) fn raw_decode<A: Alu>(a: &mut A, raw: A::W, width: A::W, kind: A::W) 
 /// `f * (2^b - 1)` to the closest integer, snorm clamps to [-1, 1] and takes `f * (2^(b-1) - 1)` to the closest (round to nearest, ties
 /// to even; a NaN is taken as 0); a float one is the half (`PackHalf2x16`), the single or the unsigned 11 or 10-bit float
 /// (`small_float_encode`); an integer one keeps the low `b` bits of the integer (a value outside the format's range is not defined by
-/// Vulkan or the RDNA 2 ISA; every value inside it is exact). The scaled formats are not stored (`fmtbuf::refusal::TEXEL_SCALED_STORE_UNDEFINED`).
+/// Vulkan or the RDNA 2 ISA; every value inside it is exact). A scaled one (USCALED, SSCALED) takes the conversion of the instruction that
+/// makes an integer of a float, `cvt_u32_f32` or `cvt_i32_f32` (RDNA 2 ISA, V_CVT_U32_F32 and V_CVT_I32_F32: truncation toward zero, a
+/// value out of the 32-bit range saturates, a NaN is 0), then saturates to the component's width (USCALED: `0..2^b - 1`, SSCALED:
+/// `-2^(b-1)..2^(b-1) - 1`) and packs as the UINT or SINT twin. Vulkan defines a scaled format only as an integer converted to a float
+/// (its vertex input: "Fetching Vertex Input Attribute"), so the store's float to integer rule is the translator's own, best evidence.
 pub(super) fn raw_encode<A: Alu>(a: &mut A, vbits: A::W, width: A::W, kind: A::W) -> R<A::W> {
     let k32 = a.a_u(32);
     let un = a.a_sub(k32, width)?;
@@ -2696,8 +2747,21 @@ pub(super) fn raw_encode<A: Alu>(a: &mut A, vbits: A::W, width: A::W, kind: A::W
     let is16 = a.a_eq(width, k16)?;
     let float = a.a_sel(is16, half, small)?;
     let float = a.a_sel(is32, vbits, float)?;
-    // (Kinds 2 and 3, the scaled ones, are refused before a store: they take the integer's bits here and are never run.)
-    let cands = [unorm, snorm, int, int, int, int, float];
+    // The scaled ones: the float to integer instruction's conversion, then the component's range.
+    let uscaled = cvt_u32_f32(a, vf)?;
+    let uscaled = a.a_umin(uscaled, mask)?;
+    let sconv = cvt_i32_f32(a, vf, vf)?;
+    let (hi, bias) = (smax, a.a_u(0x8000_0000));
+    let zero_u = a.a_u(0);
+    let lo = a.a_add(smax, one_u)?;
+    let lo = a.a_sub(zero_u, lo)?;
+    let (sb, hib, lob) = (a.a_add(sconv, bias)?, a.a_add(hi, bias)?, a.a_add(lo, bias)?);
+    let over = a.a_gt(sb, hib)?;
+    let under = a.a_lt(sb, lob)?;
+    let sscaled = a.a_sel(over, hi, sconv)?;
+    let sscaled = a.a_sel(under, lo, sscaled)?;
+    let sscaled = a.a_and(sscaled, mask)?;
+    let cands = [unorm, snorm, uscaled, sscaled, int, int, float];
     let mut v = cands[6];
     for c in (0..6u32).rev() {
         let cc = a.a_u(c);
@@ -2845,6 +2909,12 @@ pub(super) mod eval {
         }
         fn a_f2s(&mut self, x: V) -> R<V> {
             Ok(V::U(x.f() as i32 as u32))
+        }
+        fn a_fge(&mut self, x: V, y: V) -> R<V> {
+            Ok(V::B(x.f() >= y.f()))
+        }
+        fn a_isnan(&mut self, x: V) -> R<V> {
+            Ok(V::B(x.f().is_nan()))
         }
         fn a_fmul(&mut self, x: V, y: V) -> R<V> {
             Ok(V::F(x.f() * y.f()))

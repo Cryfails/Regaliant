@@ -2912,6 +2912,11 @@ impl SeamCompute {
                                     if !addressed {
                                         return Err(Why::at(view_refusal, base));
                                     }
+                                    // A module that stores a scaled format here is counted once a frame by the census tool (`texel_scaled_store_cvt_rule`);
+                                    // else this is a flag test and a shift per raw resource.
+                                    if super::fmtbuf::raw_is_scaled(layout) && mine.iter().any(|t| t.store) {
+                                        cx.images.note_scaled_store_module(ash::vk::Handle::as_raw(prog.object.shader));
+                                    }
                                     Some((None, super::fmtbuf::bind_word_raw((class == NumClass::Any).then(|| view_class.code()), info.swizzle, layout, v.unchecked())))
                                 }
                             }

@@ -2635,6 +2635,10 @@ impl ImageStore for LockedImages {
         self.shared.lock_images().0.note_float_module(handle)
     }
 
+    fn note_scaled_store_module(&mut self, handle: u64) {
+        self.shared.lock_images().0.note_scaled_store_module(handle)
+    }
+
     fn log_read(&self, base: u64, line: &dyn Fn() -> String) {
         self.shared.lock_images().0.log_read(base, line)
     }
@@ -5793,6 +5797,9 @@ mod tests {
         }
         fn note_float_module(&mut self, handle: u64) {
             self.log.lock().push(format!("float_module {handle:#x}"));
+        }
+        fn note_scaled_store_module(&mut self, handle: u64) {
+            self.log.lock().push(format!("scaled_store_module {handle:#x}"));
         }
         fn log_read(&self, base: u64, line: &dyn Fn() -> String) {
             self.log.lock().push(format!("log_read {base:#x} {}", line()));

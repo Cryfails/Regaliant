@@ -732,6 +732,68 @@ mod tests {
         }
     }
 
+    /// The ISA's own conversion of a float to an integer (RDNA 2 ISA, V_CVT_U32_F32 and V_CVT_I32_F32: `D = (unsigned)S0.f`, truncation toward zero,
+    /// out of range saturates, a NaN is 0), which Rust's `as` is, then the component's range.
+    fn scaled_reference(v: f32, width: u32, signed: bool) -> u32 {
+        let mask = u32::MAX >> (32 - width);
+        if signed {
+            let smax = (mask >> 1) as i32;
+            ((v as i32).clamp(-smax - 1, smax) as u32) & mask
+        } else {
+            (v as u32).min(mask)
+        }
+    }
+
+    /// A store of a scaled format (USCALED kind 2, SSCALED kind 3) of every component width: the ISA's float to integer conversion, saturated
+    /// to the component, over a sweep of values that holds every edge (zero, signs, fractions, the width's range and one past it, 2^31 and 2^32 and
+    /// their neighbours, infinities, NaN), against the reference; and the spec's own values for an 8-bit component.
+    #[test]
+    fn a_scaled_store_is_the_isas_float_to_integer_conversion_saturated_to_the_component() {
+        let mut vals: Vec<f32> = vec![
+            0.0, -0.0, 0.25, 0.5, 0.75, 0.999_999, 1.0, 1.5, 2.7, -0.25, -0.5, -1.0, -1.5, -2.7, 126.9, 127.0, 127.5, 128.0, 129.0, -127.5, -128.0, -128.5, -129.0, 253.9, 254.0, 255.0,
+            255.9, 256.0, 257.0, 511.0, 512.0, 1023.0, 1023.9, 1024.0, 32767.0, 32767.9, 32768.0, 32769.0, -32768.0, -32769.0, 65534.0, 65535.0, 65535.9, 65536.0, 1.0e9,
+            2147483520.0, 2147483648.0, -2147483648.0, -2147483904.0, 4294967040.0, 4294967296.0, 1.0e10, -1.0e10, 3.4e38, -3.4e38, f32::MAX, f32::MIN, 1.0e-30, -1.0e-30,
+            f32::INFINITY, f32::NEG_INFINITY, f32::NAN, -f32::NAN, f32::from_bits(0x7FC0_0001), f32::from_bits(0xFFA0_0000),
+        ];
+        for w in [2u32, 8, 10, 16] {
+            let m = (1u32 << w) as f32;
+            vals.extend([m - 2.0, m - 1.0, m, m + 1.0, -m, -m / 2.0, -m / 2.0 + 1.0, -m / 2.0 - 1.0, m / 2.0 - 1.0, m / 2.0]);
+        }
+        for w in [2u32, 8, 10, 16] {
+            for &v in &vals {
+                assert_eq!(raw::encode(v.to_bits(), w, 2), scaled_reference(v, w, false), "USCALED width {w} value {v:e}");
+                assert_eq!(raw::encode(v.to_bits(), w, 3), scaled_reference(v, w, true), "SSCALED width {w} value {v:e}");
+            }
+        }
+        // The values the owner's list names, for an 8-bit component (R8_USCALED, R8_SSCALED).
+        let ins = [0.0f32, 1.0, 254.0, 255.0, 256.0, -1.0, 2.7, f32::NAN, f32::INFINITY];
+        let (want_u, want_s) = ([0u32, 1, 254, 255, 255, 0, 2, 0, 255], [0u32, 1, 127, 127, 127, 0xFF, 2, 0, 127]);
+        for (k, v) in ins.iter().enumerate() {
+            assert_eq!(raw::encode(v.to_bits(), 8, 2), want_u[k], "R8_USCALED {v}");
+            assert_eq!(raw::encode(v.to_bits(), 8, 3), want_s[k], "R8_SSCALED {v}");
+            // Through the element glue of a whole R8 element in a buffer: the stored byte, and a load of it as the integer converted to a float.
+            for (id, want, signed) in [(3u16, want_u[k], false), (4, want_s[k], true)] {
+                let (lw, _) = raw_word_of(id).unwrap();
+                let mut buf = vec![0xA5A5_A5A5u32; 2];
+                raw::store(lw, 1, [v.to_bits(), 0, 0, 0], &mut buf);
+                assert_eq!(buf[0], 0xA5A5_A5A5 & !0xFF00 | want << 8, "format {id} value {v}: only the element's byte changes");
+                assert_eq!(buf[1], 0xA5A5_A5A5);
+                let got = raw::load(lw, 1, &buf, true)[0];
+                let int = if signed { want as u8 as i8 as f32 } else { want as f32 };
+                assert_eq!(f32::from_bits(got), int, "format {id} value {v}: a load gives the stored integer as a float");
+            }
+        }
+        // The signed twin is the SINT twin's bits: a SSCALED store packs as SINT does (the low `b` bits of the two's complement integer).
+        for w in [2u32, 8, 10, 16] {
+            for i in -(1i32 << (w - 1))..(1 << (w - 1)).min(1 << 10) {
+                assert_eq!(raw::encode((i as f32).to_bits(), w, 3), raw::encode(i as u32, w, 5), "width {w} value {i}");
+            }
+            for i in 0..(1u32 << w).min(1 << 10) {
+                assert_eq!(raw::encode((i as f32).to_bits(), w, 2), raw::encode(i, w, 4), "width {w} value {i}");
+            }
+        }
+    }
+
     fn word_of(id: u16) -> u32 {
         raw_word_of(id).unwrap().0
     }
@@ -912,6 +974,22 @@ mod tests {
             (51, [f(-1.0), f(1.0), f(0.0), f(-1.0)], [f(-1.0), f(1.0), f(0.0), f(-1.0)]),
             (54, [1023, 0, 512, 3], [1023, 0, 512, 3]),
             (55, [(-512i32) as u32, 511, (-1i32) as u32, (-2i32) as u32], [(-512i32) as u32, 511, (-1i32) as u32, (-2i32) as u32]),
+            // Scaled (a store converts a float as V_CVT_U32_F32 / V_CVT_I32_F32 do, then saturates; integral values in range come back): 8-bit
+            // R8 (3, 4), R8G8 (16, 17), R8G8B8A8 (58, 59); 16-bit R16 (9, 10), R16G16 (25, 26), R16G16B16A16 (67, 68); packed 2_10_10_10 (52, 53).
+            (3, [f(255.0), 0, 0, 0], [f(255.0), 0, 0, f(1.0)]),
+            (4, [f(-128.0), 0, 0, 0], [f(-128.0), 0, 0, f(1.0)]),
+            (16, [f(7.0), f(200.0), 0, 0], [f(7.0), f(200.0), 0, f(1.0)]),
+            (17, [f(-1.0), f(127.0), 0, 0], [f(-1.0), f(127.0), 0, f(1.0)]),
+            (58, [f(0.0), f(1.0), f(254.0), f(255.0)], [f(0.0), f(1.0), f(254.0), f(255.0)]),
+            (59, [f(-128.0), f(-1.0), f(0.0), f(127.0)], [f(-128.0), f(-1.0), f(0.0), f(127.0)]),
+            (9, [f(65535.0), 0, 0, 0], [f(65535.0), 0, 0, f(1.0)]),
+            (10, [f(-32768.0), 0, 0, 0], [f(-32768.0), 0, 0, f(1.0)]),
+            (25, [f(300.0), f(65535.0), 0, 0], [f(300.0), f(65535.0), 0, f(1.0)]),
+            (26, [f(-300.0), f(32767.0), 0, 0], [f(-300.0), f(32767.0), 0, f(1.0)]),
+            (67, [f(1.0), f(2.0), f(65535.0), f(0.0)], [f(1.0), f(2.0), f(65535.0), f(0.0)]),
+            (68, [f(-1.0), f(-32768.0), f(32767.0), f(5.0)], [f(-1.0), f(-32768.0), f(32767.0), f(5.0)]),
+            (52, [f(1023.0), f(0.0), f(512.0), f(3.0)], [f(1023.0), f(0.0), f(512.0), f(3.0)]),
+            (53, [f(-512.0), f(511.0), f(-1.0), f(-2.0)], [f(-512.0), f(511.0), f(-1.0), f(-2.0)]),
         ];
         for (id, put, want) in cases {
             let (lw, kind) = raw_word_of(id).unwrap();
@@ -949,9 +1027,6 @@ mod tests {
         let f = |x: f32| x.to_bits();
         for id in 0..=255u16 {
             let Some((lw, kind)) = raw_word_of(id) else { continue };
-            if matches!(kind, RawKind::Uscaled | RawKind::Sscaled) {
-                continue;
-            }
             let fm = crate::format::gfx10(id).unwrap();
             let bytes = fm.bytes();
             // Integer values that fit every width; floats and normalized values of exact ones.

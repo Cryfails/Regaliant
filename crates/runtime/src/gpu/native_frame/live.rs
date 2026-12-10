@@ -2790,6 +2790,12 @@ impl Host for GuardHost {
     fn flip(&self, handle: i32, index: i32, arg: i64) -> Result<FlipInfo, i32> {
         self.inner.flip(handle, index, arg)
     }
+    fn flip_reserved(&self, handle: i32, index: i32, arg: i64) -> Result<(FlipInfo, Option<u64>), i32> {
+        self.inner.flip_reserved(handle, index, arg)
+    }
+    fn commit_flip(&self, ticket: u64) {
+        self.inner.commit_flip(ticket)
+    }
     fn display_busy(&self, handle: i32, index: i32) -> bool {
         self.inner.display_busy(handle, index)
     }

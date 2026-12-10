@@ -572,9 +572,7 @@ impl CmdOps for VkOps {
     }
 
     fn update_buffer(&self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, data: &[u8]) {
-        for (k, chunk) in data.chunks(65536).enumerate() {
-            unsafe { crate::gpu::vk::ctx().device.cmd_update_buffer(cb, buffer, offset + 65536 * k as u64, chunk) };
-        }
+        update_pieces(offset, data, |at, chunk| unsafe { crate::gpu::vk::ctx().device.cmd_update_buffer(cb, buffer, at, chunk) });
     }
 
     fn copy_buffer(&self, cb: vk::CommandBuffer, src: vk::Buffer, dst: vk::Buffer, src_offset: u64, dst_offset: u64, size: u64) {
@@ -586,7 +584,24 @@ impl CmdOps for VkOps {
     }
 }
 
-/// The offset and size of a CP op must be dword aligned (vkCmdUpdateBuffer, vkCmdCopyBuffer, vkCmdFillBuffer).
+/// The most bytes one vkCmdUpdateBuffer may carry.
+///
+/// Vulkan spec, vkCmdUpdateBuffer valid usage: "dataSize must be less than or equal to 65536", "dstOffset must be a multiple of 4",
+/// "dataSize must be a multiple of 4" (VUID-vkCmdUpdateBuffer-dataSize-00037, -dstOffset-00036, -dataSize-00038). The recorder refuses an
+/// unaligned write before it gets here (`CP_UNALIGNED`), so every piece of a longer write starts and ends on a dword.
+const UPDATE_BUFFER_MAX: usize = 65536;
+
+/// A CP write of `data` at `offset` as the pieces vkCmdUpdateBuffer takes: each at most `UPDATE_BUFFER_MAX` bytes, in order, at its own offset.
+/// Per write: one call per 64 KiB, no allocation.
+fn update_pieces(offset: u64, data: &[u8], mut each: impl FnMut(u64, &[u8])) {
+    for (k, chunk) in data.chunks(UPDATE_BUFFER_MAX).enumerate() {
+        each(offset + (UPDATE_BUFFER_MAX * k) as u64, chunk);
+    }
+}
+
+/// The offset and size of a CP op must be dword aligned. Vulkan spec: vkCmdUpdateBuffer "dstOffset must be a multiple of 4" and "dataSize must be
+/// a multiple of 4"; vkCmdFillBuffer "dstOffset must be a multiple of 4" and "size must be a multiple of 4" (VUID-vkCmdFillBuffer-dstOffset-00025,
+/// -size-00027). vkCmdCopyBuffer has no such valid usage: its dword rule is the engine's own (a CP copy moves dwords), kept as a named refusal.
 const CP_UNALIGNED: &str = "cp_unaligned";
 
 /// One game queue's recorder: its command buffer is the queue's open batch.
@@ -5456,5 +5471,155 @@ mod tests {
         let line = stop_line(0x909970, BASE + 0x1000, 0x1008, &w, &r.queue.shared.ring.lock(), 12);
         assert!(line.contains("root q4294967295 #16516 program none desc_gpu_resolver_no_ring (after 0 steps) cause target_msaa_extent chain "), "{line}");
         assert!(!line.contains("root unknown"), "{line}");
+    }
+
+    // ---- the CP write rules: dword alignment (cp_unaligned), the copy length and overlap refusals, and the 64 KiB update pieces ----
+
+    /// A [`LogOps`] whose buffer update goes through [`update_pieces`], as the device's does: one logged call per piece the device is given.
+    struct PieceOps(LogOps);
+
+    impl CmdOps for PieceOps {
+        fn barrier_all(&self, cb: vk::CommandBuffer) {
+            self.0.barrier_all(cb)
+        }
+        fn barrier_cp(&self, cb: vk::CommandBuffer) {
+            self.0.barrier_cp(cb)
+        }
+        fn image_barrier(&self, cb: vk::CommandBuffer, i: vk::Image, a: vk::ImageAspectFlags, s: ImgStep) {
+            self.0.image_barrier(cb, i, a, s)
+        }
+        fn update_buffer(&self, cb: vk::CommandBuffer, b: vk::Buffer, offset: u64, data: &[u8]) {
+            update_pieces(offset, data, |at, piece| self.0.update_buffer(cb, b, at, piece));
+        }
+        fn copy_buffer(&self, cb: vk::CommandBuffer, s: vk::Buffer, d: vk::Buffer, so: u64, d_off: u64, n: u64) {
+            self.0.copy_buffer(cb, s, d, so, d_off, n)
+        }
+        fn fill_buffer(&self, cb: vk::CommandBuffer, b: vk::Buffer, offset: u64, size: u64, v: u32) {
+            self.0.fill_buffer(cb, b, offset, size, v)
+        }
+    }
+
+    /// A recorder of its own on the rig's spine whose buffer updates are cut into pieces, and the log lines it adds, read with `lines_since`.
+    fn piece_recorder(r: &Rig) -> SpineRecorder {
+        let slot = r.spine.attach(9, "pcb").unwrap();
+        SpineRecorder::new(r.spine.clone(), slot, r.arena.clone(), Box::new(PieceOps(LogOps(r.log.clone(), r.fake.clone()))), r.leaf.clone())
+    }
+
+    /// The recorded device calls of one kind ("update", "copy", "fill") since the log had `from` lines.
+    fn lines_since(r: &Rig, from: usize, kind: &str) -> Vec<String> {
+        r.log.lock().iter().skip(from).map(|(_, w)| w.clone()).filter(|w| w.starts_with(kind)).collect()
+    }
+
+    #[test]
+    fn live_cp_write_not_on_a_dword_names_cp_unaligned_and_records_nothing() {
+        let r = Rig::new(true);
+        let a = BASE + 0x1000;
+        let before = r.log.lock().len();
+        let mut rec = r.queue.rec.lock();
+        // vkCmdUpdateBuffer: "dstOffset must be a multiple of 4": the window offset is a + 2 - BASE.
+        assert_eq!(rec.cp_write(r.buf(a + 2, 4), &[1]), Err("cp_unaligned"));
+        // "dataSize must be a multiple of 4": the range is 6 bytes, the words are 4 bytes.
+        assert_eq!(rec.cp_write(r.buf(a, 6), &[1]), Err("cp_unaligned"));
+        // The range is not the words' size (8 bytes for two words, 4 for one) although both are dword multiples.
+        assert_eq!(rec.cp_write(r.buf(a, 4), &[1, 2]), Err("cp_unaligned"));
+        assert_eq!(rec.cp_write(r.buf(a, 8), &[1]), Err("cp_unaligned"));
+        assert_eq!(rec.cp_write(r.buf(a + 1, 8), &[1, 2]), Err("cp_unaligned"));
+        drop(rec);
+        assert_eq!(r.log.lock().len(), before, "a refused write recorded no barrier and no update");
+    }
+
+    #[test]
+    fn live_cp_write_on_a_dword_records_one_update_and_no_words_records_nothing() {
+        let r = Rig::new(true);
+        let a = BASE + 0x1000;
+        let before = r.log.lock().len();
+        // Must change nothing: an aligned 16-byte write is one update of 16 bytes at its own offset.
+        r.queue.rec.lock().cp_write(r.buf(a, 16), &[1, 2, 3, 4]).unwrap();
+        assert_eq!(lines_since(&r, before, "update"), vec![format!("update {:#x} 16", a - BASE)]);
+        // No words: Ok and not a call, whatever the range.
+        let before = r.log.lock().len();
+        r.queue.rec.lock().cp_write(r.buf(a + 2, 6), &[]).unwrap();
+        assert!(lines_since(&r, before, "update").is_empty());
+    }
+
+    #[test]
+    fn live_cp_write_over_64_kib_goes_in_64_kib_update_pieces() {
+        let r = Rig::new(true);
+        let a = BASE + 0x1000;
+        let mut rec = piece_recorder(&r);
+        // vkCmdUpdateBuffer: "dataSize must be less than or equal to 65536": 70000 bytes are 65536 + 4464, the second at 65536 further on.
+        let before = r.log.lock().len();
+        rec.cp_write(r.buf(a, 70000), &vec![0xA5A5_A5A5u32; 17500]).unwrap();
+        assert_eq!(lines_since(&r, before, "update"), vec![format!("update {:#x} 65536", a - BASE), format!("update {:#x} 4464", a - BASE + 65536)]);
+        // Exactly 64 KiB is one piece, 64 KiB + 4 bytes is two, 16 bytes is one.
+        let before = r.log.lock().len();
+        rec.cp_write(r.buf(a, 65536), &vec![1u32; 16384]).unwrap();
+        assert_eq!(lines_since(&r, before, "update"), vec![format!("update {:#x} 65536", a - BASE)]);
+        let before = r.log.lock().len();
+        rec.cp_write(r.buf(a, 65540), &vec![1u32; 16385]).unwrap();
+        assert_eq!(lines_since(&r, before, "update"), vec![format!("update {:#x} 65536", a - BASE), format!("update {:#x} 4", a - BASE + 65536)]);
+        let before = r.log.lock().len();
+        rec.cp_write(r.buf(a, 16), &[1, 2, 3, 4]).unwrap();
+        assert_eq!(lines_since(&r, before, "update"), vec![format!("update {:#x} 16", a - BASE)]);
+    }
+
+    #[test]
+    fn update_pieces_cuts_at_64_kib_at_each_pieces_own_offset() {
+        let data = vec![7u8; 65536 * 2 + 8];
+        let mut got = Vec::new();
+        update_pieces(0x40, &data, |at, piece| got.push((at, piece.len())));
+        assert_eq!(got, vec![(0x40, 65536), (0x40 + 65536, 65536), (0x40 + 2 * 65536, 8)]);
+        let mut none = 0;
+        update_pieces(0x40, &[], |_, _| none += 1);
+        assert_eq!(none, 0, "no data, no call");
+    }
+
+    #[test]
+    fn live_cp_copy_not_on_a_dword_names_cp_unaligned_and_records_nothing() {
+        let r = Rig::new(true);
+        let a = BASE + 0x1000;
+        let before = r.log.lock().len();
+        let mut rec = r.queue.rec.lock();
+        assert_eq!(rec.cp_copy(r.buf(a + 2, 0x40), r.buf(a + 0x2000, 0x40)), Err("cp_unaligned"), "source offset 2");
+        assert_eq!(rec.cp_copy(r.buf(a, 0x40), r.buf(a + 0x2002, 0x40)), Err("cp_unaligned"), "destination offset 2");
+        assert_eq!(rec.cp_copy(r.buf(a, 6), r.buf(a + 0x2000, 6)), Err("cp_unaligned"), "length 6");
+        drop(rec);
+        assert_eq!(r.log.lock().len(), before);
+    }
+
+    #[test]
+    fn live_cp_copy_length_and_overlap_are_refused_by_name_and_a_clean_copy_records_one_call() {
+        let r = Rig::new(true);
+        let a = BASE + 0x1000;
+        let before = r.log.lock().len();
+        let mut rec = r.queue.rec.lock();
+        assert_eq!(rec.cp_copy(r.buf(a, 0x40), r.buf(a + 0x2000, 0x20)), Err("cp_copy_length"), "lengths differ");
+        assert_eq!(rec.cp_copy(BufRef { buffer: vk::Buffer::from_raw(WIN), offset: a - BASE, len: 0 }, BufRef { buffer: vk::Buffer::from_raw(WIN), offset: a + 0x2000 - BASE, len: 0 }), Err("cp_copy_length"), "length 0");
+        // Two ranges of one memory that share a byte (a copy within one buffer is a region overlap).
+        assert_eq!(rec.cp_copy(r.buf(a, 0x40), r.buf(a + 0x20, 0x40)), Err("cp_copy_overlap"), "overlapping");
+        assert_eq!(rec.cp_copy(r.buf(a, 0x40), r.buf(a, 0x40)), Err("cp_copy_overlap"), "the same range");
+        assert!(lines_since(&r, before, "copy").is_empty(), "every refusal recorded nothing");
+        // Must change nothing: touching ranges (the source ends where the destination begins) are not an overlap, and copy as one call.
+        rec.cp_copy(r.buf(a, 0x40), r.buf(a + 0x40, 0x40)).unwrap();
+        drop(rec);
+        assert_eq!(lines_since(&r, before, "copy"), vec![format!("copy {:#x} {:#x} 64", a - BASE, a + 0x40 - BASE)]);
+    }
+
+    #[test]
+    fn live_cp_fill_not_on_a_dword_names_cp_unaligned_and_a_dword_fill_records_one_call() {
+        let r = Rig::new(true);
+        let a = BASE + 0x1000;
+        let before = r.log.lock().len();
+        let mut rec = r.queue.rec.lock();
+        // vkCmdFillBuffer: "dstOffset must be a multiple of 4", "size must be a multiple of 4".
+        assert_eq!(rec.cp_fill(r.buf(a + 2, 8), 1), Err("cp_unaligned"), "offset 2");
+        assert_eq!(rec.cp_fill(r.buf(a, 6), 1), Err("cp_unaligned"), "length 6");
+        assert!(lines_since(&r, before, "fill").is_empty());
+        // Length 0 is Ok and not a call; an aligned fill is one call with its value.
+        rec.cp_fill(BufRef { buffer: vk::Buffer::from_raw(WIN), offset: a + 2 - BASE, len: 0 }, 1).unwrap();
+        assert!(lines_since(&r, before, "fill").is_empty());
+        rec.cp_fill(r.buf(a + 0x100, 0x40), 0xAB).unwrap();
+        drop(rec);
+        assert_eq!(lines_since(&r, before, "fill"), vec![format!("fill {:#x} 64 0xab", a + 0x100 - BASE)]);
     }
 }

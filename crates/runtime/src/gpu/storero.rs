@@ -3,8 +3,7 @@
 //!
 //! The store root is shared by every instance (`main`: `cfg.cache`, else the shaders folder). Its
 //! four stores are written by every session: the pipeline files (`pcache`: `write_file`, the
-//! start-up prune and conversion, the last-use marks, the crash and in-flight lists, the
-//! binaries-mode file), the translations (`trcache`: the start-up prune of other translator
+//! start-up prune and conversion, the last-use marks, the crash and in-flight lists), the translations (`trcache`: the start-up prune of other translator
 //! versions and the deflated writes), the learned specs and codes (`precompile`: `store_line`,
 //! `keep_code`) and the pipeline uses (`pipeuse`: the 10 s appends and the compaction). Two
 //! processes on one root can collide (the pipeline files' temporary name is per thread id, the
@@ -272,7 +271,6 @@ mod tests {
         assert!(!after.contains_key(&format!("translations/{}/stale.tmp", rdna::SOURCE_HASH)));
         assert!(after.keys().any(|k| k.ends_with(".tr") && k.starts_with(&format!("translations/{}/", rdna::SOURCE_HASH))), "no translation written: {after:?}");
         assert!(after.contains_key("pipelines/c0000000000000007.bin"), "no pipeline file written: {after:?}");
-        assert!(after.contains_key("pipelines/binaries-mode.txt"));
         assert!(!after.contains_key("pipelines/c0000000000000001.bin"), "a refused pipeline file kept");
         assert!(after.contains_key("specs/shader-specs.code"));
         assert!(after["specs/shader-specs.txt.used"].0.unwrap() < 6000 * 19, "the usage file was not compacted");

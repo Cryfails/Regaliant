@@ -10,6 +10,14 @@
 //! vkCreatePipelineBinariesKHR fault in the driver (outside the validation
 //! layer; `dsport --pb-test`): it is not made, the store keys binaries by the
 //! device's pipeline cache UUID and driver version instead (`Fns::global`).
+//!
+//! The pipeline's own key is the spec's per-pipeline check (vkGetPipelineKeyKHR with a
+//! create info, `Fns::pipeline_key`). Vulkan spec, vkGetPipelineKeyKHR: "the key works as a way
+//! to compare two pipeline creation infos ... Matching keys mean the pipelines will produce
+//! identical binary contents"; a pipeline key differs from a pipeline binary key, and pipeline
+//! keys "can be computed beforehand". The store keeps a pipeline's key beside its binaries
+//! (`gpu::pcache`) and uses the binaries only when the current create info's key is the stored
+//! one; a different key means that one pipeline compiles and its binaries are captured again.
 
 use ash::vk;
 use std::ffi::{CStr, c_void};
@@ -141,6 +149,8 @@ type CreateFn = unsafe extern "system" fn(vk::Device, *const CreateInfo, *const 
 type DestroyFn = unsafe extern "system" fn(vk::Device, Binary, *const c_void);
 type DataFn = unsafe extern "system" fn(vk::Device, *const DataInfo, *mut Key, *mut usize, *mut c_void) -> vk::Result;
 type ReleaseFn = unsafe extern "system" fn(vk::Device, *const ReleaseInfo, *const c_void) -> vk::Result;
+/// vkGetPipelineKeyKHR(device, pPipelineCreateInfo, pPipelineKey).
+type PipelineKeyFn = unsafe extern "system" fn(vk::Device, *const PipelineCreateInfo, *mut Key) -> vk::Result;
 
 /// The extension's commands on the device, and the store's compatibility
 /// key (binaries stored under another one are not used): the device's
@@ -151,6 +161,7 @@ pub struct Fns {
     destroy: DestroyFn,
     data: DataFn,
     release: ReleaseFn,
+    pipeline_key: PipelineKeyFn,
     pub global: Vec<u8>,
     /// Binaries every pipeline shares (the driver's 2 MB dictionary), made
     /// once a session from their stored data, by key.
@@ -164,13 +175,54 @@ pub enum Part {
     Shared(Vec<u8>),
 }
 
-/// Whether the device has the extension and its feature, by the structures
-/// above read back (properties as vulkaninfo gives them: an internal cache;
-/// features: pipelineBinaries).
-pub unsafe fn supported(instance: &ash::Instance, pdev: vk::PhysicalDevice) -> bool {
-    let has_ext = unsafe { instance.enumerate_device_extension_properties(pdev) }.unwrap_or_default().iter().any(|e| unsafe { CStr::from_ptr(e.extension_name.as_ptr()) } == NAME);
-    if !has_ext {
-        return false;
+/// What a device reports about pipeline binaries (`supported` reads it back from the driver; a
+/// test makes one up): whether it lists the extension, the five properties and the
+/// pipelineBinaries feature, as the raw 32-bit values the driver wrote.
+#[derive(Clone, Copy, Debug)]
+pub struct Report {
+    pub has_extension: bool,
+    pub properties: [u32; 5],
+    pub pipeline_binaries: u32,
+}
+
+/// Whether a device report offers pipeline binaries (VkPhysicalDevicePipelineBinaryFeaturesKHR::
+/// pipelineBinaries set; every reported VkBool32 a 0 or 1: a structure type the driver did not
+/// know leaves its fields as set).
+pub fn report_offers(r: &Report) -> bool {
+    r.has_extension && r.properties.iter().chain(std::iter::once(&r.pipeline_binaries)).all(|&b| b <= 1) && r.pipeline_binaries == 1
+}
+
+/// How the device's pipelines are stored this session, from what the device offers alone (no
+/// card, vendor or driver name, no file of the store): `want` is the session's own switch
+/// (`vk::pipeline_binaries`), `has_maintenance5` the device's extension (the capture flag needs
+/// it). Binaries only when everything is offered; otherwise the VkPipelineCache path (`pcache`
+/// cache files), with the reason named.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Binaries,
+    CacheData(&'static str),
+}
+
+pub fn mode_for(want: bool, has_maintenance5: bool, report: &Report) -> Mode {
+    if !want {
+        Mode::CacheData("not asked for (DS_PIPELINE_BINARIES=0)")
+    } else if !has_maintenance5 {
+        Mode::CacheData("the device has no VK_KHR_maintenance5 (the capture flag)")
+    } else if !report.has_extension {
+        Mode::CacheData("the device has no VK_KHR_pipeline_binary")
+    } else if !report_offers(report) {
+        Mode::CacheData("the device does not report the pipelineBinaries feature")
+    } else {
+        Mode::Binaries
+    }
+}
+
+/// The device's report of the extension and its feature, by the structures above read back
+/// (properties as vulkaninfo gives them: an internal cache; features: pipelineBinaries).
+pub unsafe fn report(instance: &ash::Instance, pdev: vk::PhysicalDevice) -> Report {
+    let has_extension = unsafe { instance.enumerate_device_extension_properties(pdev) }.unwrap_or_default().iter().any(|e| unsafe { CStr::from_ptr(e.extension_name.as_ptr()) } == NAME);
+    if !has_extension {
+        return Report { has_extension, properties: [0; 5], pipeline_binaries: 0 };
     }
     let mut props = Properties { s_type: ST_PROPERTIES, p_next: std::ptr::null_mut(), internal_cache: 0xFFFF, internal_cache_control: 0xFFFF, prefers_internal_cache: 0xFFFF, precompiled_internal_cache: 0xFFFF, compressed_data: 0xFFFF };
     let mut p2 = vk::PhysicalDeviceProperties2::default();
@@ -180,7 +232,6 @@ pub unsafe fn supported(instance: &ash::Instance, pdev: vk::PhysicalDevice) -> b
     let mut f2 = vk::PhysicalDeviceFeatures2::default();
     f2.p_next = &mut feats as *mut Features as *mut c_void;
     unsafe { instance.get_physical_device_features2(pdev, &mut f2) };
-    let bools = [props.internal_cache, props.internal_cache_control, props.prefers_internal_cache, props.precompiled_internal_cache, props.compressed_data, feats.pipeline_binaries];
     crate::info!(
         "Vulkan pipeline binaries: feature {}, internal cache {}, its control {}, prefers it {}, precompiled {}, compressed {}",
         feats.pipeline_binaries,
@@ -190,8 +241,7 @@ pub unsafe fn supported(instance: &ash::Instance, pdev: vk::PhysicalDevice) -> b
         props.precompiled_internal_cache,
         props.compressed_data
     );
-    // (A structure type the driver did not know leaves its fields as set.)
-    bools.iter().all(|&b| b <= 1) && feats.pipeline_binaries == 1
+    Report { has_extension, properties: [props.internal_cache, props.internal_cache_control, props.prefers_internal_cache, props.precompiled_internal_cache, props.compressed_data], pipeline_binaries: feats.pipeline_binaries }
 }
 
 impl Fns {
@@ -202,15 +252,37 @@ impl Fns {
         let destroy = get(c"vkDestroyPipelineBinaryKHR")?;
         let data = get(c"vkGetPipelineBinaryDataKHR")?;
         let release = get(c"vkReleaseCapturedPipelineDataKHR")?;
+        // (A device with the extension has the key command too; without it the pipelines go
+        // the VkPipelineCache way, as when the extension is missing.)
+        let pipeline_key = get(c"vkGetPipelineKeyKHR")?;
         // SAFETY: the driver's entry points for these commands, with the
         // prototypes above.
-        let (create, destroy, data, release): (CreateFn, DestroyFn, DataFn, ReleaseFn) = unsafe { (std::mem::transmute(create), std::mem::transmute(destroy), std::mem::transmute(data), std::mem::transmute(release)) };
+        let (create, destroy, data, release, pipeline_key): (CreateFn, DestroyFn, DataFn, ReleaseFn, PipelineKeyFn) =
+            unsafe { (std::mem::transmute(create), std::mem::transmute(destroy), std::mem::transmute(data), std::mem::transmute(release), std::mem::transmute(pipeline_key)) };
         let props = unsafe { instance.get_physical_device_properties(pdev) };
         let mut global = props.pipeline_cache_uuid.to_vec();
         for v in [props.driver_version, props.vendor_id, props.device_id] {
             global.extend_from_slice(&v.to_le_bytes());
         }
-        Some(Fns { device, create, destroy, data, release, global, shared: parking_lot::Mutex::new(Vec::new()) })
+        Some(Fns { device, create, destroy, data, release, pipeline_key, global, shared: parking_lot::Mutex::new(Vec::new()) })
+    }
+
+    /// The pipeline key of `create_info` (a VkComputePipelineCreateInfo or
+    /// VkGraphicsPipelineCreateInfo without a VkPipelineBinaryInfoKHR of binaries in its chain,
+    /// VUID of vkGetPipelineKeyKHR): vkGetPipelineKeyKHR with a VkPipelineCreateInfoKHR whose pNext
+    /// is it. One driver call that hashes the create info; nothing is compiled. An empty key
+    /// (keySize 0) is not a key.
+    pub fn pipeline_key(&self, create_info: *const c_void) -> Result<Vec<u8>, vk::Result> {
+        let pci = PipelineCreateInfo { s_type: ST_PIPELINE_CREATE_INFO, p_next: create_info as *mut c_void };
+        let mut key = Key::new();
+        let r = unsafe { (self.pipeline_key)(self.device, &pci, &mut key) };
+        if r != vk::Result::SUCCESS {
+            return Err(r);
+        }
+        if key.key_size == 0 || key.key_size as usize > MAX_KEY {
+            return Err(vk::Result::ERROR_UNKNOWN);
+        }
+        Ok(key.bytes().to_vec())
     }
 
     /// Whether the shared binary of `key` is made this session.
@@ -367,5 +439,40 @@ impl Fns {
         for &h in handles.iter().filter(|&&h| h != 0) {
             unsafe { (self.destroy)(self.device, h, std::ptr::null()) };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn report(has_extension: bool, properties: [u32; 5], pipeline_binaries: u32) -> Report {
+        Report { has_extension, properties, pipeline_binaries }
+    }
+
+    /// Made-up device reports: the feature, the extension, a driver that left a field as set,
+    /// and the session's own switch decide, by what the device offers and nothing else.
+    #[test]
+    fn pipeline_binary_device_reports() {
+        let good = report(true, [1, 1, 0, 0, 1], 1);
+        assert_eq!(mode_for(true, true, &good), Mode::Binaries);
+        // The same report with every property at 0 or 1 in any mix.
+        for p in 0..32u32 {
+            let props = [p & 1, p >> 1 & 1, p >> 2 & 1, p >> 3 & 1, p >> 4 & 1];
+            assert_eq!(mode_for(true, true, &report(true, props, 1)), Mode::Binaries, "properties {props:?}");
+        }
+        // No feature: the VkPipelineCache path, named.
+        assert!(matches!(mode_for(true, true, &report(true, [1, 1, 1, 1, 1], 0)), Mode::CacheData(why) if why.contains("pipelineBinaries")));
+        // No extension.
+        assert!(matches!(mode_for(true, true, &report(false, [0; 5], 0)), Mode::CacheData(why) if why.contains("VK_KHR_pipeline_binary")));
+        // A property the driver did not write (a structure type it did not know leaves 0xFFFF).
+        assert!(matches!(mode_for(true, true, &report(true, [0xFFFF, 1, 1, 1, 1], 1)), Mode::CacheData(_)));
+        // A feature value that is not a VkBool32 0 or 1.
+        assert!(matches!(mode_for(true, true, &report(true, [1; 5], 0xFFFF)), Mode::CacheData(_)));
+        assert!(matches!(mode_for(true, true, &report(true, [1; 5], 2)), Mode::CacheData(_)));
+        // No maintenance5 (the capture flag).
+        assert!(matches!(mode_for(true, false, &good), Mode::CacheData(why) if why.contains("maintenance5")));
+        // Not asked for: cache data whatever the device offers.
+        assert!(matches!(mode_for(false, true, &good), Mode::CacheData(why) if why.contains("DS_PIPELINE_BINARIES")));
     }
 }

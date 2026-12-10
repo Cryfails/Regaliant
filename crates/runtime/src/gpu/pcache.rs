@@ -28,6 +28,14 @@
 //! cache object or the driver's own cache. On this driver the cache data
 //! alone did not spare a compile once the driver's cache was reset
 //! (FINDINGS.md 2026-11-08 evening).
+//!
+//! Each pipeline's binaries are kept with the pipeline key of the create info they were made from
+//! (`pbin::Fns::pipeline_key`, Vulkan's vkGetPipelineKeyKHR: matching keys mean the pipelines
+//! produce identical binary contents) and are used only when the current create info's key is that
+//! one (`check_key`). A different key, a file made before keys were kept, or a key the driver did
+//! not give means that one pipeline compiles and its binaries are captured again, counted by name
+//! (`KEY`); binaries are never switched off for the whole store (until 2026-12-10 `binaries-mode.txt`
+//! did that after 24 refusals, and every later create was a full driver compile).
 
 use crate::gpu::native_pass::direct::work::{DeviceWork, Site};
 use super::vk::ctx;
@@ -47,13 +55,20 @@ const BIN_BUDGET: u64 = 4 << 30;
 /// their code, and binaries of other code must never be used), the binaries
 /// (key, data; data of SHARED_MIN bytes or more kept once, in `<key>.shared`,
 /// and marked u64::MAX here), an FNV-1a hash of all before it.
-const PB_MAGIC: &[u8; 8] = b"DSPBIN03";
+/// (The pipeline's own key follows the fingerprint in `DSPBIN04`; `DSPBIN03` files hold none and
+/// are made again, `check_key`.)
+const PB_MAGIC: &[u8; 8] = b"DSPBIN04";
+const PB_MAGIC_V3: &[u8; 8] = b"DSPBIN03";
 const SHARED_MIN: usize = 1 << 20;
 /// [pipelines made from binaries, their ns, binaries refused or failed,
 /// pipelines whose binaries were captured, their bytes, capture ns, captures
 /// failed, ns reading and decoding the files, making the binary objects,
-/// making the pipelines, destroying the binary objects].
-static PB: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+/// making the pipelines, destroying the binary objects, ns asking the driver for pipeline keys].
+static PB: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+/// What the pipeline-key check found, by name [binaries used with a matching key, key differs
+/// (compiled and captured again), file without a key (made before keys were kept: compiled and
+/// captured again), the driver gave no key (compiled, the file kept without one), key queries made].
+static KEY: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// Binary files of other code under a pipeline's key (made again).
 static PB_STALE: AtomicU64 = AtomicU64::new(0);
 /// Stored binaries made under another global key (the driver's: a store it no longer takes).
@@ -1118,8 +1133,12 @@ fn process_alive(pid: u32) -> bool {
 /// the store: with pipeline binaries on (`vk::pipeline_binaries`), from its
 /// stored binaries when it has them (and they were made from the same code,
 /// `fp`), else made anew with its binaries captured into the store; without
-/// them through its cache file (`with_cache`).
-pub fn create_with(kind: char, key: u64, fp: u64, create: impl Fn(Via) -> Result<vk::Pipeline, String>) -> Result<vk::Pipeline, String> {
+/// them through its cache file (`with_cache`). `info`: the pipeline's create info (a
+/// VkComputePipelineCreateInfo or VkGraphicsPipelineCreateInfo as `create` builds it, without
+/// capture flags or binaries in its chain), valid for the call: its pipeline key is stored with the
+/// binaries and compared before they are used (`check_key`). Cost per creation with binaries on: one
+/// driver key query (hashing the create info; nothing compiled), none per frame, draw or dispatch.
+pub fn create_with(kind: char, key: u64, fp: u64, info: *const std::ffi::c_void, create: impl Fn(Via) -> Result<vk::Pipeline, String>) -> Result<vk::Pipeline, String> {
     // (A pipeline whose compile crashed this driver before (`crashed.txt`) is not made again,
     // however it is asked for: its draw or dispatch goes without it. Until 2026-11-21 night only
     // background compiles left it out, so a draw needing it crashed every session that reached
@@ -1164,58 +1183,83 @@ pub fn create_with(kind: char, key: u64, fp: u64, create: impl Fn(Via) -> Result
     // (Nor does the launcher's probe change them: a refused binary stays, the pipeline made without
     // capturing.)
     let keep = ctx().validation || READ_ONLY.load(Ordering::Relaxed);
+    let mut cur = CurrentKey { pb, info, kind, key, got: None };
     if let Some(p) = &path {
         let t = std::time::Instant::now();
         let stored = std::fs::read(p).ok().and_then(|b| decode_pb(&b, &pb.global, fp));
         PB[7].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        if let Some(stored) = stored {
-            let tb = std::time::Instant::now();
-            let shared_ok = stored.iter().all(|part| match part {
-                super::vk::pbin::Part::Shared(k) => pb.has_shared(k) || load_shared(k).is_some_and(|d| pb.share(k, &d).is_ok()),
-                super::vk::pbin::Part::Own(..) => true,
-            });
-            // (`DS_SIM_PB_REFUSE=1`, a test: every stored binary refused, as the other PC's
-            // driver refused the preparation's.)
-            let shared_ok = shared_ok && !sim_refuse();
-            let r = match shared_ok.then(|| pb.from_parts(&stored)) {
-                Some(Ok((handles, own))) => {
-                    PB[8].fetch_add(tb.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                    let tc = std::time::Instant::now();
-                    CREATING.fetch_add(1, Ordering::Relaxed);
-                    let r = create(Via { cache: vk::PipelineCache::null(), capture: false, binaries: Some(&handles) });
-                    CREATING.fetch_sub(1, Ordering::Relaxed);
-                    PB[9].fetch_add(tc.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                    let td = std::time::Instant::now();
-                    pb.destroy(&own);
-                    PB[10].fetch_add(td.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                    r
+        if let Some((stored, stored_key)) = stored {
+            // (Vulkan, vkGetPipelineKeyKHR: matching pipeline keys mean identical binary contents.
+            // Only a match uses the stored binaries; any other result compiles this one pipeline
+            // and, below, captures its binaries again. Never a switch for the whole store.)
+            let check = check_key(&stored_key, cur.get());
+            match check {
+                KeyCheck::Differs => {
+                    KEY[1].fetch_add(1, Ordering::Relaxed);
                 }
-                Some(Err(e)) => Err(format!("binaries from their data: {e}")),
-                None if sim_refuse() => Err("refused (DS_SIM_PB_REFUSE)".to_string()),
-                None => Err("a shared binary is missing".to_string()),
-            };
-            match r {
-                Ok(pipe) => {
-                    PB[0].fetch_add(1, Ordering::Relaxed);
-                    PB[1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                    touch_later(p);
-                    return Ok(pipe);
+                KeyCheck::Unkeyed => {
+                    KEY[2].fetch_add(1, Ordering::Relaxed);
                 }
-                Err(e) => {
-                    if PB[2].fetch_add(1, Ordering::Relaxed) < 8 {
-                        crate::warn!("pipeline cache: the binaries of {kind}{key:016x} were not used ({e}); made anew");
-                    }
-                    if !keep {
-                        note_refusal();
-                    }
-                    if keep {
-                        crate::perfhud::note_shader(true);
+                // (No key from the driver: counted by `CurrentKey::get`.)
+                KeyCheck::NoKeyNow | KeyCheck::Match => {}
+            }
+            if keep && check != KeyCheck::Match {
+                // (Validation layer or a read-only session: the file stays as it is, the pipeline made for this session.)
+                crate::perfhud::note_shader(true);
+                CREATING.fetch_add(1, Ordering::Relaxed);
+                let r = create(Via { cache: vk::PipelineCache::null(), capture: false, binaries: None });
+                CREATING.fetch_sub(1, Ordering::Relaxed);
+                return r;
+            }
+            if check == KeyCheck::Match {
+                let tb = std::time::Instant::now();
+                let shared_ok = stored.iter().all(|part| match part {
+                    super::vk::pbin::Part::Shared(k) => pb.has_shared(k) || load_shared(k).is_some_and(|d| pb.share(k, &d).is_ok()),
+                    super::vk::pbin::Part::Own(..) => true,
+                });
+                // (`DS_SIM_PB_REFUSE=1`, a test: every stored binary refused, as the other PC's
+                // driver refused the preparation's.)
+                let shared_ok = shared_ok && !sim_refuse();
+                let r = match shared_ok.then(|| pb.from_parts(&stored)) {
+                    Some(Ok((handles, own))) => {
+                        PB[8].fetch_add(tb.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        let tc = std::time::Instant::now();
                         CREATING.fetch_add(1, Ordering::Relaxed);
-                        let r = create(Via { cache: vk::PipelineCache::null(), capture: false, binaries: None });
+                        let r = create(Via { cache: vk::PipelineCache::null(), capture: false, binaries: Some(&handles) });
                         CREATING.fetch_sub(1, Ordering::Relaxed);
-                        return r;
+                        PB[9].fetch_add(tc.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        let td = std::time::Instant::now();
+                        pb.destroy(&own);
+                        PB[10].fetch_add(td.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        r
                     }
-                    discard_refused(p);
+                    Some(Err(e)) => Err(format!("binaries from their data: {e}")),
+                    None if sim_refuse() => Err("refused (DS_SIM_PB_REFUSE)".to_string()),
+                    None => Err("a shared binary is missing".to_string()),
+                };
+                match r {
+                    Ok(pipe) => {
+                        PB[0].fetch_add(1, Ordering::Relaxed);
+                        KEY[0].fetch_add(1, Ordering::Relaxed);
+                        PB[1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        touch_later(p);
+                        return Ok(pipe);
+                    }
+                    Err(e) => {
+                        // (The driver refused binaries whose pipeline key matched: this pipeline's
+                        // are made again, no count of refusals switches the store's binaries off.)
+                        if PB[2].fetch_add(1, Ordering::Relaxed) < 8 {
+                            crate::warn!("pipeline cache: the binaries of {kind}{key:016x} were not used ({e}); made anew");
+                        }
+                        if keep {
+                            crate::perfhud::note_shader(true);
+                            CREATING.fetch_add(1, Ordering::Relaxed);
+                            let r = create(Via { cache: vk::PipelineCache::null(), capture: false, binaries: None });
+                            CREATING.fetch_sub(1, Ordering::Relaxed);
+                            return r;
+                        }
+                        discard_refused(p);
+                    }
                 }
             }
         }
@@ -1238,7 +1282,9 @@ pub fn create_with(kind: char, key: u64, fp: u64, create: impl Fn(Via) -> Result
         let t = std::time::Instant::now();
         match pb.capture(*pipe, &|k| shared_path(k).is_some_and(|p| p.exists())) {
             Ok(bins) => {
-                let enc = encode_pb(&pb.global, fp, &bins);
+                // (With the key of this create info; none when the driver gave none.)
+                let pkey = cur.get().map(|k| k.to_vec()).unwrap_or_default();
+                let enc = encode_pb(&pb.global, fp, &pkey, &bins);
                 if write_file(p, &enc) {
                     PB[3].fetch_add(1, Ordering::Relaxed);
                     PB[4].fetch_add(enc.len() as u64, Ordering::Relaxed);
@@ -1326,13 +1372,16 @@ fn load_shared(key: &[u8]) -> Option<Vec<u8>> {
     Some(b)
 }
 
-/// A pipeline binary file (`PB_MAGIC`); shared data stored once apart.
-fn encode_pb(global: &[u8], fp: u64, bins: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
-    let mut w = Vec::with_capacity(64 + bins.iter().map(|b| b.0.len() + b.1.len().min(SHARED_MIN) + 12).sum::<usize>());
+/// A pipeline binary file (`PB_MAGIC`); shared data stored once apart. `pkey`: the pipeline key
+/// of the create info the binaries were made from (empty: none was given).
+fn encode_pb(global: &[u8], fp: u64, pkey: &[u8], bins: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
+    let mut w = Vec::with_capacity(96 + bins.iter().map(|b| b.0.len() + b.1.len().min(SHARED_MIN) + 12).sum::<usize>());
     w.extend_from_slice(PB_MAGIC);
     w.extend_from_slice(&(global.len() as u32).to_le_bytes());
     w.extend_from_slice(global);
     w.extend_from_slice(&fp.to_le_bytes());
+    w.extend_from_slice(&(pkey.len() as u32).to_le_bytes());
+    w.extend_from_slice(pkey);
     w.extend_from_slice(&(bins.len() as u32).to_le_bytes());
     for (k, d) in bins {
         w.extend_from_slice(&(k.len() as u32).to_le_bytes());
@@ -1353,12 +1402,13 @@ fn encode_pb(global: &[u8], fp: u64, bins: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
     w
 }
 
-/// `encode_pb`'s inverse; None for another global key, other code (`fp`)
-/// or a damaged file.
-fn decode_pb(b: &[u8], global: &[u8], fp: u64) -> Option<Vec<super::vk::pbin::Part>> {
-    if b.len() < 8 + 4 + 4 + 8 || &b[..8] != PB_MAGIC {
+/// `encode_pb`'s inverse: the binaries and the file's pipeline key (empty for a `DSPBIN03` file
+/// or one stored without a key); None for another global key, other code (`fp`) or a damaged file.
+fn decode_pb(b: &[u8], global: &[u8], fp: u64) -> Option<(Vec<super::vk::pbin::Part>, Vec<u8>)> {
+    if b.len() < 8 + 4 + 4 + 8 || (&b[..8] != PB_MAGIC && &b[..8] != PB_MAGIC_V3) {
         return None;
     }
+    let with_key = &b[..8] == PB_MAGIC;
     let (body, tail) = b.split_at(b.len() - 8);
     if fnv64(body) != u64::from_le_bytes(tail.try_into().ok()?) {
         return None;
@@ -1378,6 +1428,15 @@ fn decode_pb(b: &[u8], global: &[u8], fp: u64) -> Option<Vec<super::vk::pbin::Pa
         PB_STALE.fetch_add(1, Ordering::Relaxed);
         return None;
     }
+    let pkey = if with_key {
+        let kl = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
+        if kl > super::vk::pbin::MAX_KEY {
+            return None;
+        }
+        take(kl)?.to_vec()
+    } else {
+        Vec::new()
+    };
     let n = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
     if n == 0 || n > 64 {
         return None;
@@ -1394,7 +1453,60 @@ fn decode_pb(b: &[u8], global: &[u8], fp: u64) -> Option<Vec<super::vk::pbin::Pa
             out.push(super::vk::pbin::Part::Own(k, d));
         }
     }
-    Some(out)
+    Some((out, pkey))
+}
+
+/// What the pipeline-key check of a stored pipeline found: `stored` is the key its file holds
+/// (empty: none), `current` the key of the create info now (None: the driver gave none).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeyCheck {
+    /// The same create info: its binaries are used.
+    Match,
+    /// Another create info (a changed driver compile input, module, layout or state): this one
+    /// pipeline compiles and its binaries are captured again.
+    Differs,
+    /// A file made before keys were kept: compiled and captured again, with a key.
+    Unkeyed,
+    /// The driver gave no key now: compiled, nothing can be compared.
+    NoKeyNow,
+}
+
+pub(crate) fn check_key(stored: &[u8], current: Option<&[u8]>) -> KeyCheck {
+    match current {
+        None => KeyCheck::NoKeyNow,
+        Some(_) if stored.is_empty() => KeyCheck::Unkeyed,
+        Some(c) if c == stored => KeyCheck::Match,
+        Some(_) => KeyCheck::Differs,
+    }
+}
+
+/// The key of the current create info, asked once per creation, only where it is needed (a
+/// stored file to compare, or a capture to store); a failed query is counted once per creation
+/// and logged for the first few.
+struct CurrentKey<'a> {
+    pb: &'a super::vk::pbin::Fns,
+    info: *const std::ffi::c_void,
+    kind: char,
+    key: u64,
+    got: Option<Option<Vec<u8>>>,
+}
+
+impl CurrentKey<'_> {
+    fn get(&mut self) -> Option<&[u8]> {
+        if self.got.is_none() {
+            let t = std::time::Instant::now();
+            let r = self.pb.pipeline_key(self.info);
+            KEY[4].fetch_add(1, Ordering::Relaxed);
+            PB[11].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            if let Err(e) = &r {
+                if KEY[3].fetch_add(1, Ordering::Relaxed) < 8 {
+                    crate::warn!("pipeline cache: the pipeline key of {}{:016x} was not given ({e}): its binaries are not compared", self.kind, self.key);
+                }
+            }
+            self.got = Some(r.ok());
+        }
+        self.got.as_ref().and_then(|k| k.as_deref())
+    }
 }
 
 /// One status line.
@@ -1429,7 +1541,7 @@ pub fn status() -> String {
             String::new()
         } else {
             format!(
-                "    pipeline binaries: {} pipelines made from them ({:.0} us each: file {:.0}, binary objects {:.0}, pipeline {:.0}, destroy {:.0}), {} refused or failed, {} of other code; {} captured ({} MiB, {:.0} us each), {} captures failed\n",
+                "    pipeline binaries: {} pipelines made from them ({:.0} us each: file {:.0}, binary objects {:.0}, pipeline {:.0}, destroy {:.0}), {} refused or failed, {} of other code; {} captured ({} MiB, {:.0} us each), {} captures failed; pipeline keys: {} matched, {} differed (compiled again), {} stored files without a key (compiled again), {} not given by the driver ({:.0} us a query)\n",
                 b[0],
                 b[1] as f64 / b[0].max(1) as f64 / 1000.0,
                 b[7] as f64 / b[0].max(1) as f64 / 1000.0,
@@ -1441,7 +1553,12 @@ pub fn status() -> String {
                 b[3],
                 b[4] >> 20,
                 b[5] as f64 / (b[3] + b[6]).max(1) as f64 / 1000.0,
-                b[6]
+                b[6],
+                KEY[0].load(Ordering::Relaxed),
+                KEY[1].load(Ordering::Relaxed),
+                KEY[2].load(Ordering::Relaxed),
+                KEY[3].load(Ordering::Relaxed),
+                b[11] as f64 / KEY[4].load(Ordering::Relaxed).max(1) as f64 / 1000.0
             )
         }
     }
@@ -1524,6 +1641,134 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod pipeline_binary_tests {
+    use super::*;
+    use crate::gpu::vk::pbin::Part;
+
+    const GLOBAL: &[u8] = b"global-key-of-a-device";
+
+    fn bins() -> Vec<(Vec<u8>, Vec<u8>)> {
+        vec![(vec![1u8; 32], vec![9u8; 300]), (vec![2u8; 20], vec![7u8; 10])]
+    }
+
+    /// A file as `DSPBIN03` wrote it: no pipeline key after the fingerprint.
+    fn v3_file(fp: u64) -> Vec<u8> {
+        let mut w = Vec::new();
+        w.extend_from_slice(PB_MAGIC_V3);
+        w.extend_from_slice(&(GLOBAL.len() as u32).to_le_bytes());
+        w.extend_from_slice(GLOBAL);
+        w.extend_from_slice(&fp.to_le_bytes());
+        w.extend_from_slice(&1u32.to_le_bytes());
+        w.extend_from_slice(&4u32.to_le_bytes());
+        w.extend_from_slice(b"kkkk");
+        w.extend_from_slice(&3u64.to_le_bytes());
+        w.extend_from_slice(b"abc");
+        let h = fnv64(&w);
+        w.extend_from_slice(&h.to_le_bytes());
+        w
+    }
+
+    /// Every value of the check: same key, another key (a different length too), a file with no
+    /// key, and a driver that gave none now.
+    #[test]
+    fn pipeline_binary_key_check_every_value() {
+        let k1 = [1u8; 32];
+        let mut k2 = k1;
+        k2[31] ^= 1;
+        assert_eq!(check_key(&k1, Some(&k1)), KeyCheck::Match);
+        assert_eq!(check_key(&k1, Some(&k2)), KeyCheck::Differs);
+        assert_eq!(check_key(&k1, Some(&k1[..16])), KeyCheck::Differs);
+        assert_eq!(check_key(&k1[..16], Some(&k1)), KeyCheck::Differs);
+        assert_eq!(check_key(&[], Some(&k1)), KeyCheck::Unkeyed);
+        assert_eq!(check_key(&k1, None), KeyCheck::NoKeyNow);
+        assert_eq!(check_key(&[], None), KeyCheck::NoKeyNow);
+        // Only a match uses the binaries: the three others compile this one pipeline.
+        for (stored, now) in [(&k1[..], Some(&k2[..])), (&[][..], Some(&k1[..])), (&k1[..], None)] {
+            assert_ne!(check_key(stored, now), KeyCheck::Match);
+        }
+    }
+
+    /// The file keeps the pipeline key; the binaries come back as they went in (must change
+    /// nothing for them); another global key, other code or damage still refuse the file.
+    #[test]
+    fn pipeline_binary_file_keeps_the_key() {
+        let _blocks = crate::mem::test_state::PCACHE.lock();
+        let key = [0xABu8; 32];
+        for pkey in [&key[..], &key[..1], &[][..]] {
+            let enc = encode_pb(GLOBAL, 77, pkey, &bins());
+            assert!(enc.starts_with(PB_MAGIC));
+            let (parts, got) = decode_pb(&enc, GLOBAL, 77).expect("decodes");
+            assert_eq!(got, pkey);
+            assert_eq!(parts.len(), 2);
+            assert!(matches!(&parts[0], Part::Own(k, d) if k == &vec![1u8; 32] && d == &vec![9u8; 300]));
+            assert!(matches!(&parts[1], Part::Own(k, d) if k == &vec![2u8; 20] && d == &vec![7u8; 10]));
+            assert!(decode_pb(&enc, b"another-device", 77).is_none());
+            assert!(decode_pb(&enc, GLOBAL, 78).is_none());
+            let mut bad = enc.clone();
+            let mid = bad.len() / 2;
+            bad[mid] ^= 0xFF;
+            assert!(decode_pb(&bad, GLOBAL, 77).is_none());
+        }
+        // A key longer than VK_MAX_PIPELINE_BINARY_KEY_SIZE_KHR is no key: the file is refused.
+        let long = encode_pb(GLOBAL, 77, &[5u8; 33], &bins());
+        assert!(decode_pb(&long, GLOBAL, 77).is_none());
+        // A shared binary stays a shared part.
+        // (Empty data marks a shared binary stored before, `pbin::Fns::capture`.)
+        let enc = encode_pb(GLOBAL, 77, &key, &[(vec![3u8; 8], Vec::new())]);
+        let (parts, _) = decode_pb(&enc, GLOBAL, 77).unwrap();
+        assert!(matches!(&parts[0], Part::Shared(k) if k == &vec![3u8; 8]));
+    }
+
+    /// A store made before keys were kept (`DSPBIN03`, binaries-mode.txt or not): the file still
+    /// reads, with no key, so its pipeline compiles and is captured again with one.
+    #[test]
+    fn pipeline_binary_old_store_without_keys_recaptures() {
+        let f = v3_file(5);
+        let (parts, key) = decode_pb(&f, GLOBAL, 5).expect("an old file reads");
+        assert!(key.is_empty());
+        assert!(matches!(&parts[0], Part::Own(k, d) if k == b"kkkk" && d == b"abc"));
+        let now = [4u8; 32];
+        assert_eq!(check_key(&key, Some(&now)), KeyCheck::Unkeyed);
+        // Its recapture is a file with the key, which then matches.
+        let (_, key2) = decode_pb(&encode_pb(GLOBAL, 5, &now, &bins()), GLOBAL, 5).unwrap();
+        assert_eq!(check_key(&key2, Some(&now)), KeyCheck::Match);
+        // The old file's own checks still hold: other code is refused.
+        assert!(decode_pb(&f, GLOBAL, 6).is_none());
+    }
+
+    /// Non-comment lines of a source file.
+    fn code(text: &str) -> String {
+        text.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("
+")
+    }
+
+    /// No store-wide off switch is left: no code writes, reads or copies binaries-mode.txt, no
+    /// session count turns binaries off, so a store that has the file (binaries = off) is used as
+    /// any other and its pipelines are checked one by one.
+    #[test]
+    fn pipeline_binary_no_store_wide_off_switch() {
+        let pc = code(include_str!("pcache.rs").split("mod pipeline_binary_tests {").next().unwrap());
+        for gone in ["binaries-mode", "fn turn_binaries_off", "fn binaries_off_for", "fn note_refusal", "note_refusal()", "turn_binaries_off("] {
+            assert!(!pc.contains(gone), "pcache.rs still has `{gone}`");
+        }
+        let vk = code(include_str!("vk/mod.rs"));
+        assert!(!vk.contains("binaries-mode") && !vk.contains("binaries_off_for") && !vk.contains("store_off"), "vk::init reads the old mode file");
+        let launcher = code(include_str!("../../../launcher/src/shaders.rs"));
+        assert!(!launcher.contains("binaries-mode"), "the launcher copies or reads the old mode file");
+    }
+
+    /// Pipelines whose create info has no VkPipelineBinaryInfoKHR of binaries and no capture flag
+    /// are what `create_with` is given: both call sites pass the create info itself.
+    #[test]
+    fn pipeline_binary_call_sites_pass_their_create_info() {
+        let exec = code(include_str!("exec.rs"));
+        assert!(exec.contains("&ci as *const vk::ComputePipelineCreateInfo as *const std::ffi::c_void, make)"));
+        let draw = code(include_str!("exec/draw.rs"));
+        assert!(draw.contains("create_with('g', hkey, fp, &gpci as *const vk::GraphicsPipelineCreateInfo as *const std::ffi::c_void"));
+    }
+}
+
 /// `dsport --pb-test` (diagnosis): pipeline binaries on one small compute
 /// pipeline with no title running: made, its binaries probed from the
 /// driver's internal cache, then made with CAPTURE_DATA and its binaries
@@ -1562,44 +1807,10 @@ pub fn set_identity(device: &str, cache_id: &str) {
     let _ = IDENTITY.set((device.to_string(), cache_id.to_string()));
 }
 
-/// The store's pipeline-binary mode (`binaries-mode.txt` in the store, 2026-11-20): `binaries =
-/// off` for this device and pipeline cache id when its driver refused binaries another process
-/// made (a session's own count, `note_refusal`, or the launcher's check, `pb_check`). The store
-/// then keeps cache data with the driver's own cache on, as before 2026-11-08 (the other PC's
-/// driver refused 259 of the 262 binaries its preparation had made, 2026-11-19).
-fn mode_file() -> Option<PathBuf> {
-    DIR.get().map(|d| d.join("binaries-mode.txt"))
-}
-
-/// Why the store's binaries are off for this device and cache id (None: they are not).
-pub fn binaries_off_for(device: &str, cache_id: &str) -> Option<String> {
-    let t = std::fs::read_to_string(mode_file()?).ok()?;
-    let get = |k: &str| t.lines().find_map(|l| l.split_once('=').filter(|(a, _)| a.trim() == k).map(|(_, b)| b.trim().to_string()));
-    (get("binaries").as_deref() == Some("off") && get("device").as_deref() == Some(device) && get("cache_id").as_deref() == Some(cache_id)).then(|| get("why").unwrap_or_default())
-}
-
-/// Writes the mode file: binaries off for this device and cache id, and why.
-pub fn turn_binaries_off(why: &str) -> bool {
-    if super::storero::active() {
-        return false;
-    }
-    let (Some(p), Some((dev, id))) = (mode_file(), IDENTITY.get()) else { return false };
-    let t = format!("# The pipeline store keeps cache data, not binaries, for this graphics card and driver (written by the game)\nbinaries = off\ndevice = {dev}\ncache_id = {id}\nwhy = {why}\n");
-    std::fs::write(p, t).is_ok()
-}
-
-/// A session's own count of refused binaries: once 24 were refused and at most a quarter as many
-/// used, the next sessions keep cache data (`turn_binaries_off`).
-fn note_refusal() {
-    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let (made, refused) = (PB[0].load(Ordering::Relaxed), PB[2].load(Ordering::Relaxed));
-    if refused >= 24 && made * 4 <= refused && !DONE.swap(true, Ordering::Relaxed) {
-        let why = format!("a session's driver refused {refused} of its stored binaries and took {made}");
-        if turn_binaries_off(&why) {
-            crate::warn!("pipeline cache: the driver refused {refused} stored binaries and took {made}: the next sessions keep cache data instead (binaries-mode.txt)");
-        }
-    }
-}
+// (Until 2026-12-10 the store had a pipeline-binary mode file, `binaries-mode.txt`, that switched
+// binaries off for the card and driver after refusals: none of its code is left. A store that has
+// the file keeps working, the file ignored: each pipeline's binaries are checked by their own
+// pipeline key, `check_key`.)
 
 /// `--pb-check write|read` (the launcher's check before a preparation, 2026-11-20): whether this
 /// PC's driver takes what another process stored, as a game session must take the preparation's.
@@ -1641,6 +1852,7 @@ pub fn pb_check(phase: &str) -> i32 {
         // (This mode's file only: one the other mode left says nothing about this one.)
         let stored_before = stored_cheap('q', key);
         let pb = [PB[0].load(Ordering::Relaxed), PB[2].load(Ordering::Relaxed), PB_OTHER_KEY.load(Ordering::Relaxed)];
+        let keys = [KEY[1].load(Ordering::Relaxed), KEY[2].load(Ordering::Relaxed)];
         let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
         // (Cache data read: the driver must serve it without compiling, else the pipeline is not
         // made at all: pipelineCreationCacheControl.)
@@ -1660,13 +1872,15 @@ pub fn pb_check(phase: &str) -> i32 {
             }
             unsafe { c.device.work_compute_pipelines(via.cache, &[ci], None, Site::Pcache) }.map(|v| v[0]).map_err(|(_, e)| format!("{e}"))
         };
-        let r = create_with('q', key, fp, make);
+        let r = create_with('q', key, fp, &ci as *const vk::ComputePipelineCreateInfo as *const std::ffi::c_void, make);
         let from_bins = PB[0].load(Ordering::Relaxed) > pb[0];
         let refused = PB[2].load(Ordering::Relaxed) > pb[1];
         let outcome = match (&r, binaries) {
             _ if !read => "made",
             (Ok(_), true) if from_bins => "from its binaries",
             (Ok(_), true) if refused => "its binaries refused, compiled again",
+            // (Its stored pipeline key is not the create info's key now: that one pipeline compiles and is stored again.)
+            (Ok(_), true) if KEY[1].load(Ordering::Relaxed) > keys[0] || KEY[2].load(Ordering::Relaxed) > keys[1] => "its pipeline key differs, compiled again",
             // (Stored under another key of the driver's: the store is stale, as when refused. Stored
             // but for another fingerprint (the check's kernel changed in a new version) or damaged:
             // the check's own file is what does not hold, so it counts as not stored; the reviews
@@ -1736,11 +1950,8 @@ pub fn pb_check(phase: &str) -> i32 {
     } else {
         21
     };
-    // (Binaries refused across processes: the store keeps cache data from now on, the mode file
-    // written here, where the driver's cache id is known; the launcher checks that way next.)
-    if code == 20 && binaries && phase == "read" && turn_binaries_off(&format!("the launcher's check: the driver refused {compiled} of 4 binaries another process made")) {
-        crate::warn!("pb-check read: binaries refused across processes: the store keeps cache data from now on (binaries-mode.txt)");
-    }
+    // (Binaries refused across processes: the pipelines that were compiled again have their binaries
+    // and pipeline keys stored again by this read; nothing switches the store's binaries off.)
     crate::info!("pb-check {phase}: {served} served from the store, {compiled} compiled again, {missing} not stored ({}): exit {code}", if binaries { "binaries" } else { "cache data" });
     println!("pb-check = {code}");
     code
@@ -1807,7 +2018,6 @@ mod storero_tests {
         assert!(BIN_DIR.get().is_some());
         assert_eq!(write_file(&dir.join("c0000000000000007.bin"), b"pipeline bytes"), !ro);
         set_identity("device", "cache id");
-        assert_eq!(turn_binaries_off("a test"), !ro);
         discard_refused(&dir.join("c0000000000000001.bin"));
         clear_crash_suspects_keep_inflight();
         // (The start-up prune and conversion run on a thread of their own.)

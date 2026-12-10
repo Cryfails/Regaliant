@@ -746,7 +746,7 @@ fn store_identity_file(app: &App) -> PathBuf {
 /// be compiled again at its first use), and the preparation's steps take a pipeline the store
 /// holds as made (`compbench::work_list`: after a driver update or a new version nothing would
 /// have been made again, the release review of 2026-11-20). The folder is renamed (at once)
-/// and deleted on a thread of its own; its binaries mode file (the store check's) is kept.
+/// and deleted on a thread of its own.
 fn retire_stale_store(app: &App) -> bool {
     let (translation, device, driver) = identity();
     // (The game's check did not answer, or not yet: the store's pipelines cannot be told stale,
@@ -789,7 +789,6 @@ fn retire_stale_store(app: &App) -> bool {
         }
         let same = same_identity;
         if !same && dir.is_dir() {
-            let mode = std::fs::read(dir.join("binaries-mode.txt")).ok();
             // (The compiler-crash list holds for the driver's cache id its lines name, whatever
             // the store's translation: kept, so a store set aside meets those crashes no more;
             // the review of 2026-11-21 night.)
@@ -806,10 +805,8 @@ fn retire_stale_store(app: &App) -> bool {
                         "the stored pipelines were made for another translation, card or driver: set aside"
                     },
                 );
-                if let Some(m) = mode {
-                    let _ = std::fs::create_dir_all(&dir);
-                    let _ = std::fs::write(dir.join("binaries-mode.txt"), m);
-                }
+                // (Not the old binaries-mode.txt: the game no longer switches a store's binaries off, it
+                // checks each pipeline's own pipeline key, so a new store starts with binaries on.)
                 if let Some(c) = crashed {
                     let _ = std::fs::create_dir_all(&dir);
                     let _ = std::fs::write(dir.join("crashed.txt"), c);
@@ -1903,13 +1900,11 @@ pub fn tick(app: &mut App) {
             let next = match (step, code) {
                 (Step::CheckWrite, 0) => Some(Step::CheckRead),
                 (Step::CheckRead, 0) => {
-                    let cache = std::fs::read_to_string(app.paths.shaders().join("pipelines").join("binaries-mode.txt")).is_ok_and(|t| t.lines().any(|l| l.replace(' ', "") == "binaries=off"));
-                    // (The form the store keeps: cache data unless binaries are asked for, or the
-                    // mode file turned them off.)
-                    record_check(app, if cache || !binaries_form() { "cache" } else { "binaries" });
+                    // (The form the store keeps: cache data unless binaries are asked for.)
+                    record_check(app, if !binaries_form() { "cache" } else { "binaries" });
                     Some(go)
                 }
-                // (A second round turns binaries to cache data and checks that: only when the
+                // (A second round writes the check's pipelines again, with their pipeline keys, and reads them: only when the
                 // store kept binaries; with cache data it would repeat the same check.)
                 (Step::CheckRead, 20) if app.shaders.check_round < 2 && binaries_form() => {
                     app.shaders.check_round = 2;

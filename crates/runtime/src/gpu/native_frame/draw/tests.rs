@@ -673,7 +673,7 @@ fn regs_with(base: u64) -> Regs {
     set(&mut r, 0x28714, 0x4);
     set(&mut r, 0x28C60, (base >> 8) as u32);
     set(&mut r, 0x28E40, (base >> 40) as u32);
-    set(&mut r, 0x28C70, (5 << 2) | (7 << 8));
+    set(&mut r, 0x28C70, (5 << 2) | (7 << 8) | (1 << 18));
     set(&mut r, 0x28EC0, ((3840 - 1) << 14) | (2160 - 1));
     set(&mut r, 0x28EE0, 27 << 14);
     // VGT_SHADER_STAGES_EN of the saved draws (PRIMGEN_EN and PRIMGEN_PASSTHRU_EN: the merged NGG stage, no tessellation or geometry
@@ -2503,7 +2503,7 @@ fn an_export_class_the_target_does_not_have_is_refused_by_name() {
     let mut r = rig();
     uint_program(&mut r);
     let mut regs = regs_with(0x10d0980000);
-    set(&mut regs, 0x28C70, (4 << 2) | (4 << 8));
+    set(&mut regs, 0x28C70, (4 << 2) | (4 << 8) | (1 << 18));
     assert_eq!(r.auto(&regs), Verdict::Done);
     // A slot the store does not export is not checked.
     let mut r = rig();
@@ -3914,6 +3914,31 @@ fn a_draw_with_two_face_states_is_recorded_once_for_each_face_or_once_with_a_nam
     assert_eq!((count(&log, "draw"), holes.len()), (1, 0), "{log:#?}");
 }
 
+/// The colour write conversion bits (CB_COLOR0_INFO BLEND_CLAMP bit 15 and ROUND_MODE bit 18) are not a refusal: the draw is made, with a named
+/// hole only where the word differs from the AMD driver rule for the format (`targets::conversion_holes`).
+#[test]
+fn a_colour_slot_off_the_amd_conversion_rule_is_drawn_with_a_named_hole_and_one_on_the_rule_with_none() {
+    let run = |info: u32, blend: u32| {
+        let mut r = rig();
+        script_textured(&mut r, 0x1000, 0x10_0100);
+        let mut regs = regs_with(0x10d0980000);
+        set(&mut regs, 0x28C70, info);
+        set(&mut regs, 0x28780, blend);
+        assert_eq!(r.auto(&regs), Verdict::Done);
+        r.close();
+        (count(&r.take(), "draw"), r.holes.0.iter().map(|h| h.name.to_string()).collect::<Vec<_>>())
+    };
+    let (float, unorm) = ((5 << 2) | (7 << 8), 5 << 2);
+    // Float with ROUND_MODE 1 (the game's word): drawn, no hole. With ROUND_MODE 0: drawn, the round hole.
+    assert_eq!(run(float | (1 << 18), 0), (1, vec![]));
+    assert_eq!(run(float, 0), (1, vec![targets::refusal::ROUND_MODE_OFF.to_string()]));
+    // UNORM with ROUND_MODE 0 and the blend on: clamp 1 is the rule; clamp 0 is the hole; the blend off has no clamp to read.
+    let blend_on = 1 << 30;
+    assert_eq!(run(unorm | (1 << 15), blend_on), (1, vec![]));
+    assert_eq!(run(unorm, blend_on), (1, vec![targets::refusal::BLEND_CLAMP_OFF.to_string()]));
+    assert_eq!(run(unorm, 0), (1, vec![]));
+}
+
 /// A V# that does not check the byte offset (RDNA2 ISA 8.1, Table 35, OOB_SELECT 1 and 2) is bound as far as the arena run behind its base
 /// (`unchecked_runs`, `global_extent_stand_in`) in every access form that names a lane past it (`ring_buffer` with address mode), whatever
 /// bytes it states: the hardware reads memory past them. Without the ring or address mode it keeps its refusal, and one V# with both a
@@ -4301,7 +4326,7 @@ fn a_sint_target_on_a_slot_the_stored_form_dropped_draws_through_its_second_form
     script_form(&mut r, splitting_stage(false));
     let mut regs = regs_with(0x10d0980000);
     // CB_COLOR0_INFO: FORMAT 4 (32 bit), NUMBER_TYPE 5 (SINT).
-    set(&mut regs, 0x28C70, (4 << 2) | (5 << 8));
+    set(&mut regs, 0x28C70, (4 << 2) | (5 << 8) | (1 << 18));
     // The form writes slot 0 as the one signed output at Location 0.
     let map = MrtMap { split: 0, classes: [0b010, 0, 0, 0, 0, 0, 0, 0], at: [0, 1, 2, 3, 4, 5, 6, 7], count: 1, dual: false };
     FORM_ANSWER.with(|a| *a.borrow_mut() = Some(a_form(77, map, [Some(MrtClass::Sint), None, None, None, None, None, None, None])));
@@ -4322,7 +4347,7 @@ fn a_sint_target_on_a_slot_the_stored_form_dropped_draws_through_its_second_form
         assert!(r.take().iter().all(|l| !l.starts_with("shaders") && !l.starts_with("draw")));
     }
     // A target of a class the stored form kept (float, unsigned) asks for no form and uses the stored objects with its Location map.
-    for info in [(5 << 2) | (7 << 8), (4 << 2) | (4 << 8)] {
+    for info in [(5 << 2) | (7 << 8) | (1 << 18), (4 << 2) | (4 << 8) | (1 << 18)] {
         let mut regs = regs.clone();
         set(&mut regs, 0x28C70, info);
         let mut r = rig();

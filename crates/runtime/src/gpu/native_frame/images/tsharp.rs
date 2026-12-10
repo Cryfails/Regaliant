@@ -613,8 +613,8 @@ impl NativeImages {
         }
         // Vulkan spec, `VkPhysicalDeviceLimits::maxSamplerAllocationCount`: "the maximum number of sampler objects, as created by
         // vkCreateSampler, which can simultaneously exist on a device". A state past it is refused by name, never given a near sampler.
-        if self.sampler_states.len() as u64 >= u64::from(c.limits.max_sampler_allocation_count) {
-            return Err(name::SAMPLER_ALLOCATION_LIMIT);
+        if let Some(why) = super::samplercap::sampler_allocation_refusal(self.sampler_states.len(), c.limits.max_sampler_allocation_count) {
+            return Err(why);
         }
         let mut ci = rres_sampler::create_info(&spec);
         let (dst, srgb, int) = match border {

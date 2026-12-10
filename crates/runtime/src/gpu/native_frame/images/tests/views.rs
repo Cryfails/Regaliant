@@ -26,6 +26,8 @@ use crate::gpu::native_frame::issue::seam::HoleSink;
 use crate::gpu::vk as gvk;
 use std::sync::{Mutex, MutexGuard};
 
+mod join;
+
 /// One device test at a time (the queue and the bindless view registry are shared).
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 

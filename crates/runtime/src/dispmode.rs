@@ -135,7 +135,7 @@ fn upscaling_sizes(area: Option<(u32, u32)>) -> ((u32, u32), (u32, u32)) {
 
 /// `rsize <w>x<h>` (0x0: the title's own size again; no window only).
 pub fn set_headless_size(w: u32, h: u32) -> Result<(), String> {
-    if crate::gpu::vk::present::area().is_some() {
+    if window_area().is_some() {
         return Err("rsize: a window's size follows the Render Scale".into());
     }
     if (w, h) != (0, 0) && !((320..=3840).contains(&w) && (180..=2160).contains(&h)) {
@@ -251,7 +251,7 @@ fn start_aspect() {
                 Some("0") => false,
                 _ => crate::pcsettings::window_mode().is_some_and(|m| m != 0),
             };
-            if !crate::gpu::vk::present::active() || !fullscreen {
+            if !window_active() || !fullscreen {
                 return;
             }
             use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
@@ -269,7 +269,7 @@ fn start_aspect() {
     let ow = (2160.0 * a / 8.0).round() as u32 * 8;
     OUTPUT.store((ow as u64) << 32 | 2160, Ordering::Relaxed);
     ASPECT.store((ow as f32 / 2160.0).to_bits(), Ordering::Relaxed);
-    if !RENDER_FROM_ENV.load(Ordering::Relaxed) && !crate::gpu::vk::present::active() {
+    if !RENDER_FROM_ENV.load(Ordering::Relaxed) && !window_active() {
         RENDER.store(headless_render(), Ordering::Relaxed);
     }
     crate::info!("aspect ratio {a:.3} (Aspect Ratio option {choice}): output {ow}x2160, the cameras' view widened, the UI centred where it is 16:9");
@@ -410,10 +410,75 @@ fn effective_size() -> u64 {
 static OUT_PENDING: AtomicU64 = AtomicU64::new(0);
 static OUT_TICKS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+/// The old core's upscaler code (`gpu::upscale`) is read by the tick only when the native frame
+/// is not selected (`DS_NATIVE_FRAME=1`): no old-core code runs beside a native frame (STAGE 2
+/// rule 4; rule `dispmode_old_upscale_inert`). The old upscalers (DLSS, FSR, XeSS) replace the
+/// title's TAA inside the old executor's draws; a native boot runs none of them. Its values for
+/// what the old reads gave: `upscale::active()` = false (the title's TAA runs, so the render size
+/// comes from `SCALE_PCT` over the window's area, `rsize`, or the title's own size, as for a TAA
+/// run), `UPSCALE_OUT` = 0 (no output size held), and the textures' added bias = 0 (`note_sizes`
+/// never called). The display size a native boot shows is the offscreen display image's own
+/// (the native present), not a value of this tick. One `OnceLock` read per call.
+fn old_upscale_reads() -> bool {
+    !crate::gpu::native_frame::selected()
+}
+
+/// The window's area the title's frame fills (its output's shape; None without a window). An old-core boot reads the
+/// old path's `vk::present::area()`; a native boot (`old_upscale_reads()` false) reads the native present's: the
+/// native display image's shape fitted into the swapchain's extent (`native_frame::present::area`; this tick's
+/// `output_size()` stands in for the display's shape until the first flip). The old path's present is not read there
+/// (STAGE 2 rule 4). Per tick: a few atomic loads.
+fn window_area() -> Option<(u32, u32)> {
+    if !old_upscale_reads() {
+        return crate::gpu::native_frame::present::area(output_size());
+    }
+    crate::gpu::vk::present::area()
+}
+
+/// A window shows the frames: the old path's `vk::present::active()`, or in a native boot the native present's window
+/// (`native_frame::present::window_up`; true from the window's creation, as the old flag is from the swapchain's).
+fn window_active() -> bool {
+    if !old_upscale_reads() {
+        return crate::gpu::native_frame::present::window_up();
+    }
+    crate::gpu::vk::present::active()
+}
+
+/// A render size the title left, for the old executor's render targets (`images::note_left_size`); a native boot has
+/// none of those images, so nothing is noted.
+fn old_note_left_size(w: u32, h: u32) {
+    if !old_upscale_reads() {
+        return;
+    }
+    crate::gpu::images::note_left_size(w, h);
+}
+
+/// The old upscaler's texture bias noted from the sizes in effect (not in a native boot).
+fn old_note_sizes() {
+    if !old_upscale_reads() {
+        return;
+    }
+    crate::gpu::upscale::note_sizes(render_size(), upscale_output().unwrap_or_else(output_size));
+}
+
+/// Whether an old upscaler replaces the TAA now (never in a native boot).
+fn old_upscaler_active() -> bool {
+    if !old_upscale_reads() {
+        return false;
+    }
+    crate::gpu::upscale::active()
+}
+
+/// The tick's upscaling decision from its inputs: an upscaler in the TAA's place, except in a run
+/// without a window with a size asked for by `rsize`. `active` is called only if `old_reads`.
+fn upscaling_now(old_reads: bool, active: impl FnOnce() -> bool, has_window: bool, headless_want: u64) -> bool {
+    old_reads && active() && !(!has_window && headless_want != 0)
+}
+
 pub fn tick() {
     apply_aspect();
-    // (The textures' bias for the upscaler's ratio, from the sizes in effect.)
-    crate::gpu::upscale::note_sizes(render_size(), upscale_output().unwrap_or_else(output_size));
+    // (The textures' bias for the upscaler's ratio, from the sizes in effect; not in a native boot.)
+    old_note_sizes();
     if RENDER_FROM_ENV.load(Ordering::Relaxed) || PULSE_LEFT.load(Ordering::Relaxed) > 0 {
         return;
     }
@@ -423,14 +488,15 @@ pub fn tick() {
     let eff = effective_size();
     let last = EFFECTIVE.swap(eff, Ordering::Relaxed);
     if last != 0 && eff != 0 && last != eff && RENDER.load(Ordering::Relaxed) == 0 {
-        crate::gpu::images::note_left_size((last >> 32) as u32, last as u32);
+        old_note_left_size((last >> 32) as u32, last as u32);
     }
     let pct = SCALE_PCT.load(Ordering::Relaxed);
-    let area = crate::gpu::vk::present::area().or_else(test_screen);
+    let window = window_area();
+    let area = window.or_else(test_screen);
     let headless_want = HEADLESS_WANT.load(Ordering::Relaxed);
     // An upscaler in the TAA's place: its Upscaling mode's size below the screen's, its output
     // at the screen's (`rsize` decides in a run without a window, for comparisons).
-    let upscaling = crate::gpu::upscale::active() && !(crate::gpu::vk::present::area().is_none() && headless_want != 0);
+    let upscaling = upscaling_now(old_upscale_reads(), old_upscaler_active, window.is_some(), headless_want);
     let want = if upscaling {
         let ((rw, rh), (uw, uh)) = upscaling_sizes(area);
         let (ow, oh) = output_size();
@@ -459,7 +525,7 @@ pub fn tick() {
     } else {
         UPSCALE_OUT.store(0, Ordering::Relaxed);
         match area {
-            Some((w, h)) if pct != 0 && crate::gpu::vk::present::area().is_some() => {
+            Some((w, h)) if pct != 0 && window.is_some() => {
                 let (rw, rh) = scaled_size(w, h, pct);
                 (rw as u64) << 32 | rh as u64
             }
@@ -496,7 +562,7 @@ pub fn tick() {
     let size_of = |r: u64| if r == 0 { sizes(title).0 } else { ((r >> 32) as u32, r as u32) };
     if size_of(old) != size_of(want) {
         let (w, h) = size_of(old);
-        crate::gpu::images::note_left_size(w, h);
+        old_note_left_size(w, h);
     }
     // (The size in effect is the new one: the check above must not note the old one again.)
     let (nw, nh) = size_of(want);
@@ -508,7 +574,7 @@ pub fn tick() {
         if want == 0 {
             crate::info!("render size: the title's own again (mode {title})");
         } else {
-            crate::info!("render size {}x{} ({pct}% of the window's {:?}): applied by a mode pulse ({title} -> {} -> {title})", want >> 32, want as u32, crate::gpu::vk::present::area(), PULSE_MODE.load(Ordering::Relaxed));
+            crate::info!("render size {}x{} ({pct}% of the window's {:?}): applied by a mode pulse ({title} -> {} -> {title})", want >> 32, want as u32, window, PULSE_MODE.load(Ordering::Relaxed));
         }
     }
 }
@@ -716,5 +782,146 @@ mod tests {
         assert_eq!(scaled_for(2560, 1440, 150, 3840, 2160), (3840, 2160));
         assert_eq!(scaled_for(3840, 2160, 100, 3840, 2160), (3840, 2160));
         assert_eq!(scaled_for(3840, 2160, 90, 3840, 2160), (3456, 1944));
+    }
+
+    // Source test (rule `dispmode_old_upscale_inert`): the old upscaler code is read only in two
+    // functions that start with the gate, and nowhere else outside the tests (the list may only
+    // shrink).
+
+    /// The source before its tests, with `\n` line ends (a checkout may hold `\r\n`).
+    fn code() -> &'static str {
+        static SRC: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        SRC.get_or_init(|| {
+            let all = include_str!("dispmode.rs").replace("\r\n", "\n");
+            let end = all.find("\n#[cfg(test)]").expect("test module");
+            all[..end].to_string()
+        })
+    }
+
+    /// A function's text: from its `fn name(` line to the closing `}` at column 0.
+    fn fn_text(name: &str) -> &'static str {
+        let key = if name.starts_with("pub fn ") { format!("\n{name}(") } else { format!("\nfn {name}(") };
+        let at = code().find(&key).unwrap_or_else(|| panic!("fn {name} not found")) + 1;
+        let end = code()[at..].find("\n}\n").unwrap_or_else(|| panic!("fn {name} has no end")) + at + 3;
+        &code()[at..end]
+    }
+
+    fn code_lines(text: &str) -> Vec<&str> {
+        text.lines().filter(|l| !l.trim_start().starts_with("//")).map(str::trim).collect()
+    }
+
+    #[test]
+    fn dispmode_old_upscale_reads_sit_behind_the_gate() {
+        let sites: Vec<&str> = code_lines(code()).into_iter().filter(|l| l.contains("crate::gpu::upscale::")).collect();
+        assert_eq!(sites.len(), 2, "upscale reads in dispmode.rs: {sites:?}");
+        for name in ["old_note_sizes", "old_upscaler_active"] {
+            let body = code_lines(fn_text(name));
+            assert_eq!(body[1], "if !old_upscale_reads() {", "{name} must start with its gate");
+            assert_eq!(fn_text(name).matches("crate::gpu::upscale::").count(), 1, "{name}: its one read");
+        }
+        assert!(fn_text("old_note_sizes").contains("crate::gpu::upscale::note_sizes("));
+        assert!(fn_text("old_upscaler_active").contains("crate::gpu::upscale::active()"));
+        assert!(fn_text("old_upscale_reads").contains("!crate::gpu::native_frame::selected()"));
+        // The tick reaches them only through the two gated functions.
+        let tick = fn_text("pub fn tick");
+        assert!(tick.contains("old_note_sizes();") && tick.contains("upscaling_now(old_upscale_reads(), old_upscaler_active,"));
+        assert!(!tick.contains("upscale::"), "the tick reads the old upscaler outside its gate");
+    }
+
+    #[test]
+    fn upscaling_decision_native_reads_nothing_and_old_core_is_as_before() {
+        use std::cell::Cell;
+        // Old core selected: the decision is as before for every input.
+        for active in [false, true] {
+            for has_window in [false, true] {
+                for hw in [0u64, 0x0A00_0000_05A0] {
+                    let before = active && !(!has_window && hw != 0);
+                    assert_eq!(upscaling_now(true, || active, has_window, hw), before, "old core: active {active} window {has_window} rsize {hw:#x}");
+                }
+            }
+        }
+        // A native boot: never an upscaler, and the old state is never read, for every input.
+        for active in [false, true] {
+            for has_window in [false, true] {
+                for hw in [0u64, 0x0A00_0000_05A0] {
+                    let read = Cell::new(false);
+                    assert!(!upscaling_now(false, || { read.set(true); active }, has_window, hw));
+                    assert!(!read.get(), "native boot read the old upscaler's state");
+                }
+            }
+        }
+        // The old core reads `active` once.
+        let n = Cell::new(0);
+        upscaling_now(true, || { n.set(n.get() + 1); true }, true, 0);
+        assert_eq!(n.get(), 1);
+    }
+
+    #[test]
+    fn dispmode_native_gate_is_the_native_frame_selector() {
+        // `DS_NATIVE_FRAME`: only the value 1 selects native (every other value reads the old core).
+        for (v, native) in [(None, false), (Some(""), false), (Some("0"), false), (Some("1"), true), (Some("2"), false), (Some("true"), false)] {
+            assert_eq!(crate::gpu::native_frame::enabled_by(v), native, "{v:?}");
+        }
+    }
+
+    // Source tests (rule `dispmode_native_present_sizes`): the old path's present and image code is read in three
+    // functions that start with the gate; a native boot takes its window and display sizes from the native present.
+
+    #[test]
+    fn dispmode_old_present_and_image_reads_sit_behind_the_gate() {
+        let sites: Vec<&str> = code_lines(code()).into_iter().filter(|l| l.contains("crate::gpu::vk::present::") || l.contains("crate::gpu::images::")).collect();
+        // The three reads: present::area, present::active, images::note_left_size (the list may only shrink).
+        assert_eq!(sites.len(), 3, "old present or image reads in dispmode.rs: {sites:?}");
+        for (name, read) in [("window_area", "crate::gpu::vk::present::area()"), ("window_active", "crate::gpu::vk::present::active()"), ("old_note_left_size", "crate::gpu::images::note_left_size(w, h);")] {
+            let text = fn_text(name);
+            let body = code_lines(text);
+            assert_eq!(body[1], "if !old_upscale_reads() {", "{name} must start with its gate");
+            assert_eq!(text.matches("crate::gpu::vk::present::").count() + text.matches("crate::gpu::images::").count(), 1, "{name}: its one read");
+            assert!(text.contains(read), "{name} reads {read}");
+            // The gate's block leaves before the old read: the first lines are the native branch and its close.
+            assert_eq!(body[3], "}", "{name}: the gate's block is two lines");
+            assert_eq!(body[4], read.trim_end_matches(';').to_string() + if name == "old_note_left_size" { ";" } else { "" }, "{name}: the old read follows the gate");
+        }
+        // Everything else (the tick, the aspect, the sizes, rsize) reaches them only through those functions.
+        for name in ["pub fn tick", "start_aspect", "apply_aspect", "upscaling_sizes", "pub fn set_headless_size"] {
+            let text = code_lines(fn_text(name)).join("
+");
+            assert!(!text.contains("vk::present::") && !text.contains("images::"), "{name} reads old present or image code outside the gate");
+        }
+        let tick = code_lines(fn_text("pub fn tick")).join("
+");
+        assert_eq!(tick.matches("window_area()").count(), 1, "the tick reads the window once per call");
+        assert_eq!(tick.matches("old_note_left_size(").count(), 2);
+        assert_eq!(code_lines(fn_text("start_aspect")).join("
+").matches("window_active()").count(), 2);
+        assert!(fn_text("pub fn set_headless_size").contains("window_area().is_some()"));
+    }
+
+    #[test]
+    fn dispmode_native_tick_takes_its_sizes_from_the_native_present() {
+        let area = fn_text("window_area");
+        assert!(area.contains("crate::gpu::native_frame::present::area(output_size())"));
+        assert!(fn_text("window_active").contains("crate::gpu::native_frame::present::window_up()"));
+        // The native branch is the gate's block: it returns before the old read.
+        for name in ["window_area", "window_active"] {
+            let body = code_lines(fn_text(name));
+            assert!(body[2].starts_with("return crate::gpu::native_frame::present::"), "{name}: {}", body[2]);
+        }
+        // The native accessors exist and are read-only (no `&mut`, no store from this file).
+        let present = include_str!("gpu/native_frame/present.rs");
+        for f in ["pub(crate) fn display_size()", "pub(crate) fn window_extent()", "pub(crate) fn window_up()", "pub(crate) fn area(output: (u32, u32))"] {
+            assert!(present.contains(f), "{f}");
+        }
+    }
+
+    #[test]
+    fn dispmode_window_reads_are_the_old_ones_when_the_old_core_is_selected() {
+        // Must change nothing: with the old core selected (no `DS_NATIVE_FRAME=1`) both read the old path's present.
+        if crate::gpu::native_frame::selected() {
+            return;
+        }
+        assert!(old_upscale_reads());
+        assert_eq!(window_area(), crate::gpu::vk::present::area());
+        assert_eq!(window_active(), crate::gpu::vk::present::active());
     }
 }

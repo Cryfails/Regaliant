@@ -455,6 +455,29 @@ pub enum Use {
     TransferDst,
 }
 
+/// One image use at a rendering boundary. The colour attachment view names
+/// mip zero and exactly the layers the next instance loads, stores or resolves.
+#[derive(Clone, Copy)]
+pub struct ImageUse {
+    pub image: vk::Image,
+    pub aspect: vk::ImageAspectFlags,
+    pub usage: Use,
+    pub intent: super::barrier::ImageIntent,
+}
+
+impl ImageUse {
+    pub fn new(image: vk::Image, aspect: vk::ImageAspectFlags, usage: Use) -> Self {
+        Self { image, aspect, usage, intent: super::barrier::ImageIntent::Preserve }
+    }
+
+    pub fn color(image: vk::Image, (first, count): (u32, u32)) -> Self {
+        Self {
+            image, aspect: vk::ImageAspectFlags::COLOR, usage: Use::Color,
+            intent: super::barrier::ImageIntent::ColorAttachment { first, count },
+        }
+    }
+}
+
 /// Lane A: records the frame's work into one `VkQueue`, in walk order.
 ///
 /// `buffer_use` and `image_use` order a command after earlier uses in this recorder only; earlier recorders are
@@ -486,6 +509,12 @@ pub trait Recorder {
     }
     /// The same for an image (the whole `aspect` of it); also moves it to the layout `u` needs.
     fn image_use(&mut self, image: vk::Image, aspect: vk::ImageAspectFlags, u: Use);
+    /// Declares a rendering boundary's image uses together, outside rendering.
+    fn image_uses(&mut self, uses: &[ImageUse]) {
+        for &ImageUse { image, aspect, usage, .. } in uses {
+            self.image_use(image, aspect, usage);
+        }
+    }
     /// Replay records on the main graphics/compute family. Live uses the recording slot's family.
     fn graphics_queue(&self) -> bool { true }
     /// Emit a transfer clear after the caller admits the queue and transitions the image.
@@ -885,9 +914,6 @@ enum Kind<'a> {
     Live(&'a LiveBook, &'a mut Unrun),
 }
 
-/// Permission to ask for strict coverage evidence, issued only by the strict replay's book.
-pub struct StrictReplay(());
-
 /// The unrun book as a consumer sees it. In a replay it is the walk's book, where commands are skipped and a later reader of what they
 /// may have written cannot be proven. A live call holds its own delta: its notes go there, and a query asks the shared book (a short read
 /// lock, none while the book is clear) and the delta. [`UnrunBook::live`] is no book (`covers*` are false, `unknown` is 0).
@@ -1009,11 +1035,9 @@ impl<'a> UnrunBook<'a> {
         matches!(self.0, Kind::Replay(_))
     }
 
-    pub fn strict_replay(&self) -> Option<StrictReplay> {
-        match &self.0 {
-            Kind::Replay(u) if !u.run_all => Some(StrictReplay(())),
-            _ => None,
-        }
+    /// Only strict saved-frame replay can use captured bytes as overwrite evidence.
+    pub fn strict_replay(&self) -> bool {
+        matches!(&self.0, Kind::Replay(u) if !u.run_all)
     }
 
     /// Skipped commands that may have written anywhere (0 without a book).
@@ -1230,6 +1254,8 @@ pub enum RefillUse {
     Texture { tsharp: [u32; 8], write: bool, uses: ImageUses },
     /// A colour or depth target at guest `base`, first slice and slice count.
     Target { base: u64, layers: (u32, u32) },
+    /// DCC metadata written by a recorded fill while this group was open.
+    ColorMeta { lo: u64, hi: u64 },
     /// Every image a descriptor a shader wrote can name (the slots of the bindless table: the device picks one, the CPU does not know
     /// which), as the marks stood at `epoch` (`ImageStore::refill_for_slots`).
     Slots { epoch: u64 },
@@ -1604,6 +1630,53 @@ pub trait ImageStore {
     /// Colour target `slot` (0 to 7) from the CB registers.
     fn color_target(&mut self, io: &mut Io<'_>, regs: &Regs, slot: u32) -> Result<Surface, &'static str>;
     /// The depth (and stencil) target from the DB registers.
+    /// A writable colour view and an exact begin clear, if it can remain pending until this pass.
+    fn color_pass_target(&mut self, io: &mut Io<'_>, regs: &Regs, slot: u32, _begin: Option<(super::super::images::CoverRect, u32)>)
+        -> Result<(Surface, Option<super::super::images::ColorClearJob>), &'static str>
+    {
+        self.color_target(io, regs, slot).map(|surface| (surface, None))
+    }
+
+    /// Validate every pending fill before consuming any of them.
+    fn claim_attachment_clears(&mut self, colors: &[super::super::images::ColorClearJob], depth: Option<&super::super::images::DepthClearJob>)
+        -> Result<super::super::targets::DepthLoad, &'static str>
+    {
+        if !colors.is_empty() {
+            return Err("color_attachment_clear_changed_before_recording");
+        }
+        depth.map_or(Ok(Default::default()), |clear| self.claim_depth_clear(clear))
+    }
+
+    /// Recheck loaded cells and claim clear jobs at the Vulkan begin boundary.
+    fn begin_color_pass(
+        &mut self, loads: &[Option<super::super::draw::color_pass::Read>], area: super::super::images::CoverRect,
+        colors: &[super::super::images::ColorClearJob], depth: Option<&super::super::images::DepthClearJob>,
+        begin: &mut dyn FnMut(super::super::targets::DepthLoad),
+    ) -> Result<super::super::targets::DepthLoad, &'static str> {
+        if loads.iter().any(Option::is_some) && self.color_pass_holes(loads, area).iter().any(|holes| !holes.is_empty()) {
+            return Err(super::super::draw::refusal::COLOR_LOAD_UNPROVEN);
+        }
+        let depth_load = if colors.is_empty() && depth.is_none() { Default::default() } else { self.claim_attachment_clears(colors, depth)? };
+        begin(depth_load);
+        Ok(depth_load)
+    }
+
+    fn finish_color_clears(&mut self, _clears: &[super::super::images::ColorClearJob], _end: Option<&std::sync::Arc<super::super::draw::color_pass::End>>) {}
+
+    fn refuse_color_area(&mut self, base: u64, layers: (u32, u32), _area: super::super::images::CoverRect) {
+        self.refused_write_layers(base, layers);
+    }
+
+    fn record_color_resolve(&mut self, surface: Surface, layer: u32, _at: At) {
+        self.mark_written_cover(surface.base, 0, 0, (layer, 1), super::super::images::Must::Whole);
+    }
+
+    fn record_color_stores(&mut self, writes: &[Option<super::super::draw::color_pass::Read>], _end: &std::sync::Arc<super::super::draw::color_pass::End>, _at: At) {
+        for write in writes.iter().flatten() {
+            self.mark_written_cover(write.surface.base, 0, 0, write.layers, super::super::images::Must::Nothing);
+        }
+    }
+
     fn depth_target(&mut self, io: &mut Io<'_>, regs: &Regs) -> Result<Surface, &'static str>;
     /// Read-only admission before binding any target of a multisampled draw.
     fn depth_preflight(&self, _rec: &dyn Recorder, _regs: &Regs, _range: super::barrier::Subresources, _pattern: super::barrier::Held, _custom: bool, _caps: crate::gpu::native_pass::direct::device::Capabilities) -> Result<(), &'static str> { Ok(()) }
@@ -1634,6 +1707,11 @@ pub trait ImageStore {
     /// The surface at `base` if a command of this frame wrote it (the final copy reads the display buffer here).
     /// Only work that was actually recorded counts (see [`ImageStore::mark_written`]).
     fn written(&self, base: u64) -> Option<Surface>;
+
+    /// The display copy reads mip 0, layer 0 in full and needs a current-frame writer.
+    fn display_source(&self, base: u64) -> Result<Option<Surface>, &'static str> {
+        Ok(self.written(base))
+    }
     /// The surface the store holds at `base`, written in this frame or kept from an earlier one. None when it has
     /// none (a texture made now is a colour image from its T#). The default knows no more than `written`.
     fn held(&self, base: u64) -> Option<Surface> {
@@ -1780,10 +1858,22 @@ pub trait ImageStore {
         let _ = (base, lo, hi, layers);
         None
     }
-    /// Strict colour destination read of the selected layer of mip zero. The scissor bounds what it may read.
+    /// Prove a colour LOAD over the entire render area on every layer the pass binds.
     /// Stores without attachment contents evidence fail closed.
-    fn color_attachment_holes(&self, surface: &Surface, layer: u32, rect: super::super::images::CoverRect) -> Vec<Hole> {
-        let _ = (layer, rect);
+    /// Check a prospective colour attachment using existing metadata and views only.
+    fn survey_color_target(&self, _regs: &Regs, _slot: u32, _layers: u32, _area: super::super::images::CoverRect) -> Option<Vec<Hole>> {
+        None
+    }
+
+    /// Batch the colour LOAD checks under the same store access.
+    fn color_pass_holes(&self, requests: &[Option<super::super::draw::color_pass::Read>], area: super::super::images::CoverRect)
+        -> Vec<Vec<Hole>>
+    {
+        requests.iter().map(|request| request.map_or_else(Vec::new, |r| self.color_load_holes(&r.surface, r.layers, area))).collect()
+    }
+
+    fn color_load_holes(&self, surface: &Surface, layers: (u32, u32), rect: super::super::images::CoverRect) -> Vec<Hole> {
+        let _ = (layers, rect);
         vec![Hole::new(hole::IMAGE_CONTENTS_UNPROVEN, surface.base)]
     }
     /// Report only (the replay's `also:` list): the refusals a read of this T# would meet that need no new surface, as far

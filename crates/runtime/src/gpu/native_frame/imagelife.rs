@@ -34,7 +34,7 @@
 //! another layout. A queue's repeated use of an image inside one batch costs no device work beyond `image_step`'s own. The counters
 //! are plain adds under the lock or relaxed atomics on events that are not per use.
 
-use super::issue::barrier::{ClearEvidence, DepthLocations, Held as Locations, ImageIntent, ImgState, ImgStep, Initialize, Steps, Subresources, Watch, watch_of, writes};
+use super::issue::barrier::{ClearEvidence, DepthLocations, Held as Locations, ImageIntent, ImgState, ImgStep, Initialize, Steps, Subresources, TrackedImage, Watch, watch_of, writes};
 use super::issue::seam::Use;
 use super::live::CmdOps;
 use super::submit::MAX_QUEUES;
@@ -152,7 +152,7 @@ impl Reach for BindlessReach {
 }
 
 struct Held {
-    state: ImgState,
+    tracked: TrackedImage,
     aspect: vk::ImageAspectFlags,
 }
 
@@ -379,18 +379,20 @@ impl ImageLife {
             }
         }
         st.uses += 1;
-        let prior = match st.held[slot].get(&image) {
-            Some(h) => Some(h.state),
-            None if st.born.contains(&image) => Some(ImgState { layout: home_of(aspect), last: None }),
-            None => None,
-        };
-        let (step, after) = intent.step(prior, u, aspect);
+        let layout = if st.born.contains(&image) { home_of(aspect) } else { vk::ImageLayout::UNDEFINED };
+        let held = st.held[slot].entry(image).or_insert_with(|| Held {
+            tracked: TrackedImage::new(ImgState { layout, last: None }),
+            aspect,
+        });
+        let prior = held.tracked.state.layout;
+        let step = held.tracked.use_as(u, aspect, intent);
+        let new = held.tracked.state.layout;
+        held.aspect = aspect;
         let steps = st.locs.steps(image, aspect, step, intent.initialization());
         // The marks change only when the old or the new layout is one a descriptor a shader wrote may not name.
-        if prior.is_some_and(|p| watch_of(aspect, p.layout) != Watch::None) || watch_of(aspect, after.layout) != Watch::None {
-            st.marks[slot].note(image, aspect, after.layout);
+        if watch_of(aspect, prior) != Watch::None || watch_of(aspect, new) != Watch::None {
+            st.marks[slot].note(image, aspect, new);
         }
-        st.held[slot].insert(image, Held { state: after, aspect });
         st.born.insert(image);
         let wrote = writes(u);
         {
@@ -419,10 +421,10 @@ impl ImageLife {
             let mut list = Vec::new();
             for (image, h) in held {
                 let new = home_of(h.aspect);
-                if h.state.layout == new {
+                if h.tracked.state.layout == new {
                     continue;
                 }
-                let step = ImgStep { old: h.state.layout, new, after_write: true, locations: None, range: Subresources::WHOLE };
+                let step = ImgStep { old: h.tracked.state.layout, new, after_write: true, locations: None, range: Subresources::WHOLE };
                 st.locs.steps(image, h.aspect, Some(step), None).append(&mut list, image, h.aspect);
             }
             (list, st.ops[slot].clone())
@@ -484,12 +486,12 @@ impl ImageLife {
         let mut out = Vec::with_capacity(moves.len());
         for (image, aspect, new) in moves {
             let Some(h) = st.held[slot].get_mut(&image) else { continue };
-            if h.state.layout == new {
+            if h.tracked.state.layout == new {
                 continue;
             }
-            let step = ImgStep { old: h.state.layout, new, after_write: true, locations: None, range: Subresources::WHOLE };
+            let step = ImgStep { old: h.tracked.state.layout, new, after_write: true, locations: None, range: Subresources::WHOLE };
             st.locs.steps(image, aspect, Some(step), None).append(&mut out, image, aspect);
-            h.state = ImgState { layout: new, last: Some(Use::Write) };
+            h.tracked = TrackedImage::new(ImgState { layout: new, last: Some(Use::Write) });
             st.marks[slot].note(image, aspect, new);
         }
         out.sort_by_key(|(image, ..)| ash::vk::Handle::as_raw(*image));

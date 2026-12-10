@@ -48,6 +48,13 @@ impl DrawLane {
             // Reasons::of also collapses this name when target decode reports it independently.
             out.push(Reason::own(name));
         }
+        if fixed_resolve {
+            match targets::decode_resolve(regs) {
+                Ok(pair) => Self::survey_color(cx, regs, 0, 1, (0, 0, pair.source.width, pair.source.height), out),
+                Err(why) => out.push(Reason::own(why)),
+            }
+            return;
+        }
         // The packet: what the draw issues, with its ranges placed. A packet that does not plan leaves the ranges unknown.
         let mut issue: Option<Issue> = None;
         let mut ranges_unknown = false;
@@ -376,6 +383,16 @@ impl DrawLane {
             }
         }
 
+        if let (Some(state), Some((tgt, _))) = (&state, &decoded) {
+            let area = rect_to_taint(reads::rect_of(state));
+            let joined = self.group.as_ref().is_some_and(|g| g.rendering && g.targets == *tgt
+                && self.dev.rendering_open(g.cb) && rect_contains(g.area, area));
+            if !state.scissors_empty() && !joined {
+                for (slot, _) in tgt.colors.iter().enumerate().filter(|(_, t)| t.is_some()) {
+                    Self::survey_color(cx, regs, slot as u32, tgt.layered.unwrap_or(1), area, out);
+                }
+            }
+        }
         // What it reads that a command which did not run (or the save) leaves unproven.
         if replay {
             match (&v_items, &p_items) {
@@ -393,16 +410,10 @@ impl DrawLane {
             }
             // The old contents of its targets.
             if let (Some(state), Some((tgt, _))) = (&state, &decoded) {
-                let reads = reads::reads_of(state, tgt, sel);
-                if reads.any() {
+                let reads = reads::reads_of(state, tgt);
+                if reads.depth.is_some() || reads.stencil.is_some() {
                     let rect = reads::rect_of(state);
                     let mut refused = false;
-                    for (i, why) in reads.color.iter().enumerate() {
-                        let (Some(_), Some(t)) = (why, tgt.colors[i]) else { continue };
-                        if !cx.images.start_holes(t.base).is_empty() && !self.wrote.covers(t.base, reads::Plane::Color, reads::view_word(regs, reads::Plane::Color, i as u32), rect) {
-                            refused = true;
-                        }
-                    }
                     if let Some(d) = tgt.depth {
                         let all: Vec<String> = cx.images.start_holes(d.base).into_iter().map(|h| h.name).collect();
                         for (why, plane) in [(reads.depth, reads::Plane::Depth), (reads.stencil, reads::Plane::Stencil)] {
@@ -417,6 +428,19 @@ impl DrawLane {
                     }
                 }
             }
+        }
+    }
+    fn survey_color(cx: &Ctx<'_>, regs: &Regs, slot: u32, layers: u32, area: super::super::images::CoverRect, out: &mut Vec<Reason>) {
+        match cx.images.survey_color_target(regs, slot, layers, area) {
+            None => out.push(Reason::unknown("color_attachment_view")),
+            Some(holes) if !holes.is_empty() => {
+                out.push(Reason::own(refusal::COLOR_LOAD_UNPROVEN));
+                for hole in holes {
+                    let roots = image_roots(cx, hole.addr, None);
+                    out.push(Reason::with(hole.name, !roots.is_empty(), roots));
+                }
+            }
+            Some(_) => {}
         }
     }
 }

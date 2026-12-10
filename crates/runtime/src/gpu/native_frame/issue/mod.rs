@@ -154,7 +154,8 @@ fn final_copy(w: &mut World, d: Display) -> Result<(Vec<u8>, bool), String> {
         h.area = Some(all);
         seam::HoleSink::hole(&mut w.holes, h);
     };
-    if let Some(s) = w.images.written(d.address) {
+    let source = w.images.display_source(d.address);
+    if let Ok(Some(s)) = source {
         // The same decision as the live present's (`offscreen::decide_noted`): the word decoded by field, the layout the image's own. The
         // final copy has no swapchain: the linear word's sRGB encode and a B-first float word's swizzle are done here on the CPU.
         let fits = (s.extent.width, s.extent.height, s.extent.depth) == (d.width, d.height, 1);
@@ -173,7 +174,7 @@ fn final_copy(w: &mut World, d: Display) -> Result<(Vec<u8>, bool), String> {
         }
     } else {
         // Nothing in the frame wrote the display buffer: its contents are not known to native.
-        named(w, hole::READ_BEFORE_WRITE);
+        named(w, source.err().unwrap_or(hole::READ_BEFORE_WRITE));
     }
     let layout = DisplayLayout::A2B10G10R10;
     let raw = offscreen::pattern_picture(&mut w.rec, d.width, d.height, layout)?;

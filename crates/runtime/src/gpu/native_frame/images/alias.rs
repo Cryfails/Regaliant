@@ -162,7 +162,7 @@ impl Entry {
     }
 
     /// The guest bytes of (level, layer): a span of the image's range. None when the image has no range or layer stride.
-    fn cell_span(&self, level: u32, layer: u32) -> Option<(u64, u64)> {
+    pub(super) fn cell_span(&self, level: u32, layer: u32) -> Option<(u64, u64)> {
         let ((lo, _), slice) = (self.range?, self.slice?);
         let (a, b) = self.level_span(level);
         let start = lo.checked_add(u64::from(layer).checked_mul(slice)?)?.checked_add(a)?;
@@ -319,10 +319,7 @@ impl NativeImages {
             for k in rows {
                 self.ledger.unprove_cell(&k);
             }
-            let covered: Vec<(u64, u32, u32)> = self.ledger.cover.range((b, 0, 0)..=(b, u32::MAX, u32::MAX)).map(|(k, _)| *k).collect();
-            for k in covered {
-                self.ledger.cover.remove(&k);
-            }
+            self.ledger.discard_cover(b);
         }
         self.apply_marks(b, marks);
     }
@@ -571,6 +568,167 @@ mod tests {
     }
 
     const A: u64 = 0x1000_0000;
+
+    fn colorload_fixture() -> (std::mem::ManuallyDrop<NativeImages>, Surface, FrameStart) {
+        let mut images = NativeImages::new();
+        let mut e = entry(A, layout_of(27, 512, 512, 1, 4), 1, 4, Made::Color);
+        e.created_holes = true;
+        images.surf_insert(A, e);
+        let frame = FrameStart { frame: 1, changed: Arc::default(), prev: PrevWrites::default(), memory: Arc::default() };
+        let surface = covpairs_binding(&images, A);
+        (std::mem::ManuallyDrop::new(images), surface, frame)
+    }
+
+    #[test]
+    fn colorload_carries_clear_and_scissor_cover_per_layer() {
+        let (mut images, surface, frame) = colorload_fixture();
+        let full = (0, 0, 512, 512);
+        let left = (0, 0, 256, 512);
+        let right = (256, 0, 512, 512);
+        let rect = |rect| Must::Rect { rect, extent: (512, 512) };
+        let check = |images: &NativeImages, layer, rect| images.color_attachment_holes(&surface, layer, rect);
+
+        assert_eq!(check(&images, 1, full)[0].name, hole::IMAGE_CONTENTS_UNPROVEN);
+        images.mark_written_levels(A, 0, 0, (0, 2)); // Proved clear of the first two layers.
+        images.mark_written_cover(A, 0, 0, (2, 1), rect(left));
+        images.refused_write_levels(A, 0, 0, (0, 1));
+        assert_eq!(check(&images, 0, full)[0].name, hole::READ_BEFORE_WRITE);
+        assert!(check(&images, 1, full).is_empty());
+
+        images.begin_write_frame(&frame);
+        assert!(!images.ledger.is_recorded(A), "previous contents are not current-frame writes");
+        assert!(!check(&images, 0, full).is_empty());
+        assert!(check(&images, 1, full).is_empty());
+        assert!(check(&images, 2, left).is_empty());
+        assert!(!check(&images, 2, full).is_empty());
+        assert!(!check(&images, 3, full).is_empty());
+        images.mark_written_cover(A, 0, 0, (2, 1), rect(right));
+        assert!(check(&images, 2, full).is_empty(), "disjoint writes to the same layer complete the render area");
+        images.refused_write_levels(A, 0, 0, (2, 1));
+        images.mark_written_cover(A, 0, 0, (2, 1), rect(right));
+        assert_eq!(check(&images, 2, full)[0].name, hole::READ_BEFORE_WRITE);
+        assert!(check(&images, 2, right).is_empty());
+        done(std::mem::ManuallyDrop::into_inner(images));
+    }
+
+    #[test]
+    fn colorload_loses_the_cover_on_changed_bytes_alias_or_replacement() {
+        let (mut images, surface, mut frame) = colorload_fixture();
+        let full = (0, 0, 512, 512);
+        let check = |images: &NativeImages, layer| images.color_attachment_holes(&surface, layer, full);
+        images.mark_written_levels(A, 0, 0, (0, 4));
+        let slice = images.surfaces[&A].slice.unwrap();
+        Arc::make_mut(&mut frame.changed).insert(A + slice);
+        Arc::make_mut(&mut frame.prev.ranges).add(A + 2 * slice, A + 2 * slice + 8);
+        images.begin_write_frame(&frame);
+        assert!(check(&images, 0).is_empty());
+        assert!(!check(&images, 1).is_empty());
+        assert!(!check(&images, 2).is_empty());
+        assert!(check(&images, 3).is_empty());
+
+        images.take_from_partner(A, Marks::Cells([(0, 0)].into_iter().collect()));
+        assert!(!check(&images, 0).is_empty());
+        assert!(check(&images, 3).is_empty());
+        images.retire(A);
+        let mut replacement = entry(A, layout_of(27, 512, 512, 1, 4), 1, 4, Made::Color);
+        replacement.created_holes = true;
+        images.surf_insert(A, replacement);
+        assert!(!check(&images, 3).is_empty());
+        images.graveyard.clear();
+        done(std::mem::ManuallyDrop::into_inner(images));
+    }
+
+    #[test]
+    fn colorload_saved_contents_require_initialization_and_keep_the_same_read_rules() {
+        let (mut images, surface, _) = colorload_fixture();
+        let full = (0, 0, 512, 512);
+        let e = images.surfaces.get_mut(&A).unwrap();
+        e.created_holes = false;
+        assert_eq!(images.color_attachment_holes(&surface, 0, full)[0].name, hole::IMAGE_CONTENTS_UNPROVEN);
+        images.ledger.initialize_cell((A, 0, 0));
+        assert!(images.color_attachment_holes(&surface, 0, full).is_empty());
+        assert!(!images.ledger.is_recorded(A));
+        let e = images.surfaces.get_mut(&A).unwrap();
+        e.levels = 2;
+        e.filled = (1, 1);
+        assert_eq!(images.color_attachment_holes(&surface, 1, full)[0].name, hole::IMAGE_CONTENTS_UNPROVEN);
+        assert!(images.color_attachment_holes(&surface, 0, (16, 16, 16, 16)).is_empty());
+        done(std::mem::ManuallyDrop::into_inner(images));
+    }
+
+    #[test]
+    fn colorload_store_publication_and_all_color_readers_use_the_same_cells() {
+        let (mut images, surface, frame) = colorload_fixture();
+        let base = surface.base;
+        let first = compute::At { queue: 3, submit: 5, packet: 0, seq: 7 };
+        let last = compute::At { seq: 8, ..first };
+        let end = Arc::new(super::super::super::draw::color_pass::End::new(first, 19));
+        let target = super::super::super::draw::color_pass::Read { surface, layers: (0, 1), samples: 1 };
+        let full = (0, 0, 512, 512);
+        let left = (0, 0, 256, 512);
+        let right = (256, 0, 512, 512);
+        images.surfaces.get_mut(&base).unwrap().last = Some(surface);
+        images.ledger.initialize_cell((base, 0, 0));
+        assert_eq!(images.display_source(base), Ok(None));
+        images.record_color_stores(&[Some(target)], &end, last);
+        let pending = "color_attachment_store_pending";
+        assert_eq!(images.color_attachment_holes(&surface, 0, full)[0].name, pending);
+        assert_eq!(images.unproven_contents(base, 0, 0, (0, 1)), Some((pending, 0)));
+        assert_eq!(images.dump_facts(base, 0, 0).unwrap().unproven, Some((pending, false)));
+        assert_eq!(images.display_source(base), Err(super::super::super::draw::refusal::COLOR_LOAD_UNPROVEN));
+        let store = images.ledger.last_color_store((base, 0, 0)).unwrap();
+        assert!(matches!(store, ColorStore::Raster { last: a, end } if *a == last && (end.first, end.recording) == (first, 19)));
+
+        end.finish();
+        end.finish();
+        assert!(images.color_attachment_holes(&surface, 0, full).is_empty());
+        assert_eq!(images.unproven_contents(base, 0, 0, (0, 1)), None);
+        assert_eq!(images.display_source(base), Ok(Some(surface)));
+        assert!(images.unproven_contents(base, 0, 0, (1, 1)).is_some());
+
+        images.refuse_color_area(base, (0, 1), left);
+        assert!(images.color_attachment_holes(&surface, 0, right).is_empty());
+        assert!(images.color_attachment_holes(&surface, 0, full).iter().any(|h| h.name == hole::READ_BEFORE_WRITE));
+        assert!(images.unproven_contents(base, 0, 0, (0, 1)).is_some());
+        images.mark_written_cover(base, 0, 0, (0, 1), Must::Rect { rect: left, extent: (512, 512) });
+        assert!(images.color_attachment_holes(&surface, 0, full).is_empty());
+        images.begin_write_frame(&frame);
+        assert_eq!(images.display_source(base), Ok(None));
+        assert!(images.color_attachment_holes(&surface, 0, full).is_empty());
+        done(std::mem::ManuallyDrop::into_inner(images));
+    }
+
+    #[test]
+    fn colorload_dcc_slice_clear_is_validated_without_consuming_other_slots() {
+        use super::super::target_spec::{MetaBind, MetaKind};
+        let (mut images, surface, _) = colorload_fixture();
+        let lo = A + 0x1000_0000;
+        let target = TargetSpec { base: A, format: vk::Format::R8G8B8A8_UINT, width: 512, height: 512, layers: 4,
+            slice: 1, slice_count: 1, sw_mode: 27, compressed: true, stencil: false, stencil_base: 0,
+            stencil_tiled: false, stencil_sw_mode: 0, samples: 1 };
+        let meta = MetaBind { base: lo, size: Ok(0x400), pipe_aligned: true,
+            kind: MetaKind::Dcc { comp_swap: 0, words: [0x0403_0201, 0], shared: false } };
+        let mut regs = Regs::unwritten();
+        let check = |images: &NativeImages, regs: &Regs| images.color_clear_job(regs, 0, target, surface.image, meta);
+        assert!(check(&images, &regs).unwrap().is_none());
+        images.meta.add(lo + 0x100, lo + 0x200, 0x2020_2020);
+        assert_eq!(check(&images, &regs).err(), Some(metaclear::name::CLEAR_WORD_UNPROVEN));
+        assert!(regs.write_by_addr(0x28C8C, 0x0403_0201));
+        let clear = check(&images, &regs).unwrap().unwrap();
+        assert_eq!(clear.bits(), [1, 2, 3, 4]);
+        assert_eq!(images.validate_color_clears(&[clear]), Ok(()));
+        assert!(images.validate_color_clears(&[clear, clear]).is_err());
+        assert_eq!(images.validate_color_clears(&[clear]), Ok(()), "a rejected plan consumed nothing");
+        images.take_color_clear(&clear);
+        assert!(check(&images, &regs).unwrap().is_none());
+        images.complete_color_clear(clear, None);
+        assert!(matches!(images.ledger.last_color_store((A, 0, 1)), Some(ColorStore::Dcc { index: 0, end: None })));
+        let area = (0, 0, 512, 512);
+        assert!(images.color_attachment_holes(&surface, 1, area).is_empty());
+        assert!(!images.color_attachment_holes(&surface, 0, area).is_empty());
+        assert!(!images.color_attachment_holes(&surface, 2, area).is_empty());
+        done(std::mem::ManuallyDrop::into_inner(images));
+    }
 
     /// 512x512 RGBA8 (64 KiB R_X), 4 levels: levels 0 to 2 lie in blocks of their own, level 3 is in the tail block.
     fn chain() -> NativeLayout {
@@ -1056,9 +1214,13 @@ mod tests {
     }
 
     #[test]
-    fn a_surface_with_no_holes_reads_proven_with_no_writer_and_after_a_partial_one() {
+    fn an_initialized_surface_reads_proven_with_no_writer_and_after_a_partial_one() {
         let mut s = NativeImages::new();
         s.surf_insert(A, entry(A, chain(), 4, 1, Made::Texture));
+        assert_eq!(s.unproven_contents(A, 0, 3, (0, 1)), Some((hole::IMAGE_CONTENTS_UNPROVEN, 0)));
+        for level in 0..4 {
+            s.ledger.initialize_cell((A, level, 0));
+        }
         assert_eq!(s.unproven_contents(A, 0, 3, (0, 1)), None);
         s.mark_written_cover(A, 0, 0, (0, 1), Must::Rect { rect: (0, 0, 8, 8), extent: (0, 0) });
         assert_eq!(s.unproven_contents(A, 0, 3, (0, 1)), None);
@@ -1129,8 +1291,11 @@ mod tests {
         assert_eq!(read(&s, 0, whole).first().map(String::as_str), Some(hole::READ_BEFORE_WRITE));
         assert_eq!(unproven(&s, b, 0, 0), Some((hole::READ_BEFORE_WRITE, 0)));
         s.surfaces.get_mut(&b).unwrap().device_value = vec![(1, 2)];
-        assert!(read(&s, 1, whole).is_empty(), "the sparse device-value layer keeps its exemption");
-        assert!(read(&s, 0, (512, 0, 600, 100)).is_empty(), "an empty clipped scissor reads nothing");
+        s.ledger.initialize_cell((b, 0, 1));
+        s.mark_written_levels(a, 0, 0, (2, 1));
+        assert!(read(&s, 1, whole).is_empty(), "an alias write cannot change an initialized sparse device-value layer");
+        assert!(read(&s, 0, (512, 0, 512, 100)).is_empty(), "an empty area reads nothing");
+        assert_eq!(read(&s, 0, (512, 0, 600, 100)), alias, "a LOAD outside the attachment extent cannot be proved");
         done(std::mem::ManuallyDrop::into_inner(s));
     }
 
@@ -1325,6 +1490,7 @@ mod tests {
         // the same surface is the first to write in the new frame: it is not a repeat, the partner is marked again (mem-0016).
         s.ledger = WriteLedger::default();
         s.surfaces.get_mut(&b).unwrap().alias_holes.clear();
+        s.ledger.initialize_cell((b, 0, 0));
         assert_eq!(unproven(&s, b, 0, 0), None);
         s.mark_written_levels(a, 0, 0, (1, 1));
         assert_eq!(unproven(&s, b, 0, 0), Some((hole::IMAGE_CONTENTS_UNPROVEN, 0)));

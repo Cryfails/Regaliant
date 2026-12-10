@@ -22,6 +22,7 @@ type Log = Rc<RefCell<Vec<String>>>;
 /// A device that writes down what it is asked.
 struct FakeDev {
     log: Log,
+    passes: Rc<RefCell<Vec<PassViews>>>,
     uploads: Rc<RefCell<Vec<Vec<u32>>>>,
     storage_align: u64,
     /// (the multi-draw limit, drawIndirectFirstInstance) the device reports.
@@ -132,7 +133,8 @@ impl DrawDevice for FakeDev {
         self.uploads.borrow_mut()[(at.buffer.as_raw() - 901) as usize] = words.to_vec();
     }
     fn begin_rendering(&mut self, cb: vk::CommandBuffer, v: &PassViews) {
-        let colors: Vec<String> = v.colors.iter().map(|c| c.map_or("-".into(), |c| c.as_raw().to_string())).collect();
+        self.passes.borrow_mut().push(v.clone());
+        let colors: Vec<String> = v.colors.iter().map(|c| c.map_or("-".into(), |(view, _)| view.as_raw().to_string())).collect();
         let ro = match v.depth_form {
             DepthForm::Attachment => "",
             DepthForm::ReadOnly => " read_only",
@@ -140,7 +142,7 @@ impl DrawDevice for FakeDev {
             DepthForm::DepthWritable => " depth_writable",
         };
         let layers = if v.layers > 1 { format!(" layers {}", v.layers) } else { String::new() };
-        self.log.borrow_mut().push(format!("begin cb{} {}x{} colors[{}] depth {:?}{ro}{layers}", cb.as_raw(), v.area.0, v.area.1, colors.join(","), v.depth.map(|d| d.0.as_raw())));
+        self.log.borrow_mut().push(format!("begin cb{} {}x{} colors[{}] depth {:?}{ro}{layers}", cb.as_raw(), v.area.2 - v.area.0, v.area.3 - v.area.1, colors.join(","), v.depth.map(|d| d.0.as_raw())));
     }
     fn end_rendering(&mut self, cb: vk::CommandBuffer) {
         self.log.borrow_mut().push(format!("end cb{}", cb.as_raw()));
@@ -349,6 +351,7 @@ struct Imgs {
     writes: Vec<(&'static str, u64)>,
     /// What the lane told the store a write proved (`mark_written_cover`): (base, the layers, the proof).
     covers: Vec<(u64, (u32, u32), crate::gpu::native_frame::images::Must)>,
+    initialized: Vec<(u64, (u32, u32), crate::gpu::native_frame::images::Must)>,
     /// The frame-start holes of targets: (base, name).
     start: Vec<(u64, &'static str)>,
     /// Surfaces whose contents nothing proved: (base, the refusal name).
@@ -448,7 +451,11 @@ impl seam::ImageStore for Imgs {
             self.owed_targets.remove(i);
             self.log.borrow_mut().push(format!("refill target {base:#x}"));
         }
-        Ok(surface(base, vk::Format::R16G16_SFLOAT, vk::ImageAspectFlags::COLOR))
+        let spec = super::super::images::color_target_spec(regs, slot)?;
+        let mut target = surface(base, spec.format, vk::ImageAspectFlags::COLOR);
+        target.extent.width = spec.width;
+        target.extent.height = spec.height;
+        Ok(target)
     }
     fn depth_preflight(&self, rec: &dyn Recorder, regs: &Regs, range: Subresources, pattern: DepthPattern, _custom: bool, _caps: Capabilities) -> Result<(), &'static str> {
         let t = super::super::images::depth_target_spec(regs)?;
@@ -485,16 +492,16 @@ impl seam::ImageStore for Imgs {
     }
     fn unproven_contents(&self, base: u64, lo: u32, _hi: u32, layers: (u32, u32)) -> Option<(&'static str, u32)> {
         self.unproven.iter().find(|(b, _)| *b == base).map(|(_, n)| (*n, lo)).or_else(|| {
-            if lo == 0 && (layers.0..layers.0.saturating_add(layers.1.max(1))).all(|layer| self.color_cover(base, layer).is_some_and(|c| c.is_full())) {
+            if lo == 0 && (layers.0..layers.0.saturating_add(layers.1.max(1))).all(|layer| self.color_cover(base, layer, (3840, 2160)).is_some_and(|c| c.is_full())) {
                 return None;
             }
             self.start.iter().find(|(b, _)| *b == base).map(|(_, n)| (*n, lo))
         })
     }
-    fn color_attachment_holes(&self, s: &Surface, layer: u32, rect: super::super::images::CoverRect) -> Vec<Hole> {
-        let extent = (3840, 2160); // The draw rig's attachment size (`regs_with`).
-        let rect = (rect.0, rect.1, rect.2.min(extent.0), rect.3.min(extent.1));
-        if rect.2 <= rect.0 || rect.3 <= rect.1 || self.color_cover(s.base, layer).is_some_and(|c| c.covers(rect, extent)) {
+    fn color_load_holes(&self, s: &Surface, (first, count): (u32, u32), rect: super::super::images::CoverRect) -> Vec<Hole> {
+        let extent = (s.extent.width, s.extent.height);
+        let full = (first..first + count).all(|layer| self.color_cover(s.base, layer, extent).is_some_and(|c| c.covers(rect, extent)));
+        if full {
             return Vec::new();
         }
         let start = self.start_holes(s.base);
@@ -513,6 +520,7 @@ impl seam::ImageStore for Imgs {
         uses.iter().any(|u| match u {
             seam::RefillUse::Texture { tsharp, .. } => self.owed_words.contains(&tsharp[0]),
             seam::RefillUse::Target { base, .. } => self.owed_targets.contains(base),
+            seam::RefillUse::ColorMeta { .. } => false,
             seam::RefillUse::Slots { .. } => self.owed_slots,
         })
     }
@@ -537,11 +545,17 @@ impl seam::ImageStore for Imgs {
 }
 
 impl Imgs {
-    fn color_cover(&self, base: u64, layer: u32) -> Option<super::super::images::TestCover> {
+    fn initialize_color(&mut self, base: u64, layer: u32, rect: Option<super::super::images::CoverRect>) {
+        use super::super::images::Must;
+        let must = rect.map_or(Must::Whole, |rect| Must::Rect { rect, extent: (0, 0) });
+        self.initialized.push((base, (layer, 1), must));
+    }
+
+    fn color_cover(&self, base: u64, layer: u32, extent: (u32, u32)) -> Option<super::super::images::TestCover> {
         use super::super::images::{Must, TestCover};
-        self.covers.iter().filter(|(b, (first, count), _)| *b == base && (*first..first.saturating_add(*count)).contains(&layer)).fold(None, |cover, (_, _, must)| {
+        self.covers.iter().chain(&self.initialized).filter(|(b, (first, count), _)| *b == base && (*first..first.saturating_add(*count)).contains(&layer)).fold(None, |cover, (_, _, must)| {
             let must = match *must {
-                Must::Rect { rect, .. } => Must::Rect { rect, extent: (3840, 2160) },
+                Must::Rect { rect, .. } => Must::Rect { rect, extent },
                 other => other,
             };
             TestCover::with(cover, &must)
@@ -625,6 +639,7 @@ fn bindless_program(bindings: Vec<(GfxStage, CsBinding)>, slots: Vec<(GfxStage, 
 
 struct Rig {
     lane: DrawLane,
+    passes: Rc<RefCell<Vec<PassViews>>>,
     log: Log,
     uploads: Rc<RefCell<Vec<Vec<u32>>>>,
     script: Rc<RefCell<Option<Result<(StageIo, Option<StageIo>), &'static str>>>>,
@@ -690,16 +705,18 @@ fn rig() -> Rig {
     let joins = Rc::new(Cell::new(false));
     let max_fb = Rc::new(Cell::new(16384u32));
     let (open, start, splits) = (Rc::new(Cell::new(true)), Rc::new(Cell::new(None)), Rc::new(Cell::new(0u32)));
+    let passes = Rc::new(RefCell::new(Vec::new()));
     Rig {
-        lane: DrawLane::new(Box::new(FakeDev { log: log.clone(), uploads: uploads.clone(), storage_align: 256, indirect: indirect.clone(), args_at: 0, count_feature: count_feature.clone(), features: features.clone(), pixel_interlock: pixel_interlock.clone(), joins: joins.clone(), max_fb: max_fb.clone(), open: open.clone(), start: start.clone(), msaa: msaa.clone() }), Box::new(FakeStages(script.clone(), instance.clone()))),
+        lane: DrawLane::new(Box::new(FakeDev { log: log.clone(), passes: passes.clone(), uploads: uploads.clone(), storage_align: 256, indirect: indirect.clone(), args_at: 0, count_feature: count_feature.clone(), features: features.clone(), pixel_interlock: pixel_interlock.clone(), joins: joins.clone(), max_fb: max_fb.clone(), open: open.clone(), start: start.clone(), msaa: msaa.clone() }), Box::new(FakeStages(script.clone(), instance.clone()))),
         log: log.clone(),
+        passes,
         uploads,
         script,
         cb: cb.clone(),
         arena: Spy { inner: OneRun { base: 0x10_0000, bytes: vec![0; 0x4000], save_holes: Vec::new() }, reads: Default::default(), gpu_written: Vec::new(), stamp: Cell::new(1), rewrites: Default::default(), vers: Vec::new() },
         rec: Rec { cb, recording: Rc::new(Cell::new(1)), splits: splits.clone(), log: log.clone(), pending: Vec::new(), barrier: barrier.clone(), readback: None, depth: Default::default() },
         holes: HoleList::default(),
-        imgs: Imgs { log, fail_texture: None, fail_pre_draw_copy: None, stand_ins: Vec::new(), depth_words: Vec::new(), stencil_words: Vec::new(), writes: Vec::new(), covers: Vec::new(), start: Vec::new(), unproven: Vec::new(), watch: None, owed_words: Vec::new(), owed_targets: Vec::new(), owed_slots: false, fail_slots: None, arena_runs: 0, cut: None },
+        imgs: Imgs { log, fail_texture: None, fail_pre_draw_copy: None, stand_ins: Vec::new(), depth_words: Vec::new(), stencil_words: Vec::new(), writes: Vec::new(), covers: Vec::new(), initialized: Vec::new(), start: Vec::new(), unproven: Vec::new(), watch: None, owed_words: Vec::new(), owed_targets: Vec::new(), owed_slots: false, fail_slots: None, arena_runs: 0, cut: None },
         store: Store(Ok(program(vec![], true))),
         unrun: Unrun::default(),
         live: false,
@@ -3329,17 +3346,17 @@ fn a_layer_output_draw_begins_a_rendering_of_the_slice_count_every_attachment_vi
 }
 
 #[test]
-fn a_draw_whose_primitives_pick_their_layer_or_viewport_overwrites_and_proves_nothing() {
+fn a_draw_touches_the_layers_named_by_its_view_without_initializing_them() {
     use crate::gpu::native_frame::images::Must;
     let base = 0x10d0980000;
-    // The plain draw proves the scissor's rectangle of the first layer (the rig's stages are the big triangle).
+    // The plain draw potentially writes the first layer. Geometry supplies no initialization proof.
     let mut r = rig();
     script_textured(&mut r, 0x1000, 0x10_0100);
     let mut regs = regs_with(base);
     set(&mut regs, 0x28204, (10 << 16) | 20);
     set(&mut regs, 0x28208, (90 << 16) | 100);
     assert_eq!(r.auto(&regs), Verdict::Done);
-    assert_eq!(proved_covers(&r, base), [((0, 1), Must::Rect { rect: (20, 10, 100, 90), extent: (0, 0) })]);
+    assert_eq!(proved_covers(&r, base), [((0, 1), Must::Nothing)]);
     // The same draw with the layer output over four slices: the layers are touched, no texel proved (the layer is the data's).
     let mut r = rig();
     script_textured(&mut r, 0x1000, 0x10_0100);
@@ -3361,7 +3378,7 @@ fn a_draw_whose_primitives_pick_their_layer_or_viewport_overwrites_and_proves_no
     let mut one = regs.clone();
     set(&mut one, 0x2881C, 1 << 21 | 1 << 18);
     assert_eq!(r.auto(&one), Verdict::Done);
-    assert_eq!(proved_covers(&r, base), [((0, 1), Must::Rect { rect: (20, 10, 100, 90), extent: (0, 0) })]);
+    assert_eq!(proved_covers(&r, base), [((0, 1), Must::Nothing)]);
 }
 
 #[test]
@@ -4050,6 +4067,88 @@ fn cp3resid_cb_resolve_proves_surfaces_with_geometry_and_shaders_unavailable() {
     assert_eq!(count(&events, "color_target"), 2);
     assert_eq!(count(&events, "begin"), 1);
     assert_eq!(count(&events, "draw"), 0);
+
+    // The resolve reads the whole render area even with no fragments. Only a complete source
+    // LOAD can prove the selected destination layer.
+    use super::super::images::Must;
+    let pair = targets::decode_resolve(&regs).unwrap();
+    let (width, height) = (pair.source.width, pair.source.height);
+    for covered in [0, width - 1, width] {
+        let mut r = rig();
+        r.imgs.start = vec![(0x10_0000, hole::IMAGE_CONTENTS_UNPROVEN)];
+        if covered != 0 {
+            r.imgs.covers.push((0x10_0000, (0, 1), Must::Rect { rect: (0, 0, covered, height), extent: (width, height) }));
+        }
+        if covered == width {
+            assert_eq!(r.auto(&regs), Verdict::Done);
+            assert_eq!(proved_covers(&r, 0x20_0000), [((0, 1), Must::Whole)]);
+        } else {
+            assert_eq!(r.auto(&regs), Verdict::Skip(refusal::COLOR_LOAD_UNPROVEN));
+            assert!(proved_covers(&r, 0x20_0000).is_empty());
+            assert_eq!(count(&r.take(), "begin"), 0);
+            assert!(r.imgs.writes.contains(&("refused", 0x20_0000)));
+            assert!(!r.imgs.writes.contains(&("refused", 0x10_0000)));
+        }
+    }
+
+    // Live and run-all use the same complete source rectangle even with a narrow scissor.
+    covpairs_scissor(&mut regs, (0, 0, 1, 1));
+    for (live, run_all, covered) in [(true, false, width - 1), (true, false, width), (false, true, width - 1)] {
+        let mut r = rig();
+        r.live = live;
+        r.unrun.run_all = run_all;
+        r.imgs.start = vec![(pair.source.base, hole::IMAGE_CONTENTS_UNPROVEN)];
+        r.imgs.covers.push((pair.source.base, (0, 1), Must::Rect { rect: (0, 0, covered, height), extent: (width, height) }));
+        let verdict = r.auto(&regs);
+        if live && covered != width {
+            assert_eq!(verdict, Verdict::Skip(refusal::COLOR_LOAD_UNPROVEN));
+            assert!(r.passes.borrow().is_empty());
+        } else {
+            assert_eq!(verdict, Verdict::Done);
+            let pass = &r.passes.borrow()[0];
+            assert_eq!(pass.area, (0, 0, width, height));
+            assert_eq!(pass.colors[0].unwrap().1, if run_all { ColorLoad::Diagnostic } else { ColorLoad::Load });
+        }
+        if run_all {
+            assert!(r.unrun.taint.cmds[&3].iter().any(|reason| reason.kind == refusal::COLOR_LOAD_UNPROVEN));
+            assert!(r.imgs.writes.contains(&("refused", pair.dest.base)));
+            assert!(proved_covers(&r, pair.dest.base).is_empty());
+        }
+    }
+
+    // Source and destination select unrelated array slices.
+    let mut sliced = regs.clone();
+    set(&mut sliced, 0x28C6C, (2 << 13) | 2);
+    set(&mut sliced, 0x28C6C + 0x3C, (4 << 13) | 4);
+    let mut r = rig();
+    r.imgs.start = vec![(pair.source.base, hole::IMAGE_CONTENTS_UNPROVEN)];
+    r.imgs.initialize_color(pair.source.base, 2, None);
+    assert_eq!(r.auto(&sliced), Verdict::Done);
+    assert_eq!(proved_covers(&r, pair.dest.base), [((4, 1), Must::Whole)]);
+    let events = r.take();
+    assert_eq!(count(&events, "draw"), 0);
+    assert_eq!(count(&events, "begin"), 1);
+
+    // A writer with unknown reach also invalidates a previously complete
+    // source. Strict stops before begin; run-all taints the resolve by name.
+    for run_all in [false, true] {
+        let mut r = rig();
+        r.unrun.run_all = run_all;
+        r.unrun.raise("unknown_color_writer");
+        r.imgs.initialize_color(pair.source.base, 2, None);
+        assert_eq!(r.auto(&sliced), if run_all { Verdict::Done } else { Verdict::Skip(refusal::UNRUN_WRITER_READ) });
+        assert!(proved_covers(&r, pair.dest.base).is_empty());
+        assert!(r.imgs.writes.contains(&("refused", pair.dest.base)));
+        let span = r.holes.0.iter().find(|h| h.name == refusal::UNRUN_WRITER_READ && h.addr == pair.source.base)
+            .and_then(|h| h.span.as_ref()).expect("the resolve's source layers are named");
+        assert_eq!((span.first, span.count), (2, 1));
+        if run_all {
+            assert_eq!(r.passes.borrow()[0].colors[0].unwrap().1, ColorLoad::Diagnostic);
+            assert!(r.unrun.taint.cmds[&3].iter().any(|reason| reason.kind == refusal::UNRUN_WRITER_READ));
+        } else {
+            assert!(r.passes.borrow().is_empty());
+        }
+    }
 
     // The fixed resolve still validates POPS fields. Valid fields do not require an interlock on a draw with no fragments.
     for samples in 0..=7 {
@@ -4777,10 +4876,10 @@ fn a_blending_draw_names_the_start_holes_of_its_target_and_is_refused() {
     r.imgs.start = vec![(base, "read_before_write"), (base, "target_dcc")];
     let mut regs = regs_with(base);
     blend_on(&mut regs);
-    assert_eq!(r.auto(&regs), Verdict::Skip(refusal::TARGET_READ));
+    assert_eq!(r.auto(&regs), Verdict::Skip(refusal::COLOR_LOAD_UNPROVEN));
     // Each start hole is named with the surface's whole area, and the draw's own hole is there too.
     assert_eq!(start_names(&r, base), ["read_before_write", "target_dcc"]);
-    assert!(r.holes.0.iter().any(|h| h.name == hole::READ_BEFORE_WRITE && h.at.is_some()));
+    assert!(r.holes.0.iter().any(|h| h.name == refusal::COLOR_LOAD_UNPROVEN && h.at.is_some()));
     assert_eq!(r.holes.0.iter().find(|h| h.name == "target_dcc").unwrap().area, Some(Area { surface: base, x: 0, y: 0, w: 3840, h: 2160 }));
     // Nothing was recorded for it, and the target is named as a refused write.
     assert_eq!(r.imgs.writes, [("refused", base)]);
@@ -4788,22 +4887,22 @@ fn a_blending_draw_names_the_start_holes_of_its_target_and_is_refused() {
 }
 
 #[test]
-fn a_draw_that_overwrites_its_target_names_nothing_and_a_partial_write_mask_reads() {
+fn full_and_partial_channel_masks_require_initial_contents() {
     let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let base = 0x10d0980000;
     let mut r = rig();
     script_textured(&mut r, 0x1000, 0x10_0100);
     r.imgs.start = vec![(base, "read_before_write")];
-    // Blend off, every channel of RG16F written: the old contents are not read.
-    assert_eq!(r.auto(&regs_with(base)), Verdict::Done);
-    assert!(r.holes.0.is_empty());
+    // The fullscreen triangle has every channel enabled. LOAD still needs initialized contents.
+    assert_eq!(r.auto(&regs_with(base)), Verdict::Skip(refusal::COLOR_LOAD_UNPROVEN));
+    assert!(r.passes.borrow().is_empty());
     // Only red written: green keeps the old value, which is read.
     let mut r = rig();
     script_textured(&mut r, 0x1000, 0x10_0100);
     r.imgs.start = vec![(base, "read_before_write")];
     let mut regs = regs_with(base);
     set(&mut regs, 0x28238, 0x1);
-    assert_eq!(r.auto(&regs), Verdict::Skip(refusal::TARGET_READ));
+    assert_eq!(r.auto(&regs), Verdict::Skip(refusal::COLOR_LOAD_UNPROVEN));
     assert_eq!(start_names(&r, base), ["read_before_write"]);
     // A target with no start holes (proven contents): a reading draw is not refused.
     let mut r = rig();
@@ -4815,13 +4914,13 @@ fn a_draw_that_overwrites_its_target_names_nothing_and_a_partial_write_mask_read
 }
 
 #[test]
-fn a_reading_draw_inside_what_an_earlier_draw_overwrote_is_not_refused() {
+fn a_partial_draw_preserves_the_initial_color_for_the_next_draw() {
     let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let base = 0x10d0980000;
     let mut r = rig();
     script_textured(&mut r, 0x1000, 0x10_0100);
     r.imgs.start = vec![(base, "read_before_write")];
-    // The first draw overwrites the whole target (scissor: the viewport), the second blends inside it.
+    r.imgs.initialize_color(base, 0, None);
     assert_eq!(r.auto(&regs_with(base)), Verdict::Done);
     let mut regs = regs_with(base);
     blend_on(&mut regs);
@@ -4833,7 +4932,7 @@ fn a_reading_draw_inside_what_an_earlier_draw_overwrote_is_not_refused() {
     let mut regs = regs_with(base);
     blend_on(&mut regs);
     set(&mut regs, 0x28C6C, 1 << 13 | 1);
-    assert_eq!(r.auto(&regs), Verdict::Skip(refusal::TARGET_READ));
+    assert_eq!(r.auto(&regs), Verdict::Skip(refusal::COLOR_LOAD_UNPROVEN));
 }
 
 #[test]
@@ -4850,14 +4949,12 @@ fn covpairs_layered_blend_requires_prior_validity_on_each_rendering_layer() {
         script_textured(&mut r, 0x1000, 0x10_0100);
         r.imgs.start = vec![(base, hole::IMAGE_CONTENTS_UNPROVEN)];
         for layer in (1..=3).filter(|&layer| Some(layer) != missing) {
-            let mut writer = regs_with(base);
-            set(&mut writer, 0x28C6C, (layer << 13) | layer);
-            assert_eq!(r.auto(&writer), Verdict::Done);
+            r.imgs.initialize_color(base, layer, None);
         }
         if missing != Some(1) {
             assert_eq!(r.auto(&plain), Verdict::Done, "one-layer pass reads only the view's first slice");
         }
-        let expected = if missing.is_none() { Verdict::Done } else { Verdict::Skip(refusal::TARGET_READ) };
+        let expected = if missing.is_none() { Verdict::Done } else { Verdict::Skip(refusal::COLOR_LOAD_UNPROVEN) };
         assert_eq!(r.auto(&layered), expected, "missing layer: {missing:?}");
     }
 }
@@ -4872,11 +4969,12 @@ fn covpairs_a_full_scissor_with_failed_geometry_cannot_prove_a_blend() {
     *r.script.borrow_mut() = Some(Ok((vs, ps)));
     r.store = Store(Ok(program(named, true)));
     r.imgs.start = vec![(base, hole::IMAGE_CONTENTS_UNPROVEN)];
-    assert_eq!(r.auto(&regs_with(base)), Verdict::Done);
-    assert_eq!(proved_covers(&r, base), [((0, 1), crate::gpu::native_frame::images::Must::Nothing)]);
+    assert_eq!(r.auto(&regs_with(base)), Verdict::Skip(refusal::COLOR_LOAD_UNPROVEN));
+    assert!(proved_covers(&r, base).is_empty());
+    assert!(r.passes.borrow().is_empty());
     let mut regs = regs_with(base);
     blend_on(&mut regs);
-    assert_eq!(r.auto(&regs), Verdict::Skip(refusal::TARGET_READ));
+    assert_eq!(r.auto(&regs), Verdict::Skip(refusal::COLOR_LOAD_UNPROVEN));
     assert_eq!(start_names(&r, base), [hole::IMAGE_CONTENTS_UNPROVEN]);
 }
 
@@ -4886,13 +4984,14 @@ fn covpairs_scissor(regs: &mut Regs, (x0, y0, x1, y1): (u32, u32, u32, u32)) {
 }
 
 #[test]
-fn covpairs_two_halves_make_the_whole_for_a_blend_and_a_sampled_read() {
+fn two_initialized_halves_make_the_whole_for_a_blend_and_a_sampled_read() {
     let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let base = 0x10d0980000;
     for (right, full) in [(Some((1920, 0, 3840, 2160)), true), (Some((1920, 0, 3840, 2159)), false), (None, false)] {
         let mut r = rig();
         script_textured(&mut r, 0x1000, 0x10_0100);
         r.imgs.start = vec![(base, hole::IMAGE_CONTENTS_UNPROVEN)];
+        r.imgs.initialize_color(base, 0, Some((0, 0, 1920, 2160)));
         let mut left = regs_with(base);
         covpairs_scissor(&mut left, (0, 0, 1920, 2160));
         assert_eq!(r.auto(&left), Verdict::Done);
@@ -4902,16 +5001,15 @@ fn covpairs_two_halves_make_the_whole_for_a_blend_and_a_sampled_read() {
         covpairs_scissor(&mut inside, (100, 100, 200, 200));
         assert_eq!(r.auto(&inside), Verdict::Done, "a blend inside the proved half can read it");
         if let Some(rect) = right {
-            let mut regs = regs_with(base);
-            covpairs_scissor(&mut regs, rect);
-            assert_eq!(r.auto(&regs), Verdict::Done);
+            r.imgs.initialize_color(base, 0, Some(rect));
         }
         script_textured(&mut r, (base >> 8) as u32, 0x10_0100);
-        assert_eq!(r.auto(&regs_with(base + 0x1000)), if full { Verdict::Done } else { Verdict::Skip(hole::IMAGE_CONTENTS_UNPROVEN) });
+        // The reader writes a distinct, properly aligned backing image.
+        assert_eq!(r.auto(&regs_with(base + 0x0400_0000)), if full { Verdict::Done } else { Verdict::Skip(hole::IMAGE_CONTENTS_UNPROVEN) });
         script_textured(&mut r, 0x1000, 0x10_0100);
         let mut blend = regs_with(base);
         blend_on(&mut blend);
-        assert_eq!(r.auto(&blend), if full { Verdict::Done } else { Verdict::Skip(refusal::TARGET_READ) });
+        assert_eq!(r.auto(&blend), if full { Verdict::Done } else { Verdict::Skip(refusal::COLOR_LOAD_UNPROVEN) });
         assert_eq!(start_names(&r, base).contains(&hole::IMAGE_CONTENTS_UNPROVEN.to_owned()), !full);
     }
 }
@@ -4925,6 +5023,7 @@ fn covpairs_one_disabled_sample_or_missing_export_leaves_the_alias_unproved() {
         let mut r = rig();
         r.imgs.start = vec![(base, hole::IMAGE_CONTENTS_UNPROVEN)];
         script_textured(&mut r, 0x1000, 0x10_0100);
+        r.imgs.initialize_color(base, 0, Some((0, 0, 1920, 2160)));
         let mut left = regs_with(base);
         covpairs_scissor(&mut left, (0, 0, 1920, 2160));
         assert_eq!(r.auto(&left), Verdict::Done);
@@ -4945,12 +5044,12 @@ fn covpairs_one_disabled_sample_or_missing_export_leaves_the_alias_unproved() {
         if ps_mask {
             set(&mut regs, 0x2880C, 1 << 8);
         }
-        assert_eq!(r.auto(&regs), Verdict::Done);
-        assert_eq!(proved_covers(&r, base), [((0, 1), Must::Rect { rect: (0, 0, 1920, 2160), extent: (0, 0) }), ((0, 1), Must::Nothing)]);
+        assert_eq!(r.auto(&regs), Verdict::Skip(refusal::COLOR_LOAD_UNPROVEN));
+        assert_eq!(proved_covers(&r, base), [((0, 1), Must::Nothing)]);
         script_textured(&mut r, 0x1000, 0x10_0100);
         let mut blend = regs_with(base);
         blend_on(&mut blend);
-        assert_eq!(r.auto(&blend), Verdict::Skip(refusal::TARGET_READ));
+        assert_eq!(r.auto(&blend), Verdict::Skip(refusal::COLOR_LOAD_UNPROVEN));
     }
 }
 
@@ -4972,9 +5071,7 @@ fn covpairs_every_enabled_blend_equation_uses_prior_contents() {
                         assert_eq!(state.unwrap_err(), refusal::BLEND_UNSUPPORTED);
                     } else {
                         let state = state.unwrap();
-                        let reads = reads::reads_of(&state, &tgt, sel);
-                        assert_eq!(reads.color[0], enabled.then_some(reads::Why::Blend));
-                        assert_eq!(reads::overwrites_of(&state, &tgt, sel, &reads).color[0], !enabled);
+                        assert_eq!(state.colors[0].enable, enabled);
                     }
                 }
             }
@@ -4995,14 +5092,15 @@ fn covpairs_a_partial_blend_uses_valid_prior_contents_and_never_extends_cover() 
     assert_eq!(r.auto(&regs), Verdict::Done);
     assert_eq!(proved_covers(&r, base), [((0, 1), crate::gpu::native_frame::images::Must::Nothing)]);
     assert!(r.holes.0.is_empty());
-    // A mask naming only an absent format channel neither reads nor writes the attachment.
+    // A bound attachment still needs a LOAD when its write mask names only an absent channel.
+    r.close();
     r.imgs.unproven.push((base, hole::IMAGE_CONTENTS_UNPROVEN));
     set(&mut regs, 0x28238, 8);
-    assert_eq!(r.auto(&regs), Verdict::Done);
+    assert_eq!(r.auto(&regs), Verdict::Skip(refusal::COLOR_LOAD_UNPROVEN));
     assert_eq!(proved_covers(&r, base).len(), 1);
     // An invalid cell can need its alias name even when the image has no pending start names.
     set(&mut regs, 0x28238, 1);
-    assert_eq!(r.auto(&regs), Verdict::Skip(refusal::TARGET_READ));
+    assert_eq!(r.auto(&regs), Verdict::Skip(refusal::COLOR_LOAD_UNPROVEN));
     assert_eq!(start_names(&r, base), [hole::IMAGE_CONTENTS_UNPROVEN]);
 }
 
@@ -5012,7 +5110,7 @@ fn proved_covers(r: &Rig, base: u64) -> Vec<((u32, u32), crate::gpu::native_fram
 }
 
 #[test]
-fn covpairs_live_draw_records_the_write_without_replay_coverage() {
+fn colorload_live_and_replay_both_preserve_the_proved_contents() {
     use crate::gpu::native_frame::images::Must;
 
     let _modes = crate::gpu::offer_modes::test_scope::without_device();
@@ -5020,36 +5118,157 @@ fn covpairs_live_draw_records_the_write_without_replay_coverage() {
     let regs = regs_with(base);
     for live in [true, false] {
         let mut r = rig();
-        if live {
-            r.live_book = Some(seam::LiveBook::default());
-        }
+        r.live = live;
         script_textured(&mut r, 0x1000, 0x10_0100);
-        assert_eq!(r.auto(&regs), Verdict::Done);
-        let written = proved_covers(&r, base);
-        assert_eq!(written.len(), 1);
-        assert_eq!(matches!(written[0].1, Must::Nothing), live);
-
-        // With prior contents known, both contexts can blend into the same Vulkan attachment.
+        r.imgs.start = vec![(base, hole::IMAGE_CONTENTS_UNPROVEN)];
+        assert_eq!(r.auto(&regs), Verdict::Skip(refusal::COLOR_LOAD_UNPROVEN));
+        assert!(r.passes.borrow().is_empty());
+        let mut r = rig();
+        r.live = live;
+        script_textured(&mut r, 0x1000, 0x10_0100);
+        r.imgs.start = vec![(base, hole::IMAGE_CONTENTS_UNPROVEN)];
+        r.imgs.initialize_color(base, 0, None);
+        let mut left = regs.clone();
+        covpairs_scissor(&mut left, (0, 0, 100, 100));
+        assert_eq!(r.auto(&left), Verdict::Done);
         let mut blend = regs_with(base);
         blend_on(&mut blend);
         assert_eq!(r.auto(&blend), Verdict::Done);
         assert_eq!(proved_covers(&r, base)[1].1, Must::Nothing);
+        assert_eq!(r.passes.borrow().len(), 1, "compatible scissors share the full proved area");
+        let pass = &r.passes.borrow()[0];
+        assert_eq!(pass.area, (0, 0, 3840, 2160));
+        assert_eq!(pass.colors[0].unwrap().1, ColorLoad::Load);
     }
 }
 
 #[test]
-fn a_draw_the_proof_covers_tells_the_store_its_rectangle_and_one_it_cannot_prove_tells_it_nothing() {
+fn colorload_checks_the_scissor_derived_render_area_before_recording_a_load() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let base = 0x10d0980000;
+    let covered = (110, 40, 300, 200);
+    let mut r = rig();
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    r.imgs.start = vec![(base, hole::IMAGE_CONTENTS_UNPROVEN)];
+
+    r.imgs.initialize_color(base, 0, Some(covered));
+    let mut writer = regs_with(base);
+    covpairs_scissor(&mut writer, covered);
+    assert_eq!(r.auto(&writer), Verdict::Done);
+    r.close();
+
+    // The intersection of SCREEN, WINDOW and the enabled VPORT scissor leaves precisely the
+    // written rectangle. Earlier code would open a 3840x2160 LOAD for this successful blend.
+    let mut reader = regs_with(base);
+    blend_on(&mut reader);
+    covpairs_scissor(&mut reader, (50, 40, 500, 500));
+    set(&mut reader, 0x28030, 110);
+    set(&mut reader, 0x28034, (200 << 16) | 600);
+    set(&mut reader, 0x28250, 0);
+    set(&mut reader, 0x28254, (600 << 16) | 300);
+    let sc_mode = targets::ctx(&reader, 0x28A48);
+    set(&mut reader, 0x28A48, sc_mode | 2);
+    assert_eq!(r.auto(&reader), Verdict::Done);
+    let loaded = r.passes.borrow()[1].clone();
+    assert_eq!(loaded.area, covered);
+    let (view, load) = loaded.colors[0].unwrap();
+    assert_eq!(load.attachment(view, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, None).load_op, vk::AttachmentLoadOp::LOAD);
+
+    // A single extra column is outside the old area and has no proof. No Vulkan pass starts.
+    set(&mut reader, 0x28254, (600 << 16) | 301);
+    assert_eq!(r.auto(&reader), Verdict::Skip(refusal::COLOR_LOAD_UNPROVEN));
+    assert_eq!(r.passes.borrow().len(), 2);
+}
+
+#[test]
+fn colorload_a_sample_on_an_outer_pixel_edge_cannot_prove_a_full_overwrite() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let regs = regs_with(0x10d0980000);
+    let (vertex, pixel, _) = textured(0x1000, 0x10_0100);
+    let mut stages = FakeStages(Rc::new(RefCell::new(Some(Ok((vertex, pixel))))), Rc::new(Cell::new(Instance::NoSlot)));
+    let r = rig();
+    let mem = StageMem { arena: &r.arena, images: &r.imgs, sub: None, shaders: None };
+    let pair = stages.prepare(&regs, &mem).unwrap();
+    let sel = ColorSelect::of(&regs, 1);
+    let (tgt, facts) = targets::decode(&regs, sel).unwrap();
+    let mut state = state_of(&regs, &tgt, &facts, sel, false).unwrap();
+    let prove = |state: &EmitState| cover_of(&pair, &regs, &Issue::Auto(3), 1, state, &tgt, false, None);
+    assert!(prove(&state).is_ok());
+    for grid2 in [false, true] {
+        state.samples = vk::SampleCountFlags::TYPE_4;
+        for (sample, expected) in [(0x11, Ok((0, 0, 3840, 2160))), (0x18, Err(coverproof::name::SAMPLE_EDGE)), (0x81, Err(coverproof::name::SAMPLE_EDGE))] {
+            let mut packed = [0; 32];
+            packed[if grid2 { 27 } else { 3 }] = sample;
+            state.sample_locations = super::super::msaa::Locations::Custom { grid2, packed };
+            assert_eq!(prove(&state), expected);
+        }
+    }
+}
+
+#[test]
+fn colorload_plans_all_mrt_locations_before_admitting_a_pass() {
+    for all in [false, true] {
+        let mut r = rig();
+        let area = (0, 0, 4, 4);
+        let requests: [Option<color_pass::Read>; 8] = std::array::from_fn(|i| (i != 2).then(|| {
+            let surface = surface(0x10000 + i as u64 * 0x10000, vk::Format::R8G8B8A8_UNORM, vk::ImageAspectFlags::COLOR);
+            color_pass::Read { surface, layers: (0, 1), samples: 1 }
+        }));
+        let bad = requests[7].unwrap().surface.base;
+        r.imgs.start.push((bad, hole::IMAGE_CONTENTS_UNPROVEN));
+        r.unrun.run_all = all;
+        let mut clear = [None; 8];
+        clear[1] = Some([1, 2, 3, 4]);
+        let io = Io { arena: &r.arena, rec: &mut r.rec, holes: &mut r.holes };
+        let mut cx = Ctx::replay(io, &mut r.imgs, &r.store, &mut r.unrun);
+        let result = color_pass::Plan::open(&mut cx, &mut BTreeSet::new(), &requests, &clear, area, area);
+        if all {
+            let plan = result.unwrap();
+            assert_eq!(plan.colors.len(), 8);
+            assert!(plan.colors[2].is_none());
+            assert_eq!(plan.colors[1].unwrap().1, ColorLoad::Clear([1, 2, 3, 4]));
+            assert_eq!(plan.colors[7].unwrap().1, ColorLoad::Diagnostic);
+            for slot in [0, 3, 4, 5, 6] {
+                assert_eq!(plan.colors[slot].unwrap().1, ColorLoad::Load);
+            }
+        } else {
+            assert_eq!(result.err(), Some(refusal::COLOR_LOAD_UNPROVEN));
+        }
+    }
+}
+
+#[test]
+fn colorload_run_all_uses_a_tainted_defined_clear_for_a_missing_load() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let base = 0x10d0980000;
+    let mut r = rig();
+    r.unrun.run_all = true;
+    r.imgs.start = vec![(base, hole::IMAGE_CONTENTS_UNPROVEN)];
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    let mut regs = regs_with(base);
+    blend_on(&mut regs);
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    let (view, load) = r.passes.borrow()[0].colors[0].unwrap();
+    assert_eq!(load.attachment(view, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, None).load_op, vk::AttachmentLoadOp::CLEAR);
+    assert!(r.unrun.taint.cmds[&3].iter().any(|reason| reason.kind == refusal::COLOR_LOAD_UNPROVEN));
+    assert!(r.imgs.writes.contains(&("refused", base)));
+    assert!(proved_covers(&r, base).iter().all(|&(_, must)| must == super::super::images::Must::Nothing));
+    assert!(!r.lane.is_open());
+}
+
+#[test]
+fn all_raster_color_writes_are_touches() {
     let _modes = crate::gpu::offer_modes::test_scope::without_device();
     use crate::gpu::native_frame::images::Must;
     let base = 0x10d0980000;
-    // The rig's stages are the big triangle over the viewport: the scissor's rectangle is proved, of the view's first layer.
+    // The rig draws a big triangle over the viewport into an initialized target.
     let mut r = rig();
     script_textured(&mut r, 0x1000, 0x10_0100);
     let mut regs = regs_with(base);
     set(&mut regs, 0x28204, (10 << 16) | 20);
     set(&mut regs, 0x28208, (90 << 16) | 100);
     assert_eq!(r.auto(&regs), Verdict::Done);
-    assert_eq!(proved_covers(&r, base), [((0, 1), Must::Rect { rect: (20, 10, 100, 90), extent: (0, 0) })]);
+    assert_eq!(proved_covers(&r, base), [((0, 1), Must::Nothing)]);
     // Blend on: the old contents are read, nothing is overwritten and nothing is proved.
     let mut r = rig();
     script_textured(&mut r, 0x1000, 0x10_0100);
@@ -5083,20 +5302,21 @@ fn a_draw_the_proof_covers_tells_the_store_its_rectangle_and_one_it_cannot_prove
 }
 
 #[test]
-fn an_earlier_overwrite_of_a_smaller_scissor_does_not_cover() {
+fn an_initialized_rectangle_cannot_serve_a_full_area_load() {
     let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let base = 0x10d0980000;
-    // The first draw overwrote x 0..100, y 0..100 only: a blend over the whole target is refused.
+    // An exact clear or copy initialized x 0..100, y 0..100 only.
     let mut r = rig();
     script_textured(&mut r, 0x1000, 0x10_0100);
     r.imgs.start = vec![(base, "read_before_write")];
+    r.imgs.initialize_color(base, 0, Some((0, 0, 100, 100)));
     let mut regs = regs_with(base);
     set(&mut regs, 0x28204, 0);
     set(&mut regs, 0x28208, (100 << 16) | 100);
     assert_eq!(r.auto(&regs), Verdict::Done);
     let mut regs = regs_with(base);
     blend_on(&mut regs);
-    assert_eq!(r.auto(&regs), Verdict::Skip(refusal::TARGET_READ));
+    assert_eq!(r.auto(&regs), Verdict::Skip(refusal::COLOR_LOAD_UNPROVEN));
     // The same blend inside that scissor is covered.
     let mut regs = regs_with(base);
     blend_on(&mut regs);
@@ -5114,20 +5334,21 @@ fn the_frame_start_clears_what_was_overwritten_and_named() {
     r.imgs.start = vec![(base, "read_before_write")];
     let mut regs = regs_with(base);
     blend_on(&mut regs);
-    assert_eq!(r.auto(&regs), Verdict::Skip(refusal::TARGET_READ));
-    assert_eq!(r.auto(&regs), Verdict::Skip(refusal::TARGET_READ));
+    assert_eq!(r.auto(&regs), Verdict::Skip(refusal::COLOR_LOAD_UNPROVEN));
+    assert_eq!(r.auto(&regs), Verdict::Skip(refusal::COLOR_LOAD_UNPROVEN));
     // The surface's start hole is named once in the frame, though two draws were refused.
     assert_eq!(start_names(&r, base), ["read_before_write"]);
     r.lane.begin_frame();
-    assert_eq!(r.auto(&regs), Verdict::Skip(refusal::TARGET_READ));
+    assert_eq!(r.auto(&regs), Verdict::Skip(refusal::COLOR_LOAD_UNPROVEN));
     assert_eq!(start_names(&r, base), ["read_before_write", "read_before_write"]);
-    // An overwrite recorded before the frame start no longer covers.
+    // A backing change invalidates the initialized contents.
     r.lane.begin_frame();
     r.holes.0.clear();
+    r.imgs.initialize_color(base, 0, None);
     assert_eq!(r.auto(&regs_with(base)), Verdict::Done);
     r.lane.begin_frame();
-    r.imgs.covers.clear(); // The real image store starts a fresh write ledger with each frame.
-    assert_eq!(r.auto(&regs), Verdict::Skip(refusal::TARGET_READ));
+    r.imgs.initialized.clear(); // Model a backing change that invalidates the carried cover.
+    assert_eq!(r.auto(&regs), Verdict::Skip(refusal::COLOR_LOAD_UNPROVEN));
 }
 
 /// D32 at `base` (with the stencil plane bound when `stencil`, at the base after the depth plane, read and write bases alike), 3840x2160,
@@ -5417,18 +5638,23 @@ fn a_draw_whose_test_can_discard_pixels_overwrites_nothing() {
     r.imgs.start = vec![(cbase, "read_before_write")];
     let mut regs = depth_regs(dbase, false);
     set(&mut regs, 0x28800, zctl(1));
-    assert_eq!(r.auto(&regs), Verdict::Done);
+    assert_eq!(r.auto(&regs), Verdict::Skip(refusal::COLOR_LOAD_UNPROVEN));
     let mut blend = regs_with(cbase);
     blend_on(&mut blend);
-    assert_eq!(r.auto(&blend), Verdict::Skip(refusal::TARGET_READ));
-    // The same draw under ALWAYS discards nothing: it overwrites, and the blend after it is covered.
+    assert_eq!(r.auto(&blend), Verdict::Skip(refusal::UNRUN_WRITER_READ));
+    // When LESS can LOAD known contents it still proves no new coverage.
+    let mut covered = rig();
+    script_textured(&mut covered, 0x1000, 0x10_0100);
+    assert_eq!(covered.auto(&regs), Verdict::Done);
+    assert_eq!(covered.passes.borrow()[0].colors[0].unwrap().1, ColorLoad::Load);
+    assert_eq!(proved_covers(&covered, cbase), [((0, 1), super::super::images::Must::Nothing)]);
+    // The same draw under ALWAYS still needs a colour producer.
     let mut r = rig();
     script_textured(&mut r, 0x1000, 0x10_0100);
     r.imgs.start = vec![(cbase, "read_before_write")];
     let mut regs = depth_regs(dbase, false);
     set(&mut regs, 0x28800, zctl(7));
-    assert_eq!(r.auto(&regs), Verdict::Done);
-    assert_eq!(r.auto(&blend), Verdict::Done);
+    assert_eq!(r.auto(&regs), Verdict::Skip(refusal::COLOR_LOAD_UNPROVEN));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -6461,7 +6687,7 @@ fn the_reads_of_a_draw_with_no_attachment_are_empty() {
     let sel = ColorSelect::of(&regs, 1);
     let (t, facts) = targets::decode(&regs, sel).unwrap();
     let state = state_of(&regs, &t, &facts, sel, false).unwrap();
-    assert!(!reads::reads_of(&state, &t, sel).any());
+    assert!(!reads::reads_of(&state, &t).any());
     assert_eq!(state.color_count, 0);
 }
 

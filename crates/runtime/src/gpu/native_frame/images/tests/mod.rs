@@ -10,6 +10,7 @@ mod ledger;
 mod upload;
 mod fills;
 mod views;
+mod samplercap;
 
 /// A 2D RGBA8 UNORM T#, 64x32, one mip, 64 KiB S swizzle (9), identity selectors (4 5 6 7).
 fn good() -> [u32; 8] {

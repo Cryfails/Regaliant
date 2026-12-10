@@ -238,6 +238,7 @@ pub struct World {
     pub draw: Box<dyn DrawConsumer>,
     pub dispatch: Box<dyn DispatchConsumer>,
     pub rec: VkRecorder,
+    pub prt_pictures: Option<super::super::prtpics::FramePictures>,
     pub holes: HoleBook,
     pub draws: Tally,
     pub dispatches: Tally,
@@ -290,7 +291,7 @@ pub(super) fn settle_held(images: &mut dyn ImageStore, rec: &mut dyn Recorder) -
 
 impl World {
     pub fn new(arena: GpuArena, rec: VkRecorder, c: Consumers) -> World {
-        World { images: c.images, shaders: c.shaders, draw: c.draw, dispatch: c.dispatch, rec, holes: HoleBook::default(), draws: Tally::default(), dispatches: Tally::default(), unrun: Unrun::default(), tainted_at: Vec::new(), refused_at: Vec::new(), pending: None, arena }
+        World { images: c.images, shaders: c.shaders, draw: c.draw, dispatch: c.dispatch, rec, prt_pictures: None, holes: HoleBook::default(), draws: Tally::default(), dispatches: Tally::default(), unrun: Unrun::default(), tainted_at: Vec::new(), refused_at: Vec::new(), pending: None, arena }
     }
 
     /// Runs `f` with the seam's context and the two consumers.
@@ -314,6 +315,23 @@ impl World {
             }
         }
         result
+    }
+
+    fn prt_reads(&mut self, at: At, dispatch: bool, verdict: &Verdict, tainted: bool) {
+        let Some(mut pictures) = self.prt_pictures.take() else { return };
+        let reads = self.images.take_prt_reads();
+        if *verdict == Verdict::Done {
+            let keys: BTreeSet<_> = reads.into_iter().filter_map(|base| self.images.prt_picture_key(base)).collect();
+            for key in keys {
+                if pictures.note_read(key, at, dispatch, tainted) {
+                    self.close_draw();
+                    if let Some(facts) = self.images.prt_picture_facts(key) {
+                        pictures.capture(key, facts, &mut self.rec);
+                    }
+                }
+            }
+        }
+        self.prt_pictures = Some(pictures);
     }
 
     /// Between two commands: when the image store holds more than [`HELD_BUDGET`] only until a submit has completed (host staging
@@ -664,6 +682,7 @@ impl CommandHook for Hook {
             let hole = w.holes.0.iter().rev().take(4).find(|h| h.at.is_some_and(|a| a.seq == at.seq && a.queue == at.queue)).map_or_else(|| n.to_string(), |h| h.name.clone());
             w.refused_at.push((at, false, n, hole));
         }
+        w.prt_reads(at, false, &v, tainted);
         w.draws.note_taint(v, tainted);
     }
 }
@@ -710,6 +729,7 @@ impl DispatchSink for DispatchAdapter {
             let hole = w.holes.0.iter().rev().take(4).find(|h| h.at.is_some_and(|a| a.seq == at.seq && a.queue == at.queue)).map_or_else(|| n.to_string(), |h| h.name.clone());
             w.refused_at.push((*at, true, n, hole));
         }
+        w.prt_reads(*at, true, &v, tainted);
         w.dispatches.note_taint(v, tainted);
         v
     }

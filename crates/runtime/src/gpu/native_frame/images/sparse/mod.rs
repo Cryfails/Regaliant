@@ -42,6 +42,7 @@ use ash::vk;
 pub mod dense;
 pub mod feed;
 pub mod host;
+mod pictures;
 pub mod remap;
 
 /// Names an image's sparse record (`Entry::sparse`). Handed out by the piece that creates sparse images (prtb2make); a plain index, never reused in a store's life.

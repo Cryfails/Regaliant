@@ -108,6 +108,8 @@ pub fn code_name(code: u32) -> Option<&'static str> {
         c if c == rdna::kernels::CODE_ARGS_INSTANCE_WORD => Some("indirect_start_instance"),
         c if c == rdna::kernels::CODE_ARGS_PAST_INDEX => Some("indirect_args_past_index_buffer"),
         c if c == rdna::kernels::CODE_ARGS_GROUPS_OVER_LIMIT => Some("indirect_groups_over_limit"),
+        // The LOD feedback kernel's taint (`lodfeed::ring_name`: a nearest-mip tie the sampler leaves to the device).
+        c if c == rdna::translate::lodfeed::CODE_LOD_STATS_TAINT => super::lodfeed::ring_name(c),
         _ => None,
     }
 }
@@ -304,6 +306,33 @@ impl Gates {
     /// A handle with no buffer: every `take` is 0 (a test's context, a device without addresses).
     pub fn none() -> Gates {
         Gates(None)
+    }
+
+    /// A handle over a gate buffer of `blocks` blocks at device address `base` that its owner keeps zeroed on the host (the live engine's
+    /// rings, `live_ring`: host-visible memory, zeroed again when a ring is recycled, never by a device command). `take` hands out blocks
+    /// until the `blocks` are used; a command after that is ungated (`missed`), as in a frame that outgrew its zeroed blocks.
+    pub fn over(base: u64, blocks: u32) -> Gates {
+        Gates(Some(std::sync::Arc::new(GateBook { base, filled: std::sync::atomic::AtomicU32::new(blocks), ..Default::default() })))
+    }
+
+    /// The blocks handed out since the last `rearm`, at most the buffer's own (the ones the owner must zero before it hands them out again).
+    pub fn taken(&self) -> u32 {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.0.as_ref().map_or(0, |g| g.next.load(Relaxed).min(g.filled.load(Relaxed)))
+    }
+
+    /// Commands that asked for a block past what the buffer held since the last `rearm`.
+    pub fn missed(&self) -> u32 {
+        self.0.as_ref().map_or(0, |g| g.missed.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Starts the hand-out over: the owner has zeroed the blocks `taken` named.
+    pub fn rearm(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if let Some(g) = &self.0 {
+            g.next.store(0, Relaxed);
+            g.missed.store(0, Relaxed);
+        }
     }
 
     /// The device address of `blocks` consecutive zeroed blocks for one command (a pixel stage's follows the vertex stage's), or 0 when

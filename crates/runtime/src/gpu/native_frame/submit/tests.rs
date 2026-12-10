@@ -2,7 +2,8 @@
 //! hand-built PM4 streams for the reader path.
 
 use super::rows::{self, Gauges, QStats, QueueSnapshot, lat_bucket};
-use super::waits::{self, Facts};
+use super::waits::{self, Book, Facts, Newer, Resolve};
+use crate::gpu::native_frame::wordbook::WordBook;
 use super::*;
 use crate::gpu::GFX;
 use crate::gpu::native_frame::effects::{FlipInfo, LabelBook, SparseHost};
@@ -121,11 +122,11 @@ impl Backend for Fake {
 fn quick() -> Cfg {
     Cfg {
         gpu_stall: Duration::from_millis(60),
-        never: Duration::from_millis(150),
         report: Duration::from_millis(90),
         ring_full: Duration::from_millis(60),
         progress_stall: Duration::from_millis(50),
         scan: Duration::from_millis(1),
+        cycle_poll: Duration::from_millis(5),
     }
 }
 
@@ -325,6 +326,27 @@ fn submit_write_data_waits_behind_a_pending_effect_and_runs_after_it() {
     assert_eq!(r.stats(g).data_deferred, 1);
     r.finish_all();
     assert_eq!((r.host.get(A), r.host.get(B)), (1, 2));
+}
+
+/// L3: a timeline wait recorded for later work says whether it closed the open batch, and `covered` (no lock) says what the queue
+/// already waits for or what is done.
+#[test]
+fn submit_gpu_wait_says_whether_it_closed_the_batch_and_covered_follows_it() {
+    let r = Rig::new();
+    let (g, c) = (r.gfx(), r.cs(7));
+    assert!(!r.spine.covered(c, g, 5), "nothing waited, nothing done");
+    assert!(r.spine.covered(c, g, 0), "no batch");
+    assert!(r.spine.covered(c, c, 9), "never for itself");
+    // The queue's open batch is empty: the wait is for the batch that opens next, nothing closes.
+    assert_eq!(r.spine.gpu_wait(c, g, 5).unwrap(), false);
+    assert!(r.spine.covered(c, g, 5) && r.spine.covered(c, g, 4));
+    assert!(!r.spine.covered(c, g, 6));
+    assert!(!r.spine.covered(g, c, 1), "the other direction is not covered");
+    // The same wait again records nothing; a work-holding batch is closed by a newer wait.
+    r.spine.open_cmd(c).unwrap();
+    assert_eq!(r.spine.gpu_wait(c, g, 5).unwrap(), false);
+    assert_eq!(r.spine.gpu_wait(c, g, 6).unwrap(), true);
+    assert!(r.spine.covered(c, g, 6));
 }
 
 #[test]
@@ -632,7 +654,7 @@ fn submit_wait_on_a_label_being_published_orders_gpu_and_holds_cpu_reads() {
         log: Mutex::new(Vec::new()),
         resume_on_pause: Mutex::new(Some(resume.clone())),
     });
-    let spine = Spine::new(fake.clone(), host, Cfg { never: Duration::ZERO, gpu_stall: Duration::from_secs(5), ..quick() });
+    let spine = Spine::new(fake.clone(), host, Cfg { gpu_stall: Duration::from_secs(5), ..quick() });
     let g = spine.attach(GFX, "gfx").unwrap();
     let c = spine.attach(CS0, "acb0x50").unwrap();
     spine.release(g, vec![label(A, 1)]).unwrap();
@@ -716,47 +738,165 @@ fn submit_shared_queue_signals_precede_waits_in_every_flush_order() {
     }
 }
 
-#[test]
-fn submit_wait_with_no_native_writer_times_out_as_unknown_writer() {
-    let r = Rig::new();
-    let g = r.gfx();
-    let t = Instant::now();
-    assert_eq!(r.spine.wait_mem(g, eq_req(A, 1), None), WaitEnd::Timeout(name::WAIT_UNKNOWN_WRITER));
-    assert!(t.elapsed() >= Duration::from_millis(145));
-    assert_eq!(r.stats(g).t_unknown_writer, 1);
-}
-
-#[test]
-fn submit_wait_on_a_word_natively_written_with_another_value_times_out_as_never_signalled() {
-    let r = Rig::new();
-    let g = r.gfx();
-    r.spine.write_words(g, vec![(A, 1)], Some((A, 1, false))).unwrap();
-    assert_eq!(r.spine.wait_mem(g, eq_req(A, 2), None), WaitEnd::Timeout(name::WAIT_NEVER_SIGNALLED));
-    assert_eq!(r.stats(g).t_never_signalled, 1);
-}
-
-#[test]
-fn submit_wait_names_a_matching_value_written_after_it_began_and_overwritten_as_value_passed() {
-    // The writer goes when the wait has begun (its waiting flag), not after a fixed sleep, and the wait gets a full
-    // second before it is named, so a late writer thread on a loaded machine cannot make it `wait_unknown_writer`.
-    let r = Rig::with_cfg(Cfg { never: Duration::from_secs(1), ..quick() });
-    let g = r.gfx();
-    let spine = r.spine.clone();
+/// A host thread that writes `value` to `addr` once the reader waits (its waiting flag is up) and `after` has passed.
+fn cpu_writes_later(r: &Rig, addr: u64, value: u32, after: Duration, began: &'static AtomicBool) -> JoinHandle<()> {
     let host = r.host.clone();
-    let began: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
-    let writer = std::thread::spawn(move || {
+    std::thread::spawn(move || {
         let waited = Instant::now();
         while !began.load(Ordering::SeqCst) && waited.elapsed() < Duration::from_secs(10) {
             std::thread::yield_now();
         }
-        // The history says 2 was written natively; the word now holds 3.
-        let mut acc = QStats::default();
-        spine.hist_note_batch(1, 0, A, 2, false, &mut acc);
-        host.wr32(A, 3);
-    });
-    assert_eq!(r.spine.wait_mem(g, eq_req(A, 2), Some(began)), WaitEnd::Timeout(name::WAIT_VALUE_PASSED));
+        std::thread::sleep(after);
+        host.wr32(addr, value);
+    })
+}
+
+fn flag() -> &'static AtomicBool {
+    Box::leak(Box::new(AtomicBool::new(false)))
+}
+
+/// Installs a word book (the engine's index) on the spine.
+fn with_book(r: &Rig) -> Arc<WordBook> {
+    let book = Arc::new(WordBook::default());
+    let b = book.clone();
+    r.spine.set_word_book(Box::new(move |addr, len| b.look(addr, len)));
+    book
+}
+
+#[test]
+fn submit_wait_with_no_writer_anywhere_polls_with_no_timeout_until_the_cpu_writes_it() {
+    // Well past the old 5 s default (never) scaled down: quick() names at 150 ms, and the wait must outlive that.
+    let r = Rig::new();
+    let g = r.gfx();
+    let began = flag();
+    let writer = cpu_writes_later(&r, A, 1, Duration::from_millis(400), began);
+    let t = Instant::now();
+    assert_eq!(r.spine.wait_mem(g, eq_req(A, 1), Some(began)), WaitEnd::Met { polled: true });
+    assert!(t.elapsed() >= Duration::from_millis(390), "the wait ended before its writer came: {:?}", t.elapsed());
     writer.join().unwrap();
-    assert_eq!(r.stats(g).t_value_passed, 1);
+    assert_eq!(r.stats(g).timeouts(), 0);
+    assert_eq!(r.stats(g).t_unknown_writer, 0, "the old name is never counted now");
+    assert!(!began.load(Ordering::SeqCst), "the waiting flag is down again");
+}
+
+#[test]
+fn submit_wait_on_a_word_a_recorded_shader_writes_waits_for_the_batch_then_reads_the_word_again() {
+    let r = Rig::new();
+    let (g, c) = (r.gfx(), r.cs(CS0));
+    // The compute queue has recorded a dispatch that writes A: an open batch (value 1) nobody has submitted yet.
+    r.spine.open_cmd(c).unwrap();
+    let sp = r.spine.clone();
+    r.spine.set_shader_writes(Box::new(move |addr, len| if addr <= A && A < addr + len && sp.done_value(c) < 1 { vec![(c, 1)] } else { vec![] }));
+    let (host, spine, fake) = (r.host.clone(), r.spine.clone(), r.fake.clone());
+    let began = flag();
+    let writer = std::thread::spawn(move || {
+        while !began.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        // Well past the quick() timeouts the old rule named a wait at: the batch is still not done.
+        std::thread::sleep(Duration::from_millis(300));
+        host.wr32(A, 1);
+        spine.end_submission(c, 1, true).unwrap();
+        fake.complete_all();
+        spine.step(Instant::now());
+    });
+    let t = Instant::now();
+    assert_eq!(r.spine.wait_mem(g, eq_req(A, 1), Some(began)), WaitEnd::Met { polled: true });
+    assert!(t.elapsed() >= Duration::from_millis(290));
+    writer.join().unwrap();
+    assert_eq!(r.stats(g).timeouts(), 0, "no timeout names a wait whose writer is known");
+    assert!(r.spine.q(c).done >= 1);
+}
+
+#[test]
+fn submit_wait_on_a_shader_written_word_ends_when_the_batch_has_published_it() {
+    let r = Rig::new();
+    let (g, c) = (r.gfx(), r.cs(CS0));
+    r.spine.open_cmd(c).unwrap();
+    r.spine.set_shader_writes(Box::new(move |addr, _| if addr == A { vec![(c, 1)] } else { vec![] }));
+    let host = r.host.clone();
+    let writer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(20));
+        host.wr32(A, 1);
+    });
+    assert_eq!(r.spine.wait_mem(g, eq_req(A, 1), None), WaitEnd::Met { polled: true });
+    writer.join().unwrap();
+    assert_eq!(r.stats(g).met_poll, 1);
+}
+
+#[test]
+fn submit_a_shader_write_whose_batch_completed_is_no_longer_pending() {
+    let r = Rig::new();
+    let (g, c) = (r.gfx(), r.cs(CS0));
+    r.spine.release(c, vec![label(X, 1)]).unwrap();
+    r.spine.end_submission(c, 1, true).unwrap();
+    r.finish_all();
+    let sp = r.spine.clone();
+    r.spine.set_shader_writes(Box::new(move |_, _| if sp.done_value(c) < 1 { vec![(c, 1)] } else { vec![] }));
+    assert_eq!(r.spine.pending_for(&eq_req(A, 1)).mask, 0, "the batch is done: nothing is on its way");
+    // So the wait is the poll: it ends when the CPU writes the word, not by a name.
+    let began = flag();
+    let writer = cpu_writes_later(&r, A, 1, Duration::from_millis(20), began);
+    assert_eq!(r.spine.wait_mem(g, eq_req(A, 1), Some(began)), WaitEnd::Met { polled: true });
+    writer.join().unwrap();
+}
+
+#[test]
+fn submit_two_readers_waiting_on_shader_written_words_are_not_a_cycle() {
+    let r = Rig::new();
+    let (g, c) = (r.gfx(), r.cs(CS0));
+    // Each queue wrote one word before (so the history names it) and has a shader write pending to the word the other waits on.
+    r.spine.write_words(g, vec![(X, 1)], Some((X, 1, false))).unwrap();
+    r.spine.write_words(c, vec![(Y, 1)], Some((Y, 1, false))).unwrap();
+    r.spine.set_shader_writes(Box::new(move |addr, _| if addr == X || addr == Y { vec![(c, 9)] } else { vec![] }));
+    let (s1, s2) = (r.spine.clone(), r.spine.clone());
+    let t1 = std::thread::spawn(move || s1.wait_mem(g, eq_req(Y, 5), None));
+    let t2 = std::thread::spawn(move || s2.wait_mem(c, eq_req(X, 5), None));
+    // Many cycle polls (5 ms) pass: a word with a pending write is on its way, so neither wait ends by a name.
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!t1.is_finished() && !t2.is_finished());
+    r.host.wr32(X, 5);
+    r.host.wr32(Y, 5);
+    let ends = [t1.join().unwrap(), t2.join().unwrap()];
+    assert!(ends.iter().all(|e| *e == WaitEnd::Met { polled: true }), "{ends:?}");
+    assert_eq!(r.stats(g).t_cycle + r.stats(c).t_cycle, 0);
+}
+
+#[test]
+fn submit_wait_on_a_word_natively_written_with_another_value_keeps_waiting_for_the_next_write() {
+    let r = Rig::new();
+    let g = r.gfx();
+    r.spine.write_words(g, vec![(A, 1)], Some((A, 1, false))).unwrap();
+    let began = flag();
+    let writer = cpu_writes_later(&r, A, 2, Duration::from_millis(300), began);
+    let t = Instant::now();
+    assert_eq!(r.spine.wait_mem(g, eq_req(A, 2), Some(began)), WaitEnd::Met { polled: true });
+    assert!(t.elapsed() >= Duration::from_millis(290), "history that does not meet is not a verdict");
+    writer.join().unwrap();
+    assert_eq!(r.stats(g).t_never_signalled, 0);
+}
+
+#[test]
+fn submit_wait_whose_value_passed_before_it_was_read_keeps_waiting() {
+    // The history says 2 was written natively, then the word was overwritten with 3: the wait does not meet and is not named
+    // (`wait_value_passed` is no longer decided); a later write of 2 meets it.
+    let r = Rig::new();
+    let g = r.gfx();
+    let (spine, host) = (r.spine.clone(), r.host.clone());
+    let began = flag();
+    let writer = std::thread::spawn(move || {
+        while !began.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        let mut acc = QStats::default();
+        spine.hist_note_batch(1, 0, A, 2, false, 0, &mut acc);
+        host.wr32(A, 3);
+        std::thread::sleep(Duration::from_millis(300));
+        host.wr32(A, 2);
+    });
+    assert_eq!(r.spine.wait_mem(g, eq_req(A, 2), Some(began)), WaitEnd::Met { polled: true });
+    writer.join().unwrap();
+    assert_eq!(r.stats(g).t_value_passed, 0);
 }
 
 #[test]
@@ -790,34 +930,128 @@ fn submit_cpu_read_after_the_waiter_submits_still_waits_for_the_writer_effect() 
 
 #[test]
 fn submit_two_readers_waiting_on_words_only_each_other_wrote_end_as_wait_cycle() {
-    // A cycle is only looked for at a report tick (every 90 ms), and only before the wait is named at `never`. With the
-    // default 150 ms there is one tick, so a second reader thread that starts 90 ms late on a loaded machine is never
-    // seen waiting; a full second gives ten ticks.
-    let r = Rig::with_cfg(Cfg { never: Duration::from_secs(1), ..quick() });
+    // A cycle is looked for every `cycle_poll` (5 ms here) while two or more readers wait, not at a report tick.
+    let r = Rig::new();
     let g = r.gfx();
     let c = r.cs(CS0);
     // Each queue wrote one word before; each now waits for the other's.
     r.spine.write_words(g, vec![(X, 1)], Some((X, 1, false))).unwrap();
     r.spine.write_words(c, vec![(Y, 1)], Some((Y, 1, false))).unwrap();
-    let (s1, s2) = (r.spine.clone(), r.spine.clone());
-    let t1 = std::thread::spawn(move || s1.wait_mem(g, eq_req(Y, 5), None));
-    let t2 = std::thread::spawn(move || s2.wait_mem(c, eq_req(X, 5), None));
-    let ends = [t1.join().unwrap(), t2.join().unwrap()];
-    // The first to reach its report tick finds the cycle and ends its wait, which breaks the cycle: the other one may
-    // already see a reader that is not waiting, and then ends by the history instead.
-    let cycles = ends.iter().filter(|e| **e == WaitEnd::Timeout(name::WAIT_CYCLE)).count();
-    assert!(cycles >= 1, "{ends:?}");
-    assert!(ends.iter().all(|e| matches!(e, WaitEnd::Timeout(n) if *n == name::WAIT_CYCLE || *n == name::WAIT_NEVER_SIGNALLED)), "{ends:?}");
-    assert_eq!(r.stats(g).t_cycle + r.stats(c).t_cycle, cycles as u64);
+    let (tx, rx) = mpsc::channel();
+    for (slot, word) in [(g, Y), (c, X)] {
+        let (s, tx) = (r.spine.clone(), tx.clone());
+        std::thread::spawn(move || tx.send((slot, s.wait_mem(slot, eq_req(word, 5), None))).unwrap());
+    }
+    let t = Instant::now();
+    let first = rx.recv_timeout(Duration::from_secs(10)).expect("no cycle was found");
+    assert_eq!(first.1, WaitEnd::Timeout(name::WAIT_CYCLE));
+    assert!(t.elapsed() < Duration::from_secs(2), "found in poll periods, not by the wait's age: {:?}", t.elapsed());
+    // That wait ended; the other one is not in a cycle any more and waits until its word is written.
+    std::thread::sleep(Duration::from_millis(60));
+    r.host.wr32(X, 5);
+    r.host.wr32(Y, 5);
+    let second = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(matches!(second.1, WaitEnd::Timeout(n) if n == name::WAIT_CYCLE) || second.1 == (WaitEnd::Met { polled: true }), "{second:?}");
+    assert_eq!(r.stats(first.0).t_cycle, 1);
 }
 
 #[test]
 fn submit_wait_sets_and_clears_the_waiting_flag() {
     let r = Rig::new();
     let g = r.gfx();
-    let flag: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
-    assert_eq!(r.spine.wait_mem(g, eq_req(A, 1), Some(flag)), WaitEnd::Timeout(name::WAIT_UNKNOWN_WRITER));
-    assert!(!flag.load(Ordering::SeqCst));
+    let began = flag();
+    let writer = cpu_writes_later(&r, A, 1, Duration::from_millis(10), began);
+    assert_eq!(r.spine.wait_mem(g, eq_req(A, 1), Some(began)), WaitEnd::Met { polled: true });
+    writer.join().unwrap();
+    assert!(!began.load(Ordering::SeqCst));
+    assert_eq!(r.spine.waiting_mask.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn submit_wait_whose_compare_no_value_can_meet_is_named_at_once() {
+    let r = Rig::new();
+    let g = r.gfx();
+    let req = |func, mask, reference| WaitReq { addr: A, wide: false, func, mask, reference };
+    let t = Instant::now();
+    for (func, mask, reference) in [(7, 0xFFFF_FFFF, 0), (1, 0xFFFF_FFFF, 0), (6, 0xFF, 0xFF), (6, 0xFF, 0x1FF), (4, 0, 7), (4, 0xFFFF_FFFF_0000_0000, 1 << 32)] {
+        assert_eq!(r.spine.wait_mem(g, req(func, mask, reference), None), WaitEnd::Timeout(name::WAIT_COMPARE_UNSATISFIABLE), "{func} {mask:#x} {reference:#x}");
+    }
+    assert!(t.elapsed() < Duration::from_millis(100), "named at once, no scan");
+    assert_eq!(r.stats(g).t_compare, 6);
+    // A compare that can be met is not named: function 0 meets at the first read, whatever the word holds.
+    assert_eq!(r.spine.wait_mem(g, req(0, 0, 0), None), WaitEnd::Met { polled: false });
+}
+
+#[test]
+fn submit_a_refused_note_newer_than_the_last_native_write_ends_the_wait_at_once_and_orders_after_its_queue() {
+    let r = Rig::new();
+    let (g, c) = (r.gfx(), r.cs(CS0));
+    let book = with_book(&r);
+    // A has a native write (value 1, stamped before the note). The compute queue has recorded work and later a refused command
+    // noted a write over A.
+    r.spine.release(g, vec![label(A, 1)]).unwrap();
+    r.spine.end_submission(g, 1, true).unwrap();
+    r.finish_all();
+    r.spine.open_cmd(c).unwrap();
+    book.note(A, A + 4, r.spine.next_rseq(), c);
+    let t = Instant::now();
+    assert_eq!(r.spine.wait_mem(g, eq_req(A, 2), None), WaitEnd::Timeout(name::WAIT_WRITER_REFUSED));
+    assert!(t.elapsed() < Duration::from_millis(100));
+    assert_eq!(r.stats(g).t_writer_refused, 1);
+    // Later work of the waiting queue waits for the writer queue's recorded work on the device, and that queue was asked to submit.
+    assert_eq!(r.spine.q(g).open.waits[c], 1);
+    assert!(r.spine.request[c].load(Ordering::Acquire));
+}
+
+#[test]
+fn submit_a_native_write_newer_than_the_refused_note_is_met() {
+    let r = Rig::new();
+    let (g, c) = (r.gfx(), r.cs(CS0));
+    let book = with_book(&r);
+    book.note(A, A + 4, r.spine.next_rseq(), c);
+    // The label is booked after the note: its record sequence is newer, so the note is no news about the word.
+    r.spine.release(g, vec![label(A, 2)]).unwrap();
+    r.spine.end_submission(g, 1, true).unwrap();
+    r.finish_all();
+    assert_eq!(r.host.rd32(A), 2);
+    // The history names the label's batch as the writer of the value: ordered on it, as before, with nothing unproven.
+    assert_eq!(r.spine.wait_mem(c, eq_req(A, 2), None), WaitEnd::Ordered);
+    assert_eq!(r.stats(c).t_word_unproven, 0);
+}
+
+#[test]
+fn submit_a_word_that_meets_but_has_a_newer_refused_note_is_unproven_and_the_queue_goes_on_ordered() {
+    let r = Rig::new();
+    let (g, c) = (r.gfx(), r.cs(CS0));
+    let book = with_book(&r);
+    // A native write at once (no batch): the history holds it, recorded before the note.
+    r.spine.write_words(g, vec![(A, 2)], Some((A, 2, false))).unwrap();
+    r.host.wr32(A, 2);
+    r.spine.open_cmd(c).unwrap();
+    book.note(A, A + 4, r.spine.next_rseq(), c);
+    assert_eq!(r.spine.wait_mem(g, eq_req(A, 2), None), WaitEnd::Timeout(name::WAIT_WORD_UNPROVEN));
+    assert_eq!(r.stats(g).t_word_unproven, 1);
+    assert_eq!(r.stats(g).met_now, 0);
+    assert_eq!(r.spine.q(g).open.waits[c], 1);
+}
+
+#[test]
+fn submit_an_unknown_writer_raised_after_the_last_native_write_ends_the_wait_and_a_flip_forgets_it() {
+    let r = Rig::new();
+    let (g, c) = (r.gfx(), r.cs(CS0));
+    let book = with_book(&r);
+    r.spine.write_words(g, vec![(A, 1)], Some((A, 1, false))).unwrap();
+    r.spine.open_cmd(c).unwrap();
+    book.raise(c, r.spine.next_rseq());
+    assert_eq!(r.spine.wait_mem(g, eq_req(A, 2), None), WaitEnd::Timeout(name::WAIT_WRITER_UNKNOWN));
+    assert_eq!(r.stats(g).t_writer_unknown, 1);
+    assert_eq!(r.spine.q(g).open.waits[c], 1);
+    // After the flip the unknown writer is forgotten: the wait polls again (the CPU writes the word).
+    book.flip();
+    let began = flag();
+    let writer = cpu_writes_later(&r, B, 4, Duration::from_millis(30), began);
+    assert_eq!(r.spine.wait_mem(g, eq_req(B, 4), Some(began)), WaitEnd::Met { polled: true });
+    writer.join().unwrap();
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -825,22 +1059,38 @@ fn submit_wait_sets_and_clears_the_waiting_flag() {
 // ---------------------------------------------------------------------------------------------
 
 #[test]
-fn submit_classify_names_a_timed_out_wait_by_what_is_known() {
-    let c = quick();
-    let ms = Duration::from_millis;
+fn submit_resolve_decides_by_who_can_still_write_the_word_never_by_age() {
     let none = Facts::default();
-    assert_eq!(waits::classify(ms(10), &c, none), None);
-    assert_eq!(waits::classify(ms(149), &c, none), None);
-    assert_eq!(waits::classify(ms(150), &c, none), Some(name::WAIT_UNKNOWN_WRITER));
-    let hist = Facts { history_any: true, ..none };
-    assert_eq!(waits::classify(ms(150), &c, hist), Some(name::WAIT_NEVER_SIGNALLED));
-    assert_eq!(waits::classify(ms(150), &c, Facts { history_match_after: true, ..hist }), Some(name::WAIT_VALUE_PASSED));
-    let pend = Facts { pending_any: true, ..none };
-    assert_eq!(waits::classify(ms(150), &c, pend), Some(name::WAIT_NEVER_SIGNALLED), "a pending write that does not meet the compare");
-    let meets = Facts { pending_any: true, pending_meets: true, ..none };
-    assert_eq!(waits::classify(ms(59), &c, meets), None);
-    assert_eq!(waits::classify(ms(60), &c, meets), Some(name::WAIT_NATIVE_LABEL));
-    assert_eq!(waits::classify(ms(1), &c, Facts { cycle: true, ..meets }), Some(name::WAIT_CYCLE));
+    assert_eq!(waits::resolve(none), Resolve::Poll);
+    let book = Book { refused: Some((10, 2)), unknown: [0, 0, 0, 12, 0, 0, 0, 0] };
+    // Written at 5: both are newer. Written at 10: the note is not newer (the write came after it or with it). At 12: nothing is.
+    assert_eq!(waits::newer(&book, 5), Newer { refused: Some(2), unknown: 1 << 3 });
+    assert_eq!(waits::newer(&book, 10), Newer { refused: None, unknown: 1 << 3 });
+    assert_eq!(waits::newer(&book, 12), Newer::default());
+    assert!(!waits::newer(&Book::default(), 0).any());
+    let newer = waits::newer(&book, 5);
+    assert_eq!(waits::resolve(Facts { newer, ..none }), Resolve::Fail(name::WAIT_WRITER_REFUSED));
+    assert_eq!(waits::resolve(Facts { newer: Newer { refused: None, ..newer }, ..none }), Resolve::Fail(name::WAIT_WRITER_UNKNOWN));
+    // A pending native write is waited for before any book fact decides; a cycle ends the wait before both.
+    assert_eq!(waits::resolve(Facts { pending: true, newer, cycle: false }), Resolve::WaitPending);
+    assert_eq!(waits::resolve(Facts { pending: true, newer, cycle: true }), Resolve::Fail(name::WAIT_CYCLE));
+}
+
+#[test]
+fn submit_never_meets_names_exactly_the_compares_no_masked_value_can_meet() {
+    // Brute force over every 4-bit value, mask and reference: the rule and the compare agree.
+    for func in 0..8u32 {
+        for mask in 0..16u64 {
+            for reference in 0..32u64 {
+                let can = (0..16u64).any(|v| crate::gpu::native_frame::effects::compare(func, v & mask, reference & mask));
+                let named = waits::never_meets(func, true, mask, reference).is_some();
+                assert_eq!(named, !can, "func {func} mask {mask:#x} ref {reference:#x}");
+            }
+        }
+    }
+    // A 32-bit wait narrows the mask: bits above 31 do not count.
+    assert!(waits::never_meets(4, false, 0xFFFF_FFFF_0000_0000, 0).is_some());
+    assert!(waits::never_meets(4, true, 0xFFFF_FFFF_0000_0000, 0).is_none());
 }
 
 #[test]
@@ -893,7 +1143,7 @@ fn submit_rows_are_window_differences_with_gauges_at_the_end() {
     assert!(rows[0].starts_with("NFRAME SUBMIT queue=gfx batches=20 empty_batches=20 vk_submits=8 request_flushes=0 batches_per_flip=2.00 vk_submits_per_flip=0.80"), "{}", rows[0]);
     assert!(rows[1].contains("label_writes=10") && rows[1].contains("label_before_complete=0") && rows[1].contains("latency_us_p50=4") && rows[1].contains("latency_us_p95=512"), "{}", rows[1]);
     assert_eq!(rows[2], "NFRAME COMPLETE queue=gfx read=0 submitted=9 complete_through=7 complete_writes=0 lag=2 refused=none");
-    assert!(rows[3].contains("wait_cycle=1") && rows[3].ends_with("timeouts=1"), "{}", rows[3]);
+    assert!(rows[3].contains("wait_cycle=1") && rows[3].ends_with(" timeouts=1 wait_writer_refused=0 wait_writer_unknown=0 wait_word_unproven=0 wait_compare_unsatisfiable=0"), "{}", rows[3]);
     assert!(rows[5].starts_with("NFRAME SUBMIT queue=acb0x50"));
     assert_eq!(rows[10], "NFRAME SUBMITS_PER_FRAME frames=10 vk_submits=8 submits_per_frame=0.80");
 }
@@ -958,7 +1208,7 @@ fn write_label(addr: u64, value: u32) -> Vec<u32> {
 }
 
 fn release(addr: u64, data: u64, data_sel: u32, int_sel: u32, ctx: u32) -> Vec<u32> {
-    pkt(op::RELEASE_MEM, &[0, (data_sel << 29) | (int_sel << 24), lo(addr), hi(addr), lo(data), hi(data), ctx])
+    pkt(op::RELEASE_MEM, &[0x28 | (5 << 8), (data_sel << 29) | (int_sel << 24), lo(addr), hi(addr), lo(data), hi(data), ctx])
 }
 
 fn cat(parts: &[Vec<u32>]) -> Vec<u32> {
@@ -1099,14 +1349,77 @@ impl crate::gpu::native_frame::FlipSink for NoteSink {
 }
 
 #[test]
-fn submit_reader_wait_that_cannot_be_met_is_skipped_by_name_and_the_walk_goes_on() {
+fn submit_reader_wait_a_refused_writer_stands_for_is_skipped_by_name_and_the_walk_goes_on() {
     let rig = Rig::new();
+    let book = with_book(&rig);
+    book.note(A, A + 4, rig.spine.next_rseq(), 3);
     let mut r = RRig::on(&rig, "gpu-gfx", GFX);
     r.submit(&cat(&[wait_eq(A, 5), write_label(B, 7)]));
-    assert_eq!(r.reader.skips.count(name::WAIT_UNKNOWN_WRITER), 1);
+    assert_eq!(r.reader.skips.count(name::WAIT_WRITER_REFUSED), 1);
     assert_eq!(r.reader.counts.waits, 1);
     assert!(r.reader.stops.is_empty());
     assert_eq!(r.host.get(B), 7, "no GPU work is ahead of the second label: written at once");
+}
+
+#[test]
+fn submit_reader_wait_with_a_memory_space_or_operation_it_does_not_know_is_named() {
+    use crate::gpu::native_frame::name;
+    let rig = Rig::new();
+    let mut r = RRig::on(&rig, "gpu-gfx", GFX);
+    // Space 2 and 3 are refused at once (not read as a register).
+    rig.host.wr32(A, 5);
+    let ctl = |c: u32| pkt(op::WAIT_REG_MEM, &[c, lo(A), hi(A), 5, 0xFFFF_FFFF, 10]);
+    r.submit(&cat(&[ctl((2 << 4) | 3), ctl((3 << 4) | 3)]));
+    assert_eq!(r.reader.skips.count(name::WAIT_SPACE_UNKNOWN), 2);
+    assert!(r.reader.stops.is_empty());
+}
+
+/// WAIT_REG_MEM control word, one value of each field (PM4: operation bits 7:6, engine bits 9:8). Operation 0 and 3 and engine
+/// 0 (and 1 in the graphics ring) are plain memory waits and carry no note; operation 1 and 2 and the engine values no
+/// engine defines are refused by name and the wait is not run (the word below never meets, so a wait that ran would
+/// stop on the budget and note a timeout).
+#[test]
+fn submit_reader_wait_operation_and_engine_fields_are_decoded_per_pm4() {
+    use crate::gpu::native_frame::name;
+    let rig = Rig::new();
+    let mut r = RRig::on(&rig, "gpu-gfx", GFX);
+    rig.host.wr32(A, 5);
+    let mem = |c: u32, reference: u32| pkt(op::WAIT_REG_MEM, &[(1 << 4) | 3 | c, lo(A), hi(A), reference, 0xFFFF_FFFF, 10]);
+    let wide = |c: u32| pkt(op::WAIT_REG_MEM64, &[(1 << 4) | 3 | c, lo(A), hi(A), 5, 0, 0xFFFF_FFFF, 0, 10]);
+    // Plain: operation 0, operation 3 (wait_mem_preemptable), the prefetch parser engine in the graphics ring, both widths.
+    r.submit(&cat(&[mem(0, 5), mem(3 << 6, 5), mem(1 << 8, 5), mem(3 << 6 | 1 << 8, 5), wide(0), wide(3 << 6), wide(1 << 8)]));
+    let none = [name::WAIT_SPACE_UNKNOWN, name::WAIT_OP_WRITE_REG, name::WAIT_OP_COND, name::WAIT_ENGINE_UNKNOWN, name::WAIT_REG_UNMATCHED];
+    for n in none {
+        assert_eq!(r.reader.skips.count(n), 0, "{n}");
+    }
+    assert_eq!(r.reader.counts.waits, 7);
+    // Refused by name: operation 1 (memory space and register space forms, both widths), operation 2, engine 2 and 3.
+    // The reference 6 does not meet the word, so a refused wait that ran would be a timeout or a no-writer note instead.
+    r.submit(&cat(&[mem(1 << 6, 6), pkt(op::WAIT_REG_MEM, &[3 | (1 << 6), 0x204, 0, 6, 0xFFFF_FFFF, 10]), wide(1 << 6)]));
+    assert_eq!(r.reader.skips.count(name::WAIT_OP_WRITE_REG), 3);
+    r.submit(&cat(&[mem(2 << 6, 6), wide(2 << 6)]));
+    assert_eq!(r.reader.skips.count(name::WAIT_OP_COND), 2);
+    r.submit(&cat(&[mem(2 << 8, 6), mem(3 << 8, 6), wide(2 << 8)]));
+    assert_eq!(r.reader.skips.count(name::WAIT_ENGINE_UNKNOWN), 3);
+    assert_eq!(r.reader.skips.count(name::WAIT_TIMEOUT), 0);
+    assert_eq!(r.reader.skips.count(name::WAIT_WORD_NO_WRITER), 0);
+    assert!(r.reader.stops.is_empty());
+}
+
+/// The compute engine's WAIT_REG_MEM has bits 9:8 reserved: the prefetch parser engine value is defined for the graphics ring
+/// only, so it is named on a compute queue; operation 0 and 3 are plain there.
+#[test]
+fn submit_reader_wait_engine_prefetch_parser_is_named_on_a_compute_queue() {
+    use crate::gpu::native_frame::name;
+    let rig = Rig::new();
+    let mut r = RRig::on(&rig, "gpu-acb0x99", 0x99);
+    assert!(r.reader.compute);
+    rig.host.wr32(A, 5);
+    let mem = |c: u32| pkt(op::WAIT_REG_MEM, &[(1 << 4) | 3 | c, lo(A), hi(A), 5, 0xFFFF_FFFF, 10]);
+    r.submit(&cat(&[mem(0), mem(3 << 6), mem(1 << 8)]));
+    assert_eq!(r.reader.skips.count(name::WAIT_ENGINE_UNKNOWN), 1);
+    assert_eq!(r.reader.skips.count(name::WAIT_OP_WRITE_REG) + r.reader.skips.count(name::WAIT_OP_COND), 0);
+    assert!(r.reader.stops.is_empty());
 }
 
 #[test]
@@ -1311,4 +1624,122 @@ fn submit_consumer_waits_for_its_own_write_deferred_behind_a_pending_label() {
     c.submit(&cat(&[release(A, 1, 1, 0, 0), write_label(X, 9), dispatch_cmd()]));
     assert!(c.reader.stops.is_empty(), "{:?}", c.reader.stops);
     assert_eq!(c.reader.counts.dispatches, 1);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Coverage round R12: flip readiness, COPY_DATA and DMA_DATA timing, GPU clock stamps (made-up packet and submission orders; a live boot proves them)
+// ---------------------------------------------------------------------------------------------
+
+fn flip_packet() -> Vec<u32> {
+    private(pop::FLIP, &[1, 0, 0, 0, 0])
+}
+
+/// Row fix-42 (flip readiness): a FLIP behind work of its queue that is not done is queued at the port and committed (shown, reported to the title)
+/// only when that work is done; the tickets commit in flip order.
+#[test]
+fn r12_a_flip_behind_pending_work_is_committed_only_when_that_work_is_done() {
+    let rig = Rig::new();
+    rig.host.set_reserve_flips(true);
+    let mut w = RRig::on(&rig, "gpu-gfx", GFX);
+    w.submit(&cat(&[release(A, 5, 1, 1, 2), flip_packet(), release(B, 6, 1, 1, 3), flip_packet()]));
+    assert!(w.reader.stops.is_empty(), "{:?}", w.reader.stops);
+    assert_eq!(*rig.host.reserved.lock(), vec![1, 2], "both flips are queued at the port at once");
+    assert!(rig.host.committed.lock().is_empty(), "no batch is done: neither flip is shown");
+    assert_eq!(rig.host.flip_log.lock().len(), 2);
+    // The first batch done: the first flip is shown, the second is not.
+    rig.fake.complete(0, 1);
+    rig.step();
+    assert_eq!(*rig.host.committed.lock(), vec![1]);
+    rig.finish_all();
+    rig.finish_all();
+    assert_eq!(*rig.host.committed.lock(), vec![1, 2]);
+    assert_eq!(rig.host.get(A), 5);
+}
+
+/// Row fix-42, the case that must change nothing: a FLIP with no work of its queue pending is queued ready at once, as before (no ticket, no effect).
+#[test]
+fn r12_a_flip_with_nothing_pending_is_ready_at_once() {
+    let rig = Rig::new();
+    rig.host.set_reserve_flips(true);
+    let mut w = RRig::on(&rig, "gpu-gfx", GFX);
+    w.submit(&flip_packet());
+    assert!(rig.host.reserved.lock().is_empty());
+    assert!(rig.host.committed.lock().is_empty());
+    assert_eq!(rig.host.flip_log.lock().len(), 1);
+}
+
+/// Row fix-58 (the two clocks), in the one place the engine ties them: the game-visible flip (status, buffer busy) commits at the completion of the
+/// batch the flip's own picture copy rides in (`before_flip`'s ticket is recorded in that batch), so the present and the title see the flip together.
+/// A full flip queue still drains: the reader flushes before it blocks, and the commit of earlier flips frees the slots.
+#[test]
+fn r12_a_full_flip_queue_blocks_the_reader_until_the_batches_commit() {
+    let rig = Rig::new();
+    rig.host.set_reserve_flips(true);
+    let mut w = RRig::on(&rig, "gpu-gfx", GFX);
+    rig.host.set_wait_budget(Duration::from_secs(20));
+    rig.host.fail_flips(&[crate::gpu::native_frame::effects::ERR_FLIP_QUEUE_FULL]);
+    let _pump = Pump::start(&rig);
+    w.submit(&cat(&[release(A, 5, 1, 0, 0), flip_packet()]));
+    assert!(w.reader.stops.is_empty(), "{:?}", w.reader.stops);
+    assert_eq!(w.reader.counts.flips, 1);
+    assert_eq!(w.reader.skips.count(crate::gpu::native_frame::name::FLIP_QUEUE_FULL_TIMEOUT), 0);
+    drop(_pump);
+    rig.finish_all();
+    assert_eq!(*rig.host.committed.lock(), vec![1]);
+}
+
+/// Row fix-26 (COPY_DATA timing): a COPY_DATA word to an address an earlier RELEASE_MEM label of the queue has not written yet lands behind that
+/// label, not ahead of it: the later write is the final one.
+#[test]
+fn r12_a_copy_data_word_lands_behind_the_pending_label_of_its_address() {
+    let rig = Rig::with_cfg(Cfg { gpu_stall: Duration::ZERO, ..quick() });
+    let mut w = RRig::on(&rig, "gpu-gfx", GFX);
+    w.submit(&cat(&[release(A, 5, 1, 0, 0), pkt(op::COPY_DATA, &[5 | (5 << 8), 7, 0, lo(A), hi(A)])]));
+    assert!(w.reader.stops.is_empty(), "{:?}", w.reader.stops);
+    assert_eq!(rig.host.get(A), 0, "neither the label nor the copied word has published");
+    rig.finish_all();
+    rig.finish_all();
+    assert_eq!(rig.host.get(A), 7, "the copy comes after the label in the stream, so it is the last write");
+    // With nothing pending the word is written at once (as before).
+    let rig = Rig::new();
+    let mut w = RRig::on(&rig, "gpu-gfx", GFX);
+    w.submit(&pkt(op::COPY_DATA, &[5 | (5 << 8), 9, 0, lo(B), hi(B)]));
+    assert_eq!(rig.host.get(B), 9);
+}
+
+/// Row fix-26 (DMA_DATA timing): a DMA fill over an address a pending label will write waits for that label to publish and then writes: final value
+/// is the fill's, and a fill nothing pending overlaps does not wait.
+#[test]
+fn r12_a_dma_fill_over_a_pending_label_is_written_after_it() {
+    let rig = Rig::new();
+    let _pump = Pump::start(&rig);
+    let mut w = RRig::on(&rig, "gpu-gfx", GFX);
+    w.submit(&cat(&[release(A, 5, 1, 0, 0), pkt(op::DMA_DATA, &[2 << 29, 7, 0, lo(A), hi(A), 4]), pkt(op::DMA_DATA, &[2 << 29, 8, 0, lo(B), hi(B), 4])]));
+    assert!(w.reader.stops.is_empty(), "{:?}", w.reader.stops);
+    drop(_pump);
+    rig.finish_all();
+    assert_eq!(rig.host.get(A), 7);
+    assert_eq!(rig.host.get(B), 8);
+}
+
+/// Row fix-23 (GPU clock stamps): RELEASE_MEM data_sel 3 and COPY_DATA source 9 write the host's one counter at the batch's completion, not when the
+/// packet is read: nothing is in memory before the batch is done, and a later batch's stamp is not less than an earlier one's.
+#[test]
+fn r12_a_clock_stamp_is_written_at_completion_and_never_goes_backwards() {
+    let rig = Rig::new();
+    let mut w = RRig::on(&rig, "gpu-gfx", GFX);
+    w.submit(&cat(&[release(A, 0, 3, 0, 0), release(B, 0, 3, 0, 0)]));
+    assert_eq!((rig.host.rd64(A), rig.host.rd64(B)), (0, 0), "no stamp before its batch is done");
+    rig.finish_all();
+    rig.finish_all();
+    let (a, b) = (rig.host.rd64(A), rig.host.rd64(B));
+    assert!(a != 0 && b >= a, "{a} {b}");
+    assert_eq!(w.reader.skips.count(crate::gpu::native_frame::name::GPU_CLOCK_UNIT_UNPROVEN), 2, "each stamp names that its unit is unproven");
+    // The system clock counter (data_sel 4) writes nothing and is named.
+    let rig = Rig::new();
+    let mut w = RRig::on(&rig, "gpu-gfx", GFX);
+    w.submit(&release(A, 0, 4, 0, 0));
+    rig.finish_all();
+    assert_eq!(rig.host.rd64(A), 0);
+    assert_eq!(w.reader.skips.count(crate::gpu::native_frame::name::RELEASE_MEM_SYSTEM_CLOCK), 1);
 }

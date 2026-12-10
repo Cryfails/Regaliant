@@ -426,6 +426,14 @@ pub fn live_non_resident_spans(r: GuestRange, apertures: &[(u64, u64); 3], unmap
     merged_ranges(out.into_iter())
 }
 
+/// Whether any byte of `r` lies inside one of the PRT apertures (`apertures`: `(base, size)`, size 0 = not set; `ps5::prt_apertures`). Only the pages of an
+/// aperture can be non-resident (`live_non_resident_spans`), so an image over none of them can never gain a non-resident byte, whatever the game unmaps;
+/// an image over one can (the late unmap). Pure: no lock, no walk of the mappings. An empty range holds no byte.
+pub fn in_prt_aperture(r: GuestRange, apertures: &[(u64, u64); 3]) -> bool {
+    let end = r.base.saturating_add(r.len);
+    apertures.iter().any(|&(b, n)| n != 0 && b.max(r.base) < b.saturating_add(n).min(end))
+}
+
 /// What a lane of the live engine owns: the feed behind its own lock, the lock-free gate in front of it and the binder (set by the sparse path
 /// when the device offers sparse residency; without one no image is registered).
 pub struct SparseLane {

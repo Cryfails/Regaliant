@@ -529,6 +529,10 @@ impl Arena for LiveArena {
         self.host.non_resident_spans(r)
     }
 
+    fn prt_region(&self, r: GuestRange) -> bool {
+        self.host.prt_region(r)
+    }
+
     fn gpu_written(&self, r: GuestRange) -> bool {
         self.pruned().gpu_overlaps(r.base, r.base.saturating_add(r.len))
     }

@@ -93,11 +93,13 @@ pub fn device_offer() -> SparseOffer {
     crate::gpu::vk::ctx().sparse
 }
 
-/// The route of an image of `layers` layers of `slice` bytes at `base`: route C only for an image whose span holds a non-resident byte (a
-/// byte of a PRT aperture the game left unmapped) and for which the device's report gives a fallback name. An image with no non-resident byte
-/// (every image that is not a partially resident texture) is `Normal`, whatever the device offers. Cost: one `non_resident` query.
+/// The route of an image of `layers` layers of `slice` bytes at `base`: route C only for a PRT image (its span holds a non-resident byte, a byte of
+/// a PRT aperture the game left unmapped, or lies in an aperture so that the game can unmap it later: `attempt::prt_case`) for which the device's
+/// report gives a fallback name. An image outside every aperture with no non-resident byte (every image that is not a partially resident texture)
+/// is `Normal`, whatever the device offers. Cost: one `non_resident` query and, when it says no, one `prt_region` test.
 pub fn route_for(arena: &dyn Arena, base: u64, slice: u64, layers: u32, volume: bool, offer: &SparseOffer) -> Route {
-    if slice == 0 || !arena.non_resident(GuestRange { base, len: slice.saturating_mul(u64::from(layers)) }) {
+    let whole = GuestRange { base, len: slice.saturating_mul(u64::from(layers)) };
+    if slice == 0 || !(arena.non_resident(whole) || arena.prt_region(whole)) {
         return Route::Normal;
     }
     route_of(offer_fallback(offer, volume))

@@ -2041,6 +2041,11 @@ mod tests {
 
     #[test]
     fn the_stores_record_leaves_the_translators_spirv_byte_equal() {
+        // The module is hashed with the process's device modes (`module_code_for_objects`), which a test that creates a device sets for the whole
+        // process (`offer_modes::set`): this body runs in a child process of its own, so no such test has run before it.
+        if !crate::mem::test_state::isolated(concat!(module_path!(), "::the_stores_record_leaves_the_translators_spirv_byte_equal")) {
+            return;
+        }
         // `GOLDEN` is `words_hash` of the module `spirv_code::module_code_for_objects` makes for these
         // programs, taken at d3b4c918 (before the store record existed). The sample is a lone
         // `s_endpgm`; the stores are dropped by the translator, so both modules are the same.

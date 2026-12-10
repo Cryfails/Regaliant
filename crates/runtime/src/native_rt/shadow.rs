@@ -731,6 +731,37 @@ fn group_note(regs: &Regs, prog: Option<u64>, local: [u32; 3], site: &str) {
     );
 }
 
+/// A dispatch refused for a shape the title made no object in for its code
+/// (`exec::shape_made`): counted, the first 24 noted with the title's objects for the code, the
+/// packet that set the group registers last, the table it loaded them from and the table's
+/// words now and their owner (the misread's source, open).
+fn shape_note(regs: &Regs, code: u64, local: [u32; 3], rsrc2: u32) {
+    let n = super::exec::SHAPES_REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if n >= 24 {
+        return;
+    }
+    let g = regs.group_src;
+    let table_now = if g.table != 0 {
+        let mut now = [0u32; 16];
+        let k = (2 * g.n as usize).min(16);
+        if Guest.read(g.table, &mut now[..k]) { format!("{:x?}", &now[..k]) } else { "not readable".to_string() }
+    } else {
+        "none".to_string()
+    };
+    crate::warn!(
+        "native shadow: a dispatch of the code at {code:#x} in group {local:?}, RSRC2 {rsrc2:#x}, a shape the title made no object in for that code (its objects: {}), refused ({} so far); its group registers set last by op {:#x} at dword {} ({} words {:x?}; register pairs {:x?}), from a table at {:#x} (owner {}) whose words are now {table_now}",
+        super::exec::cs_objects_of(code),
+        n + 1,
+        g.op,
+        g.at,
+        g.n,
+        g.words,
+        g.pairs,
+        g.table,
+        if g.table != 0 { crate::engine::owner(g.table) } else { 0 }
+    );
+}
+
 /// `DS_NATIVE_WALK_LIST=0`: the walk decodes every submission itself, takes the records the
 /// pre-walk wrote command by command and makes each draw's plan, as before 2026-11-30 night.
 /// Otherwise the records' pre-walk hands the walk each submission as a list of decoded commands
@@ -2766,16 +2797,33 @@ fn walk(st: &mut State, queue: u32, addr: u64, dwords: u32, depth: u32) {
     st.queues.insert(queue, (regs, ds));
 }
 
+/// `DS_NATIVE_WALK_KINDS=1` (diagnosis): the walk's time a listed command by kind, from its
+/// hand-over to its stream (`WALK_KINDS`: the joined draws, the other draws, the runs' members,
+/// the other dispatches; their ns and counts), in the window reports.
+pub(super) fn walk_kinds_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_WALK_KINDS").ok().as_deref() == Some("1"))
+}
+
+pub(super) static WALK_KINDS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
+fn walk_kind_note(k: usize, t: super::exec::Tick) {
+    WALK_KINDS[2 * k].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    WALK_KINDS[2 * k + 1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// The walk over a submission's list from the records' pre-walk (`walk_list_on`): the executor's
 /// front gets each command as `walk` and `record` give it, from what the pre-walk decoded.
 fn walk_list(st: &mut State, _queue: u32, list: Vec<PreCmd>) {
     let t0 = Instant::now();
     let mut in_records = 0u64;
+    let kinds = walk_kinds_on();
     for cmd in list {
         match cmd {
             PreCmd::Dispatch { stage, groups, initiator, local, rsrc2 } => {
                 st.frame.commands += 1;
                 st.frame.dispatches += 1;
+                let member = kinds && matches!(&stage, PreStage::Done { rec, .. } if rec.member.is_some());
                 let t = super::exec::Tick::now();
                 list_stage(st, stage, Some((groups, initiator, local, rsrc2)));
                 let ns = t.elapsed().as_nanos() as u64;
@@ -2784,10 +2832,14 @@ fn walk_list(st: &mut State, _queue: u32, list: Vec<PreCmd>) {
                 if let Some(f) = st.exec.as_mut() {
                     f.stream();
                 }
+                if kinds {
+                    walk_kind_note(if member { 2 } else { 3 }, t);
+                }
             }
             PreCmd::Draw { stages, planned } => {
                 st.frame.commands += 1;
                 st.frame.draws += 1;
+                let joined0 = if kinds { st.exec.as_ref().map_or(0, |f| f.joined_draws()) } else { 0 };
                 if let Some(f) = st.exec.as_mut() {
                     f.draw_begin();
                 }
@@ -2801,6 +2853,10 @@ fn walk_list(st: &mut State, _queue: u32, list: Vec<PreCmd>) {
                 if let Some(f) = st.exec.as_mut() {
                     f.draw_end_planned(planned);
                     f.stream();
+                }
+                if kinds {
+                    let joined = st.exec.as_ref().map_or(0, |f| f.joined_draws()) != joined0;
+                    walk_kind_note(if joined { 0 } else { 1 }, t);
                 }
             }
             PreCmd::DrawRaw { stages, regs, ds, cmd } => {
@@ -3176,6 +3232,9 @@ struct PreState {
     run: [Option<RunTpl>; 4],
     tpl_links: Vec<u64>,
     member_vary: Vec<bool>,
+    /// The dispatches' shapes met so far that the title made an object in, by code, group and
+    /// RSRC2 (`exec::shape_made`): the others are refused (`shape_note`).
+    shapes: crate::gpu::fx::Set<(u64, [u32; 3], u32)>,
     /// `plan_keep`: the last draw's state with what it was made from, and the draws' states kept,
     /// made, and found unlike one made again (`check`).
     plan_memo: Option<(PlanKey, Result<std::sync::Arc<super::draws::PlanState>, &'static str>)>,
@@ -3707,7 +3766,22 @@ fn pre_walk(ps: &mut PreState, queue: u32, addr: u64, dwords: u32, depth: u32, s
                         if !super::exec::group_ok(local) {
                             group_note(&regs, None, local, "pre-walk");
                         }
-                        ps.list.push(PreCmd::Dispatch { stage, groups, initiator, local, rsrc2: regs.get(Space::Sh, 0x213) });
+                        // (A shape the title made no object in for its code: a misread of the
+                        // group registers, refused before any pipeline is made for it,
+                        // `exec::shape_made`.)
+                        let code = (regs.get(Space::Sh, 0x20C) as u64) << 8 | (regs.get(Space::Sh, 0x20D) as u64 & 0xFF) << 40;
+                        let rsrc2 = regs.get(Space::Sh, 0x213);
+                        if !ps.shapes.contains(&(code, local, rsrc2)) {
+                            if super::exec::shape_made(code, local, rsrc2) {
+                                let _p = crate::recslab::Pause::new();
+                                ps.shapes.insert((code, local, rsrc2));
+                            } else {
+                                shape_note(&regs, code, local, rsrc2);
+                                pre_done(ps, idx);
+                                continue;
+                            }
+                        }
+                        ps.list.push(PreCmd::Dispatch { stage, groups, initiator, local, rsrc2 });
                         if ps.list.len() >= PRE_CHUNK {
                             pre_send(ps, false);
                         }

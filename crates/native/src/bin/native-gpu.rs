@@ -53,7 +53,7 @@
 //!   host memory the process holds for each pipeline kept alive (its private bytes). Run with
 //!   `DS_NATIVE_PBIN=1` (binaries on), and `DS_NATIVE_PBIN_INTERNAL=0` for the driver's own cache
 //!   off; the driver's disk cache is off as for every command here.
-//! - `pipe-stats --hash <h,...> [--forms plain,nolock,noguards,wavesg,nest,depth,smemwide,lean,groups,nogroups,perlane,votes,counts] [--spec <file>] [<game folder>]`
+//! - `pipe-stats --hash <h,...> [--forms plain,nolock,noguards,wavesg,nest,depth,smemwide,lean,groups,nogroups,perlane,votes,counts] [--spec <file>] [--local x,y,z] [--rsrc2 <hex>] [<game folder>]`
 //!   (diagnosis): the compute programs with those hashes translated in each form (`nolock`:
 //!   without lockstep mode, `noguards`: without lane-guard branches, `wavesg`: the wave as one
 //!   subgroup, `nest`: blocks nested by dominators as the runtime has them, `lean`: the lean
@@ -770,10 +770,21 @@ fn pipe_stats(args: Vec<String>, cwd: &std::path::Path) {
     let mut root = None;
     let mut ir = false;
     let mut spec_file: Option<String> = None;
+    // (`--local x,y,z` and `--rsrc2 <hex>`: the shape a dispatch's registers gave, as the
+    // runtime's `cs_spec` sets it, in place of the program's own.)
+    let mut local: Option<[u32; 3]> = None;
+    let mut rsrc2: Option<u32> = None;
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--hash" => hashes = it.next().unwrap_or_default().split(',').filter_map(|h| u64::from_str_radix(h.trim(), 16).ok()).collect(),
+            "--local" => {
+                let v: Vec<u32> = it.next().unwrap_or_default().split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                if v.len() == 3 {
+                    local = Some([v[0], v[1], v[2]]);
+                }
+            }
+            "--rsrc2" => rsrc2 = it.next().and_then(|v| u32::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()),
             "--forms" => forms = it.next().unwrap_or_default().split('+').map(|s| s.trim().to_string()).collect(),
             "--ir" => ir = true,
             // (`--spec <file>`: the forms start from the spec a counting run wrote,
@@ -838,6 +849,12 @@ fn pipe_stats(args: Vec<String>, cwd: &std::path::Path) {
                                 break 'lib;
                             }
                         }
+                    }
+                    if let Some(l) = local {
+                        q.spec.cs_local_size = l;
+                    }
+                    if let Some(r) = rsrc2 {
+                        q.spec.cs_rsrc2 = r;
                     }
                     let has = |t: &str| f.split(',').any(|x| x.trim() == t);
                     if has("nolock") {

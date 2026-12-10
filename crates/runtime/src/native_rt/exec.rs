@@ -1775,7 +1775,8 @@ pub fn set_switch(name: &str, on: bool) -> Result<(), String> {
         "depthcmp" => &AB_DEPTHCMP,
         "hold" => &AB_HOLD,
         "recpar" => &AB_REC_PAR,
-        _ => return Err(format!("no switch {name} (hold, stretch, loadfilter, rereadcpu, recworker, arm, armcpu, slowexec, slowrec, slowwalk, leanwalk, takeruns, wwtax, walkcore, recslab, preslab, walkslab, skipprogs, slowgpu, skiploads, skiptakes, nolock, depthcmp, recpar)")),
+        "lookearly" => &AB_LOOK_EARLY,
+        _ => return Err(format!("no switch {name} (hold, stretch, loadfilter, rereadcpu, recworker, arm, armcpu, slowexec, slowrec, slowwalk, leanwalk, takeruns, wwtax, walkcore, recslab, preslab, walkslab, skipprogs, slowgpu, skiploads, skiptakes, nolock, depthcmp, recpar, lookearly)")),
     };
     v.store(on as u8, Ordering::Relaxed);
     SWITCH_GEN.fetch_add(1, Ordering::Relaxed);
@@ -2445,6 +2446,10 @@ fn build_prepared(f: &::native::exec::PipeFactory, v: &super::prep::Variant, par
     use super::prep::Variant as V;
     match v {
         V::Cs { prog, wave64, local, rsrc2, classes, batched } => {
+            // (A group the GPU cannot run, kept by a run before `shape_made`: never built.)
+            if !group_ok(*local) {
+                return PreOut::Missing;
+            }
             let Some(p) = super::prep::program(*prog) else { return PreOut::Missing };
             let spec = cs_spec(p, *wave64, *local, *rsrc2, classes, *batched, part);
             PreOut::Cs(::native::exec::build_compute(f, p.hash, &p.insts, &p.plan, &spec))
@@ -3404,6 +3409,30 @@ fn look_census_line(fl: f64) -> String {
 /// How long the executor waits for a window's look under way on the look thread before it takes
 /// the window over.
 const LOOK_WAIT_MAX: Duration = Duration::from_millis(500);
+
+/// `native set lookearly 0|1` and `DS_NATIVE_LOOK_EARLY=<ranges>` (alone mode, the look thread
+/// on, the takes stamped by submission, `take_stamp_sub`): a stretch's take ranges handed to the
+/// look thread as the walk lists them, each time `<ranges>` more have come (64 when the switch is
+/// turned on live with no number), not only as the stretch closes. As the stretch closes the walk
+/// streams its ops with the take first, and the look thread got its ranges at the same moment: the
+/// executor met windows still under way there ~200 times a flip at window 2's spot (~1 ms a flip,
+/// run -011525). The early ranges carry the same stamp the take does, so a look made for them
+/// counts for the take.
+pub static AB_LOOK_EARLY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+/// `AB_LOOK_EARLY`'s ranges between two hand-overs, 0 while off.
+fn look_early() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    let n = *N.get_or_init(|| std::env::var("DS_NATIVE_LOOK_EARLY").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+    if look_thread_on() && take_stamp_sub() && ::native::exec::ab(&AB_LOOK_EARLY, || n > 0) {
+        if n > 0 { n } else { 64 }
+    } else {
+        0
+    }
+}
+
+/// The early hand-overs so far (`look_early`) and their ranges.
+static LOOK_EARLY_N: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// The walk hands a take's ranges and stamp to the look thread (`look_thread_on`), started at the
 /// first.
@@ -7327,6 +7356,31 @@ pub(super) fn group_ok(local: [u32; 3]) -> bool {
 /// Dispatches refused for a group out of range (`group_ok`).
 pub(super) static GROUPS_REFUSED: AtomicU64 = AtomicU64::new(0);
 
+/// Whether the title made a compute object for `code` in this group and RSRC2, or none we know
+/// of (no object for the code, or `CS_OBJECTS`' eight shapes for it). Of the 102 shapes the kept
+/// runs met programs in after their first (to 2026-12-10), the 94 the title had made matched an
+/// object of their code in both; the 8 others matched none, misreads ([64, 1, 19], [64, 132, 1],
+/// [1, 32160, 20], [1, 112, 1]: X right, Y or Z wrong in most). [1, 112, 1]'s pipeline crashed
+/// the driver as it compiled (run -003648), the out-of-range ones hung the GPU. Such a dispatch
+/// is refused where the pre-walk lists it (`shadow::shape_note`), before any pipeline is made.
+pub(super) fn shape_made(code: u64, local: [u32; 3], rsrc2: u32) -> bool {
+    let g = CS_OBJECTS.lock();
+    match g.as_ref().and_then(|m| m.get(&code)) {
+        Some(v) if !v.is_empty() && v.len() < 8 => v.iter().any(|&(l, r, _)| l == local && r == rsrc2),
+        _ => true,
+    }
+}
+
+/// The title's compute objects for `code` (`CS_OBJECTS`), for a note.
+pub(super) fn cs_objects_of(code: u64) -> String {
+    let g = CS_OBJECTS.lock();
+    let v = g.as_ref().and_then(|m| m.get(&code)).cloned().unwrap_or_default();
+    v.iter().map(|(l, r, f)| format!("{l:?} {r:#x} at title flip {f}")).collect::<Vec<_>>().join(", ")
+}
+
+/// Dispatches refused for a shape the title made no object in (`shape_made`).
+pub(super) static SHAPES_REFUSED: AtomicU64 = AtomicU64::new(0);
+
 fn cs_shape(pid: u64, wave64: bool, local: [u32; 3], rsrc2: u32) -> u64 {
     let s = (local[0] as u64) | (local[1] as u64) << 11 | (local[2] as u64) << 22 | (wave64 as u64) << 33;
     mix64(pid ^ mix64(s ^ (rsrc2 as u64).rotate_left(34)))
@@ -8712,6 +8766,9 @@ pub struct Front {
     stretch_start: usize,
     /// The takes' stamp of this submission (`take_stamp_sub`).
     take_stamp: u64,
+    /// `look_early`: the stretch's ranges handed to the look thread already, and their stamp.
+    early_sent: usize,
+    early_stamp: u64,
     /// The look clock at the title's hand-over of this submission (`shadow::CUR_H`).
     load_h: u64,
     sub_snap: Option<usize>,
@@ -8748,7 +8805,7 @@ impl Front {
         if ww_wanted() {
             super::ww::enable(SPAN_BASE, SPAN_END);
         }
-        Front { draw_pool: Vec::new(), disp_pool: Vec::new(), stretch_no: 1, take_pages: Vec::new(), take_seen: vec![(0, 0, 0); 1024].into_boxed_slice(), take_gen: 1, stretch_takes: Vec::new(), stretch_start: 0, take_stamp: 0, load_h: 0, tx, rule: Rule::default(), queue: 0, ops: Vec::new(), ops_hint: HashMap::new(), upload_bytes: 0, flips: 0, check_due: None, checks: 0, compare_next: false, resync: false, resync_now: false, paused: false, pending: None, exact: false, dumps_done: false, target_dumped: false, depth_frames: 0, dumped: HashSet::new(), frame_ids: Vec::new(), last_unreadable: 0, flips_sent: 0, cmd_owners: Vec::new(), image_census: HashMap::new(), idx_base: HashMap::new(), stages: Default::default(), cond: None, traced_ranges: Vec::new(), metas: BTreeMap::new(), meta_blocks: Default::default(), image_bases: BTreeSet::new(), conds: 0, cond_effects: 0, held: Vec::new(), frame_read: Pages::default(), release_due: false, rewritten: false, pending_views: (Vec::new(), Vec::new()), snap_of: HashMap::new(), sub_index: 0, sub_snap: None, own_memo: HashSet::new(), own_now_ver: 0, dead: false, stats: FStats::default() }
+        Front { draw_pool: Vec::new(), disp_pool: Vec::new(), stretch_no: 1, take_pages: Vec::new(), take_seen: vec![(0, 0, 0); 1024].into_boxed_slice(), take_gen: 1, stretch_takes: Vec::new(), stretch_start: 0, take_stamp: 0, early_sent: 0, early_stamp: 0, load_h: 0, tx, rule: Rule::default(), queue: 0, ops: Vec::new(), ops_hint: HashMap::new(), upload_bytes: 0, flips: 0, check_due: None, checks: 0, compare_next: false, resync: false, resync_now: false, paused: false, pending: None, exact: false, dumps_done: false, target_dumped: false, depth_frames: 0, dumped: HashSet::new(), frame_ids: Vec::new(), last_unreadable: 0, flips_sent: 0, cmd_owners: Vec::new(), image_census: HashMap::new(), idx_base: HashMap::new(), stages: Default::default(), cond: None, traced_ranges: Vec::new(), metas: BTreeMap::new(), meta_blocks: Default::default(), image_bases: BTreeSet::new(), conds: 0, cond_effects: 0, held: Vec::new(), frame_read: Pages::default(), release_due: false, rewritten: false, pending_views: (Vec::new(), Vec::new()), snap_of: HashMap::new(), sub_index: 0, sub_snap: None, own_memo: HashSet::new(), own_now_ver: 0, dead: false, stats: FStats::default() }
     }
 
     /// Whether the checked frame's flip was walked and its held submissions
@@ -9451,8 +9508,16 @@ impl Front {
     /// `merged_takes`: the stretch's take ranges as one take at the stretch's start, stamped now (the
     /// stretch's commands are all walked: the title's writes for them are done).
     fn flush_takes(&mut self) {
+        let early = std::mem::take(&mut self.early_sent);
         if !self.stretch_takes.is_empty() {
             let mut t = std::mem::take(&mut self.stretch_takes);
+            // (`look_early`: the ranges listed since the last early hand-over go to the look thread
+            // now, before the sort; all of them if the stamp moved since.)
+            let stamp = if take_stamp_sub() { self.take_stamp } else { LOOK_CLOCK.load(Ordering::SeqCst) };
+            let rest = early > 0 && early <= t.len() && self.early_stamp == stamp;
+            if rest && look_thread_on() && early < t.len() {
+                look_ahead(&t[early..], stamp);
+            }
             // (Sorted and joined here, on the walk's thread: in the executor's take they were ~2.4%
             // of its thread in heavy views, run -032744.)
             if t.len() > 1 {
@@ -9469,8 +9534,7 @@ impl Front {
                 t.truncate(j + 1);
             }
             let at = self.stretch_start.min(self.ops.len());
-            let stamp = if take_stamp_sub() { self.take_stamp } else { LOOK_CLOCK.load(Ordering::SeqCst) };
-            if look_thread_on() {
+            if look_thread_on() && !rest {
                 look_ahead(&t, stamp);
             }
             self.ops.insert(at, Op::Take(t, stamp));
@@ -9931,6 +9995,20 @@ impl Front {
         if !self.take_pages.is_empty() {
             if merged_takes() {
                 self.stretch_takes.append(&mut self.take_pages);
+                // (`look_early`: the ranges since the last hand-over to the look thread, once
+                // there are enough of them.)
+                let n = look_early();
+                if n > 0 && self.stretch_takes.len() >= self.early_sent + n {
+                    let stamp = self.take_stamp;
+                    if self.early_sent > 0 && self.early_stamp != stamp {
+                        self.early_sent = 0;
+                    }
+                    look_ahead(&self.stretch_takes[self.early_sent..], stamp);
+                    LOOK_EARLY_N[0].fetch_add(1, Ordering::Relaxed);
+                    LOOK_EARLY_N[1].fetch_add((self.stretch_takes.len() - self.early_sent) as u64, Ordering::Relaxed);
+                    self.early_sent = self.stretch_takes.len();
+                    self.early_stamp = stamp;
+                }
             } else {
                 // (The next command's list with room for its ranges: grown a push at a time it was
                 // ~3% of the walk, run -003633.)
@@ -10600,6 +10678,12 @@ impl Front {
             }
         };
         self.stages.push(Stage { kind, prog, w, pre, ok, why });
+    }
+
+    /// Draws joined to an op before them so far (`join_draw`, `join_items`): the walk's kinds
+    /// (`shadow::walk_kinds_on`).
+    pub(super) fn joined_draws(&self) -> u64 {
+        self.stats.draws_items + self.stats.draws_joined
     }
 
     /// The draw's end: for the executor when the first slice takes it, else
@@ -11944,6 +12028,12 @@ impl Front {
             });
             self.stats.items_why = [0; 14];
             self.stats.window_prev = now;
+            // (`DS_NATIVE_WALK_KINDS=1`: the walk's time a command by kind since the last report.)
+            if super::shadow::walk_kinds_on() {
+                let v: Vec<u64> = super::shadow::WALK_KINDS.iter().map(|a| a.swap(0, Ordering::Relaxed)).collect();
+                let part = |k: usize, what: &str| format!("{what} {:.0} a flip at {:.2} us ({:.2} ms a flip)", v[2 * k + 1] as f64 / fl, v[2 * k] as f64 / 1e3 / v[2 * k + 1].max(1) as f64, v[2 * k] as f64 / 1e6 / fl);
+                crate::info!("native exec: window \"{n}\": the walk's commands by kind, from hand-over to stream: {}; {}; {}; {}", part(0, "draws joined to the op before"), part(1, "other draws"), part(2, "runs' members"), part(3, "other dispatches"));
+            }
             self.stats.window_at = Some(Instant::now());
         }
         let req = TRACE_TARGET_REQ.swap(0, Ordering::Relaxed);
@@ -14261,7 +14351,7 @@ impl Run {
                     .collect();
                 crate::info!("native exec: the look thread's pages found written, a flip in the last {} flips: {:.0}, {:.0} of them inside the ranges of the take it looked for, {:.0} found written by an earlier look of the same flip, {:.0} by a look of the flip before; had the windows been 64 KiB {:.0} pages in {:.0} looks, 128 KiB {:.0} in {:.0} (DS_NATIVE_LOOK_CENSUS)", fl as u64, lp[0], lp[1], lp[2], lp[3], lp[4], lp[5], lp[6], lp[7]);
             }
-            crate::info!("native exec: the takes' looks, a flip in the last {} flips: {:.1} passed waits raised the takes' floor; the executor waited {:.1} times for looks under way on the look thread ({:.2} ms); the look thread{}: {:.0} takes handed over, {:.0} looks over {:.0} windows ({:.0} pages found written, {:.1} looks that could not tell), {:.0} windows passed over as looked at after the take's stamp or under way, {:.0} armed ones left to the executor, busy {:.2} ms", fl as u64, per(24), per(22), per(23) / 1e6, if look_thread_on() { "" } else { " (off)" }, per(25), per(26), per(27), per(29), per(32), per(30), per(31), per(28) / 1e6);
+            crate::info!("native exec: the takes' looks, a flip in the last {} flips: {:.1} passed waits raised the takes' floor; the executor waited {:.1} times for looks under way on the look thread ({:.2} ms); the look thread{}: {:.0} takes handed over, {:.0} looks over {:.0} windows ({:.0} pages found written, {:.1} looks that could not tell), {:.0} windows passed over as looked at after the take's stamp or under way, {:.0} armed ones left to the executor, busy {:.2} ms; so far {} early hand-overs from the walk ({} ranges, `look_early`)", fl as u64, per(24), per(22), per(23) / 1e6, if look_thread_on() { "" } else { " (off)" }, per(25), per(26), per(27), per(29), per(32), per(30), per(31), per(28) / 1e6, LOOK_EARLY_N[0].load(Ordering::Relaxed), LOOK_EARLY_N[1].load(Ordering::Relaxed));
             {
                 let w = self.k.sync().ex.stats.barrier_why;
                 let all = self.k.sync().ex.stats.full_barriers.max(1) as f64;

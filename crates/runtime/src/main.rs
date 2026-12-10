@@ -697,12 +697,21 @@ fn poll_control(path: &Path, offset: &mut u64) {
             }
             "burst" => {
                 let name: String = parts.next().unwrap_or("burst").chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
-                let count = parts.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(30).clamp(1, 600);
+                let count = parts.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(30);
                 let rest: Vec<&str> = parts.collect();
-                let half = rest.contains(&"half");
-                let nums: Vec<u32> = rest.iter().filter_map(|v| v.parse().ok()).collect();
-                let crop = (nums.len() == 4).then(|| (nums[0], nums[1], nums[2], nums[3]));
-                *hle::libs::videoout::BURST.lock() = Some(hle::libs::videoout::Burst { name, left: count, index: 0, crop, half });
+                // (The native renderer on its own: every frame its presenter shows, small, from
+                // what reaches the window; `burst <name> <count> [width]`, 640 pixels wide by
+                // default, up to 3600 frames.)
+                if native_rt::own() {
+                    let width = rest.first().and_then(|v| v.parse::<u32>().ok()).unwrap_or(640);
+                    native_rt::present::request_burst(name, count.clamp(1, 3600), width);
+                } else {
+                    let count = count.clamp(1, 600);
+                    let half = rest.contains(&"half");
+                    let nums: Vec<u32> = rest.iter().filter_map(|v| v.parse().ok()).collect();
+                    let crop = (nums.len() == 4).then(|| (nums[0], nums[1], nums[2], nums[3]));
+                    *hle::libs::videoout::BURST.lock() = Some(hle::libs::videoout::Burst { name, left: count, index: 0, crop, half });
+                }
                 Ok(())
             }
             "dump" => {
@@ -2367,6 +2376,7 @@ pub fn fatal_exit(code: u32, reason: &str) -> ! {
     // (This session's crash suspects: a fatal compile crash was recorded by its report already,
     // and no other end here is one; left behind, the next session would have listed them.)
     gpu::pcache::clear_crash_suspects();
+    ::native::store::clear_crash_suspects();
     // After a fault, every thread's frames (what the others were doing:
     // the title's teardown when a job read freed memory).
     let summary = if reason == "fatal exception" { thread_summary_ex(true) } else { thread_summary() };
@@ -2418,6 +2428,7 @@ pub fn hung(why: &str, code: i32) -> ! {
     session_ended();
     // (Its compiles in flight stay on record: a compile that does not return is a reason to end.)
     gpu::pcache::clear_crash_suspects_keep_inflight();
+    ::native::store::clear_crash_suspects();
     crate::log::flush();
     unsafe {
         windows_sys::Win32::System::Threading::TerminateProcess(windows_sys::Win32::System::Threading::GetCurrentProcess(), code as u32);
@@ -2437,6 +2448,7 @@ pub fn shutdown(code: i32) -> ! {
     // (A clean end: faults the driver took itself were not crashes, `pcache::note_crash_suspect`;
     // nor did Streamline end the start, `upscale::streamline_settled`.)
     gpu::pcache::clear_crash_suspects();
+    ::native::store::clear_crash_suspects();
     gpu::upscale::streamline_trial_end();
     // (The exact key specs still queued: written, the session's last ones.)
     gpu::precompile::exact_flush();
@@ -2556,6 +2568,62 @@ fn apply_diagnostics() -> Vec<String> {
 /// replace them (`set_unless_given`).
 static DIAGNOSTICS_SET: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
 
+/// The switches the native renderer runs with when it is the game's renderer (the user,
+/// 2026-12-10 night: in this line the native renderer replaces main's, and the game runs on it
+/// the way players start it): its executor alone, drawing every frame with its own textures and
+/// presenting through its own swapchain (`native_rt::own`), main's renderer never started. They
+/// are the set every measurement of the native line ran with (local-data's std-alone vars and the
+/// cull programs' GPU chains), each set only where the environment (a developer's run, the
+/// player's diagnostics.txt) does not give it. `DS_RENDERER=main`: main's renderer instead (its
+/// code stays in its folders, unused).
+const NATIVE_DEFAULTS: [(&str, &str); 18] = [
+    ("DS_NATIVE_SHADOW", "1"),
+    ("DS_NATIVE_EXEC", "verify"),
+    ("DS_NATIVE_EXEC_DRAWS", "1"),
+    ("DS_NATIVE_EXEC_CONTINUOUS", "1"),
+    ("DS_NATIVE_PRESENT", "1"),
+    ("DS_NATIVE_ALONE", "1"),
+    ("DS_C4", "0"),
+    ("DS_NATIVE_SHADOW_EVERY", "600"),
+    ("DS_NATIVE_EXEC_CHECK", "1000000"),
+    ("DS_NATIVE_EXEC_CHECK_FROM", "1150"),
+    ("DS_NATIVE_EXEC_HOLD_CHECKS", "0"),
+    ("DS_NATIVE_EXEC_CHECK_WAIT_S", "240"),
+    ("DS_NATIVE_COMPARE", "0"),
+    ("DS_NATIVE_COMPARE_SAVE_EVERY", "4"),
+    ("DS_NATIVE_COMPARE_SAVES", "10"),
+    ("DS_NATIVE_COMPARE_SAMPLE", "0"),
+    ("DS_NATIVE_EXEC_LOW_MEMORY_MIB", "1"),
+    ("DS_NATIVE_GPU_CHAINS", "9c5f1fe2d67ef309+6543924b2d9b7f72+70a0b2657f6ae89e"),
+];
+
+/// Whether the game runs on main's renderer (`DS_RENDERER=main`), else the native one.
+pub(crate) fn main_renderer() -> bool {
+    std::env::var("DS_RENDERER").is_ok_and(|v| v.trim().eq_ignore_ascii_case("main"))
+}
+
+/// Sets `NATIVE_DEFAULTS` unless main's renderer is asked for.
+/// SAFETY: at the start of `main`, before any thread of ours (as `apply_diagnostics`).
+unsafe fn apply_renderer_defaults() {
+    if main_renderer() {
+        return;
+    }
+    for (k, v) in NATIVE_DEFAULTS {
+        if std::env::var_os(k).is_none() {
+            unsafe { std::env::set_var(k, v) };
+        }
+    }
+}
+
+/// The renderer's log line: native's switches given other values than its defaults listed.
+fn renderer_line() -> String {
+    if main_renderer() {
+        return "renderer: main's (DS_RENDERER=main)".into();
+    }
+    let other: Vec<String> = NATIVE_DEFAULTS.iter().filter_map(|(k, v)| std::env::var(k).ok().filter(|g| g != v).map(|g| format!("{k}={g}"))).collect();
+    if other.is_empty() { "renderer: native (its switches as by default)".into() } else { format!("renderer: native (switches given other values: {})", other.join(", ")) }
+}
+
 /// Sets `k` to `v` unless the environment gave it a value of its own: a value from the
 /// player's diagnostics.txt does not count (safe mode's and the self-play's settings win over
 /// it). SAFETY: only before any thread of ours starts.
@@ -2614,6 +2682,10 @@ fn main() {
     // The player's diagnostic switches, before anything reads one (the host's choice included;
     // the hosted game inherits them).
     let diagnostics = apply_diagnostics();
+    // The renderer: the native one unless `DS_RENDERER=main` (after the player's file, which may
+    // ask for either; before the host, whose game process inherits the switches).
+    // SAFETY: still before any thread of ours.
+    unsafe { apply_renderer_defaults() };
     // Under front end 2 (the default) and with `--host` this process only
     // hosts dsport (its debugger; `hosted::wants_host`).
     if hosted::wants_host() {
@@ -2668,6 +2740,7 @@ This happens when other software takes that range. Restart the PC and try again.
     if !diagnostics.is_empty() {
         crate::warn!("diagnostics.txt in the settings folder: {}", diagnostics.join(", "));
     }
+    crate::info!("{}", renderer_line());
     // Panics (host threads abort the process) are logged with the thread
     // that panicked: the run log is what post-mortems read.
     // A panic ends the game as a crash does (the player told, the display mode back).
@@ -2763,6 +2836,25 @@ This happens when other software takes that range. Restart the PC and try again.
         // held them. Under the 60 s watch above.)
         if let Some(s) = std::env::var("DS_SIM_CHECK_DELAY_S").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
             std::thread::sleep(Duration::from_secs(s.min(140)));
+        }
+        // (The native renderer, the default: its device, driver and preparation key, as its
+        // preparation marks them, `native_rt::libprep::check_lines`.)
+        if !main_renderer() {
+            let code = match native_rt::libprep::check_lines() {
+                Ok(lines) => {
+                    for l in &lines {
+                        println!("{l}");
+                    }
+                    info!("translation check (native renderer): {}", lines.join(", "));
+                    0
+                }
+                Err(e) => {
+                    error!("translation check (native renderer): {e}");
+                    2
+                }
+            };
+            log::flush();
+            std::process::exit(code);
         }
         // (Translations made here are for the game's hosted sessions: their specs as those make
         // them, `fe2::specs_as_hosted`.)
@@ -2904,7 +2996,10 @@ This happens when other software takes that range. Restart the PC and try again.
         gpu::fe2::specs_as_hosted();
     }
     if cfg.native_prepare {
-        let code = native_rt::libprep::run();
+        let code = native_rt::libprep::run(&cfg.code_dir, cfg.progress.as_deref());
+        // (Its end, whatever its status: faults the driver took in it were no crashes of its
+        // compiler, `native::store::clear_crash_suspects`; a crash never reaches here.)
+        ::native::store::clear_crash_suspects();
         log::flush();
         // (A teardown that stalls in the driver ends the process 60 s later, as the compute step's.)
         let _ = std::thread::Builder::new().name("exit-watch".into()).spawn(move || {
@@ -2916,6 +3011,7 @@ This happens when other software takes that range. Restart the PC and try again.
     if let Some(a) = &cfg.compile_bench {
         let code = gpu::compbench::run(a, game::source());
         gpu::pcache::clear_crash_suspects();
+        ::native::store::clear_crash_suspects();
         log::flush();
         std::process::exit(code);
     }
@@ -2925,6 +3021,7 @@ This happens when other software takes that range. Restart the PC and try again.
         let code = gpu::compbench::precompile_all(game::source(), n, cfg.progress.as_deref(), Some(&cache_root.join("prepared.txt")));
         prepplay::write_health(cfg.progress.as_deref(), &prepplay::health_line("compute", code));
         gpu::pcache::clear_crash_suspects();
+        ::native::store::clear_crash_suspects();
         log::flush();
         // (Its work done: a teardown that stalls (a driver thread) ends the process with its own
         // status 60 s later, not the launcher's no-progress limit 15 minutes later with none; the

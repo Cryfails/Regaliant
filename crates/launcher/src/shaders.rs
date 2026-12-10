@@ -297,7 +297,7 @@ pub fn settle_probe(app: &mut App) {
 
 /// Whether the probe is due: the store holds prepared shaders the driver should take.
 fn probe_due(app: &App) -> bool {
-    version_mismatch().is_none() && compute_state(app).0 && matches!(check_state(app).as_deref(), Some("binaries" | "cache")) && outcome(app).is_none()
+    !crate::native_renderer() && version_mismatch().is_none() && compute_state(app).0 && matches!(check_state(app).as_deref(), Some("binaries" | "cache")) && outcome(app).is_none()
 }
 
 /// Before a preparation begins and before Play starts the game: the probe run when it is due and
@@ -520,8 +520,14 @@ const MAX_CRASH_RETRIES: u8 = 25;
 fn crashed_lines(app: &App) -> usize {
     // (With the suspects a session left, `crash-suspect.txt`: a step that died on a driver fault
     // it had not confirmed yet; the next session confirms them.)
-    let dir = app.paths.shaders().join("pipelines");
+    let dir = crash_dir(app);
     ["crashed.txt", "crash-suspect.txt"].iter().map(|f| std::fs::read_to_string(dir.join(f)).map_or(0, |t| t.lines().filter(|l| !l.trim().is_empty()).count())).sum()
+}
+
+/// The folder of the compiler-crash lists: main's store's, or the native renderer's pipeline
+/// store's (`native::store::set_crash_lists`, the runtime's `native-store` in the shaders folder).
+fn crash_dir(app: &App) -> std::path::PathBuf {
+    app.paths.shaders().join(if crate::native_renderer() { "native-store" } else { "pipelines" })
 }
 
 /// Whether the compute list is made for this translation, card and driver, as the steps' order
@@ -907,6 +913,9 @@ fn compute_state(app: &App) -> (bool, String) {
     if !app.game.ok {
         return (false, "Choose the game's folder on the Game page first.".into());
     }
+    if crate::native_renderer() {
+        return native_state(app);
+    }
     let kv = read_kv(&marker(app));
     if kv.is_empty() {
         // (Set aside at a preparation's start and not compiled again yet: why.)
@@ -959,6 +968,36 @@ fn compute_state(app: &App) -> (bool, String) {
     } else {
         (false, "The graphics card changed since the shaders were prepared. Prepare them again.".into())
     }
+}
+
+/// The native renderer's prepared shaders (`dsport --native-prepare`'s `prepared.txt`): prepared
+/// for this card and driver, and for the game's check's key (the translator, its form, the
+/// driver and the switches: `translation = native-...`).
+fn native_state(app: &App) -> (bool, String) {
+    let kv = read_kv(&marker(app));
+    let get = |k: &str| kv.iter().find(|(x, _)| x == k).map(|(_, v)| v.clone()).unwrap_or_default();
+    let translation = get("translation");
+    if kv.is_empty() || !translation.starts_with("native-") {
+        return (false, "The shaders are not prepared on this PC yet.".into());
+    }
+    let date = get("date");
+    let date = if date.len() >= 8 { format!("{}-{}-{}", &date[..4], &date[4..6], &date[6..8]) } else { date };
+    let (_, device, driver) = identity();
+    if device.is_empty() {
+        return (false, sys::gpu().err().unwrap_or_else(|| "The graphics card could not be read.".into()));
+    }
+    if device != get("device") {
+        return (false, "The graphics card changed since the shaders were prepared. Prepare them again.".into());
+    }
+    if driver != get("driver") {
+        return (false, "The graphics driver changed since the shaders were prepared. Prepare them again.".into());
+    }
+    if let Some(Ok(current)) = checked_translation() {
+        if current != translation {
+            return (false, "The game was updated since the shaders were prepared. Prepare them again.".into());
+        }
+    }
+    (true, format!("The shaders are prepared (on {date}, for this graphics card and driver)."))
 }
 
 /// How the self-play went (played.txt): the new game's end, the levels' parts played, the last
@@ -1144,6 +1183,14 @@ pub fn state(app: &App) -> (bool, String) {
     if let Some(t) = version_mismatch() {
         return (true, t);
     }
+    // (The native renderer: its one step's record, `native_state`; the store check and the
+    // self-play are main's renderer's.)
+    if crate::native_renderer() {
+        if let Some(why) = outcome(app) {
+            return (true, format!("The shaders could not be fully prepared on this PC: {why}. The game compiles the rest while you play. Prepare now tries again."));
+        }
+        return compute_state(app);
+    }
     // (Preparing cannot help on this card and driver: nothing to prepare, Play starts the game.)
     if check_state(app).as_deref() == Some("nohelp") {
         return (true, NO_HELP.into());
@@ -1194,7 +1241,12 @@ pub fn build(app: &mut App) {
     let b: Builder = app.builder();
     unsafe {
         let r = (16, 62, 748, 62);
-        app.put(2, b.label("The game compiles each shader the first time it needs it, which makes play stutter. Preparing them here lets the game play by itself in the background: a new game, then every level with its enemies and bosses. Nothing of it shows or sounds, but the graphics card is busy. It takes about an hour once on a fast PC, and longer on others. This page then says how long.", r, -1), r);
+        let about = if crate::native_renderer() {
+            "The game compiles each shader the first time it needs it, which makes play stutter. Preparing them here compiles every shader from the game's files ahead. Nothing of it shows or sounds, but the processor is busy. It takes about 20 minutes once on a fast PC, and longer on others. This page then says how long."
+        } else {
+            "The game compiles each shader the first time it needs it, which makes play stutter. Preparing them here lets the game play by itself in the background: a new game, then every level with its enemies and bosses. Nothing of it shows or sounds, but the graphics card is busy. It takes about an hour once on a fast PC, and longer on others. This page then says how long."
+        };
+        app.put(2, b.label(about, r, -1), r);
         let r = (16, 134, 748, 40);
         app.shaders.status = app.put(2, b.label("", r, -1), r) as usize;
         let r = (16, 178, 748, 20);
@@ -1380,7 +1432,10 @@ pub fn start(app: &mut App, play_after: bool) {
     // (The probe first: a store the driver refuses is set aside below, not taken as made.)
     ensure_probe(app);
     let _ = std::fs::remove_file(outcome_file(app));
-    app.shaders.untrusted = !retire_stale_store(app);
+    // (The native renderer: one step, `dsport --native-prepare`, whose records are keyed by what
+    // they were made for: nothing of main's store to set aside or check.)
+    let native = crate::native_renderer();
+    app.shaders.untrusted = !native && !retire_stale_store(app);
     // (Prepare now on a preparation that was done: the shaders listed as having crashed the
     // driver's compiler get a fresh chance too. One that crashed for a passing reason (memory ran
     // out) was otherwise left out for good, its draws or dispatches going without it every
@@ -1388,7 +1443,7 @@ pub fn start(app: &mut App, play_after: bool) {
     if !play_after && state(app).0 {
         let had = crashed_lines(app);
         if had > 0 {
-            let dir = app.paths.shaders().join("pipelines");
+            let dir = crash_dir(app);
             for f in ["crashed.txt", "crash-suspect.txt"] {
                 let _ = std::fs::remove_file(dir.join(f));
             }
@@ -1401,9 +1456,9 @@ pub fn start(app: &mut App, play_after: bool) {
     let save = app.paths.cache.join("prepare").join("user").join("saves");
     // (The self-play played to its end, the compiled pipelines stale: a new driver or version.
     // The compute step alone makes again everything learned; the game does not play again.)
-    let recompile = played_ended(&p) && !compute_done(app);
+    let recompile = !native && played_ended(&p) && !compute_done(app);
     let first = match p {
-        _ if recompile => Step::Compute,
+        _ if native || recompile => Step::Compute,
         Played { newgame: Some(0), parts, tour, .. } if parts < LEVEL_PARTS && tour != Some(0) && has_save(&save, 4) => Step::Levels(parts + 1),
         _ => Step::NewGame,
     };
@@ -1418,11 +1473,12 @@ pub fn start(app: &mut App, play_after: bool) {
     // (Prepare now pressed on a card and driver recorded as one preparing cannot help: the check
     // runs again, as the driver or its settings may have changed since; Play leaves it be. The
     // review of 2026-11-21 night: the record had stood for good.)
-    if !play_after && check_state(app).as_deref() == Some("nohelp") {
+    if !native && !play_after && check_state(app).as_deref() == Some("nohelp") {
         log(app, "Prepare now on a card and driver recorded as one preparing cannot help: the store check runs again");
         let _ = std::fs::remove_file(check_file(app));
     }
     let first = match check_state(app).as_deref() {
+        _ if native => first,
         Some("nohelp") => {
             finish(app, Some(NO_HELP.into()));
             if play_after {
@@ -1486,6 +1542,12 @@ pub fn start(app: &mut App, play_after: bool) {
     }
 }
 
+/// Whether `step` is the native renderer's preparation (`dsport --native-prepare`): its one step,
+/// in the compute step's place.
+fn native_step(step: Step) -> bool {
+    step == Step::Compute && crate::native_renderer()
+}
+
 /// Starts `step`'s child (false when it could not be started: the status says why).
 fn begin(app: &mut App, step: Step) -> bool {
     // (The shaders folder's drive nearly full: nothing more could be kept, the step not begun;
@@ -1511,6 +1573,7 @@ fn begin(app: &mut App, step: Step) -> bool {
     match (step, step.stage()) {
         (Step::CheckWrite, _) => cmd.arg("--pb-check").arg("write"),
         (Step::CheckRead, _) => cmd.arg("--pb-check").arg("read"),
+        (_, None) if native_step(step) => cmd.arg("--native-prepare"),
         (_, None) => cmd.arg("--precompile-all").arg(sys::compute_threads().to_string()),
         (_, Some(s)) => cmd.arg("--prepare-play").arg(s).arg("--seconds").arg(step.seconds().to_string()).arg("--prepare-threads").arg(sys::prepare_threads().to_string()),
     };
@@ -1518,7 +1581,7 @@ fn begin(app: &mut App, step: Step) -> bool {
         cmd.arg("--prepare-chunk").arg(format!("{i}/{LEVEL_PARTS}"));
     }
     cmd.arg("--progress").arg(&progress).current_dir(&app.paths.exe_dir);
-    if app.shaders.untrusted {
+    if app.shaders.untrusted && !native_step(step) {
         cmd.env("DS_STORE_UNTRUSTED", "1");
     }
     if step == Step::NewGame && app.shaders.newgame_no_list {
@@ -1534,6 +1597,7 @@ fn begin(app: &mut App, step: Step) -> bool {
             app.shaders.progress_seen = None;
             let text = match step {
                 Step::CheckWrite | Step::CheckRead => "Preparing the shaders: first a check that this PC keeps them from one session to the next...".to_string(),
+                Step::Compute if native_step(step) => "Preparing the shaders: reading the game's shader files...".to_string(),
                 Step::Compute => "Preparing the compute shaders: reading the game's shader files...".to_string(),
                 Step::NewGame => format!("Preparing the shaders, step 1 of {}: the game starts a new game in the background...", LEVEL_PARTS + 1),
                 Step::Levels(_) => format!("Preparing the shaders, step {} of {}: the game loads its save in the background...", step.number(), LEVEL_PARTS + 1),
@@ -2082,6 +2146,7 @@ Updating the graphics driver may fix it. Then press Prepare now on the Shaders p
         let text = match step {
             Step::CheckWrite | Step::CheckRead => "Preparing the shaders: first a check that this PC keeps them from one session to the next...".to_string(),
             Step::Compute if app.shaders.after_compute.is_some() => format!("Preparing the shaders: the game's compute shaders, {done} of {total} ({:.0}%).{}", frac * 100.0, if budget.is_empty() { eta.as_str() } else { budget.as_str() }),
+            Step::Compute if native_step(step) => format!("Preparing the shaders: {:.0}%.{eta}", frac * 100.0),
             Step::Compute => format!("Preparing the compute shaders: {done} of {total} ({:.0}%).{eta}", frac * 100.0),
             Step::NewGame => format!("Preparing the shaders, step 1 of {steps}: the game plays a new game in the background, {done} of {total}.{budget}{compute}"),
             Step::Levels(_) => format!("Preparing the shaders, step {} of {steps}: the game visits its levels in the background, {done} of {total}.{budget}{compute}", step.number()),

@@ -245,7 +245,7 @@ pub fn shot_dropped() {
 /// Waits (at most 10 s) for the native shots asked for and not yet written.
 pub fn wait_shots() {
     let t = std::time::Instant::now();
-    while SHOTS.load(std::sync::atomic::Ordering::Acquire) > 0 && t.elapsed() < std::time::Duration::from_secs(10) {
+    while (SHOTS.load(std::sync::atomic::Ordering::Acquire) > 0 || CAP_PENDING.load(std::sync::atomic::Ordering::Acquire) > 0) && t.elapsed() < std::time::Duration::from_secs(10) {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
 }
@@ -475,9 +475,247 @@ struct Own {
     halves: Vec<OwnHalf>,
     logged: (u32, u32, u32, u32),
     mem: vk::PhysicalDeviceMemoryProperties,
+    /// The burst capture (`request_burst`), made at a burst's first frame; `readable` whether the
+    /// swapchain's images can be read (blitted from).
+    cap: Option<OwnCap>,
+    readable: bool,
 }
 
 unsafe impl Send for Own {}
+
+/// A burst asked for (`request_burst`): `left` more frames shown, numbered from `index`, at
+/// `width` pixels wide.
+struct OwnBurst {
+    name: String,
+    left: u32,
+    index: u32,
+    width: u32,
+}
+
+static OWN_BURST: Mutex<Option<OwnBurst>> = Mutex::new(None);
+
+/// The burst capture: each frame shown blitted from the swapchain's image (what reaches the
+/// window) into `image`, `width`x`height` in the swapchain's format, and copied to the host
+/// buffer of its frame in flight, read once that frame's fence is waited (`pending`).
+struct OwnCap {
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+    format: vk::Format,
+    width: u32,
+    height: u32,
+    bufs: Vec<(vk::Buffer, vk::DeviceMemory, *mut u8)>,
+    pending: Vec<Option<CapShot>>,
+}
+
+/// A frame captured: where its picture goes and what it was.
+struct CapShot {
+    path: std::path::PathBuf,
+    csv: std::path::PathBuf,
+    index: u32,
+    frame: usize,
+    picture: u64,
+    ms: u64,
+    width: u32,
+    height: u32,
+    format: vk::Format,
+}
+
+/// Captured frames read and not yet written (`wait_shots` waits for them too).
+static CAP_PENDING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Asks for a burst (the burst control command, native running on its own): the next `count`
+/// frames this presenter shows, each as it reaches the window, `width` pixels wide (the height by
+/// the picture's shape), written as `<name>_<index>.png` in the run's folder with a line each in
+/// `<name>.csv` (its index, the presenter's frame, the picture's number, the time in ms). The
+/// method of the user's other port: walk, sprint and turn, every frame kept and checked
+/// (NATIVE-DESIGN.md; small pictures, so the reads do not slow the game).
+pub fn request_burst(name: String, count: u32, width: u32) {
+    crate::info!("native present: a burst of {count} frames shown, {width} pixels wide: {name}_*.png");
+    *OWN_BURST.lock() = Some(OwnBurst { name, left: count, index: 0, width: width.clamp(64, 3840) });
+}
+
+/// The next burst frame's name and capture, `rw`x`rh` the picture's size in the window: None
+/// while no burst is asked for.
+unsafe fn own_burst_frame(o: &mut Own, f: usize, rw: u32, rh: u32, picture: u64) -> Option<()> {
+    let (name, index, width) = {
+        let mut g = OWN_BURST.lock();
+        let b = g.as_mut()?;
+        let r = (b.name.clone(), b.index, b.width);
+        b.index += 1;
+        b.left = b.left.saturating_sub(1);
+        if b.left == 0 {
+            crate::info!("native present: burst {} done ({} frames asked for)", b.name, b.index);
+            *g = None;
+        }
+        r
+    };
+    let dir = crate::run_dir()?;
+    let w = width.min(rw.max(1));
+    let h = ((rh as u64 * w as u64 + rw as u64 / 2) / rw.max(1) as u64).max(1) as u32;
+    if let Err(e) = unsafe { own_cap(o, w, h) } {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+            crate::warn!("native present: no burst capture ({e})");
+        }
+        return None;
+    }
+    let cap = o.cap.as_mut()?;
+    cap.pending[f] = Some(CapShot {
+        path: dir.join(format!("{name}_{index:04}.png")),
+        csv: dir.join(format!("{name}.csv")),
+        index,
+        frame: o.frame,
+        picture,
+        ms: crate::log::elapsed_ms() as u64,
+        width: cap.width,
+        height: cap.height,
+        format: cap.format,
+    });
+    Some(())
+}
+
+/// The capture made (or made again) at `w`x`h` in the swapchain's format.
+unsafe fn own_cap(o: &mut Own, w: u32, h: u32) -> Result<(), String> {
+    if o.cap.as_ref().is_some_and(|c| (c.width, c.height, c.format) == (w, h, o.format)) {
+        return Ok(());
+    }
+    unsafe {
+        if let Some(old) = o.cap.take() {
+            o.device.wait_for_fences(&o.fences, true, u64::MAX).ok();
+            own_cap_free(&o.device, old);
+        }
+        let d = &o.device;
+        let ici = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(o.format)
+            .extent(vk::Extent3D { width: w, height: h, depth: 1 })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC);
+        let image = d.create_image(&ici, None).map_err(|e| e.to_string())?;
+        let req = d.get_image_memory_requirements(image);
+        let Some(mt) = (0..o.mem.memory_type_count).find(|&i| req.memory_type_bits & (1 << i) != 0 && o.mem.memory_types[i as usize].property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)) else {
+            d.destroy_image(image, None);
+            return Err("no device-local memory type".into());
+        };
+        let memory = match d.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(mt), None) {
+            Ok(m) => m,
+            Err(e) => {
+                d.destroy_image(image, None);
+                return Err(e.to_string());
+            }
+        };
+        if let Err(e) = d.bind_image_memory(image, memory, 0) {
+            d.destroy_image(image, None);
+            d.free_memory(memory, None);
+            return Err(e.to_string());
+        }
+        let mut cap = OwnCap { image, memory, format: o.format, width: w, height: h, bufs: Vec::new(), pending: (0..OWN_FRAMES).map(|_| None).collect() };
+        let bytes = w as u64 * h as u64 * 4;
+        for _ in 0..OWN_FRAMES {
+            let b = match d.create_buffer(&vk::BufferCreateInfo::default().size(bytes).usage(vk::BufferUsageFlags::TRANSFER_DST), None) {
+                Ok(b) => b,
+                Err(e) => {
+                    own_cap_free(d, cap);
+                    return Err(e.to_string());
+                }
+            };
+            let req = d.get_buffer_memory_requirements(b);
+            let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+            let fits = |i: u32, f: vk::MemoryPropertyFlags| req.memory_type_bits & (1 << i) != 0 && o.mem.memory_types[i as usize].property_flags.contains(f);
+            let mt = (0..o.mem.memory_type_count).find(|&i| fits(i, host | vk::MemoryPropertyFlags::HOST_CACHED)).or_else(|| (0..o.mem.memory_type_count).find(|&i| fits(i, host)));
+            let mem = mt.ok_or_else(|| "no host memory type".to_string()).and_then(|mt| d.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(mt), None).map_err(|e| e.to_string()));
+            let mem = match mem {
+                Ok(m) => m,
+                Err(e) => {
+                    d.destroy_buffer(b, None);
+                    own_cap_free(d, cap);
+                    return Err(e);
+                }
+            };
+            let ptr = d.bind_buffer_memory(b, mem, 0).map_err(|e| e.to_string()).and_then(|_| d.map_memory(mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()).map_err(|e| e.to_string()));
+            match ptr {
+                Ok(p) => cap.bufs.push((b, mem, p as *mut u8)),
+                Err(e) => {
+                    d.destroy_buffer(b, None);
+                    d.free_memory(mem, None);
+                    own_cap_free(d, cap);
+                    return Err(e);
+                }
+            }
+        }
+        crate::info!("native present: the burst capture made at {w}x{h} {:?}", o.format);
+        o.cap = Some(cap);
+    }
+    Ok(())
+}
+
+unsafe fn own_cap_free(d: &ash::Device, c: OwnCap) {
+    unsafe {
+        for (b, m, _) in c.bufs {
+            d.destroy_buffer(b, None);
+            d.free_memory(m, None);
+        }
+        d.destroy_image(c.image, None);
+        d.free_memory(c.memory, None);
+    }
+}
+
+/// The frame in flight `f`'s capture, its fence waited: read and handed to the writer.
+fn own_cap_read(o: &mut Own, f: usize) {
+    let Some(cap) = o.cap.as_mut() else { return };
+    let Some(shot) = cap.pending.get_mut(f).and_then(|p| p.take()) else { return };
+    let n = shot.width as usize * shot.height as usize * 4;
+    // SAFETY: the buffer is mapped whole (`own_cap`, `n` bytes) and its frame's fence waited.
+    let px = unsafe { std::slice::from_raw_parts(cap.bufs[f].2 as *const u8, n) }.to_vec();
+    CAP_PENDING.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    cap_writer().lock().send((shot, px)).ok();
+}
+
+/// The burst writer: one thread, the pictures written in the order shown.
+fn cap_writer() -> &'static Mutex<std::sync::mpsc::Sender<(CapShot, Vec<u8>)>> {
+    static TX: OnceLock<Mutex<std::sync::mpsc::Sender<(CapShot, Vec<u8>)>>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<(CapShot, Vec<u8>)>();
+        let _ = std::thread::Builder::new().name("native-burst".into()).spawn(move || {
+            for (s, mut px) in rx {
+                if matches!(s.format, vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB) {
+                    for c in px.chunks_exact_mut(4) {
+                        c.swap(0, 2);
+                    }
+                } else if s.format == vk::Format::A2B10G10R10_UNORM_PACK32 {
+                    for c in px.chunks_exact_mut(4) {
+                        let v = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                        c[0] = ((v & 0x3ff) >> 2) as u8;
+                        c[1] = (((v >> 10) & 0x3ff) >> 2) as u8;
+                        c[2] = (((v >> 20) & 0x3ff) >> 2) as u8;
+                        c[3] = 255;
+                    }
+                }
+                for c in px.chunks_exact_mut(4) {
+                    c[3] = 255;
+                }
+                let r = std::fs::write(&s.path, crate::gpu::png::encode(s.width, s.height, &px));
+                if let Err(e) = r {
+                    crate::warn!("native present: burst picture {} unavailable: {e}", s.path.display());
+                } else {
+                    use std::io::Write;
+                    let new = !s.csv.exists();
+                    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&s.csv) {
+                        if new {
+                            let _ = writeln!(f, "index,frame,picture,ms,file");
+                        }
+                        let _ = writeln!(f, "{},{},{},{},{}", s.index, s.frame, s.picture, s.ms, s.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+                    }
+                }
+                CAP_PENDING.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            }
+        });
+        Mutex::new(tx)
+    })
+}
 
 static OWN: Mutex<Option<Own>> = Mutex::new(None);
 
@@ -569,6 +807,8 @@ pub fn attach_own(gpu: &::native::gpu::Gpu, timeline: vk::Semaphore, slots: Vec<
             signalled: 0,
             halves: Vec::new(),
             logged: (0, 0, 0, 0),
+            cap: None,
+            readable: false,
             mem,
         };
         let r = (|| -> Result<(), String> {
@@ -656,7 +896,8 @@ fn own_queue_idle(o: &Own) {
     }
 }
 
-fn own_free(o: Own) {
+fn own_free(mut o: Own) {
+    let cap = o.cap.take();
     unsafe {
         let d = &o.device;
         if !o.fences.is_empty() {
@@ -666,6 +907,9 @@ fn own_free(o: Own) {
         for h in &o.halves {
             d.destroy_image(h.image, None);
             d.free_memory(h.memory, None);
+        }
+        if let Some(c) = cap {
+            own_cap_free(d, c);
         }
         if o.swapchain != vk::SwapchainKHR::null() {
             o.swapchain_d.destroy_swapchain(o.swapchain, None);
@@ -722,7 +966,7 @@ unsafe fn own_swapchain(o: &mut Own) -> Result<(), String> {
             .image_color_space(fmt.color_space)
             .image_extent(extent)
             .image_array_layers(1)
-            .image_usage(vk::ImageUsageFlags::TRANSFER_DST)
+            .image_usage(if caps.supported_usage_flags.contains(vk::ImageUsageFlags::TRANSFER_SRC) { vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC } else { vk::ImageUsageFlags::TRANSFER_DST })
             .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
             .pre_transform(caps.current_transform)
             .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
@@ -740,6 +984,7 @@ unsafe fn own_swapchain(o: &mut Own) -> Result<(), String> {
             }
         }
         o.swapchain = sc;
+        o.readable = caps.supported_usage_flags.contains(vk::ImageUsageFlags::TRANSFER_SRC);
         o.images = o.swapchain_d.get_swapchain_images(sc).map_err(|e| format!("swapchain images: {e}"))?;
         o.format = fmt.format;
         o.extent = extent;
@@ -884,6 +1129,8 @@ fn own_show(p: Picture, hdr: bool) -> Option<Picture> {
         let tw = std::time::Instant::now();
         d.wait_for_fences(&[o.fences[f]], true, u64::MAX).ok();
         crate::gpu::hitch::note_since(crate::gpu::hitch::Kind::Present, tw, || "its frame's fence (the presenter's copy before)".to_string());
+        // (The burst's frame captured in this frame in flight before: read now.)
+        own_cap_read(o, f);
         let tw = std::time::Instant::now();
         // (On the executor's queue the image is taken with a fence, waited for here: the queue's
         // submission below waits for nothing of the window system's.)
@@ -904,6 +1151,7 @@ fn own_show(p: Picture, hdr: bool) -> Option<Picture> {
                 if N.fetch_add(1, Relaxed) < 8 {
                     crate::error!("native present: acquire: {e}");
                 }
+                own_lost(e);
                 return Some(p);
             }
         };
@@ -945,7 +1193,24 @@ fn own_show(p: Picture, hdr: bool) -> Option<Picture> {
             level += 1;
         }
         own_blit(&d, cmd, from, from_layout, (0, 0, fw, fh), dst, (rx, ry, rw, rh));
-        own_barrier(&d, cmd, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::PRESENT_SRC_KHR);
+        // (A burst's frame: the window's picture as it is presented, blitted small and copied
+        // to this frame's host buffer, `request_burst`.)
+        if o.readable && own_burst_frame(o, f, rw, rh, n).is_some() {
+            let cap = o.cap.as_ref().expect("made by own_burst_frame");
+            let (cw, ch) = (cap.width, cap.height);
+            own_barrier(&d, cmd, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+            own_barrier(&d, cmd, cap.image, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+            own_blit(&d, cmd, dst, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, (rx, ry, rw, rh), cap.image, (0, 0, cw, ch));
+            own_barrier(&d, cmd, cap.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+            let layers = vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 };
+            let region = vk::BufferImageCopy::default().image_subresource(layers).image_extent(vk::Extent3D { width: cw, height: ch, depth: 1 });
+            d.cmd_copy_image_to_buffer(cmd, cap.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, cap.bufs[f].0, &[region]);
+            let hb = vk::BufferMemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ).src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED).buffer(cap.bufs[f].0).offset(0).size(vk::WHOLE_SIZE);
+            d.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[], &[hb], &[]);
+            own_barrier(&d, cmd, dst, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::PRESENT_SRC_KHR);
+        } else {
+            own_barrier(&d, cmd, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::PRESENT_SRC_KHR);
+        }
         d.end_command_buffer(cmd).ok();
         if o.logged != (sw, sh, ew, eh) {
             o.logged = (sw, sh, ew, eh);
@@ -982,8 +1247,21 @@ fn own_show(p: Picture, hdr: bool) -> Option<Picture> {
         match r {
             Ok(false) => {}
             Ok(true) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => window::RESIZED.store(true, SeqCst),
-            Err(e) => crate::error!("native present: present: {e}"),
+            Err(e) => {
+                crate::error!("native present: present: {e}");
+                own_lost(e);
+            }
         }
     }
     None
+}
+
+/// A device lost at the presenter's acquire or present: nothing else shows the game, so the
+/// player is told and the game ends (`fatal_exit`), as main's renderer does after its own
+/// recovery fails (players' issue #1 with main: a present alone failed with DEVICE_LOST and
+/// the picture froze for 24 s; NATIVE-HARDWARE.md 7).
+fn own_lost(e: vk::Result) {
+    if e == vk::Result::ERROR_DEVICE_LOST {
+        crate::fatal_exit(crate::EXIT_DEVICE_LOST, "the native renderer's graphics device was lost while it showed a picture");
+    }
 }

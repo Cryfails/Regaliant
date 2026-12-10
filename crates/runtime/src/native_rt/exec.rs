@@ -17016,6 +17016,12 @@ impl Run {
             let w: Vec<String> = addrs.iter().map(|&a| ::native::addrbook::which(a)).collect();
             crate::error!("native exec: the faulting addresses against the device's address bindings ({}): {}", ::native::addrbook::census(), if w.is_empty() { "none reported".to_string() } else { w.join("; ") });
         }
+        // (Native on its own: nothing else draws the game, and its work is dropped from here on.
+        // The player is told and the game ends, as on a loss of main's renderer, instead of a
+        // window that stays as it was with the game going on unseen; NATIVE-HARDWARE.md 7.)
+        if alone() {
+            crate::fatal_exit(crate::EXIT_DEVICE_LOST, &format!("the native renderer's graphics device was lost ({e})"));
+        }
     }
 
     fn run_op(&mut self, q: u32, o: Op) {
@@ -19640,7 +19646,9 @@ impl Lister {
                     Err(e) => {
                         crate::error!("native present: no presenter of its own ({e}): the window shows nothing");
                         self.share_form = 3;
-                        return;
+                        // (Nothing else shows the game: the player is told and the game ends,
+                        // NATIVE-HARDWARE.md 1.)
+                        crate::fatal_exit(crate::EXIT_NO_GPU, &format!("the game's window could not show its pictures: {e}"));
                     }
                 }
             } else if !why.is_empty() {
@@ -22301,6 +22309,9 @@ fn run(rx: Receiver<Msg>) {
             let store_dir = super::native_cache().join("native-store");
             let stored = ::native::store::device_for_store() && g.open_store(store_dir.clone(), ::native::store::budget());
             crate::info!("native exec: graphics pipelines by stage (NATIVE-DESIGN.md 9 step 4): {} (the device: {}); the address book (a lost device's faulting addresses named): {}; pageable device memory (a full card's driver pages the lowest priority out instead of refusing): {}", if g.gfx_libs.is_some() && ::native::exec::gpl_in_play() { "on" } else if g.gfx_libs.is_some() { "off (DS_NATIVE_GPL=0)" } else { "off" }, g.gpl_said, if g.book_on() { "on" } else if ::native::addrbook::on() { "off (the driver reports no bindings)" } else { "off (DS_NATIVE_ADDRESS_BOOK=0)" }, if g.pageable { "on, the mirror's blocks at the top priority" } else if std::env::var("DS_NATIVE_PAGEABLE").ok().as_deref() == Some("0") { "off (DS_NATIVE_PAGEABLE=0)" } else { "off (the device does not offer it)" });
+            if let Some(l) = ::native::gpu::CRASH_SAID.get() {
+                crate::info!("native exec: the driver compiler's crashes: {l}");
+            }
             if ::native::store::device_for_store() {
                 crate::info!(
                     "native exec: the pipeline store {} ({}); the driver's own cache {} (pipeline binaries: {}); the driver asked whether a pipeline's data makes it: {}",
@@ -22341,6 +22352,11 @@ fn run(rx: Receiver<Msg>) {
         Err(e) => {
             crate::error!("native exec: no native executor: {e}");
             EXEC_READY.store(true, Ordering::Release);
+            // (Native on its own: nothing else would draw the game. The player is told and the
+            // game ends; NATIVE-HARDWARE.md 1.)
+            if alone() {
+                crate::fatal_exit(crate::EXIT_NO_GPU, &format!("the native renderer could not start: {e}"));
+            }
             return;
         }
     };

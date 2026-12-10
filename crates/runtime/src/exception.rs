@@ -1432,7 +1432,10 @@ unsafe fn veh_body(info: *mut EXCEPTION_POINTERS) -> i32 {
                 // the process ended with nothing in its log and nothing on the crash list, so
                 // the launcher's step met it again in every attempt.)
                 if matches!(code, 0xC0000005 | 0xC0000094 | 0xC000001D | 0x80000003) {
-                    if let Some(what) = crate::gpu::pcache::crumb_report() {
+                    // (Main's renderer's compile, else the native renderer's: its own crash
+                    // lists, `native::store`; NATIVE-HARDWARE.md 8.)
+                    let native = crate::gpu::pcache::crumb_report().is_none();
+                    if let Some(what) = crate::gpu::pcache::crumb_report().or_else(::native::store::crumb) {
                         let module = module_offset(rip).map_or_else(|| format!("{rip:#x}"), |(m, o)| format!("{m}+{o:#x}"));
                         // (Under the port's host the game has a debugger attached, so code that
                         // breaks only for a debugger breaks here, and the host passes every such
@@ -1446,7 +1449,8 @@ unsafe fn veh_body(info: *mut EXCEPTION_POINTERS) -> i32 {
                         if code == 0x80000003 && crate::hosted::on() {
                             let at = rip as *const u8;
                             let padding = rip & 0xFFF != 0xFFF && *at.add(1) == 0xCC;
-                            if *at == 0xCC && !padding && crate::gpu::pcache::note_stepped_break() {
+                            let first = if native { ::native::store::note_stepped_break() } else { crate::gpu::pcache::note_stepped_break() };
+                            if *at == 0xCC && !padding && first {
                                 (*(*info).ContextRecord).Rip += 1;
                                 crate::warn!("driver debug break at {module} while compiling {what}: stepped over, as a game without a debugger goes on (the port's host is one)");
                                 crate::log::try_flush();
@@ -1457,7 +1461,11 @@ unsafe fn veh_body(info: *mut EXCEPTION_POINTERS) -> i32 {
                         crate::log::try_flush();
                         // (A suspect: the driver's own handlers may still take it. The fatal
                         // report confirms it, `pcache::note_crash_suspect`.)
-                        crate::gpu::pcache::note_crash_suspect();
+                        if native {
+                            ::native::store::note_crash_suspect();
+                        } else {
+                            crate::gpu::pcache::note_crash_suspect();
+                        }
                     }
                 }
                 // (An access violation deep inside NVIDIA's driver, left to its handlers: under
@@ -1535,6 +1543,7 @@ unsafe fn veh_body(info: *mut EXCEPTION_POINTERS) -> i32 {
         // had ended the process before any FATAL line; the review of 2026-11-21 night.)
         if compile_crash {
             crate::gpu::pcache::note_crash();
+            ::native::store::note_crash();
         }
         if in_guest(rip) && *(rip as *const u8) == 0xCD && *((rip + 1) as *const u8) == 0x45 {
             // PS5 libc's fatal-error trap: `mov dword ptr fs:[28h], code; int 45h`

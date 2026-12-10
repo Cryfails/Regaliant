@@ -68,6 +68,29 @@ fn read_all(root: &std::path::Path) -> (Vec<::native::shaderlib::Bundle>, Vec<(S
     (bundles, bad)
 }
 
+/// `read_all` through the runtime's game (a folder or an archive): the shader library, and the
+/// executable's own shaders from the decrypted executable the runtime runs (in `code_dir`; a
+/// plain ELF: a SELF container's are left to play, ten programs or so).
+fn read_all_source(src: &dsconfig::zar::Source, code_dir: &str) -> (Vec<::native::shaderlib::Bundle>, Vec<(String, String)>) {
+    let list = |d: &str| src.list(d).map(|v| v.into_iter().map(|e| (e.name, e.dir)).collect()).unwrap_or_default();
+    let read = |p: &str| src.read(p).map_err(|e| e.to_string());
+    let (mut bundles, mut bad) = ::native::shaderlib::read_game_with(&list, &read);
+    let exe = crate::game::join(code_dir, "eboot.bin");
+    let b = src.read(&exe).map_err(|e| e.to_string()).and_then(|b| if b.starts_with(b"\x7fELF") { ::native::shaderlib::executable_bundle(&exe, &b) } else { Err("not a plain ELF (a SELF container: its shaders are left to play)".into()) });
+    match b {
+        Ok(b) => {
+            let kinds = |k: ::native::shaderlib::Kind| b.programs.iter().filter(|p| ::native::shaderlib::Object::parse(&p.object).is_some_and(|o| o.kind() == k)).count();
+            crate::info!("native prepare: the executable's own shaders ({}): {} ({} compute, {} pixel, {} vertex)", b.path, b.programs.len(), kinds(::native::shaderlib::Kind::Compute), kinds(::native::shaderlib::Kind::Pixel), kinds(::native::shaderlib::Kind::Ngg));
+            bundles.push(b);
+        }
+        Err(e) => {
+            crate::warn!("native prepare: the executable's own shaders not read ({exe}): {e}");
+            bad.push((exe, e));
+        }
+    }
+    (bundles, bad)
+}
+
 /// The library's compute programs, distinct by code and the object's registers.
 fn library(bundles: &[::native::shaderlib::Bundle]) -> Vec<LibCs> {
     let mut seen = HashSet::new();
@@ -91,15 +114,19 @@ fn library(bundles: &[::native::shaderlib::Bundle]) -> Vec<LibCs> {
 
 /// The preparation's run: its exit status (0 done, 2 no game folder, 3 no device or store).
 /// `DS_NATIVE_PREPARE=compute` or `=graphics`: that part alone.
-pub fn run() -> i32 {
+pub fn run(code_dir: &str, progress: Option<&std::path::Path>) -> i32 {
     let t0 = Instant::now();
     let cwd = std::env::current_dir().unwrap_or_default();
-    let Some(root) = ::native::game_dir_from(&cwd) else {
-        crate::error!("native prepare: no game folder (local-data/game.txt)");
-        return 2;
-    };
+    // (The game's files: the runtime's game, as a player's session reads it (their folder or their
+    // archive); a checkout's run without one, the line's tools, its local-data/game.txt.)
+    let src = crate::game::source();
+    let from_source = !src.path().as_os_str().is_empty();
     let parts = std::env::var("DS_NATIVE_PREPARE").unwrap_or_default();
     if parts == "check" {
+        let Some(root) = ::native::game_dir_from(&cwd) else {
+            crate::error!("native prepare: no game folder (local-data/game.txt)");
+            return 2;
+        };
         return check_only(&root);
     }
     let (do_cs, do_gfx) = match parts.as_str() {
@@ -110,7 +137,21 @@ pub fn run() -> i32 {
     // (The modules marked as play's: the store keys them with their marks.)
     let exact = super::exec::exact_for_preparation();
     let threads = std::env::var("DS_NATIVE_PREPARE_THREADS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get().saturating_sub(2))).clamp(1, 32);
-    let (bundles, bad) = read_all(&root);
+    let (bundles, bad) = if from_source {
+        crate::info!("native prepare: the game's files from {}", src.display());
+        read_all_source(src, code_dir)
+    } else {
+        let Some(root) = ::native::game_dir_from(&cwd) else {
+            crate::error!("native prepare: no game folder (the game not chosen, and no local-data/game.txt)");
+            return 2;
+        };
+        read_all(&root)
+    };
+    if bundles.is_empty() {
+        crate::error!("native prepare: no shader files found in the game's files ({} not read)", bad.len());
+        return 2;
+    }
+    Progress::begin(progress);
     crate::info!("native prepare: the shader library read in {:.1} s: {} bundles ({} not read)", t0.elapsed().as_secs_f64(), bundles.len(), bad.len());
     // The device, as the executor's: the store's, the driver's own cache off.
     ::native::store::set_device_for_store();
@@ -126,6 +167,9 @@ pub fn run() -> i32 {
         crate::error!("native prepare: no pipeline store (DS_NATIVE_STORE=0 or DS_NATIVE_COLD=1, or its folder cannot be made)");
         return 3;
     }
+    if let Some(l) = ::native::gpu::CRASH_SAID.get() {
+        crate::info!("native prepare: the driver compiler's crashes: {l}");
+    }
     if let Some(l) = ::native::exec::trcache::open(cache.join("native-translations")) {
         crate::info!("native prepare: translations {l}");
     }
@@ -137,28 +181,29 @@ pub fn run() -> i32 {
     }
     let f = ::native::exec::factory_of(&g);
     let part = g.partitioned;
-    let mut base = ::native::store::Key::new(b"libprep1");
-    base.bytes(rdna::SOURCE_HASH.as_bytes());
-    // (How the translations are kept: a new form prepares again, which reads every translation
-    // through it, so a cache of the old form is moved into the new before play.)
-    base.bytes(::native::exec::trcache::FORM.as_bytes());
-    base.bytes(g.driver_id.as_bytes());
-    base.bytes(switches().as_bytes());
-    base.u64(part as u64);
-    base.u64(g.max_reconv as u64);
-    base.u64(exact as u64);
+    // (How the translations are kept, in the key: a new form prepares again, which reads every
+    // translation through it, so a cache of the old form is moved into the new before play.)
+    let base = base_key(&g, exact);
     crate::info!("native prepare: on {threads} workers (driver {}, translator {}); exact write-back marks {}; graphics pipelines by stage: {} ({})", g.driver_id, rdna::SOURCE_HASH, if exact { "on" } else { "off" }, if g.gfx_libs.is_some() { "on" } else { "off" }, g.gpl_said);
     // (Play runs in alone mode, its modules marked: prepared without it, the translations and
     // pipelines made are ones play never asks for, run -082109, NATIVE-FINDINGS.md 2026-12-06.)
     if !exact {
         crate::warn!("native prepare: exact write-back marks off (not in alone mode): play in alone mode will not use these modules; run the preparation with play's variables (std-alone.txt's and DS_NATIVE_ALONE=1)");
     }
+    let parts_n = do_cs as u64 + do_gfx as u64;
+    PROGRESS.parts.store(parts_n.max(1), Ordering::Relaxed);
     if do_cs {
         let forms = prepare_compute(&f, &store, base, part, threads, library(&bundles));
-        check(&forms);
+        if !stopped() {
+            check(&forms);
+            PROGRESS.part_done();
+        }
     }
-    if do_gfx {
+    if do_gfx && !stopped() {
         prepare_gfx(&f, &store, base, part, threads, &bundles);
+        if !stopped() {
+            PROGRESS.part_done();
+        }
     }
     store.flush();
     let (hits, misses, unkept, hit_ms, miss_ms, moved) = ::native::exec::trcache::stats();
@@ -168,13 +213,179 @@ pub fn run() -> i32 {
     for n in store.take_notes() {
         crate::info!("native prepare: {n}");
     }
+    if stopped() {
+        Progress::end();
+        crate::info!("native prepare: stopped after {:.1} s (the launcher's stop file, or a game started): what is made is kept, the next preparation goes on from there", t0.elapsed().as_secs_f64());
+        return STOPPED;
+    }
+    Progress::end();
+    // (The launcher's marker: prepared for this translator, driver and set of switches, `key`.)
+    if parts.is_empty() {
+        let key = prepared_key(base);
+        let dev = (g.name.clone(), driver_number(&g.driver_id));
+        write_marker(&dev, &key, bundles.len(), bad.len(), t0.elapsed().as_secs_f64());
+    }
     crate::info!("native prepare: done in {:.1} s", t0.elapsed().as_secs_f64());
     0
 }
 
-/// Runs `job` for each of `n` jobs on `threads` workers, the progress every 10 s through `line`.
-fn on_workers(n: usize, threads: usize, line: &(dyn Fn(usize, f64) -> String + Sync), job: &(dyn Fn(usize) + Sync)) {
-    let next = AtomicUsize::new(0);
+/// The exit status of a preparation stopped by the launcher's stop file (the compute step's, which
+/// the launcher reads as stopped).
+const STOPPED: i32 = 4;
+
+/// What the preparation's records are keyed by apart from each program (the translator, the
+/// translations' form, the driver, the run's switches, the device's modes): the launcher's
+/// "translation" (`prepared.txt`, the game's check), so a change of any asks for another
+/// preparation.
+fn prepared_key(base: ::native::store::Key) -> String {
+    format!("native-{:016x}", base.get())
+}
+
+/// The driver's version as Vulkan gives it, decimal (as the launcher's records name it), from the
+/// native device's driver id (`<version in hex>-<pipeline cache UUID>`).
+fn driver_number(driver_id: &str) -> String {
+    driver_id.split('-').next().and_then(|h| u32::from_str_radix(h, 16).ok()).map_or_else(|| driver_id.to_string(), |v| v.to_string())
+}
+
+/// The base key as `run` makes it, for the launcher's check (`key_line`).
+fn base_key(g: &::native::gpu::Gpu, exact: bool) -> ::native::store::Key {
+    let mut base = ::native::store::Key::new(b"libprep1");
+    base.bytes(rdna::SOURCE_HASH.as_bytes());
+    base.bytes(::native::exec::trcache::FORM.as_bytes());
+    base.bytes(g.driver_id.as_bytes());
+    base.bytes(switches().as_bytes());
+    base.u64(g.partitioned as u64);
+    base.u64(g.max_reconv as u64);
+    base.u64(exact as u64);
+    base
+}
+
+/// The launcher's check for the native renderer (`--translation-fingerprint`): the device, its
+/// driver and the preparation's key, as `prepared.txt` names them.
+pub fn check_lines() -> Result<[String; 3], String> {
+    ::native::store::set_device_for_store();
+    let g = ::native::gpu::Gpu::new()?;
+    let key = prepared_key(base_key(&g, super::exec::exact_for_preparation()));
+    Ok([format!("device = {}", g.name), format!("driver = {}", driver_number(&g.driver_id)), format!("translation = {key}")])
+}
+
+/// `prepared.txt` in the shaders folder, as the compute step writes it (`compbench::write_marker`):
+/// the launcher's "prepared".
+fn write_marker(dev: &(String, String), key: &str, bundles: usize, bad: usize, seconds: f64) {
+    let dir = match std::env::var_os("DS_NATIVE_CACHE_DIR").filter(|d| !d.is_empty()) {
+        Some(_) => super::native_cache(),
+        None => crate::paths().shaders(),
+    };
+    let m = dir.join("prepared.txt");
+    let t = format!(
+        "# The game's shaders prepared ahead for the native renderer (dsport --native-prepare); written when they were done\ndate = {}\nprograms = {bundles} files\nfailed = {bad}\nseconds = {seconds:.0}\ndevice = {}\ndriver = {}\ntranslation = {key}\n",
+        crate::utc_stamp(),
+        dev.0,
+        dev.1
+    );
+    let tmp = m.with_extension("txt.new");
+    let whole = std::fs::File::create(&tmp).and_then(|mut f| {
+        use std::io::Write;
+        f.write_all(t.as_bytes())?;
+        f.sync_all()
+    });
+    match whole.and_then(|_| std::fs::rename(&tmp, &m)) {
+        Ok(()) => crate::info!("native prepare: marked prepared in {}", m.display()),
+        Err(e) => crate::warn!("native prepare: {} not written ({e})", m.display()),
+    }
+}
+
+/// The preparation's progress for the launcher (`--progress <file>`): each part's jobs, the parts
+/// weighted alike, written as the compute step writes its own (`<done> <of>` twice, in
+/// thousandths); its stop file (`<file>.stop`) read beside it.
+struct Progress {
+    parts: AtomicU64,
+    parts_done: AtomicU64,
+    jobs: AtomicU64,
+    jobs_done: AtomicU64,
+    stop: AtomicBool,
+}
+
+static PROGRESS: Progress = Progress { parts: AtomicU64::new(1), parts_done: AtomicU64::new(0), jobs: AtomicU64::new(0), jobs_done: AtomicU64::new(0), stop: AtomicBool::new(false) };
+static PROGRESS_FILE: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+static PROGRESS_RUN: AtomicBool = AtomicBool::new(false);
+/// When the stop file was seen, and how long the jobs at work then have.
+static STOP_AT: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+const STOP_GRACE_S: u64 = 10;
+
+impl Progress {
+    /// Starts its writer (a thread: the file once a second, the stop file read).
+    fn begin(file: Option<&std::path::Path>) {
+        let _ = PROGRESS_FILE.set(file.map(|p| p.to_path_buf()));
+        PROGRESS_RUN.store(true, Ordering::Relaxed);
+        let _ = std::thread::Builder::new().name("prepare-progress".into()).spawn(|| {
+            while PROGRESS_RUN.load(Ordering::Relaxed) {
+                Progress::write();
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        });
+    }
+
+    fn end() {
+        PROGRESS_RUN.store(false, Ordering::Relaxed);
+        Progress::write();
+    }
+
+    /// A part's jobs begun: `n` of them.
+    fn part(n: usize) {
+        PROGRESS.jobs_done.store(0, Ordering::Relaxed);
+        PROGRESS.jobs.store(n as u64, Ordering::Relaxed);
+    }
+
+    fn part_done(&self) {
+        self.parts_done.fetch_add(1, Ordering::Relaxed);
+        self.jobs.store(0, Ordering::Relaxed);
+        self.jobs_done.store(0, Ordering::Relaxed);
+    }
+
+    fn write() {
+        let Some(Some(f)) = PROGRESS_FILE.get() else { return };
+        if f.with_extension("stop").exists() && !PROGRESS.stop.swap(true, Ordering::Relaxed) {
+            crate::info!("native prepare: the launcher's stop file: no job begins, the jobs at work have {STOP_GRACE_S} s to end");
+            let _ = STOP_AT.set(Instant::now());
+        }
+        // (Jobs still at work past the grace: the process ends with them. The driver compiled the
+        // biggest programs for ~100 s each, and a stop waited 204 s for its last jobs, run
+        // -205550: the player's game waited as long. Their records were never written, and what
+        // the store holds is whole (its index drops a torn tail), so the next preparation makes
+        // them again.)
+        if PROGRESS_RUN.load(Ordering::Relaxed) && STOP_AT.get().is_some_and(|t| t.elapsed() >= Duration::from_secs(STOP_GRACE_S)) {
+            crate::info!("native prepare: stopped: the jobs at work did not end within {STOP_GRACE_S} s, the process ends with them (made again next time)");
+            // (A stop is no crash: faults the driver took in this process are not its compiler's
+            // crashes, `store::clear_crash_suspects`.)
+            ::native::store::clear_crash_suspects();
+            crate::log::flush();
+            // (Ended at once, not through `exit`: its teardown runs the libraries' own with the
+            // driver's compiling threads cut off where they stood, which can hang.)
+            // SAFETY: ends this process; the pseudo handle needs no close.
+            unsafe { windows_sys::Win32::System::Threading::TerminateProcess(windows_sys::Win32::System::Threading::GetCurrentProcess(), STOPPED as u32) };
+        }
+        let (parts, done) = (PROGRESS.parts.load(Ordering::Relaxed).max(1), PROGRESS.parts_done.load(Ordering::Relaxed));
+        let (jobs, jdone) = (PROGRESS.jobs.load(Ordering::Relaxed), PROGRESS.jobs_done.load(Ordering::Relaxed));
+        let frac = (done as f64 + if jobs > 0 { jdone.min(jobs) as f64 / jobs as f64 } else { 0.0 }) / parts as f64;
+        let k = ((frac * 1000.0) as u64).min(1000);
+        let tmp = f.with_extension("tmp");
+        if std::fs::write(&tmp, format!("{k} 1000\n{k} 1000\n")).is_ok() {
+            let _ = std::fs::rename(&tmp, f);
+        }
+    }
+}
+
+/// Whether the launcher asked the preparation to stop.
+fn stopped() -> bool {
+    PROGRESS.stop.load(Ordering::Relaxed)
+}
+
+/// Runs `job` for each of `n` jobs (the biggest first) on `threads` workers, taken by memory
+/// (`Gate`; `size`: a job's program words), the progress every 10 s through `line`.
+fn on_workers(n: usize, threads: usize, size: &(dyn Fn(usize) -> usize + Sync), line: &(dyn Fn(usize, f64) -> String + Sync), job: &(dyn Fn(usize) + Sync)) {
+    Progress::part(n);
+    let gate = Gate::new(n);
     let done = AtomicBool::new(false);
     let t1 = Instant::now();
     std::thread::scope(|s| {
@@ -184,18 +395,20 @@ fn on_workers(n: usize, threads: usize, line: &(dyn Fn(usize, f64) -> String + S
                 std::thread::sleep(Duration::from_millis(200));
                 if last.elapsed() >= Duration::from_secs(10) {
                     last = Instant::now();
-                    crate::info!("native prepare: {}", line(next.load(Ordering::Relaxed).min(n), t1.elapsed().as_secs_f64()));
+                    crate::info!("native prepare: {}{}", line(gate.begun(), t1.elapsed().as_secs_f64()), gate.held_line());
                 }
             }
         });
         let workers: Vec<_> = (0..threads)
             .map(|_| {
-                s.spawn(|| loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    if i >= n {
-                        break;
+                s.spawn(|| {
+                    // (A stop: the jobs begun end, no new one begins; `Progress::write` ends the
+                    // process if they take long.)
+                    while let Some((i, mib)) = gate.take(size) {
+                        job(i);
+                        gate.end(mib);
+                        PROGRESS.jobs_done.fetch_add(1, Ordering::Relaxed);
                     }
-                    job(i);
                 })
             })
             .collect();
@@ -204,6 +417,147 @@ fn on_workers(n: usize, threads: usize, line: &(dyn Fn(usize, f64) -> String + S
         }
         done.store(true, Ordering::Relaxed);
     });
+    crate::info!("native prepare: the workers' memory: {}", gate.summary());
+}
+
+/// The memory a job is reckoned to hold at its peak, from its program's words: the driver's
+/// compile of each of the biggest compute programs (~16,000 words) held ~0.65 GiB on
+/// 2026-12-10's cold run (22 at once committed 15.7 GiB, peaked at 14.7 GiB resident, run
+/// -205550), our own side a few MiB of it.
+fn job_mib(words: usize) -> u64 {
+    ((words as u64 * 40) >> 10).clamp(48, 1024)
+}
+
+/// The memory left to the rest of the PC while the workers take jobs.
+const KEEP_FREE_MIB: u64 = 2048;
+
+/// The workers' jobs, the biggest first, taken by memory (2026-12-10: 22 workers on the biggest
+/// programs at once held more than a 16 GB PC with a browser open has free): a job begins only
+/// while the memory free, less what the jobs at work are still reckoned to take (`job_mib` less
+/// what they hold now), leaves `KEEP_FREE_MIB`; else the smallest job left is tried; else the
+/// worker waits for a job to end. With no job at work one always begins.
+struct Gate {
+    /// The next biggest job and the end of the smallest left.
+    ends: Mutex<(usize, usize)>,
+    /// The reckoned memory of the jobs at work and how many.
+    held: Mutex<(u64, usize)>,
+    /// The process's committed memory when the jobs began (MiB).
+    base: u64,
+    waits: AtomicU64,
+    small_first: AtomicU64,
+    peak: AtomicU64,
+    n: usize,
+}
+
+impl Gate {
+    fn new(n: usize) -> Gate {
+        Gate { ends: Mutex::new((0, n)), held: Mutex::new((0, 0)), base: private_mib(), waits: AtomicU64::new(0), small_first: AtomicU64::new(0), peak: AtomicU64::new(0), n }
+    }
+
+    fn begun(&self) -> usize {
+        let e = *self.ends.lock().unwrap_or_else(|e| e.into_inner());
+        e.0 + (self.n - e.1)
+    }
+
+    /// The next job and its reckoned memory (None: none left, or a stop).
+    fn take(&self, size: &(dyn Fn(usize) -> usize + Sync)) -> Option<(usize, u64)> {
+        let mut waited = false;
+        loop {
+            if stopped() {
+                return None;
+            }
+            {
+                let mut e = self.ends.lock().unwrap_or_else(|e| e.into_inner());
+                if e.0 >= e.1 {
+                    return None;
+                }
+                let mut h = self.held.lock().unwrap_or_else(|e| e.into_inner());
+                // (What the jobs at work are still to take: their reckoning less what they hold,
+                // by the committed memory: Windows trims the working set of a process under
+                // pressure, 2026-12-10's cold run 3.7 GiB resident of 9.9 committed.)
+                let held = private_mib();
+                self.peak.fetch_max(held, Ordering::Relaxed);
+                let growth = h.0.saturating_sub(held.saturating_sub(self.base));
+                let room = avail_mib().saturating_sub(KEEP_FREE_MIB).saturating_sub(growth);
+                let (big, small) = (job_mib(size(e.0)), job_mib(size(e.1 - 1)));
+                let pick = if h.1 == 0 || big <= room {
+                    let i = e.0;
+                    e.0 += 1;
+                    Some((i, big))
+                } else if small <= room {
+                    e.1 -= 1;
+                    self.small_first.fetch_add(1, Ordering::Relaxed);
+                    Some((e.1, small))
+                } else {
+                    None
+                };
+                if let Some((i, mib)) = pick {
+                    h.0 += mib;
+                    h.1 += 1;
+                    return Some((i, mib));
+                }
+            }
+            if !waited {
+                waited = true;
+                self.waits.fetch_add(1, Ordering::Relaxed);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn end(&self, mib: u64) {
+        let mut h = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        h.0 = h.0.saturating_sub(mib);
+        h.1 = h.1.saturating_sub(1);
+    }
+
+    /// The jobs at work and their reckoning, for the 10-second lines.
+    fn held_line(&self) -> String {
+        let h = *self.held.lock().unwrap_or_else(|e| e.into_inner());
+        format!("; {} at work, reckoned {} MiB, {} MiB free", h.1, h.0, avail_mib())
+    }
+
+    fn summary(&self) -> String {
+        format!(
+            "committed {} MiB when the jobs began, at most {} MiB while they ran (the working set's peak {} MiB); a worker waited for memory {} times, a small job taken first {} times",
+            self.base,
+            self.peak.load(Ordering::Relaxed).max(private_mib()),
+            peak_ws_mib(),
+            self.waits.load(Ordering::Relaxed),
+            self.small_first.load(Ordering::Relaxed)
+        )
+    }
+}
+
+/// The physical memory free now (MiB).
+fn avail_mib() -> u64 {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: `m` is a MEMORYSTATUSEX with its length set, as the call asks.
+    if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 { u64::MAX >> 1 } else { m.ullAvailPhys >> 20 }
+}
+
+/// This process's memory counters.
+fn mem_counters() -> windows_sys::Win32::System::ProcessStatus::PROCESS_MEMORY_COUNTERS_EX {
+    use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut c: PROCESS_MEMORY_COUNTERS_EX = unsafe { std::mem::zeroed() };
+    c.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+    // SAFETY: `c` is a PROCESS_MEMORY_COUNTERS_EX with its size set (the call takes it as the
+    // shorter form it begins with); the pseudo handle needs no close.
+    unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut c as *mut PROCESS_MEMORY_COUNTERS_EX as *mut PROCESS_MEMORY_COUNTERS, c.cb) };
+    c
+}
+
+/// This process's committed private memory now (MiB).
+fn private_mib() -> u64 {
+    mem_counters().PrivateUsage as u64 >> 20
+}
+
+/// This process's working set's peak so far (MiB).
+fn peak_ws_mib() -> u64 {
+    mem_counters().PeakWorkingSetSize as u64 >> 20
 }
 
 /// The compute part: each program's general form into the store; the forms made, for the check.
@@ -220,7 +574,7 @@ fn prepare_compute(f: &::native::exec::PipeFactory, store: &::native::store::Sto
         let (st, co, re, _) = store.counts();
         format!("{begun} of {} compute programs begun in {secs:.0} s: {} noted done before, {} built ({st} pipelines from the store, {co} compiled, {re} refused), {} failed", progs.len(), skipped.load(Ordering::Relaxed), built.load(Ordering::Relaxed), failed.load(Ordering::Relaxed))
     };
-    on_workers(progs.len(), threads, &line, &|i| {
+    on_workers(progs.len(), threads, &|i| progs[i].words.len(), &line, &|i| {
         let p = &progs[i];
         let mut k = base;
         k.words(&p.words);
@@ -472,7 +826,7 @@ fn prepare_gfx(f: &::native::exec::PipeFactory, store: &::native::store::Store, 
         let (st, co, re, _) = store.counts();
         format!("{begun} of {} graphics libraries begun in {secs:.0} s: {} noted done before, {} built, {} failed (all kinds so far: {st} from the store, {co} compiled, {re} refused)", jobs.len(), skipped.load(Ordering::Relaxed), built.load(Ordering::Relaxed), failed.load(Ordering::Relaxed))
     };
-    on_workers(jobs.len(), threads, &line, &|j| {
+    on_workers(jobs.len(), threads, &|j| stages[jobs[j].0].words.len(), &line, &|j| {
         let (i, k) = jobs[j];
         let s = &stages[i];
         let mut mk = base;

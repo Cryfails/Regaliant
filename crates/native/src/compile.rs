@@ -171,6 +171,18 @@ pub fn lod_stats_on() -> bool {
     *ON.get_or_init(|| std::env::var("DS_NATIVE_LOD_STATS").ok().as_deref() != Some("0"))
 }
 
+/// Whether the device made takes fragment barycentrics (`Gpu::new` sets it; true until a device
+/// is made, the offline tools' form). A device without them (Intel's Arc A580 in main's issue
+/// #58) refused every pixel program declaring them: their per-vertex reads then take the
+/// interpolated inputs, a stand-in (NATIVE-HARDWARE.md 2; main drew them through a generated
+/// geometry stage).
+static BARYCENTRIC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Sets whether the device takes fragment barycentrics (`BARYCENTRIC`).
+pub fn set_barycentric(on: bool) {
+    BARYCENTRIC.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// The native binding model's spec of a stage before any program's facts:
 /// structured control flow, registers as variables, buffers by device
 /// address, the SGPR data's offset in the push constants, no write marks or
@@ -184,7 +196,7 @@ pub fn native_spec_plain(stage: Stage) -> Spec {
         wave64: true,
         ps_input_addr: 0,
         ps_inputs: Vec::new(),
-        barycentric: true,
+        barycentric: BARYCENTRIC.load(std::sync::atomic::Ordering::Relaxed),
         bary_gs: false,
         mrt: [MrtSpec::default(); 8],
         cs_local_size: [1, 1, 1],

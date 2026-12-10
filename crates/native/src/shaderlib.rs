@@ -323,6 +323,40 @@ pub struct Bundle {
     pub programs: Vec<Program>,
 }
 
+/// [`read_game`] through another reader of the game's files than a folder (the runtime's game: a
+/// folder or the player's archive): `list(dir)` a folder's entries (name, whether a folder),
+/// `read(path)` a file, paths relative to the game's root with '/' between.
+pub fn read_game_with(list: &dyn Fn(&str) -> Vec<(String, bool)>, read: &dyn Fn(&str) -> Result<Vec<u8>, String>) -> (Vec<Bundle>, Vec<(String, String)>) {
+    fn walk_with(list: &dyn Fn(&str) -> Vec<(String, bool)>, dir: &str, out: &mut Vec<String>) {
+        for (name, is_dir) in list(dir) {
+            let p = format!("{dir}/{name}");
+            if is_dir {
+                walk_with(list, &p, out);
+            } else {
+                out.push(p);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut bad = Vec::new();
+    for (rel, origin) in ROOTS {
+        let mut files = Vec::new();
+        walk_with(list, rel, &mut files);
+        files.sort();
+        for path in files {
+            let name = path.rsplit('/').next().unwrap_or("");
+            if !name.to_ascii_lowercase().ends_with(".csdr") || name.contains("_trinity") {
+                continue;
+            }
+            match read(&path).and_then(|b| read_bundle(&b)) {
+                Ok(programs) => out.push(Bundle { path, origin, programs }),
+                Err(e) => bad.push((path, e)),
+            }
+        }
+    }
+    (out, bad)
+}
+
 /// Every `.csdr` file under the game's shader roots, `_trinity` (PS5 Pro)
 /// copies left out, in a stable order. Files that do not read are returned
 /// as (path, error).
@@ -364,6 +398,13 @@ pub fn read_executable(root: &std::path::Path) -> Result<Bundle, String> {
             (b.get(..4) == Some(b"\x7fELF".as_slice())).then(|| (rel.to_string(), b))
         })
         .ok_or("no plain executable (decrypted/eboot.bin)")?;
+    executable_bundle(&path, &b)
+}
+
+/// [`read_executable`] for an executable already read (`path` its name in the game's files):
+/// a plain ELF.
+pub fn executable_bundle(path: &str, b: &[u8]) -> Result<Bundle, String> {
+    let path = path.to_string();
     let bad = |what: &str| format!("{path}: {what}");
     // The loaded segments (file offset, address, file size) and the dynamic table.
     let phoff = rd64(&b, 0x20).ok_or_else(|| bad("no program headers"))? as usize;

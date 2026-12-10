@@ -78,14 +78,21 @@ pub fn clear_cache_pointer(user: &Path) -> std::io::Result<()> {
 /// build's runtime, `GAME_EXE_DEV`, `GAME_EXE`).
 pub const GAME_EXE: &str = "regaliant.exe";
 pub const GAME_EXE_DEV: &str = "dsport.exe";
+/// The native line's run copy of the runtime (`local-data\bin\dsnative.exe`, its runs' own name):
+/// a launcher copied beside it starts it, the line's launcher tests.
+pub const GAME_EXE_NATIVE: &str = "dsnative.exe";
 pub const LAUNCHER_EXE: &str = "regaliant-launcher.exe";
 
 /// The runtime in the folder `dir` (the launcher's): `GAME_EXE`, or in a development build's
 /// output folder `GAME_EXE_DEV`.
 pub fn game_exe_in(dir: &Path) -> PathBuf {
     let shipped = dir.join(GAME_EXE);
-    if !shipped.exists() && dir.join(GAME_EXE_DEV).exists() {
-        return dir.join(GAME_EXE_DEV);
+    if !shipped.exists() {
+        for dev in [GAME_EXE_DEV, GAME_EXE_NATIVE] {
+            if dir.join(dev).exists() {
+                return dir.join(dev);
+            }
+        }
     }
     shipped
 }

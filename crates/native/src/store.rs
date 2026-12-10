@@ -340,6 +340,8 @@ const S_BLOCKS: usize = 15;
 const S_IMPORTED: usize = 16;
 const S_OPEN_MS: usize = 17;
 const S_IO_NS: usize = 18;
+/// Pipelines left out: their compile crashed this driver before (`set_crash_lists`).
+const S_LEFT_OUT: usize = 19;
 
 /// Stores opened in this process (`Store::id`: a thread's read handles are its store's).
 static OPENED: AtomicU64 = AtomicU64::new(0);
@@ -375,7 +377,7 @@ pub struct Store {
     /// ns reading the data back and writing it; records that did not read; records dropped at the
     /// start; records and bytes of packs at the start; blocks; files of the first form imported;
     /// ms opening the store].
-    stats: [AtomicU64; 19],
+    stats: [AtomicU64; 20],
     /// What the runtime logs (`take_notes`): blocks stored, refusals, write failures, the
     /// compaction.
     notes: Mutex<Vec<String>>,
@@ -916,6 +918,12 @@ impl Store {
     pub fn make(&self, d: &ash::Device, kind: char, key: u64, create: &dyn Fn(vk::PipelineCache, vk::PipelineCreateFlags) -> Result<vk::Pipeline, vk::Result>) -> Result<(vk::Pipeline, Made), vk::Result> {
         let t0 = Instant::now();
         let k = (kind as u8, key);
+        if crashed_before(k) {
+            if self.stats[S_LEFT_OUT].fetch_add(1, Ordering::Relaxed) < 8 {
+                self.note(format!("the pipeline store: {kind}{key:016x} left out: its compile crashed this graphics driver before (crashed.txt)"));
+            }
+            return Err(vk::Result::ERROR_UNKNOWN);
+        }
         let entry = self.map.read().unwrap_or_else(|e| e.into_inner()).get(&k).copied();
         let file = entry.and_then(|e| self.read_rec(e.loc)).unwrap_or_default();
         // (Taken out of the thread's slot while in use: `create` could make another pipeline.)
@@ -933,7 +941,7 @@ impl Store {
             match unsafe { d.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default().flags(cflags).initial_data(&dec.data), None) } {
                 Ok(cache) => {
                     let flags = if self.ask { vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED } else { vk::PipelineCreateFlags::empty() };
-                    let r = create(cache, flags);
+                    let (r, stepped) = with_crumb(k, || create(cache, flags));
                     let took = t.elapsed();
                     match r {
                         Ok(p) if self.ask || took < SLOW => {
@@ -949,9 +957,12 @@ impl Store {
                             return Ok((p, Made::Stored));
                         }
                         Ok(p) => {
-                            // (Compiled although its data was given: the data read back and kept.)
+                            // (Compiled although its data was given: the data read back and kept,
+                            // unless a debug break was stepped over in the compile.)
                             DATA.with(|b| *b.borrow_mut() = dec);
-                            self.keep(d, cache, k);
+                            if !stepped {
+                                self.keep(d, cache, k);
+                            }
                             unsafe { d.destroy_pipeline_cache(cache, None) };
                             self.add2(S_REFUSED, t0.elapsed());
                             return Ok((p, Made::Refused));
@@ -977,10 +988,12 @@ impl Store {
         DATA.with(|b| *b.borrow_mut() = dec);
         let t = Instant::now();
         let cache = unsafe { d.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default().flags(cflags), None) }.unwrap_or(vk::PipelineCache::null());
-        let r = create(cache, vk::PipelineCreateFlags::empty());
+        let (r, stepped) = with_crumb(k, || create(cache, vk::PipelineCreateFlags::empty()));
         let took = t.elapsed();
         if cache != vk::PipelineCache::null() {
-            if r.is_ok() {
+            // (Not after a debug break stepped over in the compile: its result is not trusted
+            // beyond this session.)
+            if r.is_ok() && !stepped {
                 self.keep(d, cache, k);
             }
             unsafe { d.destroy_pipeline_cache(cache, None) };
@@ -1062,6 +1075,135 @@ pub fn wanted() -> bool {
 /// `gpu::Gpu::new`): the driver's own cache is turned off for it where the driver lets it be.
 /// Tools' devices keep it.
 static DEVICE_FOR_STORE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+// The driver compiler's crashes (2026-12-10, NATIVE-HARDWARE.md 8). Players' cards crashed in
+// their drivers' compilers on some of main's pipelines (issues #5, #11 and #23: AMD's and NVIDIA's,
+// 88 crashes on one PC): a pipeline whose compile crashes a driver crashes every session that
+// makes it, the preparation's attempts included. Every pipeline of native's is made through
+// `Store::make`, which names the one this thread has the driver compile (`crumb`, for the
+// runtime's fault handler); a fault inside the driver then becomes a suspect (`note_crash_suspect`,
+// at its first chance: the driver's own handlers may still take it), the fatal report confirms
+// it (`note_crash`), a clean end drops this process's suspects (`clear_crash_suspects`), and a
+// session that ended neither way left them for the next one to confirm (`set_crash_lists`). A
+// listed pipeline is not made again under that driver (its draw or dispatch goes without it):
+// one session ends, not every session. The idea is main's (its compiler-crash list); the code
+// is native's own.
+
+thread_local! {
+    /// The pipeline this thread has the driver compile in `make`: (kind, key).
+    static CRUMB: std::cell::Cell<Option<(u8, u64)>> = const { std::cell::Cell::new(None) };
+    /// A debug break stepped over in this thread's compile (`note_stepped_break`).
+    static STEPPED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The crash lists' folder and this device's driver (its version and pipeline cache id), and
+/// the pipelines listed for that driver (`set_crash_lists`).
+static CRASH_LISTS: std::sync::OnceLock<(PathBuf, String, HashSet<(u8, u64)>)> = std::sync::OnceLock::new();
+
+/// The crash list (`crashed.txt`: `<kind><key> <driver> <what>`) and the suspects
+/// (`crash-suspect.txt`: `pid=<pid> <kind><key> <driver>`) in `dir`, for `driver`: the suspects
+/// other processes left (sessions that ended neither cleanly nor by their fatal report) confirmed
+/// first. A line for the log.
+pub fn set_crash_lists(dir: &Path, driver: &str) -> String {
+    let mine = format!("pid={} ", std::process::id());
+    let sp = dir.join("crash-suspect.txt");
+    let cp = dir.join("crashed.txt");
+    let mut confirmed = 0;
+    if let Ok(t) = std::fs::read_to_string(&sp) {
+        let (left, kept): (Vec<&str>, Vec<&str>) = t.lines().filter(|l| !l.trim().is_empty()).partition(|l| !l.starts_with(&mine));
+        for l in &left {
+            if let Some(rest) = l.split_once(' ').map(|x| x.1) {
+                append_line(&cp, &format!("{rest} (a suspect its session left)"));
+                confirmed += 1;
+            }
+        }
+        let rest: String = kept.iter().map(|l| format!("{l}\n")).collect();
+        let _ = if rest.is_empty() { std::fs::remove_file(&sp) } else { std::fs::write(&sp, rest) };
+    }
+    let mut set = HashSet::new();
+    if let Ok(t) = std::fs::read_to_string(&cp) {
+        for l in t.lines() {
+            let mut w = l.split_whitespace();
+            let (Some(k), Some(d)) = (w.next(), w.next()) else { continue };
+            if d != driver || k.len() != 17 {
+                continue;
+            }
+            if let Ok(key) = u64::from_str_radix(&k[1..], 16) {
+                set.insert((k.as_bytes()[0], key));
+            }
+        }
+    }
+    let n = set.len();
+    let _ = CRASH_LISTS.set((dir.to_path_buf(), driver.to_string(), set));
+    format!("{n} pipelines whose compile crashed this driver are left out (crashed.txt){}", if confirmed > 0 { format!(", {confirmed} of them suspects the last session left") } else { String::new() })
+}
+
+/// What this thread has the driver compile, for the fault handler: `<kind><key>`.
+pub fn crumb() -> Option<String> {
+    CRUMB.try_with(|c| c.get()).ok().flatten().map(|(k, key)| format!("native pipeline {}{key:016x}", k as char))
+}
+
+fn crash_line() -> Option<String> {
+    let (k, key) = CRUMB.try_with(|c| c.get()).ok().flatten()?;
+    let (_, driver, _) = CRASH_LISTS.get()?;
+    Some(format!("{}{key:016x} {driver}", k as char))
+}
+
+fn append_line(path: &Path, line: &str) {
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+/// A fault inside the driver at its first chance while this thread compiles (`crumb`).
+pub fn note_crash_suspect() {
+    if let (Some(line), Some((dir, _, _))) = (crash_line(), CRASH_LISTS.get()) {
+        append_line(&dir.join("crash-suspect.txt"), &format!("pid={} {line}", std::process::id()));
+    }
+}
+
+/// The fatal report of a fault inside the driver while this thread compiled: listed.
+pub fn note_crash() {
+    if let (Some(line), Some((dir, _, _))) = (crash_line(), CRASH_LISTS.get()) {
+        append_line(&dir.join("crashed.txt"), &line);
+    }
+}
+
+/// A clean end (or a stop asked for): this process's suspects were faults the driver took.
+pub fn clear_crash_suspects() {
+    let Some((dir, _, _)) = CRASH_LISTS.get() else { return };
+    let sp = dir.join("crash-suspect.txt");
+    let Ok(t) = std::fs::read_to_string(&sp) else { return };
+    let mine = format!("pid={} ", std::process::id());
+    let rest: String = t.lines().filter(|l| !l.starts_with(&mine) && !l.trim().is_empty()).map(|l| format!("{l}\n")).collect();
+    let _ = if rest.is_empty() { std::fs::remove_file(&sp) } else { std::fs::write(&sp, rest) };
+}
+
+/// A debug break inside the driver while this thread compiles (NVIDIA's compiler breaks when a
+/// debugger is attached, and the runtime's host is one: main's issue #5): true for the first in
+/// the compile (the fault handler steps over it, as without a debugger), whose data is then not
+/// kept; false for another, or outside a compile.
+pub fn note_stepped_break() -> bool {
+    if CRUMB.try_with(|c| c.get()).ok().flatten().is_none() {
+        return false;
+    }
+    STEPPED.try_with(|s| !s.replace(true)).unwrap_or(false)
+}
+
+/// Whether `k`'s compile crashed this driver before.
+fn crashed_before(k: (u8, u64)) -> bool {
+    CRASH_LISTS.get().is_some_and(|(_, _, set)| set.contains(&k))
+}
+
+/// `create` with this thread's crumb naming `k`: whether a debug break was stepped over in it.
+fn with_crumb<T>(k: (u8, u64), create: impl FnOnce() -> T) -> (T, bool) {
+    let _ = CRUMB.try_with(|c| c.set(Some(k)));
+    let _ = STEPPED.try_with(|s| s.set(false));
+    let r = create();
+    let _ = CRUMB.try_with(|c| c.set(None));
+    (r, STEPPED.try_with(|s| s.replace(false)).unwrap_or(false))
+}
 
 pub fn set_device_for_store() {
     DEVICE_FOR_STORE.store(true, Ordering::Relaxed);
@@ -1207,5 +1349,33 @@ mod tests {
         let mut c = Key::new(b"c");
         c.words(&[1, 2, 3]);
         assert_eq!(a.get(), c.get());
+    }
+
+    /// The driver compiler's crash lists: a suspect another process left is confirmed at the
+    /// opening, a listed pipeline of this driver is not made (its `create` never called), one of
+    /// another driver is, a crumb names the compile in progress, and a clean end drops this
+    /// process's suspects.
+    #[test]
+    fn crash_lists() {
+        let dir = test_dir("crashes");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("crashed.txt"), "c00000000000000aa drv-a\ng00000000000000bb drv-b\n").unwrap();
+        std::fs::write(dir.join("crash-suspect.txt"), "pid=4294967295 c00000000000000cc drv-a\n").unwrap();
+        let said = set_crash_lists(&dir, "drv-a");
+        assert!(said.starts_with("2 pipelines"), "{said}");
+        assert!(!dir.join("crash-suspect.txt").exists());
+        assert!(crashed_before((b'c', 0xaa)) && crashed_before((b'c', 0xcc)) && !crashed_before((b'g', 0xbb)));
+        let (r, stepped) = with_crumb((b'g', 0xbb), || {
+            assert_eq!(crumb().as_deref(), Some("native pipeline g00000000000000bb"));
+            note_crash_suspect();
+            note_stepped_break()
+        });
+        assert!(r && stepped);
+        assert_eq!(crumb(), None);
+        let t = std::fs::read_to_string(dir.join("crash-suspect.txt")).unwrap();
+        assert_eq!(t.trim(), format!("pid={} g00000000000000bb drv-a", std::process::id()));
+        clear_crash_suspects();
+        assert!(!dir.join("crash-suspect.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

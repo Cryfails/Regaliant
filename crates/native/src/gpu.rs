@@ -251,6 +251,9 @@ pub fn fallback_on() -> bool {
 /// census's overlaps (`DS_NATIVE_VIEW_CENSUS`, the runtime's `native_rt::images`).
 pub static DRIVER_CALLS: [[std::sync::atomic::AtomicU64; 2]; 4] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 4];
 
+/// What the pipeline store's crash lists held at its opening (`Gpu::open_store`), for the log.
+pub static CRASH_SAID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
 /// `f` counted in `DRIVER_CALLS` as kind `k`.
 #[inline]
 pub fn driver_call<T>(k: usize, f: impl FnOnce() -> T) -> T {
@@ -1424,8 +1427,19 @@ fn pick_device(instance: &ash::Instance, pdevs: &[vk::PhysicalDevice]) -> (Optio
         };
         let rank = (!layer as u32) * 16 + (sparse as u32) * 8 + ty;
         let name = pr.device_name_as_c_str().map(|c| c.to_string_lossy().into_owned()).unwrap_or_default();
-        let state = if lacks.is_empty() { if sparse { "usable".to_string() } else { "usable, without sparse buffers".to_string() } } else { format!("lacks {}", lacks.join(", ")) };
-        report.push(format!("{i} {name} ({:?}, driver {:?}{}, Vulkan {}.{}): {state}", pr.device_type, drv.driver_id, if layer { ", a layer over another API" } else { "" }, vk::api_version_major(pr.api_version), vk::api_version_minor(pr.api_version)));
+        let state = if lacks.is_empty() { if sparse { "usable".to_string() } else { "usable, without sparse buffers (the executor's mirror needs them)".to_string() } } else { format!("lacks {}", lacks.join(", ")) };
+        // (The limits the executor's sparse mirror meets, `Gpu::mirror`: its span is 96 GiB of
+        // one buffer; main's 32 GiB mirror ran on players' NVIDIA and AMD cards, Intel's are
+        // unknown: NATIVE-HARDWARE.md 3. In the log, so a player's shows them.)
+        let limits = if pr.api_version >= vk::API_VERSION_1_3 {
+            let mut m4 = vk::PhysicalDeviceMaintenance4Properties::default();
+            let mut pp = vk::PhysicalDeviceProperties2::default().push_next(&mut m4);
+            unsafe { instance.get_physical_device_properties2(p, &mut pp) };
+            format!(", sparse address space {} GiB, largest buffer {} GiB", pr.limits.sparse_address_space_size >> 30, m4.max_buffer_size >> 30)
+        } else {
+            String::new()
+        };
+        report.push(format!("{i} {name} ({:?}, driver {:?}{}, Vulkan {}.{}{limits}): {state}", pr.device_type, drv.driver_id, if layer { ", a layer over another API" } else { "" }, vk::api_version_major(pr.api_version), vk::api_version_minor(pr.api_version)));
         if lacks.is_empty() && best.is_none_or(|b| rank > b.0) {
             best = Some((rank, p));
         }
@@ -1575,9 +1589,12 @@ pub fn decl() -> &'static Decl {
 /// and 40 series; on RTX 50 cards (drivers 621.24 and 621.35) the game's first tunnel was drawn
 /// black until main took the portable modes there and declared maximal reconvergence and the NaN
 /// rules (its issues #4 and #6, 2026-11-23 to 25). Native's were seen on an RTX 4090 alone.
-/// AMD's and Intel's designs are not checked.
+/// AMD's and Intel's designs are not checked, nor NVIDIA's before Turing (Pascal, Volta and
+/// Maxwell, device ids below 0x1e00: no player of main's saw them draw right with these modes,
+/// its issue #34's cards could not start then; 2026-12-10, NATIVE-HARDWARE.md 4): those take
+/// the portable modes. Turing's ids begin at 0x1e00, its GTX 16 cards' among them.
 pub fn lanes_seen_right(vendor: u32, device: u32) -> bool {
-    vendor == 0x10de && device < 0x2b80
+    vendor == 0x10de && (0x1e00..0x2b80).contains(&device)
 }
 
 /// `Decl` for device `p`.
@@ -1821,10 +1838,17 @@ impl Gpu {
         let has_ext = |n: &std::ffi::CStr| exts.iter().any(|e| e.extension_name_as_c_str().is_ok_and(|x| x == n));
         let mut ext_names: Vec<*const std::ffi::c_char> = Vec::new();
         let mut bary = vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR::default().fragment_shader_barycentric(true);
-        let want_bary = has_ext(ash::khr::fragment_shader_barycentric::NAME);
+        let want_bary = has_ext(ash::khr::fragment_shader_barycentric::NAME) && {
+            let mut f = vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR::default();
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f);
+            unsafe { instance.get_physical_device_features2(pick, &mut f2) };
+            f.fragment_shader_barycentric == vk::TRUE
+        };
         if want_bary {
             ext_names.push(ash::khr::fragment_shader_barycentric::NAME.as_ptr());
         }
+        // (The pixel programs declare them only where the device takes them.)
+        crate::compile::set_barycentric(want_bary);
         let want_part = has_ext(ash::nv::shader_subgroup_partitioned::NAME);
         if want_part {
             ext_names.push(ash::nv::shader_subgroup_partitioned::NAME.as_ptr());
@@ -2673,7 +2697,11 @@ impl Gpu {
         // the data written back was refused again by the plain driver, so the next preparation
         // compiled every program anew, NATIVE-FINDINGS.md 2026-12-08 afternoon.)
         let ro = std::env::var("DS_NATIVE_STORE_READONLY").ok().as_deref() == Some("1");
-        self.store = crate::store::Store::open(dir, self.cache_control, ro, budget);
+        self.store = crate::store::Store::open(dir.clone(), self.cache_control, ro, budget);
+        // (The driver compiler's crash lists beside it, `store::set_crash_lists`.)
+        if self.store.is_some() {
+            let _ = CRASH_SAID.set(crate::store::set_crash_lists(&dir, &self.driver_id));
+        }
         self.store.is_some()
     }
 
@@ -3161,6 +3189,11 @@ mod decl_tests {
     #[test]
     fn the_lane_modes_only_where_seen_right() {
         assert!(super::lanes_seen_right(0x10de, 0x2684));
+        // (Turing's first id and a GTX 16 card's; Pascal's GTX 1080 Ti and Maxwell's GTX 970.)
+        assert!(super::lanes_seen_right(0x10de, 0x1e04));
+        assert!(super::lanes_seen_right(0x10de, 0x2184));
+        assert!(!super::lanes_seen_right(0x10de, 0x1b06));
+        assert!(!super::lanes_seen_right(0x10de, 0x13c2));
         assert!(!super::lanes_seen_right(0x10de, 0x2b85));
         assert!(!super::lanes_seen_right(0x10de, 0x2c02));
         assert!(!super::lanes_seen_right(0x1002, 0x744c));

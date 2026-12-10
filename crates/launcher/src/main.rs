@@ -219,6 +219,27 @@ fn open_logs(app: &App) {
     }
 }
 
+/// Whether the game runs on the native renderer (the default since 2026-12-10, the user: it
+/// replaces main's in this line), unless `DS_RENDERER=main` is asked for in the launcher's
+/// environment or the player's diagnostics.txt, as the game decides it (`dsport`'s
+/// `main_renderer`). Its shaders are prepared by `dsport --native-prepare` (`shaders`).
+pub fn native_renderer() -> bool {
+    let main = |v: &str| v.trim().eq_ignore_ascii_case("main");
+    if let Ok(v) = std::env::var("DS_RENDERER") {
+        return !main(&v);
+    }
+    let file = dsconfig::paths::Paths::current().diagnostics_file().and_then(|f| std::fs::read(f).ok()).map(|b| {
+        // (As the game reads it: UTF-16 with a byte-order mark, else UTF-8.)
+        if b.starts_with(&[0xFF, 0xFE]) {
+            String::from_utf16_lossy(&b[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<u16>>())
+        } else {
+            String::from_utf8_lossy(&b).into_owned()
+        }
+    });
+    let asked_main = file.is_some_and(|t| t.lines().map(|l| l.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')).filter(|l| !l.starts_with('#')).any(|l| l.split_once('=').is_some_and(|(k, v)| k.trim() == "DS_RENDERER" && main(v))));
+    !asked_main
+}
+
 /// Starts the game (the launcher minimized while it runs; it comes back when the game exits).
 pub fn start_game(app: &mut App) {
     if app.running.is_some() {

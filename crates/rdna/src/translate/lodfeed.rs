@@ -14,11 +14,28 @@
 //! by the subgroup's lanes together). One kernel ([`lod_resolve_kernel`]) at the packet turns the buffer into the game's entries and
 //! resets it.
 //!
-//! What native does and does not do (owner standard G268): the level is the card's own level selection, never a copy of AMD's LOD
-//! hardware. An implicit-LOD sample without bias asks the card (`OpImageQueryLod`, Vulkan "LOD Query"); a biased or explicit-LOD sample
-//! follows the Vulkan "LOD Operation" and "Image Level(s) Selection" chain with the values the engine itself gave the sampler and the
-//! view; a gradient sample is shader math that would copy the hardware's footprint formula and is a named refusal
-//! ([`name::GRADIENT`]). What no source defines stays a named refusal, never a zero.
+//! What native does (owner standard G268, G391: no refusal for want of a console; the counters steer streaming, so each sample form gets the
+//! engine's own estimate, named `lod_stats_estimate:<form>` in the census, [`estimate`]): the level counted is the absolute level Vulkan
+//! selects for the read the engine emits, `levelBase` of the view included (RDNA2 ISA Table 45: BASE_LEVEL is "largest mip level in the
+//! resource view", an index of the resource's own levels, and the game reads the entry's level as such, eboot 0xac5c23).
+//!
+//! * implicit LOD in a pixel stage, no bias: the card's own `OpImageQueryLod` (Vulkan "LOD Query"), its floor, plus `levelBase`;
+//! * bias, explicit LOD, level zero: the Vulkan "LOD Operation" and "Image Level(s) Selection" chain with the values the engine gave the
+//!   sampler and the view, plus `levelBase`;
+//! * explicit gradients (`_d`, `_cd`): the same chain from the Vulkan "Scale Factor" lower bound, `rho = max(rho_x, rho_y)`, the larger
+//!   axis length, never the hardware's footprint (an estimate: Vulkan lets the device pick any scale factor between that and
+//!   `sqrt(2)` times the sum of the two); it only feeds a streaming hint;
+//! * `_cl` (RDNA2 ISA Table 44: "Clamp the computed LOD to be no larger than this value"): the computed LOD is clamped by the operand;
+//! * a compare sample counts as the plain sample (`OpImageQueryLod` with the view);
+//! * gather, a multisampled image and an implicit LOD outside the pixel stage: `levelBase` (Vulkan: a gather reads the base level; an
+//!   implicit LOD has no derivatives outside a fragment shader);
+//! * load, store, atomic: their level operand (`image_load_mip`, `image_store_mip`: view relative, clamped to the view's last level), the
+//!   view's base level for the forms without one;
+//! * `image_get_lod` fetches no texel and counts nothing;
+//! * a nearest-mipmap tie (fraction exactly one half) is the device's choice in Vulkan: the estimate takes `floor(d + 0.5)`, one of the two;
+//! * the view's minimum LOD fraction is taken as the float (Vulkan: "minLodFloat preferred, minLodInteger alternative").
+//!
+//! What no source defines stays a named refusal, never a zero ([`name::FLAGS`] for the packet's reserved bits, [`name::LEVEL_15`], ...).
 
 use super::mem::{lod_coord, lod_count_slot};
 use super::{e, ImageDim, Stage, R, T};
@@ -37,7 +54,8 @@ pub const FEED_MIPS_AT: u32 = 0;
 pub const FEED_COUNTS_AT: u32 = FEED_BANKS;
 /// Dword of the first overflow word: bit `b % 32` of word `b / 32` is set when a count slot of bank `b` wrapped past 2^32.
 pub const FEED_OVERFLOW_AT: u32 = FEED_COUNTS_AT + FEED_BANKS * FEED_SLOTS;
-/// Dword of the taint word (bits: [`TAINT_NEAREST_TIE`]).
+/// Dword of the device taint word (bits: [`TAINT_DEVICE`]; no sample form sets one now, the kernel keeps the word for a device-side fact no CPU
+/// rule can name).
 pub const FEED_TAINT_AT: u32 = FEED_OVERFLOW_AT + FEED_BANKS / 32;
 /// Dwords and bytes of the feedback buffer.
 pub const FEED_DWORDS: u32 = FEED_TAINT_AT + 1;
@@ -50,22 +68,26 @@ pub const COUNT_MAX: u32 = 0xFF_FFFF;
 pub const GAME_HEADER_BYTES: u64 = 0x40;
 pub const GAME_ENTRY_BYTES: u64 = 8;
 pub const GAME_BYTES: u64 = GAME_HEADER_BYTES + GAME_ENTRY_BYTES * FEED_BANKS as u64;
-/// The taint bit a lane sets when its sample's level is a tie the sampler's nearest rule leaves to the device
-/// ([`name::NEAREST_TIE`]).
-pub const TAINT_NEAREST_TIE: u32 = 1;
+/// The taint bit a lane would set for a device-side fact that makes the interval's counts unusable ([`name::DEVICE_TAINT`]).
+pub const TAINT_DEVICE: u32 = 1;
 /// The refusal ring entry the resolve kernel appends when the interval is tainted on the device (`extra`: the taint bits).
 pub const CODE_LOD_STATS_TAINT: u32 = 43;
 
 /// Info word of an image resource (dword 0 of its info block; one dword of each entry of an image table from
 /// [`super::lod_info_offset`]): bit 31 counting enabled ([`super::LOD_INFO_ENABLED`]), bits 0..7 the bank, bits 8..11 the view's level
-/// count minus one, bits 12..23 the view's minimum LOD in 1/256 (T# MIN_LOD, 4.8 fixed point).
+/// count minus one, bits 12..23 the view's minimum LOD in 1/256 (T# MIN_LOD, 4.8 fixed point), bits 24..27 the view's base level (T# BASE_LEVEL,
+/// the absolute level the view's level 0 is: the counted level is `base + the view's own`).
 pub const INFO_BANK_MASK: u32 = 0xFF;
 pub const INFO_LEVELS_SHIFT: u32 = 8;
 pub const INFO_MIN_LOD_SHIFT: u32 = 12;
+pub const INFO_BASE_SHIFT: u32 = 24;
+/// The largest level the game's entry holds (15 is "none", eboot 0xac5baf).
+pub const MAX_LEVEL: u32 = 14;
 
-/// The info word of a counted image (see [`INFO_BANK_MASK`]): `levels` is the view's level count (1 to 15), `min_lod` its T# MIN_LOD.
-pub fn info_word(bank: u32, levels: u32, min_lod: u32) -> u32 {
-    super::LOD_INFO_ENABLED | ((min_lod & 0xFFF) << INFO_MIN_LOD_SHIFT) | (((levels.max(1) - 1) & 0xF) << INFO_LEVELS_SHIFT) | (bank & INFO_BANK_MASK)
+/// The info word of a counted image (see [`INFO_BANK_MASK`]): `base` is the view's base level (0 to 15), `levels` the view's level count (1 to
+/// 15), `min_lod` its T# MIN_LOD.
+pub fn info_word(bank: u32, base: u32, levels: u32, min_lod: u32) -> u32 {
+    super::LOD_INFO_ENABLED | ((base & 0xF) << INFO_BASE_SHIFT) | ((min_lod & 0xFFF) << INFO_MIN_LOD_SHIFT) | (((levels.max(1) - 1) & 0xF) << INFO_LEVELS_SHIFT) | (bank & INFO_BANK_MASK)
 }
 
 /// The info block of a sampler resource (dwords 0..3 of its info block): the sampler's LOD bias, minimum and maximum LOD and the
@@ -75,39 +97,53 @@ pub fn sampler_info(bias: f32, min_lod: f32, max_lod: f32, max_bias: f32, neares
     [bias.to_bits(), min_lod.to_bits(), max_lod.to_bits(), (max_bias.abs().to_bits() & 0x7FFF_FFFF) | (u32::from(nearest) << 31)]
 }
 
+/// The estimate labels of the census (owner G391: an estimate is a rule, not a refusal; each is counted where the engine takes one,
+/// `lod_stats_estimate:<form>`). A label is a bit of a `u16` mask.
+pub mod estimate {
+    pub const GRADIENT: u16 = 1 << 0;
+    pub const GATHER: u16 = 1 << 1;
+    pub const COMPARE: u16 = 1 << 2;
+    pub const MSAA: u16 = 1 << 3;
+    pub const GET_LOD: u16 = 1 << 4;
+    pub const LOAD: u16 = 1 << 5;
+    pub const STORE: u16 = 1 << 6;
+    pub const ATOMIC: u16 = 1 << 7;
+    pub const LOD_CLAMP: u16 = 1 << 8;
+    pub const IMPLICIT_OUTSIDE_PIXEL: u16 = 1 << 9;
+    pub const NEAREST_TIE: u16 = 1 << 10;
+    pub const BASE_LEVEL: u16 = 1 << 11;
+    pub const VIEW_MIN_LOD_FRACTION: u16 = 1 << 12;
+    pub const FLAGS: u16 = 1 << 13;
+    /// Every label, in bit order, with its census name.
+    pub const ALL: [(u16, &str); 14] = [
+        (GRADIENT, "lod_stats_estimate:gradient"),
+        (GATHER, "lod_stats_estimate:gather"),
+        (COMPARE, "lod_stats_estimate:compare"),
+        (MSAA, "lod_stats_estimate:msaa"),
+        (GET_LOD, "lod_stats_estimate:get_lod"),
+        (LOAD, "lod_stats_estimate:load"),
+        (STORE, "lod_stats_estimate:store"),
+        (ATOMIC, "lod_stats_estimate:atomic"),
+        (LOD_CLAMP, "lod_stats_estimate:lod_clamp"),
+        (IMPLICIT_OUTSIDE_PIXEL, "lod_stats_estimate:implicit_outside_pixel"),
+        (NEAREST_TIE, "lod_stats_estimate:nearest_tie"),
+        (BASE_LEVEL, "lod_stats_estimate:base_level"),
+        (VIEW_MIN_LOD_FRACTION, "lod_stats_estimate:view_min_lod_fraction"),
+        (FLAGS, "lod_stats_estimate:flags"),
+    ];
+
+    /// The census names of the labels in `mask`, in bit order.
+    pub fn names(mask: u16) -> impl Iterator<Item = &'static str> {
+        ALL.iter().filter(move |(b, _)| mask & b != 0).map(|(_, n)| *n)
+    }
+}
+
 /// Named refusals of this rule. A CPU name is noted by the draw or dispatch that binds the counted T# (the packet then writes
-/// nothing for the interval); a GPU name comes through the refusal ring.
+/// nothing for the interval); a GPU name comes through the refusal ring. What the sample forms are is not here: they are estimates
+/// ([`estimate`]).
 pub mod name {
-    /// The gradient sample forms (`image_sample_d`, `_cd`): the level is the hardware's own footprint math; a shader copy is not native
-    /// and Vulkan leaves the footprint scale factor to the device (Vulkan "Scale Factor": between the larger axis and sqrt(2) times
-    /// the sum), so no shader can know the card's.
-    pub const GRADIENT: &str = "lod_stats_gradient_unproven";
-    /// A gather (`image_gather4*`).
-    pub const GATHER: &str = "lod_stats_gather_unproven";
-    /// A depth comparison sample (`image_sample_c*`, also the emulated comparison on a colour image).
-    pub const COMPARE: &str = "lod_stats_compare_unproven";
-    /// A sample of a multisampled image.
-    pub const MSAA: &str = "lod_stats_msaa_unproven";
-    /// `image_get_lod`.
-    pub const GET_LOD: &str = "lod_stats_get_lod_unproven";
-    /// `image_load*`, `image_store*` and `image_atomic*` on a counted T#.
-    pub const LOAD: &str = "lod_stats_load_unproven";
-    pub const STORE: &str = "lod_stats_store_unproven";
-    pub const ATOMIC: &str = "lod_stats_atomic_unproven";
-    /// A sample with a minimum-LOD clamp operand (`image_sample_cl*`): the translator does not apply it, so the level read is not the guest's.
-    pub const LOD_CLAMP: &str = "lod_stats_lod_clamp_unproven";
-    /// An implicit-LOD sample outside a pixel stage: the translation reads level 0 there, the hardware's quad derivatives are not
-    /// the engine's.
-    pub const IMPLICIT_OUTSIDE_PIXEL: &str = "lod_stats_implicit_outside_pixel_unproven";
-    /// A nearest mipmap mode whose chosen level is a tie (fraction exactly one half): Vulkan leaves `nearest()` to the device there.
-    pub const NEAREST_TIE: &str = "lod_stats_nearest_tie_unproven";
-    /// A counted T# whose BASE_LEVEL is not 0: whether the counter is absolute or relative to the base is in no source.
-    pub const BASE_LEVEL: &str = "lod_stats_base_level_unproven";
-    /// A counted view of 16 or more levels: the game's field holds 0 to 14 and reads 15 as none.
+    /// A counted view whose last level is 15 or more: the game's field holds 0 to 14 and reads 15 as none, so the level cannot be written.
     pub const LEVEL_15: &str = "lod_stats_level_15_unrepresentable";
-    /// A counted T# whose MIN_LOD has a fraction, read through a biased or explicit-LOD sample: Vulkan lets the device take the view's
-    /// minimum LOD as the float or as its integer.
-    pub const VIEW_MIN_LOD_FRACTION: &str = "lod_stats_view_min_lod_fraction_unproven";
     /// A counted T# of an image table entry past the table's first 64 (no info word of its own).
     pub const TABLE_OVERFLOW: &str = "lod_stats_table_overflow_unproven";
     /// A T# or S# the CPU cannot see (a shader wrote it): whether it counts, and with what sampler, is not known.
@@ -115,18 +151,25 @@ pub mod name {
     pub const SSHARP_GPU_RESOLVED: &str = "lod_stats_ssharp_gpu_resolved";
     /// A stage that binds a counted T# was translated without the fixed layout's feedback (a stage of another form).
     pub const FORM_NOT_FIXED: &str = "lod_stats_form_not_fixed";
+    /// A counted T# read by a handled form of a dispatch on a queue that is not the graphics queue: PAL defines GET_LOD_STATS only for the
+    /// graphics engine (`gfx9_plus_merged_f32_me_pm4_packets.h`; the compute engine's header has no such packet), and no source orders the
+    /// counting of an asynchronous queue's dispatch against it, so the interval is named, never counted as exact.
+    pub const OTHER_QUEUE: &str = "lod_stats_other_queue_unordered";
     /// The device does not offer what the feedback needs (`LodOffer`).
     pub const SUBGROUP_NOT_OFFERED: &str = "lod_stats_subgroup_not_offered";
-    /// The packet's interval, reset count, force bit or report bit is not one the source gives a meaning.
+    /// A reserved bit of the packet's flags dword is set (PAL `PM4_ME_GET_LOD_STATS` ordinal 5 names the interval, reset_cnt, reset_force,
+    /// report_and_reset and cache_policy fields; every other bit is reserved and no source gives it a meaning).
     pub const FLAGS: &str = "lod_stats_flags_unproven";
     pub const BUFFER_UNALIGNED: &str = "lod_stats_buffer_unaligned";
     pub const BUFFER_TOO_SMALL: &str = "lod_stats_buffer_too_small";
     pub const BUFFER_UNPLACED: &str = "lod_stats_buffer_unplaced";
     /// The engine made no feedback buffer or resolve kernel, or has no refusal ring to name a device taint.
     pub const UNAVAILABLE: &str = "lod_stats_unavailable";
+    /// The device-side taint word was set: the interval's counts are not usable (no sample form sets it now).
+    pub const DEVICE_TAINT: &str = "lod_stats_device_taint";
 }
 
-/// What a sampling or image instruction is to the LOD feedback.
+/// How a form's level is found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LodForm {
     /// Not an image instruction the counter has a rule for (or no image).
@@ -139,62 +182,97 @@ pub enum LodForm {
     Explicit,
     /// LOD zero (`image_sample_lz`).
     ExplicitZero,
-    /// A named refusal (see [`name`]).
-    Refused(&'static str),
+    /// Explicit gradients (`image_sample_d`, `_cd`): the Vulkan scale factor's larger axis.
+    Gradient,
+    /// The view's base level: a gather, a multisampled image, an implicit LOD outside the pixel stage.
+    BaseLevel,
+    /// The instruction's level operand (`image_load_mip`, `image_store_mip`) or the base level where it has none (load, store, atomic).
+    Operand,
+    /// Reads no texel (`image_get_lod`): counts nothing.
+    Nothing,
 }
 
 impl LodForm {
     /// Whether the translation emits the feedback after this instruction.
     pub fn handled(self) -> bool {
-        matches!(self, LodForm::Implicit | LodForm::ImplicitBias | LodForm::Explicit | LodForm::ExplicitZero)
+        !matches!(self, LodForm::NotImage | LodForm::Nothing)
+    }
+
+    /// Whether the level comes from the Vulkan chain with the sampler's values (bias, explicit LOD, level zero, gradient): the sampler's words are
+    /// then part of the data.
+    pub fn chain(self) -> bool {
+        matches!(self, LodForm::ImplicitBias | LodForm::Explicit | LodForm::ExplicitZero | LodForm::Gradient)
     }
 }
 
-/// The form of instruction `name` in a stage of kind `stage` on an image of the dimension `msaa` says. One table for the translator and
-/// the runtime (which names a counted T# a refused form reads). Cost: a few string tests, once per instruction when a stage is prepared.
-pub fn lod_form(name: &str, stage: Stage, msaa: bool) -> LodForm {
+/// What an instruction is to the LOD feedback: how its level is found, the estimate labels it carries and whether it has a `_cl` operand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LodUse {
+    pub form: LodForm,
+    /// The census labels of this instruction's rule ([`estimate`]).
+    pub labels: u16,
+    /// A `_cl` form (RDNA2 ISA Table 44): the operand clamps the computed LOD from above.
+    pub clamp: bool,
+}
+
+/// The use of instruction `name` in a stage of kind `stage`, on an image `msaa` says is multisampled. The order of the forms is the order the
+/// translation chooses its read (`mem::sample`): gradients, explicit LOD, level zero, a stage without derivatives, bias, implicit. One table for
+/// the translator and the runtime (which names a counted T# a form reads). Cost: a few string tests, once per instruction when a stage is prepared.
+pub fn lod_use(name: &str, stage: Stage, msaa: bool) -> LodUse {
+    let mk = |form, labels, clamp| LodUse { form, labels, clamp };
     if let Some(rest) = name.strip_prefix("image_sample") {
         let mods: Vec<&str> = rest.split('_').filter(|s| !s.is_empty()).collect();
         let has = |m: &str| mods.contains(&m);
-        return if msaa {
-            LodForm::Refused(self::name::MSAA)
-        } else if has("c") {
-            LodForm::Refused(self::name::COMPARE)
-        } else if has("d") || has("cd") {
-            LodForm::Refused(self::name::GRADIENT)
-        } else if has("cl") {
-            LodForm::Refused(self::name::LOD_CLAMP)
+        let clamp = has("cl");
+        let mut labels = 0;
+        if has("c") {
+            labels |= estimate::COMPARE;
+        }
+        if clamp {
+            labels |= estimate::LOD_CLAMP;
+        }
+        if msaa {
+            return mk(LodForm::BaseLevel, labels | estimate::MSAA, clamp);
+        }
+        return if has("d") || has("cd") {
+            mk(LodForm::Gradient, labels | estimate::GRADIENT, clamp)
         } else if has("l") {
-            LodForm::Explicit
+            mk(LodForm::Explicit, labels, clamp)
         } else if has("lz") {
-            LodForm::ExplicitZero
+            mk(LodForm::ExplicitZero, labels, clamp)
         } else if stage != Stage::Fragment {
-            LodForm::Refused(self::name::IMPLICIT_OUTSIDE_PIXEL)
+            mk(LodForm::BaseLevel, labels | estimate::IMPLICIT_OUTSIDE_PIXEL, clamp)
         } else if has("b") {
-            LodForm::ImplicitBias
+            mk(LodForm::ImplicitBias, labels, clamp)
         } else {
-            LodForm::Implicit
+            mk(LodForm::Implicit, labels, clamp)
         };
     }
     if name.starts_with("image_gather4") {
-        return LodForm::Refused(self::name::GATHER);
+        let c = if name.split('_').any(|m| m == "c") { estimate::COMPARE } else { 0 };
+        return mk(LodForm::BaseLevel, estimate::GATHER | c, false);
     }
     if name == "image_get_lod" {
-        return LodForm::Refused(self::name::GET_LOD);
+        return mk(LodForm::Nothing, estimate::GET_LOD, false);
     }
     if name.starts_with("image_load") {
-        return LodForm::Refused(self::name::LOAD);
+        return mk(LodForm::Operand, estimate::LOAD, false);
     }
     if name.starts_with("image_store") {
-        return LodForm::Refused(self::name::STORE);
+        return mk(LodForm::Operand, estimate::STORE, false);
     }
     if name.starts_with("image_atomic") {
-        return LodForm::Refused(self::name::ATOMIC);
+        return mk(LodForm::Operand, estimate::ATOMIC, false);
     }
-    LodForm::NotImage
+    mk(LodForm::NotImage, 0, false)
 }
 
-/// Whether the translation of this code carries the feedback: some instruction is a handled form.
+/// The form of instruction `name` (see [`lod_use`]).
+pub fn lod_form(name: &str, stage: Stage, msaa: bool) -> LodForm {
+    lod_use(name, stage, msaa).form
+}
+
+/// Whether the translation of this code carries the feedback: some instruction is a form that counts.
 pub fn has_handled_form(code: &[Inst], stage: Stage) -> bool {
     code.iter().any(|i| i.name().is_some_and(|n| lod_form(n, stage, false).handled()))
 }
@@ -221,6 +299,17 @@ impl LodOffer {
         let k = stage_kind(stage);
         self.addresses && self.subgroup_ops && self.subgroup_stages[k] && self.stores[k]
     }
+
+    /// The offer of each stage kind (vertex, fragment, compute): what [`LodOffer::of`] answers, as the engine's modes hold it.
+    pub fn stages(&self) -> [bool; 3] {
+        [Stage::Vertex, Stage::Fragment, Stage::Compute].map(|s| self.of(s))
+    }
+
+    /// The offer that answers `of` as `stages` says for each stage kind and nothing else (the device's raw facts are not kept: only what
+    /// they offer to each stage kind decides the translation, so only that is in the engine's modes and in the store key).
+    pub fn of_stages(stages: [bool; 3]) -> LodOffer {
+        LodOffer { subgroup_ops: true, subgroup_stages: stages, stores: [true; 3], addresses: true }
+    }
 }
 
 /// Index of a stage kind in [`LodOffer`]'s arrays.
@@ -233,21 +322,41 @@ pub fn stage_kind(stage: Stage) -> usize {
 }
 
 /// The finest level a sample reads from a level of detail the engine's sampler and view give it (Vulkan, "LOD Operation" and "Image
-/// Level(s) Selection"): the sampler's minimum and maximum LOD clamp `lambda`, the view's `levels - 1` (`q`) and its minimum LOD clamp
-/// the level `d` (the view's minimum LOD is an absolute level index, like the T# MIN_LOD it comes from; `d' = max(level_base + clamp(lambda, 0, q), minLod)`
-/// here with `level_base` 0, the only counted view: BASE_LEVEL other than 0 refuses, `name::BASE_LEVEL`); with a LINEAR mipmap mode the finest level read is `floor(d)`, with NEAREST `floor(d + 0.5)`, and a `d` whose fraction
-/// is exactly one half is left to the device (`Err`, [`name::NEAREST_TIE`]). The shader emits the same arithmetic ([`after_sample`]).
-pub fn finest_level(lambda: f32, min_lod: f32, max_lod: f32, q: u32, view_min_lod: f32, nearest: bool) -> Result<u32, &'static str> {
-    let l = lambda.clamp(min_lod, max_lod);
-    let d = l.clamp(0.0, q as f32).max(view_min_lod);
-    if nearest {
-        if d.fract() == 0.5 {
-            return Err(name::NEAREST_TIE);
-        }
-        Ok((d + 0.5).floor() as u32)
-    } else {
-        Ok(d.floor() as u32)
-    }
+/// Level(s) Selection"), absolute (`base`, the view's level 0, included): the sampler's minimum and maximum LOD clamp `lambda`, the view's
+/// `levels - 1` (`q`) and its minimum LOD (taken as the float) clamp the level `d`; with a LINEAR mipmap mode the finest level read is
+/// `floor(d)`, with NEAREST `floor(d + 0.5)`: a `d` whose fraction is exactly one half is the device's choice (Vulkan "Image Level(s)
+/// Selection": `nearest()` is implementation chosen there), and the estimate takes this one of the two ([`estimate::NEAREST_TIE`]). The
+/// shader emits the same arithmetic ([`after_sample`]). A `_cl` operand (`clamp`, RDNA2 ISA Table 44: "no larger than this value") clamps the
+/// computed LOD `lambda` before the sampler's. The game's field holds [`MAX_LEVEL`] at most.
+#[allow(clippy::too_many_arguments)]
+pub fn finest_level(lambda: f32, clamp: Option<f32>, min_lod: f32, max_lod: f32, q: u32, view_min_lod: f32, nearest: bool, base: u32) -> u32 {
+    let lambda = clamp.map_or(lambda, |c| lambda.min(c));
+    let l = lambda.max(min_lod).min(max_lod);
+    let d = l.max(0.0).min(q as f32).max(view_min_lod);
+    let rel = if nearest { (d + 0.5).floor() } else { d.floor() };
+    (base + rel as u32).min(MAX_LEVEL)
+}
+
+/// The level of detail of explicit gradients, view relative (Vulkan "Scale Factor" with the larger axis, the specification's lower bound:
+/// `rho_x = sqrt(sum_j (dx_j * size_j)^2)`, `rho_y` likewise from `dy`, `rho = max(rho_x, rho_y)`, `lambda_base = log2(rho)`; `size` is the
+/// size of the view's level 0). Vulkan lets the device take any scale factor between this and `sqrt(2)` times `rho_x + rho_y`, so this is an
+/// estimate ([`estimate::GRADIENT`]), never the hardware's footprint. The shader emits the same arithmetic.
+pub fn gradient_lambda(dx: &[f32], dy: &[f32], size: &[f32]) -> f32 {
+    let rho2 = |g: &[f32]| g.iter().zip(size).map(|(g, s)| (g * s) * (g * s)).sum::<f32>();
+    0.5 * rho2(dx).max(rho2(dy)).log2()
+}
+
+/// The absolute level of an implicit-LOD sample from the card's own query (`x`, Vulkan "LOD Query": the level relative to the view's base,
+/// already clamped by the sampler and the view) and a `_cl` operand (RDNA2 ISA Table 44: "no larger than this value"): `base + floor`.
+pub fn implicit_level(x: f32, clamp: Option<f32>, base: u32) -> u32 {
+    let x = clamp.map_or(x, |c| x.min(c)).max(0.0);
+    (base + x.floor() as u32).min(MAX_LEVEL)
+}
+
+/// The absolute level a load, store or atomic counts: its level operand clamped to the view's last level (`q`), the view's base level where
+/// the form has none (`None`).
+pub fn operand_level(level: Option<u32>, q: u32, base: u32) -> u32 {
+    (base + level.map_or(0, |l| l.min(q))).min(MAX_LEVEL)
 }
 
 /// The high dword of a bank's entry in the game's buffer (bits 56..59 the level, bits 32..55 the count; bits 60..63 are kept as they
@@ -263,17 +372,25 @@ pub fn entry_high_word(old: u32, mip: u32, sum: u64, overflow: bool) -> u32 {
 // The shader side
 // ---------------------------------------------------------------------------------------------------------------------------------
 
-/// The feedback after a sample of a counted T#: the finest level read and one count, into the frame's feedback buffer. `form` is a
-/// handled form (`LodForm::handled`); `bias` and `lod` are the instruction's raw operand dwords. Emitted in the block of the sample
-/// (the implicit-LOD query needs the sample's quad), then guarded: only an active, non-helper invocation whose T# counts does anything.
-/// Cost per sample when the T# does not count: one info-word load, one test. Counted: one `OpImageQueryLod` (implicit) or about 12 ALU
-/// operations (chain), a subgroup reduction, and at most one atomic minimum and one atomic add per subgroup and bank.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn after_sample(tr: &mut T, ins: &Inst, simg: Word, coord: Word, rdim: ImageDim, form: LodForm, bias: Option<Word>, lod: Option<Word>) -> R<()> {
-    let Some(&(r, smp)) = tr.plan.inst_res.get(&ins.pc) else { return Ok(()) };
-    let (u, f, bt) = (tr.t.u32, tr.t.f32, tr.t.bool_);
-    // The image's info word: its own block, or the entry of its table the lane selects.
-    let (info, in_table) = match tr.image_tables.get(&r).copied() {
+/// What a sampling instruction gives the feedback (`mem::sample`): the sampled image and its image (for a size query), the coordinate, and the
+/// instruction's raw operand dwords (bias, LOD, `_cl` operand, gradients).
+pub(super) struct SampleIn<'a> {
+    pub image: Word,
+    pub simg: Word,
+    pub coord: Word,
+    pub rdim: ImageDim,
+    pub bias: Option<Word>,
+    pub lod: Option<Word>,
+    pub clamp: Option<Word>,
+    /// The gradient operands (per axis, as floats).
+    pub grad: Option<(&'a [Word], &'a [Word])>,
+}
+
+/// The info word of the image resource `r` of `ins` (its own block, or the entry of its table the lane selects) and, for a table, whether the
+/// entry is inside it.
+fn image_info(tr: &mut T, ins: &Inst, r: usize) -> R<(Word, Option<Word>)> {
+    let (u, bt) = (tr.t.u32, tr.t.bool_);
+    Ok(match tr.image_tables.get(&r).copied() {
         Some(pc) => {
             let ov = *tr.table_offsets.get(&pc).ok_or_else(|| format!("{:#x}: image table load {pc:#x} not translated", ins.pc))?;
             let off = e(tr.b.load(u, None, ov, None, []))?;
@@ -289,23 +406,41 @@ pub(super) fn after_sample(tr: &mut T, ins: &Inst, simg: Word, coord: Word, rdim
             (tr.sgpr_raw(i)?, Some(inr))
         }
         None => (tr.res_info(r, 0)?, None),
-    };
-    let ken = tr.u(super::LOD_INFO_ENABLED);
-    let enabled = e(tr.b.u_greater_than_equal(bt, None, info, ken))?;
-    // The finest level read, view-relative (the view starts at the T#'s level 0: a counted T# with another BASE_LEVEL is refused on the
-    // CPU, `name::BASE_LEVEL`), as a float already floored, and whether the level is a nearest tie.
+    })
+}
+
+/// The feedback after a sample of a counted T#: the finest level read and one count, into the frame's feedback buffer. `form` is one that counts
+/// (`LodForm::handled`, not [`LodForm::Operand`]), `s` the instruction's operands. Emitted in the block of the sample (the implicit-LOD query needs
+/// the sample's quad), then guarded: only an active, non-helper invocation whose T# counts does anything. The level is absolute: the view's base
+/// level (the info word) is added.
+/// Cost per sample when the T# does not count: one info-word load, one test. Counted: [`LodForm::BaseLevel`] one add; [`LodForm::Implicit`] one
+/// `OpImageQueryLod`; the chain forms about 12 ALU operations (a gradient about 12 more and one size query), then a subgroup reduction and at
+/// most one atomic minimum and one atomic add per subgroup and bank.
+pub(super) fn after_sample(tr: &mut T, ins: &Inst, s: &SampleIn, form: LodForm) -> R<()> {
+    let Some(&(r, smp)) = tr.plan.inst_res.get(&ins.pc) else { return Ok(()) };
+    let (u, f, bt) = (tr.t.u32, tr.t.f32, tr.t.bool_);
+    let (info, in_table) = image_info(tr, ins, r)?;
     let zero_f = tr.f(0.0);
-    let (level, tie) = match form {
+    // The finest level read, relative to the view, as a float already floored.
+    let level = match form {
+        LodForm::BaseLevel => zero_f,
         LodForm::Implicit => {
             // Vulkan "LOD Query": OpImageQueryLod returns the level the card would read in x (d_l - level_base). The finest level read is its floor
             // in both mipmap modes: LINEAR reads floor(d_l) and the next, NEAREST reads d_l itself.
-            let c = lod_coord(tr, coord, rdim)?;
-            let q = e(tr.b.image_query_lod(tr.t.v2f, None, simg, c))?;
+            let c = lod_coord(tr, s.coord, s.rdim)?;
+            let q = e(tr.b.image_query_lod(tr.t.v2f, None, s.simg, c))?;
             let x = e(tr.b.composite_extract(f, None, q, [0]))?;
+            let x = match s.clamp {
+                Some(cl) => {
+                    let cf = tr.to_f(cl)?;
+                    tr.glsl2(f, GLOp::FMin, x, cf)?
+                }
+                None => x,
+            };
             let x = tr.glsl2(f, GLOp::FMax, x, zero_f)?;
-            (tr.glsl1(f, GLOp::Floor, x)?, None)
+            tr.glsl1(f, GLOp::Floor, x)?
         }
-        LodForm::ImplicitBias | LodForm::Explicit | LodForm::ExplicitZero => {
+        LodForm::ImplicitBias | LodForm::Explicit | LodForm::ExplicitZero | LodForm::Gradient => {
             let Some(smp) = smp else { return Ok(()) };
             // The engine's own sampler and view values (not the S#'s or T#'s bits through any hardware formula).
             let mut sw = [0; 4];
@@ -329,10 +464,10 @@ pub(super) fn after_sample(tr: &mut T, ins: &Inst, simg: Word, coord: Word, rdim
                 LodForm::ImplicitBias => {
                     // Vulkan "LOD Query" y: lambda' with the sampler's bias; the shader's bias replaces it by clamp(sb + b) (LOD Operation:
                     // lambda' = lambda_base + clamp(sampler bias + shader bias, -M, M)).
-                    let c = lod_coord(tr, coord, rdim)?;
-                    let q = e(tr.b.image_query_lod(tr.t.v2f, None, simg, c))?;
+                    let c = lod_coord(tr, s.coord, s.rdim)?;
+                    let q = e(tr.b.image_query_lod(tr.t.v2f, None, s.simg, c))?;
                     let y = e(tr.b.composite_extract(f, None, q, [1]))?;
-                    let b = match bias {
+                    let b = match s.bias {
                         Some(b) => tr.to_f(b)?,
                         None => zero_f,
                     };
@@ -343,14 +478,23 @@ pub(super) fn after_sample(tr: &mut T, ins: &Inst, simg: Word, coord: Word, rdim
                     e(tr.b.f_add(f, None, base, with_both))?
                 }
                 _ => {
-                    // Explicit LOD: lambda' = lod + clamp(sampler bias, -M, M).
-                    let l = match (form, lod) {
-                        (LodForm::Explicit, Some(l)) => tr.to_f(l)?,
+                    // Explicit LOD (or the level zero, or the gradients' lambda_base): lambda' = lambda_base + clamp(sampler bias, -M, M).
+                    let l = match (form, s.lod, s.grad) {
+                        (LodForm::Explicit, Some(l), _) => tr.to_f(l)?,
+                        (LodForm::Gradient, _, Some((dx, dy))) => gradient_lod(tr, s.image, s.rdim, dx, dy)?,
                         _ => zero_f,
                     };
                     let cs = clamp_bias(tr, sb)?;
                     e(tr.b.f_add(f, None, l, cs))?
                 }
+            };
+            // `_cl` (RDNA2 ISA Table 44): the computed LOD is no larger than the operand.
+            let lambda = match s.clamp {
+                Some(cl) => {
+                    let cf = tr.to_f(cl)?;
+                    tr.glsl2(f, GLOp::FMin, lambda, cf)?
+                }
+                None => lambda,
             };
             // lambda = clamp(lambda', minLod, maxLod); d = max(clamp(lambda, 0, q), view minLod).
             let lam = tr.glsl3(f, GLOp::FClamp, lambda, min_lod, max_lod)?;
@@ -372,15 +516,69 @@ pub(super) fn after_sample(tr: &mut T, ins: &Inst, simg: Word, coord: Word, rdim
             let rounded = e(tr.b.f_add(f, None, d, half))?;
             let near = tr.glsl1(f, GLOp::Floor, rounded)?;
             let lin = tr.glsl1(f, GLOp::Floor, d)?;
-            let level = e(tr.b.select(f, None, nearest, near, lin))?;
-            let fr = tr.glsl1(f, GLOp::Fract, d)?;
-            let at_half = e(tr.b.f_ord_equal(bt, None, fr, half))?;
-            let tie = e(tr.b.logical_and(bt, None, nearest, at_half))?;
-            (level, Some(tie))
+            // NEAREST: floor(d + 0.5), also at a tie (the device's choice, `estimate::NEAREST_TIE`: this is one of its two).
+            e(tr.b.select(f, None, nearest, near, lin))?
         }
-        LodForm::NotImage | LodForm::Refused(_) => return Ok(()),
+        LodForm::NotImage | LodForm::Nothing | LodForm::Operand => return Ok(()),
     };
-    let mip = e(tr.b.convert_f_to_u(u, None, level))?;
+    let rel = e(tr.b.convert_f_to_u(u, None, level))?;
+    count_level(tr, info, in_table, rel)
+}
+
+/// The feedback after a load, store or atomic of a counted T#: the level its operand selects (`level`, the raw dword of `image_load_mip` or
+/// `image_store_mip`, view relative, clamped to the view's last level), the view's base level where the instruction has none. Cost as a
+/// [`LodForm::BaseLevel`] sample plus one minimum.
+pub(super) fn after_operand(tr: &mut T, ins: &Inst, level: Option<Word>) -> R<()> {
+    let Some(&(r, _)) = tr.plan.inst_res.get(&ins.pc) else { return Ok(()) };
+    let u = tr.t.u32;
+    let (info, in_table) = image_info(tr, ins, r)?;
+    let rel = match level {
+        Some(l) => {
+            let k8 = tr.u(INFO_LEVELS_SHIFT);
+            let k15 = tr.u(0xF);
+            let qs = e(tr.b.shift_right_logical(u, None, info, k8))?;
+            let q = e(tr.b.bitwise_and(u, None, qs, k15))?;
+            tr.glsl2(u, GLOp::UMin, l, q)?
+        }
+        None => tr.u(0),
+    };
+    count_level(tr, info, in_table, rel)
+}
+
+/// The log2 of the larger gradient axis length in the view's level-0 texels (`gradient_lambda`): `0.5 * log2(max(sum (dx_j * w_j)^2, sum (dy_j * w_j)^2))`.
+fn gradient_lod(tr: &mut T, image: Word, rdim: ImageDim, dx: &[Word], dy: &[Word]) -> R<Word> {
+    let f = tr.t.f32;
+    let sty = match rdim {
+        ImageDim::D1Array | ImageDim::D2Array | ImageDim::D3 | ImageDim::CubeArray => tr.t.v3i,
+        _ => tr.t.v2i,
+    };
+    let z = tr.i(0);
+    let size = e(tr.b.image_query_size_lod(sty, None, image, z))?;
+    let mut sx = tr.f(0.0);
+    let mut sy = tr.f(0.0);
+    for (j, (&gx, &gy)) in dx.iter().zip(dy.iter()).enumerate() {
+        let w = e(tr.b.composite_extract(tr.t.i32, None, size, [j as u32]))?;
+        let w = e(tr.b.convert_s_to_f(f, None, w))?;
+        let a = e(tr.b.f_mul(f, None, gx, w))?;
+        let a2 = e(tr.b.f_mul(f, None, a, a))?;
+        sx = e(tr.b.f_add(f, None, sx, a2))?;
+        let b = e(tr.b.f_mul(f, None, gy, w))?;
+        let b2 = e(tr.b.f_mul(f, None, b, b))?;
+        sy = e(tr.b.f_add(f, None, sy, b2))?;
+    }
+    let m = tr.glsl2(f, GLOp::FMax, sx, sy)?;
+    let l = tr.glsl1(f, GLOp::Log2, m)?;
+    let half = tr.f(0.5);
+    e(tr.b.f_mul(f, None, l, half))
+}
+
+/// Adds one count of the view-relative level `rel` (a `u32` word) of the counted image whose info word is `info`: the absolute level is
+/// `base + rel` (the info word's base level, at most [`MAX_LEVEL`]), counted for the bank in the info word by the active, non-helper
+/// invocations whose T# enables counting.
+fn count_level(tr: &mut T, info: Word, in_table: Option<Word>, rel: Word) -> R<()> {
+    let (u, bt) = (tr.t.u32, tr.t.bool_);
+    let ken = tr.u(super::LOD_INFO_ENABLED);
+    let enabled = e(tr.b.u_greater_than_equal(bt, None, info, ken))?;
     let kff = tr.u(INFO_BANK_MASK);
     let bank = e(tr.b.bitwise_and(u, None, info, kff))?;
     let act = tr.active()?;
@@ -406,6 +604,14 @@ pub(super) fn after_sample(tr: &mut T, ins: &Inst, simg: Word, coord: Word, rdim
     let slot = lod_count_slot(tr)?;
     let off = super::lod_feed_offset(tr.plan);
     tr.guarded(cond, &mut |tr| {
+        // The absolute level: the view's base level (info bits 24..27) and the view-relative one, at most what the game's field holds.
+        let kb = tr.u(INFO_BASE_SHIFT);
+        let k15 = tr.u(0xF);
+        let bs = e(tr.b.shift_right_logical(u, None, info, kb))?;
+        let base = e(tr.b.bitwise_and(u, None, bs, k15))?;
+        let sum = e(tr.b.i_add(u, None, base, rel))?;
+        let top = tr.u(MAX_LEVEL);
+        let mip = tr.glsl2(u, GLOp::UMin, sum, top)?;
         let (u64t, p32) = (tr.t.u64, tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, tr.t.u32));
         let lo = tr.sgpr_data(off)?;
         let hi = tr.sgpr_data(off + 1)?;
@@ -485,18 +691,7 @@ pub(super) fn after_sample(tr: &mut T, ins: &Inst, simg: Word, coord: Word, rdim
                 let one = tr.u(1);
                 store_min(tr, bank, mip)?;
                 add_count(tr, one)
-            })?;
-            // A tie of the nearest rule (device-defined): the interval is named tainted on the device.
-            if let Some(tie) = tie {
-                tr.guarded(tie, &mut |tr| {
-                    let t = tr.u(FEED_TAINT_AT);
-                    let p = at(tr, t)?;
-                    let bit = tr.u(TAINT_NEAREST_TIE);
-                    e(tr.b.atomic_or(u, None, p, scope, sem, bit))?;
-                    Ok(())
-                })?;
-            }
-            Ok(())
+            })
         })
     })
 }
@@ -507,12 +702,16 @@ pub(super) fn after_sample(tr: &mut T, ins: &Inst, simg: Word, coord: Word, rdim
 
 /// Invocations of the resolve kernel: one workgroup, one invocation for each bank.
 pub const KERNEL_LOCAL_SIZE: u32 = FEED_BANKS;
-/// Push constant dwords of the resolve kernel: `{game address lo, hi, feed address lo, hi, write, ring address lo, hi, ring detail}`.
+/// Push constant dwords of the resolve kernel: `{game address lo, hi, feed address lo, hi, mode, ring address lo, hi, ring detail}`.
 pub const KERNEL_PC_DWORDS: u32 = 8;
+/// The kernel's mode word: bit 0 the packet writes the game's entries ([`MODE_WRITE`]), bit 1 it keeps the counters ([`MODE_KEEP`]: a report without a
+/// reset; with neither bit nothing is written and the buffer is reset: a reset alone).
+pub const MODE_WRITE: u32 = 1;
+pub const MODE_KEEP: u32 = 2;
 
-/// The kernel run at each LOD_STATS packet that is untainted on the CPU (`write` 1) or tainted (`write` 0: reset only): for each bank
-/// it writes the high dword of the game's entry ([`entry_high_word`]) from the feedback buffer, then resets the buffer (levels to 15,
-/// counts, overflow bits and the taint word to 0). When the device set the taint word and the packet would write, nothing is written and
+/// The kernel run at each LOD_STATS packet, as its mode says (`MODE_WRITE`, `MODE_KEEP`; a packet tainted on the CPU runs it without
+/// `MODE_WRITE`): for each bank it writes the high dword of the game's entry ([`entry_high_word`]) from the feedback buffer, then (unless
+/// `MODE_KEEP`) resets the buffer (levels to 15, counts, overflow bits and the taint word to 0). When the device set the taint word and the packet would write, nothing is written and
 /// invocation 0 appends one entry to the refusal ring at `ring` (code [`CODE_LOD_STATS_TAINT`], `extra` the taint bits, `detail` the push
 /// constant), unless `ring` is 0. One workgroup: the reads of the shared words (taint, overflow) are ordered before the resets by one
 /// control barrier. Cost: 256 invocations, about 10 loads and 11 stores each, once per packet.
@@ -634,7 +833,12 @@ fn build_kernel() -> Result<Vec<u32>, rspirv::dr::Error> {
     }
     b.control_barrier(scope_wg, scope_wg, sem_bar)?;
     // The entry: the high dword of the game's bank entry, when the packet writes and the interval is clean.
-    let want = b.i_not_equal(bool_, None, write, c0)?;
+    // The mode word: bit 0 the packet writes the entries, bit 1 it keeps the counters (a report without a reset).
+    let w_bit = b.bitwise_and(u32t, None, write, c1)?;
+    let want = b.i_not_equal(bool_, None, w_bit, c0)?;
+    let k_bit = b.bitwise_and(u32t, None, write, c2)?;
+    let keep_counters = b.i_not_equal(bool_, None, k_bit, c0)?;
+    let do_reset = b.logical_not(bool_, None, keep_counters)?;
     let clean = b.i_equal(bool_, None, taint, c0)?;
     let do_write = b.logical_and(bool_, None, want, clean)?;
     let (l_w, l_wd) = (b.id(), b.id());
@@ -668,15 +872,25 @@ fn build_kernel() -> Result<Vec<u32>, rspirv::dr::Error> {
         b.branch(l_wd)?;
     }
     b.begin_block(Some(l_wd))?;
-    // The reset: this bank's level and count slots; the overflow words by the first eight invocations; the taint word by invocation 0.
-    let (ma, mo) = aligned();
-    b.store(mip_p, c15, ma, mo)?;
-    for p in &slots {
+    // The reset (not for a report that keeps the counters): this bank's level and count slots; the overflow words by the first eight
+    // invocations; the taint word by invocation 0.
+    let (l_s, l_sd) = (b.id(), b.id());
+    b.selection_merge(l_sd, SelectionControl::NONE)?;
+    b.branch_conditional(do_reset, l_s, l_sd, [])?;
+    b.begin_block(Some(l_s))?;
+    {
         let (ma, mo) = aligned();
-        b.store(*p, c0, ma, mo)?;
+        b.store(mip_p, c15, ma, mo)?;
+        for p in &slots {
+            let (ma, mo) = aligned();
+            b.store(*p, c0, ma, mo)?;
+        }
+        b.branch(l_sd)?;
     }
+    b.begin_block(Some(l_sd))?;
     let c8 = c(&mut b, FEED_BANKS / 32);
-    let low = b.u_less_than(bool_, None, bank, c8)?;
+    let below = b.u_less_than(bool_, None, bank, c8)?;
+    let low = b.logical_and(bool_, None, below, do_reset)?;
     let (l_o, l_od) = (b.id(), b.id());
     b.selection_merge(l_od, SelectionControl::NONE)?;
     b.branch_conditional(low, l_o, l_od, [])?;
@@ -695,8 +909,16 @@ fn build_kernel() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.branch_conditional(first, l_f, l_fd, [])?;
     b.begin_block(Some(l_f))?;
     {
-        let (ma, mo) = aligned();
-        b.store(taint_p, c0, ma, mo)?;
+        let (l_t, l_td) = (b.id(), b.id());
+        b.selection_merge(l_td, SelectionControl::NONE)?;
+        b.branch_conditional(do_reset, l_t, l_td, [])?;
+        b.begin_block(Some(l_t))?;
+        {
+            let (ma, mo) = aligned();
+            b.store(taint_p, c0, ma, mo)?;
+            b.branch(l_td)?;
+        }
+        b.begin_block(Some(l_td))?;
         // A tainted interval that would have been written: one entry in the refusal ring (when the push constants hold one).
         let tainted = b.i_not_equal(bool_, None, taint, c0)?;
         let z64 = b.constant_bit64(u64t, 0);
@@ -787,6 +1009,10 @@ mod tests {
     }
 
     fn bindless_translation(form: &str, stage: Stage, lod: bool) -> Result<Output, String> {
+        bindless_translation_of(form, stage, lod, NumClass::Float)
+    }
+
+    fn bindless_translation_of(form: &str, stage: Stage, lod: bool, class: NumClass) -> Result<Output, String> {
         let words = program(form);
         let code = crate::decode_program(&words).unwrap();
         let plan = crate::analysis::analyze(&code, 24, 0);
@@ -802,7 +1028,7 @@ mod tests {
             .resources
             .iter()
             .map(|r| match r.kind {
-                ResKind::Image => ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false },
+                ResKind::Image => ResSpec::Image { dim: ImageDim::D2, class, depth: false },
                 ResKind::Sampler => ResSpec::Sampler,
                 _ => ResSpec::Buffer { format: 0, dst_sel: 0 },
             })
@@ -821,37 +1047,73 @@ mod tests {
     #[test]
     fn the_form_table_names_every_instruction_kind_once() {
         use LodForm::*;
-        let t = |n: &str, st: Stage| lod_form(n, st, false);
-        assert_eq!(t("image_sample", Stage::Fragment), Implicit);
-        assert_eq!(t("image_sample_b", Stage::Fragment), ImplicitBias);
-        assert_eq!(t("image_sample_o", Stage::Fragment), Implicit, "an offset does not change the level");
-        assert_eq!(t("image_sample_b_o", Stage::Fragment), ImplicitBias);
-        assert_eq!(t("image_sample_l", Stage::Fragment), Explicit);
-        assert_eq!(t("image_sample_l", Stage::Compute), Explicit);
-        assert_eq!(t("image_sample_lz", Stage::Compute), ExplicitZero);
-        assert_eq!(t("image_sample_lz_o", Stage::Fragment), ExplicitZero);
-        assert_eq!(t("image_sample", Stage::Compute), Refused(name::IMPLICIT_OUTSIDE_PIXEL));
-        assert_eq!(t("image_sample", Stage::Vertex), Refused(name::IMPLICIT_OUTSIDE_PIXEL));
-        assert_eq!(t("image_sample_b", Stage::Compute), Refused(name::IMPLICIT_OUTSIDE_PIXEL));
-        assert_eq!(t("image_sample_d", Stage::Fragment), Refused(name::GRADIENT));
-        assert_eq!(t("image_sample_cd", Stage::Fragment), Refused(name::GRADIENT));
-        assert_eq!(t("image_sample_d_o", Stage::Compute), Refused(name::GRADIENT));
-        assert_eq!(t("image_sample_c", Stage::Fragment), Refused(name::COMPARE));
-        assert_eq!(t("image_sample_c_l", Stage::Compute), Refused(name::COMPARE));
-        assert_eq!(t("image_sample_cl", Stage::Fragment), Refused(name::LOD_CLAMP));
-        assert_eq!(t("image_gather4", Stage::Fragment), Refused(name::GATHER));
-        assert_eq!(t("image_gather4_c_lz", Stage::Compute), Refused(name::GATHER));
-        assert_eq!(t("image_get_lod", Stage::Fragment), Refused(name::GET_LOD));
-        assert_eq!(t("image_load", Stage::Compute), Refused(name::LOAD));
-        assert_eq!(t("image_load_mip", Stage::Compute), Refused(name::LOAD));
-        assert_eq!(t("image_store", Stage::Compute), Refused(name::STORE));
-        assert_eq!(t("image_store_mip_pck", Stage::Compute), Refused(name::STORE));
-        assert_eq!(t("image_atomic_add", Stage::Compute), Refused(name::ATOMIC));
-        assert_eq!(t("v_add_f32", Stage::Compute), NotImage);
-        assert_eq!(t("s_load_dwordx4", Stage::Fragment), NotImage);
-        assert_eq!(lod_form("image_sample", Stage::Fragment, true), Refused(name::MSAA));
-        assert_eq!(lod_form("image_sample_lz", Stage::Compute, true), Refused(name::MSAA));
-        assert!(!Refused(name::GRADIENT).handled() && !NotImage.handled() && Implicit.handled() && ExplicitZero.handled());
+        let t = |n: &str, st: Stage| lod_use(n, st, false);
+        let u = |form, labels, clamp| LodUse { form, labels, clamp };
+        assert_eq!(t("image_sample", Stage::Fragment), u(Implicit, 0, false));
+        assert_eq!(t("image_sample_b", Stage::Fragment), u(ImplicitBias, 0, false));
+        assert_eq!(t("image_sample_o", Stage::Fragment), u(Implicit, 0, false), "an offset does not change the level");
+        assert_eq!(t("image_sample_b_o", Stage::Fragment), u(ImplicitBias, 0, false));
+        assert_eq!(t("image_sample_l", Stage::Fragment), u(Explicit, 0, false));
+        assert_eq!(t("image_sample_l", Stage::Compute), u(Explicit, 0, false));
+        assert_eq!(t("image_sample_lz", Stage::Compute), u(ExplicitZero, 0, false));
+        assert_eq!(t("image_sample_lz_o", Stage::Fragment), u(ExplicitZero, 0, false));
+        // Outside the pixel stage the implicit forms count the base level (`estimate::IMPLICIT_OUTSIDE_PIXEL`).
+        for n in ["image_sample", "image_sample_b"] {
+            for st in [Stage::Compute, Stage::Vertex] {
+                assert_eq!(t(n, st), u(BaseLevel, estimate::IMPLICIT_OUTSIDE_PIXEL, false), "{n} {st:?}");
+            }
+        }
+        // Gradients: the Vulkan scale factor, in every stage; a depth comparison and a `_cl` operand add their own label.
+        assert_eq!(t("image_sample_d", Stage::Fragment), u(Gradient, estimate::GRADIENT, false));
+        assert_eq!(t("image_sample_cd", Stage::Fragment), u(Gradient, estimate::GRADIENT, false));
+        assert_eq!(t("image_sample_d_o", Stage::Compute), u(Gradient, estimate::GRADIENT, false));
+        assert_eq!(t("image_sample_d_cl", Stage::Fragment), u(Gradient, estimate::GRADIENT | estimate::LOD_CLAMP, true));
+        // A compare sample counts as the plain sample of its own LOD form.
+        assert_eq!(t("image_sample_c", Stage::Fragment), u(Implicit, estimate::COMPARE, false));
+        assert_eq!(t("image_sample_c_b", Stage::Fragment), u(ImplicitBias, estimate::COMPARE, false));
+        assert_eq!(t("image_sample_c_l", Stage::Compute), u(Explicit, estimate::COMPARE, false));
+        assert_eq!(t("image_sample_c_lz", Stage::Compute), u(ExplicitZero, estimate::COMPARE, false));
+        assert_eq!(t("image_sample_c", Stage::Compute), u(BaseLevel, estimate::COMPARE | estimate::IMPLICIT_OUTSIDE_PIXEL, false));
+        assert_eq!(t("image_sample_cl", Stage::Fragment), u(Implicit, estimate::LOD_CLAMP, true));
+        assert_eq!(t("image_sample_b_cl", Stage::Fragment), u(ImplicitBias, estimate::LOD_CLAMP, true));
+        assert_eq!(t("image_gather4", Stage::Fragment), u(BaseLevel, estimate::GATHER, false));
+        assert_eq!(t("image_gather4_c_lz", Stage::Compute), u(BaseLevel, estimate::GATHER | estimate::COMPARE, false));
+        assert_eq!(t("image_get_lod", Stage::Fragment), u(Nothing, estimate::GET_LOD, false));
+        assert_eq!(t("image_load", Stage::Compute), u(Operand, estimate::LOAD, false));
+        assert_eq!(t("image_load_mip", Stage::Compute), u(Operand, estimate::LOAD, false));
+        assert_eq!(t("image_store", Stage::Compute), u(Operand, estimate::STORE, false));
+        assert_eq!(t("image_store_mip_pck", Stage::Compute), u(Operand, estimate::STORE, false));
+        assert_eq!(t("image_atomic_add", Stage::Compute), u(Operand, estimate::ATOMIC, false));
+        assert_eq!(t("v_add_f32", Stage::Compute), u(NotImage, 0, false));
+        assert_eq!(t("s_load_dwordx4", Stage::Fragment), u(NotImage, 0, false));
+        // A multisampled image: the base level, every sampling form.
+        assert_eq!(lod_use("image_sample", Stage::Fragment, true), u(BaseLevel, estimate::MSAA, false));
+        assert_eq!(lod_use("image_sample_lz", Stage::Compute, true), u(BaseLevel, estimate::MSAA, false));
+        assert_eq!(lod_use("image_sample_c_d", Stage::Compute, true), u(BaseLevel, estimate::MSAA | estimate::COMPARE, false));
+        // Which forms the translation counts, and which read the sampler's values.
+        assert!(Implicit.handled() && ExplicitZero.handled() && Gradient.handled() && BaseLevel.handled() && Operand.handled());
+        assert!(!NotImage.handled() && !Nothing.handled(), "image_get_lod fetches no texel and counts nothing");
+        assert!(ImplicitBias.chain() && Explicit.chain() && ExplicitZero.chain() && Gradient.chain());
+        assert!(!Implicit.chain() && !BaseLevel.chain() && !Operand.chain());
+    }
+
+    #[test]
+    fn every_estimate_label_has_its_census_name_once() {
+        assert_eq!(estimate::ALL.len(), 14);
+        let mut seen = 0u16;
+        for (bit, name) in estimate::ALL {
+            assert_eq!(bit.count_ones(), 1, "{name}");
+            assert_eq!(seen & bit, 0, "{name}: a bit used twice");
+            seen |= bit;
+            assert!(name.starts_with("lod_stats_estimate:"), "{name}");
+        }
+        assert_eq!(seen, 0x3FFF);
+        assert_eq!(estimate::names(estimate::GRADIENT | estimate::FLAGS).collect::<Vec<_>>(), ["lod_stats_estimate:gradient", "lod_stats_estimate:flags"]);
+        assert_eq!(estimate::names(0).count(), 0);
+        // Every form the rows name has a label.
+        for form in ["gradient", "gather", "compare", "msaa", "get_lod", "load", "store", "atomic", "lod_clamp", "implicit_outside_pixel", "nearest_tie", "base_level", "view_min_lod_fraction", "flags"] {
+            assert!(estimate::ALL.iter().any(|(_, n)| *n == format!("lod_stats_estimate:{form}")), "{form}");
+        }
     }
 
     #[test]
@@ -881,20 +1143,166 @@ mod tests {
             let off = bindless_translation(form, stage, false).unwrap();
             let (m_on, m_off) = (ops_of(&on), ops_of(&off));
             assert_eq!(count(&m_on, Op::ImageQueryLod) - count(&m_off, Op::ImageQueryLod), queries, "{form}");
-            assert!(count(&m_on, Op::FOrdEqual) > count(&m_off, Op::FOrdEqual), "{form}: the nearest tie test");
-            assert!(atomics(&m_on) >= 4, "{form}: the tie flag besides the bank's: {}", atomics(&m_on));
+            assert!(atomics(&m_on) >= 3, "{form}: the bank's level, its count and the wrap flag: {}", atomics(&m_on));
+            // A nearest tie is the device's choice, an estimate: no flag, no extra comparison (the sampler's NEAREST rounding is one select).
+            assert_eq!(count(&m_on, Op::AtomicOr), 2, "{form}: only the wrap flag (once for each branch that adds) is an atomic or");
         }
     }
 
     #[test]
-    fn a_translation_without_a_handled_form_is_the_one_without_the_feedback() {
-        // Change nothing: gather, comparison, gradient forms and a program without a sample are byte for byte the translation of a spec
-        // with lod_stats off (the refusals are the runtime's, at the packet).
-        for (form, stage) in [("image_gather4", Stage::Fragment), ("image_sample_c", Stage::Fragment), ("image_sample_d", Stage::Fragment), ("image_sample", Stage::Compute)] {
-            let on = bindless_translation(form, stage, true).unwrap_or_else(|e| panic!("{form}: {e}"));
-            let off = bindless_translation(form, stage, false).unwrap();
-            assert_eq!(on.spirv, off.spirv, "{form}");
+    fn a_translation_without_a_counting_form_is_the_one_without_the_feedback() {
+        // Change nothing: image_get_lod fetches no texel and counts nothing; its translation is byte for byte that of a spec with lod_stats off.
+        let on = bindless_translation("image_get_lod", Stage::Fragment, true).expect("translates with the feedback on");
+        let off = bindless_translation("image_get_lod", Stage::Fragment, false).unwrap();
+        assert_eq!(on.spirv, off.spirv);
+        assert!(!lod_form("image_get_lod", Stage::Fragment, false).handled());
+        assert!(!has_handled_form(&crate::decode_program(&program("image_get_lod")).unwrap(), Stage::Fragment));
+        assert!(has_handled_form(&crate::decode_program(&program("image_gather4")).unwrap(), Stage::Fragment));
+    }
+
+    /// Every form that counts adds the feedback to its translation, in the stage kinds the engine runs it (a pixel stage and a compute stage), and the
+    /// translation without it is untouched: the atomics (the bank's level, its count) are the feedback's alone.
+    #[test]
+    fn every_form_that_counts_adds_the_feedback_and_nothing_else_does() {
+        let forms: &[(&str, Stage)] = &[
+            ("image_sample", Stage::Fragment), ("image_sample_b", Stage::Fragment), ("image_sample_l", Stage::Compute), ("image_sample_lz", Stage::Compute),
+            ("image_sample_d", Stage::Fragment), ("image_sample_d", Stage::Compute), ("image_sample_cd", Stage::Fragment), ("image_sample_c", Stage::Fragment),
+            ("image_sample_c_l", Stage::Compute), ("image_sample_cl", Stage::Fragment), ("image_sample_d_cl", Stage::Fragment), ("image_sample_b_cl", Stage::Fragment),
+            ("image_gather4", Stage::Fragment), ("image_gather4_c", Stage::Fragment), ("image_sample", Stage::Compute), ("image_sample_b", Stage::Compute),
+            ("image_load", Stage::Compute), ("image_load_mip", Stage::Compute), ("image_store", Stage::Compute), ("image_store_mip", Stage::Compute),
+            ("image_atomic_add", Stage::Compute),
+        ];
+        for (form, stage) in forms {
+            let class = if form.starts_with("image_atomic") { NumClass::Uint } else { NumClass::Float };
+            let (on, off) = match (bindless_translation_of(form, *stage, true, class), bindless_translation_of(form, *stage, false, class)) {
+                (Ok(on), Ok(off)) => (on, off),
+                // A form the translation refuses refuses the same with the feedback on (the image op is not made at all).
+                (Err(on), Err(off)) => {
+                    assert_eq!(on, off, "{form}");
+                    continue;
+                }
+                (on, off) => panic!("{form}: {:?} / {:?}", on.err(), off.err()),
+            };
+            let (m_on, m_off) = (ops_of(&on), ops_of(&off));
+            // (The image atomic's own operation is the one atomic a translation without the feedback has.)
+            assert_eq!(atomics(&m_off), usize::from(form.starts_with("image_atomic")), "{form}: a translation without the feedback has no atomic of its own");
+            assert!(atomics(&m_on) >= atomics(&m_off) + 3, "{form}: the bank's finest level, its count and the wrap flag: {}", atomics(&m_on));
+            assert!(count(&m_on, Op::GroupNonUniformUMin) >= 1 && count(&m_on, Op::GroupNonUniformIAdd) >= 1, "{form}: the lanes of a subgroup add once");
+            assert_eq!(on.bindings.len(), off.bindings.len(), "{form}: the buffer is reached by address");
+            assert!(lod_form(form, *stage, false).handled(), "{form}");
         }
+    }
+
+    /// Per form, what the level is made of (Vulkan "LOD Query", "LOD Operation", "Scale Factor", "Image Level(s) Selection"; RDNA2 ISA Table 44 `_CL`):
+    /// the query, the gradient's size query and logarithm, the clamp's minimum, the operand's minimum, and the view's base level (the info word's
+    /// bits 24..27) in every one.
+    #[test]
+    fn each_form_s_level_is_made_of_the_documented_operations() {
+        let ext = |m: &Module, op: GLOp| {
+            m.functions
+                .iter()
+                .flat_map(|f| f.blocks.iter().flat_map(|b| b.instructions.iter()))
+                .filter(|i| i.class.opcode == Op::ExtInst && i.operands.iter().any(|o| matches!(o, Operand::LiteralExtInstInteger(x) if *x == op as u32)))
+                .count()
+        };
+        let constants = |m: &Module| -> Vec<u32> {
+            m.types_global_values.iter().filter(|i| i.class.opcode == Op::Constant).filter_map(|i| i.operands.iter().find_map(|o| if let Operand::LiteralBit32(x) = o { Some(*x) } else { None })).collect()
+        };
+        let make = |form: &str, stage: Stage| {
+            let on = ops_of(&bindless_translation(form, stage, true).unwrap_or_else(|e| panic!("{form}: {e}")));
+            let off = ops_of(&bindless_translation(form, stage, false).unwrap());
+            (on, off)
+        };
+        for (form, stage, query, size, log2, fmin, umin) in [
+            // (form, stage, OpImageQueryLod, OpImageQuerySizeLod, Log2, FMin, UMin) added by the feedback
+            ("image_sample", Stage::Fragment, 1, 0, 0, 0, 1),
+            ("image_sample_cl", Stage::Fragment, 1, 0, 0, 1, 1),
+            ("image_sample_b", Stage::Fragment, 1, 0, 0, 0, 1),
+            ("image_sample_b_cl", Stage::Fragment, 1, 0, 0, 1, 1),
+            ("image_sample_l", Stage::Compute, 0, 0, 0, 0, 1),
+            ("image_sample_lz", Stage::Compute, 0, 0, 0, 0, 1),
+            ("image_sample_d", Stage::Fragment, 0, 1, 1, 0, 1),
+            ("image_sample_d_cl", Stage::Fragment, 0, 1, 1, 1, 1),
+            ("image_sample_cd", Stage::Compute, 0, 1, 1, 0, 1),
+            // Compare counts as the plain sample of its LOD form.
+            ("image_sample_c", Stage::Fragment, 1, 0, 0, 0, 1),
+            ("image_sample_c_l", Stage::Compute, 0, 0, 0, 0, 1),
+            // The base level: no query, no logarithm.
+            ("image_gather4", Stage::Fragment, 0, 0, 0, 0, 1),
+            ("image_sample", Stage::Compute, 0, 0, 0, 0, 1),
+            ("image_sample_b", Stage::Compute, 0, 0, 0, 0, 1),
+        ] {
+            let (on, off) = make(form, stage);
+            let d = |a: usize, b: usize| a as i64 - b as i64;
+            assert_eq!(d(count(&on, Op::ImageQueryLod), count(&off, Op::ImageQueryLod)), query, "{form}: OpImageQueryLod");
+            assert_eq!(d(count(&on, Op::ImageQuerySizeLod), count(&off, Op::ImageQuerySizeLod)), size, "{form}: OpImageQuerySizeLod");
+            assert_eq!(d(ext(&on, GLOp::Log2), ext(&off, GLOp::Log2)), log2, "{form}: log2 of rho");
+            assert!(ext(&on, GLOp::FMin) as i64 - ext(&off, GLOp::FMin) as i64 >= fmin, "{form}: the _cl operand's minimum");
+            assert!(ext(&on, GLOp::UMin) > ext(&off, GLOp::UMin) || umin == 0, "{form}: the level is capped at the game's largest");
+            assert!(constants(&on).contains(&INFO_BASE_SHIFT) && constants(&on).contains(&MAX_LEVEL), "{form}: the base level is added from the info word");
+            assert!(!constants(&off).contains(&INFO_BASE_SHIFT), "{form}: nothing of the feedback without it");
+        }
+        // Without `_cl` no clamp minimum is added beyond the chain's own.
+        let (a, _) = make("image_sample_d", Stage::Fragment);
+        let (b, _) = make("image_sample_d_cl", Stage::Fragment);
+        assert_eq!(ext(&b, GLOp::FMin), ext(&a, GLOp::FMin) + 1);
+    }
+
+    /// A load, a store and an atomic count their level operand (view relative, clamped to the view's last level: one UMin of the operand with the
+    /// info word's level count), the forms without an operand the base level (no clamp, no operand read); the mip forms read one more address dword.
+    #[test]
+    fn load_store_and_atomic_count_their_level_operand() {
+        let umin = |m: &Module| {
+            m.functions
+                .iter()
+                .flat_map(|f| f.blocks.iter().flat_map(|b| b.instructions.iter()))
+                .filter(|i| i.class.opcode == Op::ExtInst && i.operands.iter().any(|o| matches!(o, Operand::LiteralExtInstInteger(x) if *x == GLOp::UMin as u32)))
+                .count()
+        };
+        for (form, operand) in [("image_load", false), ("image_load_mip", true), ("image_store", false), ("image_store_mip", true), ("image_atomic_add", false)] {
+            let class = if form.starts_with("image_atomic") { NumClass::Uint } else { NumClass::Float };
+            let on = ops_of(&bindless_translation_of(form, Stage::Compute, true, class).unwrap_or_else(|e| panic!("{form}: {e}")));
+            let off = ops_of(&bindless_translation_of(form, Stage::Compute, false, class).unwrap());
+            // The cap at the game's largest level is one UMin in every form; the operand's clamp to the view's last level is a second one.
+            assert!(umin(&on) - umin(&off) >= if operand { 2 } else { 1 }, "{form}: {} {}", umin(&on), umin(&off));
+            assert_eq!(count(&on, Op::ImageQueryLod), 0, "{form}: no query");
+        }
+    }
+
+    /// A compute stage: every explicit-LOD form a dispatch of a counted T# can name records its bank (an atomic minimum) and its lane count (a subgroup
+    /// reduction and an atomic add), through the same feedback buffer and the same arithmetic a pixel stage has (Vulkan "LOD Operation" and "Image
+    /// Level(s) Selection" do not depend on the stage for an explicit level), with no helper invocation test (a compute invocation has none).
+    #[test]
+    fn a_compute_stage_records_the_bank_and_the_lane_count_of_every_explicit_lod_form() {
+        for form in ["image_sample_l", "image_sample_lz", "image_sample_l_o", "image_sample_lz_o"] {
+            let off = match bindless_translation(form, Stage::Compute, false) {
+                Ok(o) => o,
+                Err(e) => {
+                    // (A form the translation itself refuses has no feedback to add: the offset forms are asked, the plain ones must translate.)
+                    assert!(form.ends_with("_o"), "{form}: {e}");
+                    continue;
+                }
+            };
+            let on = bindless_translation(form, Stage::Compute, true).unwrap_or_else(|e| panic!("{form}: {e}"));
+            let (m_on, m_off) = (ops_of(&on), ops_of(&off));
+            assert_eq!(count(&m_on, Op::ImageQueryLod), 0, "{form}: the level is the instruction's own, not a query");
+            assert!(count(&m_on, Op::AtomicUMin) >= 1 && count(&m_on, Op::AtomicIAdd) >= 1, "{form}: the bank's finest level and its count");
+            assert!(count(&m_on, Op::GroupNonUniformUMin) >= 1 && count(&m_on, Op::GroupNonUniformIAdd) >= 1, "{form}: the lanes of a subgroup add once");
+            assert_eq!(atomics(&m_off), 0, "{form}: a translation without the feedback has no atomic");
+            assert!(!m_on.annotations.iter().any(|i| i.operands.iter().any(|o| matches!(o, Operand::BuiltIn(BuiltIn::HelperInvocation)))), "{form}: no helper invocation in a compute stage");
+            // The fixed layout carries no binding for the feedback and no other binding: the buffer is reached by the address in the stage's data.
+            assert!(!on.bindings.iter().any(|b| b.kind == BindingKind::LodStats));
+            assert_eq!(on.bindings.len(), off.bindings.len(), "{form}");
+        }
+    }
+
+    #[test]
+    fn a_compute_stage_has_its_feed_address_after_the_unused_clip_dword() {
+        let words = program("image_sample_l");
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 24, 0);
+        // A compute stage has no clip control or presence word: the dword is unused and the address follows it, as in a pixel or vertex stage.
+        assert_eq!(lod_feed_offset(&plan), sgpr_data_dwords_bindless(&plan) + 1);
     }
 
     #[test]
@@ -930,12 +1338,22 @@ mod tests {
 
     #[test]
     fn the_info_and_sampler_words_round_trip() {
-        let w = info_word(77, 5, 0x180);
+        let w = info_word(77, 0, 5, 0x180);
         assert_eq!(w & INFO_BANK_MASK, 77);
         assert_eq!((w >> INFO_LEVELS_SHIFT) & 0xF, 4);
         assert_eq!((w >> INFO_MIN_LOD_SHIFT) & 0xFFF, 0x180);
+        assert_eq!((w >> INFO_BASE_SHIFT) & 0xF, 0);
         assert!(w >= LOD_INFO_ENABLED);
-        assert_eq!(info_word(255, 1, 0) & 0xFFFF, 255);
+        // The base level has its own four bits, whatever the other fields hold.
+        for base in 0..16 {
+            let w = info_word(255, base, 15, 0xFFF);
+            assert_eq!((w >> INFO_BASE_SHIFT) & 0xF, base);
+            assert_eq!((w >> INFO_LEVELS_SHIFT) & 0xF, 14);
+            assert_eq!((w >> INFO_MIN_LOD_SHIFT) & 0xFFF, 0xFFF);
+            assert_eq!(w & INFO_BANK_MASK, 255);
+            assert_eq!(w >> 28, 8, "only the enable above the base level");
+        }
+        assert_eq!(info_word(255, 0, 1, 0) & 0xFFFF, 255);
         let s = sampler_info(-0.5, 0.25, 12.0, 15.0, true);
         assert_eq!(f32::from_bits(s[0]), -0.5);
         assert_eq!((f32::from_bits(s[1]), f32::from_bits(s[2])), (0.25, 12.0));
@@ -946,17 +1364,55 @@ mod tests {
 
     #[test]
     fn the_level_a_sample_reads_follows_the_vulkan_selection_for_every_mode() {
-        // LINEAR: floor of the clamped level; NEAREST: rounded, a half is the device's.
-        assert_eq!(finest_level(2.7, 0.0, 15.0, 9, 0.0, false), Ok(2));
-        assert_eq!(finest_level(2.7, 0.0, 15.0, 9, 0.0, true), Ok(3));
-        assert_eq!(finest_level(-3.0, 0.0, 15.0, 9, 0.0, false), Ok(0), "magnification reads level 0");
-        assert_eq!(finest_level(20.0, 0.0, 15.0, 9, 0.0, false), Ok(9), "the view's last level");
-        assert_eq!(finest_level(20.0, 0.0, 4.5, 9, 0.0, false), Ok(4), "the sampler's maximum LOD");
-        assert_eq!(finest_level(0.0, 2.0, 15.0, 9, 0.0, false), Ok(2), "the sampler's minimum LOD");
-        assert_eq!(finest_level(0.0, 0.0, 15.0, 9, 3.0, false), Ok(3), "the view's minimum LOD");
-        assert_eq!(finest_level(4.5, 0.0, 15.0, 9, 0.0, true), Err(name::NEAREST_TIE));
-        assert_eq!(finest_level(4.5, 0.0, 15.0, 9, 0.0, false), Ok(4), "no tie in LINEAR");
-        assert_eq!(finest_level(4.0, 0.0, 15.0, 9, 0.0, true), Ok(4));
+        let lvl = |lambda: f32, min: f32, max: f32, q: u32, vmin: f32, nearest: bool, base: u32| finest_level(lambda, None, min, max, q, vmin, nearest, base);
+        // LINEAR: floor of the clamped level; NEAREST: rounded, a half is the device's (the estimate rounds it up).
+        assert_eq!(lvl(2.7, 0.0, 15.0, 9, 0.0, false, 0), 2);
+        assert_eq!(lvl(2.7, 0.0, 15.0, 9, 0.0, true, 0), 3);
+        assert_eq!(lvl(-3.0, 0.0, 15.0, 9, 0.0, false, 0), 0, "magnification reads level 0");
+        assert_eq!(lvl(20.0, 0.0, 15.0, 9, 0.0, false, 0), 9, "the view's last level");
+        assert_eq!(lvl(20.0, 0.0, 4.5, 9, 0.0, false, 0), 4, "the sampler's maximum LOD");
+        assert_eq!(lvl(0.0, 2.0, 15.0, 9, 0.0, false, 0), 2, "the sampler's minimum LOD");
+        assert_eq!(lvl(0.0, 0.0, 15.0, 9, 3.0, false, 0), 3, "the view's minimum LOD");
+        assert_eq!(lvl(0.0, 0.0, 15.0, 9, 2.75, false, 0), 2, "the view's minimum LOD fraction is the float: floor(2.75)");
+        assert_eq!(lvl(0.0, 0.0, 15.0, 9, 2.75, true, 0), 3, "and rounds as the float in NEAREST mode");
+        assert_eq!(lvl(4.5, 0.0, 15.0, 9, 0.0, true, 0), 5, "a nearest tie is the device's choice: the estimate takes floor(d + 0.5)");
+        assert_eq!(lvl(4.5, 0.0, 15.0, 9, 0.0, false, 0), 4, "no tie in LINEAR");
+        assert_eq!(lvl(4.0, 0.0, 15.0, 9, 0.0, true, 0), 4);
+        // A view's base level is added (RDNA2 ISA Table 45: base level, the largest mip level in the view): the level is absolute.
+        assert_eq!(lvl(0.0, 0.0, 15.0, 5, 0.0, false, 2), 2, "a level-0 sample of a view based at 2 counts 2");
+        assert_eq!(lvl(1.2, 0.0, 15.0, 5, 0.0, false, 2), 3);
+        assert_eq!(lvl(9.0, 0.0, 15.0, 5, 0.0, false, 2), 7, "the view's last level, absolute");
+        assert_eq!(lvl(13.0, 0.0, 15.0, 12, 0.0, false, 5), MAX_LEVEL, "the game's field holds 14 at most");
+        // `_cl` (RDNA2 ISA Table 44: "no larger than this value") clamps the computed LOD from above, before the sampler's own clamps.
+        assert_eq!(finest_level(6.0, Some(2.5), 0.0, 15.0, 9, 0.0, false, 0), 2);
+        assert_eq!(finest_level(1.0, Some(2.5), 0.0, 15.0, 9, 0.0, false, 0), 1, "a clamp above the LOD changes nothing");
+        assert_eq!(finest_level(6.0, Some(0.5), 3.0, 15.0, 9, 0.0, false, 0), 3, "the sampler's minimum LOD still applies after the clamp");
+    }
+
+    #[test]
+    fn the_estimates_of_the_other_forms_follow_their_rules() {
+        // Gradients (Vulkan "Scale Factor" lower bound, the larger axis): a 256x256 level 0, 1/128 texel-space step on x, a quarter of it on y.
+        let size = [256.0, 256.0];
+        assert!((gradient_lambda(&[1.0 / 128.0, 0.0], &[0.0, 1.0 / 512.0], &size) - 1.0).abs() < 1e-6, "rho_x = 2 texels: log2 = 1");
+        assert!((gradient_lambda(&[0.0, 0.0], &[0.0, 1.0 / 32.0], &size) - 3.0).abs() < 1e-6, "the larger axis is the y one: 8 texels");
+        assert!((gradient_lambda(&[3.0 / 256.0, 4.0 / 256.0], &[0.0, 0.0], &size) - 5f32.log2()).abs() < 1e-6, "a length, not a component: sqrt(9 + 16)");
+        assert_eq!(gradient_lambda(&[0.0, 0.0], &[0.0, 0.0], &size), f32::NEG_INFINITY, "no footprint: the lowest level after the clamps");
+        assert_eq!(finest_level(gradient_lambda(&[0.0, 0.0], &[0.0, 0.0], &size), None, 0.0, 15.0, 8, 0.0, false, 0), 0);
+        assert_eq!(finest_level(gradient_lambda(&[1.0 / 16.0, 0.0], &[0.0, 0.0], &size), None, 0.0, 15.0, 8, 0.0, false, 3), 3 + 4);
+        // Implicit: the card's own query x, the clamp operand above, the base added.
+        assert_eq!(implicit_level(2.7, None, 0), 2);
+        assert_eq!(implicit_level(2.7, None, 2), 4);
+        assert_eq!(implicit_level(-1.0, None, 0), 0);
+        assert_eq!(implicit_level(2.7, Some(1.5), 0), 1);
+        assert_eq!(implicit_level(2.7, Some(-4.0), 1), 1, "a clamp below zero is the first level");
+        assert_eq!(implicit_level(20.0, None, 0), MAX_LEVEL);
+        // Load, store, atomic: the operand, view relative, clamped to the view's last level; the base level where there is none.
+        assert_eq!(operand_level(Some(3), 5, 0), 3);
+        assert_eq!(operand_level(Some(9), 5, 0), 5, "past the view's last level");
+        assert_eq!(operand_level(Some(3), 5, 2), 5, "the view starts at 2");
+        assert_eq!(operand_level(None, 5, 2), 2, "a load without a level operand reads the view's level 0, absolute 2");
+        assert_eq!(operand_level(None, 0, 0), 0);
+        assert_eq!(operand_level(Some(u32::MAX), 14, 0), MAX_LEVEL);
     }
 
     #[test]
@@ -983,6 +1439,31 @@ mod tests {
         assert!(!LodOffer { stores: [true, false, true], ..full }.of(Stage::Fragment), "no fragmentStoresAndAtomics");
         assert!(!LodOffer { addresses: false, ..full }.of(Stage::Compute));
         assert!(!LodOffer::default().of(Stage::Compute));
+    }
+
+    /// The offer as each stage kind sees it (`stages`) and its rebuilt form (`of_stages`) answer `of` the same, for every value of the three
+    /// stage kinds and for each raw fact that takes a stage's offer away.
+    #[test]
+    fn the_stage_offers_round_trip_and_follow_each_raw_fact() {
+        let kinds = [Stage::Vertex, Stage::Fragment, Stage::Compute];
+        for bits in 0..8u32 {
+            let s = [bits & 1 != 0, bits & 2 != 0, bits & 4 != 0];
+            let o = LodOffer::of_stages(s);
+            assert_eq!(o.stages(), s, "{s:?}");
+            for (k, st) in kinds.iter().enumerate() {
+                assert_eq!(o.of(*st), s[k], "{s:?}");
+            }
+        }
+        let full = LodOffer { subgroup_ops: true, subgroup_stages: [true; 3], stores: [true; 3], addresses: true };
+        assert_eq!(full.stages(), [true; 3]);
+        assert_eq!(LodOffer { addresses: false, ..full }.stages(), [false; 3], "no addresses: no stage");
+        assert_eq!(LodOffer { subgroup_ops: false, ..full }.stages(), [false; 3], "no subgroup operations: no stage");
+        assert_eq!(LodOffer { stores: [false, true, true], ..full }.stages(), [false, true, true]);
+        assert_eq!(LodOffer { subgroup_stages: [true, true, false], ..full }.stages(), [true, true, false]);
+        assert_eq!(LodOffer::default().stages(), [false; 3], "nothing offered");
+        // A rebuilt offer carries the same translation decision as the raw one (the must-change-nothing case): every stage kind agrees.
+        let raw = LodOffer { subgroup_ops: true, subgroup_stages: [true, false, true], stores: [true, true, true], addresses: true };
+        assert_eq!(LodOffer::of_stages(raw.stages()).stages(), raw.stages());
     }
 
     #[test]

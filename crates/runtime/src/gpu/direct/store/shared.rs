@@ -632,7 +632,7 @@ mod tests {
     /// A pixel stage: the fixed prefix and the context pairs `pairs` (register, value), then `sh` pairs.
     fn pixel(control: u32, sh: &[(u32, u32)]) -> StageRecord {
         let mut stage = sample().vs;
-        stage.spec = stage.spec.replacen("s1 v ", "s1 f ", 1);
+        stage.spec = stage.spec.replacen("s2 v ", "s2 f ", 1);
         stage.header[0x1b] = 1;
         stage.header[0x1c] = sh.len() as u8;
         stage.header.extend_from_slice(&0x203u32.to_le_bytes());

@@ -78,12 +78,29 @@ fn required_lanes() -> u32 {
 /// size and full subgroups (Vulkan spec, VkPipelineShaderStageCreateFlagBits REQUIRE_FULL_SUBGROUPS,
 /// VkPipelineShaderStageRequiredSubgroupSizeCreateInfo; the local size in X, one row of all the threads (`T::identity`), a multiple
 /// of the size). Where no size can be required the group is measured in 32 lanes, as the translation's identity is.
-fn whole_subgroups(program: &ComputeProgram) -> bool {
-    let lanes = u64::from(required_lanes().max(32));
+fn whole_subgroups_for(program: &ComputeProgram, lanes: u32) -> bool {
+    let lanes = u64::from(lanes.max(32));
     program.regs().map_or(false, |regs| {
         let threads: u64 = regs.num_thread.iter().map(|&x| u64::from((x & 0xFFFF).max(1))).product();
-        threads % lanes == 0
+        threads % lanes == 0 || program.cs.key_spec().is_ok_and(|s| s.lane_pad)
     })
+}
+
+#[cfg(test)]
+pub(super) fn whole_subgroups(program: &ComputeProgram) -> bool {
+    whole_subgroups_for(program, 32)
+}
+
+/// Whether the program's pipeline is made with 32-lane full subgroups, given what the device offers (`Ctx::compute_full32`, the reported
+/// computeFullSubgroups and requiredSubgroupSize 32 for compute): a whole-subgroup or padded program needs them, and a device that does not
+/// offer them refuses it by name (`lane_identity_device`), the one named fallback. Any other program needs neither.
+#[cfg(test)]
+pub(super) fn full_subgroups(program: &ComputeProgram, compute_full32: bool) -> Result<bool, Refusal> {
+    let whole = whole_subgroups(program);
+    if whole && !compute_full32 {
+        return Err(Refusal::new(refusal::LANE_IDENTITY_DEVICE));
+    }
+    Ok(whole)
 }
 
 fn header(c: &runtime_vk::Ctx, program: &ComputeProgram) -> BinaryHeader {
@@ -92,7 +109,7 @@ fn header(c: &runtime_vk::Ctx, program: &ComputeProgram) -> BinaryHeader {
         next_stage: 0,
         spirv_hash: program.cs.spirv_hash,
         bindings_hash: bindings_hash(program.flags, &program.bindings),
-        subgroup_size: if required_lanes() != 0 && whole_subgroups(program) { required_lanes() } else if c.wants_subgroup32(vk::ShaderStageFlags::COMPUTE) { 32 } else { 0 },
+        subgroup_size: if required_lanes() != 0 && whole_subgroups_for(program, required_lanes()) { required_lanes() } else if c.wants_subgroup32(vk::ShaderStageFlags::COMPUTE) { 32 } else { 0 },
         ps_facts: PsFacts::default(),
     }
 }
@@ -173,7 +190,7 @@ fn create(c: &runtime_vk::Ctx, d: &Device, program: &ComputeProgram, code_type: 
         }
     }
     let (set_layout, pipeline_layout) = layouts(c, program)?;
-    let (bindless, addresses) = program.cs.key_spec().map_or((false, false), |s| (s.bindless, s.addresses));
+    let (bindless, addresses, lod_stats) = program.cs.key_spec().map_or((false, false, false), |s| (s.bindless, s.addresses, s.lod_stats));
     let table = if bindless { crate::gpu::native_frame::bindless::set_layout().unwrap_or_default() } else { vk::DescriptorSetLayout::null() };
     let both = [table, set_layout];
     let interface = Interface {
@@ -181,7 +198,7 @@ fn create(c: &runtime_vk::Ctx, d: &Device, program: &ComputeProgram, code_type: 
         push_ranges: if bindless { &crate::gpu::native_frame::bindless::PUSH_RANGE } else { &[] },
         layout_generation: 0,
     };
-    let whole = whole_subgroups(program);
+    let whole = whole_subgroups_for(program, required_lanes());
     if whole && required_lanes() == 0 {
         destroy_layouts(c, set_layout, pipeline_layout);
         return Err(Refusal::new(refusal::LANE_IDENTITY_DEVICE));
@@ -190,7 +207,7 @@ fn create(c: &runtime_vk::Ctx, d: &Device, program: &ComputeProgram, code_type: 
     let subgroup = if full { Some(required_lanes()) } else { c.wants_subgroup32(vk::ShaderStageFlags::COMPUTE).then_some(32) };
     match unsafe { d.create_stage_full(&interface, vk::ShaderStageFlags::COMPUTE, vk::ShaderStageFlags::empty(), code_type, bytes, subgroup, full) } {
         Ok(shader) => Ok(ComputeObject {
-            shader, set_layout, pipeline_layout, push: program.push, sgpr_pc: program.sgpr_pc, bindless, addresses,
+            shader, set_layout, pipeline_layout, push: program.push, sgpr_pc: program.sgpr_pc, bindless, addresses, lod_stats,
             local_size: [regs.num_thread[0] & 0xFFFF, regs.num_thread[1] & 0xFFFF, regs.num_thread[2] & 0xFFFF],
         }),
         Err(e) => {
@@ -246,7 +263,7 @@ fn driver_input(c: &runtime_vk::Ctx, program: &ComputeProgram) -> Option<Vec<u8>
     if program.sgpr_pc || program.regs().is_err() {
         return None;
     }
-    let whole = whole_subgroups(program);
+    let whole = whole_subgroups_for(program, required_lanes());
     if whole && required_lanes() == 0 {
         return None;
     }

@@ -1251,8 +1251,9 @@ impl Builder {
     }
 
     fn export(&mut self, i: &Inst, pos: &mut Option<[u16; 4]>) -> Result<(), &'static str> {
-        // Position 0 only: the others (the layer, the viewport index, the clip and cull distances) are named by the draw's own
-        // registers, which the draw state refuses, and the native stage ignores them.
+        // Position 0 only: the others (the layer, the viewport index, the clip and cull distances) are outputs of the stage the draw's own
+        // registers name. A draw whose primitives pick a layer or a viewport index proves no cover (the draw takes `Overwrites::default()`
+        // for it, `draw::record`); the distances only clip or cull inside the rectangle this walk bounds, never outside it.
         if i.exp_target() != 12 {
             return Ok(());
         }

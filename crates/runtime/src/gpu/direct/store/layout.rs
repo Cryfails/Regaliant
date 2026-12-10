@@ -159,7 +159,7 @@ mod tests {
     fn stage(fragment: bool, bindings: &[(u32, BindingKind)], sgpr_pc: Option<u32>) -> Translated {
         let mut record = super::super::tests::sample().vs;
         if fragment {
-            record.spec = record.spec.replacen("s1 v ", "s1 f ", 1);
+            record.spec = record.spec.replacen("s2 v ", "s2 f ", 1);
         }
         let mut t = crate::gpu::shaders::translate_code_unkept(&record.code, record.code_hash, record.key_spec().unwrap()).unwrap();
         t.out.bindings = bindings.iter().map(|&(binding, kind)| tr::Binding { binding, kind }).collect();

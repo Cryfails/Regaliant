@@ -214,6 +214,20 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
                 }
                 vg += n;
             }
+            // The primitive ordered pixel shading SGPRs (RDNA 2 ISA 3.12.2, pixel shader SGPR initialisation: the user data, then {bc_optimize,
+            // prim_mask, lds_offset} (always one SGPR), then {ps_wave_id, ps_wave_index} when WAVE_CNT_EN (refused by the stage decode, so
+            // never present), then the POPS collision wave id when LOAD_COLLISION_WAVEID, then {16'b0, intra-wave quad overlap} when
+            // LOAD_INTRAWAVE_COLLISION). The collision word says "did not overlap" (`POPS_COLLISION_SGPR`) and the quad overlap mask is 0: the ordering
+            // the program's wait stands for is the Vulkan interlock's (`Spec::pops_interlock`). Two constant stores per wave, only for a program that loads them.
+            let (collision, intrawave) = super::ps_collision_sgprs(tr.spec);
+            if let Some(at) = collision {
+                let k = tr.u(super::POPS_COLLISION_SGPR);
+                tr.set_sreg(at, k)?;
+            }
+            if let Some(at) = intrawave {
+                let k = tr.u(0);
+                tr.set_sreg(at, k)?;
+            }
         }
         Stage::Compute => {
             let identity = tr.identity;
@@ -297,6 +311,17 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
                 tr.set_sreg(s, v)?;
             }
             tr.local_index = Some(idx);
+            // A padded group (`Spec::lane_pad`): an invocation past the group's threads is a lane with no work-item, which starts with its
+            // EXEC bit 0 (RDNA 2 ISA, section 3.12.1, Table 6: EXEC is "workitem valid mask") and so writes nothing until the program turns
+            // its bit on. In wave-mask mode the entry masks are the valid masks already (`translate`), the lane's own bit in them is 0.
+            if tr.pad_threads != 0 && !tr.wave_masks {
+                let threads: u32 = tr.spec.cs_local_size.iter().map(|&x| x.max(1)).product();
+                let kt = tr.u(threads);
+                let valid = e(tr.b.u_less_than(tr.t.bool_, None, idx, kt))?;
+                let (one, zero) = (tr.u(1), tr.u(0));
+                let lo = e(tr.b.select(tr.t.u32, None, valid, one, zero))?;
+                tr.set_sreg(crate::OP_EXEC_LO as u32, lo)?;
+            }
             // (Subgroup waves: lanes numbered within the subgroup, `T::lane`.)
             if !tr.sg_waves {
                 let km = tr.u(if tr.spec.wave64 { 63 } else { 31 });
@@ -4870,10 +4895,13 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
                 cs[2] = slice_clamp(tr, ins, image, l, Layers::of(storage))?;
             }
             let coord = int_coord(tr, idim, rdim, cs)?;
+            // The level operand's raw dword (`lodfeed::after_operand` counts it).
+            let mut level_raw = None;
             let res = if storage {
                 // image_load_mip reads the level its operand selects.
                 let img = if mips && name == "image_load_mip" {
                     let lod = ad.take_int(tr, a16)?;
+                    level_raw = Some(lod);
                     mip_view(tr, var, img_ty, lod, bind)?
                 } else {
                     image
@@ -4885,12 +4913,16 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
             } else {
                 let lod = if name == "image_load_mip" {
                     let v = ad.take_int(tr, a16)?;
+                    level_raw = Some(v);
                     tr.to_i(v)?
                 } else {
                     tr.i(0)
                 };
                 e(tr.b.image_fetch(res_ty, None, image, coord, Some(ImageOperands::LOD), [Operand::IdRef(lod)]))?
             };
+            if tr.spec.bindless && tr.spec.lod_stats {
+                super::lodfeed::after_operand(tr, ins, level_raw)?;
+            }
             if d16 {
                 // Enabled components packed as 16-bit halves, two per VGPR.
                 let mut halves = Vec::new();
@@ -4937,8 +4969,10 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
             // written.
             let mut target = image;
             let mut in_range = None;
+            let mut level_raw = None;
             if name == "image_store_mip" {
                 let lod = ad.take_int(tr, a16)?;
+                level_raw = Some(lod);
                 if mips {
                     target = mip_view(tr, var, img_ty, lod, bind)?;
                     in_range = Some(mip_in_range(tr, ins, lod)?);
@@ -4988,7 +5022,11 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
             if let Some(k) = in_range {
                 act = e(tr.b.logical_and(tr.t.bool_, None, act, k))?;
             }
-            tr.guarded(act, &mut |tr| ok(tr.b.image_write(target, coord, texel, None, [])))
+            tr.guarded(act, &mut |tr| ok(tr.b.image_write(target, coord, texel, None, [])))?;
+            if tr.spec.bindless && tr.spec.lod_stats {
+                super::lodfeed::after_operand(tr, ins, level_raw)?;
+            }
+            Ok(())
         }
         n if n.starts_with("image_atomic_") => {
             // RDNA2 ISA, MIMG atomics: "tmp = MEM[ADDR]; MEM[ADDR] = op(tmp, DATA); RETURN_DATA = tmp" on 32 bits, the
@@ -5032,7 +5070,12 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
                     }
                 }
                 Ok(())
-            })
+            })?;
+            // An atomic has no level operand: the view's level (its base level).
+            if tr.spec.bindless && tr.spec.lod_stats {
+                super::lodfeed::after_operand(tr, ins, None)?;
+            }
+            Ok(())
         }
         "image_get_resinfo" => {
             // [width, height, depth or layers, levels]
@@ -6156,12 +6199,28 @@ fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Word, si: Opt
     // After the sample (its sampled image is consumed in this block; the
     // statistics open blocks of their own).
     if tr.spec.bindless && tr.spec.lod_stats {
-        // The fixed layout: the feedback buffer by address, the level the card's own (`lodfeed`); the forms it has no rule for add nothing
-        // (the runtime names a counted T# they read, at the packet).
+        // The fixed layout: the feedback buffer by address, the level the card's own or an estimate by the form's rule (`lodfeed`; the runtime
+        // names the estimate, `lod_stats_estimate:<form>`, where a counted T# is read by it).
         let msaa = matches!(rdim, ImageDim::D2Msaa | ImageDim::D2MsaaArray);
-        let form = super::lodfeed::lod_form(name, tr.spec.stage, msaa);
+        let lu = super::lodfeed::lod_use(name, tr.spec.stage, msaa);
+        // Gradients of a cube are replaced by LOD 0 in the read above: the level Vulkan selects is that of an explicit LOD 0.
+        let form = if lu.form == super::lodfeed::LodForm::Gradient && cube { super::lodfeed::LodForm::ExplicitZero } else { lu.form };
         if form.handled() {
-            super::lodfeed::after_sample(tr, ins, simg, coord, rdim, form, bias, lod_or_clamp)?;
+            let grad = match (&derivs, cube) {
+                (Some((dx, dy)), false) => Some((dx.as_slice(), dy.as_slice())),
+                _ => None,
+            };
+            let s = super::lodfeed::SampleIn {
+                image,
+                simg,
+                coord,
+                rdim,
+                bias,
+                lod: if has_l { lod_or_clamp } else { None },
+                clamp: if has_cl && !has_l { lod_or_clamp } else { None },
+                grad,
+            };
+            super::lodfeed::after_sample(tr, ins, &s, form)?;
         }
     } else if tr.lod_stats_var.is_some() && !gather && !has_c {
         let how = match (&derivs, cube) {
@@ -6267,19 +6326,14 @@ fn compare_texels(tr: &mut T, ins: &Inst, image: Word, simg: Word, coord: Word, 
 /// near, bit 1 far) says which plane clips; one that does not writes 1.0, positive everywhere, so no primitive is clipped by
 /// it. Vulkan (chapters/clipping.adoc, Primitive Clipping): a primitive is clipped to the half-space where each clip distance
 /// is not negative, and the interpolated distance is linear in clip space, as the hardware clips against its plane.
+///
+/// With the stage's own clip distances (`Spec::vs_out`, `posexport`) the array is longer (the two planes are its first two elements) and
+/// the planes are stored as elements; without them it is the two-element array stored whole, as it always was.
 fn clip_distances(tr: &mut T, z: Word, w: Word) -> R<()> {
     let (u, f, bt) = (tr.t.u32, tr.t.f32, tr.t.bool_);
     let two = tr.u(2);
     let arr_ty = tr.b.type_array(f, two);
-    let var = match tr.clip_var {
-        Some(v) => v,
-        None => {
-            tr.b.capability(spirv::Capability::ClipDistance);
-            let v = tr.output(arr_ty, Some(BuiltIn::ClipDistance), None);
-            tr.clip_var = Some(v);
-            v
-        }
-    };
+    let (var, len) = super::posexport::clip_var(tr);
     let info = tr.sgpr_data(super::clip_info_offset(&tr.plan, tr.spec.bindless))?;
     let zero = tr.u(0);
     let one_f = tr.f(1.0);
@@ -6291,8 +6345,17 @@ fn clip_distances(tr: &mut T, z: Word, w: Word) -> R<()> {
         let clips = e(tr.b.i_not_equal(bt, None, on, zero))?;
         d.push(e(tr.b.select(f, None, clips, plane, one_f))?);
     }
-    let v = e(tr.b.composite_construct(arr_ty, None, d))?;
-    ok(tr.b.store(var, v, None, []))
+    if len == 2 {
+        let v = e(tr.b.composite_construct(arr_ty, None, d))?;
+        return ok(tr.b.store(var, v, None, []));
+    }
+    let p = tr.b.type_pointer(None, StorageClass::Output, f);
+    for (k, plane) in d.into_iter().enumerate() {
+        let at = tr.u(k as u32);
+        let elem = e(tr.b.access_chain(p, None, var, [at]))?;
+        ok(tr.b.store(elem, plane, None, []))?;
+    }
+    Ok(())
 }
 
 /// The point size of the draw (`Spec::clip_planes`): `PointSize` is the size the draw's control dword (`clip_info_offset`, bits 16..31) holds in
@@ -6300,16 +6363,16 @@ fn clip_distances(tr: &mut T, z: Word, w: Word) -> R<()> {
 /// `size` pixels), i.e. bits / 8 pixels. A word of 0 is Vulkan's default (Built-in Variables, PointSize: "If PointSize is not written, a default
 /// value of 1.0 is used"). Vulkan clamps the written value to pointSizeRange and supports a size other than 1.0 only with largePoints; the draw
 /// refuses (`point_size_unoffered`) a size the device does not offer. Per vertex: one load of the dword, a shift, a convert, a divide and a select.
+///
+/// The stage has one `PointSize` variable (`posexport::point_size_var`) and one writer of it: where PA_CL_VS_OUT_CNTL.USE_VTX_POINT_SIZE is set the
+/// program's own export is the size (the hardware reads it from the position export, `posexport`) and the draw's dword is not read, else this
+/// is (`posexport::program_sets_point_size`).
 fn point_size(tr: &mut T) -> R<()> {
+    if super::posexport::program_sets_point_size(tr.spec.vs_out) {
+        return Ok(());
+    }
     let (u, f, bt) = (tr.t.u32, tr.t.f32, tr.t.bool_);
-    let var = match tr.point_var {
-        Some(v) => v,
-        None => {
-            let v = tr.output(f, Some(BuiltIn::PointSize), None);
-            tr.point_var = Some(v);
-            v
-        }
-    };
+    let var = super::posexport::point_size_var(tr);
     let info = tr.sgpr_data(super::clip_info_offset(&tr.plan, tr.spec.bindless))?;
     let sixteen = tr.u(16);
     let half = e(tr.b.shift_right_logical(u, None, info, sixteen))?;
@@ -6331,7 +6394,8 @@ fn point_size(tr: &mut T) -> R<()> {
 /// sample mask in `out[2]` (0x4); the `V_028710_SPI_SHADER_UINT16_ABGR` format (COMPR 1, stencil and sample mask only): stencil in
 /// X[23:16] ("Stencil should be in X[23:16]", `out[0]`, enabled channels 0x3) and the sample mask in Y[15:0] ("SampleMask should be
 /// in Y[15:0]", `out[1]`, 0xc), X and Y being the two dwords (VSRC0 and VSRC1) of a compressed export. The alpha channel (0x8) is
-/// Mesa's GFX11 alpha-to-coverage route only; no source here defines it for this hardware: it stays a warning (a refusal).
+/// Mesa's GFX11 alpha-to-coverage route only; no DB field of this hardware reads it (`gfx103.json` DB_SHADER_CONTROL), so it is
+/// ignored and counted (`mrtz_alpha`).
 ///
 /// The stencil is Vulkan's `FragStencilRefEXT` (VK_EXT_shader_stencil_export, `StencilExportEXT`, SPV_EXT_shader_stencil_export)
 /// and the mask its `SampleMask` output, each a value for all samples of the fragment: Vulkan (chapters/builtins, FragStencilRefEXT):
@@ -6387,9 +6451,11 @@ fn mrtz(tr: &mut T, ins: &Inst, vals: &[Word], act: Word) -> R<()> {
         if en & 4 != 0 {
             mask = Some(tr.to_u(vals[2])?);
         }
-        if en & 8 != 0 {
-            tr.warn(format!("{:#x}: mrtz alpha export (no source for this hardware)", ins.pc));
-        }
+        // The alpha channel (0x8) has no consumer on this hardware: no DB register field takes an alpha from the Z export (Mesa
+        // `gfx103.json` DB_SHADER_CONTROL: Z_EXPORT_ENABLE, STENCIL_TEST_VAL_EXPORT_ENABLE, STENCIL_OP_VAL_EXPORT_ENABLE and
+        // MASK_EXPORT_ENABLE are the Z exports; Mesa routes alpha to coverage through the Z export on GFX11 only). It is ignored,
+        // and a draw whose pixel stage exports it counts `mrtz_alpha_ignored` (`mrtz_alpha`).
+
     }
     if let Some(d) = depth {
         let var = match tr.out_depth {
@@ -6437,6 +6503,12 @@ fn mrtz(tr: &mut T, ins: &Inst, vals: &[Word], act: Word) -> R<()> {
     Ok(())
 }
 
+/// Whether the program exports the alpha channel (enabled-channels bit 0x8 of an uncompressed export) to the Z target: the draw counts
+/// `mrtz_alpha_ignored` for it (`mrtz`: no DB field of this hardware reads it).
+pub fn mrtz_alpha(insts: &[Inst]) -> bool {
+    insts.iter().any(|i| i.enc == Enc::Exp && i.exp_target() == 8 && !i.exp_compr() && i.exp_en() & 8 != 0)
+}
+
 pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
     // The DONE flag ("the final pixel shader or vertex-position export of the program ... set to zero for parameters", RDNA 2 ISA
     // guide, Table 56) marks the last export for the hardware's output unit; it carries no data, so it changes nothing in the
@@ -6458,6 +6530,7 @@ pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
         ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
         ok(tr.b.branch_conditional(nact, kill, merge, []))?;
         e(tr.b.begin_block(Some(kill)))?;
+        super::pops_end(tr)?;
         ok(tr.b.kill())?;
         e(tr.b.begin_block(Some(merge)))?;
     }
@@ -6673,10 +6746,15 @@ pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
                 point_size(tr)?;
             }
         }
-        // The guide's target list has "12-16 Position 0..4" (Table 56) and says what only POS0 carries (x, y, z, w); what the channels
-        // of POS1 to POS4 hold (point size, layer, viewport index, clip distances ...) is in no source this port holds, so the export
-        // is a named refusal: `export_pos_channels_undefined`.
-        13..=16 => tr.warn(format!("export to pos{} ignored: export_pos_channels_undefined (the guide defines the target, not its channels)", tgt - 12)),
+        // The guide's target list has "12-16 Position 0..4" (Table 56) and says what only POS0 carries (x, y, z, w). What POS1 to POS3
+        // carry is the vertex stage's export ABI, laid out by PA_CL_VS_OUT_CNTL (`posexport`: the misc vector, then the clip and cull
+        // distances): with the layout (`Spec::vs_out`) each lands in its Vulkan built-in. Without one, and for POS4 (no vector of
+        // PA_CL_VS_OUT_CNTL lands there), the export is a named refusal: `export_pos_channels_undefined`.
+        13..=15 if tr.spec.vs_out.is_some() => {
+            let w = tr.spec.vs_out.unwrap_or_default();
+            super::posexport::export(tr, ins, w, &vals)?;
+        }
+        13..=16 => tr.warn(format!("export to pos{} ignored: export_pos_channels_undefined (no layout of PA_CL_VS_OUT_CNTL gives the target a vector)", tgt - 12)),
         32..=63 => {
             let p = tgt - 32;
             // The interface by semantic: a parameter is written at its semantic's Location, and one no semantic names is not.

@@ -326,7 +326,7 @@ impl ComputeRegs {
 /// nesting, one variable per register, lane guards, per-mip storage views, known-active lanes, hardware
 /// bounds for scalar loads, the portable lane model (no per-lane, lockstep-off, subgroup-wave or
 /// subgroup-append mode: `shaders::apply_modes` takes none of them on any device, they rely on how a
-/// driver treats lanes that are off), no LOD statistics, no mirror marks, no batching,
+/// driver treats lanes that are off), no LOD statistics here (`lower_with` adds the fixed layout's feedback where the code and the device have it), no mirror marks, no batching,
 /// no device addresses, and the uniform SGPR block (`sgpr_ubo` 1, no push constant). The set is the
 /// default the old store's compute specs carry (`K` lines), minus the diagnosis modes and the mirror.
 pub(crate) fn native_spec(regs: &ComputeRegs, wave64: bool, resources: Vec<ResSpec>) -> Spec {
@@ -379,11 +379,14 @@ pub(crate) fn native_spec(regs: &ComputeRegs, wave64: bool, resources: Vec<ResSp
         out_semantics: Vec::new(),
         lane_identity: true,
         stencil_dropped: false,
+        lane_pad: false,
         vertex_input_limit: None,
         float_mode: Some(regs.float_mode()),
         vgprs: Some(regs.vgprs(wave64)),
-        ps_words: rdna::translate::PsWords::default(),
         tests_declare: rdna::translate::TestsDeclare::Nothing,
+        pops_interlock: false,
+        ps_words: rdna::translate::PsWords::default(),
+        vs_out: None,
         mark_twice: false,
         touch_twice: false,
         part_twice: false,
@@ -436,6 +439,8 @@ pub(crate) struct Lowered {
     pub recipe: Vec<RecipeRow>,
     pub resources: Vec<Resource>,
     pub warnings: Vec<String>,
+    /// The invocations the program's group has past its threads (`Spec::lane_pad`): 0 for a group that is not padded.
+    pub group_padded_lanes: u32,
 }
 
 fn binding_refusal(kind: BindingKind, bindless: bool, addresses: bool) -> Option<&'static str> {
@@ -573,6 +578,14 @@ pub(crate) fn lower_in(capture: &ComputeCapture, wave64: bool, resources: Option
 /// through device addresses the dispatch writes into its SGPR block (or a resolver kernel does, for a V# a shader wrote), so
 /// no descriptor of the program's own set is a buffer. `check_lanes`: the cross-lane check (`lanes::scan`) runs.
 pub(crate) fn lower_with(capture: &ComputeCapture, wave64: bool, resources: Option<&[ResSpec]>, bindless: bool, addresses: bool, check_lanes: bool) -> Result<Lowered, Refusal> {
+    lower_offered(capture, wave64, resources, bindless, addresses, check_lanes, &crate::gpu::offer_modes::current().lod_offer())
+}
+
+/// `lower_with` for a device that offers the LOD feedback as `offer` says (`lodfeed::stage_wants`: reported features only, never a card or a driver;
+/// `lower_with` takes it from the engine's modes, `offer_modes::Modes::lod_offer`, which are in the store's key, and never asks the process's device
+/// itself: a store tool run without Vulkan lowers with the modes it was given, a made-up report's). A program with an explicit-LOD sample is translated with the feedback only where the device offers it
+/// to a compute stage.
+pub(crate) fn lower_offered(capture: &ComputeCapture, wave64: bool, resources: Option<&[ResSpec]>, bindless: bool, addresses: bool, check_lanes: bool, offer: &rdna::translate::lodfeed::LodOffer) -> Result<Lowered, Refusal> {
     if addresses && !bindless {
         return Err(Refusal::new(refusal::BINDING_UNSUPPORTED));
     }
@@ -626,9 +639,23 @@ pub(crate) fn lower_with(capture: &ComputeCapture, wave64: bool, resources: Opti
     spec.bindless = bindless;
     // The fixed layout has no storage buffer descriptor: a program with a buffer or a global base reads it by address.
     spec.addresses = addresses || (bindless && plan.resources.iter().any(|r| matches!(r.kind, ResKind::Buffer | ResKind::Global)));
-    let spec_words = spec.to_words();
-    let translated = shaders::translate_code_unkept(&capture.code, capture.code_hash, spec.clone())
+    // The LOD feedback of the fixed layout (`lodfeed`): a program with an explicit-LOD sample, on a device that offers it to a compute stage, is
+    // translated with it, as a draw's stage is (`stagedecode::one_form_recorded_spec`). Nothing changes for any other program or device.
+    spec.lod_stats = crate::gpu::native_frame::lodfeed::stage_wants(offer, bindless, &insts, Stage::Compute);
+    let mut translated = shaders::translate_code_unkept(&capture.code, capture.code_hash, spec.clone())
         .map_err(|e| Refusal::with(refusal::TRANSLATE_REFUSED, normalized(&e)))?;
+    // A group that is not a whole number of 32-lane subgroups, whose program uses subgroup operations or lane reads, runs padded to whole
+    // subgroups with the lanes past the group's threads starting with EXEC off (`Spec::lane_pad`; ISA 3.12.1 Table 6; Vulkan
+    // REQUIRE_FULL_SUBGROUPS). Translated again with the flag; the flag is part of the program's spec words, so a stored program is
+    // lowered the same way when it is read back, and its pipeline is made with full 32-lane subgroups (`computevk::whole_subgroups`).
+    // Cost: translation time only, once per such program (a second translation); at run time the extra invocations of the last
+    // subgroup (fewer than 32 per group, lanes of a wave that is launched whole on a 32-lane device anyway).
+    if translated.out.pad_needed {
+        spec.lane_pad = true;
+        translated = shaders::translate_code_unkept(&capture.code, capture.code_hash, spec.clone())
+            .map_err(|e| Refusal::with(refusal::TRANSLATE_REFUSED, normalized(&e)))?;
+    }
+    let spec_words = spec.to_words();
     // The first-lane reads the scan left to the translation: each must have been translated by the path that is proven.
     if let Some(form) = super::lanes::first_lane_unproven(&lanes.first_lane, &lanes.first_lane_uniform, &translated.out.first_lane) {
         return Err(Refusal::with(refusal::CROSS_LANE_UNPROVEN, form));
@@ -701,7 +728,7 @@ pub(crate) fn lower_with(capture: &ComputeCapture, wave64: bool, resources: Opti
         kinds.push(Resource { res: index as u32, kind, writes: res.written });
     }
     let program = ComputeProgram { cs: record, modifier: capture.modifier, from_registers: capture.from_registers, push, sgpr_pc, flags, bindings, watchdog };
-    Ok(Lowered { program, spirv, recipe: rows, resources: kinds, warnings: translated.out.warnings.clone() })
+    Ok(Lowered { program, spirv, recipe: rows, resources: kinds, warnings: translated.out.warnings.clone(), group_padded_lanes: translated.out.group_padded_lanes })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -934,14 +961,27 @@ pub(crate) struct Census {
     /// Detail counts for the names that carry a reason (`translate_refused`, `translator_warning`,
     /// `compute_binding_unsupported`).
     pub details: BTreeMap<(String, String), u64>,
+    /// Programs that run padded (`Spec::lane_pad`) and the invocations they add per group, summed: the count row
+    /// `group_padded_lanes`.
+    pub group_padded_programs: u64,
+    pub group_padded_lanes: u64,
 }
 
 impl Census {
+    /// Counts a padded program (`Lowered::group_padded_lanes` not 0).
+    pub(crate) fn note_padded(&mut self, lowered: &Lowered) {
+        if lowered.group_padded_lanes != 0 {
+            self.group_padded_programs += 1;
+            self.group_padded_lanes += u64::from(lowered.group_padded_lanes);
+        }
+    }
+
     pub(crate) fn note(&mut self, outcome: &Result<Lowered, Refusal>) {
         self.items += 1;
         match outcome {
-            Ok(_) => {
+            Ok(lowered) => {
                 self.lowered += 1;
+                self.note_padded(lowered);
             }
             Err(refusal) => {
                 *self.refused.entry(refusal.name.clone()).or_default() += 1;
@@ -969,6 +1009,7 @@ impl Census {
         for ((name, detail), count) in details.into_iter().take(40) {
             rows.push(format!("COMPUTE CENSUS {label} detail name={name} count={count} reason=[{detail}]"));
         }
+        rows.push(format!("COMPUTE CENSUS {label} count name=group_padded_lanes programs={} lanes={}", self.group_padded_programs, self.group_padded_lanes));
         rows
     }
 }
@@ -1322,6 +1363,7 @@ pub(crate) fn load_programs_timed(paths: Vec<PathBuf>, threads: usize) -> Result
             Ok(again) => {
                 census.items += 1;
                 census.lowered += 1;
+                census.note_padded(&again);
                 loaded.push(again);
             }
             Err(refusal) => census.note(&Err(refusal)),
@@ -1391,7 +1433,7 @@ impl ComputeShape {
         let capture = ComputeCapture::decode(input.bytes(MAX_PROGRAM_BYTES)?)?;
         let text = std::str::from_utf8(input.bytes(256 * 1024)?).map_err(|_| "invalid spec text")?;
         input.end()?;
-        let spec = Spec::from_words(text).ok_or("the shape's spec does not parse")?;
+        let spec = Spec::from_words(text).ok_or_else(|| super::undecodable_words(text, "the shape's spec does not parse"))?;
         let shape = Self { capture, wave64: spec.wave64, resources: spec.resources, addresses: spec.addresses };
         if shape.spec_text().map_err(|e| e.to_string())? != text {
             return Err("the shape's spec is not the native one".into());
@@ -1416,19 +1458,40 @@ impl ComputeShape {
     }
 }
 
-/// The shapes of an input folder's `compute` directory, in file order. A file that does not read is an
-/// error, never skipped.
-pub(crate) fn read_shapes(input: &Path) -> Result<Vec<ComputeShape>, String> {
+/// The shapes of an input folder's `compute` directory, in file order, and how many shape files were skipped. A file that does not read is
+/// an error, never skipped, except one whose spec words are of another version token (`spec_words_old_token`, `undecodable_words`: a shape
+/// a build before the current words grammar wrote, which no folder name guards): that is counted, never read with this grammar, and the
+/// shape is made again under the current one when the input is made again. Per-frame cost: none (a build's input read, one text compare of a
+/// shape's first word per file).
+pub(crate) fn read_shapes_counted(input: &Path) -> Result<(Vec<ComputeShape>, usize), String> {
     let dir = child(input, "compute")?;
     let entries = match std::fs::read_dir(&dir) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), 0)),
         Err(e) => return Err(e.to_string()),
     };
     let mut paths: Vec<_> = entries.filter_map(Result::ok).map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|e| e == "a7cd")).collect();
     paths.sort();
-    paths.iter().map(|p| ComputeShape::read(p).map_err(|e| format!("{}: {e}", p.display()))).collect()
+    let mut shapes = Vec::with_capacity(paths.len());
+    let mut old = 0;
+    for path in &paths {
+        match ComputeShape::read(path) {
+            Ok(shape) => shapes.push(shape),
+            Err(e) if super::is_old_token(&e) => old += 1,
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        }
+    }
+    Ok((shapes, old))
+}
+
+/// `read_shapes_counted`, the skipped count printed once as a named line when it is not zero.
+pub(crate) fn read_shapes(input: &Path) -> Result<Vec<ComputeShape>, String> {
+    let (shapes, old) = read_shapes_counted(input)?;
+    if old > 0 {
+        eprintln!("A7 {} kind=compute_shape skipped={old} read={}", tr::OLD_TOKEN_NAME, shapes.len());
+    }
+    Ok(shapes)
 }
 
 #[cfg(test)]
@@ -1772,6 +1835,85 @@ mod tests {
         census.note(&lower(&capture(rsrc2(17, 0), [64, 1, 1]), true, None));
         assert_eq!((census.items, census.lowered, census.refused.get(refusal::USER_SGPR_OVER_16)), (3, 1, Some(&2)));
         assert!(census.rows("t")[0].contains("items=3 lowered=1"));
+        // The count row of the padded groups is there, 0 where none is padded.
+        assert!(census.rows("t").last().unwrap().ends_with("count name=group_padded_lanes programs=0 lanes=0"), "{:?}", census.rows("t"));
+    }
+
+    /// `v_readfirstlane_b32 s8, v1; s_endpgm` (a ballot in every wave size), or `v_mov_b32 v2, 1.0; s_endpgm` (no subgroup operation).
+    fn group_capture(local: [u32; 3], subgroup_op: bool) -> ComputeCapture {
+        use crate::gpu::lane_probe::asm;
+        let code = if subgroup_op { [asm::vop1("v_readfirstlane_b32", 8, asm::v(1)), vec![END]].concat() } else { [asm::vop1("v_mov_b32", 2, asm::k(0)), vec![END]].concat() };
+        ComputeCapture::new(header(&regs(rsrc2(2, 0), local)), &code, 0x12).unwrap()
+    }
+
+    /// The local size the module declares (OpExecutionMode LocalSize).
+    fn module_local_size(spirv: &[u32]) -> Vec<u32> {
+        let mut i = 5;
+        while i < spirv.len() {
+            let (wc, opcode) = ((spirv[i] >> 16) as usize, spirv[i] & 0xFFFF);
+            if opcode == 16 && spirv[i + 2] == 17 {
+                return spirv[i + 3..i + wc].to_vec();
+            }
+            i += wc.max(1);
+        }
+        panic!("no LocalSize")
+    }
+
+    /// A group that is not a whole number of 32-lane subgroups, whose program uses a subgroup operation, is lowered padded: the spec says so
+    /// (`Spec::lane_pad`, so a stored program is lowered the same way), the module's local size is the thread count rounded up to 32, the
+    /// pipeline is made with full subgroups, the census counts the lanes. A whole group, and a partial one with no subgroup operation, are as
+    /// they were (no flag, no padded lane).
+    #[test]
+    fn a_partial_group_with_a_subgroup_operation_is_lowered_padded_and_the_others_are_not() {
+        let mut census = Census::default();
+        for (local, wave64, padded) in [([20u32, 1, 1], false, 12u32), ([48, 1, 1], true, 16), ([5, 3, 2], false, 2), ([100, 1, 1], true, 28), ([1, 2, 1], false, 30)] {
+            let lowered = lower(&group_capture(local, true), wave64, None).ok().unwrap_or_else(|| panic!("{local:?} wave64 {wave64}"));
+            let threads: u32 = local.iter().product();
+            assert_eq!(lowered.group_padded_lanes, padded, "{local:?}");
+            assert_eq!(module_local_size(&lowered.spirv), vec![threads + padded, 1, 1], "{local:?}");
+            assert!(lowered.warnings.is_empty(), "{local:?}: {:?}", lowered.warnings);
+            let spec = lowered.program.cs.key_spec().unwrap();
+            assert!(spec.lane_pad && spec.lane_identity, "{local:?}");
+            assert!(super::super::computevk::whole_subgroups(&lowered.program), "{local:?}");
+            // The stored record read back is lowered the same way (`load_programs`): the flag is in its spec words.
+            let again = lower_with(&group_capture(local, true), spec.wave64, Some(&spec.resources), spec.bindless, spec.addresses, true).ok().unwrap();
+            assert_eq!(again.program, lowered.program, "{local:?}");
+            census.note(&Ok(lowered));
+        }
+        assert_eq!((census.group_padded_programs, census.group_padded_lanes), (5, 12 + 16 + 2 + 28 + 30));
+        assert!(census.rows("t").last().unwrap().ends_with("count name=group_padded_lanes programs=5 lanes=88"));
+        // Must change nothing: whole groups (3D too), and partial groups with no subgroup operation.
+        for (local, wave64) in [([32u32, 1, 1], false), ([64, 1, 1], true), ([96, 1, 1], false), ([96, 1, 1], true), ([8, 4, 3], false)] {
+            let lowered = lower(&group_capture(local, true), wave64, None).ok().unwrap();
+            let spec = lowered.program.cs.key_spec().unwrap();
+            assert!(!spec.lane_pad && lowered.group_padded_lanes == 0, "{local:?}");
+            assert_eq!(module_local_size(&lowered.spirv), vec![local.iter().product::<u32>(), 1, 1]);
+            assert!(super::super::computevk::whole_subgroups(&lowered.program));
+        }
+        for (local, wave64) in [([20u32, 1, 1], false), ([48, 1, 1], true), ([1, 1, 1], false)] {
+            let lowered = lower(&group_capture(local, false), wave64, None).ok().unwrap();
+            let spec = lowered.program.cs.key_spec().unwrap();
+            assert!(!spec.lane_pad && lowered.group_padded_lanes == 0, "{local:?}");
+            assert_eq!(module_local_size(&lowered.spirv), vec![local[0], local[1], local[2]]);
+            assert!(!super::super::computevk::whole_subgroups(&lowered.program), "{local:?}");
+        }
+    }
+
+    /// A made-up device report: 32-lane full subgroups offered or not (`Ctx::compute_full32`). A padded program needs them, as a whole-subgroup
+    /// program does; a device without them refuses it by the one name (`lane_identity_device`); a partial program with no subgroup operation
+    /// does not need them and runs on either.
+    #[test]
+    fn a_padded_program_needs_the_devices_full_subgroups_and_a_device_without_them_refuses_it_by_name() {
+        use super::super::computevk::full_subgroups;
+        let padded = lower(&group_capture([20, 1, 1], true), false, None).ok().unwrap().program;
+        let whole = lower(&group_capture([64, 1, 1], true), true, None).ok().unwrap().program;
+        let plain = lower(&group_capture([20, 1, 1], false), false, None).ok().unwrap().program;
+        for program in [&padded, &whole] {
+            assert_eq!(full_subgroups(program, true), Ok(true));
+            assert_eq!(full_subgroups(program, false).err().map(|r| r.name), Some(super::super::computevk::refusal::LANE_IDENTITY_DEVICE.to_string()));
+        }
+        assert_eq!(full_subgroups(&plain, true), Ok(false));
+        assert_eq!(full_subgroups(&plain, false), Ok(false));
     }
 
     #[test]
@@ -2028,6 +2170,63 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A shape file written with the words of another version token (`s1`, a build before the current grammar): its spec words are never read
+    /// with this grammar, the error is the named skip `spec_words_old_token`, and an input folder read with `read_shapes_counted` skips it
+    /// by count and still reads the current shapes beside it; a torn file, a file whose words have no token and a file of a token-form
+    /// spec that does not parse stay errors. Must change nothing: a folder of current shapes reads in full with no skip.
+    #[test]
+    fn a_shape_file_of_an_old_words_token_is_skipped_by_name_and_the_current_shapes_beside_it_read() {
+        let shape = ComputeShape { capture: loop_capture(), wave64: true, resources: vec![buffer(20, 4), buffer(20, 4)], addresses: false };
+        let current = shape.spec_text().unwrap();
+        assert!(current.starts_with(&format!("{} ", tr::WORDS_TOKEN)));
+        // The file of a shape whose words carry `token`, sealed as the writer seals it.
+        let file_with = |words: &str| {
+            let mut out = SHAPE_MAGIC.to_vec();
+            put_bytes(&mut out, &shape.capture.encode());
+            put_bytes(&mut out, words.as_bytes());
+            seal(&mut out);
+            out
+        };
+        assert_eq!(file_with(&current), shape.encode().unwrap());
+        for token in ["s1", "s0", "s3", "s12"] {
+            let error = ComputeShape::decode(&file_with(&current.replacen(tr::WORDS_TOKEN, token, 1))).unwrap_err();
+            assert!(super::super::is_old_token(&error), "{token}: {error}");
+            assert!(error.contains(token), "{error}");
+        }
+        // Not named old: no token at all, a token form with words that do not parse, a spec of this token that is not the native one.
+        for words in [current.split_once(' ').unwrap().1.to_string(), "s1x c 2".to_string(), "s2 c 2".to_string(), String::new()] {
+            let error = ComputeShape::decode(&file_with(&words)).unwrap_err();
+            assert!(!super::super::is_old_token(&error), "{words:?}: {error}");
+        }
+        let dir = std::env::temp_dir().join(format!("ds-compute-shapes-old-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let other = ComputeShape { resources: vec![buffer(20, 4), buffer(21, 4)], ..shape.clone() };
+        shape.write(&dir).unwrap();
+        other.write(&dir).unwrap();
+        // Current shapes only: read in full, nothing skipped.
+        let (read, old) = read_shapes_counted(&dir).unwrap();
+        assert_eq!((read.len(), old), (2, 0));
+        // Two old-token files beside them: skipped by count, the current shapes still read, in file order.
+        let old_dir = dir.join("compute");
+        std::fs::write(old_dir.join("0000000000000001.a7cd"), file_with(&current.replacen(tr::WORDS_TOKEN, "s1", 1))).unwrap();
+        std::fs::write(old_dir.join("ffffffffffffffff.a7cd"), file_with(&current.replacen(tr::WORDS_TOKEN, "s0", 1))).unwrap();
+        let (read2, old2) = read_shapes_counted(&dir).unwrap();
+        assert_eq!((read2.len(), old2), (2, 2));
+        assert_eq!(read2, read);
+        assert_eq!(read_shapes(&dir).unwrap(), read);
+        // Only old shapes: an empty set and a count, not an error.
+        std::fs::remove_file(old_dir.join(format!("{:016x}.a7cd", shape.id()))).unwrap();
+        std::fs::remove_file(old_dir.join(format!("{:016x}.a7cd", other.id()))).unwrap();
+        assert_eq!(read_shapes_counted(&dir).unwrap().1, 2);
+        assert!(read_shapes_counted(&dir).unwrap().0.is_empty());
+        // A torn file is still an error, never skipped.
+        let mut torn = file_with(&current);
+        torn.truncate(torn.len() / 2);
+        std::fs::write(old_dir.join("7777777777777777.a7cd"), torn).unwrap();
+        assert!(read_shapes_counted(&dir).unwrap_err().contains("7777777777777777"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn the_index_answers_the_dispatch_consumers_lookup_with_the_programs_object_and_bindings() {
         let _modes = crate::gpu::offer_modes::test_scope::without_device();
@@ -2040,7 +2239,7 @@ mod tests {
         assert_eq!(store.compute(&id).err(), Some(lookup::STORE_NOT_READY));
         let object = ComputeObject {
             shader: ash::vk::ShaderEXT::null(), set_layout: ash::vk::DescriptorSetLayout::null(),
-            pipeline_layout: ash::vk::PipelineLayout::null(), push: true, sgpr_pc: false, bindless: false, addresses: false, local_size: [1, 1, 1],
+            pipeline_layout: ash::vk::PipelineLayout::null(), push: true, sgpr_pc: false, bindless: false, addresses: false, lod_stats: false, local_size: [1, 1, 1],
         };
         index.set_object(lowered.program.id(), object);
         let store: &dyn Seam = &index;
@@ -2221,8 +2420,8 @@ mod tests {
             for entry in std::fs::read_dir(dir.join("programs")).into_iter().flatten().flatten() {
                 a7p += 1;
                 let bytes = std::fs::read(entry.path()).unwrap();
-                // A canonical compute spec starts "s1 c ".
-                a7p_compute_spec += u64::from(bytes.windows(5).any(|w| w == b"s1 c "));
+                // A canonical compute spec starts "s2 c ".
+                a7p_compute_spec += u64::from(bytes.windows(5).any(|w| w == b"s2 c "));
             }
             for entry in std::fs::read_dir(dir.join("compute")).into_iter().flatten().flatten() {
                 a7cc += 1;
@@ -2392,6 +2591,137 @@ mod tests {
         // Lowered again from its record, it is the same program.
         let again = lower_in(&cap, true, Some(&spec.resources), true).ok().unwrap();
         assert_eq!(again.program, l.program);
+    }
+
+    /// image_sample_<form> v[4:7], v[0:1], s[0:7], s[8:11] dmask 0xf dim 2D; buffer_store_dwordx4 v[4:7], v0, s[12:15] idxen; s_endpgm. Sixteen user SGPRs.
+    fn sample_code(form: &str) -> Vec<u32> {
+        use rdna::tables::{MIMG, MUBUF};
+        let op = |t: &[(u16, &str)], n: &str| t.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
+        vec![
+            (0x3C << 26) | (op(MIMG, form) << 18) | (0xF << 8) | (1 << 3),
+            4 << 8 | 2 << 21,
+            (0x38 << 26) | (op(MUBUF, "buffer_store_dwordx4") << 18) | (1 << 13),
+            4 << 8 | 3 << 16 | 0x80 << 24,
+            0xBF81_0000,
+        ]
+    }
+
+    /// A made-up device report decides whether a program is stored with the LOD feedback: the explicit-LOD forms (`l`, `lz`), in the fixed layout,
+    /// where the device offers it to a compute stage, and every other form that has an estimate rule; a program with no such form, another layout or a
+    /// device without the offer is the translation it always was.
+    #[test]
+    fn a_compute_program_is_stored_with_the_lod_feedback_only_where_the_form_the_layout_and_the_device_agree() {
+        use rdna::translate::lodfeed::LodOffer;
+        let all = LodOffer { subgroup_ops: true, subgroup_stages: [true; 3], stores: [true; 3], addresses: true };
+        let specs = [ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false }, ResSpec::Sampler, buffer(0, 0)];
+        let lowered = |form: &str, bindless: bool, offer: &LodOffer| {
+            let cap = ComputeCapture::new(header(&regs(rsrc2(16, 0), [64, 1, 1])), &sample_code(form), 0x12).unwrap();
+            lower_offered(&cap, true, Some(&specs), bindless, false, true, offer).ok().unwrap_or_else(|| panic!("{form} lowers"))
+        };
+        let counted = |l: &Lowered| l.program.cs.key_spec().unwrap().lod_stats;
+        for form in ["image_sample_l", "image_sample_lz"] {
+            let on = lowered(form, true, &all);
+            let off = lowered(form, true, &LodOffer::default());
+            assert!(counted(&on) && !counted(&off), "{form}");
+            assert_ne!(on.spirv, off.spirv, "{form}: the feedback is in the module");
+            assert_ne!(on.program.id(), off.program.id(), "{form}: another translation is another program");
+            // The record round trips with the flag, and lowered again from it is the same program (the store's own check).
+            let spec = on.program.cs.key_spec().unwrap();
+            recipe::validate(&on.recipe, &spec, &on.program.cs, &on.program.recipe_bindings()).unwrap();
+            assert_eq!(ComputeProgram::decode(&on.program.encode().unwrap()).unwrap(), on.program);
+            let again = lower_offered(&ComputeCapture::new(header(&regs(rsrc2(16, 0), [64, 1, 1])), &sample_code(form), 0x12).unwrap(), true, Some(&spec.resources), true, spec.addresses, true, &all).ok().unwrap();
+            assert_eq!(again.program, on.program, "{form}");
+            // The plain layout (a descriptor set of its own) has the old core's binding, never the feedback.
+            if let Ok(plain) = lower_offered(&ComputeCapture::new(header(&regs(rsrc2(16, 0), [64, 1, 1])), &sample_code(form), 0x12).unwrap(), true, Some(&specs), false, false, true, &all) {
+                assert!(!plain.program.cs.key_spec().unwrap().lod_stats, "{form}");
+            }
+            // A device that does not offer it to a compute stage (made-up reports): the same program as with no offer at all.
+            let mut no_stage = all;
+            no_stage.subgroup_stages[2] = false;
+            let mut no_ops = all;
+            no_ops.subgroup_ops = false;
+            let mut no_addresses = all;
+            no_addresses.addresses = false;
+            for lacking in [no_stage, no_ops, no_addresses] {
+                let l = lowered(form, true, &lacking);
+                assert!(!counted(&l), "{form}: {lacking:?}");
+                assert_eq!(l.program, off.program, "{form}: {lacking:?}");
+            }
+        }
+        // The other forms with a rule (an estimate, labelled in the census) are stored with the feedback where the device offers it and are the
+        // translation they always were where it does not.
+        for form in ["image_sample", "image_sample_b", "image_sample_c_l", "image_gather4", "image_load"] {
+            let cap = ComputeCapture::new(header(&regs(rsrc2(16, 0), [64, 1, 1])), &sample_code(form), 0x12).unwrap();
+            let (a, b) = (lower_offered(&cap, true, Some(&specs), true, false, true, &all), lower_offered(&cap, true, Some(&specs), true, false, true, &LodOffer::default()));
+            match (a, b) {
+                (Ok(a), Ok(b)) => {
+                    assert!(counted(&a) && !counted(&b), "{form}");
+                    assert_ne!(a.program.id(), b.program.id(), "{form}");
+                }
+                (Err(a), Err(b)) => assert_eq!((a.name, a.detail), (b.name, b.detail), "{form}"),
+                _ => panic!("{form}: the offer changed whether it lowers"),
+            }
+        }
+        // image_get_lod fetches no texel: nothing to count, the same program on every device.
+        {
+            let cap = ComputeCapture::new(header(&regs(rsrc2(16, 0), [64, 1, 1])), &sample_code("image_get_lod"), 0x12).unwrap();
+            if let (Ok(a), Ok(b)) = (lower_offered(&cap, true, Some(&specs), true, false, true, &all), lower_offered(&cap, true, Some(&specs), true, false, true, &LodOffer::default())) {
+                assert!(!counted(&a));
+                assert_eq!(a.program, b.program);
+            }
+        }
+    }
+
+    /// Row fl3lodcs2: two made-up device reports (one offers the feedback to a compute stage, one does not) give two modes digests and the matching
+    /// code, through the offer the modes hold; a default report (nothing offered) keeps the translation and the digest it always had.
+    #[test]
+    fn the_lod_offer_of_the_modes_decides_the_stored_code_and_the_key_follows_it() {
+        use crate::gpu::offer::{Offer, Report};
+        use crate::gpu::offer_modes::modes;
+        use crate::gpu::spirv_code::FloatFacts;
+        let specs = [ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false }, ResSpec::Sampler, buffer(0, 0)];
+        let on = modes(&Offer::from_report(Report::everything()), &FloatFacts::NONE);
+        let off = modes(&Offer::from_report(Report::nothing()), &FloatFacts::NONE);
+        assert_ne!(on.digest(), off.digest(), "another offer is another store key");
+        for form in ["image_sample_l", "image_sample_lz"] {
+            let cap = ComputeCapture::new(header(&regs(rsrc2(16, 0), [64, 1, 1])), &sample_code(form), 0x12).unwrap();
+            let a = lower_offered(&cap, true, Some(&specs), true, false, true, &on.lod_offer()).ok().unwrap();
+            let b = lower_offered(&cap, true, Some(&specs), true, false, true, &off.lod_offer()).ok().unwrap();
+            assert!(a.program.cs.key_spec().unwrap().lod_stats, "{form}: the device offers it");
+            assert!(!b.program.cs.key_spec().unwrap().lod_stats, "{form}: the device does not");
+            assert_ne!(a.spirv, b.spirv, "{form}");
+            // The default (no offer): the program the lowering made before the offer was a mode.
+            let plain = lower_offered(&cap, true, Some(&specs), true, false, true, &rdna::translate::lodfeed::LodOffer::default()).ok().unwrap();
+            assert_eq!(b.program, plain.program, "{form}: must change nothing");
+            assert_eq!(b.spirv, plain.spirv, "{form}");
+        }
+        // Every stage kind other than compute is no offer to a compute stage.
+        for lod in [[true, true, false], [true, false, false], [false, true, false]] {
+            let cap = ComputeCapture::new(header(&regs(rsrc2(16, 0), [64, 1, 1])), &sample_code("image_sample_l"), 0x12).unwrap();
+            let m = crate::gpu::offer_modes::Modes { lod, ..on };
+            let l = lower_offered(&cap, true, Some(&specs), true, false, true, &m.lod_offer()).ok().unwrap();
+            assert!(!l.program.cs.key_spec().unwrap().lod_stats, "{lod:?}");
+        }
+        // Without a device, `lower_with` takes the modes of no device (nothing offered): the translation of a device without the offer.
+        let cap = ComputeCapture::new(header(&regs(rsrc2(16, 0), [64, 1, 1])), &sample_code("image_sample_l"), 0x12).unwrap();
+        if !crate::gpu::offer_modes::known() {
+            let w = lower_with(&cap, true, Some(&specs), true, false, true).ok().unwrap();
+            assert!(!w.program.cs.key_spec().unwrap().lod_stats);
+        }
+    }
+
+    /// Row fl3lodcs2: no call of the lowering asks the process's device (Vulkan context, device report) for the offer: it comes from the modes.
+    #[test]
+    fn the_compute_lowering_reads_the_lod_offer_from_the_modes_and_never_the_process_device() {
+        let code: String = include_str!("compute.rs").split("
+mod tests {").next().unwrap()
+            .lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("
+");
+        for needle in [["of_", "device"], ["device_", "offer"], ["try_", "ctx"], ["device_", "report"], ["Device", "Facts"]] {
+            let n = needle.concat();
+            assert!(!code.contains(&n), "the store's compute lowering uses {n}");
+        }
+        assert!(code.contains("offer_modes::current().lod_offer()"), "lower_with takes the offer from the modes");
     }
 
     /// Rows proof-0133, proof-0135 and proof-0136: each refusal is raised for its own cause.

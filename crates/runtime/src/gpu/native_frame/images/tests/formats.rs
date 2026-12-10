@@ -475,6 +475,7 @@ fn the_depth_stencil_and_compressed_predicates_cover_every_vulkan_format_the_tab
         set(&mut r, 0x28040, z);
         set(&mut r, 0x28044, s);
         set(&mut r, 0x28048, 0x10d2_9600);
+        set(&mut r, 0x2804C, 0x10d2_9700);
         set(&mut r, 0x2801C, 63 | (31 << 16));
         let got = depth_target_spec(&r).map(|t| (t.format, t.stencil));
         assert_eq!(got, want, "DB_Z_INFO FORMAT {z} DB_STENCIL_INFO FORMAT {s}");

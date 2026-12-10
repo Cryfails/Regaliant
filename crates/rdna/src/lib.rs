@@ -87,6 +87,8 @@ pub const OP_M0: u16 = 124;
 pub const OP_NULL: u16 = 125;
 pub const OP_EXEC_LO: u16 = 126;
 pub const OP_EXEC_HI: u16 = 127;
+/// `src_pops_exiting_wave_id` (RDNA 2 ISA 5.2 scalar operand 239, POPS_EXITING_WAVE_ID).
+pub const OP_POPS_EXITING_WAVE_ID: u16 = 239;
 pub const OP_SDWA: u16 = 249;
 pub const OP_DPP16: u16 = 250;
 pub const OP_DPP8: u16 = 233;
@@ -190,7 +192,9 @@ impl Inst {
     }
 
     pub fn is_endpgm(&self) -> bool {
-        self.enc == Enc::Sopp && self.op == 1
+        // S_ENDPGM (1) and S_ENDPGM_ORDERED_PS_DONE (30, "End of program; signal that a wave has exited its POPS critical section and
+        // terminate wavefront", RDNA 2 ISA, SOPP table): both end the program.
+        self.enc == Enc::Sopp && (self.op == 1 || self.op == 30)
     }
 
     /// Branch target byte offset (SOPP branches): pc + 4 + simm16 * 4.

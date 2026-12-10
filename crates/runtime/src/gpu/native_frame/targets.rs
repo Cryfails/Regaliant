@@ -18,9 +18,8 @@ use crate::gpu::native_pass::tables;
 use crate::gpu::offer_modes::Modes;
 use ash::vk;
 
-mod stencil_export;
-
 mod reserved_bits;
+mod stencil_export;
 
 pub const MAX_COLOR: usize = 8;
 
@@ -89,8 +88,9 @@ pub mod refusal {
     pub const COVERAGE_OUT_UNSUPPORTED: &str = "coverage_out_unsupported";
     /// SX_PS_DOWNCONVERT names an export conversion (a value other than 0, NO_CONVERSION) for a written slot.
     pub const SX_DOWNCONVERT_UNSUPPORTED: &str = "sx_downconvert_unsupported";
-    /// DB_SHADER_CONTROL.PRIMITIVE_ORDERED_PIXEL_SHADER (bit 16).
-    pub const POPS_UNSUPPORTED: &str = "pops_unsupported";
+    /// DB_SHADER_CONTROL.POPS_OVERLAP_NUM_SAMPLES (bits 22:20) with primitive ordered pixel shading on and a value of 5 to 7: Mesa
+    /// `radv_cmd_buffer.c` writes `util_logbase2(rasterization_samples)` (1 to 16 samples, 0 to 4), and no source names the others.
+    pub const POPS_OVERLAP_SAMPLES_RESERVED: &str = "pops_overlap_samples_reserved";
     /// DB_SHADER_CONTROL.PRE_SHADER_DEPTH_COVERAGE_ENABLE (bit 23).
     pub const POST_DEPTH_COVERAGE_UNSUPPORTED: &str = "post_depth_coverage_unsupported";
     /// CB_COLORn_INFO.BLEND_OPT_DONT_RD_DST (22:20) or BLEND_OPT_DISCARD_PIXEL (25:23) with a value of 2 to 7 on a written slot: the
@@ -119,9 +119,7 @@ pub mod refusal {
     pub const ROUND_MODE_OFF: &str = "round_mode_off_format_rule";
     /// DB_RENDER_OVERRIDE.FORCE_COLOR_KILL (bit 10) or DB_RENDER_OVERRIDE2.DISABLE_COLOR_ON_VALIDATION (bit 7) with a colour slot written.
     pub const TARGET_COLOR_KILL_UNMODELED: &str = "target_color_kill_unmodeled";
-    /// DB_SHADER_CONTROL.EXEC_ON_HIER_FAIL (bit 9) or EXEC_IF_OVERLAPPED (bit 17), or DB_RENDER_OVERRIDE.FORCE_SHADER_Z_ORDER (bit 6): the
-    /// depth block is told to run the pixel stage for fragments it would skip, or to order the test against the shader.
-    pub const DB_SHADER_ORDER_UNMODELED: &str = "db_shader_order_unmodeled";
+    /// (EXEC_ON_HIER_FAIL and DB_RENDER_OVERRIDE.FORCE_SHADER_Z_ORDER are applied and inert: `ps_order`. EXEC_IF_OVERLAPPED is inert: `exec_if_overlapped`.)
     /// DB_SHADER_CONTROL.CONSERVATIVE_Z_EXPORT value 3, EXPORT_RESERVED (0, 1 and 2 are the promises `ConservativeZExport` names).
     pub const CONSERVATIVE_Z_EXPORT_RESERVED: &str = "conservative_z_export_reserved";
     /// DB_SHADER_CONTROL.ALPHA_TO_MASK_DISABLE (bit 11) with DB_ALPHA_TO_MASK.ALPHA_TO_MASK_ENABLE (bit 0) set: alpha to mask is enabled and
@@ -132,20 +130,13 @@ pub mod refusal {
     pub const TARGET_EQAA_UNMODELED: &str = "target_eqaa_unmodeled";
     /// DB_SRESULTS_COMPARE_STATE0 or 1 with ENABLE (bit 24) set while a depth or stencil plane is bound: a stencil-results compare.
     pub const DB_SRESULTS_COMPARE_UNMODELED: &str = "db_sresults_compare_unmodeled";
-    /// DB_SHADER_CONTROL.Z_ORDER 2 (RE_Z) or 3 (EARLY_Z_THEN_RE_Z) with DEPTH_BEFORE_SHADER clear and a pixel program that writes memory: Mesa's
-    /// table says re-Z "doesn't make sense" for such a program, and no source gives what a re-test does to its writes (round R6c).
-    pub const Z_ORDER_REZ_WITH_MEMORY_WRITES: &str = "z_order_rez_with_memory_writes";
-    /// DB_SHADER_CONTROL.Z_ORDER 1 (EARLY_Z_THEN_LATE_Z) with DEPTH_BEFORE_SHADER clear and a pixel program that writes memory, where neither
-    /// Vulkan form of "tests before the shader" gives the hardware's result: the program exports a depth or stencil value, or it can change the
-    /// late test (kill, sample mask, coverage to mask, alpha to mask) while the draw writes depth or stencil and the device has no
-    /// EarlyAndLateFragmentTests.
-    pub const Z_ORDER_EARLY_WITH_MEMORY_WRITES_UNEXPRESSIBLE: &str = "z_order_early_with_memory_writes_unexpressible";
-    /// DB_SHADER_CONTROL.EXEC_ON_NOOP clear with tests before the shader, a pixel program that writes memory and no colour slot written: PAL says
-    /// the depth block then "turns off the PS" (its memory writes with it); Vulkan runs the program.
-    pub const EXEC_ON_NOOP_OFF_WITH_MEMORY_WRITES: &str = "exec_on_noop_off_with_memory_writes";
     /// A pixel stage known only by its analysis (`StageIo::of_plan`): whether its program writes memory is not known, so the order of the
     /// depth and stencil tests against it is not decided (nothing of such a stage runs).
     pub const PIXEL_WRITES_MEMORY_UNKNOWN: &str = "pixel_writes_memory_unknown";
+    /// The pixel program of a stored pair declares the order of the depth and stencil tests (`Spec::tests_declare`) that the draw's own
+    /// DB_SHADER_CONTROL does not give: one program met with two different order values (Z_ORDER, EXEC_ON_HIER_FAIL, KILL_ENABLE, the coverage
+    /// exports, the depth and stencil exports).
+    pub const PS_SHADER_CONTROL_DIFFERS: &str = "ps_shader_control_differs";
 }
 
 /// Context register by byte address (0x28000..).
@@ -217,6 +208,10 @@ pub struct Targets {
     /// draw of another sample count or other sample locations cannot share a rendering instance (Vulkan: every attachment has the rasterization
     /// count, and with `variableSampleLocations` false the locations hold for the whole instance).
     pub raster: super::msaa::Raster,
+    /// The layers of the rendering when the vertex stage writes `Layer` and every attachment views the same n > 1 array slices
+    /// (`drawstate::vs_out_layers`); None for every other draw (one layer, as it always was), so their equality, and with it their pass
+    /// identity, is what it was. A draw with layers is not in a rendering instance of one layer.
+    pub layered: Option<u32>,
 }
 
 impl Targets {
@@ -337,122 +332,228 @@ fn slot_fields(regs: &Regs, n: u32, log2: u32) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// What the pixel stage's program must declare so Vulkan orders the depth and stencil tests against it as the hardware does.
+/// How the depth and stencil tests are ordered against a pixel program, from DB_SHADER_CONTROL's Z_ORDER (bits 5:4), EXEC_ON_HIER_FAIL (9),
+/// DEPTH_BEFORE_SHADER (12) and the program's own exports (rows ctx-0499 and ctx-0503, round cgimgpsorder over round R6c).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::gpu) enum Declare {
-    /// Nothing: Vulkan's default order (the program runs, then the tests), the order LATE_Z names, or an order that cannot be seen because the
-    /// program writes no memory.
-    Nothing,
-    /// EarlyFragmentTests (SPIR-V execution mode 9): DEPTH_BEFORE_SHADER, or EARLY_Z_THEN_LATE_Z for a program that writes memory where the late
-    /// test cannot change the result.
-    EarlyFragmentTests,
-    /// EarlyAndLateFragmentTests (the AMD or EXT execution mode, for a device that offers it): the early test culls the program, the late test
-    /// follows it, as EARLY_Z_THEN_LATE_Z does.
-    EarlyAndLateFragmentTests,
+pub(in crate::gpu) enum PsOrder {
+    /// The program writes no memory: no order of the tests can be seen in what is drawn, so the program declares nothing.
+    Unseen,
+    /// DEPTH_BEFORE_SHADER: EarlyFragmentTests (`Spec::early_tests`, the game's own bit).
+    ByGame,
+    /// LATE_Z (0) or RE_Z (2), or EXEC_ON_HIER_FAIL set: the program runs for every fragment and the tests follow it, which is Vulkan's default
+    /// order for a program that writes to storage resources. Declares nothing; exact.
+    Late,
+    /// EARLY_Z_THEN_LATE_Z (1) or EARLY_Z_THEN_RE_Z (3), EXEC_ON_HIER_FAIL clear: a fragment that fails the depth or stencil test runs no
+    /// stores. `EarlyAndLateFragmentTestsAMD`, on a device that offers it: exact (the early test culls the program, the late test follows).
+    EarlyAndLate,
+    /// The same order, no EarlyAndLate offer, and the program cannot change the late test (KILL_ENABLE, COVERAGE_TO_MASK_ENABLE and
+    /// MASK_EXPORT_ENABLE clear, no depth or stencil export): `EarlyFragmentTests` gives the same fragments the stores. Exact.
+    EarlyOnly,
+    /// The same order, and neither form above: late tests (the Vulkan default); a fragment that fails the early test runs its stores
+    /// (census `ps_store_late_fallback`). Best evidence, counted.
+    LateFallback,
 }
 
-/// DB_SHADER_CONTROL's Z_ORDER (bits 5:4), DEPTH_BEFORE_SHADER (12) and EXEC_ON_NOOP (10) against the pixel program, rows ctx-0499 and ctx-0504
-/// (round R6c). `writes_memory` is `rdna::translate::writes_memory` of the pixel code, `color_written` whether the draw writes any colour slot
-/// (`Targets::color_count() > 0`), `facts` the depth decision, `early_and_late` whether the device offers EarlyAndLateFragmentTests. One
-/// register read and about ten bit tests per draw whose program writes memory; a draw whose program writes none returns at once (no GPU work:
-/// the declaration is part of the program, and it makes the hardware run fewer invocations, never more).
+/// The order of the tests against the program, from the program's DB_SHADER_CONTROL word, whether the program writes memory
+/// (`rdna::translate::writes_memory`) and whether the device offers EarlyAndLateFragmentTests (`offer_modes::Modes::early_and_late`). A few
+/// bit tests, at store build and once per pixel stage in the stage decode; per draw only for a program that writes memory (`ps_draw_of`).
 ///
 /// Sources (saved under the coverage public folder, `r6c/`):
 /// * Mesa `si_state_shaders.cpp`, the table above the DB_SHADER_CONTROL setup: (early Z/S, writes_mem) 1b false false: Z_ORDER EarlyZ_Then_LateZ,
 ///   EXEC_ON_HIER_FAIL 0, EXEC_ON_NOOP 0; 2 false true: LateZ, 1, 0; 3 true false: EarlyZ_Then_LateZ, 0, 0; 4 true true: EarlyZ_Then_LateZ, 0, 1.
 ///   "In cases 3 and 4, HW will force Z_ORDER to EarlyZ regardless of what's set in the register. In case 2, NOOP_CULL is a don't care field. In
-///   case 2, 3 and 4, ReZ doesn't make sense." The same program-to-register mapping in Mesa `radv_shader_graphics.c` (z_order is LATE_Z only for
-///   a program that writes memory without early tests). Enum ZOrder: LATE_Z 0, EARLY_Z_THEN_LATE_Z 1, RE_Z 2, EARLY_Z_THEN_RE_Z 3.
-/// * PAL `gfx9AbiToPipelineRegisters.h`: "Set EXEC_ON_NOOP to 1 to disallow the DB from turning off the PS entirely ... Without this bit set,
-///   the DB will check the CB_TARGET_MASK and turn off the PS if no consumers of the shader are present." PAL `PsAllowsPunchout` reads
-///   EXEC_ON_HIER_FAIL, EXEC_ON_NOOP and Z_ORDER together.
-/// * Vulkan, Fragment Operations: the depth and stencil tests follow fragment shading unless the program declares EarlyFragmentTests ("fragment
-///   shading ... operations must be performed after sample counting"); with EarlyAndLateFragmentTests and no DepthReplacing or
-///   StencilRefReplacing, shading is likewise performed after sample counting and the late test still runs.
+///   case 2, 3 and 4, ReZ doesn't make sense." AMD's driver gives a program that writes memory and has no early test the late order with
+///   EXEC_ON_HIER_FAIL set (case 2), because EARLY_Z_THEN_LATE_Z drops the writes of the fragments the early test rejects. Enum ZOrder: LATE_Z 0,
+///   EARLY_Z_THEN_LATE_Z 1, RE_Z 2, EARLY_Z_THEN_RE_Z 3.
+/// * PAL `gfx9GraphicsPipeline.cpp` `PsAllowsPunchout` reads EXEC_ON_HIER_FAIL, EXEC_ON_NOOP and Z_ORDER together: the depth block punches out
+///   a pixel stage only for EXEC_ON_HIER_FAIL 0 and Z_ORDER EARLY_Z_THEN_LATE_Z.
+/// * Vulkan, Fragment Operations (`fragops.txt`): "A fragment shader must not be executed if a fragment operation that executes before fragment
+///   shading discards the fragment"; it "may not be executed" when a later operation discards the fragment only if "the shader either declares
+///   EarlyAndLateFragmentTestsAMD or EarlyAndLateFragmentTestsEXT or does not write to any storage resources", so a program that writes memory
+///   and declares neither runs for every fragment and the tests follow it (the late order); with EarlyAndLateFragmentTests and no
+///   DepthReplacing or StencilRefReplacingEXT "fragment shading and multisample coverage operations are instead performed after sample
+///   counting" and the late test still runs; with EarlyFragmentTests the tests are performed before fragment shading.
 ///
-/// The rule:
-/// * DEPTH_BEFORE_SHADER set: the hardware forces the early test whatever Z_ORDER says (Mesa, cases 3 and 4): EarlyFragmentTests, Z_ORDER
-///   ignored (a Z_ORDER of RE_Z is read the same: "regardless of what's set in the register"). This is the program's `Spec::early_tests` already.
-/// * Clear, program writes no memory: no order of the tests can be seen in what is drawn (Mesa picks EarlyZ_Then_LateZ or EarlyZ_Then_ReZ for one
-///   program by speed alone, rows 1a and 1b): every Z_ORDER value declares nothing.
-/// * Clear, program writes memory: LATE_Z (0) is the order Vulkan has by default and what Mesa writes for that case: nothing. EARLY_Z_THEN_LATE_Z
-///   (1) lets the early test keep the program from running for a fragment it rejects, which Vulkan gives only with a declared early test:
-///   EarlyAndLateFragmentTests when the device offers it (the late test also stays), else EarlyFragmentTests when the late test cannot change the
-///   result, else refused by name. RE_Z (2) and EARLY_Z_THEN_RE_Z (3) have no source for a memory-writing program: refused by name.
-/// * EXEC_ON_NOOP clear, tests before the shader, program writes memory, no colour slot written: the hardware may turn the program off; refused
-///   by name. With a colour slot written there is a consumer and the program runs for every fragment that passes, as in Vulkan. With the late
-///   order (case 2) the field is a don't care (Mesa). A program that writes no memory has nothing to lose when it is turned off. EXEC_ON_NOOP
-///   set runs the program for every fragment the tests let through, as Vulkan does.
-pub(in crate::gpu) fn pixel_order(regs: &Regs, facts: &DsFacts, color_written: bool, writes_memory: bool, early_and_late: bool) -> Result<Declare, &'static str> {
-    pixel_order_words(ctx(regs, 0x2880C), ctx(regs, 0x28B70), facts, color_written, writes_memory, early_and_late)
-}
-
-/// `pixel_order` over the two words it reads, DB_SHADER_CONTROL (`shader`) and DB_ALPHA_TO_MASK (`alpha_to_mask`).
-fn pixel_order_words(shader: u32, alpha_to_mask: u32, facts: &DsFacts, color_written: bool, writes_memory: bool, early_and_late: bool) -> Result<Declare, &'static str> {
+/// The rule: DEPTH_BEFORE_SHADER set: early tests, Z_ORDER ignored (Mesa, cases 3 and 4). Z_ORDER LATE_Z or RE_Z, or EXEC_ON_HIER_FAIL set: the
+/// late order. Z_ORDER 1 or 3 with EXEC_ON_HIER_FAIL clear: the early-then-late order, by the first form that gives it: EarlyAndLate where the
+/// device offers it and the program exports no depth or stencil (`DepthReplacing` and `StencilRefReplacingEXT` take the early test away, and
+/// the translation refuses to declare with them); else EarlyFragmentTests where the program cannot change the late test; else the late order.
+pub(in crate::gpu) fn ps_order(shader: u32, writes_memory: bool, early_and_late: bool) -> PsOrder {
     if !writes_memory {
-        return Ok(if shader & (1 << 12) != 0 { Declare::EarlyFragmentTests } else { Declare::Nothing });
+        return PsOrder::Unseen;
     }
-    let declare = match (shader >> 4) & 3 {
-        _ if shader & (1 << 12) != 0 => Declare::EarlyFragmentTests,
-        0 => Declare::Nothing,
-        1 => {
-            // The program exports a depth or stencil value (bits 0 to 2): neither Vulkan form tests before such a program.
-            if shader & 7 != 0 {
-                return Err(refusal::Z_ORDER_EARLY_WITH_MEMORY_WRITES_UNEXPRESSIBLE);
-            }
-            // The late test of the hardware can drop a fragment after the program (KILL_ENABLE bit 6, COVERAGE_TO_MASK_ENABLE bit 7,
-            // MASK_EXPORT_ENABLE bit 8, DB_ALPHA_TO_MASK bit 0), which matters only when it also decides a depth or stencil write.
-            let late_matters = (facts.z_write || facts.s_write) && (shader & 0x1C0 != 0 || alpha_to_mask & 1 != 0);
-            if early_and_late {
-                Declare::EarlyAndLateFragmentTests
-            } else if late_matters {
-                return Err(refusal::Z_ORDER_EARLY_WITH_MEMORY_WRITES_UNEXPRESSIBLE);
-            } else {
-                Declare::EarlyFragmentTests
-            }
-        }
-        _ => return Err(refusal::Z_ORDER_REZ_WITH_MEMORY_WRITES),
-    };
-    if declare != Declare::Nothing && shader & (1 << 10) == 0 && !color_written {
-        return Err(refusal::EXEC_ON_NOOP_OFF_WITH_MEMORY_WRITES);
+    if shader & (1 << 12) != 0 {
+        return PsOrder::ByGame;
     }
-    Ok(declare)
-}
-
-/// The depth and stencil decision of a draw from its own registers, as `decode` makes it (`depth_of`: the planes the surface registers
-/// bind, `ds_regs`), without the surface: the facts `pixel_order` reads, for a caller that has no `Targets` (the stage decode). A few register
-/// reads.
-pub(in crate::gpu) fn ds_facts_of(regs: &Regs) -> DsFacts {
-    let (zfmt, stencil) = (ctx(regs, 0x28040) & 3, ctx(regs, 0x28044) & 1 != 0);
-    ds_regs(regs, zfmt != 0, stencil).facts()
-}
-
-/// What the draw's pixel stage declares for the order of its tests (`pixel_order`), for a draw whose targets are decoded: `writes_memory` is
-/// `StageIo::writes_memory` (None, a stage known only by its analysis: refused by name, nothing of it runs), `early_and_late` the device's
-/// offer (`offer_modes::Modes::early_and_late`). The refusal names are `pixel_order`'s. One call per draw: a draw whose program writes no memory
-/// returns at once (the order of the tests cannot be seen in what it draws).
-pub(in crate::gpu) fn pixel_order_of(regs: &Regs, facts: &DsFacts, t: &Targets, writes_memory: Option<bool>, early_and_late: bool) -> Result<Declare, &'static str> {
-    let writes = writes_memory.ok_or(refusal::PIXEL_WRITES_MEMORY_UNKNOWN)?;
-    pixel_order(regs, facts, t.color_count() > 0, writes, early_and_late)
+    let z_order = (shader >> 4) & 3;
+    if shader & (1 << 9) != 0 || z_order == 0 || z_order == 2 {
+        return PsOrder::Late;
+    }
+    // Z_EXPORT_ENABLE, STENCIL_TEST_VAL_EXPORT_ENABLE, STENCIL_OP_VAL_EXPORT_ENABLE (bits 0 to 2): no early test against such a program.
+    if shader & 7 != 0 {
+        return PsOrder::LateFallback;
+    }
+    if early_and_late {
+        PsOrder::EarlyAndLate
+    // KILL_ENABLE (6), COVERAGE_TO_MASK_ENABLE (7), MASK_EXPORT_ENABLE (8): the program can drop a fragment the early test passed.
+    } else if shader & 0x1C0 == 0 {
+        PsOrder::EarlyOnly
+    } else {
+        PsOrder::LateFallback
+    }
 }
 
 /// The declaration a pixel program carries in its spec (`Spec::tests_declare`) for the order of the tests, from the program and the draw's
 /// DB_SHADER_CONTROL word alone, so that one program has one form whatever the draw binds (the store's key holds it, and the stage decode and the
-/// store builder both make it here): only a program that writes memory, with DEPTH_BEFORE_SHADER clear (that bit is `Spec::early_tests`, whose
-/// keys stay as they were) and an EARLY_Z_THEN_LATE_Z order, declares anything. It is `pixel_order` for a draw that writes neither depth nor
-/// stencil and has a colour consumer: what depends on the draw (a late test that matters to a depth or stencil write, a missing colour consumer)
-/// is the draw's refusal (`pixel_order_of`, which a draw that does not get this declaration cannot pass), never a second form of the program.
+/// store builder both make it here): `ps_order`'s form. The part that depends on the draw (an alpha to mask that can change a depth or stencil write
+/// under the early form, no consumer for the program) is the draw's own (`ps_draw_of`), never a second form of the program.
 pub(in crate::gpu) fn tests_declare_of(shader: u32, writes_memory: bool, early_and_late: bool) -> rdna::translate::TestsDeclare {
     use rdna::translate::TestsDeclare;
-    const NO_DEPTH_WRITES: DsFacts = DsFacts { has_z: false, has_s: false, z_test: false, z_write: false, s_test: false, s_write: false, clear_z: false, clear_s: false, refm: 0, refm_bf: 0 };
-    if !writes_memory || shader & (1 << 12) != 0 {
-        return TestsDeclare::Nothing;
+    match ps_order(shader, writes_memory, early_and_late) {
+        PsOrder::EarlyAndLate => TestsDeclare::EarlyAndLateFragmentTests,
+        PsOrder::EarlyOnly => TestsDeclare::EarlyFragmentTests,
+        PsOrder::Unseen | PsOrder::ByGame | PsOrder::Late | PsOrder::LateFallback => TestsDeclare::Nothing,
     }
-    match pixel_order_words(shader, 0, &NO_DEPTH_WRITES, true, true, early_and_late) {
-        Ok(Declare::EarlyFragmentTests) => TestsDeclare::EarlyFragmentTests,
-        Ok(Declare::EarlyAndLateFragmentTests) => TestsDeclare::EarlyAndLateFragmentTests,
-        _ => TestsDeclare::Nothing,
+}
+
+/// The census rows of the pixel order (counts of draws, never refusals, `images::NativeImages::census_names`), the draw's own call
+/// `ImageStore::note_ps_order(row)`: `EARLY_LATE` the early-then-late order the program carries exactly, `LATE_FALLBACK` the same order given by
+/// late tests, `NO_STAGE` a draw built with no fragment stage, `EARLY_ALPHA_TO_MASK` a draw under EarlyFragmentTests whose alpha to mask can change
+/// a depth or stencil write; then, from `SPLIT`, one row for each draw whose pixel program writes memory, split by Z_ORDER, EXEC_ON_HIER_FAIL and
+/// EXEC_ON_NOOP (`ps_split_row`, the draws with DEPTH_BEFORE_SHADER set in the last).
+pub(in crate::gpu) mod ps_rows {
+    pub const EARLY_LATE: usize = 0;
+    pub const LATE_FALLBACK: usize = 1;
+    pub const NO_STAGE: usize = 2;
+    pub const EARLY_ALPHA_TO_MASK: usize = 3;
+    pub const SPLIT: usize = 4;
+    /// The last split row is DEPTH_BEFORE_SHADER; the row after it counts the draws whose DEPTH_BEFORE_SHADER word also exports depth or stencil.
+    pub const DEPTH_BEFORE_SHADER_SPLIT: usize = SPLIT + 16;
+    pub const EXPORT_INERT_EARLY: usize = SPLIT + 17;
+    /// Draws whose primitive ordered pixel shading is declared as the pixel interlock, and those drawn in the plain order for want of the offer.
+    pub const OVERLAP_INTERLOCK: usize = SPLIT + 18;
+    pub const OVERLAP_UNOFFERED: usize = SPLIT + 19;
+    /// Draws whose DB_SHADER_CONTROL has EXEC_IF_OVERLAPPED (bit 17) set: taken as no change, counted (`exec_if_overlapped`).
+    pub const EXEC_IF_OVERLAPPED: usize = SPLIT + 20;
+    pub const COUNT: usize = SPLIT + 21;
+    /// The rows' names; the first three are printed whenever the census asks, the others when counted.
+    pub const NAMES: [&str; COUNT] = [
+        "ps_store_early_late", "ps_store_late_fallback", "ps_noop_no_fragment_stage", "ps_store_early_alpha_to_mask",
+        "ps_mem_z0_hier0_noop0", "ps_mem_z0_hier0_noop1", "ps_mem_z0_hier1_noop0", "ps_mem_z0_hier1_noop1",
+        "ps_mem_z1_hier0_noop0", "ps_mem_z1_hier0_noop1", "ps_mem_z1_hier1_noop0", "ps_mem_z1_hier1_noop1",
+        "ps_mem_z2_hier0_noop0", "ps_mem_z2_hier0_noop1", "ps_mem_z2_hier1_noop0", "ps_mem_z2_hier1_noop1",
+        "ps_mem_z3_hier0_noop0", "ps_mem_z3_hier0_noop1", "ps_mem_z3_hier1_noop0", "ps_mem_z3_hier1_noop1",
+        "ps_mem_depth_before_shader", "ps_export_inert_early", "ps_overlap_interlock", "ps_overlap_order_unoffered", "ps_exec_if_overlapped",
+    ];
+}
+
+/// What a draw's primitive ordered pixel shading (DB_SHADER_CONTROL.PRIMITIVE_ORDERED_PIXEL_SHADER, bit 16, POPS) becomes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu) enum PopsForm {
+    /// Bit 16 clear: nothing to order.
+    Off,
+    /// The device offers the pixel interlock (`offer_modes::Modes::pixel_interlock`): the program declares `PixelInterlockOrderedEXT` and
+    /// Vulkan orders its whole body against the invocations that cover the same pixel, in rasterization order (`Spec::pops_interlock`).
+    Interlock,
+    /// The device does not offer it: the plain order (the fragments of overlapping primitives may run in any order), counted by name
+    /// (census `ps_overlap_order_unoffered`), best evidence, owner G391; never a refusal.
+    Plain,
+}
+
+/// The form of a draw's primitive ordered pixel shading, from its DB_SHADER_CONTROL word and whether the device offers the pixel interlock.
+/// Sources: Mesa `radv_shader_graphics.c` sets PRIMITIVE_ORDERED_PIXEL_SHADER from the program's `pops` (SPIR-V PixelInterlock or SampleInterlock),
+/// and `radv_cmd_buffer.c` sets POPS_OVERLAP_NUM_SAMPLES to 0 for PixelInterlock ("PixelInterlock: 1x") and to log2 of the sample count for
+/// SampleInterlock ("MSAA_EXPOSED_SAMPLES"). Vulkan, Fragment Operations, Interlocked Operations: with PixelInterlockOrderedEXT the interlocked
+/// operations "must happen before interlocked operations in fragment shader invocations that execute later in rasterization order and cover at
+/// least one sample in the same pixel" and after the earlier ones. A pixel is the coarser granule than a sample, so it orders at least what
+/// any value 0 to 4 asks (the finer granularity of a sample interlock is a speed choice of the hardware, not an order the program lacks).
+/// Values 5 to 7 name no sample count in any source read: refused by name. EXEC_IF_OVERLAPPED (bit 17) is `exec_if_overlapped`'s. Two bit
+/// tests per draw with a pixel stage.
+pub(in crate::gpu) fn pops_form(shader: u32, pixel_interlock: bool) -> Result<PopsForm, &'static str> {
+    if shader & (1 << 16) == 0 {
+        return Ok(PopsForm::Off);
     }
+    if (shader >> 20) & 7 > 4 {
+        return Err(refusal::POPS_OVERLAP_SAMPLES_RESERVED);
+    }
+    Ok(if pixel_interlock { PopsForm::Interlock } else { PopsForm::Plain })
+}
+
+/// DB_SHADER_CONTROL.EXEC_IF_OVERLAPPED (bit 17), a register field of the console's primitive ordered pixel shading (Mesa `gfx103.json`, GFX9 to
+/// GFX10.3): the best evidence decides it, named, owner G391 (a refusal for want of a source is not allowed). Mesa's POPS documentation
+/// (docs.mesa3d.org, drivers/amd/hw/pops, "Unresearched options"): the field is among the "largely unresearched options found in the register
+/// declarations", "PAL doesn't use" it and "No effect was found" in testing; Mesa's own driver sets PRIMITIVE_ORDERED_PIXEL_SHADER and
+/// POPS_OVERLAP_NUM_SAMPLES for a program that orders and never this bit, nor does radeonsi. The saves set it on no draw (a scan of every pixel
+/// record of the saved stores, 20030 records, 0 with bit 17). So the rule is: the bit changes nothing the translation or the draw does (the
+/// interlock orders the program as it is, with or without it), and a draw that sets it is counted (`ps_rows::EXEC_IF_OVERLAPPED`) so a title that
+/// uses it shows. The risk is named: if the console runs a shader for a fragment that would otherwise be culled so that its ordered section
+/// still happens, the bit has a visible effect no source describes. Whether the bit is set is the only thing read; every value is taken.
+pub(in crate::gpu) fn exec_if_overlapped(shader: u32) -> bool {
+    shader & (1 << 17) != 0
+}
+
+/// DEPTH_BEFORE_SHADER (bit 12) with Z_EXPORT_ENABLE, STENCIL_TEST_VAL_EXPORT_ENABLE or STENCIL_OP_VAL_EXPORT_ENABLE (bits 0 to 2): the console forces
+/// early Z (radeonsi `si_state_shaders.cpp`: "HW will force Z_ORDER to EarlyZ regardless of what's set in the register"), so the export reaches no
+/// test, and the translation keeps `EarlyFragmentTests` (`Spec::early_tests`, the game's own bit) beside `DepthReplacing` and
+/// `StencilRefReplacingEXT`. A few bit tests per draw with a pixel stage; the census counts it (`ps_export_inert_early`).
+pub(in crate::gpu) fn early_export_is_inert(shader: u32) -> bool {
+    shader & (1 << 12) != 0 && shader & 7 != 0
+}
+
+/// The split row of a draw whose pixel program writes memory (`ps_rows::SPLIT` plus 4 times Z_ORDER, 2 times EXEC_ON_HIER_FAIL, EXEC_ON_NOOP;
+/// the last for DEPTH_BEFORE_SHADER set).
+pub(in crate::gpu) fn ps_split_row(shader: u32) -> usize {
+    if shader & (1 << 12) != 0 {
+        return ps_rows::DEPTH_BEFORE_SHADER_SPLIT;
+    }
+    ps_rows::SPLIT + ((shader >> 4) & 3) as usize * 4 + ((shader >> 9) & 1) as usize * 2 + ((shader >> 10) & 1) as usize
+}
+
+/// What the draw does with its pixel stage (`ps_draw_of`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu) struct PsDraw {
+    /// No consumer of the pixel program (`ps_no_consumer`): the draw is built with no fragment stage.
+    pub no_stage: bool,
+    /// The order of the tests against the program (`ps_order`); `Unseen` without a stage or a program that writes memory.
+    pub order: PsOrder,
+    /// The draw runs under EarlyFragmentTests and DB_ALPHA_TO_MASK can drop a sample after the early test while the draw writes depth or stencil.
+    pub early_alpha_to_mask: bool,
+}
+
+/// DB_SHADER_CONTROL's EXEC_ON_NOOP (bit 10) against the draw: with it clear and no consumer of the pixel program the depth block turns the
+/// pixel stage off, with its memory writes. PAL `gfx9AbiToPipelineRegisters.h`: "Set EXEC_ON_NOOP to 1 to disallow the DB from turning off the
+/// PS entirely ... Without this bit set, the DB will check the CB_TARGET_MASK and turn off the PS if no consumers of the shader are present."
+/// A consumer is a written colour slot (CB_TARGET_MASK and CB_SHADER_MASK with the program's exports and SPI_SHADER_COL_FORMAT, `ColorSelect`,
+/// `Targets::color_count`), a depth or stencil export (DB_SHADER_CONTROL bits 0 to 2), or a program that can change a depth or stencil write: the
+/// draw writes depth or stencil and the program can kill (KILL_ENABLE, bit 6), export a coverage mask (COVERAGE_TO_MASK_ENABLE 7,
+/// MASK_EXPORT_ENABLE 8) or the draw's alpha to mask is on (DB_ALPHA_TO_MASK bit 0). Vulkan defines a pipeline with no fragment shader (Fragment
+/// Operations: the fragment shader stage is optional), which is the draw this gives. A few bit tests per draw with a pixel stage.
+pub(in crate::gpu) fn ps_no_consumer(shader: u32, alpha_to_mask: u32, facts: &DsFacts, color_written: bool) -> bool {
+    if shader & (1 << 10) != 0 || color_written || shader & 7 != 0 {
+        return false;
+    }
+    let changes_write = shader & 0x1C0 != 0 || alpha_to_mask & 1 != 0;
+    !((facts.z_write || facts.s_write) && changes_write)
+}
+
+/// The pixel stage of a draw (`PsDraw`): `writes_memory` is `StageIo::writes_memory` (None, a stage known only by its analysis: refused by name,
+/// nothing of it runs, unless the draw has no stage anyway), `early_and_late` the device's offer. The draw's two inputs beyond the program's own
+/// word are DB_ALPHA_TO_MASK and the decoded targets.
+pub(in crate::gpu) fn ps_draw_of(regs: &Regs, facts: &DsFacts, t: &Targets, writes_memory: Option<bool>, early_and_late: bool) -> Result<PsDraw, &'static str> {
+    let (shader, alpha_to_mask) = (ctx(regs, 0x2880C), ctx(regs, 0x28B70));
+    if ps_no_consumer(shader, alpha_to_mask, facts, t.color_count() > 0) {
+        return Ok(PsDraw { no_stage: true, order: PsOrder::Unseen, early_alpha_to_mask: false });
+    }
+    let order = ps_order(shader, writes_memory.ok_or(refusal::PIXEL_WRITES_MEMORY_UNKNOWN)?, early_and_late);
+    let early_alpha_to_mask = order == PsOrder::EarlyOnly && (facts.z_write || facts.s_write) && alpha_to_mask & 1 != 0;
+    Ok(PsDraw { no_stage: false, order, early_alpha_to_mask })
+}
+
+/// The depth and stencil decision of a draw from its own registers, as `decode` makes it (`depth_of`: the planes the surface registers
+/// bind, `ds_regs`), without the surface: the facts `ps_draw_of` reads, for a caller that has no `Targets`. A few register reads.
+pub(in crate::gpu) fn ds_facts_of(regs: &Regs) -> DsFacts {
+    let (zfmt, stencil) = (ctx(regs, 0x28040) & 3, ctx(regs, 0x28044) & 1 != 0);
+    ds_regs(regs, zfmt != 0, stencil).facts()
 }
 
 /// The state fields of a draw (not of one surface) that no native draw can express, refused by name once per draw: one read each of
@@ -481,22 +582,22 @@ fn draw_fields(regs: &Regs, colors: &[Option<ColorTarget>; MAX_COLOR], facts: &D
         }
     }
     let shader = ctx(regs, 0x2880C);
-    if shader & (1 << 16) != 0 {
-        return Err(refusal::POPS_UNSUPPORTED);
-    }
+    // PRIMITIVE_ORDERED_PIXEL_SHADER (bit 16) is the pixel interlock where the device offers it, else the plain order, counted (`pops_form`);
+    // its POPS_OVERLAP_NUM_SAMPLES (bits 22:20) takes the values Mesa writes.
+    pops_form(shader, false)?;
     if shader & (1 << 23) != 0 {
         return Err(refusal::POST_DEPTH_COVERAGE_UNSUPPORTED);
     }
-    // Rows of round R6b. DB_SHADER_CONTROL (Mesa `gfx103.json`): EXEC_ON_HIER_FAIL bit 9, EXEC_IF_OVERLAPPED bit 17, CONSERVATIVE_Z_EXPORT
-    // bits 14:13 (enum ConservativeZExport: 0 EXPORT_ANY_Z, 1 EXPORT_LESS_THAN_Z, 2 EXPORT_GREATER_THAN_Z, 3 EXPORT_RESERVED), ALPHA_TO_MASK_DISABLE
-    // bit 11; DB_RENDER_OVERRIDE bits 6 (FORCE_SHADER_Z_ORDER) and 10 (FORCE_COLOR_KILL), DB_RENDER_OVERRIDE2 bit 7 (DISABLE_COLOR_ON_VALIDATION).
+    // Rows of round R6b. DB_SHADER_CONTROL (Mesa `gfx103.json`): EXEC_IF_OVERLAPPED bit 17 (taken as no change: `exec_if_overlapped`),
+    // CONSERVATIVE_Z_EXPORT bits 14:13 (enum ConservativeZExport: 0 EXPORT_ANY_Z, 1 EXPORT_LESS_THAN_Z, 2 EXPORT_GREATER_THAN_Z, 3 EXPORT_RESERVED),
+    // ALPHA_TO_MASK_DISABLE bit 11; DB_RENDER_OVERRIDE bit 10 (FORCE_COLOR_KILL), DB_RENDER_OVERRIDE2 bit 7 (DISABLE_COLOR_ON_VALIDATION).
+    // (EXEC_ON_HIER_FAIL bit 9 and DB_RENDER_OVERRIDE bit 6, FORCE_SHADER_Z_ORDER, are `ps_order`'s: the first picks the late order, the second is a
+    // hint PAL derives from Z_ORDER.)
     // Values 1 and 2 of CONSERVATIVE_Z_EXPORT are a promise about the exported depth, as Vulkan's DepthLess and DepthGreater are: Vulkan,
     // Fragment Operations: with those modes "the implementation may perform depth bounds test before fragment shading and perform an
     // additional depth test immediately after that using the interpolated depth value", an extra test that leaves the result alone.
     let (over, over2) = (ctx(regs, 0x2800C), ctx(regs, 0x28010));
-    if shader & ((1 << 9) | (1 << 17)) != 0 || over & (1 << 6) != 0 {
-        return Err(refusal::DB_SHADER_ORDER_UNMODELED);
-    }
+    // (EXEC_IF_OVERLAPPED, bit 17: taken as no change and counted, `exec_if_overlapped`.)
     if (shader >> 13) & 3 == 3 {
         return Err(refusal::CONSERVATIVE_Z_EXPORT_RESERVED);
     }
@@ -692,9 +793,21 @@ fn depth_of(regs: &Regs, modes: &Modes) -> Result<(Option<DepthTarget>, DsFacts)
 /// the window (0x28204), generic (0x28240) and viewport-0 (0x28250) scissors, and whether the viewport scissor counts
 /// (PA_SC_MODE_CNTL_0 bit 1). The one place a draw's scissor words are read.
 pub(in crate::gpu) fn scissor_words(regs: &Regs) -> ([(u32, u32); 4], bool) {
+    scissor_words_at(regs, 0)
+}
+
+/// `scissor_words` for viewport `n`: its own viewport scissor, PA_SC_VPORT_SCISSOR_n_TL and _BR at 0x28250 + 8 n and 0x28254 + 8 n (the
+/// register database's array of sixteen, AMD's `gfx103.json`). The first three rectangles are every viewport's.
+pub(in crate::gpu) fn scissor_words_at(regs: &Regs, n: u32) -> ([(u32, u32); 4], bool) {
     let rect_of = |tl: u32, br: u32| (ctx(regs, tl), ctx(regs, br));
     let vport = ctx(regs, 0x28A48) & 2 != 0;
-    ([rect_of(0x28030, 0x28034), rect_of(0x28204, 0x28208), rect_of(0x28240, 0x28244), if vport { rect_of(0x28250, 0x28254) } else { (0, 0) }], vport)
+    ([rect_of(0x28030, 0x28034), rect_of(0x28204, 0x28208), rect_of(0x28240, 0x28244), if vport { rect_of(0x28250 + 8 * n, 0x28254 + 8 * n) } else { (0, 0) }], vport)
+}
+
+/// The device's `maxFramebufferLayers` (the offer the process's Vulkan context holds); no limit before a context exists (unit tests of the
+/// pure rules pass their own made-up limit to `drawstate::vs_out_layers`).
+fn layer_limit() -> u32 {
+    crate::gpu::vk::try_ctx().map_or(u32::MAX, |c| c.vs_out.max_framebuffer_layers)
 }
 
 /// The largest coordinate PA_SC_SCREEN_SCISSOR_BR holds: its X and Y fields are 16 bits wide (PAL, `gfx9_plus_merged_registers.h`
@@ -706,10 +819,25 @@ const SCISSOR_MAX: u32 = 65535;
 /// 16-bit field maximum. Rendering is restricted to the render area (Vulkan, `VkRenderingInfo`), so an area at least the scissor's
 /// bottom-right loses no pixel the scissor would keep, and the draw's own scissor does the clipping inside it. An empty scissor gives a
 /// zero or negative corner: the draw records nothing (`Recorded::Nothing`) and the area is never begun.
+///
+/// A draw whose vertex stage writes `ViewportIndex` (`drawstate::vs_out_viewports`) draws through any of the sixteen viewport scissors
+/// (`scissor_words_at`): the area is the largest bottom-right of the sixteen intersections (an empty one counts as nothing), so no viewport
+/// loses a pixel its scissor keeps. Cost: one more `scissor_of` per viewport, for such a draw only.
 pub(in crate::gpu) fn attachless_area(regs: &Regs) -> (u32, u32) {
-    let (rects, vport) = scissor_words(regs);
-    let s = scissor_of(rects, vport, (SCISSOR_MAX, SCISSOR_MAX));
-    (s.2.max(0) as u32, s.3.max(0) as u32)
+    let n = if super::drawstate::vs_out_viewports(ctx(regs, 0x2881C)) { super::drawstate::VIEWPORTS as u32 } else { 1 };
+    let mut area = (0i32, i32::MIN);
+    let mut first = true;
+    for v in 0..n {
+        let (rects, vport) = scissor_words_at(regs, v);
+        let s = scissor_of(rects, vport, (SCISSOR_MAX, SCISSOR_MAX));
+        if first {
+            area = (s.2, s.3);
+            first = false;
+        } else {
+            area = (area.0.max(s.2), area.1.max(s.3));
+        }
+    }
+    (area.0.max(0) as u32, area.1.max(0) as u32)
 }
 
 /// The depth and stencil tests of a draw that can discard a fragment, for the planes its rendering instance binds
@@ -821,7 +949,14 @@ pub(in crate::gpu) fn decode_with(regs: &Regs, sel: ColorSelect, modes: &Modes) 
     reserved_bits::check(regs, &colors, depth.as_ref())?;
     let zinfo = ctx(regs, 0x28040);
     let raster = super::msaa::decide(regs, log2, depth.is_some(), if zinfo & 3 != 0 { (zinfo >> 2) & 3 } else { 0 })?;
-    let mut t = Targets { colors, depth, attachless: None, raster };
+    let mut t = Targets { colors, depth, attachless: None, raster, layered: None };
+    // The layers of a rendering whose vertex stage writes the layer (`drawstate::vs_out_layers`): every attachment views the same slice
+    // count, the colour slots' CB_COLORn_VIEW and the depth view's DB_DEPTH_VIEW. The counts are read only by a draw with the layer output.
+    let slices = t.colors.iter().flatten().map(|c| c.slices.1.wrapping_sub(c.slices.0).wrapping_add(1)).chain(t.depth.map(|_| {
+        let (a, b) = super::images::depth_view_slices(ctx(regs, 0x28008));
+        b.wrapping_sub(a).wrapping_add(1)
+    }));
+    t.layered = super::drawstate::vs_out_layers(ctx(regs, 0x2881C), slices, layer_limit())?;
     match t.area() {
         Some((w, h)) => {
             if w == 0 || h == 0 || w > 16384 || h > 16384 {
@@ -853,6 +988,8 @@ pub(in crate::gpu) fn decode_with(regs: &Regs, sel: ColorSelect, modes: &Modes) 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PassViews {
     pub area: (u32, u32),
+    /// The rendering's `layerCount`: 1, or `Targets::layered` (every attachment view has exactly this many layers).
+    pub layers: u32,
     pub colors: Vec<Option<vk::ImageView>>,
     /// The view each colour attachment is resolved into when the instance ends, and the resolve mode (VkRenderingAttachmentInfo::resolveImageView,
     /// `msaa::resolve_mode`: AVERAGE, or SAMPLE_ZERO for an integer format): empty for a draw, one entry for each attachment of a CB RESOLVE
@@ -964,8 +1101,8 @@ pub(in crate::gpu) enum Disp {
 /// A field's own reason is its Mesa name with its group's (`Field::why`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::gpu) enum Why {
-    CacheControl, Reserved, Occlusion, DepthAccel, HtileEncoding, DccMetadata, MetaAbsent, PrtGated, VrsGated, CoverageGated,
-    DownconvertGated, SxOptDisable, Dfsm, DualQuad, SResults, Preload, PopsGated, MsaaGated, ResourceLevel, Legacy, FetchSize,
+    CacheControl, Reserved, Occlusion, DepthAccel, HtileEncoding, DccMetadata, MetaAbsent, PrtGated, VrsGated, CoverageGated, ShaderZOrderHint,
+    DownconvertGated, SxOptDisable, Dfsm, DualQuad, SResults, Preload, PopsGated, ExecIfOverlapped, MsaaGated, ResourceLevel, Legacy, FetchSize,
 }
 
 impl Why {
@@ -981,13 +1118,15 @@ impl Why {
             Why::PrtGated => "what a partially resident plane returns for a missing page: a plane marked PARTIALLY_RESIDENT is refused (`target_partially_resident`), so no page is missing",
             Why::VrsGated => "a shading rate used only when the override combiner is not PASSTHRU: that is refused (`vrs_unsupported`)",
             Why::CoverageGated => "a parameter of coverage output, used only with COVERAGE_OUT_ENABLE, which is refused with a colour slot written (`coverage_out_unsupported`)",
+            Why::ShaderZOrderHint => "DB_RENDER_OVERRIDE.FORCE_SHADER_Z_ORDER: a scheduling hint PAL sets whenever Z_ORDER is RE_Z (RE_Z takes the late order, `ps_order`), so it names no order of its own and no Vulkan state has a form for it",
             Why::DownconvertGated => "switches the export format mapping of a slot that has an export conversion: every conversion but 0 (NO_CONVERSION) is refused (`sx_downconvert_unsupported`)",
             Why::SxOptDisable => "turns an export-unit blend optimization off: the optimization only removes work, and its non-zero settings are refused (`sx_blend_opt_unmodeled`)",
-            Why::Dfsm => "the deferred-shading punch-out mode and its overflow and drain behaviour (AUTO, FORCE_ON, FORCE_OFF): a culling accelerator of the depth block, and POPS shaders, the only use of the drain bit, are refused (`pops_unsupported`)",
+            Why::Dfsm => "the deferred-shading punch-out mode and its overflow and drain behaviour (AUTO, FORCE_ON, FORCE_OFF): a culling accelerator of the depth block, and the drain bit is the workaround of a hardware bug of the console's own primitive ordering (Mesa `has_pops_missed_overlap_bug`), which Vulkan's interlock does not need",
             Why::DualQuad => "whether the pixel stage launches a pair of quads: a scheduling choice, not a value",
             Why::SResults => "a parameter of the stencil-results compare, active only with its ENABLE bit, which is refused (`db_sresults_compare_unmodeled`)",
             Why::Preload => "the region the depth block preloads into its cache: a cache preload hint, not a value",
-            Why::PopsGated => "the sample count of primitive-ordered pixel shaders: those are refused (`pops_unsupported`)",
+            Why::PopsGated => "the sample count of primitive-ordered pixel shaders: the interlock's pixel granule orders at least what any sample count asks (`pops_form`)",
+            Why::ExecIfOverlapped => "DB_SHADER_CONTROL.EXEC_IF_OVERLAPPED, an unresearched option of the console's own primitive ordering: no driver sets it and no test found an effect, so the pixel interlock orders the program as it is whatever it holds; counted (`exec_if_overlapped`, owner G391's best-evidence answer)",
             Why::MsaaGated => "the one-fragment pixel-stage invoke of a multi-fragment surface: a pixel stage that runs once for a pixel of a multisampled target is the Vulkan default (sample shading off); the iteration count that would make it run for each sample is refused (`ps_sample_rate_unmodeled`)",
             Why::ResourceLevel => "the descriptor's RESOURCE_LEVEL, written 1 by every driver builder and absent from Vulkan: the same rule as the T# bit (`images/tsharp.rs`: ISA Table 45 \"Set to 1\", PAL and Mesa write 1, Vulkan has no such field)",
             Why::Legacy => "the index into the gfx6 to gfx8 tile-mode table; the swizzle mode (CB_COLORn_ATTRIB3.COLOR_SW_MODE) gives the layout on this chip family",
@@ -1007,13 +1146,15 @@ impl Why {
             Why::PrtGated => "Mesa gfx103.json DB_Z_INFO.FAULT_BEHAVIOR (enum DbPRTFaultBehavior FAULT_ZERO/ONE/FAIL/PASS) with PARTIALLY_RESIDENT; draw_fields' TARGET_PARTIALLY_RESIDENT gate",
             Why::VrsGated => "Mesa gfx103.json type DB_VRS_OVERRIDE_CNTL (VRS_OVERRIDE_RATE_X, _Y beside the combiner modes); draw_fields' VRS_UNSUPPORTED gate",
             Why::CoverageGated => "Mesa gfx103.json type CB_COVERAGE_OUT_CONTROL (COVERAGE_OUT_ENABLE, _MRT, _CHANNEL, _SAMPLES); draw_fields' COVERAGE_OUT_UNSUPPORTED gate",
+            Why::ShaderZOrderHint => "PAL gfx9GraphicsPipeline.cpp (coverage public r6c): \"On recommendation from h/ware team FORCE_SHADER_Z_ORDER will be set whenever Re-Z is being used\", dbRenderOverride.bits.FORCE_SHADER_Z_ORDER = (Z_ORDER == RE_Z); Mesa gfx103.json DB_RENDER_OVERRIDE.FORCE_SHADER_Z_ORDER",
             Why::DownconvertGated => "Mesa gfx103.json types SX_PS_DOWNCONVERT_CONTROL (MRTn_FMT_MAPPING_DISABLE) and SX_PS_DOWNCONVERT; draw_fields' SX_DOWNCONVERT_UNSUPPORTED gate",
             Why::SxOptDisable => "Mesa gfx103.json type SX_BLEND_OPT_CONTROL (MRTn_COLOR_OPT_DISABLE, MRTn_ALPHA_OPT_DISABLE, PIXEN_ZERO_OPT_DISABLE); slot_fields' SX_BLEND_OPT_UNMODELED gate",
-            Why::Dfsm => "Mesa gfx103.json type DB_DFSM_CONTROL (enum DB_DFSM_CONTROL__PUNCHOUT_MODE AUTO/FORCE_ON/FORCE_OFF, POPS_DRAIN_PS_ON_OVERLAP, DISALLOW_OVERFLOW); draw_fields' POPS_UNSUPPORTED gate",
+            Why::Dfsm => "Mesa gfx103.json type DB_DFSM_CONTROL (enum DB_DFSM_CONTROL__PUNCHOUT_MODE AUTO/FORCE_ON/FORCE_OFF, POPS_DRAIN_PS_ON_OVERLAP, DISALLOW_OVERFLOW); Mesa radv_cmd_buffer.c POPS_DRAIN_PS_ON_OVERLAP under has_pops_missed_overlap_bug",
             Why::DualQuad => "Mesa gfx103.json CB_COLOR_CONTROL.DISABLE_DUAL_QUAD and DB_SHADER_CONTROL.DUAL_QUAD_DISABLE",
             Why::SResults => "Mesa gfx103.json types DB_SRESULTS_COMPARE_STATE0 and 1 (COMPAREFUNCn enum CompareFrag, COMPAREVALUEn, COMPAREMASKn, ENABLEn)",
             Why::Preload => "Mesa gfx103.json type DB_PRELOAD_CONTROL (START_X, START_Y, MAX_X, MAX_Y)",
-            Why::PopsGated => "Mesa gfx103.json DB_SHADER_CONTROL.POPS_OVERLAP_NUM_SAMPLES beside PRIMITIVE_ORDERED_PIXEL_SHADER; draw_fields' POPS_UNSUPPORTED gate",
+            Why::PopsGated => "Mesa gfx103.json DB_SHADER_CONTROL.POPS_OVERLAP_NUM_SAMPLES beside PRIMITIVE_ORDERED_PIXEL_SHADER; Mesa radv_cmd_buffer.c (0 for PixelInterlock, log2 of the samples for SampleInterlock); draw_fields' POPS_OVERLAP_SAMPLES_RESERVED gate",
+            Why::ExecIfOverlapped => "Mesa gfx103.json DB_SHADER_CONTROL.EXEC_IF_OVERLAPPED (GFX9 to GFX10.3); Mesa docs.mesa3d.org drivers/amd/hw/pops, \"Unresearched options\": PAL does not use it and no effect was found in testing",
             Why::MsaaGated => "Mesa gfx103.json CB_COLOR_CONTROL.ENABLE_1FRAG_PS_INVOKE; `msaa::decide`'s PS_ITER_SAMPLES gate (DB_EQAA, PA_SC_MODE_CNTL_1.PS_ITER_SAMPLE); Vulkan, interfaces, SampleId: sample shading is on only when the stage reads SampleId or SamplePosition",
             Why::ResourceLevel => "RDNA2 ISA Table 45 (bit \"Resource level, Set to 1\"), PAL gfx9Device.cpp and Mesa ac_gpu_info.c as cited in images/tsharp.rs; Mesa gfx103.json CB_COLOR0_ATTRIB3.RESOURCE_LEVEL; the saves write 1 on every written slot of every draw",
             Why::Legacy => "Mesa gfx103.json CB_COLOR0_ATTRIB.TILE_MODE_INDEX beside CB_COLOR0_ATTRIB3.COLOR_SW_MODE",
@@ -1057,7 +1198,7 @@ pub(in crate::gpu) const FIELDS: &[Field] = &[
     Field { id: "ctx-0031", reg: "DB_RENDER_OVERRIDE", name: "FORCE_HIZ_ENABLE", addr: 0x2800C, count: 1, stride: 0x0, lo: 0, hi: 1, disp: Disp::Inert(Why::DepthAccel) },
     Field { id: "ctx-0032", reg: "DB_RENDER_OVERRIDE", name: "FORCE_HIS_ENABLE0", addr: 0x2800C, count: 1, stride: 0x0, lo: 2, hi: 3, disp: Disp::Inert(Why::DepthAccel) },
     Field { id: "ctx-0033", reg: "DB_RENDER_OVERRIDE", name: "FORCE_HIS_ENABLE1", addr: 0x2800C, count: 1, stride: 0x0, lo: 4, hi: 5, disp: Disp::Inert(Why::DepthAccel) },
-    Field { id: "ctx-0034", reg: "DB_RENDER_OVERRIDE", name: "FORCE_SHADER_Z_ORDER", addr: 0x2800C, count: 1, stride: 0x0, lo: 6, hi: 6, disp: Disp::Refused(refusal::DB_SHADER_ORDER_UNMODELED) },
+    Field { id: "ctx-0034", reg: "DB_RENDER_OVERRIDE", name: "FORCE_SHADER_Z_ORDER", addr: 0x2800C, count: 1, stride: 0x0, lo: 6, hi: 6, disp: Disp::Inert(Why::ShaderZOrderHint) },
     Field { id: "ctx-0035", reg: "DB_RENDER_OVERRIDE", name: "FAST_Z_DISABLE", addr: 0x2800C, count: 1, stride: 0x0, lo: 7, hi: 7, disp: Disp::Inert(Why::DepthAccel) },
     Field { id: "ctx-0036", reg: "DB_RENDER_OVERRIDE", name: "FAST_STENCIL_DISABLE", addr: 0x2800C, count: 1, stride: 0x0, lo: 8, hi: 8, disp: Disp::Inert(Why::DepthAccel) },
     Field { id: "ctx-0037", reg: "DB_RENDER_OVERRIDE", name: "NOOP_CULL_DISABLE", addr: 0x2800C, count: 1, stride: 0x0, lo: 9, hi: 9, disp: Disp::Inert(Why::DepthAccel) },
@@ -1242,14 +1383,14 @@ pub(in crate::gpu) const FIELDS: &[Field] = &[
     Field { id: "ctx-0494", reg: "CB_COLOR_CONTROL", name: "MODE", addr: 0x28808, count: 1, stride: 0x0, lo: 4, hi: 6, disp: Disp::Refused(refusal::CB_MODE_UNSUPPORTED) },
     Field { id: "ctx-0497", reg: "DB_SHADER_CONTROL", name: "STENCIL_TEST_VAL_EXPORT_ENABLE", addr: 0x2880C, count: 1, stride: 0x0, lo: 1, hi: 1, disp: Disp::Refused(refusal::STENCIL_EXPORT_UNSUPPORTED) },
     Field { id: "ctx-0498", reg: "DB_SHADER_CONTROL", name: "STENCIL_OP_VAL_EXPORT_ENABLE", addr: 0x2880C, count: 1, stride: 0x0, lo: 2, hi: 2, disp: Disp::Refused(refusal::STENCIL_EXPORT_UNSUPPORTED) },
-    Field { id: "ctx-0499", reg: "DB_SHADER_CONTROL", name: "Z_ORDER", addr: 0x2880C, count: 1, stride: 0x0, lo: 4, hi: 5, disp: Disp::Applied("targets.rs pixel_order (the program's declaration from Z_ORDER with DEPTH_BEFORE_SHADER and a memory-writing program; round R6c)") },
-    Field { id: "ctx-0503", reg: "DB_SHADER_CONTROL", name: "EXEC_ON_HIER_FAIL", addr: 0x2880C, count: 1, stride: 0x0, lo: 9, hi: 9, disp: Disp::Refused(refusal::DB_SHADER_ORDER_UNMODELED) },
-    Field { id: "ctx-0504", reg: "DB_SHADER_CONTROL", name: "EXEC_ON_NOOP", addr: 0x2880C, count: 1, stride: 0x0, lo: 10, hi: 10, disp: Disp::Applied("targets.rs pixel_order (EXEC_ON_NOOP clear with a memory-writing program and no colour slot refuses; round R6c)") },
+    Field { id: "ctx-0499", reg: "DB_SHADER_CONTROL", name: "Z_ORDER", addr: 0x2880C, count: 1, stride: 0x0, lo: 4, hi: 5, disp: Disp::Applied("targets.rs ps_order (the program's declaration, or the late order, from Z_ORDER with DEPTH_BEFORE_SHADER and a memory-writing program; cgimgpsorder over round R6c)") },
+    Field { id: "ctx-0503", reg: "DB_SHADER_CONTROL", name: "EXEC_ON_HIER_FAIL", addr: 0x2880C, count: 1, stride: 0x0, lo: 9, hi: 9, disp: Disp::Applied("targets.rs ps_order (set: the late order for a program that writes memory; cgimgpsorder over round R6c)") },
+    Field { id: "ctx-0504", reg: "DB_SHADER_CONTROL", name: "EXEC_ON_NOOP", addr: 0x2880C, count: 1, stride: 0x0, lo: 10, hi: 10, disp: Disp::Applied("targets.rs ps_no_consumer (EXEC_ON_NOOP clear and no consumer of the program: the draw is built with no fragment stage, draw.rs issue; cgimgpsorder over round R6c)") },
     Field { id: "ctx-0505", reg: "DB_SHADER_CONTROL", name: "ALPHA_TO_MASK_DISABLE", addr: 0x2880C, count: 1, stride: 0x0, lo: 11, hi: 11, disp: Disp::Refused(refusal::ALPHA_TO_MASK_DISABLE_WITH_ENABLE) },
     Field { id: "ctx-0507", reg: "DB_SHADER_CONTROL", name: "CONSERVATIVE_Z_EXPORT", addr: 0x2880C, count: 1, stride: 0x0, lo: 13, hi: 14, disp: Disp::Refused(refusal::CONSERVATIVE_Z_EXPORT_RESERVED) },
     Field { id: "ctx-0508", reg: "DB_SHADER_CONTROL", name: "DUAL_QUAD_DISABLE", addr: 0x2880C, count: 1, stride: 0x0, lo: 15, hi: 15, disp: Disp::Inert(Why::DualQuad) },
-    Field { id: "ctx-0509", reg: "DB_SHADER_CONTROL", name: "PRIMITIVE_ORDERED_PIXEL_SHADER", addr: 0x2880C, count: 1, stride: 0x0, lo: 16, hi: 16, disp: Disp::Refused(refusal::POPS_UNSUPPORTED) },
-    Field { id: "ctx-0510", reg: "DB_SHADER_CONTROL", name: "EXEC_IF_OVERLAPPED", addr: 0x2880C, count: 1, stride: 0x0, lo: 17, hi: 17, disp: Disp::Refused(refusal::DB_SHADER_ORDER_UNMODELED) },
+    Field { id: "ctx-0509", reg: "DB_SHADER_CONTROL", name: "PRIMITIVE_ORDERED_PIXEL_SHADER", addr: 0x2880C, count: 1, stride: 0x0, lo: 16, hi: 16, disp: Disp::Applied("targets.rs pops_form (the pixel interlock where offered, else the plain order counted)") },
+    Field { id: "ctx-0510", reg: "DB_SHADER_CONTROL", name: "EXEC_IF_OVERLAPPED", addr: 0x2880C, count: 1, stride: 0x0, lo: 17, hi: 17, disp: Disp::Inert(Why::ExecIfOverlapped) },
     Field { id: "ctx-0511", reg: "DB_SHADER_CONTROL", name: "POPS_OVERLAP_NUM_SAMPLES", addr: 0x2880C, count: 1, stride: 0x0, lo: 20, hi: 22, disp: Disp::Inert(Why::PopsGated) },
     Field { id: "ctx-0512", reg: "DB_SHADER_CONTROL", name: "PRE_SHADER_DEPTH_COVERAGE_ENABLE", addr: 0x2880C, count: 1, stride: 0x0, lo: 23, hi: 23, disp: Disp::Refused(refusal::POST_DEPTH_COVERAGE_UNSUPPORTED) },
     Field { id: "ctx-0776", reg: "DB_HTILE_SURFACE", name: "RESERVED_FIELD_1", addr: 0x28ABC, count: 1, stride: 0x0, lo: 0, hi: 0, disp: Disp::Inert(Why::Reserved) },
@@ -2030,7 +2171,7 @@ mod tests {
         let count = |pred: fn(&Disp) -> bool| FIELDS.iter().filter(|f| pred(&f.disp)).count();
         assert_eq!(
             (count(|d| matches!(d, Disp::Applied(_))), count(|d| matches!(d, Disp::Refused(_))), count(|d| matches!(d, Disp::Inert(_)))),
-            (15, 89, 189)
+            (17, 85, 191)
         );
         // Every row has a Mesa name and a stated reason; an inert group has a reason and a source, an owner question has its text.
         for f in FIELDS {
@@ -2160,7 +2301,7 @@ mod tests {
         let want = decode(&base, all_sel(&base)).unwrap();
         let mut n = 0;
         for f in FIELDS {
-            if !matches!(f.disp, Disp::Inert(_)) && !matches!(f.id, "ctx-0499" | "ctx-0504" | "ctx-1009" | "ctx-1012") {
+            if !matches!(f.disp, Disp::Inert(_)) && !matches!(f.id, "ctx-0499" | "ctx-0503" | "ctx-0504" | "ctx-1009" | "ctx-1012") {
                 continue;
             }
             for k in 0..f.count {
@@ -2331,8 +2472,13 @@ mod tests {
         assert!(decode(&r, ColorSelect::of(&r, 0)).is_ok());
         let mut r = Regs::new();
         set(&mut r, 0x28034, (64 << 16) | 64);
+        // EXEC_IF_OVERLAPPED is taken as no change (`exec_if_overlapped`), not refused.
+        set(&mut r, 0x2880C, 1 << 17);
+        assert!(decode(&r, ColorSelect::of(&r, 0)).is_ok());
+        // EXEC_ON_HIER_FAIL and FORCE_SHADER_Z_ORDER are the draw's order, not refusals.
         set(&mut r, 0x2880C, 1 << 9);
-        assert_eq!(decode(&r, ColorSelect::of(&r, 0)), Err(refusal::DB_SHADER_ORDER_UNMODELED));
+        set(&mut r, 0x2800C, 1 << 6);
+        assert!(decode(&r, ColorSelect::of(&r, 0)).is_ok());
         // DB_EQAA with no colour slot and no plane: no surface it describes.
         let mut r = Regs::new();
         set(&mut r, 0x28034, (64 << 16) | 64);
@@ -2697,84 +2843,57 @@ mod tests {
         (z << 4) | (u32::from(dbs) << 12) | (u32::from(noop) << 10) | other
     }
 
-    fn order(word: u32, facts: &DsFacts, color: bool, writes: bool, early_and_late: bool) -> Result<Declare, &'static str> {
-        let mut r = Regs::new();
-        set(&mut r, 0x2880C, word);
-        pixel_order(&r, facts, color, writes, early_and_late)
-    }
+    const HIER: u32 = 1 << 9;
+    const KILL: u32 = 1 << 6;
+    const COVERAGE_TO_MASK: u32 = 1 << 7;
+    const MASK_EXPORT: u32 = 1 << 8;
 
-    /// Z_ORDER (rows ctx-0499) and EXEC_ON_NOOP (ctx-0504): every value, with and without the early-test bit, the memory-writing program,
-    /// the colour consumer and a device that offers EarlyAndLateFragmentTests or not (a made-up device report, the same code for both).
+    /// Z_ORDER (ctx-0499) and EXEC_ON_HIER_FAIL (ctx-0503): every value of each, the program that writes memory or not, DEPTH_BEFORE_SHADER, the
+    /// program's exports and kills, and a device that offers EarlyAndLateFragmentTests or not (a made-up device report, the same code for both).
     #[test]
-    fn z_order_and_exec_on_noop_take_their_rule_per_value() {
-        let f = ds_facts(false, false);
+    fn z_order_and_exec_on_hier_fail_take_their_rule_per_value() {
         for z in 0..4u32 {
-            for noop in [false, true] {
-                for color in [false, true] {
+            for hier in [0, HIER] {
+                for noop in [false, true] {
                     for device in [false, true] {
-                        // A program that writes no memory: no order is seen, whatever the two fields say; DEPTH_BEFORE_SHADER is the program's early test.
-                        assert_eq!(order(shader_word(z, false, noop, 0), &f, color, false, device), Ok(Declare::Nothing), "z {z} noop {noop}");
-                        assert_eq!(order(shader_word(z, true, noop, 0), &f, color, false, device), Ok(Declare::EarlyFragmentTests), "z {z} noop {noop}");
-                        // A program that writes memory with DEPTH_BEFORE_SHADER: early tests whatever Z_ORDER says; EXEC_ON_NOOP clear and no colour refuses.
-                        let want = if noop || color { Ok(Declare::EarlyFragmentTests) } else { Err(refusal::EXEC_ON_NOOP_OFF_WITH_MEMORY_WRITES) };
-                        assert_eq!(order(shader_word(z, true, noop, 0), &f, color, true, device), want, "z {z} noop {noop} color {color}");
+                        let w = |other: u32| shader_word(z, false, noop, other | hier);
+                        // A program that writes no memory: no order is seen, whatever the fields say.
+                        assert_eq!(ps_order(w(0), false, device), PsOrder::Unseen);
+                        assert_eq!(ps_order(shader_word(z, true, noop, hier), false, device), PsOrder::Unseen);
+                        // DEPTH_BEFORE_SHADER with a program that writes memory: the game's early tests, whatever Z_ORDER and the hierarchy bit say.
+                        assert_eq!(ps_order(shader_word(z, true, noop, hier), true, device), PsOrder::ByGame, "z {z}");
+                        // LATE_Z, RE_Z, and EXEC_ON_HIER_FAIL for every Z_ORDER: the late order, with no refusal, whatever else the word holds.
+                        if z == 0 || z == 2 || hier != 0 {
+                            for other in [0, 1, 2, 4, KILL, COVERAGE_TO_MASK, MASK_EXPORT] {
+                                assert_eq!(ps_order(w(other), true, device), PsOrder::Late, "z {z} hier {hier:#x} other {other:#x}");
+                            }
+                            continue;
+                        }
+                        // EARLY_Z_THEN_LATE_Z and EARLY_Z_THEN_RE_Z with EXEC_ON_HIER_FAIL clear: a fragment that fails the early test runs no stores.
+                        let both = if device { PsOrder::EarlyAndLate } else { PsOrder::EarlyOnly };
+                        assert_eq!(ps_order(w(0), true, device), both, "z {z}");
+                        // A program that can change the late test: the offer still gives the order; without it, the late fallback.
+                        for bit in [KILL, COVERAGE_TO_MASK, MASK_EXPORT] {
+                            assert_eq!(ps_order(w(bit), true, device), if device { PsOrder::EarlyAndLate } else { PsOrder::LateFallback }, "z {z} bit {bit:#x}");
+                        }
+                        // A program that exports depth or stencil: neither declared form tests early against it.
+                        for bit in [1u32, 2, 4] {
+                            assert_eq!(ps_order(w(bit), true, device), PsOrder::LateFallback, "z {z} export {bit:#x}");
+                        }
                     }
                 }
             }
         }
-        // A program that writes memory, DEPTH_BEFORE_SHADER clear.
-        for noop in [false, true] {
-            for color in [false, true] {
-                // LATE_Z: Vulkan's default order, EXEC_ON_NOOP a don't care.
-                assert_eq!(order(shader_word(0, false, noop, 0), &f, color, true, false), Ok(Declare::Nothing));
-                // EARLY_Z_THEN_LATE_Z: the early declaration the device offers; EXEC_ON_NOOP clear with no colour refuses.
-                let (plain, both) = if noop || color {
-                    (Ok(Declare::EarlyFragmentTests), Ok(Declare::EarlyAndLateFragmentTests))
-                } else {
-                    (Err(refusal::EXEC_ON_NOOP_OFF_WITH_MEMORY_WRITES), Err(refusal::EXEC_ON_NOOP_OFF_WITH_MEMORY_WRITES))
-                };
-                assert_eq!(order(shader_word(1, false, noop, 0), &f, color, true, false), plain);
-                assert_eq!(order(shader_word(1, false, noop, 0), &f, color, true, true), both);
-                // RE_Z and EARLY_Z_THEN_RE_Z: no source for a program that writes memory.
-                for z in [2, 3] {
-                    for device in [false, true] {
-                        assert_eq!(order(shader_word(z, false, noop, 0), &f, color, true, device), Err(refusal::Z_ORDER_REZ_WITH_MEMORY_WRITES));
-                    }
-                }
-            }
-        }
-        // EARLY_Z_THEN_LATE_Z with an exported depth, stencil test value or stencil op value: neither form tests before such a program.
-        for bit in [0u32, 1, 2] {
-            for device in [false, true] {
-                assert_eq!(order(shader_word(1, false, true, 1 << bit), &f, true, true, device), Err(refusal::Z_ORDER_EARLY_WITH_MEMORY_WRITES_UNEXPRESSIBLE), "bit {bit}");
-            }
-        }
-        // A late test that can change a depth or stencil write (kill bit 6, coverage to mask 7, mask export 8, alpha to mask): plain early tests
-        // do not give the hardware's result, EarlyAndLateFragmentTests does, and a draw that writes neither depth nor stencil does not care.
-        for bit in [6u32, 7, 8] {
-            let w = shader_word(1, false, true, 1 << bit);
-            for facts in [ds_facts(true, false), ds_facts(false, true)] {
-                assert_eq!(order(w, &facts, true, true, false), Err(refusal::Z_ORDER_EARLY_WITH_MEMORY_WRITES_UNEXPRESSIBLE), "bit {bit}");
-                assert_eq!(order(w, &facts, true, true, true), Ok(Declare::EarlyAndLateFragmentTests), "bit {bit}");
-            }
-            assert_eq!(order(w, &f, true, true, false), Ok(Declare::EarlyFragmentTests), "bit {bit}");
-        }
-        let mut r = Regs::new();
-        set(&mut r, 0x2880C, shader_word(1, false, true, 0));
-        set(&mut r, 0x28B70, 1);
-        assert_eq!(pixel_order(&r, &ds_facts(true, false), true, true, false), Err(refusal::Z_ORDER_EARLY_WITH_MEMORY_WRITES_UNEXPRESSIBLE));
-        assert_eq!(pixel_order(&r, &f, true, true, false), Ok(Declare::EarlyFragmentTests));
-        // The must-change-nothing case: the default word (LATE_Z, no early test, EXEC_ON_NOOP clear) declares nothing for any program and
-        // refuses nothing.
-        for writes in [false, true] {
-            assert_eq!(pixel_order(&Regs::new(), &f, false, writes, false), Ok(Declare::Nothing));
-        }
+        // The must-change-nothing case: the default word (LATE_Z) is the late order for a program that writes memory and unseen for one that does not.
+        assert_eq!(ps_order(0, true, true), PsOrder::Late);
+        assert_eq!(ps_order(0, false, true), PsOrder::Unseen);
     }
 
     /// The program's declaration (`tests_declare_of`, the spec word and so the store key) from the DB_SHADER_CONTROL word, the program and the
-    /// device's offer, on a made-up device report both ways (`offer_modes::modes`): only a program that writes memory with Z_ORDER 1 and
-    /// DEPTH_BEFORE_SHADER clear declares anything (the early form where the device does not offer the early and late one); every other word
-    /// and program declares nothing, so the keys of programs that did not declare stay as they were.
+    /// device's offer, on a made-up device report both ways (`offer_modes::modes`): a program that writes memory with Z_ORDER 1 or 3,
+    /// EXEC_ON_HIER_FAIL clear and DEPTH_BEFORE_SHADER clear declares the early and late form where the device offers it, the early form where
+    /// the program cannot change the late test; every other word and program declares nothing, so the keys of programs that did not declare stay
+    /// as they were.
     #[test]
     fn the_program_declaration_follows_the_word_the_program_and_the_devices_offer() {
         use crate::gpu::offer::{Offer, Report};
@@ -2788,57 +2907,224 @@ mod tests {
         for (report, offered) in [(Report::everything(), true), (without, false)] {
             let device = modes(&Offer::from_report(report), &float).early_and_late;
             assert_eq!(device, offered);
-            let want = if offered { TestsDeclare::EarlyAndLateFragmentTests } else { TestsDeclare::EarlyFragmentTests };
             for noop in [false, true] {
-                for other in [0u32, 1 << 6, 1 << 7, 1 << 8, 1 << 11] {
-                    // Writes memory, EARLY_Z_THEN_LATE_Z, no DEPTH_BEFORE_SHADER: the declaration (EXEC_ON_NOOP and a late test that may matter are the draw's).
-                    assert_eq!(tests_declare_of(shader_word(1, false, noop, other), true, device), want, "noop {noop} other {other:#x}");
-                    // Writes no memory: nothing, whatever the word says.
-                    assert_eq!(tests_declare_of(shader_word(1, false, noop, other), false, device), TestsDeclare::Nothing);
-                    // LATE_Z, and the orders that are refused for such a program (RE_Z, the program that exports depth): nothing declared.
-                    for z in [0, 2, 3] {
-                        assert_eq!(tests_declare_of(shader_word(z, false, noop, other), true, device), TestsDeclare::Nothing, "z {z}");
+                for z in [1, 3] {
+                    // Writes memory, early then late, no DEPTH_BEFORE_SHADER: the offer's form, else the early form where the program cannot kill.
+                    let both = if offered { TestsDeclare::EarlyAndLateFragmentTests } else { TestsDeclare::EarlyFragmentTests };
+                    assert_eq!(tests_declare_of(shader_word(z, false, noop, 0), true, device), both, "z {z} noop {noop}");
+                    assert_eq!(tests_declare_of(shader_word(z, false, noop, 1 << 11), true, device), both, "ALPHA_TO_MASK_DISABLE is not the program's");
+                    for bit in [KILL, COVERAGE_TO_MASK, MASK_EXPORT] {
+                        let w = shader_word(z, false, noop, bit);
+                        assert_eq!(tests_declare_of(w, true, device), if offered { TestsDeclare::EarlyAndLateFragmentTests } else { TestsDeclare::Nothing }, "z {z} bit {bit:#x}");
                     }
-                    assert_eq!(tests_declare_of(shader_word(1, false, noop, other | 1), true, device), TestsDeclare::Nothing);
-                    // DEPTH_BEFORE_SHADER is `Spec::early_tests`, whose keys do not change.
-                    assert_eq!(tests_declare_of(shader_word(1, true, noop, other), true, device), TestsDeclare::Nothing);
+                    // Writes no memory: nothing, whatever the word says.
+                    assert_eq!(tests_declare_of(shader_word(z, false, noop, 0), false, device), TestsDeclare::Nothing);
+                    // The program that exports depth or stencil: nothing (the translation refuses to declare with them).
+                    for bit in [1u32, 2, 4] {
+                        assert_eq!(tests_declare_of(shader_word(z, false, noop, bit), true, device), TestsDeclare::Nothing, "export {bit:#x}");
+                    }
+                    // EXEC_ON_HIER_FAIL: the late order, nothing declared. DEPTH_BEFORE_SHADER is `Spec::early_tests`, whose keys do not change.
+                    assert_eq!(tests_declare_of(shader_word(z, false, noop, HIER), true, device), TestsDeclare::Nothing);
+                    assert_eq!(tests_declare_of(shader_word(z, true, noop, 0), true, device), TestsDeclare::Nothing);
+                }
+                // LATE_Z and RE_Z: nothing declared.
+                for z in [0, 2] {
+                    assert_eq!(tests_declare_of(shader_word(z, false, noop, 0), true, device), TestsDeclare::Nothing, "z {z}");
                 }
             }
+            // One program met with two different order values has two different declarations: the draw's check (`ps_shader_control_differs`)
+            // is on this inequality.
+            assert_ne!(tests_declare_of(shader_word(1, false, true, 0), true, true), tests_declare_of(shader_word(1, false, true, HIER), true, true));
         }
     }
 
-    /// The facts the stage decode reads (`ds_facts_of`) are those `decode` makes, and the draw's answer (`pixel_order_of`) counts the colour slots
-    /// the draw's targets have and refuses a stage whose memory writes are not known.
+    /// The pixel stage of a draw (`ps_draw_of`): EXEC_ON_NOOP (ctx-0504) clear with no consumer gives no fragment stage; every consumer keeps the
+    /// stage; a stage whose memory writes are not known is refused by name unless the draw has no stage anyway.
     #[test]
-    fn the_draw_answer_reads_the_decoded_targets_and_the_stage() {
+    fn a_draw_with_no_consumer_and_exec_on_noop_clear_has_no_fragment_stage() {
+        let color = all_targets();
+        let (tc, fc) = decode(&color, all_sel(&color)).unwrap();
+        assert!(tc.color_count() > 0);
+        let none = Targets { colors: Default::default(), ..tc };
+        let writes_depth = ds_facts(true, false);
+        let writes_stencil = ds_facts(false, true);
+        let no_write = DsFacts { z_write: false, s_write: false, ..ds_facts(false, false) };
+        let word = |noop: bool, other: u32| shader_word(1, false, noop, other);
+        let ps = |shader: u32, a2m: u32, facts: &DsFacts, t: &Targets, writes: Option<bool>, device: bool| {
+            let mut r = Regs::new();
+            set(&mut r, 0x2880C, shader);
+            set(&mut r, 0x28B70, a2m);
+            ps_draw_of(&r, facts, t, writes, device)
+        };
+        for noop in [false, true] {
+            // A colour slot written is a consumer: the stage stays, whatever the other bits say.
+            assert!(!ps(word(noop, 0), 0, &fc, &tc, Some(true), true).unwrap().no_stage);
+            assert!(!ps(word(noop, KILL), 0, &writes_depth, &tc, Some(false), false).unwrap().no_stage);
+        }
+        // EXEC_ON_NOOP set: the depth block never turns the stage off, with or without a consumer.
+        assert!(!ps(word(true, 0), 0, &no_write, &none, Some(true), true).unwrap().no_stage);
+        // EXEC_ON_NOOP clear and nothing written: the stage is gone, whatever Z_ORDER, DEPTH_BEFORE_SHADER and the program's memory writes say.
+        for z in 0..4u32 {
+            for dbs in [false, true] {
+                for writes in [Some(true), Some(false), None] {
+                    let d = ps(shader_word(z, dbs, false, 0), 0, &no_write, &none, writes, true).unwrap();
+                    assert_eq!((d.no_stage, d.order), (true, PsOrder::Unseen), "z {z} dbs {dbs}");
+                }
+            }
+        }
+        // A kill, a coverage export or an alpha to mask changes a depth or stencil write: a consumer when the draw writes one, not when it does not.
+        for bit in [KILL, COVERAGE_TO_MASK, MASK_EXPORT] {
+            for facts in [&writes_depth, &writes_stencil] {
+                assert!(!ps(word(false, bit), 0, facts, &none, Some(true), true).unwrap().no_stage, "bit {bit:#x}");
+            }
+            assert!(ps(word(false, bit), 0, &no_write, &none, Some(true), true).unwrap().no_stage, "bit {bit:#x}");
+        }
+        assert!(!ps(word(false, 0), 1, &writes_depth, &none, Some(true), true).unwrap().no_stage);
+        assert!(ps(word(false, 0), 1, &no_write, &none, Some(true), true).unwrap().no_stage);
+        // Writing depth with nothing that can change it: no consumer.
+        assert!(ps(word(false, 0), 0, &writes_depth, &none, Some(true), true).unwrap().no_stage);
+        // A depth or stencil export is a consumer.
+        for bit in [1u32, 2, 4] {
+            assert!(!ps(word(false, bit), 0, &no_write, &none, Some(true), true).unwrap().no_stage, "export {bit:#x}");
+        }
+        // A stage known only by its analysis: refused by name when the draw keeps it.
+        assert_eq!(ps(word(true, 0), 0, &fc, &tc, None, true), Err(refusal::PIXEL_WRITES_MEMORY_UNKNOWN));
+        // The early form's alpha to mask: counted only for a draw under EarlyFragmentTests that writes depth or stencil with alpha to mask on.
+        let d = ps(word(true, 0), 1, &writes_depth, &tc, Some(true), false).unwrap();
+        assert_eq!((d.order, d.early_alpha_to_mask), (PsOrder::EarlyOnly, true));
+        for (a2m, facts, device) in [(0, &writes_depth, false), (1, &no_write, false), (1, &writes_depth, true)] {
+            assert!(!ps(word(true, 0), a2m, facts, &tc, Some(true), device).unwrap().early_alpha_to_mask);
+        }
+        // The default word with a colour slot: nothing happens to a draw (the must-change-nothing case).
+        assert_eq!(ps(0, 0, &fc, &tc, Some(true), true), Ok(PsDraw { no_stage: false, order: PsOrder::Late, early_alpha_to_mask: false }));
+    }
+
+    /// The census rows of the pixel order: one split row for every combination, DEPTH_BEFORE_SHADER in the last, and the names are the census's.
+    #[test]
+    fn the_pixel_order_census_rows_split_the_draws_by_z_order_hier_fail_and_noop() {
+        let mut seen = std::collections::BTreeSet::new();
+        for z in 0..4u32 {
+            for hier in [0, HIER] {
+                for noop in [false, true] {
+                    let row = ps_split_row(shader_word(z, false, noop, hier));
+                    assert_eq!(ps_rows::NAMES[row], format!("ps_mem_z{z}_hier{}_noop{}", hier >> 9, u32::from(noop)), "row {row}");
+                    assert!(seen.insert(row));
+                }
+            }
+        }
+        assert_eq!(ps_split_row(shader_word(2, true, true, HIER)), ps_rows::DEPTH_BEFORE_SHADER_SPLIT);
+        assert_eq!(ps_rows::NAMES[ps_rows::DEPTH_BEFORE_SHADER_SPLIT], "ps_mem_depth_before_shader");
+        assert_eq!(ps_rows::NAMES[ps_rows::EXPORT_INERT_EARLY], "ps_export_inert_early");
+        assert_eq!(ps_rows::EXPORT_INERT_EARLY, ps_rows::DEPTH_BEFORE_SHADER_SPLIT + 1);
+        assert_eq!(ps_rows::EXEC_IF_OVERLAPPED + 1, ps_rows::COUNT);
+        assert_eq!(seen.len(), 16);
+        assert_eq!(&ps_rows::NAMES[..4], ["ps_store_early_late", "ps_store_late_fallback", "ps_noop_no_fragment_stage", "ps_store_early_alpha_to_mask"]);
+    }
+
+    /// The facts the stage decode reads (`ds_facts_of`) are those `decode` makes.
+    #[test]
+    fn the_stage_decode_facts_are_the_targets_decode_facts() {
         let base = all_targets();
-        let (t, facts) = decode(&base, all_sel(&base)).unwrap();
+        let (_, facts) = decode(&base, all_sel(&base)).unwrap();
         assert_eq!(ds_facts_of(&base), facts);
         let mut depth = all_targets();
         set(&mut depth, 0x28800, 0x2 | 0x4 | (1 << 4));
         let (_, facts) = decode(&depth, all_sel(&depth)).unwrap();
         assert_eq!(ds_facts_of(&depth), facts);
-        assert_eq!(pixel_order_of(&base, &facts, &t, None, false), Err(refusal::PIXEL_WRITES_MEMORY_UNKNOWN));
-        // EXEC_ON_NOOP clear with a program that writes memory: a colour slot is a consumer, a draw with none is refused.
-        let mut early = all_targets();
-        set(&mut early, 0x2880C, shader_word(1, false, false, 0));
-        let (t, facts) = decode(&early, all_sel(&early)).unwrap();
-        assert!(t.color_count() > 0);
-        assert_eq!(pixel_order_of(&early, &facts, &t, Some(true), true), Ok(Declare::EarlyAndLateFragmentTests));
-        let none = Targets { colors: Default::default(), ..t };
-        assert_eq!(pixel_order_of(&early, &facts, &none, Some(true), true), Err(refusal::EXEC_ON_NOOP_OFF_WITH_MEMORY_WRITES));
-        assert_eq!(pixel_order_of(&early, &facts, &none, Some(false), true), Ok(Declare::Nothing));
     }
 
-    /// The register-only decode does not read Z_ORDER, DEPTH_BEFORE_SHADER or EXEC_ON_NOOP: the program-dependent rule is `pixel_order`'s.
+    /// The register-only decode does not read Z_ORDER, DEPTH_BEFORE_SHADER, EXEC_ON_HIER_FAIL or EXEC_ON_NOOP, nor DB_RENDER_OVERRIDE's
+    /// FORCE_SHADER_Z_ORDER (inert, ctx-0034): the program-dependent rule is `ps_order`'s. EXEC_IF_OVERLAPPED stays refused.
     #[test]
     fn the_target_decode_does_not_depend_on_the_pixel_order_bits() {
         let base = all_targets();
         let want = decode(&base, all_sel(&base)).unwrap();
-        for word in [shader_word(1, false, false, 0), shader_word(2, false, true, 0), shader_word(3, true, false, 0), shader_word(0, true, true, 0)] {
+        for word in [shader_word(1, false, false, 0), shader_word(2, false, true, HIER), shader_word(3, true, false, HIER), shader_word(0, true, true, 0)] {
             let mut r = all_targets();
             set(&mut r, 0x2880C, word);
             assert_eq!(decode(&r, all_sel(&r)), Ok(want), "{word:#x}");
         }
+        let mut r = all_targets();
+        set(&mut r, 0x2800C, 1 << 6);
+        assert_eq!(decode(&r, all_sel(&r)), Ok(want), "FORCE_SHADER_Z_ORDER");
+        let mut r = all_targets();
+        set(&mut r, 0x2880C, 1 << 17);
+        assert_eq!(decode(&r, all_sel(&r)), Ok(want), "EXEC_IF_OVERLAPPED changes nothing");
+    }
+
+    /// Primitive ordered pixel shading (cgshdpsorderjoin): every value of bit 16 and POPS_OVERLAP_NUM_SAMPLES, the pixel interlock offered and
+    /// not (made-up offers), EXEC_IF_OVERLAPPED beside it, and a word with the bit clear changes nothing whatever the other bits hold.
+    #[test]
+    fn primitive_ordered_pixel_shading_takes_the_interlock_where_offered_else_the_plain_order() {
+        for offered in [false, true] {
+            // Bit 16 clear: nothing, whatever POPS_OVERLAP_NUM_SAMPLES (a field that is gated by the bit) holds.
+            for n in 0..8u32 {
+                assert_eq!(pops_form(n << 20, offered), Ok(PopsForm::Off), "n {n}");
+                assert_eq!(pops_form(0x1FFF | (n << 20), offered), Ok(PopsForm::Off), "n {n}");
+            }
+            // Bit 16 set: the sample counts Mesa writes (log2 of 1 to 16) take the form, the three others are named refusals.
+            for n in 0..=4u32 {
+                let want = if offered { PopsForm::Interlock } else { PopsForm::Plain };
+                assert_eq!(pops_form((1 << 16) | (n << 20), offered), Ok(want), "n {n}");
+                // With the other bits of the word (the early tests and exports) the form is the same one.
+                assert_eq!(pops_form((1 << 16) | (n << 20) | (1 << 12) | 1, offered), Ok(want), "n {n}");
+            }
+            for n in 5..8u32 {
+                assert_eq!(pops_form((1 << 16) | (n << 20), offered), Err(refusal::POPS_OVERLAP_SAMPLES_RESERVED), "n {n}");
+            }
+        }
+        // The draw's decode: the bit is no refusal now, the reserved counts and EXEC_IF_OVERLAPPED (no source says what it does) are.
+        let mut r = Regs::new();
+        set(&mut r, 0x28034, (64 << 16) | 64);
+        for n in 0..=4u32 {
+            set(&mut r, 0x2880C, (1 << 16) | (n << 20));
+            assert!(decode(&r, ColorSelect::of(&r, 0)).is_ok(), "n {n}");
+        }
+        set(&mut r, 0x2880C, (1 << 16) | (5 << 20));
+        assert_eq!(decode(&r, ColorSelect::of(&r, 0)), Err(refusal::POPS_OVERLAP_SAMPLES_RESERVED));
+        // EXEC_IF_OVERLAPPED beside bit 16 and alone: every value is taken (`exec_if_overlapped`: no change, counted).
+        for word in [(1 << 16) | (1 << 17), 1 << 17, (1 << 16) | (1 << 17) | (3 << 20)] {
+            set(&mut r, 0x2880C, word);
+            assert!(decode(&r, ColorSelect::of(&r, 0)).is_ok(), "{word:#x}");
+            assert_eq!(exec_if_overlapped(word), true);
+        }
+        for word in [0, 1 << 16, (1 << 16) | (4 << 20), !(1u32 << 17)] {
+            assert_eq!(exec_if_overlapped(word), false, "{word:#x}");
+        }
+        // The table: bit 16 is applied by `pops_form`, EXEC_IF_OVERLAPPED is inert and counted.
+        let row = |id: &str| FIELDS.iter().find(|f| f.id == id).unwrap_or_else(|| panic!("{id}"));
+        assert!(matches!(row("ctx-0509").disp, Disp::Applied(_)));
+        assert!(matches!(row("ctx-0510").disp, Disp::Inert(Why::ExecIfOverlapped)));
+        // The census rows of the two forms and of the inert export are counted rows after the split, in this order.
+        assert_eq!(ps_rows::NAMES[ps_rows::OVERLAP_INTERLOCK], "ps_overlap_interlock");
+        assert_eq!(ps_rows::NAMES[ps_rows::OVERLAP_UNOFFERED], "ps_overlap_order_unoffered");
+        assert_eq!(ps_rows::NAMES[ps_rows::EXEC_IF_OVERLAPPED], "ps_exec_if_overlapped");
+        assert_eq!(ps_rows::EXEC_IF_OVERLAPPED + 1, ps_rows::COUNT);
+    }
+
+    /// DEPTH_BEFORE_SHADER with an export (`early_export_is_inert`): every combination of bits 0 to 2 with the bit set is counted, the bit clear
+    /// or no export is not.
+    #[test]
+    fn an_export_under_early_tests_is_counted_and_nothing_else_is() {
+        for export in 0..8u32 {
+            assert_eq!(early_export_is_inert((1 << 12) | export), export != 0, "export {export}");
+            assert!(!early_export_is_inert(export), "export {export} without the bit");
+        }
+        // Other bits do not matter (Z_ORDER, KILL_ENABLE, POPS).
+        assert!(early_export_is_inert((1 << 12) | 1 | (3 << 4) | (1 << 6) | (1 << 16)));
+        assert!(!early_export_is_inert((3 << 4) | (1 << 6) | (1 << 16)));
+    }
+
+    /// The rows this round owns, read from the table: all applied or inert, none unsourced.
+    #[test]
+    fn the_pixel_order_rows_are_applied_or_inert_and_exec_if_overlapped_is_inert_and_counted() {
+        let row = |id: &str| FIELDS.iter().find(|f| f.id == id).unwrap_or_else(|| panic!("{id}"));
+        for id in ["ctx-0499", "ctx-0503", "ctx-0504"] {
+            assert!(matches!(row(id).disp, Disp::Applied(_)), "{id}");
+        }
+        assert!(matches!(row("ctx-0034").disp, Disp::Inert(Why::ShaderZOrderHint)));
+        assert!(matches!(row("ctx-0510").disp, Disp::Inert(Why::ExecIfOverlapped)));
+        assert!(row("ctx-0510").why().contains("EXEC_IF_OVERLAPPED"));
+        assert!(row("ctx-0034").why().contains("RE_Z"));
     }
 }

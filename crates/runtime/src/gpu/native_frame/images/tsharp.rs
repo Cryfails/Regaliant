@@ -1,6 +1,14 @@
 use crate::gpu::native_frame::hostlife::vk_lost;
 use super::*;
 
+/// The hardware LOD counter of a T#: `Some(bank)` when LOD_HDW_CNT_EN (word 5 bit 25) is set, with COUNTER_BANK_ID (word 6 bits 7:0), else
+/// None. Mesa `gfx10-rsrc.json` names both fields; the RDNA2 ISA's Table 45 does not list them; the game's own test of the enable is
+/// eboot 0xac91d5 and its `bextr` of the bank 0xac91e9. One decode for the feedback (`lodfeed`), every other bit of either word leaves it
+/// unchanged. Cost: one bit test.
+pub fn lod_counter(raw: &[u32; 8]) -> Option<u8> {
+    (raw[5] >> 25 & 1 != 0).then_some((raw[6] & 0xFF) as u8)
+}
+
 // The row pitch of a linear (SW_MODE 0) 2D T# (a file beside this one; declared here so no other file takes a `mod` line).
 #[path = "linearpitch.rs"]
 mod linearpitch;

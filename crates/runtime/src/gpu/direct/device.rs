@@ -66,6 +66,8 @@ pub(crate) struct Capabilities {
     /// The core feature `largePoints` (VkPhysicalDeviceFeatures: "If this feature is not enabled, only a point size of 1.0 written by a shader
     /// is supported"): a point of another size than 1.0.
     pub large_points: bool,
+    /// The device's `pointSizeRange` limit (VkPhysicalDeviceLimits): the range Vulkan clamps a written `PointSize` to.
+    pub point_size_range: [f32; 2],
 }
 
 impl Capabilities {
@@ -78,7 +80,7 @@ impl Capabilities {
     pub const OFF: Capabilities = Capabilities {
         geometry_shader: false, depth_bounds: false, depth_clamp: false, depth_bias_clamp: false, depth_clip: false, alpha_to_one: false, logic_op: false,
         max_indirect_count: 1, draw_indirect_first_instance: false, fill_mode_non_solid: false, wide_lines: false, legacy_vertex_attributes: false,
-        depth_range_unrestricted: false, depth_clip_control: false, provoking_last: false, depth_clamp_control: false, line_bresenham: false, line_rectangular: false, list_restart: false, depth_bias_float: false, large_points: false,
+        depth_range_unrestricted: false, depth_clip_control: false, provoking_last: false, depth_clamp_control: false, line_bresenham: false, line_rectangular: false, list_restart: false, depth_bias_float: false, large_points: false, point_size_range: [1.0, 1.0],
         color_sample_counts: vk::SampleCountFlags::empty(), depth_sample_counts: vk::SampleCountFlags::empty(), no_attachment_sample_counts: vk::SampleCountFlags::empty(),
         standard_sample_locations: false, sample_locations: false, sample_location_counts: vk::SampleCountFlags::empty(), sample_location_grid: [0, 0],
     };
@@ -338,6 +340,7 @@ impl Enable {
                 && bias_control.float_representation != vk::FALSE
                 && bias_control.depth_bias_exact != vk::FALSE,
             large_points: core.large_points != vk::FALSE,
+            point_size_range: limits.point_size_range,
             max_indirect_count: if core.multi_draw_indirect != vk::FALSE { limits.max_draw_indirect_count } else { 1 },
         };
         // Rebuild the feature structs to drop query links and any bits the emitter does not use.

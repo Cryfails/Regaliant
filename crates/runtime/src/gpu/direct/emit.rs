@@ -67,8 +67,16 @@ pub(crate) const RESTART_LIST_UNOFFERED: &str = "primitive_restart_list_unoffere
 /// A point of another size than one pixel, on a device without `largePoints` (named device fallback).
 pub(crate) const POINT_SIZE_UNOFFERED: &str = "point_size_unoffered";
 
+/// A vertex-sourced point (PA_CL_VS_OUT_CNTL.USE_VTX_POINT_SIZE) whose clamp, PA_SU_POINT_MINMAX, is narrower than the device's own `pointSizeRange`:
+/// Vulkan clamps the written size to that range alone (named refusal).
+pub(crate) const POINT_SIZE_VERTEX_LIMITS: &str = "point_size_vertex_limits_narrower";
+
 /// The point size of one pixel in PA_SU_POINT_SIZE's unit (12.4 fixed point of the half size: 8 is a half size of 0.5, a size of 1.0).
 pub(crate) const POINT_SIZE_ONE: u16 = 8;
+/// `State::point_size` of a draw whose points take the size the vertex stage's own program exports (PA_CL_VS_OUT_CNTL.USE_VTX_POINT_SIZE, bit 16;
+/// `rdna::translate::posexport`): the size is the program's value, data the draw cannot read, so it is not one pixel (needs `largePoints`), and
+/// no size of the registers applies (the raster rules refuse the size zero, so the value is free as a marker).
+pub(crate) const POINT_SIZE_VERTEX: u16 = 0;
 
 /// `offset * 2^k` exactly, or none when the result is not that value in an f32 (overflow, or bits lost in the denormal range).
 fn scaled(offset: u32, k: i32) -> Option<u32> {
@@ -112,6 +120,11 @@ impl BiasUnit {
 pub(crate) struct State {
     pub viewport: Viewport,
     pub scissor: vk::Rect2D,
+    /// Viewports 1 and up with their scissors, for a draw whose vertex stage writes `ViewportIndex` (the console's sixteen viewports,
+    /// `drawstate::vs_out_viewports`); empty for every other draw: one viewport and one scissor, set as they always were. The viewport count
+    /// of the draw is `1 + extra.len()` (Vulkan: `vkCmdSetViewportWithCount` and `vkCmdSetScissorWithCount` with equal counts; more than one
+    /// needs `multiViewport`, which the caller checked).
+    pub extra: Vec<(Viewport, vk::Rect2D)>,
     pub topology: vk::PrimitiveTopology,
     pub primitive_restart: bool,
     pub rasterizer_discard: bool,
@@ -127,7 +140,14 @@ pub(crate) struct State {
     /// The size of a point (PA_SU_POINT_SIZE after PA_SU_POINT_MINMAX, 12.4 fixed point of the half size: 8 is one pixel), for the draws that
     /// rasterize points (a point list, the point polygon mode); 8 for any other. The vertex stage writes it to `PointSize` (the draw's own
     /// control dword, `rdna::translate::Spec::clip_planes`).
+    ///
+    /// `POINT_SIZE_VERTEX` when the vertex stage's program exports the size (its export is the one `PointSize` write of the stage; the draw's
+    /// control dword is then not read for the size).
     pub point_size: u16,
+    /// PA_SU_POINT_MINMAX's (MIN_SIZE, MAX_SIZE) of a draw whose size is the vertex stage's (`POINT_SIZE_VERTEX`): the hardware clamps the program's
+    /// size to them (same 12.4 unit); Vulkan clamps it to `pointSizeRange` only, which is the same result where the pair covers that range
+    /// (`validate`). Unused for any other draw.
+    pub point_limits: (u16, u16),
     pub depth_test: bool,
     pub depth_write: bool,
     pub depth_compare: vk::CompareOp,
@@ -170,8 +190,10 @@ pub(crate) struct StateCalls {
 }
 
 pub(super) enum Command {
-    Viewports(Viewport),
-    Scissors(vk::Rect2D),
+    /// Viewport 0, then viewports 1 and up (`State::extra`).
+    Viewports(Viewport, Vec<Viewport>),
+    /// Scissor 0, then scissors 1 and up.
+    Scissors(vk::Rect2D, Vec<vk::Rect2D>),
     Topology(vk::PrimitiveTopology),
     PrimitiveRestart(bool),
     RasterizerDiscard(bool),
@@ -215,11 +237,11 @@ impl State {
             }
         }));
         Self {
-            viewport: Viewport(state.viewport), scissor: state.scissor, topology: state.topology,
+            viewport: Viewport(state.viewport), scissor: state.scissor, extra: Vec::new(), topology: state.topology,
             primitive_restart: fixed.primitive_restart, rasterizer_discard: fixed.rasterizer_discard,
             polygon_mode: fixed.polygon_mode, cull: run.cull, front: run.front,
             line_width: state.line_width, depth_bias_enable: state.depth_bias_enable, depth_bias: state.depth_bias,
-            bias_unit: BiasUnit::Format, point_size: POINT_SIZE_ONE,
+            bias_unit: BiasUnit::Format, point_size: POINT_SIZE_ONE, point_limits: (0, u16::MAX),
             depth_test: state.depth_test, depth_write: state.depth_write, depth_compare: state.depth_compare,
             depth_bounds_test: fixed.depth_bounds_test, depth_bounds: state.depth_bounds,
             depth_clamp: fixed.depth_clamp, depth_clip: fixed.depth_clip, clip_negative_one: false, provoking_last: false, line_mode: vk::LineRasterizationModeEXT::DEFAULT, clamp_range: None,
@@ -240,11 +262,11 @@ impl State {
         depth_clamp: bool, seven: &Seven, emission: RasterEmission,
     ) -> Self {
         Self {
-            viewport: Viewport(viewport), scissor, topology,
+            viewport: Viewport(viewport), scissor, extra: Vec::new(), topology,
             primitive_restart: raster.restart, rasterizer_discard: emission.discard,
             polygon_mode: emission.polygon, cull: raster.cull, front: raster.front,
             line_width: emission.line_width, depth_bias_enable: raster.bias_on, depth_bias: raster.bias.unwrap_or([0; 3]),
-            bias_unit: BiasUnit::Format, point_size: POINT_SIZE_ONE,
+            bias_unit: BiasUnit::Format, point_size: POINT_SIZE_ONE, point_limits: (0, u16::MAX),
             depth_test: ds.z_test, depth_write: ds.z_write, depth_compare: raster.zop,
             depth_bounds_test: seven.depth_bounds_test, depth_bounds: seven.depth_bounds,
             depth_clamp, depth_clip: seven.depth_clip, clip_negative_one: false, provoking_last: false, line_mode: vk::LineRasterizationModeEXT::DEFAULT, clamp_range: None,
@@ -259,6 +281,25 @@ impl State {
         }
     }
 
+    /// Whether no scissor of the draw has a pixel: viewport 0's and every other viewport's are empty (the draw draws nothing).
+    pub(in crate::gpu) fn scissors_empty(&self) -> bool {
+        let empty = |r: &vk::Rect2D| r.extent.width == 0 || r.extent.height == 0;
+        empty(&self.scissor) && self.extra.iter().all(|e| empty(&e.1))
+    }
+
+    /// The pixel rectangle of every non-empty scissor of the draw together (x0, y0, x1, y1, the far edges outside): viewport 0's scissor
+    /// alone for a draw with one viewport, the bounding box of them all for one with a viewport index. Empty (x1 <= x0) when all are.
+    pub(in crate::gpu) fn scissor_bounds(&self) -> (i64, i64, i64, i64) {
+        let rect = |r: &vk::Rect2D| {
+            let (x0, y0) = (i64::from(r.offset.x.max(0)), i64::from(r.offset.y.max(0)));
+            (x0, y0, x0 + i64::from(r.extent.width), y0 + i64::from(r.extent.height))
+        };
+        let first = rect(&self.scissor);
+        self.extra.iter().map(|e| rect(&e.1)).filter(|r| r.2 > r.0 && r.3 > r.1).fold(first, |a, r| {
+            if a.2 <= a.0 || a.3 <= a.1 { r } else { (a.0.min(r.0), a.1.min(r.1), a.2.max(r.2), a.3.max(r.3)) }
+        })
+    }
+
     /// Both stencil faces as plain values (ops, compare mask, write mask, reference), for code outside `direct`, where
     /// `StencilFace` is not nameable.
     pub(in crate::gpu) fn stencil_values(&self) -> [((vk::StencilOp, vk::StencilOp, vk::StencilOp, vk::CompareOp), u32, u32, u32); 2] {
@@ -269,34 +310,36 @@ impl State {
     /// any part of a draw. The caller validates attachments and other Vulkan
     /// limits when preparing the draw.
     pub(in crate::gpu) fn validate(&self, caps: Capabilities, shader: GraphicsShaders) -> Result<(), &'static str> {
-        let vp = self.viewport.0.map(f32::from_bits);
-        if !vp.iter().all(|v| v.is_finite()) || vp[2] <= 0.0 || vp[3] == 0.0
-        {
-            return Err("dynamic.state.viewport");
-        }
         // The device's own limits (`offer::Offer`, read once at device creation; per draw: a few compares). Vulkan's valid usage of
         // vkCmdSetViewport: the size within maxViewportDimensions, the corners within viewportBoundsRange.
         let offer = crate::gpu::offer::current();
-        if let Some(name) = offer.and_then(|o| o.viewport_refusal([vp[0], vp[1], vp[2], vp[3]])) {
-            return Err(name);
-        }
         // Valid usage of vkCmdSetViewport and vkCmdSetDepthBounds: the depth ranges are within [0, 1] unless
         // VK_EXT_depth_range_unrestricted is enabled.
         let unit = |v: f32| (0.0..=1.0).contains(&v);
-        if !caps.depth_range_unrestricted {
-            if !unit(vp[4]) || !unit(vp[5]) {
+        let fits = |offset: i32, size: u32| offset >= 0 && i64::from(offset) + i64::from(size) <= i64::from(i32::MAX);
+        // Each viewport with its scissor: the draw's own, then the others of a draw that writes a viewport index.
+        for (viewport, scissor) in std::iter::once((&self.viewport, &self.scissor)).chain(self.extra.iter().map(|(v, s)| (v, s))) {
+            let vp = viewport.0.map(f32::from_bits);
+            if !vp.iter().all(|v| v.is_finite()) || vp[2] <= 0.0 || vp[3] == 0.0 {
                 return Err("dynamic.state.viewport");
             }
+            if let Some(name) = offer.and_then(|o| o.viewport_refusal([vp[0], vp[1], vp[2], vp[3]])) {
+                return Err(name);
+            }
+            if !caps.depth_range_unrestricted && (!unit(vp[4]) || !unit(vp[5])) {
+                return Err("dynamic.state.viewport");
+            }
+            if !fits(scissor.offset.x, scissor.extent.width) || !fits(scissor.offset.y, scissor.extent.height) {
+                return Err("dynamic.state.scissor");
+            }
+        }
+        if !caps.depth_range_unrestricted {
             if self.depth_bounds_test && !self.depth_bounds.iter().all(|&b| unit(f32::from_bits(b))) {
                 return Err("dynamic.state.depth_bounds");
             }
             if self.clamp_range.is_some_and(|r| !r.iter().all(|&b| unit(f32::from_bits(b)))) {
                 return Err("dynamic.state.depth_clamp_range");
             }
-        }
-        let fits = |offset: i32, size: u32| offset >= 0 && i64::from(offset) + i64::from(size) <= i64::from(i32::MAX);
-        if !fits(self.scissor.offset.x, self.scissor.extent.width) || !fits(self.scissor.offset.y, self.scissor.extent.height) {
-            return Err("dynamic.state.scissor");
         }
         let line_width = f32::from_bits(self.line_width);
         if !line_width.is_finite() || line_width <= 0.0 {
@@ -323,6 +366,15 @@ impl State {
         }
         if self.point_size != POINT_SIZE_ONE && !caps.large_points {
             return Err(POINT_SIZE_UNOFFERED);
+        }
+        // A size the program writes is clamped by the hardware to PA_SU_POINT_MINMAX (12.4 fixed point of the half size: pixels = value / 8) and by
+        // Vulkan to pointSizeRange (VkPhysicalDeviceLimits: "the range [minimum,maximum] of supported sizes for points"): the same where the pair
+        // covers the range.
+        if self.point_size == POINT_SIZE_VERTEX {
+            let (min, max) = (f32::from(self.point_limits.0) / 8.0, f32::from(self.point_limits.1) / 8.0);
+            if min > caps.point_size_range[0] || max < caps.point_size_range[1] {
+                return Err(POINT_SIZE_VERTEX_LIMITS);
+            }
         }
         if self.samples.as_raw().count_ones() != 1 || self.samples.as_raw() > 64 {
             return Err("sample_count");
@@ -445,8 +497,10 @@ impl State {
                 }
             };
         }
-        change!(viewport => C::Viewports(self.viewport));
-        change!(scissor => C::Scissors(self.scissor));
+        change!(old.is_some_and(|p| p.viewport == self.viewport && p.extra.len() == self.extra.len() && p.extra.iter().zip(&self.extra).all(|(a, b)| a.0 == b.0)),
+            C::Viewports(self.viewport, self.extra.iter().map(|e| e.0).collect()));
+        change!(old.is_some_and(|p| p.scissor == self.scissor && p.extra.len() == self.extra.len() && p.extra.iter().zip(&self.extra).all(|(a, b)| a.1 == b.1)),
+            C::Scissors(self.scissor, self.extra.iter().map(|e| e.1).collect()));
         change!(topology => C::Topology(self.topology));
         change!(primitive_restart => C::PrimitiveRestart(self.primitive_restart));
         change!(rasterizer_discard => C::RasterizerDiscard(self.rasterizer_discard));
@@ -537,8 +591,16 @@ impl Command {
     pub(super) unsafe fn record(self, cb: vk::CommandBuffer, d: &ash::Device, f: &ash::ext::shader_object::DeviceFn) {
         unsafe {
             match self {
-                Self::Viewports(vp) => defer::viewports_with_count(cb, d, &[vp.into()]),
-                Self::Scissors(rect) => defer::scissors_with_count(cb, d, &[rect]),
+                Self::Viewports(vp, more) if more.is_empty() => defer::viewports_with_count(cb, d, &[vp.into()]),
+                Self::Viewports(vp, more) => {
+                    let all: Vec<vk::Viewport> = std::iter::once(vp).chain(more).map(Into::into).collect();
+                    defer::viewports_with_count(cb, d, &all)
+                }
+                Self::Scissors(rect, more) if more.is_empty() => defer::scissors_with_count(cb, d, &[rect]),
+                Self::Scissors(rect, more) => {
+                    let all: Vec<vk::Rect2D> = std::iter::once(rect).chain(more).collect();
+                    defer::scissors_with_count(cb, d, &all)
+                }
                 Self::Topology(value) => d.cmd_set_primitive_topology(cb, value),
                 Self::PrimitiveRestart(value) => d.cmd_set_primitive_restart_enable(cb, value),
                 Self::RasterizerDiscard(value) => d.cmd_set_rasterizer_discard_enable(cb, value),
@@ -586,7 +648,7 @@ mod line_mode_tests {
             depth_clamp: false, depth_clip: true, clip_negative_one: false, provoking_last: false, line_mode, clamp_range: None,
             stencil_test: false, stencil: [face; 2], samples: vk::SampleCountFlags::TYPE_1, sample_locations: Locations::Standard, depth_attached: false, sample_mask: [!0; 2], alpha_to_coverage: false,
             alpha_to_one: false, colors: [BlendSlot::default(); 8], color_count: 0, blend_constants: None, logic_enable: false, logic_op: None,
-            bias_unit: BiasUnit::Format, point_size: POINT_SIZE_ONE,
+            bias_unit: BiasUnit::Format, point_size: POINT_SIZE_ONE, point_limits: (0, u16::MAX), extra: Vec::new(),
         }
     }
 
@@ -672,7 +734,7 @@ mod ms_tests {
             depth_clamp: false, depth_clip: true, clip_negative_one: false, provoking_last: false, line_mode: vk::LineRasterizationModeEXT::DEFAULT, clamp_range: None, stencil_test: false, stencil: [face(), face()],
             samples: vk::SampleCountFlags::TYPE_1, sample_locations: Locations::Standard, depth_attached: false, sample_mask: [!0; 2],
             alpha_to_coverage: false, alpha_to_one: false, colors: [BlendSlot::default(); 8], color_count: 1, blend_constants: None, logic_enable: false, logic_op: None,
-            bias_unit: BiasUnit::Format, point_size: POINT_SIZE_ONE,
+            bias_unit: BiasUnit::Format, point_size: POINT_SIZE_ONE, point_limits: (0, u16::MAX), extra: Vec::new(),
         }
     }
 
@@ -846,6 +908,7 @@ mod tests {
             topology: vk::PrimitiveTopology::TRIANGLE_LIST,
             line_width: 1f32.to_bits(),
             point_size: POINT_SIZE_ONE,
+            point_limits: (0, u16::MAX),
             samples: vk::SampleCountFlags::TYPE_1,
             ..State::default()
         }
@@ -889,6 +952,28 @@ mod tests {
             s.primitive_restart = false;
             assert_eq!(s.validate(caps(), shaders()), Ok(()), "{t:?} off");
         }
+    }
+
+    /// A point whose size the vertex program writes is data the draw cannot read: it needs `largePoints` (a made-up device without it refuses, one
+    /// size or another), and the hardware's clamp, PA_SU_POINT_MINMAX, must cover the device's `pointSizeRange` (the pair in the unit of 8 per pixel).
+    #[test]
+    fn a_vertex_written_point_needs_large_points_and_its_limits_to_cover_the_range() {
+        let mut s = plain();
+        s.point_size = POINT_SIZE_VERTEX;
+        let dev = |large_points, range| Capabilities { large_points, point_size_range: range, ..caps() };
+        for limits in [(0, u16::MAX), (8, 16380)] {
+            s.point_limits = limits;
+            assert_eq!(s.validate(dev(false, [1.0, 1.0]), shaders()), Err(POINT_SIZE_UNOFFERED), "{limits:?} without largePoints");
+            assert_eq!(s.validate(dev(true, [1.0, 2047.5]), shaders()), Ok(()), "{limits:?}");
+        }
+        for (limits, range, ok) in [((9, 16380), [1.0, 2047.5], false), ((8, 16379), [1.0, 2047.5], false), ((8, 16380), [0.5, 2047.5], false), ((4, 16380), [0.5, 2047.5], true), ((0, 8), [1.0, 1.0], true)] {
+            s.point_limits = limits;
+            assert_eq!(s.validate(dev(true, range), shaders()), if ok { Ok(()) } else { Err(POINT_SIZE_VERTEX_LIMITS) }, "{limits:?} {range:?}");
+        }
+        // The registers' point (any other size) reads no limits here.
+        s.point_size = 16;
+        s.point_limits = (0, 0);
+        assert_eq!(s.validate(dev(true, [1.0, 2047.5]), shaders()), Ok(()));
     }
 
     /// A point of another size than one pixel is the device's `largePoints`; one pixel needs nothing.

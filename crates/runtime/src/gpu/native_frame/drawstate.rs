@@ -99,16 +99,31 @@ pub mod refusal {
     /// A hole, not a refusal (`scissor_beyond_viewport`): the draw's scissor, clamped to the framebuffer, reaches outside the
     /// viewport rectangle, so the console's guard band may keep geometry there that Vulkan's clip volume removes.
     pub const SCISSOR_BEYOND_VIEWPORT: &str = "scissor_wider_than_viewport";
-    pub const VS_OUT_DISTANCE: &str = "vs_out_unsupported:clip_cull_distance";
-    pub const VS_OUT_LAYER: &str = "vs_out_unsupported:render_target_index";
-    pub const VS_OUT_VIEWPORT: &str = "vs_out_unsupported:viewport_index";
+    /// A census name, not a refusal: the pixel stage exports the alpha channel to the Z target (EXP target 8, EN bit 3), which no field of
+    /// the depth block reads (`gfx103.json` DB_SHADER_CONTROL has no alpha-to-mask-from-Z field; Mesa reads it on GFX11 only).
+    pub const MRTZ_ALPHA_IGNORED: &str = "mrtz_alpha_ignored";
+    /// The vertex stage's layer output (PA_CL_VS_OUT_CNTL.USE_VTX_RENDER_TARGET_INDX) with attachments that do not all have the same number of
+    /// array slices (CB_COLORn_VIEW and DB_DEPTH_VIEW, SLICE_START to SLICE_MAX): Vulkan's rendering has one layer count for every attachment,
+    /// and a layer past a smaller attachment's last slice has no state the console's one slice window per attachment maps to (`vs_out_layers`).
+    pub const VS_OUT_LAYER_COUNTS: &str = "vs_out_layer_slice_counts_differ";
+    /// The vertex stage's layer output with more slices than the device's `maxFramebufferLayers` (Vulkan's limit of the layers of a rendering).
+    pub const VS_OUT_DEVICE_LAYERS: &str = "vs_out_device:maxFramebufferLayers";
+    /// The vertex stage's viewport index output with a depth clamp whose range is not what Vulkan clamps viewport `n` to: the console clamps to
+    /// PA_SC_VPORT_ZMIN_n and ZMAX_n; Vulkan to the viewport's own depth range, or one user range for every viewport (`viewport_clamp_matches`).
+    pub const VS_OUT_VIEWPORT_CLAMP: &str = "vs_out_viewport_clamp_range";
+    /// A hole, not a refusal: the vertex stage's viewport index output with a viewport slot whose six transform words are all zero (never
+    /// programmed; PA_CL_VPORT_*SCALE 0 is no Vulkan viewport). The slot gets viewport 0's values and an empty scissor, so a primitive that
+    /// selects it is drawn nowhere here; the console collapses it onto the offset point.
+    pub const VS_OUT_VIEWPORT_SLOT: &str = "vs_out_viewport_slot_unprogrammed";
+    /// The edge flag (USE_VTX_EDGE_FLAG) with a polygon mode other than fill: the edge flag marks which edges the line and point modes draw.
+    /// Vulkan has no edge flag: "VK_POLYGON_MODE_LINE specifies that polygon edges are drawn as line segments" and "VK_POLYGON_MODE_POINT
+    /// specifies that polygon vertices are drawn as points" (primsrast.adoc, Polygon Mode), every edge and every vertex, so a flag that is
+    /// clear on some vertex has no Vulkan state (no shader can skip an edge of a primitive the rasterizer made); named, not drawn.
+    pub const VS_OUT_EDGE_FLAG: &str = "vs_out_edge_flag_non_fill";
     pub const VS_OUT_KILL: &str = "vs_out_unsupported:kill_flag";
     pub const VS_OUT_RATE: &str = "vs_out_unsupported:shading_rate";
     pub const CLIPRECT_RULE: &str = "cliprect_rule_unmodeled";
     pub const VS_OUT_LINE_WIDTH: &str = "vs_out_unsupported:line_width";
-    /// A point whose size the vertex stage gives (PA_CL_VS_OUT_CNTL.USE_VTX_POINT_SIZE): written by the vertex stage's own position export, which the
-    /// translator does not yet map to `PointSize` (the position export rule owns it).
-    pub const POINT_SIZE: &str = "point_size_unwritten";
     /// PA_SU_POINT_SIZE with HEIGHT and WIDTH apart: Vulkan's points are square.
     pub const POINT_SIZE_RECT: &str = "point_size_not_square";
     /// PA_SU_POINT_MINMAX with MIN_SIZE above MAX_SIZE: no source defines the clamp of such a pair.
@@ -908,11 +923,11 @@ pub fn line_width(word: u32, lines: bool) -> Result<u32, &'static str> {
 /// set (the field names are the register database's):
 /// * PA_SU_SC_MODE_CNTL PERSP_CORR_DIS (bit 20, no Vulkan state), VTX_WINDOW_OFFSET_ENABLE (bit 16) with a nonzero PA_SC_WINDOW_OFFSET (a
 ///   window offset moves the vertices and the window scissor);
-/// * PA_CL_VS_OUT_CNTL: a clip or cull distance (bits 0..15), the render target index, viewport index and kill flag outputs
-///   (bits 18..20), the shading rate (bit 28), the vertex point size for a point and the vertex line width for a line
-///   (bit 27): the translated stages write none of them (a position export other than the first is dropped), so a state that
-///   reads them would draw with the wrong value (the vertex point size, bit 16, only matters to a point, and points are
-///   `points`' refusal);
+/// * PA_CL_VS_OUT_CNTL: the kill flag output (bit 20), the shading rate (bit 28) and the vertex line width for a line
+///   (bit 27): the translated stages write none of them, so a state that reads them would draw with the wrong value. The clip and
+///   cull distances (bits 0..15), the render target index and viewport index (bits 18, 19) and the edge flag (17) are the
+///   translated stages' outputs (`rdna::translate::posexport`, `vs_out_outputs`), and so is the vertex point size (bit 16), the stage's
+///   one `PointSize` write (`points`);
 /// * VGT_STRMOUT_CONFIG (0x28B94) other than 0: stream output is not enabled on the device;
 /// * PA_SC_CLIPRECT_RULE (0x2820C) CLIP_RULE (bits 0..15) other than 0xFFFF: the clip rectangles (0x28210..) then clip, and
 ///   no Vulkan state does that (0xFFFF passes a pixel whichever rectangles it is in).
@@ -931,9 +946,6 @@ pub fn assembly(mode: u32, window_offset: u32, vs_out: u32, strmout: u32, clipre
         return Err(r::WINDOW_OFFSET);
     }
     let named = [
-        (0x0000_FFFF, r::VS_OUT_DISTANCE),
-        (1 << 18, r::VS_OUT_LAYER),
-        (1 << 19, r::VS_OUT_VIEWPORT),
         (1 << 20, r::VS_OUT_KILL),
         (1 << 28, r::VS_OUT_RATE),
         (if lines { 1 << 27 } else { 0 }, r::VS_OUT_LINE_WIDTH),
@@ -941,6 +953,88 @@ pub fn assembly(mode: u32, window_offset: u32, vs_out: u32, strmout: u32, clipre
     match named.iter().find(|(m, _)| vs_out & m != 0) {
         Some((_, name)) => Err(name),
         None => Ok(()),
+    }
+}
+
+/// The vertex stage's edge flag output (PA_CL_VS_OUT_CNTL bit 17, USE_VTX_EDGE_FLAG): the edge flag marks the edges the line and point
+/// polygon modes draw (the register database's field name; Mesa `ac_nir_export_position` writes it for the hardware's own polygon mode
+/// handling). In fill mode no edge is drawn by it, so the flag is inert there and nothing is written; in any other mode Vulkan has no
+/// state for it (`refusal::VS_OUT_EDGE_FLAG`, the polygon mode text). `fill`: the polygon mode is fill (`PolygonMode::FILL`). The layer
+/// and the viewport index are `vs_out_layers` and `vs_out_viewports`' rules. Cost: one compare per draw.
+pub fn vs_out_outputs(vs_out: u32, fill: bool) -> Result<(), &'static str> {
+    if vs_out & (1 << 17) != 0 && !fill {
+        return Err(refusal::VS_OUT_EDGE_FLAG);
+    }
+    Ok(())
+}
+
+/// The layers of the rendering a draw whose vertex stage writes `Layer` needs: `None` for every draw that writes no layer (the rendering is
+/// one layer, as it always was, and the stage's primitives go to the view's first slice) and for one whose attachments are each one slice
+/// (the only defined layer is 0); `Some(n)` the layer count of the rendering when every attachment views the same `n` slices.
+///
+/// Vulkan: the Layer built-in selects the layer of "the framebuffer" as an index from each attachment view's first layer (the view
+/// is made over SLICE_START to SLICE_MAX, so layer `k` is slice SLICE_START + k, the way AMD's own driver programs a view: PAL
+/// `gfx9ColorTargetView.cpp` sets SLICE_START to the view's base array slice and SLICE_MAX to base + count - 1), and the rendering's
+/// `layerCount` is the one count every attachment view is made with (the views here are exactly the slice range, so none is shorter) and is
+/// at most the device's `maxFramebufferLayers`; "If the Layer value is less than 0
+/// or greater than or equal to the number of layers in the framebuffer" the framebuffer values for all layers are poison (interfaces.adoc,
+/// Layer), so a layer the game's data names outside the range is the game's own error here and there, and every layer inside is defined.
+/// `slices`: the slice count of each attachment (colour slots, then the depth view); `limit`: `maxFramebufferLayers`. Cost: one pass over
+/// at most nine counts, only for a draw with the layer output.
+pub fn vs_out_layers(vs_out: u32, slices: impl IntoIterator<Item = u32>, limit: u32) -> Result<Option<u32>, &'static str> {
+    if !rdna::translate::posexport::Layout::of(vs_out).layer() {
+        return Ok(None);
+    }
+    let mut counts = slices.into_iter();
+    let Some(n) = counts.next() else { return Ok(None) };
+    if counts.any(|c| c != n) {
+        return Err(refusal::VS_OUT_LAYER_COUNTS);
+    }
+    if n <= 1 {
+        return Ok(None);
+    }
+    if n > limit {
+        return Err(refusal::VS_OUT_DEVICE_LAYERS);
+    }
+    Ok(Some(n))
+}
+
+/// Whether the vertex stage writes `ViewportIndex` (PA_CL_VS_OUT_CNTL USE_VTX_VIEWPORT_INDX, bit 19, with the misc vector): the draw then
+/// sets all `VIEWPORTS` viewports and scissors (the field is four bits), each from its own PA_CL_VPORT_* words and PA_SC_VPORT_SCISSOR_n.
+pub fn vs_out_viewports(vs_out: u32) -> bool {
+    rdna::translate::posexport::Layout::of(vs_out).viewport()
+}
+
+/// The viewports a draw whose vertex stage writes `ViewportIndex` sets: the index field's sixteen (`posexport::VIEWPORTS`).
+pub const VIEWPORTS: usize = rdna::translate::posexport::VIEWPORTS as usize;
+
+/// The transform words of viewport `n` (PA_CL_VPORT_XSCALE_n at 0x2843C + 0x18 n, then XOFFSET, YSCALE, YOFFSET, ZSCALE, ZOFFSET).
+pub fn viewport_words(regs: &Regs, n: u32) -> [u32; 6] {
+    std::array::from_fn(|k| ctx(regs, 0x2843C + 0x18 * n + 4 * k as u32))
+}
+
+/// Whether viewport slot `n` was never programmed: all six transform words zero (the register reset; a scale of zero is no viewport).
+pub fn viewport_unprogrammed(console: [u32; 6]) -> bool {
+    console == [0; 6]
+}
+
+/// Whether the depth clamp of viewport `n` is what Vulkan clamps it to. The console clamps to PA_SC_VPORT_ZMIN_n and ZMAX_n (an ordered
+/// range, else refused as for viewport 0) when a Z clip disable is set; Vulkan's depth clamp clamps to the viewport's own `[minDepth, maxDepth]`,
+/// or with VK_EXT_depth_clamp_control's user range to that one range for every viewport (`user`, viewport 0's `clamp_range`). No clamp
+/// (both Z clip disables clear): always true. `depth`: the viewport's own depth range words (`viewport`'s fifth and sixth). Pure.
+pub fn viewport_clamp_matches(clip: u32, zmin: u32, zmax: u32, depth: [u32; 2], user: Option<[u32; 2]>) -> bool {
+    if clip & (3 << 26) == 0 {
+        return true;
+    }
+    let (lo, hi) = (f32::from_bits(zmin), f32::from_bits(zmax));
+    if !(lo <= hi) {
+        return false;
+    }
+    let [a, b] = depth.map(f32::from_bits);
+    let own = (a.min(b), a.max(b));
+    match user {
+        Some(r) => (f32::from_bits(r[0]), f32::from_bits(r[1])) == (lo, hi),
+        None => own == (lo, hi),
     }
 }
 
@@ -958,28 +1052,31 @@ pub fn provoking_last(mode: u32) -> bool {
 /// The size the console draws is PA_SU_POINT_SIZE (HEIGHT bits 0..15 and WIDTH bits 16..31, the half size) clamped to PA_SU_POINT_MINMAX (MIN_SIZE bits
 /// 0..15, MAX_SIZE bits 16..31, the same unit), or the vertex stage's size when PA_CL_VS_OUT_CNTL.USE_VTX_POINT_SIZE (bit 16) is set. radeonsi writes a
 /// size of one pixel as 8 in both fields of the size register and in both limits (`si_state.c`, the point size words: `HEIGHT = WIDTH = size * 8`, the
-/// limits `si_pack_float_12p4(size / 2)`), so the unit is that code's. The translated vertex stage writes `PointSize` from the draw's control dword
-/// (`rdna::translate::Spec::clip_planes`): Vulkan takes the size from the vertex stage's PointSize, clamps it to pointSizeRange, and supports a size other
-/// than 1.0 only with largePoints (`State::validate`: `point_size_unoffered`).
-/// Every value of the fields: HEIGHT and WIDTH apart (a rectangle: Vulkan's points are square) `point_size_not_square`; MIN_SIZE above MAX_SIZE
-/// `point_size_limits_inverted`; the clamped size zero `point_size_zero` (no source defines a point of no size; Vulkan would clamp it up); USE_VTX_POINT_SIZE
-/// `point_size_unwritten` (the size is the vertex stage's own export: the position export rule owns it). Cost: a dozen bit operations per draw that has
-/// points, none for any other.
+/// limits `si_pack_float_12p4(size / 2)`), so the unit is that code's. A stage whose layout has bit 16 exports the size itself and writes it to `PointSize`
+/// at that export (`rdna::translate::posexport`); any other translated vertex stage writes `PointSize` from the draw's control dword
+/// (`rdna::translate::Spec::clip_planes`): one write of the variable by one source, the program's where the bit is set and the registers' otherwise.
+/// Vulkan takes the size from the vertex stage's PointSize, clamps it to pointSizeRange, and supports a size other than 1.0 only with largePoints
+/// (`State::validate`: `point_size_unoffered`).
+/// Every value of the fields: bit 16 set: the size is the program's (`POINT_SIZE_VERTEX`, a value the draw cannot read, so `largePoints`; PA_SU_POINT_SIZE
+/// is not read, PA_SU_POINT_MINMAX still clamps it, `State::point_limits`: `point_size_vertex_limits_narrower` where the pair is narrower than the device's
+/// pointSizeRange) and MIN_SIZE above MAX_SIZE `point_size_limits_inverted`; bit 16 clear: HEIGHT and WIDTH apart (a rectangle: Vulkan's points are
+/// square) `point_size_not_square`; MIN_SIZE above MAX_SIZE `point_size_limits_inverted`; the clamped size zero `point_size_zero` (no source defines a point
+/// of no size; Vulkan would clamp it up). Cost: a dozen bit operations per draw that has points, none for any other.
 pub fn points(topology: vk::PrimitiveTopology, polygon: vk::PolygonMode, vs_out: u32, size: u32, minmax: u32) -> Result<u16, &'static str> {
-    use crate::gpu::native_pass::direct::part::POINT_SIZE_ONE;
+    use crate::gpu::native_pass::direct::part::{POINT_SIZE_ONE, POINT_SIZE_VERTEX};
     if topology != vk::PrimitiveTopology::POINT_LIST && polygon != vk::PolygonMode::POINT {
         return Ok(POINT_SIZE_ONE);
-    }
-    if vs_out & (1 << 16) != 0 {
-        return Err(refusal::POINT_SIZE);
-    }
-    let (height, width) = (size & 0xFFFF, size >> 16);
-    if height != width {
-        return Err(refusal::POINT_SIZE_RECT);
     }
     let (min, max) = (minmax & 0xFFFF, minmax >> 16);
     if min > max {
         return Err(refusal::POINT_SIZE_LIMITS);
+    }
+    if vs_out & (1 << 16) != 0 {
+        return Ok(POINT_SIZE_VERTEX);
+    }
+    let (height, width) = (size & 0xFFFF, size >> 16);
+    if height != width {
+        return Err(refusal::POINT_SIZE_RECT);
     }
     match width.clamp(min, max) {
         0 => Err(refusal::POINT_SIZE_ZERO),
@@ -1059,11 +1156,16 @@ pub enum Kind {
     /// * the small primitive filter (PA_SU_SMALL_PRIM_FILTER_CNTL): it drops only primitives that cover no sample, which
     ///   rasterization turns into no fragment as well (RADV writes SMALL_PRIM_FILTER_ENABLE set for Vulkan, so Vulkan's result
     ///   holds with the filter on; with it off the same primitives rasterize to nothing);
-    /// * PA_CL_VTE_CNTL.PERFCOUNTER_REF: a performance counter reference.
+    /// * PA_CL_VTE_CNTL.PERFCOUNTER_REF: a performance counter reference;
+    /// * PA_SC_SHADER_CONTROL.LOAD_COLLISION_WAVEID and LOAD_INTRAWAVE_COLLISION: they make the scan converter hand the hardware's own
+    ///   primitive-ordering data to the wave. Mesa's POPS documentation (docs.mesa3d.org, drivers/amd/hw/pops): both these bits and the same
+    ///   fields of SPI_SHADER_PGM_RSRC2_PS "must be enabled" for the data to arrive. Whether the program reads the words is the program's own
+    ///   RSRC2 (the pixel stage's spec, `translate::RSRC2_LOAD_COLLISION_WAVEID`), and the translation seeds them as constants because the
+    ///   Vulkan interlock orders the program (`translate::POPS_COLLISION_SGPR`), so these two bits select nothing the translation reads.
     Free,
     /// The field is read only where another rule has already refused every value that makes it matter, so no value of the field
     /// is read: the user clip plane words behind PA_CL_CLIP_CNTL.UCP_ENA, the viewports above zero behind the vertex stage's
-    /// viewport index (`vs_out_unsupported:viewport_index`, and the device is brought up without `multiViewport`), the clip
+    /// viewport index (read only by a draw that writes it: `vs_out_viewports`, `viewport_words`; a draw without it reads none of them), the clip
     /// rectangles behind PA_SC_CLIPRECT_RULE (`cliprect_rule_unmodeled`), the line stipple behind
     /// PA_SC_MODE_CNTL_0.LINE_STIPPLE_ENABLE, the sample locations, centroid priorities and MSAA fields behind
     /// PA_SC_AA_CONFIG.MSAA_NUM_SAMPLES (a one-sample draw never reads them; a multisampled draw's are `msaa::decide`'s, each a value or a named
@@ -1214,7 +1316,7 @@ pub static FIELDS: &[Field] = &[
     f!(Kind::Is(1), Need::Always, "ctx-0557", "PA_CL_VTE_CNTL.VTX_W0_FMT", 0x28818, 1, 0x0, 10, 1),
     f!(Kind::Free, Need::Always, "ctx-0558", "PA_CL_VTE_CNTL.PERFCOUNTER_REF", 0x28818, 1, 0x0, 11, 1),
     // PA_CL_VS_OUT_CNTL
-    f!(Kind::Is(0), Need::Always, "ctx-0576", "PA_CL_VS_OUT_CNTL.USE_VTX_EDGE_FLAG", 0x2881C, 1, 0x0, 17, 1),
+    f!(Kind::Gated, Need::Always, "ctx-0576", "PA_CL_VS_OUT_CNTL.USE_VTX_EDGE_FLAG", 0x2881C, 1, 0x0, 17, 1),
     f!(Kind::Gated, Need::Always, "ctx-0580", "PA_CL_VS_OUT_CNTL.VS_OUT_MISC_VEC_ENA", 0x2881C, 1, 0x0, 21, 1),
     f!(Kind::Gated, Need::Always, "ctx-0581", "PA_CL_VS_OUT_CNTL.VS_OUT_CCDIST0_VEC_ENA", 0x2881C, 1, 0x0, 22, 1),
     f!(Kind::Gated, Need::Always, "ctx-0582", "PA_CL_VS_OUT_CNTL.VS_OUT_CCDIST1_VEC_ENA", 0x2881C, 1, 0x0, 23, 1),
@@ -1396,8 +1498,8 @@ pub static FIELDS: &[Field] = &[
     f!(Kind::Gated, Need::Always, "ctx-0948", "PA_SC_AA_SAMPLE_LOCS_PIXEL_X#Y#_#.S15_Y", 0x28C04, 4, 0x10, 28, 4),
     // PA_SC_SHADER_CONTROL
     f!(Kind::Free, Need::Always, "ctx-0953", "PA_SC_SHADER_CONTROL.REALIGN_DQUADS_AFTER_N_WAVES", 0x28C40, 1, 0x0, 0, 2),
-    f!(Kind::Is(0), Need::Always, "ctx-0954", "PA_SC_SHADER_CONTROL.LOAD_COLLISION_WAVEID", 0x28C40, 1, 0x0, 2, 1),
-    f!(Kind::Is(0), Need::Always, "ctx-0955", "PA_SC_SHADER_CONTROL.LOAD_INTRAWAVE_COLLISION", 0x28C40, 1, 0x0, 3, 1),
+    f!(Kind::Free, Need::Always, "ctx-0954", "PA_SC_SHADER_CONTROL.LOAD_COLLISION_WAVEID", 0x28C40, 1, 0x0, 2, 1),
+    f!(Kind::Free, Need::Always, "ctx-0955", "PA_SC_SHADER_CONTROL.LOAD_INTRAWAVE_COLLISION", 0x28C40, 1, 0x0, 3, 1),
     f!(Kind::Free, Need::Always, "ctx-0956", "PA_SC_SHADER_CONTROL.WAVE_BREAK_REGION_SIZE", 0x28C40, 1, 0x0, 5, 2),
     // PA_SC_BINNER_CNTL_0
     f!(Kind::Free, Need::Always, "ctx-0957", "PA_SC_BINNER_CNTL_0.BINNING_MODE", 0x28C44, 1, 0x0, 0, 2),
@@ -1557,11 +1659,22 @@ fn guard_band(regs: &Regs) -> Result<(), &'static str> {
 /// Cost (CPU, per drawn draw, once): ten register loads, four f32 operations, `scissor_of` over four rectangles and four
 /// compares; no allocation, no GPU work.
 pub fn scissor_beyond_viewport(regs: &Regs, area: (u32, u32)) -> bool {
+    scissor_beyond_viewport_n(regs, area, 0)
+}
+
+/// `scissor_beyond_viewport` for viewport `n` (its transform words and its own viewport scissor, PA_SC_VPORT_SCISSOR_n at 0x28250 + 8 n): the
+/// draws that write a viewport index test the sixteen. A slot that was never programmed (`viewport_unprogrammed`) is no viewport: no hole of its
+/// own (its own hole is `refusal::VS_OUT_VIEWPORT_SLOT`). Same cost per viewport.
+pub fn scissor_beyond_viewport_n(regs: &Regs, area: (u32, u32), n: u32) -> bool {
     if ctx(regs, 0x28818) & 0x3F != 0x3F {
         return false;
     }
-    let [xs, xo, ys, yo] = [0x2843C, 0x28440, 0x28444, 0x28448].map(|a| f32::from_bits(ctx(regs, a)));
-    let (rects, vport) = super::targets::scissor_words(regs);
+    let w = viewport_words(regs, n);
+    if viewport_unprogrammed(w) {
+        return false;
+    }
+    let [xs, xo, ys, yo] = [w[0], w[1], w[2], w[3]].map(f32::from_bits);
+    let (rects, vport) = super::targets::scissor_words_at(regs, n);
     scissor_exceeds(scissor_of(rects, vport, area), [xo - xs, yo - ys, 2.0 * xs, 2.0 * ys])
 }
 
@@ -1616,6 +1729,7 @@ pub fn raster_registers_ms(regs: &Regs, lines: bool, points: bool, msaa: bool) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gpu::native_pass::direct::part::POINT_SIZE_VERTEX;
     use crate::gpu::native_frame::regs::Space;
     use vk::CompareOp as C;
     use vk::StencilOp as S;
@@ -2075,10 +2189,10 @@ mod tests {
         assert_eq!(ok(1 << 16, 5, 0, 0, 0xFFFF, false), Err(refusal::WINDOW_OFFSET));
         assert_eq!(ok(0, 5, 0, 0, 0xFFFF, false), Ok(()), "the offset moves nothing while the vertices ignore it");
         assert_eq!(ok(1 << 16, 0, 0, 0, 0xFFFF, false), Ok(()));
-        assert_eq!(ok(0, 0, 1, 0, 0xFFFF, false), Err(refusal::VS_OUT_DISTANCE));
-        assert_eq!(ok(0, 0, 1 << 15, 0, 0xFFFF, false), Err(refusal::VS_OUT_DISTANCE));
-        assert_eq!(ok(0, 0, 1 << 18, 0, 0xFFFF, false), Err(refusal::VS_OUT_LAYER));
-        assert_eq!(ok(0, 0, 1 << 19, 0, 0xFFFF, false), Err(refusal::VS_OUT_VIEWPORT));
+        // The clip and cull distances, the layer, the viewport index and the edge flag are the translated stages' outputs, no longer refused here.
+        for bit in [0, 15, 17, 18, 19] {
+            assert_eq!(ok(0, 0, 1 << bit, 0, 0xFFFF, false), Ok(()), "bit {bit}");
+        }
         assert_eq!(ok(0, 0, 1 << 20, 0, 0xFFFF, false), Err(refusal::VS_OUT_KILL));
         assert_eq!(ok(0, 0, 1 << 28, 0, 0xFFFF, false), Err(refusal::VS_OUT_RATE));
         // The vertex line width matters to a line only; the position-only misc enables (bits 21..24) to nothing.
@@ -2094,7 +2208,7 @@ mod tests {
         assert_eq!(points(p, l, 0, unit.0, 2 | (7 << 16)), Ok(7), "the limit lowers it");
         assert_eq!(points(p, l, 0, 16 | (16 << 16), unit.1), Ok(8), "limits 8..8 bound two pixels to one");
         assert_eq!(points(p, l, 0, 16 | (16 << 16), 0xFFFF_0000), Ok(16), "two pixels");
-        assert_eq!(points(p, l, 1 << 16, unit.0, unit.1), Err(refusal::POINT_SIZE), "the vertex stage's size");
+        assert_eq!(points(p, l, 1 << 16, unit.0, unit.1), Ok(POINT_SIZE_VERTEX), "the vertex stage's size");
         assert_eq!(points(vk::PrimitiveTopology::TRIANGLE_LIST, vk::PolygonMode::POINT, 0, 8 | (8 << 16), 8 | (8 << 16)), Ok(8));
         assert_eq!(points(vk::PrimitiveTopology::TRIANGLE_LIST, vk::PolygonMode::LINE, 0, 0, 0), Ok(8));
         assert_eq!(shader_control(0x1410), Ok(()));
@@ -2305,8 +2419,8 @@ mod tests {
     fn the_gates_of_the_gated_fields_refuse_what_makes_them_matter() {
         // A gated field is read by nothing while its gate is closed; here is what opens each gate.
         let ok = |mode, off, out, so, rule, lines| assembly(mode, off, out, so, rule, lines);
-        // The viewports above zero are reached only through the vertex stage's viewport index.
-        assert_eq!(ok(0, 0, 1 << 19, 0, 0xFFFF, false), Err(refusal::VS_OUT_VIEWPORT));
+        // The viewports above zero are reached only through the vertex stage's viewport index: it opens them to `state_of_faces`' reading.
+        assert!(!vs_out_viewports(1 << 19) && !vs_out_viewports(1 << 21) && vs_out_viewports(1 << 19 | 1 << 21));
         // The clip rectangles only through a clip rule other than pass-all.
         assert_eq!(ok(0, 0, 0, 0, 0xFFFE, false), Err(refusal::CLIPRECT_RULE));
         // The user clip plane words only through an enabled plane; the programmable near plane through its enable.
@@ -2333,6 +2447,22 @@ mod tests {
             let mut r = raster_baseline();
             set(&mut r, addr, 1 << bit);
             assert_eq!(raster_registers(&r, false, false), Err(name));
+        }
+    }
+
+    /// PA_SC_SHADER_CONTROL.LOAD_COLLISION_WAVEID (bit 2) and LOAD_INTRAWAVE_COLLISION (bit 3), the two enables the console's primitive ordered pixel
+    /// shading needs beside the pixel stage's own (`translate::RSRC2_LOAD_COLLISION_WAVEID`): every value of the pair is taken (cgshdpopsxlate),
+    /// beside the other fields of the word (REALIGN_DQUADS_AFTER_N_WAVES bits 1:0, WAVE_BREAK_REGION_SIZE bits 6:5), which stay free as before.
+    #[test]
+    fn the_pops_collision_enables_of_pa_sc_shader_control_are_taken_in_every_combination() {
+        for word in 0u32..0x80 {
+            let mut r = raster_baseline();
+            set(&mut r, 0x28C40, word);
+            assert_eq!(raster_registers(&r, true, true), Ok(()), "{word:#x}");
+        }
+        for id in ["ctx-0954", "ctx-0955"] {
+            let f = FIELDS.iter().find(|f| f.row == id).unwrap_or_else(|| panic!("{id}"));
+            assert_eq!(f.kind, Kind::Free, "{id}");
         }
     }
 
@@ -2464,6 +2594,110 @@ mod tests {
     }
 
     #[test]
+    fn the_layer_count_of_a_rendering_is_the_slice_count_every_attachment_shares() {
+        // The layer output is the misc vector (bit 21) with USE_VTX_RENDER_TARGET_INDX (bit 18).
+        let layer = 1 << 21 | 1 << 18;
+        // A draw without the layer output: one layer, whatever the attachments' slices (as before).
+        assert_eq!(vs_out_layers(0, [1, 4, 9], 256), Ok(None));
+        assert_eq!(vs_out_layers(1 << 21 | 1 << 19, [4, 4], 256), Ok(None), "the viewport index is no layer");
+        assert_eq!(vs_out_layers(1 << 18, [4, 4], 256), Ok(None), "the layer bit without the misc vector writes nothing");
+        // The layer output with one slice on every attachment (or none): the only layer is 0, the rendering is as it was.
+        assert_eq!(vs_out_layers(layer, [1, 1, 1], 256), Ok(None));
+        assert_eq!(vs_out_layers(layer, [], 256), Ok(None));
+        // The same count on every attachment: that many layers, any count up to the device's limit.
+        for n in [2u32, 3, 6, 255, 256] {
+            assert_eq!(vs_out_layers(layer, [n], 256), Ok(Some(n)), "{n}");
+            assert_eq!(vs_out_layers(layer, [n, n, n], 256), Ok(Some(n)), "{n}");
+            assert_eq!(vs_out_layers(layer | 1 << 16 | 1 << 19 | 0xFF, [n, n], 256), Ok(Some(n)), "other outputs change nothing");
+        }
+        // Counts that differ, in either order and anywhere in the list: no state.
+        for counts in [[4, 1], [1, 4], [4, 5], [2, 2]] {
+            let want = if counts[0] == counts[1] { Ok(Some(2)) } else { Err(refusal::VS_OUT_LAYER_COUNTS) };
+            assert_eq!(vs_out_layers(layer, counts, 256), want, "{counts:?}");
+        }
+        assert_eq!(vs_out_layers(layer, [4, 4, 5], 256), Err(refusal::VS_OUT_LAYER_COUNTS));
+        // A made-up device report: more layers than maxFramebufferLayers, and a report with no limit stated.
+        assert_eq!(vs_out_layers(layer, [257, 257], 256), Err(refusal::VS_OUT_DEVICE_LAYERS));
+        assert_eq!(vs_out_layers(layer, [2], 0), Err(refusal::VS_OUT_DEVICE_LAYERS));
+        assert_eq!(vs_out_layers(layer, [1], 0), Ok(None), "one slice needs no layer limit");
+        assert_eq!(vs_out_layers(0, [2], 0), Ok(None), "no layer output asks nothing of the device");
+    }
+
+    #[test]
+    fn the_depth_clamp_of_a_viewport_is_the_range_vulkan_clamps_it_to() {
+        let (z0, z1, half) = (0f32.to_bits(), 1f32.to_bits(), 0.5f32.to_bits());
+        let clamp = 3 << 26;
+        // No Z clip disable: no clamp, whatever the registers say.
+        assert!(viewport_clamp_matches(0, f32::NAN.to_bits(), z0, [z0, z1], None));
+        for clip in [1 << 26, 1 << 27, clamp] {
+            // The viewport's own range: [min, max] of its depth words, either order.
+            assert!(viewport_clamp_matches(clip, z0, z1, [z0, z1], None), "{clip:#x}");
+            assert!(viewport_clamp_matches(clip, z0, z1, [z1, z0], None), "{clip:#x}");
+            assert!(!viewport_clamp_matches(clip, z0, half, [z0, z1], None), "another range than the viewport's: {clip:#x}");
+            assert!(!viewport_clamp_matches(clip, half, z1, [z0, z1], None), "{clip:#x}");
+            // One user range for every viewport (VK_EXT_depth_clamp_control): the viewport's registers must be that range.
+            assert!(viewport_clamp_matches(clip, z0, half, [z0, z1], Some([z0, half])), "{clip:#x}");
+            assert!(!viewport_clamp_matches(clip, z0, z1, [z0, z1], Some([z0, half])), "{clip:#x}");
+            // An unordered or non-number range is not a clamp.
+            assert!(!viewport_clamp_matches(clip, z1, z0, [z0, z1], None), "{clip:#x}");
+            assert!(!viewport_clamp_matches(clip, f32::NAN.to_bits(), z1, [z0, z1], None), "{clip:#x}");
+        }
+    }
+
+    #[test]
+    fn a_viewport_slot_is_unprogrammed_only_with_all_six_words_zero() {
+        assert!(viewport_unprogrammed([0; 6]));
+        for k in 0..6 {
+            for w in [1u32, 0x8000_0000, 0x3F80_0000, u32::MAX] {
+                let mut words = [0u32; 6];
+                words[k] = w;
+                assert!(!viewport_unprogrammed(words), "word {k} = {w:#x}");
+            }
+        }
+        // The six words of slot n are at 0x2843C + 0x18 n (slot 0 the draw's own).
+        let mut r = raster_baseline();
+        for n in 0..VIEWPORTS as u32 {
+            for k in 0..6u32 {
+                set(&mut r, 0x2843C + 0x18 * n + 4 * k, (n << 8) | k);
+            }
+        }
+        for n in 0..VIEWPORTS as u32 {
+            assert_eq!(viewport_words(&r, n), [0, 1, 2, 3, 4, 5].map(|k| (n << 8) | k), "slot {n}");
+        }
+    }
+
+    #[test]
+    fn each_viewport_has_its_own_scissor_hole() {
+        // Viewport 0 is a 1920 by 1080 rectangle at the origin and viewport 2 a 100 by 100 one at (200, 200).
+        let mut r = raster_baseline();
+        set(&mut r, 0x28818, 0x43F);
+        for (a, v) in [(0x2843C, 960.0f32), (0x28440, 960.0), (0x28444, -540.0), (0x28448, 540.0)] {
+            set(&mut r, a, v.to_bits());
+        }
+        for (k, v) in [50.0f32, 250.0, -50.0, 250.0].into_iter().enumerate() {
+            set(&mut r, 0x2843C + 0x18 * 2 + 4 * k as u32, v.to_bits());
+        }
+        let area = (1920, 1080);
+        // No scissor programmed: viewport 0's rectangle is the framebuffer, viewport 2's is smaller than the framebuffer the scissor falls back to.
+        assert!(!scissor_beyond_viewport_n(&r, area, 0));
+        assert!(scissor_beyond_viewport_n(&r, area, 2));
+        // Viewport 1 was never programmed: it is no viewport, so it makes no hole of its own.
+        assert!(!scissor_beyond_viewport_n(&r, area, 1));
+        // The viewport scissors count with their enable; viewport 2's own scissor is 0x28250 + 16.
+        set(&mut r, 0x28A48, 2);
+        set(&mut r, 0x28250 + 16, (200 << 16) | 200);
+        set(&mut r, 0x28254 + 16, (300 << 16) | 300);
+        assert!(!scissor_beyond_viewport_n(&r, area, 2), "the scissor is the viewport's rectangle");
+        set(&mut r, 0x28254 + 16, (300 << 16) | 301);
+        assert!(scissor_beyond_viewport_n(&r, area, 2), "one pixel wider than viewport 2");
+        assert!(!scissor_beyond_viewport_n(&r, area, 0), "viewport 0's scissor is its own (unprogrammed: the framebuffer)");
+        assert_eq!(scissor_beyond_viewport(&r, area), scissor_beyond_viewport_n(&r, area, 0));
+        // The transform bits of PA_CL_VTE_CNTL are every viewport's.
+        set(&mut r, 0x28818, 0x41F);
+        assert!(!scissor_beyond_viewport_n(&r, area, 2));
+    }
+
+    #[test]
     fn the_guard_band_is_at_least_the_viewport() {
         for a in [0x28BE8, 0x28BEC, 0x28BF0, 0x28BF4] {
             for (v, ok) in [(1f32, true), (8190f32, true), (1.5, true), (0.99, false), (0.0, false), (-1.0, false), (f32::NAN, false), (f32::INFINITY, false), (f32::NEG_INFINITY, false)] {
@@ -2476,9 +2710,9 @@ mod tests {
 
     #[test]
     fn viewports_above_zero_are_not_reached() {
-        // The viewport index is the only way a draw reaches viewport 1..15: refused as an output of the vertex stage, so the
-        // scissor, depth range and transform words of viewports 1..15 hold any value the draw does not read.
-        assert_eq!(assembly(0, 0, 1 << 19, 0, 0xFFFF, false), Err(refusal::VS_OUT_VIEWPORT));
+        // The viewport index is the only way a draw reaches viewport 1..15 (`vs_out_viewports`); a draw without it reads none of them, so the
+        // scissor, depth range and transform words of viewports 1..15 hold any value it does not read.
+        assert!(!vs_out_viewports(0) && !vs_out_viewports(1 << 19), "the index bit alone, without the misc vector, writes nothing");
         let mut r = raster_baseline();
         for i in 1..16 {
             set(&mut r, 0x28250 + 8 * i, 0x1234_5678 ^ i);
@@ -2509,9 +2743,18 @@ mod tests {
     fn every_vs_out_bit_is_refused_alone() {
         let (tri, lines) = (false, true);
         for bit in 0..16 {
-            assert_eq!(assembly(0, 0, 1 << bit, 0, 0xFFFF, tri), Err(refusal::VS_OUT_DISTANCE), "clip or cull distance bit {bit}");
+            assert_eq!(assembly(0, 0, 1 << bit, 0, 0xFFFF, tri), Ok(()), "clip or cull distance bit {bit} is an output of the stage");
         }
-        for (bit, name) in [(18, refusal::VS_OUT_LAYER), (19, refusal::VS_OUT_VIEWPORT), (20, refusal::VS_OUT_KILL), (28, refusal::VS_OUT_RATE)] {
+        // The edge flag: an output where the polygon mode is fill (inert), a named refusal in any other mode. The layer and the viewport index are
+        // `vs_out_layers` and `vs_out_viewports`' rules, no refusal of this function.
+        assert_eq!(vs_out_outputs(1 << 17, false), Err(refusal::VS_OUT_EDGE_FLAG));
+        assert_eq!(vs_out_outputs(1 << 17, true), Ok(()));
+        for bit in [16, 18, 19, 21, 22, 23] {
+            assert_eq!(vs_out_outputs(1 << bit, false), Ok(()), "bit {bit} is not the edge flag");
+        }
+        assert_eq!(vs_out_outputs(0x00EF_FFFF & !(1 << 17), false), Ok(()), "every other bit with a mode that is not fill");
+        assert_eq!(vs_out_outputs(0, false), Ok(()), "no output, nothing to place");
+        for (bit, name) in [(20, refusal::VS_OUT_KILL), (28, refusal::VS_OUT_RATE)] {
             assert_eq!(assembly(0, 0, 1 << bit, 0, 0xFFFF, tri), Err(name), "bit {bit}");
         }
         assert_eq!(assembly(0, 0, 1 << 27, 0, 0xFFFF, lines), Err(refusal::VS_OUT_LINE_WIDTH));
@@ -2519,16 +2762,16 @@ mod tests {
         // The vertex point size (bit 16) matters to a point draw only.
         let p = vk::PrimitiveTopology::POINT_LIST;
         let unit = (8 | (8 << 16), 8 | (8 << 16));
-        assert_eq!(points(p, vk::PolygonMode::FILL, 1 << 16, unit.0, unit.1), Err(refusal::POINT_SIZE));
+        assert_eq!(points(p, vk::PolygonMode::FILL, 1 << 16, unit.0, unit.1), Ok(POINT_SIZE_VERTEX));
         assert_eq!(points(vk::PrimitiveTopology::TRIANGLE_LIST, vk::PolygonMode::FILL, 1 << 16, unit.0, unit.1), Ok(8));
-        // The edge flag and the geometry cut flag outputs are the table's; the misc, clip distance slot and side bus enables and
+        // The geometry cut flag output is the table's (the edge flag is `vs_out_outputs`' rule); the misc, clip distance slot and side bus enables and
         // the shading rate combiner bypasses are carried by the outputs above and read by nothing alone.
-        for bit in [17, 25] {
+        for bit in [25] {
             let mut r = raster_baseline();
             set(&mut r, 0x2881C, 1 << bit);
             assert!(raster_registers(&r, false, false).is_err(), "bit {bit}");
         }
-        for bit in [21, 22, 23, 24, 29, 30] {
+        for bit in [17, 21, 22, 23, 24, 29, 30] {
             let mut r = raster_baseline();
             set(&mut r, 0x2881C, 1 << bit);
             assert_eq!(raster_registers(&r, false, false), Ok(()), "bit {bit}");
@@ -2560,8 +2803,19 @@ mod tests {
         }
         // A limit that makes the size zero: named.
         assert_eq!(points(p, fill, 0, one, 0), Err(refusal::POINT_SIZE_ZERO));
-        // The vertex stage's size (USE_VTX_POINT_SIZE): the position export's, named here.
-        assert_eq!(points(p, fill, 1 << 16, one, wide), Err(refusal::POINT_SIZE));
+        // The vertex stage's size (USE_VTX_POINT_SIZE): the program's, whatever PA_SU_POINT_SIZE holds (a rectangle, zero); the limits still clamp it
+        // (`State::point_limits`), and a pair with MIN_SIZE above MAX_SIZE has no clamp.
+        for size in [one, 0, 8 | (16 << 16), 3 | (0xFFFF << 16)] {
+            assert_eq!(points(p, fill, 1 << 16, size, wide), Ok(POINT_SIZE_VERTEX), "size word {size:#x}");
+            assert_eq!(points(p, fill, 1 << 16, size, 9 | (8 << 16)), Err(refusal::POINT_SIZE_LIMITS), "size word {size:#x}");
+        }
+        for v in 0..64u32 {
+            let limits = v | (16 << 16);
+            assert_eq!(points(p, fill, 1 << 16, one, limits), if v > 16 { Err(refusal::POINT_SIZE_LIMITS) } else { Ok(POINT_SIZE_VERTEX) }, "MIN_SIZE {v}");
+        }
+        assert_eq!(points(vk::PrimitiveTopology::TRIANGLE_LIST, vk::PolygonMode::POINT, 1 << 16, 0, wide), Ok(POINT_SIZE_VERTEX), "the point polygon mode too");
+        // Bit 16 alone is no point draw: a list or fill draw reads no point register.
+        assert_eq!(points(vk::PrimitiveTopology::TRIANGLE_LIST, vk::PolygonMode::FILL, 1 << 16, 0, 0), Ok(8));
         // The point polygon mode takes the same size, with any topology; a draw of neither reads no point register.
         assert_eq!(points(vk::PrimitiveTopology::TRIANGLE_LIST, vk::PolygonMode::POINT, 0, 16 | (16 << 16), wide), Ok(16));
         assert_eq!(points(vk::PrimitiveTopology::LINE_STRIP, vk::PolygonMode::POINT, 0, 0, 0), Err(refusal::POINT_SIZE_ZERO));

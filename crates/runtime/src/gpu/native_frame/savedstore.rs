@@ -197,7 +197,7 @@ fn program_of(e: GraphicsEntry) -> Result<GraphicsProgram, &'static str> {
         .into_iter()
         .flat_map(|(stage, list)| list.iter().filter(|b| b.kind == BindingClass::Address).map(move |b| (stage, b.res)))
         .collect();
-    Ok(GraphicsProgram { vertex: o.shaders.vertex, pixel, set_layout: o.set_layout, pipeline_layout: o.pipeline_layout, bindings, bindless: o.bindless, bindless_slots, buffer_slots, addressed, #[cfg(feature = "loop-watchdog")] watchdogs, storage_images, compare_samplers, ps_early_tests: e.ps_early_tests, denorm32_left: e.denorm32_left, push: o.push, mrt: e.mrt, objects: Some(o), form: None })
+    Ok(GraphicsProgram { vertex: o.shaders.vertex, pixel, set_layout: o.set_layout, pipeline_layout: o.pipeline_layout, bindings, bindless: o.bindless, bindless_slots, buffer_slots, addressed, #[cfg(feature = "loop-watchdog")] watchdogs, storage_images, compare_samplers, ps_early_tests: e.ps_early_tests, ps_tests_declare: e.ps_tests_declare, ps_pops_interlock: e.ps_pops_interlock, denorm32_left: e.denorm32_left, push: o.push, mrt: e.mrt, objects: Some(o), form: None })
 }
 
 /// The file `storecap` writes next to the capture input's manifest: one `<packet address> <refusal name>` row for each
@@ -394,7 +394,7 @@ impl SavedStore {
         let f = store_key_facts();
         crate::info!(
             "NFRAME LIVE store key spec: barycentric={} subgroup_partitioned={} lod={:?}",
-            f.barycentric, f.subgroup_partitioned, f.lod
+            f.barycentric, f.subgroup_partitioned, crate::gpu::offer_modes::current().lod
         );
         let intern = crate::gpu::native_pass::direct::store::shared::intern;
         let compute_refused = keys.refused.iter().map(|(id, n)| (*id, intern(n))).collect();
@@ -581,7 +581,7 @@ mod tests {
         assert_eq!(live, capture);
         assert_eq!(store_key_facts(), capture, "the live spec does not depend on the switch");
         // The fields are the process's own, as in the capture (the source wall left no write-back field in the spec).
-        assert_eq!((live.barycentric, live.lod), (on.barycentric, on.lod));
+        assert_eq!(live, on);
     }
 
     #[test]

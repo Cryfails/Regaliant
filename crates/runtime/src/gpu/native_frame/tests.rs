@@ -611,6 +611,65 @@ fn the_lod_stats_packet_goes_to_the_feedback_sink() {
     assert_eq!(sink.0.lock().unwrap().len(), 2);
 }
 
+/// A recording sink for the LOD_STATS packet tests.
+struct CountingSink(std::sync::Mutex<Vec<(u64, u32, u32)>>);
+impl super::lodfeed::LodSink for CountingSink {
+    fn lod_stats(&self, addr: u64, size: u32, flags: u32) -> Result<(), &'static str> {
+        self.0.lock().unwrap().push((addr, size, flags));
+        Ok(())
+    }
+}
+
+/// The private packets of the game's workload calls (ops 3 and 4) change nothing and name nothing; the LOD_STATS packet (op 10) reaches the
+/// sink (the old skip is gone); a stream without op 10 shows the sink nothing and leaves every count where it was.
+#[test]
+fn private_ops_3_and_4_change_nothing_and_op_10_reaches_the_sink() {
+    let sink = Arc::new(CountingSink(Default::default()));
+    let mut rig = Rig::new();
+    rig.reader.lod = Some(sink.clone());
+    rig.run(&cat(&[
+        private(pop::WORKLOADS_ACTIVE, &[1, 2]),
+        private(pop::WORKLOAD_COMPLETE, &[3]),
+        private(pop::LOD_STATS, &[lo(BASE), hi(BASE), 0x1000, 0x80000]),
+    ]));
+    assert_eq!(*sink.0.lock().unwrap(), vec![(BASE, 0x1000, 0x80000)]);
+    assert_eq!(rig.skip(name::LOD_STATS_NOT_WRITTEN), 0);
+    let mut named = std::collections::BTreeMap::new();
+    rig.reader.skips.add_into(&mut named);
+    assert!(named.is_empty(), "nothing is named: {named:?}");
+    // The same stream without op 10: the sink sees nothing and the skips are the same (none).
+    let sink = Arc::new(CountingSink(Default::default()));
+    let mut rig = Rig::new();
+    rig.reader.lod = Some(sink.clone());
+    rig.run(&cat(&[private(pop::WORKLOADS_ACTIVE, &[1, 2]), private(pop::WORKLOAD_COMPLETE, &[3])]));
+    assert!(sink.0.lock().unwrap().is_empty());
+    let mut named = std::collections::BTreeMap::new();
+    rig.reader.skips.add_into(&mut named);
+    assert!(named.is_empty(), "nothing is named: {named:?}");
+}
+
+/// The library writes four argument dwords; a LOD_STATS packet of another length is named and never reaches the sink (its words are
+/// not the buffer, the size and the flags).
+#[test]
+fn a_lod_stats_packet_of_another_length_is_named() {
+    let sink = Arc::new(CountingSink(Default::default()));
+    let mut rig = Rig::new();
+    rig.reader.lod = Some(sink.clone());
+    rig.run(&cat(&[
+        private(pop::LOD_STATS, &[lo(BASE), hi(BASE), 0x1000]),
+        private(pop::LOD_STATS, &[lo(BASE), hi(BASE), 0x1000, 0x80000, 0]),
+        private(pop::LOD_STATS, &[]),
+    ]));
+    assert!(sink.0.lock().unwrap().is_empty());
+    assert_eq!(rig.skip(super::lodfeed::packet_name::LENGTH), 3);
+    assert_eq!(rig.skip(name::LOD_STATS_NOT_WRITTEN), 0);
+    // A reader without a sink names it the same way. The packet of four words is unchanged (named as not written).
+    let mut rig = Rig::new();
+    rig.run(&cat(&[private(pop::LOD_STATS, &[lo(BASE), hi(BASE), 0x1000]), private(pop::LOD_STATS, &[lo(BASE), hi(BASE), 0x1000, 0x80000])]));
+    assert_eq!(rig.skip(super::lodfeed::packet_name::LENGTH), 1);
+    assert_eq!(rig.skip(name::LOD_STATS_NOT_WRITTEN), 1);
+}
+
 #[test]
 fn native_frame_refusals_of_the_memory_packets_are_named() {
     let mut rig = Rig::new();

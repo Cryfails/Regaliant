@@ -67,6 +67,21 @@ pub struct Modes {
     pub compute_lanes: u32,
     /// What the device offers for float controls and shader types (`FloatFacts::key`).
     pub float_controls: u32,
+    /// Pixel stages whose program writes memory under a Z_ORDER that tests early and late declare `EarlyAndLateFragmentTestsAMD` (the
+    /// device offers VK_AMD_shader_early_and_late_fragment_tests and its feature `shaderEarlyAndLateFragmentTests`). Where it does not
+    /// the named fallback is `EarlyFragmentTests` when the program cannot change the late test, else the late tests, counted
+    /// (`ps_store_late_fallback`; `targets::ps_order`).
+    pub early_and_late: bool,
+    /// Primitive ordered pixel shading (DB_SHADER_CONTROL.PRIMITIVE_ORDERED_PIXEL_SHADER) is declared as Vulkan's pixel interlock
+    /// (`PixelInterlockOrderedEXT` with begin and end around the program): the device offers VK_EXT_fragment_shader_interlock and its
+    /// feature `fragmentShaderPixelInterlock`. Where it does not the named fallback is the plain order, counted
+    /// (`ps_overlap_order_unoffered`; `targets::pops_form`), owner G391.
+    pub pixel_interlock: bool,
+    /// The LOD feedback of the fixed layout, offered to each stage kind (vertex, fragment, compute): `LodOffer::stages` of what the report
+    /// gives (`lod_stages`: reported features and properties only). A translation takes the feedback for a stage kind only where this says
+    /// so (`lodfeed::stage_wants`), so it is in the digest, and a store made where a stage kind was offered it is not used on a device that
+    /// does not offer it.
+    pub lod: [bool; 3],
     /// The device offers VK_EXT_shader_stencil_export (the extension; it has no feature structure, as `offer.rs`'s capability table
     /// has it for `StencilExportEXT`): a pixel program whose registers say it exports a stencil value (`DB_SHADER_CONTROL`
     /// `STENCIL_TEST_VAL_EXPORT_ENABLE` bit 1, `STENCIL_OP_VAL_EXPORT_ENABLE` bit 2) keeps the export in its module
@@ -81,11 +96,6 @@ pub struct Modes {
     /// (`native_frame::setpool::push_offered`). Where it does not, every program takes an ordinary set layout
     /// (`native_frame::setpool::push_switch`).
     pub push_descriptors: bool,
-    /// Pixel stages whose program writes memory under a Z_ORDER that tests early and late declare `EarlyAndLateFragmentTestsAMD` (the
-    /// device offers VK_AMD_shader_early_and_late_fragment_tests and its feature `shaderEarlyAndLateFragmentTests`). Where it does not
-    /// the named fallback is `EarlyFragmentTests` when the late test cannot change the result, else the draw is refused by name
-    /// (`targets::pixel_order`).
-    pub early_and_late: bool,
 }
 
 /// `DB_SHADER_CONTROL` bits 1 and 2 (`STENCIL_TEST_VAL_EXPORT_ENABLE`, `STENCIL_OP_VAL_EXPORT_ENABLE`; AMD's register description, Mesa
@@ -104,7 +114,7 @@ impl Modes {
 
     /// No device (a unit test that builds none): nothing declared, nothing required; the push layout stays what the engine's stores
     /// are made with (so a tool or test that builds no device keys its store as every store was keyed before the mode existed).
-    pub const NONE: Modes = Modes { max_reconv: false, nan_preserve: 0, subgroup32: vk::ShaderStageFlags::empty(), compute_full32: false, subgroup_default_not_32: false, gfx_lanes: 0, compute_lanes: 0, float_controls: 0, stencil_export: true, push_descriptors: true, early_and_late: false };
+    pub const NONE: Modes = Modes { max_reconv: false, nan_preserve: 0, subgroup32: vk::ShaderStageFlags::empty(), compute_full32: false, subgroup_default_not_32: false, gfx_lanes: 0, compute_lanes: 0, float_controls: 0, stencil_export: true, push_descriptors: true, early_and_late: false, pixel_interlock: false, lod: [false; 3] };
 
     /// The modes as one 64-bit FNV-1a over every field, in 16 hex digits: the key part of every store (`direct::store` identity and
     /// folder, the stored translation fingerprint, the pipeline cache's) that a translation's modes decide.
@@ -124,9 +134,13 @@ impl Modes {
         for w in [u32::from(self.max_reconv), self.nan_preserve, self.subgroup32.as_raw(), u32::from(self.compute_full32), self.float_controls] {
             fold(w);
         }
-        // Keep the original digest where the early-and-late execution mode is unavailable.
+        // The early and late and the pixel interlock words are part of the digest only where the device offers them: a device that does not keeps
+        // the digest it had.
         if self.early_and_late {
             fold(0x4541_4C54);
+        }
+        if self.pixel_interlock {
+            fold(0x5049_4C4B);
         }
         // Store keys for the original push layout keep their digest. Ordinary sets use a distinct key.
         if !self.push_descriptors {
@@ -144,6 +158,12 @@ impl Modes {
         // differ), so a device that offers it keeps the digest (and the stores) it had.
         if !self.stencil_export {
             fold(0x5354_4558);
+        }
+        // Folded only where a stage kind is offered the LOD feedback (`lod_words`), so a device without the offer keeps its digest.
+        if let Some(words) = self.lod_words() {
+            for w in words {
+                fold(w);
+            }
         }
         h
     }
@@ -189,6 +209,19 @@ impl Modes {
         rdna::translate::translate_for_stage(code, plan, spec, self.frame(flags), self.stage_lanes(flags))
     }
 
+    /// The words the LOD offer adds to the digest: none where no stage kind is offered the feedback (the default, so a store made on a
+    /// device without the offer keeps the digest it had), else a tag and the stage bits (bit 0 vertex, 1 fragment, 2 compute).
+    fn lod_words(&self) -> Option<[u32; 2]> {
+        const TAG: u32 = 0x4c4f_4446;
+        self.lod.iter().any(|&b| b).then(|| [TAG, self.lod.iter().enumerate().fold(0, |m, (k, &b)| m | u32::from(b) << k)])
+    }
+
+    /// The offer of the LOD feedback a translation takes (`lodfeed::stage_wants`, `direct::store::compute::lower_offered`): what these modes
+    /// say for each stage kind, never the process's device.
+    pub fn lod_offer(&self) -> rdna::translate::lodfeed::LodOffer {
+        rdna::translate::lodfeed::LodOffer::of_stages(self.lod)
+    }
+
     /// One census row per mode, then the digest (printed once at device creation and in every census).
     pub fn rows(&self) -> Vec<String> {
         vec![
@@ -208,6 +241,9 @@ impl Modes {
                 }
             ),
             format!("mode float_controls {:#x}", self.float_controls),
+            format!("mode early_and_late {}", if self.early_and_late { "offered: EarlyAndLateFragmentTests declared for programs that write memory under an early-then-late Z_ORDER" } else { "not offered: EarlyFragmentTests where the program cannot change the late test, else late tests (ps_store_late_fallback)" }),
+            format!("mode pixel_interlock {}", if self.pixel_interlock { "offered: primitive ordered pixel shading declares PixelInterlockOrderedEXT" } else { "not offered: primitive ordered pixel shading draws in the plain order (ps_overlap_order_unoffered)" }),
+            format!("mode lod_feedback stages (vertex, fragment, compute) {:?}", self.lod),
             format!(
                 "mode stencil_export {}",
                 if self.stencil_export {
@@ -217,7 +253,6 @@ impl Modes {
                 }
             ),
             format!("mode push_descriptors {}", if self.push_descriptors { "offered: programs of at most 32 descriptors take the push layout" } else { "not offered: every program takes an ordinary set layout" }),
-            format!("mode early_and_late {}", if self.early_and_late { "offered: EarlyAndLateFragmentTests declared for programs that write memory under an early-then-late Z_ORDER" } else { "not offered: EarlyFragmentTests where the late test changes nothing, else refused by name" }),
             format!("modes digest {}", self.digest()),
         ]
     }
@@ -265,7 +300,29 @@ pub(in crate::gpu) fn modes(offer: &Offer, float: &FloatFacts) -> Modes {
     // VK_AMD_shader_early_and_late_fragment_tests: the extension and its feature (a feature of an extension the device does not offer
     // reads false in the report, so the extension is named here as well, as for reconvergence).
     let early_and_late = f.shader_early_and_late_fragment_tests && r.extensions.contains("VK_AMD_shader_early_and_late_fragment_tests");
-    Modes { max_reconv, nan_preserve, subgroup32, compute_full32, subgroup_default_not_32: l.subgroup_size != 32, gfx_lanes: l.subgroup_size, compute_lanes, float_controls: float.key(), stencil_export, push_descriptors, early_and_late }
+    // VK_EXT_fragment_shader_interlock: the extension and its feature `fragmentShaderPixelInterlock` (named in both places, as above).
+    let pixel_interlock = f.fragment_shader_pixel_interlock && r.extensions.contains("VK_EXT_fragment_shader_interlock");
+    Modes { max_reconv, nan_preserve, subgroup32, compute_full32, subgroup_default_not_32: l.subgroup_size != 32, gfx_lanes: l.subgroup_size, compute_lanes, float_controls: float.key(), stencil_export, push_descriptors, early_and_late, pixel_interlock, lod: lod_stages(r) }
+}
+
+/// What the report offers the LOD feedback of the fixed layout, per stage kind (`native_frame::lodfeed::offer` of the report's facts):
+/// the subgroup operations BASIC, BALLOT and ARITHMETIC, the stage kind in `supportedStages`, `vertexPipelineStoresAndAtomics` and
+/// `fragmentStoresAndAtomics` (a compute stage has stores always), `shaderInt64` and `bufferDeviceAddress`. One pure function of the
+/// report, run once at device creation (or in a test on a made-up report); no Vulkan call.
+pub(in crate::gpu) fn lod_stages(r: &Report) -> [bool; 3] {
+    use crate::gpu::native_frame::lodfeed::{offer, DeviceReport};
+    let (ops, stages) = (r.limits.subgroup_supported_operations, r.limits.subgroup_supported_stages);
+    offer(&DeviceReport {
+        subgroup_basic: ops.contains(vk::SubgroupFeatureFlags::BASIC),
+        subgroup_ballot: ops.contains(vk::SubgroupFeatureFlags::BALLOT),
+        subgroup_arithmetic: ops.contains(vk::SubgroupFeatureFlags::ARITHMETIC),
+        subgroup_stages: [vk::ShaderStageFlags::VERTEX, vk::ShaderStageFlags::FRAGMENT, vk::ShaderStageFlags::COMPUTE].map(|s| stages.contains(s)),
+        vertex_stores: r.features.vertex_pipeline_stores_and_atomics,
+        fragment_stores: r.features.fragment_stores_and_atomics,
+        int64: r.features.shader_int64,
+        addresses: r.features.buffer_device_address,
+    })
+    .stages()
 }
 
 static MODES: OnceLock<Modes> = OnceLock::new();
@@ -378,8 +435,9 @@ pub const WITHHOLD_NAMES: &[&str] = &[
     "nan_preserve",
     "denorm_flush",
     "denorm_preserve",
-    "stencil_export",
     "early_and_late_tests",
+    "pixel_interlock",
+    "stencil_export",
 ];
 
 /// The `DS_OFFER_WITHHOLD` names set for this process (read once).
@@ -413,12 +471,16 @@ pub fn withhold(report: &mut Report, names: &[String]) -> Vec<String> {
                 report.extensions.remove("VK_KHR_fragment_shader_barycentric");
                 report.features.fragment_shader_barycentric = false;
             }
-            "stencil_export" => {
-                report.extensions.remove("VK_EXT_shader_stencil_export");
-            }
             "early_and_late_tests" => {
                 report.extensions.remove("VK_AMD_shader_early_and_late_fragment_tests");
                 report.features.shader_early_and_late_fragment_tests = false;
+            }
+            "pixel_interlock" => {
+                report.extensions.remove("VK_EXT_fragment_shader_interlock");
+                report.features.fragment_shader_pixel_interlock = false;
+            }
+            "stencil_export" => {
+                report.extensions.remove("VK_EXT_shader_stencil_export");
             }
             "subgroup_partitioned" => {
                 report.extensions.remove("VK_NV_shader_subgroup_partitioned");
@@ -726,8 +788,96 @@ mod tests {
     fn the_rows_end_with_the_digest() {
         let m = modes(&Offer::from_report(owner_report()), &owner_float());
         let rows = m.rows();
-        assert_eq!(rows.len(), 10);
-        assert_eq!(rows[9], format!("modes digest {}", m.digest()));
+        assert_eq!(rows.len(), 12);
+        assert!(rows.iter().any(|r| r.starts_with("mode lod_feedback ")));
+        assert_eq!(rows[11], format!("modes digest {}", m.digest()));
+    }
+
+    /// The digest as it was before the LOD offer was a mode: the FNV-1a over the five words, written out here on its own.
+    fn digest_without_lod(m: &Modes) -> String {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        let mut fold = |w: u32| {
+            for b in w.to_le_bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        };
+        for w in [u32::from(m.max_reconv), m.nan_preserve, m.subgroup32.as_raw(), u32::from(m.compute_full32), m.float_controls] {
+            fold(w);
+        }
+        // (The early and late and the pixel interlock words follow the five, only where offered.)
+        if m.early_and_late {
+            fold(0x4541_4C54);
+        }
+        if m.pixel_interlock {
+            fold(0x5049_4C4B);
+        }
+        if !m.push_descriptors {
+            fold(PUSH_NOT_OFFERED_WORD);
+        }
+        if m.subgroup_default_not_32 {
+            fold(1);
+            fold(m.gfx_lanes);
+            fold(m.compute_lanes);
+        }
+        if !m.stencil_export {
+            fold(0x5354_4558);
+        }
+        format!("{h:016x}")
+    }
+
+    /// Row fl3lodcs2: two made-up reports (one offers the feedback, one does not) give two digests and the matching offer; a device without the
+    /// offer keeps its digest (must change nothing); each stage kind and each fact the offer rests on is in the result.
+    #[test]
+    fn the_lod_offer_is_a_mode_that_changes_the_digest_only_where_a_device_offers_it() {
+        let on = modes(&Offer::from_report(Report::everything()), &everything_float());
+        let off = modes(&Offer::from_report(Report::nothing()), &nothing_float());
+        assert_eq!(on.lod, [true; 3], "everything offered: every stage kind");
+        assert_eq!(off.lod, [false; 3], "nothing offered: no stage kind (compute's own stores do not make an offer)");
+        assert_eq!(off.lod_offer().stages(), [false; 3]);
+        assert_eq!(on.lod_offer().stages(), [true; 3]);
+        assert_ne!(on.digest(), off.digest());
+        // The device without the offer keeps the digest it had before the offer was a mode, and so does a device whose other modes differ.
+        assert_eq!(off.digest(), digest_without_lod(&off));
+        assert_eq!(Modes::NONE.digest(), digest_without_lod(&Modes::NONE));
+        for rep in [owner_report(), second_report()] {
+            let mut r = rep.clone();
+            r.limits.subgroup_supported_operations = vk::SubgroupFeatureFlags::empty();
+            let m = modes(&Offer::from_report(r), &owner_float());
+            assert_eq!(m.lod, [false; 3]);
+            assert_eq!(m.digest(), digest_without_lod(&m));
+        }
+        // The same offer is the same digest; every value of the three stage kinds is its own digest.
+        let mut seen = std::collections::BTreeSet::new();
+        for bits in 0..8u32 {
+            let m = Modes { lod: [bits & 1 != 0, bits & 2 != 0, bits & 4 != 0], ..on };
+            assert!(seen.insert(m.digest()), "{bits}");
+            assert_eq!(m.digest(), Modes { lod: m.lod, ..on }.digest());
+            assert_eq!(m.lod_offer().stages(), m.lod);
+        }
+        assert_eq!(seen.len(), 8);
+        // Each fact the offer rests on, taken away from a device that offers it, takes the stage kinds it decides.
+        let take = |f: &dyn Fn(&mut Report)| {
+            let mut r = Report::everything();
+            f(&mut r);
+            lod_stages(&r)
+        };
+        assert_eq!(take(&|r| r.limits.subgroup_supported_operations &= !vk::SubgroupFeatureFlags::BALLOT), [false; 3]);
+        assert_eq!(take(&|r| r.limits.subgroup_supported_operations &= !vk::SubgroupFeatureFlags::ARITHMETIC), [false; 3]);
+        assert_eq!(take(&|r| r.limits.subgroup_supported_operations &= !vk::SubgroupFeatureFlags::BASIC), [false; 3]);
+        assert_eq!(take(&|r| r.features.shader_int64 = false), [false; 3]);
+        assert_eq!(take(&|r| r.features.buffer_device_address = false), [false; 3]);
+        assert_eq!(take(&|r| r.features.vertex_pipeline_stores_and_atomics = false), [false, true, true]);
+        assert_eq!(take(&|r| r.features.fragment_stores_and_atomics = false), [true, false, true]);
+        assert_eq!(take(&|r| r.limits.subgroup_supported_stages &= !vk::ShaderStageFlags::VERTEX), [false, true, true]);
+        assert_eq!(take(&|r| r.limits.subgroup_supported_stages &= !vk::ShaderStageFlags::FRAGMENT), [true, false, true]);
+        assert_eq!(take(&|r| r.limits.subgroup_supported_stages &= !vk::ShaderStageFlags::COMPUTE), [true, true, false]);
+        // Nothing but the report decides it (no name, vendor, driver): the made-up report's ids change nothing.
+        let mut r = Report::everything();
+        r.name = "another".into();
+        r.pipeline_cache_uuid = [7; 16];
+        r.api_version = vk::make_api_version(0, 1, 4, 0);
+        assert_eq!(lod_stages(&r), lod_stages(&Report::everything()));
     }
 
     /// The device fact of the stencil export, on made-up reports both ways (owner G372): the extension listed offers it; a report without
@@ -829,7 +979,8 @@ mod tests {
                     h = h.wrapping_mul(0x0000_0100_0000_01b3);
                 }
             }
-            assert_eq!(m.digest_bits(), h);
+            // (The digest of the modes without the LOD offer, which adds its own words only where a stage kind is offered the feedback, and without the early and late and the pixel interlock offers, which add theirs only where offered.)
+            assert_eq!(Modes { lod: [false; 3], early_and_late: false, pixel_interlock: false, ..m }.digest_bits(), h);
         }
         // No device: Exact32 and the program's words are those of `translate`.
         assert_eq!(frame_of(rdna::translate::Stage::Fragment), SgFrame::Exact32);
@@ -1177,5 +1328,36 @@ mod tests {
             assert!(!std::thread::spawn(test_scope::no_device).join().unwrap());
         }
         assert!(!test_scope::no_device(), "the outer guard gives the process value back");
+    }
+
+    /// The device fact of the pixel interlock, on made-up reports both ways (owner G372, G391): offered (the extension and its feature)
+    /// declares it; the feature without the extension, the extension without the feature, or neither does not; the digest changes only where
+    /// it is offered; withheld by name it reads as a device that does not report it; no decision reads the device's name or version.
+    #[test]
+    fn the_pixel_interlock_follows_the_report_alone() {
+        let float = everything_float();
+        let offered = modes(&Offer::from_report(Report::everything()), &float);
+        assert!(offered.pixel_interlock);
+        let mut no_ext = Report::everything();
+        no_ext.extensions.remove("VK_EXT_fragment_shader_interlock");
+        let mut no_feature = Report::everything();
+        no_feature.features.fragment_shader_pixel_interlock = false;
+        for r in [no_ext, no_feature, Report::nothing()] {
+            assert!(!modes(&Offer::from_report(r), &float).pixel_interlock);
+        }
+        let mut r = Report::everything();
+        assert_eq!(withhold(&mut r, &["pixel_interlock".to_string()]), vec!["pixel_interlock".to_string()]);
+        let withheld = modes(&Offer::from_report(r), &float);
+        assert!(!withheld.pixel_interlock);
+        // Everything else is unchanged by it, and the digest is the one of the modes without the word.
+        assert_eq!(withheld, Modes { pixel_interlock: false, ..offered });
+        assert_ne!(withheld.digest(), offered.digest());
+        assert_eq!(Modes::NONE.digest_bits(), Modes { pixel_interlock: false, ..Modes::NONE }.digest_bits());
+        assert!(offered.rows().iter().any(|r| r.starts_with("mode pixel_interlock offered")));
+        assert!(withheld.rows().iter().any(|r| r.starts_with("mode pixel_interlock not offered")));
+        let mut named = Report::everything();
+        named.name = "another".into();
+        named.api_version = vk::make_api_version(0, 1, 4, 0);
+        assert_eq!(modes(&Offer::from_report(named), &float).pixel_interlock, offered.pixel_interlock);
     }
 }

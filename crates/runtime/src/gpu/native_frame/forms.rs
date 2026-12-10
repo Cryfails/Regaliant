@@ -428,6 +428,8 @@ pub(crate) mod tests {
             storage_images: Vec::new(),
             compare_samplers: Vec::new(),
             ps_early_tests: false,
+            ps_tests_declare: rdna::translate::TestsDeclare::Nothing,
+            ps_pops_interlock: false,
             denorm32_left: [false; 2],
             push: true,
             mrt: [None; 8],
@@ -456,7 +458,7 @@ pub(crate) mod tests {
         spec.mrt = mrt;
         let out = translate::translate(&insts, &plan, &spec).unwrap();
         let tr = Arc::new(super::super::stagedecode::translated(&insts, out, &plan, 0, 0, spec));
-        FormSource { code: Arc::new(Code { hash: 7, writes_memory: translate::writes_memory(&insts), words, insts }), tr }
+        FormSource { code: Arc::new(Code { hash: 7, writes_memory: translate::writes_memory(&insts), words, insts, mrtz_alpha: false }), tr }
     }
 
     fn source() -> FormSource {

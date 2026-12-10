@@ -76,10 +76,11 @@ pub mod lodfeed;
 pub mod sgframe;
 pub use sgframe::{translate_for_stage, translate_in_frame, SgFrame};
 /// The merged wave info (s3) the NGG vertex stage starts with (`mem::stage_inputs`): the native cover proof reads the program's EXEC set-up from it.
-pub use mem::NGG_WAVE_INFO;
+pub use mem::{mrtz_alpha, NGG_WAVE_INFO};
 #[cfg(any(test, feature = "swz-marks-unrolled"))]
 pub use mem::set_swz_marks_unrolled;
 pub mod native;
+pub mod posexport;
 pub mod semantic;
 mod waveor;
 mod wlane;
@@ -625,6 +626,49 @@ pub enum SampleMode {
 /// Bit 6 of COMPUTE_PGM_RSRC2 and of SPI_SHADER_PGM_RSRC2_{PS,VS,GS} (TRAP_PRESENT): a trap handler is enabled.
 pub const RSRC2_TRAP_PRESENT: u32 = 1 << 6;
 
+/// Bit 25 of SPI_SHADER_PGM_RSRC2_PS (LOAD_COLLISION_WAVEID, `sh-0023`): the wave's SGPRs carry the POPS collision wave id (RDNA 2 ISA
+/// 3.12.2, pixel shader SGPR initialisation: "POPS collision wave ID", enabled by SPI_SHADER_PGM_RSRC2_PS.load_collision).
+pub const RSRC2_LOAD_COLLISION_WAVEID: u32 = 1 << 25;
+/// Bit 26 of SPI_SHADER_PGM_RSRC2_PS (LOAD_INTRAWAVE_COLLISION, `sh-0024`): one more SGPR, `{16'b0, Intra-Wave Quad Overlap[15:0]}` (same table).
+pub const RSRC2_LOAD_INTRAWAVE_COLLISION: u32 = 1 << 26;
+/// The bits of a pixel stage's SPI_SHADER_PGM_RSRC2 the translation reads: [`Spec::cs_rsrc2`] of a pixel stage holds these and nothing else.
+pub const RSRC2_PS_BITS: u32 = RSRC2_TRAP_PRESENT | RSRC2_LOAD_COLLISION_WAVEID | RSRC2_LOAD_INTRAWAVE_COLLISION;
+
+/// The wave id of every pixel invocation as the primitive ordered pixel shading code reads it (bits 9:0 of the collision wave id SGPR, and what
+/// `src_pops_exiting_wave_id` reads, [`POPS_EXITING_WAVE_ID`]): 1. Mesa's POPS documentation (docs.mesa3d.org, drivers/amd/hw/pops, "Collision
+/// wave ID" and "Begin"): bits 9:0 are the current wave's id and bits 25:16 the newest overlapped wave's id; the wait loop is
+/// `while (!(src_pops_exiting_wave_id + remap > newest_overlapped_wave_id + remap))` with `remap = ~current_wave_id`, so it ends once the exiting
+/// wave id is newer than the newest overlapped one. The ordering that wait stands for is the Vulkan interlock's (`Spec::pops_interlock`: the whole
+/// program is one critical section, begun before the program's first instruction), so by the time the program's own code runs every older
+/// overlapping wave has left its section and this wave is the one that exits next: the exiting wave id IS the current wave id, and the newest
+/// overlapped wave id is the one before it (0). The loop, were it run, ends at once (exiting + remap = 0xFFFFFFFF > 0xFFFFFFFE = newest + remap).
+pub const POPS_WAVE_ID: u32 = 1;
+/// The collision wave id SGPR's value: `DidOverlap` (bit 31) 0, the packer id (bits 29:28) 0, the newest overlapped wave id (bits 25:16) 0 and the
+/// current wave id (bits 9:0) [`POPS_WAVE_ID`]. Mesa's POPS documentation: "The wait must not be performed if the 'did overlap' bit 31 is set to 0"
+/// and a wave whose bit is 0 "can skip all POPS logic" and run its section as ordinary unordered access: a program that guards its wait and its
+/// packer write on the bit (the documented begin sequence) runs neither, and the Vulkan interlock orders the section instead.
+pub const POPS_COLLISION_SGPR: u32 = POPS_WAVE_ID;
+/// The SGPRs of a pixel stage that hold the collision wave id and the intra-wave quad overlap word, as the wave's SGPR initialisation lays them
+/// out (RDNA 2 ISA 3.12.2, pixel shader: the user data, then {bc_optimize, prim_mask, lds_offset} (always one SGPR), then {ps_wave_id, ps_wave_index}
+/// when WAVE_CNT_EN (refused by the stage decode: never present), then the collision wave id when LOAD_COLLISION_WAVEID, then the quad overlap
+/// word when LOAD_INTRAWAVE_COLLISION: "only the enabled values are loaded, and they are packed into consecutive SGPRs"). `(None, None)` for a
+/// program that loads neither and for every other stage.
+pub fn ps_collision_sgprs(spec: &Spec) -> (Option<u32>, Option<u32>) {
+    if spec.stage != Stage::Fragment {
+        return (None, None);
+    }
+    let mut at = u32::from(spec.user_base) + u32::from(spec.user_sgprs) + 1;
+    let collision = (spec.cs_rsrc2 & RSRC2_LOAD_COLLISION_WAVEID != 0).then(|| {
+        at += 1;
+        at - 1
+    });
+    let intrawave = (spec.cs_rsrc2 & RSRC2_LOAD_INTRAWAVE_COLLISION != 0).then_some(at);
+    (collision, intrawave)
+}
+/// What `src_pops_exiting_wave_id` (scalar operand 239, RDNA 2 ISA 5.2 "Scalar ALU Operands": "Primitive Ordered Pixel Shading wave ID"; Mesa: "the
+/// wave that will exit the ordered section next") reads in a pixel stage: the current wave id ([`POPS_WAVE_ID`]), see there.
+pub const POPS_EXITING_WAVE_ID: u32 = POPS_WAVE_ID;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Spec {
     pub stage: Stage,
@@ -654,7 +698,7 @@ pub struct Spec {
     pub mrt: [MrtSpec; 8],
     pub cs_local_size: [u32; 3],
     /// COMPUTE_PGM_RSRC2 (TGID enables, TG size, TIDIG count, LDS size). A graphics stage carries only
-    /// [`RSRC2_TRAP_PRESENT`] of its SPI_SHADER_PGM_RSRC2 here (the other bits are not the translation's).
+    /// [`RSRC2_TRAP_PRESENT`] of its SPI_SHADER_PGM_RSRC2 here, a pixel stage also its two collision loads ([`RSRC2_PS_BITS`]; the other bits are not the translation's).
     pub cs_rsrc2: u32,
     pub resources: Vec<ResSpec>,
     /// Binding index of the first binding (stages share one descriptor set).
@@ -928,7 +972,8 @@ pub struct Spec {
     /// `LocalInvocationIndex` (see `T::lane_identity`): the guest's thread index in its group is
     /// `SubgroupId * 32 + SubgroupLocalInvocationId`, its 3D thread ids are cut from that index, the workgroup is declared
     /// as one row of the group's threads, and the pipeline must give 32-lane full subgroups. A group that is not a whole
-    /// number of 32-lane subgroups keeps the old numbering and any cross-lane operation in it is a warning (a refusal).
+    /// number of 32-lane subgroups keeps the old numbering and any cross-lane operation in it is a warning (a refusal), unless
+    /// the spec has `lane_pad`: then the group runs padded to whole subgroups and the numbering is the same one.
     pub lane_identity: bool,
     /// Pixel stage: the program's export of a stencil value (the Z export's stencil channel, `FragStencilRefEXT`) is left out of the
     /// module: no `StencilExportEXT` capability, no `SPV_EXT_shader_stencil_export` extension, no output and no `StencilRefReplacingEXT`.
@@ -939,6 +984,15 @@ pub struct Spec {
     /// False: the export is declared as the program writes it (the old core's translations, tests). Part of the spec's words and hash only
     /// when set.
     pub stencil_dropped: bool,
+    /// Compute, with `lane_identity`: the group's thread count is not a multiple of 32 and the group runs padded. The workgroup is
+    /// declared as one row of the thread count rounded up to the next multiple of 32 (`T::pad_threads`), so every 32-lane subgroup
+    /// is whole (Vulkan, VkPipelineShaderStageCreateFlagBits REQUIRE_FULL_SUBGROUPS: "subgroup sizes must be launched with all
+    /// invocations active", valid when the local size in X is a multiple of the required subgroup size 32), and the invocations
+    /// past the group start with their guest EXEC bit 0, as the last wave of a group starts with EXEC = the work-item valid mask
+    /// (RDNA 2 ISA, section 3.12.1, Table 6: EXEC "workitem valid mask. Indicates which workitems are valid for this wavefront").
+    /// The runtime sets it for a group whose translation needs subgroup operations (`Output::pad_needed`); a spec
+    /// without it is the words and the hash it always had. Part of the spec's words and hash only when set.
+    pub lane_pad: bool,
     /// Vertex stage: the device's `maxVertexInputAttributes`, for a stage that has vertex attributes past it. The stage declares input
     /// variables (`Input`) only at Locations below the limit and reads each attribute of a Location at or past it as a raw buffer by device
     /// address (`mem::native_formatted`, the raw route of `raw_access`): Vulkan, "Shader Input and Output Locations": "Each effective Location
@@ -960,14 +1014,26 @@ pub struct Spec {
     /// (the old core's translations, tests): the relative index wraps at 256 as it always did. Part of the spec's words and hash only
     /// when set.
     pub vgprs: Option<crate::vgprs::Allocation>,
-    /// The pixel stage's input words (`PsWords`): the position corner and the wrapped interpolant channels. Part of the spec's words and
-    /// hash only when not the default.
-    pub ps_words: PsWords,
     /// What the pixel stage declares about where the depth and stencil tests run against it beyond the game's DEPTH_BEFORE_SHADER (which
     /// is `early_tests`): the case of a program that writes memory under a Z_ORDER that tests early and late (`TestsDeclare`, decided by the
     /// runtime from DB_SHADER_CONTROL, the program and the device's offer). `Nothing` for every other program, whatever it holds. Part of
     /// the spec's words and hash only when set, so a program that declares differently has another store key.
     pub tests_declare: TestsDeclare,
+    /// Pixel stage: the draw is primitive ordered (DB_SHADER_CONTROL.PRIMITIVE_ORDERED_PIXEL_SHADER, POPS) and the device offers
+    /// `fragmentShaderPixelInterlock` (`offer_modes::Modes::pixel_interlock`): the module declares `PixelInterlockOrderedEXT`, begins the
+    /// invocation interlock at the start of the entry function and ends it on every path that leaves it (the returns and the kill of an
+    /// inactive lane's valid-mask export), so Vulkan orders the whole program against the invocations that cover the same pixel and come
+    /// later or earlier in rasterization order (Vulkan, Fragment Operations, Interlocked Operations). Part of the spec's words and hash only
+    /// when set (cgshdpsorderjoin).
+    pub pops_interlock: bool,
+    /// The pixel stage's input words (`PsWords`): the position corner and the wrapped interpolant channels. Part of the spec's words and
+    /// hash only when not the default.
+    pub ps_words: PsWords,
+    /// Vertex stage: the layout of the position exports after POS0 (`posexport`): PA_CL_VS_OUT_CNTL under `posexport::MASK`. The
+    /// exports to POS1 to POS3 land in the built-ins the word names (point size, layer, viewport index, clip and cull distances); None:
+    /// no layout is known and such an export is the named refusal `export_pos_channels_undefined`. A program that exports nothing after POS0
+    /// has None (`posexport::spec_word`), so its translation is the same for every word. Part of the spec's words and hash only when set.
+    pub vs_out: Option<u32>,
 }
 
 /// The execution mode a pixel stage declares for its depth and stencil tests beyond `Spec::early_tests` (`Spec::tests_declare`).
@@ -1185,6 +1251,9 @@ impl std::hash::Hash for Spec {
         if self.stencil_dropped {
             0x5354_4452u32.hash(state);
         }
+        if self.lane_pad {
+            0x4C50_4144u32.hash(state);
+        }
         if let Some(n) = self.vertex_input_limit {
             0x5649_4C4Du32.hash(state);
             n.hash(state);
@@ -1197,17 +1266,24 @@ impl std::hash::Hash for Spec {
             0x5647_5052u32.hash(state);
             a.hash(state);
         }
+        if self.tests_declare != TestsDeclare::Nothing {
+            0x5444_434Cu32.hash(state);
+            self.tests_declare.hash(state);
+        }
+        if self.pops_interlock {
+            0x504F_5053u32.hash(state);
+        }
         if !self.ps_words.is_default() {
             0x5053_5744u32.hash(state);
             self.ps_words.hash(state);
         }
+        if let Some(w) = self.vs_out {
+            0x5653_4F54u32.hash(state);
+            w.hash(state);
+        }
         if self.sample_mode != SampleMode::Single {
             0x5341_4D50u32.hash(state);
             self.sample_mode.hash(state);
-        }
-        if self.tests_declare != TestsDeclare::Nothing {
-            0x5444_434Cu32.hash(state);
-            self.tests_declare.hash(state);
         }
         if let Some((t, tag)) = self.outlier {
             0x4F55_544Cu32.hash(state);
@@ -1338,7 +1414,7 @@ pub const LOD_STATS_DWORDS: u32 = 256 + 256 * LOD_COUNT_SLOTS;
 /// LOD_HDW_CNT_EN) in bit 31, the counter bank (word 6 bits 0..7) in
 /// bits 0..7. The old layout (`!Spec::bindless`) holds the T#'s base level
 /// in bits 8..11; the fixed layout's feedback (`lodfeed::info_word`) holds
-/// the view's level count minus one there and its minimum LOD in bits 12..23.
+/// the view's level count minus one there, its minimum LOD in bits 12..23 and the T#'s base level in bits 24..27.
 pub const LOD_INFO_ENABLED: u32 = 1 << 31;
 
 /// Dword offset of the device address (low, high dword; 0: none) of the frame's LOD feedback buffer in the SGPR data of a fixed-layout
@@ -1520,6 +1596,12 @@ pub struct Output {
     /// How each `v_readfirstlane_b32` was translated, by pc (see [`FirstLane`]). Filled by a fresh translation; a
     /// translation read back from the translation cache (`trcache`) does not carry it, so it is empty there.
     pub first_lane: Vec<(u32, FirstLane)>,
+    /// A compute group of lane identity whose thread count is not a multiple of 32, translated without `Spec::lane_pad`, whose program
+    /// uses subgroup operations: it is not proven unpadded (the warning says so), and translated with `lane_pad` it is.
+    pub pad_needed: bool,
+    /// The invocations a padded group (`Spec::lane_pad`) has past its threads: the thread count rounded up to a multiple of 32, minus
+    /// the thread count. 0: not padded.
+    pub group_padded_lanes: u32,
 }
 
 /// How the translation of a `v_readfirstlane_b32` reads the wave's first active lane.
@@ -2318,10 +2400,18 @@ pub(crate) struct T<'a> {
     pub out_mrt_split: HashMap<u32, [(Word, Word); 3]>,
     /// The colour slots the program exports (`mrt_exports`) and their first Locations (`mrt_locations`).
     pub mrt_at: [u32; 8],
-    /// The stage's ClipDistance output (`Spec::clip_planes`).
+    /// The stage's ClipDistance output (`Spec::clip_planes` and the clip distances of `Spec::vs_out`).
     pub clip_var: Option<Word>,
-    /// The stage's PointSize output (`Spec::clip_planes`: the draw's control dword carries the size).
-    pub point_var: Option<Word>,
+    /// The stage's CullDistance, PointSize, Layer and ViewportIndex outputs (`Spec::vs_out`, `posexport`), made at their first export. The one
+    /// `PointSize` variable has one writer: the program's export where PA_CL_VS_OUT_CNTL.USE_VTX_POINT_SIZE is set, else the draw's size
+    /// (`Spec::clip_planes`, `mem::point_size`).
+    pub cull_var: Option<Word>,
+    pub out_psize: Option<Word>,
+    pub out_layer: Option<Word>,
+    pub out_viewport: Option<Word>,
+    /// The outputs of `Spec::vs_out` an export wrote (`mem::Seen`): the end of the translation names one the layout enables and no
+    /// export wrote.
+    pub pos_seen: u32,
     pub out_depth: Option<Word>,
     /// The fragment's stencil reference (`FragStencilRefEXT`) and sample mask (`SampleMask`) outputs: an export to the Z target.
     pub out_stencil: Option<Word>,
@@ -2424,8 +2514,8 @@ pub(crate) struct T<'a> {
     /// Its frame is `frame` (`SgFrame::for_size`, or the caller's own where the size was not told); a size the frame refuses is named
     /// once, by `frame_site`.
     pub subgroup_lanes: u32,
-    /// Lane identity by construction (`Spec::lane_identity`, compute, a group of a whole number of 32-lane subgroups, not
-    /// subgroup waves). The guest's thread index in the group, and so its lane in its wave and its thread ids, are made
+    /// Lane identity by construction (`Spec::lane_identity`, compute, a group of a whole number of 32-lane subgroups, or a group that is
+    /// not one and runs padded to whole ones, `Spec::lane_pad`; not subgroup waves). The guest's thread index in the group, and so its lane in its wave and its thread ids, are made
     /// from `SubgroupId` and `SubgroupLocalInvocationId` only, the workgroup is declared as one row (`LocalSize`
     /// [threads, 1, 1]) and the runtime creates the pipeline with 32-lane full subgroups. Vulkan spec, built-in
     /// variables: SubgroupId is the "index of the subgroup within the local workgroup", in [0, NumSubgroups-1];
@@ -2436,13 +2526,18 @@ pub(crate) struct T<'a> {
     /// 31, every Vulkan subgroup operation (ballot, shuffle) acts on one guest half-wave or wave32, and no relation
     /// between LocalInvocationIndex and SubgroupLocalInvocationId is assumed.
     pub identity: bool,
-    /// `Spec::lane_identity` with a group that is not a whole number of 32-lane subgroups: Vulkan does not say which
-    /// invocations such a group's partial subgroup holds, so any subgroup operation in the translation is a warning
-    /// (a refusal in the native store).
+    /// `Spec::lane_identity` with a group that is not a whole number of 32-lane subgroups, and no `Spec::lane_pad`: Vulkan does not
+    /// say which invocations such a group's partial subgroup holds, so any subgroup operation in the translation is a warning
+    /// (a refusal in the native store) and the output says the group needs padding (`Output::pad_needed`).
     pub identity_unproven: bool,
     /// What the translation does about the stage's subgroup size (`sgframe`): `Exact32` is the 32-lane subgroup as the translator
     /// always assumed. Not part of the `Spec` (the runtime's modes decide it per device and are in every store's key).
     pub frame: SgFrame,
+    /// `Spec::lane_pad` (with `identity`): the invocations the workgroup is declared with, the group's thread count rounded up to
+    /// the next multiple of 32. The invocations from the thread count up have guest EXEC bit 0 (`T::entry_exec`); they run the
+    /// control flow, so barriers and subgroup operations see whole subgroups, and nothing is written for them while their bit is
+    /// off. Their thread ids are cut from the same index and lie past the group. 0: the group is not padded.
+    pub pad_threads: u32,
     /// [`FORMAT_RT`] buffers: [`rt_format_entry`]'s table (a private array
     /// of 128 entries, made when the spec has such a buffer), and the
     /// instruction's V# word 3 while a typed access is translated.
@@ -2862,6 +2957,9 @@ impl<'a> T<'a> {
             246 => self.u(4.0f32.to_bits()),
             247 => self.u((-4.0f32).to_bits()),
             248 => self.u(0x3E22_F983), // 1 / (2 * pi)
+            // `src_pops_exiting_wave_id` in a pixel stage: the wave that exits the ordered section next, which under the pixel interlock is this one
+            // (`POPS_EXITING_WAVE_ID`); the volatile read of the game's wait loop ends it at once. Every other stage refuses it by name below.
+            crate::OP_POPS_EXITING_WAVE_ID if self.spec.stage == Stage::Fragment => self.u(POPS_EXITING_WAVE_ID),
             crate::OP_VCCZ | crate::OP_EXECZ => {
                 let r = if op == crate::OP_VCCZ { crate::OP_VCC_LO } else { crate::OP_EXEC_LO } as u32;
                 let lo = self.sreg(r)?;
@@ -3359,7 +3457,34 @@ impl<'a> T<'a> {
     /// [`crate::uniform`]) exchanges values through workgroup memory between
     /// barriers; elsewhere wave64 reads stay within the 32-lane subgroup
     /// (reported).
+    ///
+    /// A lane of the group's last wave that has no work-item (a group that is not a whole number of waves) has no register value the
+    /// ISA gives (section 12.12, V_READLANE_B32 reads "VMEM[S0_ADDR][lane]" and "Ignores exec mask"; section 3.12.1, Table 6: only the
+    /// work-items the EXEC valid mask names exist). A read of one by a lane select the code does not fix (an SGPR) returns 0, the value
+    /// a source lane that is off reads with FI 0 (section 6.9, DPP), and the exchange's workgroup array is sized for the whole last wave.
+    /// Cost: where the group is not a whole number of waves and the lane is not an inline constant, one and, one add, one compare and
+    /// one select per read; none otherwise.
     pub fn wave_read(&mut self, ins: &Inst, v: Word, lane: Word) -> R<Word> {
+        let r = self.wave_read_lane(ins, v, lane)?;
+        let threads: u32 = self.spec.cs_local_size.iter().map(|&x| x.max(1)).product();
+        let wave: u32 = if self.spec.wave64 { 64 } else { 32 };
+        let Some(li) = self.local_index else { return Ok(r) };
+        if self.spec.stage != Stage::Compute || self.sg_waves || threads % wave == 0 || ins.const_lane_op().is_some() {
+            return Ok(r);
+        }
+        let u = self.t.u32;
+        let km = self.u(wave - 1);
+        let sel = e(self.b.bitwise_and(u, None, lane, km))?;
+        let kb = self.u(!(wave - 1));
+        let base = e(self.b.bitwise_and(u, None, li, kb))?;
+        let src = e(self.b.i_add(u, None, base, sel))?;
+        let kt = self.u(threads);
+        let exists = e(self.b.u_less_than(self.t.bool_, None, src, kt))?;
+        let z = self.u(0);
+        e(self.b.select(u, None, exists, r, z))
+    }
+
+    fn wave_read_lane(&mut self, ins: &Inst, v: Word, lane: Word) -> R<Word> {
         let u = self.t.u32;
         self.frame_site(ins.pc, "a lane read");
         // A wide subgroup holds the whole guest wave as a window (`sgframe`): lane S1 % wave size of this invocation's window, one
@@ -3381,7 +3506,8 @@ impl<'a> T<'a> {
         let xchg = match self.xchg {
             Some(x) => x,
             None => {
-                let n = self.spec.cs_local_size.iter().map(|&x| x.max(1)).product::<u32>().max(64);
+                // Every lane of every wave of the group, the last wave's absent lanes included (a read of one is masked in `wave_read`).
+                let n = self.spec.cs_local_size.iter().map(|&x| x.max(1)).product::<u32>().next_multiple_of(64);
                 let len = self.u(n);
                 let arr = self.b.type_array(u, len);
                 let pt = self.b.type_pointer(None, StorageClass::Workgroup, arr);
@@ -3415,7 +3541,7 @@ impl<'a> T<'a> {
         // A group of one thread (`Spec::lane_identity`): its wave has the one lane, lane 0, which is this invocation whatever
         // its EXEC bit is ("Lane# = 0 if exec is zero", guide 12.8), so the value is its own. No subgroup operation: Vulkan does not
         // say which SubgroupLocalInvocationId a lone invocation has.
-        if self.spec.lane_identity && self.spec.stage == Stage::Compute && !self.sg_waves && self.spec.cs_local_size.iter().all(|&x| x.max(1) == 1) {
+        if self.spec.lane_identity && self.spec.stage == Stage::Compute && !self.sg_waves && self.pad_threads == 0 && self.spec.cs_local_size.iter().all(|&x| x.max(1) == 1) {
             self.first_lane.push((ins.pc, FirstLane::OneSubgroup));
             return Ok(v);
         }
@@ -4311,6 +4437,26 @@ fn block_starts(code: &[Inst]) -> BTreeSet<u32> {
     s
 }
 
+/// Begins the invocation interlock of a primitive-ordered pixel program (`Spec::pops_interlock`): the first instruction of the entry
+/// function's body, before any program instruction, so every invocation that runs executes it exactly once (the SPIR-V extension's rule:
+/// "dynamically execute each of OpBeginInvocationInterlockEXT and OpEndInvocationInterlockEXT, in that program order, exactly once").
+/// Nothing for any other module. One instruction per module.
+fn pops_begin(tr: &mut T) -> R<()> {
+    if tr.spec.stage == Stage::Fragment && tr.spec.pops_interlock {
+        ok(tr.b.begin_invocation_interlock_ext())?;
+    }
+    Ok(())
+}
+
+/// Ends it on every path that leaves the entry function: before each return and before the kill of an inactive lane's valid-mask export
+/// (`mem::export`), so the second instruction too runs exactly once whatever the path. One instruction per such path.
+pub(crate) fn pops_end(tr: &mut T) -> R<()> {
+    if tr.spec.stage == Stage::Fragment && tr.spec.pops_interlock {
+        ok(tr.b.end_invocation_interlock_ext())?;
+    }
+    Ok(())
+}
+
 pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     translate_with(code, plan, spec, SgFrame::Exact32, 0)
 }
@@ -4449,6 +4595,11 @@ pub(crate) fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgF
     let bary_io = if spec.bary_gs && !spec.barycentric && !pv_locs.is_empty() { bary_gs_io(code, spec, &pv_locs) } else { None };
     // (Too few free locations for the geometry shader: vertex 0's values.)
     let pv_locs = if spec.barycentric || bary_io.is_some() { pv_locs } else { BTreeSet::new() };
+    // The threads of the group (a compute stage): the lane identity and the padding below are by it.
+    let group_threads: u64 = spec.cs_local_size.iter().map(|&x| u64::from(x.max(1))).product();
+    let lanes = u64::from(frame.lanes());
+    let partial = group_threads % lanes != 0;
+    let lane_identity = spec.lane_identity && spec.stage == Stage::Compute && !sg_waves;
     let mut tr = T {
         b,
         t,
@@ -4490,7 +4641,11 @@ pub(crate) fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgF
         out_mrt_split: HashMap::default(),
         mrt_at: mrt_locations(&spec.mrt, mrt_exports(code)),
         clip_var: None,
-        point_var: None,
+        cull_var: None,
+        out_psize: None,
+        out_layer: None,
+        out_viewport: None,
+        pos_seen: 0,
         out_depth: None,
         out_stencil: None,
         stencil_dropped: false,
@@ -4560,10 +4715,11 @@ pub(crate) fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgF
         in_locs: 0,
         wave_masks,
         sg_waves,
-        identity: spec.lane_identity && spec.stage == Stage::Compute && !sg_waves && spec.cs_local_size.iter().map(|&x| u64::from(x.max(1))).product::<u64>() % u64::from(frame.lanes()) == 0,
-        identity_unproven: spec.lane_identity && spec.stage == Stage::Compute && !sg_waves && spec.cs_local_size.iter().map(|&x| u64::from(x.max(1))).product::<u64>() % u64::from(frame.lanes()) != 0,
+        identity: lane_identity && (!partial || spec.lane_pad),
+        identity_unproven: lane_identity && partial && !spec.lane_pad,
         frame,
         subgroup_lanes,
+        pad_threads: if lane_identity && spec.lane_pad && partial { group_threads.next_multiple_of(lanes) as u32 } else { 0 },
         complete: if wave_masks { crate::wavemask::complete_masks(code, spec.wave64) } else { Default::default() },
         own_bit: None,
         warnings: Vec::new(),
@@ -4957,7 +5113,7 @@ pub(crate) fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgF
     // Lockstep mode (see the module documentation).
     tr.lockstep = lockstep;
     if spec.known_active && !tr.lockstep && !tr.wave_masks && !spec.lane_votes {
-        tr.known_active = active::known_active(code, spec.wave64, &tr.sg);
+        tr.known_active = active::known_active(code, spec.wave64, &tr.sg, tr.pad_threads == 0);
     }
     if tr.lockstep {
         // (Subgroup waves vote nowhere: no workgroup memory.)
@@ -5344,6 +5500,7 @@ pub(crate) fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgF
     }
 
     // Body.
+    pops_begin(&mut tr)?;
     let starts = block_starts(code);
     if starts.len() == 1 {
         for ins in code {
@@ -5352,6 +5509,7 @@ pub(crate) fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgF
             }
             translate_inst(&mut tr, ins)?;
         }
+        pops_end(&mut tr)?;
         ok(tr.b.ret())?;
     } else {
         match loop_ranges(code, &starts) {
@@ -5361,6 +5519,8 @@ pub(crate) fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgF
     }
     ok(tr.b.end_function())?;
     tr.place_sgpr_hoist()?;
+    // An output the position layout enables that no export wrote is a named refusal (`posexport`).
+    posexport::finish(&mut tr);
 
     let model = match spec.stage {
         Stage::Vertex => ExecutionModel::Vertex,
@@ -5398,9 +5558,32 @@ pub(crate) fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgF
             if spec.tests_declare != TestsDeclare::Nothing && (tr.out_depth.is_some() || tr.out_stencil.is_some() || tr.stencil_dropped) {
                 return Err(TESTS_DECLARE_WITH_DEPTH_EXPORT.into());
             }
+            // A depth or stencil export under the game's DEPTH_BEFORE_SHADER keeps the early tests (cgshdpsorderjoin): radeonsi
+            // `si_state_shaders.cpp`, the table above the DB_SHADER_CONTROL setup: "In cases 3 and 4, HW will force Z_ORDER to EarlyZ
+            // regardless of what's set in the register", so the console tests early against the rasterized depth and stencil and the
+            // export reaches no test. Vulkan, Fragment Operations: with EarlyFragmentTests the tests "are performed before fragment
+            // shading"; Depth Replacement and Stencil Reference Replacement are fragment shading operations and apply "after the
+            // fragment shader" to the tests that follow it, which with early tests there are none. What the export still does is
+            // what Vulkan's Depth Attachment Writes says: the sample's depth value (the replaced one) is what a passed depth write
+            // stores. Only the game's own bit keeps them: `early_ok` is a title-state hint for programs with no export, and a declared
+            // order (`tests_declare`) with an export is refused above.
+            // A stencil export the spec left out of the module (`Spec::stencil_dropped`) is still an export of the program.
+            let exports = tr.out_depth.is_some() || tr.out_stencil.is_some() || tr.stencil_dropped;
             if tr.out_depth.is_some() {
                 tr.b.execution_mode(func, ExecutionMode::DepthReplacing, []);
-            } else if tr.out_stencil.is_none() && !tr.stencil_dropped && (spec.early_tests || spec.tests_declare == TestsDeclare::EarlyFragmentTests || (spec.early_ok && !writes_memory(code))) {
+            }
+            // Primitive ordered pixel shading where the device offers the pixel interlock (`Spec::pops_interlock`): Vulkan's fragment
+            // shader interlock, SPV_EXT_fragment_shader_interlock with its capability and execution mode (token names from the registry).
+            if spec.pops_interlock {
+                tr.b.capability(spirv::Capability::FragmentShaderPixelInterlockEXT);
+                tr.b.extension("SPV_EXT_fragment_shader_interlock");
+                tr.b.execution_mode(func, ExecutionMode::PixelInterlockOrderedEXT, []);
+            }
+            if exports {
+                if spec.early_tests {
+                    tr.b.execution_mode(func, ExecutionMode::EarlyFragmentTests, []);
+                }
+            } else if spec.early_tests || spec.tests_declare == TestsDeclare::EarlyFragmentTests || (spec.early_ok && !writes_memory(code)) {
                 tr.b.execution_mode(func, ExecutionMode::EarlyFragmentTests, []);
             } else if spec.tests_declare == TestsDeclare::EarlyAndLateFragmentTests {
                 // SPV_AMD_shader_early_and_late_fragment_tests: the extension names the mode, which needs no capability.
@@ -5410,18 +5593,32 @@ pub(crate) fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgF
         }
         Stage::Compute => {
             let l = spec.cs_local_size;
-            let size = if tr.identity { [l.iter().map(|&x| x.max(1)).product::<u32>(), 1, 1] } else { [l[0].max(1), l[1].max(1), l[2].max(1)] };
+            // The guest's group is one Vulkan workgroup. With lane identity its threads are one row; a padded group's row is the
+            // thread count rounded up to whole 32-lane subgroups (`Spec::lane_pad`).
+            let size = if tr.pad_threads != 0 {
+                [tr.pad_threads, 1, 1]
+            } else if tr.identity {
+                [l.iter().map(|&x| x.max(1)).product::<u32>(), 1, 1]
+            } else {
+                [l[0].max(1), l[1].max(1), l[2].max(1)]
+            };
             tr.b.execution_mode(func, ExecutionMode::LocalSize, size);
         }
         Stage::Vertex => {}
     }
-    if tr.identity_unproven && tr.uses_subgroup_ops() {
+    // A group that is not a whole number of 32-lane subgroups, with no padding (`Spec::lane_pad`): Vulkan does not say which invocations
+    // its partial subgroup holds. A program of it that uses subgroup operations is not proven that way: it is said to need the padding (the
+    // runtime translates it again with `lane_pad`, where the subgroups are whole), and a caller that does not pad gets the warning. A
+    // program with no subgroup operation (a lane read by the workgroup exchange included) is as it was.
+    let pad_needed = tr.identity_unproven && tr.uses_subgroup_ops();
+    if pad_needed {
         tr.warn(format!(
             "lane identity: a group of {} threads is not a whole number of {}-lane subgroups, and Vulkan does not say which invocations its partial subgroup holds: subgroup operations here are not proven",
             spec.cs_local_size.iter().map(|&x| u64::from(x.max(1))).product::<u64>(),
             frame.lanes()
         ));
     }
+    let group_padded_lanes = if tr.pad_threads != 0 { tr.pad_threads - spec.cs_local_size.iter().map(|&x| x.max(1)).product::<u32>() } else { 0 };
     // The refusal function's subgroup operations (an elected lane, a broadcast, an OR over the lanes that name a refusal together) are correct
     // for any set of lanes, so a partial subgroup does not make them unproven: declared after the check above, which is of the program's own.
     if tr.ring_caps {
@@ -5442,7 +5639,7 @@ pub(crate) fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgF
             return Err(format!("layout_fixed_unsupported:{:?}", b.kind));
         }
     }
-    Ok(Output { spirv, bindings: tr.bindings, params: tr.params, mrt_mask: tr.mrt_mask, param_mask, writes_depth: tr.out_depth.is_some(), warnings: tr.warnings, sgpr_pc, batched, masked_skips: tr.masked_skips, lockstep: tr.lockstep, wave_masks: tr.wave_masks, sg_waves: tr.sg_waves, sg_appends: tr.sg.leaders.len() as u32, known_active: tr.known_active.len() as u32, unchecked_res: tr.unchecked_res, in_mask: tr.in_locs, bary_gs: tr.bary_io, first_lane: tr.first_lane })
+    Ok(Output { spirv, bindings: tr.bindings, params: tr.params, mrt_mask: tr.mrt_mask, param_mask, writes_depth: tr.out_depth.is_some(), warnings: tr.warnings, sgpr_pc, batched, masked_skips: tr.masked_skips, lockstep: tr.lockstep, wave_masks: tr.wave_masks, sg_waves: tr.sg_waves, sg_appends: tr.sg.leaders.len() as u32, known_active: tr.known_active.len() as u32, unchecked_res: tr.unchecked_res, in_mask: tr.in_locs, bary_gs: tr.bary_io, first_lane: tr.first_lane, pad_needed, group_padded_lanes })
 }
 
 /// Wave-mask mode for the shader at `addr` (diagnosis: `DS_WAVEMASK=0`
@@ -5973,6 +6170,7 @@ fn emit_structured(tr: &mut T, code: &[Inst], starts: &BTreeSet<u32>, loops: &[(
     let starts_vec: Vec<u32> = starts.iter().copied().collect();
     emit_range(tr, code, &starts_vec, loops, 0, starts_vec.len(), None)?;
     emit_watchdog_record(tr)?;
+    pops_end(tr)?;
     ok(tr.b.ret())?;
     Ok(())
 }
@@ -6415,6 +6613,7 @@ fn emit_dispatch_loop(tr: &mut T, code: &[Inst], starts: &BTreeSet<u32>) -> R<()
         e(tr.b.begin_block(Some(ox)))?;
     }
     emit_watchdog_record(tr)?;
+    pops_end(tr)?;
     ok(tr.b.ret())?;
     Ok(())
 }
@@ -6583,6 +6782,27 @@ fn translate_one(tr: &mut T, ins: &Inst) -> R<()> {
 /// batched programs' address variants, LOD-statistics variants or every buffer-format mix, and a
 /// store the compute step made again left ~330 compute pipelines to first sessions). Both take
 /// every field by name: a field added to `Spec` fails to compile here until it is written too.
+/// The version token that starts a spec's words (`Spec::to_words`, read by `Spec::from_words`, part of every stored stage's key through its
+/// words). `s1` (the words of a build before the spec words were joined: flags up to bit 35, trailing words `o a m g`) is not read: its `g`
+/// word was `g<small>.<large>` (the two granule readings of the VGPRS field, `large` twice `small`), and the same text now reads
+/// `g<encoded>.<allocated>` (the encoded count and the count rounded up to the allocation granule), so an old word read with the new meaning
+/// would give a program an allocation it does not have. `s2`: the flags `stencil_dropped` bit 36, `lane_pad` bit 37 and `pops_interlock`
+/// bit 38 and the trailing words `o a m g t p v` in that one order. A word of another token is `None` (a named "can't decode spec" at the
+/// store), never read by the other grammar. Bump it whenever a word changes meaning or position.
+pub const WORDS_TOKEN: &str = "s2";
+
+/// The name a stored or learned spec whose words start with another version token is counted and skipped under (`words_other_token`): never
+/// read with this grammar, never an error of the build, the preload or the boot; the entry is made again under `WORDS_TOKEN`.
+pub const OLD_TOKEN_NAME: &str = "spec_words_old_token";
+
+/// The version token of `words` when it has the form of one (`s` and digits, as `WORDS_TOKEN` has) and is not `WORDS_TOKEN`, so the words of
+/// another grammar (`s1`) are told from text that is no spec words at all (None). Reads the first word only.
+pub fn words_other_token(words: &str) -> Option<&str> {
+    let token = words.split_whitespace().next()?;
+    let digits = token.strip_prefix('s')?;
+    (token != WORDS_TOKEN && !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then_some(token)
+}
+
 impl Spec {
     /// The spec with no write-back marks: the written-bit map and every variant of it off. A native engine's stage
     /// translation is of this form by construction (the map is the old core's way of writing GPU results back to guest
@@ -6663,11 +6883,14 @@ impl Spec {
             out_semantics,
             lane_identity,
             stencil_dropped,
+            lane_pad,
             vertex_input_limit,
             float_mode,
             vgprs,
-            ps_words,
             tests_declare,
+            pops_interlock,
+            ps_words,
+            vs_out,
         } = self;
         let flags = [
             *wave64,
@@ -6707,11 +6930,13 @@ impl Spec {
             *clip_planes,
             *lane_identity,
             *stencil_dropped,
+            *lane_pad,
+            *pops_interlock,
         ];
         let mask: u64 = flags.iter().enumerate().fold(0, |m, (i, &f)| m | (f as u64) << i);
         let opt = |o: Option<String>| o.unwrap_or_else(|| "-".into());
         let mut w: Vec<String> = vec![
-            "s1".into(),
+            WORDS_TOKEN.into(),
             match stage {
                 Stage::Vertex => "v",
                 Stage::Fragment => "f",
@@ -6785,6 +7010,9 @@ impl Spec {
         if let Some(a) = vgprs {
             w.push(format!("g{}.{}", a.encoded, a.allocated));
         }
+        if let Some(c) = tests_declare.code() {
+            w.push(format!("t{c}"));
+        }
         if !ps_words.is_default() {
             let cyl = if ps_words.cyl_wrap.iter().all(|&m| m == 0) { "-".to_string() } else { ps_words.cyl_wrap.iter().map(|m| format!("{m:x}")).collect() };
             // The first digit is the flags: bit 0 POS_FLOAT_ULC, bit 1 FRONT_FACE_ALL_BITS (a word of an earlier form has 0 or 1).
@@ -6796,15 +7024,15 @@ impl Spec {
             SampleMode::Multi => w.push("r1".into()),
             SampleMode::PerSample => w.push("r2".into()),
         }
-        if let Some(c) = tests_declare.code() {
-            w.push(format!("t{c}"));
+        if let Some(v) = vs_out {
+            w.push(format!("v{v:x}"));
         }
         w.join(" ")
     }
 
     pub fn from_words(line: &str) -> Option<Spec> {
         let mut t = line.split_whitespace();
-        if t.next()? != "s1" {
+        if t.next()? != WORDS_TOKEN {
             return None;
         }
         let stage = match t.next()? {
@@ -6972,6 +7200,11 @@ impl Spec {
             vgprs = Some(a);
             rest = t.next();
         }
+        let mut tests_declare = TestsDeclare::Nothing;
+        if let Some(w) = rest.and_then(|w| w.strip_prefix('t')) {
+            tests_declare = TestsDeclare::of_code(w.parse().ok()?)?;
+            rest = t.next();
+        }
         let mut ps_words = PsWords::default();
         if let Some(w) = rest.and_then(|w| w.strip_prefix('p')) {
             let (ulc, cyl) = w.split_once('.')?;
@@ -7005,9 +7238,9 @@ impl Spec {
             }
             _ => {}
         }
-        let mut tests_declare = TestsDeclare::Nothing;
-        if let Some(w) = rest.and_then(|w| w.strip_prefix('t')) {
-            tests_declare = TestsDeclare::of_code(w.parse().ok()?)?;
+        let mut vs_out = None;
+        if let Some(w) = rest.and_then(|w| w.strip_prefix('v')) {
+            vs_out = Some(u32::from_str_radix(w, 16).ok()?);
             rest = t.next();
         }
         if rest.is_some() {
@@ -7072,14 +7305,23 @@ impl Spec {
             out_semantics,
             lane_identity: f(35),
             stencil_dropped: f(36),
+            lane_pad: f(37),
             vertex_input_limit,
             float_mode,
             vgprs,
-            ps_words,
             tests_declare,
+            pops_interlock: f(38),
+            ps_words,
+            vs_out,
         })
     }
 }
+
+#[cfg(test)]
+mod pad_tests;
+
+#[cfg(test)]
+mod spec_bits_tests;
 
 #[cfg(test)]
 mod tests {
@@ -7212,6 +7454,7 @@ mod tests {
         s.outlier = Some((11, 0xabc));
         s.pkrtz_rtz = true;
         s.lane_identity = b();
+        s.lane_pad = b();
         s.bindless = true;
         s.out_semantics = vec![(1, 4), (2, 9)];
         s.vertex_input_limit = Some(32);
@@ -7236,7 +7479,7 @@ mod tests {
         // The defaults too, and every flag on in turn (the mask's bits stay apart).
         let d = cs_spec([8, 8, 1]);
         assert_eq!(Spec::from_words(&d.to_words()).as_ref(), Some(&d));
-        assert!(Spec::from_words("s1 c 2").is_none());
+        assert!(Spec::from_words("s2 c 2").is_none());
         assert!(Spec::from_words(&format!("{w} extra")).is_none());
     }
 
@@ -7712,11 +7955,14 @@ mod tests {
             out_semantics: Vec::new(),
             lane_identity: false,
             stencil_dropped: false,
+            lane_pad: false,
             vertex_input_limit: None,
             float_mode: None,
             vgprs: None,
-            ps_words: PsWords::default(),
             tests_declare: TestsDeclare::Nothing,
+            pops_interlock: false,
+            ps_words: PsWords::default(),
+            vs_out: None,
         }
     }
 
@@ -9262,6 +9508,290 @@ mod tests {
         }
     }
 
+    /// A depth or stencil export under the game's DEPTH_BEFORE_SHADER (`Spec::early_tests`) keeps `EarlyFragmentTests` beside `DepthReplacing` and
+    /// `StencilRefReplacingEXT` (cgshdpsorderjoin); without the game's bit an export still declares no early tests, whatever the title's state hint
+    /// (`early_ok`) says; a program with no export is as it was.
+    #[test]
+    fn an_export_under_the_games_early_tests_keeps_them() {
+        // (SPIR-V execution modes: EarlyFragmentTests 9, DepthReplacing 12, StencilRefReplacingEXT 5027.)
+        let depth = crate::decode_program(&[0xF8000081, 0x00000000, 0xbf810000]).unwrap();
+        let stencil = crate::decode_program(&[0xF8000082, 0x00000000, 0xbf810000]).unwrap();
+        let both = crate::decode_program(&[0xF8000083, 0x00000100, 0xbf810000]).unwrap();
+        for (name, code, has_depth, has_stencil) in [("depth", &depth, true, false), ("stencil", &stencil, false, true), ("both", &both, true, true)] {
+            let plan = crate::analysis::analyze(code, 0, 0);
+            let mut spec = ps_spec(&[]);
+            let modes = |spec: &Spec| execution_modes(&translate(code, &plan, spec).unwrap().spirv);
+            // The game's bit: the early tests and the replacing modes, together.
+            spec.early_tests = true;
+            let m = modes(&spec);
+            assert!(m.contains(&9), "{name}: {m:?}");
+            assert_eq!(m.contains(&12), has_depth, "{name}: {m:?}");
+            assert_eq!(m.contains(&5027), has_stencil, "{name}: {m:?}");
+            // Without the game's bit: the replacing modes alone, whether or not the title's state hint allows early tests.
+            for early_ok in [false, true] {
+                spec.early_tests = false;
+                spec.early_ok = early_ok;
+                let m = modes(&spec);
+                assert!(!m.contains(&9), "{name} early_ok {early_ok}: {m:?}");
+                assert_eq!(m.contains(&12), has_depth, "{name}: {m:?}");
+                assert_eq!(m.contains(&5027), has_stencil, "{name}: {m:?}");
+            }
+            // The early tests are in the spec's hash and words either way (they were before: one program, one key).
+            spec.early_ok = false;
+            let off = spec.to_words();
+            spec.early_tests = true;
+            assert_ne!(off, spec.to_words(), "{name}");
+        }
+    }
+
+    /// Primitive ordered pixel shading as the pixel interlock (`Spec::pops_interlock`, cgshdpsorderjoin): the module declares the capability, the
+    /// extension and `PixelInterlockOrderedEXT`, begins the interlock once at the start and ends it once on every path out (each return and the
+    /// kill of an inactive lane), for a straight program, one with a valid-mask kill and one with a loop; the end of POPS programs
+    /// (S_ENDPGM_ORDERED_PS_DONE) ends the program; a spec without it is the module it was (and the flag is in the words and the hash).
+    #[test]
+    fn the_pixel_interlock_wraps_the_program_once_on_every_path() {
+        use std::hash::{Hash, Hasher};
+        // (SPIR-V: OpBeginInvocationInterlockEXT 5364, OpEndInvocationInterlockEXT 5365, OpKill 252, OpReturn 253; mode PixelInterlockOrderedEXT 5366.)
+        let count = |spirv: &[u32], op: u32| {
+            let (mut n, mut i) = (0, 5);
+            while i < spirv.len() {
+                let (w, o) = ((spirv[i] >> 16) as usize, spirv[i] & 0xFFFF);
+                n += usize::from(o == op);
+                i += w.max(1);
+            }
+            n
+        };
+        let has_text = |spirv: &[u32], t: &str| String::from_utf8_lossy(&spirv.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()).contains(t);
+        let hash = |s: &Spec| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            s.hash(&mut h);
+            h.finish()
+        };
+        let programs: [(&str, Vec<u32>, usize, usize); 3] = [
+            ("straight", vec![0xbe800380, 0xbf810000], 0, 1),
+            ("ordered end", vec![0xbe800380, 0xbf9e0000], 0, 1),
+            // The valid-mask export of the early tests' program: one kill path, one return.
+            ("kill", vec![0xc8160702, 0xc8220700, 0xc82e0701, 0xc85a0802, 0xc8280200, 0xc8290201, 0xc8260c02, 0xc8320c00, 0xf800180f, 0x160b0805, 0xbf810000], 1, 1),
+        ];
+        for (name, words, kills, returns) in programs {
+            let code = crate::decode_program(&words).unwrap();
+            let plan = crate::analysis::analyze(&code, 0, 0);
+            let mut spec = ps_spec(&[(0, false), (1, true), (1, true), (2, true)]);
+            let plain = translate(&code, &plan, &spec).unwrap();
+            assert_eq!(count(&plain.spirv, 5364) + count(&plain.spirv, 5365), 0, "{name}");
+            assert!(!execution_modes(&plain.spirv).contains(&5366), "{name}");
+            assert!(!has_text(&plain.spirv, "SPV_EXT_fragment_shader_interlock"), "{name}");
+            let words_off = spec.to_words();
+            let hash_off = hash(&spec);
+            spec.pops_interlock = true;
+            let wrapped = translate(&code, &plan, &spec).unwrap();
+            assert!(execution_modes(&wrapped.spirv).contains(&5366), "{name}");
+            assert!(has_text(&wrapped.spirv, "SPV_EXT_fragment_shader_interlock"), "{name}");
+            assert_eq!(count(&wrapped.spirv, 5364), 1, "{name}");
+            assert_eq!(count(&wrapped.spirv, 5365), kills + returns, "{name}");
+            assert_eq!(count(&wrapped.spirv, 252), kills, "{name}");
+            // The words and the hash carry it, and read back.
+            assert_ne!(words_off, spec.to_words(), "{name}");
+            assert_ne!(hash_off, hash(&spec), "{name}");
+            assert!(Spec::from_words(&spec.to_words()).unwrap().pops_interlock, "{name}");
+            assert!(!Spec::from_words(&words_off).unwrap().pops_interlock, "{name}");
+            // Only a pixel stage declares it.
+            let mut cs = cs_spec([1, 1, 1]);
+            cs.pops_interlock = true;
+            let c = translate(&code, &plan, &cs).unwrap();
+            assert_eq!(count(&c.spirv, 5364) + count(&c.spirv, 5365), 0, "{name}");
+        }
+        // A program with a loop (structured or dispatcher): still one begin and one end (its one return).
+        let looped = crate::decode_program(&[0xbe800380, 0xbe841f00, 0x80008100, 0xbf0a8a00, 0xbf85fffd, 0xbf810000]).unwrap();
+        let plan = crate::analysis::analyze(&looped, 2, 0);
+        let mut spec = ps_spec(&[]);
+        spec.pops_interlock = true;
+        let m = translate(&looped, &plan, &spec).unwrap();
+        assert_eq!(count(&m.spirv, 5364), 1);
+        assert_eq!(count(&m.spirv, 5365), 1);
+    }
+
+    /// The game's primitive ordered pixel shading code (cgshdpopsxlate): the begin sequence Mesa's POPS documentation gives (test the "did overlap" bit,
+    /// write the POPS packer register, remap the wave ids, poll `src_pops_exiting_wave_id` with `s_sleep` until it passes the newest overlapped wave),
+    /// the section, the ORDERED_PS_DONE message and the end. Every instruction translates with no warning, the program is one critical section
+    /// of the pixel interlock (one begin, one end) where the device offers it, and the same program is the plain order where it does not.
+    fn pops_program(user_sgprs: u32, with_msg: bool, ordered_end: bool) -> Vec<u32> {
+        use crate::tables::*;
+        let op = |t: Table, n: &str| t.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
+        let sopc = |o: &str, a: u32, b: u32| (0x17E << 23) | (op(SOPC, o) << 16) | (b << 8) | a;
+        let sopp = |o: &str, imm: u32| (0x17F << 23) | (op(SOPP, o) << 16) | (imm & 0xFFFF);
+        let sop1 = |o: &str, d: u32, a: u32| (0x17D << 23) | (d << 16) | (op(SOP1, o) << 8) | a;
+        let sop2 = |o: &str, d: u32, a: u32, b: u32| (2 << 30) | (op(SOP2, o) << 23) | (d << 16) | (b << 8) | a;
+        let sopk = |o: &str, d: u32, imm: u32| (0xB << 28) | (op(SOPK, o) << 23) | (d << 16) | imm;
+        // s{prim} = prim_mask, s{prim + 1} = the collision wave id, s{prim + 2} = the quad overlap word.
+        let (coll, quad) = (user_sgprs + 1, user_sgprs + 2);
+        let mut w = vec![
+            sopc("s_bitcmp1_b32", coll, 128 + 31),               // did overlap?
+            sopp("s_cbranch_scc0", 8),                           // no: skip the whole begin sequence
+            sopk("s_setreg_b32", coll, 25 | (2 << 11)),          // hwreg(POPS_PACKER (25), 0, 3) = s{coll}
+            sop1("s_not_b32", 10, coll),                         // remap offset: ~wave id
+            sop2("s_lshr_b32", 11, coll, 128 + 16),              // newest overlapped wave id
+            sop2("s_add_i32", 11, 11, 10),                       // remapped
+            sopp("s_sleep", 0xFFFF),                             // loop: sleep, then poll the exiting wave id
+            sop2("s_add_i32", 12, 239, 10),                      // s12 = src_pops_exiting_wave_id + remap offset
+            sopc("s_cmp_gt_u32", 12, 11),
+            sopp("s_cbranch_scc0", 0xFFFC),                      // back to the sleep until it passes
+            sop1("s_mov_b32", 13, quad),                         // the section reads the quad overlap word
+        ];
+        if with_msg {
+            w.push(sopp("s_sendmsg", 7)); // ORDERED_PS_DONE
+        }
+        w.push(if ordered_end { 0xbf9e0000 } else { 0xbf810000 });
+        w
+    }
+
+    #[test]
+    fn the_games_pops_code_translates_under_the_pixel_interlock() {
+        use crate::tables::*;
+        let count = |spirv: &[u32], op: u32| {
+            let (mut n, mut i) = (0, 5);
+            while i < spirv.len() {
+                let (w, o) = ((spirv[i] >> 16) as usize, spirv[i] & 0xFFFF);
+                n += usize::from(o == op);
+                i += w.max(1);
+            }
+            n
+        };
+        let _ = SOP1;
+        for user in [0u32, 4] {
+            for (with_msg, ordered_end) in [(true, false), (false, true), (true, true), (false, false)] {
+                let name = format!("user {user} msg {with_msg} ordered end {ordered_end}");
+                let code = crate::decode_program(&pops_program(user, with_msg, ordered_end)).unwrap();
+                let plan = crate::analysis::analyze(&code, user as u16, 0);
+                let mut spec = ps_spec(&[]);
+                spec.user_sgprs = user as u16;
+                spec.cs_rsrc2 = RSRC2_LOAD_COLLISION_WAVEID | RSRC2_LOAD_INTRAWAVE_COLLISION;
+                for interlock in [false, true] {
+                    spec.pops_interlock = interlock;
+                    let out = translate(&code, &plan, &spec).unwrap();
+                    assert!(out.warnings.is_empty(), "{name} interlock {interlock}: {:?}", out.warnings);
+                    // One critical section where offered (the program's single return path), none where not.
+                    assert_eq!(count(&out.spirv, 5364), usize::from(interlock), "{name} begin");
+                    assert_eq!(count(&out.spirv, 5365), usize::from(interlock), "{name} end");
+                }
+            }
+        }
+    }
+
+    /// The pixel SGPRs of a program that loads the POPS words (RDNA 2 ISA 3.12.2): after the user data and the always-present prim_mask word, the
+    /// collision wave id when loaded, then the quad overlap word when loaded, packed. Every combination of the two loads and several user counts.
+    #[test]
+    fn the_pops_sgprs_follow_the_user_data_and_the_prim_mask_packed() {
+        let mut spec = ps_spec(&[]);
+        for user in [0u16, 1, 5, 32] {
+            for base in [0u16, 8] {
+                spec.user_sgprs = user;
+                spec.user_base = base;
+                let first = u32::from(user) + u32::from(base) + 1;
+                for (bits, want) in [
+                    (0, (None, None)),
+                    (RSRC2_TRAP_PRESENT, (None, None)),
+                    (RSRC2_LOAD_COLLISION_WAVEID, (Some(first), None)),
+                    (RSRC2_LOAD_INTRAWAVE_COLLISION, (None, Some(first))),
+                    (RSRC2_LOAD_COLLISION_WAVEID | RSRC2_LOAD_INTRAWAVE_COLLISION | RSRC2_TRAP_PRESENT, (Some(first), Some(first + 1))),
+                ] {
+                    spec.cs_rsrc2 = bits;
+                    assert_eq!(ps_collision_sgprs(&spec), want, "user {user} base {base} bits {bits:#x}");
+                }
+            }
+        }
+        // Another stage has none.
+        let mut cs = cs_spec([1, 1, 1]);
+        cs.cs_rsrc2 = RSRC2_LOAD_COLLISION_WAVEID | RSRC2_LOAD_INTRAWAVE_COLLISION;
+        assert_eq!(ps_collision_sgprs(&cs), (None, None));
+        // The bits are the RSRC2 fields sh-0023 and sh-0024 (bits 25 and 26) and are part of what a pixel stage's key reads.
+        assert_eq!((RSRC2_LOAD_COLLISION_WAVEID, RSRC2_LOAD_INTRAWAVE_COLLISION), (1 << 25, 1 << 26));
+        assert_eq!(RSRC2_PS_BITS, RSRC2_TRAP_PRESENT | (3 << 25));
+        let words = |bits| {
+            let mut s = ps_spec(&[]);
+            s.cs_rsrc2 = bits;
+            s.to_words()
+        };
+        assert_ne!(words(0), words(RSRC2_LOAD_COLLISION_WAVEID));
+        assert_ne!(words(RSRC2_LOAD_COLLISION_WAVEID), words(RSRC2_LOAD_INTRAWAVE_COLLISION));
+    }
+
+    /// The wait loop ends at once (Mesa's POPS documentation: `while (!(exiting + remap > newest_overlapped + remap))`, `remap = ~wave id`): with the seeded
+    /// collision word and what `src_pops_exiting_wave_id` reads, in the GFX10 form and the GFX9 form (which adds 1 to a newest overlapped id above the current).
+    /// Seeded "did not overlap" (bit 31 clear) so a program that guards the wait on the bit never enters it.
+    #[test]
+    fn the_seeded_collision_word_ends_the_wait_at_once() {
+        let word = POPS_COLLISION_SGPR;
+        assert_eq!(word >> 31, 0, "DidOverlap");
+        let (packer, newest, wave) = ((word >> 28) & 3, (word >> 16) & 0x3FF, word & 0x3FF);
+        assert_eq!((packer, wave), (0, POPS_WAVE_ID));
+        let remap = !wave;
+        for gfx9 in [false, true] {
+            let newest = if gfx9 && newest > wave { newest + 1 } else { newest };
+            let (lhs, rhs) = (POPS_EXITING_WAVE_ID.wrapping_add(remap), newest.wrapping_add(remap));
+            assert!(lhs > rhs, "gfx9 {gfx9}: the loop would not end ({lhs:#x} <= {rhs:#x})");
+        }
+        assert_eq!(POPS_EXITING_WAVE_ID.wrapping_add(remap), 0xFFFF_FFFF, "the current wave is the newest in the remapped order");
+    }
+
+    /// Outside a pixel stage the POPS operand and the message stay refused by name; a pixel program with none of it keeps its module whatever the two
+    /// load bits say; the load bits change the module only by the SGPR stores.
+    #[test]
+    fn pops_words_are_a_pixel_stage_rule_and_change_nothing_else() {
+        use crate::tables::*;
+        let op = |t: Table, n: &str| t.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
+        let read239 = [(2 << 30) | (op(SOP2, "s_add_i32") << 23) | (6 << 16) | (128 << 8) | 239, 0xbf810000];
+        let msg7 = [(0x17F << 23) | (op(SOPP, "s_sendmsg") << 16) | 7, 0xbf810000];
+        let packer = [(0xB << 28) | (op(SOPK, "s_setreg_b32") << 23) | (1 << 16) | 25 | (2 << 11), 0xbf810000];
+        for (name, words) in [("exiting wave id", read239.to_vec()), ("ordered ps done", msg7.to_vec())] {
+            let code = crate::decode_program(&words).unwrap();
+            let plan = crate::analysis::analyze(&code, 0, 0);
+            let px = translate(&code, &plan, &ps_spec(&[])).unwrap();
+            assert!(px.warnings.is_empty(), "{name}: {:?}", px.warnings);
+            let mut cs = cs_spec([1, 1, 1]);
+            let c = translate(&code, &plan, &cs).unwrap();
+            assert!(c.warnings.iter().any(|w| w.contains("unsupported")), "{name} compute: {:?}", c.warnings);
+            cs.stage = Stage::Vertex;
+            let v = translate(&code, &plan, &cs).unwrap();
+            assert!(v.warnings.iter().any(|w| w.contains("unsupported")), "{name} vertex: {:?}", v.warnings);
+        }
+        // Any other message in a pixel stage, and message 7 with other bits, stay refused.
+        for imm in [0x17u32, 0x107, 3, 2, 9] {
+            let words = [(0x17F << 23) | (op(SOPP, "s_sendmsg") << 16) | imm, 0xbf810000];
+            let code = crate::decode_program(&words).unwrap();
+            let plan = crate::analysis::analyze(&code, 0, 0);
+            let px = translate(&code, &plan, &ps_spec(&[])).unwrap();
+            assert!(px.warnings.iter().any(|w| w.contains("unsupported")), "message {imm:#x}: {:?}", px.warnings);
+        }
+        // The packer write is a no-op in a pixel stage and in the module's other stages alike.
+        let code = crate::decode_program(&packer).unwrap();
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        assert!(translate(&code, &plan, &ps_spec(&[])).unwrap().warnings.is_empty());
+        // A pixel program that touches none of it: the module is the same with the load bits clear or set, bar the two stores.
+        let words = [0xbe800380u32, 0xbf810000];
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let base = translate(&code, &plan, &ps_spec(&[])).unwrap();
+        let mut with_trap = ps_spec(&[]);
+        with_trap.cs_rsrc2 = RSRC2_TRAP_PRESENT;
+        assert_eq!(translate(&code, &plan, &with_trap).unwrap().spirv, base.spirv);
+        let stores = |spirv: &[u32]| {
+            let (mut n, mut i) = (0, 5);
+            while i < spirv.len() {
+                n += usize::from(spirv[i] & 0xFFFF == 62);
+                i += ((spirv[i] >> 16) as usize).max(1);
+            }
+            n
+        };
+        for (bits, extra) in [(RSRC2_LOAD_COLLISION_WAVEID, 1), (RSRC2_LOAD_INTRAWAVE_COLLISION, 1), (RSRC2_LOAD_COLLISION_WAVEID | RSRC2_LOAD_INTRAWAVE_COLLISION, 2)] {
+            let mut s = ps_spec(&[]);
+            s.cs_rsrc2 = bits;
+            let m = translate(&code, &plan, &s).unwrap();
+            assert!(m.warnings.is_empty(), "{:?}", m.warnings);
+            assert_eq!(stores(&m.spirv), stores(&base.spirv) + extra, "bits {bits:#x}");
+        }
+    }
+
     /// 16-bit instructions of the title's compute shaders (cs 0x100898d500's
     /// `v_add_u16_e64 v5, 0xffff, v7`, cs 0x10089e3a00's v_cmpx_gt_f16)
     /// translate without warnings.
@@ -9345,7 +9875,7 @@ mod tests {
 
     /// The Z export (target 8) of a pixel stage: depth to FragDepth, the stencil to FragStencilRefEXT (capability StencilExportEXT),
     /// the sample mask to SampleMask; a compressed export takes the stencil from X[23:16] and the mask from Y[15:0] (Mesa
-    /// `ac_export_mrt_z`). The alpha channel and an invalid compressed EN stay warnings.
+    /// `ac_export_mrt_z`). The alpha channel is ignored (`mrtz_alpha` counts it); an invalid compressed EN stays a warning.
     #[test]
     fn mrtz_export_forms() {
         let run = |en: u32, compr: bool| {
@@ -9369,8 +9899,14 @@ mod tests {
         assert_eq!((d, s, m, cap, w.is_empty()), (0, 1, 0, true, true));
         let (d, s, m, cap, w) = run(0xF, true);
         assert_eq!((d, s, m, cap, w.is_empty()), (0, 1, 1, true, true));
-        let (_, _, _, _, w) = run(0x8, false);
-        assert!(w.iter().any(|x| x.contains("mrtz alpha export")), "{w:?}");
+        // The alpha channel has no consumer on this hardware: ignored, no warning (a draw counts it, `mrtz_alpha`). With every channel
+        // on, the depth, the stencil and the mask are exported and nothing else changes.
+        let (d, s, m, cap, w) = run(0x8, false);
+        assert_eq!((d, s, m, cap, w.is_empty()), (0, 0, 0, false, true), "{w:?}");
+        let (d, s, m, cap, w) = run(0xF, false);
+        assert_eq!((d, s, m, cap, w.is_empty()), (1, 1, 1, true, true), "{w:?}");
+        let (d4, s4, m4, cap4, _) = run(0x7, false);
+        assert_eq!((d, s, m, cap), (d4, s4, m4, cap4), "alpha adds nothing to the exports");
         let (_, _, _, _, w) = run(0x1, true);
         assert!(w.iter().any(|x| x.contains("mrtz compressed export with EN")), "{w:?}");
     }
@@ -9592,12 +10128,13 @@ mod tests {
             assert!(!d_modes.contains(&STENCIL_REF_REPLACING), "{d_modes:?}");
             assert_eq!(d_modes.contains(&DEPTH_REPLACING), depth == 1);
             assert_ne!(kept, dropped, "the module differs: EN {en:#x} compr {compr}");
-            // The early-fragment-test decision is the one it was: a program with a stencil export never declares the mode, whatever the
-            // bit and the state say, and the other modes are the kept ones less StencilRefReplacing.
+            // The early-fragment-test decision is the same with the bit on and off (the dropped export still counts as an export): the
+            // game's own DEPTH_BEFORE_SHADER keeps the mode beside the export (cgshdpsorderjoin), the title-state hint `early_ok` does
+            // not, and the other modes are the kept ones less StencilRefReplacing.
             for (early, early_ok) in [(true, false), (false, true), (true, true)] {
                 let (_, _, _, _, _, _, k) = z_export(en, compr, false, early, early_ok);
                 let (_, _, _, _, _, _, d) = z_export(en, compr, true, early, early_ok);
-                assert!(!k.contains(&EARLY_FRAGMENT_TESTS) && !d.contains(&EARLY_FRAGMENT_TESTS), "EN {en:#x} compr {compr} early {early} ok {early_ok}");
+                assert!(k.contains(&EARLY_FRAGMENT_TESTS) == early && d.contains(&EARLY_FRAGMENT_TESTS) == early, "EN {en:#x} compr {compr} early {early} ok {early_ok}");
                 assert_eq!(d, k.iter().copied().filter(|&m| m != STENCIL_REF_REPLACING).collect::<Vec<_>>());
             }
         }
@@ -9652,6 +10189,21 @@ mod tests {
         assert_eq!(ma ^ mb, 1 << 36);
         // The hash of a spec with it clear is the one before the field existed: it adds no word (the same spec twice, and a clone).
         assert_eq!(hash(&off), hash(&off.clone()));
+    }
+
+    /// `mrtz_alpha`: the programs a draw counts `mrtz_alpha_ignored` for: an uncompressed export to the Z target that enables bit 0x8.
+    #[test]
+    fn mrtz_alpha_is_counted_for_an_uncompressed_z_export_with_the_alpha_channel() {
+        let alpha = |target: u32, en: u32, compr: bool| {
+            let words = [0xF800_0000 | (target << 4) | en | (u32::from(compr) << 10) | (1 << 11), 0x0302_0100, 0xBF81_0000];
+            mrtz_alpha(&crate::decode_program(&words).unwrap())
+        };
+        for en in 0..16u32 {
+            assert_eq!(alpha(8, en, false), en & 8 != 0, "EN {en:#x}");
+            // A compressed export has no alpha channel (its bit 3 is the second half of VSRC1), and another target is not the Z target.
+            assert!(!alpha(8, en, true), "compressed EN {en:#x}");
+            assert!(!alpha(0, en, false), "mrt0 EN {en:#x}");
+        }
     }
 
     /// The colour outputs (Location, Index, component type) of a pixel stage that exports slots 0, 1 and 2, under `mrt`: a form

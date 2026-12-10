@@ -77,9 +77,12 @@ fn the_push_mode_is_a_part_of_the_store_key() {
     let with = modes_of(report(Some(32)));
     assert_ne!(without.digest_bits(), with.digest_bits());
     assert_ne!(without.digest(), with.digest());
-    assert_eq!((without.max_reconv, without.nan_preserve, without.float_controls), (with.max_reconv, with.nan_preserve, with.float_controls));
-    assert_eq!(with.digest_bits(), old_digest_bits(&with), "a push-mode store keeps its key");
-    assert_ne!(without.digest_bits(), old_digest_bits(&without), "the set-layout store has a key of its own");
+    assert_eq!(Modes { push_descriptors: true, ..without }, with);
+    // Use the original five-word modes for the legacy-key check. The independent LOD and
+    // fragment-order offers above also have digest words when enabled.
+    let legacy = Modes { lod: [false; 3], early_and_late: false, pixel_interlock: false, ..with };
+    assert_eq!(legacy.digest_bits(), old_digest_bits(&legacy), "a push-mode store keeps its key");
+    assert_ne!(Modes { push_descriptors: false, ..legacy }.digest_bits(), old_digest_bits(&legacy), "the set-layout store has a key of its own");
     // Every report that offers it (any limit of 32 or more) keys alike: the store does not follow a limit above 32.
     assert_eq!(modes_of(report(Some(32))).digest_bits(), modes_of(report(Some(256))).digest_bits());
     // The census rows name the mode in both forms.

@@ -548,7 +548,7 @@ mod tests {
         };
         let sample = |name| [(0x3c << 26) | (op(rdna::tables::MIMG, name) << 18) | (0xf << 8) | (1 << 3), 4 << 8 | 2 << 21];
         let mut stage = super::super::tests::sample().vs;
-        stage.spec = stage.spec.replacen("s1 v ", "s1 f ", 1);
+        stage.spec = stage.spec.replacen("s2 v ", "s2 f ", 1);
         let base = stage.key_spec().unwrap();
         for (words, lod, writes, atomics) in [
             (sample("image_sample_lz").to_vec(), true, false, true),

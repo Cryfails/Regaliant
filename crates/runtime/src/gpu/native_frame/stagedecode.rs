@@ -103,6 +103,9 @@ const NGG_USER_BASE: u16 = 8;
 /// `mmVGT_SHADER_STAGES_EN` 0x02d5; `VGT_SHADER_STAGES_EN__GS_W32_EN_MASK` 0x00400000 (bit 22): the NGG stage runs
 /// as wave32; clear means wave64.
 const VGT_SHADER_STAGES_EN: u32 = ctx_addr(0x02d5);
+/// `mmPA_CL_VS_OUT_CNTL` 0x0207 (`gfx103.json`): which outputs the vertex stage exports after POS0 and in which vector
+/// (`rdna::translate::posexport`).
+const PA_CL_VS_OUT_CNTL: u32 = ctx_addr(0x0207);
 /// `mmSPI_PS_IN_CONTROL` 0x01b6: `NUM_INTERP_MASK` 0x3F (bits 5:0), `PS_W32_EN_MASK` 0x8000 (bit 15).
 const SPI_PS_IN_CONTROL: u32 = ctx_addr(0x01b6);
 /// `mmSPI_PS_INPUT_CNTL_0` 0x0191 (the following dwords are `_1` to `_31`): `OFFSET_MASK` 0x3F, `DEFAULT_VAL_MASK`
@@ -271,7 +274,7 @@ mod src {
     pub const PRIO: &str = "RDNA 2 ISA 4.1 S_SETPRIO: priority 0 lowest to 3 highest, scheduling only; LLVM AMDGPUUsage PRIORITY: the wavefront's starting priority; the translation takes s_setprio as a nop (rdna translate/alu.rs)";
     pub const PRIV: &str = "LLVM AMDGPUUsage PRIV (the same-named field of SPI_SHADER_PGM_RSRC1_*, Mesa gfx103.json): start in privilege trap handler mode, must be 0; RADV never sets it";
     pub const EXCP: &str = "RDNA 2 ISA MODE.EXCP_EN[8:0] floating point and memory exception enables, Mesa enum EXCP_EN bits 0..8; RADV sets bit 8 (memory violation) only with a trap handler; the engine runs no trap handler";
-    pub const COLLISION: &str = "RDNA 2 ISA 3.12.2 pixel SGPRs: LOAD_COLLISION_WAVEID adds the POPS collision wave id, LOAD_INTRAWAVE_COLLISION the quad overlap word; ordered pixel shading has no native form";
+    pub const COLLISION: &str = "RDNA 2 ISA 3.12.2 pixel SGPRs: LOAD_COLLISION_WAVEID adds the POPS collision wave id, LOAD_INTRAWAVE_COLLISION the quad overlap word, packed after the user data and prim_mask; Mesa docs.mesa3d.org drivers/amd/hw/pops: DidOverlap 0 skips the wait, the Vulkan interlock orders the program, so the translation seeds both words as constants (translate::ps_collision_sgprs, POPS_COLLISION_SGPR) and the stage's spec carries the two bits";
     pub const SCRATCH: &str = "RDNA 2 ISA 3.12.2: SCRATCH_EN adds the scratch offset SGPR; RADV sets it when the program uses scratch (scratch_bytes_per_wave > 0); the translation has no scratch ring";
     pub const SHARED: &str = "RADV radv_postprocess_config: SHARED_VGPR_CNT in blocks of 8 shared VGPRs (RDNA ref 3.6.5), from the program's own count; the translation has no shared VGPR file";
     pub const TRAP: &str = "RADV radv_postprocess_config: TRAP_PRESENT when a trap handler shader exists; both values pass here and the translation refuses s_trap itself (translate::RSRC2_TRAP_PRESENT)";
@@ -397,8 +400,8 @@ static FIELDS: &[Fld] = &[
     Fld { row: "sh-0020", sp: Sp::Sh, addr: 0xB028, lo: 0, w: 6, inst: 1, stride: 4, def: Def::All, src: src::VGPRS, rule: Rule::Vgprs, refusal: "" },
     Fld { row: "sh-0021", sp: Sp::Sh, addr: 0xB02C, lo: 16, w: 9, inst: 1, stride: 4, def: Def::All, src: src::EXCP, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
     Fld { row: "sh-0022", sp: Sp::Sh, addr: 0xB02C, lo: 8, w: 8, inst: 1, stride: 4, def: Def::All, src: src::SIZING, rule: Rule::Any, refusal: "" },
-    Fld { row: "sh-0023", sp: Sp::Sh, addr: 0xB02C, lo: 25, w: 1, inst: 1, stride: 4, def: Def::List(&[0, 1]), src: src::COLLISION, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
-    Fld { row: "sh-0024", sp: Sp::Sh, addr: 0xB02C, lo: 26, w: 1, inst: 1, stride: 4, def: Def::List(&[0, 1]), src: src::COLLISION, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
+    Fld { row: "sh-0023", sp: Sp::Sh, addr: 0xB02C, lo: 25, w: 1, inst: 1, stride: 4, def: Def::List(&[0, 1]), src: src::COLLISION, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0024", sp: Sp::Sh, addr: 0xB02C, lo: 26, w: 1, inst: 1, stride: 4, def: Def::List(&[0, 1]), src: src::COLLISION, rule: Rule::Any, refusal: "" },
     Fld { row: "sh-0025", sp: Sp::Sh, addr: 0xB02C, lo: 0, w: 1, inst: 1, stride: 4, def: Def::List(&[0, 1]), src: src::SCRATCH, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
     Fld { row: "sh-0026", sp: Sp::Sh, addr: 0xB02C, lo: 28, w: 4, inst: 1, stride: 4, def: Def::All, src: src::SHARED, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
     Fld { row: "sh-0027", sp: Sp::Sh, addr: 0xB02C, lo: 6, w: 1, inst: 1, stride: 4, def: Def::List(&[0, 1]), src: src::TRAP, rule: Rule::Only(&[0, 1]), refusal: "ps_rsrc_bits" },
@@ -847,10 +850,14 @@ pub struct DeviceFacts {
     pub robust2_null: bool,
     pub subgroup_partitioned: bool,
     /// The device offers `EarlyAndLateFragmentTests` (`offer_modes::Modes::early_and_late`): what a pixel program that writes memory
-    /// under an early-then-late Z_ORDER declares (`targets::pixel_order`).
+    /// under an early-then-late Z_ORDER declares (`targets::ps_order`).
     pub early_and_late: bool,
-    /// What the device offers the LOD feedback of the fixed layout, by stage kind (`lodfeed::offer`: reported features only).
-    pub lod: rdna::translate::lodfeed::LodOffer,
+    /// The device offers the pixel interlock (`offer_modes::Modes::pixel_interlock`): what a primitive ordered pixel program declares
+    /// (`targets::pops_form`).
+    pub pixel_interlock: bool,
+    /// What the device offers the vertex stage's outputs (`rdna::translate::posexport::Offer`: clip and cull distances, the layer and the
+    /// viewport index, with the limits): reported features and limits only. A made-up report (`Default`: nothing) refuses each by name.
+    pub vs_out: rdna::translate::posexport::Offer,
 }
 
 impl DeviceFacts {
@@ -865,7 +872,8 @@ impl DeviceFacts {
                 robust2_null: c.robust2_null,
                 subgroup_partitioned: crate::gpu::vk::subgroup_partitioned(),
                 early_and_late: crate::gpu::offer_modes::current().early_and_late,
-                lod: super::lodfeed::device_offer(),
+                pixel_interlock: crate::gpu::offer_modes::current().pixel_interlock,
+                vs_out: c.vs_out,
             },
             None => DeviceFacts::default(),
         }
@@ -883,8 +891,10 @@ pub struct Code {
     pub words: Vec<u32>,
     pub insts: Vec<rdna::Inst>,
     /// Whether the program writes memory (`rdna::translate::writes_memory`), made once with the program: the order of the depth and
-    /// stencil tests against a pixel program matters only to one that does (`targets::pixel_order`).
+    /// stencil tests against a pixel program matters only to one that does (`targets::ps_order`).
     pub writes_memory: bool,
+    /// The program exports the alpha channel to the Z target (`rdna::translate::mrtz_alpha`): a draw counts `mrtz_alpha_ignored`.
+    pub mrtz_alpha: bool,
 }
 
 /// What the plan of a program is asked for besides the plan.
@@ -924,6 +934,19 @@ fn image_type_name(ty: u32) -> &'static str {
 
 fn failed(detail: &'static str) -> Refuse {
     Refuse { name: refusal::STAGE_PREPARE_FAILED, detail, addr: None }
+}
+
+/// The vertex stage's output layout (`Spec::vs_out`): the register under its mask when the program exports after POS0, else none (its
+/// translation is the same whatever the register holds). A layout whose enabled distance has no vector, or one the device cannot give
+/// (a feature or a limit it does not report, `DeviceFacts::vs_out`), is refused by the name of what is missing.
+pub(crate) fn vs_out_spec(insts: &[rdna::Inst], word: u32, device: &DeviceFacts) -> Result<Option<u32>, Refuse> {
+    use rdna::translate::posexport::{spec_word, Layout};
+    let Some(w) = spec_word(insts, word) else { return Ok(None) };
+    let layout = Layout::of(w);
+    layout.check().map_err(failed)?;
+    // The two Z planes (`Spec::clip_planes`) count against the limits: the vertex stage always has them.
+    layout.check_offer(&device.vs_out, 2).map_err(failed)?;
+    Ok(Some(w))
 }
 
 /// The detail of a `desc_not_proven` refusal: the save hole kind that names the word (a static match over the kinds
@@ -1048,6 +1071,7 @@ impl NativeStage {
         io.gpu_loads.clone_from(&self.loads);
         io.gpu_res.clone_from(&self.gpu);
         io.fetch = super::draw::FetchProof::of(Arc::clone(&self.code));
+        io.mrtz_alpha = self.code.mrtz_alpha;
         if self.tr.spec.stage == StageKind::Fragment {
             io.form = Some(super::forms::FormSource { code: Arc::clone(&self.code), tr: Arc::clone(&self.tr) });
         }
@@ -1524,12 +1548,15 @@ pub(crate) fn common_spec_of(device: &DeviceFacts, stage: StageKind) -> Spec {
         clip_planes: false,
         out_semantics: Vec::new(),
         lane_identity: false,
+        lane_pad: false,
         stencil_dropped: false,
         vertex_input_limit: None,
         float_mode: None,
         vgprs: None,
-        ps_words: rdna::translate::PsWords::default(),
         tests_declare: translate::TestsDeclare::Nothing,
+        pops_interlock: false,
+        ps_words: rdna::translate::PsWords::default(),
+        vs_out: None,
     }
 }
 
@@ -1705,6 +1732,12 @@ pub fn take_type_dim() -> Vec<String> {
     v.into_iter().map(|(k, n)| format!("{k} n={n}")).collect()
 }
 
+/// The spec the plain decode translates under: the plain form has the old core's LOD binding where `lod_stats` is set, and the feedback of the
+/// fixed layout is the stored translation's (`lodfeed`), so the plain translation here is made without it. The spec as given is kept for the key.
+pub(super) fn plain_spec(spec: &Spec) -> Spec {
+    if spec.lod_stats { Spec { lod_stats: false, lod_lean: false, ..spec.clone() } } else { spec.clone() }
+}
+
 /// Whether the stage's translation in the store has the refusal ring (`translate::ring::PUSH_ADDR`): the stage
 /// is of the fixed layout (the spec says so, or this process reads and builds a store of bindless programs, whose records are all of
 /// it: `tool::set_bindless_records`, decided by the store's folder name) and is not batched. One relaxed atomic load.
@@ -1770,10 +1803,22 @@ pub(crate) fn one_form_images(resources: &mut [ResSpec], facts: &[(usize, transl
     Ok(())
 }
 
+/// Whether a stage is translated with the LOD feedback (`Spec::lod_stats`) under these modes: the stored form is the fixed layout, the code
+/// has a sampling form the feedback counts, and the modes' offer (`Modes::lod_offer`, from the device's report and in the store key) offers
+/// the stage kind. The one decision of the draw stages' decode (`stage_pre`, with the modes of the device) and of the store tool
+/// (`one_form_recorded_spec`, with the modes it is given), so a program's key and its live module agree on every device. Never asks the
+/// process's Vulkan context. A few bool tests and a scan of the stage's instructions, once per stage decode.
+pub(crate) fn lod_stats_under(modes: &crate::gpu::offer_modes::Modes, fixed_form: bool, code: &[rdna::Inst], stage: translate::Stage) -> bool {
+    super::lodfeed::stage_wants(&modes.lod_offer(), fixed_form, code, stage)
+}
+
 /// The one form of a recorded stage's spec (the store tool's canonical program, `store::tool::canonical_program`): what `stage` gives a
 /// bound stage under the one form, made from the stage's code alone (the plan and the sampling instructions give the image facts,
 /// as `NativeStages::plan` does). The vertex stage writes its clip distances; the images are as `one_form_images` has them.
-pub(crate) fn one_form_recorded_spec(code: &[u32], spec: &mut Spec, vertex: bool) -> Result<(), String> {
+///
+/// `vs_out`: the vertex stage's recorded PA_CL_VS_OUT_CNTL (None: the record has none). A vertex stage that exports after POS0 has the
+/// layout in its spec (`vs_out_spec`, from the same device offer as a draw's); one without such an export needs no layout.
+pub(crate) fn one_form_recorded_spec(code: &[u32], spec: &mut Spec, vertex: bool, modes: &crate::gpu::offer_modes::Modes, vs_out: Option<u32>) -> Result<(), String> {
     let insts = rdna::decode_program(code).map_err(|e| format!("decode stored code: {}", e.0))?;
     let plan = rdna::analysis::analyze_opts(&insts, spec.user_sgprs, spec.user_base, false);
     if !plan.errors.is_empty() {
@@ -1790,6 +1835,10 @@ pub(crate) fn one_form_recorded_spec(code: &[u32], spec: &mut Spec, vertex: bool
     spec.clear_marks();
     if vertex {
         spec.clip_planes = true;
+        if rdna::translate::posexport::exports_pos1(&insts) && vs_out.is_none() {
+            return Err("vs_out_layout_unrecorded".into());
+        }
+        spec.vs_out = vs_out_spec(&insts, vs_out.unwrap_or(0), &DeviceFacts::of_device()).map_err(|r| r.detail.to_string())?;
     }
     // The rules `native_specs` gives a draw's stage: a formatted buffer is converted by the card's own units, buffers are read by address.
     let formats = crate::gpu::desc::format_resources(&insts, &plan);
@@ -1807,8 +1856,8 @@ pub(crate) fn one_form_recorded_spec(code: &[u32], spec: &mut Spec, vertex: bool
     }
     spec.addresses = addressable(&plan);
     let ring = store_ring(spec);
-    // The LOD feedback: as the decode of a draw's stage gives it (`stage_pre`), from the same device offer.
-    (spec.lod_stats, spec.lod_lean) = (super::lodfeed::stage_wants(&DeviceFacts::of_device().lod, ring, &insts, spec.stage), false);
+    // The LOD feedback: as the decode of a draw's stage gives it (`stage_pre`), from the offer of the same modes (`lod_stats_under`).
+    (spec.lod_stats, spec.lod_lean) = (lod_stats_under(modes, ring, &insts, spec.stage), false);
     one_form_images(&mut spec.resources, &images, compared).map_err(str::to_string)
 }
 
@@ -1920,7 +1969,8 @@ impl NativeStages {
         }
         let insts = rdna::decode_program(&words).map_err(|_| cs_refusal::PGM_UNDECODABLE)?;
         let writes_memory = translate::writes_memory(&insts);
-        let code = Arc::new(Code { hash, words, insts, writes_memory });
+        let mrtz_alpha = translate::mrtz_alpha(&insts);
+        let code = Arc::new(Code { hash, words, insts, writes_memory, mrtz_alpha });
         self.decoded.insert(hash, code.clone());
         Ok(code)
     }
@@ -2043,7 +2093,8 @@ impl NativeStages {
         }
         let mut spec = self.common_spec(StageKind::Fragment);
         spec.user_sgprs = user_count(rsrc2);
-        spec.cs_rsrc2 = rsrc2 & translate::RSRC2_TRAP_PRESENT;
+        // The trap bit and the two POPS collision loads (`translate::RSRC2_PS_BITS`): the words the pixel stage's SGPRs carry (`translate::ps_collision_sgprs`).
+        spec.cs_rsrc2 = rsrc2 & translate::RSRC2_PS_BITS;
         spec.float_mode = Some(translate::floatmode::FloatMode::from_rsrc1(StageKind::Fragment, sh(regs, PS_RSRC1)));
         spec.user_base = 0;
         spec.wave64 = (in_control >> 15) & 1 == 0;
@@ -2110,11 +2161,14 @@ impl NativeStages {
         };
         let user: [u32; 32] = std::array::from_fn(|i| sh(regs, user_data + i as u32));
         let code = self.program(mem, addr)?;
-        // The order of the depth and stencil tests against a program that writes memory (DB_SHADER_CONTROL's Z_ORDER, round R6c): the
-        // declaration is part of the program's form, so of its store key (`Spec::tests_declare`). A word and a bool test per pixel stage;
-        // what depends on the draw is the draw's own refusal (`targets::pixel_order_of`).
+        // The order of the depth and stencil tests against a program that writes memory (DB_SHADER_CONTROL's Z_ORDER and EXEC_ON_HIER_FAIL,
+        // `targets::ps_order`): the declaration is part of the program's form, so of its store key (`Spec::tests_declare`). A word and a bool
+        // test per pixel stage; what depends on the draw is the draw's own (`targets::ps_draw_of`).
         if kind == StageKind::Fragment {
             spec.tests_declare = targets::tests_declare_of(targets::ctx(regs, DB_SHADER_CONTROL), code.writes_memory, self.device.early_and_late);
+            // Primitive ordered pixel shading (DB_SHADER_CONTROL bit 16) on a device that offers the pixel interlock: one more word of the
+            // program's form, so of its store key (`Spec::pops_interlock`).
+            spec.pops_interlock = targets::pops_form(targets::ctx(regs, DB_SHADER_CONTROL), self.device.pixel_interlock) == Ok(targets::PopsForm::Interlock);
         }
         let planned = self.plan(&code, spec.user_sgprs, spec.user_base)?;
         let facts = self.facts(mem, &code, &planned, &user, addr, (spec.user_sgprs, spec.user_base))?;
@@ -2123,12 +2177,16 @@ impl NativeStages {
         Self::depth_views(mem, &planned, &facts.resources, &mut spec);
         native_specs(&planned, &facts, &mut spec).map_err(failed)?;
         match kind {
-            StageKind::Vertex => spec.clip_planes = true,
+            StageKind::Vertex => {
+                spec.clip_planes = true;
+                spec.vs_out = vs_out_spec(&code.insts, targets::ctx(regs, PA_CL_VS_OUT_CNTL), &self.device)?;
+            }
             _ => one_form_mrt(&mut spec.mrt, &code.insts),
         }
         let ring = store_ring(&spec);
-        // The LOD feedback of the fixed layout (`lodfeed`): the stage that samples and the device that offers it (the store tool's spec says the same).
-        spec.lod_stats = super::lodfeed::stage_wants(&self.device.lod, ring, &code.insts, spec.stage);
+        // The LOD feedback of the fixed layout (`lodfeed`): the stage that samples and the offer of the engine's modes (the store tool's spec
+        // says the same: one function, `lod_stats_under`).
+        spec.lod_stats = lod_stats_under(crate::gpu::offer_modes::current(), ring, &code.insts, spec.stage);
         one_form_images(&mut spec.resources, &planned.images, planned.compared).map_err(failed)?;
         Ok(Pre { code, planned, spec, facts })
     }
@@ -2381,7 +2439,7 @@ impl NativeStages {
         }
         // The decode is the plain form, which has the old core's LOD binding where `lod_stats` is set: the feedback of the fixed layout is the
         // stored translation's (`lodfeed`), so the plain translation here is made without it. The spec as given is kept for the key.
-        let plain = if spec.lod_stats { Spec { lod_stats: false, lod_lean: false, ..spec.clone() } } else { spec.clone() };
+        let plain = plain_spec(&spec);
         // The guest's cross-lane code on the subgroup size this device gives the stage (`offer_modes::Modes::translate`: its frame and size).
         let out = crate::gpu::offer_modes::translate_stage(&code.insts, plan, &plain).map_err(|e| {
             // A refusal of the formatted-buffer plan keeps its own name (`rdna::translate::fmtplan::refusal`); any other translator
@@ -2728,6 +2786,42 @@ const _: NumClass = NumClass::Float;
 mod tests {
     use super::*;
 
+    /// The plain decode makes the stage without the LOD feedback, which is the stored fixed layout's: a spec with `lod_stats` set is translated
+    /// by the decode without it, so the old core's `LodStats` binding (`draw.rs` names it unsupported) is never reached from the native path;
+    /// a spec without it is unchanged.
+    #[test]
+    fn the_plain_decode_has_no_lod_binding() {
+        use translate::BindingKind;
+        // `image_sample v[4:7], v[0:1], s[0:7], s[8:11] dmask 0xf dim 2D; s_endpgm`: counted by the old core's form, not by the plain decode.
+        let op = rdna::tables::MIMG.iter().find(|(_, x)| x.split('/').next() == Some("image_sample")).unwrap().0 as u32;
+        let code = rdna::decode_program(&[(0x3C << 26) | (op << 18) | (0xF << 8) | (1 << 3), 4 << 8 | 2 << 21, 0xBF81_0000]).unwrap();
+        let plan = rdna::analysis::analyze(&code, 24, 0);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        let mut spec = common_spec_of(&DeviceFacts::default(), StageKind::Fragment);
+        spec.user_sgprs = 24;
+        spec.resources = plan
+            .resources
+            .iter()
+            .map(|r| match r.kind {
+                rdna::analysis::ResKind::Image => translate::ResSpec::Image { dim: translate::ImageDim::D2, class: translate::NumClass::Float, depth: false },
+                rdna::analysis::ResKind::Sampler => translate::ResSpec::Sampler,
+                _ => translate::ResSpec::Buffer { format: 0, dst_sel: 0 },
+            })
+            .collect();
+        assert_eq!(plain_spec(&spec), spec, "no feedback asked: the spec is as it was");
+        let has = |s: &Spec| translate::translate(&code, &plan, s).map(|o| o.bindings.iter().any(|b| matches!(b.kind, BindingKind::LodStats)));
+        assert_eq!(has(&spec), Ok(false));
+        let mut counted = spec.clone();
+        counted.lod_stats = true;
+        counted.lod_lean = true;
+        let plain = plain_spec(&counted);
+        assert!(!plain.lod_stats && !plain.lod_lean);
+        assert_eq!(plain, spec, "nothing else of the spec changes");
+        assert_eq!(has(&plain), Ok(false));
+        // (The spec as given, with the feedback, is the old core's form: it has the binding, which is why the decode never translates it.)
+        assert_eq!(has(&counted), Ok(true));
+    }
+
     /// The rings a draw binds an arena run for are those of the stored translation (`store_form_bindless`): the fixed layout, which the decode
     /// never says itself (`Spec::bindless` false), and never a batched stage. A global pointer needs the ring when the analysis proves no
     /// extent for it; a buffer V# needs it when its word 3 is not a constant that checks the offset (OOB_SELECT 0 or 3); both need address mode.
@@ -2864,10 +2958,168 @@ mod tests {
         spec.marks_part = true;
         spec.marks_held = true;
         assert!(spec.has_marks());
-        one_form_recorded_spec(&[0xbf81_0000], &mut spec, true).unwrap();
+        one_form_recorded_spec(&[0xbf81_0000], &mut spec, true, &crate::gpu::offer_modes::Modes::NONE, None).unwrap();
         assert!(!spec.has_marks());
         // And the bindless refusal that followed from them is gone: a spec as clear_marks leaves it has none.
         assert!(!common_spec_of(&DeviceFacts::default(), StageKind::Fragment).has_marks());
+    }
+
+    /// Instructions of a program that samples with an explicit-LOD form (`image_sample_l`, `image_sample_lz`) and stores the result: a form the
+    /// LOD feedback counts in every stage kind.
+    fn lod_sampling_insts(form: &str) -> Vec<rdna::Inst> {
+        let op = rdna::tables::MIMG.iter().find(|(_, n)| n.split('/').next() == Some(form)).unwrap().0 as u32;
+        rdna::decode_program(&[(0x3C << 26) | (op << 18) | (0xF << 8) | (1 << 3), 4 << 8 | 2 << 21, 0xBF81_0000]).unwrap()
+    }
+
+    /// The modes of a made-up device report, a made-up change of it applied first.
+    fn modes_of(change: &dyn Fn(&mut crate::gpu::offer::Report)) -> crate::gpu::offer_modes::Modes {
+        use crate::gpu::offer::{Offer, Report};
+        let mut report = Report::everything();
+        change(&mut report);
+        crate::gpu::offer_modes::modes(&Offer::from_report(report), &crate::gpu::spirv_code::FloatFacts::NONE)
+    }
+
+    /// Row fl3lodcs3 (the draw stages' LOD feedback): a stage is translated with the feedback only where the modes' offer, which is made from a
+    /// device report, offers its stage kind, in the fixed layout, for code with a handled sampling form. Two made-up reports (everything, nothing)
+    /// and each fact the offer rests on taken away from the first give the matching answer for every stage kind; the modes of no device (the default,
+    /// what a test process without a device holds) keep the translation the stage always had (feedback off); another form, a stage that does not
+    /// sample and a stage not of the fixed layout never get it, on any report.
+    #[test]
+    fn the_draw_stages_lod_feedback_follows_the_offer_of_the_modes_alone() {
+        use crate::gpu::offer::Report;
+        use ash::vk::{ShaderStageFlags as S, SubgroupFeatureFlags as F};
+        let kinds = [StageKind::Vertex, StageKind::Fragment, StageKind::Compute];
+        let all = modes_of(&|_| {});
+        let none = modes_of(&|r| *r = Report::nothing());
+        for form in ["image_sample_l", "image_sample_lz"] {
+            let code = lod_sampling_insts(form);
+            for kind in kinds {
+                assert!(lod_stats_under(&all, true, &code, kind), "{form} {kind:?}: offered");
+                assert!(!lod_stats_under(&none, true, &code, kind), "{form} {kind:?}: not offered");
+                assert!(!lod_stats_under(&crate::gpu::offer_modes::Modes::NONE, true, &code, kind), "{form} {kind:?}: no device");
+                assert!(!lod_stats_under(&all, false, &code, kind), "{form} {kind:?}: not the fixed layout");
+                assert!(!lod_stats_under(&all, true, &rdna::decode_program(&[0xBF81_0000]).unwrap(), kind), "{form} {kind:?}: no sample");
+            }
+        }
+        // Each fact the offer rests on, taken away from the report that offers everything, takes the stage kinds it decides and no other.
+        let take = |f: &dyn Fn(&mut Report)| {
+            let m = modes_of(f);
+            let code = lod_sampling_insts("image_sample_l");
+            kinds.map(|k| lod_stats_under(&m, true, &code, k))
+        };
+        assert_eq!(take(&|r| r.limits.subgroup_supported_operations &= !F::BALLOT), [false; 3]);
+        assert_eq!(take(&|r| r.limits.subgroup_supported_operations &= !F::ARITHMETIC), [false; 3]);
+        assert_eq!(take(&|r| r.limits.subgroup_supported_operations &= !F::BASIC), [false; 3]);
+        assert_eq!(take(&|r| r.features.shader_int64 = false), [false; 3]);
+        assert_eq!(take(&|r| r.features.buffer_device_address = false), [false; 3]);
+        assert_eq!(take(&|r| r.features.vertex_pipeline_stores_and_atomics = false), [false, true, true]);
+        assert_eq!(take(&|r| r.features.fragment_stores_and_atomics = false), [true, false, true]);
+        assert_eq!(take(&|r| r.limits.subgroup_supported_stages &= !S::VERTEX), [false, true, true]);
+        assert_eq!(take(&|r| r.limits.subgroup_supported_stages &= !S::FRAGMENT), [true, false, true]);
+        assert_eq!(take(&|r| r.limits.subgroup_supported_stages &= !S::COMPUTE), [true, true, false]);
+        assert_eq!(take(&|_| {}), [true; 3]);
+        // The decision is the one of the offer the modes hold: for every offer of the three stage kinds the answer is that bit.
+        let code = lod_sampling_insts("image_sample_lz");
+        for bits in 0..8u32 {
+            let lod = [bits & 1 != 0, bits & 2 != 0, bits & 4 != 0];
+            let m = crate::gpu::offer_modes::Modes { lod, ..all };
+            assert_eq!(kinds.map(|k| lod_stats_under(&m, true, &code, k)), lod, "{bits}");
+        }
+        // Every sample form the feedback has a rule for (`lodfeed::lod_use`: a gradient, a compare, a gather) is translated with it where the offer
+        // is made; a form that reads no texel (`image_get_lod`) is no feedback on any report.
+        for form in ["image_sample_d", "image_sample_c", "image_gather4"] {
+            let counted = lod_sampling_insts(form);
+            assert!(lod_stats_under(&all, true, &counted, StageKind::Fragment), "{form}");
+            assert!(!lod_stats_under(&none, true, &counted, StageKind::Fragment), "{form}: not offered");
+        }
+        let reads_no_texel = lod_sampling_insts("image_get_lod");
+        for kind in kinds {
+            assert!(!lod_stats_under(&all, true, &reads_no_texel, kind), "image_get_lod {kind:?}");
+        }
+    }
+
+    /// Row fl3lodcs3 (the store tool and the stage decode agree): `DeviceFacts` carries no LOD offer, and no LOD decision of the decode reads the
+    /// process's device (its Vulkan context, a device report, `DeviceFacts::of_device`): the stage decode takes the offer from
+    /// `offer_modes::current()` and the store tool from the modes it is given, both through `lod_stats_under`.
+    #[test]
+    fn no_lod_decision_of_the_stage_decode_reads_the_process_device() {
+        let production = include_str!("stagedecode.rs").split("mod tests {").next().unwrap().to_string();
+        let code: String = production.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
+        for needle in [["device", ".lod"], ["of_device()", ".lod"], ["lod: super::lodfeed", "::device_offer"], ["device_", "report"]] {
+            let n = needle.concat();
+            assert!(!code.contains(&n), "the stage decode uses {n}");
+        }
+        assert_eq!(code.matches("lod_stats_under(").count(), 3, "the definition and the two calls (stage decode, one form of a recorded spec)");
+        assert!(code.contains("lod_stats_under(crate::gpu::offer_modes::current(), ring, &code.insts, spec.stage)"), "the stage decode");
+        assert!(code.contains("lod_stats_under(modes, ring, &insts, spec.stage)"), "the store tool's form");
+        let facts = code.split("pub struct DeviceFacts {").nth(1).unwrap().split("\n}").next().unwrap();
+        assert!(!facts.contains("lod"), "DeviceFacts has no LOD offer: {facts}");
+    }
+
+    /// A vertex program that exports POS0 and then `targets`, all four channels.
+    fn vertex_exporting(targets: &[u32]) -> (Vec<u32>, Vec<rdna::Inst>) {
+        let mut words = Vec::new();
+        for t in [12u32].iter().chain(targets) {
+            words.extend([0xF800_0000 | (t << 4) | 0xF | (1 << 11), 0x0302_0100]);
+        }
+        words.push(0xBF81_0000);
+        let insts = rdna::decode_program(&words).unwrap();
+        (words, insts)
+    }
+
+    /// The layout of the vertex stage's position exports is asked of the device by the name of what is missing, whatever the device (a
+    /// made-up report included), and a program with no export after POS0 asks nothing and has no layout.
+    #[test]
+    fn the_vertex_stage_layout_is_asked_of_the_device_by_name() {
+        use rdna::translate::posexport::{refusal as pr, Offer, MASK};
+        let (_, layer) = vertex_exporting(&[13]);
+        let (_, none) = vertex_exporting(&[]);
+        let full = Offer { clip_distance: true, cull_distance: true, output_layer: true, output_viewport_index: true, viewport_index_layer_ext: true, multi_viewport: true, max_clip: 8, max_cull: 8, max_combined: 8, max_viewports: 16, max_framebuffer_layers: 256 };
+        let dev = |vs_out| DeviceFacts { vs_out, ..DeviceFacts::default() };
+        let name = |r: Result<Option<u32>, Refuse>| r.err().map(|e| e.detail);
+        let (misc_layer, clip0, cull0) = (1u32 << 21 | 1 << 18, 1u32 << 22 | 1, 1u32 << 22 | 1 << 8);
+        // A layer export with the feature off, on a made-up device that reports nothing and on one that lacks one piece each.
+        assert_eq!(name(vs_out_spec(&layer, misc_layer, &DeviceFacts::default())), Some(pr::DEVICE_LAYER));
+        assert_eq!(name(vs_out_spec(&layer, misc_layer, &dev(Offer { output_layer: false, ..full }))), Some(pr::DEVICE_LAYER));
+        assert_eq!(name(vs_out_spec(&layer, misc_layer, &dev(Offer { viewport_index_layer_ext: false, ..full }))), Some(pr::DEVICE_VIEWPORT_LAYER_EXT));
+        assert_eq!(name(vs_out_spec(&layer, 1 << 21 | 1 << 19, &dev(Offer { output_viewport_index: false, ..full }))), Some(pr::DEVICE_VIEWPORT));
+        assert_eq!(name(vs_out_spec(&layer, clip0, &dev(Offer { clip_distance: false, ..full }))), Some(pr::DEVICE_CLIP));
+        assert_eq!(name(vs_out_spec(&layer, cull0, &dev(Offer { cull_distance: false, ..full }))), Some(pr::DEVICE_CULL));
+        // The device's limits count the two Z planes the stage always has.
+        assert_eq!(name(vs_out_spec(&layer, clip0, &dev(Offer { max_clip: 2, ..full }))), Some(pr::DEVICE_MAX_CLIP));
+        assert_eq!(vs_out_spec(&layer, clip0, &dev(Offer { max_clip: 3, ..full })).unwrap(), Some(clip0));
+        // A device that offers everything takes the layout (under the mask); an enabled distance with no vector is the layout's refusal.
+        assert_eq!(vs_out_spec(&layer, misc_layer | 0xFF00_0000, &dev(full)).unwrap(), Some(misc_layer));
+        assert_eq!(MASK & misc_layer, misc_layer);
+        assert_eq!(name(vs_out_spec(&layer, 1, &dev(full))), Some(pr::DISTANCE_VECTOR_OFF));
+        // Must change nothing: no export after POS0, no layout, whatever the register holds and whatever the device is.
+        for word in [0, misc_layer, clip0, 0xFFFF_FFFF] {
+            assert_eq!(vs_out_spec(&none, word, &DeviceFacts::default()).unwrap(), None, "{word:#x}");
+            assert_eq!(vs_out_spec(&none, word, &dev(full)).unwrap(), None, "{word:#x}");
+        }
+    }
+
+    /// The store tool's canonical spec of a vertex stage has the layout its header recorded, and a header that records none cannot state
+    /// it for a program that exports after POS0.
+    #[test]
+    fn a_recorded_vertex_stage_takes_its_layout_from_the_header() {
+        // The recorded form checks the process's Vulkan offer. Use a child without a device.
+        if !crate::mem::test_state::isolated(concat!(module_path!(), "::a_recorded_vertex_stage_takes_its_layout_from_the_header")) {
+            return;
+        }
+        let (words, _) = vertex_exporting(&[13]);
+        let mut spec = common_spec_of(&DeviceFacts::default(), StageKind::Vertex);
+        assert_eq!(one_form_recorded_spec(&words, &mut spec, true, &crate::gpu::offer_modes::Modes::NONE, None), Err("vs_out_layout_unrecorded".to_string()));
+        // A recorded layout reaches the device check (this process has no device: the layer is refused by name).
+        let mut spec = common_spec_of(&DeviceFacts::default(), StageKind::Vertex);
+        assert_eq!(one_form_recorded_spec(&words, &mut spec, true, &crate::gpu::offer_modes::Modes::NONE, Some(1 << 21 | 1 << 18)), Err(rdna::translate::posexport::refusal::DEVICE_LAYER.to_string()));
+        // No export after POS0: no layout needed, none made, the spec as it was.
+        let (words, _) = vertex_exporting(&[]);
+        let (mut a, mut b) = (common_spec_of(&DeviceFacts::default(), StageKind::Vertex), common_spec_of(&DeviceFacts::default(), StageKind::Vertex));
+        one_form_recorded_spec(&words, &mut a, true, &crate::gpu::offer_modes::Modes::NONE, None).unwrap();
+        one_form_recorded_spec(&words, &mut b, true, &crate::gpu::offer_modes::Modes::NONE, Some(0xFFFF_FFFF)).unwrap();
+        assert_eq!((a.vs_out, b.vs_out), (None, None));
+        assert_eq!(a, b);
     }
 
     #[test]
@@ -3413,8 +3665,9 @@ mod tests {
 
     /// The registers of a draw's stencil state: DB_SHADER_CONTROL, DB_DEPTH_CONTROL, DB_STENCIL_CONTROL, DB_STENCIL_INFO and DB_DEPTH_VIEW.
     fn stencil_regs(shader_control: u32, depth_control: u32, stencil_control: u32, stencil_info: u32, depth_view: u32) -> Regs {
-        // The stage interface registers at the values the saved streams send (`iface_baseline`), which the pixel decode requires.
-        let mut regs = super::iface_baseline();
+        // The values every saved command stream sends for the stage interface (the raster state and stage tables' `Only` values), then the
+        // registers the decision under test reads.
+        let mut regs = iface_baseline();
         for (a, v) in [(0x2880C, shader_control), (0x28800, depth_control), (0x2842C, stencil_control), (0x28044, stencil_info), (0x28008, depth_view)] {
             regs.ctx[((a - 0x28000) / 4) as usize] = v;
         }
@@ -3622,7 +3875,7 @@ mod tests {
 /// The registers of a draw that sends the values every saved command stream sends for the stage interface: each `Only` field at its
 /// first value, every `Any` and `Gated` field zero, no pixel interpolants.
 #[cfg(test)]
-pub(in crate::gpu) fn iface_baseline() -> Regs {
+pub(crate) fn iface_baseline() -> Regs {
     let mut regs = Regs::new();
     for f in FIELDS {
         if let Rule::Only(v) = f.rule {
@@ -4033,6 +4286,11 @@ mod r8_tests {
                         let spec = got.unwrap_or_else(|e| panic!("{note}: refused {e}"));
                         if f.row == "sh-0027" || f.row == "sh-0126" {
                             assert_eq!(spec.cs_rsrc2, x << 6, "{note}: the trap bit is kept");
+                            assert_eq!(Spec { cs_rsrc2: 0, ..spec }, Spec { cs_rsrc2: 0, ..want.clone() }, "{note}");
+                        } else if f.row == "sh-0023" || f.row == "sh-0024" {
+                            // The POPS collision loads (cgshdpopsxlate): both values taken, the bit kept in the pixel stage's spec (`RSRC2_PS_BITS`) for
+                            // the SGPRs the translation seeds (`translate::ps_collision_sgprs`), nothing else of the spec changes.
+                            assert_eq!(spec.cs_rsrc2, x << f.lo, "{note}: the load bit is kept");
                             assert_eq!(Spec { cs_rsrc2: 0, ..spec }, Spec { cs_rsrc2: 0, ..want.clone() }, "{note}");
                         } else if matches!(f.rule, Rule::Vgprs) {
                             // VGPRS is the program's own allocation (Spec::vgprs, RDNA 2 ISA 3.6.1): a taken value sets it and nothing else.

@@ -12,7 +12,7 @@
 use super::compute::{At, ComputeBook, DispatchPacket, GuestRange, ProgramRegistry, Verdict, refusal};
 use super::effects::{Host, LabelBook, addr64, compare};
 use super::regs::{REG_VGT_INDEX_TYPE, Regs, Space, regdisp};
-use super::savefmt::{CpuVer, RegSeed};
+use super::savefmt::{CpuVer, DataBase, IndirectSeed, RegSeed};
 use super::submit::{Spine, Stop};
 use super::trace::TraceWriter;
 use super::{Counts, FlipSink, Skips, name};
@@ -37,8 +37,6 @@ const MAX_DEPTH: u32 = 8;
 const BRANCH_FUNCTION_UNDEFINED: u32 = 7;
 /// A BRANCH compare function no source defines (`branch_function_unmodelled:7`).
 const BRANCH_FUNCTION_UNMODELLED: &str = "branch_function_unmodelled:";
-/// A BRANCH with nonzero mode bits (`ctl & 3`; `branch_mode_unmodelled:<mode>`): no source gives them a meaning.
-const BRANCH_MODE_UNMODELLED: &str = "branch_mode_unmodelled:";
 /// A DMA_DATA with `sas` set and a `src_sel` of 1 (gds) or 3 (l2); the detail is the `src_sel` (`dma_data_src_sel_sas_unmodelled:1`).
 const DMA_DATA_SRC_SEL_SAS_UNMODELLED: &str = "dma_data_src_sel_sas_unmodelled:";
 
@@ -289,6 +287,10 @@ pub struct Reader {
     pub(super) dispatch_indirect_base: u64,
     /// See `CommandCtx::bases_unknown`.
     pub(super) bases_unknown: u8,
+    /// SET_BASE base_index 5 (PAL `indirect_data_base`), per shader type (graphics, compute): the base a DMA_DATA's indirect address is added to. Like the
+    /// other persistent CP state it stays across submissions of the queue (this reader lives as long as the queue), and a saved frame's walk starts with the
+    /// one its `RegSeed` holds (`IndirectSeed`): `Absent` until a SET_BASE sets it, `Unrecorded` when the seed's source did not record it.
+    pub(super) indirect_data_base: [DataBase; 2],
     pub(super) pred: Option<Pred>,
     ctx_stack: Vec<super::regs::ContextState>,
     pub(super) markers: u32,
@@ -333,6 +335,7 @@ impl Reader {
             draw_indirect_base: 0,
             dispatch_indirect_base: 0,
             bases_unknown: 0,
+            indirect_data_base: [DataBase::Absent; 2],
             pred: None,
             ctx_stack: Vec::new(),
             markers: 0,
@@ -387,6 +390,18 @@ impl Reader {
         self.draw_indirect_base = s.draw_indirect_base;
         self.dispatch_indirect_base = s.dispatch_indirect_base;
         self.pred = s.pred;
+        // The SET_BASE state: a seed that records it gives the queue's own; one that does not (a version 1 file, the old core's snapshot) leaves the
+        // base_index 5 bases unrecorded, which a DMA_DATA that needs one names (`dma_data_indirect_base_not_in_seed`) and no undecoded SET_BASE is assumed.
+        match s.indirect {
+            Some(i) => {
+                self.indirect_data_base = i.data_base;
+                self.bases_unknown = i.unknown;
+            }
+            None => {
+                self.indirect_data_base = [DataBase::Unrecorded; 2];
+                self.bases_unknown = 0;
+            }
+        }
         regdisp::seed_pass(&mut self.regs);
     }
 
@@ -403,6 +418,9 @@ impl Reader {
             draw_indirect_base: self.draw_indirect_base,
             dispatch_indirect_base: self.dispatch_indirect_base,
             pred: self.pred,
+            // Nothing recorded (every base unrecorded, none undecoded) is what a seed without the field means: it round-trips as the same.
+            indirect: (self.indirect_data_base != [DataBase::Unrecorded; 2] || self.bases_unknown != 0)
+                .then_some(IndirectSeed { data_base: self.indirect_data_base, unknown: self.bases_unknown }),
         }
     }
 
@@ -750,7 +768,10 @@ impl Reader {
                 // pair, or a reserved bit set, is a base this reader does not decode: both indirect bases are then unknown
                 // (`bases_unknown`) until a SET_BASE that sets one, and a command that stands on one refuses.
                 let compute = h & 2 != 0;
-                if p(1) & 7 == 0 && ((p(0) == 1) || (p(0) == 2 && compute)) {
+                if p(1) & 7 == 0 && p(0) == 5 {
+                    // base_index 5, `indirect_data_base`: the base of DMA_DATA's indirect addresses, one per shader type; neither indirect-draw base changes.
+                    self.indirect_data_base[compute as usize] = DataBase::Set(addr64(p(1), p(2)));
+                } else if p(1) & 7 == 0 && ((p(0) == 1) || (p(0) == 2 && compute)) {
                     let base = addr64(p(1), p(2));
                     if compute {
                         self.dispatch_indirect_base = base;
@@ -786,7 +807,7 @@ impl Reader {
             op::DMA_DATA => {
                 self.probe_cmd("cp dma_data", opcode, self.counts.dma_data + 1);
                 if self.dma_data_source_defined(p(0), p(5)) {
-                    self.dma_data(p)
+                    self.dma_data(p, h & 2 != 0)
                 }
             }
             op::RELEASE_MEM => {
@@ -1118,18 +1139,22 @@ impl Reader {
     }
 
     /// The private BRANCH's control dword (`mode | func << 8`, `sceAgcCbBranch` writes `mode & 3` and `func & 7`). The compare function is the
-    /// WAIT_REG_MEM function: PAL `ME_WAIT_REG_MEM_function_enum` defines 0 to 6 and no value 7 (`compare` has no answer for it). Nothing the port
-    /// holds gives the two mode bits (`ctl & 3`) a meaning. Either one makes the packet refuse by name: no condition is read and neither buffer
-    /// is taken (the walk goes on after the packet). Cost: two compares on the control dword already read.
+    /// WAIT_REG_MEM function: PAL `ME_WAIT_REG_MEM_function_enum` defines 0 to 6 and no value 7 (`compare` has no answer for it): that packet refuses
+    /// by name, no condition is read and neither buffer is taken. The two mode bits (`ctl & 3`) have no published meaning; the same library's
+    /// `sceAgcDcbJump` (`jump` in `hle/libs/agc_cmd.rs`) takes mode 1 as chain and 0 as call, and a call runs the target and returns to the packet
+    /// after it, so it never drops a command a chain would have run (a chain ends its buffer). Every mode therefore runs as the mode 0 call-and-return
+    /// walk, counted `branch_mode_as_call:<mode>` for a mode other than 0. Cost: two compares on the control dword already read; a count per
+    /// nonzero mode.
     fn branch_fields_defined(&mut self, ctl: u32) -> bool {
         let (func, mode) = ((ctl >> 8) & 7, ctl & 3);
         if func == BRANCH_FUNCTION_UNDEFINED {
             self.skips.note_detail(BRANCH_FUNCTION_UNMODELLED, func);
+            return false;
         }
         if mode != 0 {
-            self.skips.note_detail(BRANCH_MODE_UNMODELLED, mode);
+            self.skips.note_detail(name::BRANCH_MODE_AS_CALL, mode);
         }
-        func != BRANCH_FUNCTION_UNDEFINED && mode == 0
+        true
     }
 
     /// DMA_DATA `src_sel` (dword 1 bits 30:29, PAL `ME_DMA_DATA_src_sel_enum`: 0 `src_addr_using_sas`, 1 `gds`, 2 `data`, 3 `src_addr_using_l2`)

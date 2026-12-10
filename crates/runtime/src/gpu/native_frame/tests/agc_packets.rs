@@ -315,9 +315,9 @@ fn r12_private_branch_picks_buffer_1_or_2_from_the_64_bit_word_under_the_mask() 
 }
 
 /// The private BRANCH's control dword is `mode | func << 8` (`sceAgcCbBranch` writes `mode & 3` and `func & 7`, so the game library can write func 7 and
-/// any mode). PAL `ME_WAIT_REG_MEM_function_enum` defines the function values 0 to 6 only, and no source gives the mode bits a meaning: func 7 and
-/// every nonzero mode value refuse by name (`branch_function_unmodelled:7`, `branch_mode_unmodelled:<mode>`), read no condition, take neither buffer
-/// and the walk goes on after the packet. Must change nothing: funcs 0 to 6 with mode 0 choose a buffer as before and name nothing.
+/// any mode). PAL `ME_WAIT_REG_MEM_function_enum` defines the function values 0 to 6 only: func 7 refuses by name (`branch_function_unmodelled:7`), reads
+/// no condition, takes neither buffer and the walk goes on after the packet. No source gives the mode bits a meaning: every nonzero mode runs as the
+/// mode 0 call-and-return walk and is counted `branch_mode_as_call:<mode>`. Must change nothing: funcs 0 to 6 with mode 0 choose a buffer as before and name nothing.
 #[test]
 fn fuagcbranch_func_7_and_nonzero_mode_refuse_by_name_and_take_no_buffer() {
     let (cond, l1, l2, after) = (BASE + 0x8_0000, BASE + 0x8_1000, BASE + 0x8_2000, BASE + 0x8_3000);
@@ -342,17 +342,24 @@ fn fuagcbranch_func_7_and_nonzero_mode_refuse_by_name_and_take_no_buffer() {
         assert_eq!((rig.counts().draws, rig.host.get(after)), (0, 0x33), "the walk goes on after the packet");
         assert!(rig.reader.stops.is_empty());
     }
-    // Every nonzero mode value with every function (0 to 7): named by mode (and by function too when it is 7), no buffer, whatever the comparison says.
+    // Every nonzero mode value with every function (0 to 6): the mode 0 call-and-return walk by the comparison (word 5, reference 5), counted by mode;
+    // function 7 refuses by its own name and takes no buffer, and no mode count (the packet is not carried out).
     for mode in 1u32..=3 {
         for func in 0u32..=7 {
             let rig = branch((func << 8) | mode, 5, 5);
-            assert_eq!(taken(&rig), (false, false), "func {func} mode {mode}");
-            let mut want = vec![(format!("branch_mode_unmodelled:{mode}"), 1u64)];
+            let ctx = format!("func {func} mode {mode}");
             if func == 7 {
-                want.insert(0, ("branch_function_unmodelled:7".to_string(), 1));
+                assert_eq!(taken(&rig), (false, false), "{ctx}");
+                assert_eq!(named_skips(&rig), vec![("branch_function_unmodelled:7".to_string(), 1)], "{ctx}");
+                assert_eq!((rig.counts().draws, rig.host.get(after)), (0, 0x33));
+                continue;
             }
-            assert_eq!(named_skips(&rig), want, "func {func} mode {mode}");
-            assert_eq!((rig.counts().draws, rig.host.get(after)), (0, 0x33));
+            let pass = matches!(func, 0 | 2 | 3 | 5);
+            assert_eq!(taken(&rig), (pass, !pass), "{ctx}");
+            assert_eq!(named_skips(&rig), vec![(format!("branch_mode_as_call:{mode}"), 1u64)], "{ctx}");
+            // Call and return: the packet after the branch runs, and the draw of buffer 2 is counted.
+            assert_eq!((rig.counts().draws, rig.host.get(after)), (!pass as u64, 0x33), "{ctx}");
+            assert!(rig.reader.stops.is_empty(), "{ctx}");
         }
     }
     // The refusal reads nothing: with an unmapped condition word func 7 names only itself, not the unreadable condition.

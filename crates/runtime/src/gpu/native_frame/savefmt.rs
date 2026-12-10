@@ -1202,6 +1202,8 @@ pub fn check_gpuw(i: usize, ranges: &[(u64, u64)], meta: (u64, u64)) -> Result<(
 
 /// Start of `regs-<i>.bin`.
 pub const REGS_MAGIC: &[u8; 8] = b"NFREGS1\0";
+/// Start of a `regs-<i>.bin` of version 2: each queue also carries its SET_BASE state (`IndirectSeed`); version 1 (above) records none.
+pub const REGS_MAGIC_V2: &[u8; 8] = b"NFREGS2\0";
 /// Decoder limits (a corrupt length must not allocate without bound): dwords per register space, stack depth.
 const MAX_SPACE_DWORDS: usize = 1 << 20;
 const MAX_STACK: usize = 4096;
@@ -1221,6 +1223,26 @@ pub struct PredSeed {
     pub has_count: bool,
 }
 
+/// A SET_BASE base_index 5 base (PAL `PFP_SET_BASE_base_index_enum` 5 `indirect_data_base`) of one shader type, as a queue's state holds it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DataBase {
+    /// No SET_BASE of this base_index and shader type has come since the queue began: the queue holds none.
+    #[default]
+    Absent,
+    /// A SET_BASE set it (the address, its low 3 bits zero).
+    Set(u64),
+    /// The source of the state did not record it (a file of version 1, the old core's snapshot): whether the queue held one is not known.
+    Unrecorded,
+}
+
+/// The SET_BASE state a queue keeps beyond the draw and dispatch indirect bases of `RegSeed`: the base_index 5 base of each shader type (graphics,
+/// compute) and which indirect-draw bases an undecoded SET_BASE may have changed (`Reader::bases_unknown`: bit 0 the draw base, bit 1 the dispatch base).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IndirectSeed {
+    pub data_base: [DataBase; 2],
+    pub unknown: u8,
+}
+
 /// One queue's command-processor state: the full register arrays, the fields a frame's packets read that earlier
 /// frames set, the context stack and the predicate.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1236,15 +1258,23 @@ pub struct RegSeed {
     pub draw_indirect_base: u64,
     pub dispatch_indirect_base: u64,
     pub pred: Option<PredSeed>,
+    /// The SET_BASE state beyond the two indirect-draw bases. None: the source did not record it (a version 1 file, the old core): the base_index 5
+    /// base of both shader types is then `DataBase::Unrecorded` and no undecoded SET_BASE is assumed.
+    pub indirect: Option<IndirectSeed>,
 }
 
 /// `regs-<i>.bin`, little endian: `REGS_MAGIC`, queue count u32, then per queue: queue u32, ctx/sh/uc lengths u32 (dwords),
 /// stack depth u32, index_base u64, index_count u32, num_instances u32, draw_indirect_base u64, dispatch_indirect_base
 /// u64, pred present u32 (0 or 1), pred op u32, cond u32, addr u64, count u32; then the ctx, sh and uc words, then each
 /// stack entry as a length u32 and its words.
+///
+/// Version 2 (`REGS_MAGIC_V2`, written only when a queue has an `IndirectSeed`; else version 1 as before, byte for byte) adds after `count`: indirect
+/// present u32 (0 or 1), graphics and compute base_index 5 state u32 each (0 absent, 1 set, 2 unrecorded), their addresses u64 each (0 unless set),
+/// and the undecoded-base mark u32 (bits 1:0). A queue with no `IndirectSeed` writes zeros there (read back as not recorded).
 pub fn encode_regs(seeds: &[(u32, RegSeed)]) -> Vec<u8> {
+    let v2 = seeds.iter().any(|(_, s)| s.indirect.is_some());
     let mut out = Vec::new();
-    out.extend_from_slice(REGS_MAGIC);
+    out.extend_from_slice(if v2 { REGS_MAGIC_V2 } else { REGS_MAGIC });
     out.extend_from_slice(&(seeds.len() as u32).to_le_bytes());
     for (q, s) in seeds {
         for v in [*q, s.ctx.len() as u32, s.sh.len() as u32, s.uc.len() as u32, s.stack.len() as u32] {
@@ -1261,6 +1291,21 @@ pub fn encode_regs(seeds: &[(u32, RegSeed)]) -> Vec<u8> {
         out.extend_from_slice(&(p.cond | p.hint << 1 | p.cont << 2 | (p.has_count as u32) << 3).to_le_bytes());
         out.extend_from_slice(&p.addr.to_le_bytes());
         out.extend_from_slice(&p.count.to_le_bytes());
+        if v2 {
+            let i = s.indirect.unwrap_or_default();
+            out.extend_from_slice(&(s.indirect.is_some() as u32).to_le_bytes());
+            let enc = |b: DataBase| match b {
+                DataBase::Absent => (0u32, 0u64),
+                DataBase::Set(a) => (1, a),
+                DataBase::Unrecorded => (2, 0),
+            };
+            let (g, c) = (enc(i.data_base[0]), enc(i.data_base[1]));
+            out.extend_from_slice(&g.0.to_le_bytes());
+            out.extend_from_slice(&c.0.to_le_bytes());
+            out.extend_from_slice(&g.1.to_le_bytes());
+            out.extend_from_slice(&c.1.to_le_bytes());
+            out.extend_from_slice(&(i.unknown as u32).to_le_bytes());
+        }
         for w in s.ctx.iter().chain(&s.sh).chain(&s.uc) {
             out.extend_from_slice(&w.to_le_bytes());
         }
@@ -1301,9 +1346,11 @@ impl Cursor<'_> {
 
 pub fn decode_regs(bytes: &[u8]) -> Result<Vec<(u32, RegSeed)>, String> {
     let mut c = Cursor(bytes);
-    if c.take(8)? != REGS_MAGIC {
-        return Err("regs file: bad magic".into());
-    }
+    let v2 = match c.take(8)? {
+        m if m == REGS_MAGIC => false,
+        m if m == REGS_MAGIC_V2 => true,
+        _ => return Err("regs file: bad magic".into()),
+    };
     let n = c.u32()? as usize;
     let mut out = Vec::new();
     for _ in 0..n {
@@ -1320,6 +1367,22 @@ pub fn decode_regs(bytes: &[u8]) -> Result<Vec<(u32, RegSeed)>, String> {
             1 => Some(PredSeed { op, cond: cond & 1, hint: cond >> 1 & 1, cont: cond >> 2 & 1, addr, count, has_count: cond & 8 != 0 || count != 0 }),
             x => return Err(format!("regs file: predicate flag {x}")),
         };
+        if v2 {
+            let (present, gt, ct, ga, ca, unknown) = (c.u32()?, c.u32()?, c.u32()?, c.u64()?, c.u64()?, c.u32()?);
+            let dec = |tag: u32, addr: u64, which: &str| match (tag, addr) {
+                (0, 0) => Ok(DataBase::Absent),
+                (1, a) if a & 7 == 0 => Ok(DataBase::Set(a)),
+                (2, 0) => Ok(DataBase::Unrecorded),
+                _ => Err(format!("regs file: the {which} base_index 5 base has state {tag} and address {addr:#x}")),
+            };
+            s.indirect = match present {
+                0 if (gt, ct, ga, ca, unknown) != (0, 0, 0, 0, 0) => return Err("regs file: SET_BASE fields set on a queue that records none".into()),
+                0 => None,
+                1 if unknown & !3 != 0 => return Err(format!("regs file: undecoded SET_BASE mark {unknown:#x}")),
+                1 => Some(IndirectSeed { data_base: [dec(gt, ga, "graphics")?, dec(ct, ca, "compute")?], unknown: unknown as u8 }),
+                x => return Err(format!("regs file: SET_BASE record flag {x}")),
+            };
+        }
         s.ctx = c.words(nc)?;
         s.sh = c.words(ns)?;
         s.uc = c.words(nu)?;
@@ -1879,6 +1942,7 @@ frame.2.cpuv=cpuv-2.bin versions=3
             draw_indirect_base: 0x4_0040_0000,
             dispatch_indirect_base: 0x4_0050_0000,
             pred: (k == 1).then_some(PredSeed { op: 2, cond: 1, hint: 1, cont: 1, addr: 0x4_0060_0000, count: 4, has_count: true }),
+            indirect: None,
         };
         let seeds = vec![(crate::gpu::GFX, seed(0)), (0x50, seed(1))];
         let bytes = encode_regs(&seeds);
@@ -1903,6 +1967,53 @@ frame.2.cpuv=cpuv-2.bin versions=3
         assert_eq!(read_regs(&dir, 3).unwrap(), seeds);
         assert!(read_regs(&dir, 4).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `regs-<i>.bin` version 2 (piece cpbaseseed): the SET_BASE state of each queue. Every state of each field, a queue with none beside one with, the
+    /// version 1 bytes unchanged when no queue records, an older file loading with the field not recorded, and every malformed field refused by name.
+    #[test]
+    fn regs_version_2_carries_the_set_base_state_and_version_1_files_load_as_not_recorded() {
+        let plain = |k: u64| RegSeed { index_base: k, ctx: vec![1; 8], sh: vec![2; 4], uc: vec![3; 4], stack: vec![vec![4; 8]], ..Default::default() };
+        // No queue records: version 1, byte for byte what an older tool wrote, and it loads with the field not recorded.
+        let v1 = encode_regs(&[(crate::gpu::GFX, plain(1)), (0x50, plain(2))]);
+        assert_eq!(&v1[..8], REGS_MAGIC);
+        let back = decode_regs(&v1).unwrap();
+        assert!(back.iter().all(|(_, s)| s.indirect.is_none()));
+        // Every state of the three fields, a queue without next to one with.
+        for g in [DataBase::Absent, DataBase::Set(0x4_0000_0008), DataBase::Unrecorded] {
+            for c in [DataBase::Absent, DataBase::Set(0x4_0001_0000), DataBase::Unrecorded] {
+                for unknown in 0u8..4 {
+                    let with = RegSeed { indirect: Some(IndirectSeed { data_base: [g, c], unknown }), ..plain(3) };
+                    let seeds = vec![(crate::gpu::GFX, with), (0x50, plain(4))];
+                    let bytes = encode_regs(&seeds);
+                    assert_eq!(&bytes[..8], REGS_MAGIC_V2);
+                    assert_eq!(decode_regs(&bytes).unwrap(), seeds, "{g:?} {c:?} {unknown}");
+                    assert!(decode_regs(&bytes[..bytes.len() - 1]).is_err());
+                }
+            }
+        }
+        // Malformed v2 fields. The first queue's block starts after magic, count and the 15 header words of `encode_regs`.
+        let seeds = vec![(crate::gpu::GFX, RegSeed { indirect: Some(IndirectSeed { data_base: [DataBase::Set(0x4_0000_0000), DataBase::Absent], unknown: 1 }), ..plain(5) })];
+        let good = encode_regs(&seeds);
+        let at = 8 + 4 + 4 * 5 + 8 + 4 + 4 + 8 + 8 + 4 * 3 + 8 + 4;
+        let word = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+        assert_eq!((word(&good, at), word(&good, at + 4), word(&good, at + 8), word(&good, at + 28)), (1, 1, 0, 1), "layout: present, graphics tag, compute tag, mark");
+        let set = |o: usize, v: u32| {
+            let mut b = good.clone();
+            b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+            b
+        };
+        for (o, v, what) in [(at, 2, "present flag"), (at + 4, 3, "state tag"), (at + 4, 0, "absent with an address"), (at + 28, 4, "mark bits"), (at + 12, 4, "base low bits")] {
+            assert!(decode_regs(&set(o, v)).is_err(), "{what}");
+        }
+        // A queue that records nothing beside one that does (version 2): it decodes as not recorded; fields set on it are refused.
+        let two = encode_regs(&[(crate::gpu::GFX, plain(8)), (0x51, RegSeed { indirect: Some(IndirectSeed::default()), ..plain(9) })]);
+        assert_eq!(&two[..8], REGS_MAGIC_V2);
+        let again = decode_regs(&two).unwrap();
+        assert_eq!((again[0].1.indirect, again[1].1.indirect), (None, Some(IndirectSeed::default())));
+        let mut dirty = two.clone();
+        dirty[at + 4..at + 8].copy_from_slice(&2u32.to_le_bytes());
+        assert!(decode_regs(&dirty).is_err(), "fields set on a queue that records none");
     }
 
     #[test]

@@ -365,7 +365,7 @@ pub struct OldWriterWaits {
 /// bits 7:6 are 2 or 3 and bits 9:8 are 0 reads as PM4 operation 2 or 3 as well, and a trace does not record who wrote a packet:
 /// the loader cannot tell the old writer's argument from a PM4 operation, so it converts neither way and names the packet
 /// (`old_writer_wait_ambiguous`: buffer base, dword offset, bits 7:6). The packet stays as the trace holds it and the decoder reads it as it
-/// reads any packet of that operation (operation 2 is the named refusal `wait_op_cond`; operation 3 runs as the plain memory
+/// reads any packet of that operation (operation 2 runs as the plain wait, `wait_op_cond_as_wait`; operation 3 runs as the plain memory
 /// wait the headers define); nothing is converted from a guess. A trace in PM4 form (operations 0 and 3 as the headers define
 /// them, engine select in bits 9:8) has no such packet but a deliberate operation 2 or 3. Cost: the same one pass over a frame's
 /// trace dwords when the save's frame loads; one compare per wait packet more; nothing per frame in the replay loops.
@@ -1556,12 +1556,12 @@ mod tests {
     fn a_converted_wait_runs_as_a_plain_wait_and_a_pm4_correct_trace_converts_nothing() {
         let old = old_wait(0x53, 0x4175_7E00, 0x10, 980, 0x190);
         let report = trace::replay(&[rec(crate::gpu::GFX, old.clone())]);
-        assert_eq!(trace::skips_of(&report, "gfx").count(crate::gpu::native_frame::name::WAIT_OP_WRITE_REG), 1, "unconverted: the PM4 decoder refuses operation 1");
+        assert_eq!(trace::skips_of(&report, "gfx").count(crate::gpu::native_frame::name::WAIT_OP_WRITE_REG_MEMORY_SPACE), 1, "unconverted: the PM4 decoder refuses operation 1 in memory space");
         let mut records = vec![rec(crate::gpu::GFX, old)];
         assert_eq!(convert_old_writer_waits(&mut records), 1);
         let report = trace::replay(&records);
         let skips = trace::skips_of(&report, "gfx");
-        assert_eq!(skips.count(crate::gpu::native_frame::name::WAIT_OP_WRITE_REG), 0);
+        assert_eq!(skips.count(crate::gpu::native_frame::name::WAIT_OP_WRITE_REG_MEMORY_SPACE), 0);
         assert_eq!(skips.count(crate::gpu::native_frame::name::WAIT_ENGINE_UNKNOWN), 0);
         assert_eq!(trace::counts_of(&report, "gfx").waits, 1);
         // A trace the port's own writer made (operation 0, engine 0 or 1) converts nothing.

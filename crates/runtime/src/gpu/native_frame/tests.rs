@@ -126,7 +126,7 @@ fn set_base_of_index_1_sets_the_graphics_or_the_compute_base_by_the_shader_type_
     assert_eq!((s2.draw_indirect_base, s2.dispatch_indirect_base, rig2.reader.bases_unknown), (draw, dispatch, 0));
     assert!(rig2.reader.skips.is_empty(), "{:?}", rig2.reader.skips);
     // Index 2 of the graphics shader type, the other indices of PAL's enum, and a reserved address bit: no base changes, both are unknown.
-    for words in [[2, lo(draw + 0x100), hi(draw)], [5, lo(draw + 0x100), hi(draw)], [1, lo(draw + 0x100) | 1, hi(draw)], [0x11, lo(draw + 0x100), hi(draw)]] {
+    for words in [[2, lo(draw + 0x100), hi(draw)], [6, lo(draw + 0x100), hi(draw)], [1, lo(draw + 0x100) | 1, hi(draw)], [0x11, lo(draw + 0x100), hi(draw)]] {
         let mut rig = Rig::new();
         rig.run(&cat(&[pkt(op::SET_BASE, &[1, lo(draw), hi(draw)]), pkt(op::SET_BASE, &words)]));
         assert_eq!((rig.reader.state().draw_indirect_base, rig.reader.bases_unknown), (draw, 3), "{words:?}");
@@ -1524,7 +1524,7 @@ fn r12_the_header_bits_shader_type_and_reset_filter_cam_change_nothing_outside_s
 }
 
 /// Rows pm4-164, pm4-167 .. pm4-171 (SET_BASE base_index 0 and 3 to 15, and index 2 of the graphics type): every base_index of the 4-bit field in
-/// both shader types: only (1, either) and (2, compute) set a base; every other pair is named `set_base_unknown` and makes both bases unknown.
+/// both shader types: only (1, either), (2, compute) and (5, either: DMA_DATA's indirect base) set a base; every other pair is named `set_base_unknown` and makes both bases unknown.
 #[test]
 fn r12_every_set_base_index_in_both_shader_types_is_a_base_or_named() {
     let a = BASE + 0x1000;
@@ -1533,9 +1533,11 @@ fn r12_every_set_base_index_in_both_shader_types_is_a_base_or_named() {
             let mut rig = Rig::new();
             let words = pkt(op::SET_BASE, &[index, lo(a), hi(a)]);
             rig.run(&if compute { with_header_bits(words, 2) } else { words });
-            let defined = index == 1 || (index == 2 && compute);
+            let defined = index == 1 || index == 5 || (index == 2 && compute);
             assert_eq!(rig.skip(name::SET_BASE_UNKNOWN), if defined { 0 } else { 1 }, "index {index} compute {compute}");
             assert_eq!(rig.reader.bases_unknown == 3, !defined, "index {index} compute {compute}");
+            // base_index 5 (`indirect_data_base`) is its own base: it changes neither indirect-draw base.
+            assert_eq!(rig.reader.indirect_data_base[compute as usize], if index == 5 { super::savefmt::DataBase::Set(a) } else { super::savefmt::DataBase::Absent }, "index {index} compute {compute}");
         }
     }
 }
@@ -1798,7 +1800,7 @@ fn r12_dma_data_selectors_and_hints() {
     for c1 in [2u32, 4, 6] {
         let rig = run(c1, 16);
         assert_eq!(rig.host.get(dst), 0);
-        assert_eq!(named_skips(&rig), vec![("dma_data_indirect_unmodelled".to_string(), 1)]);
+        assert_eq!(named_skips(&rig), vec![("dma_data_indirect_no_base".to_string(), 1)]);
     }
     // A GDS source (src_sel 1) is named and writes nothing.
     let rig = run(1 << 29, 16);
@@ -1900,8 +1902,8 @@ fn r12_wait_reg_mem_function_hints_and_register_space() {
     assert_eq!(rig.skip(name::REG_BEYOND_FILE), 1);
     rig.run(&pkt(op::WAIT_REG_MEM, &[3, 0x30FFC, 0, 0, 0xFFFF_FFFF, 10]));
     assert_eq!(rig.skip(name::OCCLUSION_COUNTER_NOT_MEASURED), 1);
-    // Operation 1 and 2, memory space 2, engine 2 are named and not carried out (rows pm4-291, 292, 289, 296).
-    for (ctl, n) in [((1 << 4) | 3 | (1 << 6), "wait_op_write_reg"), ((1 << 4) | 3 | (2 << 6), "wait_op_cond"), (2 << 4 | 3, "wait_space_unknown"), ((1 << 4) | 3 | (2 << 8), "wait_engine_unknown")] {
+    // Operation 1 in memory space, memory space 2, engine 2 are named and not carried out (rows pm4-291, 292, 289, 296).
+    for (ctl, n) in [((1 << 4) | 3 | (1 << 6), "wait_op_write_reg_memory_space"), (2 << 4 | 3, "wait_space_unknown"), ((1 << 4) | 3 | (2 << 8), "wait_engine_unknown")] {
         let (rig, _) = wait(ctl, 10);
         assert_eq!(named_skips(&rig), vec![(n.to_string(), 1)], "{ctl:#x}");
     }
@@ -2125,6 +2127,7 @@ fn r12_a_flip_queue_that_stays_full_is_refused_by_name_when_the_budget_is_spent(
 }
 
 // Rule tests of the command processor packet forms and waits (owner G350 a): the cases are in tests/cp_forms.rs and tests/cp_rules.rs.
+mod cp_fields;
 mod cp_forms;
 mod cp_rules;
 

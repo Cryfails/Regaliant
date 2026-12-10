@@ -18,6 +18,7 @@ mod dma_stream_tests;
 use super::reader::{Flow, Reader};
 use super::submit::{Effect, Stop, WaitEnd, WaitReq};
 use super::name;
+use super::savefmt::DataBase;
 use crate::hle::libs::agc_cmd::op;
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
@@ -637,6 +638,21 @@ pub(super) fn reg_in_windows(a: u32) -> bool {
     matches!(a, 0x28000..=0x2FFFF | 0xB000..=0xBFFF | 0x30000..=0x3FFFF)
 }
 
+/// The width of a WAIT_REG_MEM register address field (PAL `reg_poll_addr`, `reg_write_addr1`, `reg_write_addr2`: 18 bits).
+const REG_FIELD_MASK: u32 = 0x3_FFFF;
+
+/// A register address as the register file reads it: a byte address in a window stays, a dword (MMIO) index is scaled to its byte address
+/// (the order `Regs::write_by_addr` uses, so a register written by one form is waited on by the same form).
+fn reg_byte_addr(r: u32) -> u32 {
+    if reg_in_windows(r) {
+        r
+    } else if (1..=0xFFFF).contains(&r) {
+        r * 4
+    } else {
+        r
+    }
+}
+
 /// The hardware occlusion counter registers (UCONFIG, byte addresses): DB_OCCLUSION_COUNT0..3 LOW/HIGH (0x30f00 to 0x30f1c) and DB_ZPASS_COUNT LOW/HIGH
 /// (0x30ff8, 0x30ffc). The hardware writes them at ZPASS_DONE (Mesa `gfx103.json`, Linux `gc_10_3_0_offset.h`); no packet of the engine measures them
 /// (`occlusion_event_unmodelled`), so a read of one has no value to give.
@@ -939,7 +955,7 @@ impl Reader {
     }
 
     /// DMA_DATA: a copy, or a fill with the immediate dword, of CPU-visible memory.
-    pub(super) fn dma_data(&mut self, p: &dyn Fn(u64) -> u32) {
+    pub(super) fn dma_data(&mut self, p: &dyn Fn(u64) -> u32, compute_type: bool) {
         let c1 = p(0);
         let c6 = p(5);
         let src_sel = (c1 >> 29) & 3;
@@ -949,16 +965,47 @@ impl Reader {
         let das = (c6 >> 27) & 1 != 0;
         let saic = (c6 >> 28) & 1 != 0;
         let daic = (c6 >> 29) & 1 != 0;
-        let src = addr64(p(1), p(2));
-        let dst = addr64(p(3), p(4));
+        let mut src = addr64(p(1), p(2));
+        let mut dst = addr64(p(3), p(4));
         self.counts.dma_data += 1;
         self.spine_note_copy();
         // PAL `PM4_ME_DMA_DATA` ordinal2: engine_sel 0, src_indirect 1, dst_indirect 2, src_cache_policy 14:13, dst_cache_policy 26:25 (all four
         // values defined cache hints), cp_sync 31 and ordinal7 raw_wait 30, dis_wc 31 (waits and write-combining hints: the copy is carried out
-        // here before the next packet, ordered behind the queue's pending effects). The two indirect bits are not carried out.
+        // here before the next packet, ordered behind the queue's pending effects).
+        // src_indirect (bit 1) and dst_indirect (bit 2): PAL defines the bits and names SET_BASE base_index 5 `indirect_data_base` as the base of indirect
+        // data; the address is that base (the walk's own, set by a SET_BASE of this packet's shader type) plus the packet's address field. A source
+        // that is not an address (gds, immediate data, a register) has nothing to add it to (`dma_data_indirect_not_address`); no base 5 set is
+        // `dma_data_indirect_no_base`. A destination that is not memory (nowhere, register) keeps the refusal or the no-op it always had.
         if c1 & 6 != 0 {
-            self.skips.note(name::DMA_DATA_INDIRECT_UNMODELLED);
-            return;
+            let src_is_address = src_sel == 3 || (src_sel == 0 && !sas);
+            let dst_is_memory = !das && (dst_sel == 0 || dst_sel == 3);
+            let (src_ind, dst_ind) = (c1 & 2 != 0, c1 & 4 != 0 && dst_is_memory);
+            if src_ind && !src_is_address {
+                self.skips.note(name::DMA_DATA_INDIRECT_NOT_ADDRESS);
+                return;
+            }
+            if src_ind || dst_ind {
+                // The base is the walk's own, or the one the saved frame's seed held (`RegSeed::indirect`). Absent: the queue holds none, refused. Unrecorded: the
+                // seed's source did not record the queue's SET_BASE state, so whether a base existed is unknown, refused under its own name.
+                let base = match self.indirect_data_base[compute_type as usize] {
+                    DataBase::Set(base) => base,
+                    DataBase::Absent => {
+                        self.skips.note(name::DMA_DATA_INDIRECT_NO_BASE);
+                        return;
+                    }
+                    DataBase::Unrecorded => {
+                        self.skips.note(name::DMA_DATA_INDIRECT_BASE_NOT_IN_SEED);
+                        return;
+                    }
+                };
+                if src_ind {
+                    src = src.wrapping_add(base);
+                }
+                if dst_ind {
+                    dst = dst.wrapping_add(base);
+                }
+                self.skips.note(name::DMA_DATA_INDIRECT_FROM_BASE5);
+            }
         }
         if bytes == 0 {
             return;
@@ -1215,10 +1262,19 @@ impl Reader {
         //  - operation 0 (`wait_reg_mem`): defined by the micro engine, the prefetch parser and the compute engine.
         //  - operation 3 (`wait_mem_preemptable`): defined by all three; by its name a memory wait the engine may be preempted in; the compare is the
         //    same one, so it runs as a plain memory wait with no note.
-        //  - operation 1 (`wr_wait_wr_reg`): defined for the prefetch parser and the compute engine; its dwords 2 and 3 are
-        //    register addresses, so no memory-space form of it exists: `wait_op_write_reg`.
-        //  - operation 2 (`wait_reg_mem_cond`): defined for the micro engine only; nothing says what it does:
-        //    `wait_op_cond`.
+        //  - operation 1 (`wr_wait_wr_reg`): defined by PAL for the prefetch parser (`PFP_WAIT_REG_MEM_operation_enum`) and the compute engine
+        //    (`MEC_WAIT_REG_MEM_operation_enum`), not for the micro engine. Its dwords 2 and 3 are register addresses (`reg_write_addr1`
+        //    and `reg_write_addr2`, 18 bits each), dword 4 the reference, dword 5 the mask. Linux `gfx_v10_0_ring_emit_reg_write_reg_wait`
+        //    (`gfx_v10_0_wait_reg_mem(ring, usepfp, 0, 1, reg0, reg1, ref, mask, 0x20)`, usepfp 1 on the graphics ring and 0 on a compute
+        //    ring) writes the reference to reg0 and then waits on reg1: here the reference goes to the register file through the same
+        //    write WRITE_DATA makes (`Regs::write_by_addr`, so the register classes and the proof bit apply as for any register
+        //    write), then the register wait of operation 0 runs on the second address. No memory-space form exists
+        //    (`wait_op_write_reg_memory_space`); on the graphics ring the micro engine (engine 0) does not define it
+        //    (`wait_op_write_reg_not_pfp_mec`); a 64-bit packet whose reference does not fit the 32-bit register is
+        //    `wait_op_write_reg_wide_reference`. Counted `wait_op_write_reg_as_write_wait`.
+        //  - operation 2 (`wait_reg_mem_cond`): defined for the micro engine only (graphics ring, engine 0). PAL gives it the packet layout of every other
+        //    operation (function, poll address, reference, mask), so it runs as the operation 0 wait with the same fields
+        //    (`wait_op_cond_as_wait`); on any other engine or queue it is `wait_op_cond_not_me`.
         //  - engine 0 (micro engine) is defined everywhere; 1 (prefetch parser) only in the graphics ring's packet (the compute
         //    engine's word has bits 9:8 reserved); 2 and 3 are defined by no engine.
         // Function 7 is not defined (PAL: 0 always, 1 less than, 2 less or equal, 3 equal, 4 not equal, 5 greater or equal, 6 greater than): the
@@ -1233,21 +1289,45 @@ impl Reader {
             self.skip_wait(a, name::WAIT_SPACE_UNKNOWN);
             return Flow::Next;
         }
-        match (control >> 6) & 3 {
+        let op = (control >> 6) & 3;
+        let engine = (control >> 8) & 3;
+        match op {
             0 | 3 => {}
             1 => {
-                self.skip_wait(a, name::WAIT_OP_WRITE_REG);
-                return Flow::Next;
+                if space == 1 {
+                    self.skip_wait(a, name::WAIT_OP_WRITE_REG_MEMORY_SPACE);
+                    return Flow::Next;
+                }
             }
             _ => {
-                self.skip_wait(a, name::WAIT_OP_COND);
-                return Flow::Next;
+                if engine != 0 || self.compute {
+                    self.skip_wait(a, name::WAIT_OP_COND_NOT_ME);
+                    return Flow::Next;
+                }
+                self.skips.note(name::WAIT_OP_COND_AS_WAIT);
             }
         }
-        let engine = (control >> 8) & 3;
         if engine > 1 || (engine == 1 && self.compute) {
             self.skip_wait(a, name::WAIT_ENGINE_UNKNOWN);
             return Flow::Next;
+        }
+        let mut a = a;
+        if op == 1 {
+            if engine == 0 && !self.compute {
+                self.skip_wait(a, name::WAIT_OP_WRITE_REG_NOT_PFP_MEC);
+                return Flow::Next;
+            }
+            if reference >> 32 != 0 {
+                self.skip_wait(a, name::WAIT_OP_WRITE_REG_WIDE_REFERENCE);
+                return Flow::Next;
+            }
+            let (r1, r2) = ((a as u32) & REG_FIELD_MASK, ((a >> 32) as u32) & REG_FIELD_MASK);
+            if !self.regs.write_by_addr(r1, reference as u32) {
+                self.skips.note_detail(name::REG_BEYOND_FILE, 2);
+                return Flow::Next;
+            }
+            self.skips.note(name::WAIT_OP_WRITE_REG_AS_WRITE_WAIT);
+            a = reg_byte_addr(r2) as u64;
         }
         let mem = space == 1;
         if !mem {

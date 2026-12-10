@@ -207,9 +207,17 @@ pub mod refusal {
     /// VGPR (`FetchProof::names_instance_id`): the table is not read by it. A label on a drawn command.
     pub const MULTI_INSTANCED_IDS_UNREAD: &str = "draw_multi_instanced_ids_unread";
     /// A private multi-instanced draw that names an ids table whose vertex program names the instance-id VGPR (or whose code the stage
-    /// cannot say): drawn with the hardware's own instance ids 0 to instances - 1 (Vulkan `InstanceIndex`), the table not applied. A hole
-    /// on a drawn command: binding the table as the per-instance id buffer needs a form of the vertex program no store holds.
+    /// cannot say): the table is bound, with no form of the program of its own (`Issue::Indexed::ids`): every instance is drawn alone with
+    /// `firstInstance = ids[i]`, so the plain form's `InstanceIndex` is `ids[i]` (Vulkan, interfaces.adoc, `InstanceIndex`: the instance
+    /// number counted from the draw's `firstInstance`). Also the answer of a stage that has no code at hand (`FetchProof::names_instance_id`).
     pub const MULTI_INSTANCED_IDS_UNBOUND: &str = "draw_multi_instanced_ids_unbound";
+    /// A private multi-instanced draw that binds an ids table whose vertex stage is the form that counts the instance id from 0
+    /// (`Spec::base_instance_sgpr` or `Spec::clip_planes`: `InstanceIndex - BaseInstance`): `firstInstance = ids[i]` is subtracted again, so
+    /// no `firstInstance` gives the shader `ids[i]`. A refused draw: the only other way is a vertex form that reads the id from a buffer, a
+    /// variant of the program (G274), and no source says what the start-instance word of such a draw would be.
+    pub const MULTI_INSTANCED_IDS_BASE_FORM: &str = "draw_multi_instanced_ids_base_form";
+    /// A private multi-instanced draw whose ids table address is not a multiple of 4 (the table is read as dwords, `VkDrawIndexedIndirectCommand::firstInstance` is 32 bits).
+    pub const MULTI_INSTANCED_IDS_MISALIGNED: &str = "draw_multi_instanced_ids_misaligned";
     /// A stage's shader object header is laid out after its code, but a word its registration or its record is made of (the
     /// SH register pairs, the specials, the semantic arrays) is not in the saved memory.
     pub const SHADER_HEADER_UNREAD: &str = "shader_header_unread";
@@ -2620,8 +2628,10 @@ enum Recorded {
 enum Issue {
     /// DRAW_INDEX_AUTO: this many vertices.
     Auto(u32),
-    /// DRAW_INDEX_OFFSET_2: `count` indices starting at the placed index range.
-    Indexed { ty: vk::IndexType, index: Place, count: u32 },
+    /// DRAW_INDEX_OFFSET_2: `count` indices starting at the placed index range. `ids`: the placed ids table of a private multi-instanced
+    /// draw whose vertex program reads the instance id (one dword per instance, `CommandCtx::num_instances` of them): the instances are
+    /// drawn one by one by an indirect draw whose records the args job makes from it (`rdna::kernels::ARGS_FORM_IDS`).
+    Indexed { ty: vk::IndexType, index: Place, count: u32, ids: Option<Place> },
     /// The indirect forms: `count` argument records `stride` bytes apart; an indexed one also fetches its indices.
     /// `count_word`: the count the packet reads from memory (COUNT_INDIRECT_ENABLE; `count` is then the most it may be).
     Indirect { indexed: bool, args: Place, count: u32, stride: u32, index: Option<(vk::IndexType, Place)>, start_loc: u32, count_word: Option<Place> },
@@ -2683,7 +2693,14 @@ impl Issue {
         let index_use = |p: &Place| (UseKey::Index { base: p.range.base, len: p.range.len }, p.buf, Use::Read);
         match self {
             Issue::Auto(_) => Vec::new(),
-            Issue::Indexed { index, .. } => vec![index_use(index)],
+            Issue::Indexed { index, ids, .. } => {
+                let mut v = vec![index_use(index)];
+                // The ids table is read by the args job on the device, as an indirect draw's records are.
+                if let Some(p) = ids {
+                    v.push((UseKey::Args { base: p.range.base, len: p.range.len }, p.buf, Use::Indirect));
+                }
+                v
+            }
             Issue::Indirect { args, index, count_word, .. } => {
                 let mut v = vec![(UseKey::Args { base: args.range.base, len: args.range.len }, args.buf, Use::Indirect)];
                 if let Some(p) = count_word {
@@ -2817,9 +2834,12 @@ fn unrun_findings(cx: &Ctx<'_>, pair: &StagePair, items: [&[Item]; 2], issue: &I
     if unrun.unknown() > 0 {
         found!(refusal::UNRUN_WRITER_READ, 0, unrun.unknown_roots(), true);
     }
-    if let Issue::Indexed { index, .. } = issue {
+    if let Issue::Indexed { index, ids, .. } = issue {
         if unrun.covers(index.range) {
             found!(refusal::UNRUN_WRITER_READ, index.range.base, unrun.roots_or_unknown(index.range), true);
+        }
+        if let Some(p) = ids.as_ref().filter(|p| unrun.covers(p.range)) {
+            found!(refusal::UNRUN_WRITER_READ, p.range.base, unrun.roots_or_unknown(p.range), true);
         }
     }
     for (io, items) in [(Some(&pair.vertex), items[0]), (pair.pixel.as_ref(), items[1])] {
@@ -3406,7 +3426,7 @@ impl DrawLane {
         let range = GuestRange { base, len: u64::from(count) * width };
         self.serve_images(cx, range)?;
         let index = place(cx, range, width, refusal::INDEX_BASE_MISALIGNED, cx.io.arena.submission(c.queue, c.submit))?;
-        Ok(Some(Issue::Indexed { ty, index, count }))
+        Ok(Some(Issue::Indexed { ty, index, count, ids: None }))
     }
 
     /// DRAW_INDEX_2 (payload: max size, index base low and high dwords, index count, draw initiator; RADV's
@@ -3432,7 +3452,7 @@ impl DrawLane {
         let range = GuestRange { base, len: u64::from(count) * width };
         self.serve_images(cx, range)?;
         let index = place(cx, range, width, refusal::INDEX_BASE_MISALIGNED, cx.io.arena.submission(c.queue, c.submit))?;
-        Ok(Some(Issue::Indexed { ty, index, count }))
+        Ok(Some(Issue::Indexed { ty, index, count, ids: None }))
     }
 
     /// DRAW_INDEX_INDIRECT, DRAW_INDEX_INDIRECT_MULTI, DRAW_INDIRECT and DRAW_INDIRECT_MULTI: the checks before the stages are
@@ -3637,7 +3657,7 @@ impl DrawLane {
             op::DRAW_INDEX_2 => self.plan_index2(c, cx)?,
             _ => self.plan_indirect(c, cx)?,
         };
-        let Some(issue) = planned else { return Ok(Drawn::default()) };
+        let Some(mut issue) = planned else { return Ok(Drawn::default()) };
         let regs = c.regs;
         self.stored.clear();
         let run_all = cx.unrun.run_all();
@@ -3691,7 +3711,39 @@ impl DrawLane {
             *prepared = None;
             return Err(Skip::of(refusal::STAGE_PREPARE_FAILED));
         }
+        self.bind_instance_ids(c, cx, pair, &mut issue)?;
         self.issue(at, c, cx, pair, issue)
+    }
+
+    /// A private multi-instanced draw whose packet names an ids table (`CommandCtx::instance_ids`): a vertex program that names no
+    /// instance-id VGPR never reads it (`draw_multi_instanced_ids_unread`, a label on the drawn command, `issue`); any other program
+    /// (or one whose code is not at hand) is given the table as the instance ids. Instance `i` is drawn alone with `firstInstance =
+    /// ids[i]`, and Vulkan's `InstanceIndex` counts from the draw's `firstInstance` (interfaces.adoc, `InstanceIndex`), so the plain form of
+    /// the vertex stage (`InstanceIndex` as the instance id, `rdna::translate::mem::stage_inputs`) reads `ids[i]`: no shader change and no
+    /// variant (G274). A stage of the form that subtracts the start instance (`Spec::base_instance_sgpr`, `Spec::clip_planes`) would
+    /// subtract `ids[i]` again: refused by name. Vulkan: `firstInstance` of an indirect record needs `drawIndirectFirstInstance`
+    /// (`indirect_first_instance_unavailable` without it). The table is read as one dword per instance (no source gives the entry's width:
+    /// the instance id VGPR and `firstInstance` are both 32 bits, the best evidence, G391). Cost: nothing for any other draw; for this one
+    /// a placed range and one args job (one invocation, `instances` records of 20 bytes).
+    fn bind_instance_ids(&mut self, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, pair: &StagePair, issue: &mut Issue) -> Result<(), Skip> {
+        let Some(table) = c.instance_ids.filter(|&t| t != 0) else { return Ok(()) };
+        let Issue::Indexed { ids, .. } = issue else { return Ok(()) };
+        if pair.vertex.fetch.names_instance_id() == Ok(false) {
+            return Ok(());
+        }
+        if matches!(pair.instance, Instance::Slot(_)) || pair.vertex.clip_info.is_some() {
+            return Err(Skip::of(refusal::MULTI_INSTANCED_IDS_BASE_FORM));
+        }
+        if table % 4 != 0 {
+            return Err(Skip::of(refusal::MULTI_INSTANCED_IDS_MISALIGNED));
+        }
+        if !self.dev.caps().draw_indirect_first_instance {
+            return Err(Skip::of(refusal::INDIRECT_FIRST_INSTANCE_UNAVAILABLE));
+        }
+        let range = GuestRange { base: table, len: 4 * u64::from(c.num_instances) };
+        self.serve_images(cx, range)?;
+        *ids = Some(place(cx, range, 4, refusal::MULTI_INSTANCED_IDS_MISALIGNED, cx.io.arena.submission(c.queue, c.submit))?);
+        Ok(())
     }
 
     /// The depth surface an inert draw binds, planned (see the comment in `run`): made, or made again over an image only a
@@ -3767,13 +3819,10 @@ impl DrawLane {
                 if recorded != Recorded::Split && super::drawstate::depth_bias(regs, targets::ctx(regs, 0x28814), false, tgt.depth.map(|d| d.format)).is_ok_and(|b| b.2) {
                     notes.push(super::drawstate::refusal::DEPTH_BIAS_FACES);
                 }
-                // A private multi-instanced draw that names an ids table: drawn with the hardware's instance ids. A vertex program that
-                // names no instance-id VGPR never reads them (a label); one that does, or whose code is not known, has the hole.
-                if c.instance_ids.is_some_and(|ids| ids != 0) {
-                    notes.push(match pair.vertex.fetch.names_instance_id() {
-                        Ok(false) => refusal::MULTI_INSTANCED_IDS_UNREAD,
-                        _ => refusal::MULTI_INSTANCED_IDS_UNBOUND,
-                    });
+                // A private multi-instanced draw that names an ids table whose vertex program names no instance-id VGPR never reads it
+                // (a label); one that does is given the table (`bind_instance_ids`).
+                if c.instance_ids.is_some_and(|ids| ids != 0) && pair.vertex.fetch.names_instance_id() == Ok(false) {
+                    notes.push(refusal::MULTI_INSTANCED_IDS_UNREAD);
                 }
                 Ok(Drawn { area: if notes.is_empty() { None } else { area_of(regs, &tgt, &facts, sel, indexed) }, notes })
             }
@@ -3889,7 +3938,7 @@ impl DrawLane {
         }
         // One more job for an indirect draw: the args job that copies its records into the engine's indirect ring.
         let job_count = [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten().map(|io| io.gpu_loads.len() + io.gpu_res.len()).sum::<usize>()
-            + usize::from(matches!(issue, Issue::Indirect { .. }));
+            + usize::from(matches!(issue, Issue::Indirect { .. } | Issue::Indexed { ids: Some(_), .. }));
         if job_count > resolve::MAX_JOBS {
             return Err(resolve::refusal::TOO_MANY);
         }
@@ -3999,7 +4048,10 @@ impl DrawLane {
             }
             match issue {
                 Issue::Auto(_) => {}
-                Issue::Indexed { index, .. } => ranges.push(index.range),
+                Issue::Indexed { index, ids, .. } => {
+                    ranges.push(index.range);
+                    ranges.extend(ids.iter().map(|p| p.range));
+                }
                 Issue::Indirect { args, index, count_word, .. } => {
                     ranges.push(args.range);
                     ranges.extend(count_word.iter().map(|p| p.range));
@@ -4624,6 +4676,33 @@ impl DrawLane {
             jobs.push(Job::args(a, (buffer, offset + 16)));
             indirect_at = Some((buffer, offset, 16));
         }
+        // The records of a private multi-instanced draw's ids table: one indexed record per instance, made on the device from the table
+        // (the table may be a shader's output: no word is read here) into the same ring.
+        if let Issue::Indexed { count, ids: Some(table), .. } = issue {
+            let record = record_bytes(true);
+            let (buffer, offset, _) = self.dev.args_alloc(16 + u64::from(c.num_instances) * record)?;
+            let a = self.dev.buffer_address(table.buf.buffer);
+            if a == 0 {
+                return Err(refusal::INDIRECT_ARGS_UNMAPPED);
+            }
+            let job = resolve::ArgsJob {
+                src: a + table.buf.offset,
+                guest: table.range.base,
+                form: rdna::kernels::ARGS_FORM_IDS,
+                count: c.num_instances,
+                flags: 0,
+                src_stride: 4,
+                dst_stride: record as u32,
+                index_elems: 0,
+                count_src: 0,
+                count_dst: 0,
+                // The ids form's index count (`rdna::kernels::ARGS_IDS_INDEX_COUNT`).
+                limits: [*count, 0, 0],
+                local: [1; 3],
+            };
+            jobs.push(Job::args(job, (buffer, offset + 16)));
+            indirect_at = Some((buffer, offset, 16));
+        }
         if job_count != 0 {
             if jobs.len() != job_count {
                 return Err(refusal::STORE_BINDINGS_DIFFER);
@@ -4795,6 +4874,19 @@ impl DrawLane {
     fn record_draw(&mut self, cb: vk::CommandBuffer, c: &CommandCtx<'_>, issue: &Issue, first: u32, indirect_at: Option<(vk::Buffer, u64, u64)>) {
         match issue {
             Issue::Auto(vertices) if first != 0 => self.dev.draw_first(cb, *vertices, c.num_instances, first),
+            // Vulkan: vkCmdDrawIndexedIndirect over the records the args job made, one per instance (`firstInstance` = the table's id);
+            // `drawCount` above 1 only up to the device's `maxDrawIndirectCount` (1 without `multiDrawIndirect`), so the records go in runs.
+            Issue::Indexed { ids: Some(_), .. } => {
+                let (buffer, offset, _) = indirect_at.expect("the args job was made above");
+                let record = record_bytes(true);
+                let run = u64::from(self.dev.caps().max_indirect_count.max(1));
+                let mut done = 0u64;
+                while done < u64::from(c.num_instances) {
+                    let n = (u64::from(c.num_instances) - done).min(run);
+                    self.dev.draw_indexed_indirect(cb, buffer, offset + 16 + done * record, n as u32, record as u32);
+                    done += n;
+                }
+            }
             Issue::Indexed { count, .. } if first != 0 => self.dev.draw_indexed_first(cb, *count, c.num_instances, first),
             Issue::Auto(vertices) => self.dev.draw(cb, *vertices, c.num_instances),
             Issue::Indexed { count, .. } => self.dev.draw_indexed(cb, *count, c.num_instances),

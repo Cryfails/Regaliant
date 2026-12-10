@@ -14,8 +14,21 @@
 //! constant-lane `v_readlane_b32`) are keyed by the raw lane operand. In a wave32 program the operands 1 and 33 are the same hardware
 //! lane, so a write goes to every slot of that hardware lane and a read takes the slot of its own operand or else the lowest one.
 //!
+//! A wave64 `v_readlane_b32` that cannot take the workgroup exchange ([`LaneRead`]): the exchange path (shared memory, compute in a uniform block)
+//! reads any of the 64 lanes; outside it a read is by subgroup shuffle, and a subgroup of fewer than 64 invocations holds only the lanes it holds
+//! (Vulkan, SubgroupLocalInvocationId: "index of the invocation within the subgroup", in [0, SubgroupSize-1]; SubgroupSize is the device's
+//! `subgroupSize` or the required size). So the read is decided by the number of invocations the stage's subgroup has, as the device reports it
+//! (`translate_for_subgroup`; a made-up report in the tests): a subgroup of exactly 64 holds the wave, a subgroup of fewer than 64 cannot read
+//! lanes 32 to 63 and the read is refused by name (`wave64_lane_read_unexchanged`), one of more than 64 holds several windows
+//! (`wave64_lane_read_subgroup_over_64`: the window base is not made here). Not told (0): the translation every caller had before, the
+//! named warning `wave64 lane read within the 32-lane subgroup`, which the native store already treats as a refusal.
+//!
 //! Cost: none per frame beyond what the instruction already costs. A constant lane (an inline constant 0 to 64) is reduced at
 //! translation time; a lane in an SGPR adds the one AND the translator already emitted, with a mask of 31 or 63 instead of 63.
+
+use super::{e, Stage, R, T};
+use crate::Inst;
+use rspirv::spirv::Word;
 
 /// The hardware lane `v_writelane_b32` writes for a lane select `s1` in a wave of 32 (`wave64` false) or 64 lanes.
 pub(super) fn writelane_lane(s1: u32, wave64: bool) -> u32 {
@@ -54,11 +67,78 @@ pub(super) fn writelane_mask(wave64: bool) -> u32 {
     }
 }
 
+/// How a wave64 `v_readlane_b32` that is not taken by the workgroup exchange reads its lane, from the subgroup the stage runs in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LaneRead {
+    /// A subgroup shuffle of the lane masked with `mask` (31: a wave32 program; 63: a 64-lane wave in a 64-lane subgroup, or subgroup waves).
+    Subgroup { mask: u32 },
+    /// The shuffle of lane & 31 as before, with the warning `wave64 lane read within the 32-lane subgroup` (the subgroup size was not told).
+    Within32,
+    /// Refused by name: the warning carries the name, the native store refuses on any warning.
+    Refused(&'static str),
+}
+
+/// The refusal of a wave64 lane read on a subgroup of fewer than 64 invocations (or a compute stage with no exchange).
+pub(super) const UNEXCHANGED: &str = "wave64_lane_read_unexchanged";
+/// The refusal of a wave64 lane read on a subgroup of more than 64 invocations (it holds several 64-lane windows; none is chosen here).
+pub(super) const OVER_64: &str = "wave64_lane_read_subgroup_over_64";
+
+/// The route of a lane read that the workgroup exchange does not take. `lanes` is the stage's subgroup size (0: not told).
+/// Wave32 and subgroup waves (`sg_waves`) are as they were. A wave64 program in a 64-lane subgroup of a graphics stage reads by shuffle
+/// (the wave is the subgroup); compute has no proof here that the guest lane is the subgroup's lane (its identity is built on 32 lanes),
+/// so a compute read the exchange cannot take is refused.
+pub(super) fn lane_read(wave64: bool, sg_waves: bool, compute: bool, lanes: u32) -> LaneRead {
+    if !wave64 {
+        return LaneRead::Subgroup { mask: 31 };
+    }
+    if sg_waves {
+        return LaneRead::Subgroup { mask: 63 };
+    }
+    match lanes {
+        0 => LaneRead::Within32,
+        64 if !compute => LaneRead::Subgroup { mask: 63 },
+        l if l > 64 => LaneRead::Refused(OVER_64),
+        _ => LaneRead::Refused(UNEXCHANGED),
+    }
+}
+
+/// The warning of a wave64 first-lane read that stays in its subgroup (`wave_read_first`): the earlier text when the subgroup size was not
+/// told, else the named refusal (a first-lane read needs the whole wave's mask, which no subgroup of another size than 64 holds, and the
+/// 64-lane form is not made here either).
+pub(super) fn first_lane_warning(lanes: u32, pc: u32) -> String {
+    if lanes == 0 {
+        format!("{pc:#x}: wave64 first-lane read within the 32-lane subgroup")
+    } else {
+        format!("{UNEXCHANGED}: {pc:#x}: a wave64 first-lane read outside the workgroup exchange on a {lanes}-lane subgroup")
+    }
+}
+
+/// The lane read `wave_read` makes when the workgroup exchange does not take it: a shuffle in the subgroup, with the route's warning.
+pub(super) fn unexchanged_read(tr: &mut T, ins: &Inst, v: Word, lane: Word) -> R<Word> {
+    let u = tr.t.u32;
+    let route = lane_read(tr.spec.wave64, tr.sg_waves, tr.spec.stage == Stage::Compute, tr.subgroup_lanes);
+    let mask = match route {
+        LaneRead::Subgroup { mask } => mask,
+        LaneRead::Within32 => {
+            tr.warn(format!("{:#x}: wave64 lane read within the 32-lane subgroup", ins.pc));
+            31
+        }
+        LaneRead::Refused(name) => {
+            tr.warn(format!("{name}: {:#x}: a wave64 lane read outside the workgroup exchange on a {}-lane subgroup", ins.pc, tr.subgroup_lanes));
+            31
+        }
+    };
+    // (Subgroup waves: lanes past the subgroup are absent, read 0.)
+    let k = tr.u(mask);
+    let l = e(tr.b.bitwise_and(u, None, lane, k))?;
+    Ok(tr.lane_fetch(v, l)?.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::tests::{cs_spec, ps_spec};
     use super::super::*;
-    use super::{lane_slots_of, read_slot, readlane_lane, writelane_lane};
+    use super::{first_lane_warning, lane_read, lane_slots_of, read_slot, readlane_lane, writelane_lane, LaneRead, OVER_64, UNEXCHANGED};
 
     #[test]
     fn the_lane_is_the_select_modulo_the_wave_size() {
@@ -244,5 +324,125 @@ mod tests {
         assert_eq!(read_slot(&m, 7, 97, false), Some(101));
         assert_eq!(read_slot(&m, 7, 3, false), None);
         assert_eq!(read_slot(&m, 9, 1, false), None);
+    }
+
+    /// `v_readlane_b32 s2, v1, <rl>; s_endpgm` translated for a stage in subgroups of `lanes` invocations (None: `translate`, not told).
+    fn rl_module(rl: u32, wave64: bool, stage: Stage, lanes: Option<u32>) -> (Vec<u32>, Vec<String>) {
+        let w = [0xd500_0000 | op("v_readlane_b32_e64") << 16 | 2, 257 | rl << 9, 0xbf81_0000];
+        let code = crate::decode_program(&w).unwrap();
+        let plan = crate::analysis::analyze(&code, 2, 0);
+        let mut spec = if stage == Stage::Compute { cs_spec([64, 1, 1]) } else { ps_spec(&[]) };
+        spec.wave64 = wave64;
+        let out = match lanes {
+            Some(n) => translate_for_subgroup(&code, &plan, &spec, n),
+            None => translate(&code, &plan, &spec),
+        }
+        .unwrap();
+        (out.spirv, out.warnings)
+    }
+    fn named(w: &[String], name: &str) -> bool {
+        w.first().is_some_and(|m| m.starts_with(&format!("{name}:")))
+    }
+    const BARRIER: u32 = 224;
+
+    #[test]
+    fn the_route_of_a_lane_read_the_exchange_does_not_take_is_set_by_the_subgroup_size() {
+        for compute in [false, true] {
+            // Must change nothing: a wave32 program and subgroup waves read as before, whatever the subgroup size.
+            for lanes in (0..=130u32).chain([256, 0xffff_ffff]) {
+                assert_eq!(lane_read(false, false, compute, lanes), LaneRead::Subgroup { mask: 31 });
+                assert_eq!(lane_read(false, true, compute, lanes), LaneRead::Subgroup { mask: 31 });
+                assert_eq!(lane_read(true, true, compute, lanes), LaneRead::Subgroup { mask: 63 });
+            }
+            // Wave64: not told is the earlier warning; 1 to 63 lanes (a subgroup that cannot hold lanes 32 to 63) is refused by name.
+            assert_eq!(lane_read(true, false, compute, 0), LaneRead::Within32);
+            for lanes in 1..64u32 {
+                assert_eq!(lane_read(true, false, compute, lanes), LaneRead::Refused(UNEXCHANGED), "{lanes} lanes");
+            }
+            // More than 64 lanes: several windows, refused by name (any value, a power of two or not).
+            for lanes in [65u32, 96, 127, 128, 129, 256, 0xffff_ffff] {
+                assert_eq!(lane_read(true, false, compute, lanes), LaneRead::Refused(OVER_64), "{lanes} lanes");
+            }
+        }
+        // A 64-lane subgroup holds the wave: a graphics stage shuffles within it; compute (no proof of its lane numbering) is refused.
+        assert_eq!(lane_read(true, false, false, 64), LaneRead::Subgroup { mask: 63 });
+        assert_eq!(lane_read(true, false, true, 64), LaneRead::Refused(UNEXCHANGED));
+        assert!(first_lane_warning(0, 0x10).contains("wave64 first-lane read within the 32-lane subgroup"));
+        assert!(first_lane_warning(32, 0x10).starts_with("wave64_lane_read_unexchanged:"));
+    }
+
+    #[test]
+    fn a_wave64_pixel_lane_read_on_a_made_up_32_lane_report_is_refused_by_name_and_on_a_64_lane_report_shuffles() {
+        // Lane 33 (a constant) and the lane in an SGPR (s4), both in a wave64 pixel stage.
+        for rl in [128 + 33, 128 + 63, 4] {
+            let (spirv, warn) = rl_module(rl, true, Stage::Fragment, Some(32));
+            assert!(named(&warn, "wave64_lane_read_unexchanged"), "operand {rl}: {warn:?}");
+            assert!(!warn.iter().any(|m| m.contains("within the 32-lane subgroup")));
+            assert_eq!(count_op(&spirv, SHUFFLE), 1);
+            // Any report below 64 lanes is the same refusal (16 and 48 are no sizes a device reports; both are refused, not guessed).
+            for lanes in [1u32, 16, 31, 48, 63] {
+                assert!(named(&rl_module(rl, true, Stage::Fragment, Some(lanes)).1, "wave64_lane_read_unexchanged"), "{lanes} lanes");
+            }
+            // A 64-lane report keeps the subgroup path: one shuffle, no warning, the lane masked with 63 (not 31).
+            let (spirv, warn) = rl_module(rl, true, Stage::Fragment, Some(64));
+            assert!(warn.is_empty(), "operand {rl}: {warn:?}");
+            assert_eq!(count_op(&spirv, SHUFFLE), 1);
+            assert_eq!(count_op(&spirv, BARRIER), 0);
+            assert!(has_const(&spirv, 63) && !has_const(&spirv, 31), "operand {rl}");
+            // More than 64 lanes is refused by name.
+            assert!(named(&rl_module(rl, true, Stage::Fragment, Some(128)).1, "wave64_lane_read_subgroup_over_64"));
+            // Not told: the translation and the warning every caller had before.
+            let (before, warn) = rl_module(rl, true, Stage::Fragment, None);
+            assert!(warn.iter().any(|m| m.contains("wave64 lane read within the 32-lane subgroup")), "{warn:?}");
+            assert_eq!(rl_module(rl, true, Stage::Fragment, Some(0)).0, before);
+        }
+        // Lane 33 of a 64-lane report is read as lane 33 (the constant is in the module), not as lane 1.
+        assert!(has_const(&rl_module(128 + 33, true, Stage::Fragment, Some(64)).0, 33));
+    }
+
+    #[test]
+    fn a_wave64_compute_lane_read_in_a_uniform_block_takes_the_exchange_on_every_report() {
+        let (before, warn) = rl_module(128 + 33, true, Stage::Compute, None);
+        assert!(warn.is_empty(), "{warn:?}");
+        assert!(count_op(&before, BARRIER) > 0 && count_op(&before, SHUFFLE) == 0, "the exchange: workgroup barriers, no lane shuffle");
+        assert!(has_const(&before, 33));
+        for lanes in [0u32, 1, 16, 32, 63, 64, 128] {
+            for rl in [128 + 33, 4] {
+                // The report changes nothing: the exchange reads any of the 64 lanes by shared memory.
+                assert_eq!(rl_module(rl, true, Stage::Compute, Some(lanes)), rl_module(rl, true, Stage::Compute, None), "{lanes} lanes, operand {rl}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_wave32_lane_read_does_not_change_with_the_subgroup_size() {
+        for stage in [Stage::Fragment, Stage::Compute] {
+            for rl in [128 + 3, 128 + 33, 4] {
+                let before = rl_module(rl, false, stage, None);
+                assert!(before.1.is_empty(), "{:?}", before.1);
+                for lanes in [0u32, 16, 32, 64, 128] {
+                    assert_eq!(rl_module(rl, false, stage, Some(lanes)), before, "stage {stage:?}, {lanes} lanes, operand {rl}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_wave64_first_lane_read_outside_the_exchange_is_named_when_the_subgroup_size_is_told() {
+        // v_readfirstlane_b32 s8, v0; s_endpgm.
+        let code = crate::decode_program(&[0x7e00_0000 | 8 << 17 | 2 << 9 | 256, 0xbf81_0000]).unwrap();
+        assert_eq!(code[0].base_name(), Some("v_readfirstlane_b32"));
+        let plan = crate::analysis::analyze(&code, 2, 0);
+        let warnings = |wave64: bool, lanes: u32| {
+            let mut spec = ps_spec(&[]);
+            spec.wave64 = wave64;
+            translate_for_subgroup(&code, &plan, &spec, lanes).unwrap().warnings
+        };
+        assert!(warnings(true, 0).first().is_some_and(|m| m.contains("wave64 first-lane read within the 32-lane subgroup")), "{:?}", warnings(true, 0));
+        for lanes in [16u32, 32, 64, 128] {
+            assert!(named(&warnings(true, lanes), "wave64_lane_read_unexchanged"), "{lanes} lanes: {:?}", warnings(true, lanes));
+        }
+        // Wave32: no warning on any report.
+        assert!(warnings(false, 32).is_empty() && warnings(false, 0).is_empty());
     }
 }

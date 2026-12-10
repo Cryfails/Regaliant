@@ -1369,6 +1369,15 @@ impl Arena for GpuArena {
         Ok(self.bufref(self.space.place_read(&*self.table, r)?, r.len))
     }
 
+    fn buffer_ends_at(&self, range: GuestRange, placed: BufRef) -> bool {
+        let Ok(place) = self.space.place_read(&*self.table, range) else { return false };
+        let size = match place {
+            Place::Run(i, _) => self.runs[i].len,
+            Place::Space { .. } => BLOCK_BYTES,
+        };
+        self.bufref(place, range.len) == placed && placed.offset.checked_add(range.len) == Some(size)
+    }
+
     fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
         if out.len() as u64 != r.len {
             return Err("arena_read_length");

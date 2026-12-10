@@ -579,17 +579,17 @@ fn a_range_over_max_storage_range_refuses() {
         // The compute lane's ceiling is the report, as the window seam gives it (must change nothing: no scaling, no clamp).
         assert_eq!(super::super::super::compute::device_max_range(w.device()), max);
         // One byte over: refused by name, and no window was made for it.
-        assert_eq!(c.place(&arena, BASE, Some(max + 1)).err().unwrap().hole, "buffer_over_device_range");
+        assert_eq!(c.place(&arena, GuestRange { base: BASE, len: max + 1 }, true).err().unwrap().hole, "buffer_over_device_range");
         assert_eq!(w.device().attempts.load(Ordering::SeqCst), 0);
         if max == 0 {
             // A zero-length range is empty whatever the ceiling is: no window either.
-            let p = c.place(&arena, BASE, Some(0)).ok().unwrap();
+            let p = c.place(&arena, GuestRange { base: BASE, len: 0 }, true).ok().unwrap();
             assert!(p.buf.is_none());
             assert_eq!(w.device().attempts.load(Ordering::SeqCst), 0);
             continue;
         }
         // Must change nothing: exactly the ceiling is placed in a window over the game's memory.
-        let p = c.place(&arena, BASE, Some(max)).ok().unwrap();
+        let p = c.place(&arena, GuestRange { base: BASE, len: max }, true).ok().unwrap();
         assert_eq!(p.range, GuestRange { base: BASE, len: max });
         assert!(p.buf.is_some());
         assert_eq!(w.device().imports.lock().len(), 1);
@@ -597,16 +597,13 @@ fn a_range_over_max_storage_range_refuses() {
 }
 
 #[test]
-fn an_unbounded_range_is_cut_to_the_reported_max_storage_range() {
-    // `None` size: the guess is at most the report (and `UNBOUNDED_MAX`), never over it.
-    let (w, c, arena) = max_host(0x2000);
-    let p = c.place(&arena, BASE, None).ok().unwrap();
-    assert_eq!(p.range, GuestRange { base: BASE, len: 0x2000 });
-    assert_eq!(w.device().imports.lock().len(), 1);
-    // Must change nothing: a report wider than `UNBOUNDED_MAX` leaves the unbounded guess at `UNBOUNDED_MAX`.
-    let (_w, c, arena) = max_host(u64::from(u32::MAX));
-    let p = c.place(&arena, BASE, None).ok().unwrap();
-    assert_eq!(p.range.len, super::super::super::compute::UNBOUNDED_MAX);
+fn an_address_binding_does_not_take_the_storage_descriptor_limit() {
+    let (_w, c, arena) = max_host(0x1000);
+    let r = GuestRange { base: BASE + 4, len: 0x1000 };
+    let b = c.place(&arena, r, false).ok().unwrap();
+    assert_eq!(b.range, r);
+    assert_eq!(b.bias, 0);
+    assert_eq!(c.place(&arena, r, true).err().unwrap().hole, "buffer_over_device_range");
 }
 
 #[test]

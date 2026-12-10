@@ -1111,6 +1111,19 @@ pub fn smem(tr: &mut T, ins: &Inst) -> R<()> {
             dynamic = Some(so);
             off = e(tr.b.i_add(u, None, off, so))?;
         }
+        // For native plain SMEM the byte base and both offsets independently
+        // ignore their two low bits (RDNA2 ISA §7.2.1).
+        if tr.plan.native_table_offsets && dynamic_load {
+            let mask = tr.u(!3);
+            let imm = tr.u((ins.smem_offset() & !3) as u32);
+            if let Some(so) = dynamic {
+                let aligned = e(tr.b.bitwise_and(u, None, so, mask))?;
+                dynamic = Some(aligned);
+                off = e(tr.b.i_add(u, None, imm, aligned))?;
+            } else {
+                off = imm;
+            }
+        }
         if let Some(&v) = tr.table_offsets.get(&ins.pc) {
             // The table entry this load reads (an image table's index): the
             // offset into a V#'s range, or for a T#-sized s_load the offset
@@ -1119,6 +1132,14 @@ pub fn smem(tr: &mut T, ins: &Inst) -> R<()> {
             let x = match (pointer_table, dynamic) {
                 (true, Some(so)) if !tr.plan.native_table_offsets || ins.smem_offset() >= 0 => so,
                 _ => off,
+            };
+            let x = if let Some(&residue) = tr.plan.table_grids.get(&ins.pc) {
+                let mask = tr.u(!3);
+                let aligned = e(tr.b.bitwise_and(u, None, x, mask))?;
+                let bias = tr.u(u32::from(residue));
+                e(tr.b.i_sub(u, None, aligned, bias))?
+            } else {
+                x
             };
             ok(tr.b.store(v, x, None, []))?;
         }

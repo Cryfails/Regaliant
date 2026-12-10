@@ -164,12 +164,37 @@ pub struct Plan {
     /// The 2D-array image instructions by pc: whether the code proves the slice operand is 0 in every lane that runs them,
     /// on every visit of the instruction (`mimg_slice_zero`).
     pub slice_zero: HashMap<u32, bool>,
-    /// Native pointer tables and the raw SMEM buffer that serves only that table's load.
+    /// Native pointer tables and the raw SMEM buffer used by each table-producing load.
     /// Each row is (image-table resource, buffer resource, byte offset from buffer to table).
     pub table_backings: Vec<(usize, usize, u32)>,
+    /// Each shared backing's raw accesses after excluding only the table-producing PCs.
+    pub table_siblings: Vec<(usize, BackingReach)>,
     /// For pointer tables with a negative immediate, the native index is the full offset from the original base.
     pub native_table_offsets: bool,
+    /// Validated table-entry origins by scalar producer PC. The residual
+    /// dword offset is added once at binding and subtracted in the index.
+    pub table_grids: HashMap<u32, u8>,
 }
+
+/// The joined shader interval of a backing's non-table accesses, measured from its own base.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackingReach {
+    Empty,
+    End(u32),
+    Unknown,
+}
+
+impl BackingReach {
+    fn include(&mut self, end: Option<u32>) {
+        *self = match (*self, end) {
+            (Self::Empty, Some(end)) => Self::End(end),
+            (Self::End(prior), Some(end)) => Self::End(prior.max(end)),
+            _ => Self::Unknown,
+        };
+    }
+}
+
+mod backing;
 
 impl Plan {
     /// Numbers the pointer chains of the loads and resources (`chain_ids`).
@@ -199,7 +224,8 @@ impl Plan {
     }
 
     fn resource(&mut self, r: Resource) -> usize {
-        if let Some(i) = self.resources.iter().position(|x| x.kind == r.kind && x.dwords == r.dwords && x.table == r.table) {
+        if let Some(i) = self.resources.iter().position(|x| x.kind == r.kind && x.dwords == r.dwords && x.table == r.table
+            && (!self.native_table_offsets || x.scalar == r.scalar)) {
             let x = &mut self.resources[i];
             x.written |= r.written;
             x.read |= r.read;
@@ -567,18 +593,6 @@ pub fn analyze_native(code: &[Inst], user_sgprs: u16, user_base: u16, seeds: &Se
     plan.load_data = data_only_loads(&plan);
     table_extents(&mut plan);
     table_proven_extents_with_lane_reads(&mut plan, code, &lane_reads);
-    for (table, res) in plan.resources.iter().enumerate().filter(|(_, r)| r.kind == ResKind::ImageTable && r.dwords.len() == 2) {
-        let Some(pc) = res.table else { continue };
-        let Some(&(backing, _)) = plan.inst_res.get(&pc) else { continue };
-        if plan.inst_res.iter().any(|(&other, &(r, _))| r == backing && pc != other) {
-            continue;
-        }
-        let [Prov::PtrLo(_, table_bias), _] = res.dwords.as_slice() else { continue };
-        let [Prov::PtrLo(_, buffer_bias), _] = plan.resources[backing].dwords.as_slice() else { continue };
-        if let Some(delta) = table_bias.checked_sub(*buffer_bias) {
-            plan.table_backings.push((table, backing, delta));
-        }
-    }
     plan.number_chains();
     plan
 }
@@ -680,6 +694,17 @@ fn table_proven_extents(plan: &mut Plan, code: &[Inst]) {
 }
 
 fn table_proven_extents_with_lane_reads(plan: &mut Plan, code: &[Inst], lane_reads: &HashMap<u32, (u32, u32, u8)>) {
+    if plan.native_table_offsets {
+        let pcs: Vec<u32> = plan.resources.iter().filter_map(|res| res.table).collect();
+        let facts = crate::tableidx::offset_facts(code, &pcs, lane_reads, true);
+        for res in &mut plan.resources {
+            let Some(pc) = res.table else { continue };
+            let Some(&(last, _, Some(residue))) = facts.get(&pc) else { continue };
+            plan.table_grids.insert(pc, residue);
+            res.proven_extent = (last & !31).checked_add(32);
+        }
+        return;
+    }
     let pcs: Vec<u32> = plan.resources.iter().filter(|r| r.kind == ResKind::ImageTable && r.dwords.len() == 2).filter_map(|r| r.table).collect();
     if pcs.is_empty() {
         return;
@@ -855,7 +880,7 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, see
         st.scc = None;
         st.gates.clear();
         for ins in &code[starts[b]..end(b)] {
-            step(&mut st, ins, &mut scratch, force, false, native);
+            step(&mut st, ins, &mut scratch, force, false, native, None);
         }
         scratch = Plan::default();
         // s_cbranch_execz taken, s_cbranch_execnz not taken: EXEC is zero.
@@ -956,7 +981,8 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, see
             && ins.branch_target().is_none_or(|target| index.contains_key(&target))
     });
     // Final pass over reachable blocks with their converged entry states.
-    let mut plan = Plan::default();
+    let mut plan = Plan { native_table_offsets: native, ..Plan::default() };
+    let mut native_accesses = Vec::new();
     for b in 0..starts.len() {
         let Some(mut st) = entry[b].clone() else { continue };
         st.scc = None;
@@ -970,7 +996,7 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, see
                     }
                 }
             }
-            step(&mut st, ins, &mut plan, force, true, native);
+            step(&mut st, ins, &mut plan, force, true, native, native.then_some(&mut native_accesses));
         }
     }
     plan.blocks = plan
@@ -990,6 +1016,9 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, see
         for r in &mut plan.resources {
             r.proven_extent = None;
         }
+    }
+    if native {
+        backing::collect(&mut plan, native_accesses, range_proof);
     }
     (plan, probe.map(|p| p.taint_out()).unwrap_or_default())
 }
@@ -1107,7 +1136,10 @@ fn refine_edge(st: &mut State, cmp: &Inst, holds: bool) {
 }
 
 /// Transfer function of one instruction (records resources/loads in `plan`).
-fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>, last: bool, native: bool) {
+fn step(
+    st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>, last: bool, native: bool,
+    native_accesses: Option<&mut Vec<(u32, usize, Option<u32>)>>,
+) {
     // The SCC: a scalar compare sets it, any other scalar ALU instruction but the moves and selects writes it. A vector
     // instruction can write VCC, EXEC or any SGPR pair, so no pair stays gated across one.
     match ins.enc {
@@ -1423,8 +1455,11 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>, last:
                         // `extent` stays what it was.
                         let range = if soff == crate::OP_NULL { Some((0, 0)) } else { st.range(soff) };
                         let proven = range.and_then(|r| access_extent(r, i64::from(ins.smem_offset()), i64::from(4 * n)));
-                        let r = plan.resource(Resource { kind: ResKind::Global, dwords, written: false, read: true, formatted: false, atomic: false, table: None, extent, proven_extent: proven, proven_index: 0, proven_voffset: 0, proven_soffset: 0, scalar: false });
+                        let r = plan.resource(Resource { kind: ResKind::Global, dwords, written: false, read: true, formatted: false, atomic: false, table: None, extent, proven_extent: proven, proven_index: 0, proven_voffset: 0, proven_soffset: 0, scalar: native });
                         plan.inst_res.insert(ins.pc, (r, None));
+                        if let Some(accesses) = native_accesses {
+                            accesses.push((ins.pc, r, proven));
+                        }
                         if n == 8 && off.is_none() {
                             // A T#-sized load at a run-time offset (the title's
                             // waterfall loops over a material's textures): an
@@ -1435,7 +1470,18 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>, last:
                             // For a native load with a negative immediate, use the original base and
                             // let the full offset select the entry. RDNA2 ISA §7.2.1 requires that sum
                             // to be nonnegative. Folding the negative immediate into a u32 bias loses it.
-                            let at = if native && imm < 0 { bias } else { bias.wrapping_add(imm as u32) };
+                            let at = if native {
+                                bias.checked_add((imm & !3).max(0) as u32)
+                            } else {
+                                Some(bias.wrapping_add(imm as u32))
+                            };
+                            let Some(at) = at else {
+                                plan.errors.push(format!("{:#x}: image table origin overflows", ins.pc));
+                                for k in 0..n {
+                                    st.set(d + k as u16, Prov::Unknown);
+                                }
+                                return;
+                            };
                             plan.table_loads.insert(ins.pc, vec![Prov::PtrLo(p.clone(), at), Prov::PtrHi(p, at)]);
                             for k in 0..n {
                                 st.set(d + k as u16, Prov::Table(ins.pc, k as u8));
@@ -1574,6 +1620,9 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>, last:
             let atomic = name.starts_with("global_atomic");
             let r = plan.resource(Resource { kind: ResKind::Global, dwords, written: store, read: !store || atomic, formatted: false, atomic, table: None, extent: None, proven_extent: extent, proven_index: 0, proven_voffset: 0, proven_soffset: 0, scalar: false });
             plan.inst_res.insert(ins.pc, (r, None));
+            if let Some(accesses) = native_accesses {
+                accesses.push((ins.pc, r, extent));
+            }
         }
         _ => {}
     }

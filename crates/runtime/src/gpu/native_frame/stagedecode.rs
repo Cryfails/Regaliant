@@ -2429,19 +2429,22 @@ impl NativeStages {
         let mut resources = Vec::with_capacity(plan.resources.len());
         let mut specs: Vec<ResSpec> = Vec::with_capacity(plan.resources.len());
         let mut gpu: Vec<GpuRes> = Vec::new();
-        let mut table_backings = Vec::new();
+        let mut table_backings = super::ranges::TableBackings::new(plan);
+        let bindings = super::ranges::RecordedBindings::new(plan, guest, user, addr);
         let mut table_sources = Vec::new();
         if !planned.table_images.is_empty() {
-            for (i, res) in plan.resources.iter().enumerate().filter(|(_, r)| r.kind == ResKind::ImageTable) {
-                let source = match compute::table_source(guest, res, user, addr, table_extents.as_deref_mut()) {
+            for (i, _) in plan.resources.iter().enumerate().filter(|(_, r)| r.kind == ResKind::ImageTable) {
+                let source = match compute::table_source(guest, plan, i, &bindings, user, addr, table_extents.as_deref_mut()) {
                     Ok(source) => Some(source),
-                    Err(e) if e.verdict == cs_refusal::IMAGE_TABLE_EXTENT && (self.run_all || self.capture_empty_image_tables) => {
-                        stood.push(compute::empty_image_table(e.addr.unwrap_or(addr)));
+                    Err(e) if compute::table_can_be_empty(e.verdict) && (self.run_all || self.capture_empty_image_tables) => {
+                        stood.push(compute::empty_image_table(e.addr.unwrap_or(addr), e.verdict));
                         None
                     }
                     Err(e) => return Err(refused(e)),
                 };
-                table_backings.extend(compute::table_backing(plan, i, source.as_ref().map_or(0, |s| s.entries)));
+                if let Some(source) = &source {
+                    source.include_backing(&mut table_backings, plan, i);
+                }
                 table_sources.push(source);
             }
         }
@@ -2474,14 +2477,17 @@ impl NativeStages {
             let mut w = [0u32; 8];
             let mut words: Vec<Src> = Vec::with_capacity(res.dwords.len().min(8));
             let mut any_gpu = false;
-            let table_bytes = if res.kind == ResKind::Global {
-                table_backings.iter().find(|&&(r, _)| r == i).map(|&(_, bytes)| bytes)
-            } else {
-                None
-            };
-            if table_bytes == Some(0) {
+            if res.kind == ResKind::Global {
+                let table_bytes = table_backings.bytes(i).map_err(failed)?;
+                let base = if table_bytes == Some(Some(0)) {
+                    0
+                } else {
+                    bindings.global_base(guest, &res.dwords, user, addr).map_err(refused)?
+                };
+                let base = if res.scalar || table_bytes.is_some() { base & !3 } else { base };
+                let extent = table_bytes.unwrap_or_else(|| compute::global_extent(res));
                 specs.push(ResSpec::Global);
-                resources.push(Resolved::Global(0, Some(0)));
+                resources.push(Resolved::Global(base, extent));
                 continue;
             }
             for (k, p) in res.dwords.iter().take(8).enumerate() {
@@ -2536,20 +2542,7 @@ impl NativeStages {
                     specs.push(compute::buffer_spec(planned.formats & (1 << i.min(63)) != 0, &v));
                     resources.push(Resolved::Buffer(v));
                 }
-                ResKind::Global => {
-                    specs.push(ResSpec::Global);
-                    let base = u64::from(w[0]) | (u64::from(w[1]) << 32);
-                    // The span the analysis proves for every access of the pointer (`Resource::proven_extent`, as a dispatch binds it,
-                    // `compute::global_extent`); `Resource::extent` is the old core's, which only the scalar constant-offset loads give.
-                    let (base, extent) = match table_bytes {
-                        Some(bytes) => (base & !3, Some(bytes)),
-                        None => (base, compute::global_extent(res)),
-                    };
-                    // (No extent: the draw lane decides, `draw::global_extent_stand_in`. A stage translated with the refusal ring takes the arena run
-                    // behind the base in strict and in `--run-all` alike, a lane past it names `global_out_of_extent`; any other keeps the
-                    // refusal, in `--run-all` with its own named stand-in.)
-                    resources.push(Resolved::Global(base, extent));
-                }
+                ResKind::Global => unreachable!("global resolved above"),
                 ResKind::Image => {
                     let t = Tsharp::decode(&w);
                     let dim = ImageDim::from_type(t.ty, t.depth).ok_or(failed(image_type_name(t.ty)))?;
@@ -2864,7 +2857,7 @@ impl Stages for NativeStages {
             let planned = self.plan(&code, user_sgprs, user_base).map_err(|r| r.detail)?;
             let user = stage_user(regs, user_data, user_sgprs);
             for res in planned.plan.resources.iter().filter(|r| r.written) {
-                stores.push(CodeStore { kind: res.kind, proven_extent: res.proven_extent, dwords: res.dwords.clone(), user: user.to_vec(), code_base: addr });
+                stores.push(CodeStore { kind: res.kind, proven_extent: res.proven_extent, proven_index: res.proven_index, dwords: res.dwords.clone(), user: user.to_vec(), code_base: addr });
             }
         }
         Ok(stores)
@@ -3845,7 +3838,7 @@ mod tests {
         let (_, backing, _) = stage.tr.plan.table_backings[0];
         assert_eq!(stage.io().buffer(backing).unwrap().0.len, 0);
         assert!(stage.gpu.iter().all(|g| g.res != res));
-        assert_eq!(stages.stand_ins(), [compute::empty_image_table(OTHER_TABLE)]);
+        assert_eq!(stages.stand_ins(), [compute::empty_image_table(OTHER_TABLE, cs_refusal::IMAGE_TABLE_EXTENT)]);
     }
 
     /// Where it must change nothing: a block made of proven words only holds the user data, the loaded word and the

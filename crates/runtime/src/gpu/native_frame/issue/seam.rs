@@ -258,6 +258,9 @@ pub struct BufRef {
 pub trait Arena {
     /// The range on the device, or [`hole::ARENA_GAP`].
     fn locate(&self, r: GuestRange) -> Result<BufRef, &'static str>;
+    /// Whether this exact index range also ends at the VkBuffer's creation size.
+    /// This only verifies an already proven range for legacy index binding.
+    fn buffer_ends_at(&self, _range: GuestRange, _placed: BufRef) -> bool { false }
     /// The range's bytes as the CPU walk sees them: the frame-start contents with the CP writes walked so far.
     /// Not what shaders wrote (that is [`Recorder::read_back`]). For descriptors, program words and detile input.
     fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str>;

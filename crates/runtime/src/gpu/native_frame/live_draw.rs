@@ -231,6 +231,12 @@ impl<S: Segment> DrawDevice for LiveDrawDev<S> {
     fn min_storage_alignment(&self) -> u64 {
         self.segr().min_storage_alignment()
     }
+    fn null_storage(&self) -> bool {
+        self.segr().null_storage()
+    }
+    fn max_storage_range(&self) -> u64 {
+        self.segr().max_storage_range()
+    }
     fn min_uniform_alignment(&self) -> u64 {
         self.segr().min_uniform_alignment()
     }
@@ -328,8 +334,11 @@ impl<S: Segment> DrawDevice for LiveDrawDev<S> {
         self.touch();
         self.seg().draw_first(cb, vertices, instances, first_instance)
     }
-    fn bind_index(&mut self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, ty: vk::IndexType) {
-        self.seg().bind_index(cb, buffer, offset, ty)
+    fn sized_index_binding(&self) -> bool {
+        self.segr().sized_index_binding()
+    }
+    fn bind_index(&mut self, cb: vk::CommandBuffer, range: BufRef, ty: vk::IndexType) {
+        self.seg().bind_index(cb, range, ty)
     }
     fn draw_indexed(&mut self, cb: vk::CommandBuffer, count: u32, instances: u32) {
         self.touch();
@@ -432,7 +441,8 @@ mod tests {
         fn draw(&mut self, _cb: vk::CommandBuffer, _v: u32, _i: u32) {
             self.log.lock().push((self.id, "draw".into()));
         }
-        fn bind_index(&mut self, _cb: vk::CommandBuffer, _b: vk::Buffer, _o: u64, _t: vk::IndexType) {}
+        fn sized_index_binding(&self) -> bool { true }
+        fn bind_index(&mut self, _cb: vk::CommandBuffer, _range: BufRef, _t: vk::IndexType) {}
         fn draw_indexed(&mut self, _cb: vk::CommandBuffer, _c: u32, _i: u32) {}
         fn draw_indexed_indirect(&mut self, _cb: vk::CommandBuffer, _b: vk::Buffer, _o: u64, _c: u32, _s: u32) {}
         fn draw_indirect(&mut self, _cb: vk::CommandBuffer, _b: vk::Buffer, _o: u64, _c: u32, _s: u32) {}

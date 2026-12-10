@@ -664,11 +664,14 @@ fn stage_facts(name: &'static str, addr: u64, header: String, prep: Result<Decod
         let written = used.written;
         match r {
             Resolved::Buffer(v) => {
-                let bytes = v.extent();
-                f.buffers.push(Buf { index: i, kind: "V#", base: v.base, bytes, stride: v.stride, format: v.format as u32, written, state: state_of(v.base, bytes, gpu_holes), words: v.raw });
+                let len = super::compute::buffer_range(v, used, false, false).ok().flatten();
+                let base = if used.scalar { v.base & !3 } else { v.base };
+                let bytes = len.unwrap_or(0);
+                let state = len.map_or_else(|| "buffer_range_unknown".to_owned(), |bytes| state_of(base, bytes, gpu_holes));
+                f.buffers.push(Buf { index: i, kind: "V#", base, bytes, stride: v.stride, format: v.format as u32, written, state, words: v.raw });
             }
             Resolved::Global(base, n) => {
-                f.buffers.push(Buf { index: i, kind: "global", base: *base, bytes: n.unwrap_or(0), stride: 0, format: 0, written, state: state_of(*base, n.unwrap_or(0), gpu_holes), words: [0; 4] });
+                f.buffers.push(Buf { index: i, kind: "global", base: *base, bytes: n.unwrap_or(0), stride: 0, format: 0, written, state: n.map_or_else(|| "buffer_range_unknown".to_owned(), |bytes| state_of(*base, bytes, gpu_holes)), words: [0; 4] });
             }
             Resolved::Image(t) => f.textures.push(tex_of(i, t, written, gpu_holes)),
             Resolved::ImageTable(e) => {

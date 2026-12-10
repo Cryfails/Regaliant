@@ -3547,8 +3547,11 @@ pub const OP_DEREF64: u32 = 0;
 pub const OP_DEREF32: u32 = 1;
 pub const OP_LO: u32 = 2;
 pub const OP_HI: u32 = 3;
-/// Bytes a buffer's range is cut to when its V# does not bound it (a 32-bit field's last dword).
-pub const RESOLVE_UNBOUNDED_CAP: u32 = 0xFFFF_FFFC;
+/// Buffer-job flags distinct from bit 0 (formatted).
+pub const JOB_BUFFER_SCALAR: u32 = 2;
+pub const JOB_BUFFER_ACCESS: u32 = 4;
+/// The V# supplies no byte bound, and the job had no complete access proof.
+pub const CODE_DESC_GPU_BUFFER_UNBOUNDED: u32 = 45;
 /// The ring codes of a V# the kernel refuses for a field that makes it no buffer's or that no source lists (RDNA2 ISA 8.1.8, Table 37, and Mesa
 /// `gfx10-rsrc.json`; the CPU's rule is `Vsharp::unmapped_field`): TYPE (word 3 bits 31:30) not 0, and a set bit among word 3 bits 20:19 and 25
 /// ([`RESOLVE_V_UNLISTED_WORD3`]). (`static`s, not `const`s: see `RESOLVE_HEADER_DWORDS`.)
@@ -3646,7 +3649,6 @@ struct K {
     p_priv: Word,
     g_fail: Word,
     g_w: Word,
-    g_run_end: Word,
     /// The command (sequence number, queue) of the job the invocation resolves: the ring entries carry them.
     g_seq: Word,
     g_queue: Word,
@@ -4110,7 +4112,6 @@ fn build_desc_resolve() -> Rr<Vec<u32>> {
     let p_in = b.type_pointer(None, StorageClass::Input, v3);
     let p_priv = b.type_pointer(None, StorageClass::Private, u32t);
     let p_priv_arr_elem = p_priv;
-    let p_priv64 = b.type_pointer(None, StorageClass::Private, u64t);
     let eight = b.constant_bit32(u32t, 8);
     let arr = b.type_array(u32t, eight);
     let p_priv_arr = b.type_pointer(None, StorageClass::Private, arr);
@@ -4119,11 +4120,10 @@ fn build_desc_resolve() -> Rr<Vec<u32>> {
     let pcv = global(&mut b, p_pc, StorageClass::PushConstant);
     let g_fail = global(&mut b, p_priv, StorageClass::Private);
     let g_w = global(&mut b, p_priv_arr, StorageClass::Private);
-    let g_run_end = global(&mut b, p_priv64, StorageClass::Private);
     let (g_seq, g_queue) = (global(&mut b, p_priv, StorageClass::Private), global(&mut b, p_priv, StorageClass::Private));
     let (f_dev, f_rd32, f_rd64, f_eval, f_put, f_lookup) = (b.id(), b.id(), b.id(), b.id(), b.id(), b.id());
     let mut k = K {
-        b, void, bool_, u32t, u64t, p_dev, p_pcu, pcv, p_priv: p_priv_arr_elem, g_fail, g_w, g_run_end, g_seq, g_queue,
+        b, void, bool_, u32t, u64t, p_dev, p_pcu, pcv, p_priv: p_priv_arr_elem, g_fail, g_w, g_seq, g_queue,
         c32: Default::default(), c64: Default::default(), f_dev, f_rd32, f_rd64, f_eval, f_put, f_lookup,
     };
 
@@ -4184,12 +4184,21 @@ fn build_desc_resolve() -> Rr<Vec<u32>> {
             let want = k.b.i_add(k.u64t, None, g, len)?;
             let no_wrap = k.b.u_greater_than_equal(k.bool_, None, want, g)?;
             let fits = k.b.u_less_than_equal(k.bool_, None, want, end)?;
+            let end48 = k.k64(1 << 48);
+            let guest_address = k.b.u_less_than(k.bool_, None, g, end48)?;
+            let guest_limit = k.b.u_less_than_equal(k.bool_, None, want, end48)?;
+            let d = k.b.i_sub(k.u64t, None, g, start)?;
+            let a = k.b.i_add(k.u64t, None, dev, d)?;
+            let dev_end = k.b.i_add(k.u64t, None, a, len)?;
+            let dev_base_ok = k.b.u_greater_than_equal(k.bool_, None, a, dev)?;
+            let dev_end_ok = k.b.u_greater_than_equal(k.bool_, None, dev_end, a)?;
             let good = k.and(no_wrap, fits)?;
+            let good = k.and(good, guest_address)?;
+            let good = k.and(good, guest_limit)?;
+            let good = k.and(good, dev_base_ok)?;
+            let good = k.and(good, dev_end_ok)?;
             k.if_(good, |k| {
-                let d = k.b.i_sub(k.u64t, None, g, start)?;
-                let a = k.b.i_add(k.u64t, None, dev, d)?;
                 k.b.store(res, a, None, [])?;
-                k.b.store(k.g_run_end, end, None, [])?;
                 let one = k.c(1);
                 k.put32(ok, one)
             })
@@ -4252,6 +4261,8 @@ fn build_desc_resolve() -> Rr<Vec<u32>> {
         let tag = k.ld(rec)?;
         let kind = k.mask(tag, 0xff)?;
         let nops = k.shr(tag, 8)?;
+        let nops = k.mask(nops, 0xff)?;
+        let align_ops = k.shr(tag, 16)?;
         let (blo, bhi) = (k.ld_at(rec, 4)?, k.ld_at(rec, 8)?);
         let base = k.join(blo, bhi)?;
         k.b.store(acc, base, None, [])?;
@@ -4311,7 +4322,14 @@ fn build_desc_resolve() -> Rr<Vec<u32>> {
                                 k.if_else(
                                     is1,
                                     |k| {
-                                        let r = k.b.function_call(k.u32t, None, k.f_rd32, [sum])?;
+                                        let shifted = k.b.shift_right_logical(k.u32t, None, align_ops, i)?;
+                                        let flag = k.mask(shifted, 1)?;
+                                        let z = k.c(0);
+                                        let align = k.ne(flag, z)?;
+                                        let mask = k.k64(!3);
+                                        let floor = k.b.bitwise_and(k.u64t, None, sum, mask)?;
+                                        let at = k.b.select(k.u64t, None, align, floor, sum)?;
+                                        let r = k.b.function_call(k.u32t, None, k.f_rd32, [at])?;
                                         let r = k.b.u_convert(k.u64t, None, r)?;
                                         k.b.store(acc, r, None, [])
                                     },
@@ -4585,11 +4603,16 @@ fn build_desc_resolve() -> Rr<Vec<u32>> {
             let (c0, c1, c2, c3) = (k.c(0), k.c(1), k.c(2), k.c(3));
             let (w0, w1, w2, w3) = (k.w(c0)?, k.w(c1)?, k.w(c2)?, k.w(c3)?);
             let hi16 = k.mask(w1, 0xffff)?;
-            let base = k.join(w0, hi16)?;
+            let scalar_flag = k.mask(flags, JOB_BUFFER_SCALAR)?;
+            let scalar = k.ne(scalar_flag, c0)?;
+            let aligned_lo = k.mask(w0, !3)?;
+            let lo = k.b.select(k.u32t, None, scalar, aligned_lo, w0)?;
+            let base = k.join(lo, hi16)?;
             k.b.store(base_v, base, None, [])?;
             let st = k.shr(w1, 16)?;
             let stride = k.mask(st, 0x3fff)?;
-            k.put32(stride_v, stride)?;
+            let shader_stride = k.b.select(k.u32t, None, scalar, c0, stride)?;
+            k.put32(stride_v, shader_stride)?;
             let dsel = k.mask(w3, 0xfff)?;
             let fm = k.shr(w3, 12)?;
             let fmt = k.mask(fm, 0x7f)?;
@@ -4641,75 +4664,59 @@ fn build_desc_resolve() -> Rr<Vec<u32>> {
             }
             let any_one = k.and(any_one, formatted)?;
             k.if_(any_one, |k| k.set_fail_first(CODE_DESC_GPU_DST_SEL_ONE))?;
-            // The range by ISA Table 35: OOB_SELECT 1 (index >= NumRecords) and 2 (NumRecords == 0) do not bound the byte offset
-            // (the rest of the run, cut to the field), unless NumRecords is 0: then every access is out of range (for 1, index 0
-            // >= 0; for 2, the check itself) and the range is empty (the extent below, 0).
-            let c1b = k.eq(oob, one)?;
-            let c2b = k.eq(oob, c2)?;
-            let u12 = k.or(c1b, c2b)?;
-            let nr_set = k.ne(w2, z)?;
-            let unbounded = k.and(u12, nr_set)?;
+            // RDNA2 ISA §7.2.1 and Table 37: SMEM uses base, stride and
+            // NUM_RECORDS. In Table 35, vector selects 1 and 2 require a
+            // shader access proof unless NUM_RECORDS is zero.
+            let index_only = k.eq(oob, one)?;
+            let no_check = k.eq(oob, c2)?;
+            let unchecked = k.or(index_only, no_check)?;
+            let nonempty = k.ne(w2, z)?;
+            let vector = k.eq(scalar_flag, z)?;
+            let needs_proof = k.and(unchecked, nonempty)?;
+            let needs_proof = k.and(needs_proof, vector)?;
+            let access_flag = k.mask(flags, JOB_BUFFER_ACCESS)?;
+            let no_proof = k.eq(access_flag, z)?;
+            let unbounded = k.and(needs_proof, no_proof)?;
+            k.if_(unbounded, |k| k.set_fail_first(CODE_DESC_GPU_BUFFER_UNBOUNDED))?;
+
             let st64 = k.b.u_convert(k.u64t, None, stride)?;
             let nr64 = k.b.u_convert(k.u64t, None, w2)?;
             let prod = k.b.i_mul(k.u64t, None, nr64, st64)?;
-            // NumRecords is in bytes when the stride is 0 or the surface is not swizzled (ISA Table 33; a swizzled one is refused above), so
-            // under OOB_SELECT 3 (raw: `offset + payload > NumRecords`, Table 35) it is bytes whatever the stride (`Vsharp::extent`).
             let zs = k.eq(stride, z)?;
             let raw = k.eq(oob, c3)?;
+            let raw = k.and(raw, vector)?;
             let bytes = k.or(zs, raw)?;
-            let extent = k.b.select(k.u64t, None, bytes, nr64, prod)?;
+            let declared = k.b.select(k.u64t, None, bytes, nr64, prod)?;
+            let proof_end = k.ld_at(job, 48)?;
+            let proof_index = k.ld_at(job, 52)?;
+            let index64 = k.b.u_convert(k.u64t, None, proof_index)?;
+            let end64 = k.b.u_convert(k.u64t, None, proof_end)?;
+            let scaled = k.b.i_mul(k.u64t, None, index64, st64)?;
+            let reach = k.b.i_add(k.u64t, None, scaled, end64)?;
+            let extent = k.b.select(k.u64t, None, needs_proof, reach, declared)?;
             let le1 = k.b.u_less_than_equal(k.bool_, None, oob, one)?;
             let lim_on = k.and(le1, strided)?;
+            let lim_on = k.and(lim_on, vector)?;
             let none = k.c(u32::MAX);
             let limit = k.b.select(k.u32t, None, lim_on, w2, none)?;
             k.put32(lim_v, limit)?;
+            let mark = k.b.select(k.u32t, None, needs_proof, one, z)?;
+            k.put32(kind_v, mark)?;
+            let max = k.k64(u64::from(u32::MAX));
+            let too_big = k.b.u_greater_than(k.bool_, None, extent, max)?;
+            k.if_(too_big, |k| k.set_fail_first(CODE_DESC_GPU_REFUSED))?;
             let ok = k.clean()?;
-            k.if_(ok, |k| {
-                k.if_else(
-                    unbounded,
-                    |k| {
-                        // (The run is what was bound: a lane past it names itself, `translate::ADDR_RANGE_UNCHECKED`.)
-                        k.put32(kind_v, one)?;
-                        let one64 = k.k64(1);
-                        let d = k.b.function_call(k.u64t, None, k.f_dev, [base, one64])?;
-                        let ok = k.clean()?;
-                        k.if_(ok, |k| {
-                            let end = k.get64(k.g_run_end)?;
-                            let avail = k.b.i_sub(k.u64t, None, end, base)?;
-                            let cap = k.k64(u64::from(RESOLVE_UNBOUNDED_CAP));
-                            let big = k.b.u_greater_than(k.bool_, None, avail, cap)?;
-                            let sz = k.b.select(k.u64t, None, big, cap, avail)?;
-                            let sz = k.lo(sz)?;
-                            k.put32(size_v, sz)?;
-                            k.b.store(dev_v, d, None, [])
-                        })
-                    },
-                    |k| {
-                        let z64 = k.k64(0);
-                        let bigc = k.k64(0xffff_ffff);
-                        let too_big = k.b.u_greater_than(k.bool_, None, extent, bigc)?;
-                        k.if_else(
-                            too_big,
-                            |k| k.set_fail_first(CODE_DESC_GPU_REFUSED),
-                            |k| {
-                                let empty = k.eq(extent, z64)?;
-                                k.if_else(
-                                    empty,
-                                    |_| Ok(()),
-                                    |k| {
-                                        let d = k.b.function_call(k.u64t, None, k.f_dev, [base, extent])?;
-                                        let ok = k.clean()?;
-                                        k.if_(ok, |k| {
-                                            let sz = k.lo(extent)?;
-                                            k.put32(size_v, sz)?;
-                                            k.b.store(dev_v, d, None, [])
-                                        })
-                                    },
-                                )
-                            },
-                        )
-                    },
-                )
+            let z64 = k.k64(0);
+            let occupied = k.b.i_not_equal(k.bool_, None, extent, z64)?;
+            let bind = k.and(ok, occupied)?;
+            k.if_(bind, |k| {
+                let d = k.b.function_call(k.u64t, None, k.f_dev, [base, extent])?;
+                let ok = k.clean()?;
+                k.if_(ok, |k| {
+                    let sz = k.lo(extent)?;
+                    k.put32(size_v, sz)?;
+                    k.b.store(dev_v, d, None, [])
+                })
             })
         })?;
         // ---- a T# or an S#: the key table

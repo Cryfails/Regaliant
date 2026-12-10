@@ -2725,8 +2725,7 @@ mod seam_consumer {
         use crate::gpu::native_frame::images::vkformat::made_up_device;
         let words = table_program();
         let insts = rdna::decode_program(&words).unwrap();
-        let plan = rdna::analysis::analyze_opts(&insts, 8, 0, false);
-        let res = &plan.resources[1];
+        let plan = rdna::analysis::analyze_native(&insts, 8, 0, &Default::default());
         let mut t = rig(vec![]);
         let entries = TABLE + 0x200;
         // Four 2D entries: RGBA8 (56, the old table), 10_10_10_2 UNORM (44), USCALED (46, no sampled Vulkan format), UINT (48).
@@ -2737,7 +2736,8 @@ mod seam_consumer {
         let stale = crate::gpu::native_frame::issue::arena::RangeSet::default();
         let usable = |t: &Rig| -> Vec<bool> {
             let guest = Guest { arena: &t.arena, stale: &stale, unrun: None, blanket: false, log: None, sub: None, lax: None };
-            let source = table_source(&guest, res, &user, 0, None).unwrap();
+            let bindings = crate::gpu::native_frame::ranges::RecordedBindings::new(&plan, &guest, &user, 0);
+            let source = table_source(&guest, &plan, 1, &bindings, &user, 0, None).unwrap();
             match read_table(&guest, source, false).unwrap_or_else(|e| panic!("{}", e.verdict)) {
                 TableRead::Cpu(entries, _) => entries.iter().map(Option::is_some).collect(),
                 TableRead::Device(_) => panic!("read on the device"),
@@ -3059,8 +3059,10 @@ mod seam_consumer {
         let mut words = vec![(0x3d << 26) | (9 << 18) | (16 << 6), (u32::from(rdna::OP_NULL) << 25) | 8, 0xbf8c_c07f];
         let mut table = table_program();
         table[2] |= 8;
-        table[3] |= 32;
-        words.extend_from_slice(if bounded { &table } else { &table[2..] });
+        if bounded {
+            table[3] |= 32;
+        }
+        words.extend_from_slice(if bounded { &table } else { &table[1..] });
         words
     }
 
@@ -3075,10 +3077,10 @@ mod seam_consumer {
             vec![buffer(0, false), buffer(1, false), CsBinding { res: 2, kind: BindKind::ImageTable, writes: false }, buffer(3, true)],
             vec![slot(0, 3, raw_buffer()), slot(1, 4, ResSpec::Global), slot(2, array, float2d), slot(3, 2, raw_buffer())], 4);
         t.ring = 0xA000_0000;
-        let target = TABLE + 32;
+        let target = TABLE + 64;
         put(&mut t.arena.bytes, TABLE + 8, &[target as u32, (target >> 32) as u32]);
         for k in 0..3 {
-            put(&mut t.arena.bytes, target + 32 * (k + 1), &[0x1000 + k as u32, 56 << 20, 0, 9 << 28, 0, 0, 0, 0]);
+            put(&mut t.arena.bytes, target + 32 * k, &[0x1000 + k as u32, 56 << 20, 0, 9 << 28, 0, 0, 0, 0]);
         }
         let mut r = regs_for(MEM + 0x800, TABLE);
         r.set(Space::Sh, REG_RSRC2, rsrc2);
@@ -3094,7 +3096,7 @@ mod seam_consumer {
         let gpu = t.gpu.lock();
         assert_eq!(TableExtent::read(&gpu.blocks[0], layout.bind).len, 3);
         let backing = (tr::addr_info_offset(&plan) + tr::ADDR_HEADER_DWORDS + tr::ADDR_INFO_DWORDS) as usize;
-        assert_eq!(gpu.blocks[0][backing + 2], 4 * 32);
+        assert_eq!(gpu.blocks[0][backing + 2], 3 * 32);
     }
 
     #[test]
@@ -3108,42 +3110,42 @@ mod seam_consumer {
         };
         let unbounded = plan(false);
         let bounded = plan(true);
-        let (table, backing, bias) = unbounded.table_backings[0];
+        let (table, _, bias) = unbounded.table_backings[0];
         let r = &unbounded.resources[table];
         assert_eq!(r.kind, ResKind::ImageTable);
-        assert!(matches!(&r.dwords[0], Prov::PtrLo(Ptr::Buffer(_, 8), 32)));
+        assert!(matches!(&r.dwords[0], Prov::PtrLo(Ptr::Buffer(_, 8), 0)));
         assert_eq!(r.proven_extent, None);
         assert_eq!(bounded.resources[table].proven_extent, Some(4 * 32));
-        assert_eq!(bias, 32);
-        assert_eq!(table_backing(&unbounded, table, 3), Some((backing, 4 * 32)));
-        assert_eq!(table_backing(&unbounded, table, 0), Some((backing, 0)));
+        assert_eq!(bias, 0);
+        assert_eq!(unbounded.table_grids.get(&r.table.unwrap()), Some(&0));
 
         let mut counts = TableExtentCounts::default();
-        let mut check = |target: u64, resource_bytes, res, expected| {
+        let mut check = |target: u64, resource_bytes, plan: &rdna::analysis::Plan, bias, expected| {
             let mut arena = memory(vec![]);
             put(&mut arena.bytes, TABLE + 8, &[target as u32, (target >> 32) as u32]);
             for k in 0..4 {
-                put(&mut arena.bytes, target + 32 * (k + 1), &[0x1000 + k as u32, 56 << 20, 0, 9 << 28, 0, 0, 0, 0]);
+                put(&mut arena.bytes, target + bias + 32 * k, &[0x1000 + k as u32, 56 << 20, 0, 9 << 28, 0, 0, 0, 0]);
             }
             let user = [TABLE as u32, (TABLE >> 32) as u32, resource_bytes, 3 << 28];
             let stale = Default::default();
             let guest = Guest { arena: &arena, stale: &stale, unrun: None, blanket: false, log: None, sub: None, lax: None };
-            let source = table_source(&guest, res, &user, 0, Some(&mut counts));
+            let bindings = crate::gpu::native_frame::ranges::RecordedBindings::new(plan, &guest, &user, 0);
+            let source = table_source(&guest, plan, table, &bindings, &user, 0, Some(&mut counts));
             let Some(n) = expected else {
                 assert_eq!(source.err().unwrap().verdict, refusal::IMAGE_TABLE_EXTENT);
                 return;
             };
             let source = source.unwrap();
-            assert_eq!((source.base, source.entries), (target + 32, n));
+            assert_eq!((source.base, source.entries), (target + bias, n));
             let TableRead::Cpu(entries, failed) = read_table(&guest, source, true).unwrap() else { panic!("CPU table expected") };
             assert!(failed.is_empty());
             assert_eq!(entries.into_iter().map(|e| e.unwrap().raw[0]).collect::<Vec<_>>(), (0x1000..0x1000 + n as u32).collect::<Vec<_>>());
         };
-        check(TABLE + 32, 5 * 32 + 31, r, Some(3)); // A partial trailing entry contributes nothing.
-        check(TABLE + 32, 8 * 32, &bounded.resources[table], Some(4)); // Reach trims the resource range.
-        check(TABLE + 0x200, 8 * 32, &bounded.resources[table], Some(4)); // A pointer leaving the V# has only the shader bound.
-        check(TABLE + 0x200, 8 * 32, r, None); // Mapped bytes behind the pointer provide no proof.
-        check(TABLE + 32, 15, r, None); // Both pointer words must be inside their source V#.
+        check(TABLE + 64, 5 * 32 + 31, &unbounded, 0, Some(3)); // A partial trailing entry contributes nothing.
+        check(TABLE + 32, 8 * 32, &bounded, 32, Some(4)); // Reach trims the resource range.
+        check(TABLE + 0x200, 8 * 32, &bounded, 32, Some(4)); // A pointer leaving the V# has only the shader bound.
+        check(TABLE + 0x200, 8 * 32, &unbounded, 0, None); // Mapped bytes behind the pointer provide no proof.
+        check(TABLE + 32, 15, &unbounded, 0, None); // Both pointer words must be inside their source V#.
         assert_eq!(counts.rows().collect::<Vec<_>>(), [
             ("image_table_extent_descriptor", 0), ("image_table_extent_resource", 2),
             ("image_table_extent_shader", 1), ("image_table_extent_refused", 2),
@@ -3167,15 +3169,17 @@ mod seam_consumer {
 
     #[test]
     fn a_table_through_a_v_sharp_uses_the_scalar_record_count_and_stride() {
-        // S_BUFFER_LOAD_DWORDX8. The V# is s[0:3], including NumRecords in s2.
-        // The separate offset register s4 has no static bound.
-        let mut words = table_program()[2..].to_vec();
-        words[0] += (11 - 3) << 18;
-        words[1] = 4 << 25;
+        // Direct S_BUFFER_LOAD_DWORDX8 through s[0:3]. s4 is dynamically
+        // aligned in s16 without changing either resource's words.
+        let code = table_program();
+        let mut words = vec![(code[1] & !((0x7f << 16) | 0xff)) | (16 << 16) | 4];
+        words.extend_from_slice(&code[2..]);
+        words[1] += (11 - 3) << 18;
+        words[2] = 16 << 25;
         let code = rdna::decode_program(&words).unwrap();
         let plan = rdna::analysis::analyze_native(&code, 8, 0, &Default::default());
         assert!(plan.errors.is_empty(), "{:?}", plan.errors);
-        let table = plan.resources.iter().find(|r| r.kind == rdna::analysis::ResKind::ImageTable).unwrap();
+        let table = plan.resources.iter().position(|r| r.kind == rdna::analysis::ResKind::ImageTable).unwrap();
         let arena = memory(vec![]);
         let stale = Default::default();
         let guest = Guest { arena: &arena, stale: &stale, unrun: None, blanket: false, log: None, sub: None, lax: None };
@@ -3183,12 +3187,14 @@ mod seam_consumer {
         for oob in 0..4 {
             for (stride, records) in [(0, 2048), (32, 64), (16, 128)] {
                 let user = [TABLE as u32, (TABLE >> 32) as u32 | (stride << 16), records, oob << 28];
-                let source = table_source(&guest, table, &user, 0, Some(&mut counts)).unwrap();
+                let bindings = crate::gpu::native_frame::ranges::RecordedBindings::new(&plan, &guest, &user, 0);
+                let source = table_source(&guest, &plan, table, &bindings, &user, 0, Some(&mut counts)).unwrap();
                 assert_eq!((source.base, source.entries), (TABLE, 64));
             }
         }
         let vsharp = [TABLE as u32, (TABLE >> 32) as u32, 0, 2 << 28];
-        assert_eq!(table_source(&guest, table, &vsharp, 0, None).err().unwrap().verdict, refusal::IMAGE_TABLE_EMPTY);
+        let bindings = crate::gpu::native_frame::ranges::RecordedBindings::new(&plan, &guest, &vsharp, 0);
+        assert_eq!(table_source(&guest, &plan, table, &bindings, &vsharp, 0, None).err().unwrap().verdict, refusal::IMAGE_TABLE_EMPTY);
         assert_eq!(counts.rows().next(), Some(("image_table_extent_descriptor", 12)));
     }
 
@@ -3199,7 +3205,7 @@ mod seam_consumer {
     /// its address entry carries the range kind word `ADDR_RANGE_UNCHECKED`, which the translation reads to name a lane past the run; a
     /// checked V# is bound by its bytes and has kind 0. Without the ring no lane can be named and the V# keeps its refusal.
     #[test]
-    fn an_unchecked_buffer_is_bound_by_its_arena_run_and_carries_the_range_kind_with_the_ring() {
+    fn an_unchecked_buffer_is_bound_by_shader_reach_and_carries_the_range_kind() {
         let words = image_program();
         let p = hash_of(&words);
         let array = rdna::translate::bindless_sampled_binding(0, NumClass::Float);
@@ -3237,7 +3243,7 @@ mod seam_consumer {
     /// and the translation names a lane past the run to the refusal ring (`global_out_of_extent`), so the strict dispatch runs where
     /// it once refused. Without the ring (no address to append to) the old refusal stands: the extent is never guessed.
     #[test]
-    fn a_global_pointer_with_no_proven_extent_runs_by_address_with_the_ring_and_is_refused_without_it() {
+    fn a_global_pointer_without_proof_refuses_with_or_without_a_ring() {
         // s_load_dwordx4 s[8:11], s[0:1], s2 (a run-time offset: no extent can be proven); s_waitcnt; s_endpgm.
         let words = vec![0xf408_0200, 0x0400_0000, 0xbf8c_c07f, 0xBF81_0000];
         let p = hash_of(&words);
@@ -3249,23 +3255,19 @@ mod seam_consumer {
         let mk = || bindless_rig(&words, p, rsrc2, vec![buffer(0, false)], vec![slot(0, 3, ResSpec::Global)], 1);
         let mut r = regs_for(MEM + 0x800, TABLE + 0x200);
         r.set(Space::Sh, REG_RSRC2, rsrc2);
-        let mut t = mk();
-        t.ring = 0xA000_0000;
-        assert_eq!(t.dispatch(&direct_packet([1, 1, 1], 0), p, &r), Verdict::Done, "{:?}", t.holes.0);
-        assert_eq!(t.gpu.lock().pushes.last().map(|x| x.1), Some(0xA000_0000));
-        // (Counted once: the census row `buffer_unbounded_arena_run`.)
-        assert_eq!(t.images.arena_runs, 1);
-        let mut t = mk();
-        t.ring = 0;
-        assert_eq!(t.dispatch(&direct_packet([1, 1, 1], 0), p, &r), Verdict::Skip(crate::gpu::native_frame::draw::refusal::BUFFER_UNBOUNDED_GLOBAL));
-        assert_eq!(t.images.arena_runs, 0);
+        for ring in [0, 0xA000_0000] {
+            let mut t = mk();
+            t.ring = ring;
+            assert_eq!(t.dispatch(&direct_packet([1, 1, 1], 0), p, &r), Verdict::Skip(crate::gpu::native_frame::draw::refusal::BUFFER_UNBOUNDED_GLOBAL));
+            assert_eq!(t.images.arena_runs, 0);
+        }
     }
 
     /// A buffer V# whose OOB_SELECT checks no offset (1, 2: RDNA 2 ISA, Table 35) is read by address in the bindless form: the dispatch
     /// binds the arena run behind its base and the translation names a lane past the run to the refusal ring (`buffer_out_of_extent`).
     /// Without the ring the old refusal stands; a V# that checks the offset (3, raw) needs neither.
     #[test]
-    fn a_buffer_v_sharp_that_checks_no_offset_runs_by_address_with_the_ring_and_is_refused_without_it() {
+    fn a_buffer_v_sharp_without_an_offset_bound_refuses_with_or_without_a_ring() {
         // buffer_load_dword v0, v1, s[4:7], 0 offen ; s_waitcnt ; s_endpgm. The V# is the user data's s[4:7].
         let words = vec![(0x38 << 26) | (12 << 18) | (1 << 12), 1 | 1 << 16 | 0x80 << 24, 0xBF8C_0F70, 0xBF81_0000];
         let p = hash_of(&words);
@@ -3289,7 +3291,7 @@ mod seam_consumer {
             (verdict, pushed, t.images.arena_runs)
         };
         for oob in [1, 2] {
-            assert_eq!(run(oob, 0xA000_0000), (Verdict::Done, Some(0xA000_0000), 1), "oob {oob}");
+            assert_eq!(run(oob, 0xA000_0000), (Verdict::Skip(crate::gpu::native_frame::draw::refusal::BUFFER_UNBOUNDED), None, 0), "oob {oob}");
             let refused = run(oob, 0);
             assert_eq!((refused.0, refused.2), (Verdict::Skip(crate::gpu::native_frame::draw::refusal::BUFFER_UNBOUNDED), 0), "oob {oob}");
         }
@@ -3365,11 +3367,9 @@ mod seam_consumer {
         }
     }
 
-    /// A scalar load through a buffer V# that checks no offset (`s_buffer_load_dword`: it uses only the V#'s base, stride and record count,
-    /// RDNA2 ISA 7.2.1) is read by address like the vector access: the dispatch binds the arena run behind the base and the ring is pushed;
-    /// the translation names a lane past the run (`buffer_unchecked_out_of_extent`). Without the ring the V# keeps its refusal.
+    /// RDNA2 ISA §7.2.1: the scalar load ignores the vector's OOB_SELECT bits.
     #[test]
-    fn a_scalar_load_through_an_unchecked_v_sharp_runs_by_address_with_the_ring_and_is_refused_without_it() {
+    fn a_scalar_load_bounds_its_v_sharp_under_every_vector_select() {
         // s_buffer_load_dword s0, s[4:7], s2 ; s_waitcnt ; s_endpgm. The V# is the user data's s[4:7].
         let words = vec![0xF420_0002, 0x0400_0000, 0xBF8C_C07F, 0xBF81_0000];
         let p = hash_of(&words);
@@ -3393,12 +3393,11 @@ mod seam_consumer {
             let entry = g.blocks.first().map(|b| (b[kind_at], b[kind_at - 2]));
             (verdict, entry)
         };
-        for oob in [1, 2] {
-            // The run behind the base (8192 bytes: the memory's end), not the 16 the V# states or 128 it counts.
-            assert_eq!(run(oob, 0xA000_0000), (Verdict::Done, Some((rdna::translate::ADDR_RANGE_UNCHECKED, 0x2000))), "oob {oob}");
-            assert_eq!(run(oob, 0).0, Verdict::Skip(crate::gpu::native_frame::draw::refusal::BUFFER_UNBOUNDED), "oob {oob}");
+        for oob in 0..4 {
+            for ring in [0, 0xA000_0000] {
+                assert_eq!(run(oob, ring), (Verdict::Done, Some((0, 16))), "oob {oob}, ring {ring:#x}");
+            }
         }
-        assert_eq!(run(3, 0xA000_0000), (Verdict::Done, Some((0, 16))));
     }
 
     #[test]
@@ -3638,43 +3637,41 @@ mod seam_consumer {
     }
 
     #[test]
-    fn an_unbounded_pointer_is_bound_as_far_as_the_arena_goes() {
-        let a = memory(vec![]);
+    fn placement_uses_one_proven_span_even_if_the_mapping_grows() {
+        use std::cell::Cell;
+        struct ExactArena {
+            tail: u64,
+            calls: Cell<usize>,
+        }
+        impl Arena for ExactArena {
+            fn locate(&self, r: GuestRange) -> Result<BufRef, &'static str> {
+                self.calls.set(self.calls.get() + 1);
+                assert_eq!(r, GuestRange { base: BUFFER, len: 20 });
+                if r.len > self.tail {
+                    return Err(hole::ARENA_GAP);
+                }
+                Ok(BufRef { buffer: vk::Buffer::null(), offset: 16, len: r.len })
+            }
+            fn read(&self, _: GuestRange, _: &mut [u8]) -> Result<(), &'static str> {
+                panic!("placement must not read mapped memory")
+            }
+            fn save_hole(&self, _: GuestRange) -> Option<&str> { None }
+        }
         let c = SeamCompute::new(Arc::new(Slots::default()), Box::new(FakeGpu(Default::default())));
-        // 0x4000 bytes from MEM: from BUFFER, 0x2000 are left, a power of two that fits exactly.
-        let p = c.place(&a, BUFFER, None).ok().unwrap();
-        assert_eq!(p.range, GuestRange { base: BUFFER, len: 0x2000 });
-        let p = c.place(&a, BUFFER + 0x10, None).ok().unwrap();
-        assert_eq!(p.range, GuestRange { base: BUFFER + 0x10, len: 0x1000 });
-        assert!(c.place(&a, MEM + 0x4000, None).is_err());
-        let z = c.place(&a, 0, Some(0)).ok().unwrap();
-        assert!(z.buf.is_none());
-        assert_eq!(c.place(&a, BUFFER, Some(1 << 29)).err().unwrap().hole, "buffer_over_device_range");
-        let _ = a.save_hole(GuestRange { base: 0, len: 1 });
-    }
-
-    /// A pointer the program does not bound is bound where the memory stops being the arena's (a GPU image's base the save names): the
-    /// bytes before are the arena's and are bound whole, a pointer at the base is bound to nothing, a pointer above is not cut.
-    #[test]
-    fn an_unbounded_pointer_stops_where_a_gpu_images_memory_begins() {
-        let a = memory(vec![(GuestRange { base: BUFFER + 0x800, len: 0x10 }, "gpu_image_contents".into()), (GuestRange { base: BUFFER + 0x400, len: 0x10 }, "cpu_write_during_frame".into())]);
-        let c = SeamCompute::new(Arc::new(Slots::default()), Box::new(FakeGpu(Default::default())));
-        let images = crate::gpu::native_frame::images::NativeImages::new();
-        assert_eq!(unbounded_cap(&a, &images, BUFFER), 0x800);
-        let p = c.place_capped(&a, BUFFER, None, unbounded_cap(&a, &images, BUFFER)).ok().unwrap();
-        assert_eq!(p.range, GuestRange { base: BUFFER, len: 0x800 });
-        // A cut that is not a whole dword is rounded down.
-        assert_eq!(unbounded_cap(&a, &images, BUFFER + 3), 0x800 - 4);
-        // At the base: nothing before it.
-        assert_eq!(unbounded_cap(&a, &images, BUFFER + 0x800), 0);
-        // Above it: no cut (the run's end bounds it).
-        assert_eq!(unbounded_cap(&a, &images, BUFFER + 0x801), u64::MAX);
-        // A hole of a block kind is no image: no cut.
-        let b = memory(vec![(GuestRange { base: BUFFER + 0x400, len: 0x10 }, "cpu_write_during_frame".into())]);
-        assert_eq!(unbounded_cap(&b, &images, BUFFER), u64::MAX);
-        // The run's end still bounds a pointer the image does not cut.
-        let p = c.place_capped(&b, BUFFER, None, unbounded_cap(&b, &images, BUFFER)).ok().unwrap();
-        assert_eq!(p.range, GuestRange { base: BUFFER, len: 0x2000 });
+        let range = GuestRange { base: BUFFER, len: 20 };
+        for tail in [20, 4096] {
+            let a = ExactArena { tail, calls: Cell::new(0) };
+            let p = c.place(&a, range, true).unwrap();
+            assert_eq!(p.range, range);
+            assert_eq!(p.vk_range, 20 + p.bias);
+            assert_eq!(a.calls.get(), 1);
+        }
+        let short = ExactArena { tail: 19, calls: Cell::new(0) };
+        assert!(c.place(&short, range, true).is_err());
+        assert_eq!(short.calls.get(), 1);
+        let zero = c.place(&short, GuestRange { base: BUFFER, len: 0 }, true).unwrap();
+        assert!(zero.buf.is_none());
+        assert_eq!(short.calls.get(), 1);
     }
 
     /// Atomic program: s_load_dwordx4 s[4:7], s[0:1], 0; buffer_atomic_<op> v1, v0, s[4:7] (OFFEN; GLC returns the old value).

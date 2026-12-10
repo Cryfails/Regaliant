@@ -185,8 +185,10 @@ impl DrawDevice for FakeDev {
         let x = if instances == 1 { String::new() } else { format!(" x{instances}") };
         self.log.borrow_mut().push(format!("draw cb{} {vertices}{x}", cb.as_raw()));
     }
-    fn bind_index(&mut self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, ty: vk::IndexType) {
-        self.log.borrow_mut().push(format!("bind_index cb{} {} {offset:#x} {ty:?}", cb.as_raw(), buffer.as_raw()));
+    fn sized_index_binding(&self) -> bool { true }
+
+    fn bind_index(&mut self, cb: vk::CommandBuffer, range: BufRef, ty: vk::IndexType) {
+        self.log.borrow_mut().push(format!("bind_index cb{} {} {:#x} {ty:?} size {}", cb.as_raw(), range.buffer.as_raw(), range.offset, range.len));
     }
     fn draw_indexed(&mut self, cb: vk::CommandBuffer, count: u32, instances: u32) {
         let x = if instances == 1 { String::new() } else { format!(" x{instances}") };
@@ -908,8 +910,7 @@ fn io(code_hash: u64, bindings: Vec<tr::Binding>, resources: Vec<Resolved>) -> S
         unbounded_store: None,
         ring_global: false,
         ring_buffer: false,
-        unchecked_runs: Vec::new(),
-        ring_bound: false,
+        null_reads: Vec::new(),
         reach: Vec::new(),
         swz_use: Vec::new(),
         wave64: false,
@@ -2224,160 +2225,48 @@ fn an_arena_gap_names_the_hole_and_unbounded_buffers_refuse() {
     assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Skip(refusal::BUFFER_UNBOUNDED));
 }
 
-/// A global pointer with no proven extent, in a stage whose stored translation has the extent ring (`StageIo::ring_global`), is bound as far as
-/// the arena run behind its base: the draw is done, with no stand-in taint and no hole, and the extent is the run (empty with no arena behind
-/// the base: every lane names itself). It keeps `buffer_unbounded:global_extent_unknown` where the stage has no ring or the walk has no ring
-/// address, and a program that is not of the fixed layout (a second form) refuses by `stage_ring_not_in_program`: no shader of it checks the run.
 #[test]
-fn a_global_with_no_proven_extent_is_bound_by_its_arena_run_when_the_stored_translation_checks_it() {
+fn draw_bindings_require_a_range_even_with_the_refusal_ring() {
     let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let regs = regs_with(0x10d0980000);
-    let global = |base: u64, ring_global: bool| {
-        // The stage reads by address (`Addressing`), as the fixed layout's translation does.
-        let mut vs = io(0xaa, vec![bind(1, BindingKind::Address(0))], vec![Resolved::Global(base, None)]);
-        vs.addressing = Addressing { on: true, addr_info: 16, specs: vec![rdna::translate::ResSpec::Global], formatted: vec![false] };
-        vs.ring_global = ring_global;
-        (vs, Some(io(0xbb, vec![], vec![])))
-    };
-    // (the stage's global, its ring, the walk's ring address, the stored program is of the fixed layout) -> the verdict.
-    let run = |base: u64, ring_global: bool, walk_ring: u64, bindless: bool| {
-        let mut r = rig();
-        r.ring = walk_ring;
-        *r.script.borrow_mut() = Some(Ok(global(base, ring_global)));
-        let mut p = if bindless { bindless_program(Vec::new(), Vec::new(), Vec::new()) } else { program(Vec::new(), true) };
-        Arc::get_mut(&mut p).expect("one owner").addressed = vec![(GfxStage::Vertex, 0)];
-        r.store = Store(Ok(p));
-        let v = r.auto(&regs);
-        (v, r.holes.0.is_empty(), r.unrun.unknown, r.take())
-    };
-    // The run behind 0x10_0100 is the rig's arena to its end (0x10_4000): bound, done, nothing noted.
-    let (v, no_holes, unknown, log) = run(0x10_0100, true, 1, true);
-    assert_eq!((v, no_holes, unknown), (Verdict::Done, true, 0), "{log:#?}");
-    // No memory behind the base: still bound (the null descriptor, every lane named by the shader), never the stand-in's refusal.
-    let (v, _, _, log) = run(0x20_0000, true, 1, true);
-    assert_eq!(v, Verdict::Done, "{log:#?}");
-    // No ring in the stage, or no ring address in the walk: the old refusal.
-    assert_eq!(run(0x10_0100, false, 1, true).0, Verdict::Skip(refusal::BUFFER_UNBOUNDED_GLOBAL));
-    assert_eq!(run(0x10_0100, true, 0, true).0, Verdict::Skip(refusal::BUFFER_UNBOUNDED_GLOBAL));
-    // The ring is in the stage but not in the program the draw runs: refused by name, the run never a guess nothing checks.
-    assert_eq!(run(0x10_0100, true, 1, false).0, Verdict::Skip(refusal::STAGE_RING_NOT_IN_PROGRAM));
-    // A stage that needs no run (its V# checks the offset) is the same draw in a program of either form.
-    for bindless in [false, true] {
+    let run = |resource: Resolved, spec, reach, cut| {
         let mut r = rig();
         r.ring = 1;
-        let (mut vs, ps, named) = textured(0x1000, 0x10_0100);
-        vs.ring_buffer = true;
-        *r.script.borrow_mut() = Some(Ok((vs, ps)));
-        r.store = Store(Ok(if bindless { bindless_program(named, Vec::new(), vec![(GfxStage::Vertex, 0, 1)]) } else { program(named, true) }));
-        let v = r.auto(&regs);
-        assert_ne!(v, Verdict::Skip(refusal::STAGE_RING_NOT_IN_PROGRAM), "bindless {bindless}");
-        if !bindless {
-            assert_eq!(v, Verdict::Done);
-        }
-    }
-}
-
-/// A buffer V# in a draw, by its OOB_SELECT (RDNA2 ISA 8.1, Table 35: 0 and 3 check the offset, 1 and 2 check none), in a stage whose stored
-/// translation has the buffer ring (`StageIo::ring_buffer`, address mode): with no range check the draw binds the arena run behind the base
-/// (the translation names a lane that leaves it to the refusal ring), counts it (`buffer_unbounded_arena_run`) and is done; a V# that checks the
-/// offset is bound as stated and counts nothing. Without the ring, the walk's ring address or the fixed-layout program the refusal stays.
-#[test]
-fn a_draw_buffer_with_no_range_check_is_bound_by_its_arena_run_and_counted() {
-    let _modes = crate::gpu::offer_modes::test_scope::without_device();
-    let regs = regs_with(0x10d0980000);
-    // (OOB_SELECT, V# base, the stage's ring, the walk's ring address, the program is of the fixed layout, the first GPU image's memory) ->
-    // (the verdict, the buffers counted, the log).
-    let run = |oob: u8, base: u64, ring_buffer: bool, walk_ring: u64, bindless: bool, cut: Option<u64>| {
-        let v = Resolved::Buffer(Vsharp { base, stride: 4, num_records: 4, dst_sel: 0, format: 0, add_tid: false, oob_select: oob, raw: [0; 4] });
-        let mut vs = io(0xaa, vec![bind(1, BindingKind::Address(0))], vec![v]);
-        vs.addressing = Addressing { on: true, addr_info: 16, specs: vec![rdna::translate::ResSpec::Buffer { format: 0, dst_sel: 0 }], formatted: vec![false] };
-        vs.ring_buffer = ring_buffer;
-        let mut r = rig();
-        r.ring = walk_ring;
         r.imgs.cut = cut;
-        *r.script.borrow_mut() = Some(Ok((vs, Some(io(0xbb, vec![], vec![])))));
-        let mut p = if bindless { bindless_program(Vec::new(), Vec::new(), Vec::new()) } else { program(Vec::new(), true) };
-        Arc::get_mut(&mut p).expect("one owner").addressed = vec![(GfxStage::Vertex, 0)];
-        r.store = Store(Ok(p));
-        let v = r.auto(&regs);
-        (v, r.imgs.arena_runs, r.take())
-    };
-    for oob in [1u8, 2] {
-        // The run behind 0x10_0100 is the rig's arena to its end: bound whatever the V# states (16 bytes), counted once.
-        let (v, n, log) = run(oob, 0x10_0100, true, 1, true, None);
-        assert_eq!((v, n), (Verdict::Done, 1), "oob {oob} {log:#?}");
-        // No memory behind the base: still bound (empty: every lane named), and counted.
-        let (v, n, log) = run(oob, 0x20_0000, true, 1, true, None);
-        assert_eq!((v, n), (Verdict::Done, 1), "oob {oob} no memory {log:#?}");
-        // The run stops where a GPU image's memory begins (`unbounded_cap`), at the base of one or past it: still bound, still counted.
-        for cut in [0x10_0100u64, 0x10_0200] {
-            let (v, n, log) = run(oob, 0x10_0100, true, 1, true, Some(cut));
-            assert_eq!((v, n), (Verdict::Done, 1), "oob {oob} cut {cut:#x} {log:#?}");
-        }
-        // The stage without the ring, the walk without its ring address, a program that is not of the fixed layout: the refusal, nothing counted.
-        assert_eq!(run(oob, 0x10_0100, false, 1, true, None).0, Verdict::Skip(refusal::BUFFER_UNBOUNDED), "oob {oob} no stage ring");
-        assert_eq!(run(oob, 0x10_0100, true, 0, true, None).0, Verdict::Skip(refusal::BUFFER_UNBOUNDED), "oob {oob} no walk ring");
-        assert_eq!(run(oob, 0x10_0100, true, 1, false, None).0, Verdict::Skip(refusal::STAGE_RING_NOT_IN_PROGRAM), "oob {oob} not fixed layout");
-        assert_eq!(run(oob, 0x10_0100, false, 1, true, None).1, 0);
-    }
-    // A V# that checks the offset (0: index and offset below the stride; 3: the offset below NumRecords) is bound as stated and counts nothing, with the ring or without.
-    for oob in [0u8, 3] {
-        for ring in [false, true] {
-            let (v, n, log) = run(oob, 0x10_0100, ring, 1, true, None);
-            assert_eq!((v, n), (Verdict::Done, 0), "oob {oob} ring {ring} {log:#?}");
-        }
-    }
-}
-
-/// The bytes the draw binds for the no-range-check V# and the pointer that no proof bounds (`global_extent_stand_in`): the arena run behind the
-/// base, shortened to where a GPU image's memory begins (`unbounded_cap`, as a dispatch does), empty with no memory behind the base; a V# whose
-/// accesses the code's address math bounds takes that bound and counts nothing.
-#[test]
-fn the_arena_run_of_a_draw_buffer_ends_where_gpu_image_memory_begins() {
-    let _modes = crate::gpu::offer_modes::test_scope::without_device();
-    let unchecked = |oob: u8, base: u64| Resolved::Buffer(Vsharp { base, stride: 4, num_records: 4, dst_sel: 0, format: 0, add_tid: false, oob_select: oob, raw: [0; 4] });
-    // (the V# or pointer, the stage's reach, the first GPU image's memory) -> (the bound of the V# or pointer, the buffers counted).
-    let bound = |res: Resolved, reach: Option<(u32, u32)>, cut: Option<u64>| {
-        let mut vs = io(0xaa, vec![bind(1, BindingKind::Address(0))], vec![res]);
-        vs.addressing = Addressing { on: true, addr_info: 16, specs: vec![rdna::translate::ResSpec::Global], formatted: vec![false] };
-        vs.ring_buffer = true;
+        let mut vs = io(0xaa, vec![bind(0, BindingKind::SgprData), bind(1, BindingKind::Address(0))], vec![resource]);
+        vs.addressing = Addressing { on: true, addr_info: 16, specs: vec![spec], formatted: vec![false] };
         vs.ring_global = true;
+        vs.ring_buffer = true;
         vs.reach = vec![reach];
-        let mut pair = StagePair { vertex: vs, pixel: None, instance: Instance::NoSlot, header: None, slot_check: None, key: None, key_indirect: None, key_rt: None, key_rt_indirect: None, deferred: None, pixel_off: None, presence: u32::MAX };
-        let mut r = rig();
-        r.imgs.cut = cut;
-        {
-            let io = Io { arena: &r.arena, rec: &mut r.rec, holes: &mut r.holes };
-            let mut cx = Ctx::replay(io, &mut r.imgs, &r.store, &mut r.unrun);
-            cx.ring = 1;
-            global_extent_stand_in(&mut pair, &mut cx, false);
-        }
-        let got = match &pair.vertex.resources[0] {
-            Resolved::Global(_, e) => e.map(|e| e),
-            Resolved::Buffer(_) => pair.vertex.unchecked_runs.first().map(|u| u.1),
-            _ => None,
-        };
-        (got, r.imgs.arena_runs, pair.vertex.ring_bound)
+        *r.script.borrow_mut() = Some(Ok((vs, Some(io(0xbb, vec![], vec![])))));
+        let mut p = bindless_program(Vec::new(), Vec::new(), Vec::new());
+        Arc::get_mut(&mut p).unwrap().addressed = vec![(GfxStage::Vertex, 0)];
+        r.store = Store(Ok(p));
+        let verdict = r.auto(&regs);
+        let len = r.uploads.borrow().first().and_then(|block| block.get(16 + tr::ADDR_HEADER_DWORDS as usize + 2).copied());
+        (verdict, r.imgs.arena_runs, len)
     };
-    for oob in [1u8, 2] {
-        // The rig's arena is 0x10_0000..0x10_4000.
-        assert_eq!(bound(unchecked(oob, 0x10_0100), None, None), (Some(0x3F00), 1, true), "oob {oob}");
-        assert_eq!(bound(unchecked(oob, 0x10_0100), None, Some(0x10_0200)), (Some(0x100), 1, true), "oob {oob} cut");
-        assert_eq!(bound(unchecked(oob, 0x10_0100), None, Some(0x10_0100)), (Some(0), 1, true), "oob {oob} at the image");
-        assert_eq!(bound(unchecked(oob, 0x10_0100), None, Some(0x10_0000)), (Some(0x3F00), 1, true), "oob {oob} image below the base");
-        assert_eq!(bound(unchecked(oob, 0x20_0000), None, None), (Some(0), 1, true), "oob {oob} no memory");
-        // The code's own address math bounds the reach (no run is guessed, nothing counted): 8 bytes, or 3 elements of 4 and 8 more.
-        assert_eq!(bound(unchecked(oob, 0x10_0100), Some((8, 0)), None), (Some(8), 0, false), "oob {oob} proven");
-        assert_eq!(bound(unchecked(oob, 0x10_0100), Some((8, 3)), None), (Some(20), 0, false), "oob {oob} proven with an index");
+    use rdna::translate::ResSpec;
+    let base = 0x10_0100;
+    for cut in [None, Some(base + 0x100)] {
+        assert_eq!(run(Resolved::Global(base, None), ResSpec::Global, None, cut),
+            (Verdict::Skip(refusal::BUFFER_UNBOUNDED_GLOBAL), 0, None));
+        assert_eq!(run(Resolved::Global(base, Some(20)), ResSpec::Global, None, cut),
+            (Verdict::Done, 0, Some(20)));
+        for oob in 0u8..4 {
+            let v = Vsharp { base, stride: 4, num_records: 32, dst_sel: 0, format: 0, add_tid: false, oob_select: oob, raw: [0; 4] };
+            let spec = ResSpec::Buffer { format: 0, dst_sel: 0 };
+            let expected = match oob {
+                0 => (Verdict::Done, 0, Some(128)),
+                3 => (Verdict::Done, 0, Some(32)),
+                _ => (Verdict::Skip(refusal::BUFFER_UNBOUNDED), 0, None),
+            };
+            assert_eq!(run(Resolved::Buffer(v), spec, None, cut), expected, "select {oob}");
+            if v.unchecked() {
+                assert_eq!(run(Resolved::Buffer(v), spec, Some((8, 3)), cut), (Verdict::Done, 0, Some(20)));
+            }
+        }
     }
-    // A V# that checks the offset gets no run. A pointer of no proof gets the run, capped the same way.
-    assert_eq!(bound(unchecked(3, 0x10_0100), None, None), (None, 0, false));
-    assert_eq!(bound(unchecked(0, 0x10_0100), None, None), (None, 0, false));
-    assert_eq!(bound(Resolved::Global(0x10_0100, None), None, None), (Some(0x3F00), 1, true));
-    assert_eq!(bound(Resolved::Global(0x10_0100, None), None, Some(0x10_0200)), (Some(0x100), 1, true));
-    assert_eq!(bound(Resolved::Global(0x20_0000, None), None, None), (Some(0), 1, true));
-    // A pointer the code bounds counts nothing.
-    assert_eq!(bound(Resolved::Global(0x10_0100, Some(64)), None, None), (Some(64), 0, false));
 }
 
 #[test]
@@ -3643,7 +3532,7 @@ fn offset_2_binds_the_index_range_and_draws_its_count() {
         r.close();
         let log = r.take();
         let at = 0x1000 + 8 * width;
-        assert!(log.contains(&format!("bind_index cb1 0 {at:#x} {name}")), "{log:#?}");
+        assert!(log.contains(&format!("bind_index cb1 0 {at:#x} {name} size {}", 6 * width)), "{log:#?}");
         assert!(log.contains(&"draw_indexed cb1 6".to_string()), "{log:#?}");
         assert!(log.contains(&format!("use buffer {at:#x}+{:#x} Read", 6 * width)), "{log:#?}");
         // The use is declared before the rendering begins; the index is bound before the draw.
@@ -4008,7 +3897,7 @@ fn an_indexed_indirect_draw_copies_its_records_on_the_device_and_reads_none_of_i
     let log = r.take();
     // The draw reads the engine's ring (the fake's buffer 700, records 16 bytes past the count word's place), not the arena.
     assert!(log.contains(&"draw_indexed_indirect cb1 700 0x10 1 20".to_string()), "{log:#?}");
-    assert!(log.contains(&"bind_index cb1 0 0x1000 UINT32".to_string()), "{log:#?}");
+    assert!(log.contains(&"bind_index cb1 0 0x1000 UINT32 size 256".to_string()), "{log:#?}");
     // The args job: the indexed form, no slot for the start instance (flags 3: vertex word and start instance must be 0), the
     // 64 elements of the 32-bit index buffer, the guest address of the record, the ring place.
     let job = "job Args form=1 count=1 flags=3 src_stride=20 index_elems=64 guest=0x102040 count_src=0x0 dst=700+0x10";
@@ -5373,7 +5262,7 @@ fn a_command_blocked_by_an_unrun_writer_that_also_misses_the_store_lists_both_re
 /// A buffer store of a refused stage's code: V# words given as constants (base 0x100100, stride 4, 16 records).
 fn code_buffer_store() -> CodeStore {
     use rdna::analysis::{Prov, ResKind};
-    CodeStore { kind: ResKind::Buffer, proven_extent: None, dwords: vec![Prov::Const(0x10_0100), Prov::Const(4 << 16), Prov::Const(16), Prov::Const(0)], user: Vec::new(), code_base: 0 }
+    CodeStore { kind: ResKind::Buffer, proven_extent: None, proven_index: 0, dwords: vec![Prov::Const(0x10_0100), Prov::Const(4 << 16), Prov::Const(16), Prov::Const(0)], user: Vec::new(), code_base: 0 }
 }
 
 #[test]
@@ -5408,7 +5297,7 @@ fn a_skipped_draw_whose_stages_did_not_prepare_is_bounded_by_what_its_code_write
     let mut r = refused();
     r.auto(&regs);
     assert_eq!(r.unrun.unknown, 1, "{:?}", r.unrun.why);
-    let pointer = CodeStore { kind: rdna::analysis::ResKind::Global, proven_extent: None, dwords: vec![rdna::analysis::Prov::Const(0x1000), rdna::analysis::Prov::Const(0)], user: Vec::new(), code_base: 0 };
+    let pointer = CodeStore { kind: rdna::analysis::ResKind::Global, proven_extent: None, proven_index: 0, dwords: vec![rdna::analysis::Prov::Const(0x1000), rdna::analysis::Prov::Const(0)], user: Vec::new(), code_base: 0 };
     CODE_ONLY.with(|c| *c.borrow_mut() = Some(Ok(vec![pointer])));
     let mut r = refused();
     r.auto(&regs);
@@ -5676,41 +5565,37 @@ fn a_colour_slot_off_the_amd_conversion_rule_is_drawn_with_a_named_hole_and_one_
     assert_eq!(run(unorm, 0), (1, vec![]));
 }
 
-/// A V# that does not check the byte offset (RDNA2 ISA 8.1, Table 35, OOB_SELECT 1 and 2) is bound as far as the arena run behind its base
-/// (`unchecked_runs`, `global_extent_stand_in`) in every access form that names a lane past it (`ring_buffer` with address mode), whatever
-/// bytes it states: the hardware reads memory past them. Without the ring or address mode it keeps its refusal, and one V# with both a
-/// texel view and vertex attributes does too (the two forms read the info block's dwords for different things).
 #[test]
-fn an_unchecked_v_sharp_is_bound_by_its_arena_run_in_every_access_form_that_names_its_lanes() {
+fn unchecked_v_sharp_access_forms_share_the_proven_reach() {
     use rdna::translate::fmtplan::Form;
-    let unchecked = |oob: u8| Resolved::Buffer(Vsharp { base: 0x1000, stride: 16, num_records: 8, dst_sel: 0, format: 0, add_tid: false, oob_select: oob, raw: [0; 4] });
-    let stage = |oob: u8, forms: Vec<(usize, Form)>, ring: bool, on: bool| {
-        let mut s = io(1, Vec::new(), vec![unchecked(oob)]);
-        s.fmt = std::sync::Arc::new(rdna::translate::fmtplan::FormatPlan { forms, ..Default::default() });
-        s.ring_buffer = ring;
-        s.addressing.on = on;
+    let make = |oob, forms, proof| {
+        let v = Vsharp { base: 0x1000, stride: 16, num_records: 8, dst_sel: 0, format: 0, add_tid: false, oob_select: oob, raw: [0; 4] };
+        let mut s = io(1, Vec::new(), vec![Resolved::Buffer(v)]);
+        s.fmt = Arc::new(rdna::translate::fmtplan::FormatPlan { forms, ..Default::default() });
+        s.ring_buffer = true;
+        s.addressing.on = true;
+        s.reach = vec![proof];
         s
     };
     let bound = |s: &StageIo| s.buffer(0).map(|(r, stride, _)| (r.base, r.len, stride));
-    for oob in [1u8, 2] {
+    for oob in [1, 2] {
         for forms in [vec![], vec![(0, Form::Texel)], vec![(0, Form::Attribute)], vec![(0, Form::Unpacked)]] {
-            // The stage names the lanes: the run the draw found (4096 bytes here, past the 128 or 8 the V# states) is what is bound.
-            let mut s = stage(oob, forms.clone(), true, true);
-            assert!(s.names_unchecked(0), "oob {oob} {forms:?}");
-            assert_eq!(bound(&s), Err(refusal::BUFFER_UNBOUNDED), "no run found yet: oob {oob} {forms:?}");
-            s.unchecked_runs = vec![(0, 4096)];
-            assert_eq!(bound(&s), Ok((0x1000, 4096, 16)), "oob {oob} {forms:?}");
-            // No memory behind the base: the run is empty and every lane is named.
-            s.unchecked_runs = vec![(0, 0)];
-            assert_eq!(bound(&s), Ok((0x1000, 0, 16)), "empty run: oob {oob} {forms:?}");
-            assert!(!stage(oob, forms.clone(), false, true).names_unchecked(0), "no ring: oob {oob} {forms:?}");
-            assert!(!stage(oob, forms.clone(), true, false).names_unchecked(0), "no address mode: oob {oob} {forms:?}");
-            assert_eq!(bound(&stage(oob, forms.clone(), false, true)), Err(refusal::BUFFER_UNBOUNDED), "no ring: oob {oob} {forms:?}");
+            assert_eq!(bound(&make(oob, forms.clone(), None)), Err(refusal::BUFFER_UNBOUNDED));
+            assert_eq!(bound(&make(oob, forms, Some((4, 4)))), Ok((0x1000, 68, 16)));
         }
-        assert!(!stage(oob, vec![(0, Form::Texel), (0, Form::Attribute)], true, true).names_unchecked(0), "both forms: oob {oob}");
+        let mut read = make(oob, vec![], None);
+        let mut notes = Vec::new();
+        read.use_null_reads(&mut notes);
+        assert_eq!(bound(&read), Ok((0x1000, 0, 16)));
+        assert_eq!(notes[0].hole, refusal::BUFFER_UNBOUNDED);
+        let mut write = make(oob, vec![], None);
+        write.written = vec![true];
+        notes.clear();
+        write.use_null_reads(&mut notes);
+        assert!(notes.is_empty());
+        assert_eq!(bound(&write), Err(refusal::BUFFER_UNBOUNDED));
     }
-    // A checked V# is bound as it was, whatever the stage names.
-    assert_eq!(bound(&stage(3, vec![(0, Form::Texel)], false, false)), Ok((0x1000, 8, 16)));
+    assert_eq!(bound(&make(3, vec![(0, Form::Texel)], None)), Ok((0x1000, 8, 16)));
 }
 
 /// A V# in AMD's swizzled layout (ADD_TID_ENABLE or SWIZZLE_ENABLE: another address formula than the linear one the translated accesses
@@ -5755,9 +5640,9 @@ fn an_unchecked_v_sharp_whose_accesses_are_bounded_takes_that_reach() {
 /// The vertex binding of an attribute V# that does not check the byte offset (RDNA2 ISA 8.1, Table 35, OOB_SELECT 1 and 2) is the arena run
 /// the draw bound (`unchecked_runs`), whatever bytes the V# states; a V# that checks the offset binds its stated bytes.
 #[test]
-fn an_unchecked_v_sharps_vertex_binding_is_its_arena_run() {
+fn an_unchecked_v_sharps_vertex_binding_ends_at_its_proven_reach() {
     use rdna::translate::fmtplan::{AttrFetch, Form, FormatPlan};
-    let stage = |oob: u8, run: Option<u64>| {
+    let stage = |oob: u8, reach: Option<u32>| {
         // Two records of 16 bytes (32 stated bytes for select 0 and 1), format 56 (4 bytes an element).
         let v = Vsharp { base: 0x1000, stride: 16, num_records: 2, dst_sel: 0xFAC, format: 56, add_tid: false, oob_select: oob, raw: [0; 4] };
         let mut s = io(1, Vec::new(), vec![Resolved::Buffer(v)]);
@@ -5765,14 +5650,14 @@ fn an_unchecked_v_sharps_vertex_binding_is_its_arena_run() {
         s.fmt = std::sync::Arc::new(FormatPlan { forms: vec![(0, Form::Attribute)], attrs: vec![a], ..Default::default() });
         s.ring_buffer = true;
         s.addressing.on = true;
-        s.unchecked_runs = run.map(|r| vec![(0, r)]).unwrap_or_default();
+        s.reach = vec![reach.map(|end| (end, 0))];
         s
     };
     let placed = |base: u64, len: u64| (base == 0x1000).then_some(BufRef { buffer: vk::Buffer::null(), offset: 256, len });
     let bound = |s: &StageIo| super::super::vtxin::of_stage(s, &super::super::fmtbuf::Limits::GUARANTEED, None, &placed, &|_| true, false).map(|i| i.buffers);
     for oob in [1u8, 2] {
         assert_eq!(bound(&stage(oob, Some(4096))), Ok(vec![(vk::Buffer::null(), 256, 4096)]), "oob {oob}");
-        // No memory behind the base: an empty binding (every lane named).
+        // A known zero-length view stays empty.
         assert_eq!(bound(&stage(oob, Some(0))), Ok(vec![(vk::Buffer::null(), 256, 0)]), "oob {oob}");
         assert_eq!(bound(&stage(oob, None)), Err(refusal::BUFFER_UNBOUNDED), "no run: oob {oob}");
     }

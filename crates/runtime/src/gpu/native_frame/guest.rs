@@ -14,15 +14,11 @@ use rdna::analysis::{Prov, Ptr};
 /// address bits and do not support a swizzled layout. This is the resource's declared span.
 pub(super) fn scalar_vsharp_range(v: &Vsharp) -> Result<GuestRange, Why> {
     super::fmtbuf::v_sharp_fields(v).map_err(|name| Why::at(name, v.base))?;
-    if v.swizzle_en() {
+    if super::fmtbuf::swizzled(v) {
         return Err(Why::at(super::fmtbuf::refusal::SWIZZLED_SCALAR, v.base));
     }
-    let base = v.base & !3;
-    let len = u64::from(v.num_records) * u64::from(v.stride.max(1));
-    if base + len > 1 << 48 {
-        return Err(Why::at(refusal::IMAGE_TABLE_EXTENT, base));
-    }
-    Ok(GuestRange { base, len })
+    let range = super::ranges::scalar_span(v);
+    super::ranges::guest_range(range.base, range.len).map_err(|_| Why::at(refusal::IMAGE_TABLE_EXTENT, range.base))
 }
 
 /// Why a dispatch is skipped: the verdict's name, the hole's name, and the address the hole is about.
@@ -366,8 +362,8 @@ impl Guest<'_> {
                 Ok(self.word(at)? as u64 | (self.word(at + 4)? as u64) << 32)
             }
             Ptr::Buffer(vsharp, off) => {
-                let range = self.pointer_buffer(vsharp, *off, user, code_base)?;
-                let at = range.base + u64::from(*off);
+                let range = self.scalar_binding(vsharp, user, code_base)?;
+                let at = Self::pointer_slot(range, *off)?;
                 Ok(u64::from(self.word(at)?) | u64::from(self.word(at + 4)?) << 32)
             }
             Ptr::Pc(o) => Ok(code_base + *o),
@@ -417,7 +413,9 @@ impl Guest<'_> {
         }
     }
 
-    fn pointer_buffer(&self, words: &[Prov; 4], off: u32, user: &[u32], code_base: u64) -> Result<GuestRange, Why> {
+    /// Decode the actual SH resource used by the scalar instruction.
+    pub(super) fn scalar_binding(&self, words: &[Prov; 4], user: &[u32], code_base: u64) -> Result<GuestRange, Why> {
+        let before = self.lax.map(|l| l.borrow().len());
         let mut raw = [0; 4];
         for (word, prov) in raw.iter_mut().zip(words) {
             match self.chain_prov(prov, user, code_base)? {
@@ -425,36 +423,34 @@ impl Guest<'_> {
                 Val::Gpu(chain) => return Err(Why::at(refusal::IMAGE_TABLE_EXTENT, chain.base)),
             }
         }
-        let range = scalar_vsharp_range(&Vsharp::decode(&raw))?;
-        if u64::from(off) + 8 > range.len {
-            return Err(Why::at(refusal::IMAGE_TABLE_EXTENT, range.base + u64::from(off)));
+        let v = Vsharp::decode(&raw);
+        if before != self.lax.map(|l| l.borrow().len()) {
+            return Err(Why::at(refusal::IMAGE_TABLE_EXTENT, v.base));
         }
-        Ok(range)
+        scalar_vsharp_range(&v)
+    }
+
+    fn pointer_slot(range: GuestRange, off: u32) -> Result<u64, Why> {
+        let at = range.base + u64::from(off);
+        if off & 3 != 0 || u64::from(off) + 8 > range.len {
+            return Err(Why::at(refusal::IMAGE_TABLE_EXTENT, at));
+        }
+        Ok(at)
+    }
+
+    pub(super) fn pointer_in_binding(&self, range: GuestRange, off: u32) -> Result<Addr, Why> {
+        let at = Self::pointer_slot(range, off)?;
+        if self.gpu_written(at, 8) {
+            Ok(Addr::Gpu(Chain { base: range.base, ops: vec![Op::Deref64(off)] }))
+        } else {
+            let raw = u64::from(self.word(at)?) | u64::from(self.word(at + 4)?) << 32;
+            Ok(Addr::Known(pointer_address(raw)?))
+        }
     }
 
     fn buffer_pointer(&self, words: &[Prov; 4], off: u32, user: &[u32], code_base: u64) -> Result<(Addr, GuestRange), Why> {
-        let range = self.pointer_buffer(words, off, user, code_base)?;
-        let at = range.base + u64::from(off);
-        let addr = if self.gpu_written(at, 8) {
-            Addr::Gpu(Chain { base: range.base, ops: vec![Op::Deref64(off)] })
-        } else {
-            let raw = u64::from(self.word(at)?) | u64::from(self.word(at + 4)?) << 32;
-            Addr::Known(pointer_address(raw)?)
-        };
-        Ok((addr, range))
-    }
-
-    /// A table pointer and the range of the actual buffer resource that supplied it, when the
-    /// shader's provenance names one. The caller must still prove the pointer lands in that buffer.
-    pub(super) fn table_pointer(&self, d: &[Prov], user: &[u32], code_base: u64) -> Result<(Addr, u32, Option<GuestRange>), Why> {
-        if let [Prov::PtrLo(Ptr::Buffer(words, off), bias), Prov::PtrHi(Ptr::Buffer(hi, off_hi), bias_hi)] = d {
-            if words == hi && off == off_hi && bias == bias_hi {
-                let (addr, range) = self.buffer_pointer(words, *off, user, code_base)?;
-                return Ok((addr, *bias, Some(range)));
-            }
-        }
-        let (addr, bias) = self.pair_addr(d, user, code_base)?;
-        Ok((addr, bias, None))
+        let range = self.scalar_binding(words, user, code_base)?;
+        Ok((self.pointer_in_binding(range, off)?, range))
     }
 
     /// The dword at `addr`, or (a shader of the frame wrote it) the one-op chain the device follows to it: the words of an image

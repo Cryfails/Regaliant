@@ -136,10 +136,6 @@ pub mod refusal {
     pub const BUFFER_UNBOUNDED: &str = "buffer_unbounded:v_sharp_no_range_check";
     /// A global (pointer) resource whose extent the program's own code does not give (`Resolved::Global`'s size).
     pub const BUFFER_UNBOUNDED_GLOBAL: &str = "buffer_unbounded:global_extent_unknown";
-    /// A stage the draw bound an arena run for (`StageIo::ring_bound`: its stored translation checks the run) runs in a
-    /// program that is not of the fixed layout (a second form, `forms`, is built without it): no shader in this draw checks the run, so
-    /// the extent would be a guess nothing tests.
-    pub const STAGE_RING_NOT_IN_PROGRAM: &str = "stage_ring_not_in_program";
     pub const BUFFER_EMPTY: &str = "buffer_empty";
     /// A stage reads its buffers by device address and the device gives none for the buffer (or no zero page).
     pub const BUFFER_UNRESOLVED: &str = "buffer_unresolved";
@@ -342,23 +338,10 @@ pub struct StageIo {
     pub pairs: Vec<PairRow>,
     /// A write of the stage's code that no descriptor bounds (`rdna::analysis::unbounded_store`), by name.
     pub unbounded_store: Option<&'static str>,
-    /// A global pointer of the stage has no extent the analysis proves, and the translation reads and writes it by address with
-    /// the refusal ring told of every lane outside the extent the CPU binds (`rdna::translate::unproven_global`): the span need
-    /// not be guessed, the run reports what the arena did not hold.
+    /// Whether an absent read can use the translated BDA refusal path in run-all.
     pub ring_global: bool,
-    /// The stage's translation carries the refusal ring for a buffer V# that does not check the byte offset (`rdna::translate::buffer_ring`):
-    /// such a V# (OOB_SELECT 1 or 2 with records, `Vsharp::unchecked`; RDNA2 ISA 8.1, Table 35) is bound, in every access form (a vector or
-    /// scalar access by address, a texel view's range, a vertex binding's size), as far as the arena run behind its base (`unchecked_runs`),
-    /// and a lane past what was bound names itself (`buffer_unchecked_out_of_extent`: `ADDR_RANGE_UNCHECKED` in the address entry,
-    /// `FMT_UNCHECKED` in the bind word).
     pub ring_buffer: bool,
-    /// Per resource of an unchecked V#: the bytes the draw bound (`global_extent_stand_in`): what the stage's own address math reaches from the
-    /// V#'s base where the analysis proves it (`proven_reach`), else the arena run behind the base.
-    pub unchecked_runs: Vec<(usize, u64)>,
-    /// A resource of the stage is bound by an arena run only its stored translation's refusal ring checks (`global_extent_stand_in`: a
-    /// global pointer's run, or the run of an unchecked V# no proof bounds): a program without that translation refuses the draw
-    /// (`refusal::STAGE_RING_NOT_IN_PROGRAM`).
-    pub ring_bound: bool,
+    null_reads: Vec<usize>,
     /// Per resource: what the stage's accesses can reach from the V#'s base, `(proven_extent, proven_index)` of a buffer (`rdna::analysis::Resource::reach`:
     /// the bytes are the first plus the second times the V#'s stride); None where the analysis proves none.
     pub reach: Vec<Option<(u32, u32)>>,
@@ -512,8 +495,7 @@ impl StageIo {
             unbounded_store: None,
             ring_global: false,
             ring_buffer: false,
-            unchecked_runs: Vec::new(),
-            ring_bound: false,
+            null_reads: Vec::new(),
             reach: plan.resources.iter().map(|r| if r.kind == rdna::analysis::ResKind::Buffer { r.proven_extent.map(|e| (e, r.proven_index)) } else { None }).collect(),
             swz_use: plan.resources.iter().map(super::fmtbuf::SwzUse::of).collect(),
             wave64: false,
@@ -620,8 +602,7 @@ impl StageIo {
             // (`tr.spec.bindless` is never set by it): a draw that binds an arena run for a pointer the stored shader checks against it.
             ring_global: tr::global_ring_of_form(&tr.plan, &tr.spec, store_form),
             ring_buffer: tr::buffer_ring_of_form(&tr.plan, &tr.spec, store_form),
-            unchecked_runs: Vec::new(),
-            ring_bound: false,
+            null_reads: Vec::new(),
             reach: tr.plan.resources.iter().map(|r| if r.kind == rdna::analysis::ResKind::Buffer { r.proven_extent.map(|e| (e, r.proven_index)) } else { None }).collect(),
             swz_use: tr.plan.resources.iter().map(super::fmtbuf::SwzUse::of).collect(),
             wave64: tr.spec.wave64,
@@ -937,6 +918,7 @@ pub struct StageMem<'a> {
 pub struct CodeStore {
     pub kind: rdna::analysis::ResKind,
     pub proven_extent: Option<u32>,
+    pub proven_index: u32,
     pub dwords: Vec<rdna::analysis::Prov>,
     pub user: Vec<u32>,
     pub code_base: u64,
@@ -1006,6 +988,8 @@ pub trait DrawDevice {
     /// The device's maxFramebufferWidth and maxFramebufferHeight: the largest render area of a rendering instance.
     fn max_framebuffer(&self) -> (u32, u32);
     fn min_storage_alignment(&self) -> u64;
+    fn max_storage_range(&self) -> u64 { u64::MAX }
+    fn null_storage(&self) -> bool { true }
     fn min_uniform_alignment(&self) -> u64;
     /// A host-written block of dwords the draw reads (SGPR data). Never reused within the frame.
     fn upload(&mut self, words: &[u32], align: u64) -> Result<BufRef, &'static str>;
@@ -1105,7 +1089,8 @@ pub trait DrawDevice {
         self.draw(cb, vertices, instances);
     }
     /// Binds the index buffer: `offset` bytes into `buffer`, indices of type `ty`.
-    fn bind_index(&mut self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, ty: vk::IndexType);
+    fn sized_index_binding(&self) -> bool;
+    fn bind_index(&mut self, cb: vk::CommandBuffer, range: BufRef, ty: vk::IndexType);
     /// `count` indices from the bound index buffer's start, one instance (no first index, vertex offset or instance).
     fn draw_indexed(&mut self, cb: vk::CommandBuffer, count: u32, instances: u32);
     /// `draw_indexed` with a first instance (`draw_first`).
@@ -1304,6 +1289,14 @@ impl DrawDevice for VkDraw {
 
     fn min_storage_alignment(&self) -> u64 {
         crate::gpu::vk::ctx().limits.min_storage_buffer_offset_alignment.max(4)
+    }
+
+    fn null_storage(&self) -> bool {
+        crate::gpu::vk::ctx().null_descriptor
+    }
+
+    fn max_storage_range(&self) -> u64 {
+        super::compute::device_max_range(&super::live::winhost::VkDevice)
     }
 
     fn min_uniform_alignment(&self) -> u64 {
@@ -1547,8 +1540,21 @@ impl DrawDevice for VkDraw {
         Ok(())
     }
 
-    fn bind_index(&mut self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, ty: vk::IndexType) {
-        unsafe { crate::gpu::vk::ctx().device.cmd_bind_index_buffer(cb, buffer, offset, ty) };
+    fn sized_index_binding(&self) -> bool {
+        crate::gpu::vk::ctx().maintenance5_index.is_some()
+    }
+
+    fn bind_index(&mut self, cb: vk::CommandBuffer, range: BufRef, ty: vk::IndexType) {
+        let c = crate::gpu::vk::ctx();
+        // Vulkan vkCmdBindIndexBuffer2KHR takes an explicit size;
+        // vkCmdBindIndexBuffer extends to the end of the VkBuffer.
+        unsafe {
+            if let Some(m5) = &c.maintenance5_index {
+                m5.cmd_bind_index_buffer2(cb, range.buffer, range.offset, range.len, ty);
+            } else {
+                c.device.cmd_bind_index_buffer(cb, range.buffer, range.offset, ty);
+            }
+        }
     }
 
     fn draw_indexed(&mut self, cb: vk::CommandBuffer, count: u32, instances: u32) {
@@ -1953,16 +1959,7 @@ impl StageIo {
         }
     }
 
-    /// Whether a lane of this stage that leaves what was bound for resource `res`'s V# names itself to the refusal ring, so that a V# that
-    /// does not check the byte offset (`Vsharp::unchecked`) is bound as far as the arena run behind its base (`unchecked_runs`): a stage that
-    /// reads buffers by address with the ring (`ring_buffer`, `addressing`) names the lane of every access form (a vector or scalar access by
-    /// address, a texel view's element, a vertex attribute's element). One V# with both a texel view and vertex attributes is the exception:
-    /// the two forms read the info block's dwords for different things, so that V# keeps its refusal.
-    /// The bytes from the base of resource `res`'s V# `v` that the stage's accesses can reach, where the V# does not check the byte offset
-    /// and the analysis proves a bound from the code's own address math (RDNA2 ISA 8.1.5, Buffer Addressing: with OOB_SELECT 1 or 2 the
-    /// address is the base plus the SGPR and VGPR offsets and the instruction's offset, nothing else, and Table 35 checks no offset): the
-    /// device can reach no other byte, so no arena run is guessed. A V# in AMD's swizzled layout (`fmtbuf::swizzled`) has another address
-    /// formula and gets none.
+    /// Shader reach for a vector V# without a byte limit.
     pub(super) fn proven_reach(&self, res: usize, v: &crate::gpu::desc::Vsharp) -> Option<u64> {
         if !v.unchecked() {
             return None;
@@ -1971,7 +1968,7 @@ impl StageIo {
         if super::fmtbuf::swizzled(v) {
             return super::fmtbuf::swizzled_bytes(v, self.swz_use.get(res).and_then(|u| u.reach), self.lanes()).ok().flatten();
         }
-        self.reach.get(res).copied().flatten().map(|(bytes, index)| u64::from(bytes) + u64::from(index) * u64::from(v.stride))
+        super::ranges::linear_bytes(v, self.reach.get(res).copied().flatten())
     }
 
     /// The lanes of one of the stage's waves.
@@ -1983,6 +1980,28 @@ impl StageIo {
         self.ring_buffer && self.addressing.on && !(self.fmt.has_form(res, Form::Texel) && self.fmt.has_form(res, Form::Attribute))
     }
 
+
+    /// Only address-based reads with bounds checks can use a zero-length
+    /// substitute. Unknown writers go through the ordinary skip/taint path.
+    fn use_null_reads(&mut self, stood: &mut Vec<taint::StandIn>) {
+        if !self.addressing.on {
+            return;
+        }
+        for (i, resource) in self.resources.iter().enumerate() {
+            if self.is_written(i) {
+                continue;
+            }
+            let (addr, hole) = match resource {
+                Resolved::Global(base, None) if self.ring_global => (*base, refusal::BUFFER_UNBOUNDED_GLOBAL),
+                Resolved::Buffer(v) if self.names_unchecked(i) && !self.fmt.has_form(i, Form::Attribute)
+                    && !self.fmt.has_form(i, Form::Texel)
+                    && self.buffer(i) == Err(refusal::BUFFER_UNBOUNDED) => (v.base, refusal::BUFFER_UNBOUNDED),
+                _ => continue,
+            };
+            self.null_reads.push(i);
+            stood.push(taint::StandIn { name: "buffer_empty_unproven_range", hole, addr });
+        }
+    }
 
     /// The buffer a resource names: guest range, stride and the structured-range limit of its info block.
     pub(super) fn buffer(&self, res: usize) -> Result<(GuestRange, u32, u32), &'static str> {
@@ -2009,23 +2028,24 @@ impl StageIo {
             }
             _ => None,
         };
-        let (base, size, stride, limit, unbounded) = match self.resources.get(res) {
+        let (base, size, stride, limit, kind) = match self.resources.get(res) {
+            Some(Resolved::Buffer(v)) if self.swz_use.get(res).is_some_and(|u| u.scalar) => {
+                let range = super::ranges::scalar_span(v);
+                (range.base, Some(range.len), 0, u32::MAX, rdna::analysis::ResKind::Buffer)
+            }
             Some(Resolved::Buffer(v)) => (
                 v.base,
-                match swz_size {
-                    Some(Some(n)) => Some(n),
-                    Some(None) => self.unchecked_runs.iter().find(|r| r.0 == res).map(|r| r.1),
-                    None => v.isa_bytes().or_else(|| self.unchecked_runs.iter().find(|r| r.0 == res).map(|r| r.1)),
-                },
+                swz_size.unwrap_or_else(|| v.isa_bytes().or_else(|| self.proven_reach(res, v))),
                 v.stride,
                 v.index_limit(),
-                refusal::BUFFER_UNBOUNDED,
+                rdna::analysis::ResKind::Buffer,
             ),
-            Some(Resolved::Global(base, n)) => (*base, *n, 0, u32::MAX, refusal::BUFFER_UNBOUNDED_GLOBAL),
+            Some(Resolved::Global(base, n)) => (*base, *n, 0, u32::MAX, rdna::analysis::ResKind::Global),
             _ => return Err(refusal::BINDING_MISMATCH),
         };
-        let size = size.ok_or(unbounded)?;
-        Ok((GuestRange { base, len: size }, stride, limit))
+        let len = if self.null_reads.contains(&res) { 0 } else { super::ranges::require_bytes(size, kind)? };
+        u32::try_from(len).map_err(|_| "buffer_over_shader_range")?;
+        Ok((super::ranges::guest_range(base, len)?, stride, limit))
     }
 
     fn texture(&self, res: usize) -> Result<[u32; 8], &'static str> {
@@ -2791,7 +2811,7 @@ struct Group {
     /// The T#s of image table entries that could not be bound, and why: their entries hold the null slot.
     table_failed: Vec<([u32; 8], &'static str)>,
     /// The index buffer bound inside this instance: (buffer, offset, type).
-    index: Option<(vk::Buffer, u64, vk::IndexType)>,
+    index: Option<(BufRef, vk::IndexType)>,
     /// The attachment-to-Location map last recorded in this instance (None: the identity one a rendering begins with).
     locations: Option<Vec<u32>>,
     /// The image uses (textures, storage views, targets) the group's resolve asked the image store to serve: a draw that would join the
@@ -3013,6 +3033,7 @@ const fn record_bytes(indexed: bool) -> u64 {
 
 /// A save hole kind found on a range, or the range's arena run and offset: the range placed for the draw.
 fn place(cx: &mut Ctx<'_>, range: GuestRange, align: u64, misaligned: &'static str, sub: Option<u32>) -> Result<Place, &'static str> {
+    super::ranges::guest_range(range.base, range.len)?;
     let arena = cx.io.arena;
     let buf = arena.locate(range)?;
     if let Some(kind) = arena.save_hole(range) {
@@ -3295,15 +3316,17 @@ fn note_stage_writes(io: &StageIo, cx: &mut Ctx<'_>, unknown: &mut Option<&'stat
             continue;
         }
         match io.resources.get(res) {
-            Some(Resolved::Buffer(v)) => match v.isa_bytes() {
-                Some(0) => {}
-                Some(n) => cx.unrun.note(GuestRange { base: v.base, len: n }),
-                None => { unknown.get_or_insert("stage_store_buffer_unbounded"); },
+            Some(Resolved::Buffer(_) | Resolved::Global(..)) => match io.buffer(res) {
+                Ok((range, _, _)) if range.len > 0 => cx.unrun.note(range),
+                Ok(_) => {}
+                Err(why) => {
+                    unknown.get_or_insert(match why {
+                        refusal::BUFFER_UNBOUNDED => "stage_store_buffer_unbounded",
+                        refusal::BUFFER_UNBOUNDED_GLOBAL => "stage_store_pointer",
+                        _ => why,
+                    });
+                }
             },
-            Some(Resolved::Global(base, Some(n))) if base.checked_add(*n).is_some() => {
-                cx.unrun.note(GuestRange { base: *base, len: *n });
-            }
-            Some(Resolved::Global(..)) => { unknown.get_or_insert("stage_store_pointer"); },
             Some(Resolved::Image(t)) => {
                 cx.images.refused_write_levels(t.base, t.base_level, t.last_level.max(t.base_level), super::images::texture_layers(&t.raw));
                 cx.images.unrun_texture_write(&t.raw);
@@ -3660,17 +3683,24 @@ impl DrawLane {
                 match s.kind {
                     rdna::analysis::ResKind::Buffer => {
                         let v = crate::gpu::desc::Vsharp::decode(&w);
-                        match v.isa_bytes() {
-                            Some(0) => {}
-                            Some(n) => found.push(Store::Buffer(GuestRange { base: v.base, len: n })),
+                        let len = if super::fmtbuf::swizzled(&v) || v.unmapped_field().is_some() {
+                            None
+                        } else {
+                            super::ranges::linear_bytes(&v, s.proven_extent.map(|end| (end, s.proven_index)))
+                        };
+                        match len.and_then(|len| super::ranges::guest_range(v.base, len).ok()) {
+                            Some(r) if r.len == 0 => {}
+                            Some(r) => found.push(Store::Buffer(r)),
                             None => { unknown.get_or_insert("stage_store_buffer_unbounded"); }
                         }
                     }
                     rdna::analysis::ResKind::Image => found.push(Store::Image(w)),
                     rdna::analysis::ResKind::Global => {
-                        let base = u64::from(w[0]) | (u64::from(w[1]) << 32);
-                        if let Some(len) = s.proven_extent.map(u64::from).filter(|len| base.checked_add(*len).is_some()) {
-                            found.push(Store::Buffer(GuestRange { base, len }));
+                        let range = super::guest::pointer_address(u64::from(w[0]) | (u64::from(w[1]) << 32)).ok()
+                            .zip(s.proven_extent.map(u64::from))
+                            .and_then(|(base, len)| super::ranges::guest_range(base, len).ok());
+                        if let Some(range) = range {
+                            found.push(Store::Buffer(range));
                         } else {
                             unknown.get_or_insert("stage_store_pointer");
                         }
@@ -3698,6 +3728,15 @@ impl DrawLane {
         }
     }
 
+    fn check_index_range(&self, arena: &dyn super::issue::seam::Arena, index: Place) -> Result<(), Skip> {
+        if self.dev.sized_index_binding() || arena.buffer_ends_at(index.range, index.buf) {
+            Ok(())
+        } else {
+            Err(Skip::of("index_buffer_exact_binding_unavailable"))
+        }
+    }
+
+
     /// DRAW_INDEX_OFFSET_2 (payload: max size, index offset, index count, draw initiator): the checks before the stages
     /// are prepared. None: nothing to draw.
     fn plan_offset(&mut self, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Result<Option<Issue>, Skip> {
@@ -3719,6 +3758,7 @@ impl DrawLane {
         let range = GuestRange { base, len: u64::from(count) * width };
         self.serve_images(cx, range)?;
         let index = place(cx, range, width, refusal::INDEX_BASE_MISALIGNED, cx.io.arena.submission(c.queue, c.submit))?;
+        self.check_index_range(cx.io.arena, index)?;
         Ok(Some(Issue::Indexed { ty, index, count, ids: None }))
     }
 
@@ -3745,6 +3785,7 @@ impl DrawLane {
         let range = GuestRange { base, len: u64::from(count) * width };
         self.serve_images(cx, range)?;
         let index = place(cx, range, width, refusal::INDEX_BASE_MISALIGNED, cx.io.arena.submission(c.queue, c.submit))?;
+        self.check_index_range(cx.io.arena, index)?;
         Ok(Some(Issue::Indexed { ty, index, count, ids: None }))
     }
 
@@ -3855,7 +3896,9 @@ impl DrawLane {
             }
             let range = GuestRange { base: c.index_base, len: u64::from(c.index_count) * width };
             self.serve_images(cx, range)?;
-            Some((ty, place(cx, range, width, refusal::INDEX_BASE_MISALIGNED, sub)?))
+            let index = place(cx, range, width, refusal::INDEX_BASE_MISALIGNED, sub)?;
+            self.check_index_range(cx.io.arena, index)?;
+            Some((ty, index))
         } else {
             None
         };
@@ -3992,12 +4035,15 @@ impl DrawLane {
         self.stood.extend(self.stages.stand_ins());
         let mut made = made?;
         if run_all {
-            // Test-only stand-in: bind an unknown extent to the end of its arena run.
             let _ = cx.images.take_stand_ins();
         }
-        global_extent_stand_in(&mut made, cx, run_all);
         // PS_INVOKE_DISABLE with a plane bound: the pixel stage never runs, the draw is decided as one with no pixel stage (`targetstate`).
         made.drop_uninvoked_pixel(regs);
+        if run_all && cx.ring != 0 {
+            for io in std::iter::once(&mut made.vertex).chain(made.pixel.as_mut()) {
+                io.use_null_reads(&mut self.stood);
+            }
+        }
         let pair: &StagePair = prepared.insert(made);
         for io in [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten() {
             for b in &io.bindings {
@@ -4303,11 +4349,6 @@ impl DrawLane {
             }
             None => program,
         };
-        // A stage whose pointers are bound by the arena run its stored translation checks (the refusal ring) is run only by a program
-        // that has that translation: one bool test per stage.
-        if !program.bindless && [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten().any(|io| io.ring_bound) {
-            return Err(refusal::STAGE_RING_NOT_IN_PROGRAM);
-        }
         // The class of each exported slot against the bound target's (a store record made from a saved frame knows it).
         let bound: [Option<vk::Format>; 8] = std::array::from_fn(|i| tgt.colors[i].map(|c| c.format));
         if pair.pixel_off.is_none() {
@@ -4741,14 +4782,17 @@ impl DrawLane {
                             self.dev.zero_page()?
                         } else {
                             let (_, placed) = group.buffers.iter().find(|(k, _)| *k == (r.base, r.len)).ok_or(refusal::BINDING_MISMATCH)?;
-                            self.dev.address_of(placed.buffer)? + placed.offset
+                            self.dev.address_of(placed.buffer)?.checked_add(placed.offset).ok_or("buffer_device_address_overflow")?
                         };
-                        let len = r.len.min(u64::from(u32::MAX)) as u32;
+                        let len = r.len as u32;
                         let ri = io.res_info + tr::RES_INFO_DWORDS as usize * res;
                         let ai = io.addressing.addr_info + (tr::ADDR_HEADER_DWORDS + tr::ADDR_INFO_DWORDS * res as u32) as usize;
                         data.get_mut(ri..ri + 4).ok_or(refusal::BINDING_MISMATCH)?.copy_from_slice(&[0, stride, len, limit]);
                         let kind = match io.resources.get(res) {
-                            Some(Resolved::Buffer(v)) => (if v.unchecked() { tr::ADDR_RANGE_UNCHECKED } else { 0 }) | super::fmtbuf::swizzle_kind(v),
+                            Some(Resolved::Buffer(v)) => {
+                                let scalar = io.swz_use.get(res).is_some_and(|uses| uses.scalar);
+                                (if !scalar && v.unchecked() { tr::ADDR_RANGE_UNCHECKED } else { 0 }) | super::fmtbuf::swizzle_kind(v)
+                            },
                             _ => 0,
                         };
                         data.get_mut(ai..ai + tr::ADDR_INFO_DWORDS as usize).ok_or(refusal::BINDING_MISMATCH)?.copy_from_slice(&[va as u32, (va >> 32) as u32, len, u32::MAX, kind]);
@@ -4843,7 +4887,7 @@ impl DrawLane {
                                 let bytes = super::fmtbuf::attribute_bytes(v, &mine, used)?;
                                 let ri = io.res_info + tr::RES_INFO_DWORDS as usize * res;
                                 // (Dword 0: the V#'s own index limit in records, `u32::MAX` where it checks none: a lane past it reads 0 and is no hole.)
-                                data.get_mut(ri..ri + 4).ok_or(refusal::BINDING_MISMATCH)?.copy_from_slice(&[v.index_limit(), stride, r.len.min(u64::from(u32::MAX)) as u32, bytes]);
+                                data.get_mut(ri..ri + 4).ok_or(refusal::BINDING_MISMATCH)?.copy_from_slice(&[v.index_limit(), stride, r.len as u32, bytes]);
                             }
                             if swizzle != 0 || class_word.is_some() || srgb != 0 || unchecked {
                                 if !program.bindless {
@@ -4867,7 +4911,10 @@ impl DrawLane {
                         let binding = if program.bindless { stored_buffer_slot(program, stage, res)? } else { binding };
                         let (r, stride, limit) = io.buffer(res)?;
                         let (_, placed) = group.buffers.iter().find(|(k, _)| *k == (r.base, r.len)).ok_or(refusal::BINDING_MISMATCH)?;
-                        let (buffer, offset, range) = place_buffer(io, res, r.len, *placed, self.dev.min_storage_alignment(), stride, limit, &mut data)?;
+                        if r.len == 0 && !self.dev.null_storage() {
+                            return Err("buffer_null_descriptor_unavailable");
+                        }
+                        let (buffer, offset, range) = place_buffer(io, res, r.len, *placed, self.dev.min_storage_alignment(), self.dev.max_storage_range(), stride, limit, &mut data)?;
                         stage_writes.push(DescWrite::Buffer { binding, uniform: false, buffer, offset, range });
                     }
                     Item::Image { binding, res } => {
@@ -5122,6 +5169,10 @@ impl DrawLane {
                         let info = (io.res_info + tr::RES_INFO_DWORDS as usize * g.res) as u32;
                         let entry = (io.addressing.addr_info + (tr::ADDR_HEADER_DWORDS + tr::ADDR_INFO_DWORDS * g.res as u32) as usize) as u32;
                         Job::buffer(g.words.clone(), info, entry, (format, dst_sel), io.addressing.formatted.get(g.res).copied().unwrap_or(false))
+                            .with_buffer_proof(resolve::BufferProof {
+                                scalar: io.swz_use.get(g.res).is_some_and(|u| u.scalar),
+                                access: io.reach.get(g.res).copied().flatten(),
+                            })
                     }
                     resolve::Kind::Image | resolve::Kind::Sampler => {
                         let expect = program.bindless_slots.iter().find(|(s, r, _)| *s == stage && *r as usize == g.res).map(|b| b.2).ok_or(refusal::STORE_BINDINGS_DIFFER)?;
@@ -5315,11 +5366,11 @@ impl DrawLane {
             _ => None,
         };
         if let Some((ty, p)) = index {
-            let bind = (p.buf.buffer, p.buf.offset, ty);
+            let bind = (p.buf, ty);
             let g = self.group.as_mut().expect("a group is open");
             if g.index != Some(bind) {
                 g.index = Some(bind);
-                self.dev.bind_index(cb, bind.0, bind.1, ty);
+                self.dev.bind_index(cb, bind.0, ty);
             }
         }
         let first = first_instance_of(issue, pair);
@@ -5913,98 +5964,7 @@ fn rendering_layouts(form: DepthForm) -> (vk::ImageLayout, vk::ImageLayout) {
     )
 }
 
-/// The most a stand-in extent covers: what a storage buffer binding may hold at least (Vulkan `maxStorageBufferRange` is
-/// at least 2^27).
-const STAND_IN_EXTENT_MAX: u64 = 1 << 27;
 
-/// A buffer whose extent the code does not bound (`Resolved::Global` with no extent) is bound from its base to the end of the arena
-/// run that holds it (at most `STAND_IN_EXTENT_MAX`). A stage translated to read and write by address with the refusal ring
-/// (`StageIo::ring_global`) takes that run as its extent in strict and in `--run-all` alike: a lane past the run appends
-/// `global_out_of_extent` to the ring, so the bound is a fact the device checks and not a guess. Any other stage keeps the
-/// strict path's `buffer_unbounded:global_extent_unknown`, and in `--run-all` the stand-in `global_extent_to_run_end` taints
-/// the draw by it.
-fn global_extent_stand_in(pair: &mut StagePair, cx: &mut Ctx<'_>, run_all: bool) {
-    let mut found: Vec<u64> = Vec::new();
-    // The buffers of the draw bound by an arena run (the census row `buffer_unbounded_arena_run`).
-    let mut arena_runs = 0u32;
-    // The longest range from the base the arena places in one buffer (a range grows by dwords; the run is contiguous).
-    // `cap` ends it early (a pointer read by address stops where the memory stops being the arena's).
-    let run_at = |cx: &Ctx<'_>, base: u64, cap: u64| {
-        let (mut lo, mut hi) = (0u64, (STAND_IN_EXTENT_MAX / 4).min(cap / 4));
-        while lo < hi {
-            let mid = (lo + hi).div_ceil(2);
-            if cx.io.arena.locate(GuestRange { base, len: mid * 4 }).is_ok() {
-                lo = mid;
-            } else {
-                hi = mid - 1;
-            }
-        }
-        lo
-    };
-    for io in std::iter::once(&mut pair.vertex).chain(pair.pixel.as_mut()) {
-        // A buffer V# that checks no offset (`isa_bytes` None: OOB_SELECT 1 or 2 with records; RDNA2 ISA 8.1, Table 35: the hardware reads
-        // the memory behind it past the bytes it states) of a stage translated with the ring (`ring_buffer`) takes the arena run behind its
-        // base as its extent, whatever its access form, as a global pointer with none does: a lane past the run names
-        // `buffer_unchecked_out_of_extent`. With no memory behind the base the run is empty (every lane named, as for a pointer). A stage
-        // without the ring keeps `buffer_unbounded:v_sharp_no_range_check`.
-        // (One whose accesses the stage's own address math bounds takes that bound instead (`StageIo::proven_reach`), with no ring: the device
-        // cannot reach a byte outside it.)
-        {
-            let ring = io.ring_buffer && cx.ring != 0;
-            let mut runs = Vec::new();
-            let mut ring_bound = false;
-            for (i, r) in io.resources.iter().enumerate() {
-                if let Resolved::Buffer(v) = r {
-                    if v.isa_bytes().is_none() {
-                        if let Some(n) = io.proven_reach(i, v) {
-                            runs.push((i, n));
-                        } else if ring && io.names_unchecked(i) {
-                            // The run stops where the memory stops being the arena's (a GPU image's base, `unbounded_cap`), as a dispatch's does for a
-                            // V# and a pointer alike (`compute.rs`, the arena run of a buffer no proof bounds): one binary search for each such V#.
-                            let cap = super::compute::unbounded_cap(cx.io.arena, &*cx.images, v.base);
-                            runs.push((i, run_at(cx, v.base, cap) * 4));
-                            ring_bound = true;
-                            arena_runs += 1;
-                        }
-                    }
-                }
-            }
-            io.unchecked_runs = runs;
-            io.ring_bound = ring_bound;
-        }
-        let by_address = io.ring_global && cx.ring != 0;
-        if !run_all && !by_address {
-            continue;
-        }
-        for r in io.resources.iter_mut() {
-            let Resolved::Global(base, extent @ None) = r else { continue };
-            // A pointer read by address stops where the memory stops being the arena's (a GPU image's base, `unbounded_cap`).
-            let cap = if by_address { super::compute::unbounded_cap(cx.io.arena, &*cx.images, *base) } else { u64::MAX };
-            let lo = run_at(cx, *base, cap);
-            if by_address {
-                io.ring_bound = true;
-                arena_runs += 1;
-            }
-            if lo > 0 {
-                *extent = Some(lo * 4);
-                if !by_address {
-                    found.push(*base);
-                }
-            } else if by_address {
-                // No memory behind the pointer in the arena: no byte to bind. The extent is zero, every lane that reaches through it names
-                // itself to the ring (`global_out_of_extent`) and reads 0, and the range is the zero page's (as an empty V#'s is).
-                *extent = Some(0);
-            }
-        }
-    }
-    if arena_runs > 0 {
-        cx.images.note_arena_runs(arena_runs);
-    }
-    for base in found {
-        cx.unrun.taint_note("stand_in:global_extent_to_run_end", base, &[]);
-        cx.unrun.taint_note(refusal::BUFFER_UNBOUNDED_GLOBAL, base, &[]);
-    }
-}
 
 /// The class of a bound T# for a class-agnostic image: its format's number class (`compute::num_class`), as the info block
 /// word the shader's switch reads (0 float, 1 sint, 2 uint). Per draw: one dword written per class-agnostic image.
@@ -6109,7 +6069,7 @@ fn is_null_buffer(b: &BufRef) -> bool {
 /// `[bias, stride, bound bytes, structured limit]`). Returns (buffer, offset, range).
 #[allow(clippy::too_many_arguments)]
 fn place_buffer(
-    io: &StageIo, res: usize, size: u64, placed: BufRef, align: u64, stride: u32, limit: u32, data: &mut [u32],
+    io: &StageIo, res: usize, size: u64, placed: BufRef, align: u64, max: u64, stride: u32, limit: u32, data: &mut [u32],
 ) -> Result<(vk::Buffer, u64, u64), &'static str> {
     // An empty range: the null descriptor (`null_buffer`) over the whole of nothing, the info block's size 0.
     if is_null_buffer(&placed) {
@@ -6117,18 +6077,11 @@ fn place_buffer(
         data.get_mut(ri..ri + 4).ok_or(refusal::BINDING_MISMATCH)?.copy_from_slice(&[0, stride, 0, limit]);
         return Ok((vk::Buffer::null(), 0, vk::WHOLE_SIZE));
     }
-    let off = placed.offset & !(align - 1);
-    let bias = placed.offset - off;
-    let mut range = (bias + size).next_multiple_of(4);
-    // `Spec::hw_bounds`: loads past the range read 0 on the device; a buffer whose scalar loads go unchecked ends
-    // where their checks did (dword (bias + o) / 4 is in range exactly when o < size, whatever the bias).
-    if io.hw_bounds && res < 64 && io.unchecked_res & (1u64 << res) != 0 {
-        let exact = (bias & !3) + size.next_multiple_of(4);
-        range = range.min(exact);
-    }
+    let (off, range, bias) = super::ranges::storage_window(placed.offset, size, align, max)?;
+    let bytes = u32::try_from(size).map_err(|_| "buffer_over_shader_range")?;
     let ri = io.res_info + tr::RES_INFO_DWORDS as usize * res;
     let block = data.get_mut(ri..ri + 4).ok_or(refusal::BINDING_MISMATCH)?;
-    block.copy_from_slice(&[bias as u32, stride, size.min(u32::MAX as u64) as u32, limit]);
+    block.copy_from_slice(&[bias, stride, bytes, limit]);
     Ok((placed.buffer, off, range))
 }
 

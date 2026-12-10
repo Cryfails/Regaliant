@@ -110,6 +110,7 @@ pub struct Ctx {
     /// buffer binding's range read 0, and a null buffer binds as all zeros
     /// (`tune hw_bounds`).
     pub robust2_null: bool,
+    pub(crate) null_descriptor: bool,
     /// drawIndirectCount enabled: batched draws grow after recording
     /// (`exec::draw` draw runs).
     pub draw_indirect_count: bool,
@@ -160,6 +161,7 @@ pub struct Ctx {
     /// (`VkBufferUsageFlags2CreateInfo`, `bindless::Table::texel`), as the spec asks of a view whose format serves only some of
     /// the buffer's texel usages.
     pub maintenance5: bool,
+    pub(crate) maintenance5_index: Option<ash::khr::maintenance5::Device>,
 }
 
 /// Whether the device is made with the shader-object features: for a tool, for the live native frame or for the old
@@ -1618,10 +1620,12 @@ fn init_inner() -> Result<(), String> {
         if live_frame && direct.is_none() {
             crate::warn!("native_frame live: VK_EXT_shader_object (or its shaderObject feature) is not offered by this card: the live consumers are refused");
         }
+        let maintenance5_index = has_m5.then(|| ash::khr::maintenance5::Device::new(&instance, &device));
         let mut ctx = Ctx {
             direct,
             pbin,
-            maintenance5: has_m5,
+            maintenance5: has_m5, maintenance5_index,
+            null_descriptor: r2_supported.null_descriptor != 0,
             batches,
             cpu_done,
             surface_i: ash::khr::surface::Instance::new(&entry, &instance),

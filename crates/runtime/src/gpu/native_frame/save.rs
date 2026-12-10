@@ -63,8 +63,6 @@ pub trait GuestMem: Send + Sync {
     }
     /// The end of the run of adjacent accessible mappings holding `a`.
     fn span_end(&self, a: u64) -> Option<u64>;
-    /// The end of the mapping holding `a`: the cap for pointers no descriptor sizes.
-    fn vma_end(&self, a: u64) -> Option<u64>;
     /// Whether every byte of [a, a + len) lies inside one partially-resident-texture aperture the title set
     /// (`sceKernelSetPrtAperture`): unmapped pages there are non-resident. No source defines what the console returns for a fetch of one
     /// (only `BLEND_ZERO_PRT` set defines zero; the title never sets it; `PRT_DEFAULT` does not exist; KB R548, R553), and owner G391 (12-10) rules
@@ -94,9 +92,7 @@ impl GuestMem for LiveMem {
     fn span_end(&self, a: u64) -> Option<u64> {
         crate::mem::readable_span(a).map(|(_, e)| e)
     }
-    fn vma_end(&self, a: u64) -> Option<u64> {
-        crate::mem::vma_bounds(a).map(|(_, e)| e)
-    }
+
     fn prt(&self, a: u64, len: u64) -> bool {
         let end = a.saturating_add(len);
         crate::hle::kernel::ps5::PRT_APERTURES.lock().iter().any(|&(b, n)| n != 0 && b <= a && end <= b.saturating_add(n))
@@ -1031,20 +1027,16 @@ impl Collector {
     /// One resolved resource of a prepared stage.
     pub fn resolved(&self, t: &mut Touch, r: &Resolved) {
         match r {
-            Resolved::Buffer(v) => {
-                if v.base != 0 {
-                    t.range(&*self.mem, v.base, v.extent(), origin::BUFFER, "buffer_unmapped");
+            Resolved::Buffer(v) if v.base != 0 => {
+                match v.isa_bytes() {
+                    Some(bytes) => t.range(&*self.mem, v.base, bytes, origin::BUFFER, "buffer_unmapped"),
+                    None => t.hole(super::draw::refusal::BUFFER_UNBOUNDED, v.base),
                 }
             }
+            Resolved::Buffer(_) => {}
             Resolved::Global(base, Some(n)) => t.range(&*self.mem, *base, *n, origin::BUFFER, "buffer_unmapped"),
-            Resolved::Global(base, None) => {
-                if *base != 0 {
-                    match self.mem.vma_end(*base) {
-                        Some(e) if e > *base => t.range(&*self.mem, *base, e - *base, origin::BUFFER, "buffer_unmapped"),
-                        _ => t.hole("global_unsized_unmapped", *base),
-                    }
-                }
-            }
+            Resolved::Global(base, None) if *base != 0 => t.hole(super::draw::refusal::BUFFER_UNBOUNDED_GLOBAL, *base),
+            Resolved::Global(_, None) => {}
             Resolved::Image(tex) => self.texture(t, tex),
             Resolved::ImageTable(entries) => {
                 for tex in entries.iter().flatten() {
@@ -2099,9 +2091,6 @@ mod tests {
         fn span_end(&self, a: u64) -> Option<u64> {
             self.run(a).map(|r| r.1)
         }
-        fn vma_end(&self, a: u64) -> Option<u64> {
-            self.run(a).map(|r| r.1)
-        }
     }
 
     const BASE: u64 = 0x4_0000_0000;
@@ -2954,11 +2943,12 @@ mod tests {
         c.resolved(&mut t, &Resolved::Image(tex));
         assert_eq!(t.holes, vec![("texture_size_unknown".to_string(), tex.base)]);
         assert!(t.ranges.is_empty());
-        // An unsized pointer into unmapped memory is a hole too, and one into mapped memory is capped by its mapping.
+        // A mapping cannot supply the size of an unknown view.
         c.resolved(&mut t, &Resolved::Global(0x9_0000_0000, None));
         c.resolved(&mut t, &Resolved::Global(BASE + 0x2000, None));
-        assert!(t.holes.contains(&("global_unsized_unmapped".to_string(), 0x9_0000_0000)));
-        assert_eq!(t.ranges.last().copied(), Some((BASE + 0x2000, BASE + 0x50_0000, origin::BUFFER)));
+        assert!(t.holes.contains(&(super::super::draw::refusal::BUFFER_UNBOUNDED_GLOBAL.to_string(), 0x9_0000_0000)));
+        assert!(t.holes.contains(&(super::super::draw::refusal::BUFFER_UNBOUNDED_GLOBAL.to_string(), BASE + 0x2000)));
+        assert!(t.ranges.is_empty());
         // A sized range running off its mapping keeps the mapped part and names the rest.
         c.resolved(&mut t, &Resolved::Global(BASE + 0x4F_0000, Some(0x20_0000)));
         assert!(t.holes.contains(&("buffer_unmapped".to_string(), BASE + 0x50_0000)));

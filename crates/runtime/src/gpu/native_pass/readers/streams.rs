@@ -2420,13 +2420,42 @@ mod tests {
         }
     }
 
+    // Successful observers count globally even when their destination
+    // store is private. Run global-delta assertions in their own harness.
+    fn counts_in_child(name: &str) -> bool {
+        const MARK: &str = "DS_TEST_STREAM_COPY_COUNTS";
+        if std::env::var_os(MARK).is_some() {
+            return true;
+        }
+        let (_, module) = module_path!().split_once("::").expect("test module");
+        let test = format!("{module}::{name}");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &test])
+            .env(MARK, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+        false
+    }
+
     #[test]
     fn a_dropped_put_is_not_counted_as_a_copy() {
+        if !counts_in_child("a_dropped_put_is_not_counted_as_a_copy") {
+            return;
+        }
         let _serial = serial();
         let (memory, _) = mesh();
         let lives = Lives::<8>::new();
         let busy = Kept::<1>::new();
         busy.slots[0].seq.store(1, Relaxed);
+        let shared_before = kept_copies();
+        let other = Kept::<8>::new();
+        // A different successful observer is enough to move the count even
+        // while this test owns the serial guard and our store is busy.
+        let other_receipt = look_keep(&memory, &lives, &other, run());
+        assert_eq!(other_receipt.verdict, Verdict::Valid);
+        assert_eq!(kept_copies(), shared_before + 1);
         let before = kept_copies();
         let receipt = observe(&mut |a: u64, b: &mut [u8]| memory.read(a, b), &lives, &busy, run(), true);
         assert_eq!(receipt.verdict, Verdict::Valid);
@@ -2457,6 +2486,9 @@ mod tests {
 
     #[test]
     fn off_and_unarmed_do_zero_table_work() {
+        if !counts_in_child("off_and_unarmed_do_zero_table_work") {
+            return;
+        }
         let _serial = serial();
         let (memory, _) = mesh();
         let capture_once = |epoch: u64| {

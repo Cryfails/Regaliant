@@ -266,6 +266,7 @@ impl Progress for Spine {
 pub trait Windows: Send + Sync {
     /// A window that holds the whole range: its buffer and the range's offset in it (named refusal otherwise).
     fn window(&self, r: GuestRange) -> Result<BufRef, &'static str>;
+    fn buffer_size(&self, _buffer: vk::Buffer) -> Option<u64> { None }
     /// The guest address of byte 0 of a buffer this has handed out.
     fn guest_of(&self, buffer: vk::Buffer) -> Option<u64>;
     /// Where guest memory lies on the device, as the run table the descriptor resolver kernel searches (`resolve.rs`): every window of
@@ -525,6 +526,10 @@ impl Arena for LiveArena {
         self.win.window(r)
     }
 
+    fn buffer_ends_at(&self, range: GuestRange, placed: BufRef) -> bool {
+        self.win.buffer_size(placed.buffer).is_some_and(|size| placed.offset.checked_add(range.len) == Some(size))
+    }
+
     fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
         if out.len() as u64 != r.len {
             return Err("arena_read_length");
@@ -612,6 +617,10 @@ impl Arena for QueueArena<'_> {
             }
         }
         self.inner.locate(r)
+    }
+
+    fn buffer_ends_at(&self, range: GuestRange, placed: BufRef) -> bool {
+        self.inner.buffer_ends_at(range, placed)
     }
 
     fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {

@@ -1365,6 +1365,11 @@ impl Table {
         if !is_texel_array(binding) {
             return Err(KIND_UNSUPPORTED);
         }
+        // A zero-element view is represented by slot 0, and callers must
+        // already supply a finite element-sized range (VUID range-00928).
+        if range == 0 || range == vk::WHOLE_SIZE || offset.checked_add(range).is_none() {
+            return Err(super::fmtbuf::refusal::TEXEL_RANGE_OVER_LIMIT);
+        }
         let frame = self.frame;
         if let Some((_, s)) = self.texels.get(&(buffer, offset, range, format, binding)).copied() {
             self.slots[s.binding as usize].used(s.index, frame);

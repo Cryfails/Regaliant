@@ -569,4 +569,6 @@ mod fast_clear {
         assert_eq!(r.rec.dst_uses(), dst_before, "a second bind records no clear: {:?}", &r.rec.events[seen..]);
         assert_eq!(r.cleared_lines().len(), 1);
     }
+
+    mod range;
 }

@@ -65,6 +65,35 @@ pub fn sharing_families(live: bool, families: &[u32]) -> Option<Vec<u32>> {
     (live && out.len() > 1).then_some(out)
 }
 
+/// The queue families a SPARSE image is made `CONCURRENT` over (piece prtb8queue): the families in use (`in_use`, what `sharing_families` takes, so
+/// the live engine's gfx and compute families, or the gfx family alone in a replay) and the family of the queue that binds its memory (`bind`,
+/// `SparseOffer::queue_family`), when that is another family. `Some(the distinct families)` when more than one family touches the image, else
+/// `None` (`EXCLUSIVE`: the bind queue is in the family the image is used in, as on a device whose main family has `VK_QUEUE_SPARSE_BINDING_BIT`).
+///
+/// Sources, quoted from the Vulkan specification (`VkSharingMode`): `EXCLUSIVE` "must only be accessed by queues in the queue family that has
+/// ownership of the resource", and an application that wants another family to read the contents "must perform a queue family ownership
+/// transfer", else they "become poison"; `CONCURRENT` "specifies that concurrent access to any range or image subresource of the object from multiple
+/// queue families is supported", limited to the families listed in `pQueueFamilyIndices`. `vkQueueBindSparse` is called on "a queue that supports
+/// VK_QUEUE_SPARSE_BINDING_BIT operations", which is a family of its own on a device whose graphics family lacks the bit.
+///
+/// Why CONCURRENT and not ownership transfers: a transfer is a release recorded in a command buffer of the source family and an acquire in one of the
+/// destination family, once for every change of owner. A sparse image changes owner at every map or unmap change set of the game (the change feed
+/// queues a bind on the bind queue, the draws run on the game's queues), the binding queue records no command buffers (it only calls
+/// `vkQueueBindSparse`), and the batch that last used the image has usually been closed before the next use is known (the module header). That is
+/// work per change set, in the frame path, on queues the engine would have to give command pools. `CONCURRENT` is one flag at creation: no barrier, no
+/// recording, nothing per frame. The page pool's `VkDeviceMemory` has no owner (only buffers and images have a sharing mode), so nothing there needs a
+/// transfer. The spec's own cost note for `CONCURRENT` ("may result in lower performance") is paid only by a sparse image on a device that binds from
+/// another family.
+pub fn sparse_sharing_families(in_use: &[u32], bind: Option<u32>) -> Option<Vec<u32>> {
+    let mut out: Vec<u32> = Vec::new();
+    for &f in in_use.iter().chain(bind.iter()) {
+        if !out.contains(&f) {
+            out.push(f);
+        }
+    }
+    (out.len() > 1).then_some(out)
+}
+
 /// The name a use of a replaced image is refused by (`Refuse::Buried`): a queue that fetched the surface before another queue grew or replaced
 /// it, and used it after. By the game's own synchronisation the use races the reshape; the image it names is no longer the surface's.
 pub const USED_AFTER_RESHAPE: &str = "surface_used_after_reshape";

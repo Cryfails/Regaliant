@@ -17,9 +17,13 @@ use super::issue::seam::{GfxStage, GraphicsKey, GraphicsProgram, ShaderStore};
 use crate::gpu::native_pass::direct::store::compute::ComputeIndex;
 use crate::gpu::native_pass::direct::store::startup::{self, BindingClass, GraphicsEntry, NativeStore, StoredBinding};
 use parking_lot::Mutex;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+/// The per-thread cache in front of the graphics lookup (`SavedStore::graphics`).
+#[path = "pipecache.rs"]
+pub mod pipecache;
 
 /// The store folders of a saved frame by the layout the lanes use: `<perf-runs>/saves/<name>` is stored in
 /// `<perf-runs>/m1-store/<name>` and built from `<perf-runs>/m1-store/<name>-input`.
@@ -50,12 +54,60 @@ pub struct SavedStore {
     /// The programs the shared store's build refused at lowering, by id (`KeyList::refused`): a lookup that finds no
     /// program for the id gives back that name instead of `store_miss`. Empty for a per-save store.
     compute_refused: BTreeMap<(u64, bool), &'static str>,
-    found: Mutex<BTreeMap<(u64, Option<u64>, Option<u8>, Option<u64>, Option<Result<u64, &'static str>>), Result<Arc<GraphicsProgram>, &'static str>>>,
+    /// The answers of the graphics lookup by the draw's five-field key (the single source of truth; each recording thread's cache,
+    /// `pipecache`, reads it only on a miss and is validated by its generation).
+    found: pipecache::PipeMap<GraphicsProgram>,
     /// `--run-all --lax-store`: the lax store, asked only after this store has no program for a dispatch (`lax_compute`).
     lax: Option<LaxStore>,
+    /// The live engine's miss log (`open_live`); None in a replay.
+    misses: Option<MissLog>,
     /// The session's second forms of pixel programs (`forms`): made on first use in the background, never stored. A replay waits for
     /// a form it needs, so its pictures are exact.
     forms: super::forms::FormService,
+}
+
+/// A program the live store has no entry for is refused by name and logged once, with its key, for the next store build:
+/// nothing compiles in play (owner D171, G181). One line per (program, refusal name); the lookup of a program the store
+/// holds never reaches it. Cost of a miss: one lock and one set probe (a miss is a refusal, the rare path); a hit, none.
+#[derive(Default)]
+pub struct MissLog {
+    seen: Mutex<HashSet<(u8, u64, u64, u64, u64, &'static str)>>,
+    graphics: std::sync::atomic::AtomicU64,
+    compute: std::sync::atomic::AtomicU64,
+    /// The write-back marks of the key spec this process asks with (`DeviceFacts::marks`): a miss with it true may be the
+    /// spec mismatch (the stores were built with marks off), not a coverage gap.
+    marks: bool,
+}
+
+/// The most miss lines one process writes (the counts are kept without a limit).
+const MISS_LINES_MAX: u64 = 4000;
+
+impl MissLog {
+    /// Notes a refused graphics lookup; the first of its (program, name) logs.
+    fn graphics(&self, key: &GraphicsKey, name: &'static str) {
+        let id = (1, key.vertex, key.pixel.unwrap_or(0), key.key.unwrap_or(0), u64::from(key.instance_slot.map_or(0, |s| u16::from(s) + 1)) | u64::from(key.pixel.is_some()) << 16 | u64::from(key.key.is_some()) << 17 | u64::from(key.rt.is_some()) << 18, name);
+        if self.seen.lock().insert(id) && self.graphics.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < MISS_LINES_MAX {
+            let opt = |v: Option<u64>| v.map_or("none".to_string(), |v| format!("{v:016x}"));
+            crate::info!(
+                "NFRAME LIVE store_refused {name} graphics key={} vs={:016x} ps={} instance_slot={} rt={} spec_marks={}",
+                opt(key.key), key.vertex, opt(key.pixel), key.instance_slot.map_or("none".to_string(), |s| s.to_string()),
+                match key.rt { None => "none".to_string(), Some(Ok(k)) => format!("{k:016x}"), Some(Err(n)) => n.to_string() }, self.marks
+            );
+        }
+    }
+
+    /// Notes a refused compute lookup; the first of its (program, name) logs.
+    fn compute(&self, id: &ComputeId, name: &'static str) {
+        let at = (2, id.cs.get(), u64::from(id.spec.wave64), 0, 0, name);
+        if self.seen.lock().insert(at) && self.compute.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < MISS_LINES_MAX {
+            crate::info!("NFRAME LIVE store_refused {name} compute id={:016x} wave64={} spec_marks={}", id.cs.get(), id.spec.wave64, self.marks);
+        }
+    }
+
+    /// (graphics programs, compute programs) refused so far, each once.
+    pub fn counts(&self) -> (u64, u64) {
+        (self.graphics.load(std::sync::atomic::Ordering::Relaxed), self.compute.load(std::sync::atomic::Ordering::Relaxed))
+    }
 }
 
 /// The lax compute store of a save (`direct/store/lax.rs`): programs the strict translator or capture refused for a form, each
@@ -187,6 +239,31 @@ pub fn note_whole_set(name: &str) -> bool {
     whole
 }
 
+/// The live opener's call of `note_whole_set`: the lists under `<root>/saves/` name the set. A root whose one list is the whole-game
+/// set's (`store::wholetool::SET_NAME`) is the whole set; a root with no whole list is a per-save store (the form is turned off); a root
+/// with the whole list and another is refused by name: the completion record vouches for the whole list's keys only, and the two forms
+/// of a draw's key cannot both be asked. Reads the folder's file names only.
+pub fn note_live_root(root: &Path) -> Result<bool, String> {
+    let mut lists = Vec::new();
+    match std::fs::read_dir(root.join("saves")) {
+        Ok(entries) => {
+            for entry in entries {
+                let file = entry.map_err(|e| e.to_string())?.file_name().to_string_lossy().into_owned();
+                if let Some(name) = file.strip_suffix(".keys") {
+                    lists.push(name.to_owned());
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.to_string()),
+    }
+    let set = crate::gpu::native_pass::direct::store::wholetool::SET_NAME;
+    if lists.iter().any(|n| n == set) && lists.len() > 1 {
+        return Err(format!("the live store root holds the whole-game list and {} other list(s): a draw's key has one form per process", lists.len() - 1));
+    }
+    Ok(note_whole_set(lists.first().map_or("", String::as_str)))
+}
+
 impl SavedStore {
     /// Loads the store at `store` made from the capture folder `input`. Vulkan is up (`enable_tool` before it).
     pub fn open(store: &Path, input: &Path) -> Result<SavedStore, String> {
@@ -196,7 +273,7 @@ impl SavedStore {
         let (compute, report) = startup::load_saved_compute(c)?;
         println!("native store: {} compute programs loaded, {} failed to load", report.loaded, report.failed.len());
         let refusals = read_refusals(input);
-        Ok(SavedStore { store, compute, shared: false, refusals, compute_refused: BTreeMap::new(), found: Mutex::new(BTreeMap::new()), lax: None, forms: super::forms::FormService::vulkan(true) })
+        Ok(SavedStore { store, compute, shared: false, refusals, compute_refused: BTreeMap::new(), found: pipecache::PipeMap::new(), lax: None, misses: None, forms: super::forms::FormService::vulkan(true) })
     }
 
     /// Loads the shared store's programs for the keys of save `name` (`shared/saves/<name>.keys`), graphics and
@@ -204,11 +281,8 @@ impl SavedStore {
     pub fn open_shared(root: &Path, name: &str) -> Result<SavedStore, String> {
         let whole = note_whole_set(name);
         let c = crate::gpu::vk::ctx();
-        // The whole-game set is loaded only on its completion record for this card and driver (`wholetool::trusted_record`): its
-        // programs were lowered, made and read back by the build, so the load does not lower them again; no record, or a stale or
-        // invalid one, is refused by name (the start builds the set then; nothing compiles in play).
         if whole {
-            let record = startup::whole_set_record(c, root).map_err(|why| format!("the whole-game set is not loaded: {why}"))?;
+            let record = whole_record(c, root)?;
             println!("whole-game set {:016x}: keys={} entries={} refused={} (completion record valid for this card and driver)", record.set, record.keys, record.entries, record.refused);
         }
         // A store of bindless programs (`m1-store/bindless-*`): the draws' keys are of the bindless form.
@@ -219,7 +293,7 @@ impl SavedStore {
         let intern = crate::gpu::native_pass::direct::store::shared::intern;
         let refusals = keys.dispatch.iter().map(|(p, n)| (*p, intern(n))).collect();
         let compute_refused = keys.refused.iter().map(|(id, n)| (*id, intern(n))).collect();
-        Ok(SavedStore { store, compute, shared: true, refusals, compute_refused, found: Mutex::new(BTreeMap::new()), lax: None, forms: super::forms::FormService::vulkan(true) })
+        Ok(SavedStore { store, compute, shared: true, refusals, compute_refused, found: pipecache::PipeMap::new(), lax: None, misses: None, forms: super::forms::FormService::vulkan(true) })
     }
 
     /// The session's second forms: (built, refused, draws held back while pending).
@@ -236,6 +310,15 @@ impl SavedStore {
     fn named_miss(&self, id: &ComputeId, miss: &'static str) -> &'static str {
         named_miss(&self.compute_refused, id, miss)
     }
+
+    /// The refusal of a compute lookup, named, and logged once per program in a live store.
+    fn refused(&self, id: &ComputeId, n: &'static str) -> &'static str {
+        let name = self.named_miss(id, n);
+        if let Some(log) = &self.misses {
+            log.compute(id, name);
+        }
+        name
+    }
 }
 
 /// `miss` as the refusal the shared build recorded for `id`, if the lookup missed and the build named it; any
@@ -247,13 +330,91 @@ fn named_miss(refused: &BTreeMap<(u64, bool), &'static str>, id: &ComputeId, mis
     refused.get(&(id.cs.get(), id.spec.wave64)).copied().unwrap_or(miss)
 }
 
+/// The device facts a store's keys are made with, and the live engine asks them with: the process's own (`DeviceFacts::of_device`), with
+/// the write-back marks off in every field. The store's capture (the replay's `--store-input`, and the whole-game store tool's
+/// `device_for_keys`) turns the old switch off (`tune write_marks` 0: the emulator's written-bit map is not part of a native
+/// translation) and then reads `of_device`, which is this function's result for every field. The live engine did not turn it off, so
+/// it asked with `marks=true` where the stores were made with it false (the key spec line of boots 3 and 4): a lookup could miss
+/// for a spec difference, not a coverage gap. The live store and the live draw lane (`DrawLane::live_shared`) both take their facts
+/// from here, so the live key spec equals the capture's for the same device by construction, and no old switch is read or set.
+pub fn store_key_facts() -> super::stagedecode::DeviceFacts {
+    // (The native source wall removed the write-back switches from `DeviceFacts`: there is no field to turn off.)
+    super::stagedecode::DeviceFacts::of_device()
+}
+
+/// The whole-game set is loaded only on its completion record for this card and driver (`wholetool::trusted_record`): its
+/// programs were lowered, made and read back by the build, so the load does not lower them again; no record, or a stale or
+/// invalid one, is refused by name (the start builds the set then; nothing compiles in play).
+fn whole_record(c: &crate::gpu::vk::Ctx, root: &Path) -> Result<crate::gpu::native_pass::direct::store::wholetool::SetRecord, String> {
+    startup::whole_set_record(c, root).map_err(|why| format!("the whole-game set is not loaded: {why}"))
+}
+
+impl SavedStore {
+    /// The live engine's store: every key of every key list under the shared store `root` (no save, so no one list), with no
+    /// compile. Vulkan is up (the shader-object device). Reads the store; writes nothing.
+    pub fn open_live(root: &Path) -> Result<SavedStore, String> {
+        let c = crate::gpu::vk::ctx();
+        // A store of bindless programs (`m1-store/bindless-*`): the draws' keys are of the bindless form, as `open_shared` takes them.
+        crate::gpu::native_pass::direct::store::tool::set_bindless_records(crate::gpu::native_pass::direct::store::shared::is_bindless_root(root));
+        // Every opener of a shared root says whether it is the whole-game set, before its first draw (`note_whole_set`); the whole set
+        // loads on its completion record, with no lowering again, as `open_shared` takes it.
+        let whole = note_live_root(root)?;
+        if whole {
+            let record = whole_record(c, root)?;
+            crate::info!("whole-game set {:016x}: keys={} entries={} refused={} (completion record valid for this card and driver)", record.set, record.keys, record.entries, record.refused);
+        }
+        let t = std::time::Instant::now();
+        let (store, keys) = NativeStore::load_shared_all(c, root)?;
+        let (compute, report) = startup::load_shared_compute(c, root, &keys, whole)?;
+        crate::info!(
+            "live store {}: {} graphics keys, {} compute programs loaded ({} with no lowering again), {} failed to load, {} ms (the whole store before the first flip; compute objects {} ms on {} threads, {} ms of work)",
+            root.display(), keys.graphics.len(), report.loaded, report.trusted, report.failed.len(), t.elapsed().as_millis(),
+            report.wall_us / 1000, startup::load_threads(), report.create_us / 1000
+        );
+        // Every phase of the load on its own line (the sum over threads where a phase runs on several): a slow start names the phase.
+        crate::info!("{}", live_phases_line(t.elapsed().as_millis() as u64, &report));
+        // The key spec this process asks the store with (a store miss is named with it: the saved stores were built with the
+        // write-back marks off, `replay_cli.rs`, and this process reads the old front end's switches for them, `stagedecode.rs`
+        // DeviceFacts::of_device: a miss while `marks` is true may be that mismatch, not a coverage gap, until lane nsrc lands).
+        let f = store_key_facts();
+        crate::info!(
+            "NFRAME LIVE store key spec: barycentric={} subgroup_partitioned={} max_push={}",
+            f.barycentric, f.subgroup_partitioned, f.max_push
+        );
+        let intern = crate::gpu::native_pass::direct::store::shared::intern;
+        let compute_refused = keys.refused.iter().map(|(id, n)| (*id, intern(n))).collect();
+        Ok(SavedStore { store, compute, shared: true, refusals: BTreeMap::new(), compute_refused, found: pipecache::PipeMap::new(), lax: None, misses: Some(MissLog::default()), forms: super::forms::FormService::vulkan(false) })
+    }
+
+    /// The live miss log's counts (None: not a live store).
+    pub fn miss_counts(&self) -> Option<(u64, u64)> {
+        self.misses.as_ref().map(MissLog::counts)
+    }
+}
+
+/// The live store's phase line: the total and every phase of the graphics and compute halves in ms (`total` is the clock of the whole
+/// load; the compute half's phases are in `report`, the graphics half's in `startup::graphics_load_ms`).
+fn live_phases_line(total_ms: u64, report: &crate::gpu::native_pass::direct::store::computevk::LoadReport) -> String {
+    let (g, gwork) = startup::graphics_load_ms();
+    let r = &report.records;
+    let compute_ms = ((report.root_us + report.paths_us + r.wall_us + report.wall_us + report.index_us) / 1000) as u64;
+    let other = total_ms.saturating_sub(g[0] + g[5] + compute_ms);
+    format!(
+        "live store phases (ms): total {total_ms} = key lists {} + graphics half {} (store root and conflicts {}, threaded stage wall {} of {} work [record {} modules {} binaries {} objects {}], admission in order {}, P7 {}) + compute half {compute_ms} (root {}, paths {},          records wall {} on {} threads of {} work [read {} lowered again {} compared {}], objects wall {} of {} work [file {} recipe {} driver {}], index {}) + other {other}",
+        g[0], g[5], g[1], g[2], gwork[0] + gwork[1] + gwork[2] + gwork[3], gwork[0], gwork[1], gwork[2], gwork[3], g[3], g[4],
+        report.root_us / 1000, report.paths_us / 1000, r.wall_us / 1000, r.threads, (r.read_us + r.lower_us + r.compare_us) / 1000,
+        r.read_us / 1000, r.lower_us / 1000, r.compare_us / 1000, report.wall_us / 1000, report.create_us / 1000,
+        report.binary_read_us / 1000, report.recipe_us / 1000, report.driver_us / 1000, report.index_us / 1000
+    )
+}
+
 impl ComputeStore for SavedStore {
     fn compute(&self, id: &ComputeId) -> Result<CsProgram, &'static str> {
-        self.compute.compute(id).map_err(|n| self.named_miss(id, n))
+        self.compute.compute(id).map_err(|n| self.refused(id, n))
     }
 
     fn compute_for(&self, id: &ComputeId, specs: &DispatchSpecs, addresses: bool) -> Result<CsProgram, &'static str> {
-        self.compute.compute_for(id, specs, addresses).map_err(|n| self.named_miss(id, n))
+        self.compute.compute_for(id, specs, addresses).map_err(|n| self.refused(id, n))
     }
 
     fn compute_by_header(&self, id: &ComputeId, header: &DispatchHeader) -> Result<CsProgram, &'static str> {
@@ -343,10 +504,18 @@ impl ShaderStore for SavedStore {
     }
 
     fn graphics(&self, key: &GraphicsKey) -> Result<Arc<GraphicsProgram>, &'static str> {
-        let k = (key.vertex, key.pixel, key.instance_slot, key.key, key.rt);
-        if let Some(hit) = self.found.lock().get(&k) {
-            return hit.clone();
-        }
+        pipecache::graphics(&self.found, key, || self.graphics_from_store(key))
+    }
+}
+
+impl SavedStore {
+    /// The store reloaded: every recording thread's cached answer is dropped (`pipecache::PipeMap::bump`).
+    pub fn bump_generation(&self) {
+        self.found.bump();
+    }
+
+    /// The answer for `key` from the loaded store (the lookup the thread caches and the map sit in front of).
+    fn graphics_from_store(&self, key: &GraphicsKey) -> Result<Arc<GraphicsProgram>, &'static str> {
         let entry = match (self.shared, key.key) {
             (true, Some(shared)) => {
                 let plain = self.store.graphics_by_key(shared, key.vertex, key.pixel, key.instance_slot);
@@ -362,7 +531,9 @@ impl ShaderStore for SavedStore {
             (false, _) => self.store.graphics_by_code(key.vertex, key.pixel, key.instance_slot),
         };
         let made = entry.and_then(program_of).map(Arc::new);
-        self.found.lock().insert(k, made.clone());
+        if let (Err(name), Some(log)) = (&made, &self.misses) {
+            log.graphics(key, name);
+        }
         made
     }
 }
@@ -371,6 +542,25 @@ impl ShaderStore for SavedStore {
 mod tests {
     use super::*;
     use crate::gpu::native_frame::compute::{ComputeSpec, refusal};
+
+    /// The live engine's key spec and the store capture's agree for every field, whatever the process's old switches say: with the
+    /// write-back switch ON (as a live process has it) `store_key_facts` is what the capture makes keys with (the switch off, then
+    /// `of_device`), and the marks are off.
+    #[test]
+    fn the_live_key_spec_is_the_one_the_capture_makes() {
+        use crate::gpu::native_frame::stagedecode::DeviceFacts;
+        assert!(crate::gpu::tune::set("write_marks", 1));
+        let live = store_key_facts();
+        let on = DeviceFacts::of_device();
+        // What the capture's two lines do (`replay_cli` and the whole-game tool's `device_for_keys`).
+        assert!(crate::gpu::tune::set("write_marks", 0));
+        let capture = DeviceFacts::of_device();
+        assert!(crate::gpu::tune::set("write_marks", 1));
+        assert_eq!(live, capture);
+        assert_eq!(store_key_facts(), capture, "the live spec does not depend on the switch");
+        // The fields are the process's own, as in the capture (the source wall left no write-back field in the spec).
+        assert_eq!((live.barycentric, live.max_push), (on.barycentric, on.max_push));
+    }
 
     #[test]
     fn a_refused_id_gives_its_name_and_an_unknown_id_stays_store_miss() {
@@ -382,12 +572,74 @@ mod tests {
         assert_eq!(named_miss(&refused, &id(5, true), refusal::STORE_SPEC_AMBIGUOUS), refusal::STORE_SPEC_AMBIGUOUS);
     }
 
+    /// The process's whole-form switch is one global: the tests that set it take turns.
+    static WHOLE_FORM: Mutex<()> = Mutex::new(());
+
+    /// A live open of a root whose list is the whole-game set's takes the whole set (the form of the draws' keys on, the load trusted
+    /// on the completion record); a per-save root turns it off; a root holding both is refused by name.
+    #[test]
+    fn a_live_open_of_a_root_named_whole_takes_the_whole_set() {
+        let _one = WHOLE_FORM.lock();
+        let root = std::env::temp_dir().join(format!("dsport-live-root-{}", std::process::id()));
+        let saves = root.join("saves");
+        std::fs::create_dir_all(&saves).unwrap();
+        let list = |name: &str| std::fs::write(saves.join(format!("{name}.keys")), "").unwrap();
+        list("whole");
+        assert_eq!(note_live_root(&root), Ok(true));
+        assert!(crate::gpu::native_frame::stagedecode::whole_rt());
+        list("title-97268901");
+        assert!(note_live_root(&root).unwrap_err().contains("whole-game list and 1 other"));
+        std::fs::remove_file(saves.join("whole.keys")).unwrap();
+        assert_eq!(note_live_root(&root), Ok(false));
+        assert!(!crate::gpu::native_frame::stagedecode::whole_rt());
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(note_live_root(&root), Ok(false), "a root with no saves folder is no whole set");
+    }
+
     /// Opening the whole-game set turns on the whole form of the draws' keys, and any per-save list turns it off.
     #[test]
     fn opening_the_whole_set_turns_the_whole_form_of_keys_on_and_a_per_save_list_off() {
+        let _one = WHOLE_FORM.lock();
         assert!(note_whole_set("whole"));
         assert!(crate::gpu::native_frame::stagedecode::whole_rt());
         assert!(!note_whole_set("title-97268901"));
         assert!(!crate::gpu::native_frame::stagedecode::whole_rt());
+    }
+
+    /// Not a check of the suite (needs the device and a store folder): the live store's load run OFF the game, so its phases have numbers
+    /// without a boot. `DS_LIVE_LOAD_STORE=<shared store root> cargo test ... live_store_load_phases_off_the_game -- --ignored --nocapture`.
+    /// It makes the shader-object device as the replay does, loads every graphics key and compute program of the store's key lists as
+    /// `open_live` does, prints each phase (`live_phases_line`, the line the boot prints), then loads every twelfth compute program on
+    /// one thread and all of them on the load threads, so the cost of one lowering and the gain of the threads are both numbers.
+    /// Nothing in the shipping path reads it; the store is read only.
+    #[test]
+    #[ignore = "reads the store named by DS_LIVE_LOAD_STORE and needs the device"]
+    fn live_store_load_phases_off_the_game() {
+        let root = PathBuf::from(std::env::var_os("DS_LIVE_LOAD_STORE").expect("DS_LIVE_LOAD_STORE names a shared store root"));
+        crate::gpu::native_pass::direct::device::enable_tool();
+        crate::gpu::vk::init().unwrap();
+        let c = crate::gpu::vk::ctx();
+        crate::gpu::native_pass::direct::store::tool::set_bindless_records(crate::gpu::native_pass::direct::store::shared::is_bindless_root(&root));
+        let t = std::time::Instant::now();
+        let (_store, keys) = NativeStore::load_shared_all(c, &root).unwrap();
+        let graphics_ms = t.elapsed().as_millis();
+        let (compute, report) = startup::load_shared_compute(c, &root, &keys, false).unwrap();
+        let total = t.elapsed().as_millis() as u64;
+        println!("{}", live_phases_line(total, &report));
+        println!("graphics half {graphics_ms} ms; compute half {} ms; {} compute programs loaded, {} failed", total as u128 - graphics_ms, report.loaded, report.failed.len());
+        drop(compute);
+        // One lowering's cost on one thread, over a twelfth of the programs; the threaded pass above is the whole set.
+        let mut few = keys.clone();
+        few.compute = keys.compute.iter().copied().step_by(12).collect();
+        // SAFETY of the test process: no other thread reads the variable while this runs.
+        unsafe { std::env::set_var("DS_LOAD_THREADS", "1") };
+        let (_one, one) = startup::load_shared_compute(c, &root, &few, false).unwrap();
+        let r = &one.records;
+        println!(
+            "one thread, {} of {} programs: records wall {} ms (read {} lowered again {} compared {} ms), objects wall {} ms (file {} recipe {} driver {} ms)",
+            one.loaded + one.failed.len(), keys.compute.len(), r.wall_us / 1000, r.read_us / 1000, r.lower_us / 1000, r.compare_us / 1000,
+            one.wall_us / 1000, one.binary_read_us / 1000, one.recipe_us / 1000, one.driver_us / 1000
+        );
+        assert!(report.loaded > 0);
     }
 }

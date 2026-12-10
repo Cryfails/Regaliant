@@ -493,6 +493,35 @@ fn recorded_image_writes_and_buffer_writes_share_one_order() {
     assert!(l.latest[&0x5000] > first && l.latest.len() == 2);
 }
 
+/// The live host's list of the surfaces a command fetched for writing or would have written (`ImageStore::track_writers`): nothing is
+/// listed unless asked for (a replay's ledger is as it was), a base repeats only after another, and one call's list is bounded.
+#[test]
+fn the_write_ledger_lists_the_bases_a_live_host_asked_for_only_when_tracking() {
+    let mut l = WriteLedger::default();
+    l.attempt(0x1000);
+    l.refuse_levels(0x2000, 0, 1, (0, 1));
+    assert!(l.fresh.iter().all(Vec::is_empty) && l.wrote.iter().all(Vec::is_empty), "off: nothing is listed");
+    l.track = true;
+    l.attempt(0x1000);
+    l.attempt(0x1000);
+    l.refuse_levels(0x2000, 0, 3, (0, 2));
+    l.refuse_levels(0x2000, 0, 0, (0, 1));
+    assert_eq!(l.fresh[0], vec![Span::whole(0x1000), Span { base: 0x2000, lo: 0, hi: 3, first: 0, count: 2 }, Span { base: 0x2000, lo: 0, hi: 0, first: 0, count: 1 }], "a fetch names the whole surface; a refused writer its levels and layers");
+    assert!(l.refused.contains(&(0x2000, 3, 1)), "the ledger's own rows are as before");
+    for b in 0..(ATTEMPTS_MAX as u64 + 10) {
+        l.attempt(0x10_0000 + b * 0x1000);
+    }
+    assert_eq!(l.fresh[0].len(), ATTEMPTS_MAX, "bounded");
+    // Another queue's call lists its own bases.
+    l.slot = 1;
+    l.attempt(0x9000);
+    assert_eq!(l.fresh[1], vec![Span::whole(0x9000)]);
+    // A recorded write is listed apart, with its levels and layers.
+    l.record_levels(0x2000, 1, 2, (0, 2));
+    assert_eq!(l.wrote[1], vec![Span { base: 0x2000, lo: 1, hi: 2, first: 0, count: 2 }]);
+    assert_eq!(l.fresh[0].len(), ATTEMPTS_MAX);
+}
+
 /// ISA Table 45 (Image Resource Definition), field `type` [127:124]: "0 = buf, 8 = 1d, 9 = 2d, 10 = 3d, 11 = cube, 12 = 1d-array,
 /// 13 = 2d-array, 14 = 2d-msaa, 15 = 2d-msaa-array. 1-7 are reserved." Type 0 is the buffer resource, read through the V# path, and 1 to 7
 /// have no meaning the guide gives: the image decode refuses each by name and makes no image for it (COVERAGE mem-0061 to mem-0068).

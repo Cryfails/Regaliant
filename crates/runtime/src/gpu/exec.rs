@@ -1132,16 +1132,27 @@ pub fn enabled() -> bool {
         if !wanted_on() {
             return false;
         }
+        super::native_frame::live::before_device();
         match super::vk::init() {
             Ok(()) => {
                 crate::info!("gpu: executing the GPU work on Vulkan");
                 super::reconv::check();
                 super::reconv::nan_check();
-                super::resident::init();
-                super::fe2::init();
-                super::resident::section_test_maybe();
-                super::resident::mixed_test_maybe();
-                super::resident::protect_test_maybe();
+                // (A native boot starts none of the old memory machinery: the live arena uses the game's memory in place,
+                // `native_frame::boot`.)
+                let resident_down = super::native_frame::boot::down(super::native_frame::boot::Old::Resident);
+                let fe2_down = super::native_frame::boot::down(super::native_frame::boot::Old::FrontEnd2);
+                if !resident_down {
+                    super::resident::init();
+                }
+                if !fe2_down {
+                    super::fe2::init();
+                }
+                if !resident_down {
+                    super::resident::section_test_maybe();
+                    super::resident::mixed_test_maybe();
+                    super::resident::protect_test_maybe();
+                }
                 true
             }
             Err(e) => {
@@ -1297,6 +1308,10 @@ fn backlog_census(oldest_open: u64, waiting: u64, now: std::time::Instant) {
 /// memory manager's lock only try them: `import_span` holds them while it
 /// takes that lock).
 pub(crate) fn imports_may_cover(base: u64, len: u64) -> bool {
+    // (The native frame's live windows too; none unless that engine is installed.)
+    if super::native_frame::live::windows_may_cover(base, len) {
+        return true;
+    }
     let end = base.saturating_add(len);
     // (Imports in progress too: the driver pins their pages before they are
     // listed.)

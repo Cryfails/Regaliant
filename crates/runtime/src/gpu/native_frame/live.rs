@@ -6004,6 +6004,7 @@ mod tests {
             bases_unknown: 0,
             num_instances: 1,
             predicated: false,
+            instance_ids: None,
         }
     }
 

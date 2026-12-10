@@ -524,3 +524,37 @@ fn r_probe() {
     std::fs::write(out.join("vgpr-extent-summary.txt"), &md).unwrap();
     println!("{md}");
 }
+
+/// `names_vgpr`: a register is named by a source, a destination or either half of a pair; one the program never names is not (the
+/// control: the same shape one register over). An M0-relative access names every register.
+#[test]
+fn names_vgpr_finds_each_operand_form_and_nothing_else() {
+    let names = |words: &[u32], reg: u32| {
+        let mut w = words.to_vec();
+        w.push(END);
+        let code = decode_program(&w).map_err(|_| "decode")?;
+        names_vgpr(&code, reg).map_err(|r| r.name)
+    };
+    // A source: `v_mov_b32 v1, v8` names v8, not v7 or v9.
+    let src = vop1("v_mov_b32", 1, v(8));
+    assert_eq!((names(&src, 8), names(&src, 7), names(&src, 9)), (Ok(true), Ok(false), Ok(false)));
+    // A destination.
+    let dst = vop1("v_mov_b32", 8, 128 + 5);
+    assert_eq!((names(&dst, 8), names(&dst, 1)), (Ok(true), Ok(false)));
+    // VSRC1 of a VOP2.
+    let vsrc1 = vop2("v_add_u32", 1, v(4), 8);
+    assert_eq!((names(&vsrc1, 8), names(&vsrc1, 4), names(&vsrc1, 1), names(&vsrc1, 5)), (Ok(true), Ok(true), Ok(true), Ok(false)));
+    // A 64-bit operand names both registers of its pair (v7 and v8), the 32-bit twin only its own.
+    let pair = vop3("v_add_f64", 2, [v(7), v(10), 0]);
+    assert_eq!((names(&pair, 7), names(&pair, 8), names(&pair, 9)), (Ok(true), Ok(true), Ok(false)));
+    // No instruction, and a program with only scalar encodings, names none.
+    assert_eq!(names(&[], 8), Ok(false));
+    // An M0-relative access reaches any register.
+    let rel = vop1("v_movrels_b32", 5, v(7));
+    assert_eq!((names(&rel, 8), names(&rel, 200)), (Ok(true), Ok(true)));
+    // A register past the file is never named.
+    assert_eq!(names(&src, 256), Ok(false));
+    // An operand the pass cannot size is its named refusal.
+    let unsized_form = vop3("v_interp_p1ll_f16", 1, [0, v(2), 0]);
+    assert!(names(&unsized_form, 8).is_err());
+}

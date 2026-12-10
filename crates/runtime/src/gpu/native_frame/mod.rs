@@ -356,6 +356,7 @@ fn render_name(n: &str, detail: u32) -> String {
             || n == name::REG_INDEX_UNMODELLED
             || n == name::LOAD_PACKET_LAYOUT_UNMODELLED
             || n == name::LOAD_PACKET_INDEX_UNMODELLED
+            || n == name::DRAW_MULTI_INSTANCED_LAYOUT
             || n == name::REG_BEYOND_FILE => format!("{n}:{d}"),
         d => format!("{n}{d}"),
     }
@@ -453,8 +454,10 @@ pub mod name {
     /// An INDIRECT_BUFFER with a field the walk does not carry out: the detail is 1 for a nonzero vmid (another address space), 2 for
     /// pre_resume (a buffer resumed after a preemption). The buffer is not followed.
     pub const INDIRECT_BUFFER_FIELD_UNMODELLED: &str = "indirect_buffer_field_unmodelled";
-    /// The private DRAW_INDEX_MULTI_INSTANCED packet: counted as a draw and handed to no consumer.
-    pub const DRAW_MULTI_INSTANCED_UNMODELLED: &str = "draw_multi_instanced_unmodelled";
+    /// A private DRAW_INDEX_MULTI_INSTANCED packet whose argument count is not the seven the title's library writes (count, index address
+    /// low and high, ids address low and high, instances, draw initiator): no field of another layout is defined, so the packet is counted
+    /// as a draw and handed to no consumer. The detail is the argument count.
+    pub const DRAW_MULTI_INSTANCED_LAYOUT: &str = "draw_multi_instanced_layout";
     /// A RELEASE_MEM int_sel of 5 or 6 (a conditional interrupt on a compare) or 7 (undefined): the interrupt is not sent. The detail is int_sel.
     pub const RELEASE_MEM_INT_SEL_UNMODELLED: &str = "release_mem_int_sel_unmodelled";
     /// A RELEASE_MEM whose event_index (dword 1 bits 11:8) is neither 5 (end_of_pipe) nor 6 (shader_done), the two PAL `ME_RELEASE_MEM_event_index_enum`

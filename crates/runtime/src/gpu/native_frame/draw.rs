@@ -203,6 +203,13 @@ pub mod refusal {
     pub const INDIRECT_ARGS_MISALIGNED: &str = "indirect_args_misaligned";
     /// The vertex stage's header names no readable start-instance slot decision.
     pub const INSTANCE_SLOT_UNREAD: &str = "instance_slot_unread";
+    /// A private multi-instanced draw (`CommandCtx::instance_ids`) that names an ids table, drawn, whose vertex program names no instance-id
+    /// VGPR (`FetchProof::names_instance_id`): the table is not read by it. A label on a drawn command.
+    pub const MULTI_INSTANCED_IDS_UNREAD: &str = "draw_multi_instanced_ids_unread";
+    /// A private multi-instanced draw that names an ids table whose vertex program names the instance-id VGPR (or whose code the stage
+    /// cannot say): drawn with the hardware's own instance ids 0 to instances - 1 (Vulkan `InstanceIndex`), the table not applied. A hole
+    /// on a drawn command: binding the table as the per-instance id buffer needs a form of the vertex program no store holds.
+    pub const MULTI_INSTANCED_IDS_UNBOUND: &str = "draw_multi_instanced_ids_unbound";
     /// A stage's shader object header is laid out after its code, but a word its registration or its record is made of (the
     /// SH register pairs, the specials, the semantic arrays) is not in the saved memory.
     pub const SHADER_HEADER_UNREAD: &str = "shader_header_unread";
@@ -407,19 +414,42 @@ pub struct StageIo {
 pub struct FetchProof {
     src: Option<(Arc<super::stagedecode::Code>, Arc<Translated>)>,
     done: Arc<Vec<std::sync::OnceLock<Result<rdna::analysis::FetchedBits, &'static str>>>>,
+    /// Whether the stage's code names the instance-id VGPR (`names_instance_id`), made on the first ask.
+    instance_id: Arc<std::sync::OnceLock<Result<bool, &'static str>>>,
 }
+
+/// The VGPR a vertex stage of the merged NGG form starts with the instance id in (RDNA 2 ISA, NGG vertex stage VGPR initialization:
+/// VGPR 5 vertex id, VGPR 8 instance id; the same fact `rdna::translate::mem::stage_inputs` and `fmtplan` hold).
+const INSTANCE_ID_VGPR: u32 = 8;
 
 impl FetchProof {
     /// The proof of the stage whose program is `code` and whose translation (and plan) is `tr`.
     pub fn of(code: Arc<super::stagedecode::Code>, tr: Arc<Translated>) -> FetchProof {
         let n = tr.plan.resources.len();
-        FetchProof { src: Some((code, tr)), done: Arc::new((0..n).map(|_| std::sync::OnceLock::new()).collect()) }
+        FetchProof { src: Some((code, tr)), done: Arc::new((0..n).map(|_| std::sync::OnceLock::new()).collect()), instance_id: Default::default() }
+    }
+
+    /// Whether the stage's code names the instance-id VGPR in any operand (`rdna::vgprs::names_vgpr`): a program that does not cannot read
+    /// the instance id the hardware starts it with, directly or as the index of an attribute fetch. Err: the stage has no code here, or an
+    /// operand cannot be sized (a named refusal). Made once per stage, on the first multi-instanced draw that asks; nothing otherwise.
+    pub fn names_instance_id(&self) -> Result<bool, &'static str> {
+        *self.instance_id.get_or_init(|| match &self.src {
+            Some((code, _)) => rdna::vgprs::names_vgpr(&code.insts, INSTANCE_ID_VGPR).map_err(|r| r.name),
+            None => Err(refusal::MULTI_INSTANCED_IDS_UNBOUND),
+        })
+    }
+
+    /// A proof that has said whether the stage names the instance id (a stage built by hand).
+    #[cfg(test)]
+    pub fn with_instance_id(self, v: Result<bool, &'static str>) -> FetchProof {
+        let _ = self.instance_id.set(v);
+        self
     }
 
     /// A proof already made, by plan resource (a stage built by hand).
     #[cfg(test)]
     pub fn settled(v: Vec<Result<rdna::analysis::FetchedBits, &'static str>>) -> FetchProof {
-        FetchProof { src: None, done: Arc::new(v.into_iter().map(|r| { let c = std::sync::OnceLock::new(); let _ = c.set(r); c }).collect()) }
+        FetchProof { src: None, done: Arc::new(v.into_iter().map(|r| { let c = std::sync::OnceLock::new(); let _ = c.set(r); c }).collect()), instance_id: Default::default() }
     }
 
     fn get(&self, res: usize) -> Result<rdna::analysis::FetchedBits, &'static str> {
@@ -3736,6 +3766,14 @@ impl DrawLane {
                 // when the draw was made once for each face (`Recorded::Split`).
                 if recorded != Recorded::Split && super::drawstate::depth_bias(regs, targets::ctx(regs, 0x28814), false, tgt.depth.map(|d| d.format)).is_ok_and(|b| b.2) {
                     notes.push(super::drawstate::refusal::DEPTH_BIAS_FACES);
+                }
+                // A private multi-instanced draw that names an ids table: drawn with the hardware's instance ids. A vertex program that
+                // names no instance-id VGPR never reads them (a label); one that does, or whose code is not known, has the hole.
+                if c.instance_ids.is_some_and(|ids| ids != 0) {
+                    notes.push(match pair.vertex.fetch.names_instance_id() {
+                        Ok(false) => refusal::MULTI_INSTANCED_IDS_UNREAD,
+                        _ => refusal::MULTI_INSTANCED_IDS_UNBOUND,
+                    });
                 }
                 Ok(Drawn { area: if notes.is_empty() { None } else { area_of(regs, &tgt, &facts, sel, indexed) }, notes })
             }

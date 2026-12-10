@@ -233,8 +233,8 @@ fn native_frame_every_opcode_class_is_counted() {
     assert_eq!(c.flips, 1);
     assert_eq!(rig.host.flips.load(std::sync::atomic::Ordering::Relaxed), 1);
     assert_eq!(c.packets, stream_packets(&stream));
-    // The private multi-instanced draw, which no consumer draws (`draw_multi_instanced_unmodelled`), and the one GPU clock stamp (`gpu_clock_unit_unproven`).
-    assert_eq!(named_skips(&rig), vec![("draw_multi_instanced_unmodelled".to_string(), 1), ("gpu_clock_unit_unproven".to_string(), 1)]);
+    // The one GPU clock stamp (`gpu_clock_unit_unproven`); the private multi-instanced draw has its seven arguments and is handed on (tests/multi_instanced.rs).
+    assert_eq!(named_skips(&rig), vec![("gpu_clock_unit_unproven".to_string(), 1)]);
     // Effects: the registers, the labels, the copy and the fill.
     assert_eq!(rig.reader.reg(Space::Ctx, 0x10), 0xAAAA);
     assert_eq!(rig.reader.reg(Space::Ctx, 0x11), 0xBBBB);
@@ -1920,13 +1920,14 @@ fn r12_a_set_register_packet_past_the_file_is_named_and_its_inside_part_is_writt
     assert!(inside.reader.skips.is_empty());
 }
 
-/// Rows pm4-413 / fix-65 (the private multi-instanced draw): counted as a draw and named, handed to no consumer.
+/// Rows pm4-413 / fix-65 (the private multi-instanced draw): counted as a draw; a packet of the six arguments an older library wrote has no
+/// defined initiator field and is named with its argument count, handed to no consumer (the full rule: tests/multi_instanced.rs).
 #[test]
-fn r12_the_private_multi_instanced_draw_is_counted_and_named() {
+fn r12_the_private_multi_instanced_draw_is_counted_and_a_short_one_is_named() {
     let mut rig = Rig::new();
     rig.run(&private(pop::DRAW_INDEX_MULTI_INSTANCED, &[4, 0, 0, 0, 0, 2]));
     assert_eq!((rig.counts().draws, rig.counts().draw_multi_instanced), (1, 1));
-    assert_eq!(named_skips(&rig), vec![("draw_multi_instanced_unmodelled".to_string(), 1)]);
+    assert_eq!(named_skips(&rig), vec![("draw_multi_instanced_layout:6".to_string(), 1)]);
 }
 
 /// Rows desc-63, desc-67, pm4-414 (LOD statistics): the private op names the unwritten counters when it has an address and only then.
@@ -2126,6 +2127,7 @@ fn r12_a_flip_queue_that_stays_full_is_refused_by_name_when_the_budget_is_spent(
 
 // Rule tests of the command processor packet forms and waits (owner G350 a): the cases are in tests/cp_forms.rs and tests/cp_rules.rs.
 mod cp_forms;
+mod multi_instanced;
 mod cp_rules;
 
 /// Round R13 (the register disposition table), through the reader: the registers a walk writes that the table names are counted in `reader.skips` once the

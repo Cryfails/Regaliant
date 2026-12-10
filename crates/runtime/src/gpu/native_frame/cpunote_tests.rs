@@ -625,8 +625,8 @@ fn label_forms() -> Vec<(&'static str, Vec<u32>, (u64, u64))> {
         ("dma_data copy, constant source and destination", dma(0, SRC, d, 16 | SAIC | DAIC), (d, 4)),
         ("dma_data fill, constant destination", dma(FILL, 0xAB, d, 64 | DAIC), (d, 4)),
         // A register source (PAL `src_addr_using_sas` 0 with `sas` 1: the source address is a register): its register file value is written; the
-        // register is one of the file's windows.
-        ("dma_data register source, constant destination", dma(0, REG_SRC, d, 16 | DAIC | SAS), (d, 4)),
+        // register is one of the file's windows. One dword: with the source incrementing (`saic` 0) more than one dword is refused by `refuse_form`.
+        ("dma_data register source, constant destination", dma(0, REG_SRC, d, 4 | DAIC | SAS), (d, 4)),
     ];
     // COPY_DATA of every source the executor runs (register 0, memory 1 and 2, immediate 5, the clock 9), 32 and 64 bits, to memory 1, 2, 5.
     for (name, src, src_v) in [("register", 0u32, REG_SRC), ("memory 1", 1, SRC), ("memory 2", 2, SRC), ("immediate", 5, 0x77), ("clock", 9, 0)] {

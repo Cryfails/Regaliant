@@ -92,9 +92,16 @@ pub mod refusal {
     /// A hole, not a refusal (`scissor_beyond_viewport`): the draw's scissor, clamped to the framebuffer, reaches outside the
     /// viewport rectangle, so the console's guard band may keep geometry there that Vulkan's clip volume removes.
     pub const SCISSOR_BEYOND_VIEWPORT: &str = "scissor_wider_than_viewport";
-    pub const VS_OUT_DISTANCE: &str = "vs_out_unsupported:clip_cull_distance";
-    pub const VS_OUT_LAYER: &str = "vs_out_unsupported:render_target_index";
-    pub const VS_OUT_VIEWPORT: &str = "vs_out_unsupported:viewport_index";
+    /// A census name, not a refusal: the pixel stage exports the alpha channel to the Z target (EXP target 8, EN bit 3), which no field of
+    /// the depth block reads (`gfx103.json` DB_SHADER_CONTROL has no alpha-to-mask-from-Z field; Mesa reads it on GFX11 only).
+    pub const MRTZ_ALPHA_IGNORED: &str = "mrtz_alpha_ignored";
+    /// The vertex stage's layer output (PA_CL_VS_OUT_CNTL.USE_VTX_RENDER_TARGET_INDX) with a target that has more than one array slice: the
+    /// engine renders one layer (`vs_out_outputs`).
+    pub const VS_OUT_LAYER_SLICES: &str = "vs_out_layer_target_slices";
+    /// The vertex stage's viewport index output (USE_VTX_VIEWPORT_INDX) with a viewport above zero programmed: the engine has one viewport.
+    pub const VS_OUT_VIEWPORT_PROGRAMMED: &str = "vs_out_viewport_index_programmed";
+    /// The edge flag (USE_VTX_EDGE_FLAG) with a polygon mode other than fill: the edge flag marks which edges the line and point modes draw.
+    pub const VS_OUT_EDGE_FLAG: &str = "vs_out_edge_flag_non_fill";
     pub const VS_OUT_KILL: &str = "vs_out_unsupported:kill_flag";
     pub const VS_OUT_RATE: &str = "vs_out_unsupported:shading_rate";
     pub const CLIPRECT_RULE: &str = "cliprect_rule_unmodeled";
@@ -803,11 +810,11 @@ pub fn line_width(word: u32, lines: bool) -> Result<u32, &'static str> {
 /// set (the field names are the register database's):
 /// * PA_SU_SC_MODE_CNTL PERSP_CORR_DIS (bit 20, no Vulkan state), VTX_WINDOW_OFFSET_ENABLE (bit 16) with a nonzero PA_SC_WINDOW_OFFSET (a
 ///   window offset moves the vertices and the window scissor);
-/// * PA_CL_VS_OUT_CNTL: a clip or cull distance (bits 0..15), the render target index, viewport index and kill flag outputs
-///   (bits 18..20), the shading rate (bit 28), the vertex point size for a point and the vertex line width for a line
-///   (bit 27): the translated stages write none of them (a position export other than the first is dropped), so a state that
-///   reads them would draw with the wrong value (the vertex point size, bit 16, only matters to a point, and points are
-///   `points`' refusal);
+/// * PA_CL_VS_OUT_CNTL: the kill flag output (bit 20), the shading rate (bit 28) and the vertex line width for a line
+///   (bit 27): the translated stages write none of them, so a state that reads them would draw with the wrong value. The clip and
+///   cull distances (bits 0..15), the render target index and viewport index (bits 18, 19) and the edge flag (17) are the
+///   translated stages' outputs (`rdna::translate::posexport`, `vs_out_outputs`); the vertex point size (bit 16) only matters to a
+///   point, and points are `points`' refusal;
 /// * VGT_STRMOUT_CONFIG (0x28B94) other than 0: stream output is not enabled on the device;
 /// * PA_SC_CLIPRECT_RULE (0x2820C) CLIP_RULE (bits 0..15) other than 0xFFFF: the clip rectangles (0x28210..) then clip, and
 ///   no Vulkan state does that (0xFFFF passes a pixel whichever rectangles it is in).
@@ -826,15 +833,43 @@ pub fn assembly(mode: u32, window_offset: u32, vs_out: u32, strmout: u32, clipre
         return Err(r::WINDOW_OFFSET);
     }
     let named = [
-        (0x0000_FFFF, r::VS_OUT_DISTANCE),
-        (1 << 18, r::VS_OUT_LAYER),
-        (1 << 19, r::VS_OUT_VIEWPORT),
         (1 << 20, r::VS_OUT_KILL),
         (1 << 28, r::VS_OUT_RATE),
         (if lines { 1 << 27 } else { 0 }, r::VS_OUT_LINE_WIDTH),
     ];
     match named.iter().find(|(m, _)| vs_out & m != 0) {
         Some((_, name)) => Err(name),
+        None => Ok(()),
+    }
+}
+
+/// What a draw gives the vertex stage's outputs after POS0 (`vs_out_outputs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VsOutDraw {
+    /// The polygon mode is fill (`PolygonMode::FILL`).
+    pub fill: bool,
+    /// Every attachment of the draw is one array slice (CB_COLORn_VIEW and DB_DEPTH_VIEW: SLICE_START equals SLICE_MAX): the engine
+    /// renders one layer, so the layer output of such a draw has one layer to name.
+    pub one_slice: bool,
+    /// The transform words of viewports 1 to 15 (PA_CL_VPORT_*SCALE/OFFSET) are all zero, never programmed: the engine has one viewport.
+    pub viewports_unset: bool,
+}
+
+/// The vertex stage's outputs the engine writes and the draw must give a place to land, each a named refusal where it does not:
+/// * USE_VTX_EDGE_FLAG (PA_CL_VS_OUT_CNTL bit 17): the edge flag marks the edges the line and point polygon modes draw (the register
+///   database's field name; Mesa `ac_nir_export_position` writes it for the hardware's own polygon mode handling). In fill mode no
+///   edge is drawn by it, so the flag is inert there and nothing is written; in any other mode it is not modeled;
+/// * USE_VTX_RENDER_TARGET_INDX (bit 18): the translated stage writes `Layer`, the array layer the primitive goes to. The Vulkan
+///   specification leaves a layer beyond the rendering's layer count undefined, and the engine renders one layer, so only a draw whose
+///   attachments are each one slice has the layer to write;
+/// * USE_VTX_VIEWPORT_INDX (bit 19): the stage writes `ViewportIndex`. The engine has one viewport (the transform of viewport 0), so
+///   the output is taken only while viewports 1 to 15 were never programmed (every transform word zero): a draw that uses them is
+///   refused, as a viewport index above 0 would otherwise pick a viewport this state does not have.
+pub fn vs_out_outputs(vs_out: u32, d: VsOutDraw) -> Result<(), &'static str> {
+    use refusal as r;
+    let named = [(1 << 17, d.fill, r::VS_OUT_EDGE_FLAG), (1 << 18, d.one_slice, r::VS_OUT_LAYER_SLICES), (1 << 19, d.viewports_unset, r::VS_OUT_VIEWPORT_PROGRAMMED)];
+    match named.iter().find(|(m, ok, _)| vs_out & m != 0 && !ok) {
+        Some((_, _, name)) => Err(name),
         None => Ok(()),
     }
 }
@@ -914,7 +949,7 @@ pub enum Kind {
     Free,
     /// The field is read only where another rule has already refused every value that makes it matter, so no value of the field
     /// is read: the user clip plane words behind PA_CL_CLIP_CNTL.UCP_ENA, the viewports above zero behind the vertex stage's
-    /// viewport index (`vs_out_unsupported:viewport_index`, and the device is brought up without `multiViewport`), the clip
+    /// viewport index (`vs_out_viewport_index_programmed`, and the device is brought up without `multiViewport`), the clip
     /// rectangles behind PA_SC_CLIPRECT_RULE (`cliprect_rule_unmodeled`), the line stipple behind
     /// PA_SC_MODE_CNTL_0.LINE_STIPPLE_ENABLE, the sample locations, centroid priorities and MSAA fields behind
     /// PA_SC_AA_CONFIG.MSAA_NUM_SAMPLES (`msaa_unsupported`: one sample per pixel), the conservative rasterization parameters
@@ -1061,7 +1096,7 @@ pub static FIELDS: &[Field] = &[
     f!(Kind::Is(1), Need::Always, "ctx-0557", "PA_CL_VTE_CNTL.VTX_W0_FMT", 0x28818, 1, 0x0, 10, 1),
     f!(Kind::Free, Need::Always, "ctx-0558", "PA_CL_VTE_CNTL.PERFCOUNTER_REF", 0x28818, 1, 0x0, 11, 1),
     // PA_CL_VS_OUT_CNTL
-    f!(Kind::Is(0), Need::Always, "ctx-0576", "PA_CL_VS_OUT_CNTL.USE_VTX_EDGE_FLAG", 0x2881C, 1, 0x0, 17, 1),
+    f!(Kind::Gated, Need::Always, "ctx-0576", "PA_CL_VS_OUT_CNTL.USE_VTX_EDGE_FLAG", 0x2881C, 1, 0x0, 17, 1),
     f!(Kind::Gated, Need::Always, "ctx-0580", "PA_CL_VS_OUT_CNTL.VS_OUT_MISC_VEC_ENA", 0x2881C, 1, 0x0, 21, 1),
     f!(Kind::Gated, Need::Always, "ctx-0581", "PA_CL_VS_OUT_CNTL.VS_OUT_CCDIST0_VEC_ENA", 0x2881C, 1, 0x0, 22, 1),
     f!(Kind::Gated, Need::Always, "ctx-0582", "PA_CL_VS_OUT_CNTL.VS_OUT_CCDIST1_VEC_ENA", 0x2881C, 1, 0x0, 23, 1),
@@ -1450,6 +1485,9 @@ pub fn raster_registers(regs: &Regs, lines: bool, points: bool) -> Result<(), &'
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A draw that gives every output a place: fill mode, one slice, viewports 1 to 15 never programmed.
+    const PLAIN: VsOutDraw = VsOutDraw { fill: true, one_slice: true, viewports_unset: true };
     use crate::gpu::native_frame::regs::Space;
     use vk::CompareOp as C;
     use vk::StencilOp as S;
@@ -1879,10 +1917,10 @@ mod tests {
         assert_eq!(ok(1 << 16, 5, 0, 0, 0xFFFF, false), Err(refusal::WINDOW_OFFSET));
         assert_eq!(ok(0, 5, 0, 0, 0xFFFF, false), Ok(()), "the offset moves nothing while the vertices ignore it");
         assert_eq!(ok(1 << 16, 0, 0, 0, 0xFFFF, false), Ok(()));
-        assert_eq!(ok(0, 0, 1, 0, 0xFFFF, false), Err(refusal::VS_OUT_DISTANCE));
-        assert_eq!(ok(0, 0, 1 << 15, 0, 0xFFFF, false), Err(refusal::VS_OUT_DISTANCE));
-        assert_eq!(ok(0, 0, 1 << 18, 0, 0xFFFF, false), Err(refusal::VS_OUT_LAYER));
-        assert_eq!(ok(0, 0, 1 << 19, 0, 0xFFFF, false), Err(refusal::VS_OUT_VIEWPORT));
+        // The clip and cull distances, the layer, the viewport index and the edge flag are the translated stages' outputs, no longer refused here.
+        for bit in [0, 15, 17, 18, 19] {
+            assert_eq!(ok(0, 0, 1 << bit, 0, 0xFFFF, false), Ok(()), "bit {bit}");
+        }
         assert_eq!(ok(0, 0, 1 << 20, 0, 0xFFFF, false), Err(refusal::VS_OUT_KILL));
         assert_eq!(ok(0, 0, 1 << 28, 0, 0xFFFF, false), Err(refusal::VS_OUT_RATE));
         // The vertex line width matters to a line only; the position-only misc enables (bits 21..24) to nothing.
@@ -2065,7 +2103,7 @@ mod tests {
         // A gated field is read by nothing while its gate is closed; here is what opens each gate.
         let ok = |mode, off, out, so, rule, lines| assembly(mode, off, out, so, rule, lines);
         // The viewports above zero are reached only through the vertex stage's viewport index.
-        assert_eq!(ok(0, 0, 1 << 19, 0, 0xFFFF, false), Err(refusal::VS_OUT_VIEWPORT));
+        assert_eq!(vs_out_outputs(1 << 19, VsOutDraw { viewports_unset: false, ..PLAIN }), Err(refusal::VS_OUT_VIEWPORT_PROGRAMMED));
         // The clip rectangles only through a clip rule other than pass-all.
         assert_eq!(ok(0, 0, 0, 0, 0xFFFE, false), Err(refusal::CLIPRECT_RULE));
         // The user clip plane words only through an enabled plane; the programmable near plane through its enable.
@@ -2237,7 +2275,8 @@ mod tests {
     fn viewports_above_zero_are_not_reached() {
         // The viewport index is the only way a draw reaches viewport 1..15: refused as an output of the vertex stage, so the
         // scissor, depth range and transform words of viewports 1..15 hold any value the draw does not read.
-        assert_eq!(assembly(0, 0, 1 << 19, 0, 0xFFFF, false), Err(refusal::VS_OUT_VIEWPORT));
+        assert_eq!(vs_out_outputs(1 << 19, VsOutDraw { viewports_unset: false, ..PLAIN }), Err(refusal::VS_OUT_VIEWPORT_PROGRAMMED));
+        assert_eq!(vs_out_outputs(1 << 19, PLAIN), Ok(()), "never programmed: the index has no other viewport to pick");
         let mut r = raster_baseline();
         for i in 1..16 {
             set(&mut r, 0x28250 + 8 * i, 0x1234_5678 ^ i);
@@ -2268,9 +2307,18 @@ mod tests {
     fn every_vs_out_bit_is_refused_alone() {
         let (tri, lines) = (false, true);
         for bit in 0..16 {
-            assert_eq!(assembly(0, 0, 1 << bit, 0, 0xFFFF, tri), Err(refusal::VS_OUT_DISTANCE), "clip or cull distance bit {bit}");
+            assert_eq!(assembly(0, 0, 1 << bit, 0, 0xFFFF, tri), Ok(()), "clip or cull distance bit {bit} is an output of the stage");
         }
-        for (bit, name) in [(18, refusal::VS_OUT_LAYER), (19, refusal::VS_OUT_VIEWPORT), (20, refusal::VS_OUT_KILL), (28, refusal::VS_OUT_RATE)] {
+        // The edge flag, layer and viewport index: an output where the draw gives it a place, a named refusal where not.
+        let (fill, one, unset) = (VsOutDraw { fill: false, ..PLAIN }, VsOutDraw { one_slice: false, ..PLAIN }, VsOutDraw { viewports_unset: false, ..PLAIN });
+        for (bit, bad, name) in [(17, fill, refusal::VS_OUT_EDGE_FLAG), (18, one, refusal::VS_OUT_LAYER_SLICES), (19, unset, refusal::VS_OUT_VIEWPORT_PROGRAMMED)] {
+            assert_eq!(vs_out_outputs(1 << bit, bad), Err(name), "bit {bit}");
+            assert_eq!(vs_out_outputs(1 << bit, PLAIN), Ok(()), "bit {bit}");
+            assert_eq!(vs_out_outputs(0x00EF_FFFF & !(1 << bit), bad), Ok(()), "every other bit with bit {bit}'s draw");
+        }
+        let none = VsOutDraw { fill: false, one_slice: false, viewports_unset: false };
+        assert_eq!(vs_out_outputs(0, none), Ok(()), "no output, nothing to place");
+        for (bit, name) in [(20, refusal::VS_OUT_KILL), (28, refusal::VS_OUT_RATE)] {
             assert_eq!(assembly(0, 0, 1 << bit, 0, 0xFFFF, tri), Err(name), "bit {bit}");
         }
         assert_eq!(assembly(0, 0, 1 << 27, 0, 0xFFFF, lines), Err(refusal::VS_OUT_LINE_WIDTH));
@@ -2280,14 +2328,14 @@ mod tests {
         let unit = (8 | (8 << 16), 8 | (8 << 16));
         assert_eq!(points(p, vk::PolygonMode::FILL, 1 << 16, unit.0, unit.1), Err(refusal::POINT_SIZE));
         assert_eq!(points(vk::PrimitiveTopology::TRIANGLE_LIST, vk::PolygonMode::FILL, 1 << 16, unit.0, unit.1), Ok(()));
-        // The edge flag and the geometry cut flag outputs are the table's; the misc, clip distance slot and side bus enables and
+        // The geometry cut flag output is the table's (the edge flag is `vs_out_outputs`' rule); the misc, clip distance slot and side bus enables and
         // the shading rate combiner bypasses are carried by the outputs above and read by nothing alone.
-        for bit in [17, 25] {
+        for bit in [25] {
             let mut r = raster_baseline();
             set(&mut r, 0x2881C, 1 << bit);
             assert!(raster_registers(&r, false, false).is_err(), "bit {bit}");
         }
-        for bit in [21, 22, 23, 24, 29, 30] {
+        for bit in [17, 21, 22, 23, 24, 29, 30] {
             let mut r = raster_baseline();
             set(&mut r, 0x2881C, 1 << bit);
             assert_eq!(raster_registers(&r, false, false), Ok(()), "bit {bit}");

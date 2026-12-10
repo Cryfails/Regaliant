@@ -7,7 +7,7 @@ use super::recipe::{self, Recipes};
 use crate::gpu::native_pass::direct::device::Device;
 use crate::gpu::native_pass::direct::store_id::{
     recorded_pixel_inputs, recorded_ps_input_controls, recorded_ps_input_raw_controls,
-    recorded_semantics, semantic_ps_input_controls,
+    recorded_semantics, recorded_vs_out, semantic_ps_input_controls,
 };
 use rdna::translate::MrtSpec;
 use crate::gpu::{spirv_code, trcache, vk as runtime_vk};
@@ -459,7 +459,7 @@ fn canonical_plain(mut program: Program) -> Result<Program, String> {
     // The one form of the vertex stage, whether or not its record names the stage's inputs (`stagedecode`).
     {
         let mut spec = program.vs.key_spec()?;
-        crate::gpu::native_frame::stagedecode::one_form_recorded_spec(&program.vs.code, &mut spec, true)?;
+        crate::gpu::native_frame::stagedecode::one_form_recorded_spec(&program.vs.code, &mut spec, true, recorded_vs_out(&program.vs.header))?;
         spec.out_semantics = out_semantics;
         program.vs.spec = spec.to_words();
     }
@@ -472,7 +472,7 @@ fn canonical_plain(mut program: Program) -> Result<Program, String> {
         if code.iter().any(|inst| inst.enc == rdna::Enc::Vintrp && inst.intrp_attr() as usize >= spec.ps_inputs.len()) {
             return Err(PIXEL_INPUT_CONTROL.into());
         }
-        crate::gpu::native_frame::stagedecode::one_form_recorded_spec(&stage.code, &mut spec, false)?;
+        crate::gpu::native_frame::stagedecode::one_form_recorded_spec(&stage.code, &mut spec, false, None)?;
         spec.early_tests = inputs.early_tests;
         spec.early_ok = false;
         // (The LOD feedback of the fixed layout is `one_form_recorded_spec`'s: `Spec::lod_stats` where the code and the device have it. The old

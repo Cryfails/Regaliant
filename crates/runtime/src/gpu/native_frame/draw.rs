@@ -399,6 +399,9 @@ pub struct StageIo {
     pub lod_forms: std::sync::Arc<[super::lodfeed::ResForm]>,
     /// Dword offset of the image tables' LOD information (`rdna::translate::lod_info_offset`).
     pub lod_info_at: usize,
+    /// The program exports the alpha channel to the Z target (`rdna::translate::mrtz_alpha`): the draw counts `mrtz_alpha_ignored`
+    /// (no depth-block field of this hardware reads it, `gfx103.json` `DB_SHADER_CONTROL`).
+    pub mrtz_alpha: bool,
 }
 
 /// What the stage's fetches of each of its image resources depend on (`StageIo::fetch`): from the stage's own code, made on the first
@@ -509,6 +512,7 @@ impl StageIo {
             lod_on: false,
             lod_forms: std::sync::Arc::from([]),
             lod_info_at: tr::lod_info_offset(plan) as usize,
+            mrtz_alpha: false,
         }
     }
 
@@ -605,6 +609,7 @@ impl StageIo {
                 std::sync::Arc::from([])
             },
             lod_info_at: tr::lod_info_offset(&tr.plan) as usize,
+            mrtz_alpha: tr::mrtz_alpha(insts),
         }
     }
 }
@@ -1547,6 +1552,13 @@ pub(in crate::gpu) fn state_of_faces(regs: &Regs, t: &Targets, facts: &DsFacts, 
     let lines = matches!(topology, vk::PrimitiveTopology::LINE_LIST | vk::PrimitiveTopology::LINE_STRIP) || polygon == vk::PolygonMode::LINE;
     ds::points(topology, polygon, ctx(regs, 0x2881C), ctx(regs, 0x28A00), ctx(regs, 0x28A04))?;
     ds::assembly(mode, ctx(regs, 0x28200), ctx(regs, 0x2881C), ctx(regs, 0x28B94), ctx(regs, 0x2820C), lines)?;
+    // The vertex stage's edge flag, layer and viewport index outputs (`posexport`): each needs the draw to give it a place. The engine renders
+    // one layer, so the attachments are each one slice; it has one viewport, so viewports 1 to 15 must never have been programmed (the six
+    // transform words of each, from PA_CL_VPORT_XSCALE_1 at 0x28444 + 0x18 * (n - 1) on, are zero; viewport 0's are `console`).
+    let one_slice = t.colors.iter().flatten().all(|c| c.slices.0 == c.slices.1)
+        && (t.depth.is_none() || super::images::depth_target_spec(regs).map_or(true, |d| d.slice_count <= 1));
+    let viewports_unset = (1..16u32).all(|n| (0..6u32).all(|k| ctx(regs, 0x2843C + 0x18 * n + 4 * k) == 0));
+    ds::vs_out_outputs(ctx(regs, 0x2881C), ds::VsOutDraw { fill: polygon == vk::PolygonMode::FILL, one_slice, viewports_unset })?;
     ds::shader_control(ctx(regs, 0x2880C))?;
     ds::raster_registers(regs, lines, topology == vk::PrimitiveTopology::POINT_LIST || polygon == vk::PolygonMode::POINT)?;
     let dctl = ctx(regs, 0x28800);
@@ -3732,6 +3744,11 @@ impl DrawLane {
                 if tgt.area().is_some_and(|a| super::drawstate::scissor_beyond_viewport(regs, a)) {
                     notes.push(super::drawstate::refusal::SCISSOR_BEYOND_VIEWPORT);
                 }
+                // The pixel stage exports the alpha channel to the Z target: no field of this hardware's depth block reads it, so the
+                // export is dropped (`rdna::translate::mrtz_alpha`); counted, not refused.
+                if pair.pixel.as_ref().is_some_and(|p| p.mrtz_alpha) {
+                    notes.push(super::drawstate::refusal::MRTZ_ALPHA_IGNORED);
+                }
                 // The depth bias of the two faces, when Vulkan's one state is the front face's (`drawstate::depth_bias`): not a hole
                 // when the draw was made once for each face (`Recorded::Split`).
                 if recorded != Recorded::Split && super::drawstate::depth_bias(regs, targets::ctx(regs, 0x28814), false, tgt.depth.map(|d| d.format)).is_ok_and(|b| b.2) {
@@ -4701,7 +4718,7 @@ impl DrawLane {
                 let layers = super::images::color_target_spec(regs, i as u32).map_or((0, 1), |t| (t.slice, t.slice_count));
                 // What the draw's geometry covers is proved only for a draw `coverproof` proved, over a slot it overwrites (no blend,
                 // every channel): the write is recorded as touching the layers and proves the proved rectangle of the view's first
-                // layer (a draw writes no other layer: VS_OUT_LAYER is refused). Else it proves none of their texels.
+                // layer (a draw writes no other layer: a layer output with a multi-slice target is refused, `VS_OUT_LAYER_SLICES`). Else it proves none of their texels.
                 mark_cover(&mut *cx.images, s.base, layers, proved.filter(|_| over.color[i]));
             }
         }

@@ -72,8 +72,9 @@ pub mod gs;
 mod mem;
 pub mod lodfeed;
 /// The merged wave info (s3) the NGG vertex stage starts with (`mem::stage_inputs`): the native cover proof reads the program's EXEC set-up from it.
-pub use mem::NGG_WAVE_INFO;
+pub use mem::{mrtz_alpha, NGG_WAVE_INFO};
 pub mod native;
+pub mod posexport;
 pub mod semantic;
 mod waveor;
 mod wlane;
@@ -892,6 +893,11 @@ pub struct Spec {
     /// the same module whatever it holds. None: no allocation (the old core's translations, tests): the relative index wraps at 256 as
     /// it always did. Part of the spec's words and hash only when set.
     pub vgprs: Option<crate::vgprs::Allocation>,
+    /// Vertex stage: the layout of the position exports after POS0 (`posexport`): PA_CL_VS_OUT_CNTL under `posexport::MASK`. The
+    /// exports to POS1 to POS3 land in the built-ins the word names (point size, layer, viewport index, clip and cull distances); None:
+    /// no layout is known and such an export is the named refusal `export_pos_channels_undefined`. A program that exports nothing after POS0
+    /// has None (`posexport::spec_word`), so its translation is the same for every word. Part of the spec's words and hash only when set.
+    pub vs_out: Option<u32>,
 }
 
 /// The guest page table of GPU-resolved chains (`Spec::gpu_loads`,
@@ -1077,6 +1083,10 @@ impl std::hash::Hash for Spec {
         if let Some(a) = self.vgprs {
             0x5647_5052u32.hash(state);
             a.hash(state);
+        }
+        if let Some(w) = self.vs_out {
+            0x5653_4F54u32.hash(state);
+            w.hash(state);
         }
         if let Some((t, tag)) = self.outlier {
             0x4F55_544Cu32.hash(state);
@@ -1976,8 +1986,16 @@ pub(crate) struct T<'a> {
     pub out_mrt_split: HashMap<u32, [(Word, Word); 3]>,
     /// The colour slots the program exports (`mrt_exports`) and their first Locations (`mrt_locations`).
     pub mrt_at: [u32; 8],
-    /// The stage's ClipDistance output (`Spec::clip_planes`).
+    /// The stage's ClipDistance output (`Spec::clip_planes` and the clip distances of `Spec::vs_out`).
     pub clip_var: Option<Word>,
+    /// The stage's CullDistance, PointSize, Layer and ViewportIndex outputs (`Spec::vs_out`, `posexport`), made at their first export.
+    pub cull_var: Option<Word>,
+    pub out_psize: Option<Word>,
+    pub out_layer: Option<Word>,
+    pub out_viewport: Option<Word>,
+    /// The outputs of `Spec::vs_out` an export wrote (`mem::Seen`): the end of the translation names one the layout enables and no
+    /// export wrote.
+    pub pos_seen: u32,
     pub out_depth: Option<Word>,
     /// The fragment's stencil reference (`FragStencilRefEXT`) and sample mask (`SampleMask`) outputs: an export to the Z target.
     pub out_stencil: Option<Word>,
@@ -3966,6 +3984,11 @@ pub fn translate_for_subgroup(code: &[Inst], plan: &Plan, spec: &Spec, subgroup_
         out_mrt_split: HashMap::default(),
         mrt_at: mrt_locations(&spec.mrt, mrt_exports(code)),
         clip_var: None,
+        cull_var: None,
+        out_psize: None,
+        out_layer: None,
+        out_viewport: None,
+        pos_seen: 0,
         out_depth: None,
         out_stencil: None,
         out_smask: None,
@@ -4828,6 +4851,8 @@ pub fn translate_for_subgroup(code: &[Inst], plan: &Plan, spec: &Spec, subgroup_
         }
     }
     ok(tr.b.end_function())?;
+    // An output the position layout enables that no export wrote is a named refusal (`posexport`).
+    posexport::finish(&mut tr);
 
     let model = match spec.stage {
         Stage::Vertex => ExecutionModel::Vertex,
@@ -6121,6 +6146,7 @@ impl Spec {
             vertex_input_limit,
             float_mode,
             vgprs,
+            vs_out,
         } = self;
         let flags = [
             *wave64,
@@ -6236,6 +6262,9 @@ impl Spec {
         }
         if let Some(a) = vgprs {
             w.push(format!("g{}.{}", a.small, a.large));
+        }
+        if let Some(v) = vs_out {
+            w.push(format!("v{v:x}"));
         }
         w.join(" ")
     }
@@ -6405,6 +6434,11 @@ impl Spec {
             vgprs = Some(crate::vgprs::Allocation { small: small.parse().ok()?, large: large.parse().ok()? });
             rest = t.next();
         }
+        let mut vs_out = None;
+        if let Some(w) = rest.and_then(|w| w.strip_prefix('v')) {
+            vs_out = Some(u32::from_str_radix(w, 16).ok()?);
+            rest = t.next();
+        }
         if rest.is_some() {
             return None;
         }
@@ -6468,6 +6502,7 @@ impl Spec {
             vertex_input_limit,
             float_mode,
             vgprs,
+            vs_out,
         })
     }
 }
@@ -7104,6 +7139,7 @@ mod tests {
             vertex_input_limit: None,
             float_mode: None,
             vgprs: None,
+            vs_out: None,
         }
     }
 
@@ -8425,7 +8461,7 @@ mod tests {
 
     /// The Z export (target 8) of a pixel stage: depth to FragDepth, the stencil to FragStencilRefEXT (capability StencilExportEXT),
     /// the sample mask to SampleMask; a compressed export takes the stencil from X[23:16] and the mask from Y[15:0] (Mesa
-    /// `ac_export_mrt_z`). The alpha channel and an invalid compressed EN stay warnings.
+    /// `ac_export_mrt_z`). The alpha channel is ignored (`mrtz_alpha` counts it); an invalid compressed EN stays a warning.
     #[test]
     fn mrtz_export_forms() {
         let run = |en: u32, compr: bool| {
@@ -8449,10 +8485,31 @@ mod tests {
         assert_eq!((d, s, m, cap, w.is_empty()), (0, 1, 0, true, true));
         let (d, s, m, cap, w) = run(0xF, true);
         assert_eq!((d, s, m, cap, w.is_empty()), (0, 1, 1, true, true));
-        let (_, _, _, _, w) = run(0x8, false);
-        assert!(w.iter().any(|x| x.contains("mrtz alpha export")), "{w:?}");
+        // The alpha channel has no consumer on this hardware: ignored, no warning (a draw counts it, `mrtz_alpha`). With every channel
+        // on, the depth, the stencil and the mask are exported and nothing else changes.
+        let (d, s, m, cap, w) = run(0x8, false);
+        assert_eq!((d, s, m, cap, w.is_empty()), (0, 0, 0, false, true), "{w:?}");
+        let (d, s, m, cap, w) = run(0xF, false);
+        assert_eq!((d, s, m, cap, w.is_empty()), (1, 1, 1, true, true), "{w:?}");
+        let (d4, s4, m4, cap4, _) = run(0x7, false);
+        assert_eq!((d, s, m, cap), (d4, s4, m4, cap4), "alpha adds nothing to the exports");
         let (_, _, _, _, w) = run(0x1, true);
         assert!(w.iter().any(|x| x.contains("mrtz compressed export with EN")), "{w:?}");
+    }
+
+    /// `mrtz_alpha`: the programs a draw counts `mrtz_alpha_ignored` for: an uncompressed export to the Z target that enables bit 0x8.
+    #[test]
+    fn mrtz_alpha_is_counted_for_an_uncompressed_z_export_with_the_alpha_channel() {
+        let alpha = |target: u32, en: u32, compr: bool| {
+            let words = [0xF800_0000 | (target << 4) | en | (u32::from(compr) << 10) | (1 << 11), 0x0302_0100, 0xBF81_0000];
+            mrtz_alpha(&crate::decode_program(&words).unwrap())
+        };
+        for en in 0..16u32 {
+            assert_eq!(alpha(8, en, false), en & 8 != 0, "EN {en:#x}");
+            // A compressed export has no alpha channel (its bit 3 is the second half of VSRC1), and another target is not the Z target.
+            assert!(!alpha(8, en, true), "compressed EN {en:#x}");
+            assert!(!alpha(0, en, false), "mrt0 EN {en:#x}");
+        }
     }
 
     /// The colour outputs (Location, Index, component type) of a pixel stage that exports slots 0, 1 and 2, under `mrt`: a form

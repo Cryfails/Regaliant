@@ -150,6 +150,7 @@ fn spec(resources: Vec<ResSpec>, by_address: bool, cs_rsrc2: u32) -> Spec {
         vertex_input_limit: None,
         float_mode: None,
         vgprs: None,
+        vs_out: None,
     }
 }
 

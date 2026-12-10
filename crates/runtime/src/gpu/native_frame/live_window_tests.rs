@@ -123,6 +123,7 @@ fn spec(resources: Vec<ResSpec>) -> Spec {
         vertex_input_limit: None,
         float_mode: None,
         vgprs: None,
+        vs_out: None,
     }
 }
 

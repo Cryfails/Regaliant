@@ -739,6 +739,7 @@ fn io(code_hash: u64, bindings: Vec<tr::Binding>, resources: Vec<Resolved>) -> S
         lod_on: false,
         lod_forms: std::sync::Arc::from([]),
         lod_info_at: 0,
+        mrtz_alpha: false,
     }
 }
 
@@ -2057,8 +2058,10 @@ fn what_the_registers_cannot_prove_refuses_by_name() {
     expect(&|r| set(r, 0x28810, (1 << 19) | 1), ds::refusal::CLIP_PLANES);
     // Stream output.
     expect(&|r| set(r, 0x28B94, 1), ds::refusal::STREAMOUT);
-    // A render target index output.
-    expect(&|r| set(r, 0x2881C, 1 << 18), ds::refusal::VS_OUT_LAYER);
+    // The edge flag with a polygon mode other than fill (the mode word's front type, bits 5..7: 1 = lines).
+    expect(&|r| { set(r, 0x2881C, 1 << 17); set(r, 0x28814, (1 << 3) | (1 << 5) | (1 << 8)); }, ds::refusal::VS_OUT_EDGE_FLAG);
+    // A viewport index output with a viewport above zero programmed.
+    expect(&|r| { set(r, 0x2881C, 1 << 19); set(r, 0x2843C + 0x18 * 3, 0x3F80_0000); }, ds::refusal::VS_OUT_VIEWPORT_PROGRAMMED);
 }
 
 #[test]

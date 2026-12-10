@@ -77,6 +77,9 @@ pub struct Ctx {
     /// (`store::reuse`). None: the creation chain held a structure this function does not know the size of, so no key can
     /// state the device and nothing is reused.
     pub device_digest: Option<Vec<u8>>,
+    /// What the vertex stage's outputs get from the device (`rdna::translate::posexport::Offer`): clip and cull distances, the layer and
+    /// the viewport index, with the limits. Reported features and limits only, enabled as the device offers them.
+    pub vs_out: rdna::translate::posexport::Offer,
     /// VK_EXT_calibrated_timestamps with the device and performance-counter
     /// time domains (`gpu::timeline`: GPU timestamps on the CPU clock).
     pub calibrated: Option<ash::ext::calibrated_timestamps::Device>,
@@ -1212,6 +1215,9 @@ fn init_inner() -> Result<(), String> {
             .fragment_stores_and_atomics(core.fragment_stores_and_atomics != 0)
             .multi_draw_indirect(core.multi_draw_indirect != 0)
             .sample_rate_shading(core.sample_rate_shading != 0)
+            // The vertex stage's clip and cull distances (`rdna::translate::posexport`, PA_CL_VS_OUT_CNTL).
+            .shader_clip_distance(core.shader_clip_distance != 0)
+            .shader_cull_distance(core.shader_cull_distance != 0)
             .sparse_binding(sparse_buffers)
             .sparse_residency_buffer(sparse_buffers);
         // Image tables are indexed per invocation (non-uniform indexing).
@@ -1232,6 +1238,22 @@ fn init_inner() -> Result<(), String> {
                 | bit(core.shader_int16 != 0, FloatFacts::INT16)
                 | bit(f12_supported.shader_int8 != 0, FloatFacts::INT8);
         }
+        // The vertex stage's layer and viewport index outputs are written with the `ShaderViewportIndexLayerEXT` capability (the modules are
+        // SPIR-V 1.3): the device offers both features and the extension (`posexport::Offer`).
+        let vpl_ok = f12_supported.shader_output_layer != 0 && f12_supported.shader_output_viewport_index != 0 && dev_has(c"VK_EXT_shader_viewport_index_layer");
+        if vpl_ok {
+            dexts.push(c"VK_EXT_shader_viewport_index_layer".as_ptr());
+        }
+        let vs_out_offer = rdna::translate::posexport::Offer {
+            clip_distance: core.shader_clip_distance != 0,
+            cull_distance: core.shader_cull_distance != 0,
+            output_layer: vpl_ok,
+            output_viewport_index: vpl_ok,
+            viewport_index_layer_ext: vpl_ok,
+            max_clip: props.limits.max_clip_distances,
+            max_cull: props.limits.max_cull_distances,
+            max_combined: props.limits.max_combined_clip_and_cull_distances,
+        };
         let draw_parameters = f11_supported.shader_draw_parameters != 0;
         let mut f11 = vk::PhysicalDeviceVulkan11Features::default().shader_draw_parameters(draw_parameters);
         let nonuniform = f12_supported.shader_sampled_image_array_non_uniform_indexing != 0;
@@ -1287,7 +1309,10 @@ fn init_inner() -> Result<(), String> {
             .shader_float16(f12_supported.shader_float16 != 0)
             .storage_buffer8_bit_access(true)
             .uniform_and_storage_buffer8_bit_access(true)
-            .shader_int8(true);
+            .shader_int8(true)
+            // The vertex stage's layer and viewport index outputs (`posexport`): with VK_EXT_shader_viewport_index_layer (below).
+            .shader_output_layer(vpl_ok)
+            .shader_output_viewport_index(vpl_ok);
         // Private data slots (Vulkan 1.3's privateData) where the device has them: NVIDIA's DLSS
         // library makes one at its start (the validation layer reported the feature missing,
         // 2026-11-11).
@@ -1543,6 +1568,7 @@ fn init_inner() -> Result<(), String> {
             subgroup32,
             compute_full32,
             device_digest,
+            vs_out: vs_out_offer,
         };
         crate::info!("Vulkan device: {} (queue family {qf}, validation {}; {driver_desc})", ctx.device_name, validation);
         if let Some(v) = gpu_compat() {

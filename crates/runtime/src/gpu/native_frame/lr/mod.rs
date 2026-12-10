@@ -7,5 +7,6 @@ pub(crate) mod count;
 pub(crate) mod shot;
 pub(crate) mod time;
 pub(crate) mod regfeed;
+pub(crate) mod hdrless;
 pub(crate) mod player;
 pub(crate) mod cli;

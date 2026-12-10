@@ -38,6 +38,7 @@
 use super::carry::{Carry, Env, GuestMem, STOP_CB_UNSAVED, STOP_GUEST_MEMORY, Stop, Written};
 use super::cli::Args;
 use super::count::{self, Snapshot};
+use super::hdrless::{self, FramePrograms};
 use super::host::ReplayHost;
 use super::regfeed;
 use super::shot::ShotSink;
@@ -45,6 +46,7 @@ use super::time::{self, Interval, Mark, Times};
 use crate::gpu::native_frame::file_host::{BLOCK_BYTES, HOLE_REGS_NOT_SAVED, Save};
 use crate::gpu::native_frame::issue::seam::hole::WAIT_WORD_UNFOUND;
 use crate::gpu::native_frame::live;
+use crate::gpu::native_frame::savedstore;
 use crate::gpu::native_frame::savefmt::CpuVer;
 use crate::gpu::native_frame::submit::{self, MAX_QUEUES, Spine};
 use crate::gpu::native_frame::trace::{self, Record};
@@ -663,6 +665,10 @@ struct LiveSteps<'a> {
     /// What the engine's work wrote in each frame played so far that a later frame follows.
     written: Vec<Written>,
     registered: BTreeSet<(u64, u64)>,
+    /// The eboot's own compute programs of the session (`hdrless`): the feed once the live store is open, and the frames' programs found
+    /// before it was (the first frame's, registered when the store has been built).
+    headerless: Option<hdrless::Feed>,
+    headerless_waiting: Vec<(usize, FramePrograms)>,
     /// The frame's feed and its CPU page versions, made before its clock starts.
     plan: FeedPlan,
     versions: Vec<CpuVer>,
@@ -683,6 +689,8 @@ impl<'a> LiveSteps<'a> {
             carry: None,
             written: Vec::new(),
             registered: BTreeSet::new(),
+            headerless: None,
+            headerless_waiting: Vec::new(),
             plan: FeedPlan::default(),
             versions: Vec::new(),
             interval: None,
@@ -705,9 +713,31 @@ impl<'a> LiveSteps<'a> {
 
     /// The programs frame `m` runs that no earlier frame registered, registered with the HLE's own call (the frame's memory is mapped now).
     fn register(&mut self, m: usize) -> Result<String, Failure> {
-        let found = regfeed::pre_pass(&self.save, m)?;
-        let fresh = new_pairs(&mut self.registered, &found);
-        Ok(format!("frame {m}: {}", regfeed::register_all(&fresh).line()))
+        let found = hdrless::pre_pass(&self.save, m)?;
+        let fresh = new_pairs(&mut self.registered, &found.pairs);
+        let mut line = format!("frame {m}: {}", regfeed::register_all(&fresh).line());
+        self.headerless_waiting.push((m, found));
+        line.push_str(&self.register_headerless()?);
+        Ok(line)
+    }
+
+    /// The headerless programs of the frames waiting (`hdrless`), registered once the live store is open and so holds the programs it was
+    /// built from registers with. A frame found before it is open waits, and its line comes with the next call after it. A program the
+    /// store does not hold stays `cs_pgm_unregistered`; one whose words changed to words the store does not hold stops the session.
+    fn register_headerless(&mut self) -> Result<String, Failure> {
+        if self.headerless.is_none() {
+            let Some(store) = savedstore::live_headerless_compute() else { return Ok(String::new()) };
+            self.headerless = Some(hdrless::Feed::new(store));
+        }
+        let feed = self.headerless.as_mut().expect("made above");
+        let mut out = String::new();
+        for (m, found) in std::mem::take(&mut self.headerless_waiting) {
+            let report = feed.feed(&found).map_err(|c| {
+                stop(hdrless::refusal::CODE_CHANGED, format!("frame {m}: the program at {:#x} was registered with words {:016x} and has {:016x} now, which the store does not hold", c.code, c.was, c.now))
+            })?;
+            out.push_str(&format!("; frame {m}: {}", report.line()));
+        }
+        Ok(out)
     }
 }
 
@@ -757,6 +787,11 @@ impl Steps for LiveSteps<'_> {
         super::super::set_flip_sink(sink.clone());
         self.sink = Some(sink);
         live::ensure_built()?;
+        // The store is open: the first frame's headerless programs, found before it was, are registered now.
+        let waited = self.register_headerless()?;
+        if let Some(text) = waited.strip_prefix("; ") {
+            lines.push(text.to_string());
+        }
         make_forms_wait()?;
         let spine = submit::global().map_err(|n| format!("the spine could not be made ({n})"))?;
         self.engine = Some(LiveEngine { spine, host: host.clone(), mem: SavedMem });

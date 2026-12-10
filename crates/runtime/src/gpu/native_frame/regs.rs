@@ -102,7 +102,7 @@ impl Regs {
             Some(slot) => {
                 *slot = value;
                 if regdisp::attn(space, index) {
-                    self.pending.note(space, index);
+                    self.pending.note(space, index, value);
                 }
                 #[cfg(test)]
                 self.mark_written(space, index);
@@ -176,8 +176,15 @@ impl Regs {
     /// for ordinary draws).
     pub fn clear_context(&mut self) {
         self.ctx.fill(0);
+        // The defaults are the clear state's own values, not writes of the game's stream: a refused register among them is named (as
+        // before), and a default that sets a bit only one register table defines is not counted as a layout write (`regdisp::layout`).
         for &(i, val) in context_defaults() {
-            self.set(Space::Ctx, i, val);
+            if let Some(slot) = self.ctx.get_mut(i as usize) {
+                *slot = val;
+                if regdisp::refused(Space::Ctx, i) {
+                    self.pending.note_refused(Space::Ctx, i);
+                }
+            }
         }
         #[cfg(test)]
         self.wstat.fill(0);

@@ -12,8 +12,10 @@
 //!   not a draw refusal: a draw still refuses only where a decode reads the register.
 //!
 //! Hot path: one bit test per register write against a 3,200 byte bitmap (`ATTN_*`, built at compile time from the table). A set bit means
-//! `Refused`. The cold path only counts the address in `Pending` (in `Regs`); `fold` moves the counts into the reader's `Skips` once per
-//! walked command buffer, never per write. No GPU cost and no per-draw cost.
+//! `Refused`, or a register the two public register tables describe differently (`layout`, owners G369 and G391). The cold path counts the
+//! address in `Pending` (in `Regs`) when the register is `Refused`, and when the written value sets a bit or enum value only one table
+//! defines (`register_layout_one_table:<address>`, a label, never a refusal and never a changed value); `fold` moves the counts into the
+//! reader's `Skips` once per walked command buffer, never per write. No GPU cost and no per-draw cost.
 //!
 //! Sources (primary text; the generator `Range::rows` field names the coverage list rows each run came from):
 //! - Mesa `src/amd/registers/gfx103.json` and `gfx10.json`: register names and fields (a name with no field list defines no meaning).
@@ -27,9 +29,14 @@
 //!   for Power`) and is 0 otherwise for the same shader binary, so the drawn result does not depend on it.
 //!
 //! Cost per register write: one shift and one test of a bit in a 64-bit word (measured in plan-R13.md: +0.29 ns per write, +0.113 ms per
-//! frame on the 383,839 writes of 1-1, none on the GPU).
+//! frame on the 383,839 writes of 1-1, none on the GPU). With the layout label (`layout`) the bit is set for 36% of the writes of 1-1, and each of
+//! those does one more load and test (`layout::trips`): see `layout.rs` for the measured cost.
 
+pub mod layout;
+mod layout_table;
 mod table;
+#[cfg(test)]
+mod layout_tests;
 #[cfg(test)]
 mod rows;
 #[cfg(test)]
@@ -149,10 +156,31 @@ const fn build_bits<const W: usize>(ranges: &[Range]) -> [u64; W] {
     out
 }
 
+/// `refused` plus a bit for every register that has a layout entry.
+const fn with_layout<const W: usize>(mut bits: [u64; W], space: Space) -> [u64; W] {
+    let mut i = 0;
+    while i < W * 64 {
+        if layout::has_entry(space, i) {
+            bits[i >> 6] |= 1u64 << (i & 63);
+        }
+        i += 1;
+    }
+    bits
+}
+
+const REFUSED_CTX_BITS: [u64; CTX_DWORDS / 64] = build_bits::<{ CTX_DWORDS / 64 }>(table::CTX);
+const REFUSED_SH_BITS: [u64; SH_DWORDS / 64] = build_bits::<{ SH_DWORDS / 64 }>(table::SH);
+const REFUSED_UC_BITS: [u64; UC_DWORDS / 64] = build_bits::<{ UC_DWORDS / 64 }>(table::UC);
+
 /// One bit per dword of each file (context 1 KiB, SH 128 B, UCONFIG 2 KiB): set where the table says `Refused`.
-pub static ATTN_CTX: [u64; CTX_DWORDS / 64] = build_bits::<{ CTX_DWORDS / 64 }>(table::CTX);
-pub static ATTN_SH: [u64; SH_DWORDS / 64] = build_bits::<{ SH_DWORDS / 64 }>(table::SH);
-pub static ATTN_UC: [u64; UC_DWORDS / 64] = build_bits::<{ UC_DWORDS / 64 }>(table::UC);
+pub static REFUSED_CTX: [u64; CTX_DWORDS / 64] = REFUSED_CTX_BITS;
+pub static REFUSED_SH: [u64; SH_DWORDS / 64] = REFUSED_SH_BITS;
+pub static REFUSED_UC: [u64; UC_DWORDS / 64] = REFUSED_UC_BITS;
+
+/// The attention bitmaps: set where the table says `Refused` or the register has a layout entry (`layout`).
+pub static ATTN_CTX: [u64; CTX_DWORDS / 64] = with_layout(REFUSED_CTX_BITS, Space::Ctx);
+pub static ATTN_SH: [u64; SH_DWORDS / 64] = with_layout(REFUSED_SH_BITS, Space::Sh);
+pub static ATTN_UC: [u64; UC_DWORDS / 64] = with_layout(REFUSED_UC_BITS, Space::Uc);
 
 #[inline(always)]
 const fn bit(bits: &[u64], index: usize) -> bool {
@@ -170,10 +198,26 @@ pub fn bits(space: Space) -> &'static [u64] {
     }
 }
 
-/// The hot-path test: is register `index` of `space` one the table names on write? One bit test.
+/// The refused-only bitmap of a window.
+#[inline(always)]
+pub fn refused_bits(space: Space) -> &'static [u64] {
+    match space {
+        Space::Ctx => &REFUSED_CTX,
+        Space::Sh => &REFUSED_SH,
+        Space::Uc => &REFUSED_UC,
+    }
+}
+
+/// The hot-path test: is register `index` of `space` one the table names on write, or one whose layout the two tables differ on? One bit test.
 #[inline(always)]
 pub fn attn(space: Space, index: u32) -> bool {
     bit(bits(space), index as usize)
+}
+
+/// Is register `index` of `space` `Refused` in the table?
+#[inline(always)]
+pub fn refused(space: Space, index: u32) -> bool {
+    bit(refused_bits(space), index as usize)
 }
 
 pub const fn base(space: Space) -> u32 {
@@ -245,25 +289,54 @@ pub const BEYOND_FILE_PAIR_DETAIL: u32 = 4;
 #[derive(Clone, Default, Debug)]
 pub struct Pending {
     map: HashMap<u32, u32>,
+    /// Writes that set a bit or enum value only one of the two register tables defines (`layout`): byte address -> count.
+    layout: HashMap<u32, u32>,
+}
+
+fn bump(m: &mut HashMap<u32, u32>, addr: u32) {
+    let c = m.entry(addr).or_insert(0);
+    *c = c.saturating_add(1);
 }
 
 impl Pending {
-    /// Counts one write to register `index` of `space` (called only when its bit is set).
+    /// Counts one write of `value` to register `index` of `space` (called only when its attention bit is set): by its class when the
+    /// register is `Refused`, and as `register_layout_one_table` when the value sets a bit or enum value only one table defines (or the
+    /// offset is in one table only). The value is never changed. The common case, a layout register written with a value that sets no such bit,
+    /// is one load and one test (`layout::trips`) and returns without a call.
+    #[inline(always)]
+    pub fn note(&mut self, space: Space, index: u32, value: u32) {
+        if layout::trips(space, index, value) | refused(space, index) {
+            self.note_slow(space, index, value);
+        }
+    }
+
     #[cold]
     #[inline(never)]
-    pub fn note(&mut self, space: Space, index: u32) {
-        let c = self.map.entry(base(space) + 4 * index).or_insert(0);
-        *c = c.saturating_add(1);
+    fn note_slow(&mut self, space: Space, index: u32, value: u32) {
+        if refused(space, index) {
+            bump(&mut self.map, base(space) + 4 * index);
+        }
+        if layout::flags(space, index, value) != 0 {
+            bump(&mut self.layout, base(space) + 4 * index);
+        }
+    }
+
+    /// Counts one write to a `Refused` register without a value (the seed pass: a seeded value is not a write of the game's stream).
+    #[cold]
+    #[inline(never)]
+    pub fn note_refused(&mut self, space: Space, index: u32) {
+        bump(&mut self.map, base(space) + 4 * index);
     }
 
     pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
+        self.map.is_empty() && self.layout.is_empty()
     }
 }
 
-/// Moves the pending counts into `skips` as `<class>_<address>` lines. Once per walked command buffer, never per write.
+/// Moves the pending counts into `skips` as `<class>_<address>` and `register_layout_one_table:<address>` lines. Once per walked command
+/// buffer, never per write.
 pub fn fold(pending: &mut Pending, skips: &mut Skips) {
-    if pending.map.is_empty() {
+    if pending.is_empty() {
         return;
     }
     for (addr, n) in pending.map.drain() {
@@ -271,11 +344,15 @@ pub fn fold(pending: &mut Pending, skips: &mut Skips) {
             *skips.map.entry((name_of(class, addr), NO_DETAIL)).or_insert(0) += u64::from(n);
         }
     }
+    for (addr, n) in pending.layout.drain() {
+        *skips.map.entry((layout::layout_name(addr), NO_DETAIL)).or_insert(0) += u64::from(n);
+    }
 }
 
-/// Is `name` a census line of this table (`<class>_0x<address>` of one of the in-file classes)?
+/// Is `name` a census line of this table (`<class>_0x<address>` of one of the in-file classes, or `register_layout_one_table:0x<address>`)?
 pub fn is_census_name(name: &str) -> bool {
     Class::IN_FILE.iter().any(|c| name.strip_prefix(c.name()).is_some_and(|rest| rest.starts_with("_0x")))
+        || name.strip_prefix(layout::NAME_PREFIX).is_some_and(|rest| rest.starts_with("0x"))
 }
 
 /// How many writes the skips hold for `class` (any address).
@@ -306,7 +383,7 @@ pub fn apply_pairs(regs: &mut Regs, space: Space, n: usize, pair: impl Fn(usize)
             Some(slot) => {
                 *slot = v;
                 if bit(bits, index) {
-                    pending.note(space, index as u32);
+                    pending.note(space, index as u32, v);
                 }
             }
             None => beyond += 1,
@@ -325,7 +402,7 @@ pub fn seed_pass(regs: &mut Regs) {
             Space::Sh => &regs.sh,
             Space::Uc => &regs.uc,
         };
-        let bits = bits(space);
+        let bits = refused_bits(space);
         let mut found = Vec::new();
         for (w, &word) in bits.iter().enumerate() {
             let mut m = word;
@@ -338,7 +415,7 @@ pub fn seed_pass(regs: &mut Regs) {
             }
         }
         for i in found {
-            regs.pending.note(space, i);
+            regs.pending.note_refused(space, i);
         }
     }
 }

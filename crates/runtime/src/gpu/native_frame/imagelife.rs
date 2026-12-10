@@ -34,7 +34,7 @@
 //! another layout. A queue's repeated use of an image inside one batch costs no device work beyond `image_step`'s own. The counters
 //! are plain adds under the lock or relaxed atomics on events that are not per use.
 
-use super::issue::barrier::{ImgState, ImgStep, Watch, image_step, watch_of, writes};
+use super::issue::barrier::{DepthLocations, Held as Locations, ImgState, ImgStep, Retake, Seen, Watch, image_step, watch_of, writes};
 use super::issue::seam::Use;
 use super::live::CmdOps;
 use super::submit::MAX_QUEUES;
@@ -202,6 +202,12 @@ struct State {
     ops: Vec<Option<Arc<dyn CmdOps>>>,
     /// Image uses entered (the carried ones included).
     uses: u64,
+    /// The sample locations each depth image was last rendered under (`ImageLife::set_locations`): its layout transitions, whichever queue records
+    /// them, chain them (the replay recorder's book, `issue/barrier.rs`). Empty in every frame of one-sample images and standard locations.
+    locs: DepthLocations,
+    /// The images used before that were just rendered under other locations (`Some(now)`, None: the standard ones): the next use takes each again from
+    /// UNDEFINED with them (`Retake`), once, before its own transition.
+    retake: HashMap<vk::Image, Option<Locations>>,
 }
 
 /// What the `NFRAME LIVE` row says of images across queues. The recorder adds to these on events that are not per use.
@@ -291,6 +297,19 @@ impl ImageLife {
         }
     }
 
+    /// The depth `image` is now rendered under sample locations `locations` of `samples` fragments (`msaa::locations_to_set`; None: the standard ones),
+    /// as the draw lane tells the recorder before the image's use (`Recorder::image_locations`): the book of the replay recorder, `DepthLocations`, with
+    /// its semantics: standard after custom retakes the image without a structure and every later transition chains none, custom chains them on every
+    /// later transition, the same locations again change nothing. An image no queue has used has no layout to take it from: its first transition carries
+    /// them. Cost: one lock and one hash lookup per multisampled rendering instance; never asked for a one-sample draw.
+    pub fn set_locations(&self, image: vk::Image, samples: u32, locations: Option<(bool, [u8; 32])>) {
+        let mut st = self.st.lock();
+        let Seen::Now(now) = st.locs.set(image, locations.map(|(grid2, packed)| (samples, grid2, packed))) else { return };
+        if st.born.contains(&image) {
+            st.retake.insert(image, now);
+        }
+    }
+
     /// Queue `slot`'s open batch (it signals `value` when it closes) uses `image` as `u`. Ok: the image is claimed and the barrier the
     /// use needs before it, if any. Err: another queue's use of it is not covered (see `Need`); nothing is claimed. The check and
     /// the claim are one step under one lock.
@@ -313,7 +332,21 @@ impl ImageLife {
             None if st.born.contains(&image) => Some(ImgState { layout: home_of(aspect), last: None }),
             None => None,
         };
-        let (step, after) = image_step(prior, u, aspect);
+        let (mut step, after) = image_step(prior, u, aspect);
+        // A depth image rendered under custom sample locations says which in its transition, and one just rendered under other locations is taken
+        // again first (`Retake`); with no such image anywhere both are one emptiness check each.
+        if let (false, Some(s)) = (st.locs.is_empty(), step.as_mut()) {
+            s.locations = st.locs.of(image, aspect);
+        }
+        if !st.retake.is_empty() {
+            if let (Some(now), Some(p)) = (st.retake.remove(&image), prior) {
+                let then_step = step.is_some();
+                let mut s = step.unwrap_or(ImgStep { old: p.layout, new: p.layout, after_write: false, locations: None, retake: None });
+                s.locations = st.locs.of(image, aspect);
+                s.retake = Some(Retake { locations: now, then_step });
+                step = Some(s);
+            }
+        }
         // The marks change only when the old or the new layout is one a descriptor a shader wrote may not name.
         if prior.is_some_and(|p| watch_of(aspect, p.layout) != Watch::None) || watch_of(aspect, after.layout) != Watch::None {
             st.marks[slot].note(image, aspect, after.layout);
@@ -344,10 +377,11 @@ impl ImageLife {
             let mut st = self.st.lock();
             let held = std::mem::take(&mut st.held[slot]);
             st.marks[slot].clear();
+            let locs = &st.locs;
             let list: Vec<(vk::Image, vk::ImageAspectFlags, ImgStep)> = held
                 .into_iter()
                 .filter(|(_, h)| h.state.layout != home_of(h.aspect))
-                .map(|(image, h)| (image, h.aspect, ImgStep { old: h.state.layout, new: home_of(h.aspect), after_write: true }))
+                .map(|(image, h)| (image, h.aspect, ImgStep { old: h.state.layout, new: home_of(h.aspect), after_write: true, locations: locs.of(image, h.aspect), retake: None }))
                 .collect();
             (list, st.ops[slot].clone())
         };
@@ -404,13 +438,14 @@ impl ImageLife {
             return Vec::new();
         }
         let mut st = self.st.lock();
+        let st = &mut *st;
         let mut out = Vec::with_capacity(moves.len());
         for (image, aspect, new) in moves {
             let Some(h) = st.held[slot].get_mut(&image) else { continue };
             if h.state.layout == new {
                 continue;
             }
-            out.push((image, aspect, ImgStep { old: h.state.layout, new, after_write: true }));
+            out.push((image, aspect, ImgStep { old: h.state.layout, new, after_write: true, locations: st.locs.of(image, aspect), retake: None }));
             h.state = ImgState { layout: new, last: Some(Use::Write) };
             st.marks[slot].note(image, aspect, new);
         }
@@ -445,6 +480,8 @@ impl ImageLife {
     pub fn retire(&self, image: vk::Image) -> [u64; MAX_QUEUES] {
         let mut st = self.st.lock();
         st.born.remove(&image);
+        st.locs.forget(image);
+        st.retake.remove(&image);
         st.last.remove(&image).unwrap_or_default().value
     }
 
@@ -842,5 +879,153 @@ mod tests {
             }
         }
         assert!(sites >= 10, "found {sites} image_use sites");
+    }
+
+    // ---- depth sample locations: the live queues' transitions chain them as the replay recorder's do (`set_locations`, `ImgStep::locations`, `Retake`) ----
+
+    use super::super::issue::barrier::step_barriers;
+    use vk::ImageLayout as L;
+
+    /// Custom locations as the draw lane tells them (`Recorder::image_locations`), and the same as the book holds them for 4 samples.
+    fn custom(seed: u8) -> Option<(bool, [u8; 32])> {
+        let mut packed = [0u8; 32];
+        packed[0] = seed;
+        Some((false, packed))
+    }
+
+    fn held(seed: u8) -> Option<Locations> {
+        custom(seed).map(|(grid2, packed)| (4, grid2, packed))
+    }
+
+    /// Every barrier a step records, as (old, new, locations): what the device calls make of it.
+    fn seq(s: Option<ImgStep>) -> Vec<(L, L, Option<Locations>)> {
+        s.into_iter().flat_map(step_barriers).map(|(o, n, _, l)| (o, n, l)).collect()
+    }
+
+    /// Records the steps a batch's end returns home with.
+    struct Cap(Mutex<Vec<(vk::Image, ImgStep)>>);
+
+    impl CmdOps for Cap {
+        fn barrier_all(&self, _cb: vk::CommandBuffer) {}
+        fn barrier_cp(&self, _cb: vk::CommandBuffer) {}
+        fn image_barrier(&self, _cb: vk::CommandBuffer, i: vk::Image, _a: vk::ImageAspectFlags, s: ImgStep) {
+            self.0.lock().push((i, s));
+        }
+        fn update_buffer(&self, _cb: vk::CommandBuffer, _b: vk::Buffer, _o: u64, _d: &[u8]) {}
+        fn copy_buffer(&self, _cb: vk::CommandBuffer, _s: vk::Buffer, _d: vk::Buffer, _so: u64, _do: u64, _n: u64) {}
+        fn fill_buffer(&self, _cb: vk::CommandBuffer, _b: vk::Buffer, _o: u64, _s: u64, _v: u32) {}
+    }
+
+    const ATTACH: L = L::DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    const READ: L = L::DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+    const DW: Use = Use::Depth { write: true };
+
+    /// Custom after standard, and standard after custom, on an image a command has used (Vulkan, VK_EXT_sample_locations: a transition says the locations
+    /// the image was last rendered with; a change takes it again from UNDEFINED, once): the retake comes at the next use, the same locations again change
+    /// nothing, and the transitions after the standard ones name none.
+    #[test]
+    fn a_change_of_depth_sample_locations_retakes_the_image_once_at_its_next_use_in_both_orders() {
+        let life = ImageLife::new();
+        let d = img(40);
+        assert_eq!(seq(go(&life, 0, d, DEPTH, DW, 1)), [(L::UNDEFINED, ATTACH, None)], "first use: no locations anywhere");
+        // Standard locations of a multisampled draw, nothing held: the same.
+        life.set_locations(d, 4, None);
+        assert_eq!(seq(go(&life, 0, d, DEPTH, DW, 1)), Vec::new());
+        // Custom after standard: the image is taken again in the layout it is in, with them (the use itself needs no barrier).
+        life.set_locations(d, 4, custom(0x13));
+        let s = go(&life, 0, d, DEPTH, DW, 1).expect("the retake");
+        assert_eq!(s.retake, Some(Retake { locations: held(0x13), then_step: false }));
+        assert_eq!(seq(Some(s)), [(L::UNDEFINED, ATTACH, held(0x13))]);
+        assert_eq!(seq(go(&life, 0, d, DEPTH, DW, 1)), Vec::new(), "once");
+        // The same locations again: nothing.
+        life.set_locations(d, 4, custom(0x13));
+        assert_eq!(seq(go(&life, 0, d, DEPTH, DW, 1)), Vec::new());
+        // Every later transition of the image chains them: a read.
+        assert_eq!(seq(go(&life, 0, d, DEPTH, Use::Read, 1)), [(ATTACH, READ, held(0x13))]);
+        // Standard after custom: retaken without a structure, and the transitions after it name none.
+        life.set_locations(d, 4, None);
+        assert_eq!(seq(go(&life, 0, d, DEPTH, Use::Read, 1)), [(L::UNDEFINED, READ, None)]);
+        assert_eq!(seq(go(&life, 0, d, DEPTH, DW, 1)), [(READ, ATTACH, None)]);
+        // Other custom locations replace the earlier ones, with the use's own transition after the retake.
+        life.set_locations(d, 4, custom(0x13));
+        assert_eq!(seq(go(&life, 0, d, DEPTH, Use::Read, 1)), [(L::UNDEFINED, ATTACH, held(0x13)), (ATTACH, READ, held(0x13))]);
+        life.set_locations(d, 4, custom(0x24));
+        let s = go(&life, 0, d, DEPTH, DW, 1).unwrap();
+        assert_eq!(s.retake.map(|r| r.then_step), Some(true));
+        assert_eq!(seq(Some(s)), [(L::UNDEFINED, READ, held(0x24)), (READ, ATTACH, held(0x24))]);
+        // The same words under another sample count are other locations.
+        life.set_locations(d, 8, custom(0x24));
+        assert_eq!(seq(go(&life, 0, d, DEPTH, DW, 1)), [(L::UNDEFINED, ATTACH, Some((8, false, held(0x24).unwrap().2)))]);
+    }
+
+    /// The batch's end and the move before a command through a descriptor a shader wrote are transitions of the image too: they chain what it was last
+    /// rendered under, and after standard locations nothing.
+    #[test]
+    fn the_home_return_and_the_descriptor_move_chain_the_depth_images_locations() {
+        let life = ImageLife::new();
+        let (d, e) = (img(41), img(42));
+        let cap = Arc::new(Cap(Mutex::new(Vec::new())));
+        life.attach(0, cap.clone());
+        go(&life, 0, d, DEPTH, DW, 1);
+        go(&life, 0, e, DEPTH, DW, 1);
+        life.set_locations(d, 4, custom(0x31));
+        go(&life, 0, d, DEPTH, DW, 1);
+        let reach = Table { color: vec![], storage: vec![], depth: vec![d] };
+        let moves = life.take_moves(0, false, &reach);
+        assert_eq!(moves.len(), 1);
+        assert_eq!(seq(moves.first().map(|m| m.2)), [(ATTACH, READ, held(0x31))], "the move");
+        // Home return: d is home already (the move), e is not and was never rendered under custom ones.
+        assert_eq!(life.close_batch(0, vk::CommandBuffer::from_raw(1)), 1);
+        assert_eq!(cap.0.lock().iter().map(|(i, s)| (*i, s.locations)).collect::<Vec<_>>(), [(e, None)], "an image of standard locations: as it was");
+        // A batch that leaves the custom image out of home returns it with the locations; one that left it after standard ones, without.
+        cap.0.lock().clear();
+        go(&life, 0, d, DEPTH, DW, 2);
+        assert_eq!(life.close_batch(0, vk::CommandBuffer::from_raw(2)), 1);
+        assert_eq!(cap.0.lock().iter().map(|(i, s)| (*i, s.locations)).collect::<Vec<_>>(), [(d, held(0x31))]);
+        cap.0.lock().clear();
+        life.set_locations(d, 4, None);
+        go(&life, 0, d, DEPTH, DW, 3);
+        assert_eq!(life.close_batch(0, vk::CommandBuffer::from_raw(3)), 1);
+        assert_eq!(cap.0.lock().iter().map(|(i, s)| (*i, s.locations)).collect::<Vec<_>>(), [(d, None)]);
+    }
+
+    /// An image no queue has used has no layout to take again: its first transition carries the locations, and nothing is retaken. A colour image, a
+    /// one-sample image (never asked) and an image of standard locations only are what they were.
+    #[test]
+    fn a_new_depth_image_carries_the_locations_in_its_first_transition_and_other_images_are_unchanged() {
+        let life = ImageLife::new();
+        let (d, c, plain) = (img(43), img(44), img(45));
+        life.set_locations(d, 4, custom(0x55));
+        let s = go(&life, 0, d, DEPTH, DW, 1).unwrap();
+        assert_eq!((s.retake, seq(Some(s))), (None, vec![(L::UNDEFINED, ATTACH, held(0x55))]));
+        // The colour aspect of a handle the book holds chains nothing (the structure is for a depth aspect).
+        let s = go(&life, 0, d, COLOR, Use::Read, 1);
+        assert!(s.is_none_or(|s| s.locations.is_none()));
+        // Colour and a depth image never asked: the steps of the replay's `image_step`, nothing more.
+        let s = go(&life, 0, c, COLOR, Use::Color, 1).unwrap();
+        assert_eq!(s, ImgStep { old: L::UNDEFINED, new: L::COLOR_ATTACHMENT_OPTIMAL, after_write: false, locations: None, retake: None });
+        for _ in 0..2 {
+            life.set_locations(plain, 4, None); // standard locations of a multisampled draw: the book holds nothing for it
+        }
+        let s = go(&life, 0, plain, DEPTH, DW, 1).unwrap();
+        assert_eq!(s, ImgStep { old: L::UNDEFINED, new: ATTACH, after_write: false, locations: None, retake: None });
+        assert_eq!(go(&life, 0, plain, DEPTH, DW, 1), None);
+        assert!(!life.st.lock().locs.is_empty() && life.st.lock().retake.is_empty());
+    }
+
+    /// An image handle made again is a new image: the book forgets the locations and a pending retake with it (`retire`).
+    #[test]
+    fn a_retired_images_locations_are_forgotten_with_it() {
+        let life = ImageLife::new();
+        let d = img(46);
+        go(&life, 0, d, DEPTH, DW, 1);
+        life.set_locations(d, 4, custom(0x66));
+        assert!(!life.st.lock().retake.is_empty());
+        life.retire(d);
+        {
+            let st = life.st.lock();
+            assert!(st.locs.is_empty() && st.retake.is_empty());
+        }
+        assert_eq!(seq(go(&life, 1, d, DEPTH, DW, 1)), [(L::UNDEFINED, ATTACH, None)]);
     }
 }

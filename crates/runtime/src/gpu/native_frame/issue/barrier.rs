@@ -241,6 +241,21 @@ pub struct ImgStep {
     pub new: vk::ImageLayout,
     /// An earlier write must be visible to this use.
     pub after_write: bool,
+    /// The sample locations the depth image was last rendered under (`DepthLocations::of`): chained to this transition's barrier. None: the standard
+    /// locations, a one-sample or colour image, an image never rendered under custom ones (nothing is chained: the barrier is what it was).
+    pub locations: Option<Held>,
+    /// The image was just rendered under other locations than before (`Retake`): the barrier that takes it again comes first.
+    pub retake: Option<Retake>,
+}
+
+/// A change of an image's sample locations (`DepthLocations::set` said `Seen::Now`): the image is taken again from UNDEFINED in the layout it is in, with
+/// the new locations (none for the standard ones), before its use (Vulkan, VK_EXT_sample_locations: the contents were made under the old ones; a game that
+/// changes locations clears the depth first).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Retake {
+    pub locations: Option<Held>,
+    /// The use has a barrier of its own after this one (the step's `old` to `new`); false: the use needs only this one and the step is no change.
+    pub then_step: bool,
 }
 
 /// The step an image takes for use `u`, and its state after it.
@@ -257,7 +272,7 @@ pub fn image_step(state: Option<ImgState>, u: Use, aspect: vk::ImageAspectFlags)
             _ => false,
         };
     let hazard = st.last.is_some() && (after_write || writes(u));
-    let step = if st.layout != new || (hazard && !same_target) { Some(ImgStep { old: st.layout, new, after_write }) } else { None };
+    let step = if st.layout != new || (hazard && !same_target) { Some(ImgStep { old: st.layout, new, after_write, locations: None, retake: None }) } else { None };
     (step, after)
 }
 
@@ -348,7 +363,7 @@ impl Watched {
 }
 
 /// The sample locations a depth image was last rendered under: (samples per pixel, 2x2 grid, the hardware's words), as `msaa::locations_to_set` gives them.
-type Held = (u32, bool, [u8; 32]);
+pub type Held = (u32, bool, [u8; 32]);
 
 /// What a depth image's layout transitions say about its sample locations (Vulkan, VK_EXT_sample_locations, `VkSampleLocationsInfoEXT`: the structure can
 /// "specify the set of sample locations an image subresource has been last rendered with" in a layout transition of a depth image made with
@@ -356,13 +371,13 @@ type Held = (u32, bool, [u8; 32]);
 /// (which a transition names by chaining nothing). Pure bookkeeping; one hash lookup of an image per depth barrier, and nothing is stored for a
 /// one-sample image or one only ever rendered under the standard locations, so their barriers are what they were.
 #[derive(Default)]
-struct DepthLocations {
+pub struct DepthLocations {
     held: HashMap<vk::Image, Held>,
 }
 
 /// What a draw's locations did to the image's book.
 #[derive(Debug, PartialEq, Eq)]
-enum Seen {
+pub enum Seen {
     /// The image was last rendered under these already (or under the standard ones, as it still is).
     Same,
     /// The image is now rendered under these (`Some`) or under the standard locations (`None`) and was not: its contents were made under others.
@@ -371,7 +386,7 @@ enum Seen {
 
 impl DepthLocations {
     /// The draw renders `image` under `now` (None: the standard locations, which the structure never names).
-    fn set(&mut self, image: vk::Image, now: Option<Held>) -> Seen {
+    pub fn set(&mut self, image: vk::Image, now: Option<Held>) -> Seen {
         match now {
             Some(new) if self.held.get(&image) == Some(&new) => Seen::Same,
             Some(new) => {
@@ -383,8 +398,18 @@ impl DepthLocations {
         }
     }
 
+    /// The image is gone (destroyed, or its handle made again for another image): nothing is held for it.
+    pub fn forget(&mut self, image: vk::Image) {
+        self.held.remove(&image);
+    }
+
+    /// No image is held under custom locations (every frame of one-sample images or standard locations): `of` finds nothing without a lookup.
+    pub fn is_empty(&self) -> bool {
+        self.held.is_empty()
+    }
+
     /// The locations a layout transition of the `aspect` of `image` carries: only a depth aspect, only an image rendered under custom locations.
-    fn of(&self, image: vk::Image, aspect: vk::ImageAspectFlags) -> Option<Held> {
+    pub fn of(&self, image: vk::Image, aspect: vk::ImageAspectFlags) -> Option<Held> {
         if self.held.is_empty() || !aspect.contains(vk::ImageAspectFlags::DEPTH) {
             return None;
         }
@@ -393,7 +418,7 @@ impl DepthLocations {
 }
 
 /// The words of a `VkSampleLocationsInfoEXT` of `Held`, kept alive beside the barrier that chains it.
-struct LocChain {
+pub struct LocChain {
     locs: [vk::SampleLocationEXT; 32],
     count: usize,
     samples: u32,
@@ -401,16 +426,58 @@ struct LocChain {
 }
 
 impl LocChain {
-    fn new((samples, grid2, packed): Held) -> Self {
+    pub fn new((samples, grid2, packed): Held) -> Self {
         let (locs, count) = msaa::vulkan_locations(samples, grid2, &packed);
         LocChain { locs, count, samples, grid: if grid2 { 2 } else { 1 } }
     }
 
-    fn info(&self) -> vk::SampleLocationsInfoEXT<'_> {
+    pub fn info(&self) -> vk::SampleLocationsInfoEXT<'_> {
         vk::SampleLocationsInfoEXT::default()
             .sample_locations_per_pixel(vk::SampleCountFlags::from_raw(self.samples))
             .sample_location_grid_size(vk::Extent2D { width: self.grid, height: self.grid })
             .sample_locations(&self.locs[..self.count])
+    }
+}
+
+/// One image memory barrier for the whole of `image`'s `aspect`, with the sample locations it was last rendered under chained when it has any
+/// (`VkSampleLocationsInfoEXT`, VK_EXT_sample_locations). The one place a depth image's transition is recorded: the replay recorder's uses and retakes
+/// and the live queues' steps (`record_step`) all come here. `after_write`: an earlier write must be visible (source access MEMORY_WRITE).
+/// Cost: one barrier call; the chained structure is built on the stack only when `locations` is Some.
+pub fn record_image_barrier(cb: vk::CommandBuffer, image: vk::Image, aspect: vk::ImageAspectFlags, old: vk::ImageLayout, new: vk::ImageLayout, after_write: bool, locations: Option<Held>) {
+    let src_access = if after_write { vk::AccessFlags2::MEMORY_WRITE } else { vk::AccessFlags2::empty() };
+    let chain = locations.map(LocChain::new);
+    let mut info = chain.as_ref().map(LocChain::info);
+    let mut b = vk::ImageMemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+        .src_access_mask(src_access)
+        .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+        .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
+        .old_layout(old)
+        .new_layout(new)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(image)
+        .subresource_range(vk::ImageSubresourceRange { aspect_mask: aspect, base_mip_level: 0, level_count: vk::REMAINING_MIP_LEVELS, base_array_layer: 0, layer_count: vk::REMAINING_ARRAY_LAYERS });
+    if let Some(info) = info.as_mut() {
+        b = b.push_next(info);
+    }
+    let ib = [b];
+    unsafe { ctx().device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&ib)) };
+}
+
+/// The barriers a step records, in order, as (old, new, after_write, locations): the retake first when the image was just rendered under other locations
+/// (UNDEFINED to the layout it is in, with the new ones), then the step's own transition unless the retake stands for it. The same sequence the replay
+/// recorder records for `Recorder::image_locations` followed by `Recorder::image_use`.
+pub fn step_barriers(s: ImgStep) -> impl Iterator<Item = (vk::ImageLayout, vk::ImageLayout, bool, Option<Held>)> {
+    let retake = s.retake.map(|r| (vk::ImageLayout::UNDEFINED, s.old, true, r.locations));
+    let own = if s.retake.is_none_or(|r| r.then_step) { Some((s.old, s.new, s.after_write, s.locations)) } else { None };
+    retake.into_iter().chain(own)
+}
+
+/// Records a step of `image` (see `step_barriers`): one barrier call each.
+pub fn record_step(cb: vk::CommandBuffer, image: vk::Image, aspect: vk::ImageAspectFlags, s: ImgStep) {
+    for (old, new, after_write, locations) in step_barriers(s) {
+        record_image_barrier(cb, image, aspect, old, new, after_write, locations);
     }
 }
 
@@ -1026,27 +1093,8 @@ impl Recorder for VkRecorder {
         // An image in a layout a descriptor a shader wrote may not name is watched (see `sync_unbounded_images`).
         self.watched.note(image, aspect, after.layout);
         let Some(s) = step else { return };
-        let c = ctx();
-        let (src_access, src_stage) = if s.after_write { (vk::AccessFlags2::MEMORY_WRITE, vk::PipelineStageFlags2::ALL_COMMANDS) } else { (vk::AccessFlags2::empty(), vk::PipelineStageFlags2::ALL_COMMANDS) };
         // A depth image rendered under sample locations says which in the transition (`image_locations`); every other image's barrier is as it was.
-        let chain = self.locs.of(image, aspect).map(LocChain::new);
-        let mut info = chain.as_ref().map(LocChain::info);
-        let mut b = vk::ImageMemoryBarrier2::default()
-            .src_stage_mask(src_stage)
-            .src_access_mask(src_access)
-            .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-            .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
-            .old_layout(s.old)
-            .new_layout(s.new)
-            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .image(image)
-            .subresource_range(vk::ImageSubresourceRange { aspect_mask: aspect, base_mip_level: 0, level_count: vk::REMAINING_MIP_LEVELS, base_array_layer: 0, layer_count: vk::REMAINING_ARRAY_LAYERS });
-        if let Some(info) = info.as_mut() {
-            b = b.push_next(info);
-        }
-        let ib = [b];
-        unsafe { c.device.cmd_pipeline_barrier2(self.cmd, &vk::DependencyInfo::default().image_memory_barriers(&ib)) };
+        record_image_barrier(self.cmd, image, aspect, s.old, s.new, s.after_write, self.locs.of(image, aspect));
     }
 
     fn image_locations(&mut self, image: vk::Image, aspect: vk::ImageAspectFlags, samples: u32, locations: Option<(bool, [u8; 32])>) {
@@ -1059,25 +1107,7 @@ impl Recorder for VkRecorder {
         // it from: its first transition carries them.
         let Some(layout) = self.images.get(&image).map(|s| s.layout).filter(|l| *l != vk::ImageLayout::UNDEFINED) else { return };
         self.begin();
-        let c = ctx();
-        let chain = now.map(LocChain::new);
-        let mut info = chain.as_ref().map(LocChain::info);
-        let mut b = vk::ImageMemoryBarrier2::default()
-            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-            .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
-            .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-            .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
-            .old_layout(vk::ImageLayout::UNDEFINED)
-            .new_layout(layout)
-            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .image(image)
-            .subresource_range(vk::ImageSubresourceRange { aspect_mask: aspect, base_mip_level: 0, level_count: vk::REMAINING_MIP_LEVELS, base_array_layer: 0, layer_count: vk::REMAINING_ARRAY_LAYERS });
-        if let Some(info) = info.as_mut() {
-            b = b.push_next(info);
-        }
-        let ib = [b];
-        unsafe { c.device.cmd_pipeline_barrier2(self.cmd, &vk::DependencyInfo::default().image_memory_barriers(&ib)) };
+        record_image_barrier(self.cmd, image, aspect, vk::ImageLayout::UNDEFINED, layout, true, now);
     }
 
     fn cp_write(&mut self, dst: BufRef, words: &[u32]) -> Result<(), &'static str> {
@@ -1346,7 +1376,7 @@ mod tests {
         let (s, st) = image_step(None, Use::TransferDst, ds);
         assert_eq!(s.map(|x| x.new), Some(vk::ImageLayout::TRANSFER_DST_OPTIMAL));
         let (s, st) = image_step(Some(st), Use::Read, ds);
-        assert_eq!(s, Some(ImgStep { old: vk::ImageLayout::TRANSFER_DST_OPTIMAL, new: vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL, after_write: true }));
+        assert_eq!(s, Some(ImgStep { old: vk::ImageLayout::TRANSFER_DST_OPTIMAL, new: vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL, after_write: true, locations: None, retake: None }));
         let (s, st) = image_step(Some(st), Use::Depth { write: false }, ds);
         assert_eq!(s, None);
         let (s, _) = image_step(Some(st), Use::Read, ds);
@@ -1358,19 +1388,19 @@ mod tests {
         const C: vk::ImageAspectFlags = vk::ImageAspectFlags::COLOR;
         // First use as a transfer destination: the move out of UNDEFINED, no earlier write to wait for.
         let (s, st) = image_step(None, Use::TransferDst, C);
-        assert_eq!(s, Some(ImgStep { old: vk::ImageLayout::UNDEFINED, new: vk::ImageLayout::TRANSFER_DST_OPTIMAL, after_write: false }));
+        assert_eq!(s, Some(ImgStep { old: vk::ImageLayout::UNDEFINED, new: vk::ImageLayout::TRANSFER_DST_OPTIMAL, after_write: false, locations: None, retake: None }));
         // Then sampled: the upload is a write the read waits for.
         let (s, st) = image_step(Some(st), Use::Read, C);
-        assert_eq!(s, Some(ImgStep { old: vk::ImageLayout::TRANSFER_DST_OPTIMAL, new: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, after_write: true }));
+        assert_eq!(s, Some(ImgStep { old: vk::ImageLayout::TRANSFER_DST_OPTIMAL, new: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, after_write: true, locations: None, retake: None }));
         // Sampled again: nothing.
         let (s, st) = image_step(Some(st), Use::Read, C);
         assert_eq!(s, None);
         // A storage write after reads: layout change, no write to see.
         let (s, st) = image_step(Some(st), Use::Write, C);
-        assert_eq!(s, Some(ImgStep { old: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, new: vk::ImageLayout::GENERAL, after_write: false }));
+        assert_eq!(s, Some(ImgStep { old: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, new: vk::ImageLayout::GENERAL, after_write: false, locations: None, retake: None }));
         // A second storage write in the same layout still waits for the first.
         let (s, st) = image_step(Some(st), Use::Write, C);
-        assert_eq!(s, Some(ImgStep { old: vk::ImageLayout::GENERAL, new: vk::ImageLayout::GENERAL, after_write: true }));
+        assert_eq!(s, Some(ImgStep { old: vk::ImageLayout::GENERAL, new: vk::ImageLayout::GENERAL, after_write: true, locations: None, retake: None }));
         // Storage write then colour target: a layout change that waits.
         let (s, _) = image_step(Some(st), Use::Color, C);
         assert_eq!(s.map(|x| x.after_write), Some(true));

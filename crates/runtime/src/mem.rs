@@ -998,6 +998,21 @@ pub fn mapped(a: u64, len: u64) -> bool {
     true
 }
 
+/// `mapped` that never waits: false when the map's lock is held by another thread (the caller treats that as "not known"). For the
+/// research hooks of `heapprobe` (ring mode), which run inside the guest's own allocator calls and must not queue behind a map change.
+pub fn mapped_try(a: u64, len: u64) -> bool {
+    let Some(st) = MEM.try_lock() else { return false };
+    let end = a.saturating_add(len.max(1));
+    let mut p = a;
+    while p < end {
+        match st.find(p) {
+            Some(v) if v.kind != VmaKind::Reserved && v.prot != 0 => p = v.end(),
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// Whether the mapping table holds [a, a+len) in mappings whose host pages
 /// are committed and readable (`win_prot` not PAGE_NOACCESS): what
 /// `os_readable` asks the operating system, from the table (bulk readers
@@ -3935,6 +3950,10 @@ pub fn kernel_io<T>(what: &dyn Fn() -> String, base: u64, len: u64, into_guest: 
             crate::gpu::fe2::trace_event(p, &format!("kernel I/O over it begins (try {tries}, into guest {into_guest}): {} ({base:#x}+{len:#x})", what()));
         }
         let r = op();
+        if into_guest {
+            // The probe's ledger of what the port's own read code filled (off: one cached bool read).
+            crate::gpu::native_frame::wwprobe::note_port_write(base, len);
+        }
         if let Some(p) = traced {
             crate::gpu::fe2::trace_event(p, &format!("kernel I/O over it ended (try {tries}): {}", if r.is_ok() { "ok".to_string() } else { format!("{:?}", r.as_ref().err().and_then(|e| e.raw_os_error())) }));
         }
@@ -4365,6 +4384,12 @@ fn section_split(v: &Vma, at: u64, why: usize) {
 }
 
 impl MemState {
+    /// An empty map (tests of the memory trail).
+    #[cfg(test)]
+    pub fn for_test() -> MemState {
+        MemState { vmas: BTreeMap::new(), dmem: BTreeMap::new(), flexible_used: 0, internal_cursor: INTERNAL_BASE }
+    }
+
     /// Finds a free, aligned range of `size` bytes at or above `hint`.
     pub fn find_free(&self, hint: u64, size: u64, align: u64, limit: u64) -> Option<u64> {
         let align = align.max(PAGE);
@@ -4432,6 +4457,7 @@ impl MemState {
     /// `unmap_range`; `why` names the cause of view splits (diagnostics).
     fn unmap_range_for(&mut self, start: u64, end: u64, why: usize) {
         trace_map("unmap", start, end, format_args!(""));
+        crate::memtrail::engine(self, "drop", start, end, format_args!("(split cause {why})"), false);
         note_unmap(self, "unmap", start, end);
         rg_clear(start, end);
         let observed_generation = bump_gen(start, end);
@@ -4491,6 +4517,7 @@ impl MemState {
         if addr < GUEST_BASE || addr + size > GUEST_END || size == 0 {
             return Err(MemError::Invalid);
         }
+        crate::memtrail::engine(self, "add", addr, addr + size, format_args!("{kind:?} prot {prot:#x} phys {phys:#x} type {mtype} '{name}'"), false);
         let existing = self.overlapping(addr, addr + size);
         // (A window other memory of the process held at the start is never mapped over: its
         // window cannot be made, `mixed_make`; the review of 2026-11-25 night.)
@@ -4625,6 +4652,7 @@ impl MemState {
 
     pub fn protect(&mut self, start: u64, end: u64, prot: u32) -> Result<(), MemError> {
         trace_map("protect", start, end, format_args!("prot {prot:#x}"));
+        crate::memtrail::engine(self, "protect", start, end, format_args!("prot {prot:#x}"), false);
         if prot & 7 == 0 {
             note_unmap(self, "protect none", start, end);
         }
@@ -4664,6 +4692,7 @@ impl MemState {
         if cand + len > end_limit {
             return None;
         }
+        crate::memtrail::engine(self, "dmem alloc", cand, cand + len, format_args!("type {mtype} align {align:#x}"), true);
         self.dmem.insert(cand, DmemBlock { size: len, mtype });
         if crate::sections::on() || (mixed() && crate::sections::ready()) {
             crate::sections::dmem_allocated(cand, len);
@@ -4676,6 +4705,7 @@ impl MemState {
 
     pub fn dmem_release(&mut self, start: u64, len: u64) {
         let end = start + len;
+        crate::memtrail::engine(self, "dmem release", start, end, format_args!(""), true);
         let observe = obs::history(obs::group::RESOURCES);
         let keys: Vec<u64> = self.dmem.range(..end).filter(|(s, b)| **s + b.size > start).map(|(s, _)| *s).collect();
         for s in keys {

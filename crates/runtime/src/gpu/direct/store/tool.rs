@@ -1518,7 +1518,8 @@ mod tests {
             let exports = control & 6 != 0;
             for code in [&with_stencil, &without_stencil] {
                 let stencil_in_code = std::ptr::eq(code, &with_stencil);
-                let mut regs = Regs::new();
+                // The stage interface registers at the values the saved streams send, which the pixel decode requires.
+                let mut regs = crate::gpu::native_frame::stagedecode::iface_baseline();
                 regs.ctx[((0x2880C - 0x28000) / 4) as usize] = control;
                 let (mut stored, mut forms) = (Vec::new(), Vec::new());
                 for modes in [&offered, &withheld] {

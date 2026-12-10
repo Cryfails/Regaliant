@@ -1859,7 +1859,13 @@ mod tests {
         for bit in [1u32, 2] {
             let mut r = all_targets();
             set(&mut r, 0x2880C, 1 << bit);
-            assert_eq!(decode(&r, all_sel(&r)), Err(refusal::STENCIL_EXPORT_UNSUPPORTED), "bit {bit}");
+            // Bit 1 (the test value) alone is `FragStencilRefEXT` where the device offers VK_EXT_shader_stencil_export and no operation that
+            // can run stores the reference (`stencil_export::decide`: here the compare is NEVER, so only the STENCILFAIL operation, KEEP,
+            // runs); refused on a device that does not offer it. Bit 2 (the op value) is refused on every device.
+            for offered in [true, false] {
+                let got = decode_with(&r, all_sel(&r), &modes_offering(offered)).map(|_| ());
+                assert_eq!(got, if bit == 1 && offered { Ok(()) } else { Err(refusal::STENCIL_EXPORT_UNSUPPORTED) }, "bit {bit} offered {offered}");
+            }
             // Not consumed (both faces ALWAYS, every operation KEEP): admitted.
             set(&mut r, 0x2842C, 0);
             set(&mut r, 0x28800, 1 | 2 | 4 | (1 << 4) | (7 << 8) | (7 << 20) | (1 << 7));

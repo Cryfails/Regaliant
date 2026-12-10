@@ -3259,7 +3259,8 @@ mod tests {
 
     /// The registers of a draw's stencil state: DB_SHADER_CONTROL, DB_DEPTH_CONTROL, DB_STENCIL_CONTROL, DB_STENCIL_INFO and DB_DEPTH_VIEW.
     fn stencil_regs(shader_control: u32, depth_control: u32, stencil_control: u32, stencil_info: u32, depth_view: u32) -> Regs {
-        let mut regs = Regs::new();
+        // The stage interface registers at the values the saved streams send (`iface_baseline`), which the pixel decode requires.
+        let mut regs = super::iface_baseline();
         for (a, v) in [(0x2880C, shader_control), (0x28800, depth_control), (0x2842C, stencil_control), (0x28044, stencil_info), (0x28008, depth_view)] {
             regs.ctx[((a - 0x28000) / 4) as usize] = v;
         }
@@ -3467,7 +3468,7 @@ mod tests {
 /// The registers of a draw that sends the values every saved command stream sends for the stage interface: each `Only` field at its
 /// first value, every `Any` and `Gated` field zero, no pixel interpolants.
 #[cfg(test)]
-fn iface_baseline() -> Regs {
+pub(in crate::gpu) fn iface_baseline() -> Regs {
     let mut regs = Regs::new();
     for f in FIELDS {
         if let Rule::Only(v) = f.rule {

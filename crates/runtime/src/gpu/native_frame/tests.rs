@@ -9,6 +9,8 @@ use crate::hle::libs::agc_cmd::{DS_MAGIC, op, pop};
 use parking_lot::Mutex;
 use std::sync::Arc;
 
+mod agc_packets;
+
 const BASE: u64 = 0x4_0000_0000;
 
 fn pkt(opcode: u32, payload: &[u32]) -> Vec<u32> {

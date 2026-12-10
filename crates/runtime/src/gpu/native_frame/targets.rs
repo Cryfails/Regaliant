@@ -280,17 +280,27 @@ pub(in crate::gpu) fn ds_regs(regs: &Regs, depth_aspect: bool, stencil_aspect: b
 /// the register database's (Mesa `gfx103.json`, AMD's `gc_10_3_0_sh_mask.h` names), the consequence is Vulkan's: the native image is a
 /// plain single-sample image of `sw_mode`'s layout with no colour-clear or fragment-mask metadata (the DCC metadata is the image
 /// rule's, `images::target_spec`).
+#[inline]
 fn slot_fields(regs: &Regs, n: u32, log2: u32) -> Result<(), &'static str> {
+    slot_fields_into(regs, n, Some(log2), Err)
+}
+
+fn slot_fields_into(regs: &Regs, n: u32, log2: Option<u32>, mut refuse: impl FnMut(&'static str) -> Result<(), &'static str>) -> Result<(), &'static str> {
     let info = ctx(regs, 0x28C70 + 0x3C * n);
     if info & (1 << 7) != 0 {
-        return Err(refusal::TARGET_LINEAR_GENERAL_UNMODELED);
+        refuse(refusal::TARGET_LINEAR_GENERAL_UNMODELED)?;
     }
     let attrib = ctx(regs, 0x28C74 + 0x3C * n);
     // CB_COLORn_ATTRIB NUM_SAMPLES (bits 14:12) and NUM_FRAGMENTS (16:15), each a log2: both the rasterizer's count (`msaa::slot_samples`);
     // more samples than fragments is EQAA. With a one-sample rasterizer this is the refusal of every count above one it always was.
-    super::msaa::slot_samples(attrib, log2)?;
+    if let Some(log2) = log2 {
+        if let Err(name) = super::msaa::slot_samples(attrib, log2) { refuse(name)?; }
+    } else if let Err(name) = super::msaa::slot_samples(attrib, (attrib >> 12) & 7) {
+        // EQAA can be decided from the slot even if the rasterizer count is invalid.
+        refuse(name)?;
+    }
     if attrib & (1 << 17) != 0 {
-        return Err(refusal::TARGET_FORCE_DST_ALPHA_UNSUPPORTED);
+        refuse(refusal::TARGET_FORCE_DST_ALPHA_UNSUPPORTED)?;
     }
     if info & (3 << 13) != 0
         || ctx(regs, 0x28C7C + 0x3C * n) != 0
@@ -298,21 +308,21 @@ fn slot_fields(regs: &Regs, n: u32, log2: u32) -> Result<(), &'static str> {
         || ctx(regs, 0x28E60 + 4 * n) & 0xFF != 0
         || ctx(regs, 0x28E80 + 4 * n) & 0xFF != 0
     {
-        return Err(refusal::TARGET_CMASK_FMASK_UNMODELED);
+        refuse(refusal::TARGET_CMASK_FMASK_UNMODELED)?;
     }
     let a3 = ctx(regs, 0x28EE0 + 4 * n);
     if (a3 >> 24) & 3 == 3 {
-        return Err(refusal::TARGET_RESOURCE_TYPE_UNMODELED);
+        refuse(refusal::TARGET_RESOURCE_TYPE_UNMODELED)?;
     }
     if a3 >> 31 != 0 {
-        return Err(refusal::VRS_UNSUPPORTED);
+        refuse(refusal::VRS_UNSUPPORTED)?;
     }
     // CB_COLORn_VIEW (Mesa `gfx103.json`): SLICE_START bits 12:0, SLICE_MAX bits 25:13, MIP_LEVEL bits 29:26; bits 31:30 are no field and
     // `images::color_view_slices` reads nothing from them. Vulkan, Image Creation Limits: "VkImageFormatProperties::maxArrayLayers is
     // VkPhysicalDeviceLimits::maxImageArrayLayers", a device limit; a SLICE_MAX of 2048 or more (bits 25:24) is not a layer the native
     // image is sized for (`images::color_target_spec` takes the slices the slots name), so it is refused by name.
     if ctx(regs, 0x28C6C + 0x3C * n) & (3 << 24) != 0 {
-        return Err(refusal::TARGET_VIEW_SLICE_MAX_WIDE);
+        refuse(refusal::TARGET_VIEW_SLICE_MAX_WIDE)?;
     }
     // The fields below name no Vulkan state and no source defines them on a written slot (rows of round R6b, `FIELDS`). Per written slot
     // a dozen word reads and compares, all at state decode.
@@ -320,22 +330,22 @@ fn slot_fields(regs: &Regs, n: u32, log2: u32) -> Result<(), &'static str> {
     // 0 FORCE_OPT_AUTO, 1 FORCE_OPT_DISABLE, 2 to 7 FORCE_OPT_ENABLE_IF_SRC_*), DCC_ENABLE 28, NBC_TILING 31.
     // SIMPLE_FLOAT (bit 17) 0 and 1 are both taken, and BLEND_BYPASS (bit 16) is the draw's blend rule for the slot: `targetstate`.
     if (info >> 20) & 7 >= 2 || (info >> 23) & 7 >= 2 {
-        return Err(refusal::TARGET_BLEND_OPT_FORCED);
+        refuse(refusal::TARGET_BLEND_OPT_FORCED)?;
     }
     if info >> 31 != 0 {
-        return Err(refusal::TARGET_NBC_TILING_UNMODELED);
+        refuse(refusal::TARGET_NBC_TILING_UNMODELED)?;
     }
     // DCC_ENABLE with a lossy precision: CB_COLORn_DCC_CONTROL LOSSY_RGB_PRECISION bits 13:10, LOSSY_ALPHA_PRECISION bits 17:14.
     if info & (1 << 28) != 0 && ctx(regs, 0x28C78 + 0x3C * n) & (0xFF << 10) != 0 {
-        return Err(refusal::TARGET_DCC_LOSSY_UNMODELED);
+        refuse(refusal::TARGET_DCC_LOSSY_UNMODELED)?;
     }
     // CB_COLORn_PITCH.TILE_MAX bits 10:0 and CB_COLORn_SLICE.TILE_MAX bits 21:0.
     if ctx(regs, 0x28C64 + 0x3C * n) & 0x7FF != 0 || ctx(regs, 0x28C68 + 0x3C * n) & 0x3F_FFFF != 0 {
-        return Err(refusal::TARGET_PITCH_SLICE_UNMODELED);
+        refuse(refusal::TARGET_PITCH_SLICE_UNMODELED)?;
     }
     // SX_MRTn_BLEND_OPT: the six named option fields (bits 2:0, 6:4, 10:8, 18:16, 22:20, 26:24); SX_BLEND_OPT_EPSILON: slot n's nibble.
     if ctx(regs, 0x28760 + 4 * n) & 0x0777_0777 != 0 || (ctx(regs, 0x28758) >> (4 * n)) & 0xF != 0 {
-        return Err(refusal::SX_BLEND_OPT_UNMODELED);
+        refuse(refusal::SX_BLEND_OPT_UNMODELED)?;
     }
     Ok(())
 }
@@ -475,14 +485,34 @@ pub(in crate::gpu) enum PopsForm {
 /// Mesa RADV sets PRIMITIVE_ORDERED_PIXEL_SHADER from the shader's POPS use and programs the sample
 /// field as 0 for PixelInterlock or log2(samples) for SampleInterlock. The active encodings 5–7 are refused.
 pub(super) fn pops_request(shader: u32) -> Result<PopsRequest, &'static str> {
+    pops_checks(shader, Err)
+}
+
+fn pops_checks(shader: u32, mut refuse: impl FnMut(&'static str) -> Result<(), &'static str>) -> Result<PopsRequest, &'static str> {
     let ordered = shader & (1 << 16) != 0;
     if ordered && (shader >> 20) & 7 > 4 {
-        return Err(refusal::POPS_OVERLAP_SAMPLES_RESERVED);
+        refuse(refusal::POPS_OVERLAP_SAMPLES_RESERVED)?;
     }
     if shader & (1 << 17) != 0 {
-        return Err(refusal::DB_SHADER_ORDER_UNMODELED);
+        refuse(refusal::DB_SHADER_ORDER_UNMODELED)?;
     }
     Ok(if ordered { PopsRequest::Required } else { PopsRequest::Off })
+}
+
+pub(super) fn observe_pops(shader: u32, resolve: Option<bool>, pixel_interlock: impl FnOnce() -> bool, evidence: &mut super::issue::allwhy::Evidence) {
+    let request = pops_checks(shader, |name| {
+        evidence.failure(name);
+        Ok(())
+    }).expect("observation checks all fields");
+    if request == PopsRequest::Required {
+        match resolve {
+            Some(true) => {}
+            Some(false) => {
+                if let Err(name) = request.resolve(pixel_interlock) { evidence.failure(name); }
+            }
+            None => evidence.unevaluated("pops_device_offer:cb_mode"),
+        }
+    }
 }
 
 impl PopsRequest {
@@ -585,18 +615,23 @@ pub(in crate::gpu) fn ds_facts_of(regs: &Regs) -> DsFacts {
 /// The state fields of a draw (not of one surface) that no native draw can express, refused by name once per draw: one read each of
 /// CB_COLOR_CONTROL, SX_PS_DOWNCONVERT, CB_COVERAGE_OUT_CONTROL, DB_DEPTH_CONTROL, DB_SHADER_CONTROL, DB_VRS_OVERRIDE_CNTL and, with a
 /// plane bound, DB_Z_INFO, DB_STENCIL_INFO and DB_HTILE_SURFACE. `colors` are the written slots, `facts` the depth decision.
+#[inline]
 fn draw_fields(regs: &Regs, colors: &[Option<ColorTarget>; MAX_COLOR], facts: &DsFacts, log2: u32) -> Result<(), &'static str> {
+    draw_fields_into(regs, colors, facts, Some(log2), Err)
+}
+
+fn draw_fields_into(regs: &Regs, colors: &[Option<ColorTarget>; MAX_COLOR], facts: &DsFacts, log2: Option<u32>, mut refuse: impl FnMut(&'static str) -> Result<(), &'static str>) -> Result<(), &'static str> {
     let any_color = colors.iter().any(Option::is_some);
     if any_color {
         if ctx(regs, 0x28808) & (1 << 3) != 0 {
-            return Err(refusal::CB_DEGAMMA_UNSUPPORTED);
+            refuse(refusal::CB_DEGAMMA_UNSUPPORTED)?;
         }
         if ctx(regs, 0x28428) & 1 != 0 {
-            return Err(refusal::COVERAGE_OUT_UNSUPPORTED);
+            refuse(refusal::COVERAGE_OUT_UNSUPPORTED)?;
         }
         let down = ctx(regs, 0x28754);
         if down != 0 && colors.iter().flatten().any(|c| (down >> (4 * c.slot as u32)) & 0xF != 0) {
-            return Err(refusal::SX_DOWNCONVERT_UNSUPPORTED);
+            refuse(refusal::SX_DOWNCONVERT_UNSUPPORTED)?;
         }
         // A colour write that depends on the depth or stencil result. Vulkan, Fragment Operations: "If a fragment operation results in
         // all bits of the coverage mask being 0, the fragment is discarded, and no further operations are performed", so a fragment
@@ -604,14 +639,14 @@ fn draw_fields(regs: &Regs, colors: &[Option<ColorTarget>; MAX_COLOR], facts: &D
         // DISABLE_COLOR_WRITES_ON_DEPTH_PASS (bit 31) turning a passed fragment's colour write off. Field names and bits: Mesa
         // `gfx103.json` type DB_DEPTH_CONTROL.
         if (facts.z_test || facts.s_test) && ctx(regs, 0x28800) >> 30 != 0 {
-            return Err(refusal::DEPTH_RESULT_COLOR_WRITE_UNSUPPORTED);
+            refuse(refusal::DEPTH_RESULT_COLOR_WRITE_UNSUPPORTED)?;
         }
     }
     let shader = ctx(regs, 0x2880C);
     // Check register encodings here. Draw admission checks the device offer.
-    pops_request(shader)?;
+    if let Err(name) = pops_request(shader) { refuse(name)?; }
     if shader & (1 << 23) != 0 {
-        return Err(refusal::POST_DEPTH_COVERAGE_UNSUPPORTED);
+        refuse(refusal::POST_DEPTH_COVERAGE_UNSUPPORTED)?;
     }
     // Rows of round R6b. DB_SHADER_CONTROL (Mesa `gfx103.json`):
     // CONSERVATIVE_Z_EXPORT bits 14:13 (enum ConservativeZExport: 0 EXPORT_ANY_Z, 1 EXPORT_LESS_THAN_Z, 2 EXPORT_GREATER_THAN_Z, 3 EXPORT_RESERVED),
@@ -623,46 +658,46 @@ fn draw_fields(regs: &Regs, colors: &[Option<ColorTarget>; MAX_COLOR], facts: &D
     // additional depth test immediately after that using the interpolated depth value", an extra test that leaves the result alone.
     let (over, over2) = (ctx(regs, 0x2800C), ctx(regs, 0x28010));
     if (shader >> 13) & 3 == 3 {
-        return Err(refusal::CONSERVATIVE_Z_EXPORT_RESERVED);
+        refuse(refusal::CONSERVATIVE_Z_EXPORT_RESERVED)?;
     }
     // Alpha to mask enabled (DB_ALPHA_TO_MASK bit 0) and disabled for the shader: the native alpha to coverage reads the enable alone.
     // With the enable clear the disable bit has nothing to switch off.
     if shader & (1 << 11) != 0 && ctx(regs, 0x28B70) & 1 != 0 {
-        return Err(refusal::ALPHA_TO_MASK_DISABLE_WITH_ENABLE);
+        refuse(refusal::ALPHA_TO_MASK_DISABLE_WITH_ENABLE)?;
     }
     if any_color && (over & (1 << 10) != 0 || over2 & (1 << 7) != 0) {
-        return Err(refusal::TARGET_COLOR_KILL_UNMODELED);
+        refuse(refusal::TARGET_COLOR_KILL_UNMODELED)?;
     }
     // DB_EQAA (0x28804): the one-sample rule admits the intersection hint with the EQAA fields clear.
     // The multisampled draw's settings are checked by `msaa::decide`.
-    if log2 == 0 && (any_color || ctx(regs, 0x28040) & 3 != 0 || ctx(regs, 0x28044) & 1 != 0) {
-        super::msaa::eqaa_single(ctx(regs, 0x28804))?;
+    if log2 == Some(0) && (any_color || ctx(regs, 0x28040) & 3 != 0 || ctx(regs, 0x28044) & 1 != 0) {
+        if let Err(name) = super::msaa::eqaa_single(ctx(regs, 0x28804)) { refuse(name)?; }
     }
     if ctx(regs, 0x28064) & 7 != 0 {
-        return Err(refusal::VRS_UNSUPPORTED);
+        refuse(refusal::VRS_UNSUPPORTED)?;
     }
     let (zinfo, sinfo) = (ctx(regs, 0x28040), ctx(regs, 0x28044));
     let (z_bound, s_bound) = (zinfo & 3 != 0, sinfo & 1 != 0);
     if z_bound || s_bound {
         // DB_Z_INFO NUM_SAMPLES (bits 3:2, a log2) of a bound depth plane is the rasterizer's, whether or not the draw attaches it (with a
         // one-sample rasterizer: the refusal of every count above one it always was).
-        if z_bound {
-            super::msaa::plane_samples(zinfo, log2)?;
+        if let Some(log2) = log2.filter(|_| z_bound) {
+            if let Err(name) = super::msaa::plane_samples(zinfo, log2) { refuse(name)?; }
         }
         if (z_bound && zinfo & (1 << 12) != 0) || (s_bound && sinfo & (1 << 12) != 0) {
-            return Err(refusal::TARGET_PARTIALLY_RESIDENT);
+            refuse(refusal::TARGET_PARTIALLY_RESIDENT)?;
         }
         if ctx(regs, 0x28ABC) & (3 << 19) != 0 {
-            return Err(refusal::VRS_UNSUPPORTED);
+            refuse(refusal::VRS_UNSUPPORTED)?;
         }
         // DB_SRESULTS_COMPARE_STATE0 and 1, ENABLE bit 24.
         if (ctx(regs, 0x28AC0) | ctx(regs, 0x28AC4)) & (1 << 24) != 0 {
-            return Err(refusal::DB_SRESULTS_COMPARE_UNMODELED);
+            refuse(refusal::DB_SRESULTS_COMPARE_UNMODELED)?;
         }
         // A written plane is read at DB_*_READ_BASE and written at DB_*_WRITE_BASE; the native attachment has one address.
         let word = |lo: u32, hi: u32| (ctx(regs, lo), ctx(regs, hi) & 0xFF);
         if (facts.z_write && word(0x28050, 0x28070) != word(0x28048, 0x28068)) || (facts.s_write && word(0x28054, 0x28074) != word(0x2804C, 0x2806C)) {
-            return Err(refusal::DEPTH_WRITE_BASE_DIFFERS);
+            refuse(refusal::DEPTH_WRITE_BASE_DIFFERS)?;
         }
     }
     Ok(())
@@ -773,18 +808,26 @@ fn colors_of(regs: &Regs, sel: ColorSelect, log2: u32) -> Result<[Option<ColorTa
     // Two written slots on one surface and the same layers: the hole `color_slots_alias`. Slots on one base whose slice
     // ranges are disjoint render to different layers of one array image (the G-buffer: CB_COLORn_VIEW selects the
     // slice); `images::color_target_spec` sizes that image for every slice any slot on the base names.
+    if colors_alias(&out) {
+        return Err(refusal::COLOR_SLOTS_ALIAS);
+    }
+    Ok(out)
+}
+
+fn colors_alias(colors: &[Option<ColorTarget>; MAX_COLOR]) -> bool {
     for i in 0..MAX_COLOR {
         for j in i + 1..MAX_COLOR {
-            if let (Some(a), Some(b)) = (out[i], out[j]) {
+            if let (Some(a), Some(b)) = (colors[i], colors[j]) {
                 let layers_of_one_array = (a.format, a.width, a.height, a.sw_mode) == (b.format, b.width, b.height, b.sw_mode) && (a.slices.1 < b.slices.0 || b.slices.1 < a.slices.0);
                 if a.base == b.base && !layers_of_one_array {
-                    return Err(refusal::COLOR_SLOTS_ALIAS);
+                    return true;
                 }
             }
         }
     }
-    Ok(out)
+    false
 }
+
 
 /// The depth and stencil surface, when the draw tests or writes one of its aspects.
 fn depth_of(regs: &Regs, modes: &Modes) -> Result<(Option<DepthTarget>, DsFacts), &'static str> {
@@ -1036,6 +1079,99 @@ pub(in crate::gpu) fn decode_with(regs: &Regs, sel: ColorSelect, modes: &Modes) 
         }
     }
     Ok((t, facts))
+}
+
+use super::issue::allwhy::Evidence;
+
+/// Called with the geometry register proof. A rejected slot leaves the others' inputs intact.
+pub(super) fn observe_geometry(regs: &Regs, select: Option<ColorSelect>, modes: &Modes, evidence: &mut Evidence) {
+    let log2 = super::msaa::log2_samples(regs).map_err(|name| evidence.failure(name)).ok();
+    let mut colors = [None; MAX_COLOR];
+    let mode = cb_mode(regs);
+    if mode > 1 {
+        evidence.failure(refusal::CB_MODE_UNSUPPORTED);
+    }
+    if let Some(sel) = select.filter(|_| mode == 1) {
+        for (i, color) in colors.iter_mut().enumerate() {
+            let slot = i as u32;
+            if sel.mask(i) == 0 || (ctx(regs, super::images::color_info_addr(slot)) >> 2) & 31 == 0 {
+                continue;
+            }
+            observe_color_slot(regs, slot, log2, true, evidence);
+            *color = log2.and_then(|samples| color_slot(regs, slot, samples).ok().flatten());
+        }
+    } else if select.is_none() && mode == 1 {
+        evidence.unevaluated("color_slots:pixel_exports");
+    }
+    if colors_alias(&colors) {
+        evidence.failure(refusal::COLOR_SLOTS_ALIAS);
+    }
+    let facts = ds_facts_of(regs);
+    let depth = match depth_of(regs, modes) {
+        Ok((depth, _)) => depth,
+        Err(name) => {
+            evidence.failure(name);
+            evidence.unevaluated("depth_attachment:target_view");
+            None
+        }
+    };
+    if depth.is_some() {
+        if let Err(name) = super::images::depth_target_spec(regs) {
+            evidence.failure(name);
+        }
+    }
+    let _ = draw_fields_into(regs, &colors, &facts, log2, |name| {
+        evidence.failure(name);
+        Ok(())
+    });
+    reserved_bits::observe(regs, &colors, depth.as_ref(), evidence);
+    if let Some(log2) = log2 {
+        let zinfo = ctx(regs, 0x28040);
+        super::msaa::observe(regs, log2, depth.is_some(), if zinfo & 3 != 0 { (zinfo >> 2) & 3 } else { 0 }, evidence);
+    } else {
+        evidence.unevaluated("raster_samples:sample_count");
+    }
+}
+
+fn observe_color_slot(regs: &Regs, slot: u32, log2: Option<u32>, geometry: bool, evidence: &mut Evidence) {
+    let info = ctx(regs, super::images::color_info_addr(slot));
+    if tables::color_format((info >> 2) & 31, (info >> 8) & 7, (info >> 11) & 3).is_err() {
+        evidence.failure(refusal::COLOR_FORMAT_UNMAPPED);
+    }
+    let _ = slot_fields_into(regs, slot, log2, |name| {
+        evidence.failure(name);
+        evidence.detail(name, format!("color_slot:{slot}"));
+        Ok(())
+    });
+    if log2.is_none() {
+        evidence.unevaluated(format!("color_slot_samples:{slot}:raster_samples"));
+    }
+    if geometry { reserved_bits::observe_slot(regs, slot, evidence); }
+    if let Err(name) = super::images::color_target_spec(regs, slot) {
+        evidence.failure(name);
+    }
+}
+
+pub(super) fn observe_resolve(regs: &Regs, evidence: &mut Evidence) {
+    let a0 = ctx(regs, 0x28c74);
+    let ns = (a0 >> 12) & 7;
+    let nf = (a0 >> 15) & 3;
+    if ns != nf {
+        evidence.failure(refusal::TARGET_EQAA_UNMODELED);
+    }
+    if !(1..=3).contains(&nf) {
+        evidence.failure(super::msaa::refusal::RESOLVE_FORM);
+    }
+    for (slot, samples) in [(0, (1..=3).contains(&nf).then_some(nf)), (1, Some(0))] {
+        if (ctx(regs, super::images::color_info_addr(slot)) >> 2) & 31 != 0 {
+            observe_color_slot(regs, slot, samples, false, evidence);
+        } else {
+            evidence.failure(super::msaa::refusal::RESOLVE_FORM);
+        }
+    }
+    if let Err(name) = decode_resolve(regs) {
+        evidence.failure(name);
+    }
 }
 
 /// The rendering attachments a begin needs: each colour slot's view (None: a hole in the instance), and the
@@ -3218,5 +3354,23 @@ mod tests {
         assert!(matches!(row("ctx-0034").disp, Disp::Inert(Why::ShaderZOrderHint)));
         assert!(matches!(row("ctx-0510").disp, Disp::Refused(refusal::DB_SHADER_ORDER_UNMODELED)));
         assert!(row("ctx-0034").why().contains("RE_Z"));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn allwhy_observes_pops_fields_and_the_injected_offer_only_for_geometry() {
+    let ordered = 1 << 16;
+    let shader = ordered | (1 << 17) | (7 << 20);
+    assert_eq!(pops_request(shader), Err(refusal::POPS_OVERLAP_SAMPLES_RESERVED));
+    let mut evidence = Evidence::default();
+    observe_pops(shader, Some(false), || false, &mut evidence);
+    assert!(evidence.contains(refusal::POPS_OVERLAP_SAMPLES_RESERVED));
+    assert!(evidence.contains(refusal::DB_SHADER_ORDER_UNMODELED));
+    assert!(evidence.contains(refusal::PS_OVERLAP_ORDER_UNOFFERED));
+    for (resolve, offered) in [(true, false), (true, true), (false, true)] {
+        let mut evidence = Evidence::default();
+        observe_pops(ordered, Some(resolve), || offered, &mut evidence);
+        assert!(!evidence.contains(refusal::PS_OVERLAP_ORDER_UNOFFERED));
     }
 }

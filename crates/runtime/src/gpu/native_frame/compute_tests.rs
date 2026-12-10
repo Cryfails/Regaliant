@@ -3821,3 +3821,19 @@ mod seam_consumer {
 
     mod compare_dispatch;
 }
+
+#[test]
+fn allwhy_keeps_independent_packet_and_missing_applied_compute_registers() {
+    use super::issue::allwhy::Evidence;
+    use super::regs::regvalid;
+    let mut regs = Regs::default();
+    regs.unprove_addr(0xb84c);
+    let at = At { queue: 0, submit: 1, seq: 2, packet: 0x4000 };
+    let first = regvalid::dispatch(&regs).expect_err("unset dispatch context");
+    let mut evidence = Evidence::default();
+    regvalid::observe_dispatch(&regs, &mut evidence);
+    observe_packet(at, &regs, &Err(refusal::SET_BASE_UNKNOWN), &mut evidence);
+    assert!(evidence.contains(first));
+    assert!(evidence.contains(refusal::SET_BASE_UNKNOWN));
+    assert_eq!(regvalid::dispatch(&regs), Err(first));
+}

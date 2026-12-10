@@ -811,16 +811,17 @@ pub fn takes_logic_op(format: vk::Format) -> bool {
 
 /// Whether the device lets a colour attachment of `format` blend (`COLOR_ATTACHMENT_BLEND` in its optimal tiling features,
 /// `offer::Offer::blend_offered`). One driver query per format, kept: a draw's blended slot reads one atomic.
+// 0 not asked, 1 offered, 2 not offered; the formats of the core list (raw values below 512).
+static BLEND_OFFER: [std::sync::atomic::AtomicU8; 512] = [const { std::sync::atomic::AtomicU8::new(0) }; 512];
+
 pub fn blendable(format: vk::Format) -> bool {
-    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
-    // 0 not asked, 1 offered, 2 not offered; the formats of the core list (raw values below 512).
-    static ASKED: [AtomicU8; 512] = [const { AtomicU8::new(0) }; 512];
+    use std::sync::atomic::Ordering::Relaxed;
     // (No device yet, as in a unit test that draws nothing: nothing to ask, nothing refused.)
     let Some(c) = crate::gpu::vk::try_ctx() else { return true };
     let ask = || {
         crate::gpu::offer::Offer::blend_offered(unsafe { c.instance.get_physical_device_format_properties(c.pdev, format) }.optimal_tiling_features)
     };
-    match usize::try_from(format.as_raw()).ok().and_then(|i| ASKED.get(i)) {
+    match usize::try_from(format.as_raw()).ok().and_then(|i| BLEND_OFFER.get(i)) {
         Some(slot) => match slot.load(Relaxed) {
             1 => true,
             2 => false,
@@ -831,6 +832,15 @@ pub fn blendable(format: vk::Format) -> bool {
             }
         },
         None => ask(),
+    }
+}
+
+pub(super) fn observed_blend_offer(format: vk::Format) -> Option<bool> {
+    let slot = usize::try_from(format.as_raw()).ok().and_then(|i| BLEND_OFFER.get(i))?;
+    match slot.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => Some(true),
+        2 => Some(false),
+        _ => None,
     }
 }
 
@@ -930,28 +940,32 @@ pub fn line_width(word: u32, lines: bool) -> Result<u32, &'static str> {
 /// * PA_SC_CLIPRECT_RULE (0x2820C) CLIP_RULE (bits 0..15) other than 0xFFFF: the clip rectangles (0x28210..) then clip, and
 ///   no Vulkan state does that (0xFFFF passes a pixel whichever rectangles it is in).
 pub fn assembly(mode: u32, window_offset: u32, vs_out: u32, strmout: u32, cliprect_rule: u32, lines: bool) -> Result<(), &'static str> {
+    assembly_checks(mode, window_offset, vs_out, strmout, cliprect_rule, lines, Err)
+}
+
+pub(super) fn assembly_checks(mode: u32, window_offset: u32, vs_out: u32, strmout: u32, cliprect_rule: u32, lines: bool, mut refuse: impl FnMut(&'static str) -> Result<(), &'static str>) -> Result<(), &'static str> {
     use refusal as r;
     if strmout != 0 {
-        return Err(r::STREAMOUT);
+        refuse(r::STREAMOUT)?;
     }
     if cliprect_rule & 0xFFFF != 0xFFFF {
-        return Err(r::CLIPRECT_RULE);
+        refuse(r::CLIPRECT_RULE)?;
     }
     if mode & (1 << 20) != 0 {
-        return Err(r::PERSP_CORR_OFF);
+        refuse(r::PERSP_CORR_OFF)?;
     }
     if mode & (1 << 16) != 0 && window_offset != 0 {
-        return Err(r::WINDOW_OFFSET);
+        refuse(r::WINDOW_OFFSET)?;
     }
     let named = [
         (1 << 20, r::VS_OUT_KILL),
         (1 << 28, r::VS_OUT_RATE),
         (if lines { 1 << 27 } else { 0 }, r::VS_OUT_LINE_WIDTH),
     ];
-    match named.iter().find(|(m, _)| vs_out & m != 0) {
-        Some((_, name)) => Err(name),
-        None => Ok(()),
+    for (mask, name) in named {
+        if vs_out & mask != 0 { refuse(name)?; }
     }
+    Ok(())
 }
 
 /// The vertex stage's edge flag output (PA_CL_VS_OUT_CNTL bit 17, USE_VTX_EDGE_FLAG): the edge flag marks the edges the line and point
@@ -1595,14 +1609,15 @@ fn checks() -> &'static [Check] {
 /// The refusal of the first field of register `addr` that does not hold its value in `word` (only reached on a refusal), leaving out the
 /// bits of `skip` (the fields a multisampled draw's `msaa::decide` decides).
 fn first_bad(addr: u32, when: Need, word: u32, skip: u32) -> &'static str {
-    for f in FIELDS {
-        let Kind::Is(want) = f.kind else { continue };
+    bad_raster_fields(addr, when, word, skip).next().unwrap_or(refusal::RASTER_STATE)
+}
+
+fn bad_raster_fields(addr: u32, when: Need, word: u32, skip: u32) -> impl Iterator<Item = &'static str> {
+    FIELDS.iter().filter_map(move |f| {
+        let Kind::Is(want) = f.kind else { return None };
         let m = if f.bits >= 32 { !0 } else { (1u32 << f.bits) - 1 };
-        if f.addr == addr && f.when == when && (word >> f.lo) & m != want && (m << f.lo) & !skip != 0 {
-            return f.refusal;
-        }
-    }
-    refusal::RASTER_STATE
+        (f.addr == addr && f.when == when && (word >> f.lo) & m != want && (m << f.lo) & !skip != 0).then_some(f.refusal)
+    })
 }
 
 /// The window offset (PA_SC_WINDOW_OFFSET, X in bits 0..15 and Y in bits 16..31) moves the scissor of every scissor register that
@@ -1707,11 +1722,7 @@ pub fn raster_registers_ms(regs: &Regs, lines: bool, points: bool, msaa: bool) -
         };
         if read {
             let word = ctx(regs, c.addr);
-            let skip = match (msaa, c.addr) {
-                (true, 0x28A48) => 1,
-                (true, 0x28A4C) => 1 << 16,
-                _ => 0,
-            };
+            let skip = raster_skip(msaa, c.addr);
             if (word ^ c.want) & c.mask & !skip != 0 {
                 return Err(first_bad(c.addr, c.when, word, skip));
             }
@@ -1719,6 +1730,40 @@ pub fn raster_registers_ms(regs: &Regs, lines: bool, points: bool, msaa: bool) -
     }
     window_offset(regs)?;
     guard_band(regs)
+}
+
+fn raster_skip(msaa: bool, address: u32) -> u32 {
+    match (msaa, address) {
+        (true, 0x28A48) => 1,
+        (true, 0x28A4C) => 1 << 16,
+        _ => 0,
+    }
+}
+
+pub(super) fn observe_raster(regs: &Regs, lines: Option<bool>, points: Option<bool>, msaa: bool, evidence: &mut super::issue::allwhy::Evidence) {
+    for c in checks() {
+        let need = match c.when {
+            Need::Always => Some(true),
+            Need::Lines => lines,
+            Need::Points => points,
+        };
+        if need.is_none() {
+            evidence.unevaluated(format!("raster_field:{:#x}:primitive", c.addr));
+        }
+        if need != Some(true) {
+            continue;
+        }
+        let word = ctx(regs, c.addr);
+        let skip = raster_skip(msaa, c.addr);
+        if (word ^ c.want) & c.mask & !skip != 0 {
+            for name in bad_raster_fields(c.addr, c.when, word, skip) {
+                evidence.failure(name);
+            }
+        }
+    }
+    for check in [window_offset(regs), guard_band(regs)] {
+        if let Err(name) = check { evidence.failure(name); }
+    }
 }
 
 #[cfg(test)]

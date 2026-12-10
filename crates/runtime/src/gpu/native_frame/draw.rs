@@ -1607,6 +1607,10 @@ pub(in crate::gpu) fn state_of_any(regs: &Regs, t: &Targets, facts: &DsFacts, se
 /// culling the face's draw has (`drawstate::FRONT_FACES_ONLY` or `BACK_FACES_ONLY`, which replace the draw's two cull bits), so
 /// the cull mode, the depth bias and the polygon mode are the one face's. `None`: the draw's own.
 pub(in crate::gpu) fn state_of_faces(regs: &Regs, t: &Targets, facts: &DsFacts, sel: ColorSelect, indexed: bool, faces: Option<u32>) -> Result<EmitState, &'static str> {
+    state_of_faces_with::<false>(regs, t, facts, sel, indexed, faces)
+}
+
+fn state_of_faces_with<const OBSERVE: bool>(regs: &Regs, t: &Targets, facts: &DsFacts, sel: ColorSelect, indexed: bool, faces: Option<u32>) -> Result<EmitState, &'static str> {
     use super::drawstate as ds;
     use targets::ctx;
     // (Every decoded `Targets` has an area: its attachments', or the scissors' for a draw with none. A default value has none.)
@@ -1762,7 +1766,8 @@ pub(in crate::gpu) fn state_of_faces(regs: &Regs, t: &Targets, facts: &DsFacts, 
                 let e = tables::blend_equation(control).map_err(|_| refusal::BLEND_UNSUPPORTED)?;
                 // Only a format whose features say it can blend (the device's report, not the format's class alone): a slot that is not
                 // bypassed is a float, UNORM, SNORM or sRGB one, which Vulkan defines blending for.
-                if !ds::blendable(slot.format) {
+                let blendable = if OBSERVE { ds::observed_blend_offer(slot.format).ok_or("unknown:blend_format:device_offer")? } else { ds::blendable(slot.format) };
+                if !blendable {
                     return Err(ds::refusal::BLEND_FORMAT);
                 }
                 blend.enable = true;
@@ -3833,7 +3838,7 @@ impl DrawLane {
         Ok(Vec::new())
     }
 
-    fn run(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, prepared: &mut Option<StagePair>) -> Result<Drawn, Skip> {
+    fn run<const OBSERVE: bool>(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, prepared: &mut Option<StagePair>, mut evidence: Option<&mut allwhy::Evidence>) -> Result<Drawn, Skip> {
         let _ = at;
         self.dev.draw_start()?;
         let direct = matches!(c.opcode, op::DRAW_INDEX_AUTO | op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDEX_2);
@@ -3853,7 +3858,7 @@ impl DrawLane {
         // CB_RESOLVE checks the packet's POPS fields before binding the two views. It issues no geometry or fragment work.
         if proof.is_resolve() {
             targets::pops_request(targets::ctx(c.regs, targets::DB_SHADER_CONTROL))?;
-            let mut drawn = self.resolve_cb(cx, c.regs)?;
+            let mut drawn = self.resolve_cb::<OBSERVE>(cx, c.regs, evidence.as_deref_mut())?;
             if cx.unrun.records_uses() {
                 proof.note_defaults(c.regs, &mut drawn.notes);
             }
@@ -3929,25 +3934,42 @@ impl DrawLane {
             self.plan_inert_depth(regs, cx);
             return Ok(Drawn::default());
         }
+        if OBSERVE {
+            let evidence = evidence.as_deref_mut().expect("run-all evidence");
+            self.observe_stages(at, c, cx, pair, self.stood.is_empty(), evidence);
+        }
         // A draw that is not inert needs the stored translation its stages were refused (`StagePair::deferred`).
         if pair.deferred.is_some() {
             *prepared = None;
             return Err(Skip::of(refusal::STAGE_PREPARE_FAILED));
         }
         self.bind_instance_ids(c, cx, pair, &mut issue)?;
-        self.issue(at, c, cx, pair, issue, pops, proof)
+        self.issue::<OBSERVE>(at, c, cx, pair, issue, pops, proof, evidence)
     }
 
     /// A CB RESOLVE as Vulkan's own resolve: a rendering instance of the multisampled source (slot 0, contents kept) whose colour attachment resolves
     /// into the one-sample destination (slot 1, VK_RESOLVE_MODE_AVERAGE_BIT) when it ends, and no draw in it (`targets::decode_resolve`). The open instance
     /// ends first (the uses are declared outside one); the destination counts as written, with no cover proved. Cost: one empty rendering instance.
-    fn resolve_cb(&mut self, cx: &mut Ctx<'_>, regs: &Regs) -> Result<Drawn, Skip> {
+    fn resolve_cb<const OBSERVE: bool>(&mut self, cx: &mut Ctx<'_>, regs: &Regs, evidence: Option<&mut allwhy::Evidence>) -> Result<Drawn, Skip> {
         let pair = targets::decode_resolve(regs)?;
         self.end_group();
         cx.images.refill_watch_begin();
         let src = cx.images.color_target(&mut cx.io, regs, 0);
         let dst = cx.images.color_target(&mut cx.io, regs, 1);
         let _ = cx.images.refill_watch_end();
+        if OBSERVE {
+            let evidence = evidence.expect("run-all evidence");
+            for (role, result) in [("source", &src), ("destination", &dst)] {
+                if let Err(name) = result {
+                    evidence.failure(*name);
+                    evidence.detail(name, role);
+                }
+            }
+            if src.is_err() || dst.is_err() {
+                evidence.unevaluated("resolve_alias:bound_views");
+                evidence.unevaluated("resolve_recording:bound_views");
+            }
+        }
         let (src, dst) = (src?, dst?);
         if src.image == dst.image {
             return Err(Skip::of(refusal::COLOR_SLOTS_ALIAS_RESOLVE));
@@ -4021,9 +4043,9 @@ impl DrawLane {
         }
     }
 
-    fn issue(
+    fn issue<const OBSERVE: bool>(
         &mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, pair: &StagePair,
-        issue: Issue, pops: targets::PopsForm, proof: super::regs::regvalid::DrawProof,
+        issue: Issue, pops: targets::PopsForm, proof: super::regs::regvalid::DrawProof, evidence: Option<&mut allwhy::Evidence>,
     ) -> Result<Drawn, Skip> {
         let regs = c.regs;
         let indexed = issue.indexed();
@@ -4081,7 +4103,7 @@ impl DrawLane {
         } else {
             (pair, &program)
         };
-        match self.draw_checked(at, c, cx, pair, program, &key, &tgt, &facts, sel, &issue, pops) {
+        match self.draw_checked::<OBSERVE>(at, c, cx, pair, program, &key, &tgt, &facts, sel, &issue, pops, evidence) {
             Err(e) => Err(Skip { area: area_of(regs, &tgt, &facts, sel, indexed), ..Skip::of(e) }),
             Ok(Recorded::Nothing) => {
                 // Nothing is drawn, but the vertex stage runs whatever the scissor says: its stores are not recorded.
@@ -4165,9 +4187,9 @@ impl DrawLane {
     /// Records the draw: what was recorded for it (`Recorded::Nothing`: nothing of it is inside the scissor).
     #[allow(clippy::too_many_arguments)]
     #[cfg_attr(not(feature = "loop-watchdog"), allow(unused_variables))]
-    fn draw_checked(
+    fn draw_checked<const OBSERVE: bool>(
         &mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, pair: &StagePair, program: &Arc<GraphicsProgram>, key: &GraphicsKey, tgt: &Targets, facts: &DsFacts,
-        sel: ColorSelect, issue: &Issue, pops: targets::PopsForm,
+        sel: ColorSelect, issue: &Issue, pops: targets::PopsForm, mut evidence: Option<&mut allwhy::Evidence>,
     ) -> Result<Recorded, &'static str> {
         // The recorder's write epoch before this command declares anything: a batch of resolves is joined only if nothing wrote
         // memory since its last command (`resolve::Resolver::joins`).
@@ -4234,6 +4256,9 @@ impl DrawLane {
             _ => None,
         };
         let shaders = GraphicsShaders { vertex: program.vertex, geometry: vk::ShaderEXT::null(), fragment: pair.bound_pixel(program).unwrap_or_default() };
+        if OBSERVE {
+            self.observe_bound_program(c, cx, pair, program, tgt, &state, back.as_ref(), issue, shaders, pops, evidence.as_mut().expect("run-all evidence"));
+        }
         // The modules whose f32 denormals the device decides (`float_denorm32_device_choice`), by handle: counted once a frame by the census tool.
         // Where the device offers the modes no flag is set and this is two bool tests.
         if program.denorm32_left[0] {
@@ -4547,6 +4572,9 @@ impl DrawLane {
             });
             r.ok()
         });
+        if OBSERVE {
+            self.observe_attachment_load(cx, regs, &reads, rect, &state, evidence.as_mut().expect("run-all evidence"));
+        }
         self.refuse_old_reads(cx, regs, &reads, rect, strict.then_some(&state))?;
         // `--run-all`: the image store's stand-ins this draw's fetches made are reasons it is tainted.
         if cx.unrun.run_all() {
@@ -5140,7 +5168,7 @@ impl DrawLane {
             self.dev.resolve_loads(cb, &jobs, stamp, at, cx.ring, &runs, uses)?;
             cx.io.rec.read_unbounded();
             if uses {
-                resolve::note_proofs(cx, at, &jobs);
+                resolve::note_proofs::<OBSERVE>(cx, at, &jobs, evidence.as_deref());
             }
             if self.group.as_ref().is_some_and(|g| !g.rendering) {
                 self.open_group(cx)?;
@@ -6010,17 +6038,27 @@ fn place_buffer(
     Ok((placed.buffer, off, range))
 }
 
-impl DrawConsumer for DrawLane {
-    #[cfg(feature = "live5-timing")]
-    fn not_run(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Verdict {
-        DrawLane::not_run(self, at, c, cx, name_live_not_run())
-    }
+use super::issue::allwhy;
 
-    fn draw(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Verdict {
+impl DrawLane {
+    fn draw_with<const OBSERVE: bool>(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, mut evidence: Option<&mut allwhy::Evidence>) -> Verdict {
+        let applicable = OBSERVE && self.observe_prefix(at, c, cx, evidence.as_deref_mut().expect("run-all evidence"));
         self.stood.clear();
         let mut prepared = None;
         cx.unrun.taint_begin();
-        match self.run(at, c, cx, &mut prepared) {
+        let result = self.run::<OBSERVE>(at, c, cx, &mut prepared, evidence.as_deref_mut());
+        if OBSERVE {
+            let evidence = evidence.as_mut().expect("run-all evidence");
+            if let Some(taint) = cx.unrun.taint() {
+                evidence.taints(&taint.cur);
+            }
+            if result.is_err() {
+                for s in &self.stood {
+                    evidence.stand_in(s.hole, &format!("{}{name}", taint::STAND_IN, name = s.name));
+                }
+            }
+        }
+        match result {
             Ok(d) => {
                 // (`--run-all`: it ran; with a reason found it is tainted.)
                 cx.unrun.taint_finish(at.cmd());
@@ -6039,6 +6077,9 @@ impl DrawConsumer for DrawLane {
                 }
                 // What was found for it as tainted is dropped: it does not run (the survey names its reasons).
                 cx.unrun.taint_discard();
+                if OBSERVE && applicable && prepared.is_none() && super::regs::regvalid::is_proof_refusal(s.name) {
+                    Self::unknown_stages(evidence.as_mut().expect("run-all evidence"), "register_proof");
+                }
                 if super::regs::regvalid::is_proof_refusal(s.name) {
                     cx.unrun.raise(s.name);
                     let mut hole = Hole::new(s.name, c.at);
@@ -6067,6 +6108,15 @@ impl DrawConsumer for DrawLane {
                         }
                     },
                 };
+                if OBSERVE && applicable && prepared.is_none() {
+                    let evidence = evidence.as_mut().expect("run-all evidence");
+                    if let Some(pair) = pair {
+                        self.observe_stages(at, c, cx, pair, self.stages.stand_ins().is_empty(), evidence);
+                        evidence.unevaluated("draw_store:unreached");
+                    } else {
+                        Self::unknown_stages(evidence, "stage_prepare");
+                    }
+                }
                 // Report only, before this command's own unknown writes are booked: every other reason it fails for.
                 let reasons = (cx.unrun.records_uses() && cx.io.holes.wants_reasons()).then(|| self.survey(at, c, cx, pair, prepare_err, s.name));
                 // (No stages: they were just tried, so the notes need not try again.)
@@ -6092,6 +6142,21 @@ impl DrawConsumer for DrawLane {
                 }
             }
         }
+    }
+}
+
+impl DrawConsumer for DrawLane {
+    #[cfg(feature = "live5-timing")]
+    fn not_run(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Verdict {
+        DrawLane::not_run(self, at, c, cx, name_live_not_run())
+    }
+
+    fn draw(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Verdict {
+        self.draw_with::<false>(at, c, cx, None)
+    }
+
+    fn draw_observed(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, evidence: &mut allwhy::Evidence) -> Verdict {
+        self.draw_with::<true>(at, c, cx, Some(evidence))
     }
 
     fn close(&mut self, _cx: &mut Ctx<'_>) {

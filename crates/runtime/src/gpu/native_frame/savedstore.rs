@@ -484,6 +484,10 @@ impl ComputeStore for Arc<SavedStore> {
 }
 
 impl ShaderStore for Arc<SavedStore> {
+    fn observe_compute(&self, id: &ComputeId, lookup: super::compute::ComputeLookup<'_>) -> Result<CsProgram, &'static str> {
+        (**self).observe_compute(id, lookup)
+    }
+
     fn second_form(&self, req: &super::forms::FormRequest<'_>) -> super::forms::Form {
         (**self).second_form(req)
     }
@@ -506,6 +510,15 @@ impl ShaderStore for Arc<SavedStore> {
 }
 
 impl ShaderStore for SavedStore {
+    fn observe_compute(&self, id: &ComputeId, lookup: super::compute::ComputeLookup<'_>) -> Result<CsProgram, &'static str> {
+        use super::compute::ComputeLookup;
+        match lookup {
+            ComputeLookup::Id => self.compute.compute(id),
+            ComputeLookup::Header(header) => self.compute.compute_by_header(id, header),
+            ComputeLookup::Specs(specs, addresses) => self.compute.compute_for(id, specs, addresses),
+        }.map_err(|name| self.named_miss(id, name))
+    }
+
     fn second_form(&self, req: &super::forms::FormRequest<'_>) -> super::forms::Form {
         self.forms.lookup(req)
     }

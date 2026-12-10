@@ -103,6 +103,34 @@ pub(super) fn check(regs: &Regs, colors: &[Option<ColorTarget>; MAX_COLOR], dept
     Ok(())
 }
 
+fn observe_rows(regs: &Regs, rows: &[Row], slot: u32, evidence: &mut super::Evidence) {
+    for row in rows {
+        let addr = row.addr + row.stride * slot;
+        if !regs.proven_addr(addr) {
+            evidence.unevaluated(row.refusal);
+        } else if ctx(regs, addr) & !row.listed != 0 {
+            evidence.failure(row.refusal);
+            evidence.detail(row.refusal, format!("{addr:#x}"));
+        }
+    }
+}
+
+pub(super) fn observe_slot(regs: &Regs, slot: u32, evidence: &mut super::Evidence) {
+    observe_rows(regs, SLOT, slot, evidence);
+    if ctx(regs, 0x28c70 + 0x3c * slot) & (1 << 28) != 0 {
+        observe_rows(regs, SLOT_DCC, slot, evidence);
+    }
+}
+
+pub(super) fn observe(regs: &Regs, _colors: &[Option<ColorTarget>; MAX_COLOR], depth: Option<&DepthTarget>, evidence: &mut super::Evidence) {
+    if let Some(d) = depth {
+        observe_rows(regs, DEPTH, 0, evidence);
+        if d.has_depth { observe_rows(regs, Z_PLANE, 0, evidence); }
+        if d.has_stencil { observe_rows(regs, S_PLANE, 0, evidence); }
+        if ctx(regs, 0x28040) & (1 << 29) != 0 { observe_rows(regs, HTILE, 0, evidence); }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

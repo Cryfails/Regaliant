@@ -39,7 +39,7 @@
 // The lanes that use the contract land after it.
 #![allow(dead_code)]
 
-use super::super::compute::{At, ComputeId, ComputeStore, CsBinding, DispatchPacket, DispatchSpecs, GuestRange, LaxProgram, Verdict};
+use super::super::compute::{At, ComputeId, ComputeStore, CsBinding, CsProgram, DispatchPacket, DispatchSpecs, GuestRange, LaxProgram, Verdict};
 use super::super::reader::CommandCtx;
 use super::super::regs::Regs;
 use super::super::savefmt::{SavedPlaneLayouts, SavedStencilLayout, SavedTexels};
@@ -1789,6 +1789,25 @@ pub trait ImageStore {
     /// Report only (the replay's `also:` list): the refusals a read of this T# would meet that need no new surface, as far
     /// as the store can tell without making or changing anything. A texture whose surface the store would first have to make
     /// or take from an earlier frame is not simulated (the list is then empty). Empty by default.
+    /// Run-all visitors use these read-only queries. Some legacy survey calls also update replay counters.
+    fn observe_texture(&self, _tsharp: &[u32; 8], _write: bool, _uses: ImageUses, _evidence: &mut super::allwhy::Evidence) {}
+
+    fn observe_image_frame(&mut self, _frame: usize) {}
+
+    fn observed_attachment_refused(&self, _base: u64, _layer: u32) -> bool {
+        false
+    }
+
+    fn observed_carried_writers(&self, _base: u64, _lo: u32, _hi: u32, _layers: (u32, u32)) -> Vec<super::allwhy::WriterRef> {
+        Vec::new()
+    }
+
+    fn observed_refused_writers(&self, _base: u64, _lo: u32, _hi: u32, _layers: (u32, u32)) -> Vec<u64> {
+        Vec::new()
+    }
+
+    fn observe_image_reads(&self, _base: u64, _lo: u32, _hi: u32, _layers: (u32, u32), _evidence: &mut super::allwhy::Evidence) {}
+
     fn survey_texture(&self, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> Vec<&'static str> {
         let _ = (tsharp, write, uses);
         Vec::new()
@@ -2118,6 +2137,10 @@ impl GraphicsProgram {
 /// returns that refusal's name. Compute programs: [`ComputeStore::compute`] (`compute.rs`).
 pub trait ShaderStore: ComputeStore {
     fn graphics(&self, key: &GraphicsKey) -> Result<Arc<GraphicsProgram>, &'static str>;
+
+    fn observe_compute(&self, _id: &ComputeId, _lookup: super::super::compute::ComputeLookup<'_>) -> Result<CsProgram, &'static str> {
+        Err("unknown:compute_store_lookup")
+    }
     /// The second form of a pixel program a draw needs (`forms`): the same program with its colour outputs typed by the draw's
     /// targets, or as the dual-source form. It is translated and created on first use, in the background, and kept for the
     /// session only. A store with no service refuses by the name the draw had before forms existed.
@@ -2188,6 +2211,9 @@ impl<'a> Ctx<'a> {
 /// A skipped draw names its hole (address and screen area) and returns the verdict for the rows.
 pub trait DrawConsumer {
     fn draw(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Verdict;
+    fn draw_observed(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, _evidence: &mut super::allwhy::Evidence) -> Verdict {
+        self.draw(at, c, cx)
+    }
     /// Research build (`live5-timing`): the draw as the live engine treats it (not run, its writes noted).
     #[cfg(feature = "live5-timing")]
     fn not_run(&mut self, _at: &At, _c: &CommandCtx<'_>, _cx: &mut Ctx<'_>) -> Verdict {
@@ -2207,6 +2233,9 @@ pub trait DrawConsumer {
 /// hash), with the seam's context. A skipped dispatch names its hole and returns the verdict for the rows.
 pub trait DispatchConsumer {
     fn dispatch(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>) -> Verdict;
+    fn dispatch_observed(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>, _evidence: &mut super::allwhy::Evidence) -> Verdict {
+        self.dispatch(at, d, program, regs, cx)
+    }
     /// A dispatch the reader's book skipped before this consumer (its program is not identified, or its packet is
     /// short): `addr` is the program's address, `why` the book's name. The consumer notes what it may have written;
     /// by default that is unknown.

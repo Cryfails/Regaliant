@@ -233,6 +233,7 @@ pub struct Consumers {
 const USE_KEYMISS_WORDS: u32 = 100;
 
 pub struct World {
+    pub(super) allwhy: Option<super::allwhy::Frame>,
     pub images: Box<dyn ImageStore>,
     pub shaders: Box<dyn ShaderStore>,
     pub draw: Box<dyn DrawConsumer>,
@@ -290,7 +291,7 @@ pub(super) fn settle_held(images: &mut dyn ImageStore, rec: &mut dyn Recorder) -
 
 impl World {
     pub fn new(arena: GpuArena, rec: VkRecorder, c: Consumers) -> World {
-        World { images: c.images, shaders: c.shaders, draw: c.draw, dispatch: c.dispatch, rec, holes: HoleBook::default(), draws: Tally::default(), dispatches: Tally::default(), unrun: Unrun::default(), tainted_at: Vec::new(), refused_at: Vec::new(), pending: None, arena }
+        World { allwhy: None, images: c.images, shaders: c.shaders, draw: c.draw, dispatch: c.dispatch, rec, holes: HoleBook::default(), draws: Tally::default(), dispatches: Tally::default(), unrun: Unrun::default(), tainted_at: Vec::new(), refused_at: Vec::new(), pending: None, arena }
     }
 
     /// Runs `f` with the seam's context and the two consumers.
@@ -367,16 +368,36 @@ impl World {
 
     /// The holes the frame's shaders put in the refusal ring. Called once at frame close, after the final fence (replay
     /// and test builds).
-    pub fn holes_after_fence(&mut self) {
+    fn observe_writers(&mut self) {
+        self.allwhy.as_ref().expect("run-all frame").update_writes(&self.unrun.log);
+    }
+
+    pub fn holes_after_fence<const ALL_WHY: bool>(&mut self) {
+        if ALL_WHY {
+            self.observe_writers();
+        }
         let (found, uses) = self.rec.ring().after_fence();
         // One line a frame: what the refusal sites' gates took (a command without one names every lane's refusal; the reader folds them).
         let (taken, zeroed, missed) = self.rec.ring().gate_line();
         eprintln!("ring gates: {taken} of {zeroed} blocks taken, commands without a gate {missed}");
+        if ALL_WHY {
+            let observed = self.allwhy.as_mut().expect("run-all frame");
+            for hole in &found {
+                observed.fenced(hole, None);
+            }
+        }
         self.holes.0.extend(found);
         // The canonical pointers the resolver kernel took at their low 48 bits join the census row `pointer_canonical_high` (a count, not a read).
         crate::gpu::native_frame::guest::add_pointer_canonical_high(uses.iter().filter(|u| u.code == rdna::kernels::USE_POINTER_CANONICAL).count() as u64);
         // The replay's strict check of what GPU-resolved reads bound, against the books as they were at each command.
-        self.holes.0.extend(crate::gpu::native_frame::resolve::strict_check(&uses.iter().copied().filter(|u| u.code != USE_KEYMISS_WORDS && u.code != rdna::kernels::USE_POINTER_CANONICAL).collect::<Vec<_>>(), &self.unrun));
+        let uses: Vec<_> = uses.into_iter().filter(|u| u.code != USE_KEYMISS_WORDS && u.code != rdna::kernels::USE_POINTER_CANONICAL).collect();
+        let checked = if ALL_WHY {
+            let observed = self.allwhy.as_mut().expect("run-all frame");
+            crate::gpu::native_frame::resolve::strict_check_observed(&uses, &self.unrun, observed)
+        } else {
+            crate::gpu::native_frame::resolve::strict_check(&uses, &self.unrun)
+        };
+        self.holes.0.extend(checked);
     }
 
     /// What a session keeps after a frame: the consumers, the recorder and the arena (the frame's holes and tallies are
@@ -622,11 +643,11 @@ fn is_dispatch(opcode: u32) -> bool {
 
 /// The reader's command hook sends draws to the draw consumer. The compute book sends
 /// dispatches and their refusals to DispatchAdapter.
-struct Hook {
+struct Hook<const ALL_WHY: bool> {
     sh: Arc<Shared>,
 }
 
-impl CommandHook for Hook {
+impl<const ALL_WHY: bool> CommandHook for Hook<ALL_WHY> {
     fn command(&mut self, c: &CommandCtx<'_>) {
         let at = At { queue: c.queue, submit: c.submit, packet: c.at, seq: c.seq };
         self.sh.baton.progress();
@@ -641,20 +662,21 @@ impl CommandHook for Hook {
         if let Some(n) = w.unrun.notes.as_mut() {
             n.insert(at.cmd(), CmdNote { order: n.len() as u64, kind: "draw", packet: at.packet, ..CmdNote::default() });
         }
-        #[cfg(not(feature = "live5-timing"))]
-        let v = w.with_ctx(|cx, draw, _| draw.draw(&at, c, cx));
-        #[cfg(feature = "live5-timing")]
-        let v = w.with_ctx(|cx, draw, _| {
-            if !super::super::live5time::on() {
-                return draw.draw(&at, c, cx);
-            }
-            let log = std::cell::Cell::new(0);
-            super::super::live5time::timed(false, || log.get(), |v: &Verdict| match v { Verdict::Skip(n) | Verdict::SkipDetail(n, _) => *n, Verdict::Done => "done" }, || {
-                let v = draw.not_run(&at, c, cx);
-                log.set(cx.unrun.book().map_or(0, |u| u.log_len()));
-                v
-            })
-        });
+        let v = if ALL_WHY {
+            let opcode = if c.instance_ids.is_some() { crate::hle::libs::agc_cmd::pop::DRAW_INDEX_MULTI_INSTANCED } else { c.opcode };
+            w.observe_writers();
+            let start = w.holes.0.len();
+            let mut evidence = std::mem::take(w.allwhy.as_mut().expect("run-all frame").start(at, opcode));
+            let verdict = w.with_ctx(|cx, draw, _| draw.draw_observed(&at, c, cx, &mut evidence));
+            let first = super::allwhy::first_hole(&w.holes.0[start..], at, verdict);
+            let tainted = w.unrun.taint.is_tainted(at.cmd());
+            let observed = w.allwhy.as_mut().expect("run-all frame");
+            *observed.start(at, opcode) = evidence;
+            observed.finish(at, opcode, verdict, first, tainted, false);
+            verdict
+        } else {
+            issue_draw(&mut w, &at, c)
+        };
         let tainted = w.unrun.taint.is_tainted(at.cmd());
         note_verdict(&mut w.unrun, at.cmd(), &v, tainted);
         if tainted && v == Verdict::Done {
@@ -666,15 +688,55 @@ impl CommandHook for Hook {
         }
         w.draws.note_taint(v, tainted);
     }
+
+    fn replay_dispatch_packet(&mut self, at: At, opcode: u32, regs: &Regs, packet: &Result<DispatchPacket, &'static str>) {
+        if !ALL_WHY {
+            return;
+        }
+        let mut w = self.sh.world();
+        let evidence = w.allwhy.as_mut().expect("run-all frame").start(at, opcode);
+        super::super::regs::regvalid::observe_dispatch(regs, evidence);
+        super::super::compute::observe_packet(at, regs, packet, evidence);
+    }
+
+    fn replay_reader_draw(&mut self, at: At, opcode: u32, reason: Option<(&'static str, u32)>) {
+        if ALL_WHY {
+            let mut w = self.sh.world();
+            let observed = w.allwhy.as_mut().expect("run-all frame");
+            let verdict = reason.map_or(Verdict::Done, |(name, detail)| Verdict::SkipDetail(name, detail));
+            if reason.is_some() {
+                let block = if opcode == crate::hle::libs::agc_cmd::pop::DRAW_INDEX_MULTI_INSTANCED { "multi_instanced_inputs" } else { "command_operands" };
+                observed.start(at, opcode).unevaluated(format!("{block}:packet_layout"));
+            }
+            observed.finish(at, opcode, verdict, reason.map(|(name, _)| name.to_owned()), false, true);
+        }
+    }
+}
+
+fn issue_draw(w: &mut World, at: &At, c: &CommandCtx<'_>) -> Verdict {
+    #[cfg(not(feature = "live5-timing"))]
+    return w.with_ctx(|cx, draw, _| draw.draw(at, c, cx));
+    #[cfg(feature = "live5-timing")]
+    w.with_ctx(|cx, draw, _| {
+            if !super::super::live5time::on() {
+                return draw.draw(at, c, cx);
+            }
+            let log = std::cell::Cell::new(0);
+            super::super::live5time::timed(false, || log.get(), |v: &Verdict| match v { Verdict::Skip(n) | Verdict::SkipDetail(n, _) => *n, Verdict::Done => "done" }, || {
+                let v = draw.not_run(at, c, cx);
+                log.set(cx.unrun.book().map_or(0, |u| u.log_len()));
+                v
+            })
+    })
 }
 
 /// The compute book's sink: a dispatch of an identified program goes to the dispatch consumer, after the open
 /// rendering instance is closed.
-struct DispatchAdapter {
+struct DispatchAdapter<const ALL_WHY: bool> {
     sh: Arc<Shared>,
 }
 
-impl DispatchSink for DispatchAdapter {
+impl<const ALL_WHY: bool> DispatchSink for DispatchAdapter<ALL_WHY> {
     fn dispatch(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs) -> Verdict {
         self.sh.baton.progress();
         let mut w = self.sh.world();
@@ -685,8 +747,17 @@ impl DispatchSink for DispatchAdapter {
         if let Some(n) = w.unrun.notes.as_mut() {
             n.insert(at.cmd(), CmdNote { order: n.len() as u64, kind: "dispatch", packet: at.packet, program: format!("cs={program:x}"), ..CmdNote::default() });
         }
+        let opcode = if ALL_WHY && d.groups.is_none() { op::DISPATCH_INDIRECT } else { op::DISPATCH_DIRECT };
+        let mut evidence = ALL_WHY.then(|| {
+            w.observe_writers();
+            std::mem::take(w.allwhy.as_mut().expect("run-all frame").start(*at, opcode))
+        });
+        let start = if ALL_WHY { w.holes.0.len() } else { 0 };
         let v = w.with_ctx(|cx, draw, dispatch| {
             draw.close(cx);
+            if ALL_WHY {
+                return dispatch.dispatch_observed(at, d, program, regs, cx, evidence.as_mut().expect("run-all evidence"));
+            }
             // A skipped dispatch notes the ranges it would have written (the consumer's duty, see `Unrun`).
             #[cfg(feature = "live5-timing")]
             if super::super::live5time::on() {
@@ -705,6 +776,12 @@ impl DispatchSink for DispatchAdapter {
         note_verdict(&mut w.unrun, at.cmd(), &v, tainted);
         if tainted && v == Verdict::Done {
             w.tainted_at.push((*at, true));
+        }
+        if ALL_WHY {
+            let first = super::allwhy::first_hole(&w.holes.0[start..], *at, v);
+            let observed = w.allwhy.as_mut().expect("run-all frame");
+            *observed.start(*at, opcode) = evidence.expect("run-all evidence");
+            observed.finish(*at, opcode, v, first, tainted, false);
         }
         if w.unrun.run_all && let Verdict::Skip(n) | Verdict::SkipDetail(n, _) = v {
             let hole = w.holes.0.iter().rev().take(4).find(|h| h.at.is_some_and(|a| a.seq == at.seq && a.queue == at.queue)).map_or_else(|| n.to_string(), |h| h.name.clone());
@@ -732,6 +809,9 @@ impl DispatchSink for DispatchAdapter {
         w.unrun.cmd = at.cmd();
         w.images.set_command(at.cmd());
         w.with_ctx(|cx, _, dispatch| dispatch.packet_refused_before(at, addr, program, regs, why, cx));
+        if ALL_WHY {
+            finish_early_dispatch(&mut w, *at, why, "dispatch_launch:packet");
+        }
     }
 
     fn skipped(&mut self, at: &At, addr: Option<u64>, regs: &Regs, why: &'static str) {
@@ -749,7 +829,17 @@ impl DispatchSink for DispatchAdapter {
             Some(addr) => dispatch.skipped_before(at, addr, regs, why, cx),
             None => cx.unrun.raise(why),
         });
+        if ALL_WHY {
+            let missing = if addr.is_some() { "dispatch_shader:registry" } else { "dispatch_shader:register_proof" };
+            finish_early_dispatch(&mut w, *at, why, missing);
+        }
     }
+}
+
+fn finish_early_dispatch(w: &mut World, at: At, why: &'static str, missing: &str) {
+    let observed = w.allwhy.as_mut().expect("run-all frame");
+    observed.start(at, op::DISPATCH_DIRECT).unevaluated(missing);
+    observed.finish(at, op::DISPATCH_DIRECT, Verdict::Skip(why), Some(why.to_owned()), false, true);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1150,7 +1240,7 @@ pub struct QueueEnd {
     pub name: String,
 }
 
-fn queue_thread(sh: &Arc<Shared>, qi: usize, work: &QueueWork, seed: Option<&RegSeed>) -> QueueEnd {
+fn queue_thread<const ALL_WHY: bool>(sh: &Arc<Shared>, qi: usize, work: &QueueWork, seed: Option<&RegSeed>) -> QueueEnd {
     sh.baton.start(qi);
     let name = queue_name(work.queue);
     let host = Arc::new(QueueHost { sh: sh.clone(), q: qi, last_read: AtomicU64::new(0) });
@@ -1160,10 +1250,10 @@ fn queue_thread(sh: &Arc<Shared>, qi: usize, work: &QueueWork, seed: Option<&Reg
     }
     rd.cpu_pages = sh.cpu_pages.clone();
     let registry: Arc<dyn ProgramRegistry> = sh.registry.clone();
-    rd.hook = Some(Box::new(Hook { sh: sh.clone() }));
+    rd.hook = Some(Box::new(Hook::<ALL_WHY> { sh: sh.clone() }));
     rd.enable_compute(registry);
     if let Some(cs) = rd.cs.as_mut() {
-        cs.sink = Some(Box::new(DispatchAdapter { sh: sh.clone() }));
+        cs.sink = Some(Box::new(DispatchAdapter::<ALL_WHY> { sh: sh.clone() }));
     }
     for item in &work.items {
         if sh.baton.is_dead(qi) {
@@ -1171,7 +1261,7 @@ fn queue_thread(sh: &Arc<Shared>, qi: usize, work: &QueueWork, seed: Option<&Reg
         }
         match *item {
             Item::Start => rd.counts.submits += 1,
-            Item::Run(a, n) => rd.run(a, n),
+            Item::Run(a, n) => if ALL_WHY { rd.run_all_replay(a, n) } else { rd.run(a, n) },
         }
     }
     let dead = sh.baton.is_dead(qi);
@@ -1197,13 +1287,21 @@ fn queue_thread(sh: &Arc<Shared>, qi: usize, work: &QueueWork, seed: Option<&Reg
 
 /// Walks every queue: one thread each, the baton passing in the trace's order. The ends come back in the same order.
 pub fn walk(sh: &Arc<Shared>, plan: &[QueueWork], seeds: &[(u32, RegSeed)]) -> Vec<QueueEnd> {
+    walk_with::<false>(sh, plan, seeds)
+}
+
+pub(super) fn walk_observed(sh: &Arc<Shared>, plan: &[QueueWork], seeds: &[(u32, RegSeed)]) -> Vec<QueueEnd> {
+    walk_with::<true>(sh, plan, seeds)
+}
+
+fn walk_with<const ALL_WHY: bool>(sh: &Arc<Shared>, plan: &[QueueWork], seeds: &[(u32, RegSeed)]) -> Vec<QueueEnd> {
     std::thread::scope(|scope| {
         let handles: Vec<_> = plan
             .iter()
             .enumerate()
             .map(|(qi, w)| {
                 let seed = seeds.iter().find(|(q, _)| *q == w.queue).map(|(_, s)| s);
-                std::thread::Builder::new().name(format!("issue-{}", queue_name(w.queue))).stack_size(16 << 20).spawn_scoped(scope, move || queue_thread(sh, qi, w, seed)).expect("spawn a queue thread")
+                std::thread::Builder::new().name(format!("issue-{}", queue_name(w.queue))).stack_size(16 << 20).spawn_scoped(scope, move || queue_thread::<ALL_WHY>(sh, qi, w, seed)).expect("spawn a queue thread")
             })
             .collect();
         handles.into_iter().map(|h| h.join().expect("a queue thread panicked")).collect()

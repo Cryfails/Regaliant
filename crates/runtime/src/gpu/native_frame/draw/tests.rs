@@ -6937,3 +6937,36 @@ fn a_multi_instanced_ids_table_for_the_form_that_subtracts_the_start_instance_is
     let mut odd = indexed_rig();
     assert_eq!(odd.draw_ids(&regs, op::DRAW_INDEX_2, &payload, 2, false, Some(IDS_AT + 2)), Verdict::Skip(refusal::MULTI_INSTANCED_IDS_MISALIGNED));
 }
+
+#[test]
+fn allwhy_a_predicated_draw_also_names_unset_instances_and_keeps_its_verdict() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let regs = regs_with(0x10d0980000);
+    let at = At { queue: 0, submit: 1, packet: 0x2000, seq: 3 };
+    let c = CommandCtx {
+        queue: at.queue, submit: at.submit, seq: at.seq, opcode: op::DRAW_INDEX_AUTO, at: at.packet,
+        payload: &[3, 2], regs: &regs, index_base: 0, index_count: 0, draw_indirect_base: 0,
+        dispatch_indirect_base: 0, bases_unknown: 0, num_instances: 1, num_instances_set: false,
+        predicated: true, instance_ids: None,
+    };
+    let run = |observe| {
+        let mut r = rig();
+        script_textured(&mut r, 0x1000, 0x10_0100);
+        r.unrun.run_all = true;
+        let io = Io { arena: &r.arena, rec: &mut r.rec, holes: &mut r.holes };
+        let mut cx = Ctx::replay(io, &mut r.imgs, &r.store, &mut r.unrun);
+        let mut evidence = allwhy::Evidence::default();
+        let verdict = if observe { r.lane.draw_observed(&at, &c, &mut cx, &mut evidence) } else { r.lane.draw(&at, &c, &mut cx) };
+        assert_eq!(verdict, Verdict::Skip(refusal::DRAW_PREDICATED));
+        assert_eq!(count(&r.log.borrow(), "draw cb"), 0);
+        assert_eq!(r.holes.0.last().map(|h| h.name.as_str()), Some(refusal::DRAW_PREDICATED));
+        assert_eq!(evidence.contains(refusal::DRAW_PREDICATED), observe);
+        assert_eq!(evidence.contains(refusal::NUM_INSTANCES_UNSET), observe);
+        (r.holes.0.iter().map(ToString::to_string).collect::<Vec<_>>(), r.unrun.log, r.unrun.taint)
+    };
+    assert_eq!(run(false), run(true));
+
+    let mut r = rig();
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    assert_eq!(r.auto(&regs), Verdict::Done);
+}

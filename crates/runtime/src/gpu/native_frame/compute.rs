@@ -373,18 +373,20 @@ pub fn registers_refusal(regs: &Regs, prog: &CsProgram, wave64: bool) -> Option<
     if bad == 0 {
         return vgpr_refusal(rsrc1 & c.vgpr_mask, prog, wave64);
     }
-    FIELDS.iter().filter(|f| f.space == Space::Sh).find_map(|f| {
-        let v = regs.get(Space::Sh, f.index);
-        let field = (v & f.mask()) >> f.lo;
-        match f.rule {
-            FieldRule::Undefined if field != 0 => Some((refusal::REG_FIELD_UNDEFINED, f.address())),
-            FieldRule::AtMost(m) if field > m => Some((refusal::REG_FIELD_UNDEFINED, f.address())),
-            FieldRule::NoEffectWithoutTrap if field != 0 && regs.get(Space::Sh, REG_RSRC2) & rdna::translate::RSRC2_TRAP_PRESENT != 0 => Some((refusal::REG_FIELD_UNDEFINED, f.address())),
-            FieldRule::Unmodeled(want) if field != want => Some((refusal::REG_FIELD_UNMODELED, f.address())),
-            FieldRule::Program if (rsrc1 ^ prog.rsrc1) & f.mask() != 0 => Some((refusal::FLOAT_MODE_DIFFERS, f.address())),
-            _ => None,
-        }
-    })
+    FIELDS.iter().filter(|f| f.space == Space::Sh).find_map(|f| field_refusal(regs, f, Some(prog)))
+}
+
+fn field_refusal(regs: &Regs, f: &Field, prog: Option<&CsProgram>) -> Option<(&'static str, u32)> {
+    let v = regs.get(Space::Sh, f.index);
+    let field = (v & f.mask()) >> f.lo;
+    match f.rule {
+        FieldRule::Undefined if field != 0 => Some((refusal::REG_FIELD_UNDEFINED, f.address())),
+        FieldRule::AtMost(m) if field > m => Some((refusal::REG_FIELD_UNDEFINED, f.address())),
+        FieldRule::NoEffectWithoutTrap if field != 0 && regs.get(Space::Sh, REG_RSRC2) & rdna::translate::RSRC2_TRAP_PRESENT != 0 => Some((refusal::REG_FIELD_UNDEFINED, f.address())),
+        FieldRule::Unmodeled(want) if field != want => Some((refusal::REG_FIELD_UNMODELED, f.address())),
+        FieldRule::Program if prog.is_some_and(|p| (v ^ p.rsrc1) & f.mask() != 0) => Some((refusal::FLOAT_MODE_DIFFERS, f.address())),
+        _ => None,
+    }
 }
 
 /// The fields of the compute registers in force that carry a value the dispatch takes without reading it: a nonzero `WaveOnly` field,
@@ -426,6 +428,83 @@ fn vgpr_refusal(vgprs_field: u32, prog: &CsProgram, wave64: bool) -> Option<(&'s
         return Some((refusal::VGPR_ALLOCATION_DIFFERS, 0xB848));
     }
     None
+}
+
+use super::issue::allwhy;
+
+const fn sh_address(index: u32) -> u32 {
+    0xb000 + 4 * index
+}
+
+pub(super) fn observe_packet(_at: At, regs: &Regs, packet: &Result<DispatchPacket, &'static str>, evidence: &mut allwhy::Evidence) {
+    let d = match packet {
+        Ok(d) => d,
+        Err(name) => {
+            evidence.failure(*name);
+            evidence.unevaluated("dispatch_initiator:packet");
+            evidence.unevaluated("dispatch_arguments:packet");
+            return;
+        }
+    };
+    if d.predicated {
+        evidence.failure(refusal::PREDICATION_UNPROVEN);
+    }
+    if shader_en_clear_noop(d.initiator) {
+        return;
+    }
+    if let Some((name, detail)) = initiator_refusal(d.initiator) {
+        evidence.failure(name);
+        if let Some(bits) = detail {
+            evidence.detail(name, format!("{bits:#x}"));
+        }
+    }
+    let local = observe_local(regs, d.initiator, evidence);
+    if d.indirect.is_some() && d.initiator & INITIATOR_FORCE_START_AT_000 == 0 {
+        let start = start_of(regs);
+        let proved: [bool; 3] = std::array::from_fn(|i| regs.proven_addr(sh_address(REG_START_X + i as u32)));
+        if proved.into_iter().zip(start).any(|(known, value)| known && value != 0) {
+            evidence.failure(refusal::INDIRECT_DISPATCH_START_OFFSET);
+        } else if !proved.into_iter().all(|p| p) {
+            evidence.unevaluated("dispatch_start:register_proof");
+        }
+    }
+    if let Some((name, addr)) = (regs.proven_addr(sh_address(REG_RSRC2))
+        && (regs.get(Space::Sh, REG_RSRC2) >> 1) & 0x1f > MAX_USER_SGPRS).then_some((refusal::USER_SGPR_OVER_16, sh_address(REG_RSRC2)))
+    {
+        evidence.failure(name);
+        evidence.detail(name, format!("{addr:#x}"));
+    }
+    if local.is_none() && d.initiator & INITIATOR_USE_THREAD_DIMENSIONS != 0 {
+        evidence.unevaluated("dispatch_workgroup_conversion:local_size");
+    }
+}
+
+fn observe_local(regs: &Regs, initiator: u32, evidence: &mut allwhy::Evidence) -> Option<[u32; 3]> {
+    let mut all_proved = true;
+    let mut any_partial = false;
+    let local = std::array::from_fn(|axis| {
+        let index = REG_NUM_THREAD_X + axis as u32;
+        if !regs.proven_addr(sh_address(index)) {
+            evidence.unevaluated(format!("dispatch_local_size:axis_{axis}"));
+            all_proved = false;
+            return 0;
+        }
+        let word = regs.get(Space::Sh, index);
+        if word >> 16 != 0 {
+            evidence.failure(refusal::PARTIAL_GROUP);
+            evidence.detail(refusal::PARTIAL_GROUP, format!("axis_{axis}"));
+            any_partial = true;
+        }
+        word & 0xffff
+    });
+    if !any_partial && initiator & INITIATOR_PARTIAL_TG_EN != 0 {
+        if !all_proved {
+            evidence.unevaluated(refusal::PARTIAL_TG_EN_WITHOUT_COUNTS);
+        } else if partial_tg_en_without_counts(initiator, regs) {
+            evidence.failure(refusal::PARTIAL_TG_EN_WITHOUT_COUNTS);
+        }
+    }
+    all_proved.then_some(local)
 }
 
 /// The dispatch initiator's own refusal: a bit no source defines (`INITIATOR_BITS_UNKNOWN`, the bits as the detail).
@@ -1363,6 +1442,13 @@ pub struct LaxProgram {
 }
 
 /// Contracts section 5, `ShaderStore::compute`. Lookup only: nothing compiles in a frame.
+#[derive(Clone, Copy)]
+pub(crate) enum ComputeLookup<'a> {
+    Id,
+    Header(&'a DispatchHeader),
+    Specs(&'a DispatchSpecs, bool),
+}
+
 pub trait ComputeStore: Send + Sync {
     fn compute(&self, id: &ComputeId) -> Result<CsProgram, &'static str>;
 
@@ -2005,7 +2091,7 @@ pub(super) fn table_vsharp_bytes(v: &Vsharp) -> Option<u64> {
 /// words read, it has a base and a format the device has (the old table's, or the native map's where the device offers it: `vkformat::resolve`), a dimension, and the dimension of the first usable entry. A word the
 /// save does not prove refuses the dispatch (as every descriptor word does); any other unreadable word is an unusable entry,
 /// with its own name in the second part (`strict`: every word error refuses, as a draw's stage decode does). A V# a shader wrote has no range the CPU can check: `image_table_unchecked`.
-pub(super) fn read_table(guest: &Guest<'_>, res: &rdna::analysis::Resource, user: &[u32], code_base: u64, strict: bool) -> Result<TableRead, Why> {
+pub(super) fn read_table<const OBSERVE: bool>(guest: &super::guest::GuestReader<'_, OBSERVE>, res: &rdna::analysis::Resource, user: &[u32], code_base: u64, strict: bool) -> Result<TableRead, Why> {
     let ptr_form = res.dwords.len() == 2;
     let (addr, bias, bytes) = if ptr_form {
         let (addr, bias) = guest.pair_addr(&res.dwords, user, code_base)?;
@@ -2082,7 +2168,15 @@ pub(super) fn read_table(guest: &Guest<'_>, res: &rdna::analysis::Resource, user
         let dim = ImageDim::from_type(t.ty, t.depth);
         // (A T# format the old table maps, or one the native map offers on this device: `vkformat::resolve`, the map the view is made by,
         // so the entry's view carries the format's channel order. Nothing is asked of the device for a format the old table maps.)
-        let usable = why.is_none() && t.base != 0 && super::images::vkformat::resolve(t.format).is_ok() && dim.is_some() && first.is_none_or(|f| Some(f) == dim);
+        let usable = why.is_none() && t.base != 0 && (if OBSERVE {
+            match super::images::vkformat::observe_resolve(t.format) {
+                Ok(Some(_)) => true,
+                Ok(None) => return Err(Why::at("unknown:image_table_format:device_offer", a)),
+                Err(_) => false,
+            }
+        } else {
+            super::images::vkformat::resolve(t.format).is_ok()
+        }) && dim.is_some() && first.is_none_or(|f| Some(f) == dim);
         if usable && first.is_none() {
             first = dim;
         }
@@ -2476,6 +2570,11 @@ impl SeamCompute {
         made.map_err(|n| Why::at(n, addr))
     }
 
+    fn observed_plan(&self, arena: &dyn Arena, program: u64, addr: u64, rsrc2: u32, seeds: rdna::analysis::Seeds) -> Result<Arc<Analysed>, Why> {
+        let key = (program, addr, rsrc2, seeds);
+        self.facts.get(&key).cloned().unwrap_or_else(|| Self::analyse(arena, program, addr, rsrc2, seeds)).map_err(|n| Why::at(n, addr))
+    }
+
     fn analyse(arena: &dyn Arena, program: u64, addr: u64, rsrc2: u32, seeds: rdna::analysis::Seeds) -> Facts {
         let user_sgprs = (rsrc2 >> 1) & 0x1F;
         let mut read_any = false;
@@ -2591,10 +2690,15 @@ impl SeamCompute {
         }
         let code_base = program_address(regs);
         let analysed = self.plan(arena, program, code_base, regs.get(Space::Sh, REG_RSRC2), tid_seeds(regs))?;
-        let plan = &analysed.plan;
+        self.dispatch_specs_of::<false>(arena, unrun, at, regs, &analysed.plan, unrun.is_some_and(|u| u.run_all()))
+    }
+
+    fn dispatch_specs_of<const OBSERVE: bool>(&self, arena: &dyn Arena, unrun: Option<super::issue::seam::BookRef<'_>>, at: &At, regs: &Regs, plan: &Plan, allow_lax: bool) -> Result<(Vec<Option<ResSpec>>, bool), Why> {
+        let user_sgprs = (regs.get(Space::Sh, REG_RSRC2) >> 1) & 0x1f;
+        let code_base = program_address(regs);
         let user: Vec<u32> = (0..user_sgprs).map(|i| regs.get(Space::Sh, REG_USER_DATA + i)).collect();
-        let lax = unrun.is_some_and(|u| u.run_all()).then_some(&self.lax);
-        let guest = Guest { arena, stale: &self.stale, unrun, blanket: true, log: None, sub: arena.submission(at.queue, at.submit), lax };
+        let lax = allow_lax.then_some(&self.lax);
+        let guest = super::guest::GuestReader::<OBSERVE> { arena, stale: &self.stale, unrun, blanket: true, log: None, sub: arena.submission(at.queue, at.submit), lax };
         let mut addresses = false;
         let specs = plan.resources.iter().map(|res| {
             if !matches!(res.kind, ResKind::Buffer | ResKind::Image | ResKind::ImageTable) {
@@ -2629,7 +2733,7 @@ impl SeamCompute {
         Ok((specs, addresses))
     }
 
-    fn run(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>, notes: &mut Vec<Hole>) -> Result<(), Why> {
+    fn run_observation<const ALL_WHY: bool>(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>, notes: &mut Vec<Hole>, mut evidence: Option<&mut allwhy::Evidence>) -> Result<(), Why> {
         // (`DS_HEAP_PROBE`: names the program of the command whose writes follow; one relaxed flag read when off.)
         crate::heapprobe::set_program(program);
         // The recorder's write epoch before this command declares anything (`resolve::Stamp`).
@@ -2714,6 +2818,14 @@ impl SeamCompute {
                 },
             }
         };
+        if ALL_WHY {
+            if let Some((lax, refusal)) = &stand_in {
+                let evidence = evidence.as_mut().expect("run-all evidence");
+                for form in &lax.forms {
+                    evidence.stand_in(refusal, &format!("{}{}", super::issue::taint::STAND_IN_LAX, form));
+                }
+            }
+        }
         #[cfg(feature = "live5-timing")]
         super::live5time::mark(super::live5time::Part::DPlan);
         if prog.denorm32_left {
@@ -3841,7 +3953,7 @@ impl SeamCompute {
             // Memory no range names was read by address: a later write waits for it.
             cx.io.rec.read_unbounded();
             if uses {
-                super::resolve::note_proofs(cx, at, &jobs);
+                super::resolve::note_proofs::<ALL_WHY>(cx, at, &jobs, evidence.as_deref());
             }
         }
         // The fixed layout (`bindless`) has no descriptor of the program's own: the SGPR block is read by its device address (push
@@ -4118,15 +4230,20 @@ impl SeamCompute {
     }
 }
 
-impl DispatchConsumer for SeamCompute {
-    fn begin_frame(&mut self) {
-        self.new_frame();
-    }
-
-    fn dispatch(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>) -> Verdict {
+impl SeamCompute {
+    fn dispatch_with<const ALL_WHY: bool>(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>, mut evidence: Option<&mut allwhy::Evidence>) -> Verdict {
+        if ALL_WHY {
+            self.observe(at, d, program, regs, cx, evidence.as_deref_mut().expect("run-all evidence"));
+        }
         let mut notes = Vec::new();
         cx.unrun.taint_begin();
-        match self.run(at, d, program, regs, cx, &mut notes) {
+        let result = self.run_observation::<ALL_WHY>(at, d, program, regs, cx, &mut notes, evidence.as_deref_mut());
+        if ALL_WHY {
+            if let Some(taint) = cx.unrun.taint() {
+                evidence.as_mut().expect("run-all evidence").taints(&taint.cur);
+            }
+        }
+        match result {
             Ok(()) => {
                 // `--run-all`: it ran; with a reason found it is tainted, and what it wrote is tainted for later readers (as the
                 // book keeps what a skipped dispatch would have written).
@@ -4153,6 +4270,20 @@ impl DispatchConsumer for SeamCompute {
                 why.verdict()
             }
         }
+    }
+}
+
+impl DispatchConsumer for SeamCompute {
+    fn begin_frame(&mut self) {
+        self.new_frame();
+    }
+
+    fn dispatch(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>) -> Verdict {
+        self.dispatch_with::<false>(at, d, program, regs, cx, None)
+    }
+
+    fn dispatch_observed(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>, evidence: &mut allwhy::Evidence) -> Verdict {
+        self.dispatch_with::<true>(at, d, program, regs, cx, Some(evidence))
     }
 
     fn skipped_before(&mut self, at: &At, addr: u64, regs: &Regs, _why: &'static str, cx: &mut Ctx<'_>) {

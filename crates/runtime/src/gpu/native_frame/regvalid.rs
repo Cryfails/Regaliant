@@ -769,6 +769,128 @@ fn cs_name(regs: &Regs) -> &'static str {
         .unwrap_or(REGISTER_UNWRITTEN)
 }
 
+use crate::gpu::native_frame::issue::allwhy::Evidence;
+
+fn observe_entry(regs: &Regs, space: Space, e: &Ent, applies: Option<bool>, evidence: &mut Evidence) {
+    match applies {
+        Some(true) if !regs.proof.test(space, index_of(space, e.addr)) => {
+            evidence.failure(missing_name(space, e, &regs.proof));
+        }
+        None => evidence.unevaluated(format!("register_applicability:{}", e.name)),
+        _ => {}
+    }
+}
+
+pub(crate) fn observe_dispatch(regs: &Regs, evidence: &mut Evidence) {
+    let g = regs.proven_addr(CS_RSRC2).then(|| Gates::of_dispatch(regs));
+    for e in CS_SH {
+        let applies = if e.gate == Gate::Always { Some(true) } else { g.as_ref().map(|g| g.applies(e)) };
+        observe_entry(regs, Space::Sh, e, applies, evidence);
+    }
+}
+
+pub(crate) fn observe_draw(regs: &Regs, opcode: u32, evidence: &mut Evidence) {
+    use crate::gpu::native_frame::{images, targets};
+    if !regs.proven_addr(targets::CB_COLOR_CONTROL) {
+        // Even the route's selector failed. Entries exclusive to one route have unknown applicability.
+        let table = resolve_table();
+        if let Some(e) = table.always.iter().find(|e| e.addr == targets::CB_COLOR_CONTROL) {
+            observe_entry(regs, Space::Ctx, e, Some(true), evidence);
+        }
+        for (space, list) in [(Space::Uc, DRAW_UC), (Space::Sh, DRAW_SH), (Space::Ctx, DRAW_CTX)] {
+            for e in list {
+                if e.addr == targets::CB_COLOR_CONTROL {
+                    continue;
+                }
+                let common = space == Space::Ctx && e.gate == Gate::Always && table.always.iter().any(|r| r.addr == e.addr);
+                observe_entry(regs, space, e, common.then_some(true), evidence);
+            }
+        }
+        return;
+    }
+    if targets::cb_mode(regs) == targets::CB_MODE_RESOLVE {
+        let table = resolve_table();
+        for e in &table.always {
+            observe_entry(regs, Space::Ctx, e, Some(true), evidence);
+        }
+        let compressed = |i| regs.proven_addr(images::color_info_addr(i)).then(|| {
+            let info = ctx_word(regs, images::color_info_addr(i));
+            info & (1 << 28) != 0 && (info >> 2) & 31 != 0
+        });
+        let dcc = either(compressed(0), compressed(1));
+        for i in 0..8 {
+            let info = images::color_info_addr(i);
+            let valid = regs.proven_addr(info).then(|| (ctx_word(regs, info) >> 2) & 31 != 0);
+            for e in &table.view[i as usize] {
+                observe_entry(regs, Space::Ctx, e, valid, evidence);
+            }
+            for e in &table.dcc[i as usize] {
+                let applies = match (dcc, compressed(i)) {
+                    (Some(false), _) | (_, Some(false)) => Some(false),
+                    (Some(true), Some(true)) => Some(true),
+                    _ => None,
+                };
+                observe_entry(regs, Space::Ctx, e, applies, evidence);
+            }
+        }
+        return;
+    }
+
+    let g = Gates::of_draw(regs, opcode);
+    let ps_on = either(
+        regs.proven_addr(PS_PGM_LO).then(|| sh_word(regs, PS_PGM_LO) != 0),
+        regs.proven_addr(PS_PGM_HI).then(|| sh_word(regs, PS_PGM_HI) & 0xff != 0),
+    );
+    let prim = regs.proven_addr(VGT_PRIMITIVE_TYPE).then(|| regs.get(Space::Uc, ((VGT_PRIMITIVE_TYPE - UC_BASE) / 4) as u32) & 0x3f);
+    let ctx = |addr| regs.proven_addr(addr).then(|| ctx_word(regs, addr));
+    let poly = ctx(0x28814).map(|v| v & 0x18 != 0);
+    let depth = either(ctx(0x28040).map(|v| v & 3 != 0), ctx(0x28044).map(|v| v & 1 != 0));
+    let slot = |i: u8| {
+        let shift = u32::from(i) * 4;
+        let fields = [ctx(0x28238), ctx(0x2823c), ctx(0x28714)];
+        if fields.iter().any(|v| v.is_some_and(|v| (v >> shift) & 15 == 0)) {
+            Some(false)
+        } else {
+            fields.iter().all(Option::is_some).then(|| g.applies_gate(Gate::Slot(i)))
+        }
+    };
+    let colors = (0..8u8).map(slot).reduce(either).flatten();
+    for (space, list) in [(Space::Uc, DRAW_UC), (Space::Sh, DRAW_SH), (Space::Ctx, DRAW_CTX)] {
+        for e in list {
+            let applies = match e.gate {
+                Gate::Always | Gate::Indexed => Some(g.applies(e)),
+                Gate::PsOn => ps_on,
+                Gate::Lines => either(prim.map(|v| matches!(v, 2 | 3)), poly),
+                Gate::Points => either(prim.map(|v| v == 1), poly),
+                Gate::ColorAny => colors,
+                Gate::DepthBound => depth,
+                Gate::DepthBoundsEn => ctx(0x28800).map(|v| v & 8 != 0),
+                Gate::VportScissor => ctx(0x28a48).map(|v| v & 2 != 0),
+                Gate::Restart if !indexed_geometry(opcode) || prim.is_some_and(|v| !matches!(v, 1..=6)) => Some(false),
+                Gate::Restart => prim.zip(ctx(RESTART_ENABLE)).map(|_| g.applies(e)),
+                Gate::Msaa | Gate::Msaa8 | Gate::Msaa16 => ctx(0x28be0).and_then(|_| super::super::msaa::log2_samples(regs).ok()).map(|_| g.applies(e)),
+                Gate::ColorInputs => either(ps_on, colors),
+                Gate::Slot(i) => slot(i),
+                Gate::PsIn(_) if ps_on == Some(false) => Some(false),
+                Gate::PsIn(i) => (ps_on == Some(true) && regs.proven_addr(0x286d8)).then(|| u32::from(i) < (ctx_word(regs, 0x286d8) & 0x3f).min(32)),
+                Gate::GsUser(_) => regs.proven_addr(GS_RSRC2).then(|| g.applies(e)),
+                Gate::PsUser(_) if ps_on == Some(false) => Some(false),
+                Gate::PsUser(i) => (ps_on == Some(true) && regs.proven_addr(PS_RSRC2)).then(|| u32::from(i) < stage_user_count(sh_word(regs, PS_RSRC2))),
+                Gate::CsUser(_) => unreachable!("compute field in draw table"),
+            };
+            observe_entry(regs, space, e, applies, evidence);
+        }
+    }
+}
+
+fn either(a: Option<bool>, b: Option<bool>) -> Option<bool> {
+    if a == Some(true) || b == Some(true) {
+        Some(true)
+    } else {
+        a.zip(b).map(|(a, b)| a || b)
+    }
+}
+
 #[cfg(test)]
 #[path = "regvalid_tests.rs"]
 mod tests;

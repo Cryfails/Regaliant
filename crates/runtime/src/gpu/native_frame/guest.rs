@@ -80,14 +80,16 @@ pub(super) fn pointer_address(value: u64) -> Result<u64, Why> {
 }
 
 /// [`pointer_address`] without the census: the address, and whether the value was the canonical high form (bits 63:48 set, taken at its low 48).
-fn pointer_form(value: u64) -> Result<(u64, bool), Why> {
+pub(super) fn pointer_form(value: u64) -> Result<(u64, bool), Why> {
     rdna::kernels::pointer_decode(value).ok_or_else(|| Why::at(refusal::POINTER_HIGH_BITS, value))
 }
 
 /// Guest words as the walk may use them: proven by the save, and not written by a skipped command. A word a shader of
 /// the frame wrote is the device's, not the CPU's: `word` refuses it by name and reads nothing, and a descriptor or scalar
 /// load that stands on one is followed on the device (`chain`, `resolve.rs`).
-pub(super) struct Guest<'a> {
+pub(super) type Guest<'a> = GuestReader<'a, false>;
+
+pub(super) struct GuestReader<'a, const OBSERVE: bool> {
     pub(super) arena: &'a dyn Arena,
     /// What dispatches wrote this frame (the CPU view has not been given it).
     pub(super) stale: &'a RangeSet,
@@ -243,7 +245,15 @@ pub(super) fn covered(written: &[GuestRange], r: GuestRange) -> bool {
     at >= r.base + r.len
 }
 
-impl Guest<'_> {
+impl<const OBSERVE: bool> GuestReader<'_, OBSERVE> {
+    fn pointer(value: u64) -> Result<u64, Why> {
+        if OBSERVE {
+            pointer_form(value).map(|(address, _)| address)
+        } else {
+            pointer_address(value)
+        }
+    }
+
     /// Whether a shader of the frame wrote any byte of `[addr, addr + len)`: the CPU view does not hold what the device holds.
     /// A shader of the frame wrote it, and the CPU cannot say what: a range every written part of which is a proven copy of
     /// memory the walk holds (`Arena::forwarded`) is the CPU's.
@@ -359,7 +369,7 @@ impl Guest<'_> {
     /// bits (amdgpu's 48-bit sign-extended VA, `pointer_address`); a pair with any other bit of them set (the stride and swizzle fields of a
     /// V# lie in them) is refused by name and never read as an address or masked. Cost: one shift and compare per pointer read, at the walk.
     pub(super) fn ptr_addr(&self, p: &Ptr, user: &[u32], code_base: u64) -> Result<u64, Why> {
-        pointer_address(self.ptr(p, user, code_base)?)
+        Self::pointer(self.ptr(p, user, code_base)?)
     }
 
     pub(super) fn prov(&self, p: &Prov, user: &[u32], code_base: u64) -> Result<u32, Why> {
@@ -384,7 +394,7 @@ impl Guest<'_> {
                     if self.gpu_written(at, 8) {
                         return Ok(Addr::Gpu(Chain { base: a, ops: vec![Op::Deref64(*off)] }));
                     }
-                    pointer_address(self.word(at)? as u64 | (self.word(at + 4)? as u64) << 32).map(Addr::Known)
+                    Self::pointer(self.word(at)? as u64 | (self.word(at + 4)? as u64) << 32).map(Addr::Known)
                 }
                 Addr::Gpu(mut c) => {
                     c.ops.push(Op::Deref64(*off));
@@ -413,7 +423,7 @@ impl Guest<'_> {
                 Ok((self.chain_ptr(&Ptr::Mem(Box::new(p0.clone()), *o0), user, code_base)?, 0))
             }
             [lo, hi] => match (self.chain_prov(lo, user, code_base)?, self.chain_prov(hi, user, code_base)?) {
-                (Val::Known(l), Val::Known(h)) => Ok((Addr::Known(pointer_address(u64::from(l) | u64::from(h) << 32)?), 0)),
+                (Val::Known(l), Val::Known(h)) => Ok((Addr::Known(Self::pointer(u64::from(l) | u64::from(h) << 32)?), 0)),
                 _ => Err(Why::new(refusal::DESC_UNRESOLVED)),
             },
             _ => Err(Why::new(refusal::DESC_UNRESOLVED)),

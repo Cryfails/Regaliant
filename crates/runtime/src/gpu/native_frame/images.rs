@@ -1410,6 +1410,89 @@ impl NativeImages {
     }
 }
 
+impl NativeImages {
+    fn survey_texture_impl<const OBSERVE: bool>(&self, tsharp: &[u32; 8], write: bool, uses: ImageUses, known: Option<TextureSpec>) -> Vec<&'static str> {
+        // The checks of `texture_surface` that come before it makes or changes anything, for a surface this frame already
+        // touched; a surface it would make, take from an earlier frame or view as a stencil or depth plane is not simulated.
+        let reads = uses.sample || uses.gather || uses.fetch || uses.other || ImageUses { array_form: false, plain_form: false, ..uses } == ImageUses::default();
+        if !OBSERVE && self.counts.on() {
+            // desc-0158: T# w2 bit 31 (RESOURCE_LEVEL) = 0 is read and ignored (`tsharp.rs` UNMAPPED doc); every use is counted by name.
+            self.rl_uses[1].set(self.rl_uses[1].get() + 1);
+            if tsharp[2] >> 31 == 0 {
+                self.rl_uses[0].set(self.rl_uses[0].get() + 1);
+                self.rl_cmds.borrow_mut().insert(self.ledger.cmd);
+            }
+        }
+        let uses = if write { ImageUses { store: true, ..uses } } else { uses };
+        let s = match known.map_or_else(|| texture_spec_view(tsharp, self.lax_unread, uses, write), Ok) {
+            Ok(s) => s,
+            Err(n) => return vec![n],
+        };
+        let t = &s.t;
+        // (The force-degamma checks `texture_surface_of` makes first: one view, and a format with an sRGB twin.)
+        let mut reasons = Vec::new();
+        if OBSERVE {
+            reasons.extend(tsharp::storage_view_refusal(&s, write));
+        }
+        if uses.degamma {
+            if uses.no_degamma || write {
+                if !OBSERVE { return vec![name::TEXTURE_DEGAMMA_MIXED]; }
+                reasons.push(name::TEXTURE_DEGAMMA_MIXED);
+            }
+            if !tsharp::is_srgb_format(s.format) && tsharp::srgb_twin(s.format).is_none() {
+                if !OBSERVE { return vec![name::TEXTURE_DEGAMMA_NO_PAIR]; }
+                reasons.push(name::TEXTURE_DEGAMMA_NO_PAIR);
+            }
+        }
+        if !OBSERVE && self.counts.on() && linear_bc_custom_pitch(t) {
+            self.bc_pitch_texels.borrow_mut().insert(t.base);
+        }
+        if let Err(n) = view_min_lod(t, s.view_levels, write, crate::gpu::vk::image_view_min_lod()) {
+            if !OBSERVE { return vec![n]; }
+            reasons.push(n);
+        }
+        if let Some(owner) = self.stencil_of.get(&t.base) {
+            reasons.extend(self.surfaces.get(owner).ok_or(name::TARGET_STENCIL_LAYOUT_CHANGED)
+                .and_then(|e| e.check_texture_plane(DsPlane::Stencil, &s, write)).err());
+            return reasons;
+        }
+        let (Some(e), Some(f)) = (self.surfaces.get(&t.base), self.facts(t.base)) else { return reasons };
+        if e.touched != self.frame_no {
+            return reasons;
+        }
+        if e.aspect.contains(vk::ImageAspectFlags::DEPTH) {
+            reasons.extend(e.check_texture_plane(DsPlane::Depth, &s, write).err());
+            return reasons;
+        }
+        let plane_of_held = reads_depth_plane(&f, &s);
+        if plane_of_held {
+            if write || matches!(s.dim, Dim::Cube | Dim::CubeArray) { reasons.push(name::SURFACE_ALIAS); }
+            return reasons;
+        }
+        if family_of(e) != family_of_spec(&s) {
+            // Another shape of the memory: the reshape rule decides (a refusal is the only thing it can say before it acts).
+            let Some((held, parked)) = self.reshape_facts(t.base) else { return reasons };
+            let ask = AskedShape { family: family_of_spec(&s), stencil: vkformat::has_stencil(s.format), plane_of_held, write };
+            match reshape_of(&held, &ask, &parked) {
+                Reshape::Refuse => reasons.push(reshape_refusal(&held.family, &ask.family, self.transfer_caps())),
+                Reshape::Keep => reasons.push(name::SURFACE_ALIAS),
+                _ => {},
+            }
+            return reasons;
+        }
+        if e.layers < s.layers {
+            if !OBSERVE { return vec![name::SURFACE_ALIAS]; }
+            reasons.push(name::SURFACE_ALIAS);
+        }
+        let layers = (s.base_layer, s.view_layers);
+        if let Some(refusal) = view_levels_check(e.filled, s.t.base_level, s.t.last_level, write, reads, |l| self.ledger.level_recorded(t.base, l, layers), |l| layer_span(layers).any(|y| self.ledger.refused.contains(&(t.base, l, y)))) {
+            reasons.push(refusal);
+        }
+        reasons
+    }
+
+}
+
 impl ImageStore for NativeImages {
     fn held_bytes(&self) -> u64 {
         self.staging_bytes
@@ -1994,71 +2077,68 @@ impl ImageStore for NativeImages {
     }
 
     fn survey_texture(&self, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> Vec<&'static str> {
-        // The checks of `texture_surface` that come before it makes or changes anything, for a surface this frame already
-        // touched; a surface it would make, take from an earlier frame or view as a stencil or depth plane is not simulated.
-        let reads = uses.sample || uses.gather || uses.fetch || uses.other || ImageUses { array_form: false, plain_form: false, ..uses } == ImageUses::default();
-        if self.counts.on() {
-            // desc-0158: T# w2 bit 31 (RESOURCE_LEVEL) = 0 is read and ignored (`tsharp.rs` UNMAPPED doc); every use is counted by name.
-            self.rl_uses[1].set(self.rl_uses[1].get() + 1);
-            if tsharp[2] >> 31 == 0 {
-                self.rl_uses[0].set(self.rl_uses[0].get() + 1);
-                self.rl_cmds.borrow_mut().insert(self.ledger.cmd);
-            }
-        }
+        self.survey_texture_impl::<false>(tsharp, write, uses, None)
+    }
+
+    fn observe_texture(&self, tsharp: &[u32; 8], write: bool, uses: ImageUses, evidence: &mut super::issue::allwhy::Evidence) {
         let uses = if write { ImageUses { store: true, ..uses } } else { uses };
-        let s = match texture_spec_view(tsharp, self.lax_unread, uses, write) {
-            Ok(s) => s,
-            Err(n) => return vec![n],
+        let Some(spec) = tsharp::observe_spec(tsharp, uses, write, evidence) else { return };
+        let key = self.canon(spec.t.base);
+        if self.surfaces.get(&key).is_none_or(|e| e.touched != self.frame_no) {
+            evidence.unevaluated("texture_create_or_refill:current_allocation");
+        }
+        for name in self.survey_texture_impl::<true>(tsharp, write, uses, Some(spec)) {
+            evidence.failure(name);
+        }
+    }
+
+    fn observe_image_frame(&mut self, frame: usize) {
+        self.ledger.observed_frame = Some(frame);
+        self.ledger.observed_refused = Some(BTreeMap::new());
+    }
+
+    fn observed_attachment_refused(&self, base: u64, layer: u32) -> bool {
+        self.ledger.refused.contains(&(self.canon(base), 0, layer))
+    }
+
+    fn observed_carried_writers(&self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) -> Vec<super::issue::allwhy::WriterRef> {
+        use ash::vk::Handle as _;
+        let base = self.canon(base);
+        let Some(e) = self.surfaces.get(&base).filter(|e| e.incomplete) else { return Vec::new() };
+        let image = e.image.as_raw();
+        let end = layers.0.saturating_add(layers.1.max(1));
+        self.ledger.observed_carry
+            .range((base, image, lo, 0)..=(base, image, hi.max(lo), u32::MAX))
+            .filter(|(key, _)| (layers.0..end).contains(&key.3))
+            .flat_map(|(_, ids)| ids.iter().copied())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    fn observed_refused_writers(&self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) -> Vec<u64> {
+        let Some(writers) = &self.ledger.observed_refused else { return Vec::new() };
+        let base = self.canon(base);
+        let end = layers.0.saturating_add(layers.1.max(1));
+        writers
+            .range((base, lo, 0)..=(base, hi.max(lo), u32::MAX))
+            .filter(|(key, _)| (layers.0..end).contains(&key.2) && self.ledger.refused.contains(key))
+            .flat_map(|(_, ids)| ids.iter().copied())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    fn observe_image_reads(&self, base: u64, lo: u32, hi: u32, layers: (u32, u32), evidence: &mut super::issue::allwhy::Evidence) {
+        use ash::vk::Handle as _;
+        let image = self.canon(base);
+        let Some(e) = self.surfaces.get(&image) else {
+            evidence.unevaluated("image_contents:surface_allocation");
+            return;
         };
-        let t = &s.t;
-        // (The force-degamma checks `texture_surface_of` makes first: one view, and a format with an sRGB twin.)
-        if uses.degamma {
-            if uses.no_degamma || write {
-                return vec![name::TEXTURE_DEGAMMA_MIXED];
-            }
-            if !tsharp::is_srgb_format(s.format) && tsharp::srgb_twin(s.format).is_none() {
-                return vec![name::TEXTURE_DEGAMMA_NO_PAIR];
-            }
-        }
-        if self.counts.on() && linear_bc_custom_pitch(t) {
-            self.bc_pitch_texels.borrow_mut().insert(t.base);
-        }
-        if let Err(n) = view_min_lod(t, s.view_levels, write, crate::gpu::vk::image_view_min_lod()) {
-            return vec![n];
-        }
-        if let Some(owner) = self.stencil_of.get(&t.base) {
-            return self.surfaces.get(owner).ok_or(name::TARGET_STENCIL_LAYOUT_CHANGED)
-                .and_then(|e| e.check_texture_plane(DsPlane::Stencil, &s, write)).err().into_iter().collect();
-        }
-        let (Some(e), Some(f)) = (self.surfaces.get(&t.base), self.facts(t.base)) else { return Vec::new() };
-        if e.touched != self.frame_no {
-            return Vec::new();
-        }
-        if e.aspect.contains(vk::ImageAspectFlags::DEPTH) {
-            return e.check_texture_plane(DsPlane::Depth, &s, write).err().into_iter().collect();
-        }
-        let plane_of_held = reads_depth_plane(&f, &s);
-        if plane_of_held {
-            return if write || matches!(s.dim, Dim::Cube | Dim::CubeArray) { vec![name::SURFACE_ALIAS] } else { Vec::new() };
-        }
-        if family_of(e) != family_of_spec(&s) {
-            // Another shape of the memory: the reshape rule decides (a refusal is the only thing it can say before it acts).
-            let Some((held, parked)) = self.reshape_facts(t.base) else { return Vec::new() };
-            let ask = AskedShape { family: family_of_spec(&s), stencil: vkformat::has_stencil(s.format), plane_of_held, write };
-            return match reshape_of(&held, &ask, &parked) {
-                Reshape::Refuse => vec![reshape_refusal(&held.family, &ask.family, self.transfer_caps())],
-                Reshape::Keep => vec![name::SURFACE_ALIAS],
-                _ => Vec::new(),
-            };
-        }
-        if e.layers < s.layers {
-            return vec![name::SURFACE_ALIAS];
-        }
-        let layers = (s.base_layer, s.view_layers);
-        if let Some(refusal) = view_levels_check(e.filled, s.t.base_level, s.t.last_level, write, reads, |l| self.ledger.level_recorded(t.base, l, layers), |l| layer_span(layers).any(|y| self.ledger.refused.contains(&(t.base, l, y)))) {
-            return vec![refusal];
-        }
-        Vec::new()
+        let which = if image == base { DsPlane::Depth } else { DsPlane::Stencil };
+        let plane_holes = e.holes_for_plane(which, layers);
+        self.ledger.observe_image_reads(image, base, e.image.as_raw(), lo, hi, layers, plane_holes, e.incomplete, evidence);
     }
 
     fn survey_sampler(&self, ssharp: &[u32; 4], uses: rres_sampler::SampleUses) -> Option<&'static str> {
@@ -2221,7 +2301,12 @@ impl ImageStore for NativeImages {
         }
         self.session_written.extend(now);
         // `written()` and the final copy mean the frame's own writes: the record starts empty.
-        self.ledger = WriteLedger { log_on: self.ledger.log_on, cmd: Unrun::NO_CMD, ..WriteLedger::default() };
+        self.ledger = WriteLedger {
+            log_on: self.ledger.log_on,
+            cmd: Unrun::NO_CMD,
+            observed_carry: self.ledger.carried_writers(&self.surfaces),
+            ..WriteLedger::default()
+        };
         self.fills.clear();
         self.voided = RangeSet::default();
         self.meta = metaclear::Pending::default();

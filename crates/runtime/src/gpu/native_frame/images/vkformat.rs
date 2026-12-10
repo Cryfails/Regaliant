@@ -220,6 +220,23 @@ pub fn resolve(id: u16) -> Result<NativeFormat, &'static str> {
     }
 }
 
+/// The run-all census reads device facts the replay already fetched. A candidate format
+/// without a cached offer remains unevaluated until the actual replay lookup.
+pub(in crate::gpu::native_frame) fn observe_resolve(id: u16) -> Result<Option<NativeFormat>, &'static str> {
+    if let Some(format) = base_format(id) {
+        return Ok(Some(NativeFormat { format, chan: IDENTITY_CHAN }));
+    }
+    #[cfg(test)]
+    {
+        resolve(id).map(Some)
+    }
+    #[cfg(not(test))]
+    {
+        let (index, _) = candidates(id).ok_or(name::TEXTURE_FORMAT)?;
+        ctx().sampled_formats.0[index].get().copied().transpose()
+    }
+}
+
 /// The Vulkan format a T# format is made as when only its kind matters (an integer or sRGB view, a byte size): the old table's, else the
 /// best candidate. Every candidate of a format has the same number kind.
 pub fn kind_format(id: u16) -> Option<vk::Format> {

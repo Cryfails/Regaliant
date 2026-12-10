@@ -322,6 +322,10 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
         None if a.census || a.store_input.is_some() => vec![0],
         None => (0..save.meta.frames).collect(),
     };
+    if frames.is_empty() && a.run_all {
+        print!("{}", issue::allwhy::Totals::default().text());
+        return Ok(());
+    }
     std::fs::create_dir_all(&a.out).map_err(|e| format!("{}: {e}", a.out.display()))?;
     // The native draws use the shader-object device (`direct::device`): its switch is set before Vulkan comes up.
     crate::gpu::native_pass::direct::device::enable_tool();
@@ -430,10 +434,17 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
             std::fs::write(&f, super::live5time::report()).map_err(|e| format!("{}: {e}", f.display()))?;
         }
         let txt = a.out.join(format!("replay-{i}.txt"));
-        std::fs::write(&txt, format!("{}{}\n{}", run.text, native.summary, native.gpu_time)).map_err(|e| format!("{}: {e}", txt.display()))?;
+        std::fs::write(&txt, format!("{}{}\n{}{}", run.text, native.summary, native.census_only, native.gpu_time)).map_err(|e| format!("{}: {e}", txt.display()))?;
         print!("{}", native.gpu_time);
         let holes_txt = a.out.join(format!("holes-{i}.txt"));
         std::fs::write(&holes_txt, &native.holes_txt).map_err(|e| format!("{}: {e}", holes_txt.display()))?;
+        if let Some(allreasons) = &native.allreasons_txt {
+            let path = a.out.join(format!("allreasons-{i}.txt"));
+            std::fs::write(&path, allreasons).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        for row in native.census_only.lines() {
+            println!("frame {i}: {row}");
+        }
         println!("frame {i}: memory at the frame's end: {}; {}", super::memstat::process_line(), super::memstat::report());
         println!("frame {i}: blocks inflated {} (inflate and check {:.0} ms, added up over every thread); blocks inflated again at a reset {} ({:.0} ms)", save.inflated.load(std::sync::atomic::Ordering::Relaxed), save.inflate_ns.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6, save.reinflated.load(std::sync::atomic::Ordering::Relaxed), save.reinflate_ns.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6);
         println!("frame {i}: pointer_canonical_high: {}", super::guest::take_pointer_canonical_high());
@@ -503,6 +514,9 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
         }
         let timing = stats(&run.loop_ms).map_or(String::new(), |(lo, mid, hi)| format!(" cpu_ms min={lo:.3} median={mid:.3} max={hi:.3}"));
         println!("frame {i}: {}{timing}; wall {:.1} s; wrote {}, {}, {} and {}", native.summary, frame_start.elapsed().as_secs_f64(), txt.display(), holes_txt.display(), png_path.display(), holes_png_path.display());
+    }
+    if let Some(all) = session.all_reasons() {
+        print!("{all}");
     }
     Ok(())
 }

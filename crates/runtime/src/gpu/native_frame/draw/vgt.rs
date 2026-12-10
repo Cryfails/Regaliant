@@ -96,13 +96,7 @@ pub(super) fn gate(regs: &Regs, indexed: bool) -> Result<(), &'static str> {
     // AMD gc_10_3_0_sh_mask.h defines only RESET_EN and MATCH_ALL_BITS in the context word.
     // The indexed path supports RESET_EN; MATCH_ALL_BITS and all undefined bits refuse.
     // Preserve the existing match-mode diagnostic for a known word on a non-indexed draw.
-    let unsupported_restart = if indexed {
-        ctx(regs, 0x28A94) & !1
-    } else if regs.proven_addr(0x28A94) {
-        ctx(regs, 0x28A94) & 2
-    } else {
-        0
-    };
+    let unsupported_restart = restart_bits(regs, indexed);
     let mut left = unsupported_restart;
     for &(a, want, _) in INDEX_IDENTITY {
         left |= ctx(regs, a) ^ want;
@@ -117,6 +111,63 @@ pub(super) fn gate(regs: &Regs, indexed: bool) -> Result<(), &'static str> {
         return Err(state_name(regs, unsupported_restart != 0));
     }
     Ok(())
+}
+
+#[inline]
+fn restart_bits(regs: &Regs, indexed: bool) -> u32 {
+    if indexed {
+        ctx(regs, 0x28A94) & !1
+    } else if regs.proven_addr(0x28A94) {
+        ctx(regs, 0x28A94) & 2
+    } else {
+        0
+    }
+}
+
+pub(super) fn observe(regs: &Regs, indexed: bool, evidence: &mut super::allwhy::Evidence) {
+    let mut check = |addr, name, fails: &dyn Fn(u32) -> bool| {
+        if !regs.proven_addr(addr) {
+            evidence.unevaluated(name);
+        } else if fails(absolute_word(regs, addr)) {
+            evidence.failure(name);
+        }
+    };
+    for &(mask, want, name) in STAGE_RULES {
+        check(0x28b54, name, &|word| word & mask != want);
+    }
+    if regs.proven_addr(0x30908) {
+        if let Some(class) = out_prim_class(regs.get(Space::Uc, 0x242) & 0x3f) {
+            check(0x28a6c, OUT_PRIM_DIFFERS, &|word| word & 0x3f != class);
+        }
+    } else {
+        evidence.unevaluated(OUT_PRIM_DIFFERS);
+    }
+    if indexed && !regs.proven_addr(0x28a94) {
+        evidence.unevaluated("vgt_state_unproven:VGT_MULTI_PRIM_IB_RESET_EN");
+    } else if restart_bits(regs, indexed) != 0 {
+        evidence.failure("vgt_state_unproven:VGT_MULTI_PRIM_IB_RESET_EN");
+    }
+    let mut check = |addr, name, fails: &dyn Fn(u32) -> bool| {
+        if !regs.proven_addr(addr) {
+            evidence.unevaluated(name);
+        } else if fails(absolute_word(regs, addr)) {
+            evidence.failure(name);
+        }
+    };
+    for &(addr, want, name) in INDEX_IDENTITY {
+        check(addr, name, &|word| word != want);
+    }
+    for &(addr, mask, name) in ZERO_CTX.iter().chain(ZERO_UC) {
+        check(addr, name, &|word| word & mask != 0);
+    }
+}
+
+fn absolute_word(regs: &Regs, addr: u32) -> u32 {
+    if addr >= 0x30000 {
+        regs.get(Space::Uc, (addr - 0x30000) / 4)
+    } else {
+        ctx(regs, addr)
+    }
 }
 
 /// The first stage field of `VGT_SHADER_STAGES_EN` that is not what the engine draws.
@@ -163,22 +214,28 @@ pub(super) fn initiator(v: u32, source: u32) -> Result<(), &'static str> {
     Err(initiator_name(v, source))
 }
 
+const INITIATOR_FIELDS: &[(u32, &'static str)] = &[
+    (3, "draw_initiator_unsupported:source_select"),
+    (0xc, "draw_initiator_unsupported:major_mode"),
+    (0x10, "draw_initiator_unsupported:sprite_en"),
+    (0x20, "draw_initiator_unsupported:not_eop"),
+    (0x40, "draw_initiator_unsupported:use_opaque"),
+    (0xe000_0000, "draw_initiator_unsupported:reg_rt_index"),
+    (0x1fff_ff80, "draw_initiator_unsupported:reserved_bits"),
+];
+
+fn bad_initiator_fields(v: u32, source: u32) -> impl Iterator<Item = &'static str> {
+    INITIATOR_FIELDS.iter().filter_map(move |&(mask, name)| ((v ^ source) & mask != 0).then_some(name))
+}
+
 #[cold]
 fn initiator_name(v: u32, source: u32) -> &'static str {
-    if v & 3 != source {
-        "draw_initiator_unsupported:source_select"
-    } else if v & 0xC != 0 {
-        "draw_initiator_unsupported:major_mode"
-    } else if v & 0x10 != 0 {
-        "draw_initiator_unsupported:sprite_en"
-    } else if v & 0x20 != 0 {
-        "draw_initiator_unsupported:not_eop"
-    } else if v & 0x40 != 0 {
-        "draw_initiator_unsupported:use_opaque"
-    } else if v & 0xE000_0000 != 0 {
-        "draw_initiator_unsupported:reg_rt_index"
-    } else {
-        "draw_initiator_unsupported:reserved_bits"
+    bad_initiator_fields(v, source).next().unwrap_or("draw_initiator_unsupported:reserved_bits")
+}
+
+pub(super) fn observe_initiator(v: u32, source: u32, evidence: &mut super::allwhy::Evidence) {
+    for name in bad_initiator_fields(v, source) {
+        evidence.failure(name);
     }
 }
 
@@ -814,3 +871,20 @@ const ROWS: &[(&str, Space, u32, u32, u32, u32, u32, Class)] = &[
     ("sh-656", Space::Uc, 0x30980, 1, 0x0, 0, 0, Class::Any),
     ("sh-657", Space::Uc, 0x30984, 1, 0x0, 0, 7, Class::Any),
 ];
+
+#[cfg(test)]
+#[test]
+fn allwhy_reports_every_bad_initiator_field_and_keeps_the_existing_priority() {
+    let clean = 2;
+    let bad = 1 | 4 | 16 | 32 | 64 | (1 << 28) | (1 << 29);
+    assert_eq!(initiator(clean, 2), Ok(()));
+    assert_eq!(initiator(bad, 2), Err(INITIATOR_FIELDS[0].1));
+    let mut evidence = super::allwhy::Evidence::default();
+    observe_initiator(bad, 2, &mut evidence);
+    for &(_, name) in INITIATOR_FIELDS {
+        assert!(evidence.contains(name), "{name}");
+    }
+    let mut clear = super::allwhy::Evidence::default();
+    observe_initiator(clean, 2, &mut clear);
+    assert!(!clear.contains(INITIATOR_FIELDS[0].1));
+}

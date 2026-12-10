@@ -909,18 +909,32 @@ struct Mark {
 
 static MARKS: Mutex<Option<HashMap<(u32, u64), Mark>>> = Mutex::new(None);
 
+type ImageEvidence = HashMap<(u32, u32), std::sync::Arc<super::issue::allwhy::Evidence>>;
+static OBSERVED_USES: Mutex<Option<HashMap<(u32, u64), ImageEvidence>>> = Mutex::new(None);
+
 /// A command with `jobs` was recorded in a replay: what the CPU's books say now, for the strict check after the fence. Only an
 /// image job needs the image store's proof of every live slot's surface (the device picks the slot); a buffer or a load needs the
 /// unrun log's length.
-pub fn note_proofs(cx: &mut Ctx<'_>, at: &At, jobs: &[Job]) {
+pub fn note_proofs<const ALL_WHY: bool>(cx: &mut Ctx<'_>, at: &At, jobs: &[Job], command: Option<&super::issue::allwhy::Evidence>) {
     let Some(book) = cx.unrun.book() else { return };
     let (log_len, unknown) = (book.log_len(), book.unknown());
     let mut images = HashMap::new();
+    let mut observed = ALL_WHY.then(ImageEvidence::new);
     if jobs.iter().any(|j| j.kind == Kind::Image) {
         if let Some(t) = super::bindless::existing() {
             // One answer for each distinct view of a surface (many slots look at the same levels).
             let mut seen: HashMap<(u64, (u32, u32), (u32, u32)), Option<(&'static str, u32)>> = HashMap::new();
+            let mut evidence_cache = ALL_WHY.then(HashMap::new);
             for (slot, v) in t.slot_views() {
+                if ALL_WHY {
+                    let evidence = evidence_cache.as_mut().expect("run-all evidence").entry((v.base, v.levels, v.layers)).or_insert_with(|| {
+                        let mut evidence = command.expect("run-all evidence").related();
+                        let hi = v.levels.0.saturating_add(v.levels.1.max(1) - 1);
+                        cx.images.observe_image_reads(v.base, v.levels.0, hi, v.layers, &mut evidence);
+                        std::sync::Arc::new(evidence)
+                    });
+                    observed.as_mut().expect("run-all evidence").insert((slot.binding, slot.index), std::sync::Arc::clone(evidence));
+                }
                 let p = *seen.entry((v.base, v.levels, v.layers)).or_insert_with(|| {
                     let hi = v.levels.0.saturating_add(v.levels.1.max(1) - 1);
                     cx.images.unproven_contents(v.base, v.levels.0, hi, v.layers)
@@ -932,6 +946,12 @@ pub fn note_proofs(cx: &mut Ctx<'_>, at: &At, jobs: &[Job]) {
         }
     }
     MARKS.lock().get_or_insert_with(Default::default).insert((at.queue, at.seq), Mark { log_len, unknown, images });
+    if ALL_WHY {
+        let observed = observed.expect("run-all evidence");
+        if !observed.is_empty() {
+            OBSERVED_USES.lock().get_or_insert_with(Default::default).insert((at.queue, at.seq), observed);
+        }
+    }
 }
 
 /// The strict check of a replay after the frame's fence: each USE entry (what a GPU-resolved read bound) against the CPU's own
@@ -939,10 +959,27 @@ pub fn note_proofs(cx: &mut Ctx<'_>, at: &At, jobs: &[Job]) {
 /// for a buffer or a load, the image store's name for a surface), and the first such command gives `ring_taints_after:<seq>`
 /// (every picture from it on rests on a read the books do not prove). The marks are consumed.
 pub fn strict_check(uses: &[UseEntry], unrun: &Unrun) -> Vec<Hole> {
+    strict_check_into::<false>(uses, unrun, None)
+}
+
+pub(super) fn strict_check_observed(uses: &[UseEntry], unrun: &Unrun, frame: &mut super::issue::allwhy::Frame) -> Vec<Hole> {
+    strict_check_into::<true>(uses, unrun, Some(frame))
+}
+
+fn strict_check_into<const ALL_WHY: bool>(uses: &[UseEntry], unrun: &Unrun, mut frame: Option<&mut super::issue::allwhy::Frame>) -> Vec<Hole> {
     let marks = MARKS.lock().take().unwrap_or_default();
+    let observed = ALL_WHY.then(|| OBSERVED_USES.lock().take().unwrap_or_default());
     let mut out = Vec::new();
     let mut first: Option<u32> = None;
     for u in uses {
+        if ALL_WHY && u.code == rc::USE_IMAGE {
+            if let Some(evidence) = observed.as_ref()
+                .and_then(|marks| marks.get(&(u.queue, u64::from(u.seq))))
+                .and_then(|slots| slots.get(&(u.addr as u32, u.extra as u32)))
+            {
+                frame.as_mut().expect("run-all frame").fenced_evidence(u.queue, u64::from(u.seq), evidence);
+            }
+        }
         let hole = match marks.get(&(u.queue, u64::from(u.seq))) {
             // A GPU-resolved read the walk made no note for: nothing proves it.
             None => Some(Hole::new("ring_use_unmarked", u.addr)),
@@ -979,12 +1016,23 @@ pub fn strict_check(uses: &[UseEntry], unrun: &Unrun) -> Vec<Hole> {
         };
         if let Some(mut h) = hole {
             h.at = Some(At { queue: u.queue, submit: 0, packet: u.addr, seq: u64::from(u.seq) });
+            if ALL_WHY {
+                let writers = marks.get(&(u.queue, u64::from(u.seq))).and_then(|m| {
+                    matches!(u.code, rc::USE_BUFFER | rc::USE_LOAD)
+                        .then(|| frame.as_ref().expect("run-all frame").prefix_writers(m.log_len, u.addr, u.addr.saturating_add(u.extra)))
+                });
+                frame.as_mut().expect("run-all frame").fenced(&h, writers);
+            }
             first = Some(first.map_or(u.seq, |f| f.min(u.seq)));
             out.push(h);
         }
     }
     if let Some(seq) = first {
-        out.push(Hole::new(format!("{RING_TAINTS_AFTER}:{seq}"), 0));
+        let hole = Hole::new(format!("{RING_TAINTS_AFTER}:{seq}"), 0);
+        if ALL_WHY {
+            frame.as_mut().expect("run-all frame").fenced(&hole, None);
+        }
+        out.push(hole);
     }
     out
 }

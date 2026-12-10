@@ -10,15 +10,26 @@ impl SeamCompute {
     /// Every reason the dispatch fails for on its own; `why`: the refusal the walk named.
     pub(super) fn survey(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>, why: &Why) -> Reasons {
         let mut found: Vec<Reason> = Vec::new();
-        self.survey_into(at, d, program, regs, cx, &mut found);
+        self.survey_into::<false>(at, d, program, regs, cx, &mut found, None);
         self.lax.borrow_mut().clear();
         Reasons::of(&why.hole, found)
     }
 
-    fn survey_into(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>, out: &mut Vec<Reason>) {
+    pub(super) fn observe(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>, evidence: &mut allwhy::Evidence) {
+        if shader_en_clear_noop(d.initiator) {
+            return;
+        }
+        let mut reasons = Vec::new();
+        self.survey_into::<true>(at, d, program, regs, cx, &mut reasons, Some(evidence));
+        for reason in reasons {
+            evidence.reason(reason);
+        }
+    }
+
+    fn survey_into<const OBSERVE: bool>(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>, out: &mut Vec<Reason>, mut evidence: Option<&mut allwhy::Evidence>) {
         let hole_of = |w: &Why| Reason::own(w.hole.clone());
         let replay = cx.unrun.is_replay();
-        let run_all = cx.unrun.run_all();
+        let run_all = !OBSERVE && cx.unrun.run_all();
         if d.predicated {
             out.push(Reason::own(refusal::PREDICATION_UNPROVEN));
         }
@@ -36,11 +47,11 @@ impl SeamCompute {
         // `--run-all`: the lax store's program stands in for a strict miss, as `run` takes it (its slots are used below).
         let mut lax_slots: Option<ComputeSlots> = None;
         let mut by_header: Option<DispatchHeader> = None;
-        let prog = match cx.shaders.compute(&id) {
+        let prog = match lookup::<OBSERVE>(cx, &id, ComputeLookup::Id) {
             Ok(p) => Some(p),
             // One id under several stored headers: the dispatch's own RSRC2 and thread counts choose, as `run` does.
             Err(refusal::STORE_HEADER_AMBIGUOUS) => match DispatchHeader::read(regs) {
-                Ok(header) => match cx.shaders.compute_by_header(&id, &header) {
+                Ok(header) => match lookup::<OBSERVE>(cx, &id, ComputeLookup::Header(&header)) {
                     Ok(p) => {
                         by_header = Some(header);
                         Some(p)
@@ -61,9 +72,14 @@ impl SeamCompute {
                     None
                 }
             },
-            Err(refusal::STORE_SPEC_AMBIGUOUS) => match self.dispatch_specs(cx.io.arena, cx.unrun.book(), at, regs, program) {
+            Err(refusal::STORE_SPEC_AMBIGUOUS) => match if OBSERVE {
+                self.observed_plan(cx.io.arena, program, code_base, regs.get(Space::Sh, REG_RSRC2), super::tid_seeds(regs))
+                    .and_then(|a| self.dispatch_specs_of::<true>(cx.io.arena, cx.unrun.book(), at, regs, &a.plan, false))
+            } else {
+                self.dispatch_specs(cx.io.arena, cx.unrun.book(), at, regs, program)
+            } {
                 Ok((s, addresses)) => {
-                    let r = cx.shaders.compute_for(&id, &s[..], addresses);
+                    let r = lookup::<OBSERVE>(cx, &id, ComputeLookup::Specs(&s[..], addresses));
                     let lax = if r.is_err() && run_all { cx.shaders.lax_compute(&id, Some(&s[..])) } else { None };
                     specs = Some((s, addresses));
                     match (r, lax) {
@@ -95,6 +111,9 @@ impl SeamCompute {
                 }
             },
         };
+        if OBSERVE {
+            observe_register_fields(regs, prog.as_ref(), d.initiator, out);
+        }
         // The packet's own words.
         let unknown_bits = d.initiator & !INITIATOR_KNOWN;
         if unknown_bits != 0 {
@@ -127,8 +146,15 @@ impl SeamCompute {
         let start = if d.initiator & INITIATOR_FORCE_START_AT_000 != 0 { [0; 3] } else { [regs.get(Space::Sh, REG_START_X), regs.get(Space::Sh, REG_START_X + 1), regs.get(Space::Sh, REG_START_X + 2)] };
         match (d.groups, d.indirect) {
             (Some(g), None) => {
-                if let Err(n) = direct_launch(g, start, d.initiator, local, self.gpu.max_group_count()) {
-                    out.push(Reason::own(n));
+                match direct_launch(g, start, d.initiator, local, self.gpu.max_group_count()) {
+                    Err(n) => {
+                        out.push(Reason::own(n));
+                        if OBSERVE && n == refusal::DISPATCH_START_NOT_GROUP_ALIGNED {
+                            out.push(Reason::unknown("dispatch_base_limit:group_alignment"));
+                        }
+                    }
+                    Ok(launch) if OBSERVE && (launch.past_end || launch.count.contains(&0)) => return,
+                    Ok(_) => {}
                 }
             }
             (None, Some(r)) => {
@@ -136,8 +162,18 @@ impl SeamCompute {
                     out.push(Reason::own(n));
                 }
                 if replay && cx.unrun.covers(r) {
-                    out.push(Reason::with(refusal::INDIRECT_ARGS_UNRUN_WRITER, true, cx.unrun.roots_or_unknown(r)));
+                    out.push(Reason::with(refusal::INDIRECT_ARGS_UNRUN_WRITER, true, if OBSERVE { evidence.as_deref().expect("run-all evidence").overlapping_writers(r, true) } else { cx.unrun.roots_or_unknown(r) }));
                     out.push(Reason::unknown("indirect_args_words"));
+                }
+                if OBSERVE {
+                    if let Some(n) = cx.images.guest_sync_refusal(cx.io.arena, r) {
+                        out.push(Reason::own(n));
+                    }
+                    if let Some(kind) = cx.io.arena.save_hole(r) {
+                        if super::super::guest::rewrote_pages(cx.io.arena, &self.written, cx.io.arena.submission(at.queue, at.submit), r).is_none() {
+                            out.push(Reason::own(super::super::draw::save_kind_name(kind)));
+                        }
+                    }
                 }
                 if start != [0; 3] {
                     out.push(Reason::own(refusal::INDIRECT_DISPATCH_START_OFFSET));
@@ -151,7 +187,9 @@ impl SeamCompute {
             out.push(Reason::unknown("plan"));
             return;
         }
-        let analysed = match self.plan(cx.io.arena, program, code_base, regs.get(Space::Sh, REG_RSRC2), super::tid_seeds(regs)) {
+        let rsrc2 = regs.get(Space::Sh, REG_RSRC2);
+        let seeds = super::tid_seeds(regs);
+        let analysed = match if OBSERVE { self.observed_plan(cx.io.arena, program, code_base, rsrc2, seeds) } else { self.plan(cx.io.arena, program, code_base, rsrc2, seeds) } {
             Ok(a) => a,
             Err(w) => {
                 out.push(hole_of(&w));
@@ -162,12 +200,13 @@ impl SeamCompute {
         let plan = &analysed.plan;
         if at.queue == crate::gpu::GFX && analysed.order == WaveOrder::Refused {
             out.push(Reason::own(refusal::GFX_DISPATCH_ORDER_UNPROVEN));
-        } else if analysed.order == WaveOrder::Refused && d.initiator & INITIATOR_ORDERED_APPEND != 0 {
+        }
+        if analysed.order == WaveOrder::Refused && d.initiator & INITIATOR_ORDERED_APPEND != 0 && (OBSERVE || at.queue != crate::gpu::GFX) {
             out.push(Reason::own(refusal::ORDERED_APPEND_WITH_ORDERED_COUNT));
         }
         let Some(prog) = prog else {
             out.push(Reason::unknown("store_slots"));
-            self.survey_resources(at, regs, cx, plan, &analysed.image_uses, &analysed.fetches, None, user_sgprs, code_base, out);
+            self.survey_resources::<OBSERVE>(at, regs, cx, plan, &analysed.image_uses, &analysed.fetches, None, user_sgprs, code_base, out, evidence.as_deref_mut());
             return;
         };
         let same = plan.resources.len() == prog.bindings.len()
@@ -180,8 +219,17 @@ impl SeamCompute {
                 };
                 b.res as usize == i && b.kind == kind && b.writes == r.written
             });
+        let has_table = plan.resources.iter().any(|r| r.kind == ResKind::ImageTable);
         if !same {
-            out.push(Reason::own(refusal::PLAN_DIFFERS_STORE));
+            let name = if OBSERVE && has_table && !prog.object.bindless { refusal::IMAGE_TABLE } else { refusal::PLAN_DIFFERS_STORE };
+            out.push(Reason::own(name));
+        }
+        if OBSERVE && has_table {
+            if !prog.object.bindless {
+                out.push(Reason::own(refusal::IMAGE_TABLE));
+            } else if cx.ring == 0 {
+                out.push(Reason::own(refusal::RING_UNAVAILABLE));
+            }
         }
         let slots = match (&lax_slots, &specs) {
             (Some(l), _) => Ok(l.clone()),
@@ -198,7 +246,7 @@ impl SeamCompute {
                 None
             }
         };
-        if tr::sgpr_data_dwords(plan) > SGPR_BLOCK_MAX {
+        if (!OBSERVE || !prog.object.bindless) && tr::sgpr_data_dwords(plan) > SGPR_BLOCK_MAX {
             out.push(Reason::own(refusal::SGPR_BLOCK_TOO_LARGE));
         }
         if let Some(s) = &slots {
@@ -214,53 +262,59 @@ impl SeamCompute {
         } else {
             out.push(Reason::unknown("store_slots"));
         }
-        self.survey_resources(at, regs, cx, plan, &analysed.image_uses, &analysed.fetches, slots.as_ref(), user_sgprs, code_base, out);
+        self.survey_resources::<OBSERVE>(at, regs, cx, plan, &analysed.image_uses, &analysed.fetches, slots.as_ref(), user_sgprs, code_base, out, evidence.as_deref_mut());
     }
 
     /// The descriptors the program names and what each resolves to: words read as the walk reads them (the words a skipped
     /// command may have written, or the save does not prove, are the reasons), the V# and T# against the store's spec, the
     /// buffer's place, the image's and sampler's decode, and what the dispatch reads that nothing that ran proved.
     #[allow(clippy::too_many_arguments)]
-    fn survey_resources(
+    fn survey_resources<const OBSERVE: bool>(
         &mut self, at: &At, regs: &Regs, cx: &mut Ctx<'_>, plan: &Plan, image_uses: &[crate::gpu::native_frame::issue::seam::ImageUses], fetches: &[Vec<crate::gpu::native_frame::images::Fetch>], slots: Option<&ComputeSlots>,
-        user_sgprs: u32, code_base: u64, out: &mut Vec<Reason>,
+        user_sgprs: u32, code_base: u64, out: &mut Vec<Reason>, mut evidence: Option<&mut allwhy::Evidence>,
     ) {
         let replay = cx.unrun.is_replay();
         let run_all = cx.unrun.run_all();
         let user: Vec<u32> = (0..user_sgprs).map(|i| regs.get(Space::Sh, REG_USER_DATA + i)).collect();
-        let guest = Guest { arena: cx.io.arena, stale: &self.stale, unrun: cx.unrun.book(), blanket: true, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax: None };
+        let guest = super::super::guest::GuestReader::<OBSERVE> { arena: cx.io.arena, stale: &self.stale, unrun: cx.unrun.book(), blanket: true, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax: None };
         // Scalar loads: the words the SGPR block holds.
         for (l, _) in plan.loads.iter().zip(tr::load_offsets(plan)) {
             match guest.ptr_addr(&l.ptr, &user, code_base) {
                 Ok(base) => {
                     for k in 0..l.dwords as u64 {
                         if let Err(w) = guest.word(base + l.offset as u64 + 4 * k) {
-                            out.push(word_reason(&w, cx));
-                            break;
+                            out.push(word_reason::<OBSERVE>(&w, cx, evidence.as_deref()));
+                            if !OBSERVE { break; }
                         }
                     }
                 }
-                Err(w) => out.push(word_reason(&w, cx)),
+                Err(w) => out.push(word_reason::<OBSERVE>(&w, cx, evidence.as_deref())),
             }
         }
         let mut any_unread = false;
         let mut unknown_writers_done = false;
         for (i, res) in plan.resources.iter().enumerate() {
             let slot = slots.and_then(|s| s.res.iter().find(|s| s.res as usize == i));
+            if OBSERVE && slots.is_some() && slot.is_none() {
+                out.push(Reason::own(refusal::SLOT_MISSING));
+            }
             let mut w = [0u32; 8];
             let mut readable = true;
             for (k, p) in res.dwords.iter().take(8).enumerate() {
                 match guest.prov(p, &user, code_base) {
                     Ok(v) => w[k] = v,
                     Err(e) => {
-                        out.push(word_reason(&e, cx));
+                        out.push(word_reason::<OBSERVE>(&e, cx, evidence.as_deref()));
                         readable = false;
-                        break;
+                        if !OBSERVE { break; }
                     }
                 }
             }
             if !readable {
                 any_unread = true;
+                if OBSERVE {
+                    out.push(Reason::unknown(&format!("descriptor_bind:{i}:words")));
+                }
                 continue;
             }
             match res.kind {
@@ -275,7 +329,13 @@ impl SeamCompute {
                         (v.base, super::buffer_bytes(&v, res))
                     } else {
                         // The pointer as `Guest::ptr_addr` takes it: bits 47:0 of a canonical one, the named refusal for other high bits.
-                        match crate::gpu::native_frame::guest::pointer_address(w[0] as u64 | (w[1] as u64) << 32) {
+                        let raw = u64::from(w[0]) | u64::from(w[1]) << 32;
+                        let address = if OBSERVE {
+                            super::super::guest::pointer_form(raw).map(|(address, _)| address)
+                        } else {
+                            super::super::guest::pointer_address(raw)
+                        };
+                        match address {
                             Ok(pointer) => (pointer, super::global_extent(res)),
                             Err(_) => {
                                 out.push(Reason::own(refusal::POINTER_HIGH_BITS));
@@ -287,7 +347,7 @@ impl SeamCompute {
                         Err(e) => out.push(hole_name(&e)),
                         Ok(placed) => {
                             if replay && res.read && placed.range.len > 0 && cx.unrun.covers(placed.range) {
-                                out.push(Reason::with(refusal::UNRUN_WRITER_READ, true, cx.unrun.roots_or_unknown(placed.range)));
+                                out.push(Reason::with(refusal::UNRUN_WRITER_READ, true, if OBSERVE { evidence.as_deref().expect("run-all evidence").overlapping_writers(placed.range, true) } else { cx.unrun.roots_or_unknown(placed.range) }));
                             }
                             // A read over an image's memory is served by a sync of the image's guest bytes into the arena
                             // (`ImageStore::sync_to_arena`): the reason is what that would refuse by, and the save's GPU-image holes it serves
@@ -311,7 +371,7 @@ impl SeamCompute {
                 }
                 ResKind::Image => {
                     let uses = crate::gpu::native_frame::issue::seam::ImageUses { reach: super::dispatch_reach(fetches.get(i), plan, |p| guest.prov(p, &user, code_base).ok()), ..image_uses.get(i).copied().unwrap_or_default() };
-                    survey_image(cx, &w, res.written, res.read, uses, slot.map(|s| s.spec), out);
+                    survey_image::<OBSERVE>(cx, &w, res.written, res.read, uses, slot.map(|s| s.spec), out, evidence.as_deref_mut());
                     // A mip-selecting storage image: what its stores write must be proven (`mipproof.rs`).
                     if slot.is_some_and(|s| s.mips) {
                         let t = Tsharp::decode(&w);
@@ -324,11 +384,28 @@ impl SeamCompute {
                     }
                 }
                 ResKind::Sampler => {
-                    if let Some(n) = cx.images.survey_sampler(&[w[0], w[1], w[2], w[3]], Default::default()) {
-                        out.push(Reason::own(n));
+                    let words = [w[0], w[1], w[2], w[3]];
+                    if !OBSERVE {
+                        if let Some(n) = cx.images.survey_sampler(&words, Default::default()) {
+                            out.push(Reason::own(n));
+                        }
+                    } else if compare::reads_uses(words) {
+                        out.push(Reason::unknown(&format!("sampler:{i}:view_use")));
+                    } else if let Some(slots) = slots {
+                        for row in compare::sampler_rows(slots, i) {
+                            if let Some(n) = cx.images.survey_sampler_compare(&words, row.compare, Default::default()) {
+                                out.push(Reason::own(n));
+                            }
+                        }
+                    } else {
+                        out.push(Reason::unknown(&format!("sampler:{i}:store_binding")));
                     }
                 }
                 ResKind::ImageTable => {
+                    if OBSERVE {
+                        observe_table_rows(&guest, cx, res, i, &user, code_base, out, evidence.as_deref_mut().expect("run-all evidence"));
+                        continue;
+                    }
                     // The entries as the dispatch reads them: T#s from the table's base, each against the store's spec.
                     let (tbase, bytes) = if res.dwords.len() == 2 {
                         (u64::from(w[0]) | (u64::from(w[1]) << 32), res.proven_extent.map(u64::from))
@@ -348,9 +425,9 @@ impl SeamCompute {
                                     match guest.word(tbase + 32 * k + 4 * j as u64) {
                                         Ok(v) => *dw = v,
                                         Err(e) => {
-                                            out.push(word_reason(&e, cx));
+                                            out.push(word_reason::<OBSERVE>(&e, cx, evidence.as_deref()));
                                             readable = false;
-                                            break;
+                                            if !OBSERVE { break; }
                                         }
                                     }
                                 }
@@ -359,11 +436,12 @@ impl SeamCompute {
                                     // if a lane selects it (`run`: `spec_fits`), so such an entry is no reason of the command; one that fits is
                                     // checked by every rule but the spec (which `table_entry_fits` is).
                                     if table_entry_fits(slot.map(|s| s.spec), &tw) {
-                                        survey_image(cx, &tw, false, true, uses, None, out);
+                                        survey_image::<OBSERVE>(cx, &tw, false, true, uses, None, out, evidence.as_deref_mut());
                                     }
                                 } else {
                                     any_unread = true;
-                                    break;
+                                    if !OBSERVE { break; }
+                                    out.push(Reason::unknown(&format!("image_table_entry:{i}:{k}:words")));
                                 }
                             }
                         }
@@ -371,14 +449,133 @@ impl SeamCompute {
                 }
             }
         }
-        if any_unread {
+        if any_unread && !OBSERVE {
             out.push(Reason::unknown("descriptor_words"));
         }
         if replay && cx.unrun.unknown() > 0 && !unknown_writers_done {
             unknown_writers_done = true;
-            out.push(Reason::with(refusal::UNRUN_WRITER_READ, true, cx.unrun.unknown_roots()));
+            out.push(Reason::with(refusal::UNRUN_WRITER_READ, true, if OBSERVE { Vec::new() } else { cx.unrun.unknown_roots() }));
         }
         let _ = unknown_writers_done;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn observe_table_rows<const OBSERVE: bool>(
+    guest: &super::super::guest::GuestReader<'_, OBSERVE>, cx: &Ctx<'_>, res: &rdna::analysis::Resource, index: usize, user: &[u32], code: u64,
+    out: &mut Vec<Reason>, evidence: &mut allwhy::Evidence,
+) {
+    let ptr_form = res.dwords.len() == 2;
+    let (base, len) = if ptr_form {
+        match guest.pair_addr(&res.dwords, user, code) {
+            Ok((Addr::Known(base), bias)) => (base.checked_add(u64::from(bias)), res.proven_extent.map(u64::from)),
+            Ok((Addr::Gpu(_), _)) => {
+                evidence.unevaluated(format!("image_table:{index}:device_address"));
+                return;
+            }
+            Err(why) => {
+                evidence.reason(word_reason::<true>(&why, cx, Some(evidence)));
+                evidence.unevaluated(format!("image_table:{index}:pointer"));
+                return;
+            }
+        }
+    } else {
+        let mut words = [0; 8];
+        let mut known = true;
+        for (i, p) in res.dwords.iter().take(8).enumerate() {
+            match guest.prov(p, user, code) {
+                Ok(w) => words[i] = w,
+                Err(why) => {
+                    evidence.reason(word_reason::<true>(&why, cx, Some(evidence)));
+                    known = false;
+                }
+            }
+        }
+        if !known {
+            evidence.unevaluated(format!("image_table:{index}:descriptor"));
+            return;
+        }
+        let view = Vsharp::decode(&words);
+        (Some(view.base), super::table_vsharp_bytes(&view))
+    };
+    let (n, lenient) = match super::table_entries(ptr_form, res.written, len) {
+        Ok(n) => (n, false),
+        Err(refusal::IMAGE_TABLE_EXTENT) => (super::UNPROVEN_TABLE_ENTRIES, true),
+        Err(name) => {
+            evidence.failure(name);
+            return;
+        }
+    };
+    if let Err(name) = super::super::bindless::table_gate(n) {
+        evidence.failure(name);
+    }
+    let Some(base) = base else {
+        evidence.unevaluated(format!("image_table:{index}:address_overflow"));
+        return;
+    };
+    if base.checked_add(32 * n).is_none() {
+        evidence.unevaluated(format!("image_table:{index}:extent_overflow"));
+        return;
+    }
+    if guest.gpu_written(base, 32 * n) {
+        evidence.unevaluated(format!("image_table:{index}:device_words"));
+        return;
+    }
+    for k in 0..n {
+        let mut words = [0; 8];
+        let mut known = true;
+        for (j, word) in words.iter_mut().enumerate() {
+            match guest.word(base + 32 * k + 4 * j as u64) {
+                Ok(w) => *word = w,
+                Err(why) => {
+                    if why.verdict == refusal::DESC_NOT_PROVEN && !lenient {
+                        out.push(word_reason::<true>(&why, cx, Some(evidence)));
+                    }
+                    known = false;
+                }
+            }
+        }
+        if known {
+            // A bad entry is a null slot. The ring names it if an executed lane selects it.
+            let t = Tsharp::decode(&words);
+            if t.base == 0 || image_spec(&t).is_err() {
+                evidence.unevaluated(format!("image_table:{index}:{k}:null_slot_selected"));
+            }
+        } else {
+            evidence.unevaluated(format!("image_table:{index}:{k}:unproved_slot_selected"));
+        }
+    }
+}
+
+fn lookup<const OBSERVE: bool>(cx: &Ctx<'_>, id: &ComputeId, route: ComputeLookup<'_>) -> Result<CsProgram, &'static str> {
+    if OBSERVE {
+        cx.shaders.observe_compute(id, route)
+    } else {
+        match route {
+            ComputeLookup::Id => cx.shaders.compute(id),
+            ComputeLookup::Header(header) => cx.shaders.compute_by_header(id, header),
+            ComputeLookup::Specs(specs, addresses) => cx.shaders.compute_for(id, specs, addresses),
+        }
+    }
+}
+
+fn observe_register_fields(regs: &Regs, prog: Option<&CsProgram>, initiator: u32, out: &mut Vec<Reason>) {
+    for f in FIELDS.iter().filter(|f| f.space == Space::Sh) {
+        if !matches!(f.rule, FieldRule::Undefined | FieldRule::AtMost(_) | FieldRule::Unmodeled(_) | FieldRule::NoEffectWithoutTrap | FieldRule::Program) {
+            continue;
+        }
+        if !regs.proven_addr(f.address()) || (matches!(f.rule, FieldRule::Program) && prog.is_none()) {
+            out.push(Reason::unknown(&format!("compute_field:{}", f.name)));
+        } else if let Some((name, _)) = field_refusal(regs, f, prog) {
+            out.push(Reason::own(name));
+        }
+    }
+    if let Some(prog) = prog {
+        if let Some((name, _)) = vgpr_refusal(regs.get(Space::Sh, REG_RSRC1) & checks().vgpr_mask, prog, initiator & INITIATOR_W32 == 0) {
+            out.push(Reason::own(name));
+        }
+    } else {
+        out.push(Reason::unknown("compute_vgpr_allocation:store_program"));
     }
 }
 
@@ -397,9 +594,12 @@ fn table_entry_fits(spec: Option<ResSpec>, w: &[u32; 8]) -> bool {
 
 /// What a refused word read is, as a reason: a word a skipped command may have written is a cascade one; a word the save
 /// does not prove is named by the save's own kind; any other refusal (a word a shader of the frame wrote included) by its own name.
-fn word_reason(w: &Why, cx: &Ctx<'_>) -> Reason {
+fn word_reason<const OBSERVE: bool>(w: &Why, cx: &Ctx<'_>, evidence: Option<&allwhy::Evidence>) -> Reason {
     if w.verdict == refusal::UNRUN_WRITER_READ {
-        let roots = w.addr.map(|a| cx.unrun.roots_or_unknown(GuestRange { base: a, len: 4 })).unwrap_or_default();
+        let roots = w.addr.map(|base| {
+            let range = GuestRange { base, len: 4 };
+            if OBSERVE { evidence.expect("run-all evidence").overlapping_writers(range, true) } else { cx.unrun.roots_or_unknown(range) }
+        }).unwrap_or_default();
         return Reason::with(refusal::UNRUN_WRITER_READ, true, roots);
     }
     Reason::own(w.hole.clone())
@@ -411,7 +611,7 @@ fn hole_name(w: &Why) -> Reason {
 
 /// The reasons one image bound by a dispatch (a T# of a descriptor or a table entry) fails for on its own: its spec against the
 /// store's, what the image store refuses it by, and the contents it reads that nothing that ran proved.
-fn survey_image(cx: &Ctx<'_>, w: &[u32; 8], written: bool, read: bool, uses: crate::gpu::native_frame::issue::seam::ImageUses, spec: Option<ResSpec>, out: &mut Vec<Reason>) {
+fn survey_image<const OBSERVE: bool>(cx: &Ctx<'_>, w: &[u32; 8], written: bool, read: bool, uses: crate::gpu::native_frame::issue::seam::ImageUses, spec: Option<ResSpec>, out: &mut Vec<Reason>, mut evidence: Option<&mut allwhy::Evidence>) {
     let replay = cx.unrun.is_replay();
     let run_all = cx.unrun.run_all();
     let t = Tsharp::decode(w);
@@ -419,24 +619,35 @@ fn survey_image(cx: &Ctx<'_>, w: &[u32; 8], written: bool, read: bool, uses: cra
         Err(n) => out.push(Reason::own(n)),
         Ok(want) => {
             if let Some(spec) = spec {
-                if want != spec {
+                if if OBSERVE { !super::spec_fits(spec, want) } else { want != spec } {
                     out.push(Reason::own(refusal::SPEC_DIFFERS));
                 }
             }
         }
     }
-    for n in cx.images.survey_texture(w, written, uses) {
-        out.push(Reason::own(n));
+    if OBSERVE {
+        cx.images.observe_texture(w, written, uses, evidence.as_deref_mut().expect("run-all evidence"));
+    } else {
+        for name in cx.images.survey_texture(w, written, uses) {
+            out.push(Reason::own(name));
+        }
     }
     if replay {
         let bytes = crate::gpu::native_frame::images::texture_bytes(w).ok();
-        if bytes.is_some_and(|r| cx.unrun.covers_memory(r)) {
-            out.push(Reason::with(hole::READ_BEFORE_WRITE, true, crate::gpu::native_frame::draw::image_roots(cx, t.base, bytes)));
+        if let Some(r) = bytes.filter(|&r| cx.unrun.covers_memory(r)) {
+            let roots = if OBSERVE { evidence.as_deref().expect("run-all evidence").overlapping_writers(r, false) } else { crate::gpu::native_frame::draw::image_roots(cx, t.base, bytes) };
+            out.push(Reason::with(hole::READ_BEFORE_WRITE, true, roots));
         }
         let (lo, hi) = if written { (t.base_level, t.base_level) } else { uses.reach.levels(t.base_level, t.last_level, t.min_lod) };
         if read {
-            if let Some((name, _, refused)) = cx.images.unproven_contents_why(t.base, lo, hi, crate::gpu::native_frame::images::texture_layers(w)) {
-                out.push(Reason::with(name, refused, if refused { crate::gpu::native_frame::draw::image_roots(cx, t.base, bytes) } else { Vec::new() }));
+            let layers = crate::gpu::native_frame::images::texture_layers(w);
+            if OBSERVE {
+                cx.images.observe_image_reads(t.base, lo, hi, layers, evidence.expect("run-all evidence"));
+            } else {
+                if let Some((name, _, refused)) = cx.images.unproven_contents_why(t.base, lo, hi, layers) {
+                    let roots = if refused { crate::gpu::native_frame::draw::image_roots(cx, t.base, bytes) } else { Vec::new() };
+                    out.push(Reason::with(name, refused, roots));
+                }
             }
             if run_all {
                 if let Some(roots) = cx.unrun.image_taint_roots(t.base) {

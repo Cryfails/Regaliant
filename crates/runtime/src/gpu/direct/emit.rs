@@ -310,6 +310,17 @@ impl State {
     /// any part of a draw. The caller validates attachments and other Vulkan
     /// limits when preparing the draw.
     pub(in crate::gpu) fn validate(&self, caps: Capabilities, shader: GraphicsShaders) -> Result<(), &'static str> {
+        self.validate_into(caps, shader, Err)
+    }
+
+    pub(in crate::gpu) fn observe_validation(&self, caps: Capabilities, shader: GraphicsShaders, mut observe: impl FnMut(&'static str)) {
+        let _ = self.validate_into(caps, shader, |name| {
+            observe(name);
+            Ok(())
+        });
+    }
+
+    fn validate_into(&self, caps: Capabilities, shader: GraphicsShaders, mut refuse: impl FnMut(&'static str) -> Result<(), &'static str>) -> Result<(), &'static str> {
         // The device's own limits (`offer::Offer`, read once at device creation; per draw: a few compares). Vulkan's valid usage of
         // vkCmdSetViewport: the size within maxViewportDimensions, the corners within viewportBoundsRange.
         let offer = crate::gpu::offer::current();
@@ -321,37 +332,37 @@ impl State {
         for (viewport, scissor) in std::iter::once((&self.viewport, &self.scissor)).chain(self.extra.iter().map(|(v, s)| (v, s))) {
             let vp = viewport.0.map(f32::from_bits);
             if !vp.iter().all(|v| v.is_finite()) || vp[2] <= 0.0 || vp[3] == 0.0 {
-                return Err("dynamic.state.viewport");
+                refuse("dynamic.state.viewport")?;
             }
             if let Some(name) = offer.and_then(|o| o.viewport_refusal([vp[0], vp[1], vp[2], vp[3]])) {
-                return Err(name);
+                refuse(name)?;
             }
             if !caps.depth_range_unrestricted && (!unit(vp[4]) || !unit(vp[5])) {
-                return Err("dynamic.state.viewport");
+                refuse("dynamic.state.viewport")?;
             }
             if !fits(scissor.offset.x, scissor.extent.width) || !fits(scissor.offset.y, scissor.extent.height) {
-                return Err("dynamic.state.scissor");
+                refuse("dynamic.state.scissor")?;
             }
         }
         if !caps.depth_range_unrestricted {
             if self.depth_bounds_test && !self.depth_bounds.iter().all(|&b| unit(f32::from_bits(b))) {
-                return Err("dynamic.state.depth_bounds");
+                refuse("dynamic.state.depth_bounds")?;
             }
             if self.clamp_range.is_some_and(|r| !r.iter().all(|&b| unit(f32::from_bits(b)))) {
-                return Err("dynamic.state.depth_clamp_range");
+                refuse("dynamic.state.depth_clamp_range")?;
             }
         }
         let line_width = f32::from_bits(self.line_width);
         if !line_width.is_finite() || line_width <= 0.0 {
-            return Err("dynamic.state.raster.line_width");
+            refuse("dynamic.state.raster.line_width")?;
         }
         let bias = self.depth_bias.map(f32::from_bits);
         if !bias.iter().all(|v| v.is_finite()) || (!caps.depth_bias_clamp && bias[1] != 0.0) {
-            return Err("dynamic.state.raster.depth_bias");
+            refuse("dynamic.state.raster.depth_bias")?;
         }
         // The depth bias's unit, in the form this device has (`BiasUnit::resolve`).
         if self.depth_bias_enable {
-            self.bias_unit.resolve(caps, self.depth_bias[0])?;
+            if let Err(name) = self.bias_unit.resolve(caps, self.depth_bias[0]) { refuse(name)?; }
         }
         // A restart on a list topology needs primitiveTopologyListRestart (Vulkan: VUID of the draw commands: "If the primitive topology is a list
         // type and primitiveRestartEnable is true, primitiveTopologyListRestart must be enabled"; the feature's text: "list type primitives ... can
@@ -362,10 +373,10 @@ impl State {
                 | vk::PrimitiveTopology::LINE_STRIP_WITH_ADJACENCY | vk::PrimitiveTopology::TRIANGLE_STRIP_WITH_ADJACENCY
         );
         if self.primitive_restart && !strip_or_fan && !caps.list_restart {
-            return Err(RESTART_LIST_UNOFFERED);
+            refuse(RESTART_LIST_UNOFFERED)?;
         }
         if self.point_size != POINT_SIZE_ONE && !caps.large_points {
-            return Err(POINT_SIZE_UNOFFERED);
+            refuse(POINT_SIZE_UNOFFERED)?;
         }
         // A size the program writes is clamped by the hardware to PA_SU_POINT_MINMAX (12.4 fixed point of the half size: pixels = value / 8) and by
         // Vulkan to pointSizeRange (VkPhysicalDeviceLimits: "the range [minimum,maximum] of supported sizes for points"): the same where the pair
@@ -373,17 +384,18 @@ impl State {
         if self.point_size == POINT_SIZE_VERTEX {
             let (min, max) = (f32::from(self.point_limits.0) / 8.0, f32::from(self.point_limits.1) / 8.0);
             if min > caps.point_size_range[0] || max < caps.point_size_range[1] {
-                return Err(POINT_SIZE_VERTEX_LIMITS);
+                refuse(POINT_SIZE_VERTEX_LIMITS)?;
             }
         }
-        if self.samples.as_raw().count_ones() != 1 || self.samples.as_raw() > 64 {
-            return Err("sample_count");
+        let valid_samples = self.samples.as_raw().count_ones() == 1 && self.samples.as_raw() <= 64;
+        if !valid_samples {
+            refuse("sample_count")?;
         }
         // A count the device offers for no attachment of the draw (`framebufferColorSampleCounts`, `framebufferDepthSampleCounts`,
         // `framebufferNoAttachmentsSampleCounts`, each for the attachments the draw has: a stricter test than the union of the colour and depth lists) is
         // refused `sample_count_not_offered` from the capability table, which also checks the sample locations; one sample is always offered.
-        if self.samples != vk::SampleCountFlags::TYPE_1 {
-            self.validate_samples(caps)?;
+        if valid_samples && self.samples != vk::SampleCountFlags::TYPE_1 {
+            if let Err(name) = self.validate_samples(caps) { refuse(name)?; }
         }
         // Without independentBlend every attachment's blend state is the same (Vulkan valid usage of the colour blend state); the
         // holes between attachments are the default slot and are not attachments.
@@ -391,7 +403,7 @@ impl State {
             let mut real = self.colors.iter().take(self.color_count.into()).filter(|c| **c != BlendSlot::default());
             let differ = real.next().is_some_and(|first| real.any(|c| c != first));
             if let Some(name) = o.blend_state_refusal(differ) {
-                return Err(name);
+                refuse(name)?;
             }
         }
         if (!caps.depth_bounds && self.depth_bounds_test)
@@ -405,17 +417,17 @@ impl State {
             || (!caps.fill_mode_non_solid && self.polygon_mode != vk::PolygonMode::FILL)
             || (!caps.wide_lines && self.line_width != 1f32.to_bits())
         {
-            return Err("state_feature_disabled");
+            refuse("state_feature_disabled")?;
         }
         // The line rasterization modes the device offers (`VK_EXT_line_rasterization`: `bresenhamLines`, `rectangularLines`, each with
         // the dynamic mode state): a mode it does not offer is a named stop; `DEFAULT` is always valid.
         if (self.line_mode == vk::LineRasterizationModeEXT::BRESENHAM && !caps.line_bresenham)
             || (self.line_mode == vk::LineRasterizationModeEXT::RECTANGULAR && !caps.line_rectangular)
         {
-            return Err("line_rasterization_mode_unavailable");
+            refuse("line_rasterization_mode_unavailable")?;
         }
         if shader.vertex == vk::ShaderEXT::null() || (!caps.geometry_shader && shader.geometry != vk::ShaderEXT::null()) {
-            return Err("shader_stage_unavailable");
+            refuse("shader_stage_unavailable")?;
         }
         Ok(())
     }

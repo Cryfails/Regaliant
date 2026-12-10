@@ -295,14 +295,18 @@ const EQAA_SINGLE_ZERO: u32 = EQAA_NAMED & !HIGH_QUALITY_INTERSECTIONS;
 /// and ALPHA_TO_MASK_EQAA_DISABLE (21) are zero. INCOHERENT_EQAA_READS is a cache-coherence setting of the colour block's reads of a surface
 /// (RADV sets it on gfx10; radeonsi `si_emit_msaa_config` too) and either value is a Vulkan draw.
 pub fn eqaa_multi(word: u32, log2: u32, log2_anchor: u32) -> Result<u32, &'static str> {
+    eqaa_multi_into(word, log2, log2_anchor, &mut Err)
+}
+
+fn eqaa_multi_into(word: u32, log2: u32, log2_anchor: u32, refuse: &mut impl FnMut(&'static str) -> Result<(), &'static str>) -> Result<u32, &'static str> {
     if word & (7 << 24 | 1 << 27 | 3 << 18 | 1 << 21) != 0 {
-        return Err(tr::TARGET_EQAA_UNMODELED);
+        refuse(tr::TARGET_EQAA_UNMODELED)?;
     }
     if word & 7 != log2_anchor || (word >> 8) & 7 != log2 || (word >> 12) & 7 != log2 {
-        return Err(refusal::EQAA_SAMPLES);
+        refuse(refusal::EQAA_SAMPLES)?;
     }
     if word & HIGH_QUALITY_INTERSECTIONS == 0 || word & (1 << 20) == 0 {
-        return Err(refusal::EQAA_FLAGS);
+        refuse(refusal::EQAA_FLAGS)?;
     }
     Ok((word >> 4) & 7)
 }
@@ -358,35 +362,48 @@ pub fn centroid_priority(locs: &[u8], samples: u32) -> u64 {
 /// depth or stencil plane is attached to the draw, `z_log2` the DB_Z_INFO.NUM_SAMPLES of the plane the registers bind (0 when none is bound).
 /// Single sample: `Raster::ONE`, nothing read. Else every register that bears on the state is decided, each field a value or a named refusal.
 pub fn decide(regs: &Regs, log2: u32, depth: bool, z_log2: u32) -> Result<Raster, &'static str> {
+    decide_into(regs, log2, depth, z_log2, Err)
+}
+
+pub(super) fn observe(regs: &Regs, log2: u32, depth: bool, z_log2: u32, evidence: &mut super::issue::allwhy::Evidence) {
+    if let Err(name) = decide_into(regs, log2, depth, z_log2, |name| {
+        evidence.failure(name);
+        Ok(())
+    }) {
+        evidence.failure(name);
+    }
+}
+
+fn decide_into(regs: &Regs, log2: u32, depth: bool, z_log2: u32, mut refuse: impl FnMut(&'static str) -> Result<(), &'static str>) -> Result<Raster, &'static str> {
     if log2 == 0 {
         return Ok(Raster::ONE);
     }
     let samples = 1u32 << log2;
     // PA_SC_MODE_CNTL_0.MSAA_ENABLE: RADV `msaa_enable = rasterization_samples > 1`.
     if ctx(regs, 0x28A48) & 1 == 0 {
-        return Err(refusal::MSAA_DISABLED);
+        refuse(refusal::MSAA_DISABLED)?;
     }
     let aa = ctx(regs, 0x28BE0);
     if aa & !AA_CONFIG_NAMED != 0 || aa & (1 << 4 | 3 << 24 | 1 << 28) != 0 {
-        return Err(refusal::AA_CONFIG_FIELD);
+        refuse(refusal::AA_CONFIG_FIELD)?;
     }
     // (COVERAGE_TO_SHADER_SELECT, bits 27:26, is the raster table's `Is(0)`; COVERED_CENTROID_IS_CENTER, bit 29, is the hardware's choice of the
     // centroid inside a covered pixel, which RADV sets by hardware generation for the same Vulkan state: either value is one.)
     if (aa >> 20) & 7 != log2 {
-        return Err(refusal::EXPOSED_SAMPLES);
+        refuse(refusal::EXPOSED_SAMPLES)?;
     }
     // DB_EQAA: the anchor count is the larger of the depth plane's and the rasterizer's (RADV `z_samples`), the plane's own count only where one is bound.
     let anchor = if depth || z_log2 != 0 { z_log2.max(log2) } else { log2 };
-    let ps_iter = eqaa_multi(ctx(regs, 0x28804), log2, anchor)?;
+    let ps_iter = eqaa_multi_into(ctx(regs, 0x28804), log2, anchor, &mut refuse)?;
     let iter_bit = ctx(regs, 0x28A4C) & (1 << 16) != 0;
     // RADV `radv_emit_rast_samples_state`: PS_ITER_SAMPLE is set exactly when the iteration count is above one (`ps_iter_samples > 1`), and
     // DB_EQAA.PS_ITER_SAMPLES is its log2 (`radv_emit_rasterization_samples`).
     if iter_bit != (ps_iter > 0) || ps_iter > log2 {
-        return Err(refusal::PS_ITER_INCONSISTENT);
+        refuse(refusal::PS_ITER_INCONSISTENT)?;
     }
     // Each pixel is shaded once for every sample (ps_iter is the sample count), or once; a count between is `minSampleShading` below 1.
     if ps_iter > 0 && ps_iter != log2 {
-        return Err(refusal::PS_SAMPLE_RATE);
+        refuse(refusal::PS_SAMPLE_RATE)?;
     }
     let per_sample = ps_iter > 0;
     // Sample locations of the four pixels of a quad, then what depends on them.
@@ -401,11 +418,11 @@ pub fn decide(regs: &Regs, log2: u32, depth: bool, z_log2: u32) -> Result<Raster
         .max()
         .unwrap_or(0) as u32;
     if (aa >> 13) & 0xF != max_dist {
-        return Err(refusal::MAX_SAMPLE_DIST);
+        refuse(refusal::MAX_SAMPLE_DIST)?;
     }
     let want = centroid_priority(&packed[0], samples);
     if (u64::from(ctx(regs, 0x28BD8)) << 32 | u64::from(ctx(regs, 0x28BD4))) != want {
-        return Err(refusal::CENTROID_PRIORITY);
+        refuse(refusal::CENTROID_PRIORITY)?;
     }
     let locations = if is_std {
         Locations::Standard
@@ -818,4 +835,24 @@ mod tests {
             assert_eq!(sample_shading_offered(false, caps), Ok(()), "a draw that runs once per pixel asks nothing");
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn allwhy_keeps_the_first_multisample_error_and_visits_independent_fields() {
+    use super::regs::Space;
+    let mut regs = Regs::default();
+    radv_words(&mut regs, 2);
+    let aa = ctx(&regs, 0x28be0);
+    let mut clean = super::issue::allwhy::Evidence::default();
+    observe(&regs, 2, false, 0, &mut clean);
+    assert!(!clean.contains(refusal::MSAA_DISABLED));
+    assert!(!clean.contains(refusal::EXPOSED_SAMPLES));
+    regs.set(Space::Ctx, (0x28a48 - 0x28000) / 4, 0);
+    regs.set(Space::Ctx, (0x28be0 - 0x28000) / 4, aa & !(7 << 20));
+    assert_eq!(decide(&regs, 2, false, 0).err(), Some(refusal::MSAA_DISABLED));
+    let mut evidence = super::issue::allwhy::Evidence::default();
+    observe(&regs, 2, false, 0, &mut evidence);
+    assert!(evidence.contains(refusal::MSAA_DISABLED));
+    assert!(evidence.contains(refusal::EXPOSED_SAMPLES));
 }

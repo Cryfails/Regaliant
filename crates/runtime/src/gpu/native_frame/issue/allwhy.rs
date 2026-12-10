@@ -1,0 +1,905 @@
+//! Command evidence from a single run-all replay. The original holes and verdicts still belong to the scheduler.
+use super::seam::{Hole, Reason};
+use crate::gpu::native_frame::compute::{At, GuestRange, Verdict};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fmt::Write;
+use std::sync::Arc;
+
+type Name = Arc<str>;
+type Names = Arc<parking_lot::Mutex<HashSet<Name>>>;
+type Writes = Arc<parking_lot::RwLock<WriterIndex>>;
+
+fn intern(names: &Names, value: &str) -> Name {
+    let mut pool = names.lock();
+    if let Some(name) = pool.get(value) {
+        return name.clone();
+    }
+    let name: Name = Arc::from(value);
+    pool.insert(name.clone());
+    name
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Key {
+    frame: usize,
+    queue: u32,
+    seq: u64,
+}
+
+#[derive(Clone, Default)]
+struct Failure {
+    observed_cause: bool,
+    missing_writer: bool,
+    independent: bool,
+    cascade: bool,
+    writers: BTreeSet<WriterRef>,
+    details: BTreeSet<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct WriterRef {
+    pub frame: usize,
+    pub cmd: u64,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Evidence {
+    strict: BTreeMap<Name, Failure>,
+    taint: BTreeSet<Name>,
+    unknown: BTreeSet<Name>,
+    names: Option<Names>,
+    writes: Option<Writes>,
+}
+
+impl Evidence {
+    #[cfg(test)]
+    pub(crate) fn contains(&self, name: &str) -> bool {
+        self.strict.contains_key(name)
+    }
+
+    fn named(&self, value: &str) -> Name {
+        self.names
+            .as_ref()
+            .map_or_else(|| Arc::from(value), |names| intern(names, value))
+    }
+
+    fn strict_entry(&mut self, value: &str) -> &mut Failure {
+        let name = self.named(value);
+        self.strict.entry(name).or_default()
+    }
+
+    pub(crate) fn related(&self) -> Self {
+        Self {
+            names: self.names.clone(),
+            writes: self.writes.clone(),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn overlapping_writers(&self, range: GuestRange, include_images: bool) -> Vec<u64> {
+        let end = range.base.saturating_add(range.len);
+        self.writes.as_ref().map_or_else(Vec::new, |writes| {
+            writes
+                .read()
+                .before(usize::MAX, range.base, end, include_images)
+        })
+    }
+
+    pub(crate) fn failure(&mut self, name: impl AsRef<str>) {
+        self.strict_entry(name.as_ref()).independent = true;
+    }
+
+    pub(crate) fn detail(&mut self, name: &str, detail: impl Into<String>) {
+        self.strict_entry(name).details.insert(detail.into());
+    }
+
+    pub(crate) fn unevaluated(&mut self, check: impl AsRef<str>) {
+        self.unknown.insert(self.named(check.as_ref()));
+    }
+
+    pub(crate) fn reason(&mut self, reason: Reason) {
+        if let Some(check) = reason.name.strip_prefix("unknown:") {
+            self.unevaluated(check);
+        } else if reason.cascade {
+            self.dependency(reason.name, reason.roots);
+        } else {
+            self.failure(reason.name);
+        }
+    }
+
+    pub(crate) fn dependency(
+        &mut self,
+        name: impl AsRef<str>,
+        writers: impl IntoIterator<Item = u64>,
+    ) {
+        let failure = self.strict_entry(name.as_ref());
+        failure.cascade = true;
+        let mut writers = writers.into_iter().peekable();
+        failure.missing_writer |= writers.peek().is_none();
+        failure.writers.extend(writers.map(|cmd| WriterRef {
+            frame: usize::MAX,
+            cmd,
+        }));
+    }
+
+    pub(crate) fn carried(
+        &mut self,
+        name: impl AsRef<str>,
+        writers: impl IntoIterator<Item = WriterRef>,
+    ) {
+        let failure = self.strict_entry(name.as_ref());
+        failure.cascade = true;
+        failure.writers.extend(writers);
+    }
+
+    pub(crate) fn stand_in(&mut self, reason: &str, label: &str) {
+        self.taint.insert(self.named(label));
+        self.strict_entry(reason).independent = true;
+    }
+
+    pub(crate) fn taints(&mut self, taints: &[super::taint::TaintReason]) {
+        for t in taints {
+            self.taint.insert(self.named(&t.kind));
+            if !t.kind.starts_with(super::taint::STAND_IN) {
+                if t.roots.is_empty() {
+                    self.actual_failure(&t.kind);
+                } else {
+                    // Legacy taint roots can be a capped list of possible writers of unknown
+                    // range, or every writer of a surface. Direct visitors supply precise edges.
+                    self.strict_entry(&t.kind).cascade = true;
+                }
+                self.strict_entry(&t.kind).observed_cause = true;
+            }
+        }
+    }
+
+    fn actual_failure(&mut self, name: &str) {
+        if !self.strict.contains_key(name) {
+            if matches!(
+                name,
+                "unrun_writer_read" | "indirect_args_unrun_writer" | "index_unrun_writer"
+            ) {
+                self.dependency(name, []);
+            } else {
+                self.failure(name);
+            }
+        }
+    }
+}
+
+struct Row {
+    at: At,
+    opcode: u32,
+    verdict: Option<Verdict>,
+    first: Option<String>,
+    reader_only: bool,
+    tainted: bool,
+    evidence: Evidence,
+}
+
+impl Row {
+    fn new(at: At, opcode: u32, names: Names, writes: Writes) -> Self {
+        Self {
+            at,
+            opcode,
+            verdict: None,
+            first: None,
+            reader_only: false,
+            tainted: false,
+            evidence: Evidence {
+                names: Some(names),
+                writes: Some(writes),
+                ..Evidence::default()
+            },
+        }
+    }
+}
+
+/// Rows are inserted in execution order, even when queue-local packet numbers sort differently.
+pub(crate) struct Frame {
+    frame: usize,
+    names: Names,
+    writes: Writes,
+    rows: Vec<Row>,
+    index: BTreeMap<(u32, u64), usize>,
+    writer_index: BTreeMap<u64, usize>,
+    events: BTreeSet<String>,
+}
+
+impl Frame {
+    #[cfg(test)]
+    pub(super) fn new(frame: usize) -> Self {
+        Self::with_names(frame, Names::default())
+    }
+
+    fn with_names(frame: usize, names: Names) -> Self {
+        Self {
+            frame,
+            names,
+            writes: Writes::default(),
+            rows: Vec::new(),
+            index: BTreeMap::new(),
+            writer_index: BTreeMap::new(),
+            events: BTreeSet::new(),
+        }
+    }
+
+    fn row(&mut self, at: At, opcode: u32) -> &mut Row {
+        let ix = *self.index.entry((at.queue, at.seq)).or_insert_with(|| {
+            self.writer_index.insert(at.cmd(), self.rows.len());
+            self.rows.push(Row::new(
+                at,
+                opcode,
+                self.names.clone(),
+                self.writes.clone(),
+            ));
+            self.rows.len() - 1
+        });
+        &mut self.rows[ix]
+    }
+
+    pub(super) fn update_writes(&self, log: &[(u64, u64, u64, bool)]) {
+        self.writes.write().update(log);
+    }
+
+    pub(crate) fn prefix_writers(&self, len: usize, base: u64, end: u64) -> Vec<u64> {
+        self.writes.read().before(len, base, end, true)
+    }
+
+    pub(super) fn start(&mut self, at: At, opcode: u32) -> &mut Evidence {
+        &mut self.row(at, opcode).evidence
+    }
+
+    pub(super) fn finish(
+        &mut self,
+        at: At,
+        opcode: u32,
+        verdict: Verdict,
+        first: Option<String>,
+        tainted: bool,
+        reader_only: bool,
+    ) {
+        let row = self.row(at, opcode);
+        debug_assert!(row.verdict.is_none());
+        if let Some(name) = &first {
+            row.evidence.actual_failure(name);
+            row.evidence.strict_entry(name).observed_cause = true;
+        }
+        row.verdict = Some(verdict);
+        row.first = first;
+        row.tainted = tainted;
+        row.reader_only = reader_only;
+    }
+
+    /// The ring/USE holes carry queue and sequence, and may carry the *data* address in At::packet.
+    pub(crate) fn fenced(&mut self, hole: &Hole, writers: Option<Vec<u64>>) {
+        if let Some(ix) = hole.at.and_then(|a| self.index.get(&(a.queue, a.seq))) {
+            let evidence = &mut self.rows[*ix].evidence;
+            if let Some(writers) = writers {
+                evidence.dependency(hole.name.as_str(), writers);
+            } else if hole.name == "ring_use_unmarked" || hole.name == "ring_use_unknown" {
+                evidence.unevaluated(hole.name.as_str());
+            } else {
+                evidence.actual_failure(&hole.name);
+            }
+            if let Some(failure) = evidence.strict.get_mut(hole.name.as_str()) {
+                failure.observed_cause = true;
+            }
+        } else {
+            self.events.insert(hole.name.clone());
+        }
+    }
+
+    pub(crate) fn fenced_evidence(&mut self, queue: u32, seq: u64, input: &Evidence) {
+        let Some(&row) = self.index.get(&(queue, seq)) else {
+            return;
+        };
+        let facts = &mut self.rows[row].evidence;
+        for (name, failure) in &input.strict {
+            let target = facts.strict.entry(name.clone()).or_default();
+            target.observed_cause = true;
+            target.independent |= failure.independent;
+            target.cascade |= failure.cascade;
+            target.missing_writer |= failure.missing_writer;
+            target.writers.extend(failure.writers.iter().copied());
+            target.details.extend(failure.details.iter().cloned());
+        }
+        facts.unknown.extend(input.unknown.iter().cloned());
+    }
+
+    pub(super) fn report(self, totals: &mut Totals) -> String {
+        let mut all = String::new();
+        let _ = writeln!(
+            all,
+            "# ALL REASONS (run-all) frame {} commands {}",
+            self.frame,
+            self.rows.len()
+        );
+        let mut origins: Vec<Origin> = Vec::with_capacity(self.rows.len());
+        let mut formatted = BTreeMap::new();
+        for (i, row) in self.rows.into_iter().enumerate() {
+            let key = Key {
+                frame: self.frame,
+                queue: row.at.queue,
+                seq: row.at.seq,
+            };
+            let mut origin = Origin::default();
+            let mut incomplete = false;
+            let mut rules = BTreeMap::new();
+            let key_cmd = row.at.cmd();
+            for (name, failure) in row.evidence.strict {
+                let mut roots = BTreeSet::new();
+                let mut missing_root =
+                    failure.missing_writer || (failure.cascade && failure.writers.is_empty());
+                for writer in failure.writers {
+                    let cause = if writer.frame == usize::MAX {
+                        self.writer_index
+                            .get(&writer.cmd)
+                            .filter(|&&ix| ix < i)
+                            .and_then(|&ix| origins.get(ix))
+                    } else {
+                        totals.origins.get(&writer)
+                    };
+                    if let Some(cause) = cause {
+                        roots.extend(cause.names.iter().cloned());
+                        missing_root |= cause.incomplete || cause.names.is_empty();
+                    } else {
+                        missing_root = true;
+                    }
+                }
+                // A producer's other independent blockers stay in its row. Only the observed
+                // cause of the refused/tainted write is a root of a consumer's refusal.
+                if failure.observed_cause {
+                    if failure.independent {
+                        origin.names.insert(name.clone());
+                    }
+                    origin.names.extend(roots.iter().cloned());
+                    origin.incomplete |= missing_root;
+                }
+                incomplete |= missing_root;
+                rules.insert(name, (roots, missing_root, failure.details));
+            }
+            let mut unknown = row.evidence.unknown;
+            let no_verdict = row.verdict.is_none();
+            if no_verdict {
+                unknown.insert(intern(&self.names, "verdict"));
+            }
+            if incomplete {
+                unknown.insert(intern(&self.names, "writer_root"));
+            }
+            for (name, (roots, _, _)) in &rules {
+                let count = totals.rules.entry(name.clone()).or_default();
+                count.hits += 1;
+                count.sole += usize::from(rules.len() == 1 && unknown.is_empty());
+                for root in roots {
+                    *count.cascades.entry(root.clone()).or_default() += 1;
+                }
+            }
+            if !origin.names.is_empty() || origin.incomplete {
+                totals.origins.insert(
+                    WriterRef {
+                        frame: self.frame,
+                        cmd: key_cmd,
+                    },
+                    origin.clone(),
+                );
+            }
+            origins.push(origin);
+            let mut line = String::new();
+            let verdict = match row.verdict {
+                Some(Verdict::Done) if row.tainted => "tainted",
+                Some(Verdict::Done) => "done",
+                Some(Verdict::Skip(n) | Verdict::SkipDetail(n, _)) => n,
+                None => "-",
+            };
+            let stage = if row.reader_only {
+                "reader"
+            } else {
+                "consumer"
+            };
+            let kind = if matches!(
+                row.opcode,
+                crate::hle::libs::agc_cmd::op::DISPATCH_DIRECT
+                    | crate::hle::libs::agc_cmd::op::DISPATCH_INDIRECT
+            ) {
+                "dispatch"
+            } else {
+                "draw"
+            };
+            let _ = write!(
+                line,
+                "q{} #{} submit={} packet={:#x} kind={} opcode={:#x} stage={} verdict={:?} first={:?}",
+                key.queue,
+                key.seq,
+                row.at.submit,
+                row.at.packet,
+                kind,
+                row.opcode,
+                stage,
+                verdict,
+                row.first.as_deref()
+            );
+            if let Some(Verdict::SkipDetail(_, detail)) = row.verdict {
+                let _ = write!(line, " detail={detail:#x}");
+            }
+            let mut findings = 0;
+            for (name, (roots, incomplete, details)) in rules {
+                let _ = write!(line, " strict:{name:?}");
+                for detail in details {
+                    let _ = write!(line, " field:{detail:?}");
+                }
+                for root in roots {
+                    let _ = write!(line, " root:{root:?}");
+                }
+                if incomplete {
+                    line.push_str(" root:?");
+                }
+                findings += 1;
+            }
+            for name in row.evidence.taint {
+                *totals.taints.entry(name.clone()).or_default() += 1;
+                let _ = write!(line, " taint:{name:?}");
+                findings += 1;
+            }
+            for check in unknown {
+                *totals.unknown.entry(check.clone()).or_default() += 1;
+                let _ = write!(line, " unevaluated:{check:?}");
+                findings += 1;
+            }
+            if findings == 0 {
+                line.push_str(" reasons=[]");
+            }
+            formatted.insert(key, line);
+        }
+        totals.commands += formatted.len();
+        totals.frames += 1;
+        for (_, row) in formatted {
+            let _ = writeln!(all, "{row}");
+        }
+        for name in self.events {
+            let name = intern(&self.names, &name);
+            *totals.events.entry(name.clone()).or_default() += 1;
+            let _ = writeln!(all, "frame_event:{name:?}");
+        }
+        all
+    }
+}
+
+#[derive(Clone, Default)]
+struct Origin {
+    names: BTreeSet<Name>,
+    incomplete: bool,
+}
+
+#[derive(Default)]
+struct Counts {
+    hits: usize,
+    sole: usize,
+    cascades: BTreeMap<Name, usize>,
+}
+
+#[derive(Default)]
+pub(crate) struct Totals {
+    frames: usize,
+    commands: usize,
+    names: Names,
+    rules: BTreeMap<Name, Counts>,
+    taints: BTreeMap<Name, usize>,
+    unknown: BTreeMap<Name, usize>,
+    events: BTreeMap<Name, usize>,
+    origins: BTreeMap<WriterRef, Origin>,
+}
+
+impl Totals {
+    pub(super) fn frame(&self, index: usize) -> Frame {
+        Frame::with_names(index, self.names.clone())
+    }
+
+    pub(crate) fn text(&self) -> String {
+        let mut out = String::new();
+        let _ = writeln!(out, "ALL REASONS (run-all)");
+        let _ = writeln!(out, "frames={} commands={}", self.frames, self.commands);
+        for (name, count) in &self.rules {
+            let _ = writeln!(
+                out,
+                "strict {name:?} hits={} sole={}",
+                count.hits, count.sole
+            );
+            for (root, hits) in &count.cascades {
+                let _ = writeln!(out, "cascade {name:?} root={root:?} hits={hits}");
+            }
+        }
+        for (table, kind) in [
+            (&self.taints, "taint"),
+            (&self.unknown, "unevaluated"),
+            (&self.events, "frame_event"),
+        ] {
+            for (name, count) in table {
+                let _ = writeln!(out, "{kind} {name:?} hits={count}");
+            }
+        }
+        out
+    }
+}
+
+pub(super) fn first_hole(holes: &[Hole], at: At, verdict: Verdict) -> Option<String> {
+    match verdict {
+        Verdict::Skip(name) | Verdict::SkipDetail(name, _) => Some(
+            holes
+                .iter()
+                .rev()
+                .find(|h| h.at == Some(at))
+                .map_or_else(|| name.to_owned(), |h| h.name.clone()),
+        ),
+        Verdict::Done => None,
+    }
+}
+
+/// Replay-only interval index. Each write is filed in the smallest aligned power-of-two
+/// block that contains it. A read visits intersecting blocks at each populated scale, then
+/// checks the exact spans and the command-time log prefix.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WriteSpan {
+    start: u64,
+    end: u64,
+    position: usize,
+    cmd: u64,
+    image: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WriterIndex {
+    log_len: usize,
+    blocks: BTreeMap<u32, BTreeMap<u64, Vec<WriteSpan>>>,
+}
+
+impl WriterIndex {
+    pub(super) fn update(&mut self, log: &[(u64, u64, u64, bool)]) {
+        if self.log_len > log.len() {
+            *self = Self::default();
+        }
+        for (position, &(start, end, cmd, image)) in log.iter().enumerate().skip(self.log_len) {
+            let last = end.saturating_sub(1).max(start);
+            let bits = u64::BITS - (start ^ last).leading_zeros();
+            let block = Self::block(start, bits);
+            self.blocks
+                .entry(bits)
+                .or_default()
+                .entry(block)
+                .or_default()
+                .push(WriteSpan {
+                    start,
+                    end,
+                    position,
+                    cmd,
+                    image,
+                });
+        }
+        self.log_len = log.len();
+    }
+
+    fn block(address: u64, bits: u32) -> u64 {
+        address.checked_shr(bits).unwrap_or(0)
+    }
+
+    pub(crate) fn before(
+        &self,
+        len: usize,
+        start: u64,
+        end: u64,
+        include_images: bool,
+    ) -> Vec<u64> {
+        if start >= end {
+            return Vec::new();
+        }
+        let mut out = BTreeSet::new();
+        for (&bits, blocks) in &self.blocks {
+            let first = Self::block(start, bits);
+            let last = Self::block(end - 1, bits);
+            for (_, spans) in blocks.range(first..=last) {
+                out.extend(
+                    spans
+                        .iter()
+                        .take_while(|span| span.position < len)
+                        .filter_map(|span| {
+                            (span.start < end
+                                && start < span.end
+                                && (include_images || !span.image))
+                                .then_some(span.cmd)
+                        }),
+                );
+            }
+        }
+        out.into_iter().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::seam::Unrun;
+    use super::*;
+    use crate::gpu::native_frame::effects::SparseHost;
+    use crate::gpu::native_frame::reader::{CommandCtx, CommandHook, Reader};
+    use crate::hle::libs::agc_cmd::{DS_MAGIC, op, pop};
+    use std::sync::Mutex;
+
+    fn at(queue: u32, seq: u64) -> At {
+        // Packet addresses can repeat within a queue and across queues.
+        At {
+            queue,
+            seq,
+            submit: 1,
+            packet: 0x1234,
+        }
+    }
+
+    #[test]
+    fn chain_keeps_the_original_root_across_queues_and_counts_each_reason_once() {
+        let mut frame = Frame::new(3);
+        let (depth, args, read) = (at(80, 9), at(0, 9), at(0, 10));
+        frame
+            .start(depth, op::DISPATCH_DIRECT)
+            .failure("independent_producer_failure");
+        frame.finish(
+            depth,
+            op::DISPATCH_DIRECT,
+            Verdict::Skip("target_depth_storage_changed"),
+            Some("target_depth_storage_changed".into()),
+            false,
+            false,
+        );
+        frame
+            .start(args, op::DISPATCH_INDIRECT)
+            .dependency("indirect_args_unrun_writer", [depth.cmd()]);
+        frame.finish(
+            args,
+            op::DISPATCH_INDIRECT,
+            Verdict::Skip("indirect_args_unrun_writer"),
+            Some("indirect_args_unrun_writer".into()),
+            false,
+            false,
+        );
+        frame
+            .start(read, op::DRAW_INDEX_AUTO)
+            .dependency("read_before_write", [args.cmd(), depth.cmd(), args.cmd()]);
+        frame
+            .start(read, op::DRAW_INDEX_AUTO)
+            .dependency("unrun_writer_read", [args.cmd()]);
+        frame.finish(read, op::DRAW_INDEX_AUTO, Verdict::Done, None, true, false);
+        let mut totals = Totals::default();
+        let lines = frame.report(&mut totals);
+        assert!(lines.contains("q0 #10 submit=1 packet=0x1234"));
+        let text = totals.text();
+        assert!(text.contains("strict \"target_depth_storage_changed\" hits=1 sole=0"));
+        assert!(!text.contains("root=\"independent_producer_failure\""));
+        for reason in [
+            "indirect_args_unrun_writer",
+            "unrun_writer_read",
+            "read_before_write",
+        ] {
+            assert!(
+                text.contains(&format!(
+                    "cascade {reason:?} root=\"target_depth_storage_changed\" hits=1"
+                )),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_origins_and_independent_loads_remain_distinct() {
+        let mut frame = Frame::new(3);
+        let (a, b, c) = (at(1, 0), at(1, 1), at(1, 2));
+        frame
+            .start(a, 1)
+            .dependency("read_before_write", [b.cmd(), Unrun::NO_CMD]);
+        frame.finish(
+            a,
+            1,
+            Verdict::Skip("read_before_write"),
+            Some("read_before_write".into()),
+            false,
+            false,
+        );
+        frame.finish(
+            b,
+            1,
+            Verdict::Skip("read_before_write"),
+            Some("read_before_write".into()),
+            false,
+            false,
+        );
+        frame.finish(c, 1, Verdict::Done, None, false, false);
+        let mut totals = Totals::default();
+        let lines = frame.report(&mut totals);
+        assert!(lines.contains("root:? unevaluated:\"writer_root\""));
+        assert!(lines.contains("reasons=[]"));
+        assert!(
+            totals
+                .text()
+                .contains("strict \"read_before_write\" hits=2 sole=1")
+        );
+        Frame::new(4).report(&mut totals);
+        assert!(totals.text().contains("frames=2 commands=3"));
+        assert!(Totals::default().text().contains("frames=0 commands=0"));
+    }
+
+    #[test]
+    fn carried_images_resolve_against_the_previous_frame_even_when_sequence_repeats() {
+        let command = at(0, 5);
+        let mut before = Frame::new(12);
+        before.finish(
+            command,
+            op::DRAW_INDEX_AUTO,
+            Verdict::Skip("lost_color_writer"),
+            Some("lost_color_writer".into()),
+            false,
+            false,
+        );
+        let mut totals = Totals::default();
+        before.report(&mut totals);
+        let mut after = Frame::new(13);
+        after.start(command, op::DRAW_INDEX_AUTO).carried(
+            "carry_incomplete",
+            [WriterRef {
+                frame: 12,
+                cmd: command.cmd(),
+            }],
+        );
+        after.finish(
+            command,
+            op::DRAW_INDEX_AUTO,
+            Verdict::Done,
+            None,
+            false,
+            false,
+        );
+        assert!(
+            after
+                .report(&mut totals)
+                .contains("strict:\"carry_incomplete\" root:\"lost_color_writer\"")
+        );
+        assert!(
+            totals
+                .text()
+                .contains("cascade \"carry_incomplete\" root=\"lost_color_writer\" hits=1")
+        );
+    }
+
+    #[test]
+    fn a_taint_label_and_its_strict_refusal_are_one_rule() {
+        let at = at(0, 3);
+        let mut frame = Frame::new(3);
+        let row = frame.start(at, op::DISPATCH_DIRECT);
+        row.taints(&[
+            super::super::taint::TaintReason {
+                kind: "store_miss".into(),
+                addr: at.packet,
+                roots: vec![],
+                more: 0,
+            },
+            super::super::taint::TaintReason {
+                kind: "stand_in:lax".into(),
+                addr: at.packet,
+                roots: vec![],
+                more: 0,
+            },
+        ]);
+        frame.finish(at, op::DISPATCH_DIRECT, Verdict::Done, None, true, false);
+        let mut totals = Totals::default();
+        frame.report(&mut totals);
+        let text = totals.text();
+        assert!(text.contains("strict \"store_miss\" hits=1 sole=1"));
+        assert!(text.contains("taint \"stand_in:lax\" hits=1"));
+        assert!(!text.contains("strict \"stand_in:lax\""));
+    }
+
+    #[test]
+    fn writer_index_fence_prefix_keeps_all_overlaps_and_ignores_later_or_unrelated_writes() {
+        let mut index = WriterIndex::default();
+        let mut log: Vec<_> = (0..80).map(|i| (10, 20, i, false)).collect();
+        log.extend([
+            (15, 20, 100, true),
+            (17, 20, 101, false),
+            (30, 40, 102, false),
+        ]);
+        index.update(&log);
+        let expect: Vec<_> = (0..80).collect();
+        assert_eq!(index.before(81, 10, 20, false), expect);
+        assert_eq!(index.before(80, 10, 20, true), expect);
+        assert_eq!(index.before(82, 10, 20, false).last(), Some(&101));
+        assert!(index.before(log.len(), 20, 30, true).is_empty());
+    }
+
+    #[test]
+    fn a_fenced_result_attaches_to_the_original_packet_and_overflow_is_a_frame_event() {
+        let mut frame = Frame::new(1);
+        let command = at(18, 9);
+        frame.finish(
+            command,
+            op::DISPATCH_INDIRECT,
+            Verdict::Done,
+            None,
+            false,
+            false,
+        );
+        let mut hole = Hole::new("fenced_reader_refusal", 0xface);
+        hole.at = Some(At {
+            packet: 0xface,
+            submit: 0,
+            ..command
+        });
+        frame.fenced(&hole, None);
+        frame.fenced(&Hole::new("ring_overflow", 0), None);
+        let mut totals = Totals::default();
+        let lines = frame.report(&mut totals);
+        assert!(lines.contains("q18 #9 submit=1 packet=0x1234"));
+        assert!(lines.contains("strict:\"fenced_reader_refusal\""));
+        assert!(!lines.contains("0xface"));
+        assert!(lines.contains("frame_event:\"ring_overflow\""));
+    }
+
+    struct EarlyDraws(Arc<Mutex<Option<Frame>>>);
+
+    impl CommandHook for EarlyDraws {
+        fn command(&mut self, _: &CommandCtx<'_>) {}
+
+        fn replay_reader_draw(&mut self, at: At, opcode: u32, reason: Option<(&'static str, u32)>) {
+            let mut collected = self.0.lock().unwrap();
+            let frame = collected.get_or_insert_with(|| Frame::new(0));
+            let verdict = reason.map_or(Verdict::Done, |(name, detail)| {
+                Verdict::SkipDetail(name, detail)
+            });
+            frame.finish(
+                at,
+                opcode,
+                verdict,
+                reason.map(|(name, _)| name.to_owned()),
+                false,
+                true,
+            );
+        }
+    }
+
+    #[test]
+    fn the_reader_constructs_no_collector_for_strict_replay_or_live_submission() {
+        let host = Arc::new(SparseHost::new());
+        // This private packet has zero instances and bypasses the regular draw hook.
+        let packet = [
+            (3 << 30) | (8 << 16) | (op::NOP << 8),
+            DS_MAGIC,
+            pop::DRAW_INDEX_MULTI_INSTANCED,
+            3,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ];
+        let base = 0x20_0000;
+        host.put(base, &packet);
+        for mode in 0..3 {
+            let collect = Arc::new(Mutex::new(None));
+            let mut reader = Reader::new(
+                "allwhy-reader-test",
+                crate::gpu::GFX,
+                false,
+                host.clone(),
+                Default::default(),
+            );
+            reader.hook = Some(Box::new(EarlyDraws(collect.clone())));
+            match mode {
+                0 => reader.run(base, packet.len() as u32),
+                1 => reader.run_submission(&[(base, packet.len() as u32)]),
+                _ => reader.run_all_replay(base, packet.len() as u32),
+            }
+            assert_eq!(reader.counts.draws, 1);
+            let collected = collect.lock().unwrap();
+            assert_eq!(
+                collected.as_ref().map(|f| f.rows.len()),
+                (mode == 2).then_some(1)
+            );
+        }
+    }
+}

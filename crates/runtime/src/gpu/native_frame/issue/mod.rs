@@ -11,6 +11,7 @@
 //! Until lanes B, D, F and G land their consumers, [`Consumers::not_drawn_yet`] stands in: every draw and every
 //! dispatch is the named hole `not_drawn_yet`, no surface exists, and the display buffer is the hole pattern.
 
+pub(crate) mod allwhy;
 pub mod arena;
 pub mod barrier;
 pub mod gputime;
@@ -30,7 +31,7 @@ use super::trace;
 use arena::GpuArena;
 use ash::vk;
 use barrier::VkRecorder;
-use sched::{Consumers, QueueEnd, Shared, World, plan_queues, walk};
+use sched::{Consumers, QueueEnd, Shared, World, plan_queues, walk, walk_observed};
 use seam::{Area, Ctx, DispatchConsumer, DrawConsumer, FrameStart, GraphicsKey, GraphicsProgram, Hole, ImageStore, Io, ShaderStore, Surface, hole};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -117,6 +118,8 @@ pub struct IssueRun {
     pub holes: Vec<Hole>,
     /// `holes-<i>.txt`.
     pub holes_txt: String,
+    pub allreasons_txt: Option<String>,
+    pub census_only: String,
     /// `native-<i>.png` (None: the save names no display for the frame).
     pub native_png: Option<Vec<u8>>,
     /// `holes-<i>.png`.
@@ -210,7 +213,7 @@ pub struct Session {
     /// What the last frame may have written that the image store did not record (see [`seam::PrevWrites`]).
     prev: seam::PrevWrites,
     /// `--run-all`: every command that can run does, and input data nothing proved taints it instead of refusing it.
-    run_all: bool,
+    allwhy: Option<allwhy::Totals>,
     /// `--dump-image` (the replay's test side): the images dumped after each frame's final submit.
     dump: Option<super::dump::DumpPlan>,
     /// `--compare-gimg` (the replay's test side): the saved images compared after each frame's final submit.
@@ -226,12 +229,12 @@ impl Session {
     pub fn new(host: &Arc<FileHost>, frames: &[usize], consumers: Consumers, registry: Arc<sched::SavedRegistry>) -> Result<Session, String> {
         let arena = GpuArena::build_run(host, frames)?;
         let rec = VkRecorder::new(arena.buffers(), arena.written.clone())?;
-        Ok(Session { parts: Some(Parts { consumers, rec, arena }), frames: frames.to_vec(), done: 0, dirty: arena::RangeSet::default(), prev: seam::PrevWrites::default(), run_all: false, dump: None, compare: None, registry })
+        Ok(Session { parts: Some(Parts { consumers, rec, arena }), frames: frames.to_vec(), done: 0, dirty: arena::RangeSet::default(), prev: seam::PrevWrites::default(), allwhy: None, dump: None, compare: None, registry })
     }
 
     /// `--run-all` (the replay's test side): see `taint.rs`. Set before the first frame.
     pub fn set_run_all(&mut self, on: bool) {
-        self.run_all = on;
+        self.allwhy = on.then(allwhy::Totals::default);
     }
 
     /// `--dump-image` (the replay's test side): see `dump.rs`. Set before the first frame.
@@ -251,6 +254,10 @@ impl Session {
     }
 
     /// The guest ranges the last frame's recorded work wrote (the device bytes there are not the save's).
+    pub(crate) fn all_reasons(&self) -> Option<String> {
+        self.allwhy.as_ref().map(allwhy::Totals::text)
+    }
+
     pub fn dirty(&self) -> &arena::RangeSet {
         &self.dirty
     }
@@ -264,7 +271,7 @@ impl Session {
         let Parts { mut consumers, mut rec, mut arena } = self.parts.take().ok_or("session: an earlier frame failed")?;
         let submits_before = rec.submits;
         // `--run-all` (replay test side only): the image store makes its stand-ins (`images/standin.rs`).
-        if self.run_all {
+        if self.allwhy.is_some() {
             consumers.images.set_run_all(true);
         }
         let t0 = std::time::Instant::now();
@@ -284,6 +291,9 @@ impl Session {
             let bases = save.meta.gimg.get(frame).and_then(|m| m.as_ref()).map(|m| m.recs.iter().map(|r| r.base).collect()).unwrap_or_default();
             rec.set_snapshot_bases(bases);
         }
+        if self.allwhy.is_some() {
+            consumers.images.observe_image_frame(frame);
+        }
         let stats = arena.stats.clone();
         host.reset(frame)?;
         for r in &records {
@@ -295,7 +305,10 @@ impl Session {
         arena.set_submissions(arena::submission_map(&records));
         let plan = plan_queues(&records);
         let mut world = World::new(arena, rec, consumers);
-        world.unrun.run_all = self.run_all;
+        if let Some(totals) = &self.allwhy {
+            world.unrun.run_all = true;
+            world.allwhy = Some(totals.frame(frame));
+        }
         if self.compare.is_some() {
             world.unrun.notes = Some(std::collections::BTreeMap::new());
         }
@@ -306,7 +319,8 @@ impl Session {
             world.holes.0.push(Hole::new(kind.as_str(), *addr));
         }
         let sh = Shared::new(world, host.clone(), plan.len(), self.registry.clone());
-        let ends = walk(&sh, &plan, seeds.as_deref().unwrap_or(&[]));
+        let seeds = seeds.as_deref().unwrap_or(&[]);
+        let ends = if self.allwhy.is_some() { walk_observed(&sh, &plan, seeds) } else { walk(&sh, &plan, seeds) };
         let display = save.meta.display[frame];
         let mut picture = None;
         let mut display_written = false;
@@ -322,7 +336,11 @@ impl Session {
             w.with_ctx(|cx, _, dispatch| dispatch.frame_end(cx));
             // Everything recorded is on the card before the arena goes.
             w.rec.submit_wait().map_err(|e| format!("final submit: {e}"))?;
-            w.holes_after_fence();
+            if self.allwhy.is_some() {
+                w.holes_after_fence::<true>();
+            } else {
+                w.holes_after_fence::<false>();
+            }
         }
         // `--gpu-time`: the frame's own submissions are all done (the dump and the comparison below submit more; those are not the frame's).
         let gpu_time = sh.world().rec.take_gpu_time(frame);
@@ -347,7 +365,9 @@ impl Session {
             println!("frame {frame}: gimg compare: {summary}; wrote {}", path.display());
         }
         // The consumers, the recorder and the arena go on to the next frame.
-        let (consumers, mut rec, arena) = Shared::into_world(sh)?.into_parts();
+        let mut world = Shared::into_world(sh)?;
+        let allreasons_txt = world.allwhy.take().zip(self.allwhy.as_mut()).map(|(frame, totals)| frame.report(totals));
+        let (consumers, mut rec, arena) = world.into_parts();
         rec.discard_gpu_time();
         // What the device work wrote, and what the walk wrote into the host's memory.
         self.dirty = rec.take_dirty();
@@ -384,7 +404,7 @@ impl Session {
         if let Some(note) = super::bindless::note() {
             let _ = writeln!(txt, "# {note}");
         }
-        if self.run_all {
+        if self.allwhy.is_some() {
             let _ = writeln!(txt, "# run-all: draws ran clean {}, ran tainted {}, refused {}; dispatches ran clean {}, ran tainted {}, refused {}", draws.done, draws.tainted, draws.refused(), dispatches.done, dispatches.tainted, dispatches.refused());
             let stood: Vec<String> = taint::stand_in_counts(&unrun.taint).iter().map(|(n, c)| format!("{n} {c}")).collect();
             let _ = writeln!(txt, "# run-all stand-ins (commands that used each): {}", if stood.is_empty() { "none".to_string() } else { stood.join(", ") });
@@ -407,7 +427,7 @@ impl Session {
         }
         let _ = writeln!(txt, "hole_names {}", counts.iter().map(|(n, c)| format!("{n}={c}")).collect::<Vec<_>>().join(" "));
         txt.push_str(&report::tables(&holes, &also));
-        if self.run_all {
+        if self.allwhy.is_some() {
             let _ = writeln!(txt, "tainted {}", tainted_at.len());
             for (at, dispatch) in &tainted_at {
                 let reasons: Vec<String> = unrun.taint.cmds.get(&at.cmd()).map(|v| v.iter().map(|r| r.text()).collect()).unwrap_or_default();
@@ -426,12 +446,21 @@ impl Session {
         crate::info!("NFRAME SUBMITS_PER_FRAME frame={frame} vk_submits={} submits_per_frame={}", submits - submits_before, submits - submits_before);
         // Counts by name that are not holes (the images store's `census_names`, only when the census tool asked): after the holes in the same list,
         // so the cycle's census table carries them by name; `holes.len()` does not include them.
-        let named: Vec<String> = counts.iter().map(|(n, c)| format!("{n} {c}")).chain(noted.iter().map(|(n, c)| format!("{n} {c}"))).collect();
+        let named: Vec<String> = counts.iter().map(|(n, c)| format!("{n} {c}")).collect();
+        let census_only = census_rows(&noted);
         let summary = format!("native issue: {} holes ({}), {} draws and {} dispatches", holes.len(), named.join(", "), draws.total(), dispatches.total());
         // The display pixels that depend on tainted or refused work: a buffer no recorded command wrote is all of them.
         let taint_map = display.map(|d| if display_written { unrun.taint.map(d.address, d.width, d.height) } else { vec![1u8; d.width as usize * d.height as usize] });
-        Ok(IssueRun { holes, holes_txt: txt, native_png, holes_png, summary, draws, dispatches, taint_map, display_written, dumped, gpu_time })
+        Ok(IssueRun { holes, holes_txt: txt, allreasons_txt, census_only, native_png, holes_png, summary, draws, dispatches, taint_map, display_written, dumped, gpu_time })
     }
+}
+
+fn census_rows(noted: &[(&str, u64)]) -> String {
+    let mut out = String::new();
+    for (name, count) in noted {
+        let _ = writeln!(out, "census_only {name} {count}");
+    }
+    out
 }
 
 fn queue_order(ends: &[QueueEnd]) -> String {

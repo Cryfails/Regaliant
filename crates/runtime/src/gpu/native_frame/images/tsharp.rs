@@ -81,6 +81,10 @@ pub const DCC_ALPHA_ON_MSB: u32 = 1 << 22;
 
 /// The first nonzero unread T# bit, as (field name, bits). For the rows; the refusal itself is [`name::TEXTURE_WORDS`].
 pub fn unread_field(words: &[u32; 8]) -> Option<(&'static str, u32)> {
+    unread_fields(words).next()
+}
+
+fn unread_fields(words: &[u32; 8]) -> impl Iterator<Item = (&'static str, u32)> {
     let mut words = *words;
     if words[6] & DCC_ENABLE != 0 {
         words[6] &= 0x7fff;
@@ -90,14 +94,9 @@ pub fn unread_field(words: &[u32; 8]) -> Option<(&'static str, u32)> {
     if linearpitch::reads_pitch_msb(&words) {
         words[4] &= !linearpitch::PITCH_MSB;
     }
-    for (w, table) in words.iter().zip(UNMAPPED.iter()) {
-        for &(mask, field) in *table {
-            if w & mask != 0 {
-                return Some((field, w & mask));
-            }
-        }
-    }
-    None
+    words.into_iter().zip(UNMAPPED).flat_map(|(word, fields)| {
+        fields.iter().filter_map(move |&(mask, field)| (word & mask != 0).then_some((field, word & mask)))
+    })
 }
 
 /// T# word 6 bit 19, `Meta Pipe Aligned` (RDNA2 ISA Table 45, bit 211): the metadata keeps pipe alignment.
@@ -487,15 +486,8 @@ pub(super) fn texture_spec_levels(words: &[u32; 8], lax: bool, all_levels: bool,
     texture_spec_mapped(words, lax, all_levels, storage, uses, vkformat::resolve)
 }
 
-fn texture_spec_mapped(words: &[u32; 8], lax: bool, all_levels: bool, storage: bool, uses: ImageUses, resolve: impl FnOnce(u16) -> Result<vkformat::NativeFormat, &'static str>) -> Result<TextureSpec, &'static str> {
-    if !lax && unread_field(words).is_some() {
-        return Err(name::TEXTURE_WORDS);
-    }
-    let t = Tsharp::decode(words);
-    if t.base == 0 {
-        return Err(name::TEXTURE_BASE);
-    }
-    let dim = match t.ty {
+fn texture_dim(t: &Tsharp) -> Result<Dim, &'static str> {
+    Ok(match t.ty {
         9 => Dim::D2,
         13 => Dim::D2Array,
         11 if t.depth.saturating_sub(t.base_array) == 6 => Dim::Cube,
@@ -504,7 +496,95 @@ fn texture_spec_mapped(words: &[u32; 8], lax: bool, all_levels: bool, storage: b
         14 => Dim::D2Msaa,
         15 => Dim::D2MsaaArray,
         _ => return Err(name::TEXTURE_TYPE),
+    })
+}
+
+fn mip_range_invalid(t: &Tsharp, levels: u32, longest: u32, storage: bool) -> bool {
+    let last = if storage { t.base_level } else { t.last_level };
+    last < t.base_level || last >= levels || levels > 32 - longest.leading_zeros()
+}
+
+pub(super) fn observe_spec(words: &[u32; 8], uses: ImageUses, storage: bool, evidence: &mut super::super::issue::allwhy::Evidence) -> Option<TextureSpec> {
+    for (field, bits) in unread_fields(words) {
+        evidence.failure(name::TEXTURE_WORDS);
+        evidence.detail(name::TEXTURE_WORDS, format!("{field}={bits:#x}"));
+    }
+    let t = Tsharp::decode(words);
+    if t.base == 0 {
+        evidence.failure(name::TEXTURE_BASE);
+    }
+    if swizzle_of(t.dst_sel).is_none() {
+        evidence.failure(name::TEXTURE_DST_SEL);
+    }
+    if let Err(name) = linearpitch::linear_pitch(&t) {
+        evidence.failure(name);
+    }
+    let format = match vkformat::observe_resolve(t.format) {
+        Ok(Some(format)) => Some(format),
+        Ok(None) => {
+            evidence.unevaluated("texture_format:device_offer");
+            None
+        }
+        Err(name) => {
+            evidence.failure(name);
+            None
+        }
     };
+    let dim = match texture_dim(&t) {
+        Ok(dim) => dim,
+        Err(name) => {
+            evidence.failure(name);
+            for check in ["texture_view_shape", "texture_msaa", "texture_mips", "texture_layout"] {
+                evidence.unevaluated(format!("{check}:image_dimension"));
+            }
+            return None;
+        }
+    };
+    let msaa = matches!(dim, Dim::D2Msaa | Dim::D2MsaaArray);
+    if msaa {
+        if storage {
+            evidence.failure(name::TEXTURE_MSAA_STORE);
+        }
+        if let Err(name) = super::msaaimg::samples_of_tsharp(t.base_level, t.last_level, t.max_mip) {
+            evidence.failure(name);
+        }
+    } else {
+        let longest = if dim == Dim::D3 { t.width.max(t.height).max(t.depth) } else { t.width.max(t.height) };
+        let levels = if t.max_mip > 0 { t.max_mip + 1 } else { (t.last_level + 1).max(1) };
+        if mip_range_invalid(&t, levels, longest, storage) {
+            evidence.failure(name::TEXTURE_MIPS);
+        }
+    }
+    if dim == Dim::D2 && uses.array_form && uses.plain_form {
+        evidence.failure(name::IMAGE_VIEW_FORMS_DIFFER);
+    }
+    if dim == Dim::D3 {
+        if !super::detile::volume_mode(t.sw_mode) {
+            evidence.failure(name::TEXTURE_3D_MODE);
+        }
+        if super::detile::format_elem(t.format).is_ok_and(|(_, block)| block) {
+            evidence.failure(name::TEXTURE_3D_MIPS);
+        }
+    }
+    let format = format?;
+    match texture_spec_mapped(words, false, false, storage, uses, |_| Ok(format)) {
+        Ok(spec) => Some(spec),
+        Err(_) => {
+            evidence.unevaluated("texture_bind:valid_descriptor");
+            None
+        }
+    }
+}
+
+fn texture_spec_mapped(words: &[u32; 8], lax: bool, all_levels: bool, storage: bool, uses: ImageUses, resolve: impl FnOnce(u16) -> Result<vkformat::NativeFormat, &'static str>) -> Result<TextureSpec, &'static str> {
+    if !lax && unread_field(words).is_some() {
+        return Err(name::TEXTURE_WORDS);
+    }
+    let t = Tsharp::decode(words);
+    if t.base == 0 {
+        return Err(name::TEXTURE_BASE);
+    }
+    let dim = texture_dim(&t)?;
     // A multisampled T#: the sample count is LAST_LEVEL's log2, BASE_LEVEL is 0 (RDNA2 ISA, image resource; `msaaimg::samples_of_tsharp`), and the
     // resource is one level. The view is that one level, so the level fields are read once here and are 0 and 0 below.
     let msaa = matches!(dim, Dim::D2Msaa | Dim::D2MsaaArray);
@@ -547,11 +627,11 @@ fn texture_spec_mapped(words: &[u32; 8], lax: bool, all_levels: bool, storage: b
     // A storage view reads BASE_LEVEL only (`texture_spec_view`): its LAST_LEVEL is not checked and the view is that level.
     let mut t = t;
     if storage && !all_levels {
-        if t.base_level >= levels || levels > 32 - longest.leading_zeros() {
+        if mip_range_invalid(&t, levels, longest, true) {
             return Err(name::TEXTURE_MIPS);
         }
         t.last_level = t.base_level;
-    } else if !all_levels && (t.last_level < t.base_level || t.last_level >= levels || levels > 32 - longest.leading_zeros()) {
+    } else if !all_levels && mip_range_invalid(&t, levels, longest, false) {
         return Err(name::TEXTURE_MIPS);
     }
     let layers = match dim {
@@ -1248,4 +1328,21 @@ impl NativeImages {
         let extent = vk::Extent3D { width: s.t.width, height: s.t.height, depth: 1 };
         Ok(Surface { base: s.t.base, image, view, format, extent, aspect: vk::ImageAspectFlags::STENCIL, image_aspect })
     }
+}
+
+#[cfg(test)]
+#[test]
+fn allwhy_visits_unread_texture_bits_and_invalid_address_independently() {
+    let words = [0, 0, 1 << 30, 0, 0, 0, 0, 0];
+    assert_eq!(texture_spec_view(&words, false, ImageUses::default(), false).unwrap_err(), name::TEXTURE_WORDS);
+    let mut evidence = super::super::issue::allwhy::Evidence::default();
+    assert!(observe_spec(&words, ImageUses::default(), false, &mut evidence).is_none());
+    assert!(evidence.contains(name::TEXTURE_WORDS));
+    assert!(evidence.contains(name::TEXTURE_BASE));
+    assert!(evidence.contains(name::TEXTURE_TYPE));
+    let mut only_type = super::super::issue::allwhy::Evidence::default();
+    let words = [4096, 0, 0, 0, 0, 0, 0, 0];
+    observe_spec(&words, ImageUses::default(), false, &mut only_type);
+    assert!(!only_type.contains(name::TEXTURE_WORDS));
+    assert!(!only_type.contains(name::TEXTURE_BASE));
 }

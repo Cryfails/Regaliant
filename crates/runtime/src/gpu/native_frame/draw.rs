@@ -54,7 +54,8 @@ use super::issue::seam::{Area, BufRef, Ctx, DrawConsumer, GfxStage, GraphicsKey,
 use super::reader::CommandCtx;
 use super::regs::{Regs, Space};
 use super::resolve::{self, GpuRes, Job};
-use super::targets::{self, ColorSelect, DepthForm, PassViews, Targets};
+use super::issue::barrier::{ClearEvidence, Held as DepthPattern, Subresources};
+use super::targets::{self, ColorSelect, DepthForm, DepthLoad, PassViews, Targets};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use crate::gpu::native_pass::direct::device::Capabilities;
@@ -1294,17 +1295,17 @@ impl DrawDevice for VkDraw {
                 None => targets::attachment(*v, color_layout),
             })
             .collect();
-        let depth = views.depth.map(|(v, d, s)| (targets::attachment(Some(v), depth_layout), d, s));
+        let depth = views.depth.map(|(v, d, s)| (targets::depth_attachments(v, depth_layout, views.depth_load), d, s));
         let mut ri = vk::RenderingInfo::default()
             .render_area(vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: views.area.0, height: views.area.1 } })
             .layer_count(1)
             .color_attachments(&colors);
-        if let Some((info, has_depth, has_stencil)) = &depth {
+        if let Some(([depth, stencil], has_depth, has_stencil)) = &depth {
             if *has_depth {
-                ri = ri.depth_attachment(info);
+                ri = ri.depth_attachment(depth);
             }
             if *has_stencil {
-                ri = ri.stencil_attachment(info);
+                ri = ri.stencil_attachment(stencil);
             }
         }
         unsafe { crate::gpu::vk::ctx().device.cmd_begin_rendering(cb, &ri) };
@@ -2503,6 +2504,14 @@ fn own_plane(facts: &DsFacts, aspect: vk::ImageAspectFlags, fetched: impl FnOnce
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+struct DepthDraw {
+    pattern: DepthPattern,
+    custom: bool,
+    range: Subresources,
+    view_layers: u32,
+}
+
 /// One open rendering instance and what its draws have declared and resolved.
 struct Group {
     cb: vk::CommandBuffer,
@@ -2513,6 +2522,9 @@ struct Group {
     targets: Targets,
     colors: Vec<Option<Surface>>,
     depth: Option<Surface>,
+    depth_draw: Option<DepthDraw>,
+    depth_written: Option<vk::ImageAspectFlags>,
+    depth_clear: Option<super::images::DepthClearJob>,
     /// By the T# and whether it is read as the one-layer 2D array of a 2D T# (`ImageUses::array_form`): a draw that reads one T# in both forms
     /// has a view of each of the one image (the two views are told apart in the bindless table by `bindless::Purpose::array_of`).
     textures: Vec<(([u32; 8], bool), Surface)>,
@@ -3747,6 +3759,7 @@ impl DrawLane {
             colors: vec![Some(src.view)],
             resolves: vec![Some((dst.view, pair.mode))],
             depth: None,
+            depth_load: DepthLoad::default(),
             depth_form: DepthForm::Attachment,
         };
         self.dev.begin_rendering(cb, &views);
@@ -4034,6 +4047,23 @@ impl DrawLane {
                 }
             }
         }
+        // Decide a pattern change before any resource or command buffer work for this draw.
+        let depth_draw = if tgt.raster.samples > 1 && tgt.depth.is_some() {
+            let view = super::images::depth_target_spec(regs)?;
+            let range = Subresources { mip: 0, levels: 1, layer: view.slice, layers: 1 };
+            let same = self.group.as_ref().filter(|g| g.rendering && g.targets == *tgt)
+                .and_then(|g| g.depth_draw).filter(|d| d.range == range && d.view_layers == view.slice_count);
+            if let Some(active) = same {
+                Some((active, false))
+            } else {
+                let pattern = super::msaa::depth_pattern(tgt.raster.samples, &tgt.raster.locations).ok_or("sample_locations_not_offered")?;
+                let custom = !caps.standard_sample_locations || matches!(tgt.raster.locations, super::msaa::Locations::Custom { .. });
+                cx.images.depth_preflight(cx.io.rec, regs, pattern, custom, caps)?;
+                Some((DepthDraw { pattern, custom, range, view_layers: view.slice_count }, true))
+            }
+        } else {
+            None
+        };
         // A stage with a loop writes its watchdog slot: the buffer is zeroed once, before any rendering instance
         // that uses it (a fill cannot be recorded inside one).
         #[cfg(feature = "loop-watchdog")]
@@ -4117,6 +4147,7 @@ impl DrawLane {
             (job_count == 0 || joinable) && g.rendering && g.cb == cb && g.rec == rec0 && self.dev.rendering_open(cb)
                 && !(image_jobs && cx.io.rec.would_sync_unbounded_images(storage_jobs))
                 && g.targets == *tgt
+                && depth_draw.is_none_or(|(d, _)| g.depth_draw.is_some_and(|p| p.range == d.range && p.view_layers == d.view_layers))
                 // A group that samples its own depth target holds the plane it samples read-only: a draw that writes
                 // that plane opens its own.
                 && g.form.admits(ds_writes(facts))
@@ -4143,11 +4174,14 @@ impl DrawLane {
                 }
             }
         } else {
+            if let Some((depth, false)) = depth_draw {
+                cx.images.depth_preflight(cx.io.rec, regs, depth.pattern, depth.custom, caps)?;
+            }
             self.end_group();
             if image_jobs {
                 cx.io.rec.sync_unbounded_images(storage_jobs);
             }
-            let begun = self.begin_group(cx, regs, tgt, facts, &needs, &uses, (cb, rec0), pair, &v_items, &p_items, job_count == 0, job_count == 0 || joinable, program.bindless);
+            let begun = self.begin_group(cx, regs, tgt, facts, &needs, &uses, (cb, rec0), pair, &v_items, &p_items, job_count == 0, job_count == 0 || joinable, program.bindless, depth_draw.map(|(d, _)| d));
             // A resolve that was refused keeps no list of its image uses (the watch stops with it, not at the next frame).
             if begun.is_err() {
                 let _ = cx.images.refill_watch_end();
@@ -4740,7 +4774,7 @@ impl DrawLane {
                 resolve::note_proofs(cx, at, &jobs);
             }
             if self.group.as_ref().is_some_and(|g| !g.rendering) {
-                self.open_group()?;
+                self.open_group(cx)?;
             }
         }
         // State, shaders, descriptors, the draw.
@@ -4816,6 +4850,20 @@ impl DrawLane {
             self.dev.set_state(cb, Some(&front), &back);
             self.last = Some((cb, back));
             self.record_draw(cb, c, issue, first, indirect_at);
+        }
+        let group = self.group.as_mut().expect("a group is open");
+        if let (Some(draw), Some(surface)) = (group.depth_draw, group.depth) {
+            let mut written = vk::ImageAspectFlags::empty();
+            if facts.z_write {
+                written |= vk::ImageAspectFlags::DEPTH;
+            }
+            if facts.s_write {
+                written |= vk::ImageAspectFlags::STENCIL;
+            }
+            if group.depth_written.is_none_or(|seen| !seen.contains(written)) {
+                cx.io.rec.depth_image_rendered(surface.image, draw.range, draw.pattern, written);
+                group.depth_written = Some(group.depth_written.unwrap_or_default() | written);
+            }
         }
         // A store through a descriptor the device decoded: the draw may have written any byte of the arena. The next use of anything
         // waits for it (one global barrier, `Recorder::write_unbounded`), so the instance ends here; the CPU view of the arena is
@@ -4981,7 +5029,7 @@ impl DrawLane {
     #[allow(clippy::too_many_arguments)]
     fn begin_group(
         &mut self, cx: &mut Ctx<'_>, regs: &Regs, tgt: &Targets, facts: &DsFacts, needs: &[UseKey], uses: &[(UseKey, BufRef, Use)], seen: (vk::CommandBuffer, u64),
-        pair: &StagePair, v_items: &[Item], p_items: &[Item], no_jobs: bool, open: bool, bindless: bool,
+        pair: &StagePair, v_items: &[Item], p_items: &[Item], no_jobs: bool, open: bool, bindless: bool, depth_draw: Option<DepthDraw>,
     ) -> Result<vk::CommandBuffer, &'static str> {
         let (cb, rec0) = seen;
         // The image uses this resolve asks for are kept with the group (`Group::refill`).
@@ -4993,21 +5041,18 @@ impl DrawLane {
                 None => None,
             });
         }
-        // A multisampled depth plane rendered under sample locations (the game's own, or the standard table where the device's standard is not the
-        // Vulkan one: `msaa::locations_to_set`) is an image made for them (`ImageStore::depth_locations`, once per surface), and its layout transitions say
-        // which (`Recorder::image_locations`, below); a multisampled draw under the standard locations says so too, so a later transition names no custom ones. Nothing is asked for a draw of one sample.
-        let set_locations = super::msaa::locations_to_set(tgt.raster.samples, &tgt.raster.locations, self.dev.caps().standard_sample_locations);
-        let depth = match tgt.depth {
-            Some(_) => {
-                if set_locations.is_some() {
-                    cx.images.depth_locations();
-                }
-                Some(cx.images.depth_target(&mut cx.io, regs)?)
-            }
-            None => None,
+        let (depth, depth_clear) = if let Some(d) = tgt.depth {
+            // Shader/resolve reads must see a preceding transfer clear. With no such reads and
+            // a full render area a load clear can perform the same operation as the group opens.
+            let defer = depth_draw.is_some() && no_jobs && tgt.area() == Some((d.width, d.height))
+                && !needs.iter().any(|n| matches!(n, UseKey::Texture(_) | UseKey::StorageTexture(_)));
+            let (surface, clear) = cx.images.depth_target_draw(&mut cx.io, regs, depth_draw.map(|d| (d.pattern, d.custom)), defer)?;
+            (Some(surface), clear)
+        } else {
+            (None, None)
         };
         let mut grown = cx.images.grown();
-        let mut g = Group { cb, rec: rec0, rendering: false, targets: *tgt, colors, depth, textures: Vec::new(), depth_read: Vec::new(), depth_sampled: vk::ImageAspectFlags::empty(), copied: Vec::new(), form: DepthForm::Attachment, storage: Vec::new(), samplers: Vec::new(), buffers: Vec::new(), declared: Vec::new(), table_failed: Vec::new(), index: None, locations: None, refill: Vec::new() };
+        let mut g = Group { cb, rec: rec0, rendering: false, targets: *tgt, colors, depth, depth_draw, depth_written: None, depth_clear, textures: Vec::new(), depth_read: Vec::new(), depth_sampled: vk::ImageAspectFlags::empty(), copied: Vec::new(), form: DepthForm::Attachment, storage: Vec::new(), samplers: Vec::new(), buffers: Vec::new(), declared: Vec::new(), table_failed: Vec::new(), index: None, locations: None, refill: Vec::new() };
         // The images a stage stores to first: they are made for writing, and may be no target and no sampled texture.
         for (io, items) in [(Some(&pair.vertex), v_items), (pair.pixel.as_ref(), p_items)] {
             let Some(io) = io else { continue };
@@ -5220,12 +5265,15 @@ impl DrawLane {
                 // The use of the whole rendering instance, not of this draw alone: later draws join the instance with their own
                 // depth and stencil writes (the pass's targets are equal, its writes are not part of that), and the instance has
                 // one layout (`rendering_layouts`), the form's.
-                // A multisampled draw under the standard locations tells the recorder too (None): an image last rendered under custom ones is
-                // rendered under none now, and its transitions stop naming them. One hash lookup per rendering instance with a multisampled depth image.
-                if set_locations.is_some() || tgt.raster.samples > 1 {
-                    cx.io.rec.image_locations(d.image, d.image_aspect, tgt.raster.samples, set_locations);
+                if let Some(draw) = depth_draw {
+                    let evidence = if g.depth_clear.is_some() { ClearEvidence::PendingFull } else { ClearEvidence::Recorded };
+                    cx.io.rec.depth_pattern_check(d.image, draw.range, draw.pattern, evidence)?;
                 }
-                cx.io.rec.image_use(d.image, d.image_aspect, depth_use(g.form));
+                if g.depth_clear.is_some() {
+                    cx.io.rec.depth_attachment_clear(d.image, d.image_aspect, depth_use(g.form));
+                } else {
+                    cx.io.rec.image_use(d.image, d.image_aspect, depth_use(g.form));
+                }
             }
         }
         if let Some(n) = cx.io.rec.failed() {
@@ -5248,25 +5296,41 @@ impl DrawLane {
         self.group = Some(g);
         // (A draw whose resolve jobs did not join the open batch opens its instance after them: the batch it joined is not this one.)
         if open && (!moved || no_jobs) {
-            self.open_group()?;
+            self.open_group(cx)?;
         }
         Ok(cb_now)
     }
 
-    fn open_group(&mut self) -> Result<(), &'static str> {
+    fn open_group(&mut self, cx: &mut Ctx<'_>) -> Result<(), &'static str> {
         let g = self.group.as_mut().expect("a group is prepared");
         let tgt = &g.targets;
+        let area = tgt.area().ok_or(targets::refusal::TARGET_SIZE)?;
+        let clear = g.depth_clear.take();
+        let depth_load = match &clear {
+            Some(clear) => cx.images.claim_depth_clear(clear)?,
+            None => DepthLoad::default(),
+        };
         let views = PassViews {
-            area: tgt.area().ok_or(targets::refusal::TARGET_SIZE)?,
+            area,
             colors: g.colors.iter().map(|s| s.map(|s| s.view)).collect(),
             resolves: Vec::new(),
             depth: match (&g.depth, tgt.depth) {
                 (Some(s), Some(d)) => Some((s.view, d.has_depth, d.has_stencil)),
                 _ => None,
             },
+            depth_load,
             depth_form: g.form,
         };
         self.dev.begin_rendering(g.cb, &views);
+        if let (Some(draw), Some(surface), Some(clear)) = (g.depth_draw, g.depth, clear) {
+            let mut written = vk::ImageAspectFlags::DEPTH;
+            if depth_load.stencil.is_some() {
+                written |= vk::ImageAspectFlags::STENCIL;
+            }
+            cx.io.rec.depth_image_rendered(surface.image, draw.range, draw.pattern, written);
+            g.depth_written = Some(written);
+            cx.images.finish_depth_clear(clear);
+        }
         g.rendering = true;
         Ok(())
     }

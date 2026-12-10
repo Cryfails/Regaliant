@@ -28,7 +28,7 @@ use super::imagelife::{BindlessReach, ImageLife, Need, Refuse};
 use super::live_draw::{self, RenderLeaf};
 use super::live_ring::LiveRings;
 use super::issue::arena::{DevRun, DeviceRuns};
-use super::issue::barrier::{Hazards, ImgStep, LocChain, Unbounded, layout_of, note_layout, record_step};
+use super::issue::barrier::{ClearEvidence, Hazards, Held as DepthPattern, ImageIntent, ImgStep, Initialize, Steps as ImageSteps, Subresources, Unbounded, layout_of, note_layout, record_step, record_steps};
 use super::issue::seam::{Arena, BufRef, CompareFacts, Ctx, DispatchConsumer, DumpFacts, FrameStart, Hole, HoleSink, ImageStore, ImageUses, Io, LiveBook, Recorder, ShaderStore, Span, Surface, Unrun, UnrunBook, Use, hole};
 use super::lockstat::{self, Counts, Flight, InCall};
 use super::reader::{CommandCtx, CommandHook, Reader};
@@ -684,7 +684,6 @@ impl CmdOps for VkOps {
     }
 
     fn image_barrier(&self, cb: vk::CommandBuffer, image: vk::Image, aspect: vk::ImageAspectFlags, s: ImgStep) {
-        // (The replay recorder's one recording of a step: the retake of changed sample locations, then the transition with the locations chained.)
         record_step(cb, image, aspect, s);
     }
 
@@ -695,39 +694,7 @@ impl CmdOps for VkOps {
 
     /// (The recorder that asks for a move tells the key table itself.)
     fn images_move(&self, cb: vk::CommandBuffer, images: &[(vk::Image, vk::ImageAspectFlags, ImgStep)]) {
-        // A step that takes its image again (changed sample locations) is its own barrier calls, in order (two barriers of one image are not one
-        // dependency): only the draw's own use has one, so this is the rare form.
-        if images.iter().any(|(.., s)| s.retake.is_some()) {
-            for &(image, aspect, s) in images {
-                record_step(cb, image, aspect, s);
-            }
-            return;
-        }
-        // A depth image rendered under custom sample locations chains them (`ImgStep::locations`); with none (every one-sample frame) no chain is built.
-        let chains: Vec<Option<LocChain>> = if images.iter().any(|(.., s)| s.locations.is_some()) { images.iter().map(|(.., s)| s.locations.map(LocChain::new)).collect() } else { Vec::new() };
-        let mut infos: Vec<Option<vk::SampleLocationsInfoEXT>> = chains.iter().map(|c| c.as_ref().map(LocChain::info)).collect();
-        let mut slots = infos.iter_mut();
-        let ib: Vec<vk::ImageMemoryBarrier2> = images
-            .iter()
-            .map(|&(image, aspect, s)| {
-                let b = vk::ImageMemoryBarrier2::default()
-                    .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-                    .src_access_mask(if s.after_write { vk::AccessFlags2::MEMORY_WRITE } else { vk::AccessFlags2::empty() })
-                    .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-                    .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
-                    .old_layout(s.old)
-                    .new_layout(s.new)
-                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .image(image)
-                    .subresource_range(vk::ImageSubresourceRange { aspect_mask: aspect, base_mip_level: 0, level_count: vk::REMAINING_MIP_LEVELS, base_array_layer: 0, layer_count: vk::REMAINING_ARRAY_LAYERS });
-                match slots.next() {
-                    Some(Some(info)) => b.push_next(info),
-                    _ => b,
-                }
-            })
-            .collect();
-        unsafe { crate::gpu::vk::ctx().device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&ib)) };
+        record_steps(cb, images);
     }
 
     fn update_buffer(&self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, data: &[u8]) {
@@ -969,9 +936,9 @@ impl SpineRecorder {
 
     /// Claims `image` for a use `u` in the open batch (which has its command buffer). Ok: the barrier the use needs before it.
     /// Err: another queue's use is not covered (nothing was claimed: `Refuse::Need`), or the image was replaced by a reshape (`Refuse::Buried`).
-    fn claim_image(&mut self, image: vk::Image, aspect: vk::ImageAspectFlags, u: Use) -> Result<Option<ImgStep>, Refuse> {
+    fn claim_image(&mut self, image: vk::Image, aspect: vk::ImageAspectFlags, u: Use, intent: ImageIntent) -> Result<ImageSteps, Refuse> {
         let (spine, slot) = (&*self.spine, self.slot);
-        let step = self.arena.life().enter(slot, image, aspect, u, spine.open_value(slot), &|s, v| spine.covered(slot, s, v))?;
+        let step = self.arena.life().enter_steps(slot, image, aspect, u, spine.open_value(slot), &|s, v| spine.covered(slot, s, v), intent)?;
         self.hazards.note_image(u);
         Ok(step)
     }
@@ -992,11 +959,11 @@ impl SpineRecorder {
             let mut steps: Vec<(vk::Image, vk::ImageAspectFlags, ImgStep)> = Vec::new();
             let mut again = false;
             for (image, aspect, u) in self.pending_images.clone() {
-                match self.claim_image(image, aspect, u) {
+                match self.claim_image(image, aspect, u, ImageIntent::Preserve) {
                     Ok(step) => {
                         // (Declared again in the new batch, from home: the key table is told the layout the use needs.)
                         note_layout(image, layout_of(u, aspect));
-                        steps.extend(step.map(|s| (image, aspect, s)))
+                        step.append(&mut steps, image, aspect);
                     }
                     Err(Refuse::Buried) => return self.refuse_buried(),
                     Err(Refuse::Need(need)) => {
@@ -1031,7 +998,7 @@ impl SpineRecorder {
 
     /// One use of an image declared in the open batch: waits for what another queue left uncovered (before the command buffer is
     /// opened, so a wait never closes a batch that holds only the barrier that begins it), claims the image, records the barrier.
-    fn declare_image(&mut self, image: vk::Image, aspect: vk::ImageAspectFlags, u: Use) -> bool {
+    fn declare_image(&mut self, image: vk::Image, aspect: vk::ImageAspectFlags, u: Use, intent: ImageIntent) -> bool {
         for _ in 0..CARRY_MAX {
             let need = self.image_needs(image);
             if !need.is_empty() {
@@ -1056,14 +1023,23 @@ impl SpineRecorder {
                 self.ops.barrier_all(cb);
                 self.hazards.reset();
             }
-            match self.claim_image(image, aspect, u) {
+            match self.claim_image(image, aspect, u, intent) {
                 Ok(step) => {
                     // The image is in the layout the use needs (a use with no step is in it already): the key table is told, whether or
                     // not a barrier was needed (the first use of an image at its home layout needs none).
                     note_layout(image, layout_of(u, aspect));
-                    if let Some(s) = step {
-                        self.leaf.close_if(cb);
-                        self.ops.image_barrier(cb, image, aspect, s);
+                    match step {
+                        ImageSteps::None => {}
+                        ImageSteps::One(s) => {
+                            self.leaf.close_if(cb);
+                            self.ops.image_barrier(cb, image, aspect, s);
+                        }
+                        steps @ ImageSteps::Split(_) => {
+                            self.leaf.close_if(cb);
+                            let mut list = Vec::new();
+                            steps.append(&mut list, image, aspect);
+                            self.ops.images_move(cb, &list);
+                        }
                     }
                     return true;
                 }
@@ -1134,20 +1110,55 @@ impl Recorder for SpineRecorder {
         // Another queue's newest use of the image that this queue does not yet wait for: this queue's work from here on waits for its
         // batch (a timeline wait in the submit), so the image is in its home layout and its writes are visible when this use runs
         // (`imagelife`). The use is then claimed under the same lock that checked it.
-        if !self.declare_image(image, aspect, u) {
+        if !self.declare_image(image, aspect, u, ImageIntent::Preserve) {
             return;
         }
         self.pending_images.push((image, aspect, u));
     }
 
-    /// The depth image is rendered under sample locations from now (the replay recorder's book, `ImageLife::set_locations`): the layout transitions of
-    /// the image, in whichever queue's batch they are recorded (its use, the move before a command through a descriptor a shader wrote, the home
-    /// return at a batch's end), chain them (Vulkan, VK_EXT_sample_locations: `VkSampleLocationsInfoEXT` in the pNext of an image memory barrier gives "the set
-    /// of sample locations an image subresource has been last rendered with"), and a change of locations takes the image again from UNDEFINED with the new ones
-    /// at its next use (`ImgStep::retake`). Nothing is recorded here: the use that follows declares the image and the layout it is in is that queue's.
-    /// Cost: one lock and one hash lookup per multisampled rendering instance on the draw path, none for a one-sample frame (never called).
-    fn image_locations(&mut self, image: vk::Image, _aspect: vk::ImageAspectFlags, samples: u32, locations: Option<(bool, [u8; 32])>) {
-        self.arena.life().set_locations(image, samples, locations);
+    fn graphics_queue(&self) -> bool {
+        let compute = crate::gpu::vk::try_ctx().and_then(|ctx| ctx.compute.as_ref().map(|queue| queue.family));
+        !super::submit::family::on_compute(self.slot, compute)
+    }
+
+    fn image_initialize(&mut self, image: vk::Image, aspect: vk::ImageAspectFlags, init: Initialize) {
+        if self.declare_image(image, aspect, Use::TransferDst, ImageIntent::Initialize(init)) {
+            self.pending_images.push((image, aspect, Use::TransferDst));
+        }
+    }
+
+    fn depth_attachment_clear(&mut self, image: vk::Image, aspect: vk::ImageAspectFlags, u: Use) {
+        if self.declare_image(image, aspect, u, ImageIntent::AttachmentClear) {
+            self.pending_images.push((image, aspect, u));
+        }
+    }
+
+    fn depth_image_created(&mut self, image: vk::Image, range: Subresources, compatible: bool, initial: Option<DepthPattern>) {
+        self.arena.life().depth_image_created(image, range, compatible, initial);
+    }
+
+    fn depth_image_initial(&self, image: vk::Image) -> Option<DepthPattern> {
+        self.arena.life().depth_image_initial(image)
+    }
+
+    fn depth_copy_locations_offered(&self, image: vk::Image, caps: crate::gpu::native_pass::direct::device::Capabilities) -> bool {
+        self.arena.life().depth_copy_locations_offered(image, caps)
+    }
+
+    fn depth_pattern_check(&self, image: vk::Image, range: Subresources, pattern: DepthPattern, evidence: ClearEvidence) -> Result<Option<f32>, &'static str> {
+        self.arena.life().depth_pattern_check(image, range, pattern, evidence)
+    }
+
+    fn depth_image_cleared(&mut self, image: vk::Image, init: Initialize, depth: Option<f32>) {
+        self.arena.life().depth_image_cleared(image, init, depth);
+    }
+
+    fn depth_image_rendered(&mut self, image: vk::Image, range: Subresources, pattern: DepthPattern, written: vk::ImageAspectFlags) {
+        self.arena.life().depth_image_rendered(image, range, pattern, written);
+    }
+
+    fn depth_image_copied(&mut self, src: vk::Image, dst: vk::Image, range: Subresources) {
+        self.arena.life().depth_image_copied(src, dst, range);
     }
 
     /// A command through a descriptor a shader wrote may read or write any image: it waits for every other queue's newest batch that
@@ -2483,6 +2494,25 @@ impl ImageStore for LockedImages {
         Self::fetched(&mut self.fetched, r)
     }
 
+    fn depth_preflight(&self, rec: &dyn Recorder, regs: &Regs, pattern: DepthPattern, custom: bool, caps: crate::gpu::native_pass::direct::device::Capabilities) -> Result<(), &'static str> {
+        self.shared.lock_images().0.depth_preflight(rec, regs, pattern, custom, caps)
+    }
+
+    fn depth_target_draw(&mut self, io: &mut Io<'_>, regs: &Regs, pattern: Option<(DepthPattern, bool)>, defer: bool) -> Result<(Surface, Option<super::images::DepthClearJob>), &'static str> {
+        let mut g = self.shared.lock_images();
+        self.caller(&mut *g.0);
+        let (surface, clear) = g.0.depth_target_draw(io, regs, pattern, defer)?;
+        Self::fetched(&mut self.fetched, Ok(surface)).map(|surface| (surface, clear))
+    }
+
+    fn claim_depth_clear(&mut self, clear: &super::images::DepthClearJob) -> Result<super::targets::DepthLoad, &'static str> {
+        self.shared.lock_images().0.claim_depth_clear(clear)
+    }
+
+    fn finish_depth_clear(&mut self, clear: super::images::DepthClearJob) {
+        self.shared.lock_images().0.finish_depth_clear(clear);
+    }
+
     fn sampler(&mut self, ssharp: &[u32; 4]) -> Result<vk::Sampler, &'static str> {
         self.shared.lock_images().0.sampler(ssharp)
     }
@@ -2721,10 +2751,6 @@ impl ImageStore for LockedImages {
     }
 
     /// The next depth target bound is rendered under sample locations (`msaa::locations_to_set`): the locked store's flag, taken by its `depth_target`.
-    fn depth_locations(&mut self) {
-        self.shared.lock_images().0.depth_locations()
-    }
-
     fn note_arena_runs(&mut self, n: u32) {
         self.shared.lock_images().0.note_arena_runs(n)
     }
@@ -5624,9 +5650,9 @@ mod tests {
         let (a, b) = (vk::Image::from_raw(0x7e01), vk::Image::from_raw(0x7e02));
         note_steps(&[]);
         note_steps(&[
-            (a, color, ImgStep { old: L::COLOR_ATTACHMENT_OPTIMAL, new: L::GENERAL, after_write: true, locations: None, retake: None }),
-            (b, color, ImgStep { old: L::SHADER_READ_ONLY_OPTIMAL, new: L::GENERAL, after_write: true, locations: None, retake: None }),
-            (a, color, ImgStep { old: L::GENERAL, new: L::SHADER_READ_ONLY_OPTIMAL, after_write: false, locations: None, retake: None }),
+            (a, color, ImgStep { old: L::COLOR_ATTACHMENT_OPTIMAL, new: L::GENERAL, after_write: true, locations: None, range: Subresources::WHOLE }),
+            (b, color, ImgStep { old: L::SHADER_READ_ONLY_OPTIMAL, new: L::GENERAL, after_write: true, locations: None, range: Subresources::WHOLE }),
+            (a, color, ImgStep { old: L::GENERAL, new: L::SHADER_READ_ONLY_OPTIMAL, after_write: false, locations: None, range: Subresources::WHOLE }),
         ]);
         assert_eq!(tests_seen::of(a), vec![L::GENERAL, L::SHADER_READ_ONLY_OPTIMAL]);
         assert_eq!(tests_seen::of(b), vec![L::GENERAL]);
@@ -6026,9 +6052,6 @@ mod tests {
         fn note_float_module(&mut self, handle: u64) {
             self.log.lock().push(format!("float_module {handle:#x}"));
         }
-        fn depth_locations(&mut self) {
-            self.log.lock().push("depth_locations".to_string());
-        }
         fn log_read(&self, base: u64, line: &dyn Fn() -> String) {
             self.log.lock().push(format!("log_read {base:#x} {}", line()));
         }
@@ -6049,13 +6072,7 @@ mod tests {
         (locked, log, r)
     }
 
-    /// The depth-locations request of a multisampled draw reaches the locked store (`ImageStore::depth_locations`, which the default drops).
-    #[test]
-    fn live_locked_images_forward_the_depth_locations_request() {
-        let (mut locked, log, _rig) = rec_locked(None);
-        locked.depth_locations();
-        assert_eq!(log.lock().clone(), ["depth_locations"]);
-    }
+
 
     /// The method names of the `ImageStore` trait (every `fn` at the trait's own indent) and of `impl ImageStore for LockedImages`.
     fn trait_and_impl_methods() -> (Vec<String>, Vec<String>) {
@@ -7030,10 +7047,6 @@ mod tests {
         assert_eq!(lines_since(&r, before, "fill"), vec![format!("fill {:#x} 64 0xab", a + 0x100 - BASE)]);
     }
 
-    // ---- depth sample locations on the live path: a queue's transitions chain them as the replay recorder's do (`Recorder::image_locations`) ----
-
-    use super::super::issue::barrier::{DepthLocations, Held, ImgState, Retake, Seen, image_step, step_barriers};
-
     /// A [`LogOps`] that also keeps every step an image was given (the live device calls make their barriers from these, `record_step`).
     struct StepOps(LogOps, Arc<Mutex<Vec<(vk::Image, ImgStep)>>>);
 
@@ -7068,145 +7081,39 @@ mod tests {
         (slot, SpineRecorder::new(r.spine.clone(), slot, r.arena.clone(), Box::new(StepOps(LogOps(r.log.clone(), r.fake.clone()), steps.clone())), r.leaf.clone()), steps)
     }
 
-    type Bar = (vk::ImageLayout, vk::ImageLayout, bool, Option<Held>);
-
-    /// The barriers of the steps given for `image`, in order.
-    fn barriers_of_steps(steps: &Steps, image: vk::Image) -> Vec<Bar> {
-        steps.lock().iter().filter(|(i, _)| *i == image).flat_map(|(_, s)| step_barriers(*s)).collect()
-    }
-
-    #[derive(Clone, Copy)]
-    enum Ev {
-        /// `Recorder::image_locations` of a draw of this many samples: custom locations (the words' seed) or None, the standard ones.
-        Locs(u32, Option<u8>),
-        Use(Use),
-    }
-
-    fn words(seed: u8) -> (bool, [u8; 32]) {
-        let mut p = [0u8; 32];
-        p[0] = seed;
-        (false, p)
-    }
-
-    /// What the replay recorder records for the same calls (`VkRecorder::image_locations` and `image_use`: the retake from UNDEFINED in the layout the image
-    /// is in when the locations change, then the use's own transition with the locations the book holds), made of the same book and step function.
-    fn replay_barriers(image: vk::Image, aspect: vk::ImageAspectFlags, events: &[Ev]) -> Vec<Bar> {
-        let (mut book, mut state, mut out) = (DepthLocations::default(), None::<ImgState>, Vec::new());
-        for e in events {
-            match *e {
-                Ev::Locs(samples, loc) => {
-                    if let Seen::Now(now) = book.set(image, loc.map(|w| { let (g, p) = words(w); (samples, g, p) })) {
-                        if let Some(layout) = state.map(|s| s.layout).filter(|l| *l != vk::ImageLayout::UNDEFINED) {
-                            out.push((vk::ImageLayout::UNDEFINED, layout, true, now));
-                        }
-                    }
-                }
-                Ev::Use(u) => {
-                    let (step, after) = image_step(state, u, aspect);
-                    state = Some(after);
-                    if let Some(s) = step {
-                        out.push((s.old, s.new, s.after_write, book.of(image, aspect)));
-                    }
-                }
-            }
-        }
-        out
-    }
-
-    fn drive(rec: &mut SpineRecorder, image: vk::Image, aspect: vk::ImageAspectFlags, events: &[Ev]) {
-        for e in events {
-            match *e {
-                Ev::Locs(samples, loc) => rec.image_locations(image, aspect, samples, loc.map(words)),
-                Ev::Use(u) => rec.image_use(image, aspect, u),
-            }
-        }
-    }
-
-    const DW: Use = Use::Depth { write: true };
-
-    /// The live recorder records the barrier sequence the replay recorder does, for the draws a game makes in both orders (custom after standard,
-    /// standard after custom), changes between uses, and the same locations again.
     #[test]
-    fn live_depth_barriers_follow_the_replay_recorders_sequence_for_both_orders_of_custom_and_standard_locations() {
-        let depth = vk::ImageAspectFlags::DEPTH;
-        let (a, b) = (Some(0x13), Some(0x24));
-        let runs: [(&str, Vec<Ev>); 3] = [
-            ("custom first, then standard, then custom again", vec![Ev::Locs(4, a), Ev::Use(DW), Ev::Locs(4, a), Ev::Use(DW), Ev::Locs(4, None), Ev::Use(DW), Ev::Locs(4, None), Ev::Use(DW), Ev::Locs(4, b), Ev::Use(DW), Ev::Use(Use::Read), Ev::Locs(4, a), Ev::Use(DW), Ev::Locs(8, a), Ev::Use(Use::Read)]),
-            ("standard first, then custom, then standard", vec![Ev::Locs(4, None), Ev::Use(DW), Ev::Locs(4, None), Ev::Use(DW), Ev::Locs(4, a), Ev::Use(DW), Ev::Use(Use::Read), Ev::Locs(4, None), Ev::Use(DW), Ev::Use(Use::Read)]),
-            ("a change with the layout changing at the same use", vec![Ev::Locs(4, None), Ev::Use(DW), Ev::Use(Use::Read), Ev::Locs(4, a), Ev::Use(DW), Ev::Use(Use::Read), Ev::Locs(4, b), Ev::Use(DW)]),
-        ];
-        for (n, (what, events)) in runs.iter().enumerate() {
-            let r = Rig::new(true);
-            let (_slot, mut rec, steps) = step_recorder(&r, 20 + n as u32);
-            let image = vk::Image::from_raw(0x7000 + n as u64);
-            drive(&mut rec, image, depth, events);
-            let live = barriers_of_steps(&steps, image);
-            assert_eq!(live, replay_barriers(image, depth, events), "{what}");
-            assert!(live.iter().any(|b| b.3.is_some()), "{what}: custom locations were chained somewhere");
-        }
-    }
-
-    /// Must change nothing: depth images never told custom locations (one-sample draws are never asked, standard multisampled ones ask with None) and
-    /// colour images record their barriers as they did, with nothing chained and nothing retaken.
-    #[test]
-    fn live_single_sample_standard_only_and_colour_images_record_the_barriers_they_did() {
+    fn live_msaa_depth_preserves_old_locations_and_refuses_before_recording_in_both_orders() {
         let r = Rig::new(true);
-        let (_slot, mut rec, steps) = step_recorder(&r, 30);
-        let (one, standard, colour) = (vk::Image::from_raw(0x7100), vk::Image::from_raw(0x7101), vk::Image::from_raw(0x7102));
+        let (slot, mut rec, log) = step_recorder(&r, 0);
+        let standard = super::super::msaa::depth_pattern(4, &super::super::msaa::Locations::Standard).unwrap();
+        let custom = (4, false, [0x13; 32]);
+        let range = Subresources { mip: 0, levels: 1, layer: 0, layers: 1 };
         let depth = vk::ImageAspectFlags::DEPTH;
-        let plain = [Ev::Use(DW), Ev::Use(DW), Ev::Use(Use::Read), Ev::Use(DW)];
-        let standard_events = [Ev::Locs(4, None), Ev::Use(DW), Ev::Locs(4, None), Ev::Use(DW), Ev::Locs(2, None), Ev::Use(Use::Read), Ev::Locs(4, None), Ev::Use(DW)];
-        drive(&mut rec, one, depth, &plain);
-        drive(&mut rec, standard, depth, &standard_events);
-        drive(&mut rec, colour, vk::ImageAspectFlags::COLOR, &[Ev::Use(Use::Color), Ev::Use(Use::Read), Ev::Use(Use::Color)]);
-        assert_eq!(barriers_of_steps(&steps, one), replay_barriers(one, depth, &plain));
-        assert_eq!(barriers_of_steps(&steps, standard), replay_barriers(standard, depth, &standard_events));
-        assert_eq!(barriers_of_steps(&steps, one).len(), barriers_of_steps(&steps, standard).len(), "the standard calls add no barrier");
-        assert!(steps.lock().iter().all(|(_, s)| s.locations.is_none() && s.retake.is_none()), "nothing chained, nothing retaken");
-    }
-
-    /// The batch's end returns a depth image home with the locations it was rendered under (the replay recorder chains them on every barrier of the
-    /// image), and a second queue's first use of it chains them too: the book is the image's, not the queue's. After the standard locations nothing.
-    #[test]
-    fn live_the_home_return_and_another_queues_use_chain_the_images_locations() {
-        let r = Rig::new(true);
-        let (slot1, mut rec1, steps1) = step_recorder(&r, 31);
-        let (slot2, mut rec2, steps2) = step_recorder(&r, 32);
-        let depth = vk::ImageAspectFlags::DEPTH;
-        let image = vk::Image::from_raw(0x7200);
-        let v1 = r.spine.open_value(slot1);
-        drive(&mut rec1, image, depth, &[Ev::Locs(4, Some(0x31)), Ev::Use(DW)]);
-        r.spine.flush(slot1).unwrap();
-        let _ = v1;
-        let last = |s: &Steps| s.lock().last().copied().map(|(_, s)| (s.old, s.new, s.locations)).unwrap();
-        let held = Some((4, false, words(0x31).1));
-        assert_eq!(last(&steps1), (vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL, vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL, held), "the home return");
-        // Another queue reads it: home to read-only is no change, a use of it as a target moves it with the locations.
-        drive(&mut rec2, image, depth, &[Ev::Use(DW)]);
-        assert_eq!(last(&steps2), (vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL, vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL, held), "the second queue's use");
-        r.spine.flush(slot1).unwrap();
-        r.spine.flush(slot2).unwrap();
-        assert_eq!(last(&steps2), (vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL, vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL, held), "its home return");
-        // The standard locations after the custom ones: retaken without a structure; the home return after names none.
-        drive(&mut rec1, image, depth, &[Ev::Locs(4, None), Ev::Use(DW)]);
-        let std_step = steps1.lock().last().copied().map(|(_, s)| s).unwrap();
-        assert_eq!(std_step.retake, Some(Retake { locations: None, then_step: true }));
-        assert_eq!(std_step.locations, None);
-        r.spine.flush(slot1).unwrap();
-        assert_eq!(last(&steps1).2, None);
-    }
-
-    /// The device calls of a step: a retake and its transition are two barriers in order, and a step that needs the retake only is one (`record_step`'s
-    /// sequence, which the replay recorder's two calls record).
-    #[test]
-    fn a_step_with_a_retake_is_the_retake_then_its_transition_and_without_one_is_its_transition() {
-        use vk::ImageLayout as L;
-        let held = Some((4u32, false, words(9).1));
-        let base = ImgStep { old: L::DEPTH_STENCIL_READ_ONLY_OPTIMAL, new: L::DEPTH_STENCIL_ATTACHMENT_OPTIMAL, after_write: false, locations: held, retake: None };
-        assert_eq!(step_barriers(base).collect::<Vec<_>>(), [(base.old, base.new, false, held)]);
-        let both = ImgStep { retake: Some(Retake { locations: held, then_step: true }), ..base };
-        assert_eq!(step_barriers(both).collect::<Vec<_>>(), [(L::UNDEFINED, base.old, true, held), (base.old, base.new, false, held)]);
-        let only = ImgStep { old: base.old, new: base.old, retake: Some(Retake { locations: None, then_step: false }), locations: None, ..base };
-        assert_eq!(step_barriers(only).collect::<Vec<_>>(), [(L::UNDEFINED, base.old, true, None)]);
+        let both = depth | vk::ImageAspectFlags::STENCIL;
+        for (n, (old, new)) in [(standard, custom), (custom, standard)].into_iter().enumerate() {
+            let image = vk::Image::from_raw(510 + n as u64);
+            rec.depth_image_created(image, range, true, Some(old));
+            rec.image_use(image, both, Use::Depth { write: true });
+            rec.cmd();
+            rec.depth_image_rendered(image, range, old, both);
+            let before = log.lock().len();
+            assert_eq!(rec.depth_pattern_check(image, range, new, ClearEvidence::Recorded), Err(super::super::issue::barrier::PATTERN_CHANGE));
+            assert_eq!(log.lock().len(), before);
+            assert_eq!(rec.depth_pattern_check(image, range, old, ClearEvidence::Recorded), Ok(None));
+            let clear = Initialize { range, aspects: depth };
+            rec.image_initialize(image, both, clear);
+            rec.cmd();
+            let step = log.lock().last().unwrap().1;
+            assert_eq!(step.old, vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+            assert_eq!(step.locations, Some(old));
+            rec.depth_image_cleared(image, clear, Some(0.25));
+            assert_eq!(rec.depth_pattern_check(image, range, new, ClearEvidence::Recorded), Ok(Some(0.25)));
+            rec.image_use(image, both, Use::Depth { write: true });
+            rec.cmd();
+            assert_eq!(log.lock().last().unwrap().1.locations, Some(old));
+            rec.depth_image_rendered(image, range, new, depth);
+            r.spine.flush(slot).unwrap();
+            assert_eq!(log.lock().last().unwrap().1.locations, Some(new));
+        }
     }
 }

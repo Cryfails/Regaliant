@@ -354,9 +354,7 @@ impl State {
     /// rasterization sample count of a draw with attachments is the attachments' and one the device lists for the framebuffer
     /// (`framebufferColorSampleCounts`, `framebufferDepthSampleCounts` and `framebufferStencilSampleCounts`; with none,
     /// `framebufferNoAttachmentsSampleCounts`); custom sample locations need VK_EXT_sample_locations with the count in
-    /// `sampleLocationSampleCounts`, a grid within `maxSampleLocationGridSize`, `sampleLocationSubPixelBits` of 4 or more (the hardware's
-    /// sixteenths) and a coordinate range of 0.0 to 0.9375; the standard locations are the device's only where `standardSampleLocations` is
-    /// true, else the standard table is set as custom locations where the device offers them. Each is a named refusal at recording.
+    /// the device's sample location report. Fixed standard positions require `standardSampleLocations`.
     fn validate_samples(&self, caps: Capabilities) -> Result<(), &'static str> {
         let n = self.samples;
         let has = |c: vk::SampleCountFlags| c.contains(n);
@@ -368,20 +366,21 @@ impl State {
         if !counts_ok {
             return Err("sample_count_not_offered");
         }
-        match self.sample_locations {
-            Locations::Custom { grid2, .. } => {
-                let g = if grid2 { 2 } else { 1 };
-                if !(caps.sample_locations && has(caps.sample_location_counts) && caps.sample_location_grid[0] >= g && caps.sample_location_grid[1] >= g) {
-                    return Err("sample_locations_not_offered");
-                }
-            }
-            Locations::Standard => {
-                if !caps.standard_sample_locations && !(caps.sample_locations && has(caps.sample_location_counts)) {
-                    return Err("standard_sample_locations_not_offered");
-                }
-            }
+        if self.sample_locations == Locations::Standard && caps.standard_sample_locations {
+            return Ok(());
         }
-        Ok(())
+        let why = match self.sample_locations {
+            Locations::Standard => "standard_sample_locations_not_offered",
+            Locations::Custom { .. } => "sample_locations_not_offered",
+        };
+        // VUID-vkCmdSetSampleLocationsEXT-variableSampleLocations-01530 requires a matching
+        // post-subpass declaration on non-variable devices. The shader-object path uses dynamic rendering.
+        let Some((grid2, packed)) = self.locations_to_set(caps) else { return Err(why) };
+        if caps.variable_sample_locations && msaa::locations_offered(caps, n.as_raw(), grid2, &packed) {
+            Ok(())
+        } else {
+            Err(why)
+        }
     }
 
     /// The custom locations to set for this draw, None for none: the game's own, or, on a device whose standard locations are not the
@@ -670,6 +669,7 @@ mod ms_tests {
             depth_clip: true, depth_range_unrestricted: true,
             color_sample_counts: color, depth_sample_counts: depth, no_attachment_sample_counts: none, standard_sample_locations: standard,
             sample_locations: locs.is_some(), sample_location_counts: locs.map_or(vk::SampleCountFlags::empty(), |l| l.0), sample_location_grid: locs.map_or([0, 0], |l| [l.1, l.1]),
+            sample_location_grids: [[locs.map_or(0, |l| l.1); 2]; 5], sample_location_range: [0.0, 0.9375], sample_location_bits: 4, variable_sample_locations: true,
             ..Capabilities::OFF
         }
     }
@@ -739,6 +739,42 @@ mod ms_tests {
         assert_eq!(s.validate(report(ALL, ALL, ALL, false, None), shaders()), Err("standard_sample_locations_not_offered"));
         assert_eq!(s.validate(report(ALL, ALL, ALL, false, Some((ALL, 1))), shaders()), Ok(()));
         assert_eq!(s.validate(report(ALL, ALL, ALL, false, Some((vk::SampleCountFlags::TYPE_2, 1))), shaders()), Err("standard_sample_locations_not_offered"));
+    }
+
+    #[test]
+    fn msaa_device_offers_are_checked_on_the_actual_ordered_pattern() {
+        let mut state = base();
+        state.samples = vk::SampleCountFlags::TYPE_4;
+        state.sample_locations = custom(true);
+        let mut on = report(ALL, ALL, ALL, true, Some((ALL, 2)));
+        on.sample_location_range = [0.5, 0.6875];
+        assert_eq!(state.validate(on, shaders()), Ok(()), "only the coordinates the draw uses need to fit");
+        let mut per_count_x = on;
+        per_count_x.sample_location_grids[2][0] = 3;
+        let mut per_count_y = on;
+        per_count_y.sample_location_grids[2][1] = 3;
+        for rejected in [
+            Capabilities { sample_location_counts: vk::SampleCountFlags::TYPE_2, ..on },
+            Capabilities { sample_location_grid: [1, 2], ..on },
+            Capabilities { sample_location_grid: [2, 1], ..on },
+            per_count_x,
+            per_count_y,
+            Capabilities { sample_location_range: [0.5625, 0.6875], ..on },
+            Capabilities { sample_location_range: [0.5, 0.625], ..on },
+            Capabilities { sample_location_bits: 3, ..on },
+            Capabilities { variable_sample_locations: false, ..on },
+        ] {
+            assert_eq!(state.validate(rejected, shaders()), Err("sample_locations_not_offered"));
+        }
+        // Half-pixel positions are exactly representable with one subpixel bit.
+        state.sample_locations = Locations::Custom { grid2: false, packed: [0; 32] };
+        assert_eq!(state.validate(Capabilities { sample_location_range: [0.5; 2], sample_location_bits: 1, ..on }, shaders()), Ok(()));
+        state.sample_locations = Locations::Standard;
+        assert_eq!(state.validate(Capabilities { variable_sample_locations: false, ..on }, shaders()), Ok(()));
+        assert_eq!(state.validate(Capabilities { standard_sample_locations: false, ..on }, shaders()), Err("standard_sample_locations_not_offered"));
+        assert_eq!(state.validate(Capabilities { standard_sample_locations: false, sample_location_range: [0.0, 0.9375], ..on }, shaders()), Ok(()));
+        state.samples = vk::SampleCountFlags::TYPE_1;
+        assert_eq!(state.validate(report(vk::SampleCountFlags::empty(), vk::SampleCountFlags::empty(), vk::SampleCountFlags::empty(), false, None), shaders()), Ok(()));
     }
 
     #[test]

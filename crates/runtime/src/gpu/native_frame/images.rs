@@ -265,6 +265,7 @@ pub mod name {
     /// A copy between a multisampled image and a differently shaped one (a refill of a stale multisampled cell through the arena, a stand-in's
     /// copy): only a direct copy of an image of the same shape is made, since the buffer copies take a one-sample image.
     pub const IMAGE_MSAA_COPY: &str = "image_msaa_copy_unserved";
+    pub const IMAGE_MSAA_STENCIL_CLEAR_QUEUE: &str = "image_msaa_stencil_clear_queue";
     /// A shader stores through a multisampled T# (the stage's multisampled image dimension is sampled and fetched here, never stored).
     pub const TEXTURE_MSAA_STORE: &str = "texture_msaa_store_unmodeled";
     /// A buffer reader meets an image whose texel size is not the guest element size of its layout (a format the engine converted).
@@ -632,10 +633,8 @@ pub struct NativeImages {
     /// The image being made is made by a store-only view (a view that reads nothing): the holes of its old bytes are not holes of
     /// the storing command, only of a later read of what the store did not write (`defer_start_holes`).
     store_only_maker: bool,
-    /// The next depth target bound is rendered under sample locations (`Images::depth_locations`): set by the draw lane before `depth_target`, taken by it.
-    locations_wanted: bool,
-    /// The depth target being bound now is (`NativeImages::target` reads it): a multisampled depth image made without the flag is made again with it.
-    locations_now: bool,
+    /// Sample positions of the draw whose depth target is being acquired.
+    depth_pattern: Option<(issue::barrier::Held, bool)>,
     /// The field the last refused sampler named (`rres_sampler`'s refusal has a name and a field).
     pub last_sampler_field: &'static str,
     surfaces: HashMap<u64, Entry>,
@@ -1040,7 +1039,7 @@ pub fn first_touch(f: &TouchFacts<'_>) -> Touch {
 
 impl NativeImages {
     pub fn new() -> NativeImages {
-        NativeImages { lax_unread: false, store_only_maker: false, locations_wanted: false, locations_now: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), prt_zero_filled: BTreeSet::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), placer: Default::default(), evict: Default::default(), doomed: Vec::new(), flight: None, life: None, live_retire: false, fresh: super::streamnote::Cursor::global(), reaps: 0, stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: (0, None), stand: standin::State::default(), cube_limits: HashMap::new(), surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), counts: { let mut c = guestsync::Counts::default(); c.new_frame(); c }, rl_uses: Default::default(), rl_cmds: Default::default(), readers: std::cell::RefCell::new(Vec::new()), float_left: BTreeSet::new(), syncs: [0; 3], transfer_caps: None, dcc_view_clears: 0, dcc_reversed_clears: 0, dcc_partial: BTreeSet::new(), pipes_wide: BTreeSet::new(), refill: refill::Refill::default(), arena_runs: 0, live_staging: None }
+        NativeImages { lax_unread: false, store_only_maker: false, depth_pattern: None, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), prt_zero_filled: BTreeSet::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), placer: Default::default(), evict: Default::default(), doomed: Vec::new(), flight: None, life: None, live_retire: false, fresh: super::streamnote::Cursor::global(), reaps: 0, stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: (0, None), stand: standin::State::default(), cube_limits: HashMap::new(), surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), counts: { let mut c = guestsync::Counts::default(); c.new_frame(); c }, rl_uses: Default::default(), rl_cmds: Default::default(), readers: std::cell::RefCell::new(Vec::new()), float_left: BTreeSet::new(), syncs: [0; 3], transfer_caps: None, dcc_view_clears: 0, dcc_reversed_clears: 0, dcc_partial: BTreeSet::new(), pipes_wide: BTreeSet::new(), refill: refill::Refill::default(), arena_runs: 0, live_staging: None }
     }
 
 
@@ -1395,27 +1394,39 @@ impl ImageStore for NativeImages {
         Ok(s)
     }
 
-    fn depth_target(&mut self, io: &mut Io<'_>, regs: &Regs) -> Result<Surface, &'static str> {
+    fn depth_preflight(&self, rec: &dyn Recorder, regs: &Regs, pattern: super::issue::barrier::Held, custom: bool, caps: crate::gpu::native_pass::direct::device::Capabilities) -> Result<(), &'static str> {
+        use super::issue::barrier::{ClearEvidence, Subresources};
         let t = depth_target_spec(regs)?;
-        let meta = if !self.meta.is_empty() { Some(htile_bind(regs, &t)) } else { None };
-        if let Some(m) = &meta {
-            // A depth target bound while fills wait: when the registers say it has no HTILE, or no pending fill holds the
-            // HTILE's first byte, the frame's text says so (once).
-            if !t.compressed || self.meta.find(m.base, m.base.saturating_add(1)) == metaclear::Found::None {
-                let line = format!("meta htile: depth target {:#x} {:?}, TILE_SURFACE_ENABLE {}, htile base {:#x}: no pending fill holds it ({} pending)", t.base, t.format, t.compressed as u8, m.base, self.meta.len());
-                self.fill_line(line);
+        let Some(e) = self.surfaces.get(&t.base).filter(|e| e.samples > 1 && e.aspect.contains(vk::ImageAspectFlags::DEPTH)) else { return Ok(()) };
+        if e.locations && !custom && !super::msaa::locations_offered(caps, pattern.0, pattern.1, &pattern.2) {
+            return Err("standard_sample_locations_not_offered");
+        }
+        // Dynamic rendering uses one view layer. A pending HTILE fill is clear evidence only when
+        // the native extent and the addrlib extent agree and the entire affected slice is proved.
+        let range = Subresources { mip: 0, levels: 1, layer: t.slice, layers: 1 };
+        let mut evidence = ClearEvidence::Recorded;
+        if t.compressed && !self.meta.is_empty() {
+            let meta = htile_bind(regs, &t);
+            let (lo, hi) = meta.void_range();
+            if self.meta.find(lo, hi) != metaclear::Found::None {
+                evidence = if meta.depth_clear(&self.meta, &t, e.layers.max(t.layers)).is_some() {
+                    ClearEvidence::PendingFull
+                } else {
+                    ClearEvidence::PendingUnproven
+                };
             }
         }
-        let meta = meta.filter(|_| t.compressed);
-        let stencil = if t.stencil && t.stencil_base != 0 { stencil_bytes(&t, ctx_reg(regs, 0x28044), t.stencil_base).ok() } else { None };
-        let (slice, count) = (t.slice, t.slice_count.max(1));
-        self.locations_now = std::mem::take(&mut self.locations_wanted) && t.samples > 1;
-        let made = self.target(io, t, Made::Depth, meta, stencil);
-        self.locations_now = false;
-        let s = made?;
-        self.note_compression(s.base, t.compressed);
-        self.refill_for_target(io, s.base, (slice, count))?;
-        Ok(s)
+        rec.depth_pattern_check(e.image, range, pattern, evidence)?;
+        if custom && !e.locations && !rec.depth_copy_locations_offered(e.image, caps) {
+            // A replacement can carry ordinary standard depth into a compatible image. Its
+            // old positions must have a legal representation in any later preserving barrier.
+            return Err("standard_sample_locations_not_offered");
+        }
+        Ok(())
+    }
+
+    fn depth_target(&mut self, io: &mut Io<'_>, regs: &Regs) -> Result<Surface, &'static str> {
+        self.bind_depth(io, regs, false).map(|(surface, _)| surface)
     }
 
     fn refill_watch_begin(&mut self) {
@@ -1483,8 +1494,28 @@ impl ImageStore for NativeImages {
         self.grown
     }
 
-    fn depth_locations(&mut self) {
-        self.locations_wanted = true;
+    fn depth_target_draw(&mut self, io: &mut Io<'_>, regs: &Regs, pattern: Option<(issue::barrier::Held, bool)>, defer: bool) -> Result<(Surface, Option<DepthClearJob>), &'static str> {
+        self.depth_pattern = pattern;
+        let surface = self.bind_depth(io, regs, defer);
+        self.depth_pattern = None;
+        surface
+    }
+
+    fn claim_depth_clear(&mut self, clear: &DepthClearJob) -> Result<super::targets::DepthLoad, &'static str> {
+        let check = self.surfaces.get(&clear.target.base).filter(|e| e.image == clear.image)
+            .and_then(|e| clear.meta.depth_clear(&self.meta, &clear.target, e.layers));
+        if check != Some((clear.fill, clear.slices, clear.value)) {
+            return Err("msaa_depth_clear_changed_before_recording");
+        }
+        let (lo, hi) = clear.meta.void_range();
+        self.meta.take(lo, hi);
+        Ok(super::targets::DepthLoad { depth: Some(clear.value.depth.to_bits()), stencil: clear.value.stencil })
+    }
+
+    fn finish_depth_clear(&mut self, clear: DepthClearJob) {
+        let all = clear.slices == (0, clear.target.layers);
+        let head = format!("meta fill #{} htile {:#x} word {:#010x}: target {:#x} {:?}", clear.fill.index, clear.meta.base, clear.fill.word, clear.target.base, clear.target.format);
+        self.after_htile_clear(clear.target.base, clear.value, (!all).then_some(clear.slices), &head);
     }
 
     fn mark_written(&mut self, base: u64) {

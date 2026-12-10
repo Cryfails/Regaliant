@@ -168,6 +168,45 @@ pub fn locations_to_set(samples: u32, locations: &Locations, standard_device: bo
     }
 }
 
+/// Ordered sample locations used for depth history, including the Vulkan standard table.
+/// A standard pattern is used only after `validate_samples` has proved the device uses it or can set it explicitly.
+pub fn depth_pattern(samples: u32, locations: &Locations) -> Option<(u32, bool, [u8; 32])> {
+    locations_to_set(samples, locations, false).map(|(grid2, mut packed)| {
+        let per = samples as usize;
+        if !grid2 {
+            packed[per..].fill(0);
+        } else {
+            for pixel in packed.chunks_exact_mut(8) {
+                pixel[per..].fill(0);
+            }
+        }
+        (samples, grid2, packed)
+    })
+}
+
+/// VUID-vkCmdDraw-sampleLocationsEnable-07485/07486: each requested grid dimension "must evenly divide"
+/// the per-count grid dimension. VkPhysicalDeviceSampleLocationsPropertiesEXT reports the coordinate range
+/// and subpixel precision. The input coordinates are exact multiples of 1/16.
+pub fn locations_offered(caps: crate::gpu::native_pass::direct::device::Capabilities, samples: u32, grid2: bool, packed: &[u8; 32]) -> bool {
+    if !matches!(samples, 2 | 4 | 8 | 16) || (grid2 && samples == 16) {
+        return false;
+    }
+    let grid = if grid2 { 2 } else { 1 };
+    let count_grid = caps.sample_location_grids[samples.trailing_zeros() as usize];
+    if !(caps.sample_locations && caps.sample_location_counts.contains(ash::vk::SampleCountFlags::from_raw(samples)))
+        || (0..2).any(|i| caps.sample_location_grid[i] < grid || count_grid[i] == 0 || count_grid[i] % grid != 0)
+    {
+        return false;
+    }
+    let multiple = 1 << (4 - caps.sample_location_bits.min(4));
+    let [lo, hi] = caps.sample_location_range;
+    let pixels = if grid2 { 4 } else { 1 };
+    (0..pixels).all(|p| packed[8 * p..8 * p + samples as usize].iter().all(|&word| {
+        let (x, y) = vulkan_location(word);
+        [x, y].into_iter().all(|v| lo <= v && v <= hi && ((v * 16.0) as u32) % multiple == 0)
+    }))
+}
+
 /// The Vulkan form of `locations_to_set`'s words: the location of sample `k` of the pixel at (x, y) of the grid is entry `(x + y * width) * samples + k`
 /// (VkSampleLocationsInfoEXT; RADV `radv_convert_user_sample_locs`), the pixels in hardware order X0Y0, X1Y0, X0Y1, X1Y1; and the count of entries.
 pub fn vulkan_locations(samples: u32, grid2: bool, packed: &[u8; 32]) -> ([ash::vk::SampleLocationEXT; 32], usize) {

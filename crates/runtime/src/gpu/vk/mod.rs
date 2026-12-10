@@ -1471,7 +1471,7 @@ fn init_inner() -> Result<(), String> {
         let live_frame = !tool && crate::gpu::native_frame::live_device_wanted();
         let old_route = !tool && super::native_pass::direct::store::startup::enabled() && super::native_pass::nonzero_level_at_boot();
         let direct_boot = direct_boot(tool, live_frame, old_route);
-        let mut direct_features = direct_boot.then(|| direct::Enable::query(&instance, pdev, dev_has, &features, &props.limits)).flatten();
+        let mut direct_features = direct_boot.then(|| direct::Enable::query(&entry, &instance, pdev, dev_has, &features, &props.limits)).flatten();
         if let Some(enabled) = &direct_features {
             enabled.add_extensions(&mut dexts);
         }

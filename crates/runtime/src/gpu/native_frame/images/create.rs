@@ -74,6 +74,11 @@ impl NativeImages {
             Ok(l) => (Some((p.base, l.slice_size * p.layers as u64)), Some(l.slice_size)),
             Err(_) => (None, None),
         };
+        if depth && p.samples > 1 {
+            let range = issue::barrier::Subresources { mip: 0, levels: p.levels, layer: 0, layers: p.layers };
+            let pattern = self.depth_pattern.map(|(pattern, _)| pattern).filter(|_| p.locations);
+            io.rec.depth_image_created(image, range, p.locations, pattern);
+        }
         // The extent of a layout that refused only as `detile_slice_xor_unmodeled`: enough to say whether one byte fills
         // the whole surface, since a surface whose every byte is one value reads the same under any address order.
         let free = p.slice_extent.map(|sz| ((p.base, sz * p.layers as u64), sz));
@@ -467,6 +472,11 @@ impl NativeImages {
         let stencil_open = depth && p.stencil_hole;
         if stencil_open {
             names.insert(name::TARGET_STENCIL.to_string());
+        }
+        // A fallback fill is neither a game clear nor evidence about a sample pattern.
+        // Keep the hole and leave compatible depth fresh until the game initializes it.
+        if depth && p.locations {
+            return Ok((names.into_iter().collect(), None, fills));
         }
         io.rec.image_use(image, aspect, Use::TransferDst);
         let range = full_range(aspect, 1, p.layers);

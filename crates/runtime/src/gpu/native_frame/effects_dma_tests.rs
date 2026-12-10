@@ -13,6 +13,7 @@ use crate::gpu::GFX;
 use crate::gpu::native_frame::reader::Reader;
 use crate::gpu::native_frame::submit::{Backend, BackendError, Cfg, CmdId, MAX_QUEUES, Spine, Stop, SubmitItem};
 use crate::gpu::native_frame::name;
+use crate::gpu::native_frame::regs::regdisp;
 use crate::hle::libs::agc_cmd::op;
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
@@ -238,7 +239,24 @@ impl H {
         self.dst() == vec![SENTINEL; WINDOW as usize]
     }
 
+    /// The refusals and names of the DMA and the stream. The register census lines (`regs::regdisp`, round R13: `reg_unlisted_0x0B008` for the
+    /// SET_SH_REG write of `set_reg`) are a census of the registers the stream writes by the way, not a refusal of the DMA ("a census name, not a
+    /// draw refusal"); they are read apart by `census` (the same split the reader tests make in `Rig::move_register_names`), so every assertion on
+    /// `named` still names exactly the refusals the DMA gives and nothing else.
     fn named(&self) -> BTreeMap<String, u64> {
+        let mut m = self.all_names();
+        m.retain(|n, _| !regdisp::is_census_name(n));
+        m
+    }
+
+    /// The register census lines alone.
+    fn census(&self) -> BTreeMap<String, u64> {
+        let mut m = self.all_names();
+        m.retain(|n, _| regdisp::is_census_name(n));
+        m
+    }
+
+    fn all_names(&self) -> BTreeMap<String, u64> {
         let mut m = BTreeMap::new();
         self.reader.skips.add_into(&mut m);
         m
@@ -511,6 +529,35 @@ fn dma_forms_the_stream_refuses_are_named_and_never_done_on_the_cpu() {
 // ---------------------------------------------------------------------------------------------
 // Must change nothing
 // ---------------------------------------------------------------------------------------------
+
+#[test]
+fn register_census_line_of_the_register_the_dma_reads_is_one_per_write_and_not_a_dma_name() {
+    // The register the DMA reads (SH 0xB008) is in no source's list, so the register table (R13) names its write in the census, once per
+    // write, with the address; the value the game wrote is kept in the file and is what the DMA reads (never zero, never a default). A DMA
+    // that reads it adds no census line, and the census line is no refusal of the DMA: `named` holds the DMA's own names only.
+    let census = BTreeMap::from([("reg_unlisted_0x0B008".to_string(), 1u64)]);
+    for mode in [Mode::Plain, Mode::Idle, Mode::Recording] {
+        let mut h = H::new(mode);
+        h.submit(&set_reg());
+        assert_eq!(h.census(), census, "{mode:?}: one write, one census line");
+        assert!(h.named().is_empty(), "{mode:?}: the census is no DMA name");
+        h.submit(&dma(0, 0, REF_REG as u64, DST, 16, true, false, true, false));
+        assert_eq!(h.census(), census, "{mode:?}: the DMA read adds no census line");
+        h.finish();
+        if mode != Mode::Recording {
+            assert_eq!(&h.dst()[..4], &[REF_VAL; 4], "{mode:?}: the written word, not zero");
+        }
+    }
+    // Two writes of the register are two census lines (one per write), and the DMA reads the last word written.
+    let mut h = H::new(Mode::Plain);
+    h.submit(&cat_all(&[set_reg(), pkt(op::SET_SH_REG, &[2, REF_VAL + 1]), dma(0, 0, REF_REG as u64, DST, 4, true, false, false, false)]));
+    assert_eq!(h.census(), BTreeMap::from([("reg_unlisted_0x0B008".to_string(), 2u64)]));
+    assert_eq!(h.dst()[0], REF_VAL + 1);
+    // Must change nothing: a stream with no register write has no census line, and a memory copy has no census line.
+    let mut h = H::new(Mode::Plain);
+    h.submit(&dma(0, 0, SRC, DST, 16, false, false, false, false));
+    assert!(h.census().is_empty() && h.named().is_empty());
+}
 
 #[test]
 fn dma_with_no_recorded_work_lands_the_same_bytes_at_once() {

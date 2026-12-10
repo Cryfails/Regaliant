@@ -718,6 +718,17 @@ impl SpineRecorder {
         Ok(cb)
     }
 
+    /// The LOD_STATS packet's kernel (`lodfeed::record`): the entries of the game's buffer `dst` from the feedback buffer, which is reset. A shader
+    /// write of `dst` as far as the books go (the game's CPU does not see it until the batch is done).
+    fn cp_lod_stats(&mut self, dst: BufRef, plan: &super::lodfeed::PacketPlan, ring: u64) -> Result<(), &'static str> {
+        if dst.offset % 4 != 0 || dst.len != rdna::translate::lodfeed::GAME_BYTES {
+            return Err(CP_UNALIGNED);
+        }
+        let cb = self.order_cp()?;
+        self.use_buffer(dst, Use::Write, true, crate::heapprobe::KIND_FILL);
+        super::lodfeed::record(cb, &dst, plan, ring, self.slot as u32)
+    }
+
     /// A consumer call (a command the reader hands the engine) begins: the uses the lists hold are a command's that never took its command
     /// buffer (it was skipped or refused after declaring some), so they are dropped. A command's list is then its own uses and nothing
     /// else, however many it declares, and a carry is exact (one Vec clear per call).
@@ -2418,6 +2429,31 @@ impl LiveQueue {
     }
 }
 
+impl super::lodfeed::LodSink for LiveQueue {
+    /// The packet is a point in this queue's stream: the kernel that writes the game's entries and resets the feedback buffer is recorded here,
+    /// behind the draws and dispatches that counted before it. An interval with a taint writes nothing (reset only) and the packet is skipped
+    /// by the taint's name, the range of the game's buffer on the book as not written (a read of it stops, as a read of a refused writer's).
+    fn lod_stats(&self, addr: u64, size: u32, flags: u32) -> Result<(), &'static str> {
+        let Some(plan) = super::lodfeed::plan_process_packet(addr, size, flags)? else { return Ok(()) };
+        let d = GuestRange { base: addr, len: rdna::translate::lodfeed::GAME_BYTES };
+        let ring = self.shared.rings.get().map_or(0, |r| r.current().addr);
+        let done = (|| {
+            let b = self.locate(d)?;
+            self.rec.lock().cp_lod_stats(b, &plan, ring)
+        })();
+        match done {
+            Ok(()) => {
+                self.shared.cut_fresh(&self.spine);
+                match plan.taints.first() {
+                    Some(why) => Err(self.unrecorded(d, *why)),
+                    None => Ok(()),
+                }
+            }
+            Err(n) => Err(self.unrecorded(d, n)),
+        }
+    }
+}
+
 impl LiveCp for LiveQueue {
     fn recording(&self) -> bool {
         self.spine.holds_work(self.slot)
@@ -3564,6 +3600,7 @@ pub fn install(reader: &mut Reader) -> Result<bool, String> {
         cs.sink = Some(Box::new(dispatch));
     }
     reader.hook = Some(Box::new(draws));
+    reader.lod = Some(queue.clone());
     reader.live = Some(queue);
     Ok(true)
 }

@@ -270,6 +270,9 @@ pub struct Reader {
     /// M3 (live consumers, `live.rs`): the queue's CP operations that go in its command stream, and the guard of what the
     /// consumers read. None (the default, and every replay): the reader runs its CP operations on the CPU as before.
     pub live: Option<Arc<dyn super::effects::LiveCp>>,
+    /// The live engine's LOD feedback for this queue (`lodfeed`): where the LOD_STATS packet goes. None: the packet writes nothing and is
+    /// skipped by name (`lod_stats_not_written`: a replay has no feedback buffer).
+    pub lod: Option<Arc<dyn super::lodfeed::LodSink>>,
     pub(super) index_base: u64,
     pub(super) index_count: u32,
     pub(super) num_instances: u32,
@@ -314,6 +317,7 @@ impl Reader {
             sub_stopped: false,
             cs: None,
             live: None,
+            lod: None,
             index_base: 0,
             index_count: 0,
             num_instances: 1,
@@ -1007,10 +1011,19 @@ impl Reader {
             pop::FLIP => self.flip(n, a),
             pop::WAIT_SAFE_FOR_RENDERING => return self.wait_safe_for_rendering(a(0) as i32, a(1) as i32),
             pop::WORKLOADS_ACTIVE | pop::WORKLOAD_COMPLETE => {}
-            // Hardware LOD statistics: the title reads the counters later; none are measured here.
+            // Hardware LOD statistics (the title reads one entry per counter bank later): a live engine records the kernel that writes them from its
+            // feedback buffer (`lodfeed`); every other reader has no such buffer and names the packet, as it always did.
             pop::LOD_STATS => {
-                if addr64(a(0), a(1)) != 0 {
-                    self.skips.note(name::LOD_STATS_NOT_WRITTEN);
+                let buffer = addr64(a(0), a(1));
+                if buffer != 0 {
+                    match &self.lod {
+                        Some(sink) => {
+                            if let Err(why) = sink.lod_stats(buffer, a(2), a(3)) {
+                                self.skips.note(why);
+                            }
+                        }
+                        None => self.skips.note(name::LOD_STATS_NOT_WRITTEN),
+                    }
                 }
             }
             pop::CONTEXT_STATE => match a(0) {

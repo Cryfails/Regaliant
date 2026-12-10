@@ -48,6 +48,7 @@ pub mod issue;
 pub mod live;
 pub mod live_draw;
 pub mod live_ring;
+pub mod lodfeed;
 pub(crate) mod livepresent;
 pub(crate) mod importrule;
 pub mod memstat;

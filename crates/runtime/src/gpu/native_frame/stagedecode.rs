@@ -725,6 +725,8 @@ pub struct DeviceFacts {
     pub robust2_null: bool,
     pub subgroup_partitioned: bool,
     pub max_push: u32,
+    /// What the device offers the LOD feedback of the fixed layout, by stage kind (`lodfeed::offer`: reported features only).
+    pub lod: rdna::translate::lodfeed::LodOffer,
 }
 
 impl DeviceFacts {
@@ -739,6 +741,7 @@ impl DeviceFacts {
                 robust2_null: c.robust2_null,
                 subgroup_partitioned: crate::gpu::vk::subgroup_partitioned(),
                 max_push: c.max_push,
+                lod: super::lodfeed::device_offer(),
             },
             None => DeviceFacts::default(),
         }
@@ -1673,6 +1676,8 @@ pub(crate) fn one_form_recorded_spec(code: &[u32], spec: &mut Spec, vertex: bool
     }
     spec.addresses = addressable(&plan);
     let ring = store_ring(spec);
+    // The LOD feedback: as the decode of a draw's stage gives it (`stage_pre`), from the same device offer.
+    (spec.lod_stats, spec.lod_lean) = (super::lodfeed::stage_wants(&DeviceFacts::of_device().lod, ring, &insts, spec.stage), false);
     one_form_images(&mut spec.resources, &images, compared, ring).map_err(str::to_string)
 }
 
@@ -1942,6 +1947,8 @@ impl NativeStages {
             _ => one_form_mrt(&mut spec.mrt, &code.insts),
         }
         let ring = store_ring(&spec);
+        // The LOD feedback of the fixed layout (`lodfeed`): the stage that samples and the device that offers it (the store tool's spec says the same).
+        spec.lod_stats = super::lodfeed::stage_wants(&self.device.lod, ring, &code.insts, spec.stage);
         one_form_images(&mut spec.resources, &planned.images, planned.compared, ring).map_err(failed)?;
         Ok(Pre { code, planned, spec, facts })
     }
@@ -2192,7 +2199,10 @@ impl NativeStages {
         if let Some(found) = self.translations.get(&(code.hash, spec_hash)).and_then(|v| v.iter().find(|t| t.spec == spec)) {
             return Ok(found.clone());
         }
-        let out = translate::translate(&code.insts, plan, &spec).map_err(|e| {
+        // The decode is the plain form, which has the old core's LOD binding where `lod_stats` is set: the feedback of the fixed layout is the
+        // stored translation's (`lodfeed`), so the plain translation here is made without it. The spec as given is kept for the key.
+        let plain = if spec.lod_stats { Spec { lod_stats: false, lod_lean: false, ..spec.clone() } } else { spec.clone() };
+        let out = translate::translate(&code.insts, plan, &plain).map_err(|e| {
             // A refusal of the formatted-buffer plan keeps its own name (`rdna::translate::fmtplan::refusal`); any other translator
             // error is `translate_failed`, its text noted once for each.
             use translate::fmtplan::refusal as fr;

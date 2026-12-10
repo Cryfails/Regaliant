@@ -569,6 +569,32 @@ fn native_frame_display_buffer_wait_ends_when_the_buffer_is_free() {
     assert_eq!(rig.skip(name::DISPLAY_BUFFER_WAIT_TIMEOUT), 1);
 }
 
+/// The LOD_STATS packet of a reader with a feedback sink (`lodfeed::LodSink`, a live engine's queue) goes to the sink with its words; what the
+/// sink refuses is the reader's skip by the sink's name; no buffer goes nowhere; a reader without a sink keeps `lod_stats_not_written`.
+#[test]
+fn the_lod_stats_packet_goes_to_the_feedback_sink() {
+    use super::lodfeed::LodSink;
+    use std::sync::Mutex;
+    struct Sink(Mutex<Vec<(u64, u32, u32)>>, Mutex<Result<(), &'static str>>);
+    impl LodSink for Sink {
+        fn lod_stats(&self, addr: u64, size: u32, flags: u32) -> Result<(), &'static str> {
+            self.0.lock().unwrap().push((addr, size, flags));
+            *self.1.lock().unwrap()
+        }
+    }
+    let sink = Arc::new(Sink(Mutex::new(Vec::new()), Mutex::new(Ok(()))));
+    let mut rig = Rig::new();
+    rig.reader.lod = Some(sink.clone());
+    rig.run(&cat(&[private(pop::LOD_STATS, &[lo(BASE), hi(BASE), 0x1000, 0x80000]), private(pop::LOD_STATS, &[0, 0, 0x1000, 0x80000])]));
+    assert_eq!(*sink.0.lock().unwrap(), vec![(BASE, 0x1000, 0x80000)]);
+    assert_eq!(rig.skip(name::LOD_STATS_NOT_WRITTEN), 0);
+    *sink.1.lock().unwrap() = Err("lod_stats_flags_unproven");
+    rig.run(&private(pop::LOD_STATS, &[lo(BASE), hi(BASE), 0x1000, 0]));
+    assert_eq!(rig.skip("lod_stats_flags_unproven"), 1);
+    assert_eq!(rig.skip(name::LOD_STATS_NOT_WRITTEN), 0);
+    assert_eq!(sink.0.lock().unwrap().len(), 2);
+}
+
 #[test]
 fn native_frame_refusals_of_the_memory_packets_are_named() {
     let mut rig = Rig::new();

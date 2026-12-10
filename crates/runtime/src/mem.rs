@@ -295,6 +295,120 @@ pub(crate) fn gpu_write_class_in(vmas: &BTreeMap<u64, Vma>, lo: u64, hi: u64, ar
     else if born { C::Born } else if gpu { C::GpuWrite } else if alias { C::AliasGpuWrite } else { C::NoGpuWrite }
 }
 
+impl VmaKind {
+    /// The byte a saved map table holds for the kind (`MapRec::kind`): the order of the enum.
+    pub fn code(self) -> u8 {
+        match self {
+            VmaKind::Reserved => 0,
+            VmaKind::Direct => 1,
+            VmaKind::Flexible => 2,
+            VmaKind::Module => 3,
+            VmaKind::Internal => 4,
+        }
+    }
+
+    /// The kind a saved byte names; None for a byte no kind has (a reader refuses it).
+    pub fn from_code(c: u8) -> Option<VmaKind> {
+        Some(match c {
+            0 => VmaKind::Reserved,
+            1 => VmaKind::Direct,
+            2 => VmaKind::Flexible,
+            3 => VmaKind::Module,
+            4 => VmaKind::Internal,
+            _ => return None,
+        })
+    }
+}
+
+/// `MapRec::flags` bit 0: the mapping is a file map (its name is "mmap-file"; `gpu_write_class_in` refuses it as ours, not the title's).
+pub const MAP_FLAG_FILE: u8 = 1;
+/// `MapRec::flags` bit 1: the reservation of memory this process held at its start (`HOST_HOLE_NAME`), not the title's.
+pub const MAP_FLAG_HOST_HOLE: u8 = 2;
+/// `MapRec::flags` bit 2: `prot` has bits other than the five the kernel acts on (`PROT_*`); kept whole and named.
+pub const MAP_FLAG_EXTRA_PROT: u8 = 4;
+/// Every protection bit the kernel acts on (`win_prot`, `gpu_write_class_in`).
+pub const PROT_KNOWN: u32 = PROT_CPU_READ | PROT_CPU_WRITE | PROT_CPU_EXEC | PROT_GPU_READ | PROT_GPU_WRITE;
+
+/// One run of the kernel's own mapping table, as a save holds it (`map_snapshot`): the values the title's map calls gave
+/// `MemState::map`, unchanged. The save tool interprets nothing: `prot` is the title's word whole, `kind` the kernel's kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MapRec {
+    pub start: u64,
+    pub size: u64,
+    /// The physical offset of a Direct mapping (`Vma::phys`); as the table holds it for the others.
+    pub phys: u64,
+    pub prot: u32,
+    pub mtype: i32,
+    /// `VmaKind::code`.
+    pub kind: u8,
+    /// `MAP_FLAG_*`.
+    pub flags: u8,
+}
+
+impl MapRec {
+    pub fn end(&self) -> u64 {
+        self.start + self.size
+    }
+}
+
+/// The mapping table `vmas` as sorted, disjoint runs: reserved ranges and every mapping, merged where two neighbours that touch
+/// agree in kind, protection, memory type and flags (and are physically contiguous for Direct memory, equal in `phys` for the
+/// rest). Unmapped gaps stay gaps. Pure; one pass over the table.
+pub fn map_snapshot_in(vmas: &BTreeMap<u64, Vma>) -> Vec<MapRec> {
+    let mut out: Vec<MapRec> = Vec::with_capacity(vmas.len());
+    for v in vmas.values().filter(|v| v.size != 0) {
+        let mut flags = 0u8;
+        if v.name == "mmap-file" {
+            flags |= MAP_FLAG_FILE;
+        }
+        if v.kind == VmaKind::Reserved && v.name == HOST_HOLE_NAME {
+            flags |= MAP_FLAG_HOST_HOLE;
+        }
+        if v.prot & !PROT_KNOWN != 0 {
+            flags |= MAP_FLAG_EXTRA_PROT;
+        }
+        let r = MapRec { start: v.start, size: v.size, phys: v.phys, prot: v.prot, mtype: v.mtype, kind: v.kind.code(), flags };
+        if let Some(l) = out.last_mut() {
+            let phys_ok = if r.kind == VmaKind::Direct.code() { l.phys.checked_add(l.size) == Some(r.phys) } else { l.phys == r.phys };
+            if l.end() == r.start && l.kind == r.kind && l.prot == r.prot && l.mtype == r.mtype && l.flags == r.flags && phys_ok {
+                l.size += r.size;
+                continue;
+            }
+        }
+        out.push(r);
+    }
+    out
+}
+
+/// The mapping table now and the generation (`MAP_GEN`) it is of, read under one `MEM` lock (the generation is bumped inside it):
+/// what the save tool takes once per saved frame, at the hold.
+pub fn map_snapshot() -> (u64, Vec<MapRec>) {
+    let g = MEM.lock();
+    let generation = MAP_GEN.load(std::sync::atomic::Ordering::SeqCst);
+    (generation, map_snapshot_in(&g.vmas))
+}
+
+/// The changes a log of (generation, start, end) entries holds after generation `gen`, oldest first, when it holds every one up to
+/// `now` (generations rise by one along it); None when it no longer reaches back to `gen`. Pure.
+fn changes_since_in(log: &std::collections::VecDeque<(u64, u64, u64)>, now: u64, generation: u64) -> Option<Vec<(u64, u64, u64)>> {
+    if now == generation {
+        return Some(Vec::new());
+    }
+    if now < generation || log.front().is_none_or(|&(g, _, _)| g > generation + 1) {
+        return None;
+    }
+    Some(log.iter().filter(|&&(g, _, _)| g > generation).copied().collect())
+}
+
+/// The mapping changes made since generation `gen` (the one `map_snapshot` returned) as (generation, start, end), oldest first, and
+/// the generation they end at; None when the latest changes kept (`CHANGES_KEEP`) no longer reach back to `gen`: not known, said so.
+pub fn changes_since(generation: u64) -> Option<(u64, Vec<(u64, u64, u64)>)> {
+    // (`bump_gen` raises the generation and logs the change under the log's write lock: read both under its read lock.)
+    let c = CHANGES.read();
+    let now = MAP_GEN.load(std::sync::atomic::Ordering::SeqCst);
+    changes_since_in(&c, now, generation).map(|v| (now, v))
+}
+
 /// The memory type the title allocated the direct memory under `a` with
 /// (None: unmapped or not direct memory).
 pub fn mtype_at(a: u64) -> Option<i32> {
@@ -987,6 +1101,21 @@ pub fn take_repaged() -> Vec<(u64, u64)> {
 /// title's multi-GiB mappings).
 pub fn mapped(a: u64, len: u64) -> bool {
     let st = MEM.lock();
+    let end = a.saturating_add(len.max(1));
+    let mut p = a;
+    while p < end {
+        match st.find(p) {
+            Some(v) if v.kind != VmaKind::Reserved && v.prot != 0 => p = v.end(),
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// `mapped` that never waits: false when the map's lock is held by another thread (the caller treats that as "not known"). For the
+/// research hooks of `heapprobe` (ring mode), which run inside the guest's own allocator calls and must not queue behind a map change.
+pub fn mapped_try(a: u64, len: u64) -> bool {
+    let Some(st) = MEM.try_lock() else { return false };
     let end = a.saturating_add(len.max(1));
     let mut p = a;
     while p < end {
@@ -1963,6 +2092,13 @@ static WW_NOTES_LOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 /// returns once every take or query of another caller that began unarmed has ended, so each later one holds `WW_NOTES`
 /// (its resets are noted, and it never runs between a tool query's reset and the debt that pays it).
 pub fn save_ww_arm(on: bool) {
+    save_ww_arm_noted(on, None);
+}
+
+/// `save_ww_arm`, with the notes it would drop kept: the pages other callers' takes reset since the tool's last take go into `kept`
+/// (unsorted, page addresses). Returns false when a resetting query of another caller failed meanwhile (those pages are unknown:
+/// `kept` is then incomplete). One lock, no extra work when `kept` is None.
+pub fn save_ww_arm_noted(on: bool, kept: Option<&mut Vec<u64>>) -> bool {
     use std::sync::atomic::Ordering::SeqCst;
     WW_SAVE.store(on, SeqCst);
     if on {
@@ -1971,8 +2107,11 @@ pub fn save_ww_arm(on: bool) {
         }
     }
     let mut n = WW_NOTES.lock();
-    n.clear();
-    WW_NOTES_LOST.store(false, SeqCst);
+    match kept {
+        Some(k) => k.extend(n.drain(..)),
+        None => n.clear(),
+    }
+    !WW_NOTES_LOST.swap(false, SeqCst)
 }
 
 /// Another caller's take or query, as the tool sees it: with a tool armed it holds `WW_NOTES` (no tool take interleaves);
@@ -3935,6 +4074,10 @@ pub fn kernel_io<T>(what: &dyn Fn() -> String, base: u64, len: u64, into_guest: 
             crate::gpu::fe2::trace_event(p, &format!("kernel I/O over it begins (try {tries}, into guest {into_guest}): {} ({base:#x}+{len:#x})", what()));
         }
         let r = op();
+        if into_guest {
+            // The probe's ledger of what the port's own read code filled (off: one cached bool read).
+            crate::gpu::native_frame::wwprobe::note_port_write(base, len);
+        }
         if let Some(p) = traced {
             crate::gpu::fe2::trace_event(p, &format!("kernel I/O over it ended (try {tries}): {}", if r.is_ok() { "ok".to_string() } else { format!("{:?}", r.as_ref().err().and_then(|e| e.raw_os_error())) }));
         }
@@ -4365,6 +4508,12 @@ fn section_split(v: &Vma, at: u64, why: usize) {
 }
 
 impl MemState {
+    /// An empty map (tests of the memory trail).
+    #[cfg(test)]
+    pub fn for_test() -> MemState {
+        MemState { vmas: BTreeMap::new(), dmem: BTreeMap::new(), flexible_used: 0, internal_cursor: INTERNAL_BASE }
+    }
+
     /// Finds a free, aligned range of `size` bytes at or above `hint`.
     pub fn find_free(&self, hint: u64, size: u64, align: u64, limit: u64) -> Option<u64> {
         let align = align.max(PAGE);
@@ -4432,6 +4581,7 @@ impl MemState {
     /// `unmap_range`; `why` names the cause of view splits (diagnostics).
     fn unmap_range_for(&mut self, start: u64, end: u64, why: usize) {
         trace_map("unmap", start, end, format_args!(""));
+        crate::memtrail::engine(self, "drop", start, end, format_args!("(split cause {why})"), false);
         note_unmap(self, "unmap", start, end);
         rg_clear(start, end);
         let observed_generation = bump_gen(start, end);
@@ -4491,6 +4641,7 @@ impl MemState {
         if addr < GUEST_BASE || addr + size > GUEST_END || size == 0 {
             return Err(MemError::Invalid);
         }
+        crate::memtrail::engine(self, "add", addr, addr + size, format_args!("{kind:?} prot {prot:#x} phys {phys:#x} type {mtype} '{name}'"), false);
         let existing = self.overlapping(addr, addr + size);
         // (A window other memory of the process held at the start is never mapped over: its
         // window cannot be made, `mixed_make`; the review of 2026-11-25 night.)
@@ -4625,6 +4776,7 @@ impl MemState {
 
     pub fn protect(&mut self, start: u64, end: u64, prot: u32) -> Result<(), MemError> {
         trace_map("protect", start, end, format_args!("prot {prot:#x}"));
+        crate::memtrail::engine(self, "protect", start, end, format_args!("prot {prot:#x}"), false);
         if prot & 7 == 0 {
             note_unmap(self, "protect none", start, end);
         }
@@ -4664,6 +4816,7 @@ impl MemState {
         if cand + len > end_limit {
             return None;
         }
+        crate::memtrail::engine(self, "dmem alloc", cand, cand + len, format_args!("type {mtype} align {align:#x}"), true);
         self.dmem.insert(cand, DmemBlock { size: len, mtype });
         if crate::sections::on() || (mixed() && crate::sections::ready()) {
             crate::sections::dmem_allocated(cand, len);
@@ -4676,6 +4829,7 @@ impl MemState {
 
     pub fn dmem_release(&mut self, start: u64, len: u64) {
         let end = start + len;
+        crate::memtrail::engine(self, "dmem release", start, end, format_args!(""), true);
         let observe = obs::history(obs::group::RESOURCES);
         let keys: Vec<u64> = self.dmem.range(..end).filter(|(s, b)| **s + b.size > start).map(|(s, _)| *s).collect();
         for s in keys {
@@ -4831,6 +4985,74 @@ mod tests {
         assert!(!revalidate(&mut runs, g1, g2), "changes no longer all known");
     }
 
+    fn vma_of(start: u64, size: u64, kind: VmaKind, prot: u32, phys: u64, mtype: i32, name: &str) -> Vma {
+        Vma { start, size, kind, prot, phys, mtype, name: name.into(), slots: 0, off: 0, born: 0 }
+    }
+
+    /// `map_snapshot_in`: every kind and the GPU-only protection are kept whole, neighbours that agree merge (Direct only when
+    /// physically contiguous), gaps stay gaps, and the flags name a file map, the host's hole and protection bits outside the five.
+    #[test]
+    fn map_snapshot_keeps_kind_prot_and_merges_neighbours() {
+        let mut t: BTreeMap<u64, Vma> = BTreeMap::new();
+        let mut put = |v: Vma| {
+            t.insert(v.start, v);
+        };
+        let rw = PROT_CPU_READ | PROT_CPU_WRITE;
+        let gpu = PROT_GPU_READ | PROT_GPU_WRITE;
+        // Direct, physically contiguous, same protection: one record. A third piece with a gap in physical memory: its own.
+        put(vma_of(0x10_0000_0000, 0x40000, VmaKind::Direct, rw | gpu, 0x1000_0000, 3, "d"));
+        put(vma_of(0x10_0004_0000, 0x40000, VmaKind::Direct, rw | gpu, 0x1004_0000, 3, "d"));
+        put(vma_of(0x10_0008_0000, 0x40000, VmaKind::Direct, rw | gpu, 0x2000_0000, 3, "d"));
+        // Flexible, GPU only (no CPU bit), a gap before it.
+        put(vma_of(0x10_0010_0000, 0x10000, VmaKind::Flexible, gpu, 0, 0, "f"));
+        // A reserved range, a module (CPU read and exec), an internal map, a file map.
+        put(vma_of(0x20_0000_0000, 0x10_0000_0000, VmaKind::Reserved, 0, 0, 0, "virtual textures"));
+        put(vma_of(0x8_0000_0000, 0x20000, VmaKind::Module, PROT_CPU_READ | PROT_CPU_EXEC, 0, 0, "eboot"));
+        put(vma_of(0x4_0000_0000, 0x10000, VmaKind::Internal, rw, 0, 0, "arena"));
+        put(vma_of(0x30_0000_0000, 0x4000, VmaKind::Flexible, rw, 0, 0, "mmap-file"));
+        put(vma_of(0x30_0000_4000, 0x4000, VmaKind::Flexible, rw, 0, 0, "other"));
+        put(vma_of(0x40_0000_0000, 0x4000, VmaKind::Reserved, 0, 0, 0, HOST_HOLE_NAME));
+        put(vma_of(0x40_0000_4000, 0x4000, VmaKind::Flexible, rw | 0x100, 0, 0, "odd"));
+        let recs = map_snapshot_in(&t);
+        let starts: Vec<u64> = recs.iter().map(|r| r.start).collect();
+        assert_eq!(starts, vec![0x4_0000_0000, 0x8_0000_0000, 0x10_0000_0000, 0x10_0008_0000, 0x10_0010_0000, 0x20_0000_0000, 0x30_0000_0000, 0x30_0000_4000, 0x40_0000_0000, 0x40_0000_4000]);
+        assert!(recs.windows(2).all(|w| w[0].end() <= w[1].start), "sorted and disjoint");
+        let at = |a: u64| *recs.iter().find(|r| r.start == a).unwrap();
+        assert_eq!((at(0x10_0000_0000).size, at(0x10_0000_0000).kind, at(0x10_0000_0000).prot, at(0x10_0000_0000).phys, at(0x10_0000_0000).mtype), (0x80000, 1, rw | gpu, 0x1000_0000, 3));
+        assert_eq!(at(0x10_0008_0000).phys, 0x2000_0000, "a physical gap keeps Direct pieces apart");
+        assert_eq!((at(0x10_0010_0000).kind, at(0x10_0010_0000).prot), (2, gpu), "GPU only, kept as the title passed it");
+        assert_eq!((at(0x20_0000_0000).kind, at(0x20_0000_0000).size), (0, 0x10_0000_0000), "reserved ranges are in the table");
+        assert_eq!((at(0x8_0000_0000).kind, at(0x4_0000_0000).kind), (3, 4));
+        assert_eq!(at(0x30_0000_0000).flags, MAP_FLAG_FILE);
+        assert_eq!(at(0x30_0000_4000).flags, 0, "a neighbour of another name is its own record");
+        assert_eq!(at(0x40_0000_0000).flags, MAP_FLAG_HOST_HOLE);
+        assert_eq!((at(0x40_0000_4000).flags, at(0x40_0000_4000).prot), (MAP_FLAG_EXTRA_PROT, rw | 0x100), "the whole word is kept");
+        // Flexible neighbours that agree merge.
+        let mut t2: BTreeMap<u64, Vma> = BTreeMap::new();
+        for k in 0..3u64 {
+            t2.insert(0x50_0000_0000 + k * 0x4000, vma_of(0x50_0000_0000 + k * 0x4000, 0x4000, VmaKind::Flexible, rw, 0, 0, "f"));
+        }
+        assert_eq!(map_snapshot_in(&t2).len(), 1);
+        assert!(map_snapshot_in(&BTreeMap::new()).is_empty());
+        for k in [VmaKind::Reserved, VmaKind::Direct, VmaKind::Flexible, VmaKind::Module, VmaKind::Internal] {
+            assert_eq!(VmaKind::from_code(k.code()), Some(k));
+        }
+        assert_eq!(VmaKind::from_code(5), None);
+    }
+
+    /// `changes_since_in`: known (nothing, some) and the ring that no longer reaches back.
+    #[test]
+    fn changes_since_knows_what_the_log_holds() {
+        use std::collections::VecDeque;
+        let log: VecDeque<(u64, u64, u64)> = (11..=14u64).map(|g| (g, g * 0x1000, g * 0x1000 + 0x1000)).collect();
+        assert_eq!(changes_since_in(&log, 14, 14), Some(vec![]), "nothing changed");
+        assert_eq!(changes_since_in(&log, 14, 12), Some(vec![(13, 0xd000, 0xe000), (14, 0xe000, 0xf000)]));
+        assert_eq!(changes_since_in(&log, 14, 10), Some(log.iter().copied().collect()), "the oldest kept entry is the next generation");
+        assert_eq!(changes_since_in(&log, 14, 9), None, "the ring no longer reaches back");
+        assert_eq!(changes_since_in(&VecDeque::new(), 5, 3), None, "an empty log after changes");
+        assert_eq!(changes_since_in(&log, 14, 15), None, "a generation from the future");
+    }
+
     /// `vma_bounds` answers as the mapping table does, and a mapping change
     /// empties its per-thread cache.
     #[test]
@@ -4942,6 +5164,23 @@ mod tests {
         let mut f = Vec::new();
         take_written_query(base, base + size, &mut f, 7).unwrap();
         assert_eq!(f, vec![base + 0xB000]);
+        // The arm that starts a hold keeps the pages other callers' takes reset since the tool's last take (`save_ww_arm_noted`), and says
+        // when a query of another caller was lost meanwhile; with no `kept` it drops them as `save_ww_arm` always did.
+        save_ww_arm(true);
+        w(0xC000);
+        take_written_query(base, base + size, &mut Vec::new(), 7).unwrap();
+        let mut kept = Vec::new();
+        assert!(save_ww_arm_noted(true, Some(&mut kept)));
+        assert_eq!(kept, vec![base + 0xC000]);
+        assert!(WW_NOTES.lock().is_empty(), "the notes moved out");
+        w(0xD000);
+        take_written_query(base, base + size, &mut Vec::new(), 7).unwrap();
+        save_gate().failed();
+        let mut lost = Vec::new();
+        assert!(!save_ww_arm_noted(true, Some(&mut lost)), "a lost query is said");
+        assert_eq!(lost, vec![base + 0xD000]);
+        assert!(save_ww_arm_noted(true, None), "said once");
+        save_ww_arm(false);
         unsafe { VirtualFree(base as _, 0, MEM_RELEASE) };
     }
 }

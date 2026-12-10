@@ -72,35 +72,48 @@ pub fn set_dir(base: PathBuf) {
         return;
     }
     let dir = base.join(rdna::SOURCE_HASH);
+    // (A read-only session, `DS_STORE_READONLY` (`storero`): translations are read as before, but
+    // no folder is made, no other translator version's store is removed (two different exes on
+    // one root would delete each other's), no temporary file goes, and `store` writes nothing.)
+    if super::storero::active() {
+        if DIR.set(dir).is_ok() {
+            crate::info!("translation store {}: read-only", rdna::SOURCE_HASH);
+        }
+        return;
+    }
     if std::fs::create_dir_all(&dir).is_err() || DIR.set(dir.clone()).is_err() {
         return;
     }
-    let _ = std::thread::Builder::new().name("trcache-prune".into()).spawn(move || {
-        let mut removed = 0;
-        if let Ok(rd) = std::fs::read_dir(&base) {
-            for e in rd.flatten() {
-                let p = e.path();
-                if p.is_dir() && p != dir && std::fs::remove_dir_all(&p).is_ok() {
-                    removed += 1;
-                }
+    let _ = std::thread::Builder::new().name("trcache-prune".into()).spawn(move || prune(&base, &dir));
+}
+
+/// Removes the stores of other translator versions and the temporary files of writes a run did
+/// not finish; logs the store's size.
+fn prune(base: &std::path::Path, dir: &std::path::Path) {
+    let mut removed = 0;
+    if let Ok(rd) = std::fs::read_dir(base) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() && p != dir && std::fs::remove_dir_all(&p).is_ok() {
+                removed += 1;
             }
         }
-        let (mut n, mut bytes) = (0u64, 0u64);
-        if let Ok(rd) = std::fs::read_dir(&dir) {
-            for e in rd.flatten() {
-                // (A write a run did not finish: its temporary file.)
-                if e.path().extension().is_some_and(|x| x == "tmp") {
-                    let _ = std::fs::remove_file(e.path());
-                    continue;
-                }
-                if let Ok(m) = e.metadata() {
-                    n += 1;
-                    bytes += m.len();
-                }
+    }
+    let (mut n, mut bytes) = (0u64, 0u64);
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            // (A write a run did not finish: its temporary file.)
+            if e.path().extension().is_some_and(|x| x == "tmp") {
+                let _ = std::fs::remove_file(e.path());
+                continue;
+            }
+            if let Ok(m) = e.metadata() {
+                n += 1;
+                bytes += m.len();
             }
         }
-        crate::info!("translation store {}: {n} translations, {} MiB ({removed} stores of other translator versions removed)", rdna::SOURCE_HASH, bytes >> 20);
-    });
+    }
+    crate::info!("translation store {}: {n} translations, {} MiB ({removed} stores of other translator versions removed)", rdna::SOURCE_HASH, bytes >> 20);
 }
 
 fn path(plan_key: u64, spec_hash: u64) -> Option<PathBuf> {
@@ -134,6 +147,10 @@ pub fn load(plan_key: u64, spec_hash: u64) -> Option<Output> {
 /// Keeps `out` as the translation of (`plan_key`, `spec_hash`): deflated and
 /// written by the `trcache-write` thread.
 pub fn store(plan_key: u64, spec_hash: u64, out: &Output) {
+    // (A read-only session keeps the translation in memory only: it is not encoded either.)
+    if super::storero::active() {
+        return;
+    }
     let Some(p) = path(plan_key, spec_hash) else { return };
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
@@ -440,5 +457,56 @@ mod tests {
         assert!(decode(&bad, 0x1234, 0x5678).is_none());
         let z = miniz_oxide::deflate::compress_to_vec(&b, 1);
         assert_eq!(miniz_oxide::inflate::decompress_to_vec(&z).unwrap(), b);
+    }
+}
+
+/// The read-only session's child process (`storero`'s tests).
+#[cfg(test)]
+mod storero_tests {
+    use super::*;
+
+    #[test]
+    fn child() {
+        let Some((ro, root)) = crate::gpu::storero::child() else { return };
+        set_dir(root.join("translations"));
+        let Some(file) = path(1, 2) else { return };
+        // (A miss is a miss in both: the translation is made in memory.)
+        assert!(load(1, 2).is_none());
+        let out = Output {
+            spirv: vec![0x0723_0203, 1, 2],
+            bindings: vec![Binding { binding: 0, kind: BindingKind::SgprData }],
+            params: 0,
+            mrt_mask: 0,
+            param_mask: 0,
+            writes_depth: false,
+            warnings: Vec::new(),
+            sgpr_pc: None,
+            batched: false,
+            masked_skips: 0,
+            lockstep: false,
+            wave_masks: false,
+            sg_waves: false,
+            sg_appends: 0,
+            known_active: 0,
+            unchecked_res: 0,
+            in_mask: 0,
+            bary_gs: None,
+            first_lane: Vec::new(),
+        };
+        store(1, 2, &out);
+        if ro {
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            assert!(!file.exists());
+            assert!(load(1, 2).is_none());
+        } else {
+            let t = std::time::Instant::now();
+            while !file.exists() && t.elapsed() < std::time::Duration::from_secs(10) {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            assert!(file.exists());
+            // (The prune thread: other versions and unfinished writes.)
+            std::thread::sleep(std::time::Duration::from_millis(1000));
+            assert!(load(1, 2).is_some());
+        }
     }
 }

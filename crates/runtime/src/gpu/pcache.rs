@@ -1452,6 +1452,7 @@ mod tests {
     /// place when the offset repeats) come back as decoded fresh.
     #[test]
     fn decode_reuses_the_block() {
+        let _blocks = crate::mem::test_state::PCACHE.lock();
         let block: Vec<u8> = (0..(MIN_BLOCK + 3000)).map(|i| (i * 7 + i / 300) as u8).collect();
         let h = hash64(&block);
         BLOCKS.lock().push((h, std::sync::Arc::new(block.clone())));
@@ -1477,6 +1478,7 @@ mod tests {
     /// `discover` finds it, and stored without it the data comes back whole.
     #[test]
     fn shared_block_round_trip() {
+        let _blocks = crate::mem::test_state::PCACHE.lock();
         // xorshift64 bytes, with a short repeated pattern at the window the
         // search starts from (as the driver's data may hold).
         let mut x = 0x9E37_79B9_7F4A_7C15u64;

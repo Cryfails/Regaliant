@@ -24,10 +24,6 @@ use crate::gpu::vk as gvk;
 use ash::vk;
 use rdna::analysis::{self, ResKind};
 use rdna::translate::{self as tr, MrtSpec, ResSpec, Spec, Stage};
-use std::sync::Mutex;
-
-/// One device test at a time (the queue and the table are shared).
-static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
 /// Work-groups and lanes of the dispatch: 32 x 32 = 1024 invocations over 32 work-groups.
 const GROUPS: u32 = 32;
@@ -394,7 +390,7 @@ const TICKET_INIT: [(usize, u32); 4] = [(8, u32::MAX), (24, 0x7FFF_FFFF), (28, 0
 #[test]
 #[ignore = "needs the device (stage exam)"]
 fn atomics_over_an_imported_window_are_atomic_across_work_groups_and_equal_an_ordinary_buffer() {
-    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = crate::mem::test_state::DEVICE.lock();
     let Some(c) = device() else { return };
     let ticket = ticket_program();
     let cas = cmpswap_program();
@@ -432,7 +428,7 @@ fn atomics_over_an_imported_window_are_atomic_across_work_groups_and_equal_an_or
 #[ignore = "needs the device (stage exam)"]
 fn a_compare_swap_that_does_not_hold_leaves_the_window_unchanged() {
     // Must change nothing: where the compare fails (`tmp != cmp`) the dword keeps its value (ISA: `MEM[ADDR] = (tmp == cmp) ? src : tmp`).
-    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = crate::mem::test_state::DEVICE.lock();
     let Some(c) = device() else { return };
     let mut words = vec![v_mov(4, 9), v_mov(5, 7)];
     words.extend(mubuf("buffer_atomic_cmpswap", 4, None, 8, false));

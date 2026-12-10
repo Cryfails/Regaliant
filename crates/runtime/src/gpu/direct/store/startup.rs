@@ -990,6 +990,11 @@ const LOAD_BATCH: usize = 256;
 
 /// The threads a shared load stages keys on: `DS_LOAD_THREADS`, else the machine's, at most 16.
 pub(in crate::gpu) fn load_threads() -> usize {
+    // (Tests only: the count a test asked for on this thread, so no test sets the process environment for it.)
+    #[cfg(test)]
+    if let Some(threads) = crate::mem::test_state::load_threads() {
+        return threads;
+    }
     std::env::var("DS_LOAD_THREADS").ok().and_then(|v| v.parse().ok())
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()).min(16))
 }
@@ -1696,5 +1701,25 @@ mod tests {
         }
         println!("A7 P3A_FIXTURE pairs={} stages={stages} lowered={lowered} refused={refused}", seen.len());
         assert!(stages > 0);
+    }
+}
+
+#[cfg(test)]
+mod load_thread_seam_tests {
+    use super::load_threads;
+
+    /// A test's own thread count (`test_state::set_load_threads`) is read by this thread only, ends with its guard, and leaves the
+    /// environment alone; without one `load_threads` answers as before.
+    #[test]
+    fn the_load_thread_count_is_per_thread_and_restores() {
+        let env = std::env::var("DS_LOAD_THREADS").ok();
+        let normal = load_threads();
+        {
+            let _one = crate::mem::test_state::set_load_threads(1);
+            assert_eq!(load_threads(), 1);
+            std::thread::spawn(move || assert_eq!(load_threads(), normal)).join().unwrap();
+        }
+        assert_eq!(load_threads(), normal);
+        assert_eq!(std::env::var("DS_LOAD_THREADS").ok(), env, "the environment is untouched");
     }
 }

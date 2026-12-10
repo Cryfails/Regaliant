@@ -24,10 +24,6 @@ use crate::gpu::native_frame::issue::barrier::VkRecorder;
 use crate::gpu::native_frame::issue::seam::fakes::OneRun;
 use crate::gpu::native_frame::issue::seam::HoleSink;
 use crate::gpu::vk as gvk;
-use std::sync::{Mutex, MutexGuard};
-
-/// One device test at a time (the queue and the bindless view registry are shared).
-static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
 /// Where the test arena starts and how far it goes: every base below is inside it.
 const ARENA: u64 = 0x1000_0000;
@@ -46,12 +42,12 @@ impl HoleSink for Sink {
 struct Rig {
     rec: VkRecorder,
     arena: OneRun,
-    _one: MutexGuard<'static, ()>,
+    _one: crate::mem::test_state::GroupGuard,
 }
 
 /// The device and a recorder, or why not.
 fn rig(what: &str) -> Option<Rig> {
-    let one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let one = crate::mem::test_state::DEVICE.lock();
     if let Err(e) = gvk::init() {
         eprintln!("{what} skipped: no Vulkan device ({e})");
         return None;

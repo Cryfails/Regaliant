@@ -1107,6 +1107,8 @@ fn border_io(dst_sel: u32, border: u32) -> StageIo {
 /// DST_SEL, need nothing.
 #[test]
 fn an_opaque_black_border_under_a_swizzled_view_needs_the_border_mapping() {
+    // A device that reads the view's own mapping needs none from the sampler: the report is made up false for this test.
+    let _device = crate::mem::test_state::device_report::set_border_from_image(false);
     const IDENTITY: u32 = 0xfac;
     for compare in [false, true] {
         assert_eq!(border_io(0x1a4, 1).uses_of(1, compare, true).unwrap().border_dst_sel, Some((0x1a4, false)));
@@ -1133,6 +1135,8 @@ fn pair_io(border: u32) -> StageIo {
 /// its entries, and none for an entry with no T#. A border that is not opaque black needs the unmapped sampler alone.
 #[test]
 fn a_sampler_held_per_pair_takes_the_mapping_of_each_use() {
+    // A device that reads the view's own mapping needs none from the sampler: the report is made up false for this test.
+    let _device = crate::mem::test_state::device_report::set_border_from_image(false);
     let io = pair_io(1);
     assert!(io.paired(true, 3) && !io.paired(true, 0) && !io.paired(false, 3));
     // Not a bind row's: every S# border mapping comes from its pair.
@@ -1167,6 +1171,8 @@ fn a_border_mapping_for_an_image_the_device_reads_is_the_named_refusal() {
 /// images that agree, or one image, take the one mapping.
 #[test]
 fn a_fixed_layout_sampler_whose_images_need_different_mappings_is_refused() {
+    // A device that reads the view's own mapping needs none from the sampler: the report is made up false for this test.
+    let _device = crate::mem::test_state::device_report::set_border_from_image(false);
     let mut io = pair_io(1);
     io.pairs.clear();
     io.sample_uses = vec![(0, 3, true, 1), (1, 3, true, 1)];

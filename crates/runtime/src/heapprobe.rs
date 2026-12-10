@@ -2311,6 +2311,15 @@ mod tests {
     /// Serialises the tests that set the process-wide switches (heap, mapped range, ring mode) the hooks and the report read.
     static MODE_LOCK: Mutex<()> = Mutex::new(());
 
+    /// Removes the freed-set entries over `[lo, hi)` when the test ends, also when an assert fails: a later test's block
+    /// can sit at the address of a Vec this test freed, and must not find it still listed as freed.
+    struct FreedRange(u64, u64);
+    impl Drop for FreedRange {
+        fn drop(&mut self) {
+            freed_clear(self.0, self.1);
+        }
+    }
+
     #[test]
     fn the_ring_switch_is_the_address_with_ring() {
         assert_eq!(parse_switch("102097fe00"), Some((0x10_2097_fe00, false)));
@@ -2492,8 +2501,11 @@ mod tests {
     /// node, its words as addresses, its block's header and the chunk-list head, with no allocator record claimed.
     #[test]
     fn the_hookless_walk_answers_from_the_memory_call_trail() {
+        if !crate::mem::test_state::isolated(concat!(module_path!(), "::the_hookless_walk_answers_from_the_memory_call_trail")) {
+            return;
+        }
         let _t = crate::memtrail::TEST_LOCK.lock();
-        let _m = MODE_LOCK.lock();
+        let _m = (MODE_LOCK.lock(), crate::mem::test_state::MEM_BODY.lock());
         crate::memtrail::test_set_on(true);
         let mut mem = vec![0u64; 0x800];
         let base = mem.as_mut_ptr() as u64;
@@ -2546,7 +2558,9 @@ mod tests {
     /// One line per (command, range), the command and the descriptor named, a second identical hit silent, a new command a new line.
     #[test]
     fn a_gpu_write_to_freed_memory_logs_one_line_per_command_and_range() {
+        let _m = (MODE_LOCK.lock(), crate::mem::test_state::MEM_BODY.lock());
         let (lo, hi) = (0x7a00_0000_0000u64, 0x7a00_0001_0000u64);
+        let _freed = FreedRange(lo, hi);
         freed_note(lo, hi, 0x1234, Via::Deleter(9));
         let cmd = Cmd { what: "dispatch", queue: 3, submit: 11, seq: 99, opcode: 0x15, packet: 0x1_2345_6780, number: 4, program: 0xabc };
         CMD.with(|c| c.set(cmd));
@@ -2576,6 +2590,9 @@ mod tests {
     /// The frame-done word's writes: the timeline of every queue at the booking and at the write, the word only.
     #[test]
     fn a_frame_done_word_write_records_the_timeline_of_every_queue() {
+        if !crate::mem::test_state::isolated(concat!(module_path!(), "::a_frame_done_word_write_records_the_timeline_of_every_queue")) {
+            return;
+        }
         let _ = PROGRESS.set(Box::new(|s| 100 + s as u64));
         FDW_ADDR[0].store(0x6b00_0000_0010, Ordering::Relaxed);
         LAST_BATCH[2].fetch_max(55, Ordering::Relaxed);
@@ -2650,10 +2667,11 @@ mod tests {
     /// The hook handlers on made-up registers and a made-up render backend: what each one stores.
     #[test]
     fn the_hooks_store_what_the_diagnosis_names() {
-        let _m = MODE_LOCK.lock();
+        let _m = (MODE_LOCK.lock(), crate::mem::test_state::MEM_BODY.lock());
         let p = PROBE.get_or_init(|| Probe { ev: Ring::new(8, RING), gpu: Ring::new(5, 1 << 10), waits: Ring::new(5, 1 << 8), other: Ring::new(6, 1 << 8), tsc0: tsc(), at0: std::time::Instant::now() });
         let mut mem = vec![0u64; 0x1000];
         let base = mem.as_mut_ptr() as u64;
+        let _freed = FreedRange(base, base + 8 * 0x1000);
         let at = |i: usize| base + 8 * i as u64;
         *TEST_MAPPED.lock() = Some((base, base + 8 * 0x1000));
         let heap = at(0x800);
@@ -2769,10 +2787,13 @@ mod tests {
     /// stores nothing, a header outside the mapping table is NOT_READ, and nothing is queried or logged (the freed set stays empty).
     #[test]
     fn the_ring_hooks_store_one_record_per_event_and_nothing_else() {
-        let _m = MODE_LOCK.lock();
+        let _m = (MODE_LOCK.lock(), crate::mem::test_state::MEM_BODY.lock());
         let rp = RING_PROBE.get_or_init(|| RingProbe { ev: Ring::new(8, 1 << 10), tsc0: tsc(), at0: std::time::Instant::now() });
         let mut mem = vec![0u64; 0x1000];
         let base = mem.as_mut_ptr() as u64;
+        // An earlier test's freed entries over this Vec's address (it was freed, and this Vec can be placed there) are not this test's:
+        // it proves the ring hooks add none of their own, so it starts from a range with none.
+        freed_clear(base, base + 8 * 0x1000);
         let at = |i: usize| base + 8 * i as u64;
         *TEST_MAPPED.lock() = Some((base, base + 8 * 0x1000));
         let heap = at(0x800);
@@ -2909,7 +2930,7 @@ mod tests {
     /// block says the header is not intact.
     #[test]
     fn the_block_below_is_found_by_the_prev_link_and_checked_against_the_header() {
-        let _m = MODE_LOCK.lock();
+        let _m = (MODE_LOCK.lock(), crate::mem::test_state::MEM_BODY.lock());
         let mut mem = vec![0u64; 0x800];
         let base = mem.as_mut_ptr() as u64;
         let put = |mem: &mut Vec<u64>, addr: u64, v: u64| mem[((addr - base) / 8) as usize] = v;
@@ -3006,7 +3027,7 @@ mod tests {
     /// block with a verdict; then at a pc that names no size (the tree-remove helper, rdi the head) the whole tree is walked.
     #[test]
     fn the_report_covers_the_best_fit_search_and_the_tree_helpers_in_ring_mode() {
-        let _m = MODE_LOCK.lock();
+        let _m = (MODE_LOCK.lock(), crate::mem::test_state::MEM_BODY.lock());
         let mut mem = vec![0u64; 0x800];
         let base = mem.as_mut_ptr() as u64;
         let heap = base;
@@ -3060,7 +3081,7 @@ mod tests {
     /// records over its block, its parent's block, the block below it by the prev link and the bad link's parent block.
     #[test]
     fn boot_11_walk_names_walk_6_and_prints_the_records_of_the_four_blocks() {
-        let _m = MODE_LOCK.lock();
+        let _m = (MODE_LOCK.lock(), crate::mem::test_state::MEM_BODY.lock());
         const WALK: [&str; 8] = [
             "walk[0] node 0x1009337810 size 0x7e0 flags 0x0 child0 0x1008a2fd10 child1 0x100abfe910 equal 0x100b5f0110 0x100b5f0110 up 0x102097fe88",
             "walk[1] node 0x100abfe910 size 0x16e0 flags 0x0 child0 0x100b53f310 child1 0x10099dde10 equal 0x100c9e6810 0x10096ae910 up 0x1009337812",

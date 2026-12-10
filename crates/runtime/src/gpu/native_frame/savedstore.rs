@@ -535,6 +535,9 @@ mod tests {
     /// `of_device`), and the marks are off.
     #[test]
     fn the_live_key_spec_is_the_one_the_capture_makes() {
+        if !crate::mem::test_state::isolated(concat!(module_path!(), "::the_live_key_spec_is_the_one_the_capture_makes")) {
+            return;
+        }
         use crate::gpu::native_frame::stagedecode::DeviceFacts;
         assert!(crate::gpu::tune::set("write_marks", 1));
         let live = store_key_facts();
@@ -618,8 +621,8 @@ mod tests {
         // One lowering's cost on one thread, over a twelfth of the programs; the threaded pass above is the whole set.
         let mut few = keys.clone();
         few.compute = keys.compute.iter().copied().step_by(12).collect();
-        // SAFETY of the test process: no other thread reads the variable while this runs.
-        unsafe { std::env::set_var("DS_LOAD_THREADS", "1") };
+        // One load thread for this thread's loads only (the process environment is no test's to set).
+        let _one_thread = crate::mem::test_state::set_load_threads(1);
         let (_one, one) = startup::load_shared_compute(c, &root, &few, false).unwrap();
         let r = &one.records;
         println!(

@@ -3,7 +3,7 @@
 //!
 //! At a flip the gfx reader asks the image store for the surface of the display buffer (`ImageStore::written`: a command of the engine
 //! wrote it). A surface of a format the display conversion knows ([`DisplayLayout`]), of the display's size, under a format word that proves
-//! the transfer (`offscreen::transfer_proven`, an SDR word), is copied with `vkCmdCopyImage` (same format both sides) into the next of
+//! the transfer (`offscreen::transfer_proven_for`: a word of `offscreen::PROVEN_WORDS`, whole, whose layout is the image's), is copied with `vkCmdCopyImage` (same format both sides) into the next of
 //! three present images, left in GENERAL, in the batch the flip closes. The ticket names that image; the worker blits it
 //! (`vk::present::present`, which blits a GENERAL image in place).
 //!
@@ -34,6 +34,14 @@ pub mod name {
     pub const DISPLAY_TRANSFER: &str = super::super::issue::seam::hole::DISPLAY_TRANSFER;
     pub const PRESENT_RING_FAILED: &str = "present_ring_failed";
     pub const PRESENT_NO_COMMAND_BUFFER: &str = "present_no_command_buffer";
+    /// A flip a newer one replaced in the latest-wins mailbox before the worker took it.
+    pub const PRESENT_FLIP_REPLACED: &str = "present_flip_replaced";
+    /// A flip with no display buffer (index -1): nothing is presented, the last picture stays.
+    pub const PRESENT_FLIP_BLANK: &str = "present_flip_blank";
+    /// A flip whose buffer has no width or no height.
+    pub const PRESENT_FLIP_UNSIZED: &str = "present_flip_unsized";
+    /// A flip with a side beyond `present::MAX_SIDE`.
+    pub const PRESENT_FLIP_OVERSIZED: &str = "present_flip_oversized";
 }
 
 /// A present image the flip's batch copied the display buffer into: what the worker blits.
@@ -61,17 +69,40 @@ static RING_FAILED: AtomicU64 = AtomicU64::new(0);
 static NO_CB: AtomicU64 = AtomicU64::new(0);
 
 /// The `NFRAME LIVE` row's present part: copies ticketed, flips shown again (nothing wrote the display surface), refused transfers, the
-/// ring's failures, and the swapchain's own count of flips lost (`present_dropped`).
+/// ring's failures, the swapchain's own count of flips lost (`present_dropped`), and the flips the display does not show by name
+/// (`present_flip_replaced`, `present_flip_blank`, `present_flip_unsized`, `present_flip_oversized`; `present::Lost`).
 pub fn row() -> String {
     let (presented, dropped) = (*super::present::totals())();
     format!(
-        "present_ticketed={} present_not_written={} display_transfer={} present_ring_failed={} present_no_command_buffer={} presented={presented} present_dropped={dropped}",
+        "present_ticketed={} present_not_written={} display_transfer={} present_ring_failed={} present_no_command_buffer={} presented={presented} present_dropped={dropped} {}",
         TICKETED.load(Ordering::Relaxed),
         NOT_WRITTEN.load(Ordering::Relaxed),
         TRANSFER.load(Ordering::Relaxed),
         RING_FAILED.load(Ordering::Relaxed),
-        NO_CB.load(Ordering::Relaxed)
+        NO_CB.load(Ordering::Relaxed),
+        super::present::lost_tokens(super::present::lost_counts())
     )
+}
+
+/// Format words refused `display_transfer` because they are not proven words: (word, flips refused), the first `REFUSED_WORDS_MAX` distinct ones.
+static REFUSED_WORDS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+const REFUSED_WORDS_MAX: usize = 8;
+
+/// A flip under a format word that is not a proven word was refused: counted under its own word, the first time logged by word.
+fn note_refused_word(word: u64) {
+    let mut g = REFUSED_WORDS.lock();
+    if let Some(e) = g.iter_mut().find(|(w, _)| *w == word) {
+        e.1 += 1;
+    } else if g.len() < REFUSED_WORDS_MAX {
+        g.push((word, 1));
+        drop(g);
+        crate::warn!("live present: display format word {word:#018x} is not a proven word (display_transfer): its flips show the last picture");
+    }
+}
+
+/// The refused format words with their flip counts, in the order first seen.
+pub fn refused_words() -> Vec<(u64, u64)> {
+    REFUSED_WORDS.lock().clone()
 }
 
 /// The device calls of the present (a fake in the tests).
@@ -203,9 +234,14 @@ impl Presenter {
             NOT_WRITTEN.fetch_add(1, Ordering::Relaxed);
             return Err(name::PRESENT_NOT_WRITTEN);
         };
-        // A surface written, but its format or size is not the display's, or the format word does not prove the transfer (as `final_copy`).
+        // A surface written, but its format or size is not the display's, or the format word does not prove the transfer (as `final_copy`):
+        // the word must be a proven one (`offscreen::PROVEN_WORDS`, whole) and its layout the image's. A word that is not proven is named
+        // with its own count (`refused_words`), on the refusal path only.
         let fits = (s.extent.width, s.extent.height, s.extent.depth) == (info.width, info.height, 1);
-        if DisplayLayout::of(s.format).is_none() || !fits || !offscreen::transfer_proven(info.pixel_format) || s.aspect != vk::ImageAspectFlags::COLOR {
+        if !offscreen::transfer_proven_for(info.pixel_format, s.format) || !fits || s.aspect != vk::ImageAspectFlags::COLOR {
+            if !offscreen::transfer_proven(info.pixel_format) {
+                note_refused_word(info.pixel_format);
+            }
             TRANSFER.fetch_add(1, Ordering::Relaxed);
             return Err(name::DISPLAY_TRANSFER);
         }
@@ -358,11 +394,13 @@ mod tests {
         let log = Arc::new(Log::default());
         let mut p = Presenter::new(Box::new(Ops(log.clone(), Mutex::new(0))));
         let mut rec = Rec(log.clone(), false);
-        let good = surface(vk::Format::R8G8B8A8_UNORM, 1280, 720);
+        let good = surface(vk::Format::A2B10G10R10_UNORM_PACK32, 1280, 720);
         // The size differs.
         assert_eq!(p.prepare(Some(good), &info(1920, 1080, SDR), &mut rec, &leaf()), Err(name::DISPLAY_TRANSFER));
         // The format is not a display format.
         assert_eq!(p.prepare(Some(surface(vk::Format::R16G16B16A16_SFLOAT, 1280, 720)), &info(1280, 720, SDR), &mut rec, &leaf()), Err(name::DISPLAY_TRANSFER));
+        // A display format of another layout than the word's (the SDR word names A2B10G10R10).
+        assert_eq!(p.prepare(Some(surface(vk::Format::R8G8B8A8_UNORM, 1280, 720)), &info(1280, 720, SDR), &mut rec, &leaf()), Err(name::DISPLAY_TRANSFER));
         // The format word is HDR: the transfer is not proven.
         assert_eq!(p.prepare(Some(good), &info(1280, 720, HDR), &mut rec, &leaf()), Err(name::DISPLAY_TRANSFER));
         assert!(log.0.lock().is_empty(), "nothing is made or recorded for a refusal");
@@ -374,10 +412,10 @@ mod tests {
     fn no_command_buffer_is_named_and_a_size_change_makes_another_ring() {
         let log = Arc::new(Log::default());
         let mut p = Presenter::new(Box::new(Ops(log.clone(), Mutex::new(0))));
-        let s = surface(vk::Format::R8G8B8A8_UNORM, 64, 32);
+        let s = surface(vk::Format::A2B10G10R10_UNORM_PACK32, 64, 32);
         assert_eq!(p.prepare(Some(s), &info(64, 32, SDR), &mut Rec(log.clone(), true), &leaf()), Err(name::PRESENT_NO_COMMAND_BUFFER));
         let a = p.prepare(Some(s), &info(64, 32, SDR), &mut Rec(log.clone(), false), &leaf()).unwrap();
-        let b = p.prepare(Some(surface(vk::Format::R8G8B8A8_UNORM, 128, 32)), &info(128, 32, SDR), &mut Rec(log.clone(), false), &leaf()).unwrap();
+        let b = p.prepare(Some(surface(vk::Format::A2B10G10R10_UNORM_PACK32, 128, 32)), &info(128, 32, SDR), &mut Rec(log.clone(), false), &leaf()).unwrap();
         assert_ne!(a.image, b.image);
         assert_eq!((b.width, b.height), (128, 32));
     }
@@ -390,7 +428,7 @@ mod tests {
         let lf = RenderLeaf::new(Box::new(move |cb| e.0.lock().push(format!("end cb{}", cb.as_raw()))));
         lf.begin(vk::CommandBuffer::from_raw(77));
         let mut p = Presenter::new(Box::new(Ops(log.clone(), Mutex::new(0))));
-        p.prepare(Some(surface(vk::Format::R8G8B8A8_UNORM, 8, 8)), &info(8, 8, SDR), &mut Rec(log.clone(), false), &lf).unwrap();
+        p.prepare(Some(surface(vk::Format::A2B10G10R10_UNORM_PACK32, 8, 8)), &info(8, 8, SDR), &mut Rec(log.clone(), false), &lf).unwrap();
         assert_eq!(*ended.0.lock(), vec!["end cb77".to_string()]);
         assert!(!lf.is_open(vk::CommandBuffer::from_raw(77)));
     }
@@ -402,5 +440,44 @@ mod tests {
         assert_eq!(nshot_due(), None);
         assert_eq!(nshot_due(), Some(PathBuf::from("x.png")));
         assert_eq!(nshot_due(), None);
+    }
+
+    #[test]
+    fn only_the_proven_display_word_passes_every_other_word_is_display_transfer() {
+        let log = Arc::new(Log::default());
+        let mut p = Presenter::new(Box::new(Ops(log.clone(), Mutex::new(0))));
+        let mut rec = Rec(log.clone(), false);
+        let s = surface(vk::Format::A2B10G10R10_UNORM_PACK32, 1280, 720);
+        // The made-up words are this test's own (the refused-word list is process-wide and the tests run side by side).
+        let low_part = 0x8100_0000_2200_0001u64; // the SDR word with another low part: its colour space bits are zero, it is not proven
+        let other_low = 0x8100_0000_2300_0000u64;
+        let other_high = 0x8000_0000_2200_0000u64;
+        let zero = 0u64;
+        for word in [HDR, low_part, other_low, other_high, zero, u64::MAX] {
+            assert_eq!(p.prepare(Some(s), &info(1280, 720, word), &mut rec, &leaf()), Err(name::DISPLAY_TRANSFER), "{word:#018x}");
+            assert!(!offscreen::transfer_proven(word), "{word:#018x}");
+        }
+        assert!(log.0.lock().is_empty(), "nothing is made or recorded for a refusal");
+        // Each refused word is named with its own count: twice for the low-part word, once for the others.
+        assert_eq!(p.prepare(Some(s), &info(1280, 720, low_part), &mut rec, &leaf()), Err(name::DISPLAY_TRANSFER));
+        let seen = refused_words();
+        let count = |w: u64| seen.iter().find(|(x, _)| *x == w).map(|(_, n)| *n);
+        assert_eq!(count(low_part), Some(2));
+        assert!(seen.len() <= REFUSED_WORDS_MAX);
+        assert!(!seen.iter().any(|(w, _)| *w == SDR), "the proven word is never on the refused list");
+        // The proven word over the image of its own layout is copied; and over a layout the word does not name it is not.
+        assert!(p.prepare(Some(s), &info(1280, 720, SDR), &mut rec, &leaf()).is_ok());
+        assert_eq!(p.prepare(Some(surface(vk::Format::B8G8R8A8_UNORM, 1280, 720)), &info(1280, 720, SDR), &mut rec, &leaf()), Err(name::DISPLAY_TRANSFER));
+        assert_eq!(count(SDR), None);
+    }
+
+    #[test]
+    fn the_row_names_each_lost_flip_after_the_swapchain_count_in_order() {
+        let row = row();
+        let names: Vec<&str> = row.split(' ').map(|t| t.split('=').next().unwrap()).collect();
+        let tail = ["present_dropped", name::PRESENT_FLIP_REPLACED, name::PRESENT_FLIP_BLANK, name::PRESENT_FLIP_UNSIZED, name::PRESENT_FLIP_OVERSIZED];
+        assert_eq!(&names[names.len() - 5..], &tail, "{row}");
+        assert_eq!(&names[..6], ["present_ticketed", "present_not_written", "display_transfer", "present_ring_failed", "present_no_command_buffer", "presented"], "the earlier tokens keep their place: {row}");
+        assert!(row.split(' ').all(|t| t.split_once('=').is_some_and(|(_, v)| v.parse::<u64>().is_ok())), "{row}");
     }
 }

@@ -83,10 +83,9 @@ fn run(mailbox: Arc<Mailbox>) {
     };
     vk::present::TIMED.store(true, std::sync::atomic::Ordering::Relaxed);
     while let Some(flip) = mailbox.take() {
-        if !flip.sized() {
-            present::note_dropped();
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| crate::warn!("native frame: flip {} has display size {}x{}: not presented", flip.ordinal, flip.width, flip.height));
+        // A flip with no display size to show (blank, unsized, oversized) is named, counted and logged once per kind; nothing is presented
+        // for it, so the last picture stays (D200). One relaxed add on this thread.
+        if present::refuse_unshowable(&flip) {
             continue;
         }
         // L4: a flip the live engine copied the display buffer for shows that native image; a flip it made no picture for (nothing wrote the

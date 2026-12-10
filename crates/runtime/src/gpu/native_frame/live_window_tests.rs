@@ -483,12 +483,13 @@ fn the_not_coherent_refusal_keeps_its_name_from_the_device_import_to_the_window_
     assert_eq!(name::IMPORT_NOT_COHERENT, "import_not_coherent");
     assert_eq!(IMPORT_NOT_COHERENT, name::IMPORT_NOT_COHERENT, "the rule's name is the scorer's name");
     let vk = include_str!("../vk/mod.rs");
-    let live = include_str!("live.rs");
+    // The window book (the `VkWindows` import and its name mapping) lives in winhost.rs since the host seam (piece ex2livewinsea).
+    let book = include_str!("winhost.rs");
     // The import asks the pure rule (tested below over made-up reports) for its type and passes its refusal text on.
     assert!(vk.contains("import_type::import_memory_type(&self.mem_props, bits, coherent_only)"), "the import calls the pure rule");
     assert!(vk.contains("return Err(refusal.text(bits));"), "the refusal's text is the rule's");
     // The window book keeps that name apart from the other import failures.
-    assert!(live.contains("if e == name::IMPORT_NOT_COHERENT { name::IMPORT_NOT_COHERENT } else { name::IMPORT_FAILED }"));
+    assert!(book.contains("if e == name::IMPORT_NOT_COHERENT { name::IMPORT_NOT_COHERENT } else { name::IMPORT_FAILED }"));
     // And no device id, vendor or driver decides it: the import code names none.
     let import = &vk[vk.find("fn import_host_mode").unwrap()..];
     let import = &import[..import.find("pub fn bar_buffer").unwrap()];

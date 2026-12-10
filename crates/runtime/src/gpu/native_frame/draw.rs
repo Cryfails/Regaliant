@@ -3737,6 +3737,8 @@ impl DrawLane {
                 if recorded != Recorded::Split && super::drawstate::depth_bias(regs, targets::ctx(regs, 0x28814), false, tgt.depth.map(|d| d.format)).is_ok_and(|b| b.2) {
                     notes.push(super::drawstate::refusal::DEPTH_BIAS_FACES);
                 }
+                // The colour write conversion bits against the card's own Vulkan conversion (`targets::conversion_holes`): drawn, with the named hole.
+                targets::conversion_holes(regs, &tgt, &mut notes);
                 Ok(Drawn { area: if notes.is_empty() { None } else { area_of(regs, &tgt, &facts, sel, indexed) }, notes })
             }
         }

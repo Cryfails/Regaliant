@@ -444,7 +444,9 @@ fn a_pointer_with_bits_63_to_48_set_is_no_address() {
     // A V# in the pair: base 0x14_f0a0_5390 and stride 4 in bits 61:48 reads as 0x4_0014_f0a0_5390.
     let why = pointer_address(0x4_0014_f0a0_5390).err().expect("refused");
     assert_eq!((why.verdict, why.addr), ("pointer_bits_63_48_undefined", Some(0x4_0014_f0a0_5390)));
-    assert!(pointer_address(1 << 48).is_err() && pointer_address(u64::MAX).is_err());
+    assert!(pointer_address(1 << 48).is_err() && pointer_address(0xFFFF_0000_0000_0000).is_err());
+    // The canonical form (bits 63:48 all set with bit 47 set) is the address in bits 47:0.
+    assert_eq!(pointer_address(0xFFFF_8000_0000_1000).ok(), Some(0x8000_0000_1000));
 }
 
 

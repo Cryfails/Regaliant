@@ -75,6 +75,7 @@ pub use mem::NGG_WAVE_INFO;
 pub mod native;
 pub mod semantic;
 mod waveor;
+mod wlane;
 
 use crate::analysis::{Plan, ResKind};
 use crate::{Enc, Inst};

@@ -1,0 +1,501 @@
+//! The live engine's GPU refusal ring.
+//!
+//! A command whose descriptors or arguments a shader wrote, or whose image table the CPU could not fill, is recorded with the descriptor
+//! resolver (`resolve.rs`) and the program's own refusal sites: both append to the refusal ring (`ring.rs`, `Ctx::ring`) what they refuse
+//! (`desc_gpu_unmapped`, `image_table_entry`, `indirect_groups_over_limit`, ...), and a command without one is refused by name
+//! (`desc_gpu_resolver_no_ring`, `ring_unavailable`). A replay has one ring a frame, reset in the stream at the frame's start and read
+//! after the frame's final fence. A live engine has no frame boundary the queues share, and a ring one queue reset in its stream could be
+//! read while another queue still appends to it. Here the ring is **host-managed, per flip**:
+//!
+//! * A small pool of rings (`RINGS`) in host-visible, coherent memory, each with its own gate buffer (`ring::Gates`, host-visible too, zeroed by
+//!   the host). One ring is current; every consumer call of every queue takes it (`LiveShared::arm`) and records its address in its push
+//!   constants, so shaders of all queues append to it with one atomic add (Vulkan, atomics on a buffer's device address; the ring's header
+//!   holds its own capacity, so no shader changes with its size).
+//! * The gfx queue's flip ends an epoch (`Epochs`): the current ring is retired, tagged with the epoch that ended, and the next free ring
+//!   becomes current (a host swap, no device command, nothing recorded in any stream). A ring is read and recycled only when the epoch's
+//!   bookkeeping says it is complete: every queue has finished all it had recorded when the next epoch ended, and no consumer call that
+//!   began before that is still running (`Epochs::end_quiet`), the same rule that frees a bindless slot. Its bytes are then read (host
+//!   reads of memory the device finished with; the batch ended in a host barrier, `submit::device::set_host_barrier`), named holes, and the
+//!   header and the gate blocks the epoch took are zeroed by the host.
+//! * No free ring (every other one waits for its epoch): the current ring stays current. It is never reset under a user: its count goes on
+//!   growing, a full ring names `ring_overflow`, and the pool's miss is counted (`pool_empty`).
+//!
+//! Cost per flip: one write lock, a pointer swap, and for each ring that completed: a read of its header (16 bytes), of its entries when
+//! it has any, and a host write of the gate blocks the epoch took (32 bytes each: a draw takes two, a dispatch one). Cost per consumer call: a
+//! read lock and two reference-count increments. Nothing per draw or dispatch on the device: the ring and the gates are written only by a
+//! shader that refuses something.
+
+use super::issue::seam::Hole;
+use super::ring::{Gates, Notes, ENTRY_BYTES, GATE_BYTES, HEADER_BYTES, holes_from_bytes_with};
+use ash::vk;
+use parking_lot::{Mutex, RwLock};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Rings in the pool: the current one, those waiting for their epoch (one or two with the queues keeping up), and room for the queues to lag.
+pub const RINGS: usize = 6;
+/// Entries a live ring holds (32 bytes each). A ring that fills names `ring_overflow` with the count of refusals that asked for a slot.
+pub const CAP: u32 = 1 << 13;
+/// Gate blocks of a live ring (`ring::GATE_BYTES` each): a draw takes two, a dispatch one; a command past them is ungated, as in a frame that
+/// outgrew its zeroed blocks, and counted (`gates_missed`).
+pub const GATE_BLOCKS: u32 = 1 << 16;
+
+/// What a consumer call carries of the current ring: the address shaders append at, the command gates, the notes for image tables.
+#[derive(Clone)]
+pub struct RingRef {
+    pub addr: u64,
+    pub gates: Gates,
+    pub notes: Notes,
+}
+
+/// One ring's memory: what the pool needs of it (a fake in a test, `HostRing` on the device).
+pub trait RingMem: Send {
+    /// The ring's device address (never 0).
+    fn address(&self) -> u64;
+    fn gates(&self) -> Gates;
+    fn notes(&self) -> Notes;
+    /// The header and the entries the shaders took, as `ring::holes_from_bytes_with` reads them. Only when no device work uses the ring.
+    fn bytes(&self) -> Vec<u8>;
+    /// The ring is empty again: the header starts over and the gate blocks that were handed out are zeroed. Only when no device work uses it.
+    fn recycle(&mut self);
+}
+
+/// Counters of the pool, printed on the status row.
+#[derive(Default)]
+struct Stats {
+    rotations: AtomicU64,
+    pool_empty: AtomicU64,
+    drained: AtomicU64,
+    entries: AtomicU64,
+    holes: AtomicU64,
+    gates_taken: AtomicU64,
+    gates_missed: AtomicU64,
+    recycle_us: AtomicU64,
+}
+
+struct Pool {
+    active: Box<dyn RingMem>,
+    /// Retired rings with the epoch that ended when they were retired, oldest first.
+    retired: VecDeque<(Box<dyn RingMem>, u64)>,
+    free: Vec<Box<dyn RingMem>>,
+}
+
+/// The pool of refusal rings of a live engine.
+pub struct LiveRings {
+    cur: RwLock<RingRef>,
+    pool: Mutex<Pool>,
+    stats: Stats,
+}
+
+impl LiveRings {
+    /// The first ring is current. None: no ring was given.
+    pub fn new(rings: Vec<Box<dyn RingMem>>) -> Option<LiveRings> {
+        let mut it = rings.into_iter();
+        let active = it.next()?;
+        let cur = RingRef { addr: active.address(), gates: active.gates(), notes: active.notes() };
+        // (The rings go out in the order they were given: `free` is taken from its end.)
+        let mut free: Vec<Box<dyn RingMem>> = it.collect();
+        free.reverse();
+        Some(LiveRings { cur: RwLock::new(cur), pool: Mutex::new(Pool { active, retired: VecDeque::new(), free }), stats: Stats::default() })
+    }
+
+    /// The ring a consumer call that begins now records with.
+    #[inline]
+    pub fn current(&self) -> RingRef {
+        self.cur.read().clone()
+    }
+
+    /// The gfx flip ended epoch `ended`: the current ring is retired under it and the next free ring is current. No free ring: nothing changes.
+    pub fn rotate(&self, ended: u64) {
+        let mut p = self.pool.lock();
+        let Some(next) = p.free.pop() else {
+            self.stats.pool_empty.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let now = RingRef { addr: next.address(), gates: next.gates(), notes: next.notes() };
+        let old = std::mem::replace(&mut p.active, next);
+        p.retired.push_back((old, ended));
+        // (Swapped under the pool's lock: two rotations cannot cross. A call that read the old ring just before records with it, and the
+        // epoch's own rule keeps the old ring unread until such a call is done.)
+        *self.cur.write() = now;
+        self.stats.rotations.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Every epoch up to `complete` is complete: the rings retired under them are read, recycled and given back. Returns the holes they named,
+    /// oldest ring first.
+    pub fn drain(&self, complete: u64) -> Vec<Hole> {
+        let mut out = Vec::new();
+        let mut p = self.pool.lock();
+        while p.retired.front().is_some_and(|(_, e)| *e <= complete) {
+            let (mut ring, _) = p.retired.pop_front().expect("checked");
+            let bytes = ring.bytes();
+            let count = u32::from_le_bytes(bytes[..4].try_into().expect("16 bytes of header"));
+            let gates = ring.gates();
+            self.stats.gates_taken.fetch_add(u64::from(gates.taken()), Ordering::Relaxed);
+            self.stats.gates_missed.fetch_add(u64::from(gates.missed()), Ordering::Relaxed);
+            let holes = holes_from_bytes_with(&bytes, &ring.notes().take());
+            self.stats.entries.fetch_add(u64::from(count), Ordering::Relaxed);
+            self.stats.holes.fetch_add(holes.len() as u64, Ordering::Relaxed);
+            out.extend(holes);
+            let t = std::time::Instant::now();
+            ring.recycle();
+            self.stats.recycle_us.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+            self.stats.drained.fetch_add(1, Ordering::Relaxed);
+            p.free.push(ring);
+        }
+        out
+    }
+
+    /// The status row's part: rotations, rings read, entries and holes they held, rotations that found no free ring, gate blocks handed out
+    /// and commands that got none, the host time spent zeroing.
+    pub fn row(&self) -> String {
+        let s = &self.stats;
+        let (retired, free) = {
+            let p = self.pool.lock();
+            (p.retired.len(), p.free.len())
+        };
+        format!(
+            "live_rings rotations={} drained={} entries={} holes={} pool_empty={} waiting={retired} free={free} gates_taken={} gates_missed={} recycle_ms={}",
+            s.rotations.load(Ordering::Relaxed),
+            s.drained.load(Ordering::Relaxed),
+            s.entries.load(Ordering::Relaxed),
+            s.holes.load(Ordering::Relaxed),
+            s.pool_empty.load(Ordering::Relaxed),
+            s.gates_taken.load(Ordering::Relaxed),
+            s.gates_missed.load(Ordering::Relaxed),
+            s.recycle_us.load(Ordering::Relaxed) / 1000
+        )
+    }
+}
+
+/// The bytes of a ring as `ring::holes_from_bytes_with` reads them: the header, then the entries the shaders took (a count past the
+/// capacity reads as the capacity; the reader names the overflow).
+fn read_bytes(ptr: *const u8, cap: u32) -> Vec<u8> {
+    let mut v = vec![0u8; HEADER_BYTES];
+    // SAFETY: `ptr` is the start of a mapped ring of `HEADER_BYTES + cap * ENTRY_BYTES` bytes; the caller holds no device work over it.
+    unsafe { std::ptr::copy_nonoverlapping(ptr, v.as_mut_ptr(), HEADER_BYTES) };
+    let count = u32::from_le_bytes(v[0..4].try_into().expect("4 bytes"));
+    let used = count.min(cap) as usize;
+    v.resize(HEADER_BYTES + used * ENTRY_BYTES, 0);
+    // SAFETY: as above; `used` entries lie inside the ring.
+    unsafe { std::ptr::copy_nonoverlapping(ptr.add(HEADER_BYTES), v.as_mut_ptr().add(HEADER_BYTES), used * ENTRY_BYTES) };
+    v
+}
+
+/// A ring and its gate buffer in host-visible, coherent system memory, mapped for good.
+pub struct HostRing {
+    ring: (vk::Buffer, vk::DeviceMemory),
+    ptr: *mut u8,
+    addr: u64,
+    gate: (vk::Buffer, vk::DeviceMemory),
+    gate_ptr: *mut u8,
+    gates: Gates,
+    notes: Notes,
+    cap: u32,
+    /// How many times this ring started over (the header's `frame`).
+    frame: u32,
+}
+
+// SAFETY: the mapped pointers are the ring's own memory, touched by the pool (under its lock) and by shaders.
+unsafe impl Send for HostRing {}
+
+impl HostRing {
+    /// A ring of `cap` entries and a gate buffer of `gate_blocks` blocks. Err: no memory, or a device that gives no buffer an address (then
+    /// there is no ring, and a command that needs one is refused by name as before).
+    pub fn create(cap: u32, gate_blocks: u32) -> Result<HostRing, String> {
+        let c = crate::gpu::vk::ctx();
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST;
+        let bytes = (HEADER_BYTES + cap as usize * ENTRY_BYTES) as u64;
+        let (rb, rm, rp) = c.host_buffer(bytes, usage)?;
+        let free_ring = |b: vk::Buffer, m: vk::DeviceMemory| unsafe {
+            c.device.destroy_buffer(b, None);
+            c.device.free_memory(m, None);
+        };
+        let addr = c.buffer_address(rb);
+        if addr == 0 {
+            free_ring(rb, rm);
+            return Err("the device gives no buffer an address".into());
+        }
+        let gbytes = u64::from(gate_blocks) * GATE_BYTES;
+        let (gb, gm, gp) = match c.host_buffer(gbytes, usage) {
+            Ok(g) => g,
+            Err(e) => {
+                free_ring(rb, rm);
+                return Err(e);
+            }
+        };
+        let gaddr = c.buffer_address(gb);
+        if gaddr == 0 {
+            free_ring(rb, rm);
+            free_ring(gb, gm);
+            return Err("the device gives no buffer an address".into());
+        }
+        // SAFETY: both buffers are mapped for their whole size and nothing uses them yet.
+        unsafe {
+            std::ptr::write_bytes(rp, 0, bytes as usize);
+            std::ptr::write_bytes(gp, 0, gbytes as usize);
+        }
+        let mut r = HostRing { ring: (rb, rm), ptr: rp, addr, gate: (gb, gm), gate_ptr: gp, gates: Gates::over(gaddr, gate_blocks), notes: Notes::default(), cap, frame: 0 };
+        r.write_header();
+        Ok(r)
+    }
+
+    fn write_header(&mut self) {
+        let mut h = [0u8; HEADER_BYTES];
+        h[4..8].copy_from_slice(&self.cap.to_le_bytes());
+        h[12..16].copy_from_slice(&self.frame.to_le_bytes());
+        self.frame = self.frame.wrapping_add(1);
+        // SAFETY: the header is the first 16 bytes of the mapped ring.
+        unsafe { std::ptr::copy_nonoverlapping(h.as_ptr(), self.ptr, HEADER_BYTES) };
+    }
+}
+
+impl RingMem for HostRing {
+    fn address(&self) -> u64 {
+        self.addr
+    }
+
+    fn gates(&self) -> Gates {
+        self.gates.clone()
+    }
+
+    fn notes(&self) -> Notes {
+        self.notes.clone()
+    }
+
+    fn bytes(&self) -> Vec<u8> {
+        read_bytes(self.ptr, self.cap)
+    }
+
+    fn recycle(&mut self) {
+        // (Only the blocks that were handed out can hold a refusal's mark: zeroed, then handed out again.)
+        let used = u64::from(self.gates.taken());
+        // SAFETY: the blocks `taken` counts lie inside the gate buffer, and no device work uses the ring (the pool's rule).
+        unsafe { std::ptr::write_bytes(self.gate_ptr, 0, (used * GATE_BYTES) as usize) };
+        self.gates.rearm();
+        self.write_header();
+    }
+}
+
+impl Drop for HostRing {
+    fn drop(&mut self) {
+        let c = crate::gpu::vk::ctx();
+        unsafe {
+            c.device.destroy_buffer(self.ring.0, None);
+            c.device.free_memory(self.ring.1, None);
+            c.device.destroy_buffer(self.gate.0, None);
+            c.device.free_memory(self.gate.1, None);
+        }
+    }
+}
+
+/// The pool a live engine runs with: `RINGS` host rings. None (and the reason, for the log): the device gives them no address or no memory.
+pub fn host_rings() -> Result<LiveRings, String> {
+    let mut v: Vec<Box<dyn RingMem>> = Vec::with_capacity(RINGS);
+    for _ in 0..RINGS {
+        v.push(Box::new(HostRing::create(CAP, GATE_BLOCKS)?));
+    }
+    LiveRings::new(v).ok_or_else(|| "no ring".to_string())
+}
+
+/// A ring in plain memory for the tests of this file and of the live host's.
+#[cfg(test)]
+pub mod tests_support {
+    use super::*;
+    use super::super::ring::KIND_HOLE;
+    use std::sync::Arc;
+
+    /// A ring in plain memory: the bytes a shader would have left, a fake address, and a record of the recycles.
+    pub struct FakeRing {
+        addr: u64,
+        mem: Arc<Mutex<Vec<u8>>>,
+        gates: Gates,
+        notes: Notes,
+        recycles: Arc<AtomicU64>,
+    }
+
+    impl FakeRing {
+        pub fn new(addr: u64) -> FakeRing {
+            let mut m = vec![0u8; HEADER_BYTES];
+            m[4..8].copy_from_slice(&8u32.to_le_bytes());
+            FakeRing { addr, mem: Arc::new(Mutex::new(m)), gates: Gates::over(addr + 0x1000, 16), notes: Notes::default(), recycles: Arc::new(AtomicU64::new(0)) }
+        }
+
+        /// The ring's bytes, shared (a test seeds and reads them).
+        pub fn mem(&self) -> Arc<Mutex<Vec<u8>>> {
+            self.mem.clone()
+        }
+
+        /// How many times the ring was recycled.
+        pub fn recycles(&self) -> Arc<AtomicU64> {
+            self.recycles.clone()
+        }
+
+        /// What a refusing shader leaves: one HOLE entry of `code` for command `seq` of queue `queue`, at `addr`.
+        pub fn refuse(&self, seq: u32, code: u32, queue: u32, addr: u64) {
+            let mut m = self.mem.lock();
+            let count = u32::from_le_bytes(m[0..4].try_into().unwrap());
+            m[0..4].copy_from_slice(&(count + 1).to_le_bytes());
+            let mut e = vec![0u8; ENTRY_BYTES];
+            e[0..4].copy_from_slice(&seq.to_le_bytes());
+            e[4..8].copy_from_slice(&code.to_le_bytes());
+            e[8..16].copy_from_slice(&addr.to_le_bytes());
+            e[16..20].copy_from_slice(&queue.to_le_bytes());
+            e[20..24].copy_from_slice(&KIND_HOLE.to_le_bytes());
+            m.extend(e);
+        }
+    }
+
+    impl RingMem for FakeRing {
+        fn address(&self) -> u64 {
+            self.addr
+        }
+        fn gates(&self) -> Gates {
+            self.gates.clone()
+        }
+        fn notes(&self) -> Notes {
+            self.notes.clone()
+        }
+        fn bytes(&self) -> Vec<u8> {
+            self.mem.lock().clone()
+        }
+        fn recycle(&mut self) {
+            self.recycles.fetch_add(1, Ordering::SeqCst);
+            let mut m = self.mem.lock();
+            m.truncate(HEADER_BYTES);
+            m[0..4].copy_from_slice(&0u32.to_le_bytes());
+            self.gates.rearm();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tests_support::FakeRing;
+    use super::*;
+    use super::super::ring::{CODE_DESC_GPU_UNMAPPED, KIND_HOLE};
+    use std::sync::atomic::AtomicU64;
+    use std::sync::Arc;
+
+    fn pool(n: usize) -> (LiveRings, Arc<AtomicU64>) {
+        let rings: Vec<FakeRing> = (0..n).map(|i| FakeRing::new(0x10_0000 * (i as u64 + 1))).collect();
+        let recycles = rings[0].recycles();
+        (LiveRings::new(rings.into_iter().map(|r| Box::new(r) as Box<dyn RingMem>).collect()).unwrap(), recycles)
+    }
+
+    #[test]
+    fn a_pool_with_no_ring_is_none() {
+        assert!(LiveRings::new(Vec::new()).is_none());
+    }
+
+    #[test]
+    fn a_rotation_gives_the_next_ring_and_a_completed_epoch_reads_the_retired_one_once_names_the_hole_and_recycles_it() {
+        let a = FakeRing::new(0x77_0000);
+        let recycles = a.recycles();
+        // A resolver refusal of command 7 of queue 5 lands in the first ring while it is current.
+        a.refuse(7, CODE_DESC_GPU_UNMAPPED, 5, 0x1_2345_6780);
+        let p = LiveRings::new(vec![Box::new(a), Box::new(FakeRing::new(0x88_0000))]).unwrap();
+        assert_eq!(p.current().addr, 0x77_0000);
+        p.rotate(3);
+        assert_eq!(p.current().addr, 0x88_0000, "the next call records with the other ring");
+        // Epoch 2 completes (an older one): the ring retired under epoch 3 is not read.
+        assert!(p.drain(2).is_empty());
+        assert_eq!(recycles.load(Ordering::SeqCst), 0);
+        let holes = p.drain(3);
+        assert_eq!(holes.len(), 1, "{holes:?}");
+        assert_eq!(holes[0].name, "desc_gpu_unmapped");
+        assert_eq!(holes[0].addr, 0x1_2345_6780);
+        assert_eq!(holes[0].at.map(|a| (a.queue, a.seq)), Some((5, 7)));
+        assert_eq!(recycles.load(Ordering::SeqCst), 1);
+        // Read once: a second drain finds nothing, and the ring is free to take the next epoch.
+        assert!(p.drain(10).is_empty());
+        p.rotate(4);
+        assert_eq!(p.current().addr, 0x77_0000, "the recycled ring is current again");
+        assert!(p.row().contains("rotations=2 drained=1 entries=1 holes=1 pool_empty=0"), "{}", p.row());
+    }
+
+    #[test]
+    fn with_no_free_ring_the_current_one_stays_and_the_miss_is_counted() {
+        let (p, recycles) = pool(1);
+        let a = p.current().addr;
+        p.rotate(0);
+        p.rotate(1);
+        assert_eq!(p.current().addr, a, "never reset under a user");
+        assert!(p.drain(5).is_empty());
+        assert_eq!(recycles.load(Ordering::SeqCst), 0);
+        assert!(p.row().contains("rotations=0") && p.row().contains("pool_empty=2"), "{}", p.row());
+    }
+
+    #[test]
+    fn the_gates_of_a_ring_are_handed_out_until_they_are_used_and_start_over_when_it_is_recycled() {
+        let mut r = FakeRing::new(0x10_0000);
+        let g = r.gates();
+        assert_eq!(g.take(2), 0x10_0000 + 0x1000);
+        assert_eq!(g.take(1), 0x10_0000 + 0x1000 + 2 * GATE_BYTES);
+        assert_eq!(g.taken(), 3);
+        // Past the 16 blocks: no block, counted.
+        assert_eq!(g.take(14), 0);
+        assert_eq!((g.taken(), g.missed()), (16, 1));
+        r.recycle();
+        assert_eq!((g.taken(), g.missed()), (0, 0));
+        assert_eq!(g.take(2), 0x10_0000 + 0x1000);
+    }
+
+    #[test]
+    fn a_ring_that_filled_names_the_overflow() {
+        let a = FakeRing::new(0x10_0000);
+        // The header says 20 refusals asked for a slot; the ring holds 8 and the first lane that found it full left its command's number plus one.
+        {
+            let mem = a.mem();
+            let mut m = mem.lock();
+            m[0..4].copy_from_slice(&20u32.to_le_bytes());
+            m[8..12].copy_from_slice(&9u32.to_le_bytes());
+            for _ in 0..8 {
+                m.extend(vec![0u8; ENTRY_BYTES]);
+            }
+        }
+        let p = LiveRings::new(vec![Box::new(a), Box::new(FakeRing::new(0x20_0000))]).unwrap();
+        p.rotate(0);
+        let names: Vec<String> = p.drain(0).into_iter().map(|h| h.name).collect();
+        assert!(names.contains(&"ring_overflow".to_string()), "{names:?}");
+    }
+
+    /// Needs a device: `cargo test ... a_host_ring_on_the_device -- --ignored`. The real memory of a ring: made, its header holds its capacity,
+    /// its gates are handed out from the gate buffer's address, a refusal written into the mapped bytes is read back by the pool, and the
+    /// ring starts over with a zeroed gate block.
+    #[test]
+    #[ignore]
+    fn a_host_ring_on_the_device() {
+        crate::gpu::vk::init().unwrap();
+        let mut r = HostRing::create(16, 64).unwrap();
+        assert_ne!(r.address(), 0);
+        let b = r.bytes();
+        assert_eq!((u32::from_le_bytes(b[0..4].try_into().unwrap()), u32::from_le_bytes(b[4..8].try_into().unwrap())), (0, 16));
+        let g = r.gates();
+        let first = g.take(2);
+        assert_ne!(first, 0);
+        assert_eq!(g.take(2), first + 2 * GATE_BYTES);
+        // A shader's append, written by the host: the count, then the entry.
+        unsafe {
+            let h = r.ptr as *mut u32;
+            h.write(1);
+            let e = r.ptr.add(HEADER_BYTES) as *mut u32;
+            e.write(9);
+            e.add(1).write(CODE_DESC_GPU_UNMAPPED);
+            (e.add(2) as *mut u64).write(0xabc000);
+            e.add(4).write(3);
+            e.add(5).write(KIND_HOLE);
+            // A gate a shader marked.
+            (r.gate_ptr as *mut u32).write(1);
+        }
+        let holes = holes_from_bytes_with(&r.bytes(), &[]);
+        assert_eq!(holes.len(), 1);
+        assert_eq!(holes[0].name, "desc_gpu_unmapped");
+        r.recycle();
+        assert_eq!(unsafe { (r.gate_ptr as *const u32).read() }, 0, "the handed-out gate block is zero again");
+        assert_eq!(g.taken(), 0);
+        let b = r.bytes();
+        assert_eq!(b.len(), HEADER_BYTES, "no entry");
+        let _ = vk::Buffer::null();
+    }
+}

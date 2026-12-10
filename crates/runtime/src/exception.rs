@@ -1150,19 +1150,97 @@ const CONTEXT_DEBUG_REGISTERS_AMD64: u32 = 0x0010_0010;
 fn watch_env_init() {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
+        // `DS_HEAP_WATCH` (research): takes the slots from 0; `DS_WATCH` and the gate-word watch share them and are ignored while it is on.
+        let heap_watch = crate::heapwatch::init_from_env();
         let a = std::env::var("DS_WATCH").ok().and_then(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()).unwrap_or(0) & !7;
-        if a != 0 {
+        if a != 0 && heap_watch {
+            crate::warn!("watch: DS_WATCH {a:#x} ignored while DS_HEAP_WATCH is on (they share the debug registers)");
+        } else if a != 0 {
             let rw = if std::env::var("DS_WATCH_RW").ok().as_deref() == Some("1") { 3 } else { 1 };
             SLOT_MODE[0].store(rw | (2 << 4), Ordering::SeqCst);
             SLOT_ADDR[0].store(a, Ordering::SeqCst);
         }
         // (`DS_GATE_INST` bit 1, test instrument inst3: the gate word's writes, slot 3, guest threads.)
         let g = crate::ginst::boot_watch();
-        if g != 0 {
+        if g != 0 && heap_watch {
+            crate::warn!("watch: the gate word's watch {g:#x} ignored while DS_HEAP_WATCH is on (they share the debug registers)");
+        } else if g != 0 {
             SLOT_MODE[3].store(1 | (2 << 4) | 0x100, Ordering::SeqCst);
             SLOT_ADDR[3].store(g, Ordering::SeqCst);
         }
     });
+}
+
+/// `DS_HEAP_WATCH` (`heapwatch`): puts the entries (address, length 1, 2, 4 or 8) into slots 0.., as write watches on every thread.
+pub(crate) fn heap_watch_set_slots(entries: &[(u64, u64)]) {
+    for (i, &(a, len)) in entries.iter().enumerate().take(4) {
+        let lenbits = match len {
+            1 => 0,
+            2 => 1,
+            4 => 3,
+            _ => 2,
+        };
+        SLOT_MODE[i].store(1 | (lenbits << 4), Ordering::SeqCst);
+        SLOT_ADDR[i].store(a, Ordering::SeqCst);
+        SLOT_HITS[i].store(0, Ordering::SeqCst);
+    }
+}
+
+/// Tests: frees every slot (threads already armed keep their registers; a hit on a slot at address 0 is not ours).
+#[cfg(test)]
+pub(crate) fn heap_watch_clear() {
+    for i in 0..4 {
+        SLOT_ADDR[i].store(0, Ordering::SeqCst);
+        SLOT_MODE[i].store(0, Ordering::SeqCst);
+    }
+}
+
+/// Whether the host thread `tid` registered itself for watchpoints (it armed itself at its start).
+pub(crate) fn thread_registered(tid: u32) -> bool {
+    WATCH_TIDS.lock().iter().any(|&(t, _)| t == tid)
+}
+
+/// The committed readable region that holds `a`, as [start, end) (None: not committed, no-access or guard).
+pub(crate) fn committed_region(a: u64) -> Option<(u64, u64)> {
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
+    if a < 0x1_0000 {
+        return None;
+    }
+    // SAFETY: VirtualQuery on any address.
+    unsafe {
+        let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+        let ok = VirtualQuery(a as *const _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) != 0
+            && mbi.State == MEM_COMMIT
+            && mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0
+            && mbi.Protect != 0;
+        ok.then(|| (mbi.BaseAddress as u64, mbi.BaseAddress as u64 + mbi.RegionSize as u64))
+    }
+}
+
+/// Arms the active watch slots on the thread `tid` of this process (suspended while its debug registers change; no allocation and no
+/// log between suspend and resume). False when the thread cannot be opened, suspended or set (it exited, or is not ours to set).
+pub(crate) fn arm_thread_by_id(tid: u32, guest: bool) -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::{GetThreadContext, SetThreadContext};
+    use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_SET_CONTEXT, THREAD_SUSPEND_RESUME};
+    // SAFETY: a thread handle opened and closed here; the context is plain data.
+    unsafe {
+        let h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, 0, tid);
+        if h.is_null() {
+            return false;
+        }
+        let mut done = false;
+        if SuspendThread(h) != u32::MAX {
+            let mut c: AlignedContext = std::mem::zeroed();
+            c.0.ContextFlags = CONTEXT_DEBUG_REGISTERS_AMD64;
+            if GetThreadContext(h, &mut c.0) != 0 {
+                apply_slots(&mut c.0, guest);
+                done = SetThreadContext(h, &c.0) != 0;
+            }
+            ResumeThread(h);
+        }
+        windows_sys::Win32::Foundation::CloseHandle(h);
+        done
+    }
 }
 
 /// The address watch slot `slot` is set to (0: off).
@@ -1239,6 +1317,10 @@ pub fn set_watch(slot: usize, addr: u64, rw: u32, len: u32, guest_only: bool) ->
     use windows_sys::Win32::System::Diagnostics::Debug::{GetThreadContext, SetThreadContext};
     use windows_sys::Win32::System::Threading::{GetCurrentThreadId, OpenThread, ResumeThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_SET_CONTEXT, THREAD_SUSPEND_RESUME};
     watch_env_init();
+    if crate::heapwatch::owns(slot) {
+        crate::warn!("watch: slot {slot} belongs to DS_HEAP_WATCH; the request is refused");
+        return 0;
+    }
     let lenbits = match len {
         1 => 0,
         2 => 1,
@@ -1290,6 +1372,12 @@ unsafe fn handle_watch_hit(ctx: &mut CONTEXT) -> bool {
             continue;
         }
         ours = true;
+        // `DS_HEAP_WATCH`: one record in a lock-free ring, no log line, no allocation (the report prints them at a fatal fault). A hit
+        // is told from the port's own single step (`REARM`, trap flag) by DR6: B0..B3 are set only when a debug register fired.
+        if crate::heapwatch::owns(i) {
+            crate::heapwatch::hit(i, ctx.Rip, ctx.Rsp, ctx.Rbp);
+            continue;
+        }
         // The gate word's write watch (`ginst`, slot 3): atomics only, no log, no allocation.
         if i == 3 && a == crate::ginst::gate_addr_fast() && crate::ginst::on1() {
             crate::ginst::gate_hit(ctx.Rip, a);
@@ -1646,6 +1734,10 @@ unsafe fn veh_body(info: *mut EXCEPTION_POINTERS) -> i32 {
                 for l in crate::mem::unmaps_covering(addr) {
                     let _ = writeln!(r, "  unmapped earlier: {l}");
                 }
+                // (`DS_MEM_TRAIL`: every memory call and map change over the address, not only the unmaps.)
+                for l in crate::memtrail::covering(addr) {
+                    let _ = writeln!(r, "  memory call over it: {l}");
+                }
             }
         }
         let _ = writeln!(
@@ -1696,6 +1788,9 @@ unsafe fn veh_body(info: *mut EXCEPTION_POINTERS) -> i32 {
                 if (crate::mem::GUEST_BASE..crate::mem::GUEST_END).contains(&v) {
                     for l in crate::mem::unmaps_covering(v) {
                         let _ = writeln!(r, "  [{name}] unmapped earlier: {l}");
+                    }
+                    for l in crate::memtrail::covering(v) {
+                        let _ = writeln!(r, "  [{name}] memory call over it: {l}");
                     }
                     // Mirror mode: GPU-written dwords stored to its page.
                     if let Some(h) = crate::gpu::resident::writeback_history(v) {
@@ -1754,6 +1849,12 @@ unsafe fn veh_body(info: *mut EXCEPTION_POINTERS) -> i32 {
                 }
             }
         }
+        if code == 0xC0000005 {
+            // DS_HEAP_PROBE: the guest heap's free tree at its two crash sites (nothing unless the switch is on).
+            crate::heapprobe::report(ctx, rip, &mut r);
+        }
+        // DS_HEAP_WATCH: what each watched address saw (nothing unless the switch is on).
+        crate::heapwatch::report(&mut r);
         if code != 0xC00000FD {
             // Exact host frames (unwind tables) down to the first guest frame,
             // then the guest frame-pointer chain (checked page by page, so it
@@ -1928,5 +2029,96 @@ mod tests {
         }
         let changed: Vec<usize> = (1..=512).filter(|&k| out[k - 1] != (0x5a5a_0000_0000_0000 | k as u64)).map(|k| k * 8).collect();
         eprintln!("bytes below rsp overwritten by the fault (offsets): {} of 4096; first {:?}, last {:?}", changed.len() * 8, changed.first(), changed.last());
+    }
+
+    /// A test handler for the debug-register hits: the real handler's single-step path (`handle_single_step`).
+    unsafe extern "system" fn step_handler(info: *mut EXCEPTION_POINTERS) -> i32 {
+        let rec = unsafe { &*(*info).ExceptionRecord };
+        if rec.ExceptionCode == 0x8000_0004u32 as i32 && unsafe { super::handle_single_step(&mut *(*info).ContextRecord) } {
+            return -1; // EXCEPTION_CONTINUE_EXECUTION
+        }
+        0
+    }
+
+    #[inline(never)]
+    extern "C" fn store8(p: *mut u64, v: u64) {
+        // SAFETY: the caller passes a valid aligned address.
+        unsafe { std::ptr::write_volatile(p, v) }
+    }
+
+    /// `DS_HEAP_WATCH`: a write watch armed on a buffer records the writer of a thread created AFTER the arming, both a thread that
+    /// registers itself at its start (`arm_watch_current_thread`, as a guest thread does) and one that does not (found by the scan).
+    /// Each record names the pc just after the write, the value, the thread; a read of the address and a write beside it make none.
+    /// Measures the cost of a hit.
+    #[test]
+    fn heap_watch_records_the_write_of_threads_created_after_arming() {
+        let _t = crate::heapwatch::TEST_LOCK.lock();
+        let h = unsafe { AddVectoredExceptionHandler(1, Some(step_handler)) };
+        let buf: Box<[std::sync::atomic::AtomicU64; 16]> = Box::new([const { std::sync::atomic::AtomicU64::new(0) }; 16]);
+        let addr = &buf[2] as *const _ as u64;
+        assert_eq!(addr % 8, 0);
+        crate::heapwatch::test_set(&[(addr, 8)]);
+        let fn_at = store8 as usize as u64;
+
+        // A thread that registers itself at its start.
+        let (tid_a, ptr) = (addr, addr);
+        let a = std::thread::spawn(move || {
+            super::arm_watch_current_thread(false);
+            let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+            store8(ptr as *mut u64, 0x1234);
+            tid
+        })
+        .join()
+        .unwrap();
+        let _ = tid_a;
+
+        // A thread that does not register: the scan arms it while it waits.
+        let (tx_ready, rx_ready) = std::sync::mpsc::channel::<u32>();
+        let (tx_go, rx_go) = std::sync::mpsc::channel::<()>();
+        let b = std::thread::spawn(move || {
+            let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+            tx_ready.send(tid).unwrap();
+            rx_go.recv().unwrap();
+            store8(ptr as *mut u64, 0x5678);
+            tid
+        });
+        let b_tid = rx_ready.recv().unwrap();
+        let mut armed = std::collections::HashSet::new();
+        let n = crate::heapwatch::scan_once(&mut armed);
+        assert!(n >= 1 && armed.contains(&b_tid), "the scan armed {n} threads, not thread {b_tid}");
+        // A write beside the watched 8 bytes and a read of them are no hit.
+        store8((addr + 8) as *mut u64, 9);
+        let _ = unsafe { std::ptr::read_volatile(addr as *const u64) };
+        tx_go.send(()).unwrap();
+        assert_eq!(b.join().unwrap(), b_tid);
+
+        let hits = crate::heapwatch::test_hits(0);
+        assert_eq!(hits.len(), 2, "{hits:x?}");
+        for (r, want_val, want_tid) in [(&hits[0], 0x1234u64, a), (&hits[1], 0x5678, b_tid)] {
+            assert!(r[2] > fn_at && r[2] <= fn_at + 64, "pc after the write {:#x} is not in store8 at {fn_at:#x}", r[2]);
+            assert_eq!(r[3], want_val);
+            assert_eq!(((r[1] >> 4) & 0x0fff_ffff) as u32, want_tid);
+        }
+        assert!(hits[0][0] <= hits[1][0], "oldest first by rdtsc");
+
+        // The cost of a hit: 4000 writes from one registered thread.
+        let t0 = std::time::Instant::now();
+        std::thread::spawn(move || {
+            super::arm_watch_current_thread(false);
+            for k in 0..4000u64 {
+                store8(ptr as *mut u64, k);
+            }
+        })
+        .join()
+        .unwrap();
+        let per_hit = t0.elapsed().as_nanos() as f64 / 4000.0 / 1000.0;
+        eprintln!("heap watch: {per_hit:.2} us per hit (4000 writes, thread start included)");
+        assert_eq!(crate::heapwatch::test_hits(0).len() >= 2, true);
+
+        // Frees the registers on every thread of the process again (a stale register would trap a later write to this address).
+        crate::heapwatch::test_clear();
+        let mut again = std::collections::HashSet::new();
+        crate::heapwatch::scan_once(&mut again);
+        unsafe { RemoveVectoredExceptionHandler(h) };
     }
 }

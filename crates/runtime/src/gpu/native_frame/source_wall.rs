@@ -15,6 +15,15 @@ const FORBIDDEN: &[(&str, &str)] = &[
     ("tune::mark_touch", "the old front end's page-touch timing switch (a native translation has no marks by construction)"),
     ("DS_WRITE_MARKS", "the environment form of the old written-bit map switch"),
     ("marks_wanted", "the old stage preparation's marks decision (a native translation has none: its spec builders have no marks field to set)"),
+    ("scrub_batch", "the old texture scrub sweep (a background thread hashing sampled pages of uploaded textures to find silent rewrites): native never hashes or reads guest memory on a timer or per frame to find rewrites; staleness comes from events"),
+    ("scrub_keys", "the old texture scrub sweep (a background thread hashing sampled pages of uploaded textures to find silent rewrites): native never hashes or reads guest memory on a timer or per frame to find rewrites; staleness comes from events"),
+    ("scrub_at", "the old texture scrub sweep (a background thread hashing sampled pages of uploaded textures to find silent rewrites): native never hashes or reads guest memory on a timer or per frame to find rewrites; staleness comes from events"),
+    ("scrub_gen", "the old texture scrub sweep (a background thread hashing sampled pages of uploaded textures to find silent rewrites): native never hashes or reads guest memory on a timer or per frame to find rewrites; staleness comes from events"),
+    ("upscale_tex", "the old core's upscaler view of a T# (present-side machinery: an image, view and usage built for the frame an upscaler enhances); a native frame has no upscaler path and no game command or descriptor maps to it (L1-im3-0104)"),
+    ("upscale::Tex", "the old core's upscaler view of a T# (present-side machinery: an image, view and usage built for the frame an upscaler enhances); a native frame has no upscaler path and no game command or descriptor maps to it (L1-im3-0104)"),
+    ("upscale::Inputs", "the old core's upscaler view of a T# (present-side machinery: an image, view and usage built for the frame an upscaler enhances); a native frame has no upscaler path and no game command or descriptor maps to it (L1-im3-0104)"),
+    ("upscale::record", "the old core's upscaler view of a T# (present-side machinery: an image, view and usage built for the frame an upscaler enhances); a native frame has no upscaler path and no game command or descriptor maps to it (L1-im3-0104)"),
+    ("taa_upscale", "the old core's upscaler view of a T# (present-side machinery: an image, view and usage built for the frame an upscaler enhances); a native frame has no upscaler path and no game command or descriptor maps to it (L1-im3-0104)"),
 ];
 
 /// The old core's stage preparation (`shaders::prepare_ngg`, `prepare_ps`, `prepare_compute`, which read the process's memory and
@@ -112,6 +121,66 @@ fn hits(code: &str) -> Vec<(&'static str, usize)> {
     found
 }
 
+/// The old core's whole upscaler module (`gpu/upscale.rs`: the choice, the present hook, the device needs, `Tex`, `Inputs`, `record`,
+/// the size notes and the rest of its public items) is present-side machinery, so native code may use none of it. The one name
+/// allowed is `upscale::HELPER`, the flag a replay process sets so no upscaler library is loaded (`replay_cli.rs`).
+const UPSCALE_MODULE: &str = "upscale (the whole old core upscaler module; only upscale::HELPER, the no-upscaler-library flag, is allowed)";
+
+/// The module's allow-list: the names that may follow `upscale::`.
+const UPSCALE_ALLOWED: &[&str] = &["HELPER"];
+
+/// Uses of the module `upscale` in a file's code: (name, line). A use is the identifier `upscale` as a whole word that is
+/// followed by `::` (a path through the module) or that ends a path (`crate::gpu::upscale`, `use super::upscale as u`), or that is
+/// an item of a `use` tree (`use crate::gpu::{upscale, x}`), unless the path goes on with an allowed name as a whole identifier.
+/// A method or field (`.upscale`), a longer identifier (`taa_upscale_x`, `upscaler`) and a name alone outside a `use` (a local
+/// called `upscale`) are not uses.
+fn upscale_module_hits(code: &str) -> Vec<(&'static str, usize)> {
+    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let b = code.as_bytes();
+    let word = b"upscale";
+    let mut found = Vec::new();
+    let mut in_use = false;
+    let mut line = 1usize;
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'\n' {
+            line += 1;
+        }
+        if c == b';' {
+            in_use = false;
+        }
+        if !ident(c) || (i > 0 && ident(b[i - 1])) {
+            i += 1;
+            continue;
+        }
+        // The start of an identifier: its end.
+        let mut end = i;
+        while end < b.len() && ident(b[end]) {
+            end += 1;
+        }
+        let id = &b[i..end];
+        if id == b"use" {
+            in_use = true;
+        } else if id == word {
+            let before = code[..i].trim_end();
+            let after = code[end..].trim_start();
+            let method = before.ends_with('.');
+            let path_end = before.ends_with("::");
+            let item_of_use = in_use && (before.ends_with('{') || before.ends_with(','));
+            let through = after.starts_with("::");
+            let rest = if through { after[2..].trim_start() } else { "" };
+            let allowed = through
+                && UPSCALE_ALLOWED.iter().any(|a| rest.starts_with(a) && !rest.as_bytes().get(a.len()).is_some_and(|&n| ident(n)));
+            if !method && !allowed && (through || path_end || item_of_use) {
+                found.push((UPSCALE_MODULE, line));
+            }
+        }
+        i = end;
+    }
+    found
+}
+
 fn scan(dir: &str) -> Vec<(String, Vec<(&'static str, usize)>)> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("gpu").join(dir);
     let mut files = Vec::new();
@@ -120,7 +189,9 @@ fn scan(dir: &str) -> Vec<(String, Vec<(&'static str, usize)>)> {
     files
         .into_iter()
         .filter_map(|p| {
-            let h = hits(&code_of(&std::fs::read_to_string(&p).unwrap()));
+            let code = code_of(&std::fs::read_to_string(&p).unwrap());
+            let mut h = hits(&code);
+            h.extend(upscale_module_hits(&code));
             let rel = p.strip_prefix(&root).unwrap().to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/");
             (!h.is_empty()).then_some((rel, h))
         })
@@ -236,4 +307,97 @@ let e = shaders::prepare_ps_native(&r);
 ";
     let code = code_of(text);
     assert_eq!(hits(&code), vec![("marks_wanted", 1), ("DS_WRITE_MARKS", 2), ("tune::mark_touch", 3)]);
+}
+
+#[test]
+fn the_wall_names_the_old_upscaler_view() {
+    // L1-im3-0104: the upscaler's view of a T# is the old core's present-side machinery; every identifier of it is a hit, a longer
+    // identifier and a comment are not, and the native replay's `upscale::HELPER` flag (no upscaler library) is not.
+    let text = "let a = im.upscale_tex(&t, false, frame);
+let b: crate::gpu::upscale::Tex = a;
+let c = upscale::Inputs { x: 1 };
+let d = super::upscale::record(cmd, &inp);
+let e = self.taa_upscale(&p, &bound);
+let f = my_upscale_tex(1);
+// im.upscale_tex(&t, true, frame)
+let g = crate::gpu::upscale::HELPER.store(true, o);
+let h = not_taa_upscale;
+";
+    let found = hits(&code_of(text));
+    assert_eq!(found, vec![("upscale_tex", 1), ("upscale::Tex", 2), ("upscale::Inputs", 3), ("upscale::record", 4), ("taa_upscale", 5)]);
+}
+
+#[test]
+fn the_wall_names_every_public_item_of_the_old_upscaler_module() {
+    // Every public item of `gpu/upscale.rs` (functions, statics, types and the `Kind` enum) used through the module path is a hit,
+    // as a call, a path, a type or a `use`; only `upscale::HELPER` is allowed. Each form is one line.
+    let items = [
+        "choice()", "pin_taa(\"x\")", "set_choice(\"x\")", "free_retired()", "note_sl_present()", "active()", "main_view(1, 2, 3)",
+        "last_eval_ok()", "offered(\"x\")", "choices()", "note_sizes((1, 2), (3, 4))", "mip_bias16()", "instance_extensions(&a)",
+        "device_needs(&i, p)", "apply_features(a)", "device_created(&i, p, &d, 0, 1)", "present_hook()", "set_jitter_scale(0.0, 0.0)",
+        "streamline_loaded()", "streamline_settled(\"x\")", "probe_streamline(d)", "record(c, &i)",
+    ];
+    for it in items {
+        let text = format!("let a = crate::gpu::upscale::{it};\n");
+        assert_eq!(upscale_module_hits(&code_of(&text)).len(), 1, "{it}");
+    }
+    let types = ["Kind", "Tex", "Inputs", "DeviceNeeds", "SMALL_VIEWS"];
+    for t in types {
+        let text = format!("let a: upscale::{t} = x;\nuse super::upscale::{t};\n");
+        assert_eq!(upscale_module_hits(&code_of(&text)).len(), 2, "{t}");
+    }
+    // The module itself, as a `use` (alone, aliased, in a tree, across lines), as a path end, and a path through it.
+    let text = "use crate::gpu::upscale;
+use super::upscale as up;
+use crate::gpu::{upscale, x};
+use crate::gpu::{
+    y,
+    upscale,
+};
+use crate::gpu::upscale::{HELPER, record};
+let m = crate::gpu::upscale;
+let k = upscale :: Kind::Taa;
+";
+    let lines: Vec<usize> = upscale_module_hits(&code_of(text)).into_iter().map(|(_, l)| l).collect();
+    assert_eq!(lines, vec![1, 2, 3, 6, 8, 9, 10]);
+    // The one allowed name and the old single names: `HELPER` is clean, the three path names (`Tex`, `Inputs`, `record`) of the
+    // earlier rule are inside the module rule too, and the two method names stay in `FORBIDDEN`.
+    assert!(upscale_module_hits(&code_of("crate::gpu::upscale::HELPER.store(true, o);\nuse crate::gpu::upscale::HELPER;\n")).is_empty());
+    for old in ["upscale::Tex", "upscale::Inputs", "upscale::record"] {
+        assert_eq!(upscale_module_hits(&code_of(&format!("let a = {old};\n"))).len(), 1, "{old}");
+    }
+}
+
+#[test]
+fn the_wall_leaves_alone_what_is_not_the_upscaler_module() {
+    // Must change nothing: a comment, a test item, a longer identifier on either side, a method or field, a local with the name,
+    // an allowed name followed by more identifier, and a text with no such name.
+    let text = "// crate::gpu::upscale::record(cmd, &inp)
+let a = x.upscale;
+let b = self.upscale::<f32>(1);
+let upscale = 3;
+let c = upscale + 1;
+let d = taa_upscale_x::go();
+let e = my_upscale::go();
+let f = upscaler::go();
+let g = upscale_tex_x;
+let h = crate::gpu::upscale::HELPER.store(true, o);
+let i = crate::gpu::upscale :: HELPER.load(o);
+let j = crate::gpu::upmerge::go();
+#[cfg(test)]
+use crate::gpu::upscale::record;
+#[cfg(test)]
+mod t {
+    fn f() { upscale::choice(); }
+}
+let k = 1;
+";
+    assert!(upscale_module_hits(&code_of(text)).is_empty(), "{:?}", upscale_module_hits(&code_of(text)));
+    // `HELPER` with more identifier after it is another name and a hit.
+    assert_eq!(upscale_module_hits(&code_of("let a = upscale::HELPER_X;\nlet b = upscale::HELPERS;\n")).len(), 2);
+    // `scan` runs both rules: the module rule adds hits where the single-name rule has none (`upscale::active`), and a file
+    // naming a single old name is still found once by the single-name rule.
+    assert!(hits(&code_of("let a = upscale::active();\n")).is_empty());
+    assert_eq!(upscale_module_hits(&code_of("let a = upscale::active();\n")).len(), 1);
+    assert_eq!(hits(&code_of("let a = x.taa_upscale(1);\n")).len(), 1);
 }

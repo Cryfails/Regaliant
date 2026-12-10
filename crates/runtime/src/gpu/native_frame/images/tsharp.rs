@@ -1,5 +1,9 @@
 use super::*;
 
+// The row pitch of a linear (SW_MODE 0) 2D T# (a file beside this one; declared here so no other file takes a `mod` line).
+#[path = "linearpitch.rs"]
+mod linearpitch;
+
 /// The bits of each T# word the decode does not read, with the field's name. This is not the R-RES table of the pass
 /// close: w2 bit 31 (resource level) and
 /// w5 bits 22:20 (perf_mod, which only scales sampler fields that are refused when nonzero) are read here and ignored.
@@ -53,6 +57,10 @@ pub fn unread_field(words: &[u32; 8]) -> Option<(&'static str, u32)> {
     if words[6] & DCC_ENABLE != 0 {
         words[6] &= 0x7fff;
         words[7] = 0;
+    }
+    // w4 bit 13 is PITCH_MSB, read for a linear 2D T# only (`linearpitch`); anywhere else it is the unread gap.
+    if linearpitch::reads_pitch_msb(&words) {
+        words[4] &= !linearpitch::PITCH_MSB;
     }
     for (w, table) in words.iter().zip(UNMAPPED.iter()) {
         for &(mask, field) in *table {
@@ -474,7 +482,8 @@ pub(super) fn texture_spec_levels(words: &[u32; 8], lax: bool, all_levels: bool,
     };
     let dim = if array_view { Dim::D2Array } else { dim };
     let depth = if dim == Dim::D3 { t.depth } else { 1 };
-    let desc = SurfaceDesc { sw_mode: t.sw_mode, format: t.format, width: t.width, height: t.height, levels, slices: if dim == Dim::D3 { depth } else { layers }, linear_pitch: None };
+    let linear_pitch = linearpitch::linear_pitch(&t)?;
+    let desc = SurfaceDesc { sw_mode: t.sw_mode, format: t.format, width: t.width, height: t.height, levels, slices: if dim == Dim::D3 { depth } else { layers }, linear_pitch };
     let layout = if dim == Dim::D3 { NativeLayout::for_game_3d(&desc) } else { NativeLayout::for_game(&desc) };
     Ok(TextureSpec { t, format, dim, levels, layers, depth, base_level: t.base_level, view_levels: t.last_level.saturating_sub(t.base_level) + 1, base_layer, view_layers, swizzle, layout, dcc: words[6] & DCC_ENABLE != 0, desc })
 }

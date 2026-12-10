@@ -1,0 +1,406 @@
+//! L4 (live present): the display buffer of a flip, copied inside the flip's own batch into a ring of engine-owned images that the
+//! present worker blits to the swapchain.
+//!
+//! At a flip the gfx reader asks the image store for the surface of the display buffer (`ImageStore::written`: a command of the engine
+//! wrote it). A surface of a format the display conversion knows ([`DisplayLayout`]), of the display's size, under a format word that proves
+//! the transfer (`offscreen::transfer_proven`, an SDR word), is copied with `vkCmdCopyImage` (same format both sides) into the next of
+//! three present images, left in GENERAL, in the batch the flip closes. The ticket names that image; the worker blits it
+//! (`vk::present::present`, which blits a GENERAL image in place).
+//!
+//! Why a copy and not the game's own image: the copy is the picture as it was at the flip, whatever the worker's timing and whatever the
+//! next frame's draws do to the surface. Nothing is read back by the CPU.
+//!
+//! Order (Vulkan, vkCmdPipelineBarrier2: the scopes are "applied to operations that occurred earlier in submission order", and
+//! queue submissions to one VkQueue start in order): the copy is in a batch the spine submits on the main queue before the sink is
+//! called (`Spine::at_flip` waits for the submit), and the worker's present is submitted to the same VkQueue after it; its barrier makes the copy's
+//! writes visible to the blit. A later copy into the same image waits for the earlier blit by the barrier before it.
+//!
+//! Refusals, by name and counted: `present_not_written` (no command wrote the display surface: the worker shows the last picture again),
+//! `display_transfer` (a format not in `DisplayLayout`, a size that differs, or a format word that does not prove the transfer: as
+//! `offscreen.rs` names it), `present_ring_failed` (the images could not be made, or the sizes changed too often), `present_no_command_buffer`.
+
+use super::effects::FlipInfo;
+use super::issue::seam::{Recorder, Surface, Use};
+use super::live_draw::RenderLeaf;
+use super::offscreen::{self, DisplayLayout};
+use ash::vk::{self, Handle};
+use parking_lot::Mutex;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Refusal names of the live present.
+pub mod name {
+    pub const PRESENT_NOT_WRITTEN: &str = "present_not_written";
+    pub const DISPLAY_TRANSFER: &str = super::super::issue::seam::hole::DISPLAY_TRANSFER;
+    pub const PRESENT_RING_FAILED: &str = "present_ring_failed";
+    pub const PRESENT_NO_COMMAND_BUFFER: &str = "present_no_command_buffer";
+}
+
+/// A present image the flip's batch copied the display buffer into: what the worker blits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ticket {
+    /// The raw `VkImage` of the ring's image, left in GENERAL.
+    pub image: u64,
+    /// The raw `VkFormat` of both images.
+    pub format: i32,
+    pub width: u32,
+    pub height: u32,
+    /// The ring index (0..`RING`).
+    pub index: u8,
+}
+
+/// Images in the ring: the worker may still blit one while the next flip's copy fills another and a third waits.
+pub const RING: usize = 3;
+/// Rings made in a process (one per display format and size; an old ring stays alive because a blit queued from it may not be done).
+const RINGS_MAX: usize = 4;
+
+static TICKETED: AtomicU64 = AtomicU64::new(0);
+static NOT_WRITTEN: AtomicU64 = AtomicU64::new(0);
+static TRANSFER: AtomicU64 = AtomicU64::new(0);
+static RING_FAILED: AtomicU64 = AtomicU64::new(0);
+static NO_CB: AtomicU64 = AtomicU64::new(0);
+
+/// The `NFRAME LIVE` row's present part: copies ticketed, flips shown again (nothing wrote the display surface), refused transfers, the
+/// ring's failures, and the swapchain's own count of flips lost (`present_dropped`).
+pub fn row() -> String {
+    let (presented, dropped) = (*super::present::totals())();
+    format!(
+        "present_ticketed={} present_not_written={} display_transfer={} present_ring_failed={} present_no_command_buffer={} presented={presented} present_dropped={dropped}",
+        TICKETED.load(Ordering::Relaxed),
+        NOT_WRITTEN.load(Ordering::Relaxed),
+        TRANSFER.load(Ordering::Relaxed),
+        RING_FAILED.load(Ordering::Relaxed),
+        NO_CB.load(Ordering::Relaxed)
+    )
+}
+
+/// The device calls of the present (a fake in the tests).
+pub trait PresentOps: Send + Sync {
+    /// `RING` images of `format`, `w` x `h` (transfer source and destination), not in any layout yet.
+    fn make(&self, format: vk::Format, w: u32, h: u32) -> Result<Vec<vk::Image>, String>;
+    /// Copies `src` (in TRANSFER_SRC_OPTIMAL) to `dst` (left in GENERAL) in `cb`, outside a rendering instance. `first`: the image has no
+    /// layout yet (UNDEFINED).
+    fn copy(&self, cb: vk::CommandBuffer, src: vk::Image, dst: vk::Image, w: u32, h: u32, first: bool);
+}
+
+/// [`PresentOps`] on the process's Vulkan device.
+pub struct VkPresentOps;
+
+impl PresentOps for VkPresentOps {
+    fn make(&self, format: vk::Format, w: u32, h: u32) -> Result<Vec<vk::Image>, String> {
+        let c = crate::gpu::vk::ctx();
+        let mut out = Vec::with_capacity(RING);
+        for _ in 0..RING {
+            let ici = vk::ImageCreateInfo::default()
+                .image_type(vk::ImageType::TYPE_2D)
+                .format(format)
+                .extent(vk::Extent3D { width: w, height: h, depth: 1 })
+                .mip_levels(1)
+                .array_layers(1)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .tiling(vk::ImageTiling::OPTIMAL)
+                .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC);
+            // (The ring lives as long as the process, as the engine's other long-lived images do not: no handle to free it with is kept.)
+            let image = unsafe { c.device.create_image(&ici, None) }.map_err(|e| format!("create present image {w}x{h}: {e}"))?;
+            let memory = c.alloc(unsafe { c.device.get_image_memory_requirements(image) }, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
+            unsafe { c.device.bind_image_memory(image, memory, 0) }.map_err(|e| format!("bind present image: {e}"))?;
+            out.push(image);
+        }
+        Ok(out)
+    }
+
+    fn copy(&self, cb: vk::CommandBuffer, src: vk::Image, dst: vk::Image, w: u32, h: u32, first: bool) {
+        let c = crate::gpu::vk::ctx();
+        let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
+        // Before: every earlier use of the image (an earlier copy, the worker's blit of it) is done; the copy's write is ordered after.
+        let before = [vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .src_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+            .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+            .old_layout(if first { vk::ImageLayout::UNDEFINED } else { vk::ImageLayout::GENERAL })
+            .new_layout(vk::ImageLayout::GENERAL)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(dst)
+            .subresource_range(range)];
+        let layers = vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 };
+        let region = vk::ImageCopy { src_subresource: layers, src_offset: vk::Offset3D::default(), dst_subresource: layers, dst_offset: vk::Offset3D::default(), extent: vk::Extent3D { width: w, height: h, depth: 1 } };
+        // After: the copy's write is visible to every later command (the worker's blit, on the same queue).
+        let after = [vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
+            .old_layout(vk::ImageLayout::GENERAL)
+            .new_layout(vk::ImageLayout::GENERAL)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(dst)
+            .subresource_range(range)];
+        unsafe {
+            c.device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&before));
+            c.device.cmd_copy_image(cb, src, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, dst, vk::ImageLayout::GENERAL, &[region]);
+            c.device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&after));
+        }
+    }
+}
+
+struct Ring {
+    format: vk::Format,
+    w: u32,
+    h: u32,
+    images: Vec<vk::Image>,
+    /// Which images have been copied into (the first copy leaves UNDEFINED).
+    used: [bool; RING],
+}
+
+/// The gfx queue's present: the ring and the rule that decides what a flip shows.
+pub struct Presenter {
+    ops: Box<dyn PresentOps>,
+    rings: Vec<Ring>,
+    cur: Option<usize>,
+    next: usize,
+}
+
+impl Presenter {
+    pub fn new(ops: Box<dyn PresentOps>) -> Presenter {
+        Presenter { ops, rings: Vec::new(), cur: None, next: 0 }
+    }
+
+    /// The ring of this format and size: the current one, one made before for it, or a new one.
+    fn ring_for(&mut self, format: vk::Format, w: u32, h: u32) -> Result<usize, &'static str> {
+        if let Some(i) = self.cur.filter(|&i| (self.rings[i].format, self.rings[i].w, self.rings[i].h) == (format, w, h)) {
+            return Ok(i);
+        }
+        if let Some(i) = self.rings.iter().position(|r| (r.format, r.w, r.h) == (format, w, h)) {
+            self.cur = Some(i);
+            return Ok(i);
+        }
+        if self.rings.len() >= RINGS_MAX {
+            RING_FAILED.fetch_add(1, Ordering::Relaxed);
+            return Err(name::PRESENT_RING_FAILED);
+        }
+        match self.ops.make(format, w, h) {
+            Ok(images) if images.len() == RING => {
+                self.rings.push(Ring { format, w, h, images, used: [false; RING] });
+                self.cur = Some(self.rings.len() - 1);
+                Ok(self.rings.len() - 1)
+            }
+            other => {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| crate::warn!("live present: {}", other.err().unwrap_or_else(|| "the ring has the wrong number of images".into())));
+                RING_FAILED.fetch_add(1, Ordering::Relaxed);
+                Err(name::PRESENT_RING_FAILED)
+            }
+        }
+    }
+
+    /// The flip's picture: `surface` is what the image store holds as written at the display buffer's address. Records the copy into
+    /// `rec`'s open batch and returns the ticket, or names why the flip shows no new picture. Nothing is recorded for a refusal.
+    pub fn prepare(&mut self, surface: Option<Surface>, info: &FlipInfo, rec: &mut dyn Recorder, leaf: &RenderLeaf) -> Result<Ticket, &'static str> {
+        let Some(s) = surface else {
+            NOT_WRITTEN.fetch_add(1, Ordering::Relaxed);
+            return Err(name::PRESENT_NOT_WRITTEN);
+        };
+        // A surface written, but its format or size is not the display's, or the format word does not prove the transfer (as `final_copy`).
+        let fits = (s.extent.width, s.extent.height, s.extent.depth) == (info.width, info.height, 1);
+        if DisplayLayout::of(s.format).is_none() || !fits || !offscreen::transfer_proven(info.pixel_format) || s.aspect != vk::ImageAspectFlags::COLOR {
+            TRANSFER.fetch_add(1, Ordering::Relaxed);
+            return Err(name::DISPLAY_TRANSFER);
+        }
+        let ring = self.ring_for(s.format, info.width, info.height)?;
+        let idx = self.next % RING;
+        // The surface goes to the layout a copy reads (a barrier from its writes, outside a rendering instance), and then the copy.
+        rec.image_use(s.image, s.image_aspect, Use::TransferSrc);
+        let cb = rec.cmd();
+        if rec.failed().is_some() || cb == vk::CommandBuffer::null() {
+            NO_CB.fetch_add(1, Ordering::Relaxed);
+            return Err(name::PRESENT_NO_COMMAND_BUFFER);
+        }
+        leaf.close_if(cb);
+        self.next += 1;
+        let r = &mut self.rings[ring];
+        let first = !r.used[idx];
+        r.used[idx] = true;
+        self.ops.copy(cb, s.image, r.images[idx], info.width, info.height, first);
+        TICKETED.fetch_add(1, Ordering::Relaxed);
+        Ok(Ticket { image: r.images[idx].as_raw(), format: r.format.as_raw(), width: info.width, height: info.height, index: idx as u8 })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The test-side picture: `nshot <n> <path>` (control file)
+// ---------------------------------------------------------------------------------------------
+
+/// `nshot <n> <path>`: the native present image of the n-th flip from now (1: the next one the worker shows), written as a PNG by the
+/// present worker (its own thread: nothing on the reader's flip path reads it). One at a time.
+static NSHOT: Mutex<Option<(u64, PathBuf)>> = Mutex::new(None);
+/// The worker's flips shown since a shot was armed; checked by the worker once per flip it takes.
+static NSHOT_ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Arms a shot of the `n`-th flip the worker shows from now (n >= 1) to `path`.
+pub fn arm_nshot(n: u64, path: PathBuf) {
+    *NSHOT.lock() = Some((n.max(1), path));
+    NSHOT_ARMED.store(true, Ordering::Release);
+}
+
+/// The worker took a flip with a ticket: the path to write when it is the armed one. (One relaxed load per flip the worker takes.)
+pub fn nshot_due() -> Option<PathBuf> {
+    if !NSHOT_ARMED.load(Ordering::Relaxed) {
+        return None;
+    }
+    let mut g = NSHOT.lock();
+    let (left, _) = g.as_mut()?;
+    *left -= 1;
+    if *left == 0 {
+        NSHOT_ARMED.store(false, Ordering::Release);
+        return g.take().map(|(_, p)| p);
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::issue::seam::BufRef;
+    use super::*;
+    use std::sync::Arc;
+
+    #[derive(Default)]
+    struct Log(Mutex<Vec<String>>);
+
+    struct Ops(Arc<Log>, Mutex<u64>);
+
+    impl PresentOps for Ops {
+        fn make(&self, format: vk::Format, w: u32, h: u32) -> Result<Vec<vk::Image>, String> {
+            self.0.0.lock().push(format!("make {format:?} {w}x{h}"));
+            let mut n = self.1.lock();
+            Ok((0..RING).map(|_| { *n += 1; vk::Image::from_raw(1000 + *n) }).collect())
+        }
+
+        fn copy(&self, cb: vk::CommandBuffer, src: vk::Image, dst: vk::Image, w: u32, h: u32, first: bool) {
+            self.0.0.lock().push(format!("copy cb{} {}->{} {w}x{h} first={first}", cb.as_raw(), src.as_raw(), dst.as_raw()));
+        }
+    }
+
+    struct Rec(Arc<Log>, bool);
+
+    impl Recorder for Rec {
+        fn cmd(&mut self) -> vk::CommandBuffer {
+            vk::CommandBuffer::from_raw(if self.1 { 0 } else { 77 })
+        }
+        fn buffer_use(&mut self, _b: BufRef, _u: Use) {}
+        fn image_use(&mut self, image: vk::Image, _aspect: vk::ImageAspectFlags, u: Use) {
+            self.0.0.lock().push(format!("use {} {u:?}", image.as_raw()));
+        }
+        fn cp_write(&mut self, _d: BufRef, _w: &[u32]) -> Result<(), &'static str> {
+            Ok(())
+        }
+        fn cp_copy(&mut self, _s: BufRef, _d: BufRef) -> Result<(), &'static str> {
+            Ok(())
+        }
+        fn cp_fill(&mut self, _d: BufRef, _v: u32) -> Result<(), &'static str> {
+            Ok(())
+        }
+        fn read_back(&mut self, _s: BufRef, _o: &mut [u8]) -> Result<(), &'static str> {
+            Err("no")
+        }
+    }
+
+    fn surface(format: vk::Format, w: u32, h: u32) -> Surface {
+        Surface { base: 0x1000, image: vk::Image::from_raw(5), view: vk::ImageView::null(), format, extent: vk::Extent3D { width: w, height: h, depth: 1 }, aspect: vk::ImageAspectFlags::COLOR, image_aspect: vk::ImageAspectFlags::COLOR }
+    }
+
+    fn info(w: u32, h: u32, word: u64) -> FlipInfo {
+        FlipInfo { display_ordinal: 1, address: 0x1000, width: w, height: h, pitch: 4 * w, pixel_format: word }
+    }
+
+    const SDR: u64 = 0x8100_0000_2200_0000;
+    const HDR: u64 = 0x8100_0704_2200_0000;
+
+    fn leaf() -> RenderLeaf {
+        RenderLeaf::new(Box::new(|_| {}))
+    }
+
+    #[test]
+    fn a_written_display_surface_is_copied_into_the_ring_in_order() {
+        let log = Arc::new(Log::default());
+        let mut p = Presenter::new(Box::new(Ops(log.clone(), Mutex::new(0))));
+        let mut rec = Rec(log.clone(), false);
+        let s = surface(vk::Format::A2B10G10R10_UNORM_PACK32, 1920, 1080);
+        let mut tickets = Vec::new();
+        for _ in 0..4 {
+            tickets.push(p.prepare(Some(s), &info(1920, 1080, SDR), &mut rec, &leaf()).unwrap());
+        }
+        // Three images in turn, the fourth flip is the first one's again (not the first copy any more).
+        assert_eq!(tickets.iter().map(|t| t.index).collect::<Vec<_>>(), vec![0, 1, 2, 0]);
+        assert_eq!(tickets[0].image, tickets[3].image);
+        assert_ne!(tickets[0].image, tickets[1].image);
+        let l = log.0.lock().clone();
+        assert_eq!(l[0], "make A2B10G10R10_UNORM_PACK32 1920x1080");
+        assert_eq!(l[1], "use 5 TransferSrc");
+        assert_eq!(l[2], "copy cb77 5->1001 1920x1080 first=true");
+        assert!(l.last().unwrap().ends_with("first=false"), "the fourth copy is into an image that has a layout: {l:?}");
+        assert_eq!(l.iter().filter(|x| x.starts_with("make")).count(), 1, "one ring");
+    }
+
+    #[test]
+    fn a_surface_no_command_wrote_is_present_not_written_and_records_nothing() {
+        let log = Arc::new(Log::default());
+        let mut p = Presenter::new(Box::new(Ops(log.clone(), Mutex::new(0))));
+        let mut rec = Rec(log.clone(), false);
+        assert_eq!(p.prepare(None, &info(1920, 1080, SDR), &mut rec, &leaf()), Err(name::PRESENT_NOT_WRITTEN));
+        assert!(log.0.lock().is_empty());
+    }
+
+    #[test]
+    fn a_size_a_format_or_a_format_word_that_does_not_prove_the_transfer_is_display_transfer() {
+        let log = Arc::new(Log::default());
+        let mut p = Presenter::new(Box::new(Ops(log.clone(), Mutex::new(0))));
+        let mut rec = Rec(log.clone(), false);
+        let good = surface(vk::Format::R8G8B8A8_UNORM, 1280, 720);
+        // The size differs.
+        assert_eq!(p.prepare(Some(good), &info(1920, 1080, SDR), &mut rec, &leaf()), Err(name::DISPLAY_TRANSFER));
+        // The format is not a display format.
+        assert_eq!(p.prepare(Some(surface(vk::Format::R16G16B16A16_SFLOAT, 1280, 720)), &info(1280, 720, SDR), &mut rec, &leaf()), Err(name::DISPLAY_TRANSFER));
+        // The format word is HDR: the transfer is not proven.
+        assert_eq!(p.prepare(Some(good), &info(1280, 720, HDR), &mut rec, &leaf()), Err(name::DISPLAY_TRANSFER));
+        assert!(log.0.lock().is_empty(), "nothing is made or recorded for a refusal");
+        // The same surface under an SDR word of its size is copied.
+        assert!(p.prepare(Some(good), &info(1280, 720, SDR), &mut rec, &leaf()).is_ok());
+    }
+
+    #[test]
+    fn no_command_buffer_is_named_and_a_size_change_makes_another_ring() {
+        let log = Arc::new(Log::default());
+        let mut p = Presenter::new(Box::new(Ops(log.clone(), Mutex::new(0))));
+        let s = surface(vk::Format::R8G8B8A8_UNORM, 64, 32);
+        assert_eq!(p.prepare(Some(s), &info(64, 32, SDR), &mut Rec(log.clone(), true), &leaf()), Err(name::PRESENT_NO_COMMAND_BUFFER));
+        let a = p.prepare(Some(s), &info(64, 32, SDR), &mut Rec(log.clone(), false), &leaf()).unwrap();
+        let b = p.prepare(Some(surface(vk::Format::R8G8B8A8_UNORM, 128, 32)), &info(128, 32, SDR), &mut Rec(log.clone(), false), &leaf()).unwrap();
+        assert_ne!(a.image, b.image);
+        assert_eq!((b.width, b.height), (128, 32));
+    }
+
+    #[test]
+    fn a_copy_ends_the_open_rendering_instance_first() {
+        let log = Arc::new(Log::default());
+        let ended = Arc::new(Log::default());
+        let e = ended.clone();
+        let lf = RenderLeaf::new(Box::new(move |cb| e.0.lock().push(format!("end cb{}", cb.as_raw()))));
+        lf.begin(vk::CommandBuffer::from_raw(77));
+        let mut p = Presenter::new(Box::new(Ops(log.clone(), Mutex::new(0))));
+        p.prepare(Some(surface(vk::Format::R8G8B8A8_UNORM, 8, 8)), &info(8, 8, SDR), &mut Rec(log.clone(), false), &lf).unwrap();
+        assert_eq!(*ended.0.lock(), vec!["end cb77".to_string()]);
+        assert!(!lf.is_open(vk::CommandBuffer::from_raw(77)));
+    }
+
+    #[test]
+    fn nshot_counts_flips_and_fires_once() {
+        arm_nshot(3, PathBuf::from("x.png"));
+        assert_eq!(nshot_due(), None);
+        assert_eq!(nshot_due(), None);
+        assert_eq!(nshot_due(), Some(PathBuf::from("x.png")));
+        assert_eq!(nshot_due(), None);
+    }
+}

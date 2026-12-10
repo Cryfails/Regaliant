@@ -423,6 +423,11 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
         host.set_mirror(false);
         println!("frame {i}: the reader-only walk took {run_ms:.0} ms, the native issue {:.0} ms", issue_t.elapsed().as_secs_f64() * 1e3);
         let native = native?;
+        #[cfg(feature = "live5-timing")]
+        if super::live5time::on() {
+            let f = a.out.join(format!("live5-timing-{i}.txt"));
+            std::fs::write(&f, super::live5time::report()).map_err(|e| format!("{}: {e}", f.display()))?;
+        }
         let txt = a.out.join(format!("replay-{i}.txt"));
         std::fs::write(&txt, format!("{}{}\n{}", run.text, native.summary, native.gpu_time)).map_err(|e| format!("{}: {e}", txt.display()))?;
         print!("{}", native.gpu_time);

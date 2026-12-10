@@ -8,6 +8,7 @@ mod target_spec;
 mod planes;
 mod ledger;
 mod upload;
+mod fills;
 
 /// A 2D RGBA8 UNORM T#, 64x32, one mip, 64 KiB S swizzle (9), identity selectors (4 5 6 7).
 fn good() -> [u32; 8] {
@@ -501,6 +502,24 @@ fn fam(format: vk::Format, w: u32, h: u32) -> Family {
 
 
 
+
+/// A retired surface is freed two reaps (flips) after it was retired at the earliest, and never sooner.
+#[test]
+fn a_retired_surface_waits_two_flips_before_it_can_be_freed() {
+    assert!(!retired_long_enough(7, 7) && !retired_long_enough(7, 8) && retired_long_enough(7, 9) && retired_long_enough(0, 2));
+    assert!(!retired_long_enough(u64::MAX, 0));
+}
+
+/// A surface's memory meets the ranges the game gave back when any byte of it is inside one: at every edge.
+#[test]
+fn a_surface_meets_a_decommitted_range_at_every_edge() {
+    let gone = [(100, 200), (300, 310), (400, 500)];
+    assert!(!meets_sorted(&[], 0, u64::MAX));
+    // Before, touching below, inside, spanning two, touching above, after.
+    assert!(!meets_sorted(&gone, 0, 100) && meets_sorted(&gone, 0, 101) && meets_sorted(&gone, 150, 160) && meets_sorted(&gone, 199, 301));
+    assert!(!meets_sorted(&gone, 200, 300) && meets_sorted(&gone, 200, 301) && meets_sorted(&gone, 309, 1000) && !meets_sorted(&gone, 310, 400));
+    assert!(!meets_sorted(&gone, 500, u64::MAX) && meets_sorted(&gone, 499, 500) && !meets_sorted(&gone, 250, 250));
+}
 
 
 

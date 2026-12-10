@@ -206,6 +206,12 @@ impl HoleSink for HoleBook {
         self.0.push(h);
     }
 
+    #[cfg(feature = "live5-timing")]
+    fn wants_reasons(&self) -> bool {
+        // Research build: the timing run hands the walk the live engine's sink, which keeps no survey.
+        !super::super::live5time::on()
+    }
+
     fn also(&mut self, reasons: Reasons) {
         if let Some(last) = self.0.len().checked_sub(1) {
             self.1.push((last, reasons));
@@ -256,7 +262,30 @@ pub const HELD_BUDGET: u64 = 1 << 30;
 /// `DS_HELD_BUDGET_MIB=<n>` (a test: a small budget makes the walk settle often, a huge one never): the budget in MiB.
 fn held_budget() -> u64 {
     static B: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *B.get_or_init(|| std::env::var("DS_HELD_BUDGET_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(HELD_BUDGET, |m| m << 20))
+    *B.get_or_init(|| budget_from_mib(std::env::var("DS_HELD_BUDGET_MIB").ok().as_deref()))
+}
+
+/// The budget `DS_HELD_BUDGET_MIB` names (`None`: unset): its value in MiB, or [`HELD_BUDGET`] when unset or not a whole number.
+/// A value too large for bytes in a `u64` is the largest budget, never a wrapped small one.
+pub(super) fn budget_from_mib(v: Option<&str>) -> u64 {
+    v.and_then(|v| v.trim().parse::<u64>().ok()).map_or(HELD_BUDGET, |m| m.saturating_mul(1 << 20))
+}
+
+/// The settle rule: the store holds more than the budget (equal is within it).
+pub(super) fn over_budget(held: u64, budget: u64) -> bool {
+    held > budget
+}
+
+/// A settle: the recorder submits what is recorded and waits for it; only when that completed, the store frees what it held
+/// only until a submit has completed. Vulkan spec, `vkDestroyBuffer` and `vkFreeMemory` valid usage: a buffer or memory used by
+/// submitted commands is destroyed or freed only after they have completed (`vkWaitForFences`). A settle that failed frees nothing.
+/// Returns whether the store was told.
+pub(super) fn settle_held(images: &mut dyn ImageStore, rec: &mut dyn Recorder) -> bool {
+    if rec.settle().is_err() {
+        return false;
+    }
+    images.settled(rec);
+    true
 }
 
 impl World {
@@ -294,15 +323,13 @@ impl World {
     /// 256 MiB of uploaded texels). The walk's recorder already submits mid-frame for a read back; its bindings are re-made after one
     /// (`Recorder::recording`).
     pub fn settle_over_budget(&mut self, at: &At) {
-        if self.images.held_bytes() <= held_budget() {
+        if !over_budget(self.images.held_bytes(), held_budget()) {
             return;
         }
         crate::info!("native issue: settle before command q{} #{} (the store holds {} MiB)", at.queue, at.seq, self.images.held_bytes() >> 20);
         let t = std::time::Instant::now();
         self.close_draw();
-        if self.rec.settle().is_ok() {
-            self.images.settled(&mut self.rec);
-        }
+        settle_held(&mut *self.images, &mut self.rec);
         crate::gpu::native_frame::memstat::settle_time(t.elapsed());
     }
 
@@ -616,7 +643,20 @@ impl CommandHook for Hook {
         if let Some(n) = w.unrun.notes.as_mut() {
             n.insert(at.cmd(), CmdNote { order: n.len() as u64, kind: "draw", packet: at.packet, ..CmdNote::default() });
         }
+        #[cfg(not(feature = "live5-timing"))]
         let v = w.with_ctx(|cx, draw, _| draw.draw(&at, c, cx));
+        #[cfg(feature = "live5-timing")]
+        let v = w.with_ctx(|cx, draw, _| {
+            if !super::super::live5time::on() {
+                return draw.draw(&at, c, cx);
+            }
+            let log = std::cell::Cell::new(0);
+            super::super::live5time::timed(false, || log.get(), |v: &Verdict| match v { Verdict::Skip(n) | Verdict::SkipDetail(n, _) => *n, Verdict::Done => "done" }, || {
+                let v = draw.not_run(&at, c, cx);
+                log.set(cx.unrun.book().map_or(0, |u| u.log_len()));
+                v
+            })
+        });
         let tainted = w.unrun.taint.is_tainted(at.cmd());
         note_verdict(&mut w.unrun, at.cmd(), &v, tainted);
         if tainted && v == Verdict::Done {
@@ -650,6 +690,17 @@ impl DispatchSink for DispatchAdapter {
         let v = w.with_ctx(|cx, draw, dispatch| {
             draw.close(cx);
             // A skipped dispatch notes the ranges it would have written (the consumer's duty, see `Unrun`).
+            #[cfg(feature = "live5-timing")]
+            if super::super::live5time::on() {
+                let log = std::cell::Cell::new(0);
+                return super::super::live5time::timed(true, || log.get(), |v: &Verdict| match v { Verdict::Skip(n) | Verdict::SkipDetail(n, _) => *n, Verdict::Done => "done" }, || {
+                    super::super::live5time::mark(super::super::live5time::Part::DStore);
+                    let v = dispatch.dispatch(at, d, program, regs, cx);
+                    super::super::live5time::mark(super::super::live5time::Part::Idle);
+                    log.set(cx.unrun.book().map_or(0, |u| u.log_len()));
+                    v
+                });
+            }
             dispatch.dispatch(at, d, program, regs, cx)
         });
         let tainted = w.unrun.taint.is_tainted(at.cmd());

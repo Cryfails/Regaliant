@@ -1,6 +1,6 @@
 //! Scalar and vector ALU semantics, keyed by gfx10 instruction names.
 
-use super::{e, ok, waveor, FirstLane, Stage, R, T};
+use super::{e, ok, waveor, wlane, FirstLane, Stage, R, T};
 use crate::{bits, Enc, Ext, Inst, OP_EXEC_HI, OP_EXEC_LO, OP_VCC_LO};
 use rspirv::spirv::{self, GlslStd450Op as GLOp, Word};
 
@@ -1813,7 +1813,8 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
                         ok(tr.b.store(var, a, None, []))?;
                     }
                     let lid = tr.lane()?;
-                    let kl = tr.u(l);
+                    // The lane is S1 modulo the wave size (RDNA2 ISA, V_WRITELANE_B32): reduced here, the slot above stays keyed by the raw operand.
+                    let kl = tr.u(wlane::writelane_lane(l, tr.spec.wave64));
                     let here = e(tr.b.i_equal(bt, None, lid, kl))?;
                     let old = tr.vreg(v.dst as u32)?;
                     let nv = e(tr.b.select(u, None, here, a, old))?;
@@ -1822,8 +1823,8 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
                 None => {
                     let l = tr.operand(ins, v.src[1])?;
                     let lid = tr.lane()?;
-                    let k63 = tr.u(63);
-                    let l = e(tr.b.bitwise_and(u, None, l, k63))?;
+                    let kmask = tr.u(wlane::writelane_mask(tr.spec.wave64));
+                    let l = e(tr.b.bitwise_and(u, None, l, kmask))?;
                     let here = e(tr.b.i_equal(bt, None, lid, l))?;
                     let old = tr.vreg(v.dst as u32)?;
                     let nv = e(tr.b.select(u, None, here, a, old))?;

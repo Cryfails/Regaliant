@@ -39,6 +39,7 @@ mod fresh;
 mod guestsync;
 mod ledger;
 mod planes;
+mod samplercap;
 mod sheet;
 mod standin;
 mod target_spec;

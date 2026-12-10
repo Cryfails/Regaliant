@@ -455,6 +455,29 @@ pub enum Use {
     TransferDst,
 }
 
+/// One image use at a rendering boundary. The colour attachment view names
+/// mip zero and exactly the layers the next instance loads, stores or resolves.
+#[derive(Clone, Copy)]
+pub struct ImageUse {
+    pub image: vk::Image,
+    pub aspect: vk::ImageAspectFlags,
+    pub usage: Use,
+    pub intent: super::barrier::ImageIntent,
+}
+
+impl ImageUse {
+    pub fn new(image: vk::Image, aspect: vk::ImageAspectFlags, usage: Use) -> Self {
+        Self { image, aspect, usage, intent: super::barrier::ImageIntent::Preserve }
+    }
+
+    pub fn color(image: vk::Image, (first, count): (u32, u32)) -> Self {
+        Self {
+            image, aspect: vk::ImageAspectFlags::COLOR, usage: Use::Color,
+            intent: super::barrier::ImageIntent::ColorAttachment { first, count },
+        }
+    }
+}
+
 /// Lane A: records the frame's work into one `VkQueue`, in walk order.
 ///
 /// `buffer_use` and `image_use` order a command after earlier uses in this recorder only; earlier recorders are
@@ -486,6 +509,12 @@ pub trait Recorder {
     }
     /// The same for an image (the whole `aspect` of it); also moves it to the layout `u` needs.
     fn image_use(&mut self, image: vk::Image, aspect: vk::ImageAspectFlags, u: Use);
+    /// Declares a rendering boundary's image uses together, outside rendering.
+    fn image_uses(&mut self, uses: &[ImageUse]) {
+        for &ImageUse { image, aspect, usage, .. } in uses {
+            self.image_use(image, aspect, usage);
+        }
+    }
     /// Replay records on the main graphics/compute family. Live uses the recording slot's family.
     fn graphics_queue(&self) -> bool { true }
     /// Emit a transfer clear after the caller admits the queue and transitions the image.

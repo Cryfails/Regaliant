@@ -30,7 +30,7 @@ use super::live_ring::LiveRings;
 use super::lr::count;
 use super::issue::arena::{DevRun, DeviceRuns};
 use super::issue::barrier::{ClearEvidence, Hazards, Held as DepthPattern, ImageIntent, ImgStep, Initialize, Steps as ImageSteps, Subresources, Unbounded, layout_of, note_layout, record_step, record_steps};
-use super::issue::seam::{Arena, BufRef, CompareFacts, Ctx, DispatchConsumer, DumpFacts, FrameStart, Hole, HoleSink, ImageStore, ImageUses, Io, LiveBook, Recorder, ShaderStore, Span, Surface, Unrun, UnrunBook, Use, hole};
+use super::issue::seam::{Arena, BufRef, CompareFacts, Ctx, DispatchConsumer, DumpFacts, FrameStart, Hole, HoleSink, ImageStore, ImageUse, ImageUses, Io, LiveBook, Recorder, ShaderStore, Span, Surface, Unrun, UnrunBook, Use, hole};
 use super::lockstat::{self, Counts, Flight, InCall};
 use super::reader::{CommandCtx, CommandHook, Reader};
 use super::savefmt::RegSeed;
@@ -805,7 +805,7 @@ pub struct SpineRecorder {
     leaf: Arc<RenderLeaf>,
     /// The uses the command being recorded has declared since its last `cmd()` (a command declares its uses, then takes its command
     /// buffer): if a wait for another queue closes the batch between two of them, they are declared again in the new batch (`carry`).
-    pending_images: Vec<(vk::Image, vk::ImageAspectFlags, Use)>,
+    pending_images: Vec<ImageUse>,
     pending_bufs: Vec<(BufRef, Use, bool, u8)>,
 }
 
@@ -1013,11 +1013,11 @@ impl SpineRecorder {
             }
             let mut steps: Vec<(vk::Image, vk::ImageAspectFlags, ImgStep)> = Vec::new();
             let mut again = false;
-            for (image, aspect, u) in self.pending_images.clone() {
-                match self.claim_image(image, aspect, u, ImageIntent::Preserve) {
+            for ImageUse { image, aspect, usage, intent } in self.pending_images.clone() {
+                match self.claim_image(image, aspect, usage, intent) {
                     Ok(step) => {
                         // (Declared again in the new batch, from home: the key table is told the layout the use needs.)
-                        note_layout(image, layout_of(u, aspect));
+                        note_layout(image, layout_of(usage, aspect));
                         step.append(&mut steps, image, aspect);
                     }
                     Err(Refuse::Buried) => return self.refuse_buried(),
@@ -1029,7 +1029,7 @@ impl SpineRecorder {
                             self.ops.images_move(cb, &steps);
                             steps.clear();
                         }
-                        if self.wait_for(&need, Some(u)).is_err() {
+                        if self.wait_for(&need, Some(usage)).is_err() {
                             return false;
                         }
                         again = true;
@@ -1051,12 +1051,23 @@ impl SpineRecorder {
         false
     }
 
+    fn flush_image_steps(&mut self, steps: &mut Vec<(vk::Image, vk::ImageAspectFlags, ImgStep)>) {
+        if !steps.is_empty() {
+            self.leaf.close_if(self.cb);
+            self.ops.images_move(self.cb, steps);
+            steps.clear();
+        }
+    }
+
     /// One use of an image declared in the open batch: waits for what another queue left uncovered (before the command buffer is
     /// opened, so a wait never closes a batch that holds only the barrier that begins it), claims the image, records the barrier.
-    fn declare_image(&mut self, image: vk::Image, aspect: vk::ImageAspectFlags, u: Use, intent: ImageIntent) -> bool {
+    fn declare_image(&mut self, image: vk::Image, aspect: vk::ImageAspectFlags, u: Use, intent: ImageIntent, mut batch: Option<&mut Vec<(vk::Image, vk::ImageAspectFlags, ImgStep)>>) -> bool {
         for _ in 0..CARRY_MAX {
             let need = self.image_needs(image);
             if !need.is_empty() {
+                if let Some(steps) = batch.as_deref_mut() {
+                    self.flush_image_steps(steps);
+                }
                 match self.wait_for(&need, Some(u)) {
                     Ok(true) => {
                         if !self.carry() {
@@ -1073,6 +1084,9 @@ impl SpineRecorder {
             // writing use waits for it): one global barrier. Both debts are asked, so each is settled.
             let (after_write, after_read) = (self.unb.take_write(), self.unb.take_read_for(u));
             if after_write || after_read {
+                if let Some(steps) = batch.as_deref_mut() {
+                    self.flush_image_steps(steps);
+                }
                 // (L4: a barrier is recorded outside a rendering instance.)
                 self.leaf.close_if(cb);
                 self.ops.barrier_all(cb);
@@ -1083,6 +1097,10 @@ impl SpineRecorder {
                     // The image is in the layout the use needs (a use with no step is in it already): the key table is told, whether or
                     // not a barrier was needed (the first use of an image at its home layout needs none).
                     note_layout(image, layout_of(u, aspect));
+                    if let Some(steps) = batch.as_deref_mut() {
+                        step.append(steps, image, aspect);
+                        return true;
+                    }
                     match step {
                         ImageSteps::None => {}
                         ImageSteps::One(s) => {
@@ -1100,15 +1118,20 @@ impl SpineRecorder {
                 }
                 Err(Refuse::Buried) => return self.refuse_buried(),
                 // Another queue claimed the image between the look and the claim: wait for it, then ask again.
-                Err(Refuse::Need(need)) => match self.wait_for(&need, Some(u)) {
-                    Ok(true) => {
-                        if !self.carry() {
-                            return false;
-                        }
+                Err(Refuse::Need(need)) => {
+                    if let Some(steps) = batch.as_deref_mut() {
+                        self.flush_image_steps(steps);
                     }
-                    Ok(false) => {}
-                    Err(()) => return false,
-                },
+                    match self.wait_for(&need, Some(u)) {
+                        Ok(true) => {
+                            if !self.carry() {
+                                return false;
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(()) => return false,
+                    }
+                }
             }
         }
         self.arena.life().stats().carry_unsettled.fetch_add(1, Ordering::Relaxed);
@@ -1165,10 +1188,22 @@ impl Recorder for SpineRecorder {
         // Another queue's newest use of the image that this queue does not yet wait for: this queue's work from here on waits for its
         // batch (a timeline wait in the submit), so the image is in its home layout and its writes are visible when this use runs
         // (`imagelife`). The use is then claimed under the same lock that checked it.
-        if !self.declare_image(image, aspect, u, ImageIntent::Preserve) {
+        if !self.declare_image(image, aspect, u, ImageIntent::Preserve, None) {
             return;
         }
-        self.pending_images.push((image, aspect, u));
+        self.pending_images.push(ImageUse::new(image, aspect, u));
+    }
+
+    fn image_uses(&mut self, uses: &[ImageUse]) {
+        let mut steps = Vec::new();
+        for &usage in uses {
+            let ImageUse { image, aspect, usage: u, intent } = usage;
+            if !self.declare_image(image, aspect, u, intent, Some(&mut steps)) {
+                break;
+            }
+            self.pending_images.push(usage);
+        }
+        self.flush_image_steps(&mut steps);
     }
 
     fn graphics_queue(&self) -> bool {
@@ -1176,14 +1211,14 @@ impl Recorder for SpineRecorder {
     }
 
     fn image_initialize(&mut self, image: vk::Image, aspect: vk::ImageAspectFlags, init: Initialize) {
-        if self.declare_image(image, aspect, Use::TransferDst, ImageIntent::Initialize(init)) {
-            self.pending_images.push((image, aspect, Use::TransferDst));
+        if self.declare_image(image, aspect, Use::TransferDst, ImageIntent::Initialize(init), None) {
+            self.pending_images.push(ImageUse::new(image, aspect, Use::TransferDst));
         }
     }
 
     fn depth_attachment_clear(&mut self, image: vk::Image, aspect: vk::ImageAspectFlags, u: Use) {
-        if self.declare_image(image, aspect, u, ImageIntent::AttachmentClear) {
-            self.pending_images.push((image, aspect, u));
+        if self.declare_image(image, aspect, u, ImageIntent::AttachmentClear, None) {
+            self.pending_images.push(ImageUse::new(image, aspect, u));
         }
     }
 
@@ -5674,14 +5709,14 @@ mod tests {
         {
             let mut rec = r.queue.rec.lock();
             rec.image_use(img, color, Use::Color);
-            rec.image_use(img, color, Use::Color); // the next pass of the same target: no barrier in between
+            rec.image_use(img, color, Use::Color); // a separate pass on the same target
         }
         r.spine.flush(r.slot).unwrap();
         let v2 = r.spine.open_value(r.slot);
         r.queue.rec.lock().image_use(img, color, Use::Read);
         r.spine.flush(r.slot).unwrap();
         let n = |ops: &[String]| ops.iter().filter(|o| *o == "image_barrier").count();
-        assert_eq!(n(&r.ops_of(v1)), 2, "UNDEFINED to the attachment layout, then home: {:?}", r.ops_of(v1));
+        assert_eq!(n(&r.ops_of(v1)), 3, "initial transition, same-layout memory dependency, then home: {:?}", r.ops_of(v1));
         assert_eq!(n(&r.ops_of(v2)), 2, "home to read-only, then home: {:?}", r.ops_of(v2));
         // Nothing waited: one queue.
         assert!(r.spine.done_value(r.slot) <= v2);
@@ -6689,6 +6724,32 @@ mod tests {
 
     fn index_of(ops: &[String], what: &str) -> usize {
         ops.iter().position(|o| o.starts_with(what)).unwrap_or_else(|| panic!("{what} missing from {ops:?}"))
+    }
+
+    #[test]
+    fn live_color_resolve_and_sample_dependencies_use_one_barrier_call_at_the_boundary() {
+        let r = Rig::new(true);
+        let color = vk::ImageAspectFlags::COLOR;
+        let source = vk::Image::from_raw(0x22_001);
+        let destination = vk::Image::from_raw(0x22_002);
+        let sampled = vk::Image::from_raw(0x22_003);
+        let mut rec = r.queue.rec.lock();
+        rec.image_uses(&[ImageUse::color(source, (2, 1)), ImageUse::color(sampled, (0, 1))]);
+        let cb = rec.cmd();
+        r.leaf.begin(cb);
+        // The resolve loads the raster pass's source and writes a different
+        // layer in its destination. The leaf must end before the dependency.
+        rec.image_uses(&[ImageUse::color(source, (2, 1)), ImageUse::color(destination, (4, 1))]);
+        assert_eq!(rec.cmd(), cb);
+        assert!(!r.leaf.is_open(cb));
+        // Sample both outputs at the next raster boundary.
+        rec.image_uses(&[ImageUse::new(destination, color, Use::Read), ImageUse::new(sampled, color, Use::Read)]);
+        assert_eq!(rec.cmd(), cb);
+        // No image barrier on read-after-read or disjoint attachment layers.
+        rec.image_uses(&[ImageUse::new(destination, color, Use::Read), ImageUse::color(source, (3, 1))]);
+        let events: Vec<_> = r.log.lock().iter().map(|(_, op)| op.clone()).collect();
+        let relevant: Vec<_> = events.iter().filter(|e| *e == "end_rendering" || e.starts_with("images_move")).map(String::as_str).collect();
+        assert_eq!(relevant, ["images_move 2", "end_rendering", "images_move 2", "images_move 2"]);
     }
 
     #[test]

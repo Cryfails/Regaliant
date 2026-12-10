@@ -1,6 +1,6 @@
 //! Colour load policy shared by raster and fixed-function resolve.
 
-use super::{At, ColorLoad, Ctx, Hole, Surface, refusal};
+use super::{At, ColorLoad, Ctx, Hole, ImageUse, Surface, Targets, refusal};
 use crate::gpu::native_frame::images::CoverRect;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,6 +10,13 @@ pub(in crate::gpu::native_frame) struct Read {
     pub surface: Surface,
     pub layers: (u32, u32),
     pub samples: u32,
+}
+
+pub(super) fn attachment_uses<'a>(colors: &'a [Option<Surface>], targets: &'a Targets) -> impl Iterator<Item = ImageUse> + 'a {
+    let layers = targets.layered.unwrap_or(1);
+    colors.iter().zip(&targets.colors).filter_map(move |(surface, target)| {
+        Some(ImageUse::color(surface.as_ref()?.image, (target.as_ref()?.slices.0, layers)))
+    })
 }
 
 /// Signaled by the recorder that ends rendering, including an external live close.
@@ -63,6 +70,8 @@ impl Plan {
             }
         };
         let mut refused = false;
+        let unknown = loads.iter().any(Option::is_some) && cx.unrun.unknown() != 0;
+        let unknown_roots = if unknown && cx.unrun.run_all() { cx.unrun.unknown_roots() } else { Vec::new() };
         let mut colors = Vec::with_capacity(reads.len());
         for ((read, clear), holes) in reads.iter().zip(clears).zip(holes) {
             let Some(read) = read else {
@@ -71,17 +80,32 @@ impl Plan {
             };
             let load = if let Some(bits) = clear {
                 ColorLoad::Clear(*bits)
-            } else if holes.is_empty() {
-                ColorLoad::Load
-            } else {
-                name_holes(cx, named, *read, holes);
+            } else if unknown || !holes.is_empty() {
+                if unknown {
+                    let base = read.surface.base;
+                    if cx.unrun.run_all() {
+                        cx.unrun.taint_note(refusal::UNRUN_WRITER_READ, base, &unknown_roots);
+                    }
+                    if named.insert((base, refusal::UNRUN_WRITER_READ.into())) {
+                        let mut hole = Hole::new(refusal::UNRUN_WRITER_READ, base);
+                        hole.span = Some(super::super::issue::seam::Span {
+                            base, lo: 0, hi: 0, first: read.layers.0, count: read.layers.1,
+                        });
+                        cx.io.holes.hole(hole);
+                    }
+                }
+                if !holes.is_empty() {
+                    name_holes(cx, named, *read, holes);
+                }
                 refused = true;
                 ColorLoad::Diagnostic
+            } else {
+                ColorLoad::Load
             };
             colors.push(Some((read.surface.view, load)));
         }
         if refused && !cx.unrun.run_all() {
-            return Err(refusal::COLOR_LOAD_UNPROVEN);
+            return Err(if unknown { refusal::UNRUN_WRITER_READ } else { refusal::COLOR_LOAD_UNPROVEN });
         }
         Ok(Self { area, colors })
     }

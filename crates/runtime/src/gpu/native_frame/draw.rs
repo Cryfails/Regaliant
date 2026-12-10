@@ -49,7 +49,7 @@ use super::coverproof::{self, StageCover};
 use super::compute::{LOOP_WATCHDOG_STOPPED, LOOP_WATCHDOG_UNREAD, WATCHDOG_SLOT_BYTES, WATCHDOG_SLOTS};
 use super::forms::{self, FormKey, FormRequest};
 use super::issue::taint;
-use super::issue::seam::{Area, BufRef, Ctx, DrawConsumer, GfxStage, GraphicsKey, GraphicsProgram, Hole, ImageUses, RefillUse, Surface, Use, hole};
+use super::issue::seam::{Area, BufRef, Ctx, DrawConsumer, GfxStage, GraphicsKey, GraphicsProgram, Hole, ImageUse, ImageUses, RefillUse, Surface, Use, hole};
 use super::reader::CommandCtx;
 use super::regs::{Regs, Space};
 use super::resolve::{self, GpuRes, Job};
@@ -3454,11 +3454,13 @@ impl DrawLane {
 
     /// Ends the rendering instance of the open group and keeps the group (its targets and declared uses): `open_group` begins
     /// the instance again.
-    fn pause_group(&mut self) {
+    fn pause_group(&mut self) -> bool {
         if let Some(g) = self.group.as_mut().filter(|g| g.rendering) {
             self.dev.end_tracked_rendering(g.cb, g.color_end.take().as_ref());
             g.rendering = false;
+            return true;
         }
+        false
     }
 
     /// [`super::compute::serve_images`] for a range a draw reads through a buffer (an index range, an indirect argument record, a stage's
@@ -3979,8 +3981,12 @@ impl DrawLane {
             return Err(Skip::of(refusal::COLOR_SLOTS_ALIAS_RESOLVE));
         }
         let source_layers = (pair.source.slices.0, 1);
-        cx.io.rec.image_use(src.image, src.image_aspect, Use::Color);
-        cx.io.rec.image_use(dst.image, dst.image_aspect, Use::Color);
+        let reads = [Some(color_pass::Read { surface: src, layers: source_layers, samples: pair.samples })];
+        let plan = color_pass::Plan::open(cx, &mut self.named, &reads, &[clear.map(|c| c.bits())], area, area)?;
+        cx.io.rec.image_uses(&[
+            ImageUse::color(src.image, source_layers),
+            ImageUse::color(dst.image, (pair.dest.slices.0, 1)),
+        ]);
         if let Some(n) = cx.io.rec.failed() {
             return Err(Skip::of(n));
         }
@@ -3991,8 +3997,6 @@ impl DrawLane {
         if cb == vk::CommandBuffer::null() {
             return Err(Skip::of(refusal::DRAW_NO_COMMAND_BUFFER));
         }
-        let reads = [Some(color_pass::Read { surface: src, layers: source_layers, samples: pair.samples })];
-        let plan = color_pass::Plan::open(cx, &mut self.named, &reads, &[clear.map(|c| c.bits())], area, area)?;
         let clears = clear.as_slice();
         let load = plan.colors[0].expect("fixed resolve source is bound").1;
         let loads = [reads[0].filter(|_| load == ColorLoad::Load)];
@@ -5197,8 +5201,21 @@ impl DrawLane {
             let stamp = resolve::Stamp { recording: cx.io.rec.recording(), start: epoch0, now: cx.io.rec.write_epoch() };
             // A dispatch cannot be recorded inside a rendering instance (Vulkan, vkCmdDispatch): if this resolve cannot join the
             // open batch (a key or layout changed while the draw was prepared, say) the instance pauses and goes on after it.
-            if !self.dev.resolve_joins(cb, stamp, jobs.len(), cx.ring, &runs, uses) {
-                self.pause_group();
+            if !self.dev.resolve_joins(cb, stamp, jobs.len(), cx.ring, &runs, uses) && self.pause_group() {
+                // This draw initially joined an open instance. Its attachments
+                // now have a STORE to order before the resumed instance's LOAD.
+                let group = self.group.as_ref().expect("a paused group");
+                let attachments: Vec<_> = color_pass::attachment_uses(&group.colors, &group.targets).collect();
+                if !attachments.is_empty() {
+                    cx.io.rec.image_uses(&attachments);
+                    let current = cx.io.rec.cmd();
+                    if let Some(why) = cx.io.rec.failed() {
+                        return Err(why);
+                    }
+                    if current != cb || cx.io.rec.recording() != group.rec {
+                        return Err(refusal::DRAW_BATCH_SPLIT);
+                    }
+                }
             }
             self.dev.resolve_loads(cb, &jobs, stamp, at, cx.ring, &runs, uses)?;
             cx.io.rec.read_unbounded();
@@ -5685,6 +5702,7 @@ impl DrawLane {
         }
         {
             g.declared.clear();
+            let mut image_uses = Vec::new();
             for n in needs {
                 match *n {
                     UseKey::Buffer { base, len, write } => {
@@ -5699,14 +5717,14 @@ impl DrawLane {
                         // A depth-read texture is the depth attachment's image: its one use is the `Use::Depth` below, which
                         // already leaves it in DEPTH_STENCIL_READ_ONLY_OPTIMAL; a `Use::Read` would add a conflicting change.
                         for (_, s) in g.textures.iter().filter(|(k, _)| k.0 == t).filter(|_| !g.depth_read.contains(&t)) {
-                            cx.io.rec.image_use(s.image, s.image_aspect, Use::Read);
+                            image_uses.push(ImageUse::new(s.image, s.image_aspect, Use::Read));
                         }
                     }
                     // The draw's own ranges are in `uses`.
                     UseKey::Index { .. } | UseKey::Args { .. } => {}
                     UseKey::StorageTexture(t) => {
                         for (_, s) in g.storage.iter().filter(|(k, _)| k.0 == t) {
-                            cx.io.rec.image_use(s.image, s.image_aspect, Use::Write);
+                            image_uses.push(ImageUse::new(s.image, s.image_aspect, Use::Write));
                         }
                     }
                     #[cfg(feature = "loop-watchdog")]
@@ -5722,9 +5740,8 @@ impl DrawLane {
                 cx.io.rec.buffer_use(*b, *u);
                 g.declared.push(*k);
             }
-            for s in g.colors.iter().flatten() {
-                cx.io.rec.image_use(s.image, s.image_aspect, Use::Color);
-            }
+            image_uses.extend(color_pass::attachment_uses(&g.colors, tgt));
+            cx.io.rec.image_uses(&image_uses);
             g.form = DepthForm::of(g.depth_sampled, ds_writes(facts));
             if let Some(d) = &g.depth {
                 // The use of the whole rendering instance, not of this draw alone: later draws join the instance with their own

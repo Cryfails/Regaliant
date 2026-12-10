@@ -9,7 +9,7 @@
 
 use crate::gpu::native_frame::hostlife::vk_lost;
 use super::arena::{RangeSet, Written};
-use super::seam::{BufRef, Recorder, Use};
+use super::seam::{BufRef, ImageUse, Recorder, Use};
 use crate::gpu::native_frame::msaa;
 use crate::gpu::native_frame::ring::Ring;
 use crate::gpu::vk::ctx;
@@ -227,6 +227,72 @@ pub struct ImgState {
     pub last: Option<Use>,
 }
 
+/// Layouts are still tracked for the whole image. While a colour image stays
+/// in its attachment layout, only the mip-zero layers used by earlier passes
+/// can conflict with another attachment pass. The usual single interval is inline.
+pub struct TrackedImage {
+    pub state: ImgState,
+    color_layers: Option<ColorLayers>,
+}
+
+struct ColorLayers {
+    first: (u32, u32),
+    more: Vec<(u32, u32)>,
+}
+
+impl ColorLayers {
+    fn add(&mut self, mut range: (u32, u32)) -> bool {
+        let mut intersects = false;
+        let mut merge = |&(lo, hi): &(u32, u32)| {
+            intersects |= lo < range.1 && range.0 < hi;
+            if lo <= range.1 && range.0 <= hi {
+                range = (lo.min(range.0), hi.max(range.1));
+                true
+            } else {
+                false
+            }
+        };
+        let joined_first = merge(&self.first);
+        self.more.retain(|old| !merge(old));
+        if joined_first {
+            self.first = range;
+        } else {
+            self.more.push(range);
+        }
+        intersects
+    }
+}
+
+impl TrackedImage {
+    pub fn new(state: ImgState) -> Self {
+        Self { state, color_layers: None }
+    }
+
+    pub fn use_as(&mut self, u: Use, aspect: vk::ImageAspectFlags, intent: ImageIntent) -> Option<ImgStep> {
+        let (mut step, after) = intent.step(Some(self.state), u, aspect);
+        if let ImageIntent::ColorAttachment { first, count } = intent {
+            let layers = (first, first + count);
+            if self.state.last == Some(Use::Color) {
+                // An unbounded declaration covers the whole image. With exact
+                // ranges, order just the conflicting attachment subresources.
+                if self.color_layers.as_mut().is_none_or(|prior| prior.add(layers)) {
+                    if let Some(s) = step.as_mut().filter(|s| s.old == s.new) {
+                        s.range = Subresources { mip: 0, levels: 1, layer: first, layers: count };
+                    }
+                } else {
+                    step = None;
+                }
+            } else {
+                self.color_layers = Some(ColorLayers { first: layers, more: Vec::new() });
+            }
+        } else {
+            self.color_layers = None;
+        }
+        self.state = after;
+        step
+    }
+}
+
 /// The layout a use of an image with these aspects needs. A shader read of a depth or stencil image is in
 /// DEPTH_STENCIL_READ_ONLY_OPTIMAL: the layout a read-only depth attachment is in, so a draw that reads a plane of its
 /// own depth target and a dispatch that reads it need no change between them.
@@ -251,11 +317,12 @@ pub use depth::{ClearEvidence, DepthLocations, Initialize, Steps, Subresources};
 #[cfg(test)]
 pub use depth::PATTERN_CHANGE;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub enum ImageIntent {
     Preserve,
     Initialize(Initialize),
     AttachmentClear,
+    ColorAttachment { first: u32, count: u32 },
 }
 
 impl ImageIntent {
@@ -273,7 +340,7 @@ impl ImageIntent {
     pub fn initialization(self) -> Option<Initialize> {
         match self {
             Self::Initialize(init) => Some(init),
-            Self::Preserve | Self::AttachmentClear => None,
+            Self::Preserve | Self::AttachmentClear | Self::ColorAttachment { .. } => None,
         }
     }
 }
@@ -298,10 +365,13 @@ pub fn image_step(state: Option<ImgState>, u: Use, aspect: vk::ImageAspectFlags)
     let st = state.unwrap_or(ImgState { layout: vk::ImageLayout::UNDEFINED, last: None });
     let after = ImgState { layout: new, last: Some(u) };
     let after_write = st.last.is_some_and(writes);
-    // A target used as a target again (the next draw's pass): the rendering order is the walk's, no barrier in between.
+    // Vulkan Synchronization and Cache Control, Execution and Memory
+    // Dependencies: "Read-after-write and write-after-write hazards need
+    // appropriate memory dependencies". Ending dynamic rendering does not
+    // supply one. Draws inside an open instance never declare a new colour use.
     let same_target = st.layout == new
         && match (st.last, u) {
-            (Some(Use::Color), Use::Color) | (Some(Use::Depth { write: true }), Use::Depth { write: true }) => true,
+            (Some(Use::Depth { write: true }), Use::Depth { write: true }) => true,
             (Some(Use::DepthSplit { depth_writes: a }), Use::DepthSplit { depth_writes: b }) => a == b,
             _ => false,
         };
@@ -427,11 +497,33 @@ impl LocChain {
 
 /// One image memory barrier; keep the chained location data alive until recording returns.
 fn image_barrier(image: vk::Image, aspect: vk::ImageAspectFlags, step: ImgStep) -> vk::ImageMemoryBarrier2<'static> {
+    use vk::{AccessFlags2 as A, ImageLayout as L, PipelineStageFlags2 as S};
+    let (mut src_stage, mut src_access) = (S::ALL_COMMANDS, A::MEMORY_WRITE);
+    let (mut dst_stage, mut dst_access) = (S::ALL_COMMANDS, A::MEMORY_READ | A::MEMORY_WRITE);
+    if aspect == vk::ImageAspectFlags::COLOR && (step.old == L::COLOR_ATTACHMENT_OPTIMAL || step.new == L::COLOR_ATTACHMENT_OPTIMAL) {
+        // Vulkan Render Pass, Load/Store and Multisample Resolve Operations:
+        // colour loads, stores and fixed-function resolves "execute in the
+        // VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT pipeline stage".
+        // Resolve reads its source and writes its destination.
+        (src_stage, src_access) = match step.old {
+            L::COLOR_ATTACHMENT_OPTIMAL => (S::COLOR_ATTACHMENT_OUTPUT, A::COLOR_ATTACHMENT_WRITE),
+            L::TRANSFER_DST_OPTIMAL => (S::ALL_TRANSFER, A::TRANSFER_WRITE),
+            L::TRANSFER_SRC_OPTIMAL => (S::ALL_TRANSFER, A::empty()),
+            _ => (src_stage, src_access),
+        };
+        (dst_stage, dst_access) = match step.new {
+            L::COLOR_ATTACHMENT_OPTIMAL => (S::COLOR_ATTACHMENT_OUTPUT, A::COLOR_ATTACHMENT_READ | A::COLOR_ATTACHMENT_WRITE),
+            L::SHADER_READ_ONLY_OPTIMAL => (S::ALL_COMMANDS, A::SHADER_SAMPLED_READ | A::INPUT_ATTACHMENT_READ),
+            L::TRANSFER_SRC_OPTIMAL => (S::ALL_TRANSFER, A::TRANSFER_READ),
+            L::TRANSFER_DST_OPTIMAL => (S::ALL_TRANSFER, A::TRANSFER_WRITE),
+            _ => (dst_stage, dst_access),
+        };
+    }
     vk::ImageMemoryBarrier2::default()
-        .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-        .src_access_mask(if step.after_write { vk::AccessFlags2::MEMORY_WRITE } else { vk::AccessFlags2::empty() })
-        .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-        .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
+        .src_stage_mask(src_stage)
+        .src_access_mask(if step.after_write { src_access } else { A::empty() })
+        .dst_stage_mask(dst_stage)
+        .dst_access_mask(dst_access)
         .old_layout(step.old)
         .new_layout(step.new)
         .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
@@ -487,7 +579,7 @@ pub struct VkRecorder {
     /// A command buffer was submitted before this one: its first command is a barrier.
     submitted: bool,
     hazards: Hazards,
-    images: HashMap<vk::Image, ImgState>,
+    images: HashMap<vk::Image, TrackedImage>,
     /// Multisampled depth contents and the sample locations that go with their layout.
     locs: DepthLocations,
     /// The images now in a layout the descriptor a shader wrote may not name (`Watched`): the ones the bindless table can reach are
@@ -665,14 +757,7 @@ impl VkRecorder {
     }
 
     fn use_image(&mut self, image: vk::Image, aspect: vk::ImageAspectFlags, u: Use, intent: ImageIntent) {
-        self.begin();
-        self.after_unbounded_write();
-        if self.unb.take_read_for(u) {
-            self.memory_barrier();
-            self.hazards.reset();
-        }
-        let (step, after) = intent.step(self.images.get(&image).copied(), u, aspect);
-        match self.locs.steps(image, aspect, step, intent.initialization()) {
+        match self.plan_image(image, aspect, u, intent) {
             Steps::None => {}
             Steps::One(s) => record_step(self.cmd, image, aspect, s),
             steps @ Steps::Split(_) => {
@@ -681,10 +766,22 @@ impl VkRecorder {
                 record_steps(self.cmd, &list);
             }
         }
-        self.images.insert(image, after);
+    }
+
+    fn plan_image(&mut self, image: vk::Image, aspect: vk::ImageAspectFlags, u: Use, intent: ImageIntent) -> Steps {
+        self.begin();
+        self.after_unbounded_write();
+        if self.unb.take_read_for(u) {
+            self.memory_barrier();
+            self.hazards.reset();
+        }
+        let tracked = self.images.entry(image).or_insert_with(|| TrackedImage::new(ImgState { layout: vk::ImageLayout::UNDEFINED, last: None }));
+        let step = tracked.use_as(u, aspect, intent);
+        let layout = tracked.state.layout;
         self.hazards.note_image(u);
-        note_layout(image, after.layout);
-        self.watched.note(image, aspect, after.layout);
+        note_layout(image, layout);
+        self.watched.note(image, aspect, layout);
+        self.locs.steps(image, aspect, step, intent.initialization())
     }
 
     /// The first use after a command that may have written any byte: one global barrier (the same as `memory_barrier`), and what
@@ -1061,13 +1158,13 @@ impl Recorder for VkRecorder {
         }
         let mut steps = Vec::with_capacity(moved.len());
         for &(image, aspect, new) in &moved {
-            let old = self.images.get(&image).map_or(vk::ImageLayout::UNDEFINED, |s| s.layout);
+            let old = self.images.get(&image).map_or(vk::ImageLayout::UNDEFINED, |s| s.state.layout);
             let step = ImgStep { old, new, after_write: true, locations: None, range: Subresources::WHOLE };
             self.locs.steps(image, aspect, Some(step), None).append(&mut steps, image, aspect);
         }
         record_steps(self.cmd, &steps);
         for &(image, aspect, new) in &moved {
-            self.images.insert(image, ImgState { layout: new, last: Some(Use::Write) });
+            self.images.insert(image, TrackedImage::new(ImgState { layout: new, last: Some(Use::Write) }));
             self.watched.note(image, aspect, new);
             note_layout(image, new);
         }
@@ -1084,6 +1181,14 @@ impl Recorder for VkRecorder {
 
     fn image_use(&mut self, image: vk::Image, aspect: vk::ImageAspectFlags, u: Use) {
         self.use_image(image, aspect, u, ImageIntent::Preserve);
+    }
+
+    fn image_uses(&mut self, uses: &[ImageUse]) {
+        let mut steps = Vec::new();
+        for &ImageUse { image, aspect, usage, intent } in uses {
+            self.plan_image(image, aspect, usage, intent).append(&mut steps, image, aspect);
+        }
+        record_steps(self.cmd, &steps);
     }
 
     fn image_initialize(&mut self, image: vk::Image, aspect: vk::ImageAspectFlags, init: Initialize) {
@@ -1389,16 +1494,62 @@ mod tests {
     }
 
     #[test]
-    fn a_target_used_as_a_target_again_needs_no_barrier() {
+    fn separate_color_passes_need_a_memory_dependency_without_a_layout_change() {
         const C: vk::ImageAspectFlags = vk::ImageAspectFlags::COLOR;
         let (_, st) = image_step(None, Use::Color, C);
-        let (s, st) = image_step(Some(st), Use::Color, C);
-        assert_eq!(s, None, "the next draw's pass on the same target");
+        let (step, st) = image_step(Some(st), Use::Color, C);
+        let barrier = image_barrier(vk::Image::null(), C, step.expect("attachment store before next load"));
+        use vk::{AccessFlags2 as A, ImageLayout as L, PipelineStageFlags2 as S};
+        assert_eq!((barrier.old_layout, barrier.new_layout), (L::COLOR_ATTACHMENT_OPTIMAL, L::COLOR_ATTACHMENT_OPTIMAL));
+        assert_eq!((barrier.src_stage_mask, barrier.src_access_mask), (S::COLOR_ATTACHMENT_OUTPUT, A::COLOR_ATTACHMENT_WRITE));
+        assert_eq!((barrier.dst_stage_mask, barrier.dst_access_mask), (S::COLOR_ATTACHMENT_OUTPUT, A::COLOR_ATTACHMENT_READ | A::COLOR_ATTACHMENT_WRITE));
         let (s, _) = image_step(Some(st), Use::Read, C);
         assert_eq!(s.map(|x| (x.old, x.new, x.after_write)), Some((vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, true)));
         let (_, d) = image_step(None, Use::Depth { write: true }, C);
+        assert!(image_step(Some(d), Use::Depth { write: true }, C).0.is_none(), "unchanged depth-only rule");
         let (s, _) = image_step(Some(d), Use::Depth { write: false }, C);
         assert_eq!(s.map(|x| x.after_write), Some(true), "a depth test after depth writes");
+    }
+
+    #[test]
+    fn color_attachment_dependencies_follow_touched_layers_and_consumer_access() {
+        use vk::{AccessFlags2 as A, ImageLayout as L, PipelineStageFlags2 as S};
+        const C: vk::ImageAspectFlags = vk::ImageAspectFlags::COLOR;
+        let mut image = TrackedImage::new(ImgState { layout: L::UNDEFINED, last: None });
+        let attachment = |first, count| ImageIntent::ColorAttachment { first, count };
+        let first = image.use_as(Use::Color, C, attachment(4, 2)).unwrap();
+        assert_eq!((first.old, first.range, first.after_write), (L::UNDEFINED, Subresources::WHOLE, false));
+        assert!(image.use_as(Use::Color, C, attachment(0, 2)).is_none(), "disjoint pass");
+        assert!(image.use_as(Use::Color, C, attachment(2, 2)).is_none(), "adjacent pass");
+        for layer in 0..6 {
+            let step = image.use_as(Use::Color, C, attachment(layer, 1)).expect("a prior pass stored this layer");
+            assert_eq!(step.range, Subresources { mip: 0, levels: 1, layer, layers: 1 });
+            assert_eq!((step.old, step.new, step.after_write), (L::COLOR_ATTACHMENT_OPTIMAL, L::COLOR_ATTACHMENT_OPTIMAL, true));
+        }
+        assert!(image.use_as(Use::Color, C, attachment(7, 1)).is_none());
+        for (usage, stage, access) in [
+            (Use::Read, S::ALL_COMMANDS, A::SHADER_SAMPLED_READ | A::INPUT_ATTACHMENT_READ),
+            (Use::TransferSrc, S::ALL_TRANSFER, A::TRANSFER_READ),
+            (Use::TransferDst, S::ALL_TRANSFER, A::TRANSFER_WRITE),
+            (Use::Write, S::ALL_COMMANDS, A::MEMORY_READ | A::MEMORY_WRITE),
+        ] {
+            let (step, _) = image_step(Some(image.state), usage, C);
+            let barrier = image_barrier(vk::Image::null(), C, step.unwrap());
+            assert_eq!((barrier.src_stage_mask, barrier.src_access_mask), (S::COLOR_ATTACHMENT_OUTPUT, A::COLOR_ATTACHMENT_WRITE));
+            assert_eq!((barrier.dst_stage_mask, barrier.dst_access_mask), (stage, access));
+        }
+        for (producer, stage, access) in [
+            (Use::Write, S::ALL_COMMANDS, A::MEMORY_WRITE),
+            (Use::TransferDst, S::ALL_TRANSFER, A::TRANSFER_WRITE),
+        ] {
+            image.use_as(producer, C, ImageIntent::Preserve);
+            let barrier = image_barrier(vk::Image::null(), C, image.use_as(Use::Color, C, attachment(4, 1)).unwrap());
+            assert_eq!((barrier.src_stage_mask, barrier.src_access_mask), (stage, access));
+            assert_eq!((barrier.dst_stage_mask, barrier.dst_access_mask), (S::COLOR_ATTACHMENT_OUTPUT, A::COLOR_ATTACHMENT_READ | A::COLOR_ATTACHMENT_WRITE));
+            assert_eq!(barrier.subresource_range.layer_count, vk::REMAINING_ARRAY_LAYERS);
+        }
+        image.use_as(Use::Read, C, ImageIntent::Preserve).unwrap();
+        assert!(image.use_as(Use::Read, C, ImageIntent::Preserve).is_none());
     }
 
     #[test]

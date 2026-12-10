@@ -3378,7 +3378,7 @@ fn a_draw_touches_the_layers_named_by_its_view_without_initializing_them() {
     let mut one = regs.clone();
     set(&mut one, 0x2881C, 1 << 21 | 1 << 18);
     assert_eq!(r.auto(&one), Verdict::Done);
-    assert_eq!(proved_covers(&r, base), [((0, 1), Must::Rect { rect: (20, 10, 100, 90), extent: (0, 0) })]);
+    assert_eq!(proved_covers(&r, base), [((0, 1), Must::Nothing)]);
 }
 
 #[test]
@@ -4128,6 +4128,27 @@ fn cp3resid_cb_resolve_proves_surfaces_with_geometry_and_shaders_unavailable() {
     let events = r.take();
     assert_eq!(count(&events, "draw"), 0);
     assert_eq!(count(&events, "begin"), 1);
+
+    // A writer with unknown reach also invalidates a previously complete
+    // source. Strict stops before begin; run-all taints the resolve by name.
+    for run_all in [false, true] {
+        let mut r = rig();
+        r.unrun.run_all = run_all;
+        r.unrun.raise("unknown_color_writer");
+        r.imgs.initialize_color(pair.source.base, 2, None);
+        assert_eq!(r.auto(&sliced), if run_all { Verdict::Done } else { Verdict::Skip(refusal::UNRUN_WRITER_READ) });
+        assert!(proved_covers(&r, pair.dest.base).is_empty());
+        assert!(r.imgs.writes.contains(&("refused", pair.dest.base)));
+        let span = r.holes.0.iter().find(|h| h.name == refusal::UNRUN_WRITER_READ && h.addr == pair.source.base)
+            .and_then(|h| h.span.as_ref()).expect("the resolve's source layers are named");
+        assert_eq!((span.first, span.count), (2, 1));
+        if run_all {
+            assert_eq!(r.passes.borrow()[0].colors[0].unwrap().1, ColorLoad::Diagnostic);
+            assert!(r.unrun.taint.cmds[&3].iter().any(|reason| reason.kind == refusal::UNRUN_WRITER_READ));
+        } else {
+            assert!(r.passes.borrow().is_empty());
+        }
+    }
 
     // The fixed resolve still validates POPS fields. Valid fields do not require an interlock on a draw with no fragments.
     for samples in 0..=7 {

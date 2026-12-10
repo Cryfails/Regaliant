@@ -38,6 +38,19 @@
 //!   named hole is named, e.g. the levels a record lacks), `nonres` spans merged (union, sorted, disjoint) and, beside the frame,
 //!   `cpur-<i>.bin` (`frame.<i>.cpur=cpur-<i>.bin releases=<n> versions=<m>`): the CPU page versions a read after a wait release
 //!   sees (`encode_cpur`).
+//! - Kernel map table (optional, no new format label: files named by meta lines, as `cpuw`/`cpuv` are; a save without the lines reads
+//!   as before). `maps-<i>.bin`: the raw deflate (`miniz_oxide`) of the kernel's mapping table at the frame's hold (`mem::map_snapshot`),
+//!   records of 40 bytes {start u64, size u64, phys u64, prot u32, mtype i32, kind u8, flags u8, 6 zero bytes} sorted by start and
+//!   disjoint; `kind` and `prot` are the values the title's map calls gave the kernel (kind 0 Reserved, 1 Direct, 2 Flexible,
+//!   3 Module, 4 Internal; prot bits 0x1 CPU read, 0x2 CPU write, 0x4 CPU exec, 0x10 GPU read, 0x20 GPU write, the word whole);
+//!   `flags` bit 0 file map, bit 1 the host's own reservation, bit 2 `prot` has other bits. `cls-<i>.bin`: one byte per record of
+//!   `frame-<i>.blocks`, same order: bits 0..=4 CPU read, CPU write, CPU exec, GPU read, GPU write, bits 5..=7 the kind; `0xFE`: no
+//!   mapping under the block at the hold; `0xFF`: the block spans mapped and unmapped bytes or records of different class (the
+//!   table is the exact answer). `meta.txt`: `frame.<i>.maps=maps-<i>.bin records=<n> gen=<g0>..<g1> changes_known=<0|1>
+//!   cls=cls-<i>.bin` (`g0` the table's generation at the hold, `g1` at the frame's end, `changes_known` 0 when the kernel's change
+//!   log no longer reached back to `g0`), `prt.<i>.<k>=<index 0..=2> <base hex> <size hex>` (the partially-resident-texture
+//!   apertures the title set, `sceKernelSetPrtAperture`; set ones only) and `mapchg.<i>.<k>=<generation> <start hex> <end hex>` (the
+//!   mapping changes between the hold and the frame's end: data, not holes).
 //! - `regs-<i>.bin` (NFSAVE2): each queue's register state at the frame's start (`RegSeed`, `encode_regs`).
 //! - `picture-<i>.png`: the old core's presented picture of frame i.
 //!
@@ -842,6 +855,196 @@ pub fn write_frame_blocks(dir: &Path, i: usize, blocks: &[(u64, u64)]) -> std::i
 }
 
 // ---------------------------------------------------------------------------------------------
+// The kernel map table at the hold (`maps-<i>.bin`, `cls-<i>.bin`, `prt` and `mapchg` lines)
+// ---------------------------------------------------------------------------------------------
+
+use crate::mem::{MapRec, VmaKind, MAP_FLAG_EXTRA_PROT, MAP_FLAG_FILE, MAP_FLAG_HOST_HOLE, PROT_KNOWN};
+
+/// One record of `maps-<i>.bin` before deflate.
+const MAP_REC: usize = 40;
+/// The class byte of a block with no mapping under it at the hold.
+pub const CLS_UNMAPPED: u8 = 0xFE;
+/// The class byte of a block over mapped and unmapped bytes, or over records of different class.
+pub const CLS_MIXED: u8 = 0xFF;
+/// The partially-resident-texture apertures the kernel keeps (`sceKernelSetPrtAperture`: index 0 to 2).
+pub const PRT_SLOTS: u32 = 3;
+
+/// The class byte of memory of `kind` (`VmaKind::code`) with the title's protection word `prot`: bits 0..=4 CPU read, CPU write, CPU exec,
+/// GPU read, GPU write (the kernel's `PROT_*` bits, the two GPU ones moved down by one), bits 5..=7 the kind. Other protection bits are
+/// not in the byte (the record keeps the whole word and flags them).
+pub fn class_byte(kind: u8, prot: u32) -> u8 {
+    ((prot & 7) | ((prot >> 1) & 0x18)) as u8 | kind << 5
+}
+
+/// Whether `c` is a class byte a writer makes: the two marks, or a kind a record can have.
+pub fn class_byte_valid(c: u8) -> bool {
+    c == CLS_UNMAPPED || c == CLS_MIXED || VmaKind::from_code(c >> 5).is_some()
+}
+
+/// What `meta.txt` says of a frame's `maps-<i>.bin`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MapsMeta {
+    /// Records in `maps-<i>.bin`.
+    pub records: u64,
+    /// The table's generation at the hold and at the frame's end.
+    pub gen0: u64,
+    pub gen1: u64,
+    /// The kernel's change log still reached back to `gen0` at the frame's end (`mapchg` lists every change in between).
+    pub changes_known: bool,
+}
+
+impl MapsMeta {
+    /// The `frame.<i>.maps=` line (no newline).
+    pub fn line(&self, i: usize) -> String {
+        format!("frame.{i}.maps=maps-{i}.bin records={} gen={}..{} changes_known={} cls=cls-{i}.bin", self.records, self.gen0, self.gen1, self.changes_known as u8)
+    }
+
+    /// Parses the value of `frame.<i>.maps`; every token must be there exactly once and the file names must be frame `i`'s.
+    pub fn parse(i: usize, v: &str) -> Result<MapsMeta, String> {
+        let bad = || format!("meta.txt: frame.{i}.maps={v:?} is not maps-<i>.bin records=<n> gen=<g0>..<g1> changes_known=<0|1> cls=cls-<i>.bin");
+        let mut t = v.split_whitespace();
+        if t.next() != Some(&format!("maps-{i}.bin")) {
+            return Err(bad());
+        }
+        let num = |tok: Option<&str>, key: &str| tok.and_then(|x| x.strip_prefix(key)).and_then(|n| n.parse::<u64>().ok());
+        let records = num(t.next(), "records=").ok_or_else(bad)?;
+        let (g0, g1) = t.next().and_then(|x| x.strip_prefix("gen=")).and_then(|x| x.split_once("..")).ok_or_else(bad)?;
+        let (gen0, gen1) = (g0.parse::<u64>().map_err(|_| bad())?, g1.parse::<u64>().map_err(|_| bad())?);
+        let changes_known = match num(t.next(), "changes_known=") {
+            Some(0) => false,
+            Some(1) => true,
+            _ => return Err(bad()),
+        };
+        if t.next() != Some(&format!("cls=cls-{i}.bin")) || t.next().is_some() || gen1 < gen0 {
+            return Err(bad());
+        }
+        Ok(MapsMeta { records, gen0, gen1, changes_known })
+    }
+}
+
+/// Parses frame `i`'s `prt.<i>.<k>` lines: index 0 to 2 (a third aperture is the last the kernel has), a size, each index once.
+pub fn parse_prt<'a>(i: usize, get: &dyn Fn(&str) -> Option<&'a str>) -> Result<Vec<(u32, u64, u64)>, String> {
+    let mut out: Vec<(u32, u64, u64)> = Vec::new();
+    for k in 0.. {
+        let Some(v) = get(&format!("prt.{i}.{k}")) else { break };
+        let bad = || format!("meta.txt: prt.{i}.{k}={v:?} is not <index 0..=2> <base hex> <size hex>");
+        let mut p = v.split_whitespace();
+        let (idx, base, size) = (p.next().ok_or_else(bad)?, p.next().ok_or_else(bad)?, p.next().ok_or_else(bad)?);
+        let hex = |x: &str| u64::from_str_radix(x, 16).map_err(|_| bad());
+        let index: u32 = idx.parse().map_err(|_| bad())?;
+        let (base, size) = (hex(base)?, hex(size)?);
+        if p.next().is_some() || index >= PRT_SLOTS || size == 0 || base.checked_add(size).is_none() || out.iter().any(|o| o.0 == index) {
+            return Err(bad());
+        }
+        out.push((index, base, size));
+    }
+    Ok(out)
+}
+
+/// Parses frame `i`'s `mapchg.<i>.<k>` lines: a generation and a non-empty range.
+pub fn parse_mapchg<'a>(i: usize, get: &dyn Fn(&str) -> Option<&'a str>) -> Result<Vec<(u64, u64, u64)>, String> {
+    let mut out = Vec::new();
+    for k in 0.. {
+        let Some(v) = get(&format!("mapchg.{i}.{k}")) else { break };
+        let bad = || format!("meta.txt: mapchg.{i}.{k}={v:?} is not <generation> <start hex> <end hex>");
+        let mut p = v.split_whitespace();
+        let (g, lo, hi) = (p.next().ok_or_else(bad)?, p.next().ok_or_else(bad)?, p.next().ok_or_else(bad)?);
+        let (g, lo, hi) = (g.parse::<u64>().map_err(|_| bad())?, u64::from_str_radix(lo, 16).map_err(|_| bad())?, u64::from_str_radix(hi, 16).map_err(|_| bad())?);
+        if p.next().is_some() || lo >= hi {
+            return Err(bad());
+        }
+        out.push((g, lo, hi));
+    }
+    Ok(out)
+}
+
+/// Encodes the map table (sorted, disjoint) as the raw deflate of its 40-byte records.
+pub fn encode_maps(recs: &[MapRec]) -> Vec<u8> {
+    let mut raw = Vec::with_capacity(recs.len() * MAP_REC);
+    for r in recs {
+        raw.extend_from_slice(&r.start.to_le_bytes());
+        raw.extend_from_slice(&r.size.to_le_bytes());
+        raw.extend_from_slice(&r.phys.to_le_bytes());
+        raw.extend_from_slice(&r.prot.to_le_bytes());
+        raw.extend_from_slice(&r.mtype.to_le_bytes());
+        raw.push(r.kind);
+        raw.push(r.flags);
+        raw.extend_from_slice(&[0u8; 6]);
+    }
+    miniz_oxide::deflate::compress_to_vec(&raw, 3)
+}
+
+/// Decodes `maps-<i>.bin`. A cut file, an unknown kind, unknown flag bits, flags that disagree with the protection word, a non-zero
+/// padding byte, an empty or overflowing record, and records not sorted by start or overlapping are refused, never read as something else.
+pub fn decode_maps(z: &[u8]) -> Result<Vec<MapRec>, String> {
+    let raw = miniz_oxide::inflate::decompress_to_vec(z).map_err(|e| format!("inflate: {e:?}"))?;
+    if raw.len() % MAP_REC != 0 {
+        return Err("maps file is truncated".into());
+    }
+    let mut out: Vec<MapRec> = Vec::with_capacity(raw.len() / MAP_REC);
+    for c in raw.chunks_exact(MAP_REC) {
+        let r = MapRec {
+            start: u64::from_le_bytes(c[0..8].try_into().unwrap()),
+            size: u64::from_le_bytes(c[8..16].try_into().unwrap()),
+            phys: u64::from_le_bytes(c[16..24].try_into().unwrap()),
+            prot: u32::from_le_bytes(c[24..28].try_into().unwrap()),
+            mtype: i32::from_le_bytes(c[28..32].try_into().unwrap()),
+            kind: c[32],
+            flags: c[33],
+        };
+        if VmaKind::from_code(r.kind).is_none() {
+            return Err(format!("maps file: record at {:x} has the unknown kind {}", r.start, r.kind));
+        }
+        if r.flags & !(MAP_FLAG_FILE | MAP_FLAG_HOST_HOLE | MAP_FLAG_EXTRA_PROT) != 0 || (r.flags & MAP_FLAG_EXTRA_PROT != 0) != (r.prot & !PROT_KNOWN != 0) {
+            return Err(format!("maps file: record at {:x} has the flags {:#x} for the protection {:#x}", r.start, r.flags, r.prot));
+        }
+        if c[34..].iter().any(|&b| b != 0) {
+            return Err(format!("maps file: record at {:x} has a non-zero padding byte", r.start));
+        }
+        if r.size == 0 || r.start.checked_add(r.size).is_none() {
+            return Err(format!("maps file: record at {:x} has the size {:#x}", r.start, r.size));
+        }
+        if out.last().is_some_and(|p| p.end() > r.start) {
+            return Err("maps file: records are not sorted by start and disjoint".into());
+        }
+        out.push(r);
+    }
+    Ok(out)
+}
+
+/// Writes `maps-<i>.bin`.
+pub fn write_maps(dir: &Path, i: usize, recs: &[MapRec]) -> std::io::Result<()> {
+    std::fs::write(dir.join(format!("maps-{i}.bin")), encode_maps(recs))
+}
+
+/// Reads `maps-<i>.bin`.
+pub fn read_maps(dir: &Path, i: usize) -> Result<Vec<MapRec>, String> {
+    let path = dir.join(format!("maps-{i}.bin"));
+    decode_maps(&super::file_host::load::read(&path).map_err(|e| format!("{}: {e}", path.display()))?).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Writes `cls-<i>.bin`: the class bytes, raw.
+pub fn write_cls(dir: &Path, i: usize, cls: &[u8]) -> std::io::Result<()> {
+    std::fs::write(dir.join(format!("cls-{i}.bin")), cls)
+}
+
+/// Checks class bytes: each is a mark or a known kind with its bits.
+pub fn check_cls(cls: &[u8]) -> Result<(), String> {
+    match cls.iter().position(|&c| !class_byte_valid(c)) {
+        Some(k) => Err(format!("class byte {k} is {:#x}: no such kind", cls[k])),
+        None => Ok(()),
+    }
+}
+
+/// Reads `cls-<i>.bin`; a byte no writer makes is refused.
+pub fn read_cls(dir: &Path, i: usize) -> Result<Vec<u8>, String> {
+    let path = dir.join(format!("cls-{i}.bin"));
+    let raw = super::file_host::load::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    check_cls(&raw).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(raw)
+}
+
+// ---------------------------------------------------------------------------------------------
 // Registers at the frame's start (NFSAVE2)
 // ---------------------------------------------------------------------------------------------
 
@@ -1020,6 +1223,12 @@ pub struct FrameMeta {
     pub notes: Vec<(String, u64, String)>,
     /// The wait-release page versions written beside the frame (`cpur-<i>.bin`): (releases, versions). None: no file.
     pub cpur: Option<(u64, u64)>,
+    /// The kernel map table written beside the frame (`maps-<i>.bin`, `cls-<i>.bin`). None: no files.
+    pub maps: Option<MapsMeta>,
+    /// The apertures the title had set at the hold (`prt.<i>.<k>=<index> <base hex> <size hex>`): (index 0..=2, base, size).
+    pub prt: Vec<(u32, u64, u64)>,
+    /// The mapping changes between the hold and the frame's end (`mapchg.<i>.<k>=<generation> <start hex> <end hex>`).
+    pub mapchg: Vec<(u64, u64, u64)>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1046,6 +1255,16 @@ impl Meta {
             if let Some((rels, vers)) = f.cpur {
                 s.push_str(&format!("frame.{i}.cpur=cpur-{i}.bin releases={rels} versions={vers}
 "));
+            }
+            if let Some(m) = &f.maps {
+                s.push_str(&m.line(i));
+                s.push('\n');
+            }
+            for (k, (index, base, size)) in f.prt.iter().enumerate() {
+                s.push_str(&format!("prt.{i}.{k}={index} {base:x} {size:x}\n"));
+            }
+            for (k, (generation, lo, hi)) in f.mapchg.iter().enumerate() {
+                s.push_str(&format!("mapchg.{i}.{k}={generation} {lo:x} {hi:x}\n"));
             }
             if let Some(g) = &f.gimg {
                 s.push_str(&format!("frame.{i}.gimg=gimg-{i}.bin images={} bytes={}\n", g.recs.len(), g.bytes));
@@ -1144,6 +1363,32 @@ impl SaveReader {
             None => Ok(None),
             Some(_) => read_cpuv(&self.dir, i).map(Some),
         }
+    }
+
+    /// Frame i's kernel map table (`maps-<i>.bin`): None for a save with no `maps` line for the frame; a file the line names that is
+    /// missing, does not decode or holds another count is an error.
+    pub fn maps(&self, i: usize) -> Result<Option<Vec<MapRec>>, String> {
+        let Some(v) = self.meta.get(&format!("frame.{i}.maps")) else { return Ok(None) };
+        let m = MapsMeta::parse(i, v)?;
+        let recs = read_maps(&self.dir, i)?;
+        if recs.len() as u64 != m.records {
+            return Err(format!("maps-{i}.bin holds {} records, meta.txt says {}", recs.len(), m.records));
+        }
+        Ok(Some(recs))
+    }
+
+    /// Frame i's block class bytes (`cls-<i>.bin`): None for a save with no `maps` line for the frame; a file the line names that is
+    /// missing, has a byte no writer makes or is not one byte for each record of `frame-<i>.blocks` is an error.
+    pub fn block_classes(&self, i: usize) -> Result<Option<Vec<u8>>, String> {
+        if !self.meta.contains_key(&format!("frame.{i}.maps")) {
+            return Ok(None);
+        }
+        let cls = read_cls(&self.dir, i)?;
+        let listed = std::fs::metadata(self.dir.join(format!("frame-{i}.blocks"))).map_err(|e| format!("frame-{i}.blocks: {e}"))?.len() / FRAME_BLOCK_BYTES as u64;
+        if cls.len() as u64 != listed {
+            return Err(format!("cls-{i}.bin holds {} bytes, frame-{i}.blocks lists {listed} blocks", cls.len()));
+        }
+        Ok(Some(cls))
     }
 
     /// Frame i's GPU image texels (`gimg-<i>.bin`): None for a save with no `gimg` line for the frame.
@@ -1683,5 +1928,141 @@ frame.2.cpuv=cpuv-2.bin versions=3
             let idx = raw.chunks_exact(IDX_BYTES).map(IdxRec::decode).map(|r| ((r.addr, r.hash), r)).collect();
             SaveReader { dir: dir.to_path_buf(), meta: HashMap::new(), idx }
         }
+    }
+    // ---- the kernel map table files ----
+
+    fn rec(start: u64, size: u64, kind: VmaKind, prot: u32) -> MapRec {
+        let flags = if prot & !PROT_KNOWN != 0 { MAP_FLAG_EXTRA_PROT } else { 0 };
+        MapRec { start, size, phys: 0, prot, mtype: 0, kind: kind.code(), flags }
+    }
+
+    /// Every class of record round trips through `maps-<i>.bin` and its meta lines; the class byte holds the kernel's bits and kind.
+    #[test]
+    fn map_table_files_round_trip() {
+        let (rw, gpu) = (crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE, crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE);
+        let recs = vec![
+            rec(0x4_0000_0000, 0x1_0000, VmaKind::Internal, rw),
+            rec(0x8_0000_0000, 0x2_0000, VmaKind::Module, crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_EXEC),
+            MapRec { phys: 0x1234_0000, mtype: 3, ..rec(0x10_0000_0000, 0x40_0000, VmaKind::Direct, rw | gpu) },
+            rec(0x10_0040_0000, 0x4000, VmaKind::Flexible, gpu),
+            rec(0x20_0000_0000, 0x10_0000_0000, VmaKind::Reserved, 0),
+            MapRec { flags: MAP_FLAG_FILE, ..rec(0x30_0000_0000, 0x4000, VmaKind::Flexible, rw) },
+            MapRec { flags: MAP_FLAG_HOST_HOLE, ..rec(0x40_0000_0000, 0x4000, VmaKind::Reserved, 0) },
+            rec(0x50_0000_0000, 0x4000, VmaKind::Flexible, rw | 0x100),
+        ];
+        let dir = scratch("maps");
+        std::fs::create_dir_all(&dir).unwrap();
+        write_maps(&dir, 2, &recs).unwrap();
+        assert_eq!(read_maps(&dir, 2).unwrap(), recs);
+        write_maps(&dir, 3, &[]).unwrap();
+        assert_eq!(read_maps(&dir, 3).unwrap(), vec![]);
+        // The class byte: CPU read, write, exec, GPU read, GPU write, then the kind.
+        assert_eq!(class_byte(VmaKind::Direct.code(), rw | gpu), 0b001_11011);
+        assert_eq!(class_byte(VmaKind::Flexible.code(), gpu), 0b010_11000);
+        assert_eq!(class_byte(VmaKind::Module.code(), crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_EXEC), 0b011_00101);
+        assert_eq!(class_byte(VmaKind::Reserved.code(), 0), 0);
+        assert_eq!(class_byte(VmaKind::Internal.code(), rw), 0b100_00011);
+        assert!(class_byte_valid(class_byte(VmaKind::Internal.code(), rw | gpu | 0x100)) && class_byte_valid(CLS_UNMAPPED) && class_byte_valid(CLS_MIXED));
+        assert!(!class_byte_valid(0b101_00000) && !class_byte_valid(0xFD));
+        // The meta lines: render and parse back.
+        let f = FrameMeta {
+            flip: 1,
+            maps: Some(MapsMeta { records: recs.len() as u64, gen0: 40, gen1: 43, changes_known: true }),
+            prt: vec![(0, 0x10_0000_0000, 0xec_0000_0000), (2, 0x4000, 0x8000)],
+            mapchg: vec![(41, 0x10_0000_0000, 0x10_0001_0000), (43, 0x20_0000, 0x30_0000)],
+            ..Default::default()
+        };
+        let text = Meta { screen: "t".into(), exe: "x.exe".into(), frames: vec![f.clone()] }.render();
+        let kv: HashMap<&str, &str> = text.lines().filter_map(|l| l.split_once('=')).collect();
+        assert_eq!(kv["frame.0.maps"], "maps-0.bin records=8 gen=40..43 changes_known=1 cls=cls-0.bin");
+        assert_eq!(kv["prt.0.1"], "2 4000 8000");
+        assert_eq!(kv["mapchg.0.1"], "43 200000 300000");
+        assert_eq!(MapsMeta::parse(0, kv["frame.0.maps"]).unwrap(), f.maps.clone().unwrap());
+        assert_eq!(parse_prt(0, &|k| kv.get(k).copied()).unwrap(), f.prt);
+        assert_eq!(parse_mapchg(0, &|k| kv.get(k).copied()).unwrap(), f.mapchg);
+        let none = Meta { screen: "t".into(), exe: "x.exe".into(), frames: vec![FrameMeta { flip: 1, ..Default::default() }] }.render();
+        assert!(!none.contains("maps") && !none.contains("prt.") && !none.contains("mapchg"), "a frame with none names none: {none}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A cut, unsorted, overlapping, unknown-kind, bad-flag or padded maps file, a count the meta does not match, a class byte no
+    /// writer makes, an aperture index 3 and a malformed maps line are refused.
+    #[test]
+    fn map_table_files_refuse_what_they_cannot_read() {
+        let a = rec(0x1_0000, 0x1_0000, VmaKind::Flexible, 3);
+        let b = rec(0x4_0000, 0x1_0000, VmaKind::Flexible, 3);
+        let z = encode_maps(&[a, b]);
+        assert!(decode_maps(&z).is_ok());
+        let raw = |recs: &[MapRec]| miniz_oxide::inflate::decompress_to_vec(&encode_maps(recs)).unwrap();
+        let deflate = |r: &[u8]| miniz_oxide::deflate::compress_to_vec(r, 3);
+        assert!(decode_maps(&z[..z.len() - 3]).is_err(), "cut");
+        let r = raw(&[a, b]);
+        assert!(decode_maps(&deflate(&r[..r.len() - 1])).is_err(), "a record cut short");
+        assert!(decode_maps(&encode_maps(&[b, a])).is_err(), "unsorted");
+        assert!(decode_maps(&encode_maps(&[a, MapRec { start: 0x1_8000, ..b }])).is_err(), "overlapping");
+        assert!(decode_maps(&encode_maps(&[MapRec { kind: 9, ..a }])).is_err(), "an unknown kind");
+        assert!(decode_maps(&encode_maps(&[MapRec { flags: 0x10, ..a }])).is_err(), "an unknown flag bit");
+        assert!(decode_maps(&encode_maps(&[MapRec { prot: 0x103, ..a }])).is_err(), "other protection bits not flagged");
+        assert!(decode_maps(&encode_maps(&[MapRec { flags: MAP_FLAG_EXTRA_PROT, ..a }])).is_err(), "a flag the protection word does not show");
+        assert!(decode_maps(&encode_maps(&[MapRec { size: 0, ..a }])).is_err(), "an empty record");
+        assert!(decode_maps(&encode_maps(&[MapRec { start: u64::MAX - 1, ..a }])).is_err(), "an overflowing record");
+        let mut padded = raw(&[a]);
+        padded[39] = 1;
+        assert!(decode_maps(&deflate(&padded)).is_err(), "padding");
+        assert!(decode_maps(&[0xff, 0xff, 0xff]).is_err(), "not deflate");
+        // The class bytes.
+        let dir = scratch("maps-bad");
+        std::fs::create_dir_all(&dir).unwrap();
+        write_cls(&dir, 0, &[0x61, CLS_UNMAPPED, CLS_MIXED]).unwrap();
+        assert_eq!(read_cls(&dir, 0).unwrap(), vec![0x61, CLS_UNMAPPED, CLS_MIXED]);
+        write_cls(&dir, 1, &[0xA0]).unwrap();
+        assert!(read_cls(&dir, 1).is_err(), "kind 5");
+        assert!(read_cls(&dir, 7).is_err(), "a file that is not there");
+        // The meta lines.
+        let ok = "maps-0.bin records=3 gen=1..2 changes_known=0 cls=cls-0.bin";
+        assert!(MapsMeta::parse(0, ok).is_ok());
+        for bad in ["maps-1.bin records=3 gen=1..2 changes_known=0 cls=cls-0.bin", "maps-0.bin records=x gen=1..2 changes_known=0 cls=cls-0.bin", "maps-0.bin records=3 gen=2..1 changes_known=0 cls=cls-0.bin", "maps-0.bin records=3 gen=1..2 changes_known=2 cls=cls-0.bin", "maps-0.bin records=3 gen=1..2 changes_known=0 cls=cls-1.bin", "maps-0.bin records=3 gen=1..2 changes_known=0 cls=cls-0.bin extra", "maps-0.bin records=3 gen=1..2 changes_known=0"] {
+            assert!(MapsMeta::parse(0, bad).is_err(), "{bad}");
+        }
+        let prt = |lines: &[&'static str]| {
+            let kv: HashMap<String, &str> = lines.iter().enumerate().map(|(k, l)| (format!("prt.0.{k}"), *l)).collect();
+            parse_prt(0, &|k| kv.get(k).copied())
+        };
+        assert_eq!(prt(&["0 4000 8000", "1 0 4000", "2 10000 4000"]).unwrap().len(), 3);
+        assert!(prt(&["3 4000 8000"]).is_err(), "index 3");
+        assert!(prt(&["0 4000 0"]).is_err(), "an aperture not set is not listed");
+        assert!(prt(&["0 4000 8000", "0 4000 8000"]).is_err(), "an index twice");
+        assert!(prt(&["0 zz 8000"]).is_err() && prt(&["0 4000"]).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `SaveReader::maps` and `block_classes`: a save with the lines reads them back; one without reads None (an old save unchanged);
+    /// a count or length that disagrees with the meta or the block list is an error.
+    #[test]
+    fn save_reader_reads_the_map_table_and_old_saves_read_as_before() {
+        let dir = scratch("maps-reader");
+        let mut s = BlockStore::create(&dir).unwrap();
+        let h = s.add(0x10_0000, &block(1, BLOCK as usize)).unwrap();
+        s.flush().unwrap();
+        write_frame_blocks(&dir, 0, &[(0x10_0000, h), (0x20_0000, h)]).unwrap();
+        write_frame_blocks(&dir, 1, &[(0x10_0000, h)]).unwrap();
+        let recs = vec![rec(0x10_0000, 0x1_0000, VmaKind::Direct, 0x33)];
+        write_maps(&dir, 0, &recs).unwrap();
+        write_cls(&dir, 0, &[class_byte(1, 0x33), CLS_UNMAPPED]).unwrap();
+        let m = MapsMeta { records: 1, gen0: 5, gen1: 5, changes_known: true };
+        let frames = vec![FrameMeta { flip: 1, maps: Some(m), ..Default::default() }, FrameMeta { flip: 2, ..Default::default() }];
+        Meta { screen: "t".into(), exe: "x.exe".into(), frames }.write(&dir).unwrap();
+        let r = SaveReader::open(&dir).unwrap();
+        assert_eq!(r.maps(0).unwrap(), Some(recs.clone()));
+        assert_eq!(r.block_classes(0).unwrap(), Some(vec![0x3B, CLS_UNMAPPED]));
+        assert_eq!((r.maps(1).unwrap(), r.block_classes(1).unwrap()), (None, None), "no line: None, as an old save reads");
+        // Another count in the meta, and a class file of the wrong length.
+        let text = std::fs::read_to_string(dir.join("meta.txt")).unwrap();
+        std::fs::write(dir.join("meta.txt"), text.replace("records=1", "records=2")).unwrap();
+        assert!(SaveReader::open(&dir).unwrap().maps(0).is_err());
+        std::fs::write(dir.join("meta.txt"), &text).unwrap();
+        write_cls(&dir, 0, &[0x61]).unwrap();
+        assert!(SaveReader::open(&dir).unwrap().block_classes(0).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

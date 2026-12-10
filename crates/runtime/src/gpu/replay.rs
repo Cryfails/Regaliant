@@ -1266,6 +1266,11 @@ struct FrameStart {
     gimg: GimgRead,
     /// The registered resources at this hold (the first saved frame of a save only).
     resources: Vec<Registered>,
+    /// The kernel's map table and the PRT apertures at this hold (a saved frame, not the lead frame).
+    maps: Option<super::native_frame::save::FrameMaps>,
+    /// The mapping table's generation when the frame ended (the title still held) and the changes since the hold
+    /// (`mem::changes_since`; None: the change log no longer reached back): set with `maps`, when the frame is recorded.
+    maps_end: Option<(u64, Option<(u64, Vec<(u64, u64, u64)>)>)>,
 }
 
 /// The registered resources at a hold: (handle, owner, owner name, address, size, kind, name).
@@ -1779,7 +1784,15 @@ fn record_save_frame(first: bool, shot: Option<&std::path::Path>, cand: &std::co
             // (Beside the blocks: the queues are idle and the title is held, so the images hold the frame's start.)
             let gimg = if images { read_gpu_images() } else { GimgRead::default() };
             let resources = if resources { crate::hle::libs::agcdriver::resources_snapshot() } else { Vec::new() };
-            FrameStart { regs, copy, gimg, resources }
+            // (The kernel's own map table, once per saved frame: one walk under the MEM lock; the hold copy above is of the same instant.)
+            let maps = images.then(|| {
+                let t = Instant::now();
+                let (generation, recs) = crate::mem::map_snapshot();
+                let prt = crate::hle::kernel::ps5::prt_apertures();
+                crate::info!("save: maps: {} records at generation {generation}, {} apertures set; {:.1} ms", recs.len(), prt.iter().filter(|p| p.1 != 0).count(), t.elapsed().as_secs_f64() * 1e3);
+                save::FrameMaps { generation, recs, prt }
+            });
+            FrameStart { regs, copy, gimg, resources, maps, maps_end: None }
         });
         let Some(start) = start else {
             RECORDING.store(false, Ordering::SeqCst);
@@ -1834,6 +1847,11 @@ fn record_save_frame(first: bool, shot: Option<&std::path::Path>, cand: &std::co
         RECORDING.store(false, Ordering::SeqCst);
         FETCHING.store(false, Ordering::SeqCst);
         if quiet {
+            let mut start = start;
+            // (The frame's end, the title still held: what the mapping table did since the hold.)
+            if let Some(m) = &start.maps {
+                start.maps_end = Some((crate::mem::MAP_GEN.load(Ordering::SeqCst), crate::mem::changes_since(m.generation)));
+            }
             return Some(start);
         }
         crate::warn!("save: attempt {attempt}: the frame did not complete within {} s while the title was held; trying the next frame", QUIET.as_secs());
@@ -1934,7 +1952,7 @@ fn drive_save(mut target: Option<(std::path::PathBuf, super::native_frame::savef
             (std::mem::take(&mut g.takes), g.bytes as f64 / (1 << 20) as f64, g.ns as f64 / 1e6)
         };
         let cpu_note = format!("{} page runs ({:.1} MiB) kept over {} takes and {} wait releases, {} pages tail, {:.1} ms in takes", cpu.dirty.len(), cpu_mib, subs.len() + 1, cpu.rel.len(), cpu.tail.len(), cpu_take_ms);
-        let (mut gimg, resources) = (start.gimg, start.resources);
+        let (mut gimg, resources, frame_maps, maps_end) = (start.gimg, start.resources, start.maps, start.maps_end);
         let input = save::FrameInput { subs, fetched, before, unrestored, refetched_changed, regs: start.regs, start_copy: Some(start.copy), gpu_writes, gpu_before, cp_known, cpu: Some(Arc::new(cpu)), backed: std::mem::take(&mut gimg.backed), wrote: gimg.wrote.take() };
         let t0 = Instant::now();
         let mut a = save::analyse(&input, Arc::new(save::LiveMem), save::live_gpu_image(), save::live_display());
@@ -2062,6 +2080,35 @@ fn drive_save(mut target: Option<(std::path::PathBuf, super::native_frame::savef
                     crate::warn!("save: frame {i} not written: {e}");
                     break;
                 }
+                // The kernel's map table beside the frame: the class of each block, the apertures, and the mapping changes between the
+                // hold and the frame's end (`record_save_frame`).
+                let maps_written = match &frame_maps {
+                    Some(m) => {
+                        let t = Instant::now();
+                        let blocks: Vec<(u64, u32)> = a.blocks.iter().map(|b| (b.0, b.1)).collect();
+                        let (now, changes) = maps_end.unwrap_or((m.generation, None));
+                        match save::write_maps(dir, i, &blocks, m, changes, now) {
+                            Ok(w) => {
+                                crate::info!(
+                                    "save: frame {i}: maps: {} records, {} blocks classed ({} with no mapping, {} mixed), {} mapping changes since the hold{}; {:.1} ms",
+                                    w.maps.records,
+                                    blocks.len(),
+                                    w.unmapped,
+                                    w.mixed,
+                                    w.mapchg.len(),
+                                    if w.maps.changes_known { "" } else { " (change log too short: not known)" },
+                                    t.elapsed().as_secs_f64() * 1e3
+                                );
+                                Some(w)
+                            }
+                            Err(e) => {
+                                crate::warn!("save: frame {i}: maps-{i}.bin or cls-{i}.bin not written: {e}");
+                                break;
+                            }
+                        }
+                    }
+                    None => None,
+                };
                 // What the CPU wrote since the tail take, while the frame was analysed and written: pages the frame reads
                 // that were saved from live memory are named. Before that take, the cross-check of the takes at the frame's end
                 // (a write in between shows in the take).
@@ -2086,6 +2133,11 @@ fn drive_save(mut target: Option<(std::path::PathBuf, super::native_frame::savef
                 fm.gimg = gimg_meta;
                 fm.gpu = gpu_named;
                 fm.notes = plan.notes.clone();
+                if let Some(w) = maps_written {
+                    fm.maps = Some(w.maps);
+                    fm.prt = w.prt;
+                    fm.mapchg = w.mapchg;
+                }
                 meta.frames.push(fm);
                 if let Err(e) = meta.write(dir) {
                     crate::warn!("save: meta.txt not written: {e}");

@@ -643,11 +643,13 @@ mod tests {
     fn windowed_private_allocations() {
         use windows_sys::Win32::System::Memory::{GetWriteWatch, MEM_DECOMMIT, PAGE_READONLY};
         const MEM_WRITE_WATCH: u32 = 0x0020_0000;
-        let base = 0x6300_0000_0000u64;
         let w = 1u64 << 20;
         unsafe {
-            let p = VirtualAlloc2(std::ptr::null_mut(), base as _, (3 * w) as usize, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, std::ptr::null_mut(), 0);
+            // The system picks the base (a fixed one is the address another test, `a_tool_take_leaves_the_other_callers_their_pages`,
+            // asks for); every offset below is from the base it returns.
+            let p = VirtualAlloc2(std::ptr::null_mut(), std::ptr::null(), (3 * w) as usize, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, std::ptr::null_mut(), 0);
             assert!(!p.is_null(), "placeholder: error {}", GetLastError());
+            let base = p as u64;
             for k in 0..2 {
                 isolate(base + k * w, w).expect("isolating a window");
                 let q = VirtualAlloc2(std::ptr::null_mut(), (base + k * w) as _, w as usize, MEM_RESERVE | MEM_REPLACE_PLACEHOLDER | MEM_WRITE_WATCH, PAGE_NOACCESS, std::ptr::null_mut(), 0);
@@ -709,6 +711,9 @@ mod tests {
     /// in a private test range.
     #[test]
     fn views_follow_section_pages() {
+        if !crate::mem::test_state::isolated(concat!(module_path!(), "::views_follow_section_pages")) {
+            return;
+        }
         let base = 0x6000_0000_0000u64;
         reserve(base, 1 << 30, 64 << 20, 64 << 20).expect("reserving the test range");
         let k = 16u64 << 10;

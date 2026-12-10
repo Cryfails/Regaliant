@@ -14514,6 +14514,7 @@ mod tests {
 
     #[test]
     fn native_pass_pw_dispatch_marks_an_unproven_wait_at_both_widths() {
+        let _packet = crate::mem::test_state::PACKET.lock();
         use super::super::native_pass::clip::stamp::{self, Past};
 
         crate::mem::np12_unarmed_fixture(|_, _| {
@@ -15255,6 +15256,9 @@ mod tests {
 
     #[test]
     fn c2w35_unprepared_has_no_register_validity() {
+        if !crate::mem::test_state::isolated(concat!(module_path!(), "::c2w35_unprepared_has_no_register_validity")) {
+            return;
+        }
         use crate::gpu::native_pass::direct::part::StateWord;
 
         let mut cp = Cp::new("c2w35-unprepared", false);

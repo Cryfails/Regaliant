@@ -280,6 +280,11 @@ impl ComputeRegs {
         rdna::translate::floatmode::FloatMode::from_rsrc1(Stage::Compute, self.rsrc1)
     }
 
+    /// The program's own VGPR allocation, RSRC1's VGPRS field (`Spec::vgprs`): what the translation checks an M0-relative VGPR index against.
+    pub(crate) fn vgprs(&self, wave64: bool) -> rdna::vgprs::Allocation {
+        rdna::vgprs::Allocation::of_field(self.rsrc1, wave64)
+    }
+
     pub(crate) fn user_sgprs(&self) -> u32 {
         (self.rsrc2 >> RSRC2_USER_SGPRS.0) & RSRC2_USER_SGPRS.1
     }
@@ -359,6 +364,8 @@ pub(crate) fn native_spec(regs: &ComputeRegs, wave64: bool, resources: Vec<ResSp
         lane_identity: true,
         vertex_input_limit: None,
         float_mode: Some(regs.float_mode()),
+        vgprs: Some(regs.vgprs(wave64)),
+        ps_words: rdna::translate::PsWords::default(),
         mark_twice: false,
         touch_twice: false,
         part_twice: false,
@@ -634,6 +641,7 @@ pub(crate) fn lower_with(capture: &ComputeCapture, wave64: bool, resources: Opti
         },
     }).collect();
     let spirv = spirv_code::module_code_for_objects(&translated.out.spirv).into_owned();
+    super::floatcensus::note_module(&translated.out.spirv);
     let record = StageRecord {
         header: capture.header.clone(),
         code: capture.code.clone(),
@@ -945,6 +953,10 @@ use contract::{BindKind, ComputeId, ComputeObject, ComputeSlotSource, ComputeSlo
 #[derive(Clone, Debug)]
 pub(crate) struct Facts {
     pub program_id: u64,
+    /// COMPUTE_PGM_RSRC1 of the header: the float mode the program was translated for (`CsProgram::rsrc1`).
+    pub rsrc1: u32,
+    /// The program's highest named VGPR plus one, made once from the stored code when the program is added (`CsProgram::vgprs`).
+    pub vgprs: Result<rdna::vgprs::Extent, &'static str>,
     pub rsrc2: u32,
     pub local_size: [u32; 3],
     pub bindings: Vec<CsBinding>,
@@ -975,7 +987,7 @@ impl Facts {
     /// nowhere else a lookup reads: a saved header holds relocated words (the shared store's `K` hashes them), so
     /// one program recorded by two captures has two ids. A difference in any field read here stays ambiguous.
     fn same_program(&self, other: &Facts) -> bool {
-        self.rsrc2 == other.rsrc2 && self.local_size == other.local_size
+        self.rsrc1 == other.rsrc1 && self.vgprs == other.vgprs && self.rsrc2 == other.rsrc2 && self.local_size == other.local_size
             && self.bindings == other.bindings && self.modifier == other.modifier
             && self.from_registers == other.from_registers && self.push == other.push && self.sgpr_pc == other.sgpr_pc
             && self.layout == other.layout && self.watchdog == other.watchdog
@@ -1025,6 +1037,8 @@ impl ComputeIndex {
         let cs = std::num::NonZeroU64::new(program.cs.code_hash).ok_or("zero content hash")?;
         let facts = Facts {
             program_id: program.id(),
+            rsrc1: regs.rsrc1,
+            vgprs: rdna::vgprs::vgpr_extent_bounded_words(&program.cs.code).map_err(|r| r.name),
             rsrc2: regs.rsrc2,
             local_size: spec.cs_local_size,
             bindings: resources.iter().map(|r| CsBinding { res: r.res, kind: r.kind, writes: r.writes }).collect(),
@@ -1138,7 +1152,7 @@ impl ComputeIndex {
 impl ComputeIndex {
     fn program_of(&self, facts: &Facts) -> Result<CsProgram, &'static str> {
         let object = *self.objects.get(&facts.program_id).ok_or(lookup::STORE_NOT_READY)?;
-        Ok(CsProgram { object, bindings: facts.bindings.clone(), rsrc2: facts.rsrc2, denorm32_left: facts.denorm32_left })
+        Ok(CsProgram { object, bindings: facts.bindings.clone(), rsrc2: facts.rsrc2, rsrc1: facts.rsrc1, vgprs: facts.vgprs, denorm32_left: facts.denorm32_left })
     }
 
     fn slots_of(&self, facts: &Facts) -> Result<ComputeSlots, &'static str> {
@@ -1571,6 +1585,66 @@ mod tests {
         let (index, census) = load_index(&store).unwrap();
         assert_eq!((index.len(), census.refused.get("compute_record_unreadable")), (1, Some(&1)));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The stored program's facts carry what a dispatch is checked against (`CsProgram::rsrc1`, `CsProgram::vgprs`): the header's own
+    /// COMPUTE_PGM_RSRC1 and the highest VGPR its stored code names, made when the program is added.
+    #[test]
+    fn a_stored_programs_facts_hold_its_header_rsrc1_and_the_highest_vgpr_its_code_names() {
+        const END: u32 = 0xBF81_0000;
+        // v_mov_b32 v9, v2 (VOP1 op 1) and v_movrels_b32 v5, v7 (VOP1 op 67: the relative form names its bases).
+        let mov = 0x7E00_0000 | 9 << 17 | 1 << 9 | (256 + 2);
+        let movrels = 0x7E00_0000 | 5 << 17 | 67 << 9 | (256 + 7);
+        let facts_of = |rsrc1: u32, code: &[u32]| {
+            let mut pairs = regs(rsrc2(2, 0), [64, 1, 1]);
+            pairs.iter_mut().find(|(r, _)| *r == REG_RSRC1).unwrap().1 = rsrc1;
+            let cap = ComputeCapture::new(header(&pairs), code, 0x12).unwrap();
+            let lowered = lower(&cap, true, None).ok().unwrap_or_else(|| panic!("lowers"));
+            let mut index = ComputeIndex::new();
+            index.insert(&lowered.program, &lowered.resources).unwrap();
+            let id = ComputeId { cs: std::num::NonZeroU64::new(cap.code_hash).unwrap(), spec: contract::ComputeSpec { wave64: true } };
+            index.facts(&id).unwrap().clone()
+        };
+        let plain = facts_of(0x402c_0145, &[mov, END]);
+        assert_eq!((plain.rsrc1, plain.vgprs), (0x402c_0145, Ok(rdna::vgprs::Extent { fixed: 10, relative: false })));
+        // The header's own value, not a constant: another RSRC1 is another record of the same code.
+        let other = facts_of(0x402c_0000, &[mov, END]);
+        assert_eq!(other.rsrc1, 0x402c_0000);
+        assert!(!plain.same_program(&other), "the float mode and allocation are part of the program");
+        // The control: no instruction names a VGPR.
+        assert_eq!(facts_of(0x402c_0000, &[END]).vgprs, Ok(rdna::vgprs::Extent { fixed: 0, relative: false }));
+        // An M0-relative access is bounded by the allocation, its bases are named. (It lowers where the two granule readings agree on the
+        // allocation: VGPRS 63 fills the file in wave64, `Spec::vgprs`.)
+        let relative = facts_of(0x402c_017f, &[movrels, END]);
+        assert_eq!(relative.vgprs, Ok(rdna::vgprs::Extent { fixed: 8, relative: true }));
+    }
+
+    /// The program's spec carries the allocation its own header's VGPRS gives under each granule reading and the dispatch's wave size
+    /// (`Spec::vgprs`), and a program with an M0-relative access is refused by name where the two readings tell its allocation apart.
+    #[test]
+    fn a_stored_programs_spec_holds_its_headers_vgpr_allocation_and_a_relative_program_needs_both_readings_to_agree() {
+        const END: u32 = 0xBF81_0000;
+        let mov = 0x7E00_0000 | 9 << 17 | 1 << 9 | (256 + 2);
+        let movrels = 0x7E00_0000 | 5 << 17 | 67 << 9 | (256 + 7);
+        let lowered = |rsrc1: u32, code: &[u32], wave64: bool| {
+            let mut pairs = regs(rsrc2(2, 0), [64, 1, 1]);
+            pairs.iter_mut().find(|(r, _)| *r == REG_RSRC1).unwrap().1 = rsrc1;
+            let cap = ComputeCapture::new(header(&pairs), code, 0x12).unwrap();
+            lower(&cap, wave64, None)
+        };
+        let words = |l: Result<Lowered, Refusal>| l.ok().expect("lowers").program.cs.spec;
+        // A plain program: the allocation is in its spec, per wave size (VGPRS 5: 6 granules of 4 or 8, and twice that).
+        assert!(words(lowered(0x402c_0005, &[mov, END], true)).split(' ').any(|w| w == "g24.48"));
+        assert!(words(lowered(0x402c_0005, &[mov, END], false)).split(' ').any(|w| w == "g48.96"));
+        // Only the VGPRS field [5:0], not the float bits above it.
+        assert!(words(lowered(0x402c_0045, &[mov, END], true)).split(' ').any(|w| w == "g24.48"));
+        // A relative program: refused where the readings differ (VGPRS 5), lowered where both fill the file (63 for wave64, 31 for wave32).
+        for (rsrc1, wave64) in [(0x402c_0005, true), (0x402c_0005, false), (0x402c_003e, true), (0x402c_001e, false)] {
+            let refusal = lowered(rsrc1, &[movrels, END], wave64).err().expect("refused");
+            assert!(refusal.detail.contains("vgpr_allocation_reading_unproven"), "{rsrc1:#x} {wave64}: {} {}", refusal.name, refusal.detail);
+        }
+        assert!(words(lowered(0x402c_003f, &[movrels, END], true)).split(' ').any(|w| w == "g256.512"));
+        assert!(words(lowered(0x402c_001f, &[movrels, END], false)).split(' ').any(|w| w == "g256.512"));
     }
 
     #[test]
@@ -2262,9 +2336,11 @@ mod tests {
     fn a_translator_warning_a_missing_spec_and_a_block_that_is_not_the_sgpr_block_each_refuse_by_their_own_name() {
         use crate::gpu::lane_probe::asm;
         // proof-0136: s_getreg_b32 reads a hardware register the translation does not model and warns ("returns 0"); a compute
-        // translation with a warning is refused by name, and the same program without that instruction lowers.
+        // translation with a warning is refused by name, and the same program without that instruction lowers. The register is
+        // STATUS (hwRegId 2, RDNA 2 ISA 5.8 Table 16; SIMM16 = {size-1, offset, id} = 2 for the whole register), which the
+        // translation does not model: MODE (id 1) is modelled when the dispatch has a float mode (mode_getreg) and so no longer warns.
         let with = |code: &[u32]| ComputeCapture::new(header(&regs(rsrc2(2, 0), [64, 1, 1])), code, 0).unwrap();
-        let mut warns = asm::sopk("s_getreg_b32", 0, 1);
+        let mut warns = asm::sopk("s_getreg_b32", 0, 2);
         warns.push(END);
         let refused = lower(&with(&warns), true, None).err().expect("a warning refuses");
         assert_eq!(refused.name, refusal::TRANSLATOR_WARNING);

@@ -15,19 +15,35 @@
 //!   `arena_gap` (`aligned_run`). The reported value is taken as the device offers it, at least the host page (`HOST_PAGE`).
 //! * The window is cut to one run of one protection class (`importrule`): a request that crosses a class is `import_mixed_protection`,
 //!   code pages are `import_code_pages`, nothing mapped is `arena_gap`.
-//! * One import per window, made under the list lock: the lock is held across the import, so two threads that ask for one range make
-//!   one import, and the decommit hold (`HostWindows::may_cover`) answers "busy" (true) meanwhile.
-//! * A window the device refused is remembered by name (`live_import_failed`, `import_not_coherent`) and answered from there.
+//! * One import per window, made outside the list lock: the list holds an in-progress entry (the tile the import is cut inside) and
+//!   drops its lock for the driver call. A request for the same tile waits on that entry and looks up again (so two threads that ask
+//!   for one range make one import); a request for another tile does not wait. The decommit hold (`HostWindows::may_cover`) answers
+//!   "may cover" over an in-progress tile, registered before the memory map is read.
+//! * A window the driver refused is held for `winlife::HOLD_EPOCHS` flips (or until a free changed the room) and answered by name
+//!   (`live_import_failed`), then asked again; a refused tile is retried once as a narrow window cut to the alignment
+//!   (`winlife::narrow_cut`); `import_not_coherent` is a fact of the device's memory types for the pointer and stays.
 //! * Read-only pages are not imported: they are copied once into a buffer of their own (`importrule`), the copy is the game's memory
 //!   only while the memory map still shows the pages read-only, and it is made again after they turn writable.
 //! * `may_cover` holds the game's decommit while a `Writable` window may cover the range (`VkImportMemoryHostPointerInfoEXT`: the
 //!   application must ensure the imported memory range remains valid and accessible for the lifetime of the imported memory object).
-//! * The ceilings refuse by name: `WINDOWS_MAX` windows (`live_import_limit`; the driver's allocation count is the limit) and
-//!   `VkPhysicalDeviceLimits.maxStorageBufferRange` (a storage binding longer than it is `buffer_over_device_range`, `compute.rs`
-//!   `place_capped`, which reads it through `WinDevice::max_storage_range` in the engine).
+//! * The ceilings refuse by name: the window cap (`HostWindows::cap`: `WINDOWS_MAX` or half of
+//!   `VkPhysicalDeviceLimits.maxMemoryAllocationCount`, whichever is less, counting windows dropped and not yet freed and imports in
+//!   progress: `live_import_limit`) and `VkPhysicalDeviceLimits.maxStorageBufferRange` (a storage binding longer than it is
+//!   `buffer_over_device_range`, `compute.rs` `place_capped`, which reads it through `WinDevice::max_storage_range` in the engine).
+//! * Lifecycle (`winlife`): a lookup that hits stamps the epoch into the window (one store under the lock the lookup already holds).
+//!   Once per gfx flip (`Windows::end_epoch`) the windows no incomplete epoch used are dropped when the heaps the imports are in are
+//!   within `EVICT_ROOM` of the device's budget (`VK_EXT_memory_budget`) or when the window count nears the cap, longest unused first and
+//!   at most `EVICT_BYTES_PER_FLIP` per pass. A dropped window (also a stale read-only copy) leaves the lookup and the run table at once,
+//!   stays counted by `may_cover` and `guest_of` until it is freed, and is freed (`vkDestroyBuffer`, `vkFreeMemory`) when its epoch
+//!   has completed on every queue (VUID-vkDestroyBuffer-buffer-00922, VUID-vkFreeMemory-memory-00677: "All submitted commands that
+//!   refer to" the object "must have completed execution"), on a reaper thread, never after the session stopped; after frees the
+//!   game's deferred decommits are retried (`WinMap::after_free`, `mem::retry_deferred`).
 //!
-//! Cost per frame: none added. `window` is the same lookup as before (one list lock and a bounded walk of `LOOKBACK` entries); the
-//! import, the copy and the map reads happen once per window made, never per command.
+//! Cost per frame: a command's lookup is one list lock, one hash probe of the tile index (a short list) and one `u64` store (no
+//! `BTreeMap` walk, no atomic). Per gfx flip: one list lock, one `vkGetPhysicalDeviceMemoryProperties2` (with the budget
+//! extension; skipped without it), a pass over the dropped list, one channel send when something is due; under pressure only, a sort of
+//! at most `cap` windows. The import, the copy, the map reads and the frees happen once per window made or dropped, never per command,
+//! and off the list lock.
 
 use super::super::compute::GuestRange;
 use super::super::importrule::{self, Class};
@@ -35,24 +51,31 @@ use super::super::issue::arena::{DevRun, DeviceRuns};
 use super::super::issue::seam::{BufRef, hole};
 use super::{Windows, name, run_table};
 use ash::vk::{self, Handle};
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, mpsc};
 
 #[cfg(test)]
 #[path = "winhost_tests.rs"]
 mod winhost_tests;
 
+#[path = "live/winlife.rs"]
+mod winlife;
+use winlife::{Cand, Pressure, Refused, TileIndex};
+
 /// Windows are made in tiles of this size (clamped to the mapping): requests near each other share one import.
 pub(super) const WINDOW: u64 = 1 << 20;
-/// The most windows kept (the driver's allocation count is the limit; a window is never freed in slice 1).
+/// The most windows kept when the device allows more than twice this many allocations (`HostCore::cap`).
 pub(super) const WINDOWS_MAX: usize = 2048;
-/// How far back a lookup looks for a window that holds a range.
-pub(super) const LOOKBACK: usize = 256;
 /// The least alignment of an imported pointer and size: the host's page (the memory map is page-granular), whatever the device
 /// reports below it.
 pub(super) const HOST_PAGE: u64 = 4096;
+/// `VK_MAX_MEMORY_HEAPS`: the heaps of a memory report (a bit of a heap mask each).
+pub(super) const HEAPS: usize = 16;
+
+/// What `VkPhysicalDeviceMemoryBudgetPropertiesEXT` says per heap: (`heapUsage`, `heapBudget`) in bytes.
+pub type HeapReport = [(u64, u64); HEAPS];
 
 /// The device calls a window makes: what the device offers, and nothing keyed to a card, a vendor or a driver.
 pub trait WinDevice: Send + Sync {
@@ -68,6 +91,18 @@ pub trait WinDevice: Send + Sync {
     /// `VkPhysicalDeviceLimits.maxStorageBufferRange`: a storage binding longer than it is refused by name (`compute.rs` `place_capped`,
     /// `buffer_over_device_range`); that lane reads it from the same device through this method (`VkGpu::max_range` via `device_max_range`), and the tests give both one report.
     fn max_storage_range(&self) -> u64;
+    /// The heaps (a bit per heap index) the host pointer `ptr` can be imported in: the host-visible, host-coherent memory types of
+    /// `VkMemoryHostPointerPropertiesEXT.memoryTypeBits` ("one bit set for every memory type which the specified host pointer can be
+    /// imported as"), mapped to their `heapIndex`. 0 when the device does not say.
+    fn import_heaps(&self, ptr: u64) -> u32;
+    /// Every heap's usage and budget (`VkPhysicalDeviceMemoryBudgetPropertiesEXT`: `heapBudget` is "a rough estimate of how much
+    /// memory the process can allocate from the corresponding heap before allocations may fail"); None without `VK_EXT_memory_budget`.
+    fn heap_reports(&self) -> Option<HeapReport>;
+    /// `VkPhysicalDeviceLimits.maxMemoryAllocationCount`: how many device memory allocations can exist at once (0: not reported).
+    fn max_allocations(&self) -> u32;
+    /// `vkDestroyBuffer` and `vkFreeMemory` of a window (VUID-vkDestroyBuffer-buffer-00922 and VUID-vkFreeMemory-memory-00677: no
+    /// submitted command that refers to them may be incomplete: the caller frees a window only after its epoch completed).
+    fn free(&self, buffer: vk::Buffer, memory: vk::DeviceMemory);
 }
 
 /// The memory map's answers a window needs.
@@ -93,6 +128,9 @@ pub trait WinMap: Send + Sync {
     unsafe fn copy_pages(&self, start: u64, dst: *mut u8, n: usize);
     /// The game's flip count now (a window records when it was made).
     fn flip_now(&self) -> u64;
+    /// Windows were freed: the game's decommits that waited for them are made now (`mem::retry_deferred`). Called outside the list
+    /// lock (the memory manager asks `may_cover` meanwhile).
+    fn after_free(&self);
 }
 
 /// What the windows did, for the engine's row (`live::Hooks::row`) and for tests (one set per host).
@@ -105,6 +143,15 @@ pub struct WinCounts {
     pub snapshot_bytes: AtomicU64,
     pub refused_code: AtomicU64,
     pub refused_mixed: AtomicU64,
+    /// Windows dropped (cold ones under pressure, stale copies, replaced ones), their bytes (pressure only), windows freed and their
+    /// bytes, narrow retries made, and flips on which the device offered no budget for the heaps in use (`window_budget_unreported`:
+    /// the count rules ran alone).
+    pub evicted: AtomicU64,
+    pub evicted_bytes: AtomicU64,
+    pub freed: AtomicU64,
+    pub freed_bytes: AtomicU64,
+    pub narrow_retries: AtomicU64,
+    pub budget_unreported: AtomicU64,
 }
 
 impl WinCounts {
@@ -117,6 +164,12 @@ impl WinCounts {
             snapshot_bytes: AtomicU64::new(0),
             refused_code: AtomicU64::new(0),
             refused_mixed: AtomicU64::new(0),
+            evicted: AtomicU64::new(0),
+            evicted_bytes: AtomicU64::new(0),
+            freed: AtomicU64::new(0),
+            freed_bytes: AtomicU64::new(0),
+            narrow_retries: AtomicU64::new(0),
+            budget_unreported: AtomicU64::new(0),
         }
     }
 }
@@ -133,8 +186,7 @@ pub static VK_COUNTS: WinCounts = WinCounts::new();
 struct Win {
     end: u64,
     buffer: vk::Buffer,
-    // (Never freed in slice 1: the memory handle is kept so the import stays alive.)
-    _memory: vk::DeviceMemory,
+    memory: vk::DeviceMemory,
     /// `Writable`: the game's pages imported in place. `ReadOnly`: a copy of pages the CPU cannot write, made once (`importrule`);
     /// it is used while the memory map still shows those pages read-only.
     class: Class,
@@ -142,29 +194,93 @@ struct Win {
     born: u64,
     /// The device address of the buffer's first byte (asked once, when the window was made; 0: the device gives no buffer an address).
     dev: u64,
+    /// The live epoch of the newest lookup that found this window (or of its making): a window an incomplete epoch may have used is
+    /// never dropped. Written under the list lock a lookup holds anyway.
+    last: u64,
+    /// The heaps its import was made in (`WinDevice::import_heaps`; 0 for a copy).
+    heaps: u32,
+}
+
+/// A window that left the lookup and the run table and is not freed yet: it is still the game's memory for `may_cover`, still named
+/// by `guest_of`, and the GPU may still read it until its epoch completes.
+struct Dropped {
+    start: u64,
+    end: u64,
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    class: Class,
+    /// The epoch of the window's last lookup: freed when this epoch has completed.
+    last: u64,
+    /// Handed to the reaper (listed until the free returns).
+    freeing: bool,
 }
 
 #[derive(Default)]
 struct WinState {
     by_start: BTreeMap<u64, Win>,
     by_buffer: HashMap<u64, u64>,
-    bytes: u64,
-    /// Windows (start, end) the driver refused to import, with the refusal's name: asked for again, they are answered from here
-    /// (a refused import is a driver call that fails, and a command asks for its range again at every dispatch).
-    failed: HashMap<(u64, u64), &'static str>,
+    /// The windows by the tiles they touch (the lookup).
+    tiles: TileIndex,
+    /// Windows (tile or narrow cut) the driver refused, with the refusal's name and when: answered from here while held
+    /// (`Refused::held`; a refused import is a driver call that fails, and a command asks for its range again at every dispatch).
+    failed: HashMap<(u64, u64), Refused>,
     /// Grows with every window made or dropped: the run table is made again when it differs (`Windows::device_runs`).
     version: u64,
     /// The run table of `version`.
     table: Option<(u64, Arc<Vec<DevRun>>)>,
+    /// The live epoch now (`HostCore::end_pass`).
+    epoch: u64,
+    /// The newest epoch every queue has finished (monotone; None before the first).
+    done: Option<u64>,
+    dropped: Vec<Dropped>,
+    /// Imports in progress: (id, lo, hi), the range the import is cut inside, listed before the memory map is read.
+    importing: Vec<(u64, u64, u64)>,
+    next_import: u64,
+    /// How many reaps freed something (a refusal is asked again after one: the room changed).
+    freed_gen: u64,
 }
 
-/// The window rules over a device and a memory map (see the module's text).
-pub struct HostWindows<D: WinDevice + 'static, M: WinMap + 'static> {
+/// Windows handed to the reaper: (buffer, memory, size).
+#[derive(Default, Debug)]
+pub struct Reap {
+    items: Vec<(vk::Buffer, vk::DeviceMemory, u64)>,
+}
+
+impl Reap {
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+}
+
+/// The window rules over a device and a memory map (see the module's text). Shared: the reaper thread holds the same core.
+pub struct HostCore<D: WinDevice + 'static, M: WinMap + 'static> {
     dev: D,
     map: M,
     align: u64,
+    /// The most windows (live, dropped and not freed, and importing): `min(WINDOWS_MAX, maxMemoryAllocationCount / 2)`, the engine's
+    /// share of a limit the whole process shares; `WINDOWS_MAX` when the device reports none.
+    cap: usize,
     counts: &'static WinCounts,
     state: Mutex<WinState>,
+    /// Woken when an import in progress ends.
+    cv: Condvar,
+    /// The session stopped (device lost): nothing is dropped or freed any more.
+    lost: AtomicBool,
+}
+
+/// [`HostCore`] and the reaper thread that frees dropped windows off the game's threads.
+pub struct HostWindows<D: WinDevice + 'static, M: WinMap + 'static> {
+    core: Arc<HostCore<D, M>>,
+    /// Sends the windows to free to the reaper thread, spawned at the first (None: it could not be spawned; freed on the caller).
+    reaper: OnceLock<Option<mpsc::Sender<Reap>>>,
+}
+
+impl<D: WinDevice + 'static, M: WinMap + 'static> std::ops::Deref for HostWindows<D, M> {
+    type Target = HostCore<D, M>;
+    fn deref(&self) -> &HostCore<D, M> {
+        &self.core
+    }
 }
 
 /// The cut of the run [vs, ve) a window of a request ending at `end` may have: the start is the run's own (a multiple of `a`), the
@@ -175,16 +291,45 @@ pub(super) fn aligned_run(vs: u64, ve: u64, a: u64, end: u64) -> Option<(u64, u6
     (vs % a == 0 && stop > vs && stop >= end).then_some((vs, stop))
 }
 
+/// A window made: start, stop, buffer, memory, class and the heaps it was imported in.
+type Made = (u64, u64, vk::Buffer, vk::DeviceMemory, Class, u32);
+
+/// What the driver calls of one request ended in (made outside the list lock).
+#[derive(Default)]
+struct Attempt {
+    made: Option<Made>,
+    /// The tile's import was refused (`live_import_failed` or `import_not_coherent`).
+    tile: Option<&'static str>,
+    /// The narrow retry was refused.
+    narrow: Option<&'static str>,
+    /// Another named refusal (`arena_gap`, `import_mixed_protection`, `import_code_pages`): not held, answered as it is.
+    other: Option<&'static str>,
+    /// The device address of the window made.
+    dev: u64,
+}
+
 impl<D: WinDevice + 'static, M: WinMap + 'static> HostWindows<D, M> {
     pub fn with_host(dev: D, map: M, counts: &'static WinCounts) -> HostWindows<D, M> {
         let align = dev.min_imported_alignment().max(HOST_PAGE);
-        HostWindows { dev, map, align, counts, state: Mutex::new(WinState::default()) }
+        // `VkPhysicalDeviceLimits.maxMemoryAllocationCount` is shared by everything the process allocates: windows take at most half.
+        let max = dev.max_allocations() as usize;
+        let cap = if max == 0 { WINDOWS_MAX } else { WINDOWS_MAX.min(max / 2).max(1) };
+        let core = HostCore { dev, map, align, cap, counts, state: Mutex::new(WinState::default()), cv: Condvar::new(), lost: AtomicBool::new(false) };
+        HostWindows { core: Arc::new(core), reaper: OnceLock::new() }
     }
+}
 
+impl<D: WinDevice + 'static, M: WinMap + 'static> HostCore<D, M> {
     /// The alignment windows are made with.
     #[cfg(test)]
     pub fn alignment(&self) -> u64 {
         self.align
+    }
+
+    /// The most windows kept.
+    #[cfg(test)]
+    pub fn cap(&self) -> usize {
+        self.cap
     }
 
     /// The device (tests read what it was asked).
@@ -193,19 +338,36 @@ impl<D: WinDevice + 'static, M: WinMap + 'static> HostWindows<D, M> {
         &self.dev
     }
 
-    /// Windows now kept.
+    /// Windows now kept (not the dropped ones).
     #[cfg(test)]
     pub fn len(&self) -> usize {
         self.state.lock().by_start.len()
     }
 
-    /// Makes the window around [base, end): the old core's `import_once` rule (the mapping run clamps it, section-backed memory
-    /// imports its alias views), by the class of the run (`importrule`): writable pages are imported in place with a coherent memory
-    /// type only; read-only pages are copied once (the driver does not import them); code pages and a range that crosses classes are
-    /// refused by name.
-    fn import(&self, base: u64, end: u64) -> Result<(u64, u64, vk::Buffer, vk::DeviceMemory, Class), &'static str> {
+    /// Windows dropped and not freed yet.
+    #[cfg(test)]
+    pub fn dropped_len(&self) -> usize {
+        self.state.lock().dropped.len()
+    }
+
+    /// The epoch stamped in the window that starts at `start` (a test reads it).
+    #[cfg(test)]
+    pub fn stamp(&self, start: u64) -> Option<u64> {
+        self.state.lock().by_start.get(&start).map(|w| w.last)
+    }
+
+    /// The starts of the windows kept, sorted.
+    #[cfg(test)]
+    pub fn starts(&self) -> Vec<u64> {
+        self.state.lock().by_start.keys().copied().collect()
+    }
+
+    /// Makes the window around [base, end) inside [lo, hi): the old core's `import_once` rule (the mapping run clamps it, section-backed
+    /// memory imports its alias views), by the class of the run (`importrule`): writable pages are imported in place with a coherent
+    /// memory type only; read-only pages are copied once (the driver does not import them); code pages and a range that crosses classes
+    /// are refused by name. Called outside the list lock.
+    fn import(&self, base: u64, end: u64, lo: u64, hi: u64) -> Result<Made, &'static str> {
         let a = self.align;
-        let (lo, hi) = (base & !(WINDOW - 1), end.next_multiple_of(WINDOW));
         let (vs, ve, class, next) = self.map.mapping_run(base, lo, hi).ok_or(hole::ARENA_GAP)?;
         let class = match importrule::serve(class, ve, end, next) {
             Ok(class) => class,
@@ -232,7 +394,7 @@ impl<D: WinDevice + 'static, M: WinMap + 'static> HostWindows<D, M> {
                     unsafe { self.map.copy_pages(start, ptr, n as usize) };
                     self.counts.snapshots.fetch_add(1, Ordering::Relaxed);
                     self.counts.snapshot_bytes.fetch_add(n, Ordering::Relaxed);
-                    Ok((start, stop, buffer, memory, Class::ReadOnly))
+                    Ok((start, stop, buffer, memory, Class::ReadOnly, 0))
                 }
                 Err(e) => {
                     if self.counts.import_fails.fetch_add(1, Ordering::Relaxed) < 8 {
@@ -259,7 +421,7 @@ impl<D: WinDevice + 'static, M: WinMap + 'static> HostWindows<D, M> {
             Ok((buffer, memory, _)) => {
                 self.counts.imports.fetch_add(1, Ordering::Relaxed);
                 self.counts.import_bytes.fetch_add(stop - start, Ordering::Relaxed);
-                Ok((start, stop, buffer, memory, Class::Writable))
+                Ok((start, stop, buffer, memory, Class::Writable, self.dev.import_heaps(start + alias)))
             }
             Err(e) => {
                 if self.counts.import_fails.fetch_add(1, Ordering::Relaxed) < 8 {
@@ -280,58 +442,235 @@ impl<D: WinDevice + 'static, M: WinMap + 'static> HostWindows<D, M> {
     pub fn covering(&self, base: u64, len: u64) -> Result<Option<(u64, u64, &'static str, u64)>, ()> {
         let st = self.state.try_lock().ok_or(())?;
         let end = base.saturating_add(len);
-        Ok(st.by_start.range(..end).rev().take(LOOKBACK).find(|(_, w)| base < w.end).map(|(&s, w)| (s, w.end, if w.class == Class::Writable { "writable, imported in place" } else { "read-only copy" }, w.born)))
+        Ok(st.by_start.range(..end).rev().find(|(_, w)| base < w.end).map(|(&s, w)| (s, w.end, if w.class == Class::Writable { "writable, imported in place" } else { "read-only copy" }, w.born)))
     }
 
-    /// Whether a window (never freed in slice 1) may cover guest [base, base+len): true also while the window list is busy (an import
-    /// in progress, or a caller inside the memory manager's lock while `window` holds the list and takes that lock). The game's
-    /// decommit of such a range then waits, as under the old core's imports: VK_EXT_external_memory_host,
+    /// Whether a window may cover guest [base, base+len): true also while the window list is busy for a moment (a caller inside the
+    /// memory manager's lock while the list is held), over a range an import is being made in (listed before its memory map is read:
+    /// the pages may change meanwhile), and over a window that was dropped and is not freed yet. The game's decommit of such a range
+    /// then waits (`mem::retry_deferred` asks again after the frees), as under the old core's imports: VK_EXT_external_memory_host,
     /// VkImportMemoryHostPointerInfoEXT: "the application must ensure that the imported memory range remains valid and accessible for
     /// the lifetime of the imported memory object". A copy of read-only pages holds nothing of the game's memory: false over it.
     pub fn may_cover(&self, base: u64, len: u64) -> bool {
         let Some(st) = self.state.try_lock() else { return true };
         let end = base.saturating_add(len);
-        st.by_start.range(..end).any(|(_, w)| base < w.end && w.class == Class::Writable)
+        st.importing.iter().any(|&(_, lo, hi)| base < hi && lo < end)
+            || st.by_start.range(..end).any(|(_, w)| base < w.end && w.class == Class::Writable)
+            || st.dropped.iter().any(|d| d.class == Class::Writable && base < d.end && d.start < end)
+    }
+
+    /// Takes the window at `start` out of the lookup and the run table, to be freed when its epoch is complete (`end_pass`). Its
+    /// buffer stays named by `guest_of` and the window stays counted by `may_cover` until the free.
+    fn drop_window(st: &mut WinState, start: u64) {
+        if let Some(w) = st.by_start.remove(&start) {
+            st.tiles.remove(start, w.end);
+            st.dropped.push(Dropped { start, end: w.end, buffer: w.buffer, memory: w.memory, class: w.class, last: w.last, freeing: false });
+            st.version += 1;
+        }
+    }
+
+    /// The refusal that still answers for `key` (an expired one is forgotten).
+    fn held_name(st: &mut WinState, key: (u64, u64)) -> Option<&'static str> {
+        let (ep, fg) = (st.epoch, st.freed_gen);
+        match st.failed.get(&key) {
+            Some(f) if f.held(ep, fg) => Some(f.name),
+            Some(_) => {
+                st.failed.remove(&key);
+                None
+            }
+            None => None,
+        }
+    }
+
+    /// The driver calls of one request: the tile's import (unless it is held), then one narrow retry after a refusal (unless that is
+    /// held or the same cut). Outside the list lock.
+    fn attempt(&self, base: u64, end: u64, tile: (u64, u64), nar: (u64, u64), try_tile: bool, try_narrow: bool) -> Attempt {
+        let mut o = Attempt::default();
+        if try_tile {
+            match self.import(base, end, tile.0, tile.1) {
+                Ok(m) => o.made = Some(m),
+                Err(n) if n == name::IMPORT_FAILED || n == name::IMPORT_NOT_COHERENT => o.tile = Some(n),
+                Err(n) => o.other = Some(n),
+            }
+        }
+        // `import_not_coherent` is a fact of the memory types for the pointer: no narrow retry. A request answered by another name
+        // (`arena_gap`, a class boundary) is not retried either: the narrow cut would answer the same.
+        if o.made.is_none() && o.other.is_none() && o.tile != Some(name::IMPORT_NOT_COHERENT) && try_narrow {
+            self.counts.narrow_retries.fetch_add(1, Ordering::Relaxed);
+            match self.import(base, end, nar.0, nar.1) {
+                Ok(m) => o.made = Some(m),
+                Err(n) if n == name::IMPORT_FAILED || n == name::IMPORT_NOT_COHERENT => o.narrow = Some(n),
+                // (The tile's refusal stands for the request; the narrow cut's own gap is not held.)
+                Err(_) => {}
+            }
+        }
+        if let Some((_, _, buffer, _, _, _)) = o.made {
+            o.dev = self.dev.buffer_address(buffer);
+        }
+        o
+    }
+
+    fn window_impl(&self, r: GuestRange) -> Result<BufRef, &'static str> {
+        let end = r.base + r.len;
+        let tile = (r.base & !(WINDOW - 1), end.next_multiple_of(WINDOW));
+        let nar = winlife::narrow_cut(r.base, end, self.align);
+        let span = (tile.0.min(nar.0), tile.1.max(nar.1));
+        let mut st = self.state.lock();
+        loop {
+            if let Some(start) = st.tiles.holder(r.base, end) {
+                let epoch = st.epoch;
+                let (w_end, class) = {
+                    let w = &st.by_start[&start];
+                    (w.end, w.class)
+                };
+                // A copy of read-only pages is the game's memory only while the pages stay read-only.
+                if class == Class::Writable || self.map.still_read_only(start, w_end) {
+                    let w = st.by_start.get_mut(&start).unwrap();
+                    w.last = epoch;
+                    return Ok(BufRef { buffer: w.buffer, offset: r.base - start, len: r.len });
+                }
+                // (The stale copy is dropped, freed once its epoch is complete: a command already recorded may still read it.)
+                self.counts.evicted.fetch_add(1, Ordering::Relaxed);
+                Self::drop_window(&mut st, start);
+            }
+            // An import of these pages is in progress: wait for it, then look again (any other request does not wait).
+            if st.importing.iter().any(|&(_, lo, hi)| span.0 < hi && lo < span.1) {
+                self.cv.wait(&mut st);
+                continue;
+            }
+            let tile_name = Self::held_name(&mut st, tile);
+            let nar_cut = (nar != tile).then_some(nar);
+            let nar_name = nar_cut.and_then(|k| Self::held_name(&mut st, k));
+            if tile_name == Some(name::IMPORT_NOT_COHERENT) {
+                return Err(name::IMPORT_NOT_COHERENT);
+            }
+            let (try_tile, try_narrow) = (tile_name.is_none(), nar_cut.is_some() && nar_name.is_none());
+            if !try_tile && !try_narrow {
+                return Err(tile_name.or(nar_name).unwrap_or(name::IMPORT_FAILED));
+            }
+            if st.by_start.len() + st.dropped.len() + st.importing.len() >= self.cap {
+                return Err(name::IMPORT_LIMIT);
+            }
+            let id = st.next_import;
+            st.next_import += 1;
+            st.importing.push((id, span.0, span.1));
+            drop(st);
+            let o = self.attempt(r.base, end, tile, nar, try_tile, try_narrow);
+            let born = self.map.flip_now();
+            let mut st = self.state.lock();
+            st.importing.retain(|i| i.0 != id);
+            self.cv.notify_all();
+            // The driver's answers are held (the first refusal of each cut keeps its epoch): also when the narrow retry made a window,
+            // the tile that was refused is not asked again meanwhile.
+            let (epoch, freed) = (st.epoch, st.freed_gen);
+            if let Some(n) = o.tile {
+                st.failed.entry(tile).or_insert(Refused { name: n, epoch, freed });
+            }
+            if let (Some(n), Some(k)) = (o.narrow, nar_cut) {
+                st.failed.entry(k).or_insert(Refused { name: n, epoch, freed });
+            }
+            if let Some((start, stop, buffer, memory, class, heaps)) = o.made {
+                // A window of the same start that did not hold the request is replaced (and dropped, not leaked).
+                if st.by_start.contains_key(&start) {
+                    Self::drop_window(&mut st, start);
+                }
+                let last = st.epoch;
+                st.by_buffer.insert(buffer.as_raw(), start);
+                st.tiles.insert(start, stop);
+                st.by_start.insert(start, Win { end: stop, buffer, memory, class, born, dev: o.dev, last, heaps });
+                st.version += 1;
+                return Ok(BufRef { buffer, offset: r.base - start, len: r.len });
+            }
+            if let Some(n) = o.other {
+                return Err(n);
+            }
+            return Err(o.tile.or(o.narrow).or(tile_name).unwrap_or(name::IMPORT_FAILED));
+        }
+    }
+
+    /// One pass at the end of a gfx flip's epoch (`Windows::end_epoch`): `cur` is the epoch recorded from now on and `complete` the
+    /// newest epoch every queue has finished. Under pressure (`Pressure::of`) it drops the longest-unused windows that no incomplete
+    /// epoch used, at most `EVICT_BYTES_PER_FLIP`, and returns the dropped windows whose epoch is complete: to be freed by `reap`
+    /// off the list lock. `lost`: the session stopped; nothing is dropped, nothing is handed out, nothing is freed again.
+    pub fn end_pass(&self, cur: u64, complete: Option<u64>, lost: bool) -> Reap {
+        // (A stopped session stays stopped: the flag is not cleared by a later pass.)
+        if lost {
+            self.lost.store(true, Ordering::Release);
+        }
+        if self.lost.load(Ordering::Acquire) {
+            return Reap::default();
+        }
+        // (A driver call outside the list lock.)
+        let report = self.dev.heap_reports();
+        let mut st = self.state.lock();
+        st.epoch = st.epoch.max(cur);
+        if let Some(c) = complete {
+            st.done = Some(st.done.map_or(c, |d| d.max(c)));
+        }
+        let (ep, fg) = (st.epoch, st.freed_gen);
+        st.failed.retain(|_, f| f.held(ep, fg));
+        let Some(done) = st.done else { return Reap::default() };
+        let mask = st.by_start.values().fold(0u32, |m, w| m | w.heaps);
+        let live = st.by_start.len() + st.importing.len();
+        let mut p = Pressure::of(report.as_ref(), mask, live, self.cap);
+        if st.by_start.is_empty() {
+            p.unreported = false;
+        }
+        if p.unreported {
+            self.counts.budget_unreported.fetch_add(1, Ordering::Relaxed);
+        }
+        // What is dropped already will be freed: it is not asked again.
+        let pending: u64 = st.dropped.iter().map(|d| d.end - d.start).sum();
+        p.bytes = p.bytes.saturating_sub(pending);
+        if !p.none() {
+            let cands: Vec<Cand> = st.by_start.iter().filter(|(_, w)| w.last <= done).map(|(&start, w)| Cand { start, size: w.end - start, last: w.last, heaps: w.heaps }).collect();
+            for start in winlife::pick_cold(cands, &p, winlife::EVICT_BYTES_PER_FLIP) {
+                let size = st.by_start[&start].end - start;
+                self.counts.evicted.fetch_add(1, Ordering::Relaxed);
+                self.counts.evicted_bytes.fetch_add(size, Ordering::Relaxed);
+                Self::drop_window(&mut st, start);
+            }
+        }
+        let mut reap = Reap::default();
+        for d in st.dropped.iter_mut().filter(|d| !d.freeing && d.last <= done) {
+            d.freeing = true;
+            reap.items.push((d.buffer, d.memory, d.end - d.start));
+        }
+        reap
+    }
+
+    /// Frees the windows of `r` (`vkDestroyBuffer`, `vkFreeMemory`), then forgets them, then lets the game's deferred decommits run once.
+    /// Not after the session stopped. Never called with the list lock held.
+    pub fn reap(&self, r: Reap) {
+        let mut gone: Vec<(u64, u64)> = Vec::with_capacity(r.items.len());
+        for &(buffer, memory, size) in &r.items {
+            if self.lost.load(Ordering::Acquire) {
+                break;
+            }
+            self.dev.free(buffer, memory);
+            gone.push((buffer.as_raw(), size));
+        }
+        if gone.is_empty() {
+            return;
+        }
+        {
+            let mut st = self.state.lock();
+            for &(raw, _) in &gone {
+                st.by_buffer.remove(&raw);
+            }
+            st.dropped.retain(|d| !gone.iter().any(|g| g.0 == d.buffer.as_raw()));
+            st.freed_gen += 1;
+        }
+        self.counts.freed.fetch_add(gone.len() as u64, Ordering::Relaxed);
+        self.counts.freed_bytes.fetch_add(gone.iter().map(|g| g.1).sum(), Ordering::Relaxed);
+        // The memory manager's deferred decommits (`mem::retry_deferred`) ask `may_cover`: the list is not held here.
+        self.map.after_free();
     }
 }
 
 impl<D: WinDevice + 'static, M: WinMap + 'static> Windows for HostWindows<D, M> {
     fn window(&self, r: GuestRange) -> Result<BufRef, &'static str> {
-        let end = r.base + r.len;
-        let mut st = self.state.lock();
-        let mut stale = None;
-        if let Some((&start, w)) = st.by_start.range(..=r.base).rev().take(LOOKBACK).find(|(_, w)| w.end >= end) {
-            // A copy of read-only pages is the game's memory only while the pages stay read-only.
-            if w.class == Class::Writable || self.map.still_read_only(start, w.end) {
-                return Ok(BufRef { buffer: w.buffer, offset: r.base - start, len: r.len });
-            }
-            stale = Some(start);
-        }
-        if let Some(start) = stale {
-            // (The old copy is kept alive, never freed: a command already recorded may still read it.)
-            st.by_start.remove(&start);
-            st.version += 1;
-        }
-        if st.by_start.len() >= WINDOWS_MAX {
-            return Err(name::IMPORT_LIMIT);
-        }
-        if let Some(&n) = st.failed.get(&(r.base & !(WINDOW - 1), end.next_multiple_of(WINDOW))) {
-            return Err(n);
-        }
-        let (start, stop, buffer, memory, class) = match self.import(r.base, end) {
-            Ok(w) => w,
-            Err(n) if n == name::IMPORT_FAILED || n == name::IMPORT_NOT_COHERENT => {
-                // The driver's answer for this window: not asked again.
-                let key = (r.base & !(WINDOW - 1), end.next_multiple_of(WINDOW));
-                return Err(*st.failed.entry(key).or_insert(n));
-            }
-            Err(n) => return Err(n),
-        };
-        st.bytes += stop - start;
-        st.by_buffer.insert(buffer.as_raw(), start);
-        st.by_start.insert(start, Win { end: stop, buffer, _memory: memory, class, born: self.map.flip_now(), dev: self.dev.buffer_address(buffer) });
-        st.version += 1;
-        Ok(BufRef { buffer, offset: r.base - start, len: r.len })
+        self.core.window_impl(r)
     }
 
     fn guest_of(&self, buffer: vk::Buffer) -> Option<u64> {
@@ -361,6 +700,28 @@ impl<D: WinDevice + 'static, M: WinMap + 'static> Windows for HostWindows<D, M> 
         st.table = Some((v, runs.clone()));
         // (The resolver treats version 0 as "nothing sent": the table's own versions start at 1.)
         Some(DeviceRuns { version: v + 1, runs })
+    }
+
+    /// The gfx flip's pass (`HostCore::end_pass`); the windows due are freed on the reaper thread (one channel send), so the flip does
+    /// not wait for the driver to unpin pages.
+    fn end_epoch(&self, cur: u64, complete: Option<u64>, lost: bool) {
+        let r = self.core.end_pass(cur, complete, lost);
+        if r.items.is_empty() {
+            return;
+        }
+        let tx = self.reaper.get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<Reap>();
+            let core = self.core.clone();
+            std::thread::Builder::new().name("live-win-reaper".into()).spawn(move || rx.into_iter().for_each(|r| core.reap(r))).ok().map(|_| tx)
+        });
+        match tx {
+            Some(tx) => {
+                if let Err(e) = tx.send(r) {
+                    self.core.reap(e.0);
+                }
+            }
+            None => self.core.reap(r),
+        }
     }
 }
 
@@ -394,6 +755,59 @@ impl WinDevice for VkDevice {
 
     fn max_storage_range(&self) -> u64 {
         u64::from(crate::gpu::vk::ctx().limits.max_storage_buffer_range)
+    }
+
+    fn import_heaps(&self, ptr: u64) -> u32 {
+        let c = crate::gpu::vk::ctx();
+        let Some(ext) = c.ext_host.as_ref() else { return 0 };
+        let mut props = vk::MemoryHostPointerPropertiesEXT::default();
+        // SAFETY: the function is the extension's entry point of this device; `ptr` is a host pointer the caller just imported (it is
+        // valid), and `props` is a valid output structure.
+        let r = unsafe { (ext.fp().get_memory_host_pointer_properties_ext)(c.device.handle(), vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT, ptr as *const std::ffi::c_void, &mut props) };
+        if r != vk::Result::SUCCESS {
+            return 0;
+        }
+        let hv = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let mut mask = 0u32;
+        for t in 0..c.mem_props.memory_type_count as usize {
+            let ty = c.mem_props.memory_types[t];
+            if props.memory_type_bits >> t & 1 == 1 && ty.property_flags.contains(hv) && (ty.heap_index as usize) < HEAPS {
+                mask |= 1 << ty.heap_index;
+            }
+        }
+        mask
+    }
+
+    fn heap_reports(&self) -> Option<HeapReport> {
+        let c = crate::gpu::vk::ctx();
+        if !c.memory_budget {
+            return None;
+        }
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut p2 = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+        // SAFETY: `pdev` is the process's physical device and `p2` chains a valid budget structure (the extension is enabled: `memory_budget`).
+        unsafe { c.instance.get_physical_device_memory_properties2(c.pdev, &mut p2) };
+        let n = (p2.memory_properties.memory_heap_count as usize).min(HEAPS);
+        drop(p2);
+        let mut out: HeapReport = [(0, 0); HEAPS];
+        for (i, o) in out.iter_mut().enumerate().take(n) {
+            *o = (budget.heap_usage[i], budget.heap_budget[i]);
+        }
+        Some(out)
+    }
+
+    fn max_allocations(&self) -> u32 {
+        crate::gpu::vk::ctx().limits.max_memory_allocation_count
+    }
+
+    fn free(&self, buffer: vk::Buffer, memory: vk::DeviceMemory) {
+        let c = crate::gpu::vk::ctx();
+        // SAFETY: the caller frees a window only after every queue finished all commands that could refer to it (its epoch is complete),
+        // and the handles are the ones the import or the copy returned; freeing mapped memory unmaps it.
+        unsafe {
+            c.device.destroy_buffer(buffer, None);
+            c.device.free_memory(memory, None);
+        }
     }
 }
 
@@ -443,6 +857,10 @@ impl WinMap for VkMap {
 
     fn flip_now(&self) -> u64 {
         crate::gpu::frame_now()
+    }
+
+    fn after_free(&self) {
+        crate::mem::retry_deferred();
     }
 }
 

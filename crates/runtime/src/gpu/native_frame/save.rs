@@ -1886,6 +1886,71 @@ pub fn write_frame(dir: &Path, i: usize, store: &mut BlockStore, a: &Analysis, m
     store.flush()
 }
 
+/// The kernel's map data taken at a saved frame's hold (`mem::map_snapshot`, `ps5::prt_apertures`), once per frame.
+#[derive(Clone, Debug, Default)]
+pub struct FrameMaps {
+    /// `MAP_GEN` the table is of.
+    pub generation: u64,
+    pub recs: Vec<crate::mem::MapRec>,
+    /// The apertures at the hold: (base, size) for index 0 to 2; size 0 is not set.
+    pub prt: [(u64, u64); 3],
+}
+
+/// The class byte of each block of `blocks` ((address, length), in the order of `frame-<i>.blocks`) from the map table `maps`
+/// (sorted, disjoint: `mem::map_snapshot_in`): `savefmt::class_byte` of the record the whole block lies in (or of the records
+/// it spans when they have one class); `CLS_UNMAPPED` when no record overlaps the block; `CLS_MIXED` when it covers a gap or
+/// records of different class. One binary search per block, then the records the block spans.
+pub fn class_bytes(blocks: &[(u64, u32)], maps: &[crate::mem::MapRec]) -> Vec<u8> {
+    blocks
+        .iter()
+        .map(|&(addr, len)| {
+            let end = addr.saturating_add(len.max(1) as u64);
+            let first = maps.partition_point(|r| r.end() <= addr);
+            let mut at = addr;
+            let mut class: Option<u8> = None;
+            for r in maps[first..].iter().take_while(|r| r.start < end) {
+                let c = savefmt::class_byte(r.kind, r.prot);
+                if r.start > at || class.is_some_and(|k| k != c) {
+                    return savefmt::CLS_MIXED;
+                }
+                class = Some(c);
+                at = r.end();
+            }
+            match class {
+                None => savefmt::CLS_UNMAPPED,
+                Some(_) if at < end => savefmt::CLS_MIXED,
+                Some(c) => c,
+            }
+        })
+        .collect()
+}
+
+/// What `write_maps` adds to the frame's `meta.txt` entry.
+pub struct MapsWritten {
+    pub maps: savefmt::MapsMeta,
+    /// Blocks with no mapping at the hold and blocks over mixed classes (`CLS_UNMAPPED`, `CLS_MIXED`): a save's check expects none.
+    pub unmapped: u64,
+    pub mixed: u64,
+    pub prt: Vec<(u32, u64, u64)>,
+    pub mapchg: Vec<(u64, u64, u64)>,
+}
+
+/// Writes `maps-<i>.bin` and `cls-<i>.bin` beside frame `i` (`blocks`: the frame's blocks as `write_frame` listed them) and returns
+/// their meta lines. `changes`: what `mem::changes_since(maps.generation)` answered at the frame's end (the generation it ends at and
+/// the changes since the hold), None when the change log no longer reached back; `now`: the generation then. Once per saved frame.
+pub fn write_maps(dir: &Path, i: usize, blocks: &[(u64, u32)], maps: &FrameMaps, changes: Option<(u64, Vec<(u64, u64, u64)>)>, now: u64) -> std::io::Result<MapsWritten> {
+    savefmt::write_maps(dir, i, &maps.recs)?;
+    let cls = class_bytes(blocks, &maps.recs);
+    savefmt::write_cls(dir, i, &cls)?;
+    let (gen1, known, mapchg) = match changes {
+        Some((g, v)) => (g, true, v),
+        None => (now, false, Vec::new()),
+    };
+    let prt = maps.prt.iter().enumerate().filter(|(_, p)| p.1 != 0).map(|(k, p)| (k as u32, p.0, p.1)).collect();
+    let count = |m: u8| cls.iter().filter(|&&c| c == m).count() as u64;
+    Ok(MapsWritten { unmapped: count(savefmt::CLS_UNMAPPED), mixed: count(savefmt::CLS_MIXED), maps: savefmt::MapsMeta { records: maps.recs.len() as u64, gen0: maps.generation, gen1: gen1.max(maps.generation), changes_known: known }, prt, mapchg })
+}
+
 /// What `meta.txt` says about a frame.
 pub fn frame_meta(a: &Analysis, flip: u64, extra_holes: &[(String, u64)]) -> FrameMeta {
     let mut holes = a.holes.clone();
@@ -1901,12 +1966,17 @@ pub fn frame_meta(a: &Analysis, flip: u64, extra_holes: &[(String, u64)]) -> Fra
         holes,
         gpu: Vec::new(),
         cpuw: None,
+        cpuh: None,
+        gpuw: None,
         cpuv: (!a.cpuv.is_empty()).then_some(a.cpuv.len() as u64),
         nonres: savefmt::merge_spans(a.nonresident.clone()),
         gimg: None,
         metab,
         notes: Vec::new(),
         cpur: (!a.cpur.vers.is_empty()).then_some((a.cpur.rels.len() as u64, a.cpur.vers.len() as u64)),
+        maps: None,
+        prt: Vec::new(),
+        mapchg: Vec::new(),
     }
 }
 
@@ -2638,6 +2708,7 @@ mod tests {
 
     #[test]
     fn the_command_processors_names_are_the_walks_queue_numbers_and_no_save_means_no_release() {
+        let _state = crate::mem::test_state::SAVE.lock();
         use crate::gpu::replay::{queue_of, wait_reached};
         assert_eq!((queue_of("gpu-gfx"), queue_of("gpu-acb0x28"), queue_of("gpu-acb0x40")), (Some(crate::gpu::GFX), Some(0x28), Some(0x40)));
         assert_eq!((queue_of("gpu-acb0x"), queue_of("gpu-acbz"), queue_of("other")), (None, None, None));
@@ -2939,7 +3010,7 @@ mod tests {
         }
         ctx[at(0x28040)] = 3 | (2 << 2);
         ctx[at(0x28048)] = ((BASE + 0x30_0000) >> 8) as u32;
-        let regs = Regs { ctx, sh: Vec::new(), uc: Vec::new(), wstat: Vec::new() };
+        let regs = Regs { ctx, sh: Vec::new(), uc: Vec::new(), wstat: Vec::new(), pending: Default::default() };
         let touch2 = Arc::new(Mutex::new(Touch::default()));
         Collector::new(touch2.clone(), m, wrote).targets(&mut touch2.lock(), &regs);
         let holes = touch2.lock().holes.clone();
@@ -3137,6 +3208,9 @@ mod tests {
 
     #[test]
     fn the_first_note_over_a_range_decides_what_the_frame_keeps() {
+        if !crate::mem::test_state::isolated(concat!(module_path!(), "::the_first_note_over_a_range_decides_what_the_frame_keeps")) {
+            return;
+        }
         use crate::gpu::replay::{Before, gpu_before_begin, gpu_before_take, note_gpu_before, set_gpu_noting};
         let _state = crate::mem::SAVE_STATE_TEST.lock();
         let mut copy = StartCopy::default();
@@ -3328,5 +3402,59 @@ mod tests {
         c.header(&mut big.lock(), code, 0x500);
         assert!(big.lock().ranges.is_empty());
         assert_eq!(big.lock().holes, vec![("header_extent_unproven".to_string(), h)]);
+    }
+    /// `class_bytes`: a block inside one record, across two records of one class, across two classes, in a gap, partly in a gap, at
+    /// a record's edge; and the files `write_maps` writes with the meta values it returns (a known change list, and an unknown one).
+    #[test]
+    fn class_bytes_follow_the_map_table() {
+        use crate::mem::{MapRec, VmaKind, PROT_CPU_EXEC, PROT_CPU_READ, PROT_CPU_WRITE, PROT_GPU_READ, PROT_GPU_WRITE};
+        let mk = |start: u64, size: u64, kind: VmaKind, prot: u32, mtype: i32| MapRec { start, size, phys: 0, prot, mtype, kind: kind.code(), flags: 0 };
+        let (rw, gpu) = (PROT_CPU_READ | PROT_CPU_WRITE, PROT_GPU_READ | PROT_GPU_WRITE);
+        let maps = vec![
+            mk(0x10_0000, 0x20_0000, VmaKind::Direct, rw | gpu, 1),
+            // Touches the first, same class, other memory type: a block over both has one class.
+            mk(0x30_0000, 0x10_0000, VmaKind::Direct, rw | gpu, 2),
+            // Touches it, another class (GPU only).
+            mk(0x40_0000, 0x10_0000, VmaKind::Flexible, gpu, 0),
+            // A gap, then code.
+            mk(0x60_0000, 0x1_0000, VmaKind::Module, PROT_CPU_READ | PROT_CPU_EXEC, 0),
+        ];
+        let c_direct = savefmt::class_byte(VmaKind::Direct.code(), rw | gpu);
+        let c_flex = savefmt::class_byte(VmaKind::Flexible.code(), gpu);
+        let c_mod = savefmt::class_byte(VmaKind::Module.code(), PROT_CPU_READ | PROT_CPU_EXEC);
+        let blocks: Vec<(u64, u32)> = vec![
+            (0x10_0000, 0x1_0000),  // inside the first record
+            (0x2F_0000, 0x2_0000),  // across the first two (one class)
+            (0x3F_0000, 0x2_0000),  // across Direct and Flexible: mixed
+            (0x50_0000, 0x1_0000),  // the gap after Flexible: no mapping
+            (0x5F_0000, 0x2_0000),  // partly in the gap, partly in the module: mixed
+            (0x60_0000, 0x1_0000),  // exactly the module
+            (0x61_0000, 0x1_0000),  // after the last record: no mapping
+            (0x0, 0x1_0000),        // before the first: no mapping
+            (0x4F_0000, 0x1_0000),  // the last 64 KiB of Flexible
+        ];
+        let want = vec![c_direct, c_direct, savefmt::CLS_MIXED, savefmt::CLS_UNMAPPED, savefmt::CLS_MIXED, c_mod, savefmt::CLS_UNMAPPED, savefmt::CLS_UNMAPPED, c_flex];
+        assert_eq!(class_bytes(&blocks, &maps), want);
+        assert_eq!(class_bytes(&blocks, &[]), vec![savefmt::CLS_UNMAPPED; blocks.len()], "no table: nothing is mapped");
+        // The files.
+        let dir = std::env::temp_dir().join(format!("nfsave-test-classes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fm = FrameMaps { generation: 9, recs: maps.clone(), prt: [(0x1000_0000, 0xec00_0000), (0, 0), (0x4000, 0x8000)] };
+        let w = write_maps(&dir, 1, &blocks, &fm, Some((12, vec![(10, 0x10_0000, 0x11_0000)])), 99).unwrap();
+        assert_eq!(w.maps, savefmt::MapsMeta { records: 4, gen0: 9, gen1: 12, changes_known: true });
+        assert_eq!((w.unmapped, w.mixed), (3, 2));
+        assert_eq!(w.prt, vec![(0, 0x1000_0000, 0xec00_0000), (2, 0x4000, 0x8000)], "set apertures only");
+        assert_eq!(w.mapchg, vec![(10, 0x10_0000, 0x11_0000)]);
+        assert_eq!(savefmt::read_maps(&dir, 1).unwrap(), maps);
+        assert_eq!(savefmt::read_cls(&dir, 1).unwrap(), want);
+        let w = write_maps(&dir, 2, &blocks, &fm, None, 99).unwrap();
+        assert_eq!(w.maps, savefmt::MapsMeta { records: 4, gen0: 9, gen1: 99, changes_known: false });
+        assert!(w.mapchg.is_empty());
+        // Through the meta: what the frame says is what the reader parses.
+        let f = FrameMeta { flip: 1, maps: Some(w.maps.clone()), prt: w.prt.clone(), mapchg: w.mapchg.clone(), ..Default::default() };
+        let text = savefmt::Meta { screen: "t".into(), exe: "x.exe".into(), frames: vec![f] }.render();
+        assert!(text.contains("frame.0.maps=maps-0.bin records=4 gen=9..99 changes_known=0 cls=cls-0.bin\nprt.0.0=0 10000000 ec000000\nprt.0.1=2 4000 8000\n"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

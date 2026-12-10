@@ -9,7 +9,7 @@
 //! `close_window` are called from `native_pass::report`). Token order is append-only: lane T's scorer reads the names.
 
 use parking_lot::{Condvar, Mutex};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 pub(crate) use super::FlipSink;
@@ -63,7 +63,99 @@ pub(crate) struct Flip {
 impl Flip {
     /// A display surface the clear can be sized to.
     pub(crate) fn sized(&self) -> bool {
-        (1..=MAX_SIDE).contains(&self.width) && (1..=MAX_SIDE).contains(&self.height)
+        self.refusal().is_none()
+    }
+
+    /// Why the worker shows nothing for this flip, by name; None: it has a display size it can show.
+    ///  - `Blank`: the port named no display buffer (no address, no size): the title's index -1 (`sceVideoOutSubmitFlip` of buffer -1, FACTS
+    ///    item 1: the game's helper at eboot+0x90a730 submits it with mode 1 and arg 0, then waits on `sceVideoOutIsFlipPending` and the
+    ///    vblank; its code does not itself say what the screen shows for it). With no proof that -1 means black, no black frame is made:
+    ///    nothing is presented, so the presentation engine keeps the last presented image (Vulkan, `vkQueuePresentKHR`: only an image
+    ///    queued for presentation is shown).
+    ///  - `Unsized`: a buffer with no width or no height.
+    ///  - `Oversized`: a side beyond `MAX_SIDE`.
+    pub(crate) fn refusal(&self) -> Option<Lost> {
+        if self.address == 0 && self.width == 0 && self.height == 0 {
+            Some(Lost::Blank)
+        } else if self.width == 0 || self.height == 0 {
+            Some(Lost::Unsized)
+        } else if self.width > MAX_SIDE || self.height > MAX_SIDE {
+            Some(Lost::Oversized)
+        } else {
+            None
+        }
+    }
+}
+
+/// A flip the display does not show, by name. Each has one cumulative counter (one relaxed add where the loss is known) and one token in
+/// the `NFRAME LIVE` row (`livepresent::row`). `Replaced`: a newer flip took its place in the latest-wins mailbox before the worker took it
+/// (a PC engine never lets the display stall the game's GPU reader).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Lost {
+    Replaced,
+    Blank,
+    Unsized,
+    Oversized,
+}
+
+impl Lost {
+    pub(crate) const ALL: [Lost; 4] = [Lost::Replaced, Lost::Blank, Lost::Unsized, Lost::Oversized];
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Lost::Replaced => super::livepresent::name::PRESENT_FLIP_REPLACED,
+            Lost::Blank => super::livepresent::name::PRESENT_FLIP_BLANK,
+            Lost::Unsized => super::livepresent::name::PRESENT_FLIP_UNSIZED,
+            Lost::Oversized => super::livepresent::name::PRESENT_FLIP_OVERSIZED,
+        }
+    }
+}
+
+static LOST: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// The kinds of lost flip the worker has already said so in the log for (one line each).
+static LOST_WARNED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Counts one flip lost to `kind`: one relaxed add.
+pub(crate) fn note_lost(kind: Lost) {
+    LOST[kind as usize].fetch_add(1, Relaxed);
+}
+
+/// The cumulative lost-flip counts, in `Lost::ALL` order.
+pub(crate) fn lost_counts() -> [u64; 4] {
+    std::array::from_fn(|i| LOST[i].load(Relaxed))
+}
+
+/// The row tokens of the lost-flip counts (names and order are append-only: lane T's scorer reads the names).
+pub(crate) fn lost_tokens(counts: [u64; 4]) -> String {
+    Lost::ALL.iter().zip(counts).map(|(k, n)| format!("{}={n}", k.name())).collect::<Vec<_>>().join(" ")
+}
+
+/// The worker's first look at a flip it took: a flip it cannot show (`Flip::refusal`) is counted dropped, named (`note_lost`) and logged once
+/// per kind. True: nothing is presented for it, the last picture stays. A flip with a showable size costs two compares and changes nothing.
+pub(crate) fn refuse_unshowable(flip: &Flip) -> bool {
+    match flip.refusal() {
+        Some(kind) => {
+            note_dropped();
+            note_lost(kind);
+            warn_lost_once(kind, flip);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Says once per kind (log) that the worker shows nothing for a flip of that kind.
+pub(crate) fn warn_lost_once(kind: Lost, flip: &Flip) {
+    let bit = 1u8 << kind as u8;
+    if LOST_WARNED.fetch_or(bit, Relaxed) & bit == 0 {
+        crate::warn!(
+            "native frame: flip {} is {}: display buffer {:#x} {}x{}; nothing is presented for it (the last picture stays)",
+            flip.ordinal,
+            kind.name(),
+            flip.address,
+            flip.width,
+            flip.height
+        );
     }
 }
 
@@ -252,6 +344,76 @@ fn format_row(w: &Window) -> String {
     )
 }
 
+// ---------------------------------------------------------------------------------------------
+// The sizes the native present shows (read-only; `dispmode::tick` reads them in a native boot instead of the old
+// path's `vk::present::area()` / `active()`; STAGE 2 rule 4: no old-core read beside a native frame)
+// ---------------------------------------------------------------------------------------------
+
+/// The display image's size (width << 32 | height) of the last flip the present took: the worker makes its native
+/// image at the flip's own display size (`worker::Clearer::target`), so this is that image's size. 0: no flip yet.
+static DISPLAY_SIZE: AtomicU64 = AtomicU64::new(0);
+
+/// Notes the display size of a flip the worker can take (the sink, once per flip: one relaxed load, and a store only
+/// when the size changed).
+fn note_display_size(flip: &Flip) {
+    if !flip.sized() {
+        return;
+    }
+    let v = (flip.width as u64) << 32 | flip.height as u64;
+    if DISPLAY_SIZE.load(Relaxed) != v {
+        DISPLAY_SIZE.store(v, Relaxed);
+    }
+}
+
+/// The native display image's size: the last sized flip's. None before the first one.
+pub(crate) fn display_size() -> Option<(u32, u32)> {
+    let v = DISPLAY_SIZE.load(Relaxed);
+    (v != 0).then_some(((v >> 32) as u32, v as u32))
+}
+
+/// The window the native present shows its frames in exists. The swapchain is made on that window's surface, so the
+/// native present is possible only with it (`worker::start_forced` refuses without one). True from the window's
+/// creation, before the worker starts (the display mode's start reads it before the first flip).
+pub(crate) fn window_up() -> bool {
+    crate::gpu::vk::window::get().is_some()
+}
+
+/// The swapchain's extent: the window's client size. The swapchain takes the surface's current extent, and where the
+/// surface leaves it to the swapchain (0xFFFFFFFF, Vulkan spec `VkSurfaceCapabilitiesKHR::currentExtent`) the client
+/// size; the process is DPI aware, so the two are the same (`vk::present` logs a mismatch). None: no window, or a
+/// side under 64 pixels (a minimised or collapsed window).
+pub(crate) fn window_extent() -> Option<(u32, u32)> {
+    if !window_up() {
+        return None;
+    }
+    let (w, h) = (crate::gpu::vk::window::CLIENT_W.load(Relaxed), crate::gpu::vk::window::CLIENT_H.load(Relaxed));
+    (w >= 64 && h >= 64).then_some((w, h))
+}
+
+/// The width and height of the largest rectangle of the display's shape `sw`x`sh` inside `dw`x`dh` (bars above and
+/// below, or at the sides; the window itself within 1% of the shape).
+pub(crate) fn fit_size(sw: u32, sh: u32, dw: u32, dh: u32) -> (u32, u32) {
+    let (a, b) = (sw as u64 * dh as u64, dw as u64 * sh as u64);
+    if sw == 0 || sh == 0 || a.abs_diff(b) * 100 < a.max(b) {
+        return (dw, dh);
+    }
+    if a > b {
+        let h = ((dw as u64 * sh as u64 + sw as u64 / 2) / sw as u64).clamp(1, dh as u64) as u32;
+        (dw, h)
+    } else {
+        let w = ((dh as u64 * sw as u64 + sh as u64 / 2) / sh as u64).clamp(1, dw as u64) as u32;
+        (w, dh)
+    }
+}
+
+/// The area the native frame fills in the swapchain: the display image's shape (`output` before the first flip) fitted
+/// into the swapchain's extent. None: no usable window.
+pub(crate) fn area(output: (u32, u32)) -> Option<(u32, u32)> {
+    let (cw, ch) = window_extent()?;
+    let (sw, sh) = display_size().unwrap_or(output);
+    Some(fit_size(sw, sh, cw, ch))
+}
+
 /// The reader's side: posts each flip to the worker's mailbox and returns at once.
 pub(crate) struct PresentSink {
     mailbox: std::sync::Arc<Mailbox>,
@@ -270,8 +432,11 @@ impl FlipSink for PresentSink {
 
     fn flip_with(&self, ordinal: u64, address: u64, width: u32, height: u32, format: u32, ticket: Option<super::livepresent::Ticket>) {
         note_flip();
-        if self.mailbox.post(Flip { ordinal, address, width, height, format, ticket }) {
+        let flip = Flip { ordinal, address, width, height, format, ticket };
+        note_display_size(&flip);
+        if self.mailbox.post(flip) {
             note_dropped();
+            note_lost(Lost::Replaced);
         }
     }
 }
@@ -284,7 +449,7 @@ mod tests {
     use super::*;
 
     // The window state is process-wide: tests that use it take this lock.
-    static SERIAL: Mutex<()> = Mutex::new(());
+    pub(super) static SERIAL: Mutex<()> = Mutex::new(());
 
     #[test]
     fn colour_schedule_advances_and_repeats() {
@@ -433,4 +598,143 @@ mod tests {
         assert!(!f(1920, 0).sized());
         assert!(!f(MAX_SIDE + 1, 8).sized());
     }
+
+    #[test]
+    fn display_size_is_the_last_sized_flips_and_unsized_flips_leave_it() {
+        let _g = SERIAL.lock();
+        DISPLAY_SIZE.store(0, Relaxed);
+        assert_eq!(display_size(), None);
+        let mb = std::sync::Arc::new(Mailbox::new());
+        let sink = PresentSink::new(mb.clone());
+        sink.flip(1, 0, 0, 1080, 0); // a zero side: not a size the clear takes
+        assert_eq!(display_size(), None);
+        sink.flip(2, 0, MAX_SIDE + 1, 8, 0);
+        assert_eq!(display_size(), None);
+        sink.flip(3, 0, 3840, 2160, 0);
+        assert_eq!(display_size(), Some((3840, 2160)));
+        sink.flip(4, 0, 1920, 0, 0);
+        assert_eq!(display_size(), Some((3840, 2160)), "an unsized flip leaves the size");
+        sink.flip(5, 0, 1920, 1080, 0);
+        assert_eq!(display_size(), Some((1920, 1080)));
+        sink.flip(6, 0, MAX_SIDE, MAX_SIDE, 0);
+        assert_eq!(display_size(), Some((MAX_SIDE, MAX_SIDE)));
+        DISPLAY_SIZE.store(0, Relaxed);
+    }
+
+    #[test]
+    fn fit_size_is_the_old_fit_for_every_shape_pair() {
+        let sizes = [0u32, 1, 64, 640, 1280, 1366, 1600, 1920, 2560, 3440, 3840, 5120, 7680];
+        for &sw in &sizes {
+            for &sh in &sizes {
+                for &dw in &[64u32, 800, 1280, 1920, 2560, 3840, 5120] {
+                    for &dh in &[64u32, 600, 720, 1080, 1440, 2160] {
+                        let (_, _, fw, fh) = crate::gpu::vk::present::fit(sw, sh, dw, dh);
+                        assert_eq!(fit_size(sw, sh, dw, dh), (fw, fh), "{sw}x{sh} in {dw}x{dh}");
+                    }
+                }
+            }
+        }
+        // The shapes the title has: 16:9 into 16:10 gets bars above and below; 21:9 into 16:9 bars at the sides.
+        assert_eq!(fit_size(3840, 2160, 1920, 1200), (1920, 1080));
+        assert_eq!(fit_size(5040, 2160, 1920, 1080), (1920, 823));
+        assert_eq!(fit_size(3840, 2160, 1920, 1080), (1920, 1080));
+        assert_eq!(fit_size(3840, 2160, 1000, 1080), (1000, 563));
+        assert_eq!(fit_size(2160, 2160, 1920, 1080), (1080, 1080));
+    }
+
+    #[test]
+    fn area_without_a_window_is_none_whatever_the_display_size() {
+        let _g = SERIAL.lock();
+        // No test window is created: the native present has no area, from any display size or output.
+        assert!(!window_up());
+        assert_eq!(window_extent(), None);
+        DISPLAY_SIZE.store(3840u64 << 32 | 2160, Relaxed);
+        assert_eq!(area((3840, 2160)), None);
+        DISPLAY_SIZE.store(0, Relaxed);
+        assert_eq!(area((3840, 2160)), None);
+    }
+
+    fn at(address: u64, w: u32, h: u32) -> Flip {
+        Flip { ordinal: 7, address, width: w, height: h, format: 0, ticket: None }
+    }
+
+    #[test]
+    fn row_format_names_and_order_of_the_lost_flip_tokens() {
+        // The names and their order are append-only (lane T's scorer reads them): replaced, blank, unsized, oversized.
+        assert_eq!(
+            lost_tokens([1, 2, 3, 4]),
+            "present_flip_replaced=1 present_flip_blank=2 present_flip_unsized=3 present_flip_oversized=4"
+        );
+        assert_eq!(lost_tokens([0; 4]), "present_flip_replaced=0 present_flip_blank=0 present_flip_unsized=0 present_flip_oversized=0");
+        assert_eq!(Lost::ALL.map(|k| k as usize), [0, 1, 2, 3], "the counter index is the token order");
+        // The `NFRAME PRESENT` window row keeps its own names and order.
+        assert!(format_row(&Window::default()).starts_with("NFRAME PRESENT flips_seen=0 presented=0 dropped=0 acquire_us_p50=0"));
+    }
+
+    #[test]
+    fn a_replaced_flip_is_named_present_flip_replaced() {
+        let _g = SERIAL.lock();
+        let before = lost_counts();
+        let mb = std::sync::Arc::new(Mailbox::new());
+        let sink = PresentSink::new(mb.clone());
+        sink.flip(1, 0x1000, 8, 8, 0);
+        // Nothing replaced yet: the first flip fills an empty mailbox.
+        assert_eq!(lost_counts(), before);
+        sink.flip(2, 0x1000, 8, 8, 0);
+        sink.flip(3, 0x1000, 8, 8, 0);
+        let after = lost_counts();
+        assert_eq!(after[Lost::Replaced as usize] - before[Lost::Replaced as usize], 2, "flips 1 and 2 were replaced");
+        assert_eq!(after[1..], before[1..], "the other names did not move");
+        assert_eq!(mb.take().map(|f| f.ordinal), Some(3), "the latest flip wins");
+        // A flip the worker took before the next arrived is not replaced.
+        sink.flip(4, 0x1000, 8, 8, 0);
+        assert_eq!(lost_counts()[0] - before[0], 2);
+    }
+
+    #[test]
+    fn a_blank_flip_and_a_zero_size_flip_are_named_not_silent() {
+        let _g = SERIAL.lock();
+        let (d0, l0) = (DROPPED_TOTAL.load(Relaxed), lost_counts());
+        // Index -1: the port names no display buffer.
+        assert_eq!(at(0, 0, 0).refusal(), Some(Lost::Blank));
+        assert!(refuse_unshowable(&at(0, 0, 0)));
+        // A buffer with no width, no height, or neither (an address, but no size).
+        for (w, h) in [(0, 1080), (1920, 0), (0, 0)] {
+            assert_eq!(at(0x1000, w, h).refusal(), Some(Lost::Unsized), "{w}x{h}");
+            assert!(refuse_unshowable(&at(0x1000, w, h)));
+        }
+        assert_eq!(at(0, 0, 1080).refusal(), Some(Lost::Unsized), "no address but a height is not the blank flip");
+        let l1 = lost_counts();
+        assert_eq!(l1[Lost::Blank as usize] - l0[Lost::Blank as usize], 1);
+        assert_eq!(l1[Lost::Unsized as usize] - l0[Lost::Unsized as usize], 3);
+        assert_eq!((l1[Lost::Replaced as usize], l1[Lost::Oversized as usize]), (l0[Lost::Replaced as usize], l0[Lost::Oversized as usize]));
+        assert_eq!(DROPPED_TOTAL.load(Relaxed) - d0, 4, "each is also counted dropped, as before");
+        // Must change nothing: a showable flip is not refused, counted or logged.
+        assert!(!refuse_unshowable(&at(0x1000, 1920, 1080)));
+        assert!(!refuse_unshowable(&at(0, 1920, 1080)), "an address of 0 with a size is a sized flip");
+        assert_eq!(lost_counts(), l1);
+        assert_eq!(DROPPED_TOTAL.load(Relaxed) - d0, 4);
+    }
+
+    #[test]
+    fn a_flip_beyond_max_side_is_named_oversized() {
+        let _g = SERIAL.lock();
+        let l0 = lost_counts();
+        for (w, h) in [(MAX_SIDE + 1, 8), (8, MAX_SIDE + 1), (u32::MAX, u32::MAX), (MAX_SIDE + 1, MAX_SIDE + 1)] {
+            assert_eq!(at(0x1000, w, h).refusal(), Some(Lost::Oversized), "{w}x{h}");
+            assert!(refuse_unshowable(&at(0x1000, w, h)));
+        }
+        let l1 = lost_counts();
+        assert_eq!(l1[Lost::Oversized as usize] - l0[Lost::Oversized as usize], 4);
+        // The largest side taken, and the smallest, are shown.
+        for (w, h) in [(MAX_SIDE, MAX_SIDE), (1, 1), (MAX_SIDE, 1)] {
+            assert_eq!(at(0x1000, w, h).refusal(), None, "{w}x{h}");
+            assert!(at(0x1000, w, h).sized());
+        }
+        assert_eq!(lost_counts()[Lost::Oversized as usize], l1[Lost::Oversized as usize]);
+    }
 }
+
+#[cfg(test)]
+#[path = "present_tests.rs"]
+mod receipt_tests;

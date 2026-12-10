@@ -1166,6 +1166,16 @@ pub struct Surface {
     pub image_aspect: vk::ImageAspectFlags,
 }
 
+/// One image use a group's resolve asked the store to serve (`ImageStore::refill_watch_end`): kept with the group so a later draw that
+/// would join it can ask whether a write since left that use's cells owed (`ImageStore::refill_owed`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefillUse {
+    /// A texture or storage view by its T# words, as the use was asked (`write`: a storage use).
+    Texture { tsharp: [u32; 8], write: bool, uses: ImageUses },
+    /// A colour or depth target at guest `base`, first slice and slice count.
+    Target { base: u64, layers: (u32, u32) },
+}
+
 /// What a later frame of a session tells the image store when it starts (the first frame of a run needs none).
 #[derive(Clone, Debug)]
 pub struct FrameStart {
@@ -1514,11 +1524,6 @@ pub trait ImageStore {
         let _ = (io, tsharp, uses);
         Err("image_unresolved")
     }
-    /// `--run-all`: the sampler of a compare binding (a depth-compare sample), from the S# words. The default refuses.
-    fn sampler_compare_stand_in(&mut self, ssharp: &[u32; 4]) -> Result<vk::Sampler, &'static str> {
-        let _ = ssharp;
-        Err("sampler_unresolved")
-    }
     /// Colour target `slot` (0 to 7) from the CB registers.
     fn color_target(&mut self, io: &mut Io<'_>, regs: &Regs, slot: u32) -> Result<Surface, &'static str>;
     /// The depth (and stencil) target from the DB registers.
@@ -1786,6 +1791,20 @@ pub trait ImageStore {
     /// image of the store is newer than the arena's bytes above `base`.
     fn guest_cut(&self, arena: &dyn Arena, base: u64) -> Option<u64> {
         arena.gpu_image_from(base)
+    }
+    /// Starts the list of image uses the resolve of one rendering group asks this store to serve (`refill_watch_end` returns it). Nothing by default.
+    fn refill_watch_begin(&mut self) {}
+    /// The image uses (textures, storage views, targets) asked since [`ImageStore::refill_watch_begin`], and stops the list. Empty by default.
+    fn refill_watch_end(&mut self) -> Vec<RefillUse> {
+        Vec::new()
+    }
+    /// Whether any of `uses` (a group's resolve) owes a refill now: a write over the guest memory of an image the group holds left a
+    /// cell of its view older than the arena's bytes after the group began. A pure query (nothing is recorded). When true the group
+    /// ends before the copy is recorded (Vulkan: no transfer command inside a render pass instance) and a new one resolves its
+    /// resources again. False by default; one emptiness test while nothing is marked.
+    fn refill_owed(&self, uses: &[RefillUse]) -> bool {
+        let _ = uses;
+        false
     }
     /// Whether a buffer reader of `r` is owed a [`ImageStore::sync_to_arena`]: an image whose guest memory meets `r` holds the newest bytes,
     /// or the save names GPU-image memory in `r` that no image of the store covers. A pure query (nothing is recorded); false by default.

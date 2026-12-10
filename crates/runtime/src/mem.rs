@@ -295,6 +295,120 @@ pub(crate) fn gpu_write_class_in(vmas: &BTreeMap<u64, Vma>, lo: u64, hi: u64, ar
     else if born { C::Born } else if gpu { C::GpuWrite } else if alias { C::AliasGpuWrite } else { C::NoGpuWrite }
 }
 
+impl VmaKind {
+    /// The byte a saved map table holds for the kind (`MapRec::kind`): the order of the enum.
+    pub fn code(self) -> u8 {
+        match self {
+            VmaKind::Reserved => 0,
+            VmaKind::Direct => 1,
+            VmaKind::Flexible => 2,
+            VmaKind::Module => 3,
+            VmaKind::Internal => 4,
+        }
+    }
+
+    /// The kind a saved byte names; None for a byte no kind has (a reader refuses it).
+    pub fn from_code(c: u8) -> Option<VmaKind> {
+        Some(match c {
+            0 => VmaKind::Reserved,
+            1 => VmaKind::Direct,
+            2 => VmaKind::Flexible,
+            3 => VmaKind::Module,
+            4 => VmaKind::Internal,
+            _ => return None,
+        })
+    }
+}
+
+/// `MapRec::flags` bit 0: the mapping is a file map (its name is "mmap-file"; `gpu_write_class_in` refuses it as ours, not the title's).
+pub const MAP_FLAG_FILE: u8 = 1;
+/// `MapRec::flags` bit 1: the reservation of memory this process held at its start (`HOST_HOLE_NAME`), not the title's.
+pub const MAP_FLAG_HOST_HOLE: u8 = 2;
+/// `MapRec::flags` bit 2: `prot` has bits other than the five the kernel acts on (`PROT_*`); kept whole and named.
+pub const MAP_FLAG_EXTRA_PROT: u8 = 4;
+/// Every protection bit the kernel acts on (`win_prot`, `gpu_write_class_in`).
+pub const PROT_KNOWN: u32 = PROT_CPU_READ | PROT_CPU_WRITE | PROT_CPU_EXEC | PROT_GPU_READ | PROT_GPU_WRITE;
+
+/// One run of the kernel's own mapping table, as a save holds it (`map_snapshot`): the values the title's map calls gave
+/// `MemState::map`, unchanged. The save tool interprets nothing: `prot` is the title's word whole, `kind` the kernel's kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MapRec {
+    pub start: u64,
+    pub size: u64,
+    /// The physical offset of a Direct mapping (`Vma::phys`); as the table holds it for the others.
+    pub phys: u64,
+    pub prot: u32,
+    pub mtype: i32,
+    /// `VmaKind::code`.
+    pub kind: u8,
+    /// `MAP_FLAG_*`.
+    pub flags: u8,
+}
+
+impl MapRec {
+    pub fn end(&self) -> u64 {
+        self.start + self.size
+    }
+}
+
+/// The mapping table `vmas` as sorted, disjoint runs: reserved ranges and every mapping, merged where two neighbours that touch
+/// agree in kind, protection, memory type and flags (and are physically contiguous for Direct memory, equal in `phys` for the
+/// rest). Unmapped gaps stay gaps. Pure; one pass over the table.
+pub fn map_snapshot_in(vmas: &BTreeMap<u64, Vma>) -> Vec<MapRec> {
+    let mut out: Vec<MapRec> = Vec::with_capacity(vmas.len());
+    for v in vmas.values().filter(|v| v.size != 0) {
+        let mut flags = 0u8;
+        if v.name == "mmap-file" {
+            flags |= MAP_FLAG_FILE;
+        }
+        if v.kind == VmaKind::Reserved && v.name == HOST_HOLE_NAME {
+            flags |= MAP_FLAG_HOST_HOLE;
+        }
+        if v.prot & !PROT_KNOWN != 0 {
+            flags |= MAP_FLAG_EXTRA_PROT;
+        }
+        let r = MapRec { start: v.start, size: v.size, phys: v.phys, prot: v.prot, mtype: v.mtype, kind: v.kind.code(), flags };
+        if let Some(l) = out.last_mut() {
+            let phys_ok = if r.kind == VmaKind::Direct.code() { l.phys.checked_add(l.size) == Some(r.phys) } else { l.phys == r.phys };
+            if l.end() == r.start && l.kind == r.kind && l.prot == r.prot && l.mtype == r.mtype && l.flags == r.flags && phys_ok {
+                l.size += r.size;
+                continue;
+            }
+        }
+        out.push(r);
+    }
+    out
+}
+
+/// The mapping table now and the generation (`MAP_GEN`) it is of, read under one `MEM` lock (the generation is bumped inside it):
+/// what the save tool takes once per saved frame, at the hold.
+pub fn map_snapshot() -> (u64, Vec<MapRec>) {
+    let g = MEM.lock();
+    let generation = MAP_GEN.load(std::sync::atomic::Ordering::SeqCst);
+    (generation, map_snapshot_in(&g.vmas))
+}
+
+/// The changes a log of (generation, start, end) entries holds after generation `gen`, oldest first, when it holds every one up to
+/// `now` (generations rise by one along it); None when it no longer reaches back to `gen`. Pure.
+fn changes_since_in(log: &std::collections::VecDeque<(u64, u64, u64)>, now: u64, generation: u64) -> Option<Vec<(u64, u64, u64)>> {
+    if now == generation {
+        return Some(Vec::new());
+    }
+    if now < generation || log.front().is_none_or(|&(g, _, _)| g > generation + 1) {
+        return None;
+    }
+    Some(log.iter().filter(|&&(g, _, _)| g > generation).copied().collect())
+}
+
+/// The mapping changes made since generation `gen` (the one `map_snapshot` returned) as (generation, start, end), oldest first, and
+/// the generation they end at; None when the latest changes kept (`CHANGES_KEEP`) no longer reach back to `gen`: not known, said so.
+pub fn changes_since(generation: u64) -> Option<(u64, Vec<(u64, u64, u64)>)> {
+    // (`bump_gen` raises the generation and logs the change under the log's write lock: read both under its read lock.)
+    let c = CHANGES.read();
+    let now = MAP_GEN.load(std::sync::atomic::Ordering::SeqCst);
+    changes_since_in(&c, now, generation).map(|v| (now, v))
+}
+
 /// The memory type the title allocated the direct memory under `a` with
 /// (None: unmapped or not direct memory).
 pub fn mtype_at(a: u64) -> Option<i32> {
@@ -1645,6 +1759,9 @@ pub fn same_backing(a: u64, lo: u64, hi: u64) -> (u64, u64) {
     (lo.max(s), hi.min(e))
 }
 
+#[cfg(test)]
+mod same_backing_tests;
+
 fn set_view(w: u64, on: bool) {
     use std::sync::atomic::Ordering;
     let i = ((w - GUEST_BASE) >> mixed_shift()) as usize;
@@ -1978,6 +2095,13 @@ static WW_NOTES_LOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 /// returns once every take or query of another caller that began unarmed has ended, so each later one holds `WW_NOTES`
 /// (its resets are noted, and it never runs between a tool query's reset and the debt that pays it).
 pub fn save_ww_arm(on: bool) {
+    save_ww_arm_noted(on, None);
+}
+
+/// `save_ww_arm`, with the notes it would drop kept: the pages other callers' takes reset since the tool's last take go into `kept`
+/// (unsorted, page addresses). Returns false when a resetting query of another caller failed meanwhile (those pages are unknown:
+/// `kept` is then incomplete). One lock, no extra work when `kept` is None.
+pub fn save_ww_arm_noted(on: bool, kept: Option<&mut Vec<u64>>) -> bool {
     use std::sync::atomic::Ordering::SeqCst;
     WW_SAVE.store(on, SeqCst);
     if on {
@@ -1986,8 +2110,11 @@ pub fn save_ww_arm(on: bool) {
         }
     }
     let mut n = WW_NOTES.lock();
-    n.clear();
-    WW_NOTES_LOST.store(false, SeqCst);
+    match kept {
+        Some(k) => k.extend(n.drain(..)),
+        None => n.clear(),
+    }
+    !WW_NOTES_LOST.swap(false, SeqCst)
 }
 
 /// Another caller's take or query, as the tool sees it: with a tool armed it holds `WW_NOTES` (no tool take interleaves);
@@ -2031,9 +2158,14 @@ impl Drop for SaveGate {
     }
 }
 
+/// (Tests only.) The locks and helpers that keep one test's process-wide state from reaching another test.
+#[cfg(test)]
+#[path = "test_state.rs"]
+pub(crate) mod test_state;
+
 /// (Tests.) The tests that read or change the tool's debt and notes take this: they share the process.
 #[cfg(test)]
-pub(crate) static SAVE_STATE_TEST: Mutex<()> = Mutex::new(());
+pub(crate) use test_state::SAVE as SAVE_STATE_TEST;
 
 /// (Tests.) The debt's size and the notes held: both zero when no tool was ever armed.
 #[cfg(test)]
@@ -3208,7 +3340,8 @@ pub(crate) fn np12_unarmed_fixture(run: impl FnOnce(u64, u64)) {
     use std::sync::atomic::Ordering::{Acquire, AcqRel, Release};
     use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree};
 
-    let _guard = MEM.lock();
+    // MEM_BODY first (it excludes the tests that hold MEM only through their own code), then MEM, then the marker.
+    let _body = test_state::mem_body();
     // The early heap reserved the guest range before the harness started.
     let address = GUEST_END - (2 << 20);
     if mixed() { mixed_make(address, address + RG_GRAN).unwrap(); }
@@ -3628,7 +3761,7 @@ mod native_pass_walk_copy_tests {
 
     #[test]
     fn reads_in_table_and_rejects_outside_or_changed_mapping() {
-        let _mapping_lock = MEM.lock();
+        let _mapping_lock = test_state::mem_body();
         // Exercise the production grid without requiring Windows to give
         // this test process a specific address for its backing bytes.
         let start = GUEST_END - (1 << 20);
@@ -4676,6 +4809,98 @@ impl MemState {
         Ok(())
     }
 
+    /// Protection and memory type over `[start, end)` (`sceKernelMtypeprotect`, and `sceKernelBatchMap` operation 4,
+    /// ORBIS_KERNEL_MAP_OP_TYPE_PROTECT; shadPS4 `memory.cpp` `sceKernelMtypeprotect` -> `ProtectType`). Pieces are split at both
+    /// ends as `protect` does. The type is recorded on every mapped (not reserved) piece in the range; for direct memory it is the
+    /// type of the physical allocation they map (`dmem_set_type`: shadPS4 `vm_map.cpp` `VmMap::ProtectType` calls
+    /// `DmemManager::UpdateMtype` on the physical range), so every mapping of that range, and `sceKernelGetDirectMemoryType`,
+    /// answer with it. A flexible piece has no physical allocation: it keeps the type on the piece itself (shadPS4 refuses
+    /// ProtectType there with ENOTSUP; the port keeps what the previous version recorded). On a PC the type changes no host
+    /// attribute (the engine owns GPU coherence); only the answers the title reads. Cost: one protect plus a walk of the
+    /// pieces and blocks in the range, at the call, nothing per frame.
+    pub fn protect_type(&mut self, start: u64, end: u64, prot: u32, mtype: i32) -> Result<(), MemError> {
+        self.protect(start, end, prot)?;
+        let mut phys: Vec<(u64, u64)> = Vec::new();
+        for (_, v) in self.vmas.range_mut(start..end) {
+            if v.kind == VmaKind::Reserved {
+                continue;
+            }
+            // (A direct piece with no allocation under it keeps the type here; one with an allocation is set again below.)
+            v.mtype = mtype;
+            if v.kind == VmaKind::Direct {
+                phys.push((v.phys, v.phys + v.size));
+            }
+        }
+        for (lo, hi) in phys {
+            self.dmem_set_type(lo, hi, mtype);
+        }
+        Ok(())
+    }
+
+    /// The type of the allocated direct memory in `[lo, hi)` (blocks split at the ends; unallocated gaps stay unallocated).
+    ///
+    /// THE RULE (owner G391, best evidence): the memory type of direct memory belongs to the physical allocation, not to a
+    /// mapping. shadPS4 `dmem_map.h` keeps `mtype` on `DmemEntry` only (the VM entry has no type field);
+    /// `DmemManager::UpdateMtype` and `SetDirectMemoryType` change it for a physical range; `MemoryManager::VirtualQuery`
+    /// (`kernel.cpp`) answers a direct mapping's `memory_type` and its extent from `DmemManager::GetDirectMemoryType` of the
+    /// physical address behind the queried address; `sceKernelMapDirectMemory2` with a type other than -1 sets the type of
+    /// the physical range it maps (`MapDirectMemory`, `mtype_override`). So retyping through one mapping retypes every mapping
+    /// of that physical range and both queries answer the same. `Vma::mtype` of a direct mapping is kept equal to the type at
+    /// its first physical page (what the save table holds) and is set again here for every direct mapping touching the range.
+    pub fn dmem_set_type(&mut self, lo: u64, hi: u64, mtype: i32) {
+        let keys: Vec<u64> = self.dmem.range(..hi).filter(|(s, b)| **s + b.size > lo).map(|(s, _)| *s).collect();
+        for s in keys {
+            let b = self.dmem.remove(&s).unwrap();
+            let e = s + b.size;
+            if s < lo {
+                self.dmem.insert(s, DmemBlock { size: lo - s, mtype: b.mtype });
+            }
+            if e > hi {
+                self.dmem.insert(hi, DmemBlock { size: e - hi, mtype: b.mtype });
+            }
+            self.dmem.insert(s.max(lo), DmemBlock { size: e.min(hi) - s.max(lo), mtype });
+        }
+        let touched: Vec<u64> = self.vmas.iter().filter(|(_, v)| v.kind == VmaKind::Direct && v.phys < hi && v.phys + v.size > lo).map(|(k, _)| *k).collect();
+        for k in touched {
+            let phys = self.vmas[&k].phys;
+            if let Some(t) = self.dmem_type_at(phys) {
+                self.vmas.get_mut(&k).unwrap().mtype = t;
+            }
+        }
+    }
+
+    /// The type a new direct mapping of physical `phys` carries from the start: the one its call passes (`given`, not -1:
+    /// `sceKernelMapDirectMemory2`), else the type of the allocation at `phys` (`sceKernelMapDirectMemory`, `...Named...`,
+    /// `sceKernelBatchMap` operation 0), 0 where nothing is allocated. Pure.
+    pub fn direct_map_type(&self, phys: u64, given: i32) -> i32 {
+        if given != -1 { given } else { self.dmem_type_at(phys).unwrap_or(0) }
+    }
+
+    /// The type of the allocated direct memory at physical `phys` (None: not allocated).
+    pub fn dmem_type_at(&self, phys: u64) -> Option<i32> {
+        self.dmem.range(..=phys).next_back().filter(|(s, b)| phys < **s + b.size).map(|(_, b)| b.mtype)
+    }
+
+    /// The run of touching allocated blocks of one type around physical `phys`: (type, start, end). `sceKernelVirtualQuery`
+    /// clips a direct mapping to it (shadPS4 `VirtualQuery` clips to the `DmemEntry`, which it merges with equal neighbours).
+    pub fn dmem_type_run(&self, phys: u64) -> Option<(i32, u64, u64)> {
+        let (&s0, b0) = self.dmem.range(..=phys).next_back().filter(|(s, b)| phys < **s + b.size)?;
+        let (mut lo, mut hi) = (s0, s0 + b0.size);
+        while let Some((&s, b)) = self.dmem.range(..lo).next_back() {
+            if s + b.size != lo || b.mtype != b0.mtype {
+                break;
+            }
+            lo = s;
+        }
+        while let Some(b) = self.dmem.get(&hi) {
+            if b.mtype != b0.mtype {
+                break;
+            }
+            hi += b.size;
+        }
+        Some((b0.mtype, lo, hi))
+    }
+
     pub fn dmem_allocate(&mut self, search_start: u64, search_end: u64, len: u64, align: u64, mtype: i32) -> Option<u64> {
         let align = align.max(PAGE);
         let end_limit = search_end.min(DMEM_SIZE);
@@ -4824,7 +5049,7 @@ mod tests {
 
     #[test]
     fn diagnostic_copy_agrees_with_reason_on_success_and_refusal() {
-        let _mapping_lock = MEM.lock();
+        let _mapping_lock = test_state::mem_body();
         let source = [0x52, 0x45, 0x41, 0x44u8];
         let mut diagnostic = [0; 4];
         let mut reason = [0; 4];
@@ -4845,7 +5070,7 @@ mod tests {
     /// Cached readable runs survive mapping changes that do not touch them.
     #[test]
     fn readable_runs_survive_unrelated_changes() {
-        let _mapping_lock = MEM.lock();
+        let _mapping_lock = test_state::mem_body();
         let g0 = MAP_GEN.load(std::sync::atomic::Ordering::SeqCst);
         let mut runs = vec![(0x1_0000, 0x2_0000, true), (0x5_0000, 0x6_0000, false)];
         bump_gen(0x2_0000, 0x3_0000); // adjacent to the first run
@@ -4861,10 +5086,131 @@ mod tests {
         assert!(!revalidate(&mut runs, g1, g2), "changes no longer all known");
     }
 
+    /// `dmem_set_type`: blocks split at both ends of the range and the covered parts take the type; a gap of unallocated
+    /// physical memory stays unallocated; blocks outside the range and a range holding no block change nothing.
+    #[test]
+    fn dmem_set_type_splits_blocks_and_leaves_gaps() {
+        let mut st = MemState::for_test();
+        st.dmem.insert(0, DmemBlock { size: 0x8000, mtype: 3 });
+        st.dmem.insert(0x10000, DmemBlock { size: 0x8000, mtype: 2 });
+        let blocks = |st: &MemState| st.dmem.iter().map(|(s, b)| (*s, b.size, b.mtype)).collect::<Vec<_>>();
+        st.dmem_set_type(0x4000, 0x14000, 9);
+        assert_eq!(blocks(&st), vec![(0, 0x4000, 3), (0x4000, 0x4000, 9), (0x10000, 0x4000, 9), (0x14000, 0x4000, 2)]);
+        // A range wholly inside the gap, and one past every block: nothing.
+        let before = blocks(&st);
+        st.dmem_set_type(0x8000, 0x10000, 5);
+        st.dmem_set_type(0x20000, 0x30000, 5);
+        assert_eq!(blocks(&st), before);
+        // A range inside one block: three pieces; a range equal to a block: no split.
+        st.dmem_set_type(0x1000, 0x2000, 7);
+        assert_eq!(blocks(&st)[..4], [(0, 0x1000, 3), (0x1000, 0x1000, 7), (0x2000, 0x2000, 3), (0x4000, 0x4000, 9)]);
+        st.dmem_set_type(0x14000, 0x18000, 1);
+        assert_eq!(*blocks(&st).last().unwrap(), (0x14000, 0x4000, 1));
+    }
+
+    /// `dmem_type_run`: touching blocks of one type are one run, a different type or a gap ends it, an unallocated address has none;
+    /// `dmem_type_at` and `direct_map_type` agree (a type given wins, -1 gives the allocation's, a gap gives 0); `dmem_set_type`
+    /// sets the type of every direct mapping of the range and no other.
+    #[test]
+    fn dmem_type_run_and_map_type() {
+        let mut st = MemState::for_test();
+        st.dmem.insert(0, DmemBlock { size: 0x4000, mtype: 3 });
+        st.dmem.insert(0x4000, DmemBlock { size: 0x4000, mtype: 3 });
+        st.dmem.insert(0x8000, DmemBlock { size: 0x4000, mtype: 5 });
+        st.dmem.insert(0x10000, DmemBlock { size: 0x4000, mtype: 5 });
+        assert_eq!(st.dmem_type_run(0x5000), Some((3, 0, 0x8000)));
+        assert_eq!(st.dmem_type_run(0), Some((3, 0, 0x8000)));
+        assert_eq!(st.dmem_type_run(0x8000), Some((5, 0x8000, 0xC000)));
+        assert_eq!(st.dmem_type_run(0xC000), None, "the gap");
+        assert_eq!(st.dmem_type_run(0x10000), Some((5, 0x10000, 0x14000)), "a gap ends a run");
+        assert_eq!(st.dmem_type_run(0x14000), None);
+        assert_eq!((st.dmem_type_at(0x9000), st.dmem_type_at(0xC000)), (Some(5), None));
+        assert_eq!((st.direct_map_type(0x9000, -1), st.direct_map_type(0xC000, -1), st.direct_map_type(0x9000, 7), st.direct_map_type(0xC000, 0)), (5, 0, 7, 0));
+        st.vmas.insert(0x1000_0000, vma_of(0x1000_0000, 0x8000, VmaKind::Direct, 3, 0x4000, 3, "a"));
+        st.vmas.insert(0x2000_0000, vma_of(0x2000_0000, 0x4000, VmaKind::Direct, 3, 0x10000, 5, "b"));
+        st.vmas.insert(0x3000_0000, vma_of(0x3000_0000, 0x4000, VmaKind::Flexible, 3, 0, 7, "f"));
+        st.dmem_set_type(0x8000, 0xC000, 9);
+        let t = |st: &MemState, k: u64| st.vmas[&k].mtype;
+        assert_eq!((t(&st, 0x1000_0000), t(&st, 0x2000_0000), t(&st, 0x3000_0000)), (3, 5, 7), "a mapping starting before the range keeps the type at its start; others are untouched");
+        st.dmem_set_type(0x4000, 0x8000, 4);
+        assert_eq!(t(&st, 0x1000_0000), 4, "the mapping starting in the range follows the allocation");
+    }
+
+    fn vma_of(start: u64, size: u64, kind: VmaKind, prot: u32, phys: u64, mtype: i32, name: &str) -> Vma {
+        Vma { start, size, kind, prot, phys, mtype, name: name.into(), slots: 0, off: 0, born: 0 }
+    }
+
+    /// `map_snapshot_in`: every kind and the GPU-only protection are kept whole, neighbours that agree merge (Direct only when
+    /// physically contiguous), gaps stay gaps, and the flags name a file map, the host's hole and protection bits outside the five.
+    #[test]
+    fn map_snapshot_keeps_kind_prot_and_merges_neighbours() {
+        let mut t: BTreeMap<u64, Vma> = BTreeMap::new();
+        let mut put = |v: Vma| {
+            t.insert(v.start, v);
+        };
+        let rw = PROT_CPU_READ | PROT_CPU_WRITE;
+        let gpu = PROT_GPU_READ | PROT_GPU_WRITE;
+        // Direct, physically contiguous, same protection: one record. A third piece with a gap in physical memory: its own.
+        put(vma_of(0x10_0000_0000, 0x40000, VmaKind::Direct, rw | gpu, 0x1000_0000, 3, "d"));
+        put(vma_of(0x10_0004_0000, 0x40000, VmaKind::Direct, rw | gpu, 0x1004_0000, 3, "d"));
+        put(vma_of(0x10_0008_0000, 0x40000, VmaKind::Direct, rw | gpu, 0x2000_0000, 3, "d"));
+        // Flexible, GPU only (no CPU bit), a gap before it.
+        put(vma_of(0x10_0010_0000, 0x10000, VmaKind::Flexible, gpu, 0, 0, "f"));
+        // A reserved range, a module (CPU read and exec), an internal map, a file map.
+        put(vma_of(0x20_0000_0000, 0x10_0000_0000, VmaKind::Reserved, 0, 0, 0, "virtual textures"));
+        put(vma_of(0x8_0000_0000, 0x20000, VmaKind::Module, PROT_CPU_READ | PROT_CPU_EXEC, 0, 0, "eboot"));
+        put(vma_of(0x4_0000_0000, 0x10000, VmaKind::Internal, rw, 0, 0, "arena"));
+        put(vma_of(0x30_0000_0000, 0x4000, VmaKind::Flexible, rw, 0, 0, "mmap-file"));
+        put(vma_of(0x30_0000_4000, 0x4000, VmaKind::Flexible, rw, 0, 0, "other"));
+        put(vma_of(0x40_0000_0000, 0x4000, VmaKind::Reserved, 0, 0, 0, HOST_HOLE_NAME));
+        put(vma_of(0x40_0000_4000, 0x4000, VmaKind::Flexible, rw | 0x100, 0, 0, "odd"));
+        let recs = map_snapshot_in(&t);
+        let starts: Vec<u64> = recs.iter().map(|r| r.start).collect();
+        assert_eq!(starts, vec![0x4_0000_0000, 0x8_0000_0000, 0x10_0000_0000, 0x10_0008_0000, 0x10_0010_0000, 0x20_0000_0000, 0x30_0000_0000, 0x30_0000_4000, 0x40_0000_0000, 0x40_0000_4000]);
+        assert!(recs.windows(2).all(|w| w[0].end() <= w[1].start), "sorted and disjoint");
+        let at = |a: u64| *recs.iter().find(|r| r.start == a).unwrap();
+        assert_eq!((at(0x10_0000_0000).size, at(0x10_0000_0000).kind, at(0x10_0000_0000).prot, at(0x10_0000_0000).phys, at(0x10_0000_0000).mtype), (0x80000, 1, rw | gpu, 0x1000_0000, 3));
+        assert_eq!(at(0x10_0008_0000).phys, 0x2000_0000, "a physical gap keeps Direct pieces apart");
+        assert_eq!((at(0x10_0010_0000).kind, at(0x10_0010_0000).prot), (2, gpu), "GPU only, kept as the title passed it");
+        assert_eq!((at(0x20_0000_0000).kind, at(0x20_0000_0000).size), (0, 0x10_0000_0000), "reserved ranges are in the table");
+        assert_eq!((at(0x8_0000_0000).kind, at(0x4_0000_0000).kind), (3, 4));
+        assert_eq!(at(0x30_0000_0000).flags, MAP_FLAG_FILE);
+        assert_eq!(at(0x30_0000_4000).flags, 0, "a neighbour of another name is its own record");
+        assert_eq!(at(0x40_0000_0000).flags, MAP_FLAG_HOST_HOLE);
+        assert_eq!((at(0x40_0000_4000).flags, at(0x40_0000_4000).prot), (MAP_FLAG_EXTRA_PROT, rw | 0x100), "the whole word is kept");
+        // Flexible neighbours that agree merge.
+        let mut t2: BTreeMap<u64, Vma> = BTreeMap::new();
+        for k in 0..3u64 {
+            t2.insert(0x50_0000_0000 + k * 0x4000, vma_of(0x50_0000_0000 + k * 0x4000, 0x4000, VmaKind::Flexible, rw, 0, 0, "f"));
+        }
+        assert_eq!(map_snapshot_in(&t2).len(), 1);
+        assert!(map_snapshot_in(&BTreeMap::new()).is_empty());
+        for k in [VmaKind::Reserved, VmaKind::Direct, VmaKind::Flexible, VmaKind::Module, VmaKind::Internal] {
+            assert_eq!(VmaKind::from_code(k.code()), Some(k));
+        }
+        assert_eq!(VmaKind::from_code(5), None);
+    }
+
+    /// `changes_since_in`: known (nothing, some) and the ring that no longer reaches back.
+    #[test]
+    fn changes_since_knows_what_the_log_holds() {
+        use std::collections::VecDeque;
+        let log: VecDeque<(u64, u64, u64)> = (11..=14u64).map(|g| (g, g * 0x1000, g * 0x1000 + 0x1000)).collect();
+        assert_eq!(changes_since_in(&log, 14, 14), Some(vec![]), "nothing changed");
+        assert_eq!(changes_since_in(&log, 14, 12), Some(vec![(13, 0xd000, 0xe000), (14, 0xe000, 0xf000)]));
+        assert_eq!(changes_since_in(&log, 14, 10), Some(log.iter().copied().collect()), "the oldest kept entry is the next generation");
+        assert_eq!(changes_since_in(&log, 14, 9), None, "the ring no longer reaches back");
+        assert_eq!(changes_since_in(&VecDeque::new(), 5, 3), None, "an empty log after changes");
+        assert_eq!(changes_since_in(&log, 14, 15), None, "a generation from the future");
+    }
+
     /// `vma_bounds` answers as the mapping table does, and a mapping change
     /// empties its per-thread cache.
     #[test]
     fn vma_bounds_follows_the_table() {
+        if !crate::mem::test_state::isolated(concat!(module_path!(), "::vma_bounds_follows_the_table")) {
+            return;
+        }
         let (a, n) = (0x7F12_0000_0000u64, 0x30_0000u64);
         let vma = |start: u64, size: u64, kind: VmaKind| Vma { start, size, kind, prot: 3, phys: 0, mtype: 0, name: "test".into(), slots: 0, off: 0, born: 0 };
         {
@@ -4972,6 +5318,23 @@ mod tests {
         let mut f = Vec::new();
         take_written_query(base, base + size, &mut f, 7).unwrap();
         assert_eq!(f, vec![base + 0xB000]);
+        // The arm that starts a hold keeps the pages other callers' takes reset since the tool's last take (`save_ww_arm_noted`), and says
+        // when a query of another caller was lost meanwhile; with no `kept` it drops them as `save_ww_arm` always did.
+        save_ww_arm(true);
+        w(0xC000);
+        take_written_query(base, base + size, &mut Vec::new(), 7).unwrap();
+        let mut kept = Vec::new();
+        assert!(save_ww_arm_noted(true, Some(&mut kept)));
+        assert_eq!(kept, vec![base + 0xC000]);
+        assert!(WW_NOTES.lock().is_empty(), "the notes moved out");
+        w(0xD000);
+        take_written_query(base, base + size, &mut Vec::new(), 7).unwrap();
+        save_gate().failed();
+        let mut lost = Vec::new();
+        assert!(!save_ww_arm_noted(true, Some(&mut lost)), "a lost query is said");
+        assert_eq!(lost, vec![base + 0xD000]);
+        assert!(save_ww_arm_noted(true, None), "said once");
+        save_ww_arm(false);
         unsafe { VirtualFree(base as _, 0, MEM_RELEASE) };
     }
 }

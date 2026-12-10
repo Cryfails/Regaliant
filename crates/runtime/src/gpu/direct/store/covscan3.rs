@@ -349,6 +349,14 @@ fn pair_tags(
                             let Some(px) = entry.stage.view.pixel() else { continue };
                             let mut spec = file_pixel_spec(device, entry.stage.view.user_sgprs, entry.stage.view.trap_present, px.wave64, px.input_addr, px.early_tests, px.export_formats, *classes, Vec::new());
                             spec.resources = pr.to_vec();
+                            match super::wholeset::file_ps_words(device, &entry.stage.view.header, px.input_addr) {
+                                Ok(words) => spec.ps_words = words,
+                                Err(reason) => {
+                                    out.push((vs_idx, format!("ps_words_refused:{reason}")));
+                                    out.push((ps.map_or(vs_idx, |(p, _)| p), format!("ps_words_refused:{reason}")));
+                                    continue;
+                                }
+                            }
                             Some(record(&entry.stage, &spec))
                         }
                         None => None,
@@ -399,7 +407,7 @@ fn pair_tags(
 fn device_variants() -> [(&'static str, DeviceFacts); 2] {
     [
         ("dev_off", DeviceFacts::default()),
-        ("dev_on", DeviceFacts { barycentric: true, bary_gs: true, robust2_null: true, subgroup_partitioned: true, max_push: 128 }),
+        ("dev_on", DeviceFacts { barycentric: true, bary_gs: true, robust2_null: true, subgroup_partitioned: true, max_push: 128, lod: Default::default() }),
     ]
 }
 

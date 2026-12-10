@@ -1,0 +1,177 @@
+//! DMA_DATA behind recorded GPU work (live engine, `lvcp`): every memory write the packet makes goes in the queue's command
+//! stream, at its place after the GPU work before it, or is refused by name. The CPU never writes it ahead of that work.
+//!
+//! The fields, per AMD's PAL `PM4_ME_DMA_DATA` (the layout the walk already decodes in `Reader::dma_data`):
+//! - ordinal2 `src_sel` 30:29 (`ME_DMA_DATA_src_sel_enum`: 0 src_addr_using_sas, 1 gds, 2 data, 3 src_addr_using_l2) and `dst_sel` 21:20
+//!   (`ME_DMA_DATA_dst_sel_enum`: 0 dst_addr_using_das, 1 gds, 2 dst_nowhere, 3 dst_addr_using_l2);
+//! - ordinal7 `byte_count` 25:0, `sas` 26 and `das` 27 (the source and destination address space: 0 memory, 1 register), `saic` 28 and
+//!   `daic` 29 (the source and destination address do not increment: the same dword is read, or written, for every dword of the count).
+//!
+//! What each form becomes in the stream (`dma_data` picks the form, these are the ones with an increment flag or a register source):
+//! - memory to memory, neither flag: `LiveCp::copy` of the whole range (in `dma_data`).
+//! - `daic` only: the destination dword is written once per source dword, in order, so it ends holding the LAST source dword: one
+//!   4 byte `LiveCp::copy`.
+//! - `saic` only: the one source dword fills the destination range: a 4 byte `LiveCp::copy` and then copies of the destination onto
+//!   itself that double the written part (`log2(dwords)` device copies, none overlapping).
+//! - both flags: one 4 byte copy.
+//! - a register source (`sas`): the value is the register file's at this packet (the file is the walk's own state, in packet order, as
+//!   for COPY_DATA); it goes in the stream as one fill (`LiveCp::fill`), or as one word with `daic`.
+//! - a GDS source (`src_sel` 1) without `sas`: refused by name, nothing is written (named `dma_data_src_register_or_gds`).
+//! - `sas` with `src_sel` 1 (gds) or 3 (src_addr_using_l2): refused by name, `dma_data_src_sel_sas_unmodelled:<src_sel>`, nothing is
+//!   written. This is the walk's own guard (`Reader::dma_data_source_defined`, which runs first and also covers a packet the checks
+//!   below would refuse for another reason), so one rule holds with and without recorded work; `refuse_form` answers with the same name.
+//!
+//! The field check (`refuse_form`, called once per packet by `dma_data` before any write). The layout is checked against
+//! `gfx9_plus_merged_f32_me_pm4_packets.h` (`PM4_ME_DMA_DATA`, line 1224; `gfx9_plus_merged_f32_pfp_pm4_packets.h` `PM4_PFP_DMA_DATA` has the
+//! same fields; the MEC header's `PM4_MEC_DMA_DATA` has them too, with `sas`/`das` defined as memory only). The lines quoted:
+//! - ordinal2: `engine_sel : 1; src_indirect : 1; dst_indirect : 1; reserved1 : 10; src_cache_policy : 2; reserved2 : 5; dst_sel : 2;
+//!   reserved3 : 3; dst_cache_policy : 2; reserved4 : 2; src_sel : 2; cp_sync : 1` (so `dst_sel` is 21:20 and `src_sel` 30:29);
+//! - ordinal7: `byte_count : 26; sas : 1; das : 1; saic : 1; daic : 1; raw_wait : 1; dis_wc : 1` (so 25:0, 26, 27, 28, 29);
+//! - `src_sel__me_dma_data__src_addr_using_sas = 0, __gds = 1, __data = 2, __src_addr_using_l2 = 3`; `dst_sel__me_dma_data__dst_addr_using_das = 0,
+//!   __gds = 1, __dst_nowhere = 2, __dst_addr_using_l2 = 3`; `sas__me_dma_data__memory = 0, __register = 1` (`das` the same);
+//!   `saic__me_dma_data__increment = 0, __no_increment = 1` (`daic` the same).
+//! The bit positions the walk decodes match the header. A form no source defines is refused by name, never carried out with a guess.
+//!
+//! A form whose source and destination ranges overlap is refused by name: the dword by dword order of the CPU loop would be
+//! the result, and neither the device copy (`vkCmdCopyBuffer` forbids overlap) nor a source states what the hardware does.
+//!
+//! Cost per packet: the copy plan is a few words of arithmetic (`log2(dwords)` steps at most for `saic`); the device does one
+//! copy or fill command per step instead of a CPU read and write per dword. Behind no recorded work none of this runs.
+
+use super::LiveCp;
+use crate::gpu::native_frame::reader::Reader;
+use std::sync::Arc;
+
+/// A DMA_DATA copy with an increment flag whose source and destination ranges overlap: no source states the result.
+pub(super) const DMA_DATA_OVERLAP_UNMODELLED: &str = "dma_data_overlap_unmodelled";
+
+/// `src_sel` 1 (`src_sel__me_dma_data__gds`) without `sas` is refused with the packet walk's own name (`name::DMA_DATA_SRC_REGISTER_OR_GDS`).
+/// `sas` is the source address space of `src_sel` 0 only (`src_addr_using_sas`); with `src_sel` 1 (gds) or 3 (`src_addr_using_l2`) the walk
+/// refuses it as `dma_data_src_sel_sas_unmodelled:<src_sel>` (the names below are the same strings, so `refuse_form` and the walk agree), and with
+/// `src_sel` 2 (`data`) no source says what a set `sas` does.
+pub(super) const DMA_DATA_SAS_WITH_SRC_SEL_GDS: &str = "dma_data_src_sel_sas_unmodelled:1";
+pub(super) const DMA_DATA_SAS_WITH_SRC_SEL_L2: &str = "dma_data_src_sel_sas_unmodelled:3";
+pub(super) const DMA_DATA_SAS_WITH_SRC_SEL_DATA: &str = "dma_data_sas_with_src_sel_data";
+/// A fill, or a form with an increment flag, whose byte count is not whole dwords: the dword by dword forms have no source for the tail.
+pub(super) const DMA_DATA_BYTE_COUNT_NOT_DWORD_MULTIPLE: &str = "dma_data_byte_count_not_dword_multiple";
+/// A register source with `saic` 0 (`saic__me_dma_data__increment`) and more than one dword: the registers after the first would be read,
+/// and no source gives the register address step; only the no-increment fill (`saic` 1) and the one dword are modelled.
+pub(super) const DMA_DATA_SRC_REGISTER_INCREMENT_UNMODELLED: &str = "dma_data_src_register_increment_unmodelled";
+/// A `src_sel` no source defines (the field is two bits wide, so only a caller passing a wider value can reach this).
+pub(super) const DMA_DATA_SRC_SEL_UNDEFINED: &str = "dma_data_src_sel_undefined";
+
+/// PAL `ME_DMA_DATA_src_sel_enum` (gfx9_plus_merged_f32_me_pm4_packets.h): `src_sel__me_dma_data__src_addr_using_sas = 0`, `__gds = 1`,
+/// `__data = 2`, `__src_addr_using_l2 = 3` (the PFP header has the same four values and names).
+pub(super) const SRC_SEL_SRC_ADDR_USING_SAS: u32 = 0;
+pub(super) const SRC_SEL_GDS: u32 = 1;
+pub(super) const SRC_SEL_DATA: u32 = 2;
+pub(super) const SRC_SEL_SRC_ADDR_USING_L2: u32 = 3;
+
+/// The source side of one DMA_DATA packet checked against the PAL layout, once per packet (a few compares, no allocation, no per-dword
+/// work): `None` for a form that is modelled, else the name it is refused with. The destination side (`dst_sel`, `das`; PAL
+/// `ME_DMA_DATA_dst_sel_enum` 0 dst_addr_using_das, 1 gds, 2 dst_nowhere, 3 dst_addr_using_l2, and `das__me_dma_data__register = 1`) is
+/// decided by `dma_data` before this runs. `bytes` is the packet's `byte_count`; `saic`/`daic` are the raw bits (1 is
+/// `saic__me_dma_data__no_increment` / `daic__me_dma_data__no_increment`).
+///
+/// - `src_sel` 0, `sas` 0 (`sas__me_dma_data__memory`): a memory copy. Plain copy: any byte count. With an increment flag the count must be dwords.
+/// - `src_sel` 0, `sas` 1 (`sas__me_dma_data__register`): the register file's value; whole dwords; with `saic` 0 (increment) only one dword.
+/// - `src_sel` 1 (`gds`): refused (with `sas`: `dma_data_src_sel_sas_unmodelled:1`). 2 (`data`): the immediate fill, whole dwords, `sas` must be 0.
+///   3 (`src_addr_using_l2`): a memory copy, `sas` must be 0 (else `dma_data_src_sel_sas_unmodelled:3`).
+pub(super) fn refuse_form(src_sel: u32, sas: bool, bytes: u64, saic: bool, daic: bool) -> Option<&'static str> {
+    let whole_dwords = bytes % 4 == 0;
+    match src_sel {
+        SRC_SEL_GDS if sas => Some(DMA_DATA_SAS_WITH_SRC_SEL_GDS),
+        SRC_SEL_GDS => Some(crate::gpu::native_frame::name::DMA_DATA_SRC_REGISTER_OR_GDS),
+        SRC_SEL_DATA => {
+            if sas {
+                Some(DMA_DATA_SAS_WITH_SRC_SEL_DATA)
+            } else if !whole_dwords {
+                Some(DMA_DATA_BYTE_COUNT_NOT_DWORD_MULTIPLE)
+            } else {
+                None
+            }
+        }
+        SRC_SEL_SRC_ADDR_USING_L2 if sas => Some(DMA_DATA_SAS_WITH_SRC_SEL_L2),
+        SRC_SEL_SRC_ADDR_USING_SAS | SRC_SEL_SRC_ADDR_USING_L2 => {
+            if sas {
+                if !whole_dwords {
+                    Some(DMA_DATA_BYTE_COUNT_NOT_DWORD_MULTIPLE)
+                } else if !saic && bytes > 4 {
+                    Some(DMA_DATA_SRC_REGISTER_INCREMENT_UNMODELLED)
+                } else {
+                    None
+                }
+            } else if (saic || daic) && !whole_dwords {
+                Some(DMA_DATA_BYTE_COUNT_NOT_DWORD_MULTIPLE)
+            } else {
+                None
+            }
+        }
+        _ => Some(DMA_DATA_SRC_SEL_UNDEFINED),
+    }
+}
+
+/// One device copy of the plan: `(dst, src, bytes)`.
+pub(super) type CopyStep = (u64, u64, u64);
+
+fn overlaps(a: u64, alen: u64, b: u64, blen: u64) -> bool {
+    a < b.saturating_add(blen) && b < a.saturating_add(alen)
+}
+
+/// The device copies that carry a DMA_DATA memory copy with `saic` or `daic` set, in order (each one runs after the one before it).
+/// Only whole dwords are copied (`bytes / 4`), as the CPU loop does. Err: the ranges overlap (named). Neither flag set is not a
+/// plan (the packet's plain copy is one device copy of `bytes`, made by `dma_data`).
+pub(super) fn plan_copy(dst: u64, src: u64, bytes: u64, saic: bool, daic: bool) -> Result<Vec<CopyStep>, &'static str> {
+    debug_assert!(saic || daic, "a plain copy is not planned here");
+    let dwords = bytes / 4;
+    if dwords == 0 {
+        return Ok(Vec::new());
+    }
+    let total = dwords * 4;
+    let src_len = if saic { 4 } else { total };
+    let dst_len = if daic { 4 } else { total };
+    if overlaps(dst, dst_len, src, src_len) {
+        return Err(DMA_DATA_OVERLAP_UNMODELLED);
+    }
+    if daic {
+        // The destination dword takes every source dword in turn (a fixed one when saic too): it ends with the last one.
+        let last = if saic { src } else { src + total - 4 };
+        return Ok(vec![(dst, last, 4)]);
+    }
+    // saic only: the source dword fills the whole destination range.
+    let mut steps = vec![(dst, src, 4)];
+    let mut done = 4;
+    while done < total {
+        let n = done.min(total - done);
+        steps.push((dst + done, dst, n));
+        done += n;
+    }
+    Ok(steps)
+}
+
+impl Reader {
+    /// A DMA_DATA memory copy with `saic` or `daic` behind recorded GPU work: in the stream (see the module comment). A step the
+    /// stream refuses is named and the steps after it are not recorded (the live queue books the destination it could not record).
+    pub(super) fn dma_copy_in_stream(&mut self, l: &Arc<dyn LiveCp>, dst: u64, src: u64, bytes: u64, saic: bool, daic: bool) {
+        let steps = match plan_copy(dst, src, bytes, saic, daic) {
+            Ok(s) => s,
+            Err(n) => {
+                self.skips.note(n);
+                return;
+            }
+        };
+        for (d, s, n) in steps {
+            if let Err(why) = l.copy(d, s, n) {
+                self.skips.note(why);
+                return;
+            }
+        }
+    }
+
+    /// A DMA_DATA fill of `dwords` dwords with a value the CPU holds (a register's) behind recorded GPU work: one device fill.
+    pub(super) fn dma_fill_in_stream(&mut self, l: &Arc<dyn LiveCp>, dst: u64, value: u32, dwords: u64) {
+        if let Err(why) = l.fill(dst, value, dwords * 4) {
+            self.skips.note(why);
+        }
+    }
+}

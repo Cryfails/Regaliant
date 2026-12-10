@@ -8,6 +8,11 @@ mod target_spec;
 mod planes;
 mod ledger;
 mod upload;
+mod formats;
+mod refill;
+mod fills;
+mod views;
+mod samplercap;
 
 /// A 2D RGBA8 UNORM T#, 64x32, one mip, 64 KiB S swizzle (9), identity selectors (4 5 6 7).
 fn good() -> [u32; 8] {
@@ -405,6 +410,10 @@ impl Arena for WithTexels {
     }
     fn gpu_image(&self, base: u64) -> Option<&SavedTexels> {
         self.texels.iter().find(|t| t.base == base)
+    }
+    /// The first record at the base that `fits`, in the order the save lists them (as the replay arena does).
+    fn gpu_image_where(&self, base: u64, fits: &dyn Fn(&SavedTexels) -> bool) -> Option<&SavedTexels> {
+        self.texels.iter().filter(|t| t.base == base).find(|t| fits(t))
     }
 }
 

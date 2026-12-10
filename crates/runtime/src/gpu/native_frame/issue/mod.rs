@@ -16,6 +16,8 @@ pub mod barrier;
 pub mod gputime;
 pub mod report;
 pub mod sched;
+#[cfg(test)]
+mod sched_tests;
 pub mod seam;
 pub mod taint;
 
@@ -152,16 +154,23 @@ fn final_copy(w: &mut World, d: Display) -> Result<(Vec<u8>, bool), String> {
         h.area = Some(all);
         seam::HoleSink::hole(&mut w.holes, h);
     };
-    let bytes = 4 * d.width as u64 * d.height as u64;
     if let Some(s) = w.images.written(d.address) {
-        let layout = DisplayLayout::of(s.format);
+        // The same decision as the live present's (`offscreen::decide_noted`): the word decoded by field, the layout the image's own. The
+        // final copy has no swapchain: the linear word's sRGB encode and a B-first float word's swizzle are done here on the CPU.
         let fits = (s.extent.width, s.extent.height, s.extent.depth) == (d.width, d.height, 1);
-        if let (Some(l), true, true) = (layout, fits, offscreen::transfer_proven(d.format)) {
+        let (decision, notes) = offscreen::decide_noted(d.format, s.format, &offscreen::PICTURE_SPACES);
+        if let (Ok(dec), true) = (decision, fits) {
+            offscreen::count_notes(notes);
+            let bytes = dec.layout.bytes_per_pixel() * d.width as u64 * d.height as u64;
             let raw = w.rec.read_image(s.image, s.aspect, s.extent, bytes).map_err(|e| format!("display read back: {e}"))?;
-            return Ok((offscreen::display_rgba8(l, &raw, d.width, d.height), true));
+            return Ok((offscreen::display_rgba8_with(dec.layout, &raw, d.width, d.height, dec.encode_srgb, dec.swap_rb), true));
         }
-        // A surface written, but its format or size is not the display's, or the format word does not prove the transfer.
-        named(w, hole::DISPLAY_TRANSFER);
+        // A surface written, but its size is not the display's (the hole `display_transfer`), or the word cannot be shown for it (the hole
+        // `display_transfer:<field>`: an image format with no layout, an HDR word).
+        match decision {
+            Err(f) => named(w, f.name()),
+            Ok(_) => named(w, hole::DISPLAY_TRANSFER),
+        }
     } else {
         // Nothing in the frame wrote the display buffer: its contents are not known to native.
         named(w, hole::READ_BEFORE_WRITE);

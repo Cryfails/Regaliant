@@ -31,7 +31,16 @@ pub fn init() {
 
 #[cfg(test)]
 pub(crate) fn init_fixture(tsc_hz: u64) {
-    assert!(CLOCK.set(Clock { start: Instant::now(), tsc_hz }).is_ok());
+    // Order independent: a second set with the same frequency is fine; a different one is a test bug.
+    let _ = CLOCK.set(Clock { start: Instant::now(), tsc_hz });
+    assert_eq!(CLOCK.get().expect("clock set").tsc_hz, tsc_hz, "a test set the clock to a different frequency");
+}
+
+/// Test helper: sets the clock if no one has, and leaves an already-set clock alone, so a test that only needs some
+/// clock gives the same result whatever order the tests run in (`init_fixture` also accepts a second set with the same frequency).
+#[cfg(test)]
+pub(crate) fn init_fixture_once(tsc_hz: u64) {
+    let _ = CLOCK.set(Clock { start: Instant::now(), tsc_hz });
 }
 
 fn clock() -> &'static Clock {
@@ -40,6 +49,11 @@ fn clock() -> &'static Clock {
 
 pub fn process_time_us() -> u64 {
     clock().start.elapsed().as_micros() as u64
+}
+
+/// The process time counter: what `sceKernelGetProcessTimeCounter` returns (APR time writes use it too).
+pub fn process_time_counter() -> u64 {
+    unsafe { core::arch::x86_64::_rdtsc() }
 }
 
 pub fn tsc_hz() -> u64 {
@@ -158,7 +172,7 @@ sysv! {
         0
     }
     fn sceKernelGetProcessTime() -> u64 { process_time_us() }
-    fn sceKernelGetProcessTimeCounter() -> u64 { unsafe { core::arch::x86_64::_rdtsc() } }
+    fn sceKernelGetProcessTimeCounter() -> u64 { process_time_counter() }
     fn sceKernelGetProcessTimeCounterFrequency() -> u64 { tsc_hz() }
     fn sceKernelReadTsc() -> u64 { unsafe { core::arch::x86_64::_rdtsc() } }
     fn sceKernelGetTscFrequency() -> u64 { tsc_hz() }

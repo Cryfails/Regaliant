@@ -7,8 +7,8 @@
 //! slots, SIGNALED fences, wait, reset, one-time submit), the all-commands image `barrier`, and the one-queue submit.
 //! Acquire and queue present time come from `vk::present::TIMED`/`present::last_times`.
 
+use super::images::SharedPlacer;
 use super::livepresent::{self, Ticket};
-use super::offscreen::{self, DisplayLayout};
 use super::present::{self, Flip, FlipSink, Mailbox, PresentSink, PresentTimes};
 use crate::gpu::vk::{self, ctx};
 use ash::vk as avk;
@@ -84,10 +84,9 @@ fn run(mailbox: Arc<Mailbox>) {
     };
     vk::present::TIMED.store(true, std::sync::atomic::Ordering::Relaxed);
     while let Some(flip) = mailbox.take() {
-        if !flip.sized() {
-            present::note_dropped();
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| crate::warn!("native frame: flip {} has display size {}x{}: not presented", flip.ordinal, flip.width, flip.height));
+        // A flip with no display size to show (blank, unsized, oversized) is named, counted and logged once per kind; nothing is presented
+        // for it, so the last picture stays (D200). One relaxed add on this thread.
+        if present::refuse_unshowable(&flip) {
             continue;
         }
         // L4: a flip the live engine copied the display buffer for shows that native image; a flip it made no picture for (nothing wrote the
@@ -99,7 +98,7 @@ fn run(mailbox: Arc<Mailbox>) {
                 let shown = state.show(&t);
                 if flip.ticket.is_some() {
                     if let Some(path) = livepresent::nshot_due() {
-                        match state.shot(&t, &path) {
+                        match super::lr::shot::shot_image(&t, &path) {
                             Ok(()) => crate::info!("native frame: nshot flip {} -> {}", flip.ordinal, path.display()),
                             Err(e) => crate::error!("native frame: nshot flip {}: {e}", flip.ordinal),
                         }
@@ -125,10 +124,10 @@ fn run(mailbox: Arc<Mailbox>) {
     state.destroy();
 }
 
-/// The native image the clear goes to (display size) with the memory behind it.
+/// The native image the clear goes to (display size). Its memory is a range of a block of the shared image placer
+/// (`images::SharedPlacer`), given back with the image.
 struct Target {
     image: avk::Image,
-    memory: avk::DeviceMemory,
     width: u32,
     height: u32,
 }
@@ -238,61 +237,19 @@ impl Clearer {
     /// Presents the native image of a ticket: the live engine's copy of the display buffer, in GENERAL (blitted in place), ordered after the
     /// copy by the queue (`livepresent`). True: the swapchain took the frame.
     fn show(&mut self, t: &Ticket) -> bool {
-        let ok = vk::present::present(vk::present::Source::Image {
-            image: <avk::Image as avk::Handle>::from_raw(t.image),
-            format: avk::Format::from_raw(t.format),
-            layout: avk::ImageLayout::GENERAL,
-            width: t.width,
-            height: t.height,
-            hdr: false,
-        });
+        let ok = vk::present::present_with(
+            vk::present::Source::Image {
+                image: <avk::Image as avk::Handle>::from_raw(t.image),
+                format: avk::Format::from_raw(t.format),
+                layout: avk::ImageLayout::GENERAL,
+                width: t.width,
+                height: t.height,
+                hdr: false,
+            },
+            t.output,
+        );
         self.presents += 1;
         ok
-    }
-
-    /// `nshot`: the ticket's image read back, converted by its display format (`offscreen::display_rgba8`) and written as a PNG. Test side: its own
-    /// command buffer and fence, waited for here (the worker's thread; the reader never waits for it).
-    fn shot(&mut self, t: &Ticket, path: &std::path::Path) -> Result<(), String> {
-        let c = ctx();
-        let format = avk::Format::from_raw(t.format);
-        let layout = DisplayLayout::of(format).ok_or("not a display format")?;
-        let bytes = 4 * t.width as u64 * t.height as u64;
-        let (buf, mem, ptr) = c.host_buffer(bytes, avk::BufferUsageFlags::TRANSFER_DST)?;
-        let image = <avk::Image as avk::Handle>::from_raw(t.image);
-        let done = (|| unsafe {
-            let cmd = c.device.allocate_command_buffers(&avk::CommandBufferAllocateInfo::default().command_pool(self.pool).command_buffer_count(1)).map_err(|e| format!("shot cmd: {e}"))?[0];
-            let fence = c.device.create_fence(&avk::FenceCreateInfo::default(), None).map_err(|e| format!("shot fence: {e}"))?;
-            let r = (|| {
-                c.device.begin_command_buffer(cmd, &avk::CommandBufferBeginInfo::default().flags(avk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(|e| format!("begin: {e}"))?;
-                // (The same barrier the present's blit takes: the copy's writes visible, GENERAL kept.)
-                barrier(cmd, image, avk::ImageLayout::GENERAL, avk::ImageLayout::GENERAL);
-                let region = avk::BufferImageCopy::default()
-                    .image_subresource(avk::ImageSubresourceLayers { aspect_mask: avk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 })
-                    .image_extent(avk::Extent3D { width: t.width, height: t.height, depth: 1 });
-                c.device.cmd_copy_image_to_buffer(cmd, image, avk::ImageLayout::GENERAL, buf, &[region]);
-                c.device.end_command_buffer(cmd).map_err(|e| format!("end: {e}"))?;
-                c.submit(cmd, &[], &[], fence)?;
-                c.device.wait_for_fences(&[fence], true, present::FENCE_WAIT.as_nanos() as u64).map_err(|e| format!("shot fence wait: {e}"))
-            })();
-            if r.is_ok() {
-                c.device.destroy_fence(fence, None);
-                c.device.free_command_buffers(self.pool, &[cmd]);
-            }
-            r
-        })();
-        let out = done.map(|()| {
-            let raw = unsafe { std::slice::from_raw_parts(ptr, bytes as usize) };
-            offscreen::display_rgba8(layout, raw, t.width, t.height)
-        });
-        // (A buffer the device may still write is kept when the wait failed.)
-        if out.is_ok() {
-            unsafe {
-                c.device.destroy_buffer(buf, None);
-                c.device.free_memory(mem, None);
-            }
-        }
-        let rgba = out?;
-        std::fs::write(path, crate::gpu::png::encode(t.width, t.height, &rgba)).map_err(|e| format!("{}: {e}", path.display()))
     }
 
     /// At stop: waits for the queue's work, then frees everything.
@@ -314,6 +271,8 @@ impl Clearer {
             }
             c.device.destroy_command_pool(self.pool, None);
         }
+        // Blocks no image is left in go back to the device (blocks of the store's images stay: the placer is shared).
+        SharedPlacer::default().free_idle_on(c);
     }
 }
 
@@ -334,19 +293,21 @@ fn make_target(w: u32, h: u32) -> Result<Target, String> {
             .tiling(avk::ImageTiling::OPTIMAL)
             .usage(avk::ImageUsageFlags::TRANSFER_DST | avk::ImageUsageFlags::TRANSFER_SRC);
         let image = c.device.create_image(&ici, None).map_err(|e| format!("create image {w}x{h}: {e}"))?;
-        let memory = match c.alloc(c.device.get_image_memory_requirements(image), avk::MemoryPropertyFlags::DEVICE_LOCAL) {
-            Ok(m) => m,
+        // Device-local memory from the shared placer: a range of a block, or an allocation of its own where the device requires one.
+        let placer = SharedPlacer::default();
+        let placed = match placer.place_on(c, image) {
+            Ok(p) => p,
             Err(e) => {
                 c.device.destroy_image(image, None);
                 return Err(e);
             }
         };
-        if let Err(e) = c.device.bind_image_memory(image, memory, 0) {
+        if let Err(e) = c.device.bind_image_memory(image, placed.memory, placed.offset) {
             c.device.destroy_image(image, None);
-            c.device.free_memory(memory, None);
+            placer.release_on(c, image);
             return Err(format!("bind image: {e}"));
         }
-        Ok(Target { image, memory, width: w, height: h })
+        Ok(Target { image, width: w, height: h })
     }
 }
 
@@ -354,12 +315,13 @@ fn destroy_target(t: &Target) {
     let c = ctx();
     unsafe {
         c.device.destroy_image(t.image, None);
-        c.device.free_memory(t.memory, None);
     }
+    // The image is gone: its range goes back to its block (the block itself is freed at the worker's stop, `Clearer::destroy`).
+    SharedPlacer::default().release_on(c, t.image);
 }
 
 /// `vk/present.rs`'s image barrier (all commands to all commands, one colour mip).
-fn barrier(cmd: avk::CommandBuffer, img: avk::Image, old: avk::ImageLayout, new: avk::ImageLayout) {
+pub(crate) fn barrier(cmd: avk::CommandBuffer, img: avk::Image, old: avk::ImageLayout, new: avk::ImageLayout) {
     let c = ctx();
     let b = avk::ImageMemoryBarrier::default()
         .src_access_mask(avk::AccessFlags::MEMORY_WRITE)

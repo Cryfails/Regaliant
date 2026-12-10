@@ -203,6 +203,9 @@ pub struct CommandCtx<'a> {
     pub bases_unknown: u8,
     /// NUM_INSTANCES as the walk holds it (1 until a packet sets it): what a DRAW_INDEX_AUTO draws.
     pub num_instances: u32,
+    /// NUM_INSTANCES was set on this queue (by its packet or SET_UCONFIG_REG_INDEX index 3) or a saved frame's seed carried it: a draw on a queue where it
+    /// is not refuses `num_instances_unset` (no source gives the hardware's value before the first write; `num_instances` holds the old core's start value 1).
+    pub num_instances_set: bool,
     /// The packet carries the predicate bit and a SET_PREDICATION is active.
     pub predicated: bool,
     /// The private DRAW_INDEX_MULTI_INSTANCED draw (handed over as a DRAW_INDEX_2 whose `num_instances` is the packet's own instance
@@ -295,6 +298,8 @@ pub struct Reader {
     pub(super) index_base: u64,
     pub(super) index_count: u32,
     pub(super) num_instances: u32,
+    /// NUM_INSTANCES was set by a packet or a seed (see `CommandCtx::num_instances_set`).
+    pub(super) num_instances_set: bool,
     pub(super) draw_indirect_base: u64,
     pub(super) dispatch_indirect_base: u64,
     /// See `CommandCtx::bases_unknown`.
@@ -344,6 +349,7 @@ impl Reader {
             index_base: 0,
             index_count: 0,
             num_instances: 1,
+            num_instances_set: false,
             draw_indirect_base: 0,
             dispatch_indirect_base: 0,
             bases_unknown: 0,
@@ -401,6 +407,7 @@ impl Reader {
         self.index_base = s.index_base;
         self.index_count = s.index_count;
         self.num_instances = s.num_instances;
+        self.num_instances_set = true;
         self.draw_indirect_base = s.draw_indirect_base;
         self.dispatch_indirect_base = s.dispatch_indirect_base;
         self.pred = s.pred;
@@ -733,15 +740,27 @@ impl Reader {
                     self.set_range(Space::Sh, p(0) & 0xFFFF, n, p)
                 }
             }
-            op::SET_UCONFIG_REG => self.set_range(Space::Uc, p(0) & 0xFFFF, n, p),
+            // PAL `PM4_ME_SET_UCONFIG_REG` / `PM4_PFP_SET_UCONFIG_REG` ordinal2: reg_offset 15:0, reserved1 31:16: as for SET_CONTEXT_REG.
+            op::SET_UCONFIG_REG => {
+                if p(0) >> 16 != 0 {
+                    self.skips.note_detail(name::REG_INDEX_UNMODELLED, p(0) >> 16);
+                } else {
+                    self.set_range(Space::Uc, p(0), n, p)
+                }
+            }
             // PAL `PFP_SET_UCONFIG_REG_INDEX_index_enum`: 0 default, 2 index_type (the register VGT_INDEX_TYPE, written like INDEX_TYPE), 3
             // num_instances (the register is VGT_NUM_INSTANCES: the reader's instance count is set as NUM_INSTANCES sets it); another index is named.
+            // `PM4_PFP_SET_UCONFIG_REG_INDEX` ordinal2 (gfx9_plus_merged_f32_pfp_pm4_packets.h): reg_offset 15:0, reserved1 27:16, index 31:28. A bit set in
+            // reserved1 is a write this walk does not carry out: named with the field (dword 1 bits 27:16), nothing written, whatever the index.
+            // Cost: one mask test per SET_UCONFIG_REG_INDEX.
+            op::SET_UCONFIG_REG_INDEX if (p(0) >> 16) & 0xFFF != 0 => self.skips.note_detail(name::REG_INDEX_UNMODELLED, (p(0) >> 16) & 0xFFF),
             op::SET_UCONFIG_REG_INDEX => match p(0) >> 28 {
                 0 | 2 => self.set_range(Space::Uc, p(0) & 0xFFFF, n, p),
                 3 => {
                     self.set_range(Space::Uc, p(0) & 0xFFFF, n, p);
                     if n >= 2 {
                         self.num_instances = p(1).max(1);
+                        self.num_instances_set = true;
                     }
                 }
                 other => {
@@ -823,6 +842,10 @@ impl Reader {
                     } else if address_beyond_48_bits(p(2)) {
                         self.skips.note_detail(name::EVENT_ADDRESS_HIGH_BITS, event);
                     }
+                    // PAL `PM4_ME_EVENT_WRITE` ordinal3: reserved1 2:0 below address_lo 31:3. One AND per address-carrying event.
+                    if n >= 3 && p(1) & 7 != 0 {
+                        self.skips.note_detail(name::EVENT_WRITE_ADDRESS_RESERVED_BITS, event);
+                    }
                 }
             }
             op::INDEX_TYPE => {
@@ -830,7 +853,10 @@ impl Reader {
             }
             op::INDEX_BASE => self.index_base = addr64(p(0), p(1)),
             op::INDEX_BUFFER_SIZE => self.index_count = p(0),
-            op::NUM_INSTANCES => self.num_instances = p(0).max(1),
+            op::NUM_INSTANCES => {
+                self.num_instances = p(0).max(1);
+                self.num_instances_set = true;
+            }
             op::SET_BASE => {
                 // PAL `PM4_PFP_SET_BASE` (gfx9_plus_merged_f32_pfp_pm4_packets.h): base_index in bits 3:0 of the first word (0
                 // display_list_patch_table_base, 1 patch_table_base, 4 load_reg_index_base, 5 indirect_data_base, 6
@@ -1050,12 +1076,12 @@ impl Reader {
             return;
         }
         let payload: Vec<u32> = (0..n.min(16)).map(p).collect();
-        self.notify_with(opcode, h, at, &payload, self.num_instances, None);
+        self.notify_with(opcode, h, at, &payload, self.num_instances, self.num_instances_set, None);
     }
 
-    /// `notify` with the payload, instance count and ids table the caller names (the private multi-instanced draw hands its fields over
+    /// `notify` with the payload, instance count (and whether NUM_INSTANCES was set: `CommandCtx::num_instances_set`) and ids table the caller names (the private multi-instanced draw hands its fields over
     /// as a DRAW_INDEX_2 with the packet's own instance count; every other command holds the walk's NUM_INSTANCES).
-    fn notify_with(&mut self, opcode: u32, h: u32, at: u64, payload: &[u32], num_instances: u32, instance_ids: Option<u64>) {
+    fn notify_with(&mut self, opcode: u32, h: u32, at: u64, payload: &[u32], num_instances: u32, num_instances_set: bool, instance_ids: Option<u64>) {
         let Some(mut hook) = self.hook.take() else { return };
         hook.command(&CommandCtx {
             queue: self.queue,
@@ -1071,6 +1097,7 @@ impl Reader {
             dispatch_indirect_base: self.dispatch_indirect_base,
             bases_unknown: self.bases_unknown,
             num_instances,
+            num_instances_set,
             predicated: h & 1 != 0 && self.pred.is_some(),
             instance_ids,
         });
@@ -1100,7 +1127,8 @@ impl Reader {
             return;
         }
         let payload = [count, a(1), a(2), count, a(6)];
-        self.notify_with(op::DRAW_INDEX_2, h, at, &payload, instances, Some(addr64(a(3), a(4))));
+        // (The packet carries its own instance count: the queue's NUM_INSTANCES is not read, so its being unset refuses nothing here.)
+        self.notify_with(op::DRAW_INDEX_2, h, at, &payload, instances, true, Some(addr64(a(3), a(4))));
     }
 
     fn dispatch(&mut self, opcode: u32, h: u32, n: u64, p: &dyn Fn(u64) -> u32) {

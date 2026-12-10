@@ -6399,6 +6399,7 @@ mod tests {
             dispatch_indirect_base: 0,
             bases_unknown: 0,
             num_instances: 1,
+            num_instances_set: true,
             predicated: false,
             instance_ids: None,
         }

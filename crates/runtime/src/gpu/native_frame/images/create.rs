@@ -376,7 +376,7 @@ impl NativeImages {
 
     /// The first contents of a new image: the proven bytes of each layer detiled, the hole pattern under everything
     /// that is not proven, the holes named.
-    fn fill(&mut self, io: &mut Io<'_>, image: vk::Image, p: &Plan, aspect: vk::ImageAspectFlags, depth: bool, stencil: Option<&SavedTexels>, mask: Option<&super::sparse::units::LevelMask>, start_hole: Option<&'static str>, depth_priority: bool, saved_depth: Option<&SavedTexels>, caps: TransferCaps) -> Result<(Vec<String>, Option<(u32, u32)>, Vec<(u32, u32)>), &'static str> {
+    fn fill<'a>(&mut self, io: &mut Io<'a>, image: vk::Image, p: &Plan, aspect: vk::ImageAspectFlags, depth: bool, stencil: Option<depth_layout::SavedPlane<'_>>, mask: Option<&super::sparse::units::LevelMask>, start_hole: Option<&'static str>, depth_priority: bool, mut saved_depth: Option<depth_layout::SavedPlane<'a>>, caps: TransferCaps) -> Result<(Vec<String>, Option<(u32, u32)>, Vec<(u32, u32)>), &'static str> {
         let mut names: BTreeSet<String> = BTreeSet::new();
         let (mut staging, mut regions): (Vec<u8>, Vec<Region>) = (Vec::new(), Vec::new());
         let mut done: BTreeSet<u32> = BTreeSet::new();
@@ -400,7 +400,7 @@ impl NativeImages {
                 // A sparse image (`mask` Some) skips the units that hold no memory (the device gives their value); a dense image (route C, the named
                 // fallback) uploads the arena's zero bytes under every non-resident span, which is the value a strict device gives (owner G391).
                 (done, uploaded) = if depth {
-                    first_depth_upload(p, layout, io.arena, mask, saved_depth, depth_priority, caps, &mut names, &mut staging, &mut regions)?
+                    first_depth_upload(p, layout, io.arena, mask, &mut saved_depth, depth_priority, caps, &mut names, &mut staging, &mut regions)?
                 } else {
                     first_upload_range_masked(p, layout, io.arena, mask, &mut names, &mut staging, &mut regions)
                 };
@@ -443,7 +443,7 @@ impl NativeImages {
         let mut stencil_regions: Vec<Region> = Vec::new();
         let stencil_open = p.stencil_hole && stencil.is_none();
         if let Some(t) = stencil {
-            upload_saved_layers_in(t, 0..=0, p.skip_layers..p.layers, mask.map(sparse::units::LevelMask::stencil_mask), &mut staging, &mut stencil_regions);
+            upload_saved_layers_in(t.texels, 0..=0, p.skip_layers..p.layers, mask.map(sparse::units::LevelMask::stencil_mask), &mut staging, &mut stencil_regions);
         }
         if stencil_open {
             names.insert(name::TARGET_STENCIL.to_string());
@@ -516,6 +516,10 @@ impl NativeImages {
                 })
                 .collect();
             unsafe { c.device.cmd_copy_buffer_to_image(io.rec.cmd(), buffer, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copies) };
+            if self.counts.on() {
+                self.saved_layout_from_consumer += u64::from(uploaded.is_some() && !regions.is_empty() && saved_depth.is_some_and(|p| p.from_consumer))
+                    + u64::from(!stencil_regions.is_empty() && stencil.is_some_and(|p| p.from_consumer));
+            }
         }
         if let Some((buffer, regions)) = &device_stage {
             // The layers the device put in the image's order (`device_layers`): the same regions, from the device's staging buffer.

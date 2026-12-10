@@ -261,18 +261,23 @@ impl NativeImages {
         }
         let mask = LevelMask::of_planes(&units, p.layers, p.levels, &fs, &extra);
         debug_assert!(units.iter().any(|u| u.1 == Residency::Resident) || parts.is_empty());
+        let guest = match stencil {
+            StencilPlane::Known(layout, base) if asp.has_stencil() => {
+                Some(StencilGuest { layout, base, split: asp.stencil.as_ref().map(|s| s.fs) })
+            }
+            _ => None,
+        };
         // The change feed follows the image: the game's map and unmap calls become its binds (`feed`).
         if let Some(lane) = &self.sparse.lane {
             let primary = ImageUnits { layout: layout.clone(), base: p.base, layers: p.layers, levels: p.levels, fs };
-            let guest = stencil_in.map(|si| StencilGuest { layout: si.layout.clone(), base: si.base, split: si.split.copied() });
             let mut planes = vec![(p.base, p.base + whole.len)];
             if let (Some(_), Some(w)) = (&guest, stencil_whole) {
                 planes.push((w.base, w.base + w.len));
             }
-            let map = Box::new(ImagePlanes { primary, stencil: guest, meta: asp.meta });
+            let map = Box::new(ImagePlanes { primary, stencil: guest.clone(), meta: asp.meta });
             lane.with(|feed, _| feed.register_planes(id, image, &planes, map, units.clone(), generation));
         }
-        self.sparse.insert(id, SparseRecord { image, fs, block_bytes: mem.alignment, memory_type_bits: mem.memory_type_bits, levels: p.levels, layers: p.layers, compressed, block_mode, geom, extra, units, mask: mask.clone(), view: p.view });
+        self.sparse.insert(id, SparseRecord { image, fs, block_bytes: mem.alignment, memory_type_bits: mem.memory_type_bits, levels: p.levels, layers: p.layers, compressed, block_mode, geom, extra, stencil: guest.map(Box::new), units, mask: mask.clone(), view: p.view });
         Made::Sparse(SparseMade { image, id, mask })
     }
 

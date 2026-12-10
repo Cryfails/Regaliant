@@ -611,9 +611,9 @@ impl Save {
                 return Err(format!("gimg.{i}.{k} has no matching stored record in frame {frame}"));
             }
         }
-        // Only a record naming its producer can use the hold's DB state. The
-        // capture's gpu.* entries identify a consuming use by base/format
-        // (gpu/replay.rs::plan_gimg), and from= identifies only byte storage.
+        // Only a record naming its producer can take proof from the hold's DB
+        // state. A legacy record waits for the bind requesting its packed
+        // texels (gpu/replay.rs::plan_gimg). The from= field is byte storage.
         let sources = &self.meta.saved_plane_sources[i];
         let seeds = if m.recs.iter().any(|r| r.stencil_layout.is_some()) {
             self.regs(i)?
@@ -628,7 +628,9 @@ impl Save {
         Ok(records.into_iter().enumerate().map(|(k, texels)| {
             let source = sources[k];
             let mut evidence = SavedPlaneLayouts {
-                depth: source.depth, stencil: m.recs[k].stencil_layout, ..Default::default()
+                depth: source.depth, stencil: m.recs[k].stencil_layout, producer_refusal: None,
+                allow_consumer_layout: source.producer.is_none()
+                    && source.depth.is_none() && m.recs[k].stencil_layout.is_none(),
             };
             if let Some(producer) = source.producer {
                 evidence = saved_db_evidence(db, &texels, producer, evidence);

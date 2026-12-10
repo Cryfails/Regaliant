@@ -287,13 +287,13 @@ fn depthslice4_saved_depth_selection_fallback_ambiguity_and_restricted_range() {
     let mut a = Packed { records: vec![(record.clone(), wrong), (record.clone(), exact)], rewrites: Vec::new() };
     let range = TransferCaps::default;
     let pick = depth_layout::select_saved_plane;
-    assert!(std::ptr::eq(pick(&a, &p, DsPlane::Depth, &range, None).unwrap().unwrap(), &a.records[1].0));
+    assert!(std::ptr::eq(pick(&a, &p, DsPlane::Depth, &range, None).unwrap().unwrap().texels, &a.records[1].0));
     a.records.reverse();
-    assert!(std::ptr::eq(pick(&a, &p, DsPlane::Depth, &range, None).unwrap().unwrap(), &a.records[0].0));
+    assert!(std::ptr::eq(pick(&a, &p, DsPlane::Depth, &range, None).unwrap().unwrap().texels, &a.records[0].0));
 
     let (mut names, mut staging, mut regions) = (BTreeSet::new(), Vec::new(), Vec::new());
     let layout = p.layout.as_ref().unwrap().clone();
-    let (done, mips) = first_depth_upload(&p, &layout, &a, None, None, false, range(), &mut names, &mut staging, &mut regions).unwrap();
+    let (done, mips) = first_depth_upload(&p, &layout, &a, None, &mut None, false, range(), &mut names, &mut staging, &mut regions).unwrap();
     assert_eq!((done.len(), mips, regions.len()), (1, Some((0, 0)), 1));
     a.records.push((record.clone(), exact));
     assert!(pick(&a, &p, DsPlane::Depth, &range, None).unwrap().is_some());
@@ -342,8 +342,13 @@ fn depthslice4_saved_stencil_is_linked_to_its_record_and_corroborated_by_present
         let mut producer = r.clone();
         set(&mut producer, 0x28044, 1 | (original_swizzle << 4));
         assert_eq!(attachment(&producer).unwrap().1.stencil.unwrap().range(), d.stencil.unwrap().range());
-        let legacy = Packed { records: vec![(texels.clone(), SavedPlaneLayouts::default())], rewrites: Vec::new() };
-        assert_eq!(depth_layout::select_saved_plane(&legacy, &p, DsPlane::Stencil, &TransferCaps::default, None), Err(name::SAVED_STENCIL_PRODUCER_UNIDENTIFIED));
+        let legacy = Packed {
+            records: vec![(texels.clone(), SavedPlaneLayouts { allow_consumer_layout: true, ..Default::default() })],
+            rewrites: Vec::new(),
+        };
+        let picked = depth_layout::select_saved_plane(&legacy, &p, DsPlane::Stencil, &TransferCaps::default, None)
+            .unwrap().unwrap();
+        assert!(picked.from_consumer);
     }
 }
 
@@ -442,7 +447,13 @@ fn depthslice5_saved_hold_uses_its_own_producer_for_referenced_bytes() {
     let a = save.gpu_images(0).unwrap();
     let b = save.gpu_images(1).unwrap();
     assert_eq!((a[0].1.depth.unwrap().sw_mode, b[0].1.depth.unwrap().sw_mode), (24, 27));
-    assert_eq!(b[1].1, SavedPlaneLayouts::default());
+    assert!(!a[0].1.allow_consumer_layout && !b[0].1.allow_consumer_layout);
+    assert_eq!(b[1].1, SavedPlaneLayouts { allow_consumer_layout: true, ..Default::default() });
+    let (t, d) = attachment(&db(3, false, false, false)).unwrap();
+    let p = target_plan(t, d);
+    let legacy = Packed { records: vec![b[1].clone()], rewrites: Vec::new() };
+    let picked = depth_layout::select_saved_plane(&legacy, &p, DsPlane::Depth, &TransferCaps::default, None).unwrap().unwrap();
+    assert!(picked.from_consumer, "neither the hold's unrelated swizzle nor the origin's proof carries over");
     assert_eq!(a[0].0.data, b[0].0.data);
     assert_eq!(b[0].0.data, b[1].0.data);
     for bad in ["db_producer=unknown", "db_producer=depth db_producer=stencil"] {
@@ -540,4 +551,81 @@ fn depthslice4_auxiliary_buffers_and_neighboring_ranges() {
     im.refill_mark(meta);
     assert!(im.refill_will_serve(DEPTH));
     im.surfaces.clear();
+}
+
+
+#[test]
+fn depthslice6_saved_consumer_checks_each_recorded_dimension_and_packed_plane() {
+    let legacy = SavedPlaneLayouts { allow_consumer_layout: true, ..Default::default() };
+    let (t, layout) = attachment(&db(3, true, true, false)).unwrap();
+    let p = target_plan(t, layout);
+    for (plane, record) in [
+        (DsPlane::Depth, packed(DEPTH, vk::Format::R32_SFLOAT, &0.5f32.to_le_bytes(), 1)),
+        (DsPlane::Stencil, packed(STENCIL, vk::Format::R8_UINT, &[73], 1)),
+    ] {
+        let pick = |record: SavedTexels, proof| {
+            let arena = Packed { records: vec![(record, proof)], rewrites: Vec::new() };
+            depth_layout::select_saved_plane(&arena, &p, plane, &TransferCaps::default, None)
+                .map(|result| result.map(|selected| selected.from_consumer))
+        };
+        assert_eq!(pick(record.clone(), legacy), Ok(Some(true)));
+        for wrong in [
+            SavedTexels { width: 63, ..record.clone() },
+            SavedTexels { height: 63, ..record.clone() },
+            SavedTexels { layers: 2, ..record.clone() },
+            SavedTexels { depth: 0, ..record.clone() },
+            SavedTexels { depth: 2, ..record.clone() },
+            SavedTexels { levels: 0, ..record.clone() },
+            SavedTexels { levels: 2, ..record.clone() },
+            SavedTexels { vkformat: vk::Format::R8G8B8A8_UNORM.as_raw(), ..record.clone() },
+            SavedTexels { vkformat: if plane == DsPlane::Depth { vk::Format::R8_UINT } else { vk::Format::R32_SFLOAT }.as_raw(), ..record.clone() },
+            SavedTexels { data: vec![0], ..record.clone() },
+        ] {
+            assert_eq!(pick(wrong, legacy), Err(plane.layout_error()));
+        }
+        assert_eq!(pick(SavedTexels { base: record.base + 256, ..record.clone() }, legacy), Ok(None));
+        let explicit_refused = SavedPlaneLayouts { producer_refusal: Some(plane.storage_error()), ..Default::default() };
+        assert_eq!(pick(record, explicit_refused), Err(plane.storage_error()));
+    }
+}
+
+#[test]
+fn depthslice6_saved_depth_accepts_supported_consumer_swizzles_and_leaves_explicit_proof_strict() {
+    let legacy = SavedPlaneLayouts { allow_consumer_layout: true, ..Default::default() };
+    for (z, vkformat, bytes) in [(1, vk::Format::R16_UNORM, &[0x80, 0x80][..]),
+        (3, vk::Format::R32_SFLOAT, &0.5f32.to_le_bytes()[..])]
+    {
+        let record = packed(DEPTH, vkformat, bytes, 1);
+        for mode in 0..32 {
+            let mut regs = db(z, false, false, false);
+            set(&mut regs, 0x28040, z | (mode << 4));
+            let expected = NativeLayout::for_game(&target_desc(&depth_target_spec(&regs).unwrap(), true));
+            let (t, layout) = match attachment(&regs) {
+                Ok(binding) => binding,
+                Err(why) => {
+                    assert_eq!(expected.unwrap_err().name(), why);
+                    continue;
+                }
+            };
+            let p = target_plan(t, layout);
+            let proof = SavedDepthLayout {
+                sw_mode: mode, bytes: layout.depth.range().len,
+                linear_pitch: None, htile: None,
+            };
+            let mut arena = Packed { records: vec![(record.clone(), legacy)], rewrites: Vec::new() };
+            let select = |a: &Packed| depth_layout::select_saved_plane(a, &p, DsPlane::Depth, &TransferCaps::default, None)
+                .map(|result| result.map(|selected| selected.from_consumer));
+            assert_eq!(select(&arena), Ok(Some(true)));
+            arena.records.push((record.clone(), SavedPlaneLayouts { depth: Some(proof), ..Default::default() }));
+            assert_eq!(select(&arena), Ok(Some(false)), "prefer matching explicit evidence when values agree");
+            arena.records.remove(0);
+            arena.records[0].1.depth.as_mut().unwrap().sw_mode ^= 1;
+            assert_eq!(select(&arena), Err(name::TARGET_DEPTH_LAYOUT_CHANGED));
+
+            for samples in [2, 4, 8] {
+                let plan = target_plan(TargetSpec { samples, ..t }, layout);
+                assert!(depth_layout::select_saved_plane(&arena, &plan, DsPlane::Depth, &TransferCaps::default, None).unwrap().is_none());
+            }
+        }
+    }
 }

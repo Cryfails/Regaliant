@@ -307,19 +307,20 @@ pub(super) fn first_upload_range_masked(p: &Plan, layout: &NativeLayout, arena: 
 
 /// A depth upload uses the chosen packed record, or the actual arena bytes.
 /// A saved record can replace the arena only when every attempted range is a gap.
-pub(super) fn first_depth_upload(
-    p: &Plan, layout: &NativeLayout, arena: &dyn Arena, mask: Option<&LevelMask>, picked: Option<&SavedTexels>,
+pub(super) fn first_depth_upload<'a>(
+    p: &Plan, layout: &NativeLayout, arena: &'a dyn Arena, mask: Option<&LevelMask>, picked: &mut Option<depth_layout::SavedPlane<'a>>,
     priority_checked: bool, caps: TransferCaps, names: &mut BTreeSet<String>, staging: &mut Vec<u8>, regions: &mut Vec<Region>,
 ) -> Result<(BTreeSet<u32>, Option<(u32, u32)>), &'static str> {
     let (first, last) = p.view.as_ref().map_or((0, p.levels - 1), |v| (v.base_level, v.last_level));
-    if let Some(record) = picked {
-        return upload_record(p, record, first, last, false, mask, staging, regions).ok_or(name::TARGET_DEPTH_LAYOUT_CHANGED);
+    if let Some(record) = *picked {
+        return upload_record(p, record.texels, first, last, false, mask, staging, regions).ok_or(name::TARGET_DEPTH_LAYOUT_CHANGED);
     }
     let mut arena_names = BTreeSet::new();
     let done = upload_layers_masked(p.skip_layers, p.base, p.layers, layout, p.view.as_ref(), arena, mask, &mut arena_names, staging, regions);
     if !priority_checked && done.is_empty() && arena_names.len() == 1 && arena_names.contains(hole::ARENA_GAP) && p.depth_layout.is_some() {
         if let Some(record) = depth_layout::select_saved_plane(arena, p, DsPlane::Depth, &|| caps, mask)? {
-            return upload_record(p, record, first, last, false, mask, staging, regions).ok_or(name::TARGET_DEPTH_LAYOUT_CHANGED);
+            *picked = Some(record);
+            return upload_record(p, record.texels, first, last, false, mask, staging, regions).ok_or(name::TARGET_DEPTH_LAYOUT_CHANGED);
         }
     }
     if depth_aspect_texel(p.format) == Some(4) && !caps.depth_range_unrestricted && regions.iter().any(|r| {

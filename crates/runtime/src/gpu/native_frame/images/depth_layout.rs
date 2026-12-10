@@ -421,11 +421,17 @@ impl NativeImages {
     }
 }
 
-/// Each candidate must independently prove its layout. More than one
-/// matching record is usable only when the selected packed subresources agree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SavedPlane<'a> {
+    pub(super) texels: &'a SavedTexels,
+    pub(super) from_consumer: bool,
+}
+
+/// Match each packed record at the bind that needs its frame-start contents.
+/// More than one matching record can be used only when the texels agree.
 pub(super) fn select_saved_plane<'a>(
     arena: &'a dyn Arena, p: &Plan, which: DsPlane, caps: &dyn Fn() -> TransferCaps, mask: Option<&sparse::units::LevelMask>,
-) -> Result<Option<&'a SavedTexels>, &'static str> {
+) -> Result<Option<SavedPlane<'a>>, &'static str> {
     if p.samples != 1 || p.skip_layers >= p.layers {
         return Ok(None);
     }
@@ -451,31 +457,45 @@ pub(super) fn select_saved_plane<'a>(
                 && (t.width, t.height, t.layers) == (p.width, p.height, p.layers) && t.texel_bytes() == Some(1),
         }
     };
-    let mut selected = None;
+    let mut selected: Option<SavedPlane<'_>> = None;
     let mut ambiguous = false;
     let mut refusals = BTreeSet::new();
     arena.gpu_plane_records(layout.base, &mut |record, proof| {
-        if !compatible(record) {
-            return;
-        }
-        if let Err(why) = layout.check_saved(which, record, proof, p.skip_layers) {
-            refusals.insert(why);
-            return;
-        }
-        if let Some(other) = selected {
-            // A complete chain is uploaded for a complete record. A proof
-            // also requires the recorded level count to match that layout.
-            if !packed_agrees(other, record, (0, p.levels - 1), p.skip_layers..p.layers, mask) {
-                ambiguous = true;
+        let from_consumer = proof.allow_consumer_layout
+            && proof.depth.is_none() && proof.stencil.is_none() && proof.producer_refusal.is_none();
+        let fits = compatible(record);
+        if from_consumer {
+            // Owner G391: the bind is the available layout evidence for
+            // packed frame-start texels. The capture's plan_gimg identifies
+            // the packed plane by base and format. DB (or the depth twin's
+            // T#) supplies the swizzle and backing absent from the record.
+            if !fits || (record.depth, record.levels, record.layers) != (1, layout.desc.levels, layout.layers) {
+                refusals.insert(which.layout_error());
+                return;
             }
         } else {
-            selected = Some(record);
+            if !fits {
+                return;
+            }
+            if let Err(why) = layout.check_saved(which, record, proof, p.skip_layers) {
+                refusals.insert(why);
+                return;
+            }
+        }
+        if let Some(other) = selected {
+            if !packed_agrees(other.texels, record, (0, p.levels - 1), p.skip_layers..p.layers, mask) {
+                ambiguous = true;
+            }
+        }
+        if selected.is_none_or(|other| other.from_consumer && !from_consumer) {
+            selected = Some(SavedPlane { texels: record, from_consumer });
         }
     });
     if ambiguous {
         return Err(which.layout_error());
     }
-    if let Some(record) = selected {
+    if let Some(selected) = selected {
+        let record = selected.texels;
         if which == DsPlane::Depth && depth_aspect_texel(p.format) == Some(4) && !caps().depth_range_unrestricted
             && !(p.skip_layers..p.layers).all(|layer| (0..p.levels).all(|mip| {
                 mask.is_some_and(|m| !m.resident(layer, mip)) || packed_level(record, layer, mip).is_some_and(depth_floats_in_range)
@@ -483,7 +503,7 @@ pub(super) fn select_saved_plane<'a>(
         {
             return Err(IMAGE_REFILL_DEPTH_RANGE);
         }
-        return Ok(Some(record));
+        return Ok(Some(selected));
     }
     if refusals.contains(which.storage_error()) {
         Err(which.storage_error())

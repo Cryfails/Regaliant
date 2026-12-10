@@ -344,6 +344,7 @@ pub mod name {
     /// A stencil aspect cannot be reused without proof of the same guest layout.
     pub const TARGET_STENCIL_LAYOUT_CHANGED: &str = "target_stencil_layout_changed";
     pub const TARGET_DEPTH_LAYOUT_CHANGED: &str = "target_depth_layout_changed";
+    pub const SAVED_LAYOUT_FROM_CONSUMER: &str = "saved_layout_from_consumer";
     pub const SAVED_DEPTH_PRODUCER_UNIDENTIFIED: &str = "saved_depth_producer_unidentified";
     pub const SAVED_STENCIL_PRODUCER_UNIDENTIFIED: &str = "saved_stencil_producer_unidentified";
     pub const TARGET_DEPTH_STORAGE_CHANGED: &str = "target_depth_storage_changed";
@@ -809,6 +810,8 @@ pub struct NativeImages {
     homes: parking_lot::Mutex<guestsync::Homes>,
     /// The frame's census counts of the buffer readers' queries (`guestsync::Counts`): kept only when the census tool asked, else untouched.
     counts: guestsync::Counts,
+    /// Saved planes uploaded with layout taken from the bind that requested them.
+    saved_layout_from_consumer: u64,
     /// The frame's census count of the T# uses the survey met, by RESOURCE_LEVEL (w2 bit 31): [0, all] (desc-0158; `census_names`). Kept only when
     /// the census tool asked (`counts.on()`): a store of the game adds nothing but that one flag test per use.
     rl_uses: [std::cell::Cell<u64>; 2],
@@ -1143,7 +1146,7 @@ pub fn first_touch(f: &TouchFacts<'_>) -> Touch {
 
 impl NativeImages {
     pub fn new() -> NativeImages {
-        NativeImages { lax_unread: false, store_only_maker: false, locations_wanted: false, locations_now: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), placer: Default::default(), evict: Default::default(), doomed: Vec::new(), flight: None, life: None, live_retire: false, fresh: super::streamnote::Cursor::global(), reaps: 0, stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: (0, None), stand: standin::State::default(), sparse: Default::default(), cube_limits: HashMap::new(), srgb_limits: HashMap::new(), srgb_family: BTreeSet::new(), srgb_remade: 0, surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), counts: { let mut c = guestsync::Counts::default(); c.new_frame(); c }, rl_uses: Default::default(), rl_cmds: Default::default(), readers: std::cell::RefCell::new(Vec::new()), float_left: BTreeSet::new(), syncs: [0; 3], transfer_caps: None, dcc_view_clears: 0, dcc_reversed_clears: 0, dcc_partial: BTreeSet::new(), pipes_wide: BTreeSet::new(), refill: refill::Refill::default(), arena_runs: 0, live_staging: None, bc_pitch_texels: Default::default(), launch_counts: [0; 5] }
+        NativeImages { lax_unread: false, store_only_maker: false, locations_wanted: false, locations_now: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), placer: Default::default(), evict: Default::default(), doomed: Vec::new(), flight: None, life: None, live_retire: false, fresh: super::streamnote::Cursor::global(), reaps: 0, stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: (0, None), stand: standin::State::default(), sparse: Default::default(), cube_limits: HashMap::new(), srgb_limits: HashMap::new(), srgb_family: BTreeSet::new(), srgb_remade: 0, surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), counts: { let mut c = guestsync::Counts::default(); c.new_frame(); c }, saved_layout_from_consumer: 0, rl_uses: Default::default(), rl_cmds: Default::default(), readers: std::cell::RefCell::new(Vec::new()), float_left: BTreeSet::new(), syncs: [0; 3], transfer_caps: None, dcc_view_clears: 0, dcc_reversed_clears: 0, dcc_partial: BTreeSet::new(), pipes_wide: BTreeSet::new(), refill: refill::Refill::default(), arena_runs: 0, live_staging: None, bc_pitch_texels: Default::default(), launch_counts: [0; 5] }
     }
 
 
@@ -1744,6 +1747,7 @@ impl ImageStore for NativeImages {
             (name::IMAGE_GUEST_BYTES_COMPRESSED_AS_PLAIN, self.counts.plain()),
             (name::IMAGE_GUEST_BYTES_COMPRESSED_MERGED, self.counts.merged()),
             (name::IMAGE_GUEST_DEPTH_PLANE_SERVED, self.counts.depth()),
+            (name::SAVED_LAYOUT_FROM_CONSUMER, self.saved_layout_from_consumer),
             (name::TEXTURE_DCC_CLEAR_VIEW_FORMAT, self.dcc_view_clears),
             (name::TEXTURE_DCC_CLEAR_REVERSED_SWAP, self.dcc_reversed_clears),
             (name::TEXTURE_DCC_FILL_PARTIAL, self.dcc_partial.len() as u64),
@@ -2183,6 +2187,7 @@ impl ImageStore for NativeImages {
         self.syncs = [0; 3];
         self.readers.get_mut().clear();
         self.counts.new_frame();
+        self.saved_layout_from_consumer = 0;
         self.rl_uses = Default::default();
         self.dcc_view_clears = 0;
         self.dcc_reversed_clears = 0;

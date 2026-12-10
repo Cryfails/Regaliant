@@ -33,7 +33,7 @@
 //! that is made sparse, once: one sparse requirements query, one walk of the spans, one page request and one bind list queued.
 
 use super::feed::SparseLane;
-use super::host::{PendingMaps, SharedBinder};
+use super::host::{PendingMaps, SharedBinder, StencilGuest};
 use super::offer::{self, FormatEntry, ImageKind, ReqEntry};
 use super::units::{self, LevelGeom, LevelMask, Place};
 use super::{FormatSparse, Part, Residency, SparseId, SparseOffer};
@@ -163,6 +163,8 @@ pub struct SparseRecord {
     pub geom: Vec<LevelGeom>,
     /// The stencil aspect's own entry and the metadata tail (`units::Aspects`).
     pub extra: units::Aspects,
+    /// The guest stencil backing registered with the change feed, when separate from the primary plane.
+    pub stencil: Option<Box<StencilGuest>>,
     pub units: Vec<(Part, Residency)>,
     pub mask: LevelMask,
     /// The T#'s view interval the creation's upload used (a later read of newly mapped units reads the same bytes).
@@ -530,7 +532,7 @@ mod tests {
         let mask = LevelMask::of(&units, 2, 11, &f);
         let (a, b) = (s.next_id(), s.next_id());
         assert_ne!(a, b);
-        s.insert(a, SparseRecord { image: vk::Image::null(), fs: f, block_bytes: 0x1_0000, memory_type_bits: 1, levels: 11, layers: 2, compressed: true, block_mode: true, geom: LevelGeom::of(&l), extra: units::Aspects::default(), units, mask, view: None });
+        s.insert(a, SparseRecord { image: vk::Image::null(), fs: f, block_bytes: 0x1_0000, memory_type_bits: 1, levels: 11, layers: 2, compressed: true, block_mode: true, geom: LevelGeom::of(&l), extra: units::Aspects::default(), stencil: None, units, mask, view: None });
         assert_eq!((s.made, s.record(a).map(|r| r.resident_count() > 0)), (1, Some(true)));
         assert!(s.take(a).is_some() && s.record(a).is_none() && s.take(a).is_none());
     }

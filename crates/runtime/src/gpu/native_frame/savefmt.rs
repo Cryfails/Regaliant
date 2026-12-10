@@ -653,6 +653,8 @@ pub struct SavedPlaneLayouts {
     pub depth: Option<SavedDepthLayout>,
     pub stencil: Option<SavedStencilLayout>,
     pub producer_refusal: Option<&'static str>,
+    /// A capture record with no explicit provenance fields.
+    pub allow_consumer_layout: bool,
 }
 
 /// A record's producer identifies the aspect of the graphics DB state in

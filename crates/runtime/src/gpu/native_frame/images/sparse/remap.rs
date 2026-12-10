@@ -14,14 +14,16 @@
 //!
 //! Per-frame cost: one relaxed atomic load per texture fetch while the engine follows any image (`PendingMaps::waiting`); nothing else unless the game
 //! mapped or unmapped inside a followed image: then one `non_resident_spans` query per layer set and one host staging buffer and one copy call per changed
-//! image. Per draw and dispatch: nothing more.
+//! image. A combined image stages each remapped stencil level from its own guest layout and mask, in the same buffer and copy call. Per draw and dispatch:
+//! nothing more.
 
 use super::dense::{check_copy_depth_range, copy_aspect, copy_of};
 use super::feed::ImageChange;
+use super::host::StencilGuest;
 use super::units::{self, LevelMask};
-use super::{Part, Residency};
+use super::{FormatSparse, Part, Residency};
 use crate::gpu::native_frame::images::*;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 impl NativeImages {
     /// Takes the work the change feed left and applies it (`dense_apply`, `sparse_remap`). Nothing waits: one relaxed atomic load. Called with the
@@ -52,22 +54,27 @@ impl NativeImages {
                     continue;
                 }
             };
-            let layout_check = e.check_map_plane(ch.image, base, &layout, aspect, rec.levels, rec.layers).and_then(|()| {
-                // Stencil parts do not carry texels through this upload. The
-                // binder uses the stencil geometry proved at registration.
-                if aspect == vk::ImageAspectFlags::DEPTH && e.aspect.contains(vk::ImageAspectFlags::STENCIL) {
-                    e.checked_plane(DsPlane::Stencil, rec.image, (0, rec.levels), (0, rec.layers))?;
-                    let shared = rec.extra.stencil.is_none();
-                    if ch.mapped.iter().any(|part| match part {
-                        Part::Stencil(_) | Part::StencilTail(_) => true,
-                        Part::Unit(_) | Part::Tail(_) => shared,
-                        Part::Meta(_) => false,
-                    }) {
-                        return Err(name::TARGET_STENCIL);
-                    }
+            let combined = aspect == vk::ImageAspectFlags::DEPTH && e.aspect.contains(vk::ImageAspectFlags::STENCIL);
+            let stencil_check = || {
+                e.checked_plane(DsPlane::Stencil, ch.image, (0, rec.levels), (0, rec.layers))?;
+                let s = rec.stencil.as_deref().ok_or(DsPlane::Stencil.layout_error())?;
+                if ch.mapped.iter().any(|&p| stencil_part(p, s.split.is_some()).is_some()) {
+                    e.check_map_plane(ch.image, s.base, &s.layout, vk::ImageAspectFlags::STENCIL, rec.levels, rec.layers)?;
                 }
                 Ok(())
-            });
+            };
+            let mut changed = ch.mapped.iter().chain(&ch.unmapped).peekable();
+            let stencil_only = combined && rec.extra.stencil.is_some() && changed.peek().is_some()
+                && changed.all(|p| matches!(p, Part::Stencil(_) | Part::StencilTail(_)));
+            let primary_check = if stencil_only {
+                // The depth backing may use HTILE. The stencil remap doesn't
+                // read its texels, but still checks the registered layout.
+                e.checked_plane(DsPlane::Depth, ch.image, (0, rec.levels), (0, rec.layers))
+                    .and_then(|p| p.check_map_layout(DsPlane::Depth, base, &layout, rec.levels, rec.layers))
+            } else {
+                e.check_map_plane(ch.image, base, &layout, aspect, rec.levels, rec.layers)
+            };
+            let layout_check = primary_check.and_then(|()| if combined { stencil_check() } else { Ok(()) });
             if let Err(why) = layout_check {
                 self.refuse_map_copy(io, base, why);
                 continue;
@@ -83,81 +90,215 @@ impl NativeImages {
                 }
             }
             rec.mask = LevelMask::of_planes(&rec.units, rec.layers, rec.levels, &rec.fs, &rec.extra);
-            let (layers, levels, fs, view, mask) = (rec.layers, rec.levels, rec.fs, rec.view, rec.mask.clone());
+            let (layers, levels, fs, view, mask) = (rec.layers, rec.levels, rec.fs, rec.view, &rec.mask);
             // The layers that hold the device's value for a non-resident region follow the arena (a read of one is counted `prt_nonresident_device_value`).
             let all: BTreeSet<u32> = (0..layers).collect();
             let dv = device_value_layers(0, base, layers, &layout, view.as_ref(), &all, io.arena);
-            // The levels each layer's newly resident parts hold, as one view interval per layer.
-            let mut per_layer: std::collections::BTreeMap<u32, (u32, u32)> = std::collections::BTreeMap::new();
-            for p in &ch.mapped {
-                let (a, b) = units::part_levels(&fs, levels, *p);
-                let layers_of: Vec<u32> = match p {
-                    // Split stencil parts needing texels have already been
-                    // refused. The metadata belongs to the Vulkan image.
-                    Part::Stencil(_) | Part::StencilTail(_) | Part::Meta(_) => continue,
-                    Part::Unit(u) => vec![u.layer],
-                    // One tail for every layer (SINGLE_MIPTAIL): the levels of every layer's tail became resident.
-                    Part::Tail(_) if fs.single_miptail() => (0..layers).collect(),
-                    Part::Tail(t) => vec![t.layer],
-                };
-                for l in layers_of {
-                    let e = per_layer.entry(l).or_insert((a, b));
-                    e.0 = e.0.min(a);
-                    e.1 = e.1.max(b);
-                }
-            }
-            let (mut staging, mut regions): (Vec<u8>, Vec<Region>) = (Vec::new(), Vec::new());
-            let mut names: BTreeSet<String> = BTreeSet::new();
-            // A multisampled image whose bytes the kernels cannot write: nothing is read for it, and the refusal is named once.
+            let per_layer = mapped_layers(&fs, levels, layers, ch.mapped.iter().copied());
+            let mut upload = RemapUpload::default();
+            // A multisampled image whose bytes the kernels cannot write: nothing is read for it.
             let refused = if layout.msaa.is_some() { msaaimg::store_refusal(&self.surfaces[&base]) } else { None };
-            if let (Some(why), false) = (refused, per_layer.is_empty()) {
-                names.insert(why.to_string());
-            }
-            for (layer, (a, b)) in per_layer.into_iter().filter(|_| refused.is_none()) {
-                let (mut lo, mut hi) = (u64::MAX, 0u64);
-                for l in a..=b {
-                    if let Some((off, len)) = units::level_range(&layout, l) {
-                        lo = lo.min(off);
-                        hi = hi.max(off + len);
-                    }
+            if let Some(why) = refused {
+                if !per_layer.is_empty() {
+                    upload.primary_names.insert(why.to_string());
                 }
-                if lo >= hi {
-                    continue;
-                }
-                let v = ViewFill { lo, hi, base_level: a, last_level: b };
-                upload_layers_masked(layer, base, layer + 1, &layout, Some(&v), io.arena, Some(&mask), &mut names, &mut staging, &mut regions);
+            } else {
+                stage_layers(&per_layer, base, &layout, io.arena, mask, &mut upload.bytes, &mut upload.primary, &mut upload.primary_names);
             }
+            let primary_bytes = upload.bytes.len();
+            let stencil_base = rec.stencil.as_deref().map(|s| {
+                upload.stage_stencil(s, &ch.mapped, &per_layer, layers, io.arena, mask);
+                s.base
+            });
             let format = self.surfaces[&base].format;
-            if let Err(why) = check_copy_depth_range(format, aspect, &staging, &|| self.transfer_caps()) {
+            if let Err(why) = check_copy_depth_range(format, aspect, &upload.bytes[..primary_bytes], &|| self.transfer_caps()) {
                 self.refuse_map_copy(io, base, why);
                 continue;
             }
             let Some(e) = self.surfaces.get_mut(&base) else { continue };
             e.device_value = dv;
-            // A layer the upload could not read keeps what it held, and is named as a hole of the image (the unread layer keeps the texels it had).
-            for n in names {
-                io.holes.hole(Hole { name: n, addr: base, at: None, area: Some(Area { surface: base, x: 0, y: 0, w: e.width, h: e.height }), detail: None, span: None });
+            // Name each unread plane at its own guest base.
+            let area = Some(Area { surface: base, x: 0, y: 0, w: e.width, h: e.height });
+            for (names, addr) in [(&mut upload.primary_names, base), (&mut upload.stencil_names, stencil_base.unwrap_or(base))] {
+                for name in std::mem::take(names) {
+                    io.holes.hole(Hole { name, addr, at: None, area, detail: None, span: None });
+                }
             }
-            if regions.is_empty() {
+            if upload.primary.is_empty() && upload.stencil.is_empty() {
                 continue;
             }
             if layout.msaa.is_some() {
-                let addr = self.msaa_stage(&staging)?;
-                self.msaa_store_layers(io, base, &msaaimg::fills_of(&regions, addr))?;
+                let addr = self.msaa_stage(&upload.bytes)?;
+                self.msaa_store_layers(io, base, &msaaimg::fills_of(&upload.primary, addr))?;
                 continue;
             }
             let image = e.image;
+            let image_aspects = e.aspect;
             let c = ctx();
-            let (buffer, memory, ptr) = c.host_buffer(staging.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC).map_err(|err| {
-                crate::warn!("native images: sparse remap staging {} bytes: {err}", staging.len());
+            let size = upload.bytes.len();
+            let (buffer, memory, ptr) = c.host_buffer(size as u64, vk::BufferUsageFlags::TRANSFER_SRC).map_err(|err| {
+                crate::warn!("native images: sparse remap staging {size} bytes: {err}");
                 name::IMAGE_UPLOAD
             })?;
-            unsafe { std::ptr::copy_nonoverlapping(staging.as_ptr(), ptr, staging.len()) };
-            self.hold(super::super::memstat::Kind::Upload, buffer, memory, staging.len() as u64);
-            io.rec.image_use(image, aspect, Use::TransferDst);
-            let copies: Vec<vk::BufferImageCopy> = regions.iter().map(|r| copy_of(r, aspect)).collect();
+            unsafe { std::ptr::copy_nonoverlapping(upload.bytes.as_ptr(), ptr, size) };
+            self.hold(super::super::memstat::Kind::Upload, buffer, memory, size as u64);
+            io.rec.image_use(image, image_aspects, Use::TransferDst);
+            let copies = upload.copies(aspect);
             unsafe { c.device.cmd_copy_buffer_to_image(io.rec.cmd(), buffer, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copies) };
         }
         Ok(())
+    }
+}
+
+/// Convert the parts that mapped stencil into the parts of its own layout.
+fn stencil_part(part: Part, split: bool) -> Option<Part> {
+    match (part, split) {
+        (Part::Unit(_) | Part::Tail(_), false) => Some(part),
+        (Part::Stencil(u), true) => Some(Part::Unit(u)),
+        (Part::StencilTail(t), true) => Some(Part::Tail(t)),
+        _ => None,
+    }
+}
+
+type MappedLayers = BTreeMap<u32, (u32, u32)>;
+
+fn mapped_layers(fs: &FormatSparse, levels: u32, layers: u32, mapped: impl IntoIterator<Item = Part>) -> MappedLayers {
+    let mut per_layer = MappedLayers::new();
+    for part in mapped {
+        let array = match part {
+            Part::Unit(u) => u.layer..u.layer + 1,
+            Part::Tail(_) if fs.single_miptail() => 0..layers,
+            Part::Tail(t) => t.layer..t.layer + 1,
+            Part::Stencil(_) | Part::StencilTail(_) | Part::Meta(_) => continue,
+        };
+        let (first, last) = units::part_levels(fs, levels, part);
+        for layer in array {
+            let range = per_layer.entry(layer).or_insert((first, last));
+            range.0 = range.0.min(first);
+            range.1 = range.1.max(last);
+        }
+    }
+    per_layer
+}
+
+fn stage_layers(
+    per_layer: &MappedLayers, base: u64, layout: &NativeLayout, arena: &dyn Arena, mask: &LevelMask,
+    bytes: &mut Vec<u8>, regions: &mut Vec<Region>, names: &mut BTreeSet<String>,
+) {
+    for (&layer, &(first, last)) in per_layer {
+        let (mut lo, mut hi) = (u64::MAX, 0);
+        for mip in first..=last {
+            if let Some((off, len)) = units::level_range(layout, mip) {
+                lo = lo.min(off);
+                hi = hi.max(off + len);
+            }
+        }
+        if lo < hi {
+            let view = ViewFill { lo, hi, base_level: first, last_level: last };
+            upload_layers_masked(layer, base, layer + 1, layout, Some(&view), arena, Some(mask), names, bytes, regions);
+        }
+    }
+}
+
+#[derive(Default)]
+struct RemapUpload {
+    bytes: Vec<u8>,
+    primary: Vec<Region>,
+    stencil: Vec<Region>,
+    primary_names: BTreeSet<String>,
+    stencil_names: BTreeSet<String>,
+}
+
+impl RemapUpload {
+    fn stage_stencil(
+        &mut self, guest: &StencilGuest, mapped: &[Part], primary: &MappedLayers,
+        layers: u32, arena: &dyn Arena, mask: &LevelMask,
+    ) {
+        let split = guest.split.map(|fs| {
+            mapped_layers(&fs, guest.layout.mips.len() as u32, layers, mapped.iter().filter_map(|&p| stencil_part(p, true)))
+        });
+        stage_layers(split.as_ref().unwrap_or(primary), guest.base, &guest.layout, arena, mask.stencil_mask(),
+            &mut self.bytes, &mut self.stencil, &mut self.stencil_names);
+    }
+
+    fn copies(&self, primary: vk::ImageAspectFlags) -> Vec<vk::BufferImageCopy> {
+        // Vulkan VUID-VkBufferImageCopy-aspectMask-09103: "The aspectMask member
+        // of imageSubresource must only have a single bit set".
+        self.primary.iter().map(|r| copy_of(r, primary))
+            .chain(self.stencil.iter().map(|r| copy_of(r, vk::ImageAspectFlags::STENCIL)))
+            .collect()
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpu::native_frame::images::sparse::{Tail, Unit};
+    use crate::gpu::native_frame::issue::seam::fakes::OneRun;
+
+    #[test]
+    fn depthslice6_sparse_remap_stages_split_and_shared_aspects_in_separate_regions() {
+        const BASE: u64 = 0x8_0000;
+        let depth = NativeLayout::for_game(&SurfaceDesc {
+            sw_mode: 24, format: layout_format(4), width: 64, height: 64, levels: 1, slices: 2, linear_pitch: None,
+        }).unwrap();
+        let stencil = NativeLayout::for_game(&SurfaceDesc {
+            sw_mode: 27, format: layout_format(1), width: 64, height: 64, levels: 1, slices: 2, linear_pitch: None,
+        }).unwrap();
+        let stencil_base = BASE + depth.size(2);
+        let mut bytes = 0.25f32.to_le_bytes().repeat(depth.size(2) as usize / 4);
+        bytes.extend(vec![17; stencil.slice_size as usize]);
+        bytes.extend(vec![73; stencil.slice_size as usize]);
+        let arena = OneRun { base: BASE, bytes, save_holes: Vec::new() };
+        let fs = FormatSparse {
+            granularity: [128, 128, 1], flags: vk::SparseImageFormatFlags::empty(), first_tail_lod: 1,
+            tail_size: 0, tail_offset: 0, tail_stride: 0,
+        };
+        let tail_fs = FormatSparse { first_tail_lod: 0, tail_size: 65536, tail_stride: 65536, ..fs };
+        let single = FormatSparse { flags: vk::SparseImageFormatFlags::SINGLE_MIPTAIL, ..tail_fs };
+        let u0 = Unit { layer: 0, level: 0, block: Some((0, 0)), slab: 0 };
+        let u1 = Unit { layer: 1, ..u0 };
+        let meta = Part::Meta(Tail { layer: 0 });
+        let ds = vk::ImageAspectFlags::DEPTH;
+        let st = vk::ImageAspectFlags::STENCIL;
+        for (primary_fs, split, mapped, want) in [
+            (fs, None, vec![Part::Unit(u0), meta], vec![(ds, 0), (st, 0)]),
+            (tail_fs, None, vec![Part::Tail(Tail { layer: 1 })], vec![(ds, 1), (st, 1)]),
+            (single, None, vec![Part::Tail(Tail { layer: 0 })], vec![(ds, 0), (ds, 1), (st, 0), (st, 1)]),
+            (fs, Some(fs), vec![Part::Unit(u0), Part::Stencil(u1)], vec![(ds, 0), (st, 1)]),
+            (fs, Some(fs), vec![Part::Unit(u1)], vec![(ds, 1)]),
+            (fs, Some(fs), vec![Part::Stencil(u1)], vec![(st, 1)]),
+            (fs, Some(tail_fs), vec![Part::StencilTail(Tail { layer: 1 })], vec![(st, 1)]),
+            (fs, Some(single), vec![Part::StencilTail(Tail { layer: 0 })], vec![(st, 0), (st, 1)]),
+            (fs, Some(fs), vec![meta], vec![]),
+        ] {
+            let units = mapped.iter().map(|&p| (p, Residency::Resident)).collect::<Vec<_>>();
+            let extra = units::Aspects { stencil: split.map(|fs| units::PlaneGeom {
+                aspect: st.as_raw(), fs, levels: units::LevelGeom::of(&stencil), block_mode: false,
+            }), meta: None };
+            let mask = LevelMask::of_planes(&units, 2, 1, &primary_fs, &extra);
+            let primary = mapped_layers(&primary_fs, 1, 2, mapped.iter().copied());
+            let mut upload = RemapUpload::default();
+            stage_layers(&primary, BASE, &depth, &arena, &mask, &mut upload.bytes, &mut upload.primary, &mut upload.primary_names);
+            let guest = StencilGuest { layout: stencil.clone(), base: stencil_base, split };
+            upload.stage_stencil(&guest, &mapped, &primary, 2, &arena, &mask);
+
+            let copies = upload.copies(ds);
+            assert!(upload.primary_names.is_empty() && upload.stencil_names.is_empty());
+            assert_eq!(copies.len(), want.len());
+            for (copy, (aspect, layer)) in copies.iter().zip(want) {
+                let sub = copy.image_subresource;
+                assert_eq!((sub.aspect_mask, sub.base_array_layer, sub.mip_level, sub.layer_count), (aspect, layer, 0, 1));
+                assert_eq!((copy.image_extent.width, copy.image_extent.height, copy.image_extent.depth), (64, 64, 1));
+                let start = copy.buffer_offset as usize;
+                if aspect == ds {
+                    assert!(upload.bytes[start..start + 64 * 64 * 4].chunks_exact(4).all(|v| v == 0.25f32.to_le_bytes()));
+                } else {
+                    let value = if layer == 0 { 17 } else { 73 };
+                    assert!(upload.bytes[start..start + 64 * 64].iter().all(|&v| v == value));
+                }
+            }
+        }
     }
 }

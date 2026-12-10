@@ -594,7 +594,7 @@ mod fast_clear {
 
     struct StencilSave {
         inner: OneRun,
-        records: Vec<(SavedTexels, Option<SavedStencilLayout>)>,
+        records: Vec<(SavedTexels, SavedPlaneLayouts)>,
     }
 
     impl StencilSave {
@@ -611,7 +611,7 @@ mod fast_clear {
             };
             Self {
                 inner: OneRun { base: 0, bytes: Vec::new(), save_holes: vec![(GuestRange { base: STENCIL_BASE, len: 1 }, "target_stencil".into())] },
-                records: layouts.into_iter().map(|layout| (record.clone(), layout)).collect(),
+                records: layouts.into_iter().map(|stencil| (record.clone(), SavedPlaneLayouts { stencil, ..Default::default() })).collect(),
             }
         }
     }
@@ -621,8 +621,8 @@ mod fast_clear {
         fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> { self.inner.read(r, out) }
         fn save_hole(&self, r: GuestRange) -> Option<&str> { self.inner.save_hole(r) }
         fn gpu_plane_records<'a>(&'a self, base: u64, visit: &mut dyn FnMut(&'a SavedTexels, SavedPlaneLayouts)) {
-            for (record, stencil) in self.records.iter().filter(|(t, _)| t.base == base) {
-                visit(record, SavedPlaneLayouts { stencil: *stencil, ..Default::default() });
+            for (record, proof) in self.records.iter().filter(|(t, _)| t.base == base) {
+                visit(record, *proof);
             }
         }
     }
@@ -684,6 +684,38 @@ mod fast_clear {
             let surface = images.depth_target(&mut Io { arena: &arena, rec: &mut rec, holes: &mut holes }, &regs).unwrap();
             assert!(!images.surfaces[&DEPTH_BASE].stencil_hole);
             assert_eq!(rec.read(surface.image, surface.aspect, vk::ImageAspectFlags::STENCIL, 0, (SIDE, SIDE), (SIDE * SIDE) as usize), arena.records[1].0.data);
+        }
+    }
+
+    #[test]
+    fn depthslice6_saved_consumer_uploads_depth_and_stencil_and_counts_only_used_records() {
+        let Some(_device) = device() else { return };
+        for (htile, disabled, sw_mode) in [(false, false, 24), (true, true, 27), (true, false, 24), (true, false, 27)] {
+            let regs = depthslice_stencil_regs(htile, disabled, sw_mode);
+            let mut arena = StencilSave::with_layouts([None]);
+            let legacy = SavedPlaneLayouts { allow_consumer_layout: true, ..Default::default() };
+            arena.records[0].1 = legacy;
+            let depth = SavedTexels {
+                base: DEPTH_BASE, vkformat: vk::Format::R32_SFLOAT.as_raw(),
+                data: 0.625f32.to_le_bytes().repeat((SIDE * SIDE) as usize), ..arena.records[0].0.clone()
+            };
+            arena.records.push((depth.clone(), legacy));
+            let unconsumed = COLOR_BASE;
+            arena.records.push((SavedTexels { base: unconsumed, ..depth }, legacy));
+
+            let mut rec = Rec::new();
+            let mut holes = HoleList::default();
+            let mut images = NativeImages::new();
+            images.counts.set_on(true);
+            let surface = images.depth_target(&mut Io { arena: &arena, rec: &mut rec, holes: &mut holes }, &regs).unwrap();
+            assert!(!images.surfaces.contains_key(&unconsumed));
+            assert!(images.depth_start_holes(DEPTH_BASE, (0, 1), false).is_empty());
+            assert!(images.depth_start_holes(DEPTH_BASE, (0, 1), true).is_empty());
+            assert!(images.census_names().contains(&(name::SAVED_LAYOUT_FROM_CONSUMER, 2)));
+            for (aspect, record) in [(vk::ImageAspectFlags::STENCIL, &arena.records[0].0), (vk::ImageAspectFlags::DEPTH, &arena.records[1].0)] {
+                let got = rec.read(surface.image, surface.aspect, aspect, 0, (SIDE, SIDE), record.data.len());
+                assert_eq!(got, record.data);
+            }
         }
     }
 

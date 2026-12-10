@@ -18,7 +18,8 @@ use super::issue::seam::{ImageStore, Io, Surface};
 use super::issue::barrier::VkRecorder;
 use super::reader::Reader;
 use super::regs::regdisp::{CLEAR_STATE_VALUES_UNSOURCED, class_of_addr, name_of};
-use super::regs::{CTX_BASE, CTX_DWORDS, Regs, Space, context_defaults};
+use super::regs::regvalid::console::clear_state;
+use super::regs::{CTX_BASE, CTX_DWORDS, Regs, Space};
 use std::collections::BTreeMap;
 use super::{name, Counts};
 use crate::hle::libs::agc_cmd::{DS_MAGIC, op, pop};
@@ -347,13 +348,15 @@ fn context_state_op_3_pushes_then_clears_and_pop_restores() {
     assert_eq!(census(&one), BTreeMap::from([("reg_unlisted_0x28018".to_string(), 1)]));
 }
 
-/// The register census one context clear adds (`regs::regdisp`, ctx-1070): the Agc default table is not a primary source, so the clear
-/// is named once (`clear_state_values_unsourced`), and each default the table refuses is named by its address, once per clear. The
-/// names come from the engine's own default table and classes, not from a list here.
+/// The register census one context clear adds (`regs::regdisp`, ctx-1070): the clear's values are not all from a primary source, so the clear
+/// is named once (`clear_state_values_unsourced`), and each non-zero value the clear stores (`regvalid::console::clear_state`, which replaced
+/// the old default table) to a register the disposition table refuses is named by its address, once per clear. The names come from the
+/// engine's own clear tables and classes, not from a list here.
 fn clear_census(clears: u64) -> BTreeMap<String, u64> {
     let mut want = BTreeMap::new();
     want.insert(CLEAR_STATE_VALUES_UNSOURCED.to_string(), clears);
-    for &(i, _) in context_defaults().iter().filter(|d| (d.0 as usize) < CTX_DWORDS) {
+    for &(i, _) in &clear_state().words {
+        let i = u32::from(i);
         if let Some(c) = class_of_addr(CTX_BASE + 4 * i) {
             *want.entry(name_of(c, CTX_BASE + 4 * i).to_string()).or_insert(0) += clears;
         }
@@ -361,12 +364,13 @@ fn clear_census(clears: u64) -> BTreeMap<String, u64> {
     want
 }
 
-/// A context register the census does not name a write to and the clear leaves at zero (it has no row in the Agc default table), found by the
-/// engine's own tables: the lowest index past the first 0x20 that is neither a refused class nor a default. (Index 0x10, for one, clears to
-/// 0x8000_0200.)
+/// A context register the census does not name a write to and the clear leaves at zero, found by the engine's own tables: the lowest index
+/// past the first 0x20 that is neither a refused class, nor a value the clear stores (`clear_state().words`: console and Mesa values), nor
+/// one AMD's reset value gives a non-zero value (`clear_state().reset_words`). (Index 0x10, for one, clears to 0x8000_0200.)
 fn plain_ctx_reg() -> u32 {
-    let defaults: std::collections::HashSet<u32> = context_defaults().iter().map(|d| d.0).collect();
-    (0x20..CTX_DWORDS as u32).find(|&i| !defaults.contains(&i) && class_of_addr(CTX_BASE + 4 * i).is_none()).expect("a plain context register")
+    let st = clear_state();
+    let stored: std::collections::HashSet<u32> = st.words.iter().chain(st.reset_words.iter()).map(|d| u32::from(d.0)).collect();
+    (0x20..CTX_DWORDS as u32).find(|&i| !stored.contains(&i) && class_of_addr(CTX_BASE + 4 * i).is_none()).expect("a plain context register")
 }
 
 fn census(rig: &Rig) -> BTreeMap<String, u64> {

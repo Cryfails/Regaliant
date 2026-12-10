@@ -492,6 +492,7 @@ mod tests {
             stencil_sw_mode: 0,
             samples: 1,
             msaa_storage: false,
+            locations: false,
             alias_holes: AliasHoles::default(),
         }
     }

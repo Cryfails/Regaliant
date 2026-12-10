@@ -461,6 +461,13 @@ pub trait Recorder {
     }
     /// The same for an image (the whole `aspect` of it); also moves it to the layout `u` needs.
     fn image_use(&mut self, image: vk::Image, aspect: vk::ImageAspectFlags, u: Use);
+    /// The depth image is now rendered under sample locations `locations` of `samples` fragments (`msaa::locations_to_set`; None: not under any): the
+    /// recorder gives them to the layout transitions of the image (VkSampleLocationsInfoEXT in the pNext of its image memory barriers, Vulkan
+    /// VK_EXT_sample_locations: for a depth image made with `SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT` the structure says "the set of sample locations an
+    /// image subresource has been last rendered with"), and a change of locations is a transition of the image from UNDEFINED with the new ones
+    /// (the contents were made under the old, as the game clears before it renders under new ones). Called before `image_use` of the image. Nothing by default
+    /// and never for a one-sample draw.
+    fn image_locations(&mut self, _image: vk::Image, _aspect: vk::ImageAspectFlags, _samples: u32, _locations: Option<(bool, [u8; 32])>) {}
     /// CP ops at their packet: WRITE_DATA and labels (words), COPY_DATA and DMA_DATA (copy), DMA fills (fill).
     fn cp_write(&mut self, dst: BufRef, words: &[u32]) -> Result<(), &'static str>;
     fn cp_copy(&mut self, src: BufRef, dst: BufRef) -> Result<(), &'static str>;
@@ -1528,6 +1535,9 @@ pub trait ImageStore {
     fn color_target(&mut self, io: &mut Io<'_>, regs: &Regs, slot: u32) -> Result<Surface, &'static str>;
     /// The depth (and stencil) target from the DB registers.
     fn depth_target(&mut self, io: &mut Io<'_>, regs: &Regs) -> Result<Surface, &'static str>;
+    /// The next `depth_target` is for a draw rendered under sample locations (`msaa::locations_to_set`): its multisampled depth image is one that can be
+    /// (`SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT`), made again once if it was made without. Nothing by default; never asked for a one-sample draw.
+    fn depth_locations(&mut self) {}
     /// A sampler from the 4 S# dwords (the `rres_sampler.rs` decode); refusals by its names.
     fn sampler(&mut self, ssharp: &[u32; 4]) -> Result<vk::Sampler, &'static str>;
     /// A sampler for a draw that proved how every instruction uses it. The default ignores the proof.

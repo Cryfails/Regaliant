@@ -23,8 +23,10 @@ use super::targets::{ctx, refusal as tr};
 
 /// Refusal names of the multisample state (stable: holes-<i>.txt is matched by them).
 pub mod refusal {
-    /// PA_SC_AA_CONFIG.MSAA_NUM_SAMPLES (bits 2:0, the log2 of the count) of 4 or more: 16 samples and the values the register database does not
-    /// name have no `MsaaLayout` and no multisampled image (`images::msaaimg`: 2, 4 and 8 samples).
+    /// PA_SC_AA_CONFIG.MSAA_NUM_SAMPLES (bits 2:0, the log2 of the count) of 5 or more: the register database names no count above 16 samples (log2 4).
+    /// 16 samples is a coverage count of the rasterizer (radeonsi `si_emit_msaa_config`: "S: Coverage samples (up to 16x)", colour fragments and Z
+    /// samples "up to 8x"), so a draw that has a colour or depth attachment at 16 samples is EQAA (`target_eqaa_unmodeled`, or
+    /// `msaa_target_samples_differ` for the 2-bit DB_Z_INFO.NUM_SAMPLES); a draw with no attachment is a 16-sample draw (`Raster::samples` 16).
     pub const SAMPLES_UNSUPPORTED: &str = "msaa_unsupported";
     /// A written colour slot's CB_COLORn_ATTRIB NUM_SAMPLES and NUM_FRAGMENTS (the log2 of each), or the bound depth plane's DB_Z_INFO.NUM_SAMPLES,
     /// is not the rasterization count: Vulkan requires the sample count of every attachment to be the rasterization sample count (VUID-vkCmdDraw-
@@ -52,45 +54,58 @@ pub mod refusal {
     /// DB_EQAA.PS_ITER_SAMPLES (6:4) and PA_SC_MODE_CNTL_1.PS_ITER_SAMPLE (bit 16) disagree, or the iterated count is above the sample count: no
     /// RADV or radeonsi state writes that pair.
     pub const PS_ITER_INCONSISTENT: &str = "msaa_ps_iter_inconsistent";
-    /// The pixel stage runs more than once for a pixel (PS_ITER_SAMPLES above 0). Vulkan has sample shading for it, and with shader objects (the
-    /// device here) it is not a state: "If a fragment shader entry point's interface includes an input variable decorated with SampleId, Sample
-    /// Shading is considered enabled with a minSampleShading value of 1.0" (Vulkan, interfaces, SampleId; likewise SamplePosition). The
-    /// translation gives the stage no such input (its sample-id VGPR is filled with zero, `stagedecode` `src::ADDR`), so the iteration has no
-    /// native form yet.
+    /// The pixel stage runs for some but not every sample of a pixel (DB_EQAA.PS_ITER_SAMPLES above 0 and below the sample count): RADV writes it
+    /// for a Vulkan `minSampleShading` below 1 (`radv_get_ps_iter_samples`: the next power of two of `ceil(minSampleShading * samples)`). With shader
+    /// objects (the device here) sample shading is not a state but a property of the program: "If a fragment shader entry point's interface
+    /// includes an input variable decorated with SampleId, Sample Shading is considered enabled with a minSampleShading value of 1.0" (Vulkan,
+    /// interfaces, SamplePosition; likewise SampleId), so only the full rate (`Raster::per_sample`) has a native form; an iteration count below the
+    /// sample count stays this refusal.
     pub const PS_SAMPLE_RATE: &str = "ps_sample_rate_unmodeled";
+    /// A multisampled draw with more than one pixel of differing custom locations at 16 samples (a 2x2 grid is 64 locations; the deferred
+    /// `ShaderState::SampleLocations` holds 32): refused by name, the 1x1 grid of 16 samples is a state.
+    pub const LOCATIONS_GRID_16: &str = "msaa_locations_grid_16";
     /// PA_SC_CENTROID_PRIORITY_0 and _1 are not the priorities RADV derives from the sample locations (`radv_compute_centroid_priority`).
     pub const CENTROID_PRIORITY: &str = "msaa_centroid_priority_differs";
-    /// A multisampled draw whose sample locations are not the Vulkan standard ones, with a depth or stencil plane bound: a depth image used with
-    /// custom sample locations is made with VK_IMAGE_CREATE_SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT and its layout transitions carry the
-    /// locations (Vulkan, VkImageCreateInfo and VkSampleLocationsInfoEXT), which the image lane's depth images and barriers do not.
-    pub const LOCATIONS_WITH_DEPTH: &str = "msaa_custom_locations_with_depth";
     /// A CB RESOLVE draw (CB_COLOR_CONTROL.MODE 3) whose registers are not the one form radeonsi's `si_do_CB_resolve` writes: slot 0 the source with
     /// more than one sample, slot 1 the one-sample destination, both written surfaces of one format and size in a single layer, the full channel
     /// mask on slot 1, no blend, no depth or stencil plane.
     pub const RESOLVE_FORM: &str = "msaa_resolve_form_unmodeled";
-    /// A CB RESOLVE of an integer format: Vulkan resolves an integer colour attachment only by taking sample 0 (VkResolveModeFlagBits: AVERAGE is
-    /// for non-integer formats), and the card's resolve of one is not that.
-    pub const RESOLVE_INTEGER: &str = "msaa_resolve_integer_unproven";
 }
 
-/// The two surfaces of a CB RESOLVE draw: `source` (slot 0, `1 << log2` samples) is averaged into `dest` (slot 1, one sample).
+/// The two surfaces of a CB RESOLVE draw: `source` (slot 0, `1 << log2` samples) is resolved into `dest` (slot 1, one sample) by `mode`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ResolvePair {
     pub source: super::targets::ColorTarget,
     pub dest: super::targets::ColorTarget,
     pub samples: u32,
+    /// Vulkan's resolve mode of the pair (`resolve_mode`): AVERAGE for a format that is not an integer, SAMPLE_ZERO for one that is.
+    pub mode: ash::vk::ResolveModeFlags,
 }
 
-/// The samples of the rasterizer and where they are. `samples` is 1, 2, 4 or 8.
+/// The Vulkan resolve mode of a colour format. Vulkan (VkResolveModeFlagBits, `VkRenderingAttachmentInfo::resolveMode`): a colour attachment of an
+/// integer format resolves only by `SAMPLE_ZERO` ("AVERAGE" is for the formats that are not integers: VUID-VkRenderingAttachmentInfo-imageView-06129
+/// and the resolve mode rules), every other colour format by `AVERAGE`, which is what the card's CB resolve computes for them. The game's resolve of
+/// an integer surface has no AMD text that defines the hardware's own result (radeonsi's `si_msaa_resolve_blit_via_CB` never asks CB_RESOLVE for a
+/// pure integer format), so the one resolve Vulkan defines for integers is the best-evidence reading (named in the rule, not a guess at the card).
+/// No device report decides it: Vulkan has no query for colour resolve modes, the format's own colour-attachment feature (the image lane's
+/// `msaaimg::shape`, which the multisampled image already needed) is the device's say.
+pub fn resolve_mode(integer: bool) -> ash::vk::ResolveModeFlags {
+    if integer { ash::vk::ResolveModeFlags::SAMPLE_ZERO } else { ash::vk::ResolveModeFlags::AVERAGE }
+}
+
+/// The samples of the rasterizer and where they are. `samples` is 1, 2, 4, 8 or 16 (16 only without an attachment).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Raster {
     pub samples: u32,
     pub locations: Locations,
+    /// The pixel stage runs once for every sample of a pixel (DB_EQAA.PS_ITER_SAMPLES the log2 of the count, PA_SC_MODE_CNTL_1.PS_ITER_SAMPLE set):
+    /// sample shading at the full rate, which a shader-object pixel stage has by reading SampleId (the stage's `Spec::sample_mode`).
+    pub per_sample: bool,
 }
 
 impl Raster {
     /// One sample per pixel: what every draw of the saved frames has.
-    pub const ONE: Raster = Raster { samples: 1, locations: Locations::Standard };
+    pub const ONE: Raster = Raster { samples: 1, locations: Locations::Standard, per_sample: false };
 }
 
 impl Default for Raster {
@@ -105,7 +120,8 @@ pub enum Locations {
     /// The Vulkan standard locations of the sample count (`standard`), which `VkPhysicalDeviceLimits::standardSampleLocations` says the device uses.
     Standard,
     /// Locations of the game's own (VK_EXT_sample_locations): `packed[8 * pixel + sample]` holds the hardware's signed 4-bit x (low nibble) and y
-    /// (high nibble), in sixteenths of a pixel from its centre, of each sample of pixel X0Y0, X1Y0, X0Y1, X1Y1 (a grid of 1x1 holds only pixel 0).
+    /// (high nibble), in sixteenths of a pixel from its centre, of each sample of pixel X0Y0, X1Y0, X0Y1, X1Y1 (a grid of 1x1 holds only pixel 0, whose
+    /// entries are `packed[..samples]`: 16 samples fill 16 entries and have no 2x2 grid, `msaa_locations_grid_16`).
     Custom { grid2: bool, packed: [u8; 32] },
 }
 
@@ -115,12 +131,51 @@ pub enum Locations {
 const STANDARD_2: [(f32, f32); 2] = [(0.75, 0.75), (0.25, 0.25)];
 const STANDARD_4: [(f32, f32); 4] = [(0.375, 0.125), (0.875, 0.375), (0.125, 0.625), (0.625, 0.875)];
 const STANDARD_8: [(f32, f32); 8] = [(0.5625, 0.3125), (0.4375, 0.6875), (0.8125, 0.5625), (0.3125, 0.1875), (0.1875, 0.8125), (0.0625, 0.4375), (0.6875, 0.9375), (0.9375, 0.0625)];
+/// 16 samples (the same table, `VK_SAMPLE_COUNT_16_BIT`): (0.5625, 0.5625) (0.4375, 0.3125) (0.3125, 0.625) (0.75, 0.4375) (0.1875, 0.375) (0.625, 0.8125)
+/// (0.8125, 0.6875) (0.6875, 0.1875) (0.375, 0.875) (0.5, 0.0625) (0.25, 0.125) (0.125, 0.75) (0.0, 0.5) (0.9375, 0.25) (0.875, 0.9375) (0.0625, 0.0).
+const STANDARD_16: [(f32, f32); 16] = [
+    (0.5625, 0.5625), (0.4375, 0.3125), (0.3125, 0.625), (0.75, 0.4375), (0.1875, 0.375), (0.625, 0.8125), (0.8125, 0.6875), (0.6875, 0.1875),
+    (0.375, 0.875), (0.5, 0.0625), (0.25, 0.125), (0.125, 0.75), (0.0, 0.5), (0.9375, 0.25), (0.875, 0.9375), (0.0625, 0.0),
+];
 
 /// The Vulkan location of a hardware nibble pair (signed sixteenths of a pixel from the centre): `0.5 + v / 16`, the inverse of RADV's
 /// `radv_convert_user_sample_locs` (`floorf((user - 0.5) * 16)`, clamped to -8..7), exact for every nibble.
 pub fn vulkan_location(nibble: u8) -> (f32, f32) {
     let s = |v: u8| f32::from(((v & 0xF) as i8) << 4 >> 4) / 16.0 + 0.5;
     (s(nibble), s(nibble >> 4))
+}
+
+/// The locations to set as VK_EXT_sample_locations state for a draw of `samples` fragments, None for none: the game's own, or, on a device whose standard
+/// locations are not the Vulkan table's (`standardSampleLocations` false), the table itself. One sample: never. The one rule of the draw's state
+/// (`emit::State`) and of the depth image's layout transitions (`depth_locations`).
+pub fn locations_to_set(samples: u32, locations: &Locations, standard_device: bool) -> Option<(bool, [u8; 32])> {
+    if samples <= 1 {
+        return None;
+    }
+    match locations {
+        Locations::Custom { grid2, packed } => Some((*grid2, *packed)),
+        Locations::Standard if !standard_device => {
+            let mut packed = [0u8; 32];
+            packed[..16].copy_from_slice(&standard(samples)?);
+            Some((false, packed))
+        }
+        Locations::Standard => None,
+    }
+}
+
+/// The Vulkan form of `locations_to_set`'s words: the location of sample `k` of the pixel at (x, y) of the grid is entry `(x + y * width) * samples + k`
+/// (VkSampleLocationsInfoEXT; RADV `radv_convert_user_sample_locs`), the pixels in hardware order X0Y0, X1Y0, X0Y1, X1Y1; and the count of entries.
+pub fn vulkan_locations(samples: u32, grid2: bool, packed: &[u8; 32]) -> ([ash::vk::SampleLocationEXT; 32], usize) {
+    let per = samples as usize;
+    let pixels = if grid2 { 4 } else { 1 };
+    let mut locs = [ash::vk::SampleLocationEXT { x: 0.0, y: 0.0 }; 32];
+    for p in 0..pixels {
+        for k in 0..per {
+            let (x, y) = vulkan_location(packed[8 * p + k]);
+            locs[p * per + k] = ash::vk::SampleLocationEXT { x, y };
+        }
+    }
+    (locs, pixels * per)
 }
 
 /// The hardware nibble of a Vulkan standard location: RADV's `floorf((u - 0.5) * 16)`, which is exact for the table's multiples of 1/16.
@@ -130,12 +185,13 @@ fn nibble_of(u: (f32, f32)) -> u8 {
 }
 
 /// The standard locations of `samples` as hardware nibbles (the pair of each sample), None for a count with no standard locations here.
-pub fn standard(samples: u32) -> Option<[u8; 8]> {
-    let mut out = [0u8; 8];
+pub fn standard(samples: u32) -> Option<[u8; 16]> {
+    let mut out = [0u8; 16];
     let table: &[(f32, f32)] = match samples {
         2 => &STANDARD_2,
         4 => &STANDARD_4,
         8 => &STANDARD_8,
+        16 => &STANDARD_16,
         _ => return None,
     };
     for (o, &u) in out.iter_mut().zip(table) {
@@ -144,11 +200,11 @@ pub fn standard(samples: u32) -> Option<[u8; 8]> {
     Some(out)
 }
 
-/// PA_SC_AA_CONFIG (0x28BE0) MSAA_NUM_SAMPLES, bits 2:0, the log2 of the rasterizer's sample count: 0 to 3 (one to eight samples), else
+/// PA_SC_AA_CONFIG (0x28BE0) MSAA_NUM_SAMPLES, bits 2:0, the log2 of the rasterizer's sample count: 0 to 4 (one to sixteen samples), else
 /// `msaa_unsupported`. The one read a single-sample draw makes here.
 pub fn log2_samples(regs: &Regs) -> Result<u32, &'static str> {
     match ctx(regs, 0x28BE0) & 7 {
-        l @ 0..=3 => Ok(l),
+        l @ 0..=4 => Ok(l),
         _ => Err(refusal::SAMPLES_UNSUPPORTED),
     }
 }
@@ -207,28 +263,29 @@ pub fn eqaa_multi(word: u32, log2: u32, log2_anchor: u32) -> Result<u32, &'stati
 const AA_CONFIG_NAMED: u32 = 7 | 1 << 4 | 0xF << 13 | 7 << 20 | 3 << 24 | 3 << 26 | 1 << 28 | 1 << 29;
 
 /// The four pixels' sample locations as the registers hold them: PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y0_0 (0x28BF8), X1Y0_0 (0x28C08), X0Y1_0 (0x28C18),
-/// X1Y1_0 (0x28C28), each followed by its _1 word (samples 4 to 7); sample `k` is in word `k / 4`, x at bits `8 * (k % 4)` +3:0 and y at +7:4
-/// (RADV `radv_compute_sample_locs_pixel`), signed. The nibble pair of sample `k` of pixel `p` is `packed[8 * p + k]`.
-fn read_locations(regs: &Regs, samples: u32) -> [u8; 32] {
-    let mut out = [0u8; 32];
+/// X1Y1_0 (0x28C28), each followed by its _1 to _3 words (samples 4 to 15, the registers are 0x10 bytes apart); sample `k` is in word `k / 4`, x at bits
+/// `8 * (k % 4)` +3:0 and y at +7:4 (RADV `radv_compute_sample_locs_pixel`), signed. The nibble pair of sample `k` of pixel `p` is `out[p][k]`.
+fn read_locations(regs: &Regs, samples: u32) -> [[u8; 16]; 4] {
+    let mut out = [[0u8; 16]; 4];
     for (p, base) in [0x28BF8u32, 0x28C08, 0x28C18, 0x28C28].into_iter().enumerate() {
         for w in 0..samples.div_ceil(4) {
             let word = ctx(regs, base + 4 * w);
             for k in 0..4u32.min(samples - 4 * w) {
-                out[8 * p + (4 * w + k) as usize] = (word >> (8 * k)) as u8;
+                out[p][(4 * w + k) as usize] = (word >> (8 * k)) as u8;
             }
         }
     }
     out
 }
 
-/// RADV's PA_SC_CENTROID_PRIORITY_0 and _1 (`radv_compute_centroid_priority`) of pixel X0Y0's locations: each sample's distance from the centre
-/// (squared, in sixteenths), then for rank `i` the not yet ranked sample of least distance (the first of equals), the priorities of the eight
-/// 4-bit entries repeating the ranks modulo the sample count, and the 32 bits repeated in both words.
-pub fn centroid_priority(locs: &[u8; 8], samples: u32) -> u64 {
+/// RADV's PA_SC_CENTROID_PRIORITY_0 and _1 (`radv_compute_centroid_priority`, written for any count: `alloca(num_samples * ...)`) of pixel X0Y0's
+/// locations: each sample's distance from the centre (squared, in sixteenths), then for rank `i` the not yet ranked sample of least distance (the
+/// first of equals), the priorities of the eight 4-bit entries repeating the ranks modulo the sample count (`centroid_priorities[i & sample_mask]`,
+/// so 16 samples keep the first eight ranks), and the 32 bits repeated in both words. `locs` holds at least `samples` entries.
+pub fn centroid_priority(locs: &[u8], samples: u32) -> u64 {
     let s = |v: u8| i32::from(((v & 0xF) as i8) << 4 >> 4);
     let mut dist: Vec<u32> = locs[..samples as usize].iter().map(|&v| (s(v) * s(v) + s(v >> 4) * s(v >> 4)) as u32).collect();
-    let mut ranks = [0u32; 8];
+    let mut ranks = [0u32; 16];
     for r in ranks.iter_mut().take(samples as usize) {
         let mut min = 0;
         for j in 1..dist.len() {
@@ -271,42 +328,67 @@ pub fn decide(regs: &Regs, log2: u32, depth: bool, z_log2: u32) -> Result<Raster
     let anchor = if depth || z_log2 != 0 { z_log2.max(log2) } else { log2 };
     let ps_iter = eqaa_multi(ctx(regs, 0x28804), log2, anchor)?;
     let iter_bit = ctx(regs, 0x28A4C) & (1 << 16) != 0;
+    // RADV `radv_emit_rast_samples_state`: PS_ITER_SAMPLE is set exactly when the iteration count is above one (`ps_iter_samples > 1`), and
+    // DB_EQAA.PS_ITER_SAMPLES is its log2 (`radv_emit_rasterization_samples`).
     if iter_bit != (ps_iter > 0) || ps_iter > log2 {
         return Err(refusal::PS_ITER_INCONSISTENT);
     }
-    if ps_iter > 0 {
+    // Each pixel is shaded once for every sample (ps_iter is the sample count), or once; a count between is `minSampleShading` below 1.
+    if ps_iter > 0 && ps_iter != log2 {
         return Err(refusal::PS_SAMPLE_RATE);
     }
+    let per_sample = ps_iter > 0;
     // Sample locations of the four pixels of a quad, then what depends on them.
     let packed = read_locations(regs, samples);
     let std = standard(samples).ok_or(refusal::SAMPLES_UNSUPPORTED)?;
-    let is_std = (0..4).all(|p| packed[8 * p..8 * p + samples as usize] == std[..samples as usize]);
-    let max_dist = (0..4)
-        .flat_map(|p| packed[8 * p..8 * p + samples as usize].iter().copied())
+    let n = samples as usize;
+    let is_std = packed.iter().all(|p| p[..n] == std[..n]);
+    let max_dist = packed
+        .iter()
+        .flat_map(|p| p[..n].iter().copied())
         .map(|v| i32::from(((v & 0xF) as i8) << 4 >> 4).abs().max(i32::from(((v >> 4) as i8) << 4 >> 4).abs()))
         .max()
         .unwrap_or(0) as u32;
     if (aa >> 13) & 0xF != max_dist {
         return Err(refusal::MAX_SAMPLE_DIST);
     }
-    let mut first = [0u8; 8];
-    first.copy_from_slice(&packed[..8]);
-    let want = centroid_priority(&first, samples);
+    let want = centroid_priority(&packed[0], samples);
     if (u64::from(ctx(regs, 0x28BD8)) << 32 | u64::from(ctx(regs, 0x28BD4))) != want {
         return Err(refusal::CENTROID_PRIORITY);
     }
     let locations = if is_std {
         Locations::Standard
     } else {
-        if depth {
-            return Err(refusal::LOCATIONS_WITH_DEPTH);
+        let grid2 = packed[1..].iter().any(|p| p[..n] != packed[0][..n]);
+        if grid2 && samples == 16 {
+            return Err(refusal::LOCATIONS_GRID_16);
         }
-        let grid2 = (1..4).any(|p| packed[8 * p..8 * p + 8] != packed[..8]);
         let mut out = [0u8; 32];
-        out[..if grid2 { 32 } else { 8 }].copy_from_slice(&packed[..if grid2 { 32 } else { 8 }]);
+        if grid2 {
+            for (p, locs) in packed.iter().enumerate() {
+                out[8 * p..8 * p + n].copy_from_slice(&locs[..n]);
+            }
+        } else {
+            out[..n].copy_from_slice(&packed[0][..n]);
+        }
         Locations::Custom { grid2, packed: out }
     };
-    Ok(Raster { samples, locations })
+    Ok(Raster { samples, locations, per_sample })
+}
+
+/// How the pixel stage of a draw meets the samples (`rdna::translate::SampleMode`), from the same words `decide` reads and the layout word of the stage
+/// (SPI_PS_INPUT_ADDR): one sample (or a rasterizer count the decode refuses): `Single`; DB_EQAA.PS_ITER_SAMPLES above zero (RADV
+/// `radv_emit_rasterization_samples`: the log2 of the iteration count, which is the sample count here, `decide`): `PerSample`; else `Multi` when the layout
+/// has the SAMPLE_COVERAGE VGPR (bit 14, ISA section on PS input VGPRs), and `Single` when it has not (the stage's translation does not depend on
+/// the sample count then, so it is the same stage as the one-sample draw's). Pure; two register reads and a bit test, nothing for a one-sample draw.
+pub fn pixel_mode(regs: &Regs, ps_input_addr: u32) -> rdna::translate::SampleMode {
+    use rdna::translate::SampleMode;
+    match log2_samples(regs) {
+        Ok(0) | Err(_) => SampleMode::Single,
+        Ok(_) if (ctx(regs, 0x28804) >> 4) & 7 != 0 => SampleMode::PerSample,
+        Ok(_) if ps_input_addr & (1 << 14) != 0 => SampleMode::Multi,
+        Ok(_) => SampleMode::Single,
+    }
 }
 
 /// The registers RADV writes for a multisample state of `1 << l` samples at the standard locations (`radv_emit_rasterization_samples` and
@@ -337,6 +419,32 @@ pub(in crate::gpu) fn radv_words(r: &mut Regs, l: u32) {
     set(0x28BD8, (cp >> 32) as u32);
 }
 
+/// RADV's words for a state with the locations `per_pixel(p)` for pixel `p` (the made-up game locations of the tests): the four pixels' location
+/// words, MAX_SAMPLE_DIST of the largest of them and the centroid priorities of pixel X0Y0's, on top of `radv_words(r, l)`.
+#[cfg(test)]
+pub(in crate::gpu) fn custom_words(r: &mut Regs, l: u32, per_pixel: &dyn Fn(usize) -> [u8; 16]) {
+    use super::regs::Space;
+    radv_words(r, l);
+    let samples = 1usize << l;
+    let mut set = |a: u32, v: u32| r.set(Space::Ctx, (a - 0x28000) / 4, v);
+    for (p, base) in [0x28BF8u32, 0x28C08, 0x28C18, 0x28C28].into_iter().enumerate() {
+        let locs = per_pixel(p);
+        for w in 0..samples.div_ceil(4) {
+            let mut word = 0u32;
+            for k in 0..4.min(samples - 4 * w) {
+                word |= u32::from(locs[4 * w + k]) << (8 * k);
+            }
+            set(base + 4 * w as u32, word);
+        }
+    }
+    let nib = |v: u8| i32::from(((v & 0xF) as i8) << 4 >> 4).abs();
+    let md = (0..4).flat_map(|p| per_pixel(p)[..samples].to_vec()).map(|v| nib(v).max(nib(v >> 4))).max().unwrap() as u32;
+    set(0x28BE0, l | l << 20 | md << 13 | 1 << 29);
+    let cp = centroid_priority(&per_pixel(0), samples as u32);
+    set(0x28BD4, cp as u32);
+    set(0x28BD8, (cp >> 32) as u32);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -360,9 +468,13 @@ mod tests {
         assert_eq!(standard(4).unwrap()[..4], [0xAE, 0xE6, 0x2A, 0x62]);
         assert_eq!(standard(1), None);
         assert_eq!(standard(3), None);
-        assert_eq!(standard(16), None);
+        assert_eq!(standard(32), None);
+        // 16 samples: (0.5625, 0.5625) is (+1, +1); (0.0, 0.5) is (-8, 0); (0.0625, 0.0) is (-7, -8).
+        assert_eq!(standard(16).unwrap()[0], 0x11);
+        assert_eq!(standard(16).unwrap()[12], 0x08);
+        assert_eq!(standard(16).unwrap()[15], 0x89);
         // Every standard location is a multiple of a sixteenth: the nibble round trips to the Vulkan value.
-        for (n, table) in [(2usize, &STANDARD_2[..]), (4, &STANDARD_4[..]), (8, &STANDARD_8[..])] {
+        for (n, table) in [(2usize, &STANDARD_2[..]), (4, &STANDARD_4[..]), (8, &STANDARD_8[..]), (16, &STANDARD_16[..])] {
             let s = standard(n as u32).unwrap();
             for (i, &u) in table.iter().enumerate() {
                 assert_eq!(vulkan_location(s[i]), u, "{n} samples, sample {i}");
@@ -371,13 +483,13 @@ mod tests {
     }
 
     #[test]
-    fn the_rasterizer_count_is_the_log2_field_up_to_eight_samples() {
-        for l in 0..=3 {
+    fn the_rasterizer_count_is_the_log2_field_up_to_sixteen_samples() {
+        for l in 0..=4 {
             let mut r = Regs::new();
             set(&mut r, 0x28BE0, l | 0xFFFF_FFF8);
             assert_eq!(log2_samples(&r), Ok(l));
         }
-        for l in 4..=7 {
+        for l in 5..=7 {
             let mut r = Regs::new();
             set(&mut r, 0x28BE0, l);
             assert_eq!(log2_samples(&r), Err(refusal::SAMPLES_UNSUPPORTED), "{l}");
@@ -386,7 +498,7 @@ mod tests {
 
     #[test]
     fn slots_and_planes_must_hold_the_rasterizers_count() {
-        for log2 in 0..=3u32 {
+        for log2 in 0..=4u32 {
             for ns in 0..8u32 {
                 for nf in 0..4u32 {
                     let attrib = ns << 12 | nf << 15;
@@ -394,6 +506,7 @@ mod tests {
                     assert_eq!(slot_samples(attrib, log2), want, "log2 {log2} samples {ns} fragments {nf}");
                 }
             }
+            // (16 samples have no DB_Z_INFO.NUM_SAMPLES: the 2-bit field ends at 8, so a plane is never the 16-sample rasterizer's.)
             for z in 0..4u32 {
                 assert_eq!(plane_samples(z << 2 | 0xFFFF_FFF3, log2), if z == log2 { Ok(()) } else { Err(refusal::TARGET_SAMPLES_DIFFER) });
             }
@@ -420,19 +533,23 @@ mod tests {
     }
 
     #[test]
-    fn radvs_words_for_two_four_and_eight_samples_are_standard_samples() {
-        for l in 1..=3u32 {
+    fn radvs_words_for_two_four_eight_and_sixteen_samples_are_standard_samples() {
+        for l in 1..=4u32 {
             let r = radv(l);
-            assert_eq!(decide(&r, l, true, l), Ok(Raster { samples: 1 << l, locations: Locations::Standard }), "{} samples", 1 << l);
+            let ok = Raster { samples: 1 << l, locations: Locations::Standard, per_sample: false };
+            // (A depth plane has at most 8 samples, `plane_samples`: the 16-sample draw is decided with none.)
+            if l < 4 {
+                assert_eq!(decide(&r, l, true, l), Ok(ok), "{} samples", 1 << l);
+            }
             // The same without a depth plane.
-            assert_eq!(decide(&r, l, false, 0), Ok(Raster { samples: 1 << l, locations: Locations::Standard }));
+            assert_eq!(decide(&r, l, false, 0), Ok(ok));
         }
     }
 
     #[test]
     fn every_value_of_each_multisample_field_is_a_value_or_a_named_refusal() {
-        for l in 1..=3u32 {
-            let ok = Raster { samples: 1 << l, locations: Locations::Standard };
+        for l in 1..=4u32 {
+            let ok = Raster { samples: 1 << l, locations: Locations::Standard, per_sample: false };
             // PA_SC_MODE_CNTL_0.MSAA_ENABLE
             let mut r = radv(l);
             set(&mut r, 0x28A48, 0);
@@ -501,16 +618,28 @@ mod tests {
     }
 
     #[test]
-    fn the_pixel_stage_that_runs_for_each_sample_has_no_native_form_yet_and_is_named() {
-        for l in 1..=3u32 {
+    fn the_pixel_stage_that_runs_for_every_sample_is_sample_shading_and_a_count_between_is_named() {
+        for l in 1..=4u32 {
             // Iterating at every power of two up to the count: the PS_ITER_SAMPLE bit follows the field, as RADV writes them.
             for it in 0..8u32 {
                 let mut r = radv(l);
                 let w = ctx(&r, 0x28804) & !(7 << 4) | it << 4;
                 set(&mut r, 0x28804, w);
                 set(&mut r, 0x28A4C, if it > 0 { 1 << 16 } else { 0 });
-                let want = if it > l { Err(refusal::PS_ITER_INCONSISTENT) } else if it > 0 { Err(refusal::PS_SAMPLE_RATE) } else { Ok(()) };
-                assert_eq!(decide(&r, l, false, 0).map(|_| ()), want, "log2 {l} iterations {it}");
+                let want = if it > l {
+                    Err(refusal::PS_ITER_INCONSISTENT)
+                } else if it == l {
+                    Ok(true)
+                } else if it > 0 {
+                    Err(refusal::PS_SAMPLE_RATE)
+                } else {
+                    Ok(false)
+                };
+                assert_eq!(decide(&r, l, false, 0).map(|r| r.per_sample), want, "log2 {l} iterations {it}");
+                // Nothing else of the draw changes with the rate.
+                if let Ok(r) = decide(&r, l, false, 0) {
+                    assert_eq!((r.samples, r.locations), (1 << l, Locations::Standard));
+                }
                 // The bit alone, or the field alone: inconsistent.
                 let mut r = radv(l);
                 set(&mut r, 0x28A4C, 1 << 16);
@@ -521,32 +650,16 @@ mod tests {
 
     #[test]
     fn locations_that_are_not_the_standard_ones_are_custom_with_their_grid() {
-        for l in 1..=3u32 {
+        for l in 1..=4u32 {
             let samples = 1usize << l;
             // All four pixels the same, not the standard ones: a 1x1 grid. Sample k at (k - 4, 3 - k), clamped to the nibble.
-            let mut locs = [0u8; 8];
+            let mut locs = [0u8; 16];
             for k in 0..samples {
                 locs[k] = ((k as i32 - 4) as u8 & 0xF) | (((3 - k as i32) as u8 & 0xF) << 4);
             }
-            let build = |per_pixel: &dyn Fn(usize) -> [u8; 8]| {
-                let mut r = radv(l);
-                for (p, base) in [0x28BF8u32, 0x28C08, 0x28C18, 0x28C28].into_iter().enumerate() {
-                    let locs = per_pixel(p);
-                    for w in 0..samples.div_ceil(4) {
-                        let mut word = 0u32;
-                        for k in 0..4.min(samples - 4 * w) {
-                            word |= u32::from(locs[4 * w + k]) << (8 * k);
-                        }
-                        set(&mut r, base + 4 * w as u32, word);
-                    }
-                }
-                let md = (0..4).flat_map(|p| per_pixel(p)[..samples].to_vec()).map(|v| i32::from(((v & 0xF) as i8) << 4 >> 4).abs().max(i32::from(((v >> 4) as i8) << 4 >> 4).abs())).max().unwrap() as u32;
-                let w = ctx(&r, 0x28BE0) & !(0xF << 13) | md << 13;
-                set(&mut r, 0x28BE0, w);
-                let first = per_pixel(0);
-                let cp = centroid_priority(&first, samples as u32);
-                set(&mut r, 0x28BD4, cp as u32);
-                set(&mut r, 0x28BD8, (cp >> 32) as u32);
+            let build = |per_pixel: &dyn Fn(usize) -> [u8; 16]| {
+                let mut r = Regs::new();
+                custom_words(&mut r, l, per_pixel);
                 r
             };
             let r = build(&|_| locs);
@@ -554,18 +667,26 @@ mod tests {
             let Locations::Custom { grid2, packed } = got.locations else { panic!("custom") };
             assert!(!grid2);
             assert_eq!(&packed[..samples], &locs[..samples]);
-            assert_eq!(&packed[8..], &[0u8; 24]);
-            // With a depth plane bound the custom locations are refused by name.
-            assert_eq!(decide(&r, l, true, l), Err(refusal::LOCATIONS_WITH_DEPTH));
-            // Pixel X1Y1 different: a 2x2 grid with the four pixels.
+            assert!(packed[samples..].iter().all(|&b| b == 0));
+            // With a depth plane bound the custom locations are the draw's as well (the depth image is the image lane's: made for them).
+            if l < 4 {
+                assert_eq!(decide(&r, l, true, l).unwrap().locations, got.locations);
+            }
+            // Pixel X1Y1 different: a 2x2 grid with the four pixels (16 samples: 64 locations, named).
             let r = build(&|p| if p == 3 { let mut o = locs; o[0] ^= 0x11; o } else { locs });
-            let Locations::Custom { grid2, packed } = decide(&r, l, false, 0).unwrap().locations else { panic!("custom") };
-            assert!(grid2);
-            assert_eq!(packed[24] , locs[0] ^ 0x11);
+            if l < 4 {
+                let Locations::Custom { grid2, packed } = decide(&r, l, false, 0).unwrap().locations else { panic!("custom") };
+                assert!(grid2);
+                assert_eq!(packed[24], locs[0] ^ 0x11);
+            } else {
+                assert_eq!(decide(&r, l, false, 0), Err(refusal::LOCATIONS_GRID_16));
+            }
             // The standard locations in pixel 0 and a different pixel 3: custom as well (every pixel must be standard).
             let std = standard(samples as u32).unwrap();
             let r = build(&|p| if p == 3 { let mut o = std; o[0] ^= 0x11; o } else { std });
-            assert!(matches!(decide(&r, l, false, 0).unwrap().locations, Locations::Custom { grid2: true, .. }));
+            if l < 4 {
+                assert!(matches!(decide(&r, l, false, 0).unwrap().locations, Locations::Custom { grid2: true, .. }));
+            }
         }
     }
 
@@ -582,5 +703,41 @@ mod tests {
         // 8 samples: the table's distances rank (1,-3)=10, (-1,3)=10, (5,1)=26, (-3,-5)=34, (-5,5)=50, (-7,-1)=50, (3,7)=58, (7,-7)=98.
         let eight = standard(8).unwrap();
         assert_eq!(centroid_priority(&eight, 8) & 0xFFFF_FFFF, 0x7654_3210);
+    }
+
+    /// Which draws set sample locations, and what the Vulkan form of them is: none for one sample; none for the standard ones on a device whose standard
+    /// is the Vulkan table; the table itself where it is not; the game's own always (the one rule of the draw's state and of the depth image's transitions).
+    #[test]
+    fn the_locations_a_draw_sets_and_their_vulkan_form() {
+        let custom = Locations::Custom { grid2: false, packed: [0x21; 32] };
+        for standard_device in [true, false] {
+            assert_eq!(locations_to_set(1, &custom, standard_device), None);
+            assert_eq!(locations_to_set(1, &Locations::Standard, standard_device), None);
+            assert_eq!(locations_to_set(4, &custom, standard_device), Some((false, [0x21; 32])));
+        }
+        assert_eq!(locations_to_set(4, &Locations::Standard, true), None);
+        for samples in [2u32, 4, 8, 16] {
+            let (grid2, packed) = locations_to_set(samples, &Locations::Standard, false).unwrap();
+            assert!(!grid2 && packed[..samples as usize] == standard(samples).unwrap()[..samples as usize]);
+        }
+        // x low nibble, y high nibble, sixteenths from the centre: 0x21 is (1/16, 2/16) from (0.5, 0.5); 0xF8 is (-8/16, -1/16).
+        let mut packed = [0u8; 32];
+        packed[0] = 0x21;
+        packed[1] = 0xF8;
+        packed[8] = 0x77;
+        let (locs, n) = vulkan_locations(2, false, &packed);
+        assert_eq!(n, 2);
+        assert_eq!((locs[0].x, locs[0].y, locs[1].x, locs[1].y), (0.5 + 1.0 / 16.0, 0.5 + 2.0 / 16.0, 0.0, 0.5 - 1.0 / 16.0));
+        // A 2x2 grid has the four pixels' samples one after the other; 16 samples fill a 1x1 grid.
+        let (locs, n) = vulkan_locations(2, true, &packed);
+        assert_eq!((n, locs[2].x, locs[2].y), (8, 0.5 + 7.0 / 16.0, 0.5 + 7.0 / 16.0));
+        let mut sixteen = [0u8; 32];
+        sixteen[..16].copy_from_slice(&standard(16).unwrap());
+        let (locs, n) = vulkan_locations(16, false, &sixteen);
+        assert_eq!(n, 16);
+        for (k, l) in locs[..16].iter().enumerate() {
+            let want = [(0.5625, 0.5625), (0.4375, 0.3125), (0.3125, 0.625), (0.75, 0.4375), (0.1875, 0.375), (0.625, 0.8125), (0.8125, 0.6875), (0.6875, 0.1875), (0.375, 0.875), (0.5, 0.0625), (0.25, 0.125), (0.125, 0.75), (0.0, 0.5), (0.9375, 0.25), (0.875, 0.9375), (0.0625, 0.0)][k];
+            assert_eq!((l.x, l.y), want, "sample {k}");
+        }
     }
 }

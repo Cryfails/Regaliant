@@ -230,7 +230,7 @@ mod src {
     pub const HALFPACK: &str = "PAL SpiVsOutConfig sets VS_HALF_PACK when the export count passes a driver setting; RADV 23.1.0 never sets it; half-packed exports have no form in the translation";
     pub const NOPC: &str = "RADV radv_emit_hw_ngg: NO_PC_EXPORT = the program has no parameter and no per-primitive exports; PAL SpiVsOutConfig writes it from a flag; both values follow the program's own exports";
     pub const ENA: &str = "RADV radv_compute_spi_ps_input (radv_shader.c) builds ENA from the inputs the program reads; the translation lays the pixel VGPRs out by SPI_PS_INPUT_ADDR, so ENA must equal it";
-    pub const ADDR: &str = "RADV radv_compute_spi_ps_input sets PERSP_PULL_MODEL and ANCILLARY from the inputs read and never LINE_STIPPLE_TEX or POS_FIXED_PT; the translation fills these VGPRs with zero (rdna translate/mem.rs stage_inputs), a value no source gives";
+    pub const ADDR: &str = "RADV radv_compute_spi_ps_input sets PERSP_PULL_MODEL and ANCILLARY from the inputs read and never LINE_STIPPLE_TEX or POS_FIXED_PT; the translation fills these VGPRs with zero (rdna translate/mem.rs stage_inputs), a value no source gives, except ANCILLARY of a per-sample draw (`pixel_spec`: the sample id in bits 11:8, LLPC BuiltInSampleId)";
     pub const INTERP_FLAT: &str = "RADV si_cmd_buffer.c si_emit_graphics writes FLAT_SHADE_ENA 1 once for every command buffer and PAL SpiInterpControl0 writes (shadeMode == Flat), 0 otherwise: a Vulkan interpolant is flat or smooth by its own FLAT_SHADE bit (SPI_PS_INPUT_CNTL, RADV offset_to_ps_input) under either value";
     pub const SPRITE: &str = "RADV si_cmd_buffer.c si_emit_graphics writes PNT_SPRITE_ENA 1, OVRD_X S, OVRD_Y T, OVRD_Z 0, OVRD_W 1, TOP_1 0; PAL SpiInterpControl0 writes them from the pipeline; Mesa enum SPI_PNT_SPRITE_OVERRIDE 0..4; the point coordinate needs the translator (list note, float-mode lane)";
     pub const NUMINTERP: &str = "RADV radv_emit_fragment_shader: NUM_INTERP = the program's input count; Mesa gfx103.json NUM_INTERP[5:0]; the interpolant words are SPI_PS_INPUT_CNTL_0..31, so a count above 32 is no count";
@@ -239,7 +239,7 @@ mod src {
     pub const NUMPRIM: &str = "RADV radv_emit_fragment_shader: NUM_PRIM_INTERP = the program's per-primitive inputs (mesh shaders), listed last; the translation has no per-primitive interpolant";
     pub const BCOPT: &str = "PAL SpiPsInControl writes BC_OPTIMIZE_DISABLE from a pipeline flag; RADV never sets it; RDNA 2 ISA 3.12.2 pixel SGPRs {bc_optimize, prim_mask, lds_offset} carry the optimisation's bit";
     pub const BARYC: &str = "RADV radv_emit_rasterization_samples writes the whole SPI_BARYC_CNTL word from FRONT_FACE_ALL_BITS and POS_FLOAT_LOCATION only, so every other field is 0 there; no source defines another value; centroid and linear interpolation need the translator (list note, float-mode lane)";
-    pub const POSLOC: &str = "RADV radv_emit_rasterization_samples: POS_FLOAT_LOCATION 2 when the pixel shader runs per sample, else 0; the position at the sample needs the translator (list note, float-mode lane)";
+    pub const POSLOC: &str = "RADV radv_emit_rasterization_samples: POS_FLOAT_LOCATION 2 when the pixel shader runs per sample, else 0; the position at the sample is the value of a per-sample draw (`pixel_spec`, one sample count: Vulkan FragCoord under sample shading), pinned to 0 for every other draw";
     pub const FFALL: &str = "RADV 23.1.0 radv_emit_rasterization_samples writes FRONT_FACE_ALL_BITS(1) (later Mesa writes 0); the translation builds the front face VGPR from FrontFacing (rdna translate/mem.rs, input bit 12): whether that encoding is value 1's has no source text (list note, float-mode lane)";
     pub const IDX: &str = "Mesa gfx103.json enum SPI_SHADER_FORMAT (0 NONE, 1 1COMP, 2 2COMP, 3 4COMPRESS, 4 4COMP); RADV radv_emit_hw_ngg writes IDX0 1COMP, or 2COMP when a layer, viewport index or shading rate is exported per primitive (no form)";
     pub const POS: &str = "Mesa gfx103.json enum SPI_SHADER_FORMAT; RADV radv_emit_hw_ngg writes POS0 4COMP and POS1..3 4COMP when the program exports that many positions, NONE otherwise; what position exports 1 to 4 carry comes from PA_CL_VS_OUT_CNTL (raster rows)";
@@ -275,6 +275,8 @@ const UP_TO_9: [u32; 10] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
 /// 0x286D4, SPI_BARYC_CNTL 0x286E0 and the three export formats, as Mesa `gfx103.json` `register_mappings` has them. The stage
 /// registers the decode already reads (`SPI_PS_IN_CONTROL`, `SPI_PS_INPUT_ADDR`, `SPI_SHADER_COL_FORMAT`, `*_RSRC2`) are above.
 const SPI_PS_INPUT_ENA: u32 = ctx_addr(0x01b3);
+/// `mmSPI_BARYC_CNTL` 0x286E0.
+const SPI_BARYC_CNTL: u32 = ctx_addr(0x01b8);
 const SPI_VS_OUT_CONFIG: u32 = ctx_addr(0x01b1);
 const VGT_STAGES_LEGACY: u32 = 0xFF;
 const VGT_STAGES_PRIMGEN_EN: u32 = 1 << 13;
@@ -604,8 +606,15 @@ fn folded() -> &'static Folded {
 
 /// The first register of `pins` and `choices` whose value is not the one the decode takes, as its refusal name.
 fn iface_refusal(regs: &Regs, pins: &[Pin], choices: &[Choice]) -> Option<&'static str> {
+    iface_refusal_free(regs, pins, choices, &[])
+}
+
+/// `iface_refusal` with bits of some registers left out of the pins: `free` is `(address, mask)` pairs, the bits another rule of the decode judges (a
+/// per-sample draw's POS_FLOAT_LOCATION and ANCILLARY bit, `pixel_spec`). No allocation; the slice is empty for every draw that is not per-sample.
+fn iface_refusal_free(regs: &Regs, pins: &[Pin], choices: &[Choice], free: &[(u32, u32)]) -> Option<&'static str> {
     for p in pins {
-        if iface_read(regs, p.sp, p.addr) & p.mask != p.want {
+        let mask = free.iter().filter(|f| f.0 == p.addr).fold(p.mask, |m, f| m & !f.1);
+        if iface_read(regs, p.sp, p.addr) & mask != p.want & mask {
             return Some(p.refusal);
         }
     }
@@ -1341,6 +1350,7 @@ pub(crate) fn common_spec_of(device: &DeviceFacts, stage: StageKind) -> Spec {
         wave64: false,
         ps_input_addr: 0,
         ps_inputs: Vec::new(),
+        sample_mode: Default::default(),
         barycentric: false,
         bary_gs: false,
         mrt: [MrtSpec::default(); 8],
@@ -1880,8 +1890,26 @@ impl NativeStages {
         let rsrc2 = sh(regs, PS_RSRC2);
         let in_control = ctx(SPI_PS_IN_CONTROL);
         let f = folded();
-        if let Some(d) = iface_refusal(regs, &f.pixel, &f.pixel_choices) {
+        // How the stage meets the samples (`msaa::pixel_mode`): nothing is read for a one-sample draw. A per-sample draw runs the stage once for
+        // every sample: RADV `radv_emit_rasterization_samples` then writes SPI_BARYC_CNTL.POS_FLOAT_LOCATION 2 (the position at the sample, which is
+        // what Vulkan's FragCoord is under sample shading), and the program that reads the sample id has the ANCILLARY VGPR enabled (LLPC: the id is
+        // Ancillary[11:8]). Those two fields are this rule's, not the pinned zero of a one-sample draw; every other field of both words is pinned as ever.
+        let mode = super::msaa::pixel_mode(regs, ctx(SPI_PS_INPUT_ADDR));
+        let per_sample = mode == translate::SampleMode::PerSample;
+        let free: &[(u32, u32)] = if per_sample { &[(0x286E0, 3 << 16), (0x286D0, 1 << 13)] } else { &[] };
+        if let Some(d) = iface_refusal_free(regs, &f.pixel, &f.pixel_choices, free) {
             return Err(failed(d));
+        }
+        if per_sample {
+            // POS_FLOAT_LOCATION 2 and nothing else (0 would put FragCoord at the pixel, 1 and 3 name no Vulkan state), and no SAMPLE_COVERAGE VGPR:
+            // under sample shading Vulkan's SampleMask input holds the one sample's bit, and the hardware's VGPR is the pixel's coverage (LLPC masks it
+            // to the sample), so the value a program would read is not the one Vulkan offers.
+            if (ctx(SPI_BARYC_CNTL) >> 16) & 3 != 2 {
+                return Err(failed("ps_per_sample_pos_float_location"));
+            }
+            if ctx(SPI_PS_INPUT_ADDR) & (1 << 14) != 0 {
+                return Err(failed("ps_per_sample_coverage"));
+            }
         }
         // The enabled inputs are the laid-out ones, and an interpolant count above the 32 words there are is no count.
         if ctx(SPI_PS_INPUT_ENA) != ctx(SPI_PS_INPUT_ADDR) {
@@ -1902,6 +1930,7 @@ impl NativeStages {
         spec.wave64 = (in_control >> 15) & 1 == 0;
         spec.vgprs = Some(rdna::vgprs::Allocation::of_field(sh(regs, PS_RSRC1), spec.wave64));
         spec.ps_input_addr = ctx(SPI_PS_INPUT_ADDR);
+        spec.sample_mode = mode;
         spec.barycentric = self.device.barycentric;
         spec.bary_gs = self.device.bary_gs;
         spec.binding_base = PS_BINDING_BASE;
@@ -3472,6 +3501,72 @@ mod r8_tests {
     fn ctx_addr_write(regs: &mut Regs, addr: u32, lo: u8, x: u32) {
         let slot = &mut regs.ctx[((addr - 0x28000) / 4) as usize];
         *slot = *slot & !(1 << lo) | (x & 1) << lo;
+    }
+
+    /// The words of a draw of `1 << l` samples on top of the baseline: RADV's multisample state, with the layout and enable words `addr` and, for a
+    /// per-sample draw, PS_ITER_SAMPLES l (DB_EQAA bits 6:4 and PS_ITER_SAMPLE) and POS_FLOAT_LOCATION `pos`.
+    fn sample_draw(l: u32, per_sample: bool, pos: u32, addr: u32) -> Regs {
+        let mut regs = iface_baseline();
+        if l > 0 {
+            super::super::msaa::radv_words(&mut regs, l);
+        }
+        let set = |regs: &mut Regs, a: u32, v: u32| regs.ctx[((a - 0x28000) / 4) as usize] = v;
+        if per_sample {
+            let eqaa = regs.ctx[((0x28804 - 0x28000) / 4) as usize];
+            set(&mut regs, 0x28804, eqaa & !(7 << 4) | l << 4);
+            let m1 = regs.ctx[((0x28A4C - 0x28000) / 4) as usize];
+            set(&mut regs, 0x28A4C, m1 | 1 << 16);
+        }
+        let baryc = regs.ctx[((0x286E0 - 0x28000) / 4) as usize];
+        set(&mut regs, 0x286E0, baryc & !(3 << 16) | pos << 16);
+        let prev = regs.ctx[((0x286D0 - 0x28000) / 4) as usize];
+        set(&mut regs, 0x286D0, prev | addr);
+        let ena = regs.ctx[((0x286CC - 0x28000) / 4) as usize];
+        set(&mut regs, 0x286CC, ena | addr);
+        regs
+    }
+
+    /// Where the change matters: how the pixel stage meets the samples. A one-sample draw keeps every pin (POS_FLOAT_LOCATION 2 and ANCILLARY are
+    /// refused as before); a multisampled draw that reads no coverage is the one-sample draw's stage; SAMPLE_COVERAGE gives `Multi`; a per-sample draw
+    /// (PS_ITER_SAMPLES = the count, 2 to 16 samples) takes POS_FLOAT_LOCATION 2 and ANCILLARY and gives `PerSample`, and refuses 0, 1 or 3 there and the
+    /// coverage VGPR by name.
+    #[test]
+    fn the_pixel_stage_meets_the_samples_by_the_draws_multisample_state() {
+        use rdna::translate::SampleMode;
+        let lane = lane();
+        let anc = 1u32 << 13;
+        let cov = 1u32 << 14;
+        // Must change nothing: a one-sample draw, and a stale per-sample word with one sample (not read).
+        let one = pixel(&lane, &sample_draw(0, false, 0, 0)).unwrap();
+        assert_eq!(one.sample_mode, SampleMode::Single);
+        assert_eq!(pixel(&lane, &sample_draw(0, false, 2, 0)).err(), Some("ps_baryc_cntl"));
+        assert_eq!(pixel(&lane, &sample_draw(0, false, 0, anc)).err(), Some("ps_input_addr_bit"));
+        let mut stale = sample_draw(0, false, 0, 0);
+        stale.ctx[((0x28804 - 0x28000) / 4) as usize] |= 3 << 4;
+        assert_eq!(pixel(&lane, &stale).unwrap(), one);
+        for l in 1..=4u32 {
+            // A multisampled draw with no coverage input: the same stage as the one-sample draw's, so the same key.
+            let plain = pixel(&lane, &sample_draw(l, false, 0, 0)).unwrap();
+            assert_eq!(plain, one, "{} samples", 1 << l);
+            assert_eq!(pixel(&lane, &sample_draw(l, false, 0, anc)).err(), Some("ps_input_addr_bit"));
+            assert_eq!(pixel(&lane, &sample_draw(l, false, 2, 0)).err(), Some("ps_baryc_cntl"));
+            // SAMPLE_COVERAGE: Multi, and nothing else of the spec changes.
+            let multi = pixel(&lane, &sample_draw(l, false, 0, cov)).unwrap();
+            assert_eq!(multi.sample_mode, SampleMode::Multi);
+            assert_eq!(Spec { sample_mode: SampleMode::Single, ps_input_addr: one.ps_input_addr, ..multi.clone() }, one);
+            // Per sample: with and without ANCILLARY.
+            for addr in [0, anc] {
+                let spec = pixel(&lane, &sample_draw(l, true, 2, addr)).unwrap_or_else(|e| panic!("{} samples, {addr:#x}: {e}", 1 << l));
+                assert_eq!(spec.sample_mode, SampleMode::PerSample);
+                assert_eq!(spec.ps_input_addr & anc, addr);
+            }
+            for pos in [0u32, 1, 3] {
+                assert_eq!(pixel(&lane, &sample_draw(l, true, pos, anc)).err(), Some("ps_per_sample_pos_float_location"), "{} samples pos {pos}", 1 << l);
+            }
+            assert_eq!(pixel(&lane, &sample_draw(l, true, 2, cov)).err(), Some("ps_per_sample_coverage"));
+            // Every other pinned bit of those two words stays pinned for a per-sample draw: ANCILLARY is free, PERSP_PULL_MODEL (bit 15) is not.
+            assert_eq!(pixel(&lane, &sample_draw(l, true, 2, 1 << 15)).err(), Some("ps_input_addr_bit"));
+        }
     }
 
     /// An interpolant count above the 32 interpolant words there are was clamped to 32; it is refused now (ctx-0366 {33..63}), and

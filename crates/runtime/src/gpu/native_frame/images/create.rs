@@ -35,7 +35,7 @@ impl NativeImages {
             let features = unsafe { c.instance.get_physical_device_format_properties(c.pdev, p.format) }.optimal_tiling_features;
             let attach = features.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT) && !is_compressed(p.format);
             let uint = msaaimg::uint_format(old::texel_bytes(p.format)).is_some();
-            Some(msaaimg::shape(p.samples, depth, attach, c.storage_image_multisample, uint, |u, f| msaaimg::sample_counts(p.format, u, f))?)
+            Some(msaaimg::shape(p.samples, depth, p.locations, attach, c.storage_image_multisample, uint, |u, f| msaaimg::sample_counts(p.format, u, f))?)
         } else {
             None
         };
@@ -233,6 +233,7 @@ impl NativeImages {
                 stencil_tiled: false,
                 stencil_sw_mode: 0,
                 samples: p.samples,
+                locations: ms.is_some() && p.locations,
                 msaa_storage: ms.is_some_and(|m| m.usage.contains(vk::ImageUsageFlags::STORAGE)),
             };
         // A multisampled image's first planes go in through the engine's own kernel (`msaaimg`), once the image has its entry (its storage view).

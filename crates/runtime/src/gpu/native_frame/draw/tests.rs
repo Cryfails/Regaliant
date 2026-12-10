@@ -708,6 +708,7 @@ fn io(code_hash: u64, bindings: Vec<tr::Binding>, resources: Vec<Resolved>) -> S
         hw_bounds: false,
         unchecked_res: 0,
         mrt_mask: 1,
+        writes_sample_mask: false,
         address_mode: false,
         addressing: Default::default(),
         batched: false,
@@ -4433,13 +4434,16 @@ fn an_attachless_draw_still_refuses_a_test_order_it_cannot_prove_and_its_other_r
     set(&mut regs, 0x2880C, 1 << 12);
     assert_eq!(r.auto(&regs), Verdict::Skip(refusal::PS_EARLY_TESTS_DIFFER));
     // Several samples with the rest of the multisample state a draw has to carry (`msaa::decide`) are refused by name, with or without an attachment:
-    // here MSAA_ENABLE is clear; sixteen samples have no layout.
+    // here MSAA_ENABLE is clear (sixteen samples are decided as the others are); a count the register database does not name has no layout.
     let mut r = storing_rig(false);
     let mut regs = attachless_regs();
     set(&mut regs, 0x28BE0, 2);
     assert_eq!(r.auto(&regs), Verdict::Skip(super::super::msaa::refusal::MSAA_DISABLED));
     let mut r = storing_rig(false);
     set(&mut regs, 0x28BE0, 4);
+    assert_eq!(r.auto(&regs), Verdict::Skip(super::super::msaa::refusal::MSAA_DISABLED));
+    let mut r = storing_rig(false);
+    set(&mut regs, 0x28BE0, 5);
     assert_eq!(r.auto(&regs), Verdict::Skip(targets::refusal::MSAA_UNSUPPORTED));
 }
 

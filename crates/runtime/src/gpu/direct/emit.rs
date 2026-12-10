@@ -288,18 +288,7 @@ impl State {
     /// The custom locations to set for this draw, None for none: the game's own, or, on a device whose standard locations are not the
     /// Vulkan table's (`standardSampleLocations` false), the table itself. One sample: never.
     fn locations_to_set(&self, caps: Capabilities) -> Option<(bool, [u8; 32])> {
-        if self.samples == vk::SampleCountFlags::TYPE_1 {
-            return None;
-        }
-        match self.sample_locations {
-            Locations::Custom { grid2, packed } => Some((grid2, packed)),
-            Locations::Standard if !caps.standard_sample_locations => {
-                let mut packed = [0u8; 32];
-                packed[..8].copy_from_slice(&msaa::standard(self.samples.as_raw())?);
-                Some((false, packed))
-            }
-            Locations::Standard => None,
-        }
+        msaa::locations_to_set(self.samples.as_raw(), &self.sample_locations, caps.standard_sample_locations)
     }
 
     /// Records the commands that take a command buffer from `old` (None: nothing is known to be set) to `self`.
@@ -473,7 +462,7 @@ mod ms_tests {
         }
     }
 
-    const ALL: vk::SampleCountFlags = vk::SampleCountFlags::from_raw(0b1111);
+    const ALL: vk::SampleCountFlags = vk::SampleCountFlags::from_raw(0b1_1111);
     use ash::vk::Handle as _;
     fn shaders() -> GraphicsShaders {
         GraphicsShaders { vertex: vk::ShaderEXT::from_raw(1), geometry: vk::ShaderEXT::null(), fragment: vk::ShaderEXT::null() }
@@ -509,7 +498,7 @@ mod ms_tests {
 
     #[test]
     fn a_made_up_report_decides_each_sample_count_by_its_own_lists() {
-        for n in [2u32, 4, 8] {
+        for n in [2u32, 4, 8, 16] {
             let samples = vk::SampleCountFlags::from_raw(n);
             let mut s = base();
             s.samples = samples;
@@ -592,10 +581,19 @@ mod ms_tests {
         let set = t.iter().find_map(|c| match c { Command::Extension(ShaderState::SampleLocations { samples, grid2, packed }) => Some((*samples, *grid2, *packed)), _ => None }).unwrap();
         assert_eq!((set.0, set.1), (vk::SampleCountFlags::TYPE_4, false));
         assert_eq!(set.2[..4], msaa::standard(4).unwrap()[..4]);
-        // Eight samples need all eight; sixteen have no table.
+        // Eight samples need all eight, sixteen all sixteen of their own table.
         one.samples = vk::SampleCountFlags::TYPE_8;
         let (e, _) = commands(&one, None, odd);
         assert_eq!(locs_commands(&e), (1, 1));
+        one.samples = vk::SampleCountFlags::TYPE_16;
+        let (s16, _) = commands(&one, None, odd);
+        assert_eq!(locs_commands(&s16), (1, 1));
+        let set = s16.iter().find_map(|c| match c { Command::Extension(ShaderState::SampleLocations { samples, grid2, packed }) => Some((*samples, *grid2, *packed)), _ => None }).unwrap();
+        assert_eq!((set.0, set.1), (vk::SampleCountFlags::TYPE_16, false));
+        assert_eq!(set.2[..16], msaa::standard(16).unwrap()[..16]);
+        // A device that lists no 16-sample locations refuses the state by name, as for any count.
+        let eight = report(ALL, ALL, ALL, false, Some((vk::SampleCountFlags::from_raw(0b1111), 1)));
+        assert_eq!(one.validate(eight, shaders()), Err("standard_sample_locations_not_offered"));
     }
 
     #[test]

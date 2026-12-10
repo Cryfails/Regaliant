@@ -111,8 +111,14 @@ pub(super) fn usage_ms(depth: bool, color_attachment: bool, storage: bool) -> vk
 
 /// The creation flags of a multisampled image: a colour image whose contents are served is viewed as the unsigned integer format of its size
 /// (`MUTABLE_FORMAT`) with a storage use the view's format supports (`EXTENDED_USAGE`).
-pub(super) fn create_flags(depth: bool, storage: bool) -> vk::ImageCreateFlags {
-    if depth || !storage {
+///
+/// A depth image that is rendered under sample locations of the game's own (or the standard table set as custom ones, `msaa::locations_to_set`) is made
+/// with `SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT` (VK_EXT_sample_locations: "VK_IMAGE_CREATE_SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT specifies that
+/// an image with a depth or depth/stencil format can be used with custom sample locations when used as a depth/stencil attachment"), asked only then.
+pub(super) fn create_flags(depth: bool, storage: bool, locations: bool) -> vk::ImageCreateFlags {
+    if depth {
+        if locations { vk::ImageCreateFlags::SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_EXT } else { vk::ImageCreateFlags::empty() }
+    } else if !storage {
         vk::ImageCreateFlags::empty()
     } else {
         vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE
@@ -146,13 +152,15 @@ pub(super) struct Shape {
 /// The shape of a multisampled image of `samples` fragments, from what the device reports. The storage use (the contents) is tried first where the
 /// device enables `shaderStorageImageMultisample` and the format has an integer view of its size; a device that lists the count only without it makes
 /// the image without it, and its contents are `image_msaa_storage_unsupported`. `counts(usage, flags)` is the device's list for a shape.
-pub(super) fn shape(samples: u32, depth: bool, color_attachment: bool, storage_feature: bool, uint_view: bool, counts: impl Fn(vk::ImageUsageFlags, vk::ImageCreateFlags) -> vk::SampleCountFlags) -> Result<Shape, &'static str> {
+pub(super) fn shape(samples: u32, depth: bool, locations: bool, color_attachment: bool, storage_feature: bool, uint_view: bool, counts: impl Fn(vk::ImageUsageFlags, vk::ImageCreateFlags) -> vk::SampleCountFlags) -> Result<Shape, &'static str> {
     let tries: &[bool] = if !depth && storage_feature && uint_view { &[true, false] } else { &[false] };
     let mut why = name::IMAGE_MSAA_SAMPLES;
     for &storage in tries {
-        let (usage, flags) = (usage_ms(depth, color_attachment, storage), create_flags(depth, storage));
+        let (usage, flags) = (usage_ms(depth, color_attachment, storage), create_flags(depth, storage, locations));
         match offer(samples, depth, &MsaaReport { counts: counts(usage, flags), storage: storage && storage_feature }) {
             Ok(offer) => return Ok(Shape { usage, flags, offer }),
+            // The device lists the count for the shape without the locations flag only: the named fallback, a refusal of the draw.
+            Err(_) if depth && locations => why = name::IMAGE_DEPTH_LOCATIONS,
             Err(e) => why = e,
         }
     }
@@ -381,18 +389,18 @@ mod tests {
     fn the_shape_takes_the_storage_use_only_where_the_device_lists_the_count_with_it() {
         use vk::SampleCountFlags as S;
         let with_storage = |u: vk::ImageUsageFlags, _f: vk::ImageCreateFlags| if u.contains(vk::ImageUsageFlags::STORAGE) { S::TYPE_1 | S::TYPE_4 } else { S::TYPE_1 | S::TYPE_4 | S::TYPE_8 };
-        let a = shape(4, false, true, true, true, with_storage).unwrap();
+        let a = shape(4, false, false, true, true, true, with_storage).unwrap();
         assert!(a.usage.contains(vk::ImageUsageFlags::STORAGE) && a.flags.contains(vk::ImageCreateFlags::MUTABLE_FORMAT) && a.offer == Offer { flag: S::TYPE_4, contents: Ok(()) });
         // 8 samples are listed only without the storage use: the image is made, its contents named.
-        let b = shape(8, false, true, true, true, with_storage).unwrap();
+        let b = shape(8, false, false, true, true, true, with_storage).unwrap();
         assert!(!b.usage.contains(vk::ImageUsageFlags::STORAGE) && b.flags.is_empty() && b.offer == Offer { flag: S::TYPE_8, contents: Err(name::IMAGE_MSAA_STORAGE) });
         // 2 samples: listed under neither.
-        assert_eq!(shape(2, false, true, true, true, with_storage), Err(name::IMAGE_MSAA_SAMPLES));
+        assert_eq!(shape(2, false, false, true, true, true, with_storage), Err(name::IMAGE_MSAA_SAMPLES));
         // A device without the feature never asks for the storage use.
-        let c = shape(4, false, true, false, true, |u, _| if u.contains(vk::ImageUsageFlags::STORAGE) { S::empty() } else { S::TYPE_1 | S::TYPE_4 }).unwrap();
+        let c = shape(4, false, false, true, false, true, |u, _| if u.contains(vk::ImageUsageFlags::STORAGE) { S::empty() } else { S::TYPE_1 | S::TYPE_4 }).unwrap();
         assert_eq!(c.offer.contents, Err(name::IMAGE_MSAA_STORAGE));
         // A depth image: its contents are named whatever the device enables.
-        let d = shape(4, true, false, true, false, |_, _| S::TYPE_1 | S::TYPE_4).unwrap();
+        let d = shape(4, true, false, false, true, false, |_, _| S::TYPE_1 | S::TYPE_4).unwrap();
         assert_eq!((d.offer.contents, d.flags.is_empty()), (Err(name::IMAGE_MSAA_DEPTH), true));
     }
 
@@ -405,9 +413,30 @@ mod tests {
         assert!(!usage_ms(false, false, true).contains(vk::ImageUsageFlags::COLOR_ATTACHMENT));
         let d = usage_ms(true, false, true);
         assert!(d.contains(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT) && !d.contains(vk::ImageUsageFlags::STORAGE));
-        assert_eq!(create_flags(false, true), vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE);
-        assert_eq!(create_flags(false, false), vk::ImageCreateFlags::empty());
-        assert_eq!(create_flags(true, true), vk::ImageCreateFlags::empty());
+        assert_eq!(create_flags(false, true, false), vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE);
+        assert_eq!(create_flags(false, false, false), vk::ImageCreateFlags::empty());
+        assert_eq!(create_flags(true, true, false), vk::ImageCreateFlags::empty());
+        // The locations flag is a depth image's only, and only when asked for; a colour image never has it.
+        assert_eq!(create_flags(true, false, true), vk::ImageCreateFlags::SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_EXT);
+        assert_eq!(create_flags(false, true, true), create_flags(false, true, false));
+    }
+
+    /// The depth shape under custom locations asks the device's list with the flag: a device that lists the count only without it is the named
+    /// refusal, one that lists it with the flag makes the image with it, and a depth image not asked for the flag is the shape it always was.
+    #[test]
+    fn a_depth_image_for_sample_locations_takes_the_flag_only_where_the_device_lists_the_count_with_it() {
+        use vk::SampleCountFlags as S;
+        let flag = vk::ImageCreateFlags::SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_EXT;
+        let with = |_: vk::ImageUsageFlags, f: vk::ImageCreateFlags| if f.contains(flag) { S::TYPE_1 | S::TYPE_4 | S::TYPE_16 } else { S::TYPE_1 | S::TYPE_4 };
+        let a = shape(4, true, true, false, false, false, with).unwrap();
+        assert!(a.flags.contains(flag) && a.offer.flag == S::TYPE_4);
+        let plain = shape(4, true, false, false, false, false, with).unwrap();
+        assert!(plain.flags.is_empty());
+        let without = |_: vk::ImageUsageFlags, f: vk::ImageCreateFlags| if f.contains(flag) { S::TYPE_1 } else { S::TYPE_1 | S::TYPE_4 };
+        assert_eq!(shape(4, true, true, false, false, false, without), Err(name::IMAGE_DEPTH_LOCATIONS));
+        assert!(shape(4, true, false, false, false, false, without).is_ok());
+        // A colour image's shape does not change with the request.
+        assert_eq!(shape(4, false, true, true, false, false, with), shape(4, false, false, true, false, false, with));
     }
 
     /// Every element size a layout has (1 to 16 bytes) has an integer format of exactly that size; no other size has.

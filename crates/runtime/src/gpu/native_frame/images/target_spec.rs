@@ -432,8 +432,11 @@ impl NativeImages {
             if family_of(e) != family || (e.layers < t.layers && e.made != made) {
                 return Err(self.put_back_planes(planes, name::SURFACE_ALIAS));
             }
-            if e.layers < t.layers {
-                if let Err(why) = self.grow(io, t.base, t.layers) {
+            // A multisampled depth image rendered under custom sample locations has the flag for them (`msaaimg::create_flags`): one made without it
+            // is made again, with its layers and contents (`regrow`), the first time it is so rendered.
+            let remake = depth && self.locations_now && e.samples > 1 && !e.locations;
+            if e.layers < t.layers || remake {
+                if let Err(why) = self.regrow(io, t.base, t.layers.max(e.layers), remake) {
                     return Err(self.put_back_planes(planes, why));
                 }
             }
@@ -504,6 +507,7 @@ impl NativeImages {
                 skip_layers: 0,
                 prt_zero: false,
                 samples: t.samples,
+                locations: self.locations_now,
             };
             // The rows the ledger kept for the imported depth plane (what the read image's writers did) outlive the new image's
             // own creation records, as `grow` keeps them.

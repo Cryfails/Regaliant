@@ -100,7 +100,13 @@ pub mod refusal {
     pub const CLIPRECT_RULE: &str = "cliprect_rule_unmodeled";
     pub const VS_OUT_LINE_WIDTH: &str = "vs_out_unsupported:line_width";
     pub const POINT_SIZE: &str = "point_size_unwritten";
+    /// DB_SHADER_CONTROL.MASK_EXPORT_ENABLE (bit 8) against the pixel program's own mask export (`mask_export`): the bit is set and the program exports no
+    /// mask (what the hardware then reads is no source's), or the program exports one and the bit is clear (whether the hardware drops the export has no
+    /// source text either).
     pub const PS_MASK_EXPORT: &str = "ps_sample_mask_export";
+    /// DB_SHADER_CONTROL.COVERAGE_TO_MASK_ENABLE (bit 7): Mesa's `gfx103.json` names the field and neither RADV nor radeonsi writes it for a Vulkan or
+    /// GL state; no source says what it does here.
+    pub const PS_COVERAGE_TO_MASK: &str = "ps_coverage_to_mask"; 
     /// A guard band factor (PA_CL_GB_*_CLIP_ADJ, *_DISC_ADJ) below 1 or not a finite number (`guard_band`).
     pub const GUARD_BAND: &str = "guard_band_below_viewport";
     /// A raster state field refused without a field of its own (cannot occur while every checked field has an entry).
@@ -867,10 +873,25 @@ pub fn points(topology: vk::PrimitiveTopology, polygon: vk::PolygonMode, vs_out:
     if one_pixel { Ok(()) } else { Err(refusal::POINT_SIZE) }
 }
 
-/// DB_SHADER_CONTROL bits the translated pixel stage does not honour: COVERAGE_TO_MASK_ENABLE (bit 7) and MASK_EXPORT_ENABLE
-/// (bit 8) make the stage's output a sample mask (the translator drops a mask export).
+/// DB_SHADER_CONTROL bits the translated pixel stage does not honour: COVERAGE_TO_MASK_ENABLE (bit 7) is refused by name (`PS_COVERAGE_TO_MASK`);
+/// MASK_EXPORT_ENABLE (bit 8) is `mask_export`'s, decided where the program is known.
 pub fn shader_control(word: u32) -> Result<(), &'static str> {
-    if word & 0x180 != 0 {
+    if word & 0x80 != 0 {
+        Err(refusal::PS_COVERAGE_TO_MASK)
+    } else {
+        Ok(())
+    }
+}
+
+/// DB_SHADER_CONTROL.MASK_EXPORT_ENABLE (bit 8) against the program: RADV sets it exactly when the program writes the sample mask
+/// (`S_02880C_MASK_EXPORT_ENABLE(ps->info.ps.writes_sample_mask)`, radv_pipeline_graphics), and the pixel program exports the mask in its Z export
+/// (`rdna::translate::exports_sample_mask`: EN bit 2, or the Y half of a compressed export), which the translation gives the stage as the SPIR-V
+/// `SampleMask` output, "where each bit represents coverage as computed by the shader" (Vulkan, interfaces, SampleMask). So the bit and the export
+/// agree (an export under a clear bit or a set bit with no export is `ps_sample_mask_export`), and the mask reaches the draw by the translation alone: the
+/// rasterization sample count, DB_EQAA.MASK_EXPORT_NUM_SAMPLES (`msaa::eqaa_multi`) and the sample mask state of the draw are the draw's own.
+/// Cost: one bit test a draw.
+pub fn mask_export(word: u32, program_exports_mask: bool) -> Result<(), &'static str> {
+    if (word & 0x100 != 0) != program_exports_mask {
         Err(refusal::PS_MASK_EXPORT)
     } else {
         Ok(())
@@ -1915,8 +1936,14 @@ mod tests {
         assert_eq!(points(vk::PrimitiveTopology::TRIANGLE_LIST, vk::PolygonMode::POINT, 0, 8 | (8 << 16), 8 | (8 << 16)), Err(refusal::POINT_SIZE));
         assert_eq!(points(vk::PrimitiveTopology::TRIANGLE_LIST, vk::PolygonMode::LINE, 0, 0, 0), Ok(()));
         assert_eq!(shader_control(0x1410), Ok(()));
-        assert_eq!(shader_control(0x80), Err(refusal::PS_MASK_EXPORT));
-        assert_eq!(shader_control(0x100), Err(refusal::PS_MASK_EXPORT));
+        assert_eq!(shader_control(0x80), Err(refusal::PS_COVERAGE_TO_MASK));
+        assert_eq!(shader_control(0x180), Err(refusal::PS_COVERAGE_TO_MASK));
+        // The mask export bit is the program's: both values with and without the export.
+        assert_eq!(shader_control(0x100), Ok(()));
+        for word in [0u32, 0x1410, 0x100, 0x1510, 0xFFFF_FE7F] {
+            assert_eq!(mask_export(word, word & 0x100 != 0), Ok(()), "{word:#x}");
+            assert_eq!(mask_export(word, word & 0x100 == 0), Err(refusal::PS_MASK_EXPORT), "{word:#x}");
+        }
     }
 
     // -----------------------------------------------------------------------------------------

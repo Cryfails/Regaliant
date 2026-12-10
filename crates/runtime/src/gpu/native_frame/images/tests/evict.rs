@@ -166,6 +166,7 @@ fn entry(base: u64, n: u64) -> Entry {
         stencil_tiled: false,
         stencil_sw_mode: 0,
         samples: 1,
+        locations: false,
         msaa_storage: false,
         alias_holes: AliasHoles::default(),
     }

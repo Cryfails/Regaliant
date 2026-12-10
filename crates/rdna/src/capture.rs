@@ -188,6 +188,7 @@ fn translate_one(shader_dir: &std::path::Path, addr: u64, u: &Use) -> Result<Out
         barycentric: false,
         bary_gs: false,
         ps_inputs: Vec::new(),
+        sample_mode: Default::default(),
         mrt,
         cs_local_size: u.threads,
         cs_rsrc2: u.rsrc2,

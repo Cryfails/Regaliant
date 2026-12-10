@@ -276,6 +276,7 @@ impl NativeImages {
                 skip_layers: 0,
                 prt_zero: false,
                 samples: s.samples,
+                locations: false,
             };
             let (entry, _, names) = self.build(io, &plan, false)?;
             for n in names {

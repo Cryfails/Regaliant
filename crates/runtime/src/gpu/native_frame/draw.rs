@@ -314,6 +314,8 @@ pub struct StageIo {
     pub unchecked_res: u64,
     /// `Output::mrt_mask` (the pixel stage's exports).
     pub mrt_mask: u32,
+    /// The program exports a sample mask in its Z export (`rdna::translate::exports_sample_mask`): the `SampleMask` output of its translation.
+    pub writes_sample_mask: bool,
     /// Address mode the lane has no form for (GPU-resolved loads or written-bit marks: the stage reads through the page table,
     /// or an address block the lane does not write). The dyn_buffers form (`Spec::addresses`) is [`Addressing`].
     pub address_mode: bool,
@@ -480,6 +482,7 @@ impl StageIo {
             hw_bounds: false,
             unchecked_res: 0,
             mrt_mask: 0,
+            writes_sample_mask: false,
             address_mode: marks,
             addressing: Addressing::default(),
             batched: false,
@@ -554,6 +557,7 @@ impl StageIo {
             hw_bounds: tr.spec.hw_bounds,
             unchecked_res: tr.out.unchecked_res,
             mrt_mask: tr.out.mrt_mask,
+            writes_sample_mask: rdna::translate::exports_sample_mask(insts),
             address_mode: (d.zero_page && !tr.spec.addresses) || d.has_marks || d.gpu_res != 0 || d.gpu_loads != 0,
             addressing: if tr.spec.addresses {
                 Addressing { on: true, addr_info: d.addr_info as usize, specs: tr.spec.resources.clone(), formatted: tr.plan.resources.iter().map(|r| r.formatted).collect() }
@@ -1286,7 +1290,7 @@ impl DrawDevice for VkDraw {
             .iter()
             .enumerate()
             .map(|(i, v)| match views.resolves.get(i).copied().flatten() {
-                Some(r) => targets::attachment_resolve(*v, Some(r), color_layout),
+                Some((r, mode)) => targets::attachment_resolve(*v, Some(r), mode, color_layout),
                 None => targets::attachment(*v, color_layout),
             })
             .collect();
@@ -3715,7 +3719,7 @@ impl DrawLane {
         let views = PassViews {
             area: (pair.source.width, pair.source.height),
             colors: vec![Some(src.view)],
-            resolves: vec![Some(dst.view)],
+            resolves: vec![Some((dst.view, pair.mode))],
             depth: None,
             depth_form: DepthForm::Attachment,
         };
@@ -3839,6 +3843,8 @@ impl DrawLane {
         let epoch0 = cx.io.rec.write_epoch();
         let regs = c.regs;
         let caps = self.dev.caps();
+        // DB_SHADER_CONTROL.MASK_EXPORT_ENABLE is the program's own mask export (`drawstate::mask_export`).
+        super::drawstate::mask_export(targets::ctx(regs, 0x2880C), pair.pixel.as_ref().is_some_and(|p| p.writes_sample_mask))?;
         // A draw whose two faces have different state (`drawstate::faces_differ`) is two draws of the same command, one for each
         // face, when no order of their fragments can show (`drawstate::faces_commute`, and stages that write nothing); else the
         // one draw with the front face's state and its named hole (the polygon types: the refusal).
@@ -4927,8 +4933,17 @@ impl DrawLane {
                 None => None,
             });
         }
+        // A multisampled depth plane rendered under sample locations (the game's own, or the standard table where the device's standard is not the
+        // Vulkan one: `msaa::locations_to_set`) is an image made for them (`ImageStore::depth_locations`, once per surface), and its layout transitions say
+        // which (`Recorder::image_locations`, below). Nothing is asked for a draw of one sample or of the device's own standard locations.
+        let set_locations = super::msaa::locations_to_set(tgt.raster.samples, &tgt.raster.locations, self.dev.caps().standard_sample_locations);
         let depth = match tgt.depth {
-            Some(_) => Some(cx.images.depth_target(&mut cx.io, regs)?),
+            Some(_) => {
+                if set_locations.is_some() {
+                    cx.images.depth_locations();
+                }
+                Some(cx.images.depth_target(&mut cx.io, regs)?)
+            }
             None => None,
         };
         let mut grown = cx.images.grown();
@@ -5140,6 +5155,9 @@ impl DrawLane {
                 // The use of the whole rendering instance, not of this draw alone: later draws join the instance with their own
                 // depth and stencil writes (the pass's targets are equal, its writes are not part of that), and the instance has
                 // one layout (`rendering_layouts`), the form's.
+                if set_locations.is_some() {
+                    cx.io.rec.image_locations(d.image, d.image_aspect, tgt.raster.samples, set_locations);
+                }
                 cx.io.rec.image_use(d.image, d.image_aspect, depth_use(g.form));
             }
         }

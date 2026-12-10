@@ -188,6 +188,9 @@ pub mod name {
     /// A multisampled depth image has no contents from guest bytes and gives none back: a depth format is no storage-image format and no
     /// buffer copy takes a multisampled image, so a target's start is a named hole and a texture of it is refused.
     pub const IMAGE_MSAA_DEPTH: &str = "image_msaa_depth_contents_unserved";
+    /// A multisampled depth image rendered under custom sample locations needs `SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT`, and the device's list of
+    /// sample counts for the format, usage and that flag (`vkGetPhysicalDeviceImageFormatProperties`) does not have the count: no such image is made.
+    pub const IMAGE_DEPTH_LOCATIONS: &str = "image_depth_sample_locations_unsupported";
     /// A multisampled surface whose samples and fragments differ (EQAA: `CB_COLORn_ATTRIB` NUM_SAMPLES above NUM_FRAGMENTS): the fragment
     /// plane count is not the sample count, and FMASK (which maps them) is its own mechanism.
     pub const TARGET_MSAA_EQAA: &str = "target_eqaa_unmodeled";
@@ -500,6 +503,8 @@ struct Entry {
     samples: u32,
     /// A multisampled colour image made with the storage use (the engine's kernels can write and read its fragments); false for a plain image.
     msaa_storage: bool,
+    /// A multisampled depth image made with `SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT` (`msaaimg::create_flags`): it can be rendered under custom locations.
+    locations: bool,
 }
 
 /// An image of a base that another shape (format or size) of the same memory took the place of: its ledger rows, and
@@ -539,6 +544,10 @@ pub struct NativeImages {
     /// The image being made is made by a store-only view (a view that reads nothing): the holes of its old bytes are not holes of
     /// the storing command, only of a later read of what the store did not write (`defer_start_holes`).
     store_only_maker: bool,
+    /// The next depth target bound is rendered under sample locations (`Images::depth_locations`): set by the draw lane before `depth_target`, taken by it.
+    locations_wanted: bool,
+    /// The depth target being bound now is (`NativeImages::target` reads it): a multisampled depth image made without the flag is made again with it.
+    locations_now: bool,
     /// The field the last refused sampler named (`rres_sampler`'s refusal has a name and a field).
     pub last_sampler_field: &'static str,
     surfaces: HashMap<u64, Entry>,
@@ -796,6 +805,8 @@ struct Plan {
     prt_zero: bool,
     /// Samples per pixel: 1, or 2, 4 or 8 (`msaaimg`); the layout is then `NativeLayout::for_game_msaa`'s.
     samples: u32,
+    /// A multisampled depth image made with `SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT` (`msaaimg::create_flags`).
+    locations: bool,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -920,7 +931,7 @@ pub fn first_touch(f: &TouchFacts<'_>) -> Touch {
 
 impl NativeImages {
     pub fn new() -> NativeImages {
-        NativeImages { lax_unread: false, store_only_maker: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), prt_zero_filled: BTreeSet::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), placer: Default::default(), evict: Default::default(), doomed: Vec::new(), flight: None, life: None, live_retire: false, reaps: 0, stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: (0, None), stand: standin::State::default(), cube_limits: HashMap::new(), surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), counts: { let mut c = guestsync::Counts::default(); c.new_frame(); c }, rl_uses: Default::default(), rl_cmds: Default::default(), readers: std::cell::RefCell::new(Vec::new()), float_left: BTreeSet::new(), pipes_wide: BTreeSet::new(), syncs: [0; 3], transfer_caps: None, refill: refill::Refill::default() }
+        NativeImages { lax_unread: false, store_only_maker: false, locations_wanted: false, locations_now: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), prt_zero_filled: BTreeSet::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), placer: Default::default(), evict: Default::default(), doomed: Vec::new(), flight: None, life: None, live_retire: false, reaps: 0, stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: (0, None), stand: standin::State::default(), cube_limits: HashMap::new(), surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), counts: { let mut c = guestsync::Counts::default(); c.new_frame(); c }, rl_uses: Default::default(), rl_cmds: Default::default(), readers: std::cell::RefCell::new(Vec::new()), float_left: BTreeSet::new(), pipes_wide: BTreeSet::new(), syncs: [0; 3], transfer_caps: None, refill: refill::Refill::default() }
     }
 
 
@@ -1272,7 +1283,10 @@ impl ImageStore for NativeImages {
         let meta = meta.filter(|_| t.compressed);
         let stencil = if t.stencil && t.stencil_base != 0 { stencil_bytes(&t, ctx_reg(regs, 0x28044), t.stencil_base).ok() } else { None };
         let (slice, count) = (t.slice, t.slice_count.max(1));
-        let s = self.target(io, t, Made::Depth, meta, stencil)?;
+        self.locations_now = std::mem::take(&mut self.locations_wanted) && t.samples > 1;
+        let made = self.target(io, t, Made::Depth, meta, stencil);
+        self.locations_now = false;
+        let s = made?;
         self.refill_for_target(io, s.base, (slice, count))?;
         Ok(s)
     }
@@ -1328,6 +1342,10 @@ impl ImageStore for NativeImages {
 
     fn grown(&self) -> u64 {
         self.grown
+    }
+
+    fn depth_locations(&mut self) {
+        self.locations_wanted = true;
     }
 
     fn mark_written(&mut self, base: u64) {

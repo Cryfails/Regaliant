@@ -71,6 +71,7 @@ fn spec(resources: Vec<ResSpec>) -> Spec {
         wave64: false,
         ps_input_addr: 0,
         ps_inputs: Vec::new(),
+        sample_mode: Default::default(),
         barycentric: false,
         bary_gs: false,
         mrt: [MrtSpec::default(); 8],

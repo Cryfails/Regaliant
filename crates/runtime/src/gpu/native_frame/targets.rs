@@ -430,8 +430,8 @@ pub const CB_MODE_RESOLVE: u32 = 3;
 
 /// The surfaces of a CB RESOLVE draw (`msaa::ResolvePair`), from the one form of registers radeonsi writes for it (`si_do_CB_resolve`: two
 /// colour buffers, the multisampled source in slot 0 and the one-sample destination in slot 1, the surface's full size, no blending, no depth plane).
-/// Anything else is `msaa_resolve_form_unmodeled`; an integer format `msaa_resolve_integer_unproven`; EQAA (more samples than fragments) the
-/// EQAA refusal. Vulkan's form of it is a render pass resolve attachment (`PassViews::resolves`, AVERAGE).
+/// Anything else is `msaa_resolve_form_unmodeled`; EQAA (more samples than fragments) the EQAA refusal. Vulkan's form of it is a render pass
+/// resolve attachment (`PassViews::resolves`; the mode is `msaa::resolve_mode` of the format: AVERAGE, SAMPLE_ZERO for an integer one).
 pub fn decode_resolve(regs: &Regs) -> Result<super::msaa::ResolvePair, &'static str> {
     use super::msaa::refusal as mr;
     let a0 = ctx(regs, 0x28C74);
@@ -456,10 +456,8 @@ pub fn decode_resolve(regs: &Regs) -> Result<super::msaa::ResolvePair, &'static 
     {
         return Err(mr::RESOLVE_FORM);
     }
-    if super::drawstate::is_integer(source.format) {
-        return Err(mr::RESOLVE_INTEGER);
-    }
-    Ok(super::msaa::ResolvePair { source, dest, samples: 1 << nf })
+    let mode = super::msaa::resolve_mode(super::drawstate::is_integer(source.format));
+    Ok(super::msaa::ResolvePair { source, dest, samples: 1 << nf, mode })
 }
 
 /// The colour slots a draw writes. `Ok(all None)`: colour is disabled (CB_COLOR_CONTROL.MODE 0) or no slot is
@@ -651,9 +649,10 @@ pub(in crate::gpu) fn decode(regs: &Regs, sel: ColorSelect) -> Result<(Targets, 
 pub struct PassViews {
     pub area: (u32, u32),
     pub colors: Vec<Option<vk::ImageView>>,
-    /// The view each colour attachment is resolved into when the instance ends (VkRenderingAttachmentInfo::resolveImageView, AVERAGE): empty for
-    /// a draw, one entry for each attachment of a CB RESOLVE (`decode_resolve`).
-    pub resolves: Vec<Option<vk::ImageView>>,
+    /// The view each colour attachment is resolved into when the instance ends, and the resolve mode (VkRenderingAttachmentInfo::resolveImageView,
+    /// `msaa::resolve_mode`: AVERAGE, or SAMPLE_ZERO for an integer format): empty for a draw, one entry for each attachment of a CB RESOLVE
+    /// (`decode_resolve`).
+    pub resolves: Vec<Option<(vk::ImageView, vk::ResolveModeFlags)>>,
     pub depth: Option<(vk::ImageView, bool, bool)>,
     /// How the depth and stencil attachment is held (the image is also sampled by the draws when it is not `Attachment`: `DescWrite::DepthRead`).
     pub depth_form: DepthForm,
@@ -728,13 +727,13 @@ pub fn attachment(view: Option<vk::ImageView>, layout: vk::ImageLayout) -> vk::R
     }
 }
 
-/// `attachment` of a colour attachment that is resolved into `resolve` when the instance ends: VK_RESOLVE_MODE_AVERAGE_BIT, which is the one mode
-/// Vulkan has for a non-integer colour format (VUID-VkRenderingAttachmentInfo-imageView-06129 and the resolve mode rules); the resolve view's layout is
-/// the attachment's. The multisampled contents are kept (STORE): a later draw of the surface reads them.
-pub fn attachment_resolve(view: Option<vk::ImageView>, resolve: Option<vk::ImageView>, layout: vk::ImageLayout) -> vk::RenderingAttachmentInfo<'static> {
+/// `attachment` of a colour attachment that is resolved into `resolve` when the instance ends, by `mode` (`msaa::resolve_mode`: AVERAGE for a non-integer
+/// colour format, SAMPLE_ZERO for an integer one; VUID-VkRenderingAttachmentInfo-imageView-06129 and the resolve mode rules); the resolve view's layout
+/// is the attachment's. The multisampled contents are kept (STORE): a later draw of the surface reads them.
+pub fn attachment_resolve(view: Option<vk::ImageView>, resolve: Option<vk::ImageView>, mode: vk::ResolveModeFlags, layout: vk::ImageLayout) -> vk::RenderingAttachmentInfo<'static> {
     let a = attachment(view, layout);
     match (view, resolve) {
-        (Some(_), Some(r)) => a.resolve_mode(vk::ResolveModeFlags::AVERAGE).resolve_image_view(r).resolve_image_layout(layout),
+        (Some(_), Some(r)) => a.resolve_mode(mode).resolve_image_view(r).resolve_image_layout(layout),
         _ => a,
     }
 }
@@ -1558,8 +1557,11 @@ mod tests {
         // A rasterizer of 4 samples over a one-sample slot: Vulkan's rule that every attachment has the rasterization count.
         set(&mut r, 0x28BE0, 2);
         assert_eq!(decode(&r, sel(&r)), Err(crate::gpu::native_frame::msaa::refusal::TARGET_SAMPLES_DIFFER));
-        // 16 samples and the values the register database does not name: no layout and no image.
-        for l in 4..8 {
+        // 16 samples over one-sample slots: the rule every attachment has (a draw with attachments is at most 8 samples, `msaa::decide`); the values the
+        // register database does not name: no layout and no image.
+        set(&mut r, 0x28BE0, 4);
+        assert_eq!(decode(&r, sel(&r)), Err(crate::gpu::native_frame::msaa::refusal::TARGET_SAMPLES_DIFFER));
+        for l in 5..8 {
             set(&mut r, 0x28BE0, l);
             assert_eq!(decode(&r, sel(&r)), Err(refusal::MSAA_UNSUPPORTED), "{l}");
         }
@@ -1969,7 +1971,7 @@ mod tests {
         for l in 1..=3u32 {
             let r = multisampled(l);
             let (t, _) = decode(&r, all_sel(&r)).unwrap();
-            assert_eq!(t.raster, Raster { samples: 1 << l, locations: Locations::Standard }, "{} samples", 1 << l);
+            assert_eq!(t.raster, Raster { samples: 1 << l, locations: Locations::Standard, per_sample: false }, "{} samples", 1 << l);
             // One written slot over a one-sample slot, or a slot of another count: the Vulkan rule.
             for bad in [0u32, l % 3 + 1] {
                 let mut r = multisampled(l);
@@ -2068,23 +2070,40 @@ mod tests {
             edit(&mut r);
             assert_eq!(decode_resolve(&r), Err(name), "{what}");
         }
-        // An integer format has no Vulkan average.
+        // The resolve mode follows the format: an integer one resolves by sample zero (the one mode Vulkan has for it), any other by the average.
+        let mut modes = Vec::new();
+        for number in 0..8u32 {
+            let mut r = resolve_regs();
+            for n in 0..2u32 {
+                set(&mut r, 0x28C70 + 0x3C * n, (10 << 2) | (number << 8));
+            }
+            if let Ok(p) = decode_resolve(&r) {
+                assert_eq!(p.mode, crate::gpu::native_frame::msaa::resolve_mode(crate::gpu::native_frame::drawstate::is_integer(p.source.format)), "number type {number}");
+                modes.push((number, p.mode));
+            }
+        }
+        assert!(modes.contains(&(4, vk::ResolveModeFlags::SAMPLE_ZERO)) && modes.contains(&(5, vk::ResolveModeFlags::SAMPLE_ZERO)), "UINT and SINT: {modes:?}");
+        assert!(modes.contains(&(0, vk::ResolveModeFlags::AVERAGE)), "UNORM: {modes:?}");
+        // Every other check is unchanged for an integer pair: a different size is still the form refusal.
         let mut r = resolve_regs();
         for n in 0..2u32 {
             set(&mut r, 0x28C70 + 0x3C * n, (10 << 2) | (4 << 8));
         }
-        assert_eq!(decode_resolve(&r), Err(mr::RESOLVE_INTEGER));
+        set(&mut r, 0x28EC0 + 4, (127 << 14) | 127);
+        assert_eq!(decode_resolve(&r), Err(mr::RESOLVE_FORM));
     }
 
     #[test]
-    fn the_resolve_attachment_is_an_average_into_the_given_view() {
+    fn the_resolve_attachment_resolves_into_the_given_view_by_the_given_mode() {
         use ash::vk::Handle;
         let (v, d) = (vk::ImageView::from_raw(5), vk::ImageView::from_raw(6));
-        let a = attachment_resolve(Some(v), Some(d), vk::ImageLayout::GENERAL);
+        let z = attachment_resolve(Some(v), Some(d), vk::ResolveModeFlags::SAMPLE_ZERO, vk::ImageLayout::GENERAL);
+        assert_eq!((z.resolve_mode, z.resolve_image_view), (vk::ResolveModeFlags::SAMPLE_ZERO, d));
+        let a = attachment_resolve(Some(v), Some(d), vk::ResolveModeFlags::AVERAGE, vk::ImageLayout::GENERAL);
         assert_eq!((a.image_view, a.resolve_image_view, a.resolve_mode, a.resolve_image_layout), (v, d, vk::ResolveModeFlags::AVERAGE, vk::ImageLayout::GENERAL));
         assert_eq!((a.load_op, a.store_op), (vk::AttachmentLoadOp::LOAD, vk::AttachmentStoreOp::STORE));
         // No resolve view: the plain attachment of a draw, byte for byte.
-        let p = attachment_resolve(Some(v), None, vk::ImageLayout::GENERAL);
+        let p = attachment_resolve(Some(v), None, vk::ResolveModeFlags::AVERAGE, vk::ImageLayout::GENERAL);
         let q = attachment(Some(v), vk::ImageLayout::GENERAL);
         assert_eq!((p.resolve_mode, p.resolve_image_view, p.image_view, p.load_op, p.store_op), (q.resolve_mode, q.resolve_image_view, q.image_view, q.load_op, q.store_op));
     }

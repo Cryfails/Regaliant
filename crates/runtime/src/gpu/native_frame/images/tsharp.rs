@@ -944,6 +944,7 @@ impl NativeImages {
                 dcc_clear,
                 skip_layers: 0,
                 samples: s.samples,
+                locations: false,
                 prt_zero: !write && uses.prt_zero_ok() && prt_zero_exact(twin.unwrap_or(s.format)) && prt_view_ok(&s.swizzle),
             };
             // A store-only view reads nothing (`view_levels_check`): the DCC start hole of the image it makes is not its own.

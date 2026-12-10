@@ -11,7 +11,7 @@ fn color_target_from_cb_registers() {
     set(&mut r, 0x28EC0 + 4 * slot, (3839 << 14) | 2159);
     set(&mut r, 0x28EE0 + 4 * slot, 27 << 14);
     let t = color_target_spec(&r, slot).unwrap();
-    assert_eq!(t, TargetSpec { base: 0x10bf900000, format: vk::Format::R16G16B16A16_SFLOAT, width: 3840, height: 2160, layers: 1, slice: 0, slice_count: 1, sw_mode: 27, compressed: true, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0 });
+    assert_eq!(t, TargetSpec { base: 0x10bf900000, format: vk::Format::R16G16B16A16_SFLOAT, width: 3840, height: 2160, layers: 1, slice: 0, slice_count: 1, sw_mode: 27, compressed: true, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples: 1 });
     assert_eq!(color_target_spec(&r, 0).unwrap_err(), name::TARGET_UNBOUND);
     assert_eq!(color_target_spec(&r, 8).unwrap_err(), name::TARGET_UNBOUND);
     // A format with no Vulkan format; a mip; an array.
@@ -131,7 +131,7 @@ fn the_memory_a_surface_covers_counts_every_array_slice_and_names_what_it_cannot
     // A type that is no surface of either kind: the texture's own refusal.
     assert_eq!(texture_bytes(&with(3, (good()[3] & 0x0fff_ffff) | (8 << 28))), Err(name::TEXTURE_TYPE));
     // A colour target: the base and the layout of its registers' size (3840x2160 RG16F in mode 27 pads to 128x128 blocks).
-    let t = TargetSpec { base: 0x10d0980000, format: vk::Format::R16G16_SFLOAT, width: 3840, height: 2160, layers: 1, slice: 0, slice_count: 1, sw_mode: 27, compressed: false, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0 };
+    let t = TargetSpec { base: 0x10d0980000, format: vk::Format::R16G16_SFLOAT, width: 3840, height: 2160, layers: 1, slice: 0, slice_count: 1, sw_mode: 27, compressed: false, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples: 1 };
     assert_eq!(target_bytes(&t, false), Ok(GuestRange { base: 0x10d0980000, len: 3840 * 2176 * 4 }));
     // The stencil plane: one byte a texel, its own base and mode.
     let t = TargetSpec { format: vk::Format::D32_SFLOAT_S8_UINT, ..t };
@@ -271,4 +271,52 @@ fn a_draw_that_was_not_recorded_voids_the_pending_metadata_fills_of_the_targets_
     let mut s = NativeImages::new();
     ImageStore::unrun_target_write(&mut s, &r, Some(slot));
     assert!(s.meta.is_empty());
+}
+
+
+/// A multisampled colour target: CB_COLORn_ATTRIB NUM_SAMPLES (bits 14:12) and NUM_FRAGMENTS (16:15) are each the log2 of the count; equal, the target has
+/// that many samples; unequal (EQAA) or with FMASK or CMASK on (INFO bits 13 and 14) it is a named refusal. A one-sample target is as it was.
+#[test]
+fn a_multisampled_color_target_names_its_samples_and_refuses_eqaa_and_metadata() {
+    let slot = 2u32;
+    let base_regs = || {
+        let mut r = Regs::new();
+        set(&mut r, 0x28C60 + 0x3C * slot, 0x10bf_9000);
+        set(&mut r, 0x28C70 + 0x3C * slot, (10 << 2) | (0 << 8));
+        set(&mut r, 0x28EC0 + 4 * slot, (127 << 14) | 63);
+        set(&mut r, 0x28EE0 + 4 * slot, 27 << 14);
+        r
+    };
+    let attrib = 0x28C74 + 0x3C * slot;
+    assert_eq!(color_target_spec(&base_regs(), slot).unwrap().samples, 1);
+    for log2 in 1u32..=3 {
+        let mut r = base_regs();
+        set(&mut r, attrib, (log2 << 12) | (log2 << 15));
+        let t = color_target_spec(&r, slot).unwrap();
+        assert_eq!((t.samples, t.width, t.height), (1 << log2, 128, 64), "log2 {log2}");
+        assert_eq!(target_bytes(&t, false).unwrap().len, NativeLayout::for_game_msaa(&SurfaceDesc { sw_mode: 27, format: layout_format(4), width: 128, height: 64, levels: 1, slices: 1, linear_pitch: None }, 1 << log2).unwrap().slice_size);
+    }
+    // More samples than fragments (EQAA): the fragment planes are not the samples.
+    let mut r = base_regs();
+    set(&mut r, attrib, (3 << 12) | (2 << 15));
+    assert_eq!(color_target_spec(&r, slot).unwrap_err(), name::TARGET_MSAA_EQAA);
+    // FMASK (INFO bit 14) or CMASK (bit 13) bytes on a multisampled target: not planes of samples.
+    for bit in [13u32, 14] {
+        let mut r = base_regs();
+        set(&mut r, attrib, (2 << 12) | (2 << 15));
+        set(&mut r, 0x28C70 + 0x3C * slot, (10 << 2) | (1 << bit));
+        assert_eq!(color_target_spec(&r, slot).unwrap_err(), name::TARGET_MSAA_METADATA, "bit {bit}");
+    }
+}
+
+/// A multisampled depth target: DB_Z_INFO NUM_SAMPLES (bits 3:2) is the log2 of the count.
+#[test]
+fn a_multisampled_depth_target_reads_db_z_info_samples() {
+    for log2 in 0u32..=3 {
+        let mut r = Regs::new();
+        set(&mut r, 0x28040, 3 | (log2 << 2) | (24 << 4));
+        set(&mut r, 0x28048, 0x10d2_9600);
+        set(&mut r, 0x2801C, 1919 | (1079 << 16));
+        assert_eq!(depth_target_spec(&r).unwrap().samples, 1 << log2, "log2 {log2}");
+    }
 }

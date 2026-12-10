@@ -40,6 +40,8 @@ pub struct TargetSpec {
     pub stencil_tiled: bool,
     /// Depth only: the swizzle mode of the stencil plane (DB_STENCIL_INFO bits 8:4, its own field), 0 without a stencil plane.
     pub stencil_sw_mode: u32,
+    /// Samples per pixel: 1, or 2, 4 or 8 (CB_COLORn_ATTRIB NUM_SAMPLES and NUM_FRAGMENTS, or DB_Z_INFO NUM_SAMPLES: each the log2 of the count).
+    pub samples: u32,
 }
 
 /// The slice range a CB_COLORn_VIEW names: (first, last). AMD's register database (Mesa `gfx103.json` type CB_COLOR0_VIEW): SLICE_START
@@ -114,8 +116,19 @@ pub fn color_target_spec(regs: &Regs, slot: u32) -> Result<TargetSpec, &'static 
         return Err(name::TARGET_VIEW);
     }
     // The image must hold every slice any slot on this base views.
+    // CB_COLORn_ATTRIB (0x28C74 + 0x3C n) NUM_SAMPLES bits 14:12 and NUM_FRAGMENTS bits 16:15 (AMD's gfx10.3 register database, `CB_COLOR0_ATTRIB`): each
+    // the log2 of its count. One fragment per sample is plain multisampling (`MsaaLayout`: one plane per sample); more samples than fragments is EQAA,
+    // whose FMASK maps them (its own mechanism). FAST_CLEAR (INFO bit 13) and COMPRESSION (bit 14) mean CMASK and FMASK bytes, not planes of samples.
+    let attrib = r(0x14);
+    let (log_samples, log_frags) = ((attrib >> 12) & 7, (attrib >> 15) & 3);
+    if log_samples != log_frags {
+        return Err(name::TARGET_MSAA_EQAA);
+    }
+    if log_frags != 0 && info & ((1 << 13) | (1 << 14)) != 0 {
+        return Err(name::TARGET_MSAA_METADATA);
+    }
     let layers = (0..8).filter_map(one).filter(|o| o.0 == base).map(|o| (o.3 + 1).max(o.4)).max().unwrap_or(1).max(last + 1).max(a3_layers);
-    Ok(TargetSpec { base, format, width: ((a2 >> 14) & 0x3FFF) + 1, height: (a2 & 0x3FFF) + 1, layers, slice: first, slice_count: last - first + 1, sw_mode: (a3 >> 14) & 0x1F, compressed: info & (1 << 28) != 0, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0 })
+    Ok(TargetSpec { base, format, width: ((a2 >> 14) & 0x3FFF) + 1, height: (a2 & 0x3FFF) + 1, layers, slice: first, slice_count: last - first + 1, sw_mode: (a3 >> 14) & 0x1F, compressed: info & (1 << 28) != 0, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples: 1 << log_frags })
 }
 
 /// The depth (and stencil) target from DB_*: D16, D32, or D32 with the stencil plane.
@@ -158,6 +171,8 @@ pub fn depth_target_spec(regs: &Regs) -> Result<TargetSpec, &'static str> {
         stencil_tiled: zinfo & (1 << 29) != 0 && sinfo & (1 << 29) == 0,
         // DB_STENCIL_INFO bits 8:4: the stencil plane's own swizzle mode (Mesa gfx103.json DB_STENCIL_INFO.SW_MODE).
         stencil_sw_mode: if sinfo & 1 != 0 { (sinfo >> 4) & 0x1F } else { 0 },
+        // DB_Z_INFO NUM_SAMPLES (bits 3:2, Mesa gfx103.json `DB_Z_INFO`): the log2 of the sample count.
+        samples: 1 << ((zinfo >> 2) & 3),
     })
 }
 
@@ -320,6 +335,13 @@ pub(super) fn slice_extent(layout: &Result<NativeLayout, Refusal>, desc: &Surfac
 
 /// The guest memory a target covers, or the name of why its extent is not known.
 pub fn target_bytes(t: &TargetSpec, depth: bool) -> Result<super::compute::GuestRange, &'static str> {
+    // A multisampled target's slice holds every fragment plane (`MsaaLayout`: `pitch * height * element bytes * fragments`).
+    if t.samples > 1 {
+        let desc = SurfaceDesc { slices: 1, ..target_desc(t, depth) };
+        let slice = NativeLayout::for_game_msaa(&desc, t.samples).map_err(|r| r.name())?.slice_size;
+        let len = slice.checked_mul(u64::from(t.layers.max(1))).ok_or("extent_overflow")?;
+        return Ok(super::compute::GuestRange { base: t.base, len });
+    }
     Ok(super::compute::GuestRange { base: t.base, len: extent_bytes(&target_desc(t, depth))? })
 }
 
@@ -372,7 +394,7 @@ impl NativeImages {
                 }
             }
         }
-        let family = Family { format: t.format, width: t.width, height: t.height, volume_depth: None, levels: 1, sw_mode: t.sw_mode };
+        let family = Family { format: t.format, width: t.width, height: t.height, volume_depth: None, levels: 1, sw_mode: t.sw_mode, samples: t.samples };
         // The planes the bind covers were taken above. A bind of a depth-and-stencil format is a shape like any other here
         // (the AskedShape `stencil` flag is for a texture read of a stencil format); a held depth-and-stencil image of
         // another shape stays with the checks below, which refuse it by name.
@@ -442,7 +464,7 @@ impl NativeImages {
             }
         } else {
             let desc = target_desc(&TargetSpec { layers, ..t }, depth);
-            let layout = NativeLayout::for_game(&desc);
+            let layout = if t.samples > 1 { NativeLayout::for_game_msaa(&desc, t.samples) } else { NativeLayout::for_game(&desc) };
             // A whole-plane one-byte fill of the stencil plane the bind names: the stencil aspect is cleared to that byte
             // after the image is made, so the plane is no hole.
             let plane_fill = stencil.filter(|_| depth && layers == t.layers && t.stencil_base != 0 && t.stencil_base != t.base).and_then(|r| stencil_plane_fill(&self.fills, (t.stencil_base, r.len), t.stencil_tiled));
@@ -481,6 +503,7 @@ impl NativeImages {
                 dcc_clear: None,
                 skip_layers: 0,
                 prt_zero: false,
+                samples: t.samples,
             };
             // The rows the ledger kept for the imported depth plane (what the read image's writers did) outlive the new image's
             // own creation records, as `grow` keeps them.

@@ -323,6 +323,10 @@ impl NativeImages {
         if want.is_empty() {
             return Ok(None);
         }
+        // A stale cell of a multisampled image is refilled by no buffer copy (Vulkan: they take a one-sample image).
+        if e.samples > 1 {
+            return Err(name::IMAGE_MSAA_COPY);
+        }
         // What the cell's bytes are and where they lie: a layout and a layer stride, or the write cannot be applied.
         if e.metadata {
             return Err(name::IMAGE_GUEST_BYTES_COMPRESSED);

@@ -520,6 +520,8 @@ fn run(dir: &Path, frame: usize, out: &Path) -> Result<(), String> {
                                 Dim::Cube => "cube",
                                 Dim::CubeArray => "cube_array",
                                 Dim::D3 => "3d",
+                                Dim::D2Msaa => "2d_msaa",
+                                Dim::D2MsaaArray => "2d_msaa_array",
                             },
                             spec.layers,
                             spec.t.sw_mode,

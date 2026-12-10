@@ -223,12 +223,20 @@ impl NativeImages {
         if u64::from(old::texel_bytes(e.format)) != 1u64 << layout.elem_log2 {
             return Verdict::Refuse(name::IMAGE_GUEST_FORMAT);
         }
+        if layout.thick.is_some() && layout.mips.iter().any(|m| m.tail.is_some()) {
+            return Verdict::Refuse(name::IMAGE_GUEST_VOLUME_TAIL);
+        }
+        // A multisampled image is read back by the engine's own kernel (`msaaimg`): it needs the storage use the image was made with and a device that
+        // enables multisampled storage images (Vulkan: `vkCmdCopyImageToBuffer` takes only a one-sample image). Cost: one comparison for a one-sample image.
+        if e.samples > 1 && !(e.msaa_storage && msaaimg::available()) {
+            return Verdict::Refuse(name::IMAGE_MSAA_STORAGE);
+        }
         // Contents the image holds must be proven (a command that ran wrote them, or the save does), as for any read of them.
         if let Some((n, _)) = self.ledger.unproven(base, 0, e.levels.saturating_sub(1), (layer, 1), e.holes(), e.incomplete) {
             return Verdict::Refuse(n);
         }
         // A level no upload and no command filled holds nothing of the memory's: it is not synced, and so the memory is not the image's.
-        let mips = if layout.thick.is_some() { 1 } else { layout.mips.len() };
+        let mips = layout.mips.len();
         if mips > e.levels as usize || (0..mips as u32).any(|l| !(l >= e.filled.0 && l <= e.filled.1 || self.ledger.level_recorded(base, l, (layer, 1)))) {
             return Verdict::Refuse(name::TEXTURE_VIEW_UNFILLED);
         }
@@ -427,12 +435,22 @@ impl NativeImages {
             aspect: vk::ImageAspectFlags,
             base: u64,
             first_layer: bool,
+            /// The fragment count and the plane stride of a multisampled image (its layers are read by `msaaimg`'s kernel, one region a layer, the
+            /// words in part-major, sample-minor order), and the storage view the kernel binds.
+            msaa: Option<(u32, u64, vk::ImageView, u32)>,
             /// Per layer: the arena range, its buffer, and per mip the region and the kernel's words.
             /// (A layer whose bytes a newer buffer write holds in places is given in the parts the image owns: one set of words per part.)
             layers: Vec<(GuestRange, BufRef, Vec<(Region, Vec<[u32; 28]>)>)>,
         }
         let mut copies: Vec<ToSync> = Vec::new();
         let mut staged = 0u64;
+        // The storage views the multisampled images' kernel binds (made once each).
+        let mut ms_views: HashMap<u64, vk::ImageView> = HashMap::new();
+        for (base, _) in &plan {
+            if self.surfaces[base].samples > 1 {
+                ms_views.insert(*base, self.msaa_storage_view(*base)?);
+            }
+        }
         for (base, owed) in &plan {
             let e = &self.surfaces[base];
             let (lo, ss, _) = geometry(e).expect("a surface with a layer owed has a geometry");
@@ -444,7 +462,7 @@ impl NativeImages {
                     return Err(name::IMAGE_GPU_WRITTEN_NONRESIDENT);
                 }
                 let buf = io.arena.locate(range).map_err(|_| name::IMAGE_GPU_WRITTEN_RANGE)?;
-                let mips = if layout.thick.is_some() { 1 } else { layout.mips.len() };
+                let mips = layout.mips.len();
                 // The parts of the layer the image owns: the layer less what buffer writes newer than the image's own wrote (a layer none
                 // wrote over is one part). Ordered writes only: `layer_verdict` refused the layer otherwise.
                 let stamp = self.layer_stamp(*base, e, l);
@@ -454,17 +472,32 @@ impl NativeImages {
                     continue;
                 }
                 let mut each = Vec::new();
+                if let Some(ms) = layout.msaa.as_deref() {
+                    // One region a layer: the fragment planes, `plane_stride` apart; the words of every part and sample, part-major.
+                    let stride = msaaimg::plane_stride(ms.width, ms.height, ms.elem_log2);
+                    let mut words: Vec<[u32; 28]> = Vec::new();
+                    for &(lo, hi) in &mine {
+                        for s in 0..ms.frags {
+                            words.push(ms.plane_words(s, l, lo, hi).ok_or(name::IMAGE_GPU_WRITTEN_RANGE)?);
+                        }
+                    }
+                    each.push((Region { mip: 0, layer: l, buffer_offset: staged, width: ms.width, height: ms.height, depth: ms.frags }, words));
+                    staged += stride * u64::from(ms.frags);
+                    layers.push((range, buf, each));
+                    continue;
+                }
                 for mip in 0..mips {
                     let m = &layout.mips[mip];
                     let words: Vec<[u32; 28]> = mine.iter().map(|&(lo, hi)| layout.device_words(mip, l, lo, hi).ok_or(name::IMAGE_GPU_WRITTEN_RANGE)).collect::<Result<_, _>>()?;
-                    let depth = layout.thick.as_ref().map_or(1, |t| t.depth);
+                    let depth = layout.thick.as_ref().map_or(1, |t| t.mip_depth[mip]);
                     let region = Region { mip: mip as u32, layer: l, buffer_offset: staged, width: m.texel_w, height: m.texel_h, depth };
                     staged += super::super::gpudetile::slot_bytes(words[0][7]);
                     each.push((region, words));
                 }
                 layers.push((range, buf, each));
             }
-            copies.push(ToSync { image: e.image, aspect: e.aspect, base: *base, first_layer: owed.first() == Some(&0), layers });
+            let msaa = layout.msaa.as_deref().map(|ms| (ms.frags, msaaimg::plane_stride(ms.width, ms.height, ms.elem_log2), ms_views[base], ms.elem_log2));
+            copies.push(ToSync { image: e.image, aspect: e.aspect, base: *base, first_layer: owed.first() == Some(&0), msaa, layers });
         }
         let c = ctx();
         let (staging, memory, addr) = c.device_buffer_addressed(staged, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST).map_err(|e| {
@@ -477,12 +510,28 @@ impl NativeImages {
         // memory are ordered before it and later readers after it (`buffer_use`), as every writing command declares its ranges.
         let mut jobs = Vec::new();
         for cp in &copies {
-            io.rec.image_use(cp.image, cp.aspect, Use::TransferSrc);
+            // (A multisampled image is read by a storage-image kernel: `GENERAL`, not a transfer source.)
+            io.rec.image_use(cp.image, cp.aspect, if cp.msaa.is_some() { Use::Write } else { Use::TransferSrc });
             for (_, buf, _) in &cp.layers {
                 io.rec.buffer_use(*buf, Use::Write);
             }
         }
+        let mut loads: Vec<msaaimg::Job> = Vec::new();
         for cp in &copies {
+            if let Some((frags, stride, view, elem_log2)) = cp.msaa {
+                // The fragment planes of each layer written to the staging, `stride` bytes apart; then each plane scattered into the guest
+                // layout by `tile_native` with the plane's words (`MsaaLayout::plane_words`).
+                for (_, buf, each) in &cp.layers {
+                    let dst = c.buffer_address(buf.buffer).wrapping_add(buf.offset);
+                    for (r, ws) in each {
+                        loads.push(msaaimg::Job { view, addr: addr + r.buffer_offset, width: r.width, height: r.height, frags, elem_log2, layer: r.layer, stride });
+                        for (i, w) in ws.iter().enumerate() {
+                            jobs.push(super::super::gpudetile::Job { src: addr + r.buffer_offset + (i as u64 % u64::from(frags)) * stride, dst, words: *w });
+                        }
+                    }
+                }
+                continue;
+            }
             // Vulkan, vkCmdCopyImageToBuffer: the rows of each mip and layer are written tightly packed (`bufferRowLength` and
             // `bufferImageHeight` 0 mean the image extent's own), the same rows `detile_native` writes.
             let regions: Vec<vk::BufferImageCopy> = cp
@@ -506,6 +555,7 @@ impl NativeImages {
                 }
             }
         }
+        msaaimg::record(io.rec.cmd(), &loads, true)?;
         super::super::gpudetile::record_tile(io.rec.cmd(), &jobs)?;
         let mut n_layers = 0u64;
         let mut bytes = 0u64;
@@ -637,6 +687,8 @@ mod tests {
             stencil_absorbed: false,
             stencil_tiled: false,
             stencil_sw_mode: 0,
+            samples: 1,
+            msaa_storage: false,
         }
     }
 

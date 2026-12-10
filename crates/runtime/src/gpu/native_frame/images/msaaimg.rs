@@ -1,0 +1,444 @@
+//! Multisampled images: a multisampled T# (types 14 and 15) or colour or depth target is a Vulkan image of the same sample count, given the
+//! guest bytes through `MsaaLayout` (one plane per sample) and giving them back, where the device offers it.
+//!
+//! What the rules rest on (each quoted where it is used):
+//! - RDNA2 ISA, the image resource: "base level: ... For MSAA, this should be set to 0"; "last level: ... For MSAA, holds log2(number of
+//!   samples)"; type 14 is 2d-msaa, 15 2d-msaa-array. The sample count is LAST_LEVEL; MAX_MIP ("For MSAA, holds the number of samples") is
+//!   not read for it, whichever of the count or its log2 a title writes there (`samples_of_tsharp`).
+//! - Vulkan, `VkImageCreateInfo`: `samples` is a count the format supports with the usage and flags (`vkGetPhysicalDeviceImageFormatProperties`
+//!   `sampleCounts`), and an image of more than one sample is `TYPE_2D`, one mip level, `OPTIMAL` tiling. A sample count the device does not
+//!   report makes no image: `image_msaa_samples_unsupported` (the device's report, never a card name).
+//! - Vulkan, `vkCmdCopyBufferToImage` and `vkCmdCopyImageToBuffer`: the image must have a sample count of `VK_SAMPLE_COUNT_1_BIT`. So the fragments
+//!   of a multisampled image are moved by the engine's own kernels (`rdna::kernels::msaa_image_store` and `msaa_image_load`): `OpImageWrite` and
+//!   `OpImageRead` with the `Sample` operand on a storage image (`shaderStorageImageMultisample`, Vulkan VUID-VkImageCreateInfo-usage-00968 asks
+//!   that feature for a storage image of more than one sample). Without the feature a colour surface's contents cannot be moved:
+//!   `image_msaa_storage_unsupported`. A depth format is no storage-image format: `image_msaa_depth_contents_unserved`.
+//! - The bytes are moved, never converted: the kernels bind the image through a view of the unsigned integer format of the element's size
+//!   (R8, R16, R32, R32G32 or R32G32B32A32 UINT), a view format of the same size class (`VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT`; the storage use is
+//!   asked with `VK_IMAGE_CREATE_EXTENDED_USAGE_BIT`, so it need not be a use of the image's own format).
+//!
+//! Cost, per surface: one `vkGetPhysicalDeviceImageFormatProperties` the first time a (format, usage, flags) is asked (cached); a surface's first
+//! contents are one CPU detile per layer (`MsaaLayout::detile_slice_into`, as a single-sample upload's) and one dispatch per layer over every fragment;
+//! a sync back is one dispatch per layer and, per sample plane, one `tile_native` dispatch. Nothing runs per draw or per frame for a surface the frame
+//! does not read or write.
+
+use super::*;
+use crate::gpu::native_pass::direct::work::{DeviceWork, Site};
+use std::sync::{Mutex, OnceLock};
+
+/// What the device reports for one image shape: the sample counts of `vkGetPhysicalDeviceImageFormatProperties` (empty when the call fails: the shape
+/// is not offered at all) and whether `shaderStorageImageMultisample` is enabled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct MsaaReport {
+    pub counts: vk::SampleCountFlags,
+    pub storage: bool,
+}
+
+/// The `VkSampleCountFlagBits` of a fragment count the layout models (2, 4 or 8).
+pub(super) fn count_flag(samples: u32) -> Option<vk::SampleCountFlags> {
+    match samples {
+        2 => Some(vk::SampleCountFlags::TYPE_2),
+        4 => Some(vk::SampleCountFlags::TYPE_4),
+        8 => Some(vk::SampleCountFlags::TYPE_8),
+        _ => None,
+    }
+}
+
+/// The sample count of a multisampled T# from its view fields: BASE_LEVEL 0 and LAST_LEVEL the log2 of 2, 4 or 8 (RDNA2 ISA, image resource). MAX_MIP is
+/// read as nothing but a check: 0, the count or its log2 (the ISA says "the number of samples"; a title that writes the log2 or leaves 0 is no other
+/// surface). Any other field is `texture_msaa_range_unmodeled`.
+pub fn samples_of_tsharp(base_level: u32, last_level: u32, max_mip: u32) -> Result<u32, &'static str> {
+    if base_level != 0 || !(1..=3).contains(&last_level) {
+        return Err(name::TEXTURE_MSAA_RANGE);
+    }
+    let samples = 1u32 << last_level;
+    if max_mip != 0 && max_mip != samples && max_mip != last_level {
+        return Err(name::TEXTURE_MSAA_RANGE);
+    }
+    Ok(samples)
+}
+
+/// The decision for one multisampled image: the sample count flag to make it with, and whether its contents can be moved at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Offer {
+    pub flag: vk::SampleCountFlags,
+    /// Ok when the guest bytes can be put in the image and read back; else the name of why not.
+    pub contents: Result<(), &'static str>,
+}
+
+/// What the device offers for a surface of `samples` fragments: its report lists the count, or the surface is `image_msaa_samples_unsupported`
+/// (an unmodeled count, 1 or 16, is the same refusal: no `MsaaLayout` and no image of it). The contents are served only for a colour image on a device
+/// that enables `shaderStorageImageMultisample`.
+pub(super) fn offer(samples: u32, depth: bool, r: &MsaaReport) -> Result<Offer, &'static str> {
+    let flag = count_flag(samples).filter(|f| r.counts.contains(*f)).ok_or(name::IMAGE_MSAA_SAMPLES)?;
+    let contents = if depth {
+        Err(name::IMAGE_MSAA_DEPTH)
+    } else if !r.storage {
+        Err(name::IMAGE_MSAA_STORAGE)
+    } else {
+        Ok(())
+    };
+    Ok(Offer { flag, contents })
+}
+
+/// The unsigned integer format of the same texel size, through which a fragment's bytes are moved as they are.
+pub(super) fn uint_format(texel_bytes: u32) -> Option<vk::Format> {
+    match texel_bytes {
+        1 => Some(vk::Format::R8_UINT),
+        2 => Some(vk::Format::R16_UINT),
+        4 => Some(vk::Format::R32_UINT),
+        8 => Some(vk::Format::R32G32_UINT),
+        16 => Some(vk::Format::R32G32B32A32_UINT),
+        _ => None,
+    }
+}
+
+/// The usage of a multisampled image: sampled, copied (`vkCmdCopyImage` between two images of one sample count), a target, and a storage image
+/// where the contents are served. `color_attachment` is the format's `COLOR_ATTACHMENT` feature.
+pub(super) fn usage_ms(depth: bool, color_attachment: bool, storage: bool) -> vk::ImageUsageFlags {
+    let mut u = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
+    if depth {
+        return u | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
+    }
+    if color_attachment {
+        u |= vk::ImageUsageFlags::COLOR_ATTACHMENT;
+    }
+    if storage {
+        u |= vk::ImageUsageFlags::STORAGE;
+    }
+    u
+}
+
+/// The creation flags of a multisampled image: a colour image whose contents are served is viewed as the unsigned integer format of its size
+/// (`MUTABLE_FORMAT`) with a storage use the view's format supports (`EXTENDED_USAGE`).
+pub(super) fn create_flags(depth: bool, storage: bool) -> vk::ImageCreateFlags {
+    if depth || !storage {
+        vk::ImageCreateFlags::empty()
+    } else {
+        vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE
+    }
+}
+
+/// Bytes between two sample planes in the staging a kernel reads or writes: a plane's tight bytes, a multiple of 16.
+pub(super) fn plane_stride(width: u32, height: u32, elem_log2: u32) -> u64 {
+    (u64::from(width) * u64::from(height) << elem_log2).next_multiple_of(16)
+}
+
+/// The sample counts the device reports for the image shape `(format, usage, flags)`, asked once and kept: those of
+/// `vkGetPhysicalDeviceImageFormatProperties` for a 2D optimal-tiling image; a failed call is no counts.
+pub(super) fn sample_counts(format: vk::Format, usage: vk::ImageUsageFlags, flags: vk::ImageCreateFlags) -> vk::SampleCountFlags {
+    static SEEN: OnceLock<Mutex<std::collections::HashMap<(i32, u32, u32), vk::SampleCountFlags>>> = OnceLock::new();
+    let c = ctx();
+    let mut seen = SEEN.get_or_init(Default::default).lock().unwrap();
+    *seen.entry((format.as_raw(), usage.as_raw(), flags.as_raw())).or_insert_with(|| {
+        unsafe { c.instance.get_physical_device_image_format_properties(c.pdev, format, vk::ImageType::TYPE_2D, vk::ImageTiling::OPTIMAL, usage, flags) }.map_or(vk::SampleCountFlags::empty(), |f| f.sample_counts)
+    })
+}
+
+/// How a multisampled image is made: its usage and creation flags, and what the device offers for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Shape {
+    pub usage: vk::ImageUsageFlags,
+    pub flags: vk::ImageCreateFlags,
+    pub offer: Offer,
+}
+
+/// The shape of a multisampled image of `samples` fragments, from what the device reports. The storage use (the contents) is tried first where the
+/// device enables `shaderStorageImageMultisample` and the format has an integer view of its size; a device that lists the count only without it makes
+/// the image without it, and its contents are `image_msaa_storage_unsupported`. `counts(usage, flags)` is the device's list for a shape.
+pub(super) fn shape(samples: u32, depth: bool, color_attachment: bool, storage_feature: bool, uint_view: bool, counts: impl Fn(vk::ImageUsageFlags, vk::ImageCreateFlags) -> vk::SampleCountFlags) -> Result<Shape, &'static str> {
+    let tries: &[bool] = if !depth && storage_feature && uint_view { &[true, false] } else { &[false] };
+    let mut why = name::IMAGE_MSAA_SAMPLES;
+    for &storage in tries {
+        let (usage, flags) = (usage_ms(depth, color_attachment, storage), create_flags(depth, storage));
+        match offer(samples, depth, &MsaaReport { counts: counts(usage, flags), storage: storage && storage_feature }) {
+            Ok(offer) => return Ok(Shape { usage, flags, offer }),
+            Err(e) => why = e,
+        }
+    }
+    Err(why)
+}
+
+/// What a guest-bytes sync of a multisampled image needs from the device (`NativeImages::layer_verdict`): the refusal, if any.
+pub(super) fn sync_refusal(samples: u32, depth: bool, storage: bool) -> Option<&'static str> {
+    if samples <= 1 {
+        None
+    } else if depth {
+        Some(name::IMAGE_MSAA_DEPTH)
+    } else if !storage {
+        Some(name::IMAGE_MSAA_STORAGE)
+    } else {
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The kernels' pipelines and their recording
+// ---------------------------------------------------------------------------------------------
+
+struct Pipe {
+    pipeline: vk::Pipeline,
+    layout: vk::PipelineLayout,
+}
+
+/// One dispatch: the fragments of array layer `layer` of the image view (`view`, the unsigned integer view of the whole array) and the planes at `addr`.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Job {
+    pub view: vk::ImageView,
+    pub addr: u64,
+    pub width: u32,
+    pub height: u32,
+    pub frags: u32,
+    pub elem_log2: u32,
+    pub layer: u32,
+    pub stride: u64,
+}
+
+impl Job {
+    /// The kernel's push constants (`rdna::kernels::msaa_image_store`).
+    pub fn push_constants(&self) -> [u32; 16] {
+        let mut pc = [0u32; 16];
+        pc[0] = self.addr as u32;
+        pc[1] = (self.addr >> 32) as u32;
+        pc[2] = self.width;
+        pc[3] = self.height;
+        pc[4] = self.frags;
+        pc[5] = self.elem_log2;
+        pc[6] = self.layer;
+        pc[7] = self.stride as u32;
+        pc[8] = self.count();
+        pc
+    }
+
+    /// Fragments in the dispatch.
+    pub fn count(&self) -> u32 {
+        self.frags * self.width * self.height
+    }
+}
+
+fn pipe_of(load: bool) -> Result<&'static Pipe, &'static str> {
+    static STORE: OnceLock<Result<Pipe, String>> = OnceLock::new();
+    static LOAD: OnceLock<Result<Pipe, String>> = OnceLock::new();
+    (if load { &LOAD } else { &STORE })
+        .get_or_init(|| {
+            let c = ctx();
+            if !c.device_addresses || !c.storage_image_multisample {
+                return Err("no buffer device addresses or no multisampled storage images".to_string());
+            }
+            unsafe {
+                let binding = [vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE)];
+                let set = c.device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR).bindings(&binding), None).map_err(|e| format!("msaa image set layout: {e}"))?;
+                let ranges = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 4 * rdna::kernels::MSAA_IMAGE_PC_WORDS as u32 }];
+                let sets = [set];
+                let layout = c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&sets).push_constant_ranges(&ranges), None).map_err(|e| format!("msaa image layout: {e}"))?;
+                let code = if load { rdna::kernels::msaa_image_load() } else { rdna::kernels::msaa_image_store() };
+                let module = c.device.work_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None, Site::Exec).map_err(|e| format!("msaa image module: {e}"))?;
+                let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
+                let ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
+                // The engine's own fixed pipeline, made once, as the device detiler's.
+                let pipeline = c.device.work_compute_pipelines(vk::PipelineCache::null(), &[ci], None, Site::Exec).map_err(|(_, e)| format!("msaa image pipeline: {e}"));
+                c.device.destroy_shader_module(module, None);
+                Ok(Pipe { pipeline: pipeline?[0], layout })
+            }
+        })
+        .as_ref()
+        .map_err(|e| {
+            crate::warn!("native_frame: the multisampled image {} kernel is unavailable: {e}", if load { "load" } else { "store" });
+            name::IMAGE_MSAA_STORAGE
+        })
+}
+
+/// Whether the engine's multisampled image kernels can run on this device (buffer addresses, multisampled storage images, the two pipelines).
+pub(super) fn available() -> bool {
+    pipe_of(false).is_ok() && pipe_of(true).is_ok()
+}
+
+/// Records the dispatches of `jobs` into `cb`: the image (its views in `GENERAL`, the caller's `image_use` of `Use::Write`) written from the planes
+/// (`load` false) or the planes written from the image (`load` true). One global barrier before, one after, as `gpudetile::record`'s.
+pub(super) fn record(cb: vk::CommandBuffer, jobs: &[Job], load: bool) -> Result<(), &'static str> {
+    if jobs.is_empty() {
+        return Ok(());
+    }
+    let pipe = pipe_of(load)?;
+    let c = ctx();
+    let before = [vk::MemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+        .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+        .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+        .dst_access_mask(vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_STORAGE_WRITE)];
+    let after = [vk::MemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+        .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
+        .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+        .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
+    unsafe {
+        c.device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&before));
+        c.device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
+        for j in jobs {
+            let info = [vk::DescriptorImageInfo::default().image_view(j.view).image_layout(vk::ImageLayout::GENERAL)];
+            let write = [vk::WriteDescriptorSet::default().dst_binding(0).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&info)];
+            c.push_descriptors(cb, vk::PipelineBindPoint::COMPUTE, pipe.layout, 0, &write);
+            let bytes: Vec<u8> = j.push_constants().iter().flat_map(|w| w.to_le_bytes()).collect();
+            c.device.cmd_push_constants(cb, pipe.layout, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
+            let n = u64::from(j.count());
+            let gx = n.div_ceil(u64::from(rdna::kernels::MSAA_IMAGE_LOCAL_SIZE)).clamp(1, 65535) as u32;
+            let gy = n.div_ceil(u64::from(rdna::kernels::MSAA_IMAGE_ROW)).max(1) as u32;
+            c.device.cmd_dispatch(cb, gx, gy, 1);
+        }
+        c.device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&after));
+    }
+    Ok(())
+}
+
+/// The key of the unsigned integer storage view of the whole array of a multisampled colour image: what the kernels bind.
+pub(super) fn storage_key(format: vk::Format, layers: u32) -> Result<ViewKey, &'static str> {
+    let view_format = uint_format(old::texel_bytes(format)).ok_or(name::IMAGE_MSAA_STORAGE)?;
+    Ok(ViewKey {
+        ty: vk::ImageViewType::TYPE_2D_ARRAY.as_raw(),
+        format: view_format.as_raw(),
+        aspect: vk::ImageAspectFlags::COLOR.as_raw(),
+        comps: [vk::ComponentSwizzle::IDENTITY.as_raw(); 4],
+        levels: (0, 1),
+        layers: (0, layers),
+        min_lod: 0,
+        purpose: Purpose::Storage,
+    })
+}
+
+/// The planes of one layer to put in a new multisampled image: where the first plane lies on the device (the planes follow `plane_stride` apart).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Fill {
+    pub layer: u32,
+    pub addr: u64,
+}
+
+impl NativeImages {
+    /// The storage view of the multisampled image held at `base` (made once): what the sync's load kernel binds.
+    pub(super) fn msaa_storage_view(&mut self, base: u64) -> Result<vk::ImageView, &'static str> {
+        let e = self.surfaces.get_mut(&base).ok_or(name::IMAGE_CREATE)?;
+        let key = storage_key(e.format, e.layers)?;
+        Self::view_in(e, base, key)
+    }
+
+    /// The first contents of a multisampled colour image just made: one `msaa_image_store` dispatch per layer from the planes at `fills`. The image
+    /// is moved to the layout a storage write needs (`Use::Write`), which orders it after the pattern clear recorded before.
+    pub(super) fn record_msaa_store(&mut self, io: &mut Io<'_>, e: &mut Entry, base: u64, ms: &detile::MsaaLayout, fills: &[Fill]) -> Result<(), &'static str> {
+        let key = storage_key(e.format, e.layers)?;
+        let view = Self::view_in(e, base, key)?;
+        io.rec.image_use(e.image, e.aspect, Use::Write);
+        let stride = plane_stride(ms.width, ms.height, ms.elem_log2);
+        let jobs: Vec<Job> = fills.iter().map(|f| Job { view, addr: f.addr, width: ms.width, height: ms.height, frags: ms.frags, elem_log2: ms.elem_log2, layer: f.layer, stride }).collect();
+        record(io.rec.cmd(), &jobs, false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn report(counts: vk::SampleCountFlags, storage: bool) -> MsaaReport {
+        MsaaReport { counts, storage }
+    }
+
+    /// An MSAA T#: the sample count is LAST_LEVEL's log2, BASE_LEVEL is 0, MAX_MIP is 0, the count or its log2; anything else is named.
+    #[test]
+    fn the_sample_count_of_a_multisampled_tsharp_is_last_levels_log2() {
+        for (last, samples) in [(1u32, 2u32), (2, 4), (3, 8)] {
+            for mm in [0, samples, last] {
+                assert_eq!(samples_of_tsharp(0, last, mm), Ok(samples), "last {last} max_mip {mm}");
+            }
+            assert_eq!(samples_of_tsharp(0, last, 15), Err(name::TEXTURE_MSAA_RANGE));
+        }
+        for (base, last) in [(1u32, 2u32), (0, 0), (0, 4), (0, 15), (2, 3)] {
+            assert_eq!(samples_of_tsharp(base, last, 0), Err(name::TEXTURE_MSAA_RANGE), "base {base} last {last}");
+        }
+    }
+
+    /// A made-up device report (no card, no vendor): the count is made where the report lists it and refused by name where it does not, and the
+    /// contents follow the storage feature and the aspect.
+    #[test]
+    fn a_made_up_device_report_without_the_sample_count_makes_no_image() {
+        let two_four = vk::SampleCountFlags::TYPE_1 | vk::SampleCountFlags::TYPE_2 | vk::SampleCountFlags::TYPE_4;
+        let r = report(two_four, true);
+        assert_eq!(offer(2, false, &r), Ok(Offer { flag: vk::SampleCountFlags::TYPE_2, contents: Ok(()) }));
+        assert_eq!(offer(4, false, &r), Ok(Offer { flag: vk::SampleCountFlags::TYPE_4, contents: Ok(()) }));
+        // The report has no 8: refused by name, not made with a smaller count.
+        assert_eq!(offer(8, false, &r), Err(name::IMAGE_MSAA_SAMPLES));
+        // A count the layout does not model is the same refusal.
+        for n in [0u32, 1, 3, 16] {
+            assert_eq!(offer(n, false, &report(vk::SampleCountFlags::from_raw(0x7f), true)), Err(name::IMAGE_MSAA_SAMPLES), "{n}");
+        }
+        // A failed query lists nothing.
+        assert_eq!(offer(2, false, &report(vk::SampleCountFlags::empty(), true)), Err(name::IMAGE_MSAA_SAMPLES));
+        // The image is made without the storage feature, its contents are the named refusal; a depth image's are named whatever the feature.
+        assert_eq!(offer(4, false, &report(two_four, false)).unwrap().contents, Err(name::IMAGE_MSAA_STORAGE));
+        assert_eq!(offer(4, true, &r).unwrap().contents, Err(name::IMAGE_MSAA_DEPTH));
+    }
+
+    /// `shape` over a made-up device: the storage shape first, the plain one when the device lists the count only without the storage use, and a
+    /// named refusal when it lists the count under neither (each answer from the report alone).
+    #[test]
+    fn the_shape_takes_the_storage_use_only_where_the_device_lists_the_count_with_it() {
+        use vk::SampleCountFlags as S;
+        let with_storage = |u: vk::ImageUsageFlags, _f: vk::ImageCreateFlags| if u.contains(vk::ImageUsageFlags::STORAGE) { S::TYPE_1 | S::TYPE_4 } else { S::TYPE_1 | S::TYPE_4 | S::TYPE_8 };
+        let a = shape(4, false, true, true, true, with_storage).unwrap();
+        assert!(a.usage.contains(vk::ImageUsageFlags::STORAGE) && a.flags.contains(vk::ImageCreateFlags::MUTABLE_FORMAT) && a.offer == Offer { flag: S::TYPE_4, contents: Ok(()) });
+        // 8 samples are listed only without the storage use: the image is made, its contents named.
+        let b = shape(8, false, true, true, true, with_storage).unwrap();
+        assert!(!b.usage.contains(vk::ImageUsageFlags::STORAGE) && b.flags.is_empty() && b.offer == Offer { flag: S::TYPE_8, contents: Err(name::IMAGE_MSAA_STORAGE) });
+        // 2 samples: listed under neither.
+        assert_eq!(shape(2, false, true, true, true, with_storage), Err(name::IMAGE_MSAA_SAMPLES));
+        // A device without the feature never asks for the storage use.
+        let c = shape(4, false, true, false, true, |u, _| if u.contains(vk::ImageUsageFlags::STORAGE) { S::empty() } else { S::TYPE_1 | S::TYPE_4 }).unwrap();
+        assert_eq!(c.offer.contents, Err(name::IMAGE_MSAA_STORAGE));
+        // A depth image: its contents are named whatever the device enables.
+        let d = shape(4, true, false, true, false, |_, _| S::TYPE_1 | S::TYPE_4).unwrap();
+        assert_eq!((d.offer.contents, d.flags.is_empty()), (Err(name::IMAGE_MSAA_DEPTH), true));
+    }
+
+    /// The usage and the flags follow the same two facts; a depth image has neither the storage use nor the mutable format.
+    #[test]
+    fn usage_and_flags_follow_the_storage_offer() {
+        let u = usage_ms(false, true, true);
+        assert!(u.contains(vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED));
+        assert!(!usage_ms(false, true, false).contains(vk::ImageUsageFlags::STORAGE));
+        assert!(!usage_ms(false, false, true).contains(vk::ImageUsageFlags::COLOR_ATTACHMENT));
+        let d = usage_ms(true, false, true);
+        assert!(d.contains(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT) && !d.contains(vk::ImageUsageFlags::STORAGE));
+        assert_eq!(create_flags(false, true), vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE);
+        assert_eq!(create_flags(false, false), vk::ImageCreateFlags::empty());
+        assert_eq!(create_flags(true, true), vk::ImageCreateFlags::empty());
+    }
+
+    /// Every element size a layout has (1 to 16 bytes) has an integer format of exactly that size; no other size has.
+    #[test]
+    fn every_element_size_has_a_uint_view_of_its_own_size() {
+        for (bytes, fmt) in [(1u32, vk::Format::R8_UINT), (2, vk::Format::R16_UINT), (4, vk::Format::R32_UINT), (8, vk::Format::R32G32_UINT), (16, vk::Format::R32G32B32A32_UINT)] {
+            assert_eq!(uint_format(bytes), Some(fmt));
+            assert_eq!(old::texel_bytes(fmt), bytes);
+        }
+        for bytes in [0u32, 3, 6, 12, 32] {
+            assert_eq!(uint_format(bytes), None);
+        }
+    }
+
+    /// The plane stride is the plane's tight bytes rounded to 16, and the sync's gate names depth and a missing feature, never a one-sample image.
+    #[test]
+    fn plane_stride_and_the_sync_gate() {
+        assert_eq!(plane_stride(133, 71, 0), (133u64 * 71).next_multiple_of(16));
+        assert_eq!(plane_stride(64, 64, 2), 64 * 64 * 4);
+        assert_eq!(sync_refusal(1, true, false), None);
+        assert_eq!(sync_refusal(4, false, true), None);
+        assert_eq!(sync_refusal(4, false, false), Some(name::IMAGE_MSAA_STORAGE));
+        assert_eq!(sync_refusal(4, true, true), Some(name::IMAGE_MSAA_DEPTH));
+    }
+
+    /// The push constants and the dispatch size are the kernel's (`rdna::kernels::msaa_image_store`): fragments = planes x pixels.
+    #[test]
+    fn the_job_pushes_what_the_kernel_reads() {
+        let j = Job { view: vk::ImageView::null(), addr: 0x1_2345_6780, width: 133, height: 71, frags: 4, elem_log2: 2, layer: 3, stride: plane_stride(133, 71, 2) };
+        let pc = j.push_constants();
+        assert_eq!((pc[0], pc[1], pc[2], pc[3], pc[4], pc[5], pc[6], pc[7], pc[8]), (0x2345_6780, 1, 133, 71, 4, 2, 3, plane_stride(133, 71, 2) as u32, 4 * 133 * 71));
+        assert_eq!(rdna::kernels::MSAA_IMAGE_PC_WORDS, pc.len());
+    }
+}

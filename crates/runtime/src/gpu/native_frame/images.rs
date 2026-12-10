@@ -40,6 +40,7 @@ pub use evict::evict_counts;
 mod guestsync;
 mod ledger;
 mod memplace;
+mod msaaimg;
 pub(crate) use memplace::SharedPlacer;
 mod planes;
 mod refill;
@@ -80,6 +81,7 @@ pub use target_spec::*;
 use planes::*;
 pub use ledger::*;
 pub use upload::*;
+pub use msaaimg::samples_of_tsharp;
 
 // ---------------------------------------------------------------------------------------------
 // Names (stable: rows and holes-<i>.txt are matched by them)
@@ -93,7 +95,7 @@ pub mod name {
     pub const TEXTURE_MIN_LOD: &str = "texture_min_lod";
     /// The T# min lod is above the index of the view's last mip level (Vulkan VUID-VkImageViewMinLodCreateInfoEXT-minLod-06456).
     pub const TEXTURE_MIN_LOD_RANGE: &str = "texture_min_lod_beyond_view";
-    /// 1D, 1D array, MSAA or no type.
+    /// 1D, 1D array or no type (MSAA T# types 14 and 15 are `msaaimg`'s).
     pub const TEXTURE_TYPE: &str = "texture_type_unmapped";
     /// A 2D T# two bindings of one draw read in two forms, a plain 2D image and a one-layer 2D array (`ImageUses`): one view cannot be both.
     pub const IMAGE_VIEW_FORMS_DIFFER: &str = "image_view_forms_differ";
@@ -101,7 +103,7 @@ pub mod name {
     pub const TEXTURE_3D: &str = "texture_3d_unmodeled";
     /// A 3D T# whose swizzle mode is not the one the extent is sized for (64 KiB S, mode 9).
     pub const TEXTURE_3D_MODE: &str = "texture_3d_mode_unmodeled";
-    /// A 3D T# of more than one level (the chain's layout is not sized), or whose element is not 1 to 16 bytes plain.
+    /// A 3D T# whose element is a block format (every level of a plain volume is laid out, `detile::NativeLayout::for_game_3d`).
     pub const TEXTURE_3D_MIPS: &str = "texture_3d_mips_unmodeled";
     /// The T# format has no Vulkan format here.
     pub const TEXTURE_FORMAT: &str = "texture_format_unmapped";
@@ -171,6 +173,32 @@ pub mod name {
     pub const IMAGE_GUEST_LAYOUT_UNKNOWN: &str = "image_guest_layout_unknown";
     /// A buffer reader meets a depth or stencil image's memory: the engine gives guest bytes of colour images only.
     pub const IMAGE_GUEST_DEPTH_UNSERVED: &str = "image_guest_depth_unserved";
+    /// A volume of several levels whose chain has a mip in the tail: the device detiler's volume form has no room for a tail mip's coordinates
+    /// (`NativeLayout::device_words`), so the memory is not put in the image's order on the device; the CPU detiler lays the mip out.
+    pub const IMAGE_GUEST_VOLUME_TAIL: &str = "image_guest_volume_tail_unserved";
+    /// A multisampled T# (type 14 or 15) whose view fields are not what the ISA defines for one: BASE_LEVEL other than 0, LAST_LEVEL not
+    /// the log2 of 2, 4 or 8 samples, or a MAX_MIP past the same count (RDNA2 ISA, T# word 3 BASE_LEVEL/LAST_LEVEL, word 5 MAX_MIP).
+    pub const TEXTURE_MSAA_RANGE: &str = "texture_msaa_range_unmodeled";
+    /// The device's report (`vkGetPhysicalDeviceImageFormatProperties`, `sampleCounts` for the image's format, usage and flags) does not list the
+    /// surface's sample count: no multisampled image of it is made (Vulkan, VkImageCreateInfo: `samples` must be a count the format supports).
+    pub const IMAGE_MSAA_SAMPLES: &str = "image_msaa_samples_unsupported";
+    /// The device does not enable `shaderStorageImageMultisample` (or reports no storage use for the format's size class): a multisampled image
+    /// cannot be given the guest bytes nor give them back, since `vkCmdCopyBufferToImage` and `vkCmdCopyImageToBuffer` need a one-sample image.
+    pub const IMAGE_MSAA_STORAGE: &str = "image_msaa_storage_unsupported";
+    /// A multisampled depth image has no contents from guest bytes and gives none back: a depth format is no storage-image format and no
+    /// buffer copy takes a multisampled image, so a target's start is a named hole and a texture of it is refused.
+    pub const IMAGE_MSAA_DEPTH: &str = "image_msaa_depth_contents_unserved";
+    /// A multisampled surface whose samples and fragments differ (EQAA: `CB_COLORn_ATTRIB` NUM_SAMPLES above NUM_FRAGMENTS): the fragment
+    /// plane count is not the sample count, and FMASK (which maps them) is its own mechanism.
+    pub const TARGET_MSAA_EQAA: &str = "target_eqaa_unmodeled";
+    /// A multisampled colour target with FMASK or CMASK metadata on (`CB_COLORn_INFO` FAST_CLEAR bit 13 or COMPRESSION bit 14): those bytes are not a
+    /// plane of samples. FMASK and CMASK are their own mechanism (the metadata decompress), not this piece's; the name is `targets.rs`' own.
+    pub const TARGET_MSAA_METADATA: &str = "target_cmask_fmask_unmodeled";
+    /// A copy between a multisampled image and a differently shaped one (a refill of a stale multisampled cell through the arena, a stand-in's
+    /// copy): only a direct copy of an image of the same shape is made, since the buffer copies take a one-sample image.
+    pub const IMAGE_MSAA_COPY: &str = "image_msaa_copy_unserved";
+    /// A shader stores through a multisampled T# (the stage's multisampled image dimension is sampled and fetched here, never stored).
+    pub const TEXTURE_MSAA_STORE: &str = "texture_msaa_store_unmodeled";
     /// A buffer reader meets an image whose texel size is not the guest element size of its layout (a format the engine converted).
     pub const IMAGE_GUEST_FORMAT: &str = "image_guest_format_unserved";
     /// A buffer, CP, DMA or fill write over the memory of an image cell the engine cannot apply to the image: the cell's guest bytes are not given by
@@ -468,6 +496,10 @@ struct Entry {
     /// The swizzle mode of the stencil plane's memory (DB_STENCIL_INFO, [`TargetSpec::stencil_sw_mode`]): what an image that
     /// takes the plane (`depth_plane_to_colour`) is made with, so the depth bind that follows finds it (`holds_stencil_plane`).
     stencil_sw_mode: u32,
+    /// Samples per pixel: 1, or 2, 4 or 8 for a multisampled image (`msaaimg`).
+    samples: u32,
+    /// A multisampled colour image made with the storage use (the engine's kernels can write and read its fragments); false for a plain image.
+    msaa_storage: bool,
 }
 
 /// An image of a base that another shape (format or size) of the same memory took the place of: its ledger rows, and
@@ -762,6 +794,8 @@ struct Plan {
     /// (`prt_zero_ok`, `prt_zero_exact`, `prt_view_ok`): the upload keeps it. False: a layer over such a span is not read
     /// (`prt_nonresident_value_unproven`).
     prt_zero: bool,
+    /// Samples per pixel: 1, or 2, 4 or 8 (`msaaimg`); the layout is then `NativeLayout::for_game_msaa`'s.
+    samples: u32,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1050,7 +1084,8 @@ impl NativeImages {
 
     /// The image behind a guest base (read back, copies).
     pub fn image_at(&self, base: u64) -> Option<(vk::Image, vk::Format, vk::ImageAspectFlags)> {
-        self.surfaces.get(&base).map(|e| (e.image, e.format, e.aspect))
+        // (The sheet tool copies the image to a buffer, which Vulkan takes only from a one-sample image: a multisampled surface is not listed.)
+        self.surfaces.get(&base).filter(|e| e.samples == 1).map(|e| (e.image, e.format, e.aspect))
     }
 
     /// The frame-start holes of the target at `base` (the pattern it was made with: unproven contents, DCC, HTILE,

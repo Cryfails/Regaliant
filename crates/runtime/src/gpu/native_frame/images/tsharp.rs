@@ -136,6 +136,10 @@ pub enum Dim {
     CubeArray,
     /// A volume (T# TYPE 10): one `VkImage` of `TYPE_3D`, one level, the T#'s depth in slices.
     D3,
+    /// A multisampled 2D surface (T# TYPE 14) and its array (TYPE 15): one `VkImage` of `TYPE_2D` with the T#'s sample count, one level
+    /// (`msaaimg`). Viewed as `TYPE_2D` or `TYPE_2D_ARRAY` (Vulkan VUID-VkImageViewCreateInfo-image-04972).
+    D2Msaa,
+    D2MsaaArray,
 }
 
 /// A T# that passed every check, with the layout `detile.rs` gives it (or the refusal that makes it a hole).
@@ -149,6 +153,8 @@ pub struct TextureSpec {
     pub layers: u32,
     /// The volume's depth in slices (a `Dim::D3` T#), else 1.
     pub depth: u32,
+    /// Samples per pixel: 1, or 2, 4 or 8 for a multisampled T# (`Dim::D2Msaa`, `Dim::D2MsaaArray`).
+    pub samples: u32,
     /// The view's range.
     pub base_level: u32,
     pub view_levels: u32,
@@ -178,6 +184,10 @@ pub struct ViewFill {
 /// outside the resource) or when it disagrees with this layout: another slice size or layer count, or a view mip
 /// whose bytes are not inside [lo, hi). A disagreement is never trusted either way.
 pub fn view_fill(s: &TextureSpec) -> Option<ViewFill> {
+    // A multisampled surface is read whole: one level of every fragment plane (`msaaimg`), no interval of a slice.
+    if s.samples > 1 {
+        return None;
+    }
     let layout = s.layout.as_ref().ok()?;
     let (slice, layers, lo, hi) = old::guest_view_extent(&s.t)?;
     if slice != layout.slice_size || layers != s.layers || hi > slice || lo >= hi {
@@ -387,7 +397,7 @@ pub const IDENTITY: vk::ComponentMapping = vk::ComponentMapping { r: vk::Compone
 pub fn texture_layers(words: &[u32; 8]) -> (u32, u32) {
     let t = Tsharp::decode(words);
     match t.ty {
-        11 | 13 => (t.base_array, t.depth.max(1).saturating_sub(t.base_array).max(1)),
+        11 | 13 | 15 => (t.base_array, t.depth.max(1).saturating_sub(t.base_array).max(1)),
         _ => (0, 1),
     }
 }
@@ -436,8 +446,23 @@ pub(super) fn texture_spec_levels(words: &[u32; 8], lax: bool, all_levels: bool,
         11 if t.depth.saturating_sub(t.base_array) == 6 => Dim::Cube,
         11 if t.depth.saturating_sub(t.base_array) % 6 == 0 && t.depth > t.base_array => Dim::CubeArray,
         10 => Dim::D3,
+        14 => Dim::D2Msaa,
+        15 => Dim::D2MsaaArray,
         _ => return Err(name::TEXTURE_TYPE),
     };
+    // A multisampled T#: the sample count is LAST_LEVEL's log2, BASE_LEVEL is 0 (RDNA2 ISA, image resource; `msaaimg::samples_of_tsharp`), and the
+    // resource is one level. The view is that one level, so the level fields are read once here and are 0 and 0 below.
+    let msaa = matches!(dim, Dim::D2Msaa | Dim::D2MsaaArray);
+    if msaa && storage {
+        // No storage use of a multisampled T#: the stage's image dimension has no multisampled storage form here.
+        return Err(name::TEXTURE_MSAA_STORE);
+    }
+    let samples = if msaa { super::msaaimg::samples_of_tsharp(t.base_level, t.last_level, t.max_mip)? } else { 1 };
+    let mut t = t;
+    if msaa {
+        t.last_level = 0;
+        t.max_mip = 0;
+    }
     // A 2D T# the stage's code reads as a 2D array of slice 0 (`stagedecode::dim_agrees`): the one-layer 2D-array view of its
     // layer, sampled or stored through (a storage view of a 2D image is a 2D-array view of layerCount 1 as well: Vulkan, "Image View
     // Type" table, a 2D-array view of a 2D image). A T# two bindings read in both forms is one view of one type, so it is refused.
@@ -446,14 +471,13 @@ pub(super) fn texture_spec_levels(words: &[u32; 8], lax: bool, all_levels: bool,
         return Err(name::IMAGE_VIEW_FORMS_DIFFER);
     }
     if dim == Dim::D3 {
-        // The same refusals as `texture_3d_bytes`: a mode `detile::volume_mode` lays out and one level. (The T#'s SRV or UAV bit, w5 bit 0,
+        // The same refusals as `texture_3d_bytes`: a mode `detile::volume_mode` lays out. (The T#'s SRV or UAV bit, w5 bit 0,
         // is an unread bit here, so only a shader resource view reaches this point, where the ISA says "base_array ignored".)
         if !super::detile::volume_mode(t.sw_mode) {
             return Err(name::TEXTURE_3D_MODE);
         }
-        if (if t.max_mip > 0 { t.max_mip + 1 } else { t.last_level + 1 }) != 1 || t.base_level != 0 {
-            return Err(name::TEXTURE_3D_MIPS);
-        }
+        // (Every level of the volume is laid out: `detile::NativeLayout::for_game_3d` takes the mip chain of AMD's `ComputeSurfaceInfoMacroTiled`;
+        // the level range is checked below as for any other T#, against the chain the volume's own size allows.)
     }
     let format = old::vk_format(t.format).filter(|f| old::texel_bytes(*f) != 0).ok_or(name::TEXTURE_FORMAT)?;
     if dim == Dim::D3 && super::detile::format_elem(t.format).is_ok_and(|(_, block)| block) {
@@ -461,7 +485,8 @@ pub(super) fn texture_spec_levels(words: &[u32; 8], lax: bool, all_levels: bool,
     }
     let swizzle = swizzle_of(t.dst_sel).ok_or(name::TEXTURE_DST_SEL)?;
     // The resource's mip count (T# MAX_MIP) when it is set, else the view's last level.
-    let longest = t.width.max(t.height);
+    // (A volume's chain runs to 1x1x1: its depth counts in the longest side, Vulkan's `floor(log2(max(width, height, depth))) + 1` levels.)
+    let longest = if dim == Dim::D3 { t.width.max(t.height).max(t.depth) } else { t.width.max(t.height) };
     let levels = if all_levels { 32 - longest.leading_zeros() } else if t.max_mip > 0 { t.max_mip + 1 } else { (t.last_level + 1).max(1) };
     // A storage view reads BASE_LEVEL only (`texture_spec_view`): its LAST_LEVEL is not checked and the view is that level.
     let mut t = t;
@@ -474,19 +499,25 @@ pub(super) fn texture_spec_levels(words: &[u32; 8], lax: bool, all_levels: bool,
         return Err(name::TEXTURE_MIPS);
     }
     let layers = match dim {
-        Dim::D2 | Dim::D3 => 1,
+        Dim::D2 | Dim::D3 | Dim::D2Msaa => 1,
         _ => t.depth.max(1),
     };
     let (base_layer, view_layers) = match dim {
-        Dim::D2 | Dim::D3 => (0, 1),
+        Dim::D2 | Dim::D3 | Dim::D2Msaa => (0, 1),
         _ => (t.base_array, layers.saturating_sub(t.base_array).max(1)),
     };
     let dim = if array_view { Dim::D2Array } else { dim };
     let depth = if dim == Dim::D3 { t.depth } else { 1 };
     let linear_pitch = linearpitch::linear_pitch(&t)?;
     let desc = SurfaceDesc { sw_mode: t.sw_mode, format: t.format, width: t.width, height: t.height, levels, slices: if dim == Dim::D3 { depth } else { layers }, linear_pitch };
-    let layout = if dim == Dim::D3 { NativeLayout::for_game_3d(&desc) } else { NativeLayout::for_game(&desc) };
-    Ok(TextureSpec { t, format, dim, levels, layers, depth, base_level: t.base_level, view_levels: t.last_level.saturating_sub(t.base_level) + 1, base_layer, view_layers, swizzle, layout, dcc: words[6] & DCC_ENABLE != 0, desc })
+    let layout = if dim == Dim::D3 {
+        NativeLayout::for_game_3d(&desc)
+    } else if msaa {
+        NativeLayout::for_game_msaa(&desc, samples)
+    } else {
+        NativeLayout::for_game(&desc)
+    };
+    Ok(TextureSpec { t, format, dim, levels, layers, depth, samples, base_level: t.base_level, view_levels: t.last_level.saturating_sub(t.base_level) + 1, base_layer, view_layers, swizzle, layout, dcc: words[6] & DCC_ENABLE != 0, desc })
 }
 
 /// The guest memory a T# covers (every slice of its mip chain), or the name of why its extent is not known (the T#
@@ -506,6 +537,7 @@ pub fn texture_bytes(words: &[u32; 8]) -> Result<super::compute::GuestRange, &'s
 /// chain refuses by its own name as before.
 pub fn texture_write_bytes(words: &[u32; 8]) -> Result<super::compute::GuestRange, &'static str> {
     match texture_bytes(words) {
+        Err(name::TEXTURE_MIPS) if Tsharp::decode(words).ty == 10 => texture_3d_bytes_levels(words, true),
         Err(name::TEXTURE_MIPS) => {
             let s = texture_spec_levels(words, true, true, false, ImageUses::default())?;
             Ok(super::compute::GuestRange { base: s.t.base, len: extent_bytes(&s.desc)? })
@@ -514,12 +546,18 @@ pub fn texture_write_bytes(words: &[u32; 8]) -> Result<super::compute::GuestRang
     }
 }
 
-/// A 3D volume's memory (single level), from AMD's address library (`Lib::ComputeBlockDimensionForSurf`, `Gfx10Lib::ComputeSurfaceInfoMacroTiled`):
+/// A 3D volume's memory (every level), from AMD's address library (`Lib::ComputeBlockDimensionForSurf`, `Gfx10Lib::ComputeSurfaceInfoMacroTiled`):
 /// a thick mode (5, 9, 17, 21, 25, 26) has the block `Block1K_3d[element]` grown evenly over width, height and depth (the odd bit to depth
 /// first, then height), a thin mode (24, 27) the 2D block with depth 1 (`detile::volume_block_log2`); the pitch and height round up to the
-/// block, the depth to the block's slices, and the surface is pitch x height x slices elements. Any other mode (`volume_mode`),
-/// more than one level, or an element that is not 1 to 16 plain bytes is refused by name.
+/// block, the depth to the block's slices, and a chain of several levels is the one of `NativeLayout::for_game_3d` (mip tail, slabs). Any other mode (`volume_mode`),
+/// a block format, or an element that is not 1 to 16 plain bytes is refused by name.
 fn texture_3d_bytes(words: &[u32; 8]) -> Result<super::compute::GuestRange, &'static str> {
+    texture_3d_bytes_levels(words, false)
+}
+
+/// [`texture_3d_bytes`]; `all_levels`: the level range is not read, the volume is taken to hold every level its size allows (the bound of a
+/// write whose T# names a range the decode does not map, `texture_write_bytes`).
+fn texture_3d_bytes_levels(words: &[u32; 8], all_levels: bool) -> Result<super::compute::GuestRange, &'static str> {
     let t = Tsharp::decode(words);
     if t.base == 0 {
         return Err(name::TEXTURE_BASE);
@@ -527,20 +565,20 @@ fn texture_3d_bytes(words: &[u32; 8]) -> Result<super::compute::GuestRange, &'st
     if !super::detile::volume_mode(t.sw_mode) {
         return Err(name::TEXTURE_3D_MODE);
     }
-    // One level: the same rule the 2D decode reads the level count by (T# MAX_MIP, else the last level).
-    let levels = if t.max_mip > 0 { t.max_mip + 1 } else { t.last_level + 1 };
-    if levels != 1 || t.base_level != 0 {
-        return Err(name::TEXTURE_3D_MIPS);
+    // The resource's level count: the same rule the 2D decode reads it by (T# MAX_MIP, else the last level); a range that runs past the chain
+    // the volume's size allows is `texture_mip_range_unmapped`, as for any T#.
+    let longest = 32 - t.width.max(t.height).max(t.depth).leading_zeros();
+    let levels = if all_levels { longest } else if t.max_mip > 0 { t.max_mip + 1 } else { t.last_level + 1 };
+    if !all_levels && (levels > longest || t.last_level < t.base_level) {
+        return Err(name::TEXTURE_MIPS);
     }
-    let (elem_log2, block) = super::detile::format_elem(t.format).map_err(|r| r.name())?;
+    let (_, block) = super::detile::format_elem(t.format).map_err(|r| r.name())?;
     if block {
         return Err(name::TEXTURE_3D_MIPS);
     }
-    let (lw, lh, ld) = super::detile::volume_block_log2(t.sw_mode, elem_log2).ok_or(name::TEXTURE_3D_MODE)?;
-    let (bw, bh, bd) = (1u32 << lw, 1u32 << lh, 1u32 << ld);
-    let (pitch, height, slices) = (u64::from(t.width.next_multiple_of(bw)), u64::from(t.height.next_multiple_of(bh)), u64::from(t.depth.next_multiple_of(bd)));
-    let len = pitch.checked_mul(height).and_then(|v| v.checked_mul(slices)).and_then(|v| v.checked_mul(1 << elem_log2)).ok_or("extent_overflow")?;
-    Ok(super::compute::GuestRange { base: t.base, len })
+    // The whole chain (`NativeLayout::for_game_3d`: mips, the mip tail and the slabs of `blockSlices`); one level is the one mip.
+    let layout = NativeLayout::for_game_3d(&SurfaceDesc { sw_mode: t.sw_mode, format: t.format, width: t.width, height: t.height, levels, slices: t.depth, linear_pitch: None }).map_err(|r| r.name())?;
+    Ok(super::compute::GuestRange { base: t.base, len: layout.slice_size })
 }
 
 pub(super) fn is_int(format: vk::Format) -> bool {
@@ -905,6 +943,7 @@ impl NativeImages {
                 dcc_saved,
                 dcc_clear,
                 skip_layers: 0,
+                samples: s.samples,
                 prt_zero: !write && uses.prt_zero_ok() && prt_zero_exact(twin.unwrap_or(s.format)) && prt_view_ok(&s.swizzle),
             };
             // A store-only view reads nothing (`view_levels_check`): the DCC start hole of the image it makes is not its own.
@@ -923,7 +962,11 @@ impl NativeImages {
         }
         // A storage view is single level and keeps the identity mapping; a sampled view carries the T#'s swizzle.
         let ty = match s.dim {
-            Dim::D2 if !write => vk::ImageViewType::TYPE_2D,
+            Dim::D2 | Dim::D2Msaa if !write => vk::ImageViewType::TYPE_2D,
+            // A view of a multisampled image is `TYPE_2D` or `TYPE_2D_ARRAY` (Vulkan VUID-VkImageViewCreateInfo-image-04972); a store through one is
+            // refused at the decode.
+            Dim::D2MsaaArray => vk::ImageViewType::TYPE_2D_ARRAY,
+            Dim::D2Msaa => vk::ImageViewType::TYPE_2D,
             Dim::D2 | Dim::D2Array => if write && s.dim == Dim::D2 { vk::ImageViewType::TYPE_2D } else { vk::ImageViewType::TYPE_2D_ARRAY },
             // The one form of a sampled cube is a cube array (`stagedecode`): a single cube is its layer 0 (Vulkan,
             // textures.adoc: the layer is `clamp(RNE(a), 0, layerCount - 1)`; spirvenv.adoc: Dim Cube with Arrayed 1 reads a

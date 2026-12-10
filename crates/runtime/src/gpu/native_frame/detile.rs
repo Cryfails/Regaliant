@@ -480,6 +480,9 @@ pub struct NativeLayout {
     z_masks: [u16; 16],
     /// A thick 3D volume (`for_game_3d`): `slice_size` is then the whole volume.
     pub thick: Option<Thick>,
+    /// A multisampled surface (`for_game_msaa`): `slice_size` is then one array slice of every fragment plane, `mips` holds its one level, and
+    /// the address rule is this layout's (`xs`, `ys` are empty). The single-sample detilers of this type refuse it (`walk`, `device_words`).
+    pub msaa: Option<Box<MsaaLayout>>,
 }
 
 /// What a thick 3D volume adds to its layout: the block's depth, the volume's depth in slices (and padded to the block),
@@ -490,6 +493,11 @@ pub struct Thick {
     pub depth: u32,
     pub padded_depth: u32,
     zs: Vec<u32>,
+    /// Bytes of the whole mip chain of one slice (`sliceSize` of addrlib; a thick slab of `block_d` slices is `block_d` times it). For one level
+    /// it is the pitch times the padded height times the element bytes.
+    pub chain_slice: u64,
+    /// The depth in slices of each mip: `ShiftCeil(depth, mip)`.
+    pub mip_depth: Vec<u32>,
 }
 
 /// log2 of the 64 KiB block's width, height and depth in elements for a thick 3D volume of 2^`elem_log2`-byte elements:
@@ -503,6 +511,23 @@ pub fn thick_block_log2(elem_log2: u32, block_log2: u32) -> (u32, u32, u32) {
     (w0 + avg, h0 + avg + rest / 2, d0 + avg + u32::from(rest != 0))
 }
 
+/// The mask of address bit `bit` of a per-axis table over the coordinate bits below its length (the table is the XOR of its entries at the
+/// powers of two): the form `rdna::kernels::detile_native` takes. None for a table longer than 2^16.
+fn axis_masks(table: &[u32]) -> Option<[u32; 16]> {
+    if table.len() > 1 << 16 {
+        return None;
+    }
+    let mut out = [0u32; 16];
+    for (bit, o) in out.iter_mut().enumerate() {
+        for b in 0..16 {
+            if (1usize << b) < table.len() && (table[1 << b] >> bit) & 1 != 0 {
+                *o |= 1 << b;
+            }
+        }
+    }
+    Some(out)
+}
+
 fn shift_ceil(v: u32, s: u32) -> u32 {
     (v + (1 << s) - 1) >> s
 }
@@ -513,7 +538,7 @@ impl NativeLayout {
     /// is its one level. None for a level the layout does not size (a level past the chain, a thick 3D volume). Cost: a few integer
     /// operations.
     pub fn level_bytes(&self, level: u32) -> Option<(u64, u64)> {
-        if self.thick.is_some() {
+        if self.thick.is_some() || self.msaa.is_some() {
             return None;
         }
         let m = self.mips.get(level as usize)?;
@@ -539,26 +564,53 @@ impl NativeLayout {
         Self::build(desc, game_pipes(desc.sw_mode, elem_log2))
     }
 
-    /// The layout of a volume (3D resource) of one level, a plain element of 1 to 16 bytes, in a mode of `volume_tables` (5, 9, 17, 21, 25, 26
-    /// thick; 24, 27 thin). `desc.slices` is the depth. The source is AMD's address library (`gfx10addrlib.cpp`): `GetSwizzlePatternInfo`
-    /// takes the `S3`/`D3_X` table of the mode for a 3D resource (`volume_tables`), `ComputeBlockDimensionForSurf` the thick block
-    /// (`thick_block_log2`, 1 KiB micro block grown over the three axes) for a thick mode and the thin 2D block with depth 1 for Z_X and
-    /// R_X (`ComputeThinBlockDimension`), `ComputeSurfaceInfoMacroTiled` aligns pitch, height and slices to that block (`numSlices =
-    /// PowTwoAlign(numSlices, blockSlices)`) and `ComputeSurfaceAddrFromCoordMacroTiled` gives `sliceSize * sliceId + ((y / blockHeight) *
-    /// pitchBlocks + x / blockWidth) << blockLog2 + pattern(x, y, z)` with `sliceId = z / blockSlices` and `sliceSize * blockSlices` per
-    /// slab for a thick mode, `sliceId = z` for a thin one. The pattern's address bit i is the parity of `x & mask_x[i]`, `y & mask_y[i]` and
-    /// `z & mask_z[i]` (`Lib::ComputeOffsetFromSwizzlePattern`: the third 16-bit field is z, the fourth the sample), the full coordinates
-    /// as everywhere (bits above the block take part: the per-axis tables cover the padded extent). The XOR modes (17, 21, 25, 26, 24, 27)
-    /// take the chip's one pipe input (`game_pipes`); the S modes (5, 9) have no pipe term. A thin volume is a `Thick` with a block
-    /// depth of 1, its slices `slice_size` apart. Refused as `detile_thick_unmodeled`: linear (0), more than one level, a block
-    /// format, an element that is not 1, 2, 4, 8 or 16 bytes, an empty extent, a pattern with a sample bit (a volume has no
-    /// samples: `ValidateNonSwModeParams` rejects `msaa` for 1D and 3D); as `swizzle_mode_not_on_chip`: any other mode.
+    /// The layout of a multisampled 2D surface of `frags` fragments (2, 4 or 8) per pixel and `desc.slices` array slices: [`MsaaLayout::for_game`]
+    /// wrapped as a `NativeLayout` so the extent of its memory (`slice_size` of every fragment plane of one slice, one level) is read like any
+    /// other layout's. Its texels are not read by the single-sample detilers; `NativeLayout::msaa` is the layout to use. Refusals: those of
+    /// `MsaaLayout::for_game`.
+    pub fn for_game_msaa(desc: &SurfaceDesc, frags: u32) -> Result<NativeLayout, Refusal> {
+        let m = MsaaLayout::for_game(desc, frags)?;
+        let mip = MipLayout { width: m.width, height: m.height, texel_w: m.width, texel_h: m.height, pitch: m.pitch, padded_height: m.padded_height, offset: 0, tail: None };
+        Ok(NativeLayout { sw: m.sw, elem_log2: m.elem_log2, block_w: m.block_w, block_h: m.block_h, block_log2: 16, linear: false, slice_size: m.slice_size, mips: vec![mip], xs: Vec::new(), ys: Vec::new(), z_masks: [0; 16], thick: None, msaa: Some(Box::new(m)) })
+    }
+
+    /// The layout of a volume (3D resource) of one or more levels, a plain element of 1 to 16 bytes, in a mode of `volume_tables` (5, 9, 17, 21,
+    /// 25, 26 thick; 24, 27 thin). `desc.slices` is the depth. The source is AMD's address library (`gfx10addrlib.cpp`, `addrlib2.cpp`,
+    /// `gfx10addrlib.h`): `GetSwizzlePatternInfo` takes the `S3`/`D3_X` table of the mode for a 3D resource (`volume_tables`),
+    /// `ComputeBlockDimensionForSurf` the thick block (`thick_block_log2`: `ComputeThickBlockDimension`, the 1 KiB micro block `Block1K_3d`
+    /// grown over the three axes) for a thick mode and the thin 2D block with depth 1 for Z_X and R_X (`ComputeThinBlockDimension`),
+    /// `ComputeSurfaceInfoMacroTiled` aligns pitch, height and slices to that block (`numSlices = PowTwoAlign(numSlices, blockSlices)`),
+    /// and `ComputeSurfaceAddrFromCoordMacroTiled` gives `sliceSize * sliceId + macroBlockOffset + (blkIdx << blkSizeLog2) + pattern(x, y, z)`
+    /// with `sliceSize` the whole mip chain of one slice (times `blockSlices` for a thick mode), `sliceId = z / blockSlices` for a thick mode
+    /// and `z` for a thin one, and `blkIdx = (y / blockHeight) * (mipPitch / blockWidth) + x / blockWidth`. The pattern's address bit i is
+    /// the parity of `x & mask_x[i]`, `y & mask_y[i]` and `z & mask_z[i]` (`Lib::ComputeOffsetFromSwizzlePattern`: the third 16-bit field is
+    /// z, the fourth the sample), the full coordinates as everywhere (bits above the block take part: the per-axis tables cover the padded
+    /// extent). The XOR modes (17, 21, 25, 26, 24, 27) take the chip's one pipe input (`game_pipes`); the S modes (5, 9) have no pipe term.
+    /// A thin volume is a `Thick` with a block depth of 1, its slices `sliceSize` apart.
+    ///
+    /// The mip chain (`ComputeSurfaceInfoMacroTiled`, `numMipLevels > 1`): mip i has the size `ShiftCeil(max(dim0, 1), i)` of the unaligned
+    /// width, height and (thick only; a thin volume's depth is 1 here) depth. `IsInMipTail(tailMaxDim, maxMipsInTail, w, h, levels - i)`
+    /// (the depth is not tested) ends the chain: from that mip on the levels share one block (`blockSize / blockSlices` per slice in the
+    /// chain). `GetMipTailDim` halves the width of a thin block; for a thick block it halves the height when `log2(blockSize) % 3 == 0`,
+    /// the width when it is 1, the depth when it is 2. `GetMaxNumMipsInTail`: `effectiveLog2 = blockSizeLog2`, minus `(blockSizeLog2 - 8) /
+    /// 3` for a thick block; `effectiveLog2 <= 11 ? 1 + (1 << (effectiveLog2 - 9)) : effectiveLog2 - 4`. Each other mip aligns its pitch and
+    /// height to the block and its depth to `blockSlices`: `sliceSize += pitch * height * bytes`, and its `mipSliceSize` is that times
+    /// `blockSlices`. `macroBlockOffset` of mip i is one block when a tail exists plus the `mipSliceSize` of the mips after it (smaller
+    /// ones first, from the last non-tail mip down to mip 0). A tail mip's `m = maxMipsInTail - 1 - (i - firstMipInTail)` gives `mipOffset
+    /// = m > 6 ? 16 << m : m << 8`, its tail coordinates the de-interleave of bits 8 to 14 of `mipOffset` (swapped when `blockSizeLog2` is odd,
+    /// with the extra shift when the element size's log2 is odd) times `Block256_2d[index]` (thin) or `Block256_3d[index]` (thick) width and
+    /// height, and `mipTailCoordZ` is 0; the address adds them to x and y (and z) but takes the block index from the unshifted x and y.
+    /// `surfSize = sliceSize * numSlices`. `MipLayout::offset` of a volume's mip is its `macroBlockOffset`; `slice_size` is `surfSize`.
+    ///
+    /// Refused as `detile_thick_unmodeled`: linear (0), a block format, an element that is not 1, 2, 4, 8 or 16 bytes, an empty extent, a
+    /// pattern with a sample bit (a volume has no samples: `ValidateNonSwModeParams` rejects `msaa` for 1D and 3D); as
+    /// `swizzle_mode_not_on_chip`: any other mode. Cost: the tables once per surface (O(pitch + height + depth) parities) and the chain.
     pub fn for_game_3d(desc: &SurfaceDesc) -> Result<NativeLayout, Refusal> {
         let (elem_log2, block) = format_elem(desc.format)?;
-        let Some((block_log2, _, nonrb, rb)) = volume_tables(desc.sw_mode) else {
+        let Some((block_log2, thick, nonrb, rb)) = volume_tables(desc.sw_mode) else {
             return Err(if desc.sw_mode == 0 { Refusal::ThickUnmodeled } else { Refusal::SwizzleModeNotOnChip });
         };
-        if block || desc.levels > 1 || desc.width == 0 || desc.height == 0 || desc.slices == 0 {
+        if block || desc.width == 0 || desc.height == 0 || desc.slices == 0 {
             return Err(Refusal::ThickUnmodeled);
         }
         let p = row_pattern(nonrb, rb, is_xor(desc.sw_mode), elem_log2, game_pipes(desc.sw_mode, elem_log2))?;
@@ -568,35 +620,112 @@ impl NativeLayout {
         }
         let (bw, bh, bd) = (1u32 << lw, 1u32 << lh, 1u32 << ld);
         let (pitch, ph, pd) = (desc.width.next_multiple_of(bw), desc.height.next_multiple_of(bh), desc.slices.next_multiple_of(bd));
-        let slice_size = (pitch as u64 * ph as u64 * pd as u64) << elem_log2;
-        let xs = (0..pitch).map(|x| field_offset(&p, block_log2, 0, x)).collect();
-        let ys = (0..ph).map(|y| field_offset(&p, block_log2, 1, y)).collect();
+        let levels = desc.levels.max(1);
+        let blk = 1u64 << block_log2;
+        // (ComputeSurfaceInfoMacroTiled, `numMipLevels > 1`; one level is the chain of its one mip, no tail: `sliceSize = pitch * height * bytes`.)
+        let mut first_tail = levels;
+        let mut chain = 0u64;
+        let mut mip_slice = vec![0u64; levels as usize];
+        let mut mips: Vec<MipLayout> = Vec::with_capacity(levels as usize);
+        let mip_depth: Vec<u32> = (0..levels).map(|i| shift_ceil(desc.slices, i)).collect();
+        let (tail_w, tail_h) = if levels > 1 {
+            if !thick {
+                (bw >> 1, bh)
+            } else {
+                match block_log2 % 3 {
+                    0 => (bw, bh >> 1),
+                    1 => (bw >> 1, bh),
+                    _ => (bw, bh),
+                }
+            }
+        } else {
+            (0, 0)
+        };
+        let effective_log2 = if thick { block_log2 - (block_log2 - 8) / 3 } else { block_log2 };
+        let max_in_tail = if effective_log2 <= 11 { 1 + (1 << (effective_log2 - 9)) } else { effective_log2 - 4 };
+        for i in 0..levels {
+            let (w, h) = (shift_ceil(desc.width, i), shift_ceil(desc.height, i));
+            if levels > 1 && w <= tail_w && h <= tail_h && levels - i <= max_in_tail {
+                first_tail = i;
+                chain += blk / bd as u64;
+                break;
+            }
+            let (mp, mh) = (w.next_multiple_of(bw), h.next_multiple_of(bh));
+            // (A thin volume's mip depth is 1 in `GetMipSize`: its block depth is 1 as well.)
+            let slice = (mp as u64 * mh as u64) << elem_log2;
+            mip_slice[i as usize] = slice * bd as u64;
+            chain += slice;
+            mips.push(MipLayout { width: w, height: h, texel_w: w, texel_h: h, pitch: mp, padded_height: mh, offset: 0, tail: None });
+        }
+        let mut macro_off = if first_tail != levels { blk } else { 0 };
+        for i in (0..first_tail as usize).rev() {
+            mips[i].offset = macro_off;
+            macro_off += mip_slice[i];
+        }
+        // The tail mips: fixed offsets inside the one block (`mipOffset`), their coordinates in elements of the 256 B micro block.
+        let b256_2d: [(u32, u32); 5] = [(16, 16), (16, 8), (8, 8), (8, 4), (4, 4)];
+        let b256_3d: [(u32, u32); 5] = [(8, 4), (4, 4), (4, 4), (4, 2), (2, 2)];
+        let (mut tp, mut th) = (tail_w, tail_h);
+        for i in first_tail..levels {
+            let m = max_in_tail - 1 - (i - first_tail);
+            let mip_off = if m > 6 { 16u32 << m } else { m << 8 };
+            let mut mx = ((mip_off >> 9) & 1) | ((mip_off >> 10) & 2) | ((mip_off >> 11) & 4) | ((mip_off >> 12) & 8) | ((mip_off >> 13) & 16) | ((mip_off >> 14) & 32);
+            let mut my = ((mip_off >> 8) & 1) | ((mip_off >> 9) & 2) | ((mip_off >> 10) & 4) | ((mip_off >> 11) & 8) | ((mip_off >> 12) & 16) | ((mip_off >> 13) & 32);
+            if block_log2 & 1 != 0 {
+                std::mem::swap(&mut mx, &mut my);
+                if elem_log2 & 1 != 0 {
+                    my = (my << 1) | (mx & 1);
+                    mx >>= 1;
+                }
+            }
+            let (ew, eh) = if thick { b256_3d[elem_log2 as usize] } else { b256_2d[elem_log2 as usize] };
+            let (w, h) = (shift_ceil(desc.width, i), shift_ceil(desc.height, i));
+            mips.push(MipLayout { width: w, height: h, texel_w: w, texel_h: h, pitch: tp, padded_height: th, offset: 0, tail: Some((mx * ew, my * eh)) });
+            tp = (tp >> 1).max(ew);
+            th = (th >> 1).max(eh);
+        }
+        let slice_size = chain * pd as u64;
+        let xs = (0..mips[0].pitch.max(bw)).map(|x| field_offset(&p, block_log2, 0, x)).collect();
+        let ys = (0..mips[0].padded_height.max(bh)).map(|y| field_offset(&p, block_log2, 1, y)).collect();
         let zs = (0..pd).map(|z| field_offset(&p, block_log2, 2, z)).collect();
-        let mips = vec![MipLayout { width: desc.width, height: desc.height, texel_w: desc.width, texel_h: desc.height, pitch, padded_height: ph, offset: 0, tail: None }];
-        Ok(NativeLayout { sw: desc.sw_mode, elem_log2, block_w: bw, block_h: bh, block_log2, linear: false, slice_size, mips, xs, ys, z_masks: [0; 16], thick: Some(Thick { block_d: bd, depth: desc.slices, padded_depth: pd, zs }) })
+        Ok(NativeLayout { sw: desc.sw_mode, elem_log2, block_w: bw, block_h: bh, block_log2, linear: false, slice_size, mips, xs, ys, z_masks: [0; 16], msaa: None, thick: Some(Thick { block_d: bd, depth: desc.slices, padded_depth: pd, zs, chain_slice: chain, mip_depth }) })
     }
 
-    /// Byte offset of element (x, y, z) of a thick volume (`for_game_3d`). `x < pitch`, `y < padded height`, `z < padded depth`.
+    /// Byte offset of element (x, y, z) of mip 0 of a volume (`for_game_3d`). `x < pitch`, `y < padded height`, `z < padded depth`.
     pub fn offset_3d(&self, x: u32, y: u32, z: u32) -> u64 {
-        let t = self.thick.as_ref().expect("offset_3d: a thick layout");
-        let m = &self.mips[0];
+        self.offset_3d_mip(0, x, y, z)
+    }
+
+    /// Byte offset of element (x, y, z) of mip `mip` of a volume, `ComputeSurfaceAddrFromCoordMacroTiled`: x, y, z are the mip's own
+    /// coordinates (`x < mip pitch`, `y < mip padded height`, `z < padded depth` of the mip 0, the pattern taking the full coordinate).
+    pub fn offset_3d_mip(&self, mip: usize, x: u32, y: u32, z: u32) -> u64 {
+        let t = self.thick.as_ref().expect("offset_3d_mip: a thick layout");
+        let m = &self.mips[mip];
+        let (tx, ty) = m.tail.unwrap_or((0, 0));
+        // The block index uses the unshifted x and y; a tail mip's pitch is below the block's, so its block count is 0.
         let blocks_per_row = (m.pitch / self.block_w) as u64;
-        let slab = (z / t.block_d) as u64 * ((m.pitch as u64 * m.padded_height as u64 * t.block_d as u64) << self.elem_log2);
+        let slab = (z / t.block_d) as u64 * t.chain_slice * t.block_d as u64;
         let blk = ((y / self.block_h) as u64 * blocks_per_row + (x / self.block_w) as u64) << self.block_log2;
-        slab + blk + (self.xs[x as usize] ^ self.ys[y as usize] ^ t.zs[z as usize]) as u64
+        slab + m.offset + blk + (self.xs[(x + tx) as usize] ^ self.ys[(y + ty) as usize] ^ t.zs[z as usize]) as u64
     }
 
     /// The volume from tiled `src` as tightly packed texels (x fastest, then y, then z). Elements beyond `src` are zeros.
     pub fn detile_volume_into(&self, src: &[u8], dst: &mut [u8]) {
-        let t = self.thick.as_ref().expect("detile_volume_into: a thick layout");
+        self.detile_volume_mip_into(src, 0, dst)
+    }
+
+    /// Mip `mip` of a volume from tiled `src` (the whole volume's bytes) as tightly packed texels of the mip's own size (x fastest, then y,
+    /// then z; `ShiftCeil(depth, mip)` slices). Elements beyond `src` are zeros.
+    pub fn detile_volume_mip_into(&self, src: &[u8], mip: usize, dst: &mut [u8]) {
+        let t = self.thick.as_ref().expect("detile_volume_mip_into: a thick layout");
         let e = 1usize << self.elem_log2;
-        let m = &self.mips[0];
-        let (w, h, d) = (m.texel_w as usize, m.texel_h as usize, t.depth as usize);
-        assert_eq!(dst.len(), w * h * d * e, "detile_volume_into: destination size");
+        let m = &self.mips[mip];
+        let (w, h, d) = (m.texel_w as usize, m.texel_h as usize, t.mip_depth[mip] as usize);
+        assert_eq!(dst.len(), w * h * d * e, "detile_volume_mip_into: destination size");
         for z in 0..d {
             for y in 0..h {
                 for x in 0..w {
-                    let o = self.offset_3d(x as u32, y as u32, z as u32) as usize;
+                    let o = self.offset_3d_mip(mip, x as u32, y as u32, z as u32) as usize;
                     let at = ((z * h + y) * w + x) * e;
                     match src.get(o..o + e) {
                         Some(s) => dst[at..at + e].copy_from_slice(s),
@@ -605,6 +734,29 @@ impl NativeLayout {
                 }
             }
         }
+    }
+
+    /// The inverse of [`NativeLayout::detile_volume_mip_into`]: the mip's packed texels written into the tiled volume `tiled` (bytes of padding
+    /// and of the other mips are left alone). `Err(detile_buffer_short)` when an element would land beyond `tiled`.
+    pub fn tile_volume_mip(&self, packed: &[u8], mip: usize, tiled: &mut [u8]) -> Result<(), Refusal> {
+        let t = self.thick.as_ref().expect("tile_volume_mip: a thick layout");
+        let e = 1usize << self.elem_log2;
+        let m = &self.mips[mip];
+        let (w, h, d) = (m.texel_w as usize, m.texel_h as usize, t.mip_depth[mip] as usize);
+        assert_eq!(packed.len(), w * h * d * e, "tile_volume_mip: source size");
+        for z in 0..d {
+            for y in 0..h {
+                for x in 0..w {
+                    let o = self.offset_3d_mip(mip, x as u32, y as u32, z as u32) as usize;
+                    let at = ((z * h + y) * w + x) * e;
+                    match tiled.get_mut(o..o + e) {
+                        Some(dst) => dst.copy_from_slice(&packed[at..at + e]),
+                        None => return Err(Refusal::BufferShort),
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// [`NativeLayout::new`] (the proof gates it once had are gone): the name the tests of other modules keep.
@@ -721,7 +873,7 @@ impl NativeLayout {
         let yn = mips[0].padded_height.max(bh);
         let xs = (0..xn).map(|x| field_offset(&p, block_log2, 0, x)).collect();
         let ys = (0..yn).map(|y| field_offset(&p, block_log2, 1, y)).collect();
-        Ok(NativeLayout { sw: desc.sw_mode, elem_log2, block_w: bw, block_h: bh, block_log2, linear: false, slice_size, mips, xs, ys, z_masks, thick: None })
+        Ok(NativeLayout { sw: desc.sw_mode, elem_log2, block_w: bw, block_h: bh, block_log2, linear: false, slice_size, mips, xs, ys, z_masks, thick: None, msaa: None })
     }
 
     fn new_linear(desc: &SurfaceDesc, elem_log2: u32, width: u32, height: u32) -> Result<NativeLayout, Refusal> {
@@ -734,7 +886,7 @@ impl NativeLayout {
         }
         let slice_size = pitch as u64 * height as u64 * (1u64 << elem_log2);
         let mips = vec![MipLayout { width, height, texel_w: desc.width.max(1), texel_h: desc.height.max(1), pitch, padded_height: height, offset: 0, tail: None }];
-        Ok(NativeLayout { sw: 0, elem_log2, block_w: 1, block_h: 1, block_log2: 0, linear: true, slice_size, mips, xs: Vec::new(), ys: Vec::new(), z_masks: [0; 16], thick: None })
+        Ok(NativeLayout { sw: 0, elem_log2, block_w: 1, block_h: 1, block_log2: 0, linear: true, slice_size, mips, xs: Vec::new(), ys: Vec::new(), z_masks: [0; 16], thick: None, msaa: None })
     }
 
     /// The push constants (words 4 to 31) `rdna::kernels::detile_native` takes to detile `mip` of array slice `z` (a volume: the whole
@@ -744,6 +896,10 @@ impl NativeLayout {
     /// the layer the kernel may read (zero outside). None: a layout the kernel cannot take (a slice of 4 GiB or more, a table longer
     /// than 2^16, a volume's masks over 8 bits).
     pub fn device_words(&self, mip: usize, z: u32, lo: u64, hi: u64) -> Option<[u32; 28]> {
+        // (A multisampled surface is detiled one fragment plane at a time: `MsaaLayout::plane_words`.)
+        if self.msaa.is_some() {
+            return None;
+        }
         if self.slice_size >= 1 << 32 || hi > self.slice_size || lo > hi {
             return None;
         }
@@ -764,21 +920,7 @@ impl NativeLayout {
         let lw = self.block_w.trailing_zeros();
         let lh = self.block_h.trailing_zeros();
         let shifts = self.block_log2 | lw << 8 | lh << 16 | self.elem_log2 << 24;
-        // The mask of address bit `bit` of a table over the coordinate bits below its length.
-        let masks = |table: &[u32]| -> Option<[u32; 16]> {
-            if table.len() > 1 << 16 {
-                return None;
-            }
-            let mut out = [0u32; 16];
-            for (bit, o) in out.iter_mut().enumerate() {
-                for b in 0..16 {
-                    if (1usize << b) < table.len() && (table[1 << b] >> bit) & 1 != 0 {
-                        *o |= 1 << b;
-                    }
-                }
-            }
-            Some(out)
-        };
+        let masks = axis_masks;
         if let Some(t) = &self.thick {
             let (mx, my, mz) = (masks(&self.xs)?, masks(&self.ys)?, masks(&t.zs)?);
             for i in 0..16 {
@@ -787,17 +929,23 @@ impl NativeLayout {
                 }
                 w[12 + i] = mx[i] | my[i] << 8 | mz[i] << 16;
             }
-            let mp = &self.mips[0];
-            let bytes = mp.texel_w as u64 * mp.texel_h as u64 * t.depth as u64 * (1u64 << self.elem_log2);
-            w[0] = 0;
+            // A tail mip of a volume needs the tail coordinates, which the kernel's volume form has no room for (its tail slots hold the depth
+            // and the block depth): not served here. Every other mip is the kernel's volume of the mip's own size at its `macroBlockOffset`.
+            let mp = &self.mips[mip];
+            if mp.tail.is_some() {
+                return None;
+            }
+            let depth = t.mip_depth[mip];
+            let bytes = mp.texel_w as u64 * mp.texel_h as u64 * depth as u64 * (1u64 << self.elem_log2);
+            w[0] = u32::try_from(mp.offset).ok()?;
             w[1] = mp.texel_w;
             w[2] = mp.texel_h;
-            w[3] = t.depth;
+            w[3] = depth;
             w[4] = t.block_d.trailing_zeros();
             w[5] = mp.pitch / self.block_w;
             w[6] = shifts | rdna::kernels::DETILE_NATIVE_THICK;
             w[7] = bytes.div_ceil(4) as u32;
-            w[11] = ((mp.pitch as u64 * mp.padded_height as u64 * t.block_d as u64) << self.elem_log2) as u32;
+            w[11] = u32::try_from(t.chain_slice * t.block_d as u64).ok()?;
             return Some(w);
         }
         let (mx, my) = (masks(&self.xs)?, masks(&self.ys)?);
@@ -942,6 +1090,7 @@ impl NativeLayout {
     /// Calls `f(x, y, byte_offset)` for every element of the mip in row order until it
     /// returns false.
     fn walk(&self, mip: usize, slice_at: u32, z: u32, mut f: impl FnMut(usize, usize, usize) -> bool) {
+        assert!(self.msaa.is_none(), "a multisampled layout is walked by `MsaaLayout`");
         let m = &self.mips[mip];
         let (w, h) = (m.width as usize, m.height as usize);
         let base = slice_at as u64 * self.slice_size + m.offset;
@@ -2197,6 +2346,201 @@ mod tests {
             let b = row_pattern(t::GFX10_SW_64K_S3_PATINFO, t::GFX10_SW_64K_S3_RBPLUS_PATINFO, false, el, Pipes::Unproven).unwrap();
             assert_eq!(a, b);
         }
+    }
+
+    /// addrlib's volume mip chain written out again from `ComputeSurfaceInfoMacroTiled` (the test oracle of `for_game_3d` with several levels):
+    /// (per mip: pitch, padded height, macroBlockOffset, tail coordinates), the chain bytes of one slice and the first mip in the tail.
+    #[allow(clippy::type_complexity)]
+    fn addrlib_chain(sw: u32, el: u32, w0: u32, h0: u32, d0: u32, levels: u32) -> (Vec<(u32, u32, u64, Option<(u32, u32)>)>, u64, u32, u32) {
+        let (block_log2, thick, ..) = volume_tables(sw).unwrap();
+        let (lw, lh, ld) = volume_block_log2(sw, el).unwrap();
+        let (bw, bh, bd) = (1u32 << lw, 1u32 << lh, 1u32 << ld);
+        let blk = 1u64 << block_log2;
+        // GetMipTailDim
+        let (tw, th) = if thick {
+            match block_log2 % 3 {
+                0 => (bw, bh / 2),
+                1 => (bw / 2, bh),
+                _ => (bw, bh),
+            }
+        } else {
+            (bw / 2, bh)
+        };
+        // GetMaxNumMipsInTail
+        let mut eff = block_log2;
+        if thick {
+            eff -= (block_log2 - 8) / 3;
+        }
+        let max_tail = if eff <= 11 { 1 + (1 << (eff - 9)) } else { eff - 4 };
+        let ceil = |v: u32, i: u32| (v.max(1) + (1 << i) - 1) >> i;
+        let (mut first, mut chain) = (levels, 0u64);
+        let mut slice_of = vec![0u64; levels as usize];
+        let mut geom = vec![(0u32, 0u32); levels as usize];
+        for i in 0..levels {
+            let (mw, mh) = (ceil(w0, i), ceil(h0, i));
+            if levels > 1 && mw <= tw && mh <= th && levels - i <= max_tail {
+                first = i;
+                chain += blk / bd as u64;
+                break;
+            }
+            let (p, h) = (mw.next_multiple_of(bw), mh.next_multiple_of(bh));
+            let sl = (p as u64 * h as u64) << el;
+            slice_of[i as usize] = sl * bd as u64;
+            chain += sl;
+            geom[i as usize] = (p, h);
+        }
+        let mut out: Vec<(u32, u32, u64, Option<(u32, u32)>)> = vec![(0, 0, 0, None); levels as usize];
+        let mut macro_off = if first != levels { blk } else { 0 };
+        for i in (0..first).rev() {
+            out[i as usize] = (geom[i as usize].0, geom[i as usize].1, macro_off, None);
+            macro_off += slice_of[i as usize];
+        }
+        let (mut pitch, mut height) = (tw, th);
+        let (e2, e3): ([(u32, u32); 5], [(u32, u32); 5]) = ([(16, 16), (16, 8), (8, 8), (8, 4), (4, 4)], [(8, 4), (4, 4), (4, 4), (4, 2), (2, 2)]);
+        for i in first..levels {
+            let m = max_tail - 1 - (i - first);
+            let off = if m > 6 { 16 << m } else { m << 8 };
+            let mut x = 0;
+            let mut y = 0;
+            for b in 0..6 {
+                x |= ((off >> (9 + b + b)) & 1) << b;
+                y |= ((off >> (8 + b + b)) & 1) << b;
+            }
+            if block_log2 & 1 != 0 {
+                std::mem::swap(&mut x, &mut y);
+                if el & 1 != 0 {
+                    y = (y << 1) | (x & 1);
+                    x >>= 1;
+                }
+            }
+            let (ew, eh) = if thick { e3[el as usize] } else { e2[el as usize] };
+            out[i as usize] = (pitch, height, 0, Some((x * ew, y * eh)));
+            pitch = (pitch >> 1).max(ew);
+            height = (height >> 1).max(eh);
+        }
+        (out, chain, first, bd)
+    }
+
+    /// Rule: a volume of several levels (`ComputeSurfaceInfoMacroTiled` with `numMipLevels > 1`, `ComputeSurfaceAddrFromCoordMacroTiled`):
+    /// every volume mode at every element size and a spread of shapes lays out every mip. The chain, the mip offsets and the tail coordinates are
+    /// the library's (`addrlib_chain`); each element's address is `sliceSize * sliceId + macroBlockOffset + block + pattern` of the full
+    /// coordinates; the addresses of all elements of all mips are distinct and inside the volume; the packed mips round trip.
+    #[test]
+    fn a_volume_of_several_levels_lays_out_every_mip_by_the_addrlib_chain() {
+        let shapes: [(u32, u32, u32, u32); 7] = [(64, 64, 64, 7), (70, 45, 21, 7), (8, 8, 8, 4), (1, 1, 1, 1), (33, 5, 40, 6), (16, 16, 130, 5), (130, 20, 3, 8)];
+        for sw in [5u32, 9, 17, 21, 24, 25, 26, 27] {
+            let (block_log2, ..) = volume_tables(sw).unwrap();
+            let p_of = |el: u32| {
+                let (_, _, nonrb, rb) = volume_tables(sw).unwrap();
+                row_pattern(nonrb, rb, is_xor(sw), el, GAME_PIPES).unwrap()
+            };
+            for el in 0..5u32 {
+                let p = p_of(el);
+                for (w, h, d, levels) in shapes {
+                    let why = format!("mode {sw} elem {el} {w}x{h}x{d} lv{levels}");
+                    let l = NativeLayout::for_game_3d(&SurfaceDesc { sw_mode: sw, format: FMT_BY_LOG2[el as usize], width: w, height: h, levels, slices: d, linear_pitch: None }).unwrap_or_else(|e| panic!("{why}: {e}"));
+                    let t = l.thick.as_ref().unwrap();
+                    let (want, chain, first, bd) = addrlib_chain(sw, el, w, h, d, levels);
+                    assert_eq!(t.chain_slice, chain, "{why}: sliceSize");
+                    assert_eq!(l.slice_size, chain * u64::from(d.next_multiple_of(bd)), "{why}: surfSize");
+                    assert_eq!(l.mips.len(), levels as usize, "{why}");
+                    let tail_first = l.mips.iter().position(|m| m.tail.is_some()).unwrap_or(levels as usize) as u32;
+                    assert_eq!(tail_first, first, "{why}: firstMipIdInTail");
+                    for (i, (m, (pitch, ph, macro_off, tail))) in l.mips.iter().zip(&want).enumerate() {
+                        assert_eq!((m.pitch, m.padded_height, m.offset, m.tail), (*pitch, *ph, *macro_off, *tail), "{why} mip {i}");
+                        assert_eq!((m.texel_w, m.texel_h, t.mip_depth[i]), ((w + (1 << i) - 1) >> i, (h + (1 << i) - 1) >> i, (d + (1 << i) - 1) >> i), "{why} mip {i}: size");
+                    }
+                    // Every element of every mip: the library's address, distinct, inside the volume.
+                    let mut seen = std::collections::HashSet::new();
+                    let e = 1u64 << el;
+                    for (i, m) in l.mips.iter().enumerate() {
+                        let (tx, ty) = m.tail.unwrap_or((0, 0));
+                        for z in 0..t.mip_depth[i] {
+                            for y in 0..m.texel_h {
+                                for x in 0..m.texel_w {
+                                    let blkidx = u64::from(y / l.block_h) * u64::from(m.pitch / l.block_w) + u64::from(x / l.block_w);
+                                    let want = u64::from(z / bd) * chain * u64::from(bd) + want[i].2 + (blkidx << block_log2) + u64::from(oracle(&p, block_log2, x + tx, y + ty, z, 0));
+                                    let got = l.offset_3d_mip(i, x, y, z);
+                                    assert_eq!(got, want, "{why} mip {i} ({x},{y},{z})");
+                                    assert!(got + e <= l.slice_size, "{why} mip {i} ({x},{y},{z}): inside the volume");
+                                    assert!(seen.insert(got), "{why} mip {i} ({x},{y},{z}): collides");
+                                }
+                            }
+                        }
+                        if m.tail.is_some() {
+                            // A tail mip sits in the first block of its slab.
+                            let z = t.mip_depth[i] - 1;
+                            let slab = u64::from(z / bd) * chain * u64::from(bd);
+                            let o = l.offset_3d_mip(i, m.texel_w - 1, m.texel_h - 1, z);
+                            assert!(o >= slab && o < slab + (1 << block_log2), "{why} mip {i}: tail block");
+                        }
+                    }
+                    // The packed mips round trip through the tiled bytes.
+                    let mut tiled = vec![0u8; l.slice_size as usize];
+                    for i in 0..levels as usize {
+                        let m = &l.mips[i];
+                        let n = m.texel_w as usize * m.texel_h as usize * t.mip_depth[i] as usize * (1 << el);
+                        let packed = noise(n, i + sw as usize);
+                        l.tile_volume_mip(&packed, i, &mut tiled).unwrap();
+                        let mut back = vec![0u8; n];
+                        l.detile_volume_mip_into(&tiled, i, &mut back);
+                        assert_eq!(back, packed, "{why} mip {i}: round trip");
+                    }
+                    if (w * h * d) as usize * (1usize << el) > 1 {
+                        assert_eq!(l.tile_volume_mip(&vec![0u8; (1 << el) as usize * (w * h * d) as usize], 0, &mut tiled[..1]).unwrap_err(), Refusal::BufferShort, "{why}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The numbers of a volume of several levels worked out by hand from the library's text: mode 9 (64 KiB S), 4-byte elements, 64x64x64 of 7
+    /// levels. The block is 32x32x16 and `GetMipTailDim` halves its width (16 % 3 = 1); `GetMaxNumMipsInTail` is 14 - 4 = 10; the chain
+    /// ends at mip 2 (16x16, 5 levels left): 64x64x16 and 32x32x16 slabs of 4 and 1 blocks around the one tail block of the slab.
+    #[test]
+    fn the_hand_worked_volume_chain_of_mode_9() {
+        let l = NativeLayout::for_game_3d(&SurfaceDesc { sw_mode: 9, format: 56, width: 64, height: 64, levels: 7, slices: 64, linear_pitch: None }).unwrap();
+        let t = l.thick.as_ref().unwrap();
+        assert_eq!((l.block_w, l.block_h, t.block_d), (32, 32, 16));
+        assert_eq!(t.chain_slice, 16384 + 4096 + 4096);
+        assert_eq!(l.slice_size, 24576 * 64);
+        assert_eq!((l.mips[0].offset, l.mips[1].offset, l.mips[2].offset), (131_072, 65_536, 0));
+        assert_eq!(l.mips.iter().map(|m| m.tail.is_some()).collect::<Vec<_>>(), [false, false, true, true, true, true, true]);
+        // Mip 0 of the second slab starts one slab (6 blocks) on; mip 1 of the first.
+        assert_eq!(l.offset_3d_mip(0, 0, 0, 0), 131_072);
+        assert_eq!(l.offset_3d_mip(0, 0, 0, 16), 393_216 + 131_072);
+        assert_eq!(l.offset_3d_mip(1, 0, 0, 0), 65_536);
+        assert!((65_536..131_072).contains(&l.offset_3d_mip(1, 31, 31, 15)), "mip 1's one slab is the one block after the tail block");
+    }
+
+    /// Must change nothing: a volume of one level is what `for_game_3d` made before it took several (the chain is its one mip).
+    #[test]
+    fn one_level_volumes_keep_their_layout_and_the_device_words() {
+        for sw in [5u32, 9, 17, 21, 24, 25, 26, 27] {
+            for el in 0..5usize {
+                let l = NativeLayout::for_game_3d(&SurfaceDesc { sw_mode: sw, format: FMT_BY_LOG2[el], width: 70, height: 45, levels: 1, slices: 21, linear_pitch: None }).unwrap();
+                let t = l.thick.as_ref().unwrap();
+                let m = &l.mips[0];
+                assert_eq!((m.offset, m.tail), (0, None), "mode {sw} elem {el}");
+                assert_eq!(t.chain_slice, (u64::from(m.pitch) * u64::from(m.padded_height)) << el, "mode {sw} elem {el}");
+                assert_eq!(l.slice_size, t.chain_slice * u64::from(t.padded_depth), "mode {sw} elem {el}");
+                if let Some(w) = l.device_words(0, 0, 0, l.slice_size) {
+                    assert_eq!((w[0], w[11]), (0, (t.chain_slice * u64::from(t.block_d)) as u32), "mode {sw} elem {el}");
+                }
+            }
+        }
+    }
+
+    /// The kernel's volume words of a mip of several levels: a mip outside the tail is the kernel's volume at the mip's `macroBlockOffset`
+    /// and a slab of the whole chain; a tail mip has no form there (`None`, the CPU detiler lays it out).
+    #[test]
+    fn volume_mip_device_words_take_the_macro_offset_and_refuse_a_tail_mip() {
+        let l = NativeLayout::for_game_3d(&SurfaceDesc { sw_mode: 9, format: 56, width: 64, height: 64, levels: 7, slices: 64, linear_pitch: None }).unwrap();
+        let w = l.device_words(0, 0, 0, l.slice_size).unwrap();
+        assert_eq!((w[0], w[1], w[2], w[3], w[5], w[11]), (131_072, 64, 64, 64, 2, 24_576 * 16));
+        let w = l.device_words(1, 0, 0, l.slice_size).unwrap();
+        assert_eq!((w[0], w[1], w[2], w[3], w[5], w[7]), (65_536, 32, 32, 32, 1, 32 * 32 * 32));
+        assert!(l.device_words(2, 0, 0, l.slice_size).is_none());
     }
 
     /// Rule: the MSAA tables and the one-sample tables are the same data set: `pattern_aa` at 0 is `pattern`, every table has the rows of its

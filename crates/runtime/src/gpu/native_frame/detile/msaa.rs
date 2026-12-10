@@ -123,6 +123,32 @@ impl MsaaLayout {
         slice as u64 * self.slice_size + blk + u64::from(self.xs[x as usize] ^ self.ys[y as usize] ^ self.ss[sample as usize] ^ self.slice_xor(slice))
     }
 
+    /// The words (`NativeLayout::device_words`' layout of the 2D form) `rdna::kernels::detile_native` and `tile_native` take to move fragment
+    /// plane `sample` of one array slice between its tiled bytes (`src`/`dst` at the slice's first byte; the interval `[lo, hi)` of them) and
+    /// the plane's tightly packed rows. The address of a fragment is XOR-linear in x, y, the sample index and the slice index (rule 4), so the
+    /// sample and slice terms are the kernel's one constant "slice word" `ss[sample] ^ slice_xor(slice)`, and the plane is a surface of its own
+    /// in the kernel's arithmetic: one dispatch per (sample, slice), no kernel change. None: a slice of 4 GiB or more, an interval outside it,
+    /// a sample index past the fragment count, or a table the kernel's masks do not hold (longer than 2^16).
+    pub fn plane_words(&self, sample: u32, slice: u32, lo: u64, hi: u64) -> Option<[u32; 28]> {
+        if self.slice_size >= 1 << 32 || hi > self.slice_size || lo > hi || sample >= self.frags {
+            return None;
+        }
+        let (mx, my) = (axis_masks(&self.xs)?, axis_masks(&self.ys)?);
+        let mut w = [0u32; 28];
+        for i in 0..16 {
+            w[12 + i] = mx[i] | my[i] << 16;
+        }
+        w[1] = self.width;
+        w[2] = self.height;
+        w[5] = self.pitch / self.block_w;
+        w[6] = 16 | self.block_w.trailing_zeros() << 8 | self.block_h.trailing_zeros() << 16 | self.elem_log2 << 24;
+        w[7] = (u64::from(self.width) * u64::from(self.height) << self.elem_log2).div_ceil(4) as u32;
+        w[8] = self.ss[sample as usize] ^ self.slice_xor(slice);
+        w[9] = lo as u32;
+        w[10] = hi as u32;
+        Some(w)
+    }
+
     /// Calls `f(sample, x, y, byte_offset)` for every fragment of array slice `slice` (sample-major, then row order) until it returns false.
     fn walk(&self, slice: u32, mut f: impl FnMut(usize, usize, usize, usize) -> bool) {
         let zx = self.slice_xor(slice);
@@ -309,6 +335,47 @@ mod tests {
             let mut short = vec![0u8; l.slice_size as usize / 2];
             assert_eq!(l.tile_slice(&planes[0], 0, &mut short).unwrap_err().name(), "detile_buffer_short", "{why}");
         }
+    }
+
+    /// The kernel words of a fragment plane (`plane_words`) give, through the kernel's arithmetic written out here, the address of `offset` for
+    /// every element of every sample plane of every slice; a refusal by name where the kernel cannot take the layout.
+    #[test]
+    fn the_plane_words_are_the_kernels_form_of_the_fragment_address() {
+        for (sw, el, frags) in [(27u32, 2usize, 4u32), (27, 0, 2), (27, 4, 8), (24, 2, 8), (24, 1, 2), (27, 3, 4)] {
+            let why = format!("mode {sw} elem {el} frags {frags}");
+            let l = MsaaLayout::for_game(&desc(sw, el, 133, 71, 3), frags).unwrap();
+            for z in 0..3u32 {
+                for s in 0..frags {
+                    let w = l.plane_words(s, z, 0, l.slice_size).unwrap_or_else(|| panic!("{why}"));
+                    let (src_off, sw_, sh, pitch, shifts, zx) = (w[0], w[1], w[2], w[5], w[6], w[8]);
+                    assert_eq!((src_off, sw_, sh), (0, 133, 71), "{why}");
+                    let (bl, lw, lh) = (shifts & 0xFF, (shifts >> 8) & 0xFF, (shifts >> 16) & 0xFF);
+                    assert_eq!((bl, (shifts >> 24) & 0xFF), (16, el as u32), "{why}");
+                    for el_i in (0..sw_ * sh).step_by(7) {
+                        let (x, y) = (el_i % sw_, el_i / sw_ % sh);
+                        let blk = (((y >> lh) * pitch + (x >> lw)) as u64) << bl;
+                        let inner = (0..16).fold(0u32, |o, i| o | ((((w[12 + i] & 0xFFFF) & x).count_ones() + ((w[12 + i] >> 16) & y).count_ones()) & 1) << i);
+                        assert_eq!(u64::from(src_off) + blk + u64::from(inner ^ zx), l.offset(z, x, y, s) - u64::from(z) * l.slice_size, "{why} ({x},{y}) slice {z} sample {s}");
+                    }
+                }
+            }
+            assert_eq!(l.plane_words(frags, 0, 0, l.slice_size), None, "{why}: a sample past the count");
+            assert_eq!(l.plane_words(0, 0, 1, 0), None, "{why}: lo past hi");
+            assert_eq!(l.plane_words(0, 0, 0, l.slice_size + 1), None, "{why}: hi past the slice");
+        }
+    }
+
+    /// `NativeLayout::for_game_msaa` is the layout's extent with its refusals; the single-sample readers refuse it by name (no kernel words).
+    #[test]
+    fn the_native_layout_of_a_multisampled_surface_carries_the_extent_and_no_single_sample_words() {
+        let d = desc(27, 2, 133, 71, 3);
+        let l = NativeLayout::for_game_msaa(&d, 4).unwrap();
+        let m = MsaaLayout::for_game(&d, 4).unwrap();
+        assert_eq!((l.slice_size, l.mips.len(), l.block_log2, l.thick.is_none()), (m.slice_size, 1, 16, true));
+        assert_eq!((l.mips[0].width, l.mips[0].height, l.mips[0].pitch, l.mips[0].padded_height), (133, 71, m.pitch, m.padded_height));
+        assert!(l.msaa.is_some() && l.device_words(0, 0, 0, l.slice_size).is_none() && l.level_bytes(0).is_none());
+        assert!(NativeLayout::for_game(&d).unwrap().msaa.is_none());
+        assert_eq!(NativeLayout::for_game_msaa(&d, 3).unwrap_err().name(), "detile_msaa_unmodeled");
     }
 
     /// Rule 1: every refusal by name, and the fragment count one is not this layout (it is `NativeLayout`).

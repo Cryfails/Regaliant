@@ -7,19 +7,26 @@
 //! dense route (route C, `dense.rs`) is a named fallback ([`Made::Dense`]): counted by name ([`make::State::notes`]) and noted once per image, the image
 //! is then made by the unchanged dense path, whole, and a read of it is never refused here.
 //!
-//! Per-frame cost: one `non_resident_spans` call per image made (a binary search when nothing is non-resident). The rest only for a sparse image, once at
-//! its creation: one sparse requirements query, one walk of the spans, one bind change set (pages taken from the pool, binds queued, no wait), one lane
-//! registration. Per draw, per dispatch and per submission: nothing.
+//! Aspects (piece prtb8ds): the requirements have one entry for each aspect the device separates and one for the metadata (`make::pick_aspects`). A depth
+//! and stencil image whose stencil plane the game keeps in memory of its own (`Plan::stencil_plane`) has that plane's spans asked as well, its units formed
+//! from the plane's layout (a stencil entry of its own) or required to agree with the depth plane's (one shared entry), and the feed follows both ranges.
+//! The metadata aspect's tail is bound with the first units. A shape the requirements do not give, or a stencil aspect with no plane known, is the named
+//! dense route (`prt_sparse_format_unsupported`, `prt_bind_granularity`).
+//!
+//! Per-frame cost: one `non_resident_spans` call per image made (two for a depth image with a stencil plane; a binary search when nothing is non-resident).
+//! The rest only for a sparse image, once at its creation: one sparse requirements query, one walk of the spans per plane, one bind change set (pages taken
+//! from the pool, binds queued, no wait), one lane registration. Per draw, per dispatch and per submission: nothing.
 
 use super::bind::ImageGeom;
 use super::feed::{KernelLog, MapLog};
-use super::host::ImageUnits;
+use super::host::{ImagePlanes, ImageUnits, StencilGuest};
 use super::make::{self, Ask, SparseRecord};
 use super::pool;
 use super::units::{self, LevelGeom, LevelMask};
 use super::{Part, Residency, SparseId};
 use crate::gpu::native_frame::compute::GuestRange;
-use crate::gpu::native_frame::images::{Io, NativeImages, Plan, ctx, is_compressed, name};
+use crate::gpu::native_frame::detile::{NativeLayout, SurfaceDesc};
+use crate::gpu::native_frame::images::{Io, NativeImages, Plan, ctx, is_compressed, layout_format, name};
 use ash::vk;
 
 /// A sparse image made by [`NativeImages::sparse_try`].
@@ -40,6 +47,36 @@ pub(in crate::gpu::native_frame::images) enum Made {
     Dense(&'static str),
 }
 
+/// The stencil plane of a depth and stencil image, as far as the game's memory names it.
+enum StencilPlane {
+    /// The image has no stencil aspect.
+    Absent,
+    /// The image has a stencil aspect and the plane's bytes are not known (no plane of its own named, a layout the engine refuses, a chain of levels): its units
+    /// would have no bytes to follow.
+    Unknown,
+    /// The plane's layout and guest base.
+    Known(NativeLayout, u64),
+}
+
+/// The stencil plane of an image of `aspect`, `width` x `height` texels, `levels` levels and `layers` layers whose depth target names `plane` (the plane's guest base
+/// and DB_STENCIL_INFO swizzle mode, `Plan::stencil_plane`): one byte a texel, one level (the guest's stencil plane is a single level), `layers` slices.
+/// Cost: one layout build per sparse candidate with a stencil aspect.
+fn stencil_plane_of(plane: Option<(u64, u32)>, width: u32, height: u32, levels: u32, layers: u32, aspect: vk::ImageAspectFlags) -> StencilPlane {
+    // (A stencil-only format's layout is the plane itself: nothing beside it.)
+    if !aspect.contains(vk::ImageAspectFlags::STENCIL | vk::ImageAspectFlags::DEPTH) {
+        return StencilPlane::Absent;
+    }
+    let Some((base, sw_mode)) = plane else { return StencilPlane::Unknown };
+    if levels != 1 {
+        return StencilPlane::Unknown;
+    }
+    let desc = SurfaceDesc { sw_mode, format: layout_format(1), width, height, levels: 1, slices: layers, linear_pitch: None };
+    match NativeLayout::for_game(&desc) {
+        Ok(l) if l.slice_size > 0 => StencilPlane::Known(l, base),
+        _ => StencilPlane::Unknown,
+    }
+}
+
 impl NativeImages {
     /// Makes the image of `ci` sparse when the rule says so; else the named dense route or the plain path (the caller makes the dense image from the same
     /// `ci`). The returned image has no memory yet: its resident units' binds are queued, not done (every batch not yet submitted waits the bind's
@@ -52,8 +89,15 @@ impl NativeImages {
         let whole = GuestRange { base: p.base, len: layout.slice_size.saturating_mul(p.layers as u64) };
         // The generation the feed follows from: read before the spans are asked, so a change after it is applied by the feed's next poll.
         let generation = KernelLog.generation();
-        let spans = io.arena.non_resident_spans(whole);
-        if spans.is_empty() {
+        let mut spans = io.arena.non_resident_spans(whole);
+        // The stencil plane the game keeps beside the depth plane: its own span, asked the same way.
+        let stencil = stencil_plane_of(p.stencil_plane, p.width, p.height, p.levels, p.layers, aspect);
+        let stencil_whole = match &stencil {
+            StencilPlane::Known(l, base) => Some(GuestRange { base: *base, len: l.slice_size.saturating_mul(p.layers as u64) }),
+            _ => None,
+        };
+        let stencil_spans = stencil_whole.map_or_else(Vec::new, |w| io.arena.non_resident_spans(w));
+        if spans.is_empty() && stencil_spans.is_empty() {
             return Made::Plain;
         }
         // From here the image has bytes the game has not mapped: sparse, or a named dense route.
@@ -66,6 +110,13 @@ impl NativeImages {
             make::Verdict::Plain => return Made::Plain,
         }
         let Some(host) = self.sparse.host.clone() else { return self.sparse_dense(name::PRT_SPARSE_UNSUPPORTED) };
+        // The planes are memory of their own: spans of two planes that overlap cannot be told apart.
+        if stencil_whole.is_some_and(|w| w.base < whole.base + whole.len && whole.base < w.base + w.len) {
+            return self.sparse_dense(name::PRT_BIND_GRANULARITY);
+        }
+        // Every plane's non-resident spans as one sorted list (the planes are disjoint): what `units_of_planes` and the feed's query both see.
+        spans.extend(stencil_spans);
+        spans.sort_unstable();
         let c = ctx();
         // The queue that binds may be in a family of its own (a device whose graphics family lacks `VK_QUEUE_SPARSE_BINDING_BIT`, prtb8queue): then the
         // image is `CONCURRENT` over the families in use and that one (`imagelife::sparse_sharing_families`); otherwise it is made as the dense image is.
@@ -95,12 +146,19 @@ impl NativeImages {
             Ok(p) => p,
             Err(n) => return fail(self, n),
         };
-        let fs = match make::pick_requirements(&reqs, aspect, &props) {
-            Ok(f) => f,
+        let asp = match make::pick_aspects(&reqs, aspect, &props) {
+            Ok(a) => a,
             Err(n) => return fail(self, n),
         };
+        let fs = asp.primary.fs;
+        // The stencil aspect needs the plane's bytes: an image that has one with none known is not made sparse (no byte of it would be followed).
+        let stencil_in = match (&stencil, asp.has_stencil()) {
+            (StencilPlane::Known(sl, sb), true) => Some(units::StencilIn { layout: sl, base: *sb, split: asp.stencil.as_ref().map(|s| &s.fs) }),
+            (_, false) => None,
+            _ => return fail(self, name::PRT_SPARSE_FORMAT_UNSUPPORTED),
+        };
         let mem = unsafe { c.device.get_image_memory_requirements(image) };
-        let mut units = match units::units_of(layout, p.base, p.layers, p.levels, &spans, &fs) {
+        let mut units = match units::units_of_planes(layout, p.base, p.layers, p.levels, &spans, &fs, stencil_in, asp.meta.as_ref()) {
             Ok(u) => u,
             Err(n) => return fail(self, n),
         };
@@ -111,12 +169,19 @@ impl NativeImages {
         let Some(memory_type) = pool::pick_memory_type(mem.memory_type_bits, &types) else { return fail(self, name::PRT_PAGE_POOL_FULL) };
         let geom = LevelGeom::of(layout);
         let (compressed, block_mode) = (is_compressed(p.format), units::block_mode(layout, &fs));
-        let place = |part| units::place_of(part, &fs, &geom, mem.alignment, compressed, block_mode);
+        let extra = units::Aspects {
+            stencil: match (&stencil_in, &asp.stencil) {
+                (Some(si), Some(se)) => Some(units::PlaneGeom { aspect: se.aspect.as_raw(), fs: se.fs, levels: LevelGeom::of(si.layout), block_mode: units::block_mode(si.layout, &se.fs) }),
+                _ => None,
+            },
+            meta: asp.meta,
+        };
+        let place = |part| units::place_of_in(part, &fs, &geom, mem.alignment, compressed, block_mode, &extra);
         let parts = make::initial_parts(&units, &place);
         let id = self.sparse.next_id();
         {
             let mut h = host.lock();
-            h.register(id, image, ImageGeom { levels: geom.clone(), mip_levels: p.levels, array_layers: p.layers, aspect: aspect.as_raw(), fs, block_bytes: mem.alignment, memory_type, compressed, block_mode });
+            h.register(id, image, ImageGeom { levels: geom.clone(), mip_levels: p.levels, array_layers: p.layers, aspect: asp.primary.aspect.as_raw(), fs, block_bytes: mem.alignment, memory_type, compressed, block_mode, extra: extra.clone() });
             if let Err(n) = h.set_residency(image, &parts) {
                 let _ = h.release(id, image);
                 drop(h);
@@ -127,10 +192,16 @@ impl NativeImages {
         debug_assert!(units.iter().any(|u| u.1 == Residency::Resident) || parts.is_empty());
         // The change feed follows the image: the game's map and unmap calls become its binds (`feed`).
         if let Some(lane) = &self.sparse.lane {
-            let map = Box::new(ImageUnits { layout: layout.clone(), base: p.base, layers: p.layers, levels: p.levels, fs });
-            lane.with(|feed, _| feed.register(id, image, p.base, p.base + whole.len, map, units.clone(), generation));
+            let primary = ImageUnits { layout: layout.clone(), base: p.base, layers: p.layers, levels: p.levels, fs };
+            let guest = stencil_in.map(|si| StencilGuest { layout: si.layout.clone(), base: si.base, split: si.split.copied() });
+            let mut planes = vec![(p.base, p.base + whole.len)];
+            if let (Some(_), Some(w)) = (&guest, stencil_whole) {
+                planes.push((w.base, w.base + w.len));
+            }
+            let map = Box::new(ImagePlanes { primary, stencil: guest, meta: asp.meta });
+            lane.with(|feed, _| feed.register_planes(id, image, &planes, map, units.clone(), generation));
         }
-        self.sparse.insert(id, SparseRecord { image, fs, block_bytes: mem.alignment, memory_type_bits: mem.memory_type_bits, levels: p.levels, layers: p.layers, compressed, block_mode, geom, units, mask: mask.clone(), view: p.view });
+        self.sparse.insert(id, SparseRecord { image, fs, block_bytes: mem.alignment, memory_type_bits: mem.memory_type_bits, levels: p.levels, layers: p.layers, compressed, block_mode, geom, extra, units, mask: mask.clone(), view: p.view });
         Made::Sparse(SparseMade { image, id, mask })
     }
 
@@ -221,5 +292,31 @@ impl NativeImages {
             return false;
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DS: vk::ImageAspectFlags = vk::ImageAspectFlags::from_raw(vk::ImageAspectFlags::DEPTH.as_raw() | vk::ImageAspectFlags::STENCIL.as_raw());
+
+    /// The stencil plane of a depth and stencil image is the one the target names, one level of one byte a texel; any image without the pair, or without a
+    /// plane the engine can lay out, has none (named by the caller as `prt_sparse_format_unsupported` for the pair, nothing for the rest).
+    #[test]
+    fn the_stencil_plane_of_a_depth_and_stencil_image_is_the_one_the_target_names() {
+        let plane = Some((0x20_0000_0000u64, 24u32));
+        match stencil_plane_of(plane, 256, 256, 1, 4, DS) {
+            StencilPlane::Known(l, base) => assert_eq!((base, l.slice_size, l.elem_log2), (0x20_0000_0000, 0x1_0000, 0), "256 x 256 bytes a slice, one byte a texel"),
+            _ => panic!("a stencil plane of mode 24 is laid out"),
+        }
+        // Colour, depth-only and stencil-only images have nothing beside their own layout, whatever the target names.
+        for a in [vk::ImageAspectFlags::COLOR, vk::ImageAspectFlags::DEPTH, vk::ImageAspectFlags::STENCIL] {
+            assert!(matches!(stencil_plane_of(plane, 256, 256, 1, 4, a), StencilPlane::Absent), "{a:?}");
+        }
+        // A depth and stencil image with no plane named, a chain of levels, or a layout the engine refuses: unknown bytes.
+        assert!(matches!(stencil_plane_of(None, 256, 256, 1, 4, DS), StencilPlane::Unknown));
+        assert!(matches!(stencil_plane_of(plane, 256, 256, 3, 4, DS), StencilPlane::Unknown), "the guest's stencil plane is one level");
+        assert!(matches!(stencil_plane_of(Some((0x20_0000_0000, 31)), 256, 256, 1, 4, DS), StencilPlane::Unknown), "a mode with no layout");
     }
 }

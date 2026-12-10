@@ -15,7 +15,7 @@
 use super::feed::{ImageChange, Pages, UnitMap};
 use super::bind::{BindSink, Binder, ImageGeom};
 use super::units;
-use super::{BindList, FormatSparse, MapEvent, PageRef, Part, Residency, SparseBinds, SparseId};
+use super::{BindList, FormatSparse, MapEvent, PageRef, Part, Residency, SparseBinds, SparseId, Unit};
 use crate::gpu::native_frame::detile::NativeLayout;
 use ash::vk;
 use parking_lot::Mutex;
@@ -133,6 +133,53 @@ impl UnitMap for ImageUnits {
 
     fn extent(&self, part: Part) -> Option<(u64, u64)> {
         units::guest_extent(&self.layout, self.base, self.levels, &self.fs, units::block_mode(&self.layout, &self.fs), part)
+    }
+}
+
+/// The stencil plane's guest side of a depth and stencil image: the plane's layout and base (the game keeps it in memory of its own, one byte a texel) and
+/// the stencil aspect's own entry, None when the device reports depth and stencil as one shared entry.
+pub struct StencilGuest {
+    pub layout: NativeLayout,
+    pub base: u64,
+    pub split: Option<FormatSparse>,
+}
+
+/// The units of an image whose requirements have more than one entry, for the change feed: the first entry's [`ImageUnits`], the stencil plane's parts (the
+/// feed follows the plane's guest range as well, `Feed::register_planes`), and the metadata aspect, which no map call reaches (resident from the creation,
+/// never listed as a change). Made once per image.
+pub struct ImagePlanes {
+    pub primary: ImageUnits,
+    pub stencil: Option<StencilGuest>,
+    pub meta: Option<FormatSparse>,
+}
+
+impl UnitMap for ImagePlanes {
+    fn units(&self, nonres: &[(u64, u64)]) -> Result<Vec<(Part, Residency)>, &'static str> {
+        let p = &self.primary;
+        let stencil = self.stencil.as_ref().map(|s| units::StencilIn { layout: &s.layout, base: s.base, split: s.split.as_ref() });
+        units::units_of_planes(&p.layout, p.base, p.layers, p.levels, nonres, &p.fs, stencil, self.meta.as_ref())
+    }
+
+    fn extent(&self, part: Part) -> Option<(u64, u64)> {
+        let Some(s) = &self.stencil else { return self.primary.extent(part) };
+        let (levels, sfs) = (self.primary.levels, s.split.as_ref());
+        match (part, sfs) {
+            (Part::Stencil(u), Some(f)) => units::guest_extent(&s.layout, s.base, levels, f, units::block_mode(&s.layout, f), Part::Unit(u)),
+            (Part::StencilTail(t), Some(f)) => units::guest_extent(&s.layout, s.base, levels, f, units::block_mode(&s.layout, f), Part::Tail(t)),
+            (Part::Stencil(_) | Part::StencilTail(_) | Part::Meta(_), _) => None,
+            _ => self.primary.extent(part),
+        }
+    }
+
+    fn second_extent(&self, part: Part) -> Option<(u64, u64)> {
+        // Under one shared entry a unit holds the same level (or tail) of the stencil plane: its bytes there are the unit's second range.
+        let s = self.stencil.as_ref().filter(|s| s.split.is_none())?;
+        let (levels, fs) = (self.primary.levels, &self.primary.fs);
+        match part {
+            Part::Unit(u) => units::guest_extent(&s.layout, s.base, levels, fs, false, Part::Unit(Unit { block: None, ..u })),
+            Part::Tail(t) => units::guest_extent(&s.layout, s.base, levels, fs, false, Part::Tail(t)),
+            _ => None,
+        }
     }
 }
 

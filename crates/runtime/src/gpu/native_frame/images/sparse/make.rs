@@ -12,9 +12,11 @@
 //!   `sparseResidencyImage3D` for a 3D one; `-tiling-04121`: not with `LINEAR` tiling (the engine's images are `OPTIMAL`); `-None-01925`: not with
 //!   `TRANSIENT_ATTACHMENT` (the engine never asks it).
 //! - `VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT` has no rule against the sparse bits, so a cube array pool keeps it as today.
-//! - `vkGetImageSparseMemoryRequirements`: one entry per aspect (and a metadata aspect where the device needs one); this module accepts an image
-//!   whose requirements are exactly one entry of the image's own aspects, and sends any other shape (metadata aspect, aspects with their own
-//!   tails) to the dense route as `prt_sparse_format_unsupported`: the binds of those are not modelled.
+//! - `vkGetImageSparseMemoryRequirements`: one entry for each aspect the device separates, and a metadata aspect where the device needs one
+//!   ([`pick_aspects`], `offer::aspects_sparse`): a colour or a depth image one entry; depth and stencil one shared entry or two; any image one more
+//!   for its metadata, whose tail ("All metadata must be bound prior to device use of the sparse image") the creation binds with the first units
+//!   (`units::meta_parts`). An entry the image's aspects do not cover exactly is `prt_sparse_format_unsupported` (the dense route), as is a depth and
+//!   stencil image whose stencil plane the game's memory does not name (the stencil aspect's units have no bytes to follow).
 //! - `VkMemoryRequirements::alignment`: "the sparse block size in bytes for sparse buffers and fully-resident images"; `imageMipTailSize`: "guaranteed
 //!   to be a multiple of the sparse block size in bytes"; `VkSparseImageMemoryBind`: the extent "must be a multiple of the sparse image block
 //!   dimensions, except when binding sparse image blocks along the edge of an image subresource". So a unit's memory is its blocks times the block size
@@ -116,6 +118,13 @@ pub fn pick_requirements(reqs: &[vk::SparseImageMemoryRequirements], aspect: vk:
     offer::format_sparse(props, &entries)
 }
 
+/// The sparse facts of an image of every aspect it has (`offer::aspects_sparse`): the first entry, the stencil aspect's own entry and the metadata tail,
+/// each from the device's own entries; the entry of an aspect the image has not, a repeated aspect and an uncovered one are `prt_sparse_format_unsupported`.
+pub fn pick_aspects(reqs: &[vk::SparseImageMemoryRequirements], aspect: vk::ImageAspectFlags, props: &[FormatEntry]) -> Result<offer::AspectSparse, &'static str> {
+    let entries: Vec<ReqEntry> = reqs.iter().map(ReqEntry::from_vk).collect();
+    offer::aspects_sparse(props, &entries, aspect)
+}
+
 /// The units a creation or a remap binds: every resident part that has a place with memory, in the order of `units` (a part with no place or no bytes
 /// holds no memory: a format with no tail has none to bind). The binder takes the pages (`StoreBinder::set_residency`).
 pub fn initial_parts(units: &[(Part, Residency)], place: &dyn Fn(Part) -> Option<Place>) -> Vec<(Part, Residency)> {
@@ -135,6 +144,8 @@ pub struct SparseRecord {
     pub compressed: bool,
     pub block_mode: bool,
     pub geom: Vec<LevelGeom>,
+    /// The stencil aspect's own entry and the metadata tail (`units::Aspects`).
+    pub extra: units::Aspects,
     pub units: Vec<(Part, Residency)>,
     pub mask: LevelMask,
     /// The T#'s view interval the creation's upload used (a later read of newly mapped units reads the same bytes).
@@ -144,7 +155,7 @@ pub struct SparseRecord {
 impl SparseRecord {
     /// Where `part` goes in the image (`units::place_of`).
     pub fn place(&self, part: Part) -> Option<Place> {
-        units::place_of(part, &self.fs, &self.geom, self.block_bytes, self.compressed, self.block_mode)
+        units::place_of_in(part, &self.fs, &self.geom, self.block_bytes, self.compressed, self.block_mode, &self.extra)
     }
     pub fn resident_count(&self) -> usize {
         self.units.iter().filter(|u| u.1 == Residency::Resident).count()
@@ -470,7 +481,7 @@ mod tests {
         let mask = LevelMask::of(&units, 2, 11, &f);
         let (a, b) = (s.next_id(), s.next_id());
         assert_ne!(a, b);
-        s.insert(a, SparseRecord { image: vk::Image::null(), fs: f, block_bytes: 0x1_0000, memory_type_bits: 1, levels: 11, layers: 2, compressed: true, block_mode: true, geom: LevelGeom::of(&l), units, mask, view: None });
+        s.insert(a, SparseRecord { image: vk::Image::null(), fs: f, block_bytes: 0x1_0000, memory_type_bits: 1, levels: 11, layers: 2, compressed: true, block_mode: true, geom: LevelGeom::of(&l), extra: units::Aspects::default(), units, mask, view: None });
         assert_eq!((s.made, s.record(a).map(|r| r.resident_count() > 0)), (1, Some(true)));
         assert!(s.take(a).is_some() && s.record(a).is_none() && s.take(a).is_none());
     }

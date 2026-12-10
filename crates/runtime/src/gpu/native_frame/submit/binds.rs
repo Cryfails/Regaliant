@@ -50,6 +50,10 @@ pub struct OpaqueBind {
     pub resource_offset: u64,
     pub size: u64,
     pub memory: Option<ChunkRef>,
+    /// The range is the metadata aspect's mip tail region: `VkSparseMemoryBind::flags` has `VK_SPARSE_MEMORY_BIND_METADATA_BIT` ("When binding memory
+    /// explicitly for the VK_IMAGE_ASPECT_METADATA_BIT the application must use the VK_SPARSE_MEMORY_BIND_METADATA_BIT in the VkSparseMemoryBind::flags
+    /// field when binding memory"), an unbind too.
+    pub metadata: bool,
 }
 
 /// All the binds one image has in one batch.
@@ -77,7 +81,7 @@ impl ImageBindOp {
             self.blocks.push(b);
         }
         for o in later.opaque {
-            self.opaque.retain(|e| (e.resource_offset, e.size) != (o.resource_offset, o.size));
+            self.opaque.retain(|e| (e.resource_offset, e.size, e.metadata) != (o.resource_offset, o.size, o.metadata));
             self.opaque.push(o);
         }
     }
@@ -127,7 +131,7 @@ mod tests {
     #[test]
     fn a_later_bind_of_a_range_replaces_the_earlier_one_in_a_merged_batch() {
         let mut b = BindBatch { value: 3, waits: [0; super::super::MAX_QUEUES], images: vec![ImageBindOp { image: 7, blocks: vec![blk(0, 0, Some(0)), blk(0, 128, Some(0x10000))], opaque: vec![], ordered: false }] };
-        b.merge(vec![ImageBindOp { image: 7, blocks: vec![blk(0, 0, None)], opaque: vec![OpaqueBind { resource_offset: 0x40000, size: 0x10000, memory: None }], ordered: false }]);
+        b.merge(vec![ImageBindOp { image: 7, blocks: vec![blk(0, 0, None)], opaque: vec![OpaqueBind { resource_offset: 0x40000, size: 0x10000, memory: None, metadata: false }], ordered: false }]);
         assert_eq!(b.images.len(), 1);
         let i = &b.images[0];
         assert_eq!(i.blocks.iter().filter(|e| e.offset[0] == 0).count(), 1, "a range is bound once in a batch");

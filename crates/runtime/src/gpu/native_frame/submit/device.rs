@@ -223,7 +223,8 @@ impl Backend for VkBackend {
                 let mut v = Vec::with_capacity(img.opaque.len());
                 for o in &img.opaque {
                     let (memory, memory_offset) = mem(o.memory)?;
-                    v.push(vk::SparseMemoryBind { resource_offset: o.resource_offset, size: o.size, memory, memory_offset, flags: vk::SparseMemoryBindFlags::empty() });
+                    let flags = if o.metadata { vk::SparseMemoryBindFlags::METADATA } else { vk::SparseMemoryBindFlags::empty() };
+                    v.push(vk::SparseMemoryBind { resource_offset: o.resource_offset, size: o.size, memory, memory_offset, flags });
                 }
                 opaques.push(v);
                 opaque_images.push(image);

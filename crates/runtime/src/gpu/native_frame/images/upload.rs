@@ -327,17 +327,28 @@ pub fn upload_layers(base: u64, layers: u32, layout: &NativeLayout, view: Option
 /// "bufferRowLength and bufferImageHeight specify in texels a subregion of a larger two- or three-dimensional image in buffer
 /// memory"; a linear surface is rows of `pitch` elements, `slice_size` bytes a layer, so the copy of a layer reads its rows
 /// as they lie (no address swizzle in between). `bufferOffset` must be a multiple of the texel size and of 4. None unless every
-/// missing layer can be copied (an uncompressed 2D surface of one level, mapped, with no save hole in it).
+/// missing layer can be copied (a 2D surface of one level, mapped, with no save hole in it). A block-compressed surface is copied too:
+/// its layout counts blocks (`pitch` blocks a row), the copy's row length is in texels (`pitch * 4`: "bufferRowLength must be a multiple of
+/// the compressed texel block width"), and `bufferOffset` is a multiple of the block size (`texel` here is the block's bytes).
 pub(super) fn linear_device_copies(arena: &dyn Arena, p: &Plan, layout: &NativeLayout, done: &BTreeSet<u32>) -> Option<Vec<(u32, BufRef, vk::BufferImageCopy)>> {
     linear_copies(arena, p.base, p.layers, p.format, p.depth > 1 || p.made == Made::Depth, layout, done)
 }
 
 /// [`linear_device_copies`] on the plan's facts: `not_2d_colour` for a volume or a depth image.
 pub(super) fn linear_copies(arena: &dyn Arena, base: u64, layers: u32, format: vk::Format, not_2d_colour: bool, layout: &NativeLayout, done: &BTreeSet<u32>) -> Option<Vec<(u32, BufRef, vk::BufferImageCopy)>> {
-    if !layout.linear || layout.mips.len() != 1 || layout.thick.is_some() || is_compressed(format) || not_2d_colour {
+    if !layout.linear || layout.mips.len() != 1 || layout.thick.is_some() || not_2d_colour {
         return None;
     }
     let m = &layout.mips[0];
+    // A block format's layout is in blocks (`m.width` blocks of the `texel_w` texels), a plain one's in texels: the row length is in texels.
+    let row_length = if is_compressed(format) {
+        if m.width != m.texel_w.div_ceil(4) || m.height != m.texel_h.div_ceil(4) {
+            return None;
+        }
+        m.pitch.checked_mul(4)?
+    } else {
+        m.pitch
+    };
     let texel = 1u64 << layout.elem_log2;
     let mut out = Vec::new();
     for layer in (0..layers).filter(|l| !done.contains(l)) {
@@ -351,7 +362,7 @@ pub(super) fn linear_copies(arena: &dyn Arena, base: u64, layers: u32, format: v
         }
         let copy = vk::BufferImageCopy::default()
             .buffer_offset(b.offset)
-            .buffer_row_length(m.pitch)
+            .buffer_row_length(row_length)
             .buffer_image_height(0)
             .image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: layer, layer_count: 1 })
             .image_extent(vk::Extent3D { width: m.texel_w, height: m.texel_h, depth: 1 });

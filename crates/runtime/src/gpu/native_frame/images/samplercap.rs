@@ -1,0 +1,17 @@
+//! The cap on the sampler objects of the image store.
+//!
+//! Vulkan spec, `VkPhysicalDeviceLimits::maxSamplerAllocationCount`: "the maximum number of sampler objects, as created by
+//! vkCreateSampler, which can simultaneously exist on a device". The store makes one `VkSampler` per distinct decoded state
+//! (`NativeImages::sampler_inner`); a state that would be the one past the cap is refused by name, never given a near sampler.
+//! The check is a pure function of the number of objects made and the limit the device reported, so a test can state any
+//! made-up device report (the limit enters only as what the device offers, with a named refusal and no device id).
+//!
+//! Cost per frame: none (one integer compare, only when a sampler state is made for the first time).
+
+use super::name;
+
+/// The refusal for a new sampler state when `made` objects exist and the device reports `limit` as its
+/// `maxSamplerAllocationCount`: the state would be object number `made + 1`, which the limit does not allow once `made >= limit`.
+pub(super) fn sampler_allocation_refusal(made: usize, limit: u32) -> Option<&'static str> {
+    (made as u64 >= u64::from(limit)).then_some(name::SAMPLER_ALLOCATION_LIMIT)
+}

@@ -1742,7 +1742,9 @@ mod seam_consumer {
         t.ring = 0x9000;
         assert_eq!(t.dispatch(&direct_packet([4, 3, 1], 0), p, &regs_for(READER_AT, TABLE)), Verdict::Done);
         assert_eq!(t.gpu.lock().runs[0].1, Launch::Direct([4, 3, 1]));
-        let indirect = DispatchPacket { groups: None, indirect: Some(GuestRange { base: ARGS, len: 12 }), initiator: 0, predicated: false };
+        // COMPUTE_SHADER_EN is set: a dispatch with it clear is refused first (`compute_shader_en_clear`, `initiator_refusal`, Mesa gfx103.json names the bit only),
+        // and this row is about the start offset.
+        let indirect = DispatchPacket { groups: None, indirect: Some(GuestRange { base: ARGS, len: 12 }), initiator: INITIATOR_COMPUTE_SHADER_EN, predicated: false };
         let mut r = regs_for(READER_AT, TABLE);
         r.set(Space::Sh, REG_START_X, 2);
         assert_eq!(t.dispatch(&indirect, p, &r), Verdict::Skip(refusal::INDIRECT_DISPATCH_START_OFFSET));

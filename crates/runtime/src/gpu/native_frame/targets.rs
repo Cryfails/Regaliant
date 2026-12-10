@@ -98,6 +98,15 @@ pub mod refusal {
     /// SX_MRTn_BLEND_OPT not zero, or SX_BLEND_OPT_EPSILON's field for the slot not zero, on a written slot: the export unit is told which
     /// components the blend may ignore, or treats values within an epsilon of 0 or 1 as exact.
     pub const SX_BLEND_OPT_UNMODELED: &str = "sx_blend_opt_unmodeled";
+    /// CB_COLORn_INFO.BLEND_CLAMP (bit 15) is 0 on a slot that blends a UNORM, SNORM or SRGB format (the AMD driver rule sets it, see
+    /// `conversion_holes`): the draw is made as Vulkan makes it, which clamps a fixed-point attachment before the blend. A named hole, not a refusal.
+    pub const BLEND_CLAMP_OFF: &str = "blend_clamp_off_vulkan_clamps";
+    /// CB_COLORn_INFO.BLEND_CLAMP is 1 on a slot that blends a format that is not UNORM, SNORM or SRGB (the AMD driver rule clears it):
+    /// Vulkan clamps no floating-point or integer attachment, so the draw is made without the clamp the game asked for. A named hole.
+    pub const BLEND_CLAMP_ON_UNCLAMPED: &str = "blend_clamp_on_vulkan_does_not_clamp";
+    /// CB_COLORn_INFO.ROUND_MODE (bit 18) is not the AMD driver rule for the slot's format (0 for UNORM, SNORM and SRGB, 1 otherwise): the
+    /// draw is made with the card's own per-format conversion. A named hole, not a refusal.
+    pub const ROUND_MODE_OFF: &str = "round_mode_off_format_rule";
     /// CB_COLORn_INFO.BLEND_BYPASS (bit 16) on a written slot whose blend is enabled (CB_BLENDn_CONTROL.ENABLE, bit 30).
     pub const TARGET_BLEND_BYPASS_WITH_BLEND: &str = "target_blend_bypass_with_blend";
     /// DB_RENDER_OVERRIDE.FORCE_COLOR_KILL (bit 10) or DB_RENDER_OVERRIDE2.DISABLE_COLOR_ON_VALIDATION (bit 7) with a colour slot written.
@@ -560,6 +569,48 @@ pub fn tests_can_reject(dctl: u32, t: &Targets) -> Rejects {
     tests_can_reject_of(dctl, has_depth, has_stencil)
 }
 
+/// The colour write conversion of a drawn draw: what CB_COLORn_INFO.BLEND_CLAMP (bit 15) and ROUND_MODE (bit 18) ask for against what
+/// the card's own Vulkan conversion does, as named holes (one for each written slot that differs). Never a refusal: the draw is made.
+///
+/// The rule is the AMD driver rule, the one every AMD driver programs for the format, so the game's value equals it when the game asks
+/// for what the Vulkan driver of the card gives. With `norm` true for the number types UNORM (0), SNORM (1) and SRGB (6) of
+/// CB_COLORn_INFO.NUMBER_TYPE (bits 10:8; enum SurfaceNumber, PAL `gfx9_plus_merged_enum.h`):
+/// * ROUND_MODE: PAL `gfx9ColorTargetView.cpp` (about 233): "Round mode must be set to ROUND_BY_HALF if any component is UNORM, SNORM or
+///   SRGB otherwise ROUND_TRUNCATE" (ROUND_BY_HALF 0, ROUND_TRUNCATE 1); Mesa `ac_descriptors.c` (about 1601): `round_mode` is set exactly
+///   when the number type is none of UNORM, SNORM, SRGB (and the 8_24 and 24_8 formats, which the native colour table does not admit).
+///   A slot whose bit differs counts `round_mode_off_format_rule`.
+/// * BLEND_CLAMP: PAL (about 225): "Blend clamp must be cleared if blend_bypass is set. Otherwise, it must be set iff any component is
+///   SNORM, UNORM, or SRGB"; Mesa (about 1586): set for UNORM, SNORM and SRGB, cleared with BLEND_BYPASS. The bit clamps the blender's
+///   inputs, so it is read on a slot whose blend is enabled (CB_BLENDn_CONTROL.ENABLE, bit 30; a set BLEND_BYPASS beside it is refused in
+///   `slot_fields`, so the rule there is `norm`). Vulkan, Framebuffer chapter, Blending (blend clamp of fixed-point attachments): "If the color attachment is
+///   fixed-point, the components of the source and destination values and blend factors are each clamped to [0,1] or [-1,1] ... prior to
+///   evaluating the blend operations. If the color attachment is floating-point, no clamping occurs." So Vulkan clamps exactly the
+///   fixed-point attachments: a game value of 0 on one counts `blend_clamp_off_vulkan_clamps`, a game value of 1 on any other format
+///   counts `blend_clamp_on_vulkan_does_not_clamp`. A slot with the blend off has no blend to clamp for: no hole.
+/// No shader clamp or rounding is built: the fixed-function blend and the format's conversion are the card's.
+///
+/// Cost (CPU, per drawn draw): per written slot two register loads (CB_COLORn_INFO, CB_BLENDn_CONTROL) and four compares; no allocation
+/// unless a slot differs; no GPU work.
+pub fn conversion_holes(regs: &Regs, t: &Targets, out: &mut Vec<&'static str>) {
+    for c in t.colors.iter().flatten() {
+        let n = c.slot as u32;
+        let info = ctx(regs, 0x28C70 + 0x3C * n);
+        // NUMBER_UNORM 0, NUMBER_SNORM 1, NUMBER_SRGB 6.
+        let norm = matches!((info >> 8) & 7, 0 | 1 | 6);
+        // ROUND_MODE 1 is ROUND_TRUNCATE: the rule is truncate for every format that is not normalized.
+        if (info & (1 << 18) != 0) == norm {
+            out.push(refusal::ROUND_MODE_OFF);
+        }
+        if ctx(regs, 0x28780 + 4 * n) & (1 << 30) != 0 {
+            let clamp = info & (1 << 15) != 0;
+            let want = norm && info & (1 << 16) == 0;
+            if clamp != want {
+                out.push(if clamp { refusal::BLEND_CLAMP_ON_UNCLAMPED } else { refusal::BLEND_CLAMP_OFF });
+            }
+        }
+    }
+}
+
 /// The attachments of a draw and its depth and stencil decision. Errors are hole names. A draw with no colour slot and no depth or
 /// stencil plane to test or write is no refusal: it renders with no attachment (`Targets::attachless`).
 pub(in crate::gpu) fn decode(regs: &Regs, sel: ColorSelect) -> Result<(Targets, DsFacts), &'static str> {
@@ -778,8 +829,6 @@ pub(in crate::gpu) fn owner_question(key: &str) -> &'static str {
     match key {
         "z_order" => "DB_SHADER_CONTROL.Z_ORDER is 1 (EARLY_Z_THEN_LATE_Z) on every draw (25 | 11733 | 2362). Does the source hardware skip a pixel stage with memory writes for a fragment the early depth test rejects, when DEPTH_BEFORE_SHADER is clear? Vulkan runs it (no EarlyFragmentTests) unless the translator declares them",
         "exec_on_noop" => "DB_SHADER_CONTROL.EXEC_ON_NOOP is 1 on 1 | 1086 | 5 draws and 0 on the rest. What does the pixel stage do for a fragment the depth block finds a no-op when it is 0 (skipped?), and does a pixel stage with memory writes then lose those writes? Vulkan always runs it",
-        "blend_clamp" => "CB_COLORn_INFO.BLEND_CLAMP is 1 on 1 | 8 | 19 slot-draws (UNORM format, blend on for 0 | 7 | 18 of them) and 0 on UNORM with blend on for 0 | 1 | 1 slot-draws. Does 0 skip the clamp to the format range before the blend, as Vulkan's fixed-point blend always clamps?",
-        "round_mode" => "CB_COLORn_INFO.ROUND_MODE is 1 on 24 | 20528 | 2377 slot-draws (float and unsigned-integer formats) and 0 on UNORM. What rounding does 1 select for the float or integer write conversion, and does Vulkan's per-format conversion (implementation-defined for float to half) equal it?",
         _ => "",
     }
 }
@@ -1035,10 +1084,10 @@ pub(in crate::gpu) const FIELDS: &[Field] = &[
     Field { id: "ctx-1006", reg: "CB_COLORn_INFO", name: "COMP_SWAP", addr: 0x28C70, count: 8, stride: 0x3C, lo: 11, hi: 12, disp: Disp::Refused(refusal::COLOR_FORMAT_UNMAPPED) },
     Field { id: "ctx-1007", reg: "CB_COLORn_INFO", name: "FAST_CLEAR", addr: 0x28C70, count: 8, stride: 0x3C, lo: 13, hi: 13, disp: Disp::Refused(refusal::TARGET_CMASK_FMASK_UNMODELED) },
     Field { id: "ctx-1008", reg: "CB_COLORn_INFO", name: "COMPRESSION", addr: 0x28C70, count: 8, stride: 0x3C, lo: 14, hi: 14, disp: Disp::Refused(refusal::TARGET_CMASK_FMASK_UNMODELED) },
-    Field { id: "ctx-1009", reg: "CB_COLORn_INFO", name: "BLEND_CLAMP", addr: 0x28C70, count: 8, stride: 0x3C, lo: 15, hi: 15, disp: Disp::Unsourced("blend_clamp") },
+    Field { id: "ctx-1009", reg: "CB_COLORn_INFO", name: "BLEND_CLAMP", addr: 0x28C70, count: 8, stride: 0x3C, lo: 15, hi: 15, disp: Disp::Applied("targets.rs conversion_holes (named holes blend_clamp_off_vulkan_clamps and blend_clamp_on_vulkan_does_not_clamp; the draw is made)") },
     Field { id: "ctx-1010", reg: "CB_COLORn_INFO", name: "BLEND_BYPASS", addr: 0x28C70, count: 8, stride: 0x3C, lo: 16, hi: 16, disp: Disp::Refused(refusal::TARGET_BLEND_BYPASS_WITH_BLEND) },
     Field { id: "ctx-1011", reg: "CB_COLORn_INFO", name: "SIMPLE_FLOAT", addr: 0x28C70, count: 8, stride: 0x3C, lo: 17, hi: 17, disp: Disp::Refused(refusal::TARGET_SIMPLE_FLOAT_UNMODELED) },
-    Field { id: "ctx-1012", reg: "CB_COLORn_INFO", name: "ROUND_MODE", addr: 0x28C70, count: 8, stride: 0x3C, lo: 18, hi: 18, disp: Disp::Unsourced("round_mode") },
+    Field { id: "ctx-1012", reg: "CB_COLORn_INFO", name: "ROUND_MODE", addr: 0x28C70, count: 8, stride: 0x3C, lo: 18, hi: 18, disp: Disp::Applied("targets.rs conversion_holes (named hole round_mode_off_format_rule; the draw is made)") },
     Field { id: "ctx-1013", reg: "CB_COLORn_INFO", name: "CMASK_IS_LINEAR", addr: 0x28C70, count: 8, stride: 0x3C, lo: 19, hi: 19, disp: Disp::Inert(Why::MetaAbsent) },
     Field { id: "ctx-1014", reg: "CB_COLORn_INFO", name: "BLEND_OPT_DONT_RD_DST", addr: 0x28C70, count: 8, stride: 0x3C, lo: 20, hi: 22, disp: Disp::Refused(refusal::TARGET_BLEND_OPT_FORCED) },
     Field { id: "ctx-1015", reg: "CB_COLORn_INFO", name: "BLEND_OPT_DISCARD_PIXEL", addr: 0x28C70, count: 8, stride: 0x3C, lo: 23, hi: 25, disp: Disp::Refused(refusal::TARGET_BLEND_OPT_FORCED) },
@@ -1588,7 +1637,7 @@ mod tests {
         let count = |pred: fn(&Disp) -> bool| FIELDS.iter().filter(|f| pred(&f.disp)).count();
         assert_eq!(
             (count(|d| matches!(d, Disp::Applied(_))), count(|d| matches!(d, Disp::Refused(_))), count(|d| matches!(d, Disp::Inert(_))), count(|d| matches!(d, Disp::Unsourced(_)))),
-            (4, 96, 189, 4)
+            (6, 96, 189, 2)
         );
         // Every row has a Mesa name and a stated reason; an inert group has a reason and a source, an owner question has its text.
         for f in FIELDS {
@@ -1708,7 +1757,7 @@ mod tests {
         let want = decode(&base, all_sel(&base)).unwrap();
         let mut n = 0;
         for f in FIELDS {
-            if !matches!(f.disp, Disp::Inert(_) | Disp::Unsourced(_)) {
+            if !matches!(f.disp, Disp::Inert(_) | Disp::Unsourced(_)) && !matches!(f.id, "ctx-1009" | "ctx-1012") {
                 continue;
             }
             for k in 0..f.count {
@@ -1739,6 +1788,106 @@ mod tests {
             or_bits(&mut r, a, (v << lo));
             assert_eq!(decode(&r, all_sel(&r)), Ok(want), "{a:#x} bit {lo} value {v}");
         }
+    }
+
+    /// The holes `conversion_holes` names for the draw `r` writing the slots of `sel` (decoded first, as a draw is).
+    fn conv(r: &Regs, sel: u32) -> Vec<&'static str> {
+        let (t, _) = decode(r, ColorSelect::of(r, sel)).unwrap();
+        let mut out = Vec::new();
+        conversion_holes(r, &t, &mut out);
+        out
+    }
+
+    /// A draw writing slot 0 only, with the slot's INFO number type, BLEND_CLAMP, BLEND_BYPASS and ROUND_MODE and its blend enable as given.
+    /// Decoded with the float word the table maps, then the word changed: the holes read the register, as the decode of a real draw left it.
+    fn conv_slot(ntype: u32, clamp: u32, bypass: u32, round: u32, blend: u32) -> Vec<&'static str> {
+        let mut r = Regs::new();
+        color_n(&mut r, 0);
+        let (t, _) = decode(&r, ColorSelect::of(&r, 1)).unwrap();
+        set(&mut r, 0x28C70, (5 << 2) | (ntype << 8) | (clamp << 15) | (bypass << 16) | (round << 18));
+        set(&mut r, 0x28780, blend << 30);
+        let mut out = Vec::new();
+        conversion_holes(&r, &t, &mut out);
+        out
+    }
+
+    /// Every value of every field the rule reads (NUMBER_TYPE 0 to 7, BLEND_CLAMP, BLEND_BYPASS, ROUND_MODE, blend enable): the AMD driver
+    /// rule (PAL `gfx9ColorTargetView.cpp`, Mesa `ac_descriptors.c`) gives no hole, any other value the named hole, and a slot with the blend
+    /// off has no clamp hole. NUMBER_TYPE 0 UNORM, 1 SNORM, 6 SRGB are the normalized ones.
+    #[test]
+    fn the_colour_write_conversion_bits_match_the_amd_driver_rule_or_name_a_hole() {
+        let mut checked = 0;
+        for ntype in 0..8u32 {
+            let norm = matches!(ntype, 0 | 1 | 6);
+            for clamp in 0..2 {
+                for bypass in 0..2 {
+                    for round in 0..2 {
+                        for blend in 0..2 {
+                            let mut want = Vec::new();
+                            // ROUND_MODE: 0 (ROUND_BY_HALF) for the normalized types, 1 (ROUND_TRUNCATE) for the rest.
+                            if round != (!norm) as u32 {
+                                want.push(refusal::ROUND_MODE_OFF);
+                            }
+                            // BLEND_CLAMP: set for the normalized types unless BLEND_BYPASS is set; read only with the blend on.
+                            if blend == 1 {
+                                let rule = (norm && bypass == 0) as u32;
+                                if clamp != rule {
+                                    want.push(if clamp == 1 { refusal::BLEND_CLAMP_ON_UNCLAMPED } else { refusal::BLEND_CLAMP_OFF });
+                                }
+                            }
+                            assert_eq!(conv_slot(ntype, clamp, bypass, round, blend), want, "ntype {ntype} clamp {clamp} bypass {bypass} round {round} blend {blend}");
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 128);
+        // The named cases: UNORM with the blend on, clamp 1 gives no hole and clamp 0 the count; float with ROUND_MODE 1 gives no hole,
+        // UNORM with ROUND_MODE 1 the count.
+        assert!(conv_slot(0, 1, 0, 0, 1).is_empty());
+        assert_eq!(conv_slot(0, 0, 0, 0, 1), vec![refusal::BLEND_CLAMP_OFF]);
+        assert!(conv_slot(7, 0, 0, 1, 1).is_empty());
+        assert_eq!(conv_slot(0, 1, 0, 1, 1), vec![refusal::ROUND_MODE_OFF]);
+        assert_eq!(conv_slot(7, 1, 0, 1, 1), vec![refusal::BLEND_CLAMP_ON_UNCLAMPED]);
+    }
+
+    /// Each written slot is read on its own, once, and a slot the draw does not write is not read; the decode of the draw does not change
+    /// with the two bits (the holes are outside it).
+    #[test]
+    fn the_conversion_holes_count_each_written_slot_and_change_nothing_in_the_decode() {
+        let mut r = all_targets();
+        // The game's own words: float slots, ROUND_MODE 1 (truncate), blend off: no hole on any slot.
+        for n in 0..8 {
+            or_bits(&mut r, 0x28C70 + 0x3C * n, 1 << 18);
+        }
+        assert!(conv(&r, 0xFF).is_empty());
+        let want = decode(&r, all_sel(&r)).unwrap();
+        // Slots 1 and 4 as float with ROUND_MODE 0 (the rule says 1): one hole each.
+        set(&mut r, 0x28C70 + 0x3C, (5 << 2) | (7 << 8));
+        set(&mut r, 0x28C70 + 0x3C * 4, (5 << 2) | (7 << 8));
+        assert_eq!(conv(&r, 0xFF), vec![refusal::ROUND_MODE_OFF; 2]);
+        // A slot the draw does not write is not read: the draw of slots 0 and 2 sees none.
+        assert!(conv(&r, 0b101).is_empty());
+        // Slot 6 as UNORM with ROUND_MODE 0 (the rule) and the blend on without a clamp (read from the register, as the draw has it after
+        // the decode): one clamp hole, after the two round holes in slot order.
+        let (t, _) = decode(&r, all_sel(&r)).unwrap();
+        set(&mut r, 0x28C70 + 0x3C * 6, 5 << 2);
+        set(&mut r, 0x28780 + 4 * 6, 1 << 30);
+        let mut out = Vec::new();
+        conversion_holes(&r, &t, &mut out);
+        assert_eq!(out, vec![refusal::ROUND_MODE_OFF, refusal::ROUND_MODE_OFF, refusal::BLEND_CLAMP_OFF]);
+        // The decode of the same draw with either bit flipped on every slot is the decode it was.
+        let mut flipped = all_targets();
+        for n in 0..8 {
+            or_bits(&mut flipped, 0x28C70 + 0x3C * n, (1 << 15) | (1 << 18));
+        }
+        assert_eq!(decode(&flipped, all_sel(&flipped)), Ok(want));
+        // The owner questions of the two rows are gone: both rows are applied.
+        for id in ["ctx-1009", "ctx-1012"] {
+            assert!(matches!(FIELDS.iter().find(|f| f.id == id).unwrap().disp, Disp::Applied(_)), "{id}");
+        }
+        assert_eq!((owner_question("blend_clamp"), owner_question("round_mode")), ("", ""));
     }
 
     /// The rows that refuse only beside another bit, and the slot or plane they look at.

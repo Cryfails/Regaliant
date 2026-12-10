@@ -7,7 +7,9 @@ use super::range::{self, RangeCache, RANGE_HDR, RANGE_SDR};
 use super::*;
 use crate::gpu::native_frame::effects::{FlipInfo, Host, LiveHost};
 
-pub(super) static PORT_LOCK: Mutex<()> = Mutex::new(());
+/// The one lock of the process-wide port (the clock tests and the receipt tests in `videoout.rs` take the same one: two
+/// locks over one port let a test close the port under another).
+pub(super) use super::PORT_TEST as PORT_LOCK;
 
 /// Holds `PORT_LOCK` with no port open; closes the port at the end.
 struct Fresh(#[allow(dead_code)] parking_lot::MutexGuard<'static, ()>);

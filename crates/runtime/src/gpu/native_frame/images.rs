@@ -512,7 +512,7 @@ pub struct NativeImages {
     /// Images made larger in layers (`grow`) so far: a fetch that spans one may hold the image it replaced.
     grown: u64,
     ledger: WriteLedger,
-    samplers: HashMap<([u32; 4], bool, Option<(u16, bool)>), vk::Sampler>,
+    samplers: HashMap<([u32; 4], bool, Option<(u16, bool)>, bool), vk::Sampler>,
     /// One VkSampler for each distinct Vulkan state (`rres_sampler::SamplerSpec`, which `create_info` is a function of), shared by every S# word
     /// set that decodes to it: `samplers` maps words to these, `sampler_states` owns them.
     sampler_states: HashMap<(rres_sampler::SamplerSpec, Option<(u16, bool)>), vk::Sampler>,
@@ -1627,7 +1627,7 @@ impl ImageStore for NativeImages {
     }
 
     fn survey_sampler_compare(&self, ssharp: &[u32; 4], compare: bool, uses: rres_sampler::SampleUses) -> Option<&'static str> {
-        if self.samplers.contains_key(&(*ssharp, compare, uses.border_dst_sel)) {
+        if self.samplers.contains_key(&(*ssharp, compare, uses.border_dst_sel, uses.non_volume)) {
             return None;
         }
         let c = ctx();

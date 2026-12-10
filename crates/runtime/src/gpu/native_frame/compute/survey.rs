@@ -263,12 +263,14 @@ impl SeamCompute {
                         }
                         (v.base, super::buffer_bytes(&v, res))
                     } else {
-                        let pointer = w[0] as u64 | (w[1] as u64) << 32;
-                        if pointer >> 48 != 0 {
-                            out.push(Reason::own(refusal::POINTER_HIGH_BITS));
-                            continue;
+                        // The pointer as `Guest::ptr_addr` takes it: bits 47:0 of a canonical one, the named refusal for other high bits.
+                        match crate::gpu::native_frame::guest::pointer_address(w[0] as u64 | (w[1] as u64) << 32) {
+                            Ok(pointer) => (pointer, super::global_extent(res)),
+                            Err(_) => {
+                                out.push(Reason::own(refusal::POINTER_HIGH_BITS));
+                                continue;
+                            }
                         }
-                        (pointer, super::global_extent(res))
                     };
                     match self.place(cx.io.arena, base, size) {
                         Err(e) => out.push(hole_name(&e)),

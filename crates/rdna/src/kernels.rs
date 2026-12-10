@@ -1686,6 +1686,40 @@ fn build_timestamp_many() -> Result<Vec<u32>, rspirv::dr::Error> {
 
 #[cfg(test)]
 mod tests {
+    /// The one address rule for a pointer (`pointer_decode`), over every value of bits 63:48 with bit 47 clear and set: 0 is the address as it is
+    /// (any bit 47: a plain 48-bit address), 0xFFFF with bit 47 set is its low 48 bits and counted, every other value (0xFFFF with bit 47 clear
+    /// included) is no address. The low bits are carried through unchanged.
+    #[test]
+    fn a_pointer_is_an_address_for_zero_or_canonical_high_bits_and_no_other_for_every_value_of_bits_63_to_48() {
+        let low = 0x0000_1234_5678u64;
+        for h in 0..=0xFFFFu64 {
+            for b47 in [0u64, 1] {
+                let v = h << 48 | b47 << 47 | low;
+                let want = match (h, b47) {
+                    (0, _) => Some((v, false)),
+                    (0xFFFF, 1) => Some((1 << 47 | low, true)),
+                    _ => None,
+                };
+                assert_eq!(super::pointer_decode(v), want, "{v:#x}");
+            }
+        }
+        assert_eq!(super::pointer_decode(0xFFFF_8000_0000_1000), Some((0x8000_0000_1000, true)));
+        assert_eq!(super::pointer_decode(0xFFFF_FFFF_FFFF_FFFF), Some((0xFFFF_FFFF_FFFF, true)));
+        assert_eq!(super::pointer_decode(0x0000_7FFF_FFFF_FFFF), Some((0x7FFF_FFFF_FFFF, false)));
+        assert_eq!(super::pointer_decode(0x0001_0000_0000_0000), None);
+        assert_eq!(super::pointer_decode(0xFFFF_0000_0000_1000), None);
+        assert_eq!(super::pointer_decode(0xFFFE_8000_0000_1000), None);
+    }
+
+    /// The resolver kernel carries the rule: it builds with the ring codes of the refusal and the count named by the runtime (the SPIR-V is
+    /// checked by `every_kernel_passes_the_logical_instruction_type_rules`, the behaviour by the device test `a_chain_through_a_pointer_on_the_device`).
+    #[test]
+    fn the_pointer_rule_codes_do_not_meet_another_resolver_code() {
+        let taken = [1, 2, 3, 16, 17, 18, 19, 20, 22, 23, 24, 25, 26, 27, 28, 29, 40, super::CODE_DESC_GPU_TYPE_NOT_BUFFER, super::CODE_DESC_GPU_WORDS_UNMAPPED, 43];
+        assert!(!taken.contains(&super::CODE_POINTER_HIGH_BITS));
+        assert!(![1, 2, 3, 100].contains(&super::USE_POINTER_CANONICAL));
+    }
+
     #[test]
     fn sharpen_kernel_assembles() {
         let w = super::sharpen();
@@ -3371,6 +3405,35 @@ pub const RESOLVE_UNBOUNDED_CAP: u32 = 0xFFFF_FFFC;
 /// ([`RESOLVE_V_UNLISTED_WORD3`]). (`static`s, not `const`s: see `RESOLVE_HEADER_DWORDS`.)
 pub static CODE_DESC_GPU_TYPE_NOT_BUFFER: u32 = 41;
 pub static CODE_DESC_GPU_WORDS_UNMAPPED: u32 = 42;
+/// The ring code of a pointer the chain read from memory whose bits 63:48 the address rule gives no address ([`pointer_decode`]): named
+/// `pointer_bits_63_48_undefined` (`native_frame::compute::refusal::POINTER_HIGH_BITS`), the host walk's own refusal. The job's null
+/// outcome and a HOLE at the job's first address (the value read is not carried: the entry's `extra` is 0).
+pub static CODE_POINTER_HIGH_BITS: u32 = 44;
+/// The USE code (replay and test builds, `use_flag`) of a pointer the chain read that was the canonical high form and was taken at its low 48
+/// bits: `addr` is the 64-bit value read. One entry for each evaluation of a chain through it (a word of a job evaluates its chain on its own).
+/// The host counts them as the census row `pointer_canonical_high`, with its own walk's.
+pub static USE_POINTER_CANONICAL: u32 = 4;
+/// Bits of a guest address (the 48-bit GPU virtual address of the Linux amdgpu GMC, sign-extended from bit 47 into bits 63:48 when it is
+/// canonical; RDNA 2 ISA 3.12 and 8.1.8 Table 37 give the 48-bit PC and V# base). (`static`s: see `RESOLVE_HEADER_DWORDS`.)
+pub static POINTER_ADDR_BITS: u32 = 48;
+/// Bits 63:48 of the canonical form of an address with bit 47 set (all 16 set).
+pub static POINTER_CANONICAL_HIGH: u64 = 0xFFFF;
+
+/// The one address rule for a 64-bit pointer value, shared by the host's walk (`native_frame::guest::pointer_address`) and the resolver
+/// kernel's chain (`desc_resolve`, which emits these same steps after each pointer it reads): bits 63:48 all 0: the value is the address;
+/// bits 63:47 all 1 (the canonical, sign-extended form): the address is bits 47:0, and the second item is true (counted); any other bits
+/// 63:48 (and 0xFFFF with bit 47 clear is no sign extension of anything): `None`, the named refusal, never a masked or guessed address.
+/// Cost on the device: one shift, one compare, one equality, one mask and one select (64-bit) for each pointer read.
+pub fn pointer_decode(value: u64) -> Option<(u64, bool)> {
+    let top = value >> (POINTER_ADDR_BITS - 1);
+    if top < 2 {
+        Some((value, false))
+    } else if top == (POINTER_CANONICAL_HIGH << 1 | 1) {
+        Some((value & ((1u64 << POINTER_ADDR_BITS) - 1), true))
+    } else {
+        None
+    }
+}
 /// Word 3 bits of a V# that neither Table 37 nor Mesa lists: bits 20:19 (V# 116:115) and bit 25 (V# 121). (A `static`: see `RESOLVE_HEADER_DWORDS`.)
 pub static RESOLVE_V_UNLISTED_WORD3: u32 = 0b11 << 19 | 1 << 25;
 
@@ -3659,6 +3722,24 @@ impl K {
         let one = self.c(1);
         let n = self.add(x, one)?;
         self.put32(v, n)
+    }
+
+    /// [`pointer_decode`] on the device, for a 64-bit pointer `r` the chain read: `(address, canonical, refused)`. The address is `r` when
+    /// bits 63:48 are 0, its low 48 bits when bits 63:47 are all 1, and (refused) `r` untouched otherwise: the caller names the refusal
+    /// and the chain stops, so the untouched value is never an address read through.
+    fn pointer_decode(&mut self, r: Word) -> Rr<(Word, Word, Word)> {
+        let sign = self.k64(u64::from(POINTER_ADDR_BITS - 1));
+        let top = self.b.shift_right_logical(self.u64t, None, r, sign)?;
+        let two = self.k64(2);
+        let plain = self.b.u_less_than(self.bool_, None, top, two)?;
+        let want = self.k64(POINTER_CANONICAL_HIGH << 1 | 1);
+        let canon = self.b.i_equal(self.bool_, None, top, want)?;
+        let low = self.k64((1u64 << POINTER_ADDR_BITS) - 1);
+        let masked = self.b.bitwise_and(self.u64t, None, r, low)?;
+        let addr = self.b.select(self.u64t, None, canon, masked, r)?;
+        let known = self.or(plain, canon)?;
+        let refused = self.b.logical_not(self.bool_, None, known)?;
+        Ok((addr, canon, refused))
     }
 }
 
@@ -4031,8 +4112,24 @@ fn build_desc_resolve() -> Rr<Vec<u32>> {
                         k.if_else(
                             is0,
                             |k| {
+                                // A pointer read from memory is an address the next op reads through (the host's `Guest::chain_ptr`): the one
+                                // address rule of `pointer_decode`; bits 63:48 it gives no address stop the chain with the named refusal.
                                 let r = k.b.function_call(k.u64t, None, k.f_rd64, [sum])?;
-                                k.b.store(acc, r, None, [])
+                                let (addr, canon, refused) = k.pointer_decode(r)?;
+                                k.if_(refused, |k| k.set_fail_first(CODE_POINTER_HIGH_BITS))?;
+                                let pcf = k.pc(13)?;
+                                let bit = k.mask(pcf, 1)?;
+                                let z = k.c(0);
+                                let uses = k.ne(bit, z)?;
+                                let counted = k.and(canon, uses)?;
+                                k.if_(counted, |k| {
+                                    let (kd, cd) = (k.c(crate::translate::ring::KIND_USE), k.c(USE_POINTER_CANONICAL));
+                                    let (rl, rh) = (k.lo(r)?, k.hi(r)?);
+                                    let z = k.c(0);
+                                    k.b.function_call(k.void, None, k.f_put, [kd, cd, rl, rh, z, z])?;
+                                    Ok(())
+                                })?;
+                                k.b.store(acc, addr, None, [])
                             },
                             |k| {
                                 k.if_else(

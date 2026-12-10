@@ -145,6 +145,30 @@ fn m0_relative_indexing_is_refused_by_name() {
     assert_eq!(ext(&vop1("v_swap_b32", 5, v(7))), Ok(8));
 }
 
+/// `vgpr_extent_bounded`: the relative forms are walked with their explicit D and S0 registers named and `relative` set; a program
+/// with none is as `vgpr_extent` gives it (the control), and `vgpr_extent` itself still refuses.
+#[test]
+fn bounded_extent_names_the_relative_forms_bases_and_flags_them() {
+    let bounded = |words: &[u32]| {
+        let mut w = words.to_vec();
+        w.push(END);
+        vgpr_extent_bounded_words(&w).map_err(|r| r.name)
+    };
+    for n in ["v_movrels_b32", "v_movreld_b32", "v_movrelsd_b32", "v_movrelsd_2_b32", "v_swaprel_b32"] {
+        // v5 (D) and v7 (S0): the bases name v7, so 8; the reach past them is the allocation's.
+        assert_eq!(bounded(&vop1(n, 5, v(7))), Ok(Extent { fixed: 8, relative: true }), "{n}");
+        assert_eq!(bounded(&vop1(n, 11, v(2))), Ok(Extent { fixed: 12, relative: true }), "{n} D highest");
+        assert_eq!(ext(&vop1(n, 5, v(7))), Err("vgpr_index_dynamic"), "{n}");
+    }
+    // The control: no relative form, the same number as `vgpr_extent` and `relative` clear.
+    assert_eq!(bounded(&vop1("v_swap_b32", 5, v(7))), Ok(Extent { fixed: 8, relative: false }));
+    assert_eq!(ext(&vop1("v_swap_b32", 5, v(7))), Ok(8));
+    // A relative form among other instructions: the largest of all of them.
+    let mut w = vop1("v_movrels_b32", 5, v(7));
+    w.extend(vop2("v_add_f32", 20, v(1), 3));
+    assert_eq!(bounded(&w), Ok(Extent { fixed: 21, relative: true }));
+}
+
 /// DPP and SDWA take SRC0 from the extension dword; a 64-bit operand with one is refused.
 #[test]
 fn extension_dwords_name_their_source() {

@@ -697,8 +697,9 @@ fn cs_every_compute_register_field_follows_its_rule() {
                     }
                 }
             }
-            FieldRule::NoEffect => {
-                // Every value of the field leaves the launch exactly as the zero value does.
+            FieldRule::NoEffect | FieldRule::WaveOnly | FieldRule::NoEffectWithoutTrap => {
+                // Every value of the field leaves the launch exactly as the zero value does (an exception enable with TRAP_PRESENT clear:
+                // the saved frames' RSRC2 has it clear; `cs_exception_enables_count_only_with_a_trap_handler` tests the set bit).
                 let mut seen = Vec::new();
                 for v in [0, 1, top, top >> 1, top & 0x5555_5555] {
                     let (mut c, r) = with_field(f, v);
@@ -711,6 +712,68 @@ fn cs_every_compute_register_field_follows_its_rule() {
             }
             FieldRule::Acted | FieldRule::Open => {}
         }
+    }
+}
+
+#[test]
+fn cs_wave_sizing_fields_take_every_value_are_counted_and_the_saved_registers_count_nothing() {
+    // Rows sh 211 to 289 (cgshdwavefields): a field that only sizes, places, paces or traces waves (`FieldRule::WaveOnly`, RDNA2 ISA 3.12) is
+    // taken at every value, never changes the launch, and the census names it when nonzero. Where it must change nothing: the registers of
+    // the saved frames carry none of them, so nothing is counted.
+    assert_eq!(wave_only_nonzero(&regs()), Vec::<&str>::new());
+    let mut n = 0;
+    for f in FIELDS.iter().filter(|f| f.rule == FieldRule::WaveOnly) {
+        n += 1;
+        let top = if f.bits >= 32 { u32::MAX } else { (1u32 << f.bits) - 1 };
+        let (mut c0, r0) = with_field(f, 0);
+        assert_eq!(c0.consumer.dispatch(&at(), &direct_packet([3, 2, 1], 0), PROG, &r0), Verdict::Done, "{} = 0", f.name);
+        assert!(wave_only_nonzero(&r0).is_empty(), "{}", f.name);
+        let launch = format!("{:?}", c0.recorded.lock()[0]);
+        for v in (0..f.bits.min(32)).map(|b| 1u32 << b).chain([top, top >> 1, top & 0x5555_5555]).filter(|v| *v != 0) {
+            let (mut c, r) = with_field(f, v);
+            assert_eq!(c.consumer.dispatch(&at(), &direct_packet([3, 2, 1], 0), PROG, &r), Verdict::Done, "{} = {v:#x}", f.name);
+            assert_eq!(format!("{:?}", c.recorded.lock()[0]), launch, "{} = {v:#x}: the launch is the zero value's", f.name);
+            assert_eq!(wave_only_nonzero(&r), vec![f.name], "{} = {v:#x} is counted by its own name", f.name);
+        }
+    }
+    assert_eq!(n, 44, "the fields that size, place, pace or trace waves");
+}
+
+#[test]
+fn cs_exception_enables_count_only_with_a_trap_handler_and_priv_and_the_rest_still_refuse() {
+    // Rows sh 231, 232: RDNA2 ISA 3.10 (no trap handler: traps and exceptions are ignored). With TRAP_PRESENT (RSRC2 bit 6) clear every value
+    // passes and is counted; with it set a nonzero value is refused `cs_reg_field_undefined` at the field's register. The program object's RSRC2
+    // is the same word (a dispatch whose RSRC2 differs from the object's is refused `cs_regs_differ_header` first).
+    let trap = rdna::translate::RSRC2_TRAP_PRESENT;
+    for f in FIELDS.iter().filter(|f| f.rule == FieldRule::NoEffectWithoutTrap) {
+        let top = if f.bits >= 32 { u32::MAX } else { (1u32 << f.bits) - 1 };
+        for present in [false, true] {
+            for v in (0..=top).take(128) {
+                let word = RSRC2 | if present { trap } else { 0 } | (v << f.lo);
+                let mut r = regs();
+                r.set(Space::Sh, REG_RSRC2, word);
+                let mut p = program(vec![]);
+                p.rsrc2 = word;
+                let mut c = consumer(Some(p), Box::new(Resolves), 0);
+                let got = c.consumer.dispatch(&at(), &direct_packet([1, 1, 1], 0), PROG, &r);
+                if present && v != 0 {
+                    assert_eq!(got, Verdict::SkipDetail(refusal::REG_FIELD_UNDEFINED, f.address()), "{} = {v:#x} with a trap handler", f.name);
+                    assert!(c.recorded.lock().is_empty());
+                } else {
+                    assert_eq!(got, Verdict::Done, "{} = {v:#x} present {present}", f.name);
+                }
+                let counted = wave_only_nonzero(&r).contains(&f.name);
+                assert_eq!(counted, !present && v != 0, "{} = {v:#x} present {present}", f.name);
+            }
+        }
+    }
+    // Where it must change nothing: the other refusals are as they were. PRIV, FWD_PROGRESS (RSRC1) and SHARED_VGPR_CNT (RSRC3) at 1, and a
+    // scratch ring enabled (SCRATCH_EN is Unmodeled, so the TMPRING_SIZE it would read stays unread only while it is 0).
+    for (row, name, addr) in [("sh-0227", refusal::REG_FIELD_UNDEFINED, 0xB848), ("sh-0223", refusal::REG_FIELD_UNDEFINED, 0xB848), ("sh-0276", refusal::REG_FIELD_UNDEFINED, 0xB8A0), ("sh-0234", refusal::REG_FIELD_UNMODELED, 0xB84C)] {
+        let f = FIELDS.iter().find(|f| f.row == row).unwrap();
+        let (mut c, r) = with_field(f, 1);
+        assert_eq!(c.consumer.dispatch(&at(), &direct_packet([1, 1, 1], 0), PROG, &r), Verdict::SkipDetail(name, addr), "{row}");
+        assert!(c.recorded.lock().is_empty());
     }
 }
 
@@ -785,11 +848,21 @@ fn cs_the_compute_register_table_names_each_row_once_and_the_baseline_passes() {
     let mut q = program(vec![]);
     q.rsrc1 = RSRC1_BASELINE & !(1 << 30);
     assert_eq!(registers_refusal(&r, &q, true), Some((refusal::REG_FIELD_UNMODELED, 0xB848)));
-    // Two fields wrong at once: the first in table order is the detail.
+    // Two fields wrong at once: the first in table order is the detail (RSRC1 FWD_PROGRESS before RSRC3 SHARED_VGPR_CNT; both refused).
+    let mut q = program(vec![]);
+    q.rsrc1 = RSRC1_BASELINE | 1 << 31;
     let mut r = regs();
-    r.set(Space::Sh, 0x20A, 1);
-    r.set(Space::Sh, 0x22E, 1 << 31);
-    assert_eq!(registers_refusal(&r, &p, true), Some((refusal::REG_FIELD_UNDEFINED, 0xB828)));
+    r.set(Space::Sh, 0x212, RSRC1_BASELINE | 1 << 31);
+    r.set(Space::Sh, 0x228, 1);
+    assert_eq!(registers_refusal(&r, &q, true), Some((refusal::REG_FIELD_UNDEFINED, 0xB848)));
+    r.set(Space::Sh, 0x212, RSRC1_BASELINE);
+    assert_eq!(registers_refusal(&r, &p, true), Some((refusal::REG_FIELD_UNDEFINED, 0xB8A0)));
+    // The sizing fields that only paced waves no longer refuse, however many are set at once.
+    let mut r = regs();
+    for f in FIELDS.iter().filter(|f| f.rule == FieldRule::WaveOnly) {
+        r.set(Space::Sh, f.index, r.get(Space::Sh, f.index) | f.mask());
+    }
+    assert_eq!(registers_refusal(&r, &p, true), None);
     // The register words of a GDS field, set in the UCONFIG space, are never looked at.
     let mut r = regs();
     for f in FIELDS.iter().filter(|f| f.space == Space::Uc) {

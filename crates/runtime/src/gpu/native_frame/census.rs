@@ -544,6 +544,9 @@ struct Cmd {
     at: u64,
     stages: Vec<StageFacts>,
     not_set: Vec<String>,
+    /// The fields this command carries a nonzero value in that its decode takes without reading (`reg_field_no_effect:<name>`): the
+    /// compute registers that size or pace waves, the pixel and NGG fields of `Rule::Counted`, the VGT registers of `ANY_COUNTED`.
+    no_effect: Vec<&'static str>,
     targets: Targets,
     others: Vec<String>,
 }
@@ -761,9 +764,10 @@ impl Census {
         let clean = clean_copy(c.regs);
         let versioned = self.mem.clone();
         let mem = versioned.mem(c.queue, c.submit);
-        let mut cmd = Cmd { queue: queue.to_string(), index, kind, form, at: c.at, stages: Vec::new(), not_set: Vec::new(), targets: Targets::default(), others: Vec::new() };
+        let mut cmd = Cmd { queue: queue.to_string(), index, kind, form, at: c.at, stages: Vec::new(), not_set: Vec::new(), no_effect: Vec::new(), targets: Targets::default(), others: Vec::new() };
         if kind == "dispatch" {
             cmd.not_set = dispatch_regs_not_in_frame(c.regs);
+            cmd.no_effect = super::compute::wave_only_nonzero(&clean.0);
             let addr = stagedecode::compute_addr(&clean.0);
             if addr != 0 {
                 let header = self.header(addr);
@@ -773,6 +777,8 @@ impl Census {
         } else {
             cmd.targets = targets_of(c.regs);
             cmd.not_set = draw_regs_not_in_frame(c.regs, &cmd.targets);
+            cmd.no_effect = stagedecode::counted_nonzero(&clean.0);
+            cmd.no_effect.extend(super::draw::vgt::no_effect_nonzero(&clean.0));
             let es = stagedecode::vertex_addr(&clean.0);
             let ps = stagedecode::pixel_addr(&clean.0);
             if es != 0 {
@@ -1006,6 +1012,9 @@ fn rows_text(head: &str, c: &Census) -> String {
         if cmd.kind != "dispatch" {
             let _ = writeln!(s, "  targets {}", cmd.targets.text());
         }
+        if !cmd.no_effect.is_empty() {
+            let _ = writeln!(s, "  reg_field_no_effect {}", cmd.no_effect.join(" "));
+        }
         if !cmd.not_set.is_empty() {
             let _ = writeln!(s, "  reg_not_in_frame {}", cmd.not_set.join(" "));
         }
@@ -1021,6 +1030,26 @@ fn short(a: u64) -> String {
 /// stage, resource and words. The sources define 1 only (RDNA2 ISA Table 37 "Set to 1"; Mesa "must be 1"); 0 is accepted on the console's own
 /// evidence (owner G352) and labelled so, never "handled". A use is one V# a stage of a draw or dispatch read (`Resolved::Buffer`); a V# a
 /// shader wrote is resolved on the device and is not counted here. Test tool only: no cost on the frame path.
+/// The rows `reg_field_no_effect:<field> <commands>`: how many commands carry a nonzero value in a field the decode takes without reading it
+/// (a field that only sizes, places or paces waves, the legacy grouper and enhancement registers, the registers the command processor writes
+/// itself). One row per field that occurs; `none` when no command carries one.
+fn no_effect_census(cmds: &[Cmd]) -> String {
+    let mut by: BTreeMap<&'static str, usize> = BTreeMap::new();
+    for m in cmds {
+        for n in &m.no_effect {
+            *by.entry(n).or_default() += 1;
+        }
+    }
+    let mut s = String::new();
+    if by.is_empty() {
+        let _ = writeln!(s, "reg_field_no_effect: none");
+    }
+    for (n, k) in &by {
+        let _ = writeln!(s, "reg_field_no_effect:{n} {k}");
+    }
+    s
+}
+
 fn vsharp_level_census(c: &Census) -> String {
     let mut by: [(u64, BTreeSet<[u32; 4]>, BTreeSet<u64>); 2] = Default::default();
     let mut ones = Vec::new();
@@ -1209,6 +1238,7 @@ fn groups_text(head: &str, c: &Census, index: Option<&StoreIndex>) -> String {
         let _ = writeln!(s, "dispatches with COMPUTE_PGM zero or unset: {}", none.len());
     }
     s.push_str(&vsharp_level_census(c));
+    s.push_str(&no_effect_census(&c.cmds));
     // Totals.
     let total = |k: &str| c.cmds.iter().filter(|m| m.kind == k).count();
     let _ = writeln!(s, "totals: draws {} (gfx {}), dispatches {} (gfx {}), indirect draws {}", c.cmds.iter().filter(|m| m.kind != "dispatch").count(), draws.len(), total("dispatch"), c.cmds.iter().filter(|m| m.kind == "dispatch" && m.queue == "gfx").count(), total("indirect"));
@@ -1280,6 +1310,29 @@ mod tests {
         r.set(Space::Sh, 0x08, 0);
         assert!(!draw_regs_not_in_frame(&r, &t).contains(&"SPI_SHADER_PGM_LO_PS".to_string()));
         assert_eq!(clean_copy(&r).sh(0x09), 0);
+    }
+
+    #[test]
+    fn the_no_effect_rows_count_commands_by_field_and_say_none_when_no_command_carries_one() {
+        let cmd = |no_effect: Vec<&'static str>| Cmd { queue: "gfx".into(), index: 0, kind: "draw", form: "DRAW_INDEX_AUTO", at: 0, stages: Vec::new(), not_set: Vec::new(), no_effect, targets: Targets::default(), others: Vec::new() };
+        assert_eq!(no_effect_census(&[cmd(vec![]), cmd(vec![])]), "reg_field_no_effect: none
+");
+        let rows = no_effect_census(&[cmd(vec!["VGT_ENHANCE"]), cmd(vec![]), cmd(vec!["VGT_ENHANCE", "SPI_PS_IN_CONTROL.LATE_PC_DEALLOC"])]);
+        assert_eq!(rows, "reg_field_no_effect:SPI_PS_IN_CONTROL.LATE_PC_DEALLOC 1
+reg_field_no_effect:VGT_ENHANCE 2
+");
+    }
+
+    #[test]
+    fn the_registers_the_saves_write_count_no_no_effect_field_and_a_made_up_value_counts_by_name() {
+        // Where it must change nothing: a register file of zeros counts nothing in any of the three tables.
+        let r = Regs::new();
+        assert!(super::super::compute::wave_only_nonzero(&r).is_empty());
+        assert!(stagedecode::counted_nonzero(&r).is_empty());
+        assert!(super::super::draw::vgt::no_effect_nonzero(&r).is_empty());
+        let mut r = Regs::new();
+        r.set(crate::gpu::native_frame::regs::Space::Sh, 0x20A, 1);
+        assert_eq!(super::super::compute::wave_only_nonzero(&r), vec!["COMPUTE_PIPELINESTAT_ENABLE.PIPELINESTAT_ENABLE"]);
     }
 
     #[test]

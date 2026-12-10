@@ -5479,7 +5479,7 @@ impl DrawLane {
 }
 
 pub mod reads;
-mod vgt;
+pub(in crate::gpu::native_frame) mod vgt;
 mod survey;
 #[cfg(test)]
 mod tests;

@@ -11,6 +11,11 @@ use super::{ctx, window};
 use ash::vk;
 use parking_lot::Mutex;
 
+// Device memory of this file's images (and the frame watch's and the sharpening pass's): the shared image placer in a native boot.
+#[path = "imgmem.rs"]
+pub(crate) mod imgmem;
+use imgmem::ImgMem;
+
 const FRAMES: usize = 2;
 
 /// The native frame worker times `present`'s acquire and queue present (off otherwise: no clock reads).
@@ -31,7 +36,7 @@ fn note_time(slot: usize, t: Option<std::time::Instant>) {
 /// An intermediate image of the halving chain.
 struct Half {
     image: vk::Image,
-    memory: vk::DeviceMemory,
+    mem: ImgMem,
     format: vk::Format,
     width: u32,
     height: u32,
@@ -50,7 +55,7 @@ struct Presenter {
     done: Vec<vk::Semaphore>,
     frame: usize,
     staging: Option<(vk::Buffer, vk::DeviceMemory, *mut u8, u64)>,
-    upload: Option<(vk::Image, vk::DeviceMemory, u32, u32)>,
+    upload: Option<(vk::Image, ImgMem, u32, u32)>,
     /// The halving chain's images, largest first.
     halves: Vec<Half>,
     /// The last (frame size, window size) logged.
@@ -205,7 +210,7 @@ pub fn stats_line() -> String {
 /// the content it holds (the dialog's generation, the frame height and HDR it was drawn for).
 struct TextBox {
     image: vk::Image,
-    memory: vk::DeviceMemory,
+    mem: ImgMem,
     w: u32,
     h: u32,
     staging: Vec<(vk::Buffer, vk::DeviceMemory, *mut u8)>,
@@ -222,7 +227,7 @@ impl TextBox {
                 c.device.free_memory(m, None);
             }
             c.device.destroy_image(self.image, None);
-            c.device.free_memory(self.memory, None);
+            self.mem.release(c, self.image);
         }
     }
 }
@@ -251,27 +256,22 @@ unsafe fn ensure_box(fences: &[vk::Fence], slot: usize, boxed: &mut Option<TextB
             .tiling(vk::ImageTiling::OPTIMAL)
             .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC);
         let Ok(image) = c.device.create_image(&ici, None) else { return false };
-        let Ok(memory) = c.alloc(c.device.get_image_memory_requirements(image), vk::MemoryPropertyFlags::DEVICE_LOCAL) else {
+        let Ok(mem) = ImgMem::bind(c, image) else {
             c.device.destroy_image(image, None);
             return false;
         };
-        if c.device.bind_image_memory(image, memory, 0).is_err() {
-            c.device.destroy_image(image, None);
-            c.device.free_memory(memory, None);
-            return false;
-        }
         let mut staging = Vec::new();
         for _ in 0..FRAMES {
             match c.host_buffer((w * h * 4) as u64, vk::BufferUsageFlags::TRANSFER_SRC) {
                 Ok(b) => staging.push(b),
                 Err(e) => {
                     crate::warn!("{what}: no staging buffer ({e})");
-                    TextBox { image, memory, w, h, staging, key: None }.destroy();
+                    TextBox { image, mem, w, h, staging, key: None }.destroy();
                     return false;
                 }
             }
         }
-        *boxed = Some(TextBox { image, memory, w, h, staging, key: None });
+        *boxed = Some(TextBox { image, mem, w, h, staging, key: None });
         true
     }
 }
@@ -1378,7 +1378,7 @@ unsafe fn half_image(p: &mut Presenter, current: usize, level: usize, format: vk
         c.device.wait_for_fences(&others, true, u64::MAX).ok();
         for old in p.halves.drain(level..) {
             c.device.destroy_image(old.image, None);
-            c.device.free_memory(old.memory, None);
+            old.mem.release(c, old.image);
         }
         let ici = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
@@ -1390,15 +1390,14 @@ unsafe fn half_image(p: &mut Presenter, current: usize, level: usize, format: vk
             .tiling(vk::ImageTiling::OPTIMAL)
             .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC);
         let image = c.device.create_image(&ici, None).map_err(|e| e.to_string())?;
-        let memory = match c.alloc(c.device.get_image_memory_requirements(image), vk::MemoryPropertyFlags::DEVICE_LOCAL) {
+        let mem = match ImgMem::bind(c, image) {
             Ok(m) => m,
             Err(e) => {
                 c.device.destroy_image(image, None);
                 return Err(e);
             }
         };
-        c.device.bind_image_memory(image, memory, 0).map_err(|e| e.to_string())?;
-        p.halves.push(Half { image, memory, format, width: w, height: h });
+        p.halves.push(Half { image, mem, format, width: w, height: h });
         Ok(image)
     }
 }
@@ -1422,8 +1421,13 @@ unsafe fn upload_pixels(p: &mut Presenter, cmd: vk::CommandBuffer, data: &[u8], 
                 .tiling(vk::ImageTiling::OPTIMAL)
                 .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC);
             let img = c.device.create_image(&ici, None).map_err(|e| e.to_string())?;
-            let mem = c.alloc(c.device.get_image_memory_requirements(img), vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
-            c.device.bind_image_memory(img, mem, 0).map_err(|e| e.to_string())?;
+            let mem = match ImgMem::bind(c, img) {
+                Ok(m) => m,
+                Err(e) => {
+                    c.device.destroy_image(img, None);
+                    return Err(e);
+                }
+            };
             p.upload = Some((img, mem, w, h));
         }
         let (sb, _, sp, _) = p.staging.unwrap();

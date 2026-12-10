@@ -23,6 +23,7 @@ use super::effects::FlipInfo;
 use super::issue::seam::{Recorder, Surface, Use};
 use super::live_draw::RenderLeaf;
 use super::offscreen::{self, DisplayLayout};
+pub mod spaces;
 use ash::vk::{self, Handle};
 use parking_lot::Mutex;
 use std::path::PathBuf;
@@ -113,7 +114,7 @@ pub trait PresentOps: Send + Sync {
     /// layout yet (UNDEFINED).
     fn copy(&self, cb: vk::CommandBuffer, src: vk::Image, dst: vk::Image, w: u32, h: u32, first: bool);
     /// The swapchain colour spaces the device offers (asked only for a word that is HDR). The default is the one every surface has,
-    /// `SRGB_NONLINEAR`: an HDR word then gets its named fallback.
+    /// `SRGB_NONLINEAR`: an HDR word then gets its named fallback. `VkPresentOps` answers what the present surface offers.
     fn colour_spaces(&self) -> Vec<vk::ColorSpaceKHR> {
         vec![vk::ColorSpaceKHR::SRGB_NONLINEAR]
     }
@@ -123,6 +124,11 @@ pub trait PresentOps: Send + Sync {
 pub struct VkPresentOps;
 
 impl PresentOps for VkPresentOps {
+    /// What `vkGetPhysicalDeviceSurfaceFormatsKHR` reported for the present surface (`spaces`), `SRGB_NONLINEAR` by name where it was not asked or failed.
+    fn colour_spaces(&self) -> Vec<vk::ColorSpaceKHR> {
+        spaces::offered()
+    }
+
     fn make(&self, format: vk::Format, w: u32, h: u32) -> Result<Vec<vk::Image>, String> {
         let c = crate::gpu::vk::ctx();
         let mut out = Vec::with_capacity(RING);
@@ -529,6 +535,51 @@ mod tests {
                 let copy = offscreen::display_for(word, format, &offscreen::PICTURE_SPACES);
                 let live = offscreen::display_for(word, format, &[vk::ColorSpaceKHR::SRGB_NONLINEAR]);
                 assert_eq!(copy, live, "{word:#018x} {format:?}");
+            }
+        }
+    }
+
+    /// A device whose colour spaces are those a made-up `vkGetPhysicalDeviceSurfaceFormatsKHR` answer names, through the same `spaces` code `VkPresentOps` uses.
+    struct ReportedOps(Ops, spaces::Kept);
+
+    impl PresentOps for ReportedOps {
+        fn make(&self, format: vk::Format, w: u32, h: u32) -> Result<Vec<vk::Image>, String> {
+            self.0.make(format, w, h)
+        }
+        fn copy(&self, cb: vk::CommandBuffer, src: vk::Image, dst: vk::Image, w: u32, h: u32, first: bool) {
+            self.0.copy(cb, src, dst, w, h, first)
+        }
+        fn colour_spaces(&self) -> Vec<vk::ColorSpaceKHR> {
+            self.1.get().list
+        }
+    }
+
+    #[test]
+    fn the_surface_reports_decide_the_hdr_word_and_an_sdr_surface_gives_the_answer_it_always_did() {
+        let f = |format, color_space| vk::SurfaceFormatKHR { format, color_space };
+        let a2b10 = vk::Format::A2B10G10R10_UNORM_PACK32;
+        let sdr_report = [f(vk::Format::B8G8R8A8_UNORM, vk::ColorSpaceKHR::SRGB_NONLINEAR)];
+        let hdr_report = [f(vk::Format::B8G8R8A8_UNORM, vk::ColorSpaceKHR::SRGB_NONLINEAR), f(a2b10, vk::ColorSpaceKHR::HDR10_ST2084_EXT)];
+        let reports: [(&str, Option<spaces::Spaces>, [Result<(), &str>; 2]); 4] = [
+            // The trait default (before the surface was asked) and an SDR-only surface: the HDR word is not offered, as it was.
+            ("no surface asked", None, [Err("display_transfer:hdr_colour_space_not_offered"), Ok(())]),
+            ("sdr only", Some(spaces::from_query(Ok(&sdr_report))), [Err("display_transfer:hdr_colour_space_not_offered"), Ok(())]),
+            // An HDR10 surface: the colour space is offered, and the word is refused by the path that cannot carry it, by its own name.
+            ("sdr and hdr10", Some(spaces::from_query(Ok(&hdr_report))), [Err("display_transfer:hdr_not_carried"), Ok(())]),
+            // A failed query: the named fallback, which is the SDR-only answer.
+            ("query failed", Some(spaces::from_query(Err(vk::Result::ERROR_SURFACE_LOST_KHR))), [Err("display_transfer:hdr_colour_space_not_offered"), Ok(())]),
+        ];
+        for (what, report, want) in reports {
+            for (word, want) in [HDR, SDR].into_iter().zip(want) {
+                let log = Arc::new(Log::default());
+                let kept = spaces::Kept::new();
+                if let Some(r) = report.clone() {
+                    kept.keep(r);
+                }
+                let mut p = Presenter::new(Box::new(ReportedOps(Ops(log.clone(), Mutex::new(0)), kept)));
+                let mut rec = Rec(log.clone(), false);
+                let got = p.prepare(Some(surface(a2b10, 64, 64)), &info(64, 64, word), &mut rec, &leaf()).map(|_| ());
+                assert_eq!(got, want, "{what}, word {word:#018x}");
             }
         }
     }

@@ -354,6 +354,9 @@ pub(super) fn validate_row(program: &Program, row: &PairRow) -> Result<(), Strin
     Ok(())
 }
 
+/// SPI_PS_INPUT_CNTL_n.CYL_WRAP (bits 13 to 16).
+const CYL_WRAP_BITS: u32 = 0xF << 13;
+
 /// The pixel inputs of a registered pair. Where the saved semantic arrays exist (record P004),
 /// the game's own interpolant-mapping rule over them gives the inputs, and the registered
 /// SPI_PS_INPUT_CNTL pairs that are present must equal its raw controls exactly (FP16 bits included);
@@ -366,8 +369,9 @@ fn pixel_input_controls(vs: &[u8], ps: &[u8]) -> Result<Vec<rdna::translate::PsI
         Some(Some((inputs, raw))) => match recorded_ps_input_raw_controls(ps) {
             Err(()) => Err(PIXEL_INPUT_DIFFERS.into()),
             // An absent pair is not compared; every present one must equal the rule's control.
+            // (CYL_WRAP, bits 13 to 16, is a word of the stage's own, `canonical_plain`: the rule's control does not carry it.)
             Ok(Some(registered)) if registered.len() != raw.len()
-                || registered.iter().zip(&raw).any(|(registered, raw)| registered.is_some_and(|r| r != *raw)) =>
+                || registered.iter().zip(&raw).any(|(registered, raw)| registered.is_some_and(|r| (r ^ *raw) & !CYL_WRAP_BITS != 0)) =>
                 Err(PIXEL_INPUT_DIFFERS.into()),
             Ok(_) => Ok(inputs),
         },

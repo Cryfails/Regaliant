@@ -31,6 +31,20 @@ impl Fnv {
     }
 }
 
+/// The native binary store identity includes declarations the device can accept even when they do not
+/// change translation modes (for example, SampleRateShading). Guest program ids stay device independent.
+pub(super) fn device_key(modes: u64, offer: &crate::gpu::offer::Offer) -> u64 {
+    let (capabilities, subgroup_operations, subgroup_stages, quad_all_stages) = offer.shader_capability_key();
+    let mut hash = Fnv::new();
+    hash.bytes(b"native shader offer v1");
+    hash.u64(modes);
+    hash.u64(capabilities);
+    hash.u32(subgroup_operations);
+    hash.u32(subgroup_stages);
+    hash.u32(u32::from(quad_all_stages));
+    hash.finish()
+}
+
 /// FNV-1a64 over the two u32 little-endian lengths, then the exact header
 /// and code bytes. Read the header before AGC relocates it. Code includes
 /// the entire registered extent, even bytes after the last instruction.
@@ -450,6 +464,33 @@ impl StoreId {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn native_store_device_key_changes_with_capabilities_and_subgroup_permissions() {
+        use crate::gpu::offer::{Offer, Report};
+        use ash::vk;
+
+        let report = Report::everything();
+        let key = |r| super::device_key(31, &Offer::from_report(r));
+        let original = key(report.clone());
+        let changes: &[fn(&mut Report)] = &[
+            |r| r.features.sample_rate_shading = false,
+            |r| r.features.shader_float16 = false,
+            |r| r.features.shader_resource_residency = false,
+            |r| { r.extensions.remove("VK_EXT_fragment_shader_interlock"); },
+            |r| r.limits.subgroup_supported_operations = vk::SubgroupFeatureFlags::BASIC,
+            |r| r.limits.subgroup_supported_stages = vk::ShaderStageFlags::COMPUTE,
+            |r| r.limits.subgroup_quad_operations_in_all_stages = false,
+        ];
+        for change in changes {
+            let mut other = report.clone();
+            change(&mut other);
+            assert_ne!(key(other), original);
+        }
+        let mut same_offer = report;
+        same_offer.name = "other name".into();
+        same_offer.features.independent_blend = false;
+        assert_eq!(key(same_offer), original);
+    }
     use super::*;
 
     #[test]

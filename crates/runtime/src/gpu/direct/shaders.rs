@@ -135,7 +135,7 @@ impl Device {
         // handed to the driver. The named refusal is made where the translation is (`stagedecode`, the compute store); this stop is
         // for a module that came from a store another device made. Once per object creation (never per draw).
         if code_type == vk::ShaderCodeTypeEXT::SPIRV {
-            if let Some(missing) = crate::gpu::offer::current().and_then(|o| o.module_missing_bytes(bytes)) {
+            if let Some(missing) = crate::gpu::offer::shader_current().and_then(|o| o.module_missing_bytes(bytes)) {
                 static NOTED: std::sync::Mutex<Vec<(&str, &str)>> = std::sync::Mutex::new(Vec::new());
                 if let Ok(mut noted) = NOTED.lock() {
                     if !noted.contains(&(missing.name, missing.what)) {

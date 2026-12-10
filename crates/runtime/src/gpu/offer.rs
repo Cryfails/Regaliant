@@ -40,7 +40,8 @@ features! {
     alpha_to_one, wide_lines, sampler_anisotropy, texture_compression_bc, image_cube_array, shader_int64, shader_clip_distance,
     shader_image_gather_extended, shader_storage_image_read_without_format, shader_storage_image_write_without_format,
     vertex_pipeline_stores_and_atomics, fragment_stores_and_atomics, multi_draw_indirect, sample_rate_shading, robust_buffer_access,
-    shader_storage_image_array_dynamic_indexing,
+    shader_storage_image_array_dynamic_indexing, shader_cull_distance, shader_float64, shader_int16, multi_viewport,
+    shader_storage_image_multisample, shader_resource_residency, shader_resource_min_lod,
     // VkPhysicalDeviceVulkan11Features
     shader_draw_parameters,
     // VkPhysicalDeviceVulkan12Features
@@ -48,7 +49,7 @@ features! {
     uniform_and_storage_buffer8_bit_access, buffer_device_address, shader_sampled_image_array_non_uniform_indexing,
     shader_storage_image_array_non_uniform_indexing, shader_uniform_texel_buffer_array_non_uniform_indexing,
     shader_storage_texel_buffer_array_non_uniform_indexing, runtime_descriptor_array,
-    vulkan_memory_model, vulkan_memory_model_device_scope,
+    vulkan_memory_model, vulkan_memory_model_device_scope, shader_output_layer, shader_output_viewport_index,
     // VkPhysicalDeviceVulkan13Features
     dynamic_rendering, synchronization2, maintenance4, pipeline_creation_cache_control, subgroup_size_control, compute_full_subgroups,
     // extension features (false where the extension is not offered)
@@ -94,6 +95,8 @@ pub struct Limits {
     /// `subgroupQuadOperationsInAllStages` (`VkPhysicalDeviceSubgroupProperties::quadOperationsInAllStages`): whether quad group
     /// operations are available in all stages, or restricted to fragment and compute.
     pub subgroup_quad_operations_in_all_stages: bool,
+    /// Signed zero/inf/NaN, denormal preserve/flush, RTE, RTZ, in the width masks used by `FloatFacts`.
+    pub shader_float_controls: [u32; 5],
     /// VkPhysicalDeviceVulkan13Properties: the sizes a pipeline can require and the stages it can require one for.
     pub min_subgroup_size: u32,
     pub max_subgroup_size: u32,
@@ -142,7 +145,7 @@ impl Report {
             extensions: [
                 "VK_KHR_swapchain", "VK_KHR_push_descriptor", "VK_EXT_shader_object", "VK_EXT_shader_stencil_export", "VK_NV_shader_subgroup_partitioned",
                 "VK_KHR_shader_maximal_reconvergence", "VK_KHR_shader_subgroup_uniform_control_flow", "VK_KHR_fragment_shader_barycentric",
-                "VK_AMD_shader_early_and_late_fragment_tests", "VK_EXT_fragment_shader_interlock",
+                "VK_AMD_shader_early_and_late_fragment_tests", "VK_EXT_fragment_shader_interlock", "VK_EXT_shader_viewport_index_layer",
             ]
             .into_iter()
             .map(String::from)
@@ -178,6 +181,7 @@ impl Report {
                     | vk::SubgroupFeatureFlags::QUAD
                     | vk::SubgroupFeatureFlags::from_raw(SUBGROUP_PARTITIONED_NV),
                 subgroup_quad_operations_in_all_stages: true,
+                shader_float_controls: [7; 5],
                 min_subgroup_size: 32,
                 max_subgroup_size: 32,
                 required_subgroup_size_stages: stages,
@@ -221,6 +225,7 @@ impl Report {
                 subgroup_supported_stages: vk::ShaderStageFlags::empty(),
                 subgroup_supported_operations: vk::SubgroupFeatureFlags::empty(),
                 subgroup_quad_operations_in_all_stages: false,
+                shader_float_controls: [0; 5],
                 min_subgroup_size: 0,
                 max_subgroup_size: 0,
                 required_subgroup_size_stages: vk::ShaderStageFlags::empty(),
@@ -343,6 +348,13 @@ impl Report {
                 sample_rate_shading: b(core.sample_rate_shading),
                 robust_buffer_access: b(core.robust_buffer_access),
                 shader_storage_image_array_dynamic_indexing: b(core.shader_storage_image_array_dynamic_indexing),
+                shader_cull_distance: b(core.shader_cull_distance),
+                shader_float64: b(core.shader_float64),
+                shader_int16: b(core.shader_int16),
+                multi_viewport: b(core.multi_viewport),
+                shader_storage_image_multisample: b(core.shader_storage_image_multisample),
+                shader_resource_residency: b(core.shader_resource_residency),
+                shader_resource_min_lod: b(core.shader_resource_min_lod),
                 shader_draw_parameters: b(f11.shader_draw_parameters),
                 timeline_semaphore: b(f12.timeline_semaphore),
                 scalar_block_layout: b(f12.scalar_block_layout),
@@ -358,6 +370,8 @@ impl Report {
                 runtime_descriptor_array: b(f12.runtime_descriptor_array),
                 vulkan_memory_model: b(f12.vulkan_memory_model),
                 vulkan_memory_model_device_scope: b(f12.vulkan_memory_model_device_scope),
+                shader_output_layer: b(f12.shader_output_layer),
+                shader_output_viewport_index: b(f12.shader_output_viewport_index),
                 dynamic_rendering: b(f13.dynamic_rendering),
                 synchronization2: b(f13.synchronization2),
                 maintenance4: b(f13.maintenance4),
@@ -403,6 +417,7 @@ impl Report {
                 subgroup_supported_stages: p11.subgroup_supported_stages,
                 subgroup_supported_operations: p11.subgroup_supported_operations,
                 subgroup_quad_operations_in_all_stages: b(p11.subgroup_quad_operations_in_all_stages),
+                shader_float_controls: [0; 5], // read with the selected device's FloatFacts
                 min_subgroup_size: p13.min_subgroup_size,
                 max_subgroup_size: p13.max_subgroup_size,
                 required_subgroup_size_stages: p13.required_subgroup_size_stages,
@@ -426,7 +441,7 @@ impl Report {
 }
 
 /// A SPIR-V module the device does not offer something for: a stable refusal `name` and what is missing.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Missing {
     pub name: &'static str,
     pub what: &'static str,
@@ -436,6 +451,19 @@ impl Missing {
     pub const CAPABILITY: &'static str = "capability_not_offered";
     pub const SUBGROUP_OPERATION: &'static str = "subgroup_operation_not_offered";
     pub const SUBGROUP_STAGE: &'static str = "subgroup_stage_not_offered";
+    const UNMODELLED: Self = Self { name: "spirv_capability_unmodelled", what: "OpCapability" };
+
+    /// The same stable refusal name at translation, build and load. Only refusal paths acquire the lock.
+    pub fn detail(self) -> &'static str {
+        static NAMES: std::sync::Mutex<Vec<(Missing, &'static str)>> = std::sync::Mutex::new(Vec::new());
+        let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&(_, text)) = names.iter().find(|(missing, _)| *missing == self) {
+            return text;
+        }
+        let text: &'static str = Box::leak(format!("{}({})", self.name, self.what).into_boxed_str());
+        names.push((self, text));
+        text
+    }
 }
 
 impl std::fmt::Display for Missing {
@@ -478,18 +506,39 @@ type Rule = (u32, &'static str, fn(&Report) -> bool);
 /// VK_KHR_shader_draw_parameters; for StorageImage*WithoutFormat the extension VK_KHR_format_feature_flags2; for
 /// PhysicalStorageBufferAddresses VkPhysicalDeviceBufferDeviceAddressFeaturesEXT::bufferDeviceAddress (VK_EXT_buffer_device_address);
 /// for FragmentBarycentricKHR the NV feature struct (VK_NV_fragment_shader_barycentric). The device is created without them.
-/// A capability the table lists that the engine's modules never declare has no row (Float16, Int16, Float64,
-/// SampleRateShading, MultiViewport, ...); one the table does not list at all must not be declared (the appendix: "The
-/// application must not pass a SPIR-V module containing any of the following to vkCreateShaderModule: any OpCapability not
-/// listed above, an unsupported capability, or a capability which corresponds to a Vulkan feature or extension which has not
-/// been enabled").
+/// Likewise, VUID-VkShaderCreateInfoEXT-pCode-08740 requires that "one of the corresponding requirements must be satisfied".
+/// https://docs.vulkan.org/spec/latest/appendices/spirvenv.html#spirvenv-capabilities-table
+/// `StorageImageExtendedFormats` is core 1.0 at declaration. The format of the bound image still needs its own features.
+/// The float modes here check the declaration's property alternatives. The execution-mode checks remain per width.
 const RULES: &[Rule] = &[
+    (C::SampleRateShading as u32, "SampleRateShading", |r| r.features.sample_rate_shading),
+    (C::InterpolationFunction as u32, "InterpolationFunction", |r| r.features.sample_rate_shading),
     (C::ClipDistance as u32, "ClipDistance", |r| r.features.shader_clip_distance),
+    (C::CullDistance as u32, "CullDistance", |r| r.features.shader_cull_distance),
+    (C::Float16 as u32, "Float16", |r| r.features.shader_float16),
+    (C::Float64 as u32, "Float64", |r| r.features.shader_float64),
+    (C::Int16 as u32, "Int16", |r| r.features.shader_int16),
+    (C::MultiViewport as u32, "MultiViewport", |r| r.features.multi_viewport),
+    (C::ShaderViewportIndex as u32, "ShaderViewportIndex", |r| r.features.shader_output_viewport_index),
+    (C::ShaderLayer as u32, "ShaderLayer", |r| r.features.shader_output_layer),
+    (C::ShaderViewportIndexLayerEXT as u32, "ShaderViewportIndexLayerEXT", |r| has_ext(r, "VK_EXT_shader_viewport_index_layer")),
+    (C::FragmentShaderPixelInterlockEXT as u32, "FragmentShaderPixelInterlockEXT", |r| r.features.fragment_shader_pixel_interlock && has_ext(r, "VK_EXT_fragment_shader_interlock")),
+    (C::SparseResidency as u32, "SparseResidency", |r| r.features.shader_resource_residency),
+    (C::MinLod as u32, "MinLod", |r| r.features.shader_resource_min_lod),
+    (C::StorageImageMultisample as u32, "StorageImageMultisample", |r| r.features.shader_storage_image_multisample),
+    (C::ImageMSArray as u32, "ImageMSArray", |r| r.features.shader_storage_image_multisample),
+    (C::ShaderNonUniform as u32, "ShaderNonUniform", |r| api_at_least(r, 1, 2)),
+    (C::DenormPreserve as u32, "DenormPreserve", |r| r.limits.shader_float_controls[1] != 0),
+    (C::DenormFlushToZero as u32, "DenormFlushToZero", |r| r.limits.shader_float_controls[2] != 0),
+    (C::SignedZeroInfNanPreserve as u32, "SignedZeroInfNanPreserve", |r| r.limits.shader_float_controls[0] != 0),
+    (C::RoundingModeRTE as u32, "RoundingModeRTE", |r| r.limits.shader_float_controls[3] != 0),
+    (C::RoundingModeRTZ as u32, "RoundingModeRTZ", |r| r.limits.shader_float_controls[4] != 0),
     (C::Geometry as u32, "Geometry", |r| r.features.geometry_shader),
     (C::DrawParameters as u32, "DrawParameters", |r| r.features.shader_draw_parameters),
     (C::Int64 as u32, "Int64", |r| r.features.shader_int64),
     (C::Int8 as u32, "Int8", |r| r.features.shader_int8),
     (C::StorageBuffer8BitAccess as u32, "StorageBuffer8BitAccess", |r| r.features.storage_buffer8_bit_access),
+    (C::UniformAndStorageBuffer8BitAccess as u32, "UniformAndStorageBuffer8BitAccess", |r| r.features.uniform_and_storage_buffer8_bit_access),
     (C::ImageGatherExtended as u32, "ImageGatherExtended", |r| r.features.shader_image_gather_extended),
     (C::StorageImageReadWithoutFormat as u32, "StorageImageReadWithoutFormat", |r| r.features.shader_storage_image_read_without_format || api_at_least(r, 1, 3)),
     (C::StorageImageWriteWithoutFormat as u32, "StorageImageWriteWithoutFormat", |r| r.features.shader_storage_image_write_without_format || api_at_least(r, 1, 3)),
@@ -505,7 +554,7 @@ const RULES: &[Rule] = &[
     (C::VulkanMemoryModel as u32, "VulkanMemoryModel", |r| r.features.vulkan_memory_model),
     (C::VulkanMemoryModelDeviceScope as u32, "VulkanMemoryModelDeviceScope", |r| r.features.vulkan_memory_model_device_scope),
     (C::StencilExportEXT as u32, "StencilExportEXT", |r| has_ext(r, "VK_EXT_shader_stencil_export")),
-    (C::FragmentBarycentricKHR as u32, "FragmentBarycentricKHR", |r| r.features.fragment_shader_barycentric),
+    (C::FragmentBarycentricKHR as u32, "FragmentBarycentricKHR", |r| r.features.fragment_shader_barycentric && has_ext(r, "VK_KHR_fragment_shader_barycentric")),
 ];
 
 /// Whether the device's `apiVersion` is `major.minor` or later ("The corresponding core version is supported (as returned by
@@ -587,6 +636,32 @@ pub const SGPR_WINDOW_BYTES: u64 = 4 * rdna::translate::SGPR_WINDOW_DWORDS as u6
 pub const UNIFORM_RANGE_BELOW_SGPR_WINDOW: &str = "uniform_range_below_sgpr_window";
 
 static OFFER: OnceLock<Offer> = OnceLock::new();
+static SHADER_OFFER: OnceLock<Offer> = OnceLock::new();
+
+/// The SPIR-V capability facts of the logical device.
+pub fn shader_current() -> Option<&'static Offer> {
+    SHADER_OFFER.get()
+}
+
+/// Apply the device-create choices that are narrower than the physical offer. The physical offer still serves
+/// device selection and the existing state decisions.
+pub(in crate::gpu) fn set_shader_offer(
+    offer: &Offer, core: &vk::PhysicalDeviceFeatures, f12: &vk::PhysicalDeviceVulkan12Features<'_>,
+    enabled_ext: impl Fn(&str) -> bool, float: &crate::gpu::spirv_code::FloatFacts,
+) {
+    let mut report = offer.report.clone();
+    report.extensions.retain(|ext| enabled_ext(ext));
+    let f = &mut report.features;
+    f.shader_resource_residency = core.shader_resource_residency != 0;
+    f.shader_resource_min_lod = core.shader_resource_min_lod != 0;
+    f.shader_output_layer = f12.shader_output_layer != 0;
+    f.shader_output_viewport_index = f12.shader_output_viewport_index != 0;
+    f.runtime_descriptor_array = f12.runtime_descriptor_array != 0;
+    f.vulkan_memory_model = f12.vulkan_memory_model != 0;
+    f.vulkan_memory_model_device_scope = f12.vulkan_memory_model_device_scope != 0;
+    report.limits.shader_float_controls = [float.snz, float.preserve, float.flush, float.rte, float.rtz];
+    let _ = SHADER_OFFER.set(Offer::from_report(report));
+}
 
 /// Records the device's offer (device creation; the first call wins).
 pub fn set(offer: Offer) -> &'static Offer {
@@ -787,58 +862,89 @@ impl Offer {
         Ok(())
     }
 
-    /// The first thing a SPIR-V module declares that the device does not offer, from the module's own header: its capabilities (each
-    /// against [`RULES`], the subgroup ones against [`SUBGROUP_RULES`] and the stage of its entry point). None: the module's
-    /// declarations are all offered (or the words are not a module header, which the driver then refuses by itself).
+    /// Native store compatibility uses every capability rule and its subgroup permissions.
+    pub(in crate::gpu) fn shader_capability_key(&self) -> (u64, u32, u32, bool) {
+        let r = &self.report;
+        let caps = RULES.iter().enumerate().fold(0u64, |bits, (i, (_, _, offered))| {
+            bits | (u64::from(offered(r)) << i)
+        });
+        let l = &r.limits;
+        (caps, self.subgroup_operations(), l.subgroup_supported_stages.as_raw(), l.subgroup_quad_operations_in_all_stages)
+    }
+
+    fn subgroup_operations(&self) -> u32 {
+        let r = &self.report;
+        let ops = r.limits.subgroup_supported_operations.as_raw();
+        if has_ext(r, "VK_NV_shader_subgroup_partitioned") { ops } else { ops & !SUBGROUP_PARTITIONED_NV }
+    }
+
+    /// The first missing capability in the module's declaration order. The store checks byte streams using
+    /// the same parser.
     pub fn module_missing(&self, words: &[u32]) -> Option<Missing> {
-        if words.len() < 5 || words[0] != 0x0723_0203 {
+        self.module_missing_words(words.len(), |i| words[i])
+    }
+
+    pub fn module_missing_bytes(&self, bytes: &[u8]) -> Option<Missing> {
+        self.module_missing_words(bytes.len() / 4, |i| {
+            let start = i * 4;
+            u32::from_le_bytes(bytes[start..start + 4].try_into().unwrap())
+        })
+    }
+
+    fn module_missing_words(&self, len: usize, at: impl Fn(usize) -> u32) -> Option<Missing> {
+        use rspirv::spirv::Op;
+        if len < 5 || at(0) != 0x0723_0203 {
             return None;
         }
-        let r = &self.report;
-        let mut caps: [u32; 64] = [0; 64];
-        let mut n = 0;
-        let mut stage = None;
-        let mut i = 5;
-        while i < words.len() {
-            let (wc, op) = ((words[i] >> 16) as usize, words[i] & 0xffff);
-            if wc == 0 || i + wc > words.len() {
+        // OpCapability instructions lead the module, followed by extensions, memory model and all entry points.
+        let mut end = 5;
+        while end + 1 < len && at(end) == ((2 << 16) | Op::Capability as u32) {
+            end += 2;
+        }
+        let mut stages = vk::ShaderStageFlags::empty();
+        let mut unknown_stage = false;
+        let mut entry_points = false;
+        let mut i = end;
+        while i < len {
+            let (wc, op) = ((at(i) >> 16) as usize, at(i) & 0xffff);
+            if wc == 0 || wc > len - i { break; }
+            if op == Op::EntryPoint as u32 && wc >= 2 {
+                entry_points = true;
+                match stage_of(at(i + 1)) {
+                    Some(stage) => stages |= stage,
+                    None => unknown_stage = true,
+                }
+            } else if entry_points {
                 break;
-            }
-            match op {
-                // OpCapability
-                17 if wc >= 2 && n < caps.len() => {
-                    caps[n] = words[i + 1];
-                    n += 1;
-                }
-                // OpEntryPoint: the declarations of capabilities are all before it.
-                15 => {
-                    stage = stage_of(words[i + 1]);
-                    break;
-                }
-                _ => {}
             }
             i += wc;
         }
-        for &cap in &caps[..n] {
+        let r = &self.report;
+        for i in (6..end).step_by(2) {
+            let cap = at(i);
             if let Some((_, what, ok)) = RULES.iter().find(|(c, _, _)| *c == cap) {
                 if !ok(r) {
                     return Some(Missing { name: Missing::CAPABILITY, what });
                 }
-            }
-            if let Some((_, what, bit)) = SUBGROUP_RULES.iter().find(|(c, _, _)| *c == cap) {
-                if r.limits.subgroup_supported_operations.as_raw() & bit == 0 {
+            } else if let Some((_, what, bit)) = SUBGROUP_RULES.iter().find(|(c, _, _)| *c == cap) {
+                if self.subgroup_operations() & bit == 0 {
                     return Some(Missing { name: Missing::SUBGROUP_OPERATION, what });
                 }
-                if stage.is_some_and(|s| !r.limits.subgroup_supported_stages.contains(s)) {
+                if unknown_stage || !r.limits.subgroup_supported_stages.contains(stages) {
                     return Some(Missing { name: Missing::SUBGROUP_STAGE, what });
                 }
                 // Quad operations: fragment and compute only, unless the device says all stages (VUID-RuntimeSpirv-None-06342).
                 if cap == C::GroupNonUniformQuad as u32
                     && !r.limits.subgroup_quad_operations_in_all_stages
-                    && stage.is_some_and(|s| s != vk::ShaderStageFlags::FRAGMENT && s != vk::ShaderStageFlags::COMPUTE)
+                    && !(vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::COMPUTE).contains(stages)
                 {
                     return Some(Missing { name: Missing::SUBGROUP_STAGE, what });
                 }
+            } else if !matches!(C::from_u32(cap), Some(
+                C::Matrix | C::Shader | C::InputAttachment | C::Sampled1D | C::Image1D | C::SampledBuffer
+                | C::ImageBuffer | C::ImageQuery | C::DerivativeControl | C::StorageImageExtendedFormats
+            )) {
+                return Some(Missing::UNMODELLED);
             }
         }
         None
@@ -863,12 +969,6 @@ impl Offer {
     pub fn stage_stores_refusal(&self, vertex: bool, fragment: bool, writes: bool) -> Option<&'static str> {
         let f = &self.report.features;
         ((vertex && writes && !f.vertex_pipeline_stores_and_atomics) || (fragment && writes && !f.fragment_stores_and_atomics)).then_some("stage_stores_not_offered")
-    }
-
-    /// [`Offer::module_missing`] over a module's bytes (little-endian words; only the header part is read).
-    pub fn module_missing_bytes(&self, bytes: &[u8]) -> Option<Missing> {
-        let head: Vec<u32> = bytes[..bytes.len().min(16384)].chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-        self.module_missing(&head)
     }
 
     /// A viewport (`x`, `y`, `width`, `height`) the device cannot take, by Vulkan's valid usage of `vkCmdSetViewport`: the size

@@ -182,13 +182,8 @@ fn create(c: &runtime_vk::Ctx, d: &Device, program: &ComputeProgram, code_type: 
         crate::gpu::spirv_code::float_check(&words).map_err(Refusal::new)?;
     }
     let regs = program.regs()?;
-    // The device's own limits and what the module declares (`Offer`): a store built on another device is checked on this one.
+    // The device's own limits, before either kind of object is made.
     compute::device_workgroup_fits([regs.num_thread[0] & 0xFFFF, regs.num_thread[1] & 0xFFFF, regs.num_thread[2] & 0xFFFF], regs.lds_dwords())?;
-    if code_type == vk::ShaderCodeTypeEXT::SPIRV {
-        if let Some(missing) = crate::gpu::offer::current().and_then(|o| o.module_missing_bytes(bytes)) {
-            return Err(Refusal::with(missing.name, missing.what));
-        }
-    }
     let (set_layout, pipeline_layout) = layouts(c, program)?;
     let (bindless, addresses, lod_stats) = program.cs.key_spec().map_or((false, false, false), |s| (s.bindless, s.addresses, s.lod_stats));
     let table = if bindless { crate::gpu::native_frame::bindless::set_layout().unwrap_or_default() } else { vk::DescriptorSetLayout::null() };
@@ -290,6 +285,9 @@ fn driver_input(c: &runtime_vk::Ctx, program: &ComputeProgram) -> Option<Vec<u8>
 pub(super) fn make_binary(c: &runtime_vk::Ctx, d: &Device, folder: &Folder, lowered: &Lowered) -> Result<u128, Refusal> {
     let program = &lowered.program;
     let spirv = words_as_bytes(&lowered.spirv);
+    if let Some(missing) = crate::gpu::offer::shader_current().and_then(|offer| offer.module_missing(&lowered.spirv)) {
+        return Err(Refusal::with(missing.name, missing.what));
+    }
     let input = driver_input(c, program);
     let span = super::timer::begin();
     let reused = super::reuse::source().zip(input.as_deref()).and_then(|(source, dri)| source.payload(dri, spirv));
@@ -312,11 +310,11 @@ pub(super) fn make_binary(c: &runtime_vk::Ctx, d: &Device, folder: &Folder, lowe
     };
     let path = folder.binary_path(program.id(), "cs").map_err(|e| Refusal::with(refusal::BINARY, e))?;
     std::fs::create_dir_all(&folder.dir).map_err(|e| Refusal::with(refusal::BINARY, e.to_string()))?;
-    // The driver's input and the SPIR-V beside the binary, in every build (full or with reuse): what a later build reuses by.
+    // Every binary has a SPIR-V witness for load. The optional driver input also lets a later build reuse the payload.
+    let spv = folder.module_path(program.id(), "cs").map_err(|e| Refusal::with(refusal::BINARY, e))?;
+    super::atomic_write(&spv, spirv).map_err(|e| Refusal::with(refusal::BINARY, format!("spv: {e}")))?;
     if let Some(dri) = &input {
-        let spv = folder.module_path(program.id(), "cs").map_err(|e| Refusal::with(refusal::BINARY, e))?;
         folder.write_dri(program.id(), "cs", dri).map_err(|e| Refusal::with(refusal::BINARY, format!("dri: {e}")))?;
-        super::atomic_write(&spv, spirv).map_err(|e| Refusal::with(refusal::BINARY, format!("spv: {e}")))?;
     }
     write_binary(&path, &folder.identity, header(c, program), program.id(), &lowered.recipe, &binary)
         .map_err(|e| Refusal::with(refusal::BINARY, e))?;
@@ -348,6 +346,9 @@ fn reload_with_rows_timed(
     let t = Instant::now();
     let spec = program.cs.key_spec().map_err(|e| Refusal::with(refusal::RECIPE_DIFFERS, e))?;
     recipe::validate(&rows, &spec, &program.cs, &program.recipe_bindings()).map_err(|e| Refusal::with(refusal::RECIPE_DIFFERS, e))?;
+    if let Some(offer) = crate::gpu::offer::shader_current() {
+        folder.check_module(program.id(), "cs", program.cs.spirv_hash, offer).map_err(Refusal::new)?;
+    }
     us[1] = t.elapsed().as_micros();
     let t = Instant::now();
     let aligned = Aligned::from_bytes(&binary);

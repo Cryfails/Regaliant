@@ -284,6 +284,7 @@ enum Poison {
     RecipeDiffers,
     ShaderControl,
     PixelOrder(&'static str),
+    ShaderModule(&'static str),
 }
 
 impl Poison {
@@ -299,6 +300,7 @@ impl Poison {
             Self::RecipeDiffers => "recipe_differs",
             Self::ShaderControl => "shader_control_differs",
             Self::PixelOrder(name) => name,
+            Self::ShaderModule(name) => name,
         }
     }
 }
@@ -1039,7 +1041,7 @@ fn stage_record<'a>(
             *class = Some(emitted);
         }
     }
-    let attempt = tool::attempt(folder, id, headers, |b| b.validate(program), |binaries| {
+    let attempt = tool::attempt(folder, id, headers, crate::gpu::offer::shader_current(), |b| b.validate(program), |binaries| {
         vulkan::load(c, d, program, headers, &binaries.vs, binaries.fs.as_deref())
     });
     LOAD_US[2].fetch_add(attempt.read_us as u64, Relaxed);
@@ -1138,6 +1140,10 @@ fn load_refusal(error: ReloadError, captured: u64, incompatible: &mut u64, missi
         ReloadError::Missing => {
             *missing += 1;
             Poison::MissingRecipe
+        }
+        ReloadError::ShaderModule(name) => {
+            *missing += 1;
+            Poison::ShaderModule(name)
         }
         ReloadError::Failed(reason) if reason.starts_with("recipe_") => {
             *missing += 1;
@@ -1268,6 +1274,15 @@ impl Device {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn shader_module_load_refusal_reaches_the_store_by_name() {
+        let name = "capability_not_offered(SampleRateShading)";
+        let (mut incompatible, mut missing) = (0, 0);
+        let poison = load_refusal(ReloadError::ShaderModule(name), 1, &mut incompatible, &mut missing);
+        assert_eq!(poison.label(), name);
+        assert_eq!((incompatible, missing), (0, 1));
+    }
+
     #[test]
     fn each_refused_handle_gets_one_lower_refused_row_and_a_lowered_one_none() {
         let rows = lower_refused_rows([

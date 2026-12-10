@@ -1485,6 +1485,9 @@ fn init_inner() -> Result<(), String> {
         let device_digest = device_digest(&app, &layers, &exts, &dci);
         init_stage(3);
         let device = instance.create_device(pdev, &dci, None).map_err(|e| format!("vkCreateDevice: {e}"))?;
+        crate::gpu::offer::set_shader_offer(offer, &features, &f12, |name| {
+            dexts.iter().any(|&ext| CStr::from_ptr(ext).to_bytes() == name.as_bytes())
+        }, &float_facts);
         // The upscalers get the device (Streamline's DLSS starts on a thread of its own).
         crate::gpu::upscale::device_created(&instance, pdev, &device, qf, qci.iter().find(|q| q.queue_family_index == qf).map_or(1, |q| q.queue_count));
         // Its command functions go through deferred recording's (`defer`).

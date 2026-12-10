@@ -15,10 +15,7 @@ pub(in crate::gpu::native_pass::direct) struct Identity {
     pub uuid: [u8; vk::UUID_SIZE],
     pub binary_version: u32,
     pub pipeline_cache_uuid: [u8; vk::UUID_SIZE],
-    /// The digest of the modes the translation is declared with (`offer_modes::Modes::digest_bits`: maximal reconvergence, NaN preservation,
-    /// the 32-lane subgroup stages, the float controls and shader types the device offers): a store built where a device offered other
-    /// modes is never used on this one (owner G374 c). The store is keyed by what the device offers and by Vulkan's own validity ids
-    /// (the shader binary and pipeline cache UUIDs), never by a vendor id, a device id or a driver version.
+    /// Translation modes and the native device's SPIR-V capability offer (`store_id::device_key`).
     pub modes: u64,
 }
 
@@ -36,7 +33,10 @@ impl Identity {
             uuid: object.shader_binary_uuid,
             binary_version: object.shader_binary_version,
             pipeline_cache_uuid: props.pipeline_cache_uuid,
-            modes: crate::gpu::offer_modes::current().digest_bits(),
+            modes: super::super::store_id::device_key(
+                crate::gpu::offer_modes::current().digest_bits(),
+                crate::gpu::offer::shader_current().expect("logical device has a shader offer"),
+            ),
         }
     }
 

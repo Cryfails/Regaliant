@@ -11,6 +11,7 @@
 //! values the display shows, so the conversion to the PNG is the format's own channel scaling and nothing else. Any
 //! other word is not proven here: the transfer is the hole `display_transfer`, not a guess.
 
+use super::images::SharedPlacer;
 use super::issue::barrier::VkRecorder;
 use super::issue::seam::Area;
 use crate::gpu::vk::ctx;
@@ -117,25 +118,29 @@ pub fn pattern_picture(rec: &mut VkRecorder, width: u32, height: u32, layout: Di
             .tiling(vk::ImageTiling::OPTIMAL)
             .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC);
         let image = c.device.create_image(&ici, None).map_err(|e| format!("create display image {width}x{height}: {e}"))?;
-        let memory = match c.alloc(c.device.get_image_memory_requirements(image), vk::MemoryPropertyFlags::DEVICE_LOCAL) {
-            Ok(m) => m,
+        // Device-local memory from the shared placer (a range of a block, or an allocation of its own where the device requires
+        // one). The range goes back with the image; the block stays for the next picture and goes with the store's blocks
+        // (`NativeImages::drop` frees every block no image is in).
+        let placer = SharedPlacer::default();
+        let placed = match placer.place_on(c, image) {
+            Ok(p) => p,
             Err(e) => {
                 c.device.destroy_image(image, None);
                 return Err(e);
             }
         };
-        let free = |image: vk::Image, memory: vk::DeviceMemory| {
+        let free = |image: vk::Image| {
             c.device.destroy_image(image, None);
-            c.device.free_memory(memory, None);
+            placer.release_on(c, image);
         };
-        if let Err(e) = c.device.bind_image_memory(image, memory, 0) {
-            free(image, memory);
+        if let Err(e) = c.device.bind_image_memory(image, placed.memory, placed.offset) {
+            free(image);
             return Err(format!("bind display image: {e}"));
         }
         let (buf, bmem, ptr) = match c.host_buffer(bytes, vk::BufferUsageFlags::TRANSFER_SRC) {
             Ok(x) => x,
             Err(e) => {
-                free(image, memory);
+                free(image);
                 return Err(e);
             }
         };
@@ -154,7 +159,7 @@ pub fn pattern_picture(rec: &mut VkRecorder, width: u32, height: u32, layout: Di
         let out = rec.read_image(image, vk::ImageAspectFlags::COLOR, vk::Extent3D { width, height, depth: 1 }, bytes);
         c.device.destroy_buffer(buf, None);
         c.device.free_memory(bmem, None);
-        free(image, memory);
+        free(image);
         out.map_err(|e| format!("display read back: {e}"))
     }
 }

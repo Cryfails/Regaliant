@@ -8646,7 +8646,7 @@ struct FStats {
     /// length (2, 3-4, 5-8, 9-16, 17-64, 65+); user and record words differing (0, 1, 2, 3-4, 5-8,
     /// 9+); by program pair [draws, user words, record words, images the same, images and ranges].
     bc_prev: Option<Box<BcDraw>>,
-    bc: [u64; 10],
+    bc: [u64; 16],
     bc_run: u64,
     bc_runs: [u64; 6],
     bc_user: [u64; 6],
@@ -10896,6 +10896,19 @@ impl Front {
             st.bc[4] += ranges as u64;
             st.bc[5] += loads as u64;
             st.bc[9] += (images && ranges && loads) as u64;
+            // (A batch with records of its own: its pixel stage the draw before's, its images too;
+            // of those, indirect, with CPU loads in the vertex stage, and its vertex record past its
+            // user words its own.)
+            if cur.user[1] == p.user[1] && cur.rec[1] == p.rec[1] {
+                st.bc[10] += 1;
+                if images {
+                    st.bc[11] += 1;
+                    st.bc[12] += cur.args.is_some() as u64;
+                    st.bc[13] += !stages[vs].sources().loads.is_empty() as u64;
+                    let k = (rdna::translate::SGPR_DATA_USER as usize).min(cur.rec[0].len());
+                    st.bc[14] += (cur.rec[0].len() != p.rec[0].len() || cur.rec[0][k..] != p.rec[0][k..]) as u64;
+                }
+            }
             // (The loads one delta on: every load's address the draw before's plus one constant.)
             let mut delta = !loads && cur.loads[0].len() == p.loads[0].len() && cur.loads[1].len() == p.loads[1].len();
             let mut d: Option<i64> = None;
@@ -12247,8 +12260,8 @@ impl Front {
                 v.sort_by(|a, b| b.1[0].cmp(&a.1[0]));
                 let top: Vec<String> = v.iter().take(12).map(|((a, b), c)| format!("{a:016x}/{b:016x} {} (user {:.1} and record {:.1} words, images the same {}%, images and buffers {}%)", c[0], c[1] as f64 / c[0] as f64, c[2] as f64 / c[0] as f64, 100 * c[3] / c[0], 100 * c[4] / c[0])).collect();
                 let b = s.bc;
-                crate::info!("native exec: batch census over the last 600 flips: {} draws, {} the same state as the draw before in its stretch ({} runs; by length 2, 3-4, 5-8, 9-16, 17-64, 65+: {:?}); of those, user words differing 0, 1, 2, 3-4, 5-8, 9+: {:?}, record words alike: {:?}; images the same {}, buffer ranges {}, loads {}, all three {}; loads one delta on {}; indirect {} (arguments one stride on {}); the most by programs: {}", b[0], b[1], b[2], s.bc_runs, s.bc_user, s.bc_rec, b[3], b[4], b[5], b[9], b[6], b[8], b[7], top.join("; "));
-                (s.bc, s.bc_runs, s.bc_user, s.bc_rec) = ([0; 10], [0; 6], [0; 6], [0; 6]);
+                crate::info!("native exec: batch census over the last 600 flips: {} draws, {} the same state as the draw before in its stretch ({} runs; by length 2, 3-4, 5-8, 9-16, 17-64, 65+: {:?}); of those, user words differing 0, 1, 2, 3-4, 5-8, 9+: {:?}, record words alike: {:?}; images the same {}, buffer ranges {}, loads {}, all three {}; loads one delta on {}; indirect {} (arguments one stride on {}); the pixel stage the draw before's {}, its images too {} (indirect {}, CPU loads in the vertex stage {}, the vertex record its own past its user words {}); the most by programs: {}", b[0], b[1], b[2], s.bc_runs, s.bc_user, s.bc_rec, b[3], b[4], b[5], b[9], b[6], b[8], b[7], b[10], b[11], b[12], b[13], b[14], top.join("; "));
+                (s.bc, s.bc_runs, s.bc_user, s.bc_rec) = ([0; 16], [0; 6], [0; 6], [0; 6]);
             }
             // (Every frame drawn, every 600 flips: what the walk leaves out, and the taint's roots.)
             if continuous() && self.flips % 600 == 0 {

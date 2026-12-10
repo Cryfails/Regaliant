@@ -2174,10 +2174,6 @@ impl ImageStore for LockedImages {
         Self::fetched(&mut self.fetched, r)
     }
 
-    fn sampler_compare_stand_in(&mut self, ssharp: &[u32; 4]) -> Result<vk::Sampler, &'static str> {
-        self.shared.lock_images().0.sampler_compare_stand_in(ssharp)
-    }
-
     fn color_target(&mut self, io: &mut Io<'_>, regs: &Regs, slot: u32) -> Result<Surface, &'static str> {
         let mut g = self.shared.lock_images();
         g.0.live_caller(self.slot);

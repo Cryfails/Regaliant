@@ -210,7 +210,7 @@ fn r12_private_workload_and_set_marker_packets_are_accepted_with_no_effect() {
     // named `packet_payload_short:<0x100 | op>`, no effect, the walk goes on. (It was accepted before that rule; the refusal wins where the two disagree.)
     for operation in [pop::WORKLOAD_COMPLETE, pop::SET_MARKER] {
         let rig = after(private(operation, &[]));
-        assert_eq!(named_skips(&rig), vec![(format!("packet_payload_short:{}", 0x100 | operation), 1)], "op {operation}");
+        assert_eq!(named_skips(&rig), vec![(format!("packet_payload_short:{:#x}", 0x100 | operation), 1)], "op {operation}");
         assert_eq!((rig.reader.markers, rig.counts().draws, rig.host.get(at + 8)), (0, 1, 7), "op {operation}");
     }
     // Must-change case: the marker depth. PUSH_MARKER adds one, POP_MARKER takes it back, SET_MARKER between them leaves it where it was.

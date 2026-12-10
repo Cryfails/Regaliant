@@ -138,6 +138,7 @@ impl UnitMap for ImageUnits {
 
 /// The stencil plane's guest side of a depth and stencil image: the plane's layout and base (the game keeps it in memory of its own, one byte a texel) and
 /// the stencil aspect's own entry, None when the device reports depth and stencil as one shared entry.
+#[derive(Clone, Debug)]
 pub struct StencilGuest {
     pub layout: NativeLayout,
     pub base: u64,

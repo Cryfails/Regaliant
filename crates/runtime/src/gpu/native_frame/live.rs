@@ -2829,6 +2829,14 @@ impl ImageStore for LockedImages {
         self.shared.lock_images().0.start_holes(base)
     }
 
+    fn depth_start_holes(&self, base: u64, layers: (u32, u32), stencil: bool) -> Vec<super::issue::seam::Hole> {
+        self.shared.lock_images().0.depth_start_holes(base, layers, stencil)
+    }
+
+    fn group_refill_owed(&self, uses: &[super::issue::seam::RefillUse], depth: Option<Surface>) -> bool {
+        self.shared.lock_images().0.group_refill_owed(uses, depth)
+    }
+
     fn depth_planned(&self, regs: &Regs) -> bool {
         self.shared.lock_images().0.depth_planned(regs)
     }
@@ -2905,6 +2913,12 @@ impl ImageStore for LockedImages {
     }
 
     /// The write's proven cover reaches the store as it is (the trait default would book `Must::Whole` for every write).
+    fn mark_depth_cover(&mut self, base: u64, layers: (u32, u32), aspects: vk::ImageAspectFlags, must: crate::gpu::native_frame::images::Must) {
+        let mut g = self.shared.lock_images();
+        self.caller(&mut *g.0);
+        g.0.mark_depth_cover(base, layers, aspects, must);
+    }
+
     fn mark_written_cover(&mut self, base: u64, lo: u32, hi: u32, layers: (u32, u32), must: crate::gpu::native_frame::images::Must) {
         let mut g = self.shared.lock_images();
         self.caller(&mut *g.0);

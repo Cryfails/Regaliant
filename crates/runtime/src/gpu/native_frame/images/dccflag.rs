@@ -160,6 +160,8 @@ mod tests {
             stencil_absorbed: false,
             stencil_tiled: false,
             stencil_sw_mode: 0,
+            depth_layout: None,
+            depth_contents: None,
         };
         edit(&mut e);
         e
@@ -253,7 +255,8 @@ mod tests {
     /// hole or its definition (see the module doc). A compression check is `Entry::compressed()`, never one of these.
     const HOLE_SITES: &[(&str, &str)] = &[
         ("images.rs", "metadata: bool,"),
-        ("create.rs", "metadata: p.start_hole.is_some(),"),
+        // A proved packed depth upload can resolve the plan's start hole.
+        ("create.rs", "metadata: start_hole.is_some(),"),
         ("dccflag.rs", "self.metadata || self.dcc"),
         // The sRGB twin of a held image (`srgbpair.rs`) carries the entry's start-hole flag over with the rest of what the entry knows.
         ("srgbpair.rs", "metadata: e.metadata,"),

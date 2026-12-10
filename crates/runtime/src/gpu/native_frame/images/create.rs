@@ -65,9 +65,28 @@ impl NativeImages {
     /// clear, and (with `name_holes` false: a `--run-all` stand-in's image) the names of the holes it was made with, which the
     /// caller notes as reasons of its command instead of naming them as holes of the frame.
     pub(super) fn build(&mut self, io: &mut Io<'_>, p: &Plan, name_holes: bool) -> Result<(Entry, bool, Vec<String>), &'static str> {
+        let stencil = if p.stencil_hole && p.depth_layout.and_then(|d| d.stencil).is_some()
+            && matches!(io.arena.save_hole_at(p.stencil_plane.map_or(0, |s| s.0)), Some(GPU_IMAGE_HOLE | "target_stencil"))
+        {
+            depth_layout::select_saved_plane(io.arena, p, DsPlane::Stencil, &TransferCaps::default, None)?
+        } else {
+            None
+        };
+        let depth_priority = p.depth_layout.is_some_and(|d| {
+            let range = d.depth.range();
+            self.fill_over(range.base, range.base + range.len).is_none()
+        }) && saved_kind_ok(io.arena.save_hole_at(p.base),
+            if p.made == Made::Depth { &["target_depth"] } else { &["target_contents"] });
+        let saved_depth = if depth_priority {
+            depth_layout::select_saved_plane(io.arena, p, DsPlane::Depth, &|| self.transfer_caps(), None)?
+        } else {
+            None
+        };
+        let start_hole = if saved_depth.is_some() { None } else { p.start_hole };
         let c = ctx();
         let store_only = std::mem::take(&mut self.store_only_maker);
         let depth = old::is_depth(p.format);
+        let caps = if depth { self.transfer_caps() } else { TransferCaps::default() };
         let aspect = old::aspects(p.format);
         // The create info is a pure function of the plan and the device's offer (`createinfo.rs`): usage by the format's features, no
         // COLOR_ATTACHMENT for a volume or a block format, `CUBE_COMPATIBLE` only where the device supports the format and usage with it
@@ -127,6 +146,7 @@ impl NativeImages {
             sparse::attempt::Made::Sparse(m) => (Some(m), sparse::dense::Route::Normal),
             sparse::attempt::Made::Dense(n) => (None, sparse::dense::route_of(Some(n))),
             sparse::attempt::Made::Plain => (None, sparse::dense::Route::Normal),
+            sparse::attempt::Made::Refused(why) => return Err(why),
         };
         let srgb_pair = if sparse_made.is_some() { None } else { srgb_pair };
         let (image, memory) = match &sparse_made {
@@ -148,7 +168,7 @@ impl NativeImages {
         // Memory a recorded dispatch filled with one byte over the surface's whole extent: the clear value that byte
         // means in the format, recorded instead of an upload (nothing of the save or the hole pattern is in it).
         let fill_byte = match range.or(free.map(|f| f.0)) {
-            Some((base, len)) if p.start_hole.is_none() && p.dcc_clear.is_none() => match (p.skip_layers, slice) {
+            Some((base, len)) if start_hole.is_none() && p.dcc_clear.is_none() => match (p.skip_layers, slice) {
                 (0, _) => self.fill_over(base, base + len),
                 (n, Some(sl)) if (n as u64) * sl < len => self.fill_over(base + n as u64 * sl, base + len),
                 _ => None,
@@ -181,15 +201,13 @@ impl NativeImages {
                 Ok((Vec::new(), None, Vec::new()))
             }
             None => {
-                let arena: &dyn Arena = io.arena;
-                let stencil = if depth && p.stencil_hole { saved_stencil(arena, p) } else { None };
                 let mask = sparse_made.as_ref().map(|m| &m.mask);
                 match &ms {
                     Some(m) => self.fill_msaa(io, image, p, aspect, depth, m, mask).map(|(names, uploaded, device_value, fills)| {
                         msaa_fills = fills;
                         (names, uploaded, device_value)
                     }),
-                    None => self.fill(io, image, p, aspect, depth, stencil, mask),
+                    None => self.fill(io, image, p, aspect, depth, stencil, mask, start_hole, depth_priority, saved_depth, caps),
                 }
             }
         };
@@ -217,14 +235,14 @@ impl NativeImages {
             // The saved image was the whole chain: every level it holds was uploaded.
             all
         } else {
-            filled_interval(p.view.as_ref().map(|v| (v.base_level, v.last_level)), p.layout.is_ok(), p.start_hole.is_some(), !names.is_empty(), p.levels)
+            filled_interval(p.view.as_ref().map(|v| (v.base_level, v.last_level)), p.layout.is_ok(), start_hole.is_some(), !names.is_empty(), p.levels)
         };
         // Made whole from the GPU texels the save holds (`first_upload_range` took them: a depth image's plane is another rule).
-        let saved_gpu = p.made != Made::Depth && uploaded.is_some() && filled_with.is_none() && p.start_hole.is_none() && names.is_empty();
+        let saved_gpu = p.made != Made::Depth && uploaded.is_some() && filled_with.is_none() && start_hole.is_none() && names.is_empty();
         // The texels are the session's start, and a command of an earlier frame that did not run may have written the surface since:
         // what it holds is the save's texels where nothing wrote it, so it is made as the save's, and named `carry_incomplete`.
         let had_holes = !names.is_empty();
-        let carry_dirty = uploaded.is_some() && filled_with.is_none() && p.start_hole.is_none() && !had_holes && match &p.layout {
+        let carry_dirty = uploaded.is_some() && filled_with.is_none() && start_hole.is_none() && !had_holes && match &p.layout {
             Ok(l) => io.arena.gpu_image_dirty(GuestRange { base: p.base, len: l.slice_size.saturating_mul(p.layers as u64) }),
             Err(_) => false,
         };
@@ -281,8 +299,8 @@ impl NativeImages {
                 pending,
                 deferred,
                 filled,
-                metadata: p.start_hole.is_some(),
-                dcc: p.start_hole.is_some(),
+                metadata: start_hole.is_some(),
+                dcc: start_hole.is_some(),
                 touched: self.frame_no,
                 native_made: false,
                 cube_ok,
@@ -299,13 +317,18 @@ impl NativeImages {
                 range: range.or(free.filter(|_| filled_with.is_some()).map(|f| f.0)),
                 slice: slice.or(free.filter(|_| filled_with.is_some()).map(|f| f.1)),
                 slice_extent: p.slice_extent,
-                stencil: None,
+                stencil: p.depth_layout.and_then(|d| d.stencil).map(|p| {
+                    let r = p.range();
+                    (r.base, r.len)
+                }),
                 layout: p.layout.clone(),
                 stencil_hole: p.stencil_hole && !stencil_taken,
                 stencil_fill: None,
                 stencil_absorbed: false,
-                stencil_tiled: false,
-                stencil_sw_mode: 0,
+                stencil_tiled: p.depth_layout.and_then(|d| d.stencil).is_some_and(|p| !p.is_plain()),
+                stencil_sw_mode: p.depth_layout.and_then(|d| d.stencil).map_or(0, |p| p.sw_mode()),
+                depth_layout: p.depth_layout,
+                depth_contents: DepthContents::initial(p, start_hole.is_some(), p.stencil_hole && !stencil_taken),
                 samples: p.samples,
                 locations: ms.is_some() && p.locations,
                 msaa_storage: ms.is_some_and(|m| m.usage.contains(vk::ImageUsageFlags::STORAGE)),
@@ -358,7 +381,7 @@ impl NativeImages {
 
     /// The first contents of a new image: the proven bytes of each layer detiled, the hole pattern under everything
     /// that is not proven, the holes named.
-    pub(super) fn fill(&mut self, io: &mut Io<'_>, image: vk::Image, p: &Plan, aspect: vk::ImageAspectFlags, depth: bool, stencil: Option<&SavedTexels>, mask: Option<&super::sparse::units::LevelMask>) -> Result<(Vec<String>, Option<(u32, u32)>, Vec<(u32, u32)>), &'static str> {
+    fn fill<'a>(&mut self, io: &mut Io<'a>, image: vk::Image, p: &Plan, aspect: vk::ImageAspectFlags, depth: bool, stencil: Option<depth_layout::SavedPlane<'_>>, mask: Option<&super::sparse::units::LevelMask>, start_hole: Option<&'static str>, depth_priority: bool, mut saved_depth: Option<depth_layout::SavedPlane<'a>>, caps: TransferCaps) -> Result<(Vec<String>, Option<(u32, u32)>, Vec<(u32, u32)>), &'static str> {
         let mut names: BTreeSet<String> = BTreeSet::new();
         let (mut staging, mut regions): (Vec<u8>, Vec<Region>) = (Vec::new(), Vec::new());
         let mut done: BTreeSet<u32> = BTreeSet::new();
@@ -367,7 +390,7 @@ impl NativeImages {
         let mut device_value: Vec<(u32, u32)> = Vec::new();
         let mut device_copies: Vec<(BufRef, vk::BufferImageCopy)> = Vec::new();
         let mut device_stage: Option<(vk::Buffer, Vec<Region>)> = None;
-        match (&p.start_hole, &p.layout) {
+        match (&start_hole, &p.layout) {
             (Some(n), _) => {
                 names.insert(n.to_string());
             }
@@ -381,7 +404,11 @@ impl NativeImages {
             (None, Ok(layout)) => {
                 // A sparse image (`mask` Some) skips the units that hold no memory (the device gives their value); a dense image (route C, the named
                 // fallback) uploads the arena's zero bytes under every non-resident span, which is the value a strict device gives (owner G391).
-                (done, uploaded) = first_upload_range_masked(p, layout, io.arena, mask, &mut names, &mut staging, &mut regions);
+                (done, uploaded) = if depth {
+                    first_depth_upload(p, layout, io.arena, mask, &mut saved_depth, depth_priority, caps, &mut names, &mut staging, &mut regions)?
+                } else {
+                    first_upload_range_masked(p, layout, io.arena, mask, &mut names, &mut staging, &mut regions)
+                };
                 // The zero bytes the upload read under a span the save names non-resident are the device's value for a non-resident region
                 // (Vulkan, `residencyNonResidentStrict`; owner G391): the layers that hold them are marked (`Layer::DeviceValue`), no hole is named for them,
                 // and a later read that meets one is counted `prt_nonresident_device_value`. Texels taken from the old core's saved image are the save's,
@@ -393,6 +420,9 @@ impl NativeImages {
                 // the memory into the image (`vkCmdCopyBufferToImage`), not through the CPU. Every other layer of memory the GPU wrote is
                 // put in the image's order on the device first (`gpudetile.rs`), then copied.
                 if take_pending_write_name(&mut names) {
+                    if depth && depth_aspect_texel(p.format) == Some(4) && !caps.depth_range_unrestricted {
+                        return Err(IMAGE_REFILL_DEPTH_RANGE);
+                    }
                     match linear_device_copies(io.arena, p, layout, &done) {
                         Some(copies) => {
                             for (layer, b, copy) in copies {
@@ -408,7 +438,7 @@ impl NativeImages {
         // Levels outside the view interval were not read: they stay the hole pattern (no view reaches them). The saved
         // image's upload of every level leaves none outside.
         let outside: Vec<u32> = match (&p.view, &p.layout) {
-            (Some(v), Ok(_)) if p.start_hole.is_none() => (0..p.levels).filter(|m| *m < v.base_level || *m > v.last_level).filter(|m| uploaded.is_none_or(|(a, b)| *m < a || *m > b)).collect(),
+            (Some(v), Ok(_)) if start_hole.is_none() => (0..p.levels).filter(|m| *m < v.base_level || *m > v.last_level).filter(|m| uploaded.is_none_or(|(a, b)| *m < a || *m > b)).collect(),
             _ => Vec::new(),
         };
         // A sparse image's non-resident layers count as done: nothing is written under them (the device drops it).
@@ -418,7 +448,7 @@ impl NativeImages {
         let mut stencil_regions: Vec<Region> = Vec::new();
         let stencil_open = p.stencil_hole && stencil.is_none();
         if let Some(t) = stencil {
-            upload_saved(t, 0..=0, &mut staging, &mut stencil_regions);
+            upload_saved_layers_in(t.texels, 0..=0, p.skip_layers..p.layers, mask.map(sparse::units::LevelMask::stencil_mask), &mut staging, &mut stencil_regions);
         }
         if stencil_open {
             names.insert(name::TARGET_STENCIL.to_string());
@@ -502,6 +532,10 @@ impl NativeImages {
                 })
                 .collect();
             unsafe { c.device.cmd_copy_buffer_to_image(io.rec.cmd(), buffer, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copies) };
+            if self.counts.on() {
+                self.saved_layout_from_consumer += u64::from(uploaded.is_some() && !regions.is_empty() && saved_depth.is_some_and(|p| p.from_consumer))
+                    + u64::from(!stencil_regions.is_empty() && stencil.is_some_and(|p| p.from_consumer));
+            }
         }
         if let Some((buffer, regions)) = &device_stage {
             // The layers the device put in the image's order (`device_layers`): the same regions, from the device's staging buffer.

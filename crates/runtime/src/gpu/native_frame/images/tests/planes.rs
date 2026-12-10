@@ -375,7 +375,7 @@ fn a_whole_image_metadata_clear_drops_the_carried_name() {
 mod fast_clear {
     use super::*;
     use crate::gpu::native_frame::compute::GuestRange;
-    use crate::gpu::native_frame::issue::seam::fakes::{HoleList, OneRun};
+    use crate::gpu::native_frame::issue::seam::fakes::{HoleList, NoteRecorder, OneRun};
     use crate::gpu::native_frame::issue::seam::{BufRef, Io, Recorder, Use};
     use crate::gpu::vk::ctx;
     use ash::vk::Handle;
@@ -550,12 +550,256 @@ mod fast_clear {
 
     const DEPTH_BASE: u64 = 0x1102_5900_00;
     const DEPTH_HTILE: u64 = 0x1102_7900_00;
+    const STENCIL_BASE: u64 = 0x1102_6900_00;
     const COLOR_BASE: u64 = 0x1103_1000_00;
     const COLOR_DCC: u64 = 0x1103_2000_00;
     const SIDE: u32 = 256;
 
+    fn depthslice_stencil_regs(htile: bool, stencil_disabled: bool, sw_mode: u32) -> Regs {
+        let mut r = Regs::new();
+        set(&mut r, 0x2801C, ((SIDE - 1) << 16) | (SIDE - 1));
+        set(&mut r, 0x28040, 3 | (24 << 4) | (u32::from(htile) << 29));
+        set(&mut r, 0x28044, 1 | (sw_mode << 4) | (u32::from(stencil_disabled) << 29));
+        set(&mut r, 0x28ABC, 1 << 18);
+        for (lo, hi, base) in [(0x28048, 0x28068, DEPTH_BASE), (0x2804C, 0x2806C, STENCIL_BASE), (0x28014, 0x28078, DEPTH_HTILE)] {
+            set(&mut r, lo, (base >> 8) as u32);
+            set(&mut r, hi, (base >> 40) as u32);
+        }
+        r
+    }
+
+    #[test]
+    fn depthslice_stencil_fresh_bind_propagates_layout_errors_before_recording() {
+        let arena = OneRun { base: 0, bytes: Vec::new(), save_holes: Vec::new() };
+        let mut holes = HoleList::default();
+        let mut rec = NoteRecorder::default();
+        let mut images = NativeImages::new();
+        let mut io = Io { arena: &arena, rec: &mut rec, holes: &mut holes };
+        let mut refused = Vec::new();
+        for log_samples in 0..4 {
+            for sw_mode in 0..32 {
+                let mut regs = depthslice_stencil_regs(false, false, sw_mode);
+                set(&mut regs, 0x28040, 3 | (24 << 4) | (log_samples << 2));
+                let t = depth_target_spec(&regs).unwrap();
+                if let Err(why) = stencil_bytes(&t, ctx_reg(&regs, 0x28044), STENCIL_BASE) {
+                    assert_eq!(images.depth_target(&mut io, &regs), Err(why), "mode {sw_mode}, samples {}", t.samples);
+                    refused.push(why);
+                }
+            }
+        }
+        assert!(refused.contains(&"detile_msaa_unmodeled"));
+        assert!(images.surfaces.is_empty());
+        assert!(rec.0.is_empty());
+    }
+
+    struct StencilSave {
+        inner: OneRun,
+        records: Vec<(SavedTexels, SavedPlaneLayouts)>,
+    }
+
+    impl StencilSave {
+        fn with_layouts(layouts: impl IntoIterator<Item = Option<SavedStencilLayout>>) -> Self {
+            let record = SavedTexels {
+                base: STENCIL_BASE,
+                vkformat: vk::Format::R8_UINT.as_raw(),
+                width: SIDE,
+                height: SIDE,
+                layers: 1,
+                depth: 1,
+                levels: 1,
+                data: (0..SIDE * SIDE).map(|i| i.wrapping_mul(7) as u8).collect(),
+            };
+            Self {
+                inner: OneRun { base: 0, bytes: Vec::new(), save_holes: vec![(GuestRange { base: STENCIL_BASE, len: 1 }, "target_stencil".into())] },
+                records: layouts.into_iter().map(|stencil| (record.clone(), SavedPlaneLayouts { stencil, ..Default::default() })).collect(),
+            }
+        }
+    }
+
+    impl Arena for StencilSave {
+        fn locate(&self, r: GuestRange) -> Result<BufRef, &'static str> { self.inner.locate(r) }
+        fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> { self.inner.read(r, out) }
+        fn save_hole(&self, r: GuestRange) -> Option<&str> { self.inner.save_hole(r) }
+        fn gpu_plane_records<'a>(&'a self, base: u64, visit: &mut dyn FnMut(&'a SavedTexels, SavedPlaneLayouts)) {
+            for (record, proof) in self.records.iter().filter(|(t, _)| t.base == base) {
+                visit(record, *proof);
+            }
+        }
+    }
+
+    fn captured_stencil(htile: bool, sw_mode: u32) -> SavedStencilLayout {
+        SavedStencilLayout {
+            sw_mode,
+            bytes: u64::from(SIDE * SIDE),
+            htile: htile.then(|| SavedStencilHtile {
+                base: DEPTH_HTILE,
+                bytes: metaclear::htile_size(SIDE, SIDE, 1, 24, true).unwrap(),
+                depth_sw_mode: 24,
+                pipe_aligned: true,
+            }),
+        }
+    }
+
+    #[test]
+    fn depthslice_stencil_fresh_bind_rejects_wrong_or_missing_save_layout_before_recording() {
+        let plain = captured_stencil(false, 24);
+        let tiled = captured_stencil(true, 24);
+        let h = tiled.htile.unwrap();
+        let layout = name::TARGET_STENCIL_LAYOUT_CHANGED;
+        let storage = name::TARGET_STENCIL_STORAGE_CHANGED;
+        let missing = name::SAVED_STENCIL_PRODUCER_UNIDENTIFIED;
+        let cases = [
+            (false, None, missing),
+            (true, None, missing),
+            (false, Some(tiled), storage),
+            (true, Some(plain), storage),
+            (false, Some(SavedStencilLayout { sw_mode: 27, ..plain }), layout),
+            (false, Some(SavedStencilLayout { bytes: plain.bytes * 2, ..plain }), layout),
+            (true, Some(SavedStencilLayout { htile: Some(SavedStencilHtile { base: h.base + 256, ..h }), ..tiled }), storage),
+            (true, Some(SavedStencilLayout { htile: Some(SavedStencilHtile { pipe_aligned: false, ..h }), ..tiled }), storage),
+            (true, Some(SavedStencilLayout { htile: Some(SavedStencilHtile { bytes: h.bytes + 256, ..h }), ..tiled }), layout),
+            (true, Some(SavedStencilLayout { htile: Some(SavedStencilHtile { depth_sw_mode: 27, ..h }), ..tiled }), layout),
+        ];
+        for (htile, captured, why) in cases {
+            let regs = depthslice_stencil_regs(htile, false, 24);
+            let arena = StencilSave::with_layouts([captured]);
+            let mut rec = NoteRecorder::default();
+            let mut holes = HoleList::default();
+            let mut images = NativeImages::new();
+            assert_eq!(images.depth_target(&mut Io { arena: &arena, rec: &mut rec, holes: &mut holes }, &regs), Err(why), "captured {captured:?}");
+            assert!(images.surfaces.is_empty());
+            assert!(rec.0.is_empty());
+        }
+    }
+
+    #[test]
+    fn depthslice_stencil_fresh_bind_uploads_matching_saved_texels() {
+        let Some(_device) = device() else { return };
+        for (htile, disabled, sw_mode) in [(false, false, 24), (true, true, 27), (true, false, 24), (true, false, 27)] {
+            let regs = depthslice_stencil_regs(htile, disabled, sw_mode);
+            let arena = StencilSave::with_layouts([None, Some(captured_stencil(htile && !disabled, sw_mode))]);
+            let mut rec = Rec::new();
+            let mut holes = HoleList::default();
+            let mut images = NativeImages::new();
+            let surface = images.depth_target(&mut Io { arena: &arena, rec: &mut rec, holes: &mut holes }, &regs).unwrap();
+            assert!(!images.surfaces[&DEPTH_BASE].stencil_hole);
+            assert_eq!(rec.read(surface.image, surface.aspect, vk::ImageAspectFlags::STENCIL, 0, (SIDE, SIDE), (SIDE * SIDE) as usize), arena.records[1].0.data);
+        }
+    }
+
+    #[test]
+    fn depthslice6_saved_consumer_uploads_depth_and_stencil_and_counts_only_used_records() {
+        let Some(_device) = device() else { return };
+        for (htile, disabled, sw_mode) in [(false, false, 24), (true, true, 27), (true, false, 24), (true, false, 27)] {
+            let regs = depthslice_stencil_regs(htile, disabled, sw_mode);
+            let mut arena = StencilSave::with_layouts([None]);
+            let legacy = SavedPlaneLayouts { allow_consumer_layout: true, ..Default::default() };
+            arena.records[0].1 = legacy;
+            let depth = SavedTexels {
+                base: DEPTH_BASE, vkformat: vk::Format::R32_SFLOAT.as_raw(),
+                data: 0.625f32.to_le_bytes().repeat((SIDE * SIDE) as usize), ..arena.records[0].0.clone()
+            };
+            arena.records.push((depth.clone(), legacy));
+            let unconsumed = COLOR_BASE;
+            arena.records.push((SavedTexels { base: unconsumed, ..depth }, legacy));
+
+            let mut rec = Rec::new();
+            let mut holes = HoleList::default();
+            let mut images = NativeImages::new();
+            images.counts.set_on(true);
+            let surface = images.depth_target(&mut Io { arena: &arena, rec: &mut rec, holes: &mut holes }, &regs).unwrap();
+            assert!(!images.surfaces.contains_key(&unconsumed));
+            assert!(images.depth_start_holes(DEPTH_BASE, (0, 1), false).is_empty());
+            assert!(images.depth_start_holes(DEPTH_BASE, (0, 1), true).is_empty());
+            assert!(images.census_names().contains(&(name::SAVED_LAYOUT_FROM_CONSUMER, 2)));
+            for (aspect, record) in [(vk::ImageAspectFlags::STENCIL, &arena.records[0].0), (vk::ImageAspectFlags::DEPTH, &arena.records[1].0)] {
+                let got = rec.read(surface.image, surface.aspect, aspect, 0, (SIDE, SIDE), record.data.len());
+                assert_eq!(got, record.data);
+            }
+        }
+    }
+
+    #[test]
+    fn depthslice_stencil_growth_keeps_the_proven_prefix_and_refuses_a_new_base() {
+        let Some(_device) = device() else { return };
+        for htile in [false, true] {
+            let first = depthslice_stencil_regs(htile, false, 24);
+            let mut grow = depthslice_stencil_regs(htile, false, 24);
+            set(&mut grow, 0x28008, 1 << 13);
+            let mut moved = depthslice_stencil_regs(htile, false, 24);
+            set(&mut moved, 0x2804C, ((STENCIL_BASE + 0x40000) >> 8) as u32);
+            let arena = StencilSave::with_layouts([Some(captured_stencil(htile, 24))]);
+            let mut rec = Rec::new();
+            let mut holes = HoleList::default();
+            let mut images = NativeImages::new();
+            let small = images.depth_target(&mut Io { arena: &arena, rec: &mut rec, holes: &mut holes }, &first).unwrap();
+            let before = rec.events.len();
+            assert_eq!(images.depth_target(&mut Io { arena: &arena, rec: &mut rec, holes: &mut holes }, &moved), Err(name::TARGET_STENCIL_LAYOUT_CHANGED));
+            assert_eq!(rec.events.len(), before);
+            images.ledger.cmd = 1;
+            let large = images.depth_target(&mut Io { arena: &arena, rec: &mut rec, holes: &mut holes }, &grow).unwrap();
+            assert_ne!(small.image, large.image);
+            assert_eq!(images.surfaces[&DEPTH_BASE].stencil, Some((STENCIL_BASE, 2 * u64::from(SIDE * SIDE))));
+            let narrowed = images.depth_target(&mut Io { arena: &arena, rec: &mut rec, holes: &mut holes }, &first).unwrap();
+            assert_eq!(narrowed.image, large.image);
+            assert_eq!(images.surfaces[&DEPTH_BASE].stencil, Some((STENCIL_BASE, 2 * u64::from(SIDE * SIDE))));
+            assert_eq!(rec.read(large.image, large.aspect, vk::ImageAspectFlags::STENCIL, 0, (SIDE, SIDE), (SIDE * SIDE) as usize), arena.records[0].0.data);
+        }
+    }
+
+    #[test]
+    fn depthslice_stencil_storage_change_refuses_before_recording() {
+        let Some(_device) = device() else { return };
+        let arena = OneRun { base: 0, bytes: Vec::new(), save_holes: Vec::new() };
+        let mut holes = HoleList::default();
+        // Either enable bit can switch stencil backing. Test both directions through the native bind.
+        for (before, after) in [((false, false), (true, false)), ((true, false), (false, false)), ((true, true), (true, false)), ((true, false), (true, true))] {
+            let mut rec = Rec::new();
+            let mut images = NativeImages::new();
+            let old = depthslice_stencil_regs(before.0, before.1, 24);
+            let new = depthslice_stencil_regs(after.0, after.1, 24);
+            let first = images.depth_target(&mut Io { arena: &arena, rec: &mut rec, holes: &mut holes }, &old).unwrap();
+            assert!(images.depth_planned(&old));
+            assert!(!images.depth_planned(&new));
+            let recorded = rec.events.len();
+            let mut io = Io { arena: &arena, rec: &mut rec, holes: &mut holes };
+            assert_eq!(images.depth_target(&mut io, &new), Err(name::TARGET_STENCIL_STORAGE_CHANGED));
+            assert_eq!(images.surfaces[&DEPTH_BASE].stencil_tiled, before.0 && !before.1);
+            assert_eq!(images.depth_target(&mut io, &old), Ok(first));
+            assert_eq!(rec.events.len(), recorded);
+        }
+    }
+
+    #[test]
+    fn depthslice_stencil_swizzle_change_does_not_reuse_equal_byte_ranges() {
+        // AMD AddrLib modes 24 and 27 (64KB_Z_X and 64KB_R_X) have different address patterns.
+        let old = depthslice_stencil_regs(false, false, 24);
+        let new = depthslice_stencil_regs(false, false, 27);
+        let range = |r: &Regs| stencil_bytes(&depth_target_spec(r).unwrap(), ctx_reg(r, 0x28044), STENCIL_BASE).unwrap();
+        let plane = range(&new);
+        assert_eq!(range(&old), plane);
+        let Some(_device) = device() else { return };
+        let arena = OneRun { base: 0, bytes: Vec::new(), save_holes: Vec::new() };
+        let mut rec = Rec::new();
+        let mut holes = HoleList::default();
+        let mut images = NativeImages::new();
+        images.depth_target(&mut Io { arena: &arena, rec: &mut rec, holes: &mut holes }, &old).unwrap();
+        let recorded = rec.events.len();
+        assert_eq!(images.depth_target(&mut Io { arena: &arena, rec: &mut rec, holes: &mut holes }, &new), Err(name::TARGET_STENCIL_LAYOUT_CHANGED));
+        assert_eq!(rec.events.len(), recorded);
+        assert_eq!(images.surfaces[&DEPTH_BASE].stencil_sw_mode, 24);
+
+        let mut fresh = NativeImages::new();
+        fresh.depth_target(&mut Io { arena: &arena, rec: &mut rec, holes: &mut holes }, &new).unwrap();
+        let e = &fresh.surfaces[&DEPTH_BASE];
+        assert_eq!((e.stencil, e.stencil_sw_mode), (Some((plane.base, plane.len)), 27));
+    }
+
     fn depth_spec(format: vk::Format, layers: u32, slice: u32, slice_count: u32) -> TargetSpec {
-        TargetSpec { base: DEPTH_BASE, format, width: SIDE, height: SIDE, layers, slice, slice_count, sw_mode: 24, compressed: true, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples: 1 }
+        TargetSpec {
+            base: DEPTH_BASE, format, width: SIDE, height: SIDE, layers, slice, slice_count, sw_mode: 24, compressed: true,
+            stencil: old::has_stencil(format), stencil_base: STENCIL_BASE, stencil_tiled: false, stencil_sw_mode: 24, samples: 1,
+        }
     }
 
     fn color_spec() -> TargetSpec {
@@ -613,7 +857,12 @@ mod fast_clear {
         draw: u32,
     }
 
-    fn bind(t: TargetSpec, made: Made, fills: &[(u64, u64, u32)], meta: Option<MetaBind>) -> Run {
+    fn bind(mut t: TargetSpec, made: Made, fills: &[(u64, u64, u32)], meta: Option<MetaBind>) -> Run {
+        if made == Made::Depth {
+            t.compressed = meta.is_some();
+            t.stencil_tiled = t.stencil && meta.as_ref().and_then(MetaBind::htile_layout).is_some_and(|h| !h.stencil_disabled);
+        }
+        let stencil = t.stencil.then(|| stencil_bytes(&t, t.stencil_sw_mode << 4, t.stencil_base).unwrap());
         let arena = OneRun { base: 0, bytes: Vec::new(), save_holes: Vec::new() };
         let mut holes = HoleList::default();
         let mut rec = Rec::new();
@@ -624,7 +873,7 @@ mod fast_clear {
         let before_bind = rec.events.len();
         let surface = {
             let mut io = Io { arena: &arena, rec: &mut rec, holes: &mut holes };
-            im.target(&mut io, t, made, meta, None)
+            im.target(&mut io, t, made, meta, stencil)
         };
         let after_bind = rec.events.len();
         let draw = rec.draw();

@@ -299,6 +299,7 @@ pub struct LevelMask {
     levels: u32,
     layers: u32,
     bits: Vec<bool>,
+    stencil: Option<Box<LevelMask>>,
 }
 
 impl LevelMask {
@@ -330,7 +331,28 @@ impl LevelMask {
                 }
             }
         }
-        LevelMask { levels, layers, bits }
+        LevelMask { levels, layers, bits, stencil: None }
+    }
+
+    /// Vulkan sparse memory requirements give the stencil aspect its own
+    /// blocks/tail when it is split. The shared entry keeps the primary mask.
+    pub fn of_planes(units: &[(Part, Residency)], layers: u32, levels: u32, fs: &FormatSparse, extra: &Aspects) -> LevelMask {
+        let mut mask = Self::of(units, layers, levels, fs);
+        if let Some(s) = &extra.stencil {
+            let stencil: Vec<_> = units.iter().filter_map(|&(part, resident)| {
+                match part {
+                    Part::Stencil(u) => Some((Part::Unit(u), resident)),
+                    Part::StencilTail(t) => Some((Part::Tail(t), resident)),
+                    _ => None,
+                }
+            }).collect();
+            mask.stencil = Some(Box::new(Self::of(&stencil, layers, levels, &s.fs)));
+        }
+        mask
+    }
+
+    pub fn stencil_mask(&self) -> &Self {
+        self.stencil.as_deref().unwrap_or(self)
     }
     /// Level `level` of layer `layer` holds memory (false past the image).
     pub fn resident(&self, layer: u32, level: u32) -> bool {

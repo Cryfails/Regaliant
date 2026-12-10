@@ -42,7 +42,7 @@
 use super::super::compute::{At, ComputeId, ComputeStore, CsBinding, DispatchPacket, DispatchSpecs, GuestRange, LaxProgram, Verdict};
 use super::super::reader::CommandCtx;
 use super::super::regs::Regs;
-use super::super::savefmt::SavedTexels;
+use super::super::savefmt::{SavedPlaneLayouts, SavedStencilLayout, SavedTexels};
 use crate::gpu::native_pass::direct::store_id::MrtClasses;
 use ash::vk;
 use std::collections::BTreeSet;
@@ -320,6 +320,16 @@ pub trait Arena {
     /// `fits` is asked of each, in the order the save lists them. Same rules as [`Arena::gpu_image`].
     fn gpu_image_where(&self, base: u64, fits: &dyn Fn(&SavedTexels) -> bool) -> Option<&SavedTexels> {
         self.gpu_image(base).filter(|t| fits(t))
+    }
+    /// The same records, together with each record's own stencil layout proof, if the producer recorded it.
+    fn gpu_image_stencil_where(&self, base: u64, fits: &dyn Fn(&SavedTexels, Option<SavedStencilLayout>) -> bool) -> Option<&SavedTexels> {
+        self.gpu_image_where(base, &|t| fits(t, None))
+    }
+    /// Visit each eligible saved record and its own proof. Live memory supplies none.
+    fn gpu_plane_records<'a>(&'a self, base: u64, visit: &mut dyn FnMut(&'a SavedTexels, SavedPlaneLayouts)) {
+        if let Some(texels) = self.gpu_image(base) {
+            visit(texels, SavedPlaneLayouts::default());
+        }
     }
     /// Whether a block-compressed texture may be made from saved uint texels of the same block size (`saved_block_fits`: the old
     /// core's transcoder views). True for an NFSAVE2 save, which holds no block-compressed record; an NFSAVE3 save records the
@@ -1744,6 +1754,9 @@ pub trait ImageStore {
         let _ = must;
         self.mark_written_levels(base, lo, hi, layers);
     }
+    fn mark_depth_cover(&mut self, base: u64, layers: (u32, u32), _aspects: vk::ImageAspectFlags, must: super::super::images::Must) {
+        self.mark_written_cover(base, 0, 0, layers, must);
+    }
     /// [`ImageStore::mark_written`] for the array layers `layers` (first, count) of the surface's base level: a target's
     /// slice range.
     fn mark_written_layers(&mut self, base: u64, layers: (u32, u32)) {
@@ -1828,8 +1841,16 @@ pub trait ImageStore {
         let _ = base;
         Vec::new()
     }
-    /// Whether the depth (and stencil) target the DB registers name is already made and kept for this frame, so binding
-    /// it again needs no new image (the default says yes: a store that plans nothing has nothing to plan).
+    fn depth_start_holes(&self, base: u64, _layers: (u32, u32), _stencil: bool) -> Vec<Hole> {
+        self.start_holes(base)
+    }
+
+    /// Whether a running group's image generation or owed bytes require a rebind.
+    fn group_refill_owed(&self, uses: &[RefillUse], _depth: Option<Surface>) -> bool {
+        self.refill_owed(uses)
+    }
+
+    /// Whether the DB attachment is already bound with the requested layout.
     fn depth_planned(&self, regs: &Regs) -> bool {
         let _ = regs;
         true

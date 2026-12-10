@@ -448,11 +448,11 @@ fn a_cpu_blank_flip_is_counted_cpu_flip_blank() {
         }
     }
     let before = cpu_flip_counts().0;
-    let n = super::note_cpu_flip(&flip(-1, true, true), 1, || unreachable!());
+    let n = super::note_cpu_flip(&flip(-1, true, true), 1, || unreachable!(), |_| {});
     assert_eq!(n, Some("cpu_flip_blank"));
     assert!(cpu_flip_counts().0 > before);
     // A GPU flip with no buffer is not counted and does not ask for the native state.
-    assert_eq!(super::note_cpu_flip(&flip(-1, true, false), 2, || unreachable!()), None);
+    assert_eq!(super::note_cpu_flip(&flip(-1, true, false), 2, || unreachable!(), |_| {}), None);
 }
 
 #[test]
@@ -463,10 +463,10 @@ fn a_cpu_flip_with_a_buffer_is_counted_cpu_flip_not_presented_in_a_native_boot()
         assert_eq!(pace::cpu_flip_name(index, true, false), None);
     }
     let before = cpu_flip_counts().1;
-    assert_eq!(super::note_cpu_flip(&flip(2, true, true), 3, || true), Some("cpu_flip_not_presented"));
+    assert_eq!(super::note_cpu_flip(&flip(2, true, true), 3, || true, |_| {}), Some("cpu_flip_not_presented"));
     assert!(cpu_flip_counts().1 > before);
-    assert_eq!(super::note_cpu_flip(&flip(2, true, true), 4, || false), None);
-    assert_eq!(super::note_cpu_flip(&flip(2, true, false), 5, || unreachable!()), None);
+    assert_eq!(super::note_cpu_flip(&flip(2, true, true), 4, || false, |_| {}), None);
+    assert_eq!(super::note_cpu_flip(&flip(2, true, false), 5, || unreachable!(), |_| {}), None);
 }
 
 #[test]

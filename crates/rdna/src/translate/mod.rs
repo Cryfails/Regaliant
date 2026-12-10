@@ -70,6 +70,7 @@ pub mod floatmode;
 pub mod fmtplan;
 pub mod gs;
 mod mem;
+pub mod lodfeed;
 /// The merged wave info (s3) the NGG vertex stage starts with (`mem::stage_inputs`): the native cover proof reads the program's EXEC set-up from it.
 pub use mem::NGG_WAVE_INFO;
 pub mod native;
@@ -884,6 +885,13 @@ pub struct Spec {
     /// and the OMOD, CLAMP and MODE rules follow it. None: no mode (the old core's translations, tests): the module declares none. Part of
     /// the spec's words and hash only when set.
     pub float_mode: Option<floatmode::FloatMode>,
+    /// The program's own VGPR allocation under each granule reading (`vgprs::Allocation::of_field` of the VGPRS field [5:0] of its stage's
+    /// RSRC1 and `wave64`). Only the M0-relative VGPR accesses (`v_movrels_b32` and the other relative forms) read it: the index is range
+    /// checked against the allocation (`Allocation::exact`), an index at or past it reads VGPR0 or drops the write (RDNA2 ISA 3.6.1), and
+    /// a program whose allocation the two readings tell apart is refused `vgprs::READING_UNPROVEN`. Any other program translates to
+    /// the same module whatever it holds. None: no allocation (the old core's translations, tests): the relative index wraps at 256 as
+    /// it always did. Part of the spec's words and hash only when set.
+    pub vgprs: Option<crate::vgprs::Allocation>,
 }
 
 /// The guest page table of GPU-resolved chains (`Spec::gpu_loads`,
@@ -1066,6 +1074,10 @@ impl std::hash::Hash for Spec {
             0x464C_4D44u32.hash(state);
             fm.hash(state);
         }
+        if let Some(a) = self.vgprs {
+            0x5647_5052u32.hash(state);
+            a.hash(state);
+        }
         if let Some((t, tag)) = self.outlier {
             0x4F55_544Cu32.hash(state);
             t.hash(state);
@@ -1192,9 +1204,19 @@ pub const LOD_STATS_DWORDS: u32 = 256 + 256 * LOD_COUNT_SLOTS;
 /// LOD information of a sampled image, filled from its T# when binding
 /// (resource info dword 0 of an image; one dword per entry of an image
 /// table from [`lod_info_offset`]): counting enabled (T# word 5 bit 25,
-/// LOD_HDW_CNT_EN) in bit 31, the T#'s base level in bits 8..11, the
-/// counter bank (word 6 bits 0..7) in bits 0..7.
+/// LOD_HDW_CNT_EN) in bit 31, the counter bank (word 6 bits 0..7) in
+/// bits 0..7. The old layout (`!Spec::bindless`) holds the T#'s base level
+/// in bits 8..11; the fixed layout's feedback (`lodfeed::info_word`) holds
+/// the view's level count minus one there and its minimum LOD in bits 12..23.
 pub const LOD_INFO_ENABLED: u32 = 1 << 31;
+
+/// Dword offset of the device address (low, high dword; 0: none) of the frame's LOD feedback buffer in the SGPR data of a fixed-layout
+/// stage translated with `Spec::lod_stats` (`lodfeed`): the dword after the stage's clip control or presence word, which sits at
+/// [`sgpr_data_dwords_bindless`] (a compute stage has none of them and leaves that dword unused). Put after them so that the offsets of every
+/// program that carries no feedback stay where they were (the stored translations' keys and layouts are unchanged).
+pub fn lod_feed_offset(plan: &Plan) -> u32 {
+    sgpr_data_dwords_bindless(plan) + 1
+}
 
 /// Probe register flags (see `Spec::probe`).
 pub const PROBE_SGPR: u32 = 1 << 12;
@@ -4088,9 +4110,6 @@ pub fn translate_for_subgroup(code: &[Inst], plan: &Plan, spec: &Spec, subgroup_
         if spec.dump.is_some() && matches!(spec.stage, Stage::Compute | Stage::Vertex) || spec.outlier.is_some() && matches!(spec.stage, Stage::Vertex) {
             return own("debug");
         }
-        if spec.lod_stats && code.iter().any(|i| i.name().is_some_and(|n| n.starts_with("image_sample"))) {
-            return own("lod_stats");
-        }
         #[cfg(feature = "loop-watchdog")]
         if code.iter().any(|i| i.branch_target().is_some_and(|t| t <= i.pc)) {
             return own("watchdog");
@@ -6101,6 +6120,7 @@ impl Spec {
             lane_identity,
             vertex_input_limit,
             float_mode,
+            vgprs,
         } = self;
         let flags = [
             *wave64,
@@ -6213,6 +6233,9 @@ impl Spec {
         }
         if let Some(fm) = float_mode {
             w.push(format!("m{:x}", fm.word()));
+        }
+        if let Some(a) = vgprs {
+            w.push(format!("g{}.{}", a.small, a.large));
         }
         w.join(" ")
     }
@@ -6376,6 +6399,12 @@ impl Spec {
             float_mode = Some(floatmode::FloatMode::from_word(u32::from_str_radix(w, 16).ok()?)?);
             rest = t.next();
         }
+        let mut vgprs = None;
+        if let Some(w) = rest.and_then(|w| w.strip_prefix('g')) {
+            let (small, large) = w.split_once('.')?;
+            vgprs = Some(crate::vgprs::Allocation { small: small.parse().ok()?, large: large.parse().ok()? });
+            rest = t.next();
+        }
         if rest.is_some() {
             return None;
         }
@@ -6438,6 +6467,7 @@ impl Spec {
             lane_identity: f(35),
             vertex_input_limit,
             float_mode,
+            vgprs,
         })
     }
 }
@@ -7073,6 +7103,7 @@ mod tests {
             lane_identity: false,
             vertex_input_limit: None,
             float_mode: None,
+            vgprs: None,
         }
     }
 

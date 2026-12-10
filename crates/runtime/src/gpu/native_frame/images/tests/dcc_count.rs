@@ -90,8 +90,13 @@ pub(super) struct Counts {
     pub refused_dispatches: u64,
     /// Of those, the draws that are a same group candidate.
     pub refused_in_group: u64,
-    /// Per refused surface: (base, bytes, refused uses).
-    pub per_surface: BTreeMap<u64, (u64, u64)>,
+    /// The commands that would be refused if every compressed surface already existed when the frame began (a frame after the first of a run:
+    /// a write before the surface's first use of the frame marks the surface the earlier frame made): draws, dispatches.
+    pub live_draws: u64,
+    pub live_dispatches: u64,
+    /// Per compressed surface: (bytes, uses, writes meeting it, earliest and latest such write's time or u64::MAX, first use time, refused uses,
+    /// refused uses if the surface existed before the frame).
+    pub per_surface: BTreeMap<u64, (u64, u64, u64, u64, u64, u64, u64, u64)>,
 }
 
 /// The counts of one frame's commands, uses and writes (pure).
@@ -106,7 +111,7 @@ pub(super) fn count(cmds: &[Cmd], uses: &[Use], writes: &[Write]) -> Counts {
     }
     let compressed: BTreeSet<u64> = uses.iter().filter(|u| u.compressed).map(|u| u.base).collect();
     c.compressed_surfaces = compressed.len() as u64;
-    let (mut refused, mut in_group): (HashSet<usize>, HashSet<usize>) = (HashSet::new(), HashSet::new());
+    let (mut refused, mut in_group, mut live): (HashSet<usize>, HashSet<usize>, HashSet<usize>) = (HashSet::new(), HashSet::new(), HashSet::new());
     for &base in &compressed {
         let mine: Vec<&Use> = uses.iter().filter(|u| u.base == base).collect();
         c.uses += mine.len() as u64;
@@ -128,9 +133,14 @@ pub(super) fn count(cmds: &[Cmd], uses: &[Use], writes: &[Write]) -> Counts {
         }
         let mut sorted = mine.clone();
         sorted.sort_by_key(|u| u.cmd);
-        let mut hits = 0u64;
+        let (mut hits, mut live_hits) = (0u64, 0u64);
+        let earliest = meeting.iter().map(|w| w.time).min().unwrap_or(u64::MAX);
         for (k, u) in sorted.iter().enumerate() {
             let t = use_time(u.cmd);
+            if earliest < t {
+                live_hits += 1;
+                live.insert(u.cmd);
+            }
             if k == 0 || !after.iter().any(|w| w.time < t) {
                 continue;
             }
@@ -147,13 +157,14 @@ pub(super) fn count(cmds: &[Cmd], uses: &[Use], writes: &[Write]) -> Counts {
                 in_group.insert(u.cmd);
             }
         }
-        if hits > 0 {
-            c.per_surface.insert(base, (len, hits));
-        }
+        let latest = meeting.iter().map(|w| w.time).max().unwrap_or(u64::MAX);
+        c.per_surface.insert(base, (len, sorted.len() as u64, meeting.len() as u64, earliest, latest, first, hits, live_hits));
     }
     c.refused_draws = refused.iter().filter(|&&i| !cmds[i].dispatch).count() as u64;
     c.refused_dispatches = refused.iter().filter(|&&i| cmds[i].dispatch).count() as u64;
     c.refused_in_group = in_group.len() as u64;
+    c.live_draws = live.iter().filter(|&&i| !cmds[i].dispatch).count() as u64;
+    c.live_dispatches = live.iter().filter(|&&i| cmds[i].dispatch).count() as u64;
     c
 }
 
@@ -408,7 +419,7 @@ fn scan_frame(dir: &Path, frame: usize) -> Result<String, String> {
     let c = count(&walk.cmds, &walk.uses, &w);
     let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let mut out = format!(
-        "{name}\t{frame}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+        "{name}\t{frame}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
         c.draws,
         c.dispatches,
         c.compressed_surfaces,
@@ -421,10 +432,13 @@ fn scan_frame(dir: &Path, frame: usize) -> Result<String, String> {
         c.refused_draws,
         c.refused_dispatches,
         c.refused_in_group,
+        c.live_draws,
+        c.live_dispatches,
         walk.unplaced
     );
-    for (base, (len, hits)) in &c.per_surface {
-        out.push_str(&format!("#surface\t{name}\t{frame}\t{base:#x}\t{len:#x}\t{hits}\n"));
+    for (base, (len, uses, writes, first_w, last_w, first_use, hits, live_hits)) in &c.per_surface {
+        let t = |v: &u64| if *v == u64::MAX { "-".to_string() } else { v.to_string() };
+        out.push_str(&format!("#surface\t{name}\t{frame}\t{base:#x}\t{len:#x}\t{uses}\t{writes}\t{}\t{}\t{first_use}\t{hits}\t{live_hits}\n", t(first_w), t(last_w)));
     }
     Ok(out)
 }
@@ -476,6 +490,10 @@ mod unit {
             let c = count(&cmds, &uses, &w);
             assert_eq!((c.refused_draws, c.refused_dispatches, c.refused_in_group, c.surfaces_written_after), (0, 0, 0, 0), "{w:?}");
         }
+        // A frame after the first of a run: the surface existed, so the write before its first use marked it and all three uses are refused.
+        let c = count(&cmds, &uses, &[Write { time: 0, base: S, len: 4, shader: false }]);
+        assert_eq!((c.live_draws, c.live_dispatches, c.surfaces_written_before_only), (3, 0, 1));
+        assert_eq!(count(&cmds, &uses, &[]).live_draws, 0);
     }
 
     #[test]

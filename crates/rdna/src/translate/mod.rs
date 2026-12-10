@@ -75,6 +75,8 @@ mod mem;
 pub mod lodfeed;
 /// The merged wave info (s3) the NGG vertex stage starts with (`mem::stage_inputs`): the native cover proof reads the program's EXEC set-up from it.
 pub use mem::NGG_WAVE_INFO;
+#[cfg(any(test, feature = "swz-marks-unrolled"))]
+pub use mem::set_swz_marks_unrolled;
 pub mod native;
 pub mod semantic;
 mod waveor;
@@ -3351,6 +3353,34 @@ impl<'a> T<'a> {
         e(self.b.begin_block(Some(body)))?;
         f(self)?;
         ok(self.b.branch(merge))?;
+        e(self.b.begin_block(Some(merge)))?;
+        Ok(())
+    }
+
+    /// Emits `f` once for each `k` in `0..n` (`n` a constant of at least 2) as one structured loop (SPIR-V 2.11 "Structured Control Flow":
+    /// a header with the OpLoopMerge, the body, the continue block with the back edge, the merge block; `LoopControl::DontUnroll`, so a
+    /// driver keeps one body), `k` a u32 in the header's phi. The trip count is a constant, so every invocation that reaches the loop
+    /// runs the same `n` iterations in step (the subgroup operations of the body see the same active lanes at iteration `k` as the body
+    /// `k` of `n` straight copies would).
+    pub fn counted_loop(&mut self, n: u32, f: &mut dyn FnMut(&mut T, Word) -> R<()>) -> R<()> {
+        let (u, bt) = (self.t.u32, self.t.bool_);
+        let (f_ix, b_ix) = (self.b.selected_function().ok_or("no function")?, self.b.selected_block().ok_or("no block being emitted")?);
+        let entry = self.b.module_ref().functions[f_ix].blocks[b_ix].label.as_ref().and_then(|l| l.result_id).ok_or("the block being emitted has no label")?;
+        let (head, body, cont, merge) = (self.b.id(), self.b.id(), self.b.id(), self.b.id());
+        let (k, next) = (self.b.id(), self.b.id());
+        ok(self.b.branch(head))?;
+        e(self.b.begin_block(Some(head)))?;
+        let (z, one, kn) = (self.u(0), self.u(1), self.u(n));
+        e(self.b.phi(u, Some(k), [(z, entry), (next, cont)]))?;
+        let more = e(self.b.u_less_than(bt, None, k, kn))?;
+        ok(self.b.loop_merge(merge, cont, spirv::LoopControl::DONT_UNROLL, []))?;
+        ok(self.b.branch_conditional(more, body, merge, []))?;
+        e(self.b.begin_block(Some(body)))?;
+        f(self, k)?;
+        ok(self.b.branch(cont))?;
+        e(self.b.begin_block(Some(cont)))?;
+        e(self.b.i_add(u, Some(next), k, one))?;
+        ok(self.b.branch(head))?;
         e(self.b.begin_block(Some(merge)))?;
         Ok(())
     }

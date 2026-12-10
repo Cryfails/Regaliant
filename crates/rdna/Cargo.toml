@@ -10,6 +10,8 @@ rust-version.workspace = true
 # Test builds only: loops get the instruction-count cap and the record binding (translate::LOOP_LIMIT).
 # Default builds translate every loop as the game wrote it.
 loop-watchdog = []
+# Test builds only: `translate::set_swz_marks_unrolled` can ask for the swizzled marks as one body per dword (the form before the counted loop).
+swz-marks-unrolled = []
 
 [dependencies]
 rspirv = "0.13"

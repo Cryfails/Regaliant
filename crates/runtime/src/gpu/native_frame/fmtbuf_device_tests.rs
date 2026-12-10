@@ -829,6 +829,11 @@ impl SwzCase {
 
 /// The program of a case: the swizzled access on resource s[0:3] and the plain buffer on s[4:7] (the lane's `dwords` dwords at `v0 * 16`).
 fn swz_program(op: SwzOp, case: &SwzCase) -> Prog {
+    swz_program_with(op, case, &|_| {}).0
+}
+
+/// `swz_program` with `edit` applied to the spec, and the translation's bindings.
+fn swz_program_with(op: SwzOp, case: &SwzCase, edit: &dyn Fn(&mut Spec)) -> (Prog, Vec<tr::Binding>) {
     let n = case.dwords;
     let name = |what: &str| match n {
         1 => format!("buffer_{what}_dword"),
@@ -869,10 +874,11 @@ fn swz_program(op: SwzOp, case: &SwzCase) -> Prog {
     .expect("the swizzled resource");
     let plain = 1 - swz;
     let resources = plan.resources.iter().map(|_| ResSpec::Buffer { format: 0, dst_sel: 0 }).collect();
-    let spec = base_spec(false, resources);
+    let mut spec = base_spec(false, resources);
+    edit(&mut spec);
     let out = tr::translate(&code, &plan, &spec).expect("the program translates");
     assert!(out.warnings.is_empty(), "{:?}", out.warnings);
-    Prog { spirv: out.spirv, plan, fmt: swz, plain }
+    (Prog { spirv: out.spirv, plan, fmt: swz, plain }, out.bindings)
 }
 
 fn op_of(name: &str) -> u32 {
@@ -1214,4 +1220,189 @@ fn two_attrs_against_cpu(c: &gvk::Ctx, l: &Limits, case: Case, limit: Option<u32
         }
     }
     Ok(())
+}
+
+// --- the written-bit marks of a swizzled store (`rdna::translate::mem::mark_dwords`: one counted loop per store) ---
+//
+// RDNA 2 ISA 8.1.5 (swizzled buffer addressing) names the byte each dword of an access is stored at; the map of written bits
+// (`Spec::write_marks`) has one bit per dword of the binding's range, so the bits a store sets are the dwords at those bytes (`SwzCase::byte`),
+// whatever form the translation marks them in. The test runs the translated store on the card in both forms (the loop, and in a test build the
+// one body per dword of before) and compares each map with the one the formula names, and the two maps with each other.
+
+/// A zeroed buffer's `words` u32 words as bits.
+fn map_words(b: &Buf, words: usize) -> Vec<u32> {
+    b.read()[..words * 4].chunks(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect()
+}
+
+/// One dispatch of 32 lanes of the marked store program of `case` (the per-program descriptor set: the SGPR data and the written-bit map; no
+/// bindless table), over `data` at `BASE`: returns the map's first `MAP_WORDS` words and the data buffer's bytes after the run.
+fn run_marked(c: &gvk::Ctx, case: SwzCase, unrolled: bool) -> Result<(Vec<u32>, Vec<u8>, u64), &'static str> {
+    const BASE: u64 = 16;
+    const MAP_WORDS: usize = 64;
+    rdna::translate::set_swz_marks_unrolled(unrolled);
+    let (prog, bindings) = swz_program_with(SwzOp::Store, &case, &|s| {
+        s.bindless = false;
+        s.write_marks = true;
+        // (The page list lies past the first gigabyte of the map: the touch of pages is left out, the bits are what this test reads.)
+        s.marks_untouched = true;
+    });
+    rdna::translate::set_swz_marks_unrolled(false);
+    let v = case.vsharp();
+    let reach = fmtbuf::SwzUse::of(&prog.plan.resources[prog.fmt]).reach;
+    let data_len = 8192usize;
+    let range = if fmtbuf::swizzled(&v) {
+        match fmtbuf::swizzled_bytes(&v, reach, 32)? {
+            Some(n) => n,
+            None => data_len as u64 - BASE,
+        }
+    } else {
+        v.extent()
+    };
+    assert!(range + BASE <= data_len as u64, "{case:?}: the bound {range} is more than the test buffer holds");
+    let data = Buf::new(data_len);
+    data.write(&pattern(data_len, 0x51D3_77A1 ^ u64::from(case.stride) << 8 ^ u64::from(case.is_code)));
+    let plain = Buf::new(32 * 16);
+    let lanes: Vec<u8> = (0..32u32).flat_map(|l| [l * 4 + 1, l * 4 + 2, l * 4 + 3, l * 4 + 4]).flat_map(|w| w.to_le_bytes()).collect();
+    plain.write(&lanes);
+    let map = Buf::new(MAP_WORDS * 4);
+    let plan = &prog.plan;
+    let dwords = tr::sgpr_data_dwords(plan) as usize + 64;
+    let mut d = vec![0u32; dwords];
+    d[8] = case.soff.unwrap_or(0);
+    let zero = Buf::new(4096);
+    let ri = |res: usize| (tr::res_info_offset(plan) + tr::RES_INFO_DWORDS * res as u32) as usize;
+    d[ri(prog.fmt)..ri(prog.fmt) + 4].copy_from_slice(&[0, case.stride, range as u32, v.index_limit()]);
+    d[ri(prog.plain)..ri(prog.plain) + 4].copy_from_slice(&[0, 16, 0, u32::MAX]);
+    let ai = tr::addr_info_offset(plan) as usize;
+    d[ai] = zero.addr as u32;
+    d[ai + 1] = (zero.addr >> 32) as u32;
+    let entry = |res: usize| ai + tr::ADDR_HEADER_DWORDS as usize + tr::ADDR_INFO_DWORDS as usize * res;
+    let (fa, pa) = (data.addr + BASE, plain.addr);
+    // (Dword 3 of an entry: the resource's first map word, 0 here; u32::MAX would be a binding that is not marked.)
+    d[entry(prog.fmt)..entry(prog.fmt) + 5].copy_from_slice(&[fa as u32, (fa >> 32) as u32, range as u32, 0, fmtbuf::swizzle_kind(&v)]);
+    d[entry(prog.plain)..entry(prog.plain) + 5].copy_from_slice(&[pa as u32, (pa >> 32) as u32, plain.size as u32, u32::MAX, 0]);
+    let sgpr = Buf::new(dwords * 4);
+    sgpr.write(&d.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>());
+    // The ring the translation may report holes in (zeroed: no lane of the program names one) and its push constants.
+    let ring = Buf::new(1 << 16);
+    let mut push = [0u8; 64];
+    push[16..24].copy_from_slice(&ring.addr.to_le_bytes());
+    // (A buffer read through its device address has no descriptor: `BindingKind::Address`.)
+    let slots: Vec<(u32, vk::Buffer)> = bindings
+        .iter()
+        .filter(|b| !matches!(b.kind, tr::BindingKind::Address(_)))
+        .map(|b| match b.kind {
+            tr::BindingKind::SgprData => (b.binding, sgpr.buf),
+            tr::BindingKind::Marks => (b.binding, map.buf),
+            ref other => panic!("a binding the test does not serve: {other:?}"),
+        })
+        .collect();
+    unsafe {
+        let module = c.device.work_shader_module(&vk::ShaderModuleCreateInfo::default().code(&prog.spirv), None, Site::Test).expect("shader module");
+        let dsl: Vec<vk::DescriptorSetLayoutBinding> = slots
+            .iter()
+            .map(|(b, _)| vk::DescriptorSetLayoutBinding::default().binding(*b).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE))
+            .collect();
+        let set_layout = c.device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&dsl), None).expect("set layout");
+        let sizes = [vk::DescriptorPoolSize::default().ty(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(slots.len() as u32)];
+        let dpool = c.device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes), None).expect("descriptor pool");
+        let layouts = [set_layout];
+        let set = c.device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(dpool).set_layouts(&layouts)).expect("set")[0];
+        let infos: Vec<[vk::DescriptorBufferInfo; 1]> = slots.iter().map(|(_, b)| [vk::DescriptorBufferInfo::default().buffer(*b).range(vk::WHOLE_SIZE)]).collect();
+        let writes: Vec<vk::WriteDescriptorSet> = slots
+            .iter()
+            .zip(&infos)
+            .map(|((b, _), i)| vk::WriteDescriptorSet::default().dst_set(set).dst_binding(*b).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(i))
+            .collect();
+        c.device.update_descriptor_sets(&writes, &[]);
+        let push_range = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).offset(0).size(64)];
+        let layout = c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts).push_constant_ranges(&push_range), None).expect("pipeline layout");
+        let mut sg = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(32);
+        let mut stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
+        if c.wants_subgroup32(vk::ShaderStageFlags::COMPUTE) {
+            stage = stage.push_next(&mut sg);
+        }
+        let info = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
+        let pipe = c.device.work_compute_pipelines(vk::PipelineCache::null(), &[info], None, Site::Test).map_err(|(_, e)| e).expect("compute pipeline")[0];
+        let pool = c.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family), None).expect("pool");
+        let cb = c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).expect("cb")[0];
+        c.device.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).expect("begin");
+        c.device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe);
+        c.device.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, layout, 0, &[set], &[]);
+        c.device.cmd_push_constants(cb, layout, vk::ShaderStageFlags::COMPUTE, 0, &push);
+        c.device.cmd_dispatch(cb, 1, 1, 1);
+        let barrier = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ);
+        c.device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[barrier], &[], &[]);
+        c.device.end_command_buffer(cb).expect("end");
+        let cbs = [cb];
+        let queue = c.queue.lock();
+        c.device.queue_submit(*queue, &[vk::SubmitInfo::default().command_buffers(&cbs)], vk::Fence::null()).expect("submit");
+        c.device.queue_wait_idle(*queue).expect("wait");
+        drop(queue);
+        c.device.destroy_command_pool(pool, None);
+        c.device.destroy_pipeline(pipe, None);
+        c.device.destroy_pipeline_layout(layout, None);
+        c.device.destroy_descriptor_pool(dpool, None);
+        c.device.destroy_descriptor_set_layout(set_layout, None);
+        c.device.destroy_shader_module(module, None);
+    }
+    Ok((map_words(&map, MAP_WORDS), data.read(), range))
+}
+
+/// The map the ISA's formula names for a store of `case`: bit `byte / 4` of the binding for every dword a lane stores inside the bound.
+fn marks_expected(case: &SwzCase, range: u64) -> Vec<u32> {
+    let mut map = vec![0u32; 64];
+    for lane in 0..32u32 {
+        for j in 0..case.dwords {
+            let Some(p) = case.byte(lane, j).filter(|p| *p + 4 <= range) else { continue };
+            let bit = (p / 4) as usize;
+            map[bit / 32] |= 1 << (bit % 32);
+        }
+    }
+    map
+}
+
+/// The marks a swizzled store sets: the loop form and the one body per dword of before set the same bits, the bits the ISA's swizzled formula
+/// names (RDNA 2 ISA 8.1.5), for each index stride, 2, 3 and 4 dwords, ADD_TID, an SGPR and a constant offset, lanes past NumRecords, and a linear
+/// V# (the plain lane's body). Run on the lane's cycle (`--ignored`), the device holds the machine.
+#[test]
+#[ignore = "device test: runs the translated store on the card"]
+fn the_marks_of_a_swizzled_store_are_the_same_in_the_counted_loop_as_in_one_body_per_dword() {
+    let _g = crate::mem::test_state::DEVICE.lock();
+    if let Err(e) = gvk::init() {
+        eprintln!("swizzled marks device test skipped: no Vulkan device ({e})");
+        return;
+    }
+    let c = gvk::ctx();
+    let mut cases = Vec::new();
+    for is_code in 0..4 {
+        for dwords in [2, 3, 4] {
+            cases.push(SwzCase::new(16, 64, is_code, true, false, 1).access(dwords, 0, 0, None));
+        }
+        cases.push(SwzCase::new(16, 64, is_code, true, true, 1).access(4, 0, 0, None));
+        cases.push(SwzCase::new(48, 64, is_code, true, false, 0).access(3, 0, 8, Some(64)));
+        cases.push(SwzCase::new(16, 24, is_code, true, false, 1).access(4, 0, 0, None));
+    }
+    cases.push(SwzCase::new(16, 20, 0, false, false, 0).access(4, 0, 0, None));
+    cases.push(SwzCase::new(16, 20, 0, false, false, 0).access(2, 0, 0, None));
+    let (mut ran, mut bits) = (0, 0u32);
+    for case in cases {
+        let (looped, range) = match run_marked(c, case, false) {
+            Ok((m, d, r)) => ((m, d), r),
+            Err(why) => {
+                eprintln!("{case:?}: refused by name: {why}");
+                continue;
+            }
+        };
+        let (copies, _) = (run_marked(c, case, true).map(|(m, d, _)| (m, d)).expect("the same case is served in both forms"), 0);
+        let want = marks_expected(&case, range);
+        assert_eq!(looped.0, want, "{case:?}: the loop form's map is the ISA formula's");
+        assert_eq!(copies.0, want, "{case:?}: the form before's map is the ISA formula's");
+        assert_eq!(looped.0, copies.0, "{case:?}: the two forms' maps are bit for bit the same");
+        assert_eq!(looped.1, copies.1, "{case:?}: the two forms store the same bytes");
+        bits += want.iter().map(|w| w.count_ones()).sum::<u32>();
+        ran += 1;
+    }
+    eprintln!("swizzled marks device cases: {ran} run in both forms, {bits} bits set in all");
+    assert!(ran >= 20 && bits > 0, "too few cases ran: {ran}");
 }

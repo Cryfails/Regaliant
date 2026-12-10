@@ -1168,6 +1168,20 @@ pub static AB_STRETCH: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8
 /// `DS_NATIVE_SLOW_GPU_MIB` (16) MiB of a scratch buffer of its own, the gather waiting for it.
 pub static AB_SLOW_GPU: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
+/// `native set cpjoin 0|1` (on by default, `DS_NATIVE_CP_JOIN=0` off): CP writes in a row that
+/// overlap none of each other, the first recorded right after a full barrier, share the full
+/// barrier after them (`Exec::write`). +1.0% at the save's place (cj3 -083222, the GPU 0.35 ms a
+/// flip lighter), the same at window 2's spot (cj2 -082109, its first form), NATIVE-FINDINGS.md
+/// 2026-12-10 (its first form's picture fault in NATIVE-TRIED.md).
+pub static AB_CP_JOIN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+/// The CP writes recorded before the barrier an earlier one asked for (`AB_CP_JOIN`), so far.
+pub static CP_JOINED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn cp_join_on() -> bool {
+    ab(&AB_CP_JOIN, || std::env::var("DS_NATIVE_CP_JOIN").ok().as_deref() != Some("0"))
+}
+
 /// A switch's state (`AB_*`), from the environment the first time.
 pub fn ab(v: &std::sync::atomic::AtomicU8, env: impl Fn() -> bool) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
@@ -1373,6 +1387,7 @@ struct LaneOpen {
     dirty_light: bool,
     dirty_site: u32,
     marks_open: Vec<(u64, u64)>,
+    cp_open: Vec<(u64, u64)>,
     segs: Vec<Seg>,
     cb_slot: Option<u32>,
 }
@@ -1917,6 +1932,10 @@ pub struct Exec {
     dirty_site: u32,
     /// Guest ranges written by buffer markers since the last full barrier (`write_marker`).
     marks_open: Vec<(u64, u64)>,
+    /// The guest ranges of the CP writes recorded since the last barrier while only CP writes
+    /// asked for the full barrier due (`write`, `cp_join_on`; any other ask empties it): a CP
+    /// write overlapping none of them is recorded before that barrier, which serves them all.
+    cp_open: Vec<(u64, u64)>,
     /// The barrier after uploads waits for their copies only (`DS_NATIVE_EXEC_LIGHT_UPLOADS=0`:
     /// a full barrier, as before 2026-11-28).
     pub light_uploads: bool,
@@ -2213,7 +2232,7 @@ impl Exec {
         let period = unsafe { gpu.instance.get_physical_device_properties(gpu.pdev) }.limits.timestamp_period as f64;
         let tq = unsafe { gpu.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2 * TQ_PAIRS), None) }.ok().map(|p| (p, period));
         let rc = defer::Recorder::new(gpu.device.clone(), gpu.cond.clone(), gpu.ckpt.clone(), gpu.marker.clone());
-        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, dirty_site: 0, marks_open: Vec::new(), light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), released_pins: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), img_binds: (Vec::new(), Vec::new()), bind_after_work: false, sparse_fmt: std::collections::HashMap::new(), sparse_why: std::collections::HashMap::new(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, slow_fill: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, flip_now: 0, sub_at: SubWhat::default(), sub_gn: 0, heavy: Vec::new(), gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new(), gq: 0, batch_spare: Vec::new(), draw_copies: Vec::new(), istretch: None, rec_ctx: None, rec: None, rec_failed: false, detour: false, segs: Vec::new(), lane: 0, lane_other: None, ring_base: 0, ring_size: ring_bytes(), st_base: 0, st_size: staging_bytes(), l1_timeline: vk::Semaphore::null(), l1_value: 0, tl_done: [0; 2], idle_site: None, l1_in_flight: VecDeque::new(), waits: [None, None], waited_l1: 0, waited_sub: [0, 0], marked_since: [false, false], mdi_last_sig: 0, ring_vram, ring_dev, ring_copied: 0, ring_pending: Vec::new(), wbc: None, wbc_on: false, wbc_tag: 0, sub: None, join, bind_waited: [0, 0], rc, defer: false, label_next: None, spin: None, shared_sets: Default::default() })
+        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, dirty_site: 0, marks_open: Vec::new(), cp_open: Vec::new(), light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), released_pins: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), img_binds: (Vec::new(), Vec::new()), bind_after_work: false, sparse_fmt: std::collections::HashMap::new(), sparse_why: std::collections::HashMap::new(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, slow_fill: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, flip_now: 0, sub_at: SubWhat::default(), sub_gn: 0, heavy: Vec::new(), gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new(), gq: 0, batch_spare: Vec::new(), draw_copies: Vec::new(), istretch: None, rec_ctx: None, rec: None, rec_failed: false, detour: false, segs: Vec::new(), lane: 0, lane_other: None, ring_base: 0, ring_size: ring_bytes(), st_base: 0, st_size: staging_bytes(), l1_timeline: vk::Semaphore::null(), l1_value: 0, tl_done: [0; 2], idle_site: None, l1_in_flight: VecDeque::new(), waits: [None, None], waited_l1: 0, waited_sub: [0, 0], marked_since: [false, false], mdi_last_sig: 0, ring_vram, ring_dev, ring_copied: 0, ring_pending: Vec::new(), wbc: None, wbc_on: false, wbc_tag: 0, sub: None, join, bind_waited: [0, 0], rc, defer: false, label_next: None, spin: None, shared_sets: Default::default() })
     }
 
     /// The pipeline of a program for these group size, RSRC2 and wave size
@@ -2626,6 +2645,7 @@ impl Exec {
             dirty_light: std::mem::replace(&mut self.dirty_light, oo.dirty_light),
             dirty_site: std::mem::replace(&mut self.dirty_site, oo.dirty_site),
             marks_open: std::mem::replace(&mut self.marks_open, oo.marks_open),
+            cp_open: std::mem::replace(&mut self.cp_open, oo.cp_open),
             segs: std::mem::replace(&mut self.segs, oo.segs),
             cb_slot: std::mem::replace(&mut self.cb_slot, oo.cb_slot),
         };
@@ -2991,6 +3011,7 @@ impl Exec {
         }
         self.dirty = true;
         self.dirty_light = false;
+        self.cp_open.clear();
     }
 
     /// What is recorded next waits for the uploads' copies recorded before (a barrier from the
@@ -3006,6 +3027,7 @@ impl Exec {
             }
         }
         self.dirty = true;
+        self.cp_open.clear();
     }
 
     /// The barrier `need_light` asks for.
@@ -4811,10 +4833,34 @@ impl Exec {
         }
         self.mirror.claim(&self.gpu, guest, n)?;
         self.after_marks(guest, guest + n);
-        let cb = self.cb()?;
+        // (Joined: the full barrier due asked for by CP writes alone, none of them overlapping
+        // this one, the first of them recorded right after a barrier, the open command buffer
+        // there: recorded before that barrier, after all the work before them as before. Each CP
+        // write had its own full barrier, ~115 a flip back to back at the save's place, 0.46 ms
+        // of the GPU's time where it sets the pace (NATIVE-FINDINGS.md 2026-12-10). A run begun
+        // without a barrier before it, its later writes joined (run -082603), drew a torch's
+        // glow as a pink square in window 4: a later write had overtaken work before the run.)
+        let join = self.dirty
+            && !self.dirty_light
+            && self.cb.is_some()
+            && !self.cp_open.is_empty()
+            && !self.cp_open.iter().any(|&(x, y)| x < guest + n && guest < y)
+            && cp_join_on();
+        let mut open = if join { std::mem::take(&mut self.cp_open) } else { Vec::new() };
+        let was_due = self.dirty && !self.dirty_light;
+        let cb = if join { self.cb_mark()? } else { self.cb()? };
+        // (A run begins only right after a full barrier recorded for it.)
+        let after_barrier = join || (was_due && !self.dirty);
         let bytes: Vec<u8> = dwords.iter().flat_map(|d| d.to_le_bytes()).collect();
         unsafe { self.rc.cmd_update_buffer(cb, self.mirror.buffer, guest - self.mirror.base, &bytes) };
         self.need_full();
+        if after_barrier && open.len() < 64 {
+            open.push((guest, guest + n));
+            self.cp_open = open;
+        }
+        if join {
+            CP_JOINED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         self.stats.writes += 1;
         Ok(())
     }

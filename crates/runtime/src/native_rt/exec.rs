@@ -1769,6 +1769,7 @@ pub fn set_switch(name: &str, on: bool) -> Result<(), String> {
         "walkslab" => &AB_WALK_SLAB,
         "skipprogs" => &AB_SKIP_PROGS,
         "slowgpu" => &::native::exec::AB_SLOW_GPU,
+        "cpjoin" => &::native::exec::AB_CP_JOIN,
         "skiploads" => &AB_SKIP_LOADS,
         "skiptakes" => &AB_SKIP_TAKES,
         "nolock" => &AB_NOLOCK,
@@ -17394,6 +17395,10 @@ impl Run {
                             let ww = [super::shadow::WALK_WROTE[0].load(Ordering::Relaxed), super::shadow::WALK_WROTE[1].load(Ordering::Relaxed)];
                             if ww[0] > 0 {
                                 more += &format!(", the walk's own records so far {} chunks in {:.1} ms", ww[0], ww[1] as f64 / 1e6);
+                            }
+                            let cj = ::native::exec::CP_JOINED.load(Ordering::Relaxed);
+                            if cj > 0 {
+                                more += &format!(", CP writes joined so far {cj}");
                             }
                         }
                         if lo > 0 {

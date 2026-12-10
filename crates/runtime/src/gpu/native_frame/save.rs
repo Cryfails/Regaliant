@@ -1966,6 +1966,8 @@ pub fn frame_meta(a: &Analysis, flip: u64, extra_holes: &[(String, u64)]) -> Fra
         holes,
         gpu: Vec::new(),
         cpuw: None,
+        cpuh: None,
+        gpuw: None,
         cpuv: (!a.cpuv.is_empty()).then_some(a.cpuv.len() as u64),
         nonres: savefmt::merge_spans(a.nonresident.clone()),
         gimg: None,

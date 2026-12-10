@@ -51,6 +51,17 @@
 //!   log no longer reached back to `g0`), `prt.<i>.<k>=<index 0..=2> <base hex> <size hex>` (the partially-resident-texture
 //!   apertures the title set, `sceKernelSetPrtAperture`; set ones only) and `mapchg.<i>.<k>=<generation> <start hex> <end hex>` (the
 //!   mapping changes between the hold and the frame's end: data, not holes).
+//! - Hold pages and GPU write ranges (optional, no new format label; a save without the lines reads as before and the accessors return
+//!   None). `cpuh-<i>.pages`: the 4 KiB pages the CPU's write marks held at the hold that starts frame i, as the tool's reset take
+//!   there found them: the pages the CPU wrote (or another caller's take reset) between the tool's last take, after frame i-1 was
+//!   written (for frame 0: the whole lead frame), and the hold. Sorted, strictly increasing, little-endian u64 page addresses, as
+//!   `cpuw-<i>.pages`; `cpuw-<i>.pages` lists the pages written from the hold on, so a page in neither list was not written by the
+//!   CPU between the previous take and the frame's end. Written only when the list is complete (no failed query, no earlier
+//!   attempt at the hold). `meta.txt`: `frame.<i>.cpuh=cpuh-<i>.pages pages=<count>`.
+//!   `gpuw-<i>.ranges`: the guest byte ranges the frame's own GPU work declared it writes (the ranges the engine books as GPU writes
+//!   between the hold and the frame's end: a batch's declared writes and the write-backs of video-memory homes), little-endian records
+//!   {start u64, end u64} (half-open), sorted, disjoint and not touching (merged). `meta.txt`:
+//!   `frame.<i>.gpuw=gpuw-<i>.ranges ranges=<count> bytes=<sum of end - start>`.
 //! - `regs-<i>.bin` (NFSAVE2): each queue's register state at the frame's start (`RegSeed`, `encode_regs`).
 //! - `picture-<i>.png`: the old core's presented picture of frame i.
 //!
@@ -1045,6 +1056,147 @@ pub fn read_cls(dir: &Path, i: usize) -> Result<Vec<u8>, String> {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Hold pages and GPU write ranges (`cpuh-<i>.pages`, `gpuw-<i>.ranges`)
+// ---------------------------------------------------------------------------------------------
+
+/// One record of `gpuw-<i>.ranges`: start and end (half-open), little-endian u64.
+const GPUW_REC: usize = 16;
+
+/// The page addresses `pages` as a hold list: each rounded down to its 4 KiB page, sorted, distinct.
+pub fn normalise_pages(pages: &[u64]) -> Vec<u64> {
+    let mut v: Vec<u64> = pages.iter().map(|&p| p & !(CPUV_PAGE as u64 - 1)).collect();
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+/// `(start, length)` ranges as the half-open ranges `gpuw-<i>.ranges` holds: empty ones dropped, overlapping and touching ones merged,
+/// sorted; a range running past the address space ends at its top.
+pub fn merge_ranges(ranges: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut v: Vec<(u64, u64)> = ranges.iter().filter(|r| r.1 != 0).map(|&(a, n)| (a, a.saturating_add(n))).collect();
+    v.sort_unstable();
+    let mut out: Vec<(u64, u64)> = Vec::with_capacity(v.len());
+    for (s, e) in v {
+        match out.last_mut() {
+            Some(l) if s <= l.1 => l.1 = l.1.max(e),
+            _ => out.push((s, e)),
+        }
+    }
+    out
+}
+
+/// Writes `cpuh-<i>.pages` (`pages` from `normalise_pages`).
+pub fn write_cpuh_pages(dir: &Path, i: usize, pages: &[u64]) -> std::io::Result<()> {
+    let mut out = Vec::with_capacity(pages.len() * 8);
+    for p in pages {
+        out.extend_from_slice(&p.to_le_bytes());
+    }
+    std::fs::write(dir.join(format!("cpuh-{i}.pages")), out)
+}
+
+/// Reads `cpuh-<i>.pages`: a cut file, a page address that is not 4 KiB aligned and pages not strictly increasing are refused.
+pub fn read_cpuh_pages(dir: &Path, i: usize) -> Result<Vec<u64>, String> {
+    let path = dir.join(format!("cpuh-{i}.pages"));
+    let raw = super::file_host::load::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    decode_cpuh(&raw).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn decode_cpuh(raw: &[u8]) -> Result<Vec<u64>, String> {
+    if raw.len() % 8 != 0 {
+        return Err("truncated".into());
+    }
+    let v: Vec<u64> = raw.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+    if let Some(p) = v.iter().find(|&&p| p % CPUV_PAGE as u64 != 0) {
+        return Err(format!("page {p:x} is not 4 KiB aligned"));
+    }
+    if v.windows(2).any(|w| w[0] >= w[1]) {
+        return Err("pages are not strictly increasing".into());
+    }
+    Ok(v)
+}
+
+/// Writes `gpuw-<i>.ranges` (`ranges` from `merge_ranges`).
+pub fn write_gpuw_ranges(dir: &Path, i: usize, ranges: &[(u64, u64)]) -> std::io::Result<()> {
+    let mut out = Vec::with_capacity(ranges.len() * GPUW_REC);
+    for (s, e) in ranges {
+        out.extend_from_slice(&s.to_le_bytes());
+        out.extend_from_slice(&e.to_le_bytes());
+    }
+    std::fs::write(dir.join(format!("gpuw-{i}.ranges")), out)
+}
+
+/// Reads `gpuw-<i>.ranges`: a cut file, an empty range, and ranges unsorted, overlapping or touching (a writer merges them) are refused.
+pub fn read_gpuw_ranges(dir: &Path, i: usize) -> Result<Vec<(u64, u64)>, String> {
+    let path = dir.join(format!("gpuw-{i}.ranges"));
+    let raw = super::file_host::load::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    decode_gpuw(&raw).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn decode_gpuw(raw: &[u8]) -> Result<Vec<(u64, u64)>, String> {
+    if raw.len() % GPUW_REC != 0 {
+        return Err("truncated".into());
+    }
+    let mut out: Vec<(u64, u64)> = Vec::with_capacity(raw.len() / GPUW_REC);
+    for c in raw.chunks_exact(GPUW_REC) {
+        let (s, e) = (u64::from_le_bytes(c[0..8].try_into().unwrap()), u64::from_le_bytes(c[8..16].try_into().unwrap()));
+        if s >= e {
+            return Err(format!("range {s:x}..{e:x} is empty or reversed"));
+        }
+        if out.last().is_some_and(|p| p.1 >= s) {
+            return Err(format!("range {s:x}..{e:x} is not after the one before it (unsorted, overlapping or touching)"));
+        }
+        out.push((s, e));
+    }
+    Ok(out)
+}
+
+/// Parses the value of `frame.<i>.cpuh`: the page count.
+pub fn parse_cpuh(i: usize, v: &str) -> Result<u64, String> {
+    let bad = || format!("meta.txt: frame.{i}.cpuh={v:?} is not cpuh-<i>.pages pages=<count>");
+    let mut t = v.split_whitespace();
+    if t.next() != Some(&format!("cpuh-{i}.pages")) {
+        return Err(bad());
+    }
+    let n = t.next().and_then(|x| x.strip_prefix("pages=")).and_then(|n| n.parse::<u64>().ok()).ok_or_else(bad)?;
+    if t.next().is_some() {
+        return Err(bad());
+    }
+    Ok(n)
+}
+
+/// Parses the value of `frame.<i>.gpuw`: (range count, total bytes).
+pub fn parse_gpuw(i: usize, v: &str) -> Result<(u64, u64), String> {
+    let bad = || format!("meta.txt: frame.{i}.gpuw={v:?} is not gpuw-<i>.ranges ranges=<count> bytes=<total>");
+    let mut t = v.split_whitespace();
+    if t.next() != Some(&format!("gpuw-{i}.ranges")) {
+        return Err(bad());
+    }
+    let num = |tok: Option<&str>, key: &str| tok.and_then(|x| x.strip_prefix(key)).and_then(|n| n.parse::<u64>().ok());
+    let (n, bytes) = (num(t.next(), "ranges=").ok_or_else(bad)?, num(t.next(), "bytes=").ok_or_else(bad)?);
+    if t.next().is_some() {
+        return Err(bad());
+    }
+    Ok((n, bytes))
+}
+
+/// Checks the pages of `cpuh-<i>.pages` against the meta's count (`parse_cpuh`).
+pub fn check_cpuh(i: usize, pages: &[u64], meta_count: u64) -> Result<(), String> {
+    if pages.len() as u64 != meta_count {
+        return Err(format!("cpuh-{i}.pages holds {} pages, meta.txt says {meta_count}", pages.len()));
+    }
+    Ok(())
+}
+
+/// Checks the ranges of `gpuw-<i>.ranges` against the meta's count and byte total (`parse_gpuw`).
+pub fn check_gpuw(i: usize, ranges: &[(u64, u64)], meta: (u64, u64)) -> Result<(), String> {
+    let bytes: u64 = ranges.iter().map(|r| r.1 - r.0).fold(0u64, |a, b| a.saturating_add(b));
+    if ranges.len() as u64 != meta.0 || bytes != meta.1 {
+        return Err(format!("gpuw-{i}.ranges holds {} ranges and {bytes} bytes, meta.txt says {} and {}", ranges.len(), meta.0, meta.1));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
 // Registers at the frame's start (NFSAVE2)
 // ---------------------------------------------------------------------------------------------
 
@@ -1223,6 +1375,10 @@ pub struct FrameMeta {
     pub notes: Vec<(String, u64, String)>,
     /// The wait-release page versions written beside the frame (`cpur-<i>.bin`): (releases, versions). None: no file.
     pub cpur: Option<(u64, u64)>,
+    /// The pages the CPU's write marks held at the frame's hold (`cpuh-<i>.pages`): the count. None: no file.
+    pub cpuh: Option<u64>,
+    /// The guest ranges the frame's GPU work declared it writes (`gpuw-<i>.ranges`): (ranges, bytes). None: no file.
+    pub gpuw: Option<(u64, u64)>,
     /// The kernel map table written beside the frame (`maps-<i>.bin`, `cls-<i>.bin`). None: no files.
     pub maps: Option<MapsMeta>,
     /// The apertures the title had set at the hold (`prt.<i>.<k>=<index> <base hex> <size hex>`): (index 0..=2, base, size).
@@ -1248,6 +1404,12 @@ impl Meta {
             }
             if let Some((pages, failed)) = f.cpuw {
                 s.push_str(&format!("frame.{i}.cpuw=cpuw-{i}.pages pages={pages} failed_takes={failed}\n"));
+            }
+            if let Some(n) = f.cpuh {
+                s.push_str(&format!("frame.{i}.cpuh=cpuh-{i}.pages pages={n}\n"));
+            }
+            if let Some((n, bytes)) = f.gpuw {
+                s.push_str(&format!("frame.{i}.gpuw=gpuw-{i}.ranges ranges={n} bytes={bytes}\n"));
             }
             if let Some(n) = f.cpuv {
                 s.push_str(&format!("frame.{i}.cpuv=cpuv-{i}.bin versions={n}\n"));
@@ -1363,6 +1525,26 @@ impl SaveReader {
             None => Ok(None),
             Some(_) => read_cpuv(&self.dir, i).map(Some),
         }
+    }
+
+    /// Frame i's hold pages (`cpuh-<i>.pages`, sorted): None for a save with no `cpuh` line for the frame; a file the line names that is
+    /// missing, cut, unsorted, not page aligned or holds another count is an error, never an empty list.
+    pub fn cpu_hold_pages(&self, i: usize) -> Result<Option<Vec<u64>>, String> {
+        let Some(v) = self.meta.get(&format!("frame.{i}.cpuh")) else { return Ok(None) };
+        let n = parse_cpuh(i, v)?;
+        let pages = read_cpuh_pages(&self.dir, i)?;
+        check_cpuh(i, &pages, n)?;
+        Ok(Some(pages))
+    }
+
+    /// Frame i's GPU write ranges (`gpuw-<i>.ranges`, half-open, sorted, merged): None for a save with no `gpuw` line for the frame; a file
+    /// the line names that is missing, cut, unsorted, overlapping or holds another count or byte total is an error.
+    pub fn gpu_writes(&self, i: usize) -> Result<Option<Vec<(u64, u64)>>, String> {
+        let Some(v) = self.meta.get(&format!("frame.{i}.gpuw")) else { return Ok(None) };
+        let m = parse_gpuw(i, v)?;
+        let ranges = read_gpuw_ranges(&self.dir, i)?;
+        check_gpuw(i, &ranges, m)?;
+        Ok(Some(ranges))
     }
 
     /// Frame i's kernel map table (`maps-<i>.bin`): None for a save with no `maps` line for the frame; a file the line names that is
@@ -2063,6 +2245,119 @@ frame.2.cpuv=cpuv-2.bin versions=3
         std::fs::write(dir.join("meta.txt"), &text).unwrap();
         write_cls(&dir, 0, &[0x61]).unwrap();
         assert!(SaveReader::open(&dir).unwrap().block_classes(0).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- the hold pages and the GPU write ranges ----
+
+    /// `cpuh-<i>.pages` and `gpuw-<i>.ranges` round trip with their meta lines; the writer's lists are sorted, distinct and merged; the
+    /// reader returns them, and a save without the lines (an old save, or a frame that names none) reads None.
+    #[test]
+    fn hold_pages_and_gpu_ranges_round_trip() {
+        // Pages: rounded down to their 4 KiB page, sorted, distinct.
+        assert_eq!(normalise_pages(&[0x3123, 0x1000, 0x1FFF, 0x3000, 0x2000]), vec![0x1000, 0x2000, 0x3000]);
+        assert!(normalise_pages(&[]).is_empty());
+        // Ranges: (start, length), empties dropped, overlapping and touching merged, a range past the top ends at the top.
+        assert_eq!(merge_ranges(&[(0x5000, 0x1000), (0x1000, 0x1000), (0x1800, 0x1000), (0x2800, 0), (0x6000, 0x400), (0x9000, 0x10)]), vec![(0x1000, 0x2800), (0x5000, 0x6400), (0x9000, 0x9010)]);
+        assert_eq!(merge_ranges(&[(u64::MAX - 8, 100), (0x10, 0x10)]), vec![(0x10, 0x20), (u64::MAX - 8, u64::MAX)]);
+        assert!(merge_ranges(&[(0x10, 0)]).is_empty());
+        let dir = scratch("hold-gpuw");
+        let mut s = BlockStore::create(&dir).unwrap();
+        let h = s.add(0x10_0000, &block(1, BLOCK as usize)).unwrap();
+        s.flush().unwrap();
+        for i in 0..3 {
+            write_frame_blocks(&dir, i, &[(0x10_0000, h)]).unwrap();
+        }
+        let pages = normalise_pages(&[0x7_0000, 0x7_1000, 0x20_0000, 0x7_0010]);
+        let ranges = merge_ranges(&[(0x10_0000, 0x2_0000), (0x11_0000, 0x2_0000), (0x40_0000, 0x40)]);
+        write_cpuh_pages(&dir, 0, &pages).unwrap();
+        write_gpuw_ranges(&dir, 0, &ranges).unwrap();
+        // Frame 1 has an empty list of each: a list that is empty is a list (nothing was found), not an absent one.
+        write_cpuh_pages(&dir, 1, &[]).unwrap();
+        write_gpuw_ranges(&dir, 1, &[]).unwrap();
+        assert_eq!(read_cpuh_pages(&dir, 0).unwrap(), pages);
+        assert_eq!(read_gpuw_ranges(&dir, 0).unwrap(), ranges);
+        let total: u64 = ranges.iter().map(|r| r.1 - r.0).sum();
+        let f = |cpuh, gpuw| FrameMeta { flip: 1, cpuh, gpuw, ..Default::default() };
+        let frames = vec![f(Some(pages.len() as u64), Some((ranges.len() as u64, total))), f(Some(0), Some((0, 0))), f(None, None)];
+        let meta = Meta { screen: "t".into(), exe: "x.exe".into(), frames };
+        let text = meta.render();
+        let kv: HashMap<&str, &str> = text.lines().filter_map(|l| l.split_once('=')).collect();
+        assert_eq!(kv["frame.0.cpuh"], "cpuh-0.pages pages=3");
+        assert_eq!(kv["frame.0.gpuw"], format!("gpuw-0.ranges ranges=2 bytes={total}"));
+        assert_eq!(parse_cpuh(0, kv["frame.0.cpuh"]).unwrap(), 3);
+        assert_eq!(parse_gpuw(0, kv["frame.0.gpuw"]).unwrap(), (2, total));
+        assert!(!text.contains("frame.2.cpuh") && !text.contains("frame.2.gpuw"), "a frame with none names none: {text}");
+        meta.write(&dir).unwrap();
+        let r = SaveReader::open(&dir).unwrap();
+        assert_eq!(r.cpu_hold_pages(0).unwrap(), Some(pages.clone()));
+        assert_eq!(r.gpu_writes(0).unwrap(), Some(ranges.clone()));
+        assert_eq!((r.cpu_hold_pages(1).unwrap(), r.gpu_writes(1).unwrap()), (Some(vec![]), Some(vec![])));
+        assert_eq!((r.cpu_hold_pages(2).unwrap(), r.gpu_writes(2).unwrap()), (None, None), "no line: None, as an old save reads");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A cut, unaligned, unsorted, duplicated, empty, reversed, overlapping or touching list, a count or byte total the meta does not
+    /// match, a missing file the meta names, and a malformed meta line are refused by name.
+    #[test]
+    fn hold_pages_and_gpu_ranges_refuse_what_they_cannot_read() {
+        let dir = scratch("hold-gpuw-bad");
+        std::fs::create_dir_all(&dir).unwrap();
+        let le = |v: &[u64]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        // Pages.
+        std::fs::write(dir.join("cpuh-0.pages"), le(&[0x1000, 0x2000])).unwrap();
+        assert_eq!(read_cpuh_pages(&dir, 0).unwrap(), vec![0x1000, 0x2000]);
+        let mut cut = le(&[0x1000, 0x2000]);
+        cut.pop();
+        for (name, raw, why) in [("cut", cut, "truncated"), ("unaligned", le(&[0x1000, 0x2010]), "aligned"), ("unsorted", le(&[0x2000, 0x1000]), "strictly increasing"), ("duplicate", le(&[0x1000, 0x1000]), "strictly increasing")] {
+            std::fs::write(dir.join("cpuh-1.pages"), raw).unwrap();
+            let e = read_cpuh_pages(&dir, 1).unwrap_err();
+            assert!(e.contains("cpuh-1.pages") && e.contains(why), "{name}: {e}");
+        }
+        assert!(read_cpuh_pages(&dir, 9).is_err(), "a file that is not there");
+        assert!(check_cpuh(0, &[0x1000], 2).is_err() && check_cpuh(0, &[0x1000], 1).is_ok());
+        // Ranges.
+        std::fs::write(dir.join("gpuw-0.ranges"), le(&[0x1000, 0x2000, 0x3000, 0x4000])).unwrap();
+        assert_eq!(read_gpuw_ranges(&dir, 0).unwrap(), vec![(0x1000, 0x2000), (0x3000, 0x4000)]);
+        let mut cut = le(&[0x1000, 0x2000]);
+        cut.truncate(15);
+        for (name, raw, why) in [
+            ("cut", cut, "truncated"),
+            ("empty", le(&[0x1000, 0x1000]), "empty or reversed"),
+            ("reversed", le(&[0x2000, 0x1000]), "empty or reversed"),
+            ("unsorted", le(&[0x3000, 0x4000, 0x1000, 0x2000]), "not after"),
+            ("overlapping", le(&[0x1000, 0x3000, 0x2000, 0x4000]), "not after"),
+            ("touching", le(&[0x1000, 0x2000, 0x2000, 0x3000]), "not after"),
+        ] {
+            std::fs::write(dir.join("gpuw-1.ranges"), raw).unwrap();
+            let e = read_gpuw_ranges(&dir, 1).unwrap_err();
+            assert!(e.contains("gpuw-1.ranges") && e.contains(why), "{name}: {e}");
+        }
+        assert!(read_gpuw_ranges(&dir, 9).is_err(), "a file that is not there");
+        assert!(check_gpuw(0, &[(0x1000, 0x2000)], (2, 0x1000)).is_err() && check_gpuw(0, &[(0x1000, 0x2000)], (1, 0x2000)).is_err() && check_gpuw(0, &[(0x1000, 0x2000)], (1, 0x1000)).is_ok());
+        // The meta lines.
+        assert_eq!(parse_cpuh(2, "cpuh-2.pages pages=7").unwrap(), 7);
+        for bad in ["cpuh-1.pages pages=7", "cpuh-2.pages pages=x", "cpuh-2.pages", "cpuh-2.pages pages=7 extra", "pages=7"] {
+            assert!(parse_cpuh(2, bad).is_err(), "{bad}");
+        }
+        assert_eq!(parse_gpuw(2, "gpuw-2.ranges ranges=3 bytes=64").unwrap(), (3, 64));
+        for bad in ["gpuw-1.ranges ranges=3 bytes=64", "gpuw-2.ranges ranges=3", "gpuw-2.ranges bytes=64 ranges=3", "gpuw-2.ranges ranges=3 bytes=-1", "gpuw-2.ranges ranges=3 bytes=64 extra"] {
+            assert!(parse_gpuw(2, bad).is_err(), "{bad}");
+        }
+        // A reader on a save whose meta names a count the file does not hold, or a file that is missing.
+        let mut s = BlockStore::create(&dir).unwrap();
+        let h = s.add(0x10_0000, &block(1, BLOCK as usize)).unwrap();
+        s.flush().unwrap();
+        write_frame_blocks(&dir, 0, &[(0x10_0000, h)]).unwrap();
+        let meta = |c: u64, g: (u64, u64)| Meta { screen: "t".into(), exe: "x.exe".into(), frames: vec![FrameMeta { flip: 1, cpuh: Some(c), gpuw: Some(g), ..Default::default() }] };
+        meta(3, (2, 0x2000)).write(&dir).unwrap();
+        let r = SaveReader::open(&dir).unwrap();
+        assert!(r.cpu_hold_pages(0).unwrap_err().contains("meta.txt says 3"));
+        assert!(r.gpu_writes(0).is_ok());
+        meta(2, (2, 0x2001)).write(&dir).unwrap();
+        assert!(SaveReader::open(&dir).unwrap().gpu_writes(0).unwrap_err().contains("meta.txt says 2 and 8193"));
+        std::fs::remove_file(dir.join("cpuh-0.pages")).unwrap();
+        assert!(SaveReader::open(&dir).unwrap().cpu_hold_pages(0).is_err(), "a named file that is missing is not an empty list");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

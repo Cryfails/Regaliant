@@ -2077,6 +2077,13 @@ static WW_NOTES_LOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 /// returns once every take or query of another caller that began unarmed has ended, so each later one holds `WW_NOTES`
 /// (its resets are noted, and it never runs between a tool query's reset and the debt that pays it).
 pub fn save_ww_arm(on: bool) {
+    save_ww_arm_noted(on, None);
+}
+
+/// `save_ww_arm`, with the notes it would drop kept: the pages other callers' takes reset since the tool's last take go into `kept`
+/// (unsorted, page addresses). Returns false when a resetting query of another caller failed meanwhile (those pages are unknown:
+/// `kept` is then incomplete). One lock, no extra work when `kept` is None.
+pub fn save_ww_arm_noted(on: bool, kept: Option<&mut Vec<u64>>) -> bool {
     use std::sync::atomic::Ordering::SeqCst;
     WW_SAVE.store(on, SeqCst);
     if on {
@@ -2085,8 +2092,11 @@ pub fn save_ww_arm(on: bool) {
         }
     }
     let mut n = WW_NOTES.lock();
-    n.clear();
-    WW_NOTES_LOST.store(false, SeqCst);
+    match kept {
+        Some(k) => k.extend(n.drain(..)),
+        None => n.clear(),
+    }
+    !WW_NOTES_LOST.swap(false, SeqCst)
 }
 
 /// Another caller's take or query, as the tool sees it: with a tool armed it holds `WW_NOTES` (no tool take interleaves);
@@ -5124,6 +5134,23 @@ mod tests {
         let mut f = Vec::new();
         take_written_query(base, base + size, &mut f, 7).unwrap();
         assert_eq!(f, vec![base + 0xB000]);
+        // The arm that starts a hold keeps the pages other callers' takes reset since the tool's last take (`save_ww_arm_noted`), and says
+        // when a query of another caller was lost meanwhile; with no `kept` it drops them as `save_ww_arm` always did.
+        save_ww_arm(true);
+        w(0xC000);
+        take_written_query(base, base + size, &mut Vec::new(), 7).unwrap();
+        let mut kept = Vec::new();
+        assert!(save_ww_arm_noted(true, Some(&mut kept)));
+        assert_eq!(kept, vec![base + 0xC000]);
+        assert!(WW_NOTES.lock().is_empty(), "the notes moved out");
+        w(0xD000);
+        take_written_query(base, base + size, &mut Vec::new(), 7).unwrap();
+        save_gate().failed();
+        let mut lost = Vec::new();
+        assert!(!save_ww_arm_noted(true, Some(&mut lost)), "a lost query is said");
+        assert_eq!(lost, vec![base + 0xD000]);
+        assert!(save_ww_arm_noted(true, None), "said once");
+        save_ww_arm(false);
         unsafe { VirtualFree(base as _, 0, MEM_RELEASE) };
     }
 }

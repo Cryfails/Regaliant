@@ -9,6 +9,12 @@
 //! interrupt, the video-out flip queue. `LiveHost` is the real one; `SparseHost` is a memory of
 //! pages for the offline trace replay and the tests (no game).
 
+#[path = "effects_dma.rs"]
+mod dma_stream;
+#[cfg(test)]
+#[path = "effects_dma_tests.rs"]
+mod dma_stream_tests;
+
 use super::reader::{Flow, Reader};
 use super::submit::{Effect, Stop, WaitEnd, WaitReq};
 use super::name;
@@ -941,6 +947,11 @@ impl Reader {
                     }
                     return;
                 }
+                if let Some(l) = &live {
+                    // An increment flag behind recorded GPU work: device copies in the stream (`effects_dma.rs`), never a CPU loop ahead of it.
+                    self.dma_copy_in_stream(l, dst, src, bytes, saic, daic);
+                    return;
+                }
                 if saic || daic {
                     let dwords = bytes / 4;
                     let read_len = if saic { 4 } else { dwords * 4 };
@@ -976,7 +987,14 @@ impl Reader {
                     return;
                 }
                 let v = self.regs.by_addr(src as u32);
-                if daic {
+                if let Some(l) = &live {
+                    // Behind recorded GPU work the register's value (the file's, in packet order) goes in the stream: one word with daic, else one fill.
+                    if daic {
+                        self.live_words(vec![(dst, v)]);
+                    } else {
+                        self.dma_fill_in_stream(l, dst, v, (bytes / 4).max(1));
+                    }
+                } else if daic {
                     self.host.wr32(dst, v);
                 } else {
                     self.host.fill32(dst, v, (bytes / 4).max(1));

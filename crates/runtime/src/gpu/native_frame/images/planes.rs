@@ -662,7 +662,6 @@ impl NativeImages {
             metaclear::Found::None => return,
         };
         let head = format!("meta fill #{} {what} {lo:#x}+{size:#x} word {:#010x}: target {:#x} {:?}", f.index, f.word, t.base, t.format);
-        let c = ctx();
         let Some(e) = self.surfaces.get_mut(&t.base) else { return };
         // Addrlib reports metadata bytes for the described slices only. A smaller bind cannot clear a larger held image.
         let aspect = if matches!(m.kind, MetaKind::Htile { .. }) { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR };
@@ -686,7 +685,7 @@ impl NativeImages {
                 };
                 io.rec.image_use(e.image, e.aspect, Use::TransferDst);
                 let cmd = io.rec.cmd();
-                unsafe { c.device.cmd_clear_color_image(cmd, e.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[range]) };
+                unsafe { ctx().device.cmd_clear_color_image(cmd, e.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[range]) };
                 // The colour plane is the image's only aspect: the clear covers the whole image, or the bound slices of it.
                 e.pending = pending_after_meta_clear(&e.pending, &[name::TARGET_DCC], slices.is_none());
                 let bits = unsafe { value.uint32 };
@@ -708,6 +707,13 @@ impl NativeImages {
                 let aspect = if c2.stencil.is_some() { vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL } else { vk::ImageAspectFlags::DEPTH };
                 let value = vk::ClearDepthStencilValue { depth: c2.depth, stencil: c2.stencil.unwrap_or(0) };
                 let range = layers_range(full_range(aspect, e.levels, e.layers), slices);
+                if !io.rec.graphics_queue() {
+                    let why = name::IMAGE_DEPTH_CLEAR_QUEUE;
+                    io.holes.hole(Hole::new(why, t.base));
+                    self.fill_line(format!("{head} not cleared ({why})"));
+                    self.meta_unresolved(t.base, why);
+                    return;
+                }
                 if !Self::record_depth_clear(io, e, range, value) {
                     return;
                 }
@@ -741,16 +747,16 @@ impl NativeImages {
             return;
         }
         // VUID-vkCmdClearDepthStencilImage-commandBuffer-cmdpool: the command pool
-        // "must support VK_QUEUE_GRAPHICS_BIT operations". A buffer fill can arrive on
-        // one of the live compute-only queues. Keep the old image and report the owed plane.
-        if e.samples > 1 && !io.rec.graphics_queue() {
+        // "must support VK_QUEUE_GRAPHICS_BIT operations" at every sample count.
+        if !io.rec.graphics_queue() {
             e.stencil_absorbed = false;
             e.stencil_hole = true;
             e.created_holes = true;
             if !e.pending.iter().any(|why| why == name::TARGET_STENCIL) {
                 e.pending.push(name::TARGET_STENCIL.to_string());
             }
-            io.holes.hole(Hole::new(name::IMAGE_MSAA_STENCIL_CLEAR_QUEUE, base));
+            let why = if e.samples > 1 { name::IMAGE_MSAA_STENCIL_CLEAR_QUEUE } else { name::IMAGE_STENCIL_CLEAR_QUEUE };
+            io.holes.hole(Hole::new(why, base));
             return;
         }
         let (value, aspect) = stencil_plane_clear(byte);
@@ -783,7 +789,7 @@ impl NativeImages {
             return false;
         }
         // Vulkan, Clear Commands: "the same value is written to all samples for any pixels being cleared."
-        unsafe { ctx().device.cmd_clear_depth_stencil_image(cmd, e.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[range]) };
+        io.rec.clear_depth_stencil_image(cmd, e.image, range, value);
         if e.samples > 1 {
             io.rec.depth_image_cleared(e.image, init, range.aspect_mask.contains(vk::ImageAspectFlags::DEPTH).then_some(value.depth));
         }

@@ -423,16 +423,27 @@ impl NativeImages {
         if stencil_open {
             names.insert(name::TARGET_STENCIL.to_string());
         }
+        // Decline the depth hole-pattern clear on a compute-only family. Proven uploads
+        // still run if present, but the cells the pattern would cover stay unproven.
+        let pattern = start_pattern(p.format, whole, !outside.is_empty(), stencil_open);
+        let pattern = if matches!(pattern, Some(HolePattern::Depth { .. })) && !io.rec.graphics_queue() {
+            names.insert(name::IMAGE_DEPTH_CLEAR_QUEUE.to_string());
+            if regions.is_empty() && stencil_regions.is_empty() && device_copies.is_empty() && device_stage.is_none() {
+                return Ok((names.into_iter().collect(), uploaded, device_value));
+            }
+            None
+        } else {
+            pattern
+        };
         let c = ctx();
         let range = full_range(aspect, p.levels, p.layers);
         io.rec.image_use(image, aspect, Use::TransferDst);
         let cmd = io.rec.cmd();
         let mut cleared = false;
-        let partial = !outside.is_empty();
         // The pattern under what is not proven (`start_pattern`): never a zero stand-in.
-        match start_pattern(p.format, whole, partial, stencil_open) {
+        match pattern {
             Some(HolePattern::Depth { depth, stencil }) => {
-                unsafe { c.device.cmd_clear_depth_stencil_image(cmd, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &vk::ClearDepthStencilValue { depth, stencil }, &[range]) };
+                io.rec.clear_depth_stencil_image(cmd, image, range, vk::ClearDepthStencilValue { depth, stencil });
                 cleared = true;
             }
             Some(pattern @ (HolePattern::ColorFloat | HolePattern::ColorInt)) => {
@@ -573,12 +584,17 @@ impl NativeImages {
         if depth && p.locations {
             return Ok((names.into_iter().collect(), None, device_value, fills));
         }
+        let clear = if depth { !whole || stencil_open } else { !whole && !is_compressed(p.format) };
+        if depth && clear && !io.rec.graphics_queue() {
+            names.insert(name::IMAGE_DEPTH_CLEAR_QUEUE.to_string());
+            return Ok((names.into_iter().collect(), None, device_value, fills));
+        }
         io.rec.image_use(image, aspect, Use::TransferDst);
         let range = full_range(aspect, 1, p.layers);
-        if depth && (!whole || stencil_open) || !depth && !whole && !is_compressed(p.format) {
+        if clear {
             let cmd = io.rec.cmd();
             if depth {
-                unsafe { c.device.cmd_clear_depth_stencil_image(cmd, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &vk::ClearDepthStencilValue { depth: 0.5, stencil: 0 }, &[range]) };
+                io.rec.clear_depth_stencil_image(cmd, image, range, vk::ClearDepthStencilValue { depth: 0.5, stencil: 0 });
             } else {
                 let value = if is_int(p.format) { vk::ClearColorValue { uint32: [1, 0, 1, 1] } } else { vk::ClearColorValue { float32: [1.0, 0.0, 1.0, 1.0] } };
                 unsafe { c.device.cmd_clear_color_image(cmd, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[range]) };

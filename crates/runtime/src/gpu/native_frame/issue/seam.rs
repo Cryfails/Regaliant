@@ -476,7 +476,13 @@ pub trait Recorder {
     }
     /// The same for an image (the whole `aspect` of it); also moves it to the layout `u` needs.
     fn image_use(&mut self, image: vk::Image, aspect: vk::ImageAspectFlags, u: Use);
+    /// Replay records on the main graphics/compute family. Live uses the recording slot's family.
     fn graphics_queue(&self) -> bool { true }
+    /// Emit a transfer clear after the caller admits the queue and transitions the image.
+    /// VUID-vkCmdClearDepthStencilImage-commandBuffer-cmdpool: the pool "must support VK_QUEUE_GRAPHICS_BIT operations".
+    fn clear_depth_stencil_image(&mut self, cmd: vk::CommandBuffer, image: vk::Image, range: vk::ImageSubresourceRange, value: vk::ClearDepthStencilValue) {
+        unsafe { crate::gpu::vk::ctx().device.cmd_clear_depth_stencil_image(cmd, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[range]) };
+    }
     /// Declare a transfer that will fully initialize the named aspects and subresources before any read.
     fn image_initialize(&mut self, image: vk::Image, aspect: vk::ImageAspectFlags, _init: super::barrier::Initialize) {
         self.image_use(image, aspect, Use::TransferDst);

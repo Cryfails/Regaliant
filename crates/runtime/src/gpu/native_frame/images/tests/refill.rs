@@ -881,13 +881,18 @@ fn refill_slots_accepts_a_plain_stencil_plane_cleared_under_depth_htile() {
 }
 
 #[test]
-fn msaa_stencil_fill_refuses_compute_before_recording_and_initializes_only_stencil_on_graphics() {
+fn stencil_fill_checks_the_recording_family_for_every_sample_count() {
     use issue::barrier::{Initialize, Subresources};
     use issue::seam::fakes::HoleList;
+    use crate::gpu::native_frame::submit::family::graphics_for_slot;
 
+    #[derive(Default)]
     struct ClearRecorder {
         graphics: bool,
+        have_command_buffer: bool,
+        transfer_dst: bool,
         initialized: Option<Initialize>,
+        cleared: Option<(vk::ImageSubresourceRange, u32)>,
     }
 
     impl Recorder for ClearRecorder {
@@ -898,10 +903,21 @@ fn msaa_stencil_fill_refuses_compute_before_recording_and_initializes_only_stenc
             assert!(self.initialized.replace(init).is_none());
         }
         fn cmd(&mut self) -> vk::CommandBuffer {
-            assert!(self.initialized.is_some());
-            vk::CommandBuffer::null()
+            assert!(self.graphics);
+            assert_ne!(self.transfer_dst, self.initialized.is_some());
+            if self.have_command_buffer { vk::CommandBuffer::from_raw(1) } else { vk::CommandBuffer::null() }
         }
-        fn image_use(&mut self, _: vk::Image, _: vk::ImageAspectFlags, _: Use) { unreachable!() }
+        fn image_use(&mut self, _: vk::Image, aspect: vk::ImageAspectFlags, usage: Use) {
+            assert!(self.graphics);
+            assert_eq!(aspect, vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL);
+            assert_eq!(usage, Use::TransferDst);
+            assert!(!std::mem::replace(&mut self.transfer_dst, true));
+        }
+        fn clear_depth_stencil_image(&mut self, cmd: vk::CommandBuffer, _: vk::Image, range: vk::ImageSubresourceRange, value: vk::ClearDepthStencilValue) {
+            assert!(self.graphics);
+            assert_eq!(cmd, vk::CommandBuffer::from_raw(1));
+            assert!(self.cleared.replace((range, value.stencil)).is_none());
+        }
         fn buffer_use(&mut self, _: BufRef, _: Use) { unreachable!() }
         fn cp_write(&mut self, _: BufRef, _: &[u32]) -> Result<(), &'static str> { unreachable!() }
         fn cp_copy(&mut self, _: BufRef, _: BufRef) -> Result<(), &'static str> { unreachable!() }
@@ -909,36 +925,58 @@ fn msaa_stencil_fill_refuses_compute_before_recording_and_initializes_only_stenc
         fn read_back(&mut self, _: BufRef, _: &mut [u8]) -> Result<(), &'static str> { unreachable!() }
     }
 
+    let report = [
+        vk::QueueFamilyProperties { queue_flags: vk::QueueFlags::COMPUTE, queue_count: 1, ..Default::default() },
+        vk::QueueFamilyProperties { queue_flags: vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE, queue_count: 1, ..Default::default() },
+    ];
     let stencil = vk::ImageAspectFlags::STENCIL;
-    for samples in [2, 4, 8, 16] {
+    let full_plane = Subresources { mip: 0, levels: 1, layer: 0, layers: 1 };
+    for samples in [1, 2, 4, 8, 16, 32, 64] {
         let (mut store, arena) = depth_with_plane();
         store.note_compression(BASE, true);
         let entry = store.surfaces.get_mut(&BASE).unwrap();
         entry.samples = samples;
         entry.note_stencil_fill(0x11);
+        let fill = |store: &mut NativeImages, rec: &mut ClearRecorder, holes: &mut HoleList| {
+            ImageStore::memory_filled(store, &mut Io { arena: &arena, rec, holes }, range(PLANE, PLANE + 0x1000), 0x5a);
+        };
         let mut holes = HoleList::default();
-        let mut rec = ClearRecorder { graphics: false, initialized: None };
-        store.clear_stencil_plane(&mut Io { arena: &arena, rec: &mut rec, holes: &mut holes }, BASE, 0x5a);
+        let mut rec = ClearRecorder { graphics: graphics_for_slot(&report, 1, 1, Some(0)), ..Default::default() };
+        fill(&mut store, &mut rec, &mut holes);
         assert!(holes.0.is_empty(), "an image without a stencil aspect changes nothing");
         assert!(store.surfaces[&BASE].stencil_absorbed);
 
         store.surfaces.get_mut(&BASE).unwrap().aspect |= stencil;
-        store.clear_stencil_plane(&mut Io { arena: &arena, rec: &mut rec, holes: &mut holes }, BASE, 0x5a);
+        fill(&mut store, &mut rec, &mut holes);
         let entry = &store.surfaces[&BASE];
         assert_eq!(entry.stencil_fill, Some(0x11), "the old image was kept");
         assert!(!entry.stencil_absorbed && entry.stencil_hole && entry.created_holes);
         assert_eq!(entry.pending, [name::TARGET_STENCIL]);
-        assert!(rec.initialized.is_none());
+        assert!(!rec.transfer_dst && rec.initialized.is_none() && rec.cleared.is_none());
         assert_eq!(holes.0.len(), 1);
-        assert_eq!(holes.0[0].name, name::IMAGE_MSAA_STENCIL_CLEAR_QUEUE);
+        let why = if samples == 1 { name::IMAGE_STENCIL_CLEAR_QUEUE } else { name::IMAGE_MSAA_STENCIL_CLEAR_QUEUE };
+        assert_eq!(holes.0[0].name, why);
 
-        rec.graphics = true;
-        store.clear_stencil_plane(&mut Io { arena: &arena, rec: &mut rec, holes: &mut holes }, BASE, 0x5a);
-        let init = rec.initialized.unwrap();
-        assert_eq!(init.aspects, stencil);
-        assert_eq!(init.range, Subresources { mip: 0, levels: 1, layer: 0, layers: 1 });
-        assert_eq!(holes.0.len(), 1);
+        let graphics = graphics_for_slot(&report, 0, 1, Some(0));
+        let mut rec = ClearRecorder { graphics, ..Default::default() };
+        fill(&mut store, &mut rec, &mut holes);
+        assert!(rec.cleared.is_none());
         assert_eq!(store.surfaces[&BASE].stencil_fill, Some(0x11), "a failed recording cannot claim the fill");
+
+        // A game compute slot sharing the main Vulkan family can record the same clear.
+        let graphics = graphics_for_slot(&report, 1, 1, None);
+        let mut rec = ClearRecorder { graphics, have_command_buffer: true, ..Default::default() };
+        fill(&mut store, &mut rec, &mut holes);
+        assert_eq!(rec.transfer_dst, samples == 1);
+        assert_eq!(rec.initialized, (samples > 1).then_some(Initialize { range: full_plane, aspects: stencil }));
+        let (recorded_range, recorded_byte) = rec.cleared.unwrap();
+        assert_eq!(recorded_range.aspect_mask, stencil);
+        assert_eq!(Subresources::of(recorded_range), full_plane);
+        assert_eq!(recorded_byte, 0x5a);
+        assert_eq!(holes.0.len(), 1);
+        assert_eq!(store.surfaces[&BASE].stencil_fill, Some(0x5a));
+        assert!(store.surfaces[&BASE].stencil_absorbed);
+        assert!(store.surfaces[&BASE].pending.is_empty());
         done(store);
     }
 }

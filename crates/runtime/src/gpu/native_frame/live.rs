@@ -637,6 +637,9 @@ impl Arena for QueueArena<'_> {
 
 /// The device calls a recorder makes into a command buffer (a fake in the tests).
 pub trait CmdOps: Send + Sync {
+    /// Whether the command pool for this slot was made from a graphics-capable family.
+    fn graphics_queue(&self, _slot: usize) -> bool { true }
+
     /// Every earlier write to every later read and write (a new command buffer's first command, and a hazard).
     fn barrier_all(&self, cb: vk::CommandBuffer);
     /// Before a CP operation executes: every earlier command has completed and its writes are available to the transfer
@@ -680,6 +683,11 @@ fn note_steps(steps: &[(vk::Image, vk::ImageAspectFlags, ImgStep)]) {
 pub struct VkOps;
 
 impl CmdOps for VkOps {
+    fn graphics_queue(&self, slot: usize) -> bool {
+        let ctx = crate::gpu::vk::ctx();
+        super::submit::family::graphics_for_slot(&ctx.queue_family_properties, slot, ctx.queue_family, ctx.compute.as_ref().map(|queue| queue.family))
+    }
+
     fn gpu_stamp(&self, slot: usize, cb: vk::CommandBuffer, end: bool, value: u64) {
         if !end {
             super::gamestamp::begin(slot, cb);
@@ -760,6 +768,7 @@ const CP_UNALIGNED: &str = "cp_unaligned";
 pub struct SpineRecorder {
     spine: Arc<Spine>,
     slot: usize,
+    graphics_queue: bool,
     arena: Arc<LiveArena>,
     ops: Arc<dyn CmdOps>,
     cb: vk::CommandBuffer,
@@ -804,6 +813,7 @@ impl SpineRecorder {
         SpineRecorder {
             spine,
             slot,
+            graphics_queue: ops.graphics_queue(slot),
             arena,
             ops,
             cb: vk::CommandBuffer::null(),
@@ -1143,8 +1153,7 @@ impl Recorder for SpineRecorder {
     }
 
     fn graphics_queue(&self) -> bool {
-        let compute = crate::gpu::vk::try_ctx().and_then(|ctx| ctx.compute.as_ref().map(|queue| queue.family));
-        !super::submit::family::on_compute(self.slot, compute)
+        self.graphics_queue
     }
 
     fn image_initialize(&mut self, image: vk::Image, aspect: vk::ImageAspectFlags, init: Initialize) {

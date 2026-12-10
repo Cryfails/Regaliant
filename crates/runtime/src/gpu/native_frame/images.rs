@@ -293,6 +293,8 @@ pub mod name {
     /// copy): only a direct copy of an image of the same shape is made, since the buffer copies take a one-sample image.
     pub const IMAGE_MSAA_COPY: &str = "image_msaa_copy_unserved";
     pub const IMAGE_MSAA_STENCIL_CLEAR_QUEUE: &str = "image_msaa_stencil_clear_queue";
+    pub const IMAGE_STENCIL_CLEAR_QUEUE: &str = "image_stencil_clear_queue";
+    pub const IMAGE_DEPTH_CLEAR_QUEUE: &str = "image_depth_clear_queue";
     /// A shader stores through a multisampled T# (the stage's multisampled image dimension is sampled and fetched here, never stored).
     pub const TEXTURE_MSAA_STORE: &str = "texture_msaa_store_unmodeled";
     /// A buffer reader meets an image whose texel size is not the guest element size of its layout (a format the engine converted).

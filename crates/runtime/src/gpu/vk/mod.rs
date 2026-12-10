@@ -33,6 +33,7 @@ pub struct Ctx {
     pub device: ash::Device,
     pub queue: Mutex<vk::Queue>,
     pub queue_family: u32,
+    pub(in crate::gpu) queue_family_properties: Vec<vk::QueueFamilyProperties>,
     /// A second queue of the graphics family, for the hidden present of runs without a window
     /// (`present::Hidden`) alone: its submissions never wait behind the main queue's work and
     /// its presents never hold the main queue's lock (None: the family has one queue).
@@ -734,8 +735,8 @@ fn init_inner() -> Result<(), String> {
         if !lacks.is_empty() {
             return Err(format!("the Vulkan device {} ({}) lacks what the engine needs: {} (DS_VK_DEVICE=<index> takes another of the listed devices)", picked.index, offer.report.name, lacks.join(", ")));
         }
-        let qf = instance
-            .get_physical_device_queue_family_properties(pdev)
+        let queue_family_properties = instance.get_physical_device_queue_family_properties(pdev);
+        let qf = queue_family_properties
             .iter()
             .position(|q| q.queue_flags.contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE))
             .ok_or("no Vulkan device with graphics+compute")? as u32;
@@ -1516,6 +1517,7 @@ fn init_inner() -> Result<(), String> {
             device,
             queue: Mutex::new(queue),
             queue_family: qf,
+            queue_family_properties,
             present_queue,
             mem_props,
             limits: props.limits,

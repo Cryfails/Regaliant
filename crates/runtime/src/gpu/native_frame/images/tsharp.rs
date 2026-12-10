@@ -1199,10 +1199,10 @@ impl NativeImages {
     fn depth_plane_surface(&mut self, base: u64, s: &TextureSpec, min_lod: u32) -> Result<Surface, &'static str> {
         let t = &s.t;
         let e = self.surfaces.get(&base).ok_or(name::IMAGE_CREATE)?;
-        e.check_texture_plane(DsPlane::Depth, s, false)?;
+        self.check_sampled_depth(e, s)?;
         let (image, format, image_aspect) = (e.image, e.format, e.aspect);
         let ty = match s.dim {
-            Dim::D2 => vk::ImageViewType::TYPE_2D,
+            Dim::D2 | Dim::D2Msaa => vk::ImageViewType::TYPE_2D,
             // The one form of a sampled cube is a cube array (`stagedecode`): a single cube is its layer 0.
             Dim::Cube | Dim::CubeArray => vk::ImageViewType::CUBE_ARRAY,
             _ => vk::ImageViewType::TYPE_2D_ARRAY,

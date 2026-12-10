@@ -1447,7 +1447,13 @@ impl ImageStore for NativeImages {
         // The T#'s compression flag is set before the first check of the use (`dccflag.rs`), then the cells a buffer write left the arena
         // newer bytes of are served before it (outside any rendering instance).
         let checked = self.preflight_texture_planes(io.arena, tsharp, write, uses)?;
-        self.note_texture_compression(tsharp)?;
+        // A distinct colour shape's compression state belongs to the image
+        // selected by reshape, not the depth image that may be parked there.
+        if checked.is_some() || tsharp[6] & DCC_ENABLE == 0
+            || !self.surfaces.get(&Tsharp::decode(tsharp).base).is_some_and(|e| e.aspect.contains(vk::ImageAspectFlags::DEPTH))
+        {
+            self.note_texture_compression(tsharp)?;
+        }
         self.refill_for_texture(io, tsharp, write, uses, checked.as_ref())?;
         let s = self.texture_surface(io, tsharp, write, uses, checked)?;
         self.note_compression(s.base, tsharp[6] & DCC_ENABLE != 0);
@@ -1515,8 +1521,9 @@ impl ImageStore for NativeImages {
                 let layout = DepthLayout::for_target(&t, Some(&meta), stencil)?;
                 let held = e.depth_layout.ok_or(name::TARGET_DEPTH_LAYOUT_CHANGED)?;
                 held.check_rebind(layout)?;
-                evidence = if meta.depth_clear(&self.meta, &t, e.layers.max(t.layers)).is_some_and(|(_, (base, count), _)| {
+                evidence = if meta.depth_clear(&self.meta, &t, e.layers.max(t.layers)).is_some_and(|(_, (base, count), value)| {
                     base <= range.layer && range.layer + range.layers <= base + count
+                        && (e.layers < t.layers || e.check_htile_clear(meta, &t, (base, count), value).is_ok())
                 }) {
                     ClearEvidence::PendingFull
                 } else {
@@ -1634,14 +1641,15 @@ impl ImageStore for NativeImages {
         if clear.meta.depth_clear(&self.meta, &clear.target, e.layers) != Some((clear.fill, clear.slices, clear.value)) {
             return Err("msaa_depth_clear_changed_before_recording");
         }
-        e.check_htile_clear(clear.meta, clear.slices, clear.value)?;
+        e.check_htile_clear(clear.meta, &clear.target, clear.slices, clear.value)?;
         let (lo, hi) = clear.meta.void_range();
         self.meta.take(lo, hi);
         Ok(super::targets::DepthLoad { depth: Some(clear.value.depth.to_bits()), stencil: clear.value.stencil })
     }
 
     fn finish_depth_clear(&mut self, clear: DepthClearJob) {
-        let all = clear.slices == (0, clear.target.layers);
+        let Some(e) = self.surfaces.get(&clear.target.base).filter(|e| e.image == clear.image) else { return };
+        let all = clear.slices == (0, e.layers);
         let head = format!("meta fill #{} htile {:#x} word {:#010x}: target {:#x} {:?}", clear.fill.index, clear.meta.base, clear.fill.word, clear.target.base, clear.target.format);
         self.after_htile_clear(clear.target.base, clear.value, (!all).then_some(clear.slices), &head);
     }
@@ -2034,12 +2042,16 @@ impl ImageStore for NativeImages {
         if e.touched != self.frame_no {
             return Vec::new();
         }
-        if e.aspect.contains(vk::ImageAspectFlags::DEPTH) {
-            return e.check_texture_plane(DsPlane::Depth, &s, write).err().into_iter().collect();
-        }
         let plane_of_held = reads_depth_plane(&f, &s);
         if plane_of_held {
-            return if write || matches!(s.dim, Dim::Cube | Dim::CubeArray) { vec![name::SURFACE_ALIAS] } else { Vec::new() };
+            let proof = if write {
+                e.check_texture_plane(DsPlane::Depth, &s, true)
+            } else if matches!(s.dim, Dim::Cube | Dim::CubeArray) {
+                Err(name::SURFACE_ALIAS)
+            } else {
+                self.check_sampled_depth(e, &s)
+            };
+            return proof.err().into_iter().collect();
         }
         if family_of(e) != family_of_spec(&s) {
             // Another shape of the memory: the reshape rule decides (a refusal is the only thing it can say before it acts).
@@ -2299,6 +2311,9 @@ impl Drop for NativeImages {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(super) use tests::planes::fast_clear::with_depthfix_clear;
 
 #[cfg(test)]
 mod extent_memo_tests {

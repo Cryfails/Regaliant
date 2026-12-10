@@ -298,14 +298,14 @@ impl MetaBind {
     }
 
     pub(super) fn depth_clear(&self, pending: &metaclear::Pending, target: &TargetSpec, layers: u32) -> Option<(metaclear::MetaFill, (u32, u32), metaclear::DepthClear)> {
-        if layers != target.layers {
+        if layers < target.layers {
             return None;
         }
         let size = self.size.ok()?;
-        let (metaclear::Found::Whole(fill), slices) = super::planes::find_fill(pending, self.base, size, layers, target.slice, target.slice_count) else { return None };
+        let (metaclear::Found::Whole(fill), slices) = super::planes::find_fill(pending, self.base, size, target.layers, target.slice, target.slice_count) else { return None };
         let MetaKind::Htile { depth_bits, stencil_clear, tile_stencil_disabled } = self.kind else { return None };
         let value = metaclear::htile_clear(fill.word, depth_bits, stencil_clear, tile_stencil_disabled, target.format).ok()?;
-        Some((fill, slices.unwrap_or((0, layers)), value))
+        Some((fill, slices.unwrap_or((0, target.layers)), value))
     }
 
     /// The metadata bytes a write through the target can change: the metadata's own extent, or from its base on as far as any
@@ -729,7 +729,7 @@ impl NativeImages {
             if defer_clear && e.samples > 1 && e.aspect.contains(vk::ImageAspectFlags::DEPTH) {
                 if let Some((fill, slices, value)) = m.depth_clear(&self.meta, &t, e.layers).filter(|(_, slices, value)| {
                     *slices == (t.slice, 1)
-                        && e.check_htile_clear(m, *slices, *value).is_ok()
+                        && e.check_htile_clear(m, &t, *slices, *value).is_ok()
                         && !self.refill_view_owed(t.base, (0, 0), *slices)
                 }) {
                     return Some(DepthClearJob { image: e.image, target: t, meta: m, fill, slices, value });

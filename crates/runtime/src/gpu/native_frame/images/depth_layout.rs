@@ -134,7 +134,13 @@ impl PlaneLayout {
     }
 
     fn meta_range(self) -> Option<GuestRange> {
-        self.htile.and_then(|h| checked_range(h.base, h.stride, 0, self.layers))
+        self.htile_layers((0, self.layers))
+    }
+
+    pub(super) fn htile_layers(self, (first, count): (u32, u32)) -> Option<GuestRange> {
+        let h = self.htile?;
+        (first.checked_add(count)? <= self.layers).then_some(())?;
+        checked_range(h.base, h.stride, first, count)
     }
 
     /// Vulkan VkImageViewCreateInfo: subresourceRange selects "the set of mipmap
@@ -417,11 +423,53 @@ impl NativeImages {
         }
         let uses = if write { ImageUses { store: true, ..uses } } else { uses };
         let s = texture_spec_view(words, self.lax_unread, uses, write)?;
-        e.check_texture_plane(which, &s, write)?;
-        if which == DsPlane::Stencil {
+        if which == DsPlane::Depth {
+            // Same-base colour aliases are decided by reshape and its writer history.
+            if !self.facts(base).is_some_and(|f| reads_depth_plane(&f, &s)) {
+                return Ok(None);
+            }
+            e.texture_plane_range(DsPlane::Depth, &s, write, e.native_only_depth_read(&s, write))?;
+        } else {
+            e.check_texture_plane(which, &s, write)?;
             e.check_stencil_read(arena, e.image, (s.base_level, s.view_levels), (s.base_layer, s.view_layers))?;
         }
         Ok(Some(s))
+    }
+
+    /// A plain sampled descriptor can select texels already held in a native
+    /// depth aspect backed by HTILE on the guest. Use the same proof for the
+    /// view, the read-only survey and the source of a strict pre-draw copy.
+    pub(super) fn check_sampled_depth(&self, e: &Entry, s: &TextureSpec) -> Result<(), &'static str> {
+        let native_only = e.native_only_depth_read(s, false);
+        let range = e.texture_plane_range(DsPlane::Depth, s, false, native_only)?;
+        if !native_only {
+            return Ok(());
+        }
+        self.check_held_depth_texels(e, s.t.base, range, (s.base_level, s.view_levels), (s.base_layer, s.view_layers))
+    }
+
+    /// `range` is the layout-checked guest data range for these subresources.
+    pub(super) fn check_held_depth_texels(&self, e: &Entry, base: u64, range: GuestRange, (level, levels): (u32, u32), layers: (u32, u32)) -> Result<(), &'static str> {
+        if e.touched != self.frame_no {
+            return Err(name::CARRY_INCOMPLETE);
+        }
+        let last_level = level + levels - 1;
+        let proof = e.depth_layout.ok_or(name::TARGET_DEPTH_LAYOUT_CHANGED)?;
+        let meta = proof.depth.htile_layers(layers).ok_or(metaclear::name::EXTENT_UNPROVEN)?;
+        if self.meta.find(meta.base, meta.base + meta.len) != metaclear::Found::None
+            || self.refill_view_owed(base, (level, last_level), layers)
+        {
+            return Err(name::IMAGE_GUEST_BYTES_COMPRESSED);
+        }
+        if self.ledger.homes.has_skipped_writer(range.base, range.base + range.len)
+            || self.ledger.homes.has_skipped_writer(meta.base, meta.base + meta.len)
+        {
+            return Err(hole::READ_BEFORE_WRITE);
+        }
+        if let Some((why, _)) = self.ledger.unproven(base, level, last_level, layers, e.holes_for_plane(DsPlane::Depth, layers), e.incomplete) {
+            return Err(why);
+        }
+        Ok(())
     }
 }
 
@@ -767,6 +815,16 @@ impl Entry {
     }
 
     pub(super) fn check_texture_plane(&self, plane: DsPlane, s: &TextureSpec, write: bool) -> Result<(), &'static str> {
+        self.texture_plane_range(plane, s, write, false).map(|_| ())
+    }
+
+    /// This read relies on native texels despite the descriptor's different
+    /// guest storage mode. The caller still has to establish contents.
+    pub(super) fn native_only_depth_read(&self, s: &TextureSpec, write: bool) -> bool {
+        !write && !tsharp::guest_compression_enabled(&s.t.raw) && self.depth_layout.is_some_and(|d| !d.depth.is_plain())
+    }
+
+    fn texture_plane_range(&self, plane: DsPlane, s: &TextureSpec, write: bool, native_only: bool) -> Result<GuestRange, &'static str> {
         let p = self.checked_plane(plane, self.image, (0, self.levels), (0, self.layers))?;
         let allowed = match plane {
             DsPlane::Depth => matches!(s.dim, Dim::D2 | Dim::D2Array | Dim::D2Msaa | Dim::D2MsaaArray)
@@ -787,6 +845,10 @@ impl Entry {
         let mut ask = PlaneLayout::from_native(s.t.base, s.desc, layout, s.samples);
         match (p.htile, compressed_view) {
             (None, false) => {}
+            // VkImageViewCreateInfo: subresourceRange selects "the set of mipmap
+            // levels and array layers to be accessible to the view". A sampled
+            // depth aspect uses the held VkImage's own format and storage.
+            (Some(meta), false) if native_only => ask.htile = Some(meta),
             (Some(meta), true) if !write => {
                 // Mesa ac_set_mutable_tex_desc_fields: META_DATA_ADDRESS is
                 // in 256-byte units. TC-compatible MSAA HTILE requires ITERATE_256.
@@ -800,12 +862,11 @@ impl Entry {
             }
             _ => return Err(plane.storage_error()),
         }
-        let candidate = if plane == DsPlane::Depth && self.made == Made::Depth && ask.layers > p.layers {
+        let candidate = if !native_only && plane == DsPlane::Depth && self.made == Made::Depth && ask.layers > p.layers {
             self.depth_layout.ok_or(plane.layout_error())?.resized(ask.layers)?.depth
         } else {
             p
         };
-        candidate.check(plane, ask, (s.base_level, s.view_levels), (s.base_layer, s.view_layers))?;
-        Ok(())
+        candidate.check(plane, ask, (s.base_level, s.view_levels), (s.base_layer, s.view_layers))
     }
 }

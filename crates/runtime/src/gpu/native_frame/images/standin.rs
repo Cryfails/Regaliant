@@ -270,10 +270,22 @@ impl NativeImages {
         if e.samples != 1 {
             return Err(name::IMAGE_MSAA_COPY);
         }
-        e.check_texture_plane(which, s, false)?;
+        if which == DsPlane::Depth {
+            self.check_sampled_depth(e, s)?;
+        } else {
+            e.check_texture_plane(which, s, false)?;
+        }
         // The copy uses the source aspect's packed format (Vulkan Copy
         // Commands, Depth/Stencil Aspect Copy), over the complete destination.
-        e.checked_plane(which, e.image, (0, s.levels), (0, s.layers))?;
+        let levels = (0, s.levels);
+        let layers = (0, s.layers);
+        let backing = e.checked_plane(which, e.image, levels, layers)?;
+        if which == DsPlane::Depth && e.native_only_depth_read(s, false)
+            && ((s.base_level, s.view_levels) != levels || (s.base_layer, s.view_layers) != layers)
+        {
+            let range = backing.check(which, backing, levels, layers)?;
+            self.check_held_depth_texels(e, owner, range, levels, layers)?;
+        }
         if which == DsPlane::Stencil {
             e.check_stencil_read(arena, e.image, (0, s.levels), (0, s.layers))?;
         } else if e.depth_layout.is_some_and(|d| arena.gpu_written(d.depth.range())) {

@@ -7,7 +7,7 @@ mod dense;
 mod depthslice4;
 mod tsharp;
 mod target_spec;
-mod planes;
+pub(super) mod planes;
 mod ledger;
 mod upload;
 mod stagingretire;

@@ -44,6 +44,112 @@ fn assert_depth_layers(r: &mut Run, layers: u32, named: std::ops::Range<u32>, va
     }
 }
 
+#[test]
+fn depthfix_short_htile_bind_requires_a_fill_and_preserves_uncovered_layers() {
+    let Some(_device) = device() else { return };
+    let full = array(4, 3, 1);
+    let short = array(3, 2, 1);
+    let stride = htile_size_of(&full) / 4;
+    let before = 0.75;
+    let after = 0.25;
+    let mut r = bind(full, Made::Depth, &[(DEPTH_HTILE, 4 * stride, metaclear::htile_word(before, false))], Some(htile_bind_of(&full, before, 0, true)));
+    let held = r.image();
+    let mut holes = HoleList::default();
+    let arena = OneRun { base: 0, bytes: Vec::new(), save_holes: Vec::new() };
+    let mut rebind = |r: &mut Run, coverage: GuestRange| {
+        r.im.meta_filled(coverage, metaclear::htile_word(after, false));
+        let before = r.rec.dst_uses();
+        let mut io = Io { arena: &arena, rec: &mut r.rec, holes: &mut holes };
+        assert_eq!(r.im.target(&mut io, short, Made::Depth, Some(htile_bind_of(&short, after, 0, true)), None).unwrap().image, held);
+        r.rec.dst_uses() - before
+    };
+    let slice2 = DEPTH_HTILE + 2 * stride;
+    let slice3 = DEPTH_HTILE + 3 * stride;
+    assert_eq!(rebind(&mut r, GuestRange { base: slice3, len: stride }), 0);
+    assert!(r.im.start_holes(DEPTH_BASE).is_empty());
+    assert_eq!(rebind(&mut r, GuestRange { base: slice2, len: stride / 2 }), 0);
+    assert!(r.im.start_holes(DEPTH_BASE).iter().any(|h| h.name == metaclear::name::FILL_PARTIAL));
+    assert!(all_f32(&depth_of(&mut r, 2), before));
+    assert_eq!(rebind(&mut r, GuestRange { base: slice2, len: stride }), 1);
+    assert!(all_f32(&depth_of(&mut r, 2), after));
+    assert!(all_f32(&depth_of(&mut r, 3), before));
+    assert!(matches!(r.im.meta.find(slice3, slice3 + stride), metaclear::Found::Whole(_)));
+    // A fill of the whole shorter prefix still reaches only layers 0..3.
+    assert_eq!(rebind(&mut r, GuestRange { base: DEPTH_HTILE, len: 3 * stride }), 1);
+    assert!(all_f32(&depth_of(&mut r, 0), after));
+    assert!(all_f32(&depth_of(&mut r, 3), before));
+}
+
+#[test]
+fn depthfix_alias_colour_store_uses_reshape_and_keeps_the_latest_writer_proof() {
+    let Some(_device) = device() else { return };
+    let t = array(1, 0, 1);
+    let m = htile_bind_of(&t, 0.25, 0, true);
+    let mut r = bind(t, Made::Depth, &[], Some(m));
+    let depth = r.image();
+    let mut holes = HoleList::default();
+    let arena = OneRun { base: 0, bytes: Vec::new(), save_holes: Vec::new() };
+    let uses = ImageUses::default();
+    let mut io = Io { arena: &arena, rec: &mut r.rec, holes: &mut holes };
+
+    let mut invalid = depthfix_tsharp(DEPTH_BASE, SIDE, 22, 24);
+    invalid[5] |= 1 << 4;
+    assert_eq!(r.im.survey_texture(&invalid, false, uses), vec![name::TARGET_DEPTH_LAYOUT_CHANGED]);
+    assert_eq!(r.im.texture_used(&mut io, &invalid, false, uses), Err(name::TARGET_DEPTH_LAYOUT_CHANGED));
+
+    let color = depthfix_tsharp(DEPTH_BASE, 64, 71, 27);
+    assert_eq!(r.im.texture_used(&mut io, &color, true, uses), Err(name::SURFACE_ALIAS), "one command cannot write two shapes at one base");
+    r.im.set_command(1);
+    r.im.refused_write_levels(DEPTH_BASE, 0, 0, (0, 1));
+    r.im.set_command(2);
+    assert!(r.im.survey_texture(&color, true, uses).is_empty());
+    let store = r.im.texture_used(&mut io, &color, true, uses).unwrap();
+    assert_ne!(store.image, depth);
+    assert_eq!(store.format, vk::Format::R16G16B16A16_SFLOAT);
+    assert!(r.im.unproven_contents(DEPTH_BASE, 0, 0, (0, 1)).is_some());
+
+    io.rec.image_use(store.image, store.image_aspect, Use::TransferDst);
+    let range = full_range(vk::ImageAspectFlags::COLOR, 1, 1);
+    unsafe {
+        ctx().device.cmd_clear_color_image(io.rec.cmd(), store.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &vk::ClearColorValue { float32: [0.25; 4] }, &[range]);
+    }
+    r.im.mark_written_levels(DEPTH_BASE, 0, 0, (0, 1));
+    r.im.set_command(3);
+    assert!(r.im.survey_texture(&color, false, uses).is_empty());
+    assert!(r.im.unproven_contents(DEPTH_BASE, 0, 0, (0, 1)).is_none());
+    assert_eq!(r.im.texture_used(&mut io, &color, false, uses).unwrap().image, store.image);
+    r.im.refused_write_levels(DEPTH_BASE, 0, 0, (0, 1));
+    assert_eq!(r.im.unproven_contents(DEPTH_BASE, 0, 0, (0, 1)).map(|(n, _)| n), Some(hole::READ_BEFORE_WRITE));
+}
+
+#[test]
+fn depthfix_native_depth_read_reuses_the_view_and_supplies_the_strict_snapshot() {
+    let Some(_device) = device() else { return };
+    let t = array(1, 0, 1);
+    let m = htile_bind_of(&t, 0.25, 0, true);
+    let mut r = bind(t, Made::Depth, &[(m.base, m.size.unwrap(), metaclear::htile_word(0.25, false))], Some(m));
+    let image = r.image();
+    let mut holes = HoleList::default();
+    let arena = OneRun { base: 0, bytes: Vec::new(), save_holes: Vec::new() };
+    let uses = ImageUses::default();
+    let words = depthfix_tsharp(DEPTH_BASE, SIDE, 22, 24);
+    assert!(r.im.survey_texture(&words, false, uses).is_empty());
+
+    let mut io = Io { arena: &arena, rec: &mut r.rec, holes: &mut holes };
+    let view = r.im.texture_used(&mut io, &words, false, uses).unwrap();
+    assert_eq!((view.image, view.aspect), (image, vk::ImageAspectFlags::DEPTH));
+    assert_eq!(r.im.texture_used(&mut io, &words, false, uses), Ok(view));
+    let copy = r.im.texture_pre_draw_copy(&mut io, &words, uses).unwrap();
+    assert_ne!(copy.image, view.image);
+    assert!(all_f32(&r.rec.read(copy.image, copy.image_aspect, copy.aspect, 0, (SIDE, SIDE), (SIDE * SIDE * 4) as usize), 0.25));
+
+    r.im.memory_written(GuestRange { base: m.base, len: m.size.unwrap() });
+    assert_eq!(r.im.survey_texture(&words, false, uses), vec![name::IMAGE_GUEST_BYTES_COMPRESSED]);
+    let mut io = Io { arena: &arena, rec: &mut r.rec, holes: &mut holes };
+    assert_eq!(r.im.texture_used(&mut io, &words, false, uses), Err(name::IMAGE_GUEST_BYTES_COMPRESSED));
+    assert_eq!(r.im.texture_pre_draw_copy(&mut io, &words, uses), Err(name::IMAGE_GUEST_BYTES_COMPRESSED));
+}
+
 /// The pure part: the range the clear command gets. A bound target has one level (the target registers refuse a mip other than
 /// 0 and a level count other than 1), a surface the store holds has its own, and the range is every one of them.
 #[test]

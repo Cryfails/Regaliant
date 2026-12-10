@@ -1119,7 +1119,7 @@ fn a_texture_use_whatever_its_route_is_refused_by_the_refills_name_before_any_co
     // These entries own no Vulkan handles. Disarm the store before an
     // assertion can unwind into the real device destructor.
     done(s);
-    assert_eq!(mismatched, Some(name::SURFACE_ALIAS));
+    assert_eq!(mismatched, Some(IMAGE_REFILL_DEPTH_RANGE), "a distinct shape still cannot use pending raw bytes of an unproved depth refill");
     assert_eq!(got, [Some(IMAGE_REFILL_DEPTH_RANGE); 2]);
     assert_eq!(other, Ok(()));
     assert!(rec.0.is_empty(), "{:?}", rec.0);

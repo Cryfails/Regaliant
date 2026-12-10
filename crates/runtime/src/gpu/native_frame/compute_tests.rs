@@ -2349,6 +2349,52 @@ mod seam_consumer {
     }
 
     #[test]
+    fn depthfix_native_depth_clear_feeds_a_plain_read_and_indirect_dispatch() {
+        use crate::gpu::native_frame::images::{with_depthfix_clear, NativeImages};
+
+        with_depthfix_clear(|images, tsharp, held| {
+            let run = |t: &mut Rig, images: &mut NativeImages| {
+                let words = image_program();
+                let p = hash_of(&words);
+                put_program(&mut t.arena, 0x800, &words);
+                let (mut regs, _) = image_regs(&words);
+                for (i, w) in tsharp.into_iter().chain(vsharp(ARGS, 64)).enumerate() {
+                    regs.set(Space::Sh, REG_USER_DATA + i as u32, w);
+                }
+                let mut prog = program(vec![CsBinding { res: 0, kind: BindKind::Image, writes: false }, buffer(1, true)]);
+                prog.rsrc2 = (12 << 1) | (1 << 7);
+                t.store.0.insert(p, prog);
+                let mut slots = Slots::default();
+                slots.0.insert(p, ComputeSlots { sgpr: 0, res: vec![slot(0, 1, ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false }), slot(1, 2, raw_buffer())], watchdog: None, bindings: 3 });
+                let reader = hash_of(&READER);
+                slots.0.insert(reader, ComputeSlots { sgpr: 0, res: vec![slot(0, 1, raw_buffer())], watchdog: None, bindings: 2 });
+                t.c = SeamCompute::new(Arc::new(slots), Box::new(FakeGpu(t.gpu.clone())));
+
+                let io = Io { arena: &t.arena, rec: &mut t.rec, holes: &mut t.holes };
+                let mut cx = Ctx::replay(io, images, &t.store, &mut t.unrun);
+                cx.ring = 0x9000;
+                let write = t.c.dispatch(&at(), &direct_packet([1, 1, 1], 0), p, &regs, &mut cx);
+                let args = GuestRange { base: ARGS, len: 12 };
+                let indirect = DispatchPacket { groups: None, indirect: Some(args), initiator: INITIATOR_COMPUTE_SHADER_EN, predicated: false };
+                let read = t.c.dispatch(&At { seq: at().seq + 1, ..at() }, &indirect, reader, &regs_for(READER_AT, TABLE), &mut cx);
+                (write, read)
+            };
+
+            let mut t = rig(vec![]);
+            assert_eq!(run(&mut t, images), (Verdict::Done, Verdict::Done), "{:?}", t.holes.0);
+            assert!(t.rec.log.iter().any(|s| *s == format!("image {} Read", held.image.as_raw())));
+            assert!(matches!(t.gpu.lock().runs.last().unwrap().1, Launch::Indirect { .. }));
+
+            images.refused_write_levels(held.base, 0, 0, (0, 1));
+            let mut t = rig(vec![]);
+            let (writer, consumer) = run(&mut t, images);
+            assert_ne!(writer, Verdict::Done);
+            assert_eq!(consumer, Verdict::SkipDetail(refusal::INDIRECT_ARGS_UNRUN_WRITER, 0));
+            assert!(t.gpu.lock().runs.is_empty());
+        });
+    }
+
+    #[test]
     fn a_storage_image_and_a_written_buffer_come_through_the_image_store_and_the_arena() {
         let words = image_program();
         let p = hash_of(&words);

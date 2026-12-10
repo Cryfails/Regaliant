@@ -31,8 +31,10 @@
 #![allow(dead_code)]
 
 pub mod attempt;
+pub mod bind;
 pub mod make;
 pub mod offer;
+pub mod pool;
 pub mod units;
 
 use ash::vk;
@@ -184,6 +186,11 @@ pub struct MapEvent {
 /// by semaphores). Nothing on the CPU waits for a bind. Implemented by prtb3bind; a test double records the lists.
 pub trait SparseBinds {
     fn queue(&mut self, image: vk::Image, list: BindList) -> u64;
+    /// The same, with the refusal by name (`prt_page_pool_full` and the others of `images::name`, or the spine's stop name) for a caller that sends an
+    /// image to the dense fallback. The default cannot refuse (a test double). A binder's `queue` returns 0, "nothing to wait", on a refusal.
+    fn try_queue(&mut self, image: vk::Image, list: BindList) -> Result<u64, &'static str> {
+        Ok(self.queue(image, list))
+    }
 }
 
 #[cfg(test)]

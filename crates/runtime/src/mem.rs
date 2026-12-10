@@ -1645,6 +1645,9 @@ pub fn same_backing(a: u64, lo: u64, hi: u64) -> (u64, u64) {
     (lo.max(s), hi.min(e))
 }
 
+#[cfg(test)]
+mod same_backing_tests;
+
 fn set_view(w: u64, on: bool) {
     use std::sync::atomic::Ordering;
     let i = ((w - GUEST_BASE) >> mixed_shift()) as usize;

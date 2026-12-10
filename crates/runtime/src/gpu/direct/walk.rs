@@ -852,6 +852,7 @@ mod part_tests {
         fill_mode_non_solid: true,
         wide_lines: true,
         legacy_vertex_attributes: false, depth_range_unrestricted: true, depth_clip_control: false, provoking_last: false, depth_clamp_control: false,
+        ..Capabilities::OFF
     };
     const WINDOW: Window = Window { flip: 25, priced: false, max_push: 32, ubo_align: 64 };
     const CBS: [u64; 2] = [0x71, 0x72];
@@ -1046,7 +1047,8 @@ mod part_tests {
                 | ShaderState::RasterSamples(_) | ShaderState::SampleMask(..) | ShaderState::AlphaToCoverage(_)
                 | ShaderState::AlphaToOne(_) | ShaderState::LogicOpEnable(_) | ShaderState::LogicOp(_)
                 | ShaderState::BlendEnable(..) | ShaderState::BlendEquation(..) | ShaderState::ColorWriteMask(..)
-                | ShaderState::DepthClipNegativeOneToOne(_) | ShaderState::ProvokingVertex(_) | ShaderState::DepthClampRange(_) => false,
+                | ShaderState::DepthClipNegativeOneToOne(_) | ShaderState::ProvokingVertex(_) | ShaderState::DepthClampRange(_)
+                | ShaderState::SampleLocationsEnable(_) | ShaderState::SampleLocations { .. } => false,
             },
         }
     }

@@ -917,7 +917,8 @@ pub enum Kind {
     /// viewport index (`vs_out_unsupported:viewport_index`, and the device is brought up without `multiViewport`), the clip
     /// rectangles behind PA_SC_CLIPRECT_RULE (`cliprect_rule_unmodeled`), the line stipple behind
     /// PA_SC_MODE_CNTL_0.LINE_STIPPLE_ENABLE, the sample locations, centroid priorities and MSAA fields behind
-    /// PA_SC_AA_CONFIG.MSAA_NUM_SAMPLES (`msaa_unsupported`: one sample per pixel), the conservative rasterization parameters
+    /// PA_SC_AA_CONFIG.MSAA_NUM_SAMPLES (a one-sample draw never reads them; a multisampled draw's are `msaa::decide`'s, each a value or a named
+    /// refusal, and the draw's sample locations, centroid priorities and AA_CONFIG fields are there decided), the conservative rasterization parameters
     /// behind OVER_RAST_ENABLE and UNDER_RAST_ENABLE, the stereo state behind PA_STEREO_CNTL, the shading rate combiners behind
     /// the vertex shading rate output.
     Gated,
@@ -1342,12 +1343,13 @@ fn checks() -> &'static [Check] {
     })
 }
 
-/// The refusal of the first field of register `addr` that does not hold its value in `word` (only reached on a refusal).
-fn first_bad(addr: u32, when: Need, word: u32) -> &'static str {
+/// The refusal of the first field of register `addr` that does not hold its value in `word` (only reached on a refusal), leaving out the
+/// bits of `skip` (the fields a multisampled draw's `msaa::decide` decides).
+fn first_bad(addr: u32, when: Need, word: u32, skip: u32) -> &'static str {
     for f in FIELDS {
         let Kind::Is(want) = f.kind else { continue };
         let m = if f.bits >= 32 { !0 } else { (1u32 << f.bits) - 1 };
-        if f.addr == addr && f.when == when && (word >> f.lo) & m != want {
+        if f.addr == addr && f.when == when && (word >> f.lo) & m != want && (m << f.lo) & !skip != 0 {
             return f.refusal;
         }
     }
@@ -1430,6 +1432,13 @@ pub fn scissor_exceeds(scissor: (i32, i32, i32, i32), rect: [f32; 4]) -> bool {
 /// `Check` list (about twenty registers, five of them only for line or point draws): a load, an exclusive or and a mask each,
 /// plus the window offset word and the four guard band words; no allocation, no GPU work, nothing recorded.
 pub fn raster_registers(regs: &Regs, lines: bool, points: bool) -> Result<(), &'static str> {
+    raster_registers_ms(regs, lines, points, false)
+}
+
+/// `raster_registers` for a draw of `msaa` (more than one sample, `msaa::decide`): PA_SC_MODE_CNTL_0.MSAA_ENABLE (bit 0, row ctx-0698) and
+/// PA_SC_MODE_CNTL_1.PS_ITER_SAMPLE (bit 16, row ctx-0718) are the multisample state's own, decided there (`msaa::refusal::MSAA_DISABLED`,
+/// `PS_ITER_INCONSISTENT`), so they are left out here; a one-sample draw holds both clear as it always did. Same cost: the skip is one `and`.
+pub fn raster_registers_ms(regs: &Regs, lines: bool, points: bool, msaa: bool) -> Result<(), &'static str> {
     for c in checks() {
         let read = match c.when {
             Need::Always => true,
@@ -1438,8 +1447,13 @@ pub fn raster_registers(regs: &Regs, lines: bool, points: bool) -> Result<(), &'
         };
         if read {
             let word = ctx(regs, c.addr);
-            if (word ^ c.want) & c.mask != 0 {
-                return Err(first_bad(c.addr, c.when, word));
+            let skip = match (msaa, c.addr) {
+                (true, 0x28A48) => 1,
+                (true, 0x28A4C) => 1 << 16,
+                _ => 0,
+            };
+            if (word ^ c.want) & c.mask & !skip != 0 {
+                return Err(first_bad(c.addr, c.when, word, skip));
             }
         }
     }
@@ -2058,6 +2072,43 @@ mod tests {
             }
         }
         assert!(tried > 1000);
+    }
+
+    #[test]
+    fn a_multisampled_draw_leaves_the_two_multisample_rows_to_the_multisample_decode_and_changes_nothing_else() {
+        // One sample: `raster_registers_ms(false)` is `raster_registers` for every word of the two rows and of every checked row.
+        let mut tried = 0;
+        for f in FIELDS.iter().filter(|f| matches!(f.kind, Kind::Is(_))) {
+            for i in 0..f.count {
+                for v in values(f.bits) {
+                    let mut r = raster_baseline();
+                    put(&mut r, f, i, v);
+                    for (lines, points) in [(false, false), (true, true)] {
+                        assert_eq!(raster_registers_ms(&r, lines, points, false), raster_registers(&r, lines, points), "{} instance {i} = {v:#x}", f.name);
+                    }
+                    tried += 1;
+                }
+            }
+        }
+        assert!(tried > 100);
+        // Multisampled: MSAA_ENABLE (ctx-0698, bit 0 of 0x28A48) and PS_ITER_SAMPLE (ctx-0718, bit 16 of 0x28A4C) are not this table's; every other
+        // checked row refuses as before, and so does every other bit of those two registers.
+        for (addr, bit) in [(0x28A48u32, 0u32), (0x28A4C, 16)] {
+            let mut r = raster_baseline();
+            let w = ctx(&r, addr) ^ (1 << bit);
+            set(&mut r, addr, w);
+            assert!(raster_registers(&r, false, false).is_err(), "{addr:#x} bit {bit} one sample");
+            assert_eq!(raster_registers_ms(&r, false, false, true), Ok(()), "{addr:#x} bit {bit} multisampled");
+        }
+        for f in FIELDS.iter().filter(|f| matches!(f.kind, Kind::Is(_)) && !matches!((f.addr, f.lo), (0x28A48, 0) | (0x28A4C, 16))) {
+            for i in 0..f.count {
+                for v in values(f.bits) {
+                    let mut r = raster_baseline();
+                    put(&mut r, f, i, v);
+                    assert_eq!(raster_registers_ms(&r, true, true, true), raster_registers(&r, true, true), "{} instance {i} = {v:#x}", f.name);
+                }
+            }
+        }
     }
 
     #[test]

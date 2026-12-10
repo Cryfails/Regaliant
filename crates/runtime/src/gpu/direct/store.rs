@@ -26,6 +26,7 @@ pub(crate) mod layout;
 mod native;
 pub(crate) mod census;
 mod floatcensus;
+mod lanescensus;
 pub(in crate::gpu::native_pass) mod recipe;
 pub(crate) mod ready;
 pub(crate) mod shared;

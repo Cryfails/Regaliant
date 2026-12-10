@@ -2052,6 +2052,9 @@ mod tests {
     /// Measures the cost of a hit.
     #[test]
     fn heap_watch_records_the_write_of_threads_created_after_arming() {
+        if !crate::mem::test_state::isolated(concat!(module_path!(), "::heap_watch_records_the_write_of_threads_created_after_arming")) {
+            return;
+        }
         let _t = crate::heapwatch::TEST_LOCK.lock();
         let h = unsafe { AddVectoredExceptionHandler(1, Some(step_handler)) };
         let buf: Box<[std::sync::atomic::AtomicU64; 16]> = Box::new([const { std::sync::atomic::AtomicU64::new(0) }; 16]);

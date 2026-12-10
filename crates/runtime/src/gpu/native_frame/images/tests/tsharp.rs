@@ -567,6 +567,8 @@ fn a_store_only_view_does_not_own_the_dcc_start_hole_of_the_image_it_makes() {
 /// are two mappings (two sampler objects), the same DST_SEL on two formats of different encoding likewise.
 #[test]
 fn a_border_mapping_is_the_views_own_and_only_for_an_opaque_black_border() {
+    // The device report is made up false for this test (a device with `borderColorSwizzleFromImage` needs no mapping).
+    let _device = crate::mem::test_state::device_report::set_border_from_image(false);
     let s = |border: u32| [5, 0, 0, border << 30];
     let t = |dst: u32, format: u32| [0x1000, format << 20, 0, (9 << 28) | dst, 0, 0, 0, 0];
     assert_eq!(border_map(&s(1), &t(0xfac, 0)), None);
@@ -577,12 +579,35 @@ fn a_border_mapping_is_the_views_own_and_only_for_an_opaque_black_border() {
     }
 }
 
+/// A device that offers `borderColorSwizzleFromImage` (the report is made up true): the implementation reads the view's own mapping, so an
+/// opaque black border under a swizzled view needs no mapping on the sampler (`border_map`'s rule, stated at its definition and at
+/// `vk::border_color_swizzle_from_image`). Everything else `border_map` answers is the same as without it: the integer class is not about
+/// components, so an integer view still takes it. (The made-up false report is the must-change-nothing case: today's answers, above.)
+#[test]
+fn a_device_that_reads_the_views_border_mapping_needs_no_sampler_mapping() {
+    let s = |border: u32, mode: u32| [mode | mode << 3 | mode << 6, 0, 0, border << 30];
+    let t = |dst: u32, format: u32| [0x1000, format << 20, 0, (9 << 28) | dst, 0, 0, 0, 0];
+    let (r8_uint, r8_unorm) = (5, 1);
+    {
+        let _device = crate::mem::test_state::device_report::set_border_from_image(false);
+        assert_eq!(border_map(&s(1, 2), &t(0x1a4, r8_unorm)), Some((0x1a4, false)));
+    }
+    let _device = crate::mem::test_state::device_report::set_border_from_image(true);
+    assert_eq!(border_map(&s(1, 2), &t(0x1a4, r8_unorm)), None, "the device reads the view's mapping");
+    assert_eq!(border_map(&s(1, 2), &t(0xfac, r8_unorm)), None);
+    assert_eq!(border_map(&s(1, 6), &t(0x1a4, r8_uint)), Some((0xfac | BORDER_INT, false)), "the integer class stays");
+    assert_eq!(border_map(&s(0, 6), &t(0x1a4, r8_uint)), Some((0xfac | BORDER_INT, false)));
+    assert_eq!(border_check(&s(3, 6), &t(0x1a4, r8_unorm)), Err(name::SAMPLER_BORDER_CUSTOM_MAPPED), "a custom border is named whatever the device reads");
+}
+
 /// The integer class of a border (`border_map`, Vulkan "Instruction/Format/Sampler/Image View Validation": an INT `borderColor` goes with integer
 /// formats, a FLOAT one with the others): an integer view of an S# that addresses with its border takes the INT forms whatever its DST_SEL and
 /// whichever of the three predefined colours the S# states; an S# that does not address with its border, and a float view, are as before. A
 /// custom border (type 3) under a view that remaps or reclasses it is `border_check`'s named refusal.
 #[test]
 fn an_integer_view_takes_the_int_border_class_and_a_custom_border_under_a_remapping_view_is_named() {
+    // The device report is made up false for this test (a device with `borderColorSwizzleFromImage` needs no mapping).
+    let _device = crate::mem::test_state::device_report::set_border_from_image(false);
     let s = |border: u32, mode: u32| [mode | mode << 3 | mode << 6, 0, 0, border << 30];
     let t = |dst: u32, format: u32| [0x1000, format << 20, 0, (9 << 28) | dst, 0, 0, 0, 0];
     let (r8_uint, r8_unorm) = (5, 1);
@@ -660,6 +685,9 @@ fn with_format(id: u32) -> [u32; 8] {
 /// of the bit decode the same; the counts are kept only when the census tool asked (`census_counts_on`), and restart each frame.
 #[test]
 fn r5_resource_level_zero_is_counted_by_name_and_refuses_nothing() {
+    if !crate::mem::test_state::isolated(concat!(module_path!(), "::r5_resource_level_zero_is_counted_by_name_and_refuses_nothing")) {
+        return;
+    }
     census_counts_on();
     let mut s = NativeImages::new();
     let (one, zero) = (good(), with_level(good(), 0));

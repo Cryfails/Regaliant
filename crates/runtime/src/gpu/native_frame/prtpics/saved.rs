@@ -32,7 +32,15 @@ impl Batch {
             .copied()
             .unwrap_or(false)
     }
+
+    pub fn missing(&self) -> bool {
+        self.valid.is_empty() || self.valid.iter().any(|known| !known)
+    }
 }
+
+pub(super) const STALE: &str = "prt_picture_saved_before_frame_write";
+pub(super) const TIMING_UNPROVEN: &str = "prt_picture_saved_timing_unproven";
+pub(super) const MISSING: &str = "prt_picture_saved_bytes_missing";
 
 enum Source<'a> {
     Packed(Packed),
@@ -43,6 +51,7 @@ enum Source<'a> {
 pub(super) struct Reference<'a> {
     source: Source<'a>,
     block: Block,
+    samples: u32,
     note: Option<String>,
 }
 
@@ -55,13 +64,27 @@ impl<'a> Reference<'a> {
         format: Format,
     ) -> Self {
         let mut note = None;
-        let source = match Packed::open(save, frame, key, facts, format) {
+        // savefmt::SavedTexels defines packed levels and slices, with no
+        // sample axis. Only guest blocks with a proved MSAA layout carry all samples.
+        let packed = if facts.samples == 1 {
+            Packed::open(save, frame, key, facts, format)
+        } else {
+            Ok(None)
+        };
+        let source = match packed {
             Ok(Some(packed)) => Source::Packed(packed),
             // If a matching record is bad, keep the refusal visible. A weaker
             // source would hide the error in the capture.
             Err(reason) => Source::Missing(reason),
             Ok(None) => {
-                note = Some("prt_picture_old_gimg_absent".into());
+                note = Some(
+                    if facts.samples == 1 {
+                        "prt_picture_old_gimg_absent"
+                    } else {
+                        "prt_picture_old_gimg_no_samples"
+                    }
+                    .into(),
+                );
                 match Guest::new(save, frame, key.base, facts, format.block) {
                     Ok(guest) => Source::Guest(guest),
                     Err(reason) => Source::Missing(reason),
@@ -71,6 +94,7 @@ impl<'a> Reference<'a> {
         Self {
             source,
             block: format.block,
+            samples: facts.samples,
             note,
         }
     }
@@ -103,21 +127,24 @@ impl<'a> Reference<'a> {
             }
             source => source,
         };
-        let mut raw = vec![0; units * count as usize * block.bytes as usize];
-        batch.valid.resize(units * count as usize, false);
+        let planes = count * self.samples;
+        let mut raw = vec![0; units * planes as usize * block.bytes as usize];
+        batch.valid.resize(units * planes as usize, false);
         let mut blocks = HashMap::new();
-        for slice in 0..count {
-            let start = slice as usize * units;
+        for plane in 0..planes {
+            let slice = first + plane / self.samples;
+            let sample = plane % self.samples;
+            let start = plane as usize * units;
             let valid = &mut batch.valid[start..start + units];
             let at = start * block.bytes as usize;
             let output = &mut raw[at..at + units * block.bytes as usize];
             match source {
-                Source::Packed(p) => match p.read(mip, first + slice, output) {
+                Source::Packed(p) => match p.read(mip, slice, output) {
                     Ok(available) => valid.fill(available),
                     Err(reason) => batch.issue = Some(reason),
                 },
                 Source::Guest(g) => {
-                    g.read(mip, first + slice, [cols, rows], output, valid, &mut blocks)
+                    g.read(mip, slice, sample, [cols, rows], output, valid, &mut blocks)
                 }
                 Source::Missing(_) => unreachable!(),
             }
@@ -195,7 +222,7 @@ impl Packed {
         let [w, h, d] = facts.size;
         let matching = |r: &&GimgRec| {
             r.base == key.base
-                && r.vkformat == format.packed.as_raw()
+                && packed_format_matches(r.vkformat, format)
                 && (r.width, r.height, r.depth) == (w, h, d)
                 && r.layers <= facts.layers
                 && r.levels <= facts.levels
@@ -288,6 +315,13 @@ impl Packed {
     }
 }
 
+fn packed_format_matches(raw: i32, format: Format) -> bool {
+    // The capture writer (gpu/images.rs, read_back_cached) names the plain
+    // R16_UNORM, R32_SFLOAT and R8_UINT planes. Older files may name the
+    // equivalent Vulkan depth/stencil storage itself.
+    raw == format.reference.as_raw() || raw == format.packed.as_raw()
+}
+
 struct Guest<'a> {
     save: &'a Save,
     base: u64,
@@ -315,7 +349,10 @@ impl<'a> Guest<'a> {
         let layout = facts
             .layout
             .as_ref()
-            .filter(|l| l.msaa.is_none() && (1u32 << l.elem_log2) == block.bytes)
+            .filter(|l| {
+                l.msaa.as_ref().map_or(1, |ms| ms.frags) == facts.samples
+                    && (1u32 << l.elem_log2) == block.bytes
+            })
             .ok_or("prt_picture_old_guest_layout_unproven")?;
         Ok(Self {
             save,
@@ -331,6 +368,7 @@ impl<'a> Guest<'a> {
         &self,
         mip: u32,
         slice: u32,
+        sample: u32,
         [cols, rows]: [u32; 2],
         output: &mut [u8],
         known: &mut [bool],
@@ -345,7 +383,7 @@ impl<'a> Guest<'a> {
         let bytes = u64::from(self.block.bytes);
         for y in 0..rows {
             for x in 0..cols {
-                let at = address(self.layout, self.base, mip, slice, x, y);
+                let at = address(self.layout, self.base, mip, slice, sample, x, y);
                 if !self.gaps.is_empty() && classify(self.gaps, at, bytes) != State::Mapped {
                     continue;
                 }
@@ -383,6 +421,93 @@ impl<'a> Guest<'a> {
 mod tests {
     use super::*;
     use ash::vk;
+
+    #[test]
+    fn partial_saved_planes_keep_missing_bytes_distinct_from_saved_zeroes() {
+        let mut batch = Batch {
+            raw: Some(vec![0; 4]),
+            valid: vec![true, false, true, true],
+            block: Block {
+                width: 1,
+                height: 1,
+                bytes: 1,
+            },
+            cols: 2,
+            units: 2,
+            issue: None,
+        };
+        assert!(batch.missing());
+        assert!(batch.known(0, 0, 0));
+        assert!(!batch.known(0, 1, 0));
+        assert!(batch.known(1, 1, 0));
+        batch.valid[1] = true;
+        assert!(!batch.missing());
+        batch.valid.clear();
+        batch.raw = None;
+        assert!(batch.missing());
+        assert!(!batch.known(0, 0, 0));
+    }
+
+    #[test]
+    fn saved_depth_and_stencil_plane_names_match_the_capture_writer() {
+        use vk::{Format as F, ImageAspectFlags as A};
+        for (image, aspect, saved, legacy, wrong) in [
+            (
+                F::D16_UNORM_S8_UINT,
+                A::DEPTH,
+                F::R16_UNORM,
+                F::D16_UNORM,
+                F::R16_UINT,
+            ),
+            (
+                F::D32_SFLOAT_S8_UINT,
+                A::DEPTH,
+                F::R32_SFLOAT,
+                F::D32_SFLOAT,
+                F::R32_UINT,
+            ),
+            (
+                F::D32_SFLOAT_S8_UINT,
+                A::STENCIL,
+                F::R8_UINT,
+                F::S8_UINT,
+                F::R8_UNORM,
+            ),
+            (F::R8_UNORM, A::COLOR, F::R8_UNORM, F::R8_UNORM, F::R8_UINT),
+        ] {
+            let format = Format::of(image, aspect).unwrap();
+            assert!(packed_format_matches(saved.as_raw(), format));
+            assert!(packed_format_matches(legacy.as_raw(), format));
+            assert!(!packed_format_matches(wrong.as_raw(), format));
+        }
+    }
+
+    #[test]
+    fn saved_multisample_addresses_follow_each_proven_fragment_and_layer() {
+        use crate::gpu::native_frame::detile::SurfaceDesc;
+        let desc = SurfaceDesc {
+            sw_mode: 27,
+            format: 56,
+            width: 256,
+            height: 128,
+            levels: 1,
+            slices: 2,
+            linear_pitch: None,
+        };
+        let base = 0x4000;
+        for samples in [2, 4, 8] {
+            let layout = NativeLayout::for_game_msaa(&desc, samples).unwrap();
+            let oracle = layout.msaa.as_ref().unwrap();
+            let mut addresses = std::collections::BTreeSet::new();
+            for layer in 0..2 {
+                for sample in 0..samples {
+                    let address = address(&layout, base, 0, layer, sample, 12, 11);
+                    assert_eq!(address, base + oracle.offset(layer, 12, 11, sample));
+                    assert!(addresses.insert(address));
+                }
+            }
+        }
+    }
 
     #[test]
     fn saved_bc_tail_and_uncompressed_volume_use_exact_block_and_slice_sizes() {

@@ -1,11 +1,16 @@
 //! Saved replay only: capture each PRT image on its first recorded read, after its upload
 //! and before later commands can overwrite it. Source locations are resolved descriptor
 //! references, not a trace of the shader's coordinates, branches or filtered results.
+use super::bindless::{self, ViewInfo};
 use super::compute::At;
 use super::detile::NativeLayout;
 use super::file_host::Save;
-use super::images::format_table::{self, Block};
+use super::images::{
+    format_table::{self, Block},
+    sparse::SparseOffer,
+};
 use super::issue::barrier::VkRecorder;
+use super::ring::UseEntry;
 use super::savefmt::level_extent3;
 use ash::vk::{self, Handle};
 use rdna::format::Num;
@@ -15,11 +20,34 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 mod gpu;
+mod label;
 mod saved;
+
+#[derive(Default)]
+pub(super) struct Reads {
+    pub bases: BTreeSet<u64>,
+    pub resolver: bool,
+}
+
+fn resolved_image_slots(at: At, uses: &[UseEntry]) -> BTreeSet<(u32, u32)> {
+    uses.iter()
+        .filter(|row| {
+            row.code == rdna::translate::ring::USE_IMAGE
+                && row.seq == at.seq as u32
+                && row.queue == at.queue
+        })
+        .filter_map(|row| {
+            let binding = u32::try_from(row.addr).ok()?;
+            let index = u32::try_from(row.extra).ok()?;
+            (index != 0).then_some((binding, index))
+        })
+        .collect()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct ImageKey {
     pub base: u64,
+    pub image_base: u64,
     pub image: u64,
     pub aspect: u32,
 }
@@ -33,10 +61,31 @@ pub(super) struct Facts {
     pub layers: u32,
     pub samples: u32,
     pub filled: (u32, u32),
+    pub written_levels: BTreeSet<u32>,
     pub route: &'static str,
     pub layout: Option<NativeLayout>,
     pub residency: ResidencyMap,
     pub compressed_guest: bool,
+    pub backing_ranges: Vec<(u64, u64)>,
+    pub image_written: bool,
+    pub write_unproven: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum ReferenceTiming {
+    FrameStart,
+    Unproven,
+    BeforeWrite,
+}
+
+impl ReferenceTiming {
+    fn issue(self) -> Option<&'static str> {
+        match self {
+            Self::FrameStart => None,
+            Self::BeforeWrite => Some(saved::STALE),
+            Self::Unproven => Some(saved::TIMING_UNPROVEN),
+        }
+    }
 }
 
 pub(super) enum ResidencyMap {
@@ -136,6 +185,8 @@ pub(super) struct FramePictures {
     frame: usize,
     pictures: BTreeMap<ImageKey, Picture>,
     decoder: gpu::Decoder,
+    ring_cursor: usize,
+    coverage: String,
 }
 
 impl FramePictures {
@@ -148,11 +199,20 @@ impl FramePictures {
             frame,
             pictures: BTreeMap::new(),
             decoder: gpu::Decoder::default(),
+            ring_cursor: 0,
+            coverage: String::new(),
         })
     }
 
     /// Returns true only for the first use of this backing image and aspect in this frame.
-    pub fn note_read(&mut self, key: ImageKey, at: At, dispatch: bool, tainted: bool) -> bool {
+    pub fn note_read(
+        &mut self,
+        key: ImageKey,
+        at: At,
+        dispatch: bool,
+        tainted: bool,
+        resolved: bool,
+    ) -> bool {
         let ordinal = self.pictures.len();
         let picture = self.pictures.entry(key).or_insert_with(|| Picture {
             name: format!("texture-{:x}-{ordinal}", key.base),
@@ -162,14 +222,47 @@ impl FramePictures {
         let first = picture.reads.is_empty();
         let kind = if dispatch { "dispatch" } else { "draw" };
         let taint = if tainted { " tainted" } else { "" };
+        let source = if resolved { " device_resolved" } else { "" };
         picture.reads.push(format!(
-            "{kind} q{} #{} submit={} packet={:#x}{taint}",
+            "{kind} q{} #{} submit={} packet={:#x}{taint}{source}",
             at.queue, at.seq, at.submit, at.packet
         ));
         first
     }
 
-    pub fn capture(&mut self, key: ImageKey, facts: Facts, rec: &mut VkRecorder) {
+    /// A device resolver USE_IMAGE entry names the actual binding and slot,
+    /// including all successfully decoded entries of a shader-indexed table.
+    /// The caller has closed rendering and waited for the ring's host barrier.
+    pub fn resolved_views(&mut self, at: At, rec: &VkRecorder) -> Vec<ViewInfo> {
+        let (uses, overflow) = rec.ring().picture_uses_after_fence(&mut self.ring_cursor);
+        if overflow {
+            self.coverage_issue(at, "prt_picture_descriptor_ring_overflow");
+        }
+        let table = bindless::existing();
+        resolved_image_slots(at, &uses).into_iter().filter_map(|(binding, index)| {
+            let view = table.as_ref().and_then(|t| t.slot_view(binding, index));
+            if view.is_none() {
+                self.coverage_issue(at, &format!("prt_picture_descriptor_slot_unavailable binding={binding} index={index}"));
+            }
+            view
+        }).collect()
+    }
+
+    pub fn coverage_issue(&mut self, at: At, reason: &str) {
+        let _ = writeln!(
+            self.coverage,
+            "q{} #{} submit={} packet={:#x} {reason}",
+            at.queue, at.seq, at.submit, at.packet
+        );
+    }
+
+    pub fn capture(
+        &mut self,
+        key: ImageKey,
+        facts: Facts,
+        timing: ReferenceTiming,
+        rec: &mut VkRecorder,
+    ) {
         let picture = self.pictures.get_mut(&key).expect("noted PRT read");
         let folder = self.out.join(&picture.name);
         let [w, h, d] = facts.size;
@@ -183,25 +276,24 @@ impl FramePictures {
                     self.frame,
                     key,
                     &facts,
+                    timing,
                     &mut self.decoder,
                     rec,
                 )
             });
-        let info = outcome.unwrap_or_else(|e| {
-            format!(
-                "prt_picture_incomplete={}",
-                e.replace(['\r', '\n', '\t'], " ")
-            )
-        });
+        let info = outcome
+            .unwrap_or_else(|e| format!("prt_picture_incomplete={e}"))
+            .replace(['\r', '\n', '\t'], " ");
         picture.summary = format!(
-            "{:#x} {:?}/{aspect:?} {w}x{h}x{d} layers={} mips={} samples={} route={} frame={} {info}",
+            "{:#x} {:?}/{aspect:?} {w}x{h}x{d} layers={} mips={} samples={} route={} frame={} reference_timing={} {info}",
             key.base,
             facts.format,
             facts.layers,
             facts.levels,
             facts.samples,
             facts.route,
-            self.frame
+            self.frame,
+            timing.issue().unwrap_or("frame_start"),
         );
     }
 
@@ -226,6 +318,9 @@ impl FramePictures {
             )?;
         }
         write(&self.out.join("textures.tsv"), index)?;
+        if !self.coverage.is_empty() {
+            write(&self.out.join("descriptor-coverage.txt"), self.coverage)?;
+        }
         Ok(format!(
             "{} images in {}",
             self.pictures.len(),
@@ -274,9 +369,19 @@ fn classify(spans: &[(u64, u64)], start: u64, len: u64) -> State {
     }
 }
 
-fn address(layout: &NativeLayout, base: u64, mip: u32, slice: u32, x: u32, y: u32) -> u64 {
+fn address(
+    layout: &NativeLayout,
+    base: u64,
+    mip: u32,
+    slice: u32,
+    sample: u32,
+    x: u32,
+    y: u32,
+) -> u64 {
     let mip = mip as usize;
-    let offset = if layout.thick.is_some() {
+    let offset = if let Some(msaa) = &layout.msaa {
+        msaa.offset(slice, x, y, sample)
+    } else if layout.thick.is_some() {
         layout.offset_3d_mip(mip, x, y, slice)
     } else {
         layout.offset(mip, slice, x, y)
@@ -299,7 +404,15 @@ impl SliceMask {
         }
     }
 
-    fn of(facts: &Facts, base: u64, block: Block, mip: u32, slice: u32, size: [u32; 2]) -> Self {
+    fn of(
+        facts: &Facts,
+        base: u64,
+        block: Block,
+        mip: u32,
+        slice: u32,
+        sample: u32,
+        size: [u32; 2],
+    ) -> Self {
         let [w, h] = size;
         let (cols, rows) = (w.div_ceil(block.width), h.div_ceil(block.height));
         let uniform = |whole| Self {
@@ -312,6 +425,9 @@ impl SliceMask {
                 let Some(layout) = &facts.layout else {
                     return uniform(State::Unknown);
                 };
+                if layout.msaa.as_ref().map_or(1, |ms| ms.frags) != facts.samples {
+                    return uniform(State::Unknown);
+                }
                 let interval = if facts.volume {
                     Some((base, layout.slice_size))
                 } else {
@@ -328,7 +444,7 @@ impl SliceMask {
                 let mut partial = Vec::with_capacity((cols * rows) as usize);
                 for y in 0..rows {
                     for x in 0..cols {
-                        let at = address(layout, base, mip, slice, x, y);
+                        let at = address(layout, base, mip, slice, sample, x, y);
                         partial.push(classify(spans, at, u64::from(block.bytes)));
                     }
                 }
@@ -381,11 +497,19 @@ struct Counts {
     reference_black: u64,
     reference_other: u64,
     reference_missing: u64,
+    reference_stale: u64,
+    reference_timing_unproven: u64,
     old_other_native_black: u64,
 }
 
 impl Counts {
-    fn add(&mut self, region: State, native: [f32; 4], old: Option<[f32; 4]>) {
+    fn add(
+        &mut self,
+        region: State,
+        native: [f32; 4],
+        old: Option<[f32; 4]>,
+        timing: ReferenceTiming,
+    ) {
         match region {
             State::Mapped => self.resident += 1,
             State::Unknown => self.unknown += 1,
@@ -396,6 +520,10 @@ impl Counts {
                 let is_black = native == black;
                 self.native_black += u64::from(is_black);
                 match old {
+                    Some(_) if timing == ReferenceTiming::BeforeWrite => self.reference_stale += 1,
+                    Some(_) if timing == ReferenceTiming::Unproven => {
+                        self.reference_timing_unproven += 1
+                    }
                     Some(p) if p == black => self.reference_black += 1,
                     Some(_) => {
                         self.reference_other += 1;
@@ -409,7 +537,7 @@ impl Counts {
 
     fn text(&self) -> String {
         format!(
-            "resident={} nonresident={} partial={} unknown={} native_opaque_black={} old_opaque_black={} old_other={} old_missing={} native_black_old_other={}",
+            "resident={} nonresident={} partial={} unknown={} native_opaque_black={} old_opaque_black={} old_other={} old_missing={} old_stale={} old_timing_unproven={} native_black_old_other={}",
             self.resident,
             self.nonresident,
             self.mixed,
@@ -418,6 +546,8 @@ impl Counts {
             self.reference_black,
             self.reference_other,
             self.reference_missing,
+            self.reference_stale,
+            self.reference_timing_unproven,
             self.old_other_native_black
         )
     }
@@ -516,65 +646,92 @@ fn side_by_side(w: u32, h: u32, native: &[u8], old: &[u8]) -> Result<Vec<u8>, &'
     Ok(output)
 }
 
+const NONRESIDENT_UNPROVEN: &str = "prt_picture_nonresident_value_unproven";
+
+fn readback_route(
+    residency: &ResidencyMap,
+    route: &'static str,
+    offer: SparseOffer,
+) -> Result<&'static str, &'static str> {
+    // Vulkan Sparse Resources, Accessing Unbound Regions: without
+    // residencyNonResidentStrict, "reads will return poison." A dense fallback
+    // has ordinary bound memory, and its engine fallback name stays visible.
+    match residency {
+        ResidencyMap::Sparse(_) if !offer.strict => Err(NONRESIDENT_UNPROVEN),
+        _ => Ok(route),
+    }
+}
+
+fn layer_batch([w, h]: [u32; 2], samples: u32, limits: &vk::PhysicalDeviceLimits) -> Option<u32> {
+    let bytes = u64::from(w) * u64::from(h) * u64::from(samples) * 16;
+    let storage = u64::from(limits.max_storage_buffer_range);
+    let [x, y, z] = limits.max_compute_work_group_count;
+    if bytes == 0 || bytes > storage || w.div_ceil(8) > x || h.div_ceil(8) > y {
+        return None;
+    }
+    let batch = (((16 << 20u64) / bytes).max(1).min(storage / bytes) as u32)
+        .min(z / samples)
+        .min(limits.max_image_array_layers / samples);
+    let batch = if samples > 1 { batch.min(1) } else { batch };
+    (batch > 0).then_some(batch)
+}
+
 fn render(
     folder: &Path,
     save: &Save,
     frame: usize,
     key: ImageKey,
     facts: &Facts,
+    timing: ReferenceTiming,
     decoder: &mut gpu::Decoder,
     rec: &mut VkRecorder,
 ) -> Result<String, String> {
     let aspect = vk::ImageAspectFlags::from_raw(key.aspect);
     let format = Format::of(facts.format, aspect)?;
-    if facts.samples != 1 {
-        return Err("prt_picture_multisample_unserved".into());
+    if !matches!(facts.samples, 1 | 2 | 4 | 8 | 16 | 32 | 64)
+        || (facts.samples > 1 && (facts.volume || facts.levels != 1))
+    {
+        return Err("prt_picture_sample_shape_unproven".into());
     }
     let c = crate::gpu::vk::ctx();
-    if matches!(facts.residency, ResidencyMap::Sparse(_)) && !c.sparse.strict {
-        return Err("prt_picture_nonresident_value_unproven".into());
-    }
+    let route = readback_route(&facts.residency, facts.route, c.sparse)?;
     let mut old = saved::Reference::new(save, frame, key, facts, format);
     let mut regions_file =
         String::from("# Coordinates in texels, exclusive end. Whole slices use x=0 y=0.\n");
-    let mut levels_file =
-        String::from("mip\twidth\theight\tslices\tcolumns\ttile_width\ttile_height\n");
+    let mut levels_file = String::from(
+        "mip\twidth\theight\tslices\tcolumns\ttile_width\ttile_height\tsamples\treference\n",
+    );
     let mut totals = Counts::default();
     let mut unserved = BTreeSet::new();
+    if let Some(reason) = timing.issue() {
+        unserved.insert(reason.to_string());
+    }
     if let ResidencyMap::Unavailable(reason) = facts.residency {
         unserved.insert(reason.to_string());
     }
     for mip in 0..facts.levels {
         let (w, h, d) = level_extent3(facts.size[0], facts.size[1], mip, facts.size[2]);
         let slices = if facts.volume { d } else { facts.layers };
-        if !(facts.filled.0..=facts.filled.1).contains(&mip) {
+        if !(facts.filled.0..=facts.filled.1).contains(&mip) && !facts.written_levels.contains(&mip)
+        {
             let _ = writeln!(regions_file, "mip={mip} prt_picture_mip_not_uploaded");
             unserved.insert("prt_picture_mip_not_uploaded".to_string());
             continue;
         }
-        let plane_bytes = u64::from(w) * u64::from(h) * 16;
-        let limit = u64::from(c.limits.max_storage_buffer_range);
-        if plane_bytes > limit
-            || w > c.limits.max_compute_work_group_count[0].saturating_mul(8)
-            || h > c.limits.max_compute_work_group_count[1].saturating_mul(8)
-        {
+        let Some(batch) = layer_batch([w, h], facts.samples, &c.limits) else {
             let _ = writeln!(regions_file, "mip={mip} prt_picture_device_readback_limit");
             unserved.insert("prt_picture_device_readback_limit".to_string());
             continue;
-        }
-        // Bound host staging to 16 MiB per side per batch, or one full slice if larger.
-        let batch = (((16 << 20u64) / plane_bytes)
-            .max(1)
-            .min(limit / plane_bytes) as u32)
-            .min(c.limits.max_compute_work_group_count[2])
-            .min(c.limits.max_image_array_layers);
-        let mut native_sheet = Sheet::new(w, h, slices);
-        let mut old_sheet = Sheet::new(w, h, slices);
+        };
+        let mut native_sheet = Sheet::new(w, h, slices * facts.samples);
+        let mut old_sheet = Sheet::new(w, h, slices * facts.samples);
+        let mut missing_bytes = false;
         let block = format.block;
         let slice_pixels = w as usize * h as usize;
         for first in (0..slices).step_by(batch as usize) {
             let count = (slices - first).min(batch);
             let mut reference = old.read(mip, first, count, [w, h]);
+            missing_bytes |= reference.missing();
             let source = gpu::Source {
                 image: vk::Image::from_raw(key.image),
                 format: facts.format,
@@ -583,21 +740,30 @@ fn render(
                 volume: facts.volume,
                 mip,
                 first,
+                samples: facts.samples,
             };
-            let (native, old_pixels) =
-                decoder.read(rec, source, format, [w, h, count], reference.bytes())?;
-            for slot in 0..count {
-                let slice = first + slot;
+            let decoded = decoder.read(rec, source, format, [w, h, count], reference.bytes())?;
+            if let Some(reason) = decoded.reference_issue {
+                missing_bytes = true;
+                unserved.insert(reason);
+            }
+            for slot in 0..count * facts.samples {
+                let slice = first + slot / facts.samples;
+                let sample = slot % facts.samples;
+                let tile = slice * facts.samples + sample;
                 let lo = slot as usize * slice_pixels;
-                let native = &native[lo..lo + slice_pixels];
-                let old_pixels = old_pixels.as_ref().map(|old| &old[lo..lo + slice_pixels]);
+                let native = &decoded.native[lo..lo + slice_pixels];
+                let old_pixels = decoded
+                    .reference
+                    .as_ref()
+                    .map(|old| &old[lo..lo + slice_pixels]);
                 let known = |x: u32, y: u32| reference.known(slot, x, y);
                 let get_old = |x: u32, y: u32| {
                     old_pixels
                         .filter(|_| known(x, y))
                         .map(|v| v[(y * w + x) as usize])
                 };
-                let mask = SliceMask::of(facts, key.base, block, mip, slice, [w, h]);
+                let mask = SliceMask::of(facts, key.base, block, mip, slice, sample, [w, h]);
                 let location = if facts.volume { "z" } else { "layer" };
                 let mut slice_counts = Counts::default();
                 for y in 0..h {
@@ -614,16 +780,16 @@ fn render(
                                 None
                             };
                             if !mask.partial.is_empty() {
-                                counts.add(state, pixel, old);
+                                counts.add(state, pixel, old, timing);
                             }
-                            slice_counts.add(state, pixel, old);
-                            totals.add(state, pixel, old);
+                            slice_counts.add(state, pixel, old, timing);
+                            totals.add(state, pixel, old, timing);
                             x += 1;
                         }
                         if !mask.partial.is_empty() {
                             let _ = writeln!(
                                 regions_file,
-                                "mip={mip} {location}={slice} x={start} y={y} width={} height=1 {} {}",
+                                "mip={mip} {location}={slice} sample={sample} x={start} y={y} width={} height=1 {} {}",
                                 x - start,
                                 state.name(),
                                 counts.text()
@@ -634,15 +800,15 @@ fn render(
                 if mask.partial.is_empty() {
                     let _ = writeln!(
                         regions_file,
-                        "mip={mip} {location}={slice} x=0 y=0 width={w} height={h} {} {}",
+                        "mip={mip} {location}={slice} sample={sample} x=0 y=0 width={w} height={h} {} {}",
                         mask.whole.name(),
                         slice_counts.text()
                     );
                 }
-                native_sheet.fill(slice, w, h, |x, y| {
+                native_sheet.fill(tile, w, h, |x, y| {
                     preview(native[(y * w + x) as usize], format)
                 });
-                old_sheet.fill(slice, w, h, |x, y| {
+                old_sheet.fill(tile, w, h, |x, y| {
                     get_old(x, y).map_or_else(|| missing(x, y), |p| preview(p, format))
                 });
             }
@@ -650,6 +816,14 @@ fn render(
                 unserved.insert(issue);
             }
         }
+        let notes = label::ReferenceNotes {
+            timing,
+            missing: missing_bytes,
+        };
+        if missing_bytes {
+            unserved.insert(saved::MISSING.to_string());
+        }
+        label::mark(&mut native_sheet, &mut old_sheet, notes);
         let [pw, ph] = native_sheet.dims;
         let png = crate::gpu::png::encode;
         write(
@@ -667,15 +841,19 @@ fn render(
         )?;
         let _ = writeln!(
             levels_file,
-            "{mip}\t{w}\t{h}\t{slices}\t{}\t{}\t{}",
-            native_sheet.columns, native_sheet.tile[0], native_sheet.tile[1]
+            "{mip}\t{w}\t{h}\t{slices}\t{}\t{}\t{}\t{}\t{}",
+            native_sheet.columns,
+            native_sheet.tile[0],
+            native_sheet.tile[1],
+            facts.samples,
+            notes.text()
         );
     }
     write(&folder.join("mips.tsv"), levels_file)?;
     write(&folder.join("regions.txt"), regions_file)?;
     let unserved = unserved.into_iter().collect::<Vec<_>>().join(",");
     Ok(format!(
-        "old_source={} {} unavailable={}",
+        "readback_route={route} old_source={} {} unavailable={}",
         old.description(),
         totals.text(),
         if unserved.is_empty() {
@@ -689,6 +867,193 @@ fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolver_image_entries_are_deduplicated_by_array_and_slot_for_this_command() {
+        let at = At {
+            queue: 2,
+            seq: 15,
+            submit: 5,
+            packet: 0x4000,
+        };
+        let row = |queue, seq, code, addr, extra| UseEntry {
+            queue,
+            seq,
+            code,
+            addr,
+            extra,
+        };
+        let image = rdna::translate::ring::USE_IMAGE;
+        let rows = [
+            row(2, 15, image, 44, 3),
+            row(2, 15, image, 44, 9),
+            row(2, 15, image, 45, 3),
+            row(2, 15, image, 44, 3),
+            row(2, 15, image, 44, 0),
+            row(2, 14, image, 44, 4),
+            row(1, 15, image, 44, 5),
+            row(2, 15, rdna::translate::ring::USE_BUFFER, 44, 6),
+        ];
+        assert_eq!(
+            resolved_image_slots(at, &rows),
+            [(44, 3), (44, 9), (45, 3)].into()
+        );
+        assert!(resolved_image_slots(At { seq: 16, ..at }, &rows).is_empty());
+    }
+
+    #[test]
+    fn fabricated_sparse_offers_stop_undefined_hole_reads_and_keep_the_dense_fallback_name() {
+        use super::super::images::{name, sparse::offer::ImageKind};
+        let strict = SparseOffer {
+            binding: true,
+            queue_family: Some(3),
+            strict: true,
+            image2d: true,
+            image3d: true,
+            samples2: true,
+            samples4: true,
+            samples8: true,
+            samples16: true,
+            ..Default::default()
+        };
+        let loose = SparseOffer {
+            strict: false,
+            ..strict
+        };
+        let sparse = ResidencyMap::Sparse(vec![]);
+        let dense = ResidencyMap::Dense(vec![(0x100, 0x200)]);
+        assert_eq!(readback_route(&sparse, "sparse", strict), Ok("sparse"));
+        assert_eq!(
+            readback_route(&sparse, "sparse", loose),
+            Err(NONRESIDENT_UNPROVEN)
+        );
+        for kind in [
+            ImageKind::Image2D,
+            ImageKind::Image3D,
+            ImageKind::Msaa(2),
+            ImageKind::Msaa(4),
+            ImageKind::Msaa(8),
+            ImageKind::Msaa(16),
+        ] {
+            assert_eq!(strict.fallback(kind), None);
+            let route = loose.fallback(kind).unwrap();
+            assert_eq!(route, name::PRT_DEVICE_NOT_STRICT);
+            assert_eq!(readback_route(&dense, route, loose), Ok(route));
+        }
+        for (report, why) in [
+            (
+                SparseOffer {
+                    queue_family: None,
+                    ..strict
+                },
+                name::PRT_SPARSE_NO_QUEUE,
+            ),
+            (
+                SparseOffer {
+                    binding: false,
+                    ..strict
+                },
+                name::PRT_SPARSE_UNSUPPORTED,
+            ),
+        ] {
+            assert_eq!(report.fallback(ImageKind::Image2D), Some(why));
+            assert_eq!(readback_route(&dense, why, report), Ok(why));
+        }
+    }
+
+    #[test]
+    fn multisample_layers_keep_all_samples_in_one_bounded_batch() {
+        let limits = vk::PhysicalDeviceLimits {
+            max_storage_buffer_range: 64 * 1024,
+            max_compute_work_group_count: [8, 8, 64],
+            max_image_array_layers: 64,
+            ..Default::default()
+        };
+        assert_eq!(layer_batch([8, 8], 1, &limits), Some(64));
+        for samples in [2, 4, 8, 16, 32, 64] {
+            assert_eq!(layer_batch([8, 8], samples, &limits), Some(1));
+        }
+        assert_eq!(layer_batch([9, 8], 64, &limits), None);
+        assert_eq!(layer_batch([65, 8], 1, &limits), None);
+        assert_eq!(layer_batch([8, 65], 1, &limits), None);
+        assert_eq!(
+            layer_batch(
+                [8, 8],
+                64,
+                &vk::PhysicalDeviceLimits {
+                    max_compute_work_group_count: [8, 8, 63],
+                    ..limits
+                }
+            ),
+            None
+        );
+        assert_eq!(
+            layer_batch(
+                [8, 8],
+                64,
+                &vk::PhysicalDeviceLimits {
+                    max_image_array_layers: 63,
+                    ..limits
+                }
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn reference_status_is_visible_in_the_png_and_stale_bytes_do_not_count_as_a_match() {
+        use ReferenceTiming::{BeforeWrite, FrameStart, Unproven};
+        for (timing, missing, expected) in [
+            (FrameStart, false, "available"),
+            (BeforeWrite, false, "Saved before frame write"),
+            (FrameStart, true, "Saved bytes missing"),
+            (
+                BeforeWrite,
+                true,
+                "Saved before frame write. Saved bytes missing",
+            ),
+            (Unproven, false, "Saved timing unproven"),
+            (Unproven, true, "Saved timing unproven. Saved bytes missing"),
+        ] {
+            let mut native = Sheet::new(1, 1, 1);
+            let mut old = Sheet::new(1, 1, 1);
+            native.rgba.copy_from_slice(&[1, 2, 3, 255]);
+            old.rgba.copy_from_slice(&[4, 5, 6, 255]);
+            let notes = label::ReferenceNotes { timing, missing };
+            assert_eq!(notes.text(), expected);
+            label::mark(&mut native, &mut old, notes);
+            assert_eq!(native.dims, old.dims);
+            if timing != FrameStart || missing {
+                assert_eq!(
+                    native.dims[1],
+                    5 + 15 * (u32::from(timing != FrameStart) + u32::from(missing))
+                );
+                assert!(old.rgba.chunks_exact(4).any(|p| p == [255; 4]));
+                assert!(!native.rgba.chunks_exact(4).any(|p| p == [255; 4]));
+            } else {
+                assert_eq!(native.dims, [1, 1]);
+            }
+            let start = ((old.dims[1] - 1) * old.dims[0] * 4) as usize;
+            assert_eq!(&old.rgba[start..start + 4], &[4, 5, 6, 255]);
+            assert_eq!(&native.rgba[start..start + 4], &[1, 2, 3, 255]);
+        }
+        let mut counts = Counts::default();
+        let black = [0.0, 0.0, 0.0, 1.0];
+        counts.add(State::Unmapped, black, Some(black), BeforeWrite);
+        counts.add(State::Unmapped, black, Some(black), FrameStart);
+        counts.add(State::Unmapped, black, Some(black), Unproven);
+        counts.add(State::Unmapped, black, None, BeforeWrite);
+        assert_eq!(
+            (
+                counts.native_black,
+                counts.reference_black,
+                counts.reference_stale,
+                counts.reference_timing_unproven,
+                counts.reference_missing
+            ),
+            (4, 1, 1, 1, 1)
+        );
+    }
 
     #[test]
     fn catalog_decodes_color_numbers_blocks_and_known_depth_planes() {

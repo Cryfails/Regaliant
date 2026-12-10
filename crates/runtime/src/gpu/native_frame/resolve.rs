@@ -917,6 +917,9 @@ pub fn note_proofs(cx: &mut Ctx<'_>, at: &At, jobs: &[Job]) {
     let (log_len, unknown) = (book.log_len(), book.unknown());
     let mut images = HashMap::new();
     if jobs.iter().any(|j| j.kind == Kind::Image) {
+        // Only saved replay calls note_proofs. The optional picture tool reads
+        // the USE_IMAGE rows the resolver already writes for these jobs.
+        cx.images.note_prt_resolver_reads();
         if let Some(t) = super::bindless::existing() {
             // One answer for each distinct view of a surface (many slots look at the same levels).
             let mut seen: HashMap<(u64, (u32, u32), (u32, u32)), Option<(&'static str, u32)>> = HashMap::new();

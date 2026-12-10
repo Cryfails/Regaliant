@@ -1832,11 +1832,18 @@ pub trait ImageStore {
     /// Replay test tool (`--compare-gimg`): the images (by guest base) each command read through a texture this frame, by command
     /// key. Empty by default and when the writer log is off.
     // Only the saved replay scheduler calls these methods.
-    fn take_prt_reads(&mut self) -> BTreeSet<u64> {
-        BTreeSet::new()
+    fn take_prt_reads(&mut self) -> super::super::prtpics::Reads {
+        super::super::prtpics::Reads::default()
     }
 
-    fn prt_picture_key(&self, _base: u64) -> Option<super::super::prtpics::ImageKey> {
+    fn note_prt_resolver_reads(&mut self) {
+    }
+
+    fn prt_picture_key(&self, _arena: &dyn Arena, _base: u64) -> Option<super::super::prtpics::ImageKey> {
+        None
+    }
+
+    fn prt_picture_slot(&self, _arena: &dyn Arena, _view: super::super::bindless::ViewInfo) -> Option<super::super::prtpics::ImageKey> {
         None
     }
 

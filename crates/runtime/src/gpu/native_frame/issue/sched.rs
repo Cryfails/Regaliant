@@ -318,15 +318,41 @@ impl World {
     }
 
     fn prt_reads(&mut self, at: At, dispatch: bool, verdict: &Verdict, tainted: bool) {
+        use super::super::prtpics::ReferenceTiming;
         let Some(mut pictures) = self.prt_pictures.take() else { return };
         let reads = self.images.take_prt_reads();
         if *verdict == Verdict::Done {
-            let keys: BTreeSet<_> = reads.into_iter().filter_map(|base| self.images.prt_picture_key(base)).collect();
-            for key in keys {
-                if pictures.note_read(key, at, dispatch, tainted) {
+            let mut keys: BTreeMap<_, _> = reads.bases.into_iter()
+                .filter_map(|base| self.images.prt_picture_key(&self.arena, base).map(|key| (key, false)))
+                .collect();
+            if reads.resolver {
+                self.close_draw();
+                match self.rec.submit_wait() {
+                    Ok(()) => {
+                        for view in pictures.resolved_views(at, &self.rec) {
+                            if let Some(key) = self.images.prt_picture_slot(&self.arena, view) {
+                                keys.insert(key, true);
+                            }
+                        }
+                    }
+                    Err(reason) => pictures.coverage_issue(at, reason),
+                }
+            }
+            for (key, resolved) in keys {
+                if pictures.note_read(key, at, dispatch, tainted, resolved) {
                     self.close_draw();
                     if let Some(facts) = self.images.prt_picture_facts(key) {
-                        pictures.capture(key, facts, &mut self.rec);
+                        let image_timing = if facts.image_written {
+                            ReferenceTiming::BeforeWrite
+                        } else if facts.write_unproven {
+                            ReferenceTiming::Unproven
+                        } else {
+                            ReferenceTiming::FrameStart
+                        };
+                        let timing = facts.backing_ranges.iter()
+                            .map(|&(base, bytes)| self.rec.picture_range_timing(base, bytes))
+                            .chain([image_timing]).max().unwrap_or(image_timing);
+                        pictures.capture(key, facts, timing, &mut self.rec);
                     }
                 }
             }

@@ -65,10 +65,11 @@ def collect(sessions, destination):
         "<title>PRT texture comparisons</title>",
         f"<style>{STYLE}</style><h1>PRT texture comparisons</h1>",
         "<p>Native replay is on the left and old-core saved bytes are on the right. "
-        "Purple checks mark unavailable reference bytes. Mip grids list array layers "
-        "or volume slices from left to right, then top to bottom. Each native preview "
-        "was captured after its first recorded descriptor reference. Command locations "
-        "list descriptors resolved by replay.</p>",
+        "Purple checks mark unavailable reference bytes. A frame-start picture can "
+        "predate writes in replay. Mip grids list array layers or volume slices from "
+        "left to right, then top to bottom, with samples in index order within each "
+        "layer. Each native preview was captured after its first recorded descriptor "
+        "reference. Command locations list the references resolved by replay.</p>",
     ]
     for session, frames in sorted(sessions.items()):
         page.append(f"<section><h2>{escape(session)}</h2>")
@@ -86,6 +87,10 @@ def collect(sessions, destination):
                 for row in rows:
                     render_texture(page, source, destination, relative, row)
             page.append(f"<p>{link(relative / manifest.name, 'Texture list')}</p>")
+            coverage = source / "descriptor-coverage.txt"
+            if coverage.is_file():
+                shutil.copy2(coverage, target / coverage.name)
+                page.append(f"<p>{link(relative / coverage.name, 'Descriptor capture limits')}</p>")
         page.append("</section>")
     (destination / "index.html").write_text("\n".join(page) + "\n", encoding="utf-8")
 
@@ -106,6 +111,10 @@ def render_texture(page, source, destination, relative, row):
             shutil.copy2(source / filename, target / filename)
             page.append(link(relative / filename, filename))
     page.append("</p>")
+    levels = {}
+    if (source / "mips.tsv").is_file():
+        with (source / "mips.tsv").open(encoding="utf-8", newline="") as stream:
+            levels = {int(level["mip"]): level for level in csv.DictReader(stream, delimiter="\t")}
     mips = sorted(
         int(match[1])
         for image in source.iterdir()
@@ -114,6 +123,11 @@ def render_texture(page, source, destination, relative, row):
     if not mips:
         page.append("<p>No mip previews were written.</p>")
     for mip in mips:
+        level = levels.get(mip, {})
+        samples = level.get("samples", "1")
+        count = f" · {escape(samples)} samples per layer" if samples != "1" else ""
+        reference = level.get("reference", "available")
+        note = f" · {escape(reference)}" if reference != "available" else ""
         native, old, pair = [f"mip-{mip}-{kind}.png" for kind in ("native", "old", "side")]
         for filename in (native, old, pair):
             shutil.copy2(source / filename, target / filename)
@@ -121,8 +135,8 @@ def render_texture(page, source, destination, relative, row):
             "<figure>",
             f'<img loading="lazy" src="{quote((relative / pair).as_posix())}" '
             f'alt="Mip {mip}: native on the left, saved bytes on the right">',
-            f"<figcaption>Mip {mip} · {link(relative / native, 'Native')} · "
-            f"{link(relative / old, 'Saved')}</figcaption></figure>",
+            f"<figcaption>Mip {mip}{count} · {link(relative / native, 'Native')} · "
+            f"{link(relative / old, 'Saved')}{note}</figcaption></figure>",
         ])
     page.append("</details>")
 

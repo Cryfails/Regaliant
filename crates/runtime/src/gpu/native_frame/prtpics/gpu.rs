@@ -1,9 +1,11 @@
 //! The device decodes both images through their Vulkan image formats. The reference image contains
 //! only bytes read from a save. The engine's own image is fetched directly, including dense PRT holes.
 use super::{Format, SampleKind};
-use crate::gpu::native_frame::hostlife::{vk_lost, vk_lost_pair};
+use crate::gpu::native_frame::hostlife::vk_lost;
+use crate::gpu::native_frame::images::SharedPlacer;
 use crate::gpu::native_frame::issue::barrier::{VkRecorder, layout_of};
 use crate::gpu::native_frame::issue::seam::{Recorder, Use};
+use crate::gpu::native_pass::direct::work::{DeviceWork, Site};
 use crate::gpu::vk::ctx;
 use ash::vk;
 use std::collections::BTreeMap;
@@ -19,11 +21,37 @@ pub(super) struct Source {
     pub volume: bool,
     pub mip: u32,
     pub first: u32,
+    pub samples: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Shape {
+    Array,
+    Volume,
+    Multisampled,
+}
+
+impl Source {
+    fn shape(self) -> Shape {
+        if self.volume {
+            Shape::Volume
+        } else if self.samples > 1 {
+            Shape::Multisampled
+        } else {
+            Shape::Array
+        }
+    }
 }
 
 #[derive(Default)]
 pub(super) struct Decoder {
-    pipelines: BTreeMap<(SampleKind, bool), Pipeline>,
+    pipelines: BTreeMap<(SampleKind, Shape), Pipeline>,
+}
+
+pub(super) struct Decoded {
+    pub native: Vec<[f32; 4]>,
+    pub reference: Option<Vec<[f32; 4]>>,
+    pub reference_issue: Option<String>,
 }
 
 impl Decoder {
@@ -36,61 +64,63 @@ impl Decoder {
         format: Format,
         size: [u32; 3],
         reference: Option<&[u8]>,
-    ) -> Result<(Vec<[f32; 4]>, Option<Vec<[f32; 4]>>), String> {
+    ) -> Result<Decoded, String> {
         let [w, h, count] = size;
+        if source.samples > 1 && count != 1 {
+            return Err("prt_picture_multisample_layer_batch".into());
+        }
+        let planes = count * source.samples;
         let device = &ctx().device;
         let native_view = View::new(source, count)?;
-        let reference = reference
-            .map(|raw| Reference::new(format.reference, size, raw))
-            .transpose()?;
-        let reference_view = reference
-            .as_ref()
-            .map(|r| View::new(r.source(), count))
-            .transpose()?;
-        let pixel_bytes = u64::from(w) * u64::from(h) * u64::from(count) * 16;
+        let pixel_bytes = u64::from(w) * u64::from(h) * u64::from(planes) * 16;
         if pixel_bytes == 0 || pixel_bytes > u64::from(ctx().limits.max_storage_buffer_range) {
             return Err("prt_picture_storage_range_unserved".into());
         }
         let native_bytes = Buffer::new(pixel_bytes, vk::BufferUsageFlags::STORAGE_BUFFER)?;
-        let reference_bytes = reference
-            .as_ref()
-            .map(|_| Buffer::new(pixel_bytes, vk::BufferUsageFlags::STORAGE_BUFFER))
-            .transpose()?;
-        for mode in [(format.kind, source.volume), (format.kind, false)] {
-            if !self.pipelines.contains_key(&mode) {
-                self.pipelines.insert(mode, Pipeline::new(mode.0, mode.1)?);
-            }
-        }
-        let native_pipeline = &self.pipelines[&(format.kind, source.volume)];
-        let reference_pipeline = &self.pipelines[&(format.kind, false)];
+        let shape = source.shape();
+        self.ensure_pipeline(format.kind, shape)?;
         let pool = Sets::new()?;
+        let prepare = |decoder: &mut Self, raw: &[u8]| -> Result<_, String> {
+            decoder.ensure_pipeline(format.kind, Shape::Array)?;
+            let pipeline = &decoder.pipelines[&(format.kind, Shape::Array)];
+            let image = Reference::new(format.reference, [w, h, planes], raw)?;
+            let view = View::new(image.source(), planes)?;
+            let buffer = Buffer::new(pixel_bytes, vk::BufferUsageFlags::STORAGE_BUFFER)?;
+            let set = pool.bind(
+                pipeline,
+                &view,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                &buffer,
+            )?;
+            Ok((view, image, buffer, set))
+        };
+        let (reference, reference_issue) = match reference.map(|raw| prepare(self, raw)) {
+            Some(Ok(objects)) => (Some(objects), None),
+            Some(Err(reason)) => (
+                None,
+                Some(format!("prt_picture_saved_decode_unavailable:{reason}")),
+            ),
+            None => (None, None),
+        };
+        let native_pipeline = &self.pipelines[&(format.kind, shape)];
         let native_layout = layout_of(Use::Read, source.aspects);
         let native_set = pool.bind(native_pipeline, &native_view, native_layout, &native_bytes)?;
-        let old_set = match (&reference_view, &reference_bytes) {
-            (Some(view), Some(buffer)) => Some(pool.bind(
-                reference_pipeline,
-                view,
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                buffer,
-            )?),
-            _ => None,
-        };
         // Vulkan, Image Operations: "For a texel fetch operation, a single texel at the
         // integer coordinates is returned." No filtering or sampler state is injected.
         rec.image_use(source.image, source.aspects, Use::Read);
         let cmd = rec.cmd();
         unsafe {
-            if let Some(r) = &reference {
-                r.upload(cmd, size);
+            if let Some((_, r, _, _)) = &reference {
+                r.upload(cmd, [w, h, planes]);
             }
             native_pipeline.record(
                 cmd,
                 native_set,
                 [w, h, if source.volume { source.first } else { 0 }],
-                count,
+                planes,
             );
-            if let Some(set) = old_set {
-                reference_pipeline.record(cmd, set, [w, h, 0], count);
+            if let Some((_, _, _, set)) = &reference {
+                self.pipelines[&(format.kind, Shape::Array)].record(cmd, *set, [w, h, 0], planes);
             }
             // Vulkan, Synchronization Examples, "CPU read back of data written by a compute shader":
             // "host coherent" memory needs the device-to-host memory dependency and a fence wait.
@@ -108,10 +138,20 @@ impl Decoder {
             ctx().wait_idle();
             return Err(reason.into());
         }
-        Ok((
-            native_bytes.pixels(),
-            reference_bytes.as_ref().map(Buffer::pixels),
-        ))
+        Ok(Decoded {
+            native: native_bytes.pixels(),
+            reference: reference.as_ref().map(|(_, _, buffer, _)| buffer.pixels()),
+            reference_issue,
+        })
+    }
+
+    fn ensure_pipeline(&mut self, kind: SampleKind, shape: Shape) -> Result<(), String> {
+        if let std::collections::btree_map::Entry::Vacant(entry) =
+            self.pipelines.entry((kind, shape))
+        {
+            entry.insert(Pipeline::new(kind, shape)?);
+        }
+        Ok(())
     }
 }
 
@@ -163,21 +203,28 @@ impl View {
             .level_count(1)
             .base_array_layer(if source.volume { 0 } else { source.first })
             .layer_count(if source.volume { 1 } else { count });
+        // The view only needs SAMPLED; an image using EXTENDED_USAGE may have
+        // storage or attachment usages that its sampled format does not offer.
+        let mut usage = vk::ImageViewUsageCreateInfo::default().usage(vk::ImageUsageFlags::SAMPLED);
         let info = vk::ImageViewCreateInfo::default()
             .image(source.image)
             .format(source.format)
-            .view_type(if source.volume {
-                vk::ImageViewType::TYPE_3D
-            } else {
-                vk::ImageViewType::TYPE_2D_ARRAY
+            .view_type(match source.shape() {
+                Shape::Volume => vk::ImageViewType::TYPE_3D,
+                Shape::Array => vk::ImageViewType::TYPE_2D_ARRAY,
+                // Vulkan SPIR-V environment: ImageMSArray requires
+                // shaderStorageImageMultisample. A sampled 2D view of one layer
+                // fetches the same samples without requiring that storage feature.
+                Shape::Multisampled => vk::ImageViewType::TYPE_2D,
             })
-            .subresource_range(range);
+            .subresource_range(range)
+            .push_next(&mut usage);
         unsafe {
             ctx()
                 .device
                 .create_image_view(&info, None)
-                .map(Self)
                 .map_err(vk_lost("vkCreateImageView"))
+                .map(Self)
                 .map_err(|e| format!("prt_picture_vulkan: vkCreateImageView: {e:?}"))
         }
     }
@@ -191,7 +238,7 @@ impl Drop for View {
 
 struct Reference {
     image: vk::Image,
-    memory: vk::DeviceMemory,
+    placer: Option<SharedPlacer>,
     format: vk::Format,
     buffer: Buffer,
 }
@@ -247,18 +294,13 @@ impl Reference {
         };
         let mut reference = Self {
             image,
-            memory: vk::DeviceMemory::null(),
+            placer: None,
             format,
             buffer,
         };
-        let req = unsafe { c.device.get_image_memory_requirements(image) };
-        reference.memory = c.alloc(req, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
-        unsafe {
-            c.device
-                .bind_image_memory(image, reference.memory, 0)
-                .map_err(vk_lost("vkBindImageMemory"))
-                .map_err(|e| format!("prt_picture_vulkan: vkBindImageMemory: {e:?}"))?
-        };
+        let placer = SharedPlacer::default();
+        placer.bind_on(c, image)?;
+        reference.placer = Some(placer);
         Ok(reference)
     }
 
@@ -272,6 +314,7 @@ impl Reference {
             volume: false,
             mip: 0,
             first: 0,
+            samples: 1,
         }
     }
 
@@ -333,10 +376,10 @@ impl Reference {
 
 impl Drop for Reference {
     fn drop(&mut self) {
-        unsafe {
-            let device = &ctx().device;
-            device.destroy_image(self.image, None);
-            device.free_memory(self.memory, None);
+        let c = ctx();
+        unsafe { c.device.destroy_image(self.image, None) };
+        if let Some(placer) = &self.placer {
+            placer.release_on(c, self.image);
         }
     }
 }
@@ -362,8 +405,8 @@ impl Sets {
             ctx()
                 .device
                 .create_descriptor_pool(&info, None)
-                .map(Self)
                 .map_err(vk_lost("vkCreateDescriptorPool"))
+                .map(Self)
                 .map_err(|e| format!("prt_picture_vulkan: vkCreateDescriptorPool: {e:?}"))
         }
     }
@@ -423,7 +466,7 @@ struct Pipeline {
 }
 
 impl Pipeline {
-    fn new(kind: SampleKind, volume: bool) -> Result<Self, String> {
+    fn new(kind: SampleKind, shape: Shape) -> Result<Self, String> {
         let stage = vk::ShaderStageFlags::COMPUTE;
         let bindings = [
             vk::DescriptorSetLayoutBinding::default()
@@ -438,7 +481,7 @@ impl Pipeline {
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER),
         ];
         let constants = [vk::PushConstantRange::default().stage_flags(stage).size(12)];
-        let code = shader(kind, volume).map_err(|e| format!("prt_picture_shader: {e:?}"))?;
+        let code = shader(kind, shape).map_err(|e| format!("prt_picture_shader: {e:?}"))?;
         let device = &ctx().device;
         let mut pipe = Self::default();
         unsafe {
@@ -459,8 +502,11 @@ impl Pipeline {
                 .map_err(vk_lost("vkCreatePipelineLayout"))
                 .map_err(|e| format!("prt_picture_vulkan: vkCreatePipelineLayout: {e:?}"))?;
             let module = device
-                .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)
-                .map_err(vk_lost("vkCreateShaderModule"))
+                .work_shader_module(
+                    &vk::ShaderModuleCreateInfo::default().code(&code),
+                    None,
+                    Site::PrtPictures,
+                )
                 .map_err(|e| format!("prt_picture_vulkan: vkCreateShaderModule: {e:?}"))?;
             let stage = vk::PipelineShaderStageCreateInfo::default()
                 .stage(stage)
@@ -469,9 +515,12 @@ impl Pipeline {
             let info = vk::ComputePipelineCreateInfo::default()
                 .layout(pipe.layout)
                 .stage(stage);
-            let made = device
-                .create_compute_pipelines(vk::PipelineCache::null(), &[info], None)
-                .map_err(vk_lost_pair("vkCreateComputePipelines"));
+            let made = device.work_compute_pipelines(
+                vk::PipelineCache::null(),
+                &[info],
+                None,
+                Site::PrtPictures,
+            );
             device.destroy_shader_module(module, None);
             match made {
                 Ok(pipelines) => pipe.shader = pipelines[0],
@@ -529,7 +578,7 @@ impl Drop for Pipeline {
     }
 }
 
-fn shader(kind: SampleKind, volume: bool) -> Result<Vec<u32>, rspirv::dr::Error> {
+fn shader(kind: SampleKind, shape: Shape) -> Result<Vec<u32>, rspirv::dr::Error> {
     use rspirv::binary::Assemble;
     use rspirv::dr::{Builder, Operand as O};
     use rspirv::spirv::*;
@@ -557,10 +606,14 @@ fn shader(kind: SampleKind, volume: bool) -> Result<Vec<u32>, rspirv::dr::Error>
     };
     let image = b.type_image(
         scalar,
-        if volume { Dim::Dim3D } else { Dim::Dim2D },
+        if shape == Shape::Volume {
+            Dim::Dim3D
+        } else {
+            Dim::Dim2D
+        },
         0,
-        u32::from(!volume),
-        0,
+        u32::from(shape == Shape::Array),
+        u32::from(shape == Shape::Multisampled),
         1,
         ImageFormat::Unknown,
         None,
@@ -602,7 +655,7 @@ fn shader(kind: SampleKind, volume: bool) -> Result<Vec<u32>, rspirv::dr::Error>
     let g = b.load(v3u, None, gid, None, [])?;
     let x = b.composite_extract(uint, None, g, [0])?;
     let y = b.composite_extract(uint, None, g, [1])?;
-    let layer = b.composite_extract(uint, None, g, [2])?;
+    let plane = b.composite_extract(uint, None, g, [2])?;
     let wptr = b.access_chain(word_ptr, None, push, [u0])?;
     let hptr = b.access_chain(word_ptr, None, push, [u1])?;
     let first_ptr = b.access_chain(word_ptr, None, push, [u2])?;
@@ -616,24 +669,27 @@ fn shader(kind: SampleKind, volume: bool) -> Result<Vec<u32>, rspirv::dr::Error>
     b.selection_merge(end, SelectionControl::NONE)?;
     b.branch_conditional(inside, body, end, [])?;
     b.begin_block(Some(body))?;
-    let z = b.i_add(uint, None, layer, first)?;
-    let coord_u = b.composite_construct(v3u, None, [x, y, z])?;
-    let coord = b.bitcast(v3i, None, coord_u)?;
+    // Vulkan Sampling, Integer Sampling Coordinates: "n: Index of the sample
+    // within the texel." The index comes from the SPIR-V Sample image operand.
+    // For a multisampled layer, Z enumerates its samples in one dispatch.
+    let (coord, operand, index) = if shape == Shape::Multisampled {
+        let v2u = b.type_vector(uint, 2);
+        let v2i = b.type_vector(sint, 2);
+        let coord = b.composite_construct(v2u, None, [x, y])?;
+        (b.bitcast(v2i, None, coord)?, ImageOperands::SAMPLE, plane)
+    } else {
+        let z = b.i_add(uint, None, plane, first)?;
+        let coord = b.composite_construct(v3u, None, [x, y, z])?;
+        (b.bitcast(v3i, None, coord)?, ImageOperands::LOD, lod)
+    };
     let tex = b.load(image, None, src, None, [])?;
-    let pixel = b.image_fetch(
-        sampled,
-        None,
-        tex,
-        coord,
-        Some(ImageOperands::LOD),
-        [O::IdRef(lod)],
-    )?;
+    let pixel = b.image_fetch(sampled, None, tex, coord, Some(operand), [O::IdRef(index)])?;
     let pixel = match kind {
         SampleKind::Float => pixel,
         SampleKind::Uint => b.convert_u_to_f(v4f, None, pixel)?,
         SampleKind::Sint => b.convert_s_to_f(v4f, None, pixel)?,
     };
-    let rows = b.i_mul(uint, None, layer, h)?;
+    let rows = b.i_mul(uint, None, plane, h)?;
     let row = b.i_add(uint, None, rows, y)?;
     let offset = b.i_mul(uint, None, row, w)?;
     let index = b.i_add(uint, None, offset, x)?;
@@ -701,13 +757,161 @@ mod tests {
                 &copy,
             );
         }
-        let (a, b) = Decoder::default()
+        let decoded = Decoder::default()
             .read(&mut rec, source.source(), format, size, Some(&old))
             .unwrap();
-        let b = b.unwrap();
+        assert_eq!(decoded.reference_issue, None);
+        let a = decoded.native;
+        let b = decoded.reference.unwrap();
         assert_eq!(a[..16], [[1.0, 0.0, 0.0, 1.0]; 16]);
         assert_eq!(a[..16], b[..16]);
         assert_eq!(a[16..], [[0.0, 0.0, 0.0, 1.0]; 16]);
         assert_eq!(b[16..], [[0.0, 0.0, 0.0, 0.0]; 16]);
+    }
+
+    #[test]
+    fn each_numeric_kind_uses_a_sample_operand_only_for_multisample() {
+        use rspirv::dr::{Operand, load_words};
+        use rspirv::spirv::{ImageOperands, Op};
+
+        for kind in [SampleKind::Float, SampleKind::Uint, SampleKind::Sint] {
+            for shape in [Shape::Array, Shape::Volume, Shape::Multisampled] {
+                let words = shader(kind, shape).unwrap();
+                let module = load_words(&words).unwrap();
+                let ty = module
+                    .types_global_values
+                    .iter()
+                    .find(|i| i.class.opcode == Op::TypeImage)
+                    .unwrap();
+                assert_eq!(
+                    ty.operands[4],
+                    Operand::LiteralBit32(u32::from(shape == Shape::Multisampled))
+                );
+                assert_eq!(
+                    ty.operands[3],
+                    Operand::LiteralBit32(u32::from(shape == Shape::Array))
+                );
+                let fetch = module.functions[0]
+                    .blocks
+                    .iter()
+                    .flat_map(|b| &b.instructions)
+                    .find(|i| i.class.opcode == Op::ImageFetch)
+                    .unwrap();
+                let mode = if shape == Shape::Multisampled {
+                    ImageOperands::SAMPLE
+                } else {
+                    ImageOperands::LOD
+                };
+                assert_eq!(fetch.operands[2], Operand::ImageOperands(mode));
+                if shape == Shape::Multisampled {
+                    let sample = module.functions[0]
+                        .blocks
+                        .iter()
+                        .flat_map(|b| &b.instructions)
+                        .find(|i| {
+                            i.class.opcode == Op::CompositeExtract
+                                && i.operands[1] == Operand::LiteralBit32(2)
+                        })
+                        .unwrap();
+                    assert_eq!(fetch.operands[3], Operand::IdRef(sample.result_id.unwrap()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn multisample_fetch_reads_every_sample_of_each_layer_on_the_device() {
+        let _one = crate::mem::test_state::DEVICE.lock();
+        if let Err(e) = crate::gpu::vk::init() {
+            eprintln!("PRT multisample decode device unavailable: {e}");
+            return;
+        }
+        let c = ctx();
+        let format = vk::Format::R8G8B8A8_UNORM;
+        let aspect = vk::ImageAspectFlags::COLOR;
+        let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
+        let offer = unsafe {
+            c.instance.get_physical_device_image_format_properties(
+                c.pdev,
+                format,
+                vk::ImageType::TYPE_2D,
+                vk::ImageTiling::OPTIMAL,
+                usage,
+                vk::ImageCreateFlags::empty(),
+            )
+        };
+        let Ok(offer) = offer else { return };
+        let mut decoder = Decoder::default();
+        let fmt = Format::of(format, aspect).unwrap();
+        for samples in [2, 4, 8, 16, 32, 64] {
+            let flag = vk::SampleCountFlags::from_raw(samples);
+            if !offer.sample_counts.contains(flag) || offer.max_array_layers < 2 {
+                continue;
+            }
+            let info = vk::ImageCreateInfo::default()
+                .image_type(vk::ImageType::TYPE_2D)
+                .format(format)
+                .extent(vk::Extent3D {
+                    width: 2,
+                    height: 2,
+                    depth: 1,
+                })
+                .mip_levels(1)
+                .array_layers(2)
+                .samples(flag)
+                .tiling(vk::ImageTiling::OPTIMAL)
+                .usage(usage);
+            let image = unsafe {
+                c.device
+                    .create_image(&info, None)
+                    .map_err(vk_lost("vkCreateImage"))
+                    .unwrap()
+            };
+            let placer = SharedPlacer::default();
+            placer.bind_on(c, image).unwrap();
+            let mut rec = VkRecorder::new(Vec::new(), Arc::new(Written::default())).unwrap();
+            rec.image_use(image, aspect, Use::TransferDst);
+            let colors = [[1.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0]];
+            for (layer, color) in colors.into_iter().enumerate() {
+                let range = vk::ImageSubresourceRange::default()
+                    .aspect_mask(aspect)
+                    .level_count(1)
+                    .base_array_layer(layer as u32)
+                    .layer_count(1);
+                unsafe {
+                    c.device.cmd_clear_color_image(
+                        rec.cmd(),
+                        image,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &vk::ClearColorValue { float32: color },
+                        &[range],
+                    );
+                }
+            }
+            for (layer, color) in colors.into_iter().enumerate() {
+                let source = Source {
+                    image,
+                    format,
+                    aspects: aspect,
+                    aspect,
+                    volume: false,
+                    mip: 0,
+                    first: layer as u32,
+                    samples,
+                };
+                let decoded = decoder
+                    .read(&mut rec, source, fmt, [2, 2, 1], None)
+                    .unwrap();
+                assert_eq!(
+                    decoded.native,
+                    vec![color; (4 * samples) as usize],
+                    "layer {layer}, {samples} samples"
+                );
+                assert!(decoded.reference.is_none());
+            }
+            drop(rec);
+            unsafe { c.device.destroy_image(image, None) };
+            placer.release_on(c, image);
+        }
     }
 }

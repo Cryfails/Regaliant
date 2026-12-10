@@ -1,7 +1,9 @@
 //! Residency and backing facts for the saved-replay picture tool.
-use super::super::NativeImages;
+use super::super::{Entry, NativeImages, bindless::ViewInfo};
 use super::units::{self, Place};
 use super::{Part, Residency};
+use crate::gpu::native_frame::compute::GuestRange;
+use crate::gpu::native_frame::issue::seam::Arena;
 use crate::gpu::native_frame::prtpics::{Facts, ImageKey, Region, ResidencyMap};
 use crate::gpu::native_frame::savefmt::level_extent3;
 use ash::vk::{self, Handle};
@@ -14,11 +16,12 @@ impl NativeImages {
 
     pub(in crate::gpu::native_frame::images) fn picture_key(
         &self,
+        arena: &dyn Arena,
         read_base: u64,
     ) -> Option<ImageKey> {
         let base = self.canon(read_base);
         let entry = self.surfaces.get(&base)?;
-        if entry.sparse.is_none() && entry.dense.is_none() {
+        if !is_prt(arena, base, entry) {
             return None;
         }
         let aspect = if base != read_base {
@@ -28,20 +31,64 @@ impl NativeImages {
         };
         Some(ImageKey {
             base: read_base,
+            image_base: base,
             image: entry.image.as_raw(),
             aspect: aspect.as_raw(),
         })
+    }
+
+    pub(in crate::gpu::native_frame::images) fn picture_slot(
+        &self,
+        arena: &dyn Arena,
+        view: ViewInfo,
+    ) -> Option<ImageKey> {
+        let (entry, _) = self.picture_entry(view.base, view.image.as_raw())?;
+        if !is_prt(arena, view.base, entry) {
+            return None;
+        }
+        let aspect = vk::ImageAspectFlags::from_raw(view.aspect);
+        if !entry.aspect.contains(aspect) {
+            return None;
+        }
+        let base = if aspect == vk::ImageAspectFlags::STENCIL {
+            entry.stencil.map_or(view.base, |(base, _)| base)
+        } else {
+            view.base
+        };
+        Some(ImageKey {
+            base,
+            image_base: view.base,
+            image: view.image.as_raw(),
+            aspect: view.aspect,
+        })
+    }
+
+    fn picture_entry(
+        &self,
+        base: u64,
+        image: u64,
+    ) -> Option<(&Entry, Option<&super::super::Parked>)> {
+        if let Some(entry) = self
+            .surfaces
+            .get(&base)
+            .filter(|e| e.image.as_raw() == image)
+        {
+            return Some((entry, None));
+        }
+        let parked = self
+            .parked
+            .get(&base)?
+            .iter()
+            .find(|p| p.e.image.as_raw() == image)?;
+        Some((&parked.e, Some(parked)))
     }
 
     pub(in crate::gpu::native_frame::images) fn picture_facts(
         &self,
         key: ImageKey,
     ) -> Option<Facts> {
-        let base = self.canon(key.base);
-        let entry = self.surfaces.get(&base)?;
-        if entry.image.as_raw() != key.image {
-            return None;
-        }
+        let base = key.image_base;
+        let (entry, parked) = self.picture_entry(base, key.image)?;
         let stencil = key.base != base;
         let depth = if entry.volume { entry.depth } else { 1 };
         let mut layout = if stencil {
@@ -109,14 +156,27 @@ impl NativeImages {
                 }
             }
             ("sparse", ResidencyMap::Sparse(regions))
-        } else {
-            let dense = entry.dense.as_ref()?;
+        } else if let Some(dense) = &entry.dense {
             let residency = if stencil {
                 ResidencyMap::Unavailable("prt_picture_dense_stencil_residency_unserved")
             } else {
                 ResidencyMap::Dense(dense.spans.clone())
             };
             (dense.fallback, residency)
+        } else {
+            let reason = crate::gpu::native_frame::images::name::PRT_LAYOUT_UNAVAILABLE;
+            (reason, ResidencyMap::Unavailable(reason))
+        };
+        let written_levels = (0..entry.levels)
+            .filter(|&mip| {
+                !stencil
+                    && parked.is_none()
+                    && self.ledger.level_recorded(base, mip, (0, entry.layers))
+            })
+            .collect();
+        let image_written = match parked {
+            Some(p) => !p.rows.writers.is_empty(),
+            None => self.ledger.is_recorded(base),
         };
         Some(Facts {
             format: entry.format,
@@ -127,10 +187,29 @@ impl NativeImages {
             layers: entry.layers,
             samples: entry.samples,
             filled: entry.filled,
+            written_levels,
             route,
             layout,
             residency,
             compressed_guest: entry.compressed(),
+            backing_ranges: entry.backing_ranges().collect(),
+            image_written,
+            write_unproven: entry.prior_shape_wrote || parked.is_some_and(|p| p.shadowed),
         })
     }
+}
+
+fn is_prt(arena: &dyn Arena, base: u64, entry: &Entry) -> bool {
+    // The image store records every supported sparse or dense route. The plain
+    // PRT route with no layout uses the same aperture test as sparse_try.
+    entry.sparse.is_some()
+        || entry.dense.is_some()
+        || (entry.layout.is_err()
+            && arena.prt_region(GuestRange {
+                base,
+                len: entry
+                    .slice_extent
+                    .unwrap_or(1)
+                    .saturating_mul(u64::from(entry.layers)),
+            }))
 }

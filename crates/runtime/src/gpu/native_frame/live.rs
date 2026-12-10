@@ -6430,13 +6430,13 @@ mod tests {
     }
 
     /// The live store forwards the image operations it uses. Strict replay's color attachment proof
-    /// has a fail-closed trait default and never reaches the locked store.
+    /// and the saved replay picture hooks have inert defaults and never reach the locked store.
     #[test]
     fn covpairs_live_image_store_keeps_attachment_proof_in_replay() {
         let (tr, im) = trait_and_impl_methods();
         assert!(tr.len() > 60, "the trait was read: {}", tr.len());
         let missing: Vec<&str> = tr.iter().filter(|m| !im.contains(m)).map(String::as_str).collect();
-        assert_eq!(missing, ["color_attachment_holes"]);
+        assert_eq!(missing, ["color_attachment_holes", "take_prt_reads", "note_prt_resolver_reads", "prt_picture_key", "prt_picture_slot", "prt_picture_facts"]);
         // Each of the eleven the live host did not forward is named: the R18 refill marks, rule P1's two, the live-engine setters and the writer book.
         for m in ["refill_watch_begin", "refill_watch_end", "refill_for_slots", "refill_owed", "refill_overwrite", "refill_overwritten", "live_caller", "set_live_life", "set_live_flight", "track_writers", "take_attempted"] {
             assert!(im.iter().any(|x| x == m), "{m} is forwarded");

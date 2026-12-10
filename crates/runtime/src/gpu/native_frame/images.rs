@@ -812,7 +812,7 @@ pub struct NativeImages {
     /// The sparse residency state (`images/sparse/make.rs`): what the device offers, the binder and page pool, the records of the sparse images.
     sparse: sparse::make::State,
     /// Pending statically resolved reads for the current saved-replay command.
-    prt_reads: Option<Box<std::cell::RefCell<BTreeSet<u64>>>>,
+    prt_reads: Option<Box<std::cell::RefCell<super::prtpics::Reads>>>,
     /// A number that changes whenever a surface is inserted or taken out (`surf_insert`, `surf_remove`) or made larger: the sorted index of
     /// the surfaces' guest ranges (`guestsync::Homes`) is built again when it differs.
     surf_epoch: u64,
@@ -1466,6 +1466,11 @@ impl ImageStore for NativeImages {
         if self.ledger.log_on && !write {
             let cmd = self.ledger.cmd;
             self.ledger.reads.entry(cmd).or_default().insert(image);
+            // Includes compute image tables, whose successful entries resolve
+            // here without going through the direct-texture log_read call.
+            if let Some(reads) = &self.prt_reads {
+                reads.borrow_mut().bases.insert(s.base);
+            }
         }
         if (uses.sample || uses.gather || uses.fetch || uses.other || (!write && ImageUses { array_form: false, plain_form: false, ..uses } == ImageUses::default())) && image == s.base {
             if let Some(e) = self.surfaces.get_mut(&image).filter(|e| e.made == Made::Texture) {
@@ -1921,7 +1926,7 @@ impl ImageStore for NativeImages {
             return;
         }
         if let Some(reads) = &self.prt_reads {
-            reads.borrow_mut().insert(base);
+            reads.borrow_mut().bases.insert(base);
         }
         let c = if self.ledger.cmd == Unrun::NO_CMD { "no command".to_string() } else { super::compute::cmd_name(self.ledger.cmd) };
         let mut m = self.ledger.read_fields.borrow_mut();
@@ -1976,12 +1981,22 @@ impl ImageStore for NativeImages {
         })
     }
 
-    fn take_prt_reads(&mut self) -> BTreeSet<u64> {
-        self.prt_reads.as_mut().map_or_else(BTreeSet::new, |r| std::mem::take(r.get_mut()))
+    fn take_prt_reads(&mut self) -> super::prtpics::Reads {
+        self.prt_reads.as_mut().map_or_else(Default::default, |r| std::mem::take(r.get_mut()))
     }
 
-    fn prt_picture_key(&self, base: u64) -> Option<super::prtpics::ImageKey> {
-        self.picture_key(base)
+    fn note_prt_resolver_reads(&mut self) {
+        if let Some(reads) = &mut self.prt_reads {
+            reads.get_mut().resolver = true;
+        }
+    }
+
+    fn prt_picture_key(&self, arena: &dyn Arena, base: u64) -> Option<super::prtpics::ImageKey> {
+        self.picture_key(arena, base)
+    }
+
+    fn prt_picture_slot(&self, arena: &dyn Arena, view: bindless::ViewInfo) -> Option<super::prtpics::ImageKey> {
+        self.picture_slot(arena, view)
     }
 
     fn prt_picture_facts(&self, key: super::prtpics::ImageKey) -> Option<super::prtpics::Facts> {

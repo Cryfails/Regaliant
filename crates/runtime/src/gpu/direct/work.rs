@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Relea
 
 #[derive(Clone, Copy, Debug)]
 pub(in crate::gpu) enum Site {
-    Exec, Draw, Fe2, Images, Pcache, Reconv, Upmerge, Sharpen, Zk, Dispbench, Direct, Translate,
+    Exec, Draw, Fe2, Images, Pcache, Reconv, Upmerge, Sharpen, Zk, Dispbench, Direct, Translate, PrtPictures,
     #[cfg(test)]
     Test,
     /// Used only by the wrapper-count unit test, so no other test that drives the wrappers (the GPU probes use `Test`) changes its counters.
@@ -18,7 +18,7 @@ pub(in crate::gpu) enum Site {
 impl Site {
     const ALL: &'static [Self] = &[
         Self::Exec, Self::Draw, Self::Fe2, Self::Images, Self::Pcache, Self::Reconv,
-        Self::Upmerge, Self::Sharpen, Self::Zk, Self::Dispbench, Self::Direct, Self::Translate,
+        Self::Upmerge, Self::Sharpen, Self::Zk, Self::Dispbench, Self::Direct, Self::Translate, Self::PrtPictures,
         #[cfg(test)]
         Self::Test,
         #[cfg(test)]

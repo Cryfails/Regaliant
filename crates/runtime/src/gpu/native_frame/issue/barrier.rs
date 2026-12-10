@@ -641,6 +641,10 @@ impl VkRecorder {
         std::mem::take(&mut self.dirty)
     }
 
+    pub(super) fn picture_range_timing(&self, base: u64, bytes: u64) -> super::super::prtpics::ReferenceTiming {
+        picture_range_timing(&self.dirty, self.all_dirty, base, bytes)
+    }
+
     fn begin(&mut self) {
         if self.open {
             return;
@@ -916,6 +920,15 @@ fn note_write(runs: &[(vk::Buffer, u64, u64)], b: &BufRef, u: Use, dirty: &mut R
     dirty.add(base + b.offset, base + end);
     if matches!(u, Use::Write) {
         written.add(base + b.offset, base + end);
+    }
+}
+
+fn picture_range_timing(dirty: &RangeSet, unbounded: bool, base: u64, bytes: u64) -> super::super::prtpics::ReferenceTiming {
+    use super::super::prtpics::ReferenceTiming;
+    match (dirty.overlaps(base, base.saturating_add(bytes)), unbounded) {
+        (false, _) => ReferenceTiming::FrameStart,
+        (true, false) => ReferenceTiming::BeforeWrite,
+        (true, true) => ReferenceTiming::Unproven,
     }
 }
 
@@ -1399,6 +1412,18 @@ mod tests {
         let (_, d) = image_step(None, Use::Depth { write: true }, C);
         let (s, _) = image_step(Some(d), Use::Depth { write: false }, C);
         assert_eq!(s.map(|x| x.after_write), Some(true), "a depth test after depth writes");
+    }
+
+    #[test]
+    fn saved_picture_timing_distinguishes_proven_writes_possible_writes_and_disjoint_ranges() {
+        use super::super::super::prtpics::ReferenceTiming;
+        let mut dirty = RangeSet::default();
+        dirty.add(10, 20);
+        for (unbounded, expected) in [(false, ReferenceTiming::BeforeWrite), (true, ReferenceTiming::Unproven)] {
+            assert!(picture_range_timing(&dirty, unbounded, 5, 6) == expected);
+            assert!(picture_range_timing(&dirty, unbounded, 5, 5) == ReferenceTiming::FrameStart);
+            assert!(picture_range_timing(&dirty, unbounded, 20, 5) == ReferenceTiming::FrameStart);
+        }
     }
 
     #[test]

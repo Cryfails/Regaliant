@@ -3428,6 +3428,16 @@ impl DrawLane {
         self.refill_breaks
     }
 
+    fn check_recording(&mut self, cb: vk::CommandBuffer, recording: u64) {
+        let key = (cb, recording);
+        if self.at_rec != Some(key) {
+            self.last = None;
+            self.bindless_in = None;
+            self.vin = None;
+            self.at_rec = Some(key);
+        }
+    }
+
     /// Ends the rendering instance of the open group and keeps the group (its targets and declared uses): `open_group` begins
     /// the instance again.
     fn pause_group(&mut self) {
@@ -4511,15 +4521,7 @@ impl DrawLane {
             cb = begun?;
         }
         // The state last recorded belongs to one batch's command buffer: another batch of the same pooled handle starts from nothing.
-        {
-            let key = (cb, cx.io.rec.recording());
-            if self.at_rec != Some(key) {
-                self.last = None;
-                self.bindless_in = None;
-                self.vin = None;
-                self.at_rec = Some(key);
-            }
-        }
+        self.check_recording(cb, cx.io.rec.recording());
         let reads = reads::reads_of(&state, tgt, sel);
         let strict = cx.unrun.strict_replay().is_some();
         // A shader-selected layer or viewport does not prove an overwrite from register state.
@@ -5131,13 +5133,26 @@ impl DrawLane {
                 }
             }
             let uses = cx.unrun.records_uses();
-            let stamp = resolve::Stamp { recording: cx.io.rec.recording(), start: epoch0, now: cx.io.rec.write_epoch() };
-            // A dispatch cannot be recorded inside a rendering instance (Vulkan, vkCmdDispatch): if this resolve cannot join the
-            // open batch (a key or layout changed while the draw was prepared, say) the instance pauses and goes on after it.
-            if !self.dev.resolve_joins(cb, stamp, jobs.len(), cx.ring, &runs, uses) {
+            if let Some(limit) = uses.then(|| cx.io.rec.picture_resolve_jobs()).flatten() {
                 self.pause_group();
+                resolve::record_picture_batches(cx.io.rec, limit, &jobs, epoch0, |cb, chunk, stamp, ring| {
+                    self.dev.resolve_loads(cb, chunk, stamp, at, ring, &runs, true)
+                })?;
+                cb = cx.io.rec.cmd();
+                let recording = cx.io.rec.recording();
+                self.check_recording(cb, recording);
+                if let Some(group) = &mut self.group {
+                    group.cb = cb;
+                    group.rec = recording;
+                }
+            } else {
+                let stamp = resolve::Stamp { recording: cx.io.rec.recording(), start: epoch0, now: cx.io.rec.write_epoch() };
+                // VUID-vkCmdDispatch-renderpass: a new resolve must run outside rendering.
+                if !self.dev.resolve_joins(cb, stamp, jobs.len(), cx.ring, &runs, uses) {
+                    self.pause_group();
+                }
+                self.dev.resolve_loads(cb, &jobs, stamp, at, cx.ring, &runs, uses)?;
             }
-            self.dev.resolve_loads(cb, &jobs, stamp, at, cx.ring, &runs, uses)?;
             cx.io.rec.read_unbounded();
             if uses {
                 resolve::note_proofs(cx, at, &jobs);

@@ -1,6 +1,9 @@
 //! The device decodes both images through their Vulkan image formats. The reference image contains
 //! only bytes read from a save. The engine's own image is fetched directly, including dense PRT holes.
-use super::{Format, SampleKind};
+use super::{
+    Format, SampleKind,
+    region::{LOCAL, Limits, PIXEL_BYTES, Rect},
+};
 use crate::gpu::native_frame::hostlife::vk_lost;
 use crate::gpu::native_frame::images::SharedPlacer;
 use crate::gpu::native_frame::issue::barrier::{VkRecorder, layout_of};
@@ -10,7 +13,51 @@ use crate::gpu::vk::ctx;
 use ash::vk;
 use std::collections::BTreeMap;
 
-const LOCAL: u32 = 8;
+pub(super) fn limits(format: vk::Format) -> (Limits, Option<String>) {
+    let c = ctx();
+    let mut maintenance = vk::PhysicalDeviceMaintenance4Properties::default();
+    let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut maintenance);
+    unsafe {
+        c.instance
+            .get_physical_device_properties2(c.pdev, &mut props)
+    };
+    let (reference, issue) = match reference_offer(format) {
+        Ok(offer) => (Some(offer), None),
+        Err(reason) => (
+            None,
+            Some(format!("prt_picture_saved_decode_unavailable:{reason}")),
+        ),
+    };
+    (
+        Limits {
+            buffer: maintenance.max_buffer_size,
+            storage: c.limits.max_storage_buffer_range,
+            dimension: c.limits.max_image_dimension2_d,
+            groups: c.limits.max_compute_work_group_count,
+            reference,
+        },
+        issue,
+    )
+}
+
+fn reference_offer(format: vk::Format) -> Result<vk::ImageFormatProperties, String> {
+    let c = ctx();
+    // Vulkan, VkImageCreateInfo: "The format, imageType, tiling, usage, and flags
+    // parameters must be supported as reported by vkGetPhysicalDeviceImageFormatProperties."
+    unsafe {
+        c.instance
+            .get_physical_device_image_format_properties(
+                c.pdev,
+                format,
+                vk::ImageType::TYPE_2D,
+                vk::ImageTiling::OPTIMAL,
+                vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+                vk::ImageCreateFlags::empty(),
+            )
+            .map_err(vk_lost("vkGetPhysicalDeviceImageFormatProperties"))
+    }
+    .map_err(|e| format!("prt_picture_vulkan: vkGetPhysicalDeviceImageFormatProperties: {e:?}"))
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct Source {
@@ -55,24 +102,24 @@ pub(super) struct Decoded {
 }
 
 impl Decoder {
-    /// A pair of full-resolution batches, ready for host access after one fence. A view of a
-    /// 3D image keeps all its slices. A 2D-array view begins at the first layer of the batch.
+    /// A pair of texel regions, ready for host access after one fence. A view
+    /// of a 3D image keeps all its slices. Array views begin at the first layer.
     pub fn read(
         &mut self,
         rec: &mut VkRecorder,
         source: Source,
         format: Format,
-        size: [u32; 3],
+        rect: Rect,
+        planes: u32,
+        first_sample: u32,
         reference: Option<&[u8]>,
     ) -> Result<Decoded, String> {
-        let [w, h, count] = size;
-        if source.samples > 1 && count != 1 {
-            return Err("prt_picture_multisample_layer_batch".into());
-        }
-        let planes = count * source.samples;
+        let [w, h] = rect.size;
+        let [x, y] = rect.origin;
+        let count = if source.samples > 1 { 1 } else { planes };
         let device = &ctx().device;
         let native_view = View::new(source, count)?;
-        let pixel_bytes = u64::from(w) * u64::from(h) * u64::from(planes) * 16;
+        let pixel_bytes = u64::from(w) * u64::from(h) * u64::from(planes) * PIXEL_BYTES;
         if pixel_bytes == 0 || pixel_bytes > u64::from(ctx().limits.max_storage_buffer_range) {
             return Err("prt_picture_storage_range_unserved".into());
         }
@@ -113,14 +160,19 @@ impl Decoder {
             if let Some((_, r, _, _)) = &reference {
                 r.upload(cmd, [w, h, planes]);
             }
-            native_pipeline.record(
-                cmd,
-                native_set,
-                [w, h, if source.volume { source.first } else { 0 }],
-                planes,
-            );
+            let first = if source.volume {
+                source.first
+            } else {
+                first_sample
+            };
+            native_pipeline.record(cmd, native_set, [w, h, first, x, y], planes);
             if let Some((_, _, _, set)) = &reference {
-                self.pipelines[&(format.kind, Shape::Array)].record(cmd, *set, [w, h, 0], planes);
+                self.pipelines[&(format.kind, Shape::Array)].record(
+                    cmd,
+                    *set,
+                    [w, h, 0, 0, 0],
+                    planes,
+                );
             }
             // Vulkan, Synchronization Examples, "CPU read back of data written by a compute shader":
             // "host coherent" memory needs the device-to-host memory dependency and a fence wait.
@@ -248,29 +300,6 @@ impl Reference {
         let [w, h, count] = size;
         let c = ctx();
         let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
-        // Vulkan, VkImageCreateInfo: "The format, imageType, tiling, usage, and flags
-        // parameters must be supported as reported by vkGetPhysicalDeviceImageFormatProperties."
-        let offer = unsafe {
-            c.instance
-                .get_physical_device_image_format_properties(
-                    c.pdev,
-                    format,
-                    vk::ImageType::TYPE_2D,
-                    vk::ImageTiling::OPTIMAL,
-                    usage,
-                    vk::ImageCreateFlags::empty(),
-                )
-                .map_err(vk_lost("vkGetPhysicalDeviceImageFormatProperties"))
-        }
-        .map_err(|e| {
-            format!("prt_picture_vulkan: vkGetPhysicalDeviceImageFormatProperties: {e:?}")
-        })?;
-        if count > offer.max_array_layers
-            || w > offer.max_extent.width
-            || h > offer.max_extent.height
-        {
-            return Err("prt_picture_reference_extent_unserved".into());
-        }
         let buffer = Buffer::new(raw.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC)?;
         unsafe { std::ptr::copy_nonoverlapping(raw.as_ptr(), buffer.ptr, raw.len()) };
         let info = vk::ImageCreateInfo::default()
@@ -480,7 +509,7 @@ impl Pipeline {
                 .stage_flags(stage)
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER),
         ];
-        let constants = [vk::PushConstantRange::default().stage_flags(stage).size(12)];
+        let constants = [vk::PushConstantRange::default().stage_flags(stage).size(20)];
         let code = shader(kind, shape).map_err(|e| format!("prt_picture_shader: {e:?}"))?;
         let device = &ctx().device;
         let mut pipe = Self::default();
@@ -541,10 +570,15 @@ impl Pipeline {
         &self,
         cmd: vk::CommandBuffer,
         set: vk::DescriptorSet,
-        constants: [u32; 3],
+        constants: [u32; 5],
         count: u32,
     ) {
-        let bytes = unsafe { std::slice::from_raw_parts(constants.as_ptr().cast::<u8>(), 12) };
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                constants.as_ptr().cast::<u8>(),
+                std::mem::size_of_val(&constants),
+            )
+        };
         let device = &ctx().device;
         unsafe {
             device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.shader);
@@ -627,9 +661,9 @@ fn shader(kind: SampleKind, shape: Shape) -> Result<Vec<u32>, rspirv::dr::Error>
     b.member_decorate(storage, 0, Decoration::Offset, [O::LiteralBit32(0)]);
     let storage_ptr = b.type_pointer(None, StorageClass::StorageBuffer, storage);
     let pixel_ptr = b.type_pointer(None, StorageClass::StorageBuffer, v4f);
-    let constants = b.type_struct([uint; 3]);
+    let constants = b.type_struct([uint; 5]);
     b.decorate(constants, Decoration::Block, []);
-    for i in 0..3 {
+    for i in 0..5 {
         b.member_decorate(constants, i, Decoration::Offset, [O::LiteralBit32(4 * i)]);
     }
     let push_ptr = b.type_pointer(None, StorageClass::PushConstant, constants);
@@ -647,7 +681,7 @@ fn shader(kind: SampleKind, shape: Shape) -> Result<Vec<u32>, rspirv::dr::Error>
         b.decorate(id, Decoration::DescriptorSet, [O::LiteralBit32(0)]);
         b.decorate(id, Decoration::Binding, [O::LiteralBit32(i)]);
     }
-    let [u0, u1, u2] = [0, 1, 2].map(|i| b.constant_bit32(uint, i));
+    let [u0, u1, u2, u3, u4] = [0, 1, 2, 3, 4].map(|i| b.constant_bit32(uint, i));
     let lod = b.constant_bit32(sint, 0);
     let fty = b.type_function(void, []);
     let f = b.begin_function(void, None, FunctionControl::NONE, fty)?;
@@ -672,14 +706,20 @@ fn shader(kind: SampleKind, shape: Shape) -> Result<Vec<u32>, rspirv::dr::Error>
     // Vulkan Sampling, Integer Sampling Coordinates: "n: Index of the sample
     // within the texel." The index comes from the SPIR-V Sample image operand.
     // For a multisampled layer, Z enumerates its samples in one dispatch.
+    let xptr = b.access_chain(word_ptr, None, push, [u3])?;
+    let yptr = b.access_chain(word_ptr, None, push, [u4])?;
+    let ox = b.load(uint, None, xptr, None, [])?;
+    let oy = b.load(uint, None, yptr, None, [])?;
+    let tx = b.i_add(uint, None, x, ox)?;
+    let ty = b.i_add(uint, None, y, oy)?;
+    let z = b.i_add(uint, None, plane, first)?;
     let (coord, operand, index) = if shape == Shape::Multisampled {
         let v2u = b.type_vector(uint, 2);
         let v2i = b.type_vector(sint, 2);
-        let coord = b.composite_construct(v2u, None, [x, y])?;
-        (b.bitcast(v2i, None, coord)?, ImageOperands::SAMPLE, plane)
+        let coord = b.composite_construct(v2u, None, [tx, ty])?;
+        (b.bitcast(v2i, None, coord)?, ImageOperands::SAMPLE, z)
     } else {
-        let z = b.i_add(uint, None, plane, first)?;
-        let coord = b.composite_construct(v3u, None, [x, y, z])?;
+        let coord = b.composite_construct(v3u, None, [tx, ty, z])?;
         (b.bitcast(v3i, None, coord)?, ImageOperands::LOD, lod)
     };
     let tex = b.load(image, None, src, None, [])?;
@@ -727,14 +767,11 @@ mod tests {
         let size = [4, 4, 2];
         let native = [red, opaque_black].concat();
         let old = [red, transparent_black].concat();
-        let source = match Reference::new(format.reference, size, &native) {
-            Ok(source) => source,
-            Err(e) if e.contains("ERROR_FORMAT_NOT_SUPPORTED") => {
-                eprintln!("PRT picture BC1 decode device unavailable: {e}");
-                return;
-            }
-            Err(e) => panic!("{e}"),
-        };
+        if let Err(e) = reference_offer(format.reference) {
+            eprintln!("PRT picture BC1 decode device unavailable: {e}");
+            return;
+        }
+        let source = Reference::new(format.reference, size, &native).unwrap();
         let mut rec = VkRecorder::new(Vec::new(), Arc::new(Written::default())).unwrap();
         rec.image_use(source.image, vk::ImageAspectFlags::COLOR, Use::TransferDst);
         let copy = [vk::BufferImageCopy::default()
@@ -758,7 +795,18 @@ mod tests {
             );
         }
         let decoded = Decoder::default()
-            .read(&mut rec, source.source(), format, size, Some(&old))
+            .read(
+                &mut rec,
+                source.source(),
+                format,
+                Rect {
+                    origin: [0, 0],
+                    size: [4, 4],
+                },
+                2,
+                0,
+                Some(&old),
+            )
             .unwrap();
         assert_eq!(decoded.reference_issue, None);
         let a = decoded.native;
@@ -767,6 +815,110 @@ mod tests {
         assert_eq!(a[..16], b[..16]);
         assert_eq!(a[16..], [[0.0, 0.0, 0.0, 1.0]; 16]);
         assert_eq!(b[16..], [[0.0, 0.0, 0.0, 0.0]; 16]);
+    }
+
+    #[test]
+    fn bounded_device_tiles_decode_and_stitch_both_planes_without_seams() {
+        use super::super::{Sheet, preview, region::Plan};
+
+        let _one = crate::mem::test_state::DEVICE.lock();
+        if let Err(e) = crate::gpu::vk::init() {
+            eprintln!("PRT picture tiling device unavailable: {e}");
+            return;
+        }
+        let fmt = vk::Format::R8G8B8A8_UNORM;
+        let color = vk::ImageAspectFlags::COLOR;
+        let format = Format::of(fmt, color).unwrap();
+        let full = [11, 7];
+        let [w, h] = full;
+        let pattern =
+            |layer: u32, x: u32, y: u32| [17 * x as u8, 23 * y as u8, 128 * layer as u8, 255];
+        let mut raw = Vec::new();
+        for layer in 0..2 {
+            for y in 0..h {
+                for x in 0..w {
+                    raw.extend(pattern(layer, x, y));
+                }
+            }
+        }
+        let source = Reference::new(fmt, [w, h, 2], &raw).unwrap();
+        let mut rec = VkRecorder::new(Vec::new(), Arc::new(Written::default())).unwrap();
+        rec.image_use(source.image, color, Use::TransferDst);
+        let region = vk::BufferImageCopy::default()
+            .image_subresource(
+                vk::ImageSubresourceLayers::default()
+                    .aspect_mask(color)
+                    .layer_count(2),
+            )
+            .image_extent(vk::Extent3D {
+                width: w,
+                height: h,
+                depth: 1,
+            });
+        unsafe {
+            ctx().device.cmd_copy_buffer_to_image(
+                rec.cmd(),
+                source.buffer.handle,
+                source.image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[region],
+            );
+        }
+
+        let (device_limits, issue) = limits(fmt);
+        assert_eq!(issue, None);
+        let small = Limits {
+            buffer: 16 * 6 * 4,
+            storage: 16 * 6 * 4,
+            dimension: 6,
+            ..device_limits
+        };
+        let plan = Plan::new(full, format.block, small).unwrap();
+        assert!(plan.regions().count() > 1);
+        let mut stitched = Sheet::new(w, h, 2);
+        let mut decoder = Decoder::default();
+        for rect in plan.regions() {
+            let [left, top] = rect.origin;
+            let [rw, rh] = rect.size;
+            for (layer, planes) in plan.plane_batches(2, 1) {
+                let mut saved = Vec::new();
+                for z in layer..layer + planes {
+                    for y in top..top + rh {
+                        for x in left..left + rw {
+                            saved.extend(pattern(z, x, y));
+                        }
+                    }
+                }
+                let src = Source {
+                    first: layer,
+                    ..source.source()
+                };
+                let pixels = decoder
+                    .read(&mut rec, src, format, rect, planes, 0, Some(&saved))
+                    .unwrap();
+                assert_eq!(pixels.reference_issue, None);
+                assert_eq!(pixels.reference.as_ref().unwrap(), &pixels.native);
+                for p in 0..planes {
+                    stitched.fill_region(layer + p, full, rect, |x, y| {
+                        preview(pixels.native[((p * rh + y) * rw + x) as usize], format)
+                    });
+                }
+            }
+        }
+
+        let mut expected = Sheet::new(w, h, 2);
+        for layer in 0..2 {
+            expected.fill_region(
+                layer,
+                full,
+                Rect {
+                    origin: [0, 0],
+                    size: full,
+                },
+                |x, y| pattern(layer, x, y),
+            );
+        }
+        assert_eq!(stitched.rgba, expected.rgba);
     }
 
     #[test]
@@ -813,7 +965,16 @@ mod tests {
                                 && i.operands[1] == Operand::LiteralBit32(2)
                         })
                         .unwrap();
-                    assert_eq!(fetch.operands[3], Operand::IdRef(sample.result_id.unwrap()));
+                    let index = module.functions[0]
+                        .blocks
+                        .iter()
+                        .flat_map(|b| &b.instructions)
+                        .find(|i| {
+                            i.result_id.map(Operand::IdRef) == Some(fetch.operands[3].clone())
+                        })
+                        .unwrap();
+                    assert_eq!(index.class.opcode, Op::IAdd);
+                    assert_eq!(index.operands[0], Operand::IdRef(sample.result_id.unwrap()));
                 }
             }
         }
@@ -900,7 +1061,18 @@ mod tests {
                     samples,
                 };
                 let decoded = decoder
-                    .read(&mut rec, source, fmt, [2, 2, 1], None)
+                    .read(
+                        &mut rec,
+                        source,
+                        fmt,
+                        Rect {
+                            origin: [0, 0],
+                            size: [2, 2],
+                        },
+                        samples,
+                        0,
+                        None,
+                    )
                     .unwrap();
                 assert_eq!(
                     decoded.native,

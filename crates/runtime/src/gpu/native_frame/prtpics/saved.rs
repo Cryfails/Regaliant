@@ -1,6 +1,6 @@
 //! Read the old core's frame-start output from disk. Prefer its packed image record
 //! and fall back to saved guest blocks only where the native layout proves their address.
-use super::{Facts, Format, ImageKey, State, address, classify};
+use super::{Facts, Format, ImageKey, Rect, State, address, classify};
 use crate::gpu::native_frame::detile::NativeLayout;
 use crate::gpu::native_frame::file_host::{BLOCK_BYTES, Save};
 use crate::gpu::native_frame::images::format_table::Block;
@@ -107,10 +107,27 @@ impl<'a> Reference<'a> {
         }
     }
 
-    pub fn read(&mut self, mip: u32, first: u32, count: u32, [w, h]: [u32; 2]) -> Batch {
+    pub fn read(
+        &mut self,
+        mip: u32,
+        first_plane: u32,
+        planes: u32,
+        full: [u32; 2],
+        rect: Rect,
+    ) -> Batch {
         let block = self.block;
-        let cols = w.div_ceil(block.width);
-        let rows = h.div_ceil(block.height);
+        let full = [
+            full[0].div_ceil(block.width),
+            full[1].div_ceil(block.height),
+        ];
+        let rect = Rect {
+            origin: [rect.origin[0] / block.width, rect.origin[1] / block.height],
+            size: [
+                rect.size[0].div_ceil(block.width),
+                rect.size[1].div_ceil(block.height),
+            ],
+        };
+        let [cols, rows] = rect.size;
         let units = cols as usize * rows as usize;
         let mut batch = Batch {
             raw: None,
@@ -127,24 +144,24 @@ impl<'a> Reference<'a> {
             }
             source => source,
         };
-        let planes = count * self.samples;
         let mut raw = vec![0; units * planes as usize * block.bytes as usize];
         batch.valid.resize(units * planes as usize, false);
         let mut blocks = HashMap::new();
         for plane in 0..planes {
-            let slice = first + plane / self.samples;
-            let sample = plane % self.samples;
+            let absolute = first_plane + plane;
+            let slice = absolute / self.samples;
+            let sample = absolute % self.samples;
             let start = plane as usize * units;
             let valid = &mut batch.valid[start..start + units];
             let at = start * block.bytes as usize;
             let output = &mut raw[at..at + units * block.bytes as usize];
             match source {
-                Source::Packed(p) => match p.read(mip, slice, output) {
+                Source::Packed(p) => match p.read(mip, slice, full, rect, block.bytes, output) {
                     Ok(available) => valid.fill(available),
                     Err(reason) => batch.issue = Some(reason),
                 },
                 Source::Guest(g) => {
-                    g.read(mip, slice, sample, [cols, rows], output, valid, &mut blocks)
+                    g.read(mip, slice, sample, full, rect, output, valid, &mut blocks)
                 }
                 Source::Missing(_) => unreachable!(),
             }
@@ -292,14 +309,23 @@ impl Packed {
         }))
     }
 
-    fn read(&mut self, mip: u32, slice: u32, output: &mut [u8]) -> Result<bool, String> {
+    fn read(
+        &mut self,
+        mip: u32,
+        slice: u32,
+        full: [u32; 2],
+        rect: Rect,
+        block_bytes: u32,
+        output: &mut [u8],
+    ) -> Result<bool, String> {
         let Some(&(at, bytes, count)) = self.mips.get(mip as usize) else {
             return Ok(false);
         };
         if slice >= count {
             return Ok(false);
         }
-        if output.len() as u64 != bytes {
+        let pitch = u64::from(full[0]) * u64::from(block_bytes);
+        if pitch * u64::from(full[1]) != bytes {
             return Err("prt_picture_old_gimg_size".into());
         }
         let start = self
@@ -307,12 +333,32 @@ impl Packed {
             .offset
             .checked_add(at + u64::from(slice) * bytes)
             .ok_or("prt_picture_old_gimg_size")?;
-        self.file
-            .seek(SeekFrom::Start(start))
-            .and_then(|_| self.file.read_exact(output))
+        read_packed_region(&mut self.file, start, pitch, rect, block_bytes, output)
             .map_err(|e| format!("prt_picture_old_gimg_read:{e}"))?;
         Ok(true)
     }
+}
+
+fn read_packed_region(
+    file: &mut (impl Read + Seek),
+    start: u64,
+    pitch: u64,
+    rect: Rect,
+    block_bytes: u32,
+    output: &mut [u8],
+) -> std::io::Result<()> {
+    let [left, top] = rect.origin;
+    let row_bytes = rect.size[0] as usize * block_bytes as usize;
+    let start = start + u64::from(top) * pitch + u64::from(left) * u64::from(block_bytes);
+    if row_bytes as u64 == pitch {
+        file.seek(SeekFrom::Start(start))?;
+        return file.read_exact(output);
+    }
+    for (row, target) in output.chunks_exact_mut(row_bytes).enumerate() {
+        file.seek(SeekFrom::Start(start + row as u64 * pitch))?;
+        file.read_exact(target)?;
+    }
+    Ok(())
 }
 
 fn packed_format_matches(raw: i32, format: Format) -> bool {
@@ -369,7 +415,8 @@ impl<'a> Guest<'a> {
         mip: u32,
         slice: u32,
         sample: u32,
-        [cols, rows]: [u32; 2],
+        full: [u32; 2],
+        rect: Rect,
         output: &mut [u8],
         known: &mut [bool],
         loaded: &mut HashMap<u64, Option<Vec<u8>>>,
@@ -377,13 +424,23 @@ impl<'a> Guest<'a> {
         let Some(m) = self.layout.mips.get(mip as usize) else {
             return;
         };
-        if [m.width, m.height] != [cols, rows] {
+        if [m.width, m.height] != full {
             return;
         }
+        let [cols, rows] = rect.size;
+        let [left, top] = rect.origin;
         let bytes = u64::from(self.block.bytes);
         for y in 0..rows {
             for x in 0..cols {
-                let at = address(self.layout, self.base, mip, slice, sample, x, y);
+                let at = address(
+                    self.layout,
+                    self.base,
+                    mip,
+                    slice,
+                    sample,
+                    left + x,
+                    top + y,
+                );
                 if !self.gaps.is_empty() && classify(self.gaps, at, bytes) != State::Mapped {
                     continue;
                 }
@@ -421,6 +478,53 @@ impl<'a> Guest<'a> {
 mod tests {
     use super::*;
     use ash::vk;
+
+    #[test]
+    fn packed_regions_keep_their_row_pitch_and_slice_origin() {
+        let mut packed = std::io::Cursor::new((0..48).collect::<Vec<u8>>());
+        let mut tile = [0; 4];
+        read_packed_region(
+            &mut packed,
+            24,
+            6,
+            Rect {
+                origin: [2, 1],
+                size: [2, 2],
+            },
+            1,
+            &mut tile,
+        )
+        .unwrap();
+        assert_eq!(tile, [32, 33, 38, 39]);
+        let mut rows = [0; 12];
+        read_packed_region(
+            &mut packed,
+            24,
+            6,
+            Rect {
+                origin: [0, 1],
+                size: [6, 2],
+            },
+            1,
+            &mut rows,
+        )
+        .unwrap();
+        assert_eq!(rows, (30..42).collect::<Vec<u8>>().as_slice());
+        let mut edge_block = [0; 4];
+        read_packed_region(
+            &mut packed,
+            24,
+            12,
+            Rect {
+                origin: [2, 0],
+                size: [1, 1],
+            },
+            4,
+            &mut edge_block,
+        )
+        .unwrap();
+        assert_eq!(edge_block, [32, 33, 34, 35]);
+    }
 
     #[test]
     fn partial_saved_planes_keep_missing_bytes_distinct_from_saved_zeroes() {

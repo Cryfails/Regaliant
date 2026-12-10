@@ -19,9 +19,13 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+pub(super) mod descriptor;
 mod gpu;
 mod label;
+mod region;
 mod saved;
+
+use region::{Plan, Rect};
 
 #[derive(Default)]
 pub(super) struct Reads {
@@ -233,13 +237,17 @@ impl FramePictures {
     /// A device resolver USE_IMAGE entry names the actual binding and slot,
     /// including all successfully decoded entries of a shader-indexed table.
     /// The caller has closed rendering and waited for the ring's host barrier.
-    pub fn resolved_views(&mut self, at: At, rec: &VkRecorder) -> Vec<ViewInfo> {
-        let (uses, overflow) = rec.ring().picture_uses_after_fence(&mut self.ring_cursor);
+    pub fn resolved_views(&mut self, at: At, rec: &mut VkRecorder) -> Vec<ViewInfo> {
+        let Some(ring) = rec.picture_descriptors() else {
+            self.coverage_issue(at, super::resolve::refusal::NO_RING);
+            return Vec::new();
+        };
+        let (uses, overflow) = ring.uses_after_fence(&mut self.ring_cursor);
         if overflow {
             self.coverage_issue(at, "prt_picture_descriptor_ring_overflow");
         }
         let table = bindless::existing();
-        resolved_image_slots(at, &uses).into_iter().filter_map(|(binding, index)| {
+        resolved_image_slots(at, uses).into_iter().filter_map(|(binding, index)| {
             let view = table.as_ref().and_then(|t| t.slot_view(binding, index));
             if view.is_none() {
                 self.coverage_issue(at, &format!("prt_picture_descriptor_slot_unavailable binding={binding} index={index}"));
@@ -411,9 +419,11 @@ impl SliceMask {
         mip: u32,
         slice: u32,
         sample: u32,
-        size: [u32; 2],
+        full: [u32; 2],
+        rect: Rect,
     ) -> Self {
-        let [w, h] = size;
+        let [w, h] = rect.size;
+        let [left, top] = [rect.origin[0] / block.width, rect.origin[1] / block.height];
         let (cols, rows) = (w.div_ceil(block.width), h.div_ceil(block.height));
         let uniform = |whole| Self {
             whole,
@@ -444,7 +454,7 @@ impl SliceMask {
                 let mut partial = Vec::with_capacity((cols * rows) as usize);
                 for y in 0..rows {
                     for x in 0..cols {
-                        let at = address(layout, base, mip, slice, sample, x, y);
+                        let at = address(layout, base, mip, slice, sample, left + x, top + y);
                         partial.push(classify(spans, at, u64::from(block.bytes)));
                     }
                 }
@@ -462,17 +472,24 @@ impl SliceMask {
                         && r.layer == layer
                         && (r.offset[2]..r.offset[2] + r.extent[2]).contains(&z)
                 }) {
-                    if r.offset[..2] == [0, 0] && r.extent[..2] == size {
+                    if r.offset[..2] == [0, 0] && r.extent[..2] == full {
                         return uniform(State::Mapped);
+                    }
+                    let [x, y, _] = r.offset;
+                    let [rw, rh, _] = r.extent;
+                    let x0 = (x / block.width).max(left);
+                    let x1 = (x + rw).div_ceil(block.width).min(left + cols);
+                    let y0 = (y / block.height).max(top);
+                    let y1 = (y + rh).div_ceil(block.height).min(top + rows);
+                    if x0 >= x1 || y0 >= y1 {
+                        continue;
                     }
                     if partial.is_empty() {
                         partial.resize((cols * rows) as usize, State::Unmapped);
                     }
-                    let [x, y, _] = r.offset;
-                    let [rw, rh, _] = r.extent;
-                    for row in y / block.height..(y + rh).div_ceil(block.height) {
-                        let lo = (row * cols + x / block.width) as usize;
-                        let hi = (row * cols + (x + rw).div_ceil(block.width)) as usize;
+                    for row in y0 - top..y1 - top {
+                        let lo = (row * cols + x0 - left) as usize;
+                        let hi = (row * cols + x1 - left) as usize;
                         partial[lo..hi].fill(State::Mapped);
                     }
                 }
@@ -607,13 +624,28 @@ impl Sheet {
         }
     }
 
-    fn fill(&mut self, slice: u32, w: u32, h: u32, pixel: impl Fn(u32, u32) -> [u8; 4]) {
+    fn fill_region(
+        &mut self,
+        slice: u32,
+        full: [u32; 2],
+        rect: Rect,
+        pixel: impl Fn(u32, u32) -> [u8; 4],
+    ) {
+        let [w, h] = full;
         let [tw, th] = self.tile;
         let [ox, oy] = [slice % self.columns * tw, slice / self.columns * th];
-        for y in 0..th {
-            for x in 0..tw {
+        let [left, top] = rect.origin;
+        let [rw, rh] = rect.size;
+        // Invert the preview's nearest-texel index to find the exact PNG
+        // destination for this region, even when subsampling crosses a seam.
+        let preview_at = |texel: u32, extent: u32, tile: u32| {
+            (u64::from(texel) * u64::from(tile)).div_ceil(u64::from(extent)) as u32
+        };
+        for y in preview_at(top, h, th)..preview_at(top + rh, h, th) {
+            for x in preview_at(left, w, tw)..preview_at(left + rw, w, tw) {
                 let dst = ((oy + y) * self.dims[0] + ox + x) as usize * 4;
-                self.rgba[dst..dst + 4].copy_from_slice(&pixel(x * w / tw, y * h / th));
+                self.rgba[dst..dst + 4]
+                    .copy_from_slice(&pixel(x * w / tw - left, y * h / th - top));
             }
         }
     }
@@ -662,20 +694,6 @@ fn readback_route(
     }
 }
 
-fn layer_batch([w, h]: [u32; 2], samples: u32, limits: &vk::PhysicalDeviceLimits) -> Option<u32> {
-    let bytes = u64::from(w) * u64::from(h) * u64::from(samples) * 16;
-    let storage = u64::from(limits.max_storage_buffer_range);
-    let [x, y, z] = limits.max_compute_work_group_count;
-    if bytes == 0 || bytes > storage || w.div_ceil(8) > x || h.div_ceil(8) > y {
-        return None;
-    }
-    let batch = (((16 << 20u64) / bytes).max(1).min(storage / bytes) as u32)
-        .min(z / samples)
-        .min(limits.max_image_array_layers / samples);
-    let batch = if samples > 1 { batch.min(1) } else { batch };
-    (batch > 0).then_some(batch)
-}
-
 fn render(
     folder: &Path,
     save: &Save,
@@ -696,6 +714,7 @@ fn render(
     let c = crate::gpu::vk::ctx();
     let route = readback_route(&facts.residency, facts.route, c.sparse)?;
     let mut old = saved::Reference::new(save, frame, key, facts, format);
+    let (limits, reference_issue) = gpu::limits(format.reference);
     let mut regions_file =
         String::from("# Coordinates in texels, exclusive end. Whole slices use x=0 y=0.\n");
     let mut levels_file = String::from(
@@ -718,102 +737,122 @@ fn render(
             unserved.insert("prt_picture_mip_not_uploaded".to_string());
             continue;
         }
-        let Some(batch) = layer_batch([w, h], facts.samples, &c.limits) else {
+        let full = [w, h];
+        let block = format.block;
+        let Some(plan) = Plan::new(full, block, limits) else {
             let _ = writeln!(regions_file, "mip={mip} prt_picture_device_readback_limit");
             unserved.insert("prt_picture_device_readback_limit".to_string());
             continue;
         };
         let mut native_sheet = Sheet::new(w, h, slices * facts.samples);
         let mut old_sheet = Sheet::new(w, h, slices * facts.samples);
-        let mut missing_bytes = false;
-        let block = format.block;
-        let slice_pixels = w as usize * h as usize;
-        for first in (0..slices).step_by(batch as usize) {
-            let count = (slices - first).min(batch);
-            let mut reference = old.read(mip, first, count, [w, h]);
-            missing_bytes |= reference.missing();
-            let source = gpu::Source {
-                image: vk::Image::from_raw(key.image),
-                format: facts.format,
-                aspects: facts.aspects,
-                aspect,
-                volume: facts.volume,
-                mip,
-                first,
-                samples: facts.samples,
-            };
-            let decoded = decoder.read(rec, source, format, [w, h, count], reference.bytes())?;
-            if let Some(reason) = decoded.reference_issue {
-                missing_bytes = true;
-                unserved.insert(reason);
-            }
-            for slot in 0..count * facts.samples {
-                let slice = first + slot / facts.samples;
-                let sample = slot % facts.samples;
-                let tile = slice * facts.samples + sample;
-                let lo = slot as usize * slice_pixels;
-                let native = &decoded.native[lo..lo + slice_pixels];
-                let old_pixels = decoded
-                    .reference
-                    .as_ref()
-                    .map(|old| &old[lo..lo + slice_pixels]);
-                let known = |x: u32, y: u32| reference.known(slot, x, y);
-                let get_old = |x: u32, y: u32| {
-                    old_pixels
-                        .filter(|_| known(x, y))
-                        .map(|v| v[(y * w + x) as usize])
+        let mut missing_bytes = reference_issue.is_some();
+        if let Some(reason) = &reference_issue {
+            unserved.insert(reason.clone());
+        }
+        let location = if facts.volume { "z" } else { "layer" };
+        for rect in plan.regions() {
+            let [left, top] = rect.origin;
+            let [rw, rh] = rect.size;
+            let plane_pixels = rw as usize * rh as usize;
+            for (first_plane, planes) in plan.plane_batches(slices, facts.samples) {
+                let mut reference = old.read(mip, first_plane, planes, full, rect);
+                missing_bytes |= reference.missing();
+                let source = gpu::Source {
+                    image: vk::Image::from_raw(key.image),
+                    format: facts.format,
+                    aspects: facts.aspects,
+                    aspect,
+                    volume: facts.volume,
+                    mip,
+                    first: first_plane / facts.samples,
+                    samples: facts.samples,
                 };
-                let mask = SliceMask::of(facts, key.base, block, mip, slice, sample, [w, h]);
-                let location = if facts.volume { "z" } else { "layer" };
-                let mut slice_counts = Counts::default();
-                for y in 0..h {
-                    let mut x = 0;
-                    while x < w {
-                        let state = mask.at(x / block.width, y / block.height);
-                        let start = x;
-                        let mut counts = Counts::default();
-                        while x < w && mask.at(x / block.width, y / block.height) == state {
-                            let pixel = native[(y * w + x) as usize];
-                            let old = if state == State::Unmapped {
-                                get_old(x, y)
-                            } else {
-                                None
-                            };
-                            if !mask.partial.is_empty() {
-                                counts.add(state, pixel, old, timing);
+                let raw = reference.bytes().filter(|_| reference_issue.is_none());
+                let decoded = decoder.read(
+                    rec,
+                    source,
+                    format,
+                    rect,
+                    planes,
+                    first_plane % facts.samples,
+                    raw,
+                )?;
+                if let Some(reason) = decoded.reference_issue {
+                    missing_bytes = true;
+                    unserved.insert(reason);
+                }
+                for slot in 0..planes {
+                    let plane = first_plane + slot;
+                    let (slice, sample) = (plane / facts.samples, plane % facts.samples);
+                    let lo = slot as usize * plane_pixels;
+                    let native = &decoded.native[lo..lo + plane_pixels];
+                    let old_pixels = decoded
+                        .reference
+                        .as_ref()
+                        .map(|old| &old[lo..lo + plane_pixels]);
+                    let index = |x: u32, y: u32| y as usize * rw as usize + x as usize;
+                    let get_old = |x: u32, y: u32| {
+                        old_pixels
+                            .filter(|_| reference.known(slot, x, y))
+                            .map(|v| v[index(x, y)])
+                    };
+                    let mask =
+                        SliceMask::of(facts, key.base, block, mip, slice, sample, full, rect);
+                    let uniform = mask.partial.is_empty();
+                    let mut region_counts = Counts::default();
+                    for y in 0..rh {
+                        let mut x = 0;
+                        while x < rw {
+                            let state = mask.at(x / block.width, y / block.height);
+                            let start = x;
+                            let mut counts = Counts::default();
+                            while x < rw && mask.at(x / block.width, y / block.height) == state {
+                                let pixel = native[index(x, y)];
+                                let old = if state == State::Unmapped {
+                                    get_old(x, y)
+                                } else {
+                                    None
+                                };
+                                if uniform {
+                                    region_counts.add(state, pixel, old, timing);
+                                } else {
+                                    counts.add(state, pixel, old, timing);
+                                }
+                                totals.add(state, pixel, old, timing);
+                                x += 1;
                             }
-                            slice_counts.add(state, pixel, old, timing);
-                            totals.add(state, pixel, old, timing);
-                            x += 1;
-                        }
-                        if !mask.partial.is_empty() {
-                            let _ = writeln!(
-                                regions_file,
-                                "mip={mip} {location}={slice} sample={sample} x={start} y={y} width={} height=1 {} {}",
-                                x - start,
-                                state.name(),
-                                counts.text()
-                            );
+                            if !uniform {
+                                let (gx, gy) = (left + start, top + y);
+                                let _ = writeln!(
+                                    regions_file,
+                                    "mip={mip} {location}={slice} sample={sample} x={gx} y={gy} width={} height=1 {} {}",
+                                    x - start,
+                                    state.name(),
+                                    counts.text()
+                                );
+                            }
                         }
                     }
+                    if uniform {
+                        let _ = writeln!(
+                            regions_file,
+                            "mip={mip} {location}={slice} sample={sample} x={left} y={top} width={rw} height={rh} {} {}",
+                            mask.whole.name(),
+                            region_counts.text()
+                        );
+                    }
+                    native_sheet.fill_region(plane, full, rect, |x, y| {
+                        preview(native[index(x, y)], format)
+                    });
+                    old_sheet.fill_region(plane, full, rect, |x, y| {
+                        get_old(x, y)
+                            .map_or_else(|| missing(left + x, top + y), |p| preview(p, format))
+                    });
                 }
-                if mask.partial.is_empty() {
-                    let _ = writeln!(
-                        regions_file,
-                        "mip={mip} {location}={slice} sample={sample} x=0 y=0 width={w} height={h} {} {}",
-                        mask.whole.name(),
-                        slice_counts.text()
-                    );
+                if let Some(issue) = reference.issue.take() {
+                    unserved.insert(issue);
                 }
-                native_sheet.fill(tile, w, h, |x, y| {
-                    preview(native[(y * w + x) as usize], format)
-                });
-                old_sheet.fill(tile, w, h, |x, y| {
-                    get_old(x, y).map_or_else(|| missing(x, y), |p| preview(p, format))
-                });
-            }
-            if let Some(issue) = reference.issue.take() {
-                unserved.insert(issue);
             }
         }
         let notes = label::ReferenceNotes {
@@ -962,42 +1001,73 @@ mod tests {
     }
 
     #[test]
-    fn multisample_layers_keep_all_samples_in_one_bounded_batch() {
-        let limits = vk::PhysicalDeviceLimits {
-            max_storage_buffer_range: 64 * 1024,
-            max_compute_work_group_count: [8, 8, 64],
-            max_image_array_layers: 64,
-            ..Default::default()
+    fn multisample_batches_keep_every_sample_in_its_own_layer() {
+        let limits = region::Limits {
+            buffer: 64 * 1024,
+            storage: 64 * 1024,
+            dimension: 64,
+            groups: [8, 8, 63],
+            reference: None,
         };
-        assert_eq!(layer_batch([8, 8], 1, &limits), Some(64));
+        let block = Block {
+            width: 1,
+            height: 1,
+            bytes: 4,
+        };
+        let plan = Plan::new([8, 8], block, limits).unwrap();
+        assert_eq!(
+            plan.plane_batches(65, 1).collect::<Vec<_>>(),
+            [(0, 63), (63, 2)]
+        );
         for samples in [2, 4, 8, 16, 32, 64] {
-            assert_eq!(layer_batch([8, 8], samples, &limits), Some(1));
+            let mut seen = Vec::new();
+            for (first, count) in plan.plane_batches(3, samples) {
+                assert_eq!(first / samples, (first + count - 1) / samples);
+                assert!(count <= 63);
+                seen.extend(first..first + count);
+            }
+            assert_eq!(seen, (0..3 * samples).collect::<Vec<_>>());
         }
-        assert_eq!(layer_batch([9, 8], 64, &limits), None);
-        assert_eq!(layer_batch([65, 8], 1, &limits), None);
-        assert_eq!(layer_batch([8, 65], 1, &limits), None);
         assert_eq!(
-            layer_batch(
-                [8, 8],
-                64,
-                &vk::PhysicalDeviceLimits {
-                    max_compute_work_group_count: [8, 8, 63],
-                    ..limits
-                }
-            ),
-            None
+            plan.plane_batches(1, 64).collect::<Vec<_>>(),
+            [(0, 63), (63, 1)]
         );
-        assert_eq!(
-            layer_batch(
-                [8, 8],
-                64,
-                &vk::PhysicalDeviceLimits {
-                    max_image_array_layers: 63,
-                    ..limits
-                }
-            ),
-            None
+    }
+
+    #[test]
+    fn tiled_preview_matches_whole_preview_across_downsample_seams() {
+        let full = [157, 139];
+        let color = |x: u32, y: u32| [x as u8, y as u8, (x + y) as u8, 255];
+        let mut whole = Sheet::new(full[0], full[1], 2);
+        let mut tiled = Sheet::new(full[0], full[1], 2);
+        let pixel = Block {
+            width: 1,
+            height: 1,
+            bytes: 4,
+        };
+        let limits = region::Limits {
+            buffer: 16 * 11 * 7,
+            storage: 16 * 11 * 7,
+            dimension: 11,
+            groups: [8, 8, 1],
+            reference: None,
+        };
+        let plan = Plan::new(full, pixel, limits).unwrap();
+        whole.fill_region(
+            1,
+            full,
+            Rect {
+                origin: [0, 0],
+                size: full,
+            },
+            color,
         );
+        for rect in plan.regions() {
+            tiled.fill_region(1, full, rect, |x, y| {
+                color(rect.origin[0] + x, rect.origin[1] + y)
+            });
+        }
+        assert_eq!(whole.rgba, tiled.rgba);
     }
 
     #[test]

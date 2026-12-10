@@ -302,6 +302,7 @@ impl Session {
         let mut world = World::new(arena, rec, consumers);
         world.unrun.run_all = self.run_all;
         if let Some(out) = &self.prt_pictures {
+            world.rec.enable_picture_descriptors()?;
             world.prt_pictures = Some(super::prtpics::FramePictures::new(out, save.clone(), frame)?);
         }
         if self.compare.is_some() {

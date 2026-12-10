@@ -504,6 +504,7 @@ pub struct VkRecorder {
     pub submits: u64,
     /// The GPU refusal ring (`ring.rs`): reset in the frame's first command buffer, read after the final fence.
     ring: Ring,
+    picture_descriptors: Option<super::super::prtpics::descriptor::Ring>,
     /// The ring has not been reset for the frame being recorded.
     ring_reset: bool,
     /// What the recorder owes after a read or a write through an address no range names, and the write epoch (`Unbounded`).
@@ -566,7 +567,7 @@ impl VkRecorder {
                     return Err(format!("recorder ring: {e}"));
                 }
             };
-            Ok(VkRecorder { pool, cmd, fence, open: false, submitted: false, hazards: Hazards::default(), images: HashMap::new(), locs: DepthLocations::default(), watched: Watched::default(), runs, written, dirty: RangeSet::default(), staging: None, submits: 0, ring, ring_reset: true, unb: Unbounded::default(), all_dirty: false, all_written: false, snaps: None, gpu: None })
+            Ok(VkRecorder { pool, cmd, fence, open: false, submitted: false, hazards: Hazards::default(), images: HashMap::new(), locs: DepthLocations::default(), watched: Watched::default(), runs, written, dirty: RangeSet::default(), staging: None, submits: 0, ring, picture_descriptors: None, ring_reset: true, unb: Unbounded::default(), all_dirty: false, all_written: false, snaps: None, gpu: None })
         }
     }
 
@@ -633,6 +634,32 @@ impl VkRecorder {
     /// The refusal ring: its device address goes to the shaders (`Ctx::ring`), its holes are read after the final fence.
     pub fn ring(&self) -> &Ring {
         &self.ring
+    }
+
+    pub(in crate::gpu::native_frame) fn enable_picture_descriptors(&mut self) -> Result<(), String> {
+        // A device without buffer addresses already refuses GPU-resolved
+        // descriptors by name. Its directly known PRT reads can still be pictured.
+        if self.ring.address() == 0 {
+            return Ok(());
+        }
+        if let Some(ring) = &mut self.picture_descriptors {
+            ring.clear_frame();
+        } else {
+            self.picture_descriptors = Some(super::super::prtpics::descriptor::Ring::new()?);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(in crate::gpu::native_frame) fn set_test_picture_descriptors(
+        &mut self,
+        ring: super::super::prtpics::descriptor::Ring,
+    ) {
+        self.picture_descriptors = Some(ring);
+    }
+
+    pub(in crate::gpu::native_frame) fn picture_descriptors(&mut self) -> Option<&mut super::super::prtpics::descriptor::Ring> {
+        self.picture_descriptors.as_mut()
     }
 
     /// The guest ranges written since the last call (and forgets them).
@@ -758,6 +785,9 @@ impl VkRecorder {
                 crate::error!("native issue: the frame's work did not finish in 120 s: {e}");
                 // A loop that never ends is the driver's device loss, named as the live path names it.
                 return Err(wait_stop(e, super::super::hostlife::device_lost));
+            }
+            if let Some(ring) = &mut self.picture_descriptors {
+                ring.drain_after_fence();
             }
             if let Some(g) = self.gpu.as_mut() {
                 g.after_wait();
@@ -995,6 +1025,18 @@ impl Recorder for VkRecorder {
 
     fn recording(&self) -> u64 {
         self.submits
+    }
+
+    fn picture_resolve_jobs(&self) -> Option<usize> {
+        self.picture_descriptors.as_ref().map(|ring| ring.job_limit())
+    }
+
+    fn begin_picture_resolve(&mut self) -> Result<u64, &'static str> {
+        self.picture_descriptors.as_mut().expect("enabled picture resolver").begin_batch()
+    }
+
+    fn wait_picture_resolve(&mut self) -> Result<(), &'static str> {
+        self.submit_wait()
     }
 
     fn write_epoch(&self) -> u64 {

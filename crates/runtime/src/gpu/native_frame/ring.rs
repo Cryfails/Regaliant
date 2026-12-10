@@ -494,12 +494,6 @@ impl Ring {
         (holes_from_bytes_with(&b, &self.notes.take()), uses_from_bytes(&b))
     }
 
-    /// Replay-only `--prt-pictures`, after a fence with the ring's host barrier.
-    pub(super) fn picture_uses_after_fence(&self, cursor: &mut usize) -> (Vec<UseEntry>, bool) {
-        let bytes = unsafe { std::slice::from_raw_parts(self.ptr, Self::BYTES as usize) };
-        uses_since(bytes, cursor)
-    }
-
     /// Test seed: bytes written into the mapped ring as a shader would have left them.
     #[cfg(test)]
     pub fn seed(&self, b: &[u8]) {

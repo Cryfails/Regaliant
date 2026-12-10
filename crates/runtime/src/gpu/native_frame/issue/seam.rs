@@ -475,6 +475,17 @@ pub trait Recorder {
     fn write_epoch(&self) -> u64 {
         0
     }
+    /// The resolver's job budget for the optional replay picture batch.
+    fn picture_resolve_jobs(&self) -> Option<usize> {
+        None
+    }
+    /// Starts a picture resolver batch in the buffer recycled after the last fence.
+    fn begin_picture_resolve(&mut self) -> Result<u64, &'static str> {
+        unreachable!("only the picture recorder supplies a job budget")
+    }
+    fn wait_picture_resolve(&mut self) -> Result<(), &'static str> {
+        unreachable!("only the picture recorder supplies a job budget")
+    }
     /// Declares the next command's use of a range: a barrier is recorded if an earlier command wrote it (or now
     /// writes what an earlier one read). Not inside a rendering instance.
     fn buffer_use(&mut self, b: BufRef, u: Use);

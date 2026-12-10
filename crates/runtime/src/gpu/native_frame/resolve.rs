@@ -71,6 +71,32 @@ const BUFFER_BYTES: u64 = 128 << 20;
 /// A batch holds as many jobs as the area does (its group count is a 32-bit field; the job count of the header too).
 pub const MAX_JOBS: usize = 4096;
 
+/// Flagged replay runs the same jobs in order, with exclusive space for all
+/// their records. Only an intermediate chunk needs an extra submit. The last
+/// one is drained by the command's existing picture fence (or the frame fence).
+pub(super) fn record_picture_batches(
+    rec: &mut dyn super::issue::seam::Recorder,
+    limit: usize,
+    jobs: &[Job],
+    epoch: u64,
+    mut record: impl FnMut(vk::CommandBuffer, &[Job], Stamp, u64) -> Result<bool, &'static str>,
+) -> Result<(), &'static str> {
+    let mut chunks = jobs.chunks(limit).peekable();
+    while let Some(chunk) = chunks.next() {
+        let ring = rec.begin_picture_resolve()?;
+        let cb = rec.cmd();
+        let stamp = Stamp { recording: rec.recording(), start: epoch, now: rec.write_epoch() };
+        if let Err(reason) = record(cb, chunk, stamp, ring) {
+            rec.wait_picture_resolve()?;
+            return Err(reason);
+        }
+        if chunks.peek().is_some() {
+            rec.wait_picture_resolve()?;
+        }
+    }
+    Ok(())
+}
+
 /// What the frame's resolves cost on the device and in the command stream (`take_stats`, printed by the replay): commands that
 /// recorded a resolve, their jobs, the bytes of job records sent with `vkCmdUpdateBuffer`, kernel dispatches and global barriers
 /// (the pair around each dispatch, and the write-after-read barrier before an update of the run table or the key table).

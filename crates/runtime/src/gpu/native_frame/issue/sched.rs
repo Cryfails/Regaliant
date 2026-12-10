@@ -321,6 +321,12 @@ impl World {
         use super::super::prtpics::ReferenceTiming;
         let Some(mut pictures) = self.prt_pictures.take() else { return };
         let reads = self.images.take_prt_reads();
+        if reads.resolver && *verdict != Verdict::Done {
+            self.close_draw();
+            if let Err(reason) = self.rec.submit_wait() {
+                pictures.coverage_issue(at, reason);
+            }
+        }
         if *verdict == Verdict::Done {
             let mut keys: BTreeMap<_, _> = reads.bases.into_iter()
                 .filter_map(|base| self.images.prt_picture_key(&self.arena, base).map(|key| (key, false)))
@@ -329,7 +335,7 @@ impl World {
                 self.close_draw();
                 match self.rec.submit_wait() {
                     Ok(()) => {
-                        for view in pictures.resolved_views(at, &self.rec) {
+                        for view in pictures.resolved_views(at, &mut self.rec) {
                             if let Some(key) = self.images.prt_picture_slot(&self.arena, view) {
                                 keys.insert(key, true);
                             }
@@ -412,7 +418,10 @@ impl World {
     /// The holes the frame's shaders put in the refusal ring. Called once at frame close, after the final fence (replay
     /// and test builds).
     pub fn holes_after_fence(&mut self) {
-        let (found, uses) = self.rec.ring().after_fence();
+        let (mut found, mut uses) = self.rec.ring().after_fence();
+        if let Some(ring) = self.rec.picture_descriptors() {
+            ring.take_diagnostics(&mut found, &mut uses);
+        }
         // One line a frame: what the refusal sites' gates took (a command without one names every lane's refusal; the reader folds them).
         let (taken, zeroed, missed) = self.rec.ring().gate_line();
         eprintln!("ring gates: {taken} of {zeroed} blocks taken, commands without a gate {missed}");

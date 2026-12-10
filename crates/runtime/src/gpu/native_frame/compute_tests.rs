@@ -338,7 +338,7 @@ fn program(bindings: Vec<CsBinding>) -> CsProgram {
         bindings,
         rsrc2: RSRC2,
         rsrc1: RSRC1_BASELINE,
-        // The program names v0 to v3: the allocation of VGPRS 0 (4 dwords in wave64, the smaller granule) is just enough.
+        // The program names v0 to v3: the allocation of VGPRS 0 (4 dwords encoded in wave64, 8 allocated) is enough.
         vgprs: Ok(rdna::vgprs::Extent { fixed: 4, relative: false }),
         denorm32_left: false,
     }
@@ -664,11 +664,12 @@ fn cs_every_compute_register_field_follows_its_rule() {
                 }
             }
             FieldRule::VgprAlloc => {
-                // Row sh 229: the program fits the allocation (VGPRS + 1) * 4 (wave64) or * 8 (wave32) exactly at its extent and not one below.
+                // Row sh 229: the program fits the allocation, (VGPRS + 1) encoding granules (4 wave64, 8 wave32) rounded up to the
+                // allocation granule (8, 16): exactly at its extent and not one past it.
                 for wave64 in [true, false] {
-                    let granule = if wave64 { 4 } else { 8 };
                     for field in 0..=top {
-                        for need in [0, 1, (field + 1) * granule - 1, (field + 1) * granule, (field + 1) * granule + 1, 256] {
+                        let allocated = rdna::vgprs::Allocation::of_field(field, wave64).allocated;
+                        for need in [0, 1, allocated - 1, allocated, allocated + 1, 256] {
                             let (mut c, r) = with_field(f, field);
                             let mut p = program(vec![]);
                             p.rsrc1 = r.get(Space::Sh, REG_RSRC1);
@@ -676,7 +677,7 @@ fn cs_every_compute_register_field_follows_its_rule() {
                             c.consumer.store = Arc::new(OneStore(Some(p)));
                             let d = direct_packet([1, 1, 1], if wave64 { 0 } else { INITIATOR_W32 });
                             let got = c.consumer.dispatch(&at(), &d, PROG, &r);
-                            if need <= (field + 1) * granule {
+                            if need <= allocated {
                                 assert_eq!(got, Verdict::Done, "VGPRS {field} wave64={wave64} extent {need}");
                             } else {
                                 assert_eq!(got, Verdict::SkipDetail(refusal::VGPR_BEYOND_ALLOCATION, address), "VGPRS {field} wave64={wave64} extent {need}");
@@ -730,6 +731,9 @@ fn cs_a_program_the_vgpr_pass_could_not_size_is_refused_by_the_passs_name_and_a_
     let relative = |fixed| Ok(rdna::vgprs::Extent { fixed, relative: true });
     assert_eq!(run(relative(8), 1), Verdict::Done, "bases v0..v7 inside (1 + 1) * 4 = 8");
     assert_eq!(run(relative(9), 1), Verdict::SkipDetail(refusal::VGPR_BEYOND_ALLOCATION, 0xB848), "a base v8 is outside 8");
+    // VGPRS 0 encodes 4 and allocates 8 (wave64): bases up to v7 are inside the allocation, v8 is outside.
+    assert_eq!(run(relative(8), 0), Verdict::Done, "VGPRS 0 allocates 8: bases v0..v7 inside");
+    assert_eq!(run(relative(9), 0), Verdict::SkipDetail(refusal::VGPR_BEYOND_ALLOCATION, 0xB848), "a base v8 is outside 8");
     for name in ["vgpr_unknown_opcode", "vgpr_decode_failed", "vgpr_operand_past_v255", "vgpr_width_unlisted"] {
         assert_eq!(run(Err(name), 63), Verdict::SkipDetail(name, 0xB848), "{name}");
     }

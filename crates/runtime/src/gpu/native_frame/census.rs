@@ -534,6 +534,9 @@ struct StageFacts {
     samplers: usize,
     unread: Vec<(u64, u64)>,
     descriptor_words_read: usize,
+    /// The program has an M0-relative VGPR access that can fall in the gap `[encoded, allocated)` of its allocation
+    /// (`rdna::vgprs::gap_access`): the census row `vgpr_gap_access`.
+    gap_access: bool,
 }
 
 struct Cmd {
@@ -623,12 +626,21 @@ struct Decoded {
     plan: Arc<rdna::analysis::Plan>,
     resources: Vec<Resolved>,
     reads: Vec<(u64, u64)>,
+    /// `rdna::vgprs::gap_access` of the program under its own allocation.
+    gap_access: bool,
 }
 
 impl Decoded {
     fn of_stage(s: &NativeStage) -> Decoded {
-        Decoded { code_hash: s.code.hash, plan: s.tr.plan.clone(), resources: s.resources.clone(), reads: s.reads.clone() }
+        let gap_access = s.tr.spec.vgprs.is_some_and(|a| rdna::vgprs::gap_access(&s.code.insts, a));
+        Decoded { code_hash: s.code.hash, plan: s.tr.plan.clone(), resources: s.resources.clone(), reads: s.reads.clone(), gap_access }
     }
+}
+
+/// The wave size a dispatch packet asks for: its initiator's W32 bit (direct: `[x, y, z, initiator]`). None when the packet does not
+/// say (an indirect one, or a short one), so the census counts the program under either size.
+fn dispatch_wave64(opcode: u32, payload: &[u32]) -> Option<bool> {
+    (opcode == op::DISPATCH_DIRECT && payload.len() >= 4).then(|| payload[3] & super::compute::INITIATOR_W32 == 0)
 }
 
 fn stage_facts(name: &'static str, addr: u64, header: String, prep: Result<Decoded, String>, gpu_holes: &BTreeSet<u64>) -> StageFacts {
@@ -641,6 +653,7 @@ fn stage_facts(name: &'static str, addr: u64, header: String, prep: Result<Decod
         }
     };
     f.code_hash = p.code_hash;
+    f.gap_access = p.gap_access;
     // The stage decode refuses a range it cannot read (the stage then has `prepare_error`), so no stage carries an unread range.
     f.descriptor_words_read = p.reads.iter().map(|(_, n)| (*n / 4) as usize).sum();
     for (i, r) in p.resources.iter().enumerate() {
@@ -767,7 +780,17 @@ impl Census {
             let addr = stagedecode::compute_addr(&clean.0);
             if addr != 0 {
                 let header = self.header(addr);
-                let prep = self.stages.dispatch_stage(&clean.0, &mem).map(|d| Decoded { code_hash: d.code.hash, plan: d.plan, resources: d.resources, reads: d.reads }).map_err(refusal_text);
+                let rsrc1 = clean.sh(super::compute::REG_RSRC1);
+                let prep = self
+                    .stages
+                    .dispatch_stage(&clean.0, &mem)
+                    .map(|d| {
+                        // The compute allocation is the dispatch's wave size and its own RSRC1.VGPRS; without the size, either one counts.
+                        let gap = |w64: bool| rdna::vgprs::gap_access(&d.code.insts, rdna::vgprs::Allocation::of_field(rsrc1, w64));
+                        let gap_access = dispatch_wave64(c.opcode, c.payload).map_or_else(|| gap(true) || gap(false), gap);
+                        Decoded { code_hash: d.code.hash, plan: d.plan, resources: d.resources, reads: d.reads, gap_access }
+                    })
+                    .map_err(refusal_text);
                 cmd.stages.push(stage_facts("cs", addr, header, prep, &self.gpu_holes));
             }
         } else {
@@ -1082,6 +1105,10 @@ fn groups_text(head: &str, c: &Census, index: Option<&StoreIndex>) -> String {
             _ => "stage_not_prepared (no code hash)".to_string(),
         }
     };
+    // The census row `vgpr_gap_access`: distinct programs (stage address and code hash) with an M0-relative VGPR access that can fall in
+    // `[encoded, allocated)`. All 0 where no program has a relative access.
+    let gap: BTreeSet<(u64, u64)> = c.cmds.iter().flat_map(|m| m.stages.iter()).filter(|st| st.gap_access).map(|st| (st.addr, st.code_hash)).collect();
+    let _ = writeln!(s, "vgpr_gap_access {}", gap.len());
     let _ = writeln!(s, "programs (graphics pairs, first use order)");
     for (i, (es, ps)) in pairs.iter().enumerate() {
         let draws = c.cmds.iter().filter(|m| m.kind != "dispatch" && m.stages.iter().find(|x| x.name == "es").map_or(0, |x| x.addr) == *es && m.stages.iter().find(|x| x.name == "ps").map_or(0, |x| x.addr) == *ps).count();
@@ -1280,6 +1307,16 @@ mod tests {
         r.set(Space::Sh, 0x08, 0);
         assert!(!draw_regs_not_in_frame(&r, &t).contains(&"SPI_SHADER_PGM_LO_PS".to_string()));
         assert_eq!(clean_copy(&r).sh(0x09), 0);
+    }
+
+    /// The wave size of a dispatch packet for the census row `vgpr_gap_access`: a direct packet's initiator W32 bit; any other packet does not say.
+    #[test]
+    fn a_dispatch_packets_wave_size_comes_from_its_initiator() {
+        use crate::gpu::native_frame::compute::INITIATOR_W32;
+        assert_eq!(dispatch_wave64(op::DISPATCH_DIRECT, &[1, 1, 1, 0]), Some(true));
+        assert_eq!(dispatch_wave64(op::DISPATCH_DIRECT, &[1, 1, 1, INITIATOR_W32 | 1]), Some(false));
+        assert_eq!(dispatch_wave64(op::DISPATCH_DIRECT, &[1, 1, 1]), None);
+        assert_eq!(dispatch_wave64(op::DISPATCH_INDIRECT, &[0, 0, INITIATOR_W32]), None);
     }
 
     #[test]

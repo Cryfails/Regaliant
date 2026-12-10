@@ -63,11 +63,32 @@ pub struct Modes {
     pub subgroup_default_not_32: bool,
     /// What the device offers for float controls and shader types (`FloatFacts::key`).
     pub float_controls: u32,
+    /// The device offers VK_EXT_shader_stencil_export (the extension; it has no feature structure, as `offer.rs`'s capability table
+    /// has it for `StencilExportEXT`): a pixel program whose registers say it exports a stencil value (`DB_SHADER_CONTROL`
+    /// `STENCIL_TEST_VAL_EXPORT_ENABLE` bit 1, `STENCIL_OP_VAL_EXPORT_ENABLE` bit 2) keeps the export in its module
+    /// (`StencilExportEXT`, `FragStencilRefEXT`). Where it does not, every such module drops the export (the named fallback,
+    /// `Spec::stencil_dropped`), whatever the draw's state: one module per program on a device. The draw that consumes the exported
+    /// reference is refused by name (`targets::refusal::STENCIL_EXPORT_UNSUPPORTED`). True for [`Modes::NONE`] (no device: nothing is
+    /// left out, the program is translated as it writes).
+    pub stencil_export: bool,
 }
 
+/// `DB_SHADER_CONTROL` bits 1 and 2 (`STENCIL_TEST_VAL_EXPORT_ENABLE`, `STENCIL_OP_VAL_EXPORT_ENABLE`; AMD's register description, Mesa
+/// `gfx103.json` type `DB_SHADER_CONTROL`): the pixel program exports a stencil value.
+pub const STENCIL_EXPORT_BITS: u32 = 6;
+
 impl Modes {
+    /// Whether a pixel program whose `DB_SHADER_CONTROL` is `shader_control` has its stencil export left out of its module
+    /// (`rdna::translate::Spec::stencil_dropped`): the registers say it exports a stencil value ([`STENCIL_EXPORT_BITS`]) and the device
+    /// does not offer the export. The one decision of the store build and of the live decode, from the device's offer alone (never the
+    /// draw's stencil state), so a program has one module on a device and the store's key and the live key agree. A program with no
+    /// stencil export is never touched. A few ANDs; once per stage decode or record.
+    pub fn drops_stencil_export(&self, shader_control: u32) -> bool {
+        shader_control & STENCIL_EXPORT_BITS != 0 && !self.stencil_export
+    }
+
     /// No device (a unit test that builds none): nothing declared, nothing required.
-    pub const NONE: Modes = Modes { max_reconv: false, nan_preserve: 0, subgroup32: vk::ShaderStageFlags::empty(), compute_full32: false, subgroup_default_not_32: false, float_controls: 0 };
+    pub const NONE: Modes = Modes { max_reconv: false, nan_preserve: 0, subgroup32: vk::ShaderStageFlags::empty(), compute_full32: false, subgroup_default_not_32: false, float_controls: 0, stencil_export: true };
 
     /// The modes as one 64-bit FNV-1a over every field, in 16 hex digits: the key part of every store (`direct::store` identity and
     /// folder, the stored translation fingerprint, the pipeline cache's) that a translation's modes decide.
@@ -92,6 +113,11 @@ impl Modes {
         if self.subgroup_default_not_32 {
             fold(1);
         }
+        // Folded only where the device does not offer the stencil export (every module with the export then drops it, so its words
+        // differ), so a device that offers it keeps the digest (and the stores) it had.
+        if !self.stencil_export {
+            fold(0x5354_4558);
+        }
         h
     }
 
@@ -111,6 +137,14 @@ impl Modes {
                 }
             ),
             format!("mode float_controls {:#x}", self.float_controls),
+            format!(
+                "mode stencil_export {}",
+                if self.stencil_export {
+                    "offered: a pixel program that exports a stencil value keeps the export in its module"
+                } else {
+                    "not offered: every pixel module drops the stencil export; a draw that consumes the exported reference is refused (stencil_export_unsupported)"
+                }
+            ),
             format!("modes digest {}", self.digest()),
         ]
     }
@@ -141,7 +175,9 @@ pub(in crate::gpu) fn modes(offer: &Offer, float: &FloatFacts) -> Modes {
     let control = f.subgroup_size_control && l.min_subgroup_size <= 32 && l.max_subgroup_size >= 32;
     let subgroup32 = if control && l.subgroup_size != 32 { l.required_subgroup_size_stages } else { vk::ShaderStageFlags::empty() };
     let compute_full32 = control && f.compute_full_subgroups && l.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE);
-    Modes { max_reconv, nan_preserve, subgroup32, compute_full32, subgroup_default_not_32: l.subgroup_size != 32, float_controls: float.key() }
+    // VK_EXT_shader_stencil_export has no feature structure: the extension listed is the offer (`offer.rs`, `StencilExportEXT`).
+    let stencil_export = r.extensions.contains("VK_EXT_shader_stencil_export");
+    Modes { max_reconv, nan_preserve, subgroup32, compute_full32, subgroup_default_not_32: l.subgroup_size != 32, float_controls: float.key(), stencil_export }
 }
 
 static MODES: OnceLock<Modes> = OnceLock::new();
@@ -253,6 +289,7 @@ pub const WITHHOLD_NAMES: &[&str] = &[
     "nan_preserve",
     "denorm_flush",
     "denorm_preserve",
+    "stencil_export",
 ];
 
 /// The `DS_OFFER_WITHHOLD` names set for this process (read once).
@@ -285,6 +322,9 @@ pub fn withhold(report: &mut Report, names: &[String]) -> Vec<String> {
             "fragment_barycentric" => {
                 report.extensions.remove("VK_KHR_fragment_shader_barycentric");
                 report.features.fragment_shader_barycentric = false;
+            }
+            "stencil_export" => {
+                report.extensions.remove("VK_EXT_shader_stencil_export");
             }
             "subgroup_partitioned" => {
                 report.extensions.remove("VK_NV_shader_subgroup_partitioned");
@@ -441,7 +481,7 @@ mod tests {
     fn a_device_that_offers_nothing_declares_nothing_and_refuses_what_needs_reconvergence() {
         let o = Offer::from_report(Report::nothing());
         let m = modes(&o, &nothing_float());
-        assert_eq!(m, Modes { float_controls: FloatFacts::NONE.key(), subgroup_default_not_32: true, ..Modes::NONE });
+        assert_eq!(m, Modes { float_controls: FloatFacts::NONE.key(), subgroup_default_not_32: true, stencil_export: false, ..Modes::NONE });
         assert!(!m.needs_reconvergence_declared(&module(true, true)));
         // A subgroup operation after a divergent `if` is refused by name; one before any branch, and a module without one, run.
         assert_eq!(reconvergence_refusal_with(Some(&m), &module(true, true)), Some("reconvergence_not_offered"));
@@ -558,8 +598,55 @@ mod tests {
     fn the_rows_end_with_the_digest() {
         let m = modes(&Offer::from_report(owner_report()), &owner_float());
         let rows = m.rows();
-        assert_eq!(rows.len(), 7);
-        assert_eq!(rows[6], format!("modes digest {}", m.digest()));
+        assert_eq!(rows.len(), 8);
+        assert_eq!(rows[7], format!("modes digest {}", m.digest()));
+    }
+
+    /// The device fact of the stencil export, on made-up reports both ways (owner G372): the extension listed offers it; a report without
+    /// it, the nothing report and the withhold name do not; the decision reads the register word and the offer only, so one module form
+    /// per program per device; the digest changes only where it is not offered, so a device that offers it keeps the digest it had.
+    #[test]
+    fn the_stencil_export_follows_the_report_alone() {
+        let float = everything_float();
+        let offered = modes(&Offer::from_report(Report::everything()), &float);
+        assert!(offered.stencil_export);
+        let mut no_ext = Report::everything();
+        no_ext.extensions.remove("VK_EXT_shader_stencil_export");
+        for r in [no_ext, Report::nothing()] {
+            assert!(!modes(&Offer::from_report(r), &float).stencil_export);
+        }
+        // Withheld by name: the same as a device that does not report it.
+        let mut r = Report::everything();
+        assert_eq!(withhold(&mut r, &["stencil_export".to_string()]), vec!["stencil_export".to_string()]);
+        assert!(!r.extensions.contains("VK_EXT_shader_stencil_export"));
+        let withheld = modes(&Offer::from_report(r), &float);
+        assert!(!withheld.stencil_export);
+        assert_ne!(withheld.digest(), offered.digest());
+        // The word is in the digest only where it is not offered: setting the fact gives the digest of the modes without the field.
+        assert_eq!(Modes { stencil_export: true, ..withheld }.digest_bits(), offered.digest_bits());
+        assert_eq!(Modes::NONE.digest_bits(), Modes { stencil_export: true, ..Modes::NONE }.digest_bits());
+        assert_ne!(Modes { stencil_export: false, ..Modes::NONE }.digest_bits(), Modes::NONE.digest_bits());
+        // A made-up report with and without the extension (the second device's made-up report): the modes differ in that field only.
+        assert!(modes(&Offer::from_report(owner_report()), &owner_float()).stencil_export);
+        let mut second = second_report();
+        let second_with = modes(&Offer::from_report(second.clone()), &second_float());
+        second.extensions.remove("VK_EXT_shader_stencil_export");
+        let second_without = modes(&Offer::from_report(second), &second_float());
+        assert_eq!(Modes { stencil_export: true, ..second_without }, second_with);
+        assert!(offered.rows().iter().any(|r| r.starts_with("mode stencil_export offered")));
+        assert!(withheld.rows().iter().any(|r| r.starts_with("mode stencil_export not offered")));
+        // The decision: every value of DB_SHADER_CONTROL's two export bits, and the bits around them, on both devices.
+        for word in [0u32, 1 << 0, 1 << 1, 1 << 2, 6, 3, 5, 7, 0x10, 0x50, 0x52, 0x54, 0x56, 0x810, 0x1410, 0x2_0600, u32::MAX & !6] {
+            let exports = word & 6 != 0;
+            assert!(!offered.drops_stencil_export(word), "{word:#x}");
+            assert_eq!(withheld.drops_stencil_export(word), exports, "{word:#x}");
+            assert!(!Modes::NONE.drops_stencil_export(word), "{word:#x}");
+        }
+        // No decision reads the name, the vendor or the driver.
+        let mut named = Report::everything();
+        named.name = "another".into();
+        named.api_version = vk::make_api_version(0, 1, 4, 0);
+        assert_eq!(modes(&Offer::from_report(named), &float).stencil_export, offered.stencil_export);
     }
 
     /// What a made-up module has: nothing cross-lane, a ballot, only a quad operation, or the lane index built-in.

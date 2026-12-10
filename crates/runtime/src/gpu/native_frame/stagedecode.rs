@@ -17,7 +17,6 @@ use super::regs::Regs;
 use super::resolve::{Chain, GpuRes, Job, Kind, Src};
 use super::targets;
 use crate::gpu::desc::{Resolved, Tsharp, Vsharp};
-use crate::gpu::native_pass::direct::part::stencil_consumed;
 use crate::gpu::native_pass::direct::store::fromsave::{self, PushFits, Stage, StageView};
 use crate::gpu::native_pass::direct::store::layout;
 use crate::gpu::shaders::Translated;
@@ -128,8 +127,6 @@ const DB_DEPTH_CONTROL: u32 = ctx_addr(0x0200);
 /// `mmDB_STENCIL_CONTROL` 0x010b (`STENCILFAIL_MASK` 0xF and the operations above it), `mmDB_STENCILREFMASK` 0x010c and
 /// `mmDB_STENCILREFMASK_BF` 0x010d (`STENCILWRITEMASK` 0x00FF0000).
 const DB_STENCIL_CONTROL: u32 = ctx_addr(0x010b);
-/// `mmDB_STENCIL_INFO` 0x0011: `FORMAT` bit 0 (`STENCIL_8`): the draw has a stencil plane (`targets::depth_of` reads it the same way).
-const DB_STENCIL_INFO: u32 = ctx_addr(0x0011);
 const DB_STENCILREFMASK: u32 = ctx_addr(0x010c);
 const DB_STENCILREFMASK_BF: u32 = ctx_addr(0x010d);
 /// `mmDB_ALPHA_TO_MASK` 0x02dc: `ALPHA_TO_MASK_ENABLE` bit 0.
@@ -1379,6 +1376,11 @@ impl NativeStages {
     /// The pixel stage's spec from the registers. A pixel input or an MRT the registers give in a form the cited
     /// sources do not define is refused.
     fn pixel_spec(&self, regs: &Regs) -> Result<Spec, Refuse> {
+        self.pixel_spec_with(regs, crate::gpu::offer_modes::current())
+    }
+
+    /// `pixel_spec` under the modes of a device (the device's: `offer_modes::current`; a test's: a made-up report's).
+    pub(crate) fn pixel_spec_with(&self, regs: &Regs, modes: &crate::gpu::offer_modes::Modes) -> Result<Spec, Refuse> {
         let ctx = |a: u32| targets::ctx(regs, a);
         let rsrc2 = sh(regs, PS_RSRC2);
         let in_control = ctx(SPI_PS_IN_CONTROL);
@@ -1412,7 +1414,10 @@ impl NativeStages {
         }
         spec.early_tests = ctx(DB_SHADER_CONTROL) & (1 << 12) != 0;
         spec.early_ok = early_ok(&ctx);
-        spec.stencil_dropped = stencil_export_dropped(regs);
+        // The stencil export (DB_SHADER_CONTROL bits 1 and 2) is kept or dropped by what the device offers, never by the draw's state: one module per
+        // program on a device, and the store build (`store::tool::canonical_program`) makes the same decision from the program's own header.
+        // A draw that consumes the exported reference is refused by name (`targets::refusal::STENCIL_EXPORT_UNSUPPORTED`).
+        spec.stencil_dropped = modes.drops_stencil_export(ctx(DB_SHADER_CONTROL));
         Ok(spec)
     }
 
@@ -1970,24 +1975,6 @@ impl Stages for NativeStages {
 
 fn sh(regs: &Regs, i: u32) -> u32 {
     regs.sh.get(i as usize).copied().unwrap_or(0)
-}
-
-/// Whether the pixel program's stencil export is left out of its module (`Spec::stencil_dropped`): the registers say the program exports
-/// a stencil value (`DB_SHADER_CONTROL` `STENCIL_TEST_VAL_EXPORT_ENABLE` bit 1 or `STENCIL_OP_VAL_EXPORT_ENABLE` bit 2) and the draw does
-/// not consume it. The exported value is the stencil reference of the stencil test and of its operations (Vulkan, VK_EXT_shader_stencil_export,
-/// `FragStencilRefEXT`: "will be used as the stencil reference value used in stencil testing"), so it is read only when the draw has a
-/// stencil plane (`DB_STENCIL_INFO.FORMAT`), `DB_DEPTH_CONTROL.STENCIL_ENABLE` (bit 0: the test and the writes) is set and the test or an
-/// operation reads a reference value (`part::stencil_consumed`: not both faces ALWAYS with every operation KEEP, the stencil
-/// control `targets::stencil_control` makes of the view's read-only plane). `targets::decode` refuses a draw that does consume it
-/// (`stencil_export_unsupported`) on every device; a draw that consumes it and reaches a translation keeps the export, which a device
-/// that does not offer the extension refuses by name (`capability_not_offered(StencilExportEXT)`). A program with no stencil export
-/// registers (bits 1 and 2 clear) has the bit clear: its spec, words and module are what they were. Once per pixel stage decode: five
-/// register reads and a few compares.
-fn stencil_export_dropped(regs: &Regs) -> bool {
-    let ctx = |a: u32| targets::ctx(regs, a);
-    let exports = ctx(DB_SHADER_CONTROL) & 6 != 0;
-    let plane = ctx(DB_STENCIL_INFO) & 1 != 0;
-    exports && !(plane && stencil_consumed(ctx(DB_DEPTH_CONTROL), targets::stencil_control(regs)))
 }
 
 /// The stage refusal of a module the device does not offer something for (`Offer::module_missing`): `stage_prepare_failed` with the
@@ -2663,8 +2650,7 @@ mod tests {
         assert_eq!(lane.dispatch_stage(&regs, &mem).err().map(|e| e.detail), Some("dispatch_user_sgprs"));
     }
 
-    /// The registers of a draw's stencil state for `stencil_export_dropped`: DB_SHADER_CONTROL, DB_DEPTH_CONTROL, DB_STENCIL_CONTROL,
-    /// DB_STENCIL_INFO and DB_DEPTH_VIEW (the read-only planes).
+    /// The registers of a draw's stencil state: DB_SHADER_CONTROL, DB_DEPTH_CONTROL, DB_STENCIL_CONTROL, DB_STENCIL_INFO and DB_DEPTH_VIEW.
     fn stencil_regs(shader_control: u32, depth_control: u32, stencil_control: u32, stencil_info: u32, depth_view: u32) -> Regs {
         let mut regs = Regs::new();
         for (a, v) in [(0x2880C, shader_control), (0x28800, depth_control), (0x2842C, stencil_control), (0x28044, stencil_info), (0x28008, depth_view)] {
@@ -2673,107 +2659,140 @@ mod tests {
         regs
     }
 
-    /// The stencil export is dropped only when the registers say the program exports a stencil value (bit 1 or 2 of DB_SHADER_CONTROL)
-    /// and the draw does not consume it: no stencil plane, the stencil test off, both faces ALWAYS with every operation KEEP, or a
-    /// read-only stencil view that turns every operation into KEEP. Every value of each field.
-    #[test]
-    fn the_stencil_export_is_dropped_when_nothing_reads_the_reference() {
+    /// The modes of a made-up device report that does or does not offer VK_EXT_shader_stencil_export (the rest as the report gives it).
+    fn modes_offering(stencil_export: bool) -> crate::gpu::offer_modes::Modes {
+        use crate::gpu::offer::{Offer, Report};
+        let mut report = Report::everything();
+        if !stencil_export {
+            report.extensions.remove("VK_EXT_shader_stencil_export");
+        }
+        let float = crate::gpu::spirv_code::FloatFacts::NONE;
+        crate::gpu::offer_modes::modes(&Offer::from_report(report), &float)
+    }
+
+    /// The draw states the old rule tried: stencil test off, no plane, a compare that reads the reference, ALWAYS with every operation KEEP,
+    /// with an operation REPLACE (either face), and a read-only stencil view.
+    fn stencil_states() -> Vec<(u32, u32, u32, u32)> {
         const PLANE: u32 = 1;
         const ENABLE: u32 = 1;
-        // Both faces ALWAYS, back face on (the proof `part::stencil_consumed` accepts), and the same with the front face EQUAL.
         const ALWAYS: u32 = ENABLE | 1 << 7 | 7 << 8 | 7 << 20;
         const EQUAL: u32 = ENABLE | 1 << 7 | 2 << 8 | 7 << 20;
         const REPLACE_TEST: u32 = 3 << 4;
         const STENCIL_READ_ONLY: u32 = 1 << 25;
-        let dropped = |dsc, dctl, sctl, info, view| stencil_export_dropped(&stencil_regs(dsc, dctl, sctl, info, view));
-        // Each export bit alone and both: the program exports a stencil value.
-        for dsc in [2, 4, 6, 2 | 1, 6 | 1 | 1 << 6 | 1 << 12] {
-            // Stencil test off, with and without a plane: nothing reads it.
-            assert!(dropped(dsc, 0, 0, PLANE, 0), "dsc {dsc:#x} test off");
-            assert!(dropped(dsc, 2 | 4, 0x321, PLANE, 0), "dsc {dsc:#x} depth only");
-            // No plane: the test has nothing to read, whatever DB_DEPTH_CONTROL says.
-            assert!(dropped(dsc, EQUAL, 0, 0, 0), "dsc {dsc:#x} no plane");
-            // Test on with a plane and a compare that reads the reference: consumed, the export stays.
-            assert!(!dropped(dsc, EQUAL, 0, PLANE, 0), "dsc {dsc:#x} EQUAL");
-            assert!(!dropped(dsc, ENABLE, 0, PLANE, 0), "dsc {dsc:#x} NEVER on both faces");
-            // ALWAYS on both faces with every operation KEEP: never read; with one operation REPLACE (any face): read.
-            assert!(dropped(dsc, ALWAYS, 0, PLANE, 0), "dsc {dsc:#x} ALWAYS and KEEP");
-            assert!(!dropped(dsc, ALWAYS, REPLACE_TEST, PLANE, 0), "dsc {dsc:#x} ALWAYS and REPLACE");
-            assert!(!dropped(dsc, ALWAYS, REPLACE_TEST << 12, PLANE, 0), "dsc {dsc:#x} ALWAYS and back REPLACE");
-            // The back face off: its function field is not the front's, so ALWAYS does not prove it.
-            assert!(!dropped(dsc, ENABLE | 7 << 8 | 7 << 20, 0, PLANE, 0), "dsc {dsc:#x} back face off");
-            // A read-only stencil view makes every operation KEEP: ALWAYS with REPLACE reads nothing; EQUAL still reads it.
-            assert!(dropped(dsc, ALWAYS, REPLACE_TEST, PLANE, STENCIL_READ_ONLY), "dsc {dsc:#x} read-only view");
-            assert!(!dropped(dsc, EQUAL, REPLACE_TEST, PLANE, STENCIL_READ_ONLY), "dsc {dsc:#x} read-only view and EQUAL");
-        }
-        // No stencil export in the registers (bits 1 and 2 clear: nothing, depth only, mask and kill bits): never dropped, so the spec
-        // is what it was whatever the stencil state is.
-        for dsc in [0, 1, 1 << 6, 1 << 7 | 1 << 8, 1 << 12] {
-            for (dctl, sctl, info) in [(0, 0, 0), (0, 0, PLANE), (EQUAL, 0, PLANE), (ALWAYS, 0, PLANE), (ALWAYS, REPLACE_TEST, PLANE)] {
-                assert!(!dropped(dsc, dctl, sctl, info, 0), "dsc {dsc:#x} dctl {dctl:#x}");
-            }
-        }
+        vec![
+            (0, 0, PLANE, 0),
+            (2 | 4, 0x321, PLANE, 0),
+            (EQUAL, 0, 0, 0),
+            (EQUAL, 0, PLANE, 0),
+            (ENABLE, 0, PLANE, 0),
+            (ALWAYS, 0, PLANE, 0),
+            (ALWAYS, REPLACE_TEST, PLANE, 0),
+            (ALWAYS, REPLACE_TEST << 12, PLANE, 0),
+            (ENABLE | 7 << 8 | 7 << 20, 0, PLANE, 0),
+            (ALWAYS, REPLACE_TEST, PLANE, STENCIL_READ_ONLY),
+            (EQUAL, REPLACE_TEST, PLANE, STENCIL_READ_ONLY),
+        ]
     }
 
-    /// `pixel_spec` carries the decision; the early-fragment-test fields are from the registers as before (the same with the export
-    /// dropped and kept), and a stage with no stencil export has the spec, words and hash it always had whatever the stencil state is.
+    /// The stencil export is kept or dropped by the device's offer alone: where the registers say the program exports a stencil value
+    /// (bit 1, bit 2 or both of DB_SHADER_CONTROL) the spec drops it on a device that does not offer it and keeps it on one that does, in
+    /// every draw state alike (the state that used to decide it no longer does); a program with no export has the same spec, words and
+    /// hash on both devices and in every state. Every value of the two bits and of the bits around them.
     #[test]
-    fn the_pixel_spec_carries_the_drop_and_nothing_else_changes() {
+    fn the_stencil_export_is_kept_or_dropped_by_the_device_offer_not_the_draw() {
         let stages = NativeStages::with_device(false, DeviceFacts::default());
+        let (offered, withheld) = (modes_offering(true), modes_offering(false));
         let hash = |s: &Spec| {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             s.hash(&mut h);
             h.finish()
         };
-        let spec = |dsc, dctl| stages.pixel_spec(&stencil_regs(dsc, dctl, 0, 1, 0)).unwrap();
-        // 0x1000: DEPTH_BEFORE_SHADER, the registers' early test.
-        let (kept, dropped) = (spec(6 | 1 << 12, 1 | 2 << 8), spec(6 | 1 << 12, 0));
-        assert!(!kept.stencil_dropped && dropped.stencil_dropped);
-        assert!(kept.early_tests && dropped.early_tests);
-        assert_eq!((kept.early_ok, dropped.early_ok), (false, false));
-        let (mut a, mut b) = (kept.clone(), dropped.clone());
-        a.stencil_dropped = false;
-        b.stencil_dropped = false;
-        assert_eq!(a, b, "only the bit differs");
-        assert_ne!(kept.to_words(), dropped.to_words());
-        assert_ne!(hash(&kept), hash(&dropped));
-        // No stencil export in the registers: the same spec, words and hash with the stencil consumed or not.
-        let (plain_off, plain_on) = (spec(1 << 12, 0), spec(1 << 12, 1 | 2 << 8));
-        assert!(!plain_off.stencil_dropped && !plain_on.stencil_dropped);
-        assert_eq!((&plain_off, plain_off.to_words(), hash(&plain_off)), (&plain_on, plain_on.to_words(), hash(&plain_on)));
+        for dsc in [2u32, 4, 6, 2 | 1, 4 | 1 << 6, 6 | 1 | 1 << 6 | 1 << 12, 2 | 1 << 12, 6 | 1 << 12] {
+            let mut first: Option<(Spec, Spec)> = None;
+            for (dctl, sctl, info, view) in stencil_states() {
+                let regs = stencil_regs(dsc, dctl, sctl, info, view);
+                let (kept, dropped) = (stages.pixel_spec_with(&regs, &offered).unwrap(), stages.pixel_spec_with(&regs, &withheld).unwrap());
+                assert!(!kept.stencil_dropped && dropped.stencil_dropped, "dsc {dsc:#x} dctl {dctl:#x} sctl {sctl:#x} info {info} view {view:#x}");
+                // Only the bit differs, so the words and the hash differ on the device that drops it, and the early-test fields are the registers'.
+                let (mut a, b) = (kept.clone(), dropped.clone());
+                a.stencil_dropped = true;
+                assert_eq!(a, b);
+                assert_ne!((kept.to_words(), hash(&kept)), (dropped.to_words(), hash(&dropped)));
+                assert_eq!(kept.early_tests, dsc & (1 << 12) != 0);
+                assert_eq!(dropped.early_tests, kept.early_tests);
+                // One spec per device whatever the draw states.
+                match &first {
+                    None => first = Some((kept, dropped)),
+                    Some((k, d)) => assert_eq!((&kept.to_words(), &dropped.to_words()), (&k.to_words(), &d.to_words()), "dsc {dsc:#x}: the draw state changed the spec"),
+                }
+            }
+        }
+        // No stencil export in the registers (bits 1 and 2 clear: nothing, depth only, mask and kill bits): the same spec on both devices
+        // and in every state, with the words and hash it always had.
+        for dsc in [0u32, 1, 1 << 6, 1 << 7 | 1 << 8, 1 << 12, 0x10, 0x50, 0x810, 0x1410, 0x2_0600] {
+            let mut first: Option<Spec> = None;
+            for (dctl, sctl, info, view) in stencil_states() {
+                let regs = stencil_regs(dsc, dctl, sctl, info, view);
+                let (mut kept, mut dropped) = (stages.pixel_spec_with(&regs, &offered).unwrap(), stages.pixel_spec_with(&regs, &withheld).unwrap());
+                assert!(!kept.stencil_dropped && !dropped.stencil_dropped, "dsc {dsc:#x}");
+                // (`early_ok` is the draw's own state: whether it writes depth or stencil. It is what it was and is not the decision under test.)
+                (kept.early_ok, dropped.early_ok) = (false, false);
+                assert_eq!((&kept, kept.to_words(), hash(&kept)), (&dropped, dropped.to_words(), hash(&dropped)));
+                match &first {
+                    None => first = Some(kept),
+                    Some(k) => assert_eq!((&kept, kept.to_words(), hash(&kept)), (k, k.to_words(), hash(k)), "dsc {dsc:#x}"),
+                }
+            }
+        }
+        // No device (the modes of no device): nothing is dropped, the program is translated as it writes it.
+        let none = stages.pixel_spec_with(&stencil_regs(6, 0, 0, 1, 0), &crate::gpu::offer_modes::Modes::NONE).unwrap();
+        assert!(!none.stencil_dropped);
     }
 
-    /// A module is refused against a made-up device report by name and what is missing: a consumed stencil export (the module as the
-    /// translator makes it) on a device without VK_EXT_shader_stencil_export is `capability_not_offered(StencilExportEXT)`; the same
-    /// program for a draw that does not consume it declares nothing and is not refused; a device that offers the extension takes both.
+    /// The module form per device, from the live decode: a program with a Z export of depth, stencil and mask has the export in its module
+    /// on a made-up device that offers VK_EXT_shader_stencil_export and none on one that does not, the same module for every draw state;
+    /// the device that does not offer it never refuses the module for the capability (it declares none), and the module with the export is
+    /// the one it refuses by name; a program with no stencil export is the same module on both devices. (The draw that consumes the exported
+    /// reference is refused by `targets::decode`, tested there.)
     #[test]
-    fn a_consumed_stencil_export_names_the_missing_capability_and_an_unconsumed_one_is_not_refused() {
+    fn a_program_has_one_module_per_device() {
         use crate::gpu::offer::{Offer, Report};
-        let mut without = Report::everything();
-        without.extensions.remove("VK_EXT_shader_stencil_export");
-        let (without, with) = (Offer::from_report(without), Offer::from_report(Report::everything()));
-        // A pixel program: one Z export of depth, stencil and mask (`export done vm target 8 en 0x7`), then s_endpgm.
-        let words = [0xF800_0000 | (8 << 4) | 0x7 | (1 << 11), 0x0302_0100, 0xBF81_0000];
-        let code = rdna::decode_program(&words).unwrap();
-        let plan = rdna::analysis::analyze(&code, 0, 0);
-        let module = |regs: &Regs| {
-            let spec = stages_pixel_spec(regs);
+        let mut report_without = Report::everything();
+        report_without.extensions.remove("VK_EXT_shader_stencil_export");
+        let (offer_without, offer_with) = (Offer::from_report(report_without), Offer::from_report(Report::everything()));
+        let (offered, withheld) = (modes_offering(true), modes_offering(false));
+        let stages = NativeStages::with_device(false, DeviceFacts::default());
+        let module = |words: &[u32], regs: &Regs, modes: &crate::gpu::offer_modes::Modes| {
+            let code = rdna::decode_program(words).unwrap();
+            let plan = rdna::analysis::analyze(&code, 0, 0);
+            let spec = stages.pixel_spec_with(regs, modes).unwrap();
             translate::translate(&code, &plan, &spec).unwrap().spirv
         };
-        fn stages_pixel_spec(regs: &Regs) -> Spec {
-            NativeStages::with_device(false, DeviceFacts::default()).pixel_spec(regs).unwrap()
-        }
+        // A pixel program: one Z export of depth, stencil and mask (`export done vm target 8 en 0x7`), then s_endpgm.
+        let z_export = [0xF800_0000 | (8 << 4) | 0x7 | (1 << 11), 0x0302_0100, 0xBF81_0000];
         const PLANE: u32 = 1;
-        // The stencil test reads the reference (EQUAL): the export stays and the device without the extension refuses by name.
-        let consumed = module(&stencil_regs(6, 1 | 1 << 7 | 2 << 8 | 7 << 20, 0, PLANE, 0));
-        let refused = offer_refusal(&without, &consumed).expect("refused");
-        assert_eq!((refused.name, refused.detail, refused.addr), (refusal::STAGE_PREPARE_FAILED, "capability_not_offered(StencilExportEXT)", None));
-        assert_eq!(offer_refusal(&with, &consumed), None);
-        // The stencil test off: the module declares no stencil export and no device refuses it; depth and mask are still exported.
-        let unconsumed = module(&stencil_regs(6, 0, 0, PLANE, 0));
-        assert_eq!(offer_refusal(&without, &unconsumed), None);
-        assert_eq!(offer_refusal(&with, &unconsumed), None);
-        assert_ne!(consumed, unconsumed);
+        let mut forms: Vec<(Vec<u32>, Vec<u32>)> = Vec::new();
+        for (dctl, sctl, info, view) in stencil_states() {
+            let regs = stencil_regs(6, dctl, sctl, info, view);
+            let (kept, dropped) = (module(&z_export, &regs, &offered), module(&z_export, &regs, &withheld));
+            assert_ne!(kept, dropped);
+            // The device that offers the extension takes the module with the export; the one that does not takes the other: no refusal either way.
+            assert_eq!(offer_refusal(&offer_with, &kept), None);
+            assert_eq!(offer_refusal(&offer_without, &dropped), None);
+            // The module with the export is the one a device without the extension would refuse by name (so it is never made for it).
+            let refused = offer_refusal(&offer_without, &kept).expect("refused");
+            assert_eq!((refused.name, refused.detail, refused.addr), (refusal::STAGE_PREPARE_FAILED, "capability_not_offered(StencilExportEXT)", None));
+            forms.push((kept, dropped));
+        }
+        assert!(forms.windows(2).all(|w| w[0] == w[1]), "one module form per device, whatever the draw state");
+        // A program with no stencil export (depth and mask only): the same module on both devices and in every state.
+        let depth_mask = [0xF800_0000 | (8 << 4) | 0x5 | (1 << 11), 0x0302_0100, 0xBF81_0000];
+        let plain = module(&depth_mask, &stencil_regs(0, 0, 0, PLANE, 0), &offered);
+        for (dctl, sctl, info, view) in stencil_states() {
+            let regs = stencil_regs(0, dctl, sctl, info, view);
+            assert!(module(&depth_mask, &regs, &offered) == plain && module(&depth_mask, &regs, &withheld) == plain);
+        }
+        assert_eq!(offer_refusal(&offer_without, &plain), None);
         // A module with no capability the device lacks is not refused, and the name text is one string for each pair.
         let missing = crate::gpu::offer::Missing { name: crate::gpu::offer::Missing::CAPABILITY, what: "StencilExportEXT" };
         assert!(std::ptr::eq(missing_detail(&missing), missing_detail(&missing)));

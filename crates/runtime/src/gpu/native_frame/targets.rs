@@ -241,9 +241,11 @@ fn depth_of(regs: &Regs) -> Result<(Option<DepthTarget>, DsFacts), &'static str>
     // The exported test and op values reach a result only through the stencil test and its operations. With both faces
     // comparing ALWAYS and every operation KEEP (`stencil_consumed` false, the same case the native part proves), neither value
     // is read and the stencil planes and the test outcome are those of the game's words whatever the shader exports.
-    // Otherwise the draw is refused on every device, by name: no native form of the stencil export is proven (a device that does not
-    // list VK_EXT_shader_stencil_export, as the first reference report does not, could not take it at all: `Offer::module_missing`
-    // names StencilExportEXT), and the translation ignores the export.
+    // Otherwise the draw is refused by name, on every device: the module's form is the device's (`Modes::stencil_export`: the export kept
+    // where VK_EXT_shader_stencil_export is offered, dropped for every program where it is not: `Spec::stencil_dropped`, one module per
+    // program on a device, never decided by this draw's state), and a draw that reads the exported reference has no native form here:
+    // where the device does not offer the extension the reference is not available at all, where it does the exported value of the two
+    // enable bits (test value, op value) is not proven to be what Vulkan's single `FragStencilRefEXT` reference gives both.
     if facts.s_test && ctx(regs, 0x2880C) & 6 != 0 && stencil_consumed(ctx(regs, 0x28800), stencil_control(regs)) {
         return Err(refusal::STENCIL_EXPORT_UNSUPPORTED);
     }
@@ -849,6 +851,49 @@ mod tests {
         set(&mut r, 0x28800, 1);
         set(&mut r, 0x28BE0, 2);
         assert_eq!(decode(&r, sel(&r)), Err(refusal::MSAA_UNSUPPORTED));
+    }
+
+    /// The draw that consumes the exported stencil reference is refused by name: every value of the two export bits (and the bits
+    /// around them) against every stencil state (no plane, test off, a compare that reads the reference, ALWAYS with every operation KEEP,
+    /// with an operation REPLACE on either face, a read-only stencil view). A draw whose program exports no stencil value is never
+    /// refused for it, whatever the state. The refusal does not read the device: it is the same where the extension is offered.
+    #[test]
+    fn a_draw_that_consumes_the_exported_reference_refuses_by_name_in_every_state() {
+        const ENABLE: u32 = 1;
+        const ALWAYS: u32 = ENABLE | 1 << 7 | 7 << 8 | 7 << 20;
+        const EQUAL: u32 = ENABLE | 1 << 7 | 2 << 8 | 7 << 20;
+        const REPLACE_TEST: u32 = 3 << 4;
+        // (DB_DEPTH_CONTROL, DB_STENCIL_CONTROL, DB_DEPTH_VIEW, plane, whether the reference is read)
+        let states = [
+            (0, 0, 0, true, false),
+            (2 | 4, 0x321, 0, true, false),
+            (ENABLE, 0, 0, true, true),
+            (EQUAL, 0, 0, true, true),
+            (ALWAYS, 0, 0, true, false),
+            (ALWAYS, REPLACE_TEST, 0, true, true),
+            (ALWAYS, REPLACE_TEST << 12, 0, true, true),
+            (ENABLE | 7 << 8 | 7 << 20, 0, 0, true, true),
+            (ALWAYS, REPLACE_TEST, 1 << 25, true, false),
+            (EQUAL, REPLACE_TEST, 1 << 25, true, true),
+        ];
+        for dsc in [0u32, 1, 2, 4, 6, 3, 7, 1 << 6, 1 << 12, 2 | 1 << 12, 6 | 1 << 6 | 1 << 7, 0x10, 0x52, 0x810] {
+            let exports = dsc & 6 != 0;
+            for (dctl, sctl, view, plane, reads) in states {
+                let mut r = Regs::new();
+                color0(&mut r);
+                set(&mut r, 0x28040, 3);
+                set(&mut r, 0x28044, u32::from(plane));
+                set(&mut r, 0x2801C, (2159 << 16) | 3839);
+                set(&mut r, 0x2880C, dsc);
+                set(&mut r, 0x28800, dctl);
+                set(&mut r, 0x2842C, sctl);
+                set(&mut r, 0x28008, view);
+                let enabled = dctl & ENABLE != 0;
+                let out = decode(&r, sel(&r)).map(|_| ());
+                let refused = exports && enabled && reads;
+                assert_eq!(out, if refused { Err(refusal::STENCIL_EXPORT_UNSUPPORTED) } else { Ok(()) }, "dsc {dsc:#x} dctl {dctl:#x} sctl {sctl:#x} view {view:#x}");
+            }
+        }
     }
 
     #[test]

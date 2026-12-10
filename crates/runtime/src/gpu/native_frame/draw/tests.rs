@@ -327,6 +327,10 @@ struct Imgs {
     log: Log,
     /// Textures that fail by this name.
     fail_texture: Option<&'static str>,
+    /// The strict copy cannot obtain the target plane, but the stand-in can use the arena.
+    fail_pre_draw_copy: Option<&'static str>,
+    /// The stand-in names to pass back to the draw's taint book.
+    stand_ins: Vec<(String, u64)>,
     /// T# words 0 whose texture is a depth image (its depth plane, as the store's view of a depth target).
     depth_words: Vec<u32>,
     /// T# words 0 whose texture is the stencil plane of a depth and stencil image.
@@ -369,6 +373,13 @@ fn surface(base: u64, format: vk::Format, aspect: vk::ImageAspectFlags) -> Surfa
     }
 }
 
+fn target_read_surface(word: u32) -> Surface {
+    let mut copy = surface(u64::from(word) << 8, vk::Format::R8_UINT, vk::ImageAspectFlags::COLOR);
+    copy.image = vk::Image::from_raw(COPY_IMAGE + u64::from(word));
+    copy.view = vk::ImageView::from_raw(COPY_IMAGE + u64::from(word));
+    copy
+}
+
 impl seam::ImageStore for Imgs {
     fn note_arena_runs(&mut self, n: u32) {
         self.arena_runs += n;
@@ -402,10 +413,20 @@ impl seam::ImageStore for Imgs {
     /// The image of a pre-draw copy: its own image, named by the T#'s word 0, a plain colour image (the copy of the 8-bit stencil plane).
     fn texture_pre_draw_copy(&mut self, _io: &mut Io<'_>, t: &[u32; 8], _uses: seam::ImageUses) -> Result<Surface, &'static str> {
         self.log.borrow_mut().push(format!("pre_draw_copy {:#x}", t[0]));
-        let mut c = surface((t[0] as u64) << 8, vk::Format::R8_UINT, vk::ImageAspectFlags::COLOR);
-        c.image = vk::Image::from_raw(COPY_IMAGE + t[0] as u64);
-        c.view = vk::ImageView::from_raw(COPY_IMAGE + t[0] as u64);
+        if let Some(name) = self.fail_pre_draw_copy {
+            return Err(name);
+        }
+        Ok(target_read_surface(t[0]))
+    }
+    fn texture_copy(&mut self, _io: &mut Io<'_>, t: &[u32; 8], _uses: seam::ImageUses) -> Result<Surface, &'static str> {
+        self.log.borrow_mut().push(format!("target_read_copy {:#x}", t[0]));
+        let c = target_read_surface(t[0]);
+        let kind = if self.fail_pre_draw_copy.is_some() { "stand_in:alias_arena" } else { "stand_in:alias_copy" };
+        self.stand_ins.extend([(kind.to_string(), c.base), ("texture_is_target".to_string(), c.base)]);
         Ok(c)
+    }
+    fn take_stand_ins(&mut self) -> Vec<(String, u64)> {
+        std::mem::take(&mut self.stand_ins)
     }
     fn color_target(&mut self, _io: &mut Io<'_>, regs: &Regs, slot: u32) -> Result<Surface, &'static str> {
         let base = ((targets::ctx(regs, 0x28C60 + 0x3C * slot) as u64) << 8) | ((targets::ctx(regs, 0x28E40 + 4 * slot) as u64 & 0xFF) << 40);
@@ -621,7 +642,7 @@ fn rig() -> Rig {
         arena: Spy { inner: OneRun { base: 0x10_0000, bytes: vec![0; 0x4000], save_holes: Vec::new() }, reads: Default::default(), gpu_written: Vec::new(), stamp: Cell::new(1), rewrites: Default::default(), vers: Vec::new() },
         rec: Rec { cb, recording: Rc::new(Cell::new(1)), splits: splits.clone(), log: log.clone(), pending: Vec::new(), barrier: barrier.clone(), readback: None },
         holes: HoleList::default(),
-        imgs: Imgs { log, fail_texture: None, depth_words: Vec::new(), stencil_words: Vec::new(), writes: Vec::new(), covers: Vec::new(), start: Vec::new(), unproven: Vec::new(), watch: None, owed_words: Vec::new(), owed_targets: Vec::new(), owed_slots: false, fail_slots: None, arena_runs: 0, cut: None },
+        imgs: Imgs { log, fail_texture: None, fail_pre_draw_copy: None, stand_ins: Vec::new(), depth_words: Vec::new(), stencil_words: Vec::new(), writes: Vec::new(), covers: Vec::new(), start: Vec::new(), unproven: Vec::new(), watch: None, owed_words: Vec::new(), owed_targets: Vec::new(), owed_slots: false, fail_slots: None, arena_runs: 0, cut: None },
         store: Store(Ok(program(vec![], true))),
         unrun: Unrun::default(),
         live: false,
@@ -2096,6 +2117,80 @@ fn assert_samples_the_copy(log: &[String], what: &str) {
     assert_eq!(log.iter().filter(|l| l.starts_with("begin") && l.contains("read_only")).count(), 0, "{what}: {log:#?}");
     let descs: Vec<&String> = log.iter().filter(|l| l.starts_with("desc ")).collect();
     assert_eq!((descs.len(), descs[0].matches("DepthRead").count()), (1, 0), "{what}: {descs:?}");
+}
+
+#[test]
+fn raproof_run_all_uses_the_strict_depth_and_stencil_bindings() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let depth_write = 2 | 4 | (3 << 4);
+    for (sample_depth, write_stencil, want_copy) in [(false, false, false), (false, true, true), (true, false, true)] {
+        let mut regs = regs_with_depth(0x10d0980000, depth_write | u32::from(write_stencil), true);
+        if !write_stencil {
+            set(&mut regs, 0x28430, 0);
+            set(&mut regs, 0x28434, 0);
+        }
+        let draw = |run_all| {
+            let mut r = rig();
+            r.unrun.run_all = run_all;
+            if sample_depth {
+                r.imgs.depth_words.push(DEPTH_WORD);
+            } else {
+                r.imgs.stencil_words.push(DEPTH_WORD);
+            }
+            script_textured(&mut r, DEPTH_WORD, 0x10_0100);
+            assert_eq!(r.auto(&regs), Verdict::Done);
+            assert!(r.unrun.taint.cmds.is_empty(), "{:?}", r.unrun.taint.cmds);
+            r.close();
+            r.take()
+        };
+        let strict = draw(false);
+        let run_all = draw(true);
+        assert_eq!(run_all, strict);
+        assert_eq!(count(&run_all, "target_read_copy"), 0);
+        if want_copy {
+            assert_samples_the_copy(&run_all, "written plane");
+        } else {
+            assert_eq!(count(&run_all, "pre_draw_copy"), 0);
+            assert!(run_all.iter().any(|l| l.starts_with("desc ") && l.contains("DepthRead")), "{run_all:#?}");
+        }
+    }
+}
+
+#[test]
+fn raproof_run_all_keeps_the_labelled_fallback_when_no_native_binding_is_available() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    const PLANE_COPY_UNAVAILABLE: &str = "texture_is_target:depth_written:plane_copy_unavailable";
+    let writes_depth = regs_with_depth(0x10d0980000, 2 | 4 | (3 << 4), false);
+    let cases = [
+        (regs_with(DEPTH_BASE), refusal::TEXTURE_IS_TARGET, false, "stand_in:alias_copy"),
+        (writes_depth.clone(), refusal::TEXTURE_IS_TARGET_DEPTH_WRITTEN, false, "stand_in:alias_copy"),
+        (writes_depth, PLANE_COPY_UNAVAILABLE, true, "stand_in:alias_arena"),
+    ];
+    for (regs, refusal, copy_unavailable, stand_in) in cases {
+        for run_all in [false, true] {
+            let mut r = rig();
+            r.unrun.run_all = run_all;
+            if copy_unavailable {
+                r.imgs.depth_words.push(DEPTH_WORD);
+                r.imgs.fail_pre_draw_copy = Some(refusal);
+            }
+            script_textured(&mut r, DEPTH_WORD, 0x10_0100);
+            let verdict = r.auto(&regs);
+            if run_all {
+                assert_eq!(verdict, Verdict::Done);
+                let reasons = &r.unrun.taint.cmds[&r.seq];
+                let notes: Vec<_> = reasons.iter().map(|reason| (reason.kind.as_str(), reason.addr)).collect();
+                assert_eq!(notes, [(stand_in, DEPTH_BASE), ("texture_is_target", DEPTH_BASE)]);
+            } else {
+                assert_eq!(verdict, Verdict::Skip(refusal));
+                assert!(r.unrun.taint.cmds.is_empty());
+            }
+            r.close();
+            let log = r.take();
+            assert_eq!(count(&log, "pre_draw_copy"), usize::from(copy_unavailable), "{log:#?}");
+            assert_eq!(count(&log, "target_read_copy"), usize::from(run_all), "{log:#?}");
+        }
+    }
 }
 
 #[test]

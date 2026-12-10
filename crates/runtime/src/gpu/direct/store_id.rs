@@ -204,6 +204,7 @@ fn word(bytes: &[u8], offset: usize) -> u32 {
 
 const DB_SHADER_CONTROL_PAIR: u32 = 0x203;
 const SPI_PS_IN_CONTROL_PAIR: u32 = 0x1b6;
+const SPI_BARYC_CNTL_PAIR: u32 = 0x1b8;
 const SPI_PS_INPUT_CNTL_0_PAIR: u32 = 0x191;
 const EXPORT_CONTROL_MASK: u32 = 0x187;
 
@@ -301,6 +302,25 @@ pub(super) fn recorded_ps_input_raw_controls(header: &[u8]) -> Result<Option<Vec
         }
     }
     Ok(Some(controls))
+}
+
+/// SPI_BARYC_CNTL of a pixel header (pair 0x1b8). `Ok(0)` where the shader object registers no such pair: the register is then at its
+/// reset value (Mesa `ac_shadowed_regs.c` lists SPI_BARYC_CNTL as 0 in every default table), so the stage has the default input words.
+/// `Err`: the pair is duplicated, which names no one value.
+pub(super) fn recorded_baryc(header: &[u8]) -> Result<u32, ()> {
+    let pairs = recorded_pairs(header).ok_or(())?;
+    let mut values = pairs.chunks_exact(8).filter(|p| word(p, 0) == SPI_BARYC_CNTL_PAIR).map(|p| word(p, 4));
+    let value = values.next().unwrap_or(0);
+    if values.next().is_some() { Err(()) } else { Ok(value) }
+}
+
+/// The raw SPI_PS_INPUT_CNTL_<i> words a pixel header registers, one per declared interpolator, 0 where the pair is absent (an absent pair
+/// names no CYL_WRAP, so none is carried). Empty where the header declares no SPI_PS_IN_CONTROL pair.
+pub(super) fn recorded_ps_input_words(header: &[u8]) -> Vec<u32> {
+    match recorded_ps_input_raw_controls(header) {
+        Ok(Some(controls)) => controls.into_iter().map(|c| c.unwrap_or(0)).collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// PS input controls by the game's own interpolant-mapping rule (agc::input_control)

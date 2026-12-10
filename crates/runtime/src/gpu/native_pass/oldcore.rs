@@ -1136,6 +1136,7 @@ mod tests {
 
     #[test]
     fn oldcore_meter_preserves_commands_and_settles_replays_once_without_allocating() {
+        let _whole = crate::mem::test_state::whole();
         let epoch = 580;
         let at = 0x1000;
         let counters = Arc::new(Counters::default());

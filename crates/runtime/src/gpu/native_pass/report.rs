@@ -1652,6 +1652,9 @@ mod tests {
 
     #[test]
     fn long_arm_keeps_128_flip_cuts_and_both_guards() {
+        if !crate::mem::test_state::isolated(concat!(module_path!(), "::long_arm_keeps_128_flip_cuts_and_both_guards")) {
+            return;
+        }
         use crate::hle::libs::videoout::FlipReceipt;
 
         let _serial = ARM_TEST.lock();
@@ -1711,6 +1714,9 @@ mod tests {
 
     #[test]
     fn clip_stamp_replay_refuses_an_arm_during_replay() {
+        if !crate::mem::test_state::isolated(concat!(module_path!(), "::clip_stamp_replay_refuses_an_arm_during_replay")) {
+            return;
+        }
         let _serial = ARM_TEST.lock();
         let owner = flightrec::MeasurementOwner::NativePass;
         flightrec::measurement_enable(owner, true);
@@ -1841,6 +1847,9 @@ mod tests {
 
     #[test]
     fn round_10_runner_words_arm_the_combined_window() {
+        if !crate::mem::test_state::isolated(concat!(module_path!(), "::round_10_runner_words_arm_the_combined_window")) {
+            return;
+        }
         let _serial = ARM_TEST.lock();
         let owner = flightrec::MeasurementOwner::NativePass;
         flightrec::measurement_enable(owner, true);
@@ -1881,6 +1890,9 @@ mod tests {
 
     #[test]
     fn arm_refuses_every_other_interval_length() {
+        if !crate::mem::test_state::isolated(concat!(module_path!(), "::arm_refuses_every_other_interval_length")) {
+            return;
+        }
         assert_eq!(arm_intervals("8"), Ok(8));
         assert_eq!(arm_intervals("128"), Ok(128));
         for invalid in ["", "0", "7", "9", "16", "127", "129", "0128", "eight"] {

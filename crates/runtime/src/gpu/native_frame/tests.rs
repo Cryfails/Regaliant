@@ -2124,6 +2124,10 @@ fn r12_a_flip_queue_that_stays_full_is_refused_by_name_when_the_budget_is_spent(
     assert_eq!(rig.counts().draws, 1, "the walk goes on");
 }
 
+// Rule tests of the command processor packet forms and waits (owner G350 a): the cases are in tests/cp_forms.rs and tests/cp_rules.rs.
+mod cp_forms;
+mod cp_rules;
+
 /// Round R13 (the register disposition table), through the reader: the registers a walk writes that the table names are counted in `reader.skips` once the
 /// command buffer is done (`Reader::run` folds them), by the SET_*_REG forms, the LOAD_*_REG pair tables and the register-form WRITE_DATA alike, with the
 /// address in the name; a write to an applied register names nothing. (These tests call `reader.run` themselves: `Rig::run` moves these lines aside.)

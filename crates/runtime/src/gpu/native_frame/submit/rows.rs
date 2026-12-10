@@ -4,7 +4,7 @@
 //! NFRAME SUBMIT queue=<q> batches= empty_batches= vk_submits= request_flushes= batches_per_flip= vk_submits_per_flip=
 //! NFRAME LABEL queue=<q> label_writes= eop= timestamps= label_before_complete= label_value_backstep= data_at_once= data_deferred= copy_past_effect= history_full= latency_us_p50= latency_us_p95=
 //! NFRAME COMPLETE queue=<q> read= submitted= complete_through= complete_writes= lag= refused=
-//! NFRAME WAIT queue=<q> met_now= met_poll= wait_ms= wait_native_label= wait_never_signalled= wait_unknown_writer= wait_cycle= wait_value_passed= ring_full_timeout= gpu_stall= timeouts=
+//! NFRAME WAIT queue=<q> met_now= met_poll= wait_ms= wait_native_label= wait_never_signalled= wait_unknown_writer= wait_cycle= wait_value_passed= ring_full_timeout= gpu_stall= timeouts= wait_writer_refused= wait_writer_unknown= wait_word_unproven= wait_compare_unsatisfiable=
 //! NFRAME CPU_READ_WAIT queue=<q> count=
 //! NFRAME SUBMITS_PER_FRAME frames= vk_submits= submits_per_frame=
 //! ```
@@ -76,12 +76,29 @@ stats! {
     t_value_passed,
     t_ring_full,
     gpu_stall,
+    /// Waits ended at once because a refused or skipped writer is newer than the word's newest native write.
+    t_writer_refused,
+    /// Waits ended at once because an unknown writer was raised after the word's newest native write.
+    t_writer_unknown,
+    /// Waits whose word met at the first read with a newer refused or unknown writer on the book.
+    t_word_unproven,
+    /// Waits whose compare no value can meet.
+    t_compare,
 }
 
 impl QStats {
     /// All named wait timeouts (and ring-full ones).
     pub fn timeouts(&self) -> u64 {
-        self.t_native_label + self.t_never_signalled + self.t_unknown_writer + self.t_cycle + self.t_value_passed + self.t_ring_full
+        self.t_native_label
+            + self.t_never_signalled
+            + self.t_unknown_writer
+            + self.t_cycle
+            + self.t_value_passed
+            + self.t_ring_full
+            + self.t_writer_refused
+            + self.t_writer_unknown
+            + self.t_word_unproven
+            + self.t_compare
     }
 
     /// The latency percentile (0..=100) as the bucket's upper bound in microseconds; 0 with no samples.
@@ -151,9 +168,9 @@ pub fn render(base: &[QueueSnapshot], now: &[QueueSnapshot], flips: u64) -> Vec<
             q.queue, s.subs_read, s.subs_submitted, g.complete_through, g.complete_writes, q.stats.subs_submitted.saturating_sub(g.complete_through), g.refused
         ));
         out.push(format!(
-            "NFRAME WAIT queue={} met_now={} met_poll={} wait_ms={:.3} wait_native_label={} wait_never_signalled={} wait_unknown_writer={} wait_cycle={} wait_value_passed={} ring_full_timeout={} gpu_stall={} timeouts={}",
+            "NFRAME WAIT queue={} met_now={} met_poll={} wait_ms={:.3} wait_native_label={} wait_never_signalled={} wait_unknown_writer={} wait_cycle={} wait_value_passed={} ring_full_timeout={} gpu_stall={} timeouts={} wait_writer_refused={} wait_writer_unknown={} wait_word_unproven={} wait_compare_unsatisfiable={}",
             q.queue, s.met_now, s.met_poll, s.wait_ns as f64 / 1e6, s.t_native_label, s.t_never_signalled, s.t_unknown_writer, s.t_cycle, s.t_value_passed, s.t_ring_full, s.gpu_stall,
-            s.timeouts()
+            s.timeouts(), s.t_writer_refused, s.t_writer_unknown, s.t_word_unproven, s.t_compare
         ));
         out.push(format!("NFRAME CPU_READ_WAIT queue={} count={}", q.queue, s.cpu_read_waits));
     }

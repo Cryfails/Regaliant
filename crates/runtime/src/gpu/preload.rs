@@ -39,7 +39,9 @@ fn env_u64(name: &str) -> Option<u64> {
 /// Why the gate is not run, None when it is: `headless` (no window), `DS_STARTUP_PRELOAD=0`, no
 /// presentation window, no precompile (`tune precompile` under 2), or no GPU work.
 pub fn skip_reason(headless: bool) -> Option<&'static str> {
-    if headless {
+    if super::native_frame::boot::down(super::native_frame::boot::Old::StartupPreload) {
+        Some("native boot (DS_NATIVE_FRAME=1): the native store stands in")
+    } else if headless {
         Some("headless")
     } else if std::env::var("DS_STARTUP_PRELOAD").ok().as_deref().map(str::trim) == Some("0") {
         Some("DS_STARTUP_PRELOAD=0")

@@ -7,6 +7,8 @@
 //! slots, SIGNALED fences, wait, reset, one-time submit), the all-commands image `barrier`, and the one-queue submit.
 //! Acquire and queue present time come from `vk::present::TIMED`/`present::last_times`.
 
+use super::images::SharedPlacer;
+use super::livepresent::{self, Ticket};
 use super::present::{self, Flip, FlipSink, Mailbox, PresentSink, PresentTimes};
 use crate::gpu::vk::{self, ctx};
 use ash::vk as avk;
@@ -68,6 +70,7 @@ impl Drop for Worker {
 
 fn run(mailbox: Arc<Mailbox>) {
     crate::log::set_thread_name("native-frame-present");
+    super::flipstats::register_thread(super::flipstats::ROLE_PRESENT);
     let mut state = match Clearer::new() {
         Ok(s) => s,
         Err(e) => {
@@ -81,30 +84,50 @@ fn run(mailbox: Arc<Mailbox>) {
     };
     vk::present::TIMED.store(true, std::sync::atomic::Ordering::Relaxed);
     while let Some(flip) = mailbox.take() {
-        if !flip.sized() {
-            present::note_dropped();
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| crate::warn!("native frame: flip {} has display size {}x{}: not presented", flip.ordinal, flip.width, flip.height));
+        // A flip with no display size to show (blank, unsized, oversized) is named, counted and logged once per kind; nothing is presented
+        // for it, so the last picture stays (D200). One relaxed add on this thread.
+        if present::refuse_unshowable(&flip) {
             continue;
         }
-        let ok = match state.clear_and_present(&flip) {
-            Ok(ok) => ok,
-            Err(e) => {
-                crate::error!("native frame: flip {}: {e}", flip.ordinal);
-                false
+        // L4: a flip the live engine copied the display buffer for shows that native image; a flip it made no picture for (nothing wrote the
+        // display surface, `present_not_written`) shows the last native picture again; with no native picture yet, and without a live engine,
+        // the flip is the hue clear as before.
+        let ok = match flip.ticket.or(state.last) {
+            Some(t) => {
+                state.last = Some(t);
+                let shown = state.show(&t);
+                if flip.ticket.is_some() {
+                    if let Some(path) = livepresent::nshot_due() {
+                        match super::lr::shot::shot_image(&t, &path) {
+                            Ok(()) => crate::info!("native frame: nshot flip {} -> {}", flip.ordinal, path.display()),
+                            Err(e) => crate::error!("native frame: nshot flip {}: {e}", flip.ordinal),
+                        }
+                    }
+                }
+                shown
             }
+            None => match state.clear_and_present(&flip) {
+                Ok(ok) => ok,
+                Err(e) => {
+                    crate::error!("native frame: flip {}: {e}", flip.ordinal);
+                    false
+                }
+            },
         };
         let (acquire_us, present_us) = vk::present::last_times();
+        // (The present call's two blocking parts, by site: the acquire of a swapchain image, and the queue's present.)
+        super::flipstats::blocked(super::flipstats::SITE_PRESENT_ACQUIRE, u64::from(acquire_us) * 1000);
+        super::flipstats::blocked(super::flipstats::SITE_PRESENT_QUEUE, u64::from(present_us) * 1000);
         present::note_present(ok, PresentTimes { acquire_us, present_us }, Instant::now());
     }
     vk::present::TIMED.store(false, std::sync::atomic::Ordering::Relaxed);
     state.destroy();
 }
 
-/// The native image the clear goes to (display size) with the memory behind it.
+/// The native image the clear goes to (display size). Its memory is a range of a block of the shared image placer
+/// (`images::SharedPlacer`), given back with the image.
 struct Target {
     image: avk::Image,
-    memory: avk::DeviceMemory,
     width: u32,
     height: u32,
 }
@@ -118,6 +141,8 @@ struct Clearer {
     /// Images replaced by a size change, with the present count after which no present still reads them.
     retired: Vec<(Target, u64)>,
     presents: u64,
+    /// The last native picture shown (L4).
+    last: Option<Ticket>,
 }
 
 impl Clearer {
@@ -138,7 +163,7 @@ impl Clearer {
                     c.device.create_fence(&avk::FenceCreateInfo::default().flags(avk::FenceCreateFlags::SIGNALED), None).map_err(|e| format!("fence: {e}"))?,
                 );
             }
-            Ok(Self { pool, cmds, fences, slot: 0, target: None, retired: Vec::new(), presents: 0 })
+            Ok(Self { pool, cmds, fences, slot: 0, target: None, retired: Vec::new(), presents: 0, last: None })
         }
     }
 
@@ -167,7 +192,9 @@ impl Clearer {
         self.slot = (self.slot + 1) % SLOTS;
         let (cmd, fence) = (self.cmds[slot], self.fences[slot]);
         unsafe {
+            let fence_t = Instant::now();
             let waited = c.device.wait_for_fences(&[fence], true, present::FENCE_WAIT.as_nanos() as u64);
+            super::flipstats::blocked_since(super::flipstats::SITE_PRESENT_FENCE, fence_t);
             if waited.is_err() {
                 return Err(format!("the clear's fence did not signal within {:?}: {waited:?}", present::FENCE_WAIT));
             }
@@ -207,6 +234,21 @@ impl Clearer {
         Ok(ok)
     }
 
+    /// Presents the native image of a ticket: the live engine's copy of the display buffer, in GENERAL (blitted in place), ordered after the
+    /// copy by the queue (`livepresent`). True: the swapchain took the frame.
+    fn show(&mut self, t: &Ticket) -> bool {
+        let ok = vk::present::present(vk::present::Source::Image {
+            image: <avk::Image as avk::Handle>::from_raw(t.image),
+            format: avk::Format::from_raw(t.format),
+            layout: avk::ImageLayout::GENERAL,
+            width: t.width,
+            height: t.height,
+            hdr: false,
+        });
+        self.presents += 1;
+        ok
+    }
+
     /// At stop: waits for the queue's work, then frees everything.
     fn destroy(&mut self) {
         let c = ctx();
@@ -226,6 +268,8 @@ impl Clearer {
             }
             c.device.destroy_command_pool(self.pool, None);
         }
+        // Blocks no image is left in go back to the device (blocks of the store's images stay: the placer is shared).
+        SharedPlacer::default().free_idle_on(c);
     }
 }
 
@@ -246,19 +290,21 @@ fn make_target(w: u32, h: u32) -> Result<Target, String> {
             .tiling(avk::ImageTiling::OPTIMAL)
             .usage(avk::ImageUsageFlags::TRANSFER_DST | avk::ImageUsageFlags::TRANSFER_SRC);
         let image = c.device.create_image(&ici, None).map_err(|e| format!("create image {w}x{h}: {e}"))?;
-        let memory = match c.alloc(c.device.get_image_memory_requirements(image), avk::MemoryPropertyFlags::DEVICE_LOCAL) {
-            Ok(m) => m,
+        // Device-local memory from the shared placer: a range of a block, or an allocation of its own where the device requires one.
+        let placer = SharedPlacer::default();
+        let placed = match placer.place_on(c, image) {
+            Ok(p) => p,
             Err(e) => {
                 c.device.destroy_image(image, None);
                 return Err(e);
             }
         };
-        if let Err(e) = c.device.bind_image_memory(image, memory, 0) {
+        if let Err(e) = c.device.bind_image_memory(image, placed.memory, placed.offset) {
             c.device.destroy_image(image, None);
-            c.device.free_memory(memory, None);
+            placer.release_on(c, image);
             return Err(format!("bind image: {e}"));
         }
-        Ok(Target { image, memory, width: w, height: h })
+        Ok(Target { image, width: w, height: h })
     }
 }
 
@@ -266,12 +312,13 @@ fn destroy_target(t: &Target) {
     let c = ctx();
     unsafe {
         c.device.destroy_image(t.image, None);
-        c.device.free_memory(t.memory, None);
     }
+    // The image is gone: its range goes back to its block (the block itself is freed at the worker's stop, `Clearer::destroy`).
+    SharedPlacer::default().release_on(c, t.image);
 }
 
 /// `vk/present.rs`'s image barrier (all commands to all commands, one colour mip).
-fn barrier(cmd: avk::CommandBuffer, img: avk::Image, old: avk::ImageLayout, new: avk::ImageLayout) {
+pub(crate) fn barrier(cmd: avk::CommandBuffer, img: avk::Image, old: avk::ImageLayout, new: avk::ImageLayout) {
     let c = ctx();
     let b = avk::ImageMemoryBarrier::default()
         .src_access_mask(avk::AccessFlags::MEMORY_WRITE)

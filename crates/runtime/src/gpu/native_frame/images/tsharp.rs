@@ -1,5 +1,9 @@
 use super::*;
 
+// The row pitch of a linear (SW_MODE 0) 2D T# (a file beside this one; declared here so no other file takes a `mod` line).
+#[path = "linearpitch.rs"]
+mod linearpitch;
+
 /// The bits of each T# word the decode does not read, with the field's name. This is not the R-RES table of the pass
 /// close: w2 bit 31 (resource level) and
 /// w5 bits 22:20 (perf_mod, which only scales sampler fields that are refused when nonzero) are read here and ignored.
@@ -22,8 +26,9 @@ use super::*;
 /// The two hardware LOD counter fields, w5 bit 25 (LOD_HDW_CNT_EN) and w6 bits 7:0 (COUNTER_BANK_ID: Mesa
 /// `gfx10-rsrc.json` names them; the ISA's Table 45 does not list them) are read and ignored for texel results.
 /// They are not without meaning: the counters feed the hardware LOD statistics, which the game reads back on the CPU
-/// (eboot 0xad504f). That output is not made here and stays refused (the reader's `lod_stats_not_written` skip; the
-/// native store never builds `lod_stats`). The texel results are measured on the same iGPU through raw
+/// (eboot 0xad504f). The live engine makes that output from the fixed layout's own feedback (`native_frame::lodfeed`: the card's
+/// level of each sample on a counted T#, written to the game's entries at the LOD_STATS packet); a reader without a feedback buffer (a
+/// replay) keeps the `lod_stats_not_written` skip. The texel results are measured on the same iGPU through raw
 /// descriptors (`lodcnt_probe`, test only): for 8 textures (2D, array, 3D, depth, BC1, BC7; the RGBA16F one has w6 bit 21
 /// COMPRESSION_EN set in the driver's own descriptor, the others clear) and a full and a sub-range view, all 2 x 256
 /// values of (bit 25, bank) give bit-identical results, twice: in compute with explicit-LOD samples (driver and title
@@ -53,6 +58,10 @@ pub fn unread_field(words: &[u32; 8]) -> Option<(&'static str, u32)> {
     if words[6] & DCC_ENABLE != 0 {
         words[6] &= 0x7fff;
         words[7] = 0;
+    }
+    // w4 bit 13 is PITCH_MSB, read for a linear 2D T# only (`linearpitch`); anywhere else it is the unread gap.
+    if linearpitch::reads_pitch_msb(&words) {
+        words[4] &= !linearpitch::PITCH_MSB;
     }
     for (w, table) in words.iter().zip(UNMAPPED.iter()) {
         for &(mask, field) in *table {
@@ -474,7 +483,8 @@ pub(super) fn texture_spec_levels(words: &[u32; 8], lax: bool, all_levels: bool,
     };
     let dim = if array_view { Dim::D2Array } else { dim };
     let depth = if dim == Dim::D3 { t.depth } else { 1 };
-    let desc = SurfaceDesc { sw_mode: t.sw_mode, format: t.format, width: t.width, height: t.height, levels, slices: if dim == Dim::D3 { depth } else { layers }, linear_pitch: None };
+    let linear_pitch = linearpitch::linear_pitch(&t)?;
+    let desc = SurfaceDesc { sw_mode: t.sw_mode, format: t.format, width: t.width, height: t.height, levels, slices: if dim == Dim::D3 { depth } else { layers }, linear_pitch };
     let layout = if dim == Dim::D3 { NativeLayout::for_game_3d(&desc) } else { NativeLayout::for_game(&desc) };
     Ok(TextureSpec { t, format, dim, levels, layers, depth, base_level: t.base_level, view_levels: t.last_level.saturating_sub(t.base_level) + 1, base_layer, view_layers, swizzle, layout, dcc: words[6] & DCC_ENABLE != 0, desc })
 }
@@ -613,8 +623,8 @@ impl NativeImages {
         }
         // Vulkan spec, `VkPhysicalDeviceLimits::maxSamplerAllocationCount`: "the maximum number of sampler objects, as created by
         // vkCreateSampler, which can simultaneously exist on a device". A state past it is refused by name, never given a near sampler.
-        if self.sampler_states.len() as u64 >= u64::from(c.limits.max_sampler_allocation_count) {
-            return Err(name::SAMPLER_ALLOCATION_LIMIT);
+        if let Some(why) = super::samplercap::sampler_allocation_refusal(self.sampler_states.len(), c.limits.max_sampler_allocation_count) {
+            return Err(why);
         }
         let mut ci = rres_sampler::create_info(&spec);
         let (dst, srgb, int) = match border {

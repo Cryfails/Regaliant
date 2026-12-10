@@ -44,11 +44,23 @@ impl NativeImages {
             .tiling(vk::ImageTiling::OPTIMAL)
             .usage(usage)
             .initial_layout(vk::ImageLayout::UNDEFINED);
+        // The live engine runs its compute queues on a family of their own where the device has one: an image used by queues of more
+        // than one family is `CONCURRENT` over exactly those families (`imagelife::sharing_families`); the replay's one queue keeps
+        // `EXCLUSIVE`.
+        let mut families = vec![c.queue_family];
+        families.extend(c.compute.as_ref().map(|k| k.family));
+        let sharing = super::imagelife::sharing_families(self.live_retire, &families);
+        super::imagelife::note_made(&sharing);
+        let ci = match &sharing {
+            Some(f) => ci.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(f),
+            None => ci,
+        };
         let image = unsafe { c.device.create_image(&ci, None) }.map_err(|e| {
             crate::warn!("native images: vkCreateImage {:?} {}x{} lv{} x{}: {e}", p.format, p.width, p.height, p.levels, p.layers);
             name::IMAGE_CREATE
         })?;
-        let memory = match c.alloc(unsafe { c.device.get_image_memory_requirements(image) }, vk::MemoryPropertyFlags::DEVICE_LOCAL) {
+        // Device-local memory from a block, or an allocation of its own where the device requires one (`memplace`).
+        let memory = match self.placer.bind_on(c, image) {
             Ok(m) => m,
             Err(e) => {
                 crate::warn!("native images: image memory: {e}");
@@ -56,14 +68,6 @@ impl NativeImages {
                 return Err(name::IMAGE_CREATE);
             }
         };
-        if let Err(e) = unsafe { c.device.bind_image_memory(image, memory, 0) } {
-            crate::warn!("native images: bind image memory: {e}");
-            unsafe {
-                c.device.destroy_image(image, None);
-                c.device.free_memory(memory, None);
-            }
-            return Err(name::IMAGE_CREATE);
-        }
         let (range, slice) = match &p.layout {
             Ok(l) => (Some((p.base, l.slice_size * p.layers as u64)), Some(l.slice_size)),
             Err(_) => (None, None),
@@ -116,8 +120,8 @@ impl NativeImages {
             Err(e) => {
                 unsafe {
                     c.device.destroy_image(image, None);
-                    c.device.free_memory(memory, None);
                 }
+                self.placer.release_on(c, image);
                 return Err(e);
             }
         };
@@ -158,7 +162,7 @@ impl NativeImages {
                     self.ledger.named.insert(p.base);
                 }
                 for n in now {
-                    io.holes.hole(Hole { name: n, addr: p.base, at: None, area: Some(Area { surface: p.base, x: 0, y: 0, w: p.width, h: p.height }), detail: None });
+                    io.holes.hole(Hole { name: n, addr: p.base, at: None, area: Some(Area { surface: p.base, x: 0, y: 0, w: p.width, h: p.height }), detail: None, span: None });
                 }
             } else {
                 unnamed = defer_dcc_hole(names, store_only);
@@ -224,7 +228,7 @@ impl NativeImages {
     pub(super) fn name_deferred_holes(&mut self, io: &mut Io<'_>, image: u64, key: u64, lo: u32, hi: u32, layers: (u32, u32)) {
         let Some((names, w, h)) = self.take_deferred_holes(image, key, lo, hi, layers) else { return };
         for n in names {
-            io.holes.hole(Hole { name: n, addr: image, at: None, area: Some(Area { surface: image, x: 0, y: 0, w, h }), detail: None });
+            io.holes.hole(Hole { name: n, addr: image, at: None, area: Some(Area { surface: image, x: 0, y: 0, w, h }), detail: None, span: None });
         }
     }
 
@@ -271,8 +275,7 @@ impl NativeImages {
                 // Bytes the GPU wrote of a LINEAR surface are the image's rows as they stand: they go from the device's copy of
                 // the memory into the image (`vkCmdCopyBufferToImage`), not through the CPU. Every other layer of memory the GPU wrote is
                 // put in the image's order on the device first (`gpudetile.rs`), then copied.
-                if names.contains(super::compute::refusal::DESC_GPU_WRITTEN_LOAD) {
-                    names.remove(super::compute::refusal::DESC_GPU_WRITTEN_LOAD);
+                if take_pending_write_name(&mut names) {
                     match linear_device_copies(io.arena, p, layout, &done) {
                         Some(copies) => {
                             for (layer, b, copy) in copies {
@@ -446,5 +449,89 @@ impl NativeImages {
         }
         super::gpudetile::record(io.rec.cmd(), &jobs)?;
         Ok(Some((buffer, regions)))
+    }
+}
+
+/// Takes the names of a read refused because the bytes are a GPU write out of `names`; true when either was there.
+///
+/// Both names say the same thing: the CPU's bytes under the range are not the device's, the device wrote (or is writing) them. The saved
+/// host names it `desc_gpu_written_load`; the live host names it `desc_block_gpu_written` (a descriptor word a pending GPU write covers
+/// with no newer CP word, `live::Mem::apply`). In both the layer is put in the image's order on the device, after that write
+/// (`linear_device_copies`, `NativeImages::device_layers`), instead of being refused. Cost: two set lookups a created image; nothing a draw.
+fn take_pending_write_name(names: &mut BTreeSet<String>) -> bool {
+    let saved = names.remove(super::compute::refusal::DESC_GPU_WRITTEN_LOAD);
+    let live = names.remove(crate::gpu::native_frame::live::name::DESC_BLOCK_GPU_WRITTEN);
+    saved || live
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::*;
+    use crate::gpu::native_frame::compute::refusal::DESC_GPU_WRITTEN_LOAD;
+    use crate::gpu::native_frame::detile::{NativeLayout, Pipes, SurfaceDesc};
+    use crate::gpu::native_frame::issue::seam::fakes::OneRun;
+    use crate::gpu::native_frame::issue::seam::{Arena, BufRef};
+    use crate::gpu::native_frame::live::name::DESC_BLOCK_GPU_WRITTEN;
+
+    /// A run whose bytes a GPU write covers: the read is refused by the given name (the saved host's or the live host's), the device holds the bytes.
+    struct Pending(OneRun, &'static str);
+
+    impl Arena for Pending {
+        fn locate(&self, r: GuestRange) -> Result<BufRef, &'static str> {
+            self.0.locate(r)
+        }
+        fn read(&self, _r: GuestRange, _out: &mut [u8]) -> Result<(), &'static str> {
+            Err(self.1)
+        }
+        fn save_hole(&self, r: GuestRange) -> Option<&str> {
+            self.0.save_hole(r)
+        }
+        fn gpu_written(&self, _r: GuestRange) -> bool {
+            true
+        }
+    }
+
+    fn set(n: &[&str]) -> BTreeSet<String> {
+        n.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// Every value of the refusal a layer's read gives, through the real read of a layer: both names of a pending GPU write take the device route and
+    /// leave no name; any other name stays and does not.
+    #[test]
+    fn a_layer_read_refused_by_either_pending_write_name_takes_the_device_route() {
+        let layout = NativeLayout::new_evidence(&SurfaceDesc { sw_mode: 27, format: 56, width: 256, height: 128, levels: 1, slices: 1, linear_pitch: None }, Pipes::NonRbPlus { pipes_log2: 4 }).unwrap();
+        let base = 0x10_0000u64;
+        for (refused, takes) in [(DESC_GPU_WRITTEN_LOAD, true), (DESC_BLOCK_GPU_WRITTEN, true), ("arena_gap", false), ("desc_block_unreadable", false)] {
+            let arena = Pending(OneRun { base, bytes: vec![0; 2 * layout.slice_size as usize], save_holes: Vec::new() }, refused);
+            let (mut names, mut staging, mut regions) = (BTreeSet::new(), Vec::new(), Vec::new());
+            let done = upload_layers_from(0, base, 2, &layout, None, false, &arena, &mut names, &mut staging, &mut regions);
+            assert!(done.is_empty(), "{refused}: nothing read");
+            assert_eq!(names, set(&[refused]), "{refused}");
+            assert_eq!(take_pending_write_name(&mut names), takes, "{refused}");
+            assert_eq!(names, if takes { BTreeSet::new() } else { set(&[refused]) }, "{refused}: a taken name is gone, another stays");
+            // The device route then serves the layer (as for the saved name): the layer's source is located and put in the image's order.
+            if takes {
+                let l = device_layer(&arena, base, &layout, None, 1).unwrap();
+                assert_eq!((l.layer, l.src.offset), (1, layout.slice_size));
+            }
+        }
+    }
+
+    /// Must change nothing: names that are not a pending write stay as they were; both names at once are both taken; the saved name still is.
+    #[test]
+    fn other_names_stay_and_both_pending_write_names_go_together() {
+        let mut none = BTreeSet::new();
+        assert!(!take_pending_write_name(&mut none) && none.is_empty());
+        let mut other = set(&["read_before_write", "image_two_homes", "desc_block_gpu_written_x"]);
+        assert!(!take_pending_write_name(&mut other));
+        assert_eq!(other, set(&["read_before_write", "image_two_homes", "desc_block_gpu_written_x"]));
+        let mut mixed = set(&[DESC_BLOCK_GPU_WRITTEN, "read_before_write"]);
+        assert!(take_pending_write_name(&mut mixed));
+        assert_eq!(mixed, set(&["read_before_write"]));
+        let mut both = set(&[DESC_GPU_WRITTEN_LOAD, DESC_BLOCK_GPU_WRITTEN, "image_two_homes"]);
+        assert!(take_pending_write_name(&mut both));
+        assert_eq!(both, set(&["image_two_homes"]));
+        let mut saved = set(&[DESC_GPU_WRITTEN_LOAD]);
+        assert!(take_pending_write_name(&mut saved) && saved.is_empty());
     }
 }

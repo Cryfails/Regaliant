@@ -615,6 +615,7 @@ mod tests {
             deferred: Vec::new(),
             filled: (0, levels - 1),
             metadata: false,
+            dcc: false,
             touched: 0,
             native_made: false,
             created_holes: false,

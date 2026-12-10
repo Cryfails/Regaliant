@@ -39,6 +39,7 @@ mod guestsync;
 mod ledger;
 mod planes;
 mod refill;
+mod refill_overwrite;
 mod refill_slots;
 mod samplercap;
 mod sheet;
@@ -419,6 +420,10 @@ struct Entry {
     filled: (u32, u32),
     /// DCC or HTILE metadata is on (its frame-start contents are not the memory's bytes).
     metadata: bool,
+    /// The surface's compression is on for its whole life: set by the T# (`Compression Enable`) or the target registers (DCC, HTILE) of any use of it, and
+    /// by a start hole, never cleared (`NativeImages::note_compression`). `metadata` is only the frame-start hole (a proven or saved start has none);
+    /// this flag stays, so bytes the arena holds over the surface are never taken for its texels (`refill.rs`, `refill_plan`).
+    dcc: bool,
     /// The frame (of the store's frames) that last asked for it.
     touched: u64,
     /// Recorded work of an earlier frame wrote it.
@@ -1182,6 +1187,7 @@ impl ImageStore for NativeImages {
         // Cells a buffer write left the arena newer bytes of are served before the use (outside any rendering instance).
         self.refill_for_texture(io, tsharp, write, uses)?;
         let s = self.texture_surface(io, tsharp, write, uses)?;
+        self.note_compression(s.base, tsharp[6] & DCC_ENABLE != 0);
         // A read of a surface only refused or skipped writers touched: the frame did not produce its contents. A depth
         // image's two planes are read by their own bases (the stencil plane's base is not the image's), each named once.
         let image = self.canon(s.base);
@@ -1222,6 +1228,7 @@ impl ImageStore for NativeImages {
         let meta = if t.compressed && !self.meta.is_empty() { Some(dcc_bind(regs, slot, &t)) } else { None };
         let (slice, count) = (t.slice, t.slice_count.max(1));
         let s = self.target(io, t, Made::Color, meta, None)?;
+        self.note_compression(s.base, t.compressed);
         // A draw writes some texels of a cell: a cell the arena holds newer bytes of is served before it.
         self.refill_for_target(io, s.base, (slice, count))?;
         Ok(s)
@@ -1242,6 +1249,7 @@ impl ImageStore for NativeImages {
         let stencil = if t.stencil && t.stencil_base != 0 { stencil_bytes(&t, ctx_reg(regs, 0x28044), t.stencil_base).ok() } else { None };
         let (slice, count) = (t.slice, t.slice_count.max(1));
         let s = self.target(io, t, Made::Depth, meta, stencil)?;
+        self.note_compression(s.base, t.compressed);
         self.refill_for_target(io, s.base, (slice, count))?;
         Ok(s)
     }
@@ -1256,6 +1264,14 @@ impl ImageStore for NativeImages {
 
     fn refill_owed(&self, uses: &[RefillUse]) -> bool {
         NativeImages::refill_owed(self, uses)
+    }
+
+    fn refill_overwrite(&mut self, tsharp: &[u32; 8], rects: &dyn Fn() -> Vec<(u32, CoverRect)>) {
+        NativeImages::refill_overwrite(self, tsharp, rects)
+    }
+
+    fn refill_overwritten(&mut self, base: u64, level: u32, rects: &dyn Fn() -> Vec<(u32, CoverRect)>) {
+        NativeImages::refill_overwritten(self, base, level, rects)
     }
 
     fn refill_for_slots(&mut self, io: &mut Io<'_>) -> Result<(), &'static str> {

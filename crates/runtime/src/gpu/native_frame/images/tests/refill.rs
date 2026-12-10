@@ -82,6 +82,7 @@ fn entry(base: u64, layout: NativeLayout, format: vk::Format, made: Made, levels
         deferred: Vec::new(),
         filled: (0, levels - 1),
         metadata: false,
+        dcc: false,
         touched: 0,
         native_made: false,
         created_holes: false,
@@ -1062,3 +1063,270 @@ fn a_surface_without_metadata_is_refilled_as_before_beside_a_compressed_one() {
 /// The count of the new refusals over the saved frames (test tool, CPU only; ignored: it needs a save).
 #[path = "dcc_count.rs"]
 mod dcc_count;
+
+// ---------------------------------------------------------------------------------------------
+// Rule P1 (`images/refill_overwrite.rs`): cells a dispatch overwrites whole need no bytes of the arena; the compression flag lasts the surface life
+// ---------------------------------------------------------------------------------------------
+
+/// The level 1 of `rgba` / `compressed` is 256x256: the rectangle of a whole level.
+const L1: CoverRect = (0, 0, 256, 256);
+
+fn io<'a>(a: &'a Arn, rec: &'a mut NoteRecorder, sink: &'a mut Sink) -> Io<'a> {
+    Io { arena: a, rec, holes: sink }
+}
+
+#[test]
+fn the_layers_whose_rectangles_cover_their_whole_level_are_the_overwritten_ones() {
+    use super::super::refill_overwrite::covered_layers;
+    let e = (256, 128);
+    // One rectangle that is the level, or more than it (a launch of whole groups rounds up), covers it; none covers nothing.
+    assert_eq!(covered_layers(e, &[(0, (0, 0, 256, 128))]), vec![0]);
+    assert_eq!(covered_layers(e, &[(0, (0, 0, 320, 192))]), vec![0]);
+    assert_eq!(covered_layers(e, &[]), Vec::<u32>::new());
+    // Part of the level: a half, a column short, a row short, a rectangle that starts inside.
+    for part in [(0, 0, 128, 128), (0, 0, 255, 128), (0, 0, 256, 127), (1, 0, 256, 128), (0, 0, 0, 0)] {
+        assert_eq!(covered_layers(e, &[(0, part)]), Vec::<u32>::new(), "{part:?}");
+    }
+    // Two halves, in either order, with an overlap, cover it; a gap does not.
+    assert_eq!(covered_layers(e, &[(0, (0, 0, 128, 128)), (0, (128, 0, 256, 128))]), vec![0]);
+    assert_eq!(covered_layers(e, &[(0, (128, 0, 256, 128)), (0, (0, 0, 160, 128))]), vec![0]);
+    assert_eq!(covered_layers(e, &[(0, (0, 0, 100, 128)), (0, (128, 0, 256, 128))]), Vec::<u32>::new());
+    // Each layer by its own rectangles: the rectangles of another layer add nothing.
+    assert_eq!(covered_layers(e, &[(0, (0, 0, 256, 128)), (1, (0, 0, 128, 128)), (2, (0, 0, 128, 128)), (2, (128, 0, 256, 128))]), vec![0, 2]);
+    assert_eq!(covered_layers(e, &[(0, (0, 0, 128, 128)), (1, (128, 0, 256, 128))]), Vec::<u32>::new());
+}
+
+#[test]
+fn a_dispatch_that_stores_a_whole_level_has_the_owed_cell_of_a_compressed_surface_neither_served_nor_refused_and_then_dropped() {
+    // The root-trace case: a guest write over the data of a DCC surface, then the first use is a store of the whole level.
+    let (mut s, a) = compressed(false);
+    let (mut sink, mut rec) = (Sink, NoteRecorder::default());
+    let (lo, hi) = span(&s, BASE, 1, 0);
+    write(&mut s, &a, lo, hi);
+    assert_eq!(marked(&s, BASE), vec![(1, 0)]);
+    // Without the proof the bind is refused by name (rule P2: bytes of a compressed surface are never texels).
+    assert_eq!(s.refill_for_texture(&mut io(&a, &mut rec, &mut sink), &t_of(1, 1, 1), true, S), Err(name::IMAGE_GUEST_BYTES_COMPRESSED));
+    // With it (armed before the bind) the bind passes, records nothing, and the mark stays until the dispatch is recorded.
+    s.refill_overwrite(&t_of(1, 1, 1), &|| vec![(0, L1)]);
+    assert_eq!(s.refill.armed, vec![(BASE, 1, 0)]);
+    assert_eq!(s.refill_for_texture(&mut io(&a, &mut rec, &mut sink), &t_of(1, 1, 1), true, S), Ok(()));
+    assert!(rec.0.is_empty(), "{:?}", rec.0);
+    assert!(s.refill.armed.is_empty() && s.refill.skip.is_empty(), "the arming is for that one bind");
+    assert_eq!(marked(&s, BASE), vec![(1, 0)]);
+    // The arming did not outlive the bind: the next bind of the cell is refused again, a reader of the same dispatch included.
+    assert_eq!(s.refill_for_texture(&mut io(&a, &mut rec, &mut sink), &t_of(1, 1, 1), false, S), Err(name::IMAGE_GUEST_BYTES_COMPRESSED));
+    // The dispatch was recorded: the cell holds the image's own bytes, nothing is owed, and a later read or draw is not refused.
+    s.refill_overwritten(BASE, 1, &|| vec![(0, L1)]);
+    assert!(s.refill.is_idle());
+    assert_eq!(s.refill_for_texture(&mut io(&a, &mut rec, &mut sink), &t_of(1, 1, 1), false, S), Ok(()));
+    assert_eq!(s.refill_view(&mut io(&a, &mut rec, &mut sink), BASE, (0, 2), (0, 2)), Ok(()));
+    assert!(!s.refill_owed(&texture_use(t_of(1, 1, 1), false)));
+    assert!(rec.0.is_empty(), "{:?}", rec.0);
+    done(s);
+}
+
+#[test]
+fn a_dispatch_refused_between_the_bind_and_the_record_leaves_the_cell_owed() {
+    let (mut s, a) = compressed(false);
+    let (mut sink, mut rec) = (Sink, NoteRecorder::default());
+    let (lo, hi) = span(&s, BASE, 1, 0);
+    write(&mut s, &a, lo, hi);
+    s.refill_overwrite(&t_of(1, 1, 1), &|| vec![(0, L1)]);
+    assert_eq!(s.refill_for_texture(&mut io(&a, &mut rec, &mut sink), &t_of(1, 1, 1), true, S), Ok(()));
+    // (The dispatch is refused after the bind: `refill_overwritten` is never called.) A later use still finds the cell owed and is refused.
+    assert_eq!(marked(&s, BASE), vec![(1, 0)]);
+    assert_eq!(s.refill_view(&mut io(&a, &mut rec, &mut sink), BASE, (1, 1), (0, 1)), Err(name::IMAGE_GUEST_BYTES_COMPRESSED));
+    done(s);
+}
+
+#[test]
+fn a_store_that_covers_only_part_of_the_cell_leaves_it_refused_and_two_halves_cover_it() {
+    let (mut s, a) = compressed(false);
+    let (mut sink, mut rec) = (Sink, NoteRecorder::default());
+    let (lo, hi) = span(&s, BASE, 1, 0);
+    write(&mut s, &a, lo, hi);
+    for part in [vec![(0, (0, 0, 128, 256))], vec![(0, (0, 0, 256, 255))], vec![(1, L1)], Vec::new()] {
+        s.refill_overwrite(&t_of(1, 1, 1), &|| part.clone());
+        assert!(s.refill.armed.is_empty(), "{part:?}");
+        assert_eq!(s.refill_for_texture(&mut io(&a, &mut rec, &mut sink), &t_of(1, 1, 1), true, S), Err(name::IMAGE_GUEST_BYTES_COMPRESSED), "{part:?}");
+        // (A dispatch recorded with a partial store drops nothing.)
+        s.refill_overwritten(BASE, 1, &|| part.clone());
+        assert_eq!(marked(&s, BASE), vec![(1, 0)], "{part:?}");
+    }
+    let halves = vec![(0, (0, 0, 128, 256)), (0, (128, 0, 256, 256))];
+    s.refill_overwrite(&t_of(1, 1, 1), &|| halves.clone());
+    assert_eq!(s.refill_for_texture(&mut io(&a, &mut rec, &mut sink), &t_of(1, 1, 1), true, S), Ok(()));
+    s.refill_overwritten(BASE, 1, &|| halves.clone());
+    assert!(s.refill.is_idle());
+    done(s);
+}
+
+#[test]
+fn a_view_of_two_layers_is_served_or_refused_for_the_layer_the_stores_do_not_cover() {
+    let (mut s, a) = compressed(false);
+    let (mut sink, mut rec) = (Sink, NoteRecorder::default());
+    // Level 1 of both layers is owed.
+    for layer in 0..2 {
+        let (lo, hi) = span(&s, BASE, 1, layer);
+        write(&mut s, &a, lo, hi);
+    }
+    assert_eq!(marked(&s, BASE), vec![(1, 0), (1, 1)]);
+    let two = t_of(1, 1, 2);
+    // Only layer 0 is stored whole: layer 1 is still owed and refuses the view; layer 1's mark stays.
+    s.refill_overwrite(&two, &|| vec![(0, L1)]);
+    assert_eq!(s.refill.armed, vec![(BASE, 1, 0)]);
+    assert_eq!(s.refill_for_texture(&mut io(&a, &mut rec, &mut sink), &two, true, S), Err(name::IMAGE_GUEST_BYTES_COMPRESSED));
+    s.refill_overwritten(BASE, 1, &|| vec![(0, L1)]);
+    assert_eq!(marked(&s, BASE), vec![(1, 1)], "layer 0 dropped, layer 1 owed");
+    // Both layers stored whole (a store with the slice axis): the view passes and both are dropped.
+    let (lo, hi) = span(&s, BASE, 1, 0);
+    write(&mut s, &a, lo, hi);
+    let both = vec![(0, L1), (1, L1)];
+    s.refill_overwrite(&two, &|| both.clone());
+    assert_eq!(s.refill.armed, vec![(BASE, 1, 0), (BASE, 1, 1)]);
+    assert_eq!(s.refill_for_texture(&mut io(&a, &mut rec, &mut sink), &two, true, S), Ok(()));
+    s.refill_overwritten(BASE, 1, &|| both.clone());
+    assert!(s.refill.is_idle());
+    // A rectangle of a layer the view does not name arms nothing for the view.
+    let (lo, hi) = span(&s, BASE, 1, 1);
+    write(&mut s, &a, lo, hi);
+    s.refill_overwrite(&t_of(1, 1, 1), &|| vec![(1, L1)]);
+    assert!(s.refill.armed.is_empty());
+    done(s);
+}
+
+#[test]
+fn a_cell_of_another_level_or_a_mark_that_covers_every_cell_is_dropped_only_for_the_level_stored() {
+    let (mut s, a) = compressed(false);
+    let (lo, hi) = span(&s, BASE, 1, 0);
+    write(&mut s, &a, lo, hi);
+    let (lo2, hi2) = span(&s, BASE, 2, 0);
+    write(&mut s, &a, lo2, hi2);
+    assert_eq!(marked(&s, BASE), vec![(1, 0), (2, 0)]);
+    // Level 2 is 128x128: the store of level 2 drops its own cell (a rectangle past the level is clipped to it) and does not touch level 1.
+    s.refill_overwritten(BASE, 2, &|| vec![(0, L1)]);
+    assert_eq!(marked(&s, BASE), vec![(1, 0)], "level 2's cell is dropped, level 1's stays");
+    s.refill_overwritten(BASE, 1, &|| vec![(0, (0, 0, 128, 128))]);
+    assert_eq!(marked(&s, BASE), vec![(1, 0)]);
+    // A write whose cells the layout does not give marks every cell: a whole level then drops that one cell only.
+    let (mut t, b) = compressed(false);
+    t.surfaces.get_mut(&BASE).unwrap().slice = None;
+    write(&mut t, &b, BASE, BASE + 0x100);
+    assert!(t.refill.record(BASE).unwrap().all());
+    t.refill_overwritten(BASE, 1, &|| vec![(0, L1)]);
+    let rec = t.refill.record(BASE).unwrap();
+    assert!(!rec.all() && !rec.cells().contains(&(1, 0)) && rec.cells().contains(&(0, 0)) && rec.cells().contains(&(1, 1)), "{:?}", rec.cells());
+    done(s);
+    done(t);
+}
+
+#[test]
+fn a_plain_surface_is_not_copied_for_a_cell_the_dispatch_overwrites_and_is_served_as_before_otherwise() {
+    let (mut s, a) = rgba(BASE);
+    s.transfer_caps = Some(TransferCaps::default());
+    let (lo, hi) = span(&s, BASE, 1, 0);
+    write(&mut s, &a, lo, hi);
+    // Must change nothing: with no proof the plan is the same cell, served from the arena.
+    let p = plan(&s, &a, BASE, (1, 1), (0, 1), TransferCaps::default()).unwrap().expect("a plan");
+    assert_eq!(p.cells.len(), 1);
+    // With the proof the cell is not in the plan (no detile, no copy), and a cell it does not cover still is.
+    s.refill_overwrite(&t_of(1, 1, 1), &|| vec![(0, L1)]);
+    s.refill.skip = std::mem::take(&mut s.refill.armed);
+    assert_eq!(plan(&s, &a, BASE, (1, 1), (0, 1), TransferCaps::default()).unwrap().is_none(), true);
+    let (lo0, hi0) = span(&s, BASE, 0, 0);
+    write(&mut s, &a, lo0, hi0);
+    let p = plan(&s, &a, BASE, (0, 1), (0, 1), TransferCaps::default()).unwrap().expect("level 0 still owed");
+    assert_eq!(p.cells.iter().map(|c| (c.level, c.layer)).collect::<Vec<_>>(), vec![(0, 0)]);
+    s.refill.skip.clear();
+    done(s);
+}
+
+#[test]
+fn what_cannot_be_overwritten_whole_asks_for_nothing_a_read_bind_takes_the_arming_and_an_idle_store_builds_no_list() {
+    // A store with nothing owed never asks for the rectangles.
+    let (mut s, a) = rgba(BASE);
+    s.refill_overwrite(&t_of(1, 1, 1), &|| panic!("the rectangles are asked only when a cell of the view is owed"));
+    s.refill_overwritten(BASE, 1, &|| panic!("nothing is owed"));
+    let (lo, hi) = span(&s, BASE, 1, 0);
+    write(&mut s, &a, lo, hi);
+    // A view that does not hold the owed cell, or a view of a T# that does not decode, asks for nothing either.
+    s.refill_overwrite(&t_of(2, 2, 1), &|| panic!("the owed cell is not in the view"));
+    s.refill_overwrite(&t_of(0, 0, 1), &|| panic!("the owed cell is not in the view"));
+    s.refill_overwrite(&[0; 8], &|| panic!("a T# that does not decode"));
+    s.refill_overwritten(BASE + 0x1000_0000, 1, &|| panic!("another image"));
+    // A read bind takes the arming and uses none of it: the cell is refused as before (a compressed surface: no device is needed to see it).
+    let (mut c, ac) = compressed(false);
+    let (lo, hi) = span(&c, BASE, 1, 0);
+    write(&mut c, &ac, lo, hi);
+    c.refill_overwrite(&t_of(1, 1, 1), &|| vec![(0, L1)]);
+    assert_eq!(c.refill.armed.len(), 1);
+    let (mut sink, mut rec) = (Sink, NoteRecorder::default());
+    assert_eq!(c.refill_for_texture(&mut io(&ac, &mut rec, &mut sink), &t_of(1, 1, 1), false, S), Err(name::IMAGE_GUEST_BYTES_COMPRESSED));
+    assert!(c.refill.armed.is_empty() && c.refill.skip.is_empty());
+    assert_eq!(marked(&c, BASE), vec![(1, 0)]);
+    done(c);
+    // A depth image and a volume are not asked about their cells (served or refused as before), and neither is a level the image does not have.
+    let layout = layout_of(27, 56, 256, 256, 3, 2);
+    let mut d = NativeImages::new();
+    d.surf_insert(BASE, entry(BASE, layout.clone(), vk::Format::D32_SFLOAT, Made::Depth, 3, 2));
+    let ad = Arn::new(BASE, 4 * layout.slice_size as usize);
+    let (lo, hi) = span(&d, BASE, 1, 0);
+    write(&mut d, &ad, lo, hi);
+    d.refill_overwrite(&t_of(1, 1, 1), &|| panic!("a depth image"));
+    d.refill_overwritten(BASE, 1, &|| panic!("a depth image"));
+    assert_eq!(marked(&d, BASE), vec![(1, 0)]);
+    let mut v = NativeImages::new();
+    let mut e = entry(BASE, layout.clone(), vk::Format::R8G8B8A8_UNORM, Made::Texture, 3, 1);
+    e.volume = true;
+    v.surf_insert(BASE, e);
+    // The extent a dispatch can overwrite whole: the level's of a plain 2D image (the entry is 512x512), none for a volume, a depth image, a level the
+    // image does not have or an image the store does not hold.
+    assert_eq!(s.refill_overwrite_extent(BASE, 0), Some((512, 512)));
+    assert_eq!(s.refill_overwrite_extent(BASE, 1), Some((256, 256)));
+    assert_eq!(s.refill_overwrite_extent(BASE, 2), Some((128, 128)));
+    assert_eq!(s.refill_overwrite_extent(BASE, 3), None);
+    assert_eq!(s.refill_overwrite_extent(BASE + 0x1000_0000, 0), None);
+    assert_eq!(d.refill_overwrite_extent(BASE, 0), None);
+    assert_eq!(v.refill_overwrite_extent(BASE, 0), None);
+    done(s);
+    done(d);
+    done(v);
+}
+
+#[test]
+fn a_compression_flag_set_by_a_use_lasts_and_marks_a_surface_whose_start_was_proven_or_saved() {
+    // A surface with no frame-start hole (`metadata` false: its start was proven or saved) whose T# or target says compression is on.
+    let (mut s, a) = rgba(BASE);
+    s.transfer_caps = Some(TransferCaps::default());
+    // Must change nothing: with no use that says so, the surface is plain and the write is planned and counted as before.
+    let (lo, hi) = span(&s, BASE, 1, 0);
+    write(&mut s, &a, lo, hi);
+    assert_eq!((s.refill.counts[0], s.refill.counts[4]), (1, 0));
+    assert!(plan(&s, &a, BASE, (1, 1), (0, 1), TransferCaps::default()).unwrap().is_some());
+    // A use that says compression is off does not set it, a use of another surface does not either.
+    s.note_compression(BASE, false);
+    s.note_compression(BASE + 0x1000_0000, true);
+    assert!(!s.surfaces[&BASE].dcc);
+    assert!(plan(&s, &a, BASE, (1, 1), (0, 1), TransferCaps::default()).unwrap().is_some());
+    // A use that says it is on: the cells already owed are refused by the compressed name, and the next write counts as a compressed one.
+    s.note_compression(BASE, true);
+    assert!(s.surfaces[&BASE].dcc && !s.surfaces[&BASE].metadata);
+    assert_eq!(plan(&s, &a, BASE, (1, 1), (0, 1), TransferCaps::default()).err(), Some(name::IMAGE_GUEST_BYTES_COMPRESSED));
+    let (lo0, hi0) = span(&s, BASE, 0, 1);
+    write(&mut s, &a, lo0, hi0);
+    assert_eq!((s.refill.counts[0], s.refill.counts[4]), (2, 1));
+    // A later use that says it is off does not clear the flag (it lasts the surface's life).
+    s.note_compression(BASE, false);
+    assert!(s.surfaces[&BASE].dcc);
+    assert_eq!(plan(&s, &a, BASE, (0, 0), (1, 1), TransferCaps::default()).err(), Some(name::IMAGE_GUEST_BYTES_COMPRESSED));
+    // The same surface through a depth target with HTILE (`Made::Depth`) and through `grow`'s kept entry is the same flag: it is a field of the entry.
+    // P1 serves such a surface as it serves one with a frame-start hole: the cell the dispatch overwrites is neither refused nor copied.
+    let (mut sink, mut rec) = (Sink, NoteRecorder::default());
+    s.refill_overwrite(&t_of(1, 1, 1), &|| vec![(0, L1)]);
+    assert_eq!(s.refill_for_texture(&mut io(&a, &mut rec, &mut sink), &t_of(1, 1, 1), true, S), Ok(()));
+    s.refill_overwritten(BASE, 1, &|| vec![(0, L1)]);
+    assert_eq!(marked(&s, BASE), vec![(0, 1)]);
+    assert_eq!(s.refill_view(&mut io(&a, &mut rec, &mut sink), BASE, (0, 0), (1, 1)), Err(name::IMAGE_GUEST_BYTES_COMPRESSED));
+    assert!(rec.0.is_empty(), "{:?}", rec.0);
+    done(s);
+}

@@ -1,0 +1,96 @@
+//! Cells a dispatch overwrites whole need no bytes of the arena (rule P1 of the fex7 root trace), and the compression flag of a surface.
+//!
+//! A cell owed a refill (`refill.rs`) is owed because the arena holds newer bytes of it than the image. A dispatch that stores every texel of
+//! the cell, and does not read the image, makes those bytes dead: Vulkan gives an image that is fully overwritten no need of its old contents
+//! (Vulkan, "Image Layouts", VK_IMAGE_LAYOUT_UNDEFINED: "When transitioning out of this layout, the contents of the memory are not guaranteed to
+//! be preserved": the API itself treats contents that are overwritten before they are read as dead), so nothing is copied and, for a surface whose
+//! bytes are the console's compressed ones (DCC, HTILE: not texels, never decoded), nothing is refused either. What the dispatch stores is
+//! what the store proof (`storeproof.rs`, `dispatch_rects`) says it stores: the rectangles of each layer and level, from the program's own
+//! coordinates and bounds and the launch. A cell counts only when the rectangles that name it cover the whole level (`Cover`, the ledger's
+//! own rule); every other cell of the view is served or refused as before, and a read of the cell in the same dispatch (another resource of the
+//! dispatch naming the surface) is served or refused by its own bind, because the marks stay until the dispatch is recorded.
+//!
+//! Two calls, both by the dispatch lane (`compute.rs`), for a storage resource its code only stores to (`Resource::written`, not `read`, not
+//! `atomic`: an image atomic is a read-modify-write of the old bytes, and a resource that loads reads them): `refill_overwrite` before the
+//! resource is bound arms the cells for that one bind (`Refill::armed`, taken by `refill_for_texture`), `refill_overwritten` after the dispatch is
+//! recorded drops their marks. A dispatch refused between the two leaves the marks owed. Not covered, left to the ordinary path (served or
+//! refused by name): a volume, a depth or stencil image, a level past the image's, a view the T# decode refuses, a cell a rectangle covers in
+//! part, a dispatch the store proof proves nothing of (an indirect launch, a start offset, a store it has no rule for).
+//!
+//! Cost. Per dispatch image bind: one emptiness test while nothing is marked; else one T# decode and one lookup of the image's record, and only
+//! when a cell of the view is owed one `dispatch_rects` pass and one cover walk over at most the rectangles of that level (`cover::CAP`). Per
+//! recorded dispatch: one emptiness test, or one lookup. No GPU work: the copy that would have been recorded is not.
+//!
+//! The compression flag (`Entry::dcc`): a T# with `Compression Enable` (T# word 6 bit 21, RDNA2 ISA Table 45; `tsharp::DCC_ENABLE`) or a colour or
+//! depth target with DCC or HTILE on (`TargetSpec::compressed`) marks the surface for its whole life. `Entry::metadata` is the frame-start hole and
+//! a surface whose start is proven or saved has none: its owed cells were uploaded as plain texels with no check that the keys say plain. With the
+//! flag they are refused by `image_guest_bytes_compressed` unless P1 drops them (rule P2: bytes of a compressed surface are never taken for its
+//! texels without a proof that its keys are plain, and none is made here).
+
+use super::refill::TextureUse;
+use super::*;
+
+/// The layers of `rects` (layer, rectangle in texels of one level of `extent`) that cover their whole level, in order of layer.
+pub(super) fn covered_layers(extent: (u32, u32), rects: &[(u32, CoverRect)]) -> Vec<u32> {
+    let mut layers: Vec<u32> = rects.iter().map(|r| r.0).collect();
+    layers.sort_unstable();
+    layers.dedup();
+    layers
+        .into_iter()
+        .filter(|&y| {
+            let mut cover = None;
+            for (_, rect) in rects.iter().filter(|r| r.0 == y) {
+                cover = Cover::with(cover, &Must::Rect { rect: *rect, extent });
+            }
+            cover.is_some_and(|c| c.is_full())
+        })
+        .collect()
+}
+
+impl NativeImages {
+    /// The level extent of the cells of the image at `base` a dispatch can overwrite whole: None for a volume, a depth or stencil image or a level the
+    /// image does not have (their cells are served or refused as before).
+    pub(super) fn refill_overwrite_extent(&self, base: u64, level: u32) -> Option<(u32, u32)> {
+        let e = self.surfaces.get(&base)?;
+        (!e.volume && !old::is_depth(e.format) && level < e.levels).then(|| ((e.width >> level).max(1), (e.height >> level).max(1)))
+    }
+
+    /// See [`ImageStore::refill_overwrite`].
+    pub(super) fn refill_overwrite(&mut self, tsharp: &[u32; 8], rects: &dyn Fn() -> Vec<(u32, CoverRect)>) {
+        self.refill.armed.clear();
+        if self.refill.is_idle() {
+            return;
+        }
+        let Some(TextureUse::Cells(base, (lo, hi), layers)) = self.refill_texture_view(tsharp, true, ImageUses::default()) else { return };
+        if lo != hi || !self.refill_view_owed(base, (lo, hi), layers) {
+            return;
+        }
+        let Some(extent) = self.refill_overwrite_extent(base, lo) else { return };
+        let (first, count) = (layers.0, layers.1.max(1));
+        let cells: Vec<(u64, u32, u32)> = covered_layers(extent, &rects()).into_iter().filter(|&y| y >= first && y - first < count).map(|y| (base, lo, y)).collect();
+        self.refill.armed = cells;
+    }
+
+    /// See [`ImageStore::refill_overwritten`].
+    pub(super) fn refill_overwritten(&mut self, base: u64, level: u32, rects: &dyn Fn() -> Vec<(u32, CoverRect)>) {
+        if self.refill.stale.is_empty() || !self.refill.stale.contains_key(&base) {
+            return;
+        }
+        let Some(extent) = self.refill_overwrite_extent(base, level) else { return };
+        for y in covered_layers(extent, &rects()) {
+            self.refill_cleared(base, level, level, (y, 1));
+        }
+    }
+
+    /// A use of the surface at `base` with its compression on (or not: a flag already set stays) is noted for the surface's life
+    /// (`Entry::dcc`). Cost: one lookup per image bind.
+    pub(super) fn note_compression(&mut self, base: u64, on: bool) {
+        if !on {
+            return;
+        }
+        let base = self.canon(base);
+        if let Some(e) = self.surfaces.get_mut(&base) {
+            e.dcc = true;
+        }
+    }
+}

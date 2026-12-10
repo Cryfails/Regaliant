@@ -1821,6 +1821,20 @@ pub trait ImageStore {
         let _ = uses;
         false
     }
+    /// A dispatch's storage view `tsharp` (stored to, never read and never updated by an atomic in that dispatch) is about to be bound, and `rects` (asked only
+    /// when a cell of the view is owed a refill: one call, nothing built otherwise) gives the texels of the T#'s base level the dispatch's stores are proven to
+    /// overwrite, as (layer, rectangle) (`storeproof::dispatch_rects`). A cell of the view whose rectangles cover the whole level is not served or refused by
+    /// the bind that follows (`texture_used` of this T#): Vulkan gives a fully overwritten image no need of its old contents, and the dispatch is no reader of
+    /// them. The marks stay until [`ImageStore::refill_overwritten`] says the dispatch was recorded. Nothing by default (a store without it serves or refuses as before).
+    fn refill_overwrite(&mut self, tsharp: &[u32; 8], rects: &dyn Fn() -> Vec<(u32, super::super::images::CoverRect)>) {
+        let _ = (tsharp, rects);
+    }
+    /// The dispatch that stored through the view of `base` at `level` was recorded, and `rects` (asked only when the image has a cell owed) gives the texels of
+    /// that level its stores are proven to overwrite: every (level, layer) cell they cover whole holds the image's own bytes, so the arena's older ones are not
+    /// owed it. Nothing by default.
+    fn refill_overwritten(&mut self, base: u64, level: u32, rects: &dyn Fn() -> Vec<(u32, super::super::images::CoverRect)>) {
+        let _ = (base, level, rects);
+    }
     /// Whether a buffer reader of `r` is owed a [`ImageStore::sync_to_arena`]: an image whose guest memory meets `r` holds the newest bytes,
     /// or the save names GPU-image memory in `r` that no image of the store covers. A pure query (nothing is recorded); false by default.
     fn guest_sync_owed(&self, arena: &dyn Arena, r: GuestRange) -> bool {

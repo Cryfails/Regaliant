@@ -69,6 +69,9 @@ pub(crate) struct State {
     pub clip_negative_one: bool,
     /// The provoking vertex of a primitive is its last (PA_SU_SC_MODE_CNTL.PROVOKING_VTX_LAST), not its first.
     pub provoking_last: bool,
+    /// The line rasterization mode (VK_EXT_line_rasterization; `DEFAULT` for a draw that does not rasterize lines and for the console's
+    /// plain line state), set dynamically where the device offers the extension's dynamic state.
+    pub line_mode: vk::LineRasterizationModeEXT,
     /// The depth clamp range when it is not the viewport's (PA_SC_VPORT_ZMIN_0 and ZMAX_0 as f32 bits).
     pub clamp_range: Option<[u32; 2]>,
     pub stencil_test: bool,
@@ -143,7 +146,7 @@ impl State {
             line_width: state.line_width, depth_bias_enable: state.depth_bias_enable, depth_bias: state.depth_bias,
             depth_test: state.depth_test, depth_write: state.depth_write, depth_compare: state.depth_compare,
             depth_bounds_test: fixed.depth_bounds_test, depth_bounds: state.depth_bounds,
-            depth_clamp: fixed.depth_clamp, depth_clip: fixed.depth_clip, clip_negative_one: false, provoking_last: false, clamp_range: None,
+            depth_clamp: fixed.depth_clamp, depth_clip: fixed.depth_clip, clip_negative_one: false, provoking_last: false, line_mode: vk::LineRasterizationModeEXT::DEFAULT, clamp_range: None,
             stencil_test: state.stencil_test, stencil: state.stencil,
             samples: state.samples, sample_mask: fixed.sample_mask,
             alpha_to_coverage: fixed.alpha_to_coverage, alpha_to_one: fixed.alpha_to_one,
@@ -167,7 +170,7 @@ impl State {
             line_width: emission.line_width, depth_bias_enable: raster.bias_on, depth_bias: raster.bias.unwrap_or([0; 3]),
             depth_test: ds.z_test, depth_write: ds.z_write, depth_compare: raster.zop,
             depth_bounds_test: seven.depth_bounds_test, depth_bounds: seven.depth_bounds,
-            depth_clamp, depth_clip: seven.depth_clip, clip_negative_one: false, provoking_last: false, clamp_range: None,
+            depth_clamp, depth_clip: seven.depth_clip, clip_negative_one: false, provoking_last: false, line_mode: vk::LineRasterizationModeEXT::DEFAULT, clamp_range: None,
             stencil_test: ds.s_test,
             stencil: raster.stencil.map(|face| StencilFace {
                 ops: face.ops, compare_mask: face.compare_mask, write_mask: face.write_mask, reference: face.reference,
@@ -236,6 +239,13 @@ impl State {
         {
             return Err("state_feature_disabled");
         }
+        // The line rasterization modes the device offers (`VK_EXT_line_rasterization`: `bresenhamLines`, `rectangularLines`, each with
+        // the dynamic mode state): a mode it does not offer is a named stop; `DEFAULT` is always valid.
+        if (self.line_mode == vk::LineRasterizationModeEXT::BRESENHAM && !caps.line_bresenham)
+            || (self.line_mode == vk::LineRasterizationModeEXT::RECTANGULAR && !caps.line_rectangular)
+        {
+            return Err("line_rasterization_mode_unavailable");
+        }
         if shader.vertex == vk::ShaderEXT::null() || (!caps.geometry_shader && shader.geometry != vk::ShaderEXT::null()) {
             return Err("shader_stage_unavailable");
         }
@@ -297,6 +307,9 @@ impl State {
         }
         if caps.provoking_last {
             change!(provoking_last => C::Extension(S::ProvokingVertex(if self.provoking_last { vk::ProvokingVertexModeEXT::LAST_VERTEX } else { vk::ProvokingVertexModeEXT::FIRST_VERTEX })));
+        }
+        if caps.line_modes() {
+            change!(line_mode => C::Extension(S::LineRasterizationMode(self.line_mode)));
         }
         if caps.depth_clamp_control {
             change!(clamp_range => C::Extension(S::DepthClampRange(self.clamp_range)));
@@ -378,5 +391,85 @@ impl Command {
                 Self::Extension(op) => defer::shader_state(cb, f, op),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod line_mode_tests {
+    use super::*;
+    use vk::LineRasterizationModeEXT as M;
+
+    fn state(line_mode: M) -> State {
+        let face = StencilFace { ops: (vk::StencilOp::KEEP, vk::StencilOp::KEEP, vk::StencilOp::KEEP, vk::CompareOp::ALWAYS), compare_mask: 0xFF, write_mask: 0xFF, reference: 0 };
+        State {
+            viewport: Viewport([0, 0, 1f32.to_bits(), 1f32.to_bits(), 0, 1f32.to_bits()]), scissor: vk::Rect2D::default(),
+            topology: vk::PrimitiveTopology::LINE_LIST, primitive_restart: false, rasterizer_discard: false, polygon_mode: vk::PolygonMode::FILL,
+            cull: vk::CullModeFlags::NONE, front: vk::FrontFace::COUNTER_CLOCKWISE, line_width: 1f32.to_bits(), depth_bias_enable: false, depth_bias: [0; 3],
+            depth_test: false, depth_write: false, depth_compare: vk::CompareOp::ALWAYS, depth_bounds_test: false, depth_bounds: [0; 2],
+            depth_clamp: false, depth_clip: true, clip_negative_one: false, provoking_last: false, line_mode, clamp_range: None,
+            stencil_test: false, stencil: [face; 2], samples: vk::SampleCountFlags::TYPE_1, sample_mask: [!0; 2], alpha_to_coverage: false,
+            alpha_to_one: false, colors: [BlendSlot::default(); 8], color_count: 0, blend_constants: None, logic_enable: false, logic_op: None,
+        }
+    }
+
+    /// A made-up device report: `bresenham` and `rectangular` are the line modes it offers (the device module sets both only with
+    /// the extension's feature and the extended dynamic state 3 command).
+    fn caps(bresenham: bool, rectangular: bool) -> Capabilities {
+        Capabilities {
+            geometry_shader: false, depth_bounds: false, depth_clamp: false, depth_clip: true, alpha_to_one: false, logic_op: false,
+            max_indirect_count: 1, draw_indirect_first_instance: false, depth_bias_clamp: false, fill_mode_non_solid: false, wide_lines: false,
+            legacy_vertex_attributes: false, depth_range_unrestricted: false, depth_clip_control: false, provoking_last: false,
+            depth_clamp_control: false, line_bresenham: bresenham, line_rectangular: rectangular,
+        }
+    }
+
+    fn shaders() -> GraphicsShaders {
+        GraphicsShaders { vertex: <vk::ShaderEXT as ash::vk::Handle>::from_raw(1), geometry: vk::ShaderEXT::null(), fragment: vk::ShaderEXT::null() }
+    }
+
+    fn line_commands(new: &State, old: Option<&State>, caps: Capabilities) -> Vec<M> {
+        let mut found = Vec::new();
+        new.visit(old, caps, |c| {
+            if let Command::Extension(ShaderState::LineRasterizationMode(m)) = c {
+                found.push(m);
+            }
+        });
+        found
+    }
+
+    /// A mode the device offers validates; one it does not offer is a named stop; `DEFAULT` needs nothing of the device.
+    #[test]
+    fn a_line_mode_the_device_does_not_offer_is_a_named_stop() {
+        let validate = |m: M, c: Capabilities| state(m).validate(c, shaders());
+        assert_eq!(validate(M::DEFAULT, caps(false, false)), Ok(()));
+        assert_eq!(validate(M::DEFAULT, caps(true, true)), Ok(()));
+        assert_eq!(validate(M::BRESENHAM, caps(true, false)), Ok(()));
+        assert_eq!(validate(M::BRESENHAM, caps(false, true)), Err("line_rasterization_mode_unavailable"));
+        assert_eq!(validate(M::BRESENHAM, caps(false, false)), Err("line_rasterization_mode_unavailable"));
+        assert_eq!(validate(M::RECTANGULAR, caps(false, true)), Ok(()));
+        assert_eq!(validate(M::RECTANGULAR, caps(true, false)), Err("line_rasterization_mode_unavailable"));
+        assert_eq!(validate(M::RECTANGULAR, caps(false, false)), Err("line_rasterization_mode_unavailable"));
+    }
+
+    /// The mode is one dynamic command, recorded when it changes (and at the first draw of a command buffer), and none on a device
+    /// without the dynamic state: a draw whose mode does not change records nothing for it.
+    #[test]
+    fn the_line_mode_is_one_dynamic_command_when_it_changes() {
+        let on = caps(true, true);
+        let default = state(M::DEFAULT);
+        let bres = state(M::BRESENHAM);
+        assert_eq!(line_commands(&default, None, on), [M::DEFAULT]);
+        assert_eq!(line_commands(&bres, None, on), [M::BRESENHAM]);
+        assert_eq!(line_commands(&bres, Some(&default), on), [M::BRESENHAM]);
+        assert_eq!(line_commands(&default, Some(&bres), on), [M::DEFAULT]);
+        assert_eq!(line_commands(&bres, Some(&bres), on), Vec::<M>::new());
+        assert_eq!(line_commands(&state(M::RECTANGULAR), Some(&bres), on), [M::RECTANGULAR]);
+        // A device that offers neither mode has no dynamic state to set: nothing is recorded, whatever the mode.
+        assert_eq!(line_commands(&bres, None, caps(false, false)), Vec::<M>::new());
+        // Must change nothing: the other state is recorded as before (the same state twice records no command at all).
+        let calls = default.visit(Some(&default), on, |_| {});
+        assert_eq!(calls.recorded, 0);
+        let first = default.visit(None, caps(false, false), |_| {}).recorded;
+        assert_eq!(default.visit(None, on, |_| {}).recorded, first + 1);
     }
 }

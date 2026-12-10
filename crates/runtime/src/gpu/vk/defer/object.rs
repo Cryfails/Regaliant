@@ -11,6 +11,8 @@ pub(in crate::gpu) enum ShaderState {
     /// The clip volume -w <= z <= w (VK_EXT_depth_clip_control `negativeOneToOne`).
     DepthClipNegativeOneToOne(vk::Bool32),
     ProvokingVertex(vk::ProvokingVertexModeEXT),
+    /// The line rasterization mode (VK_EXT_line_rasterization with the extended dynamic state 3 command).
+    LineRasterizationMode(vk::LineRasterizationModeEXT),
     /// The depth clamp range of the draw's own (VK_EXT_depth_clamp_control, mode USER_DEFINED_RANGE): minDepthClamp, maxDepthClamp
     /// as f32 bits; `None` is the viewport's range (mode VIEWPORT_RANGE).
     DepthClampRange(Option<[u32; 2]>),
@@ -34,6 +36,7 @@ impl ShaderState {
                 Self::DepthClip(enable) => (f.cmd_set_depth_clip_enable_ext)(cb, enable),
                 Self::DepthClipNegativeOneToOne(enable) => (f.cmd_set_depth_clip_negative_one_to_one_ext)(cb, enable),
                 Self::ProvokingVertex(mode) => (f.cmd_set_provoking_vertex_mode_ext)(cb, mode),
+                Self::LineRasterizationMode(mode) => (f.cmd_set_line_rasterization_mode_ext)(cb, mode),
                 Self::DepthClampRange(range) => {
                     if let Some(set) = crate::gpu::native_pass::direct::device::set_depth_clamp_range() {
                         let r = range.map(|r| r.map(f32::from_bits));

@@ -1605,6 +1605,7 @@ pub(in crate::gpu) fn state_of_faces(regs: &Regs, t: &Targets, facts: &DsFacts, 
     let mut state = EmitState::from_facts(topology, viewport, scissor, &raster, facts, depth_clamp, &seven, emission);
     state.clip_negative_one = negative_one;
     state.provoking_last = ds::provoking_last(mode);
+    state.line_mode = ds::line_mode(ctx(regs, 0x28BDC), lines)?;
     state.clamp_range = clamp_range;
     let count = t.color_count();
     state.color_count = count as u8;

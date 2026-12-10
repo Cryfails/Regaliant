@@ -85,6 +85,9 @@ pub mod refusal {
     pub const BLEND_DUAL_OTHER_TARGET_WRITTEN: &str = "blend_dual_source_other_target_written";
     pub const DEPTH_BOUNDS_RANGE: &str = "depth_bounds_outside_unit";
     pub const LINE_WIDTH_ZERO: &str = "line_width_zero";
+    /// PA_SC_LINE_CNTL with both DX10_DIAMOND_TEST_ENA (bit 12) and PERPENDICULAR_ENDCAP_ENA (bit 11) set (`line_mode`): the diamond
+    /// test names Vulkan's Bresenham mode and the perpendicular end caps its rectangular mode, and no source defines the two together.
+    pub const LINE_MODE_COMBINED: &str = "line_state_diamond_with_perpendicular_endcap";
     pub const STREAMOUT: &str = "streamout_unsupported";
     pub const PROVOKING_LAST: &str = "provoking_vertex_last";
     pub const PERSP_CORR_OFF: &str = "perspective_correction_disabled";
@@ -786,6 +789,47 @@ pub fn depth_bounds(dctl: u32, min: u32, max: u32) -> Result<(bool, [u32; 2]), &
     }
 }
 
+/// The Vulkan line rasterization mode of a draw (`VK_EXT_line_rasterization`, `vkCmdSetLineRasterizationModeEXT`) from
+/// PA_SC_LINE_CNTL (0x28BDC): DX10_DIAMOND_TEST_ENA (bit 12) and PERPENDICULAR_ENDCAP_ENA (bit 11). Only a draw that rasterizes
+/// lines (`lines`: a line topology, or the line polygon mode) has a line mode; any other draw is `DEFAULT`, as RADV's
+/// `radv_get_line_mode` (`radv_raster_prim_is_line ? mode : VK_LINE_RASTERIZATION_MODE_DEFAULT`).
+///
+/// The sources, each read in full:
+/// * RADV `radv_emit_raster_state` programs `PA_SC_LINE_CNTL = S_028BDC_PERPENDICULAR_ENDCAP_ENA(mode == RECTANGULAR)` and nothing
+///   else ("The DX10 diamond test is unnecessary with Vulkan and it decreases line rasterization performance"): so
+///   (diamond 0, end caps 0) is what Vulkan's `DEFAULT` (and `BRESENHAM` with a driver that does not use the test) draws, and
+///   (diamond 0, end caps 1) is `RECTANGULAR`.
+/// * PAL (`GraphicsPipeline::SetupNonShaderRegisters`, `DX10_DIAMOND_TEST_ENA = dx10DiamondTestDisable ? 0 : 1`; `palPipeline.h`
+///   "Disable DX10 diamond test during line rasterization", `perpLineEndCapsEnable` "Forces the use of perpendicular line end caps as
+///   opposed to axis-aligned line end caps during line rasterization"): the field set is the Direct3D 10 diamond test.
+/// * Direct3D 10 rasterization rules (Microsoft Learn, "Line Rasterization Rules (Aliased, Without Multisampling)"): "a line covers
+///   a pixel if the line exits the pixel's diamond test area when traveling along the line from the start towards the end".
+/// * The Vulkan specification (primsrast, "Bresenham Line Segment Rasterization"): "Ideally, Vulkan uses a diamond-exit rule to
+///   determine those fragments that are produced by rasterizing a line segment", half-open (the final fragment is not drawn), and
+///   (VkLineRasterizationMode) `RECTANGULAR` lines have "two of the edges parallel to the specified line segment" and "the other two
+///   edges pass through the line endpoints and are perpendicular to the direction of the specified line segment".
+///
+/// So: (0, 0) is `DEFAULT` (the mode every draw had before this rule: no state set); (diamond 1, end caps 0) is `BRESENHAM`, the
+/// diamond-exit rule; (0, end caps 1) is `RECTANGULAR`; both set is refused by name (`LINE_MODE_COMBINED`), no source defines it. The
+/// device offers the mode or not (`Capabilities::line_bresenham`, `line_rectangular`): `emit::State::validate` refuses a draw whose
+/// mode the device does not offer by name. The other fields of the register (EXPAND_LINE_WIDTH, LAST_PIXEL, EXTRA_DX_DY_PRECISION)
+/// are `Kind::Is(0)` rows of `FIELDS`. The mode is dynamic state of the shader objects: it is in no pipeline or store key.
+///
+/// Cost (CPU, per draw): two bit tests; GPU: none beyond one `vkCmdSetLineRasterizationModeEXT` when the mode changes from the
+/// command buffer's last (`emit::State::visit`).
+pub fn line_mode(word: u32, lines: bool) -> Result<vk::LineRasterizationModeEXT, &'static str> {
+    use vk::LineRasterizationModeEXT as M;
+    if !lines {
+        return Ok(M::DEFAULT);
+    }
+    match (word & (1 << 12) != 0, word & (1 << 11) != 0) {
+        (false, false) => Ok(M::DEFAULT),
+        (true, false) => Ok(M::BRESENHAM),
+        (false, true) => Ok(M::RECTANGULAR),
+        (true, true) => Err(refusal::LINE_MODE_COMBINED),
+    }
+}
+
 /// The line width: PA_SU_LINE_CNTL.WIDTH (bits 0..15) in eighths of a pixel (RADV writes `width * 8`, `radv_emit_line_width`;
 /// radeonsi a 12.4 fixed point of half the width, the same number). Only a draw that rasterizes lines has one (line
 /// topologies, or the line polygon mode); any other draw leaves Vulkan's 1.0. A width of zero is not one Vulkan takes.
@@ -924,6 +968,9 @@ pub enum Kind {
     /// The field must hold this value (an enable or mode field of a hardware function Vulkan has no state for is 0, by the
     /// register database's field name; RADV's value for the others): any other value is refused by name.
     Is(u32),
+    /// The field is a part of the draw's Vulkan line rasterization mode, decided by `line_mode` for a draw that rasterizes lines
+    /// (PA_SC_LINE_CNTL.PERPENDICULAR_ENDCAP_ENA and DX10_DIAMOND_TEST_ENA): `raster_registers` does not read it.
+    Mode,
 }
 
 /// One field of a raster state register the engine takes a decision on: `count` instances `stride` bytes apart from `addr`.
@@ -1193,8 +1240,8 @@ pub static FIELDS: &[Field] = &[
     // PA_SC_LINE_CNTL
     f!(Kind::Is(0), Need::Lines, "ctx-0897", "PA_SC_LINE_CNTL.EXPAND_LINE_WIDTH", 0x28BDC, 1, 0x0, 9, 1),
     f!(Kind::Is(0), Need::Lines, "ctx-0898", "PA_SC_LINE_CNTL.LAST_PIXEL", 0x28BDC, 1, 0x0, 10, 1),
-    f!(Kind::Is(0), Need::Lines, "ctx-0899", "PA_SC_LINE_CNTL.PERPENDICULAR_ENDCAP_ENA", 0x28BDC, 1, 0x0, 11, 1),
-    f!(Kind::Is(0), Need::Lines, "ctx-0900", "PA_SC_LINE_CNTL.DX10_DIAMOND_TEST_ENA", 0x28BDC, 1, 0x0, 12, 1),
+    f!(Kind::Mode, Need::Lines, "ctx-0899", "PA_SC_LINE_CNTL.PERPENDICULAR_ENDCAP_ENA", 0x28BDC, 1, 0x0, 11, 1),
+    f!(Kind::Mode, Need::Lines, "ctx-0900", "PA_SC_LINE_CNTL.DX10_DIAMOND_TEST_ENA", 0x28BDC, 1, 0x0, 12, 1),
     f!(Kind::Is(0), Need::Lines, "ctx-0901", "PA_SC_LINE_CNTL.EXTRA_DX_DY_PRECISION", 0x28BDC, 1, 0x0, 13, 1),
     // PA_SC_AA_CONFIG
     f!(Kind::Gated, Need::Always, "ctx-0903", "PA_SC_AA_CONFIG.AA_MASK_CENTROID_DTMN", 0x28BE0, 1, 0x0, 4, 1),
@@ -2045,7 +2092,7 @@ mod tests {
     fn raster_table_free_and_gated_fields_change_nothing() {
         let mut tried = 0;
         for f in FIELDS {
-            if matches!(f.kind, Kind::Is(_)) {
+            if matches!(f.kind, Kind::Is(_) | Kind::Mode) {
                 continue;
             }
             for i in 0..f.count {
@@ -2440,13 +2487,74 @@ mod tests {
             }
         }
         assert!(checked > 200, "{checked}");
-        bad.sort();
-        bad.dedup();
-        // The one known refusing default (reported, not decided): Mesa's `gfx103_emulate_clear_state` writes PA_SC_LINE_CNTL 0x1000 (DX10_DIAMOND_TEST_ENA 1),
-        // which a queue's start state and a CLEAR_STATE hold for a register the game never wrote; the rule below refuses 1 for a line draw (Need::Lines) and no
-        // source we hold says what value 1 draws as in Vulkan's line rasterization. A line draw refuses by `raster_state:` and the field's name until the game
-        // writes the register (a value no source defines stays a named refusal). A new entry here fails the test.
-        assert_eq!(bad, ["PA_SC_LINE_CNTL.DX10_DIAMOND_TEST_ENA [0x28bdc] = 0x1, must be 0x0"]);
+        // No exception: every console default meets its rule (the PA_SC_LINE_CNTL default 0x1000 sets DX10_DIAMOND_TEST_ENA, which is
+        // the Vulkan Bresenham line mode by `line_mode`, not a refusal).
+        assert!(bad.is_empty(), "{bad:?}");
+    }
+
+    /// PA_SC_LINE_CNTL.DX10_DIAMOND_TEST_ENA and PERPENDICULAR_ENDCAP_ENA (rows ctx-0900 and ctx-0899): every combination of the two fields
+    /// maps to the Vulkan line mode `line_mode` documents, in every state of the other bits of the word; a draw without lines has the
+    /// default mode whatever the register holds.
+    #[test]
+    fn the_line_cntl_fields_map_to_the_vulkan_line_rasterization_mode() {
+        use vk::LineRasterizationModeEXT as M;
+        // (diamond, end caps) -> mode: (0, 0) is DEFAULT (RADV writes 0 for DEFAULT), (1, 0) the diamond-exit Bresenham mode,
+        // (0, 1) RECTANGULAR (RADV: PERPENDICULAR_ENDCAP_ENA = RECTANGULAR); both is a named refusal.
+        let rows = [
+            (0, 0, Ok(M::DEFAULT)),
+            (1, 0, Ok(M::BRESENHAM)),
+            (0, 1, Ok(M::RECTANGULAR)),
+            (1, 1, Err(refusal::LINE_MODE_COMBINED)),
+        ];
+        // The other fields of the register (EXPAND_LINE_WIDTH 9, LAST_PIXEL 10, EXTRA_DX_DY_PRECISION 13) and the unnamed bits do not
+        // change the mode (the `Kind::Is(0)` rows refuse them separately, in `raster_registers`).
+        let others = [0u32, 1 << 9, 1 << 10, 1 << 13, 0xFFFF_E1FF, 0xFFFF_0000, 0x1FF];
+        for (diamond, endcap, want) in rows {
+            for other in others {
+                let word = other & !(3 << 11) | (diamond << 12) | (endcap << 11);
+                assert_eq!(line_mode(word, true), want, "{word:#x}");
+                assert_eq!(line_mode(word, false), Ok(M::DEFAULT), "{word:#x} without lines");
+            }
+        }
+        // Rows ctx-0899 and ctx-0900 are the mode's fields: not read by `raster_registers` whatever they hold, the neighbours still are.
+        for row in ["ctx-0899", "ctx-0900"] {
+            let f = FIELDS.iter().find(|f| f.row == row).unwrap();
+            assert!(matches!(f.kind, Kind::Mode) && f.when == Need::Lines && f.addr == 0x28BDC, "{row}");
+            for v in 0..2 {
+                let mut r = raster_baseline();
+                put(&mut r, f, 0, v);
+                assert_eq!(raster_registers(&r, true, true), Ok(()), "{row} = {v}");
+            }
+        }
+        for row in ["ctx-0897", "ctx-0898", "ctx-0901"] {
+            let f = FIELDS.iter().find(|f| f.row == row).unwrap();
+            let mut r = raster_baseline();
+            put(&mut r, f, 0, 1);
+            assert_eq!(raster_registers(&r, true, false), Err(f.refusal), "{row}");
+        }
+    }
+
+    /// The console's queue-start line state (PA_SC_LINE_CNTL 0x1000, DX10_DIAMOND_TEST_ENA 1): a line draw that never writes the register
+    /// is the Bresenham mode, and a triangle draw is the default mode; the raster rules accept it for a line draw.
+    #[test]
+    fn a_line_draw_that_never_writes_pa_sc_line_cntl_takes_the_console_default_line_mode() {
+        use vk::LineRasterizationModeEXT as M;
+        for (state, r) in production_states() {
+            let i = (0x28BDC - 0x28000) / 4;
+            if !r.proven(Space::Ctx, i) {
+                continue;
+            }
+            let word = r.get(Space::Ctx, i);
+            assert_eq!(line_mode(word, true), Ok(if word & (1 << 12) != 0 { M::BRESENHAM } else { M::DEFAULT }), "{state} {word:#x}");
+            assert_eq!(line_mode(word, false), Ok(M::DEFAULT), "{state}");
+            assert!(word == 0x1000 || word == 0, "{state} {word:#x}");
+        }
+        let fresh = Regs::fresh();
+        assert_eq!(fresh.get(Space::Ctx, (0x28BDC - 0x28000) / 4), 0x1000);
+        // The register's other fields at their console value (zero): the line draw is not refused by `raster_registers`.
+        let mut r = raster_baseline();
+        set(&mut r, 0x28BDC, 0x1000);
+        assert_eq!(raster_registers(&r, true, false), Ok(()));
     }
 
     /// The rules that are functions of a register's value (`assembly`, `points`, `line_width`, `sample_mask`, `alpha_to_coverage`, `logic_op`,

@@ -789,6 +789,9 @@ pub struct ComputeObject {
     /// The dyn_buffers variant (`Spec::addresses`, with `bindless`): the program reads its buffers through device addresses the
     /// SGPR block holds (the address block), so none is a descriptor of its own set.
     pub addresses: bool,
+    /// The program was translated with the LOD feedback of the fixed layout (`Spec::lod_stats`, `lodfeed`): its explicit-LOD samples of a counted
+    /// T# add to the frame's feedback buffer, whose address and the counted images' info words the dispatch writes into its SGPR block.
+    pub lod_stats: bool,
     pub local_size: [u32; 3],
 }
 
@@ -1256,6 +1259,15 @@ pub trait CsGpu {
     /// the game's own waits.
     fn lod_point(&self) -> Option<(usize, u64)> {
         None
+    }
+    /// The LOD feedback's device side for a dispatch of a program stored with it (`lodfeed::ComputeLod`): the feedback buffer's address (0:
+    /// none) and whether the device offers the feedback to a compute stage. Asked only by a dispatch of such a program.
+    fn lod_feed(&self) -> (u64, bool) {
+        (super::lodfeed::feed_address(), super::lodfeed::device_offer().of(rdna::translate::Stage::Compute))
+    }
+    /// A taint of the interval the next LOD_STATS packet reports (`lodfeed::taint_at`), for the dispatch at `at` (`lod_point`).
+    fn lod_note(&self, why: &'static str, at: Option<(usize, u64)>) {
+        super::lodfeed::taint_at(why, at);
     }
     /// Called once per dispatch before anything of it is recorded (before the first command buffer use): a ring that must
     /// wait for earlier work to be done before it reuses a region does that here, since a wait must not sit between a
@@ -1782,6 +1794,9 @@ pub struct Analysed {
     pub mimg: std::collections::BTreeMap<usize, rdna::translate::MimgFacts>,
     /// The plain image resources that take the class of their bound T# (`rdna::translate::class_agnostic_images`), ascending.
     pub class_agnostic: Vec<usize>,
+    /// What the program's sampling instructions do with each plan resource, for the LOD feedback (`lodfeed::forms_by_resource`): one entry per
+    /// resource, made once for the program.
+    pub lod_forms: Vec<super::lodfeed::ResForm>,
 }
 
 /// The most jobs of one command (one for each of its resources and loads).
@@ -1912,7 +1927,8 @@ impl SeamCompute {
             let fmt = rdna::translate::fmtplan::format_plan(&insts, &plan, false);
             let mimg = rdna::translate::mimg_facts(&insts, &plan);
             let class_agnostic = rdna::translate::class_agnostic_images(&insts, &plan);
-            return Ok(Arc::new(Analysed { plan, image_uses, fetches, order_matters, fill, copy, unbounded_store, store_levels, stores, fmt, mimg, class_agnostic }));
+            let lod_forms = super::lodfeed::forms_by_resource(&insts, &plan, rdna::translate::Stage::Compute);
+            return Ok(Arc::new(Analysed { plan, image_uses, fetches, order_matters, fill, copy, unbounded_store, store_levels, stores, fmt, mimg, class_agnostic, lod_forms }));
         }
         Err(if read_any { refusal::PGM_HASH_DIFFERS } else { refusal::PGM_UNREADABLE })
     }
@@ -2214,6 +2230,11 @@ impl SeamCompute {
             return Err(Why::new(refusal::PLAN_DIFFERS_STORE));
         }
         let bindless = prog.object.bindless;
+        // The LOD feedback (`lodfeed`): a program stored with it counts the explicit-LOD samples of the counted T# it reads, into the frame's
+        // feedback buffer; one stored without it is named for each counted T# (`FORM_NOT_FIXED`). Nothing more for a program of neither.
+        let lod_feed = if prog.object.lod_stats && bindless { Some(self.gpu.lod_feed()) } else { None };
+        let lod = super::lodfeed::ComputeLod::of(lod_feed.is_some(), lod_feed.map_or(0, |f| f.0), lod_feed.is_some_and(|f| f.1), at.queue == crate::gpu::GFX);
+        let lod_at = self.gpu.lod_point();
         let has_table = plan.resources.iter().any(|r| r.kind == ResKind::ImageTable);
         if has_table && (!bindless || cx.ring == 0) {
             return Err(Why::new(if bindless { refusal::RING_UNAVAILABLE } else { refusal::IMAGE_TABLE }));
@@ -2239,8 +2260,11 @@ impl SeamCompute {
         let guest = Guest { arena: cx.io.arena, stale: &self.stale, unrun: cx.unrun.book(), blanket: true, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax };
 
         // The SGPR block: user data, scalar loads the CPU resolves, resource info, the program's address.
-        let mut block = vec![0u32; (block_dwords as usize).next_multiple_of(4).max(tr::SGPR_DATA_USER as usize)];
+        let mut block = vec![0u32; (block_dwords as usize + lod.block_extra()).next_multiple_of(4).max(tr::SGPR_DATA_USER as usize)];
         block[..user.len()].copy_from_slice(&user);
+        if lod.translated {
+            super::lodfeed::put_compute_feed(&mut block, plan, lod.feed(lod_feed.map_or(0, |f| f.0)));
+        }
         // A program that reads its buffers by address has the zero page's address in the address block's header (an engine
         // buffer: reads outside a range land there).
         let zero_page = if addressed {
@@ -2341,6 +2365,14 @@ impl SeamCompute {
                     return Err(Why::at(refusal::DESC_GPU_WRITTEN_TABLE_STORE, first));
                 }
                 device_ranged |= res.written;
+                {
+                    let form = analysed.lod_forms.get(i).copied().unwrap_or_default();
+                    match res.kind {
+                        ResKind::Image | ResKind::ImageTable => super::lodfeed::compute_gpu_resolved(false, &form, &lod, &mut |why| self.gpu.lod_note(why, lod_at)),
+                        ResKind::Sampler => super::lodfeed::compute_gpu_resolved(true, &form, &lod, &mut |why| self.gpu.lod_note(why, lod_at)),
+                        _ => {}
+                    }
+                }
                 match res.kind {
                     ResKind::Buffer => {
                         // The fixed layout reads every buffer by address (`Spec::addresses`).
@@ -2584,7 +2616,11 @@ impl SeamCompute {
                 }
                 ResKind::Image => {
                     let t = Tsharp::decode(&w);
-                    super::lodfeed::taint_compute_image(&t, self.gpu.lod_point());
+                    let lod_form = analysed.lod_forms.get(i).copied().unwrap_or_default();
+                    let info = super::lodfeed::compute_image_info(&t, &lod_form, &lod, &mut |why| self.gpu.lod_note(why, lod_at));
+                    if info != 0 {
+                        block[ri + tr::RES_INFO_DWORDS as usize * i] = info;
+                    }
                     // The store builds its image specs by this rule (`image_spec`): the T#'s own type and format.
                     let want = image_spec(&t).map_err(|n| Why::named(refusal::SPEC_DIFFERS, n, t.base))?;
                     let mut uses = analysed.image_uses.get(i).copied().unwrap_or_default();
@@ -2649,6 +2685,9 @@ impl SeamCompute {
                 }
                 ResKind::Sampler => {
                     let s = [w[0], w[1], w[2], w[3]];
+                    if let Some(words) = super::lodfeed::compute_sampler_info(&s, &analysed.lod_forms.get(i).copied().unwrap_or_default(), &lod) {
+                        block[ri + tr::RES_INFO_DWORDS as usize * i..][..4].copy_from_slice(&words);
+                    }
                     let sampler = if stand_binding == Some("compare_sampler") {
                         // The S# bound as a comparing sampler (Vulkan `compareEnable`), the form the shader declares for the slot.
                         cx.images.sampler_compare_stand_in(&s)
@@ -2668,6 +2707,7 @@ impl SeamCompute {
                             if !bindless {
                                 return Err(Why::at(super::resolve::refusal::NOT_BINDLESS, at.packet));
                             }
+                            super::lodfeed::compute_gpu_resolved(false, &analysed.lod_forms.get(i).copied().unwrap_or_default(), &lod, &mut |why| self.gpu.lod_note(why, lod_at));
                             jobs.extend(table_jobs(plan, i, slot.binding, slot.spec, table_rows(&mut block, plan, i, entries.len()), entries));
                             continue;
                         }
@@ -2675,6 +2715,8 @@ impl SeamCompute {
                     let uses = super::issue::seam::ImageUses { reach: dispatch_reach(analysed.fetches.get(i), plan, |p| match guest.chain_prov(p, &user, code_base) { Ok(Val::Known(x)) => Some(x), _ => None }), ..analysed.image_uses.get(i).copied().unwrap_or_default() };
                     let mut entries = Vec::new();
                     let mut failed: Vec<(u32, String, u64)> = Vec::new();
+                    let table_form = analysed.lod_forms.get(i).copied().unwrap_or_default();
+                    let table_lod_at = tr::lod_info_offset(plan) as usize + tr::IMAGE_TABLE_LEN as usize * tr::table_slot(plan, i) as usize;
                     for (k, entry) in read.iter().enumerate() {
                         let k = k as u32;
                         let Some(t) = entry else {
@@ -2682,7 +2724,11 @@ impl SeamCompute {
                             failed.push((k, why.to_string(), 0));
                             continue;
                         };
-                        super::lodfeed::taint_compute_image(t, self.gpu.lod_point());
+                        if let Some(info) = super::lodfeed::compute_table_entry(t, k as usize, &table_form, &lod, &mut |why| self.gpu.lod_note(why, lod_at)) {
+                            if info != 0 {
+                                block[table_lod_at + k as usize] = info;
+                            }
+                        }
                         // An entry that is not the stored program's kind of view is never bound as another kind.
                         let bound_as = match image_spec(t) {
                             Ok(spec) if spec_fits(slot.spec, spec) => match super::draw::table_entry_unproven(&cx.unrun, &*cx.images, &t.raw, uses.reach) {

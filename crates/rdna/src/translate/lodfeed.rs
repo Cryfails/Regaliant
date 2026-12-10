@@ -115,6 +115,10 @@ pub mod name {
     pub const SSHARP_GPU_RESOLVED: &str = "lod_stats_ssharp_gpu_resolved";
     /// A stage that binds a counted T# was translated without the fixed layout's feedback (a stage of another form).
     pub const FORM_NOT_FIXED: &str = "lod_stats_form_not_fixed";
+    /// A counted T# read by a handled form of a dispatch on a queue that is not the graphics queue: PAL defines GET_LOD_STATS only for the
+    /// graphics engine (`gfx9_plus_merged_f32_me_pm4_packets.h`; the compute engine's header has no such packet), and no source orders the
+    /// counting of an asynchronous queue's dispatch against it, so the interval is named, never counted as exact.
+    pub const OTHER_QUEUE: &str = "lod_stats_other_queue_unordered";
     /// The device does not offer what the feedback needs (`LodOffer`).
     pub const SUBGROUP_NOT_OFFERED: &str = "lod_stats_subgroup_not_offered";
     /// The packet's interval, reset count, force bit or report bit is not one the source gives a meaning.
@@ -894,6 +898,58 @@ mod tests {
             let off = bindless_translation(form, stage, false).unwrap();
             assert_eq!(on.spirv, off.spirv, "{form}");
         }
+    }
+
+    /// A compute stage: every explicit-LOD form a dispatch of a counted T# can name records its bank (an atomic minimum) and its lane count (a subgroup
+    /// reduction and an atomic add), through the same feedback buffer and the same arithmetic a pixel stage has (Vulkan "LOD Operation" and "Image
+    /// Level(s) Selection" do not depend on the stage for an explicit level), with no helper invocation test (a compute invocation has none).
+    #[test]
+    fn a_compute_stage_records_the_bank_and_the_lane_count_of_every_explicit_lod_form() {
+        for form in ["image_sample_l", "image_sample_lz", "image_sample_l_o", "image_sample_lz_o"] {
+            let off = match bindless_translation(form, Stage::Compute, false) {
+                Ok(o) => o,
+                Err(e) => {
+                    // (A form the translation itself refuses has no feedback to add: the offset forms are asked, the plain ones must translate.)
+                    assert!(form.ends_with("_o"), "{form}: {e}");
+                    continue;
+                }
+            };
+            let on = bindless_translation(form, Stage::Compute, true).unwrap_or_else(|e| panic!("{form}: {e}"));
+            let (m_on, m_off) = (ops_of(&on), ops_of(&off));
+            assert_eq!(count(&m_on, Op::ImageQueryLod), 0, "{form}: the level is the instruction's own, not a query");
+            assert!(count(&m_on, Op::AtomicUMin) >= 1 && count(&m_on, Op::AtomicIAdd) >= 1, "{form}: the bank's finest level and its count");
+            assert!(count(&m_on, Op::GroupNonUniformUMin) >= 1 && count(&m_on, Op::GroupNonUniformIAdd) >= 1, "{form}: the lanes of a subgroup add once");
+            assert!(count(&m_on, Op::FOrdEqual) > count(&m_off, Op::FOrdEqual), "{form}: the nearest tie test");
+            assert_eq!(atomics(&m_off), 0, "{form}: a translation without the feedback has no atomic");
+            assert!(!m_on.annotations.iter().any(|i| i.operands.iter().any(|o| matches!(o, Operand::BuiltIn(BuiltIn::HelperInvocation)))), "{form}: no helper invocation in a compute stage");
+            // The fixed layout carries no binding for the feedback and no other binding: the buffer is reached by the address in the stage's data.
+            assert!(!on.bindings.iter().any(|b| b.kind == BindingKind::LodStats));
+            assert_eq!(on.bindings.len(), off.bindings.len(), "{form}");
+        }
+    }
+
+    /// The forms of a compute stage no rule counts (an implicit level without derivatives, a bias, a gradient, a depth comparison, a gather, a plain or
+    /// mip load) are the translation of a spec with the feedback off, byte for byte: the dispatch names a counted T# they read (`lod_form`).
+    #[test]
+    fn the_compute_forms_no_rule_counts_are_the_translation_without_the_feedback() {
+        for form in ["image_sample", "image_sample_b", "image_sample_d", "image_sample_c", "image_sample_c_l", "image_sample_cl", "image_gather4", "image_load", "image_load_mip"] {
+            match (bindless_translation(form, Stage::Compute, true), bindless_translation(form, Stage::Compute, false)) {
+                (Ok(on), Ok(off)) => assert_eq!(on.spirv, off.spirv, "{form}"),
+                // (A form the translation refuses refuses the same with the feedback on.)
+                (Err(on), Err(off)) => assert_eq!(on, off, "{form}"),
+                (on, off) => panic!("{form}: {:?} / {:?}", on.err(), off.err()),
+            }
+            assert!(matches!(lod_form(form, Stage::Compute, false), LodForm::Refused(_)), "{form}");
+        }
+    }
+
+    #[test]
+    fn a_compute_stage_has_its_feed_address_after_the_unused_clip_dword() {
+        let words = program("image_sample_l");
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 24, 0);
+        // A compute stage has no clip control or presence word: the dword is unused and the address follows it, as in a pixel or vertex stage.
+        assert_eq!(lod_feed_offset(&plan), sgpr_data_dwords_bindless(&plan) + 1);
     }
 
     #[test]

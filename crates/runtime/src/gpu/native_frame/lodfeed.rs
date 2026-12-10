@@ -549,12 +549,121 @@ pub fn tsharp_info(t: &Tsharp, form: &ResForm, stage: StageLod) -> (u32, Option<
     (info, None)
 }
 
-/// A counted T# bound to a dispatch: the stored compute programs are the frozen set (`direct::store::compute::native_spec`), translated without the
-/// feedback, so what such a dispatch samples is not counted. Named (`FORM_NOT_FIXED`), never counted as nothing: the interval is tainted.
+/// A counted T# bound to a dispatch of a program stored without the feedback (the base set `direct::store::compute::native_spec`; `lower_with` adds the
+/// feedback where the code and the device have it, `compute_image_info`): what such a dispatch samples is not counted. Named (`FORM_NOT_FIXED`),
+/// never counted as nothing: the interval is tainted.
 /// `at`: the dispatch's queue slot and the batch value it completes at when it is not in the packet's own stream order (`CsGpu::lod_point`).
 pub fn taint_compute_image(t: &Tsharp, at: Option<(usize, u64)>) {
     if lod_counter(&t.raw).is_some() {
         taint_at(name::FORM_NOT_FIXED, at);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// A compute dispatch
+// ---------------------------------------------------------------------------------------------------------------------------------
+
+/// How a compute dispatch stands to the feedback: the stored program was translated with it (`Spec::lod_stats`, from the code and the device
+/// offer when the store was made, `lower_with`), the device offers it to a compute stage now, the feedback buffer's address (0: none), and
+/// whether the dispatch is on the graphics queue (the queue of the LOD_STATS packet: PAL defines the packet only for the graphics engine).
+///
+/// Per dispatch: nothing for a program stored without the feedback. With it: the address (two dwords of the SGPR block), one info word for
+/// each counted T# a handled form reads, and the sampler words of each S# a chain form reads. Per sample in the shader: as a pixel stage's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ComputeLod {
+    pub translated: bool,
+    pub stage: StageLod,
+    pub gfx: bool,
+}
+
+impl ComputeLod {
+    /// `translated`: the stored program carries the feedback; `feed`: the feedback buffer's address; `offered`: the device offers it to a
+    /// compute stage (`device_offer().of(Stage::Compute)`); `gfx`: the dispatch is of the graphics queue.
+    pub fn of(translated: bool, feed: u64, offered: bool, gfx: bool) -> ComputeLod {
+        let stage = if !translated || !offered { StageLod::Off { offered } } else { StageLod::of(true, feed, true) };
+        ComputeLod { translated, stage, gfx }
+    }
+
+    /// The feedback buffer's address the dispatch's SGPR block holds (0: the translated sample counts nothing).
+    pub fn feed(&self, feed: u64) -> u64 {
+        if self.stage == StageLod::On { feed } else { 0 }
+    }
+
+    /// Dwords the SGPR block has beyond the fixed layout's for the feedback address: the dword after the stage's clip control or presence
+    /// word (a compute stage has none) and the address's two dwords (`lf`'s `lod_feed_offset`).
+    pub fn block_extra(&self) -> usize {
+        if self.translated { 2 } else { 0 }
+    }
+}
+
+/// Writes the feedback buffer's address into a compute dispatch's SGPR block (`rdna::translate::lod_feed_offset`: the same place a pixel or
+/// vertex stage has it). The block must hold [`ComputeLod::block_extra`] more dwords than the fixed layout.
+pub fn put_compute_feed(block: &mut [u32], plan: &rdna::analysis::Plan, feed: u64) {
+    let at = rdna::translate::lod_feed_offset(plan) as usize;
+    block[at] = feed as u32;
+    block[at + 1] = (feed >> 32) as u32;
+}
+
+/// What a counted T# bound to a dispatch gives the dispatch's block: its info word (0: not counted by this dispatch's shader), and the taint noted
+/// through `note` for the interval the next LOD_STATS packet reports.
+///
+/// * a program stored without the feedback: [`name::FORM_NOT_FIXED`] for every counted T# (as before: what it samples is not counted);
+/// * a program with it: [`tsharp_info`], the rule a draw's stage has (a refused form, a base level, 16 levels, a fractional view minimum
+///   LOD by chain forms are named; a handled form is counted, its info word is the result);
+/// * the dispatch is on a queue that is not the graphics queue: [`name::OTHER_QUEUE`] too (no source orders it against the packet).
+///
+/// A T# that does not count (word 5 bit 25 clear) costs one bit test.
+pub fn compute_image_info(t: &Tsharp, form: &ResForm, lod: &ComputeLod, note: &mut dyn FnMut(&'static str)) -> u32 {
+    if lod_counter(&t.raw).is_none() {
+        return 0;
+    }
+    if !lod.translated {
+        note(name::FORM_NOT_FIXED);
+        return 0;
+    }
+    let (info, why) = tsharp_info(t, form, lod.stage);
+    if let Some(why) = why {
+        note(why);
+    } else if form.handled && !lod.gfx {
+        note(name::OTHER_QUEUE);
+    }
+    if form.handled && lod.stage == StageLod::On { info } else { 0 }
+}
+
+/// The entry `k` of an image table of a dispatch: its info word to put at `lod_info_offset + IMAGE_TABLE_LEN * table_slot + k` (Some, the first
+/// `IMAGE_TABLE_LEN` entries), or the taint of an entry past them (a counted one has no info word of its own: [`name::TABLE_OVERFLOW`]).
+pub fn compute_table_entry(t: &Tsharp, k: usize, form: &ResForm, lod: &ComputeLod, note: &mut dyn FnMut(&'static str)) -> Option<u32> {
+    if k < rdna::translate::IMAGE_TABLE_LEN as usize {
+        return Some(compute_image_info(t, form, lod, note));
+    }
+    if lod_counter(&t.raw).is_some() {
+        note(if lod.translated { name::TABLE_OVERFLOW } else { name::FORM_NOT_FIXED });
+    }
+    None
+}
+
+/// The sampler info of an S# a dispatch's chain form reads (`sampler_words`), for the info block of its sampler resource: only a program with the
+/// feedback that the device runs with its buffer asks for it (one hash lookup of a distinct S#, kept).
+pub fn compute_sampler_info(s: &[u32; 4], form: &ResForm, lod: &ComputeLod) -> Option<[u32; 4]> {
+    if lod.stage != StageLod::On || !form.chain {
+        return None;
+    }
+    sampler_words(s)
+}
+
+/// An image or a sampler the device resolves (a shader of the frame wrote its T# or S#): whether it counts, and with what sampler, is not known
+/// on the CPU. Named for a program with the feedback when a form that counts or refuses reads it (as `put_lod_stage` does for a draw); a
+/// program without it keeps what it had (nothing).
+pub fn compute_gpu_resolved(sampler: bool, form: &ResForm, lod: &ComputeLod, note: &mut dyn FnMut(&'static str)) {
+    if !lod.translated {
+        return;
+    }
+    if sampler {
+        if form.chain {
+            note(name::SSHARP_GPU_RESOLVED);
+        }
+    } else if form.handled || form.refused.is_some() {
+        note(if matches!(lod.stage, StageLod::Off { .. }) { name::SUBGROUP_NOT_OFFERED } else { name::TSHARP_GPU_RESOLVED });
     }
 }
 
@@ -1059,5 +1168,160 @@ mod tests {
             assert_eq!(lod_counter(&[0, 0, 0, 0, 0, 0xFFFF_FFFF, bank | 0xFFFF_FF00, 0]), Some(bank as u8));
             assert_eq!(lod_counter(&[0, 0, 0, 0, 0, 1 << 25 | 0x0100_0001, bank | 1 << 8, 0xFFFF_FFFF]), Some(bank as u8));
         }
+    }
+
+    // -----------------------------------------------------------------------------------------------------------------------------
+    // A compute dispatch (`ComputeLod`, `compute_image_info`, `compute_table_entry`, `compute_gpu_resolved`)
+    // -----------------------------------------------------------------------------------------------------------------------------
+
+    /// The standing of a dispatch of a program stored with the feedback (`translated`), the device's buffer and offer, on the graphics queue or not.
+    fn lod(translated: bool, feed: u64, offered: bool, gfx: bool) -> ComputeLod {
+        ComputeLod::of(translated, feed, offered, gfx)
+    }
+
+    /// `compute_image_info`'s answer and the names it noted.
+    fn info_of(t: &Tsharp, form: &ResForm, l: &ComputeLod) -> (u32, Vec<&'static str>) {
+        let mut noted = Vec::new();
+        let info = compute_image_info(t, form, l, &mut |w| noted.push(w));
+        (info, noted)
+    }
+
+    #[test]
+    fn a_compute_dispatch_s_standing_follows_its_program_the_buffer_and_the_device() {
+        let on = lod(true, 0x7000, true, true);
+        assert_eq!(on.stage, StageLod::On);
+        assert_eq!((on.feed(0x7000), on.block_extra()), (0x7000, 2));
+        // Stored with the feedback, but the engine made no buffer: translated, counts nothing (the shader sees no address).
+        let nofeed = lod(true, 0, true, true);
+        assert_eq!((nofeed.stage, nofeed.feed(0), nofeed.block_extra()), (StageLod::NoFeed, 0, 2));
+        // Stored with it, the device does not offer it (a store of another device): no address, named by what the device lacks.
+        let nodev = lod(true, 0x7000, false, true);
+        assert_eq!((nodev.stage, nodev.feed(0x7000)), (StageLod::Off { offered: false }, 0));
+        // Stored without it: nothing changes (no extra dword, no address).
+        let plain = lod(false, 0x7000, true, true);
+        assert_eq!((plain.stage, plain.feed(0x7000), plain.block_extra()), (StageLod::Off { offered: true }, 0, 0));
+    }
+
+    #[test]
+    fn the_feed_address_goes_where_a_stage_of_the_fixed_layout_has_it() {
+        let code = program("image_sample_l");
+        let plan = rdna::analysis::analyze(&code, 24, 0);
+        let at = rdna::translate::lod_feed_offset(&plan) as usize;
+        assert_eq!(at as u32, rdna::translate::sgpr_data_dwords_bindless(&plan) + 1);
+        let mut block = vec![0u32; at + 2];
+        put_compute_feed(&mut block, &plan, 0x1234_5678_9ABC_DEF0);
+        assert_eq!((block[at], block[at + 1]), (0x9ABC_DEF0, 0x1234_5678));
+        assert!(block[..at].iter().all(|w| *w == 0), "nothing before the address is touched");
+    }
+
+    #[test]
+    fn a_counted_t_sharp_of_a_dispatch_is_counted_where_its_form_is_sourced_and_named_where_it_is_not() {
+        let on = 1 << 25;
+        let handled = ResForm { handled: true, chain: false, refused: None };
+        let chain = ResForm { handled: true, chain: true, refused: None };
+        let gfx = lod(true, 0x7000, true, true);
+        // Not counted: nothing, whatever the form says, in every standing.
+        for l in [gfx, lod(true, 0, true, true), lod(true, 0x7000, false, true), lod(false, 0x7000, true, true), lod(true, 0x7000, true, false)] {
+            assert_eq!(info_of(&t(0, 5, 3, 0, 0), &ResForm { refused: Some(name::GRADIENT), ..handled }, &l), (0, vec![]));
+        }
+        // Counted, read by an explicit-LOD (or lz) sample, on the graphics queue: its info word, no taint. Every bank 0..=255.
+        for bank in [0u32, 1, 7, 127, 128, 254, 255] {
+            let (info, noted) = info_of(&t(on, bank, 0, 5, 0x180), &handled, &gfx);
+            assert_eq!((info, noted), (lf::info_word(bank, 6, 0x180), vec![]), "bank {bank}");
+        }
+        // Every level count the field holds (1 to 15), and the view's minimum LOD without a fraction.
+        for last in 0..=14u32 {
+            assert_eq!(info_of(&t(on, 1, 0, last, 0x100), &chain, &gfx), (lf::info_word(1, last + 1, 0x100), vec![]));
+        }
+        // What no source gives a meaning stays named: a base level, 16 levels, a fractional view minimum read by a chain form.
+        assert_eq!(info_of(&t(on, 1, 2, 5, 0), &handled, &gfx), (0, vec![name::BASE_LEVEL]));
+        assert_eq!(info_of(&t(on, 1, 0, 15, 0), &handled, &gfx), (0, vec![name::LEVEL_15]));
+        assert_eq!(info_of(&t(on, 1, 0, 5, 0x80), &chain, &gfx).1, vec![name::VIEW_MIN_LOD_FRACTION]);
+        assert_eq!(info_of(&t(on, 1, 0, 5, 0x80), &handled, &gfx).1, Vec::<&str>::new(), "a plain form reads no view minimum");
+        // Every form no rule counts is named by its own refusal (the instruction forms of a compute stage, `lf::lod_form`), and still tainted
+        // when a handled form reads the same T#.
+        for why in [name::GRADIENT, name::GATHER, name::COMPARE, name::MSAA, name::GET_LOD, name::LOAD, name::STORE, name::ATOMIC, name::LOD_CLAMP, name::IMPLICIT_OUTSIDE_PIXEL] {
+            let refused = ResForm { handled: false, chain: false, refused: Some(why) };
+            assert_eq!(info_of(&t(on, 1, 0, 5, 0), &refused, &gfx), (0, vec![why]), "{why}");
+            let both = ResForm { handled: true, chain: false, refused: Some(why) };
+            assert_eq!(info_of(&t(on, 1, 0, 5, 0), &both, &gfx).1, vec![why], "{why}");
+        }
+        // A counted T# no instruction of the program samples in a known form is no taint (as for a draw), and no info word.
+        assert_eq!(info_of(&t(on, 1, 0, 5, 0), &ResForm::default(), &gfx), (0, vec![]));
+        // The device does not offer it, or the engine has no buffer: named, nothing counted.
+        assert_eq!(info_of(&t(on, 1, 0, 5, 0), &handled, &lod(true, 0x7000, false, true)), (0, vec![name::SUBGROUP_NOT_OFFERED]));
+        assert_eq!(info_of(&t(on, 1, 0, 5, 0), &handled, &lod(true, 0, true, true)), (0, vec![name::UNAVAILABLE]));
+        // A queue that is not the graphics queue: counted, and named (no source orders it against the packet).
+        assert_eq!(info_of(&t(on, 1, 0, 5, 0), &handled, &lod(true, 0x7000, true, false)), (lf::info_word(1, 6, 0), vec![name::OTHER_QUEUE]));
+    }
+
+    #[test]
+    fn a_program_stored_without_the_feedback_names_every_counted_t_sharp_as_it_did() {
+        let on = 1 << 25;
+        let plain = lod(false, 0x7000, true, true);
+        // Whatever the form, the queue and the bank: the same name, no info word.
+        for form in [ResForm::default(), ResForm { handled: true, chain: true, refused: None }, ResForm { handled: false, chain: false, refused: Some(name::GRADIENT) }] {
+            for gfx in [true, false] {
+                let l = lod(false, 0x7000, true, gfx);
+                assert_eq!(info_of(&t(on, 9, 0, 5, 0), &form, &l), (0, vec![name::FORM_NOT_FIXED]));
+            }
+        }
+        // `taint_compute_image` (the earlier call) says the same for the T# it is given.
+        assert_eq!(plain.stage, StageLod::Off { offered: true });
+    }
+
+    #[test]
+    fn a_table_entry_has_an_info_word_of_its_own_only_up_to_the_fixed_length() {
+        let on = 1 << 25;
+        let chain = ResForm { handled: true, chain: true, refused: None };
+        let gfx = lod(true, 0x7000, true, true);
+        let entry = |k: usize, l: &ComputeLod, t: &Tsharp| {
+            let mut noted = Vec::new();
+            let r = compute_table_entry(t, k, &chain, l, &mut |w| noted.push(w));
+            (r, noted)
+        };
+        let counted = t(on, 3, 0, 5, 0);
+        for k in [0usize, 1, 62, 63] {
+            assert_eq!(entry(k, &gfx, &counted), (Some(lf::info_word(3, 6, 0)), vec![]), "entry {k}");
+        }
+        // A counted entry past the first 64: no word of its own, named. An uncounted one is nothing.
+        for k in [64usize, 65, 200] {
+            assert_eq!(entry(k, &gfx, &counted), (None, vec![name::TABLE_OVERFLOW]), "entry {k}");
+            assert_eq!(entry(k, &gfx, &t(0, 3, 0, 5, 0)), (None, vec![]), "entry {k}");
+        }
+        // Stored without the feedback: every counted entry is named as before.
+        let plain = lod(false, 0, true, true);
+        for k in [0usize, 63, 64] {
+            assert_eq!(entry(k, &plain, &counted).1, vec![name::FORM_NOT_FIXED], "entry {k}");
+            assert_eq!(entry(k, &plain, &t(0, 3, 0, 5, 0)).1, Vec::<&str>::new());
+        }
+    }
+
+    #[test]
+    fn a_descriptor_a_shader_wrote_is_named_where_the_feedback_would_have_counted_it() {
+        let handled = ResForm { handled: true, chain: false, refused: None };
+        let chain = ResForm { handled: true, chain: true, refused: None };
+        let refused = ResForm { handled: false, chain: false, refused: Some(name::LOAD) };
+        let named = |sampler: bool, form: &ResForm, l: &ComputeLod| {
+            let mut noted = Vec::new();
+            compute_gpu_resolved(sampler, form, l, &mut |w| noted.push(w));
+            noted
+        };
+        let on = lod(true, 0x7000, true, true);
+        assert_eq!(named(false, &handled, &on), vec![name::TSHARP_GPU_RESOLVED]);
+        assert_eq!(named(false, &refused, &on), vec![name::TSHARP_GPU_RESOLVED]);
+        assert_eq!(named(false, &ResForm::default(), &on), Vec::<&str>::new());
+        assert_eq!(named(true, &chain, &on), vec![name::SSHARP_GPU_RESOLVED]);
+        assert_eq!(named(true, &handled, &on), Vec::<&str>::new(), "a sampler a plain form reads gives no level");
+        assert_eq!(named(false, &handled, &lod(true, 0, true, true)), vec![name::TSHARP_GPU_RESOLVED]);
+        assert_eq!(named(false, &handled, &lod(true, 0x7000, false, true)), vec![name::SUBGROUP_NOT_OFFERED]);
+        // Stored without the feedback: what it had (nothing).
+        assert_eq!(named(false, &handled, &lod(false, 0x7000, true, true)), Vec::<&str>::new());
+        assert_eq!(named(true, &chain, &lod(false, 0x7000, true, true)), Vec::<&str>::new());
+        // A sampler's info is asked of the engine only by a program with the feedback and its buffer, for a chain form.
+        let s = [0u32; 4];
+        assert_eq!(compute_sampler_info(&s, &chain, &lod(false, 0x7000, true, true)), None);
+        assert_eq!(compute_sampler_info(&s, &chain, &lod(true, 0, true, true)), None);
+        assert_eq!(compute_sampler_info(&s, &handled, &on), None);
     }
 }

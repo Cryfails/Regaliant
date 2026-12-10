@@ -752,9 +752,11 @@ fn clear_state_loses_no_proof_mesas_clear_state_gave() {
     }
 }
 
-/// A new queue (a live boot, no seed) holds the console defaults of all three files, proven, and nothing else: every register the console
-/// names has its console value and its bit, every other register is 0 and unproven; a dispatch with COMPUTE_START unwritten is not refused
-/// for it, and a register in neither table (COMPUTE_NUM_THREAD_X, the first SH register after) still refuses by its own name.
+/// A new queue (a live boot, no seed) holds the console defaults of all three files, proven, and the context registers the console does not
+/// name at the queue-start default (`a_new_queue_takes_the_clear_states_three_tiers_and_counts_the_reliance`): in the SH and UCONFIG files every
+/// register the console names has its console value and its bit, every other register is 0 and unproven; a dispatch with COMPUTE_START
+/// unwritten is not refused for it, and a register in neither table (COMPUTE_NUM_THREAD_X, the first SH register after) still refuses by its
+/// own name.
 #[test]
 fn a_new_queue_holds_the_console_defaults() {
     let r = Regs::fresh();
@@ -763,7 +765,16 @@ fn a_new_queue_holds_the_console_defaults() {
             let c = console_values(space, i);
             let one = c.first().filter(|&&v| c.iter().all(|&x| x == v)).copied();
             let (v, p) = one.map_or((0, false), |v| (v, true));
-            assert_eq!((r.get(space, i), r.proven(space, i)), (v, p), "{space:?} {i:#x}");
+            if space == Space::Ctx {
+                // The console's registers are written ones (`ctx`); the others take the clear state's value and are proven apart.
+                assert_eq!((r.get(space, i), r.proven(space, i)), expected_clear(i), "{space:?} {i:#x}");
+                assert_eq!(r.proof.written(space, i), p, "{space:?} {i:#x}");
+                if p {
+                    assert_eq!(r.get(space, i), v, "{space:?} {i:#x}");
+                }
+            } else {
+                assert_eq!((r.get(space, i), r.proven(space, i)), (v, p), "{space:?} {i:#x}");
+            }
         }
     }
     // The three files hold the counts of the tables.
@@ -1482,4 +1493,195 @@ fn a_draw_that_applies_a_register_only_the_reset_table_covers_draws_with_its_val
     assert_eq!(draw_in(&tg, &q, AUTO), Ok(()));
     q.set(Space::Ctx, ctx_index(0x28814), 1 << 3);
     assert_eq!(draw_in(&tg, &q, AUTO), Err(g.name));
+}
+
+// ---------------------------------------------------------------------------------------------
+// A new queue's context registers: the queue-start default (console, then Mesa, then AMD's reset value), counted
+// ---------------------------------------------------------------------------------------------
+
+/// A new queue whose SH and UCONFIG registers every draw and dispatch applies are written with 0, and nothing else: the context file is what
+/// the queue started with.
+fn fresh_with_sh_and_uc_written() -> Regs {
+    let mut r = Regs::fresh();
+    for e in DRAW_SH.iter().chain(DRAW_UC).chain(CS_SH) {
+        assert!(r.write_by_addr(e.addr, 0), "{:#x}", e.addr);
+    }
+    r
+}
+
+/// The expected labels of a draw on such a queue: each applied context register no console default names and the game did not write, by the
+/// label's own name (computed from the tables, not from the proof bits).
+fn expected_start_labels(r: &Regs, opcode: u32, written: &[u32]) -> Vec<String> {
+    let g = Gates::of_draw(r, opcode);
+    let mut out: Vec<String> = Vec::new();
+    for e in DRAW_CTX {
+        let i = ctx_index(e.addr);
+        let c = console_values(Space::Ctx, i);
+        let console = c.first().is_some_and(|&v| c.iter().all(|&x| x == v));
+        if g.applies(e) && !console && !written.contains(&i) {
+            let l = format!("register_queue_start_default:{}", e.name.strip_prefix("register_unwritten:").unwrap());
+            if !out.contains(&l) {
+                out.push(l);
+            }
+        }
+    }
+    out
+}
+
+/// A new queue's context file is the state a CLEAR_STATE leaves, tier by tier: the console's registers are written ones (`ctx`), the Mesa and
+/// AMD registers are proven apart (`ctx_start`, not `ctx_reset`), a register no source names is 0 and unproven. Every one of the 8,192 registers
+/// is checked, for the value and for the bits; a CLEAR_STATE then ends the queue-start state and leaves what it always left.
+#[test]
+fn a_new_queue_takes_the_clear_states_three_tiers_and_counts_the_reliance() {
+    let r = Regs::fresh();
+    let s = console::clear_state();
+    let mut cleared = r.clone();
+    cleared.clear_context();
+    let (mut console_n, mut start_n) = (0, 0);
+    for i in 0..CTX_DWORDS as u32 {
+        let (v, p) = expected_clear(i);
+        let c = console_values(Space::Ctx, i);
+        let named = c.first().is_some_and(|&v| c.iter().all(|&x| x == v));
+        assert_eq!((r.get(Space::Ctx, i), r.proven(Space::Ctx, i)), (v, p), "{i:#x}");
+        // The same value as the cleared file holds, whatever its tier.
+        assert_eq!(r.get(Space::Ctx, i), cleared.get(Space::Ctx, i), "{i:#x}");
+        assert_eq!((r.proof.written(Space::Ctx, i), r.proof.start_test(i), r.proof.reset_test(i)), (named, p && !named, false), "{i:#x}");
+        console_n += usize::from(named);
+        start_n += usize::from(p && !named);
+    }
+    assert_eq!((console_n, start_n), (s.console, s.mesa + s.amd));
+    assert_eq!(r.proof.ctx.iter().map(|w| w.count_ones() as usize).sum::<usize>(), s.console);
+    assert_eq!(r.proof.ctx_start.iter().map(|w| w.count_ones() as usize).sum::<usize>(), s.mesa + s.amd);
+    assert!(r.proof.start_live && r.proof.ctx_reset.iter().all(|&w| w == 0));
+    // Must change nothing: the clear leaves the proof it left before (`ctx` the console and Mesa, `ctx_reset` AMD's), and no queue-start bit.
+    assert_eq!((cleared.proof.ctx, cleared.proof.ctx_reset), (s.proof, s.reset));
+    assert!(!cleared.proof.start_live && cleared.proof.ctx_start.iter().all(|&w| w == 0));
+    assert_eq!((cleared.proof.sh, cleared.proof.uc), (r.proof.sh, r.proof.uc));
+    // The SH and UCONFIG files are the console's alone: the first applied SH register nothing names still refuses by name.
+    assert_eq!(draw(&r, AUTO), Err("register_unwritten:SPI_SHADER_PGM_HI_ES_GS"));
+    // A register no source names is 0 and unproven on a new queue.
+    let none = no_source_register();
+    assert_eq!((r.get(Space::Ctx, none), r.proven(Space::Ctx, none)), (0, false));
+}
+
+/// A draw on a queue that has had no CLEAR_STATE runs on the queue-start default and counts one `register_queue_start_default:<NAME>` for each
+/// applied context register it relied on, once per draw: the same set whatever the draw count; a register the game writes is no longer one; a
+/// register the console names is never one; a CLEAR_STATE ends them all (and `register_reset_default` is not used for them). Each gate that opens
+/// more registers (an indexed draw, the pixel stage with 32 interpolants and user words, the colour slots) counts those too.
+#[test]
+fn a_draw_on_a_new_queue_runs_on_the_queue_start_default_and_counts_one_label_for_each_register_it_relied_on() {
+    let mut r = fresh_with_sh_and_uc_written();
+    assert_eq!(draw(&r, AUTO), Ok(()));
+    let want = expected_start_labels(&r, AUTO, &[]);
+    assert!(!want.is_empty());
+    for _ in 0..3 {
+        assert_eq!(queue_start_reliance(&r, AUTO), want.iter().map(String::as_str).collect::<Vec<_>>());
+        assert_eq!(draw(&r, AUTO), Ok(()));
+    }
+    // The reset-default label is the other path's: nothing is counted there for the queue-start state.
+    assert!(reset_reliance(&r, AUTO).is_empty());
+    // A register the game writes is the game's value from then on: its label goes, the others stay (a register no condition reads, so the gates
+    // stay as they were).
+    let gate_regs = [0x28814u32, 0x28238, 0x2823C, 0x28714, 0x28040, 0x28044, 0x28800, 0x28A48, 0x286D8];
+    let first = DRAW_CTX
+        .iter()
+        .find(|e| Gates::of_draw(&r, AUTO).applies(e) && !gate_regs.contains(&e.addr) && {
+            let c = console_values(Space::Ctx, ctx_index(e.addr));
+            !c.first().is_some_and(|&v| c.iter().all(|&x| x == v))
+        })
+        .unwrap();
+    let i = ctx_index(first.addr);
+    let gone = format!("register_queue_start_default:{}", first.name.strip_prefix("register_unwritten:").unwrap());
+    assert!(want.contains(&gone));
+    r.set(Space::Ctx, i, 0x1234_5678);
+    assert_eq!(draw(&r, AUTO), Ok(()));
+    let after = expected_start_labels(&r, AUTO, &[i]);
+    assert_eq!(after.len() + 1, want.len());
+    assert!(!after.contains(&gone));
+    assert_eq!(queue_start_reliance(&r, AUTO), after.iter().map(String::as_str).collect::<Vec<_>>());
+    // Every gate open: the indexed draw, the pixel stage, 32 interpolants and user words, every colour slot, depth, bounds, scissor, points and lines.
+    let mut o = fresh_with_sh_and_uc_written();
+    let conditions = [(0xB020u32, 0x1234u32), (0xB22C, (0x1F << 1) | (1 << 27)), (0xB02C, (0x1F << 1) | (1 << 27)), (0x28814, 1 << 3), (0x28238, !0), (0x2823C, !0),
+        (0x28714, 0x1111_1111), (0x28040, 1), (0x28800, 1 << 3), (0x28A48, 2), (0x286D8, 32), (0xB84C, 31 << 1)];
+    let mut written = Vec::new();
+    for (a, v) in conditions {
+        put(&mut o, a, v);
+        if a >= CTX_BASE {
+            written.push(ctx_index(a));
+        }
+    }
+    assert_eq!(draw(&o, INDEXED), Ok(()));
+    let all = expected_start_labels(&o, INDEXED, &written);
+    assert!(all.iter().any(|l| !want.contains(l)), "the opened gates apply registers the closed ones do not");
+    assert_eq!(queue_start_reliance(&o, INDEXED), all.iter().map(String::as_str).collect::<Vec<_>>());
+    // A CLEAR_STATE ends the queue-start state: nothing counted, the cleared file's own rules, the draw still runs.
+    let mut c = fresh_with_sh_and_uc_written();
+    c.clear_context();
+    assert_eq!((draw(&c, AUTO), draw(&c, INDEXED)), (Ok(()), Ok(())));
+    assert!(queue_start_reliance(&c, AUTO).is_empty() && queue_start_reliance(&c, INDEXED).is_empty());
+    // A register that nothing proves still refuses by its own name on a new queue (an applied one made unproven).
+    let mut u = fresh_with_sh_and_uc_written();
+    u.proof.unset(Space::Ctx, i);
+    assert_eq!(draw(&u, AUTO), Err(first.name));
+}
+
+/// The queue-start default ends exactly as the reset value does: a write, an unproven write, a pair table (written and unwritten), a lost proof
+/// of a run, of one register and of the file each end it for the registers they touch; a pushed new queue carries it and a pop of a saved frame's
+/// context brings none; a seeded file has none (every register proven as written); the fast path of a cleared queue is untouched.
+#[test]
+fn a_write_or_a_lost_proof_ends_the_queue_start_default_and_a_pushed_context_carries_it() {
+    let pick = |r: &Regs| (0..CTX_DWORDS as u32).find(|&i| r.proof.start_test(i) && r.get(Space::Ctx, i) == 0).unwrap();
+    let mut r = Regs::fresh();
+    let i = pick(&r);
+    r.set(Space::Ctx, i, 7);
+    assert_eq!((r.get(Space::Ctx, i), r.proof.written(Space::Ctx, i), r.proof.start_test(i), r.proven(Space::Ctx, i)), (7, true, false, true));
+    // A predicated write: neither proof.
+    let mut r = Regs::fresh();
+    r.unproven_writes = true;
+    r.set(Space::Ctx, i, 7);
+    r.unproven_writes = false;
+    assert_eq!((r.proof.written(Space::Ctx, i), r.proof.start_test(i), r.proven(Space::Ctx, i)), (false, false, false));
+    // A pair table, written and not carried out.
+    let mut r = Regs::fresh();
+    r.apply_pairs(Space::Ctx, 1, |k| [i, 9][k]);
+    assert_eq!((r.get(Space::Ctx, i), r.proof.written(Space::Ctx, i), r.proof.start_test(i)), (9, true, false));
+    let mut r = Regs::fresh();
+    r.unproven_writes = true;
+    r.apply_pairs(Space::Ctx, 1, |k| [i, 9][k]);
+    r.unproven_writes = false;
+    assert_eq!((r.proof.written(Space::Ctx, i), r.proof.start_test(i)), (false, false));
+    // A lost proof of a run, of one register, of the file.
+    for k in 0..3 {
+        let mut r = Regs::fresh();
+        match k {
+            0 => r.unprove_range(Space::Ctx, i, 1),
+            1 => r.unprove_addr(CTX_BASE + 4 * i),
+            _ => r.unprove(Space::Ctx),
+        }
+        assert!(!r.proof.start_test(i) && !r.proven(Space::Ctx, i), "{k}");
+        assert_eq!(r.proof.start_live, k != 2, "{k}: only the whole file's loss ends the flag");
+    }
+    // A push before a write and a pop after it: the queue-start default stands again, with the flag.
+    let mut r = Regs::fresh();
+    let saved = r.save_context();
+    r.set(Space::Ctx, i, 5);
+    assert!(!r.proof.start_test(i));
+    r.restore_context(saved);
+    assert_eq!((r.get(Space::Ctx, i), r.proof.start_test(i), r.proven(Space::Ctx, i), r.proof.start_live), (0, true, true, true));
+    // A saved frame's context stack proves every register as written: no queue-start default stands, the flag is down.
+    r.restore_context(ContextState::from_words(vec![3; 16]));
+    assert!(r.proof.ctx_start.iter().all(|&w| w == 0) && !r.proof.start_live && r.proof.ctx.iter().all(|&w| w == !0));
+    // Must change nothing: a seeded reader started from a new queue holds its save, every register written, none a start default; and a pop
+    // after a CLEAR_STATE brings the cleared state, not a queue start.
+    let mut rig = Rig::new();
+    rig.reader.regs = Regs::fresh();
+    rig.reader.seed(&RegSeed { ctx: vec![7; 16], sh: vec![8; 4], uc: vec![9; 2], num_instances: 1, ..Default::default() });
+    assert!(!rig.reader.regs.proof.start_live && rig.reader.regs.proof.ctx_start.iter().all(|&w| w == 0));
+    let mut rig = Rig::new();
+    rig.reader.regs = Regs::fresh();
+    rig.run(&cat(&[private(pop::CONTEXT_STATE, &[1]), pkt(op::CLEAR_STATE, &[0])]));
+    assert!(!rig.reader.regs.proof.start_live);
+    rig.run(&private(pop::CONTEXT_STATE, &[2]));
+    // The popped file is the pushed new queue's: its start defaults stand (the walk saw no CLEAR_STATE before the push).
+    assert!(rig.reader.regs.proof.start_live && rig.reader.regs.proof.start_test(i));
 }

@@ -14,8 +14,15 @@
 //!    (`Proof::ctx_reset`; a draw that applies one counts `register_reset_default:<NAME>`, `regvalid::reset_reliance`). PA_SC_TILE_STEERING_OVERRIDE
 //!    is among them: its value is the device's, Vulkan has no such state, and the drawn result does not depend on it (`regdisp`:
 //!    `NoEffect::DeviceTuning`, label `register_device_tuning`); the rest of the file, named by no source, is 0 and unproven (none known).
-//!  - A queue at creation (`Regs::fresh`): the registers the console names, in all three files, hold their console values and are proven:
-//!    exactly the registers the game sees on the console before it writes any. No Mesa value (no CLEAR_STATE ran).
+//!  - A queue at creation (`Regs::fresh`): the registers the console names, in all three files, hold their console values and are proven
+//!    (`Proof::ctx`, `sh`, `uc`): exactly the registers the game sees on the console before it writes any. The context registers it does not
+//!    name take the CLEAR_STATE state's other two tiers, in the same order: Mesa's clear-state value, then AMD's reset value (`Proof::ctx_start`,
+//!    not `ctx_reset`), and a draw that applies one the game has not written counts `register_queue_start_default:<NAME>`
+//!    (`regvalid::queue_start_reliance`). The evidence for that order: the game's own command streams start every frame with CLEAR_STATE
+//!    (`sceAgcDcbResetQueue`; 18 of 18 saved frames hold exactly one, and no draw of 56,892 sees a register it neither cleared nor wrote), and
+//!    the library's submit emits no preamble (`agcdriver.rs` forwards the stream as written), so a draw before the first CLEAR_STATE is a state the
+//!    game never relies on; the library that would say what the console's queue holds then is not supplied, so the owner's rule (G391) takes the
+//!    best-evidence state, named. The SH and UCONFIG files take the console's alone (Mesa emulates context registers only).
 //!  - ACB_RESET (`clear_sh`): the owner's decision "take the console default" (`regvalid_acbreset.rs`): every SH register the console names takes its
 //!    console value and is proven as it; the rest is unproven and refuses `register_unset_after_acb_reset:<NAME>` until the game writes it. No primary
 //!    text says what the reset does (lists/PLAN/acbsrc-answer.md); the rule is the owner's.
@@ -146,6 +153,9 @@ pub fn clear_context(ctx: &mut [u32], proof: &mut Proof) {
         }
     }
     proof.ctx_reset = s.reset;
+    // The queue-start defaults are gone: the clear is the state now (`Proof::ctx_start`).
+    proof.ctx_start = [0; CTX_WORDS];
+    proof.start_live = false;
 }
 
 /// AMD's reset value of context register `index` and its name (`RESET_CTX`); None when the table names none. First entry of a shared index.
@@ -154,11 +164,13 @@ pub fn reset_default(index: u16) -> Option<(u32, &'static str)> {
     RESET_CTX.get(k).filter(|e| e.0 == index).map(|e| (e.1, e.2))
 }
 
-/// A new queue's registers: the non-zero console values of each file and the proof of all of them.
+/// A new queue's registers: the non-zero values of each file and the proof of the console's.
 pub struct Fresh {
+    /// The context values: the console's, then (for the registers it does not name) Mesa's clear-state value, then AMD's reset value.
     pub ctx: Vec<(u16, u32)>,
     pub sh: Vec<(u16, u32)>,
     pub uc: Vec<(u16, u32)>,
+    /// `proof.ctx`, `sh` and `uc` are the console's registers; `proof.ctx_start` the context registers of the other two tiers.
     pub proof: Proof,
 }
 
@@ -176,8 +188,19 @@ pub fn fresh() -> &'static Fresh {
         for &(i, _) in &c.uc {
             bit(&mut proof.uc, i);
         }
+        // The queue-start state of the context file is the state a CLEAR_STATE would leave, in the same order of sources (the game's streams carry
+        // the CLEAR_STATE themselves, `regvalid.rs`): the console's values, Mesa's value for each other register of `gfx103_emulate_clear_state`
+        // (but PA_SC_TILE_STEERING_OVERRIDE, the device's), AMD's reset value for the rest of its table. Only the console's are `ctx`; the others
+        // are `ctx_start`, so a draw that relies on one is counted.
+        let s = clear_state();
+        for k in 0..CTX_WORDS {
+            proof.ctx_start[k] = (s.proof[k] & !proof.ctx[k]) | s.reset[k];
+        }
+        proof.start_live = proof.ctx_start.iter().any(|&w| w != 0);
+        let mut ctx: Vec<(u16, u32)> = s.words.iter().chain(&s.reset_words).copied().collect();
+        ctx.sort_unstable_by_key(|e| e.0);
         let nz = |v: &[(u16, u32)]| v.iter().filter(|e| e.1 != 0).copied().collect::<Vec<_>>();
-        Fresh { ctx: nz(&c.ctx), sh: nz(&c.sh), uc: nz(&c.uc), proof }
+        Fresh { ctx, sh: nz(&c.sh), uc: nz(&c.uc), proof }
     })
 }
 

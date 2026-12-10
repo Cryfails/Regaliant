@@ -58,6 +58,8 @@ pub struct ContextState {
     proof: [u64; CTX_DWORDS / 64],
     /// The registers AMD's reset value stands for (`Proof::ctx_reset`).
     reset: [u64; CTX_DWORDS / 64],
+    /// The registers a new queue's start default stands for (`Proof::ctx_start`).
+    start: [u64; CTX_DWORDS / 64],
     #[cfg(test)]
     wstat: Vec<u8>,
 }
@@ -71,6 +73,7 @@ impl ContextState {
             words,
             proof: [!0; CTX_DWORDS / 64],
             reset: [0; CTX_DWORDS / 64],
+            start: [0; CTX_DWORDS / 64],
             #[cfg(test)]
             wstat: vec![2; CTX_DWORDS],
         }
@@ -100,6 +103,7 @@ impl Regs {
             }
         }
         r.proof = f.proof.clone();
+        // No pending note for the queue-start values (as for the console values): they are not writes of the game's, a CLEAR_STATE notes its own.
         r
     }
 
@@ -242,6 +246,7 @@ impl Regs {
         };
         let reset = &mut self.proof.sh_reset;
         let ctx_reset = &mut self.proof.ctx_reset;
+        let ctx_start = &mut self.proof.ctx_start;
         let mut beyond = 0;
         for i in 0..n {
             let o = (word(2 * i) & 0xFFFF) as usize;
@@ -259,6 +264,7 @@ impl Regs {
                     // A context register that loses its proof here no longer holds AMD's reset value (`Proof::ctx_reset`).
                     if space == Space::Ctx {
                         ctx_reset[w] &= !b;
+                        ctx_start[w] &= !b;
                     }
                 }
                 if regdisp::attn(space, o as u32) {
@@ -318,6 +324,7 @@ impl Regs {
             words: self.ctx.clone(),
             proof: self.proof.ctx,
             reset: self.proof.ctx_reset,
+            start: self.proof.ctx_start,
             #[cfg(test)]
             wstat: self.wstat.clone(),
         }
@@ -327,6 +334,8 @@ impl Regs {
         self.ctx = saved.words;
         self.proof.ctx = saved.proof;
         self.proof.ctx_reset = saved.reset;
+        self.proof.ctx_start = saved.start;
+        self.proof.start_live = saved.start.iter().any(|&w| w != 0);
         #[cfg(test)]
         {
             self.wstat = saved.wstat;

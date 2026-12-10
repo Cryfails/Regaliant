@@ -401,7 +401,7 @@ impl NativeImages {
                     if !done.contains(&c.layer) {
                         // The reasons the bytes could not be read are the holes of this use.
                         for n in names {
-                            io.holes.hole(Hole { name: n, addr: base, at: None, area: None, detail: None });
+                            io.holes.hole(Hole { name: n, addr: base, at: None, area: None, detail: None, span: None });
                         }
                         return Err(name::IMAGE_MEMORY_WRITE_NOT_APPLIED);
                     }

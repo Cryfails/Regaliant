@@ -1,0 +1,450 @@
+//! Piece rhost: the game's side of the Host seam for the live replay.
+//!
+//! A no-game run has no game, so the engine's one question to "the game" (the `Host` trait) is answered here, from a save. `ReplayHost`
+//! is `LiveHost` for every memory call (guest memory is mapped in place at its own addresses, so the live engine reads and writes it as
+//! in a boot) and answers the flip, the display, the busy test, the end-of-pipe interrupt and the flip count from the save, as the
+//! saved-frame host does (`file_host::flip_info`, the one function both call).
+//!
+//! The frame-start facts the save names and the game cannot (the save holes with their kinds, the GPU-image bases, the non-resident
+//! spans) enter the engine only through the five `Host` fact methods whose `LiveHost` answer is the game's (None, false). They can only
+//! add named refusals: no value, no texel and no old-core byte enters through them. The same tables the saved arena answers from
+//! (`issue::arena`: `save_hole_of`, `save_hole_besides_of`, `gpu_hole_bases_of`, `first_at_or_above`, `non_resident_of`) answer them here.
+
+// (Nothing in the game's path uses this file: the player piece does.)
+#![allow(dead_code)]
+
+use crate::gpu::native_frame::compute::GuestRange;
+use crate::gpu::native_frame::effects::{FlipInfo, Host, LiveHost, Words};
+use crate::gpu::native_frame::file_host::{Meta, Save, flip_info};
+use crate::gpu::native_frame::issue::arena::{block_kind, first_at_or_above, gpu_hole_bases_of, non_resident_of, save_hole_besides_of, save_hole_of};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+/// The frame-start facts of one saved frame: what `GpuArena` holds after it loads the frame (`save.meta.holes[frame]`, which the
+/// save's parser already completes with the NFSAVE2 rule that names a record's base `gpu_image_contents`; `gpu_hole_bases_of`; the
+/// frame's non-resident spans sorted), without the arena's `synced` set (a live arena never copies an image into its memory).
+pub(crate) struct SaveFacts {
+    holes: Vec<(String, u64)>,
+    /// The sorted, distinct bases of the holes that name GPU-image memory.
+    gpu_bases: Vec<u64>,
+    /// The surface-kind holes (not a 64 KiB block kind) as (base, index into `holes`), stable-sorted by base: the first in the save's
+    /// order at a base is the first of its run.
+    surfaces: Vec<(u64, usize)>,
+    /// The non-resident spans, sorted by start.
+    nonres: Vec<(u64, u64)>,
+}
+
+impl SaveFacts {
+    pub fn new(holes: Vec<(String, u64)>, mut nonres: Vec<(u64, u64)>) -> SaveFacts {
+        nonres.sort_unstable();
+        let gpu_bases = gpu_hole_bases_of(&holes);
+        let mut surfaces: Vec<(u64, usize)> = holes.iter().enumerate().filter(|(_, (n, _))| !block_kind(n)).map(|(i, (_, a))| (*a, i)).collect();
+        surfaces.sort_by_key(|s| s.0);
+        SaveFacts { holes, gpu_bases, surfaces, nonres }
+    }
+
+    /// Frame `frame` of the save's meta.
+    pub fn of_meta(meta: &Meta, frame: usize) -> Result<SaveFacts, String> {
+        let holes = meta.holes.get(frame).ok_or_else(|| format!("save has no frame {frame} (frames={})", meta.frames))?;
+        Ok(SaveFacts::new(holes.clone(), meta.nonres.get(frame).cloned().unwrap_or_default()))
+    }
+
+    pub fn save_hole(&self, r: GuestRange) -> Option<&str> {
+        save_hole_of(&self.holes, r)
+    }
+
+    pub fn save_hole_at(&self, base: u64) -> Option<&str> {
+        let first = self.surfaces.partition_point(|s| s.0 < base);
+        self.surfaces.get(first).filter(|s| s.0 == base).map(|s| self.holes[s.1].0.as_str())
+    }
+
+    pub fn save_hole_besides(&self, r: GuestRange, kind: &str) -> Option<&str> {
+        save_hole_besides_of(&self.holes, r, kind)
+    }
+
+    pub fn gpu_image_from(&self, base: u64) -> Option<u64> {
+        first_at_or_above(&self.gpu_bases, base)
+    }
+
+    pub fn non_resident(&self, r: GuestRange) -> bool {
+        non_resident_of(&self.nonres, r)
+    }
+}
+
+/// The game's side for a no-game run of one saved frame.
+pub(crate) struct ReplayHost {
+    /// The memory, the clock, the pause and the wait budget: the process's own (a stand-in in the tests).
+    inner: Arc<dyn Host>,
+    save: Arc<Save>,
+    frame: usize,
+    facts: SaveFacts,
+    flips: AtomicU64,
+    eops: AtomicU64,
+}
+
+impl ReplayHost {
+    /// The host for frame `frame` of the save, over the process's memory (`LiveHost`).
+    pub fn new(save: Arc<Save>, frame: usize) -> Result<ReplayHost, String> {
+        Self::over(Arc::new(LiveHost::new()), save, frame)
+    }
+
+    /// The same over another memory host.
+    pub fn over(inner: Arc<dyn Host>, save: Arc<Save>, frame: usize) -> Result<ReplayHost, String> {
+        if frame >= save.meta.frames || frame >= save.meta.flip.len() || frame >= save.meta.display.len() {
+            return Err(format!("save has no frame {frame} (frames={})", save.meta.frames));
+        }
+        let facts = SaveFacts::of_meta(&save.meta, frame)?;
+        Ok(ReplayHost { inner, save, frame, facts, flips: AtomicU64::new(0), eops: AtomicU64::new(0) })
+    }
+
+    /// Flips accepted so far.
+    pub fn flips(&self) -> u64 {
+        self.flips.load(Ordering::Relaxed)
+    }
+
+    /// End-of-pipe interrupts raised so far.
+    pub fn eops(&self) -> u64 {
+        self.eops.load(Ordering::Relaxed)
+    }
+}
+
+impl Host for ReplayHost {
+    fn valid(&self, a: u64, len: u64) -> bool {
+        self.inner.valid(a, len)
+    }
+    fn view(&self, a: u64, dwords: u64) -> Option<Words> {
+        self.inner.view(a, dwords)
+    }
+    fn mapped(&self, a: u64, len: u64) -> bool {
+        self.inner.mapped(a, len)
+    }
+    fn check_read(&self, a: u64, len: u64, hole: &'static str) -> bool {
+        self.inner.check_read(a, len, hole)
+    }
+    fn rd32(&self, a: u64) -> u32 {
+        self.inner.rd32(a)
+    }
+    fn rd64(&self, a: u64) -> u64 {
+        self.inner.rd64(a)
+    }
+    fn wr32(&self, a: u64, v: u32) {
+        self.inner.wr32(a, v)
+    }
+    fn wr64(&self, a: u64, v: u64) {
+        self.inner.wr64(a, v)
+    }
+    fn fill32(&self, a: u64, v: u32, dwords: u64) {
+        self.inner.fill32(a, v, dwords)
+    }
+    fn copy(&self, dst: u64, src: u64, bytes: u64) {
+        self.inner.copy(dst, src, bytes)
+    }
+    fn frame_start_stale(&self, a: u64, len: u64) -> bool {
+        self.inner.frame_start_stale(a, len)
+    }
+    fn clock(&self) -> u64 {
+        self.inner.clock()
+    }
+    fn shutting_down(&self) -> bool {
+        self.inner.shutting_down()
+    }
+    /// Counted; no title waits for it (the save has no event queue to wake).
+    fn eop(&self, _ctx: u32) {
+        self.eops.fetch_add(1, Ordering::Relaxed);
+    }
+    /// Accepted and answered with the display the save names for this frame (`file_host::flip_info`).
+    fn flip(&self, _handle: i32, _index: i32, _arg: i64) -> Result<FlipInfo, i32> {
+        self.flips.fetch_add(1, Ordering::Relaxed);
+        flip_info(&self.save.meta, self.frame)
+    }
+    /// The display the save names for this frame, whatever the buffer index: what a live engine copies at the flip. None: the save names
+    /// none (a flip then fails with `ERR_NO_DISPLAY`).
+    fn display(&self, _index: i32) -> Option<FlipInfo> {
+        flip_info(&self.save.meta, self.frame).ok()
+    }
+    fn display_busy(&self, _handle: i32, _index: i32) -> bool {
+        false
+    }
+    fn note_flip(&self) -> u64 {
+        self.flips.load(Ordering::Relaxed)
+    }
+    fn pause(&self, spins: u32) {
+        self.inner.pause(spins)
+    }
+    fn wait_budget(&self) -> Duration {
+        self.inner.wait_budget()
+    }
+    fn wait_packet(&self, at: u64, label: u64, reference: u64, met: bool) {
+        self.inner.wait_packet(at, label, reference, met)
+    }
+    fn save_hole(&self, r: GuestRange) -> Option<&str> {
+        self.facts.save_hole(r)
+    }
+    fn save_hole_at(&self, base: u64) -> Option<&str> {
+        self.facts.save_hole_at(base)
+    }
+    fn save_hole_besides(&self, r: GuestRange, kind: &str) -> Option<&str> {
+        self.facts.save_hole_besides(r, kind)
+    }
+    fn gpu_image_from(&self, base: u64) -> Option<u64> {
+        self.facts.gpu_image_from(base)
+    }
+    fn non_resident(&self, r: GuestRange) -> bool {
+        self.facts.non_resident(r)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------------------------
+
+/// A one-frame save on disk for the tests of the hosts built over a save (`live::tests` builds its facts through it too).
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+    use crate::gpu::native_frame::file_host::testsave::{Deflate, TestFrame, display, temp_dir, write};
+
+    /// Every form of save hole the engine's tables know: the four 64 KiB block kinds, the six 4 KiB page kinds, the six GPU-image kinds
+    /// (one base named twice), a kind that prints a take index, and a name no table lists.
+    pub const HOLE_LINES: &str = "hole.0.0=cpu_write_during_frame 20000123
+hole.0.1=block_not_snapshotted 11dc100000
+hole.0.2=gpu_write_not_undone 30000000
+hole.0.3=gpu_home_not_written_back 40000000
+hole.0.4=cpu_start_not_saved 50000010
+hole.0.5=cpu_version_not_kept 51000000
+hole.0.6=cpu_rewrote_between_reads 144a906000
+hole.0.7=read_after_cpu_wait 144a906000
+hole.0.8=cpu_write_after_frame 52000000
+hole.0.9=cpu_write_unseen 53000000
+hole.0.10=gpu_image_contents 10c1250000
+hole.0.11=target_contents 60000000
+hole.0.12=target_depth 61000000
+hole.0.13=target_stencil 62000000
+hole.0.14=target_htile 63000000
+hole.0.15=target_dcc 64000000
+hole.0.16=cpu_take_failed 5
+hole.0.17=target_dcc 60000000
+hole.0.18=an_unlisted_kind 70000000
+";
+
+    /// Frame 0 of a one-frame save whose meta ends with `extra` (hole and nonres lines); `display` false takes the display line out. Its folder
+    /// comes back with it: remove it once every clone of the save is dropped.
+    pub fn save_with(tag: &str, extra: &str, with_display: bool) -> (Arc<Save>, std::path::PathBuf) {
+        let dir = temp_dir(tag);
+        write(&dir, "title", &[TestFrame { flip: 7, display: display(), trace: Vec::new(), blocks: Vec::new() }], Deflate::Zlib);
+        let meta = dir.join("meta.txt");
+        let mut text = std::fs::read_to_string(&meta).unwrap();
+        if !with_display {
+            text = text.lines().filter(|l| !l.starts_with("frame.0.display=")).map(|l| format!("{l}\n")).collect();
+        }
+        text.push_str(extra);
+        std::fs::write(&meta, text).unwrap();
+        (Arc::new(Save::open(&dir).expect("the test save opens")), dir)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testing::*;
+    use super::*;
+    use crate::gpu::native_frame::effects::SparseHost;
+    use crate::gpu::native_frame::file_host::ERR_NO_DISPLAY;
+
+    fn r(base: u64, len: u64) -> GuestRange {
+        GuestRange { base, len }
+    }
+
+    fn table() -> Vec<(String, u64)> {
+        Meta::parse(&format!("format=NFSAVE3\nscreen=t\nexe=x\nframes=1\nframe.0.flip=1\n{HOLE_LINES}")).unwrap().holes[0].clone()
+    }
+
+    /// The addresses worth asking about: each hole's base, one below, one above, the edges of its block and page, and a far one.
+    fn probes(holes: &[(String, u64)]) -> Vec<u64> {
+        let mut v = vec![0, 1, 0x1000, u64::MAX - 8];
+        for (_, a) in holes {
+            for d in [0u64, 1, 4, 0xFFF, 0x1000, 0xFFFF, 0x1_0000] {
+                v.push(a.saturating_add(d));
+                v.push(a.saturating_sub(d));
+            }
+            v.push(a & !0xFFF);
+            v.push(a & !0xFFFF);
+            v.push((a & !0xFFFF) + 0x1_0000);
+        }
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    /// `SaveFacts` answers every one of the five facts as the saved arena's own tables do (`issue::arena`), for every form of hole.
+    #[test]
+    fn the_save_facts_are_the_saved_arenas_tables_for_every_hole_form() {
+        let holes = table();
+        assert_eq!(holes.len(), 19, "the test table is the one the lines above name");
+        let facts = SaveFacts::new(holes.clone(), vec![(0x9000, 0xA000), (0x1000, 0x2000)]);
+        let bases = gpu_hole_bases_of(&holes);
+        for a in probes(&holes) {
+            for len in [1u64, 4, 0x1000, 0x1_0000, 0x10_0000] {
+                let range = r(a, len);
+                assert_eq!(facts.save_hole(range), save_hole_of(&holes, range), "save_hole {a:#x}+{len:#x}");
+                for kind in ["cpu_rewrote_between_reads", "target_dcc", "block_not_snapshotted", "no_such_kind"] {
+                    assert_eq!(facts.save_hole_besides(range, kind), save_hole_besides_of(&holes, range, kind), "besides {kind} {a:#x}+{len:#x}");
+                }
+            }
+            // `GpuArena::save_hole_at` without its synced set: the first hole in the save's order named exactly at the base, no block kind.
+            let at = holes.iter().find(|(n, b)| !block_kind(n) && *b == a).map(|(n, _)| n.as_str());
+            assert_eq!(facts.save_hole_at(a), at, "save_hole_at {a:#x}");
+            // The least GPU-image base at or above.
+            let from = holes.iter().filter(|(n, b)| crate::gpu::native_frame::images::is_gpu_kind(n) && *b >= a).map(|(_, b)| *b).min();
+            assert_eq!(facts.gpu_image_from(a), from, "gpu_image_from {a:#x}");
+            assert_eq!(facts.gpu_image_from(a), first_at_or_above(&bases, a));
+        }
+        // By hand, per form.
+        assert_eq!(facts.save_hole(r(0x2000_0000, 4)), Some("cpu_write_during_frame"), "a block kind covers the 64 KiB block of its address");
+        assert_eq!(facts.save_hole(r(0x2001_0000, 4)), None);
+        assert_eq!(facts.save_hole(r(0x144a_907010, 4)), None, "a page kind covers the 4 KiB page of its address");
+        assert_eq!(facts.save_hole(r(0x144a_906010, 4)), Some("cpu_rewrote_between_reads"));
+        assert_eq!(facts.save_hole(r(0x10c1_2500_00, 4)), Some("gpu_image_contents"), "a surface kind is found by its base inside the range");
+        assert_eq!(facts.save_hole(r(0x10c1_2500_01, 4)), None, "the save prints no length: a range past the base is not named");
+        assert_eq!(facts.save_hole_besides(r(0x144a_906010, 4), "cpu_rewrote_between_reads"), Some("read_after_cpu_wait"));
+        // At a base two kinds name, the first of the save's order; a block kind's address is not a surface base.
+        assert_eq!(facts.save_hole_at(0x6000_0000), Some("target_contents"));
+        assert_eq!(facts.save_hole_at(0x2000_0123), None);
+        assert_eq!(facts.save_hole_at(0x7000_0000), Some("an_unlisted_kind"));
+        assert_eq!(facts.save_hole_at(0x144a_906000), Some("cpu_rewrote_between_reads"), "a page kind is a named base too (as the saved arena's)");
+        // GPU-image bases: a kind that is not one of memory is not a base.
+        assert_eq!(facts.gpu_image_from(0), Some(0x6000_0000));
+        assert_eq!(facts.gpu_image_from(0x6000_0001), Some(0x6100_0000));
+        assert_eq!(facts.gpu_image_from(0x6400_0001), Some(0x10c1_2500_00));
+        assert_eq!(facts.gpu_image_from(0x10c1_2500_01), None);
+        // Non-resident spans (given unsorted): one binary search, [start, end).
+        assert!(facts.non_resident(r(0x1000, 1)) && facts.non_resident(r(0x1FFF, 1)) && facts.non_resident(r(0x800, 0x1000)));
+        assert!(!facts.non_resident(r(0x2000, 0x100)) && !facts.non_resident(r(0xF00, 0x100)) && !facts.non_resident(r(0xA000, 4)));
+        assert!(facts.non_resident(r(0x9FFF, 2)) && facts.non_resident(r(0, u64::MAX)));
+        assert!(!facts.non_resident(r(0x3000, 0x6000)), "the gap between the spans");
+    }
+
+    /// Must change nothing: no hole, no span, no fact; and the game's host (`LiveHost`) and a plain host answer none.
+    #[test]
+    fn no_facts_and_the_games_host_answer_none_and_false() {
+        let empty = SaveFacts::new(Vec::new(), Vec::new());
+        let game = LiveHost::new();
+        let sparse = SparseHost::new();
+        for a in [0u64, 0x1000, 0x4_0000_0000, u64::MAX - 8] {
+            for len in [0u64, 1, 0x1_0000, u64::MAX] {
+                assert_eq!((empty.save_hole(r(a, len)), empty.save_hole_besides(r(a, len), "x"), empty.non_resident(r(a, len))), (None, None, false));
+                assert_eq!((game.save_hole(r(a, len)), game.save_hole_besides(r(a, len), "x"), game.non_resident(r(a, len))), (None, None, false));
+                assert_eq!((sparse.save_hole(r(a, len)), sparse.save_hole_besides(r(a, len), "x"), sparse.non_resident(r(a, len))), (None, None, false));
+            }
+            assert_eq!((empty.save_hole_at(a), empty.gpu_image_from(a)), (None, None));
+            assert_eq!((game.save_hole_at(a), game.gpu_image_from(a)), (None, None));
+            assert_eq!((sparse.save_hole_at(a), sparse.gpu_image_from(a)), (None, None));
+        }
+    }
+
+    /// The loader's rules reach the facts: the `gpu.<i>.<k>` lines, and for NFSAVE2 the name a record's base gets (NFSAVE3 adds none).
+    #[test]
+    fn the_facts_hold_what_the_loader_names_in_every_save_format() {
+        let head = "format=NFSAVE2\nscreen=t\nexe=x\nframes=1\nframe.0.flip=1\n";
+        let gimg = "frame.0.gimg=gimg-0.bin images=1 bytes=64\ngimg.0.0=base=400100000 vkformat=37 width=4 height=4 layers=1 levels=1 offset=0 bytes=64 fnv=00000000000000ab\n";
+        let v2 = Meta::parse(&format!("{head}{gimg}gpu.0.0=target_depth 500000000\nnonres.0.0=7000 8000\n")).unwrap();
+        let f = SaveFacts::of_meta(&v2, 0).unwrap();
+        assert_eq!(f.save_hole_at(0x4_0010_0000), Some("gpu_image_contents"), "NFSAVE2: the record's base is named");
+        assert_eq!(f.save_hole_at(0x5_0000_0000), Some("target_depth"));
+        assert_eq!(f.gpu_image_from(0), Some(0x4_0010_0000));
+        assert_eq!(f.gpu_image_from(0x4_0010_0001), Some(0x5_0000_0000));
+        assert!(f.non_resident(r(0x7ff0, 0x20)) && !f.non_resident(r(0x8000, 4)));
+        let v3 = Meta::parse(&format!("{}{gimg}", head.replace("NFSAVE2", "NFSAVE3"))).unwrap();
+        let f = SaveFacts::of_meta(&v3, 0).unwrap();
+        assert_eq!((f.save_hole_at(0x4_0010_0000), f.gpu_image_from(0)), (None, None), "NFSAVE3 names what its own lines name");
+        assert!(SaveFacts::of_meta(&v3, 1).is_err());
+    }
+
+    /// The host over a save answers the flip, the display, the busy test, the interrupt and the count from the save; its memory is the inner's.
+    #[test]
+    fn the_replay_host_flips_to_the_saves_display_and_its_memory_is_the_inner_hosts() {
+        let (save, dir) = save_with("lrrhost-flip", "", true);
+        let inner = Arc::new(SparseHost::new());
+        inner.set_limits(0x1_0000_0000, 0x8000_0000);
+        inner.set_wait_budget(Duration::from_millis(123));
+        let h = ReplayHost::over(inner.clone(), save.clone(), 0).unwrap();
+        let want = FlipInfo { display_ordinal: 7, address: 0x4_2000_0000, width: 1920, height: 1080, pitch: 0, pixel_format: 0x8000_0000 };
+        assert_eq!(h.flip(3, 0, 9), Ok(want));
+        assert_eq!(h.flip(3, 1, 9), Ok(want), "whatever the buffer index: the save names one display per frame");
+        assert_eq!(h.display(5), Some(want));
+        assert_eq!(h.flip_reserved(3, 0, 0), Ok((want, None)), "no ticket: ready at once");
+        assert_eq!((h.flips(), h.note_flip()), (3, 3), "a display query is not a flip");
+        assert!(!h.display_busy(3, 0));
+        h.eop(5);
+        h.eop(6);
+        assert_eq!((h.eops(), inner.eops.load(Ordering::Relaxed)), (2, 0), "counted here, not forwarded");
+        assert_eq!(inner.flips.load(Ordering::Relaxed), 0);
+        // Memory, clock, limits and the wait budget are the inner host's.
+        h.wr32(0x1000, 0xAABB_CCDD);
+        h.wr64(0x2000, 0x1122_3344_5566_7788);
+        assert_eq!((inner.rd32(0x1000), inner.rd64(0x2000)), (0xAABB_CCDD, 0x1122_3344_5566_7788));
+        inner.wr32(0x3000, 77);
+        assert_eq!((h.rd32(0x3000), h.rd64(0x2000)), (77, 0x1122_3344_5566_7788));
+        h.fill32(0x4000, 5, 3);
+        assert_eq!((inner.rd32(0x4000), inner.rd32(0x4008), inner.rd32(0x400C)), (5, 5, 0));
+        h.copy(0x5000, 0x4000, 12);
+        assert_eq!((inner.rd32(0x5000), inner.rd32(0x5008)), (5, 5));
+        assert!(h.valid(0x1000, 0x1000) && !h.valid(0x1_0000_0000, 1));
+        assert!(h.mapped(0x7FFF_FFFC, 4) && !h.mapped(0x8000_0000, 4));
+        assert_eq!(h.wait_budget(), Duration::from_millis(123));
+        let (c1, c2) = (h.clock(), h.clock());
+        assert!(c2 > c1, "the inner clock counts");
+        assert!(h.check_read(0x1000, 4, "x") && !h.frame_start_stale(0x1000, 4));
+        inner.mark_stale(0x1000);
+        assert!(h.frame_start_stale(0x1000, 4), "the inner's own answer");
+        assert!(!h.shutting_down());
+        drop((h, save));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_frame_with_no_display_fails_its_flip_by_name_and_is_still_counted() {
+        let (save, dir) = save_with("lrrhost-nodisplay", "", false);
+        let h = ReplayHost::over(Arc::new(SparseHost::new()), save.clone(), 0).unwrap();
+        assert_eq!(h.flip(1, 0, 0), Err(ERR_NO_DISPLAY));
+        assert_eq!(h.flip_reserved(1, 0, 0), Err(ERR_NO_DISPLAY));
+        assert_eq!(h.display(0), None);
+        assert!(!h.display_busy(1, 0));
+        assert_eq!(h.note_flip(), 2);
+        // A frame the save does not have is refused by name when the host is made.
+        assert!(ReplayHost::over(Arc::new(SparseHost::new()), save.clone(), 1).is_err());
+        drop((h, save));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The host over a save answers the five facts from frame 0's list; the same host is the one the arena asks.
+    #[test]
+    fn the_replay_host_answers_the_facts_of_its_frame() {
+        let (save, dir) = save_with("lrrhost-facts", &format!("{HOLE_LINES}nonres.0.0=9000 a000\nnonres.0.1=1000 2000\n"), true);
+        let h = ReplayHost::over(Arc::new(SparseHost::new()), save.clone(), 0).unwrap();
+        let holes = table();
+        for a in probes(&holes) {
+            assert_eq!(h.save_hole(r(a, 4)), save_hole_of(&holes, r(a, 4)));
+            assert_eq!(h.save_hole_besides(r(a, 0x1_0000), "target_dcc"), save_hole_besides_of(&holes, r(a, 0x1_0000), "target_dcc"));
+        }
+        assert_eq!((h.save_hole_at(0x6100_0000), h.gpu_image_from(0x6100_0001), h.non_resident(r(0x9800, 8))), (Some("target_depth"), Some(0x6200_0000), true));
+        assert!(!h.non_resident(r(0x2000, 8)));
+        // The game's own host (`LiveHost::new()`), over the same ranges, names nothing.
+        let game = LiveHost::new();
+        assert_eq!((game.save_hole(r(0x6100_0000, 4)), game.gpu_image_from(0)), (None, None));
+        drop((h, save));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The worker (`mod.rs`) takes its reader's host and its start seed from `live`, once per thread start, in this order.
+    #[test]
+    fn the_worker_asks_live_for_its_host_and_seeds_its_reader_once() {
+        let m = include_str!("../mod.rs");
+        let worker = &m[m.find("pub(super) fn worker(").unwrap()..];
+        let new = worker.find("Reader::new(name, q.id, q.id != super::GFX, live::host(),").expect("the reader is made over live::host()");
+        let seed = worker.find("live::seed_start(&mut reader, q.id);").expect("the reader is seeded");
+        assert!(new < seed && seed < worker.find("reader.wait_flag").unwrap() && seed < worker.find("loop {").unwrap());
+        assert_eq!(worker.matches("live::seed_start(").count(), 1);
+        assert!(!worker.contains("Arc::new(LiveHost::new())"), "no second host of the process's own in the worker");
+    }
+}

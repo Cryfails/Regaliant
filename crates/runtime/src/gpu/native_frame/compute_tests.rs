@@ -302,9 +302,11 @@ fn cs_rows_reach_the_window_report_cumulatively_over_all_queues() {
     assert_eq!(cs[0], "NFRAME CS total decoded=5 direct=4 indirect=1 programs=1 unhashed=0 recorded=0 refused=0", "{rows:?}");
     assert!(cs.iter().any(|r| **r == format!("NFRAME CS program={h:016x} readback=- direct=4 indirect=1")), "{cs:?}");
     assert!(rows.last().unwrap().starts_with("NFRAME WINDOW"));
-    // The CS rows sit between the SKIP rows and the WINDOW row.
+    // The CS rows sit after the SKIP and NOTE rows and before the WINDOW row. NOTE rows (the FLIP mode census, `Skips::note_once`, rendered by
+    // `render_rows` between SKIP and CS since cp4refuse) are not refusals; this stream's FLIPs carry mode 0, so one NOTE row precedes the CS rows.
     let first_cs = rows.iter().position(|r| r.starts_with("NFRAME CS ")).unwrap();
-    assert!(rows[..first_cs].iter().all(|r| r.starts_with("NFRAME READ") || r.starts_with("NFRAME SKIP")));
+    assert!(rows[..first_cs].iter().all(|r| r.starts_with("NFRAME READ") || r.starts_with("NFRAME SKIP") || r.starts_with("NFRAME NOTE")));
+    assert!(rows[..first_cs].iter().any(|r| r == "NFRAME NOTE name=flip_mode_unread:0"), "{rows:?}");
     super::reset_registry();
 }
 

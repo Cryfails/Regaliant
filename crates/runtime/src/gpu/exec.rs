@@ -4975,6 +4975,7 @@ fn compute_pipe_create(tr: &super::shaders::Translated, addr: u64, push_mode: bo
     let t0 = std::time::Instant::now();
     // (Its translation-independent id, written with its key when it is used: `pipeuse`.)
     super::pipeuse::register(key, || super::pipeuse::compute_id(tr));
+    super::pipeuse::register_job(key, || super::pipeuse::compute_job(tr));
     let pipe = compute_pipeline(&tr.out, push_mode, Some(key))?;
     super::compile::note_program(addr);
     super::precompile::note_compute_pipeline(addr, tr);

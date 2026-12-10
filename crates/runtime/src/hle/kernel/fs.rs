@@ -493,6 +493,9 @@ fn console_write(fd: i32, data: &[u8]) {
         // The title loads a world (its own line at every level load): `maskwait subload`'s window.
         if line.contains("Loading world") {
             crate::cullread::note_level_load();
+            // (The pipelines its level uses are made live at the load, off the frame, the level's
+            // own set first: `gpu::preload`, `gpu::levelset`.)
+            crate::gpu::preload::level_load(line);
         }
         // Developer automation (tools/tour.py) asks for a screenshot by
         // printing `dsport-shot: <name>` (taken at the next flip).

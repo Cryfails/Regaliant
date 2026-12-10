@@ -18,6 +18,15 @@ mod dma_stream_tests;
 use super::reader::{Flow, Reader};
 use super::submit::{Effect, Stop, WaitEnd, WaitReq};
 use super::name;
+#[path = "dma_ranges.rs"]
+mod dma_ranges;
+use dma_ranges::DmaRanges;
+
+/// The most disjoint copy ranges the label book keeps (the tests fill past it).
+#[cfg(test)]
+pub(super) fn dma_ranges_max() -> usize {
+    dma_ranges::MAX_RANGES
+}
 use crate::hle::libs::agc_cmd::op;
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
@@ -218,6 +227,8 @@ pub trait LiveCp: Send + Sync {
 #[derive(Default)]
 pub struct LabelBook {
     written: Mutex<HashSet<u64>>,
+    /// The ranges a DMA_DATA or COPY_DATA wrote: their destinations are not entered in `written` (no label history book of them is kept).
+    block_written: Mutex<DmaRanges>,
 }
 
 impl LabelBook {
@@ -227,6 +238,16 @@ impl LabelBook {
         if !g.contains(&key) {
             g.insert(key);
         }
+    }
+
+    /// A DMA_DATA or COPY_DATA writes `[dst, dst + len)` at walk time (one interval insert).
+    pub fn note_block_write(&self, dst: u64, len: u64) {
+        self.block_written.lock().insert(dst, len);
+    }
+
+    /// Whether a DMA_DATA or COPY_DATA may have written a byte of `[a, a + len)`: a word no entry names may be one of theirs.
+    pub fn block_written(&self, a: u64, len: u64) -> bool {
+        self.block_written.lock().covers(a, len)
     }
 
     pub fn known(&self, a: u64) -> bool {
@@ -801,6 +822,11 @@ impl Reader {
             self.skips.note(name::COPY_DATA_PQ_EXE_STATUS);
             return;
         }
+        // PAL `ME_COPY_DATA_count_sel_enum` 1 (64 bits) with `ME_COPY_DATA_dst_sel_enum` 0 (a memory mapped register): no register-pair form is defined.
+        if wide && dst == 0 {
+            self.skips.note(name::COPY_DATA_WIDE_REGISTER);
+            return;
+        }
         if matches!(src, 1 | 2) && !self.host.mapped(src_v, if wide { 8 } else { 4 }) {
             self.skips.note(name::COPY_DATA_SRC_UNREADABLE);
             return;
@@ -830,6 +856,7 @@ impl Reader {
                     self.skips.note(name::COPY_DATA_DST_OUTSIDE_MEMORY);
                     return;
                 }
+                self.book.note_block_write(dst_a, bytes);
                 if let Err(n) = l.copy(dst_a, src_v, bytes) {
                     self.skips.note(n);
                 }
@@ -862,6 +889,7 @@ impl Reader {
                     self.skips.note(name::COPY_DATA_DST_OUTSIDE_MEMORY);
                     return;
                 }
+                self.book.note_block_write(dst_a, bytes);
                 // The words go behind the queue's pending effects (a label of an earlier RELEASE_MEM, an earlier WRITE_DATA word) whenever the
                 // reader has a spine, not only behind recorded GPU work: written at once when none is pending (`Spine::write_words`).
                 if live.is_some() || self.spine.is_some() {
@@ -933,6 +961,8 @@ impl Reader {
         if !self.before_live_cpu_write(dst, dst_len) {
             return;
         }
+        // (A register source filling fewer than four bytes writes one dword: the range is at least that, never less than what is written.)
+        self.book.note_block_write(dst, dst_len.max(4));
         let live = self.live_recording();
         match src_sel {
             2 => {
@@ -1263,6 +1293,8 @@ impl Reader {
                 name::WAIT_WORD_CPU_REWRITTEN
             } else if self.book.known(a) {
                 name::WAIT_TIMEOUT
+            } else if self.book.block_written(a, bytes) {
+                name::DMA_LABEL_BOOK_NOT_REACHED
             } else {
                 name::WAIT_WORD_NO_WRITER
             };
@@ -1280,6 +1312,8 @@ impl Reader {
         let index = a(1) as i32;
         let arg = addr64(a(3), a(4)) as i64;
         self.counts.flips += 1;
+        // The mode word (a(2)) is read by no one and no source defines its values: on record once per distinct value (a census note, no refusal).
+        self.skips.note_once(name::FLIP_MODE_UNREAD, a(2));
         let host = self.host.clone();
         // L4: the flip's picture is copied in the batch this flip closes (nothing without a live engine and a present worker).
         let ticket = match &self.live {

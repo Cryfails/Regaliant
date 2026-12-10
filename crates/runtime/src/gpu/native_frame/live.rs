@@ -3131,7 +3131,7 @@ impl Host for GuardHost {
 // The windows' rules are in `winhost` (generic over the device and the memory map, so a fake host runs them in unit tests); the engine's
 // are `VkWindows` there. Here: the engine's windows by the static the memory manager's decommit rule asks.
 #[path = "winhost.rs"]
-mod winhost;
+pub(in crate::gpu::native_frame) mod winhost;
 pub use winhost::VkWindows;
 use winhost::VK_COUNTS;
 

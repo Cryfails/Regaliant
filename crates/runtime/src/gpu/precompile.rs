@@ -209,6 +209,7 @@ pub fn set_store(path: std::path::PathBuf) {
         let _ = std::fs::create_dir_all(dir);
     }
     super::pipeuse::set_path(&path);
+    super::levelset::set_path(&path);
     let _ = STORE.set(path);
 }
 
@@ -785,6 +786,12 @@ pub(crate) fn boostable_lowest() {
     lower();
 }
 
+/// The calling thread at normal priority (a level's own pipelines at its load, `preload::background`).
+pub(crate) fn normal_priority() {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_NORMAL};
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL) };
+}
+
 /// The lowest priority again (after each job).
 fn lower() {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_LOWEST};
@@ -1008,6 +1015,31 @@ fn run_gfx(i: usize, keep_ok: bool) {
 /// A learned job for the startup preload (`gpu::preload`): its rank and what it makes.
 pub(crate) struct PreJob(u32, Job);
 
+impl PreJob {
+    /// What names the job in this process: (0, code hash) a compute program, (1, recipe index) a
+    /// learned graphics pipeline, (2, address) an object's job. The preload marks a job done by
+    /// it, so the pass at a level load makes only what is left (`gpu::preload`).
+    pub(crate) fn id(&self) -> (u8, u64) {
+        match self.1 {
+            Job::Code(h) => (0, h),
+            Job::Gfx(i) => (1, i as u64),
+            Job::Addr(a) => (2, a),
+        }
+    }
+
+    /// The level-set job this job is (`levelset`): a compute program by its code hash, a learned
+    /// graphics pipeline by its stages' code hashes; None for an object's job (no program
+    /// known without the object). A lock of the learned recipes for a graphics job.
+    pub(crate) fn level_job(&self) -> Option<super::levelset::LevelJob> {
+        use super::levelset::LevelJob;
+        match self.1 {
+            Job::Code(h) => Some(LevelJob::Compute(h)),
+            Job::Gfx(i) => gfx_learned(|g| g.recipes.get(i).map(|e| LevelJob::Graphics(e.1.vs, e.1.ps))),
+            Job::Addr(_) => None,
+        }
+    }
+}
+
 /// What a candidate of the startup preload makes: a compute translation, or a graphics pair
 /// with its state.
 pub(crate) enum Item {
@@ -1023,6 +1055,16 @@ pub(crate) struct Cand {
     pub rank: u32,
     pub last_session: Option<u64>,
     pub item: Item,
+}
+
+impl Cand {
+    /// The level-set job that makes this pipeline (`levelset`), from its translations' keys.
+    pub(crate) fn level_job(&self) -> super::levelset::LevelJob {
+        match &self.item {
+            Item::C(tr) => super::pipeuse::compute_job(tr),
+            Item::G(vs, ps, _) => super::pipeuse::gfx_job(vs, ps.as_deref()),
+        }
+    }
 }
 
 /// Jobs the startup preload skipped because a stage's kept code is not a program (`real_program`).
@@ -1058,10 +1100,12 @@ pub(crate) fn preload_jobs() -> Vec<PreJob> {
     learned_jobs().into_iter().map(|(r, j)| PreJob(r, j)).collect()
 }
 
-/// Translates a job (from the on-disk cache when it holds the translation) and keeps the
-/// pipelines whose binaries the store holds, those a recent session used (`pipeuse`) marked: a
-/// compile is left to play, a file read is not.
-pub(crate) fn preload_resolve(j: &PreJob, out: &mut Vec<Cand>) {
+/// Translates a job (from the on-disk cache when it holds the translation) and hands each
+/// pipeline whose binaries the store holds to `out` the moment its translation is loaded, those
+/// a recent session used (`pipeuse`) marked: a compile is left to play, a file read is not. The
+/// caller makes the pipeline there and then (a pipeline per translation, not every translation
+/// first: the time cap of a long first step left the second with nothing, 2026-12-10).
+pub(crate) fn preload_resolve(j: &PreJob, out: &mut impl FnMut(Cand)) {
     let rank = j.0;
     let mut keep = |kind: char, key: u64, item: Item| {
         if super::pcache::stored_cheap(kind, key) {
@@ -1072,7 +1116,7 @@ pub(crate) fn preload_resolve(j: &PreJob, out: &mut Vec<Cand>) {
                 Item::G(vs, ps, state) => super::pipeuse::gfx_id(vs, ps.as_deref(), state),
             };
             let last_session = super::pipeuse::recent_session_or_id(key, id);
-            out.push(Cand { kind, key, rank, last_session, item });
+            out(Cand { kind, key, rank, last_session, item });
         }
     };
     match j.1 {
@@ -1464,7 +1508,17 @@ fn learn(code_hash: u64, spec: &Spec) {
     if !local_ok(spec.cs_local_size) {
         return;
     }
-    let s = Seen { rsrc2: spec.cs_rsrc2, local: spec.cs_local_size, wave64: spec.wave64, resources: spec.resources.clone(), batched: spec.batched };
+    learn_seen(code_hash, seen_of(spec));
+}
+
+/// What a compute translation's key spec adds to its program's learned specs (a final `B` in
+/// the store line when it is the batched form: `Spec::batched`, its own key).
+fn seen_of(spec: &Spec) -> Seen {
+    Seen { rsrc2: spec.cs_rsrc2, local: spec.cs_local_size, wave64: spec.wave64, resources: spec.resources.clone(), batched: spec.batched }
+}
+
+/// Adds `s` to the program's learned specs once, and to the store: true when it was new.
+fn learn_seen(code_hash: u64, s: Seen) -> bool {
     let new = learned(|m| {
         let rank = LINES.load(Ordering::Relaxed) as u32;
         let v = &mut m.entry(code_hash).or_insert_with(|| (rank, Vec::new())).1;
@@ -1476,13 +1530,57 @@ fn learn(code_hash: u64, spec: &Spec) {
         }
     });
     if !new {
-        return;
+        return false;
     }
     STATS[LEARNT].fetch_add(1, Ordering::Relaxed);
     store_line(&format_line(code_hash, &s));
     if let Some(a) = LEARN_ADDR.with(|c| c.get()) {
         keep_code(a, code_hash);
     }
+    true
+}
+
+/// A program's batched form was made (`compile::run_batched`; its run-time variant has its own
+/// key spec, `note_run_time_variant`): its key
+/// spec is stored with the program's learned specs, so the next start makes the batched
+/// pipeline at load (`preload_resolve`) as it makes the unbatched one. Until 2026-12-10 the line
+/// was written only when the batched translation was missing at the moment of its first use
+/// (`first_translation`): one found cached, or one made through the run-time variant's path, left
+/// none, and the form was compiled in the background at every start. Once per spec (a set
+/// lookup); never in the frame.
+pub(crate) fn note_batched(addr: u64, spec: &Spec) {
+    if !spec.batched || super::tune::precompile() == 0 {
+        return;
+    }
+    let Ok(code_hash) = super::shaders::program_hash(addr) else { return };
+    LEARN_ADDR.with(|c| c.set(Some(addr)));
+    learn(code_hash, spec);
+    LEARN_ADDR.with(|c| c.set(None));
+}
+
+/// Whether `spec` is a batched compute form whose typed buffers are all taken at run time: the
+/// run-time variant (`shaders::with_fmt_rt`) a dispatch falls back to while its specialized key (one
+/// format and swizzle per typed buffer, `shaders::single_format`) is made. Its key spec is the
+/// specialized one with each typed buffer's `ResSpec::Buffer` format set to
+/// `translate::FORMAT_RT` (`dst_sel` 0), and nothing else changed (`shaders::fmt_run_time`): the
+/// formats the V#s bind are known from the program's dispatches (its learned specs), the
+/// run-time decode reads them from the V# at run time, so the variant is known as soon as the
+/// specialized form is, and a later start can make it at load.
+pub(crate) fn is_run_time_variant(spec: &Spec) -> bool {
+    spec.batched && spec.resources.iter().any(|r| matches!(r, ResSpec::Buffer { format, .. } if *format == rdna::translate::FORMAT_RT))
+}
+
+/// A batched program's run-time variant was made (`compile::run_batched`, beside its specialized
+/// form): its key spec is stored with the program's learned specs as the batched form's is
+/// (`note_batched`), so the next start makes it at load (`preload_resolve`) instead of compiling
+/// it in the background at every start while its dispatches wait on the specialized key. The
+/// store line is the spec's resources with the run-time format (`b255/0`) and the final `B`.
+/// Once per spec (a set lookup); never in the frame.
+pub(crate) fn note_run_time_variant(addr: u64, spec: &Spec) {
+    if !is_run_time_variant(spec) {
+        return;
+    }
+    note_batched(addr, spec);
 }
 
 thread_local! {
@@ -1866,6 +1964,94 @@ mod tests {
         assert!(t == s);
         assert!(parse("zz 1 2 3 4 1").is_none());
         assert!(parse("12 84 64 1 1 1 q7").is_none());
+    }
+
+    /// The batched form's key spec is a learned variant of its own (`note_batched`): stored once,
+    /// beside the unbatched one, with the final `B` the preload reads back into a batched spec.
+    #[test]
+    fn batched_key_is_a_stored_variant() {
+        let words = "s1 c 12 0 0 0 614c01e1 64,1,1 152 0 - - - - 1 0 0 - 0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0 - b0.0,b20.4,b20.4";
+        let mut spec = Spec::from_words(words).expect("words read");
+        spec.batched = false;
+        let plain = seen_of(&spec);
+        spec.batched = true;
+        let batched = seen_of(&spec);
+        assert!(!plain.batched && batched.batched && plain != batched);
+        let h = 0x0ba7_c4ed_0000_0001u64;
+        assert!(learn_seen(h, plain.clone()));
+        assert!(learn_seen(h, batched.clone()));
+        assert!(!learn_seen(h, batched.clone()), "stored once");
+        assert_eq!(learned(|m| m[&h].1.iter().filter(|s| s.batched).count()), 1);
+        assert_eq!(learned(|m| m[&h].1.len()), 2);
+        let line = format_line(h, &batched);
+        assert!(line.trim_end().ends_with(" B") && !format_line(h, &plain).contains(" B"));
+        let (h2, back) = parse(line.trim_end()).unwrap();
+        assert!(h2 == h && back == batched && back.batched);
+        // (An unbatched spec is never noted as a batched form.)
+        spec.batched = false;
+        note_batched(0, &spec);
+        assert_eq!(learned(|m| m[&h].1.len()), 2);
+    }
+
+    /// The run-time variant's key spec is a learned variant of its own: the batched form's spec
+    /// with the typed buffers read at run time, stored once beside the specialized one with the
+    /// run-time format, and read back as the same spec.
+    #[test]
+    fn run_time_variant_key_is_a_stored_variant() {
+        let words = "s1 c 12 0 0 0 614c01e1 64,1,1 152 0 - - - - 1 0 0 - 0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0 - b0.0,b20.4,b20.4";
+        let mut spec = Spec::from_words(words).expect("words read");
+        spec.batched = true;
+        // (A typed buffer of a known format: the specialized form; the run-time form is that
+        // with its format at run time, as `shaders::fmt_run_time` builds it.)
+        let mut specialized = spec.clone();
+        specialized.resources = vec![ResSpec::Buffer { format: 20, dst_sel: 4 }, ResSpec::Sampler];
+        let mut rt = specialized.clone();
+        rt.resources[0] = ResSpec::Buffer { format: rdna::translate::FORMAT_RT, dst_sel: 0 };
+        assert!(!is_run_time_variant(&specialized) && is_run_time_variant(&rt));
+        // (Unbatched with the run-time format: not this variant, a launcher form.)
+        let mut plain_rt = rt.clone();
+        plain_rt.batched = false;
+        assert!(!is_run_time_variant(&plain_rt));
+        // (No typed buffer at all: no run-time variant.)
+        let mut none = specialized.clone();
+        none.resources = vec![ResSpec::Sampler];
+        assert!(!is_run_time_variant(&none));
+        let h = 0x0ba7_c4ed_0000_0002u64;
+        let (s, r) = (seen_of(&specialized), seen_of(&rt));
+        assert!(s != r);
+        assert!(learn_seen(h, s.clone()));
+        assert!(learn_seen(h, r.clone()));
+        assert!(!learn_seen(h, r.clone()), "stored once");
+        assert_eq!(learned(|m| m[&h].1.len()), 2);
+        let line = format_line(h, &r);
+        assert!(line.contains(" b255/0") && line.trim_end().ends_with(" B"), "{line}");
+        let (h2, back) = parse(line.trim_end()).unwrap();
+        assert!(h2 == h && back == r && back.batched);
+        // (The learned Seen builds the run-time variant's key spec again: the buffer stays at run
+        // time, the form batched.)
+        assert_eq!(back.resources[0], ResSpec::Buffer { format: rdna::translate::FORMAT_RT, dst_sel: 0 });
+        // (Not a run-time variant: nothing noted, whatever the address.)
+        note_run_time_variant(0, &specialized);
+        assert_eq!(learned(|m| m[&h].1.len()), 2);
+    }
+
+    /// A job names itself by kind and number: the preload marks it done by it.
+    #[test]
+    fn jobs_have_ids() {
+        assert_eq!(PreJob(5, Job::Code(0xabc)).id(), (0, 0xabc));
+        assert_eq!(PreJob(5, Job::Gfx(7)).id(), (1, 7));
+        assert_eq!(PreJob(5, Job::Addr(0x100)).id(), (2, 0x100));
+        assert_ne!(PreJob(1, Job::Code(7)).id(), PreJob(1, Job::Gfx(7)).id());
+    }
+
+    /// A job names its level-set form: a compute program by its code hash, an object's job none.
+    #[test]
+    fn jobs_have_level_forms() {
+        use super::super::levelset::LevelJob;
+        assert_eq!(PreJob(5, Job::Code(0xabc)).level_job(), Some(LevelJob::Compute(0xabc)));
+        assert_eq!(PreJob(5, Job::Addr(0x100)).level_job(), None);
+        // (A graphics job by its recipe's two code hashes; an index that is not there: none.)
+        assert_eq!(PreJob(5, Job::Gfx(usize::MAX)).level_job(), None);
     }
 
     #[test]

@@ -197,7 +197,7 @@ fn native_frame_every_opcode_class_is_counted() {
         pkt(op::DISPATCH_DIRECT, &[1, 1, 1, 1]),
         pkt(op::DISPATCH_INDIRECT, &[0, 0]),
         pkt(op::EVENT_WRITE, &[0x14]),
-        pkt(op::ACQUIRE_MEM, &[0, 0, 0, 0, 0, 0]),
+        pkt(op::ACQUIRE_MEM, &[0, 0, 0, 0, 0, 0, 0]),
         write_label(label, 7),
         release(label + 8, 9, 1, 0, 0),
         release(label + 16, 0, 3, 0, 0),
@@ -1587,7 +1587,7 @@ fn r12_indirect_buffer_fields_are_followed_or_named() {
     let run = |control: u32| {
         let mut rig = Rig::new();
         let c = child(&mut rig);
-        rig.run(&pkt(op::INDIRECT_BUFFER, &[lo(c), hi(c), control | 2]));
+        rig.run(&pkt(op::INDIRECT_BUFFER, &[lo(c), hi(c), control | 3]));
         rig
     };
     for control in [0u32, 1 << 21, 1 << 23, 1 << 28, 2 << 28, 3 << 28, (1 << 21) | (3 << 28)] {

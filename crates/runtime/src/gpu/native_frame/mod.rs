@@ -28,6 +28,7 @@ pub mod census;
 #[cfg(test)]
 mod cmdscan;
 pub mod draw;
+mod pm4_min;
 pub mod fmtbuf;
 pub mod vtxin;
 pub mod drawstate;
@@ -288,6 +289,9 @@ pub const NO_DETAIL: u32 = u32::MAX;
 #[derive(Clone, Default, Debug)]
 pub struct Skips {
     map: HashMap<(&'static str, u32), u64>,
+    /// Census notes (`note_once`): a value the game sent that no rule refuses and nothing reads, on record once per distinct (name, value).
+    /// Not refusals: they are in no count, no `is_empty`, no `NFRAME WINDOW skips=` total.
+    notes: Vec<(&'static str, u32)>,
 }
 
 impl Skips {
@@ -297,6 +301,27 @@ impl Skips {
 
     pub fn note_detail(&mut self, name: &'static str, detail: u32) {
         *self.map.entry((name, detail)).or_insert(0) += 1;
+    }
+
+    /// A census note, once per distinct (name, detail); true when it is new. One scan of a list that holds a few entries.
+    pub fn note_once(&mut self, name: &'static str, detail: u32) -> bool {
+        if self.notes.contains(&(name, detail)) {
+            return false;
+        }
+        self.notes.push((name, detail));
+        true
+    }
+
+    /// The census notes first made since `base`, rendered `name:detail`, into `out`.
+    pub fn notes_since_into(&self, base: &Skips, out: &mut std::collections::BTreeSet<String>) {
+        for (n, d) in self.notes.iter().filter(|k| !base.notes.contains(k)) {
+            out.insert(format!("{n}:{d}"));
+        }
+    }
+
+    /// The census notes of `name`, as details.
+    pub fn notes_of(&self, name: &str) -> Vec<u32> {
+        self.notes.iter().filter(|(n, _)| *n == name).map(|(_, d)| *d).collect()
     }
 
     /// `n` refusals of `name` at once (the live consumers' holes, counted by name between two submissions).
@@ -322,6 +347,7 @@ impl Skips {
 
     pub fn since(&self, base: &Skips) -> Skips {
         let mut out = Skips::default();
+        out.notes = self.notes.iter().filter(|k| !base.notes.contains(k)).copied().collect();
         for (k, c) in &self.map {
             let d = c.saturating_sub(base.map.get(k).copied().unwrap_or(0));
             if d > 0 {
@@ -347,6 +373,8 @@ fn render_name(n: &str, detail: u32) -> String {
             || n == name::EVENT_ADDRESS_HIGH_BITS
             || n == name::STREAMOUT_STAT_EVENT_UNMODELLED
             || n == name::CP_ENGINE_SEL_UNDEFINED
+            || n == name::PACKET_PAST_RANGE_END
+            || n == name::PACKET_PAYLOAD_SHORT
             || n == name::PREDICATED_PACKET_UNMODELLED => format!("{n}:{d:#04x}"),
         d if n == name::PREDICATION_FIELD_UNMODELLED
             || n == name::EVENT_INDEX_UNMODELLED
@@ -356,6 +384,7 @@ fn render_name(n: &str, detail: u32) -> String {
             || n == name::RELEASE_MEM_DST_SEL_UNMODELLED
             || n == name::RELEASE_MEM_EVENT_INDEX_UNMODELLED
             || n == name::REG_INDEX_UNMODELLED
+            || n == name::PRIVATE_FIELD_UNMODELLED
             || n == name::LOAD_PACKET_LAYOUT_UNMODELLED
             || n == name::LOAD_PACKET_INDEX_UNMODELLED
             || n == name::REG_BEYOND_FILE => format!("{n}:{d}"),
@@ -489,9 +518,28 @@ pub mod name {
     pub const DMA_DATA_INDIRECT_UNMODELLED: &str = "dma_data_indirect_unmodelled";
     /// A COPY_DATA with pq_exe_status (bit 29, the compute engine's phase update): not carried out.
     pub const COPY_DATA_PQ_EXE_STATUS: &str = "copy_data_pq_exe_status_unmodelled";
+    /// A COPY_DATA with count_sel 1 (64 bits of data, PAL `ME_COPY_DATA_count_sel_enum`) and dst_sel 0 (a memory mapped register,
+    /// `ME_COPY_DATA_dst_sel_enum`): PAL defines no register-pair form, so what the second dword is written to is undefined. Nothing is written.
+    pub const COPY_DATA_WIDE_REGISTER: &str = "copy_data_wide_register";
+    /// Census note (not a refusal): the mode word of a FLIP private packet. Nothing reads it (the flip's handle, index and argument are read; the
+    /// video-out submit-flip ignores its mode too) and no source defines its values; one note per distinct value, detail the value
+    /// (`flip_mode_unread:<n>`).
+    pub const FLIP_MODE_UNREAD: &str = "flip_mode_unread";
     pub const CONTEXT_POP_EMPTY: &str = "context_state_pop_empty";
     pub const CONTEXT_OP_UNKNOWN: &str = "context_state_op_";
     pub const BRANCH_CONDITION_UNREADABLE: &str = "branch_condition_unreadable";
+    /// A packet whose payload passes the end of its range (its submission's buffer, an indirect buffer, a chained buffer): not run, the buffer's
+    /// walk ends. The detail is the opcode. (A packet that also leaves guest memory is the stop `packet_overruns_its_buffer`.)
+    pub const PACKET_PAST_RANGE_END: &str = "packet_past_range_end";
+    /// A packet with fewer payload dwords than its opcode's minimum (PAL's packet sizes, `pm4_min::PAYLOAD_MIN`), or a private NOP operation with
+    /// fewer arguments than the library writes for it: not run. The detail is the opcode, or `0x100 | operation` for a private operation.
+    pub const PACKET_PAYLOAD_SHORT: &str = "packet_payload_short";
+    /// A private NOP operation (BRANCH) with a bit set in a word no source defines (`pm4_min::branch_field_unmodelled`): not run. The detail is the operation.
+    pub const PRIVATE_FIELD_UNMODELLED: &str = "private_field_unmodelled";
+    /// A wait that timed out on a word no label book entry names while a DMA_DATA or COPY_DATA has written memory in this run: the copy or fill may have
+    /// written the word, and no label history book of the DMA's writes is kept (they are run at walk time, behind the queue's pending effects), so the
+    /// word cannot be called one no reader queue wrote. Replaces `wait_word_no_writer` for such a wait.
+    pub const DMA_LABEL_BOOK_NOT_REACHED: &str = "dma_label_book_not_reached";
 
     // Stops: the command stream itself cannot be read.
     pub const STOP_BAD_HEADER: &str = "bad_packet_header";
@@ -555,6 +603,7 @@ pub fn render_rows(end: &WindowEnd) -> Vec<String> {
     let mut queues: Vec<&QueueWindow> = end.queues.iter().collect();
     queues.sort_by_key(|q| (q.queue != "gfx", q.queue.clone()));
     let mut skips: BTreeMap<String, u64> = BTreeMap::new();
+    let mut notes: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut unknown_ops = 0;
     let mut cs = compute::CsCounts::default();
     for q in &queues {
@@ -569,11 +618,15 @@ pub fn render_rows(end: &WindowEnd) -> Vec<String> {
             c.events, c.display_waits,
         ));
         q.skips.add_into(&mut skips);
+        q.skips.notes_since_into(&Skips::default(), &mut notes);
         cs.add(&q.cs);
         unknown_ops += q.skips.unknown_ops();
     }
     for (n, c) in &skips {
         rows.push(format!("NFRAME SKIP name={n} count={c}"));
+    }
+    for n in &notes {
+        rows.push(format!("NFRAME NOTE name={n}"));
     }
     rows.extend(cs.rows());
     for (queue, n) in &end.stops {
@@ -913,9 +966,13 @@ mod compute_tests;
 #[cfg(test)]
 mod hostlife_tests;
 #[cfg(test)]
+mod pm4_min_tests;
+#[cfg(test)]
 mod source_wall;
 #[cfg(test)]
 mod fmtbuf_device_tests;
+#[cfg(test)]
+mod cp4refuse_tests;
 #[cfg(test)]
 mod live_host_tests;
 #[cfg(test)]

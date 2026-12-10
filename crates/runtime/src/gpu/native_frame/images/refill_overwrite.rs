@@ -31,7 +31,7 @@ use super::refill::TextureUse;
 use super::*;
 
 /// The layers of `rects` (layer, rectangle in texels of one level of `extent`) that cover their whole level, in order of layer.
-pub(super) fn covered_layers(extent: (u32, u32), rects: &[(u32, CoverRect)]) -> Vec<u32> {
+pub fn covered_layers(extent: (u32, u32), rects: &[(u32, CoverRect)]) -> Vec<u32> {
     let mut layers: Vec<u32> = rects.iter().map(|r| r.0).collect();
     layers.sort_unstable();
     layers.dedup();

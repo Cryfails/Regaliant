@@ -40,6 +40,8 @@ mod ledger;
 mod planes;
 mod refill;
 mod refill_overwrite;
+#[cfg(test)]
+pub use refill_overwrite::covered_layers as covered_layers_of;
 mod refill_slots;
 mod samplercap;
 mod sheet;

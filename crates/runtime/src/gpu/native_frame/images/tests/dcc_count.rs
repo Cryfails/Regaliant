@@ -16,6 +16,12 @@
 //! - a refused use is a *same group candidate* when the surface's previous use was by a draw and every command from it to this one is a draw on the
 //!   same queue binding the same targets (the draw lane's group would hold the surface across the write; the lane ends it, `refill_owed`).
 //!
+//! Rule P1 (`images/refill_overwrite.rs`) is counted too: a dispatch use whose program only stores to the image (no load, no image atomic), whose store
+//! proof (`storeproof::dispatch_rects`, a direct launch of whole groups from the origin) covers every texel of the one level and every layer its T#
+//! views, and whose surface is that one level (T# `max_mip` 0, base level 0), drops the marks of the writes before it (`p1_cleared`, `live_p1_cleared`):
+//! it is not refused, and the later uses are refused only by writes after it. A surface of several levels, a multi-level view or a store the proof
+//! does not hold is never counted as cleared (the scan's unit is the surface: fewer clears, more refusals than the engine).
+//!
 //! Upper bound: the unit is the surface, not the (level, layer) cell (a use whose view misses the written cells is not refused by the engine), a
 //! write is told whole by its extent (a V# extent may exceed what the shader writes), and a whole clear of the surface after the write (which
 //! clears its mark) is not seen on the CPU. A write by a shader through a global base without a proven extent is counted apart and not placed.
@@ -50,13 +56,14 @@ pub(super) struct Cmd {
     sig: Vec<u64>,
 }
 
-/// One use of a surface by a command: (surface base, the surface's bytes, command index, is a compressed use).
+/// One use of a surface by a command: (surface base, the surface's bytes, command index, is a compressed use, rule P1 drops the marks at it).
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Use {
     base: u64,
     len: u64,
     cmd: usize,
     compressed: bool,
+    clears: bool,
 }
 
 /// One recorded write over guest memory: (time, base, bytes, by a shader).
@@ -90,6 +97,10 @@ pub(super) struct Counts {
     pub refused_dispatches: u64,
     /// Of those, the draws that are a same group candidate.
     pub refused_in_group: u64,
+    /// The uses rule P1 cleared that the marks would have refused, and those that would have been refused if every compressed surface already
+    /// existed when the frame began.
+    pub p1_cleared: u64,
+    pub live_p1_cleared: u64,
     /// The commands that would be refused if every compressed surface already existed when the frame began (a frame after the first of a run:
     /// a write before the surface's first use of the frame marks the surface the earlier frame made): draws, dispatches.
     pub live_draws: u64,
@@ -135,13 +146,31 @@ pub(super) fn count(cmds: &[Cmd], uses: &[Use], writes: &[Write]) -> Counts {
         sorted.sort_by_key(|u| u.cmd);
         let (mut hits, mut live_hits) = (0u64, 0u64);
         let earliest = meeting.iter().map(|w| w.time).min().unwrap_or(u64::MAX);
+        // The time of the last use that dropped the marks (rule P1): only writes after it are owed.
+        let (mut cleared_at, mut live_cleared_at) = (-1i64, -1i64);
         for (k, u) in sorted.iter().enumerate() {
             let t = use_time(u.cmd);
-            if earliest < t {
-                live_hits += 1;
-                live.insert(u.cmd);
+            let live_owed = meeting.iter().any(|w| w.time as i64 > live_cleared_at && w.time < t);
+            if live_owed {
+                if u.clears {
+                    c.live_p1_cleared += 1;
+                } else {
+                    live_hits += 1;
+                    live.insert(u.cmd);
+                }
             }
-            if k == 0 || !after.iter().any(|w| w.time < t) {
+            if u.clears {
+                live_cleared_at = t as i64;
+            }
+            let owed = after.iter().any(|w| w.time as i64 > cleared_at && w.time < t);
+            if u.clears {
+                cleared_at = t as i64;
+            }
+            if k == 0 || !owed {
+                continue;
+            }
+            if u.clears {
+                c.p1_cleared += 1;
                 continue;
             }
             hits += 1;
@@ -241,6 +270,56 @@ impl Host for Rec {
     }
 }
 
+/// For each resource of a dispatch: whether rule P1 would drop the marks at its use (a storage image the program only stores to, whose stores are proven
+/// to cover every texel of its one level and each layer of its view; see the module text). `payload`: DISPATCH_DIRECT's dimensions and initiator.
+fn p1_clears(d: &stagedecode::DispatchStage, regs: &crate::gpu::native_frame::regs::Regs, payload: &[u32]) -> Vec<bool> {
+    use crate::gpu::native_frame::compute::{REG_NUM_THREAD_X, REG_RSRC2, REG_START_X, REG_USER_DATA, INITIATOR_USE_THREAD_DIMENSIONS};
+    use crate::gpu::native_frame::regs::Space;
+    use crate::gpu::native_frame::storeproof;
+    let mut out = vec![false; d.plan.resources.len()];
+    // A direct launch only (no arguments buffer): the packet carries the three dimensions and the initiator.
+    let (Some(&dx), Some(&dy), Some(&dz), Some(&init)) = (payload.first(), payload.get(1), payload.get(2), payload.get(3)) else { return out };
+    let mut local = [0u32; 3];
+    for (k, l) in local.iter_mut().enumerate() {
+        let w = regs.get(Space::Sh, REG_NUM_THREAD_X + k as u32);
+        if w >> 16 != 0 {
+            return out;
+        }
+        *l = w & 0xFFFF;
+    }
+    let start = [regs.get(Space::Sh, REG_START_X), regs.get(Space::Sh, REG_START_X + 1), regs.get(Space::Sh, REG_START_X + 2)];
+    let mut groups = [dx, dy, dz];
+    let mut whole_threads = true;
+    if init & INITIATOR_USE_THREAD_DIMENSIONS != 0 {
+        for k in 0..3 {
+            whole_threads &= groups[k] % local[k].max(1) == 0;
+            groups[k] = groups[k].div_ceil(local[k].max(1));
+        }
+    }
+    let whole_groups = start == [0, 0, 0] && whole_threads && !groups.contains(&0);
+    let rsrc2 = regs.get(Space::Sh, REG_RSRC2);
+    let user_sgprs = (rsrc2 >> 1) & 0x1F;
+    let user: Vec<u32> = (0..user_sgprs).map(|i| regs.get(Space::Sh, REG_USER_DATA + i)).collect();
+    for (i, r) in d.plan.resources.iter().enumerate() {
+        if r.kind != rdna::analysis::ResKind::Image || !r.written || r.read || r.atomic {
+            continue;
+        }
+        let Some(Resolved::Image(t)) = d.resources.get(i) else { continue };
+        if t.max_mip != 0 || t.base_level != 0 || !matches!(t.ty, 8 | 9 | 12 | 13) {
+            continue;
+        }
+        let Ok(shapes) = storeproof::prove(&d.code.insts, &d.plan, i, rsrc2) else { continue };
+        let layers = match t.ty {
+            13 | 12 => (t.base_array, t.depth.max(1).saturating_sub(t.base_array).max(1)),
+            _ => (0, 1),
+        };
+        let rects: Vec<(u32, crate::gpu::native_frame::images::CoverRect)> = storeproof::dispatch_rects(&shapes, &user, groups, local, whole_groups, layers).into_iter().filter(|r| r.1 == 0).map(|(y, _, r)| (y, r)).collect();
+        let covered = crate::gpu::native_frame::images::covered_layers_of((t.width, t.height), &rects);
+        out[i] = (layers.0..layers.0 + layers.1).all(|y| covered.contains(&y));
+    }
+    out
+}
+
 struct Walk {
     stages: NativeStages,
     mem: Arc<VersionedBlocks>,
@@ -261,13 +340,13 @@ impl Walk {
     }
 
     /// The uses and shader writes of one stage's resolved resources.
-    fn resources(&mut self, plan: &rdna::analysis::Plan, resources: &[Resolved], cmd: usize) {
+    fn resources(&mut self, plan: &rdna::analysis::Plan, resources: &[Resolved], cmd: usize, clears: &[bool]) {
         let time = use_time(cmd) + 1;
         for (i, r) in resources.iter().enumerate() {
             let written = plan.resources.get(i).is_some_and(|p| p.written);
             match r {
-                Resolved::Image(t) => self.texture(t, cmd),
-                Resolved::ImageTable(e) => e.iter().flatten().for_each(|t| self.texture(t, cmd)),
+                Resolved::Image(t) => self.texture(t, cmd, clears.get(i).copied().unwrap_or(false)),
+                Resolved::ImageTable(e) => e.iter().flatten().for_each(|t| self.texture(t, cmd, false)),
                 Resolved::Buffer(v) if written => self.writes.lock().push(Write { time, base: v.base, len: v.extent(), shader: true }),
                 Resolved::Global(base, n) if written => match n.or(plan.resources.get(i).and_then(|p| p.proven_extent).map(u64::from)) {
                     Some(len) => self.writes.lock().push(Write { time, base: *base, len, shader: true }),
@@ -278,12 +357,12 @@ impl Walk {
         }
     }
 
-    fn texture(&mut self, t: &crate::gpu::desc::Tsharp, cmd: usize) {
+    fn texture(&mut self, t: &crate::gpu::desc::Tsharp, cmd: usize, clears: bool) {
         if t.base == 0 {
             return;
         }
         if let Some(len) = crate::gpu::images::guest_size(t) {
-            self.uses.push(Use { base: t.base, len, cmd, compressed: t.raw[6] & T_COMPRESSION != 0 });
+            self.uses.push(Use { base: t.base, len, cmd, compressed: t.raw[6] & T_COMPRESSION != 0, clears });
         }
     }
 
@@ -300,7 +379,8 @@ impl Walk {
             if addr != 0 {
                 self.note_header(addr);
                 if let Ok(d) = self.stages.dispatch_stage(&clean.0, &mem) {
-                    self.resources(&d.plan, &d.resources, cmd);
+                    let clears = if c.opcode == op::DISPATCH_DIRECT { p1_clears(&d, &clean.0, c.payload) } else { Vec::new() };
+                    self.resources(&d.plan, &d.resources, cmd, &clears);
                 }
             }
         } else {
@@ -309,14 +389,14 @@ impl Walk {
                 self.note_header(es);
                 if let Ok(s) = self.stages.vertex_stage(&clean.0, &mem, None) {
                     let plan = s.tr.plan.clone();
-                    self.resources(&plan, &s.resources, cmd);
+                    self.resources(&plan, &s.resources, cmd, &[]);
                 }
             }
             if ps != 0 {
                 self.note_header(ps);
                 if let Ok(Some(s)) = self.stages.pixel_stage(&clean.0, &mem) {
                     let plan = s.tr.plan.clone();
-                    self.resources(&plan, &s.resources, cmd);
+                    self.resources(&plan, &s.resources, cmd, &[]);
                 }
             }
             // The targets, bound as `census.rs` `targets_of` reads them (a slot with a format and a target mask nibble).
@@ -329,14 +409,14 @@ impl Walk {
                 }
                 if let Ok(spec) = color_target_spec(&clean.0, slot) {
                     if let Ok(r) = target_bytes(&spec, false) {
-                        self.uses.push(Use { base: r.base, len: r.len, cmd, compressed: spec.compressed });
+                        self.uses.push(Use { base: r.base, len: r.len, cmd, compressed: spec.compressed, clears: false });
                         sig.push(r.base);
                     }
                 }
             }
             if let Ok(spec) = depth_target_spec(&clean.0) {
                 if let Ok(r) = target_bytes(&spec, true) {
-                    self.uses.push(Use { base: r.base, len: r.len, cmd, compressed: spec.compressed });
+                    self.uses.push(Use { base: r.base, len: r.len, cmd, compressed: spec.compressed, clears: false });
                     sig.push(r.base);
                 }
             }
@@ -419,7 +499,7 @@ fn scan_frame(dir: &Path, frame: usize) -> Result<String, String> {
     let c = count(&walk.cmds, &walk.uses, &w);
     let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let mut out = format!(
-        "{name}\t{frame}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+        "{name}\t{frame}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
         c.draws,
         c.dispatches,
         c.compressed_surfaces,
@@ -434,7 +514,9 @@ fn scan_frame(dir: &Path, frame: usize) -> Result<String, String> {
         c.refused_in_group,
         c.live_draws,
         c.live_dispatches,
-        walk.unplaced
+        walk.unplaced,
+        c.p1_cleared,
+        c.live_p1_cleared
     );
     for (base, (len, uses, writes, first_w, last_w, first_use, hits, live_hits)) in &c.per_surface {
         let t = |v: &u64| if *v == u64::MAX { "-".to_string() } else { v.to_string() };
@@ -471,7 +553,7 @@ mod unit {
     }
 
     fn u(base: u64, len: u64, cmd: usize, compressed: bool) -> Use {
-        Use { base, len, cmd, compressed }
+        Use { base, len, cmd, compressed, clears: false }
     }
 
     const S: u64 = 0x10_0000;
@@ -494,6 +576,30 @@ mod unit {
         let c = count(&cmds, &uses, &[Write { time: 0, base: S, len: 4, shader: false }]);
         assert_eq!((c.live_draws, c.live_dispatches, c.surfaces_written_before_only), (3, 0, 1));
         assert_eq!(count(&cmds, &uses, &[]).live_draws, 0);
+    }
+
+    #[test]
+    fn a_use_that_overwrites_the_surface_whole_drops_the_marks_before_it_and_later_writes_mark_again() {
+        let cmds = vec![draw(0, &[S]), dispatch(), draw(0, &[S]), draw(0, &[S])];
+        let w = [Write { time: 2, base: S + 0x10, len: 4, shader: false }];
+        let mut uses = vec![u(S, 0x1000, 0, true), u(S, 0x1000, 1, true), u(S, 0x1000, 2, true), u(S, 0x1000, 3, true)];
+        // Without the rule: the three uses after the write are refused (the dispatch, and the draws 2 and 3).
+        let c = count(&cmds, &uses, &w);
+        assert_eq!((c.refused_draws, c.refused_dispatches, c.p1_cleared), (2, 1, 0));
+        // The dispatch use overwrites the surface whole: it is cleared (not refused) and the draws after it are not refused.
+        uses[1].clears = true;
+        let c = count(&cmds, &uses, &w);
+        assert_eq!((c.refused_draws, c.refused_dispatches, c.p1_cleared), (0, 0, 1));
+        // A write after the clearing use marks again: the draw after the write is refused, the one before it is not.
+        let w2 = [w[0], Write { time: 6, base: S, len: 4, shader: false }];
+        let c = count(&cmds, &uses, &w2);
+        assert_eq!((c.refused_draws, c.refused_dispatches, c.p1_cleared), (1, 0, 1));
+        // Must change nothing: a clearing use with no write before it clears nothing, and a surface that is not compressed is not counted.
+        let c = count(&cmds, &uses, &[]);
+        assert_eq!((c.refused_draws, c.refused_dispatches, c.p1_cleared, c.live_p1_cleared), (0, 0, 0, 0));
+        // A frame after the first of a run: a write before the first use marks the surface the earlier frame made; the clearing use clears it.
+        let c = count(&cmds, &uses, &[Write { time: 0, base: S, len: 4, shader: false }]);
+        assert_eq!((c.live_draws, c.live_dispatches, c.live_p1_cleared), (1, 0, 1), "the first use is owed the write, the clearing use drops it and the draws after it are not: {c:?}");
     }
 
     #[test]

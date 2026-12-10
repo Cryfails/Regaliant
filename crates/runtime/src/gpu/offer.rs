@@ -51,7 +51,7 @@ features! {
     shader_storage_texel_buffer_array_non_uniform_indexing, runtime_descriptor_array,
     vulkan_memory_model, vulkan_memory_model_device_scope, shader_output_layer, shader_output_viewport_index,
     // VkPhysicalDeviceVulkan13Features
-    dynamic_rendering, synchronization2, maintenance4, pipeline_creation_cache_control, subgroup_size_control, compute_full_subgroups,
+    dynamic_rendering, synchronization2, maintenance4, maintenance8, pipeline_creation_cache_control, subgroup_size_control, compute_full_subgroups,
     // extension features (false where the extension is not offered)
     maximal_reconvergence, subgroup_uniform_control_flow, shader_object, extended_dynamic_state, extended_dynamic_state2,
     eds3_polygon_mode, eds3_rasterization_samples, eds3_sample_mask, eds3_alpha_to_coverage_enable, eds3_color_blend_enable,
@@ -132,6 +132,13 @@ fn has_ext(r: &Report, name: &str) -> bool {
 }
 
 impl Report {
+    /// VK_KHR_maintenance8 depends on Vulkan 1.1. The extension name and
+    /// maintenance8 feature must both be present in this physical or enabled report.
+    pub(crate) fn depth_color_copy(&self) -> bool {
+        self.api_version >= vk::API_VERSION_1_1
+            && self.features.maintenance8
+            && self.extensions.contains("VK_KHR_maintenance8")
+    }
     /// A made-up report of a device that offers everything the engine reads, with generous limits (tests).
     #[cfg(test)]
     pub fn everything() -> Self {
@@ -290,7 +297,11 @@ impl Report {
             let mut bary = vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR::default();
             let mut early_late = vk::PhysicalDeviceShaderEarlyAndLateFragmentTestsFeaturesAMD::default();
             let mut interlock = vk::PhysicalDeviceFragmentShaderInterlockFeaturesEXT::default();
+            let mut m8 = super::vk::maintenance8::Features::new(false);
             let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f11).push_next(&mut f12).push_next(&mut f13);
+            if has("VK_KHR_maintenance8") && props.api_version >= vk::API_VERSION_1_1 {
+                f2 = f2.push_next(&mut m8);
+            }
             if has("VK_KHR_shader_maximal_reconvergence") {
                 f2 = f2.push_next(&mut mr);
             }
@@ -375,6 +386,7 @@ impl Report {
                 dynamic_rendering: b(f13.dynamic_rendering),
                 synchronization2: b(f13.synchronization2),
                 maintenance4: b(f13.maintenance4),
+                maintenance8: b(m8.maintenance8),
                 pipeline_creation_cache_control: b(f13.pipeline_creation_cache_control),
                 subgroup_size_control: b(f13.subgroup_size_control),
                 compute_full_subgroups: b(f13.compute_full_subgroups),
@@ -652,6 +664,7 @@ pub(in crate::gpu) fn set_shader_offer(
     let mut report = offer.report.clone();
     report.extensions.retain(|ext| enabled_ext(ext));
     let f = &mut report.features;
+    f.maintenance8 &= report.extensions.contains("VK_KHR_maintenance8");
     f.shader_resource_residency = core.shader_resource_residency != 0;
     f.shader_resource_min_lod = core.shader_resource_min_lod != 0;
     f.shader_output_layer = f12.shader_output_layer != 0;

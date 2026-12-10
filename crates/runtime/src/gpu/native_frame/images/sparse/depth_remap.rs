@@ -367,7 +367,7 @@ struct Scratch {
     memory: vk::DeviceMemory,
     bytes: u64,
     backing: DirectBacking,
-    metadata: Option<DirectBacking>,
+    htile: Option<DirectBacking>,
     region: Rectangle,
     format: vk::Format,
     aspects: vk::ImageAspectFlags,
@@ -382,6 +382,7 @@ struct Scratch {
 pub(in crate::gpu::native_frame::images) struct DepthMoves {
     saved: Vec<Scratch>,
     retired: Vec<Scratch>,
+    uint_retired: Vec<depth_restore::UintScratch>,
     clear_producers: Vec<ClearProducer>,
     lost: Vec<(DsPlane, DirectBacking)>,
     bytes: u64,
@@ -389,7 +390,7 @@ pub(in crate::gpu::native_frame::images) struct DepthMoves {
 
 struct ClearProducer {
     data: DirectBacking,
-    metadata: DirectBacking,
+    htile: DirectBacking,
     plane: DsPlane,
     format: vk::Format,
     layout: depth_layout::PlaneLayout,
@@ -458,14 +459,27 @@ impl DepthMoves {
     }
 
     pub(in crate::gpu::native_frame::images) fn is_empty(&self) -> bool {
-        self.saved.is_empty() && self.retired.is_empty()
+        self.saved.is_empty() && self.retired.is_empty() && self.uint_retired.is_empty()
+    }
+
+    pub(in crate::gpu::native_frame::images) fn check_scratch_budget(&self, bytes: u64) -> Result<(), &'static str> {
+        if self.bytes.checked_add(bytes).is_some_and(|total| total <= SCRATCH_BUDGET) {
+            Ok(())
+        } else {
+            Err(SCRATCH_FULL)
+        }
+    }
+
+    pub(in crate::gpu::native_frame::images) fn retire_uint(&mut self, scratch: depth_restore::UintScratch) {
+        self.bytes += scratch.bytes;
+        self.uint_retired.push(scratch);
     }
 
     fn expire(&mut self) {
         self.lost.retain(|&(_, backing)| direct_backing_survived(backing));
         let mut i = 0;
         while i < self.saved.len() {
-            if direct_backing_survived(self.saved[i].backing) && self.saved[i].metadata.is_none_or(direct_backing_survived) {
+            if direct_backing_survived(self.saved[i].backing) && self.saved[i].htile.is_none_or(direct_backing_survived) {
                 i += 1;
             } else {
                 self.retired.push(self.saved.swap_remove(i));
@@ -503,10 +517,25 @@ impl DepthMoves {
                 i += 1;
             }
         }
+        let mut i = 0;
+        while i < self.uint_retired.len() {
+            let image = self.uint_retired[i].image;
+            if gate.passed(image) {
+                gate.forget(image);
+                let item = self.uint_retired.swap_remove(i);
+                self.bytes -= item.bytes;
+                item.free(placer);
+            } else {
+                i += 1;
+            }
+        }
     }
 
     pub(in crate::gpu::native_frame::images) fn free(&mut self, placer: &memplace::SharedPlacer) {
         for item in self.saved.drain(..).chain(self.retired.drain(..)) {
+            item.free(placer);
+        }
+        for item in self.uint_retired.drain(..) {
             item.free(placer);
         }
         self.bytes = 0;
@@ -550,13 +579,13 @@ impl NativeImages {
         for (which, value) in [(DsPlane::Depth, Some(clear.depth.to_bits())), (DsPlane::Stencil, clear.stencil)] {
             let (Ok(p), Some(value)) = (layout.plane(which), value) else { continue };
             for layer in layers.0..layers.0 + layers.1 {
-                let (Some(data), Ok(Some((metadata, _)))) = (p.layer_range(layer), p.raw_metadata(layer)) else { continue };
-                if metadata.base < fill.lo || metadata.base + metadata.len > fill.hi { continue }
+                let (Some(data), Ok(Some((htile, _)))) = (p.layer_range(layer), p.raw_metadata(layer)) else { continue };
+                if htile.base < fill.lo || htile.base + htile.len > fill.hi { continue }
                 let Some(data) = current_backing(data) else { continue };
-                let Some(metadata) = current_backing(metadata) else { continue };
+                let Some(htile) = current_backing(htile) else { continue };
                 if crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire) != generation { return }
                 self.depth_moves.clear_producers.push(ClearProducer {
-                    data, metadata, plane: which, format: e.format, layout: p, layer, generation, writer,
+                    data, htile, plane: which, format: e.format, layout: p, layer, generation, writer,
                     word: fill.word, value,
                 });
             }
@@ -575,7 +604,7 @@ impl NativeImages {
             && s.layout == p && s.writer == self.stand.epoch && s.generation <= generation;
         let mut payload = None;
         for s in self.depth_moves.clear_producers.iter().filter(|s| matches(s)) {
-            if current_backing(range).is_some_and(|now| now == s.metadata || same_allocation(s.metadata, now))
+            if current_backing(range).is_some_and(|now| now == s.htile || same_allocation(s.htile, now))
                 && p.layer_range(layer).and_then(current_backing).is_some_and(|now| now == s.data || same_allocation(s.data, now))
                 && crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire) == generation
             {
@@ -621,6 +650,14 @@ impl NativeImages {
                 let result = (|| {
                     let layout = plane.raw_db_layout(which, false)?;
                     if !plane.is_plain() && e.levels != 1 { return Err(metaclear::name::EXTENT_UNPROVEN) }
+                    // The DB bind consumes pending fills using the register payload
+                    // and slice coverage. Frame-start ingestion only handles already
+                    // proved producers or raw words without a pending fill.
+                    if let Some((range, _)) = plane.raw_metadata(layer)? {
+                        if self.meta.find(range.base, range.base + range.len) != metaclear::Found::None {
+                            return Ok(());
+                        }
+                    }
                     let before = upload.refused.len();
                     self.ingest_incoming(io.arena, &mut cache, &mut upload, e, plane, &layout, r, (e.width, e.height), 1)?;
                     if upload.refused.len() == before {
@@ -685,10 +722,10 @@ impl NativeImages {
                     let plane = e.checked_plane(r.plane, e.image, (r.level, 1), (r.layer, 1))?;
                     let rec = self.sparse.records.get(&change.id).ok_or(SOURCE_UNPROVEN)?;
                     let addressing = sparse_addressing(e, rec, delta.part, primary, r, plane)?;
-                    Ok::<_, &'static str>((addressing, if plane.is_plain() { None } else { delta.old.metadata }))
+                    Ok::<_, &'static str>((addressing, if plane.is_plain() { None } else { delta.old.htile }))
                 })();
-                let result = prepared.and_then(|(addressing, metadata)| {
-                    self.preserve_rectangle(io, base, old, metadata, r, addressing, (Some(change.id), change.generation))
+                let result = prepared.and_then(|(addressing, htile)| {
+                    self.preserve_rectangle(io, base, old, htile, r, addressing, (Some(change.id), change.generation))
                 });
                 if let Err(why) = result {
                     self.depth_moves.lost.push((r.plane, old));
@@ -704,12 +741,12 @@ impl NativeImages {
     }
 
     fn preserve_rectangle(
-        &mut self, io: &mut Io<'_>, base: u64, backing: DirectBacking, metadata: Option<DirectBacking>, region: Rectangle,
+        &mut self, io: &mut Io<'_>, base: u64, backing: DirectBacking, htile: Option<DirectBacking>, region: Rectangle,
         addressing: Addressing, transaction: (Option<super::SparseId>, u64),
     ) -> Result<(), &'static str> {
         let e = &self.surfaces[&base];
         let plane = e.checked_plane(region.plane, e.image, (region.level, 1), (region.layer, 1))?;
-        if !plane.is_plain() && !metadata.is_some_and(direct_backing_survived) {
+        if !plane.is_plain() && !htile.is_some_and(direct_backing_survived) {
             return Err(SOURCE_UNPROVEN);
         }
         let range = plane.layer_range(region.layer).ok_or(region.plane.layout_error())?;
@@ -753,13 +790,11 @@ impl NativeImages {
         let logical_bytes: u64 = [vk::ImageAspectFlags::DEPTH, vk::ImageAspectFlags::STENCIL]
             .into_iter().filter_map(|a| format_table::aspect_bytes(format, a)).map(u64::from).sum();
         let bytes = (u64::from(spec.extent.width) * u64::from(spec.extent.height) * u64::from(samples) * logical_bytes).next_multiple_of(65536);
-        if self.depth_moves.bytes.checked_add(bytes).is_none_or(|total| total > SCRATCH_BUDGET) {
-            return Err(SCRATCH_FULL);
-        }
+        self.depth_moves.check_scratch_budget(bytes)?;
         let sharing = self.sharing_for_new_image();
         let (image, memory) = self.make_image(&spec, None, &sharing)?;
-        let bytes = unsafe { ctx().device.get_image_memory_requirements(image) }.size;
-        let scratch = Scratch { image, memory, bytes, backing, metadata, region, format, aspects, samples,
+        let bytes = self.placer.placed_of(&[image])[0].expect("make_image placed scratch").size;
+        let scratch = Scratch { image, memory, bytes, backing, htile, region, format, aspects, samples,
             addressing, pattern, source: transaction, confirmed: transaction.0.is_none() };
         if self.depth_moves.bytes.checked_add(bytes).is_none_or(|total| total > SCRATCH_BUDGET) {
             scratch.free(&self.placer);
@@ -805,7 +840,7 @@ impl NativeImages {
         }
         let mut upload = Incoming::default();
         let mut copies = Vec::new();
-        let mut metadata = MetadataCache::default();
+        let mut htile = MetadataCache::default();
         for &part in &change.mapped {
             if matches!(part, Part::Meta(_)) { continue }
             let backing = change.depth.iter().find(|d| d.part == part).ok_or(SOURCE_UNPROVEN)?;
@@ -823,7 +858,7 @@ impl NativeImages {
                 }
                 let addressing = sparse_addressing(e, rec, part, primary, r, plane)?;
                 let saved_copy = incoming.map(|data| {
-                    let meta = if plane.is_plain() { None } else { backing.incoming.metadata };
+                    let meta = if plane.is_plain() { None } else { backing.incoming.htile };
                     self.select_preserved(io, e, data, meta, r, &addressing)
                 }).transpose();
                 match saved_copy {
@@ -838,7 +873,7 @@ impl NativeImages {
                     Ok(_) => {}
                 }
                 let mip = addressing.layout.mips.get(r.level as usize).ok_or(r.plane.layout_error())?;
-                self.ingest_incoming(io.arena, &mut metadata, &mut upload, e, plane, &addressing.layout, r,
+                self.ingest_incoming(io.arena, &mut htile, &mut upload, e, plane, &addressing.layout, r,
                     (mip.texel_w, mip.texel_h), all_samples(e.samples))?;
             }
         }
@@ -857,7 +892,7 @@ impl NativeImages {
     }
 
     fn select_preserved(
-        &self, io: &Io<'_>, e: &Entry, data: DirectBacking, metadata: Option<DirectBacking>,
+        &self, io: &Io<'_>, e: &Entry, data: DirectBacking, htile: Option<DirectBacking>,
         r: Rectangle, addressing: &Addressing,
     ) -> Result<Option<usize>, &'static str> {
         let mut exists = false;
@@ -865,7 +900,7 @@ impl NativeImages {
         for (i, src) in self.depth_moves.saved.iter().enumerate() {
             if src.region.plane != r.plane || !same_allocation(src.backing, data) { continue }
             exists = true;
-            let meta_matches = match (src.metadata, metadata) {
+            let meta_matches = match (src.htile, htile) {
                 (None, None) => true,
                 (Some(old), Some(now)) => (old == now || same_allocation(old, now)) && direct_backing_current(now),
                 _ => false,
@@ -965,7 +1000,7 @@ impl NativeImages {
         let mut upload = Incoming::default();
         let mut copies = Vec::new();
         let mut count = (0, 0);
-        let mut metadata = MetadataCache::default();
+        let mut htile_cache = MetadataCache::default();
         for which in [DsPlane::Depth, DsPlane::Stencil] {
             if !e.aspect.contains(plane_aspect(which)) { continue }
             let p = e.checked_plane(which, e.image, (0, e.levels), (0, e.layers))?;
@@ -1010,7 +1045,7 @@ impl NativeImages {
                                     }
                                 }
                             }
-                            self.ingest_incoming(io.arena, &mut metadata, &mut upload, e, p, &native, region, extent, action.read)?;
+                            self.ingest_incoming(io.arena, &mut htile_cache, &mut upload, e, p, &native, region, extent, action.read)?;
                             count.1 += 1;
                         }
                     }
@@ -1038,11 +1073,11 @@ impl NativeImages {
     }
 
     fn ingest_incoming(
-        &self, arena: &dyn Arena, metadata: &mut MetadataCache, upload: &mut Incoming,
+        &self, arena: &dyn Arena, htile: &mut MetadataCache, upload: &mut Incoming,
         e: &Entry, plane: depth_layout::PlaneLayout, layout: &NativeLayout,
         region: Rectangle, extent: (u32, u32), mask: u32,
     ) -> Result<(), &'static str> {
-        let regions = self.htile_regions(arena, metadata, plane, e.format, region.plane, extent, e.samples, region.layer, region.rect);
+        let regions = self.htile_regions(arena, htile, plane, e.format, region.plane, extent, e.samples, region.layer, region.rect);
         let regions = match regions {
             Ok(regions) => regions,
             Err(why) => {
@@ -1184,6 +1219,12 @@ impl NativeImages {
 
 fn dense_plane_layout(e: &Entry, p: depth_layout::PlaneLayout, plane: DsPlane) -> Result<NativeLayout, &'static str> {
     if e.made == Made::Depth {
+        if plane == DsPlane::Depth {
+            // The register proof also has to describe the allocation held by
+            // this image. Rebuilding a layout from the same proof cannot check it.
+            let held = e.layout.as_ref().map_err(|why| why.name())?;
+            p.check_map_layout(plane, p.range().base, held, e.levels, e.layers)?;
+        }
         p.raw_db_layout(plane, e.samples > 1)
     } else if plane == DsPlane::Depth {
         e.layout.as_ref().map_err(|why| why.name()).cloned()
@@ -1511,14 +1552,14 @@ fn prove_expanded(
         return Err(extent);
     }
     let len = usize::try_from(range.len).map_err(|_| extent)?;
-    let mut metadata = Vec::new();
-    metadata.try_reserve_exact(len).map_err(|_| name::IMAGE_UPLOAD)?;
-    metadata.resize(len, 0);
-    arena.read(range, &mut metadata)?;
+    let mut htile = Vec::new();
+    htile.try_reserve_exact(len).map_err(|_| name::IMAGE_UPLOAD)?;
+    htile.resize(len, 0);
+    arena.read(range, &mut htile)?;
     for y in ((y / TILE_WIDTH * TILE_WIDTH)..b).step_by(TILE_WIDTH as usize) {
         for x in ((x / TILE_WIDTH * TILE_WIDTH)..r).step_by(TILE_WIDTH as usize) {
             let index = htile_offset(width, samples, layer, x, y).ok_or(extent)?;
-            let word = metadata.get(index..index.checked_add(4).ok_or(extent)?).ok_or(extent)?;
+            let word = htile.get(index..index.checked_add(4).ok_or(extent)?).ok_or(extent)?;
             if !expanded(u32::from_le_bytes(word.try_into().unwrap()), plane, tiled_stencil) {
                 return Err(name::IMAGE_GUEST_BYTES_COMPRESSED);
             }

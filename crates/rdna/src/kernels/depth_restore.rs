@@ -7,6 +7,7 @@ pub const PUSH_WORDS: usize = 8;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Output {
     Depth16,
+    Uint16,
     Depth32,
     StencilReference,
     StencilBit,
@@ -111,6 +112,12 @@ fn fragment_module(output: Output, sample_rate: bool, signed_zero: bool, denorm:
     }
     let value = match output {
         Output::Depth16 | Output::Depth32 => Some(builtin(&mut b, f32t, StorageClass::Output, BuiltIn::FragDepth)),
+        Output::Uint16 => {
+            let ptr = b.type_pointer(None, StorageClass::Output, u32t);
+            let var = global(&mut b, ptr, StorageClass::Output);
+            b.decorate(var, Decoration::Location, [lit(0)]);
+            Some(var)
+        }
         Output::StencilReference => Some(builtin(&mut b, i32t, StorageClass::Output, BuiltIn::FragStencilRefEXT)),
         Output::StencilBit => None,
     };
@@ -161,7 +168,7 @@ fn fragment_module(output: Output, sample_rate: bool, signed_zero: bool, denorm:
     };
     let row = b.i_mul(u32t, None, y, width)?;
     let pixel = b.i_add(u32t, None, row, x)?;
-    let half = output == Output::Depth16;
+    let half = matches!(output, Output::Depth16 | Output::Uint16);
     let bytes = b.constant_bit32(u32t, if half { 2 } else if output == Output::Depth32 { 4 } else { 1 });
     let pixel = b.i_mul(u32t, None, pixel, bytes)?;
     let plane = b.i_mul(u32t, None, s, stride)?;
@@ -184,6 +191,7 @@ fn fragment_module(output: Output, sample_rate: bool, signed_zero: bool, denorm:
         b.bit_field_u_extract(u32t, None, word, shift, count)?
     };
     match output {
+        Output::Uint16 => b.store(value.unwrap(), word, None, [])?,
         Output::Depth16 => {
             // The runtime admits only the UNORM values Vulkan guarantees
             // exact in both directions for this route.
@@ -226,7 +234,7 @@ fn fragment_module(output: Output, sample_rate: bool, signed_zero: bool, denorm:
     match output {
         Output::Depth16 | Output::Depth32 => b.execution_mode(f, ExecutionMode::DepthReplacing, []),
         Output::StencilReference => b.execution_mode(f, ExecutionMode::StencilRefReplacingEXT, []),
-        Output::StencilBit => {}
+        Output::StencilBit | Output::Uint16 => {}
     }
     if signed_zero {
         b.execution_mode(f, ExecutionMode::SignedZeroInfNanPreserve, [32]);
@@ -252,7 +260,7 @@ mod tests {
 
     #[test]
     fn depthslice7_shader_routes() {
-        for output in [Output::Depth16, Output::Depth32, Output::StencilReference, Output::StencilBit] {
+        for output in [Output::Depth16, Output::Uint16, Output::Depth32, Output::StencilReference, Output::StencilBit] {
             for sample in [false, true] {
                 let words = fragment(output, sample, output == Output::Depth32, output == Output::Depth32);
                 let m = rspirv::dr::load_words(words).unwrap();
@@ -264,6 +272,24 @@ mod tests {
                 assert_eq!(has_mode(ExecutionMode::StencilRefReplacingEXT), output == Output::StencilReference);
                 assert!(!has_mode(ExecutionMode::EarlyFragmentTests));
             }
+        }
+    }
+
+    #[test]
+    fn depthslice9_d16_integer_shader_exports_unconverted_halfword() {
+        use spirv::Op;
+        for sample_rate in [false, true] {
+            let module = rspirv::dr::load_words(fragment(Output::Uint16, sample_rate, false, false)).unwrap();
+            let output = module.annotations.iter().find(|i| {
+                i.operands.get(1..) == Some(&[Operand::Decoration(Decoration::Location), Operand::LiteralBit32(0)])
+            }).unwrap();
+            let store = module.all_inst_iter().find(|i| i.class.opcode == Op::Store && i.operands.first() == output.operands.first()).unwrap();
+            let halfword = module.all_inst_iter().find(|i| i.class.opcode == Op::BitFieldUExtract).unwrap();
+            assert_eq!(store.operands[1], Operand::IdRef(halfword.result_id.unwrap()));
+            let count = module.types_global_values.iter().find(|i| {
+                i.result_id.map(Operand::IdRef).as_ref() == halfword.operands.get(2)
+            }).unwrap();
+            assert_eq!(count.operands, [Operand::LiteralBit32(16)]);
         }
     }
 }

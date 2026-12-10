@@ -39,16 +39,24 @@ impl DsPlane {
 }
 
 pub(super) fn raw_db_swizzle(mode: u32) -> Result<(), &'static str> {
-    // AMD AddrLib ValidateSwModeParams restricts depth/stencil to Z swizzles.
-    // HwlInitGlobalParams enables VAR only under RB+ (unavailable in the
-    // proven guest pipe configuration). The native 2D mask excludes the
-    // remaining reserved or non-2D values. Packed texels bypass this rule.
+    // AMD AddrLib Gfx10Lib::ValidateSwModeParams rejects zbuffer on linear,
+    // standard, display and render-optimized swizzles. gfx10addrlib.h's
+    // Gfx10ZSwModeMask contains only 64KB_Z_X and VAR_Z_X. ValidateSwModeParams
+    // rejects VAR when m_blockVarSizeLog2 is zero, as on the proved non-RB+ guest.
     match mode {
         24 => Ok(()), // ADDR_SW_64KB_Z_X
-        28 => Err("VAR_Z_X requires RB+"),
-        0 | 1 | 2 | 5 | 6 | 9 | 10 | 17 | 18 | 21 | 22 | 25 | 26 | 27 | 31 => Err("raw DB requires a Z swizzle"),
-        _ => Err("outside the guest 2D swizzle mask"),
+        28 => Err("image_depth_restore_var_z_requires_rbplus"),
+        0 | 1 | 2 | 5 | 6 | 9 | 10 | 17 | 18 | 21 | 22 | 25 | 26 | 27 | 31 => Err("image_depth_restore_db_requires_z_swizzle"),
+        _ => Err("image_depth_restore_swizzle_outside_guest_2d_mask"),
     }
+}
+
+pub(super) fn raw_msaa_shape(samples: u32, levels: u32) -> Result<(), &'static str> {
+    // AddrLib Gfx10Lib::ValidateNonSwModeParams rejects 2D msaa && mipmap.
+    // Vulkan VkImageCreateInfo-samples-02257: "mipLevels must be equal to 1".
+    if levels != 1 { return Err("image_depth_restore_msaa_mip_count"); }
+    if !matches!(samples, 2 | 4 | 8) { return Err(name::IMAGE_MSAA_SAMPLES); }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -222,9 +230,13 @@ impl PlaneLayout {
     }
 
     pub(super) fn raw_db_layout(self, which: DsPlane, msaa: bool) -> Result<NativeLayout, &'static str> {
-        if (msaa && (!matches!(self.samples, 2 | 4 | 8) || self.desc.levels != 1))
-            || (!msaa && self.samples != 1) || raw_db_swizzle(self.desc.sw_mode).is_err()
-            || !super::depthproof::base_ok(self.base, self.desc.sw_mode) {
+        if msaa {
+            raw_msaa_shape(self.samples, self.desc.levels)?;
+            raw_db_swizzle(self.desc.sw_mode)?;
+        } else if self.samples != 1 || raw_db_swizzle(self.desc.sw_mode).is_err() {
+            return Err(which.layout_error());
+        }
+        if !super::depthproof::base_ok(self.base, self.desc.sw_mode) {
             return Err(which.layout_error());
         }
         let desc = SurfaceDesc { slices: self.layers, ..self.desc };

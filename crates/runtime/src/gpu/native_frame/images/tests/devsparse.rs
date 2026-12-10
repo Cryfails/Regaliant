@@ -57,6 +57,7 @@ impl BindSink for Track {
 
 /// Guest memory of one run whose unmapped spans, aperture and bytes the test moves between steps.
 struct DevArena {
+    base: u64,
     bytes: Mutex<Vec<u8>>,
     nonres: Mutex<Vec<(u64, u64)>>,
     aperture: (u64, u64),
@@ -68,7 +69,7 @@ impl Arena for DevArena {
     }
     fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
         let b = self.bytes.lock();
-        let off = r.base.checked_sub(BASE).ok_or("arena_gap")? as usize;
+        let off = r.base.checked_sub(self.base).ok_or("arena_gap")? as usize;
         out.copy_from_slice(b.get(off..off + out.len()).ok_or("arena_gap")?);
         Ok(())
     }
@@ -182,9 +183,13 @@ impl Rig {
     }
 
     fn assemble(shape: Shape, layout: NativeLayout, bytes: Vec<u8>, depth: u32, sparse: bool) -> Rig {
+        Self::assemble_at(BASE, shape, layout, bytes, depth, sparse)
+    }
+
+    fn assemble_at(base: u64, shape: Shape, layout: NativeLayout, bytes: Vec<u8>, depth: u32, sparse: bool) -> Rig {
         let ss = layout.slice_size;
         let total = ss * u64::from(shape.layers);
-        let arena = Arc::new(DevArena { bytes: Mutex::new(bytes), nonres: Mutex::new(Vec::new()), aperture: (BASE - 0x1_0000, BASE + total + 0x1_0000) });
+        let arena = Arc::new(DevArena { base, bytes: Mutex::new(bytes), nonres: Mutex::new(Vec::new()), aperture: (base - 0x1_0000, base + total + 0x1_0000) });
         let spine = submit::global().unwrap();
         let last = Arc::new(AtomicU64::new(0));
         let lane = Arc::new(SparseLane::new());
@@ -213,7 +218,7 @@ impl Rig {
 
     fn plan(&self) -> Plan {
         Plan {
-            base: BASE,
+            base: self.arena.base,
             format: vk::Format::R8G8B8A8_UNORM,
             width: self.shape.w,
             height: self.shape.h,
@@ -389,7 +394,7 @@ impl Rig {
 
     fn layer_span(&self, layer: u32) -> (u64, u64) {
         let ss = self.layout.slice_size;
-        (BASE + u64::from(layer) * ss, BASE + u64::from(layer + 1) * ss)
+        (self.arena.base + u64::from(layer) * ss, self.arena.base + u64::from(layer + 1) * ss)
     }
 
     fn arena_bytes(&self) -> Vec<u8> {
@@ -399,7 +404,7 @@ impl Rig {
     /// Retires the image as the store's reaper does and destroys it once the real timeline has passed its unbinds.
     fn end(mut self) {
         let c = ctx();
-        if let Some(mut e) = self.s.surfaces.remove(&BASE) {
+        if let Some(mut e) = self.s.surfaces.remove(&self.arena.base) {
             self.s.sparse_unfollow(&e);
             for (_, v) in e.views.drain() {
                 unsafe { c.device.destroy_image_view(v, None) };
@@ -470,30 +475,41 @@ const SHAPES: [Shape; 2] = [Shape { w: 512, h: 256, levels: 4, layers: 2 }, Shap
 
 #[test]
 fn depthslice5_sparse_remap_uses_the_proved_depth_and_refuses_a_mismatch() {
-    depth_map_copy(true);
+    if crate::mem::test_state::isolated(concat!(module_path!(), "::depthslice5_sparse_remap_uses_the_proved_depth_and_refuses_a_mismatch")) {
+        depth_map_copy(true);
+    }
 }
 
 #[test]
 fn depthslice5_dense_fallback_uses_the_proved_depth_and_refuses_a_mismatch() {
-    depth_map_copy(false);
+    if crate::mem::test_state::isolated(concat!(module_path!(), "::depthslice5_dense_fallback_uses_the_proved_depth_and_refuses_a_mismatch")) {
+        depth_map_copy(false);
+    }
 }
 
 fn depth_map_copy(sparse: bool) {
+    use crate::hle::kernel::memory::depth_test_mapping as mapping;
     let _one = crate::mem::test_state::DEVICE.lock();
     if sparse && !offered() {
         return;
     }
     crate::gpu::vk::init().unwrap();
+    crate::mem::reserve_guest_range().unwrap();
+    let base = crate::mem::MMAP_BASE;
     let (w, h, layers) = (256, 256, 2);
     let t = TargetSpec {
-        base: BASE, width: w, height: h, layers, slice: 0, slice_count: layers,
+        base, width: w, height: h, layers, slice: 0, slice_count: layers,
         format: vk::Format::D32_SFLOAT, sw_mode: 24, compressed: false,
         stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples: 1,
     };
     let desc = target_desc(&t, true).unwrap();
     let layout = NativeLayout::for_game(&desc).unwrap();
+    let slice = layout.slice_size;
+    for layer in 0..layers {
+        mapping::map(base + u64::from(layer) * slice, slice, mapping::alloc(slice, 65536));
+    }
     let bytes = 0.25f32.to_le_bytes().repeat(layout.size(layers) as usize / 4);
-    let mut r = Rig::assemble(Shape { w, h, layers, levels: 1 }, layout, bytes, 1, sparse);
+    let mut r = Rig::assemble_at(base, Shape { w, h, layers, levels: 1 }, layout, bytes, 1, sparse);
     r.s.transfer_caps = Some(TransferCaps::of_device(false));
     let mut p = r.plan();
     p.format = t.format;
@@ -505,7 +521,7 @@ fn depth_map_copy(sparse: bool) {
     let aspect = e.aspect;
     let sparse_made = e.sparse.is_some();
     let dense_made = e.dense.is_some();
-    r.s.surf_insert(BASE, e);
+    r.s.surf_insert(base, e);
     r.settle();
     r.rec.submit_wait().unwrap();
     r.s.release_staging();
@@ -519,15 +535,29 @@ fn depth_map_copy(sparse: bool) {
     assert_eq!((sparse_made, dense_made), (sparse, !sparse));
 
     let span = r.layer_span(1);
-    let byte = (span.0 - BASE) as usize;
-    r.game_changes(vec![span], span);
+    let byte = (span.0 - base) as usize;
+    let change = |r: &mut Rig, mapped| {
+        if mapped {
+            mapping::map(span.0, slice, mapping::alloc(slice, 65536));
+        } else {
+            mapping::unmap(span.0, slice);
+        }
+        *r.arena.nonres.lock() = if mapped { Vec::new() } else { vec![span] };
+        if let Some((out, _)) = r.lane.submission(&KernelLog, true, &[], &|rgn| r.arena.non_resident_spans(rgn)) {
+            r.pending.push(out.events, out.changes);
+        }
+        let mut holes = Holes::default();
+        r.s.apply_map_work(&mut Io { arena: &*r.arena, rec: &mut r.rec, holes: &mut holes }).unwrap();
+        holes.0.into_iter().map(|h| h.name).collect::<Vec<_>>()
+    };
+    assert!(change(&mut r, false).is_empty());
     r.settle();
     r.rec.submit_wait().unwrap();
     r.s.release_staging();
     for texel in r.arena.bytes.lock()[byte..].chunks_exact_mut(4) {
         texel.copy_from_slice(&0.75f32.to_le_bytes());
     }
-    r.game_changes(Vec::new(), span);
+    assert!(change(&mut r, true).is_empty());
     r.settle();
     let size = u64::from(w) * u64::from(h) * 4;
     let got = r.rec.read_image_regions(image, aspect, vk::ImageAspectFlags::DEPTH, &[(0, 0, w, h, 0), (0, 1, w, h, size)], 2 * size).unwrap();
@@ -535,16 +565,16 @@ fn depth_map_copy(sparse: bool) {
     assert!(got[..size as usize].chunks_exact(4).all(|t| t == 0.25f32.to_le_bytes()));
     assert!(got[size as usize..].chunks_exact(4).all(|t| t == 0.75f32.to_le_bytes()));
 
-    r.game_changes(vec![span], span);
+    assert!(change(&mut r, false).is_empty());
     r.settle();
     r.rec.submit_wait().unwrap();
     r.s.release_staging();
     let wrong = NativeLayout::for_game(&SurfaceDesc { sw_mode: 27, ..desc }).unwrap();
-    r.s.surfaces.get_mut(&BASE).unwrap().layout = Ok(wrong);
-    let refused = r.apply_game_change(Vec::new(), span);
+    r.s.surfaces.get_mut(&base).unwrap().layout = Ok(wrong);
+    let refused = change(&mut r, true);
     r.settle();
-    assert_eq!(refused.0.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(), [name::TARGET_DEPTH_LAYOUT_CHANGED]);
-    assert!(r.s.staging.is_empty() && !r.s.surfaces.contains_key(&BASE));
+    assert_eq!(refused, [name::TARGET_DEPTH_LAYOUT_CHANGED]);
+    assert!(r.s.staging.is_empty() && !r.s.surfaces.contains_key(&base));
     r.end();
 }
 
@@ -635,7 +665,7 @@ fn a_fully_resident_prt_image_made_dense_follows_a_late_unmap_on_the_device() {
 fn an_image_outside_every_aperture_is_made_plain_on_the_device() {
     crate::gpu::vk::init().unwrap();
     let mut r = Rig::new(Shape { w: 40, h: 24, levels: 3, layers: 2 }, true);
-    let arena = Arc::new(DevArena { bytes: Mutex::new(r.arena_bytes()), nonres: Mutex::new(Vec::new()), aperture: (BASE + 0x100_0000, BASE + 0x200_0000) });
+    let arena = Arc::new(DevArena { base: BASE, bytes: Mutex::new(r.arena_bytes()), nonres: Mutex::new(Vec::new()), aperture: (BASE + 0x100_0000, BASE + 0x200_0000) });
     r.arena = arena;
     r.make();
     let e = &r.s.surfaces[&BASE];

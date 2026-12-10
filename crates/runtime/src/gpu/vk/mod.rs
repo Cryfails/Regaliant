@@ -1,6 +1,7 @@
 //! Vulkan device context shared by the renderer and the presenter.
 
 pub mod defer;
+pub(crate) mod maintenance8;
 #[cfg(test)]
 mod device_digest_tests;
 pub mod framewatch;
@@ -475,6 +476,7 @@ struct CreateChain<'a> {
     bc_swizzle: Option<&'a mut vk::PhysicalDeviceBorderColorSwizzleFeaturesEXT<'static>>,
     stats: Option<&'a mut vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR<'static>>,
     m5: Option<&'a mut vk::PhysicalDeviceMaintenance5FeaturesKHR<'static>>,
+    m8: Option<&'a mut maintenance8::Features>,
     /// The pipeline binaries feature structure, and the cache control structure when the driver's own cache is off.
     pbin: Option<(&'a mut pbin::Features, Option<&'a mut pbin::CacheControl>)>,
     /// The shader-object device's structures (`direct::Enable::chain`).
@@ -524,6 +526,9 @@ fn link_create_chain<'a>(mut dci: vk::DeviceCreateInfo<'a>, c: CreateChain<'a>) 
         dci = dci.push_next(x);
     }
     if let Some(x) = c.m5 {
+        dci = dci.push_next(x);
+    }
+    if let Some(x) = c.m8 {
         dci = dci.push_next(x);
     }
     if let Some((features, cache)) = c.pbin {
@@ -654,6 +659,7 @@ unsafe fn device_digest(dci: &vk::DeviceCreateInfo<'_>) -> Option<Vec<u8>> {
             vk::PhysicalDeviceBorderColorSwizzleFeaturesEXT<'static> => border_color_swizzle_from_image,
             vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR<'static> => pipeline_executable_info,
             vk::PhysicalDeviceMaintenance5FeaturesKHR<'static> => maintenance5,
+            maintenance8::Features => maintenance8,
             vk::PhysicalDeviceShaderObjectFeaturesEXT<'static> => shader_object,
             vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT<'static> => extended_dynamic_state,
             vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT<'static> => extended_dynamic_state2_patch_control_points,
@@ -1457,6 +1463,12 @@ fn init_inner() -> Result<(), String> {
         // The shader-object device: the tools' (`tool`), the live native frame's (`DS_NATIVE_FRAME=1` with `DS_NATIVE_STORE`,
         // whatever the old native_pass level is) or the old native_pass store's (`old_route`).
         let live_frame = !tool && crate::gpu::native_frame::live_device_wanted();
+        let native_restore = live_frame || maintenance8::native_replay() || cfg!(test);
+        let has_m8 = native_restore && offer.report.depth_color_copy();
+        let mut m8 = maintenance8::Features::new(has_m8);
+        if has_m8 {
+            dexts.push(maintenance8::NAME.as_ptr());
+        }
         let old_route = !tool && super::native_pass::direct::store::startup::enabled() && super::native_pass::nonzero_level_at_boot();
         let direct_boot = direct_boot(tool, live_frame, old_route);
         let mut direct_features = direct_boot.then(|| direct::Enable::query(&entry, &instance, pdev, dev_has, &features, &props.limits)).flatten();
@@ -1496,6 +1508,7 @@ fn init_inner() -> Result<(), String> {
                 bc_swizzle: has_bc_swizzle.then_some(&mut bc_swizzle_f),
                 stats: has_stats.then_some(&mut stats_f),
                 m5: has_m5.then_some(&mut m5),
+                m8: has_m8.then_some(&mut m8),
                 pbin: pbins.then_some((&mut pb_feat, pb_internal_off.then_some(&mut pb_cache))),
                 direct: direct_features.as_mut(),
             },

@@ -126,22 +126,22 @@ struct FeedImage {
     map: Box<dyn UnitMap + Send>,
     state: BTreeMap<Part, Residency>,
     depth: Option<BTreeMap<Part, UnitBacking>>,
-    metadata: Option<(u64, u64)>,
+    htile: Option<(u64, u64)>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct UnitBacking {
     pub primary: Option<crate::mem::DirectBacking>,
     pub stencil: Option<crate::mem::DirectBacking>,
-    pub metadata: Option<crate::mem::DirectBacking>,
+    pub htile: Option<crate::mem::DirectBacking>,
 }
 
 impl UnitBacking {
-    fn of(backing: &dyn Fn((u64, u64)) -> Option<crate::mem::DirectBacking>, map: &dyn UnitMap, part: Part, metadata: Option<crate::mem::DirectBacking>) -> Self {
+    fn of(backing: &dyn Fn((u64, u64)) -> Option<crate::mem::DirectBacking>, map: &dyn UnitMap, part: Part, htile: Option<crate::mem::DirectBacking>) -> Self {
         Self {
             primary: map.extent(part).and_then(backing),
             stencil: map.second_extent(part).and_then(backing),
-            metadata,
+            htile,
         }
     }
 }
@@ -306,20 +306,20 @@ impl Feed {
         self.max_len = self.max_len.max(end.saturating_sub(base));
         let mut sorted = planes.to_vec();
         sorted.sort_unstable();
-        self.images.insert(key, FeedImage { id, image, base, end, planes: sorted, map, state: state.into_iter().collect(), depth: None, metadata: None });
+        self.images.insert(key, FeedImage { id, image, base, end, planes: sorted, map, state: state.into_iter().collect(), depth: None, htile: None });
         self.epoch += 1;
         self.store_count();
     }
 
-    pub(super) fn register_depth(&mut self, log: &dyn MapLog, base: u64, id: SparseId, generation: u64, metadata: Option<(u64, u64)>) {
+    pub(super) fn register_depth(&mut self, log: &dyn MapLog, base: u64, id: SparseId, generation: u64, htile: Option<(u64, u64)>) {
         let Some(img) = self.images.get_mut(&(base, id)) else { return };
-        img.metadata = metadata;
+        img.htile = htile;
         let runs = log.direct_runs(generation, &img.planes);
         let backing = |(lo, hi)| match &runs {
             Some(runs) => find_backing(runs, lo, hi),
             None => log.direct_backing((lo, hi)),
         };
-        let meta = metadata.and_then(backing);
+        let meta = htile.and_then(backing);
         let mut keys: BTreeMap<_, _> = img.state.iter().filter(|(part, state)| {
             !matches!(part, Part::Meta(_)) && **state == Residency::Resident
         }).map(|(&part, _)| (part, UnitBacking::of(&backing, img.map.as_ref(), part, meta))).collect();
@@ -496,13 +496,13 @@ fn requery(
     let mut changed: Vec<(Part, Residency)> = Vec::new();
     let mut replaced = Vec::new();
     let touched = |(lo, hi)| ranges.get(ranges.partition_point(|r| r.1 <= lo)).is_some_and(|r| r.0 < hi);
-    let meta_touched = img.metadata.is_some_and(touched);
+    let meta_touched = img.htile.is_some_and(touched);
     let runs = img.depth.as_ref().and_then(|_| log.direct_runs(generation, &img.planes));
     let backing = |(lo, hi)| match &runs {
         Some(runs) => find_backing(runs, lo, hi),
         None => log.direct_backing((lo, hi)),
     };
-    let metadata = img.metadata.and_then(backing);
+    let htile = img.htile.and_then(backing);
     for (part, state) in units {
         let old_state = img.state.get(&part).copied();
         let residency = old_state != Some(state);
@@ -513,13 +513,13 @@ fn requery(
                 continue;
             }
             let old = if complete { depth.get(&part).copied().unwrap_or_default() } else { UnitBacking::default() };
-            let mut incoming = if state == Residency::Resident { UnitBacking::of(&backing, img.map.as_ref(), part, metadata) } else { UnitBacking::default() };
+            let mut incoming = if state == Residency::Resident { UnitBacking::of(&backing, img.map.as_ref(), part, htile) } else { UnitBacking::default() };
             if log.generation() != generation {
                 incoming = UnitBacking::default();
             }
             // Even with both ends resident, the original bytes need not
             // belong to the direct allocation currently behind this address.
-            let metadata_replaced = meta_touched && (old.metadata != incoming.metadata || old.metadata.is_none());
+            let metadata_replaced = meta_touched && (old.htile != incoming.htile || old.htile.is_none());
             if residency || old != incoming || old == UnitBacking::default() || metadata_replaced {
                 if !residency { replaced.push(part) }
                 depth_changed.push(DepthChange { part, old, incoming, metadata_replaced });

@@ -9,9 +9,9 @@ fn depthslice8_raw_db_layout_boundaries() {
     for mode in 0..32 {
         let reason = match mode {
             24 => Ok(()),
-            28 => Err("VAR_Z_X requires RB+"),
-            0 | 1 | 2 | 5 | 6 | 9 | 10 | 17 | 18 | 21 | 22 | 25 | 26 | 27 | 31 => Err("raw DB requires a Z swizzle"),
-            _ => Err("outside the guest 2D swizzle mask"),
+            28 => Err("image_depth_restore_var_z_requires_rbplus"),
+            0 | 1 | 2 | 5 | 6 | 9 | 10 | 17 | 18 | 21 | 22 | 25 | 26 | 27 | 31 => Err("image_depth_restore_db_requires_z_swizzle"),
+            _ => Err("image_depth_restore_swizzle_outside_guest_2d_mask"),
         };
         assert_eq!(depth_layout::raw_db_swizzle(mode), reason);
     }
@@ -22,6 +22,11 @@ fn depthslice8_raw_db_layout_boundaries() {
         }
     }
     for samples in [1u32, 2, 4, 8] {
+        for levels in 0..=16 {
+            let expected = if levels != 1 { Err("image_depth_restore_msaa_mip_count") }
+                else if samples == 1 { Err(name::IMAGE_MSAA_SAMPLES) } else { Ok(()) };
+            assert_eq!(depth_layout::raw_msaa_shape(samples, levels), expected);
+        }
         for vrs in 0..4 {
             let mut regs = target_regs(samples.trailing_zeros(), 3, true, 24);
             set(&mut regs, 0x28040, 3 | (samples.trailing_zeros() << 2) | (24 << 4) | (1 << 29));
@@ -50,7 +55,7 @@ fn depthslice8_d16_clear_requires_a_proved_code() {
 }
 
 #[test]
-fn depthslice8_d16_preserves_endpoints_and_names_unproved_interior() {
+fn depthslice9_d16_integer_round_trip_and_endpoint_fallback() {
     let _device = crate::mem::test_state::DEVICE.lock();
     if let Err(why) = crate::gpu::vk::init() {
         eprintln!("depthslice8 D16 hardware skip: {why}");
@@ -61,27 +66,38 @@ fn depthslice8_d16_preserves_endpoints_and_names_unproved_interior() {
         eprintln!("depthslice8 D16 hardware skip: BDA or standard sample locations unavailable");
         return;
     }
-    const W: u32 = 65;
-    const H: u32 = 67;
+    const W: u32 = 257;
+    const H: u32 = 129;
     let format = vk::Format::D16_UNORM;
+    let uint = vk::Format::R16_UINT;
+    let uint_usage = vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
+    let probe_usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
     let counts = msaaimg::sample_counts(format, msaaimg::usage_ms(true, false, false), vk::ImageCreateFlags::empty());
     let Some(samples) = [4u32, 2, 8].into_iter().find(|n| counts.contains(vk::SampleCountFlags::from_raw(*n))) else {
         eprintln!("depthslice8 D16 hardware skip: no D16 multisample attachment count");
         return;
     };
-    let regs = target_regs(samples.trailing_zeros(), 1, false, 24);
+    let flag = vk::SampleCountFlags::from_raw(samples);
+    let exact = crate::gpu::offer::shader_current().unwrap().report.depth_color_copy()
+        && msaaimg::sample_counts(uint, uint_usage, vk::ImageCreateFlags::empty()).contains(flag);
+    let mut regs = target_regs(samples.trailing_zeros(), 1, false, 24);
+    set(&mut regs, 0x2801c, ((H - 1) << 16) | (W - 1));
     let t = depth_target_spec(&regs).unwrap();
     let d = proof(&t, &regs);
     let base = d.depth.range().base;
     let layout = d.depth.raw_msaa_layout(DsPlane::Depth).unwrap().msaa.unwrap();
     let mut arena = OneRun { base, bytes: vec![0; (2 * layout.slice_size) as usize], save_holes: Vec::new() };
-    let value = |x, y, s| if (x + y + s) % 2 == 0 { 0u16 } else { u16::MAX };
-    for (layer, code) in [(0, None), (1, Some(1u16))] {
+    let value = |layer, x, y, s| if layer == 0 {
+        if (x + y + s) % 2 == 0 { 0u16 } else { u16::MAX }
+    } else {
+        ((s * H + y) * W + x) as u16
+    };
+    for layer in 0..2 {
         for sample in 0..samples {
             for y in 0..H {
                 for x in 0..W {
                     let at = layout.offset(layer, x, y, sample) as usize;
-                    arena.bytes[at..at + 2].copy_from_slice(&code.unwrap_or_else(|| value(x, y, sample)).to_le_bytes());
+                    arena.bytes[at..at + 2].copy_from_slice(&value(layer, x, y, sample).to_le_bytes());
                 }
             }
         }
@@ -96,19 +112,69 @@ fn depthslice8_d16_preserves_endpoints_and_names_unproved_interior() {
     let e = &images.surfaces[&base];
     let contents = e.depth_contents.as_ref().unwrap();
     assert!(!contents.missing(DsPlane::Depth, (0, 1)));
-    assert!(contents.missing(DsPlane::Depth, (1, 1)));
-    assert!(e.pending.iter().any(|n| n == "image_depth_restore_unorm_precision_unproven"));
-    io.rec.image_use(e.image, vk::ImageAspectFlags::DEPTH, Use::Read);
-    let probe = Probe::of(e.image, format, vk::ImageAspectFlags::DEPTH, (W, H), 1, samples);
-    probe.record(io.rec.cmd(), samples);
-    io.rec.settle().unwrap();
-    for sample in 0..samples {
-        for y in 0..H {
-            for x in 0..W {
-                let expected = if value(x, y, sample) == 0 { 0.0f32 } else { 1.0 };
-                assert_eq!(probe.words()[((sample * H + y) * W + x) as usize], expected.to_bits());
+    assert_eq!(contents.missing(DsPlane::Depth, (1, 1)), !exact, "{:?}", e.pending);
+    assert_eq!(e.pending.iter().any(|n| n == "image_depth_restore_unorm_precision_unproven"), !exact);
+    let image = e.image;
+    let depth = vk::ImageAspectFlags::DEPTH;
+    let color = vk::ImageAspectFlags::COLOR;
+    let patch = vk::Rect2D { offset: vk::Offset2D { x: 9, y: 9 }, extent: vk::Extent2D { width: 2, height: 3 } };
+    if exact {
+        // Patch a single sample with an interior code. The other samples and
+        // neighbouring pixels must survive the whole-sample Vulkan copy.
+        let bytes: Vec<_> = (0..8 * samples).flat_map(|_| 1u16.to_le_bytes()).collect();
+        images.restore_samples_to_held(&mut io, base, &bytes, &[depth_restore::Samples {
+            plane: DsPlane::Depth, layer: 1, rect: patch, offset: 0, stride: 16, mask: Some(1),
+        }]).unwrap();
+    }
+    let read = |probe: &Probe, io: &mut Io<'_>| {
+        probe.record(io.rec.cmd(), samples);
+        io.rec.settle().unwrap();
+    };
+    let extent = vk::Extent3D { width: W, height: H, depth: 1 };
+    let mut readback = None;
+    if exact && msaaimg::sample_counts(uint, probe_usage, vk::ImageCreateFlags::empty()).contains(flag) {
+        let (bits, _) = images.make_image(&CreateSpec {
+            flags: vk::ImageCreateFlags::empty(), image_type: vk::ImageType::TYPE_2D, format: uint,
+            extent, mip_levels: 1, array_layers: 2, samples: flag, tiling: vk::ImageTiling::OPTIMAL,
+            usage: probe_usage, initial_layout: vk::ImageLayout::UNDEFINED, cube_ok: false,
+        }, None, &None).unwrap();
+        let layers = |aspect| vk::ImageSubresourceLayers::default().aspect_mask(aspect).layer_count(2);
+        io.rec.image_use(image, depth, Use::TransferSrc);
+        io.rec.image_use(bits, color, Use::TransferDst);
+        let region = vk::ImageCopy::default().src_subresource(layers(depth)).dst_subresource(layers(color)).extent(extent);
+        unsafe { c.device.cmd_copy_image(io.rec.cmd(), image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            bits, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region]); }
+        io.rec.image_use(bits, color, Use::Read);
+        let probe = Probe::of(bits, uint, color, (W, H), 2, samples);
+        read(&probe, &mut io);
+        readback = Some((bits, probe));
+    } else if exact {
+        eprintln!("depthslice9 D16 integer readback hardware skip: no sampled R16_UINT at {samples}x");
+    }
+    io.rec.image_use(image, depth, Use::Read);
+    let depth_layers = if exact { 2 } else { 1 };
+    let depth_probe = Probe::of(image, format, depth, (W, H), depth_layers, samples);
+    read(&depth_probe, &mut io);
+    for layer in 0..depth_layers {
+        for sample in 0..samples {
+            for y in 0..H {
+                for x in 0..W {
+                    let patched = layer == 1 && sample == 0 && (9..11).contains(&x) && (9..12).contains(&y);
+                    let expected = if patched { 1 } else { value(layer, x, y, sample) };
+                    let i = (((layer * samples + sample) * H + y) * W + x) as usize;
+                    let actual = f32::from_bits(depth_probe.words()[i]);
+                    assert_eq!((actual * 65535.0).round() as u32, u32::from(expected), "sampled at {layer}/{sample}/{x}/{y}");
+                    if let Some((_, probe)) = &readback {
+                        assert_eq!(probe.words()[i], u32::from(expected), "copied at {layer}/{sample}/{x}/{y}");
+                    }
+                }
             }
         }
+    }
+    if let Some((bits, probe)) = readback {
+        drop(probe);
+        unsafe { c.device.destroy_image(bits, None); }
+        images.placer.release_on(c, bits);
     }
 }
 
@@ -330,7 +396,9 @@ fn depthslice8_live_dense_partial_unmap_and_replacement() {
     const H: u32 = 67;
     const BASE: u64 = crate::mem::MMAP_BASE + 0x1000_0000;
     const STENCIL: u64 = BASE + 0x20_0000;
-    *PRT_APERTURES.lock() = [(BASE, 0x30_0000), (0, 0), (0, 0)];
+    const SOURCE: u64 = BASE + 0x40_0000;
+    const SOURCE_STENCIL: u64 = SOURCE + 0x20_0000;
+    *PRT_APERTURES.lock() = [(BASE, 0x30_0000), (SOURCE, 0x30_0000), (0, 0)];
     let mut regs = target_regs(count.trailing_zeros(), 3, true, 24);
     for (reg, addr) in [(0x28048, BASE), (0x28050, BASE), (0x2804c, STENCIL), (0x28054, STENCIL)] {
         set(&mut regs, reg, (addr >> 8) as u32);
@@ -341,8 +409,9 @@ fn depthslice8_live_dense_partial_unmap_and_replacement() {
     let page = crate::mem::PAGE;
     let cut = mapping::alloc(page, 65536);
     mapping::map(BASE, page, cut);
-    let z_after = d.depth.range().len - page;
+    let z_after = ms.slice_size - page;
     mapping::map(BASE + page, z_after, mapping::alloc(z_after, 65536));
+    mapping::map(BASE + ms.slice_size, ms.slice_size, mapping::alloc(ms.slice_size, 65536));
     let stencil = d.stencil.unwrap().range().len;
     mapping::map(STENCIL, stencil, mapping::alloc(stencil, 65536));
     depth_restore::prepare();
@@ -415,4 +484,62 @@ fn depthslice8_live_dense_partial_unmap_and_replacement() {
         }
         assert!(became_missing != 0 && kept != 0);
     }
+
+    // Move a physical layer from the same logical slice of another image.
+    // The backing contains zeros; only preservation of the Vulkan depth writes
+    // can supply these nonzero values after changing guest VA.
+    let moved = mapping::alloc(ms.slice_size, 65536);
+    mapping::map(SOURCE, ms.slice_size, moved);
+    mapping::map(SOURCE + ms.slice_size, ms.slice_size, mapping::alloc(ms.slice_size, 65536));
+    mapping::map(SOURCE_STENCIL, stencil, mapping::alloc(stencil, 65536));
+    for (reg, addr) in [(0x28048, SOURCE), (0x28050, SOURCE), (0x2804c, SOURCE_STENCIL), (0x28054, SOURCE_STENCIL)] {
+        set(&mut regs, reg, (addr >> 8) as u32);
+    }
+    let from = depth_target_spec(&regs).unwrap();
+    live.new_submission();
+    live.with_io(|io| {
+        let mut images = store.lock();
+        images.create(io, plan(from, proof(&from, &regs))).unwrap();
+        assert!(images.surfaces[&SOURCE].dense.is_some());
+        let stride = (4 * W * H).next_multiple_of(16);
+        let mut bytes = vec![0; (stride * count) as usize];
+        for sample in 0..count {
+            let at = (stride * sample) as usize;
+            for texel in bytes[at..at + (4 * W * H) as usize].chunks_exact_mut(4) {
+                texel.copy_from_slice(&((sample + 1) as f32 / 32.0).to_le_bytes());
+            }
+        }
+        images.restore_samples_to_held(io, SOURCE, &bytes, &[depth_restore::Samples {
+            plane: DsPlane::Depth, layer: 0,
+            rect: vk::Rect2D::default().extent(vk::Extent2D { width: W, height: H }), offset: 0, stride, mask: None,
+        }]).unwrap();
+        images.mark_written_levels(SOURCE, 0, 0, (0, 1));
+    });
+    live.finish();
+    mapping::unmap(SOURCE, ms.slice_size);
+    mapping::unmap(BASE, ms.slice_size);
+    live.new_submission();
+    live.with_io(|io| store.lock().apply_map_work(io).unwrap());
+    live.finish();
+    mapping::map(BASE, ms.slice_size, moved);
+    live.new_submission();
+    let aspects = vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL;
+    let image = store.lock().surfaces[&BASE].image;
+    let depth = Probe::of(image, FORMAT, vk::ImageAspectFlags::DEPTH, (W, H), 2, count);
+    let stencil = Probe::of(image, FORMAT, vk::ImageAspectFlags::STENCIL, (W, H), 2, count);
+    live.with_io(|io| {
+        store.lock().apply_map_work(io).unwrap();
+        io.rec.image_use(image, aspects, Use::Read);
+        depth.record(io.rec.cmd(), count);
+        stencil.record(io.rec.cmd(), count);
+    });
+    live.finish();
+    let pixels = (W * H) as usize;
+    for sample in 0..count {
+        let range = sample as usize * pixels..(sample + 1) as usize * pixels;
+        let want = ((sample + 1) as f32 / 32.0).to_bits();
+        assert!(depth.words()[range.clone()].iter().all(|&bits| bits == want), "moved sample {sample}");
+        assert!(stencil.words()[range].iter().all(|&bits| bits == 0x5a + sample), "unmoved stencil sample {sample}");
+    }
+    assert!(depth.words()[pixels * count as usize..].iter().all(|&bits| bits == 0), "unmoved depth layer");
 }

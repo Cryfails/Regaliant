@@ -277,13 +277,13 @@ impl NativeImages {
             if let (Some(_), Some(w)) = (&guest, stencil_whole) {
                 planes.push((w.base, w.base + w.len));
             }
-            let metadata = p.depth_layout.and_then(|p| p.htile_range()).map(|r| (r.base, r.base + r.len));
-            planes.extend(metadata);
+            let htile_range = p.depth_layout.and_then(|p| p.htile_range()).map(|r| (r.base, r.base + r.len));
+            planes.extend(htile_range);
             let map = Box::new(ImagePlanes { primary, stencil: guest.clone(), meta: asp.meta });
             lane.with(|feed, _| {
                 feed.register_planes(id, image, &planes, map, units.clone(), generation);
                 if DsPlane::of_aspect(copy_aspect).is_some() && p.depth_layout.is_some() {
-                    feed.register_depth(&KernelLog, p.base, id, generation, metadata);
+                    feed.register_depth(&KernelLog, p.base, id, generation, htile_range);
                 }
             });
         }

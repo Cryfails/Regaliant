@@ -265,6 +265,7 @@ type ProbeMemo = HashMap<(i32, u32, u32, bool), Option<((u32, u32, u32, u32), vk
 
 impl CtxProbe<'_> {
     /// The format's sparse entries for `ask` (at the ask's sample count: the block shape of a multisampled image is its own), or the name of the dense route.
+    /// Vulkan's sparse image format query returns zero entries when sparse residency is unsupported for the requested arguments.
     pub fn entries(&mut self, ask: &Ask) -> Result<Vec<FormatEntry>, &'static str> {
         let ty = if ask.volume { vk::ImageType::TYPE_3D } else { vk::ImageType::TYPE_2D };
         crate::gpu::vk::ctx().sparse_format_entries(ask.format, ty, ask.samples, ask.usage, ask.flags & !(vk::ImageCreateFlags::SPARSE_BINDING | vk::ImageCreateFlags::SPARSE_RESIDENCY))
@@ -415,6 +416,28 @@ mod tests {
         assert_eq!(verdict(true, true, true, &offer(), &a, &mut p), Verdict::Dense("prt_bind_granularity"));
         let mut no = FakeProbe { answer: Err(name::PRT_SPARSE_FORMAT_UNSUPPORTED), asked: Vec::new() };
         assert_eq!(verdict(true, true, false, &offer(), &a, &mut no), Verdict::Dense("prt_sparse_format_unsupported"));
+    }
+
+    #[test]
+    fn depthslice9_sparse_relocation_requires_multisampled_depth_format_offer() {
+        // VkPhysicalDeviceSparseImageFormatInfo2 asks for format, type, samples,
+        // usage and tiling. A count feature alone cannot supply a format entry.
+        let offered = SparseOffer { samples2: true, samples4: true, samples8: true, ..offer() };
+        for format in [vk::Format::D16_UNORM, vk::Format::D32_SFLOAT, vk::Format::D32_SFLOAT_S8_UINT] {
+            let usage = SAMPLED | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+                | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
+            for samples in [vk::SampleCountFlags::TYPE_2, vk::SampleCountFlags::TYPE_4, vk::SampleCountFlags::TYPE_8] {
+                let depth = Ask { levels: 1, samples, ..ask(format, usage, vk::ImageCreateFlags::empty()) };
+                let mut probe = FakeProbe { answer: Err(name::PRT_SPARSE_FORMAT_UNSUPPORTED), asked: Vec::new() };
+                assert_eq!(verdict(true, true, false, &offer(), &depth, &mut probe), Verdict::Dense(name::PRT_SPARSE_UNSUPPORTED));
+                assert!(probe.asked.is_empty());
+                assert_eq!(verdict(true, true, false, &offered, &depth, &mut probe), Verdict::Dense(name::PRT_SPARSE_FORMAT_UNSUPPORTED));
+                assert_eq!(probe.asked, [depth]);
+                probe.answer = Ok(());
+                assert_eq!(verdict(true, true, false, &offered, &depth, &mut probe), Verdict::Sparse);
+                assert_eq!(verdict(false, true, false, &offered, &depth, &mut probe), Verdict::Plain);
+            }
+        }
     }
 
     fn req(aspect: vk::ImageAspectFlags, first: u32, tail: u64, flags: vk::SparseImageFormatFlags) -> vk::SparseImageMemoryRequirements {

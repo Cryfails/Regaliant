@@ -257,6 +257,7 @@ mod tests {
         ("images.rs", "metadata: bool,"),
         // A proved packed depth upload can resolve the plan's start hole.
         ("create.rs", "metadata: start_hole.is_some(),"),
+        ("depth_remap.rs", "e.metadata = false;"),
         ("dccflag.rs", "self.metadata || self.dcc"),
         // The sRGB twin of a held image (`srgbpair.rs`) carries the entry's start-hole flag over with the rest of what the entry knows.
         ("srgbpair.rs", "metadata: e.metadata,"),

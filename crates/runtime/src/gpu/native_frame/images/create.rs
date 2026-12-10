@@ -335,7 +335,7 @@ impl NativeImages {
                 locations: ms.is_some() && p.locations,
                 msaa_storage: ms.is_some_and(|m| m.usage.contains(vk::ImageUsageFlags::STORAGE)),
             };
-        if depth && (p.samples > 1 || (entry.metadata && p.depth_layout.is_some_and(|p| !p.depth.is_plain()))) {
+        if depth && (p.samples > 1 || (start_hole.is_some() && p.depth_layout.is_some_and(|p| !p.depth.is_plain()))) {
             self.restore_saved_depth(io, p, &mut entry);
         }
         // A multisampled image's first planes go in through the engine's own kernel (`msaaimg`), once the image has its entry (its storage view).

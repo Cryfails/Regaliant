@@ -441,4 +441,115 @@ mod tests {
         // Anything else names its refusal.
         assert_eq!(convert(vk::Format::R32_SFLOAT, &[0; 4], 1, 1).err().as_deref(), Some("dump_format_unsupported:R32_SFLOAT"));
     }
+
+    /// IEEE 754-2008 binary16 (1 sign, 5 exponent with bias 15, 10 mantissa bits; Vulkan spec, 16-bit floating-point numbers) as an f32,
+    /// built from the bits another way than `half`: every one of the 65536 patterns must agree (NaNs as NaN).
+    fn half_reference(b: u16) -> f32 {
+        let (s, e, m) = ((b as u32 >> 15) & 1, (b as u32 >> 10) & 31, b as u32 & 1023);
+        let bits = match (e, m) {
+            (0, 0) => s << 31,
+            // Subnormal: m * 2^-24; normalize it into an f32 exponent (the top set bit of m is bit k, value 2^(k-24)).
+            (0, m) => {
+                let k = 31 - m.leading_zeros();
+                (s << 31) | ((k + 103) << 23) | (((m << (23 - k)) & 0x7f_ffff))
+            }
+            (31, 0) => (s << 31) | (0xff << 23),
+            (31, m) => (s << 31) | (0xff << 23) | (m << 13),
+            (e, m) => (s << 31) | ((e + 112) << 23) | (m << 13),
+        };
+        f32::from_bits(bits)
+    }
+
+    #[test]
+    fn half_to_f32_covers_subnormal_inf_nan() {
+        // Named values: zero and negative zero, the smallest and largest subnormal, the smallest normal, one, the largest finite.
+        assert_eq!(half(0x0000).to_bits(), 0.0f32.to_bits());
+        assert_eq!(half(0x8000).to_bits(), (-0.0f32).to_bits());
+        assert_eq!(half(0x0001), 2f32.powi(-24));
+        assert_eq!(half(0x03ff), 1023.0 * 2f32.powi(-24));
+        assert_eq!(half(0x8001), -(2f32.powi(-24)));
+        assert_eq!(half(0x0400), 2f32.powi(-14));
+        assert_eq!(half(0x3c00), 1.0);
+        assert_eq!(half(0xc000), -2.0);
+        assert_eq!(half(0x7bff), 65504.0);
+        assert_eq!(half(0x7c00), f32::INFINITY);
+        assert_eq!(half(0xfc00), f32::NEG_INFINITY);
+        // Exponent 31 with any mantissa bit is NaN, of either sign (mantissa 1, 0x200 the quiet bit, 0x3ff all ones).
+        for b in [0x7c01u16, 0x7e00, 0x7fff, 0xfc01, 0xfe00, 0xffff] {
+            assert!(half(b).is_nan(), "{b:#06x}");
+        }
+        // Every pattern, against the other construction.
+        for b in 0..=u16::MAX {
+            let (got, want) = (half(b), half_reference(b));
+            if want.is_nan() {
+                assert!(got.is_nan(), "{b:#06x}");
+            } else {
+                assert_eq!(got.to_bits(), want.to_bits(), "{b:#06x}");
+            }
+        }
+    }
+
+    fn h2(vs: &[u16]) -> Vec<u8> {
+        vs.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn convert_rgba8_unorm_and_srgb_draw_as_stored_and_bgra_swaps() {
+        // R8G8B8A8: (r, g, b, a) = (1, 2, 3, 4) draws (1, 2, 3) opaque for UNORM and SRGB (values as stored, not decoded).
+        for f in [vk::Format::R8G8B8A8_UNORM, vk::Format::R8G8B8A8_SRGB] {
+            let c = convert(f, &[1, 2, 3, 4, 9, 8, 7, 255], 2, 1).unwrap();
+            assert_eq!(c.rgba, vec![1, 2, 3, 255, 9, 8, 7, 255], "{f:?}");
+            assert!(c.note.contains("min=4 max=255"), "{}", c.note);
+        }
+        // Must change nothing: B8G8R8A8 UNORM swaps the first and third byte.
+        assert_eq!(convert(vk::Format::B8G8R8A8_UNORM, &[1, 2, 3, 4], 1, 1).unwrap().rgba, vec![3, 2, 1, 255]);
+        // A size that is not the texel count is the named refusal.
+        assert_eq!(convert(vk::Format::R8G8B8A8_UNORM, &[0; 7], 2, 1).err().as_deref(), Some("dump_copy_size:7 bytes for 2 texels of R8G8B8A8_UNORM"));
+    }
+
+    #[test]
+    fn convert_2_10_10_10_unorm_both_orders() {
+        // Vulkan spec: A2B10G10R10_UNORM_PACK32 holds R in bits 9:0, G 19:10, B 29:20, A 31:30; A2R10G10B10 holds B in 9:0, G 19:10, R 29:20.
+        let word = |lo: u32, g: u32, hi: u32, a: u32| (lo | (g << 10) | (hi << 20) | (a << 30)).to_le_bytes();
+        // lo 1023 (1.0), g 512 (0.5005, 128), hi 0, a 3.
+        let c = convert(vk::Format::A2B10G10R10_UNORM_PACK32, &word(1023, 512, 0, 3), 1, 1).unwrap();
+        assert_eq!(c.rgba, vec![255, 128, 0, 255]);
+        assert!(c.note.contains("min=3 max=3"), "{}", c.note);
+        let c = convert(vk::Format::A2R10G10B10_UNORM_PACK32, &word(1023, 512, 0, 3), 1, 1).unwrap();
+        assert_eq!(c.rgba, vec![0, 128, 255, 255], "the 2R10G10B10 order puts bits 29:20 in red");
+        // Alpha is not drawn; its 2-bit min and max over the texels are in the note. Zero draws zero.
+        let raw: Vec<u8> = [word(0, 0, 0, 1), word(1023, 1023, 1023, 3)].concat();
+        let c = convert(vk::Format::A2B10G10R10_UNORM_PACK32, &raw, 2, 1).unwrap();
+        assert_eq!(c.rgba, vec![0, 0, 0, 255, 255, 255, 255, 255]);
+        assert!(c.note.contains("min=1 max=3"), "{}", c.note);
+    }
+
+    #[test]
+    fn convert_one_and_two_channel_8_bit() {
+        // R8_UNORM draws grey; R8G8_UNORM draws (r, g, 0).
+        assert_eq!(convert(vk::Format::R8_UNORM, &[0, 10, 255], 3, 1).unwrap().rgba, vec![0, 0, 0, 255, 10, 10, 10, 255, 255, 255, 255, 255]);
+        assert_eq!(convert(vk::Format::R8G8_UNORM, &[10, 20, 255, 0], 2, 1).unwrap().rgba, vec![10, 20, 0, 255, 255, 0, 0, 255]);
+        // Must change nothing: the integer two-channel format has no arm and is named.
+        assert_eq!(convert(vk::Format::R8G8_UINT, &[0, 0], 1, 1).err().as_deref(), Some("dump_format_unsupported:R8G8_UINT"));
+        assert_eq!(convert(vk::Format::R8_UINT, &[0], 1, 1).err().as_deref(), Some("dump_format_unsupported:R8_UINT"));
+    }
+
+    #[test]
+    fn convert_one_and_two_channel_half_float() {
+        // R16_SFLOAT: grey of the half value clamped to [0,1] and rounded: 0.5 -> 128, 1.0 -> 255, 2.0 and +inf clamp to 255, -1.0, -inf
+        // and a subnormal draw 0, a NaN draws 0 and is counted.
+        let raw = h2(&[0x3800, 0x3c00, 0x4000, 0x7c00, 0xbc00, 0xfc00, 0x0001, 0x7e00]);
+        let c = convert(vk::Format::R16_SFLOAT, &raw, 8, 1).unwrap();
+        let grey: Vec<u8> = c.rgba.chunks(4).map(|p| p[0]).collect();
+        assert_eq!(grey, vec![128, 255, 255, 255, 0, 0, 0, 0]);
+        assert!(c.rgba.chunks(4).all(|p| p[0] == p[1] && p[1] == p[2] && p[3] == 255));
+        assert!(c.note.contains("NaN texel components 1 "), "{}", c.note);
+        // R16G16_SFLOAT: (r, g, 0): (0.5, 2.0) and (NaN, 1.0).
+        let c = convert(vk::Format::R16G16_SFLOAT, &h2(&[0x3800, 0x4000, 0x7e00, 0x3c00]), 2, 1).unwrap();
+        assert_eq!(c.rgba, vec![128, 255, 0, 255, 0, 255, 0, 255]);
+        assert!(c.note.contains("NaN texel components 1 "), "{}", c.note);
+        // Must change nothing: four channels still draw rgb with the alpha range in the note.
+        let c = convert(vk::Format::R16G16B16A16_SFLOAT, &h2(&[0x3800, 0x3c00, 0, 0x3c00]), 1, 1).unwrap();
+        assert_eq!(c.rgba, vec![128, 255, 0, 255]);
+    }
 }

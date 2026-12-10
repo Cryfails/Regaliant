@@ -70,11 +70,13 @@ pub mod floatmode;
 pub mod fmtplan;
 pub mod gs;
 mod mem;
+pub mod lodfeed;
 /// The merged wave info (s3) the NGG vertex stage starts with (`mem::stage_inputs`): the native cover proof reads the program's EXEC set-up from it.
 pub use mem::NGG_WAVE_INFO;
 pub mod native;
 pub mod semantic;
 mod waveor;
+mod wlane;
 
 use crate::analysis::{Plan, ResKind};
 use crate::{Enc, Inst};
@@ -1249,9 +1251,19 @@ pub const LOD_STATS_DWORDS: u32 = 256 + 256 * LOD_COUNT_SLOTS;
 /// LOD information of a sampled image, filled from its T# when binding
 /// (resource info dword 0 of an image; one dword per entry of an image
 /// table from [`lod_info_offset`]): counting enabled (T# word 5 bit 25,
-/// LOD_HDW_CNT_EN) in bit 31, the T#'s base level in bits 8..11, the
-/// counter bank (word 6 bits 0..7) in bits 0..7.
+/// LOD_HDW_CNT_EN) in bit 31, the counter bank (word 6 bits 0..7) in
+/// bits 0..7. The old layout (`!Spec::bindless`) holds the T#'s base level
+/// in bits 8..11; the fixed layout's feedback (`lodfeed::info_word`) holds
+/// the view's level count minus one there and its minimum LOD in bits 12..23.
 pub const LOD_INFO_ENABLED: u32 = 1 << 31;
+
+/// Dword offset of the device address (low, high dword; 0: none) of the frame's LOD feedback buffer in the SGPR data of a fixed-layout
+/// stage translated with `Spec::lod_stats` (`lodfeed`): the dword after the stage's clip control or presence word, which sits at
+/// [`sgpr_data_dwords_bindless`] (a compute stage has none of them and leaves that dword unused). Put after them so that the offsets of every
+/// program that carries no feedback stay where they were (the stored translations' keys and layouts are unchanged).
+pub fn lod_feed_offset(plan: &Plan) -> u32 {
+    sgpr_data_dwords_bindless(plan) + 1
+}
 
 /// Probe register flags (see `Spec::probe`).
 pub const PROBE_SGPR: u32 = 1 << 12;
@@ -2291,6 +2303,9 @@ pub(crate) struct T<'a> {
     pub wave_masks: bool,
     /// Subgroup waves (`Spec::sg_waves`).
     pub sg_waves: bool,
+    /// The number of invocations in the subgroup the stage runs in, as the device offers it (Vulkan `subgroupSize`, or the required
+    /// subgroup size the stage's pipeline is made with), or 0 when the translation was not told (`translate`): see [`wlane::LaneRead`].
+    pub subgroup_lanes: u32,
     /// Lane identity by construction (`Spec::lane_identity`, compute, a group of a whole number of 32-lane subgroups, not
     /// subgroup waves). The guest's thread index in the group, and so its lane in its wave and its thread ids, are made
     /// from `SubgroupId` and `SubgroupLocalInvocationId` only, the workgroup is declared as one row (`LocalSize`
@@ -3142,13 +3157,7 @@ impl<'a> T<'a> {
             self.lds_state = 0;
         }
         if !exchange {
-            if self.spec.wave64 && !self.sg_waves {
-                self.warn(format!("{:#x}: wave64 lane read within the 32-lane subgroup", ins.pc));
-            }
-            // (Subgroup waves: lanes past the subgroup are absent, read 0.)
-            let k = self.u(if self.sg_waves { 63 } else { 31 });
-            let l = e(self.b.bitwise_and(u, None, lane, k))?;
-            return Ok(self.lane_fetch(v, l)?.0);
+            return wlane::unexchanged_read(self, ins, v, lane);
         }
         let li = self.local_index.unwrap();
         let xchg = match self.xchg {
@@ -3222,7 +3231,7 @@ impl<'a> T<'a> {
             return Ok(val);
         }
         if !(compute && self.uniformity.is_uniform(ins.pc) && self.local_index.is_some()) {
-            self.warn(format!("{:#x}: wave64 first-lane read within the 32-lane subgroup", ins.pc));
+            self.warn(wlane::first_lane_warning(self.subgroup_lanes, ins.pc));
             self.first_lane.push((ins.pc, FirstLane::SubgroupOnly));
             return Ok(val);
         }
@@ -4020,6 +4029,13 @@ fn block_starts(code: &[Inst]) -> BTreeSet<u32> {
 }
 
 pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
+    translate_for_subgroup(code, plan, spec, 0)
+}
+
+/// [`translate`] for a stage that runs in subgroups of `subgroup_lanes` invocations (the device's reported `subgroupSize`, or the
+/// required subgroup size of the stage's pipeline; 0: not told, the translation every caller had before). A wave64 lane read outside the
+/// workgroup exchange depends on it ([`wlane::LaneRead`]).
+pub fn translate_for_subgroup(code: &[Inst], plan: &Plan, spec: &Spec, subgroup_lanes: u32) -> R<Output> {
     if code.is_empty() {
         return Err("empty program".into());
     }
@@ -4248,6 +4264,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         in_locs: 0,
         wave_masks,
         sg_waves,
+        subgroup_lanes,
         identity: spec.lane_identity && spec.stage == Stage::Compute && !sg_waves && spec.cs_local_size.iter().map(|&x| u64::from(x.max(1))).product::<u64>() % 32 == 0,
         identity_unproven: spec.lane_identity && spec.stage == Stage::Compute && !sg_waves && spec.cs_local_size.iter().map(|&x| u64::from(x.max(1))).product::<u64>() % 32 != 0,
         complete: if wave_masks { crate::wavemask::complete_masks(code, spec.wave64) } else { Default::default() },
@@ -4322,9 +4339,6 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         }
         if spec.dump.is_some() && matches!(spec.stage, Stage::Compute | Stage::Vertex) || spec.outlier.is_some() && matches!(spec.stage, Stage::Vertex) {
             return own("debug");
-        }
-        if spec.lod_stats && code.iter().any(|i| i.name().is_some_and(|n| n.starts_with("image_sample"))) {
-            return own("lod_stats");
         }
         #[cfg(feature = "loop-watchdog")]
         if code.iter().any(|i| i.branch_target().is_some_and(|t| t <= i.pc)) {

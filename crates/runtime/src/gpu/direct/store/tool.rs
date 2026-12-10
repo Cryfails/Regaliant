@@ -480,8 +480,9 @@ fn canonical_plain(mut program: Program) -> Result<Program, String> {
         spec.tests_declare = super::super::store_id::recorded_shader_control(&stage.header).map_or(rdna::translate::TestsDeclare::Nothing, |dsc| {
             crate::gpu::native_frame::targets::tests_declare_of(dsc, rdna::translate::writes_memory(&code), crate::gpu::offer_modes::current().early_and_late)
         });
-        // Native recipes do not admit the LOD-statistics binding.
-        (spec.lod_stats, spec.lod_lean) = (false, false);
+        // (The LOD feedback of the fixed layout is `one_form_recorded_spec`'s: `Spec::lod_stats` where the code and the device have it. The old
+        // core's LOD-statistics binding is not admitted: `lod_lean` stays off.)
+        spec.lod_lean = false;
         // The one form: the export formats of the stage's record, each slot's class the program's own (`mrt_export_classes`).
         spec.mrt = std::array::from_fn(|slot| MrtSpec { export_format: ((inputs.export_formats >> (4 * slot)) & 0xf) as u8, class: 0 });
         crate::gpu::native_frame::stagedecode::one_form_mrt(&mut spec.mrt, &code);

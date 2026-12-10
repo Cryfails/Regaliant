@@ -96,11 +96,14 @@ pub struct Hole {
     /// (`image_contents_unproven`, `read_before_write` of a dispatch's image), or the first command that noted a write of
     /// the range read (`unrun_writer_read`). Printed as `detail <n>`.
     pub detail: Option<u32>,
+    /// The levels and layers of the surface the reader read (a dispatch's view of its T#, from `take_image`): the writer of what it read is
+    /// looked for among the bookings that intersect it (`Span::intersects`). Not printed.
+    pub span: Option<Span>,
 }
 
 impl Hole {
     pub fn new(name: impl Into<String>, addr: u64) -> Hole {
-        Hole { name: name.into(), addr, at: None, area: None, detail: None }
+        Hole { name: name.into(), addr, at: None, area: None, detail: None, span: None }
     }
 }
 
@@ -127,6 +130,12 @@ pub trait HoleSink {
     /// The replay report for the refused command whose hole was just named: every other reason it fails for on its own.
     /// Report only; nothing recorded or decided depends on it. Nothing by default.
     fn also(&mut self, _reasons: Reasons) {}
+    /// Whether [`HoleSink::also`] keeps what it is given. A sink that drops it (the live engine's) is not handed the survey of a
+    /// refused command, which is a second pass over every check the command's refusal skipped: a native engine does not work out
+    /// reasons nobody reads. True by default (the replay's report).
+    fn wants_reasons(&self) -> bool {
+        true
+    }
 }
 
 /// One reason a refused command fails for on its own (the replay's report; never a verdict).
@@ -495,6 +504,12 @@ pub trait Recorder {
     /// image a descriptor can name in the layout its descriptor names), outside a rendering instance. Called before the command
     /// declares its own uses. Nothing by default.
     fn sync_unbounded_images(&mut self, _storage: bool) {}
+    /// A live recorder that could not open its command buffer (the queue's ring stayed full, the device is lost): the name
+    /// of the last such failure since this was last asked (it is taken), asked once per dispatch after [`Recorder::cmd`].
+    /// Nothing was recorded then, and a consumer refuses by this name. A replay's recorder never fails that way.
+    fn failed(&self) -> Option<&'static str> {
+        None
+    }
 }
 
 /// What the walk skipped that may have written guest memory: a command a consumer skipped (or could not record)
@@ -519,8 +534,12 @@ pub struct Unrun {
     /// The number (`At::seq`) of the command the walk is at: the command a `note` or `note_image` is made for. [`Unrun::NO_CMD`]
     /// for a CP write, fill or copy (no command of the consumers).
     pub cmd: u64,
-    /// Each noted range with the command that noted it: (start, end, command, whether it is an image's memory). `writer` answers from it.
+    /// Each noted range with the command that noted it: (start, end, command, whether it is an image's memory). The replay's
+    /// reports and `roots` read it (a pass over the log); `writer` answers from `earliest` instead.
     pub log: Vec<(u64, u64, u64, bool)>,
+    /// The lowest command that noted each byte of the log, as disjoint segments: what `writer` answers from, in the time of a
+    /// search of the segments the range meets (not of the commands before it in the flip).
+    pub earliest: FirstWriters,
     /// The replay runs every command it can (`--run-all`): input data nothing proved taints a command instead of refusing it.
     pub run_all: bool,
     /// The commands that raised an unknown writer (the first `Unrun::MAX_UNKNOWN_LOG`), for the roots of a taint.
@@ -537,6 +556,81 @@ pub struct Unrun {
     /// Replay test tool (`--compare-gimg`), None otherwise: what each command the walk met is (`CmdNote`), by command key. Nothing
     /// reads it but the comparison table; a live engine and a plain replay never set it.
     pub notes: Option<std::collections::BTreeMap<u64, CmdNote>>,
+}
+
+/// The lowest command that noted each byte: disjoint segments `[start, end)` with that command, kept by splitting at the ends of
+/// every note. The answer for a range is the lowest over the segments it meets, which is the lowest over the notes it meets (every
+/// note is a union of whole segments). A note costs a search and the segments it covers; an answer a search and the segments the
+/// range meets: neither grows with the number of notes before it. (A note with no length meets no byte of its own and only a range
+/// that strictly contains its point: those few are kept apart.)
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+pub struct FirstWriters {
+    /// start -> (end, lowest command)
+    seg: std::collections::BTreeMap<u64, (u64, u64)>,
+    /// (point, command) of the notes with no length.
+    points: Vec<(u64, u64)>,
+}
+
+impl FirstWriters {
+    /// Notes `[start, end)` made by `cmd`.
+    pub fn add(&mut self, start: u64, end: u64, cmd: u64) {
+        if start >= end {
+            self.points.push((start, cmd));
+            return;
+        }
+        self.split(start);
+        self.split(end);
+        // The segments inside [start, end) take the lower command; what lies between them is new.
+        let mut at = start;
+        let mut gaps: Vec<(u64, u64)> = Vec::new();
+        for (&s, v) in self.seg.range_mut(start..end) {
+            if s > at {
+                gaps.push((at, s));
+            }
+            v.1 = v.1.min(cmd);
+            at = v.0;
+        }
+        if at < end {
+            gaps.push((at, end));
+        }
+        for (s, e) in gaps {
+            self.seg.insert(s, (e, cmd));
+        }
+    }
+
+    /// Cuts the segment that holds `at` strictly inside it into two (both keep its command).
+    fn split(&mut self, at: u64) {
+        if let Some((&s, &(e, c))) = self.seg.range(..at).next_back() {
+            if e > at {
+                self.seg.insert(s, (at, c));
+                self.seg.insert(at, (e, c));
+            }
+        }
+    }
+
+    /// The lowest command that noted a byte of `[start, end)` (or a point strictly inside it), if any. A range with no length meets
+    /// no byte: None (as `RangeSet::overlaps` says; a read of no bytes has no writer, and no caller asks).
+    pub fn min_over(&self, start: u64, end: u64) -> Option<u64> {
+        if start >= end {
+            return None;
+        }
+        let mut best: Option<u64> = None;
+        let mut take = |c: u64| best = Some(best.map_or(c, |b| b.min(c)));
+        if let Some((_, &(e, c))) = self.seg.range(..start).next_back() {
+            if e > start {
+                take(c);
+            }
+        }
+        for (_, &(_, c)) in self.seg.range(start..end) {
+            take(c);
+        }
+        for &(p, c) in &self.points {
+            if p < end && start < p {
+                take(c);
+            }
+        }
+        best
+    }
 }
 
 /// One command of the walk as `--compare-gimg` names it.
@@ -587,6 +681,8 @@ impl Unrun {
     /// Every command that noted a range meeting `r` (buffer or image), lowest first, once each. The commands that raised
     /// an unknown writer (`unknown_cmds`) are not in it: they may have written anywhere.
     pub fn roots(&self, r: GuestRange) -> Vec<u64> {
+        #[cfg(feature = "live5-timing")]
+        let _t = super::super::live5time::part(super::super::live5time::Part::Roots);
         let end = r.base.saturating_add(r.len);
         let mut v: Vec<u64> = self.log.iter().filter(|&&(s, e, _, _)| s < end && r.base < e).map(|&(_, _, c, _)| c).collect();
         v.sort_unstable();
@@ -608,23 +704,36 @@ impl Unrun {
 
     /// A skipped command wrote (would have written) this buffer range.
     pub fn note(&mut self, r: GuestRange) {
+        #[cfg(feature = "live5-timing")]
+        let _t = super::super::live5time::part(super::super::live5time::Part::Note);
         let end = r.base.saturating_add(r.len);
         self.ranges.add(r.base, end);
+        self.earliest.add(r.base, end, self.cmd);
         self.log.push((r.base, end, self.cmd, false));
     }
 
     /// A skipped command would have written this image's memory.
     pub fn note_image(&mut self, r: GuestRange) {
+        #[cfg(feature = "live5-timing")]
+        let _t = super::super::live5time::part(super::super::live5time::Part::Note);
         let end = r.base.saturating_add(r.len);
         self.images.add(r.base, end);
+        self.earliest.add(r.base, end, self.cmd);
         self.log.push((r.base, end, self.cmd, true));
     }
 
     /// The first command (the lowest number) that noted a range meeting `r`, buffer or image, if any. `Unrun::NO_CMD` when
     /// only a CP operation did.
     pub fn writer(&self, r: GuestRange) -> Option<u64> {
-        let end = r.base.saturating_add(r.len);
-        self.log.iter().filter(|&&(s, e, _, _)| s < end && r.base < e).map(|&(_, _, c, _)| c).min()
+        #[cfg(feature = "live5-timing")]
+        let _t = super::super::live5time::part(super::super::live5time::Part::Writer);
+        self.earliest.min_over(r.base, r.base.saturating_add(r.len))
+    }
+
+    /// Forgets every note (the log and what answers from it); the unknown writers are the caller's.
+    pub fn clear_log(&mut self) {
+        self.log.clear();
+        self.earliest = FirstWriters::default();
     }
 
     /// Whether the range may hold something a skipped command wrote (a buffer-like read: vertex, index, indirect
@@ -647,60 +756,239 @@ impl Unrun {
     }
 }
 
-/// The unrun book as a consumer sees it: present only in a replay, where commands are skipped and a later reader of
-/// what they may have written cannot be proven. A live engine runs every command, so it has no book: it passes
-/// [`UnrunBook::live`], notes nothing, and checks no read against one (`covers*` are false, `unknown` is 0).
-pub struct UnrunBook<'a>(Option<&'a mut Unrun>);
+impl Unrun {
+    /// A live call's notes are made on its own `Unrun` (the delta); this adds them to the shared book in the order they were made. Noting
+    /// the same things directly on the shared book gives the same book (a test says so for every field): the log, the ranges, the first
+    /// writer of each byte, the unknown writers by cause and the commands that raised them. The taint book and the report notes are not
+    /// carried (a live engine reads neither across calls).
+    pub fn absorb(&mut self, d: &Unrun) {
+        for &(start, end, cmd, image) in &d.log {
+            if image {
+                self.images.add(start, end);
+            } else {
+                self.ranges.add(start, end);
+            }
+            self.earliest.add(start, end, cmd);
+            self.log.push((start, end, cmd, image));
+        }
+        self.unknown += d.unknown;
+        for (&k, &v) in &d.why {
+            *self.why.entry(k).or_insert(0) += v;
+        }
+        if self.first.is_none() {
+            self.first = d.first;
+        }
+        for &c in &d.unknown_cmds {
+            if self.unknown_cmds.len() < Self::MAX_UNKNOWN_LOG && !self.unknown_cmds.contains(&c) {
+                self.unknown_cmds.push(c);
+            }
+        }
+        self.ranged += d.ranged;
+        for &c in &d.ranged_cmds {
+            if self.ranged_cmds.len() < Self::MAX_UNKNOWN_LOG && !self.ranged_cmds.contains(&c) {
+                self.ranged_cmds.push(c);
+            }
+        }
+    }
+
+    /// Whether the delta added nothing the shared book keeps.
+    pub fn adds_nothing(&self) -> bool {
+        self.log.is_empty() && self.unknown == 0 && self.ranged == 0
+    }
+
+    /// Whether anything is on the book (a note, an unknown writer, a ranged writer).
+    pub fn is_empty(&self) -> bool {
+        self.log.is_empty() && self.unknown == 0 && self.ranged == 0 && self.ranges.len() == 0 && self.images.len() == 0
+    }
+}
+
+/// The live engine's unrun book: the shared book behind a read-write lock, and a flag that says whether anything is on it (a read of an
+/// empty book takes no lock). Every call of every queue notes on its own delta and publishes it in one write take (`LiveShared::publish`).
+#[derive(Default)]
+pub struct LiveBook {
+    pub book: parking_lot::RwLock<Unrun>,
+    nonempty: super::super::lockstat::Flag,
+    pub stats: super::super::lockstat::Locks,
+}
+
+impl LiveBook {
+    /// The shared book for a query, or None while nothing was ever put on it.
+    fn read(&self) -> Option<super::super::lockstat::Timed<'_, parking_lot::RwLockReadGuard<'_, Unrun>>> {
+        self.nonempty.get().then(|| self.stats.book_r.read(&self.book))
+    }
+
+    pub fn write(&self) -> super::super::lockstat::Timed<'_, parking_lot::RwLockWriteGuard<'_, Unrun>> {
+        self.stats.book_w.write(&self.book)
+    }
+
+    /// Marks the book as holding something (called under the write lock that put it there).
+    pub fn mark(&self) {
+        self.nonempty.set();
+    }
+
+    /// Whether anything was ever put on the book.
+    pub fn is_clear(&self) -> bool {
+        !self.nonempty.get()
+    }
+}
+
+/// How a consumer sees the unrun book: a replay's `&mut Unrun`, or a live call's own delta over the shared [`LiveBook`].
+enum Kind<'a> {
+    None,
+    Replay(&'a mut Unrun),
+    Live(&'a LiveBook, &'a mut Unrun),
+}
+
+/// The unrun book as a consumer sees it. In a replay it is the walk's book, where commands are skipped and a later reader of what they
+/// may have written cannot be proven. A live call holds its own delta: its notes go there, and a query asks the shared book (a short read
+/// lock, none while the book is clear) and the delta. [`UnrunBook::live`] is no book (`covers*` are false, `unknown` is 0).
+pub struct UnrunBook<'a>(Kind<'a>);
+
+/// The book as a query reads it: a plain `Unrun`, or a live call's shared book and delta together. Copyable; the same question gives
+/// the answer one book holding both would.
+#[derive(Clone, Copy)]
+pub enum BookRef<'a> {
+    Plain(&'a Unrun),
+    Live(&'a LiveBook, &'a Unrun),
+}
+
+impl BookRef<'_> {
+    /// See [`Unrun::covers`].
+    pub fn covers(&self, r: GuestRange) -> bool {
+        match *self {
+            BookRef::Plain(u) => u.covers(r),
+            BookRef::Live(b, d) => d.covers(r) || b.read().is_some_and(|g| g.covers(r)),
+        }
+    }
+
+    /// See [`Unrun::covers_known`].
+    pub fn covers_known(&self, r: GuestRange) -> bool {
+        match *self {
+            BookRef::Plain(u) => u.covers_known(r),
+            BookRef::Live(b, d) => d.covers_known(r) || b.read().is_some_and(|g| g.covers_known(r)),
+        }
+    }
+
+    /// See [`Unrun::covers_memory`].
+    pub fn covers_memory(&self, r: GuestRange) -> bool {
+        match *self {
+            BookRef::Plain(u) => u.covers_memory(r),
+            BookRef::Live(b, d) => d.covers_memory(r) || b.read().is_some_and(|g| g.covers_memory(r)),
+        }
+    }
+
+    /// How many notes the book's log holds (a live call: the shared log and the delta's).
+    pub fn log_len(&self) -> usize {
+        match *self {
+            BookRef::Plain(u) => u.log.len(),
+            BookRef::Live(b, d) => d.log.len() + b.read().map_or(0, |g| g.log.len()),
+        }
+    }
+
+    pub fn unknown(&self) -> u64 {
+        match *self {
+            BookRef::Plain(u) => u.unknown,
+            BookRef::Live(b, d) => d.unknown + b.read().map_or(0, |g| g.unknown),
+        }
+    }
+
+    /// The cause of the first unknown writer (a live call: the shared book's, else the call's own).
+    pub fn first(&self) -> Option<&'static str> {
+        match *self {
+            BookRef::Plain(u) => u.first,
+            BookRef::Live(b, d) => b.read().and_then(|g| g.first).or(d.first),
+        }
+    }
+
+    pub fn run_all(&self) -> bool {
+        match *self {
+            BookRef::Plain(u) => u.run_all,
+            BookRef::Live(..) => false,
+        }
+    }
+}
 
 impl<'a> UnrunBook<'a> {
     /// The replay's book.
     pub fn replay(book: &'a mut Unrun) -> UnrunBook<'a> {
-        UnrunBook(Some(book))
+        UnrunBook(Kind::Replay(book))
+    }
+
+    /// A live call's book: the shared book and this call's own delta (empty at the start; `Unrun::cmd` is set by the caller).
+    pub fn live_call(shared: &'a LiveBook, delta: &'a mut Unrun) -> UnrunBook<'a> {
+        UnrunBook(Kind::Live(shared, delta))
     }
 
     /// No book: every command runs.
     pub fn live() -> UnrunBook<'a> {
-        UnrunBook(None)
+        UnrunBook(Kind::None)
     }
 
-    /// The book, in a replay.
-    pub fn book(&self) -> Option<&Unrun> {
-        self.0.as_deref()
+    /// The book, in a replay or a live call.
+    pub fn book(&self) -> Option<BookRef<'_>> {
+        match &self.0 {
+            Kind::None => None,
+            Kind::Replay(u) => Some(BookRef::Plain(u)),
+            Kind::Live(b, d) => Some(BookRef::Live(b, d)),
+        }
+    }
+
+    /// The part of the book a note goes to: the replay's book, or a live call's delta.
+    fn local(&self) -> Option<&Unrun> {
+        match &self.0 {
+            Kind::None => None,
+            Kind::Replay(u) => Some(u),
+            Kind::Live(_, d) => Some(d),
+        }
+    }
+
+    fn local_mut(&mut self) -> Option<&mut Unrun> {
+        match &mut self.0 {
+            Kind::None => None,
+            Kind::Replay(u) => Some(u),
+            Kind::Live(_, d) => Some(d),
+        }
     }
 
     pub fn is_replay(&self) -> bool {
-        self.0.is_some()
+        !matches!(self.0, Kind::None)
+    }
+
+    /// Whether the kernels append USE entries (what a GPU-resolved read bound) for the walk's strict check after the frame's fence
+    /// (`resolve::strict_check`): a replay only. A live call has no such check, and its entries would only fill the refusal ring.
+    pub fn records_uses(&self) -> bool {
+        matches!(self.0, Kind::Replay(_))
     }
 
     /// Skipped commands that may have written anywhere (0 without a book).
     pub fn unknown(&self) -> u64 {
-        self.0.as_deref().map_or(0, |u| u.unknown)
+        self.book().map_or(0, |b| b.unknown())
     }
 
     /// See [`Unrun::raise`]; nothing without a book.
     pub fn raise(&mut self, why: &'static str) {
-        if let Some(u) = self.0.as_deref_mut() {
+        if let Some(u) = self.local_mut() {
             u.raise(why);
         }
     }
 
     /// See [`Unrun::device_ranged`]; nothing without a book (a live engine runs every command and reads no CPU view of memory).
     pub fn device_ranged(&mut self, why: &'static str) {
-        if let Some(u) = self.0.as_deref_mut() {
+        if let Some(u) = self.local_mut() {
             u.device_ranged(why);
         }
     }
 
     /// See [`Unrun::note`]; nothing without a book.
     pub fn note(&mut self, r: GuestRange) {
-        if let Some(u) = self.0.as_deref_mut() {
+        if let Some(u) = self.local_mut() {
             u.note(r);
         }
     }
 
     /// See [`Unrun::note_image`]; nothing without a book.
     pub fn note_image(&mut self, r: GuestRange) {
-        if let Some(u) = self.0.as_deref_mut() {
+        if let Some(u) = self.local_mut() {
             u.note_image(r);
         }
     }
@@ -708,7 +996,7 @@ impl<'a> UnrunBook<'a> {
     /// Names the program of the command the walk is at in the `--compare-gimg` table; nothing without a book or without the table.
     /// `text` runs only when the table is on.
     pub fn note_program(&mut self, text: impl FnOnce() -> String) {
-        if let Some(u) = self.0.as_deref_mut() {
+        if let Some(u) = self.local_mut() {
             let cmd = u.cmd;
             if let Some(n) = u.notes.as_mut().and_then(|n| n.get_mut(&cmd)) {
                 n.program = text();
@@ -718,32 +1006,66 @@ impl<'a> UnrunBook<'a> {
 
     /// Whether the replay runs every command it can (`--run-all`); false in a live engine and in a plain replay.
     pub fn run_all(&self) -> bool {
-        self.0.as_deref().is_some_and(|u| u.run_all)
+        self.book().is_some_and(|b| b.run_all())
     }
 
     /// The commands that noted a write meeting `r` (empty without a book).
     pub fn roots(&self, r: GuestRange) -> Vec<u64> {
-        self.0.as_deref().map(|u| u.roots(r)).unwrap_or_default()
+        match &self.0 {
+            Kind::None => Vec::new(),
+            Kind::Replay(u) => u.roots(r),
+            Kind::Live(b, d) => {
+                let mut v = d.roots(r);
+                if let Some(g) = b.read() {
+                    v.extend(g.roots(r));
+                    v.sort_unstable();
+                    v.dedup();
+                }
+                v
+            }
+        }
     }
 
     /// The commands whose writes (noted or unknown) a read of `r` may see (empty without a book).
     pub fn roots_or_unknown(&self, r: GuestRange) -> Vec<u64> {
-        self.0.as_deref().map(|u| u.roots_or_unknown(r)).unwrap_or_default()
+        match &self.0 {
+            Kind::None => Vec::new(),
+            Kind::Replay(u) => u.roots_or_unknown(r),
+            Kind::Live(b, d) => {
+                let mut v = d.roots_or_unknown(r);
+                if let Some(g) = b.read() {
+                    v.extend(g.roots_or_unknown(r));
+                    v.sort_unstable();
+                    v.dedup();
+                }
+                v
+            }
+        }
     }
 
     /// The roots of every command that raised an unknown writer.
     pub fn unknown_roots(&self) -> Vec<u64> {
-        self.0.as_deref().map(|u| u.unknown_cmds.clone()).unwrap_or_default()
+        match &self.0 {
+            Kind::None => Vec::new(),
+            Kind::Replay(u) => u.unknown_cmds.clone(),
+            Kind::Live(b, d) => {
+                let mut v = d.unknown_cmds.clone();
+                if let Some(g) = b.read() {
+                    v.extend(g.unknown_cmds.iter().copied());
+                }
+                v
+            }
+        }
     }
 
-    /// The taint book (a replay's).
+    /// The taint book (a replay's; a live call's own, which a live engine never reads across calls).
     pub fn taint(&self) -> Option<&super::taint::Taint> {
-        self.0.as_deref().map(|u| &u.taint)
+        self.local().map(|u| &u.taint)
     }
 
     /// A reason the command being decided is tainted (`--run-all`). Nothing without a book.
     pub fn taint_note(&mut self, kind: &str, addr: u64, roots: &[u64]) {
-        if let Some(u) = self.0.as_deref_mut() {
+        if let Some(u) = self.local_mut() {
             u.taint.note(kind, addr, roots);
         }
     }
@@ -755,53 +1077,64 @@ impl<'a> UnrunBook<'a> {
     }
 
     pub fn taint_begin(&mut self) {
-        if let Some(u) = self.0.as_deref_mut() {
+        if let Some(u) = self.local_mut() {
             u.taint.begin();
         }
     }
 
     pub fn taint_discard(&mut self) {
-        if let Some(u) = self.0.as_deref_mut() {
+        if let Some(u) = self.local_mut() {
             u.taint.discard();
         }
     }
 
     /// Whether a reason was found for the command being decided.
     pub fn tainted_now(&self) -> bool {
-        self.0.as_deref().is_some_and(|u| u.taint.is_tainted_now())
+        self.local().is_some_and(|u| u.taint.is_tainted_now())
     }
 
     /// The command ran: tainted when reasons were found.
     pub fn taint_finish(&mut self, cmd: u64) -> bool {
-        self.0.as_deref_mut().is_some_and(|u| u.taint.finish(cmd))
+        self.local_mut().is_some_and(|u| u.taint.finish(cmd))
     }
 
     /// A refused, skipped or tainted command wrote (or should have written) `rect` of the surface at `base`.
     pub fn taint_image(&mut self, base: u64, rect: super::taint::Rect) {
-        if let Some(u) = self.0.as_deref_mut() {
+        if let Some(u) = self.local_mut() {
             let cmd = u.cmd;
             u.taint.image_note(base, rect, cmd);
         }
     }
 
-    /// The commands that wrote the surface at `base` tainted or not at all (None: none did).
+    /// The commands that wrote the surface at `base` tainted or not at all (None: none did). A live call knows its own only.
     pub fn image_taint_roots(&self, base: u64) -> Option<Vec<u64>> {
-        self.0.as_deref().and_then(|u| u.taint.image_roots(base))
+        self.local().and_then(|u| u.taint.image_roots(base))
     }
 
     /// See [`Unrun::covers`]; false without a book.
     pub fn covers(&self, r: GuestRange) -> bool {
-        self.0.as_deref().is_some_and(|u| u.covers(r))
+        self.book().is_some_and(|b| b.covers(r))
     }
 
-    /// See [`Unrun::writer`]; none without a book.
+    /// See [`Unrun::writer`]; none without a book. A live call: the lowest of the shared book's and the delta's.
     pub fn writer(&self, r: GuestRange) -> Option<u64> {
-        self.0.as_deref().and_then(|u| u.writer(r))
+        match &self.0 {
+            Kind::None => None,
+            Kind::Replay(u) => u.writer(r),
+            Kind::Live(b, d) => {
+                let a = d.writer(r);
+                let s = b.read().and_then(|g| g.writer(r));
+                match (a, s) {
+                    (Some(a), Some(s)) => Some(a.min(s)),
+                    (a, s) => a.or(s),
+                }
+            }
+        }
     }
 
     /// See [`Unrun::covers_memory`]; false without a book.
     pub fn covers_memory(&self, r: GuestRange) -> bool {
-        self.0.as_deref().is_some_and(|u| u.covers_memory(r))
+        self.book().is_some_and(|b| b.covers_memory(r))
     }
 }
 
@@ -1073,6 +1406,76 @@ pub struct CompareFacts {
 /// a surface read before anything in the frame wrote it: detiled from the arena through `detile.rs` when the save
 /// proves the bytes ([`Arena::save_hole`] is None), else the hole pattern and the hole
 /// [`hole::READ_BEFORE_WRITE`] (named by the store). Uploads are recorded through `io.rec`.
+/// What a live engine tells the image store about the device: whether every queue has finished the last use of an image, and that an
+/// image is gone (the engine's own tables forget it).
+pub trait RetireGate {
+    /// Every queue's last use of `image` has completed.
+    fn passed(&self, image: vk::Image) -> bool;
+    /// `image` is about to be destroyed.
+    fn forget(&self, image: vk::Image);
+}
+
+/// The part of a surface a write names: the levels `lo..=hi` of the surface at `base` and the layers `first..first + count` (a fetch for
+/// writing that names no level or layer is the whole surface: `Span::whole`). The live host books refused writers by it and ends a
+/// booking by a recorded write that covers it (`ImageStore::take_attempted`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Span {
+    pub base: u64,
+    pub lo: u32,
+    pub hi: u32,
+    pub first: u32,
+    pub count: u32,
+}
+
+impl Span {
+    /// Every level and layer of the surface at `base`.
+    pub fn whole(base: u64) -> Span {
+        Span { base, lo: 0, hi: u32::MAX, first: 0, count: u32::MAX }
+    }
+
+    /// Whether level `l` is one of the span's.
+    pub fn has_level(&self, l: u32) -> bool {
+        self.lo <= l && l <= self.hi
+    }
+
+    /// Whether the two spans of one surface share a level and a layer.
+    pub fn intersects(&self, o: &Span) -> bool {
+        let end = |s: &Span| u64::from(s.first) + u64::from(s.count);
+        self.base == o.base && self.lo <= o.hi && o.lo <= self.hi && u64::from(self.first) < end(o) && u64::from(o.first) < end(self)
+    }
+
+    /// What of `self` the span `w` does not cover: up to four spans (the levels below and above `w`'s, then the layers below and above it
+    /// within the levels they share). `self` itself when they do not intersect; none when `w` covers it.
+    pub fn minus(&self, w: &Span) -> Vec<Span> {
+        if !self.intersects(w) {
+            return vec![*self];
+        }
+        let end = |s: &Span| u64::from(s.first) + u64::from(s.count);
+        let clamp = |v: u64| v.min(u64::from(u32::MAX)) as u32;
+        let mut out = Vec::new();
+        if self.lo < w.lo {
+            out.push(Span { hi: w.lo - 1, ..*self });
+        }
+        if w.hi < self.hi {
+            out.push(Span { lo: w.hi + 1, ..*self });
+        }
+        let (lo, hi) = (self.lo.max(w.lo), self.hi.min(w.hi));
+        if self.first < w.first {
+            out.push(Span { lo, hi, count: w.first - self.first, ..*self });
+        }
+        if end(w) < end(self) {
+            out.push(Span { lo, hi, first: clamp(end(w)), count: clamp(end(self) - end(w)), ..*self });
+        }
+        out
+    }
+
+    /// Whether `self` names every level and layer `o` names (the same surface).
+    pub fn covers(&self, o: &Span) -> bool {
+        let end = |s: &Span| u64::from(s.first) + u64::from(s.count);
+        self.base == o.base && self.lo <= o.lo && o.hi <= self.hi && self.first <= o.first && end(o) <= end(self)
+    }
+}
+
 pub trait ImageStore {
     /// A texture or storage image from its 8 T# dwords (`write`: a shader stores to it).
     fn texture(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool) -> Result<Surface, &'static str>;
@@ -1110,11 +1513,6 @@ pub trait ImageStore {
     fn texture_pre_draw_copy(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], uses: ImageUses) -> Result<Surface, &'static str> {
         let _ = (io, tsharp, uses);
         Err("image_unresolved")
-    }
-    /// `--run-all`: the sampler of a compare binding (a depth-compare sample), from the S# words. The default refuses.
-    fn sampler_compare_stand_in(&mut self, ssharp: &[u32; 4]) -> Result<vk::Sampler, &'static str> {
-        let _ = ssharp;
-        Err("sampler_unresolved")
     }
     /// Colour target `slot` (0 to 7) from the CB registers.
     fn color_target(&mut self, io: &mut Io<'_>, regs: &Regs, slot: u32) -> Result<Surface, &'static str>;
@@ -1338,6 +1736,35 @@ pub trait ImageStore {
     fn begin_frame(&mut self, f: &FrameStart) {
         let _ = f;
     }
+    /// The guest memory `(start, bytes)` of every surface the store holds (the live write-watch probe counts CPU-written pages
+    /// under them: `wwprobe`). Empty by default.
+    fn held_ranges(&self) -> Vec<(u64, u64)> {
+        Vec::new()
+    }
+    /// A live engine's store frees the surfaces it retires (replaced, grown, their plane taken) once the device is finished with
+    /// them, instead of keeping them until the store goes. Called once before the first frame. Nothing by default.
+    fn set_live_retire(&mut self) {}
+    /// The live host's book of its own refused work: from now on the store lists the surface bases a command fetched for writing or
+    /// would have written ([`ImageStore::take_attempted`]), so the host can name the command that left a surface unwritten. Off (and
+    /// free) by default; the replay never turns it on.
+    fn track_writers(&mut self) {}
+    /// The surface spans queue `slot` fetched for writing, or that a refused or skipped writer of its call would have written, since the
+    /// last call (`attempted`), and the spans its call recorded work into (`written`: what ends a link from a reader to an earlier refused
+    /// writer). The command the host just ran is the one that did it; queues record at the same time, so each has its own lists.
+    /// Replaces both vectors' contents; empty unless [`ImageStore::track_writers`] is on.
+    fn take_attempted(&mut self, _slot: usize, attempted: &mut Vec<Span>, written: &mut Vec<Span>) {
+        attempted.clear();
+        written.clear();
+    }
+    /// A live engine's flip: the game gave back these guest ranges (sorted, joined, `[start, end)`): every surface whose memory meets one
+    /// is retired (`set_live_retire`). Nothing by default.
+    fn retire_ranges(&mut self, gone: &[(u64, u64)]) {
+        let _ = gone;
+    }
+    /// A live engine's flip: free the retired surfaces whose last use on every queue has completed (`RetireGate`). Nothing by default.
+    fn reap(&mut self, gate: &dyn RetireGate) {
+        let _ = gate;
+    }
     /// The surfaces (guest base) a command of an earlier frame of the session wrote, tried to write (fetched for writing), or
     /// a refused or skipped one would have written: the save's GPU texels (`Arena::gpu_image`) no longer hold their contents.
     /// Empty by default.
@@ -1379,6 +1806,20 @@ pub trait ImageStore {
     /// The syncs of this frame so far: (images, guest bytes written). Zero by default.
     fn guest_syncs(&self) -> (u64, u64) {
         (0, 0)
+    }
+    /// A live engine, one store behind a short lock for every queue (`live::LockedImages`): the queue (`slot`) whose fetch follows (the
+    /// write ledger books its writes to that queue). Nothing by default.
+    fn live_caller(&mut self, slot: usize) {
+        let _ = slot;
+    }
+    /// A live engine's images across queues: an image a reshape replaces is buried there (`ImageLife::bury`). Nothing by default.
+    fn set_live_life(&mut self, life: Arc<super::super::imagelife::ImageLife>) {
+        let _ = life;
+    }
+    /// A live engine's record of its in-flight consumer calls: a retired image is freed only when no call that began before its
+    /// retirement is still running (`lockstat::Flight`). Nothing by default.
+    fn set_live_flight(&mut self, flight: Arc<super::super::lockstat::Flight>) {
+        let _ = flight;
     }
 }
 
@@ -1519,6 +1960,11 @@ impl<'a> Ctx<'a> {
         Ctx { io, images, shaders, unrun: UnrunBook::replay(unrun), ring: 0, notes: None, gates: super::super::ring::Gates::none() }
     }
 
+    /// A live call's context: the call's own delta over the shared book (`UnrunBook::live_call`).
+    pub fn live_call(io: Io<'a>, images: &'a mut dyn ImageStore, shaders: &'a dyn ShaderStore, unrun: UnrunBook<'a>) -> Ctx<'a> {
+        Ctx { io, images, shaders, unrun, ring: 0, notes: None, gates: super::super::ring::Gates::none() }
+    }
+
     /// A live engine's context: it runs every command, so there is no unrun book.
     pub fn live(io: Io<'a>, images: &'a mut dyn ImageStore, shaders: &'a dyn ShaderStore) -> Ctx<'a> {
         Ctx { io, images, shaders, unrun: UnrunBook::live(), ring: 0, notes: None, gates: super::super::ring::Gates::none() }
@@ -1529,6 +1975,11 @@ impl<'a> Ctx<'a> {
 /// A skipped draw names its hole (address and screen area) and returns the verdict for the rows.
 pub trait DrawConsumer {
     fn draw(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Verdict;
+    /// Research build (`live5-timing`): the draw as the live engine treats it (not run, its writes noted).
+    #[cfg(feature = "live5-timing")]
+    fn not_run(&mut self, _at: &At, _c: &CommandCtx<'_>, _cx: &mut Ctx<'_>) -> Verdict {
+        Verdict::Skip("live_draw_not_run")
+    }
     /// Ends an open rendering instance. The walk calls it before anything it records itself (a CP op, a read
     /// back, a dispatch, the final copy); the next draw begins rendering again.
     fn close(&mut self, cx: &mut Ctx<'_>);
@@ -1793,6 +2244,98 @@ mod tests {
         assert_eq!(d.to_string(), "hole unrun_writer_read 0x10093622b0 q0 #3 detail 2044");
     }
 
+    /// A live call's notes made on a delta and absorbed into the shared book are the notes made on the shared book directly: every field.
+    #[test]
+    fn absorbing_a_calls_delta_equals_noting_on_the_book() {
+        // A fixed pseudo-random run of calls (a linear congruential sequence): each call has a command number and a few notes.
+        let mut x: u64 = 0x2545_F491_4F6C_DD1D;
+        let mut next = move || {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            x >> 33
+        };
+        let mut direct = Unrun::default();
+        let mut shared = Unrun::default();
+        for call in 0..400u64 {
+            let cmd = if next() % 17 == 0 { Unrun::NO_CMD } else { call };
+            let mut delta = Unrun { cmd, ..Unrun::default() };
+            direct.cmd = cmd;
+            for _ in 0..(next() % 5) {
+                let (base, len) = (0x1000 + (next() % 64) * 0x100, (next() % 4) * 0x80);
+                let r = GuestRange { base, len };
+                if next() % 3 == 0 {
+                    delta.note_image(r);
+                    direct.note_image(r);
+                } else {
+                    delta.note(r);
+                    direct.note(r);
+                }
+            }
+            if next() % 11 == 0 {
+                delta.raise("cause_a");
+                direct.raise("cause_a");
+            }
+            if next() % 13 == 0 {
+                delta.raise("cause_b");
+                direct.raise("cause_b");
+            }
+            if next() % 19 == 0 {
+                delta.device_ranged("ranged");
+                direct.device_ranged("ranged");
+            }
+            shared.absorb(&delta);
+            if call % 50 == 49 {
+                // (A flip forgets the unknown writers and the log, keeps the ranges: the same on both.)
+                for u in [&mut direct, &mut shared] {
+                    u.unknown = 0;
+                    u.why.clear();
+                    u.first = None;
+                    u.clear_log();
+                }
+            }
+        }
+        assert_eq!(shared.unknown, direct.unknown);
+        assert_eq!(shared.why, direct.why);
+        assert_eq!(shared.first, direct.first);
+        assert_eq!(shared.ranges, direct.ranges);
+        assert_eq!(shared.images, direct.images);
+        assert_eq!(shared.log, direct.log);
+        assert_eq!(shared.earliest, direct.earliest);
+        assert_eq!(shared.unknown_cmds, direct.unknown_cmds);
+        assert_eq!(shared.ranged, direct.ranged);
+        assert_eq!(shared.ranged_cmds, direct.ranged_cmds);
+    }
+
+    /// A live call asks the shared book and its own delta as one book.
+    #[test]
+    fn a_live_calls_queries_see_the_shared_book_and_its_delta() {
+        let book = LiveBook::default();
+        let r = |base: u64| GuestRange { base, len: 16 };
+        {
+            let mut delta = Unrun { cmd: 4, ..Unrun::default() };
+            let mut b = UnrunBook::live_call(&book, &mut delta);
+            assert!(!b.covers(r(0x1000)), "an empty book covers nothing");
+            b.note(r(0x1000));
+            assert!(b.covers(r(0x1000)), "the call sees its own note");
+            assert_eq!(b.writer(r(0x1000)), Some(4));
+            let mut w = book.write();
+            w.absorb(&delta);
+            book.mark();
+        }
+        let mut delta = Unrun { cmd: 9, ..Unrun::default() };
+        let mut b = UnrunBook::live_call(&book, &mut delta);
+        assert!(b.covers(r(0x1008)), "the call sees an earlier call's note on the shared book");
+        assert_eq!(b.writer(r(0x1000)), Some(4));
+        assert!(!b.covers(r(0x2000)));
+        b.note(r(0x1000));
+        assert_eq!(b.writer(r(0x1000)), Some(4), "the lowest command of the two");
+        assert_eq!(b.roots(r(0x1000)), vec![4, 9]);
+        b.raise("a_cause");
+        assert_eq!(b.unknown(), 1);
+        assert!(b.covers(r(0x9000)), "an unknown writer may have written anywhere");
+        assert_eq!(book.book.read().unknown, 0, "nothing reaches the shared book before the call is published");
+        assert!(b.is_replay() && !b.run_all());
+    }
+
     #[test]
     fn unrun_covers_by_unknown_or_by_range() {
         let mut u = Unrun::default();
@@ -1891,7 +2434,7 @@ mod tests {
         let mut cx = Ctx::replay(Io { arena: &arena, rec: &mut rec, holes: &mut holes }, &mut images, &NoShaders, &mut unrun);
         let at = At { queue: 0, submit: 1, packet: 0x2000, seq: 3 };
         Skipper.skipped_before(&at, 0x1000, &Regs::new(), "cs_pgm_unregistered", &mut cx);
-        assert_eq!((cx.unrun.unknown(), cx.unrun.book().and_then(|u| u.first)), (1, Some("dispatch_not_identified")));
+        assert_eq!((cx.unrun.unknown(), cx.unrun.book().and_then(|u| u.first())), (1, Some("dispatch_not_identified")));
     }
 
     #[test]
@@ -1911,4 +2454,31 @@ mod tests {
             assert!(!cx.unrun.covers(r) && !cx.unrun.covers_memory(r), "{r:?}");
         }
     }
+
+    /// The segments answer what a pass over the log answers, for every range with a length, and the answer does not depend on how many notes came
+    /// before (the book of a long flip is as cheap to ask as a short one).
+    #[test]
+    fn the_first_writer_index_answers_what_the_log_answers() {
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move |m: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % m
+        };
+        let mut u = Unrun::default();
+        for n in 0..600u64 {
+            let (s, len) = (next(64) * 16, if n % 53 == 0 { 0 } else { 1 + next(9) * 16 });
+            u.cmd = if n % 7 == 0 { 1000 - n } else { n };
+            if n % 3 == 0 { u.note_image(GuestRange { base: s, len }) } else { u.note(GuestRange { base: s, len }) }
+            let (qs, ql) = (next(70) * 16 + next(3), 1 + next(6) * 16);
+            let end = qs + ql;
+            let want = u.log.iter().filter(|&&(a, b, _, _)| a < end && qs < b).map(|&(_, _, c, _)| c).min();
+            assert_eq!(u.writer(GuestRange { base: qs, len: ql }), want, "note {n}, query {qs:#x}+{ql:#x}");
+        }
+        u.clear_log();
+        assert_eq!(u.writer(GuestRange { base: 0, len: 1 << 20 }), None);
+        assert!(u.log.is_empty());
+    }
+
 }

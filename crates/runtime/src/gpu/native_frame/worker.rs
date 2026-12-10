@@ -9,7 +9,6 @@
 
 use crate::gpu::native_frame::hostlife::vk_lost;
 use super::livepresent::{self, Ticket};
-use super::offscreen::{self, DisplayLayout};
 use super::present::{self, Flip, FlipSink, Mailbox, PresentSink, PresentTimes};
 use crate::gpu::vk::{self, ctx};
 use ash::vk as avk;
@@ -100,7 +99,7 @@ fn run(mailbox: Arc<Mailbox>) {
                 let shown = state.show(&t);
                 if flip.ticket.is_some() {
                     if let Some(path) = livepresent::nshot_due() {
-                        match state.shot(&t, &path) {
+                        match super::lr::shot::shot_image(&t, &path) {
                             Ok(()) => crate::info!("native frame: nshot flip {} -> {}", flip.ordinal, path.display()),
                             Err(e) => crate::error!("native frame: nshot flip {}: {e}", flip.ordinal),
                         }
@@ -251,51 +250,6 @@ impl Clearer {
         ok
     }
 
-    /// `nshot`: the ticket's image read back, converted by its display format (`offscreen::display_rgba8`) and written as a PNG. Test side: its own
-    /// command buffer and fence, waited for here (the worker's thread; the reader never waits for it).
-    fn shot(&mut self, t: &Ticket, path: &std::path::Path) -> Result<(), String> {
-        let c = ctx();
-        let format = avk::Format::from_raw(t.format);
-        let layout = DisplayLayout::of(format).ok_or("not a display format")?;
-        let bytes = 4 * t.width as u64 * t.height as u64;
-        let (buf, mem, ptr) = c.host_buffer(bytes, avk::BufferUsageFlags::TRANSFER_DST)?;
-        let image = <avk::Image as avk::Handle>::from_raw(t.image);
-        let done = (|| unsafe {
-            let cmd = c.device.allocate_command_buffers(&avk::CommandBufferAllocateInfo::default().command_pool(self.pool).command_buffer_count(1)).map_err(vk_lost("vkAllocateCommandBuffers")).map_err(|e| format!("shot cmd: {e}"))?[0];
-            let fence = c.device.create_fence(&avk::FenceCreateInfo::default(), None).map_err(vk_lost("vkCreateFence")).map_err(|e| format!("shot fence: {e}"))?;
-            let r = (|| {
-                c.device.begin_command_buffer(cmd, &avk::CommandBufferBeginInfo::default().flags(avk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(vk_lost("vkBeginCommandBuffer")).map_err(|e| format!("begin: {e}"))?;
-                // (The same barrier the present's blit takes: the copy's writes visible, GENERAL kept.)
-                barrier(cmd, image, avk::ImageLayout::GENERAL, avk::ImageLayout::GENERAL);
-                let region = avk::BufferImageCopy::default()
-                    .image_subresource(avk::ImageSubresourceLayers { aspect_mask: avk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 })
-                    .image_extent(avk::Extent3D { width: t.width, height: t.height, depth: 1 });
-                c.device.cmd_copy_image_to_buffer(cmd, image, avk::ImageLayout::GENERAL, buf, &[region]);
-                c.device.end_command_buffer(cmd).map_err(vk_lost("vkEndCommandBuffer")).map_err(|e| format!("end: {e}"))?;
-                c.submit(cmd, &[], &[], fence)?;
-                c.device.wait_for_fences(&[fence], true, present::FENCE_WAIT.as_nanos() as u64).map_err(vk_lost("vkWaitForFences")).map_err(|e| format!("shot fence wait: {e}"))
-            })();
-            if r.is_ok() {
-                c.device.destroy_fence(fence, None);
-                c.device.free_command_buffers(self.pool, &[cmd]);
-            }
-            r
-        })();
-        let out = done.map(|()| {
-            let raw = unsafe { std::slice::from_raw_parts(ptr, bytes as usize) };
-            offscreen::display_rgba8(layout, raw, t.width, t.height)
-        });
-        // (A buffer the device may still write is kept when the wait failed.)
-        if out.is_ok() {
-            unsafe {
-                c.device.destroy_buffer(buf, None);
-                c.device.free_memory(mem, None);
-            }
-        }
-        let rgba = out?;
-        std::fs::write(path, crate::gpu::png::encode(t.width, t.height, &rgba)).map_err(|e| format!("{}: {e}", path.display()))
-    }
-
     /// At stop: waits for the queue's work, then frees everything.
     fn destroy(&mut self) {
         let c = ctx();
@@ -360,7 +314,7 @@ fn destroy_target(t: &Target) {
 }
 
 /// `vk/present.rs`'s image barrier (all commands to all commands, one colour mip).
-fn barrier(cmd: avk::CommandBuffer, img: avk::Image, old: avk::ImageLayout, new: avk::ImageLayout) {
+pub(crate) fn barrier(cmd: avk::CommandBuffer, img: avk::Image, old: avk::ImageLayout, new: avk::ImageLayout) {
     let c = ctx();
     let b = avk::ImageMemoryBarrier::default()
         .src_access_mask(avk::AccessFlags::MEMORY_WRITE)

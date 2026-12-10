@@ -10,6 +10,9 @@ pub(in crate::gpu) enum Site {
     Exec, Draw, Fe2, Images, Pcache, Reconv, Upmerge, Sharpen, Zk, Dispbench, Direct, Translate,
     #[cfg(test)]
     Test,
+    /// Used only by the wrapper-count unit test, so no other test that drives the wrappers (the GPU probes use `Test`) changes its counters.
+    #[cfg(test)]
+    Unit,
 }
 
 impl Site {
@@ -18,6 +21,8 @@ impl Site {
         Self::Upmerge, Self::Sharpen, Self::Zk, Self::Dispbench, Self::Direct, Self::Translate,
         #[cfg(test)]
         Self::Test,
+        #[cfg(test)]
+        Self::Unit,
     ];
 
     fn counters(self) -> &'static Counters {
@@ -234,11 +239,15 @@ impl Row<'_> {
 }
 
 #[cfg(test)]
+mod test_scope;
+
+#[cfg(test)]
 mod tests {
+    use super::test_scope;
     use super::*;
     use ash::vk::Handle;
     use std::ffi::{CStr, c_char, c_void};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn vulkan_wrappers_count_requests_and_preserve_handles_and_errors() {
@@ -300,7 +309,8 @@ mod tests {
         }, vk::Device::null()) };
         let loader = shader_object::Device::new(&instance, &device);
         let cache = vk::PipelineCache::null();
-        let site = Site::Test;
+        let site = Site::Unit;
+        let before = Snapshot::take();
 
         unsafe {
             assert_eq!(device.work_shader_module(&Default::default(), None, site), Ok(vk::ShaderModule::from_raw(11)));
@@ -313,7 +323,8 @@ mod tests {
             assert_eq!(shader_objects(&loader, &infos, None, site), Ok([41, 42, 43].map(vk::ShaderEXT::from_raw).to_vec()));
         }
         let after = Snapshot::take();
-        assert_eq!(after.counts[site as usize], [0, 1, 1, 2, 3, 2, 2]);
+        let delta: Counts = std::array::from_fn(|f| after.counts[site as usize][f] - before.counts[site as usize][f]);
+        assert_eq!(delta, [0, 1, 1, 2, 3, 2, 2]);
         assert_eq!(Activity::in_flight(after.activity[site as usize]), 0);
     }
 
@@ -403,25 +414,174 @@ mod tests {
         }
     }
 
-    fn scan_dir(dir: &Path, wrapper: &Path, violations: &mut Vec<String>) {
+    fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
         for entry in std::fs::read_dir(dir).unwrap() {
-            let entry = entry.unwrap();
-            let path = entry.path();
-            if entry.file_type().unwrap().is_dir() {
-                scan_dir(&path, wrapper, violations);
-            } else if path != wrapper && path.extension().is_some_and(|ext| ext == "rs") {
-                scan(&path, &std::fs::read_to_string(&path).unwrap(), violations);
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                rust_files(&path, out);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                out.push(path);
             }
         }
+    }
+
+    /// The raw creation calls in the runtime code under `root`: every `.rs` file except the wrapper and the files the
+    /// `mod` declarations make `cfg(test)`-only (the wrapper rule is for the shipping engine; test code is not shipping).
+    fn audit_tree(root: &Path, wrapper: &Path) -> Vec<String> {
+        let test_only = test_scope::test_only_files(root);
+        let mut files = Vec::new();
+        rust_files(root, &mut files);
+        let mut violations = Vec::new();
+        for path in files {
+            if path != wrapper && !test_only.contains(&path) {
+                scan(&path, &std::fs::read_to_string(&path).unwrap(), &mut violations);
+            }
+        }
+        violations.sort();
+        violations
     }
 
     #[test]
     fn all_runtime_creation_sites_use_work_wrappers() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut violations = Vec::new();
-        scan_dir(&root, &root.join("gpu/direct/work.rs"), &mut violations);
-        violations.sort();
-        assert!(violations.is_empty(), "raw Vulkan creation calls:\n{}", violations.join("\n"));
+        let violations = audit_tree(&root, &root.join("gpu/direct/work.rs"));
+        assert!(violations.is_empty(), "raw Vulkan creation calls:
+{}", violations.join("
+"));
+    }
+
+    #[test]
+    fn the_declarations_make_the_native_frame_test_files_test_only() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let test_only = test_scope::test_only_files(&root);
+        let frame = root.join("gpu/native_frame");
+        for file in ["fixedbuf_tests.rs", "live_window_tests.rs", "fmtbuf_device_tests.rs", "compute_tests.rs"] {
+            assert!(test_only.contains(&frame.join(file)), "{file} is declared under cfg(test)");
+        }
+        for file in ["draw.rs", "fmtbuf.rs", "live.rs"] {
+            assert!(!test_only.contains(&frame.join(file)), "{file} is shipping code");
+        }
+        assert!(!test_only.contains(&root.join("gpu/direct/work.rs")));
+        assert!(test_only.contains(&root.join("gpu/direct/work/test_scope.rs")));
+    }
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("dsport-work-audit-{}-{tag}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Scratch(dir)
+        }
+
+        fn put(&self, rel: &str, text: &str) {
+            let path = self.0.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+
+        fn audit(&self) -> Vec<String> {
+            let cut = self.0.display().to_string().len() + 1;
+            audit_tree(&self.0, &self.0.join("wrapper.rs")).into_iter().map(|v| v[cut..].replace('\\', "/")).collect()
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const RAW: &str = "fn f(d: &D) {
+    d.create_compute_pipelines(c, &[i], None);
+    d.create_shader_module(&m, None);
+}
+";
+
+    #[test]
+    fn a_made_up_raw_call_in_a_runtime_file_fails_the_audit() {
+        let t = Scratch::new("runtime");
+        t.put("lib.rs", "mod a;
+mod b;
+#[cfg(not(test))]
+mod c;
+#[cfg(any(test, unix))]
+mod d;
+");
+        t.put("a.rs", RAW);
+        t.put("b/mod.rs", "mod deeper;
+");
+        t.put("b/deeper.rs", RAW);
+        t.put("c.rs", RAW);
+        t.put("d.rs", RAW);
+        t.put("loose.rs", RAW);
+        t.put("x_tests.rs", RAW);
+        t.put("tests.rs", RAW);
+        let found = t.audit();
+        let files: Vec<&str> = found.iter().map(|v| v.split(':').next().unwrap()).collect();
+        assert_eq!(files, ["a.rs", "a.rs", "b/deeper.rs", "b/deeper.rs", "c.rs", "c.rs", "d.rs", "d.rs", "loose.rs", "loose.rs", "tests.rs", "tests.rs", "x_tests.rs", "x_tests.rs"]);
+    }
+
+    #[test]
+    fn a_made_up_raw_call_in_a_cfg_test_module_does_not_fail_the_audit() {
+        let t = Scratch::new("cfgtest");
+        t.put("lib.rs", concat!(
+            "mod ok;
+",
+            "#[cfg(test)]
+mod t1;
+",
+            "#[cfg(all(test, unix))]
+mod t2;
+",
+            "#[cfg(test)]
+#[path = \"far/t3.rs\"]
+mod t3;
+",
+            "#[cfg(test)]
+mod t4 { mod inner; }
+",
+            "#[cfg(test)]
+mod t5;
+",
+            "mod inner_attr;
+",
+            "mod all_test_items;
+",
+        ));
+        t.put("ok.rs", "fn f(d: &D) { d.work_shader_module(&m, None, s); }
+");
+        for file in ["t1.rs", "t2.rs", "far/t3.rs", "t4/inner.rs", "t5/mod.rs", "t5/child.rs", "inner_attr.rs", "all_test_items.rs"] {
+            t.put(file, RAW);
+        }
+        t.put("t5/mod.rs", &format!("mod child;
+{RAW}"));
+        t.put("inner_attr.rs", &format!("#![cfg(test)]
+{RAW}"));
+        t.put("all_test_items.rs", &format!("#[cfg(test)]
+{}", RAW.replace("fn f", "fn g")));
+        assert_eq!(t.audit(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_file_reached_by_a_runtime_declaration_too_is_still_audited() {
+        let t = Scratch::new("both");
+        t.put("lib.rs", "mod shared;
+#[cfg(test)]
+mod t { #[path = \"../shared.rs\"] mod again; }
+#[cfg(test)]
+mod only;
+mod mixed;
+");
+        t.put("shared.rs", RAW);
+        t.put("only.rs", RAW);
+        t.put("mixed.rs", &format!("#[cfg(test)]
+fn a() {{}}
+{RAW}"));
+        let found = t.audit();
+        let files: Vec<&str> = found.iter().map(|v| v.split(':').next().unwrap()).collect();
+        assert_eq!(files, ["mixed.rs", "mixed.rs", "shared.rs", "shared.rs"]);
     }
 
     #[test]

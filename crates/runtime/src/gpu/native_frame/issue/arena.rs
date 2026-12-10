@@ -712,7 +712,7 @@ pub fn plan_runs(blocks: &[(u64, u64)], cap: u64) -> (RunTable, Vec<(usize, u64)
 
 /// The save hole kinds whose address is a 64 KiB block of memory (`save.rs`: the block the save could not prove;
 /// `gpu_home_not_written_back` pushes the block's address as well).
-fn block_kind(name: &str) -> bool {
+pub(crate) fn block_kind(name: &str) -> bool {
     matches!(name, "block_not_snapshotted" | "gpu_write_not_undone" | "cpu_write_during_frame" | "gpu_home_not_written_back")
 }
 
@@ -763,6 +763,14 @@ pub fn gpu_hole_bases_of(holes: &[(String, u64)]) -> Vec<u64> {
     v.sort_unstable();
     v.dedup();
     v
+}
+
+/// Whether any span of `nonres` (`(start, end)`, sorted by start, disjoint) holds a byte of `r` (one binary search): the frame's
+/// non-resident texture memory.
+pub fn non_resident_of(nonres: &[(u64, u64)], r: GuestRange) -> bool {
+    let end = r.base.saturating_add(r.len);
+    let first = nonres.partition_point(|s| s.1 <= r.base);
+    nonres.get(first).is_some_and(|s| s.0 < end)
 }
 
 /// The least base of `sorted` that is `base` or above (one binary search).
@@ -1354,9 +1362,7 @@ impl Arena for GpuArena {
     }
 
     fn non_resident(&self, r: GuestRange) -> bool {
-        let end = r.base.saturating_add(r.len);
-        let first = self.nonres.partition_point(|s| s.1 <= r.base);
-        self.nonres.get(first).is_some_and(|s| s.0 < end)
+        non_resident_of(&self.nonres, r)
     }
 
     fn gpu_written(&self, r: GuestRange) -> bool {

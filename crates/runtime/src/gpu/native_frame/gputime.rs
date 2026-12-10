@@ -520,6 +520,8 @@ mod tests {
             eprintln!("gputime device test skipped: no Vulkan device ({e})");
             return;
         }
+        // The submit path reads the guest clock; set it once so the test passes alone or in any order.
+        crate::hle::kernel::time::init_fixture_once(4_000_000_000);
         let c = crate::gpu::vk::ctx();
         let errors_before = crate::gpu::vk::VALIDATION_ERRORS.load(Ordering::Relaxed);
         stamp_probe_make();

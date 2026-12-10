@@ -1,12 +1,14 @@
 //! The thin Vulkan side of lane S: one timeline semaphore and one command-pool ring per game queue, and the calls that
 //! submit, count and wait. Every rule (order, values, labels, waits, complete_through) is in the device-free core
 //! (`super`); this file only turns its `Backend` calls into Vulkan calls. No unit test runs it (no test device): it is
-//! checked by the build and by the wave 2 boot's rows.
+//! checked by the build and by the wave 2 boot's rows. Two parts are pure and have unit tests: the queue family
+//! (`family`) and the end-of-batch host barrier's masks (`hostbarrier`, tested in `devpure_tests`).
 //!
 //! Mapping onto VkQueues: game graphics goes to the main VkQueue; the 7 compute queues go to the compute-only
 //! family's queue when the device has one, else to the main VkQueue. Several game queues share a VkQueue; their
 //! timelines stay separate. A VkQueue's lock is taken only around vkQueueSubmit2.
 
+use super::family::{self, FALLBACK_NAME};
 use crate::gpu::native_frame::hostlife::vk_lost;
 use super::{Backend, BackendError, CmdId, MAX_QUEUES, RING, SubmitItem, name};
 use crate::gpu::vk::{Ctx, try_ctx};
@@ -15,9 +17,21 @@ use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use hostbarrier::end_barrier;
+#[path = "hostbarrier.rs"]
+pub mod hostbarrier;
+#[cfg(test)]
+#[path = "devpure_tests.rs"]
+mod devpure_tests;
+
 /// Live consumers record GPU writes into the game's own memory (imported in place): every batch then ends with a barrier to
 /// the host. Off (the default) a batch's command buffer is submitted as recorded, as before.
 static HOST_BARRIER: AtomicBool = AtomicBool::new(false);
+
+/// Whether the end-of-batch host barrier is on.
+pub fn host_barrier_on() -> bool {
+    HOST_BARRIER.load(Ordering::Acquire)
+}
 
 /// Turns the end-of-batch host barrier on (`live::install`, once, before any batch is recorded).
 pub fn set_host_barrier(on: bool) {
@@ -67,19 +81,16 @@ impl VkBackend {
             }
             pools.push(ring);
         }
-        crate::info!("native_frame submit: {MAX_QUEUES} timelines, {RING} command pools each; compute queues on {}", if ctx.compute.is_some() { "the compute family's queue" } else { "the main queue" });
+        crate::info!("native_frame submit: {MAX_QUEUES} timelines, {RING} command pools each; compute queues on {}", if ctx.compute.is_some() { "the compute family's queue" } else { "the main queue (fallback no_compute_family)" });
         Ok(VkBackend { ctx, sems, pools })
     }
 
     fn on_compute(ctx: &Ctx, slot: usize) -> bool {
-        slot != 0 && ctx.compute.is_some()
+        family::on_compute(slot, ctx.compute.as_ref().map(|c| c.family))
     }
 
     fn family(ctx: &Ctx, slot: usize) -> u32 {
-        match (&ctx.compute, Self::on_compute(ctx, slot)) {
-            (Some(c), true) => c.family,
-            _ => ctx.queue_family,
-        }
+        family::family_for(slot, ctx.queue_family, ctx.compute.as_ref().map(|c| c.family))
     }
 }
 
@@ -120,16 +131,12 @@ impl Backend for VkBackend {
             match it.cmd {
                 Some(raw) => {
                     let cb = vk::CommandBuffer::from_raw(raw);
-                    if HOST_BARRIER.load(Ordering::Acquire) {
-                        // Vulkan 1.3 synchronization2: a memory dependency from every earlier write of this batch (a shader or a
-                        // transfer) to the HOST stage makes it available to host reads and writes of the imported memory once
-                        // the batch's signal (the timeline value, which the completion thread waits for) has passed. The label
-                        // the game waits on is written by the CPU after that, never before.
-                        let barrier = vk::MemoryBarrier2::default()
-                            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-                            .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
-                            .dst_stage_mask(vk::PipelineStageFlags2::HOST)
-                            .dst_access_mask(vk::AccessFlags2::HOST_READ | vk::AccessFlags2::HOST_WRITE);
+                    // Vulkan 1.3 synchronization2: a memory dependency from every earlier write of this batch (a shader or a
+                    // transfer) to the HOST stage makes it available to host reads and writes of the imported memory once
+                    // the batch's signal (the timeline value, which the completion thread waits for) has passed. The label
+                    // the game waits on is written by the CPU after that, never before. The masks are `hostbarrier::end_barrier`.
+                    if let Some(end) = end_barrier(host_barrier_on()) {
+                        let barrier = end.to_vk();
                         let info = vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&barrier));
                         unsafe { self.ctx.device.cmd_pipeline_barrier2(cb, &info) };
                     }
@@ -198,7 +205,11 @@ mod tests {
     fn device_every_vulkan_result_of_the_backend_goes_through_map() {
         // The backend's calls that can return a Vulkan result all end in `map` (so DeviceLost reaches `Spine::fail`): none returns a raw result to its caller.
         let src = include_str!("device.rs");
-        let body = &src[src.find("impl Backend for VkBackend").unwrap()..src.find("#[cfg(test)]").unwrap()];
+        let start = src.find("impl Backend for VkBackend").unwrap();
+        // The last `#[cfg(test)]` is this file's own unit tests (the one before the impl is the pure parts' test module).
+        let end = src.rfind("#[cfg(test)]").unwrap();
+        assert!(end > start, "the unit tests follow the backend impl");
+        let body = &src[start..end];
         for call in ["reset_command_pool", "allocate_command_buffers", "begin_command_buffer", "end_command_buffer", "get_semaphore_counter_value", "wait_semaphores", "queue_submit2"] {
             let at = body.find(call).unwrap_or_else(|| panic!("{call}"));
             let line = body[at..].lines().find(|l| l.contains("map(") ).unwrap_or_else(|| panic!("{call} has no map"));

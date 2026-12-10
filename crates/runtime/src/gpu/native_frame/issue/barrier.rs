@@ -109,6 +109,116 @@ impl Hazards {
     }
 }
 
+/// What a recorder owes after commands that touch memory no range names (a descriptor or an argument a shader wrote, resolved on
+/// the device), and the count of the writes it was asked to order. The replay recorder ([`VkRecorder`]) and the live recorder
+/// both keep exactly this state and answer from it, so the two judge a later use the same way.
+///
+/// Vulkan synchronization2 ("Memory Dependencies"): a write is visible to a later access, and a read is ordered before a later
+/// write, only through a dependency between them. A command that touched memory by an address no range names declares nothing a
+/// per-range hazard table could meet, so the recorder owes one global memory barrier (all commands to all commands) instead:
+/// * after a write (`write_unbounded`): before the next buffer or image use of any kind (a later read or write may meet the bytes);
+/// * after a read (`read_unbounded`): before the next use that writes (a later write must not overtake the read).
+///
+/// The epoch counts the writes to buffers (`Recorder::write_epoch`): a descriptor resolve batched across commands is valid only while
+/// it holds still, so every write that could change a word a resolve read moves it (a shader or transfer write the recorder was
+/// asked to order, a CP write, a write through an address no range names).
+/// Cost: one counter add per buffer write, two flag reads per buffer or image use; nothing is recorded unless a flag is set.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Unbounded {
+    /// A command read memory no range names: the next write (a buffer's or an image's) waits for it.
+    read: bool,
+    /// A command recorded since the last barrier may have written any byte of the arena.
+    write: bool,
+    /// The writes to buffers this recorder was asked to order.
+    epoch: u64,
+}
+
+impl Unbounded {
+    /// The writes counted so far (`Recorder::write_epoch`).
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// A buffer use `u` was declared: a writing use moves the epoch.
+    pub fn count_use(&mut self, u: Use) {
+        if writes(u) {
+            self.epoch += 1;
+        }
+    }
+
+    /// `Recorder::read_unbounded`.
+    pub fn read_unbounded(&mut self) {
+        self.read = true;
+    }
+
+    /// `Recorder::write_unbounded`: every write of the arena counts as one (the resolves of descriptor words batched across commands
+    /// stop at it), and the next use starts with a global barrier.
+    pub fn write_unbounded(&mut self) {
+        self.epoch += 1;
+        self.write = true;
+    }
+
+    /// Whether a global barrier is owed before the next use (of anything) for a write through an address no range names. Taking it
+    /// settles the debt: the caller records the barrier.
+    pub fn take_write(&mut self) -> bool {
+        std::mem::take(&mut self.write)
+    }
+
+    /// Whether a global barrier is owed before this use `u` for a read through an address no range names (only a writing use
+    /// waits for it). Taking it settles the debt: the caller records the barrier.
+    pub fn take_read_for(&mut self, u: Use) -> bool {
+        writes(u) && std::mem::take(&mut self.read)
+    }
+
+    /// The write debt is asked, not taken (a command through a descriptor a shader wrote asks whether it would have to sync).
+    pub fn write_owed(&self) -> bool {
+        self.write
+    }
+
+    /// Whether a use `u` would start with a global barrier (the pure part of `take_write` and `take_read_for`).
+    pub fn would(&self, u: Use) -> bool {
+        self.write || (self.read && writes(u))
+    }
+
+    /// A global barrier was recorded that covers both debts (a new command buffer begins with one): the epoch is not touched.
+    pub fn settle(&mut self) {
+        self.read = false;
+        self.write = false;
+    }
+
+    /// A new frame of a session: nothing is open, the write debt is forgotten (the last frame was submitted and waited for).
+    pub fn clear_write(&mut self) {
+        self.write = false;
+    }
+}
+
+/// The recorder put `image` in `layout`: told to the bindless key table (`layout_ok`), by the replay recorder and the live one alike.
+pub(crate) fn note_layout(image: vk::Image, layout: vk::ImageLayout) {
+    #[cfg(test)]
+    tests_seen::push(image, layout);
+    super::super::bindless::note_layout(image, layout);
+}
+
+/// Test only: every layout a recorder told the key table, in order (keyed by image handle, so tests that use handles of their own
+/// do not meet each other's).
+#[cfg(test)]
+pub(crate) mod tests_seen {
+    use ash::vk;
+    use ash::vk::Handle;
+    use std::sync::Mutex;
+
+    static SEEN: Mutex<Vec<(u64, vk::ImageLayout)>> = Mutex::new(Vec::new());
+
+    pub(crate) fn push(image: vk::Image, layout: vk::ImageLayout) {
+        SEEN.lock().unwrap().push((image.as_raw(), layout));
+    }
+
+    /// The layouts told for `image`, in the order told.
+    pub(crate) fn of(image: vk::Image) -> Vec<vk::ImageLayout> {
+        SEEN.lock().unwrap().iter().filter(|s| s.0 == image.as_raw()).map(|s| s.1).collect()
+    }
+}
+
 /// One image's state: its layout and what last used it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ImgState {
@@ -275,16 +385,12 @@ pub struct VkRecorder {
     ring: Ring,
     /// The ring has not been reset for the frame being recorded.
     ring_reset: bool,
-    /// A command read memory no range names (a GPU-resolved read): the next write (a buffer's or an image's) waits for it.
-    unbounded_read: bool,
-    /// A command recorded since the last barrier may have written any byte of the arena (`Recorder::write_unbounded`).
-    unbounded_write: bool,
+    /// What the recorder owes after a read or a write through an address no range names, and the write epoch (`Unbounded`).
+    unb: Unbounded,
     /// `dirty` already holds every run of the arena (`write_unbounded` made it so once).
     all_dirty: bool,
     /// `written` already holds the whole arena (this frame's).
     all_written: bool,
-    /// The writes to buffers this recorder was asked to order (`Recorder::write_epoch`).
-    epoch: u64,
     /// Replay test tool (`--compare-gimg`), None otherwise: the frame-start snapshots (see [`Snaps`]).
     snaps: Option<Snaps>,
     /// Replay test tool (`--gpu-time`), None otherwise: the timestamps of each submission (`gputime.rs`). None: no query pool exists and nothing is recorded.
@@ -339,7 +445,7 @@ impl VkRecorder {
                     return Err(format!("recorder ring: {e}"));
                 }
             };
-            Ok(VkRecorder { pool, cmd, fence, open: false, submitted: false, hazards: Hazards::default(), images: HashMap::new(), watched: Watched::default(), runs, written, dirty: RangeSet::default(), staging: None, submits: 0, ring, ring_reset: true, unbounded_read: false, unbounded_write: false, all_dirty: false, all_written: false, epoch: 0, snaps: None, gpu: None })
+            Ok(VkRecorder { pool, cmd, fence, open: false, submitted: false, hazards: Hazards::default(), images: HashMap::new(), watched: Watched::default(), runs, written, dirty: RangeSet::default(), staging: None, submits: 0, ring, ring_reset: true, unb: Unbounded::default(), all_dirty: false, all_written: false, snaps: None, gpu: None })
         }
     }
 
@@ -354,7 +460,7 @@ impl VkRecorder {
     pub fn begin_frame(&mut self, written: Arc<Written>) {
         assert!(!self.open, "a frame starts after the last one was submitted");
         self.hazards.reset();
-        self.unbounded_write = false;
+        self.unb.clear_write();
         self.all_written = false;
         self.written = written;
         self.ring_reset = true;
@@ -440,8 +546,7 @@ impl VkRecorder {
     /// The first use after a command that may have written any byte: one global barrier (the same as `memory_barrier`), and what
     /// the hazard table held is settled by it.
     fn after_unbounded_write(&mut self) {
-        if self.unbounded_write {
-            self.unbounded_write = false;
+        if self.unb.take_write() {
             self.memory_barrier();
             self.hazards.reset();
         }
@@ -735,18 +840,15 @@ impl Recorder for VkRecorder {
     }
 
     fn write_epoch(&self) -> u64 {
-        self.epoch
+        self.unb.epoch()
     }
 
     fn buffer_use(&mut self, b: BufRef, u: Use) {
         self.begin();
         self.after_unbounded_write();
-        if writes(u) {
-            self.epoch += 1;
-        }
-        if self.unbounded_read && writes(u) {
+        self.unb.count_use(u);
+        if self.unb.take_read_for(u) {
             // Something recorded earlier read memory by an address a resolver kernel found: this write waits for all of it.
-            self.unbounded_read = false;
             self.memory_barrier();
             self.hazards.reset();
         }
@@ -758,14 +860,13 @@ impl Recorder for VkRecorder {
     }
 
     fn read_unbounded(&mut self) {
-        self.unbounded_read = true;
+        self.unb.read_unbounded();
     }
 
     fn write_unbounded(&mut self, follow: bool) {
         self.begin();
         // Every write of the arena counts as one (the resolves of descriptor words batched across commands stop at it).
-        self.epoch += 1;
-        self.unbounded_write = true;
+        self.unb.write_unbounded();
         if let (Some(lo), Some(hi)) = (self.runs.iter().map(|r| r.1).min(), self.runs.iter().map(|r| r.1 + r.2).max()) {
             if !self.all_dirty {
                 self.all_dirty = true;
@@ -834,12 +935,12 @@ impl Recorder for VkRecorder {
         for &(image, aspect, new) in &moved {
             self.images.insert(image, ImgState { layout: new, last: Some(Use::Write) });
             self.watched.note(image, aspect, new);
-            super::super::bindless::note_layout(image, new);
+            note_layout(image, new);
         }
     }
 
     fn would_barrier(&self, b: BufRef, u: Use) -> bool {
-        if self.unbounded_write || (self.unbounded_read && writes(u)) {
+        if self.unb.would(u) {
             return true;
         }
         // The first command of a new command buffer after a submit is a barrier (`begin`); the draw lane asks with
@@ -850,8 +951,7 @@ impl Recorder for VkRecorder {
     fn image_use(&mut self, image: vk::Image, aspect: vk::ImageAspectFlags, u: Use) {
         self.begin();
         self.after_unbounded_write();
-        if self.unbounded_read && writes(u) {
-            self.unbounded_read = false;
+        if self.unb.take_read_for(u) {
             self.memory_barrier();
             self.hazards.reset();
         }
@@ -859,7 +959,7 @@ impl Recorder for VkRecorder {
         self.images.insert(image, after);
         self.hazards.note_image(u);
         // The bindless key table tracks each slot's image layout (`layout_ok`), from the order recorded.
-        super::super::bindless::note_layout(image, after.layout);
+        note_layout(image, after.layout);
         // An image in a layout a descriptor a shader wrote may not name is watched (see `sync_unbounded_images`).
         self.watched.note(image, aspect, after.layout);
         let Some(s) = step else { return };
@@ -1161,6 +1261,73 @@ mod tests {
         assert!(w.moves(true).is_empty() && w.moves(false).is_empty(), "no table: nothing is reachable");
     }
 
+    /// Every form the shared debt state takes, against the rules the replay recorder kept in its own fields before the state was
+    /// shared (the must-change-nothing case: `VkRecorder` answers from this state alone).
+    #[test]
+    fn the_unbounded_state_answers_as_the_replay_recorder_always_did() {
+        let all = [Use::Read, Use::Write, Use::Indirect, Use::TransferSrc, Use::TransferDst, Use::Color, Use::Depth { write: true }, Use::Depth { write: false }, Use::DepthSplit { depth_writes: false }, Use::DepthSplit { depth_writes: true }];
+        // Nothing owed: nothing waits, nothing is taken.
+        for u in all {
+            let mut s = Unbounded::default();
+            assert!(!s.would(u) && !s.take_write() && !s.take_read_for(u) && !s.write_owed(), "{u:?}");
+            // The epoch moves for a writing use and for no other.
+            s.count_use(u);
+            assert_eq!(s.epoch(), u64::from(writes(u)), "{u:?}");
+        }
+        // A read through an address no range names: only a writing use waits for it, and taking it settles it.
+        for u in all {
+            let mut s = Unbounded::default();
+            s.read_unbounded();
+            assert_eq!(s.would(u), writes(u), "{u:?}");
+            assert!(!s.write_owed() && !s.take_write(), "a read owes no write debt");
+            assert_eq!(s.take_read_for(u), writes(u), "{u:?}");
+            // A use that reads leaves the debt; a use that writes pays it once.
+            assert_eq!(s.would(Use::Write), !writes(u), "{u:?}");
+            assert_eq!(s.take_read_for(Use::Write), !writes(u), "{u:?}");
+            assert_eq!(s.epoch(), 0, "a read moves no epoch");
+        }
+        // A write through an address no range names: every use waits for it, once; the epoch moves once per such write.
+        for u in all {
+            let mut s = Unbounded::default();
+            s.write_unbounded();
+            s.write_unbounded();
+            assert_eq!(s.epoch(), 2);
+            assert!(s.would(u) && s.write_owed(), "{u:?}");
+            assert!(!s.take_read_for(u), "a write debt is not a read debt");
+            assert!(s.take_write() && !s.take_write() && !s.would(u) && !s.write_owed(), "{u:?}");
+            assert_eq!(s.epoch(), 2, "paying moves no epoch");
+        }
+        // Both owed: a global barrier that begins a command buffer covers both, never the epoch; a new frame forgets the write debt only.
+        let mut s = Unbounded::default();
+        s.read_unbounded();
+        s.write_unbounded();
+        let mut t = s;
+        t.clear_write();
+        assert!(!t.write_owed() && t.would(Use::Write) && !t.would(Use::Read), "the read debt stays across a frame");
+        s.settle();
+        assert!(!s.would(Use::Write) && !s.would(Use::Read) && s.epoch() == 1);
+    }
+
+    /// Not a check of the suite (needs a device): the hazard rules through the seam on the replay recorder, as the live recorder runs
+    /// them on a fake device (`live.rs` tests). `cargo test ... recorder_hazard_rules_on_the_device -- --ignored`.
+    #[test]
+    #[ignore]
+    fn recorder_hazard_rules_on_the_device() {
+        crate::gpu::vk::init().unwrap();
+        let c = ctx();
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+        let (buf, mem) = c.device_buffer(4096, usage).unwrap();
+        let at = |off, len| BufRef { buffer: buf, offset: off, len };
+        let new = || VkRecorder::new(vec![(buf, 0x1000_0000, 4096)], Arc::new(Written::default())).unwrap();
+        hazard_rules::epoch_rules(&mut new(), at(0, 64), at(128, 8));
+        hazard_rules::read_debt_rules(&mut new(), [at(0, 64), at(256, 64), at(512, 64)], None, None);
+        hazard_rules::write_debt_rules(&mut new(), [at(0, 64), at(256, 64), at(512, 64)], None, None);
+        unsafe {
+            c.device.destroy_buffer(buf, None);
+            c.device.free_memory(mem, None);
+        }
+    }
+
     /// Not a check of the suite (needs a device): `cargo test ... recorder_on_the_device -- --ignored`. CP writes, a
     /// fill and a copy are recorded, read back, and a second read back after more writes sees them (two submits).
     #[test]
@@ -1192,6 +1359,132 @@ mod tests {
         unsafe {
             c.device.destroy_buffer(buf, None);
             c.device.free_memory(mem, None);
+        }
+    }
+}
+
+/// The hazard rules every recorder keeps, as checks any recorder runs through the seam (`Recorder`): the replay recorder on the device
+/// (`recorder_hazard_rules_on_the_device`, needs one) and the live recorder on a fake device (`live.rs` tests) answer the same.
+/// Each check takes a recorder that has recorded nothing yet. `barriers`: the global memory barriers the recorder has recorded so far
+/// (None: the recorder cannot be asked, the counts are not checked).
+#[cfg(test)]
+pub(crate) mod hazard_rules {
+    use super::super::seam::{BufRef, Recorder, Use};
+    use ash::vk;
+
+    /// Every use a buffer takes.
+    pub(crate) const BUFFER_USES: [Use; 5] = [Use::Read, Use::Write, Use::Indirect, Use::TransferSrc, Use::TransferDst];
+
+    pub(crate) type Barriers<'a> = Option<&'a dyn Fn() -> usize>;
+
+    fn count(b: Barriers<'_>) -> usize {
+        b.map_or(0, |f| f())
+    }
+
+    /// Checks the number of barriers recorded since `base` (a recorder that cannot be asked passes).
+    fn since(b: Barriers<'_>, base: usize, want: usize, what: &str) {
+        if b.is_some() {
+            assert_eq!(count(b) - base, want, "{what}");
+        }
+    }
+
+    /// The write epoch (`Recorder::write_epoch`): a writing buffer use, a CP write and a write through an address no range names move
+    /// it; a read, a refused CP write and a read through an address no range names do not.
+    /// `cp`: an aligned 8-byte range of a buffer the recorder knows.
+    pub(crate) fn epoch_rules(r: &mut dyn Recorder, a: BufRef, cp: BufRef) {
+        r.cmd();
+        let mut e = r.write_epoch();
+        for u in BUFFER_USES {
+            r.buffer_use(a, u);
+            let moves = matches!(u, Use::Write | Use::TransferDst);
+            assert_eq!(r.write_epoch(), e + u64::from(moves), "{u:?}");
+            e = r.write_epoch();
+        }
+        r.read_unbounded();
+        assert_eq!(r.write_epoch(), e, "a read through an address no range names writes nothing");
+        for follow in [true, false] {
+            r.write_unbounded(follow);
+            assert_eq!(r.write_epoch(), e + 1, "a write through an address no range names (follow {follow})");
+            e = r.write_epoch();
+        }
+        assert!(cp.len == 8 && cp.offset % 4 == 0, "the check's own range");
+        r.cp_write(cp, &[1, 2]).unwrap();
+        assert_eq!(r.write_epoch(), e + 1, "a CP write");
+        e = r.write_epoch();
+        r.cp_write(cp, &[]).unwrap();
+        assert_eq!(r.write_epoch(), e, "a CP write of no words writes nothing");
+        assert!(r.cp_write(BufRef { offset: cp.offset + 1, ..cp }, &[1, 2]).is_err());
+        assert!(r.cp_write(BufRef { len: 4, ..cp }, &[1, 2]).is_err());
+        assert_eq!(r.write_epoch(), e, "a refused CP write writes nothing");
+    }
+
+    /// A read through an address no range names (`read_unbounded`): only a later write waits for it, with one global barrier, and
+    /// `would_barrier` says so before it is recorded. `a`, `b`, `c`: ranges that do not meet. `img`: an image never used (None: the
+    /// recorder cannot be given a made-up one).
+    pub(crate) fn read_debt_rules(r: &mut dyn Recorder, [a, b, c]: [BufRef; 3], img: Option<vk::Image>, barriers: Barriers<'_>) {
+        r.cmd();
+        let n0 = count(barriers);
+        r.buffer_use(a, Use::Read);
+        assert!(!r.would_barrier(b, Use::Write), "no debt yet");
+        r.read_unbounded();
+        for u in BUFFER_USES {
+            let writes = matches!(u, Use::Write | Use::TransferDst);
+            assert_eq!(r.would_barrier(b, u), writes, "{u:?} after a read through an address no range names");
+        }
+        // Reads settle nothing.
+        r.buffer_use(b, Use::Read);
+        since(barriers, n0, 0, "a read after the read");
+        if let Some(img) = img {
+            r.image_use(img, vk::ImageAspectFlags::COLOR, Use::Read);
+            since(barriers, n0, 0, "an image read after the read");
+        }
+        assert!(r.would_barrier(c, Use::Write), "the debt is still owed");
+        // A writing use pays, once, and what was noted before the barrier is forgotten.
+        r.buffer_use(c, Use::Write);
+        since(barriers, n0, 1, "a write after the read");
+        assert!(!r.would_barrier(a, Use::Write) && !r.would_barrier(b, Use::Write), "the barrier covers the earlier reads");
+        r.buffer_use(b, Use::TransferDst);
+        since(barriers, n0, 1, "the debt was paid");
+        // The same debt paid by an image write.
+        if let Some(img) = img {
+            r.read_unbounded();
+            r.image_use(img, vk::ImageAspectFlags::COLOR, Use::Read);
+            since(barriers, n0, 1, "an image read does not pay");
+            r.image_use(img, vk::ImageAspectFlags::COLOR, Use::Write);
+            since(barriers, n0, 2, "an image write after the read");
+        }
+    }
+
+    /// A write through an address no range names (`write_unbounded`): the next use of anything waits for it with one global barrier,
+    /// and `would_barrier` says so for every use before it is recorded.
+    pub(crate) fn write_debt_rules(r: &mut dyn Recorder, [a, b, c]: [BufRef; 3], img: Option<vk::Image>, barriers: Barriers<'_>) {
+        r.cmd();
+        let n0 = count(barriers);
+        r.buffer_use(a, Use::Read);
+        since(barriers, n0, 0, "no debt yet");
+        r.write_unbounded(true);
+        for u in BUFFER_USES {
+            assert!(r.would_barrier(b, u), "{u:?} after a write through an address no range names");
+        }
+        r.buffer_use(b, Use::Read);
+        since(barriers, n0, 1, "a read after the write");
+        assert!(!r.would_barrier(a, Use::Write), "the barrier covers the earlier read");
+        assert!(!r.would_barrier(c, Use::Read), "and the debt is paid");
+        r.buffer_use(c, Use::Read);
+        since(barriers, n0, 1, "the debt was paid once");
+        // Every kind of use pays for it, whatever `follow` says.
+        for (k, u) in BUFFER_USES.into_iter().enumerate() {
+            r.write_unbounded(k % 2 == 0);
+            r.buffer_use(a, u);
+            since(barriers, n0, 2 + k, &format!("{u:?} pays"));
+        }
+        if let Some(img) = img {
+            let before = count(barriers);
+            r.write_unbounded(false);
+            r.image_use(img, vk::ImageAspectFlags::COLOR, Use::Read);
+            since(barriers, before, 1, "an image use after the write");
+            r.image_use(img, vk::ImageAspectFlags::COLOR, Use::Read);
+            since(barriers, before, 1, "and once");
         }
     }
 }

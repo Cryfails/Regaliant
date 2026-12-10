@@ -473,15 +473,16 @@ impl Progress for NoProgress {
     }
 }
 
-/// A compute lane on a device that reports `max` as `maxStorageBufferRange`.
-struct MaxGpu(u64);
+/// A compute lane on the device the windows were made on: its ceiling is read as `VkGpu::max_range` reads it, through
+/// `device_max_range` on the window seam's device.
+struct MaxGpu(Arc<Fake>);
 
 impl CsGpu for MaxGpu {
     fn storage_align(&self) -> u64 {
         256
     }
     fn max_range(&self) -> u64 {
-        self.0
+        super::super::super::compute::device_max_range(self.0.device())
     }
     fn upload(&mut self, _cb: vk::CommandBuffer, _words: &[u32]) -> Result<(vk::Buffer, u64), &'static str> {
         Err("fake")
@@ -496,27 +497,56 @@ impl CsGpu for MaxGpu {
     fn reset(&mut self) {}
 }
 
+/// A windows host over 4 GiB of writable memory on a device that reports `max` as `maxStorageBufferRange`, and the compute lane
+/// reading its ceiling from that device.
+fn max_host(max: u64) -> (Arc<Fake>, SeamCompute, LiveArena) {
+    let mut dev = FakeDev { align: 4096, max_range: max, ..Default::default() };
+    dev.next = AtomicU64::new(0);
+    let counts: &'static WinCounts = Box::leak(Box::new(WinCounts::new()));
+    let map = FakeMap::default();
+    *map.runs.lock() = vec![(BASE, BASE + 4096 * MIB, Class::Writable)];
+    let w = Arc::new(HostWindows::with_host(dev, map, counts));
+    let arena = LiveArena::new(Arc::new(SparseHost::default()), w.clone(), Arc::new(NoProgress));
+    let c = SeamCompute::new(Arc::new(NoSlots), Box::new(MaxGpu(w.clone())));
+    (w, c, arena)
+}
+
 #[test]
 fn a_range_over_max_storage_range_refuses() {
-    for max in [0x1000u64, 1 << 28] {
-        let mut dev = FakeDev { align: 4096, max_range: max, ..Default::default() };
-        dev.next = AtomicU64::new(0);
-        let counts: &'static WinCounts = Box::leak(Box::new(WinCounts::new()));
-        let map = FakeMap::default();
-        *map.runs.lock() = vec![(BASE, BASE + 4096 * MIB, Class::Writable)];
-        let w = Arc::new(HostWindows::with_host(dev, map, counts));
-        let arena = LiveArena::new(Arc::new(SparseHost::default()), w.clone(), Arc::new(NoProgress));
-        // The compute lane reads the ceiling from the device report the windows were made on.
-        let c = SeamCompute::new(Arc::new(NoSlots), Box::new(MaxGpu(w.device().max_storage_range())));
+    // Every report shape: none (0), the smallest, a page, the u32 ceiling Vulkan limits are made of, and a made-up wide one.
+    for max in [0u64, 1, 0x1000, 1 << 28, u64::from(u32::MAX)] {
+        let (w, c, arena) = max_host(max);
+        // The compute lane's ceiling is the report, as the window seam gives it (must change nothing: no scaling, no clamp).
+        assert_eq!(super::super::super::compute::device_max_range(w.device()), max);
         // One byte over: refused by name, and no window was made for it.
         assert_eq!(c.place(&arena, BASE, Some(max + 1)).err().unwrap().hole, "buffer_over_device_range");
         assert_eq!(w.device().attempts.load(Ordering::SeqCst), 0);
+        if max == 0 {
+            // A zero-length range is empty whatever the ceiling is: no window either.
+            let p = c.place(&arena, BASE, Some(0)).ok().unwrap();
+            assert!(p.buf.is_none());
+            assert_eq!(w.device().attempts.load(Ordering::SeqCst), 0);
+            continue;
+        }
         // Must change nothing: exactly the ceiling is placed in a window over the game's memory.
         let p = c.place(&arena, BASE, Some(max)).ok().unwrap();
         assert_eq!(p.range, GuestRange { base: BASE, len: max });
         assert!(p.buf.is_some());
         assert_eq!(w.device().imports.lock().len(), 1);
     }
+}
+
+#[test]
+fn an_unbounded_range_is_cut_to_the_reported_max_storage_range() {
+    // `None` size: the guess is at most the report (and `UNBOUNDED_MAX`), never over it.
+    let (w, c, arena) = max_host(0x2000);
+    let p = c.place(&arena, BASE, None).ok().unwrap();
+    assert_eq!(p.range, GuestRange { base: BASE, len: 0x2000 });
+    assert_eq!(w.device().imports.lock().len(), 1);
+    // Must change nothing: a report wider than `UNBOUNDED_MAX` leaves the unbounded guess at `UNBOUNDED_MAX`.
+    let (_w, c, arena) = max_host(u64::from(u32::MAX));
+    let p = c.place(&arena, BASE, None).ok().unwrap();
+    assert_eq!(p.range.len, super::super::super::compute::UNBOUNDED_MAX);
 }
 
 #[test]

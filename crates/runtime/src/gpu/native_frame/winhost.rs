@@ -66,8 +66,7 @@ pub trait WinDevice: Send + Sync {
     /// `vkGetBufferDeviceAddress` of `buffer` (0 without `bufferDeviceAddress`).
     fn buffer_address(&self, buffer: vk::Buffer) -> u64;
     /// `VkPhysicalDeviceLimits.maxStorageBufferRange`: a storage binding longer than it is refused by name (`compute.rs` `place_capped`,
-    /// `buffer_over_device_range`); that lane reads it from the same device (`CsGpu::max_range`), and the tests give both one report.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// `buffer_over_device_range`); that lane reads it from the same device through this method (`VkGpu::max_range` via `device_max_range`), and the tests give both one report.
     fn max_storage_range(&self) -> u64;
 }
 

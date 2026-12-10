@@ -437,12 +437,27 @@ pub extern "sysv64" fn tex_chunk_hook(regs: *const u64, _arg: u32) {
     if observe {
         observe_tex_chunk(chunk);
     }
+    note_tex_chunk(crate::gpu::native_frame::copyfresh::global(), &chunk);
     if let Ok(chunk) = chunk {
-        // The native engine takes the completed interval as an event (held live images over it are retired, `streamnote`).
-        crate::gpu::native_frame::streamnote::chunk_done(chunk.base + chunk.offset, chunk.size);
         crate::gpu::images::stream_chunk_done(chunk.base + chunk.offset, chunk.size);
     }
 }
+
+/// What the native engine takes from a hook call (`streamnote`): a decoded chunk is an event over its interval (held live images over
+/// it are retired); a call that ran and could not name its range is not proof that nothing was written, so every held copy is stale
+/// (`streamnote::chunk_unproven`: `Freshness::invalidate_all`, counted as `tex_chunk_decode_unproven`).
+fn note_tex_chunk(table: &crate::gpu::native_frame::copyfresh::Freshness, chunk: &Result<TextureChunk, u64>) {
+    use crate::gpu::native_frame::streamnote;
+    match chunk {
+        Ok(chunk) => {
+            streamnote::chunk_span_into(table, chunk.base, chunk.offset, chunk.size);
+        }
+        Err(_) => streamnote::chunk_unproven_into(table),
+    }
+}
+
+#[cfg(test)]
+mod tex_chunk_tests;
 
 // A fault-contained metadata read for the observer-only hook. The legacy
 // guest readability checks can enter the runtime mapping locks.

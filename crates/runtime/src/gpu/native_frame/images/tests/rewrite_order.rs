@@ -84,7 +84,8 @@ fn size() -> u64 {
 /// A live store over `t`, with the surfaces `(base, raw)` made the way a use makes them (stamp first, then the surface).
 fn store(t: &'static Freshness, made: &[(u64, u64)]) -> NativeImages {
     let mut s = NativeImages::new();
-    s.fresh = Cursor::over(t);
+    // The title's stream-chunk source is installed (a store whose source is absent is `store_without_source`).
+    s.fresh = Cursor::over(t).with_source(|| true);
     s.live_retire = true;
     s.life = Some(Arc::new(ImageLife::new()));
     for &(base, raw) in made {
@@ -402,5 +403,82 @@ fn a_copy_of_unknown_extent_is_named_by_any_later_event() {
     chunk_done_into(t, 0x7000_0000, 1);
     s.fresh_use(A);
     assert!(!held(&s, A), "nothing proves the event is not over it");
+    finish(s);
+}
+
+/// A live store whose title stream-chunk source is not installed (`titlefix::applied` false: tune `tex_chunk_mark` 0 or another eboot).
+fn store_without_source(t: &'static Freshness, made: &[(u64, u64)]) -> NativeImages {
+    let mut s = store(t, &[]);
+    s.fresh = Cursor::over(t).with_source(|| false);
+    for &(base, raw) in made {
+        s.fresh_use(base);
+        s.surf_insert(base, entry(base, raw));
+    }
+    s
+}
+
+#[test]
+fn with_the_stream_source_absent_a_pure_copy_is_not_held_across_a_flip_and_is_made_again_at_its_next_use() {
+    let t = table();
+    let mut s = store_without_source(t, &[(A, 0x11), (B, 0x22)]);
+    // No event at all came: with the source present these are kept (see the next test).
+    let (retired, kept) = s.fresh_flip();
+    assert_eq!((retired, kept), (2, 0), "both pure copies are retired at the flip, none kept");
+    assert!(!held(&s, A) && !held(&s, B));
+    assert_eq!(s.fresh.absent_retired, 2, "counted under the absent source");
+    // The next use makes the copy again (the normal creation path), and again it does not survive the next flip.
+    s.fresh_use(A);
+    s.surf_insert(A, entry(A, 0x33));
+    assert!(held(&s, A), "held within the frame it was made");
+    assert_eq!(s.fresh_flip(), (1, 0));
+    assert_eq!(s.fresh.absent_retired, 3);
+    finish(s);
+}
+
+#[test]
+fn with_the_stream_source_absent_a_surface_that_holds_gpu_made_contents_is_not_judged_by_the_source() {
+    let t = table();
+    let mut s = store_without_source(t, &[(A, 0x11), (B, 0x22)]);
+    s.surfaces.get_mut(&A).unwrap().native_made = true;
+    let (retired, _) = s.fresh_flip();
+    assert_eq!(retired, 1);
+    assert!(held(&s, A) && !held(&s, B), "only the pure copy is held under the refusal");
+    finish(s);
+}
+
+#[test]
+fn the_absent_source_row_is_one_and_the_copies_are_counted_under_the_named_refusal() {
+    let t = table();
+    let mut s = store_without_source(t, &[(A, 0x11), (B, 0x22), (C, 0x33)]);
+    s.fresh_flip();
+    // The statics are the process's (other tests flip too); the store's own count and the row's names are exact.
+    assert_eq!(s.fresh.absent_retired, 3);
+    let row = crate::gpu::native_frame::streamnote::row();
+    assert!(row.contains("stream_hook_absent=") && row.contains("stream_hook_absent_retired=") && row.contains(crate::gpu::native_frame::streamnote::UNPROVEN), "{row}");
+    finish(s);
+}
+
+#[test]
+fn with_the_stream_source_present_a_pure_copy_with_no_event_over_it_is_kept_and_nothing_is_counted_absent() {
+    let t = table();
+    let mut s = store(t, &[(A, 0x11), (B, 0x22)]);
+    assert!(!s.fresh.source_absent());
+    let (retired, kept) = s.fresh_flip();
+    assert_eq!((retired, kept), (0, 2), "the same as before this rule");
+    assert!(held(&s, A) && held(&s, B));
+    assert_eq!(s.fresh.absent_retired, 0);
+    // A second flip changes nothing either.
+    assert_eq!(s.fresh_flip(), (0, 2));
+    finish(s);
+}
+
+#[test]
+fn a_store_that_is_not_a_live_engines_ignores_an_absent_source() {
+    let t = table();
+    let mut s = store_without_source(t, &[(A, 0x11)]);
+    s.live_retire = false;
+    assert_eq!(s.fresh_flip(), (0, 0));
+    assert!(held(&s, A));
+    assert_eq!(s.fresh.absent_retired, 0);
     finish(s);
 }

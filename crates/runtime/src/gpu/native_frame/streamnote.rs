@@ -39,6 +39,11 @@
 use super::copyfresh::{self, Event, Freshness, Since};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
+pub mod hook;
+#[cfg(test)]
+pub(crate) use hook::COUNTER_LOCK;
+pub use hook::{chunk_span_into, chunk_unproven_into, source_present, HOOK_ABSENT, HOOK_ABSENT_RETIRED};
+
 /// The name of the hole: a held copy no event covers (the joined piece's refusal, `copyfresh::UNPROVEN`).
 pub const UNPROVEN: &str = copyfresh::UNPROVEN;
 
@@ -68,12 +73,13 @@ pub fn chunk_done_into(table: &Freshness, base: u64, len: u64) {
 pub fn row() -> String {
     let g = |a: &AtomicU64| a.load(Relaxed);
     format!(
-        "stream_chunks={} fresh_retired_flip={} fresh_retired_use={} fresh_events_lost={} {UNPROVEN}={}",
+        "stream_chunks={} fresh_retired_flip={} fresh_retired_use={} fresh_events_lost={} {UNPROVEN}={} {}",
         g(&CHUNKS),
         g(&RETIRED_FLIP),
         g(&RETIRED_USE),
         g(&LOST),
-        g(&FRESH_UNPROVEN)
+        g(&FRESH_UNPROVEN),
+        hook::row()
     )
 }
 
@@ -90,6 +96,10 @@ pub struct Cursor {
     born: std::collections::HashMap<u64, u64>,
     /// Reads of the log (a pull that found news).
     pub pulls: u64,
+    /// Whether the title's stream-chunk source is installed (`hook::source_present`; a test wires its own).
+    source: fn() -> bool,
+    /// Pure copies this store retired at a flip because the source is absent (the mirror of `HOOK_ABSENT_RETIRED` for this store).
+    pub absent_retired: u64,
 }
 
 impl Cursor {
@@ -100,7 +110,19 @@ impl Cursor {
 
     /// A cursor over `table` at its present end.
     pub fn over(table: &'static Freshness) -> Cursor {
-        Cursor { table, seen: table.latest(), pending: Vec::new(), lost: false, born: Default::default(), pulls: 0 }
+        Cursor { table, seen: table.latest(), pending: Vec::new(), lost: false, born: Default::default(), pulls: 0, source: source_present, absent_retired: 0 }
+    }
+
+    /// The cursor with its own answer to "is the stream-chunk source installed" (a unit test's made-up source).
+    pub fn with_source(mut self, source: fn() -> bool) -> Cursor {
+        self.source = source;
+        self
+    }
+
+    /// Whether the stream-chunk source is absent: no event can come from the title's streaming code (a missing hook proves nothing
+    /// about what was written).
+    pub fn source_absent(&self) -> bool {
+        !(self.source)()
     }
 
     /// Whether the table has an event this cursor has not read: one atomic load.

@@ -104,6 +104,8 @@ pub fn code_name(code: u32) -> Option<&'static str> {
         // the CPU's `buffer_type_not_buffer` and `buffer_words_unmapped` (`gpu::desc::Vsharp::unmapped_field`), named the same.
         c if c == rdna::kernels::CODE_DESC_GPU_TYPE_NOT_BUFFER => Some(crate::gpu::desc::V_TYPE_NOT_BUFFER),
         c if c == rdna::kernels::CODE_DESC_GPU_WORDS_UNMAPPED => Some(crate::gpu::desc::V_WORDS_UNMAPPED),
+        // A pointer the resolver kernel's chain read whose bits 63:48 the one address rule (`rdna::kernels::pointer_decode`) gives no address: the host walk's own refusal, by its name.
+        c if c == rdna::kernels::CODE_POINTER_HIGH_BITS => Some(super::compute::refusal::POINTER_HIGH_BITS),
         c if c == rdna::kernels::CODE_ARGS_VERTEX_WORD => Some("indirect_base_vertex"),
         c if c == rdna::kernels::CODE_ARGS_INSTANCE_WORD => Some("indirect_start_instance"),
         c if c == rdna::kernels::CODE_ARGS_PAST_INDEX => Some("indirect_args_past_index_buffer"),
@@ -534,6 +536,22 @@ mod tests {
         assert_eq!(h[0].addr, 0xdead_0000);
         assert_eq!(h[0].at.map(|a| (a.queue, a.seq)), Some((2, 77)));
         assert_eq!(h[0].to_string(), "hole desc_gpu_dst_sel_one 0xdead0000 q2 #77");
+    }
+
+    /// The kernel's refusal of a pointer whose bits 63:48 the one address rule gives no address is named as the host walk's own refusal, and its
+    /// canonical count is a USE entry (parsed, never a hole).
+    #[test]
+    fn a_kernel_pointer_refusal_has_the_host_walks_name_and_its_canonical_count_is_a_use() {
+        let code = rdna::kernels::CODE_POINTER_HIGH_BITS;
+        assert_eq!(code_name(code), Some("pointer_bits_63_48_undefined"));
+        assert_eq!(code_name(code), Some(super::super::compute::refusal::POINTER_HIGH_BITS));
+        let b = ring_bytes(2, 8, 0, &[(9, code, 0x1_0000_0200, 3, KIND_HOLE), (9, rdna::kernels::USE_POINTER_CANONICAL, 0xFFFF_8000_0000_1000, 3, KIND_USE)]);
+        let h = holes_from_bytes(&b);
+        assert_eq!(h.len(), 1);
+        assert_eq!((h[0].name.as_str(), h[0].addr), ("pointer_bits_63_48_undefined", 0x1_0000_0200));
+        let u = uses_from_bytes(&b);
+        assert_eq!(u.len(), 1);
+        assert_eq!((u[0].code, u[0].addr), (rdna::kernels::USE_POINTER_CANONICAL, 0xFFFF_8000_0000_1000));
     }
 
     #[test]

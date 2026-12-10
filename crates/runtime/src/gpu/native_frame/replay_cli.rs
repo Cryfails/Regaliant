@@ -435,6 +435,7 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
         std::fs::write(&holes_txt, &native.holes_txt).map_err(|e| format!("{}: {e}", holes_txt.display()))?;
         println!("frame {i}: memory at the frame's end: {}; {}", super::memstat::process_line(), super::memstat::report());
         println!("frame {i}: blocks inflated {} (inflate and check {:.0} ms, added up over every thread); blocks inflated again at a reset {} ({:.0} ms)", save.inflated.load(std::sync::atomic::Ordering::Relaxed), save.inflate_ns.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6, save.reinflated.load(std::sync::atomic::Ordering::Relaxed), save.reinflate_ns.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6);
+        println!("frame {i}: pointer_canonical_high: {}", super::guest::take_pointer_canonical_high());
         println!("frame {i}: draw cover outcomes: {}", super::coverproof::take_counts());
         println!("frame {i}: sampler fields the card's own filter decides, by value over the distinct S# decoded: {}", crate::gpu::native_pass::rres_sampler::take_census_line());
         let cost = super::resolve::take_stats();

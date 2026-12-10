@@ -86,6 +86,11 @@ const EXEMPT: &[(&str, &[&str], &str)] = &[
     ),
     ("gpu/vk/pbin.rs", &["enumerate_device_extension_properties"], "start-up probe of the pipeline-binary extension inside `vk::init`: same rule"),
     ("gpu/vk/mod.rs", &["set_debug_utils_object_name"], "a debug object name: the result is discarded by design and no frame work depends on it"),
+    (
+        "gpu/vk/mod.rs",
+        &["get_physical_device_image_format_properties2"],
+        "a query of the physical device (`sparse_format_entries`), not of the logical device: the Vulkan spec, vkGetPhysicalDeviceImageFormatProperties2 Return Codes, lists only VK_ERROR_FORMAT_NOT_SUPPORTED, VK_ERROR_IMAGE_USAGE_NOT_SUPPORTED_KHR, VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_ERROR_OUT_OF_HOST_MEMORY, VK_ERROR_UNKNOWN, VK_ERROR_VALIDATION_FAILED and the video-profile errors; VK_ERROR_DEVICE_LOST is not a defined result, so any error means the combination is refused and the dense route is taken",
+    ),
     ("gpu/vk/mod.rs", &["get_device_fault_info_ext"], "the fault report read after a loss was already reported (VK_EXT_device_fault diagnosis)"),
     (
         "gpu/native_frame/submit/device.rs",

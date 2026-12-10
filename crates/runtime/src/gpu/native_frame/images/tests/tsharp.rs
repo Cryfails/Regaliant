@@ -540,7 +540,6 @@ fn a_square_array_of_six_layers_or_more_is_cube_compatible() {
         dcc_saved: false,
         dcc_clear: None,
         skip_layers: 0,
-        prt_zero: false,
     };
     // Vulkan: CUBE_COMPATIBLE needs a 2D image, equal width and height, six layers or more.
     assert!(cube_compatible(&plan(1024, 1024, 6, false, 1, false)));

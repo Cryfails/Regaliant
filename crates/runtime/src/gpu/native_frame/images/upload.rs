@@ -253,7 +253,7 @@ pub(super) fn first_upload_range(p: &Plan, layout: &NativeLayout, arena: &dyn Ar
     // Not saved as GPU contents (or not this spec): what the save proves, read from the arena and detiled.
     let (staged, planned) = (staging.len(), regions.len());
     let mut read_names = BTreeSet::new();
-    let done = upload_layers_from(p.skip_layers, p.base, p.layers, layout, p.view.as_ref(), p.prt_zero, arena, &mut read_names, staging, regions);
+    let done = upload_layers_from(p.skip_layers, p.base, p.layers, layout, p.view.as_ref(), arena, &mut read_names, staging, regions);
     // The frame-start rule: a surface the device held at the frame's start whose every byte is outside the save (`arena_gap`: no
     // layer was read, no other hole named) and for which the save holds the old core's whole image of this spec (`gimg-<i>`,
     // the device's own contents at the hold that starts the session): the image is made from that record, the way a texture
@@ -319,7 +319,7 @@ fn upload_record(p: &Plan, t: &SavedTexels, first: u32, last: u32, uint_route: b
 /// With a view interval only [lo, hi) of each layer is looked up and read, and only the view's mips are detiled
 /// (the rest of the slice buffer stays zero and is never read). Returns the layers that were uploaded.
 pub fn upload_layers(base: u64, layers: u32, layout: &NativeLayout, view: Option<&ViewFill>, arena: &dyn Arena, names: &mut BTreeSet<String>, staging: &mut Vec<u8>, regions: &mut Vec<Region>) -> BTreeSet<u32> {
-    upload_layers_from(0, base, layers, layout, view, true, arena, names, staging, regions)
+    upload_layers_from(0, base, layers, layout, view, arena, names, staging, regions)
 }
 
 /// The copies that make the layers of a LINEAR image that `done` lacks from the device's copy of their memory, when the GPU wrote
@@ -397,10 +397,24 @@ pub(super) fn device_layer(arena: &dyn Arena, base: u64, layout: &NativeLayout, 
     Ok(DeviceLayer { layer, src, lo, mips: out })
 }
 
+/// The layers of `first..layers` of `done` whose guest range (the view's levels, else the whole slice) the arena names non-resident: the layers the
+/// upload read as the device's value for a non-resident region (`Layer::DeviceValue`, `prt_nonresident_device_value`), as runs `[first, end)`
+/// (`ledger::runs_of`). A layer that is not in `done` was not read and is no mark (it carries its own name). Empty when no byte of the image's layers is
+/// non-resident (one range test), so an image with no non-resident byte pays one binary search and keeps every cell it has today. Cost: one binary
+/// search a layer of an image that has such a byte, once per image made.
+pub fn device_value_layers(first: u32, base: u64, layers: u32, layout: &NativeLayout, view: Option<&ViewFill>, done: &BTreeSet<u32>, arena: &dyn Arena) -> Vec<(u32, u32)> {
+    let whole = GuestRange { base: base + first as u64 * layout.slice_size, len: layout.slice_size.saturating_mul(layers.saturating_sub(first) as u64) };
+    if whole.len == 0 || !arena.non_resident(whole) {
+        return Vec::new();
+    }
+    let (lo, hi) = view.map_or((0, layout.slice_size), |v| (v.lo, v.hi));
+    super::ledger::runs_of((first..layers).filter(|l| done.contains(l) && arena.non_resident(GuestRange { base: base + *l as u64 * layout.slice_size + lo, len: hi - lo })))
+}
+
 /// [`upload_layers`] for the layers from `first` on: the layers before it are counted done and nothing is read for them (a
 /// copy of an older image overwrites them, `NativeImages::grow`).
 #[allow(clippy::too_many_arguments)]
-pub fn upload_layers_from(first: u32, base: u64, layers: u32, layout: &NativeLayout, view: Option<&ViewFill>, prt_zero: bool, arena: &dyn Arena, names: &mut BTreeSet<String>, staging: &mut Vec<u8>, regions: &mut Vec<Region>) -> BTreeSet<u32> {
+pub fn upload_layers_from(first: u32, base: u64, layers: u32, layout: &NativeLayout, view: Option<&ViewFill>, arena: &dyn Arena, names: &mut BTreeSet<String>, staging: &mut Vec<u8>, regions: &mut Vec<Region>) -> BTreeSet<u32> {
     let mut done: BTreeSet<u32> = (0..first.min(layers)).collect();
     let (lo, hi, mips) = match view {
         Some(v) => (v.lo, v.hi, v.base_level as usize..v.last_level as usize + 1),
@@ -420,12 +434,10 @@ pub fn upload_layers_from(first: u32, base: u64, layers: u32, layout: &NativeLay
             names.insert(hole_name_of_save_kind(kind));
             continue;
         }
-        // A span the save names non-resident (a PRT aperture's unmapped memory) is filled with the engine's zero bytes only where the zero is proven (BLEND_ZERO_PRT set; KB R548, R553) to be the value of every
-        // fetch of the image (`Plan::prt_zero`); else the layer is not read and the name says why. Cost: one binary search a layer.
-        if !prt_zero && arena.non_resident(range) {
-            names.insert(name::PRT_NONRESIDENT_VALUE_UNPROVEN.to_string());
-            continue;
-        }
+        // A span the save names non-resident (a PRT aperture's unmapped memory) is read as the arena's zero bytes (`Arena::read_texture`), never named
+        // and never refused: those bytes are the value the device gives for a non-resident region (Vulkan, `residencyNonResidentStrict`: "as if the
+        // resource was populated with 0"; owner G391: no stop for want of a console). The image marks the layer (`device_value_layers`), and a read of it
+        // is counted `prt_nonresident_device_value`. Cost here: nothing (the mark is one binary search a layer, once per image made).
         let mut bytes = vec![0u8; layout.slice_size as usize];
         match arena.read_texture(range, &mut bytes[lo as usize..hi as usize]) {
             Ok(()) => {

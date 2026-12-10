@@ -107,7 +107,7 @@ impl NativeImages {
                     range.layer_count = p.layers - p.skip_layers;
                 }
                 unsafe { c.device.cmd_clear_color_image(cmd, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[range]) };
-                Ok((Vec::new(), None))
+                Ok((Vec::new(), None, Vec::new()))
             }
             None => {
                 let arena: &dyn Arena = io.arena;
@@ -115,7 +115,7 @@ impl NativeImages {
                 self.fill(io, image, p, aspect, depth, stencil)
             }
         };
-        let (names, uploaded) = match names {
+        let (names, uploaded, device_value) = match names {
             Ok(n) => n,
             Err(e) => {
                 unsafe {
@@ -198,6 +198,7 @@ impl NativeImages {
                 touched: self.frame_no,
                 native_made: false,
                 cube_ok,
+                device_value,
                 sparse: None,
                 created_holes,
                 alias_holes: AliasHoles::default(),
@@ -246,11 +247,13 @@ impl NativeImages {
 
     /// The first contents of a new image: the proven bytes of each layer detiled, the hole pattern under everything
     /// that is not proven, the holes named.
-    pub(super) fn fill(&mut self, io: &mut Io<'_>, image: vk::Image, p: &Plan, aspect: vk::ImageAspectFlags, depth: bool, stencil: Option<&SavedTexels>) -> Result<(Vec<String>, Option<(u32, u32)>), &'static str> {
+    pub(super) fn fill(&mut self, io: &mut Io<'_>, image: vk::Image, p: &Plan, aspect: vk::ImageAspectFlags, depth: bool, stencil: Option<&SavedTexels>) -> Result<(Vec<String>, Option<(u32, u32)>, Vec<(u32, u32)>), &'static str> {
         let mut names: BTreeSet<String> = BTreeSet::new();
         let (mut staging, mut regions): (Vec<u8>, Vec<Region>) = (Vec::new(), Vec::new());
         let mut done: BTreeSet<u32> = BTreeSet::new();
         let mut uploaded: Option<(u32, u32)> = None;
+        // The layers read as the device's value for a non-resident region (`device_value_layers`), as runs.
+        let mut device_value: Vec<(u32, u32)> = Vec::new();
         let mut device_copies: Vec<(BufRef, vk::BufferImageCopy)> = Vec::new();
         let mut device_stage: Option<(vk::Buffer, Vec<Region>)> = None;
         match (&p.start_hole, &p.layout) {
@@ -266,12 +269,12 @@ impl NativeImages {
             }
             (None, Ok(layout)) => {
                 (done, uploaded) = first_upload_range(p, layout, io.arena, &mut names, &mut staging, &mut regions);
-                // The zero the upload kept under a non-resident span: later uses of this image answer for it (`prt_zero_filled`).
-                let whole = GuestRange { base: p.base, len: layout.slice_size.saturating_mul(p.layers as u64) };
-                if p.prt_zero && !done.is_empty() && io.arena.non_resident(whole) {
-                    self.prt_zero_filled.insert(p.base);
-                } else {
-                    self.prt_zero_filled.remove(&p.base);
+                // The zero bytes the upload read under a span the save names non-resident are the device's value for a non-resident region
+                // (Vulkan, `residencyNonResidentStrict`; owner G391): the layers that hold them are marked (`Layer::DeviceValue`), no hole is named for them,
+                // and a later read that meets one is counted `prt_nonresident_device_value`. Texels taken from the old core's saved image are the save's,
+                // not the device's value, so no mark is made for them. Cost: one range test an image with no such byte, else a binary search a layer, once.
+                if uploaded.is_none() {
+                    device_value = device_value_layers(p.skip_layers, p.base, p.layers, layout, p.view.as_ref(), &done, io.arena);
                 }
                 // Bytes the GPU wrote of a LINEAR surface are the image's rows as they stand: they go from the device's copy of
                 // the memory into the image (`vkCmdCopyBufferToImage`), not through the CPU. Every other layer of memory the GPU wrote is
@@ -376,11 +379,7 @@ impl NativeImages {
                 .collect();
             unsafe { c.device.cmd_copy_buffer_to_image(io.rec.cmd(), *buffer, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copies) };
         }
-        if self.ledger.log_on && names.contains(name::PRT_NONRESIDENT_VALUE_UNPROVEN) {
-            // Replay test tool: the images made with the hole, by format.
-            *self.ledger.prt_images.entry(p.format.as_raw()).or_default() += 1;
-        }
-        Ok((names.into_iter().collect(), uploaded))
+        Ok((names.into_iter().collect(), uploaded, device_value))
     }
 
     /// Whether memory two images hold has two homes: a recorded write through another image whose memory meets `[lo, hi)` that is
@@ -505,7 +504,7 @@ mod route_tests {
         for (refused, takes) in [(DESC_GPU_WRITTEN_LOAD, true), (DESC_BLOCK_GPU_WRITTEN, true), ("arena_gap", false), ("desc_block_unreadable", false)] {
             let arena = Pending(OneRun { base, bytes: vec![0; 2 * layout.slice_size as usize], save_holes: Vec::new() }, refused);
             let (mut names, mut staging, mut regions) = (BTreeSet::new(), Vec::new(), Vec::new());
-            let done = upload_layers_from(0, base, 2, &layout, None, false, &arena, &mut names, &mut staging, &mut regions);
+            let done = upload_layers_from(0, base, 2, &layout, None, &arena, &mut names, &mut staging, &mut regions);
             assert!(done.is_empty(), "{refused}: nothing read");
             assert_eq!(names, set(&[refused]), "{refused}");
             assert_eq!(take_pending_write_name(&mut names), takes, "{refused}");

@@ -262,7 +262,8 @@ pub trait Arena {
     /// Not what shaders wrote (that is [`Recorder::read_back`]). For descriptors, program words and detile input.
     fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str>;
     /// [`Arena::read`] for the bytes of a texture: the parts of `r` the save names non-resident (memory not mapped inside a
-    /// partially-resident-texture aperture, `nonres.<i>.<k>`; the value a GPU read of it returns is not defined by the sources) are filled with the engine's zero bytes. The default is
+    /// partially-resident-texture aperture, `nonres.<i>.<k>`; a fetch of one gets the device's value for a non-resident region) read as zero bytes, the
+    /// value Vulkan gives with `residencyNonResidentStrict` ("as if the resource was populated with 0"; `prt_nonresident_device_value`). The default is
     /// `read` (an arena that has none).
     fn read_texture(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
         self.read(r, out)
@@ -1225,13 +1226,17 @@ pub struct ImageUses {
     /// format (`images.rs` `depth_twin`), since Vulkan's depth-comparison sampling is a feature of depth formats.
     pub compared: bool,
     /// Every texel fetch of the resource the stage's program makes is a sampler fetch whose resolved S# has `blend_zero_prt` set and
-    /// whose MIMG word has TFE and LWE clear (`images/envelope.rs` `prt_zero_uses`), and at least one such fetch exists. RDNA 2 ISA
-    /// (sampler word 2, `blend_zero_prt`): "For PRT fetches, zero out texel if not resident". False: no proof (a compute program's
-    /// analysis, which holds no S#, never has one).
+    /// whose MIMG word has TFE and LWE clear (`draw.rs` `prt_zero_uses`), and at least one such fetch exists. RDNA 2 ISA
+    /// (sampler word 2, `blend_zero_prt`): "For PRT fetches, zero out texel if not resident". False: no such fetch (a compute program's
+    /// analysis, which holds no S#, never has one). It only splits the census of a read of a non-resident layer (`:blend_zero_prt` on
+    /// `prt_nonresident_device_value`); the read is never refused for it.
     pub prt_proven: bool,
     /// Some use of the resource is not that fetch (a load, a store, an atomic, a compare, a sampler with the bit clear or one the stage
-    /// cannot read, TFE or LWE set): what a non-resident texel gives it is not defined by a source the port holds.
+    /// cannot read, TFE or LWE set): a source defines no value for it, so the device's is the one it is given (`prt_nonresident_device_value`).
     pub prt_unproven: bool,
+    /// Some texel fetch of the resource has TFE or LWE set (MIMG dword 0 bits 16 and 17; `images/envelope.rs` `image_uses`): counted under the suffix
+    /// `:tfe` of `prt_nonresident_device_value` when it reads a non-resident layer.
+    pub prt_tfe: bool,
     /// The mip levels a fetch of the resource can reach, from its instructions and the S# each samples with
     /// ([`LevelReach`]); not known (the whole view) when the stage says nothing.
     pub reach: LevelReach,
@@ -1324,7 +1329,7 @@ impl LevelReach {
 }
 
 impl ImageUses {
-    /// Every fetch of the resource has the proof (`prt_proven`, no `prt_unproven`).
+    /// Every fetch of the resource is an S# fetch with the bit set (`prt_proven`, no `prt_unproven`): the source says zero texel for every one.
     pub fn prt_zero_ok(&self) -> bool {
         self.prt_proven && !self.prt_unproven
     }
@@ -1342,6 +1347,7 @@ impl ImageUses {
             compared: self.compared || o.compared,
             prt_proven: self.prt_proven || o.prt_proven,
             prt_unproven: self.prt_unproven || o.prt_unproven,
+            prt_tfe: self.prt_tfe || o.prt_tfe,
             reach: self.reach.merge(o.reach),
         }
     }
@@ -1379,10 +1385,9 @@ pub struct DumpFacts {
     pub named_by_image: Vec<(u64, String, u32, Vec<u64>)>,
     /// The T# and S# fields of the reads of the image and the levels they asked (`LevelReach`), the command first.
     pub read_fields: Vec<String>,
-    /// Reads refused as `prt_nonresident_value_unproven` this frame, by the format of the image: (format, count).
-    pub prt_refused: Vec<(String, u32)>,
-    /// Images made this frame with the `prt_nonresident_value_unproven` hole, by format: (format, count).
-    pub prt_images: Vec<(String, u32)>,
+    /// Reads given the device's value of a non-resident layer this frame (`prt_nonresident_device_value`), by the format of the image and the
+    /// census suffixes (`:blend_zero_prt`, `:tfe`, `:write`): (format and suffixes, reads, non-resident layers those reads met).
+    pub prt_device_value: Vec<(String, u32, u64)>,
     /// The frame-start holes the image was built with and has not named yet.
     pub start_holes: Vec<String>,
 }

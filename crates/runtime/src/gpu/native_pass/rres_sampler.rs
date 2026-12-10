@@ -315,9 +315,9 @@ fn proven_unmapped(s: [u32; 4], name: &str) -> bool {
 /// S# word 2 bit 30, `blend_zero_prt` (PAL `gfx10_sq_ko_reg.h`: `sq_img_samp_t` `blend_prt`, `SqImgSampTWord2BlendPrtShift = 30`,
 /// set by `gfx9Device.cpp` `CreateSamplerSrds` from `pInfo->flags.prtBlendZeroMode`). RDNA 2 ISA, sampler word 2: "blend_zero_prt:
 /// For PRT fetches, zero out texel if not resident". It affects fetches of partially resident textures only, so the decode takes it
-/// whatever its value (a Vulkan sampler has no such state: a non-resident span of an image is a decision of the image's upload,
-/// `NativeImages::fill`, which keeps its zero only where every fetch of the image has this bit set and no TFE or LWE:
-/// `ImageUses::prt_zero_ok`, else the named refusal `prt_nonresident_value_unproven`). Mesa's GFX9 table
+/// whatever its value (a Vulkan sampler has no such state: a non-resident span of an image gives the device's value,
+/// `prt_nonresident_device_value`, whatever the bit says; where the bit is set on a format whose zero bytes are not the zero texel the census
+/// keeps the difference visible, `:blend_zero_prt`, `ImageUses::prt_proven`; owner G391). Mesa's GFX9 table
 /// (`gfx9.json` `SQ_IMG_SAMP_WORD2`) has the field at bit 29 for GFX9 only; the RDNA 2 position is PAL's.
 pub(in crate::gpu) fn blend_zero_prt(s: [u32; 4]) -> bool {
     s[2] & (1 << 30) != 0

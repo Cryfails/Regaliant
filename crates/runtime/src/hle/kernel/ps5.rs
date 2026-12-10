@@ -7,13 +7,15 @@ use crate::{reg, sysv};
 use parking_lot::Mutex;
 
 /// Partially-resident-texture apertures (`sceKernelSetPrtAperture`): an unmapped
-/// page inside an aperture is non-resident. The value a fetch of such a page
-/// returns is not defined by the sources the port holds: the RDNA 2 and RDNA 1.0
+/// page inside an aperture is non-resident. The sources the port holds do not
+/// define the console's value for a fetch of such a page: the RDNA 2 and RDNA 1.0
 /// guides define a value only when S# `BLEND_ZERO_PRT` is set ("zero out texel if
 /// not resident"), `PRT_DEFAULT` does not exist, and the title never sets
-/// `BLEND_ZERO_PRT` (KB R548, R553). The engine refuses such reads by name
-/// (`prt_nonresident_value_unproven`) until console evidence. The GPU front end
-/// consults this table.
+/// `BLEND_ZERO_PRT` (KB R548, R553). Owner G391 (12-10): the engine does not stop
+/// for want of a console. The read is accepted and gets the device's value for a
+/// non-resident region (Vulkan `residencyNonResidentStrict`: "as if the resource
+/// was populated with 0"), counted by image format as
+/// `prt_nonresident_device_value`. The GPU front end consults this table.
 pub static PRT_APERTURES: Mutex<[(u64, u64); 3]> = Mutex::new([(0, 0); 3]);
 
 /// The apertures set so far, as (base, size), index 0 to 2 (a size of 0: not set). One lock, a copy: what the save tool records.

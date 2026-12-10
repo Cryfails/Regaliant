@@ -295,7 +295,6 @@ impl NativeImages {
                 dcc_saved: false,
                 dcc_clear: Some(zero),
                 skip_layers: 0,
-                prt_zero: false,
             };
             let kept = self.keep_rows(sbase, 1);
             if let Err(why) = self.create_reshaped(io, plan, None) {
@@ -325,7 +324,6 @@ impl NativeImages {
             dcc_saved: false,
             dcc_clear: Some(zero),
             skip_layers: 0,
-            prt_zero: false,
         };
         let kept = self.keep_rows(base, layers);
         if let Err(why) = self.create_reshaped(io, plan, None) {
@@ -505,7 +503,6 @@ impl NativeImages {
             dcc_saved,
             dcc_clear: None,
             skip_layers: old_layers.min(layers),
-            prt_zero: false,
         };
         if let Err(e) = self.create(io, plan) {
             self.surf_insert(base, old);
@@ -545,6 +542,11 @@ impl NativeImages {
             }
         }
         new.created_holes |= old.any_created_holes();
+        // The copied layers keep what they held, the device's value for a non-resident region among it (`Entry::device_value`).
+        if !old.device_value.is_empty() {
+            let kept = old.device_value.iter().flat_map(|&(a, b)| a..b).chain(new.device_value.iter().flat_map(|&(a, b)| a..b));
+            new.device_value = super::ledger::runs_of(kept);
+        }
         new.native_made = old.native_made;
         new.stale = old.stale;
         new.incomplete = old.incomplete;

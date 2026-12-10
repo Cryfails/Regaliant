@@ -1,3 +1,4 @@
+use super::sparse::units::LevelMask;
 use super::*;
 
 /// One buffer to image copy of an upload.
@@ -23,7 +24,7 @@ pub fn detile_slice(layout: &NativeLayout, slice: &[u8], layer: u32, staging: &m
 }
 
 /// [`detile_slice`] for the mips in `mips` only (a view's levels): the bytes of the other mips are never read.
-pub fn detile_slice_levels(layout: &NativeLayout, slice: &[u8], layer: u32, mips: std::ops::Range<usize>, staging: &mut Vec<u8>, regions: &mut Vec<Region>) {
+pub fn detile_slice_levels(layout: &NativeLayout, slice: &[u8], layer: u32, mips: impl IntoIterator<Item = usize>, staging: &mut Vec<u8>, regions: &mut Vec<Region>) {
     for mip in mips {
         let m = &layout.mips[mip];
         let at = staging.len().next_multiple_of(STAGE_ALIGN);
@@ -90,11 +91,25 @@ pub fn upload_saved(t: &SavedTexels, mips: std::ops::RangeInclusive<u32>, stagin
     upload_saved_layers(t, mips, 0..t.layers, staging, regions)
 }
 
+/// Whether the level `mip` of `layer` is copied: always, or (a sparse image) only where it holds memory. A write to a non-resident region is
+/// discarded (`residencyNonResidentStrict`), so none is made and its bytes are never staged.
+fn keeps(mask: Option<&LevelMask>, layer: u32, mip: u32) -> bool {
+    mask.is_none_or(|m| m.resident(layer, mip))
+}
+
 /// [`upload_saved`] for the layers `layers` of the saved image only (a plan of fewer layers than the save holds, or one whose
 /// first layers are copied from an older image).
 pub fn upload_saved_layers(t: &SavedTexels, mips: std::ops::RangeInclusive<u32>, layers: std::ops::Range<u32>, staging: &mut Vec<u8>, regions: &mut Vec<Region>) {
+    upload_saved_layers_in(t, mips, layers, None, staging, regions)
+}
+
+/// [`upload_saved_layers`] for the levels of each layer `mask` says hold memory (all of them with no mask).
+pub fn upload_saved_layers_in(t: &SavedTexels, mips: std::ops::RangeInclusive<u32>, layers: std::ops::Range<u32>, mask: Option<&LevelMask>, staging: &mut Vec<u8>, regions: &mut Vec<Region>) {
     for layer in layers.start..layers.end.min(t.layers) {
         for mip in mips.clone() {
+            if !keeps(mask, layer, mip) {
+                continue;
+            }
             let Some((off, w, h)) = t.region(mip, layer) else { continue };
             let depth = super::savefmt::level_extent3(t.width, t.height, mip, t.depth).2;
             // (A block-compressed record's level is `ceil(w/4) x ceil(h/4)` blocks of the format's own size: `level_len`; its region
@@ -134,8 +149,16 @@ pub fn saved_block_fits(t: &SavedTexels, format: vk::Format, width: u32, height:
 /// Copies the levels `mips` of every layer of saved blocks (`saved_block_fits`) into the staging buffer and the copy list: each
 /// region is the level's texel extent in the native image and the saved level's bytes (its blocks) in the buffer.
 pub fn upload_saved_blocks(t: &SavedTexels, width: u32, height: u32, mips: std::ops::RangeInclusive<u32>, staging: &mut Vec<u8>, regions: &mut Vec<Region>) {
+    upload_saved_blocks_in(t, width, height, mips, None, staging, regions)
+}
+
+/// [`upload_saved_blocks`] for the levels of each layer `mask` says hold memory.
+pub fn upload_saved_blocks_in(t: &SavedTexels, width: u32, height: u32, mips: std::ops::RangeInclusive<u32>, mask: Option<&LevelMask>, staging: &mut Vec<u8>, regions: &mut Vec<Region>) {
     for layer in 0..t.layers {
         for mip in mips.clone() {
+            if !keeps(mask, layer, mip) {
+                continue;
+            }
             let Some((off, bw, bh)) = t.region(mip, layer) else { continue };
             let bytes = bw as usize * bh as usize * t.texel_bytes().unwrap_or(0) as usize;
             let at = staging.len().next_multiple_of(STAGE_ALIGN);
@@ -242,6 +265,13 @@ pub(super) fn first_upload(p: &Plan, layout: &NativeLayout, arena: &dyn Arena, n
 /// its levels (the saved image is the whole chain), else the view's levels. None when nothing was taken from the save's
 /// texels.
 pub(super) fn first_upload_range(p: &Plan, layout: &NativeLayout, arena: &dyn Arena, names: &mut BTreeSet<String>, staging: &mut Vec<u8>, regions: &mut Vec<Region>) -> (BTreeSet<u32>, Option<(u32, u32)>) {
+    first_upload_range_masked(p, layout, arena, None, names, staging, regions)
+}
+
+/// [`first_upload_range`] for a sparse image (`mask` Some): a layer or level that holds no memory is not read, detiled or staged and names nothing (a
+/// read of it gives the device's value for a non-resident region, `residencyNonResidentStrict`); such a layer counts as done (no hole pattern is
+/// written under it). With no mask exactly [`first_upload_range`]. Cost: one mask lookup per (layer, level) of the upload.
+pub(super) fn first_upload_range_masked(p: &Plan, layout: &NativeLayout, arena: &dyn Arena, mask: Option<&LevelMask>, names: &mut BTreeSet<String>, staging: &mut Vec<u8>, regions: &mut Vec<Region>) -> (BTreeSet<u32>, Option<(u32, u32)>) {
     let kind = arena.save_hole_at(p.base);
     let uint_route = arena.uint_block_route();
     let kind_ok = match p.made {
@@ -266,13 +296,13 @@ pub(super) fn first_upload_range(p: &Plan, layout: &NativeLayout, arena: &dyn Ar
     // lie, in the Vulkan format of another reading of the same memory), and "nothing is converted" would put them in the image unrotated.
     // (No saved texels for a multisampled plan: the save names a multisampled image, it does not hold its texels, `gpu_image_msaa_not_saved`.)
     let saved = if kind_ok && !rewritten && !layout.repack && p.samples == 1 { arena.gpu_image_where(p.base, &spec_fits).or_else(|| arena.gpu_image(p.base)) } else { None };
-    if let Some(r) = saved.and_then(|t| upload_record(p, t, first, last, uint_route, staging, regions)) {
+    if let Some(r) = saved.and_then(|t| upload_record(p, t, first, last, uint_route, mask, staging, regions)) {
         return r;
     }
     // Not saved as GPU contents (or not this spec): what the save proves, read from the arena and detiled.
     let (staged, planned) = (staging.len(), regions.len());
     let mut read_names = BTreeSet::new();
-    let done = upload_layers_from(p.skip_layers, p.base, p.layers, layout, p.view.as_ref(), p.prt_zero, arena, &mut read_names, staging, regions);
+    let done = upload_layers_masked(p.skip_layers, p.base, p.layers, layout, p.view.as_ref(), arena, mask, &mut read_names, staging, regions);
     // The frame-start rule: a surface the device held at the frame's start whose every byte is outside the save (`arena_gap`: no
     // layer was read, no other hole named) and for which the save holds the old core's whole image of this spec (`gimg-<i>`,
     // the device's own contents at the hold that starts the session): the image is made from that record, the way a texture
@@ -284,7 +314,7 @@ pub(super) fn first_upload_range(p: &Plan, layout: &NativeLayout, arena: &dyn Ar
         if let Some(r) = arena.gpu_image_where(p.base, &spec_fits).and_then(|t| {
             staging.truncate(staged);
             regions.truncate(planned);
-            upload_record(p, t, first, last, uint_route, staging, regions)
+            upload_record(p, t, first, last, uint_route, mask, staging, regions)
         }) {
             return r;
         }
@@ -313,13 +343,14 @@ fn depth_twin_fits(p: &Plan, t: &SavedTexels, last: u32) -> bool {
 /// image the old core holds as its blocks (`saved_block_fits`) takes every level it has, as does any saved image: when the saved
 /// image holds all the levels the plan has, every level is uploaded, so no view of this image reads a level nothing filled, else
 /// the view's levels. Returns the layers uploaded and the level range, None when the record is not this plan's spec.
-fn upload_record(p: &Plan, t: &SavedTexels, first: u32, last: u32, uint_route: bool, staging: &mut Vec<u8>, regions: &mut Vec<Region>) -> Option<(BTreeSet<u32>, Option<(u32, u32)>)> {
+#[allow(clippy::too_many_arguments)]
+fn upload_record(p: &Plan, t: &SavedTexels, first: u32, last: u32, uint_route: bool, mask: Option<&LevelMask>, staging: &mut Vec<u8>, regions: &mut Vec<Region>) -> Option<(BTreeSet<u32>, Option<(u32, u32)>)> {
     // A depth image takes level 0 of every layer of the saved depth plane (it has one level).
     if p.made == Made::Depth {
         if !saved_depth_fits(t, p.format, p.width, p.height, p.layers) {
             return None;
         }
-        upload_saved_layers(t, 0..=0, p.skip_layers..p.layers, staging, regions);
+        upload_saved_layers_in(t, 0..=0, p.skip_layers..p.layers, mask, staging, regions);
         return Some(((0..p.layers).collect(), Some((0, 0))));
     }
     // A texture made as the depth twin of its colour format (`depth_twin`) takes the saved texels of its levels as a depth image
@@ -328,20 +359,20 @@ fn upload_record(p: &Plan, t: &SavedTexels, first: u32, last: u32, uint_route: b
     if depth_twin_plan(p) && depth_twin_fits(p, t, last) {
         let range = if t.levels >= p.levels { (0, p.levels.saturating_sub(1)) } else { (first, last) };
         // (Only the layers the plan has, past the layers an older image supplies: a record of more layers is a prefix.)
-        upload_saved_layers(t, range.0..=range.1, p.skip_layers..p.layers, staging, regions);
+        upload_saved_layers_in(t, range.0..=range.1, p.skip_layers..p.layers, mask, staging, regions);
         return Some(((0..p.layers).collect(), Some(range)));
     }
     // A block-compressed image the old core holds as its blocks (`saved_block_fits`): every level it has, as for any saved image.
     if uint_route && p.made == Made::Texture && saved_block_fits(t, p.format, p.width, p.height, p.layers, last) {
         let whole = saved_block_fits(t, p.format, p.width, p.height, p.layers, p.levels.saturating_sub(1));
         let range = if whole { (0, p.levels.saturating_sub(1)) } else { (first, last) };
-        upload_saved_blocks(t, p.width, p.height, range.0..=range.1, staging, regions);
+        upload_saved_blocks_in(t, p.width, p.height, range.0..=range.1, mask, staging, regions);
         return Some(((0..p.layers).collect(), Some(range)));
     }
     if saved_texels_fit(t, p.format, p.width, p.height, p.layers, p.depth, last) {
         let whole = saved_texels_fit(t, p.format, p.width, p.height, p.layers, p.depth, p.levels.saturating_sub(1));
         let range = if whole { (0, p.levels.saturating_sub(1)) } else { (first, last) };
-        upload_saved_layers(t, range.0..=range.1, p.skip_layers..p.layers, staging, regions);
+        upload_saved_layers_in(t, range.0..=range.1, p.skip_layers..p.layers, mask, staging, regions);
         return Some(((0..p.layers).collect(), Some(range)));
     }
     None
@@ -351,7 +382,7 @@ fn upload_record(p: &Plan, t: &SavedTexels, first: u32, last: u32, uint_route: b
 /// With a view interval only [lo, hi) of each layer is looked up and read, and only the view's mips are detiled
 /// (the rest of the slice buffer stays zero and is never read). Returns the layers that were uploaded.
 pub fn upload_layers(base: u64, layers: u32, layout: &NativeLayout, view: Option<&ViewFill>, arena: &dyn Arena, names: &mut BTreeSet<String>, staging: &mut Vec<u8>, regions: &mut Vec<Region>) -> BTreeSet<u32> {
-    upload_layers_from(0, base, layers, layout, view, true, arena, names, staging, regions)
+    upload_layers_from(0, base, layers, layout, view, arena, names, staging, regions)
 }
 
 /// The copies that make the layers of a LINEAR image that `done` lacks from the device's copy of their memory, when the GPU wrote
@@ -445,10 +476,32 @@ pub(super) fn device_layer(arena: &dyn Arena, base: u64, layout: &NativeLayout, 
     Ok(DeviceLayer { layer, src, lo, mips: out })
 }
 
+/// The layers of `first..layers` of `done` whose guest range (the view's levels, else the whole slice) the arena names non-resident: the layers the
+/// upload read as the device's value for a non-resident region (`Layer::DeviceValue`, `prt_nonresident_device_value`), as runs `[first, end)`
+/// (`ledger::runs_of`). A layer that is not in `done` was not read and is no mark (it carries its own name). Empty when no byte of the image's layers is
+/// non-resident (one range test), so an image with no non-resident byte pays one binary search and keeps every cell it has today. Cost: one binary
+/// search a layer of an image that has such a byte, once per image made.
+pub fn device_value_layers(first: u32, base: u64, layers: u32, layout: &NativeLayout, view: Option<&ViewFill>, done: &BTreeSet<u32>, arena: &dyn Arena) -> Vec<(u32, u32)> {
+    let whole = GuestRange { base: base + first as u64 * layout.slice_size, len: layout.slice_size.saturating_mul(layers.saturating_sub(first) as u64) };
+    if whole.len == 0 || !arena.non_resident(whole) {
+        return Vec::new();
+    }
+    let (lo, hi) = view.map_or((0, layout.slice_size), |v| (v.lo, v.hi));
+    super::ledger::runs_of((first..layers).filter(|l| done.contains(l) && arena.non_resident(GuestRange { base: base + *l as u64 * layout.slice_size + lo, len: hi - lo })))
+}
+
 /// [`upload_layers`] for the layers from `first` on: the layers before it are counted done and nothing is read for them (a
 /// copy of an older image overwrites them, `NativeImages::grow`).
 #[allow(clippy::too_many_arguments)]
-pub fn upload_layers_from(first: u32, base: u64, layers: u32, layout: &NativeLayout, view: Option<&ViewFill>, prt_zero: bool, arena: &dyn Arena, names: &mut BTreeSet<String>, staging: &mut Vec<u8>, regions: &mut Vec<Region>) -> BTreeSet<u32> {
+pub fn upload_layers_from(first: u32, base: u64, layers: u32, layout: &NativeLayout, view: Option<&ViewFill>, arena: &dyn Arena, names: &mut BTreeSet<String>, staging: &mut Vec<u8>, regions: &mut Vec<Region>) -> BTreeSet<u32> {
+    upload_layers_masked(first, base, layers, layout, view, arena, None, names, staging, regions)
+}
+
+/// [`upload_layers_from`] for a sparse image (`mask` Some): a layer none of whose levels (of the view's) holds memory is done without a read and
+/// without a name; in any other layer only the levels that hold memory are detiled, and a non-resident span in it is not a name (its bytes are
+/// dropped by the device, `residencyNonResidentStrict`: "writes ... are discarded"). With no mask exactly [`upload_layers_from`].
+#[allow(clippy::too_many_arguments)]
+pub fn upload_layers_masked(first: u32, base: u64, layers: u32, layout: &NativeLayout, view: Option<&ViewFill>, arena: &dyn Arena, mask: Option<&LevelMask>, names: &mut BTreeSet<String>, staging: &mut Vec<u8>, regions: &mut Vec<Region>) -> BTreeSet<u32> {
     let mut done: BTreeSet<u32> = (0..first.min(layers)).collect();
     let (lo, hi, mips) = match view {
         Some(v) => (v.lo, v.hi, v.base_level as usize..v.last_level as usize + 1),
@@ -456,6 +509,10 @@ pub fn upload_layers_from(first: u32, base: u64, layers: u32, layout: &NativeLay
     };
     for layer in first..layers {
         let start = base + layer as u64 * layout.slice_size;
+        if mask.is_some_and(|m| !m.layer_any(layer, mips.start as u32, (mips.end as u32).saturating_sub(1))) {
+            done.insert(layer);
+            continue;
+        }
         // A hole the save names at the T#'s base (`gpu_image_contents`) lies below a view that starts above it.
         if layer == 0 && lo > 0 {
             if let Some(kind) = arena.save_hole_at(base) {
@@ -468,12 +525,10 @@ pub fn upload_layers_from(first: u32, base: u64, layers: u32, layout: &NativeLay
             names.insert(hole_name_of_save_kind(kind));
             continue;
         }
-        // A span the save names non-resident (a PRT aperture's unmapped memory) is filled with the engine's zero bytes only where the zero is proven (BLEND_ZERO_PRT set; KB R548, R553) to be the value of every
-        // fetch of the image (`Plan::prt_zero`); else the layer is not read and the name says why. Cost: one binary search a layer.
-        if !prt_zero && arena.non_resident(range) {
-            names.insert(name::PRT_NONRESIDENT_VALUE_UNPROVEN.to_string());
-            continue;
-        }
+        // A span the save names non-resident (a PRT aperture's unmapped memory) is read as the arena's zero bytes (`Arena::read_texture`), never named
+        // and never refused: those bytes are the value the device gives for a non-resident region (Vulkan, `residencyNonResidentStrict`: "as if the
+        // resource was populated with 0"; owner G391: no stop for want of a console). The image marks the layer (`device_value_layers`), and a read of it
+        // is counted `prt_nonresident_device_value`. Cost here: nothing (the mark is one binary search a layer, once per image made).
         let mut bytes = vec![0u8; layout.slice_size as usize];
         match arena.read_texture(range, &mut bytes[lo as usize..hi as usize]) {
             Ok(()) => {
@@ -491,7 +546,7 @@ pub fn upload_layers_from(first: u32, base: u64, layers: u32, layout: &NativeLay
                         regions.push(Region { mip: mip as u32, layer, buffer_offset: at as u64, width: m.texel_w, height: m.texel_h, depth });
                     }
                 } else {
-                    detile_slice_levels(layout, &bytes, layer, mips.clone(), staging, regions);
+                    detile_slice_levels(layout, &bytes, layer, mips.clone().filter(|m| keeps(mask, layer, *m as u32)), staging, regions);
                 }
                 done.insert(layer);
             }

@@ -65,7 +65,7 @@ use super::dccextent;
 // The moved items name native_frame's modules as `super::x`; the children reach the same modules through these.
 use super::{bindless, compute, detile, file_host, gpudetile, imagelife, issue, memstat, savefmt};
 
-use alias::{AliasHoles, CreatedHoles, Extent, Reach};
+use alias::{in_device_runs, AliasHoles, CreatedHoles, Extent, Reach};
 use cover::Cover;
 use createinfo::*;
 pub use cover::{Must, Rect as CoverRect};
@@ -190,18 +190,26 @@ pub mod name {
     /// rule cannot serve are named, each by its reason: the memory is not on the device in one buffer, the layout is past the kernel's
     /// 32-bit arithmetic (a layer of 4 GiB or more), or the layer's device address is not a multiple of 4,
     pub const IMAGE_GPU_WRITTEN_RANGE: &str = "image_gpu_written_range";
-    /// bytes the save names non-resident (a partially resident texture's unmapped part, whose fetch value no source defines; the device copy holds other bytes there),
+    /// bytes the save names non-resident (a partially resident texture's unmapped part, whose fetch gets the device's value for a non-resident region,
+    /// `prt_nonresident_device_value`; the device copy holds other bytes there),
     pub const IMAGE_GPU_WRITTEN_NONRESIDENT: &str = "image_gpu_written_nonresident";
-    /// a texture over memory the save names non-resident (a PRT aperture's unmapped part) whose fetches are not all proven to read
-    /// the zero (`ImageUses::prt_zero_ok`: every fetch a sampler fetch whose S# has `blend_zero_prt`, TFE and LWE clear), or whose
-    /// format or view does not make the zero a zero texel (`prt_zero_exact`, `prt_view_ok`): what a fetch of a non-resident texel returns
-    /// is not defined by a source the port holds. The image is not made, or a later use of one made with the zero is refused,
-    pub const PRT_NONRESIDENT_VALUE_UNPROVEN: &str = "prt_nonresident_value_unproven";
     // ---- sparse residency of partially-resident textures (`images/sparse`; DRAFT-B, owner G391: a read of a non-resident layer is accepted
     // and counted, never refused for want of a console; an image the device cannot make sparse takes the named dense route, never a refusal of the read).
     /// A read of a non-resident layer of a PRT texture, given the value the device gives (Vulkan `residencyNonResidentStrict`: "as if the
-    /// resource was populated with 0"); counted by image format, never refused. Replaces `prt_nonresident_value_unproven`.
+    /// resource was populated with 0", the format's decoding of zero bytes); counted by image format on one census line, never refused.
+    /// Owner G391 (12-10): the engine does not stop for want of a console; the value is the device's, the best evidence there is, named.
+    /// Replaces the refusal `prt_nonresident_value_unproven`.
     pub const PRT_NONRESIDENT_DEVICE_VALUE: &str = "prt_nonresident_device_value";
+    /// Census suffix on `prt_nonresident_device_value`: a fetch whose S# has `BLEND_ZERO_PRT` set (RDNA 2 ISA, sampler word 2: "For PRT fetches,
+    /// zero out texel if not resident") on a format or view where the zero texel is not what the device's zero bytes decode to
+    /// (`prt_zero_exact`, `prt_view_ok` false; BC1 decodes zero bytes to opaque black). The read is accepted; the source difference stays visible.
+    pub const PRT_DEVICE_VALUE_BLEND_ZERO_PRT: &str = ":blend_zero_prt";
+    /// Census suffix: a fetch with TFE or LWE set (MIMG dword 0 bits 16 and 17) of a layer the device gave its value. The texture-fail status the
+    /// instruction also returns is the translator's own question, not this rule's; the fetch is accepted and counted.
+    pub const PRT_DEVICE_VALUE_TFE: &str = ":tfe";
+    /// Census suffix: a store through a storage view reached a non-resident layer. A sparse device discards the write (Vulkan, "as if the region
+    /// was bound to memory populated with all zeros; writes will be discarded"); a dense image takes it (route C). Accepted and counted.
+    pub const PRT_DEVICE_VALUE_WRITE: &str = ":write";
     /// The device does not report `residencyNonResidentStrict` (`VkPhysicalDeviceSparseProperties`): Vulkan leaves a non-resident read undefined, so the image takes the dense route.
     pub const PRT_DEVICE_NOT_STRICT: &str = "prt_device_not_strict";
     /// The device offers no `sparseBinding`, or no `sparseResidencyImage2D` (`sparseResidencyImage3D` for a volume, `sparseResidencyImageNSamples` for MSAA): dense route.
@@ -216,6 +224,9 @@ pub mod name {
     pub const PRT_BIND_GRANULARITY: &str = "prt_bind_granularity";
     /// The engine's sparse page pool cannot grow (device memory refused): dense route for the image.
     pub const PRT_PAGE_POOL_FULL: &str = "prt_page_pool_full";
+    /// Note, not a fallback: an image whose first byte lies in a PRT aperture has no guest layout (its own refusal names why), so its span cannot be asked of the
+    /// map and no unit can be formed; it is made by the plain path and the game's map changes under it are not followed. The read keeps the layout's refusal.
+    pub const PRT_LAYOUT_UNAVAILABLE: &str = "prt_layout_unavailable";
     /// Replay note, not a fallback: a `mapchg` line of the save meets a sparse image; the save gives ranges, not the state after, so the units keep their frame-start residency and are counted.
     pub const PRT_REPLAY_MAP_CHANGE: &str = "prt_replay_map_change";
     /// Live note, not a fallback: the kernel's change log overflowed between two reads, so every sparse image is queried again in full.
@@ -543,12 +554,19 @@ enum Purpose {
 struct Entry {
     /// The image was made with `CUBE_COMPATIBLE`: a CUBE or CUBE_ARRAY view of it can be made.
     cube_ok: bool,
+    /// The layers of the image that hold the device's value for a non-resident region (`Layer::DeviceValue`), as sorted disjoint runs
+    /// `[first, end)`: the upload read the arena's zero bytes under a span the save names non-resident (Vulkan, `residencyNonResidentStrict`: "as if the
+    /// resource was populated with 0"). A read through a view that meets a run is counted (`prt_nonresident_device_value`), never refused; the
+    /// layers of a sparse image that are unbound are the same runs. Empty for every image with no non-resident byte.
+    device_value: Vec<(u32, u32)>,
     /// The image's sparse-residency record (`images/sparse`): None for every image made as before (placer-bound dense memory). Set only by the
     /// sparse creation path (piece prtb2make); until then it is None everywhere.
     sparse: Option<sparse::SparseId>,
     /// The sRGB twin of the image's format the image was made viewable as (`MUTABLE_FORMAT` and a format list of exactly the format and
     /// its twin, `images/create.rs`): an sRGB view of the image (`ViewKey::format`) can be made. None: it was not.
     srgb_pair: Option<vk::Format>,
+    /// The record of an image made dense by a named fallback of the sparse route (`images/sparse/dense.rs`, route C): None for every other image.
+    dense: Option<sparse::dense::Dense>,
     image: vk::Image,
     memory: vk::DeviceMemory,
     format: vk::Format,
@@ -688,9 +706,6 @@ pub struct NativeImages {
     /// set that decodes to it: `samplers` maps words to these, `sampler_states` owns them.
     sampler_states: HashMap<(rres_sampler::SamplerSpec, Option<(u16, bool)>), vk::Sampler>,
     compare_formats: HashMap<vk::Format, bool>,
-    /// The bases of the images made with the zero under a non-resident span of their memory (`Plan::prt_zero`): a later fetch of one
-    /// with a use that is not proven to read that zero is `prt_nonresident_value_unproven`.
-    prt_zero_filled: BTreeSet<u64>,
     staging: Vec<Staging>,
     /// Bytes of `staging`: what `held_bytes` says.
     staging_bytes: u64,
@@ -766,6 +781,8 @@ pub struct NativeImages {
     alias_last: (u64, Extent),
     /// `--run-all` stand-ins (`images/standin.rs`): off unless `ImageStore::set_run_all` turned them on.
     stand: standin::State,
+    /// The sparse residency state (`images/sparse/make.rs`): what the device offers, the binder and page pool, the records of the sparse images.
+    sparse: sparse::make::State,
     /// A number that changes whenever a surface is inserted or taken out (`surf_insert`, `surf_remove`) or made larger: the sorted index of
     /// the surfaces' guest ranges (`guestsync::Homes`) is built again when it differs.
     surf_epoch: u64,
@@ -945,6 +962,9 @@ struct Plan {
     stencil_hole: bool,
     /// The guest base of the stencil plane when `stencil_hole` is set (the base the saved stencil texels lie at), else 0.
     stencil_base: u64,
+    /// A depth target's stencil plane in the game's memory: its guest base and DB_STENCIL_INFO swizzle mode (one byte a texel, `levels` 1, `layers` as the image's), set
+    /// whether or not its contents are a hole. The sparse path (`sparse::attempt`) follows the plane's own residency; None where the target names no plane of its own.
+    stencil_plane: Option<(u64, u32)>,
     /// A texture T#'s view interval: only those levels are read and uploaded. None: every level.
     view: Option<ViewFill>,
     /// The DCC start hole was not set because the saved texels of the old core's image fit this plan whole (a colour
@@ -955,10 +975,6 @@ struct Plan {
     /// The first layers of the image that a copy of an older image overwrites after the image is made (`grow`): their first
     /// contents are never read, so neither the save, nor memory, nor a fill is asked for them.
     skip_layers: u32,
-    /// The zero under a non-resident span of the texture's memory (`Arena::read_texture`) is the value of every fetch of the image
-    /// (`prt_zero_ok`, `prt_zero_exact`, `prt_view_ok`): the upload keeps it. False: a layer over such a span is not read
-    /// (`prt_nonresident_value_unproven`).
-    prt_zero: bool,
     /// Samples per pixel: 1, or 2, 4 or 8 (`msaaimg`); the layout is then `NativeLayout::for_game_msaa`'s.
     samples: u32,
     /// A multisampled depth image made with `SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT` (`msaaimg::create_flags`).
@@ -984,11 +1000,13 @@ pub enum Layer {
     Gpu,
     /// The save names another hole kind there (its bytes are held but not proven).
     Other,
-    /// A non-resident layer of a sparse image (`images/sparse`): no bytes are uploaded and none are proven; a read of it gives the value the
-    /// device gives for a non-resident region (Vulkan, `VkPhysicalDeviceSparseProperties::residencyNonResidentStrict`: "access to
-    /// non-resident regions of resources will be guaranteed to return values as if the resource was populated with 0"), counted under
-    /// `prt_nonresident_device_value`. Nothing produces it yet (`classify_layer` never returns it); `first_touch` treats it like `Other`
-    /// (replace) until the piece that proves reads of it (prtb5value) says more.
+    /// A layer the save names non-resident (a PRT aperture's unmapped memory) that the image holds as the device's value for a non-resident
+    /// region (`Entry::device_value`): a read of it gives that value (Vulkan, `VkPhysicalDeviceSparseProperties::residencyNonResidentStrict`:
+    /// "access to non-resident regions of resources will be guaranteed to return values as if the resource was populated with 0"), counted
+    /// under `prt_nonresident_device_value`, never refused (owner G391). `classify_layer` does not make it (it needs the image's own marks:
+    /// `NativeImages::touch` does); `first_touch` keeps a surface whose layer is one when the layer is still non-resident, as it keeps a
+    /// `Proven` one (the bytes the image holds there are the zero bytes the device would give), and for a surface native wrote it is
+    /// `Gpu`-like (the save proves nothing there).
     DeviceValue,
 }
 
@@ -999,6 +1017,17 @@ pub fn classify_layer(save_hole: Option<&str>, held: bool) -> Layer {
         Some(_) => Layer::Other,
         None if held => Layer::Proven,
         None => Layer::Gpu,
+    }
+}
+
+/// [`classify_layer`] for a layer of an image that may hold the device's value there (`Entry::device_value`): `marked` (the image made the layer so) and the
+/// layer still non-resident (`still_non_resident`) is `Layer::DeviceValue`; a marked layer that is now mapped is `Other` (the image holds zero bytes, not the
+/// save's, so the surface is made again); an unmarked layer is the save's own class, as before.
+pub fn classify_marked_layer(marked: bool, still_non_resident: bool, save_hole: Option<&str>, held: bool) -> Layer {
+    match (marked, still_non_resident) {
+        (true, true) => Layer::DeviceValue,
+        (true, false) => Layer::Other,
+        (false, _) => classify_layer(save_hole, held),
     }
 }
 
@@ -1044,21 +1073,24 @@ pub struct TouchFacts<'a> {
 ///    holds them once, at the first frame; a device image is not loaded again), kept, named when a command that did not run may
 ///    have written it since (`incomplete`);
 /// 6. otherwise replace.
+///
+/// A `Layer::DeviceValue` layer (non-resident then and now, the image holds the device's value there) counts as `Proven` in rule 4 and as `Gpu` in
+/// rules 2 and 5: the save proves no byte there and none is owed.
 pub fn first_touch(f: &TouchFacts<'_>) -> Touch {
     if !f.same_spec || f.layers.is_empty() {
         return Touch::Replace;
     }
     if f.native_made {
-        return if f.layers.iter().all(|l| *l == Layer::Gpu) {
+        return if f.layers.iter().all(|l| matches!(*l, Layer::Gpu | Layer::DeviceValue)) {
             if f.created_holes || f.incomplete { Touch::KeepNamed } else { Touch::Keep }
         } else {
             Touch::Replace
         };
     }
-    if !f.created_holes && !f.stale && f.layers.iter().all(|l| *l == Layer::Proven) {
+    if !f.created_holes && !f.stale && f.layers.iter().all(|l| matches!(*l, Layer::Proven | Layer::DeviceValue)) {
         return Touch::Keep;
     }
-    if f.saved_gpu && !f.created_holes && !f.stale && f.layers.iter().all(|l| *l == Layer::Gpu) {
+    if f.saved_gpu && !f.created_holes && !f.stale && f.layers.iter().all(|l| matches!(*l, Layer::Gpu | Layer::DeviceValue)) {
         return if f.incomplete { Touch::KeepNamed } else { Touch::Keep };
     }
     Touch::Replace
@@ -1093,7 +1125,7 @@ pub fn first_touch(f: &TouchFacts<'_>) -> Touch {
 
 impl NativeImages {
     pub fn new() -> NativeImages {
-        NativeImages { lax_unread: false, store_only_maker: false, locations_wanted: false, locations_now: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), prt_zero_filled: BTreeSet::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), placer: Default::default(), evict: Default::default(), doomed: Vec::new(), flight: None, life: None, live_retire: false, fresh: super::streamnote::Cursor::global(), reaps: 0, stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: (0, None), stand: standin::State::default(), cube_limits: HashMap::new(), srgb_limits: HashMap::new(), srgb_family: BTreeSet::new(), srgb_remade: 0, surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), counts: { let mut c = guestsync::Counts::default(); c.new_frame(); c }, rl_uses: Default::default(), rl_cmds: Default::default(), readers: std::cell::RefCell::new(Vec::new()), float_left: BTreeSet::new(), syncs: [0; 3], transfer_caps: None, dcc_view_clears: 0, dcc_reversed_clears: 0, dcc_partial: BTreeSet::new(), pipes_wide: BTreeSet::new(), refill: refill::Refill::default(), arena_runs: 0, live_staging: None, bc_pitch_texels: Default::default(), launch_counts: [0; 5] }
+        NativeImages { lax_unread: false, store_only_maker: false, locations_wanted: false, locations_now: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), placer: Default::default(), evict: Default::default(), doomed: Vec::new(), flight: None, life: None, live_retire: false, fresh: super::streamnote::Cursor::global(), reaps: 0, stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: (0, None), stand: standin::State::default(), cube_limits: HashMap::new(), srgb_limits: HashMap::new(), srgb_family: BTreeSet::new(), srgb_remade: 0, surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), counts: { let mut c = guestsync::Counts::default(); c.new_frame(); c }, rl_uses: Default::default(), rl_cmds: Default::default(), readers: std::cell::RefCell::new(Vec::new()), float_left: BTreeSet::new(), syncs: [0; 3], transfer_caps: None, dcc_view_clears: 0, dcc_reversed_clears: 0, dcc_partial: BTreeSet::new(), pipes_wide: BTreeSet::new(), refill: refill::Refill::default(), arena_runs: 0, live_staging: None, bc_pitch_texels: Default::default(), launch_counts: [0; 5] }
     }
 
 
@@ -1116,6 +1148,8 @@ impl NativeImages {
     /// keys) out (a slot is handed out again only after the last frame that used it is finished, `bindless::Slots`) and frees the
     /// image in `reap` once every queue has finished its last use.
     fn bury(&mut self, e: Entry) {
+        // The change feed stops following it (a sparse image's units, a dense image's layers).
+        self.sparse_unfollow(&e);
         let bytes = u64::from(e.width) * u64::from(e.height) * u64::from(e.layers) * u64::from(old::texel_bytes(e.format));
         super::memstat::made(super::memstat::Kind::Retired, bytes);
         if self.live_retire {
@@ -1819,8 +1853,7 @@ impl ImageStore for NativeImages {
             checks: self.ledger.checks.borrow().get(&base).cloned().unwrap_or_default(),
             named_by_image: self.ledger.named_by_image.borrow().iter().map(|(b, (n, c, v))| (*b, n.to_string(), *c, v.clone())).collect(),
             read_fields: self.ledger.read_fields.borrow().get(&base).cloned().unwrap_or_default(),
-            prt_images: self.ledger.prt_images.iter().map(|(f, n)| (format!("{:?}{}", vk::Format::from_raw(*f), if is_compressed(vk::Format::from_raw(*f)) { " (block-compressed)" } else { "" }), *n)).collect(),
-            prt_refused: self.ledger.prt_refused.iter().map(|(f, n)| (format!("{:?}{}", vk::Format::from_raw(*f), if is_compressed(vk::Format::from_raw(*f)) { " (block-compressed)" } else { "" }), *n)).collect(),
+            prt_device_value: self.ledger.prt_device_value_lines(),
             start_holes: e.pending.clone(),
         })
     }
@@ -1966,6 +1999,18 @@ impl ImageStore for NativeImages {
         // The staging the call before this one held is recorded: it waits for its queue's timeline now (`stagingretire`).
         self.stamp_staging();
         self.ledger.slot = slot;
+    }
+
+    fn attach_sparse(&mut self, host: Option<sparse::host::SharedBinder>, lane: Arc<sparse::feed::SparseLane>, pending: Arc<sparse::host::PendingMaps>) {
+        self.sparse.host = host;
+        self.sparse.lane = Some(lane);
+        self.sparse.pending = Some(pending);
+    }
+
+    fn map_work(&mut self, io: &mut Io<'_>) {
+        if let Err(n) = self.apply_map_work(io) {
+            crate::warn!("native images: the game's map change was not applied to the sparse images: {n}");
+        }
     }
 
     fn set_live_life(&mut self, life: Arc<super::imagelife::ImageLife>) {
@@ -2119,7 +2164,7 @@ impl ImageStore for NativeImages {
 impl Drop for NativeImages {
     fn drop(&mut self) {
         self.stop_reaper();
-        if self.scratch.is_none() && self.surfaces.is_empty() && self.parked.is_empty() && self.graveyard.is_empty() && self.doomed.is_empty() && self.samplers.is_empty() && self.sampler_states.is_empty() && self.staging.is_empty() && self.stand.side.is_empty() && self.placer.is_empty() {
+        if self.scratch.is_none() && self.sparse.discarded.is_empty() && self.surfaces.is_empty() && self.parked.is_empty() && self.graveyard.is_empty() && self.doomed.is_empty() && self.samplers.is_empty() && self.sampler_states.is_empty() && self.staging.is_empty() && self.stand.side.is_empty() && self.placer.is_empty() {
             return;
         }
         let c = ctx();
@@ -2130,11 +2175,18 @@ impl Drop for NativeImages {
                 for v in e.views.values() {
                     c.device.destroy_image_view(*v, None);
                 }
+                // A sparse image's pages return to the pool now (the device is idle): no bind is queued.
+                if let (Some(id), Some(host)) = (e.sparse, self.sparse.host.as_ref()) {
+                    host.lock().forget(id, e.image);
+                }
                 c.device.destroy_image(e.image, None);
                 // An image the placer placed gives its range back (its block is freed below); any other has memory of its own.
                 if !self.placer.release_on(c, e.image) {
                     c.device.free_memory(e.memory, None);
                 }
+            }
+            for (image, _) in self.sparse.discarded.drain(..) {
+                c.device.destroy_image(image, None);
             }
             self.placer.free_idle_on(c);
             self.samplers.clear();

@@ -681,14 +681,15 @@ pub(super) fn is_int(format: vk::Format) -> bool {
     n.contains("UINT") || n.contains("SINT")
 }
 
-/// Whether an image of `format` holding all-zero bytes gives the zero texel (0, 0, 0, 0) to every fetch, so the zero the upload puts
-/// under a non-resident span is "zero out texel" (RDNA 2 ISA, sampler word 2 `blend_zero_prt`: "For PRT fetches, zero out texel if
+/// Whether an image of `format` holding all-zero bytes gives the zero texel (0, 0, 0, 0) to every fetch, so the value the device gives for a
+/// non-resident region equals "zero out texel" (RDNA 2 ISA, sampler word 2 `blend_zero_prt`: "For PRT fetches, zero out texel if
 /// not resident"). Vulkan, `VkPhysicalDeviceSparseProperties::residencyNonResidentStrict`: "access to non-resident regions of resources
-/// will be guaranteed to return values as if the resource was populated with 0", so the engine's own exact fill and a sparse image
+/// will be guaranteed to return values as if the resource was populated with 0", so the engine's own zero bytes and a sparse image
 /// give the same value, the format's reading of zero bytes. That is the zero texel only for an uncompressed format of four
 /// components, alpha included: a block-compressed zero block decodes to a colour of its own (BC1 to opaque black), and a format with
 /// fewer than four components returns its missing components as the format's own constants (alpha 1), which no source says the
-/// hardware zero shares. Every other format is `prt_nonresident_value_unproven`.
+/// hardware zero shares. It decides no refusal (owner G391): only the census suffix `:blend_zero_prt` (`count_device_value`), which keeps
+/// the difference between the S# bit's zero texel and the device value visible for every other format.
 pub(super) fn prt_zero_exact(format: vk::Format) -> bool {
     use vk::Format as F;
     matches!(
@@ -707,9 +708,31 @@ pub(super) fn prt_zero_exact(format: vk::Format) -> bool {
 
 /// Whether a view's component mapping keeps the zero texel of `prt_zero_exact` a zero texel: no component is the constant one (a T#
 /// DST_SEL of 1 returns 1 whatever the memory holds; no source says whether the hardware zero comes before or after it). A selector of
-/// zero or of a component of the image gives zero.
+/// zero or of a component of the image gives zero. Like `prt_zero_exact` it only splits the census (`:blend_zero_prt`), it refuses nothing.
 pub(super) fn prt_view_ok(m: &vk::ComponentMapping) -> bool {
     ![m.r, m.g, m.b, m.a].contains(&vk::ComponentSwizzle::ONE)
+}
+
+/// What a read (or store) through a view of `layers` (first, count) of an image of `format` that holds the non-resident layers `runs`
+/// (`Entry::device_value`) adds to the census `prt_nonresident_device_value`: None when the view meets none of them; else the suffix bits
+/// (`DV_BLEND_ZERO_PRT` for a fetch with the S# bit set where the zero texel is not what zero bytes decode to, `DV_TFE` for a TFE or LWE
+/// fetch, `DV_WRITE` for a store) and the number of non-resident layers the view meets. Pure; never a refusal (owner G391).
+pub(super) fn device_value_census(runs: &[(u32, u32)], format: vk::Format, layers: (u32, u32), swizzle: &vk::ComponentMapping, write: bool, uses: ImageUses) -> Option<(u8, u64)> {
+    let met = device_layers_in(runs, layers.0, layers.1);
+    if met == 0 {
+        return None;
+    }
+    let mut bits = 0;
+    if uses.prt_proven && !(prt_zero_exact(format) && prt_view_ok(swizzle)) {
+        bits |= DV_BLEND_ZERO_PRT;
+    }
+    if uses.prt_tfe {
+        bits |= DV_TFE;
+    }
+    if write {
+        bits |= DV_WRITE;
+    }
+    Some((bits, met))
 }
 
 pub(super) fn is_compressed(format: vk::Format) -> bool {
@@ -1015,19 +1038,14 @@ impl NativeImages {
                 if e.made == Made::Depth && e.range.is_some_and(|(base, len)| io.arena.gpu_written(GuestRange { base, len })) {
                     return Err(name::IMAGE_PLANE_BUFFER_WRITE);
                 }
+                self.count_device_value(t.base, &s, write, uses);
                 return self.depth_plane_surface(t.base, &s, min_lod);
             }
             if family_of(e) != family || e.layers < s.layers {
                 return Err(name::SURFACE_ALIAS);
             }
-            // The image was made with the zero under a non-resident span of its memory: only a use proven to read that zero may fetch it.
-            if self.prt_zero_filled.contains(&t.base) && (write || !uses.prt_zero_ok() || !prt_view_ok(&s.swizzle)) {
-                if self.ledger.log_on {
-                    // Replay test tool: the refused reads by the image's format.
-                    *self.ledger.prt_refused.entry(e.format.as_raw()).or_default() += 1;
-                }
-                return Err(name::PRT_NONRESIDENT_VALUE_UNPROVEN);
-            }
+            // (A layer the image holds as the device's value for a non-resident region is no reason to refuse a read of it: the read is
+            // accepted and counted below, `count_device_value`; owner G391.)
             // Only the creating T#'s view interval was filled: a view of other levels would read the hole pattern as data.
             // A level a command that ran wrote this frame holds data too (the ledger is the one record of that).
             let layers = (s.base_layer, s.view_layers);
@@ -1069,13 +1087,13 @@ impl NativeImages {
                 start_hole: (s.dcc && !dcc_saved && dcc_clear.is_none() && !gpu_produced(io.arena.save_hole_at(t.base))).then_some(name::TEXTURE_DCC),
                 stencil_hole: false,
                 stencil_base: 0,
+                stencil_plane: None,
                 view: view_fill(&s),
                 dcc_saved,
                 dcc_clear,
                 skip_layers: 0,
                 samples: s.samples,
                 locations: false,
-                prt_zero: !write && uses.prt_zero_ok() && prt_zero_exact(twin.unwrap_or(s.format)) && prt_view_ok(&s.swizzle),
             };
             // A store-only view reads nothing (`view_levels_check`): the DCC start hole of the image it makes is not its own.
             self.store_only_maker = write && !reads;
@@ -1088,9 +1106,11 @@ impl NativeImages {
             }
             if twin.is_some() {
                 // The image just made is the depth image of the T#'s bytes: it is read through its depth aspect.
+                self.count_device_value(t.base, &s, write, uses);
                 return self.depth_plane_surface(t.base, &s, min_lod);
             }
         }
+        self.count_device_value(t.base, &s, write, uses);
         // A storage view is single level and keeps the identity mapping; a sampled view carries the T#'s swizzle.
         let ty = match s.dim {
             Dim::D2 | Dim::D2Msaa if !write => vk::ImageViewType::TYPE_2D,
@@ -1139,6 +1159,22 @@ impl NativeImages {
             return Ok(surface);
         }
         Ok(self.remember(surface, write))
+    }
+
+    /// A read (or store) through the view `s` of the image at `base` that meets a layer the image holds as the device's value for a non-resident
+    /// region (`Entry::device_value`): counted once, by the image's format, under `prt_nonresident_device_value`, with the suffixes that keep a
+    /// difference from the source visible: `:blend_zero_prt` (an S# fetch with the bit set, where the zero texel is not what zero bytes decode to,
+    /// `prt_zero_exact`, `prt_view_ok`), `:tfe` (a fetch with TFE or LWE set), `:write` (a store). Never a refusal (owner G391). Cost: nothing for an
+    /// image with no such layer (one empty-slice test); else a pass over its few runs and one map update, per read.
+    fn count_device_value(&mut self, base: u64, s: &TextureSpec, write: bool, uses: ImageUses) {
+        let Some(e) = self.surfaces.get(&base) else { return };
+        if e.device_value.is_empty() {
+            return;
+        }
+        let format = e.format;
+        if let Some((bits, met)) = device_value_census(&e.device_value, format, (s.base_layer, s.view_layers), &s.swizzle, write, uses) {
+            self.ledger.note_device_value(format, bits, met);
+        }
     }
 
     /// The view of the depth plane of the depth image held at `base` that a T# reads (R32 over D32, R16 over D16): the image's own

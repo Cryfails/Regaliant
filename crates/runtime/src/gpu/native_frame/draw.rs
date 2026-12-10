@@ -2320,14 +2320,16 @@ fn form_uses(mut uses: Vec<ImageUses>, specs: &[tr::ResSpec], plan: &rdna::analy
     uses
 }
 
-/// The part of `ImageUses` that says whether the zero under a non-resident texture span is the value of every fetch of the image
-/// (`ImageUses::prt_zero_ok`), from the stage's instructions and the S# words it resolved. RDNA 2 ISA (sampler word 2,
-/// `blend_zero_prt`): "For PRT fetches, zero out texel if not resident"; MIMG dword 0 (ISA 13.7.1): bit 16 "Partially resident texture,
-/// texture fail enable" (TFE), bit 17 "LOD Warning Enable" (LWE), both of which return status the engine does not give. A fetch is
-/// proven only when it is a plain sample or a non-compare gather (a fetch with a sampler), its resolved S# has the bit set and TFE and LWE
-/// are clear. `image_get_resinfo` and `image_get_lod` fetch no texel. Every other use (a load, a store, an atomic, a compare, an
-/// unnamed opcode, a sampler the stage cannot read) is `prt_unproven`. Cost: one pass over the stage's image instructions when the stage
-/// is built (`StageIo::build`, once per prepared stage), a bit test per sampling instruction; nothing per draw.
+/// The part of `ImageUses` that says whether the source (the S# bit) defines the zero texel for every fetch of the image
+/// (`ImageUses::prt_zero_ok`), from the stage's instructions and the S# words it resolved. It feeds only the census split of a read of a
+/// non-resident layer (`prt_nonresident_device_value:blend_zero_prt`, `images/tsharp.rs` `count_device_value`); it refuses nothing (owner G391).
+/// RDNA 2 ISA (sampler word 2, `blend_zero_prt`): "For PRT fetches, zero out texel if not resident"; MIMG dword 0 (ISA 13.7.1): bit 16
+/// "Partially resident texture, texture fail enable" (TFE), bit 17 "LOD Warning Enable" (LWE), both of which return status the engine does not
+/// give (`ImageUses::prt_tfe`). A fetch has the source's zero only when it is a plain sample or a non-compare gather (a fetch with a sampler), its
+/// resolved S# has the bit set and TFE and LWE are clear. `image_get_resinfo` and `image_get_lod` fetch no texel. Every other use (a load, a store,
+/// an atomic, a compare, an unnamed opcode, a sampler the stage cannot read) is `prt_unproven`: no source gives it a value, so it gets the
+/// device's. Cost: one pass over the stage's image instructions when the stage is built (`StageIo::build`, once per prepared stage), a bit test per
+/// sampling instruction; nothing per draw.
 fn prt_zero_uses(insts: &[rdna::Inst], plan: &rdna::analysis::Plan, resources: &[Resolved], uses: &mut [ImageUses]) {
     for i in insts {
         let Some(&(img, smp)) = plan.inst_res.get(&i.pc) else { continue };
@@ -2376,7 +2378,7 @@ fn degamma_uses(insts: &[rdna::Inst], plan: &rdna::analysis::Plan, resources: &[
     }
 }
 
-/// What one image instruction does to the zero under a non-resident texel (`prt_zero_uses`).
+/// What one image instruction does to the zero under a non-resident texel (`prt_zero_uses`), for the census split only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PrtFetch {
     /// It fetches no texel (`image_get_resinfo`, `image_get_lod`).

@@ -453,7 +453,7 @@ impl NativeImages {
                     device.push(device_layer(io.arena, base, layout, Some(&view), c.layer)?);
                 } else {
                     let mut names = BTreeSet::new();
-                    let done = upload_layers_from(c.layer, base, c.layer + 1, layout, Some(&view), false, io.arena, &mut names, &mut staging, &mut cpu_regions);
+                    let done = upload_layers_from(c.layer, base, c.layer + 1, layout, Some(&view), io.arena, &mut names, &mut staging, &mut cpu_regions);
                     if !done.contains(&c.layer) {
                         // The reasons the bytes could not be read are the holes of this use.
                         for n in names {

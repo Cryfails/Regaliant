@@ -321,7 +321,66 @@ pub(super) struct Fill {
     pub addr: u64,
 }
 
+/// The planes of `regions` (each one `detile_slice_msaa` region: one layer's fragment planes at `buffer_offset` of the staging buffer at `addr`) as the
+/// kernel's fills. Pure.
+pub(super) fn fills_of(regions: &[Region], addr: u64) -> Vec<Fill> {
+    regions.iter().map(|r| Fill { layer: r.layer, addr: addr + r.buffer_offset }).collect()
+}
+
+/// The fills that write zero bytes in every plane of `layers`, all reading the one zero buffer at `addr` (the planes read the same zeros). Pure.
+pub(super) fn zero_fills_of(layers: &[u32], addr: u64) -> Vec<Fill> {
+    layers.iter().map(|&layer| Fill { layer, addr }).collect()
+}
+
+/// The bytes the kernel reads for one layer's planes: `frags` planes `plane_stride` apart. The size of a zero buffer that serves every layer of the image.
+pub(super) fn layer_bytes(ms: &detile::MsaaLayout) -> u64 {
+    plane_stride(ms.width, ms.height, ms.elem_log2) * u64::from(ms.frags)
+}
+
+/// What a write of guest bytes into the image held in an entry needs: the refusal that names why the kernels cannot (a depth image: `image_msaa_depth_contents_unserved`;
+/// no storage use or no kernel: `image_msaa_storage_unsupported`), or None when they can. The one gate of every copy into or out of a multisampled image after its
+/// creation (`dense_apply`, `sparse_remap`, the sync back); a single-sample image is never refused.
+pub(super) fn store_refusal(e: &Entry) -> Option<&'static str> {
+    store_refusal_of(e.samples, e.format, e.msaa_storage && available())
+}
+
+/// [`store_refusal`] of an image of `samples` samples and `format` whose storage use (made with it, and the kernels run) is `storage`. Pure.
+pub(super) fn store_refusal_of(samples: u32, format: vk::Format, storage: bool) -> Option<&'static str> {
+    sync_refusal(samples, old::is_depth(format), storage)
+}
+
 impl NativeImages {
+    /// A host buffer the kernel reads (`STORAGE_BUFFER`, device address) holding `bytes`, held to the frame's fence: its address.
+    pub(super) fn msaa_stage(&mut self, bytes: &[u8]) -> Result<u64, &'static str> {
+        let c = ctx();
+        let (buffer, memory, ptr) = c.host_buffer(bytes.len() as u64, vk::BufferUsageFlags::STORAGE_BUFFER).map_err(|e| {
+            crate::warn!("native images: multisampled staging {} bytes: {e}", bytes.len());
+            name::IMAGE_UPLOAD
+        })?;
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len()) };
+        self.hold(super::memstat::Kind::Upload, buffer, memory, bytes.len() as u64);
+        Ok(c.buffer_address(buffer))
+    }
+
+    /// Writes the planes at `fills` into the layers of the multisampled image already held at `base` (the store kernel, one dispatch a layer, as the
+    /// creation's first contents): the image is moved to the layout a storage write needs and the dispatches follow the copies recorded before them.
+    /// Cost: one storage view the first time (made once), one dispatch a fill, two barriers.
+    pub(super) fn msaa_store_layers(&mut self, io: &mut Io<'_>, base: u64, fills: &[Fill]) -> Result<(), &'static str> {
+        if fills.is_empty() {
+            return Ok(());
+        }
+        let (image, aspect, ms) = {
+            let e = self.surfaces.get(&base).ok_or(name::IMAGE_CREATE)?;
+            let ms = e.layout.as_ref().ok().and_then(|l| l.msaa.as_deref()).ok_or(name::IMAGE_MSAA_STORAGE)?;
+            (e.image, e.aspect, (ms.width, ms.height, ms.frags, ms.elem_log2))
+        };
+        let view = self.msaa_storage_view(base)?;
+        io.rec.image_use(image, aspect, Use::Write);
+        let stride = plane_stride(ms.0, ms.1, ms.3);
+        let jobs: Vec<Job> = fills.iter().map(|f| Job { view, addr: f.addr, width: ms.0, height: ms.1, frags: ms.2, elem_log2: ms.3, layer: f.layer, stride }).collect();
+        record(io.rec.cmd(), &jobs, false)
+    }
+
     /// The storage view of the multisampled image held at `base` (made once): what the sync's load kernel binds.
     pub(super) fn msaa_storage_view(&mut self, base: u64) -> Result<vk::ImageView, &'static str> {
         let e = self.surfaces.get_mut(&base).ok_or(name::IMAGE_CREATE)?;

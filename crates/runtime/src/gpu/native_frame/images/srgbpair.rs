@@ -57,7 +57,8 @@ impl NativeImages {
             initial_layout: vk::ImageLayout::UNDEFINED,
             cube_ok,
         };
-        let (image, memory) = self.make_image(&spec, Some(twin))?;
+        let sharing = self.sharing_for_new_image();
+        let (image, memory) = self.make_image(&spec, Some(twin), &sharing)?;
         let old = &self.surfaces[&base];
         let mut new = twin_of(old, image, memory, twin, frame);
         // The views the image had, made again on the new image (the representative surface of the base points at one of them).

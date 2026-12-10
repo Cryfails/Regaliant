@@ -9,10 +9,12 @@
 //! timelines stay separate. A VkQueue's lock is taken only around vkQueueSubmit2.
 
 use super::family::{self, FALLBACK_NAME};
+use super::binds::{BindBatch, ChunkRef};
 use super::{Backend, BackendError, CmdId, MAX_QUEUES, RING, SubmitItem, name};
 use crate::gpu::vk::{Ctx, try_ctx};
 use ash::vk::{self, Handle};
 use parking_lot::Mutex;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -48,6 +50,10 @@ pub struct VkBackend {
     ctx: &'static Ctx,
     sems: [vk::Semaphore; MAX_QUEUES],
     pools: Vec<Vec<Mutex<Pool>>>,
+    /// The bind timeline: every `vkQueueBindSparse` batch signals its value, every batch queued after it waits it (`Spine::queue_bind`).
+    bind_sem: vk::Semaphore,
+    /// The sparse page pool's device-memory chunks by chunk number (`alloc_chunk`); they live as long as the process.
+    chunks: Mutex<HashMap<u32, vk::DeviceMemory>>,
 }
 
 fn map(e: vk::Result, what: &'static str) -> BackendError {
@@ -80,8 +86,10 @@ impl VkBackend {
             }
             pools.push(ring);
         }
+        let mut btci = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
+        let bind_sem = unsafe { ctx.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut btci), None) }.map_err(|e| setup(e, "bind timeline semaphore"))?;
         crate::info!("native_frame submit: {MAX_QUEUES} timelines, {RING} command pools each; compute queues on {}", if ctx.compute.is_some() { "the compute family's queue" } else { "the main queue (fallback no_compute_family)" });
-        Ok(VkBackend { ctx, sems, pools })
+        Ok(VkBackend { ctx, sems, pools, bind_sem, chunks: Mutex::new(HashMap::new()) })
     }
 
     fn on_compute(ctx: &Ctx, slot: usize) -> bool {
@@ -148,11 +156,16 @@ impl Backend for VkBackend {
         // Each batch signals its own value (an empty batch is a signal-only submission).
         let sigs: Vec<[vk::SemaphoreSubmitInfo; 1]> =
             items.iter().map(|it| [vk::SemaphoreSubmitInfo::default().semaphore(self.sems[slot]).value(it.value).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)]).collect();
-        let waits: Vec<Vec<vk::SemaphoreSubmitInfo>> = if items.iter().any(|it| it.waits.iter().any(|&v| v != 0)) {
+        let waits: Vec<Vec<vk::SemaphoreSubmitInfo>> = if items.iter().any(|it| it.bind_wait.is_some() || it.waits.iter().any(|&v| v != 0)) {
             items.iter().map(|it| {
-                it.waits.iter().enumerate().filter(|&(_, &value)| value != 0).map(|(w, &value)| {
+                let mut w: Vec<vk::SemaphoreSubmitInfo> = it.waits.iter().enumerate().filter(|&(_, &value)| value != 0).map(|(w, &value)| {
                     vk::SemaphoreSubmitInfo::default().semaphore(self.sems[w]).value(value).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-                }).collect()
+                }).collect();
+                // The sparse bind's own timeline: this batch runs after the bind (vkQueueBindSparse is ordered with queue work by semaphores only).
+                if let Some(v) = it.bind_wait {
+                    w.push(vk::SemaphoreSubmitInfo::default().semaphore(self.bind_sem).value(v).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS));
+                }
+                w
             }).collect()
         } else {
             Vec::new()
@@ -173,6 +186,82 @@ impl Backend for VkBackend {
 
     fn value(&self, slot: usize) -> Result<u64, BackendError> {
         unsafe { self.ctx.device.get_semaphore_counter_value(self.sems[slot]) }.map_err(|e| map(e, "vkGetSemaphoreCounterValue"))
+    }
+
+    fn bind_sparse(&self, batch: &BindBatch) -> Result<(), BackendError> {
+        let chunks = self.chunks.lock();
+        let mem = |m: Option<ChunkRef>| -> Result<(vk::DeviceMemory, u64), BackendError> {
+            match m {
+                None => Ok((vk::DeviceMemory::null(), 0)),
+                Some(c) => chunks.get(&c.chunk).map(|&d| (d, c.offset)).ok_or(BackendError::Failed("sparse chunk unknown")),
+            }
+        };
+        // Per image: its block binds (VkSparseImageMemoryBindInfo) and its opaque binds (VkSparseImageOpaqueMemoryBindInfo, the mip tails).
+        let mut blocks: Vec<Vec<vk::SparseImageMemoryBind>> = Vec::new();
+        let mut opaques: Vec<Vec<vk::SparseMemoryBind>> = Vec::new();
+        let mut block_images = Vec::new();
+        let mut opaque_images = Vec::new();
+        for img in &batch.images {
+            let image = vk::Image::from_raw(img.image);
+            if !img.blocks.is_empty() {
+                let mut v = Vec::with_capacity(img.blocks.len());
+                for b in &img.blocks {
+                    let (memory, memory_offset) = mem(b.memory)?;
+                    v.push(vk::SparseImageMemoryBind {
+                        subresource: vk::ImageSubresource { aspect_mask: vk::ImageAspectFlags::from_raw(b.aspect), mip_level: b.level, array_layer: b.layer },
+                        offset: vk::Offset3D { x: b.offset[0] as i32, y: b.offset[1] as i32, z: b.offset[2] as i32 },
+                        extent: vk::Extent3D { width: b.extent[0], height: b.extent[1], depth: b.extent[2] },
+                        memory,
+                        memory_offset,
+                        flags: vk::SparseMemoryBindFlags::empty(),
+                    });
+                }
+                blocks.push(v);
+                block_images.push(image);
+            }
+            if !img.opaque.is_empty() {
+                let mut v = Vec::with_capacity(img.opaque.len());
+                for o in &img.opaque {
+                    let (memory, memory_offset) = mem(o.memory)?;
+                    let flags = if o.metadata { vk::SparseMemoryBindFlags::METADATA } else { vk::SparseMemoryBindFlags::empty() };
+                    v.push(vk::SparseMemoryBind { resource_offset: o.resource_offset, size: o.size, memory, memory_offset, flags });
+                }
+                opaques.push(v);
+                opaque_images.push(image);
+            }
+        }
+        let image_infos: Vec<vk::SparseImageMemoryBindInfo> = block_images.iter().zip(&blocks).map(|(&i, b)| vk::SparseImageMemoryBindInfo::default().image(i).binds(b)).collect();
+        let opaque_infos: Vec<vk::SparseImageOpaqueMemoryBindInfo> = opaque_images.iter().zip(&opaques).map(|(&i, b)| vk::SparseImageOpaqueMemoryBindInfo::default().image(i).binds(b)).collect();
+        // The bind waits the newest submitted value of every game queue (the work recorded before it) and signals its own timeline.
+        let (wait_sems, wait_vals): (Vec<vk::Semaphore>, Vec<u64>) = batch.waits.iter().enumerate().filter(|&(_, &v)| v != 0).map(|(w, &v)| (self.sems[w], v)).unzip();
+        let signal = [self.bind_sem];
+        let signal_vals = [batch.value];
+        let mut tl = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wait_vals).signal_semaphore_values(&signal_vals);
+        let info = vk::BindSparseInfo::default().wait_semaphores(&wait_sems).signal_semaphores(&signal).image_binds(&image_infos).image_opaque_binds(&opaque_infos).push_next(&mut tl);
+        // The queue the device report chose (`SparseOffer::queue_family`, `Ctx::with_sparse_queue`): a queue of a family with `VK_QUEUE_SPARSE_BINDING_BIT`
+        // ("queues in this queue family support sparse memory management operations"), called under that queue's lock. None: the offer is not usable.
+        self.ctx
+            .with_sparse_queue(|q| unsafe { self.ctx.device.queue_bind_sparse(q, std::slice::from_ref(&info), vk::Fence::null()) })
+            .ok_or(BackendError::Failed("no queue binds sparse memory"))?
+            .map_err(|e| map(e, "vkQueueBindSparse"))
+    }
+
+    fn bind_value(&self) -> Result<u64, BackendError> {
+        unsafe { self.ctx.device.get_semaphore_counter_value(self.bind_sem) }.map_err(|e| map(e, "vkGetSemaphoreCounterValue (bind)"))
+    }
+
+    fn alloc_chunk(&self, type_index: u32, chunk: u32, bytes: u64) -> bool {
+        let info = vk::MemoryAllocateInfo::default().allocation_size(bytes).memory_type_index(type_index);
+        match unsafe { self.ctx.device.allocate_memory(&info, None) } {
+            Ok(m) => {
+                self.chunks.lock().insert(chunk, m);
+                true
+            }
+            Err(e) => {
+                crate::warn!("native_frame submit: sparse page pool chunk {chunk} ({bytes} bytes, memory type {type_index}) refused: {e}");
+                false
+            }
+        }
     }
 
     fn wait_any(&self, targets: &[(usize, u64)], timeout: Duration) -> Result<(), BackendError> {

@@ -129,8 +129,10 @@ fn entry(base: u64, n: u64) -> Entry {
     let ss = l.slice_size;
     Entry {
         cube_ok: false,
+        device_value: Vec::new(),
         sparse: None,
         srgb_pair: None,
+        dense: None,
         image: img(n),
         memory: vk::DeviceMemory::null(),
         format: vk::Format::R8G8B8A8_UNORM,
@@ -888,4 +890,140 @@ fn a_dedicated_allocation_is_freed_when_given_back_and_the_count_falls() {
     free_batch(&p, &mut d, &dead, Idle::KeepOne, &mut |_| {});
     assert_eq!((p.allocations(), dev.allocations()), (1, 1));
     p.free_all(&mut d);
+}
+
+use crate::gpu::native_frame::images::sparse::bind::ImageGeom;
+use crate::gpu::native_frame::images::sparse::host::{HostBinder, SharedBinder, StoreBinder};
+use crate::gpu::native_frame::images::sparse::units::{self, LevelGeom};
+use crate::gpu::native_frame::images::sparse::{self, FormatSparse, SparseId};
+
+const BASE: u64 = 0x10_0000;
+
+/// 40x24 RGBA8, 3 mips, `layers` layers, and the sparse facts of a device whose block is 128x128 texels (the whole level in the tail).
+fn small(layers: u32) -> (NativeLayout, FormatSparse) {
+    let layout = NativeLayout::for_game(&SurfaceDesc { sw_mode: 9, format: 56, width: 40, height: 24, levels: 3, slices: layers, linear_pitch: None }).unwrap();
+    let fs = FormatSparse { granularity: [128, 128, 1], flags: vk::SparseImageFormatFlags::empty(), first_tail_lod: 0, tail_size: 0x1_0000, tail_offset: 0, tail_stride: 0x1_0000 };
+    (layout, fs)
+}
+
+fn geom_of(l: &NativeLayout, f: &FormatSparse, layers: u32) -> ImageGeom {
+    ImageGeom { levels: LevelGeom::of(l), mip_levels: 3, array_layers: layers, aspect: 1, fs: *f, block_bytes: 0x1_0000, memory_type: 0, compressed: false, block_mode: units::block_mode(l, f), extra: units::Aspects::default() }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The evict gating of a retired sparse image
+// ---------------------------------------------------------------------------------------------
+
+/// A bind sink whose timeline the test moves: a bind value is handed out per queued op, and `done` is what the device has executed.
+#[derive(Default)]
+struct Timeline {
+    queued: std::sync::atomic::AtomicU64,
+    done: std::sync::atomic::AtomicU64,
+}
+
+impl sparse::bind::BindSink for Arc<Timeline> {
+    fn queue_bind(&self, _op: crate::gpu::native_frame::submit::binds::ImageBindOp) -> Result<u64, &'static str> {
+        Ok(self.queued.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1)
+    }
+    fn submit_binds(&self) -> Result<(), &'static str> {
+        Ok(())
+    }
+    fn bind_done(&self) -> u64 {
+        self.done.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn grow(&self, _t: u32, _c: u32, _b: u64) -> bool {
+        true
+    }
+}
+
+/// A retired sparse image is not destroyed until the bind timeline has passed the value its unbinds were queued at (a bind that names a destroyed image is
+/// invalid): `sparse_unbind_pending` says so, and the reaper's hand-off sends the ready plain images first and the waiting one only once the timeline has
+/// passed. A retired plain image is never held (must change nothing).
+#[test]
+fn a_retired_sparse_image_is_handed_to_the_reaper_only_after_its_unbinds_have_passed() {
+    let (l, f) = small(2);
+    let t = Arc::new(Timeline::default());
+    let shared: SharedBinder = Arc::new(Mutex::new(HostBinder::new(t.clone())));
+    let (sparse_img, id) = (vk::Image::from_raw(7), SparseId(1));
+    let units0 = units::units_of(&l, BASE, 2, 3, &[], &f).unwrap();
+    let (geom, bm) = (LevelGeom::of(&l), units::block_mode(&l, &f));
+    let parts = sparse::make::initial_parts(&units0, &|p| units::place_of(p, &f, &geom, 0x1_0000, true, bm));
+    {
+        let mut h = shared.lock();
+        h.register(id, sparse_img, geom_of(&l, &f, 2));
+        h.set_residency(sparse_img, &parts).unwrap();
+    }
+    let dev = Dev::new(4096, 64 * GIB);
+    let mut s = store();
+    s.sparse.host = Some(shared);
+    let rx = reaper_on(&mut s, &dev);
+    // Image 7 is sparse and retired; image 8 is a plain image retired with it (both past their grace and passed by the gate).
+    let mut e = entry(base_of(7), 7);
+    e.sparse = Some(id);
+    s.doomed.push((e, 0, false));
+    let mut d = dev.clone();
+    s.placer.place(&mut d, img(8), 0, own(MIB)).unwrap();
+    s.doomed.push((entry(base_of(8), 8), 0, false));
+    s.reaps = 9;
+    let gate = Gate::open();
+    let calm = Rep::one(0, 40 * GIB);
+    assert!(!s.sparse_unbind_pending(img(8)), "a plain image is never held");
+    assert_eq!(s.reap_with(&gate, &calm).sent, 1, "the plain image goes, the sparse one waits for its unbinds");
+    assert_eq!(recv(&rx).1, vec![8]);
+    let v = *s.sparse.retiring.get(&sparse_img).expect("the unbinds were queued at a value");
+    assert!(v > 0 && s.sparse_unbind_pending(img(7)), "the timeline has not passed {v}");
+    assert_eq!(s.evict.ready.len(), 1, "the sparse image waits in the ready list");
+    // The timeline reaches the value one short: still waiting. A flip hands nothing.
+    t.done.store(v - 1, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(s.reap_with(&gate, &calm).sent, 0);
+    assert!(s.sparse_unbind_pending(img(7)) && s.sparse.retiring.contains_key(&sparse_img));
+    // The timeline passes it: the image goes to the reaper and the wait is forgotten.
+    t.done.store(v, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(s.reap_with(&gate, &calm).sent, 1);
+    assert_eq!(recv(&rx).1, vec![7]);
+    assert!(!s.sparse_unbind_pending(img(7)) && s.sparse.retiring.is_empty());
+    finish(s, &dev);
+}
+
+/// The wait of a retired sparse image holds nothing of the others: the ready list is ordered plain images first, the waiting ones after, and the byte cap
+/// of a flip counts only what is sent.
+#[test]
+fn a_waiting_sparse_image_does_not_hold_the_plain_images_behind_it() {
+    let dev = Dev::new(4096, 64 * GIB);
+    let mut s = store();
+    let rx = reaper_on(&mut s, &dev);
+    // The sparse image is first in the ready list, with two plain images behind it.
+    let (image, id) = (vk::Image::from_raw(7), SparseId(1));
+    let t = Arc::new(Timeline::default());
+    t.done.store(0, std::sync::atomic::Ordering::SeqCst);
+    let shared: SharedBinder = Arc::new(Mutex::new(HostBinder::new(t.clone())));
+    let (l, f) = small(1);
+    let units0 = units::units_of(&l, BASE, 1, 3, &[], &f).unwrap();
+    let (geom, bm) = (LevelGeom::of(&l), units::block_mode(&l, &f));
+    let parts = sparse::make::initial_parts(&units0, &|p| units::place_of(p, &f, &geom, 0x1_0000, true, bm));
+    {
+        let mut h = shared.lock();
+        h.register(id, image, geom_of(&l, &f, 1));
+        h.set_residency(image, &parts).unwrap();
+    }
+    s.sparse.host = Some(shared);
+    let mut e = entry(base_of(7), 7);
+    e.sparse = Some(id);
+    s.doomed.push((e, 0, false));
+    for n in [8u64, 9] {
+        let mut d = dev.clone();
+        s.placer.place(&mut d, img(n), 0, own(MIB)).unwrap();
+        s.doomed.push((entry(base_of(n), n), 0, false));
+    }
+    s.reaps = 9;
+    let sent = s.reap_with(&Gate::open(), &Rep::one(0, 40 * GIB)).sent;
+    assert_eq!(sent, 2, "both plain images go this flip");
+    let mut got = recv(&rx).1;
+    got.sort_unstable();
+    assert_eq!(got, vec![8, 9]);
+    assert!(s.sparse_unbind_pending(img(7)));
+    t.done.store(u64::MAX, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(s.reap_with(&Gate::open(), &Rep::one(0, 40 * GIB)).sent, 1);
+    assert_eq!(recv(&rx).1, vec![7]);
+    finish(s, &dev);
 }

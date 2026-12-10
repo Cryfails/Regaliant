@@ -204,6 +204,20 @@ pub trait Host: Send + Sync {
     fn device_writes_wanted(&self) -> bool {
         false
     }
+    /// Whether any byte of the range lies inside a partially-resident-texture aperture (memory the game may unmap later). See `Arena::prt_region`.
+    fn prt_region(&self, _r: super::compute::GuestRange) -> bool {
+        false
+    }
+    /// Whether the residency of a sparse image follows the kernel's map change log (`images/sparse/feed`): the game's own map and unmap calls, live.
+    /// A no-game run's residency is the save's frame-start state and never moves with the log (its own mapping at load is no game call).
+    fn sparse_follows_map_log(&self) -> bool {
+        true
+    }
+    /// The save's `mapchg` ranges of the frame (generation, start, end): changes the title made between the hold and the frame's end, given as ranges
+    /// only. A sparse image keeps its frame-start residency and the units they meet are counted (`prt_replay_map_change`). The game's host has none.
+    fn replay_map_changes(&self) -> &[(u64, u64, u64)] {
+        &[]
+    }
 }
 
 /// What `LiveCp::stream_words` put in the stream.
@@ -250,6 +264,9 @@ pub trait LiveCp: Send + Sync {
     }
     /// The queue's FLIP packet was reached (its batch is closed and submitted).
     fn flip(&self) {}
+    /// A title submission is about to be walked: the game's own map and unmap calls since the last one reach the sparse images the engine made
+    /// (`images/sparse/feed`), at the first submission the reader takes after them. Two atomic loads when nothing moved.
+    fn before_submission(&self) {}
     /// A title submission was walked: the holes the live consumers named since the last one are the reader's refusals by name.
     fn end_submission(&self, _skips: &mut super::Skips) {}
 }
@@ -446,6 +463,21 @@ impl Host for LiveHost {
 
     fn wait_budget(&self) -> Duration {
         self.budget
+    }
+
+    // The game's own map: a texture's pages that are unmapped inside a PRT aperture the title set are non-resident (the sparse residency of
+    // `images/sparse`; the save tool records the same spans, `save.rs` `unresolved`). No aperture set: false and no lock.
+    fn non_resident(&self, r: super::compute::GuestRange) -> bool {
+        !self.non_resident_spans(r).is_empty()
+    }
+
+    fn non_resident_spans(&self, r: super::compute::GuestRange) -> Vec<(u64, u64)> {
+        super::images::sparse::feed::live_non_resident_spans(r, &crate::hle::kernel::ps5::prt_apertures(), &crate::mem::unmapped_runs)
+    }
+
+    // The range meets an aperture the title set: the game can unmap it later (one lock of the three-entry table, no walk of the mappings).
+    fn prt_region(&self, r: super::compute::GuestRange) -> bool {
+        super::images::sparse::feed::in_prt_aperture(r, &crate::hle::kernel::ps5::prt_apertures())
     }
 }
 

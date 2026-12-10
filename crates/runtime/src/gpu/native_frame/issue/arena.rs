@@ -965,7 +965,9 @@ pub struct GpuArena {
     /// store wrote the image's guest-layout bytes into the arena (`ImageStore::sync_to_arena`), so the save's stale bytes are gone from the
     /// device and the hole no longer applies there. Empty at a frame's start.
     synced: Mutex<BTreeSet<u64>>,
-    /// The frame's non-resident texture memory (`Meta::nonres`), sorted: not mapped, inside a PRT aperture; filled with the engine's zero bytes (not a claim of the value a console fetch returns).
+    /// The frame's non-resident texture memory (`Meta::nonres`), sorted: not mapped, inside a PRT aperture; read as zero bytes, which is the value the
+    /// device gives a fetch of a non-resident region (Vulkan `residencyNonResidentStrict`: "as if the resource was populated with 0"; owner G391: best
+    /// evidence, counted `prt_nonresident_device_value`, not a claim about what a console returns).
     nonres: Vec<(u64, u64)>,
     /// The current frame's page versions (`cpuv-<i>.bin`), empty when the save has none.
     cpu_vers: Arc<Vec<CpuVer>>,

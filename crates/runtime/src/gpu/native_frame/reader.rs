@@ -465,6 +465,9 @@ impl Reader {
         }
         self.counts.submits += 1;
         self.sub_stopped = false;
+        if let Some(l) = &self.live {
+            l.before_submission();
+        }
         if let Some(t) = self.trace.as_ref().filter(|t| t.active()) {
             t.record(self.queue, super::trace::KIND_SUBMISSION_START, self.counts.submits, &[]);
         }

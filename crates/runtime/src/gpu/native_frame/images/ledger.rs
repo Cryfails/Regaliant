@@ -64,12 +64,10 @@ pub(super) struct WriteLedger {
     pub(super) removals: BTreeMap<u64, Vec<String>>,
     /// With `log_on`: the reads (`unproven_contents`) of a base that named its contents unproven, by base, with the rows they met.
     pub(super) checks: std::cell::RefCell<BTreeMap<u64, Vec<String>>>,
-    /// With `log_on`: the reads of an image made with the zero under a non-resident span that `prt_nonresident_value_unproven` refused,
-    /// by the image's format (`vk::Format` raw value).
-    pub(super) prt_refused: BTreeMap<i32, u32>,
-    /// With `log_on`: the images made this frame with the `prt_nonresident_value_unproven` hole (a layer over a span the save names
-    /// non-resident, with no proof of the zero), by the image's format.
-    pub(super) prt_images: BTreeMap<i32, u32>,
+    /// The reads this frame of a layer the image holds as the device's value for a non-resident region (`Layer::DeviceValue`,
+    /// `prt_nonresident_device_value`), by (the image's format as a `vk::Format` raw value, the suffix bits `DV_*`): (reads, non-resident layers
+    /// those reads met). One map update a read of such an image (none for any other); a handful of keys.
+    pub(super) prt_device: BTreeMap<(i32, u8), (u32, u64)>,
     /// With `log_on`: the T# and S# fields of the reads of each image (by base), the levels they asked (`LevelReach`); first 64 per base.
     pub(super) read_fields: std::cell::RefCell<BTreeMap<u64, Vec<String>>>,
     /// With `log_on`: every image (by base) whose contents a read named unproven this frame: (name) -> (reads, first command, the commands, first 40).
@@ -84,6 +82,30 @@ pub(super) struct WriteLedger {
     pub(super) fresh: Vec<Vec<Span>>,
     pub(super) wrote: Vec<Vec<Span>>,
     pub(super) slot: usize,
+}
+
+/// Suffix bits of a `prt_nonresident_device_value` count (`name::PRT_DEVICE_VALUE_BLEND_ZERO_PRT`, `_TFE`, `_WRITE`).
+pub(super) const DV_BLEND_ZERO_PRT: u8 = 1;
+pub(super) const DV_TFE: u8 = 2;
+pub(super) const DV_WRITE: u8 = 4;
+
+/// The number of layers of `first..first + count` that the sorted disjoint runs `[a, b)` hold (`Entry::device_value`). Cost: one pass over the runs
+/// (a pool has a few), never over the layers.
+pub(super) fn device_layers_in(runs: &[(u32, u32)], first: u32, count: u32) -> u64 {
+    let end = first.saturating_add(count.max(1));
+    runs.iter().map(|&(a, b)| u64::from(b.min(end).saturating_sub(a.max(first)))).sum()
+}
+
+/// The runs `[a, b)` of the sorted layers `layers` (adjacent layers merge).
+pub(super) fn runs_of(layers: impl IntoIterator<Item = u32>) -> Vec<(u32, u32)> {
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    for l in layers {
+        match out.last_mut() {
+            Some(r) if r.1 == l => r.1 = l + 1,
+            _ => out.push((l, l + 1)),
+        }
+    }
+    out
 }
 
 /// Most bases the live host's per-command list holds (one command names a few targets; past it the rest are not listed).
@@ -117,6 +139,31 @@ pub(super) fn layer_span(layers: (u32, u32)) -> std::ops::Range<u32> {
 }
 
 impl WriteLedger {
+    /// A read (or, with `DV_WRITE`, a store) through a view that met `layers` non-resident layers of an image of `format`: counted once under
+    /// `prt_nonresident_device_value`, with the layers it met.
+    pub(super) fn note_device_value(&mut self, format: vk::Format, suffix: u8, layers: u64) {
+        let c = self.prt_device.entry((format.as_raw(), suffix)).or_default();
+        c.0 += 1;
+        c.1 += layers;
+    }
+
+    /// The census of `note_device_value` as the dump's line takes it: the image format (block-compressed ones marked) with its suffixes, the reads, the layers.
+    pub(super) fn prt_device_value_lines(&self) -> Vec<(String, u32, u64)> {
+        self.prt_device
+            .iter()
+            .map(|((f, bits), (reads, layers))| {
+                let format = vk::Format::from_raw(*f);
+                let mut key = format!("{:?}{}", format, if is_compressed(format) { " (block-compressed)" } else { "" });
+                for (bit, suffix) in [(DV_BLEND_ZERO_PRT, name::PRT_DEVICE_VALUE_BLEND_ZERO_PRT), (DV_TFE, name::PRT_DEVICE_VALUE_TFE), (DV_WRITE, name::PRT_DEVICE_VALUE_WRITE)] {
+                    if bits & bit != 0 {
+                        key.push_str(suffix);
+                    }
+                }
+                (key, *reads, *layers)
+            })
+            .collect()
+    }
+
     /// A surface fetched for writing, levels not known: level 0 stands for it.
     pub(super) fn attempt(&mut self, base: u64) {
         self.attempted.insert((base, 0));

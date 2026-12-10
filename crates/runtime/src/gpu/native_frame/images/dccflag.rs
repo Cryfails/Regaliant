@@ -134,7 +134,9 @@ impl NativeImages {
             .map(|l| match slice {
                 Some(size) => {
                     let r = GuestRange { base: base + l * size, len: size };
-                    classify_layer(arena.save_hole(r), arena.locate(r).is_ok())
+                    // A layer the image holds as the device's value (`Entry::device_value`) is still that only while it is non-resident.
+                    let marked = in_device_runs(&e.device_value, l as u32);
+                    classify_marked_layer(marked, marked && arena.non_resident(r), arena.save_hole(r), arena.locate(r).is_ok())
                 }
                 None => Layer::Gpu,
             })

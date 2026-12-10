@@ -580,11 +580,11 @@ fn a_square_array_of_six_layers_or_more_is_cube_compatible() {
         start_hole: None,
         stencil_hole: false,
         stencil_base: 0,
+        stencil_plane: None,
         view: None,
         dcc_saved: false,
         dcc_clear: None,
         skip_layers: 0,
-        prt_zero: false,
         samples: 1,
         locations: false,
     };

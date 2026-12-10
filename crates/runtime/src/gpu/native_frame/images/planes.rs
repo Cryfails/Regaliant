@@ -294,11 +294,11 @@ impl NativeImages {
                 start_hole: None,
                 stencil_hole: false,
                 stencil_base: 0,
+                stencil_plane: None,
                 view: None,
                 dcc_saved: false,
                 dcc_clear: Some(zero),
                 skip_layers: 0,
-                prt_zero: false,
                 samples: 1,
                 locations: false,
             };
@@ -326,11 +326,11 @@ impl NativeImages {
             start_hole: None,
             stencil_hole: false,
             stencil_base: 0,
+            stencil_plane: None,
             view: view_fill(s),
             dcc_saved: false,
             dcc_clear: Some(zero),
             skip_layers: 0,
-            prt_zero: false,
             samples: s.samples,
             locations: false,
         };
@@ -520,15 +520,19 @@ impl NativeImages {
             // A new layer's stencil was not cleared by the fill: it stays a named hole.
             stencil_hole: old.stencil_hole || old.stencil_fill.is_some(),
             stencil_base: 0,
+            stencil_plane: None,
             view: None,
             dcc_saved,
             dcc_clear: None,
             skip_layers: old_layers.min(layers),
-            prt_zero: false,
             samples: old.samples,
             locations: locations || old.locations,
         };
-        if let Err(e) = self.create(io, plan) {
+        // A larger image over a sparse one carries its units' state: the old layers' binds are what they are (`sparse::make::carry_units`).
+        self.sparse.carry = self.sparse_units_of(old.sparse);
+        let made = self.create(io, plan);
+        self.sparse.carry = None;
+        if let Err(e) = made {
             self.surf_insert(base, old);
             return Err(e);
         }
@@ -566,6 +570,11 @@ impl NativeImages {
             }
         }
         new.created_holes |= old.any_created_holes();
+        // The copied layers keep what they held, the device's value for a non-resident region among it (`Entry::device_value`).
+        if !old.device_value.is_empty() {
+            let kept = old.device_value.iter().flat_map(|&(a, b)| a..b).chain(new.device_value.iter().flat_map(|&(a, b)| a..b));
+            new.device_value = super::ledger::runs_of(kept);
+        }
         new.native_made = old.native_made;
         new.stale = old.stale;
         new.incomplete = old.incomplete;

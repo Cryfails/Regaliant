@@ -61,6 +61,12 @@ fn kind_of_op(name: Option<&str>) -> ImageUses {
     }
 }
 
+/// Whether an image instruction fetches a texel with TFE (MIMG dword 0 bit 16) or LWE (bit 17) set (ISA 13.7.1): the census suffix `:tfe` of a read of a
+/// non-resident layer (`prt_nonresident_device_value`). `image_get_resinfo` and `image_get_lod` fetch none.
+pub fn texel_fetch_tfe(name: Option<&str>, w0: u32) -> bool {
+    (w0 >> 16) & 3 != 0 && !matches!(name, Some("image_get_resinfo" | "image_get_lod"))
+}
+
 /// The op kinds of every image resource of a program, by resource index: from its instructions (`plan.inst_res` names the
 /// image resource each image instruction uses), merged per resource by [`kind_of`].
 pub fn image_uses(insts: &[rdna::Inst], plan: &rdna::analysis::Plan) -> Vec<ImageUses> {
@@ -68,7 +74,7 @@ pub fn image_uses(insts: &[rdna::Inst], plan: &rdna::analysis::Plan) -> Vec<Imag
     for i in insts {
         let Some(&(res, _)) = plan.inst_res.get(&i.pc) else { continue };
         let Some(slot) = out.get_mut(res) else { continue };
-        let kind = kind_of(i.name());
+        let kind = ImageUses { prt_tfe: texel_fetch_tfe(i.name(), i.w0), ..kind_of(i.name()) };
         *slot = slot.merge(kind);
     }
     out

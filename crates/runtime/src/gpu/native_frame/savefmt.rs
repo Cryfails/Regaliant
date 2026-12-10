@@ -1365,8 +1365,8 @@ pub struct FrameMeta {
     /// The image texels written beside the frame (`gimg-<i>.bin`). None: no file.
     pub gimg: Option<GimgMeta>,
     /// Spans `[start, end)` of texture memory that were not mapped when the frame ran and lie inside a partially-resident-texture
-    /// aperture the title set (`sceKernelSetPrtAperture`): non-resident pages. A GPU read of one returns zero; the frame's
-    /// texture readers read them so. (`nonres.<i>.<k>=<start hex> <end hex>`.)
+    /// aperture the title set (`sceKernelSetPrtAperture`): non-resident pages. The value a GPU read of one returns is not defined by the sources
+    /// (`prt_nonresident_value_unproven`); the frame's texture readers fill them with the engine's own zero bytes. (`nonres.<i>.<k>=<start hex> <end hex>`.)
     pub nonres: Vec<(u64, u64)>,
     /// The metadata a target binds and the surface it belongs to (`metab.<i>.<k>=<meta hex> <surface hex> dcc|htile`): what a
     /// question such as "is DCC enabled where this surface is bound as a target" is answered from the save itself.

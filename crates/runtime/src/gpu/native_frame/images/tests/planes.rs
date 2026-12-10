@@ -135,10 +135,6 @@ mod fast_clear {
     use crate::gpu::vk::ctx;
     use ash::vk::Handle;
     use std::collections::HashMap;
-    use std::sync::Mutex;
-
-    /// One device test at a time (the queue is shared).
-    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
     #[derive(Clone, Debug, PartialEq, Eq)]
     enum Ev {
@@ -298,8 +294,8 @@ mod fast_clear {
     }
 
     /// The device, or why not (a machine with none skips these tests).
-    fn device() -> Option<std::sync::MutexGuard<'static, ()>> {
-        let guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    fn device() -> Option<crate::mem::test_state::GroupGuard> {
+        let guard = crate::mem::test_state::DEVICE.lock();
         if let Err(e) = crate::gpu::vk::init() {
             eprintln!("fast-clear order test skipped: no Vulkan device ({e})");
             return None;

@@ -564,6 +564,17 @@ pub trait CmdOps: Send + Sync {
     fn update_buffer(&self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, data: &[u8]);
     fn copy_buffer(&self, cb: vk::CommandBuffer, src: vk::Buffer, dst: vk::Buffer, src_offset: u64, dst_offset: u64, size: u64);
     fn fill_buffer(&self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, size: u64, value: u32);
+    /// Whether the LOD_STATS packet's kernel can run on this device (`lodfeed::ready`: the feedback buffer and the pipeline exist). Asked
+    /// before anything is recorded. By default there is no device behind the recorder: [`lodfeed::name::UNAVAILABLE`].
+    fn lod_ready(&self) -> Result<(), &'static str> {
+        Err(super::lodfeed::name::UNAVAILABLE)
+    }
+    /// Records the LOD_STATS packet's kernel into `cb` (`lodfeed::record`). The device work goes through the recorder's ops, like every
+    /// other command of the batch, so a recorder over a fake device (the tests) never hands its made-up command buffer to the process's
+    /// real device. Cost: the same as `lodfeed::record` (two barriers, a bind, push constants and a 1x1x1 dispatch per packet).
+    fn lod_record(&self, _cb: vk::CommandBuffer, _dst: &BufRef, _plan: &super::lodfeed::PacketPlan, _ring: u64, _detail: u32) -> Result<(), &'static str> {
+        Err(super::lodfeed::name::UNAVAILABLE)
+    }
 }
 
 /// The images in `steps` are now in the layout each step ends in: told to the bindless key table (`layout_ok` of their entries), as
@@ -578,6 +589,14 @@ fn note_steps(steps: &[(vk::Image, vk::ImageAspectFlags, ImgStep)]) {
 pub struct VkOps;
 
 impl CmdOps for VkOps {
+    fn lod_ready(&self) -> Result<(), &'static str> {
+        super::lodfeed::ready()
+    }
+
+    fn lod_record(&self, cb: vk::CommandBuffer, dst: &BufRef, plan: &super::lodfeed::PacketPlan, ring: u64, detail: u32) -> Result<(), &'static str> {
+        super::lodfeed::record(cb, dst, plan, ring, detail)
+    }
+
     fn gpu_stamp(&self, slot: usize, cb: vk::CommandBuffer, end: bool, value: u64) {
         super::gputime::stamp(slot, cb, end, value);
     }
@@ -818,10 +837,10 @@ impl SpineRecorder {
         if dst.offset % 4 != 0 || dst.len != rdna::translate::lodfeed::GAME_BYTES {
             return Err(CP_UNALIGNED);
         }
-        super::lodfeed::ready()?;
+        self.ops.lod_ready()?;
         let cb = self.order_cp()?;
         self.use_buffer(dst, Use::Write, true, crate::heapprobe::KIND_FILL);
-        super::lodfeed::record(cb, &dst, plan, ring, self.slot as u32)
+        self.ops.lod_record(cb, &dst, plan, ring, self.slot as u32)
     }
 
     /// A consumer call (a command the reader hands the engine) begins: the uses the lists hold are a command's that never took its command
@@ -3877,6 +3896,9 @@ mod tests {
         /// The game's memory the device writes into (the window is imported in place), and how many submits it has run.
         mem: Mutex<Option<Arc<SparseHost>>>,
         ran: std::sync::atomic::AtomicUsize,
+        /// Whether the made-up device has the LOD feedback buffer and kernel (`CmdOps::lod_ready`): no test touches the process's real
+        /// device, whatever other tests of the process have started.
+        lod_feed: AtomicBool,
     }
 
     impl Backend for Fake {
@@ -3996,6 +4018,17 @@ mod tests {
         }
         fn fill_buffer(&self, cb: vk::CommandBuffer, _b: vk::Buffer, offset: u64, size: u64, v: u32) {
             self.0.lock().push((cb.as_raw(), format!("fill {offset:#x} {size} {v:#x}")));
+        }
+        fn lod_ready(&self) -> Result<(), &'static str> {
+            if self.1.lod_feed.load(Ordering::SeqCst) {
+                Ok(())
+            } else {
+                Err(super::super::lodfeed::name::UNAVAILABLE)
+            }
+        }
+        fn lod_record(&self, cb: vk::CommandBuffer, _dst: &BufRef, plan: &super::super::lodfeed::PacketPlan, _ring: u64, _detail: u32) -> Result<(), &'static str> {
+            self.0.lock().push((cb.as_raw(), format!("lod_stats write={}", plan.write)));
+            Ok(())
         }
     }
 
@@ -4324,18 +4357,21 @@ mod tests {
         // A handled packet where the engine has no feedback buffer (no device here): named, and the game's range is on the books as not
         // written, so a read of it is refused by name (never a zero). With a device the kernel is recorded for it.
         let c = a + 0x6000;
-        if super::super::lodfeed::ready().is_err() {
-            assert_eq!(r.queue.lod_stats(c, 0x1000, 0x80000), Err(lname::UNAVAILABLE));
-            assert!(r.queue.shared.words.covers(c + 0x40, 8));
-            assert!(!r.queue.recording(), "nothing was recorded for it either");
-        } else {
+        r.fake.lod_feed.store(false, Ordering::SeqCst);
+        assert_eq!(r.queue.lod_stats(c, 0x1000, 0x80000), Err(lname::UNAVAILABLE));
+        assert!(r.queue.shared.words.covers(c + 0x40, 8));
+        assert!(!r.queue.recording(), "nothing was recorded for it either");
+        // With the feedback buffer and kernel (the made-up device has them): the kernel is in the stream, on the command buffer of the batch,
+        // and the packet's own range is the part the kernel writes (no refusal names it, so it is not on the books as unwritten).
+        r.fake.lod_feed.store(true, Ordering::SeqCst);
+        let d = a + 0x10000;
+        match r.queue.lod_stats(d, 0x1000, 0x80000) {
+            Ok(()) => {}
             // (The process's interval is shared by the tests of the process, so the answer is Ok or a name of the lod_stats family.)
-            match r.queue.lod_stats(c, 0x1000, 0x80000) {
-                Ok(()) => {}
-                Err(why) => assert!(why.starts_with("lod_stats_"), "{why}"),
-            }
-            assert!(r.queue.recording(), "the kernel is in the stream");
+            Err(why) => assert!(why.starts_with("lod_stats_"), "{why}"),
         }
+        assert!(r.queue.recording(), "the kernel is in the stream");
+        assert_eq!(r.log.lock().iter().filter(|(_, o)| o.starts_with("lod_stats")).count(), 1, "one kernel for the one packet");
     }
 
     // ---- P1..P7: seven recorded operations, in order, ahead of the label that follows them ----

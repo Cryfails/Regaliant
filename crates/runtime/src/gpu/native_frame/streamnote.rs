@@ -103,7 +103,7 @@ pub struct Cursor {
     lost: bool,
     /// The stamp of each pure copy held at a base: the event number before its bytes were read (`stamp`).
     born: std::collections::HashMap<u64, u64>,
-    /// The pure copies registered with the table (`Freshness::hold`), by base: label-class CPU writes over their granules are
+    /// The pure copies registered with the table (`Freshness::hold_copy`), by base: label-class CPU writes over their granules are
     /// events (`copyfresh_label`). Registered at the first judgement after the copy is made.
     held: std::cell::RefCell<std::collections::HashMap<u64, Held>>,
     /// Reads of the log (a pull that found news).
@@ -194,7 +194,7 @@ impl Cursor {
     /// it is an event (`Host::note_cpu_label`). Idempotent while the ranges are the same: one hash lookup and a compare per call; the
     /// first call registers it. True when a label write the table skipped since its stamp may have touched it: it is stale, never
     /// fresh. A copy of no known extent cannot be held (the named hole `live_copy_freshness_unproven` stays for it).
-    pub fn hold(&self, base: u64, ranges: &[(u64, u64)]) -> bool {
+    pub fn hold_copy(&self, base: u64, ranges: &[(u64, u64)]) -> bool {
         if ranges.iter().all(|r| r.1 == 0) {
             return false;
         }
@@ -205,7 +205,7 @@ impl Cursor {
             }
             self.table.release(h.id);
         }
-        let (id, gap) = self.table.hold(ranges, self.born_of(base), copyfresh::Basis::WritablePages);
+        let (id, gap) = self.table.hold_copy(ranges, self.born_of(base), copyfresh::Basis::WritablePages);
         held.insert(base, Held { id, ranges: ranges.to_vec(), gap });
         gap
     }

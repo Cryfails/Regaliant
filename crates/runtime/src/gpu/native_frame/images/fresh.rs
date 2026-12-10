@@ -33,7 +33,7 @@ impl NativeImages {
             return self.fresh.stamp() != stamp;
         }
         // Held by the table: a label-class CPU write over it is an event; one the table skipped before it was held makes it stale.
-        self.fresh.hold(base, &ranges) || self.fresh.changed_since(&ranges, stamp)
+        self.fresh.hold_copy(base, &ranges) || self.fresh.changed_since(&ranges, stamp)
     }
 
     /// A use of the surface at `base` (the texture path). Held and a pure copy that an event named since its stamp: retired now, and

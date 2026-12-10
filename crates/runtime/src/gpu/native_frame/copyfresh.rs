@@ -372,9 +372,9 @@ impl Freshness {
     }
 
     /// Records a copy made of `ranges` after `stamp` was taken.
-    /// The copy is held: label-class CPU writes over it are events too (`hold` says at once whether one already missed it).
+    /// The copy is held: label-class CPU writes over it are events too (`hold_copy` says at once whether one already missed it).
     pub fn insert_copy(&self, ranges: &[(u64, u64)], stamp: u64, basis: Basis) -> CopyId {
-        self.hold(ranges, stamp, basis).0
+        self.hold_copy(ranges, stamp, basis).0
     }
 
     /// Forgets a copy (it was freed or replaced).

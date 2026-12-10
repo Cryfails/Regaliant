@@ -868,14 +868,14 @@ fn a_label_that_missed_before_a_copy_was_held_makes_that_copy_stale_when_it_coul
     let t = table();
     let s = t.stamp();
     assert!(!t.invalidate_label(b + 0x40, 4, Event::PortWrite), "no copy yet: a miss");
-    let (id, gap) = t.hold(&[(b, 0x1000)], s, Basis::ReadOnlyPages);
+    let (id, gap) = t.hold_copy(&[(b, 0x1000)], s, Basis::ReadOnlyPages);
     assert!(gap);
     assert_eq!(t.reuse(id, RO), Verdict::Rebuild(Cause::Event), "never fresh");
     // A miss over other bytes does not touch it.
     let t = table();
     let s = t.stamp();
     t.invalidate_label(b + 0x2040, 4, Event::PortWrite);
-    let (id, gap) = t.hold(&[(b, 0x1000)], s, Basis::ReadOnlyPages);
+    let (id, gap) = t.hold_copy(&[(b, 0x1000)], s, Basis::ReadOnlyPages);
     assert!(!gap);
     assert_eq!(t.reuse(id, RO), Verdict::Fresh);
     // A miss before the stamp, with an event between, is older than the copy: not a gap. (A miss numbered the same as the stamp is
@@ -883,15 +883,15 @@ fn a_label_that_missed_before_a_copy_was_held_makes_that_copy_stale_when_it_coul
     let t = table();
     t.invalidate_label(b + 0x40, 4, Event::PortWrite);
     t.invalidate(0x1000, 4, Event::PortWrite);
-    let (_, gap) = t.hold(&[(b, 0x1000)], t.stamp(), Basis::ReadOnlyPages);
+    let (_, gap) = t.hold_copy(&[(b, 0x1000)], t.stamp(), Basis::ReadOnlyPages);
     assert!(!gap);
     let t = table();
     t.invalidate_label(b + 0x40, 4, Event::PortWrite);
-    let (_, gap) = t.hold(&[(b, 0x1000)], t.stamp(), Basis::ReadOnlyPages);
+    let (_, gap) = t.hold_copy(&[(b, 0x1000)], t.stamp(), Basis::ReadOnlyPages);
     assert!(gap, "no event separates the miss from the stamp");
     // Once held, a label over it is an event and the copy is judged by the log as any other.
     let t = table();
-    let (id, gap) = t.hold(&[(b, 0x1000)], t.stamp(), Basis::ReadOnlyPages);
+    let (id, gap) = t.hold_copy(&[(b, 0x1000)], t.stamp(), Basis::ReadOnlyPages);
     assert!(!gap);
     assert!(t.invalidate_label(b + 0x40, 4, Event::PortWrite));
     assert_eq!(t.reuse(id, RO), Verdict::Rebuild(Cause::Event));
@@ -906,18 +906,18 @@ fn a_ring_that_dropped_misses_since_a_stamp_makes_a_copy_registered_with_it_stal
         // Distinct words far from the copy: the ring fills and drops its oldest.
         t.invalidate_label(0x7400_0000_0000 + 8 * i, 4, Event::PortWrite);
     }
-    let (_, gap) = t.hold(&[(b, 0x1000)], s, Basis::ReadOnlyPages);
+    let (_, gap) = t.hold_copy(&[(b, 0x1000)], s, Basis::ReadOnlyPages);
     assert!(gap, "the ring cannot say it was not touched");
     // A stamp taken after an event that came after the drops is newer than everything dropped.
     t.invalidate(0x10, 4, Event::PortWrite);
-    let (_, gap) = t.hold(&[(b, 0x1000)], t.stamp(), Basis::ReadOnlyPages);
+    let (_, gap) = t.hold_copy(&[(b, 0x1000)], t.stamp(), Basis::ReadOnlyPages);
     assert!(!gap);
     // The same word written again and again is one slot, not a ring full.
     let t = table();
     for _ in 0..(3 * copyfresh::MISSES_MAX) {
         t.invalidate_label(0x7500_0000_0000, 4, Event::PortWrite);
     }
-    let (_, gap) = t.hold(&[(b, 0x1000)], 0, Basis::ReadOnlyPages);
+    let (_, gap) = t.hold_copy(&[(b, 0x1000)], 0, Basis::ReadOnlyPages);
     assert!(!gap);
     assert_eq!(t.label_counts(), (0, 3 * copyfresh::MISSES_MAX as u64));
 }
@@ -999,8 +999,8 @@ fn a_cursor_holds_its_pure_copy_so_a_label_over_it_is_stale_and_one_elsewhere_is
     c.born_now(b);
     let stamp = c.born_of(b);
     // The first judgement holds it (the registration window is checked there).
-    assert!(!c.hold(b, &ranges));
-    assert!(!c.hold(b, &ranges), "idempotent");
+    assert!(!c.hold_copy(b, &ranges));
+    assert!(!c.hold_copy(b, &ranges), "idempotent");
     assert_eq!(t.held(), 1);
     host.note_cpu_label(b + 0x5000, 4);
     assert!(!c.changed_since(&ranges, stamp), "a fence word elsewhere is no news");
@@ -1009,7 +1009,7 @@ fn a_cursor_holds_its_pure_copy_so_a_label_over_it_is_stale_and_one_elsewhere_is
     // A new copy at the base lets the old registration go; pruning does too.
     c.born_now(b);
     assert_eq!(t.held(), 0);
-    c.hold(b, &ranges);
+    c.hold_copy(b, &ranges);
     assert_eq!(t.held(), 1);
     c.prune(&|_| false);
     assert_eq!(t.held(), 0);
@@ -1017,10 +1017,10 @@ fn a_cursor_holds_its_pure_copy_so_a_label_over_it_is_stale_and_one_elsewhere_is
     let mut c = Cursor::over(t);
     c.born_now(b);
     host.note_cpu_label(b + 0x120, 4);
-    assert!(c.hold(b, &ranges));
+    assert!(c.hold_copy(b, &ranges));
     // Dropping the cursor releases what it held; a copy of no known extent is not held.
     assert_eq!(t.held(), 1);
-    assert!(!c.hold(b + 0x10_0000, &[]));
+    assert!(!c.hold_copy(b + 0x10_0000, &[]));
     drop(c);
     assert_eq!(t.held(), 0);
 }

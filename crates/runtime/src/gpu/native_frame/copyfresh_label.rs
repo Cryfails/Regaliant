@@ -135,7 +135,7 @@ impl Freshness {
     /// Records a held copy of `ranges` made after `stamp` was taken (the stamp is taken BEFORE the first read of guest memory) and
     /// holds its granules, so later label writes over it are events. `gap` is true when a label write the table skipped since the
     /// stamp may have touched `ranges`: the copy is stale and the caller rebuilds it (never reuses it).
-    pub fn hold(&self, ranges: &[(u64, u64)], stamp: u64, basis: Basis) -> (CopyId, bool) {
+    pub fn hold_copy(&self, ranges: &[(u64, u64)], stamp: u64, basis: Basis) -> (CopyId, bool) {
         let mut g = self.lock();
         let gap = g.holds.missed_since(ranges, stamp);
         let id = g.next_id;

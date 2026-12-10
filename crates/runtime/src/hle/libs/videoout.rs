@@ -72,6 +72,8 @@ struct Flip {
     ready: bool,
     /// Unique per reserved flip (0: submitted ready).
     ticket: u64,
+    /// Submitted by the title itself (`sceVideoOutSubmitFlip`: a CPU flip), not by a GPU FLIP packet.
+    cpu: bool,
 }
 
 pub struct Port {
@@ -118,6 +120,15 @@ impl Port {
 
 static PORT: Mutex<Option<Port>> = Mutex::new(None);
 
+mod pace;
+#[cfg(test)]
+mod clock_tests;
+#[cfg(test)]
+mod wall_tests;
+/// Tests that set `PORT` or read `QUEUED_FLIP` hold this, so they do not race each other.
+#[cfg(test)]
+pub(super) static PORT_TEST: Mutex<()> = Mutex::new(());
+
 /// The flips shown lately, for the game's step (`gamestep`): each one's number and the
 /// instant of the vblank it was shown at (the tick's own time on a grid: the display's
 /// vblank or the timer's; the moment itself off the grid).
@@ -130,18 +141,87 @@ pub static PACE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 
 /// The last flip shown: its number and instant, and the time since the flip before it.
 pub fn latest_flip() -> Option<(u64, Instant, Duration)> {
-    let g = FLIP_TIMES.lock();
-    let &(n, at) = g.back()?;
-    let before = g.iter().rev().nth(1).map_or(Duration::ZERO, |&(_, b)| at.saturating_duration_since(b));
-    Some((n, at, before))
+    pace::latest_in(&FLIP_TIMES.lock())
 }
 
 /// When flip `n` was shown (the last 256 flips are kept).
 pub fn flip_time(n: u64) -> Option<Instant> {
-    let g = FLIP_TIMES.lock();
-    let &(last, _) = g.back()?;
-    let back = last.checked_sub(n)? as usize;
-    g.iter().rev().nth(back).filter(|e| e.0 == n).map(|e| e.1)
+    pace::flip_time_in(&FLIP_TIMES.lock(), n)
+}
+
+/// Flips the title submitted itself (`sceVideoOutSubmitFlip`) that showed nothing, by name:
+/// `cpu_flip_blank` (no buffer) and `cpu_flip_not_presented` (a buffer, in a native boot, where
+/// only GPU FLIP packets are presented).
+static CPU_FLIP_BLANK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CPU_FLIP_NOT_PRESENTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// (`cpu_flip_blank`, `cpu_flip_not_presented`) counted so far.
+#[cfg_attr(not(test), allow(dead_code))] // (read by the tests and by status when it asks)
+pub(crate) fn cpu_flip_counts() -> (u64, u64) {
+    (CPU_FLIP_BLANK.load(std::sync::atomic::Ordering::Relaxed), CPU_FLIP_NOT_PRESENTED.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Counts a CPU flip by its name (one relaxed add) and logs the first four of each.
+fn count_cpu_flip(name: &'static str, flip: u64) -> u64 {
+    let counter = if name == "cpu_flip_blank" { &CPU_FLIP_BLANK } else { &CPU_FLIP_NOT_PRESENTED };
+    let n = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n <= 4 {
+        crate::info!("videoout: {name}: flip #{flip} from sceVideoOutSubmitFlip, nothing shown ({n})");
+    }
+    n
+}
+
+/// A shown flip the title submitted itself (a CPU flip) that shows nothing is counted by name:
+/// `native` is asked only for a CPU flip with a buffer. Returns the name (None: a GPU flip, or a
+/// CPU flip the old presenter shows). One bool test per shown GPU flip, one relaxed add per CPU flip.
+fn note_cpu_flip(f: &Flip, count: u64, native: impl FnOnce() -> bool) -> Option<&'static str> {
+    if !f.cpu {
+        return None;
+    }
+    let name = pace::cpu_flip_name(f.index, true, f.index >= 0 && native())?;
+    count_cpu_flip(name, count);
+    Some(name)
+}
+
+/// A native boot's present worker (or the selected native frame) is the only presenter of flips.
+fn native_presents() -> bool {
+    pace::present_stands_down(crate::gpu::native_frame::present::started(), crate::gpu::native_frame::selected())
+}
+
+/// The old core's observation and upscale hooks of the vblank thread run only when the native
+/// frame is not selected (`DS_NATIVE_FRAME=1`): no old-core code runs beside a native frame
+/// (rule `videoout_old_hook_inert`, STAGE 2 rule 4). The `wall_tests` source test lists every
+/// call the thread and the screenshot path make into that code and requires its gate.
+fn old_core_hooks() -> bool {
+    !crate::gpu::native_frame::selected()
+}
+
+/// At each flip, outside the display's lock (the completion thread needs it): the timeline's
+/// flip mark, and the upscalers' retired contexts freed (issue #26).
+fn old_hooks_at_flip(n: u64) {
+    if !old_core_hooks() {
+        return;
+    }
+    crate::gpu::timeline::flipped(n);
+    crate::gpu::upscale::free_retired();
+}
+
+/// The display size a shown flip's buffer set is registered with, for the old capture's watched pixel.
+fn old_hook_display_size(attr: Option<BufferAttr>) {
+    if !old_core_hooks() {
+        return;
+    }
+    if let Some(a) = attr {
+        crate::gpu::capture::note_display_size(a.width, a.height);
+    }
+}
+
+/// The flip shown, for the old presenter's frame watch.
+fn old_hook_shown_flip(n: u64) {
+    if !old_core_hooks() {
+        return;
+    }
+    crate::gpu::vk::framewatch::SHOWN_FLIP.store(n, std::sync::atomic::Ordering::Relaxed);
 }
 static FLIP_CV: Condvar = Condvar::new();
 static VBLANK_CV: Condvar = Condvar::new();
@@ -156,30 +236,19 @@ fn vblank_thread() {
     // a vblank (the title flips at every vblank, `sceVideoOutSetFlipRate(0)`;
     // it may pace or time its frames by them: not for behavior checks).
     let hz = std::env::var("DS_VBLANK_HZ").ok().and_then(|v| v.parse::<f64>().ok()).filter(|h| (30.0..=1000.0).contains(h));
-    let base = match hz {
-        Some(h) => {
-            crate::info!("vblank at {h} Hz (DS_VBLANK_HZ, diagnosis)");
-            Duration::from_nanos((1e9 / h) as u64)
-        }
-        None => Duration::from_nanos(16_683_333), // 59.94 Hz
-    };
+    if let Some(h) = hz {
+        crate::info!("vblank at {h} Hz (DS_VBLANK_HZ, diagnosis)");
+    }
+    let base = pace::base_period(hz);
     // The uncapped frame rate (`tune uncapped`): on the thread's own timer the vblanks come at
     // UNCAPPED_HZ while it is on (an explicit DS_VBLANK_HZ stays the rate).
     // `tune uncapped_hz` (default 1000, clamped 120..=2000): that rate on the thread's own timer,
     // not on the display's grid (flips on 1 ms steps, not the display's 4.17 ms at 240 Hz); 0:
     // UNCAPPED_HZ on the display's grid as before.
-    let own_hz = || crate::gpu::tune::uncapped_hz().clamp(120, 2000);
-    let unc_on = || hz.is_none() && crate::gpu::tune::uncapped();
-    let own_timer = || unc_on() && crate::gpu::tune::uncapped_hz() != 0;
-    let period_now = || {
-        if !unc_on() {
-            base
-        } else if own_timer() {
-            Duration::from_nanos((1e9 / own_hz() as f64) as u64)
-        } else {
-            Duration::from_nanos((1e9 / UNCAPPED_HZ) as u64)
-        }
-    };
+    let own_hz = || pace::own_hz(crate::gpu::tune::uncapped_hz());
+    let unc_on = || pace::uncapped_on(hz, crate::gpu::tune::uncapped());
+    let own_timer = || pace::own_timer(unc_on(), crate::gpu::tune::uncapped_hz());
+    let period_now = || pace::period(base, unc_on(), crate::gpu::tune::uncapped_hz(), UNCAPPED_HZ);
     let mut period = period_now();
     if unc_on() {
         if own_timer() {
@@ -200,7 +269,6 @@ fn vblank_thread() {
     //   own timer.
     // - On the thread's own timer (no window, or no steady second of the display's vblanks
     //   yet; a diagnosis rate): at its ticks, as the title's flip rate and `tune frame_cap` ask.
-    const LOCK_DELAY: Duration = Duration::from_micros(300);
     let mut next = Instant::now() + period;
     // The last flip's own time: its tick's on a grid, its place on the limit's line off it.
     let mut last_flip = Instant::now();
@@ -233,9 +301,9 @@ fn vblank_thread() {
         }
         // The rate changed (`tune uncapped`): the next vblank one new period from now.
         let p_now = period_now();
-        if p_now != period {
+        if let Some(restart) = pace::rate_restart(period, p_now, Instant::now()) {
             period = p_now;
-            next = Instant::now() + period;
+            next = restart;
             if own_timer() {
                 crate::info!("vblank at {} Hz (the frame rate uncapped, own timer)", own_hz());
             } else {
@@ -245,41 +313,27 @@ fn vblank_thread() {
         let uncapped = unc_on();
         let vrr = hz.is_none() && crate::vrr::active();
         // (Uncapped on its own timer: not the display's grid.)
-        let lock = if hz.is_none() && !vrr && !own_timer() { crate::displayclock::lock() } else { None };
-        match lock {
-            Some(s) => {
-                if locked.is_none() {
-                    crate::displayclock::LOCKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    lock_target = 0;
-                }
-                locked = Some(s.period);
-                // (At the start, or behind by two or more: the display's next vblank.)
-                if lock_target == 0 || lock_target + 2 <= s.count {
-                    lock_target = s.count + 1;
-                }
-                let due = s.last + s.period * lock_target.saturating_sub(s.count) as u32;
-                // (`tune tick_lead`: that long before the vblank instead, so the flip made at
-                // the tick can be shown at it; PACING.md "Open" 3.)
-                let lead = crate::gpu::tune::tick_lead();
-                next = if lead == 0 { due + LOCK_DELAY } else { due.checked_sub(Duration::from_micros(lead)).unwrap_or(due) };
-            }
-            None if locked.is_some() => {
-                locked = None;
-                next = Instant::now() + period;
-            }
-            None => {}
+        let lock = if pace::may_lock(hz.is_some(), vrr, own_timer()) { crate::displayclock::lock() } else { None };
+        // (A lock gained counts in `displayclock::LOCKS`; a lock lost falls back to the own timer;
+        // `tune tick_lead`: the tick that long before the display's vblank instead of 300 us
+        // after it, so the flip made at the tick can be shown at it; PACING.md "Open" 3.)
+        if let Some(n) = pace::lock_pass(
+            &mut locked,
+            &mut lock_target,
+            lock,
+            period,
+            crate::gpu::tune::tick_lead,
+            || {
+                crate::displayclock::LOCKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            },
+            Instant::now,
+        ) {
+            next = n;
         }
         let grid = crate::gpu::tune::flip_grid() && !vrr;
         // The frame limit off the grid: the least time between flips (the title's flip rate
         // and `tune frame_cap` count there as on the timer's grid).
-        let limit_gap = |flip_rate: u32| -> Duration {
-            if uncapped {
-                return Duration::ZERO;
-            }
-            let cap = crate::gpu::tune::frame_cap();
-            let own = base * (flip_rate + 1);
-            if cap > 0 { own.max(Duration::from_secs_f64(1.0 / cap as f64)) } else { own }
-        };
+        let limit_gap = |flip_rate: u32| -> Duration { pace::limit_gap(uncapped, base, flip_rate, crate::gpu::tune::frame_cap()) };
         let now = Instant::now();
         if grid {
             if next > now {
@@ -306,25 +360,13 @@ fn vblank_thread() {
         // thread woken a grid step or more late (held up by the presenter) is at a later
         // tick's time: on the display's grid the one whose next vblank shows what is
         // presented now.
-        let tick_at = {
-            let step = locked.unwrap_or(period);
-            let late = now.saturating_duration_since(next) + if locked.is_some() { LOCK_DELAY } else { Duration::ZERO };
-            next + step * (late.as_secs_f64() / step.as_secs_f64()) as u32
-        };
+        let tick_at = pace::tick_at(next, now, locked, period);
         if tick {
             ticked = true;
-            if locked.is_some() {
-                lock_target += 1;
-                // (Recomputed from the display's vblanks at the next pass.)
-                next = now + period;
-            } else {
-                next += period;
-                // Uncapped, a thread held up (the presenter waiting for the display) skips
-                // the vblanks it missed instead of ticking them in a burst.
-                if uncapped && next < now {
-                    next = now + period;
-                }
-            }
+            // (Locked: recomputed from the display's vblanks at the next pass. Uncapped, a
+            // thread held up, the presenter waiting for the display, skips the vblanks it missed
+            // instead of ticking them in a burst.)
+            next = pace::after_tick(locked.is_some(), uncapped, next, now, period, &mut lock_target);
         }
         let mut show: Option<DisplayBuffer> = None;
         let mut flipped = None;
@@ -332,37 +374,20 @@ fn vblank_thread() {
             let mut g = PORT.lock();
             let Some(p) = g.as_mut() else { continue };
             if tick {
-                p.vblanks += 1;
-                p.vblank_time = crate::hle::kernel::time::process_time_us();
-                p.vblank_tsc = unsafe { core::arch::x86_64::_rdtsc() };
+                pace::note_tick(p, crate::hle::kernel::time::process_time_us(), unsafe { core::arch::x86_64::_rdtsc() });
             }
             let cap = crate::gpu::tune::frame_cap();
             // The frame limit in frames a second (None: uncapped): the title's own flip rate
             // (every vblank of its 59.94 Hz, or every second or third), `tune frame_cap` under it.
-            let limit_fps: Option<f64> = (!uncapped).then(|| {
-                let own = 1.0 / (base * (p.flip_rate + 1)).as_secs_f64();
-                if cap > 0 { own.min(cap as f64) } else { own }
-            });
+            let limit_fps = pace::limit_fps(uncapped, base, p.flip_rate, cap);
             // Flips apart in ticks on a grid, and the time between flips the limit asks for.
-            let (interval, pace): (u64, Duration) = match locked {
-                Some(display) if grid => {
-                    let n = crate::displayclock::forced_refreshes().unwrap_or_else(|| limit_fps.map_or(1, |f| crate::displayclock::refreshes_for(1.0 / display.as_secs_f64(), f))) as u64;
-                    (n, display * n as u32)
-                }
-                _ if !grid => (1, limit_gap(p.flip_rate)),
-                _ => {
-                    // The thread's own timer: the title's flip rate in its vblanks, and under
-                    // a frame cap the whole number of them that keeps under it.
-                    let mut interval = p.flip_rate as u64 + 1;
-                    let min_gap = if cap > 0 { Duration::from_secs_f64(1.0 / cap as f64) } else { Duration::ZERO };
-                    if cap > 0 {
-                        interval = interval.max((min_gap.as_secs_f64() / period.as_secs_f64() - 0.01).ceil().max(1.0) as u64);
-                    }
-                    (interval, if uncapped || hz.is_some() { Duration::ZERO } else { period * interval as u32 })
-                }
-            };
+            let (interval, pace_gap): (u64, Duration) = pace::interval_pace(
+                &pace::Pass { base, period, uncapped, diag: hz.is_some(), grid, locked, cap, flip_rate: p.flip_rate },
+                limit_fps,
+                crate::displayclock::forced_refreshes,
+            );
             // (The limit's time to the tenth of a millisecond: a display's measured period wanders.)
-            let kind = (if !grid { 3 } else if locked.is_some() { 2 } else { 1 }, if locked.is_some() && grid { interval as u32 } else { 0 }, (pace.as_micros() as u64 + 50) / 100);
+            let kind = (if !grid { 3 } else if locked.is_some() { 2 } else { 1 }, if locked.is_some() && grid { interval as u32 } else { 0 }, (pace_gap.as_micros() as u64 + 50) / 100);
             if kind != logged || cap != last_cap {
                 logged = kind;
                 last_cap = cap;
@@ -373,47 +398,23 @@ fn vblank_thread() {
                         let rhz = 1.0 / display.as_secs_f64();
                         crate::info!("pacing: the display's grid ({rhz:.3} Hz measured): the title's vblank at each of its vblanks, flips at least {interval} apart ({:.2} frames a second at most; {limit})", rhz / interval as f64);
                     }
-                    (3, _) => crate::info!("pacing: off the grid ({}): a ready frame is shown {}; the title's vblank on its own {:.2} Hz timer", if vrr { "variable refresh" } else { "`tune flip_grid` 0" }, if pace.is_zero() { "at once".to_string() } else { format!("{:.3} ms after the last at the earliest ({limit})", pace.as_secs_f64() * 1e3) }, 1.0 / period.as_secs_f64()),
+                    (3, _) => crate::info!("pacing: off the grid ({}): a ready frame is shown {}; the title's vblank on its own {:.2} Hz timer", if vrr { "variable refresh" } else { "`tune flip_grid` 0" }, if pace_gap.is_zero() { "at once".to_string() } else { format!("{:.3} ms after the last at the earliest ({limit})", pace_gap.as_secs_f64() * 1e3) }, 1.0 / period.as_secs_f64()),
                     _ => crate::info!("pacing: the vblank thread's own {:.2} Hz timer: flips at least {interval} vblank(s) apart ({limit}{})", 1.0 / period.as_secs_f64(), if cap > 0 { format!(", `tune frame_cap` {cap}") } else { String::new() }),
                 }
             }
             // On a grid: at a tick, `interval` ticks after the last flip. Off it: once the
             // limit's time has passed since the last flip's place on the line.
-            let due = if grid { tick && p.vblanks - p.last_flip_vblank >= interval } else { now + Duration::from_micros(50) >= last_flip + pace };
-            if p.pending.front().is_some_and(|f| f.ready) && due {
-                let f = p.pending.pop_front().unwrap();
-                p.current = f.index;
-                p.count += 1;
-                p.flip_arg = f.arg;
-                p.submit_tsc = f.submit_tsc;
-                if tick {
-                    p.process_time = p.vblank_time;
-                    p.tsc = p.vblank_tsc;
-                } else {
-                    p.process_time = crate::hle::kernel::time::process_time_us();
-                    p.tsc = unsafe { core::arch::x86_64::_rdtsc() };
-                }
-                p.last_flip_vblank = p.vblanks;
+            let due = pace::due(grid, tick, p.vblanks, p.last_flip_vblank, interval, now, last_flip, pace_gap);
+            if let Some(f) = pace::show_front(p, due, tick, || (crate::hle::kernel::time::process_time_us(), unsafe { core::arch::x86_64::_rdtsc() })) {
                 // The flip's own time: the tick's on a grid; off it the next place on the
                 // limit's line while the frame is on time (within a millisecond), else now.
-                last_flip = if grid {
-                    tick_at
-                } else if !pace.is_zero() && now.saturating_duration_since(last_flip + pace) < Duration::from_millis(1) {
-                    last_flip + pace
-                } else {
-                    now
-                };
-                {
-                    let mut t = FLIP_TIMES.lock();
-                    t.push_back((p.count, last_flip));
-                    while t.len() > 256 {
-                        t.pop_front();
-                    }
-                }
-                PACE_NS.store(pace.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                last_flip = pace::flip_place(grid, tick_at, now, last_flip, pace_gap);
+                pace::record_flip(&mut FLIP_TIMES.lock(), p.count, last_flip);
+                PACE_NS.store(pace_gap.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                 if p.count <= 3 || p.count % 600 == 0 {
                     crate::info!("flip #{} -> buffer {} (arg {:#x})", p.count, f.index, f.arg);
                 }
+                note_cpu_flip(&f, p.count, native_presents);
                 if f.index >= 0 {
                     show = p.buffers[f.index as usize];
                 }
@@ -430,20 +431,15 @@ fn vblank_thread() {
             }
         }
         if let Some((n, _)) = flipped {
-            crate::gpu::timeline::flipped(n as u64);
-            // (The upscalers' contexts of earlier sizes or of one no longer chosen, issue #26:
-            // outside the display's lock, which the completion thread needs.)
-            crate::gpu::upscale::free_retired();
+            old_hooks_at_flip(n);
         }
         if let Some(b) = show {
             let (n, generation, attr) = PORT.lock().as_ref()
                 .map(|p| (p.count, p.generation, p.sets.get(b.set as usize).copied().flatten()))
                 .unwrap_or((0, 0, None));
-            if let Some(a) = attr {
-                crate::gpu::capture::note_display_size(a.width, a.height);
-            }
+            old_hook_display_size(attr);
             maybe_screenshot(&b, n);
-            crate::gpu::vk::framewatch::SHOWN_FLIP.store(n as u64, std::sync::atomic::Ordering::Relaxed);
+            old_hook_shown_flip(n);
             crate::displayclock::note_present();
             let shown = present_buffer(&b);
             if crate::gpu::flightrec::on() || crate::gpu::flightrec::measurement_on() {
@@ -487,13 +483,19 @@ pub(crate) struct FlipReceipt {
     pub(crate) ticket: Option<u64>,
 }
 
-/// Queues a flip of `index` (-1 = blank). Used by sceVideoOutSubmitFlip and by
-/// GPU flips (sceAgcDcbSetFlip) when the command processor reaches them.
+/// Queues a flip of `index` (-1 = blank) for sceVideoOutSubmitFlip: a CPU flip (the title's own;
+/// GPU flips come by `submit_flip_receipt` or `reserve_flip`).
 pub fn submit_flip(handle: i32, index: i32, arg: i64) -> i32 {
-    submit_flip_receipt(handle, index, arg).map_or_else(|error| error, |_| 0)
+    queue_ready(handle, index, arg, true).map_or_else(|error| error, |_| 0)
 }
 
+/// A GPU flip (a FLIP packet the command processor reached) queued ready.
 pub(crate) fn submit_flip_receipt(handle: i32, index: i32, arg: i64) -> Result<FlipReceipt, i32> {
+    queue_ready(handle, index, arg, false)
+}
+
+/// Queues a flip ready; `cpu`: the title submitted it itself (`sceVideoOutSubmitFlip`).
+fn queue_ready(handle: i32, index: i32, arg: i64, cpu: bool) -> Result<FlipReceipt, i32> {
     port(handle, |p| {
         if index >= 16 || (index >= 0 && p.buffers[index as usize].is_none()) {
             return Err(ERR_INVALID_INDEX);
@@ -501,7 +503,7 @@ pub(crate) fn submit_flip_receipt(handle: i32, index: i32, arg: i64) -> Result<F
         if p.pending.len() >= 16 {
             return Err(ERR_FLIP_QUEUE_FULL);
         }
-        p.pending.push_back(Flip { index, arg, submit_tsc: unsafe { core::arch::x86_64::_rdtsc() }, ready: true, ticket: 0 });
+        p.pending.push_back(Flip { index, arg, submit_tsc: unsafe { core::arch::x86_64::_rdtsc() }, ready: true, ticket: 0, cpu });
         let display_ordinal = p.count as u64 + p.pending.len() as u64;
         QUEUED_FLIP.store(display_ordinal, std::sync::atomic::Ordering::Relaxed);
         note_ready(p);
@@ -531,7 +533,7 @@ pub(crate) fn reserve_flip_receipt(handle: i32, index: i32, arg: i64) -> Result<
             return Err(ERR_FLIP_QUEUE_FULL);
         }
         let ticket = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        p.pending.push_back(Flip { index, arg, submit_tsc: unsafe { core::arch::x86_64::_rdtsc() }, ready: false, ticket });
+        p.pending.push_back(Flip { index, arg, submit_tsc: unsafe { core::arch::x86_64::_rdtsc() }, ready: false, ticket, cpu: false });
         let display_ordinal = p.count as u64 + p.pending.len() as u64;
         QUEUED_FLIP.store(display_ordinal, std::sync::atomic::Ordering::Relaxed);
         if crate::gpu::flightrec::on() {
@@ -643,7 +645,7 @@ fn registered_size(b: &DisplayBuffer) -> Option<(u32, u32)> {
 fn present_buffer(b: &DisplayBuffer) -> bool {
     // Native frame (`DS_NATIVE_FRAME=1`): its present worker shows each flip on the same swapchain; a black frame
     // presented here too would alternate with its clear and share its acquire and present times.
-    if crate::gpu::native_frame::present::started() {
+    if pace::present_stands_down(crate::gpu::native_frame::present::started(), crate::gpu::native_frame::selected()) {
         return false;
     }
     if crate::gpu::vk::try_ctx().is_none() {
@@ -779,7 +781,7 @@ fn maybe_screenshot(b: &DisplayBuffer, flip: u64) {
         r
     };
     if let Some((_, u, v)) = probe {
-        if crate::gpu::vk::try_ctx().is_some() && crate::gpu::exec::enabled() {
+        if old_core_hooks() && crate::gpu::vk::try_ctx().is_some() && crate::gpu::exec::enabled() {
             let lines = crate::gpu::images::with(|im| im.probe_used(u, v));
             crate::info!("probe flip {flip}: {} image(s)\n    {}", lines.len(), lines.join("\n    "));
         }
@@ -810,7 +812,7 @@ fn maybe_screenshot(b: &DisplayBuffer, flip: u64) {
     // flips ~0.5 s per 4K shot (the boss fights' worst frames, 2026-11-01
     // night).
     let read = || -> Result<(Vec<u8>, ash::vk::Format, u32, u32, std::path::PathBuf), String> {
-        if crate::gpu::vk::try_ctx().is_none() || !crate::gpu::exec::enabled() {
+        if !old_core_hooks() || crate::gpu::vk::try_ctx().is_none() || !crate::gpu::exec::enabled() {
             return Err("GPU execution is off (DS_GPU=1 renders frames)".into());
         }
         let (raw, format, w, h) = crate::gpu::images::with(|im| -> Result<(Vec<u8>, ash::vk::Format, u32, u32), String> {
@@ -861,6 +863,7 @@ mod receipt_tests {
 
     #[test]
     fn accepts_exact_ordinals_after_foreign_enqueue_and_full_queue_retry() {
+        let _serial = PORT_TEST.lock();
         struct ResetPort;
         impl Drop for ResetPort {
             fn drop(&mut self) {

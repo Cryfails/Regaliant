@@ -399,7 +399,7 @@ fn pair_tags(
 fn device_variants() -> [(&'static str, DeviceFacts); 2] {
     [
         ("dev_off", DeviceFacts::default()),
-        ("dev_on", DeviceFacts { barycentric: true, bary_gs: true, robust2_null: true, subgroup_partitioned: true, max_push: 128 }),
+        ("dev_on", DeviceFacts { barycentric: true, bary_gs: true, robust2_null: true, subgroup_partitioned: true, max_push: 128, lod: Default::default() }),
     ]
 }
 

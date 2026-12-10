@@ -25,10 +25,13 @@
 //! * the completion thread publishes a batch's CPU effects after the writers it waits on have published theirs.
 
 pub mod device;
+pub mod family;
 pub mod rows;
 pub mod waits;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod shutdown_tests;
 
 use super::effects::{Host, compare};
 use parking_lot::{Condvar, Mutex, MutexGuard};
@@ -92,6 +95,8 @@ pub mod name {
     pub const STOP_NO_DEVICE: &str = "submit_no_device";
     pub const STOP_QUEUE_TABLE_FULL: &str = "submit_queue_table_full";
     pub const STOP_DEVICE_SETUP: &str = "submit_device_setup";
+    /// The process is shutting down: no further vkQueueSubmit2 (an open or closed batch is never submitted).
+    pub const STOP_SHUTDOWN: &str = "shutdown";
     // complete_through refusals.
     pub const REFUSED_NONE: &str = "none";
     pub const REFUSED_READER_STOPPED: &str = "reader_stopped";
@@ -544,9 +549,17 @@ impl Spine {
         self.qs[slot].lock()
     }
 
+    /// The one place every flush and mark pass (and every recording call). Vulkan specification, vkQueueSubmit2 and vkDeviceWaitIdle
+    /// "Host Synchronization" (quoted at `gpu::vk::Ctx::wait_idle`): teardown holds every VkQueue's lock while it waits for idle and
+    /// then destroys the device, so a submit after teardown began would use a queue of a device being destroyed. Once the process is
+    /// shutting down nothing is submitted: the open batch is not closed into a submission and the reader stops by name. Cost: one
+    /// relaxed atomic load per call (per flush, mark or recording call, not per command word).
     fn check(&self, q: &Q) -> Result<(), Stop> {
         if let Some(f) = self.fatal.get() {
             return Err(Stop(f));
+        }
+        if self.host.shutting_down() {
+            return Err(Stop(name::STOP_SHUTDOWN));
         }
         match q.dead {
             Some(d) => Err(Stop(d)),

@@ -949,10 +949,8 @@ mod source_wall;
 #[cfg(test)]
 mod fmtbuf_device_tests;
 #[cfg(test)]
-<<<<<<< HEAD
 mod cp4refuse_tests;
-=======
+#[cfg(test)]
 mod live_window_tests;
 #[cfg(test)]
 mod fixedbuf_tests;
->>>>>>> rperf-m2-int

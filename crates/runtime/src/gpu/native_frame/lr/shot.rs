@@ -16,6 +16,7 @@
 use super::super::livepresent::Ticket;
 use super::super::offscreen::{self, DisplayLayout};
 use super::super::present::{self, FlipSink};
+use crate::gpu::native_frame::hostlife::vk_lost;
 use crate::gpu::vk::ctx;
 use ash::vk as avk;
 use parking_lot::{Condvar, Mutex};
@@ -120,7 +121,7 @@ impl ShotOps for VkShotOps {
                 Some(p) => p,
                 None => {
                     let made = unsafe {
-                        c.device.create_command_pool(&avk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family), None)
+                        c.device.create_command_pool(&avk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family), None).map_err(vk_lost("vkCreateCommandPool"))
                     };
                     match made {
                         Ok(p) => {
@@ -137,7 +138,7 @@ impl ShotOps for VkShotOps {
         };
         let cmd = {
             let _g = self.pool.pool.lock();
-            unsafe { c.device.allocate_command_buffers(&avk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)) }
+            unsafe { c.device.allocate_command_buffers(&avk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).map_err(vk_lost("vkAllocateCommandBuffers")) }
         };
         let cmd = match cmd {
             Ok(v) => v[0],
@@ -146,7 +147,7 @@ impl ShotOps for VkShotOps {
                 return Err(format!("shot cmd: {e}"));
             }
         };
-        let fence = match unsafe { c.device.create_fence(&avk::FenceCreateInfo::default(), None) } {
+        let fence = match unsafe { c.device.create_fence(&avk::FenceCreateInfo::default(), None).map_err(vk_lost("vkCreateFence")) } {
             Ok(f) => f,
             Err(e) => {
                 let _g = self.pool.pool.lock();
@@ -156,14 +157,14 @@ impl ShotOps for VkShotOps {
             }
         };
         let submitted = (|| unsafe {
-            c.device.begin_command_buffer(cmd, &avk::CommandBufferBeginInfo::default().flags(avk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(|e| format!("begin: {e}"))?;
+            c.device.begin_command_buffer(cmd, &avk::CommandBufferBeginInfo::default().flags(avk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(vk_lost("vkBeginCommandBuffer")).map_err(|e| format!("begin: {e}"))?;
             // (The same barrier the present's blit takes: the copy's writes visible, GENERAL kept.)
             super::super::worker::barrier(cmd, image, avk::ImageLayout::GENERAL, avk::ImageLayout::GENERAL);
             let region = avk::BufferImageCopy::default()
                 .image_subresource(avk::ImageSubresourceLayers { aspect_mask: avk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 })
                 .image_extent(avk::Extent3D { width: t.width, height: t.height, depth: 1 });
             c.device.cmd_copy_image_to_buffer(cmd, image, avk::ImageLayout::GENERAL, buf, &[region]);
-            c.device.end_command_buffer(cmd).map_err(|e| format!("end: {e}"))?;
+            c.device.end_command_buffer(cmd).map_err(vk_lost("vkEndCommandBuffer")).map_err(|e| format!("end: {e}"))?;
             c.submit(cmd, &[], &[], fence)
         })();
         if let Err(e) = submitted {
@@ -179,7 +180,7 @@ impl ShotOps for VkShotOps {
         Ok(Box::new(move || {
             let c = ctx();
             let ptr = ptr;
-            let waited = unsafe { c.device.wait_for_fences(&[fence], true, present::FENCE_WAIT.as_nanos() as u64) };
+            let waited = unsafe { c.device.wait_for_fences(&[fence], true, present::FENCE_WAIT.as_nanos() as u64).map_err(vk_lost("vkWaitForFences")) };
             if let Err(e) = waited {
                 // (A buffer the device may still write is kept when the wait failed, and so is its pool.)
                 pool_state.leaked.store(true, Ordering::Relaxed);

@@ -584,6 +584,10 @@ impl Spine {
         if self.fatal.set(n).is_ok() {
             crate::error!("native_frame submit: {what}: {e:?}: NFRAME STOP name={n}");
         }
+        // A PC engine ends the run on a lost device (Vulkan spec, VK_ERROR_DEVICE_LOST); the process flag makes it once (`hostlife`).
+        if e == BackendError::DeviceLost {
+            crate::gpu::native_frame::hostlife::device_lost(what);
+        }
         self.wake_all();
     }
 

@@ -18,6 +18,8 @@
 //! registry (the game's own object registrations, in the HLE port) and the guest's memory through
 //! `Host`.
 
+#[cfg(feature = "loop-watchdog")]
+use crate::gpu::native_frame::hostlife::vk_lost;
 use super::effects::Host;
 use super::bindless::{Key, Purpose};
 use super::guest::{Addr, Guest, Val, Why, covered};
@@ -3917,12 +3919,13 @@ impl Drop for VkGpu {
 /// visible to every later read, synchronization2 `VkMemoryBarrier2` TRANSFER_WRITE to MEMORY_READ, and the fence wait orders the submissions that
 /// follow). Cost: once per `VkGpu`, one small submission and a wait; nothing per frame, per dispatch or per submission after it.
 fn fill_zero_once(buffer: vk::Buffer) -> Result<(), String> {
+    use crate::gpu::native_frame::hostlife::vk_lost;
     let c = crate::gpu::vk::ctx();
     unsafe {
-        let pool = c.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family).flags(vk::CommandPoolCreateFlags::TRANSIENT), None).map_err(|e| e.to_string())?;
+        let pool = c.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family).flags(vk::CommandPoolCreateFlags::TRANSIENT), None).map_err(vk_lost("vkCreateCommandPool")).map_err(|e| e.to_string())?;
         let done = (|| -> Result<(), String> {
-            let cb = c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).map_err(|e| e.to_string())?[0];
-            c.device.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(|e| e.to_string())?;
+            let cb = c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).map_err(vk_lost("vkAllocateCommandBuffers")).map_err(|e| e.to_string())?[0];
+            c.device.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(vk_lost("vkBeginCommandBuffer")).map_err(|e| e.to_string())?;
             let mb = [vk::MemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
                 .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
@@ -3930,9 +3933,9 @@ fn fill_zero_once(buffer: vk::Buffer) -> Result<(), String> {
                 .dst_access_mask(vk::AccessFlags2::MEMORY_READ)];
             c.device.cmd_fill_buffer(cb, buffer, 0, ZERO_PAGE_BYTES, 0);
             c.device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&mb));
-            c.device.end_command_buffer(cb).map_err(|e| e.to_string())?;
-            let fence = c.device.create_fence(&vk::FenceCreateInfo::default(), None).map_err(|e| e.to_string())?;
-            let waited = c.submit(cb, &[], &[], fence).and_then(|()| c.device.wait_for_fences(&[fence], true, 120_000_000_000).map_err(|e| e.to_string()));
+            c.device.end_command_buffer(cb).map_err(vk_lost("vkEndCommandBuffer")).map_err(|e| e.to_string())?;
+            let fence = c.device.create_fence(&vk::FenceCreateInfo::default(), None).map_err(vk_lost("vkCreateFence")).map_err(|e| e.to_string())?;
+            let waited = c.submit(cb, &[], &[], fence).and_then(|()| c.device.wait_for_fences(&[fence], true, 120_000_000_000).map_err(vk_lost("vkWaitForFences")).map_err(|e| e.to_string()));
             c.device.destroy_fence(fence, None);
             waited
         })();
@@ -4063,7 +4066,7 @@ impl CsGpu for VkGpu {
         unsafe {
             let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC;
             let info = vk::BufferCreateInfo::default().size(WATCHDOG_SLOTS * WATCHDOG_SLOT_BYTES).usage(usage);
-            let buffer = c.device.create_buffer(&info, None).map_err(|_| refusal::WATCHDOG_UNAVAILABLE)?;
+            let buffer = c.device.create_buffer(&info, None).map_err(vk_lost("vkCreateBuffer")).map_err(|_| refusal::WATCHDOG_UNAVAILABLE)?;
             let memory = match c.alloc_buffer_mem(c.device.get_buffer_memory_requirements(buffer), vk::MemoryPropertyFlags::DEVICE_LOCAL) {
                 Ok(m) => m,
                 Err(_) => {
@@ -4071,7 +4074,7 @@ impl CsGpu for VkGpu {
                     return Err(refusal::WATCHDOG_UNAVAILABLE);
                 }
             };
-            if c.device.bind_buffer_memory(buffer, memory, 0).is_err() {
+            if c.device.bind_buffer_memory(buffer, memory, 0).map_err(vk_lost("vkBindBufferMemory")).is_err() {
                 c.device.destroy_buffer(buffer, None);
                 c.device.free_memory(memory, None);
                 return Err(refusal::WATCHDOG_UNAVAILABLE);

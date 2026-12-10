@@ -1,3 +1,4 @@
+use crate::gpu::native_frame::hostlife::vk_lost;
 use super::*;
 
 // The row pitch of a linear (SW_MODE 0) 2D T# (a file beside this one; declared here so no other file takes a `mod` line).
@@ -668,7 +669,7 @@ impl NativeImages {
         } else {
             ci
         };
-        let sampler = unsafe { c.device.create_sampler(&ci, None) }.map_err(|e| {
+        let sampler = unsafe { c.device.create_sampler(&ci, None).map_err(vk_lost("vkCreateSampler")) }.map_err(|e| {
             crate::warn!("native images: vkCreateSampler: {e}");
             name::IMAGE_CREATE
         })?;
@@ -686,7 +687,7 @@ impl NativeImages {
     pub(super) fn cube_supported(&mut self, format: vk::Format, usage: vk::ImageUsageFlags, p: &Plan) -> bool {
         let c = ctx();
         let limits = *self.cube_limits.entry((format.as_raw(), usage.as_raw())).or_insert_with(|| {
-            unsafe { c.instance.get_physical_device_image_format_properties(c.pdev, format, vk::ImageType::TYPE_2D, vk::ImageTiling::OPTIMAL, usage, vk::ImageCreateFlags::CUBE_COMPATIBLE) }
+            unsafe { c.instance.get_physical_device_image_format_properties(c.pdev, format, vk::ImageType::TYPE_2D, vk::ImageTiling::OPTIMAL, usage, vk::ImageCreateFlags::CUBE_COMPATIBLE).map_err(vk_lost("vkGetPhysicalDeviceImageFormatProperties")) }
                 .ok()
                 .map(|f| (f.max_extent.width.min(f.max_extent.height), f.max_array_layers, f.max_mip_levels))
         });
@@ -742,7 +743,7 @@ impl NativeImages {
         // level index of the image (the T# MIN_LOD's space too, `view_min_lod`), so the T# value goes in with no BASE_LEVEL shift.
         let mut min_lod = vk::ImageViewMinLodCreateInfoEXT::default().min_lod(key.min_lod as f32 / 256.0);
         let ci = if key.min_lod != 0 { ci.push_next(&mut min_lod) } else { ci };
-        let v = unsafe { ctx().device.create_image_view(&ci, None) }.map_err(|er| {
+        let v = unsafe { ctx().device.create_image_view(&ci, None).map_err(vk_lost("vkCreateImageView")) }.map_err(|er| {
             crate::warn!("native images: vkCreateImageView {key:?}: {er}");
             name::IMAGE_CREATE
         })?;

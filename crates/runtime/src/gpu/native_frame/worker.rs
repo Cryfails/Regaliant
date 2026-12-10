@@ -7,6 +7,7 @@
 //! slots, SIGNALED fences, wait, reset, one-time submit), the all-commands image `barrier`, and the one-queue submit.
 //! Acquire and queue present time come from `vk::present::TIMED`/`present::last_times`.
 
+use crate::gpu::native_frame::hostlife::vk_lost;
 use super::images::SharedPlacer;
 use super::livepresent::{self, Ticket};
 use super::present::{self, Flip, FlipSink, Mailbox, PresentSink, PresentTimes};
@@ -151,16 +152,16 @@ impl Clearer {
         unsafe {
             let pool = c
                 .device
-                .create_command_pool(&avk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family).flags(avk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None)
+                .create_command_pool(&avk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family).flags(avk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None).map_err(vk_lost("vkCreateCommandPool"))
                 .map_err(|e| format!("command pool: {e}"))?;
             let cmds = c
                 .device
-                .allocate_command_buffers(&avk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(SLOTS as u32))
+                .allocate_command_buffers(&avk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(SLOTS as u32)).map_err(vk_lost("vkAllocateCommandBuffers"))
                 .map_err(|e| format!("command buffers: {e}"))?;
             let mut fences = Vec::new();
             for _ in 0..SLOTS {
                 fences.push(
-                    c.device.create_fence(&avk::FenceCreateInfo::default().flags(avk::FenceCreateFlags::SIGNALED), None).map_err(|e| format!("fence: {e}"))?,
+                    c.device.create_fence(&avk::FenceCreateInfo::default().flags(avk::FenceCreateFlags::SIGNALED), None).map_err(vk_lost("vkCreateFence")).map_err(|e| format!("fence: {e}"))?,
                 );
             }
             Ok(Self { pool, cmds, fences, slot: 0, target: None, retired: Vec::new(), presents: 0, last: None })
@@ -193,15 +194,15 @@ impl Clearer {
         let (cmd, fence) = (self.cmds[slot], self.fences[slot]);
         unsafe {
             let fence_t = Instant::now();
-            let waited = c.device.wait_for_fences(&[fence], true, present::FENCE_WAIT.as_nanos() as u64);
+            let waited = c.device.wait_for_fences(&[fence], true, present::FENCE_WAIT.as_nanos() as u64).map_err(vk_lost("vkWaitForFences"));
             super::flipstats::blocked_since(super::flipstats::SITE_PRESENT_FENCE, fence_t);
             if waited.is_err() {
                 return Err(format!("the clear's fence did not signal within {:?}: {waited:?}", present::FENCE_WAIT));
             }
-            c.device.reset_fences(&[fence]).map_err(|e| format!("reset fence: {e}"))?;
-            c.device.reset_command_buffer(cmd, avk::CommandBufferResetFlags::empty()).map_err(|e| format!("reset cmd: {e}"))?;
+            c.device.reset_fences(&[fence]).map_err(vk_lost("vkResetFences")).map_err(|e| format!("reset fence: {e}"))?;
+            c.device.reset_command_buffer(cmd, avk::CommandBufferResetFlags::empty()).map_err(vk_lost("vkResetCommandBuffer")).map_err(|e| format!("reset cmd: {e}"))?;
             c.device
-                .begin_command_buffer(cmd, &avk::CommandBufferBeginInfo::default().flags(avk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))
+                .begin_command_buffer(cmd, &avk::CommandBufferBeginInfo::default().flags(avk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(vk_lost("vkBeginCommandBuffer"))
                 .map_err(|e| format!("begin: {e}"))?;
             // (The clear covers the whole image: the old contents are not kept, so the old layout is UNDEFINED. The
             // barrier's all-commands source also orders this clear after the previous present's blit from the image.)
@@ -210,7 +211,7 @@ impl Clearer {
             let range = avk::ImageSubresourceRange { aspect_mask: avk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
             c.device.cmd_clear_color_image(cmd, image, avk::ImageLayout::TRANSFER_DST_OPTIMAL, &colour, &[range]);
             barrier(cmd, image, avk::ImageLayout::TRANSFER_DST_OPTIMAL, avk::ImageLayout::TRANSFER_SRC_OPTIMAL);
-            c.device.end_command_buffer(cmd).map_err(|e| format!("end: {e}"))?;
+            c.device.end_command_buffer(cmd).map_err(vk_lost("vkEndCommandBuffer")).map_err(|e| format!("end: {e}"))?;
         }
         c.submit(cmd, &[], &[], fence)?;
         let ok = vk::present::present(vk::present::Source::Image {
@@ -258,7 +259,7 @@ impl Clearer {
         unsafe {
             {
                 let q = c.queue.lock();
-                c.device.queue_wait_idle(*q).ok();
+                c.device.queue_wait_idle(*q).map_err(vk_lost("vkQueueWaitIdle")).ok();
             }
             for (t, _) in self.retired.drain(..) {
                 destroy_target(&t);
@@ -292,7 +293,7 @@ fn make_target(w: u32, h: u32) -> Result<Target, String> {
             .samples(avk::SampleCountFlags::TYPE_1)
             .tiling(avk::ImageTiling::OPTIMAL)
             .usage(avk::ImageUsageFlags::TRANSFER_DST | avk::ImageUsageFlags::TRANSFER_SRC);
-        let image = c.device.create_image(&ici, None).map_err(|e| format!("create image {w}x{h}: {e}"))?;
+        let image = c.device.create_image(&ici, None).map_err(vk_lost("vkCreateImage")).map_err(|e| format!("create image {w}x{h}: {e}"))?;
         // Device-local memory from the shared placer: a range of a block, or an allocation of its own where the device requires one.
         let placer = SharedPlacer::default();
         let placed = match placer.place_on(c, image) {
@@ -302,7 +303,7 @@ fn make_target(w: u32, h: u32) -> Result<Target, String> {
                 return Err(e);
             }
         };
-        if let Err(e) = c.device.bind_image_memory(image, placed.memory, placed.offset) {
+        if let Err(e) = c.device.bind_image_memory(image, placed.memory, placed.offset).map_err(vk_lost("vkBindImageMemory")) {
             c.device.destroy_image(image, None);
             placer.release_on(c, image);
             return Err(format!("bind image: {e}"));

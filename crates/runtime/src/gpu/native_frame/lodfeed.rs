@@ -15,6 +15,7 @@
 //! a few comparisons. Per sampler resource of a stage with feedback: one hash lookup (the decode of the S# is made once per distinct S#).
 //! Per packet: one 256-invocation dispatch, two barriers, about 10 KB of traffic.
 
+use super::hostlife::vk_lost;
 use super::issue::seam::BufRef;
 use crate::gpu::desc::Tsharp;
 use ash::vk;
@@ -231,17 +232,17 @@ fn make_feed() -> Result<Feed, &'static str> {
     // The starting state, once, with a command of its own: every level 15, everything else 0. (The draws that count before the first packet
     // find it so; the kernel makes the same state again after each packet.)
     let done = unsafe {
-        let pool = c.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family), None).map_err(|_| name::UNAVAILABLE)?;
+        let pool = c.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family), None).map_err(vk_lost("vkCreateCommandPool")).map_err(|_| name::UNAVAILABLE)?;
         let r = (|| {
-            let cb = c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).map_err(|_| ())?[0];
-            let fence = c.device.create_fence(&vk::FenceCreateInfo::default(), None).map_err(|_| ())?;
+            let cb = c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).map_err(vk_lost("vkAllocateCommandBuffers")).map_err(|_| ())?[0];
+            let fence = c.device.create_fence(&vk::FenceCreateInfo::default(), None).map_err(vk_lost("vkCreateFence")).map_err(|_| ())?;
             let ok = (|| {
-                c.device.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(|_| ())?;
+                c.device.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(vk_lost("vkBeginCommandBuffer")).map_err(|_| ())?;
                 c.device.cmd_fill_buffer(cb, buffer, 0, lf::FEED_BYTES, 0);
                 c.device.cmd_fill_buffer(cb, buffer, 4 * u64::from(lf::FEED_MIPS_AT), 4 * u64::from(lf::FEED_BANKS), lf::NO_MIP);
-                c.device.end_command_buffer(cb).map_err(|_| ())?;
+                c.device.end_command_buffer(cb).map_err(vk_lost("vkEndCommandBuffer")).map_err(|_| ())?;
                 c.submit(cb, &[], &[], fence).map_err(|_| ())?;
-                c.device.wait_for_fences(&[fence], true, 30_000_000_000).map_err(|_| ())
+                c.device.wait_for_fences(&[fence], true, 30_000_000_000).map_err(vk_lost("vkWaitForFences")).map_err(|_| ())
             })();
             c.device.destroy_fence(fence, None);
             ok
@@ -270,7 +271,7 @@ fn pipe() -> Result<&'static Pipe, &'static str> {
         }
         unsafe {
             let ranges = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 4 * lf::KERNEL_PC_DWORDS }];
-            let layout = c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&ranges), None).map_err(|e| format!("lod resolve layout: {e}"))?;
+            let layout = c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&ranges), None).map_err(vk_lost("vkCreatePipelineLayout")).map_err(|e| format!("lod resolve layout: {e}"))?;
             let code = lf::lod_resolve_kernel();
             let module = c.device.work_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None, Site::Exec).map_err(|e| format!("lod resolve module: {e}"))?;
             let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");

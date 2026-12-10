@@ -15,6 +15,7 @@
 //! one lock; a `vkAllocateMemory` only when a new block is needed); per image destroyed, one lock and a free-list join.
 //! Per frame, per draw, per dispatch: nothing (the sites make images when a size changes or a feature is first used).
 
+use crate::gpu::native_frame::hostlife::vk_lost;
 use crate::gpu::native_frame::images::SharedPlacer;
 use ash::vk;
 
@@ -49,7 +50,7 @@ impl ImgMem {
             Source::Placer => SharedPlacer::default().bind_on(c, image).map(|_| ImgMem::Placed),
             Source::OwnAllocation => {
                 let memory = c.alloc(unsafe { c.device.get_image_memory_requirements(image) }, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
-                if let Err(e) = unsafe { c.device.bind_image_memory(image, memory, 0) } {
+                if let Err(e) = unsafe { c.device.bind_image_memory(image, memory, 0).map_err(vk_lost("vkBindImageMemory")) } {
                     unsafe { c.device.free_memory(memory, None) };
                     return Err(e.to_string());
                 }

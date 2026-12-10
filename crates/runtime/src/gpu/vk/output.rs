@@ -12,6 +12,7 @@
 //! image again, after the other frames in flight).
 
 use super::ctx;
+use crate::gpu::native_frame::hostlife::vk_lost;
 use super::present::imgmem::ImgMem;
 use crate::gpu::native_pass::direct::work::{DeviceWork, Site};
 use ash::vk;
@@ -60,18 +61,18 @@ impl OutputPass {
         let d = &c.device;
         unsafe {
             let bindings = [vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE)];
-            let dsl = d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None).map_err(|e| format!("output set layout: {e}"))?;
+            let dsl = d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None).map_err(vk_lost("vkCreateDescriptorSetLayout")).map_err(|e| format!("output set layout: {e}"))?;
             let pcr = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 12 }];
             let dsls = [dsl];
-            let layout = d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&dsls).push_constant_ranges(&pcr), None).map_err(|e| format!("output layout: {e}"))?;
+            let layout = d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&dsls).push_constant_ranges(&pcr), None).map_err(vk_lost("vkCreatePipelineLayout")).map_err(|e| format!("output layout: {e}"))?;
             let code = rdna::kernels::display_output();
             let module = d.work_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None, Site::Sharpen).map_err(|e| format!("output module: {e}"))?;
             let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
             let pipeline = d.work_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)], None, Site::Sharpen).map_err(|(_, e)| format!("output pipeline: {e}"))?[0];
             d.destroy_shader_module(module, None);
             let sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_IMAGE, descriptor_count: 1 }];
-            let pool = d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes), None).map_err(|e| format!("output pool: {e}"))?;
-            let set = d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&dsls)).map_err(|e| format!("output set: {e}"))?[0];
+            let pool = d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes), None).map_err(vk_lost("vkCreateDescriptorPool")).map_err(|e| format!("output pool: {e}"))?;
+            let set = d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&dsls)).map_err(vk_lost("vkAllocateDescriptorSets")).map_err(|e| format!("output set: {e}"))?[0];
             Ok(OutputPass { dsl, layout, pipeline, pool, set, img: None })
         }
     }
@@ -88,7 +89,7 @@ impl OutputPass {
                 .samples(vk::SampleCountFlags::TYPE_1)
                 .tiling(vk::ImageTiling::OPTIMAL)
                 .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::STORAGE);
-            let image = c.device.create_image(&ici, None).map_err(|e| e.to_string())?;
+            let image = c.device.create_image(&ici, None).map_err(vk_lost("vkCreateImage")).map_err(|e| e.to_string())?;
             let mem = match ImgMem::bind(c, image) {
                 Ok(m) => m,
                 Err(e) => {
@@ -97,7 +98,7 @@ impl OutputPass {
                 }
             };
             let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
-            match c.device.create_image_view(&vk::ImageViewCreateInfo::default().image(image).view_type(vk::ImageViewType::TYPE_2D).format(FORMAT).subresource_range(range), None) {
+            match c.device.create_image_view(&vk::ImageViewCreateInfo::default().image(image).view_type(vk::ImageViewType::TYPE_2D).format(FORMAT).subresource_range(range), None).map_err(vk_lost("vkCreateImageView")) {
                 Ok(view) => Ok(Img { image, mem, view }),
                 Err(e) => {
                     c.device.destroy_image(image, None);

@@ -22,6 +22,7 @@
 
 #![allow(dead_code)]
 
+use crate::gpu::native_frame::hostlife::vk_lost;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -734,7 +735,7 @@ pub(in crate::gpu::native_pass) fn device_allocation_limit() -> Option<u32> {
 /// native: not yet checked.
 pub(in crate::gpu::native_pass) fn device_create(ci: &vk::SamplerCreateInfo<'_>) -> Result<vk::Sampler, String> {
     let ctx = crate::gpu::vk::try_ctx().ok_or_else(|| "no device".to_string())?;
-    unsafe { ctx.device.create_sampler(ci, None) }.map_err(|e| format!("sampler: {e}"))
+    unsafe { ctx.device.create_sampler(ci, None).map_err(vk_lost("vkCreateSampler")) }.map_err(|e| format!("sampler: {e}"))
 }
 
 static INSTALLED: OnceLock<SamplerStore> = OnceLock::new();

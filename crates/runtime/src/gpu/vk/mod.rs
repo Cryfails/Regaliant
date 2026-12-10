@@ -11,6 +11,7 @@ pub mod present;
 pub mod sharpen;
 pub mod window;
 
+use crate::gpu::native_frame::hostlife::{lost_code, vk_lost};
 use super::exec::submission_prefix::{C4_CENSUS, C4_IMPORT_NONCOHERENT, C4_IMPORT_TOTAL};
 use super::native_pass::direct::device as direct;
 use crate::gpu::native_frame::images::sparse::SparseOffer;
@@ -1523,7 +1524,7 @@ fn init_inner() -> Result<(), String> {
         let present_queue = (gfx_queues >= 2).then(|| Mutex::new(device.get_device_queue(qf, 1)));
         let timeline = || {
             let mut tci = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
-            device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut tci), None).map_err(|e| format!("timeline semaphore: {e}"))
+            device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut tci), None).map_err(vk_lost("vkCreateSemaphore")).map_err(|e| format!("timeline semaphore: {e}"))
         };
         let compute = match compute_family {
             Some(f) => Some(ComputeQueue { family: f, queue: Mutex::new(device.get_device_queue(f, 0)), batches: timeline()? }),
@@ -1543,7 +1544,7 @@ fn init_inner() -> Result<(), String> {
         }
         let copy = copy_family.and_then(|f| {
             let mut tci = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
-            let copied = device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut tci), None).ok()?;
+            let copied = device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut tci), None).map_err(vk_lost("vkCreateSemaphore")).ok()?;
             Some(CopyQueue { family: f, queue: Mutex::new(device.get_device_queue(f, 0)), copied })
         });
         if let Some(c) = &copy {
@@ -1593,11 +1594,11 @@ fn init_inner() -> Result<(), String> {
         };
         let batches = {
             let mut tci = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
-            device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut tci), None).map_err(|e| format!("batch timeline semaphore: {e}"))?
+            device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut tci), None).map_err(vk_lost("vkCreateSemaphore")).map_err(|e| format!("batch timeline semaphore: {e}"))?
         };
         let cpu_done = {
             let mut tci = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
-            device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut tci), None).map_err(|e| format!("effects timeline semaphore: {e}"))?
+            device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut tci), None).map_err(vk_lost("vkCreateSemaphore")).map_err(|e| format!("effects timeline semaphore: {e}"))?
         };
         let pbin = if pbins { pbin::Fns::load(&instance, pdev, device.handle()) } else { None };
         if pbins {
@@ -2550,7 +2551,7 @@ impl Ctx {
         let ai = vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(ty);
         let ai = if addressed && self.device_addresses { ai.push_next(&mut fl) } else { ai };
         let t0 = std::time::Instant::now();
-        let r = unsafe { self.device.allocate_memory(&ai, None) };
+        let r = unsafe { self.device.allocate_memory(&ai, None).map_err(vk_lost("vkAllocateMemory")) };
         note_alloc("system memory for want of video memory", size, t0);
         match r {
             Ok(m) => Some((m, ty)),
@@ -2570,7 +2571,7 @@ impl Ctx {
         }
         let ai = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty);
         let t0 = std::time::Instant::now();
-        let r = unsafe { self.device.allocate_memory(&ai, None) }.map_err(|e| {
+        let r = unsafe { self.device.allocate_memory(&ai, None).map_err(vk_lost("vkAllocateMemory")) }.map_err(|e| {
             self.note_alloc_fail(ty, req.size);
             format!("vkAllocateMemory({}): {e}", req.size)
         });
@@ -2591,7 +2592,7 @@ impl Ctx {
         let mut fl = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
         let ai = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty).push_next(&mut fl);
         let t0 = std::time::Instant::now();
-        let r = unsafe { self.device.allocate_memory(&ai, None) }.map_err(|e| {
+        let r = unsafe { self.device.allocate_memory(&ai, None).map_err(vk_lost("vkAllocateMemory")) }.map_err(|e| {
             self.note_alloc_fail(ty, req.size);
             format!("vkAllocateMemory({}): {e}", req.size)
         });
@@ -2623,7 +2624,7 @@ impl Ctx {
         }
         unsafe {
             let bi = self.shared(vk::BufferCreateInfo::default().size(size).usage(usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS));
-            let buf = self.device.create_buffer(&bi, None).map_err(|e| format!("vkCreateBuffer: {e}"))?;
+            let buf = self.device.create_buffer(&bi, None).map_err(vk_lost("vkCreateBuffer")).map_err(|e| format!("vkCreateBuffer: {e}"))?;
             let req = self.device.get_buffer_memory_requirements(buf);
             let Some(ty) = self.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL) else {
                 self.device.destroy_buffer(buf, None);
@@ -2635,7 +2636,7 @@ impl Ctx {
             }
             let mut fl = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
             let ai = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty).push_next(&mut fl);
-            let mem = match self.device.allocate_memory(&ai, None) {
+            let mem = match self.device.allocate_memory(&ai, None).map_err(vk_lost("vkAllocateMemory")) {
                 Ok(m) => m,
                 Err(e) => {
                     self.note_alloc_fail(ty, req.size);
@@ -2643,7 +2644,7 @@ impl Ctx {
                     return Err(format!("vkAllocateMemory({}): {e}", req.size));
                 }
             };
-            if let Err(e) = self.device.bind_buffer_memory(buf, mem, 0) {
+            if let Err(e) = self.device.bind_buffer_memory(buf, mem, 0).map_err(vk_lost("vkBindBufferMemory")) {
                 self.device.destroy_buffer(buf, None);
                 self.device.free_memory(mem, None);
                 return Err(format!("bind buffer: {e}"));
@@ -2667,7 +2668,7 @@ impl Ctx {
     pub fn device_buffer(&self, size: u64, usage: vk::BufferUsageFlags) -> Result<(vk::Buffer, vk::DeviceMemory), String> {
         unsafe {
             let bi = self.shared(vk::BufferCreateInfo::default().size(size).usage(self.addressable(usage)));
-            let buf = self.device.create_buffer(&bi, None).map_err(|e| format!("vkCreateBuffer: {e}"))?;
+            let buf = self.device.create_buffer(&bi, None).map_err(vk_lost("vkCreateBuffer")).map_err(|e| format!("vkCreateBuffer: {e}"))?;
             let req = self.device.get_buffer_memory_requirements(buf);
             // (The buffer destroyed when its memory fails: a refused allocation retried by every
             // batch had left one buffer behind each time.)
@@ -2678,7 +2679,7 @@ impl Ctx {
                     return Err(e);
                 }
             };
-            if let Err(e) = self.device.bind_buffer_memory(buf, mem, 0) {
+            if let Err(e) = self.device.bind_buffer_memory(buf, mem, 0).map_err(vk_lost("vkBindBufferMemory")) {
                 self.device.destroy_buffer(buf, None);
                 self.device.free_memory(mem, None);
                 return Err(format!("bind buffer: {e}"));
@@ -2709,13 +2710,13 @@ impl Ctx {
         let ht = vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT;
         unsafe {
             let mut props = vk::MemoryHostPointerPropertiesEXT::default();
-            let r = (ext.fp().get_memory_host_pointer_properties_ext)(self.device.handle(), ht, ptr as *const std::ffi::c_void, &mut props);
+            let r = lost_code((ext.fp().get_memory_host_pointer_properties_ext)(self.device.handle(), ht, ptr as *const std::ffi::c_void, &mut props), "vkGetMemoryHostPointerPropertiesEXT");
             if r != vk::Result::SUCCESS {
                 return Err(format!("vkGetMemoryHostPointerPropertiesEXT: {r}"));
             }
             let mut ebi = vk::ExternalMemoryBufferCreateInfo::default().handle_types(ht);
             let bi = self.shared(vk::BufferCreateInfo::default().size(size).usage(usage)).push_next(&mut ebi);
-            let buf = self.device.create_buffer(&bi, None).map_err(|e| format!("vkCreateBuffer: {e}"))?;
+            let buf = self.device.create_buffer(&bi, None).map_err(vk_lost("vkCreateBuffer")).map_err(|e| format!("vkCreateBuffer: {e}"))?;
             let req = self.device.get_buffer_memory_requirements(buf);
             let bits = req.memory_type_bits & props.memory_type_bits;
             // The choice is the pure rule `import_type::import_memory_type` over the reported types and bits.
@@ -2734,14 +2735,14 @@ impl Ctx {
             let mut fl = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
             let ai = vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(ty).push_next(&mut imp);
             let ai = if self.device_addresses { ai.push_next(&mut fl) } else { ai };
-            let mem = match self.device.allocate_memory(&ai, None) {
+            let mem = match self.device.allocate_memory(&ai, None).map_err(vk_lost("vkAllocateMemory")) {
                 Ok(m) => m,
                 Err(e) => {
                     self.device.destroy_buffer(buf, None);
                     return Err(format!("vkAllocateMemory(import {size:#x}): {e}"));
                 }
             };
-            if let Err(e) = self.device.bind_buffer_memory(buf, mem, 0) {
+            if let Err(e) = self.device.bind_buffer_memory(buf, mem, 0).map_err(vk_lost("vkBindBufferMemory")) {
                 self.device.destroy_buffer(buf, None);
                 self.device.free_memory(mem, None);
                 return Err(format!("bind imported buffer: {e}"));
@@ -2761,7 +2762,7 @@ impl Ctx {
     pub fn bar_buffer(&self, size: u64, usage: vk::BufferUsageFlags) -> Result<(vk::Buffer, vk::DeviceMemory, *mut u8), String> {
         unsafe {
             let bi = self.shared(vk::BufferCreateInfo::default().size(size).usage(self.addressable(usage)));
-            let buf = self.device.create_buffer(&bi, None).map_err(|e| format!("vkCreateBuffer: {e}"))?;
+            let buf = self.device.create_buffer(&bi, None).map_err(vk_lost("vkCreateBuffer")).map_err(|e| format!("vkCreateBuffer: {e}"))?;
             let req = self.device.get_buffer_memory_requirements(buf);
             let want = vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
             let mem = match self.alloc_buffer_mem(req, want) {
@@ -2780,7 +2781,7 @@ impl Ctx {
     /// their video memory the refusal window can refuse these too, at a storm's rate; the review
     /// of 2026-11-21 night).
     unsafe fn bind_map(&self, buf: vk::Buffer, mem: vk::DeviceMemory, size: u64) -> Result<(vk::Buffer, vk::DeviceMemory, *mut u8), String> {
-        let r = unsafe { self.device.bind_buffer_memory(buf, mem, 0) }.map_err(|e| format!("bind buffer: {e}")).and_then(|_| unsafe { self.device.map_memory(mem, 0, size, vk::MemoryMapFlags::empty()) }.map_err(|e| format!("map: {e}")));
+        let r = unsafe { self.device.bind_buffer_memory(buf, mem, 0).map_err(vk_lost("vkBindBufferMemory")) }.map_err(|e| format!("bind buffer: {e}")).and_then(|_| unsafe { self.device.map_memory(mem, 0, size, vk::MemoryMapFlags::empty()).map_err(vk_lost("vkMapMemory")) }.map_err(|e| format!("map: {e}")));
         match r {
             Ok(p) => Ok((buf, mem, p as *mut u8)),
             Err(e) => {
@@ -2797,7 +2798,7 @@ impl Ctx {
     pub fn host_buffer(&self, size: u64, usage: vk::BufferUsageFlags) -> Result<(vk::Buffer, vk::DeviceMemory, *mut u8), String> {
         unsafe {
             let bi = self.shared(vk::BufferCreateInfo::default().size(size).usage(self.addressable(usage)));
-            let buf = self.device.create_buffer(&bi, None).map_err(|e| format!("vkCreateBuffer: {e}"))?;
+            let buf = self.device.create_buffer(&bi, None).map_err(vk_lost("vkCreateBuffer")).map_err(|e| format!("vkCreateBuffer: {e}"))?;
             let req = self.device.get_buffer_memory_requirements(buf);
             // Prefer cached host memory: results are read back by the CPU
             // (buffer write-back), which is very slow from write-combined memory.
@@ -2819,7 +2820,7 @@ impl Ctx {
     pub fn upload_buffer(&self, size: u64, usage: vk::BufferUsageFlags) -> Result<(vk::Buffer, vk::DeviceMemory, *mut u8), String> {
         unsafe {
             let bi = self.shared(vk::BufferCreateInfo::default().size(size).usage(self.addressable(usage)));
-            let buf = self.device.create_buffer(&bi, None).map_err(|e| format!("vkCreateBuffer: {e}"))?;
+            let buf = self.device.create_buffer(&bi, None).map_err(vk_lost("vkCreateBuffer")).map_err(|e| format!("vkCreateBuffer: {e}"))?;
             let req = self.device.get_buffer_memory_requirements(buf);
             let hv = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
             let pick = |not: vk::MemoryPropertyFlags| {
@@ -2838,7 +2839,7 @@ impl Ctx {
                 ai = ai.push_next(&mut fl);
             }
             let t0 = std::time::Instant::now();
-            let mem = match self.device.allocate_memory(&ai, None) {
+            let mem = match self.device.allocate_memory(&ai, None).map_err(vk_lost("vkAllocateMemory")) {
                 Ok(m) => m,
                 Err(e) => {
                     self.device.destroy_buffer(buf, None);
@@ -2874,7 +2875,7 @@ impl Ctx {
     pub fn calibrate(&self) -> Option<(u64, i64)> {
         let cal = self.calibrated.as_ref()?;
         let info = [vk::CalibratedTimestampInfoEXT::default().time_domain(vk::TimeDomainEXT::DEVICE), vk::CalibratedTimestampInfoEXT::default().time_domain(vk::TimeDomainEXT::QUERY_PERFORMANCE_COUNTER)];
-        let (t, _) = unsafe { cal.get_calibrated_timestamps(&info) }.ok()?;
+        let (t, _) = unsafe { cal.get_calibrated_timestamps(&info).map_err(vk_lost("vkGetCalibratedTimestamps")) }.ok()?;
         Some((t[0], t[1] as i64))
     }
 
@@ -2900,7 +2901,7 @@ impl Ctx {
             let q = self.copy.as_ref().ok_or("no copy queue")?.queue.lock();
             let t1 = std::time::Instant::now();
             let si = vk::SubmitInfo2::default().command_buffer_infos(&cbs).wait_semaphore_infos(&ws).signal_semaphore_infos(&ss);
-            let r = unsafe { self.device.queue_submit2(*q, &[si], fence) }.map_err(|e| format!("vkQueueSubmit2: {e}"));
+            let r = unsafe { self.device.queue_submit2(*q, &[si], fence).map_err(vk_lost("vkQueueSubmit2")) }.map_err(|e| format!("vkQueueSubmit2: {e}"));
             drop(q);
             note_submit("vkQueueSubmit2 (copy queue)", t0, t1);
             return r;
@@ -2911,7 +2912,7 @@ impl Ctx {
             let t1 = std::time::Instant::now();
             let si = vk::SubmitInfo2::default().command_buffer_infos(&cbs).wait_semaphore_infos(&ws).signal_semaphore_infos(&ss);
             VK_SUBMITS[1].fetch_add(1, Ordering::Relaxed);
-            let r = unsafe { self.device.queue_submit2(*q, &[si], fence) }.map_err(|e| format!("vkQueueSubmit2 (compute queue): {e}"));
+            let r = unsafe { self.device.queue_submit2(*q, &[si], fence).map_err(vk_lost("vkQueueSubmit2")) }.map_err(|e| format!("vkQueueSubmit2 (compute queue): {e}"));
             drop(q);
             note_submit("vkQueueSubmit2 (compute queue)", t0, t1);
             return r;
@@ -2925,7 +2926,7 @@ impl Ctx {
             waits
                 .iter()
                 .filter_map(|&(s, v, _)| {
-                    let now = unsafe { self.device.get_semaphore_counter_value(s) }.unwrap_or(u64::MAX);
+                    let now = unsafe { self.device.get_semaphore_counter_value(s).map_err(vk_lost("vkGetSemaphoreCounterValue")) }.unwrap_or(u64::MAX);
                     let name = if s == self.cpu_done { "cpu effects" } else if s == self.batches { "main batches" } else if self.compute.as_ref().is_some_and(|c| c.batches == s) { "compute queue" } else { "other" };
                     (now < v).then(|| format!("{name} {v} (at {now})"))
                 })
@@ -2941,7 +2942,7 @@ impl Ctx {
         ss.extend(self.progress_signal(sig_seq));
         let si = vk::SubmitInfo2::default().command_buffer_infos(&cbs).wait_semaphore_infos(&ws).signal_semaphore_infos(&ss);
         VK_SUBMITS[0].fetch_add(1, Ordering::Relaxed);
-        let r = unsafe { self.device.queue_submit2(*q, &[si], fence) }.map_err(|e| format!("vkQueueSubmit2: {e}"));
+        let r = unsafe { self.device.queue_submit2(*q, &[si], fence).map_err(vk_lost("vkQueueSubmit2")) }.map_err(|e| format!("vkQueueSubmit2: {e}"));
         drop(q);
         note_submit("vkQueueSubmit2", t0, t1);
         if log && t0.elapsed().as_micros() >= 2000 {
@@ -3006,7 +3007,7 @@ impl Ctx {
             .collect();
         let infos: Vec<vk::SubmitInfo2> = (0..batches.len()).map(|k| vk::SubmitInfo2::default().command_buffer_infos(&cbs[k]).wait_semaphore_infos(&ws[k]).signal_semaphore_infos(&ss[k])).collect();
         VK_SUBMITS[0].fetch_add(1, Ordering::Relaxed);
-        let r = unsafe { self.device.queue_submit2(*q, &infos, fence) }.map_err(|e| format!("vkQueueSubmit2 ({} batches): {e}", batches.len()));
+        let r = unsafe { self.device.queue_submit2(*q, &infos, fence).map_err(vk_lost("vkQueueSubmit2")) }.map_err(|e| format!("vkQueueSubmit2 ({} batches): {e}", batches.len()));
         drop(q);
         note_submit("vkQueueSubmit2 (batches)", t0, t1);
         r
@@ -3017,7 +3018,7 @@ impl Ctx {
     /// The batch timeline's value now: the highest batch sequence the main
     /// queue has completed (every earlier one of its batches too).
     pub fn batch_value(&self) -> u64 {
-        unsafe { self.device.get_semaphore_counter_value(self.batches) }.unwrap_or(0)
+        unsafe { self.device.get_semaphore_counter_value(self.batches).map_err(vk_lost("vkGetSemaphoreCounterValue")) }.unwrap_or(0)
     }
 
     pub fn wait_batch(&self, seq: u64, timeout_ns: u64) -> bool {
@@ -3028,13 +3029,13 @@ impl Ctx {
     pub fn wait_batch_result(&self, seq: u64, timeout_ns: u64) -> Result<(), vk::Result> {
         let s = [self.batches];
         let v = [seq];
-        unsafe { self.device.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&s).values(&v), timeout_ns) }
+        unsafe { self.device.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&s).values(&v), timeout_ns).map_err(vk_lost("vkWaitSemaphores")) }
     }
 
     /// The compute family's queue's batch timeline now (the highest batch
     /// sequence it completed, every earlier one of its batches too).
     pub fn batch_value_c(&self) -> u64 {
-        self.compute.as_ref().map_or(0, |q| unsafe { self.device.get_semaphore_counter_value(q.batches) }.unwrap_or(0))
+        self.compute.as_ref().map_or(0, |q| unsafe { self.device.get_semaphore_counter_value(q.batches).map_err(vk_lost("vkGetSemaphoreCounterValue")) }.unwrap_or(0))
     }
 
     /// `wait_batch` for a batch on the compute family's queue.
@@ -3047,7 +3048,7 @@ impl Ctx {
         let Some(q) = self.compute.as_ref() else { return Err(vk::Result::ERROR_UNKNOWN) };
         let s = [q.batches];
         let v = [seq];
-        unsafe { self.device.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&s).values(&v), timeout_ns) }
+        unsafe { self.device.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&s).values(&v), timeout_ns).map_err(vk_lost("vkWaitSemaphores")) }
     }
 
     /// `vkDeviceWaitIdle` with every queue held. The Vulkan specification, vkDeviceWaitIdle, "Host Synchronization": "Host access to all
@@ -3063,11 +3064,22 @@ impl Ctx {
         let _present = self.present_queue.as_ref().map(|q| q.lock());
         let _compute = self.compute.as_ref().map(|q| q.queue.lock());
         let _copy = self.copy.as_ref().map(|q| q.queue.lock());
-        unsafe { self.device.device_wait_idle().ok() };
+        unsafe { self.device.device_wait_idle().map_err(vk_lost("vkDeviceWaitIdle")).ok() };
     }
 
     /// Submits command buffers that execute in order (binary semaphores).
     pub fn submit_cmds(&self, cmds: &[vk::CommandBuffer], wait: &[(vk::Semaphore, vk::PipelineStageFlags)], signal: &[vk::Semaphore], fence: vk::Fence) -> Result<(), String> {
+        self.submit_cmds_typed(cmds, wait, signal, fence).map_err(|e| format!("vkQueueSubmit2: {e}"))
+    }
+
+    /// `submit` with the Vulkan result as it came (`Err(vk::Result)`), so a caller decides by the code and not by the text of the
+    /// error (`hostlife::lost`: the text of `ERROR_DEVICE_LOST` never holds its name).
+    pub fn submit_typed(&self, cmd: vk::CommandBuffer, wait: &[(vk::Semaphore, vk::PipelineStageFlags)], signal: &[vk::Semaphore], fence: vk::Fence) -> Result<(), vk::Result> {
+        self.submit_cmds_typed(&[cmd], wait, signal, fence)
+    }
+
+    /// `submit_cmds` with the Vulkan result as it came.
+    pub fn submit_cmds_typed(&self, cmds: &[vk::CommandBuffer], wait: &[(vk::Semaphore, vk::PipelineStageFlags)], signal: &[vk::Semaphore], fence: vk::Fence) -> Result<(), vk::Result> {
         let cbs: Vec<vk::CommandBufferSubmitInfo> = cmds.iter().map(|&c| vk::CommandBufferSubmitInfo::default().command_buffer(c)).collect();
         let ws: Vec<vk::SemaphoreSubmitInfo> = wait.iter().map(|&(s, st)| vk::SemaphoreSubmitInfo::default().semaphore(s).stage_mask(vk::PipelineStageFlags2::from_raw(st.as_raw() as u64))).collect();
         let mut ss: Vec<vk::SemaphoreSubmitInfo> = signal.iter().map(|&s| vk::SemaphoreSubmitInfo::default().semaphore(s).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)).collect();
@@ -3075,6 +3087,6 @@ impl Ctx {
         ss.extend(self.progress_signal(0));
         let si = vk::SubmitInfo2::default().command_buffer_infos(&cbs).wait_semaphore_infos(&ws).signal_semaphore_infos(&ss);
         VK_SUBMITS[0].fetch_add(1, Ordering::Relaxed);
-        unsafe { self.device.queue_submit2(*q, &[si], fence) }.map_err(|e| format!("vkQueueSubmit2: {e}"))
+        unsafe { self.device.queue_submit2(*q, &[si], fence).map_err(vk_lost("vkQueueSubmit2")) }
     }
 }

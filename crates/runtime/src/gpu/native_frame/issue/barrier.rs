@@ -7,6 +7,7 @@
 //! after a use puts an image barrier. Nothing is recorded in a way the later work could see differently from the
 //! walk's order: the walk's order is the order on the card.
 
+use crate::gpu::native_frame::hostlife::vk_lost;
 use super::arena::{RangeSet, Written};
 use super::seam::{BufRef, Recorder, Use};
 use crate::gpu::native_frame::ring::Ring;
@@ -19,6 +20,19 @@ use std::sync::Arc;
 /// The named stop of a device the driver lost (the live path's `submit::name::STOP_DEVICE_LOST`): a loop that never ends
 /// is one, and a default build does not cap loops.
 const DEVICE_LOST: &str = super::super::submit::name::STOP_DEVICE_LOST;
+
+/// The stop name of a failed `vkQueueSubmit2` of `submit_wait` (`c.submit_typed` returns the Vulkan result, not text): a lost
+/// device is reported to `hostlife` (Vulkan spec VK_ERROR_DEVICE_LOST: the logical device is lost, every later call may return it).
+/// The decision is by the code: `ash` formats `ERROR_DEVICE_LOST` as "The logical device has been lost ...", never with its
+/// name, so a match on the formatted error finds nothing.
+pub(crate) fn submit_stop(e: vk::Result, report: impl FnOnce(&str) -> bool) -> &'static str {
+    super::super::hostlife::stop_when_lost(super::super::hostlife::is_lost_code(e), "vkQueueSubmit2 (recorder)", report, DEVICE_LOST, "vk_submit_failed")
+}
+
+/// The stop name of a failed `vkWaitForFences` of `submit_wait`: the same rule for the fence wait.
+pub(crate) fn wait_stop(e: vk::Result, report: impl FnOnce(&str) -> bool) -> &'static str {
+    super::super::hostlife::stop_when_lost(e == vk::Result::ERROR_DEVICE_LOST, "vkWaitForFences (recorder)", report, DEVICE_LOST, "vk_wait_failed")
+}
 
 // ---------------------------------------------------------------------------------------------
 // Hazards (pure)
@@ -407,16 +421,16 @@ impl VkRecorder {
         unsafe {
             let pool = c
                 .device
-                .create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None)
+                .create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None).map_err(vk_lost("vkCreateCommandPool"))
                 .map_err(|e| format!("recorder command pool: {e}"))?;
-            let cmd = match c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)) {
+            let cmd = match c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).map_err(vk_lost("vkAllocateCommandBuffers")) {
                 Ok(v) => v[0],
                 Err(e) => {
                     c.device.destroy_command_pool(pool, None);
                     return Err(format!("recorder command buffer: {e}"));
                 }
             };
-            let fence = match c.device.create_fence(&vk::FenceCreateInfo::default(), None) {
+            let fence = match c.device.create_fence(&vk::FenceCreateInfo::default(), None).map_err(vk_lost("vkCreateFence")) {
                 Ok(f) => f,
                 Err(e) => {
                     c.device.destroy_command_pool(pool, None);
@@ -512,7 +526,7 @@ impl VkRecorder {
         }
         let c = ctx();
         unsafe {
-            c.device.begin_command_buffer(self.cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).expect("vkBeginCommandBuffer");
+            c.device.begin_command_buffer(self.cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(vk_lost("vkBeginCommandBuffer")).expect("vkBeginCommandBuffer");
         }
         self.open = true;
         if let Some(g) = self.gpu.as_mut() {
@@ -577,30 +591,30 @@ impl VkRecorder {
             g.on_end(self.cmd);
         }
         unsafe {
-            if let Err(e) = c.device.end_command_buffer(self.cmd) {
+            if let Err(e) = c.device.end_command_buffer(self.cmd).map_err(vk_lost("vkEndCommandBuffer")) {
                 crate::error!("native issue: vkEndCommandBuffer: {e}");
                 return Err("vk_end_failed");
             }
             self.open = false;
-            if let Err(e) = c.device.reset_fences(&[self.fence]) {
+            if let Err(e) = c.device.reset_fences(&[self.fence]).map_err(vk_lost("vkResetFences")) {
                 crate::error!("native issue: vkResetFences: {e}");
                 return Err("vk_submit_failed");
             }
-            if let Err(e) = c.submit(self.cmd, &[], &[], self.fence) {
-                crate::error!("native issue: submit: {e}");
-                return Err(if e.contains("ERROR_DEVICE_LOST") { DEVICE_LOST } else { "vk_submit_failed" });
+            if let Err(e) = c.submit_typed(self.cmd, &[], &[], self.fence) {
+                crate::error!("native issue: submit: vkQueueSubmit2: {e}");
+                return Err(submit_stop(e, super::super::hostlife::device_lost));
             }
             self.submits += 1;
             self.submitted = true;
-            if let Err(e) = c.device.wait_for_fences(&[self.fence], true, 120_000_000_000) {
+            if let Err(e) = c.device.wait_for_fences(&[self.fence], true, 120_000_000_000).map_err(vk_lost("vkWaitForFences")) {
                 crate::error!("native issue: the frame's work did not finish in 120 s: {e}");
                 // A loop that never ends is the driver's device loss, named as the live path names it.
-                return Err(if e == vk::Result::ERROR_DEVICE_LOST { DEVICE_LOST } else { "vk_wait_failed" });
+                return Err(wait_stop(e, super::super::hostlife::device_lost));
             }
             if let Some(g) = self.gpu.as_mut() {
                 g.after_wait();
             }
-            if let Err(e) = c.device.reset_command_buffer(self.cmd, vk::CommandBufferResetFlags::empty()) {
+            if let Err(e) = c.device.reset_command_buffer(self.cmd, vk::CommandBufferResetFlags::empty()).map_err(vk_lost("vkResetCommandBuffer")) {
                 crate::error!("native issue: vkResetCommandBuffer: {e}");
                 return Err("vk_submit_failed");
             }

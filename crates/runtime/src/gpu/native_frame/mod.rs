@@ -41,6 +41,7 @@ pub mod copyfresh;
 pub mod copyproof;
 pub mod fillproof;
 mod guest;
+pub mod hostlife;
 pub mod imagelife;
 pub mod flipstats;
 pub mod gputime;
@@ -95,13 +96,14 @@ pub use reader::{Flow, Reader};
 // Selector
 // ---------------------------------------------------------------------------------------------
 
-/// `DS_NATIVE_FRAME=1`: the native reader replaces the old command processor (read once).
+/// `DS_NATIVE_FRAME=1`: the native reader replaces the old command processor (read once). A player install's unset value
+/// follows `hostlife::native_wanted` (native by default once the owner's cutover word is given; `DS_NATIVE_FRAME=0` the old core).
 pub fn selected() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = enabled_by(std::env::var("DS_NATIVE_FRAME").ok().as_deref());
+        let on = hostlife::native_wanted(std::env::var("DS_NATIVE_FRAME").ok().as_deref(), hostlife::default_native(crate::gpu::exec::player_install()));
         if on {
-            crate::info!("native_frame: DS_NATIVE_FRAME=1, the native reader replaces the old command processor");
+            crate::info!("native_frame: the native reader replaces the old command processor (DS_NATIVE_FRAME or a player install's default)");
         }
         on
     })
@@ -961,6 +963,8 @@ pub(super) fn worker(q: &'static super::Queue, name: &str) {
 mod tests;
 #[cfg(test)]
 mod compute_tests;
+#[cfg(test)]
+mod hostlife_tests;
 #[cfg(test)]
 mod pm4_min_tests;
 #[cfg(test)]

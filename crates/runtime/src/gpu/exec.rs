@@ -1114,10 +1114,12 @@ pub fn default_on() {
 /// Whether GPU execution is wanted: DS_GPU=1 on, any other value off (diagnosis: the GPU work
 /// only decoded), unset the default (`default_on`).
 fn wanted_on() -> bool {
-    match std::env::var("DS_GPU").ok().as_deref() {
-        Some(v) => v == "1",
-        None => DEFAULT_ON.load(Ordering::Acquire),
-    }
+    super::native_frame::hostlife::gate_by(std::env::var("DS_GPU").ok().as_deref(), player_install())
+}
+
+/// Whether this is a player's install (`default_on` was called): what an unset `DS_GPU` / `DS_NATIVE_FRAME` follow.
+pub(crate) fn player_install() -> bool {
+    DEFAULT_ON.load(Ordering::Acquire)
 }
 
 /// Whether GPU execution is wanted (the startup preload's gate, `gpu::preload`: `enabled` would
@@ -1159,7 +1161,8 @@ pub fn enabled() -> bool {
                 // (Running on without GPU work renders nothing and its quit
                 // panicked: the player is told and the game ends.)
                 crate::error!("gpu: DS_GPU=1 but Vulkan is unavailable: {e}");
-                crate::no_gpu_exit(&format!("Vulkan: {e}"))
+                super::native_frame::hostlife::vk_init_failed(&super::native_frame::hostlife::HostSink, &e.to_string());
+                false
             }
         }
     })

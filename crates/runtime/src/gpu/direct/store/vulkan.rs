@@ -1,5 +1,6 @@
 //! Device-facing A7 operations. All shader creation happens outside recording.
 
+use crate::gpu::native_frame::hostlife::vk_lost;
 use super::{BinaryHeader, Program, PsFacts, MAX_BINARY_BYTES, bindings_hash, words_hash};
 use super::recipe::{self, Recipes};
 use crate::gpu::native_pass::direct::device::Device;
@@ -208,14 +209,14 @@ fn create_layout(c: &runtime_vk::Ctx, program: &Program) -> Result<PreparedObjec
     let set_layout = if bindless {
         vk::DescriptorSetLayout::null()
     } else {
-        unsafe { c.device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().flags(flags).bindings(&bindings), None)? }
+        unsafe { c.device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().flags(flags).bindings(&bindings), None).map_err(vk_lost("vkCreateDescriptorSetLayout"))? }
     };
     let both = [bindless_layout, set_layout];
     let own = [set_layout];
     let info = vk::PipelineLayoutCreateInfo::default()
         .set_layouts(if bindless { &both[..1] } else { &own })
         .push_constant_ranges(if bindless { &crate::gpu::native_frame::bindless::PUSH_RANGE } else { ranges(program.sgpr_pc) });
-    let pipeline_layout = match unsafe { c.device.create_pipeline_layout(&info, None) } {
+    let pipeline_layout = match unsafe { c.device.create_pipeline_layout(&info, None).map_err(vk_lost("vkCreatePipelineLayout")) } {
         Ok(layout) => layout,
         Err(e) => {
             unsafe { c.device.destroy_descriptor_set_layout(set_layout, None) };

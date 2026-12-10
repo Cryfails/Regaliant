@@ -159,6 +159,8 @@ mod pace;
 mod clock_tests;
 #[cfg(test)]
 mod wall_tests;
+#[cfg(test)]
+mod blank_tests;
 /// Tests that set `PORT` or read `QUEUED_FLIP` hold this, so they do not race each other.
 #[cfg(test)]
 pub(super) static PORT_TEST: Mutex<()> = Mutex::new(());
@@ -207,13 +209,20 @@ fn count_cpu_flip(name: &'static str, flip: u64) -> u64 {
 
 /// A shown flip the title submitted itself (a CPU flip) that shows nothing is counted by name:
 /// `native` is asked only for a CPU flip with a buffer. Returns the name (None: a GPU flip, or a
-/// CPU flip the old presenter shows). One bool test per shown GPU flip, one relaxed add per CPU flip.
-fn note_cpu_flip(f: &Flip, count: u64, native: impl FnOnce() -> bool) -> Option<&'static str> {
+/// CPU flip the old presenter shows). A CPU flip with no buffer (index -1) is also named
+/// `Lost::Blank` through `lost` (the native present's `note_lost`), so it counts in the
+/// `NFRAME LIVE` row like every other lost flip; nothing is presented for it (the last picture
+/// stays: Vulkan shows only an image queued for presentation). One bool test per shown GPU flip,
+/// two relaxed adds per CPU blank flip (two per boot).
+fn note_cpu_flip(f: &Flip, count: u64, native: impl FnOnce() -> bool, lost: impl FnOnce(crate::gpu::native_frame::present::Lost)) -> Option<&'static str> {
     if !f.cpu {
         return None;
     }
     let name = pace::cpu_flip_name(f.index, true, f.index >= 0 && native())?;
     count_cpu_flip(name, count);
+    if f.index < 0 {
+        lost(crate::gpu::native_frame::present::Lost::Blank);
+    }
     Some(name)
 }
 
@@ -448,7 +457,7 @@ fn vblank_thread() {
                 if p.count <= 3 || p.count % 600 == 0 {
                     crate::info!("flip #{} -> buffer {} (arg {:#x})", p.count, f.index, f.arg);
                 }
-                note_cpu_flip(&f, p.count, native_presents);
+                note_cpu_flip(&f, p.count, native_presents, crate::gpu::native_frame::present::note_lost);
                 if f.index >= 0 {
                     show = p.buffers[f.index as usize];
                 }

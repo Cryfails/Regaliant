@@ -337,6 +337,9 @@ fn program(bindings: Vec<CsBinding>) -> CsProgram {
         },
         bindings,
         rsrc2: RSRC2,
+        rsrc1: RSRC1_BASELINE,
+        // The program names v0 to v3: the allocation of VGPRS 0 (4 dwords in wave64, the smaller granule) is just enough.
+        vgprs: Ok(rdna::vgprs::Extent { fixed: 4, relative: false }),
         denorm32_left: false,
     }
 }
@@ -423,6 +426,7 @@ fn regs() -> Regs {
         r.set(Space::Sh, REG_NUM_THREAD_X + k, LOCAL[k as usize]);
     }
     r.set(Space::Sh, REG_RSRC2, RSRC2);
+    r.set(Space::Sh, 0x212, RSRC1_BASELINE);
     r.set(Space::Sh, REG_USER_DATA, 0xAAAA);
     r.set(Space::Sh, REG_USER_DATA + 1, 0xBBBB);
     r.set(Space::Sh, REG_USER_DATA + 2, 0xCCCC);
@@ -434,11 +438,11 @@ fn at() -> At {
 }
 
 fn direct_packet(groups: [u32; 3], initiator: u32) -> DispatchPacket {
-    DispatchPacket { groups: Some(groups), indirect: None, initiator, predicated: false }
+    DispatchPacket { groups: Some(groups), indirect: None, initiator: initiator | INITIATOR_COMPUTE_SHADER_EN, predicated: false }
 }
 
 fn indirect_packet() -> DispatchPacket {
-    DispatchPacket { groups: None, indirect: Some(GuestRange { base: BASE, len: 12 }), initiator: 0, predicated: false }
+    DispatchPacket { groups: None, indirect: Some(GuestRange { base: BASE, len: 12 }), initiator: INITIATOR_COMPUTE_SHADER_EN, predicated: false }
 }
 
 const PROG: u64 = 0xABCD_EF01;
@@ -516,6 +520,345 @@ fn cs_unknown_initiator_bits_and_registers_that_differ_from_the_header_refuse_by
     d.predicated = true;
     assert_eq!(c.consumer.dispatch(&at(), &d, PROG, &regs()), Verdict::Skip(refusal::PREDICATION_UNPROVEN));
     assert!(c.recorded.lock().is_empty());
+}
+
+/// The value COMPUTE_PGM_RSRC1 holds at every dispatch of the saved frames, VGPRS aside: FLOAT_MODE 192, DX10_CLAMP 1, MEM_ORDERED 1, the rest 0.
+const RSRC1_BASELINE: u32 = (192 << 12) | (1 << 21) | (1 << 30);
+
+/// A consumer with a program of no bindings, for the rules about registers and bits (rows R11).
+fn plain() -> Parts {
+    consumer(Some(program(vec![])), Box::new(Resolves), 0)
+}
+
+#[test]
+fn cs_every_initiator_bit_is_accepted_or_refused_by_name_one_at_a_time() {
+    // Rows pm4 379 to 392 and sh 186 to 198: COMPUTE_DISPATCH_INITIATOR bit by bit. Mesa gfx103.json and Linux gc_10_3_0_sh_mask.h name
+    // bits 1 to 4, 10 to 14 and (RESERVED) 12 and no source holds a meaning for them; 7 to 9 and 16 to 31 are named by nothing.
+    let known = INITIATOR_USE_THREAD_DIMENSIONS | INITIATOR_W32 | INITIATOR_COMPUTE_SHADER_EN | INITIATOR_ORDER_MODE;
+    assert_eq!(INITIATOR_KNOWN, known);
+    for b in 0..32u32 {
+        let mut c = plain();
+        let mut d = direct_packet([1, 1, 1], 0);
+        d.initiator = INITIATOR_COMPUTE_SHADER_EN | (1 << b);
+        let v = c.consumer.dispatch(&at(), &d, PROG, &regs());
+        if known & (1 << b) != 0 {
+            assert_eq!(v, Verdict::Done, "bit {b}");
+        } else {
+            assert_eq!(v, Verdict::SkipDetail(refusal::INITIATOR_BITS_UNKNOWN, 1 << b), "bit {b}");
+            assert!(c.recorded.lock().is_empty(), "bit {b}");
+        }
+    }
+    // Every undefined bit at once: all of them are the detail.
+    let mut c = plain();
+    let mut d = direct_packet([1, 1, 1], 0);
+    d.initiator = u32::MAX;
+    assert_eq!(c.consumer.dispatch(&at(), &d, PROG, &regs()), Verdict::SkipDetail(refusal::INITIATOR_BITS_UNKNOWN, !known));
+}
+
+#[test]
+fn cs_a_dispatch_with_compute_shader_en_clear_is_refused_by_name_and_with_it_set_runs() {
+    // Row sh 186 (COMPUTE_SHADER_EN): 1 is the dispatch itself, 0 is refused.
+    let mut c = plain();
+    let mut d = direct_packet([1, 1, 1], 0);
+    d.initiator = 0;
+    assert_eq!(c.consumer.dispatch(&at(), &d, PROG, &regs()), Verdict::Skip(refusal::SHADER_EN_CLEAR));
+    d.initiator = INITIATOR_W32 | INITIATOR_ORDER_MODE | INITIATOR_USE_THREAD_DIMENSIONS;
+    assert_eq!(c.consumer.dispatch(&at(), &d, PROG, &regs()), Verdict::Skip(refusal::SHADER_EN_CLEAR));
+    assert!(c.recorded.lock().is_empty());
+    // An undefined bit is named before the enable (the bits are the detail).
+    d.initiator = 1 << 3;
+    assert_eq!(c.consumer.dispatch(&at(), &d, PROG, &regs()), Verdict::SkipDetail(refusal::INITIATOR_BITS_UNKNOWN, 1 << 3));
+    // Where it must change nothing: the initiators of the saved frames, 0x41 and 0x61 and the indirect 0x41.
+    for init in [0x41, 0x61, 0x41 | INITIATOR_W32] {
+        d.initiator = init;
+        assert_eq!(c.consumer.dispatch(&at(), &d, PROG, &regs()), Verdict::Done, "{init:#x}");
+    }
+    assert_eq!(initiator_refusal(0x41), None);
+}
+
+#[test]
+fn cs_num_thread_partial_zero_passes_and_any_other_value_is_refused_partial_group() {
+    // Rows sh 206, 208, 210 (COMPUTE_NUM_THREAD_X/Y/Z.NUM_THREAD_PARTIAL, bits 31:16).
+    for k in 0..3u32 {
+        for partial in [0u32, 1, 0x8000, 0xFFFF] {
+            let mut c = plain();
+            let mut r = regs();
+            r.set(Space::Sh, REG_NUM_THREAD_X + k, LOCAL[k as usize] | (partial << 16));
+            let v = c.consumer.dispatch(&at(), &direct_packet([1, 1, 1], 0), PROG, &r);
+            if partial == 0 {
+                assert_eq!(v, Verdict::Done, "axis {k}");
+            } else {
+                assert_eq!(v, Verdict::Skip(refusal::PARTIAL_GROUP), "axis {k} partial {partial:#x}");
+            }
+        }
+    }
+}
+
+/// `regs()` with one field of `f` set to `value` and the program object's RSRC2 following when the field is in it (a dispatch whose
+/// RSRC2 differs from the object's is refused `cs_regs_differ_header` first).
+fn with_field(f: &Field, value: u32) -> (Parts, Regs) {
+    let mut r = regs();
+    let word = (r.get(f.space, f.index) & !f.mask()) | ((value << f.lo) & f.mask());
+    r.set(f.space, f.index, word);
+    let mut p = program(vec![]);
+    if f.space == Space::Sh && f.index == REG_RSRC2 {
+        p.rsrc2 = word;
+    }
+    (consumer(Some(p), Box::new(Resolves), 0), r)
+}
+
+/// `regs()` with one field of `f` set to `value`; the program's own RSRC1 follows it when `follows` (the dispatch then runs the mode the
+/// program was made for), else stays the saved frames' value.
+fn with_program_field(f: &Field, value: u32, follows: bool) -> (Parts, Regs) {
+    let mut r = regs();
+    let word = (r.get(f.space, f.index) & !f.mask()) | ((value << f.lo) & f.mask());
+    r.set(f.space, f.index, word);
+    let mut p = program(vec![]);
+    if follows {
+        p.rsrc1 = word;
+    }
+    (consumer(Some(p), Box::new(Resolves), 0), r)
+}
+
+#[test]
+fn cs_every_compute_register_field_follows_its_rule() {
+    // Rows sh 211 to 289 and 718 to 768: every field of `FIELDS` with every class of value its rule names, through the consumer.
+    for f in FIELDS {
+        let top = if f.bits >= 32 { u32::MAX } else { (1u32 << f.bits) - 1 };
+        let address = f.address();
+        match f.rule {
+            FieldRule::Undefined => {
+                let (mut c, r) = with_field(f, 0);
+                assert_eq!(c.consumer.dispatch(&at(), &direct_packet([1, 1, 1], 0), PROG, &r), Verdict::Done, "{} = 0", f.name);
+                for v in [1, top, top >> 1, top & 0x5555_5555].into_iter().filter(|v| *v != 0) {
+                    let (mut c, r) = with_field(f, v);
+                    assert_eq!(c.consumer.dispatch(&at(), &direct_packet([1, 1, 1], 0), PROG, &r), Verdict::SkipDetail(refusal::REG_FIELD_UNDEFINED, address), "{} = {v:#x}", f.name);
+                    assert!(c.recorded.lock().is_empty());
+                }
+            }
+            FieldRule::Unmodeled(want) => {
+                let (mut c, r) = with_field(f, want);
+                assert_eq!(c.consumer.dispatch(&at(), &direct_packet([1, 1, 1], 0), PROG, &r), Verdict::Done, "{} = {want}", f.name);
+                for v in [want ^ 1, want ^ top, 0, top].into_iter().filter(|v| *v != want) {
+                    let (mut c, r) = with_field(f, v);
+                    assert_eq!(c.consumer.dispatch(&at(), &direct_packet([1, 1, 1], 0), PROG, &r), Verdict::SkipDetail(refusal::REG_FIELD_UNMODELED, address), "{} = {v:#x}", f.name);
+                    assert!(c.recorded.lock().is_empty());
+                }
+            }
+            FieldRule::Program => {
+                // Rows sh 220, 221, 222, 224: the dispatch's field must equal the program's own. Every value of the field passes when the
+                // program holds it (the translation was made for it) and is refused `float_mode_differs_from_program` by name when
+                // the program holds the saved frames' value and the field differs.
+                let saved = (RSRC1_BASELINE & f.mask()) >> f.lo;
+                for v in 0..=top.min(255) {
+                    let (mut c, r) = with_program_field(f, v, true);
+                    assert_eq!(c.consumer.dispatch(&at(), &direct_packet([1, 1, 1], 0), PROG, &r), Verdict::Done, "{} = {v:#x} in both", f.name);
+                    let (mut c, r) = with_program_field(f, v, false);
+                    let got = c.consumer.dispatch(&at(), &direct_packet([1, 1, 1], 0), PROG, &r);
+                    if v == saved {
+                        assert_eq!(got, Verdict::Done, "{} = {v:#x} saved value", f.name);
+                    } else {
+                        assert_eq!(got, Verdict::SkipDetail(refusal::FLOAT_MODE_DIFFERS, address), "{} = {v:#x}", f.name);
+                        assert!(c.recorded.lock().is_empty());
+                    }
+                }
+            }
+            FieldRule::VgprAlloc => {
+                // Row sh 229: the program fits the allocation (VGPRS + 1) * 4 (wave64) or * 8 (wave32) exactly at its extent and not one below.
+                for wave64 in [true, false] {
+                    let granule = if wave64 { 4 } else { 8 };
+                    for field in 0..=top {
+                        for need in [0, 1, (field + 1) * granule - 1, (field + 1) * granule, (field + 1) * granule + 1, 256] {
+                            let (mut c, r) = with_field(f, field);
+                            let mut p = program(vec![]);
+                            p.rsrc1 = r.get(Space::Sh, REG_RSRC1);
+                            p.vgprs = Ok(rdna::vgprs::Extent { fixed: need, relative: false });
+                            c.consumer.store = Arc::new(OneStore(Some(p)));
+                            let d = direct_packet([1, 1, 1], if wave64 { 0 } else { INITIATOR_W32 });
+                            let got = c.consumer.dispatch(&at(), &d, PROG, &r);
+                            if need <= (field + 1) * granule {
+                                assert_eq!(got, Verdict::Done, "VGPRS {field} wave64={wave64} extent {need}");
+                            } else {
+                                assert_eq!(got, Verdict::SkipDetail(refusal::VGPR_BEYOND_ALLOCATION, address), "VGPRS {field} wave64={wave64} extent {need}");
+                                assert!(c.recorded.lock().is_empty());
+                            }
+                        }
+                    }
+                }
+            }
+            FieldRule::AtMost(max) => {
+                for v in 0..=top {
+                    let (mut c, r) = with_field(f, v);
+                    let got = c.consumer.dispatch(&at(), &direct_packet([1, 1, 1], 0), PROG, &r);
+                    if v <= max {
+                        assert_eq!(got, Verdict::Done, "{} = {v}", f.name);
+                    } else {
+                        assert_eq!(got, Verdict::SkipDetail(refusal::REG_FIELD_UNDEFINED, address), "{} = {v}", f.name);
+                    }
+                }
+            }
+            FieldRule::NoEffect => {
+                // Every value of the field leaves the launch exactly as the zero value does.
+                let mut seen = Vec::new();
+                for v in [0, 1, top, top >> 1, top & 0x5555_5555] {
+                    let (mut c, r) = with_field(f, v);
+                    assert_eq!(c.consumer.dispatch(&at(), &direct_packet([3, 2, 1], 0), PROG, &r), Verdict::Done, "{} = {v:#x}", f.name);
+                    let rec = c.recorded.lock();
+                    assert_eq!(rec.len(), 1);
+                    seen.push(format!("{:?}", rec[0]));
+                }
+                assert!(seen.windows(2).all(|w| w[0] == w[1]), "{}: {seen:?}", f.name);
+            }
+            FieldRule::Acted | FieldRule::Open => {}
+        }
+    }
+}
+
+#[test]
+fn cs_a_program_the_vgpr_pass_could_not_size_is_refused_by_the_passs_name_and_a_relative_one_is_bounded_by_the_allocation() {
+    // Row sh 229 and gap-0007: an M0-relative program (`Extent::relative`) passes on its explicit base registers, as any program does,
+    // and its reach past them is the allocation's; a program the pass could not size is refused by the pass's own name.
+    let run = |vgprs: Result<rdna::vgprs::Extent, &'static str>, field: u32| {
+        let mut p = program(vec![]);
+        p.vgprs = vgprs;
+        let mut r = regs();
+        r.set(Space::Sh, REG_RSRC1, RSRC1_BASELINE | field);
+        p.rsrc1 = r.get(Space::Sh, REG_RSRC1);
+        let mut c = consumer(Some(p), Box::new(Resolves), 0);
+        c.consumer.dispatch(&at(), &direct_packet([1, 1, 1], 0), PROG, &r)
+    };
+    let relative = |fixed| Ok(rdna::vgprs::Extent { fixed, relative: true });
+    assert_eq!(run(relative(8), 1), Verdict::Done, "bases v0..v7 inside (1 + 1) * 4 = 8");
+    assert_eq!(run(relative(9), 1), Verdict::SkipDetail(refusal::VGPR_BEYOND_ALLOCATION, 0xB848), "a base v8 is outside 8");
+    for name in ["vgpr_unknown_opcode", "vgpr_decode_failed", "vgpr_operand_past_v255", "vgpr_width_unlisted"] {
+        assert_eq!(run(Err(name), 63), Verdict::SkipDetail(name, 0xB848), "{name}");
+    }
+}
+
+#[test]
+fn cs_a_relative_program_runs_only_under_the_allocation_it_was_translated_for() {
+    // Row sh 229: the translation of an M0-relative access range checks the index against the allocation of the program's own header
+    // (`Spec::vgprs`), so the VGPRS in force must be that one; a program without such an access does not read its allocation, so any
+    // VGPRS that holds its registers passes (the fit rule above).
+    let run = |relative: bool, header: u32, in_force: u32| {
+        let mut p = program(vec![]);
+        p.vgprs = Ok(rdna::vgprs::Extent { fixed: 4, relative });
+        p.rsrc1 = RSRC1_BASELINE | header;
+        let mut r = regs();
+        r.set(Space::Sh, REG_RSRC1, RSRC1_BASELINE | in_force);
+        let mut c = consumer(Some(p), Box::new(Resolves), 0);
+        let verdict = c.consumer.dispatch(&at(), &direct_packet([1, 1, 1], 0), PROG, &r);
+        (verdict, c.recorded.lock().len())
+    };
+    for header in [0, 1, 7, 63] {
+        for in_force in [0, 1, 7, 63] {
+            let (verdict, recorded) = run(true, header, in_force);
+            if header == in_force {
+                assert_eq!((verdict, recorded), (Verdict::Done, 1), "header {header} in force {in_force}");
+            } else {
+                assert_eq!((verdict, recorded), (Verdict::SkipDetail(refusal::VGPR_ALLOCATION_DIFFERS, 0xB848), 0), "header {header} in force {in_force}");
+            }
+            // The control: the same dispatch of a program with no relative access is not asked for the same allocation.
+            assert_eq!(run(false, header, in_force), (Verdict::Done, 1), "plain: header {header} in force {in_force}");
+        }
+    }
+}
+
+#[test]
+fn cs_the_compute_register_table_names_each_row_once_and_the_baseline_passes() {
+    // Where it must change nothing: the registers of the saved frames (RSRC1 baseline, every other field 0) pass, with the rows' fields
+    // all named once. The row ids are the coverage list's notes [sh-NNNN].
+    let mut rows: Vec<&str> = FIELDS.iter().map(|f| f.row).collect();
+    rows.sort_unstable();
+    rows.dedup();
+    // 101 fields; USER_ACCUM_0 to _3 share one row (sh-0275).
+    assert_eq!(FIELDS.len(), 101);
+    assert_eq!(rows.len(), 98);
+    let p = program(vec![]);
+    assert_eq!(registers_refusal(&regs(), &p, true), None);
+    let mut r = Regs::new();
+    r.set(Space::Sh, REG_RSRC2, RSRC2);
+    assert_eq!(registers_refusal(&r, &p, true), Some((refusal::FLOAT_MODE_DIFFERS, 0xB848)), "an RSRC1 of 0 differs from the program's own mode");
+    // Only MEM_ORDERED (bit 30, not a float field: still the saved frames' value) is left of the saved frames' mode: its own refusal.
+    let mut r = regs();
+    r.set(Space::Sh, REG_RSRC1, RSRC1_BASELINE & !(1 << 30));
+    let mut q = program(vec![]);
+    q.rsrc1 = RSRC1_BASELINE & !(1 << 30);
+    assert_eq!(registers_refusal(&r, &q, true), Some((refusal::REG_FIELD_UNMODELED, 0xB848)));
+    // Two fields wrong at once: the first in table order is the detail.
+    let mut r = regs();
+    r.set(Space::Sh, 0x20A, 1);
+    r.set(Space::Sh, 0x22E, 1 << 31);
+    assert_eq!(registers_refusal(&r, &p, true), Some((refusal::REG_FIELD_UNDEFINED, 0xB828)));
+    // The register words of a GDS field, set in the UCONFIG space, are never looked at.
+    let mut r = regs();
+    for f in FIELDS.iter().filter(|f| f.space == Space::Uc) {
+        r.set(Space::Uc, f.index, u32::MAX);
+    }
+    assert_eq!(registers_refusal(&r, &p, true), None);
+}
+
+#[test]
+fn cs_user_sgpr_count_zero_to_sixteen_is_read_and_above_sixteen_is_refused() {
+    // Row sh 241 (COMPUTE_PGM_RSRC2.USER_SGPR, bits 5:1): the count of user-data dwords the launch hands the program.
+    let f = FIELDS.iter().find(|f| f.row == "sh-0241").unwrap();
+    for n in 0..=31u32 {
+        let (mut c, r) = with_field(f, n);
+        let v = c.consumer.dispatch(&at(), &direct_packet([1, 1, 1], 0), PROG, &r);
+        if n <= MAX_USER_SGPRS {
+            assert_eq!(v, Verdict::Done, "{n}");
+            assert_eq!(c.recorded.lock()[0].2.len(), n as usize, "{n}");
+        } else {
+            assert_eq!(v, Verdict::Skip(refusal::USER_SGPR_OVER_16), "{n}");
+        }
+    }
+}
+
+#[test]
+fn cs_tidig_comp_cnt_zero_one_two_seed_one_two_three_axes_and_three_is_refused() {
+    // Row sh 239 (COMPUTE_PGM_RSRC2.TIDIG_COMP_CNT, bits 12:11): RDNA2 ISA 3.12.2 and the LLVM table name 0, 1 and 2 only.
+    let tid = |c: u32| {
+        let mut r = regs();
+        r.set(Space::Sh, REG_RSRC2, RSRC2 | (c << 11));
+        tid_seeds(&r).tid_max
+    };
+    assert_eq!(tid(0), [Some(63), None, None]);
+    assert_eq!(tid(1), [Some(63), Some(0), None]);
+    assert_eq!(tid(2), [Some(63), Some(0), Some(0)]);
+    // 3 is not defined: the launch is refused before the analysis could claim only X.
+    let f = FIELDS.iter().find(|f| f.row == "sh-0239").unwrap();
+    let (mut c, r) = with_field(f, 3);
+    assert_eq!(c.consumer.dispatch(&at(), &direct_packet([1, 1, 1], 0), PROG, &r), Verdict::SkipDetail(refusal::REG_FIELD_UNDEFINED, 0xB84C));
+    for v in 0..=2 {
+        let (mut c, r) = with_field(f, v);
+        assert_eq!(c.consumer.dispatch(&at(), &direct_packet([1, 1, 1], 0), PROG, &r), Verdict::Done, "{v}");
+    }
+}
+
+#[test]
+fn cs_a_t_sharp_type_that_names_no_image_dimension_is_refused_image_type_unknown() {
+    // Row proof 81: word 3 bits 31:28 (RDNA2 ISA T# TYPE): 8 to 15 name a dimension (`ImageDim::from_type`), 0 to 7 name none.
+    for ty in 0..16u32 {
+        let t = crate::gpu::desc::Tsharp::decode(&[0, 0, 0, ty << 28, 0, 0, 0, 0]);
+        let got = image_spec(&t);
+        if ty >= 8 {
+            assert!(got.is_ok(), "type {ty}");
+        } else {
+            assert_eq!(got, Err(refusal::IMAGE_TYPE_UNKNOWN), "type {ty}");
+        }
+    }
+}
+
+#[test]
+fn cs_a_pointer_with_bits_63_to_48_set_is_refused_and_one_below_them_is_taken_as_it_is() {
+    // Row proof 139: the RDNA2 ISA defines no address for an `s_load` base with bits 63:48 set (`Guest::ptr_addr`).
+    use super::guest::pointer_address;
+    assert_eq!(pointer_address(0x0000_FFFF_FFFF_FFFF).map_err(|w| w.verdict), Ok(0x0000_FFFF_FFFF_FFFF));
+    assert_eq!(pointer_address(0).map_err(|w| w.verdict), Ok(0));
+    for v in [1u64 << 48, 0x8000_0000_0000_0000, u64::MAX] {
+        let e = pointer_address(v).unwrap_err();
+        assert_eq!((e.verdict, e.addr), (refusal::POINTER_HIGH_BITS, Some(v)));
+    }
 }
 
 #[test]
@@ -1402,7 +1745,9 @@ mod seam_consumer {
         t.ring = 0x9000;
         assert_eq!(t.dispatch(&direct_packet([4, 3, 1], 0), p, &regs_for(READER_AT, TABLE)), Verdict::Done);
         assert_eq!(t.gpu.lock().runs[0].1, Launch::Direct([4, 3, 1]));
-        let indirect = DispatchPacket { groups: None, indirect: Some(GuestRange { base: ARGS, len: 12 }), initiator: 0, predicated: false };
+        // COMPUTE_SHADER_EN is set: a dispatch with it clear is refused first (`compute_shader_en_clear`, `initiator_refusal`, Mesa gfx103.json names the bit only),
+        // and this row is about the start offset.
+        let indirect = DispatchPacket { groups: None, indirect: Some(GuestRange { base: ARGS, len: 12 }), initiator: INITIATOR_COMPUTE_SHADER_EN, predicated: false };
         let mut r = regs_for(READER_AT, TABLE);
         r.set(Space::Sh, REG_START_X, 2);
         assert_eq!(t.dispatch(&indirect, p, &r), Verdict::Skip(refusal::INDIRECT_DISPATCH_START_OFFSET));
@@ -1414,7 +1759,7 @@ mod seam_consumer {
         let mut t = rig(vec![]);
         t.ring = 0x9000;
         let p = hash_of(&READER);
-        let indirect = DispatchPacket { groups: None, indirect: Some(GuestRange { base: ARGS, len: 12 }), initiator: 0, predicated: false };
+        let indirect = DispatchPacket { groups: None, indirect: Some(GuestRange { base: ARGS, len: 12 }), initiator: INITIATOR_COMPUTE_SHADER_EN, predicated: false };
         assert_eq!(t.dispatch(&indirect, p, &regs_for(READER_AT, TABLE)), Verdict::Done);
         // The arguments are declared as an indirect read; the launch is from the ring (the fake's buffer 51), where the args job
         // writes them: the job names the arena place by its device address, 12-byte records, no thread dimensions.
@@ -1425,7 +1770,7 @@ mod seam_consumer {
         assert_eq!((a.form, a.count, a.flags, a.src_stride, a.dst_stride, a.guest, a.limits), (rdna::kernels::ARGS_FORM_DISPATCH, 1, 0, 12, 12, ARGS, [65535; 3]));
         assert_eq!((job.block.0, job.block.1), (vk::Buffer::from_raw(51), 0));
         // Thread dimensions: the job turns them into groups (the program's local size is the divisor); no CPU read of the words.
-        let d = DispatchPacket { initiator: INITIATOR_USE_THREAD_DIMENSIONS, ..indirect };
+        let d = DispatchPacket { initiator: INITIATOR_USE_THREAD_DIMENSIONS | INITIATOR_COMPUTE_SHADER_EN, ..indirect };
         assert_eq!(t.dispatch(&d, p, &regs_for(READER_AT, TABLE)), Verdict::Done);
         assert_eq!(t.gpu.lock().runs[1].1, Launch::Indirect { buffer: vk::Buffer::from_raw(51), offset: 16 });
         let flags: Vec<u32> = t.gpu.lock().resolved.iter().flatten().filter_map(|j| j.args.as_ref().map(|a| a.flags)).collect();
@@ -1440,7 +1785,7 @@ mod seam_consumer {
 
     #[test]
     fn indirect_arguments_in_a_save_hole_are_refused_and_a_shaders_write_is_launched_by_the_device() {
-        let indirect = DispatchPacket { groups: None, indirect: Some(GuestRange { base: ARGS, len: 12 }), initiator: INITIATOR_USE_THREAD_DIMENSIONS, predicated: false };
+        let indirect = DispatchPacket { groups: None, indirect: Some(GuestRange { base: ARGS, len: 12 }), initiator: INITIATOR_USE_THREAD_DIMENSIONS | INITIATOR_COMPUTE_SHADER_EN, predicated: false };
         let p = hash_of(&READER);
         // A save hole: named by its kind, nothing recorded.
         let mut t = rig(vec![(GuestRange { base: ARGS + 4, len: 4 }, "cpu_write_during_frame".into())]);
@@ -1476,6 +1821,26 @@ mod seam_consumer {
         assert_eq!(t.dispatch(&d, p, &regs_for(READER_AT, TABLE)), Verdict::Skip(refusal::PREDICATION_UNPROVEN));
         assert_eq!(t.dispatch(&direct_packet([1, 1, 1], 1 << 20), p, &regs_for(READER_AT, TABLE)), Verdict::SkipDetail(refusal::INITIATOR_BITS_UNKNOWN, 1 << 20));
         assert_eq!(t.holes.0.len(), 2);
+    }
+
+    #[test]
+    fn the_enable_bit_and_the_register_field_rules_refuse_through_the_walks_consumer_too() {
+        // Rows sh 186, sh 211 to 289 (R11): the same rules as the plain consumer, with their detail, and the saved frames' registers pass.
+        let mut t = rig(vec![]);
+        let p = hash_of(&READER);
+        let mut d = direct_packet([1, 1, 1], 0);
+        d.initiator = 0;
+        assert_eq!(t.dispatch(&d, p, &regs_for(READER_AT, TABLE)), Verdict::Skip(refusal::SHADER_EN_CLEAR));
+        let mut r = regs_for(READER_AT, TABLE);
+        r.set(Space::Sh, 0x212, 0);
+        assert_eq!(t.dispatch(&direct_packet([1, 1, 1], 0), p, &r), Verdict::SkipDetail(refusal::FLOAT_MODE_DIFFERS, 0xB848));
+        let mut r = regs_for(READER_AT, TABLE);
+        r.set(Space::Sh, 0x20A, 1);
+        assert_eq!(t.dispatch(&direct_packet([1, 1, 1], 0), p, &r), Verdict::SkipDetail(refusal::REG_FIELD_UNDEFINED, 0xB828));
+        assert_eq!(t.holes.0.len(), 3);
+        assert!(t.gpu.lock().runs.is_empty());
+        // Where it must change nothing: the registers of the saved frames run as before.
+        assert_eq!(t.dispatch(&direct_packet([1, 1, 1], 0), p, &regs_for(READER_AT, TABLE)), Verdict::Done);
     }
 
     /// image_load v[4:7], v[0:2], s[0:7] dmask 0xf dim 2D; buffer_store_dwordx4 v[4:7], v0, s[8:11] idxen; s_endpgm.
@@ -2702,7 +3067,7 @@ mod seam_consumer {
 
     #[test]
     fn indirect_arguments_a_skipped_command_may_have_written_refuse_the_dispatch() {
-        let indirect = DispatchPacket { groups: None, indirect: Some(GuestRange { base: ARGS, len: 12 }), initiator: 0, predicated: false };
+        let indirect = DispatchPacket { groups: None, indirect: Some(GuestRange { base: ARGS, len: 12 }), initiator: INITIATOR_COMPUTE_SHADER_EN, predicated: false };
         let mut t = rig(vec![]);
         t.unrun.note(GuestRange { base: ARGS + 8, len: 4 });
         assert_eq!(t.dispatch(&indirect, hash_of(&READER), &regs_for(READER_AT, TABLE)), Verdict::SkipDetail(refusal::INDIRECT_ARGS_UNRUN_WRITER, 0));
@@ -2761,4 +3126,6 @@ mod seam_consumer {
         assert_eq!(mip_block_row(&words, &views, binding, &mut |_, _| Ok(Slot { binding: binding + 1, index: 1 })), Err(crate::gpu::native_frame::bindless::BINDING_DIFFERS));
         assert_eq!(mip_block_row(&words, &views, binding, &mut |_, _| Err("array_full")), Err("array_full"));
     }
+
+    mod compare_dispatch;
 }

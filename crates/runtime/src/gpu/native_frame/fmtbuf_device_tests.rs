@@ -207,6 +207,7 @@ fn base_spec(vertex: bool, resources: Vec<ResSpec>) -> Spec {
         lane_identity: false,
         vertex_input_limit: None,
         float_mode: None,
+        vgprs: None,
     }
 }
 

@@ -704,6 +704,9 @@ fn io(code_hash: u64, bindings: Vec<tr::Binding>, resources: Vec<Resolved>) -> S
         mrt_count: 0,
         fmt: Default::default(),
         cover: Default::default(),
+        lod_on: false,
+        lod_forms: std::sync::Arc::from([]),
+        lod_info_at: 0,
     }
 }
 

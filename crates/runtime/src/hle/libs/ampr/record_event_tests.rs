@@ -68,8 +68,8 @@ fn assert_events(held: &[(&'static str, bool, (u64, u64), u64)], what: &str) {
 #[test]
 fn a_write_addr_record_retires_a_held_copy_over_its_target() {
     // (opcode, counter index, value in the record, expected word written)
-    COUNTERS[40].store(0x1111_2222, Ordering::Release);
-    COUNTERS[41].store(0x3333_4444, Ordering::Release);
+    COUNTERS.words[40].store(0x1111_2222, Ordering::Release);
+    COUNTERS.words[41].store(0x3333_4444, Ordering::Release);
     let forms: [(&str, u8, u8, u64, Option<u64>); 4] = [
         ("WRITE_ADDR", op::WRITE_ADDR, 0, 0xdead_beef_0123_4567, Some(0xdead_beef_0123_4567)),
         ("WRITE_ADDR_TIME", op::WRITE_ADDR_TIME, 0, 0, None),
@@ -117,9 +117,9 @@ fn records_that_write_no_guest_memory_note_nothing() {
     let a = g.target();
     let h = held(&g);
     // WRITE_COUNTER with the address field naming the buffer: the guest is not written, the counter is.
-    COUNTERS[50].store(0, Ordering::Release);
+    COUNTERS.words[50].store(0, Ordering::Release);
     assert_eq!(run(rec_fixed(op::WRITE_COUNTER, 50, a, 0x55)), (0, 0));
-    assert_eq!(COUNTERS[50].load(Ordering::Acquire), 0x55);
+    assert_eq!(COUNTERS.words[50].load(Ordering::Acquire), 0x55);
     assert_eq!(g.word(0x1000), 0, "WRITE_COUNTER does not write the address field");
     // Every other form of record that is not a guest write: NOP, MARKER, RESET_GS, MAP_END.
     let mut rest = Vec::new();

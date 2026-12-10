@@ -49,8 +49,9 @@ fn r12_write_data_addr_incr_bit_both_values_for_memory_and_register_destinations
     assert_eq!(write(5, true, 2, at, &words).counts().labels, 0);
     assert_eq!(write(5, false, 3, at, &words).counts().labels, 0);
     assert_eq!(write(5, true, 3, at, &words).counts().labels, 0);
-    // Register destination (dst_sel 0): incr 0 writes registers r, r+1, r+2; incr 1 writes r three times, the last value stays.
-    let reg = SH_ADDR + 4 * 3;
+    // WRITE_DATA encodes a DWORD register index (PAL dst_mmreg_addr, AMD gfx_v10_0_write_data_to_reg).
+    // Incr 0 writes registers r, r+1, r+2; incr 1 writes r three times, the last value stays.
+    let reg = SH_ADDR / 4 + 3;
     let rig = write(0, false, 3, reg as u64, &words);
     assert_eq!((rig.reader.reg(Space::Sh, 3), rig.reader.reg(Space::Sh, 4), rig.reader.reg(Space::Sh, 5), rig.reader.reg(Space::Sh, 6)), (0xA1, 0xA2, 0xA3, 0));
     assert!(rig.reader.skips.is_empty(), "{:?}", rig.reader.skips);
@@ -397,7 +398,7 @@ fn fuagcbranch_func_7_and_nonzero_mode_refuse_by_name_and_take_no_buffer() {
 #[test]
 fn fuagcbranch_write_data_every_dst_sel_value_is_carried_out_or_named() {
     let at = BASE + 0x8_0000;
-    let reg = SH_ADDR + 4 * 3;
+    let reg = SH_ADDR / 4 + 3;
     for dst in 0u32..16 {
         let mut rig = Rig::new();
         let addr = if dst == 0 { reg as u64 } else { at };

@@ -45,7 +45,7 @@ pub(super) const PAYLOAD_MIN: [u8; 256] = {
 
 /// The minimum argument count of a private NOP operation (`[NOP header, DS_MAGIC, op, args...]`): the arguments the library writes for it
 /// (`hle/libs/agc_cmd.rs`, the call of `private` for each operation, and the field list beside each `pop` constant). `None` for an
-/// operation the reader does not know (it is named `unknown_private_op_<op>` by the walk).
+/// operation with its own length rule (`LOD_STATS` in `Reader::private`) or an unknown operation.
 pub(super) fn private_args_min(operation: u32) -> Option<u32> {
     Some(match operation {
         pop::FLIP => 5,                       // handle, index, mode, arg lo, arg hi
@@ -56,7 +56,6 @@ pub(super) fn private_args_min(operation: u32) -> Option<u32> {
         pop::POP_MARKER => 0,
         pop::BRANCH => 13,                    // ctl, compare address lo/hi, mask lo/hi, reference lo/hi, two targets of (lo, hi, size and cp)
         pop::DRAW_INDEX_MULTI_INSTANCED => 6, // count, address lo/hi, ids lo/hi, instances
-        pop::LOD_STATS => 4,                  // buffer lo/hi, size, flags
         pop::ACB_RESET => 1,                  // operation
         pop::CONTEXT_STATE => 1,              // operation
         _ => return None,

@@ -631,8 +631,8 @@ fn private_ops_3_and_4_change_nothing_and_op_10_reaches_the_sink() {
     let mut rig = Rig::new();
     rig.reader.lod = Some(sink.clone());
     rig.run(&cat(&[
-        private(pop::WORKLOADS_ACTIVE, &[1, 2]),
-        private(pop::WORKLOAD_COMPLETE, &[3]),
+        private(pop::WORKLOADS_ACTIVE, &[1, 1, 2]),
+        private(pop::WORKLOAD_COMPLETE, &[1, 3]),
         private(pop::LOD_STATS, &[lo(BASE), hi(BASE), 0x1000, 0x80000]),
     ]));
     assert_eq!(*sink.0.lock().unwrap(), vec![(BASE, 0x1000, 0x80000)]);
@@ -644,7 +644,7 @@ fn private_ops_3_and_4_change_nothing_and_op_10_reaches_the_sink() {
     let sink = Arc::new(CountingSink(Default::default()));
     let mut rig = Rig::new();
     rig.reader.lod = Some(sink.clone());
-    rig.run(&cat(&[private(pop::WORKLOADS_ACTIVE, &[1, 2]), private(pop::WORKLOAD_COMPLETE, &[3])]));
+    rig.run(&cat(&[private(pop::WORKLOADS_ACTIVE, &[1, 1, 2]), private(pop::WORKLOAD_COMPLETE, &[1, 3])]));
     assert!(sink.0.lock().unwrap().is_empty());
     let mut named = std::collections::BTreeMap::new();
     rig.reader.skips.add_into(&mut named);

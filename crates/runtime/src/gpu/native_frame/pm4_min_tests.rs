@@ -312,7 +312,8 @@ fn cp1_private_operations_with_too_few_arguments_are_named_and_not_run() {
         ok.run(&private(operation, &vec![0; min as usize]));
         assert_eq!(ok.skip(name::PACKET_PAYLOAD_SHORT), 0, "private {operation} at its minimum");
     }
-    assert_eq!(tested, 12);
+    // LOD_STATS uses an exact-length refusal, covered in a_lod_stats_packet_of_another_length_is_named.
+    assert_eq!(tested, 11);
     // A marker with its color and text pushes one; a one-argument marker pushes none.
     let mut rig = Rig::new();
     rig.run(&cat(&[private(pop::PUSH_MARKER, &[0, 0x6968]), private(pop::PUSH_MARKER, &[0])]));

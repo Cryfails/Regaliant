@@ -2403,4 +2403,93 @@ mod tests {
             }
         }
     }
+
+    /// The production register states the draw path starts from: a new queue, a new queue after its first CLEAR_STATE (the console's values, then
+    /// Mesa's, then AMD's reset value), and a queue after an ACB_RESET (the context file as it was).
+    fn production_states() -> Vec<(&'static str, Regs)> {
+        let mut cleared = Regs::fresh();
+        cleared.clear_context();
+        let mut reset = Regs::fresh();
+        reset.clear_sh();
+        vec![("fresh", Regs::fresh()), ("cleared", cleared), ("acb reset", reset)]
+    }
+
+    /// Every field of `FIELDS` that must hold a value (`Kind::Is`), on every register instance the production states hold a value of, holds
+    /// it: a console default, Mesa's clear-state value or AMD's reset value that met a refusing rule would refuse the first draw of a queue
+    /// that never wrote the register. The fields are checked for every draw kind (lines and points too).
+    #[test]
+    fn every_context_default_of_the_production_states_meets_the_raster_rules() {
+        let mut bad = Vec::new();
+        let mut checked = 0;
+        for (state, r) in production_states() {
+            for f in FIELDS {
+                let Kind::Is(want) = f.kind else { continue };
+                let m = if f.bits >= 32 { !0 } else { (1u32 << f.bits) - 1 };
+                for k in 0..f.count {
+                    let a = f.addr + k * f.stride;
+                    let i = (a - 0x28000) / 4;
+                    if !r.proven(Space::Ctx, i) {
+                        continue;
+                    }
+                    checked += 1;
+                    let got = (r.get(Space::Ctx, i) >> f.lo) & m;
+                    if got != want {
+                        bad.push(format!("{} [{a:#x}] = {got:#x}, must be {want:#x}", f.name));
+                    }
+                }
+            }
+        }
+        assert!(checked > 200, "{checked}");
+        bad.sort();
+        bad.dedup();
+        // The one known refusing default (reported, not decided): Mesa's `gfx103_emulate_clear_state` writes PA_SC_LINE_CNTL 0x1000 (DX10_DIAMOND_TEST_ENA 1),
+        // which a queue's start state and a CLEAR_STATE hold for a register the game never wrote; the rule below refuses 1 for a line draw (Need::Lines) and no
+        // source we hold says what value 1 draws as in Vulkan's line rasterization. A line draw refuses by `raster_state:` and the field's name until the game
+        // writes the register (a value no source defines stays a named refusal). A new entry here fails the test.
+        assert_eq!(bad, ["PA_SC_LINE_CNTL.DX10_DIAMOND_TEST_ENA [0x28bdc] = 0x1, must be 0x0"]);
+    }
+
+    /// The rules that are functions of a register's value (`assembly`, `points`, `line_width`, `sample_mask`, `alpha_to_coverage`, `logic_op`,
+    /// `shader_control`, `viewport`) met with the value the production states hold in the registers they read: a value the console names (nonzero
+    /// or zero) is in force at queue start, so each rule must take it (the registers are named in each rule's own doc).
+    #[test]
+    fn every_context_default_of_the_production_states_meets_the_value_rules() {
+        let at = |r: &Regs, a: u32| r.get(Space::Ctx, (a - 0x28000) / 4);
+        let named = |r: &Regs, a: u32| r.proven(Space::Ctx, (a - 0x28000) / 4);
+        for (state, r) in production_states() {
+            // Registers a rule reads that this state holds a value for are all taken; a register not held is not the state's (the draw refuses it unwritten).
+            if named(&r, 0x28B70) {
+                assert_eq!(alpha_to_coverage(at(&r, 0x28B70)), Ok(false), "{state} DB_ALPHA_TO_MASK");
+            }
+            if named(&r, 0x28C38) && named(&r, 0x28C3C) {
+                assert!(sample_mask(at(&r, 0x28C38), at(&r, 0x28C3C)).is_ok(), "{state} PA_SC_AA_MASK");
+            }
+            if named(&r, 0x28808) {
+                assert!(logic_op((at(&r, 0x28808) >> 16) & 0xFF).is_ok(), "{state} CB_COLOR_CONTROL ROP3");
+            }
+            if named(&r, 0x28A08) {
+                for lines in [false, true] {
+                    assert!(line_width(at(&r, 0x28A08), lines).is_ok(), "{state} PA_SU_LINE_CNTL lines={lines}");
+                }
+            }
+            if named(&r, 0x28A00) && named(&r, 0x28A04) && named(&r, 0x2881C) {
+                for t in [vk::PrimitiveTopology::POINT_LIST, vk::PrimitiveTopology::TRIANGLE_LIST] {
+                    assert_eq!(points(t, vk::PolygonMode::FILL, at(&r, 0x2881C), at(&r, 0x28A00), at(&r, 0x28A04)), Ok(()), "{state} points {t:?}");
+                }
+            }
+            if named(&r, 0x2880C) {
+                assert_eq!(shader_control(at(&r, 0x2880C)), Ok(()), "{state} DB_SHADER_CONTROL");
+            }
+            if named(&r, 0x28814) && named(&r, 0x2881C) && named(&r, 0x28B94) && named(&r, 0x2820C) && named(&r, 0x28238) {
+                for lines in [false, true] {
+                    assert_eq!(assembly(at(&r, 0x28814), at(&r, 0x28238), at(&r, 0x2881C), at(&r, 0x28B94), at(&r, 0x2820C), lines), Ok(()), "{state} assembly lines={lines}");
+                }
+            }
+            if named(&r, 0x28818) {
+                let vte = at(&r, 0x28818);
+                assert_eq!(vte & 0x3F, 0x3F, "{state} PA_CL_VTE_CNTL transform enables");
+                assert_eq!(vte & 0x300, 0, "{state} PA_CL_VTE_CNTL vertex formats");
+            }
+        }
+    }
 }

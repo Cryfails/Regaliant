@@ -42,9 +42,41 @@ pub struct TargetSpec {
     pub stencil_sw_mode: u32,
 }
 
-/// The slice range a CB or DB view register names: (first, last).
-pub(in crate::gpu::native_frame) fn view_slices(view: u32) -> (u32, u32) {
+/// The slice range a CB_COLORn_VIEW names: (first, last). AMD's register database (Mesa `gfx103.json` type CB_COLOR0_VIEW): SLICE_START
+/// bits 12:0, SLICE_MAX bits 25:13, MIP_LEVEL bits 29:26; bits 31:30 are not a field and read as nothing. Two shifts and two masks per
+/// colour slot of a draw.
+pub(in crate::gpu::native_frame) fn color_view_slices(view: u32) -> (u32, u32) {
+    (view & 0x1FFF, (view >> 13) & 0x1FFF)
+}
+
+/// The slice range a DB_DEPTH_VIEW names: (first, last). Mesa `gfx103.json` type DB_DEPTH_VIEW: SLICE_START bits 10:0 with SLICE_START_HI
+/// bits 12:11, SLICE_MAX bits 23:13 with SLICE_MAX_HI bits 31:30 (bits 24 and 25 are Z_READ_ONLY and STENCIL_READ_ONLY, not slices).
+pub(in crate::gpu::native_frame) fn depth_view_slices(view: u32) -> (u32, u32) {
     ((view & 0x7FF) | (((view >> 11) & 3) << 11), ((view >> 13) & 0x7FF) | (((view >> 30) & 3) << 11))
+}
+
+#[cfg(test)]
+mod view_tests {
+    use super::*;
+
+    /// CB_COLORn_VIEW (row ctx-1000, ctx-0999): SLICE_MAX is bits 25:13, so bits 24 and 25 are slice bits and bits 31:30 are no field;
+    /// DB_DEPTH_VIEW keeps its own layout (bits 24 and 25 are the read-only flags, SLICE_MAX_HI is 31:30).
+    #[test]
+    fn the_colour_view_reads_slice_max_from_bits_25_to_13_and_the_depth_view_keeps_its_own() {
+        assert_eq!(color_view_slices(3 | (7 << 13)), (3, 7));
+        assert_eq!(color_view_slices((0x1FFF) | (0x1FFF << 13)), (0x1FFF, 0x1FFF));
+        // Bit 24 of the colour view is a SLICE_MAX bit (2^11); the depth view reads it as Z_READ_ONLY.
+        assert_eq!(color_view_slices(1 << 24), (0, 1 << 11));
+        assert_eq!(depth_view_slices(1 << 24), (0, 0));
+        // Bits 31:30 are no colour field; the depth view takes them as SLICE_MAX_HI.
+        assert_eq!(color_view_slices(3 << 30), (0, 0));
+        assert_eq!(depth_view_slices(3 << 30), (0, 3 << 11));
+        // The mip level (29:26) is in neither range.
+        assert_eq!(color_view_slices(0xF << 26), (0, 0));
+        assert_eq!(depth_view_slices(0xF << 26), (0, 0));
+        // SLICE_START: 12:0 of the colour view, 10:0 plus 12:11 of the depth view (the same slices).
+        assert_eq!(color_view_slices(0x1FFF).0, depth_view_slices(0x1FFF).0);
+    }
 }
 
 /// Colour target `slot` from CB_COLORn_*: a named refusal, or the spec. A 2D surface with a view of its first mip
@@ -60,7 +92,7 @@ pub fn color_target_spec(regs: &Regs, slot: u32) -> Result<TargetSpec, &'static 
             return None;
         }
         let base = ((r(0) as u64) << 8) | ((ctx_reg(regs, 0x28E40 + 4 * slot) as u64 & 0xFF) << 40);
-        let (first, last) = view_slices(r(0xC));
+        let (first, last) = color_view_slices(r(0xC));
         Some((base, info, first, last, (ctx_reg(regs, 0x28EE0 + 4 * slot) & 0x1FFF) + 1))
     };
     let (base, info, first, last, a3_layers) = one(slot).ok_or(name::TARGET_UNBOUND)?;
@@ -104,7 +136,7 @@ pub fn depth_target_spec(regs: &Regs) -> Result<TargetSpec, &'static str> {
     let base = if zinfo & 3 != 0 { ((ctx_reg(regs, 0x28048) as u64) << 8) | ((ctx_reg(regs, 0x28068) as u64 & 0xFF) << 40) } else { stencil_base };
     let size = ctx_reg(regs, 0x2801C);
     let view = ctx_reg(regs, 0x28008);
-    let (slice, slice_max) = view_slices(view);
+    let (slice, slice_max) = depth_view_slices(view);
     let (levels, mip) = (((zinfo >> 16) & 0xF) + 1, (view >> 26) & 0xF);
     if slice_max < slice || mip != 0 || levels != 1 {
         return Err(name::TARGET_VIEW);

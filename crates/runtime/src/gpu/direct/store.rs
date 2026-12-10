@@ -12,6 +12,10 @@ use crate::gpu::shaders::hash_words;
 use rdna::translate::{Spec, Stage};
 
 pub(crate) mod compute;
+#[cfg(test)]
+mod covscan;
+#[cfg(test)]
+mod covscan3;
 pub(crate) mod computevk;
 mod ebootset;
 pub(crate) mod fromsave;

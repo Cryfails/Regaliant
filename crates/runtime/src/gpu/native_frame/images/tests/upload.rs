@@ -370,3 +370,16 @@ fn a_block_compressed_record_is_uploaded_in_blocks_with_the_levels_texel_extent(
     assert!(saved_block_fits(&uint, f, 10, 6, 1, 0));
     assert!(!saved_block_fits(&rec, f, 10, 6, 1, 0));
 }
+
+/// A layer over memory the save names non-resident has no bytes for the device detiler to read (a PRT aperture's unmapped span): the
+/// layer is named `image_gpu_written_nonresident` and not read, and the layer next to it, resident, still is (COVERAGE mem-0022).
+#[test]
+fn a_layer_over_non_resident_memory_is_named_and_a_resident_one_is_not() {
+    use crate::gpu::native_frame::issue::seam::fakes::OneRun;
+    let s = texture_spec(&view_tsharp(6, 1, 5, 2)).unwrap();
+    let layout = s.layout.as_ref().unwrap();
+    let (base, slice) = (s.t.base, layout.slice_size);
+    let arena = NonRes { run: OneRun { base, bytes: vec![0u8; 2 * slice as usize], save_holes: Vec::new() }, nonres: vec![(base + slice + 0x100, base + slice + 0x200)] };
+    assert_eq!(device_layer(&arena, base, layout, None, 1).unwrap_err(), name::IMAGE_GPU_WRITTEN_NONRESIDENT);
+    assert!(device_layer(&arena, base, layout, None, 0).is_ok(), "layer 0 holds no non-resident byte");
+}

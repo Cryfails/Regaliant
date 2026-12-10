@@ -302,8 +302,7 @@ pub fn build(key: &FormKey, src: &FormSource, base: &Arc<GraphicsProgram>) -> Re
 /// (the same descriptor bindings, push constants and exported slots, no warning the stored one lacks), else `second_form_layout_differs`.
 pub fn translate_form(key: &FormKey, src: &FormSource) -> Result<(translate::Spec, translate::Output), &'static str> {
     let spec = super::stagedecode::second_form_spec(&src.tr.spec, &src.code.insts, key)?;
-    let frame = crate::gpu::offer_modes::frame_of(spec.stage);
-    let out = translate::translate_in_frame(&src.code.insts, &src.tr.plan, &spec, frame).map_err(|_| refusal::TRANSLATE)?;
+    let out = crate::gpu::offer_modes::translate_stage(&src.code.insts, &src.tr.plan, &spec).map_err(|_| refusal::TRANSLATE)?;
     if out.warnings != src.tr.out.warnings {
         return Err(refusal::TRANSLATE);
     }

@@ -89,9 +89,19 @@ impl SgFrame {
     }
 }
 
-/// `translate` for a stage whose subgroups the device gives `frame` (`Modes::frame`). `translate` is this with `Exact32`.
+/// `translate` for a stage whose subgroups the device gives `frame` (`Modes::frame`), the subgroup size not told (see
+/// [`translate_for_stage`]). `translate` is this with `Exact32`.
 pub fn translate_in_frame(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFrame) -> R<Output> {
-    super::translate_with(code, plan, spec, frame)
+    super::translate_with(code, plan, spec, frame, 0)
+}
+
+/// `translate` for a stage whose subgroups the device gives `frame` and that run in subgroups of `subgroup_lanes` invocations (the
+/// device's `subgroupSize`, or the size the stage's pipeline requires; 0: not told). The frame decides the guest wave's window; the
+/// size also decides a wave64 lane read the workgroup exchange does not take ([`super::wlane::LaneRead`]), which a frame of
+/// `Exact32` cannot tell from a size nobody told. This is the translation every native store build and live decode site makes
+/// (`runtime::gpu::offer_modes::translate_stage`).
+pub fn translate_for_stage(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFrame, subgroup_lanes: u32) -> R<Output> {
+    super::translate_with(code, plan, spec, frame, subgroup_lanes)
 }
 
 impl T<'_> {

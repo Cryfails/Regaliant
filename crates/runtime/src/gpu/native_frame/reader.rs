@@ -944,6 +944,10 @@ impl Reader {
         let versioned = self.cpu_pages.as_ref().is_some_and(|c| c.touches(a, 8 * n as u64));
         // The whole table in one pass into the register array (the one `mapped` check is above).
         if let Some(t) = self.host.view(a, 2 * n as u64).filter(|_| !versioned) {
+            #[cfg(test)]
+            for i in 0..n as usize {
+                self.regs.mark_written(space, t.get(2 * i) & 0xFFFF);
+            }
             let arr = self.regs.array_mut(space);
             for i in 0..n as usize {
                 if let Some(slot) = arr.get_mut((t.get(2 * i) & 0xFFFF) as usize) {

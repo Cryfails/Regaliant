@@ -2033,7 +2033,7 @@ fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, 
                 v
             },
         );
-        let r = crate::gpu::pcache::create_with('g', hkey, fp, |via| {
+        let r = crate::gpu::pcache::create_with('g', hkey, fp, &gpci as *const vk::GraphicsPipelineCreateInfo as *const std::ffi::c_void, |via| {
             let mut gpci = gpci;
             let mut f2 = vk::PipelineCreateFlags2CreateInfoKHR::default().flags(vk::PipelineCreateFlags2KHR::from_raw(gpci.flags.as_raw() as u64 | crate::gpu::vk::pbin::CAPTURE_DATA));
             if via.capture {

@@ -1426,25 +1426,24 @@ fn init_inner() -> Result<(), String> {
         // Pipeline binaries (`pipeline_binaries`): VK_KHR_maintenance5 (for
         // the capture flag) and VK_KHR_pipeline_binary with its feature.
         let has_m5 = instance.enumerate_device_extension_properties(pdev).unwrap_or_default().iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == ash::khr::maintenance5::NAME);
-        // (The store's mode file may turn them off for this card and driver: its driver refused
-        // binaries another process made, `pcache::binaries_off_for`.)
         let cache_id: String = props.pipeline_cache_uuid.iter().map(|b| format!("{b:02x}")).collect();
         let tool = direct::tool_enabled();
-        // (A native boot has no old pipeline store: no identity, no binaries mode, no pipeline binaries, `native_frame::boot`.)
+        // (A native boot has no old pipeline store: no identity, no pipeline binaries, `native_frame::boot`.)
         let native_boot = !tool && crate::gpu::native_frame::boot::down(crate::gpu::native_frame::boot::Old::PipelineCache);
-        let store_off = if tool || native_boot {
-            None
-        } else {
+        if !tool && !native_boot {
             crate::gpu::pcache::set_identity(&device_name, &cache_id);
-            crate::gpu::pcache::binaries_off_for(&device_name, &cache_id)
-        };
-        if let Some(why) = &store_off {
-            crate::info!("Vulkan pipeline binaries: off for this store's card and driver (binaries-mode.txt: {why}): the store keeps cache data, the driver's own cache on");
         }
+        // (Pipeline binaries by what the device reports alone (`pbin::mode_for`): the store's
+        // `binaries-mode.txt`, which an older version wrote when its driver refused binaries, is not
+        // read: each pipeline's binaries are checked by their own pipeline key, `pcache::create_with`.)
         let want_pbins = !tool && !native_boot && pipeline_binaries();
-        let pbins = want_pbins && store_off.is_none() && has_m5 && pbin::supported(&instance, pdev);
-        if want_pbins && store_off.is_none() && !pbins {
-            crate::warn!("Vulkan: pipeline binaries asked for but not available (maintenance5 {has_m5}): the pipeline store keeps cache data only");
+        let pb_report = if want_pbins && has_m5 { pbin::report(&instance, pdev) } else { pbin::Report { has_extension: false, properties: [0; 5], pipeline_binaries: 0 } };
+        let pb_mode = pbin::mode_for(want_pbins, has_m5, &pb_report);
+        let pbins = pb_mode == pbin::Mode::Binaries;
+        if want_pbins && !pbins {
+            if let pbin::Mode::CacheData(why) = pb_mode {
+                crate::warn!("Vulkan: pipeline binaries asked for but not available ({why}): the pipeline store keeps cache data only");
+            }
         }
         // maintenance5 is on whenever the card offers it: `VkBufferUsageFlags2CreateInfo` gives a texel buffer view its own usage
         // (VUID-VkBufferViewCreateInfo-format-08779), pipeline binaries need it besides.

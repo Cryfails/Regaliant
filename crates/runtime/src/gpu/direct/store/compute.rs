@@ -563,11 +563,12 @@ pub(crate) fn lower_in(capture: &ComputeCapture, wave64: bool, resources: Option
 /// through device addresses the dispatch writes into its SGPR block (or a resolver kernel does, for a V# a shader wrote), so
 /// no descriptor of the program's own set is a buffer. `check_lanes`: the cross-lane check (`lanes::scan`) runs.
 pub(crate) fn lower_with(capture: &ComputeCapture, wave64: bool, resources: Option<&[ResSpec]>, bindless: bool, addresses: bool, check_lanes: bool) -> Result<Lowered, Refusal> {
-    lower_offered(capture, wave64, resources, bindless, addresses, check_lanes, &crate::gpu::native_frame::stagedecode::DeviceFacts::of_device().lod)
+    lower_offered(capture, wave64, resources, bindless, addresses, check_lanes, &crate::gpu::offer_modes::current().lod_offer())
 }
 
 /// `lower_with` for a device that offers the LOD feedback as `offer` says (`lodfeed::stage_wants`: reported features only, never a card or a driver;
-/// `lower_with` asks the process's device). A program with an explicit-LOD sample is translated with the feedback only where the device offers it
+/// `lower_with` takes it from the engine's modes, `offer_modes::Modes::lod_offer`, which are in the store's key, and never asks the process's device
+/// itself: a store tool run without Vulkan lowers with the modes it was given, a made-up report's). A program with an explicit-LOD sample is translated with the feedback only where the device offers it
 /// to a compute stage.
 pub(crate) fn lower_offered(capture: &ComputeCapture, wave64: bool, resources: Option<&[ResSpec]>, bindless: bool, addresses: bool, check_lanes: bool, offer: &rdna::translate::lodfeed::LodOffer) -> Result<Lowered, Refusal> {
     if addresses && !bindless {
@@ -2362,6 +2363,58 @@ mod tests {
                 _ => panic!("{form}: the offer changed whether it lowers"),
             }
         }
+    }
+
+    /// Row fl3lodcs2: two made-up device reports (one offers the feedback to a compute stage, one does not) give two modes digests and the matching
+    /// code, through the offer the modes hold; a default report (nothing offered) keeps the translation and the digest it always had.
+    #[test]
+    fn the_lod_offer_of_the_modes_decides_the_stored_code_and_the_key_follows_it() {
+        use crate::gpu::offer::{Offer, Report};
+        use crate::gpu::offer_modes::modes;
+        use crate::gpu::spirv_code::FloatFacts;
+        let specs = [ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false }, ResSpec::Sampler, buffer(0, 0)];
+        let on = modes(&Offer::from_report(Report::everything()), &FloatFacts::NONE);
+        let off = modes(&Offer::from_report(Report::nothing()), &FloatFacts::NONE);
+        assert_ne!(on.digest(), off.digest(), "another offer is another store key");
+        for form in ["image_sample_l", "image_sample_lz"] {
+            let cap = ComputeCapture::new(header(&regs(rsrc2(16, 0), [64, 1, 1])), &sample_code(form), 0x12).unwrap();
+            let a = lower_offered(&cap, true, Some(&specs), true, false, true, &on.lod_offer()).ok().unwrap();
+            let b = lower_offered(&cap, true, Some(&specs), true, false, true, &off.lod_offer()).ok().unwrap();
+            assert!(a.program.cs.key_spec().unwrap().lod_stats, "{form}: the device offers it");
+            assert!(!b.program.cs.key_spec().unwrap().lod_stats, "{form}: the device does not");
+            assert_ne!(a.spirv, b.spirv, "{form}");
+            // The default (no offer): the program the lowering made before the offer was a mode.
+            let plain = lower_offered(&cap, true, Some(&specs), true, false, true, &rdna::translate::lodfeed::LodOffer::default()).ok().unwrap();
+            assert_eq!(b.program, plain.program, "{form}: must change nothing");
+            assert_eq!(b.spirv, plain.spirv, "{form}");
+        }
+        // Every stage kind other than compute is no offer to a compute stage.
+        for lod in [[true, true, false], [true, false, false], [false, true, false]] {
+            let cap = ComputeCapture::new(header(&regs(rsrc2(16, 0), [64, 1, 1])), &sample_code("image_sample_l"), 0x12).unwrap();
+            let m = crate::gpu::offer_modes::Modes { lod, ..on };
+            let l = lower_offered(&cap, true, Some(&specs), true, false, true, &m.lod_offer()).ok().unwrap();
+            assert!(!l.program.cs.key_spec().unwrap().lod_stats, "{lod:?}");
+        }
+        // Without a device, `lower_with` takes the modes of no device (nothing offered): the translation of a device without the offer.
+        let cap = ComputeCapture::new(header(&regs(rsrc2(16, 0), [64, 1, 1])), &sample_code("image_sample_l"), 0x12).unwrap();
+        if !crate::gpu::offer_modes::known() {
+            let w = lower_with(&cap, true, Some(&specs), true, false, true).ok().unwrap();
+            assert!(!w.program.cs.key_spec().unwrap().lod_stats);
+        }
+    }
+
+    /// Row fl3lodcs2: no call of the lowering asks the process's device (Vulkan context, device report) for the offer: it comes from the modes.
+    #[test]
+    fn the_compute_lowering_reads_the_lod_offer_from_the_modes_and_never_the_process_device() {
+        let code: String = include_str!("compute.rs").split("
+mod tests {").next().unwrap()
+            .lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("
+");
+        for needle in [["of_", "device"], ["device_", "offer"], ["try_", "ctx"], ["device_", "report"], ["Device", "Facts"]] {
+            let n = needle.concat();
+            assert!(!code.contains(&n), "the store's compute lowering uses {n}");
+        }
+        assert!(code.contains("offer_modes::current().lod_offer()"), "lower_with takes the offer from the modes");
     }
 
     /// Rows proof-0133, proof-0135 and proof-0136: each refusal is raised for its own cause.

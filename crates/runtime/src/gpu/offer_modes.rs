@@ -45,11 +45,16 @@ pub struct Modes {
     pub compute_full32: bool,
     /// What the device offers for float controls and shader types (`FloatFacts::key`).
     pub float_controls: u32,
+    /// The LOD feedback of the fixed layout, offered to each stage kind (vertex, fragment, compute): `LodOffer::stages` of what the report
+    /// gives (`lod_stages`: reported features and properties only). A translation takes the feedback for a stage kind only where this says
+    /// so (`lodfeed::stage_wants`), so it is in the digest, and a store made where a stage kind was offered it is not used on a device that
+    /// does not offer it.
+    pub lod: [bool; 3],
 }
 
 impl Modes {
     /// No device (a unit test that builds none): nothing declared, nothing required.
-    pub const NONE: Modes = Modes { max_reconv: false, nan_preserve: 0, subgroup32: vk::ShaderStageFlags::empty(), compute_full32: false, float_controls: 0 };
+    pub const NONE: Modes = Modes { max_reconv: false, nan_preserve: 0, subgroup32: vk::ShaderStageFlags::empty(), compute_full32: false, float_controls: 0, lod: [false; 3] };
 
     /// The modes as one 64-bit FNV-1a over every field, in 16 hex digits: the key part of every store (`direct::store` identity and
     /// folder, the stored translation fingerprint, the pipeline cache's) that a translation's modes decide.
@@ -60,13 +65,27 @@ impl Modes {
     /// The digest as a number (`digest`'s 16 hex digits).
     pub fn digest_bits(&self) -> u64 {
         let mut h = 0xcbf2_9ce4_8422_2325u64;
-        for w in [u32::from(self.max_reconv), self.nan_preserve, self.subgroup32.as_raw(), u32::from(self.compute_full32), self.float_controls] {
+        let lod = self.lod_words();
+        for w in [u32::from(self.max_reconv), self.nan_preserve, self.subgroup32.as_raw(), u32::from(self.compute_full32), self.float_controls].into_iter().chain(lod.iter().flatten().copied()) {
             for b in w.to_le_bytes() {
                 h ^= u64::from(b);
                 h = h.wrapping_mul(0x0000_0100_0000_01b3);
             }
         }
         h
+    }
+
+    /// The words the LOD offer adds to the digest: none where no stage kind is offered the feedback (the default, so a store made on a
+    /// device without the offer keeps the digest it had), else a tag and the stage bits (bit 0 vertex, 1 fragment, 2 compute).
+    fn lod_words(&self) -> Option<[u32; 2]> {
+        const TAG: u32 = 0x4c4f_4446;
+        self.lod.iter().any(|&b| b).then(|| [TAG, self.lod.iter().enumerate().fold(0, |m, (k, &b)| m | u32::from(b) << k)])
+    }
+
+    /// The offer of the LOD feedback a translation takes (`lodfeed::stage_wants`, `direct::store::compute::lower_offered`): what these modes
+    /// say for each stage kind, never the process's device.
+    pub fn lod_offer(&self) -> rdna::translate::lodfeed::LodOffer {
+        rdna::translate::lodfeed::LodOffer::of_stages(self.lod)
     }
 
     /// One census row per mode, then the digest (printed once at device creation and in every census).
@@ -77,6 +96,7 @@ impl Modes {
             format!("mode subgroup32 stages {:?}", self.subgroup32),
             format!("mode compute_full32 {}", self.compute_full32),
             format!("mode float_controls {:#x}", self.float_controls),
+            format!("mode lod_feedback stages (vertex, fragment, compute) {:?}", self.lod),
             format!("modes digest {}", self.digest()),
         ]
     }
@@ -107,7 +127,27 @@ pub(in crate::gpu) fn modes(offer: &Offer, float: &FloatFacts) -> Modes {
     let control = f.subgroup_size_control && l.min_subgroup_size <= 32 && l.max_subgroup_size >= 32;
     let subgroup32 = if control && l.subgroup_size != 32 { l.required_subgroup_size_stages } else { vk::ShaderStageFlags::empty() };
     let compute_full32 = control && f.compute_full_subgroups && l.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE);
-    Modes { max_reconv, nan_preserve, subgroup32, compute_full32, float_controls: float.key() }
+    Modes { max_reconv, nan_preserve, subgroup32, compute_full32, float_controls: float.key(), lod: lod_stages(r) }
+}
+
+/// What the report offers the LOD feedback of the fixed layout, per stage kind (`native_frame::lodfeed::offer` of the report's facts):
+/// the subgroup operations BASIC, BALLOT and ARITHMETIC, the stage kind in `supportedStages`, `vertexPipelineStoresAndAtomics` and
+/// `fragmentStoresAndAtomics` (a compute stage has stores always), `shaderInt64` and `bufferDeviceAddress`. One pure function of the
+/// report, run once at device creation (or in a test on a made-up report); no Vulkan call.
+pub(in crate::gpu) fn lod_stages(r: &Report) -> [bool; 3] {
+    use crate::gpu::native_frame::lodfeed::{offer, DeviceReport};
+    let (ops, stages) = (r.limits.subgroup_supported_operations, r.limits.subgroup_supported_stages);
+    offer(&DeviceReport {
+        subgroup_basic: ops.contains(vk::SubgroupFeatureFlags::BASIC),
+        subgroup_ballot: ops.contains(vk::SubgroupFeatureFlags::BALLOT),
+        subgroup_arithmetic: ops.contains(vk::SubgroupFeatureFlags::ARITHMETIC),
+        subgroup_stages: [vk::ShaderStageFlags::VERTEX, vk::ShaderStageFlags::FRAGMENT, vk::ShaderStageFlags::COMPUTE].map(|s| stages.contains(s)),
+        vertex_stores: r.features.vertex_pipeline_stores_and_atomics,
+        fragment_stores: r.features.fragment_stores_and_atomics,
+        int64: r.features.shader_int64,
+        addresses: r.features.buffer_device_address,
+    })
+    .stages()
 }
 
 static MODES: OnceLock<Modes> = OnceLock::new();
@@ -458,7 +498,73 @@ mod tests {
     fn the_rows_end_with_the_digest() {
         let m = modes(&Offer::from_report(owner_report()), &owner_float());
         let rows = m.rows();
-        assert_eq!(rows.len(), 6);
-        assert_eq!(rows[5], format!("modes digest {}", m.digest()));
+        assert_eq!(rows.last(), Some(&format!("modes digest {}", m.digest())));
+        assert!(rows.iter().any(|r| r.starts_with("mode lod_feedback ")));
+    }
+
+    /// The digest as it was before the LOD offer was a mode: the FNV-1a over the five words, written out here on its own.
+    fn digest_without_lod(m: &Modes) -> String {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for w in [u32::from(m.max_reconv), m.nan_preserve, m.subgroup32.as_raw(), u32::from(m.compute_full32), m.float_controls] {
+            for b in w.to_le_bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        format!("{h:016x}")
+    }
+
+    /// Row fl3lodcs2: two made-up reports (one offers the feedback, one does not) give two digests and the matching offer; a device without the
+    /// offer keeps its digest (must change nothing); each stage kind and each fact the offer rests on is in the result.
+    #[test]
+    fn the_lod_offer_is_a_mode_that_changes_the_digest_only_where_a_device_offers_it() {
+        let on = modes(&Offer::from_report(Report::everything()), &everything_float());
+        let off = modes(&Offer::from_report(Report::nothing()), &nothing_float());
+        assert_eq!(on.lod, [true; 3], "everything offered: every stage kind");
+        assert_eq!(off.lod, [false; 3], "nothing offered: no stage kind (compute's own stores do not make an offer)");
+        assert_eq!(off.lod_offer().stages(), [false; 3]);
+        assert_eq!(on.lod_offer().stages(), [true; 3]);
+        assert_ne!(on.digest(), off.digest());
+        // The device without the offer keeps the digest it had before the offer was a mode, and so does a device whose other modes differ.
+        assert_eq!(off.digest(), digest_without_lod(&off));
+        assert_eq!(Modes::NONE.digest(), digest_without_lod(&Modes::NONE));
+        for rep in [owner_report(), second_report()] {
+            let mut r = rep.clone();
+            r.limits.subgroup_supported_operations = vk::SubgroupFeatureFlags::empty();
+            let m = modes(&Offer::from_report(r), &owner_float());
+            assert_eq!(m.lod, [false; 3]);
+            assert_eq!(m.digest(), digest_without_lod(&m));
+        }
+        // The same offer is the same digest; every value of the three stage kinds is its own digest.
+        let mut seen = std::collections::BTreeSet::new();
+        for bits in 0..8u32 {
+            let m = Modes { lod: [bits & 1 != 0, bits & 2 != 0, bits & 4 != 0], ..on };
+            assert!(seen.insert(m.digest()), "{bits}");
+            assert_eq!(m.digest(), Modes { lod: m.lod, ..on }.digest());
+            assert_eq!(m.lod_offer().stages(), m.lod);
+        }
+        assert_eq!(seen.len(), 8);
+        // Each fact the offer rests on, taken away from a device that offers it, takes the stage kinds it decides.
+        let take = |f: &dyn Fn(&mut Report)| {
+            let mut r = Report::everything();
+            f(&mut r);
+            lod_stages(&r)
+        };
+        assert_eq!(take(&|r| r.limits.subgroup_supported_operations &= !vk::SubgroupFeatureFlags::BALLOT), [false; 3]);
+        assert_eq!(take(&|r| r.limits.subgroup_supported_operations &= !vk::SubgroupFeatureFlags::ARITHMETIC), [false; 3]);
+        assert_eq!(take(&|r| r.limits.subgroup_supported_operations &= !vk::SubgroupFeatureFlags::BASIC), [false; 3]);
+        assert_eq!(take(&|r| r.features.shader_int64 = false), [false; 3]);
+        assert_eq!(take(&|r| r.features.buffer_device_address = false), [false; 3]);
+        assert_eq!(take(&|r| r.features.vertex_pipeline_stores_and_atomics = false), [false, true, true]);
+        assert_eq!(take(&|r| r.features.fragment_stores_and_atomics = false), [true, false, true]);
+        assert_eq!(take(&|r| r.limits.subgroup_supported_stages &= !vk::ShaderStageFlags::VERTEX), [false, true, true]);
+        assert_eq!(take(&|r| r.limits.subgroup_supported_stages &= !vk::ShaderStageFlags::FRAGMENT), [true, false, true]);
+        assert_eq!(take(&|r| r.limits.subgroup_supported_stages &= !vk::ShaderStageFlags::COMPUTE), [true, true, false]);
+        // Nothing but the report decides it (no name, vendor, driver): the made-up report's ids change nothing.
+        let mut r = Report::everything();
+        r.name = "another".into();
+        r.pipeline_cache_uuid = [7; 16];
+        r.api_version = vk::make_api_version(0, 1, 4, 0);
+        assert_eq!(lod_stages(&r), lod_stages(&Report::everything()));
     }
 }

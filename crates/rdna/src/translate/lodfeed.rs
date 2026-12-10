@@ -225,6 +225,17 @@ impl LodOffer {
         let k = stage_kind(stage);
         self.addresses && self.subgroup_ops && self.subgroup_stages[k] && self.stores[k]
     }
+
+    /// The offer of each stage kind (vertex, fragment, compute): what [`LodOffer::of`] answers, as the engine's modes hold it.
+    pub fn stages(&self) -> [bool; 3] {
+        [Stage::Vertex, Stage::Fragment, Stage::Compute].map(|s| self.of(s))
+    }
+
+    /// The offer that answers `of` as `stages` says for each stage kind and nothing else (the device's raw facts are not kept: only what
+    /// they offer to each stage kind decides the translation, so only that is in the engine's modes and in the store key).
+    pub fn of_stages(stages: [bool; 3]) -> LodOffer {
+        LodOffer { subgroup_ops: true, subgroup_stages: stages, stores: [true; 3], addresses: true }
+    }
 }
 
 /// Index of a stage kind in [`LodOffer`]'s arrays.
@@ -1038,6 +1049,31 @@ mod tests {
         assert!(!LodOffer { stores: [true, false, true], ..full }.of(Stage::Fragment), "no fragmentStoresAndAtomics");
         assert!(!LodOffer { addresses: false, ..full }.of(Stage::Compute));
         assert!(!LodOffer::default().of(Stage::Compute));
+    }
+
+    /// The offer as each stage kind sees it (`stages`) and its rebuilt form (`of_stages`) answer `of` the same, for every value of the three
+    /// stage kinds and for each raw fact that takes a stage's offer away.
+    #[test]
+    fn the_stage_offers_round_trip_and_follow_each_raw_fact() {
+        let kinds = [Stage::Vertex, Stage::Fragment, Stage::Compute];
+        for bits in 0..8u32 {
+            let s = [bits & 1 != 0, bits & 2 != 0, bits & 4 != 0];
+            let o = LodOffer::of_stages(s);
+            assert_eq!(o.stages(), s, "{s:?}");
+            for (k, st) in kinds.iter().enumerate() {
+                assert_eq!(o.of(*st), s[k], "{s:?}");
+            }
+        }
+        let full = LodOffer { subgroup_ops: true, subgroup_stages: [true; 3], stores: [true; 3], addresses: true };
+        assert_eq!(full.stages(), [true; 3]);
+        assert_eq!(LodOffer { addresses: false, ..full }.stages(), [false; 3], "no addresses: no stage");
+        assert_eq!(LodOffer { subgroup_ops: false, ..full }.stages(), [false; 3], "no subgroup operations: no stage");
+        assert_eq!(LodOffer { stores: [false, true, true], ..full }.stages(), [false, true, true]);
+        assert_eq!(LodOffer { subgroup_stages: [true, true, false], ..full }.stages(), [true, true, false]);
+        assert_eq!(LodOffer::default().stages(), [false; 3], "nothing offered");
+        // A rebuilt offer carries the same translation decision as the raw one (the must-change-nothing case): every stage kind agrees.
+        let raw = LodOffer { subgroup_ops: true, subgroup_stages: [true, false, true], stores: [true, true, true], addresses: true };
+        assert_eq!(LodOffer::of_stages(raw.stages()).stages(), raw.stages());
     }
 
     #[test]

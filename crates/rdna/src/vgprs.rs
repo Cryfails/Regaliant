@@ -20,12 +20,63 @@ pub struct VgprRefusal {
     pub pc: u32,
 }
 
+/// RSRC1's VGPRS field, bits [5:0] of COMPUTE_PGM_RSRC1 and of SPI_SHADER_PGM_RSRC1_{PS,GS} (GRANULATED_WORKITEM_VGPR_COUNT; the same
+/// field the float-mode fields of those registers sit beside, Mesa gfx10 / gfx103 register tables).
+pub const FIELD_MASK: u32 = 0x3F;
+
+/// The program's allocation cannot be told: the two sources of the VGPR granule disagree on how many VGPRs `VGPRS` allocates, and the
+/// program has an M0-relative access whose reach no instruction bounds, so the two readings give it different results.
+pub const READING_UNPROVEN: &str = "vgpr_allocation_reading_unproven";
+
+/// The architectural VGPR file a program can index: the register fields are 8 bits (RDNA2 ISA, 13: VADDR, VDATA, VSRC `[7:0]`), and
+/// RDNA2 ISA 3.6.1 calls an index at or past the allocation out of range, so nothing past v255 is in range whatever the allocation says.
+pub const FILE: u32 = 256;
+
+/// What RSRC1's `VGPRS` field allocates under each of the two readings the sources give, in dwords before the file's cap: `(VGPRS + 1)`
+/// granules, the granule being 4 (wave64) and 8 (wave32) in LLVM AMDGPUUsage (GFX10-GFX12 `GRANULATED_WORKITEM_VGPR_COUNT`,
+/// max(0, ceil(vgprs_used / g) - 1)) and in RDNA1 ISA 3.6.4 ("groups of four Dwords for wave64, and 8 Dwords for wave32"), and 8 and 16 in
+/// RDNA2 ISA 3.6.4 ("groups of 8 Dwords for wave64, and 16 Dwords for wave32"). `small` is the first reading, `large` the second (twice it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Allocation {
+    pub small: u32,
+    pub large: u32,
+}
+
+impl Allocation {
+    /// The readings for a program's own `VGPRS` field (bits [5:0] of its RSRC1) and wave size.
+    pub fn of_field(field: u32, wave64: bool) -> Allocation {
+        let g = if wave64 { 4 } else { 8 };
+        let n = (field & FIELD_MASK) + 1;
+        Allocation { small: n * g, large: n * g * 2 }
+    }
+
+    /// The allocation in dwords an M0-relative access is range-checked against (RDNA2 ISA 3.6.1: "Out-of-range = (vgpr < 0 || (vgpr >=
+    /// vgpr_size))"), capped at the file. The program is exact only where the two readings give the same answer for its reach, which
+    /// no instruction bounds: that is where the smaller reading already fills the file (so any reading between them, such as the field's
+    /// granule with the hardware allocating in the larger groups, gives the same too). Else `READING_UNPROVEN`: an index in
+    /// `[small, large)` is out of range under one reading and a register under the other.
+    pub fn exact(&self) -> Result<u32, &'static str> {
+        let (small, large) = (self.small.min(FILE), self.large.min(FILE));
+        if small == large { Ok(small) } else { Err(READING_UNPROVEN) }
+    }
+}
+
+/// Whether the program has an M0-relative VGPR access (`v_movrel*`, `v_swaprel_b32`): the only instructions whose VGPR index is not in
+/// the instruction. The same names `vgpr_extent_bounded` walks (`Extent::relative`).
+pub fn has_relative(code: &[Inst]) -> bool {
+    code.iter().any(|i| i.base_name().is_some_and(|n| n.starts_with("v_movrel") || n == "v_swaprel_b32"))
+}
+
 /// M0-relative VGPR indexing (v_movrels, v_movreld, v_movrelsd, v_movrelsd_2, v_swaprel): RDNA2 ISA, 12.8 VOP1, "VGPR Indexing"
 /// table: the register is `VGPR[S0 + M0]` or `VGPR[D + M0]`, so the instruction names no static bound.
 pub const DYNAMIC: &str = "vgpr_index_dynamic";
 
 struct Acc {
     extent: u32,
+    /// `vgpr_extent_bounded`: an M0-relative instruction is walked (its explicit D and S0 registers named) instead of refused.
+    allow_relative: bool,
+    /// An M0-relative instruction was walked.
+    relative: bool,
 }
 
 impl Acc {
@@ -45,11 +96,39 @@ impl Acc {
 
 /// The highest VGPR index the program names plus one (0 when it names none), or the refusal.
 pub fn vgpr_extent(code: &[Inst]) -> Result<u32, VgprRefusal> {
-    let mut acc = Acc { extent: 0 };
+    let mut acc = Acc { extent: 0, allow_relative: false, relative: false };
     for i in code {
         inst_extent(i, &mut acc).map_err(|name| VgprRefusal { name, pc: i.pc })?;
     }
     Ok(acc.extent)
+}
+
+/// What `vgpr_extent_bounded` found: the highest VGPR the instructions name explicitly plus one, and whether the program has an
+/// M0-relative VGPR access (`v_movrel*`, `v_swaprel_b32`) whose reach no instruction bounds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Extent {
+    /// The explicit registers: for an M0-relative instruction its D and S0 fields (the base the offset M0 is added to).
+    pub fixed: u32,
+    /// An M0-relative access is in the program: its reach is `VGPR[base + M0]`, bounded only by the allocation (RDNA2 ISA 3.6.1:
+    /// out of the allocation a source reads VGPR0 and a destination is dropped).
+    pub relative: bool,
+}
+
+/// `vgpr_extent`, except that an M0-relative instruction is not refused: its explicit D and S0 registers (the bases, RDNA2 ISA 12.8
+/// "VGPR Indexing" table: `VGPR[D+M0]`, `VGPR[S0+M0]`) are named as for any VOP1 and `relative` is set. The caller bounds the
+/// relative reach by the allocation (it cannot be bounded by the instructions).
+pub fn vgpr_extent_bounded(code: &[Inst]) -> Result<Extent, VgprRefusal> {
+    let mut acc = Acc { extent: 0, allow_relative: true, relative: false };
+    for i in code {
+        inst_extent(i, &mut acc).map_err(|name| VgprRefusal { name, pc: i.pc })?;
+    }
+    Ok(Extent { fixed: acc.extent, relative: acc.relative })
+}
+
+/// `vgpr_extent_bounded` of program words (decoded with the crate's decoder).
+pub fn vgpr_extent_bounded_words(words: &[u32]) -> Result<Extent, VgprRefusal> {
+    let code = crate::decode_program(words).map_err(|_| VgprRefusal { name: "vgpr_decode_failed", pc: 0 })?;
+    vgpr_extent_bounded(&code)
 }
 
 /// `vgpr_extent` of program words (decoded with the crate's decoder).
@@ -255,7 +334,16 @@ fn valu_sig(i: &Inst, name: &str) -> Result<Sig, &'static str> {
 }
 
 fn valu(i: &Inst, name: &str, acc: &mut Acc) -> Result<(), &'static str> {
-    let s = valu_sig(i, name)?;
+    let s = if name.starts_with("v_movrel") || name == "v_swaprel_b32" {
+        // The explicit fields of the relative forms are one VGPR each (the base registers), RDNA2 ISA 12.8.
+        if !acc.allow_relative {
+            return Err(DYNAMIC);
+        }
+        acc.relative = true;
+        sig(Dv(1), Vc(1), Un, Un)
+    } else {
+        valu_sig(i, name)?
+    };
     let wide = matches!(s.dst, Dst::Vgpr(w) if w > 1) || s.src.iter().any(|x| matches!(x, Src::Vec(w) if *w > 1));
     // Destination VGPR (VOP1/VOP2/VOP3/VOP3P/VOP3-derived: `Inst::vdst`).
     if let Dst::Vgpr(w) = s.dst {

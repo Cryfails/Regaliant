@@ -571,6 +571,31 @@ mod fast_clear {
         }
     }
 
+    #[test]
+    fn msaa_htile_needs_full_coverage_of_the_bound_slice_and_proves_each_aspect() {
+        for samples in [2, 4, 8] {
+            let t = TargetSpec { samples, stencil: true, ..depth_spec(vk::Format::D32_SFLOAT_S8_UINT, 4, 2, 1) };
+            let depth_only = htile_bind_of(&t, 0.375, 0x5a, true);
+            let both = htile_bind_of(&t, 0.375, 0x5a, false);
+            let bytes = depth_only.size.unwrap() / u64::from(t.layers);
+            let start = depth_only.base + 2 * bytes;
+            let mut pending = metaclear::Pending::default();
+            let word = metaclear::htile_word(0.375, false);
+            pending.add(start, start + bytes / 2, word);
+            assert!(depth_only.depth_clear(&pending, &t, t.layers).is_none());
+            pending.add(start + bytes / 2, start + bytes, word);
+            let (_, layers, value) = depth_only.depth_clear(&pending, &t, t.layers).unwrap();
+            assert_eq!(layers, (2, 1));
+            assert_eq!(value, metaclear::DepthClear { depth: 0.375, stencil: None });
+            assert!(depth_only.depth_clear(&pending, &t, t.layers + 1).is_none());
+            assert!(both.depth_clear(&pending, &t, t.layers).is_none());
+            let stencil_word = metaclear::htile_word(0.375, true);
+            pending.add(start, start + bytes, stencil_word);
+            assert_eq!(both.depth_clear(&pending, &t, t.layers).unwrap().2, metaclear::DepthClear { depth: 0.375, stencil: Some(0x5a) });
+            assert_eq!(pending.len(), 1, "preflight leaves the pending fill for the recorder");
+        }
+    }
+
     fn dcc_bind_of(comp_swap: u32, words: [u32; 2], shared: bool) -> MetaBind {
         MetaBind { base: COLOR_DCC, size: Ok(0x1000), pipe_aligned: true, kind: MetaKind::Dcc { comp_swap, words, shared } }
     }

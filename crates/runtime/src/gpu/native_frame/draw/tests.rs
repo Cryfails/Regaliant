@@ -39,6 +39,7 @@ struct FakeDev {
     open: Rc<Cell<bool>>,
     /// What `DrawDevice::draw_start` answers.
     start: Rc<Cell<Option<&'static str>>>,
+    msaa: Rc<Cell<Option<Capabilities>>>,
 }
 
 impl DrawDevice for FakeDev {
@@ -85,7 +86,7 @@ impl DrawDevice for FakeDev {
     }
     fn caps(&self) -> Capabilities {
         let [list_restart, depth_bias_float, large_points] = self.features.get();
-        Capabilities { list_restart, depth_bias_float, large_points, depth_clamp: true, depth_clip: true, depth_bounds: true, depth_bias_clamp: true, max_indirect_count: self.indirect.get().0, draw_indirect_first_instance: self.indirect.get().1, ..Default::default() }
+        Capabilities { list_restart, depth_bias_float, large_points, depth_clamp: true, depth_clip: true, depth_bounds: true, depth_bias_clamp: true, max_indirect_count: self.indirect.get().0, draw_indirect_first_instance: self.indirect.get().1, ..self.msaa.get().unwrap_or_default() }
     }
     fn min_storage_alignment(&self) -> u64 {
         self.storage_align
@@ -216,6 +217,7 @@ struct Rec {
     barrier: Rc<Cell<bool>>,
     /// What a read back returns (the bytes from its start; the rest 0); None: the read back fails.
     readback: Option<Vec<u8>>,
+    depth: super::super::issue::barrier::DepthLocations,
 }
 
 impl Recorder for Rec {
@@ -248,6 +250,9 @@ impl Recorder for Rec {
         let line = format!("use image {} {u:?}", image.as_raw());
         self.log.borrow_mut().push(line.clone());
         self.pending.push(line);
+    }
+    fn depth_pattern_check(&self, image: vk::Image, range: Subresources, pattern: DepthPattern, evidence: ClearEvidence) -> Result<Option<f32>, &'static str> {
+        self.depth.check(image, range, pattern, evidence)
     }
     fn cp_write(&mut self, _dst: BufRef, _words: &[u32]) -> Result<(), &'static str> {
         Ok(())
@@ -419,6 +424,12 @@ impl seam::ImageStore for Imgs {
         }
         Ok(surface(base, vk::Format::R16G16_SFLOAT, vk::ImageAspectFlags::COLOR))
     }
+    fn depth_preflight(&self, rec: &dyn Recorder, regs: &Regs, pattern: DepthPattern, _custom: bool, _caps: Capabilities) -> Result<(), &'static str> {
+        let t = super::super::images::depth_target_spec(regs)?;
+        let range = Subresources { mip: 0, levels: 1, layer: t.slice, layers: 1 };
+        rec.depth_pattern_check(vk::Image::from_raw(t.base >> 8), range, pattern, ClearEvidence::Recorded)?;
+        Ok(())
+    }
     fn depth_target(&mut self, _io: &mut Io<'_>, regs: &Regs) -> Result<Surface, &'static str> {
         let base = ((targets::ctx(regs, 0x28048) as u64) << 8) | ((targets::ctx(regs, 0x28068) as u64 & 0xFF) << 40);
         self.log.borrow_mut().push(format!("depth_target {base:#x}"));
@@ -585,6 +596,7 @@ struct Rig {
     open: Rc<Cell<bool>>,
     start: Rc<Cell<Option<&'static str>>>,
     splits: Rc<Cell<u32>>,
+    msaa: Rc<Cell<Option<Capabilities>>>,
     /// INDEX_BASE, INDEX_BUFFER_SIZE and the SET_BASE of draw arguments, as the reader holds them.
     index_base: u64,
     index_count: u32,
@@ -609,17 +621,18 @@ fn rig() -> Rig {
     let indirect = Rc::new(Cell::new((64u32, true)));
     let count_feature = Rc::new(Cell::new(true));
     let features = Rc::new(Cell::new([false; 3]));
+    let msaa = Rc::new(Cell::new(None));
     let joins = Rc::new(Cell::new(false));
     let max_fb = Rc::new(Cell::new(16384u32));
     let (open, start, splits) = (Rc::new(Cell::new(true)), Rc::new(Cell::new(None)), Rc::new(Cell::new(0u32)));
     Rig {
-        lane: DrawLane::new(Box::new(FakeDev { log: log.clone(), uploads: uploads.clone(), storage_align: 256, indirect: indirect.clone(), args_at: 0, count_feature: count_feature.clone(), features: features.clone(), joins: joins.clone(), max_fb: max_fb.clone(), open: open.clone(), start: start.clone() }), Box::new(FakeStages(script.clone(), instance.clone()))),
+        lane: DrawLane::new(Box::new(FakeDev { log: log.clone(), uploads: uploads.clone(), storage_align: 256, indirect: indirect.clone(), args_at: 0, count_feature: count_feature.clone(), features: features.clone(), joins: joins.clone(), max_fb: max_fb.clone(), open: open.clone(), start: start.clone(), msaa: msaa.clone() }), Box::new(FakeStages(script.clone(), instance.clone()))),
         log: log.clone(),
         uploads,
         script,
         cb: cb.clone(),
         arena: Spy { inner: OneRun { base: 0x10_0000, bytes: vec![0; 0x4000], save_holes: Vec::new() }, reads: Default::default(), gpu_written: Vec::new(), stamp: Cell::new(1), rewrites: Default::default(), vers: Vec::new() },
-        rec: Rec { cb, recording: Rc::new(Cell::new(1)), splits: splits.clone(), log: log.clone(), pending: Vec::new(), barrier: barrier.clone(), readback: None },
+        rec: Rec { cb, recording: Rc::new(Cell::new(1)), splits: splits.clone(), log: log.clone(), pending: Vec::new(), barrier: barrier.clone(), readback: None, depth: Default::default() },
         holes: HoleList::default(),
         imgs: Imgs { log, fail_texture: None, depth_words: Vec::new(), stencil_words: Vec::new(), writes: Vec::new(), covers: Vec::new(), start: Vec::new(), unproven: Vec::new(), watch: None, owed_words: Vec::new(), owed_targets: Vec::new(), owed_slots: false, fail_slots: None, arena_runs: 0, cut: None },
         store: Store(Ok(program(vec![], true))),
@@ -635,6 +648,7 @@ fn rig() -> Rig {
         open,
         start,
         splits,
+        msaa,
         index_base: 0,
         index_count: 0,
         draw_indirect_base: 0,
@@ -3924,6 +3938,52 @@ fn depth_regs(base: u64, stencil: bool) -> Regs {
 /// DB_DEPTH_CONTROL: depth test and write (bits 1 and 2) with compare `zfunc` (bits 4 to 6).
 fn zctl(zfunc: u32) -> u32 {
     2 | 4 | (zfunc << 4)
+}
+
+#[test]
+fn msaa_depth_pattern_refusal_precedes_draw_setup_in_live_and_replay() {
+    use super::super::issue::barrier::PATTERN_CHANGE;
+    use super::super::msaa::{self, Locations};
+    let base = 0x1102590000;
+    let image = vk::Image::from_raw(base >> 8);
+    let range = Subresources { mip: 0, levels: 1, layer: 0, layers: 1 };
+    let four = vk::SampleCountFlags::TYPE_4;
+    let standard = msaa::depth_pattern(4, &Locations::Standard).unwrap();
+    let mut pixels = msaa::standard(4).unwrap();
+    pixels.swap(0, 1);
+    let mut packed = [0; 32];
+    packed[..4].copy_from_slice(&pixels[..4]);
+    let custom = (4, false, packed);
+    for live in [false, true] {
+        for (prior, requested) in [(standard, custom), (custom, standard)] {
+            let mut r = rig();
+            r.live = live;
+            r.msaa.set(Some(Capabilities {
+                color_sample_counts: four, depth_sample_counts: four, sample_location_counts: four,
+                standard_sample_locations: true, sample_locations: true, variable_sample_locations: true,
+                sample_location_grid: [2, 2], sample_location_grids: [[2, 2]; 5],
+                sample_location_range: [0.0, 0.9375], sample_location_bits: 4,
+                ..Default::default()
+            }));
+            script_textured(&mut r, 0x1000, 0x10_0100);
+            let mut regs = depth_regs(base, false);
+            if requested == standard {
+                msaa::radv_words(&mut regs, 2);
+            } else {
+                msaa::custom_words(&mut regs, 2, &|_| pixels);
+            }
+            set(&mut regs, 0x28040, 3 | (2 << 2));
+            set(&mut regs, 0x28C74, (2 << 12) | (2 << 15));
+            // Even ALWAYS plus depth writes cannot establish a full game clear.
+            set(&mut regs, 0x28800, zctl(7));
+            r.rec.depth.register(image, range, true, Some(prior));
+            r.rec.depth.rendered(image, range, prior, vk::ImageAspectFlags::DEPTH);
+            assert_eq!(r.auto(&regs), Verdict::Skip(PATTERN_CHANGE));
+            assert!(r.take().is_empty(), "the refused draw must not bind, transition or draw");
+            assert_eq!(r.rec.depth.check(image, range, prior, ClearEvidence::Recorded), Ok(None));
+            assert_eq!(r.rec.depth.check(image, range, requested, ClearEvidence::Recorded), Err(PATTERN_CHANGE));
+        }
+    }
 }
 
 #[test]

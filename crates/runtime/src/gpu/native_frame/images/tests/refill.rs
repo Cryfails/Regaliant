@@ -881,6 +881,69 @@ fn refill_slots_accepts_a_plain_stencil_plane_cleared_under_depth_htile() {
 }
 
 #[test]
+fn msaa_stencil_fill_refuses_compute_before_recording_and_initializes_only_stencil_on_graphics() {
+    use issue::barrier::{Initialize, Subresources};
+    use issue::seam::fakes::HoleList;
+
+    struct ClearRecorder {
+        graphics: bool,
+        initialized: Option<Initialize>,
+    }
+
+    impl Recorder for ClearRecorder {
+        fn graphics_queue(&self) -> bool { self.graphics }
+        fn image_initialize(&mut self, _: vk::Image, aspect: vk::ImageAspectFlags, init: Initialize) {
+            assert!(self.graphics);
+            assert_eq!(aspect, vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL);
+            assert!(self.initialized.replace(init).is_none());
+        }
+        fn cmd(&mut self) -> vk::CommandBuffer {
+            assert!(self.initialized.is_some());
+            vk::CommandBuffer::null()
+        }
+        fn image_use(&mut self, _: vk::Image, _: vk::ImageAspectFlags, _: Use) { unreachable!() }
+        fn buffer_use(&mut self, _: BufRef, _: Use) { unreachable!() }
+        fn cp_write(&mut self, _: BufRef, _: &[u32]) -> Result<(), &'static str> { unreachable!() }
+        fn cp_copy(&mut self, _: BufRef, _: BufRef) -> Result<(), &'static str> { unreachable!() }
+        fn cp_fill(&mut self, _: BufRef, _: u32) -> Result<(), &'static str> { unreachable!() }
+        fn read_back(&mut self, _: BufRef, _: &mut [u8]) -> Result<(), &'static str> { unreachable!() }
+    }
+
+    let stencil = vk::ImageAspectFlags::STENCIL;
+    for samples in [2, 4, 8, 16] {
+        let (mut store, arena) = depth_with_plane();
+        store.note_compression(BASE, true);
+        let entry = store.surfaces.get_mut(&BASE).unwrap();
+        entry.samples = samples;
+        entry.note_stencil_fill(0x11);
+        let mut holes = HoleList::default();
+        let mut rec = ClearRecorder { graphics: false, initialized: None };
+        store.clear_stencil_plane(&mut Io { arena: &arena, rec: &mut rec, holes: &mut holes }, BASE, 0x5a);
+        assert!(holes.0.is_empty(), "an image without a stencil aspect changes nothing");
+        assert!(store.surfaces[&BASE].stencil_absorbed);
+
+        store.surfaces.get_mut(&BASE).unwrap().aspect |= stencil;
+        store.clear_stencil_plane(&mut Io { arena: &arena, rec: &mut rec, holes: &mut holes }, BASE, 0x5a);
+        let entry = &store.surfaces[&BASE];
+        assert_eq!(entry.stencil_fill, Some(0x11), "the old image was kept");
+        assert!(!entry.stencil_absorbed && entry.stencil_hole && entry.created_holes);
+        assert_eq!(entry.pending, [name::TARGET_STENCIL]);
+        assert!(rec.initialized.is_none());
+        assert_eq!(holes.0.len(), 1);
+        assert_eq!(holes.0[0].name, name::IMAGE_MSAA_STENCIL_CLEAR_QUEUE);
+
+        rec.graphics = true;
+        store.clear_stencil_plane(&mut Io { arena: &arena, rec: &mut rec, holes: &mut holes }, BASE, 0x5a);
+        let init = rec.initialized.unwrap();
+        assert_eq!(init.aspects, stencil);
+        assert_eq!(init.range, Subresources { mip: 0, levels: 1, layer: 0, layers: 1 });
+        assert_eq!(holes.0.len(), 1);
+        assert_eq!(store.surfaces[&BASE].stencil_fill, Some(0x11), "a failed recording cannot claim the fill");
+        done(store);
+    }
+}
+
+#[test]
 fn a_stencil_descriptor_cannot_mark_the_depth_entry_compressed() {
     let (mut s, a) = depth_with_plane();
     let (mut sink, mut rec) = (Sink, NoteRecorder::default());

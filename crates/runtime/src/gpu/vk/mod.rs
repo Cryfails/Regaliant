@@ -1147,7 +1147,8 @@ fn init_inner() -> Result<(), String> {
                 (core.vertex_pipeline_stores_and_atomics, "vertexPipelineStoresAndAtomics"),
                 (core.fragment_stores_and_atomics, "fragmentStoresAndAtomics"),
                 (core.multi_draw_indirect, "multiDrawIndirect"),
-                (core.sample_rate_shading, "sampleRateShading"),
+                // (sampleRateShading is no entry here: a device without it reports it in `Capabilities::sample_rate_shading` and a per-sample draw
+                // is stopped by name at the draw, `msaa::PER_SAMPLE_SHADING_UNAVAILABLE`; the features below enable it where reported.)
             ]
             .into_iter()
             .filter(|(v, _)| *v == 0)
@@ -1326,7 +1327,7 @@ fn init_inner() -> Result<(), String> {
         let live_frame = !tool && crate::gpu::native_frame::live_device_wanted();
         let old_route = !tool && super::native_pass::direct::store::startup::enabled() && super::native_pass::nonzero_level_at_boot();
         let direct_boot = direct_boot(tool, live_frame, old_route);
-        let mut direct_features = direct_boot.then(|| direct::Enable::query(&instance, pdev, dev_has, &features, &props.limits)).flatten();
+        let mut direct_features = direct_boot.then(|| direct::Enable::query(&entry, &instance, pdev, dev_has, &features, &props.limits)).flatten();
         if let Some(enabled) = &direct_features {
             enabled.add_extensions(&mut dexts);
         }

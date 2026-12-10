@@ -97,6 +97,14 @@ pub(super) fn pending_after_meta_clear(pending: &[String], dropped: &[&str], who
 /// sees it: a bind of writable metadata may overwrite any byte in it. Cost per bind: two interval lookups and one take over the
 /// pending fills (a short list), no allocation, no device work.
 pub(super) fn fill_pick(meta: &mut metaclear::Pending, lo: u64, size: u64, layers: u32, slice: u32, count: u32) -> (metaclear::Found, Option<(u32, u32)>) {
+    let (found, slices) = find_fill(meta, lo, size, layers, slice, count);
+    if found != metaclear::Found::None {
+        meta.take(lo, lo + size);
+    }
+    (found, slices)
+}
+
+pub(super) fn find_fill(meta: &metaclear::Pending, lo: u64, size: u64, layers: u32, slice: u32, count: u32) -> (metaclear::Found, Option<(u32, u32)>) {
     let found = meta.find(lo, lo + size);
     let mut slices = None;
     let found = match found {
@@ -112,9 +120,6 @@ pub(super) fn fill_pick(meta: &mut metaclear::Pending, lo: u64, size: u64, layer
         },
         other => other,
     };
-    if found != metaclear::Found::None {
-        meta.take(lo, lo + size);
-    }
     (found, slices)
 }
 
@@ -475,13 +480,17 @@ impl NativeImages {
     }
 
     /// `grow`, and with `locations` the new image is a multisampled depth image made with `SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT` (`msaaimg::create_flags`)
-    /// whatever the old one was: the one re-creation of a depth surface the first time it is rendered under custom sample locations (an image made without the
-    /// flag cannot be; Vulkan has no way to add it). The contents are copied as they are: they were made under the standard locations, and a game that renders
-    /// under others clears the depth first (Vulkan, VK_EXT_sample_locations: a depth image's contents are undefined for locations other than the ones it was
-    /// last rendered with). Cost: once per such surface; a surface that has the flag, and every draw without custom locations, pay nothing.
+    /// whatever the old one was: Vulkan has no way to add that flag to a live image. The
+    /// recorder preserves the source layout and carries each copied subresource's history.
     pub(super) fn regrow(&mut self, io: &mut Io<'_>, base: u64, layers: u32, locations: bool) -> Result<(), &'static str> {
         if self.surfaces.get(&base).is_some_and(|e| e.bound_writer == Some((self.frame_no, self.ledger.cmd))) {
             return Err(name::SURFACE_ALIAS);
+        }
+        let multisampled_depth = self.surfaces.get(&base).is_some_and(|e| e.samples > 1 && e.aspect.contains(vk::ImageAspectFlags::DEPTH));
+        // VUID-vkCmdCopyImage-commandBuffer-12449: a depth/stencil copy on a queue without
+        // graphics support requires both images to have VK_SAMPLE_COUNT_1_BIT.
+        if multisampled_depth && !io.rec.graphics_queue() {
+            return Err(name::IMAGE_MSAA_COPY);
         }
         // (Another live queue's call may hold the old image: the copy below is recorded through `image_use`, which makes this queue wait on
         // the GPU for every other queue's recorded last use of it; the old image is then buried, and a use of it by that call after the
@@ -490,8 +499,8 @@ impl NativeImages {
         // The copied layers hold what the old image held, so their ledger stays what it was: a clear `create` makes of
         // the new image records every layer, the copied ones too, and would drop a refused writer of one of them.
         let old_layers = old.layers;
-        let of_old = |set: &BTreeSet<(u64, u32, u32)>| -> Vec<(u64, u32, u32)> { set.range((base, 0, 0)..=(base, u32::MAX, u32::MAX)).filter(|k| k.2 < old_layers).copied().collect() };
-        let (kept_recorded, kept_refused, kept_cover) = (of_old(&self.ledger.recorded), of_old(&self.ledger.refused), self.ledger.cover_below(base, old_layers));
+        let kept = self.keep_rows(base, old_layers);
+        let rollback = self.keep_rows(base, u32::MAX);
         // The grown image's layers are made as a target's are (`target`): a colour or depth target the save holds whole at this size
         // (every layer, plain values: no DCC or HTILE byte is decoded) takes the saved texels, and the old layers are copied over them
         // below, so the layers the earlier image held keep what it held and the new ones start as the old core's image did.
@@ -528,28 +537,29 @@ impl NativeImages {
             samples: old.samples,
             locations: locations || old.locations,
         };
+        let pattern = self.depth_pattern;
+        if plan.locations && pattern.is_none() {
+            self.depth_pattern = io.rec.depth_image_initial(old.image).map(|p| (p, false));
+        }
         // A larger image over a sparse one carries its units' state: the old layers' binds are what they are (`sparse::make::carry_units`).
         self.sparse.carry = self.sparse_units_of(old.sparse);
         let made = self.create(io, plan);
         self.sparse.carry = None;
+        self.depth_pattern = pattern;
         if let Err(e) = made {
             self.surf_insert(base, old);
             return Err(e);
         }
-        for k in of_old(&self.ledger.recorded) {
-            self.ledger.recorded.remove(&k);
-        }
-        for k in of_old(&self.ledger.refused) {
-            self.ledger.refused.remove(&k);
-        }
-        self.ledger.recorded.extend(kept_recorded);
-        self.ledger.refused.extend(kept_refused);
-        self.ledger.put_cover_below(base, old_layers, kept_cover);
         let c = ctx();
-        let Some(new) = self.surfaces.get_mut(&base) else { return Err(name::IMAGE_CREATE) };
-        new.prior_shape_wrote = old.prior_shape_wrote;
+        let Some(new) = self.surfaces.get(&base) else { return Err(name::IMAGE_CREATE) };
+        let image = new.image;
+        let copied = issue::barrier::Subresources { mip: 0, levels: old.levels, layer: 0, layers: old.layers };
         io.rec.image_use(old.image, old.aspect, Use::TransferSrc);
-        io.rec.image_use(new.image, new.aspect, Use::TransferDst);
+        if multisampled_depth {
+            io.rec.image_initialize(image, new.aspect, issue::barrier::Initialize { range: copied, aspects: old.aspect });
+        } else {
+            io.rec.image_use(image, new.aspect, Use::TransferDst);
+        }
         let regions: Vec<vk::ImageCopy> = (0..old.levels)
             .map(|level| {
                 let sub = vk::ImageSubresourceLayers { aspect_mask: old.aspect, mip_level: level, base_array_layer: 0, layer_count: old.layers };
@@ -557,7 +567,21 @@ impl NativeImages {
             })
             .collect();
         let cmd = io.rec.cmd();
-        unsafe { c.device.cmd_copy_image(cmd, old.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, new.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &regions) };
+        if let Some(why) = io.rec.failed().or_else(|| (cmd == vk::CommandBuffer::null()).then_some(name::IMAGE_MSAA_COPY)) {
+            if let Some(failed) = self.surf_insert(base, old) {
+                self.bury(failed);
+            }
+            self.restore_rows(base, rollback);
+            self.link_overlaps(base);
+            return Err(why);
+        }
+        unsafe { c.device.cmd_copy_image(cmd, old.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &regions) };
+        if multisampled_depth {
+            io.rec.depth_image_copied(old.image, image, copied);
+        }
+        self.restore_rows(base, kept);
+        let new = self.surfaces.get_mut(&base).expect("created image is still held");
+        new.prior_shape_wrote = old.prior_shape_wrote;
         for n in &old.pending {
             if !new.pending.contains(n) {
                 new.pending.push(n.clone());
@@ -682,25 +706,30 @@ impl NativeImages {
                 };
                 // The layout without stencil results covers the depth plane only: the stencil plane is not touched.
                 let aspect = if c2.stencil.is_some() { vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL } else { vk::ImageAspectFlags::DEPTH };
-                io.rec.image_use(e.image, e.aspect, Use::TransferDst);
-                let cmd = io.rec.cmd();
                 let value = vk::ClearDepthStencilValue { depth: c2.depth, stencil: c2.stencil.unwrap_or(0) };
-                unsafe { c.device.cmd_clear_depth_stencil_image(cmd, e.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[layers_range(full_range(aspect, e.levels, e.layers), slices)]) };
-                // The clear covers the whole image when every aspect it has is cleared: the depth plane always, the stencil
-                // plane when HTILE proves it or an independent whole-plane fill still proves it.
-                let stencil_proven = c2.stencil.is_some() || (e.stencil.is_some() && !e.stencil_tiled && e.stencil_absorbed);
-                let whole = stencil_proven || !e.aspect.contains(vk::ImageAspectFlags::STENCIL);
-                let dropped: &[&str] = if stencil_proven { &[name::TARGET_HTILE, "target_depth", name::TARGET_STENCIL] } else { &[name::TARGET_HTILE, "target_depth"] };
-                if c2.stencil.is_some() {
-                    e.stencil_fill = None;
-                    e.stencil_absorbed = false;
+                let range = layers_range(full_range(aspect, e.levels, e.layers), slices);
+                if !Self::record_depth_clear(io, e, range, value) {
+                    return;
                 }
-                e.pending = pending_after_meta_clear(&e.pending, dropped, whole && slices.is_none());
-                let line = format!("{head} cleared to depth {} stencil {:?}{}", c2.depth, c2.stencil, slices.map_or(String::new(), |s| format!(" (slices {}..{})", s.0, s.0 + s.1)));
-                self.after_meta_clear(t.base, if whole { slices.or(Some((0, 0))) } else { None });
-                self.fill_line(line);
+                self.after_htile_clear(t.base, c2, slices, &head);
             }
         }
+    }
+
+    pub(super) fn after_htile_clear(&mut self, base: u64, clear: metaclear::DepthClear, slices: Option<(u32, u32)>, head: &str) {
+        let Some(e) = self.surfaces.get_mut(&base) else { return };
+        // The plane-free ledger can mark a layer whole only when both aspects have proven contents.
+        let stencil_proven = clear.stencil.is_some() || (e.stencil.is_some() && !e.stencil_tiled && e.stencil_absorbed);
+        let whole = stencil_proven || !e.aspect.contains(vk::ImageAspectFlags::STENCIL);
+        let dropped: &[&str] = if stencil_proven { &[name::TARGET_HTILE, "target_depth", name::TARGET_STENCIL] } else { &[name::TARGET_HTILE, "target_depth"] };
+        if clear.stencil.is_some() {
+            e.stencil_fill = None;
+            e.stencil_absorbed = false;
+        }
+        e.pending = pending_after_meta_clear(&e.pending, dropped, whole && slices.is_none());
+        let line = format!("{head} cleared to depth {} stencil {:?}{}", clear.depth, clear.stencil, slices.map_or(String::new(), |s| format!(" (slices {}..{})", s.0, s.0 + s.1)));
+        self.after_meta_clear(base, if whole { slices.or(Some((0, 0))) } else { None });
+        self.fill_line(line);
     }
 
     /// The stencil aspect of the depth image at `base` cleared to `byte`: a whole-plane one-byte fill of its stencil plane
@@ -711,10 +740,23 @@ impl NativeImages {
         if !e.aspect.contains(vk::ImageAspectFlags::STENCIL) {
             return;
         }
+        // VUID-vkCmdClearDepthStencilImage-commandBuffer-cmdpool: the command pool
+        // "must support VK_QUEUE_GRAPHICS_BIT operations". A buffer fill can arrive on
+        // one of the live compute-only queues. Keep the old image and report the owed plane.
+        if e.samples > 1 && !io.rec.graphics_queue() {
+            e.stencil_absorbed = false;
+            e.stencil_hole = true;
+            e.created_holes = true;
+            if !e.pending.iter().any(|why| why == name::TARGET_STENCIL) {
+                e.pending.push(name::TARGET_STENCIL.to_string());
+            }
+            io.holes.hole(Hole::new(name::IMAGE_MSAA_STENCIL_CLEAR_QUEUE, base));
+            return;
+        }
         let (value, aspect) = stencil_plane_clear(byte);
-        io.rec.image_use(e.image, e.aspect, Use::TransferDst);
-        let cmd = io.rec.cmd();
-        unsafe { ctx().device.cmd_clear_depth_stencil_image(cmd, e.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[full_range(aspect, e.levels, e.layers)]) };
+        if !Self::record_depth_clear(io, e, full_range(aspect, e.levels, e.layers), value) {
+            return;
+        }
         e.note_stencil_fill(byte);
         self.fill_line(format!("fill byte {byte:#04x}: depth image {base:#x} stencil plane made by a stencil-aspect clear"));
     }
@@ -726,6 +768,26 @@ impl NativeImages {
         unsafe { ctx().device.cmd_clear_color_image(cmd, e.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[full_range(e.aspect, e.levels, e.layers)]) };
         e.pending = pending_after_meta_clear(&e.pending, &[name::TEXTURE_DCC, name::TARGET_DCC], true);
         self.after_meta_clear(base, Some((0, 0)));
+    }
+
+    fn record_depth_clear(io: &mut Io<'_>, e: &Entry, range: vk::ImageSubresourceRange, value: vk::ClearDepthStencilValue) -> bool {
+        use issue::barrier::{Initialize, Subresources};
+        let init = Initialize { range: Subresources::of(range), aspects: range.aspect_mask };
+        if e.samples > 1 {
+            io.rec.image_initialize(e.image, e.aspect, init);
+        } else {
+            io.rec.image_use(e.image, e.aspect, Use::TransferDst);
+        }
+        let cmd = io.rec.cmd();
+        if cmd == vk::CommandBuffer::null() || io.rec.failed().is_some() {
+            return false;
+        }
+        // Vulkan, Clear Commands: "the same value is written to all samples for any pixels being cleared."
+        unsafe { ctx().device.cmd_clear_depth_stencil_image(cmd, e.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[range]) };
+        if e.samples > 1 {
+            io.rec.depth_image_cleared(e.image, init, range.aspect_mask.contains(vk::ImageAspectFlags::DEPTH).then_some(value.depth));
+        }
+        true
     }
 
     /// A metadata clear establishes whole-image provenance only when it proves every aspect. The level ledger has no planes.

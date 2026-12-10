@@ -34,7 +34,7 @@
 //! another layout. A queue's repeated use of an image inside one batch costs no device work beyond `image_step`'s own. The counters
 //! are plain adds under the lock or relaxed atomics on events that are not per use.
 
-use super::issue::barrier::{ImgState, ImgStep, Watch, image_step, watch_of, writes};
+use super::issue::barrier::{ClearEvidence, DepthLocations, Held as Locations, ImageIntent, ImgState, ImgStep, Initialize, Steps, Subresources, Watch, watch_of, writes};
 use super::issue::seam::Use;
 use super::live::CmdOps;
 use super::submit::MAX_QUEUES;
@@ -231,6 +231,7 @@ struct State {
     ops: Vec<Option<Arc<dyn CmdOps>>>,
     /// Image uses entered (the carried ones included).
     uses: u64,
+    locs: DepthLocations,
 }
 
 /// What the `NFRAME LIVE` row says of images across queues. The recorder adds to these on events that are not per use.
@@ -320,10 +321,51 @@ impl ImageLife {
         }
     }
 
+    pub fn depth_image_created(&self, image: vk::Image, range: Subresources, compatible: bool, initial: Option<Locations>) {
+        self.st.lock().locs.register(image, range, compatible, initial);
+    }
+
+    pub fn depth_image_initial(&self, image: vk::Image) -> Option<Locations> {
+        self.st.lock().locs.initial(image)
+    }
+
+    pub fn depth_copy_locations_offered(&self, image: vk::Image, caps: crate::gpu::native_pass::direct::device::Capabilities) -> bool {
+        self.st.lock().locs.copy_locations_offered(image, caps)
+    }
+
+    pub fn depth_pattern_check(&self, image: vk::Image, range: Subresources, pattern: Locations, evidence: ClearEvidence) -> Result<Option<f32>, &'static str> {
+        let st = self.st.lock();
+        if st.last.get(&image).is_some_and(|last| last.buried) {
+            return Err(USED_AFTER_RESHAPE);
+        }
+        st.locs.check(image, range, pattern, evidence)
+    }
+
+    pub fn depth_image_cleared(&self, image: vk::Image, init: Initialize, depth: Option<f32>) {
+        self.st.lock().locs.cleared(image, init, depth);
+    }
+
+    pub fn depth_image_rendered(&self, image: vk::Image, range: Subresources, pattern: Locations, written: vk::ImageAspectFlags) {
+        self.st.lock().locs.rendered(image, range, pattern, written);
+    }
+
+    pub fn depth_image_copied(&self, src: vk::Image, dst: vk::Image, range: Subresources) {
+        self.st.lock().locs.copied(src, dst, range);
+    }
+
+    #[cfg(test)]
+    pub fn enter(&self, slot: usize, image: vk::Image, aspect: vk::ImageAspectFlags, u: Use, value: u64, covered: &dyn Fn(usize, u64) -> bool) -> Result<Option<ImgStep>, Refuse> {
+        self.enter_steps(slot, image, aspect, u, value, covered, ImageIntent::Preserve).map(|steps| match steps {
+            Steps::None => None,
+            Steps::One(s) => Some(s),
+            Steps::Split(_) => panic!("expected a uniform layout transition"),
+        })
+    }
+
     /// Queue `slot`'s open batch (it signals `value` when it closes) uses `image` as `u`. Ok: the image is claimed and the barrier the
     /// use needs before it, if any. Err: another queue's use of it is not covered (see `Need`); nothing is claimed. The check and
     /// the claim are one step under one lock.
-    pub fn enter(&self, slot: usize, image: vk::Image, aspect: vk::ImageAspectFlags, u: Use, value: u64, covered: &dyn Fn(usize, u64) -> bool) -> Result<Option<ImgStep>, Refuse> {
+    pub fn enter_steps(&self, slot: usize, image: vk::Image, aspect: vk::ImageAspectFlags, u: Use, value: u64, covered: &dyn Fn(usize, u64) -> bool, intent: ImageIntent) -> Result<Steps, Refuse> {
         let mut st = self.st.lock();
         if let Some(l) = st.last.get(&image) {
             // (One flag check inside the lock the use takes anyway.)
@@ -342,7 +384,8 @@ impl ImageLife {
             None if st.born.contains(&image) => Some(ImgState { layout: home_of(aspect), last: None }),
             None => None,
         };
-        let (step, after) = image_step(prior, u, aspect);
+        let (step, after) = intent.step(prior, u, aspect);
+        let steps = st.locs.steps(image, aspect, step, intent.initialization());
         // The marks change only when the old or the new layout is one a descriptor a shader wrote may not name.
         if prior.is_some_and(|p| watch_of(aspect, p.layout) != Watch::None) || watch_of(aspect, after.layout) != Watch::None {
             st.marks[slot].note(image, aspect, after.layout);
@@ -363,7 +406,7 @@ impl ImageLife {
         if wrote {
             st.image_writer[slot] = st.image_writer[slot].max(value);
         }
-        Ok(step)
+        Ok(steps)
     }
 
     /// Queue `slot`'s batch is closing with command buffer `cb`: every image it left in another layout than its home goes home, in one
@@ -373,11 +416,15 @@ impl ImageLife {
             let mut st = self.st.lock();
             let held = std::mem::take(&mut st.held[slot]);
             st.marks[slot].clear();
-            let list: Vec<(vk::Image, vk::ImageAspectFlags, ImgStep)> = held
-                .into_iter()
-                .filter(|(_, h)| h.state.layout != home_of(h.aspect))
-                .map(|(image, h)| (image, h.aspect, ImgStep { old: h.state.layout, new: home_of(h.aspect), after_write: true }))
-                .collect();
+            let mut list = Vec::new();
+            for (image, h) in held {
+                let new = home_of(h.aspect);
+                if h.state.layout == new {
+                    continue;
+                }
+                let step = ImgStep { old: h.state.layout, new, after_write: true, locations: None, range: Subresources::WHOLE };
+                st.locs.steps(image, h.aspect, Some(step), None).append(&mut list, image, h.aspect);
+            }
             (list, st.ops[slot].clone())
         };
         if list.is_empty() {
@@ -433,13 +480,15 @@ impl ImageLife {
             return Vec::new();
         }
         let mut st = self.st.lock();
+        let st = &mut *st;
         let mut out = Vec::with_capacity(moves.len());
         for (image, aspect, new) in moves {
             let Some(h) = st.held[slot].get_mut(&image) else { continue };
             if h.state.layout == new {
                 continue;
             }
-            out.push((image, aspect, ImgStep { old: h.state.layout, new, after_write: true }));
+            let step = ImgStep { old: h.state.layout, new, after_write: true, locations: None, range: Subresources::WHOLE };
+            st.locs.steps(image, aspect, Some(step), None).append(&mut out, image, aspect);
             h.state = ImgState { layout: new, last: Some(Use::Write) };
             st.marks[slot].note(image, aspect, new);
         }
@@ -474,6 +523,7 @@ impl ImageLife {
     pub fn retire(&self, image: vk::Image) -> [u64; MAX_QUEUES] {
         let mut st = self.st.lock();
         st.born.remove(&image);
+        st.locs.forget(image);
         st.last.remove(&image).unwrap_or_default().value
     }
 
@@ -871,5 +921,31 @@ mod tests {
             }
         }
         assert!(sites >= 10, "found {sites} image_use sites");
+    }
+
+    // ---- depth sample locations: the live queues' transitions chain them as the replay recorder's do (`set_locations`, `ImgStep::locations`, `Retake`) ----
+
+
+    #[test]
+    fn depth_sample_history_survives_home_return_moves_and_retirement() {
+        let life = ImageLife::new();
+        let image = img(91);
+        let range = Subresources { mip: 0, levels: 1, layer: 0, layers: 1 };
+        let standard = super::super::msaa::depth_pattern(4, &super::super::msaa::Locations::Standard).unwrap();
+        let custom = (4, false, [0x13; 32]);
+        let read = Use::Read;
+        let depth = vk::ImageAspectFlags::DEPTH;
+        life.depth_image_created(image, range, true, Some(standard));
+        assert_eq!(life.depth_pattern_check(image, range, standard, ClearEvidence::Recorded), Ok(None));
+        go(&life, 0, image, depth, Use::Depth { write: true }, 1);
+        life.depth_image_rendered(image, range, standard, depth);
+        assert_eq!(life.depth_pattern_check(image, range, custom, ClearEvidence::Recorded), Err(super::super::issue::barrier::PATTERN_CHANGE));
+        assert_eq!(go(&life, 0, image, depth, read, 1).unwrap().locations, Some(standard));
+        life.close_batch(0, vk::CommandBuffer::null());
+        let step = go(&life, 1, image, depth, Use::Depth { write: true }, 2).unwrap();
+        assert_eq!((step.old, step.locations), (home_of(depth), Some(standard)));
+        life.close_batch(1, vk::CommandBuffer::null());
+        life.retire(image);
+        assert_eq!(life.depth_pattern_check(image, range, custom, ClearEvidence::Recorded), Ok(None));
     }
 }

@@ -191,6 +191,7 @@ pub fn depth_target_spec(regs: &Regs) -> Result<TargetSpec, &'static str> {
 
 /// What the registers of a target say about its metadata (DCC or HTILE): where it is, how big it is, and what a clear of
 /// it asks for (`metaclear.rs`).
+#[derive(Clone, Copy)]
 pub(super) struct MetaBind {
     /// The metadata's guest base and byte size (or why the size is not proven).
     pub(super) base: u64,
@@ -201,6 +202,17 @@ pub(super) struct MetaBind {
 }
 
 impl MetaBind {
+    pub(super) fn depth_clear(&self, pending: &metaclear::Pending, target: &TargetSpec, layers: u32) -> Option<(metaclear::MetaFill, (u32, u32), metaclear::DepthClear)> {
+        if layers != target.layers {
+            return None;
+        }
+        let size = self.size.ok()?;
+        let (metaclear::Found::Whole(fill), slices) = super::planes::find_fill(pending, self.base, size, layers, target.slice, target.slice_count) else { return None };
+        let MetaKind::Htile { depth_bits, stencil_clear, tile_stencil_disabled } = self.kind else { return None };
+        let value = metaclear::htile_clear(fill.word, depth_bits, stencil_clear, tile_stencil_disabled, target.format).ok()?;
+        Some((fill, slices.unwrap_or((0, layers)), value))
+    }
+
     /// The metadata bytes a write through the target can change: the metadata's own extent, or from its base on as far as any
     /// fill goes when its size is not proven. One rule for a target that binds (`meta_clear`) and one that was only noted from
     /// its registers (`ImageStore::unrun_target_write`).
@@ -209,6 +221,7 @@ impl MetaBind {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum MetaKind {
     Dcc {
         comp_swap: u32,
@@ -224,6 +237,36 @@ pub(super) enum MetaKind {
         /// DB_STENCIL_INFO.TILE_STENCIL_DISABLE.
         tile_stencil_disabled: bool,
     },
+}
+
+/// A proved HTILE clear that covers exactly the layer opened by this rendering instance.
+/// The pending fill is consumed only when the instance actually opens.
+pub struct DepthClearJob {
+    pub(super) image: vk::Image,
+    pub(super) target: TargetSpec,
+    pub(super) meta: MetaBind,
+    pub(super) fill: metaclear::MetaFill,
+    pub(super) slices: (u32, u32),
+    pub(super) value: metaclear::DepthClear,
+}
+
+impl NativeImages {
+    pub(super) fn bind_depth(&mut self, io: &mut Io<'_>, regs: &Regs, defer: bool) -> Result<(Surface, Option<DepthClearJob>), &'static str> {
+        let t = depth_target_spec(regs)?;
+        let meta = (!self.meta.is_empty()).then(|| htile_bind(regs, &t));
+        if let Some(m) = &meta {
+            if !t.compressed || self.meta.find(m.base, m.base.saturating_add(1)) == metaclear::Found::None {
+                let line = format!("meta htile: depth target {:#x} {:?}, TILE_SURFACE_ENABLE {}, htile base {:#x}: no pending fill holds it ({} pending)", t.base, t.format, t.compressed as u8, m.base, self.meta.len());
+                self.fill_line(line);
+            }
+        }
+        let meta = meta.filter(|_| t.compressed);
+        let stencil = if t.stencil && t.stencil_base != 0 { stencil_bytes(&t, ctx_reg(regs, 0x28044), t.stencil_base).ok() } else { None };
+        let (surface, clear) = self.target_with_clear(io, t, Made::Depth, meta, stencil, defer)?;
+        self.note_compression(surface.base, t.compressed);
+        self.refill_for_target(io, surface.base, (t.slice, t.slice_count.max(1)))?;
+        Ok((surface, clear))
+    }
 }
 
 /// Colour slot `slot`'s DCC base (CB_COLORn_DCC_BASE and its high bits, Mesa gfx103.json).
@@ -290,6 +333,9 @@ pub(super) fn htile_bind(regs: &Regs, t: &TargetSpec) -> MetaBind {
     let base = htile_base(regs);
     // DB_HTILE_SURFACE (0x28ABC) bit 18, PIPE_ALIGNED.
     let pipe_aligned = ctx_reg(regs, 0x28ABC) & (1 << 18) != 0;
+    // AMD addrlib, Gfx10Lib::HwlComputeHtileInfo: the depth metadata block extent and slice size
+    // are computed from the dimensions and swizzle, independent of sample count. This proves a
+    // fill of the entire slice, without interpreting the within-slice HTILE addressing equation.
     let size = metaclear::htile_size(t.width, t.height, t.layers, t.sw_mode, pipe_aligned);
     MetaBind {
         base,
@@ -389,6 +435,10 @@ impl NativeImages {
     }
 
     pub(super) fn target(&mut self, io: &mut Io<'_>, t: TargetSpec, made: Made, meta: Option<MetaBind>, stencil: Option<GuestRange>) -> Result<Surface, &'static str> {
+        self.target_with_clear(io, t, made, meta, stencil, false).map(|(surface, _)| surface)
+    }
+
+    pub(super) fn target_with_clear(&mut self, io: &mut Io<'_>, t: TargetSpec, made: Made, meta: Option<MetaBind>, stencil: Option<GuestRange>, defer_clear: bool) -> Result<(Surface, Option<DepthClearJob>), &'static str> {
         let depth = made == Made::Depth;
         // A bind of another format or size over memory an image of this base holds: a native engine's own image of the shape.
         // The planes of a depth target are the memory an earlier read or write made a colour image of (R32 over the depth
@@ -453,7 +503,7 @@ impl NativeImages {
             }
             // A multisampled depth image rendered under custom sample locations has the flag for them (`msaaimg::create_flags`): one made without it
             // is made again, with its layers and contents (`regrow`), the first time it is so rendered.
-            let remake = depth && self.locations_now && e.samples > 1 && !e.locations;
+            let remake = depth && self.depth_pattern.is_some_and(|(_, custom)| custom) && e.samples > 1 && !e.locations;
             if e.layers < t.layers || remake {
                 if let Err(why) = self.regrow(io, t.base, t.layers.max(e.layers), remake) {
                     return Err(self.put_back_planes(planes, why));
@@ -526,7 +576,7 @@ impl NativeImages {
                 dcc_clear: None,
                 skip_layers: 0,
                 samples: t.samples,
-                locations: self.locations_now,
+                locations: self.depth_pattern.is_some_and(|(_, custom)| custom),
             };
             // The rows the ledger kept for the imported depth plane (what the read image's writers did) outlive the new image's
             // own creation records, as `grow` keeps them.
@@ -553,9 +603,16 @@ impl NativeImages {
                 e.stencil_sw_mode = t.stencil_sw_mode;
             }
         }
-        if let Some(m) = meta {
+        let clear = meta.and_then(|m| {
+            let e = &self.surfaces[&t.base];
+            if defer_clear && e.samples > 1 && e.aspect.contains(vk::ImageAspectFlags::DEPTH) {
+                if let Some((fill, slices, value)) = m.depth_clear(&self.meta, &t, e.layers).filter(|(_, slices, _)| *slices == (t.slice, 1)) {
+                    return Some(DepthClearJob { image: e.image, target: t, meta: m, fill, slices, value });
+                }
+            }
             self.meta_clear(io, &t, m);
-        }
+            None
+        });
         let aspect = self.surfaces[&t.base].aspect;
         let ty = if t.slice_count == 1 { vk::ImageViewType::TYPE_2D } else { vk::ImageViewType::TYPE_2D_ARRAY };
         let view = self.view(
@@ -563,7 +620,8 @@ impl NativeImages {
             ViewKey { ty: ty.as_raw(), format: t.format.as_raw(), aspect: aspect.as_raw(), comps: [0; 4], levels: (0, 1), layers: (t.slice, t.slice_count), min_lod: 0, purpose: if depth { Purpose::Depth } else { Purpose::Color } },
         )?;
         let image = self.surfaces[&t.base].image;
-        Ok(self.remember(Surface { base: t.base, image, view, format: t.format, extent: vk::Extent3D { width: t.width, height: t.height, depth: 1 }, aspect, image_aspect: aspect }, true))
+        let surface = self.remember(Surface { base: t.base, image, view, format: t.format, extent: vk::Extent3D { width: t.width, height: t.height, depth: 1 }, aspect, image_aspect: aspect }, true);
+        Ok((surface, clear))
     }
 
     /// The frame's line for a target whose DCC or HTILE start hole stays: which condition of the whole-record rule failed (a

@@ -784,7 +784,8 @@ pub(super) fn live_witnesses(clip: (u32, u32), clamp: u32, shader: (u32, u32), v
 // (`emit::State::from_facts`) both call, each with its own inputs: the old side fills them from the CP's registers,
 // the native side from sealed records. No lock, no allocation.
 
-pub(in crate::gpu) use super::emit::{RasterEmission, State as EmitState};
+pub(in crate::gpu) use super::emit::{BiasUnit, RasterEmission, State as EmitState};
+pub(in crate::gpu) use super::emit::{BIAS_UNIT_RANGE, BIAS_UNORM_ON_FLOAT, POINT_SIZE_ONE};
 
 /// DB_DEPTH_CONTROL ZFUNC / STENCILFUNC.
 #[inline(always)]

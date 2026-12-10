@@ -1200,6 +1200,9 @@ fn init_inner() -> Result<(), String> {
             .dual_src_blend(core.dual_src_blend != 0)
             .logic_op(core.logic_op != 0)
             .fill_mode_non_solid(core.fill_mode_non_solid != 0)
+            // Points of another size than 1.0 (Vulkan, largePoints: "If this feature is not enabled, only a point size of 1.0 written by a
+            // shader is supported"): enabled where the device offers it, so `Capabilities::large_points` is an enabled feature.
+            .large_points(core.large_points != 0)
             .depth_clamp(core.depth_clamp != 0)
             .depth_bias_clamp(core.depth_bias_clamp != 0)
             .sampler_anisotropy(core.sampler_anisotropy != 0)

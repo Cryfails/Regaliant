@@ -14,6 +14,10 @@ pub(in crate::gpu) enum ShaderState {
     /// The depth clamp range of the draw's own (VK_EXT_depth_clamp_control, mode USER_DEFINED_RANGE): minDepthClamp, maxDepthClamp
     /// as f32 bits; `None` is the viewport's range (mode VIEWPORT_RANGE).
     DepthClampRange(Option<[u32; 2]>),
+    /// The depth bias in the FLOAT representation (VK_EXT_depth_bias_control, `vkCmdSetDepthBias2EXT` with a `VkDepthBiasRepresentationInfoEXT` of
+    /// `VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT` and `depthBiasExact`): constant factor, clamp and slope factor as f32 bits. The constant factor is a
+    /// factor of the constant r = 1.
+    DepthBiasFloat([u32; 3]),
     RasterSamples(vk::SampleCountFlags),
     SampleMask(vk::SampleCountFlags, [vk::SampleMask; 2]),
     AlphaToCoverage(vk::Bool32),
@@ -38,6 +42,20 @@ impl ShaderState {
                     if let Some(set) = crate::gpu::native_pass::direct::device::set_depth_clamp_range() {
                         let r = range.map(|r| r.map(f32::from_bits));
                         set(cb, i32::from(r.is_some()), r.as_ref().map_or(std::ptr::null(), |r| r as *const [f32; 2]));
+                    }
+                }
+                Self::DepthBiasFloat(bias) => {
+                    if let Some(set) = crate::gpu::native_pass::direct::device::set_depth_bias2() {
+                        let [constant, clamp, slope] = bias.map(f32::from_bits);
+                        let mut rep = vk::DepthBiasRepresentationInfoEXT::default()
+                            .depth_bias_representation(vk::DepthBiasRepresentationEXT::FLOAT)
+                            .depth_bias_exact(true);
+                        let info = vk::DepthBiasInfoEXT::default()
+                            .depth_bias_constant_factor(constant)
+                            .depth_bias_clamp(clamp)
+                            .depth_bias_slope_factor(slope)
+                            .push_next(&mut rep);
+                        set(cb, &info);
                     }
                 }
                 Self::RasterSamples(samples) => (f.cmd_set_rasterization_samples_ext)(cb, samples),

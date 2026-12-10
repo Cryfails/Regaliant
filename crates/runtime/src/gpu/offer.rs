@@ -48,6 +48,7 @@ features! {
     uniform_and_storage_buffer8_bit_access, buffer_device_address, shader_sampled_image_array_non_uniform_indexing,
     shader_storage_image_array_non_uniform_indexing, shader_uniform_texel_buffer_array_non_uniform_indexing,
     shader_storage_texel_buffer_array_non_uniform_indexing, runtime_descriptor_array,
+    vulkan_memory_model, vulkan_memory_model_device_scope,
     // VkPhysicalDeviceVulkan13Features
     dynamic_rendering, synchronization2, maintenance4, pipeline_creation_cache_control, subgroup_size_control, compute_full_subgroups,
     // extension features (false where the extension is not offered)
@@ -355,6 +356,8 @@ impl Report {
                 shader_uniform_texel_buffer_array_non_uniform_indexing: b(f12.shader_uniform_texel_buffer_array_non_uniform_indexing),
                 shader_storage_texel_buffer_array_non_uniform_indexing: b(f12.shader_storage_texel_buffer_array_non_uniform_indexing),
                 runtime_descriptor_array: b(f12.runtime_descriptor_array),
+                vulkan_memory_model: b(f12.vulkan_memory_model),
+                vulkan_memory_model_device_scope: b(f12.vulkan_memory_model_device_scope),
                 dynamic_rendering: b(f13.dynamic_rendering),
                 synchronization2: b(f13.synchronization2),
                 maintenance4: b(f13.maintenance4),
@@ -499,6 +502,8 @@ const RULES: &[Rule] = &[
     (C::UniformTexelBufferArrayNonUniformIndexing as u32, "UniformTexelBufferArrayNonUniformIndexing", |r| r.features.shader_uniform_texel_buffer_array_non_uniform_indexing),
     (C::StorageTexelBufferArrayNonUniformIndexing as u32, "StorageTexelBufferArrayNonUniformIndexing", |r| r.features.shader_storage_texel_buffer_array_non_uniform_indexing),
     (C::StorageImageArrayDynamicIndexing as u32, "StorageImageArrayDynamicIndexing", |r| r.features.shader_storage_image_array_dynamic_indexing),
+    (C::VulkanMemoryModel as u32, "VulkanMemoryModel", |r| r.features.vulkan_memory_model),
+    (C::VulkanMemoryModelDeviceScope as u32, "VulkanMemoryModelDeviceScope", |r| r.features.vulkan_memory_model_device_scope),
     (C::StencilExportEXT as u32, "StencilExportEXT", |r| has_ext(r, "VK_EXT_shader_stencil_export")),
     (C::FragmentBarycentricKHR as u32, "FragmentBarycentricKHR", |r| r.features.fragment_shader_barycentric),
 ];

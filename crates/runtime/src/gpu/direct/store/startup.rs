@@ -222,6 +222,7 @@ struct Ready {
     vs_recipe: RecipeRange,
     ps_recipe: Option<RecipeRange>,
     ps_shader_control: Option<u32>,
+    pops_delivery_mask: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -401,6 +402,7 @@ pub(in crate::gpu) struct GraphicsEntry {
     pub ps_tests_declare: rdna::translate::TestsDeclare,
     /// The pixel stage declares the pixel interlock (`Spec::pops_interlock`); false without a pixel stage.
     pub ps_pops_interlock: bool,
+    pub pops_delivery_mask: u32,
     /// Whether each stage's module (vertex, pixel) leaves its f32 denormals to the device: the stage's own float mode against what the
     /// device reports it offers (`spirv_code::denorm32_left`; the device's offers are in the store's key, so the answer is the one the
     /// store was made for). False for a stage with no float mode and for a missing pixel stage.
@@ -609,7 +611,7 @@ impl NativeStore {
     fn admit(
         &mut self, id: u64, program: &super::Program, staged: Staged<'_>, missing: &mut u64,
     ) -> Result<Result<u64, Poison>, String> {
-        let Staged { objects, recipes, headers, vs_spec, ps_spec, mrt_classes, ps_shader_control } = staged;
+        let Staged { objects, recipes, headers, vs_spec, ps_spec, mrt_classes, ps_shader_control, pops_delivery_mask } = staged;
         // Handles are u16 and recipe rows are addressed by u32: a program past either is not admitted.
         if self.handles.len() >= MAX_PROGRAMS {
             *missing += 1;
@@ -647,7 +649,7 @@ impl NativeStore {
             handle, prepared, headers, vs_key, ps_key, vs_spec, ps_spec,
             bindings: program.bindings.clone(), vs_write_bits: program.vs.write_bits.clone(),
             ps_write_bits: program.ps.as_ref().and_then(|stage| stage.write_bits.clone()),
-            vs_recipe, ps_recipe, ps_shader_control,
+            vs_recipe, ps_recipe, ps_shader_control, pops_delivery_mask,
         });
         Ok(Ok(id))
     }
@@ -723,6 +725,7 @@ impl NativeStore {
             ps_early_tests: ready.ps_spec.as_ref().is_some_and(|spec| spec.early_tests),
             ps_tests_declare: ready.ps_spec.as_ref().map_or(rdna::translate::TestsDeclare::Nothing, |spec| spec.tests_declare),
             ps_pops_interlock: ready.ps_spec.as_ref().is_some_and(|spec| spec.pops_interlock),
+            pops_delivery_mask: ready.pops_delivery_mask,
             denorm32_left: {
                 let d = crate::gpu::vk::float_facts();
                 let left = |spec: Option<&Spec>| spec.and_then(|s| s.float_mode).is_some_and(|fm| crate::gpu::spirv_code::denorm32_left(fm, &d));
@@ -948,6 +951,7 @@ pub(super) struct Staged<'a> {
     ps_spec: Option<Spec>,
     mrt_classes: MrtClasses,
     ps_shader_control: Option<u32>,
+    pops_delivery_mask: u32,
 }
 
 #[cfg(test)]
@@ -980,6 +984,12 @@ fn check_stored_pops(shader: u32, interlock_module: bool, pixel_interlock: bool)
     Ok(())
 }
 
+fn stored_pops_delivery(words: &[u32], spec: &Spec) -> Result<u32, &'static str> {
+    use rdna::translate::pops;
+    let code = rdna::decode_native_program(words).map_err(|_| pops::WAIT_SEQUENCE)?;
+    pops::delivery_mask(&code, spec).map_err(|e| pops::refusal(&e).unwrap_or(pops::WAIT_SEQUENCE))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn stage_record<'a>(
     c: &'a runtime_vk::Ctx, d: &'a Device, folder: &Folder, captured: u64, id: u64, program: &super::Program, modules: Modules,
@@ -1004,6 +1014,16 @@ fn stage_record<'a>(
             return Ok(Err(poison));
         }
     }
+    let pops_delivery_mask = match program.ps.as_ref().zip(ps_spec.as_ref()) {
+        Some((record, spec)) if spec.pops_interlock => match stored_pops_delivery(&record.code, spec) {
+            Ok(mask) => mask,
+            Err(name) => {
+                *missing += 1;
+                return Ok(Err(Poison::PixelOrder(name)));
+            }
+        },
+        _ => 0,
+    };
     let mut mrt_classes = [None; 8];
     if let Some((spec, (_, facts))) = ps_spec.as_ref().zip(modules.fs) {
         for (slot, class) in mrt_classes.iter_mut().enumerate() {
@@ -1028,7 +1048,7 @@ fn stage_record<'a>(
         Ok(loaded) => loaded,
         Err(error) => return Ok(Err(load_refusal(error, captured, incompatible, missing))),
     };
-    Ok(Ok(Staged { objects, recipes, headers, vs_spec, ps_spec, mrt_classes, ps_shader_control }))
+    Ok(Ok(Staged { objects, recipes, headers, vs_spec, ps_spec, mrt_classes, ps_shader_control, pops_delivery_mask }))
 }
 
 /// Keys staged on the threads at a time.
@@ -1186,7 +1206,7 @@ fn lowered_sgpr_rows<'a>(handles: impl Iterator<Item = (u64, Option<&'a Lowered>
 }
 
 fn equivalent(a: &Ready, b: &Ready, arena: &[RecipeRow]) -> Result<(), Poison> {
-    if a.ps_shader_control != b.ps_shader_control { return Err(Poison::ShaderControl); }
+    if a.ps_shader_control != b.ps_shader_control || a.pops_delivery_mask != b.pops_delivery_mask { return Err(Poison::ShaderControl); }
     if a.vs_recipe.rows(arena) != b.vs_recipe.rows(arena)
         || a.ps_recipe.map(|r| r.rows(arena)) != b.ps_recipe.map(|r| r.rows(arena))
     {
@@ -1357,7 +1377,7 @@ mod tests {
                     handle: 0, headers, vs_key, ps_key: None,
                     vs_spec: spec.clone(), ps_spec: None, bindings: Vec::new(),
                     vs_write_bits: Some(Vec::new()), ps_write_bits: None,
-                    vs_recipe, ps_recipe: None, ps_shader_control,
+                    vs_recipe, ps_recipe: None, ps_shader_control, pops_delivery_mask: 0,
                     prepared: PreparedObjects::plain(
                         GraphicsShaders { vertex: vk::ShaderEXT::null(), geometry: vk::ShaderEXT::null(), fragment: vk::ShaderEXT::null() },
                         vk::DescriptorSetLayout::null(), vk::PipelineLayout::null(), 0, false, false,
@@ -1413,7 +1433,7 @@ mod tests {
             handle, headers, vs_key: StageKey::record(&program.vs, &spec), ps_key: None,
             vs_spec: spec, ps_spec: None, bindings: Vec::new(),
             vs_write_bits: Some(Vec::new()), ps_write_bits: None,
-            vs_recipe: RecipeRange { start: 0, count: 0 }, ps_recipe: None, ps_shader_control: None,
+            vs_recipe: RecipeRange { start: 0, count: 0 }, ps_recipe: None, ps_shader_control: None, pops_delivery_mask: 0,
             prepared: PreparedObjects::plain(
                 GraphicsShaders { vertex: vk::ShaderEXT::null(), geometry: vk::ShaderEXT::null(), fragment: vk::ShaderEXT::null() },
                 vk::DescriptorSetLayout::null(), vk::PipelineLayout::null(), generation, false, false,

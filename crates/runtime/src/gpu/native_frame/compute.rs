@@ -747,8 +747,11 @@ pub fn content_hash(words: &[u32]) -> u64 {
 
 /// How many leading words of `code` the program covers: up to its last decoded instruction.
 pub fn program_extent(code: &[u32]) -> Result<usize, &'static str> {
-    let insts = rdna::decode_program(code).map_err(|_| refusal::PGM_UNDECODABLE)?;
+    let insts = rdna::decode_native_program(code).map_err(|_| refusal::PGM_UNDECODABLE)?;
     let last = insts.last().ok_or(refusal::PGM_EMPTY)?;
+    if insts.iter().filter_map(rdna::Inst::branch_target).any(|pc| insts.binary_search_by_key(&pc, |i| i.pc).is_err()) {
+        return Err(refusal::PGM_UNDECODABLE);
+    }
     let words = (last.pc / 4 + last.len as u32) as usize;
     Ok(words.min(code.len()))
 }
@@ -2475,7 +2478,7 @@ impl SeamCompute {
             if program != 0 && content_hash(&words[..n]) != program {
                 continue;
             }
-            let insts = rdna::decode_program(&words[..n]).map_err(|_| refusal::PGM_UNDECODABLE)?;
+            let insts = rdna::decode_native_program(&words[..n]).map_err(|_| refusal::PGM_UNDECODABLE)?;
             let plan = rdna::analysis::analyze_seeded(&insts, user_sgprs as u16, 0, false, &seeds);
             if !plan.errors.is_empty() {
                 return Err(refusal::PLAN_ERRORS);

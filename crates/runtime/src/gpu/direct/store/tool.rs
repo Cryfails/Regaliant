@@ -501,7 +501,7 @@ fn canonical_plain(mut program: Program, modes: &crate::gpu::offer_modes::Modes)
         spec.wave64 = inputs.wave64;
         spec.ps_input_addr = inputs.input_addr;
         spec.ps_inputs = ps_inputs.clone().unwrap_or_default();
-        let code = rdna::decode_program(&stage.code).map_err(|error| format!("decode stored code: {}", error.0))?;
+        let code = rdna::decode_native_program(&stage.code).map_err(|error| format!("decode stored code: {}", error.0))?;
         if code.iter().any(|inst| inst.enc == rdna::Enc::Vintrp && inst.intrp_attr() as usize >= spec.ps_inputs.len()) {
             return Err(PIXEL_INPUT_CONTROL.into());
         }
@@ -1435,6 +1435,19 @@ mod tests {
         }
         program.ps = Some(ps);
         program
+    }
+
+    #[test]
+    fn pops_store_translation_keeps_the_stable_reason_with_stage_context() {
+        use rdna::translate::pops;
+        let words = [0xbe94_03ef, 0xbf81_0000]; // s_mov_b32 s20, src_pops_exiting_wave_id
+        let capture = captured_ps(vec![0xbf81_0000], 1 << 16, 0, false, 0);
+        let mut key = capture.ps.unwrap().key_spec().unwrap();
+        key.pops_interlock = true;
+        let error = crate::gpu::shaders::translate_code_unkept(&words, crate::gpu::native_frame::compute::content_hash(&words), key)
+            .err().expect("standalone source 239 must refuse");
+        assert_eq!(pops::refusal(&error), Some(pops::COLLISION_STATE), "{error}");
+        assert!(error.contains("Fragment shader"));
     }
 
     #[test]

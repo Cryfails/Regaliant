@@ -4214,6 +4214,9 @@ impl DrawLane {
                 if program.ps_pops_interlock != interlock {
                     return Err(targets::refusal::PS_SHADER_CONTROL_DIFFERS);
                 }
+                if program.pops_delivery_mask != 0 && !ps.no_stage {
+                    targets::pops_delivery(regs, program.pops_delivery_mask)?;
+                }
                 if interlock && cx.unrun.is_replay() && !ps.no_stage {
                     cx.images.note_ps_order(targets::ps_rows::OVERLAP_INTERLOCK);
                 }

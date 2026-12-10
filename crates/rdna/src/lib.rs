@@ -194,7 +194,7 @@ impl Inst {
     pub fn is_endpgm(&self) -> bool {
         // S_ENDPGM (1) and S_ENDPGM_ORDERED_PS_DONE (30, "End of program; signal that a wave has exited its POPS critical section and
         // terminate wavefront", RDNA 2 ISA, SOPP table): both end the program.
-        self.enc == Enc::Sopp && (self.op == 1 || self.op == 30)
+        self.enc == Enc::Sopp && native_end_opcode(self.op)
     }
 
     /// Branch target byte offset (SOPP branches): pc + 4 + simm16 * 4.
@@ -674,6 +674,24 @@ pub fn decode(code: &[u32], i: usize) -> Result<Inst, DecodeError> {
 /// Decodes a whole program (stops after s_endpgm at top level of straight-line
 /// code is reached and no branch targets lie beyond it).
 pub fn decode_program(code: &[u32]) -> Result<Vec<Inst>, DecodeError> {
+    decode_program_with_end(code, false)
+}
+
+/// Native code can also end with S_ENDPGM_ORDERED_PS_DONE.
+pub fn decode_native_program(code: &[u32]) -> Result<Vec<Inst>, DecodeError> {
+    decode_program_with_end(code, true)
+}
+
+fn native_end_opcode(op: u16) -> bool {
+    matches!(op, 1 | 30)
+}
+
+/// Raw prefix prefilter. The caller still decodes the word at an instruction boundary.
+pub fn native_end_word(word: u32) -> bool {
+    word >> 23 == 0x17f && native_end_opcode(bits(word, 16, 7) as u16)
+}
+
+fn decode_program_with_end(code: &[u32], native: bool) -> Result<Vec<Inst>, DecodeError> {
     let mut out = Vec::new();
     let mut i = 0usize;
     let mut max_target = 0usize;
@@ -683,10 +701,12 @@ pub fn decode_program(code: &[u32]) -> Result<Vec<Inst>, DecodeError> {
         if inst.enc == Enc::Sopp {
             if let Some(n) = inst.name() {
                 if n.starts_with("s_branch") || n.starts_with("s_cbranch") {
-                    let t = (i as i64 + (inst.simm16() as i16) as i64) as usize;
-                    max_target = max_target.max(t);
+                    let t = i as i64 + i64::from(inst.simm16() as i16);
+                    if !native || t >= 0 {
+                        max_target = max_target.max(t as usize);
+                    }
                 }
-                let end = n == "s_endpgm";
+                let end = if native { inst.is_endpgm() } else { n == "s_endpgm" };
                 out.push(inst);
                 if end && i > max_target {
                     break;

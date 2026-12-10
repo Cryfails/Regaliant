@@ -363,6 +363,15 @@ fn valu_sig(i: &Inst, name: &str) -> Result<Sig, &'static str> {
     })
 }
 
+/// Scalar source consumers share VALU instruction signatures with VGPR extent analysis.
+pub(crate) fn valu_source_widths(i: &Inst) -> Option<[u16; 3]> {
+    Some(valu_sig(i, i.base_name()?).ok()?.src.map(|src| match src {
+        Src::Unused => 0,
+        Src::Scalar => 1,
+        Src::Vec(width) => u16::from(width),
+    }))
+}
+
 fn valu(i: &Inst, name: &str, acc: &mut Acc) -> Result<(), &'static str> {
     let s = if name.starts_with("v_movrel") || name == "v_swaprel_b32" {
         // The explicit fields of the relative forms are one VGPR each (the base registers), RDNA2 ISA 12.8.

@@ -2014,6 +2014,7 @@ pub struct GraphicsProgram {
     /// The pixel stage was built with the pixel interlock (`Spec::pops_interlock`: the draw's PRIMITIVE_ORDERED_PIXEL_SHADER on a device that
     /// offers it, `targets::pops_form`): the draw's own word must give the same form.
     pub ps_pops_interlock: bool,
+    pub pops_delivery_mask: u32,
     /// Whether the vertex and the pixel module leave their f32 denormals to the device (`spirv_code::denorm32_left`): the draw tells the image
     /// store the modules it ran by their handles, for the replay census's row `float_denorm32_device_choice` (`ImageStore::note_float_module`).
     pub denorm32_left: [bool; 2],
@@ -2049,6 +2050,7 @@ impl GraphicsProgram {
         p.ps_early_tests = false;
         p.ps_tests_declare = rdna::translate::TestsDeclare::Nothing;
         p.ps_pops_interlock = false;
+        p.pops_delivery_mask = 0;
         p.denorm32_left[1] = false;
         p.mrt = [None; 8];
         p.form = None;

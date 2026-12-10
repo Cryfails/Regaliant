@@ -155,7 +155,7 @@ impl ComputeCapture {
     /// modifier. Refuses a header that is not a compute header and code that does not decode.
     pub(crate) fn new(header: Vec<u8>, code: &[u32], modifier: u32) -> Result<Self, Refusal> {
         ComputeRegs::read(&header)?;
-        let insts = rdna::decode_program(code).map_err(|e| Refusal::with(refusal::CODE_UNDECODABLE, e.0))?;
+        let insts = rdna::decode_native_program(code).map_err(|e| Refusal::with(refusal::CODE_UNDECODABLE, e.0))?;
         let last = insts.last().ok_or_else(|| Refusal::new(refusal::CODE_UNDECODABLE))?;
         let words = ((last.pc / 4 + u32::from(last.len)) as usize).min(code.len());
         if words > MAX_CODE_WORDS {
@@ -536,7 +536,7 @@ fn table_spec(entries: &[Option<crate::gpu::desc::Tsharp>]) -> Result<ResSpec, &
 /// capture), by the rules the dispatch consumer checks them with (`buffer_spec`, `image_spec`). A resource the dispatch resolved as another kind than the plan names, or an image table, refuses.
 pub(crate) fn resource_specs(capture: &ComputeCapture, resolved: &[Resolved]) -> Result<Vec<ResSpec>, Refusal> {
     let regs = ComputeRegs::read(&capture.header)?;
-    let insts = rdna::decode_program(&capture.code).map_err(|e| Refusal::with(refusal::CODE_UNDECODABLE, e.0))?;
+    let insts = rdna::decode_native_program(&capture.code).map_err(|e| Refusal::with(refusal::CODE_UNDECODABLE, e.0))?;
     let plan = rdna::analysis::analyze_seeded(&insts, regs.user_sgprs() as u16, 0, false, &regs.seeds());
     if !plan.errors.is_empty() {
         return Err(Refusal::with(refusal::TRANSLATE_REFUSED, format!("analysis: {}", normalized(&plan.errors.join("; ")))));
@@ -610,7 +610,7 @@ pub(crate) fn lower_offered(capture: &ComputeCapture, wave64: bool, resources: O
     // The device's own limits besides the engine's (`Offer::workgroup_fits`: maxComputeWorkGroupInvocations, maxComputeWorkGroupSize,
     // maxComputeSharedMemorySize); once per program at the build.
     device_workgroup_fits(local, regs.lds_dwords())?;
-    let insts = rdna::decode_program(&capture.code).map_err(|e| Refusal::with(refusal::CODE_UNDECODABLE, e.0))?;
+    let insts = rdna::decode_native_program(&capture.code).map_err(|e| Refusal::with(refusal::CODE_UNDECODABLE, e.0))?;
     let lanes = if check_lanes { super::lanes::scan(&insts, wave64, threads, u64::from(regs.lds_dwords()) * 4) } else { Default::default() };
     if let Some(form) = lanes.refused {
         return Err(Refusal::with(refusal::CROSS_LANE_UNPROVEN, form));

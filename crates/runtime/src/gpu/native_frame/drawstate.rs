@@ -1157,11 +1157,8 @@ pub enum Kind {
     ///   rasterization turns into no fragment as well (RADV writes SMALL_PRIM_FILTER_ENABLE set for Vulkan, so Vulkan's result
     ///   holds with the filter on; with it off the same primitives rasterize to nothing);
     /// * PA_CL_VTE_CNTL.PERFCOUNTER_REF: a performance counter reference;
-    /// * PA_SC_SHADER_CONTROL.LOAD_COLLISION_WAVEID and LOAD_INTRAWAVE_COLLISION: they make the scan converter hand the hardware's own
-    ///   primitive-ordering data to the wave. Mesa's POPS documentation (docs.mesa3d.org, drivers/amd/hw/pops): both these bits and the same
-    ///   fields of SPI_SHADER_PGM_RSRC2_PS "must be enabled" for the data to arrive. Whether the program reads the words is the program's own
-    ///   RSRC2 (the pixel stage's spec, `translate::RSRC2_LOAD_COLLISION_WAVEID`), and the translation seeds them as constants because the
-    ///   Vulkan interlock orders the program (`translate::POPS_COLLISION_SGPR`), so these two bits select nothing the translation reads.
+    /// * PA_SC_SHADER_CONTROL.LOAD_COLLISION_WAVEID and LOAD_INTRAWAVE_COLLISION deliver separate inputs. An admitted native POPS
+    ///   wait checks the live wave producer enable at draw admission. The shader proof consumes no quad overlap data.
     Free,
     /// The field is read only where another rule has already refused every value that makes it matter, so no value of the field
     /// is read: the user clip plane words behind PA_CL_CLIP_CNTL.UCP_ENA, the viewports above zero behind the vertex stage's

@@ -1381,6 +1381,8 @@ fn init_inner() -> Result<(), String> {
             .storage_buffer8_bit_access(true)
             .uniform_and_storage_buffer8_bit_access(true)
             .shader_int8(offer.report.features.shader_int8)
+            .vulkan_memory_model(modes.pixel_interlock && modes.pops_memory_model)
+            .vulkan_memory_model_device_scope(modes.pixel_interlock && modes.pops_memory_model)
             // The vertex stage's layer and viewport index outputs (`posexport`): with VK_EXT_shader_viewport_index_layer (below).
             .shader_output_layer(vpl_ok)
             .shader_output_viewport_index(vpl_ok);

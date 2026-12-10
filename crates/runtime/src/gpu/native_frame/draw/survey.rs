@@ -230,6 +230,9 @@ impl DrawLane {
                         if program.ps_pops_interlock != (form == targets::PopsForm::Interlock) {
                             out.push(Reason::own(targets::refusal::PS_SHADER_CONTROL_DIFFERS));
                         }
+                        if let Err(name) = targets::pops_delivery(regs, program.pops_delivery_mask) {
+                            out.push(Reason::own(name));
+                        }
                     }
                 }
                 if let (Ok(items), false) = (&p_items, no_stage) {

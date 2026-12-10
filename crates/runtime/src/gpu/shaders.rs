@@ -4261,9 +4261,14 @@ pub(crate) fn translate_code_unkept(code: &[u32], code_hash: u64, key_spec: Spec
         return Err("stored code does not match its hash".into());
     }
     let plan_key = code_hash ^ (key_spec.user_sgprs as u64) << 48 ^ (key_spec.user_base as u64) << 56;
-    let insts = rdna::decode_program(code).map_err(|e| format!("decode stored code: {}", e.0))?;
+    let insts = rdna::decode_native_program(code).map_err(|e| format!("decode stored code: {}", e.0))?;
     let plan = Arc::new(rdna::analysis::analyze_opts(&insts, key_spec.user_sgprs, key_spec.user_base, false));
     if !plan.errors.is_empty() {
+        // Failure of descriptor analysis can itself be a symptom of a collision input
+        // used as a descriptor. Let the native shader proof name that cause.
+        if let Err(error) = rdna::translate::pops::delivery_mask(&insts, &key_spec) {
+            return Err(format!("{error}: {:?} shader {code_hash:#x}", key_spec.stage));
+        }
         return Err(plan.errors.join("; "));
     }
     let spec_hash = {
@@ -4274,7 +4279,10 @@ pub(crate) fn translate_code_unkept(code: &[u32], code_hash: u64, key_spec: Spec
     work::translate_entry();
     // The guest's cross-lane code on the subgroup size this device gives the stage (`offer_modes::Modes::translate`: its frame and size;
     // where the device gives 32 lanes the module is the translation as it was).
-    let out = super::offer_modes::translate_stage(&insts, &plan, &key_spec).map_err(|e| format!("{:?} shader {code_hash:#x}: {e}", key_spec.stage))?;
+    let out = super::offer_modes::translate_stage(&insts, &plan, &key_spec).map_err(|e| match rdna::translate::pops::refusal(&e) {
+        Some(name) => format!("{name}: {:?} shader {code_hash:#x}", key_spec.stage),
+        None => format!("{:?} shader {code_hash:#x}: {e}", key_spec.stage),
+    })?;
     Ok(translated(&insts, out, &plan, plan_key, spec_hash, key_spec))
 }
 

@@ -274,7 +274,7 @@ mod src {
     pub const PRIO: &str = "RDNA 2 ISA 4.1 S_SETPRIO: priority 0 lowest to 3 highest, scheduling only; LLVM AMDGPUUsage PRIORITY: the wavefront's starting priority; the translation takes s_setprio as a nop (rdna translate/alu.rs)";
     pub const PRIV: &str = "LLVM AMDGPUUsage PRIV (the same-named field of SPI_SHADER_PGM_RSRC1_*, Mesa gfx103.json): start in privilege trap handler mode, must be 0; RADV never sets it";
     pub const EXCP: &str = "RDNA 2 ISA MODE.EXCP_EN[8:0] floating point and memory exception enables, Mesa enum EXCP_EN bits 0..8; RADV sets bit 8 (memory violation) only with a trap handler; the engine runs no trap handler";
-    pub const COLLISION: &str = "RDNA 2 ISA 3.12.2 pixel SGPRs: LOAD_COLLISION_WAVEID adds the POPS collision wave id, LOAD_INTRAWAVE_COLLISION the quad overlap word, packed after the user data and prim_mask; Mesa docs.mesa3d.org drivers/amd/hw/pops: DidOverlap 0 skips the wait, the Vulkan interlock orders the program, so the translation seeds both words as constants (translate::ps_collision_sgprs, POPS_COLLISION_SGPR) and the stage's spec carries the two bits";
+    pub const COLLISION: &str = "RDNA 2 ISA 3.12.2 places the enabled POPS inputs after the user data and prim-mask SGPR. Native translation proves the GFX10.3 wave wait or refuses a read of guest collision state";
     pub const SCRATCH: &str = "RDNA 2 ISA 3.12.2: SCRATCH_EN adds the scratch offset SGPR; RADV sets it when the program uses scratch (scratch_bytes_per_wave > 0); the translation has no scratch ring";
     pub const SHARED: &str = "RADV radv_postprocess_config: SHARED_VGPR_CNT in blocks of 8 shared VGPRs (RDNA ref 3.6.5), from the program's own count; the translation has no shared VGPR file";
     pub const TRAP: &str = "RADV radv_postprocess_config: TRAP_PRESENT when a trap handler shader exists; both values pass here and the translation refuses s_trap itself (translate::RSRC2_TRAP_PRESENT)";
@@ -686,16 +686,16 @@ fn iface_refusal_free(regs: &Regs, pins: &[Pin], choices: &[Choice], free: &[(u3
 }
 
 
-/// `s_endpgm`: SOPP opcode 1 with simm16 0 (RDNA 2 instruction set, SOPP encoding).
+#[cfg(test)]
 const END_PGM: u32 = 0xBF81_0000;
 
 /// No instruction of the program leaves it: every branch lands on an instruction start inside it, and none jumps or
 /// calls through a register.
 fn closed_prefix(insts: &[rdna::Inst]) -> bool {
     let end = insts.last().map_or(0, |l| l.pc + l.len as u32 * 4);
-    insts.iter().all(|i| {
+    insts.last().is_some_and(rdna::Inst::is_endpgm) && insts.iter().all(|i| {
         let indirect = i.name().is_some_and(|n| n.starts_with("s_setpc") || n.starts_with("s_swappc") || n.starts_with("s_call"));
-        let lands = i.branch_target().is_none_or(|t| t < end && insts.iter().any(|j| j.pc == t));
+        let lands = i.branch_target().is_none_or(|t| t < end && insts.binary_search_by_key(&t, |j| j.pc).is_ok());
         !indirect && lands
     })
 }
@@ -930,6 +930,11 @@ fn image_type_name(ty: u32) -> &'static str {
         "image_type_unknown:4_reserved", "image_type_unknown:5_reserved", "image_type_unknown:6_reserved", "image_type_unknown:7_reserved",
     ];
     NAMES.get(ty as usize).copied().unwrap_or("image_type_unknown")
+}
+
+fn pops_translation_refusal(error: &str) -> Option<Refuse> {
+    let name = translate::pops::refusal(error)?;
+    Some(Refuse { name, detail: name, addr: None })
 }
 
 fn failed(detail: &'static str) -> Refuse {
@@ -1819,7 +1824,7 @@ pub(crate) fn lod_stats_under(modes: &crate::gpu::offer_modes::Modes, fixed_form
 /// `vs_out`: the vertex stage's recorded PA_CL_VS_OUT_CNTL (None: the record has none). A vertex stage that exports after POS0 has the
 /// layout in its spec (`vs_out_spec`, from the same device offer as a draw's); one without such an export needs no layout.
 pub(crate) fn one_form_recorded_spec(code: &[u32], spec: &mut Spec, vertex: bool, modes: &crate::gpu::offer_modes::Modes, vs_out: Option<u32>) -> Result<(), String> {
-    let insts = rdna::decode_program(code).map_err(|e| format!("decode stored code: {}", e.0))?;
+    let insts = rdna::decode_native_program(code).map_err(|e| format!("decode stored code: {}", e.0))?;
     let plan = rdna::analysis::analyze_opts(&insts, spec.user_sgprs, spec.user_base, false);
     if !plan.errors.is_empty() {
         return Err("plan_errors".into());
@@ -1967,7 +1972,7 @@ impl NativeStages {
         if let Some(known) = self.decoded.get(&hash) {
             return Ok(known.clone());
         }
-        let insts = rdna::decode_program(&words).map_err(|_| cs_refusal::PGM_UNDECODABLE)?;
+        let insts = rdna::decode_native_program(&words).map_err(|_| cs_refusal::PGM_UNDECODABLE)?;
         let writes_memory = translate::writes_memory(&insts);
         let mrtz_alpha = translate::mrtz_alpha(&insts);
         let code = Arc::new(Code { hash, words, insts, writes_memory, mrtz_alpha });
@@ -1989,9 +1994,9 @@ impl NativeStages {
             }
             tried = bytes.len() as u64;
             let words: Vec<u32> = bytes.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
-            for (i, _) in words.iter().enumerate().filter(|(_, w)| **w == END_PGM) {
+            for (i, _) in words.iter().enumerate().filter(|(_, w)| rdna::native_end_word(**w)) {
                 // Decoded from the start, the word must be an instruction of its own (not a literal) and the last one.
-                let Ok(insts) = rdna::decode_program(&words[..=i]) else { continue };
+                let Ok(insts) = rdna::decode_native_program(&words[..=i]) else { continue };
                 if !insts.last().is_some_and(|l| l.is_endpgm() && l.pc as usize == 4 * i) {
                     continue;
                 }
@@ -2169,8 +2174,12 @@ impl NativeStages {
         if kind == StageKind::Fragment {
             spec.tests_declare = targets::tests_declare_of(targets::ctx(regs, DB_SHADER_CONTROL), code.writes_memory, self.device.early_and_late);
         }
-        let planned = self.plan(&code, spec.user_sgprs, spec.user_base)?;
-        let facts = self.facts(mem, &code, &planned, &user, addr, (spec.user_sgprs, spec.user_base))?;
+        let preserve_pops = |error| {
+            translate::pops::delivery_mask(&code.insts, &spec).err().as_deref()
+                .and_then(pops_translation_refusal).unwrap_or(error)
+        };
+        let planned = self.plan(&code, spec.user_sgprs, spec.user_base).map_err(preserve_pops)?;
+        let facts = self.facts(mem, &code, &planned, &user, addr, (spec.user_sgprs, spec.user_base)).map_err(preserve_pops)?;
         self.stand_now.extend(facts.stood.iter().copied());
         spec.resources = facts.spec_resources.clone();
         Self::depth_views(mem, &planned, &facts.resources, &mut spec);
@@ -2239,7 +2248,13 @@ impl NativeStages {
             return Ok(None);
         }
         let pre = self.stage_pre(StageKind::Fragment, regs, mem, addr, None)?;
-        self.stage_post(pre).map(Some)
+        let stage = self.stage_post(pre)?;
+        let mask = stage.tr.out.pops_delivery_mask;
+        if mask != 0 {
+            targets::pops_delivery(regs, mask)
+                .map_err(|name| Refuse { name, detail: name, addr: None })?;
+        }
+        Ok(Some(stage))
     }
 
     /// A dispatch's program and the descriptors its plan names, read as the dispatch lane reads them: the program through the
@@ -2444,6 +2459,9 @@ impl NativeStages {
             // A refusal of the formatted-buffer plan keeps its own name (`rdna::translate::fmtplan::refusal`); any other translator
             // error is `translate_failed`, its text noted once for each.
             use translate::fmtplan::refusal as fr;
+            if let Some(refused) = pops_translation_refusal(&e) {
+                return refused;
+            }
             if let Some(name) = [fr::LDS_TFE, fr::D16, fr::TEXEL_OFFSET_NOT_ELEMENT].into_iter().find(|n| *n == e) {
                 return failed(name);
             }
@@ -2940,6 +2958,28 @@ mod tests {
     fn unregistered_program_with_a_branch_past_its_first_endpgm_is_refused() {
         let arena = Words(vec![BRANCH_PLUS_1, END_PGM, NOP, END_PGM]);
         assert_eq!(NativeStages::unregistered_words(&arena, 0), Err(cs_refusal::PGM_UNREGISTERED));
+    }
+
+    #[test]
+    fn pops_stagedecode_extents_distinguish_ordered_end_from_a_literal() {
+        let literal = 0xbe80_03ff; // s_mov_b32 s0, literal
+        let end = 0xbf9e_0000;
+        let arena = Words(vec![literal, end, NOP, end, NOP]);
+        assert_eq!(NativeStages::unregistered_words(&arena, 0), Ok(vec![literal, end, NOP, end]));
+        assert_eq!(program_extent(&arena.0), Ok(4));
+        let closed = [BRANCH_PLUS_1, END_PGM, NOP, end, NOP];
+        assert_eq!(program_extent(&closed), Ok(4));
+        let bad_target = [BRANCH_PLUS_1, literal, end, end];
+        assert!(NativeStages::unregistered_words(&Words(bad_target.to_vec()), 0).is_err());
+    }
+
+    #[test]
+    fn pops_stagedecode_refusal_keeps_both_names() {
+        for name in [translate::pops::COLLISION_STATE, translate::pops::WAIT_SEQUENCE, translate::pops::INPUT_UNAVAILABLE] {
+            let r = pops_translation_refusal(name).unwrap();
+            assert_eq!((r.name, r.detail, r.addr), (name, name, None));
+        }
+        assert!(pops_translation_refusal("another translation error").is_none());
     }
 
     /// The draw lane's stage decode reads no process memory and calls none of the old core's preparation.
@@ -4288,7 +4328,7 @@ mod r8_tests {
                             assert_eq!(Spec { cs_rsrc2: 0, ..spec }, Spec { cs_rsrc2: 0, ..want.clone() }, "{note}");
                         } else if f.row == "sh-0023" || f.row == "sh-0024" {
                             // The POPS collision loads (cgshdpopsxlate): both values taken, the bit kept in the pixel stage's spec (`RSRC2_PS_BITS`) for
-                            // the SGPRs the translation seeds (`translate::ps_collision_sgprs`), nothing else of the spec changes.
+                            // the SGPRs the translator checks (`translate::ps_collision_sgprs`), nothing else of the spec changes.
                             assert_eq!(spec.cs_rsrc2, x << f.lo, "{note}: the load bit is kept");
                             assert_eq!(Spec { cs_rsrc2: 0, ..spec }, Spec { cs_rsrc2: 0, ..want.clone() }, "{note}");
                         } else if matches!(f.rule, Rule::Vgprs) {

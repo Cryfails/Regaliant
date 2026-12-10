@@ -1,0 +1,1050 @@
+//! Native GFX10.3 POPS admission. The packed guest inputs have no general Vulkan equivalent.
+//!
+//! AMD RDNA 2 ISA §3.12.2 and §5.2 define delivery, HWREG25 and source 239.
+//! Mesa's POPS hardware notes and ACO's pops_await_overlapped_waves document the GFX10.3
+//! fields and the volatile wait. ACO lower_to_hw_instr emits the poll and ordered release.
+//! LLVM b65d79f: IntrinsicsAMDGPU.td marks the poll volatile. SOPInstructions.td
+//! selects S_MOV_B32_sideeffects from SRC_POPS_EXITING_WAVE_ID for a separate read.
+//! https://docs.mesa3d.org/drivers/amd/hw/pops.html
+
+use super::{ok, ps_collision_sgprs, Spec, Stage, R, T};
+use crate::{bits, Enc, Ext, Inst, OP_NULL, OP_POPS_EXITING_WAVE_ID, OP_SCC, OP_VCC_LO};
+use std::collections::VecDeque;
+
+pub const COLLISION_STATE: &str = "pops_collision_state_unmodeled";
+pub const WAIT_SEQUENCE: &str = "pops_wait_sequence_unmatched";
+pub const MEMORY_UNOFFERED: &str = "pops_memory_visibility_unoffered";
+pub const INPUT_UNAVAILABLE: &str = "pops_collision_input_unavailable";
+pub const EXITING_OUTSIDE_PIXEL: &str = "pops_exiting_wave_id_outside_pixel_stage";
+
+/// PA_SC_SHADER_CONTROL.LOAD_COLLISION_WAVEID. Quad delivery is independent.
+pub const WAVE_DELIVERY: u32 = 1 << 2;
+
+pub fn refusal(error: &str) -> Option<&'static str> {
+    let first = error.split(|c: char| c == ':' || c.is_whitespace()).next()?;
+    [
+        COLLISION_STATE,
+        WAIT_SEQUENCE,
+        INPUT_UNAVAILABLE,
+        MEMORY_UNOFFERED,
+        EXITING_OUTSIDE_PIXEL,
+        "message_ordered_ps_done",
+    ]
+    .into_iter()
+    .find(|&name| first == name)
+}
+
+pub fn check_delivery(required: u32, pa_sc_shader_control: u32) -> Result<(), &'static str> {
+    if required & !pa_sc_shader_control == 0 {
+        Ok(())
+    } else {
+        Err(INPUT_UNAVAILABLE)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Region {
+    start: usize,
+    body: usize,
+    release: usize,
+    begin_pc: u32,
+    end_pc: u32,
+    /// UniformMemory and/or ImageMemory used by the admitted ordered section.
+    memory: spirv::MemorySemantics,
+}
+
+use rspirv::spirv;
+
+impl Region {
+    pub(super) fn preserves_memory(self, code: &[Inst], plan: &super::Plan, spec: &Spec) -> bool {
+        // A guest load satisfied through the CPU-populated SGPR data block would not
+        // observe writes from older overlapping fragments. The native path must issue it
+        // on the GPU at the original PC.
+        code[self.body..self.release].iter().all(|i| {
+            plan.inst_load
+                .get(&i.pc)
+                .is_none_or(|&slot| slot < 64 && spec.gpu_loads & (1u64 << slot) != 0)
+        })
+    }
+
+    pub(super) fn uses_memory(self) -> bool {
+        !self.memory.is_empty()
+    }
+
+    pub(super) fn body(self, code: &[Inst]) -> Vec<Inst> {
+        code[..self.start].iter().chain(&code[self.body..]).copied().collect()
+    }
+}
+
+pub(super) fn is_boundary(tr: &T<'_>, pc: u32) -> bool {
+    tr.pops_region.is_some_and(|r| pc == r.begin_pc || pc == r.end_pc)
+}
+
+pub(super) fn is_release(tr: &T<'_>, pc: u32) -> bool {
+    tr.pops_region.is_some_and(|r| pc == r.end_pc)
+}
+
+pub(super) fn boundary(tr: &mut T<'_>, pc: u32) -> R<()> {
+    let Some(region) = tr.pops_region else { return Ok(()) };
+    // Vulkan, Fragment Operations: interlock "imposes additional ordering constraints on
+    // operations performed within them". Scope and ordering are supplied by the interlock
+    // execution mode. Availability and visibility are supplied inside the boundaries.
+    if pc == region.begin_pc {
+        ok(tr.b.begin_invocation_interlock_ext())?;
+        if !region.memory.is_empty() {
+            memory_barrier(
+                tr,
+                region.memory | spirv::MemorySemantics::ACQUIRE | spirv::MemorySemantics::MAKE_VISIBLE,
+            )?;
+        }
+    }
+    if pc == region.end_pc {
+        if !region.memory.is_empty() {
+            memory_barrier(
+                tr,
+                region.memory | spirv::MemorySemantics::RELEASE | spirv::MemorySemantics::MAKE_AVAILABLE,
+            )?;
+        }
+        ok(tr.b.end_invocation_interlock_ext())?;
+    }
+    Ok(())
+}
+
+/// Flag the accesses subject to the emitted barriers. Vulkan's memory model §Private
+/// vs. Non-Private and SPIR-V OpMemoryBarrier require the NonPrivate operands for
+/// shader-based ordering. UniformMemory includes physical storage buffer addresses
+/// (SPV_KHR_physical_storage_buffer). Keep physical loads' existing Aligned operands.
+pub(super) fn mark_ordered_accesses(module: &mut rspirv::dr::Module) -> R<()> {
+    use rspirv::dr::Operand;
+    use spirv::{ImageOperands, MemoryAccess, Op, StorageClass};
+
+    let shared_types: crate::HashSet<_> = module
+        .types_global_values
+        .iter()
+        .filter_map(|i| {
+            if i.class.opcode == Op::TypePointer
+                && matches!(
+                    i.operands.first(),
+                    Some(Operand::StorageClass(
+                        StorageClass::StorageBuffer
+                            | StorageClass::PhysicalStorageBuffer
+                            | StorageClass::Uniform
+                            | StorageClass::Image
+                    ))
+                )
+            {
+                i.result_id
+            } else {
+                None
+            }
+        })
+        .collect();
+    let shared_pointers: crate::HashSet<_> = module
+        .all_inst_iter()
+        .filter_map(|i| i.result_type.filter(|t| shared_types.contains(t)).and(i.result_id))
+        .collect();
+
+    let mut phase = 0;
+    for ins in module.all_inst_iter_mut() {
+        match ins.class.opcode {
+            Op::BeginInvocationInterlockEXT if phase == 0 => phase = 1,
+            Op::EndInvocationInterlockEXT if phase == 1 => phase = 2,
+            Op::BeginInvocationInterlockEXT | Op::EndInvocationInterlockEXT => return Err(WAIT_SEQUENCE.into()),
+            _ if phase != 1 => {}
+            Op::Load | Op::Store if matches!(ins.operands.first(), Some(Operand::IdRef(p)) if shared_pointers.contains(p)) =>
+            {
+                let at = if ins.class.opcode == Op::Load { 1 } else { 2 };
+                if let Some(Operand::MemoryAccess(flags)) = ins.operands.get_mut(at) {
+                    *flags |= MemoryAccess::NON_PRIVATE_POINTER;
+                } else {
+                    ins.operands
+                        .push(Operand::MemoryAccess(MemoryAccess::NON_PRIVATE_POINTER));
+                }
+            }
+            Op::ImageRead
+            | Op::ImageSparseRead
+            | Op::ImageFetch
+            | Op::ImageSparseFetch
+            | Op::ImageSampleImplicitLod
+            | Op::ImageSampleExplicitLod => {
+                non_private_texel(ins, 2);
+            }
+            Op::ImageWrite
+            | Op::ImageGather
+            | Op::ImageDrefGather
+            | Op::ImageSampleDrefImplicitLod
+            | Op::ImageSampleDrefExplicitLod => {
+                non_private_texel(ins, 3);
+            }
+            // Atomics are non-private by definition. The image reference, pointer and
+            // memory scope stay those selected by the existing memory emitter.
+            _ => {}
+        }
+    }
+    if phase != 2 {
+        return Err(WAIT_SEQUENCE.into());
+    }
+    return Ok(());
+
+    fn non_private_texel(ins: &mut rspirv::dr::Instruction, at: usize) {
+        if let Some(Operand::ImageOperands(flags)) = ins.operands.get_mut(at) {
+            *flags |= ImageOperands::NON_PRIVATE_TEXEL;
+        } else {
+            ins.operands
+                .push(Operand::ImageOperands(ImageOperands::NON_PRIVATE_TEXEL));
+        }
+    }
+}
+
+fn memory_barrier(tr: &mut T<'_>, semantics: spirv::MemorySemantics) -> R<()> {
+    let scope = tr.u(spirv::Scope::Device as u32);
+    let semantics = tr.u(semantics.bits());
+    ok(tr.b.memory_barrier(scope, semantics))
+}
+
+pub(super) fn is_packer(i: &Inst) -> bool {
+    i.enc == Enc::Sopk && matches!(i.op, 0x12 | 0x13 | 0x15) && i.simm16() & 63 == 25
+}
+
+fn is_done(i: &Inst) -> bool {
+    i.enc == Enc::Sopp && (i.op == 30 || (i.op == 16 && i.simm16() == 7))
+}
+
+fn scalar_slots(i: &Inst) -> [u16; 3] {
+    match i.enc {
+        Enc::Vop1 | Enc::Vop2 | Enc::Vopc => match i.ext {
+            Ext::Sdwa(w) => [
+                if bits(w, 23, 1) != 0 {
+                    bits(w, 0, 8) as u16
+                } else {
+                    OP_NULL
+                },
+                if bits(w, 31, 1) != 0 {
+                    bits(i.w0, 9, 8) as u16
+                } else {
+                    OP_NULL
+                },
+                OP_NULL,
+            ],
+            Ext::None => [i.src(0), OP_NULL, OP_NULL],
+            _ => [OP_NULL; 3],
+        },
+        _ => [i.src(0), i.src(1), i.src(2)],
+    }
+}
+
+/// Cheap operand-239 prefilter. Consult instruction signatures only when the encoding can
+/// contain it. This never treats a literal word, a VGPR number, or an unused slot as a read.
+fn reads_exit(i: &Inst) -> bool {
+    use Enc::*;
+    let exit = OP_POPS_EXITING_WAVE_ID;
+    match i.enc {
+        Sop1 => i.ssrc0() == exit && !matches!(i.name(), Some("s_getpc_b64" | "s_cbranch_join" | "s_rfe_restore_b64")),
+        Sop2 | Sopc => i.ssrc0() == exit || i.ssrc1() == exit,
+        Mubuf | Mtbuf => i.buf_soffset() == exit,
+        Vop1 | Vop2 | Vopc | Vop3 | Vop3p => {
+            let slots = scalar_slots(i);
+            slots.contains(&exit)
+                && crate::vgprs::valu_source_widths(i).map_or(true, |widths| {
+                    slots
+                        .into_iter()
+                        .zip(widths)
+                        .any(|(reg, width)| reg == exit && width != 0)
+                })
+        }
+        _ => false,
+    }
+}
+
+/// Run at native translation and, for stored ordered stages, at store load. A zero mask
+/// means the draw has no POPS producer requirement. Neither path reads guest VRAM state.
+pub fn delivery_mask(code: &[Inst], spec: &Spec) -> Result<u32, String> {
+    Ok(if prepare(code, spec)?.is_some() {
+        WAVE_DELIVERY
+    } else {
+        0
+    })
+}
+
+pub(super) fn prepare(code: &[Inst], spec: &Spec) -> R<Option<Region>> {
+    let (wave, quad) = ps_collision_sgprs(spec);
+    let mut uses_special = false;
+    let mut has_packer_write = false;
+    let mut has_poll = false;
+    for i in code {
+        if i.enc == Enc::Sopp && i.simm16() & 15 == 7 && (i.op == 17 || i.op == 16 && i.simm16() != 7) {
+            // Preserve the existing message name, including the SENDMSGHALT form.
+            return Err("message_ordered_ps_done".into());
+        }
+        let poll = reads_exit(i);
+        if poll && spec.stage != Stage::Fragment {
+            return Err(EXITING_OUTSIDE_PIXEL.into());
+        }
+        has_poll |= poll;
+        has_packer_write |= is_packer(i) && i.name() == Some("s_setreg_b32");
+        uses_special |= poll || is_packer(i) || is_done(i);
+    }
+    if !uses_special && wave.is_none() && quad.is_none() {
+        return Ok(None);
+    }
+    let input = |r: Option<u32>| r.filter(|&r| r < u32::from(OP_VCC_LO)).map_or(0, |r| 1u128 << r);
+    let raw = input(wave) | input(quad);
+    if wave.is_some() && input(wave) == 0 || quad.is_some() && input(quad) == 0 {
+        return Err(INPUT_UNAVAILABLE.into());
+    }
+    if !uses_special {
+        check_reads(code, raw, None)?;
+        return Ok(None);
+    }
+    // A standalone read/register/message is not an attempt at the guarded inter-wave protocol.
+    if spec.stage != Stage::Fragment {
+        return Err(COLLISION_STATE.into());
+    }
+    let wave_slot = u32::from(spec.user_base) + u32::from(spec.user_sgprs) + 1;
+    let is_guard = |i: &Inst| overlap_guard(i, wave_slot).is_some();
+    if !(has_packer_write && has_poll) && !code.iter().any(is_guard) {
+        return Err(COLLISION_STATE.into());
+    }
+    let Some(start) = code.iter().position(is_guard) else {
+        return Err(WAIT_SEQUENCE.into());
+    };
+    let mut bad_state = false;
+    let (body, scratch) = match_wait(code, start, wave_slot as u16, &mut bad_state).ok_or(if bad_state {
+        COLLISION_STATE
+    } else {
+        WAIT_SEQUENCE
+    })?;
+    if wave.is_none() {
+        return Err(INPUT_UNAVAILABLE.into());
+    }
+    if !spec.pops_interlock {
+        return Err(WAIT_SEQUENCE.into());
+    }
+    let mut releases = code.iter().enumerate().filter(|(_, i)| is_done(i));
+    let release = releases.next().map(|(at, _)| at).ok_or(WAIT_SEQUENCE)?;
+    if release < body || releases.next().is_some() || code[release].enc != Enc::Sopp {
+        return Err(WAIT_SEQUENCE.into());
+    }
+    if code[release].op == 30 && code[release].simm16() != 0 {
+        return Err(WAIT_SEQUENCE.into());
+    }
+    for (at, i) in code.iter().enumerate() {
+        if (start..body).contains(&at) || at == release {
+            continue;
+        }
+        if reads_exit(i) || is_packer(i) {
+            return Err(COLLISION_STATE.into());
+        }
+    }
+    let mut region = Region {
+        start,
+        body,
+        release,
+        begin_pc: code[body].pc,
+        end_pc: code[release].pc,
+        memory: spirv::MemorySemantics::empty(),
+    };
+    region.memory = prove_boundaries(code, region, spec)?;
+    check_reads(code, raw, Some((region, scratch)))?;
+    Ok(Some(region))
+}
+
+fn span(first: u16, width: u16) -> u128 {
+    if first >= 128 {
+        return 0;
+    }
+    ((1u128 << width) - 1) << first
+}
+
+const SCC: u128 = 1u128 << 127;
+// The scoreboard tracks SCC separately from real SGPRs. The only tracked data registers
+// are ordinary s0..s105, so bit 127 has no register interpretation here.
+const SGPRS: u128 = (1u128 << OP_VCC_LO) - 1;
+
+#[derive(Default)]
+struct Access {
+    reads: u128,
+    kills: u128,
+}
+
+impl Access {
+    fn read(&mut self, op: u16, width: u16) {
+        self.reads |= if op == OP_SCC {
+            SCC
+        } else if width == 2 && op & 1 != 0 {
+            span(op - 1, 3) & SGPRS
+        } else {
+            span(op, width) & SGPRS
+        };
+    }
+
+    fn write(&mut self, op: u16, width: u16) {
+        if width != 2 || op & 1 == 0 {
+            self.kills |= span(op, width) & SGPRS;
+        }
+    }
+}
+
+/// SGPR reads and *definite* complete definitions. A compare/readlane carried out under
+/// EXEC is not a definite overwrite. Unknown source shapes keep the incoming value live.
+fn access(i: &Inst) -> Access {
+    use Enc::*;
+    let mut a = Access::default();
+    let name = i.base_name().unwrap_or("");
+    let pair = name.ends_with("64");
+    let w = if pair { 2 } else { 1 };
+    match i.enc {
+        Sop1 => {
+            if name.starts_with("s_movrel") {
+                // M0-relative scalar source can select any ordinary SGPR. Relative destinations
+                // leave their old value live and the explicit source is still read.
+                if !name.starts_with("s_movreld") {
+                    a.reads |= SGPRS;
+                }
+                a.read(i.ssrc0(), w);
+            } else {
+                if name != "s_getpc_b64" {
+                    let src = if name.starts_with("s_bitset") { 1 } else { w };
+                    a.read(i.ssrc0(), src);
+                }
+                if name.starts_with("s_bitset") || name.starts_with("s_cmov") {
+                    a.read(i.sdst(), w);
+                }
+                if name.starts_with("s_cmov") {
+                    a.reads |= SCC;
+                } else if !matches!(name, "s_setpc_b64" | "s_rfe_b64" | "s_mov_fed_b32" | "") {
+                    let dst = if name == "s_bitreplicate_b64_b32" {
+                        2
+                    } else if name.contains("_i32_") && !name.contains("exec") {
+                        1
+                    } else {
+                        w
+                    };
+                    a.write(i.sdst(), dst);
+                }
+            }
+        }
+        Sop2 | Sopc => {
+            // BFE/BFM and shifts have a narrow control operand even for a pair data operand.
+            let narrow1 = name.contains("bfe")
+                || name.contains("bfm")
+                || name.contains("shl")
+                || name.contains("shr")
+                || name.starts_with("s_bitcmp");
+            a.read(i.ssrc0(), if name.contains("bfm") { 1 } else { w });
+            a.read(i.ssrc1(), if narrow1 { 1 } else { w });
+            if i.enc == Sop2 {
+                a.write(i.sdst(), w);
+                if name.contains("cselect") || matches!(name, "s_addc_u32" | "s_subb_u32") {
+                    a.reads |= SCC;
+                }
+            }
+        }
+        Sopk => match name {
+            "s_movk_i32" | "s_getreg_b32" => a.write(i.sdst(), 1),
+            "s_cmovk_i32" => {
+                a.reads |= SCC;
+                a.read(i.sdst(), 1);
+            }
+            "s_waitcnt_vscnt" | "s_waitcnt_vmcnt" | "s_waitcnt_expcnt" | "s_waitcnt_lgkmcnt" => a.read(i.sdst(), 1),
+            "s_addk_i32" | "s_mulk_i32" | "s_setreg_b32" => a.read(i.sdst(), 1),
+            name if name.starts_with("s_cmpk_") => a.read(i.sdst(), 1),
+            _ => {}
+        },
+        Sopp => {
+            if matches!(name, "s_cbranch_scc0" | "s_cbranch_scc1") {
+                a.reads |= SCC;
+            }
+        }
+        Smem => {
+            if !matches!(
+                name,
+                "s_memtime"
+                    | "s_memrealtime"
+                    | "s_get_waveid_in_workgroup"
+                    | "s_gl1_inv"
+                    | "s_dcache_inv"
+                    | "s_dcache_wb"
+            ) {
+                if !name.starts_with("s_scratch_") {
+                    a.read(
+                        i.smem_sbase(),
+                        if name.starts_with("s_buffer_") || name == "s_atc_probe_buffer" {
+                            4
+                        } else {
+                            2
+                        },
+                    );
+                }
+                a.read(i.smem_soffset(), 1);
+            }
+            if let Some((_, suffix)) = name.split_once("load_dword") {
+                a.write(
+                    i.sdst(),
+                    match suffix {
+                        "" => 1,
+                        "x2" => 2,
+                        "x4" => 4,
+                        "x8" => 8,
+                        "x16" => 16,
+                        _ => 0,
+                    },
+                );
+            } else if matches!(name, "s_memtime" | "s_memrealtime") {
+                a.write(i.sdst(), 2);
+            } else if name.contains("store_dword") || name.contains("atomic") {
+                let width = if name.ends_with("x4") {
+                    4
+                } else if name.ends_with("x2") {
+                    2
+                } else {
+                    1
+                };
+                a.read(i.sdst(), if name.contains("cmpswap") { 2 * width } else { width });
+            }
+        }
+        Vop1 | Vop2 | Vopc | Vop3 | Vop3p => {
+            if let Some(widths) = crate::vgprs::valu_source_widths(i) {
+                for (reg, width) in scalar_slots(i).into_iter().zip(widths) {
+                    if width != 0 {
+                        a.read(reg, width);
+                    }
+                }
+            } else if !name.starts_with("v_movrel") && name != "v_swaprel_b32" {
+                // Unsupported VALU signatures can use any of their encoded scalar source slots.
+                for reg in scalar_slots(i) {
+                    a.read(reg, 4);
+                }
+            }
+            // V_READLANE ignores EXEC; V_READFIRSTLANE and vector compares do not.
+            if name == "v_readlane_b32" {
+                a.write(i.vdst(), 1);
+            }
+        }
+        Mubuf | Mtbuf => {
+            a.read(i.buf_srsrc(), 4);
+            a.read(i.buf_soffset(), 1);
+        }
+        Mimg => {
+            a.read(i.mimg_srsrc(), if bits(i.w0, 15, 1) != 0 { 4 } else { 8 });
+            if name.starts_with("image_sample") || name.starts_with("image_gather") || name.starts_with("image_get_lod")
+            {
+                a.read(i.mimg_ssamp(), 4);
+            }
+        }
+        Global | Scratch => a.read(i.flat_saddr(), if i.enc == Global { 2 } else { 1 }),
+        Flat | Vintrp | Ds | Exp => {}
+    }
+    if name.is_empty() && matches!(i.enc, Sop1 | Sop2 | Sopc | Sopk | Smem) {
+        a.reads |= SGPRS | SCC;
+        a.kills = 0;
+    } else if crate::uniform::writes_scc(i) && !name.starts_with("s_cmov") {
+        a.kills |= SCC;
+    }
+    a
+}
+
+fn branch(i: &Inst, code: &[Inst]) -> Option<usize> {
+    code.binary_search_by_key(&i.branch_target()?, |i| i.pc).ok()
+}
+
+fn indirect(i: &Inst) -> bool {
+    i.name().is_some_and(|name| {
+        name.starts_with("s_setpc")
+            || name.starts_with("s_swappc")
+            || name.starts_with("s_call")
+            || name.starts_with("s_rfe")
+            || name.starts_with("s_subvector_loop")
+            || matches!(
+                name,
+                "s_cbranch_join" | "s_endpgm_saved" | "s_sethalt" | "s_setkill" | "s_code_end" | "s_sendmsghalt"
+            )
+    })
+}
+
+fn successors(code: &[Inst], at: usize) -> Option<[Option<usize>; 2]> {
+    let i = &code[at];
+    if i.is_endpgm() {
+        return Some([None; 2]);
+    }
+    if indirect(i) {
+        return None;
+    }
+    let next = (at + 1 < code.len()).then_some(at + 1);
+    if i.branch_target().is_some() {
+        return Some([Some(branch(i, code)?), if i.op == 2 { None } else { next }]);
+    }
+    Some([next, None])
+}
+
+fn may_write_wave(i: &Inst, wave: u128) -> bool {
+    let name = i.base_name().unwrap_or("");
+    if name.starts_with("s_movreld") || name == "s_movrelsd_2_b32" {
+        return true;
+    }
+    super::writes_sgpr(i, wave.trailing_zeros() as u16)
+}
+
+fn check_reads(code: &[Inst], raw: u128, matched: Option<(Region, u128)>) -> R<()> {
+    if code.is_empty() {
+        return Ok(());
+    }
+    let mut incoming = vec![None; code.len()];
+    let mut pending = VecDeque::from([0]);
+    incoming[0] = Some((raw, false));
+    let wave = raw & raw.wrapping_neg();
+    while let Some(at) = pending.pop_front() {
+        let (mut live, mut clobbered) = incoming[at].unwrap();
+        let i = &code[at];
+        let edges = if let Some((r, scratch)) = matched.filter(|(r, _)| at == r.start) {
+            if live & wave == 0 || clobbered {
+                return Err(WAIT_SEQUENCE.into());
+            }
+            live |= scratch;
+            [Some(r.body), None]
+        } else {
+            let a = access(i);
+            if (is_packer(i) || reads_exit(i) || is_done(i)) && matched.is_none_or(|(r, _)| at != r.release) {
+                return Err(COLLISION_STATE.into());
+            }
+            if live & a.reads != 0 {
+                return Err(if live & raw & a.reads != 0 {
+                    COLLISION_STATE
+                } else {
+                    WAIT_SEQUENCE
+                }
+                .into());
+            }
+            live &= !a.kills;
+            if matched.is_some_and(|(r, _)| at < r.start) {
+                clobbered |= a.kills & wave != 0 || may_write_wave(i, wave);
+            }
+            match successors(code, at) {
+                Some(edges) => edges,
+                None if live == 0 && matched.is_none() => [None; 2],
+                None => {
+                    return Err(if matched.is_some() {
+                        WAIT_SEQUENCE
+                    } else {
+                        COLLISION_STATE
+                    }
+                    .into())
+                }
+            }
+        };
+        for next in edges.into_iter().flatten() {
+            let (previous, lost) = incoming[next].unwrap_or_default();
+            let joined = (previous | live, lost || clobbered);
+            if incoming[next] != Some(joined) {
+                incoming[next] = Some(joined);
+                pending.push_back(next);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Value {
+    #[default]
+    Unknown,
+    Imm(u32),
+    Wave,
+    ShiftedWave(u8),
+    Current,
+    Newest,
+    Packer,
+    ShiftedPacker,
+    EnabledPacker,
+    Remap,
+    Exiting,
+    NewestRemapped,
+    ExitRemapped,
+}
+
+fn constant(i: &Inst, reg: u16) -> Option<u32> {
+    match reg {
+        128..=192 => Some(u32::from(reg - 128)),
+        193..=208 => Some(0u32.wrapping_sub(u32::from(reg - 192))),
+        255 => i.lit,
+        _ => None,
+    }
+}
+
+fn extract(value: Value, lo: u32, width: u32) -> Option<Value> {
+    use Value::*;
+    match (value, lo, width) {
+        (Wave, 0, 10) => Some(Current),
+        (Wave, 16, 10) => Some(Newest),
+        (Wave, 28, 2) => Some(Packer),
+        _ => None,
+    }
+}
+
+fn binary(name: &str, a: Value, b: Value) -> Option<Value> {
+    use Value::*;
+    if let Some(v) = match (name, a, b) {
+        ("s_bfe_u32", v, Imm(k)) => extract(v, k & 31, k >> 16),
+        ("s_lshr_b32", Wave, Imm(shift @ (16 | 28))) => Some(ShiftedWave(shift as u8)),
+        ("s_lshl_b32", Packer, Imm(1)) => Some(ShiftedPacker),
+        ("s_lshl1_add_u32", Packer, Imm(1)) => Some(EnabledPacker),
+        _ => None,
+    } {
+        return Some(v);
+    }
+    for (a, b) in [(a, b), (b, a)] {
+        match (name, a, b) {
+            ("s_and_b32", Wave, Imm(0x3ff)) => return Some(Current),
+            ("s_and_b32", ShiftedWave(16), Imm(0x3ff)) => return Some(Newest),
+            ("s_and_b32", ShiftedWave(28), Imm(3)) => return Some(Packer),
+            ("s_nand_b32", Wave, Imm(0x3ff)) => return Some(Remap),
+            ("s_or_b32" | "s_add_i32" | "s_add_u32", ShiftedPacker, Imm(1)) => return Some(EnabledPacker),
+            ("s_add_i32" | "s_add_u32", Remap, Newest) => return Some(NewestRemapped),
+            ("s_add_i32" | "s_add_u32", Remap, Exiting) => return Some(ExitRemapped),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn unsigned_exit_condition(i: &Inst, a: Value, b: Value) -> Option<bool> {
+    use Value::*;
+    match (i.name()?, a, b) {
+        ("s_cmp_gt_u32", ExitRemapped, NewestRemapped) | ("s_cmp_lt_u32", NewestRemapped, ExitRemapped) => Some(true),
+        ("s_cmp_le_u32", ExitRemapped, NewestRemapped) | ("s_cmp_ge_u32", NewestRemapped, ExitRemapped) => Some(false),
+        _ => None,
+    }
+}
+
+/// The guard's SCC polarity and the ordinary SGPR it clobbers, if any.
+fn overlap_guard(i: &Inst, wave: u32) -> Option<(bool, u128)> {
+    let a = i.ssrc0();
+    let b = i.ssrc1();
+    let wave_first = u32::from(a) == wave;
+    if i.enc == Enc::Sopc && wave_first && constant(i, b) == Some(31) {
+        return match i.name()? {
+            "s_bitcmp1_b32" => Some((true, 0)),
+            "s_bitcmp0_b32" => Some((false, 0)),
+            _ => None,
+        };
+    }
+    // S_AND (one nonzero bit), S_BFE and S_LSHR (one extracted bit) all set SCC
+    // on nonzero, RDNA 2 ISA section 12.1. The clobbered destination must remain local
+    // to the removed region, and cannot replace W before the overlap path uses it.
+    if i.enc != Enc::Sop2 || i.sdst() >= OP_VCC_LO || u32::from(i.sdst()) == wave {
+        return None;
+    }
+    let matches = match i.name()? {
+        "s_and_b32" => {
+            wave_first && constant(i, b) == Some(1 << 31) || u32::from(b) == wave && constant(i, a) == Some(1 << 31)
+        }
+        "s_bfe_u32" => wave_first && constant(i, b) == Some(0x1_001f),
+        "s_lshr_b32" => wave_first && constant(i, b) == Some(31),
+        _ => false,
+    };
+    matches.then(|| (true, span(i.sdst(), 1)))
+}
+
+/// Match the wait by symbolic 32-bit definitions and two concrete control-flow edges,
+/// retaining the original instruction PCs for all operations outside it.
+fn match_wait(code: &[Inst], start: usize, wave: u16, bad_state: &mut bool) -> Option<(usize, u128)> {
+    let guard = &code[start];
+    let jump = code.get(start + 1)?;
+    let (overlap_when_scc, guard_write) = overlap_guard(guard, u32::from(wave))?;
+    let overlap_taken = match jump.name()? {
+        "s_cbranch_scc1" => overlap_when_scc,
+        "s_cbranch_scc0" => !overlap_when_scc,
+        _ => return None,
+    };
+    let target = branch(jump, code)?;
+    let (overlap, body) = if overlap_taken {
+        let skip = code.get(start + 2)?;
+        if skip.name()? != "s_branch" || target != start + 3 {
+            return None;
+        }
+        (target, branch(skip, code)?)
+    } else {
+        (start + 2, target)
+    };
+    if overlap >= body {
+        return None;
+    }
+
+    let mut values = [Value::Unknown; 106];
+    *values.get_mut(wave as usize)? = Value::Wave;
+    let mut defs = [None; 106];
+    let mut dependencies = Vec::new();
+    let mut packer = None;
+    let mut poll = None;
+    let mut scratch = SCC | guard_write;
+    let mut slept_at = None;
+    let mut compare = None;
+    let mut compare_inputs = [None; 2];
+    let mut packer_input = None;
+    let mut conditional = None;
+    let mut last_scc = None;
+    for at in overlap..body {
+        let i = &code[at];
+        let name = i.name()?;
+        if matches!(name, "s_cbranch_scc0" | "s_cbranch_scc1") {
+            conditional = Some(at);
+            break;
+        }
+        let value = |reg| {
+            if reg == OP_POPS_EXITING_WAVE_ID {
+                Value::Exiting
+            } else if let Some(k) = constant(i, reg) {
+                Value::Imm(k)
+            } else {
+                values.get(reg as usize).copied().unwrap_or_default()
+            }
+        };
+        let def = |reg| defs.get(reg as usize).copied().flatten();
+        if reads_exit(i) {
+            if poll.replace(at).is_some() || packer.is_none() {
+                return None;
+            }
+        }
+        let (out, inputs) = match (i.enc, name) {
+            (Enc::Sopp, "s_nop") => continue,
+            (Enc::Sopp, "s_sleep") if i.simm16() == u16::MAX => {
+                if slept_at.replace(at).is_some() {
+                    return None;
+                }
+                continue;
+            }
+            (Enc::Sopk, _) if is_packer(i) => {
+                if name != "s_setreg_b32"
+                    || i.simm16() != ((2 << 11) | 25)
+                    || packer.replace(at).is_some()
+                    || value(i.sdst()) != Value::EnabledPacker
+                {
+                    *bad_state = true;
+                    return None;
+                }
+                packer_input = def(i.sdst());
+                continue;
+            }
+            (Enc::Sopc, _) => {
+                if compare.is_some() {
+                    return None;
+                }
+                compare = Some((at, unsigned_exit_condition(i, value(i.ssrc0()), value(i.ssrc1()))?));
+                compare_inputs = [def(i.ssrc0()), def(i.ssrc1())];
+                last_scc = Some(at);
+                continue;
+            }
+            (Enc::Sopk, "s_movk_i32") => (Value::Imm(i.simm16() as i16 as i32 as u32), [None; 2]),
+            (Enc::Sop1, "s_mov_b32") => (value(i.ssrc0()), [def(i.ssrc0()), None]),
+            (Enc::Sop1, "s_not_b32") if value(i.ssrc0()) == Value::Current => (Value::Remap, [def(i.ssrc0()), None]),
+            (Enc::Sop2, _) => (
+                binary(name, value(i.ssrc0()), value(i.ssrc1()))?,
+                [def(i.ssrc0()), def(i.ssrc1())],
+            ),
+            _ => return None,
+        };
+        if out == Value::Unknown || out == Value::Exiting && name != "s_mov_b32" {
+            return None;
+        }
+        let d = i.sdst() as usize;
+        *values.get_mut(d)? = out;
+        defs[d] = Some(at);
+        scratch |= 1u128 << d;
+        dependencies.push((at, inputs));
+        if crate::uniform::writes_scc(i) {
+            last_scc = Some(at);
+        }
+    }
+    let cond_at = conditional?;
+    let cond = &code[cond_at];
+    let (cmp_at, exit_when_scc) = compare?;
+    if last_scc != Some(cmp_at) {
+        return None;
+    }
+    let exit_taken = (cond.op == 5) == exit_when_scc;
+    let taken = branch(cond, code)?;
+    let (loop_at, sleep_at) = if exit_taken {
+        // ACO normally branches out, sleeps on the retry edge, and branches back to the poll.
+        if taken != body || cond_at + 3 != body || slept_at.is_some() {
+            return None;
+        }
+        let sleep = &code[cond_at + 1];
+        let back = &code[cond_at + 2];
+        if sleep.name()? != "s_sleep" || sleep.simm16() != u16::MAX || back.name()? != "s_branch" {
+            return None;
+        }
+        (branch(back, code)?, cond_at + 1)
+    } else {
+        if cond_at + 1 != body {
+            return None;
+        }
+        (taken, slept_at?)
+    };
+    let poll = poll?;
+    if loop_at <= packer? || loop_at > poll || poll >= cmp_at || sleep_at < loop_at {
+        return None;
+    }
+
+    // The retry must evaluate the same expression from the *new* exiting ID. A read of a
+    // setup definition clobbered anywhere on the back edge would make the symbolic result
+    // from the first iteration insufficient.
+    for at in loop_at..=cmp_at {
+        let i = &code[at];
+        let regs = match i.enc {
+            Enc::Sop1 => [i.ssrc0(), OP_NULL],
+            Enc::Sop2 | Enc::Sopc => [i.ssrc0(), i.ssrc1()],
+            _ => continue,
+        };
+        for reg in regs.into_iter().filter(|&r| r < OP_VCC_LO) {
+            if code[loop_at..at].iter().any(|p| access(p).kills & span(reg, 1) != 0) {
+                continue;
+            }
+            if code[at..cond_at].iter().any(|p| access(p).kills & span(reg, 1) != 0) {
+                return None;
+            }
+        }
+    }
+
+    // A removable instruction must contribute to the packer or the compare, apart from
+    // the explicit branch, sleep and padding. A dead copy of a collision value is still a use.
+    let mut needed = compare_inputs
+        .into_iter()
+        .chain([packer_input])
+        .flatten()
+        .collect::<Vec<_>>();
+    for (at, inputs) in dependencies.into_iter().rev() {
+        if !needed.contains(&at) {
+            return None;
+        }
+        needed.extend(inputs.into_iter().flatten());
+    }
+    Some((body, scratch))
+}
+
+const VM: u8 = 1 << 0;
+const VS: u8 = 1 << 1;
+const LGKM: u8 = 1 << 2;
+
+fn waits(i: &Inst) -> u8 {
+    let imm = u32::from(i.simm16());
+    match i.name() {
+        // GFX10.3 S_WAITCNT: VMCNT[5:4] at [15:14], VMCNT[3:0] at [3:0],
+        // LGKMCNT[5:0] at [13:8]. A nonzero threshold does not prove a particular access retired.
+        Some("s_waitcnt") => u8::from(imm & 0xc00f == 0) * VM | u8::from(imm & 0x3f00 == 0) * LGKM,
+        Some("s_waitcnt_vscnt") if i.sdst() == OP_NULL && imm == 0 => VS,
+        Some("s_waitcnt_vmcnt") if i.sdst() == OP_NULL && imm == 0 => VM,
+        Some("s_waitcnt_lgkmcnt") if i.sdst() == OP_NULL && imm == 0 => LGKM,
+        _ => 0,
+    }
+}
+
+fn memory(i: &Inst) -> (u8, spirv::MemorySemantics) {
+    use spirv::MemorySemantics as M;
+    match i.enc {
+        Enc::Mimg | Enc::Mubuf | Enc::Mtbuf | Enc::Flat | Enc::Global | Enc::Scratch => {
+            let name = i.base_name().unwrap_or("");
+            let counter = if name.contains("store") || name.contains("atomic") && !i.glc() {
+                VS
+            } else {
+                VM
+            };
+            let storage = match i.enc {
+                Enc::Mimg => M::IMAGE_MEMORY,
+                // Formatted buffer accesses may use a texel view or a buffer address.
+                Enc::Mubuf | Enc::Mtbuf if name.contains("format") => M::IMAGE_MEMORY | M::UNIFORM_MEMORY,
+                _ => M::UNIFORM_MEMORY,
+            };
+            (counter, storage)
+        }
+        Enc::Smem | Enc::Ds => (LGKM, M::UNIFORM_MEMORY),
+        _ => (0, M::empty()),
+    }
+}
+
+/// Walk the remaining forward CFG. Propagate outstanding hardware counters and the
+/// phase of the single interlock. A join with conflicting phases permits a bypass and
+/// fails. Reject back edges here, so the boundary actions can only execute once.
+fn prove_boundaries(code: &[Inst], region: Region, spec: &Spec) -> R<spirv::MemorySemantics> {
+    if spec.force_dispatcher || spec.probe.is_some() || spec.dump.is_some() {
+        return Err(WAIT_SEQUENCE.into());
+    }
+    let mut states = vec![None; code.len()];
+    states[0] = Some((0u8, 0u8));
+    let mut completed = false;
+    let mut storage = spirv::MemorySemantics::empty();
+    for (at, i) in code.iter().enumerate() {
+        if (region.start..region.body).contains(&at) && at != region.start {
+            continue;
+        }
+        // Check even non-reachable instructions: an external edge to any removed PC
+        // would leave an invalid target in the emitted program.
+        let edges = if at == region.start {
+            [Some(region.body), None]
+        } else {
+            successors(code, at).ok_or(WAIT_SEQUENCE)?
+        };
+        for next in edges.into_iter().flatten() {
+            if next <= at
+                || next == region.body && at != region.start
+                || (region.start..region.body).contains(&next) && code[at].branch_target().is_some()
+            {
+                return Err(WAIT_SEQUENCE.into());
+            }
+        }
+        let Some((mut phase, mut outstanding)) = states[at] else {
+            continue;
+        };
+        if at == region.body {
+            if phase != 0 {
+                return Err(WAIT_SEQUENCE.into());
+            }
+            phase = 1;
+        }
+        // The translator's valid-mask export can terminate an invocation. Do not
+        // permit one to bypass either boundary.
+        if phase < 2
+            && (i.enc == Enc::Exp && i.exp_vm()
+                || i.name() == Some("s_trap") && spec.cs_rsrc2 & super::RSRC2_TRAP_PRESENT != 0)
+        {
+            return Err(WAIT_SEQUENCE.into());
+        }
+        if at == region.release {
+            if phase != 1 || (i.op != 30 && outstanding != 0) {
+                return Err(WAIT_SEQUENCE.into());
+            }
+            phase = 2;
+        }
+        if phase == 1 {
+            if crate::cross_lane(i) {
+                return Err(WAIT_SEQUENCE.into());
+            }
+            let (issued, kind) = memory(i);
+            outstanding = (outstanding & !waits(i)) | issued;
+            storage |= kind;
+        }
+        if i.is_endpgm() {
+            if phase != 2 {
+                return Err(WAIT_SEQUENCE.into());
+            }
+            completed = true;
+        } else if edges[0].is_none() || i.branch_target().is_some() && i.op != 2 && edges[1].is_none() {
+            return Err(WAIT_SEQUENCE.into());
+        }
+        for next in edges.into_iter().flatten() {
+            if let Some((other, pending)) = states[next] {
+                if other != phase {
+                    return Err(WAIT_SEQUENCE.into());
+                }
+                outstanding |= pending;
+            }
+            states[next] = Some((phase, outstanding));
+        }
+    }
+    if !completed {
+        return Err(WAIT_SEQUENCE.into());
+    }
+    Ok(storage)
+}
+
+#[cfg(test)]
+mod tests;

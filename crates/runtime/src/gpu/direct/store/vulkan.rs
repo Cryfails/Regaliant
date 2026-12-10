@@ -441,7 +441,7 @@ fn pixel_facts(stage: &super::StageRecord, t: &shaders::Translated, saved: bool)
             return Err(format!("mrt_export_class_unknown slot={slot} format={}", mrt.export_format));
         }
     }
-    let code = rdna::decode_program(&stage.code).map_err(|e| format!("pixel code: {e:?}"))?;
+    let code = rdna::decode_native_program(&stage.code).map_err(|e| format!("pixel code: {e:?}"))?;
     Ok(PsFacts {
         writes_memory: rdna::translate::writes_memory(&code),
         lod_atomics: lod_atomics(&t.out)?,

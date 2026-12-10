@@ -492,6 +492,22 @@ pub(in crate::gpu) fn pops_form(shader: u32, pixel_interlock: bool) -> Result<Po
     pops_request(shader)?.resolve(|| pixel_interlock)
 }
 
+/// PA_SC_SHADER_CONTROL at context register index 0x310.
+pub(in crate::gpu) const PA_SC_SHADER_CONTROL: u32 = 0x28C40;
+
+/// Check the particular draw's producer, including whether the register was written.
+pub(in crate::gpu) fn pops_delivery(regs: &Regs, required: u32) -> Result<(), &'static str> {
+    if required == 0 {
+        return Ok(());
+    }
+    // An unknown producer word cannot establish delivery of a required input.
+    if !regs.proven_addr(PA_SC_SHADER_CONTROL) {
+        return Err(rdna::translate::pops::INPUT_UNAVAILABLE);
+    }
+    let control = ctx(regs, PA_SC_SHADER_CONTROL);
+    rdna::translate::pops::check_delivery(required, control)
+}
+
 /// DEPTH_BEFORE_SHADER (bit 12) with Z_EXPORT_ENABLE, STENCIL_TEST_VAL_EXPORT_ENABLE or STENCIL_OP_VAL_EXPORT_ENABLE (bits 0 to 2): the console forces
 /// early Z (radeonsi `si_state_shaders.cpp`: "HW will force Z_ORDER to EarlyZ regardless of what's set in the register"), so the export reaches no
 /// test, and the translation keeps `EarlyFragmentTests` (`Spec::early_tests`, the game's own bit) beside `DepthReplacing` and

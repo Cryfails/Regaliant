@@ -535,7 +535,7 @@ fn program(bindings: Vec<(GfxStage, CsBinding)>, pixel: bool) -> Arc<GraphicsPro
         compare_samplers: Vec::new(),
         ps_early_tests: false,
         ps_tests_declare: rdna::translate::TestsDeclare::Nothing,
-        ps_pops_interlock: false,
+        ps_pops_interlock: false, pops_delivery_mask: 0,
         denorm32_left: [false; 2],
         push: true,
         mrt: [None; 8],
@@ -1907,6 +1907,29 @@ fn pops_report(extension: bool, feature: bool) -> crate::gpu::offer_modes::Modes
     }
     report.features.fragment_shader_pixel_interlock = feature;
     offer_modes::modes(&Offer::from_report(report), &FloatFacts::NONE)
+}
+
+#[test]
+fn pops_stored_shader_checks_the_live_wave_producer_before_recording() {
+    let required = rdna::translate::pops::WAVE_DELIVERY;
+    for load in 0..4 {
+        let mut r = storing_rig(false);
+        r.live = true;
+        r.pixel_interlock.set(true);
+        let mut p = (*r.store.0.as_ref().unwrap().as_ref()).clone();
+        p.ps_pops_interlock = true;
+        p.pops_delivery_mask = required;
+        p.pixel = Some(vk::ShaderEXT::from_raw(41));
+        r.store = Store(Ok(Arc::new(p)));
+        let mut regs = regs_with(0x10d0980000);
+        set(&mut regs, 0x2880C, 1 << 16);
+        set(&mut regs, targets::PA_SC_SHADER_CONTROL, load << 2);
+        let verdict = r.auto(&regs);
+        let issued = r.take().iter().any(|c| c.starts_with("draw "));
+        assert_eq!(issued, load & 1 != 0);
+        let want = if issued { Verdict::Done } else { Verdict::Skip(rdna::translate::pops::INPUT_UNAVAILABLE) };
+        assert_eq!(verdict, want);
+    }
 }
 
 #[test]

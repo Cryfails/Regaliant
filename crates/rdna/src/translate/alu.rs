@@ -264,12 +264,12 @@ fn sopp(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
         // program without a float mode keeps them no-ops.)
         "s_round_mode" | "s_denorm_mode" => super::floatmode::mode_sop(tr, ins.pc, name, ins.simm16()),
         "s_sendmsg" if sendmsg_gs_alloc_req(tr.spec.stage, ins.simm16()) => {}
-        // ORDERED_PS_DONE (message 7, no operation or stream bits) in a pixel stage: "signal that a wave has exited its POPS critical section" (RDNA 2
-        // ISA 4.1 SOPP S_ENDPGM_ORDERED_PS_DONE, which "combines S_SENDMSG(MSG_ORDERED_PS_DONE) and S_ENDPGM"; 12.5.1 message table). It resumes the
-        // waves that wait on this one, a hardware wave hand-over the Vulkan interlock does for the program as a whole: the translation ends the
-        // interlock where the program leaves (`pops_end`), never at the message, so this is a no-op (Mesa's POPS documentation, "Exit": the exit of the
-        // ordered section is this message, sent before s_endpgm). In any other stage the message is refused as before.
-        "s_sendmsg" if tr.spec.stage == Stage::Fragment && ins.simm16() == 7 => {}
+        // The native emitter has already emitted End at this PC. Keep the reference route.
+        "s_sendmsg" if tr.spec.stage == Stage::Fragment && ins.simm16() == 7 => {
+            if tr.strict_pops && !super::pops::is_release(tr, ins.pc) {
+                return Err(super::pops::COLLISION_STATE.into());
+            }
+        }
         "s_sendmsg" | "s_sendmsghalt" => tr.warn(format!("{:#x}: unsupported {name} {}", ins.pc, sendmsg_name(ins.simm16()))),
         "s_barrier" => {
             if tr.spec.stage == Stage::Compute {
@@ -291,6 +291,9 @@ fn sopp(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
 }
 
 fn sopk(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
+    if tr.strict_pops && super::pops::is_packer(ins) {
+        return Err(super::pops::COLLISION_STATE.into());
+    }
     let u = tr.t.u32;
     let d = ins.sdst() as u32;
     let imm_s = ins.simm16() as i16 as i32 as u32;
@@ -344,10 +347,7 @@ fn sopk(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
             let c = tr.u(v);
             tr.set_sreg(d, c)?;
         }
-        // Mode/trap registers are not modeled except MODE's float fields of a program with a float mode (`floatmode::mode_setreg`); waits are implicit.
-        // That includes POPS_PACKER (hardware register 25, RDNA 2 ISA 5.2 hardware registers table: "Bit [0] = POPS enabled for this wave; bits [2:1] =
-        // Pops Packer ID"): the packer write of the documented begin sequence (Mesa's POPS documentation) selects the hardware unit that orders the wave,
-        // which the Vulkan interlock does for the program (`Spec::pops_interlock`), so it is a no-op by `mode_setreg`'s rule for registers that are not MODE.
+        // The native proof removes the exact packer setup before instruction emission.
         "s_setreg_b32" | "s_setreg_imm32_b32" => super::floatmode::mode_setreg(tr, ins.pc, name, ins.simm16(), ins.lit),
         "s_waitcnt_vscnt" | "s_waitcnt_vmcnt" | "s_waitcnt_expcnt" | "s_waitcnt_lgkmcnt" | "s_version" => {}
         _ => unsupported(tr, ins),

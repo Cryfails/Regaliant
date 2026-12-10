@@ -77,6 +77,8 @@ pub struct Modes {
     /// feature `fragmentShaderPixelInterlock`. Without that offer a draw requesting ordered pixels stops
     /// with `ps_overlap_order_unoffered` (`targets::pops_form`).
     pub pixel_interlock: bool,
+    /// Vulkan memory model with Device scope for availability and visibility in a POPS region.
+    pub pops_memory_model: bool,
     /// The LOD feedback of the fixed layout, offered to each stage kind (vertex, fragment, compute): `LodOffer::stages` of what the report
     /// gives (`lod_stages`: reported features and properties only). A translation takes the feedback for a stage kind only where this says
     /// so (`lodfeed::stage_wants`), so it is in the digest, and a store made where a stage kind was offered it is not used on a device that
@@ -114,7 +116,7 @@ impl Modes {
 
     /// No device (a unit test that builds none): nothing declared, nothing required; the push layout stays what the engine's stores
     /// are made with (so a tool or test that builds no device keys its store as every store was keyed before the mode existed).
-    pub const NONE: Modes = Modes { max_reconv: false, nan_preserve: 0, subgroup32: vk::ShaderStageFlags::empty(), compute_full32: false, subgroup_default_not_32: false, gfx_lanes: 0, compute_lanes: 0, float_controls: 0, stencil_export: true, push_descriptors: true, early_and_late: false, pixel_interlock: false, lod: [false; 3] };
+    pub const NONE: Modes = Modes { max_reconv: false, nan_preserve: 0, subgroup32: vk::ShaderStageFlags::empty(), compute_full32: false, subgroup_default_not_32: false, gfx_lanes: 0, compute_lanes: 0, float_controls: 0, stencil_export: true, push_descriptors: true, early_and_late: false, pixel_interlock: false, pops_memory_model: false, lod: [false; 3] };
 
     /// The modes as one 64-bit FNV-1a over every field, in 16 hex digits: the key part of every store (`direct::store` identity and
     /// folder, the stored translation fingerprint, the pipeline cache's) that a translation's modes decide.
@@ -141,6 +143,9 @@ impl Modes {
         }
         if self.pixel_interlock {
             fold(0x5049_4C4B);
+            if self.pops_memory_model {
+                fold(0x504D_454D);
+            }
         }
         // Store keys for the original push layout keep their digest. Ordinary sets use a distinct key.
         if !self.push_descriptors {
@@ -206,7 +211,7 @@ impl Modes {
     /// exchange, one shuffle in a window of the subgroup, or a named refusal). Once per translation; nothing per draw or dispatch.
     pub fn translate(&self, code: &[rdna::Inst], plan: &rdna::analysis::Plan, spec: &rdna::translate::Spec) -> Result<rdna::translate::Output, String> {
         let flags = stage_flags(spec.stage);
-        rdna::translate::translate_for_stage(code, plan, spec, self.frame(flags), self.stage_lanes(flags))
+        rdna::translate::translate_for_stage(code, plan, spec, self.frame(flags), self.stage_lanes(flags), self.pops_memory_model)
     }
 
     /// The words the LOD offer adds to the digest: none where no stage kind is offered the feedback (the default, so a store made on a
@@ -302,7 +307,8 @@ pub(in crate::gpu) fn modes(offer: &Offer, float: &FloatFacts) -> Modes {
     let early_and_late = f.shader_early_and_late_fragment_tests && r.extensions.contains("VK_AMD_shader_early_and_late_fragment_tests");
     // VK_EXT_fragment_shader_interlock: the extension and its feature `fragmentShaderPixelInterlock` (named in both places, as above).
     let pixel_interlock = f.fragment_shader_pixel_interlock && r.extensions.contains("VK_EXT_fragment_shader_interlock");
-    Modes { max_reconv, nan_preserve, subgroup32, compute_full32, subgroup_default_not_32: l.subgroup_size != 32, gfx_lanes: l.subgroup_size, compute_lanes, float_controls: float.key(), stencil_export, push_descriptors, early_and_late, pixel_interlock, lod: lod_stages(r) }
+    let pops_memory_model = pixel_interlock && f.vulkan_memory_model && f.vulkan_memory_model_device_scope;
+    Modes { max_reconv, nan_preserve, subgroup32, compute_full32, subgroup_default_not_32: l.subgroup_size != 32, gfx_lanes: l.subgroup_size, compute_lanes, float_controls: float.key(), stencil_export, push_descriptors, early_and_late, pixel_interlock, pops_memory_model, lod: lod_stages(r) }
 }
 
 /// What the report offers the LOD feedback of the fixed layout, per stage kind (`native_frame::lodfeed::offer` of the report's facts):
@@ -811,6 +817,9 @@ mod tests {
         }
         if m.pixel_interlock {
             fold(0x5049_4C4B);
+            if m.pops_memory_model {
+                fold(0x504D_454D);
+            }
         }
         if !m.push_descriptors {
             fold(PUSH_NOT_OFFERED_WORD);
@@ -1330,6 +1339,24 @@ mod tests {
         assert!(!test_scope::no_device(), "the outer guard gives the process value back");
     }
 
+    #[test]
+    fn pops_memory_capability_and_cache_key_follow_the_report() {
+        let float = everything_float();
+        let get = |memory_model, device_scope| {
+            let mut r = Report::everything();
+            r.features.vulkan_memory_model = memory_model;
+            r.features.vulkan_memory_model_device_scope = device_scope;
+            modes(&Offer::from_report(r), &float)
+        };
+        let off = get(false, false);
+        let on = get(true, true);
+        assert!(off.pixel_interlock && on.pixel_interlock);
+        assert!(on.pops_memory_model);
+        assert_ne!(on.digest_bits(), off.digest_bits());
+        assert_eq!(get(true, false).digest_bits(), off.digest_bits());
+        assert_eq!(get(false, true).digest_bits(), off.digest_bits());
+    }
+
     /// The device fact of the pixel interlock, on made-up reports both ways (owner G372, G391): offered (the extension and its feature)
     /// declares it; the feature without the extension, the extension without the feature, or neither does not; the digest changes only where
     /// it is offered; withheld by name it reads as a device that does not report it; no decision reads the device's name or version.
@@ -1350,7 +1377,7 @@ mod tests {
         let withheld = modes(&Offer::from_report(r), &float);
         assert!(!withheld.pixel_interlock);
         // Everything else is unchanged by it, and the digest is the one of the modes without the word.
-        assert_eq!(withheld, Modes { pixel_interlock: false, ..offered });
+        assert_eq!(withheld, Modes { pixel_interlock: false, pops_memory_model: false, ..offered });
         assert_ne!(withheld.digest(), offered.digest());
         assert_eq!(Modes::NONE.digest_bits(), Modes { pixel_interlock: false, ..Modes::NONE }.digest_bits());
         assert!(offered.rows().iter().any(|r| r.starts_with("mode pixel_interlock offered")));

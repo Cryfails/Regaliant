@@ -397,6 +397,7 @@ fn decode(b: &[u8], plan_key: u64, spec_hash: u64) -> Option<Output> {
         return None;
     }
     Some(Output {
+        pops_delivery_mask: 0,
         spirv,
         bindings,
         params,
@@ -428,6 +429,7 @@ mod tests {
     #[test]
     fn round_trip() {
         let o = Output {
+            pops_delivery_mask: 0,
             spirv: vec![0x0723_0203, 1, 2, 3, 0xFFFF_FFFF],
             bindings: vec![Binding { binding: 0, kind: BindingKind::SgprData }, Binding { binding: 3, kind: BindingKind::Buffer(7) }, Binding { binding: 9, kind: BindingKind::CompareSampler(2) }],
             params: 4,
@@ -477,6 +479,7 @@ mod storero_tests {
         // (A miss is a miss in both: the translation is made in memory.)
         assert!(load(1, 2).is_none());
         let out = Output {
+            pops_delivery_mask: 0,
             spirv: vec![0x0723_0203, 1, 2],
             bindings: vec![Binding { binding: 0, kind: BindingKind::SgprData }],
             params: 0,

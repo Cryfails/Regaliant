@@ -75,6 +75,7 @@ mod mem;
 pub mod lodfeed;
 pub mod sgframe;
 pub use sgframe::{translate_for_stage, translate_in_frame, SgFrame};
+pub mod pops;
 /// The merged wave info (s3) the NGG vertex stage starts with (`mem::stage_inputs`): the native cover proof reads the program's EXEC set-up from it.
 pub use mem::{mrtz_alpha, NGG_WAVE_INFO};
 #[cfg(any(test, feature = "swz-marks-unrolled"))]
@@ -634,20 +635,9 @@ pub const RSRC2_LOAD_INTRAWAVE_COLLISION: u32 = 1 << 26;
 /// The bits of a pixel stage's SPI_SHADER_PGM_RSRC2 the translation reads: [`Spec::cs_rsrc2`] of a pixel stage holds these and nothing else.
 pub const RSRC2_PS_BITS: u32 = RSRC2_TRAP_PRESENT | RSRC2_LOAD_COLLISION_WAVEID | RSRC2_LOAD_INTRAWAVE_COLLISION;
 
-/// The wave id of every pixel invocation as the primitive ordered pixel shading code reads it (bits 9:0 of the collision wave id SGPR, and what
-/// `src_pops_exiting_wave_id` reads, [`POPS_EXITING_WAVE_ID`]): 1. Mesa's POPS documentation (docs.mesa3d.org, drivers/amd/hw/pops, "Collision
-/// wave ID" and "Begin"): bits 9:0 are the current wave's id and bits 25:16 the newest overlapped wave's id; the wait loop is
-/// `while (!(src_pops_exiting_wave_id + remap > newest_overlapped_wave_id + remap))` with `remap = ~current_wave_id`, so it ends once the exiting
-/// wave id is newer than the newest overlapped one. The ordering that wait stands for is the Vulkan interlock's (`Spec::pops_interlock`: the whole
-/// program is one critical section, begun before the program's first instruction), so by the time the program's own code runs every older
-/// overlapping wave has left its section and this wave is the one that exits next: the exiting wave id IS the current wave id, and the newest
-/// overlapped wave id is the one before it (0). The loop, were it run, ends at once (exiting + remap = 0xFFFFFFFF > 0xFFFFFFFE = newest + remap).
-pub const POPS_WAVE_ID: u32 = 1;
-/// The collision wave id SGPR's value: `DidOverlap` (bit 31) 0, the packer id (bits 29:28) 0, the newest overlapped wave id (bits 25:16) 0 and the
-/// current wave id (bits 9:0) [`POPS_WAVE_ID`]. Mesa's POPS documentation: "The wait must not be performed if the 'did overlap' bit 31 is set to 0"
-/// and a wave whose bit is 0 "can skip all POPS logic" and run its section as ordinary unordered access: a program that guards its wait and its
-/// packer write on the bit (the documented begin sequence) runs neither, and the Vulkan interlock orders the section instead.
-pub const POPS_COLLISION_SGPR: u32 = POPS_WAVE_ID;
+// Synthetic collision values used by the separate reference translator only.
+const POPS_WAVE_ID: u32 = 1;
+const POPS_COLLISION_SGPR: u32 = POPS_WAVE_ID;
 /// The SGPRs of a pixel stage that hold the collision wave id and the intra-wave quad overlap word, as the wave's SGPR initialisation lays them
 /// out (RDNA 2 ISA 3.12.2, pixel shader: the user data, then {bc_optimize, prim_mask, lds_offset} (always one SGPR), then {ps_wave_id, ps_wave_index}
 /// when WAVE_CNT_EN (refused by the stage decode: never present), then the collision wave id when LOAD_COLLISION_WAVEID, then the quad overlap
@@ -665,9 +655,7 @@ pub fn ps_collision_sgprs(spec: &Spec) -> (Option<u32>, Option<u32>) {
     let intrawave = (spec.cs_rsrc2 & RSRC2_LOAD_INTRAWAVE_COLLISION != 0).then_some(at);
     (collision, intrawave)
 }
-/// What `src_pops_exiting_wave_id` (scalar operand 239, RDNA 2 ISA 5.2 "Scalar ALU Operands": "Primitive Ordered Pixel Shading wave ID"; Mesa: "the
-/// wave that will exit the ordered section next") reads in a pixel stage: the current wave id ([`POPS_WAVE_ID`]), see there.
-pub const POPS_EXITING_WAVE_ID: u32 = POPS_WAVE_ID;
+const POPS_EXITING_WAVE_ID: u32 = POPS_WAVE_ID;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Spec {
@@ -1019,12 +1007,9 @@ pub struct Spec {
     /// runtime from DB_SHADER_CONTROL, the program and the device's offer). `Nothing` for every other program, whatever it holds. Part of
     /// the spec's words and hash only when set, so a program that declares differently has another store key.
     pub tests_declare: TestsDeclare,
-    /// Pixel stage: runtime admission requires the device's `fragmentShaderPixelInterlock` for
-    /// DB_SHADER_CONTROL.PRIMITIVE_ORDERED_PIXEL_SHADER (POPS). The module declares `PixelInterlockOrderedEXT`, begins the
-    /// invocation interlock at the start of the entry function and ends it on every path that leaves it (the returns and the kill of an
-    /// inactive lane's valid-mask export), so Vulkan orders the whole program against the invocations that cover the same pixel and come
-    /// later or earlier in rasterization order (Vulkan, Fragment Operations, Interlocked Operations). Part of the spec's words and hash only
-    /// when set (cgshdpsorderjoin).
+    /// Device-enabled ordered pixel interlock. The native translator replaces an admitted POPS
+    /// wait and release with its exact region boundaries. A register-only ordered shader
+    /// retains the entry/exit wrapping. The flag is part of the store key.
     pub pops_interlock: bool,
     /// The pixel stage's input words (`PsWords`): the position corner and the wrapped interpolant channels. Part of the spec's words and
     /// hash only when not the default.
@@ -1553,6 +1538,8 @@ impl Binding {
 
 #[derive(Clone)]
 pub struct Output {
+    /// Required PA_SC producer enables for a native POPS wait.
+    pub pops_delivery_mask: u32,
     pub spirv: Vec<u32>,
     pub bindings: Vec<Binding>,
     /// Number of vertex parameters exported (vertex) / highest attribute read (fragment).
@@ -2319,6 +2306,8 @@ pub(crate) struct T<'a> {
     pub t: Types,
     pub glsl: Word,
     pub spec: &'a Spec,
+    pub strict_pops: bool,
+    pops_region: Option<pops::Region>,
     pub plan: &'a Plan,
     /// Register files as arrays (programs with relative addressing,
     /// s_movrel* / v_movrel*), else 0 ...
@@ -2957,8 +2946,9 @@ impl<'a> T<'a> {
             246 => self.u(4.0f32.to_bits()),
             247 => self.u((-4.0f32).to_bits()),
             248 => self.u(0x3E22_F983), // 1 / (2 * pi)
-            // `src_pops_exiting_wave_id` in a pixel stage: the wave that exits the ordered section next, which under the pixel interlock is this one
-            // (`POPS_EXITING_WAVE_ID`); the volatile read of the game's wait loop ends it at once. Every other stage refuses it by name below.
+            crate::OP_POPS_EXITING_WAVE_ID if self.strict_pops => {
+                return Err(if self.spec.stage == Stage::Fragment { pops::COLLISION_STATE } else { pops::EXITING_OUTSIDE_PIXEL }.into());
+            }
             crate::OP_POPS_EXITING_WAVE_ID if self.spec.stage == Stage::Fragment => self.u(POPS_EXITING_WAVE_ID),
             crate::OP_VCCZ | crate::OP_EXECZ => {
                 let r = if op == crate::OP_VCCZ { crate::OP_VCC_LO } else { crate::OP_EXEC_LO } as u32;
@@ -4437,12 +4427,32 @@ fn block_starts(code: &[Inst]) -> BTreeSet<u32> {
     s
 }
 
+fn emit_body(tr: &mut T, code: &[Inst]) -> R<()> {
+    pops_begin(tr)?;
+    let starts = block_starts(code);
+    if starts.len() == 1 {
+        for ins in code {
+            pops::boundary(tr, ins.pc)?;
+            if ins.is_endpgm() { break; }
+            translate_inst(tr, ins)?;
+        }
+        pops_end(tr)?;
+        return ok(tr.b.ret());
+    }
+    match loop_ranges(code, &starts) {
+        Some(loops) if !tr.spec.force_dispatcher && (loops.is_empty() || !tr.spec.dispatcher_for_loops) =>
+            emit_structured(tr, code, &starts, &loops),
+        _ if tr.pops_region.is_some() => Err(pops::WAIT_SEQUENCE.into()),
+        _ => emit_dispatch_loop(tr, code, &starts),
+    }
+}
+
 /// Begins the invocation interlock of a primitive-ordered pixel program (`Spec::pops_interlock`): the first instruction of the entry
 /// function's body, before any program instruction, so every invocation that runs executes it exactly once (the SPIR-V extension's rule:
 /// "dynamically execute each of OpBeginInvocationInterlockEXT and OpEndInvocationInterlockEXT, in that program order, exactly once").
 /// Nothing for any other module. One instruction per module.
 fn pops_begin(tr: &mut T) -> R<()> {
-    if tr.spec.stage == Stage::Fragment && tr.spec.pops_interlock {
+    if tr.spec.stage == Stage::Fragment && tr.spec.pops_interlock && tr.pops_region.is_none() {
         ok(tr.b.begin_invocation_interlock_ext())?;
     }
     Ok(())
@@ -4451,14 +4461,14 @@ fn pops_begin(tr: &mut T) -> R<()> {
 /// Ends it on every path that leaves the entry function: before each return and before the kill of an inactive lane's valid-mask export
 /// (`mem::export`), so the second instruction too runs exactly once whatever the path. One instruction per such path.
 pub(crate) fn pops_end(tr: &mut T) -> R<()> {
-    if tr.spec.stage == Stage::Fragment && tr.spec.pops_interlock {
+    if tr.spec.stage == Stage::Fragment && tr.spec.pops_interlock && tr.pops_region.is_none() {
         ok(tr.b.end_invocation_interlock_ext())?;
     }
     Ok(())
 }
 
 pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
-    translate_with(code, plan, spec, SgFrame::Exact32, 0)
+    translate_with(code, plan, spec, SgFrame::Exact32, 0, false, false)
 }
 
 /// [`translate`] for a stage that runs in subgroups of `subgroup_lanes` invocations (the device's reported `subgroupSize`, or the
@@ -4466,11 +4476,11 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
 /// [`SgFrame`] ([`SgFrame::for_size`]: 32 lanes the guest wave as it was, 64 or 128 a window of it, any other size a named refusal at
 /// the first guest cross-lane form), and a wave64 lane read outside the workgroup exchange ([`wlane::LaneRead`]).
 pub fn translate_for_subgroup(code: &[Inst], plan: &Plan, spec: &Spec, subgroup_lanes: u32) -> R<Output> {
-    translate_with(code, plan, spec, if subgroup_lanes == 0 { SgFrame::Exact32 } else { SgFrame::for_size(subgroup_lanes) }, subgroup_lanes)
+    translate_with(code, plan, spec, if subgroup_lanes == 0 { SgFrame::Exact32 } else { SgFrame::for_size(subgroup_lanes) }, subgroup_lanes, false, false)
 }
 
 /// `translate` for a stage whose subgroups the device gives `frame` (`sgframe`), `subgroup_lanes` of them (0: not told).
-pub(crate) fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFrame, subgroup_lanes: u32) -> R<Output> {
+pub(crate) fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFrame, subgroup_lanes: u32, strict_pops: bool, pops_memory_model: bool) -> R<Output> {
     if code.is_empty() {
         return Err("empty program".into());
     }
@@ -4480,6 +4490,16 @@ pub(crate) fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgF
     if let Some(r) = (0..plan.resources.len().min(64)).find(|&r| spec.gpu_res & (1u64 << r) != 0 && (plan.resources[r].written || plan.resources[r].kind != ResKind::Buffer)) {
         return Err(format!("GPU-resolved resource {r} is not a read-only buffer"));
     }
+    let pops_region = if strict_pops { pops::prepare(code, spec)? } else { None };
+    if pops_region.is_some_and(|r| !r.preserves_memory(code, plan, spec)) {
+        return Err(pops::WAIT_SEQUENCE.into());
+    }
+    let needs_pops_memory = pops_region.is_some_and(pops::Region::uses_memory);
+    if needs_pops_memory && !pops_memory_model {
+        return Err(pops::MEMORY_UNOFFERED.into());
+    }
+    let lowered = pops_region.map(|r| r.body(code));
+    let code = lowered.as_deref().unwrap_or(code);
     let mut b = Builder::new();
     b.set_version(1, 3);
     b.capability(Capability::Shader);
@@ -4513,7 +4533,14 @@ pub(crate) fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgF
     }
     let glsl = b.ext_inst_import("GLSL.std.450");
     let addressing = if spec.addresses || ring_writes || spec.bindless { spirv::AddressingModel::PhysicalStorageBuffer64 } else { spirv::AddressingModel::Logical };
-    b.memory_model(addressing, spirv::MemoryModel::GLSL450);
+    if needs_pops_memory {
+        b.extension("SPV_KHR_vulkan_memory_model");
+        b.capability(Capability::VulkanMemoryModel);
+        b.capability(Capability::VulkanMemoryModelDeviceScope);
+        b.memory_model(addressing, spirv::MemoryModel::Vulkan);
+    } else {
+        b.memory_model(addressing, spirv::MemoryModel::GLSL450);
+    }
     let void = b.type_void();
     let bool_ = b.type_bool();
     let u32t = b.type_int(32, 0);
@@ -4605,6 +4632,8 @@ pub(crate) fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgF
         t,
         glsl,
         spec,
+        strict_pops,
+        pops_region,
         plan,
         sgpr: 0,
         vgpr: 0,
@@ -5500,23 +5529,7 @@ pub(crate) fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgF
     }
 
     // Body.
-    pops_begin(&mut tr)?;
-    let starts = block_starts(code);
-    if starts.len() == 1 {
-        for ins in code {
-            if ins.is_endpgm() {
-                break;
-            }
-            translate_inst(&mut tr, ins)?;
-        }
-        pops_end(&mut tr)?;
-        ok(tr.b.ret())?;
-    } else {
-        match loop_ranges(code, &starts) {
-            Some(loops) if !spec.force_dispatcher && (loops.is_empty() || !spec.dispatcher_for_loops) => emit_structured(&mut tr, code, &starts, &loops)?,
-            _ => emit_dispatch_loop(&mut tr, code, &starts)?,
-        }
-    }
+    emit_body(&mut tr, code)?;
     ok(tr.b.end_function())?;
     tr.place_sgpr_hoist()?;
     // An output the position layout enables that no export wrote is a named refusal (`posexport`).
@@ -5626,6 +5639,9 @@ pub(crate) fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgF
         tr.b.capability(spirv::Capability::GroupNonUniformBallot);
         tr.b.capability(spirv::Capability::GroupNonUniformArithmetic);
     }
+    if needs_pops_memory {
+        pops::mark_ordered_accesses(tr.b.module_mut())?;
+    }
     let spirv = tr.b.module().assemble();
     let param_mask = tr.out_params.keys().filter(|&&p| p < 32).fold(0u32, |m, &p| m | 1 << p);
     // Batched translations bind the whole ring as their SGPR data (their
@@ -5639,7 +5655,7 @@ pub(crate) fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgF
             return Err(format!("layout_fixed_unsupported:{:?}", b.kind));
         }
     }
-    Ok(Output { spirv, bindings: tr.bindings, params: tr.params, mrt_mask: tr.mrt_mask, param_mask, writes_depth: tr.out_depth.is_some(), warnings: tr.warnings, sgpr_pc, batched, masked_skips: tr.masked_skips, lockstep: tr.lockstep, wave_masks: tr.wave_masks, sg_waves: tr.sg_waves, sg_appends: tr.sg.leaders.len() as u32, known_active: tr.known_active.len() as u32, unchecked_res: tr.unchecked_res, in_mask: tr.in_locs, bary_gs: tr.bary_io, first_lane: tr.first_lane, pad_needed, group_padded_lanes })
+    Ok(Output { pops_delivery_mask: if pops_region.is_some() { pops::WAVE_DELIVERY } else { 0 }, spirv, bindings: tr.bindings, params: tr.params, mrt_mask: tr.mrt_mask, param_mask, writes_depth: tr.out_depth.is_some(), warnings: tr.warnings, sgpr_pc, batched, masked_skips: tr.masked_skips, lockstep: tr.lockstep, wave_masks: tr.wave_masks, sg_waves: tr.sg_waves, sg_appends: tr.sg.leaders.len() as u32, known_active: tr.known_active.len() as u32, unchecked_res: tr.unchecked_res, in_mask: tr.in_locs, bary_gs: tr.bary_io, first_lane: tr.first_lane, pad_needed, group_padded_lanes })
 }
 
 /// Wave-mask mode for the shader at `addr` (diagnosis: `DS_WAVEMASK=0`
@@ -6051,9 +6067,11 @@ fn emit_block_body(tr: &mut T, code: &[Inst], start: u32, end: u32) -> R<()> {
         }
         let first = *first.get_or_insert(k);
         tr.cur_pc = ins.pc;
+        pops::boundary(tr, ins.pc)?;
         if tr.spec.lane_guards && lane_local(ins) {
             let mut j = k;
-            while j < code.len() && code[j].pc < end && lane_local(&code[j]) && !code[j].is_endpgm() && code[j].branch_target().is_none() {
+            while j < code.len() && code[j].pc < end && lane_local(&code[j]) && !code[j].is_endpgm() && code[j].branch_target().is_none()
+                && (j == k || !pops::is_boundary(tr, code[j].pc)) {
                 j += 1;
             }
             if j - k >= LANE_GUARD_MIN {
@@ -9546,8 +9564,8 @@ mod tests {
 
     /// Primitive ordered pixel shading as the pixel interlock (`Spec::pops_interlock`, cgshdpsorderjoin): the module declares the capability, the
     /// extension and `PixelInterlockOrderedEXT`, begins the interlock once at the start and ends it once on every path out (each return and the
-    /// kill of an inactive lane), for a straight program, one with a valid-mask kill and one with a loop; the end of POPS programs
-    /// (S_ENDPGM_ORDERED_PS_DONE) ends the program; a spec without it is the module it was (and the flag is in the words and the hash).
+    /// kill of an inactive lane), for a straight program, one with a valid-mask kill and one with a loop.
+    /// A spec without it is the module it was (and the flag is in the words and the hash).
     #[test]
     fn the_pixel_interlock_wraps_the_program_once_on_every_path() {
         use std::hash::{Hash, Hasher};
@@ -9567,9 +9585,8 @@ mod tests {
             s.hash(&mut h);
             h.finish()
         };
-        let programs: [(&str, Vec<u32>, usize, usize); 3] = [
+        let programs: [(&str, Vec<u32>, usize, usize); 2] = [
             ("straight", vec![0xbe800380, 0xbf810000], 0, 1),
-            ("ordered end", vec![0xbe800380, 0xbf9e0000], 0, 1),
             // The valid-mask export of the early tests' program: one kill path, one return.
             ("kill", vec![0xc8160702, 0xc8220700, 0xc82e0701, 0xc85a0802, 0xc8280200, 0xc8290201, 0xc8260c02, 0xc8320c00, 0xf800180f, 0x160b0805, 0xbf810000], 1, 1),
         ];
@@ -9577,14 +9594,14 @@ mod tests {
             let code = crate::decode_program(&words).unwrap();
             let plan = crate::analysis::analyze(&code, 0, 0);
             let mut spec = ps_spec(&[(0, false), (1, true), (1, true), (2, true)]);
-            let plain = translate(&code, &plan, &spec).unwrap();
+            let plain = translate_for_stage(&code, &plan, &spec, SgFrame::Exact32, 32, false).unwrap();
             assert_eq!(count(&plain.spirv, 5364) + count(&plain.spirv, 5365), 0, "{name}");
             assert!(!execution_modes(&plain.spirv).contains(&5366), "{name}");
             assert!(!has_text(&plain.spirv, "SPV_EXT_fragment_shader_interlock"), "{name}");
             let words_off = spec.to_words();
             let hash_off = hash(&spec);
             spec.pops_interlock = true;
-            let wrapped = translate(&code, &plan, &spec).unwrap();
+            let wrapped = translate_for_stage(&code, &plan, &spec, SgFrame::Exact32, 32, false).unwrap();
             assert!(execution_modes(&wrapped.spirv).contains(&5366), "{name}");
             assert!(has_text(&wrapped.spirv, "SPV_EXT_fragment_shader_interlock"), "{name}");
             assert_eq!(count(&wrapped.spirv, 5364), 1, "{name}");
@@ -9609,7 +9626,7 @@ mod tests {
             // Only a pixel stage declares it.
             let mut cs = cs_spec([1, 1, 1]);
             cs.pops_interlock = true;
-            let c = translate(&code, &plan, &cs).unwrap();
+            let c = translate_for_stage(&code, &plan, &cs, SgFrame::Exact32, 32, false).unwrap();
             assert_eq!(count(&c.spirv, 5364) + count(&c.spirv, 5365), 0, "{name}");
         }
         // A program with a loop (structured or dispatcher): still one begin and one end (its one return).
@@ -9617,15 +9634,13 @@ mod tests {
         let plan = crate::analysis::analyze(&looped, 2, 0);
         let mut spec = ps_spec(&[]);
         spec.pops_interlock = true;
-        let m = translate(&looped, &plan, &spec).unwrap();
+        let m = translate_for_stage(&looped, &plan, &spec, SgFrame::Exact32, 32, false).unwrap();
         assert_eq!(count(&m.spirv, 5364), 1);
         assert_eq!(count(&m.spirv, 5365), 1);
     }
 
-    /// The game's primitive ordered pixel shading code (cgshdpopsxlate): the begin sequence Mesa's POPS documentation gives (test the "did overlap" bit,
-    /// write the POPS packer register, remap the wave ids, poll `src_pops_exiting_wave_id` with `s_sleep` until it passes the newest overlapped wave),
-    /// the section, the ORDERED_PS_DONE message and the end. Every instruction translates with no warning, the program is one critical section
-    /// of the pixel interlock (one begin, one end). Runtime admission handles the device offer.
+    /// The old synthetic program selects a disabled packer on some overlapping waves,
+    /// uses unmasked wave IDs and copies the quad word.
     fn pops_program(user_sgprs: u32, with_msg: bool, ordered_end: bool) -> Vec<u32> {
         use crate::tables::*;
         let op = |t: Table, n: &str| t.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
@@ -9657,33 +9672,16 @@ mod tests {
     }
 
     #[test]
-    fn the_games_pops_code_translates_under_the_pixel_interlock() {
-        use crate::tables::*;
-        let count = |spirv: &[u32], op: u32| {
-            let (mut n, mut i) = (0, 5);
-            while i < spirv.len() {
-                let (w, o) = ((spirv[i] >> 16) as usize, spirv[i] & 0xFFFF);
-                n += usize::from(o == op);
-                i += w.max(1);
-            }
-            n
-        };
-        let _ = SOP1;
+    fn the_old_pops_fixture_refuses_on_the_native_route() {
         for user in [0u32, 4] {
-            for (with_msg, ordered_end) in [(true, false), (false, true), (true, true), (false, false)] {
-                let name = format!("user {user} msg {with_msg} ordered end {ordered_end}");
-                let code = crate::decode_program(&pops_program(user, with_msg, ordered_end)).unwrap();
-                let plan = crate::analysis::analyze(&code, user as u16, 0);
-                let mut spec = ps_spec(&[]);
-                spec.user_sgprs = user as u16;
-                spec.cs_rsrc2 = RSRC2_LOAD_COLLISION_WAVEID | RSRC2_LOAD_INTRAWAVE_COLLISION;
-                spec.pops_interlock = true;
-                let out = translate(&code, &plan, &spec).unwrap();
-                assert!(out.warnings.is_empty(), "{name}: {:?}", out.warnings);
-                assert!(execution_modes(&out.spirv).contains(&5366), "{name} execution mode");
-                assert_eq!(count(&out.spirv, 5364), 1, "{name} begin");
-                assert_eq!(count(&out.spirv, 5365), 1, "{name} end");
-            }
+            let code = crate::decode_native_program(&pops_program(user, true, false)).unwrap();
+            let plan = crate::analysis::analyze(&code, user as u16, 0);
+            let mut spec = ps_spec(&[]);
+            spec.user_sgprs = user as u16;
+            spec.cs_rsrc2 = RSRC2_LOAD_COLLISION_WAVEID | RSRC2_LOAD_INTRAWAVE_COLLISION;
+            spec.pops_interlock = true;
+            let result = translate_for_stage(&code, &plan, &spec, SgFrame::Exact32, 32, true);
+            assert_eq!(result.err().as_deref(), Some(pops::COLLISION_STATE));
         }
     }
 
@@ -9725,28 +9723,10 @@ mod tests {
         assert_ne!(words(RSRC2_LOAD_COLLISION_WAVEID), words(RSRC2_LOAD_INTRAWAVE_COLLISION));
     }
 
-    /// The wait loop ends at once (Mesa's POPS documentation: `while (!(exiting + remap > newest_overlapped + remap))`, `remap = ~wave id`): with the seeded
-    /// collision word and what `src_pops_exiting_wave_id` reads, in the GFX10 form and the GFX9 form (which adds 1 to a newest overlapped id above the current).
-    /// Seeded "did not overlap" (bit 31 clear) so a program that guards the wait on the bit never enters it.
-    #[test]
-    fn the_seeded_collision_word_ends_the_wait_at_once() {
-        let word = POPS_COLLISION_SGPR;
-        assert_eq!(word >> 31, 0, "DidOverlap");
-        let (packer, newest, wave) = ((word >> 28) & 3, (word >> 16) & 0x3FF, word & 0x3FF);
-        assert_eq!((packer, wave), (0, POPS_WAVE_ID));
-        let remap = !wave;
-        for gfx9 in [false, true] {
-            let newest = if gfx9 && newest > wave { newest + 1 } else { newest };
-            let (lhs, rhs) = (POPS_EXITING_WAVE_ID.wrapping_add(remap), newest.wrapping_add(remap));
-            assert!(lhs > rhs, "gfx9 {gfx9}: the loop would not end ({lhs:#x} <= {rhs:#x})");
-        }
-        assert_eq!(POPS_EXITING_WAVE_ID.wrapping_add(remap), 0xFFFF_FFFF, "the current wave is the newest in the remapped order");
-    }
-
     /// Outside a pixel stage the POPS operand and the message stay refused by name; a pixel program with none of it keeps its module whatever the two
     /// load bits say; the load bits change the module only by the SGPR stores.
     #[test]
-    fn pops_words_are_a_pixel_stage_rule_and_change_nothing_else() {
+    fn the_reference_route_retains_its_pops_behavior() {
         use crate::tables::*;
         let op = |t: Table, n: &str| t.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
         let read239 = [(2 << 30) | (op(SOP2, "s_add_i32") << 23) | (6 << 16) | (128 << 8) | 239, 0xbf810000];

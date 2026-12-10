@@ -1,5 +1,4 @@
-//! Device test of primitive ordered pixel shading as the pixel interlock (`Spec::pops_interlock`, cgshdspecpops): the game's own POPS begin
-//! sequence and end translate to a pixel module that declares `PixelInterlockOrderedEXT` (SPV_EXT_fragment_shader_interlock), and the graphics
+//! Device test of ordered pixel interlock for a synthetic GFX10.3 POPS wait. The graphics
 //! pipeline made of it (with a translated vertex stage, the engine's bindless layout and push range, the process's own device with the
 //! interlock feature enabled where it is offered) is created with the Khronos validation layer loaded and reports no error.
 //!
@@ -16,34 +15,35 @@ use crate::gpu::native_frame::stagedecode::{common_spec_of, DeviceFacts};
 use crate::gpu::native_pass::direct::work::{DeviceWork, Site};
 use crate::gpu::vk as gvk;
 use ash::vk;
-use rdna::tables::{Table, SOP1, SOP2, SOPC, SOPK, SOPP};
+use rdna::tables::{Table, SOP2, SOPC, SOPK, SOPP};
 use rdna::translate::{self as tr, Stage};
 use std::sync::atomic::Ordering;
 
-/// The game's primitive ordered pixel code (Mesa's POPS documentation: test the "did overlap" bit, write the POPS packer register, remap the
-/// wave ids, poll `src_pops_exiting_wave_id` with `s_sleep`, the section, the ORDERED_PS_DONE message, the end), as `rdna`'s own translation
-/// test builds it.
+/// A synthetic GFX10.3 POPS program following Mesa's documented wait.
 fn pops_program() -> Vec<u32> {
     let op = |t: Table, n: &str| t.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
     let sopc = |o: &str, a: u32, b: u32| (0x17E << 23) | (op(SOPC, o) << 16) | (b << 8) | a;
     let sopp = |o: &str, imm: u32| (0x17F << 23) | (op(SOPP, o) << 16) | (imm & 0xFFFF);
-    let sop1 = |o: &str, d: u32, a: u32| (0x17D << 23) | (d << 16) | (op(SOP1, o) << 8) | a;
     let sop2 = |o: &str, d: u32, a: u32, b: u32| (2 << 30) | (op(SOP2, o) << 23) | (d << 16) | (b << 8) | a;
     let sopk = |o: &str, d: u32, imm: u32| (0xB << 28) | (op(SOPK, o) << 23) | (d << 16) | imm;
-    // User data 0: s0 = prim_mask, s1 = the collision wave id, s2 = the quad overlap word.
-    let (coll, quad) = (1, 2);
+
+    // User data 0: s0 is prim_mask and s1 is the collision wave word.
+    let coll = 1;
     vec![
         sopc("s_bitcmp1_b32", coll, 128 + 31),
-        sopp("s_cbranch_scc0", 8),
-        sopk("s_setreg_b32", coll, 25 | (2 << 11)),
-        sop1("s_not_b32", 10, coll),
-        sop2("s_lshr_b32", 11, coll, 128 + 16),
+        sopp("s_cbranch_scc0", 14),
+        sop2("s_bfe_u32", 9, coll, 255), 0x2001c,
+        sop2("s_lshl1_add_u32", 9, 9, 129),
+        sopk("s_setreg_b32", 9, 25 | (2 << 11)),
+        sop2("s_bfe_u32", 11, coll, 255), 0xa0010,
+        sop2("s_nand_b32", 10, coll, 255), 0x3ff,
         sop2("s_add_i32", 11, 11, 10),
-        sopp("s_sleep", 0xFFFF),
         sop2("s_add_i32", 12, 239, 10),
-        sopc("s_cmp_gt_u32", 12, 11),
-        sopp("s_cbranch_scc0", 0xFFFC),
-        sop1("s_mov_b32", 13, quad),
+        sopc("s_cmp_lt_u32", 11, 12),
+        sopp("s_cbranch_scc1", 2),
+        sopp("s_sleep", 0xffff),
+        sopp("s_branch", 0xfffb),
+        sopp("s_nop", 0),
         sopp("s_sendmsg", 7),
         0xbf81_0000,
     ]
@@ -51,16 +51,16 @@ fn pops_program() -> Vec<u32> {
 
 /// The translated module of `words` as the stage `stage` (bindless, by address; the engine's own option set).
 fn module(words: &[u32], stage: Stage, pops: bool) -> Vec<u32> {
-    let code = rdna::decode_program(words).expect("program decodes");
+    let code = rdna::decode_native_program(words).expect("program decodes");
     let plan = rdna::analysis::analyze(&code, 0, 0);
     let mut spec = common_spec_of(&DeviceFacts::default(), stage);
     spec.bindless = true;
     spec.addresses = true;
     spec.pops_interlock = pops;
-    if stage == Stage::Fragment {
+    if pops {
         spec.cs_rsrc2 = tr::RSRC2_LOAD_COLLISION_WAVEID | tr::RSRC2_LOAD_INTRAWAVE_COLLISION;
     }
-    let out = tr::translate(&code, &plan, &spec).expect("the program translates");
+    let out = crate::gpu::offer_modes::translate_stage(&code, &plan, &spec).expect("the program translates");
     assert!(out.warnings.is_empty(), "{stage:?}: {:?}", out.warnings);
     out.spirv
 }
@@ -110,8 +110,7 @@ fn pipeline(c: &gvk::Ctx, vertex: &[u32], pixel: &[u32]) -> vk::Pipeline {
     }
 }
 
-/// The pixel module of the game's POPS code under the pixel interlock creates its pipeline with the validation layer loaded and no error
-/// reported; the plain-order module of the same code (the form where the device does not offer the interlock) is the control.
+/// The synthetic interlocked pixel module and an ordinary fragment module both pass Vulkan validation.
 #[test]
 #[ignore = "device test: needs the validation layer (VK_ADD_LAYER_PATH, DS_VK_VALIDATION=1) and a device with the pixel interlock; run alone with --ignored"]
 fn a_pops_pixel_module_under_the_pixel_interlock_creates_its_pipeline_with_no_validation_error() {
@@ -127,7 +126,7 @@ fn a_pops_pixel_module_under_the_pixel_interlock_creates_its_pipeline_with_no_va
     assert!(modes.pixel_interlock, "this device does not offer fragmentShaderPixelInterlock: nothing to validate");
     let c = gvk::ctx();
     let vertex = module(&[0xF800_0000 | (12 << 4) | 0xF | (1 << 11), 0x0302_0100, 0xBF81_0000], Stage::Vertex, false);
-    let plain = module(&pops_program(), Stage::Fragment, false);
+    let plain = module(&[0xbf81_0000], Stage::Fragment, false);
     let interlock = module(&pops_program(), Stage::Fragment, true);
     // (SPIR-V: execution mode 5366 PixelInterlockOrderedEXT, OpBeginInvocationInterlockEXT 5364, OpEndInvocationInterlockEXT 5365.)
     let count = |spirv: &[u32], op: u32| {

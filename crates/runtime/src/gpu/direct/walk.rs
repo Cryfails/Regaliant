@@ -372,8 +372,8 @@ fn opener_budget(state: &State, previous: Option<&State>, caps: Capabilities, bi
     let mut words = bindings;
     let calls = state.visit(previous, caps, |command| {
         words += match command {
-            Command::Viewports(_) => 3,
-            Command::Scissors(_) => 2,
+            Command::Viewports(..) => 3,
+            Command::Scissors(..) => 2,
             _ => 0,
         };
     });
@@ -1033,7 +1033,7 @@ mod part_tests {
     /// error here until its words are classified, and the test below measures the classification.
     fn pushes_words(command: &Command) -> bool {
         match command {
-            Command::Viewports(_) | Command::Scissors(_) => true,
+            Command::Viewports(..) | Command::Scissors(..) => true,
             Command::Topology(_) | Command::PrimitiveRestart(_) | Command::RasterizerDiscard(_) | Command::Cull(_)
             | Command::Front(_) | Command::LineWidth(_) | Command::DepthBiasEnable(_) | Command::DepthBias(_)
             | Command::DepthTest(_) | Command::DepthWrite(_) | Command::DepthCompare(_) | Command::DepthBoundsTest(_)
@@ -1062,7 +1062,7 @@ mod part_tests {
         let ops = (vk::StencilOp::KEEP, vk::StencilOp::REPLACE, vk::StencilOp::ZERO, vk::CompareOp::ALWAYS);
         let samples = vk::SampleCountFlags::TYPE_1;
         let commands = [
-            Command::Viewports(Viewport::default()), Command::Scissors(vk::Rect2D::default()),
+            Command::Viewports(Viewport::default(), Vec::new()), Command::Scissors(vk::Rect2D::default(), Vec::new()),
             Command::Topology(vk::PrimitiveTopology::TRIANGLE_LIST), Command::PrimitiveRestart(false),
             Command::RasterizerDiscard(false), Command::Cull(vk::CullModeFlags::BACK), Command::Front(vk::FrontFace::CLOCKWISE),
             Command::LineWidth(1f32.to_bits()), Command::DepthBiasEnable(true), Command::DepthBias([1, 2, 3]),

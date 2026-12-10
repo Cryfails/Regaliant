@@ -483,6 +483,61 @@ pub fn init() -> Result<(), String> {
     r
 }
 
+/// What the vertex stage's outputs get from a device (`rdna::translate::posexport::Offer`), from what it reports and nothing else: the
+/// core features `core`, the two Vulkan 1.2 features, whether it has VK_EXT_shader_viewport_index_layer, and its limits. Each flag is
+/// the device's own report, so a feature the device lacks is never enabled (the creation chain asks for exactly these flags, and the
+/// layer and viewport index need all of `shaderOutputLayer`, `shaderOutputViewportIndex`, the extension and `multiViewport`). No card,
+/// vendor or driver is read (owner G372).
+fn vs_out_offer(core: &vk::PhysicalDeviceFeatures, shader_output_layer: bool, shader_output_viewport_index: bool, has_ext: bool, limits: &vk::PhysicalDeviceLimits) -> rdna::translate::posexport::Offer {
+    let vpl_ok = shader_output_layer && shader_output_viewport_index && has_ext;
+    rdna::translate::posexport::Offer {
+        clip_distance: core.shader_clip_distance != 0,
+        cull_distance: core.shader_cull_distance != 0,
+        output_layer: vpl_ok,
+        output_viewport_index: vpl_ok,
+        viewport_index_layer_ext: vpl_ok,
+        multi_viewport: core.multi_viewport != 0,
+        max_clip: limits.max_clip_distances,
+        max_cull: limits.max_cull_distances,
+        max_combined: limits.max_combined_clip_and_cull_distances,
+        max_viewports: limits.max_viewports,
+        max_framebuffer_layers: limits.max_framebuffer_layers,
+    }
+}
+
+#[cfg(test)]
+mod vs_out_offer_tests {
+    use super::*;
+
+    /// A made-up device report with nothing: the offer is nothing, and the creation chain asks for no feature the report lacks
+    /// (`multiViewport`, `shaderClipDistance`, `shaderCullDistance` stay off; the layer and viewport index need all four of the report's items).
+    #[test]
+    fn a_device_without_the_features_offers_nothing_and_enables_nothing() {
+        let none = vs_out_offer(&vk::PhysicalDeviceFeatures::default(), false, false, false, &vk::PhysicalDeviceLimits::default());
+        assert_eq!(none, rdna::translate::posexport::Offer::default());
+        // Every feature on the report but the extension, then the extension but only one of the two Vulkan 1.2 features: no layer, no index.
+        let core = vk::PhysicalDeviceFeatures::default().multi_viewport(true).shader_clip_distance(true).shader_cull_distance(true);
+        let limits = vk::PhysicalDeviceLimits { max_viewports: 16, max_framebuffer_layers: 256, max_clip_distances: 8, max_cull_distances: 8, max_combined_clip_and_cull_distances: 8, ..Default::default() };
+        for (layer, index, ext) in [(true, true, false), (true, false, true), (false, true, true), (false, false, true)] {
+            let o = vs_out_offer(&core, layer, index, ext, &limits);
+            assert!(!o.output_layer && !o.output_viewport_index && !o.viewport_index_layer_ext, "{layer} {index} {ext}");
+            assert!(o.multi_viewport && o.clip_distance && o.cull_distance, "the core features follow the report alone");
+        }
+        // multiViewport off while the rest is on: the layer and the index are offered by the Vulkan 1.2 report but `multi_viewport` is not.
+        let no_mv = vs_out_offer(&vk::PhysicalDeviceFeatures::default().shader_clip_distance(true), true, true, true, &limits);
+        assert!(no_mv.output_layer && no_mv.output_viewport_index && !no_mv.multi_viewport);
+        use rdna::translate::posexport::{refusal, Layout};
+        assert_eq!(Layout::of(1 << 21 | 1 << 18).check_offer(&no_mv, 2), Err(refusal::DEVICE_MULTI_VIEWPORT));
+        let all = vs_out_offer(&core, true, true, true, &limits);
+        assert_eq!((all.max_viewports, all.max_framebuffer_layers), (16, 256));
+        assert_eq!(Layout::of(1 << 21 | 3 << 18).check_offer(&all, 2), Ok(()));
+        // The made-up device that reports 8 viewports takes the layer and not the index.
+        let eight = vs_out_offer(&core, true, true, true, &vk::PhysicalDeviceLimits { max_viewports: 8, ..limits });
+        assert_eq!(Layout::of(1 << 21 | 1 << 18).check_offer(&eight, 2), Ok(()));
+        assert_eq!(Layout::of(1 << 21 | 1 << 19).check_offer(&eight, 2), Err(refusal::DEVICE_MAX_VIEWPORTS));
+    }
+}
+
 /// What a device was created with, as bytes (the store tools' key of the driver's input, `store::reuse`): the application info, the
 /// instance layers and extensions, the device extensions, the queue families, the enabled core features and every structure of the
 /// creation chain (its fields after the type and next pointers, in chain order). None when the chain holds a structure type this
@@ -1218,6 +1273,8 @@ fn init_inner() -> Result<(), String> {
             // The vertex stage's clip and cull distances (`rdna::translate::posexport`, PA_CL_VS_OUT_CNTL).
             .shader_clip_distance(core.shader_clip_distance != 0)
             .shader_cull_distance(core.shader_cull_distance != 0)
+            // The vertex stage's layer and viewport index outputs declare the MultiViewport capability (`vs_out_offer`): only where reported.
+            .multi_viewport(core.multi_viewport != 0)
             .sparse_binding(sparse_buffers)
             .sparse_residency_buffer(sparse_buffers);
         // Image tables are indexed per invocation (non-uniform indexing).
@@ -1240,20 +1297,11 @@ fn init_inner() -> Result<(), String> {
         }
         // The vertex stage's layer and viewport index outputs are written with the `ShaderViewportIndexLayerEXT` capability (the modules are
         // SPIR-V 1.3): the device offers both features and the extension (`posexport::Offer`).
-        let vpl_ok = f12_supported.shader_output_layer != 0 && f12_supported.shader_output_viewport_index != 0 && dev_has(c"VK_EXT_shader_viewport_index_layer");
+        let vs_out_offer = vs_out_offer(&core, f12_supported.shader_output_layer != 0, f12_supported.shader_output_viewport_index != 0, dev_has(c"VK_EXT_shader_viewport_index_layer"), &props.limits);
+        let vpl_ok = vs_out_offer.viewport_index_layer_ext;
         if vpl_ok {
             dexts.push(c"VK_EXT_shader_viewport_index_layer".as_ptr());
         }
-        let vs_out_offer = rdna::translate::posexport::Offer {
-            clip_distance: core.shader_clip_distance != 0,
-            cull_distance: core.shader_cull_distance != 0,
-            output_layer: vpl_ok,
-            output_viewport_index: vpl_ok,
-            viewport_index_layer_ext: vpl_ok,
-            max_clip: props.limits.max_clip_distances,
-            max_cull: props.limits.max_cull_distances,
-            max_combined: props.limits.max_combined_clip_and_cull_distances,
-        };
         let draw_parameters = f11_supported.shader_draw_parameters != 0;
         let mut f11 = vk::PhysicalDeviceVulkan11Features::default().shader_draw_parameters(draw_parameters);
         let nonuniform = f12_supported.shader_sampled_image_array_non_uniform_indexing != 0;

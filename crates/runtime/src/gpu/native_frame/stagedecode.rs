@@ -2732,7 +2732,7 @@ mod tests {
         use rdna::translate::posexport::{refusal as pr, Offer, MASK};
         let (_, layer) = vertex_exporting(&[13]);
         let (_, none) = vertex_exporting(&[]);
-        let full = Offer { clip_distance: true, cull_distance: true, output_layer: true, output_viewport_index: true, viewport_index_layer_ext: true, max_clip: 8, max_cull: 8, max_combined: 8 };
+        let full = Offer { clip_distance: true, cull_distance: true, output_layer: true, output_viewport_index: true, viewport_index_layer_ext: true, multi_viewport: true, max_clip: 8, max_cull: 8, max_combined: 8, max_viewports: 16, max_framebuffer_layers: 256 };
         let dev = |vs_out| DeviceFacts { vs_out, ..DeviceFacts::default() };
         let name = |r: Result<Option<u32>, Refuse>| r.err().map(|e| e.detail);
         let (misc_layer, clip0, cull0) = (1u32 << 21 | 1 << 18, 1u32 << 22 | 1, 1u32 << 22 | 1 << 8);

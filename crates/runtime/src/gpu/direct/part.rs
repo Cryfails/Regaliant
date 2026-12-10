@@ -784,7 +784,7 @@ pub(super) fn live_witnesses(clip: (u32, u32), clamp: u32, shader: (u32, u32), v
 // (`emit::State::from_facts`) both call, each with its own inputs: the old side fills them from the CP's registers,
 // the native side from sealed records. No lock, no allocation.
 
-pub(in crate::gpu) use super::emit::{RasterEmission, State as EmitState};
+pub(in crate::gpu) use super::emit::{RasterEmission, State as EmitState, Viewport as EmitViewport};
 
 /// DB_DEPTH_CONTROL ZFUNC / STENCILFUNC.
 #[inline(always)]

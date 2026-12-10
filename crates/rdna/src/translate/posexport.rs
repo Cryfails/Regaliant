@@ -51,6 +51,12 @@ pub mod refusal {
     pub const DEVICE_VIEWPORT: &str = "vs_out_device:shaderOutputViewportIndex";
     /// The device does not offer VK_EXT_shader_viewport_index_layer (the capability the SPIR-V 1.3 module declares).
     pub const DEVICE_VIEWPORT_LAYER_EXT: &str = "vs_out_device:VK_EXT_shader_viewport_index_layer";
+    /// The device does not offer `multiViewport`: the capability `ShaderViewportIndexLayerEXT` implicitly declares `MultiViewport`
+    /// (SPIR-V, Capability table: "ShaderViewportIndexLayerEXT ... Implicitly Declares MultiViewport"), and Vulkan's SPIR-V
+    /// environment requires `VkPhysicalDeviceFeatures::multiViewport` for `MultiViewport` (spirvenv, capabilities).
+    pub const DEVICE_MULTI_VIEWPORT: &str = "vs_out_device:multiViewport";
+    /// The device's `maxViewports` is under the sixteen viewports the index field (PA_CL_VS_OUT_CNTL misc vector z[19:16], four bits) names.
+    pub const DEVICE_MAX_VIEWPORTS: &str = "vs_out_device:maxViewports";
     /// The clip distances (the two Z planes of `Spec::clip_planes` and the stage's own) are more than `maxClipDistances`.
     pub const DEVICE_MAX_CLIP: &str = "vs_out_device:maxClipDistances";
     /// The cull distances are more than `maxCullDistances`.
@@ -73,11 +79,21 @@ pub struct Offer {
     pub output_viewport_index: bool,
     /// VK_EXT_shader_viewport_index_layer (enabled): the `ShaderViewportIndexLayerEXT` capability, valid in a SPIR-V 1.3 module.
     pub viewport_index_layer_ext: bool,
+    /// `VkPhysicalDeviceFeatures::multiViewport` (enabled): more than one viewport, and the `MultiViewport` capability.
+    pub multi_viewport: bool,
     /// `VkPhysicalDeviceLimits::maxClipDistances`, `maxCullDistances` and `maxCombinedClipAndCullDistances`.
     pub max_clip: u32,
     pub max_cull: u32,
     pub max_combined: u32,
+    /// `VkPhysicalDeviceLimits::maxViewports`: the viewports a draw whose stage writes `ViewportIndex` sets (sixteen).
+    pub max_viewports: u32,
+    /// `VkPhysicalDeviceLimits::maxFramebufferLayers`: the layers of a rendering whose stage writes `Layer`. Zero: a made-up report that
+    /// states no limit (no layered rendering is offered).
+    pub max_framebuffer_layers: u32,
 }
+
+/// The viewports a stage that writes `ViewportIndex` is drawn with: the field is four bits (misc vector z[19:16]).
+pub const VIEWPORTS: u32 = 16;
 
 /// The vector of a position export after POS0.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -222,6 +238,13 @@ impl Layout {
         if (self.layer() || self.viewport()) && !offer.viewport_index_layer_ext {
             return Err(refusal::DEVICE_VIEWPORT_LAYER_EXT);
         }
+        // The module's capability (`viewport_layer_capability`) declares MultiViewport for either output.
+        if (self.layer() || self.viewport()) && !offer.multi_viewport {
+            return Err(refusal::DEVICE_MULTI_VIEWPORT);
+        }
+        if self.viewport() && offer.max_viewports < VIEWPORTS {
+            return Err(refusal::DEVICE_MAX_VIEWPORTS);
+        }
         Ok(())
     }
 }
@@ -312,8 +335,9 @@ pub(super) fn export(tr: &mut T, ins: &Inst, w: u32, vals: &[Word]) -> R<()> {
                 ok(tr.b.store(var, x, None, []))?;
                 tr.pos_seen |= SEEN_PSIZE;
             }
-            // (The edge flag, channel 1, is no built-in: a draw takes it only where the polygon mode is fill, where it is inert,
-            // `drawstate::assembly`.)
+            // (The edge flag, channel 1, is no built-in: Vulkan has none ("VK_POLYGON_MODE_LINE specifies that polygon edges are drawn as
+            // line segments", primsrast.adoc, Polygon Mode: every edge), so a draw takes it only where the polygon mode is fill, where it
+            // is inert, `drawstate::vs_out_outputs`.)
             if l.layer() && channel(tr, 2, "the layer") {
                 let u = tr.t.u32;
                 let var = match tr.out_layer {
@@ -396,6 +420,9 @@ pub(super) fn export(tr: &mut T, ins: &Inst, w: u32, vals: &[Word]) -> R<()> {
 /// `Layer` and `ViewportIndex` (`ShaderLayer` and `ShaderViewportIndex` are SPIR-V 1.5 capabilities). Vulkan (VkPhysicalDeviceVulkan12Features
 /// shaderOutputLayer and shaderOutputViewportIndex: "If this feature is not enabled, the Layer built-in decoration must not be used on
 /// outputs in vertex or tessellation evaluation shaders"); the device must offer both and the extension (`Layout::check_offer`).
+///
+/// The capability implicitly declares `MultiViewport` (SPIR-V, Capability table), whose Vulkan feature is `multiViewport` (spirvenv,
+/// capabilities): `Layout::check_offer` asks for it for either output (`DEVICE_MULTI_VIEWPORT`).
 fn viewport_layer_capability(tr: &mut T) {
     tr.b.capability(spirv::Capability::ShaderViewportIndexLayerEXT);
     tr.b.extension("SPV_EXT_shader_viewport_index_layer");
@@ -734,7 +761,7 @@ mod tests {
 
     #[test]
     fn the_device_names_what_it_lacks() {
-        let full = Offer { clip_distance: true, cull_distance: true, output_layer: true, output_viewport_index: true, viewport_index_layer_ext: true, max_clip: 8, max_cull: 8, max_combined: 8 };
+        let full = Offer { clip_distance: true, cull_distance: true, output_layer: true, output_viewport_index: true, viewport_index_layer_ext: true, multi_viewport: true, max_clip: 8, max_cull: 8, max_combined: 8, max_viewports: 16, max_framebuffer_layers: 256 };
         let none = Offer::default();
         let l = |w: u32| Layout::of(w);
         // Nothing asked for, nothing needed.
@@ -744,8 +771,20 @@ mod tests {
         assert_eq!(l(MISC | 1 << 18).check_offer(&none, 2), Err(refusal::DEVICE_LAYER));
         assert_eq!(l(MISC | 1 << 19).check_offer(&none, 2), Err(refusal::DEVICE_VIEWPORT));
         assert_eq!(l(MISC | 1 << 18).check_offer(&Offer { output_layer: true, ..none }, 2), Err(refusal::DEVICE_VIEWPORT_LAYER_EXT));
-        assert_eq!(l(MISC | 1 << 18).check_offer(&Offer { output_layer: true, viewport_index_layer_ext: true, ..none }, 2), Ok(()));
-        assert_eq!(l(MISC | 1 << 19).check_offer(&Offer { output_layer: true, viewport_index_layer_ext: true, ..none }, 2), Err(refusal::DEVICE_VIEWPORT));
+        // The capability the module declares implies MultiViewport: the layer alone needs `multiViewport` too.
+        let layer_dev = Offer { output_layer: true, viewport_index_layer_ext: true, ..none };
+        assert_eq!(l(MISC | 1 << 18).check_offer(&layer_dev, 2), Err(refusal::DEVICE_MULTI_VIEWPORT));
+        assert_eq!(l(MISC | 1 << 18).check_offer(&Offer { multi_viewport: true, ..layer_dev }, 2), Ok(()));
+        assert_eq!(l(MISC | 1 << 19).check_offer(&Offer { multi_viewport: true, ..layer_dev }, 2), Err(refusal::DEVICE_VIEWPORT));
+        // The viewport index names one of sixteen viewports: `maxViewports` below sixteen refuses it by name; the layer does not need them.
+        let vp_dev = Offer { output_viewport_index: true, ..Offer { multi_viewport: true, ..layer_dev } };
+        assert_eq!(l(MISC | 1 << 19).check_offer(&vp_dev, 2), Err(refusal::DEVICE_MAX_VIEWPORTS));
+        assert_eq!(l(MISC | 1 << 19).check_offer(&Offer { max_viewports: 15, ..vp_dev }, 2), Err(refusal::DEVICE_MAX_VIEWPORTS));
+        assert_eq!(l(MISC | 1 << 19).check_offer(&Offer { max_viewports: 16, ..vp_dev }, 2), Ok(()));
+        assert_eq!(l(MISC | 1 << 18).check_offer(&Offer { max_viewports: 0, ..vp_dev }, 2), Ok(()), "the layer needs one viewport");
+        // A made-up device without multiViewport refuses both, the full one takes both.
+        assert_eq!(l(MISC | 3 << 18).check_offer(&Offer { multi_viewport: false, ..full }, 2), Err(refusal::DEVICE_MULTI_VIEWPORT));
+        assert_eq!(l(MISC | 3 << 18).check_offer(&Offer { max_viewports: 8, ..full }, 2), Err(refusal::DEVICE_MAX_VIEWPORTS));
         assert_eq!(l(MISC | 3 << 18).check_offer(&full, 2), Ok(()));
         assert_eq!(l(CC0 | 1).check_offer(&none, 2), Err(refusal::DEVICE_CLIP));
         assert_eq!(l(CC0 | 1 << 8).check_offer(&none, 2), Err(refusal::DEVICE_CULL));

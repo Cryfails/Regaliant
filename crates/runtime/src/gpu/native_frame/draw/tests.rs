@@ -127,7 +127,8 @@ impl DrawDevice for FakeDev {
             DepthForm::StencilWritable => " stencil_writable",
             DepthForm::DepthWritable => " depth_writable",
         };
-        self.log.borrow_mut().push(format!("begin cb{} {}x{} colors[{}] depth {:?}{ro}", cb.as_raw(), v.area.0, v.area.1, colors.join(","), v.depth.map(|d| d.0.as_raw())));
+        let layers = if v.layers > 1 { format!(" layers {}", v.layers) } else { String::new() };
+        self.log.borrow_mut().push(format!("begin cb{} {}x{} colors[{}] depth {:?}{ro}{layers}", cb.as_raw(), v.area.0, v.area.1, colors.join(","), v.depth.map(|d| d.0.as_raw())));
     }
     fn end_rendering(&mut self, cb: vk::CommandBuffer) {
         self.log.borrow_mut().push(format!("end cb{}", cb.as_raw()));
@@ -2060,8 +2061,184 @@ fn what_the_registers_cannot_prove_refuses_by_name() {
     expect(&|r| set(r, 0x28B94, 1), ds::refusal::STREAMOUT);
     // The edge flag with a polygon mode other than fill (the mode word's front type, bits 5..7: 1 = lines).
     expect(&|r| { set(r, 0x2881C, 1 << 17); set(r, 0x28814, (1 << 3) | (1 << 5) | (1 << 8)); }, ds::refusal::VS_OUT_EDGE_FLAG);
-    // A viewport index output with a viewport above zero programmed.
-    expect(&|r| { set(r, 0x2881C, 1 << 19); set(r, 0x2843C + 0x18 * 3, 0x3F80_0000); }, ds::refusal::VS_OUT_VIEWPORT_PROGRAMMED);
+    // A viewport index output whose viewport 3 (programmed) has a clamp range other than the one Vulkan clamps it to: viewport 0's registers say
+    // the clamp is [0, 1] and the viewport's own range, viewport 3's ZMIN and ZMAX say [0, 0.5].
+    expect(&|r| {
+        set(r, 0x2881C, 1 << 21 | 1 << 19);
+        set(r, 0x28810, (1 << 19) | (3 << 26));
+        set(r, 0x282D0, 0f32.to_bits());
+        set(r, 0x282D4, 1f32.to_bits());
+        for (k, v) in [100.0f32, 300.0, -50.0, 150.0, 1.0, 0.0].into_iter().enumerate() {
+            set(r, 0x2843C + 0x18 * 3 + 4 * k as u32, v.to_bits());
+        }
+        set(r, 0x282D0 + 8 * 3, 0f32.to_bits());
+        set(r, 0x282D4 + 8 * 3, 0.5f32.to_bits());
+    }, ds::refusal::VS_OUT_VIEWPORT_CLAMP);
+    // The same viewport with a range that is not a number: its own refusal, as for viewport 0.
+    expect(&|r| {
+        set(r, 0x2881C, 1 << 21 | 1 << 19);
+        for k in 0..6u32 {
+            set(r, 0x2843C + 0x18 * 5 + 4 * k, if k == 0 { 0 } else { 0x3F80_0000 });
+        }
+    }, ds::refusal::VIEWPORT_SCALE);
+}
+
+#[test]
+fn a_viewport_index_draw_sets_sixteen_viewports_and_scissors() {
+    let base = regs_with(0x10d0980000);
+    // A draw without the output has one viewport: viewports 1 to 15 are not read (a value in viewport 3's words changes nothing).
+    let one = state(&base, 1).unwrap();
+    assert!(one.extra.is_empty());
+    let mut plain = base.clone();
+    set(&mut plain, 0x2843C + 0x18 * 3, 0x3F80_0000);
+    set(&mut plain, 0x28250 + 8 * 3, 0x1234_5678);
+    assert_eq!(state(&plain, 1).unwrap(), one, "viewports above zero are read only by a draw that writes the index");
+    // The index bit alone, without the misc vector, writes nothing: no viewport set either.
+    let mut bit_only = base.clone();
+    set(&mut bit_only, 0x2881C, 1 << 19);
+    assert!(state(&bit_only, 1).unwrap().extra.is_empty());
+    // With the misc vector and the index: sixteen viewports. Viewport 3 is programmed (a 200 by 100 rectangle at (200, 200), flipped in y, depth
+    // 0 to 1) with its own scissor; the others were never programmed.
+    let mut r = base.clone();
+    set(&mut r, 0x2881C, 1 << 21 | 1 << 19);
+    for (k, v) in [100.0f32, 300.0, -50.0, 150.0, 1.0, 0.0].into_iter().enumerate() {
+        set(&mut r, 0x2843C + 0x18 * 3 + 4 * k as u32, v.to_bits());
+    }
+    set(&mut r, 0x28A48, 2);
+    set(&mut r, 0x28250 + 8 * 3, (10 << 16) | 20);
+    set(&mut r, 0x28254 + 8 * 3, (110 << 16) | 220);
+    let s = state(&r, 1).unwrap();
+    // (Viewport 0 and everything else about the draw is what it was.)
+    assert_eq!((s.viewport, s.scissor), (one.viewport, one.scissor));
+    assert_eq!(s.extra.len(), ds::VIEWPORTS - 1);
+    let v3 = vk::Viewport::from(s.extra[2].0);
+    assert_eq!((v3.x, v3.y, v3.width, v3.height, v3.min_depth, v3.max_depth), (200.0, 200.0, 200.0, -100.0, 0.0, 1.0));
+    assert_eq!((s.extra[2].1.offset.x, s.extra[2].1.offset.y, s.extra[2].1.extent.width, s.extra[2].1.extent.height), (20, 10, 200, 100));
+    // A slot never programmed has viewport 0's values and no pixel; the draw draws through viewport 0 and 3.
+    for n in (1..ds::VIEWPORTS).filter(|&n| n != 3) {
+        let (v, sc) = s.extra[n - 1];
+        assert_eq!(v, s.viewport, "slot {n}");
+        assert_eq!((sc.extent.width, sc.extent.height), (0, 0), "slot {n}");
+    }
+    assert!(!s.scissors_empty());
+    // The bounding box of the scissors is viewport 0's (the whole target) here; with viewport 0's scissor empty it is viewport 3's.
+    assert_eq!(s.scissor_bounds(), (0, 0, 3840, 2160));
+    let mut only3 = s.clone();
+    only3.scissor.extent = vk::Extent2D { width: 0, height: 0 };
+    assert!(!only3.scissors_empty());
+    assert_eq!(only3.scissor_bounds(), (20, 10, 220, 110));
+    let mut none = only3.clone();
+    none.extra[2].1.extent = vk::Extent2D { width: 0, height: 0 };
+    assert!(none.scissors_empty());
+    // Viewport 1 programmed as well, with a viewport scissor that does not reach: its scissor is the framebuffer clamp, and an empty scissor
+    // word (bottom-right at the origin) is ignored as for viewport 0.
+    for (k, v) in [10.0f32, 20.0, -10.0, 20.0, 1.0, 0.0].into_iter().enumerate() {
+        set(&mut r, 0x2843C + 0x18 + 4 * k as u32, v.to_bits());
+    }
+    let s1 = state(&r, 1).unwrap();
+    assert_eq!(vk::Viewport::from(s1.extra[0].0).width, 20.0);
+    assert_eq!((s1.extra[0].1.extent.width, s1.extra[0].1.extent.height), (3840, 2160));
+    // A slot whose words are not a viewport (a zero x scale with other words set) is refused by the viewport's own name, not made a hole.
+    let mut bad = r.clone();
+    set(&mut bad, 0x2843C + 0x18 * 7 + 4, 0x3F80_0000);
+    assert_eq!(state(&bad, 1).err(), Some(ds::refusal::VIEWPORT_SCALE));
+    // The depth clamp: the viewport's own range for every programmed viewport, or the draw's one user range for all.
+    let mut clamp = r.clone();
+    set(&mut clamp, 0x28810, (1 << 19) | (3 << 26));
+    set(&mut clamp, 0x282D0, 0f32.to_bits());
+    set(&mut clamp, 0x282D4, 1f32.to_bits());
+    for n in [1u32, 3] {
+        set(&mut clamp, 0x282D0 + 8 * n, 0f32.to_bits());
+        set(&mut clamp, 0x282D4 + 8 * n, 1f32.to_bits());
+    }
+    assert!(state(&clamp, 1).is_ok());
+    set(&mut clamp, 0x282D4 + 8, 0.75f32.to_bits());
+    assert_eq!(state(&clamp, 1).err(), Some(ds::refusal::VS_OUT_VIEWPORT_CLAMP));
+    // (An unprogrammed slot's clamp registers are not read.)
+    let mut unread = clamp.clone();
+    set(&mut unread, 0x282D4 + 8, 1f32.to_bits());
+    set(&mut unread, 0x282D4 + 8 * 9, 0x7FC0_0000);
+    assert!(state(&unread, 1).is_ok());
+}
+
+#[test]
+fn a_layer_output_draw_begins_a_rendering_of_the_slice_count_every_attachment_views() {
+    let mut r = rig();
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    // The colour slot views slices 0 to 3 (CB_COLOR0_VIEW SLICE_MAX bits 25:13); the vertex stage writes the layer.
+    let mut layered = regs_with(0x10d0980000);
+    set(&mut layered, 0x28C6C, 3 << 13);
+    let mut writes_layer = layered.clone();
+    set(&mut writes_layer, 0x2881C, 1 << 21 | 1 << 18);
+    let sel = ColorSelect::of(&writes_layer, 1);
+    let (t, _) = targets::decode(&writes_layer, sel).unwrap();
+    assert_eq!(t.layered, Some(4));
+    let (t_plain, _) = targets::decode(&layered, sel).unwrap();
+    assert_eq!(t_plain.layered, None, "without the output the draw is one layer, as it was");
+    assert_ne!(t, t_plain, "a layered draw is not in a one-layer rendering instance");
+    assert_eq!(r.auto(&writes_layer), Verdict::Done);
+    assert_eq!(r.auto(&writes_layer), Verdict::Done);
+    // A draw of the same slices without the output ends the layered instance and begins a one-layer one.
+    assert_eq!(r.auto(&layered), Verdict::Done);
+    r.close();
+    let log = r.take();
+    let begins: Vec<&String> = log.iter().filter(|l| l.starts_with("begin")).collect();
+    assert_eq!(begins.len(), 2, "{log:#?}");
+    assert!(begins[0].ends_with(" layers 4"), "{begins:?}");
+    assert!(!begins[1].contains("layers"), "{begins:?}");
+    // One slice: the layer output changes nothing (the rendering is one layer, the group is the plain one).
+    let mut one = regs_with(0x10d0980000);
+    set(&mut one, 0x2881C, 1 << 21 | 1 << 18);
+    let (t1, _) = targets::decode(&one, sel).unwrap();
+    assert_eq!(t1, targets::decode(&regs_with(0x10d0980000), sel).unwrap().0);
+    // Attachments that view different slice counts, with the layer output: refused by name.
+    let mut r2 = regs_with_depth(0x10d0980000, 2 | (3 << 4), false);
+    set(&mut r2, 0x28C6C, 3 << 13);
+    set(&mut r2, 0x2881C, 1 << 21 | 1 << 18);
+    assert_eq!(targets::decode(&r2, sel).err(), Some(ds::refusal::VS_OUT_LAYER_COUNTS));
+    // The depth view over the same four slices (DB_DEPTH_VIEW SLICE_MAX bits 23:13): the same count, a layered rendering.
+    set(&mut r2, 0x28008, 3 << 13);
+    assert_eq!(targets::decode(&r2, sel).unwrap().0.layered, Some(4));
+    // Without the output the same attachments are the draws they were.
+    set(&mut r2, 0x28008, 0);
+    set(&mut r2, 0x2881C, 0);
+    assert_eq!(targets::decode(&r2, sel).unwrap().0.layered, None);
+}
+
+#[test]
+fn a_draw_whose_primitives_pick_their_layer_or_viewport_overwrites_and_proves_nothing() {
+    use crate::gpu::native_frame::images::Must;
+    let base = 0x10d0980000;
+    // The plain draw proves the scissor's rectangle of the first layer (the rig's stages are the big triangle).
+    let mut r = rig();
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    let mut regs = regs_with(base);
+    set(&mut regs, 0x28204, (10 << 16) | 20);
+    set(&mut regs, 0x28208, (90 << 16) | 100);
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    assert_eq!(proved_covers(&r, base), [((0, 1), Must::Rect { rect: (20, 10, 100, 90), extent: (0, 0) })]);
+    // The same draw with the layer output over four slices: the layers are touched, no texel proved (the layer is the data's).
+    let mut r = rig();
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    let mut layered = regs.clone();
+    set(&mut layered, 0x28C6C, 3 << 13);
+    set(&mut layered, 0x2881C, 1 << 21 | 1 << 18);
+    assert_eq!(r.auto(&layered), Verdict::Done);
+    assert_eq!(proved_covers(&r, base), [((0, 4), Must::Nothing)]);
+    // With the viewport index: the first layer only, no texel proved (the viewport is the data's).
+    let mut r = rig();
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    let mut viewports = regs.clone();
+    set(&mut viewports, 0x2881C, 1 << 21 | 1 << 19);
+    assert_eq!(r.auto(&viewports), Verdict::Done);
+    assert_eq!(proved_covers(&r, base), [((0, 1), Must::Nothing)]);
+    // One slice with the layer output: the only layer is 0, the draw is the plain draw.
+    let mut r = rig();
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    let mut one = regs.clone();
+    set(&mut one, 0x2881C, 1 << 21 | 1 << 18);
+    assert_eq!(r.auto(&one), Verdict::Done);
+    assert_eq!(proved_covers(&r, base), [((0, 1), Must::Rect { rect: (20, 10, 100, 90), extent: (0, 0) })]);
 }
 
 #[test]

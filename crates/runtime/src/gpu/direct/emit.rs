@@ -48,6 +48,11 @@ impl BlendSlot {
 pub(crate) struct State {
     pub viewport: Viewport,
     pub scissor: vk::Rect2D,
+    /// Viewports 1 and up with their scissors, for a draw whose vertex stage writes `ViewportIndex` (the console's sixteen viewports,
+    /// `drawstate::vs_out_viewports`); empty for every other draw: one viewport and one scissor, set as they always were. The viewport count
+    /// of the draw is `1 + extra.len()` (Vulkan: `vkCmdSetViewportWithCount` and `vkCmdSetScissorWithCount` with equal counts; more than one
+    /// needs `multiViewport`, which the caller checked).
+    pub extra: Vec<(Viewport, vk::Rect2D)>,
     pub topology: vk::PrimitiveTopology,
     pub primitive_restart: bool,
     pub rasterizer_discard: bool,
@@ -92,8 +97,10 @@ pub(crate) struct StateCalls {
 }
 
 pub(super) enum Command {
-    Viewports(Viewport),
-    Scissors(vk::Rect2D),
+    /// Viewport 0, then viewports 1 and up (`State::extra`).
+    Viewports(Viewport, Vec<Viewport>),
+    /// Scissor 0, then scissors 1 and up.
+    Scissors(vk::Rect2D, Vec<vk::Rect2D>),
     Topology(vk::PrimitiveTopology),
     PrimitiveRestart(bool),
     RasterizerDiscard(bool),
@@ -137,7 +144,7 @@ impl State {
             }
         }));
         Self {
-            viewport: Viewport(state.viewport), scissor: state.scissor, topology: state.topology,
+            viewport: Viewport(state.viewport), scissor: state.scissor, extra: Vec::new(), topology: state.topology,
             primitive_restart: fixed.primitive_restart, rasterizer_discard: fixed.rasterizer_discard,
             polygon_mode: fixed.polygon_mode, cull: run.cull, front: run.front,
             line_width: state.line_width, depth_bias_enable: state.depth_bias_enable, depth_bias: state.depth_bias,
@@ -161,7 +168,7 @@ impl State {
         depth_clamp: bool, seven: &Seven, emission: RasterEmission,
     ) -> Self {
         Self {
-            viewport: Viewport(viewport), scissor, topology,
+            viewport: Viewport(viewport), scissor, extra: Vec::new(), topology,
             primitive_restart: raster.restart, rasterizer_discard: emission.discard,
             polygon_mode: emission.polygon, cull: raster.cull, front: raster.front,
             line_width: emission.line_width, depth_bias_enable: raster.bias_on, depth_bias: raster.bias.unwrap_or([0; 3]),
@@ -179,6 +186,25 @@ impl State {
         }
     }
 
+    /// Whether no scissor of the draw has a pixel: viewport 0's and every other viewport's are empty (the draw draws nothing).
+    pub(in crate::gpu) fn scissors_empty(&self) -> bool {
+        let empty = |r: &vk::Rect2D| r.extent.width == 0 || r.extent.height == 0;
+        empty(&self.scissor) && self.extra.iter().all(|e| empty(&e.1))
+    }
+
+    /// The pixel rectangle of every non-empty scissor of the draw together (x0, y0, x1, y1, the far edges outside): viewport 0's scissor
+    /// alone for a draw with one viewport, the bounding box of them all for one with a viewport index. Empty (x1 <= x0) when all are.
+    pub(in crate::gpu) fn scissor_bounds(&self) -> (i64, i64, i64, i64) {
+        let rect = |r: &vk::Rect2D| {
+            let (x0, y0) = (i64::from(r.offset.x.max(0)), i64::from(r.offset.y.max(0)));
+            (x0, y0, x0 + i64::from(r.extent.width), y0 + i64::from(r.extent.height))
+        };
+        let first = rect(&self.scissor);
+        self.extra.iter().map(|e| rect(&e.1)).filter(|r| r.2 > r.0 && r.3 > r.1).fold(first, |a, r| {
+            if a.2 <= a.0 || a.3 <= a.1 { r } else { (a.0.min(r.0), a.1.min(r.1), a.2.max(r.2), a.3.max(r.3)) }
+        })
+    }
+
     /// Both stencil faces as plain values (ops, compare mask, write mask, reference), for code outside `direct`, where
     /// `StencilFace` is not nameable.
     pub(in crate::gpu) fn stencil_values(&self) -> [((vk::StencilOp, vk::StencilOp, vk::StencilOp, vk::CompareOp), u32, u32, u32); 2] {
@@ -189,28 +215,30 @@ impl State {
     /// any part of a draw. The caller validates attachments and other Vulkan
     /// limits when preparing the draw.
     pub(in crate::gpu) fn validate(&self, caps: Capabilities, shader: GraphicsShaders) -> Result<(), &'static str> {
-        let vp = self.viewport.0.map(f32::from_bits);
-        if !vp.iter().all(|v| v.is_finite()) || vp[2] <= 0.0 || vp[3] == 0.0
-        {
-            return Err("dynamic.state.viewport");
-        }
         // Valid usage of vkCmdSetViewport and vkCmdSetDepthBounds: the depth ranges are within [0, 1] unless
         // VK_EXT_depth_range_unrestricted is enabled.
         let unit = |v: f32| (0.0..=1.0).contains(&v);
-        if !caps.depth_range_unrestricted {
-            if !unit(vp[4]) || !unit(vp[5]) {
+        let fits = |offset: i32, size: u32| offset >= 0 && i64::from(offset) + i64::from(size) <= i64::from(i32::MAX);
+        // Each viewport with its scissor: the draw's own, then the others of a draw that writes a viewport index.
+        for (viewport, scissor) in std::iter::once((&self.viewport, &self.scissor)).chain(self.extra.iter().map(|(v, s)| (v, s))) {
+            let vp = viewport.0.map(f32::from_bits);
+            if !vp.iter().all(|v| v.is_finite()) || vp[2] <= 0.0 || vp[3] == 0.0 {
                 return Err("dynamic.state.viewport");
             }
+            if !caps.depth_range_unrestricted && (!unit(vp[4]) || !unit(vp[5])) {
+                return Err("dynamic.state.viewport");
+            }
+            if !fits(scissor.offset.x, scissor.extent.width) || !fits(scissor.offset.y, scissor.extent.height) {
+                return Err("dynamic.state.scissor");
+            }
+        }
+        if !caps.depth_range_unrestricted {
             if self.depth_bounds_test && !self.depth_bounds.iter().all(|&b| unit(f32::from_bits(b))) {
                 return Err("dynamic.state.depth_bounds");
             }
             if self.clamp_range.is_some_and(|r| !r.iter().all(|&b| unit(f32::from_bits(b)))) {
                 return Err("dynamic.state.depth_clamp_range");
             }
-        }
-        let fits = |offset: i32, size: u32| offset >= 0 && i64::from(offset) + i64::from(size) <= i64::from(i32::MAX);
-        if !fits(self.scissor.offset.x, self.scissor.extent.width) || !fits(self.scissor.offset.y, self.scissor.extent.height) {
-            return Err("dynamic.state.scissor");
         }
         let line_width = f32::from_bits(self.line_width);
         if !line_width.is_finite() || line_width <= 0.0 {
@@ -268,8 +296,10 @@ impl State {
                 }
             };
         }
-        change!(viewport => C::Viewports(self.viewport));
-        change!(scissor => C::Scissors(self.scissor));
+        change!(old.is_some_and(|p| p.viewport == self.viewport && p.extra.len() == self.extra.len() && p.extra.iter().zip(&self.extra).all(|(a, b)| a.0 == b.0)),
+            C::Viewports(self.viewport, self.extra.iter().map(|e| e.0).collect()));
+        change!(old.is_some_and(|p| p.scissor == self.scissor && p.extra.len() == self.extra.len() && p.extra.iter().zip(&self.extra).all(|(a, b)| a.1 == b.1)),
+            C::Scissors(self.scissor, self.extra.iter().map(|e| e.1).collect()));
         change!(topology => C::Topology(self.topology));
         change!(primitive_restart => C::PrimitiveRestart(self.primitive_restart));
         change!(rasterizer_discard => C::RasterizerDiscard(self.rasterizer_discard));
@@ -347,8 +377,16 @@ impl Command {
     pub(super) unsafe fn record(self, cb: vk::CommandBuffer, d: &ash::Device, f: &ash::ext::shader_object::DeviceFn) {
         unsafe {
             match self {
-                Self::Viewports(vp) => defer::viewports_with_count(cb, d, &[vp.into()]),
-                Self::Scissors(rect) => defer::scissors_with_count(cb, d, &[rect]),
+                Self::Viewports(vp, more) if more.is_empty() => defer::viewports_with_count(cb, d, &[vp.into()]),
+                Self::Viewports(vp, more) => {
+                    let all: Vec<vk::Viewport> = std::iter::once(vp).chain(more).map(Into::into).collect();
+                    defer::viewports_with_count(cb, d, &all)
+                }
+                Self::Scissors(rect, more) if more.is_empty() => defer::scissors_with_count(cb, d, &[rect]),
+                Self::Scissors(rect, more) => {
+                    let all: Vec<vk::Rect2D> = std::iter::once(rect).chain(more).collect();
+                    defer::scissors_with_count(cb, d, &all)
+                }
                 Self::Topology(value) => d.cmd_set_primitive_topology(cb, value),
                 Self::PrimitiveRestart(value) => d.cmd_set_primitive_restart_enable(cb, value),
                 Self::RasterizerDiscard(value) => d.cmd_set_rasterizer_discard_enable(cb, value),

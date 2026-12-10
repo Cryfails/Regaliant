@@ -182,6 +182,10 @@ pub struct Targets {
     /// game's scissors (`attachless_area`). None for every draw that has an attachment, so those draws' equality, and with it their
     /// pass identity, is what it was.
     pub attachless: Option<(u32, u32)>,
+    /// The layers of the rendering when the vertex stage writes `Layer` and every attachment views the same n > 1 array slices
+    /// (`drawstate::vs_out_layers`); None for every other draw (one layer, as it always was), so their equality, and with it their pass
+    /// identity, is what it was. A draw with layers is not in a rendering instance of one layer.
+    pub layered: Option<u32>,
 }
 
 impl Targets {
@@ -497,9 +501,21 @@ fn depth_of(regs: &Regs) -> Result<(Option<DepthTarget>, DsFacts), &'static str>
 /// the window (0x28204), generic (0x28240) and viewport-0 (0x28250) scissors, and whether the viewport scissor counts
 /// (PA_SC_MODE_CNTL_0 bit 1). The one place a draw's scissor words are read.
 pub(in crate::gpu) fn scissor_words(regs: &Regs) -> ([(u32, u32); 4], bool) {
+    scissor_words_at(regs, 0)
+}
+
+/// `scissor_words` for viewport `n`: its own viewport scissor, PA_SC_VPORT_SCISSOR_n_TL and _BR at 0x28250 + 8 n and 0x28254 + 8 n (the
+/// register database's array of sixteen, AMD's `gfx103.json`). The first three rectangles are every viewport's.
+pub(in crate::gpu) fn scissor_words_at(regs: &Regs, n: u32) -> ([(u32, u32); 4], bool) {
     let rect_of = |tl: u32, br: u32| (ctx(regs, tl), ctx(regs, br));
     let vport = ctx(regs, 0x28A48) & 2 != 0;
-    ([rect_of(0x28030, 0x28034), rect_of(0x28204, 0x28208), rect_of(0x28240, 0x28244), if vport { rect_of(0x28250, 0x28254) } else { (0, 0) }], vport)
+    ([rect_of(0x28030, 0x28034), rect_of(0x28204, 0x28208), rect_of(0x28240, 0x28244), if vport { rect_of(0x28250 + 8 * n, 0x28254 + 8 * n) } else { (0, 0) }], vport)
+}
+
+/// The device's `maxFramebufferLayers` (the offer the process's Vulkan context holds); no limit before a context exists (unit tests of the
+/// pure rules pass their own made-up limit to `drawstate::vs_out_layers`).
+fn layer_limit() -> u32 {
+    crate::gpu::vk::try_ctx().map_or(u32::MAX, |c| c.vs_out.max_framebuffer_layers)
 }
 
 /// The largest coordinate PA_SC_SCREEN_SCISSOR_BR holds: its X and Y fields are 16 bits wide (PAL, `gfx9_plus_merged_registers.h`
@@ -511,10 +527,25 @@ const SCISSOR_MAX: u32 = 65535;
 /// 16-bit field maximum. Rendering is restricted to the render area (Vulkan, `VkRenderingInfo`), so an area at least the scissor's
 /// bottom-right loses no pixel the scissor would keep, and the draw's own scissor does the clipping inside it. An empty scissor gives a
 /// zero or negative corner: the draw records nothing (`Recorded::Nothing`) and the area is never begun.
+///
+/// A draw whose vertex stage writes `ViewportIndex` (`drawstate::vs_out_viewports`) draws through any of the sixteen viewport scissors
+/// (`scissor_words_at`): the area is the largest bottom-right of the sixteen intersections (an empty one counts as nothing), so no viewport
+/// loses a pixel its scissor keeps. Cost: one more `scissor_of` per viewport, for such a draw only.
 pub(in crate::gpu) fn attachless_area(regs: &Regs) -> (u32, u32) {
-    let (rects, vport) = scissor_words(regs);
-    let s = scissor_of(rects, vport, (SCISSOR_MAX, SCISSOR_MAX));
-    (s.2.max(0) as u32, s.3.max(0) as u32)
+    let n = if super::drawstate::vs_out_viewports(ctx(regs, 0x2881C)) { super::drawstate::VIEWPORTS as u32 } else { 1 };
+    let mut area = (0i32, i32::MIN);
+    let mut first = true;
+    for v in 0..n {
+        let (rects, vport) = scissor_words_at(regs, v);
+        let s = scissor_of(rects, vport, (SCISSOR_MAX, SCISSOR_MAX));
+        if first {
+            area = (s.2, s.3);
+            first = false;
+        } else {
+            area = (area.0.max(s.2), area.1.max(s.3));
+        }
+    }
+    (area.0.max(0) as u32, area.1.max(0) as u32)
 }
 
 /// The depth and stencil tests of a draw that can discard a fragment, for the planes its rendering instance binds
@@ -570,7 +601,14 @@ pub(in crate::gpu) fn decode(regs: &Regs, sel: ColorSelect) -> Result<(Targets, 
     let colors = colors_of(regs, sel)?;
     let (depth, facts) = depth_of(regs)?;
     draw_fields(regs, &colors, &facts)?;
-    let mut t = Targets { colors, depth, attachless: None };
+    let mut t = Targets { colors, depth, attachless: None, layered: None };
+    // The layers of a rendering whose vertex stage writes the layer (`drawstate::vs_out_layers`): every attachment views the same slice
+    // count, the colour slots' CB_COLORn_VIEW and the depth view's DB_DEPTH_VIEW. The counts are read only by a draw with the layer output.
+    let slices = t.colors.iter().flatten().map(|c| c.slices.1.wrapping_sub(c.slices.0).wrapping_add(1)).chain(t.depth.map(|_| {
+        let (a, b) = super::images::depth_view_slices(ctx(regs, 0x28008));
+        b.wrapping_sub(a).wrapping_add(1)
+    }));
+    t.layered = super::drawstate::vs_out_layers(ctx(regs, 0x2881C), slices, layer_limit())?;
     match t.area() {
         Some((w, h)) => {
             if w == 0 || h == 0 || w > 16384 || h > 16384 {
@@ -603,6 +641,8 @@ pub(in crate::gpu) fn decode(regs: &Regs, sel: ColorSelect) -> Result<(Targets, 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PassViews {
     pub area: (u32, u32),
+    /// The rendering's `layerCount`: 1, or `Targets::layered` (every attachment view has exactly this many layers).
+    pub layers: u32,
     pub colors: Vec<Option<vk::ImageView>>,
     pub depth: Option<(vk::ImageView, bool, bool)>,
     /// How the depth and stencil attachment is held (the image is also sampled by the draws when it is not `Attachment`: `DescWrite::DepthRead`).

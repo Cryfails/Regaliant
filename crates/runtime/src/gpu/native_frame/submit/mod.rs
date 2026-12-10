@@ -182,7 +182,7 @@ pub enum Effect {
     Words { words: Vec<(u64, u32)>, label: Option<(u64, u64, bool)>, gpu: bool },
     /// RELEASE_MEM data_sel 1 or 2: a 32 or 64-bit label.
     Label { addr: u64, value: u64, wide: bool },
-    /// RELEASE_MEM data_sel 3 or COPY_DATA source 9: the device timestamp the batch's command buffer wrote at the packet's place (`at`, the
+    /// RELEASE_MEM data_sel 3 or 4 or COPY_DATA source 9 or 10: the device timestamp the batch's command buffer wrote at the packet's place (`at`, the
     /// `gamestamp` booking), in the game's unit, written at completion: 64 bits, or the low 32 when not `wide`. Not written when unavailable.
     Stamp { addr: u64, at: u64, wide: bool },
     /// RELEASE_MEM end-of-pipe interrupt (after the write).

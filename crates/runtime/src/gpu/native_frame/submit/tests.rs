@@ -1736,13 +1736,16 @@ fn r12_a_clock_stamp_is_written_at_completion_and_never_goes_backwards() {
     rig.finish_all();
     assert_eq!((rig.host.rd64(A), rig.host.rd64(B)), (0, 0), "no made-up stamp after it either");
     assert_eq!(w.reader.skips.count(crate::gpu::native_frame::gamestamp::name::NOT_MEASURED), 2, "each stamp is named");
-    // The system clock counter (data_sel 4) writes nothing and is named.
+    // The system clock counter (data_sel 4) is the same stamp: named the same way when unmeasured, never its own refusal, counted under its labels.
     let rig = Rig::new();
     let mut w = RRig::on(&rig, "gpu-gfx", GFX);
     w.submit(&release(A, 0, 4, 0, 0));
     rig.finish_all();
     assert_eq!(rig.host.rd64(A), 0);
-    assert_eq!(w.reader.skips.count(crate::gpu::native_frame::name::RELEASE_MEM_SYSTEM_CLOCK), 1);
+    assert_eq!(w.reader.skips.count(crate::gpu::native_frame::gamestamp::name::NOT_MEASURED), 1);
+    assert_eq!(w.reader.skips.count("release_mem_system_clock_unproven"), 0);
+    let c = &w.reader.counts;
+    assert_eq!((c.timestamps, c.gpu_clock_refclk_100mhz, c.release_mem_system_clock_as_device_stamp), (1, 1, 1));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1781,7 +1784,7 @@ impl crate::gpu::native_frame::effects::LiveCp for StampLive {
 
 /// RELEASE_MEM data_sel 3 asks the queue's device stream for one stamp after all earlier work and books it; nothing is written when the
 /// packet is read. Must change nothing: data_sel 1 and 2 labels are written with the same values and counts and never ask for a stamp, and
-/// data_sel 4 is named as before.
+/// data_sel 4 is the same stamp as 3 (after all earlier work, booked in packet order from the one device book), counted under the system clock label.
 #[test]
 fn gamestamp_release_mem_routes_to_the_device_stream() {
     let rig = Rig::new();
@@ -1789,21 +1792,23 @@ fn gamestamp_release_mem_routes_to_the_device_stream() {
     let mut w = RRig::on(&rig, "gpu-gfx", GFX);
     w.reader.live = Some(live.clone());
     w.submit(&cat(&[release(A, 0x11, 1, 0, 0), release(A + 8, 0x1_0000_0022, 2, 0, 0), release(B, 0, 3, 2, 6), release(B + 8, 0, 4, 0, 0)]));
-    assert_eq!(*live.calls.lock(), vec![false], "only data_sel 3 asks for a stamp, after all earlier work");
-    assert_eq!(rig.host.rd64(B), 0, "nothing is written when the packet is read");
+    assert_eq!(*live.calls.lock(), vec![false, false], "data_sel 3 and 4 each ask for a stamp, after all earlier work");
+    assert_eq!((rig.host.rd64(B), rig.host.rd64(B + 8)), (0, 0), "nothing is written when the packet is read");
     assert_eq!(w.reader.skips.count(crate::gpu::native_frame::gamestamp::name::NOT_MEASURED), 0);
-    assert_eq!(w.reader.skips.count(crate::gpu::native_frame::name::RELEASE_MEM_SYSTEM_CLOCK), 1);
+    assert!(w.reader.skips.is_empty(), "no refusal for the system clock form");
     assert!(w.reader.stops.is_empty(), "{:?}", w.reader.stops);
     rig.finish_all();
     rig.finish_all();
     assert_eq!(rig.host.get(A), 0x11);
     assert_eq!(rig.host.rd64(A + 8), 0x1_0000_0022);
-    assert_eq!((w.reader.counts.labels, w.reader.counts.timestamps, w.reader.counts.eop_interrupts), (2, 1, 1));
+    assert_eq!((w.reader.counts.labels, w.reader.counts.timestamps, w.reader.counts.eop_interrupts), (2, 2, 1));
+    let c = &w.reader.counts;
+    assert_eq!((c.gpu_clock_refclk_100mhz, c.release_mem_system_clock_as_device_stamp, c.copy_data_system_clock_as_device_stamp), (2, 1, 0));
     assert_eq!(rig.host.eops.load(Ordering::Relaxed), 1, "the stamp's interrupt is sent");
     assert_eq!(rig.host.last_eop_ctx.load(Ordering::Relaxed), 6);
 }
 
-/// COPY_DATA source 9 to memory asks for a top-of-pipe stamp and books it behind the queue's work without closing a batch; to a register it
+/// COPY_DATA source 9 and 10 (the system clock count) to memory ask for a top-of-pipe stamp and books it behind the queue's work without closing a batch; to a register it
 /// is named and asks for nothing.
 #[test]
 fn gamestamp_copy_data_source_9_is_a_top_of_pipe_stamp() {
@@ -1812,9 +1817,25 @@ fn gamestamp_copy_data_source_9_is_a_top_of_pipe_stamp() {
     let mut w = RRig::on(&rig, "gpu-gfx", GFX);
     w.reader.live = Some(live.clone());
     let copy = |c: u32, dst: u64| pkt(op::COPY_DATA, &[c, 0, 0, lo(dst), hi(dst)]);
-    w.submit(&cat(&[release(A, 5, 1, 0, 0), copy(9 | (5 << 8) | (1 << 16), X), copy(9 | (2 << 8), Y), copy(9, 0x3000)]));
-    assert_eq!(*live.calls.lock(), vec![true, true], "two memory destinations, each a top-of-pipe stamp");
-    assert_eq!(w.reader.skips.count(crate::gpu::native_frame::gamestamp::name::TO_REGISTER), 1);
+    // Must change nothing: sources 4, 6, 7 and 8 (no value proven) are still named and ask for nothing.
+    w.submit(&cat(&[
+        release(A, 5, 1, 0, 0),
+        copy(9 | (5 << 8) | (1 << 16), X),
+        copy(9 | (2 << 8), Y),
+        copy(9, 0x3000),
+        copy(10 | (5 << 8) | (1 << 16), X + 16),
+        copy(10 | (2 << 8), Y + 16),
+        copy(10, 0x3000),
+        copy(4 | (5 << 8), Y + 0x100),
+        copy(6 | (5 << 8), Y + 0x100),
+        copy(7 | (5 << 8), Y + 0x100),
+        copy(8 | (5 << 8), Y + 0x100),
+    ]));
+    assert_eq!(*live.calls.lock(), vec![true; 4], "four memory destinations (sources 9 and 10), each a top-of-pipe stamp");
+    assert_eq!(w.reader.skips.count(crate::gpu::native_frame::gamestamp::name::TO_REGISTER), 2);
+    assert_eq!(w.reader.skips.count(crate::gpu::native_frame::name::COPY_DATA_SRC_UNSUPPORTED), 4);
+    let c = &w.reader.counts;
+    assert_eq!((c.gpu_clock_refclk_100mhz, c.copy_data_system_clock_as_device_stamp, c.release_mem_system_clock_as_device_stamp), (4, 2, 0));
     assert_eq!(w.reader.skips.count(crate::gpu::native_frame::gamestamp::name::NOT_MEASURED), 0);
     assert!(w.reader.stops.is_empty(), "{:?}", w.reader.stops);
     rig.finish_all();

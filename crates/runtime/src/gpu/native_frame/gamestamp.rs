@@ -7,6 +7,14 @@
 //! gpu_clock_count on the micro engine for the CP stages. So data_sel 3 is a timestamp after all earlier work (Vulkan ALL_COMMANDS) and
 //! source 9 a timestamp at the top of the pipe (Vulkan TOP_OF_PIPE).
 //!
+//! The system clock forms. RELEASE_MEM data_sel 4 (PAL `send_system_clock_counter`; Linux `nvd.h`: "4 - send 64bit sys counter value") and
+//! COPY_DATA src_sel 10 (PAL `system_clock_count`) are the same stamps as 3 and 9. Best evidence, not proof (no PS5 value is public): Linux
+//! `amdgpu_atomfirmware.c` ("if asic is Navi+, the rlc reference clock is used for system clock"; `spll->reference_freq = core_refclk_10khz`) puts the
+//! Navi+ system clock on the RLC reference clock, the GPU clock counter's own source, and gfx_v10_0.c reads the GFX10 100 MHz counter (the SMUIO TSC,
+//! "The SMUIO TSC clock frequency is 100MHz") as the GPU clock counter. The game's consumer divides by 100,000,000 for every stamp it reads. All four
+//! forms therefore take the one device counter in 10 ns ticks, and each is counted under a label (`gpu_clock_refclk_100mhz`, plus
+//! `release_mem_system_clock_as_device_stamp` and `copy_data_system_clock_as_device_stamp` for the system clock forms), never refused.
+//!
 //! The unit, from the game's own code. The eboot's only data_sel 3 source is its GPU profiler (eboot+0x99a080 and +0x99a0d0: event 0x28
 //! BOTTOM_OF_PIPE_TS, data_sel 3, a marker's begin at +0 and end at +0x20). Its consumer (eboot+0x999730) stores the stamp frequency itself,
 //! `mov QWORD PTR [rcx],0x5f5e100` (100,000,000, at +0x99977c), and turns end - begin into milliseconds as delta * 1000.0 / frequency
@@ -312,11 +320,11 @@ impl Book {
 // ---------------------------------------------------------------------------------------------
 
 impl super::reader::Reader {
-    /// COPY_DATA source 9 (`gpu_clock_count`) to `dst_sel` at `dst_a`, 64 bits when `wide` (count_sel) else the low 32: a top-of-pipe
+    /// COPY_DATA source 9 (`gpu_clock_count`) or 10 (`system_clock_count`: the same counter, see the module doc) to `dst_sel` at `dst_a`, 64 bits when `wide` (count_sel) else the low 32: a top-of-pipe
     /// device timestamp at this place of the stream, written to memory when its batch is done. The batch is not closed (it is not an
     /// end-of-pipe packet): the effect rides the open batch, which holds the timestamp's command buffer. To a register the value would be
     /// needed while the reader walks: refused by name. Other destinations keep the COPY_DATA refusals.
-    pub(super) fn copy_data_stamp(&mut self, dst_sel: u32, dst_a: u64, wide: bool) {
+    pub(super) fn copy_data_stamp(&mut self, src_sel: u32, dst_sel: u32, dst_a: u64, wide: bool) {
         let bytes = if wide { 8 } else { 4 };
         match dst_sel {
             0 => self.skips.note(name::TO_REGISTER),
@@ -325,6 +333,7 @@ impl super::reader::Reader {
                     self.skips.note(super::name::COPY_DATA_DST_OUTSIDE_MEMORY);
                     return;
                 }
+                self.count_clock_stamp(src_sel == 10, true);
                 let Some((s, slot)) = self.spine.clone() else {
                     self.skips.note(name::NOT_MEASURED);
                     return;

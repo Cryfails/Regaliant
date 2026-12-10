@@ -100,7 +100,8 @@ pub trait Host: Send + Sync {
     fn frame_start_stale(&self, _a: u64, _len: u64) -> bool {
         false
     }
-    /// The GPU clock (100 MHz).
+    /// The GPU clock (100 MHz, 10 ns ticks; the unit source is best evidence, not proof: Linux amdgpu puts the Navi+ system and GPU clocks on the RLC
+    /// reference clock, `gamestamp`). The game's own stamps are measured by the device (`stamp`), not by this counter.
     fn clock(&self) -> u64;
     fn shutting_down(&self) -> bool;
     /// An end-of-pipe interrupt: wakes the title's event queues.
@@ -192,7 +193,7 @@ pub trait LiveCp: Send + Sync {
     /// A fill of guest memory with `value` in the stream (DMA_DATA). Err: not recorded (named).
     fn fill(&self, dst: u64, value: u32, bytes: u64) -> Result<(), &'static str>;
     /// A game GPU stamp in the stream at this place (`gamestamp`): a device timestamp after all earlier work (`top` false: RELEASE_MEM
-    /// data_sel 3) or when the command processor reaches it (`top` true: COPY_DATA source 9). The booking for `Effect::Stamp`, or the
+    /// data_sel 3 and 4) or when the command processor reaches it (`top` true: COPY_DATA source 9 and 10). The booking for `Effect::Stamp`, or the
     /// refusal (named; the word is not written). None by default: no device stream measures it.
     fn stamp(&self, _top: bool) -> Result<u64, &'static str> {
         Err(super::gamestamp::name::NOT_MEASURED)
@@ -800,8 +801,8 @@ impl Reader {
             self.skips.note(name::COPY_DATA_SRC_UNREADABLE);
             return;
         }
-        if !matches!(src, 0 | 1 | 2 | 5 | 9) {
-            // GDS, performance counters, atomic returns and the system clock count: no value is proven for them; nothing is written.
+        if !matches!(src, 0 | 1 | 2 | 5 | 9 | 10) {
+            // GDS, performance counters and atomic returns: no value is proven for them; nothing is written.
             self.skips.note_detail(name::COPY_DATA_SRC_UNSUPPORTED, src);
             return;
         }
@@ -831,8 +832,8 @@ impl Reader {
                 return;
             }
         }
-        if src == 9 {
-            self.copy_data_stamp(dst, dst_a, wide);
+        if matches!(src, 9 | 10) {
+            self.copy_data_stamp(src, dst, dst_a, wide);
             return;
         }
         let value = match src {
@@ -1002,6 +1003,19 @@ impl Reader {
         }
     }
 
+    /// Counts one game GPU clock stamp under the census labels (not refusals): every form under `gpu_clock_refclk_100mhz`, the system clock forms
+    /// (RELEASE_MEM data_sel 4, COPY_DATA src_sel 10) also under their own. `copy`: COPY_DATA, else RELEASE_MEM. Three integer adds, no lock.
+    pub(super) fn count_clock_stamp(&mut self, system: bool, copy: bool) {
+        self.counts.gpu_clock_refclk_100mhz += 1;
+        if system {
+            if copy {
+                self.counts.copy_data_system_clock_as_device_stamp += 1;
+            } else {
+                self.counts.release_mem_system_clock_as_device_stamp += 1;
+            }
+        }
+    }
+
     /// RELEASE_MEM: the data write (a label or the clock) at once, then the end-of-pipe interrupt.
     pub(super) fn release_mem(&mut self, p: &dyn Fn(u64) -> u32) {
         // PAL `PM4_ME_RELEASE_MEM` ordinal2: event_type 5:0 (the cache flush and sync kind of the end-of-pipe event: a GPU-internal action a native
@@ -1023,13 +1037,12 @@ impl Reader {
         if data_sel > 4 {
             self.skips.note(name::RELEASE_MEM_GDS_DATA);
         }
-        // PAL `ME_RELEASE_MEM_data_sel_enum`: 3 send_gpu_clock_counter (a device timestamp in the batch's command buffer, `gamestamp`), 4
-        // send_system_clock_counter: no source separates its value or unit from 3, so it writes nothing. `int_sel`: 4 unconditionally_send_int_ctxid is an interrupt like 1 and 2;
+        // PAL `ME_RELEASE_MEM_data_sel_enum`: 3 send_gpu_clock_counter and 4 send_system_clock_counter (Linux `nvd.h`: "4 - send 64bit sys counter value"): both a
+        // device timestamp in the batch's command buffer (`gamestamp`). On a Navi+ part the system clock is the RLC reference clock, the GPU clock's own 100 MHz
+        // counter (Linux `amdgpu_atomfirmware.c`: "if asic is Navi+, the rlc reference clock is used for system clock"), and the game's one consumer divides by
+        // 100,000,000 (`gamestamp`): the same stamp, counted under its own label. `int_sel`: 4 unconditionally_send_int_ctxid is an interrupt like 1 and 2;
         // 5 and 6 send it on a compare of the word against cmp_data and 7 is undefined: the interrupt is not sent. `dst_sel` (bits 17:16): 0
         // memory_controller and 1 tc_l2 write the memory; 2 and 3 are GFX11 queue write pointer forms.
-        if data_sel == 4 {
-            self.skips.note(name::RELEASE_MEM_SYSTEM_CLOCK);
-        }
         let int_sel_ok = !matches!(int_sel, 5..=7);
         if !int_sel_ok {
             self.skips.note_detail(name::RELEASE_MEM_INT_SEL_UNMODELLED, int_sel);
@@ -1039,7 +1052,7 @@ impl Reader {
         if !dst_ok {
             self.skips.note_detail(name::RELEASE_MEM_DST_SEL_UNMODELLED, dst_sel);
         }
-        let write = matches!(data_sel, 1..=3) && dst_ok;
+        let write = matches!(data_sel, 1..=4) && dst_ok;
         if let Some((s, slot)) = self.spine.clone() {
             // Lane S: the label, the clock stamp and the interrupt are effects of the queue's next batch, written by the
             // completion thread once the queue's timeline passes it. Counted here as the step 1 path counts them.
@@ -1061,6 +1074,7 @@ impl Reader {
                     _ => {
                         // The device's timestamp at this place, written to the word when the batch is done (`gamestamp`).
                         self.counts.timestamps += 1;
+                        self.count_clock_stamp(data_sel == 4, false);
                         match self.live.as_ref().map_or(Err(super::gamestamp::name::NOT_MEASURED), |l| l.stamp(false)) {
                             Ok(at) => effects.push(Effect::Stamp { addr: a, at, wide: true }),
                             Err(n) => self.skips.note(n),
@@ -1101,10 +1115,11 @@ impl Reader {
                     self.counts.labels += 1;
                     self.book.note(a);
                 }
-                // 3: the title's GPU timestamp: no device stream measures it here, named, not written.
+                // 3 and 4: the title's GPU timestamp: no device stream measures it here, named, not written.
                 _ => {
                     self.skips.note(super::gamestamp::name::NOT_MEASURED);
                     self.counts.timestamps += 1;
+                    self.count_clock_stamp(data_sel == 4, false);
                 }
             }
         }

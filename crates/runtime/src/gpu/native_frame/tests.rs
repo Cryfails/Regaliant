@@ -931,7 +931,8 @@ fn native_frame_rows_have_a_stable_token_order() {
         [
             "queue", "packets", "draws", "dispatches", "indirect_draws", "indirect_dispatches", "copies", "fills", "labels", "waits", "flips", "submits", "ms_per_flip", "wait_ms",
             "draw_index_2", "draw_index_auto", "draw_index_offset_2", "draw_multi_auto", "draw_indirect", "draw_index_indirect", "draw_indirect_multi",
-            "draw_index_indirect_multi", "draw_multi_instanced", "release_mem", "eop_interrupts", "timestamps", "write_data", "copy_data", "dma_data", "events", "display_waits"
+            "draw_index_indirect_multi", "draw_multi_instanced", "release_mem", "eop_interrupts", "timestamps", "write_data", "copy_data", "dma_data", "events", "display_waits",
+            "gpu_clock_refclk_100mhz", "release_mem_system_clock_as_device_stamp", "copy_data_system_clock_as_device_stamp"
         ]
     );
 }
@@ -1712,13 +1713,21 @@ fn r12_copy_data_selectors_and_hints() {
     for s in 0u32..16 {
         let mut rig = Rig::new();
         copy(s | (5 << 8), &mut rig);
-        let ok = matches!(s, 1 | 2 | 5 | 9);
+        let ok = matches!(s, 1 | 2 | 5);
+        let c = rig.counts();
+        // The census labels (not refusals): sources 9 and 10 are the one device stamp, 10 also under its own label; no other source is counted.
+        assert_eq!(
+            (c.gpu_clock_refclk_100mhz, c.copy_data_system_clock_as_device_stamp, c.release_mem_system_clock_as_device_stamp),
+            (matches!(s, 9 | 10) as u64, (s == 10) as u64, 0),
+            "src {s}"
+        );
         if s == 0 {
             // src is a register address: outside the windows here.
             assert_eq!(named_skips(&rig), vec![("reg_beyond_file:3".to_string(), 1)]);
             assert_eq!(rig.host.get(dst), 0);
-        } else if s == 9 {
-            // Source 9 (the GPU clock count) is a device timestamp: no device stream measures it in this rig, named and not written.
+        } else if s == 9 || s == 10 {
+            // Sources 9 (gpu_clock_count) and 10 (system_clock_count) are one device timestamp: no device stream measures it in this rig, named and not
+            // written; source 10 is no longer `copy_data_src_10`.
             assert_eq!(named_skips(&rig), vec![("gpu_stamp_not_measured".to_string(), 1)], "src {s}");
             assert_eq!(rig.host.get(dst), 0, "src {s}");
         } else if ok {
@@ -1829,11 +1838,16 @@ fn r12_release_mem_selectors() {
     for data_sel in 0u32..8 {
         let rig = run(data_sel, 0, 1);
         let wrote = rig.host.rd64(at) != 0;
-        // data_sel 3 is a device timestamp: no device stream measures it in this rig, named and not written.
+        // data_sel 3 and 4 are one device timestamp: no device stream measures it in this rig, named and not written; neither is a skip of its own.
         assert_eq!(wrote, matches!(data_sel, 1..=2), "data_sel {data_sel}");
+        let c = rig.counts();
+        assert_eq!(
+            (c.timestamps, c.gpu_clock_refclk_100mhz, c.release_mem_system_clock_as_device_stamp, c.copy_data_system_clock_as_device_stamp),
+            (matches!(data_sel, 3 | 4) as u64, matches!(data_sel, 3 | 4) as u64, (data_sel == 4) as u64, 0),
+            "data_sel {data_sel}: one label count each"
+        );
         match data_sel {
-            3 => assert_eq!(named_skips(&rig), vec![("gpu_stamp_not_measured".to_string(), 1)]),
-            4 => assert_eq!(named_skips(&rig), vec![("release_mem_system_clock_unproven".to_string(), 1)]),
+            3 | 4 => assert_eq!(named_skips(&rig), vec![("gpu_stamp_not_measured".to_string(), 1)], "data_sel {data_sel}"),
             5..=7 => assert_eq!(named_skips(&rig), vec![("release_mem_gds_data".to_string(), 1)], "data_sel {data_sel}"),
             _ => assert!(rig.reader.skips.is_empty()),
         }

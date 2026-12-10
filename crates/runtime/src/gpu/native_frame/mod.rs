@@ -278,6 +278,13 @@ counts! {
     dma_data,
     events,
     display_waits,
+    /// Counted labels (not refusals) of the game's GPU clock stamps, all four forms (RELEASE_MEM data_sel 3 and 4, COPY_DATA src_sel 9 and 10): one 100 MHz
+    /// device counter in the game's 10 ns ticks (`gamestamp`). A stamp the device cannot measure is also named by its `gpu_stamp_*` refusal.
+    gpu_clock_refclk_100mhz,
+    /// Of those: RELEASE_MEM data_sel 4 (PAL `send_system_clock_counter`), written as the device stamp of data_sel 3.
+    release_mem_system_clock_as_device_stamp,
+    /// Of those: COPY_DATA src_sel 10 (PAL `system_clock_count`), written as the device stamp of src_sel 9.
+    copy_data_system_clock_as_device_stamp,
 }
 
 /// The detail of a refusal name that has none.
@@ -466,11 +473,6 @@ pub mod name {
     pub const REG_INDEX_UNMODELLED: &str = "reg_index_unmodelled";
     /// A CONTEXT_CONTROL with a load, shadow or update enable bit set: the loads and shadows of register state across a context switch are not modelled.
     pub const CONTEXT_CONTROL_BITS_UNMODELLED: &str = "context_control_bits_unmodelled";
-    /// A RELEASE_MEM data_sel 4 (send_system_clock_counter): no source separates its value or unit from the GPU clock counter; nothing is written.
-    pub const RELEASE_MEM_SYSTEM_CLOCK: &str = "release_mem_system_clock_unproven";
-    /// A RELEASE_MEM data_sel 3 (send_gpu_clock_counter) or COPY_DATA src_sel 9 (gpu_clock_count): the word written is the host's one monotonic counter taken when the
-    /// batch is done (`Host::clock`, 10 ns steps); no source defines the unit of the console's GPU clock, so the value is a stand-in in time order only.
-    pub const GPU_CLOCK_UNIT_UNPROVEN: &str = "gpu_clock_unit_unproven";
     /// A RELEASE_MEM dst_sel of 2 or 3 (GFX11 queue write pointer forms, undefined on this console's GPU): nothing is written. The detail is dst_sel.
     pub const RELEASE_MEM_DST_SEL_UNMODELLED: &str = "release_mem_dst_sel_unmodelled";
     /// A WAIT_REG_MEM function of 7 (PAL defines 0 to 6): the packet is not carried out, no wait is spent.
@@ -537,7 +539,8 @@ pub struct WindowEnd {
 /// copies= fills= labels= waits= flips= submits= ms_per_flip=` then the appended tokens
 /// `wait_ms= draw_index_2= draw_index_auto= draw_index_offset_2= draw_multi_auto= draw_indirect=
 /// draw_index_indirect= draw_indirect_multi= draw_index_indirect_multi= draw_multi_instanced=
-/// release_mem= eop_interrupts= timestamps= write_data= copy_data= dma_data= events= display_waits=`
+/// release_mem= eop_interrupts= timestamps= write_data= copy_data= dma_data= events= display_waits= gpu_clock_refclk_100mhz=
+/// release_mem_system_clock_as_device_stamp= copy_data_system_clock_as_device_stamp=`
 ///
 /// `NFRAME SKIP name=<refusal> count=` (one row per name, CUMULATIVE since the readers started, all
 /// queues added), `NFRAME STOP name=<name> queue=<queue>` (only an unreadable stream),
@@ -561,11 +564,11 @@ pub fn render_rows(end: &WindowEnd) -> Vec<String> {
         let busy = c.busy_ns as f64 / 1e6;
         let ms_per_flip = if end.flips == 0 { 0.0 } else { busy / end.flips as f64 };
         rows.push(format!(
-            "NFRAME READ queue={} packets={} draws={} dispatches={} indirect_draws={} indirect_dispatches={} copies={} fills={} labels={} waits={} flips={} submits={} ms_per_flip={:.3} wait_ms={:.3} draw_index_2={} draw_index_auto={} draw_index_offset_2={} draw_multi_auto={} draw_indirect={} draw_index_indirect={} draw_indirect_multi={} draw_index_indirect_multi={} draw_multi_instanced={} release_mem={} eop_interrupts={} timestamps={} write_data={} copy_data={} dma_data={} events={} display_waits={}",
+            "NFRAME READ queue={} packets={} draws={} dispatches={} indirect_draws={} indirect_dispatches={} copies={} fills={} labels={} waits={} flips={} submits={} ms_per_flip={:.3} wait_ms={:.3} draw_index_2={} draw_index_auto={} draw_index_offset_2={} draw_multi_auto={} draw_indirect={} draw_index_indirect={} draw_indirect_multi={} draw_index_indirect_multi={} draw_multi_instanced={} release_mem={} eop_interrupts={} timestamps={} write_data={} copy_data={} dma_data={} events={} display_waits={} gpu_clock_refclk_100mhz={} release_mem_system_clock_as_device_stamp={} copy_data_system_clock_as_device_stamp={}",
             q.queue, c.packets, c.draws, c.dispatches, c.indirect_draws, c.indirect_dispatches, c.copies, c.fills, c.labels, c.waits, c.flips, c.submits,
             ms_per_flip, c.wait_ns as f64 / 1e6, c.draw_index_2, c.draw_index_auto, c.draw_index_offset_2, c.draw_multi_auto, c.draw_indirect, c.draw_index_indirect,
             c.draw_indirect_multi, c.draw_index_indirect_multi, c.draw_multi_instanced, c.release_mem, c.eop_interrupts, c.timestamps, c.write_data, c.copy_data, c.dma_data,
-            c.events, c.display_waits,
+            c.events, c.display_waits, c.gpu_clock_refclk_100mhz, c.release_mem_system_clock_as_device_stamp, c.copy_data_system_clock_as_device_stamp,
         ));
         q.skips.add_into(&mut skips);
         cs.add(&q.cs);

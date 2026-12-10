@@ -1130,7 +1130,9 @@ pub static CS_SH: &[Ent] = &[
 ];
 
 /// Context registers the draw path reads that are not in Mesa's `Gfx103ContextShadowRange` (so no source gives the clear state a value for them):
-/// they are not proof-gated. Each is named by gfx103.json: the list the drift test checks the literal reads against.
+/// they are not proof-gated. Each is named by gfx103.json (but the last four, named by gfx10.json only: the raster grid registers and
+/// `PA_CL_OBJPRIM_ID_CNTL`, whose fields the draw path accepts at zero only, `drawstate.rs` rows ctx-1072 to ctx-1085): the list the drift
+/// test checks the literal reads against.
 pub static NOT_APPLIED_CTX: &[(u32, &str)] = &[
     (0x28400, "VGT_MAX_VTX_INDX"),
     (0x28404, "VGT_MIN_VTX_INDX"),
@@ -1158,4 +1160,8 @@ pub static NOT_APPLIED_CTX: &[(u32, &str)] = &[
     (0x28a90, "VGT_EVENT_INITIATOR"),
     (0x28a94, "VGT_MULTI_PRIM_IB_RESET_EN"),
     (0x28b9c, "VGT_DMA_EVENT_INITIATOR"),
+    (0x283a0, "PA_SC_RIGHT_VERT_GRID"),
+    (0x283a4, "PA_SC_LEFT_VERT_GRID"),
+    (0x283a8, "PA_SC_HORIZ_GRID"),
+    (0x28834, "PA_CL_OBJPRIM_ID_CNTL"),
 ];

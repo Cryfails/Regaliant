@@ -232,10 +232,13 @@ fn clear_context_names_the_refused_registers_among_its_defaults() {
         }
     }
     assert_eq!(got, want);
-    // The nonzero defaults the table names: the reserved register 0x2836C (0x2000) and the unnamed pair 0x283AC and 0x283B0.
-    for n in ["reg_reserved_0x2836C", "reg_unlisted_0x283AC", "reg_unlisted_0x283B0"] {
+    // The nonzero defaults the table names: the unnamed pair 0x283AC and 0x283B0.
+    for n in ["reg_unlisted_0x283AC", "reg_unlisted_0x283B0"] {
         assert!(got.contains_key(n), "{n} in {got:?}");
     }
+    // The reserved register 0x2836C is named by the console's default tables with two values (0 and 0x2000): it has no one console value
+    // (`regvalid_console.rs`), the clear stores none and so counts none.
+    assert!(!got.contains_key("reg_reserved_0x2836C"), "{got:?}");
     assert_eq!(CLEAR_STATE_VALUES_UNSOURCED, "clear_state_values_unsourced");
 }
 

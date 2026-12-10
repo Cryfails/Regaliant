@@ -690,9 +690,9 @@ fn r5_resource_level_zero_is_counted_by_name_and_refuses_nothing() {
 /// sampled view and for a storage view, never given a stand-in format.
 #[test]
 fn r5_a_format_id_without_a_vulkan_format_is_refused_by_name_for_sampled_and_storage_views() {
-    // The ids the rows name (97 ids, the five of the native map `vkformat` (51, 55, 134, 135, 136) aside; the storage rows add the sRGB and block formats, which refuse at the device: `image_create_failed`).
-    const NAMED: [u32; 97] = [
-        0, 3, 4, 9, 10, 16, 17, 25, 26, 30, 31, 32, 33, 34, 35, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 52, 53, 58, 59, 67, 68, 72, 73, 74, 131,
+    // The ids the rows name (93 ids, the nine of the native map `vkformat` (44, 45, 48, 49, 51, 55, 134, 135, 136) aside; the storage rows add the sRGB and block formats, which refuse at the device: `image_create_failed`).
+    const NAMED: [u32; 93] = [
+        0, 3, 4, 9, 10, 16, 17, 25, 26, 30, 31, 32, 33, 34, 35, 37, 38, 39, 40, 41, 42, 43, 46, 47, 52, 53, 58, 59, 67, 68, 72, 73, 74, 131,
         137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 265, 266,
         267, 268, 269, 270, 271, 272, 273, 274, 275, 276, 277, 278, 279, 280, 281, 282, 283, 284, 285, 286, 287, 288, 289, 290, 291, 292,
     ];
@@ -706,11 +706,11 @@ fn r5_a_format_id_without_a_vulkan_format_is_refused_by_name_for_sampled_and_sto
         let store = ImageUses { store: true, forms: envelope::F_STORE, ..Default::default() };
         assert_eq!(texture_spec_view(&w, false, store, true).unwrap_err(), name::TEXTURE_FORMAT, "storage, format {id}");
     }
-    assert_eq!(n, 97 + 352);
-    // The five the native map has (`vkformat`: 2_10_10_10 SNORM and SINT, 1_5_5_5, 5_5_5_1, 4_4_4_4) are still refused, by their own name, on a device that
-    // reports none of their formats; a device that offers them maps them (`the_new_texture_formats_decode_and_clear_in_the_formats_own_order`).
+    assert_eq!(n, 93 + 352);
+    // The nine the native map has (`vkformat`: 2_10_10_10 SNORM and SINT, 1_5_5_5, 5_5_5_1, 4_4_4_4, 10_10_10_2 UNORM, SNORM, UINT and SINT) are still refused, by their
+    // own name, on a device that reports none of their formats; a device that offers them maps them (`the_new_texture_formats_decode_and_clear_in_the_formats_own_order`).
     super::super::tsharp::vkformat::made_up_device(Some((true, std::collections::HashMap::new())));
-    for id in [51u32, 55, 134, 135, 136] {
+    for id in [44u32, 45, 48, 49, 51, 55, 134, 135, 136] {
         let store = ImageUses { store: true, forms: envelope::F_STORE, ..Default::default() };
         assert_eq!(texture_spec(&with_format(id)).unwrap_err(), name::TEXTURE_FORMAT_NOT_OFFERED, "sampled, format {id}");
         assert_eq!(texture_spec_view(&with_format(id), false, store, true).unwrap_err(), name::TEXTURE_FORMAT_NOT_OFFERED, "storage, format {id}");
@@ -885,4 +885,25 @@ fn r5_each_gap_and_reserved_bit_refuses_by_its_own_name() {
     // Must change nothing: the bits the decode reads (the counter bank, perf_mod, LOD_HDW_CNT_EN) stay accepted.
     assert!(texture_spec(&with(6, 0x3ff)).is_ok());
     assert!(texture_spec(&with(5, (7 << 20) | (1 << 25))).is_ok());
+}
+
+/// A storage view keeps the identity component mapping, so a T# whose stored channels sit in other components of its Vulkan format
+/// (5_5_5_1, 10_10_10_2, and the reversed fallbacks of 4_4_4_4 and 1_5_5_5) has no storage view that reads or writes them in the shader's
+/// order: refused by name for every one of them; a sampled view of the same T# carries the order in its mapping; a format in the identity
+/// order (the old table's, 2_10_10_10, 4_4_4_4 as A4B4G4R4) keeps its storage view.
+#[test]
+fn a_storage_view_of_a_format_with_another_channel_order_is_refused_by_name() {
+    use super::super::tsharp::vkformat::made_up_device;
+    made_up_device(None);
+    for (id, order) in [(44u32, false), (45, false), (48, false), (49, false), (135, false), (136, true), (134, true), (51, true), (55, true), (56, true), (50, true), (54, true)] {
+        let s = texture_spec(&with_format(id)).unwrap();
+        assert_eq!(s.chan == [0, 1, 2, 3], order, "format {id}");
+        assert_eq!(storage_view_refusal(&s, true), (!order).then_some(name::TEXTURE_STORAGE_CHANNEL_ORDER), "format {id}");
+        assert_eq!(storage_view_refusal(&s, false), None, "format {id}: a sampled view takes the order in its mapping");
+    }
+    // The fallbacks a device without the first candidate takes carry the reversed order, and are refused as storage too.
+    made_up_device(Some((true, [(vk::Format::R4G4B4A4_UNORM_PACK16, vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR | vk::FormatFeatureFlags::TRANSFER_SRC | vk::FormatFeatureFlags::TRANSFER_DST)].into_iter().collect())));
+    let s = texture_spec(&with_format(136)).unwrap();
+    assert_eq!(storage_view_refusal(&s, true), Some(name::TEXTURE_STORAGE_CHANNEL_ORDER));
+    made_up_device(None);
 }

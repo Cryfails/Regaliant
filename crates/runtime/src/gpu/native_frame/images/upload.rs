@@ -246,7 +246,9 @@ pub(super) fn first_upload_range(p: &Plan, layout: &NativeLayout, arena: &dyn Ar
     // The texels are the frame's start: a buffer write recorded over the memory since is not in them (the layers read from memory
     // below name it).
     let rewritten = layout.slice_size > 0 && arena.gpu_written(GuestRange { base: p.base + p.skip_layers as u64 * layout.slice_size, len: layout.slice_size * (p.layers - p.skip_layers.min(p.layers)) as u64 });
-    let saved = if kind_ok && !rewritten { arena.gpu_image_where(p.base, &spec_fits).or_else(|| arena.gpu_image(p.base)) } else { None };
+    // A repacked layout (10_10_10_2) never takes a saved record: the record holds the old core's texels as it made them (guest bits as they
+    // lie, in the Vulkan format of another reading of the same memory), and "nothing is converted" would put them in the image unrotated.
+    let saved = if kind_ok && !rewritten && !layout.repack { arena.gpu_image_where(p.base, &spec_fits).or_else(|| arena.gpu_image(p.base)) } else { None };
     if let Some(r) = saved.and_then(|t| upload_record(p, t, first, last, uint_route, staging, regions)) {
         return r;
     }
@@ -261,7 +263,7 @@ pub(super) fn first_upload_range(p: &Plan, layout: &NativeLayout, arena: &dyn Ar
     // block compressed). It reads saved files only. The record counts only while no command of an earlier frame wrote the
     // surface (`Arena::gpu_image_where`) and no buffer write recorded since replaced it (`rewritten`); a surface with a hole of
     // its own (`start_hole`) is not this rule's.
-    if done.is_empty() && !rewritten && p.start_hole.is_none() && !read_names.is_empty() && read_names.iter().all(|n| n == hole::ARENA_GAP) {
+    if done.is_empty() && !rewritten && !layout.repack && p.start_hole.is_none() && !read_names.is_empty() && read_names.iter().all(|n| n == hole::ARENA_GAP) {
         if let Some(r) = arena.gpu_image_where(p.base, &spec_fits).and_then(|t| {
             staging.truncate(staged);
             regions.truncate(planned);
@@ -334,7 +336,8 @@ pub(super) fn linear_device_copies(arena: &dyn Arena, p: &Plan, layout: &NativeL
 
 /// [`linear_device_copies`] on the plan's facts: `not_2d_colour` for a volume or a depth image.
 pub(super) fn linear_copies(arena: &dyn Arena, base: u64, layers: u32, format: vk::Format, not_2d_colour: bool, layout: &NativeLayout, done: &BTreeSet<u32>) -> Option<Vec<(u32, BufRef, vk::BufferImageCopy)>> {
-    if !layout.linear || layout.mips.len() != 1 || layout.thick.is_some() || is_compressed(format) || not_2d_colour {
+    // A repacked layout (10_10_10_2) is not a copy of the guest's rows: the texels are rotated on the way in (`image_repack_device_unmapped`).
+    if !layout.linear || layout.mips.len() != 1 || layout.thick.is_some() || layout.repack || is_compressed(format) || not_2d_colour {
         return None;
     }
     let m = &layout.mips[0];
@@ -379,6 +382,10 @@ pub(super) fn device_layer(arena: &dyn Arena, base: u64, layout: &NativeLayout, 
         Some(v) => (v.lo, v.hi, v.base_level as usize..v.last_level as usize + 1),
         None => (0, layout.slice_size, 0..layout.mips.len()),
     };
+    // The detile kernel moves bytes and never converts: a 10_10_10_2 layer has no pass here that rotates its texels.
+    if layout.repack {
+        return Err(name::IMAGE_REPACK_DEVICE);
+    }
     let range = GuestRange { base: base + layer as u64 * layout.slice_size + lo, len: hi - lo };
     if arena.non_resident(range) {
         return Err(name::IMAGE_GPU_WRITTEN_NONRESIDENT);
@@ -494,7 +501,8 @@ pub(super) enum Transfer {
 /// Whether two layouts put the bytes of a guest span in the same places: the same swizzle mode, level and layer extents, and the same
 /// element size, compressed or not. (A copy between them then moves bytes as the guest memory has them.)
 pub(super) fn same_addressing(a: &Family, b: &Family) -> bool {
-    a.sw_mode == b.sw_mode
+    a.repack == b.repack
+        && a.sw_mode == b.sw_mode
         && (a.width, a.height, a.levels, a.volume_depth) == (b.width, b.height, b.levels, b.volume_depth)
         && old::texel_bytes(a.format) != 0
         && old::texel_bytes(a.format) == old::texel_bytes(b.format)
@@ -529,6 +537,11 @@ pub(super) fn size_compatible(a: vk::Format, b: vk::Format, caps: TransferCaps) 
 pub(super) fn transfer_between(src: &Family, dst: &Family, caps: TransferCaps) -> Transfer {
     if same_addressing(src, dst) && size_compatible(src.format, dst.format, caps) {
         return Transfer::Direct;
+    }
+    // A repacked 10_10_10_2 image holds its texels rotated: a copy to or from an image that is not repacked would move other bits, and the
+    // write back to the arena (the kernels move bytes) would put the rotated bits in the guest's memory. Refused by name.
+    if src.repack || dst.repack {
+        return Transfer::Refuse(name::IMAGE_REPACK_TRANSFER);
     }
     if old::is_depth(dst.format) {
         return match depth_aspect_texel(dst.format) {

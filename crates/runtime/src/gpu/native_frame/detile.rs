@@ -361,6 +361,10 @@ pub struct NativeLayout {
     z_masks: [u16; 16],
     /// A thick 3D volume (`for_game_3d`): `slice_size` is then the whole volume.
     pub thick: Option<Thick>,
+    /// The element is a 10_10_10_2 texel (`images::vkformat::is_repacked`: the 2-bit channel in the least significant bits, a layout no
+    /// Vulkan format has): the detile writes each 32-bit element rotated right by two bits (the `A2B10G10R10` form of the same number
+    /// kind), `tile_mip` takes it back, and the device kernels, which move bytes and never convert, have no words for the layout.
+    pub repack: bool,
 }
 
 /// What a thick 3D volume adds to its layout: the block's depth, the volume's depth in slices (and padded to the block),
@@ -386,6 +390,17 @@ pub fn thick_block_log2(elem_log2: u32, block_log2: u32) -> (u32, u32, u32) {
 
 fn shift_ceil(v: u32, s: u32) -> u32 {
     (v + (1 << s) - 1) >> s
+}
+
+/// The elements of a 10_10_10_2 surface (little-endian 32-bit words, tightly packed) taken to the Vulkan image's form (`inverse` false: each
+/// word rotated right by two bits, `vkformat::repack_texel`) or back to the guest's (`inverse`: rotated left, `vkformat::unpack_texel`).
+/// Cost: one shift pair per texel, in the pass that already copies the element; it runs for 10_10_10_2 surfaces only (`NativeLayout::repack`).
+fn repack_elements(bytes: &mut [u8], inverse: bool) {
+    let f = if inverse { super::images::vkformat::unpack_texel } else { super::images::vkformat::repack_texel };
+    for w in bytes.chunks_exact_mut(4) {
+        let v = f(u32::from_le_bytes([w[0], w[1], w[2], w[3]]));
+        w.copy_from_slice(&v.to_le_bytes());
+    }
 }
 
 impl NativeLayout {
@@ -462,7 +477,7 @@ impl NativeLayout {
         let ys = (0..ph).map(|y| field_offset(&p, block_log2, 1, y)).collect();
         let zs = (0..pd).map(|z| field_offset(&p, block_log2, 2, z)).collect();
         let mips = vec![MipLayout { width: desc.width, height: desc.height, texel_w: desc.width, texel_h: desc.height, pitch, padded_height: ph, offset: 0, tail: None }];
-        Ok(NativeLayout { sw: desc.sw_mode, elem_log2, block_w: bw, block_h: bh, block_log2, linear: false, slice_size, mips, xs, ys, z_masks: [0; 16], thick: Some(Thick { block_d: bd, depth: desc.slices, padded_depth: pd, zs }) })
+        Ok(NativeLayout { sw: desc.sw_mode, elem_log2, block_w: bw, block_h: bh, block_log2, linear: false, slice_size, mips, xs, ys, z_masks: [0; 16], thick: Some(Thick { block_d: bd, depth: desc.slices, padded_depth: pd, zs }), repack: super::images::vkformat::is_repacked(desc.format) })
     }
 
     /// Byte offset of element (x, y, z) of a thick volume (`for_game_3d`). `x < pitch`, `y < padded height`, `z < padded depth`.
@@ -493,6 +508,9 @@ impl NativeLayout {
                     }
                 }
             }
+        }
+        if self.repack {
+            repack_elements(dst, false);
         }
     }
 
@@ -607,7 +625,7 @@ impl NativeLayout {
         let yn = mips[0].padded_height.max(bh);
         let xs = (0..xn).map(|x| field_offset(&p, block_log2, 0, x)).collect();
         let ys = (0..yn).map(|y| field_offset(&p, block_log2, 1, y)).collect();
-        Ok(NativeLayout { sw: desc.sw_mode, elem_log2, block_w: bw, block_h: bh, block_log2, linear: false, slice_size, mips, xs, ys, z_masks, thick: None })
+        Ok(NativeLayout { sw: desc.sw_mode, elem_log2, block_w: bw, block_h: bh, block_log2, linear: false, slice_size, mips, xs, ys, z_masks, thick: None, repack: super::images::vkformat::is_repacked(desc.format) })
     }
 
     fn new_linear(desc: &SurfaceDesc, elem_log2: u32, width: u32, height: u32) -> Result<NativeLayout, Refusal> {
@@ -620,7 +638,7 @@ impl NativeLayout {
         }
         let slice_size = pitch as u64 * height as u64 * (1u64 << elem_log2);
         let mips = vec![MipLayout { width, height, texel_w: desc.width.max(1), texel_h: desc.height.max(1), pitch, padded_height: height, offset: 0, tail: None }];
-        Ok(NativeLayout { sw: 0, elem_log2, block_w: 1, block_h: 1, block_log2: 0, linear: true, slice_size, mips, xs: Vec::new(), ys: Vec::new(), z_masks: [0; 16], thick: None })
+        Ok(NativeLayout { sw: 0, elem_log2, block_w: 1, block_h: 1, block_log2: 0, linear: true, slice_size, mips, xs: Vec::new(), ys: Vec::new(), z_masks: [0; 16], thick: None, repack: super::images::vkformat::is_repacked(desc.format) })
     }
 
     /// The push constants (words 4 to 31) `rdna::kernels::detile_native` takes to detile `mip` of array slice `z` (a volume: the whole
@@ -630,7 +648,8 @@ impl NativeLayout {
     /// the layer the kernel may read (zero outside). None: a layout the kernel cannot take (a slice of 4 GiB or more, a table longer
     /// than 2^16, a volume's masks over 8 bits).
     pub fn device_words(&self, mip: usize, z: u32, lo: u64, hi: u64) -> Option<[u32; 28]> {
-        if self.slice_size >= 1 << 32 || hi > self.slice_size || lo > hi {
+        // The kernels move bytes and never convert: a repacked layout has no words (`image_repack_device_unmapped`).
+        if self.repack || self.slice_size >= 1 << 32 || hi > self.slice_size || lo > hi {
             return None;
         }
         let m = self.mips.get(mip)?;
@@ -799,6 +818,9 @@ impl NativeLayout {
             }
             true
         });
+        if self.repack {
+            repack_elements(dst, false);
+        }
     }
 
     /// The inverse: packed rows `linear` of `mip` of `slice` written into the tiled buffer
@@ -809,6 +831,15 @@ impl NativeLayout {
         let m = &self.mips[mip];
         let (w, h) = (m.width as usize, m.height as usize);
         assert_eq!(linear.len(), w * h * e, "tile_mip: source size");
+        let unpacked;
+        let linear = if self.repack {
+            let mut v = linear.to_vec();
+            repack_elements(&mut v, true);
+            unpacked = v;
+            &unpacked[..]
+        } else {
+            linear
+        };
         let mut ok = true;
         self.walk(mip, slice, slice, |x, y, o| {
             let s = (y * w + x) * e;
@@ -1240,6 +1271,61 @@ mod tests {
         }
         println!("ROUND TRIP: {mips_done} mips tiled and detiled back byte for byte");
         assert!(mips_done > 1000);
+    }
+
+    /// A 10_10_10_2 surface (T# 44 to 49: the 2-bit channel in the least significant bits, no Vulkan format) is detiled with each 32-bit
+    /// element rotated right by two bits into the `A2B10G10R10` form, in every layout the upload takes (linear, tiled with mip tails, a
+    /// thick volume); `tile_mip` takes it back to the guest's bytes; the device kernels have no words for it. Every other layout of the
+    /// same element size (2_10_10_10 and R8G8B8A8, which Vulkan formats hold as they lie) detiles exactly as before.
+    #[test]
+    fn a_10_10_10_2_surface_is_detiled_rotated_and_tiled_back_as_the_guest_holds_it() {
+        let rot = |b: &[u8]| -> Vec<u8> { b.chunks_exact(4).flat_map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]).rotate_right(2).to_le_bytes()).collect() };
+        // Which T# formats carry the repack, whatever the number kind; the same element size elsewhere does not.
+        for (fmt, want) in [(44u16, true), (45, true), (46, true), (47, true), (48, true), (49, true), (50, false), (51, false), (54, false), (56, false), (36, false), (62, false)] {
+            let l = NativeLayout::for_game(&SurfaceDesc { sw_mode: 9, format: fmt, width: 8, height: 8, levels: 1, slices: 1, linear_pitch: None }).unwrap();
+            assert_eq!(l.repack, want, "format {fmt}");
+        }
+        for (sw, levels) in [(0u32, 1u32), (9, 3), (27, 1), (24, 4)] {
+            let mk = |fmt: u16| {
+                let mut d = desc(sw, fmt, 45, 21, levels);
+                d.linear_pitch = (sw == 0).then_some(64);
+                NativeLayout::for_game(&d).unwrap()
+            };
+            let (plain, packed) = (mk(50), mk(44));
+            assert_eq!((plain.slice_size, plain.mips.len()), (packed.slice_size, packed.mips.len()), "sw {sw}");
+            // Guest memory, written through the plain layout; the repacked layout reads each element rotated.
+            let mut tiled = vec![0u8; plain.slice_size as usize];
+            let lin: Vec<Vec<u8>> = plain.mips.iter().enumerate().map(|(i, m)| noise((m.width * m.height * 4) as usize, 9 + i)).collect();
+            for (i, l) in lin.iter().enumerate() {
+                plain.tile_mip(l, i, 0, &mut tiled).unwrap();
+            }
+            for (i, l) in lin.iter().enumerate() {
+                assert_eq!(plain.detile_mip(&tiled, i, 0), *l, "sw {sw} mip {i}: unchanged for a layout Vulkan holds as it lies");
+                let got = packed.detile_mip(&tiled, i, 0);
+                assert_eq!(got, rot(l), "sw {sw} mip {i}");
+                assert_ne!(got, *l);
+                // Back: the repacked texels tiled into a fresh guest buffer are the guest's own bytes at every element.
+                let mut back = vec![0u8; tiled.len()];
+                packed.tile_mip(&got, i, 0, &mut back).unwrap();
+                let mut want = vec![0u8; tiled.len()];
+                plain.tile_mip(l, i, 0, &mut want).unwrap();
+                assert_eq!(back, want, "sw {sw} mip {i} round trip");
+            }
+            // The kernels move bytes and never convert: no words for the repacked layout, words for the plain one.
+            assert!(packed.device_words(0, 0, 0, packed.slice_size).is_none(), "sw {sw}");
+            assert!(plain.device_words(0, 0, 0, plain.slice_size).is_some(), "sw {sw}");
+        }
+        // A thick volume (64 KiB S, one level).
+        let vol = |fmt: u16| NativeLayout::for_game_3d(&SurfaceDesc { sw_mode: 9, format: fmt, width: 20, height: 12, levels: 1, slices: 5, linear_pitch: None }).unwrap();
+        let (plain, packed) = (vol(54), vol(48));
+        assert!(packed.repack && !plain.repack);
+        let guest = noise(plain.slice_size as usize, 77);
+        let n = 20 * 12 * 5 * 4;
+        let (mut a, mut b) = (vec![0u8; n], vec![0u8; n]);
+        plain.detile_volume_into(&guest, &mut a);
+        packed.detile_volume_into(&guest, &mut b);
+        assert_eq!(b, rot(&a));
+        assert!(packed.device_words(0, 0, 0, packed.slice_size).is_none());
     }
 
     #[test]

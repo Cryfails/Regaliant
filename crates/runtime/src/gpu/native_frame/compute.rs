@@ -1774,7 +1774,7 @@ pub(super) fn table_vsharp_bytes(v: &Vsharp) -> Option<u64> {
 /// The entries of the image table resource `res`: T#s of 32 bytes from the table's base, as many as `table_entries` proves (a
 /// V#'s range check, or the length the analysis proved for a pointer; at most `tr::IMAGE_TABLE_MAX`, the most a command's block holds; a table whose length is not proven is refused by the name `table_entries` gives, never cut at a guess). The count
 /// does not depend on the contents, so a table a shader wrote is resolved over the same count. An entry is usable when its
-/// words read, it has a base and a format the device has, a dimension, and the dimension of the first usable entry. A word the
+/// words read, it has a base and a format the device has (the old table's, or the native map's where the device offers it: `vkformat::resolve`), a dimension, and the dimension of the first usable entry. A word the
 /// save does not prove refuses the dispatch (as every descriptor word does); any other unreadable word is an unusable entry,
 /// with its own name in the second part (`strict`: every word error refuses, as a draw's stage decode does). A V# a shader wrote has no range the CPU can check: `image_table_unchecked`.
 pub(super) fn read_table(guest: &Guest<'_>, res: &rdna::analysis::Resource, user: &[u32], code_base: u64, strict: bool) -> Result<TableRead, Why> {
@@ -1852,7 +1852,9 @@ pub(super) fn read_table(guest: &Guest<'_>, res: &rdna::analysis::Resource, user
         }
         let t = Tsharp::decode(&d);
         let dim = ImageDim::from_type(t.ty, t.depth);
-        let usable = why.is_none() && t.base != 0 && crate::gpu::images::vk_format(t.format).is_some() && dim.is_some() && first.is_none_or(|f| Some(f) == dim);
+        // (A T# format the old table maps, or one the native map offers on this device: `vkformat::resolve`, the map the view is made by,
+        // so the entry's view carries the format's channel order. Nothing is asked of the device for a format the old table maps.)
+        let usable = why.is_none() && t.base != 0 && super::images::vkformat::resolve(t.format).is_ok() && dim.is_some() && first.is_none_or(|f| Some(f) == dim);
         if usable && first.is_none() {
             first = dim;
         }

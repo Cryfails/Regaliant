@@ -434,6 +434,12 @@ impl NativeImages {
             let e = &self.surfaces[base];
             let (lo, ss, _) = geometry(e).expect("a surface with a layer owed has a geometry");
             let Ok(layout) = &e.layout else { continue };
+            // The write back moves bytes (the tile kernel never converts) and a repacked 10_10_10_2 image holds its texels rotated: no
+            // native route writes such an image (a storage view of it is `texture_storage_channel_order_unproven`, a copy to or from one that
+            // is not repacked is `image_repack_transfer`), so a layer owed here is refused by name, never written back unrotated.
+            if layout.repack {
+                return Err(name::IMAGE_REPACK_TRANSFER);
+            }
             let mut layers = Vec::new();
             for &l in owed {
                 let range = GuestRange { base: lo + u64::from(l) * ss, len: ss };

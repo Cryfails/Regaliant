@@ -5,7 +5,7 @@ use super::*;
 mod linearpitch;
 // The native map from a T# format to a Vulkan format, for the colour layouts the old table has none for (same reason).
 #[path = "vkformat.rs"]
-pub(super) mod vkformat;
+pub mod vkformat;
 
 /// The bits of each T# word the decode does not read, with the field's name. This is not the R-RES table of the pass
 /// close: w2 bit 31 (resource level) and
@@ -403,6 +403,13 @@ pub fn texture_layers(words: &[u32; 8]) -> (u32, u32) {
     }
 }
 
+/// The refusal of a storage view (`write`) of a T# whose stored channels sit in other components of its Vulkan format than their own
+/// (`TextureSpec::chan`): a storage view keeps the identity mapping, so the shader's channel x would be the format's R and not the stored
+/// channel 0. A sampled view carries the order in its component mapping and has none. Cost: one comparison a view made.
+pub fn storage_view_refusal(s: &TextureSpec, write: bool) -> Option<&'static str> {
+    (write && s.chan != vkformat::IDENTITY_CHAN).then_some(name::TEXTURE_STORAGE_CHANNEL_ORDER)
+}
+
 /// The pure T# decode: the 8 words in, a checked description or a named refusal out. Checks run in this order:
 /// unread bits, type, format, swizzle, mip range (the min lod is the view's: [`view_min_lod`]). The layout (`detile.rs`, the console's own pipe count) is
 /// not a refusal here: a surface `detile.rs` cannot lay out is a hole.
@@ -768,6 +775,11 @@ impl NativeImages {
         let reads = uses.sample || uses.gather || uses.fetch || uses.other || ImageUses { array_form: false, plain_form: false, ..uses } == ImageUses::default();
         let uses = if write { ImageUses { store: true, ..uses } } else { uses };
         let s = self.spec_face(tsharp, uses, write)?;
+        // A storage view keeps the identity mapping (`name::TEXTURE_STORAGE_CHANNEL_ORDER`): a format whose stored channels sit in other
+        // components has no storage view that reads or writes them in the shader's order.
+        if let Some(why) = storage_view_refusal(&s, write) {
+            return Err(why);
+        }
         let t = &s.t;
         // The view's minimum LOD (the T# MIN_LOD field): a clamp on the sampled view, or a named refusal.
         let min_lod = view_min_lod(t, s.view_levels, write, crate::gpu::vk::image_view_min_lod())?;
@@ -842,6 +854,7 @@ impl NativeImages {
                 }
             } else if self.surfaces.get(&t.base).is_some_and(|e| {
                 e.aspect == vk::ImageAspectFlags::COLOR && (e.volume, e.depth) == (s.dim == Dim::D3, s.depth) && (e.format, e.width, e.height, e.levels, e.layers) == (s.format, t.width, t.height, s.levels, s.layers)
+                    && family_of(e).repack == family_of_spec(&s).repack
             }) {
                 if let Some(value) = self.texture_dcc_clear(&s) {
                     self.clear_texture_dcc(io, t.base, value);

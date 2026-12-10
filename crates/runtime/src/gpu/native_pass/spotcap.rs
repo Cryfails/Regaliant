@@ -284,6 +284,19 @@ fn sampler_source(dwords: Option<&[Prov]>) -> SamplerSource {
     }
 }
 
+/// Whether the old core's image cache can hold an image of the T# format at all: its own table has a Vulkan format for it
+/// (`images::vk_format`, the table `Images::key_of` keys by; a T# without one is `SpotTexture::Unkeyed`, no image is ever made).
+///
+/// This census asks whether a native view could be made over an image THE OLD CORE ALREADY HOLDS, so the native format map
+/// (`vkformat::resolve`, which the native path's own images are made by) is not the question here and cannot take the old table's
+/// place: for every format that map adds (2_10_10_10 SNORM and SINT 51 and 55, 1_5_5_5 134, 5_5_5_1 135, 4_4_4_4 136, 10_10_10_2
+/// UNORM, SNORM, UINT and SINT 44, 45, 48 and 49) the old core has no image, so there is nothing to view, with or without the channel
+/// permutation the native image would carry (`vkformat::NativeFormat::chan`). The formats that stay unmapped in both (the scaled
+/// kinds 46, 47, 52, 53 and the rest) are the same refusal. The census only classifies; it builds no view and no image.
+fn old_core_holds_format(format: u16) -> bool {
+    images::vk_format(format).is_some()
+}
+
 /// The first refusal of a sampled texture, or None when a native view over the old core's
 /// image could be made: types 9 to 13, no min_lod, a known guest size, resident and settled.
 fn texture_refusal(t: &Tsharp, state: SpotTexture, span: Option<u64>) -> Option<Refusal> {
@@ -291,7 +304,7 @@ fn texture_refusal(t: &Tsharp, state: SpotTexture, span: Option<u64>) -> Option<
         Some(Refusal::GpuWritten)
     } else if crate::gpu::tiling::is_xor(t.sw_mode) {
         Some(Refusal::XorSw)
-    } else if images::vk_format(t.format).is_none() {
+    } else if !old_core_holds_format(t.format) {
         Some(Refusal::FmtUnmapped)
     } else if t.raw[6] != 0 || t.raw[7] != 0 {
         Some(Refusal::MetaWords)
@@ -1536,6 +1549,28 @@ A7 SPOTCAP_CALLER_READS view=6 reads="));
             window.tally_tex(pending.batch_pass, tex, Some(2));
         }
         if close { window.close(key); }
+    }
+
+    /// The census asks about an image the OLD core holds, so the native format map is not its question: every format the native map adds
+    /// (`vkformat`: 2_10_10_10 SNORM and SINT, 1_5_5_5, 5_5_5_1, 4_4_4_4, 10_10_10_2 UNORM, SNORM, UINT and SINT) is `FmtUnmapped` here whatever
+    /// the device offers (the old core makes no image of it; its state is `Unkeyed`), the scaled kinds and every format no table has are the
+    /// same refusal, and every format the old table maps is judged by the other refusals as before.
+    #[test]
+    fn spot_texture_census_names_every_format_the_old_core_holds_no_image_of() {
+        use crate::gpu::native_frame::images::vkformat::made_up_device;
+        made_up_device(None);
+        let refusal = |format: u16, state: SpotTexture| texture_refusal(&tsharp(0x1000, format, 0, 9), state, Some(KB));
+        for format in [44u16, 45, 46, 47, 48, 49, 51, 52, 53, 55, 134, 135, 136, 0, 3, 30, 37] {
+            assert_eq!(refusal(format, SpotTexture::Unkeyed), Some(Refusal::FmtUnmapped), "format {format}");
+            assert!(!old_core_holds_format(format), "format {format}");
+        }
+        // Must change nothing: the old table's formats (2_10_10_10 UNORM and UINT among them) are ready, and a GPU-written one is named first.
+        for format in [1u16, 20, 36, 50, 54, 56, 71, 130, 133, 169] {
+            assert_eq!(refusal(format, SpotTexture::Ready), None, "format {format}");
+            assert_eq!(refusal(format, SpotTexture::Cold), Some(Refusal::Other), "format {format}");
+            assert_eq!(refusal(format, SpotTexture::GpuWritten), Some(Refusal::GpuWritten), "format {format}");
+        }
+        assert_eq!(refusal(44, SpotTexture::GpuWritten), Some(Refusal::GpuWritten));
     }
 
     #[test]

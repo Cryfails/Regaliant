@@ -114,6 +114,19 @@ pub mod name {
     /// texture needs (sampled, transfer source and destination, linear filtering for a non-integer one): the named fallback of a
     /// format the device does not offer. The T# is a hole; no near format is made.
     pub const TEXTURE_FORMAT_NOT_OFFERED: &str = "texture_format_not_offered";
+    /// A storage view (a shader stores or loads through the image) of a T# format whose stored channels sit in other components of the
+    /// Vulkan format than their own (`vkformat::NativeFormat::chan` is not the identity: 5_5_5_1, 10_10_10_2, the reversed fallbacks of
+    /// 4_4_4_4 and 1_5_5_5). A storage view has no component mapping (Vulkan, `VkWriteDescriptorSet` valid usage: an image view
+    /// written as a `STORAGE_IMAGE` descriptor "must have been created with the identity swizzle"), so the shader's channel x would be the format's R, not the stored channel 0; only a
+    /// translation that permutes the access itself could serve it, and none is made.
+    pub const TEXTURE_STORAGE_CHANNEL_ORDER: &str = "texture_storage_channel_order_unproven";
+    /// A 10_10_10_2 image (`NativeLayout::repack`: its texels are rotated by two bits as they are uploaded) over memory the GPU wrote as a
+    /// buffer: the device detiler and the direct linear copy move bytes and never convert them, so the repack has no pass there.
+    pub const IMAGE_REPACK_DEVICE: &str = "image_repack_device_unmapped";
+    /// A transfer of bytes between a repacked 10_10_10_2 image and an image that is not repacked, or one that goes through the guest memory
+    /// (a write back or a refill from the arena of a repacked image): the guest bytes of the two are not the same bytes (the image holds
+    /// them rotated), and the kernels that write back move bytes without converting.
+    pub const IMAGE_REPACK_TRANSFER: &str = "image_repack_transfer";
     /// A swizzle selector the view cannot express (not 0, 1, 4 to 7).
     pub const TEXTURE_DST_SEL: &str = "texture_dst_sel_unmapped";
     /// The base or last level is outside the resource's mip chain, or the chain is longer than the size allows.

@@ -17,15 +17,26 @@
 //! Vulkan component `chan[i]` (0 R, 1 G, 2 B, 3 A). The view's component mapping and the DCC clear value are put through it, so the
 //! shader's channel `x` (T# DST_SEL 4) still reads the stored channel 0.
 //!
-//! No Vulkan format has the layout of 10_10_10_2 (the 2-bit channel in the least significant bits) or of 10_11_11 and 11_11_10 in a
-//! number kind other than the one the table maps, so those T# formats stay `texture_format_unmapped` (the Vulkan spec's format list
-//! is the source: every 32-bit packed 10-bit format puts its 2-bit channel in bits 30..31).
+//! * 10_10_10_2 UNORM (44), SNORM (45), UINT (48) and SINT (49): no Vulkan format has the 2-bit channel in the least significant bits
+//!   (the Vulkan spec's format list: every 32-bit packed 10-bit format puts its 2-bit channel in bits 30..31), so the texels are
+//!   REPACKED where they are uploaded: the guest word `[c3:10 | c2:10 | c1:10 | c0:2]` (c0 in bits 0..1, `rdna::format`, names list
+//!   the channels from the most significant bits down) is rotated right by two bits into `[c0:2 | c3:10 | c2:10 | c1:10]`, which is
+//!   `A2B10G10R10_*_PACK32` with R = c1, G = c2, B = c3, A = c0, of the same number kind (a field keeps its bits and its meaning:
+//!   10-bit and 2-bit fields of one kind read the same wherever they sit). `chan` is `[3, 0, 1, 2]`. The repack is `NativeLayout::repack`
+//!   (`detile.rs`): the CPU detile that already runs for every upload and refill; the device detiler and the direct linear copy move
+//!   bytes without converting, so a repacked layout is a named refusal there (`image_repack_device_unmapped`), and a repacked image is
+//!   never written back or copied to an image that is not repacked (`image_repack_transfer`). The USCALED (46) and SSCALED (47) kinds
+//!   stay `texture_format_unmapped`, as 2_10_10_10 USCALED and SSCALED do: the Vulkan spec requires no sampled-image support for a
+//!   SCALED format ("Required Format Support" lists them for vertex buffers only), and a scaled read is not a value any sampled
+//!   format of Vulkan gives.
+//!
+//! 10_11_11 and 11_11_10 in a number kind other than the one the table maps stay `texture_format_unmapped` (no Vulkan format has them).
 //!
 //! A format here is taken only where the device reports its features (`VkFormatProperties::optimalTilingFeatures`): sampled, both
 //! transfer directions, and linear filtering for a normalized or float one (an integer format has none). A device that offers no
 //! candidate gets the named refusal `texture_format_not_offered`; the T# is a hole, never a near format.
-//! Cost: none per frame; a table lookup per T# use for the five formats here and none for any other (one device query per format,
-//! kept).
+//! Cost: none per frame; a table lookup per T# use for the nine formats here and none for any other (one device query per format,
+//! kept). The 10_10_10_2 repack is one rotate per texel in the CPU detile of an upload, for those textures only.
 
 use super::*;
 
@@ -60,8 +71,18 @@ fn candidates(id: u16) -> &'static [Cand] {
         Cand { format: F::A1R5G5B5_UNORM_PACK16, chan: [2, 1, 0, 3], maintenance5: false },
     ];
     const A5551: &[Cand] = &[Cand { format: F::R5G5B5A1_UNORM_PACK16, chan: REVERSED, maintenance5: false }];
+    // 10_10_10_2 repacked (see the module doc): stored channel 0 (2 bits) is the A component, stored 1, 2, 3 are R, G, B.
+    const REPACKED: [u8; 4] = [3, 0, 1, 2];
+    const P_UNORM: &[Cand] = &[Cand { format: F::A2B10G10R10_UNORM_PACK32, chan: REPACKED, maintenance5: false }];
+    const P_SNORM: &[Cand] = &[Cand { format: F::A2B10G10R10_SNORM_PACK32, chan: REPACKED, maintenance5: false }];
+    const P_UINT: &[Cand] = &[Cand { format: F::A2B10G10R10_UINT_PACK32, chan: REPACKED, maintenance5: false }];
+    const P_SINT: &[Cand] = &[Cand { format: F::A2B10G10R10_SINT_PACK32, chan: REPACKED, maintenance5: false }];
     const A4444: &[Cand] = &[Cand { format: F::A4B4G4R4_UNORM_PACK16, chan: IDENTITY_CHAN, maintenance5: false }, Cand { format: F::R4G4B4A4_UNORM_PACK16, chan: REVERSED, maintenance5: false }];
     match id {
+        44 => P_UNORM,
+        45 => P_SNORM,
+        48 => P_UINT,
+        49 => P_SINT,
         51 => SNORM,
         55 => SINT,
         134 => A1555,
@@ -69,6 +90,24 @@ fn candidates(id: u16) -> &'static [Cand] {
         136 => A4444,
         _ => &[],
     }
+}
+
+/// Whether the T# format keeps its 2-bit channel in the least significant bits (10_10_10_2, every number kind: `rdna::format` bits
+/// `[2, 10, 10, 10]` from the least significant bits up), the layout no Vulkan format has. The native image holds its texels rotated right
+/// by two bits (the module doc): `detile.rs` makes the layout carry it, from this one rule.
+pub fn is_repacked(id: u16) -> bool {
+    rdna::format::gfx10(id).is_some_and(|f| f.bits == [2, 10, 10, 10] && !f.block)
+}
+
+/// The texel `guest` (as the guest memory holds a 10_10_10_2 element) in the repacked form the Vulkan image holds: rotated right by two
+/// bits, so the 2-bit channel c0 (bits 0..1) is the A of `A2B10G10R10` (bits 30..31) and c1, c2, c3 are R, G, B.
+pub const fn repack_texel(guest: u32) -> u32 {
+    guest.rotate_right(2)
+}
+
+/// The inverse of [`repack_texel`]: the guest word of a texel the Vulkan image holds.
+pub const fn unpack_texel(image: u32) -> u32 {
+    image.rotate_left(2)
 }
 
 /// What the device reports: `VK_KHR_maintenance5` (or Vulkan 1.4), and the features of a format for optimal tiling.
@@ -81,7 +120,7 @@ pub struct DeviceOffer<'a> {
 /// transfers (the upload and the clear), and linear filtering for a format that is not an integer one.
 fn required(format: vk::Format) -> vk::FormatFeatureFlags {
     let base = vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::TRANSFER_SRC | vk::FormatFeatureFlags::TRANSFER_DST;
-    if format == vk::Format::A2B10G10R10_SINT_PACK32 {
+    if matches!(format, vk::Format::A2B10G10R10_SINT_PACK32 | vk::Format::A2B10G10R10_UINT_PACK32) {
         base
     } else {
         base | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR
@@ -205,9 +244,9 @@ mod tests {
     fn the_new_texture_formats_are_taken_only_where_the_device_offers_them() {
         use vk::Format as F;
         let none = offer(true, &[]);
-        let all = offer(true, &[F::A2B10G10R10_SNORM_PACK32, F::A2B10G10R10_SINT_PACK32, F::A4B4G4R4_UNORM_PACK16, F::R4G4B4A4_UNORM_PACK16, F::A1B5G5R5_UNORM_PACK16_KHR, F::A1R5G5B5_UNORM_PACK16, F::R5G5B5A1_UNORM_PACK16]);
+        let all = offer(true, &[F::A2B10G10R10_UNORM_PACK32, F::A2B10G10R10_UINT_PACK32, F::A2B10G10R10_SNORM_PACK32, F::A2B10G10R10_SINT_PACK32, F::A4B4G4R4_UNORM_PACK16, F::R4G4B4A4_UNORM_PACK16, F::A1B5G5R5_UNORM_PACK16_KHR, F::A1R5G5B5_UNORM_PACK16, F::R5G5B5A1_UNORM_PACK16]);
         // A device that reports nothing: every new format is the named refusal; the old table's formats still map (no question asked).
-        for id in [51u16, 55, 134, 135, 136] {
+        for id in [44u16, 45, 48, 49, 51, 55, 134, 135, 136] {
             assert_eq!(resolve_in(id, &none), Err(name::TEXTURE_FORMAT_NOT_OFFERED), "id {id}");
         }
         for id in [1u16, 20, 56, 50, 54, 71, 133, 36, 130] {
@@ -237,17 +276,98 @@ mod tests {
         assert_eq!(resolve_in(51, &weak), Err(name::TEXTURE_FORMAT_NOT_OFFERED));
         assert_eq!(resolve_in(55, &weak).unwrap().format, F::A2B10G10R10_SINT_PACK32);
         assert_eq!(resolve_in(136, &weak), Err(name::TEXTURE_FORMAT_NOT_OFFERED));
-        // The layouts no Vulkan format has stay unmapped (10_10_10_2 in every number kind, 11_11_10 and the rest): not a device question.
-        for id in (44u16..=49).chain([30, 31, 32, 33, 34, 35, 37, 38, 39, 40, 41, 42, 43]) {
+        // The layouts no Vulkan format has stay unmapped (10_10_10_2 USCALED and SSCALED, 11_11_10 and the rest): not a device question.
+        for id in [46u16, 47, 52, 53, 30, 31, 32, 33, 34, 35, 37, 38, 39, 40, 41, 42, 43] {
             assert_eq!(resolve_in(id, &all), Err(name::TEXTURE_FORMAT), "id {id}");
         }
         // The kind of a candidate is the kind of its T# format.
-        for id in [51u16, 55, 134, 135, 136] {
+        for id in [51u16, 55, 134, 135, 136, 44, 45, 48, 49] {
             let f = kind_format(id).unwrap();
-            assert_eq!(format!("{f:?}").contains("SINT"), id == 55);
+            assert_eq!(format!("{f:?}").contains("SINT"), id == 55 || id == 49);
         }
         assert_eq!(kind_format(56), Some(F::R8G8B8A8_UNORM));
-        assert_eq!(kind_format(44), None);
+        assert_eq!(kind_format(46), None);
+        assert_eq!(kind_format(47), None);
+    }
+
+    /// 10_10_10_2 (T# 44 to 49, `rdna::format`: the 2-bit channel c0 in bits 0..1, then c1, c2, c3 of 10 bits) is repacked into the
+    /// `A2B10G10R10` form of its number kind: UNORM, SNORM, UINT and SINT map where the device offers the format (the integer kinds need no
+    /// linear filtering), the scaled kinds stay unmapped on every device. The texel's repack is one rotate by two bits, and it is its own
+    /// inverse pair; the channel order puts stored channel 0 on A and 1, 2, 3 on R, G, B. The 2_10_10_10 formats are not repacked.
+    #[test]
+    fn a_10_10_10_2_texture_is_repacked_into_the_a2b10g10r10_form_of_its_number_kind() {
+        use vk::Format as F;
+        // The layout test: only the [2, 10, 10, 10] formats (and no block format) are repacked.
+        for id in 0u16..512 {
+            let want = matches!(id, 44..=49);
+            assert_eq!(is_repacked(id), want, "id {id}");
+        }
+        // Every number kind: the format, the order, the device gate.
+        let kinds: [(u16, Option<F>, &str); 6] = [
+            (44, Some(F::A2B10G10R10_UNORM_PACK32), "UNORM"),
+            (45, Some(F::A2B10G10R10_SNORM_PACK32), "SNORM"),
+            (46, None, "USCALED"),
+            (47, None, "SSCALED"),
+            (48, Some(F::A2B10G10R10_UINT_PACK32), "UINT"),
+            (49, Some(F::A2B10G10R10_SINT_PACK32), "SINT"),
+        ];
+        let all = offer(true, &[F::A2B10G10R10_UNORM_PACK32, F::A2B10G10R10_SNORM_PACK32, F::A2B10G10R10_UINT_PACK32, F::A2B10G10R10_SINT_PACK32, F::A2B10G10R10_USCALED_PACK32, F::A2B10G10R10_SSCALED_PACK32]);
+        for (id, f, kind) in kinds {
+            assert!(rdna::format::gfx10(id).unwrap().name.ends_with(kind), "id {id}");
+            match f {
+                Some(f) => assert_eq!(resolve_in(id, &all), Ok(NativeFormat { format: f, chan: [3, 0, 1, 2] }), "id {id}"),
+                // A device that even offers the scaled formats for sampling does not make them a sampled kind: no candidate, no near format.
+                None => assert_eq!(resolve_in(id, &all), Err(name::TEXTURE_FORMAT), "id {id}"),
+            }
+            // A device that offers none of the formats: the named fallback for the four mapped kinds.
+            assert_eq!(resolve_in(id, &offer(true, &[])), if f.is_some() { Err(name::TEXTURE_FORMAT_NOT_OFFERED) } else { Err(name::TEXTURE_FORMAT) }, "id {id}");
+        }
+        // Half offered: UNORM and SNORM need linear filtering; UINT and SINT do not.
+        let ff = |f: Ff| f | Ff::SAMPLED_IMAGE | Ff::TRANSFER_SRC | Ff::TRANSFER_DST;
+        let mut half = offer(true, &[]);
+        for f in [F::A2B10G10R10_UNORM_PACK32, F::A2B10G10R10_SNORM_PACK32, F::A2B10G10R10_UINT_PACK32, F::A2B10G10R10_SINT_PACK32] {
+            half.1.insert(f, ff(Ff::empty()));
+        }
+        assert_eq!(resolve_in(44, &half), Err(name::TEXTURE_FORMAT_NOT_OFFERED));
+        assert_eq!(resolve_in(45, &half), Err(name::TEXTURE_FORMAT_NOT_OFFERED));
+        assert_eq!(resolve_in(48, &half).unwrap().format, F::A2B10G10R10_UINT_PACK32);
+        assert_eq!(resolve_in(49, &half).unwrap().format, F::A2B10G10R10_SINT_PACK32);
+        // Must change nothing: the old table's 2_10_10_10 UNORM and UINT (50, 54) ask nothing of the device and keep the identity order.
+        for id in [50u16, 54] {
+            let r = resolve_in(id, &offer(true, &[])).unwrap();
+            assert_eq!((Some(r.format), r.chan), (old::vk_format(id), IDENTITY_CHAN), "id {id}");
+            assert!(!is_repacked(id));
+        }
+        // The repack: c0 = 1 (bits 0..1), c1 = 2, c2 = 3, c3 = 4 (10 bits each) becomes A = 1, R = 2, G = 3, B = 4 of A2B10G10R10
+        // (Vulkan spec, "Packed formats": R bits 0..9, G 10..19, B 20..29, A 30..31).
+        let guest = 1u32 | (2 << 2) | (3 << 12) | (4 << 22);
+        let image = repack_texel(guest);
+        assert_eq!((image & 0x3ff, (image >> 10) & 0x3ff, (image >> 20) & 0x3ff, image >> 30), (2, 3, 4, 1));
+        // Through the channel order: stored channel i is component chan[i] (0 R, 1 G, 2 B, 3 A).
+        let comps = [image & 0x3ff, (image >> 10) & 0x3ff, (image >> 20) & 0x3ff, image >> 30];
+        let chan = resolve_in(44, &all).unwrap().chan;
+        assert_eq!([1, 2, 3, 4], [0, 1, 2, 3].map(|i| comps[chan[i] as usize]));
+        // The inverse pair, over the edge values of each field and a spread of other words.
+        for w in [0u32, !0, 1, 3, 0x3ff << 2, 0x3ff << 12, 0x3ff << 22, 0x8000_0000, 0x1234_5678, 0xdead_beef] {
+            assert_eq!(unpack_texel(repack_texel(w)), w);
+            assert_eq!(repack_texel(unpack_texel(w)), w);
+        }
+        // The channel order also moves the border key: the view's selectors x y z w name the format's A R G B components.
+        let dst = |sels: [u16; 4]| sels[0] | sels[1] << 3 | sels[2] << 6 | sels[3] << 9;
+        let t = |fmt: u32, d: u16| {
+            let mut w = [0x0010_0000, (fmt << 20), 0, d as u32 | (9 << 28), 0, 0, 0, 0];
+            w[2] = 15;
+            Tsharp::decode(&w)
+        };
+        made_up_device(None);
+        // x y z w (4 5 6 7) read stored channels 0 1 2 3, which are the components A R G B (7 4 5 6).
+        assert_eq!(view_dst_sel(&t(44, dst([4, 5, 6, 7]))), dst([7, 4, 5, 6]));
+        assert_eq!(view_dst_sel(&t(48, dst([5, 1, 0, 4]))), dst([4, 1, 0, 7]));
+        assert_eq!(view_dst_sel(&t(50, dst([4, 5, 6, 7]))), dst([4, 5, 6, 7]), "2_10_10_10 is the identity order");
+        // The component mapping of the view goes through the same order.
+        use vk::ComponentSwizzle as S;
+        let m = in_components(vk::ComponentMapping { r: S::R, g: S::G, b: S::B, a: S::A }, [3, 0, 1, 2]);
+        assert_eq!([m.r, m.g, m.b, m.a], [S::A, S::R, S::G, S::B]);
     }
 
     /// The component mapping and the border key follow the channel order; the identity order and the constants change nothing.

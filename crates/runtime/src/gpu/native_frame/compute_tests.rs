@@ -2080,6 +2080,45 @@ mod seam_consumer {
         assert!(holes.iter().all(|h| h.at.is_some_and(|a| a.seq == at().seq)));
     }
 
+    /// The entries of an image table are usable by the format the view will be made of: a format the old table maps (nothing asked of the
+    /// device), or one the native map offers on the device (`vkformat::resolve`, the map the entry's view is made by, so the entry
+    /// carries the format's channel order: 10_10_10_2 UNORM, UINT and SINT here). The scaled kinds and a device that offers nothing
+    /// leave the entry unusable (None), as a T# with no Vulkan format always did.
+    #[test]
+    fn an_image_table_entry_in_a_format_the_native_map_offers_is_usable() {
+        use crate::gpu::native_frame::guest::Guest;
+        use crate::gpu::native_frame::images::vkformat::made_up_device;
+        let words = table_program();
+        let insts = rdna::decode_program(&words).unwrap();
+        let plan = rdna::analysis::analyze_opts(&insts, 8, 0, false);
+        let res = &plan.resources[1];
+        let mut t = rig(vec![]);
+        let entries = TABLE + 0x200;
+        // Four 2D entries: RGBA8 (56, the old table), 10_10_10_2 UNORM (44), USCALED (46, no sampled Vulkan format), UINT (48).
+        for (k, fmt) in [56u32, 44, 46, 48].into_iter().enumerate() {
+            put(&mut t.arena.bytes, entries + 32 * k as u64, &[0x1000 * (k as u32 + 1), fmt << 20, 0, 9 << 28, 0, 0, 0, 0]);
+        }
+        let user = [entries as u32, (entries >> 32) as u32];
+        let stale = crate::gpu::native_frame::issue::arena::RangeSet::default();
+        let usable = |t: &Rig| -> Vec<bool> {
+            let guest = Guest { arena: &t.arena, stale: &stale, unrun: None, blanket: false, log: None, sub: None, lax: None };
+            match read_table(&guest, res, &user, 0, false).unwrap_or_else(|e| panic!("{}", e.verdict)) {
+                TableRead::Cpu(entries, _) => entries.iter().map(Option::is_some).collect(),
+                TableRead::Device(_) => panic!("read on the device"),
+            }
+        };
+        made_up_device(None);
+        assert_eq!(usable(&t), vec![true, true, false, true]);
+        // A device that offers nothing: the old table's entry stays usable, the native map's are not.
+        made_up_device(Some((true, std::collections::HashMap::new())));
+        assert_eq!(usable(&t), vec![true, false, false, false]);
+        // A device that offers the unsigned normalized form only.
+        let f = vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR | vk::FormatFeatureFlags::TRANSFER_SRC | vk::FormatFeatureFlags::TRANSFER_DST;
+        made_up_device(Some((true, [(vk::Format::A2B10G10R10_UNORM_PACK32, f)].into_iter().collect())));
+        assert_eq!(usable(&t), vec![true, true, false, false]);
+        made_up_device(None);
+    }
+
     /// A table of no one class (`NumClass::Any`): the stored translation has the table's array of each class, and an entry of any
     /// class is taken (the other spec test of the table above names the uint entry of a float table): each entry goes in the array of
     /// its own T#'s class and its table block word carries the class above `TABLE_CLASS_SHIFT`.

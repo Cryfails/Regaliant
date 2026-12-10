@@ -270,10 +270,23 @@ fn the_new_texture_formats_decode_and_clear_in_the_formats_own_order() {
         assert_eq!(t(134).unwrap().format, F::A1B5G5R5_UNORM_PACK16_KHR);
         assert_eq!(t(51).unwrap().format, F::A2B10G10R10_SNORM_PACK32);
         assert_eq!(t(55).unwrap().format, F::A2B10G10R10_SINT_PACK32);
-        // 10_10_10_2 has no Vulkan format whatever the device offers.
-        for id in [44u32, 45, 48, 49] {
+        // 10_10_10_2 is repacked into the A2B10G10R10 form of its number kind (`NativeLayout::repack`): stored channel 0 (the 2 bits) is the A
+        // component, 1, 2, 3 are R, G, B. Its scaled kinds have no sampled Vulkan format whatever the device offers.
+        for (id, f) in [(44u32, F::A2B10G10R10_UNORM_PACK32), (45, F::A2B10G10R10_SNORM_PACK32), (48, F::A2B10G10R10_UINT_PACK32), (49, F::A2B10G10R10_SINT_PACK32)] {
+            let s = t(id).unwrap();
+            assert_eq!((s.format, s.chan), (f, [3, 0, 1, 2]), "id {id}");
+            assert!(s.layout.as_ref().unwrap().repack, "id {id}");
+            assert_eq!((s.swizzle.r, s.swizzle.g, s.swizzle.b, s.swizzle.a), (vk::ComponentSwizzle::A, vk::ComponentSwizzle::R, vk::ComponentSwizzle::G, vk::ComponentSwizzle::B), "id {id}");
+        }
+        for id in [46u32, 47] {
             assert_eq!(t(id).err(), Some(name::TEXTURE_FORMAT), "id {id}");
         }
+        // A DCC clear of a 10_10_10_2 texture: its alpha is stored channel 0 (the layout's narrow channel, the swap bit clear), which is the A
+        // component of the repacked image; the 10-bit channels follow the repack (R = stored 1, G = 2, B = 3). UNORM 0x40 clears alpha to 1.
+        assert_eq!(dcc_texture_fill(44, 0, |lo, size| (lo, lo + size), 0x40, false).0 .0.unwrap().float32, [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(dcc_texture_fill(44, 0, |lo, size| (lo, lo + size), 0x80, false).0 .0.unwrap().float32, [1.0, 1.0, 1.0, 0.0]);
+        // SINT: the 10-bit channels hold the signed maximum 511, the 2-bit alpha channel 1 (stored channel 0 is the component A, so it is the last of int32).
+        assert_eq!(dcc_texture_fill(49, 0, |lo, size| (lo, lo + size), 0xC0, false).0 .0.unwrap().int32, [511, 511, 511, 1]);
         // A DCC clear of each: stored order from the rule, component order from the format. 4_4_4_4 with the bit set: alpha is stored channel 3.
         assert_eq!(dcc_texture_clear(136, 0x40).0.unwrap().float32, [0.0, 0.0, 0.0, 1.0]);
         // 5_5_5_1 (narrow channel 0), bit clear: alpha 1 is stored channel 0, which is the A component of R5G5B5A1.
@@ -292,7 +305,7 @@ fn the_new_texture_formats_decode_and_clear_in_the_formats_own_order() {
         assert_eq!((s.format, s.chan, s.swizzle.r, s.swizzle.a), (F::R4G4B4A4_UNORM_PACK16, [3, 2, 1, 0], vk::ComponentSwizzle::A, vk::ComponentSwizzle::R));
         assert_eq!(dcc_texture_clear(136, 0x40).0.unwrap().float32, [1.0, 0.0, 0.0, 0.0]);
         // The others are not offered by that device: the named fallback, never a near format.
-        for id in [51u32, 55, 134, 135] {
+        for id in [51u32, 55, 134, 135, 44, 45, 48, 49] {
             assert_eq!(t(id).err(), Some(name::TEXTURE_FORMAT_NOT_OFFERED), "id {id}");
         }
         // Must change nothing: a format the old table maps asks nothing of the device and keeps the identity order.

@@ -1775,7 +1775,8 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
         "v_readlane_b32" => {
             // A lane written by v_writelane (SGPR spill) reads its slot;
             // otherwise the lane's value via a subgroup shuffle.
-            let slot = ins.const_lane_op().and_then(|(_, g, l)| tr.lane_slots.get(&(g as u32, l)).copied());
+            // The lane is S1 modulo the wave size (RDNA2 ISA, V_READLANE_B32): a slot written under another operand of the same hardware lane counts.
+            let slot = ins.const_lane_op().and_then(|(_, g, l)| wlane::read_slot(&tr.lane_slots, g as u32, l, tr.spec.wave64));
             let a = match slot {
                 Some(var) => e(tr.b.load(u, None, var, None, []))?,
                 // An atomic's result: the invocation's own (see
@@ -1797,7 +1798,11 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
                 },
                 None => {
                     let x = tr.operand(ins, v.src[0])?;
-                    let l = tr.operand(ins, v.src[1])?;
+                    // An inline constant lane is reduced here (S1 % wave size); a lane in an SGPR is reduced by `wave_read`'s mask.
+                    let l = match ins.const_lane_op() {
+                        Some((_, _, l)) => tr.u(wlane::readlane_lane(l, tr.spec.wave64)),
+                        None => tr.operand(ins, v.src[1])?,
+                    };
                     tr.wave_read(ins, x, l)?
                 }
             };
@@ -1809,7 +1814,7 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
             let a = tr.operand(ins, v.src[0])?;
             match ins.const_lane_op() {
                 Some((_, g, l)) => {
-                    if let Some(&var) = tr.lane_slots.get(&(g as u32, l)) {
+                    for (_, var) in wlane::lane_slots_of(&tr.lane_slots, g as u32, l, tr.spec.wave64) {
                         ok(tr.b.store(var, a, None, []))?;
                     }
                     let lid = tr.lane()?;

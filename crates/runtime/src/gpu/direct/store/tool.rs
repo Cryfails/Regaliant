@@ -403,7 +403,12 @@ pub(super) fn bindless_layout(program: &mut Program) -> Result<(), String> {
 }
 
 pub(super) fn canonical_program(program: Program) -> Result<Program, String> {
-    let mut program = canonical_plain(program)?;
+    canonical_program_with(program, crate::gpu::offer_modes::current())
+}
+
+/// `canonical_program` under the modes of a device (the device's: `offer_modes::current`; a test's: a made-up report's).
+pub(super) fn canonical_program_with(program: Program, modes: &crate::gpu::offer_modes::Modes) -> Result<Program, String> {
+    let mut program = canonical_plain(program, modes)?;
     if BINDLESS_RECORDS.load(std::sync::atomic::Ordering::Relaxed) {
         for stage in std::iter::once(&mut program.vs).chain(program.ps.as_mut()) {
             let mut spec = stage.key_spec()?;
@@ -414,7 +419,7 @@ pub(super) fn canonical_program(program: Program) -> Result<Program, String> {
     Ok(program)
 }
 
-fn canonical_plain(mut program: Program) -> Result<Program, String> {
+fn canonical_plain(mut program: Program, modes: &crate::gpu::offer_modes::Modes) -> Result<Program, String> {
     program.vs.original_modules.push((program.vs.spec.clone(), program.vs.spirv_hash));
     if let Some(ps) = &mut program.ps {
         ps.original_modules.push((ps.spec.clone(), ps.spirv_hash));
@@ -475,6 +480,10 @@ fn canonical_plain(mut program: Program) -> Result<Program, String> {
         crate::gpu::native_frame::stagedecode::one_form_recorded_spec(&stage.code, &mut spec, false)?;
         spec.early_tests = inputs.early_tests;
         spec.early_ok = false;
+        // The stencil export (DB_SHADER_CONTROL bits 1 and 2, kept in `export_control`) is kept or dropped by the device's offer alone: the
+        // live decode (`stagedecode::pixel_spec`) makes the same decision from the same word, so the store's key and the live key agree and
+        // a program has one module on a device (`Modes::drops_stencil_export`).
+        spec.stencil_dropped = modes.drops_stencil_export(u32::from(inputs.export_control));
         // (The LOD feedback of the fixed layout is `one_form_recorded_spec`'s: `Spec::lod_stats` where the code and the device have it. The old
         // core's LOD-statistics binding is not admitted: `lod_lean` stays off.)
         spec.lod_lean = false;
@@ -1462,6 +1471,91 @@ mod tests {
             let program = canonical_program(capture.clone()).unwrap();
             assert!(pixel_words(&program) == expected, "native pixel words changed for preset {depth_control:#x}");
         }
+    }
+
+    /// The modes of a made-up device report that does or does not offer VK_EXT_shader_stencil_export.
+    fn modes_offering(stencil_export: bool) -> crate::gpu::offer_modes::Modes {
+        use crate::gpu::offer::{Offer, Report};
+        let mut report = Report::everything();
+        if !stencil_export {
+            report.extensions.remove("VK_EXT_shader_stencil_export");
+        }
+        crate::gpu::offer_modes::modes(&Offer::from_report(report), &crate::gpu::spirv_code::FloatFacts::NONE)
+    }
+
+    /// Whether a translated module declares `StencilExportEXT` (the capability and the extension).
+    fn exports_stencil(spirv: &[u32]) -> bool {
+        let mut loader = rspirv::dr::Loader::new();
+        rspirv::binary::parse_words(spirv, &mut loader).unwrap();
+        loader.module().capabilities.iter().any(|c| matches!(c.operands.first(), Some(rspirv::dr::Operand::Capability(rspirv::spirv::Capability::StencilExportEXT))))
+    }
+
+    /// The stencil export of a stored pixel program follows the device's offer and the live decode agrees (owner G372, G274): the same
+    /// program has the export in its module on a made-up device that offers VK_EXT_shader_stencil_export and none on one that does not, in the
+    /// store build (`canonical_program_with`, from the program's own recorded DB_SHADER_CONTROL) and in the live decode (`pixel_spec_with`,
+    /// from the draw's), with the same spec bit and the same module form; a program that exports no stencil value keeps its spec words, hash
+    /// and module on both devices, and a device that offers it keeps the spec it had.
+    #[test]
+    fn the_stencil_export_of_a_stored_program_follows_the_device_offer_as_the_live_decode_does() {
+        use crate::gpu::native_frame::{regs::Regs, stagedecode::{DeviceFacts, NativeStages}};
+        use std::hash::{Hash, Hasher};
+        let hash = |s: &rdna::translate::Spec| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            s.hash(&mut h);
+            h.finish()
+        };
+        let (offered, withheld) = (modes_offering(true), modes_offering(false));
+        let stages = NativeStages::with_device(false, DeviceFacts::default());
+        // A pixel program: one Z export of depth, stencil and mask, then s_endpgm; and one that exports depth and mask only.
+        let with_stencil = vec![0xF800_0000 | (8 << 4) | 0x7 | (1 << 11), 0x0302_0100, 0xBF81_0000];
+        let without_stencil = vec![0xF800_0000 | (8 << 4) | 0x5 | (1 << 11), 0x0302_0100, 0xBF81_0000];
+        let module_of = |program: &Program| {
+            let ps = program.ps.as_ref().unwrap();
+            crate::gpu::shaders::translate_code_unkept(&ps.code, ps.code_hash, ps.key_spec().unwrap()).unwrap().out.spirv
+        };
+        // Every value of the two export bits, with the bits around them.
+        for control in [0u32, 1, 2, 4, 6, 3, 5, 7, 0x10, 0x50, 0x52, 0x54, 0x56, 0x810, 0x1410, 0x1052, 0x2_0600] {
+            let exports = control & 6 != 0;
+            for code in [&with_stencil, &without_stencil] {
+                let stencil_in_code = std::ptr::eq(code, &with_stencil);
+                let mut regs = Regs::new();
+                regs.ctx[((0x2880C - 0x28000) / 4) as usize] = control;
+                let (mut stored, mut forms) = (Vec::new(), Vec::new());
+                for modes in [&offered, &withheld] {
+                    let capture = captured_ps(code.clone(), control, 0, false, 0);
+                    let program = canonical_program_with(capture, modes).unwrap();
+                    let spec = program.ps.as_ref().unwrap().key_spec().unwrap();
+                    let live = stages.pixel_spec_with(&regs, modes).unwrap();
+                    // The store build and the live decode make the same decision from the same word.
+                    assert_eq!(spec.stencil_dropped, live.stencil_dropped, "control {control:#x}");
+                    assert_eq!(spec.stencil_dropped, exports && !modes.stencil_export, "control {control:#x}");
+                    // The module declares the export when it is kept and the program writes one.
+                    let module = module_of(&program);
+                    assert_eq!(exports_stencil(&module), stencil_in_code && !spec.stencil_dropped, "control {control:#x}");
+                    stored.push((spec.to_words(), hash(&spec)));
+                    forms.push(module);
+                }
+                if exports && stencil_in_code {
+                    // Two forms, one per device.
+                    assert_ne!(stored[0], stored[1]);
+                    assert!(forms[0] != forms[1]);
+                } else if !exports {
+                    // No stencil export in the registers: the words, the hash and the module are the same on both devices.
+                    assert_eq!(stored[0], stored[1], "control {control:#x}");
+                    assert!(forms[0] == forms[1], "control {control:#x}");
+                } else {
+                    // The registers say it exports and this program writes none: the key differs per device (the register word is the key),
+                    // the module is the same.
+                    assert!(forms[0] == forms[1], "control {control:#x}");
+                }
+            }
+        }
+        // A device that offers it keeps the spec words of a program as they were before the field existed: the bit is clear.
+        let kept = canonical_program_with(captured_ps(with_stencil.clone(), 0x52, 0, false, 0), &offered).unwrap();
+        assert!(!kept.ps.as_ref().unwrap().key_spec().unwrap().stencil_dropped);
+        let dropped = canonical_program_with(captured_ps(with_stencil, 0x52, 0, false, 0), &withheld).unwrap();
+        assert!(dropped.ps.as_ref().unwrap().key_spec().unwrap().stencil_dropped);
+        assert_ne!(kept.ps.as_ref().unwrap().spec, dropped.ps.as_ref().unwrap().spec);
     }
 
     #[test]

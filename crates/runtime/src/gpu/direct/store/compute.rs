@@ -372,6 +372,7 @@ pub(crate) fn native_spec(regs: &ComputeRegs, wave64: bool, resources: Vec<ResSp
         clip_planes: false,
         out_semantics: Vec::new(),
         lane_identity: true,
+        stencil_dropped: false,
         vertex_input_limit: None,
         float_mode: Some(regs.float_mode()),
         mark_twice: false,

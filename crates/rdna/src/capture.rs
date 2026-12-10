@@ -176,6 +176,7 @@ fn translate_one(shader_dir: &std::path::Path, addr: u64, u: &Use) -> Result<Out
         clip_planes: false,
         out_semantics: Vec::new(),
         lane_identity: false,
+        stencil_dropped: false,
         vertex_input_limit: None,
         float_mode: None,
         stage: u.stage,

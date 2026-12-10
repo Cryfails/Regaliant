@@ -1219,7 +1219,7 @@ pub const LOD_STATS_DWORDS: u32 = 256 + 256 * LOD_COUNT_SLOTS;
 /// LOD_HDW_CNT_EN) in bit 31, the counter bank (word 6 bits 0..7) in
 /// bits 0..7. The old layout (`!Spec::bindless`) holds the T#'s base level
 /// in bits 8..11; the fixed layout's feedback (`lodfeed::info_word`) holds
-/// the view's level count minus one there and its minimum LOD in bits 12..23.
+/// the view's level count minus one there, its minimum LOD in bits 12..23 and the T#'s base level in bits 24..27.
 pub const LOD_INFO_ENABLED: u32 = 1 << 31;
 
 /// Dword offset of the device address (low, high dword; 0: none) of the frame's LOD feedback buffer in the SGPR data of a fixed-layout

@@ -2074,7 +2074,7 @@ mod seam_consumer {
                 let (feed_at, info_at) = (rdna::translate::lod_feed_offset(&plan) as usize, rdna::translate::res_info_offset(&plan) as usize);
                 assert_eq!(b.len(), (rdna::translate::sgpr_data_dwords_bindless(&plan) as usize + 2).next_multiple_of(4), "{form}: two dwords more for the address");
                 assert_eq!((b[feed_at], b[feed_at + 1]), (FEED as u32, (FEED >> 32) as u32), "{form}");
-                assert_eq!(b[info_at], rdna::translate::lodfeed::info_word(bank, 6, 0), "{form} bank {bank}");
+                assert_eq!(b[info_at], rdna::translate::lodfeed::info_word(bank, 0, 6, 0), "{form} bank {bank}");
                 assert!(g.lod_notes.is_empty(), "{form}: {:?}", g.lod_notes);
             }
             // The T# does not count: the address is there (the shader looks at the T#'s word), the image's info word is 0, nothing is named.
@@ -2097,7 +2097,7 @@ mod seam_consumer {
         {
             let g = t.gpu.lock();
             assert_eq!(g.lod_notes, vec![(refusal_name::OTHER_QUEUE, Some((7, 11)))]);
-            assert_eq!(g.blocks[0][rdna::translate::res_info_offset(&plan) as usize], rdna::translate::lodfeed::info_word(3, 6, 0));
+            assert_eq!(g.blocks[0][rdna::translate::res_info_offset(&plan) as usize], rdna::translate::lodfeed::info_word(3, 0, 6, 0));
         }
         // The engine made no feedback buffer: the shader finds no address and counts nothing; the interval is named.
         let (t, v, plan) = lod_dispatch("image_sample_lz", true, counted, 3, crate::gpu::GFX, (0, true));

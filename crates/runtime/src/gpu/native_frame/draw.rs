@@ -5252,6 +5252,10 @@ fn put_lod_info(io: &StageIo, res: usize, raw: &[u32; 8], at: usize, data: &mut 
     if let Some(why) = why {
         super::lodfeed::taint(why);
     }
+    if stage == super::lodfeed::StageLod::On {
+        // The estimates this counted T# brings (`lod_stats_estimate:<form>`).
+        super::lodfeed::estimate(super::lodfeed::tsharp_labels(&t, &form));
+    }
     *data.get_mut(at).ok_or(refusal::BINDING_MISMATCH)? = info;
     Ok(())
 }
@@ -5281,6 +5285,7 @@ fn put_lod_stage(io: &StageIo, kind: tr::Stage, bindless: bool, data: &mut Vec<u
             }
             if let (Some(w), Some(dst)) = (lod::sampler_words(words), data.get_mut(io.res_info + tr::RES_INFO_DWORDS as usize * res..io.res_info + tr::RES_INFO_DWORDS as usize * res + 4)) {
                 dst.copy_from_slice(&w);
+                lod::estimate(lod::sampler_labels(&w));
             }
         }
     }
@@ -5288,7 +5293,7 @@ fn put_lod_stage(io: &StageIo, kind: tr::Stage, bindless: bool, data: &mut Vec<u
     for g in &io.gpu_res {
         let form = io.lod_forms.get(g.res).copied().unwrap_or_default();
         match g.kind {
-            resolve::Kind::Image if form.handled || form.refused.is_some() => lod::taint(if io.lod_on { lod::name::TSHARP_GPU_RESOLVED } else if offered { lod::name::FORM_NOT_FIXED } else { lod::name::SUBGROUP_NOT_OFFERED }),
+            resolve::Kind::Image if form.handled || form.labels != 0 => lod::taint(if io.lod_on { lod::name::TSHARP_GPU_RESOLVED } else if offered { lod::name::FORM_NOT_FIXED } else { lod::name::SUBGROUP_NOT_OFFERED }),
             resolve::Kind::Sampler if form.chain && io.lod_on => lod::taint(lod::name::SSHARP_GPU_RESOLVED),
             _ => {}
         }

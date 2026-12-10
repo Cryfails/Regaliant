@@ -4470,13 +4470,13 @@ fn a_draw_under_stage_registers_the_engine_has_no_form_for_refuses_by_name() {
 fn a_counted_t_sharp_gets_its_info_word_and_a_plain_one_changes_nothing() {
     use crate::gpu::native_frame::lodfeed::{ResForm, StageLod};
     let mut stage = io(0xbb, vec![], vec![]);
-    stage.lod_forms = Arc::from(vec![ResForm { handled: true, chain: false, refused: None }]);
+    stage.lod_forms = Arc::from(vec![ResForm { handled: true, chain: false, labels: 0 }]);
     // T# words: base level 0, last level `levels - 1` (word 3 bits 16..19), word 5 bit 25 and the bank in word 6 bits 7:0.
     let raw = |w5: u32, w6: u32, levels: u32| [0x1000, 0, 0, 9 << 28 | 0x924 | (levels - 1) << 16, 0, w5, w6, 0];
     for bank in 0..=255u32 {
         let mut data = vec![0xDEAD_BEEF_u32; 8];
         put_lod_info(&stage, 0, &raw(1 << 25, bank, 4), 3, &mut data, StageLod::On).unwrap();
-        assert_eq!(data[3], rdna::translate::lodfeed::info_word(bank, 4, 0), "bank {bank}");
+        assert_eq!(data[3], rdna::translate::lodfeed::info_word(bank, 0, 4, 0), "bank {bank}");
         assert!(data.iter().enumerate().all(|(k, w)| k == 3 || *w == 0xDEAD_BEEF), "only its own word is written");
         // Must change nothing: counting off, and other bits of words 5 and 6 set.
         let mut data = vec![0xDEAD_BEEF_u32; 8];
@@ -4500,7 +4500,7 @@ fn a_draw_whose_stage_counts_runs_and_writes_the_info_word() {
         let mut ps = ps.unwrap();
         ps.resources[0] = Resolved::Image(Tsharp::decode(&[0x1000, 0, 0, 9 << 28 | 0x924, 0, w5, bank, 0]));
         ps.lod_on = true;
-        ps.lod_forms = Arc::from(vec![ResForm { handled: true, chain: false, refused: None }, ResForm::default()]);
+        ps.lod_forms = Arc::from(vec![ResForm { handled: true, chain: false, labels: 0 }, ResForm::default()]);
         *r.script.borrow_mut() = Some(Ok((vs, Some(ps))));
         r.store = Store(Ok(program(named, true)));
         let v = r.auto(&regs);

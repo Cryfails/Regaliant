@@ -2635,6 +2635,11 @@ impl super::lodfeed::LodSink for LiveQueue {
             Err(why) => return refused(why),
         };
         let d = GuestRange { base: addr, len: rdna::translate::lodfeed::GAME_BYTES };
+        // A report that keeps the counters, over an interval that is tainted: nothing to write and nothing to reset. The game's range stays as it
+        // was and is on the books as not written, by the taint's name (the interval keeps the taint, `Interval::peek_for`).
+        if !plan.runs() {
+            return Err(self.unrecorded(d, plan.taints.first().copied().unwrap_or(lod::name::FLAGS)));
+        }
         let ring = self.shared.rings.get().map_or(0, |r| r.current().addr);
         let done = (|| {
             let b = self.locate(d)?;
@@ -4323,7 +4328,7 @@ mod tests {
         let a = BASE + 0x1000;
         // Words the source gives no meaning: named, nothing recorded, and the part of the game's buffer the packet named is on the books as
         // not written (a read of it stops by name), up to the 0x840 bytes of entries.
-        assert_eq!(r.queue.lod_stats(a, 0x1000, 0), Err(lname::FLAGS));
+        assert_eq!(r.queue.lod_stats(a, 0x1000, 1), Err(lname::FLAGS), "a reserved bit has no meaning in any source");
         assert!(r.queue.shared.words.covers(a + 0x40, 8) && r.queue.shared.words.covers(a + 0x838, 8));
         assert_eq!(r.queue.lod_stats(a + 0x4004, 0x1000, 0x80000), Err(lname::BUFFER_UNALIGNED));
         assert!(r.queue.shared.words.covers(a + 0x4004 + 0x40, 8));

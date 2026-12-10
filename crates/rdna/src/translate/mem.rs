@@ -4589,10 +4589,13 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
                 slice_guard(tr, ins, image, l, false, Layers::of(rdim, storage))?;
             }
             let coord = int_coord(tr, idim, rdim, cs)?;
+            // The level operand's raw dword (`lodfeed::after_operand` counts it).
+            let mut level_raw = None;
             let res = if storage {
                 // image_load_mip reads the level its operand selects.
                 let img = if mips && name == "image_load_mip" {
                     let lod = ad.take_int(tr, a16)?;
+                    level_raw = Some(lod);
                     mip_view(tr, var, img_ty, lod, bind)?
                 } else {
                     image
@@ -4604,12 +4607,16 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
             } else {
                 let lod = if name == "image_load_mip" {
                     let v = ad.take_int(tr, a16)?;
+                    level_raw = Some(v);
                     tr.to_i(v)?
                 } else {
                     tr.i(0)
                 };
                 e(tr.b.image_fetch(res_ty, None, image, coord, Some(ImageOperands::LOD), [Operand::IdRef(lod)]))?
             };
+            if tr.spec.bindless && tr.spec.lod_stats {
+                super::lodfeed::after_operand(tr, ins, level_raw)?;
+            }
             if d16 {
                 // Enabled components packed as 16-bit halves, two per VGPR.
                 let mut halves = Vec::new();
@@ -4656,8 +4663,10 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
             // written.
             let mut target = image;
             let mut in_range = None;
+            let mut level_raw = None;
             if name == "image_store_mip" {
                 let lod = ad.take_int(tr, a16)?;
+                level_raw = Some(lod);
                 if mips {
                     target = mip_view(tr, var, img_ty, lod, bind)?;
                     in_range = Some(mip_in_range(tr, ins, lod)?);
@@ -4712,7 +4721,11 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
             if let Some(k) = in_range {
                 act = e(tr.b.logical_and(tr.t.bool_, None, act, k))?;
             }
-            tr.guarded(act, &mut |tr| ok(tr.b.image_write(target, coord, texel, None, [])))
+            tr.guarded(act, &mut |tr| ok(tr.b.image_write(target, coord, texel, None, [])))?;
+            if tr.spec.bindless && tr.spec.lod_stats {
+                super::lodfeed::after_operand(tr, ins, level_raw)?;
+            }
+            Ok(())
         }
         n if n.starts_with("image_atomic_") => {
             // RDNA2 ISA, MIMG atomics: "tmp = MEM[ADDR]; MEM[ADDR] = op(tmp, DATA); RETURN_DATA = tmp" on 32 bits, the
@@ -4756,7 +4769,12 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
                     }
                 }
                 Ok(())
-            })
+            })?;
+            // An atomic has no level operand: the view's level (its base level).
+            if tr.spec.bindless && tr.spec.lod_stats {
+                super::lodfeed::after_operand(tr, ins, None)?;
+            }
+            Ok(())
         }
         "image_get_resinfo" => {
             // [width, height, depth or layers, levels]
@@ -5910,12 +5928,28 @@ fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Word, si: Opt
     // After the sample (its sampled image is consumed in this block; the
     // statistics open blocks of their own).
     if tr.spec.bindless && tr.spec.lod_stats {
-        // The fixed layout: the feedback buffer by address, the level the card's own (`lodfeed`); the forms it has no rule for add nothing
-        // (the runtime names a counted T# they read, at the packet).
+        // The fixed layout: the feedback buffer by address, the level the card's own or an estimate by the form's rule (`lodfeed`; the runtime
+        // names the estimate, `lod_stats_estimate:<form>`, where a counted T# is read by it).
         let msaa = matches!(rdim, ImageDim::D2Msaa | ImageDim::D2MsaaArray);
-        let form = super::lodfeed::lod_form(name, tr.spec.stage, msaa);
+        let lu = super::lodfeed::lod_use(name, tr.spec.stage, msaa);
+        // Gradients of a cube are replaced by LOD 0 in the read above: the level Vulkan selects is that of an explicit LOD 0.
+        let form = if lu.form == super::lodfeed::LodForm::Gradient && cube { super::lodfeed::LodForm::ExplicitZero } else { lu.form };
         if form.handled() {
-            super::lodfeed::after_sample(tr, ins, simg, coord, rdim, form, bias, lod_or_clamp)?;
+            let grad = match (&derivs, cube) {
+                (Some((dx, dy)), false) => Some((dx.as_slice(), dy.as_slice())),
+                _ => None,
+            };
+            let s = super::lodfeed::SampleIn {
+                image,
+                simg,
+                coord,
+                rdim,
+                bias,
+                lod: if has_l { lod_or_clamp } else { None },
+                clamp: if has_cl && !has_l { lod_or_clamp } else { None },
+                grad,
+            };
+            super::lodfeed::after_sample(tr, ins, &s, form)?;
         }
     } else if tr.lod_stats_var.is_some() && !gather && !has_c {
         let how = match (&derivs, cube) {

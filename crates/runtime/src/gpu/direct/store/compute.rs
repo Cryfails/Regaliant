@@ -2383,7 +2383,8 @@ mod tests {
     }
 
     /// A made-up device report decides whether a program is stored with the LOD feedback: the explicit-LOD forms (`l`, `lz`), in the fixed layout,
-    /// where the device offers it to a compute stage; any other program, form, layout or device is the translation it always was.
+    /// where the device offers it to a compute stage, and every other form that has an estimate rule; a program with no such form, another layout or a
+    /// device without the offer is the translation it always was.
     #[test]
     fn a_compute_program_is_stored_with_the_lod_feedback_only_where_the_form_the_layout_and_the_device_agree() {
         use rdna::translate::lodfeed::LodOffer;
@@ -2423,17 +2424,26 @@ mod tests {
                 assert_eq!(l.program, off.program, "{form}: {lacking:?}");
             }
         }
-        // The forms no rule counts in a compute stage: the same program on every device.
+        // The other forms with a rule (an estimate, labelled in the census) are stored with the feedback where the device offers it and are the
+        // translation they always were where it does not.
         for form in ["image_sample", "image_sample_b", "image_sample_c_l", "image_gather4", "image_load"] {
             let cap = ComputeCapture::new(header(&regs(rsrc2(16, 0), [64, 1, 1])), &sample_code(form), 0x12).unwrap();
             let (a, b) = (lower_offered(&cap, true, Some(&specs), true, false, true, &all), lower_offered(&cap, true, Some(&specs), true, false, true, &LodOffer::default()));
             match (a, b) {
                 (Ok(a), Ok(b)) => {
-                    assert!(!counted(&a), "{form}");
-                    assert_eq!(a.program, b.program, "{form}");
+                    assert!(counted(&a) && !counted(&b), "{form}");
+                    assert_ne!(a.program.id(), b.program.id(), "{form}");
                 }
                 (Err(a), Err(b)) => assert_eq!((a.name, a.detail), (b.name, b.detail), "{form}"),
                 _ => panic!("{form}: the offer changed whether it lowers"),
+            }
+        }
+        // image_get_lod fetches no texel: nothing to count, the same program on every device.
+        {
+            let cap = ComputeCapture::new(header(&regs(rsrc2(16, 0), [64, 1, 1])), &sample_code("image_get_lod"), 0x12).unwrap();
+            if let (Ok(a), Ok(b)) = (lower_offered(&cap, true, Some(&specs), true, false, true, &all), lower_offered(&cap, true, Some(&specs), true, false, true, &LodOffer::default())) {
+                assert!(!counted(&a));
+                assert_eq!(a.program, b.program);
             }
         }
     }

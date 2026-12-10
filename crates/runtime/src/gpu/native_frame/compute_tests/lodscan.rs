@@ -32,15 +32,23 @@ impl Tally {
     }
 }
 
-/// The name a sampling or image instruction of a compute stage has in the table: the form's variant, or its refusal's name.
+/// The name a sampling or image instruction of a compute stage has in the table: the form's variant, or (a form with an estimate label) the labels'
+/// census names.
 pub fn form_key(name: &str, msaa: bool) -> Option<String> {
-    Some(match lf::lod_form(name, Stage::Compute, msaa) {
+    let u = lf::lod_use(name, Stage::Compute, msaa);
+    if u.labels != 0 {
+        return Some(format!("estimate:{}", lf::estimate::names(u.labels).collect::<Vec<_>>().join("+")));
+    }
+    Some(match u.form {
         lf::LodForm::NotImage => return None,
         lf::LodForm::Implicit => "implicit".to_string(),
         lf::LodForm::ImplicitBias => "implicit_bias".to_string(),
         lf::LodForm::Explicit => "explicit_lod".to_string(),
         lf::LodForm::ExplicitZero => "explicit_lod_zero".to_string(),
-        lf::LodForm::Refused(why) => format!("refused:{why}"),
+        lf::LodForm::Gradient => "gradient".to_string(),
+        lf::LodForm::BaseLevel => "base_level".to_string(),
+        lf::LodForm::Operand => "level_operand".to_string(),
+        lf::LodForm::Nothing => "nothing".to_string(),
     })
 }
 
@@ -63,7 +71,7 @@ pub fn tally_dispatch(t: &mut Tally, insts: &[rdna::Inst], plan: &rdna::analysis
     t.add("counted_t_sharp_bound", counted.iter().sum());
     let mut forms: BTreeSet<String> = BTreeSet::new();
     let mut any_handled = false;
-    let mut any_refused = false;
+    let mut any_estimate = false;
     for i in insts {
         let Some(name) = i.name() else { continue };
         let Some(&(r, _)) = plan.inst_res.get(&i.pc) else { continue };
@@ -71,8 +79,8 @@ pub fn tally_dispatch(t: &mut Tally, insts: &[rdna::Inst], plan: &rdna::analysis
             continue;
         }
         let Some(key) = form_key(name, i.mimg_dim() >= 6) else { continue };
-        any_handled |= !key.starts_with("refused:");
-        any_refused |= key.starts_with("refused:");
+        any_handled |= !key.starts_with("estimate:");
+        any_estimate |= key.starts_with("estimate:");
         t.add(format!("form_instructions:{key}"), 1);
         forms.insert(key);
     }
@@ -83,8 +91,9 @@ pub fn tally_dispatch(t: &mut Tally, insts: &[rdna::Inst], plan: &rdna::analysis
     if forms.is_empty() {
         t.add("form_dispatches:no_sampling_form_reads_it", 1);
     }
-    // What the stored program with the feedback does with the dispatch: counts it (every counted T# read by a handled form only), or names it.
-    t.add(if any_handled && !any_refused { "dispatches_fully_counted" } else if any_refused { "dispatches_named_by_a_refused_form" } else { "dispatches_counted_t_sharp_unread_by_a_form" }, 1);
+    // What the stored program with the feedback does with the dispatch: counts it exactly (every counted T# read by an exact form only), or counts it
+    // with an estimate the census names.
+    t.add(if any_handled && !any_estimate { "dispatches_fully_counted" } else if any_estimate { "dispatches_with_an_estimate_form" } else { "dispatches_counted_t_sharp_unread_by_a_form" }, 1);
 }
 
 struct Scan {
@@ -239,9 +248,9 @@ mod tests {
         assert_eq!((get("dispatches_with_a_counted_t_sharp"), get("dispatches_with_a_counted_t_sharp_on_gfx"), get("dispatches_with_a_counted_t_sharp_on_acb")), (1, 1, 0));
         assert_eq!((get("form_instructions:explicit_lod"), get("form_dispatches:explicit_lod")), (2, 1));
         assert_eq!((get("form_instructions:explicit_lod_zero"), get("form_dispatches:explicit_lod_zero")), (1, 1));
-        assert_eq!(get(&format!("form_dispatches:refused:{}", lf::name::IMPLICIT_OUTSIDE_PIXEL)), 1);
-        assert_eq!(get(&format!("form_dispatches:refused:{}", lf::name::LOAD)), 1);
-        assert_eq!(get("dispatches_named_by_a_refused_form"), 1);
+        assert_eq!(get("form_dispatches:estimate:lod_stats_estimate:implicit_outside_pixel"), 1);
+        assert_eq!(get("form_dispatches:estimate:lod_stats_estimate:load"), 1);
+        assert_eq!(get("dispatches_with_an_estimate_form"), 1);
         assert_eq!(get("dispatches_uncounted_with_a_handled_form"), 1);
     }
 }

@@ -544,7 +544,16 @@ pub(crate) fn resource_specs(capture: &ComputeCapture, resolved: &[Resolved]) ->
     if plan.resources.len() != resolved.len() {
         return Err(Refusal::with(refusal::RESOURCE_PLAN_DIFFERS, format!("{} for {}", resolved.len(), plan.resources.len())));
     }
+    let mut mimg = None;
     plan.resources.iter().zip(resolved).enumerate().map(|(i, (res, got))| match (res.kind, got) {
+        // The native capture can lower a program independently of its unavailable table.
+        // The frame still proves the extent before binding it (or takes an empty table in run-all).
+        (ResKind::ImageTable, Resolved::ImageTable(entries)) if entries.is_empty() => {
+            mimg.get_or_insert_with(|| rdna::translate::mimg_facts(&insts, &plan)).get(&i)
+                .ok_or("image_dim_unknown")
+                .and_then(crate::gpu::native_frame::stagedecode::table_form)
+                .map_err(|n| Refusal::with(n, i.to_string()))
+        }
         (ResKind::ImageTable, Resolved::ImageTable(entries)) => table_spec(entries).map_err(|n| Refusal::with(n, i.to_string())),
         (ResKind::Buffer, Resolved::Buffer(v)) => Ok(buffer_spec(res.formatted, v)),
         (ResKind::Global, Resolved::Global(..)) => Ok(ResSpec::Global),

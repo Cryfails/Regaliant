@@ -630,6 +630,11 @@ pub struct TableEntry {
 
 pub(super) const TABLE_FIXED: usize = tr::IMAGE_TABLE_LEN as usize;
 
+/// Run-all only. The null image slot still needs a comparing sampler for a Dref instruction.
+/// Vulkan Sampling lists "the sampler compareEnable is VK_FALSE" as an invalid Dref input.
+/// Use nearest, clamp-to-edge, and NEVER through the ordinary Vulkan sampler builder.
+pub(super) const EMPTY_TABLE_COMPARE_SAMPLER: [u32; 4] = [2 | (2 << 3) | (2 << 6), 0, 0, 0];
+
 /// The translated SGPR layout of one image table, including its sampler pair columns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct TableLayout {

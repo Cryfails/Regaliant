@@ -43,12 +43,16 @@ pub(super) struct Homes {
 }
 
 /// Whether the census tool asked for the frame's counts (`--native-replay`: `images::census_counts_on`). The game never sets it. Read once a
-/// frame, at its start (`Counts::new_frame`), never per query.
+/// frame by `Counts::new_frame`. Live table extent notes also check it before taking the store lock.
 static CENSUS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The census tool asks for the counts of every frame from now on (the sync line of `ImageStore::fill_notes`).
 pub(super) fn ask_for_counts() {
     CENSUS.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(in crate::gpu::native_frame) fn census_requested() -> bool {
+    CENSUS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The frame's census counts of the buffer readers' queries, for the census tool only (`sync_line`). A native engine does not count its
@@ -84,7 +88,7 @@ impl Counts {
 
     /// A new frame: the counts start again, and whether they are kept is read once (one relaxed load a frame).
     pub(super) fn new_frame(&mut self) {
-        self.on = CENSUS.load(std::sync::atomic::Ordering::Relaxed);
+        self.on = census_requested();
         for c in self.queries.iter().chain(self.verdicts.iter()) {
             c.set(0);
         }

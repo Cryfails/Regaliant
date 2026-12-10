@@ -258,6 +258,11 @@ pub struct BufRef {
 pub trait Arena {
     /// The range on the device, or [`hole::ARENA_GAP`].
     fn locate(&self, r: GuestRange) -> Result<BufRef, &'static str>;
+    /// Bytes from `base` to the end of its recorded guest buffer range, if the arena has one.
+    /// A successful `locate` of an arbitrary prefix by itself gives no end.
+    fn image_table_bytes(&self, _base: u64) -> Option<u64> {
+        None
+    }
     /// The range's bytes as the CPU walk sees them: the frame-start contents with the CP writes walked so far.
     /// Not what shaders wrote (that is [`Recorder::read_back`]). For descriptors, program words and detile input.
     fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str>;
@@ -1706,6 +1711,8 @@ pub trait ImageStore {
     /// A draw or dispatch bound `n` buffers by the arena run behind their base (a V# that checks no offset, `Vsharp::unchecked`, RDNA2 ISA
     /// Table 35 OOB_SELECT 1 and 2, or a pointer whose extent no proof gives): the stage's refusal ring names every lane that leaves the run. The
     /// census tool counts them (`buffer_unbounded_arena_run`). Nothing by default and unless the census tool asked.
+    fn note_image_table_extents(&self, _counts: super::super::compute::TableExtentCounts) {}
+
     fn note_arena_runs(&mut self, n: u32) {
         let _ = n;
     }

@@ -483,6 +483,12 @@ impl seam::ImageStore for Imgs {
     fn sampler_used(&mut self, s: &[u32; 4], uses: crate::gpu::native_pass::rres_sampler::SampleUses) -> Result<vk::Sampler, &'static str> {
         Ok(vk::Sampler::from_raw(if uses.plain_2d_only { 8000 } else { 7000 } + s[0] as u64))
     }
+    fn sampler_compare(&mut self, s: &[u32; 4], compare: bool, uses: crate::gpu::native_pass::rres_sampler::SampleUses) -> Result<vk::Sampler, &'static str> {
+        if compare && *s != super::super::bindless::EMPTY_TABLE_COMPARE_SAMPLER {
+            return Err("compare_sampler_unsupported");
+        }
+        self.sampler_used(s, uses)
+    }
     fn written(&self, _base: u64) -> Option<Surface> {
         None
     }
@@ -6501,7 +6507,7 @@ fn check_draw_image_table(n: usize, gpu_image: bool, gpu_sampler: bool, classed:
         (r.kind == ResKind::ImageTable).then(|| super::super::bindless::TableLayout::of(&plan, &pairs, i))
     }).collect();
     if !classed {
-        ps.pairs.push(PairRow { img: 0, smp: 1, at: pair_at, table: true, over_column: 1, plain: true, compare: false });
+        ps.pairs.push(PairRow { img: 0, smp: 1, at: pair_at, table: true, over_column: 1, plain: true, compare: n == 0 });
         ps.sample_uses.push((0, 1, true, 1));
     }
     if gpu_image {
@@ -6518,7 +6524,15 @@ fn check_draw_image_table(n: usize, gpu_image: bool, gpu_sampler: bool, classed:
     assert_eq!(data[bind_at + tr::TABLE_ROW_LEN as usize] as usize, n);
     assert_eq!(over, if n > fixed { fixed_end + 1 } else { 0 });
     let columns = if classed { 1 } else { 3 };
-    assert_eq!(data.len(), fixed_end + 1 + columns * (n - fixed));
+    assert_eq!(data.len(), fixed_end + 1 + columns * n.saturating_sub(fixed));
+    if n == 0 {
+        assert_eq!(data[table_at], 0);
+        assert_eq!(data[pair_at], 0);
+        assert_eq!(data[pair_at + fixed], super::super::bindless::EMPTY_TABLE_COMPARE_SAMPLER[0]);
+        assert!(r.image_table_jobs.borrow().is_empty());
+        assert!(!r.take().iter().any(|line| line.starts_with("texture ")));
+        return;
+    }
     let image_index = |i| if i < fixed { table_at + i } else { over + i - fixed };
     let pair_index = |i| if i < fixed { pair_at + i } else { over + (n - fixed) + i - fixed };
     let jobs = r.image_table_jobs.borrow();
@@ -6578,6 +6592,12 @@ fn the_64_entry_draw_image_table_block_is_unchanged() {
     let _modes = crate::gpu::offer_modes::test_scope::without_device();
     check_draw_image_table(64, false, false, false);
     check_draw_image_table(64, true, false, false);
+}
+
+#[test]
+fn a_draw_with_an_empty_image_table_uploads_null_image_and_comparing_sampler_slots() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    check_draw_image_table(0, false, true, false);
 }
 
 /// The info word of a bound T# (`put_lod_info`): a counted T# (word 5 bit 25) with the feedback on gets bank, level count and view minimum LOD in

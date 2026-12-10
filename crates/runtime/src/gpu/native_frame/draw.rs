@@ -1927,6 +1927,9 @@ impl StageIo {
             count += 1;
             if g.kind == resolve::Kind::Sampler {
                 for p in self.pairs.iter().filter(|p| p.smp == g.res && p.plain) {
+                    if p.table && self.empty_image_table(p.img) {
+                        continue;
+                    }
                     count += if p.table {
                         self.table_extent_len(p.img)?.max(super::bindless::TABLE_FIXED)
                     } else {
@@ -2037,6 +2040,10 @@ impl StageIo {
         }
     }
 
+    fn empty_image_table(&self, res: usize) -> bool {
+        self.table(res).is_ok_and(|entries| entries.is_empty()) && !self.gpu_res.iter().any(|g| g.table && g.res == res)
+    }
+
     /// The T# a stage stores to: the resource must be one the stage's code writes.
     fn storage_texture(&self, res: usize) -> Result<[u32; 8], &'static str> {
         if !self.is_written(res) {
@@ -2110,7 +2117,8 @@ impl StageIo {
     /// images that need different mappings of one S# are the named refusal `sampler_border_fixed_layout`.
     fn uses_of(&self, smp: usize, _compare: bool, bindless: bool) -> Result<crate::gpu::native_pass::rres_sampler::SampleUses, &'static str> {
         let mut any = false;
-        let ok = self.sample_uses.iter().filter(|u| u.1 == smp).all(|&(img, _, plain, dim)| {
+        let uses = || self.sample_uses.iter().filter(|u| u.1 == smp && !self.empty_image_table(u.0));
+        let ok = uses().all(|&(img, _, plain, dim)| {
             any = true;
             plain && dim == 1 && matches!(self.resources.get(img), Some(Resolved::Image(t)) if (t.raw[3] >> 28) == 9)
         });
@@ -2118,8 +2126,8 @@ impl StageIo {
         // instruction whose MIMG dim is not 3D (2) on a resolved T# whose type is not 10 (3D), one T# or every entry of an image table.
         // The tables' entries are what the stage resolved (`sampled_with`); an unplaced instruction (`u32::MAX`) or an unresolved
         // image is no proof. Cost: one pass over the stage's sample uses per sampler, once per stage build of the draw.
-        let non_volume = self.sample_uses.iter().any(|u| u.1 == smp)
-            && self.sample_uses.iter().filter(|u| u.1 == smp).all(|&(img, _, _, dim)| {
+        let non_volume = uses().next().is_some()
+            && uses().all(|&(img, _, _, dim)| {
                 dim != u32::MAX && dim != 2 && match self.resources.get(img) {
                     Some(Resolved::Image(t)) => (t.raw[3] >> 28) != 10,
                     Some(Resolved::ImageTable(e)) => e.iter().flatten().next().is_some() && e.iter().flatten().all(|t| (t.raw[3] >> 28) != 10),
@@ -2157,7 +2165,7 @@ impl StageIo {
         // store's: `texture_force_degamma_no_srgb_pair`.) Cost: a bit test of the S#; for a force-degamma S#, one pass over its sample uses.
         let degamma_view = match self.resources.get(smp) {
             Some(Resolved::Sampler(s)) if crate::gpu::native_pass::rres_sampler::force_degamma(*s) => {
-                let mut imgs = self.sample_uses.iter().filter(|u| u.1 == smp).map(|u| u.0).peekable();
+                let mut imgs = uses().map(|u| u.0).peekable();
                 if imgs.peek().is_none() || !imgs.all(|i| self.image_uses_of(i).srgb_view()) {
                     return Err(super::images::name::TEXTURE_DEGAMMA_MIXED);
                 }
@@ -4980,6 +4988,16 @@ impl DrawLane {
             // an entry with no T# takes the unmapped sampler, its image being the null slot). One slot lookup per distinct mapping.
             if program.bindless {
                 for p in &io.pairs {
+                    if p.table && io.empty_image_table(p.img) {
+                        if p.compare {
+                            let words = super::bindless::EMPTY_TABLE_COMPARE_SAMPLER;
+                            let (_, sampler) = group.samplers.iter().find(|(k, _)| *k == ((words, Default::default()), true)).ok_or(refusal::BINDING_MISMATCH)?;
+                            let binding = bindless_binding_of(&program.bindless_slots, stage, p.smp, None).ok_or(refusal::STORE_BINDINGS_DIFFER)?;
+                            data[p.at + super::bindless::TABLE_FIXED] =
+                                self.dev.table_sampler_slot(binding, *sampler, super::bindless::Key::ssharp_perf(&words, true, None, None))?;
+                        }
+                        continue;
+                    }
                     let Ok(words) = io.sampler(p.smp) else { continue };
                     let uses = io.pair_uses(p)?;
                     for compare in [false, true] {
@@ -5058,6 +5076,9 @@ impl DrawLane {
                 if g.kind == resolve::Kind::Sampler {
                     let expect = program.bindless_slots.iter().find(|(s, r, _)| *s == stage && *r as usize == g.res).map(|b| b.2).ok_or(refusal::STORE_BINDINGS_DIFFER)?;
                     for p in io.pairs.iter().filter(|p| p.smp == g.res) {
+                        if p.table && io.empty_image_table(p.img) {
+                            continue;
+                        }
                         if p.compare {
                             return Err(refusal::BINDING_MISMATCH);
                         }
@@ -5659,6 +5680,14 @@ impl DrawLane {
             // The sampler objects of the stage's pair rows: one per (S#, border mapping) its images need, made once and shared.
             // A sampler the device reads gets no object here (the resolver writes its rows, below).
             for p in io.pairs.iter().filter(|_| bindless) {
+                if p.table && io.empty_image_table(p.img) {
+                    let key = ((super::bindless::EMPTY_TABLE_COMPARE_SAMPLER, Default::default()), true);
+                    if p.compare && !g.samplers.iter().any(|(k, _)| *k == key) {
+                        let sampler = cx.images.sampler_compare(&key.0.0, true, key.0.1)?;
+                        g.samplers.push((key, sampler));
+                    }
+                    continue;
+                }
                 let Ok(words) = io.sampler(p.smp) else { continue };
                 for (_, uses) in io.pair_uses(p)? {
                     for compare in [false, true] {
@@ -5680,6 +5709,9 @@ impl DrawLane {
         // VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_DEPTH_COMPARISON_BIT".
         for io in [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten() {
             for &(img, smp) in &io.compare_pairs {
+                if io.empty_image_table(img) {
+                    continue;
+                }
                 if !io.bindings.iter().any(|b| b.kind == BindingKind::CompareSampler(smp)) {
                     continue;
                 }

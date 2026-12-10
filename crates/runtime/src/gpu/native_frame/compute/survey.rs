@@ -330,18 +330,12 @@ impl SeamCompute {
                 }
                 ResKind::ImageTable => {
                     // The entries as the dispatch reads them: T#s from the table's base, each against the store's spec.
-                    let (tbase, bytes) = if res.dwords.len() == 2 {
-                        (u64::from(w[0]) | (u64::from(w[1]) << 32), res.proven_extent.map(u64::from))
-                    } else {
-                        let v = Vsharp::decode(&w);
-                        (v.base, super::table_vsharp_bytes(&v))
-                    };
-                    match super::table_entries(res.dwords.len() == 2, res.written, bytes) {
-                        Err(super::refusal::IMAGE_TABLE_EXTENT) if res.dwords.len() == 2 => {}
-                        Err(n) => out.push(Reason::own(n)),
-                        Ok(n) => {
+                    match super::prove_table_source(&guest, res, &user, code_base) {
+                        Err(e) => out.push(word_reason(&e, cx)),
+                        Ok(source) if matches!(source.addr, super::Addr::Known(_)) => {
+                            let tbase = source.base;
                             let uses = crate::gpu::native_frame::issue::seam::ImageUses { reach: super::dispatch_reach(fetches.get(i), plan, |p| guest.prov(p, &user, code_base).ok()), ..image_uses.get(i).copied().unwrap_or_default() };
-                            for k in 0..n {
+                            for k in 0..source.entries {
                                 let mut tw = [0u32; 8];
                                 let mut readable = true;
                                 for (j, dw) in tw.iter_mut().enumerate() {
@@ -367,6 +361,7 @@ impl SeamCompute {
                                 }
                             }
                         }
+                        Ok(_) => {}
                     }
                 }
             }

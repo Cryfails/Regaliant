@@ -525,6 +525,10 @@ impl Arena for LiveArena {
         self.win.window(r)
     }
 
+    fn image_table_bytes(&self, base: u64) -> Option<u64> {
+        self.host.mapped_buffer_end(base)?.checked_sub(base)
+    }
+
     fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
         if out.len() as u64 != r.len {
             return Err("arena_read_length");
@@ -616,6 +620,10 @@ impl Arena for QueueArena<'_> {
 
     fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
         self.inner.read(r, out)
+    }
+
+    fn image_table_bytes(&self, base: u64) -> Option<u64> {
+        self.inner.image_table_bytes(base)
     }
 
     fn save_hole(&self, r: GuestRange) -> Option<&str> {
@@ -2919,6 +2927,12 @@ impl ImageStore for LockedImages {
         self.shared.lock_images().0.note_float_module(handle)
     }
 
+    fn note_image_table_extents(&self, counts: super::compute::TableExtentCounts) {
+        if super::images::census_requested() {
+            self.shared.lock_images().0.note_image_table_extents(counts);
+        }
+    }
+
     fn note_arena_runs(&mut self, n: u32) {
         self.shared.lock_images().0.note_arena_runs(n)
     }
@@ -3499,6 +3513,9 @@ impl Host for GuardHost {
     }
     fn mapped(&self, a: u64, len: u64) -> bool {
         self.inner.mapped(a, len)
+    }
+    fn mapped_buffer_end(&self, a: u64) -> Option<u64> {
+        self.inner.mapped_buffer_end(a)
     }
     fn display(&self, index: i32) -> Option<FlipInfo> {
         self.inner.display(index)

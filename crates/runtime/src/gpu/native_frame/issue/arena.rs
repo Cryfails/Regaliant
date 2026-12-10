@@ -1369,6 +1369,16 @@ impl Arena for GpuArena {
         Ok(self.bufref(self.space.place_read(&*self.table, r)?, r.len))
     }
 
+    fn image_table_bytes(&self, base: u64) -> Option<u64> {
+        // Only the current frame's captured bytes, never the union of saved frames or the
+        // unused space in a Vulkan allocation.
+        if let Some((_, end)) = self.table.live.span_at(base) {
+            return Some(end - base);
+        }
+        let block = base & !(BLOCK_BYTES - 1);
+        self.space.written.span_at(base).map(|(_, end)| end.min(block + BLOCK_BYTES) - base)
+    }
+
     fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
         if out.len() as u64 != r.len {
             return Err("arena_read_length");

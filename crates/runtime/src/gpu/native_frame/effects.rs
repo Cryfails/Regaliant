@@ -94,6 +94,10 @@ pub trait Host: Send + Sync {
     }
     /// The range is mapped and readable.
     fn mapped(&self, a: u64, len: u64) -> bool;
+    /// The end of the game's mapping that can back a buffer at `a`, when this host has that record.
+    fn mapped_buffer_end(&self, _a: u64) -> Option<u64> {
+        None
+    }
     /// Whether a reader can get this range from the CPU view. Replay records a named hole on refusal.
     fn check_read(&self, _a: u64, _len: u64, _hole: &'static str) -> bool {
         true
@@ -347,6 +351,11 @@ impl Host for LiveHost {
 
     fn mapped(&self, a: u64, len: u64) -> bool {
         self.valid(a, len) && crate::mem::readable(a, len)
+    }
+
+    fn mapped_buffer_end(&self, a: u64) -> Option<u64> {
+        let (_, end) = crate::mem::vma_bounds(a)?;
+        self.mapped(a, end - a).then_some(end)
     }
 
     fn rd32(&self, a: u64) -> u32 {

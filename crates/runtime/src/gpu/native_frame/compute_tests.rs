@@ -1322,12 +1322,16 @@ fn cs_the_seven_readback_programs_hash_to_their_names_from_a_kept_code_file() {
 // -------------------------------------------------------------------------------------------
 
 mod seam_consumer {
+    use super::super::bindless::{TableExtent, TableLayout};
+    use super::super::guest::Guest;
     use super::super::issue::seam::fakes::{HoleList, OneRun};
     use super::super::issue::seam::{
         Arena, BufRef, Ctx, DispatchConsumer, GraphicsKey, GraphicsProgram, ImageStore, Io, Recorder, ShaderStore, Surface, Use, hole,
     };
     use super::*;
     use ash::vk::{self, Handle};
+    use crate::gpu::native_pass::rres_sampler::SampleUses;
+    use rdna::translate as tr;
     use rdna::translate::{ImageDim, NumClass, ResSpec};
     use crate::gpu::native_frame::lodfeed::name as refusal_name;
 
@@ -1431,13 +1435,26 @@ mod seam_consumer {
         unrun_stores: Vec<[u32; 8]>,
         /// The buffers the dispatch told the store it bound by an arena run (`ImageStore::note_arena_runs`).
         arena_runs: u32,
+        table_extents: std::cell::Cell<TableExtentCounts>,
         /// The compute launch rows the dispatches counted (`ImageStore::note_compute_launch`).
         launch_notes: Vec<&'static str>,
     }
 
     impl ImageStore for Imgs {
+        fn note_image_table_extents(&self, counts: TableExtentCounts) {
+            let mut total = self.table_extents.get();
+            total.merge(counts);
+            self.table_extents.set(total);
+        }
+
         fn note_arena_runs(&mut self, n: u32) {
             self.arena_runs += n;
+        }
+        fn sampler_compare(&mut self, words: &[u32; 4], compare: bool, uses: SampleUses) -> Result<vk::Sampler, &'static str> {
+            if compare && *words != super::super::bindless::EMPTY_TABLE_COMPARE_SAMPLER {
+                return Err("compare_sampler_unsupported");
+            }
+            self.sampler_used(words, uses)
         }
         fn texture(&mut self, _io: &mut Io<'_>, t: &[u32; 8], write: bool) -> Result<Surface, &'static str> {
             self.textures.push((*t, write));
@@ -2699,7 +2716,6 @@ mod seam_consumer {
     /// leave the entry unusable (None), as a T# with no Vulkan format always did.
     #[test]
     fn an_image_table_entry_in_a_format_the_native_map_offers_is_usable() {
-        use crate::gpu::native_frame::guest::Guest;
         use crate::gpu::native_frame::images::vkformat::made_up_device;
         let words = table_program();
         let insts = rdna::decode_program(&words).unwrap();
@@ -2715,7 +2731,8 @@ mod seam_consumer {
         let stale = crate::gpu::native_frame::issue::arena::RangeSet::default();
         let usable = |t: &Rig| -> Vec<bool> {
             let guest = Guest { arena: &t.arena, stale: &stale, unrun: None, blanket: false, log: None, sub: None, lax: None };
-            match read_table(&guest, res, &user, 0, false).unwrap_or_else(|e| panic!("{}", e.verdict)) {
+            let source = table_source(&guest, res, &user, 0, &mut TableExtentCounts::default()).unwrap();
+            match read_table(&guest, source, false).unwrap_or_else(|e| panic!("{}", e.verdict)) {
                 TableRead::Cpu(entries, _) => entries.iter().map(Option::is_some).collect(),
                 TableRead::Device(_) => panic!("read on the device"),
             }
@@ -2948,26 +2965,158 @@ mod seam_consumer {
         }
     }
 
-    /// The extent of a pointer table the analysis cannot bound is never guessed: the table is read over the translation's own table
-    /// length (`UNPROVEN_TABLE_ENTRIES`), an entry the CPU cannot prove is left at the null slot (a lane that takes it names itself to
-    /// the refusal ring, `image_table_entry`), and the dispatch runs. Without the refusal ring there is no way to name that lane, so
-    /// the dispatch is refused by the ring's name.
     #[test]
-    fn a_pointer_table_with_no_proven_extent_is_read_over_the_translations_length_and_needs_the_ring() {
+    fn a_dispatch_with_an_unknown_extent_refuses_before_recording_or_runs_tainted_with_an_empty_table() {
         let words = table_program()[2..].to_vec();
         let p = hash_of(&words);
         let array = rdna::translate::bindless_sampled_binding(0, NumClass::Float);
         let float2d = ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false };
         let rsrc2 = (8 << 1) | (1 << 7);
-        let mut t = bindless_rig(&words, p, rsrc2,
+        let make = || bindless_rig(&words, p, rsrc2,
             vec![buffer(0, false), CsBinding { res: 1, kind: BindKind::ImageTable, writes: false }, buffer(2, true)],
             vec![slot(0, 3, ResSpec::Global), slot(1, array, float2d), slot(2, 2, raw_buffer())], 3);
         let mut r = regs_for(MEM + 0x800, TABLE + 0x200);
         r.set(Space::Sh, REG_RSRC2, rsrc2);
-        t.ring = 0;
-        assert_eq!(t.dispatch(&direct_packet([2, 1, 1], 0), p, &r), Verdict::Skip(refusal::RING_UNAVAILABLE));
+        let d = direct_packet([2, 1, 1], 0);
+        let mut t = make();
+        t.ring = 0xA000_0000;
+        assert_eq!(t.dispatch(&d, p, &r), Verdict::Skip(refusal::IMAGE_TABLE_EXTENT));
+        assert_eq!(t.holes.0[0].name, refusal::IMAGE_TABLE_EXTENT);
+        assert!(t.rec.log.is_empty() && t.rec.cp_writes.is_empty());
+        {
+            let gpu = t.gpu.lock();
+            assert!(gpu.blocks.is_empty() && gpu.runs.is_empty());
+        }
+        assert_eq!(t.images.table_extents.get().rows().last(), Some(("image_table_extent_refused", 1)));
+
+        let mut t = make();
+        t.ring = 0xA000_0000;
+        t.unrun.run_all = true;
+        assert_eq!(t.dispatch(&d, p, &r), Verdict::Done, "{:?}", t.holes.0);
+        assert!(t.images.textures.is_empty());
+        assert_eq!(t.images.table_extents.get().rows().last(), Some(("image_table_extent_refused", 1)));
+        let reasons = &t.unrun.taint.cmds[&at().cmd()];
+        assert!(reasons.iter().any(|r| r.kind == refusal::IMAGE_TABLE_EXTENT));
+        assert!(reasons.iter().any(|r| r.kind == "stand_in:image_table_empty"));
+        let insts = rdna::decode_program(&words).unwrap();
+        let plan = rdna::analysis::analyze_opts(&insts, 8, 0, false);
+        let layout = TableLayout::of(&plan, &tr::sampler_pairs(&plan), 1);
+        let gpu = t.gpu.lock();
+        assert_eq!(gpu.runs.len(), 1);
+        assert_eq!(TableExtent::read(&gpu.blocks[0], layout.bind).len, 0);
+        assert!(gpu.resolved.is_empty());
+    }
+
+    #[test]
+    fn an_empty_dispatch_table_keeps_a_comparing_sampler_for_dref() {
+        let mut words = table_program()[2..].to_vec();
+        // RDNA2 MIMG image_sample_c_lz, with the S# in user SGPRs 0 to 3.
+        words[3] |= 0x2f << 18;
+        let p = hash_of(&words);
+        let insts = rdna::decode_program(&words).unwrap();
+        let plan = rdna::analysis::analyze_opts(&insts, 8, 0, false);
+        assert!(plan.inst_res.values().any(|&pair| pair == (1, Some(2))));
+        let array = tr::bindless_sampled_binding(0, NumClass::Float);
+        let float2d = ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false };
+        let rsrc2 = (8 << 1) | (1 << 7);
+        let sampler = ResSlot { unsupported: Some("compare_sampler"), ..slot(2, tr::BINDLESS_SAMPLERS, ResSpec::Sampler) };
+        let mut t = bindless_rig(&words, p, rsrc2,
+            vec![buffer(0, false), CsBinding { res: 1, kind: BindKind::ImageTable, writes: false },
+                CsBinding { res: 2, kind: BindKind::Sampler, writes: false }, buffer(3, true)],
+            vec![slot(0, 3, ResSpec::Global), slot(1, array, float2d), sampler, slot(3, 2, raw_buffer())], 3);
+        let mut r = regs_for(MEM + 0x800, TABLE + 0x200);
+        r.set(Space::Sh, REG_RSRC2, rsrc2);
+        t.unrun.run_all = true;
         t.ring = 0xA000_0000;
         assert_eq!(t.dispatch(&direct_packet([2, 1, 1], 0), p, &r), Verdict::Done, "{:?}", t.holes.0);
+        assert_eq!(t.images.samplers, [super::super::bindless::EMPTY_TABLE_COMPARE_SAMPLER]);
+        let gpu = t.gpu.lock();
+        let pairs = tr::sampler_pairs(&plan);
+        let plain = tr::pair_row_offset(&plan, &pairs, 0) as usize;
+        assert_eq!(gpu.blocks[0][plain], 0);
+        assert_ne!(gpu.blocks[0][plain + tr::IMAGE_TABLE_LEN as usize], 0);
+    }
+
+    #[test]
+    fn image_table_bounds_come_from_the_descriptor_arena_or_shader_and_count_by_route() {
+        struct Recorded<'a> {
+            memory: &'a OneRun,
+            extent: Option<u64>,
+            image: Option<u64>,
+        }
+        impl Arena for Recorded<'_> {
+            fn locate(&self, range: GuestRange) -> Result<BufRef, &'static str> {
+                self.memory.locate(range)
+            }
+            fn read(&self, range: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
+                self.memory.read(range, out)
+            }
+            fn save_hole(&self, _range: GuestRange) -> Option<&str> {
+                None
+            }
+            fn gpu_image_from(&self, _base: u64) -> Option<u64> {
+                self.image
+            }
+            fn image_table_bytes(&self, base: u64) -> Option<u64> {
+                assert_eq!(base, TABLE + 32, "the pointer bias belongs in the arena lookup");
+                self.extent
+            }
+        }
+        use rdna::analysis::{Prov, Ptr};
+        let insts = rdna::decode_program(&table_program()).unwrap();
+        let plan = rdna::analysis::analyze_opts(&insts, 8, 0, false);
+        let mut res = plan.resources[1].clone();
+        let reach = res.proven_extent;
+        assert_eq!(reach, Some(4 * 32));
+        let mut memory = memory(vec![]);
+        for k in 0..4 {
+            put(&mut memory.bytes, TABLE + 32 * (k + 1), &[0x1000 + k as u32, 56 << 20, 0, 9 << 28, 0, 0, 0, 0]);
+        }
+        let user = [TABLE as u32, (TABLE >> 32) as u32];
+        let ptr = Ptr::User(0);
+        res.dwords = vec![Prov::PtrLo(ptr.clone(), 32), Prov::PtrHi(ptr, 32)];
+        let mut counts = TableExtentCounts::default();
+        let mut check = |res: &rdna::analysis::Resource, extent, image, expected| {
+            let arena = Recorded { memory: &memory, extent, image };
+            let stale = Default::default();
+            let guest = Guest { arena: &arena, stale: &stale, unrun: None, blanket: false, log: None, sub: None, lax: None };
+            let source = table_source(&guest, res, &user, 0, &mut counts);
+            let Some(n) = expected else {
+                assert_eq!(source.err().unwrap().verdict, refusal::IMAGE_TABLE_EXTENT);
+                return;
+            };
+            let source = source.unwrap();
+            assert_eq!(source.entries, n);
+            let TableRead::Cpu(entries, failed) = read_table(&guest, source, true).unwrap() else { panic!("CPU table expected") };
+            assert!(failed.is_empty());
+            assert_eq!(entries.into_iter().map(|e| e.unwrap().raw[0]).collect::<Vec<_>>(), (0x1000..0x1000 + n as u32).collect::<Vec<_>>());
+        };
+        check(&res, None, None, Some(4));
+        check(&res, Some(8 * 32), None, Some(4)); // Shader reach saves four reads.
+        check(&res, Some(2 * 32 + 31), None, Some(2)); // Only complete records in the arena.
+        res.proven_extent = None;
+        check(&res, Some(3 * 32), None, Some(3));
+        check(&res, Some(3 * 32), Some(TABLE + 2 * 32), Some(1)); // The next image's bytes are not table data.
+        check(&res, None, None, None);
+        res.proven_extent = reach;
+        let base = TABLE + 32;
+        for oob in 0..4 {
+            // A V# gives two records or 64 bytes, depending on its record encoding.
+            let (stride, records) = if oob < 2 { (32, 2) } else { (0, 64) };
+            res.dwords = [base as u32, (base >> 32) as u32 | (stride << 16), records, oob << 28].map(Prov::Const).to_vec();
+            check(&res, Some(32), None, Some(2)); // Explicit extent takes precedence over both inferred bounds.
+        }
+        let rows = [
+            ("image_table_extent_descriptor", 4), ("image_table_extent_arena", 3),
+            ("image_table_extent_shader", 2), ("image_table_extent_refused", 1),
+        ];
+        assert_eq!(counts.rows().collect::<Vec<_>>(), rows);
+        super::super::images::census_counts_on();
+        let images = super::super::images::NativeImages::new();
+        images.note_image_table_extents(counts);
+        images.note_image_table_extents(counts);
+        let written: Vec<_> = images.census_names().into_iter().filter(|(name, _)| name.starts_with("image_table_extent_")).collect();
+        assert_eq!(written, rows.map(|(name, n)| (name, 2 * n)));
     }
 
     /// The count of a table: a V#'s bytes or the length the analysis proves, up to the entries a command's block holds (`IMAGE_TABLE_MAX`;

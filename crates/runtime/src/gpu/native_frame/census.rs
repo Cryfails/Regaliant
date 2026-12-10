@@ -18,6 +18,7 @@
 
 use super::detile::{NativeLayout, SurfaceDesc};
 use super::effects::{FlipInfo, Host, LabelBook};
+use super::issue::arena::RangeSet;
 use super::file_host::{FileHost, Save};
 use super::reader::{CommandCtx, CommandHook, Reader};
 use super::regs::Regs;
@@ -46,6 +47,10 @@ pub(super) const MAGIC: u32 = 0x3433_3231;
 
 /// Maps the frame's blocks into the guest range and fills them. Returns (blocks, bytes, problems).
 pub fn map_frame(save: &Save, frame: usize) -> Result<(u64, u64, Vec<String>), String> {
+    map_frame_blocks(save, frame, None)
+}
+
+pub(super) fn map_frame_blocks(save: &Save, frame: usize, mut recorded: Option<&mut RangeSet>) -> Result<(u64, u64, Vec<String>), String> {
     crate::mem::reserve_guest_range().map_err(|e| format!("guest range: {e}"))?;
     crate::hle::kernel::time::init();
     let list = save.frame_blocks(frame)?;
@@ -81,6 +86,9 @@ pub fn map_frame(save: &Save, frame: usize) -> Result<(u64, u64, Vec<String>), S
         }
         for (a, data) in parts {
             unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), a as *mut u8, data.len()) };
+            if let Some(recorded) = recorded.as_deref_mut() {
+                recorded.add(a, a + data.len() as u64);
+            }
             n += 1;
             bytes += data.len() as u64;
         }
@@ -195,6 +203,35 @@ impl Arena for MappedBlocks {
     }
     fn save_hole(&self, _r: super::compute::GuestRange) -> Option<&str> {
         None
+    }
+}
+
+/// Store capture uses the saved byte ranges, independent of the granularity of the host mappings.
+#[derive(Default)]
+pub(super) struct CapturedBlocks {
+    pub(super) recorded: RangeSet,
+    pub(super) gpu_hole_bases: Vec<u64>,
+}
+
+impl Arena for CapturedBlocks {
+    fn locate(&self, r: super::compute::GuestRange) -> Result<BufRef, &'static str> {
+        MappedBlocks.locate(r)
+    }
+
+    fn image_table_bytes(&self, base: u64) -> Option<u64> {
+        self.recorded.span_at(base).map(|(_, end)| end - base)
+    }
+
+    fn gpu_image_from(&self, base: u64) -> Option<u64> {
+        self.gpu_hole_bases.get(self.gpu_hole_bases.partition_point(|&a| a < base)).copied()
+    }
+
+    fn read(&self, r: super::compute::GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
+        MappedBlocks.read(r, out)
+    }
+
+    fn save_hole(&self, r: super::compute::GuestRange) -> Option<&str> {
+        MappedBlocks.save_hole(r)
     }
 }
 

@@ -611,7 +611,7 @@ pub mod refusal {
     pub const POINTER_HIGH_BITS: &str = "pointer_bits_63_48_undefined";
     /// A descriptor or scalar-load word lies in guest memory the save does not prove (the hole's name is the save kind).
     pub const DESC_NOT_PROVEN: &str = "desc_not_proven";
-    /// An image table's length is not proven: a V# with no range check, or a pointer the analysis saw no entry loaded through.
+    /// No descriptor, arena buffer range or shader offset proves how many image table entries may be read.
     pub const IMAGE_TABLE_EXTENT: &str = "image_table_extent_unknown";
     /// A V# table with no range check (OOB_SELECT 2): its record count bounds nothing.
     pub const IMAGE_TABLE_UNCHECKED: &str = "image_table_extent_unknown:v_sharp_unchecked";
@@ -704,11 +704,6 @@ pub fn table_entries(ptr_form: bool, written: bool, bytes: Option<u64>) -> Resul
         n => Ok(n),
     }
 }
-
-/// The entries a table of a pointer whose length no code proves is resolved over: the translation's own table length. The table's
-/// real end is not known, so an entry the CPU cannot prove (a word the save does not hold, one a skipped command may have written)
-/// is left at the null slot and a lane that selects it appends `image_table_entry` to the ring: nothing past the real end is a guess.
-pub const UNPROVEN_TABLE_ENTRIES: u64 = tr::IMAGE_TABLE_LEN as u64;
 
 /// The detail of a refusal name that has none.
 pub const NO_DETAIL: u32 = u32::MAX;
@@ -1982,6 +1977,56 @@ pub(super) enum TableRead {
     Device(Vec<[Src; 8]>),
 }
 
+#[derive(Clone, Copy)]
+enum TableProof {
+    Descriptor,
+    Arena,
+    Shader,
+}
+
+/// Replay census of the bounds used by draws and dispatches and of tables refused for lack of one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TableExtentCounts([u64; 4]);
+
+impl TableExtentCounts {
+    const NAMES: [&'static str; 4] = [
+        "image_table_extent_descriptor",
+        "image_table_extent_arena",
+        "image_table_extent_shader",
+        "image_table_extent_refused",
+    ];
+
+    fn note(&mut self, result: &Result<TableSource, Why>) {
+        match result {
+            Ok(source) => self.0[source.proof as usize] += 1,
+            Err(why) if why.verdict == refusal::IMAGE_TABLE_EXTENT => self.0[3] += 1,
+            Err(_) => {}
+        }
+    }
+
+    pub(super) fn merge(&mut self, counts: Self) {
+        for (dst, src) in self.0.iter_mut().zip(counts.0) {
+            *dst += src;
+        }
+    }
+
+    pub(super) fn rows(self) -> impl Iterator<Item = (&'static str, u64)> {
+        Self::NAMES.into_iter().zip(self.0)
+    }
+}
+
+pub(super) fn empty_image_table(addr: u64) -> super::issue::taint::StandIn {
+    super::issue::taint::StandIn { name: "image_table_empty", hole: refusal::IMAGE_TABLE_EXTENT, addr }
+}
+
+pub(super) struct TableSource {
+    addr: Addr,
+    bias: u64,
+    proof: TableProof,
+    pub(super) base: u64,
+    pub(super) entries: u64,
+}
+
 /// The bytes an image table through V# `v` holds. A V# that checks its range says them (`Vsharp::byte_size`); one that does not
 /// (OOB_SELECT 1 and 2, RDNA2 ISA 8.1, Table 35) states `NumRecords`, and the table is read over the bytes it states: an entry past them
 /// is the null slot, and a lane that selects it names itself to the refusal ring (`image_table_entry`), so no entry past the stated
@@ -1996,34 +2041,76 @@ pub(super) fn table_vsharp_bytes(v: &Vsharp) -> Option<u64> {
 /// words read, it has a base and a format the device has (the old table's, or the native map's where the device offers it: `vkformat::resolve`), a dimension, and the dimension of the first usable entry. A word the
 /// save does not prove refuses the dispatch (as every descriptor word does); any other unreadable word is an unusable entry,
 /// with its own name in the second part (`strict`: every word error refuses, as a draw's stage decode does). A V# a shader wrote has no range the CPU can check: `image_table_unchecked`.
-pub(super) fn read_table(guest: &Guest<'_>, res: &rdna::analysis::Resource, user: &[u32], code_base: u64, strict: bool) -> Result<TableRead, Why> {
+pub(super) fn table_source(
+    guest: &Guest<'_>, res: &rdna::analysis::Resource, user: &[u32], code_base: u64, counts: &mut TableExtentCounts,
+) -> Result<TableSource, Why> {
+    let result = prove_table_source(guest, res, user, code_base);
+    counts.note(&result);
+    result
+}
+
+fn prove_table_source(guest: &Guest<'_>, res: &rdna::analysis::Resource, user: &[u32], code_base: u64) -> Result<TableSource, Why> {
     let ptr_form = res.dwords.len() == 2;
-    let (addr, bias, bytes) = if ptr_form {
+    let lax_before = guest.lax.map(|l| l.borrow().len());
+    let (addr, bias, descriptor_bytes) = if ptr_form {
         let (addr, bias) = guest.pair_addr(&res.dwords, user, code_base)?;
-        (addr, u64::from(bias), res.proven_extent.map(u64::from))
+        (addr, u64::from(bias), None)
     } else {
         let mut w = [0u32; 8];
         for (k, p) in res.dwords.iter().take(8).enumerate() {
             match guest.chain_prov(p, user, code_base)? {
                 Val::Known(v) => w[k] = v,
-                Val::Gpu(c) => return Err(Why::at(refusal::IMAGE_TABLE_UNCHECKED, c.base)),
+                Val::Gpu(c) => {
+                    let name = if res.written { refusal::DESC_GPU_WRITTEN_TABLE_STORE } else { refusal::IMAGE_TABLE_EXTENT };
+                    return Err(Why::at(name, c.base));
+                }
             }
         }
         let v = Vsharp::decode(&w);
         (Addr::Known(v.base), 0, table_vsharp_bytes(&v))
     };
-    let first_addr = match &addr {
+    let base = match &addr {
         Addr::Known(a) => *a + bias,
         Addr::Gpu(c) => c.base,
     };
-    // (A pointer table no code bounds is read leniently: see `UNPROVEN_TABLE_ENTRIES`.)
-    let (n, lenient) = match table_entries(ptr_form, res.written, bytes) {
-        Ok(n) => (n, false),
-        Err(refusal::IMAGE_TABLE_EXTENT) => (UNPROVEN_TABLE_ENTRIES, true),
-        Err(name) => return Err(Why::at(name, first_addr)),
+    if res.written {
+        let name = if matches!(addr, Addr::Gpu(_)) { refusal::DESC_GPU_WRITTEN_TABLE_STORE } else { refusal::IMAGE_TABLE_WRITTEN };
+        return Err(Why::at(name, base));
+    }
+    if lax_before != guest.lax.map(|l| l.borrow().len()) {
+        return Err(Why::at(refusal::IMAGE_TABLE_EXTENT, base));
+    }
+    // RDNA2 ISA §8.1.8 describes the V# record count and stride. A scalar pointer
+    // (S_LOAD_DWORDX8, §12.6) carries an address and no count.
+    let (bytes, proof) = if let Some(bytes) = descriptor_bytes {
+        (bytes, TableProof::Descriptor)
+    } else {
+        let arena = if matches!(addr, Addr::Known(_)) {
+            guest.arena.image_table_bytes(base).map(|bytes| {
+                // In a save the arena can hold stale bytes from a GPU image at the next base.
+                guest.arena.gpu_image_from(base).map_or(bytes, |end| bytes.min(end - base))
+            })
+        } else {
+            None
+        };
+        // An arena record bounds the readable bytes, not the shader's reach. A tighter
+        // shader bound avoids reading and binding any records this load cannot select.
+        let shader = res.proven_extent.map(u64::from);
+        match (arena, shader) {
+            (Some(limit), Some(reach)) if reach < limit => (reach, TableProof::Shader),
+            (Some(limit), _) => (limit, TableProof::Arena),
+            (None, Some(reach)) => (reach, TableProof::Shader),
+            (None, None) => return Err(Why::at(refusal::IMAGE_TABLE_EXTENT, base)),
+        }
     };
+    let entries = table_entries(ptr_form, false, Some(bytes)).map_err(|name| Why::at(name, base))?;
+    Ok(TableSource { addr, bias, proof, base, entries })
+}
+
+pub(super) fn read_table(guest: &Guest<'_>, source: TableSource, strict: bool) -> Result<TableRead, Why> {
+    let TableSource { addr, bias, base, entries: n, .. } = source;
     // The device's own limits for a table of this many entries (`nonuniform_indexing_missing`, `table_over_update_after_bind_limit`).
-    super::bindless::table_gate(n).map_err(|name| Why::at(name, first_addr))?;
+    super::bindless::table_gate(n).map_err(|name| Why::at(name, base))?;
     let on_device = match &addr {
         Addr::Gpu(_) => true,
         Addr::Known(a) => guest.gpu_written(*a + bias, 32 * n),
@@ -2062,7 +2149,7 @@ pub(super) fn read_table(guest: &Guest<'_>, res: &rdna::analysis::Resource, user
         for (j, dw) in d.iter_mut().enumerate() {
             match guest.word(a + 4 * j as u64) {
                 Ok(v) => *dw = v,
-                Err(e) if !lenient && (strict || e.verdict == refusal::DESC_NOT_PROVEN) => return Err(e),
+                Err(e) if strict || e.verdict == refusal::DESC_NOT_PROVEN => return Err(e),
                 Err(e) => {
                     why = Some(e.verdict);
                     break;
@@ -2558,9 +2645,23 @@ impl SeamCompute {
         let lax = unrun.is_some_and(|u| u.run_all()).then_some(&self.lax);
         let guest = Guest { arena, stale: &self.stale, unrun, blanket: true, log: None, sub: arena.submission(at.queue, at.submit), lax };
         let mut addresses = false;
-        let specs = plan.resources.iter().map(|res| {
+        let specs = plan.resources.iter().enumerate().map(|(i, res)| {
             if !matches!(res.kind, ResKind::Buffer | ResKind::Image | ResKind::ImageTable) {
                 return Ok(None);
+            }
+            if res.kind == ResKind::ImageTable {
+                let source = match prove_table_source(&guest, res, &user, code_base) {
+                    Ok(source) => source,
+                    Err(e) if lax.is_some() && e.verdict == refusal::IMAGE_TABLE_EXTENT => {
+                        // The capture stores this same instruction-defined form for an empty table.
+                        return analysed.mimg.get(&i).map(super::stagedecode::table_form).transpose().map_err(Why::new);
+                    }
+                    Err(e) => return Err(e),
+                };
+                return Ok(match read_table(&guest, source, false)? {
+                    TableRead::Cpu(entries, _) => table_spec(&entries),
+                    TableRead::Device(_) => None,
+                });
             }
             let mut w = [0u32; 8];
             let mut gpu = false;
@@ -2574,13 +2675,6 @@ impl SeamCompute {
                 // A descriptor a shader of the frame wrote: its spec is the stored variant's, never decoded here.
                 addresses |= res.kind == ResKind::Buffer;
                 return Ok(None);
-            }
-            if res.kind == ResKind::ImageTable {
-                // The view kind of the table's first usable entry, as the store records it (a table a shader wrote: the stored variant's).
-                return Ok(match read_table(&guest, res, &user, code_base, false)? {
-                    TableRead::Cpu(entries, _) => table_spec(&entries),
-                    TableRead::Device(_) => None,
-                });
             }
             if res.kind == ResKind::Buffer {
                 return Ok(Some(buffer_spec(res.formatted, &Vsharp::decode(&w))));
@@ -2651,7 +2745,12 @@ impl SeamCompute {
                 }
                 Err(refusal::STORE_SPEC_AMBIGUOUS) => {
                     // A descriptor a shader of the frame wrote has no spec here (`None`): it is checked on the device against the stored one.
-                    let (specs, addresses) = self.dispatch_specs(cx.io.arena, cx.unrun.book(), at, regs, program)?;
+                    let (specs, addresses) = self.dispatch_specs(cx.io.arena, cx.unrun.book(), at, regs, program).map_err(|e| {
+                        if e.verdict == refusal::IMAGE_TABLE_EXTENT {
+                            cx.images.note_image_table_extents(TableExtentCounts([0, 0, 0, 1]));
+                        }
+                        e
+                    })?;
                     match cx.shaders.compute_for(&id, &specs, addresses) {
                         Ok(p) => (p, Some((specs, addresses))),
                         Err(n) => match run_all.then(|| cx.shaders.lax_compute(&id, Some(&specs[..]))).flatten() {
@@ -2811,13 +2910,7 @@ impl SeamCompute {
         let pairs = if bindless { tr::sampler_pairs(plan) } else { Vec::new() };
         // The LOD feedback (`lodfeed`): a program stored with it counts the explicit-LOD samples of the counted T# it reads, into the frame's
         // feedback buffer; one stored without it is named for each counted T# (`FORM_NOT_FIXED`). Nothing more for a program of neither.
-        let lod_feed = if prog.object.lod_stats && bindless { Some(self.gpu.lod_feed()) } else { None };
-        let lod = super::lodfeed::ComputeLod::of(lod_feed.is_some(), lod_feed.map_or(0, |f| f.0), lod_feed.is_some_and(|f| f.1), at.queue == crate::gpu::GFX);
-        let lod_at = self.gpu.lod_point();
         let has_table = plan.resources.iter().any(|r| r.kind == ResKind::ImageTable);
-        if has_table && (!bindless || cx.ring == 0) {
-            return Err(Why::new(if bindless { refusal::RING_UNAVAILABLE } else { refusal::IMAGE_TABLE }));
-        }
         let slots = match (&stand_in, &specs) {
             (Some((l, _)), _) => Ok(l.slots.clone()),
             (None, Some((s, addresses))) => self.slots.slots_for(&id, s, *addresses),
@@ -2837,6 +2930,35 @@ impl SeamCompute {
         let user: Vec<u32> = (0..user_sgprs).map(|i| regs.get(Space::Sh, REG_USER_DATA + i)).collect();
         let lax = run_all.then_some(&self.lax);
         let guest = Guest { arena: cx.io.arena, stale: &self.stale, unrun: cx.unrun.book(), blanket: true, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax };
+
+        // Prove all table bounds before placing its bindings or recording the dispatch.
+        let mut table_sources = Vec::new();
+        let mut empty_tables = Vec::new();
+        if has_table {
+            let mut counts = TableExtentCounts::default();
+            for (i, res) in plan.resources.iter().enumerate().filter(|(_, r)| r.kind == ResKind::ImageTable) {
+                match table_source(&guest, res, &user, code_base, &mut counts) {
+                    Ok(source) => table_sources.push(Some(source)),
+                    Err(e) if run_all && e.verdict == refusal::IMAGE_TABLE_EXTENT => {
+                        table_sources.push(None);
+                        empty_tables.push((i, empty_image_table(e.addr.unwrap_or(at.packet))));
+                    }
+                    Err(e) => {
+                        cx.images.note_image_table_extents(counts);
+                        return Err(e);
+                    }
+                }
+            }
+            cx.images.note_image_table_extents(counts);
+            if !bindless || cx.ring == 0 {
+                return Err(Why::new(if bindless { refusal::RING_UNAVAILABLE } else { refusal::IMAGE_TABLE }));
+            }
+        }
+        let mut table_sources = table_sources.into_iter();
+        let empty_table = |img| empty_tables.iter().any(|(res, _)| *res == img);
+        let lod_feed = if prog.object.lod_stats && bindless { Some(self.gpu.lod_feed()) } else { None };
+        let lod = super::lodfeed::ComputeLod::of(lod_feed.is_some(), lod_feed.map_or(0, |f| f.0), lod_feed.is_some_and(|f| f.1), at.queue == crate::gpu::GFX);
+        let lod_at = self.gpu.lod_point();
 
         // The SGPR block: user data, scalar loads the CPU resolves, resource info, the program's address.
         let feed_slot = lod.translated.then(|| *analysed.lod_feed_slot.get_or_init(|| super::lodfeed::FeedSlot::at(tr::lod_feed_offset(plan))));
@@ -2918,16 +3040,24 @@ impl SeamCompute {
             if let Some(n) = compare::unsupported(&slots, i, &analysed.compare_pairs) {
                 return Err(Why::named(refusal::BINDING_UNSUPPORTED, n, at.packet));
             }
+            if res.kind == ResKind::Sampler && !empty_tables.is_empty() && pairs.iter().any(|&(img, smp)| smp == i && empty_table(img))
+                && !plan.inst_res.values().any(|&(img, smp)| smp == Some(i) && !empty_table(img))
+            {
+                // Only empty table pairs read this sampler. The null rows below take care of them.
+                continue;
+            }
             let mut w = [0u32; 8];
             let mut gpu_words: Vec<Src> = Vec::new();
             let mut any_gpu = false;
-            for (k, p) in res.dwords.iter().take(8).enumerate() {
-                let v = guest.chain_prov(p, &user, code_base)?;
-                if let Val::Known(x) = v {
-                    w[k] = x;
+            if res.kind != ResKind::ImageTable {
+                for (k, p) in res.dwords.iter().take(8).enumerate() {
+                    let v = guest.chain_prov(p, &user, code_base)?;
+                    if let Val::Known(x) = v {
+                        w[k] = x;
+                    }
+                    any_gpu |= matches!(v, Val::Gpu(_));
+                    gpu_words.push(v.src());
                 }
-                any_gpu |= matches!(v, Val::Gpu(_));
-                gpu_words.push(v.src());
             }
             #[cfg(feature = "live5-timing")]
             super::live5time::mark(super::live5time::Part::DResRest);
@@ -2941,21 +3071,20 @@ impl SeamCompute {
                     return Err(Why::at(refusal::DESC_GPU_GLOBAL_POINTER, first));
                 }
                 // The resolver looks an S# up for the plain use; its comparing form has no job (`compare.rs`).
-                if let Some(n) = compare::gpu_refusal(&slots, i) {
-                    return Err(Why::named(refusal::BINDING_UNSUPPORTED, n, first));
+                if empty_tables.is_empty() || analysed.compare_pairs.iter().any(|&(img, smp)| smp == i && !empty_table(img)) {
+                    if let Some(n) = compare::gpu_refusal(&slots, i) {
+                        return Err(Why::named(refusal::BINDING_UNSUPPORTED, n, first));
+                    }
                 }
                 // A formatted access through it: the card's unit needs the format on the CPU, and the device-resolved V# has none.
                 if res.formatted {
                     return Err(Why::at(refusal::DESC_GPU_FORMATTED_BUFFER_WRITTEN, first));
                 }
-                if res.written && res.kind == ResKind::ImageTable {
-                    return Err(Why::at(refusal::DESC_GPU_WRITTEN_TABLE_STORE, first));
-                }
                 device_ranged |= res.written;
                 {
                     let form = analysed.lod_forms.get(i).copied().unwrap_or_default();
                     match res.kind {
-                        ResKind::Image | ResKind::ImageTable => super::lodfeed::compute_gpu_resolved(false, &form, &lod, &mut |why| self.gpu.lod_note(why, lod_at)),
+                        ResKind::Image => super::lodfeed::compute_gpu_resolved(false, &form, &lod, &mut |why| self.gpu.lod_note(why, lod_at)),
                         ResKind::Sampler => super::lodfeed::compute_gpu_resolved(true, &form, &lod, &mut |why| self.gpu.lod_note(why, lod_at)),
                         _ => {}
                     }
@@ -2985,6 +3114,9 @@ impl SeamCompute {
                         // each entry), and an image whose T# the device reads gives none (`sampler_border_map_gpu_resolved`).
                         if res.kind == ResKind::Sampler && bindless {
                             for (pk, &(img, _)) in pairs.iter().enumerate().filter(|(_, p)| p.1 == i) {
+                                if empty_table(img) {
+                                    continue;
+                                }
                                 gpu_pair_jobs.push((jobs.len(), i, img, pk));
                                 jobs.push(Job::sampler(gpu_words.clone(), tr::pair_row_offset(plan, &pairs, pk), slot.binding));
                             }
@@ -2998,22 +3130,7 @@ impl SeamCompute {
                             _ => Job::sampler(gpu_words, out, slot.binding),
                         });
                     }
-                    // A table whose own address or length words a shader wrote: its entries are resolved over the count the
-                    // analysis proves (`read_table`: a V# a shader wrote has no length the CPU can check).
-                    ResKind::ImageTable => {
-                        if !bindless {
-                            return Err(Why::at(super::resolve::refusal::NOT_BINDLESS, first));
-                        }
-                        match read_table(&guest, res, &user, code_base, false)? {
-                            TableRead::Device(entries) => {
-                                let layout = TableLayout::of(plan, &pairs, i);
-                                let extent = layout.reserve(&mut block, entries.len());
-                                jobs.extend(table_jobs(layout.entries(extent), slot.binding, slot.spec, entries));
-                            }
-                            TableRead::Cpu(..) => return Err(Why::at(super::resolve::refusal::REFUSED, first)),
-                        }
-                    }
-                    ResKind::Global => unreachable!("refused above"),
+                    ResKind::Global | ResKind::ImageTable => unreachable!("handled separately"),
                 }
                 continue;
             }
@@ -3309,7 +3426,14 @@ impl SeamCompute {
                     let layout = TableLayout::of(plan, &pairs, i);
                     // The entries of the table, each a view of the table's one kind (the stored program's spec) or the null
                     // slot with its reason: the shader's own refusal names an entry only when a lane selects it.
-                    let (read, unread) = match read_table(&guest, res, &user, code_base, false)? {
+                    let source = table_sources.next().expect("one source per image table");
+                    let read = match source {
+                        Some(source) => read_table(&guest, source, false)?,
+                        // Run-all exposes a zero-length table. The translated bounds check sends
+                        // every access to the existing null descriptor without reading guest T#s.
+                        None => TableRead::Cpu(Vec::new(), Vec::new()),
+                    };
+                    let (read, unread) = match read {
                         TableRead::Cpu(read, unread) => (read, unread),
                         // A table a shader of the frame wrote words of: each entry is resolved on the device.
                         TableRead::Device(entries) => {
@@ -3388,6 +3512,27 @@ impl SeamCompute {
         let mut pair_samplers: Vec<(u32, vk::Sampler, Key)> = Vec::new();
         let mut pair_fills: Vec<(usize, usize)> = Vec::new();
         {
+            if !empty_tables.is_empty() {
+                let mut null_compare = None;
+                for (pk, &(img, smp)) in pairs.iter().enumerate() {
+                    if !empty_table(img) || !analysed.compare_pairs.contains(&(img, smp)) || !compare::has_compare_row(&slots, smp) {
+                        continue;
+                    }
+                    let slot = match null_compare {
+                        Some(slot) => slot,
+                        None => {
+                            let words = super::bindless::EMPTY_TABLE_COMPARE_SAMPLER;
+                            let sampler = cx.images.sampler_compare(&words, true, SampleUses::default()).map_err(Why::new)?;
+                            let slot = pair_samplers.len();
+                            pair_samplers.push((tr::BINDLESS_SAMPLERS, sampler, Key::ssharp_perf(&words, true, None, None)));
+                            null_compare = Some(slot);
+                            slot
+                        }
+                    };
+                    let row = tr::pair_row_offset(plan, &pairs, pk) as usize + compare::pair_row_shift(true, true);
+                    pair_fills.push((row, slot));
+                }
+            }
             let image_t = |bound: &[Bound], res: usize| bound.iter().find_map(|b| match b {
                 Bound::Image { res: r, words, .. } if *r == res => Some(*words),
                 _ => None,
@@ -3435,7 +3580,12 @@ impl SeamCompute {
                 // words that read neither are not looked at (one `reads_uses` test); their sampler was made above, as before.
                 let reads = compare::reads_uses(words);
                 let paired = pairs.iter().any(|p| p.1 == res);
-                let base = if reads { compare::sampler_row_proof(plan, &bound, &srgb_res, res, words, paired, compare::sampler_uses(plan, &analysed.mimg, &bound, res, words)).map_err(named)? } else { SampleUses::default() };
+                let base = if reads {
+                    let uses = compare::sampler_uses(plan, &analysed.mimg, &bound, res, words, empty_table);
+                    compare::sampler_row_proof(plan, &bound, &srgb_res, res, words, paired, uses, empty_table).map_err(named)?
+                } else {
+                    SampleUses::default()
+                };
                 // The mapping an S# needs with a view: the named refusal for a custom border under a view that remaps it, and for a view
                 // whose T# the device reads when the S# border is opaque black or addresses with its border (the view's format is unknown).
                 let unresolved = |t: Option<[u32; 8]>| -> Result<Option<(u16, bool)>, Why> {
@@ -3495,6 +3645,9 @@ impl SeamCompute {
                 };
                 let perf_of = |t: Option<&[u32; 8]>| compare::perf_mod_of_use(words, t);
                 for (pk, &(img, _)) in pairs.iter().enumerate().filter(|(_, p)| p.1 == res) {
+                    if empty_table(img) {
+                        continue;
+                    }
                     // The comparing form's dwords of a pair are the second half of its row (`pair_block_offset`); a pair no depth-comparing
                     // sample uses has none to fill.
                     if compare && !analysed.compare_pairs.contains(&(img, res)) {
@@ -3551,6 +3704,9 @@ impl SeamCompute {
             return Err(Why::at(refusal::BINDING_UNFILLED, at.packet));
         }
         if run_all {
+            for (_, stand_in) in empty_tables {
+                cx.unrun.taint_stand_in(stand_in);
+            }
             // Words the guest read as the arena holds them, and every read of unproven data: the dispatch runs, tainted.
             let lax: Vec<(u64, &'static str)> = self.lax.borrow_mut().drain(..).collect();
             for (addr, kind) in lax {

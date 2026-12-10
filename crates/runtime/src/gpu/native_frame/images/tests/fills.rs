@@ -276,7 +276,11 @@ fn depth_maxmip_above_zero_is_target_view_unmodeled() {
     assert_eq!((one.format, one.width, one.height, one.sw_mode, one.layers), (vk::Format::D32_SFLOAT, 1920, 1080, 24, 1));
     // Every MAXMIP from 1 to 15 is refused, for every depth format (D16, D32, D32 with stencil), and no other bit of the word moves it.
     for (z, s) in [(0x183u32, 0u32), (0x181, 0), (0x183, 1)] {
-        set(&mut r, 0x28044, s);
+        // The planes are proven (`depthproof.rs`: a base is non-zero and on its swizzle block): a stencil plane (DB_STENCIL_INFO bit 0)
+        // is bound at its own base register (DB_STENCIL_WRITE_BASE) in its own mode (bits 8:4), 64 KiB aligned and 32 MiB past the
+        // depth plane, so the only fault the loop below has is MAXMIP.
+        set(&mut r, 0x28044, if s == 1 { s | (24 << 4) } else { s });
+        set(&mut r, 0x2804C, 0x10d2_9600 + 0x2_0000);
         for maxmip in 1..16u32 {
             set(&mut r, 0x28040, z | (maxmip << 16));
             assert_eq!(depth_target_spec(&r).unwrap_err(), name::TARGET_VIEW, "z {z:#x} stencil {s} maxmip {maxmip}");

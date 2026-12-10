@@ -27,6 +27,12 @@ pub fn family_for(slot: usize, main: u32, compute: Option<u32>) -> u32 {
     }
 }
 
+/// VkQueueFamilyProperties::queueFlags indicates the "capabilities of the queues in this queue family".
+/// Read the flags for the same family that owns the slot's command pools.
+pub fn graphics_for_slot(families: &[ash::vk::QueueFamilyProperties], slot: usize, main: u32, compute: Option<u32>) -> bool {
+    families.get(family_for(slot, main, compute) as usize).is_some_and(|family| family.queue_flags.contains(ash::vk::QueueFlags::GRAPHICS))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

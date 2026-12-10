@@ -476,13 +476,27 @@ pub trait Recorder {
     }
     /// The same for an image (the whole `aspect` of it); also moves it to the layout `u` needs.
     fn image_use(&mut self, image: vk::Image, aspect: vk::ImageAspectFlags, u: Use);
-    /// The depth image is now rendered under sample locations `locations` of `samples` fragments (`msaa::locations_to_set`; None: not under any): the
-    /// recorder gives them to the layout transitions of the image (VkSampleLocationsInfoEXT in the pNext of its image memory barriers, Vulkan
-    /// VK_EXT_sample_locations: for a depth image made with `SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT` the structure says "the set of sample locations an
-    /// image subresource has been last rendered with"), and a change of locations is a transition of the image from UNDEFINED with the new ones
-    /// (the contents were made under the old, as the game clears before it renders under new ones). Called before `image_use` of the image. Nothing by default
-    /// and never for a one-sample draw.
-    fn image_locations(&mut self, _image: vk::Image, _aspect: vk::ImageAspectFlags, _samples: u32, _locations: Option<(bool, [u8; 32])>) {}
+    /// Replay records on the main graphics/compute family. Live uses the recording slot's family.
+    fn graphics_queue(&self) -> bool { true }
+    /// Emit a transfer clear after the caller admits the queue and transitions the image.
+    /// VUID-vkCmdClearDepthStencilImage-commandBuffer-cmdpool: the pool "must support VK_QUEUE_GRAPHICS_BIT operations".
+    fn clear_depth_stencil_image(&mut self, cmd: vk::CommandBuffer, image: vk::Image, range: vk::ImageSubresourceRange, value: vk::ClearDepthStencilValue) {
+        unsafe { crate::gpu::vk::ctx().device.cmd_clear_depth_stencil_image(cmd, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[range]) };
+    }
+    /// Declare a transfer that will fully initialize the named aspects and subresources before any read.
+    fn image_initialize(&mut self, image: vk::Image, aspect: vk::ImageAspectFlags, _init: super::barrier::Initialize) {
+        self.image_use(image, aspect, Use::TransferDst);
+    }
+    fn depth_attachment_clear(&mut self, image: vk::Image, aspect: vk::ImageAspectFlags, u: Use) {
+        self.image_use(image, aspect, u);
+    }
+    fn depth_image_created(&mut self, _image: vk::Image, _range: super::barrier::Subresources, _compatible: bool, _initial: Option<super::barrier::Held>) {}
+    fn depth_image_initial(&self, _image: vk::Image) -> Option<super::barrier::Held> { None }
+    fn depth_copy_locations_offered(&self, _image: vk::Image, _caps: crate::gpu::native_pass::direct::device::Capabilities) -> bool { true }
+    fn depth_pattern_check(&self, _image: vk::Image, _range: super::barrier::Subresources, _pattern: super::barrier::Held, _evidence: super::barrier::ClearEvidence) -> Result<Option<f32>, &'static str> { Ok(None) }
+    fn depth_image_cleared(&mut self, _image: vk::Image, _init: super::barrier::Initialize, _depth: Option<f32>) {}
+    fn depth_image_rendered(&mut self, _image: vk::Image, _range: super::barrier::Subresources, _pattern: super::barrier::Held, _written: vk::ImageAspectFlags) {}
+    fn depth_image_copied(&mut self, _src: vk::Image, _dst: vk::Image, _range: super::barrier::Subresources) {}
     /// CP ops at their packet: WRITE_DATA and labels (words), COPY_DATA and DMA_DATA (copy), DMA fills (fill).
     fn cp_write(&mut self, dst: BufRef, words: &[u32]) -> Result<(), &'static str>;
     fn cp_copy(&mut self, src: BufRef, dst: BufRef) -> Result<(), &'static str>;
@@ -1571,9 +1585,13 @@ pub trait ImageStore {
     fn color_target(&mut self, io: &mut Io<'_>, regs: &Regs, slot: u32) -> Result<Surface, &'static str>;
     /// The depth (and stencil) target from the DB registers.
     fn depth_target(&mut self, io: &mut Io<'_>, regs: &Regs) -> Result<Surface, &'static str>;
-    /// The next `depth_target` is for a draw rendered under sample locations (`msaa::locations_to_set`): its multisampled depth image is one that can be
-    /// (`SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT`), made again once if it was made without. Nothing by default; never asked for a one-sample draw.
-    fn depth_locations(&mut self) {}
+    /// Read-only admission before binding any target of a multisampled draw.
+    fn depth_preflight(&self, _rec: &dyn Recorder, _regs: &Regs, _range: Subresources, _pattern: super::barrier::Held, _custom: bool, _caps: crate::gpu::native_pass::direct::device::Capabilities) -> Result<(), &'static str> { Ok(()) }
+    fn depth_target_draw(&mut self, io: &mut Io<'_>, regs: &Regs, _pattern: Option<(super::barrier::Held, bool)>, _defer: bool) -> Result<(Surface, Option<super::super::images::DepthClearJob>), &'static str> {
+        self.depth_target(io, regs).map(|surface| (surface, None))
+    }
+    fn claim_depth_clear(&mut self, _clear: &super::super::images::DepthClearJob) -> Result<super::super::targets::DepthLoad, &'static str> { Err("msaa_depth_clear_changed_before_recording") }
+    fn finish_depth_clear(&mut self, _clear: super::super::images::DepthClearJob) {}
     /// A sampler from the 4 S# dwords (the `rres_sampler.rs` decode); refusals by its names.
     fn sampler(&mut self, ssharp: &[u32; 4]) -> Result<vk::Sampler, &'static str>;
     /// A sampler for a draw that proved how every instruction uses it. The default ignores the proof.

@@ -269,6 +269,11 @@ impl NativeImages {
         // The surface whose memory the reader reads: the image of this base, or the depth image whose stencil plane it is.
         let image_base = self.canon(t.base);
         let src = self.surfaces.get(&image_base).map(|e| (Img::of(e), plane(e.format, image_base != t.base)));
+        if src.is_some_and(|(image, _)| image.samples > 1) {
+            // This path copies a rectangular plane through a buffer. Neither Vulkan buffer-copy
+            // command accepts multisampled images, and a partial plane has no replacement history.
+            return Err(name::IMAGE_MSAA_COPY);
+        }
         if !self.stand.side.contains_key(&key) {
             let plan = Plan {
                 base: t.base,

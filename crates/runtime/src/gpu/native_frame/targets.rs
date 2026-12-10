@@ -1010,8 +1010,16 @@ pub struct PassViews {
     /// (`decode_resolve`).
     pub resolves: Vec<Option<(vk::ImageView, vk::ResolveModeFlags)>>,
     pub depth: Option<(vk::ImageView, bool, bool)>,
+    pub depth_load: DepthLoad,
     /// How the depth and stencil attachment is held (the image is also sampled by the draws when it is not `Attachment`: `DescWrite::DepthRead`).
     pub depth_form: DepthForm,
+}
+
+/// A clear value is supplied independently for each aspect. Depth keeps the game's exact f32 bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct DepthLoad {
+    pub depth: Option<u32>,
+    pub stencil: Option<u32>,
 }
 
 /// How a rendering instance holds its depth and stencil attachment, by the planes the group samples of its own depth target.
@@ -1081,6 +1089,19 @@ pub fn attachment(view: Option<vk::ImageView>, layout: vk::ImageLayout) -> vk::R
             .store_op(vk::AttachmentStoreOp::STORE),
         None => vk::RenderingAttachmentInfo::default().image_view(vk::ImageView::null()),
     }
+}
+
+/// VkAttachmentLoadOp: LOAD preserves each plane, CLEAR writes its value over the render area.
+pub fn depth_attachments(view: vk::ImageView, layout: vk::ImageLayout, load: DepthLoad) -> [vk::RenderingAttachmentInfo<'static>; 2] {
+    let mut depth = attachment(Some(view), layout);
+    let mut stencil = depth;
+    if let Some(bits) = load.depth {
+        depth = depth.load_op(vk::AttachmentLoadOp::CLEAR).clear_value(vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: f32::from_bits(bits), stencil: 0 } });
+    }
+    if let Some(value) = load.stencil {
+        stencil = stencil.load_op(vk::AttachmentLoadOp::CLEAR).clear_value(vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: 0.0, stencil: value } });
+    }
+    [depth, stencil]
 }
 
 /// `attachment` of a colour attachment that is resolved into `resolve` when the instance ends, by `mode` (`msaa::resolve_mode`: AVERAGE for a non-integer
@@ -2806,6 +2827,24 @@ mod tests {
         }
         set(&mut r, 0x28EC0 + 4, (127 << 14) | 127);
         assert_eq!(decode_resolve(&r), Err(mr::RESOLVE_FORM));
+    }
+
+    #[test]
+    fn a_depth_clear_loads_live_stencil_and_each_plane_uses_its_game_value() {
+        use ash::vk::Handle as _;
+        let view = vk::ImageView::from_raw(7);
+        let layout = vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        let [d, s] = depth_attachments(view, layout, DepthLoad::default());
+        assert_eq!([d.load_op, s.load_op], [vk::AttachmentLoadOp::LOAD; 2]);
+        let [d, s] = depth_attachments(view, layout, DepthLoad { depth: Some(0.375_f32.to_bits()), stencil: None });
+        assert_eq!([d.load_op, s.load_op], [vk::AttachmentLoadOp::CLEAR, vk::AttachmentLoadOp::LOAD]);
+        assert_eq!(unsafe { d.clear_value.depth_stencil.depth }.to_bits(), 0.375_f32.to_bits());
+        let [d, s] = depth_attachments(view, layout, DepthLoad { depth: None, stencil: Some(0xab) });
+        assert_eq!([d.load_op, s.load_op], [vk::AttachmentLoadOp::LOAD, vk::AttachmentLoadOp::CLEAR]);
+        assert_eq!(unsafe { s.clear_value.depth_stencil.stencil }, 0xab);
+        assert_eq!([d.image_view, s.image_view], [view; 2]);
+        assert_eq!([d.image_layout, s.image_layout], [layout; 2]);
+        assert_eq!([d.store_op, s.store_op], [vk::AttachmentStoreOp::STORE; 2]);
     }
 
     #[test]

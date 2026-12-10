@@ -61,6 +61,10 @@ pub mod refusal {
     /// interfaces, SamplePosition; likewise SampleId), so only the full rate (`Raster::per_sample`) has a native form; an iteration count below the
     /// sample count stays this refusal.
     pub const PS_SAMPLE_RATE: &str = "ps_sample_rate_unmodeled";
+    /// A per-sample draw (`Raster::per_sample`: its pixel stage reads SampleId) on a device that does not report the core feature `sampleRateShading`
+    /// (Vulkan, VkPhysicalDeviceFeatures::sampleRateShading: "specifies whether Sample Shading and multisample interpolation are supported"; the SPIR-V
+    /// capability SampleRateShading, which SampleId needs, requires it): the stage cannot be made, so the draw is stopped by name before its shader is.
+    pub const PER_SAMPLE_SHADING_UNAVAILABLE: &str = "per_sample_shading_unavailable";
     /// A multisampled draw with more than one pixel of differing custom locations at 16 samples (a 2x2 grid is 64 locations; the deferred
     /// `ShaderState::SampleLocations` holds 32): refused by name, the 1x1 grid of 16 samples is a state.
     pub const LOCATIONS_GRID_16: &str = "msaa_locations_grid_16";
@@ -162,6 +166,45 @@ pub fn locations_to_set(samples: u32, locations: &Locations, standard_device: bo
         }
         Locations::Standard => None,
     }
+}
+
+/// Ordered sample locations used for depth history, including the Vulkan standard table.
+/// A standard pattern is used only after `validate_samples` has proved the device uses it or can set it explicitly.
+pub fn depth_pattern(samples: u32, locations: &Locations) -> Option<(u32, bool, [u8; 32])> {
+    locations_to_set(samples, locations, false).map(|(grid2, mut packed)| {
+        let per = samples as usize;
+        if !grid2 {
+            packed[per..].fill(0);
+        } else {
+            for pixel in packed.chunks_exact_mut(8) {
+                pixel[per..].fill(0);
+            }
+        }
+        (samples, grid2, packed)
+    })
+}
+
+/// VUID-vkCmdDraw-sampleLocationsEnable-07485/07486: each requested grid dimension "must evenly divide"
+/// the per-count grid dimension. VkPhysicalDeviceSampleLocationsPropertiesEXT reports the coordinate range
+/// and subpixel precision. The input coordinates are exact multiples of 1/16.
+pub fn locations_offered(caps: crate::gpu::native_pass::direct::device::Capabilities, samples: u32, grid2: bool, packed: &[u8; 32]) -> bool {
+    if !matches!(samples, 2 | 4 | 8 | 16) || (grid2 && samples == 16) {
+        return false;
+    }
+    let grid = if grid2 { 2 } else { 1 };
+    let count_grid = caps.sample_location_grids[samples.trailing_zeros() as usize];
+    if !(caps.sample_locations && caps.sample_location_counts.contains(ash::vk::SampleCountFlags::from_raw(samples)))
+        || (0..2).any(|i| caps.sample_location_grid[i] < grid || count_grid[i] == 0 || count_grid[i] % grid != 0)
+    {
+        return false;
+    }
+    let multiple = 1 << (4 - caps.sample_location_bits.min(4));
+    let [lo, hi] = caps.sample_location_range;
+    let pixels = if grid2 { 4 } else { 1 };
+    (0..pixels).all(|p| packed[8 * p..8 * p + samples as usize].iter().all(|&word| {
+        let (x, y) = vulkan_location(word);
+        [x, y].into_iter().all(|v| lo <= v && v <= hi && ((v * 16.0) as u32) % multiple == 0)
+    }))
 }
 
 /// The Vulkan form of `locations_to_set`'s words: the location of sample `k` of the pixel at (x, y) of the grid is entry `(x + y * width) * samples + k`
@@ -390,6 +433,15 @@ pub fn pixel_mode(regs: &Regs, ps_input_addr: u32) -> rdna::translate::SampleMod
         Ok(_) if ps_input_addr & (1 << 14) != 0 => SampleMode::Multi,
         Ok(_) => SampleMode::Single,
     }
+}
+
+/// Whether the device runs a pixel stage for every sample of a pixel, from its own report (`Capabilities::sample_rate_shading`, the core feature
+/// `sampleRateShading`; never a card name). A draw that is not per-sample asks nothing of the device. Cost per draw: one bool test.
+pub fn sample_shading_offered(per_sample: bool, caps: crate::gpu::native_pass::direct::device::Capabilities) -> Result<(), &'static str> {
+    if per_sample && !caps.sample_rate_shading {
+        return Err(refusal::PER_SAMPLE_SHADING_UNAVAILABLE);
+    }
+    Ok(())
 }
 
 /// The registers RADV writes for a multisample state of `1 << l` samples at the standard locations (`radv_emit_rasterization_samples` and
@@ -739,6 +791,19 @@ mod tests {
         for (k, l) in locs[..16].iter().enumerate() {
             let want = [(0.5625, 0.5625), (0.4375, 0.3125), (0.3125, 0.625), (0.75, 0.4375), (0.1875, 0.375), (0.625, 0.8125), (0.8125, 0.6875), (0.6875, 0.1875), (0.375, 0.875), (0.5, 0.0625), (0.25, 0.125), (0.125, 0.75), (0.0, 0.5), (0.9375, 0.25), (0.875, 0.9375), (0.0625, 0.0)][k];
             assert_eq!((l.x, l.y), want, "sample {k}");
+        }
+    }
+
+    /// A per-sample draw needs the device's own `sampleRateShading` (made-up reports, on and off); a draw that is not per-sample is the same on both.
+    #[test]
+    fn a_per_sample_draw_is_stopped_by_name_on_a_device_without_sample_rate_shading() {
+        use crate::gpu::native_pass::direct::device::Capabilities;
+        let on = Capabilities { sample_rate_shading: true, ..Capabilities::OFF };
+        let off = Capabilities { sample_rate_shading: false, ..Capabilities::OFF };
+        assert_eq!(sample_shading_offered(true, on), Ok(()));
+        assert_eq!(sample_shading_offered(true, off), Err("per_sample_shading_unavailable"));
+        for caps in [on, off] {
+            assert_eq!(sample_shading_offered(false, caps), Ok(()), "a draw that runs once per pixel asks nothing");
         }
     }
 }

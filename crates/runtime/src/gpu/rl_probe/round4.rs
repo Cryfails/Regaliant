@@ -26,7 +26,6 @@ const DW: u32 = 1024;
 const DH: u32 = 512;
 /// The slots of one read dispatch set: the chain and nine single-level views, each as V1 then V0.
 const VIEWS: usize = 10;
-const OUT_ROOT: &str = "m1-out/H-rlprobe4";
 
 /// The pattern a store writes: a hash of (x, y, salt) whose low 24 bits, over 2^24, are the float written (exact).
 fn store_val(x: u32, y: u32, salt: u32) -> f32 {
@@ -664,7 +663,7 @@ unsafe fn run_once4(run: usize, outdir: &Path) -> R<RunOut> {
 #[test]
 #[ignore]
 fn rl_probe4() {
-    let root = PathBuf::from(OUT_ROOT);
+    let root = probe_output_root(ROUND4_OUTPUT_ROOT_DEFAULT, std::env::var_os(OUTPUT_ROOT_ENV));
     std::fs::create_dir_all(&root).unwrap();
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
     let mut outs: Vec<RunOut> = Vec::new();

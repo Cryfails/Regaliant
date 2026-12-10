@@ -16,7 +16,6 @@
 
 use super::*;
 
-const OUT_ROOT: &str = "m1-out/H-rlprobe4";
 const GROUPS: u32 = 41;
 const LANES: u32 = 64;
 const RUNS: usize = 200;
@@ -74,7 +73,7 @@ fn build_order_shader() -> Vec<u32> {
 #[test]
 #[ignore]
 fn rl_probe4_order() {
-    let root = PathBuf::from(OUT_ROOT);
+    let root = probe_output_root(ROUND4_OUTPUT_ROOT_DEFAULT, std::env::var_os(OUTPUT_ROOT_ENV));
     std::fs::create_dir_all(&root).unwrap();
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
     let dir = root.join(format!("order-{stamp}"));

@@ -580,6 +580,8 @@ mod tests {
         placed: Vec<(SparseId, Part)>,
         lists: Vec<(vk::Image, BindList)>,
         full: bool,
+        /// The binder refuses every list by this name (`try_queue`).
+        refuse: Option<&'static str>,
     }
     impl Pages for Rec {
         fn place(&mut self, image: SparseId, part: Part) -> Result<PageRef, &'static str> {
@@ -594,6 +596,12 @@ mod tests {
         fn queue(&mut self, image: vk::Image, list: BindList) -> u64 {
             self.lists.push((image, list));
             self.lists.len() as u64
+        }
+        fn try_queue(&mut self, image: vk::Image, list: BindList) -> Result<u64, &'static str> {
+            match self.refuse {
+                Some(n) => Err(n),
+                None => Ok(self.queue(image, list)),
+            }
         }
     }
 
@@ -918,5 +926,61 @@ mod tests {
         // an empty range, and one at the top of the address space
         assert!(live_non_resident_spans(r(0x3000, 0), &ap, &counted).is_empty());
         assert!(live_non_resident_spans(r(u64::MAX - 8, 100), &ap, &counted).is_empty());
+    }
+
+    /// A binder that refuses the list (the pages were taken, the list was not queued): the image's recorded residency stays as it was, the refusal is
+    /// named, and the next change that meets the image asks again and binds.
+    #[test]
+    fn a_refused_list_leaves_the_recorded_residency_and_names_the_refusal() {
+        let (mut f, log, mem, mut io) = pool(7);
+        mem.0.borrow_mut().clear();
+        log.change(slot(2).0, slot(2).1);
+        io.refuse = Some(name::PRT_SPARSE_UNSUPPORTED);
+        let out = f.poll(&log, &mem.answer(), &mut io);
+        assert!(out.changes.is_empty());
+        assert_eq!(out.refused, vec![(SparseId(1), name::PRT_SPARSE_UNSUPPORTED)]);
+        assert!(io.lists.is_empty(), "nothing was queued");
+        // The binder works again; any change that meets the image asks again, and the map the game made is bound now.
+        io.refuse = None;
+        log.change(slot(0).0, slot(0).1);
+        let out = f.poll(&log, &mem.answer(), &mut io);
+        assert_eq!(out.changes.len(), 1);
+        assert_eq!((out.changes[0].mapped.clone(), out.changes[0].unmapped.clone()), (vec![unit(2)], vec![]));
+        assert!(out.refused.is_empty());
+    }
+
+    /// A dense image (route C) is followed by its base: the gate counts it, a poll hands its events out, an overflowed log hands out the whole address
+    /// space, and a feed with no dense image hands out none. Must change nothing: a sparse image alone gets no events.
+    #[test]
+    fn a_dense_image_gets_the_events_of_the_log_and_an_overflow_gives_the_whole_space() {
+        let mut f = Feed::new();
+        let (log, mem, mut io) = (Log::new(2), Mem::new(&[]), Rec::default());
+        let gate = f.gate();
+        assert!(!gate.moved(&log));
+        log.change(BASE, BASE + SLOT);
+        assert!(!gate.moved(&log), "no image, nothing to look at");
+        f.register_dense(BASE, 0);
+        f.register_dense(BASE, 0);
+        assert!(gate.moved(&log), "a dense image is looked at");
+        let out = f.poll(&log, &mem.answer(), &mut io);
+        assert_eq!(out.events, vec![MapEvent { map_gen: 1, start: BASE, end: BASE + SLOT }]);
+        assert!(out.changes.is_empty() && out.refused.is_empty() && io.lists.is_empty());
+        // A log that no longer reaches back.
+        for i in 0..4 {
+            log.change(BASE + i, BASE + i + 1);
+        }
+        let out = f.poll(&log, &mem.answer(), &mut io);
+        assert_eq!(out.events, vec![MapEvent { map_gen: log.gen_now.get(), start: 0, end: u64::MAX }]);
+        assert_eq!(f.take_notes().overflow, 1);
+        // Two registrations, two removals.
+        f.unregister_dense(BASE);
+        log.change(BASE, BASE + 1);
+        assert!(gate.moved(&log), "one dense registration is left");
+        f.unregister_dense(BASE);
+        assert!(!gate.moved(&log));
+        // A sparse image alone: the events are not kept.
+        let (mut f, log, mem, mut io) = pool(7);
+        log.change(slot(2).0, slot(2).1);
+        assert!(f.poll(&log, &mem.answer(), &mut io).events.is_empty());
     }
 }

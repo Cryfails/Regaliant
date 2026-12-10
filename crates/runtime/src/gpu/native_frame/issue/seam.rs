@@ -1825,7 +1825,7 @@ pub trait ImageStore {
         let _ = slot;
     }
     /// A live engine with a sparse binder (`images/sparse`): the store follows the game's map changes through it. Nothing by default.
-    fn attach_sparse(&mut self, host: super::super::images::sparse::host::SharedBinder, lane: Arc<super::super::images::sparse::feed::SparseLane>, pending: Arc<super::super::images::sparse::host::PendingMaps>) {
+    fn attach_sparse(&mut self, host: Option<super::super::images::sparse::host::SharedBinder>, lane: Arc<super::super::images::sparse::feed::SparseLane>, pending: Arc<super::super::images::sparse::host::PendingMaps>) {
         let _ = (host, lane, pending);
     }
     /// The game's map changes the change feed left (`PendingMaps`) are applied with this call's recorder: dense images zeroed or read again, the

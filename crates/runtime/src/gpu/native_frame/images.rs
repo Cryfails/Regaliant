@@ -1687,8 +1687,8 @@ impl ImageStore for NativeImages {
         self.ledger.slot = slot;
     }
 
-    fn attach_sparse(&mut self, host: sparse::host::SharedBinder, lane: Arc<sparse::feed::SparseLane>, pending: Arc<sparse::host::PendingMaps>) {
-        self.sparse.host = Some(host);
+    fn attach_sparse(&mut self, host: Option<sparse::host::SharedBinder>, lane: Arc<sparse::feed::SparseLane>, pending: Arc<sparse::host::PendingMaps>) {
+        self.sparse.host = host;
         self.sparse.lane = Some(lane);
         self.sparse.pending = Some(pending);
     }

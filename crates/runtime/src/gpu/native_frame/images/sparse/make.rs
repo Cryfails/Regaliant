@@ -194,6 +194,9 @@ impl State {
     }
     pub fn note(&mut self, why: &'static str) {
         *self.notes.entry(why).or_insert(0) += 1;
+        if let Some(p) = &self.pending {
+            p.note(why);
+        }
     }
     /// The name the next sparse image takes (a plain index).
     pub fn next_id(&mut self) -> SparseId {
@@ -418,7 +421,8 @@ mod tests {
         assert!(parts.iter().all(|(p, r)| *r == Residency::Resident && (matches!(p, Part::Unit(u) if u.layer < 24) || matches!(p, Part::Tail(Tail { layer }) if *layer < 24))));
         // A part with no place or no bytes holds no memory.
         assert!(initial_parts(&units, &|_| None).is_empty());
-        assert!(initial_parts(&units, &|p| units::place_of(p, &f, &geom, 0, true, bm).filter(|pl| pl.bytes() > 0)).is_empty());
+        // A block size of 0 leaves only the tails (an opaque range's size is the device's own, `imageMipTailSize`).
+        assert!(initial_parts(&units, &|p| units::place_of(p, &f, &geom, 0, true, bm).filter(|pl| pl.bytes() > 0)).iter().all(|(p, _)| matches!(p, Part::Tail(_))));
     }
 
     #[test]

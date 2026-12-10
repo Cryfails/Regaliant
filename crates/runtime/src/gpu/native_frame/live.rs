@@ -1934,11 +1934,14 @@ impl LiveShared {
 
     /// Gives the image store the sparse binder (the page pool and the bind queue over the spine), the change feed's lane and the pending changes: the
     /// store registers its sparse and dense images with the lane, and the lane binds through the same binder. Done once, when the engine is built, on a
-    /// device whose offer is usable (`SparseOffer::usable`); without it every image with non-resident bytes takes its named dense route.
-    fn attach_sparse(&self, spine: &Arc<Spine>) {
+    /// device whose offer is usable (`SparseOffer::usable`); without it (`usable` false) there is no binder, and every image with non-resident bytes takes
+    /// its named dense route (route C), which the lane and the pending changes still serve (the dense image is zeroed or read again by the game's map events).
+    fn attach_sparse(&self, spine: &Arc<Spine>, usable: bool) {
         use super::images::sparse::host::{HostBinder, LaneBinder, SharedBinder};
-        let binder: SharedBinder = Arc::new(Mutex::new(HostBinder::new(spine.clone())));
-        self.sparse.set_binder(Box::new(LaneBinder(binder.clone())));
+        let binder: Option<SharedBinder> = usable.then(|| Arc::new(Mutex::new(HostBinder::new(spine.clone()))) as SharedBinder);
+        if let Some(b) = &binder {
+            self.sparse.set_binder(Box::new(LaneBinder(b.clone())));
+        }
         self.lock_images().0.attach_sparse(binder, self.sparse.clone(), self.pending_maps.clone());
     }
 
@@ -1951,6 +1954,12 @@ impl LiveShared {
     /// the save's `mapchg` ranges instead. Nothing moved: two atomic loads and a slice test, no lock.
     fn sparse_submission(&self) {
         use super::images::sparse::feed::KernelLog;
+        // The fallback names the store noted (route C, once per image) reach the census: one relaxed atomic load.
+        if self.pending_maps.notes_waiting() {
+            for why in self.pending_maps.take_notes() {
+                TOTALS.note_by(why, 1);
+            }
+        }
         let host = &self.arena.host;
         let Some((out, notes)) = self.sparse.submission(&KernelLog, host.sparse_follows_map_log(), host.replay_map_changes(), &|r| Arena::non_resident_spans(&*self.arena, r)) else { return };
         for (_, why) in &out.refused {
@@ -3601,9 +3610,7 @@ fn build(spine: &Arc<Spine>, root: &std::path::Path) -> Result<Arc<Global>, Stri
     let shared = LiveShared::new(arena.clone(), Arc::new(store.clone()), Box::new(images), Some(Box::new(draw)), make);
     // The sparse binder, where the device offers sparse images (`Ctx::sparse`, usable: sparse binding, a family that binds, strict reads, a residency
     // feature): the image store makes the images over non-resident memory sparse (route B). Else it makes them dense under the named fallback (route C).
-    if crate::gpu::vk::try_ctx().is_some_and(|c| c.sparse.usable()) {
-        shared.attach_sparse(spine);
-    }
+    shared.attach_sparse(spine, crate::gpu::vk::try_ctx().is_some_and(|c| c.sparse.usable()));
     // The GPU refusal rings: a command whose descriptors or arguments a shader wrote needs one (the resolver appends what it refuses). A device
     // that gives them no address or no memory leaves the engine as it was: such a command is refused by name.
     match super::live_ring::host_rings() {

@@ -75,10 +75,7 @@ fn a_sparse_upload_reads_and_stages_only_the_resident_layers_and_names_nothing()
     let (names, staging, regions, done) = upload(&layout, &arena, 6, None);
     assert!(names.is_empty(), "{names:?}");
     assert_eq!((regions.len(), done.len()), (18, 6));
-    for r in regions.iter().filter(|r| r.layer >= 3) {
-        let end = (r.buffer_offset as usize + (r.width * r.height * 4) as usize).min(staging.len());
-        assert!(staging[r.buffer_offset as usize..end].iter().all(|b| *b == 0), "layer {} mip {}: zero bytes", r.layer, r.mip);
-    }
+    // (The bytes under the non-resident layers are the arena's zero bytes: `tests/dense.rs` checks them over an arena that gives them.)
 }
 
 #[test]

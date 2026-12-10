@@ -143,6 +143,9 @@ impl UnitMap for ImageUnits {
 pub struct PendingMaps {
     flag: AtomicBool,
     work: Mutex<MapWork>,
+    /// The fallback names the store noted (an image made dense, once per image), for the census (`TOTALS`) at the next submission.
+    notes_flag: AtomicBool,
+    notes: Mutex<Vec<&'static str>>,
 }
 
 /// The work of [`PendingMaps`].
@@ -168,6 +171,24 @@ impl PendingMaps {
         w.events.extend(events);
         w.changes.extend(changes);
         self.flag.store(true, Ordering::Release);
+    }
+
+    /// The store made an image dense under `why` (route C, named once per image): the census counts it at the next submission.
+    pub fn note(&self, why: &'static str) {
+        self.notes.lock().push(why);
+        self.notes_flag.store(true, Ordering::Release);
+    }
+
+    /// Whether names wait for the census: one relaxed atomic load.
+    pub fn notes_waiting(&self) -> bool {
+        self.notes_flag.load(Ordering::Relaxed)
+    }
+
+    /// The names noted, and nothing left.
+    pub fn take_notes(&self) -> Vec<&'static str> {
+        let mut n = self.notes.lock();
+        self.notes_flag.store(false, Ordering::Release);
+        std::mem::take(&mut *n)
     }
 
     /// Whether work waits: one relaxed atomic load, no lock.
@@ -200,5 +221,12 @@ mod tests {
         let w = p.take();
         assert_eq!(w.events, vec![ev, ev], "two polls, in order");
         assert!(!p.waiting() && p.take().is_empty());
+        // The names the store noted reach the census once each.
+        assert!(!p.notes_waiting());
+        p.note("prt_device_not_strict");
+        p.note("prt_device_not_strict");
+        assert!(p.notes_waiting());
+        assert_eq!(p.take_notes(), vec!["prt_device_not_strict"; 2]);
+        assert!(!p.notes_waiting() && p.take_notes().is_empty());
     }
 }

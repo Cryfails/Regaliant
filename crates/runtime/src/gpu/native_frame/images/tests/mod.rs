@@ -14,6 +14,7 @@ mod views;
 mod samplercap;
 mod prtvalue;
 mod sparse_make;
+mod join;
 
 /// A 2D RGBA8 UNORM T#, 64x32, one mip, 64 KiB S swizzle (9), identity selectors (4 5 6 7).
 fn good() -> [u32; 8] {

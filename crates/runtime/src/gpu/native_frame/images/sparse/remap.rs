@@ -14,7 +14,7 @@
 use super::dense::{copy_aspect, copy_of};
 use super::feed::ImageChange;
 use super::units::{self, LevelMask};
-use super::{Part, Residency, SparseId};
+use super::{Part, Residency};
 use crate::gpu::native_frame::images::*;
 use std::collections::{BTreeSet, HashMap};
 
@@ -108,11 +108,5 @@ impl NativeImages {
             unsafe { c.device.cmd_copy_buffer_to_image(io.rec.cmd(), buffer, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copies) };
         }
         Ok(())
-    }
-
-    /// The sparse image `id` made over a guest span: its base in the store, for a test.
-    #[cfg(test)]
-    pub(in crate::gpu::native_frame::images) fn sparse_base_of(&self, id: SparseId) -> Option<u64> {
-        self.surfaces.iter().find(|(_, e)| e.sparse == Some(id)).map(|(b, _)| *b)
     }
 }

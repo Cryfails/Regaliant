@@ -283,3 +283,53 @@ fn a_refused_bind_stops_the_session_by_name() {
     assert_eq!(r.spine.fatal(), Some(name::STOP_SUBMIT_FAILED));
     assert!(r.spine.queue_bind(vec![op(7, 1, Some(0))]).is_err());
 }
+
+fn ordered(image: u64, level: u32, mem: Option<u64>) -> ImageBindOp {
+    ImageBindOp { ordered: true, ..op(image, level, mem) }
+}
+
+/// The game's own unmap (an ordered change set): a batch recorded before it that is still unsubmitted goes to the device first, the bind waits it, and a
+/// batch recorded after the bind waits the bind: the game's order holds.
+#[test]
+fn an_ordered_unmap_submits_the_work_recorded_before_it_and_waits_it() {
+    let r = Rig::new();
+    let g = r.gfx();
+    assert_eq!(r.work(g), 1, "a draw the game recorded before the unmap, closed and not submitted");
+    let v = r.spine.queue_bind(vec![ordered(7, 0, None)]).unwrap();
+    assert_eq!(v, 1);
+    r.spine.submit_binds().unwrap();
+    let ev = r.fake.events();
+    assert!(matches!(ev[0], Ev::Submit { value: 1, bind_wait: None, .. }), "the earlier batch runs first and waits no bind: {ev:?}");
+    assert!(matches!(ev[1], Ev::Bind { value: 1, waits, .. } if waits == waits_of(&[(g, 1)])), "the bind waits the earlier batch: {ev:?}");
+    r.work(g);
+    r.end(g, 2);
+    assert!(matches!(r.fake.events().last(), Some(Ev::Submit { value: 2, bind_wait: Some(1), .. })), "a batch recorded after the unmap waits it");
+}
+
+/// An open bind batch (queued earlier in the gap) is sent before the work it ordered, so the later ordered change gets its own batch after that work.
+#[test]
+fn an_ordered_change_after_an_open_bind_sends_that_bind_then_the_work_then_its_own_bind() {
+    let r = Rig::new();
+    let g = r.gfx();
+    assert_eq!(r.spine.queue_bind(vec![op(7, 0, Some(0))]).unwrap(), 1);
+    assert_eq!(r.work(g), 1, "a draw recorded after the first bind: it waits bind 1");
+    let v = r.spine.queue_bind(vec![ordered(7, 0, None)]).unwrap();
+    assert_eq!(v, 2, "a new batch: the draw must run between the two");
+    r.spine.submit_binds().unwrap();
+    let ev = r.fake.events();
+    assert!(matches!(ev[0], Ev::Bind { value: 1, .. }), "{ev:?}");
+    assert!(matches!(ev[1], Ev::Submit { value: 1, bind_wait: Some(1), .. }), "{ev:?}");
+    assert!(matches!(ev[2], Ev::Bind { value: 2, waits, .. } if waits == waits_of(&[(g, 1)])), "{ev:?}");
+}
+
+/// Must change nothing: a creation's or a release's change set (not ordered) leaves the recorded batch where it was (the existing rule).
+#[test]
+fn an_unordered_change_does_not_submit_the_work_recorded_before_it() {
+    let r = Rig::new();
+    let g = r.gfx();
+    r.work(g);
+    r.spine.queue_bind(vec![op(7, 0, Some(0))]).unwrap();
+    assert!(r.fake.events().is_empty(), "nothing went to the device");
+    r.spine.submit_binds().unwrap();
+    assert_eq!(r.fake.binds()[0].waits, [0; MAX_QUEUES]);
+}

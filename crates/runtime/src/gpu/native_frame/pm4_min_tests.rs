@@ -342,7 +342,7 @@ fn cp1_branch_fields_no_source_defines_are_named_and_a_defined_branch_takes_the_
 }
 
 /// Row cp1-0160: a wait that times out on a word no label entry names says `wait_word_no_writer` while no DMA_DATA or COPY_DATA has written
-/// memory, and `dma_label_book_not_reached` after one has (the copy or fill may have written it; no label history book of them is kept); a word a
+/// memory, and `dma_label_book_not_reached` for a word a copy or fill wrote (the copy or fill may have written it; no label history book of them is kept); a word a
 /// WRITE_DATA label wrote is still a plain `wait_timeout`. The copy and the fill themselves run as before.
 #[test]
 fn cp1_a_wait_on_an_unbooked_word_after_a_dma_or_copy_names_the_missing_book() {
@@ -360,8 +360,9 @@ fn cp1_a_wait_on_an_unbooked_word_after_a_dma_or_copy_names_the_missing_book() {
     for (what, packets) in [("dma copy", dma_copy), ("dma fill", dma_fill), ("copy_data", copy_data)] {
         let mut rig = Rig::new();
         rig.host.put(src, &[0x11, 0x22, 0x33, 0x44]);
-        rig.run(&cat(&[packets, wait(never)]));
-        assert_eq!(rig.named(), vec![("dma_label_book_not_reached".to_string(), 1)], "{what}");
+        rig.run(&cat(&[packets, wait(dst), wait(never)]));
+        // (The word the copy wrote takes the new name; a word beyond it keeps the old one: see the fucp1dmaname test below.)
+        assert_eq!(rig.named(), vec![("dma_label_book_not_reached".to_string(), 1), ("wait_word_no_writer".to_string(), 1)], "{what}");
         assert_ne!(rig.host.get(dst), 0, "{what} ran");
     }
     // A booked word and a block write that failed (destination not mapped) change nothing.
@@ -376,6 +377,83 @@ fn cp1_a_wait_on_an_unbooked_word_after_a_dma_or_copy_names_the_missing_book() {
     let mut booked = Rig::new();
     booked.run(&cat(&[dma_fill_to(known), label, wait(known)]));
     assert_eq!(booked.named(), vec![("wait_timeout".to_string(), 1)], "a booked word keeps its name after a DMA");
+}
+
+/// Row cp1-0160 (fucp1dmaname): the DMA name is given only for a waited word a DMA_DATA or COPY_DATA wrote; a wait on another unbooked word
+/// after a copy keeps `wait_word_no_writer`. Every form that writes: DMA copy, DMA fill, DMA with an indirect destination (one dword), COPY_DATA
+/// of four and of eight bytes; the word below, at, past and straddling the written range edges.
+#[test]
+fn cp1_dma_name_only_for_a_word_a_copy_wrote() {
+    let (src, dst, other) = (BASE + 0x9_0000, BASE + 0x9_1000, BASE + 0x9_2000);
+    let wait = |a: u64| pkt(op::WAIT_REG_MEM, &[(1 << 4) | 3, a as u32, (a >> 32) as u32, 9, 0xFFFF_FFFF, 10]);
+    let dma_copy = pkt(op::DMA_DATA, &[0, src as u32, (src >> 32) as u32, dst as u32, (dst >> 32) as u32, 16]);
+    let dma_fill = pkt(op::DMA_DATA, &[2 << 29, 0xAB, 0, dst as u32, (dst >> 32) as u32, 16]);
+    // dst_address_increment disabled (c6 bit 29): the copy writes one dword at the destination.
+    let dma_daic = pkt(op::DMA_DATA, &[0, src as u32, (src >> 32) as u32, dst as u32, (dst >> 32) as u32, (1 << 29) | 16]);
+    let copy4 = pkt(op::COPY_DATA, &[(1 << 8) | 2, src as u32, (src >> 32) as u32, dst as u32, (dst >> 32) as u32]);
+    let copy8 = pkt(op::COPY_DATA, &[(1 << 16) | (1 << 8) | 2, src as u32, (src >> 32) as u32, dst as u32, (dst >> 32) as u32]);
+    // (what, packet, written bytes at dst)
+    for (what, packet, len) in [("dma copy", dma_copy, 16u64), ("dma fill", dma_fill, 16), ("copy_data 4", copy4, 4), ("copy_data 8", copy8, 8), ("dma daic", dma_daic, 4)] {
+        let probe = |a: u64| {
+            let mut rig = Rig::new();
+            rig.host.put(src, &[0x11, 0x22, 0x33, 0x44]);
+            rig.run(&cat(&[packet.clone(), wait(a)]));
+            rig.named()
+        };
+        let dma = vec![("dma_label_book_not_reached".to_string(), 1)];
+        let none = vec![("wait_word_no_writer".to_string(), 1)];
+        assert_eq!(probe(dst), dma, "{what}: first written word");
+        assert_eq!(probe(dst + len - 4), dma, "{what}: last written word");
+        assert_eq!(probe(dst + len), none, "{what}: the word past the range");
+        assert_eq!(probe(dst - 4), none, "{what}: the word below the range");
+        assert_eq!(probe(other), none, "{what}: an unrelated word");
+        assert_eq!(probe(dst + 0x800), none, "{what}: a word inside the page but away from the range");
+    }
+}
+
+/// Must change nothing: with no copy written, a wait on an unbooked word keeps its name for any address; a booked word keeps `wait_timeout`
+/// whether or not a copy wrote elsewhere; two copies at different places each name only their own range.
+#[test]
+fn cp1_dma_name_with_no_copy_or_other_copies_changes_nothing() {
+    let (src, a, b, mid) = (BASE + 0x9_0000, BASE + 0x9_1000, BASE + 0x9_3000, BASE + 0x9_2000);
+    let wait = |x: u64| pkt(op::WAIT_REG_MEM, &[(1 << 4) | 3, x as u32, (x >> 32) as u32, 9, 0xFFFF_FFFF, 10]);
+    for x in [a, mid, b] {
+        let mut rig = Rig::new();
+        rig.run(&wait(x));
+        assert_eq!(rig.named(), vec![("wait_word_no_writer".to_string(), 1)], "no copy at {x:#x}");
+    }
+    let mut rig = Rig::new();
+    rig.host.put(src, &[1, 2, 3, 4]);
+    rig.run(&cat(&[dma_fill_to(a), dma_fill_to(b), wait(a), wait(mid), wait(b)]));
+    assert_eq!((rig.skip(name::DMA_LABEL_BOOK_NOT_REACHED), rig.skip(name::WAIT_WORD_NO_WRITER)), (2, 1), "{:?}", rig.named());
+    // A label word stays a plain timeout with a copy elsewhere.
+    let label = pkt(op::WRITE_DATA, &[5 << 8, mid as u32, (mid >> 32) as u32, 1]);
+    let mut rig = Rig::new();
+    rig.run(&cat(&[dma_fill_to(a), label, wait(mid)]));
+    assert_eq!(rig.named(), vec![("wait_timeout".to_string(), 1)]);
+}
+
+/// The ranges a copy wrote merge when they touch or overlap (two adjacent fills cover the word at their join) and stay bounded
+/// (see `dma_ranges` tests); a burst of far more disjoint copies than the set holds answers with the DMA name for any unbooked word.
+#[test]
+fn cp1_dma_ranges_merge_and_stay_bounded() {
+    let wait = |x: u64| pkt(op::WAIT_REG_MEM, &[(1 << 4) | 3, x as u32, (x >> 32) as u32, 9, 0xFFFF_FFFF, 10]);
+    let base = BASE + 0x9_1000;
+    let mut rig = Rig::new();
+    // Two fills of 16 bytes that touch: one range, the word at the join is written.
+    rig.run(&cat(&[dma_fill_to(base), dma_fill_to(base + 16), wait(base + 12), wait(base + 16), wait(base + 32)]));
+    assert_eq!((rig.skip(name::DMA_LABEL_BOOK_NOT_REACHED), rig.skip(name::WAIT_WORD_NO_WRITER)), (2, 1), "{:?}", rig.named());
+    // Far more disjoint fills than the set holds: bounded, and past the bound the old, conservative name for an unbooked word.
+    let mut rig = Rig::new();
+    let n = super::effects::dma_ranges_max() as u64 + 8;
+    let mut packets = Vec::new();
+    for i in 0..n {
+        packets.extend(dma_fill_to(base + 0x100 + i * 0x20));
+    }
+    let far = base + 0x100 + n * 0x20 + 0x1000;
+    packets.extend(wait(far));
+    rig.run(&packets);
+    assert_eq!((rig.skip(name::DMA_LABEL_BOOK_NOT_REACHED), rig.skip(name::WAIT_WORD_NO_WRITER)), (1, 0), "{:?}", rig.named());
 }
 
 fn dma_fill_to(dst: u64) -> Vec<u32> {

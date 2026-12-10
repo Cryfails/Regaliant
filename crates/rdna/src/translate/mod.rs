@@ -869,8 +869,27 @@ pub struct Spec {
     /// `LocalInvocationIndex` (see `T::lane_identity`): the guest's thread index in its group is
     /// `SubgroupId * 32 + SubgroupLocalInvocationId`, its 3D thread ids are cut from that index, the workgroup is declared
     /// as one row of the group's threads, and the pipeline must give 32-lane full subgroups. A group that is not a whole
-    /// number of 32-lane subgroups keeps the old numbering and any cross-lane operation in it is a warning (a refusal).
+    /// number of 32-lane subgroups keeps the old numbering and any cross-lane operation in it is a warning (a refusal), unless
+    /// the spec has `lane_pad`: then the group runs padded to whole subgroups and the numbering is the same one.
     pub lane_identity: bool,
+    /// Pixel stage: the program's export of a stencil value (the Z export's stencil channel, `FragStencilRefEXT`) is left out of the
+    /// module: no `StencilExportEXT` capability, no `SPV_EXT_shader_stencil_export` extension, no output and no `StencilRefReplacingEXT`.
+    /// The runtime sets it for a draw that exports the stencil (DB_SHADER_CONTROL bits 1 and 2) but does not consume the exported value:
+    /// the stencil is not tested or the test and operations never read a reference value. Vulkan (VK_EXT_shader_stencil_export,
+    /// FragStencilRefEXT): the exported value "will be used as the stencil reference value used in stencil testing", so with no stencil
+    /// test reading a reference it has no effect. The early-fragment-test decision still treats the export as present (`T::stencil_dropped`).
+    /// False: the export is declared as the program writes it (the old core's translations, tests). Part of the spec's words and hash only
+    /// when set.
+    pub stencil_dropped: bool,
+    /// Compute, with `lane_identity`: the group's thread count is not a multiple of 32 and the group runs padded. The workgroup is
+    /// declared as one row of the thread count rounded up to the next multiple of 32 (`T::pad_threads`), so every 32-lane subgroup
+    /// is whole (Vulkan, VkPipelineShaderStageCreateFlagBits REQUIRE_FULL_SUBGROUPS: "subgroup sizes must be launched with all
+    /// invocations active", valid when the local size in X is a multiple of the required subgroup size 32), and the invocations
+    /// past the group start with their guest EXEC bit 0, as the last wave of a group starts with EXEC = the work-item valid mask
+    /// (RDNA 2 ISA, section 3.12.1, Table 6: EXEC "workitem valid mask. Indicates which workitems are valid for this wavefront").
+    /// The runtime sets it for a group whose translation needs subgroup operations (`Output::pad_needed`); a spec
+    /// without it is the words and the hash it always had. Part of the spec's words and hash only when set.
+    pub lane_pad: bool,
     /// Vertex stage: the device's `maxVertexInputAttributes`, for a stage that has vertex attributes past it. The stage declares input
     /// variables (`Input`) only at Locations below the limit and reads each attribute of a Location at or past it as a raw buffer by device
     /// address (`mem::native_formatted`, the raw route of `raw_access`): Vulkan, "Shader Input and Output Locations": "Each effective Location
@@ -1116,6 +1135,12 @@ impl std::hash::Hash for Spec {
         if self.lane_identity {
             0x4C41_4944u32.hash(state);
         }
+        if self.stencil_dropped {
+            0x5354_4452u32.hash(state);
+        }
+        if self.lane_pad {
+            0x4C50_4144u32.hash(state);
+        }
         if let Some(n) = self.vertex_input_limit {
             0x5649_4C4Du32.hash(state);
             n.hash(state);
@@ -1264,7 +1289,7 @@ pub const LOD_STATS_DWORDS: u32 = 256 + 256 * LOD_COUNT_SLOTS;
 /// LOD_HDW_CNT_EN) in bit 31, the counter bank (word 6 bits 0..7) in
 /// bits 0..7. The old layout (`!Spec::bindless`) holds the T#'s base level
 /// in bits 8..11; the fixed layout's feedback (`lodfeed::info_word`) holds
-/// the view's level count minus one there and its minimum LOD in bits 12..23.
+/// the view's level count minus one there, its minimum LOD in bits 12..23 and the T#'s base level in bits 24..27.
 pub const LOD_INFO_ENABLED: u32 = 1 << 31;
 
 /// Dword offset of the device address (low, high dword; 0: none) of the frame's LOD feedback buffer in the SGPR data of a fixed-layout
@@ -1446,6 +1471,12 @@ pub struct Output {
     /// How each `v_readfirstlane_b32` was translated, by pc (see [`FirstLane`]). Filled by a fresh translation; a
     /// translation read back from the translation cache (`trcache`) does not carry it, so it is empty there.
     pub first_lane: Vec<(u32, FirstLane)>,
+    /// A compute group of lane identity whose thread count is not a multiple of 32, translated without `Spec::lane_pad`, whose program
+    /// uses subgroup operations: it is not proven unpadded (the warning says so), and translated with `lane_pad` it is.
+    pub pad_needed: bool,
+    /// The invocations a padded group (`Spec::lane_pad`) has past its threads: the thread count rounded up to a multiple of 32, minus
+    /// the thread count. 0: not padded.
+    pub group_padded_lanes: u32,
 }
 
 /// How the translation of a `v_readfirstlane_b32` reads the wave's first active lane.
@@ -2221,6 +2252,8 @@ pub(crate) struct T<'a> {
     pub out_depth: Option<Word>,
     /// The fragment's stencil reference (`FragStencilRefEXT`) and sample mask (`SampleMask`) outputs: an export to the Z target.
     pub out_stencil: Option<Word>,
+    /// The program has a stencil export that `Spec::stencil_dropped` left out of the module (the early-fragment-test decision takes it as present).
+    pub stencil_dropped: bool,
     pub out_smask: Option<Word>,
     /// Fragment inputs by location (vertex parameter): one variable per
     /// location, shared by the attributes that read it.
@@ -2316,8 +2349,8 @@ pub(crate) struct T<'a> {
     /// The number of invocations in the subgroup the stage runs in, as the device offers it (Vulkan `subgroupSize`, or the required
     /// subgroup size the stage's pipeline is made with), or 0 when the translation was not told (`translate`): see [`wlane::LaneRead`].
     pub subgroup_lanes: u32,
-    /// Lane identity by construction (`Spec::lane_identity`, compute, a group of a whole number of 32-lane subgroups, not
-    /// subgroup waves). The guest's thread index in the group, and so its lane in its wave and its thread ids, are made
+    /// Lane identity by construction (`Spec::lane_identity`, compute, a group of a whole number of 32-lane subgroups, or a group that is
+    /// not one and runs padded to whole ones, `Spec::lane_pad`; not subgroup waves). The guest's thread index in the group, and so its lane in its wave and its thread ids, are made
     /// from `SubgroupId` and `SubgroupLocalInvocationId` only, the workgroup is declared as one row (`LocalSize`
     /// [threads, 1, 1]) and the runtime creates the pipeline with 32-lane full subgroups. Vulkan spec, built-in
     /// variables: SubgroupId is the "index of the subgroup within the local workgroup", in [0, NumSubgroups-1];
@@ -2328,10 +2361,15 @@ pub(crate) struct T<'a> {
     /// 31, every Vulkan subgroup operation (ballot, shuffle) acts on one guest half-wave or wave32, and no relation
     /// between LocalInvocationIndex and SubgroupLocalInvocationId is assumed.
     pub identity: bool,
-    /// `Spec::lane_identity` with a group that is not a whole number of 32-lane subgroups: Vulkan does not say which
-    /// invocations such a group's partial subgroup holds, so any subgroup operation in the translation is a warning
-    /// (a refusal in the native store).
+    /// `Spec::lane_identity` with a group that is not a whole number of 32-lane subgroups, and no `Spec::lane_pad`: Vulkan does not
+    /// say which invocations such a group's partial subgroup holds, so any subgroup operation in the translation is a warning
+    /// (a refusal in the native store) and the output says the group needs padding (`Output::pad_needed`).
     pub identity_unproven: bool,
+    /// `Spec::lane_pad` (with `identity`): the invocations the workgroup is declared with, the group's thread count rounded up to
+    /// the next multiple of 32. The invocations from the thread count up have guest EXEC bit 0 (`T::entry_exec`); they run the
+    /// control flow, so barriers and subgroup operations see whole subgroups, and nothing is written for them while their bit is
+    /// off. Their thread ids are cut from the same index and lie past the group. 0: the group is not padded.
+    pub pad_threads: u32,
     /// [`FORMAT_RT`] buffers: [`rt_format_entry`]'s table (a private array
     /// of 128 entries, made when the spec has such a buffer), and the
     /// instruction's V# word 3 while a typed access is translated.
@@ -3160,7 +3198,34 @@ impl<'a> T<'a> {
     /// [`crate::uniform`]) exchanges values through workgroup memory between
     /// barriers; elsewhere wave64 reads stay within the 32-lane subgroup
     /// (reported).
+    ///
+    /// A lane of the group's last wave that has no work-item (a group that is not a whole number of waves) has no register value the
+    /// ISA gives (section 12.12, V_READLANE_B32 reads "VMEM[S0_ADDR][lane]" and "Ignores exec mask"; section 3.12.1, Table 6: only the
+    /// work-items the EXEC valid mask names exist). A read of one by a lane select the code does not fix (an SGPR) returns 0, the value
+    /// a source lane that is off reads with FI 0 (section 6.9, DPP), and the exchange's workgroup array is sized for the whole last wave.
+    /// Cost: where the group is not a whole number of waves and the lane is not an inline constant, one and, one add, one compare and
+    /// one select per read; none otherwise.
     pub fn wave_read(&mut self, ins: &Inst, v: Word, lane: Word) -> R<Word> {
+        let r = self.wave_read_lane(ins, v, lane)?;
+        let threads: u32 = self.spec.cs_local_size.iter().map(|&x| x.max(1)).product();
+        let wave: u32 = if self.spec.wave64 { 64 } else { 32 };
+        let Some(li) = self.local_index else { return Ok(r) };
+        if self.spec.stage != Stage::Compute || self.sg_waves || threads % wave == 0 || ins.const_lane_op().is_some() {
+            return Ok(r);
+        }
+        let u = self.t.u32;
+        let km = self.u(wave - 1);
+        let sel = e(self.b.bitwise_and(u, None, lane, km))?;
+        let kb = self.u(!(wave - 1));
+        let base = e(self.b.bitwise_and(u, None, li, kb))?;
+        let src = e(self.b.i_add(u, None, base, sel))?;
+        let kt = self.u(threads);
+        let exists = e(self.b.u_less_than(self.t.bool_, None, src, kt))?;
+        let z = self.u(0);
+        e(self.b.select(u, None, exists, r, z))
+    }
+
+    fn wave_read_lane(&mut self, ins: &Inst, v: Word, lane: Word) -> R<Word> {
         let u = self.t.u32;
         let exchange = !self.sg_waves && self.spec.wave64 && self.spec.stage == Stage::Compute && self.uniformity.is_uniform(ins.pc) && self.local_index.is_some();
         if exchange {
@@ -3173,7 +3238,8 @@ impl<'a> T<'a> {
         let xchg = match self.xchg {
             Some(x) => x,
             None => {
-                let n = self.spec.cs_local_size.iter().map(|&x| x.max(1)).product::<u32>().max(64);
+                // Every lane of every wave of the group, the last wave's absent lanes included (a read of one is masked in `wave_read`).
+                let n = self.spec.cs_local_size.iter().map(|&x| x.max(1)).product::<u32>().next_multiple_of(64);
                 let len = self.u(n);
                 let arr = self.b.type_array(u, len);
                 let pt = self.b.type_pointer(None, StorageClass::Workgroup, arr);
@@ -3207,7 +3273,7 @@ impl<'a> T<'a> {
         // A group of one thread (`Spec::lane_identity`): its wave has the one lane, lane 0, which is this invocation whatever
         // its EXEC bit is ("Lane# = 0 if exec is zero", guide 12.8), so the value is its own. No subgroup operation: Vulkan does not
         // say which SubgroupLocalInvocationId a lone invocation has.
-        if self.spec.lane_identity && self.spec.stage == Stage::Compute && !self.sg_waves && self.spec.cs_local_size.iter().all(|&x| x.max(1) == 1) {
+        if self.spec.lane_identity && self.spec.stage == Stage::Compute && !self.sg_waves && self.pad_threads == 0 && self.spec.cs_local_size.iter().all(|&x| x.max(1) == 1) {
             self.first_lane.push((ins.pc, FirstLane::OneSubgroup));
             return Ok(v);
         }
@@ -4186,6 +4252,8 @@ pub fn translate_for_subgroup(code: &[Inst], plan: &Plan, spec: &Spec, subgroup_
     let bary_io = if spec.bary_gs && !spec.barycentric && !pv_locs.is_empty() { bary_gs_io(code, spec, &pv_locs) } else { None };
     // (Too few free locations for the geometry shader: vertex 0's values.)
     let pv_locs = if spec.barycentric || bary_io.is_some() { pv_locs } else { BTreeSet::new() };
+    // The threads of the group (a compute stage): the lane identity and the padding below are by it.
+    let group_threads: u64 = spec.cs_local_size.iter().map(|&x| u64::from(x.max(1))).product();
     let mut tr = T {
         b,
         t,
@@ -4228,6 +4296,7 @@ pub fn translate_for_subgroup(code: &[Inst], plan: &Plan, spec: &Spec, subgroup_
         clip_var: None,
         out_depth: None,
         out_stencil: None,
+        stencil_dropped: false,
         out_smask: None,
         in_attrs: HashMap::default(),
         per_vertex_locs: pv_locs,
@@ -4295,8 +4364,9 @@ pub fn translate_for_subgroup(code: &[Inst], plan: &Plan, spec: &Spec, subgroup_
         wave_masks,
         sg_waves,
         subgroup_lanes,
-        identity: spec.lane_identity && spec.stage == Stage::Compute && !sg_waves && spec.cs_local_size.iter().map(|&x| u64::from(x.max(1))).product::<u64>() % 32 == 0,
-        identity_unproven: spec.lane_identity && spec.stage == Stage::Compute && !sg_waves && spec.cs_local_size.iter().map(|&x| u64::from(x.max(1))).product::<u64>() % 32 != 0,
+        identity: spec.lane_identity && spec.stage == Stage::Compute && !sg_waves && (group_threads % 32 == 0 || spec.lane_pad),
+        identity_unproven: spec.lane_identity && spec.stage == Stage::Compute && !sg_waves && group_threads % 32 != 0 && !spec.lane_pad,
+        pad_threads: if spec.lane_identity && spec.lane_pad && spec.stage == Stage::Compute && !sg_waves && group_threads % 32 != 0 { group_threads.next_multiple_of(32) as u32 } else { 0 },
         complete: if wave_masks { crate::wavemask::complete_masks(code, spec.wave64) } else { Default::default() },
         own_bit: None,
         warnings: Vec::new(),
@@ -4689,7 +4759,7 @@ pub fn translate_for_subgroup(code: &[Inst], plan: &Plan, spec: &Spec, subgroup_
     // Lockstep mode (see the module documentation).
     tr.lockstep = lockstep;
     if spec.known_active && !tr.lockstep && !tr.wave_masks && !spec.lane_votes {
-        tr.known_active = active::known_active(code, spec.wave64, &tr.sg);
+        tr.known_active = active::known_active(code, spec.wave64, &tr.sg, tr.pad_threads == 0);
     }
     if tr.lockstep {
         // (Subgroup waves vote nowhere: no workgroup memory.)
@@ -5124,7 +5194,7 @@ pub fn translate_for_subgroup(code: &[Inst], plan: &Plan, spec: &Spec, subgroup_
             }
             // A declared order of the tests (`Spec::tests_declare`, one execution mode, no cost at run time beyond what the mode itself
             // gives): not with a depth or stencil export, whose early tests are not the ones declared, refused by name.
-            if spec.tests_declare != TestsDeclare::Nothing && (tr.out_depth.is_some() || tr.out_stencil.is_some()) {
+            if spec.tests_declare != TestsDeclare::Nothing && (tr.out_depth.is_some() || tr.out_stencil.is_some() || tr.stencil_dropped) {
                 return Err(TESTS_DECLARE_WITH_DEPTH_EXPORT.into());
             }
             // A depth or stencil export under the game's DEPTH_BEFORE_SHADER keeps the early tests (cgshdpsorderjoin): radeonsi
@@ -5136,7 +5206,8 @@ pub fn translate_for_subgroup(code: &[Inst], plan: &Plan, spec: &Spec, subgroup_
             // what Vulkan's Depth Attachment Writes says: the sample's depth value (the replaced one) is what a passed depth write
             // stores. Only the game's own bit keeps them: `early_ok` is a title-state hint for programs with no export, and a declared
             // order (`tests_declare`) with an export is refused above.
-            let exports = tr.out_depth.is_some() || tr.out_stencil.is_some();
+            // A stencil export the spec left out of the module (`Spec::stencil_dropped`) is still an export of the program.
+            let exports = tr.out_depth.is_some() || tr.out_stencil.is_some() || tr.stencil_dropped;
             if tr.out_depth.is_some() {
                 tr.b.execution_mode(func, ExecutionMode::DepthReplacing, []);
             }
@@ -5161,17 +5232,31 @@ pub fn translate_for_subgroup(code: &[Inst], plan: &Plan, spec: &Spec, subgroup_
         }
         Stage::Compute => {
             let l = spec.cs_local_size;
-            let size = if tr.identity { [l.iter().map(|&x| x.max(1)).product::<u32>(), 1, 1] } else { [l[0].max(1), l[1].max(1), l[2].max(1)] };
+            // The guest's group is one Vulkan workgroup. With lane identity its threads are one row; a padded group's row is the
+            // thread count rounded up to whole 32-lane subgroups (`Spec::lane_pad`).
+            let size = if tr.pad_threads != 0 {
+                [tr.pad_threads, 1, 1]
+            } else if tr.identity {
+                [l.iter().map(|&x| x.max(1)).product::<u32>(), 1, 1]
+            } else {
+                [l[0].max(1), l[1].max(1), l[2].max(1)]
+            };
             tr.b.execution_mode(func, ExecutionMode::LocalSize, size);
         }
         Stage::Vertex => {}
     }
-    if tr.identity_unproven && tr.uses_subgroup_ops() {
+    // A group that is not a whole number of 32-lane subgroups, with no padding (`Spec::lane_pad`): Vulkan does not say which invocations
+    // its partial subgroup holds. A program of it that uses subgroup operations is not proven that way: it is said to need the padding (the
+    // runtime translates it again with `lane_pad`, where the subgroups are whole), and a caller that does not pad gets the warning. A
+    // program with no subgroup operation (a lane read by the workgroup exchange included) is as it was.
+    let pad_needed = tr.identity_unproven && tr.uses_subgroup_ops();
+    if pad_needed {
         tr.warn(format!(
             "lane identity: a group of {} threads is not a whole number of 32-lane subgroups, and Vulkan does not say which invocations its partial subgroup holds: subgroup operations here are not proven",
             spec.cs_local_size.iter().map(|&x| u64::from(x.max(1))).product::<u64>()
         ));
     }
+    let group_padded_lanes = if tr.pad_threads != 0 { tr.pad_threads - spec.cs_local_size.iter().map(|&x| x.max(1)).product::<u32>() } else { 0 };
     // The refusal function's subgroup operations (an elected lane, a broadcast, an OR over the lanes that name a refusal together) are correct
     // for any set of lanes, so a partial subgroup does not make them unproven: declared after the check above, which is of the program's own.
     if tr.ring_caps {
@@ -5192,7 +5277,7 @@ pub fn translate_for_subgroup(code: &[Inst], plan: &Plan, spec: &Spec, subgroup_
             return Err(format!("layout_fixed_unsupported:{:?}", b.kind));
         }
     }
-    Ok(Output { spirv, bindings: tr.bindings, params: tr.params, mrt_mask: tr.mrt_mask, param_mask, writes_depth: tr.out_depth.is_some(), warnings: tr.warnings, sgpr_pc, batched, masked_skips: tr.masked_skips, lockstep: tr.lockstep, wave_masks: tr.wave_masks, sg_waves: tr.sg_waves, sg_appends: tr.sg.leaders.len() as u32, known_active: tr.known_active.len() as u32, unchecked_res: tr.unchecked_res, in_mask: tr.in_locs, bary_gs: tr.bary_io, first_lane: tr.first_lane })
+    Ok(Output { spirv, bindings: tr.bindings, params: tr.params, mrt_mask: tr.mrt_mask, param_mask, writes_depth: tr.out_depth.is_some(), warnings: tr.warnings, sgpr_pc, batched, masked_skips: tr.masked_skips, lockstep: tr.lockstep, wave_masks: tr.wave_masks, sg_waves: tr.sg_waves, sg_appends: tr.sg.leaders.len() as u32, known_active: tr.known_active.len() as u32, unchecked_res: tr.unchecked_res, in_mask: tr.in_locs, bary_gs: tr.bary_io, first_lane: tr.first_lane, pad_needed, group_padded_lanes })
 }
 
 /// Wave-mask mode for the shader at `addr` (diagnosis: `DS_WAVEMASK=0`
@@ -6413,6 +6498,8 @@ impl Spec {
             clip_planes,
             out_semantics,
             lane_identity,
+            stencil_dropped,
+            lane_pad,
             vertex_input_limit,
             float_mode,
             vgprs,
@@ -6456,6 +6543,8 @@ impl Spec {
             *bindless,
             *clip_planes,
             *lane_identity,
+            *stencil_dropped,
+            *lane_pad,
             *pops_interlock,
         ];
         let mask: u64 = flags.iter().enumerate().fold(0, |m, (i, &f)| m | (f as u64) << i);
@@ -6771,14 +6860,22 @@ impl Spec {
             clip_planes: f(34),
             out_semantics,
             lane_identity: f(35),
+            stencil_dropped: f(36),
+            lane_pad: f(37),
             vertex_input_limit,
             float_mode,
             vgprs,
             tests_declare,
-            pops_interlock: f(36),
+            pops_interlock: f(38),
         })
     }
 }
+
+#[cfg(test)]
+mod pad_tests;
+
+#[cfg(test)]
+mod spec_bits_tests;
 
 #[cfg(test)]
 mod tests {
@@ -6911,6 +7008,7 @@ mod tests {
         s.outlier = Some((11, 0xabc));
         s.pkrtz_rtz = true;
         s.lane_identity = b();
+        s.lane_pad = b();
         s.bindless = true;
         s.out_semantics = vec![(1, 4), (2, 9)];
         s.vertex_input_limit = Some(32);
@@ -7409,6 +7507,8 @@ mod tests {
             clip_planes: false,
             out_semantics: Vec::new(),
             lane_identity: false,
+            stencil_dropped: false,
+            lane_pad: false,
             vertex_input_limit: None,
             float_mode: None,
             vgprs: None,
@@ -8920,6 +9020,190 @@ mod tests {
         assert!(w.iter().any(|x| x.contains("mrtz alpha export")), "{w:?}");
         let (_, _, _, _, w) = run(0x1, true);
         assert!(w.iter().any(|x| x.contains("mrtz compressed export with EN")), "{w:?}");
+    }
+
+    /// The value `FragStencilRefEXT` is stored with, per export format (Mesa `ac_export_mrt_z`, the layout `mem::mrtz` cites): the plain
+    /// export (Z format with a 32-bit stencil channel) stores its second source dword, G, as it is; the compressed export (`UINT16_ABGR`)
+    /// stores bits 23:16 of its first source dword (`OpBitFieldUExtract` of offset 16 and count 8), and neither reads the other's source.
+    /// Walks the value's defining instructions back from the store to the output variable; the stencil's own instructions are the same
+    /// whether the Z export also carries the depth and the mask or not.
+    #[test]
+    fn the_stencil_output_is_stored_from_the_stencil_channel_of_each_export_format() {
+        use std::collections::{HashMap, HashSet};
+        // The instruction count, extract offset and count constants of what the FragStencilRefEXT store reads.
+        let cone = |en: u32, compr: bool| {
+            let words = [0xF800_0000 | (8 << 4) | en | (u32::from(compr) << 10) | (1 << 11), 0x0302_0100, 0xBF81_0000];
+            let code = crate::decode_program(&words).unwrap();
+            let plan = crate::analysis::analyze(&code, 2, 0);
+            let out = translate(&code, &plan, &ps_spec(&[])).unwrap();
+            assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+            let mut loader = rspirv::dr::Loader::new();
+            rspirv::binary::parse_words(&out.spirv, &mut loader).unwrap();
+            let m = loader.module();
+            let var = m
+                .annotations
+                .iter()
+                .find(|i| i.class.opcode == spirv::Op::Decorate && i.operands.iter().any(|o| matches!(o, rspirv::dr::Operand::BuiltIn(spirv::BuiltIn::FragStencilRefEXT))))
+                .and_then(|i| match i.operands[0] {
+                    rspirv::dr::Operand::IdRef(id) => Some(id),
+                    _ => None,
+                })
+                .expect("a FragStencilRefEXT output");
+            let consts: HashMap<u32, u32> = m
+                .types_global_values
+                .iter()
+                .filter(|i| i.class.opcode == spirv::Op::Constant)
+                .filter_map(|i| match (i.result_id, i.operands.first()) {
+                    (Some(id), Some(rspirv::dr::Operand::LiteralBit32(v))) => Some((id, *v)),
+                    _ => None,
+                })
+                .collect();
+            let insts: Vec<&rspirv::dr::Instruction> = m.functions.iter().flat_map(|f| f.blocks.iter()).flat_map(|b| b.instructions.iter()).collect();
+            let defs: HashMap<u32, &rspirv::dr::Instruction> = insts.iter().filter_map(|i| i.result_id.map(|id| (id, *i))).collect();
+            let stores: Vec<&&rspirv::dr::Instruction> = insts
+                .iter()
+                .filter(|i| i.class.opcode == spirv::Op::Store && matches!(i.operands[0], rspirv::dr::Operand::IdRef(id) if id == var))
+                .collect();
+            assert_eq!(stores.len(), 1, "one store of the stencil value");
+            let mut seen = HashSet::new();
+            let mut todo = vec![match stores[0].operands[1] {
+                rspirv::dr::Operand::IdRef(id) => id,
+                _ => panic!("store value"),
+            }];
+            let mut extracts = Vec::new();
+            let mut count = 0usize;
+            while let Some(id) = todo.pop() {
+                if !seen.insert(id) {
+                    continue;
+                }
+                let Some(i) = defs.get(&id) else { continue };
+                count += 1;
+                let ids: Vec<u32> = i.operands.iter().filter_map(|o| if let rspirv::dr::Operand::IdRef(x) = o { Some(*x) } else { None }).collect();
+                if i.class.opcode == spirv::Op::BitFieldUExtract {
+                    extracts.push((consts.get(&ids[1]).copied(), consts.get(&ids[2]).copied()));
+                }
+                todo.extend(ids);
+            }
+            (count, extracts)
+        };
+        // Plain export: the stencil is the second source as it is, whatever else the Z export carries.
+        for en in [0x2, 0x3, 0x6, 0x7] {
+            let (count, extracts) = cone(en, false);
+            assert!(extracts.is_empty(), "plain EN {en:#x}: no field extract");
+            assert!(count >= 1);
+        }
+        // Compressed export: bits 23:16 of the first source dword, with and without the mask in the second.
+        for en in [0x3, 0xF] {
+            let (_, extracts) = cone(en, true);
+            assert_eq!(extracts, vec![(Some(16), Some(8))], "compressed EN {en:#x}");
+        }
+        // The same stencil value whatever the other channels are: the plain cone is one size for every combination.
+        let sizes: Vec<usize> = [0x2, 0x3, 0x6, 0x7].iter().map(|&en| cone(en, false).0).collect();
+        assert!(sizes.windows(2).all(|w| w[0] == w[1]), "{sizes:?}");
+        let sizes: Vec<usize> = [0x3, 0xF].iter().map(|&en| cone(en, true).0).collect();
+        assert!(sizes.windows(2).all(|w| w[0] == w[1]), "{sizes:?}");
+    }
+
+    /// `Spec::stencil_dropped`: the Z export's stencil channel is left out of the module (no `StencilExportEXT` capability, no
+    /// `SPV_EXT_shader_stencil_export` extension, no `FragStencilRefEXT` output, no `StencilRefReplacingEXT` mode) for every form of the
+    /// export (plain and compressed, alone and with the depth and the mask), and the depth and the mask stay. The early-fragment-test
+    /// decision is the same with the bit on and off (the export counts as present). A program with no stencil export is the same module
+    /// with the bit on and off, and the bit is part of the spec's words and hash only when set.
+    #[test]
+    fn a_dropped_stencil_export_leaves_no_declaration_and_changes_nothing_else() {
+        const STENCIL_REF_REPLACING: u32 = 5027;
+        const EARLY_FRAGMENT_TESTS: u32 = 9;
+        const DEPTH_REPLACING: u32 = 12;
+        let z_export = |en: u32, compr: bool, drop: bool, early: bool, early_ok: bool| {
+            let words = [0xF800_0000 | (8 << 4) | en | (u32::from(compr) << 10) | (1 << 11), 0x0302_0100, 0xBF81_0000];
+            let code = crate::decode_program(&words).unwrap();
+            let plan = crate::analysis::analyze(&code, 2, 0);
+            let mut spec = ps_spec(&[]);
+            spec.stencil_dropped = drop;
+            spec.early_tests = early;
+            spec.early_ok = early_ok;
+            let out = translate(&code, &plan, &spec).unwrap();
+            let mut loader = rspirv::dr::Loader::new();
+            rspirv::binary::parse_words(&out.spirv, &mut loader).unwrap();
+            let m = loader.module();
+            let builtin = |b: spirv::BuiltIn| m.annotations.iter().filter(|i| i.class.opcode == spirv::Op::Decorate
+                && i.operands.iter().any(|o| matches!(o, rspirv::dr::Operand::BuiltIn(x) if *x == b))).count();
+            let cap = m.capabilities.iter().any(|c| matches!(c.operands.first(), Some(rspirv::dr::Operand::Capability(spirv::Capability::StencilExportEXT))));
+            let ext = m.extensions.iter().any(|i| matches!(i.operands.first(), Some(rspirv::dr::Operand::LiteralString(n)) if n == "SPV_EXT_shader_stencil_export"));
+            let modes = execution_modes(&out.spirv);
+            assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+            (out.spirv.clone(), builtin(spirv::BuiltIn::FragStencilRefEXT), builtin(spirv::BuiltIn::FragDepth), builtin(spirv::BuiltIn::SampleMask), cap, ext, modes)
+        };
+        // Every form of the export that carries a stencil: plain with each channel combination, and compressed (stencil in X, mask in Y).
+        for (en, compr, depth, mask) in [(0x2, false, 0, 0), (0x3, false, 1, 0), (0x6, false, 0, 1), (0x7, false, 1, 1), (0x3, true, 0, 0), (0xF, true, 0, 1)] {
+            let (kept, k_stencil, k_depth, k_mask, k_cap, k_ext, k_modes) = z_export(en, compr, false, false, false);
+            assert_eq!((k_stencil, k_depth, k_mask, k_cap, k_ext), (1, depth, mask, true, true), "kept EN {en:#x} compr {compr}");
+            assert!(k_modes.contains(&STENCIL_REF_REPLACING));
+            let (dropped, d_stencil, d_depth, d_mask, d_cap, d_ext, d_modes) = z_export(en, compr, true, false, false);
+            assert_eq!((d_stencil, d_depth, d_mask, d_cap, d_ext), (0, depth, mask, false, false), "dropped EN {en:#x} compr {compr}");
+            assert!(!d_modes.contains(&STENCIL_REF_REPLACING), "{d_modes:?}");
+            assert_eq!(d_modes.contains(&DEPTH_REPLACING), depth == 1);
+            assert_ne!(kept, dropped, "the module differs: EN {en:#x} compr {compr}");
+            // The early-fragment-test decision is the one it was: a program with a stencil export never declares the mode, whatever the
+            // bit and the state say, and the other modes are the kept ones less StencilRefReplacing.
+            for (early, early_ok) in [(true, false), (false, true), (true, true)] {
+                let (_, _, _, _, _, _, k) = z_export(en, compr, false, early, early_ok);
+                let (_, _, _, _, _, _, d) = z_export(en, compr, true, early, early_ok);
+                assert!(!k.contains(&EARLY_FRAGMENT_TESTS) && !d.contains(&EARLY_FRAGMENT_TESTS), "EN {en:#x} compr {compr} early {early} ok {early_ok}");
+                assert_eq!(d, k.iter().copied().filter(|&m| m != STENCIL_REF_REPLACING).collect::<Vec<_>>());
+            }
+        }
+        // A program with no stencil channel (depth only, mask only, a compressed export with only the mask) is the same module either way.
+        for (en, compr) in [(0x1, false), (0x4, false), (0x5, false), (0xC, true)] {
+            for (early, early_ok) in [(false, false), (true, false), (false, true)] {
+                let kept = z_export(en, compr, false, early, early_ok);
+                let dropped = z_export(en, compr, true, early, early_ok);
+                assert_eq!(kept, dropped, "EN {en:#x} compr {compr}");
+                assert!(!kept.4 && !kept.5 && kept.1 == 0);
+            }
+        }
+        // A program with no Z export (a colour export) is the same module either way, and still declares the early tests when asked.
+        let words = [
+            0xc8160702, 0xc8220700, 0xc82e0701, 0xc85a0802, 0xc8280200, 0xc8290201, 0xc8260c02, 0xc8320c00, 0xf800180f, 0x160b0805, 0xbf810000,
+        ];
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let mut spec = ps_spec(&[(0, false), (1, true), (1, true), (2, true)]);
+        spec.early_tests = true;
+        let kept = translate(&code, &plan, &spec).unwrap();
+        spec.stencil_dropped = true;
+        let dropped = translate(&code, &plan, &spec).unwrap();
+        assert_eq!(kept.spirv, dropped.spirv);
+        assert!(execution_modes(&dropped.spirv).contains(&EARLY_FRAGMENT_TESTS));
+    }
+
+    /// `Spec::stencil_dropped` is part of the words and of the hash only when set: a spec with it clear has the words and the hash it
+    /// always had, and the words read back with it set.
+    #[test]
+    fn the_dropped_stencil_bit_is_part_of_the_key_only_when_set() {
+        use std::hash::{Hash, Hasher};
+        let hash = |s: &Spec| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            s.hash(&mut h);
+            h.finish()
+        };
+        let off = ps_spec(&[(0, false)]);
+        let mut on = off.clone();
+        on.stencil_dropped = true;
+        assert_ne!(off, on);
+        assert_ne!(off.to_words(), on.to_words());
+        assert_ne!(hash(&off), hash(&on));
+        assert_eq!(Spec::from_words(&on.to_words()).as_ref(), Some(&on));
+        assert_eq!(Spec::from_words(&off.to_words()).as_ref(), Some(&off));
+        // Only the flag mask differs; bit 36 is a bit of its own (the 36 flags before it keep their places).
+        let (a, b): (Vec<String>, Vec<String>) = (off.to_words().split(' ').map(String::from).collect(), on.to_words().split(' ').map(String::from).collect());
+        assert_eq!(a.len(), b.len());
+        let differing: Vec<usize> = (0..a.len()).filter(|&i| a[i] != b[i]).collect();
+        assert_eq!(differing, vec![6]);
+        let (ma, mb) = (u64::from_str_radix(&a[6], 16).unwrap(), u64::from_str_radix(&b[6], 16).unwrap());
+        assert_eq!(ma ^ mb, 1 << 36);
+        // The hash of a spec with it clear is the one before the field existed: it adds no word (the same spec twice, and a clone).
+        assert_eq!(hash(&off), hash(&off.clone()));
     }
 
     /// The colour outputs (Location, Index, component type) of a pixel stage that exports slots 0, 1 and 2, under `mrt`: a form

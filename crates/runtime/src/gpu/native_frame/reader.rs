@@ -1156,8 +1156,16 @@ impl Reader {
             // Hardware LOD statistics (the title reads one entry per counter bank later): a live engine records the kernel that writes them from its
             // feedback buffer (`lodfeed`); every other reader has no such buffer and names the packet, as it always did.
             pop::LOD_STATS => {
-                let buffer = addr64(a(0), a(1));
-                if buffer != 0 {
+                // The library writes four argument dwords (`sceAgcDcbGetLodStats`: buffer lo, hi, size, flags); another count would read the
+                // next packet's words as the flags.
+                let buffer = if n == 4 { addr64(a(0), a(1)) } else { 0 };
+                if n != 4 {
+                    self.skips.note(super::lodfeed::packet_name::LENGTH);
+                    if self.lod.is_some() {
+                        // The game asked for a report that is not made: the counts the next packet holds span more than one interval.
+                        super::lodfeed::packet_refused();
+                    }
+                } else if buffer != 0 {
                     match &self.lod {
                         Some(sink) => {
                             if let Err(why) = sink.lod_stats(buffer, a(2), a(3)) {

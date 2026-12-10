@@ -326,6 +326,11 @@ pub fn border_color_swizzle() -> bool {
 
 /// Whether `borderColorSwizzleFromImage` is enabled too (a sampler needs no mapping: the implementation reads the view's).
 pub fn border_color_swizzle_from_image() -> bool {
+    // (Tests only: a made-up device report of the calling thread, so no test depends on which device another test opened.)
+    #[cfg(test)]
+    if let Some(report) = crate::mem::test_state::device_report::border_from_image() {
+        return report;
+    }
     BORDER_COLOR_SWIZZLE_FROM_IMAGE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -980,10 +985,12 @@ fn init_inner() -> Result<(), String> {
             subgroup32,
             if compute_full32 { "available" } else { "unavailable (lane identity programs are refused)" }
         );
-        if subgroup_size != 32 {
+        // Where the default is not 32, a stage the device cannot give 32 lanes does not run modules with cross-lane operations: they are
+        // refused by name when loaded (`offer_modes::REFUSAL_SUBGROUP_SIZE`), so this is a row, not a warning.
+        if modes.subgroup_default_not_32 {
             let left = (vk::ShaderStageFlags::COMPUTE | vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::GEOMETRY | vk::ShaderStageFlags::FRAGMENT) & !subgroup32;
             if !left.is_empty() {
-                crate::warn!("Vulkan subgroups: {left:?} programs run in subgroups of the device's choice ({subgroup_size} by default): cross-lane operations written for 32 lanes there approximate the title's (untested off NVIDIA)");
+                crate::info!("Vulkan subgroups: modules with cross-lane operations in {left:?} are refused ({}): the device runs those stages in subgroups of {subgroup_size} and does not let a pipeline require 32", crate::gpu::offer_modes::REFUSAL_SUBGROUP_SIZE);
             }
         }
         let first_instance = instance.get_physical_device_features(pdev).draw_indirect_first_instance != 0;

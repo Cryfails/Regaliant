@@ -238,6 +238,17 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
                 tr.set_sreg(s, v)?;
             }
             tr.local_index = Some(idx);
+            // A padded group (`Spec::lane_pad`): an invocation past the group's threads is a lane with no work-item, which starts with its
+            // EXEC bit 0 (RDNA 2 ISA, section 3.12.1, Table 6: EXEC is "workitem valid mask") and so writes nothing until the program turns
+            // its bit on. In wave-mask mode the entry masks are the valid masks already (`translate`), the lane's own bit in them is 0.
+            if tr.pad_threads != 0 && !tr.wave_masks {
+                let threads: u32 = tr.spec.cs_local_size.iter().map(|&x| x.max(1)).product();
+                let kt = tr.u(threads);
+                let valid = e(tr.b.u_less_than(tr.t.bool_, None, idx, kt))?;
+                let (one, zero) = (tr.u(1), tr.u(0));
+                let lo = e(tr.b.select(tr.t.u32, None, valid, one, zero))?;
+                tr.set_sreg(crate::OP_EXEC_LO as u32, lo)?;
+            }
             // (Subgroup waves: lanes numbered within the subgroup, `T::lane`.)
             if !tr.sg_waves {
                 let km = tr.u(if tr.spec.wave64 { 63 } else { 31 });
@@ -4589,10 +4600,13 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
                 slice_guard(tr, ins, image, l, false, Layers::of(rdim, storage))?;
             }
             let coord = int_coord(tr, idim, rdim, cs)?;
+            // The level operand's raw dword (`lodfeed::after_operand` counts it).
+            let mut level_raw = None;
             let res = if storage {
                 // image_load_mip reads the level its operand selects.
                 let img = if mips && name == "image_load_mip" {
                     let lod = ad.take_int(tr, a16)?;
+                    level_raw = Some(lod);
                     mip_view(tr, var, img_ty, lod, bind)?
                 } else {
                     image
@@ -4604,12 +4618,16 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
             } else {
                 let lod = if name == "image_load_mip" {
                     let v = ad.take_int(tr, a16)?;
+                    level_raw = Some(v);
                     tr.to_i(v)?
                 } else {
                     tr.i(0)
                 };
                 e(tr.b.image_fetch(res_ty, None, image, coord, Some(ImageOperands::LOD), [Operand::IdRef(lod)]))?
             };
+            if tr.spec.bindless && tr.spec.lod_stats {
+                super::lodfeed::after_operand(tr, ins, level_raw)?;
+            }
             if d16 {
                 // Enabled components packed as 16-bit halves, two per VGPR.
                 let mut halves = Vec::new();
@@ -4656,8 +4674,10 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
             // written.
             let mut target = image;
             let mut in_range = None;
+            let mut level_raw = None;
             if name == "image_store_mip" {
                 let lod = ad.take_int(tr, a16)?;
+                level_raw = Some(lod);
                 if mips {
                     target = mip_view(tr, var, img_ty, lod, bind)?;
                     in_range = Some(mip_in_range(tr, ins, lod)?);
@@ -4712,7 +4732,11 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
             if let Some(k) = in_range {
                 act = e(tr.b.logical_and(tr.t.bool_, None, act, k))?;
             }
-            tr.guarded(act, &mut |tr| ok(tr.b.image_write(target, coord, texel, None, [])))
+            tr.guarded(act, &mut |tr| ok(tr.b.image_write(target, coord, texel, None, [])))?;
+            if tr.spec.bindless && tr.spec.lod_stats {
+                super::lodfeed::after_operand(tr, ins, level_raw)?;
+            }
+            Ok(())
         }
         n if n.starts_with("image_atomic_") => {
             // RDNA2 ISA, MIMG atomics: "tmp = MEM[ADDR]; MEM[ADDR] = op(tmp, DATA); RETURN_DATA = tmp" on 32 bits, the
@@ -4756,7 +4780,12 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
                     }
                 }
                 Ok(())
-            })
+            })?;
+            // An atomic has no level operand: the view's level (its base level).
+            if tr.spec.bindless && tr.spec.lod_stats {
+                super::lodfeed::after_operand(tr, ins, None)?;
+            }
+            Ok(())
         }
         "image_get_resinfo" => {
             // [width, height, depth or layers, levels]
@@ -5910,12 +5939,28 @@ fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Word, si: Opt
     // After the sample (its sampled image is consumed in this block; the
     // statistics open blocks of their own).
     if tr.spec.bindless && tr.spec.lod_stats {
-        // The fixed layout: the feedback buffer by address, the level the card's own (`lodfeed`); the forms it has no rule for add nothing
-        // (the runtime names a counted T# they read, at the packet).
+        // The fixed layout: the feedback buffer by address, the level the card's own or an estimate by the form's rule (`lodfeed`; the runtime
+        // names the estimate, `lod_stats_estimate:<form>`, where a counted T# is read by it).
         let msaa = matches!(rdim, ImageDim::D2Msaa | ImageDim::D2MsaaArray);
-        let form = super::lodfeed::lod_form(name, tr.spec.stage, msaa);
+        let lu = super::lodfeed::lod_use(name, tr.spec.stage, msaa);
+        // Gradients of a cube are replaced by LOD 0 in the read above: the level Vulkan selects is that of an explicit LOD 0.
+        let form = if lu.form == super::lodfeed::LodForm::Gradient && cube { super::lodfeed::LodForm::ExplicitZero } else { lu.form };
         if form.handled() {
-            super::lodfeed::after_sample(tr, ins, simg, coord, rdim, form, bias, lod_or_clamp)?;
+            let grad = match (&derivs, cube) {
+                (Some((dx, dy)), false) => Some((dx.as_slice(), dy.as_slice())),
+                _ => None,
+            };
+            let s = super::lodfeed::SampleIn {
+                image,
+                simg,
+                coord,
+                rdim,
+                bias,
+                lod: if has_l { lod_or_clamp } else { None },
+                clamp: if has_cl && !has_l { lod_or_clamp } else { None },
+                grad,
+            };
+            super::lodfeed::after_sample(tr, ins, &s, form)?;
         }
     } else if tr.lod_stats_var.is_some() && !gather && !has_c {
         let how = match (&derivs, cube) {
@@ -6068,6 +6113,11 @@ fn clip_distances(tr: &mut T, z: Word, w: Word) -> R<()> {
 /// the compiler above emits them, so the same bits go to the same built-ins. Which channels the hardware reads is the stage's
 /// SPI_SHADER_Z_FORMAT (`Spec` does not carry it: the store build checks each MRTZ export against the format its pixel shader's
 /// header records, `wholeset::relayout`).
+///
+/// With `Spec::stencil_dropped` the stencil channel is not emitted: no value, no output, no `StencilExportEXT` capability or
+/// extension and no `StencilRefReplacingEXT` mode (the runtime sets it only for a draw whose stencil test reads no exported value;
+/// Vulkan: the exported value "will be used as the stencil reference value used in stencil testing", so nothing reads it). The
+/// export is noted in `T::stencil_dropped` for the early-fragment-test decision. The depth and the mask are emitted as before.
 fn mrtz(tr: &mut T, ins: &Inst, vals: &[Word], act: Word) -> R<()> {
     let en = ins.exp_en();
     let (u, f) = (tr.t.u32, tr.t.f32);
@@ -6079,10 +6129,14 @@ fn mrtz(tr: &mut T, ins: &Inst, vals: &[Word], act: Word) -> R<()> {
             return Ok(());
         }
         if en & 3 != 0 {
-            let x = tr.to_u(vals[0])?;
-            let k16 = tr.u(16);
-            let k8 = tr.u(8);
-            stencil = Some(e(tr.b.bit_field_u_extract(u, None, x, k16, k8))?);
+            if tr.spec.stencil_dropped {
+                tr.stencil_dropped = true;
+            } else {
+                let x = tr.to_u(vals[0])?;
+                let k16 = tr.u(16);
+                let k8 = tr.u(8);
+                stencil = Some(e(tr.b.bit_field_u_extract(u, None, x, k16, k8))?);
+            }
         }
         if en & 0xC != 0 {
             let y = tr.to_u(vals[1])?;
@@ -6095,7 +6149,11 @@ fn mrtz(tr: &mut T, ins: &Inst, vals: &[Word], act: Word) -> R<()> {
             depth = Some(tr.to_f(vals[0])?);
         }
         if en & 2 != 0 {
-            stencil = Some(tr.to_u(vals[1])?);
+            if tr.spec.stencil_dropped {
+                tr.stencil_dropped = true;
+            } else {
+                stencil = Some(tr.to_u(vals[1])?);
+            }
         }
         if en & 4 != 0 {
             mask = Some(tr.to_u(vals[2])?);

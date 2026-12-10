@@ -120,6 +120,23 @@ pub(crate) struct Device {
     pub(in crate::gpu) store: Option<super::store::startup::NativeStore>,
 }
 
+/// The feature structures the physical device reported for the extensions the engine asks for (`Enable::query`; a unit test builds one
+/// from a made-up report).
+pub(in crate::gpu) struct Report {
+    pub object: vk::PhysicalDeviceShaderObjectFeaturesEXT<'static>,
+    pub eds1: vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT<'static>,
+    pub eds2: vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT<'static>,
+    pub eds3: vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT<'static>,
+    pub vertex: vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT<'static>,
+    pub legacy_vertex: LegacyVertexAttributesFeatures,
+    pub clip: vk::PhysicalDeviceDepthClipEnableFeaturesEXT<'static>,
+    pub clip_control: vk::PhysicalDeviceDepthClipControlFeaturesEXT<'static>,
+    pub provoking: vk::PhysicalDeviceProvokingVertexFeaturesEXT<'static>,
+    pub clamp_control: DepthClampControlFeatures,
+    pub list_restart: vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT<'static>,
+    pub bias_control: vk::PhysicalDeviceDepthBiasControlFeaturesEXT<'static>,
+}
+
 /// Feature structures are kept alive through vkCreateDevice.
 pub(in crate::gpu) struct Enable {
     object: vk::PhysicalDeviceShaderObjectFeaturesEXT<'static>,
@@ -203,6 +220,20 @@ impl Enable {
             }
             unsafe { instance.get_physical_device_features2(physical, &mut features) };
         }
+        Self::from_report(has, core, limits, Report { object, eds1, eds2, eds3, vertex, legacy_vertex, clip, clip_control, provoking, clamp_control, list_restart, bias_control })
+    }
+
+    /// What the device enables, from what it reports: the queried feature structures (`Report`), the names of the extensions it offers
+    /// (`has`), its core features and limits. No device is touched, so a unit test with a made-up report builds the same chain device
+    /// creation does (`chain`).
+    pub(in crate::gpu) fn from_report(
+        has: impl Fn(&CStr) -> bool,
+        core: &vk::PhysicalDeviceFeatures,
+        limits: &vk::PhysicalDeviceLimits,
+        report: Report,
+    ) -> Option<Self> {
+        let Report { object, eds1, eds2, eds3, vertex, legacy_vertex, clip, clip_control, provoking, clamp_control, list_restart, bias_control } = report;
+        let has_eds3 = has(ext::extended_dynamic_state3::NAME);
         if object.shader_object == vk::FALSE {
             return None;
         }
@@ -368,5 +399,119 @@ impl Enable {
             crate::gpu::vk::defer::register_shader_objects(&shaders);
             Device { shaders, capabilities: features.capabilities, cache: Default::default(), store: None }
         })
+    }
+}
+
+#[cfg(test)]
+impl Report {
+    /// A made-up device report that offers every feature the engine asks for (every Bool32 after the header set).
+    pub(in crate::gpu) fn all_on() -> Self {
+        fn on<T>(t: &mut T) {
+            let words = (std::mem::size_of::<T>() - 16) / 4;
+            // SAFETY: a plain `#[repr(C)]` feature structure of Bool32 fields after its 16-byte header.
+            unsafe {
+                let p = (t as *mut T).cast::<u8>().add(16).cast::<u32>();
+                for i in 0..words {
+                    p.add(i).write(1);
+                }
+            }
+        }
+        let mut report = Self {
+            object: Default::default(),
+            eds1: Default::default(),
+            eds2: Default::default(),
+            eds3: Default::default(),
+            vertex: Default::default(),
+            legacy_vertex: Default::default(),
+            clip: Default::default(),
+            clip_control: Default::default(),
+            provoking: Default::default(),
+            clamp_control: DepthClampControlFeatures::new(true),
+            list_restart: Default::default(),
+            bias_control: Default::default(),
+        };
+        on(&mut report.object);
+        on(&mut report.eds1);
+        on(&mut report.eds2);
+        on(&mut report.eds3);
+        on(&mut report.vertex);
+        on(&mut report.legacy_vertex);
+        on(&mut report.clip);
+        on(&mut report.clip_control);
+        on(&mut report.provoking);
+        on(&mut report.list_restart);
+        on(&mut report.bias_control);
+        report
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn core() -> vk::PhysicalDeviceFeatures {
+        let mut f = vk::PhysicalDeviceFeatures::default();
+        // SAFETY: a plain structure of Bool32 fields.
+        unsafe {
+            let p = (&mut f as *mut vk::PhysicalDeviceFeatures).cast::<u32>();
+            for i in 0..std::mem::size_of::<vk::PhysicalDeviceFeatures>() / 4 {
+                p.add(i).write(1);
+            }
+        }
+        f
+    }
+
+    fn types(info: &vk::DeviceCreateInfo<'_>) -> Vec<i32> {
+        let mut out = vec![];
+        let mut node = info.p_next.cast::<vk::BaseInStructure>();
+        while !node.is_null() {
+            // SAFETY: the nodes are the structures of the `Enable` the caller holds, linked by `chain`.
+            unsafe {
+                out.push((*node).s_type.as_raw());
+                node = (*node).p_next;
+            }
+        }
+        out
+    }
+
+    /// A device that offers everything enables the list restart and depth bias control structures and their extensions, and chains them.
+    #[test]
+    fn device_chain_of_a_device_offering_everything_holds_the_list_restart_and_bias_control_structures() {
+        let limits = vk::PhysicalDeviceLimits { max_draw_indirect_count: 8, ..Default::default() };
+        let mut enable = Enable::from_report(|_| true, &core(), &limits, Report::all_on()).expect("shader objects offered");
+        assert!(enable.capabilities.list_restart && enable.capabilities.depth_bias_float);
+        let names: Vec<_> = enable.names().collect();
+        assert!(names.contains(&c"VK_EXT_primitive_topology_list_restart") && names.contains(&c"VK_EXT_depth_bias_control"));
+        let core = core();
+        let info = enable.chain(vk::DeviceCreateInfo::default().enabled_features(&core));
+        let t = types(&info);
+        assert_eq!(t.len(), 12);
+        assert!(t.contains(&vk::StructureType::PHYSICAL_DEVICE_PRIMITIVE_TOPOLOGY_LIST_RESTART_FEATURES_EXT.as_raw()));
+        assert!(t.contains(&vk::StructureType::PHYSICAL_DEVICE_DEPTH_BIAS_CONTROL_FEATURES_EXT.as_raw()));
+    }
+
+    /// Must change nothing for a device without them: not offered (or reported off) means no structure, no extension, no capability.
+    #[test]
+    fn device_chain_without_the_list_restart_and_bias_control_extensions_holds_neither() {
+        let limits = vk::PhysicalDeviceLimits::default();
+        let not_offered = |n: &CStr| n != c"VK_EXT_primitive_topology_list_restart" && n != c"VK_EXT_depth_bias_control";
+        let mut enable = Enable::from_report(not_offered, &core(), &limits, Report::all_on()).expect("shader objects offered");
+        assert!(!enable.capabilities.list_restart && !enable.capabilities.depth_bias_float);
+        let core = core();
+        let info = enable.chain(vk::DeviceCreateInfo::default().enabled_features(&core));
+        let t = types(&info);
+        assert_eq!(t.len(), 10);
+        assert!(!t.contains(&vk::StructureType::PHYSICAL_DEVICE_PRIMITIVE_TOPOLOGY_LIST_RESTART_FEATURES_EXT.as_raw()));
+        assert!(!t.contains(&vk::StructureType::PHYSICAL_DEVICE_DEPTH_BIAS_CONTROL_FEATURES_EXT.as_raw()));
+        // Reported off while offered: the same.
+        let mut off = Report::all_on();
+        off.list_restart = Default::default();
+        off.bias_control = Default::default();
+        let enable = Enable::from_report(|_| true, &core, &limits, off).expect("shader objects offered");
+        assert!(!enable.capabilities.list_restart && !enable.capabilities.depth_bias_float);
+        // No shader object feature: no device of the engine's.
+        let mut none = Report::all_on();
+        none.object = Default::default();
+        assert!(Enable::from_report(|_| true, &core, &limits, none).is_none());
     }
 }

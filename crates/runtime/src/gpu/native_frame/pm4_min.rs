@@ -76,9 +76,9 @@ pub(super) const CTX_INDEX_FORM_DETAIL: u32 = 0x2_0000;
 
 /// The BRANCH words the library defines (`sceAgcCbBranch`): the first word is `(mode & 3) | (func & 7) << 8` and the two target words are
 /// `size & 0xFFFFF | (cp & 3) << 28` (the cache policy, all four values defined as for INDIRECT_BUFFER's `cache_policy`). The walk reads the compare
-/// function (bits 10:8) and the sizes (19:0) and nothing else: no source defines what `mode` (bits 1:0) asks of the walk or any bit
-/// the library does not write, so a packet with one set is named `private_field_unmodelled:<op>` and not run.
-const BRANCH_CTL_DEFINED: u32 = 7 << 8;
+/// function (bits 10:8) and the sizes (19:0) and nothing else, and the mode bits 1:0, which `Reader::branch_fields_defined` takes as the mode 0
+/// call-and-return walk (counted `branch_mode_as_call:<mode>`): any bit the library does not write is named `private_field_unmodelled:<op>` and not run.
+const BRANCH_CTL_DEFINED: u32 = 7 << 8 | 3;
 const BRANCH_TARGET_DEFINED: u32 = 0xF_FFFF | 3 << 28;
 
 /// Whether a BRANCH carries a bit in its control word or in either target word that no source defines.

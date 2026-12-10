@@ -550,7 +550,8 @@ fn hex_literals(code: &str) -> Vec<u32> {
 fn a_set_register_run_sets_exactly_the_bits_of_its_registers() {
     let mut rig = Rig::new();
     rig.run(&cat(&[pkt(op::SET_CONTEXT_REG, &[0x10, 1, 2, 3]), pkt(op::SET_CONTEXT_REG_INDEX, &[0x200, 9])]));
-    assert_eq!(rig.bits(Space::Ctx), [0x10, 0x11, 0x12, 0x200]);
+    // SET_CONTEXT_REG_INDEX has no packet layout in any source: it is named (`reg_index_unmodelled`) and writes nothing (`pm4_min`).
+    assert_eq!(rig.bits(Space::Ctx), [0x10, 0x11, 0x12]);
     assert_eq!(rig.reader.reg(Space::Ctx, 0x11), 2);
     rig.run(&pkt(op::SET_SH_REG, &[0x20C, 5, 6]));
     assert_eq!(rig.bits(Space::Sh), [0x20C, 0x20D]);
@@ -836,7 +837,7 @@ fn acb_reset_gives_the_console_default_to_every_register_the_console_names() {
     rig.reader.regs.set(Space::Sh, 0x3FF, 3);
     rig.reader.regs.set(Space::Uc, 0x242, 4);
     rig.reader.regs.set(Space::Ctx, 0x40, 5);
-    rig.run(&private(pop::ACB_RESET, &[]));
+    rig.run(&private(pop::ACB_RESET, &[0]));
     for i in 0..SH_DWORDS as u32 {
         match named.iter().find(|e| e.0 == i) {
             Some(&(_, v)) => {
@@ -880,7 +881,7 @@ fn a_register_written_after_acb_reset_is_proven_the_others_stay_unset() {
         v
     };
     let mut rig = Rig::new();
-    rig.run(&cat(&[private(pop::ACB_RESET, &[]), pkt(op::SET_SH_REG, &[0x207, 1, 2, 3])]));
+    rig.run(&cat(&[private(pop::ACB_RESET, &[0]), pkt(op::SET_SH_REG, &[0x207, 1, 2, 3])]));
     assert_eq!(rig.bits(Space::Sh), with(&[0x207, 0x208, 0x209]));
     assert!(rig.reader.regs.proof.sh_reset_test(0x20A) && !rig.reader.regs.proof.sh_reset_test(0x207));
     // A named register the game writes takes the game's value.
@@ -894,7 +895,7 @@ fn a_register_written_after_acb_reset_is_proven_the_others_stay_unset() {
     rig.run(&pkt(op::WRITE_DATA, &[0, 0xB000 + 4 * 0x310, 0, 5]));
     assert!(rig.reader.regs.proven(Space::Sh, 0x310));
     // A second reset takes them all again: the named registers back to their default, the rest unproven.
-    rig.run(&private(pop::ACB_RESET, &[]));
+    rig.run(&private(pop::ACB_RESET, &[0]));
     assert_eq!(rig.bits(Space::Sh), named);
     assert_eq!(rig.reader.reg(Space::Sh, 0x204), 0);
     assert!(rig.reader.regs.proof.sh_reset_test(0x207) && rig.reader.regs.proof.sh_reset_test(0x310) && !rig.reader.regs.proof.sh_reset_test(0x204));
@@ -932,7 +933,7 @@ fn a_register_unproven_after_the_reset_for_another_reason_keeps_the_plain_name()
     // A predicated write after the reset: the register keeps its value and is unproven by the predicate, not by the reset.
     let mut rig = Rig::new();
     let set_pred = pkt(op::SET_PREDICATION, &[(1 << 16) | (1 << 8), (BASE + 0x100) as u32 & !0xF, 0]);
-    rig.run(&cat(&[private(pop::ACB_RESET, &[]), set_pred, predicated(pkt(op::SET_SH_REG, &[0x204, 9])), predicated(pkt(op::SET_SH_REG, &[0x208, 4]))]));
+    rig.run(&cat(&[private(pop::ACB_RESET, &[0]), set_pred, predicated(pkt(op::SET_SH_REG, &[0x204, 9])), predicated(pkt(op::SET_SH_REG, &[0x208, 4]))]));
     // The named register (default 0) and the unnamed one: both keep the written value, both lose the proof for the predicate's reason, plain name.
     assert_eq!((rig.reader.reg(Space::Sh, 0x204), rig.reader.reg(Space::Sh, 0x208)), (9, 4));
     assert!(!rig.reader.regs.proven(Space::Sh, 0x204) && !rig.reader.regs.proof.sh_reset_test(0x204));
@@ -1108,7 +1109,7 @@ fn a_write_the_walk_does_not_carry_out_clears_the_bits_it_would_have_changed() {
     // ACB_RESET: only the SH registers the console names are proven (as their default); the others stay.
     let mut rig = Rig::new();
     setup(&mut rig);
-    rig.run(&private(pop::ACB_RESET, &[]));
+    rig.run(&private(pop::ACB_RESET, &[0]));
     assert_eq!(rig.bits(Space::Sh), named_sh().iter().map(|e| e.0).collect::<Vec<_>>());
     assert_eq!(rig.reader.reg(Space::Sh, 0x20C), 0);
     assert_eq!((rig.bits(Space::Uc).len(), rig.bits(Space::Ctx)), (4, vec![0x40]));
@@ -1207,7 +1208,7 @@ fn a_dispatch_whose_compute_registers_are_not_all_written_is_refused_by_the_regi
     // After the queue's reset only the registers the console names are proven (as their default: COMPUTE_START_X/Y/Z are 0): the dispatch is refused
     // by the first compute register the console does not name (COMPUTE_NUM_THREAD_X), named for the reset, and nothing reaches the consumer.
     // (A program is looked up first: with COMPUTE_PGM written again the first register the game did not write is the one named.)
-    rig.run(&cat(&[private(pop::ACB_RESET, &[]), pgm(), go()]));
+    rig.run(&cat(&[private(pop::ACB_RESET, &[0]), pgm(), go()]));
     assert!(refused(&rig).contains(&"register_unset_after_acb_reset:COMPUTE_NUM_THREAD_X"), "{:?}", refused(&rig));
     assert!(!refused(&rig).contains(&"register_unset_after_acb_reset:COMPUTE_START_X"), "{:?}", refused(&rig));
     assert_eq!(recorded(&rig), 2);
@@ -1217,14 +1218,14 @@ fn a_dispatch_whose_compute_registers_are_not_all_written_is_refused_by_the_regi
     // RSRC2 and the 16 user data registers (0x240 to 0x24F) are named by the console too: after a reset with the program and the start and thread
     // registers written, it runs on RSRC2's default; and with user data asked for (RSRC2 written) it runs on the user data's console default, with
     // no refusal by the reset's name for either.
-    rig.run(&cat(&[private(pop::ACB_RESET, &[]), pgm(), groups(), go()]));
+    rig.run(&cat(&[private(pop::ACB_RESET, &[0]), pgm(), groups(), go()]));
     assert!(!refused(&rig).contains(&"register_unset_after_acb_reset:COMPUTE_PGM_RSRC2"), "{:?}", refused(&rig));
     assert_eq!(recorded(&rig), 4);
     rig.run(&cat(&[pkt(op::SET_SH_REG, &[0x213, 1 << 1]), go()]));
     assert!(!refused(&rig).contains(&"register_unset_after_acb_reset:COMPUTE_USER_DATA_0"), "{:?}", refused(&rig));
     assert_eq!(recorded(&rig), 5);
     // A third reset, then only the program and the thread counts written (START never): it runs, and COMPUTE_START_X never took the reset's name.
-    rig.run(&cat(&[private(pop::ACB_RESET, &[]), pgm(), threads_only(), go()]));
+    rig.run(&cat(&[private(pop::ACB_RESET, &[0]), pgm(), threads_only(), go()]));
     assert_eq!(recorded(&rig), 6);
     assert!(!refused(&rig).iter().any(|n| n.ends_with("COMPUTE_START_X") && n.starts_with("register_unset")), "{:?}", refused(&rig));
 }
@@ -1259,7 +1260,7 @@ fn a_dispatch_is_not_refused_for_compute_start_on_a_new_queue_or_after_a_reset()
     // After an ACB_RESET the console's registers hold their default again (START 0, RSRC2 as the console names it): the program alone is not enough,
     // the dispatch is refused by the first register the console does not name, by the reset's name, and no plain register_unwritten name is added.
     let before = refused(&rig);
-    rig.run(&cat(&[private(pop::ACB_RESET, &[]), pgm(), go()]));
+    rig.run(&cat(&[private(pop::ACB_RESET, &[0]), pgm(), go()]));
     let added: Vec<_> = refused(&rig).into_iter().filter(|n| !before.contains(n)).collect();
     assert_eq!(added, ["register_unset_after_acb_reset:COMPUTE_NUM_THREAD_X"]);
     assert_eq!(recorded(&rig), 1);
@@ -1268,7 +1269,7 @@ fn a_dispatch_is_not_refused_for_compute_start_on_a_new_queue_or_after_a_reset()
     assert_eq!(recorded(&rig), 2);
     assert_eq!(rig.reader.reg(Space::Sh, 0x204), 0);
     // A second reset, then the same: the thread counts are lost again and the console's are back.
-    rig.run(&cat(&[private(pop::ACB_RESET, &[]), pgm(), threads(), go()]));
+    rig.run(&cat(&[private(pop::ACB_RESET, &[0]), pgm(), threads(), go()]));
     assert_eq!(recorded(&rig), 3);
 }
 

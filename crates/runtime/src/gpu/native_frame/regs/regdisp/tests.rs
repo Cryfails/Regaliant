@@ -164,7 +164,8 @@ fn the_tile_steering_override_is_no_effect_device_tuning_and_a_write_changes_not
     assert_eq!(disp_of_addr(0x28358), Disp::Applied("R7"));
     assert_eq!(disp_of_addr(0x28360), Disp::Refused(Class::NotCommandState));
     for v in [0, 1, 0x2A00_126A, 0xFFFF_FFFF] {
-        assert!(write(0x2835C, v).1.is_empty(), "{v:#x}");
+        // (The register layout label of a value that sets a bit only one table defines is its own count, not a class line: `class_lines`.)
+        assert!(class_lines(&write(0x2835C, v).1).is_empty(), "{v:#x}");
         // After a CLEAR_STATE it holds AMD's reset value (0) and is proven by it; written, the game's value; either way the proof of every other
         // register is as it was, and no draw applies it (it is in no `DRAW_CTX` entry).
         let i = (0x2835C - CTX_BASE) / 4;

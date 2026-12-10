@@ -324,13 +324,14 @@ fn cp1_branch_fields_no_source_defines_are_named_and_a_defined_branch_takes_the_
         let r = run(3 << 8, 3 | cp << 28, 6 | cp << 28, 5, 5);
         assert_eq!((r.reader.counts.draws, r.reader.skips.is_empty()), (1, true), "cp {cp}");
     }
-    // Every control bit outside the function field, one at a time. The mode bits 1:0 refuse under the mode's own name (`branch_mode_unmodelled`,
-    // the stricter, more specific refusal of the BRANCH field rule); every other bit is `private_field_unmodelled:8`.
+    // Every control bit outside the function field, one at a time. The mode bits 1:0 are the library's own: the packet runs as the mode 0
+    // call-and-return walk and is counted `branch_mode_as_call:<mode>` (the compare picks target one: one draw); every other bit is
+    // `private_field_unmodelled:8` and no target is walked.
     for bit in (0..8).chain(11..32) {
         let r = run(3 << 8 | 1 << bit, 3, 6, 5, 5);
-        let want = if bit < 2 { format!("branch_mode_unmodelled:{}", 1u32 << bit) } else { "private_field_unmodelled:8".to_string() };
+        let (want, draws) = if bit < 2 { (format!("branch_mode_as_call:{}", 1u32 << bit), 1) } else { ("private_field_unmodelled:8".to_string(), 0) };
         assert_eq!(r.named(), vec![(want, 1)], "ctl bit {bit}");
-        assert_eq!(r.reader.counts.draws, 0, "ctl bit {bit}: no target walked");
+        assert_eq!(r.reader.counts.draws, draws, "ctl bit {bit}");
     }
     // Every target-word bit outside size and cache policy, in either word.
     for bit in (20..28).chain(30..32) {

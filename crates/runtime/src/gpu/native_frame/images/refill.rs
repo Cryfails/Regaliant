@@ -1,0 +1,565 @@
+//! Cells of an image the arena holds newer bytes of: marked at the write, refilled at the next read or write of the cell
+//! (R18 step 2; COVERAGE mem-0018, mem-0019, mem-0046 to mem-0049, ex7 rows 0003, 0005, 0160, 0161).
+//!
+//! A `VkImage` in optimal tiling is its own allocation: a buffer, CP, DMA or fill write over the guest memory it was made from
+//! is not in the image (Vulkan, "Memory Aliasing": two aliases of one memory interpret its contents consistently only when both are
+//! host-accessible, or both are images created with identical parameters; a buffer and an optimal-tiling image are neither). A
+//! native engine therefore copies explicitly: `vkCmdCopyBufferToImage` after the bytes changed (Vulkan, "Copying Data Between Buffers
+//! and Images"), here through the engine's own detile kernel (`gpudetile.rs`, the same one an image made over written memory takes
+//! its first contents by), so the bytes move in the image's order and nothing is converted: exact for every format, and a fill is a
+//! write like any other (its value rule does not matter).
+//!
+//! The marks are the engine's own bookkeeping of its own writes (`ImageStore::memory_written`): per write one sorted lookup in an
+//! index of the surfaces' guest ranges (rebuilt only when a surface comes, goes or grows) and, for each surface it meets, the (level,
+//! layer) cells whose bytes the write reached (`Entry::cells_meeting`). Nothing reads GPU memory, nothing is watched per frame.
+//!
+//! A cell is served before the first command that reads or writes it (a texture or storage T#, a colour or depth target): the draw's
+//! rendering instance has not begun when its resources are resolved, so the transfers are recorded outside it, in command order.
+//! Which bytes are newest is decided by the stamps the engine already keeps (`guestsync.rs`): where the arena's writes cover the
+//! whole cell and are newer than the image's own last write of its layer, the arena holds every byte of the cell (one detile
+//! dispatch and one buffer-to-image copy); where they cover it only in part, the image's own newer bytes go to the arena first
+//! (`sync_to_arena_of`, the existing path, which refuses by name what it cannot give) and the whole cell is then refilled.
+//!
+//! Where the refill cannot be done the read or write is refused by the reason's name, never silent: a layer the kernel cannot take, a
+//! depth cell on a device without `VK_EXT_depth_range_unrestricted` (`image_refill_depth_range`), a depth packing no buffer copy defines
+//! (`image_refill_depth_packing`), a cell whose guest bytes the layout does not give (`image_memory_write_not_applied`).
+//!
+//! Cost. Per recorded buffer, CP, DMA or fill write: one binary search and, for each surface it meets, one pass over that surface's
+//! cells inside the write's reach. Per texture or target use: one hash-map emptiness test while nothing is marked, one lookup of the
+//! image's base otherwise. Per cell served: GPU about 3 times the cell's bytes (one dispatch reads them, writes them tightly packed,
+//! the copy reads them again), one barrier pair around the dispatches and one image layout use per image served, and the sync of the
+//! layer first when the write was partial. Batched per image used: every cell of the T# view or target is in the same dispatch list
+//! and the same copy. A draw whose images have no marked cell pays nothing more.
+
+use super::*;
+use ash::vk::Handle;
+
+/// The cells of one image whose newest bytes are the arena's.
+#[derive(Debug)]
+pub(super) struct Record {
+    /// The image when the cells were marked (`vk::Image` raw handle) and the store's `grown` count then: an image made again since
+    /// from the arena holds the bytes already (no cell is owed); one grown since carried its old layers (the cells are kept).
+    image: u64,
+    grown: u64,
+    /// Every cell (a write whose cells the layout does not give).
+    all: bool,
+    cells: BTreeSet<(u32, u32)>,
+}
+
+impl Record {
+    #[cfg(test)]
+    pub(super) fn cells(&self) -> &BTreeSet<(u32, u32)> {
+        &self.cells
+    }
+
+    #[cfg(test)]
+    pub(super) fn all(&self) -> bool {
+        self.all
+    }
+}
+
+/// The sorted index of the surfaces' guest ranges (the same facts `guestsync::Homes` indexes for buffer readers; kept here so the
+/// two do not share a lock on the write path).
+#[derive(Default)]
+struct Index {
+    epoch: Option<u64>,
+    /// (first byte, end, base), sorted.
+    spans: Vec<(u64, u64, u64)>,
+    /// The greatest end among `spans[..=i]`.
+    reach: Vec<u64>,
+}
+
+/// The store's refill state.
+#[derive(Default)]
+pub(super) struct Refill {
+    stale: HashMap<u64, Record>,
+    index: Index,
+    /// This frame's counts: cells marked, cells refilled, bytes refilled (the regions' bytes), layers synced first.
+    pub(super) counts: [u64; 4],
+    /// The image uses a group's resolve asked for while the draw lane watches (`ImageStore::refill_watch_begin`); None: not watching.
+    watch: Option<Vec<RefillUse>>,
+}
+
+impl Refill {
+    pub(super) fn is_idle(&self) -> bool {
+        self.stale.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(super) fn record(&self, base: u64) -> Option<&Record> {
+        self.stale.get(&base)
+    }
+
+    /// A new frame: the counts start again. The marks stay: the arena holds the bytes of a write until a cell is refilled, wholly cleared,
+    /// or its image replaced or destroyed (`NativeImages::refill_prune`), whichever frame reads it next. (A frame that has changed the
+    /// memory under an image makes the image stale and the store makes it again from the arena, which drops its marks.)
+    pub(super) fn new_frame(&mut self) {
+        self.counts = [0; 4];
+        self.watch = None;
+    }
+
+    /// The frame's census line, for the census tool.
+    pub(super) fn line(&self) -> String {
+        format!("image_refills: {} cells marked, {} cells refilled ({} bytes), {} layers synced first", self.counts[0], self.counts[1], self.counts[2], self.counts[3])
+    }
+}
+
+/// How one cell's bytes reach the image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Route {
+    /// The arena's device copy holds them (recorded device work wrote them): the detile kernel, then a buffer-to-image copy.
+    Device,
+    /// The CPU view holds them (the frame-start bytes and the CP writes walked): the CPU detile, then a buffer-to-image copy.
+    Cpu,
+}
+
+/// One cell to serve.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Cell {
+    pub(super) level: u32,
+    pub(super) layer: u32,
+    /// The cell's bytes inside its layer: `[lo, hi)`.
+    pub(super) window: (u64, u64),
+    pub(super) route: Route,
+}
+
+/// What a use of an image view owes: the layers whose own newer bytes go to the arena first, and the cells to refill.
+#[derive(Debug, Default)]
+pub(super) struct Plan {
+    pub(super) sync: Vec<GuestRange>,
+    pub(super) cells: Vec<Cell>,
+}
+
+/// The refusal for refilling a cell of an image of `format`, whose layout's element is `1 << elem_log2` bytes, on a device that
+/// offers `caps`: Vulkan, "Copying Data Between Buffers and Images": "If any region accesses a depth aspect in dstImage and the
+/// VK_EXT_depth_range_unrestricted extension is not enabled, values copied from srcBuffer outside of the range [0,1] will be written as
+/// poison". 16-bit unorm depth lies in [0, 1] whatever the bits. A packing `depth_aspect_texel` does not give (24 bit) or one whose
+/// texel is not the layout's element has no buffer copy of its plane. None: the cell can be refilled.
+pub(super) fn depth_refusal(format: vk::Format, elem_log2: u32, caps: TransferCaps) -> Option<&'static str> {
+    if !old::is_depth(format) {
+        return None;
+    }
+    match depth_aspect_texel(format) {
+        None => Some(IMAGE_REFILL_DEPTH_PACKING),
+        Some(t) if t != 1 << elem_log2 => Some(IMAGE_REFILL_DEPTH_PACKING),
+        Some(4) if !caps.depth_range_unrestricted => Some(IMAGE_REFILL_DEPTH_RANGE),
+        Some(_) => None,
+    }
+}
+
+impl NativeImages {
+    /// The surfaces (by base) whose guest range meets `[a, b)`, from the index built again when a surface came, went or grew.
+    fn refill_over(&mut self, a: u64, b: u64) -> Vec<u64> {
+        let epoch = self.surf_epoch.wrapping_add(self.grown.wrapping_mul(1 << 32));
+        if self.refill.index.epoch != Some(epoch) {
+            let mut spans: Vec<(u64, u64, u64)> = self.surfaces.iter().filter_map(|(base, e)| e.range.map(|(lo, len)| (lo, lo.saturating_add(len), *base))).collect();
+            spans.sort_unstable();
+            let mut m = 0u64;
+            let reach: Vec<u64> = spans.iter().map(|s| {
+                m = m.max(s.1);
+                m
+            }).collect();
+            self.refill.index = Index { epoch: Some(epoch), spans, reach };
+        }
+        let h = &self.refill.index;
+        let mut out = Vec::new();
+        let mut i = h.spans.partition_point(|s| s.0 < b);
+        while i > 0 && h.reach[i - 1] > a {
+            i -= 1;
+            if h.spans[i].1 > a {
+                out.push(h.spans[i].2);
+            }
+        }
+        out
+    }
+
+    /// A recorded buffer, CP, DMA or fill write of `r` (`ImageStore::memory_written`): the (level, layer) cells of every surface it
+    /// meets hold older bytes than the arena. A surface whose cells its layout does not give is marked whole. A surface with DCC or
+    /// HTILE is not marked: its data bytes are not its texels (the console's compressor made them; mem-0051, mem-0052 stay named). A
+    /// write over memory no surface holds marks nothing. Cost: see the module text.
+    pub(super) fn refill_mark(&mut self, r: GuestRange) {
+        if r.len == 0 {
+            return;
+        }
+        let end = r.base.saturating_add(r.len);
+        let grown = self.grown;
+        for base in self.refill_over(r.base, end) {
+            let Some(e) = self.surfaces.get(&base) else { continue };
+            if e.metadata {
+                continue;
+            }
+            let cells = e.cells_meeting(&[(r.base, end)]);
+            if cells.as_ref().is_some_and(|c| c.is_empty()) {
+                continue;
+            }
+            let image = e.image.as_raw();
+            let rec = self.refill.stale.entry(base).or_insert_with(|| Record { image, grown, all: false, cells: BTreeSet::new() });
+            if rec.image != image {
+                if rec.grown == grown {
+                    *rec = Record { image, grown, all: false, cells: BTreeSet::new() };
+                } else {
+                    rec.image = image;
+                    rec.grown = grown;
+                }
+            }
+            match cells {
+                Some(c) => {
+                    self.refill.counts[0] += c.len() as u64;
+                    rec.cells.extend(c);
+                }
+                None => rec.all = true,
+            }
+        }
+    }
+
+    /// Every cell of the surface at `base` (levels, layers).
+    fn refill_all_cells(&self, base: u64) -> BTreeSet<(u32, u32)> {
+        let Some(e) = self.surfaces.get(&base) else { return BTreeSet::new() };
+        let layers = if e.volume { 1 } else { e.layers.max(1) };
+        (0..layers).flat_map(|y| (0..e.levels.max(1)).map(move |l| (l, y))).collect()
+    }
+
+    /// The image at `base` was written whole in the levels `lo..=hi` and `layers` (a clear or a fill of exactly them): those cells
+    /// hold the image's bytes, the arena's older ones are not owed.
+    pub(super) fn refill_cleared(&mut self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) {
+        if !self.refill.stale.contains_key(&base) {
+            return;
+        }
+        if self.refill.stale.get(&base).is_some_and(|r| r.all) {
+            let all = self.refill_all_cells(base);
+            if let Some(r) = self.refill.stale.get_mut(&base) {
+                r.all = false;
+                r.cells = all;
+            }
+        }
+        let Some(rec) = self.refill.stale.get_mut(&base) else { return };
+        rec.cells.retain(|&(l, y)| !(l >= lo && l <= hi && y >= layers.0 && y < layers.0.saturating_add(layers.1.max(1))));
+        if rec.cells.is_empty() {
+            self.refill.stale.remove(&base);
+        }
+    }
+
+    /// The whole image at `base` was cleared: nothing is owed it.
+    pub(super) fn refill_dropped(&mut self, base: u64) {
+        self.refill.stale.remove(&base);
+    }
+
+    /// The frame's start: a record of an image the store no longer holds is dropped (the image was replaced by one made again from the
+    /// arena, which holds the write, or retired and destroyed), and a record of an image grown since is moved to the grown image (its
+    /// old layers were carried over). A parked image keeps its record (it comes back as it was). Cost: one pass over the records, none
+    /// while nothing is marked.
+    pub(super) fn refill_prune(&mut self) {
+        if self.refill.stale.is_empty() {
+            return;
+        }
+        let grown = self.grown;
+        let (surfaces, parked) = (&self.surfaces, &self.parked);
+        self.refill.stale.retain(|base, rec| match surfaces.get(base) {
+            Some(e) => {
+                let raw = e.image.as_raw();
+                if rec.image == raw {
+                    rec.grown = grown;
+                    true
+                } else if rec.grown == grown {
+                    false
+                } else {
+                    rec.image = raw;
+                    rec.grown = grown;
+                    true
+                }
+            }
+            None => parked.get(base).is_some_and(|list| list.iter().any(|p| p.e.image.as_raw() == rec.image)),
+        });
+    }
+
+    /// Whether a record of `base` is still of the image the store holds there. An image made again since the marks (retired, replaced,
+    /// parked and made anew) was made from the arena's bytes, which hold the write: its record is dropped. An image grown since carried
+    /// its old layers over: the record is kept for the new image.
+    pub(super) fn refill_current(&mut self, base: u64) -> bool {
+        let Some(rec) = self.refill.stale.get(&base) else { return false };
+        let Some(e) = self.surfaces.get(&base) else { return false };
+        if rec.image == e.image.as_raw() {
+            return true;
+        }
+        if rec.grown == self.grown {
+            self.refill.stale.remove(&base);
+            return false;
+        }
+        let (image, grown) = (e.image.as_raw(), self.grown);
+        if let Some(rec) = self.refill.stale.get_mut(&base) {
+            rec.image = image;
+            rec.grown = grown;
+        }
+        true
+    }
+
+    /// The use of the levels `levels.0..=levels.1` and layers `layers.0..layers.0 + layers.1` of the image at `base` (a texture or a storage view
+    /// the command reads or writes, a target it renders into): the cells the arena holds newer bytes of are refilled first, recorded
+    /// outside any rendering instance. Err: the use is refused by the name of what cannot be given. Cost: see the module text.
+    pub(super) fn refill_view(&mut self, io: &mut Io<'_>, base: u64, levels: (u32, u32), layers: (u32, u32)) -> Result<(), &'static str> {
+        if self.refill.is_idle() || !self.refill_current(base) {
+            return Ok(());
+        }
+        let caps = self.transfer_caps();
+        let Some(plan) = self.refill_plan(io.arena, base, levels, layers, caps, &super::gpudetile::available)? else { return Ok(()) };
+        self.refill_run(io, base, plan)
+    }
+
+    /// What the use of the view owes (pure: nothing is recorded, nothing is changed). None: no cell of the view is marked. `detile_ok`:
+    /// whether the device kernel can run (asked only when a cell needs it).
+    pub(super) fn refill_plan(&self, arena: &dyn Arena, base: u64, levels: (u32, u32), layers: (u32, u32), caps: TransferCaps, detile_ok: &dyn Fn() -> bool) -> Result<Option<Plan>, &'static str> {
+        let (Some(rec), Some(e)) = (self.refill.stale.get(&base), self.surfaces.get(&base)) else { return Ok(None) };
+        let (layer_count, level_count) = (if e.volume { 1 } else { e.layers.max(1) }, e.levels.max(1));
+        let (l_lo, l_hi) = (levels.0.min(level_count - 1), levels.1.min(level_count - 1).max(levels.0.min(level_count - 1)));
+        let (y_lo, y_hi) = (layers.0.min(layer_count - 1), layers.0.saturating_add(layers.1.max(1)).min(layer_count));
+        let mut want: Vec<(u32, u32)> = Vec::new();
+        for y in y_lo..y_hi {
+            for l in l_lo..=l_hi {
+                if rec.all || rec.cells.contains(&(l, y)) {
+                    want.push((l, y));
+                }
+            }
+        }
+        if want.is_empty() {
+            return Ok(None);
+        }
+        // What the cell's bytes are and where they lie: a layout and a layer stride, or the write cannot be applied.
+        if e.metadata {
+            return Err(name::IMAGE_GUEST_BYTES_COMPRESSED);
+        }
+        let (Ok(layout), Some((lo, _)), Some(slice)) = (&e.layout, e.range, e.slice) else { return Err(name::IMAGE_MEMORY_WRITE_NOT_APPLIED) };
+        if slice == 0 || slice != layout.slice_size || (e.volume && want.iter().any(|&(l, _)| l != 0)) {
+            return Err(name::IMAGE_MEMORY_WRITE_NOT_APPLIED);
+        }
+        if let Some(n) = depth_refusal(e.format, layout.elem_log2, caps) {
+            return Err(n);
+        }
+        if !old::is_depth(e.format) && u64::from(old::texel_bytes(e.format)) != 1u64 << layout.elem_log2 {
+            return Err(name::IMAGE_GUEST_FORMAT);
+        }
+        let mut plan = Plan::default();
+        let mut sync_layers: BTreeSet<u32> = BTreeSet::new();
+        for (level, layer) in want {
+            let layer_base = lo + u64::from(layer) * slice;
+            // The cell's bytes inside the layer, from the same reach the write marks were made with (`Entry::reach`).
+            let window = match e.reach(Some((level, level, (layer, 1)))) {
+                Reach::Spans(s) if s.len() == 1 && s[0].0 >= layer_base && s[0].1 <= layer_base + slice && s[0].0 < s[0].1 => (s[0].0 - layer_base, s[0].1 - layer_base),
+                _ => return Err(name::IMAGE_MEMORY_WRITE_NOT_APPLIED),
+            };
+            let abs = GuestRange { base: layer_base + window.0, len: window.1 - window.0 };
+            // The arena holds every byte of the cell when its writes cover it whole and are newer than the image's own last write of
+            // the layer; else the image may hold bytes the arena lacks: the layer's own newer bytes go to the arena first.
+            let stamp = (if e.volume { self.ledger.latest.get(&base) } else { self.ledger.latest_layer.get(&(base, layer)) }).copied().unwrap_or(0);
+            if !arena.gpu_written_newer(abs, stamp) {
+                sync_layers.insert(layer);
+            }
+            let route = if arena.gpu_written(abs) { Route::Device } else { Route::Cpu };
+            if route == Route::Device && !detile_ok() {
+                return Err(name::IMAGE_GPU_DETILE_UNAVAILABLE);
+            }
+            plan.cells.push(Cell { level, layer, window, route });
+        }
+        for layer in sync_layers {
+            let r = GuestRange { base: lo + u64::from(layer) * slice, len: slice };
+            if let Some(n) = self.guest_sync_refusal_of(arena, r) {
+                return Err(n);
+            }
+            if self.guest_sync_owed_of(arena, r) {
+                plan.sync.push(r);
+            }
+        }
+        Ok(Some(plan))
+    }
+
+    /// Records a plan: the owed syncs, the detile dispatches of the cells the device holds (one list, one barrier pair), the CPU detile
+    /// of the others, one layout use of the image and one buffer-to-image copy per source buffer. Nothing is recorded before every cell's
+    /// source is known to be readable, so a refusal leaves no half-served image.
+    fn refill_run(&mut self, io: &mut Io<'_>, base: u64, plan: Plan) -> Result<(), &'static str> {
+        for r in &plan.sync {
+            self.sync_to_arena_of(io, *r)?;
+            self.refill.counts[3] += 1;
+        }
+        // The sources, as the arena stands now (a sync may have made a cell device-written).
+        let mut device: Vec<DeviceLayer> = Vec::new();
+        let (mut staging, mut cpu_regions): (Vec<u8>, Vec<Region>) = (Vec::new(), Vec::new());
+        let (image, aspect, copy_aspect) = {
+            let Some(e) = self.surfaces.get(&base) else { return Ok(()) };
+            let Ok(layout) = &e.layout else { return Err(name::IMAGE_MEMORY_WRITE_NOT_APPLIED) };
+            let Some((lo, _)) = e.range else { return Err(name::IMAGE_MEMORY_WRITE_NOT_APPLIED) };
+            let copy_aspect = if old::is_depth(e.format) { vk::ImageAspectFlags::DEPTH } else { e.aspect };
+            for c in &plan.cells {
+                let view = ViewFill { lo: c.window.0, hi: c.window.1, base_level: c.level, last_level: c.level };
+                let abs = GuestRange { base: lo + u64::from(c.layer) * layout.slice_size + c.window.0, len: c.window.1 - c.window.0 };
+                if io.arena.gpu_written(abs) {
+                    if !super::gpudetile::available() {
+                        return Err(name::IMAGE_GPU_DETILE_UNAVAILABLE);
+                    }
+                    device.push(device_layer(io.arena, base, layout, Some(&view), c.layer)?);
+                } else {
+                    let mut names = BTreeSet::new();
+                    let done = upload_layers_from(c.layer, base, c.layer + 1, layout, Some(&view), false, io.arena, &mut names, &mut staging, &mut cpu_regions);
+                    if !done.contains(&c.layer) {
+                        // The reasons the bytes could not be read are the holes of this use.
+                        for n in names {
+                            io.holes.hole(Hole { name: n, addr: base, at: None, area: None, detail: None, span: None });
+                        }
+                        return Err(name::IMAGE_MEMORY_WRITE_NOT_APPLIED);
+                    }
+                }
+            }
+            (e.image, e.aspect, copy_aspect)
+        };
+        let c = ctx();
+        let (mut device_stage, mut bytes) = (None, 0u64);
+        if !device.is_empty() {
+            let mut at = 0u64;
+            for l in &mut device {
+                for (r, w) in &mut l.mips {
+                    r.buffer_offset = at;
+                    at += super::gpudetile::slot_bytes(w[7]);
+                }
+            }
+            let (buffer, memory, addr) = c.device_buffer_addressed(at, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC).map_err(|e| {
+                crate::warn!("native images: refill staging {at} bytes: {e}");
+                name::IMAGE_UPLOAD
+            })?;
+            self.hold(super::memstat::Kind::Upload, buffer, memory, at);
+            let mut jobs = Vec::new();
+            let mut regions = Vec::new();
+            for l in &device {
+                io.rec.buffer_use(l.src, Use::Read);
+                let src = c.buffer_address(l.src.buffer).wrapping_add(l.src.offset).wrapping_sub(l.lo);
+                for (r, w) in &l.mips {
+                    jobs.push(super::gpudetile::Job { src, dst: addr + r.buffer_offset, words: *w });
+                    regions.push(*r);
+                }
+            }
+            super::gpudetile::record(io.rec.cmd(), &jobs)?;
+            bytes += at;
+            device_stage = Some((buffer, regions));
+        }
+        let mut host_stage = None;
+        if !cpu_regions.is_empty() {
+            let (buffer, memory, ptr) = c.host_buffer(staging.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC).map_err(|e| {
+                crate::warn!("native images: refill staging {} bytes: {e}", staging.len());
+                name::IMAGE_UPLOAD
+            })?;
+            unsafe { std::ptr::copy_nonoverlapping(staging.as_ptr(), ptr, staging.len()) };
+            self.hold(super::memstat::Kind::Upload, buffer, memory, staging.len() as u64);
+            bytes += staging.len() as u64;
+            host_stage = Some((buffer, cpu_regions));
+        }
+        // The image is written by the copies below: one use, after the kernel's barrier (`super::gpudetile::record`).
+        io.rec.image_use(image, aspect, Use::TransferDst);
+        let cmd = io.rec.cmd();
+        for (buffer, regions) in device_stage.into_iter().chain(host_stage) {
+            let copies: Vec<vk::BufferImageCopy> = regions
+                .iter()
+                .map(|r| {
+                    vk::BufferImageCopy::default()
+                        .buffer_offset(r.buffer_offset)
+                        .image_subresource(vk::ImageSubresourceLayers { aspect_mask: copy_aspect, mip_level: r.mip, base_array_layer: r.layer, layer_count: 1 })
+                        .image_extent(vk::Extent3D { width: r.width, height: r.height, depth: r.depth })
+                })
+                .collect();
+            unsafe { c.device.cmd_copy_buffer_to_image(cmd, buffer, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copies) };
+        }
+        self.refill.counts[1] += plan.cells.len() as u64;
+        self.refill.counts[2] += bytes;
+        self.stand.epoch += 1;
+        // The cells are the arena's bytes now: nothing is owed them.
+        let all = self.refill.stale.get(&base).is_some_and(|r| r.all);
+        let cells: BTreeSet<(u32, u32)> = if all { self.refill_all_cells(base) } else { BTreeSet::new() };
+        if let Some(rec) = self.refill.stale.get_mut(&base) {
+            if all {
+                rec.all = false;
+                rec.cells = cells;
+            }
+            for c in &plan.cells {
+                rec.cells.remove(&(c.level, c.layer));
+            }
+            if rec.cells.is_empty() {
+                self.refill.stale.remove(&base);
+            }
+        }
+        Ok(())
+    }
+
+    /// The view of an image a texture or storage use reads or writes: (base, levels, layers). None: the T# does not decode, a stencil plane
+    /// (`image_plane_buffer_write` names it) or no cell can be asked of it; those are left to the resolver.
+    fn refill_texture_view(&self, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> Option<(u64, (u32, u32), (u32, u32))> {
+        let uses = if write { ImageUses { store: true, ..uses } } else { uses };
+        let s = texture_spec_view(tsharp, self.lax_unread, uses, write).ok()?;
+        if self.stencil_of.contains_key(&s.t.base) {
+            return None;
+        }
+        let last = if write { s.base_level } else { s.base_level.saturating_add(s.view_levels.max(1) - 1) };
+        Some((s.t.base, (s.base_level, last), (s.base_layer, s.view_layers.max(1))))
+    }
+
+    /// The T# of a texture or storage use, before the surface is resolved: the cells of the view the arena holds newer bytes of are
+    /// served first (a store through the view writes some texels of a cell, so a cell owed bytes is served before it too). A T# the
+    /// decode refuses, a stencil plane (`image_plane_buffer_write` names it) and a base no image is held at are left to the resolver.
+    /// The use is noted for the draw lane's group while it watches (`ImageStore::refill_watch_begin`).
+    pub(super) fn refill_for_texture(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> Result<(), &'static str> {
+        if let Some(w) = self.refill.watch.as_mut() {
+            w.push(RefillUse::Texture { tsharp: *tsharp, write, uses });
+        }
+        if self.refill.is_idle() {
+            return Ok(());
+        }
+        let Some((base, levels, layers)) = self.refill_texture_view(tsharp, write, uses) else { return Ok(()) };
+        self.refill_view(io, base, levels, layers)
+    }
+
+    /// The target bound at `base` over `layers` (first slice, count) is used: noted for the draw lane's group while it watches, and its
+    /// cells served first (`refill_view`).
+    pub(super) fn refill_for_target(&mut self, io: &mut Io<'_>, base: u64, layers: (u32, u32)) -> Result<(), &'static str> {
+        if let Some(w) = self.refill.watch.as_mut() {
+            w.push(RefillUse::Target { base, layers });
+        }
+        self.refill_view(io, base, (0, 0), layers)
+    }
+
+    /// Whether the cells of the view `levels`, `layers` of the image at `base` are owed (a pure test of what `refill_plan` would
+    /// serve: a marked cell of the view, whatever route or refusal serving it meets). Cost: one lookup.
+    fn refill_view_owed(&self, base: u64, levels: (u32, u32), layers: (u32, u32)) -> bool {
+        let (Some(rec), Some(e)) = (self.refill.stale.get(&base), self.surfaces.get(&base)) else { return false };
+        // A record of another image than the one held is dropped where it is next met (`refill_current`); it owes nothing to this one,
+        // unless the image grew since (its old layers were carried over).
+        if rec.image != e.image.as_raw() && rec.grown == self.grown {
+            return false;
+        }
+        if rec.all {
+            return true;
+        }
+        let (layer_count, level_count) = (if e.volume { 1 } else { e.layers.max(1) }, e.levels.max(1));
+        let (l_lo, l_hi) = (levels.0.min(level_count - 1), levels.1.min(level_count - 1).max(levels.0.min(level_count - 1)));
+        let (y_lo, y_hi) = (layers.0.min(layer_count - 1), layers.0.saturating_add(layers.1.max(1)).min(layer_count));
+        (y_lo..y_hi).any(|y| (l_lo..=l_hi).any(|l| rec.cells.contains(&(l, y))))
+    }
+}
+
+impl NativeImages {
+    /// See [`ImageStore::refill_watch_begin`].
+    pub(super) fn refill_watch_begin(&mut self) {
+        self.refill.watch = Some(Vec::new());
+    }
+
+    /// See [`ImageStore::refill_watch_end`].
+    pub(super) fn refill_watch_end(&mut self) -> Vec<RefillUse> {
+        self.refill.watch.take().unwrap_or_default()
+    }
+
+    /// See [`ImageStore::refill_owed`]. Cost: one emptiness test while nothing is marked; else, per use of the group, one T# decode and one
+    /// lookup of the image's record.
+    pub(super) fn refill_owed(&self, uses: &[RefillUse]) -> bool {
+        if self.refill.is_idle() {
+            return false;
+        }
+        uses.iter().any(|u| match *u {
+            RefillUse::Texture { tsharp, write, uses } => self.refill_texture_view(&tsharp, write, uses).is_some_and(|(base, levels, layers)| self.refill_view_owed(base, levels, layers)),
+            RefillUse::Target { base, layers } => self.refill_view_owed(base, (0, 0), layers),
+        })
+    }
+}

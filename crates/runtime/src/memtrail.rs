@@ -267,6 +267,9 @@ mod tests {
     /// The ring answers every record over an address, newest first, capped, and the off switch answers nothing.
     #[test]
     fn the_ring_answers_every_call_over_an_address_newest_first() {
+        if !crate::mem::test_state::isolated(concat!(module_path!(), "::the_ring_answers_every_call_over_an_address_newest_first")) {
+            return;
+        }
         let _t = TEST_LOCK.lock();
         RING.lock().clear();
         rec(0x1000, 0x2000, "map a");
@@ -289,6 +292,9 @@ mod tests {
     /// The quiet trail keeps a larger ring and pins the start-up (flip 0) records the ring drops, and answers from both.
     #[test]
     fn the_quiet_trail_pins_the_startup_records_the_ring_drops() {
+        if !crate::mem::test_state::isolated(concat!(module_path!(), "::the_quiet_trail_pins_the_startup_records_the_ring_drops")) {
+            return;
+        }
         let _t = TEST_LOCK.lock();
         RING.lock().clear();
         PINNED.lock().clear();

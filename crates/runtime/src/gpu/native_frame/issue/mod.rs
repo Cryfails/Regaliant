@@ -154,18 +154,20 @@ fn final_copy(w: &mut World, d: Display) -> Result<(Vec<u8>, bool), String> {
         h.area = Some(all);
         seam::HoleSink::hole(&mut w.holes, h);
     };
-    let bytes = 4 * d.width as u64 * d.height as u64;
     if let Some(s) = w.images.written(d.address) {
-        // The same decision as the live present's (`offscreen::display_for`): the word decoded by field, the image's layout the word's.
+        // The same decision as the live present's (`offscreen::decide_noted`): the word decoded by field, the layout the image's own. The
+        // final copy has no swapchain: the linear word's sRGB encode and a B-first float word's swizzle are done here on the CPU.
         let fits = (s.extent.width, s.extent.height, s.extent.depth) == (d.width, d.height, 1);
-        let layout = offscreen::display_for(d.format, s.format, &offscreen::PICTURE_SPACES);
-        if let (Ok(l), true) = (layout, fits) {
+        let (decision, notes) = offscreen::decide_noted(d.format, s.format, &offscreen::PICTURE_SPACES);
+        if let (Ok(dec), true) = (decision, fits) {
+            offscreen::count_notes(notes);
+            let bytes = dec.layout.bytes_per_pixel() * d.width as u64 * d.height as u64;
             let raw = w.rec.read_image(s.image, s.aspect, s.extent, bytes).map_err(|e| format!("display read back: {e}"))?;
-            return Ok((offscreen::display_rgba8(l, &raw, d.width, d.height), true));
+            return Ok((offscreen::display_rgba8_with(dec.layout, &raw, d.width, d.height, dec.encode_srgb, dec.swap_rb), true));
         }
-        // A surface written, but its size is not the display's (the hole `display_transfer`), or a field of the format word is not defined
-        // for it or its image is not of the word's layout (the hole `display_transfer:<field>`).
-        match layout {
+        // A surface written, but its size is not the display's (the hole `display_transfer`), or the word cannot be shown for it (the hole
+        // `display_transfer:<field>`: an image format with no layout, an HDR word).
+        match decision {
             Err(f) => named(w, f.name()),
             Ok(_) => named(w, hole::DISPLAY_TRANSFER),
         }

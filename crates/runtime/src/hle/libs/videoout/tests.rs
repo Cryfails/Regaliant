@@ -302,7 +302,7 @@ fn flip_modes_other_than_1_follow_the_pc_vsync_setting_and_only_values_outside_t
 #[test]
 fn output_status_range_is_sdr_while_hdr_transfer_is_unproven_with_made_up_displays() {
     let sdr = |forced, pc, display, proven| range::reported_range(forced, pc, display, proven);
-    // native refuses the HDR display word today: the production value is false.
+    // Where the present surface has not been asked (no window: the named fallback offers SDR only) the HDR word is not transferred.
     assert!(!range::hdr_transfer_proven());
     // While the transfer is unproven: every made-up display and setting gives SDR.
     for forced in [None, Some(RANGE_SDR), Some(RANGE_HDR)] {
@@ -333,25 +333,39 @@ fn output_status_range_is_sdr_while_hdr_transfer_is_unproven_with_made_up_displa
         assert_eq!((r.range, r.forced_invalid), (RANGE_SDR, true));
     }
     assert!(!sdr(None, true, Some(true), true).forced_invalid);
-    // The HDR display word is not carried by native yet, and the SDR word is.
-    // The same display rule as the live present, on made-up device reports: one without the HDR colour space, one offering it
-    // (offered but no path carries it yet: still refused), an empty one. The SDR word is shown on every report.
+    // The HDR display word is carried where the device offers the HDR10 colour space, and the SDR word everywhere.
+    // The same display rule as the live present, on made-up device reports: one without the HDR colour space, one with scRGB only (not
+    // an HDR10 offer), one offering HDR10, an empty one. The SDR word is shown on every report.
     use crate::gpu::native_frame::offscreen::{display_for, Field};
     use ash::vk;
     let a2b10 = vk::Format::A2B10G10R10_UNORM_PACK32;
     let sdr_only = [vk::ColorSpaceKHR::SRGB_NONLINEAR];
     let with_hdr = [vk::ColorSpaceKHR::SRGB_NONLINEAR, vk::ColorSpaceKHR::HDR10_ST2084_EXT];
     assert!(display_for(range::HDR_DISPLAY_WORD, a2b10, &sdr_only).is_err());
-    assert!(display_for(range::HDR_DISPLAY_WORD, a2b10, &with_hdr).is_err());
+    let with_scrgb = [vk::ColorSpaceKHR::SRGB_NONLINEAR, vk::ColorSpaceKHR::EXTENDED_SRGB_LINEAR_EXT];
+    assert!(display_for(range::HDR_DISPLAY_WORD, a2b10, &with_hdr).is_ok());
     assert_eq!(display_for(range::HDR_DISPLAY_WORD, a2b10, &sdr_only), Err(Field::HdrNotOffered));
-    assert_eq!(display_for(range::HDR_DISPLAY_WORD, a2b10, &with_hdr), Err(Field::HdrNotCarried));
-    for offered in [&sdr_only[..], &with_hdr[..], &[][..]] {
+    assert_eq!(display_for(range::HDR_DISPLAY_WORD, a2b10, &with_scrgb), Err(Field::HdrNotOffered));
+    assert_eq!(display_for(range::HDR_DISPLAY_WORD, a2b10, &with_hdr).map(|l| l.format()), Ok(a2b10));
+    for offered in [&sdr_only[..], &with_hdr[..], &with_scrgb[..], &[][..]] {
         assert!(display_for(SDR_WORD, a2b10, offered).is_ok());
         // The host answer is the same decision (image format taken from the word).
         assert_eq!(range::hdr_transfer_proven_on(offered), display_for(range::HDR_DISPLAY_WORD, a2b10, offered).is_ok());
     }
     assert!(!range::hdr_transfer_proven_on(&sdr_only));
-    assert!(!range::hdr_transfer_proven_on(&with_hdr));
+    assert!(!range::hdr_transfer_proven_on(&with_scrgb));
+    assert!(range::hdr_transfer_proven_on(&with_hdr));
+    // With the device offering HDR10 the status follows the display and the PC setting alone: HDR only when the PC HDR setting asks
+    // (Automatic; Off is the default) and Windows' HDR is on for the monitor.
+    let proven = range::hdr_transfer_proven_on(&with_hdr);
+    assert_eq!(range::reported_range(None, true, Some(true), proven).range, RANGE_HDR);
+    for (pc, monitor) in [(false, Some(true)), (true, Some(false)), (true, None), (false, None)] {
+        let r = range::reported_range(None, pc, monitor, proven);
+        assert_eq!((r.range, r.hdr_withheld), (RANGE_SDR, false), "{pc} {monitor:?}");
+    }
+    // The device offers no HDR10: SDR whatever the setting (the default stays SDR), named when HDR was wanted.
+    let r = range::reported_range(None, true, Some(true), range::hdr_transfer_proven_on(&sdr_only));
+    assert_eq!((r.range, r.hdr_withheld), (RANGE_SDR, true));
 }
 
 #[test]

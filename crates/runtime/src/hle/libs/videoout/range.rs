@@ -5,9 +5,13 @@
 //! None unknown or no window), with the fallback SDR. HDR is offered to the title only when native can
 //! transfer the HDR display word (`hdr_transfer_proven`, from `offscreen::display_for`: the one display rule
 //! the live present and the final copy take, asked with the HDR word, the image format that word names and the
-//! colour spaces the device offers; native refuses the word as `display_transfer:<field>` today, so an HDR
-//! title would show no picture). While it is false the answer is SDR and the display's HDR state is
-//! logged as `hdr_not_offered_to_title`.
+//! colour spaces the device offers: the live present carries the word in `HDR10_ST2084_EXT` where the device offers
+//! it, else the word is refused `display_transfer:hdr_colour_space_not_offered` and an HDR title would show no picture).
+//! While it is false the answer is SDR and the display's HDR state is logged as `hdr_not_offered_to_title`.
+//! HDR is reported only when all three hold: the PC tab's HDR setting asks for it (`pcsettings::hdr_allowed`: "HDR" in
+//! Graphics & Display, `Setting_PC_HdrOutput`, Automatic asks, Off is the default), Windows' HDR is on for the window's
+//! monitor, and the device offers the HDR10 colour space; every other case reports SDR, as it did before the live present
+//! carried the word.
 //!
 //! Source for what a display offers: Vulkan `vkGetPhysicalDeviceSurfaceFormatsKHR` with
 //! `VK_EXT_swapchain_colorspace` (HDR10_ST2084 is listed by the surface; the boot log shows the monitor
@@ -38,10 +42,11 @@ pub const RECHECK_MS: u64 = 2000;
 /// Whether native can transfer the HDR display word to the screen on a device offering the swapchain colour spaces `offered`: the
 /// same `offscreen::display_for` the live present takes, with the image format the word itself names (the layout its decode gives;
 /// the live present asks with its image's format, which that decision requires to be the word's). A word outside the twelve public ones
-/// has no layout of its own and is not transferred here. Cost: a few shifts and compares, no allocation, no GPU work.
+/// has no layout of its own and is not transferred here. True exactly when `offered` lists `HDR10_ST2084_EXT`. Cost: a few shifts and
+/// compares, no allocation, no GPU work.
 pub fn hdr_transfer_proven_on(offered: &[ash::vk::ColorSpaceKHR]) -> bool {
     use crate::gpu::native_frame::offscreen;
-    // (The word's own layout is the image it is asked with; the decision refuses the HDR word until the present can carry it.)
+    // (The word's own layout is the image it is asked with; the decision carries the HDR word where the device offers HDR10.)
     match offscreen::decode(HDR_DISPLAY_WORD).layout {
         Some(l) => offscreen::display_for(HDR_DISPLAY_WORD, l.format(), offered).is_ok(),
         None => false,
@@ -149,7 +154,7 @@ pub fn dynamic_range() -> u32 {
             g.1 = shown;
             crate::info!("videoout: output reported as {}", if report.range == RANGE_HDR { "HDR" } else { "SDR" });
             if report.hdr_withheld {
-                names::note(Rule::HdrNotOffered, format_args!("the display and the PC setting allow HDR, native does not transfer the HDR display word (display_transfer): the title is told SDR"));
+                names::note(Rule::HdrNotOffered, format_args!("the display and the PC setting allow HDR, the device offers no HDR10 swapchain colour space (display_transfer:hdr_colour_space_not_offered): the title is told SDR"));
             }
         }
     }

@@ -247,8 +247,8 @@ pub fn graphics_items() -> Vec<Item> {
         Item {
             id: s("HdrOutput"),
             label: s("HDR"),
-            tooltip: s("HDR when Windows' HDR is on. Display Adjustment sets its brightness."),
-            kind: ItemKind::Choice(vec![s("Automatic"), s("Off")], 0),
+            tooltip: s("Automatic: HDR when Windows' HDR is on for this monitor and the display offers it. Off: SDR (the default). Display Adjustment sets its brightness."),
+            kind: ItemKind::Choice(vec![s("Automatic"), s("Off")], 1),
         },
         Item {
             id: s("AspectRatio"),
@@ -483,10 +483,11 @@ pub fn aa_list() -> &'static [(u32, &'static str)] {
     })
 }
 
-/// HDR output allowed (the PC tab's HDR: Automatic): the title is told the output is HDR while
-/// Windows' HDR is on for the window's monitor.
+/// HDR output allowed (the PC tab's HDR, Graphics & Display, `Setting_PC_HdrOutput`: Automatic is 0, Off is 1 and the default): with
+/// Automatic the title is told the output is HDR while Windows' HDR is on for the window's monitor and the device offers the HDR10
+/// swapchain colour space (`hle::libs::videoout::range`); with Off it is told SDR.
 pub fn hdr_allowed() -> bool {
-    store::value("Setting_PC_HdrOutput").unwrap_or(0) == 0
+    store::value("Setting_PC_HdrOutput").unwrap_or(1) == 0
 }
 
 /// The menu and HUD size factor (the PC tab's Menu & HUD Size; 1.0: the original's).
@@ -1490,4 +1491,23 @@ fn text(orig: &[u8]) -> Vec<u8> {
         out.extend_from_slice(format!("{k}:{:X}={v}\n", cgpr::fnv1a(k.as_bytes())).as_bytes());
     }
     out
+}
+
+#[cfg(test)]
+mod hdr_tests {
+    use super::*;
+
+    #[test]
+    fn the_hdr_setting_is_off_by_default_and_only_automatic_asks_for_hdr() {
+        let item = graphics_items().into_iter().find(|i| i.id == "HdrOutput").expect("the PC tab's HDR item");
+        match &item.kind {
+            ItemKind::Choice(options, default) => {
+                assert_eq!(options, &["Automatic".to_string(), "Off".to_string()]);
+                assert_eq!(*default, 1, "Off is the default: the title is told SDR unless the player asks");
+            }
+            _ => panic!("HDR is a choice"),
+        }
+        assert_eq!(item.def().default, 1);
+        assert_eq!(item.key(), "Setting_PC_HdrOutput");
+    }
 }

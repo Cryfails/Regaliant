@@ -55,9 +55,14 @@
 //! * `0x0006` linear: a float image goes to `EXTENDED_SRGB_LINEAR_EXT` ("scRGB ... linear") when the surface offers it; otherwise, and for
 //!   every unorm image, the output pass encodes the values with the sRGB transfer function and the swapchain shows them in
 //!   `SRGB_NONLINEAR` ([`Decision::encode_srgb`]).
-//! * `0x0704` PQ: `HDR10_ST2084_EXT` (named fallback where it is not offered: [`Field::HdrNotOffered`]); the present path that carries it
-//!   to the swapchain is [`Field::HdrNotCarried`].
-//! * `0x0707` float for PQ: `EXTENDED_SRGB_LINEAR_EXT` when offered, else [`Field::HdrNotCarried`].
+//! * `0x0704` PQ: `HDR10_ST2084_EXT` ("HDR10 (BT2020) color space", Vulkan `VkColorSpaceKHR`), carried to the swapchain as it is by the
+//!   live present (the values are PQ-encoded already); named fallback where it is not offered: [`Field::HdrNotOffered`].
+//! * `0x0707` float for PQ: `EXTENDED_SRGB_LINEAR_EXT` when offered, else [`Field::HdrNotCarried`] (no swapchain colour space of the
+//!   device shows the float values).
+//!
+//! The live present carries every decision (`vk::present::Output`): the swapchain colour space is the decision's, and the output pass
+//! (`vk::output`, kernel `rdna::kernels::display_output`) runs only when [`Decision::needs_output_pass`] (the sRGB encode or the red-blue
+//! swizzle); a word that needs neither has no extra pass.
 //!
 //! A word outside these twelve is not refused: the buffer is the engine's own image and shows by that image's own Vulkan format
 //! ([`DisplayLayout::of`]) as SDR (the SDK's `_SRGB` default), counted `display_word_unlisted`; each field whose value no public word
@@ -171,15 +176,8 @@ pub enum Field {
     ImageFormat,
     /// An HDR word on a device that offers no HDR swapchain colour space (the named fallback: no picture, not SDR values).
     HdrNotOffered,
-    /// An HDR word the present path cannot carry to the swapchain yet.
+    /// A float word for PQ output on a device that offers no colour space that shows float values (`EXTENDED_SRGB_LINEAR_EXT`).
     HdrNotCarried,
-    /// A linear word that needs the output pass's sRGB encode; the live present has no such pass yet (the final copy does it on the CPU).
-    OutputPassNotBuilt,
-    /// A word shown in a swapchain colour space other than `SRGB_NONLINEAR` (`EXTENDED_SRGB_LINEAR_EXT`): the live present's swapchain
-    /// is made in `SRGB_NONLINEAR` or `HDR10_ST2084_EXT` only.
-    SpaceNotCarried,
-    /// A B-first float word needs a red-blue swizzle view; the live present blits the image itself.
-    SwizzleViewNotBuilt,
 }
 
 impl Field {
@@ -191,9 +189,6 @@ impl Field {
             Field::ImageFormat => "display_transfer:image_format",
             Field::HdrNotOffered => "display_transfer:hdr_colour_space_not_offered",
             Field::HdrNotCarried => "display_transfer:hdr_not_carried",
-            Field::OutputPassNotBuilt => "display_transfer:output_pass_not_built",
-            Field::SpaceNotCarried => "display_transfer:colour_space_not_carried",
-            Field::SwizzleViewNotBuilt => "display_transfer:swizzle_view_not_built",
         }
     }
 }
@@ -318,17 +313,10 @@ pub struct Decision {
 }
 
 impl Decision {
-    /// What the live present cannot carry yet, by name (the final copy carries the encode and the swizzle on the CPU).
-    pub fn live_gap(&self) -> Option<Field> {
-        if self.encode_srgb {
-            Some(Field::OutputPassNotBuilt)
-        } else if self.space != vk::ColorSpaceKHR::SRGB_NONLINEAR {
-            Some(Field::SpaceNotCarried)
-        } else if self.swap_rb {
-            Some(Field::SwizzleViewNotBuilt)
-        } else {
-            None
-        }
+    /// Whether the output pass runs for this decision (the sRGB encode or the red-blue swizzle). A decision that needs neither presents
+    /// the image as it is, with no extra pass.
+    pub fn needs_output_pass(&self) -> bool {
+        self.encode_srgb || self.swap_rb
     }
 }
 
@@ -351,7 +339,7 @@ pub fn decide_noted(word: u64, image: vk::Format, offered: &[vk::ColorSpaceKHR])
         Transfer::Linear if float && has(vk::ColorSpaceKHR::EXTENDED_SRGB_LINEAR_EXT) => shown(vk::ColorSpaceKHR::EXTENDED_SRGB_LINEAR_EXT, false),
         Transfer::Linear => shown(vk::ColorSpaceKHR::SRGB_NONLINEAR, true),
         Transfer::Hdr10Pq if !has(vk::ColorSpaceKHR::HDR10_ST2084_EXT) => Err(Field::HdrNotOffered),
-        Transfer::Hdr10Pq => Err(Field::HdrNotCarried),
+        Transfer::Hdr10Pq => shown(vk::ColorSpaceKHR::HDR10_ST2084_EXT, false),
         Transfer::Fp16Pq if float && has(vk::ColorSpaceKHR::EXTENDED_SRGB_LINEAR_EXT) => shown(vk::ColorSpaceKHR::EXTENDED_SRGB_LINEAR_EXT, false),
         Transfer::Fp16Pq => Err(Field::HdrNotCarried),
     };
@@ -441,25 +429,28 @@ mod tests {
         // sRGB-encoded: as they are, whatever the device offers.
         for offered in [none, sdr_only, with_hdr, with_scrgb, all] {
             let d = decide(SDR, A2B10, offered).unwrap();
-            assert_eq!((d.space, d.encode_srgb, d.swap_rb, d.live_gap()), (SRGB, false, false, None));
+            assert_eq!((d.space, d.encode_srgb, d.swap_rb, d.needs_output_pass()), (SRGB, false, false, false));
         }
         // Linear float: EXTENDED_SRGB_LINEAR where offered, else the output pass encodes sRGB.
         let lin_f = 0xC001_0006_2200_0000;
         for (offered, space, encode) in [(sdr_only, SRGB, true), (with_hdr, SRGB, true), (none, SRGB, true), (with_scrgb, SCRGB, false), (all, SCRGB, false)] {
             let d = decide(lin_f, F16, offered).unwrap();
             assert_eq!((d.space, d.encode_srgb), (space, encode), "{offered:?}");
-            assert_eq!(d.live_gap(), Some(if encode { Field::OutputPassNotBuilt } else { Field::SpaceNotCarried }));
+            assert_eq!(d.needs_output_pass(), encode, "the encode is the pass; scRGB is shown as it is");
         }
         // Linear unorm: always the output pass, even where scRGB is offered.
         for offered in [sdr_only, all] {
             let d = decide(0x8100_0006_2200_0000, A2B10, offered).unwrap();
             assert_eq!((d.space, d.encode_srgb), (SRGB, true));
         }
-        // PQ 10-bit: HDR10 colour space or the named fallback (the carry is the existing hdr_not_carried).
+        // PQ 10-bit: HDR10 colour space (the values go to the swapchain as they are: no pass) or the named fallback.
         assert_eq!(decide(HDR, A2B10, sdr_only), Err(Field::HdrNotOffered));
         assert_eq!(decide(HDR, A2B10, none), Err(Field::HdrNotOffered));
         assert_eq!(decide(HDR, A2B10, with_scrgb), Err(Field::HdrNotOffered), "scRGB is not an HDR10 offer");
-        assert_eq!(decide(HDR, A2B10, with_hdr), Err(Field::HdrNotCarried));
+        for offered in [with_hdr, all] {
+            let d = decide(HDR, A2B10, offered).unwrap();
+            assert_eq!((d.space, d.encode_srgb, d.swap_rb, d.needs_output_pass()), (HDR10, false, false, false), "{offered:?}");
+        }
         // Float for PQ: EXTENDED_SRGB_LINEAR where offered, else hdr_not_carried.
         let pq_f = 0xC001_0707_2200_0000;
         assert_eq!(decide(pq_f, F16, sdr_only), Err(Field::HdrNotCarried));
@@ -518,7 +509,7 @@ mod tests {
         assert_eq!(decode(0x8200_0704_2200_0000).transfer, Transfer::Hdr10Pq);
         assert!(!decode(0x8200_0704_2200_0000).notes.has(Notes::ASSUMED_SDR));
         assert_eq!(decide(0x8200_0704_2200_0000, A2B10, &[SRGB]), Err(Field::HdrNotOffered));
-        assert_eq!(decide(0x8200_0704_2200_0000, A2B10, &[SRGB, HDR10]), Err(Field::HdrNotCarried));
+        assert_eq!(decide(0x8200_0704_2200_0000, A2B10, &[SRGB, HDR10]).map(|d| d.space), Ok(HDR10));
         for cs in [0x0001u64, 0x0005, 0x0006, 0x0007, 0x0705, 0x0707, 0x8000, 0xFFFF] {
             let w = decode(0x8200_0000_2200_0000 | cs << 32);
             assert_eq!(w.transfer, Transfer::Sdr, "{cs:#06x}");
@@ -534,13 +525,13 @@ mod tests {
         let d = decide(SDR, A2B10, &[SRGB]).unwrap();
         assert_eq!(d, Decision { layout: DisplayLayout::A2B10G10R10, space: SRGB, encode_srgb: false, swap_rb: false, notes: Notes::NONE });
         assert_eq!(decide(SDR, A2B10, &[SRGB, HDR10, SCRGB]), Ok(d), "an SDR word does not depend on the device's offers");
-        assert_eq!(d.live_gap(), None);
+        assert!(!d.needs_output_pass());
         assert_eq!(decode(SDR).layout, Some(DisplayLayout::A2B10G10R10));
         assert_eq!(decide_noted(SDR, A2B10, &[SRGB]).1, Notes::NONE);
         // The game's HDR word still names the HDR10 colour space and the existing fallbacks.
         assert_eq!(decode(HDR).transfer, Transfer::Hdr10Pq);
         assert_eq!(decide(HDR, A2B10, &[SRGB]), Err(Field::HdrNotOffered));
-        assert_eq!(decide(HDR, A2B10, &[SRGB, HDR10]), Err(Field::HdrNotCarried));
+        assert_eq!(decide(HDR, A2B10, &[SRGB, HDR10]).map(|d| d.space), Ok(HDR10), "the live present carries the HDR10 word where it is offered");
     }
 
     #[test]
@@ -585,7 +576,7 @@ mod tests {
         let after = note_counts();
         assert!(after[0] > before[0] && after[1] > before[1]);
         assert!(note_tokens().contains("display_word_unlisted="));
-        for f in [Field::Transfer, Field::PixelFormat, Field::ImageFormat, Field::HdrNotOffered, Field::HdrNotCarried, Field::OutputPassNotBuilt, Field::SpaceNotCarried, Field::SwizzleViewNotBuilt] {
+        for f in [Field::Transfer, Field::PixelFormat, Field::ImageFormat, Field::HdrNotOffered, Field::HdrNotCarried] {
             assert!(f.name().starts_with("display_transfer:"), "{f:?}");
         }
     }

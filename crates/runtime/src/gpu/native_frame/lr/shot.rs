@@ -39,6 +39,14 @@ pub(crate) fn png_of(layout: DisplayLayout, raw: &[u8], width: u32, height: u32)
     crate::gpu::png::encode(width, height, &offscreen::display_rgba8(layout, raw, width, height))
 }
 
+/// The picture of a ticket's image: the display conversion with what the ticket's output asks of the present's output pass (the sRGB
+/// encode, the red-blue swap), done on the CPU here (a test-side picture; the worker does it in the output pass). A picture has no
+/// linear swapchain: a ticket shown in `EXTENDED_SRGB_LINEAR_EXT` is encoded as the SDR picture of its linear values; an HDR10 ticket's
+/// PQ values are written as they are.
+pub(crate) fn png_of_ticket(layout: DisplayLayout, raw: &[u8], t: &Ticket) -> Vec<u8> {
+    crate::gpu::png::encode(t.width, t.height, &offscreen::display_rgba8_with(layout, raw, t.width, t.height, t.output.encode_srgb || t.output.space == avk::ColorSpaceKHR::EXTENDED_SRGB_LINEAR_EXT, t.output.swap_rb))
+}
+
 /// `submit` through `ops`, with the format check first (before any device work): the phase that runs on the caller's thread.
 fn submit_with(ops: &dyn ShotOps, t: &Ticket) -> Result<(DisplayLayout, Finish), String> {
     let layout = DisplayLayout::of(avk::Format::from_raw(t.format)).ok_or("not a display format")?;
@@ -48,7 +56,7 @@ fn submit_with(ops: &dyn ShotOps, t: &Ticket) -> Result<(DisplayLayout, Finish),
 /// The second phase: waits for the read, converts, encodes, writes.
 fn finish_to(layout: DisplayLayout, finish: Finish, t: &Ticket, path: &Path) -> Result<(), String> {
     let raw = finish()?;
-    std::fs::write(path, png_of(layout, &raw, t.width, t.height)).map_err(|e| format!("{}: {e}", path.display()))
+    std::fs::write(path, png_of_ticket(layout, &raw, t)).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// `nshot`'s function: the ticket's image read back, converted by its display format and written as a PNG at `path`. Its own command pool,
@@ -364,7 +372,7 @@ mod tests {
     }
 
     fn ticket(format: avk::Format, w: u32, h: u32) -> Ticket {
-        Ticket { image: 0, format: format.as_raw(), width: w, height: h, index: 0 }
+        Ticket { image: 0, format: format.as_raw(), width: w, height: h, index: 0, output: crate::gpu::vk::present::Output::SDR }
     }
 
     fn word(a: u32, r: u32, g: u32, b: u32, r_low: bool) -> [u8; 4] {
@@ -414,6 +422,29 @@ mod tests {
             assert_eq!(png_of(layout, &raw, 2, 2), got, "{format:?} png_of");
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_shot_of_a_ticket_takes_the_output_the_worker_runs_and_an_sdr_ticket_is_unchanged() {
+        let raw = vec![128u8, 0, 255, 255, 64, 64, 64, 255, 0, 255, 0, 255, 10, 20, 30, 255];
+        use crate::gpu::vk::present::Output as Out;
+        let layout = DisplayLayout::Rgba8;
+        let mut t = ticket(avk::Format::R8G8B8A8_UNORM, 2, 2);
+        // The SDR output: exactly the display conversion of before.
+        assert_eq!(png_of_ticket(layout, &raw, &t), png_of(layout, &raw, 2, 2));
+        // A linear word (the pass encodes), a swap, both, and a linear float space (a picture shows its linear values encoded).
+        for (output, encode, swap) in [
+            (Out { encode_srgb: true, ..Out::SDR }, true, false),
+            (Out { swap_rb: true, ..Out::SDR }, false, true),
+            (Out { encode_srgb: true, swap_rb: true, ..Out::SDR }, true, true),
+            (Out { space: avk::ColorSpaceKHR::EXTENDED_SRGB_LINEAR_EXT, ..Out::SDR }, true, false),
+            (Out { space: avk::ColorSpaceKHR::HDR10_ST2084_EXT, ..Out::SDR }, false, false),
+        ] {
+            t.output = output;
+            let want = crate::gpu::png::encode(2, 2, &offscreen::display_rgba8_with(layout, &raw, 2, 2, encode, swap));
+            assert_eq!(png_of_ticket(layout, &raw, &t), want, "{output:?}");
+        }
+        assert_ne!(png_of(layout, &raw, 2, 2), crate::gpu::png::encode(2, 2, &offscreen::display_rgba8_with(layout, &raw, 2, 2, true, false)), "the encode changes the picture");
     }
 
     #[test]

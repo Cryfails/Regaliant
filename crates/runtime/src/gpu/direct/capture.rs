@@ -3161,4 +3161,110 @@ mod tests {
         assert_eq!(code_words(&insts, hash_words(selected)).as_deref(), Some(selected));
         assert!(code_words(&insts, hash_words(&code)).is_none());
     }
+
+    // ---- Compute registration: the specials block's DISPATCH_MODIFIER is read for every value (`read_compute_registration`) ----
+
+    const COMPUTE_END: u32 = 0xbf81_0000;
+    const COMPUTE_NUM_THREAD_X: u32 = 0x207;
+    const COMPUTE_RSRC1: u32 = 0x212;
+    const COMPUTE_RSRC2: u32 = 0x213;
+    const COMPUTE_PAIRS: [(u32, u32); 7] = [
+        // The program address pair (the registration zeroes it), the thread counts, RSRC1 and RSRC2.
+        (compute_store::REG_PGM_LO, 0x1234_5600), (compute_store::REG_PGM_LO + 1, 0x12),
+        (COMPUTE_NUM_THREAD_X, 64), (COMPUTE_NUM_THREAD_X + 1, 1), (COMPUTE_NUM_THREAD_X + 2, 1),
+        (COMPUTE_RSRC1, 0x402c_0000), (COMPUTE_RSRC2, 0x84),
+    ];
+
+    /// A compute shader object in guest memory as `sceAgcCreateShader` leaves it (pointers absolute): the stage-0 header
+    /// record at H+0x40 with 7 SH pairs, the SH pairs at SH_REGS, and a specials block at SPECIALS holding `modifier` at
+    /// DISPATCH_MODIFIER (`specials` false: the pointer is null). Returns (code address, header address).
+    fn write_compute_object(memory: &GuestShaders, modifier: u32, specials: bool) -> (u64, u64) {
+        use crate::hle::libs::agc::{shader::*, specials::DISPATCH_MODIFIER};
+        let addr = memory.code(0, &[COMPUTE_END]);
+        let h = memory.base + 0x1000;
+        let block = memory.base + 0x2000;
+        let pairs = memory.base + 0x2100;
+        unsafe {
+            std::ptr::write_bytes(h as *mut u8, 0, 0xa0);
+            std::ptr::write_bytes(block as *mut u8, 0, 0x30);
+            for (i, (reg, value)) in COMPUTE_PAIRS.iter().enumerate() {
+                *((pairs + 8 * i as u64) as *mut u32) = *reg;
+                *((pairs + 8 * i as u64 + 4) as *mut u32) = *value;
+            }
+            *((block + DISPATCH_MODIFIER) as *mut u32) = modifier;
+            *(h as *mut u32) = MAGIC;
+            *((h + 4) as *mut u32) = VERSION;
+            *((h + 0x40) as *mut u32) = 0xa0;
+            *((h + TYPE) as *mut u8) = 0;
+            *((h + NUM_CX) as *mut u8) = 0;
+            *((h + NUM_SH) as *mut u8) = COMPUTE_PAIRS.len() as u8;
+            *((h + SH_REGS) as *mut u64) = pairs;
+            *((h + SPECIALS) as *mut u64) = if specials { block } else { 0 };
+        }
+        (addr, h)
+    }
+
+    /// The stage-0 header record the registration must capture: 0x1e fixed bytes (the extent word, stage 0, no CX pairs, 7 SH pairs), then
+    /// the SH pairs with the program address pair zeroed (`normalize_header`).
+    fn expected_compute_header() -> Vec<u8> {
+        let mut bytes = vec![0u8; 0x1e];
+        bytes[0] = 0xa0; // the header extent word at H+0x40, copied as the game wrote it
+        bytes[0x1c] = COMPUTE_PAIRS.len() as u8;
+        for (i, (reg, value)) in COMPUTE_PAIRS.iter().enumerate() {
+            let value = if i < 2 { 0 } else { *value };
+            bytes.extend_from_slice(&reg.to_le_bytes());
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn compute_registration_captures_the_dispatch_modifier_for_every_value() {
+        let memory = GuestShaders::new();
+        let mut modifiers = vec![0u32, 1, u32::MAX, 0x8000_0001, 0xdead_beef, 0x7fff_ffff, 0xffff_fffe];
+        modifiers.extend((0..32).map(|bit| 1u32 << bit));
+        modifiers.sort_unstable();
+        modifiers.dedup();
+        let mut table = ComputeTable::new();
+        let mut ids = std::collections::BTreeSet::new();
+        for &modifier in &modifiers {
+            let (addr, h) = write_compute_object(&memory, modifier, true);
+            let capture = read_compute_registration(addr, h, compute_store::REG_PGM_LO, 4).unwrap();
+            // The word is captured as the game wrote it, and nothing else about the record depends on it.
+            assert_eq!(capture.modifier, modifier, "modifier {modifier:#x}");
+            assert_eq!(capture.header, expected_compute_header());
+            assert_eq!(capture.code, [COMPUTE_END]);
+            assert_eq!(capture.code_hash, hash_words(&[COMPUTE_END]));
+            assert!(!capture.from_registers);
+            // The saved-frame reader is the same reader.
+            assert_eq!(saved_compute(addr, h, 4).unwrap(), capture);
+            assert!(ids.insert(capture.id()), "the modifier is part of the record's name");
+            table.offer(Ok(capture));
+        }
+        // One record per distinct modifier, each holding its own word; a repeat registration adds an event, not a record.
+        assert_eq!((table.events, table.records.len()), (modifiers.len() as u64, modifiers.len()));
+        let mut held: Vec<u32> = table.records.values().map(|r| r.modifier).collect();
+        held.sort_unstable();
+        assert_eq!(held, modifiers);
+        let (addr, h) = write_compute_object(&memory, 1, true);
+        table.offer(read_compute_registration(addr, h, compute_store::REG_PGM_LO, 4));
+        assert_eq!((table.events, table.records.len()), (modifiers.len() as u64 + 1, modifiers.len()));
+        assert!(table.refused.is_empty());
+    }
+
+    #[test]
+    fn compute_registration_without_a_specials_block_captures_modifier_zero_and_nothing_else_changes() {
+        let memory = GuestShaders::new();
+        let (addr, h) = write_compute_object(&memory, 0, true);
+        let with_zero = read_compute_registration(addr, h, compute_store::REG_PGM_LO, 4).unwrap();
+        // A null specials pointer reads no word: modifier 0, the same record as a block holding 0.
+        let (addr, h) = write_compute_object(&memory, 0xffff_ffff, false);
+        let without = read_compute_registration(addr, h, compute_store::REG_PGM_LO, 4).unwrap();
+        assert_eq!(without.modifier, 0);
+        assert_eq!(without, with_zero);
+        assert_eq!(without.id(), with_zero.id());
+        // An empty registration is refused by name, whatever the modifier.
+        let refusal = read_compute_registration(addr, h, compute_store::REG_PGM_LO, 0).unwrap_err();
+        assert_eq!(refusal.name, compute_store::refusal::CODE_UNDECODABLE);
+    }
 }

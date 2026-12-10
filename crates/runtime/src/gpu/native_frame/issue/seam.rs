@@ -1174,6 +1174,9 @@ pub enum RefillUse {
     Texture { tsharp: [u32; 8], write: bool, uses: ImageUses },
     /// A colour or depth target at guest `base`, first slice and slice count.
     Target { base: u64, layers: (u32, u32) },
+    /// Every image a descriptor a shader wrote can name (the slots of the bindless table: the device picks one, the CPU does not know
+    /// which), as the marks stood at `epoch` (`ImageStore::refill_for_slots`).
+    Slots { epoch: u64 },
 }
 
 /// What a later frame of a session tells the image store when it starts (the first frame of a run needs none).
@@ -1798,6 +1801,13 @@ pub trait ImageStore {
     fn refill_watch_end(&mut self) -> Vec<RefillUse> {
         Vec::new()
     }
+    /// A command whose descriptors a shader wrote (the device picks the image slot, so no T# is known to the CPU): every image a slot of the
+    /// bindless table views has the cells a write left owed refilled first (outside any rendering instance), or is refused by the name of
+    /// what cannot be given. The use is noted for the draw lane's group while it watches. Nothing by default.
+    fn refill_for_slots(&mut self, io: &mut Io<'_>) -> Result<(), &'static str> {
+        let _ = io;
+        Ok(())
+    }
     /// Whether any of `uses` (a group's resolve) owes a refill now: a write over the guest memory of an image the group holds left a
     /// cell of its view older than the arena's bytes after the group began. A pure query (nothing is recorded). When true the group
     /// ends before the copy is recorded (Vulkan: no transfer command inside a render pass instance) and a new one resolves its
@@ -1805,6 +1815,20 @@ pub trait ImageStore {
     fn refill_owed(&self, uses: &[RefillUse]) -> bool {
         let _ = uses;
         false
+    }
+    /// A dispatch's storage view `tsharp` (stored to, never read and never updated by an atomic in that dispatch) is about to be bound, and `rects` (asked only
+    /// when a cell of the view is owed a refill: one call, nothing built otherwise) gives the texels of the T#'s base level the dispatch's stores are proven to
+    /// overwrite, as (layer, rectangle) (`storeproof::dispatch_rects`). A cell of the view whose rectangles cover the whole level is not served or refused by
+    /// the bind that follows (`texture_used` of this T#): Vulkan gives a fully overwritten image no need of its old contents, and the dispatch is no reader of
+    /// them. The marks stay until [`ImageStore::refill_overwritten`] says the dispatch was recorded. Nothing by default (a store without it serves or refuses as before).
+    fn refill_overwrite(&mut self, tsharp: &[u32; 8], rects: &dyn Fn() -> Vec<(u32, super::super::images::CoverRect)>) {
+        let _ = (tsharp, rects);
+    }
+    /// The dispatch that stored through the view of `base` at `level` was recorded, and `rects` (asked only when the image has a cell owed) gives the texels of
+    /// that level its stores are proven to overwrite: every (level, layer) cell they cover whole holds the image's own bytes, so the arena's older ones are not
+    /// owed it. Nothing by default.
+    fn refill_overwritten(&mut self, base: u64, level: u32, rects: &dyn Fn() -> Vec<(u32, super::super::images::CoverRect)>) {
+        let _ = (base, level, rects);
     }
     /// Whether a buffer reader of `r` is owed a [`ImageStore::sync_to_arena`]: an image whose guest memory meets `r` holds the newest bytes,
     /// or the save names GPU-image memory in `r` that no image of the store covers. A pure query (nothing is recorded); false by default.

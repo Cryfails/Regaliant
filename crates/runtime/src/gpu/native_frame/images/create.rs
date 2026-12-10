@@ -182,6 +182,7 @@ impl NativeImages {
                 deferred,
                 filled,
                 metadata: p.start_hole.is_some(),
+                dcc: p.start_hole.is_some(),
                 touched: self.frame_no,
                 native_made: false,
                 cube_ok,

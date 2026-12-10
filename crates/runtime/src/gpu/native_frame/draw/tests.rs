@@ -337,6 +337,10 @@ struct Imgs {
     /// T# words 0 and target bases whose cells a write left owed a refill: the next resolve of one serves it (logged as `refill`).
     owed_words: Vec<u32>,
     owed_targets: Vec<u64>,
+    /// A write left a cell owed in the view of a slot of the bindless table (a descriptor a shader wrote names the image): the next resolve with
+    /// such a descriptor serves it (logged as `refill slots`); `fail_slots`: it cannot be given, by this name.
+    owed_slots: bool,
+    fail_slots: Option<&'static str>,
 }
 
 /// The image handle of a pre-draw copy is this plus the T#'s word 0.
@@ -436,7 +440,22 @@ impl seam::ImageStore for Imgs {
         uses.iter().any(|u| match u {
             seam::RefillUse::Texture { tsharp, .. } => self.owed_words.contains(&tsharp[0]),
             seam::RefillUse::Target { base, .. } => self.owed_targets.contains(base),
+            seam::RefillUse::Slots { .. } => self.owed_slots,
         })
+    }
+    fn refill_for_slots(&mut self, _io: &mut Io<'_>) -> Result<(), &'static str> {
+        self.log.borrow_mut().push("slots".to_string());
+        if let Some(w) = self.watch.as_mut() {
+            w.push(seam::RefillUse::Slots { epoch: 0 });
+        }
+        if self.owed_slots {
+            if let Some(n) = self.fail_slots {
+                return Err(n);
+            }
+            self.owed_slots = false;
+            self.log.borrow_mut().push("refill slots".to_string());
+        }
+        Ok(())
     }
     fn start_holes(&self, base: u64) -> Vec<Hole> {
         let area = Some(Area { surface: base, x: 0, y: 0, w: 3840, h: 2160 });
@@ -577,7 +596,7 @@ fn rig() -> Rig {
         arena: Spy { inner: OneRun { base: 0x10_0000, bytes: vec![0; 0x4000], save_holes: Vec::new() }, reads: Default::default(), gpu_written: Vec::new(), stamp: Cell::new(1), rewrites: Default::default(), vers: Vec::new() },
         rec: Rec { cb, recording: Rc::new(Cell::new(1)), splits: splits.clone(), log: log.clone(), pending: Vec::new(), barrier: barrier.clone(), readback: None },
         holes: HoleList::default(),
-        imgs: Imgs { log, fail_texture: None, depth_words: Vec::new(), stencil_words: Vec::new(), writes: Vec::new(), covers: Vec::new(), start: Vec::new(), unproven: Vec::new(), watch: None, owed_words: Vec::new(), owed_targets: Vec::new() },
+        imgs: Imgs { log, fail_texture: None, depth_words: Vec::new(), stencil_words: Vec::new(), writes: Vec::new(), covers: Vec::new(), start: Vec::new(), unproven: Vec::new(), watch: None, owed_words: Vec::new(), owed_targets: Vec::new(), owed_slots: false, fail_slots: None },
         store: Store(Ok(program(vec![], true))),
         unrun: Unrun::default(),
         live: false,

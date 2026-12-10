@@ -1,0 +1,121 @@
+//! The routes to an image that reach `refill.rs` with no T# the CPU decoded (R18 step 4: every image bind route reaches the refill check,
+//! and what cannot be refilled is refused before the rendering instance).
+//!
+//! 1. A stencil plane. The plane of a depth image is no cell: its aspect is not refilled from a buffer (Vulkan, "Copying Data Between
+//!    Buffers and Images": a depth/stencil image takes `VK_IMAGE_ASPECT_STENCIL_BIT` one aspect at a time, and the engine has no such copy
+//!    of a stencil plane that is not a proven whole-plane fill, `stencil_plane_in_image`). A recorded write over the plane's memory is
+//!    marked here (`Refill::stencil`), a group that reads the plane ends at the next draw that would join it (`refill_owed`), and the
+//!    resolve of the new group decides the plane as it always did (`stencil_surface`: served, or refused as `image_plane_buffer_write`),
+//!    before any rendering instance begins. Cost: a pass over the depth images with a stencil plane (a few) per recorded write, one set
+//!    lookup per stencil use of a joining draw while a plane is marked.
+//!
+//! 2. A descriptor a shader wrote. The device picks the image slot of the bindless table at run time, so the CPU knows no T# and no cell: any
+//!    image a slot views may be read. A command with such a descriptor serves, before it, every cell a write left owed in any slot's view
+//!    (the same `refill_view`, outside any rendering instance), or is refused by the name of what cannot be given (the stencil plane of a
+//!    slot's view by `image_plane_buffer_write`). The group notes `RefillUse::Slots` with the marks' epoch; a later draw that would join
+//!    asks only when a write marked something since (`refill_slots_owed`: the table is walked once per epoch, the answer kept). Cost: nothing
+//!    while no cell and no plane is marked (one emptiness test); else one lock of the table and one pass over its slots per group that has such
+//!    a descriptor, and one pass per mark epoch for the joins of that group.
+
+use super::*;
+use super::super::bindless::ViewInfo;
+use std::collections::HashSet;
+
+/// The views of the slots of the bindless table (every image a descriptor a shader wrote can name); none when the process has no table.
+fn bindless_views() -> Vec<ViewInfo> {
+    bindless::existing().map(|t| t.slot_views().into_iter().map(|(_, v)| v).collect()).unwrap_or_default()
+}
+
+impl NativeImages {
+    /// A recorded write `r` over the memory of a stencil plane a depth image holds: the plane is marked. True when one was.
+    pub(super) fn refill_mark_stencil(&mut self, r: GuestRange) -> bool {
+        if self.stencil_of.is_empty() {
+            return false;
+        }
+        let end = r.base.saturating_add(r.len);
+        let hit: Vec<u64> = self
+            .stencil_of
+            .iter()
+            .filter(|&(plane, depth)| self.surfaces.get(depth).and_then(|e| e.stencil).is_some_and(|(b, l)| b == *plane && b < end && r.base < b.saturating_add(l)))
+            .map(|(plane, _)| *plane)
+            .collect();
+        let any = !hit.is_empty();
+        self.refill.stencil.extend(hit);
+        any
+    }
+
+    /// Whether a use of the view `v` of a bindless slot owes a refill: a marked cell of its levels and layers, or its stencil plane marked.
+    fn refill_slot_owed(&self, v: &ViewInfo) -> bool {
+        if v.aspect == vk::ImageAspectFlags::STENCIL.as_raw() {
+            return self.surfaces.get(&v.base).and_then(|e| e.stencil).is_some_and(|(plane, _)| self.refill.stencil.contains(&plane));
+        }
+        let hi = v.levels.0.saturating_add(v.levels.1.max(1) - 1);
+        self.refill_view_owed(v.base, (v.levels.0, hi), v.layers)
+    }
+
+    /// See [`ImageStore::refill_for_slots`]. Cost: see the module text.
+    pub(super) fn refill_for_slots(&mut self, io: &mut Io<'_>) -> Result<(), &'static str> {
+        if self.refill.is_idle() {
+            if let Some(w) = self.refill.watch.as_mut() {
+                w.push(RefillUse::Slots { epoch: self.refill.epoch });
+            }
+            return Ok(());
+        }
+        self.refill_for_views(io, &bindless_views())
+    }
+
+    /// Test: whether any of `views` owes a refill.
+    #[cfg(test)]
+    pub(super) fn refill_views_owed_for_test(&self, views: &[ViewInfo]) -> bool {
+        views.iter().any(|v| self.refill_slot_owed(v))
+    }
+
+    /// [`NativeImages::refill_for_slots`] over the views `views` (the slots' views; a test gives its own).
+    pub(super) fn refill_for_views(&mut self, io: &mut Io<'_>, views: &[ViewInfo]) -> Result<(), &'static str> {
+        let mut seen: HashSet<(u64, (u32, u32), (u32, u32), u32)> = HashSet::new();
+        for v in views {
+            if !seen.insert((v.base, v.levels, v.layers, v.aspect)) {
+                continue;
+            }
+            if v.aspect == vk::ImageAspectFlags::STENCIL.as_raw() {
+                let Some(e) = self.surfaces.get(&v.base) else { continue };
+                let Some((plane, len)) = e.stencil else { continue };
+                if self.refill.stencil.contains(&plane) {
+                    // The refusal the plane's own resolve gives (`stencil_surface`), asked of the same facts.
+                    let in_image = !e.stencil_tiled && e.stencil_absorbed;
+                    if let Some(n) = stencil_plane_refusal(io.arena.gpu_written(GuestRange { base: plane, len }), in_image) {
+                        return Err(n);
+                    }
+                    self.refill.stencil.remove(&plane);
+                }
+                continue;
+            }
+            let hi = v.levels.0.saturating_add(v.levels.1.max(1) - 1);
+            self.refill_view(io, v.base, (v.levels.0, hi), v.layers)?;
+        }
+        if let Some(w) = self.refill.watch.as_mut() {
+            w.push(RefillUse::Slots { epoch: self.refill.epoch });
+        }
+        Ok(())
+    }
+
+    /// Whether a write since the group's resolve (at `epoch`) left a cell or a plane owed in the view of some slot of the bindless table.
+    /// Cost: one comparison when nothing was marked since; else one walk of the table per epoch (the answer is kept).
+    pub(super) fn refill_slots_owed(&self, epoch: u64) -> bool {
+        self.refill_slots_owed_of(epoch, &bindless_views)
+    }
+
+    pub(super) fn refill_slots_owed_of(&self, epoch: u64, views: &dyn Fn() -> Vec<ViewInfo>) -> bool {
+        if self.refill.epoch == epoch {
+            return false;
+        }
+        if let Some((at, owed)) = self.refill.slots.get() {
+            if at == self.refill.epoch {
+                return owed;
+            }
+        }
+        let owed = views().iter().any(|v| self.refill_slot_owed(v));
+        self.refill.slots.set(Some((self.refill.epoch, owed)));
+        owed
+    }
+}

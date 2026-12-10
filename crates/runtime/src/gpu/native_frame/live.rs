@@ -2321,6 +2321,11 @@ pub struct LockedImages {
     /// (`ImageStore::take_attempted`; two buffers, reused).
     attempts: Vec<Span>,
     wrote: Vec<Span>,
+    /// Rule P1's arming of this queue's dispatch (`ImageStore::refill_overwrite`) when the store asked for the rectangles (a cell of the view is
+    /// owed a refill): the T# and the rectangles. The one store is shared by every queue and its lock is let go between calls, so the store's own
+    /// `armed` list (taken by the next bind of any queue) is never left set across calls: this queue arms it again, under the same lock, right before
+    /// the bind that is meant to take it (`texture`, `texture_used`). None while nothing is owed (the common case: nothing is kept).
+    armed: Option<([u32; 8], Vec<(u32, super::images::CoverRect)>)>,
     /// The command (`At::cmd`) this queue's consumer call serves (`Unrun::NO_CMD` outside one): every method that books a write tells the
     /// store this and the queue's slot first, under the lock it takes for that method (another queue's call may have set both since).
     cmd: u64,
@@ -2328,7 +2333,14 @@ pub struct LockedImages {
 
 impl LockedImages {
     pub fn new(shared: Arc<LiveShared>, slot: usize) -> LockedImages {
-        LockedImages { shared, slot, fetched: false, touched: false, attempts: Vec::new(), wrote: Vec::new(), cmd: Unrun::NO_CMD }
+        LockedImages { shared, slot, fetched: false, touched: false, attempts: Vec::new(), wrote: Vec::new(), cmd: Unrun::NO_CMD, armed: None }
+    }
+
+    /// Arms the store again, under the lock the caller holds, for the bind that follows: the cells this queue's dispatch is proven to overwrite whole.
+    fn rearm(armed: &mut Option<([u32; 8], Vec<(u32, super::images::CoverRect)>)>, g: &mut Guarded) {
+        if let Some((t, rects)) = armed.take() {
+            g.0.refill_overwrite(&t, &|| rects.clone());
+        }
     }
 
     /// Tells the store, which every queue shares, whose call it serves: the queue's slot (the spans a write books are listed for this
@@ -2375,6 +2387,7 @@ impl LockedImages {
 
     /// The consumer call ended.
     pub fn release(&mut self) {
+        self.armed = None;
         self.finish();
     }
 
@@ -2391,6 +2404,7 @@ impl ImageStore for LockedImages {
     fn texture(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool) -> Result<Surface, &'static str> {
         let mut g = self.shared.lock_images();
         self.caller(&mut *g.0);
+        Self::rearm(&mut self.armed, &mut g);
         let r = g.0.texture(io, tsharp, write);
         Self::fetched(&mut self.fetched, r)
     }
@@ -2398,6 +2412,7 @@ impl ImageStore for LockedImages {
     fn texture_used(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> Result<Surface, &'static str> {
         let mut g = self.shared.lock_images();
         self.caller(&mut *g.0);
+        Self::rearm(&mut self.armed, &mut g);
         let r = g.0.texture_used(io, tsharp, write, uses);
         Self::fetched(&mut self.fetched, r)
     }
@@ -2672,6 +2687,66 @@ impl ImageStore for LockedImages {
         self.shared.lock_images().0.log_read(base, line)
     }
 
+    fn live_caller(&mut self, slot: usize) {
+        self.shared.lock_images().0.live_caller(slot)
+    }
+
+    fn set_live_life(&mut self, life: Arc<super::imagelife::ImageLife>) {
+        self.shared.lock_images().0.set_live_life(life)
+    }
+
+    fn set_live_flight(&mut self, flight: Arc<super::lockstat::Flight>) {
+        self.shared.lock_images().0.set_live_flight(flight)
+    }
+
+    fn track_writers(&mut self) {
+        self.shared.lock_images().0.track_writers()
+    }
+
+    fn take_attempted(&mut self, slot: usize, attempted: &mut Vec<Span>, written: &mut Vec<Span>) {
+        self.shared.lock_images().0.take_attempted(slot, attempted, written)
+    }
+
+    fn refill_watch_begin(&mut self) {
+        self.shared.lock_images().0.refill_watch_begin()
+    }
+
+    fn refill_watch_end(&mut self) -> Vec<super::issue::seam::RefillUse> {
+        self.shared.lock_images().0.refill_watch_end()
+    }
+
+    fn refill_for_slots(&mut self, io: &mut Io<'_>) -> Result<(), &'static str> {
+        let mut g = self.shared.lock_images();
+        self.caller(&mut *g.0);
+        g.0.refill_for_slots(io)
+    }
+
+    fn refill_owed(&self, uses: &[super::issue::seam::RefillUse]) -> bool {
+        self.shared.lock_images().0.refill_owed(uses)
+    }
+
+    /// Rule P1 on the live host: the same call the saved-frame host makes, kept per queue (see `LockedImages::armed`). Cost: one lock and, while nothing
+    /// is marked, one emptiness test; the rectangles are asked (and kept) only when a cell of the view is owed.
+    fn refill_overwrite(&mut self, tsharp: &[u32; 8], rects: &dyn Fn() -> Vec<(u32, super::images::CoverRect)>) {
+        self.armed = None;
+        let asked: std::cell::RefCell<Option<Vec<(u32, super::images::CoverRect)>>> = std::cell::RefCell::new(None);
+        let mut g = self.shared.lock_images();
+        g.0.refill_overwrite(tsharp, &|| {
+            let v = rects();
+            *asked.borrow_mut() = Some(v.clone());
+            v
+        });
+        if let Some(v) = asked.into_inner() {
+            // The store armed its list for the next bind of any queue: take it back, and keep the arming here.
+            g.0.refill_overwrite(tsharp, &Vec::new);
+            self.armed = Some((*tsharp, v));
+        }
+    }
+
+    fn refill_overwritten(&mut self, base: u64, level: u32, rects: &dyn Fn() -> Vec<(u32, super::images::CoverRect)>) {
+        self.armed = None;
+        self.shared.lock_images().0.refill_overwritten(base, level, rects)
+    }
 }
 
 /// One game queue's live side: its recorder, its hole log and its CP operations (the reader's [`LiveCp`]).
@@ -5797,11 +5872,67 @@ mod tests {
         log: Arc<Mutex<Vec<String>>>,
         /// What `texture_pre_draw_copy` answers: a refusal name, or a surface of the T#'s first dword.
         refuse: Option<&'static str>,
+        /// A cell of every view is owed a refill: `refill_overwrite` asks for the rectangles and arms them.
+        owed: bool,
+        /// What `refill_for_slots` answers (None: Ok), and what `refill_owed` answers.
+        slots_refuse: Option<&'static str>,
+        owed_answer: bool,
+        /// Note the live caller's slot in the log (off in the older tests, which count the log's lines).
+        note_caller: bool,
+        /// The store's own armed list (`Refill::armed`): set by `refill_overwrite`, taken by the next bind.
+        armed: Vec<(u32, super::super::images::CoverRect)>,
     }
 
     impl ImageStore for RecStore {
-        fn texture(&mut self, _io: &mut Io<'_>, _t: &[u32; 8], _w: bool) -> Result<Surface, &'static str> {
+        fn texture(&mut self, _io: &mut Io<'_>, t: &[u32; 8], _w: bool) -> Result<Surface, &'static str> {
+            let armed = std::mem::take(&mut self.armed);
+            self.log.lock().push(format!("bind {:#x} armed={armed:?}", t[0]));
             Err("image_unresolved")
+        }
+        fn live_caller(&mut self, slot: usize) {
+            if self.note_caller {
+                self.log.lock().push(format!("live_caller {slot}"));
+            }
+        }
+        fn track_writers(&mut self) {
+            self.log.lock().push("track_writers".to_string());
+        }
+        fn set_live_flight(&mut self, _flight: Arc<super::super::lockstat::Flight>) {
+            self.log.lock().push("set_live_flight".to_string());
+        }
+        fn set_live_life(&mut self, _life: Arc<super::super::imagelife::ImageLife>) {
+            self.log.lock().push("set_live_life".to_string());
+        }
+        fn take_attempted(&mut self, slot: usize, attempted: &mut Vec<Span>, written: &mut Vec<Span>) {
+            self.log.lock().push(format!("take_attempted {slot}"));
+            attempted.clear();
+            written.clear();
+            attempted.push(Span { base: 0x50, lo: 0, hi: 1, first: 2, count: 3 });
+        }
+        fn refill_watch_begin(&mut self) {
+            self.log.lock().push("watch_begin".to_string());
+        }
+        fn refill_watch_end(&mut self) -> Vec<super::super::issue::seam::RefillUse> {
+            self.log.lock().push("watch_end".to_string());
+            vec![super::super::issue::seam::RefillUse::Slots { epoch: 7 }, super::super::issue::seam::RefillUse::Target { base: 0x90, layers: (1, 2) }]
+        }
+        fn refill_owed(&self, uses: &[super::super::issue::seam::RefillUse]) -> bool {
+            self.log.lock().push(format!("refill_owed {}", uses.len()));
+            self.owed_answer
+        }
+        fn refill_for_slots(&mut self, _io: &mut Io<'_>) -> Result<(), &'static str> {
+            self.log.lock().push("refill_for_slots".to_string());
+            self.slots_refuse.map_or(Ok(()), Err)
+        }
+        fn refill_overwrite(&mut self, tsharp: &[u32; 8], rects: &dyn Fn() -> Vec<(u32, super::super::images::CoverRect)>) {
+            self.log.lock().push(format!("overwrite {:#x}", tsharp[0]));
+            self.armed.clear();
+            if self.owed {
+                self.armed = rects();
+            }
+        }
+        fn refill_overwritten(&mut self, base: u64, level: u32, rects: &dyn Fn() -> Vec<(u32, super::super::images::CoverRect)>) {
+            self.log.lock().push(format!("overwritten {base:#x} {level} {:?}", rects()));
         }
         fn color_target(&mut self, _io: &mut Io<'_>, _r: &Regs, _s: u32) -> Result<Surface, &'static str> {
             Err("image_unresolved")
@@ -5842,9 +5973,143 @@ mod tests {
 
     fn rec_locked(refuse: Option<&'static str>) -> (LockedImages, Arc<Mutex<Vec<String>>>, Rig) {
         let log = Arc::new(Mutex::new(Vec::new()));
-        let r = Rig::with_images(true, Box::new(RecStore { log: log.clone(), refuse }));
+        rec_locked_with(RecStore { log: log.clone(), refuse, ..RecStore::default() })
+    }
+
+    fn rec_locked_with(store: RecStore) -> (LockedImages, Arc<Mutex<Vec<String>>>, Rig) {
+        let log = store.log.clone();
+        let r = Rig::with_images(true, Box::new(store));
+        // The rig's own set-up calls (the live flight and life, set through the lock) are not the test's.
+        assert_eq!(log.lock().clone(), ["set_live_flight", "set_live_life"], "the rig sets the store's live flight and life through the forwarded calls");
+        log.lock().clear();
         let locked = LockedImages::new(r.queue.shared.clone(), 0);
         (locked, log, r)
+    }
+
+    /// The method names of the `ImageStore` trait (every `fn` at the trait's own indent) and of `impl ImageStore for LockedImages`.
+    fn trait_and_impl_methods() -> (Vec<String>, Vec<String>) {
+        fn fns(src: &str, head: &str) -> Vec<String> {
+            let from = src.find(head).unwrap_or_else(|| panic!("{head} is in the source"));
+            let body = &src[from..];
+            let end = body.find("\n}").expect("the block ends");
+            body[..end].lines().filter_map(|l| l.strip_prefix("    fn ")).map(|l| l.split(|c: char| !(c.is_alphanumeric() || c == '_')).next().unwrap().to_string()).collect()
+        }
+        (fns(include_str!("issue/seam.rs"), "pub trait ImageStore {"), fns(include_str!("live.rs"), "impl ImageStore for LockedImages {"))
+    }
+
+    /// Every method of the `ImageStore` trait is one `LockedImages` forwards to the locked store (the trait's defaults answer nothing for the live
+    /// engine: refill and rule P1 were off live while the saved-frame host had them). A method added to the trait later fails here until forwarded.
+    #[test]
+    fn live_locked_images_forward_every_image_store_method() {
+        let (tr, im) = trait_and_impl_methods();
+        assert!(tr.len() > 60, "the trait was read: {}", tr.len());
+        let missing: Vec<&String> = tr.iter().filter(|m| !im.contains(m)).collect();
+        assert!(missing.is_empty(), "ImageStore methods LockedImages does not forward: {missing:?}");
+        // Each of the eleven the live host did not forward is named: the R18 refill marks, rule P1's two, the live-engine setters and the writer book.
+        for m in ["refill_watch_begin", "refill_watch_end", "refill_for_slots", "refill_owed", "refill_overwrite", "refill_overwritten", "live_caller", "set_live_life", "set_live_flight", "track_writers", "take_attempted"] {
+            assert!(im.iter().any(|x| x == m), "{m} is forwarded");
+        }
+    }
+
+    #[test]
+    fn live_locked_images_forward_the_refill_marks_and_the_live_engine_calls_with_every_answer() {
+        use super::super::issue::seam::RefillUse;
+        for (owed, slots_refuse) in [(false, None), (true, Some("image_guest_bytes_compressed")), (false, Some("image_memory_write_not_applied")), (true, None)] {
+            let (mut a, log, _r) = rec_locked_with(RecStore { owed_answer: owed, slots_refuse, note_caller: true, ..RecStore::default() });
+            a.refill_watch_begin();
+            let uses = a.refill_watch_end();
+            assert_eq!(uses, vec![RefillUse::Slots { epoch: 7 }, RefillUse::Target { base: 0x90, layers: (1, 2) }], "the store's list comes back whole");
+            assert_eq!(a.refill_owed(&uses), owed, "the store's answer is the engine's");
+            assert_eq!(a.refill_owed(&[]), owed);
+            let arena = super::super::issue::seam::fakes::OneRun { base: 0x1000, bytes: vec![0; 16], save_holes: Vec::new() };
+            let (mut rec, mut holes) = (super::super::issue::seam::fakes::NoteRecorder::default(), super::super::issue::seam::fakes::HoleList::default());
+            let mut io = Io { arena: &arena, rec: &mut rec, holes: &mut holes };
+            assert_eq!(a.refill_for_slots(&mut io), slots_refuse.map_or(Ok(()), Err), "a refusal comes back by its name");
+            a.track_writers();
+            let (mut at, mut wr) = (Vec::new(), vec![Span::whole(1)]);
+            a.take_attempted(3, &mut at, &mut wr);
+            assert!(wr.is_empty() && at == vec![Span { base: 0x50, lo: 0, hi: 1, first: 2, count: 3 }], "the store's lists replace the caller's");
+            let got = log.lock().clone();
+            assert_eq!(got, ["watch_begin", "watch_end", "refill_owed 2", "refill_owed 0", "live_caller 0", "refill_for_slots", "track_writers", "take_attempted 3"], "{got:?}");
+        }
+        // The two live-engine setters reach the store (the defaults would drop them): the store's own counts show it through the shared handle.
+        let (mut a, log, _r) = rec_locked_with(RecStore { note_caller: true, ..RecStore::default() });
+        a.set_live_flight(Arc::new(lockstat::Flight::default()));
+        a.set_live_life(Arc::new(ImageLife::default()));
+        a.live_caller(2);
+        let got = log.lock().clone();
+        assert_eq!(got, ["set_live_flight", "set_live_life", "live_caller 2"], "{got:?}");
+    }
+
+    /// Rule P1 on the live host (`refill_overwrite`, `refill_overwritten`): the arming reaches the bind of this queue's own dispatch and nobody
+    /// else's, for the rectangles the store asked for; while nothing is owed nothing is asked or kept.
+    #[test]
+    fn live_locked_images_arm_the_overwrite_for_the_next_bind_of_the_same_queue_only() {
+        let t = [0x40u32, 0, 0, 0, 0, 0, 0, 0];
+        let other = [0x80u32, 0, 0, 0, 0, 0, 0, 0];
+        let rects = || vec![(0u32, (0u32, 0u32, 64u32, 64u32)), (1, (0, 0, 64, 64))];
+        let arena = super::super::issue::seam::fakes::OneRun { base: 0x1000, bytes: vec![0; 16], save_holes: Vec::new() };
+        let (mut rec, mut holes) = (super::super::issue::seam::fakes::NoteRecorder::default(), super::super::issue::seam::fakes::HoleList::default());
+        let mut io = Io { arena: &arena, rec: &mut rec, holes: &mut holes };
+        // A cell is owed: the store asks for the rectangles, and its own list is left empty between the calls (another queue's bind takes nothing).
+        let (mut a, log, r) = rec_locked_with(RecStore { owed: true, note_caller: true, ..RecStore::default() });
+        let mut b = LockedImages::new(r.queue.shared.clone(), 1);
+        a.refill_overwrite(&t, &rects);
+        let _ = b.texture(&mut io, &other, true);
+        let _ = a.texture(&mut io, &t, true);
+        let _ = a.texture(&mut io, &t, true);
+        let got: Vec<String> = log.lock().iter().filter(|l| l.starts_with("bind") || l.starts_with("overwrite")).cloned().collect();
+        let both = format!("{:?}", rects());
+        assert_eq!(got, ["overwrite 0x40", "overwrite 0x40", "bind 0x80 armed=[]", "overwrite 0x40", &format!("bind 0x40 armed={both}"), "bind 0x40 armed=[]"], "{got:?}");
+        // A dispatch that is refused between the arm and the bind leaves nothing for the next one: the call's end drops the arming.
+        a.refill_overwrite(&t, &rects);
+        a.release();
+        let _ = a.texture(&mut io, &t, true);
+        assert_eq!(log.lock().last().unwrap(), "bind 0x40 armed=[]");
+        // A new arming replaces the old one (the saved-frame host clears `armed` first).
+        a.refill_overwrite(&t, &rects);
+        a.refill_overwrite(&other, &|| vec![(2, (0, 0, 8, 8))]);
+        let _ = a.texture(&mut io, &other, true);
+        assert_eq!(log.lock().last().unwrap(), "bind 0x80 armed=[(2, (0, 0, 8, 8))]");
+        // Recorded: the store's own overwritten call, with the rectangles asked of the caller, and an arming not yet used is dropped.
+        a.refill_overwrite(&t, &rects);
+        a.refill_overwritten(0x40, 1, &rects);
+        assert_eq!(log.lock().last().unwrap(), &format!("overwritten 0x40 1 {both}"));
+        let _ = a.texture(&mut io, &t, true);
+        assert_eq!(log.lock().last().unwrap(), "bind 0x40 armed=[]");
+        // Nothing is owed: the store is never asked for the rectangles and keeps no arming (the common case costs the one call).
+        let asked = std::cell::Cell::new(0);
+        let (mut c, log, _r) = rec_locked_with(RecStore { note_caller: true, ..RecStore::default() });
+        c.refill_overwrite(&t, &|| {
+            asked.set(asked.get() + 1);
+            rects()
+        });
+        let _ = c.texture(&mut io, &t, true);
+        assert_eq!(asked.get(), 0);
+        let got = log.lock().clone();
+        assert_eq!(got, ["overwrite 0x40", "live_caller 0", "bind 0x40 armed=[]"], "{got:?}");
+    }
+
+    /// Must change nothing: a bind with no arming makes exactly the calls it made before (one `live_caller`, the store's own fetch), and the methods
+    /// already forwarded reach the store as before.
+    #[test]
+    fn live_locked_images_binds_without_an_arming_change_nothing() {
+        let (mut a, log, _r) = rec_locked_with(RecStore { note_caller: true, ..RecStore::default() });
+        let arena = super::super::issue::seam::fakes::OneRun { base: 0x1000, bytes: vec![0; 16], save_holes: Vec::new() };
+        let (mut rec, mut holes) = (super::super::issue::seam::fakes::NoteRecorder::default(), super::super::issue::seam::fakes::HoleList::default());
+        let mut io = Io { arena: &arena, rec: &mut rec, holes: &mut holes };
+        for write in [false, true] {
+            let _ = a.texture(&mut io, &[0x40, 0, 0, 0, 0, 0, 0, 0], write);
+            let _ = a.texture_used(&mut io, &[0x41, 0, 0, 0, 0, 0, 0, 0], write, ImageUses::default());
+        }
+        a.mark_written_levels(BASE, 0, 0, (0, 1));
+        let got = log.lock().clone();
+        let want = ["live_caller 0", "bind 0x40 armed=[]", "live_caller 0", "bind 0x41 armed=[]", "live_caller 0", "bind 0x40 armed=[]", "live_caller 0", "bind 0x41 armed=[]"];
+        assert_eq!(&got[..8], &want, "{got:?}");
+        // (A write the store books names its caller first, as int's `LockedImages::caller` does for every booking method.)
+        assert_eq!(got.len(), 10);
+        assert_eq!(got[8], "live_caller 0");
+        assert_eq!(got[9], format!("levels {BASE:#x} 0 0 (0, 1)"));
     }
 
     #[test]

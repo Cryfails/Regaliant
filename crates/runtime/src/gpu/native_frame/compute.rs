@@ -2630,6 +2630,8 @@ impl SeamCompute {
         }
 
         let mut bound: Vec<Bound> = Vec::with_capacity(plan.resources.len());
+        // What the store proof is asked about (`overwrite.rs`): the cells a stored-only storage image owes the arena no bytes of.
+        let ovw = overwrite::Launch { user: &user, groups, local, whole_groups };
         // The sampler resources the device reads that have pair rows (`sampler_pairs`).
         // The pair rows of the samplers the device reads: (the job's place in `jobs`, the S# resource, the image resource, the pair).
         let mut gpu_pair_jobs: Vec<(usize, usize, usize, usize)> = Vec::new();
@@ -2965,6 +2967,9 @@ impl SeamCompute {
                             // The view of level `level`: the T# with its base level there (the store's one-level storage view).
                             let mut wk = w;
                             wk[3] = (wk[3] & !(0xf << 12)) | (level << 12);
+                            if levels.contains(&(level - t.base_level)) {
+                                overwrite::arm(&mut *cx.images, res, analysed.stores.get(i), &wk, level - t.base_level, &ovw);
+                            }
                             surfaces.push(take_image(&mut *cx.images, &mut cx.io, &cx.unrun, &wk, true, false, uses, run_all, &mut grown, &bound, &mut unrun_read, &mut taints)?);
                         }
                         bound.push(Bound::Mips { res: i, binding: slot.binding, surfaces, levels, words: w });
@@ -2990,6 +2995,7 @@ impl SeamCompute {
                                 super::images::describe_read(&t, uses, uses.reach.levels(t.base_level, t.last_level, t.min_lod), &smps)
                             });
                         }
+                        overwrite::arm(&mut *cx.images, res, analysed.stores.get(i), &w, 0, &ovw);
                         let surface = take_image(&mut *cx.images, &mut cx.io, &cx.unrun, &w, res.written, res.read, uses, run_all, &mut grown, &bound, &mut unrun_read, &mut taints)?;
                         bound.push(Bound::Image { res: i, binding: slot.binding, surface, written: res.written, words: w });
                     }
@@ -3408,6 +3414,9 @@ impl SeamCompute {
         // images a descriptor can name are put in the layout it names (`Recorder::sync_unbounded_images`), before this command's own
         // uses are declared (so the layouts it declares are the ones it ends in).
         if jobs.iter().any(|j| j.kind == super::resolve::Kind::Image) {
+            // The device picks the slot: every image a slot views has its owed cells refilled first (no rendering instance is open here: the
+            // draw lane's group ends before a dispatch), or the dispatch is refused by the name of what cannot be given.
+            cx.images.refill_for_slots(&mut cx.io).map_err(|n| Why::named(refusal::IMAGE_UNRESOLVED, n, at.packet))?;
             cx.io.rec.sync_unbounded_images(jobs.iter().any(Job::is_storage_image));
         }
         for (surface, write) in &images {
@@ -3555,6 +3564,7 @@ impl SeamCompute {
                             cx.images.mark_written_cover(surface.base, level, level, (layer, 1), super::images::Must::Rect { rect, extent: (0, 0) });
                         }
                     }
+                    overwrite::done(&mut *cx.images, &plan.resources[*res], analysed.stores.get(*res), surface.base, level, words, 0, &ovw);
                 }
             }
             if let Bound::Mips { res, words, surfaces, levels, .. } = b {
@@ -3573,6 +3583,9 @@ impl SeamCompute {
                                 cx.images.mark_written_cover(surfaces[0].base, t.base_level + level, t.base_level + level, (layer, 1), super::images::Must::Rect { rect, extent: (0, 0) });
                             }
                         }
+                    }
+                    for &level in levels.iter().filter(|&&l| t.base_level + l <= t.last_level) {
+                        overwrite::done(&mut *cx.images, &plan.resources[*res], analysed.stores.get(*res), surfaces[0].base, t.base_level + level, words, level, &ovw);
                     }
                 }
             }
@@ -4267,5 +4280,6 @@ fn dispatch_reach(fetches: Option<&Vec<super::images::Fetch>>, plan: &Plan, word
 mod compare;
 #[cfg(test)]
 mod compare_tests;
+mod overwrite;
 mod survey;
 mod teardown;

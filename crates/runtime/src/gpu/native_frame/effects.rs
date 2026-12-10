@@ -902,6 +902,11 @@ impl Reader {
         if dst_sel == 2 {
             return;
         }
+        // The source side checked against the PAL layout (`effects_dma.rs`): a form no source defines is named before anything is waited on or written.
+        if let Some(why) = dma_stream::refuse_form(src_sel, sas, bytes, saic, daic) {
+            self.skips.note(why);
+            return;
+        }
         let dst_len = if daic { 4 } else { bytes };
         if !self.host.mapped(dst, dst_len) {
             self.skips.note(name::DMA_DATA_DST_OUTSIDE_MEMORY);
@@ -972,7 +977,7 @@ impl Reader {
                 }
             }
             _ => {
-                // A register or GDS source: named. GDS has no value (nothing is written); a register source writes the register file's value.
+                // A register source (`sas`; GDS and the other forms were refused above by `refuse_form`): named, and the register file's value is written.
                 self.counts.copies += 1;
                 self.skips.note(name::DMA_DATA_SRC_REGISTER_OR_GDS);
                 if !sas {

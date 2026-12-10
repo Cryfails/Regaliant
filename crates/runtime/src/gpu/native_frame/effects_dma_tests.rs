@@ -4,7 +4,10 @@
 //! The rows: L2-queue-007 (wr32), -008 (wr64), -009 (fill32), -010 (copy): each CP write behind recorded work is in the stream or
 //! refused by name; memory is unchanged until the batch is done. Must change nothing: the same bytes land at once with no recorded work.
 
-use super::dma_stream::{DMA_DATA_OVERLAP_UNMODELLED, plan_copy};
+use super::dma_stream::{
+    DMA_DATA_BYTE_COUNT_NOT_DWORD_MULTIPLE, DMA_DATA_OVERLAP_UNMODELLED, DMA_DATA_SAS_WITH_SRC_SEL_DATA, DMA_DATA_SAS_WITH_SRC_SEL_SRC_ADDR_USING_L2,
+    DMA_DATA_SRC_REGISTER_INCREMENT_UNMODELLED, DMA_DATA_SRC_SEL_UNDEFINED, plan_copy, refuse_form,
+};
 use super::{Host, LabelBook, LiveCp, SparseHost, StreamWords};
 use crate::gpu::GFX;
 use crate::gpu::native_frame::reader::Reader;
@@ -184,6 +187,10 @@ fn dma(src_sel: u32, dst_sel: u32, src: u64, dst: u64, bytes: u32, sas: bool, da
     pkt(op::DMA_DATA, &[(src_sel << 29) | (dst_sel << 20), lo(src), hi(src), lo(dst), hi(dst), c6])
 }
 
+fn cat_all(packets: &[Vec<u32>]) -> Vec<u32> {
+    packets.iter().flatten().copied().collect()
+}
+
 fn set_reg() -> Vec<u32> {
     pkt(op::SET_SH_REG, &[2, REF_VAL])
 }
@@ -325,10 +332,20 @@ fn dma_copy_forms_behind_recorded_work_are_in_the_stream_and_land_as_the_cpu_loo
                 let (rec, plain) = both(&[p]);
                 let tag = format!("saic {saic} daic {daic} sel {src_sel}/{dst_sel} bytes {bytes}");
                 assert!(rec.untouched(), "memory unchanged until the batch is done: {tag}");
+                if (saic || daic) && bytes % 4 != 0 {
+                    // A form with an increment flag takes whole dwords only (fulrlvcp): the ragged count is refused by name and writes nothing.
+                    let want = BTreeMap::from([(DMA_DATA_BYTE_COUNT_NOT_DWORD_MULTIPLE.to_string(), 1u64)]);
+                    assert_eq!(rec.named(), want, "{tag}");
+                    assert_eq!(plain.named(), want, "{tag}");
+                    assert!(rec.cp.ops().is_empty(), "{tag}");
+                    rec.finish();
+                    assert_eq!(rec.dst(), plain.dst(), "{tag}");
+                    continue;
+                }
                 assert!(rec.reader.skips.is_empty(), "{tag}: {:?}", rec.named());
                 assert!(plain.reader.skips.is_empty());
                 let ops = rec.cp.ops();
-                assert_eq!(ops.is_empty(), bytes < 4 && (saic || daic), "{tag}: {ops:?}");
+                assert!(!ops.is_empty(), "{tag}: {ops:?}");
                 assert!(ops.iter().all(|o| matches!(o, Rec::Copy { .. })), "{tag}: {ops:?}");
                 if !saic && !daic {
                     assert_eq!(ops, vec![Rec::Copy { dst: DST, src: SRC, bytes: bytes as u64 }], "{tag}");
@@ -376,10 +393,11 @@ fn dma_copy_forms_with_overlapping_ranges_are_refused_by_name_and_write_nothing(
 
 #[test]
 fn dma_register_source_behind_recorded_work_is_one_fill_or_one_word_in_the_stream() {
-    for src_sel in [0u32, 3] {
-        // No daic: one device fill of the count (at least one dword), memory unchanged until the batch is done.
-        for (bytes, dwords) in [(16u32, 4u64), (2, 1), (36, 9)] {
-            let p = dma(src_sel, 0, REF_REG as u64, DST, bytes, true, false, false, false);
+    // A register source is `src_sel` 0 (`src_addr_using_sas`) with `sas` 1; `saic` 1 (no increment) reads the one register for every dword.
+    for src_sel in [0u32] {
+        // No daic: one device fill of the count (whole dwords), memory unchanged until the batch is done.
+        for (bytes, dwords) in [(16u32, 4u64), (4, 1), (36, 9)] {
+            let p = dma(src_sel, 0, REF_REG as u64, DST, bytes, true, false, true, false);
             let (rec, plain) = both(&[set_reg(), p]);
             assert_eq!(rec.cp.ops(), vec![Rec::Fill { dst: DST, value: REF_VAL, bytes: dwords * 4 }], "sel {src_sel} bytes {bytes}");
             assert!(rec.untouched());
@@ -389,7 +407,7 @@ fn dma_register_source_behind_recorded_work_is_one_fill_or_one_word_in_the_strea
             assert_eq!(rec.host.get(DST), REF_VAL);
         }
         // daic: one word, in the stream, behind the label of the batch.
-        let p = dma(src_sel, 0, REF_REG as u64, DST, 16, true, false, false, true);
+        let p = dma(src_sel, 0, REF_REG as u64, DST, 16, true, false, true, true);
         let (rec, plain) = both(&[set_reg(), p]);
         assert_eq!(rec.cp.ops(), vec![Rec::Words(vec![(DST, REF_VAL)])], "sel {src_sel}");
         assert!(rec.untouched());
@@ -403,13 +421,13 @@ fn dma_register_source_behind_recorded_work_is_one_fill_or_one_word_in_the_strea
 fn dma_register_source_that_has_no_value_is_named_and_writes_nothing_even_with_recorded_work() {
     // The occlusion counters and an address outside the register windows.
     for reg in [0x30F04u64, 0x30FF8] {
-        let (rec, _) = both(&[dma(0, 0, reg, DST, 16, true, false, false, false)]);
+        let (rec, _) = both(&[dma(0, 0, reg, DST, 16, true, false, true, false)]);
         assert_eq!(rec.reader.skips.count(name::OCCLUSION_COUNTER_NOT_MEASURED), 1, "{reg:#x}");
         assert!(rec.cp.ops().is_empty());
         rec.finish();
         assert!(rec.untouched());
     }
-    let (rec, _) = both(&[dma(0, 0, 0x100, DST, 16, true, false, false, false)]);
+    let (rec, _) = both(&[dma(0, 0, 0x100, DST, 16, true, false, true, false)]);
     assert_eq!(rec.reader.skips.count(name::REG_BEYOND_FILE), 1);
     assert!(rec.cp.ops().is_empty());
     rec.finish();
@@ -425,6 +443,13 @@ fn dma_gds_source_is_named_and_writes_nothing_with_or_without_recorded_work() {
         assert!(h.cp.ops().is_empty(), "{mode:?}");
         h.finish();
         assert!(h.untouched(), "{mode:?}");
+        // PAL `src_sel__me_dma_data__gds` with `sas` set is still the GDS: the register file's value is not written (the lrlvcp gate's fault).
+        let mut h = H::new(mode);
+        h.submit(&cat_all(&[set_reg(), dma(1, 0, REF_REG as u64, DST, 16, true, false, true, false)]));
+        assert_eq!(h.reader.skips.count(name::DMA_DATA_SRC_REGISTER_OR_GDS), 1, "{mode:?} sas");
+        assert!(h.cp.ops().is_empty(), "{mode:?} sas");
+        h.finish();
+        assert!(h.untouched(), "{mode:?} sas");
     }
 }
 
@@ -450,7 +475,7 @@ fn dma_forms_the_stream_refuses_are_named_and_never_done_on_the_cpu() {
         ("plain copy", vec![dma(0, 0, SRC, DST, 16, false, false, false, false)]),
         ("saic copy", vec![dma(0, 0, SRC, DST, 16, false, false, true, false)]),
         ("daic copy", vec![dma(0, 0, SRC, DST, 16, false, false, false, true)]),
-        ("register fill", vec![set_reg(), dma(0, 0, REF_REG as u64, DST, 16, true, false, false, false)]),
+        ("register fill", vec![set_reg(), dma(0, 0, REF_REG as u64, DST, 16, true, false, true, false)]),
         ("immediate fill", vec![dma(2, 0, 7, DST, 16, false, false, false, false)]),
     ];
     for (tag, packets) in forms {
@@ -467,7 +492,7 @@ fn dma_forms_the_stream_refuses_are_named_and_never_done_on_the_cpu() {
     }
     // A word the stream refuses keeps the queue's CPU effect (a word the GPU does not write): it lands with the batch, not before.
     for (tag, p) in [
-        ("register daic", vec![set_reg(), dma(0, 0, REF_REG as u64, DST, 4, true, false, false, true)]),
+        ("register daic", vec![set_reg(), dma(0, 0, REF_REG as u64, DST, 4, true, false, true, true)]),
         ("immediate daic", vec![dma(2, 0, REF_VAL as u64, DST, 4, false, false, false, true)]),
     ] {
         let mut rec = H::new(Mode::Recording);
@@ -494,8 +519,9 @@ fn dma_with_no_recorded_work_lands_the_same_bytes_at_once() {
         ("saic copy", vec![dma(0, 0, SRC + 4, DST, 32, false, false, true, false)]),
         ("daic copy", vec![dma(0, 0, SRC, DST, 32, false, false, false, true)]),
         ("saic daic copy", vec![dma(0, 0, SRC, DST, 32, false, false, true, true)]),
-        ("register fill", vec![set_reg(), dma(0, 0, REF_REG as u64, DST, 32, true, false, false, false)]),
-        ("register daic", vec![set_reg(), dma(0, 0, REF_REG as u64, DST, 32, true, false, false, true)]),
+        ("register fill", vec![set_reg(), dma(0, 0, REF_REG as u64, DST, 32, true, false, true, false)]),
+        ("register one dword", vec![set_reg(), dma(0, 0, REF_REG as u64, DST, 4, true, false, false, false)]),
+        ("register daic", vec![set_reg(), dma(0, 0, REF_REG as u64, DST, 32, true, false, true, true)]),
         ("immediate fill", vec![dma(2, 0, 9, DST, 32, false, false, false, false)]),
         ("immediate daic", vec![dma(2, 0, 9, DST, 32, false, false, false, true)]),
     ];
@@ -535,4 +561,182 @@ fn copy_data_behind_recorded_work_writes_no_word_on_the_cpu_wide_or_narrow() {
         rec.finish();
         assert_eq!(rec.dst(), plain.dst());
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The fields against the PAL header (fulrlvcp): every value is modelled by its PAL name or refused by name
+// ---------------------------------------------------------------------------------------------
+
+const IMMEDIATE: u32 = 0x5A5A;
+
+#[derive(Debug, PartialEq)]
+enum Want {
+    /// Nothing is written and nothing is named (`dst_nowhere`).
+    Nothing,
+    /// The destination holds this (a copy: the source window, a fill: the value).
+    Copy,
+    Fill(u32),
+    Named(&'static str),
+}
+
+/// What the PAL header (`ME_DMA_DATA_{src_sel,dst_sel,sas,das}_enum`) and the packet walk say for a 16 byte packet with neither increment flag.
+fn want(src_sel: u32, dst_sel: u32, sas: bool, das: bool) -> Want {
+    if dst_sel == 1 || das {
+        return Want::Named(name::DMA_DATA_DST_REGISTER_OR_GDS);
+    }
+    if dst_sel == 2 {
+        return Want::Nothing;
+    }
+    match (src_sel, sas) {
+        (0, false) | (3, false) => Want::Copy,
+        (0, true) => Want::Named(DMA_DATA_SRC_REGISTER_INCREMENT_UNMODELLED),
+        (1, _) => Want::Named(name::DMA_DATA_SRC_REGISTER_OR_GDS),
+        (2, false) => Want::Fill(IMMEDIATE),
+        (2, true) => Want::Named(DMA_DATA_SAS_WITH_SRC_SEL_DATA),
+        (3, true) => Want::Named(DMA_DATA_SAS_WITH_SRC_SEL_SRC_ADDR_USING_L2),
+        _ => unreachable!(),
+    }
+}
+
+fn check(h: &H, w: &Want, tag: &str) {
+    let dst = h.dst();
+    match w {
+        Want::Nothing => {
+            assert!(h.untouched(), "{tag}");
+            assert!(h.named().is_empty(), "{tag}: {:?}", h.named());
+        }
+        Want::Copy => {
+            assert_eq!(&dst[..4], &[0x100, 0x101, 0x102, 0x103], "{tag}");
+            assert_eq!(dst[4], SENTINEL, "{tag}");
+            assert!(h.named().is_empty(), "{tag}: {:?}", h.named());
+        }
+        Want::Fill(v) => {
+            assert_eq!(&dst[..4], &[*v; 4], "{tag}");
+            assert_eq!(dst[4], SENTINEL, "{tag}");
+            assert!(h.named().is_empty(), "{tag}: {:?}", h.named());
+        }
+        Want::Named(n) => {
+            assert!(h.untouched(), "{tag}: refused forms write nothing");
+            assert_eq!(h.named(), BTreeMap::from([(n.to_string(), 1u64)]), "{tag}");
+        }
+    }
+}
+
+#[test]
+fn dma_every_src_sel_and_dst_sel_value_is_modelled_with_its_pal_name_or_refused_by_name() {
+    // PAL src_sel 0 src_addr_using_sas, 1 gds, 2 data, 3 src_addr_using_l2; dst_sel 0 dst_addr_using_das, 1 gds, 2 dst_nowhere, 3 dst_addr_using_l2;
+    // sas and das 0 memory, 1 register. Every combination of the four fields is run, with no recorded work and behind a pending label.
+    for dst_sel in 0..4u32 {
+        for das in [false, true] {
+            for src_sel in 0..4u32 {
+                for sas in [false, true] {
+                    let src = match (src_sel, sas) {
+                        (2, _) => IMMEDIATE as u64,
+                        (_, true) => REF_REG as u64,
+                        _ => SRC,
+                    };
+                    let tag = format!("src_sel {src_sel} sas {sas} dst_sel {dst_sel} das {das}");
+                    let w = want(src_sel, dst_sel, sas, das);
+                    let (rec, plain) = both(&[set_reg(), dma(src_sel, dst_sel, src, DST, 16, sas, das, false, false)]);
+                    check(&plain, &w, &tag);
+                    // Behind recorded work the same bytes land (in the stream) once the batch is done, and the same names are given.
+                    assert_eq!(rec.named(), plain.named(), "{tag}");
+                    rec.finish();
+                    assert_eq!(rec.dst(), plain.dst(), "{tag}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn dma_src_sel_gds_refuses_by_name_with_and_without_sas_and_never_writes_the_register_value() {
+    for sas in [false, true] {
+        for (saic, daic) in [(false, false), (true, false), (false, true), (true, true)] {
+            for bytes in [4u32, 16] {
+                let (rec, plain) = both(&[set_reg(), dma(1, 0, REF_REG as u64, DST, bytes, sas, false, saic, daic)]);
+                check(&plain, &Want::Named(name::DMA_DATA_SRC_REGISTER_OR_GDS), "plain");
+                assert!(rec.cp.ops().is_empty());
+                rec.finish();
+                assert!(rec.untouched(), "sas {sas} saic {saic} daic {daic} bytes {bytes}");
+            }
+        }
+    }
+    // The pure decision: a value no source defines (the field is two bits, a wider value cannot come from a packet) is named too.
+    assert_eq!(refuse_form(1, true, 16, true, false), Some(name::DMA_DATA_SRC_REGISTER_OR_GDS));
+    assert_eq!(refuse_form(4, false, 16, false, false), Some(DMA_DATA_SRC_SEL_UNDEFINED));
+    assert_eq!(refuse_form(7, true, 0, true, true), Some(DMA_DATA_SRC_SEL_UNDEFINED));
+}
+
+#[test]
+fn dma_fill_with_a_byte_count_that_is_not_whole_dwords_refuses_by_name_and_a_plain_copy_does_not() {
+    for bytes in [1u32, 2, 3, 5, 6, 7, 10] {
+        let forms: Vec<(&str, Vec<Vec<u32>>)> = vec![
+            ("immediate fill", vec![dma(2, 0, IMMEDIATE as u64, DST, bytes, false, false, false, false)]),
+            ("immediate daic", vec![dma(2, 0, IMMEDIATE as u64, DST, bytes, false, false, false, true)]),
+            ("register fill", vec![set_reg(), dma(0, 0, REF_REG as u64, DST, bytes, true, false, true, false)]),
+            ("register daic", vec![set_reg(), dma(0, 0, REF_REG as u64, DST, bytes, true, false, true, true)]),
+            ("saic copy", vec![dma(0, 0, SRC, DST, bytes, false, false, true, false)]),
+            ("daic copy", vec![dma(0, 0, SRC, DST, bytes, false, false, false, true)]),
+            ("saic daic copy", vec![dma(3, 0, SRC, DST, bytes, false, false, true, true)]),
+        ];
+        for (tag, packets) in forms {
+            let (rec, plain) = both(&packets);
+            check(&plain, &Want::Named(DMA_DATA_BYTE_COUNT_NOT_DWORD_MULTIPLE), &format!("{tag} {bytes}"));
+            assert!(rec.cp.ops().is_empty(), "{tag} {bytes}");
+            rec.finish();
+            assert!(rec.untouched(), "{tag} {bytes}");
+            assert_eq!(rec.named(), plain.named(), "{tag} {bytes}");
+        }
+    }
+    // Must change nothing: the plain memory copy has a byte count (PAL `byte_count`, 26 bits) and carries any count, as before.
+    for src_sel in [0u32, 3] {
+        let (rec, plain) = both(&[dma(src_sel, 0, SRC, DST, 6, false, false, false, false)]);
+        assert_eq!(rec.cp.ops(), vec![Rec::Copy { dst: DST, src: SRC, bytes: 6 }], "sel {src_sel}");
+        assert!(plain.named().is_empty());
+        assert_eq!(plain.dst()[0], 0x100);
+        assert_eq!(plain.dst()[1] & 0xFFFF, 0x101, "the 2 bytes of the tail are copied");
+        assert_eq!(plain.dst()[1] >> 16, SENTINEL >> 16, "and no more");
+        rec.finish();
+        assert_eq!(rec.dst(), plain.dst());
+    }
+    // The whole-dword counts the forms carried before are carried still (the same commands as before).
+    let (rec, _) = both(&[dma(2, 0, 7, DST, 24, false, false, false, false)]);
+    assert_eq!(rec.cp.ops(), vec![Rec::Fill { dst: DST, value: 7, bytes: 24 }]);
+    // A register source with no recorded work (the other mode of the walk) refuses a 6 byte fill the same way.
+    let mut h = H::new(Mode::Idle);
+    h.submit(&cat_all(&[set_reg(), dma(0, 0, REF_REG as u64, DST, 6, true, false, true, false)]));
+    assert_eq!(h.named(), BTreeMap::from([(DMA_DATA_BYTE_COUNT_NOT_DWORD_MULTIPLE.to_string(), 1u64)]));
+    assert!(h.untouched());
+}
+
+#[test]
+fn dma_register_source_with_increment_is_modelled_for_one_dword_and_refused_by_name_for_more() {
+    // PAL `saic__me_dma_data__increment` 0 / `no_increment` 1: with no increment the one register fills the range; with increment the
+    // registers after the first would be read, and no source gives their address step.
+    let one = [set_reg(), dma(0, 0, REF_REG as u64, DST, 4, true, false, false, false)];
+    let (rec, plain) = both(&one);
+    assert!(plain.named().len() == 1 && plain.reader.skips.count(name::DMA_DATA_SRC_REGISTER_OR_GDS) == 1);
+    assert_eq!(rec.cp.ops(), vec![Rec::Fill { dst: DST, value: REF_VAL, bytes: 4 }]);
+    rec.finish();
+    assert_eq!(plain.dst()[0], REF_VAL);
+    assert_eq!(rec.dst(), plain.dst());
+    for (bytes, saic, daic) in [(8u32, false, false), (8, false, true), (36, false, false)] {
+        let (rec, plain) = both(&[set_reg(), dma(0, 0, REF_REG as u64, DST, bytes, true, false, saic, daic)]);
+        check(&plain, &Want::Named(DMA_DATA_SRC_REGISTER_INCREMENT_UNMODELLED), &format!("{bytes} {saic} {daic}"));
+        assert!(rec.cp.ops().is_empty());
+        rec.finish();
+        assert!(rec.untouched());
+    }
+    // No increment: a fill of any whole number of dwords.
+    let (rec, plain) = both(&[set_reg(), dma(0, 0, REF_REG as u64, DST, 8, true, false, true, false)]);
+    assert_eq!(rec.cp.ops(), vec![Rec::Fill { dst: DST, value: REF_VAL, bytes: 8 }]);
+    rec.finish();
+    assert_eq!(&plain.dst()[..3], &[REF_VAL, REF_VAL, SENTINEL]);
+    assert_eq!(rec.dst(), plain.dst());
+    // A memory source with increment is untouched by this rule.
+    let (rec, plain) = both(&[dma(0, 0, SRC, DST, 16, false, false, false, false)]);
+    assert!(plain.named().is_empty());
+    rec.finish();
+    assert_eq!(rec.dst(), plain.dst());
 }

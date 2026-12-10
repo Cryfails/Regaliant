@@ -6,7 +6,7 @@ use super::kinds::{self, StoreKinds};
 use super::recipe::{self, Recipes};
 use crate::gpu::native_pass::direct::device::Device;
 use crate::gpu::native_pass::direct::store_id::{
-    recorded_pixel_inputs, recorded_ps_input_controls, recorded_ps_input_raw_controls,
+    recorded_ps_input_controls, recorded_ps_input_raw_controls,
     recorded_semantics, recorded_vs_out, semantic_ps_input_controls,
 };
 use rdna::translate::MrtSpec;
@@ -423,17 +423,41 @@ pub(super) fn canonical_program_with(program: Program, modes: &crate::gpu::offer
     Ok(program)
 }
 
+/// Return the stable name used by the native draw and the shader store.
+pub(super) fn pixel_order_refusal(reason: &str) -> Option<&'static str> {
+    use crate::gpu::native_frame::targets::refusal as ps;
+    match reason {
+        ps::DB_SHADER_ORDER_UNMODELED => Some(ps::DB_SHADER_ORDER_UNMODELED),
+        ps::POPS_OVERLAP_SAMPLES_RESERVED => Some(ps::POPS_OVERLAP_SAMPLES_RESERVED),
+        ps::PS_OVERLAP_ORDER_UNOFFERED => Some(ps::PS_OVERLAP_ORDER_UNOFFERED),
+        _ => None,
+    }
+}
+
+/// Preserve register and capability refusals in both the whole-game build and the live lookup.
+pub(super) fn canonical_refusal(reason: String) -> &'static str {
+    match reason.as_str() {
+        PIXEL_INPUT_CONTROL => PIXEL_INPUT_CONTROL,
+        rdna::translate::semantic::ABSENT => rdna::translate::semantic::ABSENT,
+        rdna::translate::semantic::OVER_LOCATIONS => rdna::translate::semantic::OVER_LOCATIONS,
+        "pixel_header" => "pixel_header",
+        _ => pixel_order_refusal(&reason).unwrap_or("annotation_differs"),
+    }
+}
+
 fn canonical_plain(mut program: Program, modes: &crate::gpu::offer_modes::Modes) -> Result<Program, String> {
     program.vs.original_modules.push((program.vs.spec.clone(), program.vs.spirv_hash));
     if let Some(ps) = &mut program.ps {
         ps.original_modules.push((ps.spec.clone(), ps.spirv_hash));
     }
     let pixel = program.ps.as_ref().map(|ps| {
-        recorded_pixel_inputs(&ps.header).ok_or("pixel_header")
+        let (inputs, shader) = super::super::store_id::recorded_pixel_inputs_with_control(&ps.header).ok_or("pixel_header")?;
+        let pops = crate::gpu::native_frame::targets::pops_form(shader, modes.pixel_interlock)?;
+        Ok::<_, &'static str>((inputs, shader, pops))
     }).transpose()?;
     let mut vertex = None;
     for id in program.store_ids.iter().filter_map(|tag| tag.formed()) {
-        if id.spec.pixel != pixel || vertex.is_some_and(|vs| vs != id.spec.vertex) {
+        if id.spec.pixel != pixel.map(|(inputs, _, _)| inputs) || vertex.is_some_and(|vs| vs != id.spec.vertex) {
             return Err("shader store id disagrees with recorded stage inputs".into());
         }
         vertex = Some(id.spec.vertex);
@@ -472,7 +496,7 @@ fn canonical_plain(mut program: Program, modes: &crate::gpu::offer_modes::Modes)
         spec.out_semantics = out_semantics;
         program.vs.spec = spec.to_words();
     }
-    if let Some((stage, inputs)) = program.ps.as_mut().zip(pixel) {
+    if let Some((stage, (inputs, shader, pops))) = program.ps.as_mut().zip(pixel) {
         let mut spec = stage.key_spec()?;
         spec.wave64 = inputs.wave64;
         spec.ps_input_addr = inputs.input_addr;
@@ -486,13 +510,8 @@ fn canonical_plain(mut program: Program, modes: &crate::gpu::offer_modes::Modes)
         spec.early_ok = false;
         // The order of the tests against a program that writes memory (`targets::tests_declare_of`): from the header's own DB_SHADER_CONTROL,
         // as the stage decode makes it from the draw's, on this device's offer (the modes' digest is in the store's key).
-        spec.tests_declare = super::super::store_id::recorded_shader_control(&stage.header).map_or(rdna::translate::TestsDeclare::Nothing, |dsc| {
-            crate::gpu::native_frame::targets::tests_declare_of(dsc, rdna::translate::writes_memory(&code), modes.early_and_late)
-        });
-        // Primitive ordered pixel shading on a device that offers the pixel interlock (`targets::pops_form`), from the same header word.
-        spec.pops_interlock = super::super::store_id::recorded_shader_control(&stage.header).is_some_and(|dsc| {
-            crate::gpu::native_frame::targets::pops_form(dsc, modes.pixel_interlock) == Ok(crate::gpu::native_frame::targets::PopsForm::Interlock)
-        });
+        spec.tests_declare = crate::gpu::native_frame::targets::tests_declare_of(shader, rdna::translate::writes_memory(&code), modes.early_and_late);
+        spec.pops_interlock = pops == crate::gpu::native_frame::targets::PopsForm::Interlock;
         // The stencil export (DB_SHADER_CONTROL bits 1 and 2, kept in `export_control`) is kept or dropped by the device's offer alone: the
         // live decode (`stagedecode::pixel_spec`) makes the same decision from the same word, so the store's key and the live key agree and
         // a program has one module on a device (`Modes::drops_stencil_export`).
@@ -1418,6 +1437,77 @@ mod tests {
         program
     }
 
+    #[test]
+    fn pops_store_and_stage_decode_use_the_same_admission_rule() {
+        use crate::gpu::{
+            native_frame::{stagedecode::{DeviceFacts, NativeStages, iface_baseline}, targets::refusal as ps},
+            offer::{Offer, Report},
+            offer_modes,
+            spirv_code::FloatFacts,
+        };
+        let code = vec![0xf8000890, 0, 0xbf810000];
+        let mut ordinary = None;
+        for (extension, feature) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut report = Report::everything();
+            if !extension {
+                report.extensions.remove("VK_EXT_fragment_shader_interlock");
+            }
+            report.features.fragment_shader_pixel_interlock = feature;
+            let modes = offer_modes::modes(&Offer::from_report(report), &FloatFacts::NONE);
+            let stages = NativeStages::with_device(false, DeviceFacts { pixel_interlock: modes.pixel_interlock, ..Default::default() });
+            for (shader, want) in [
+                (0, Ok(false)),
+                (7 << 20, Ok(false)),
+                (1 << 16, if modes.pixel_interlock { Ok(true) } else { Err(ps::PS_OVERLAP_ORDER_UNOFFERED) }),
+                ((1 << 16) | (4 << 20), if modes.pixel_interlock { Ok(true) } else { Err(ps::PS_OVERLAP_ORDER_UNOFFERED) }),
+                ((1 << 16) | (5 << 20), Err(ps::POPS_OVERLAP_SAMPLES_RESERVED)),
+                (1 << 17, Err(ps::DB_SHADER_ORDER_UNMODELED)),
+                ((1 << 17) | (1 << 16), Err(ps::DB_SHADER_ORDER_UNMODELED)),
+                ((1 << 17) | (1 << 16) | (7 << 20), Err(ps::POPS_OVERLAP_SAMPLES_RESERVED)),
+            ] {
+                let mut regs = iface_baseline();
+                regs.ctx[((0x2880C - 0x28000) / 4) as usize] = shader;
+                let stage = stages.pixel_spec_with(&regs, &modes).map(|spec| spec.pops_interlock).map_err(|r| r.name);
+                assert_eq!(stage, want, "stage decode {shader:#x}");
+                for stale_interlock in [false, true] {
+                    let mut capture = captured_ps(code.clone(), shader, 0, false, 0);
+                    let ps = capture.ps.as_mut().unwrap();
+                    let mut spec = ps.key_spec().unwrap();
+                    spec.pops_interlock = stale_interlock;
+                    ps.spec = spec.to_words();
+                    match (canonical_program_with(capture, &modes), want) {
+                        (Ok(p), Ok(interlock)) => {
+                            let spec = p.ps.unwrap().key_spec().unwrap();
+                            assert_eq!(spec.pops_interlock, interlock, "store {shader:#x}");
+                            if shader == 0 {
+                                let words = spec.to_words();
+                                let expected = ordinary.get_or_insert_with(|| words.clone());
+                                assert_eq!(words.as_str(), expected.as_str());
+                            }
+                        }
+                        (Err(reason), Err(name)) => {
+                            assert_eq!(reason, name);
+                            assert_eq!(canonical_refusal(reason), name);
+                        }
+                        (got, want) => panic!("store {shader:#x}: {got:?}, expected {want:?}"),
+                    }
+                }
+            }
+            for duplicate in [false, true] {
+                let mut capture = captured_ps(code.clone(), 1 << 16, 0, false, 0);
+                let header = &mut capture.ps.as_mut().unwrap().header;
+                if duplicate {
+                    header.extend_from_within(0x1e..0x26);
+                    header[0x1b] += 1;
+                } else {
+                    header.drain(0x1e..0x26);
+                    header[0x1b] -= 1;
+                }
+                assert_eq!(canonical_program_with(capture, &modes).unwrap_err(), "pixel_header");
+            }
+        }
+    }
+
     fn import_fixture(root: &Path, capture: Program, tags: &str) -> (PairRow, Program) {
         let mut capture = capture;
         capture.store_ids = super::super::native::decode(tags).unwrap();
@@ -1583,7 +1673,7 @@ mod tests {
             crate::gpu::shaders::translate_code_unkept(&ps.code, ps.code_hash, ps.key_spec().unwrap()).unwrap().out.spirv
         };
         // Every value of the two export bits, with the bits around them.
-        for control in [0u32, 1, 2, 4, 6, 3, 5, 7, 0x10, 0x50, 0x52, 0x54, 0x56, 0x810, 0x1410, 0x1052, 0x2_0600] {
+        for control in [0u32, 1, 2, 4, 6, 3, 5, 7, 0x10, 0x50, 0x52, 0x54, 0x56, 0x810, 0x1410, 0x1052, 0x0600] {
             let exports = control & 6 != 0;
             for code in [&with_stencil, &without_stencil] {
                 let stencil_in_code = std::ptr::eq(code, &with_stencil);

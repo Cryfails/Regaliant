@@ -282,6 +282,7 @@ enum Poison {
     ObjectsDiffer,
     RecipeDiffers,
     ShaderControl,
+    PixelOrder(&'static str),
 }
 
 impl Poison {
@@ -296,6 +297,7 @@ impl Poison {
             Self::ObjectsDiffer => "objects_differ",
             Self::RecipeDiffers => "recipe_differs",
             Self::ShaderControl => "shader_control_differs",
+            Self::PixelOrder(name) => name,
         }
     }
 }
@@ -531,6 +533,8 @@ impl NativeStore {
                     let poison = if reason == tool::PIXEL_INPUT_CONTROL {
                         crate::warn!("A7 PROGRAM_REFUSED prog={captured:016x} reason={reason}");
                         Poison::PixelInputControl
+                    } else if let Some(name) = tool::pixel_order_refusal(&reason) {
+                        Poison::PixelOrder(name)
                     } else {
                         Poison::Annotation
                     };
@@ -946,6 +950,36 @@ pub(super) struct Staged<'a> {
     ps_shader_control: Option<u32>,
 }
 
+#[cfg(test)]
+#[test]
+fn pops_stale_store_records_are_checked_before_loading_modules() {
+    use crate::gpu::native_frame::targets::refusal as ps;
+    let ordered = 1 << 16;
+    for interlock in [false, true] {
+        for module in [false, true] {
+            let expected = if !interlock {
+                Err(Poison::PixelOrder(ps::PS_OVERLAP_ORDER_UNOFFERED))
+            } else if !module {
+                Err(Poison::PixelOrder(ps::PS_SHADER_CONTROL_DIFFERS))
+            } else {
+                Ok(())
+            };
+            assert_eq!(check_stored_pops(ordered, module, interlock), expected);
+            assert_eq!(check_stored_pops(1 << 17, module, interlock), Err(Poison::PixelOrder(ps::DB_SHADER_ORDER_UNMODELED)));
+        }
+        assert_eq!(check_stored_pops(0, false, interlock), Ok(()));
+    }
+}
+
+fn check_stored_pops(shader: u32, interlock_module: bool, pixel_interlock: bool) -> Result<(), Poison> {
+    use crate::gpu::native_frame::targets::{self, PopsForm};
+    let form = targets::pops_form(shader, pixel_interlock).map_err(Poison::PixelOrder)?;
+    if interlock_module != (form == PopsForm::Interlock) {
+        return Err(Poison::PixelOrder(targets::refusal::PS_SHADER_CONTROL_DIFFERS));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn stage_record<'a>(
     c: &'a runtime_vk::Ctx, d: &'a Device, folder: &Folder, captured: u64, id: u64, program: &super::Program, modules: Modules,
@@ -964,6 +998,12 @@ fn stage_record<'a>(
     let headers = Headers::new(c, program, modules);
     let vs_spec = program.vs.key_spec()?;
     let ps_spec = program.ps.as_ref().map(StageRecord::key_spec).transpose()?;
+    if let Some((shader, spec)) = ps_shader_control.zip(ps_spec.as_ref()) {
+        if let Err(poison) = check_stored_pops(shader, spec.pops_interlock, crate::gpu::offer_modes::current().pixel_interlock) {
+            *missing += 1;
+            return Ok(Err(poison));
+        }
+    }
     let mut mrt_classes = [None; 8];
     if let Some((spec, (_, facts))) = ps_spec.as_ref().zip(modules.fs) {
         for (slot, class) in mrt_classes.iter_mut().enumerate() {

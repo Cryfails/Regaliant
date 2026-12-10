@@ -77,8 +77,7 @@ impl PacketFlags {
         }
     }
 
-    /// What the packet does, from the fields' PAL names (PAL gives names and bit positions only, so this is an estimate wherever the game sends
-    /// more than report and reset; [`estimate::FLAGS`](lf::estimate::FLAGS) is labelled then):
+    /// What the packet does, from the fields and bit positions in PAL's `PM4_ME_GET_LOD_STATS`:
     ///
     /// * `report_and_reset` set: report (the entries are written) and reset (the counters are cleared): what the game sends;
     /// * `report_and_reset` clear and neither `reset_force` nor `reset_cnt`: a report without a reset (the entries are written, the counters
@@ -94,8 +93,7 @@ impl PacketFlags {
         let reset_asked = self.reset_force || self.reset_cnt != 0;
         let report = self.report_and_reset || !reset_asked;
         let reset = self.report_and_reset || reset_asked;
-        let exact = self.report_and_reset && !self.reset_force && self.reset_cnt == 0 && self.interval == 0;
-        Ok(PacketMode { report, reset, labels: if exact { 0 } else { lf::estimate::FLAGS } })
+        Ok(PacketMode { report, reset })
     }
 }
 
@@ -106,8 +104,6 @@ pub struct PacketMode {
     pub report: bool,
     /// The counters are cleared after the report (or alone).
     pub reset: bool,
-    /// The estimate labels of this reading (`lf::estimate`).
-    pub labels: u16,
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
@@ -266,8 +262,6 @@ pub struct PacketPlan {
     pub reset: bool,
     /// The taints of the interval, in the order they were noted.
     pub taints: Vec<&'static str>,
-    /// The estimate labels of the packet's flags (`PacketMode::labels`).
-    pub labels: u16,
 }
 
 impl PacketPlan {
@@ -307,16 +301,12 @@ pub fn plan_packet(iv: &mut Interval, addr: u64, size: u32, flags: u32, slot: us
         return refuse(iv, name::BUFFER_TOO_SMALL);
     }
     let taints = if mode.reset { iv.take_for(slot, done) } else { iv.peek_for(slot, done) };
-    Ok(Some(PacketPlan { game: addr, write: mode.report && taints.is_empty(), reset: mode.reset, taints, labels: mode.labels }))
+    Ok(Some(PacketPlan { game: addr, write: mode.report && taints.is_empty(), reset: mode.reset, taints }))
 }
 
 /// The process's packet decision, for the packet of queue `slot` (`done`: a queue's newest completed batch value).
 pub fn plan_process_packet(addr: u64, size: u32, flags: u32, slot: usize, done: &dyn Fn(usize) -> u64) -> Result<Option<PacketPlan>, &'static str> {
-    let plan = plan_packet(&mut INTERVAL.lock(), addr, size, flags, slot, done)?;
-    if let Some(p) = &plan {
-        estimate(p.labels);
-    }
-    Ok(plan)
+    plan_packet(&mut INTERVAL.lock(), addr, size, flags, slot, done)
 }
 
 /// A packet the sink could not answer after it was planned (no kernel, no placement): its interval was taken but the feedback buffer was not
@@ -497,8 +487,8 @@ pub struct ResForm {
     /// Some form reads it by the Vulkan chain (bias, explicit LOD, lz, gradient): the view's minimum LOD is read as a float, and the sampler's
     /// words are part of the data.
     pub chain: bool,
-    /// The estimate labels of the forms that read it (`lf::estimate`): what the census names where a counted T# is read by them.
-    pub labels: u16,
+    /// A recognized image instruction references it, including a get_lod query that counts nothing.
+    pub image_used: bool,
 }
 
 /// Each plan resource's forms, by its index (an empty list for a program with no image resource). An image resource gets what the
@@ -518,7 +508,7 @@ pub fn forms_by_resource(insts: &[rdna::Inst], plan: &rdna::analysis::Plan, stag
         if let Some(slot) = out.get_mut(r) {
             slot.handled |= u.form.handled();
             slot.chain |= u.form.chain();
-            slot.labels |= u.labels;
+            slot.image_used = true;
         }
         if let (true, Some(s)) = (u.form.chain(), smp) {
             if let Some(slot) = out.get_mut(s) {
@@ -527,80 +517,6 @@ pub fn forms_by_resource(insts: &[rdna::Inst], plan: &rdna::analysis::Plan, stag
         }
     }
     out
-}
-
-// ---------------------------------------------------------------------------------------------------------------------------------
-// The census of estimates
-// ---------------------------------------------------------------------------------------------------------------------------------
-
-/// How often each estimate label was taken (`lf::estimate`): one counter per label, a relaxed add each. The census name of a label is
-/// `lod_stats_estimate:<form>`; the first time a label is taken the engine logs it once. Cost: nothing for a draw or dispatch that binds no
-/// counted T# a labelled form reads; else one relaxed add for each label of each such T#.
-pub struct Census {
-    counts: [std::sync::atomic::AtomicU64; 14],
-}
-
-impl Census {
-    pub const fn new() -> Census {
-        Census { counts: [const { std::sync::atomic::AtomicU64::new(0) }; 14] }
-    }
-
-    /// Takes the labels in `mask`. Returns the labels that were taken for the first time (to log).
-    pub fn note(&self, mask: u16) -> u16 {
-        let mut first = 0;
-        for (k, (bit, _)) in lf::estimate::ALL.iter().enumerate() {
-            if mask & bit != 0 && self.counts[k].fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
-                first |= bit;
-            }
-        }
-        first
-    }
-
-    /// The census: (name, count) for each label taken.
-    pub fn lines(&self) -> Vec<(&'static str, u64)> {
-        lf::estimate::ALL.iter().enumerate().map(|(k, (_, n))| (*n, self.counts[k].load(std::sync::atomic::Ordering::Relaxed))).filter(|(_, c)| *c != 0).collect()
-    }
-}
-
-impl Default for Census {
-    fn default() -> Census {
-        Census::new()
-    }
-}
-
-static CENSUS: Census = Census::new();
-
-/// Takes the estimate labels in `mask` into the process's census (logged once for each label the first time).
-pub fn estimate(mask: u16) {
-    if mask == 0 {
-        return;
-    }
-    for n in lf::estimate::names(CENSUS.note(mask)) {
-        crate::info!("native_frame: LOD feedback is an estimate here: {n}");
-    }
-}
-
-/// The process's census of estimates (`lod_stats_estimate:<form>`, count).
-pub fn estimate_census() -> Vec<(&'static str, u64)> {
-    CENSUS.lines()
-}
-
-/// The estimate labels a counted T# read by `form` brings: the form's own labels, the base level (the count is absolute: the view's BASE_LEVEL is
-/// added), and the view's minimum LOD fraction taken as the float where a chain form reads it (Vulkan "Image Level(s) Selection": the device
-/// may take the float or its integer). Not counted, or read by no form: none.
-pub fn tsharp_labels(t: &Tsharp, form: &ResForm) -> u16 {
-    if lod_counter(&t.raw).is_none() || (!form.handled && form.labels == 0) {
-        return 0;
-    }
-    let mut labels = form.labels;
-    // A multisampled T# holds its sample count in LAST_LEVEL and base level 0 (RDNA2 ISA Table 45): no base level to add.
-    if form.handled && view_of(t).0 != 0 {
-        labels |= lf::estimate::BASE_LEVEL;
-    }
-    if form.handled && form.chain && t.min_lod & 0xFF != 0 {
-        labels |= lf::estimate::VIEW_MIN_LOD_FRACTION;
-    }
-    labels
 }
 
 /// The view a counted T# gives the feedback: (base level, last level). RDNA2 ISA Table 45: base level "largest mip level in the resource view.
@@ -640,8 +556,7 @@ impl StageLod {
 /// * read by a form that counts in a stage without the feedback: the device's `SUBGROUP_NOT_OFFERED` when it does not offer it, else
 ///   `FORM_NOT_FIXED` (and `UNAVAILABLE` where the stage has it but the engine made no buffer).
 ///
-/// The info word carries the view's base level, so a counted view with BASE_LEVEL other than 0 counts the absolute level (an estimate,
-/// [`tsharp_labels`]); a fractional view minimum LOD is read as the float. Neither is a taint.
+/// The info word carries the view's base level for the absolute level and the fractional minimum LOD for sampling.
 pub fn tsharp_info(t: &Tsharp, form: &ResForm, stage: StageLod) -> (u32, Option<&'static str>) {
     let Some(bank) = lod_counter(&t.raw) else { return (0, None) };
     let (base, last) = view_of(t);
@@ -721,7 +636,7 @@ pub fn put_compute_feed(block: &mut [u32], plan: &rdna::analysis::Plan, feed: u6
 ///
 /// * a program stored without the feedback: [`name::FORM_NOT_FIXED`] for every counted T# (as before: what it samples is not counted);
 /// * a program with it: [`tsharp_info`], the rule a draw's stage has (16 levels is named; a form that counts is counted, its info word is the
-///   result, and the estimate labels it brings go to the census, [`tsharp_labels`]);
+///   result);
 /// * the dispatch is on a queue that is not the graphics queue: [`name::OTHER_QUEUE`] too (no source orders it against the packet).
 ///
 /// A T# that does not count (word 5 bit 25 clear) costs one bit test.
@@ -738,9 +653,6 @@ pub fn compute_image_info(t: &Tsharp, form: &ResForm, lod: &ComputeLod, note: &m
         note(why);
     } else if form.handled && !lod.gfx {
         note(name::OTHER_QUEUE);
-    }
-    if lod.stage == StageLod::On {
-        estimate(tsharp_labels(t, form));
     }
     if form.handled && lod.stage == StageLod::On { info } else { 0 }
 }
@@ -763,20 +675,19 @@ pub fn compute_sampler_info(s: &[u32; 4], form: &ResForm, lod: &ComputeLod) -> O
     if lod.stage != StageLod::On || !form.chain {
         return None;
     }
-    let w = sampler_words(s)?;
-    estimate(sampler_labels(&w));
-    Some(w)
+    sampler_words(s)
 }
 
-/// The estimate labels of a sampler's info words (`lf::sampler_info`) read by a chain form: a NEAREST mipmap mode has levels whose fraction is
-/// exactly one half, where Vulkan leaves `nearest()` to the device and the estimate takes `floor(d + 0.5)` ([`lf::estimate::NEAREST_TIE`]).
-/// Noted where the stage reads such a sampler through a chain form with the feedback on.
-pub fn sampler_labels(w: &[u32; 4]) -> u16 {
-    if w[3] >> 31 != 0 { lf::estimate::NEAREST_TIE } else { 0 }
+/// A GPU-resolved T# that a graphics stage references has no proven count-enable bit on the CPU.
+pub(super) fn draw_gpu_resolved_image(form: ResForm, translated: bool, offered: bool) -> Option<&'static str> {
+    if !form.image_used {
+        return None;
+    }
+    Some(if translated { name::TSHARP_GPU_RESOLVED } else if offered { name::FORM_NOT_FIXED } else { name::SUBGROUP_NOT_OFFERED })
 }
 
 /// An image or a sampler the device resolves (a shader of the frame wrote its T# or S#): whether it counts, and with what sampler, is not known
-/// on the CPU. Named for a program with the feedback when a form that counts or is labelled reads it (as `put_lod_stage` does for a draw); a
+/// on the CPU. Named for a program with the feedback when a recognized image form uses it (as `put_lod_stage` does for a draw); a
 /// program without it keeps what it had (nothing).
 pub fn compute_gpu_resolved(sampler: bool, form: &ResForm, lod: &ComputeLod, note: &mut dyn FnMut(&'static str)) {
     if !lod.translated {
@@ -786,7 +697,7 @@ pub fn compute_gpu_resolved(sampler: bool, form: &ResForm, lod: &ComputeLod, not
         if form.chain {
             note(name::SSHARP_GPU_RESOLVED);
         }
-    } else if form.handled || form.labels != 0 {
+    } else if form.image_used {
         note(if matches!(lod.stage, StageLod::Off { .. }) { name::SUBGROUP_NOT_OFFERED } else { name::TSHARP_GPU_RESOLVED });
     }
 }
@@ -871,8 +782,12 @@ pub fn cpu_mode(feed: &mut [u32], game: &mut [u32], mode: u32) -> bool {
 }
 
 #[cfg(test)]
+mod observer;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use super::observer::{packet_labels, Census};
 
     /// The packet of the graphics queue (slot 0) with every other queue's work done.
     fn plan_packet(iv: &mut Interval, addr: u64, size: u32, flags: u32) -> Result<Option<PacketPlan>, &'static str> {
@@ -989,24 +904,24 @@ mod tests {
         // Report and reset with any cache policy: what the game sends, written and reset, no estimate.
         for policy in 0..4u32 {
             let p = ok(FLAGS_REPORT_AND_RESET | policy << 28).expect("handled").expect("a plan");
-            assert_eq!((p.game, p.write, p.reset, p.taints.len(), p.labels), (game, true, true, 0, 0), "policy {policy}");
+            assert_eq!((p.game, p.write, p.reset, p.taints.len(), packet_labels(FLAGS_REPORT_AND_RESET | policy << 28)), (game, true, true, 0, 0), "policy {policy}");
             assert_eq!(p.mode_word(), lf::MODE_WRITE);
         }
         // The interval (bits 2..9) is ignored, the reset count (10..17) and the force bit (18) next to the report bit are redundant: still a
         // report and reset, and the estimate is labelled (the engine took a reading PAL gives no semantics for).
         for bit in 2..=18 {
             let p = ok(FLAGS_REPORT_AND_RESET | 1 << bit).unwrap().unwrap();
-            assert_eq!((p.write, p.reset, p.labels), (true, true, lf::estimate::FLAGS), "bit {bit}");
+            assert_eq!((p.write, p.reset, packet_labels(FLAGS_REPORT_AND_RESET | 1 << bit)), (true, true, lf::estimate::FLAGS), "bit {bit}");
         }
         // The report bit clear: a report that keeps the counters (the engine writes and does not reset) ...
         let p = ok(0).unwrap().unwrap();
-        assert_eq!((p.write, p.reset, p.labels, p.mode_word(), p.runs()), (true, false, lf::estimate::FLAGS, lf::MODE_WRITE | lf::MODE_KEEP, true));
+        assert_eq!((p.write, p.reset, packet_labels(0), p.mode_word(), p.runs()), (true, false, lf::estimate::FLAGS, lf::MODE_WRITE | lf::MODE_KEEP, true));
         let p = ok(1 << 5).unwrap().unwrap();
         assert_eq!((p.write, p.reset), (true, false), "the interval alone changes neither");
         // ... or, with the force bit or a reset count, a reset alone (nothing written, the counters cleared).
         for flags in [1u32 << 18, 1 << 10, 0xFF << 10, 1 << 17, 1 << 18 | 7 << 10 | 3 << 2] {
             let p = ok(flags).unwrap().unwrap();
-            assert_eq!((p.write, p.reset, p.mode_word(), p.labels), (false, true, 0, lf::estimate::FLAGS), "{flags:#x}");
+            assert_eq!((p.write, p.reset, p.mode_word(), packet_labels(flags)), (false, true, 0, lf::estimate::FLAGS), "{flags:#x}");
         }
         // Reserved bits (PAL: 0..1, 20..27, 30..31) have no meaning in any source: named, with or without the report bit.
         for bit in [0, 1, 20, 21, 27, 30, 31] {
@@ -1059,7 +974,7 @@ mod tests {
         assert!(iv.is_clean());
     }
 
-    fn game_words() -> Vec<u32> {
+    pub(super) fn game_words() -> Vec<u32> {
         // Entries start at 0x40: a bank's low dword holds a marker, its high dword the bits 60..63 the game's own code may have set.
         let mut g = vec![0u32; (lf::GAME_BYTES / 4) as usize];
         for b in 0..lf::FEED_BANKS as usize {
@@ -1166,7 +1081,7 @@ mod tests {
         assert_eq!((game, feed), (g, f));
     }
 
-    fn t(w5: u32, w6: u32, base: u32, last: u32, min_lod: u32) -> Tsharp {
+    pub(super) fn t(w5: u32, w6: u32, base: u32, last: u32, min_lod: u32) -> Tsharp {
         let mut raw = [0u32; 8];
         raw[3] = base << 12 | last << 16;
         raw[1] = min_lod << 8;
@@ -1180,11 +1095,11 @@ mod tests {
     #[test]
     fn the_taint_of_each_bound_t_sharp() {
         let on = 1 << 25;
-        let plain = ResForm { handled: true, chain: false, labels: 0 };
-        let chain = ResForm { handled: true, chain: true, labels: 0 };
+        let plain = ResForm { handled: true, chain: false, image_used: true };
+        let chain = ResForm { handled: true, chain: true, image_used: true };
         let (yes, no, nofeed) = (StageLod::On, StageLod::Off { offered: false }, StageLod::NoFeed);
         // Not counted: never looked at, whatever the rest says.
-        assert_eq!(tsharp_info(&t(0, 5, 3, 0, 0), &ResForm { labels: lf::estimate::GRADIENT, ..plain }, yes), (0, None));
+        assert_eq!(tsharp_info(&t(0, 5, 3, 0, 0), &plain, yes), (0, None));
         // Counted, plainly read: the info word (bank, base, levels - 1, min lod) and no taint.
         let (info, why) = tsharp_info(&t(on, 0x1_0007, 0, 5, 0x180), &plain, yes);
         assert_eq!((info, why), (lf::info_word(7, 0, 6, 0x180), None));
@@ -1223,59 +1138,6 @@ mod tests {
         assert_eq!(StageLod::of(false, 0, true), StageLod::Off { offered: true });
     }
 
-    /// Row by row, the estimate labels a counted T# brings (`tsharp_labels`): the form's own, the base level, the view minimum LOD fraction of a chain
-    /// form; nothing for a T# that does not count or no form reads.
-    #[test]
-    fn the_estimate_labels_of_a_counted_t_sharp() {
-        use lf::estimate as e;
-        let on = 1 << 25;
-        let plain = ResForm { handled: true, chain: false, labels: 0 };
-        let chain = ResForm { handled: true, chain: true, labels: 0 };
-        let names = |x: &Tsharp, f: &ResForm| e::names(tsharp_labels(x, f)).collect::<Vec<_>>();
-        // Nothing: not counted, or no form reads it, or the form has no label and the view is plain.
-        assert_eq!(tsharp_labels(&t(0, 5, 3, 7, 0x80), &ResForm { labels: e::LOAD, ..chain }), 0);
-        assert_eq!(tsharp_labels(&t(on, 1, 3, 7, 0x80), &ResForm::default()), 0);
-        assert_eq!(tsharp_labels(&t(on, 1, 0, 5, 0), &plain), 0);
-        assert_eq!(tsharp_labels(&t(on, 1, 0, 5, 0x100), &chain), 0, "a whole-level minimum LOD is no fraction");
-        // The base level: any base but 0 where a form counts.
-        assert_eq!(names(&t(on, 1, 1, 5, 0), &plain), ["lod_stats_estimate:base_level"]);
-        assert_eq!(tsharp_labels(&t(on, 1, 15, 15, 0), &plain), e::BASE_LEVEL);
-        let mut msaa = t(on, 1, 0, 3, 0);
-        msaa.ty = 15;
-        assert_eq!(tsharp_labels(&msaa, &plain), 0, "a multisampled T# has no base level");
-        // The fraction, for chain forms only.
-        assert_eq!(names(&t(on, 1, 0, 5, 0x80), &chain), ["lod_stats_estimate:view_min_lod_fraction"]);
-        assert_eq!(tsharp_labels(&t(on, 1, 0, 5, 0x80), &plain), 0);
-        assert_eq!(tsharp_labels(&t(on, 1, 0, 5, 0x1), &chain), e::VIEW_MIN_LOD_FRACTION);
-        // The form's own labels come along; get_lod counts nothing but is labelled (it has no `handled`).
-        assert_eq!(tsharp_labels(&t(on, 1, 2, 5, 0x80), &ResForm { labels: e::GRADIENT | e::COMPARE, ..chain }), e::GRADIENT | e::COMPARE | e::BASE_LEVEL | e::VIEW_MIN_LOD_FRACTION);
-        assert_eq!(tsharp_labels(&t(on, 1, 2, 5, 0x80), &ResForm { handled: false, chain: false, labels: e::GET_LOD }), e::GET_LOD, "no form counts it: no base level, no fraction");
-        // The sampler side: a NEAREST mipmap mode may tie.
-        assert_eq!(sampler_labels(&lf::sampler_info(0.0, 0.0, 15.0, 16.0, true)), e::NEAREST_TIE);
-        assert_eq!(sampler_labels(&lf::sampler_info(0.0, 0.0, 15.0, 16.0, false)), 0);
-    }
-
-    /// The census counts each label where it is taken and reports each label's first time once; a label never taken is not in the lines.
-    #[test]
-    fn the_census_counts_the_labels_it_is_given() {
-        use lf::estimate as e;
-        let c = Census::new();
-        assert!(c.lines().is_empty());
-        assert_eq!(c.note(0), 0);
-        assert_eq!(c.note(e::GRADIENT | e::FLAGS), e::GRADIENT | e::FLAGS, "both for the first time");
-        assert_eq!(c.note(e::GRADIENT), 0, "not the first time");
-        assert_eq!(c.note(e::GRADIENT | e::LOAD), e::LOAD);
-        assert_eq!(c.lines(), vec![("lod_stats_estimate:gradient", 3), ("lod_stats_estimate:load", 1), ("lod_stats_estimate:flags", 1)]);
-        // Every label has a slot of its own.
-        let all = Census::new();
-        for (bit, _) in e::ALL {
-            all.note(bit);
-        }
-        assert_eq!(all.lines().len(), e::ALL.len());
-        assert!(all.lines().iter().all(|l| l.1 == 1));
-    }
-
-    /// `image_sample_<form>` v[4:7], v[0:1], s[<srsrc>], s[8:11] dmask 0xf dim 2D; s_endpgm (as `rdna::translate::lodfeed`'s tests).
     fn program(form: &str) -> Vec<rdna::Inst> {
         let op = rdna::tables::MIMG.iter().find(|(_, x)| x.split('/').next() == Some(form)).unwrap_or_else(|| panic!("{form} is no MIMG op")).0 as u32;
         rdna::decode_program(&[(0x3C << 26) | (op << 18) | (0xF << 8) | (1 << 3), 4 << 8 | 2 << 21, 0xBF81_0000]).unwrap()
@@ -1309,44 +1171,42 @@ mod tests {
     }
 
     #[test]
-    fn the_forms_of_each_resource_come_from_the_stage_s_own_instructions() {
-        let forms = |form: &str, stage: Stage| {
-            let code = program(form);
+    fn lodfeed_resource_uses_and_observer_labels_follow_the_same_forms() {
+        use lf::estimate as e;
+        for (name, stage, handled, chain, labels) in [
+            ("image_sample", Stage::Fragment, true, false, 0),
+            ("image_sample_l", Stage::Compute, true, true, 0),
+            ("image_sample_lz", Stage::Fragment, true, true, 0),
+            ("image_sample_d", Stage::Fragment, true, true, e::GRADIENT),
+            ("image_sample_c", Stage::Fragment, true, false, e::COMPARE),
+            ("image_sample_cl", Stage::Fragment, true, false, e::LOD_CLAMP),
+            ("image_gather4", Stage::Fragment, true, false, e::GATHER),
+            ("image_sample", Stage::Compute, true, false, e::IMPLICIT_OUTSIDE_PIXEL),
+            ("image_load_mip", Stage::Compute, true, false, e::LOAD),
+            ("image_store", Stage::Compute, true, false, e::STORE),
+            ("image_atomic_add", Stage::Compute, true, false, e::ATOMIC),
+            ("image_get_lod", Stage::Fragment, false, false, e::GET_LOD),
+        ] {
+            let code = program(name);
             let plan = rdna::analysis::analyze(&code, 24, 0);
             assert!(plan.errors.is_empty(), "{:?}", plan.errors);
-            forms_by_resource(&code, &plan, stage)
-        };
-        use lf::estimate as e;
-        // The image (resource 0) is handled by every counted form; the sampler of a bias, explicit, level zero or gradient sample carries the chain.
-        let f = forms("image_sample", Stage::Fragment);
-        assert_eq!((f[0].handled, f[0].chain, f[0].labels), (true, false, 0));
-        assert!(f.iter().all(|r| !r.chain));
-        let f = forms("image_sample_l", Stage::Compute);
-        assert_eq!((f[0].handled, f[0].chain, f[0].labels), (true, true, 0));
-        assert!(f.iter().skip(1).any(|r| r.chain), "the sampler resource");
-        let f = forms("image_sample_lz", Stage::Fragment);
-        assert!(f[0].chain && f[0].handled);
-        // The forms with a rule of their own are handled, labelled, and the gradient reads the sampler's words.
-        let f = forms("image_sample_d", Stage::Fragment);
-        assert_eq!((f[0].handled, f[0].chain, f[0].labels), (true, true, e::GRADIENT));
-        assert!(f.iter().skip(1).any(|r| r.chain), "the gradient's sampler");
-        let f = forms("image_sample_c", Stage::Fragment);
-        assert_eq!((f[0].handled, f[0].chain, f[0].labels), (true, false, e::COMPARE));
-        let f = forms("image_sample_cl", Stage::Fragment);
-        assert_eq!(f[0].labels, e::LOD_CLAMP);
-        let f = forms("image_gather4", Stage::Fragment);
-        assert_eq!((f[0].handled, f[0].labels), (true, e::GATHER));
-        let f = forms("image_sample", Stage::Compute);
-        assert_eq!((f[0].handled, f[0].chain, f[0].labels), (true, false, e::IMPLICIT_OUTSIDE_PIXEL));
-        let f = forms("image_load_mip", Stage::Compute);
-        assert_eq!((f[0].handled, f[0].labels), (true, e::LOAD));
-        let f = forms("image_store", Stage::Compute);
-        assert_eq!((f[0].handled, f[0].labels), (true, e::STORE));
-        let f = forms("image_atomic_add", Stage::Compute);
-        assert_eq!((f[0].handled, f[0].labels), (true, e::ATOMIC));
-        // image_get_lod fetches no texel: labelled, nothing counted.
-        let f = forms("image_get_lod", Stage::Fragment);
-        assert_eq!((f[0].handled, f[0].chain, f[0].labels), (false, false, e::GET_LOD));
+            let forms = forms_by_resource(&code, &plan, stage);
+            assert_eq!(forms[0], ResForm { handled, chain, image_used: true }, "{name}");
+            assert_eq!(forms.iter().skip(1).any(|r| r.chain), chain, "{name} sampler");
+            assert!(forms.iter().skip(1).all(|r| !r.image_used), "{name} sampler is no image");
+            let mut census = Census::default();
+            let image = t(1 << 25, 1, 0, 5, 0);
+            let (_, observed) = lf::labelled_lod_use(name, stage, false);
+            assert_eq!(census.image(&image, &forms[0], observed), labels, "{name}");
+        }
+        // A recognized query and a counted read of the same T# must retain both semantic facts.
+        let mut words = program("image_get_lod")[..1].iter().flat_map(|i| [i.w0, i.w1]).collect::<Vec<_>>();
+        words.extend(program("image_sample_l")[..1].iter().flat_map(|i| [i.w0, i.w1]));
+        words.push(0xBF81_0000);
+        let code = rdna::decode_program(&words).unwrap();
+        let plan = rdna::analysis::analyze(&code, 24, 0);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        assert_eq!(forms_by_resource(&code, &plan, Stage::Fragment)[0], ResForm { handled: true, chain: true, image_used: true });
     }
 
     #[test]
@@ -1387,7 +1247,7 @@ mod tests {
                             let (report, reset) = (rr == 1 || !reset_asked, rr == 1 || reset_asked);
                             let exact = rr == 1 && fr == 0 && rc == 0 && iv == 0;
                             let p = plan_packet(&mut Interval::default(), game, 0x1000, flags).unwrap().unwrap();
-                            assert_eq!((p.write, p.reset, p.labels != 0), (report, reset, !exact), "{flags:#x}");
+                            assert_eq!((p.write, p.reset, packet_labels(flags) != 0), (report, reset, !exact), "{flags:#x}");
                         }
                     }
                 }
@@ -1510,12 +1370,12 @@ mod tests {
     // -----------------------------------------------------------------------------------------------------------------------------
 
     /// The standing of a dispatch of a program stored with the feedback (`translated`), the device's buffer and offer, on the graphics queue or not.
-    fn lod(translated: bool, feed: u64, offered: bool, gfx: bool) -> ComputeLod {
+    pub(super) fn lod(translated: bool, feed: u64, offered: bool, gfx: bool) -> ComputeLod {
         ComputeLod::of(translated, feed, offered, gfx)
     }
 
     /// `compute_image_info`'s answer and the names it noted.
-    fn info_of(t: &Tsharp, form: &ResForm, l: &ComputeLod) -> (u32, Vec<&'static str>) {
+    pub(super) fn info_of(t: &Tsharp, form: &ResForm, l: &ComputeLod) -> (u32, Vec<&'static str>) {
         let mut noted = Vec::new();
         let info = compute_image_info(t, form, l, &mut |w| noted.push(w));
         (info, noted)
@@ -1552,15 +1412,15 @@ mod tests {
     #[test]
     fn a_counted_t_sharp_of_a_dispatch_is_counted_where_its_form_is_sourced_and_named_where_it_is_not() {
         let on = 1 << 25;
-        let handled = ResForm { handled: true, chain: false, labels: 0 };
-        let chain = ResForm { handled: true, chain: true, labels: 0 };
+        let handled = ResForm { handled: true, chain: false, image_used: true };
+        let chain = ResForm { handled: true, chain: true, image_used: true };
         let gfx = lod(true, 0x7000, true, true);
         // Not counted: nothing, whatever the form says, in every standing.
         for l in [gfx, lod(true, 0, true, true), lod(true, 0x7000, false, true), lod(false, 0x7000, true, true), lod(true, 0x7000, true, false)] {
-            assert_eq!(info_of(&t(0, 5, 3, 0, 0), &ResForm { labels: lf::estimate::GRADIENT, ..handled }, &l), (0, vec![]));
+            assert_eq!(info_of(&t(0, 5, 3, 0, 0), &handled, &l), (0, vec![]));
         }
         // Counted, read by a form that counts, on the graphics queue: its info word, no taint. Every bank 0..=255.
-        for bank in [0u32, 1, 7, 127, 128, 254, 255] {
+        for bank in 0..=255u32 {
             let (info, noted) = info_of(&t(on, bank, 0, 5, 0x180), &handled, &gfx);
             assert_eq!((info, noted), (lf::info_word(bank, 0, 6, 0x180), vec![]), "bank {bank}");
         }
@@ -1573,13 +1433,8 @@ mod tests {
         assert_eq!(info_of(&t(on, 1, 0, 5, 0x80), &chain, &gfx), (lf::info_word(1, 0, 6, 0x80), vec![]));
         // 16 levels (the absolute level 15 is the game's "none") stays named.
         assert_eq!(info_of(&t(on, 1, 0, 15, 0), &handled, &gfx), (0, vec![name::LEVEL_15]));
-        // Every form with a rule of its own is counted: handled, whatever its labels (the census takes them where the dispatch runs).
-        for label in lf::estimate::ALL.map(|(b, _)| b) {
-            let labelled = ResForm { handled: true, chain: false, labels: label };
-            assert_eq!(info_of(&t(on, 1, 0, 5, 0), &labelled, &gfx), (lf::info_word(1, 0, 6, 0), vec![]), "{label:#x}");
-        }
         // image_get_lod alone (labelled, nothing to count) and a counted T# no instruction of the program reads: no info word, no taint.
-        assert_eq!(info_of(&t(on, 1, 0, 5, 0), &ResForm { handled: false, chain: false, labels: lf::estimate::GET_LOD }, &gfx), (0, vec![]));
+        assert_eq!(info_of(&t(on, 1, 0, 5, 0), &ResForm { handled: false, chain: false, image_used: true }, &gfx), (0, vec![]));
         assert_eq!(info_of(&t(on, 1, 0, 5, 0), &ResForm::default(), &gfx), (0, vec![]));
         // The device does not offer it, or the engine has no buffer: named, nothing counted.
         assert_eq!(info_of(&t(on, 1, 0, 5, 0), &handled, &lod(true, 0x7000, false, true)), (0, vec![name::SUBGROUP_NOT_OFFERED]));
@@ -1593,7 +1448,7 @@ mod tests {
         let on = 1 << 25;
         let plain = lod(false, 0x7000, true, true);
         // Whatever the form, the queue and the bank: the same name, no info word.
-        for form in [ResForm::default(), ResForm { handled: true, chain: true, labels: 0 }, ResForm { handled: false, chain: false, labels: lf::estimate::GRADIENT }] {
+        for form in [ResForm::default(), ResForm { handled: true, chain: true, image_used: true }, ResForm { handled: false, chain: false, image_used: true }] {
             for gfx in [true, false] {
                 let l = lod(false, 0x7000, true, gfx);
                 assert_eq!(info_of(&t(on, 9, 0, 5, 0), &form, &l), (0, vec![name::FORM_NOT_FIXED]));
@@ -1606,7 +1461,7 @@ mod tests {
     #[test]
     fn a_table_entry_has_an_info_word_of_its_own_only_up_to_the_fixed_length() {
         let on = 1 << 25;
-        let chain = ResForm { handled: true, chain: true, labels: 0 };
+        let chain = ResForm { handled: true, chain: true, image_used: true };
         let gfx = lod(true, 0x7000, true, true);
         let entry = |k: usize, l: &ComputeLod, t: &Tsharp| {
             let mut noted = Vec::new();
@@ -1632,9 +1487,9 @@ mod tests {
 
     #[test]
     fn a_descriptor_a_shader_wrote_is_named_where_the_feedback_would_have_counted_it() {
-        let handled = ResForm { handled: true, chain: false, labels: 0 };
-        let chain = ResForm { handled: true, chain: true, labels: 0 };
-        let refused = ResForm { handled: false, chain: false, labels: lf::estimate::GET_LOD };
+        let handled = ResForm { handled: true, chain: false, image_used: true };
+        let chain = ResForm { handled: true, chain: true, image_used: true };
+        let query = ResForm { image_used: true, ..ResForm::default() };
         let named = |sampler: bool, form: &ResForm, l: &ComputeLod| {
             let mut noted = Vec::new();
             compute_gpu_resolved(sampler, form, l, &mut |w| noted.push(w));
@@ -1642,7 +1497,11 @@ mod tests {
         };
         let on = lod(true, 0x7000, true, true);
         assert_eq!(named(false, &handled, &on), vec![name::TSHARP_GPU_RESOLVED]);
-        assert_eq!(named(false, &refused, &on), vec![name::TSHARP_GPU_RESOLVED]);
+        assert_eq!(named(false, &query, &on), vec![name::TSHARP_GPU_RESOLVED]);
+        assert_eq!(draw_gpu_resolved_image(query, true, true), Some(name::TSHARP_GPU_RESOLVED));
+        assert_eq!(draw_gpu_resolved_image(query, false, true), Some(name::FORM_NOT_FIXED));
+        assert_eq!(draw_gpu_resolved_image(query, false, false), Some(name::SUBGROUP_NOT_OFFERED));
+        assert_eq!(draw_gpu_resolved_image(ResForm::default(), true, true), None);
         assert_eq!(named(false, &ResForm::default(), &on), Vec::<&str>::new());
         assert_eq!(named(true, &chain, &on), vec![name::SSHARP_GPU_RESOLVED]);
         assert_eq!(named(true, &handled, &on), Vec::<&str>::new(), "a sampler a plain form reads gives no level");

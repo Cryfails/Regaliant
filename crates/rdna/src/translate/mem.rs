@@ -6199,8 +6199,7 @@ fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Word, si: Opt
     // After the sample (its sampled image is consumed in this block; the
     // statistics open blocks of their own).
     if tr.spec.bindless && tr.spec.lod_stats {
-        // The fixed layout: the feedback buffer by address, the level the card's own or an estimate by the form's rule (`lodfeed`; the runtime
-        // names the estimate, `lod_stats_estimate:<form>`, where a counted T# is read by it).
+        // The fixed layout: the feedback buffer by address and the level determined by the form's rule (`lodfeed`).
         let msaa = matches!(rdim, ImageDim::D2Msaa | ImageDim::D2MsaaArray);
         let lu = super::lodfeed::lod_use(name, tr.spec.stage, msaa);
         // Gradients of a cube are replaced by LOD 0 in the read above: the level Vulkan selects is that of an explicit LOD 0.

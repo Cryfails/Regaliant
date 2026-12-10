@@ -19,7 +19,6 @@
 
 use super::super::store_id::{
     HeaderInputs, MrtClass, PixelInputs, RegisteredStage, StoreId, VertexInputs, content_hash, recorded_pixel_inputs,
-    recorded_shader_control,
 };
 use super::normalize_header;
 use crate::gpu::shaders::hash_words;
@@ -904,14 +903,7 @@ pub(super) fn build_program(
         vs: record(&vs.stage, &vspec), ps: ps_record.as_ref().map(|(r, _)| r.clone()), push: false, sgpr_pc: false, flags: 0,
         bindings: Vec::new(), store_ids: NativeTags::from([NativeTag::Unformed(Unformed::GameFile)]),
     };
-    let mut canon = super::tool::canonical_program(program).map_err(|reason| {
-        match reason.as_str() {
-            super::tool::PIXEL_INPUT_CONTROL => super::tool::PIXEL_INPUT_CONTROL,
-            rdna::translate::semantic::ABSENT => rdna::translate::semantic::ABSENT,
-            rdna::translate::semantic::OVER_LOCATIONS => rdna::translate::semantic::OVER_LOCATIONS,
-            _ => "annotation_differs",
-        }
-    })?;
+    let mut canon = super::tool::canonical_program(program).map_err(super::tool::canonical_refusal)?;
     let named = relayout(&mut canon, push_fits)?;
     Ok((canon, named))
 }

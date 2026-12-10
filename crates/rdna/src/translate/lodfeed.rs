@@ -9,13 +9,13 @@
 //! (eboot 0xac91ff): the finest level sampled in bits 56..59 (15: none) and a count in bits 32..55 (eboot 0xac9209 to 0xac9217).
 //!
 //! Here a translated sample on a counted T# (`Spec::lod_stats`, set by the engine only where the device offers what this needs,
-//! `LodOffer`) adds to one device buffer, the frame's feedback buffer ([`FEED_DWORDS`] dwords, its address in the stage's SGPR data,
-//! [`super::lod_feed_offset`]): per bank the finest level (an atomic minimum, 15 at rest), and per bank eight count slots (an atomic add
-//! by the subgroup's lanes together). One kernel ([`lod_resolve_kernel`]) at the packet turns the buffer into the game's entries and
-//! resets it.
+//! `LodOffer`) updates the feedback buffer ([`FEED_DWORDS`] dwords, at [`super::lod_feed_offset`] in the stage's SGPR data).
+//! AtomicUMin supplies the finest mip, AtomicIAdd supplies the count, and AtomicOr marks slot wrap for the game's 24-bit
+//! clamp (eboot 0xac5c53). The image operation's own atomic still runs for an image atomic. A get_lod query adds nothing.
+//! The packet kernel ([`lod_resolve_kernel`]) writes the entries and resets as requested. Its separate AtomicIAdd reserves
+//! a refusal-ring slot only for a tainted report with a ring.
 //!
-//! What native does (owner standard G268, G391: no refusal for want of a console; the counters steer streaming, so each sample form gets the
-//! engine's own estimate, named `lod_stats_estimate:<form>` in the census, [`estimate`]): the level counted is the absolute level Vulkan
+//! The counters steer streaming. The level counted is the absolute level Vulkan
 //! selects for the read the engine emits, `levelBase` of the view included (RDNA2 ISA Table 45: BASE_LEVEL is "largest mip level in the
 //! resource view", an index of the resource's own levels, and the game reads the entry's level as such, eboot 0xac5c23).
 //!
@@ -97,8 +97,7 @@ pub fn sampler_info(bias: f32, min_lod: f32, max_lod: f32, max_bias: f32, neares
     [bias.to_bits(), min_lod.to_bits(), max_lod.to_bits(), (max_bias.abs().to_bits() & 0x7FFF_FFFF) | (u32::from(nearest) << 31)]
 }
 
-/// The estimate labels of the census (owner G391: an estimate is a rule, not a refusal; each is counted where the engine takes one,
-/// `lod_stats_estimate:<form>`). A label is a bit of a `u16` mask.
+/// Estimate labels for the test harness. A label is a bit in a `u16` mask.
 pub mod estimate {
     pub const GRADIENT: u16 = 1 << 0;
     pub const GATHER: u16 = 1 << 1;
@@ -205,66 +204,81 @@ impl LodForm {
     }
 }
 
-/// What an instruction is to the LOD feedback: how its level is found, the estimate labels it carries and whether it has a `_cl` operand.
+/// How the instruction finds its level and whether it has a `_cl` operand.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LodUse {
     pub form: LodForm,
-    /// The census labels of this instruction's rule ([`estimate`]).
-    pub labels: u16,
     /// A `_cl` form (RDNA2 ISA Table 44): the operand clamps the computed LOD from above.
     pub clamp: bool,
 }
 
-/// The use of instruction `name` in a stage of kind `stage`, on an image `msaa` says is multisampled. The order of the forms is the order the
-/// translation chooses its read (`mem::sample`): gradients, explicit LOD, level zero, a stage without derivatives, bias, implicit. One table for
-/// the translator and the runtime (which names a counted T# a form reads). Cost: a few string tests, once per instruction when a stage is prepared.
+/// The semantic rule shared by translation and runtime binding.
 pub fn lod_use(name: &str, stage: Stage, msaa: bool) -> LodUse {
-    let mk = |form, labels, clamp| LodUse { form, labels, clamp };
+    classify::<false>(name, stage, msaa).0
+}
+
+/// The same rule with estimates for test observers. Runtime tests call this across the crate boundary.
+pub fn labelled_lod_use(name: &str, stage: Stage, msaa: bool) -> (LodUse, u16) {
+    classify::<true>(name, stage, msaa)
+}
+
+/// The order of the forms is the order in which `mem::sample` chooses its read. Compile out label-only
+/// branches, including comparison-operand parsing, for both production consumers.
+fn classify<const LABELLED: bool>(name: &str, stage: Stage, msaa: bool) -> (LodUse, u16) {
+    let mk = |form, clamp, label| (LodUse { form, clamp }, label);
     if let Some(rest) = name.strip_prefix("image_sample") {
-        let mods: Vec<&str> = rest.split('_').filter(|s| !s.is_empty()).collect();
+        let mods: Vec<_> = rest.split('_').filter(|s| !s.is_empty()).collect();
         let has = |m: &str| mods.contains(&m);
         let clamp = has("cl");
-        let mut labels = 0;
-        if has("c") {
-            labels |= estimate::COMPARE;
-        }
-        if clamp {
-            labels |= estimate::LOD_CLAMP;
-        }
-        if msaa {
-            return mk(LodForm::BaseLevel, labels | estimate::MSAA, clamp);
-        }
-        return if has("d") || has("cd") {
-            mk(LodForm::Gradient, labels | estimate::GRADIENT, clamp)
+        let (form, kind_label) = if msaa {
+            (LodForm::BaseLevel, estimate::MSAA)
+        } else if has("d") || has("cd") {
+            (LodForm::Gradient, estimate::GRADIENT)
         } else if has("l") {
-            mk(LodForm::Explicit, labels, clamp)
+            (LodForm::Explicit, 0)
         } else if has("lz") {
-            mk(LodForm::ExplicitZero, labels, clamp)
+            (LodForm::ExplicitZero, 0)
         } else if stage != Stage::Fragment {
-            mk(LodForm::BaseLevel, labels | estimate::IMPLICIT_OUTSIDE_PIXEL, clamp)
+            (LodForm::BaseLevel, estimate::IMPLICIT_OUTSIDE_PIXEL)
         } else if has("b") {
-            mk(LodForm::ImplicitBias, labels, clamp)
+            (LodForm::ImplicitBias, 0)
         } else {
-            mk(LodForm::Implicit, labels, clamp)
+            (LodForm::Implicit, 0)
         };
+        let mut labels = 0;
+        if LABELLED {
+            labels = kind_label;
+            if has("c") {
+                labels |= estimate::COMPARE;
+            }
+            if clamp {
+                labels |= estimate::LOD_CLAMP;
+            }
+        }
+        return mk(form, clamp, labels);
     }
     if name.starts_with("image_gather4") {
-        let c = if name.split('_').any(|m| m == "c") { estimate::COMPARE } else { 0 };
-        return mk(LodForm::BaseLevel, estimate::GATHER | c, false);
+        let mut labels = 0;
+        if LABELLED {
+            labels = estimate::GATHER;
+            if name.split('_').any(|m| m == "c") {
+                labels |= estimate::COMPARE;
+            }
+        }
+        return mk(LodForm::BaseLevel, false, labels);
     }
-    if name == "image_get_lod" {
-        return mk(LodForm::Nothing, estimate::GET_LOD, false);
-    }
-    if name.starts_with("image_load") {
-        return mk(LodForm::Operand, estimate::LOAD, false);
-    }
-    if name.starts_with("image_store") {
-        return mk(LodForm::Operand, estimate::STORE, false);
-    }
-    if name.starts_with("image_atomic") {
-        return mk(LodForm::Operand, estimate::ATOMIC, false);
-    }
-    mk(LodForm::NotImage, 0, false)
+    let (form, label) = if name == "image_get_lod" {
+        (LodForm::Nothing, estimate::GET_LOD)
+    } else if name.starts_with("image_load") {
+        (LodForm::Operand, estimate::LOAD)
+    } else if name.starts_with("image_store") {
+        (LodForm::Operand, estimate::STORE)
+    } else if name.starts_with("image_atomic") {
+        (LodForm::Operand, estimate::ATOMIC)
+    } else {
+        (LodForm::NotImage, 0)
+    };
+    mk(form, false, if LABELLED { label } else { 0 })
 }
 
 /// The form of instruction `name` (see [`lod_use`]).
@@ -1047,8 +1061,13 @@ mod tests {
     #[test]
     fn the_form_table_names_every_instruction_kind_once() {
         use LodForm::*;
-        let t = |n: &str, st: Stage| lod_use(n, st, false);
-        let u = |form, labels, clamp| LodUse { form, labels, clamp };
+        let t = |n: &str, st: Stage| {
+            let labelled = labelled_lod_use(n, st, false);
+            assert_eq!(lod_use(n, st, false), labelled.0);
+            assert_eq!(classify::<false>(n, st, false).1, 0);
+            labelled
+        };
+        let u = |form, labels, clamp| (LodUse { form, clamp }, labels);
         assert_eq!(t("image_sample", Stage::Fragment), u(Implicit, 0, false));
         assert_eq!(t("image_sample_b", Stage::Fragment), u(ImplicitBias, 0, false));
         assert_eq!(t("image_sample_o", Stage::Fragment), u(Implicit, 0, false), "an offset does not change the level");
@@ -1087,9 +1106,9 @@ mod tests {
         assert_eq!(t("v_add_f32", Stage::Compute), u(NotImage, 0, false));
         assert_eq!(t("s_load_dwordx4", Stage::Fragment), u(NotImage, 0, false));
         // A multisampled image: the base level, every sampling form.
-        assert_eq!(lod_use("image_sample", Stage::Fragment, true), u(BaseLevel, estimate::MSAA, false));
-        assert_eq!(lod_use("image_sample_lz", Stage::Compute, true), u(BaseLevel, estimate::MSAA, false));
-        assert_eq!(lod_use("image_sample_c_d", Stage::Compute, true), u(BaseLevel, estimate::MSAA | estimate::COMPARE, false));
+        assert_eq!(labelled_lod_use("image_sample", Stage::Fragment, true), u(BaseLevel, estimate::MSAA, false));
+        assert_eq!(labelled_lod_use("image_sample_lz", Stage::Compute, true), u(BaseLevel, estimate::MSAA, false));
+        assert_eq!(labelled_lod_use("image_sample_c_d", Stage::Compute, true), u(BaseLevel, estimate::MSAA | estimate::COMPARE, false));
         // Which forms the translation counts, and which read the sampler's values.
         assert!(Implicit.handled() && ExplicitZero.handled() && Gradient.handled() && BaseLevel.handled() && Operand.handled());
         assert!(!NotImage.handled() && !Nothing.handled(), "image_get_lod fetches no texel and counts nothing");

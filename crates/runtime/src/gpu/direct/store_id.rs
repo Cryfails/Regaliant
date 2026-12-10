@@ -245,7 +245,13 @@ pub(super) fn recorded_vs_out(header: &[u8]) -> Option<u32> {
 }
 
 pub(super) fn recorded_pixel_inputs(header: &[u8]) -> Option<PixelInputs> {
-    pixel_inputs(recorded_pairs(header)?, recorded_shader_control(header)?)
+    recorded_pixel_inputs_with_control(header).map(|(inputs, _)| inputs)
+}
+
+pub(super) fn recorded_pixel_inputs_with_control(header: &[u8]) -> Option<(PixelInputs, u32)> {
+    let pairs = recorded_pairs(header)?;
+    let shader = unique_register(pairs, DB_SHADER_CONTROL_PAIR)?;
+    Some((pixel_inputs(pairs, shader)?, shader))
 }
 
 /// Every interpolator declared by the shader header needs its own CX pair.

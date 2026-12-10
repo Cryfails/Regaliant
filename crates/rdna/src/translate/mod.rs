@@ -1019,8 +1019,8 @@ pub struct Spec {
     /// runtime from DB_SHADER_CONTROL, the program and the device's offer). `Nothing` for every other program, whatever it holds. Part of
     /// the spec's words and hash only when set, so a program that declares differently has another store key.
     pub tests_declare: TestsDeclare,
-    /// Pixel stage: the draw is primitive ordered (DB_SHADER_CONTROL.PRIMITIVE_ORDERED_PIXEL_SHADER, POPS) and the device offers
-    /// `fragmentShaderPixelInterlock` (`offer_modes::Modes::pixel_interlock`): the module declares `PixelInterlockOrderedEXT`, begins the
+    /// Pixel stage: runtime admission requires the device's `fragmentShaderPixelInterlock` for
+    /// DB_SHADER_CONTROL.PRIMITIVE_ORDERED_PIXEL_SHADER (POPS). The module declares `PixelInterlockOrderedEXT`, begins the
     /// invocation interlock at the start of the entry function and ends it on every path that leaves it (the returns and the kill of an
     /// inactive lane's valid-mask export), so Vulkan orders the whole program against the invocations that cover the same pixel and come
     /// later or earlier in rasterization order (Vulkan, Fragment Operations, Interlocked Operations). Part of the spec's words and hash only
@@ -9590,6 +9590,17 @@ mod tests {
             assert_eq!(count(&wrapped.spirv, 5364), 1, "{name}");
             assert_eq!(count(&wrapped.spirv, 5365), kills + returns, "{name}");
             assert_eq!(count(&wrapped.spirv, 252), kills, "{name}");
+            let mut previous = 0;
+            let mut offset = 5;
+            while offset < wrapped.spirv.len() {
+                let instruction = wrapped.spirv[offset];
+                let opcode = instruction & 0xFFFF;
+                if matches!(opcode, 252 | 253) {
+                    assert_eq!(previous, 5365, "{name}: interlock ends immediately before exit");
+                }
+                previous = opcode;
+                offset += (instruction >> 16) as usize;
+            }
             // The words and the hash carry it, and read back.
             assert_ne!(words_off, spec.to_words(), "{name}");
             assert_ne!(hash_off, hash(&spec), "{name}");
@@ -9614,7 +9625,7 @@ mod tests {
     /// The game's primitive ordered pixel shading code (cgshdpopsxlate): the begin sequence Mesa's POPS documentation gives (test the "did overlap" bit,
     /// write the POPS packer register, remap the wave ids, poll `src_pops_exiting_wave_id` with `s_sleep` until it passes the newest overlapped wave),
     /// the section, the ORDERED_PS_DONE message and the end. Every instruction translates with no warning, the program is one critical section
-    /// of the pixel interlock (one begin, one end) where the device offers it, and the same program is the plain order where it does not.
+    /// of the pixel interlock (one begin, one end). Runtime admission handles the device offer.
     fn pops_program(user_sgprs: u32, with_msg: bool, ordered_end: bool) -> Vec<u32> {
         use crate::tables::*;
         let op = |t: Table, n: &str| t.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
@@ -9666,14 +9677,12 @@ mod tests {
                 let mut spec = ps_spec(&[]);
                 spec.user_sgprs = user as u16;
                 spec.cs_rsrc2 = RSRC2_LOAD_COLLISION_WAVEID | RSRC2_LOAD_INTRAWAVE_COLLISION;
-                for interlock in [false, true] {
-                    spec.pops_interlock = interlock;
-                    let out = translate(&code, &plan, &spec).unwrap();
-                    assert!(out.warnings.is_empty(), "{name} interlock {interlock}: {:?}", out.warnings);
-                    // One critical section where offered (the program's single return path), none where not.
-                    assert_eq!(count(&out.spirv, 5364), usize::from(interlock), "{name} begin");
-                    assert_eq!(count(&out.spirv, 5365), usize::from(interlock), "{name} end");
-                }
+                spec.pops_interlock = true;
+                let out = translate(&code, &plan, &spec).unwrap();
+                assert!(out.warnings.is_empty(), "{name}: {:?}", out.warnings);
+                assert!(execution_modes(&out.spirv).contains(&5366), "{name} execution mode");
+                assert_eq!(count(&out.spirv, 5364), 1, "{name} begin");
+                assert_eq!(count(&out.spirv, 5365), 1, "{name} end");
             }
         }
     }

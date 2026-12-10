@@ -37,11 +37,15 @@ struct FakeDev {
     max_fb: Rc<Cell<u32>>,
     /// `DrawDevice::rendering_open`: whether the instance the device began is still open (a live engine ends one from outside the lane).
     open: Rc<Cell<bool>>,
+    pixel_interlock: Rc<Cell<bool>>,
     /// What `DrawDevice::draw_start` answers.
     start: Rc<Cell<Option<&'static str>>>,
 }
 
 impl DrawDevice for FakeDev {
+    fn pixel_interlock(&self) -> bool {
+        self.pixel_interlock.get()
+    }
     fn rendering_open(&self, _cb: vk::CommandBuffer) -> bool {
         self.open.get()
     }
@@ -580,6 +584,7 @@ struct Rig {
     count_feature: Rc<Cell<bool>>,
     /// The made-up device report of `FakeDev::features`.
     features: Rc<Cell<[bool; 3]>>,
+    pixel_interlock: Rc<Cell<bool>>,
     /// What `DrawDevice::resolve_joins` answers.
     joins: Rc<Cell<bool>>,
     /// What `DrawDevice::max_framebuffer` answers (both limits).
@@ -612,11 +617,12 @@ fn rig() -> Rig {
     let indirect = Rc::new(Cell::new((64u32, true)));
     let count_feature = Rc::new(Cell::new(true));
     let features = Rc::new(Cell::new([false; 3]));
+    let pixel_interlock = Rc::new(Cell::new(false));
     let joins = Rc::new(Cell::new(false));
     let max_fb = Rc::new(Cell::new(16384u32));
     let (open, start, splits) = (Rc::new(Cell::new(true)), Rc::new(Cell::new(None)), Rc::new(Cell::new(0u32)));
     Rig {
-        lane: DrawLane::new(Box::new(FakeDev { log: log.clone(), uploads: uploads.clone(), storage_align: 256, indirect: indirect.clone(), args_at: 0, count_feature: count_feature.clone(), features: features.clone(), joins: joins.clone(), max_fb: max_fb.clone(), open: open.clone(), start: start.clone() }), Box::new(FakeStages(script.clone(), instance.clone()))),
+        lane: DrawLane::new(Box::new(FakeDev { log: log.clone(), uploads: uploads.clone(), storage_align: 256, indirect: indirect.clone(), args_at: 0, count_feature: count_feature.clone(), features: features.clone(), pixel_interlock: pixel_interlock.clone(), joins: joins.clone(), max_fb: max_fb.clone(), open: open.clone(), start: start.clone() }), Box::new(FakeStages(script.clone(), instance.clone()))),
         log: log.clone(),
         uploads,
         script,
@@ -633,6 +639,7 @@ fn rig() -> Rig {
         indirect,
         count_feature,
         features,
+        pixel_interlock,
         joins,
         max_fb,
         open,
@@ -1892,64 +1899,134 @@ fn a_store_to_an_image_with_early_tests_and_a_depth_or_stencil_export_keeps_the_
     assert_eq!(r.auto(&regs), Verdict::Done);
 }
 
-/// Primitive ordered pixel shading in a draw (cgshdpsorderjoin): with no pixel interlock offered (no device in a unit test) the plain order is
-/// drawn and the program carries no interlock; a program built with one against a draw whose device does not offer it is one program met with
-/// two forms; a reserved sample count is a named refusal; a draw with the bit clear is as it was.
-#[test]
-fn primitive_ordered_pixel_shading_draws_in_the_plain_order_without_the_offer() {
-    for n in 0..=4u32 {
-        let mut r = storing_rig(false);
-        let mut regs = regs_with(0x10d0980000);
-        set(&mut regs, 0x2880C, (1 << 16) | (n << 20));
-        assert_eq!(r.auto(&regs), Verdict::Done, "n {n}");
+fn pops_report(extension: bool, feature: bool) -> crate::gpu::offer_modes::Modes {
+    use crate::gpu::{offer::{Offer, Report}, offer_modes, spirv_code::FloatFacts};
+    let mut report = Report::everything();
+    if !extension {
+        report.extensions.remove("VK_EXT_fragment_shader_interlock");
     }
-    let mut r = storing_rig(false);
-    let mut p = (*program(vec![], true)).clone();
-    p.storage_images = vec![(GfxStage::Pixel, 0, 3)];
-    p.ps_pops_interlock = true;
-    r.store = Store(Ok(Arc::new(p)));
-    let mut regs = regs_with(0x10d0980000);
-    set(&mut regs, 0x2880C, 1 << 16);
-    assert_eq!(r.auto(&regs), Verdict::Skip(crate::gpu::native_frame::targets::refusal::PS_SHADER_CONTROL_DIFFERS));
-    for n in 5..8u32 {
-        let mut r = storing_rig(false);
-        let mut regs = regs_with(0x10d0980000);
-        set(&mut regs, 0x2880C, (1 << 16) | (n << 20));
-        assert_eq!(r.auto(&regs), Verdict::Skip(crate::gpu::native_frame::targets::refusal::POPS_OVERLAP_SAMPLES_RESERVED), "n {n}");
-    }
-    // Must change nothing: the bit clear, whatever the count field holds, draws and the program carries none.
-    let mut r = storing_rig(false);
-    let mut regs = regs_with(0x10d0980000);
-    set(&mut regs, 0x2880C, 7 << 20);
-    assert_eq!(r.auto(&regs), Verdict::Done);
+    report.features.fragment_shader_pixel_interlock = feature;
+    offer_modes::modes(&Offer::from_report(report), &FloatFacts::NONE)
 }
 
-/// EXEC_IF_OVERLAPPED (DB_SHADER_CONTROL bit 17, cgshdpopsxlate): taken as no change on a draw, beside bit 16 or alone, with every sample count; the
-/// program's form is still decided by bit 16 alone, so a draw with only bit 17 must meet the program built without the interlock (the plain
-/// order, as a draw with no bit at all), and one with bit 16 against a program built with the interlock is still one program met with two forms
-/// where the device does not offer it. A draw without the bit is as it was.
 #[test]
-fn exec_if_overlapped_is_taken_as_no_change_beside_the_ordered_bit_or_alone() {
-    for word in [1u32 << 17, (1 << 16) | (1 << 17), (1 << 17) | (4 << 20), (1 << 16) | (1 << 17) | (2 << 20), (1 << 12) | (1 << 17)] {
-        let mut r = storing_rig(word & (1 << 12) != 0);
-        let mut regs = regs_with(0x10d0980000);
-        set(&mut regs, 0x2880C, word);
-        assert_eq!(r.auto(&regs), Verdict::Done, "{word:#x}");
+fn primitive_ordered_pixel_shading_records_only_with_the_offered_ordered_module() {
+    use targets::refusal as ps;
+    let mut ordinary_commands = None;
+    for extension in [false, true] {
+        for feature in [false, true] {
+            let mode = pops_report(extension, feature);
+            assert_eq!(mode.pixel_interlock, extension && feature);
+            let run = |shader: u32, ordered_module: bool| {
+                let mut r = storing_rig(false);
+                r.live = true;
+                r.pixel_interlock.set(mode.pixel_interlock);
+                if ordered_module {
+                    let mut p = (*r.store.0.as_ref().unwrap().as_ref()).clone();
+                    p.ps_pops_interlock = true;
+                    p.pixel = Some(vk::ShaderEXT::from_raw(41));
+                    r.store = Store(Ok(Arc::new(p)));
+                }
+                let mut regs = regs_with(0x10d0980000);
+                set(&mut regs, 0x2880C, shader);
+                let verdict = r.auto(&regs);
+                (verdict, r.take())
+            };
+            for samples in 0..8 {
+                let shader = (1 << 16) | (samples << 20);
+                for ordered_module in [false, true] {
+                    let (verdict, commands) = run(shader, ordered_module);
+                    let expected = if samples > 4 {
+                        Verdict::Skip(ps::POPS_OVERLAP_SAMPLES_RESERVED)
+                    } else if !mode.pixel_interlock {
+                        Verdict::Skip(ps::PS_OVERLAP_ORDER_UNOFFERED)
+                    } else if !ordered_module {
+                        Verdict::Skip(ps::PS_SHADER_CONTROL_DIFFERS)
+                    } else {
+                        Verdict::Done
+                    };
+                    assert_eq!(verdict, expected, "{samples}, {mode:?}, module {ordered_module}");
+                    if verdict == Verdict::Done {
+                        assert_eq!(commands.iter().filter(|c| c.starts_with("draw ")).count(), 1);
+                        assert!(commands.iter().any(|c| c == "shaders 11 Some(41)"), "{commands:?}");
+                    } else if !mode.pixel_interlock || samples > 4 {
+                        assert!(commands.is_empty(), "{verdict:?}: {commands:?}");
+                    }
+                }
+            }
+            let (verdict, commands) = run(7 << 20, false);
+            assert_eq!(verdict, Verdict::Done);
+            assert_eq!(commands.iter().filter(|c| c.starts_with("draw ")).count(), 1);
+            let expected = ordinary_commands.get_or_insert_with(|| commands.clone());
+            assert_eq!(commands.as_slice(), expected.as_slice());
+            assert_eq!(run(0, true).0, Verdict::Skip(ps::PS_SHADER_CONTROL_DIFFERS));
+        }
     }
-    // The bit does not decide the form: bit 17 alone against a program built with the interlock is the two-forms refusal, as the bare word is.
-    let mut r = storing_rig(false);
-    let mut p = (*program(vec![], true)).clone();
-    p.storage_images = vec![(GfxStage::Pixel, 0, 3)];
-    p.ps_pops_interlock = true;
-    r.store = Store(Ok(Arc::new(p)));
-    let mut regs = regs_with(0x10d0980000);
-    set(&mut regs, 0x2880C, 1 << 17);
-    assert_eq!(r.auto(&regs), Verdict::Skip(crate::gpu::native_frame::targets::refusal::PS_SHADER_CONTROL_DIFFERS));
-    // Must change nothing: the bit clear is the draw it was.
-    let mut r = storing_rig(false);
-    let mut regs = regs_with(0x10d0980000);
-    set(&mut regs, 0x2880C, 0);
-    assert_eq!(r.auto(&regs), Verdict::Done);
+}
+
+#[test]
+fn exec_if_overlapped_refuses_before_a_stage_or_fixed_resolve_can_bypass_it() {
+    use targets::refusal as ps;
+    for pixel_consumer in [false, true] {
+        for order in [0, 1 << 16] {
+            for fixed_resolve in [false, true] {
+                let mut r = storing_rig(false);
+                r.live = true;
+                r.pixel_interlock.set(pops_report(true, true).pixel_interlock);
+                let mut regs = regs_with(0x10d0980000);
+                if !pixel_consumer {
+                    set(&mut regs, 0x28238, 0);
+                    // The preparation failure would otherwise reach code-only inert recovery.
+                    *r.script.borrow_mut() = Some(Err("no_stage_for_inert_draw"));
+                    CODE_ONLY.with(|code| *code.borrow_mut() = Some(Ok(Vec::new())));
+                }
+                if fixed_resolve {
+                    set(&mut regs, 0x28808, 0x00CC0000 | (targets::CB_MODE_RESOLVE << 4));
+                }
+                set(&mut regs, 0x2880C, (1 << 17) | order);
+                let verdict = r.auto(&regs);
+                CODE_ONLY.with(|code| *code.borrow_mut() = None);
+                assert_eq!(verdict, Verdict::Skip(ps::DB_SHADER_ORDER_UNMODELED));
+                assert!(r.take().is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn pops_survey_names_the_refusal_even_without_stages_or_a_store_program() {
+    use targets::refusal as ps;
+    for (shader, want) in [
+        (1 << 16, ps::PS_OVERLAP_ORDER_UNOFFERED),
+        (1 << 17, ps::DB_SHADER_ORDER_UNMODELED),
+        ((1 << 17) | (1 << 16) | (5 << 20), ps::POPS_OVERLAP_SAMPLES_RESERVED),
+    ] {
+        for stage_prepared in [false, true] {
+            let mut r = storing_rig(false);
+            if !stage_prepared {
+                *r.script.borrow_mut() = Some(Err("some_stage_refusal"));
+            }
+            r.store = Store(Err("store_miss"));
+            let mut regs = regs_with(0x10d0980000);
+            set(&mut regs, 0x2880C, shader);
+            assert_eq!(r.auto(&regs), Verdict::Skip(want));
+            assert_eq!(r.holes.0.last().unwrap().name, want);
+            let reasons = r.holes.1.last().unwrap();
+            // The survey folds any duplicate into the primary reason.
+            assert!(!reasons.also.iter().any(|r| r.name == want || r.name == ps::PS_SHADER_CONTROL_DIFFERS));
+            let at = At { queue: 0, submit: 1, packet: 0x2000, seq: 3 };
+            let cmd = CommandCtx {
+                queue: at.queue, submit: at.submit, seq: at.seq, opcode: op::DRAW_INDEX_AUTO,
+                at: at.packet, payload: &[3, 2], regs: &regs, index_base: 0, index_count: 0,
+                draw_indirect_base: 0, dispatch_indirect_base: 0, bases_unknown: 0,
+                num_instances: 1, num_instances_set: true, predicated: false, instance_ids: None,
+            };
+            let io = Io { arena: &r.arena, rec: &mut r.rec, holes: &mut r.holes };
+            let mut cx = Ctx::replay(io, &mut r.imgs, &r.store, &mut r.unrun);
+            let reasons = r.lane.survey(&at, &cmd, &mut cx, None, None, "some_earlier_failure");
+            assert_eq!(reasons.also.iter().filter(|r| r.name == want).count(), 1);
+        }
+    }
 }
 
 #[test]
@@ -5599,10 +5676,10 @@ mod refill;
 /// The info word of a bound T# (`put_lod_info`): a counted T# (word 5 bit 25) with the feedback on gets bank, level count and view minimum LOD in
 /// the stage's data and no taint; a T# that does not count (bit 25 clear, whatever its bank field and other bits hold) leaves the data as it was.
 #[test]
-fn a_counted_t_sharp_gets_its_info_word_and_a_plain_one_changes_nothing() {
+fn lodfeed_a_counted_t_sharp_gets_its_info_word_and_a_plain_one_changes_nothing() {
     use crate::gpu::native_frame::lodfeed::{ResForm, StageLod};
     let mut stage = io(0xbb, vec![], vec![]);
-    stage.lod_forms = Arc::from(vec![ResForm { handled: true, chain: false, labels: 0 }]);
+    stage.lod_forms = Arc::from(vec![ResForm { handled: true, chain: false, image_used: true }]);
     // T# words: base level 0, last level `levels - 1` (word 3 bits 16..19), word 5 bit 25 and the bank in word 6 bits 7:0.
     let raw = |w5: u32, w6: u32, levels: u32| [0x1000, 0, 0, 9 << 28 | 0x924 | (levels - 1) << 16, 0, w5, w6, 0];
     for bank in 0..=255u32 {
@@ -5623,7 +5700,7 @@ fn a_counted_t_sharp_gets_its_info_word_and_a_plain_one_changes_nothing() {
 /// program of the plain form (no feedback in the stage) the T# is tainted by name and its info word stays 0; with the bit clear the data is
 /// what it always was. (The bindless form needs the process's descriptor table, a device: the info word itself is the test above.)
 #[test]
-fn a_draw_whose_stage_counts_runs_and_writes_the_info_word() {
+fn lodfeed_a_draw_whose_stage_counts_runs_and_writes_the_info_word() {
     use crate::gpu::native_frame::lodfeed::ResForm;
     let run = |w5: u32, bank: u32| -> (Verdict, Vec<Vec<u32>>, usize) {
         let mut r = rig();
@@ -5632,7 +5709,7 @@ fn a_draw_whose_stage_counts_runs_and_writes_the_info_word() {
         let mut ps = ps.unwrap();
         ps.resources[0] = Resolved::Image(Tsharp::decode(&[0x1000, 0, 0, 9 << 28 | 0x924, 0, w5, bank, 0]));
         ps.lod_on = true;
-        ps.lod_forms = Arc::from(vec![ResForm { handled: true, chain: false, labels: 0 }, ResForm::default()]);
+        ps.lod_forms = Arc::from(vec![ResForm { handled: true, chain: false, image_used: true }, ResForm::default()]);
         *r.script.borrow_mut() = Some(Ok((vs, Some(ps))));
         r.store = Store(Ok(program(named, true)));
         let v = r.auto(&regs);

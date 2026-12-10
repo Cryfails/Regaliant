@@ -35,9 +35,9 @@ impl Tally {
 /// The name a sampling or image instruction of a compute stage has in the table: the form's variant, or (a form with an estimate label) the labels'
 /// census names.
 pub fn form_key(name: &str, msaa: bool) -> Option<String> {
-    let u = lf::lod_use(name, Stage::Compute, msaa);
-    if u.labels != 0 {
-        return Some(format!("estimate:{}", lf::estimate::names(u.labels).collect::<Vec<_>>().join("+")));
+    let (u, labels) = lf::labelled_lod_use(name, Stage::Compute, msaa);
+    if labels != 0 {
+        return Some(format!("estimate:{}", lf::estimate::names(labels).collect::<Vec<_>>().join("+")));
     }
     Some(match u.form {
         lf::LodForm::NotImage => return None,

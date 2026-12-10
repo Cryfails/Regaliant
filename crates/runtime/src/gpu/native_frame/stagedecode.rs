@@ -2145,6 +2145,8 @@ impl NativeStages {
         // program on a device, and the store build (`store::tool::canonical_program`) makes the same decision from the program's own header.
         // A draw that consumes the exported reference runs or is refused by name in `targets::decode` (`stencil_export_unsupported`, `stencil_export_replace_opval`).
         spec.stencil_dropped = modes.drops_stencil_export(ctx(DB_SHADER_CONTROL));
+        spec.pops_interlock = targets::pops_form(ctx(DB_SHADER_CONTROL), self.device.pixel_interlock)
+            .map_err(|name| Refuse { name, detail: name, addr: None })? == targets::PopsForm::Interlock;
         Ok(spec)
     }
 
@@ -2166,9 +2168,6 @@ impl NativeStages {
         // test per pixel stage; what depends on the draw is the draw's own (`targets::ps_draw_of`).
         if kind == StageKind::Fragment {
             spec.tests_declare = targets::tests_declare_of(targets::ctx(regs, DB_SHADER_CONTROL), code.writes_memory, self.device.early_and_late);
-            // Primitive ordered pixel shading (DB_SHADER_CONTROL bit 16) on a device that offers the pixel interlock: one more word of the
-            // program's form, so of its store key (`Spec::pops_interlock`).
-            spec.pops_interlock = targets::pops_form(targets::ctx(regs, DB_SHADER_CONTROL), self.device.pixel_interlock) == Ok(targets::PopsForm::Interlock);
         }
         let planned = self.plan(&code, spec.user_sgprs, spec.user_base)?;
         let facts = self.facts(mem, &code, &planned, &user, addr, (spec.user_sgprs, spec.user_base))?;
@@ -3744,7 +3743,7 @@ mod tests {
         }
         // No stencil export in the registers (bits 1 and 2 clear: nothing, depth only, mask and kill bits): the same spec on both devices
         // and in every state, with the words and hash it always had.
-        for dsc in [0u32, 1, 1 << 6, 1 << 7 | 1 << 8, 1 << 12, 0x10, 0x50, 0x810, 0x1410, 0x2_0600] {
+        for dsc in [0u32, 1, 1 << 6, 1 << 7 | 1 << 8, 1 << 12, 0x10, 0x50, 0x810, 0x1410, 0x0600] {
             let mut first: Option<Spec> = None;
             for (dctl, sctl, info, view) in stencil_states() {
                 let regs = stencil_regs(dsc, dctl, sctl, info, view);

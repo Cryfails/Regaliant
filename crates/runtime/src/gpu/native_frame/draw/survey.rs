@@ -39,6 +39,15 @@ impl DrawLane {
         if c.predicated {
             out.push(Reason::own(refusal::DRAW_PREDICATED));
         }
+        let shader = targets::ctx(regs, 0x2880C);
+        let fixed_resolve = (targets::ctx(regs, 0x28808) >> 4) & 7 == targets::CB_MODE_RESOLVE;
+        let pops = targets::pops_request(shader).and_then(|request| {
+            if fixed_resolve { Ok(targets::PopsForm::Off) } else { request.resolve(|| self.dev.pixel_interlock()) }
+        });
+        if let Err(name) = pops {
+            // Reasons::of also collapses this name when target decode reports it independently.
+            out.push(Reason::own(name));
+        }
         // The packet: what the draw issues, with its ranges placed. A packet that does not plan leaves the ranges unknown.
         let mut issue: Option<Issue> = None;
         let mut ranges_unknown = false;
@@ -217,8 +226,7 @@ impl DrawLane {
                     if program.ps_tests_declare != targets::tests_declare_of(targets::ctx(regs, 0x2880C), p.writes_memory == Some(true), early_and_late) {
                         out.push(Reason::own(targets::refusal::PS_SHADER_CONTROL_DIFFERS));
                     }
-                    // (A reserved POPS_OVERLAP_NUM_SAMPLES is the decode's own refusal, already listed.)
-                    if let Ok(form) = targets::pops_form(targets::ctx(regs, 0x2880C), crate::gpu::offer_modes::current().pixel_interlock) {
+                    if let Ok(form) = pops {
                         if program.ps_pops_interlock != (form == targets::PopsForm::Interlock) {
                             out.push(Reason::own(targets::refusal::PS_SHADER_CONTROL_DIFFERS));
                         }

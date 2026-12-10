@@ -219,14 +219,8 @@ fn graphics_keys(shared: &SharedRoot, input: &Path) -> Result<(Tally, BTreeMap<u
             Ok(canon) => canon,
             Err(reason) => {
                 eprintln!("A7 PROGRAM_REFUSED prog={captured:016x} reason={reason}");
-                // The names a canonical program has of its own: the pixel input control and the one form's image dimension.
-                tally.refuse(match reason.as_str() {
-                    r if r == tool::PIXEL_INPUT_CONTROL => tool::PIXEL_INPUT_CONTROL,
-                    "image_type_not_dim" => "image_type_not_dim",
-                    rdna::translate::semantic::ABSENT => rdna::translate::semantic::ABSENT,
-                    rdna::translate::semantic::OVER_LOCATIONS => rdna::translate::semantic::OVER_LOCATIONS,
-                    _ => "annotation_differs",
-                });
+                let name = if reason == "image_type_not_dim" { "image_type_not_dim" } else { tool::canonical_refusal(reason) };
+                tally.refuse(name);
                 continue;
             }
         };

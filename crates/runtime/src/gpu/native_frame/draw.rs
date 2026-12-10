@@ -1046,6 +1046,10 @@ pub trait DrawDevice {
     fn draw_start(&mut self) -> Result<(), &'static str> {
         Ok(())
     }
+    /// Whether the logical device enabled ordered pixel interlock.
+    fn pixel_interlock(&self) -> bool {
+        crate::gpu::offer_modes::current().pixel_interlock
+    }
     /// A live engine's flip: the device moves to the next frame's resources, once the device is done with them (nothing for the
     /// replay's device, which starts over in `begin_frame`).
     fn flipped(&mut self) {}
@@ -3792,10 +3796,12 @@ impl DrawLane {
         }
         // The hardware stages and input assembly the registers describe (`vgt`): refused by name when not the form the engine draws.
         vgt::gate(c.regs)?;
+        let pops = targets::pops_request(targets::ctx(c.regs, 0x2880C))?;
         // A CB RESOLVE draw (CB_COLOR_CONTROL.MODE 3) is no draw of geometry: its two surfaces are a Vulkan resolve (`resolve_cb`), whatever its stages are.
         if (targets::ctx(c.regs, 0x28808) >> 4) & 7 == targets::CB_MODE_RESOLVE {
             return self.resolve_cb(cx, c.regs);
         }
+        let pops = pops.resolve(|| self.dev.pixel_interlock())?;
         let planned = match c.opcode {
             op::DRAW_INDEX_AUTO => {
                 let vertices = c.payload.first().copied().ok_or(refusal::DRAW_OPCODE_UNSUPPORTED)?;
@@ -3864,7 +3870,7 @@ impl DrawLane {
             return Err(Skip::of(refusal::STAGE_PREPARE_FAILED));
         }
         self.bind_instance_ids(c, cx, pair, &mut issue)?;
-        self.issue(at, c, cx, pair, issue)
+        self.issue(at, c, cx, pair, issue, pops)
     }
 
     /// A CB RESOLVE as Vulkan's own resolve: a rendering instance of the multisampled source (slot 0, contents kept) whose colour attachment resolves
@@ -3949,7 +3955,7 @@ impl DrawLane {
         }
     }
 
-    fn issue(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, pair: &StagePair, issue: Issue) -> Result<Drawn, Skip> {
+    fn issue(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, pair: &StagePair, issue: Issue, pops: targets::PopsForm) -> Result<Drawn, Skip> {
         let regs = c.regs;
         let indexed = issue.indexed();
         let sel = ColorSelect::of(regs, pair.pixel.as_ref().map_or(0, |p| p.mrt_mask));
@@ -3999,7 +4005,7 @@ impl DrawLane {
         } else {
             (pair, &program)
         };
-        match self.draw_checked(at, c, cx, pair, program, &key, &tgt, &facts, sel, &issue) {
+        match self.draw_checked(at, c, cx, pair, program, &key, &tgt, &facts, sel, &issue, pops) {
             Err(e) => Err(Skip { area: area_of(regs, &tgt, &facts, sel, indexed), ..Skip::of(e) }),
             Ok(Recorded::Nothing) => {
                 // Nothing is drawn, but the vertex stage runs whatever the scissor says: its stores are not recorded.
@@ -4088,7 +4094,7 @@ impl DrawLane {
     #[cfg_attr(not(feature = "loop-watchdog"), allow(unused_variables))]
     fn draw_checked(
         &mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, pair: &StagePair, program: &Arc<GraphicsProgram>, key: &GraphicsKey, tgt: &Targets, facts: &DsFacts,
-        sel: ColorSelect, issue: &Issue,
+        sel: ColorSelect, issue: &Issue, pops: targets::PopsForm,
     ) -> Result<Recorded, &'static str> {
         // The recorder's write epoch before this command declares anything: a batch of resolves is joined only if nothing wrote
         // memory since its last command (`resolve::Resolver::joins`).
@@ -4204,21 +4210,12 @@ impl DrawLane {
                 if program.ps_tests_declare != targets::tests_declare_of(shader, p.writes_memory == Some(true), early_and_late) {
                     return Err(targets::refusal::PS_SHADER_CONTROL_DIFFERS);
                 }
-                // Primitive ordered pixel shading (bit 16): the program carries the form (`Spec::pops_interlock`), the draw's word must give the same.
-                let pops = targets::pops_form(shader, crate::gpu::offer_modes::current().pixel_interlock)?;
-                if program.ps_pops_interlock != (pops == targets::PopsForm::Interlock) {
+                let interlock = pops == targets::PopsForm::Interlock;
+                if program.ps_pops_interlock != interlock {
                     return Err(targets::refusal::PS_SHADER_CONTROL_DIFFERS);
                 }
-                if cx.unrun.is_replay() && !ps.no_stage {
-                    match pops {
-                        targets::PopsForm::Interlock => cx.images.note_ps_order(targets::ps_rows::OVERLAP_INTERLOCK),
-                        targets::PopsForm::Plain => cx.images.note_ps_order(targets::ps_rows::OVERLAP_UNOFFERED),
-                        targets::PopsForm::Off => {}
-                    }
-                    // EXEC_IF_OVERLAPPED (bit 17) is taken as no change and counted (`targets::exec_if_overlapped`, owner G391's best-evidence answer).
-                    if targets::exec_if_overlapped(shader) {
-                        cx.images.note_ps_order(targets::ps_rows::EXEC_IF_OVERLAPPED);
-                    }
+                if interlock && cx.unrun.is_replay() && !ps.no_stage {
+                    cx.images.note_ps_order(targets::ps_rows::OVERLAP_INTERLOCK);
                 }
                 // (The census counts a replay's draws only: a live draw takes no lock for it.)
                 if ps.order != targets::PsOrder::Unseen && cx.unrun.is_replay() {
@@ -5745,10 +5742,6 @@ fn put_lod_info(io: &StageIo, res: usize, raw: &[u32; 8], at: usize, data: &mut 
     if let Some(why) = why {
         super::lodfeed::taint(why);
     }
-    if stage == super::lodfeed::StageLod::On {
-        // The estimates this counted T# brings (`lod_stats_estimate:<form>`).
-        super::lodfeed::estimate(super::lodfeed::tsharp_labels(&t, &form));
-    }
     *data.get_mut(at).ok_or(refusal::BINDING_MISMATCH)? = info;
     Ok(())
 }
@@ -5778,7 +5771,6 @@ fn put_lod_stage(io: &StageIo, kind: tr::Stage, bindless: bool, data: &mut Vec<u
             }
             if let (Some(w), Some(dst)) = (lod::sampler_words(words), data.get_mut(io.res_info + tr::RES_INFO_DWORDS as usize * res..io.res_info + tr::RES_INFO_DWORDS as usize * res + 4)) {
                 dst.copy_from_slice(&w);
-                lod::estimate(lod::sampler_labels(&w));
             }
         }
     }
@@ -5786,7 +5778,11 @@ fn put_lod_stage(io: &StageIo, kind: tr::Stage, bindless: bool, data: &mut Vec<u
     for g in &io.gpu_res {
         let form = io.lod_forms.get(g.res).copied().unwrap_or_default();
         match g.kind {
-            resolve::Kind::Image if form.handled || form.labels != 0 => lod::taint(if io.lod_on { lod::name::TSHARP_GPU_RESOLVED } else if offered { lod::name::FORM_NOT_FIXED } else { lod::name::SUBGROUP_NOT_OFFERED }),
+            resolve::Kind::Image => {
+                if let Some(why) = lod::draw_gpu_resolved_image(form, io.lod_on, offered) {
+                    lod::taint(why);
+                }
+            }
             resolve::Kind::Sampler if form.chain && io.lod_on => lod::taint(lod::name::SSHARP_GPU_RESOLVED),
             _ => {}
         }

@@ -74,8 +74,8 @@ pub struct Modes {
     pub early_and_late: bool,
     /// Primitive ordered pixel shading (DB_SHADER_CONTROL.PRIMITIVE_ORDERED_PIXEL_SHADER) is declared as Vulkan's pixel interlock
     /// (`PixelInterlockOrderedEXT` with begin and end around the program): the device offers VK_EXT_fragment_shader_interlock and its
-    /// feature `fragmentShaderPixelInterlock`. Where it does not the named fallback is the plain order, counted
-    /// (`ps_overlap_order_unoffered`; `targets::pops_form`), owner G391.
+    /// feature `fragmentShaderPixelInterlock`. Without that offer a draw requesting ordered pixels stops
+    /// with `ps_overlap_order_unoffered` (`targets::pops_form`).
     pub pixel_interlock: bool,
     /// The LOD feedback of the fixed layout, offered to each stage kind (vertex, fragment, compute): `LodOffer::stages` of what the report
     /// gives (`lod_stages`: reported features and properties only). A translation takes the feedback for a stage kind only where this says
@@ -242,7 +242,7 @@ impl Modes {
             ),
             format!("mode float_controls {:#x}", self.float_controls),
             format!("mode early_and_late {}", if self.early_and_late { "offered: EarlyAndLateFragmentTests declared for programs that write memory under an early-then-late Z_ORDER" } else { "not offered: EarlyFragmentTests where the program cannot change the late test, else late tests (ps_store_late_fallback)" }),
-            format!("mode pixel_interlock {}", if self.pixel_interlock { "offered: primitive ordered pixel shading declares PixelInterlockOrderedEXT" } else { "not offered: primitive ordered pixel shading draws in the plain order (ps_overlap_order_unoffered)" }),
+            format!("mode pixel_interlock {}", if self.pixel_interlock { "offered: primitive ordered pixel shading declares PixelInterlockOrderedEXT" } else { "not offered: primitive ordered pixel shading refuses with ps_overlap_order_unoffered" }),
             format!("mode lod_feedback stages (vertex, fragment, compute) {:?}", self.lod),
             format!(
                 "mode stencil_export {}",

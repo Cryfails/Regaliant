@@ -15,8 +15,11 @@
 //! the order is not.
 //!
 //! How it is measured (a PC engine's way): one vkCmdWriteTimestamp2 per stamp into a query of the batch's block, in the batch's own command
-//! buffer at the stamp's place; the block (`PER_BLOCK` queries) is reset by one vkCmdResetQueryPool at the batch's first command (a fresh
-//! command buffer, outside any rendering instance). The value is read once per block, after the batch is done (its timeline value has
+//! buffer at the stamp's place; the block (`PER_BLOCK` queries) is reset once per batch that stamps, by one vkResetQueryPool on the host at
+//! the batch's first stamp (Vulkan 1.2 `hostQueryReset`, valid inside a rendering instance, and the block is free: every stamp it held was
+//! read after its batch completed). A batch without stamps books and resets nothing. A device that does not enable `hostQueryReset` keeps
+//! the older way (named fallback): one vkCmdResetQueryPool at every batch's first command (a fresh command buffer, outside any rendering
+//! instance: vkCmdResetQueryPool must be outside a render pass). The value is read once per block, after the batch is done (its timeline value has
 //! passed: never a wait), and written to the game's word by the completion thread. Vulkan, vkCmdWriteTimestamp2: "Timestamps written by this
 //! command must be in the VK_TIME_DOMAIN_DEVICE_KHR time domain. If an overflow occurs, the timestamp value must wrap back to zero."
 //! VkPhysicalDeviceLimits: "timestampPeriod is the number of nanoseconds required for a timestamp query to be incremented by 1."
@@ -25,11 +28,15 @@
 //! timestamps." The game compares stamps of different batches and queues, and the spec orders timestamps across submissions only "If
 //! VK_KHR_calibrated_timestamps or VK_EXT_calibrated_timestamps is enabled": a device without it is a named stop.
 //!
-//! Device facts enter only as a [`Report`] (the queue families' valid bits, the period, whether calibrated timestamps are enabled); the
+//! `timestampValidBits` is per queue family, so the order reference of the unwrap and the never-less rule is kept per family (`Book`);
+//! counts of two families are never compared by software, their order is the device's (calibrated timestamps).
+//!
+//! Device facts enter only as a [`Report`] (the queue families' valid bits, the period, whether calibrated timestamps and the host reset are enabled); the
 //! same code runs on every device. A stamp that cannot be measured is refused by name and its word is not written (`name`).
 //!
-//! Cost. Per stamp: one vkCmdWriteTimestamp2 (a few ns of GPU time) and one leaf lock. Per batch: one vkCmdResetQueryPool of `PER_BLOCK`
-//! queries at its start; per batch with stamps one vkGetQueryPoolResults at completion (about 1 us on the completion thread). The pool holds
+//! Cost. Per stamp: one vkCmdWriteTimestamp2 (a few ns of GPU time) and one leaf lock. Per batch: one lock to mark its start, no GPU work;
+//! per batch with stamps one vkResetQueryPool of `PER_BLOCK` queries on the host (the fallback: one vkCmdResetQueryPool at every batch's
+//! start, stamps or not); per batch with stamps one vkGetQueryPoolResults at completion (about 1 us on the completion thread). The pool holds
 //! MAX_QUEUES * BLOCKS * PER_BLOCK timestamp queries. The conversion to the game's unit is exact integer math (`game_ticks`).
 
 use super::submit::MAX_QUEUES;
@@ -68,8 +75,15 @@ pub mod name {
 pub struct Report {
     /// Per queue slot: its family's `timestampValidBits`.
     pub valid_bits: [u32; MAX_QUEUES],
+    /// Per queue slot: its queue family's index. Slots of one family share one order reference (`Book::value`): `timestampValidBits` is per
+    /// queue family (Vulkan, VkQueueFamilyProperties), so two families may count with different widths.
+    pub family: [u32; MAX_QUEUES],
     /// `VkPhysicalDeviceLimits::timestampPeriod`.
     pub period_ns: f32,
+    /// The device's `hostQueryReset` feature (Vulkan 1.2) is enabled: a block of queries is reset by `vkResetQueryPool` at the batch's first
+    /// stamp. Without it the block is reset in the batch's command buffer at its first command (outside any rendering instance, as
+    /// vkCmdResetQueryPool requires), whether the batch stamps or not.
+    pub host_reset: bool,
     /// VK_EXT_calibrated_timestamps (or the KHR one) is enabled on the device.
     pub calibrated: bool,
 }
@@ -137,6 +151,8 @@ struct Slot {
     blocks: Vec<Block>,
     next: u32,
     open: Option<u32>,
+    /// A batch began (lazy reset) and has not booked a block yet: its first stamp does.
+    fresh: bool,
 }
 
 /// What the book counts (the row's numbers).
@@ -147,21 +163,31 @@ pub struct Totals {
     pub reads: u64,
     pub unavailable: u64,
     pub ring_full_batches: u64,
+    /// Blocks reset (one per batch with stamps when the host resets; one per batch otherwise).
+    pub resets: u64,
 }
 
 /// The bookkeeping, apart from the device (the tests drive it with made-up reports and a fake read).
 pub struct Book {
     report: Report,
     slots: Vec<Slot>,
-    /// The newest unwrapped device count read (the reference of `unwrap`).
-    prev: Option<u64>,
+    /// Per queue slot: the first slot of its queue family (the slot that holds the family's `prev`).
+    rep: [usize; MAX_QUEUES],
+    /// Per family (at its first slot): the newest unwrapped device count read, the reference of `unwrap` and of the never-less rule. A
+    /// count of one family is not compared with another family's: their widths may differ, and the order across families is the device's
+    /// (calibrated timestamps, `measurable`).
+    prev: [Option<u64>; MAX_QUEUES],
     pub totals: Totals,
 }
 
 impl Book {
     pub fn new(report: Report) -> Book {
-        let slot = Slot { blocks: vec![Block::default(); BLOCKS as usize], next: 0, open: None };
-        Book { report, slots: vec![slot; MAX_QUEUES], prev: None, totals: Totals::default() }
+        let slot = Slot { blocks: vec![Block::default(); BLOCKS as usize], next: 0, open: None, fresh: false };
+        let mut rep = [0usize; MAX_QUEUES];
+        for (i, r) in rep.iter_mut().enumerate() {
+            *r = (0..i).find(|&j| report.family[j] == report.family[i]).unwrap_or(i);
+        }
+        Book { report, slots: vec![slot; MAX_QUEUES], rep, prev: [None; MAX_QUEUES], totals: Totals::default() }
     }
 
     fn measurable(&self, slot: usize) -> Result<(), &'static str> {
@@ -174,11 +200,18 @@ impl Book {
         Ok(())
     }
 
-    /// A batch of queue `slot` begins: the first query of its block, to reset in its command buffer, or None (the queue is not measured,
-    /// or its next block still holds unread stamps: the batch's stamps are refused by name). The open block is used again when it has
-    /// no stamps.
+    /// A batch of queue `slot` begins. With the host reset (`Report::host_reset`) nothing is booked or reset here: the batch's first stamp
+    /// books its block (`take`), so a batch without stamps costs nothing. Otherwise: the first query of the batch's block, to reset in its
+    /// command buffer, or None (the queue is not measured, or its next block still holds unread stamps: the batch's stamps are refused by
+    /// name). The open block is used again when it has no stamps.
     pub fn begin(&mut self, slot: usize) -> Option<u32> {
         if slot >= MAX_QUEUES || self.measurable(slot).is_err() {
+            return None;
+        }
+        if self.report.host_reset {
+            let s = &mut self.slots[slot];
+            s.open = None;
+            s.fresh = true;
             return None;
         }
         let s = &mut self.slots[slot];
@@ -198,17 +231,39 @@ impl Book {
         };
         s.blocks[b as usize] = Block::default();
         s.open = Some(b);
+        self.totals.resets += 1;
         Some(first_query(slot, b))
     }
 
-    /// A stamp of queue `slot`'s open batch: (its booking, the query to write), or the refusal.
-    pub fn take(&mut self, slot: usize) -> Result<(u64, u32), &'static str> {
+    /// A stamp of queue `slot`'s open batch: (its booking, the query to write, the block's first query when this stamp is the batch's first
+    /// and the host must reset the block now), or the refusal.
+    pub fn take(&mut self, slot: usize) -> Result<(u64, u32, Option<u32>), &'static str> {
         if slot >= MAX_QUEUES {
             return Err(name::NOT_MEASURED);
         }
         self.measurable(slot)?;
         let s = &mut self.slots[slot];
-        let Some(b) = s.open else { return Err(name::RING_FULL) };
+        let mut reset = None;
+        let b = match s.open {
+            Some(b) => b,
+            None if s.fresh => {
+                // (The batch's first stamp: its block is booked now. Counted once per batch: its later stamps find no open block.)
+                s.fresh = false;
+                let b = s.next;
+                let blk = &s.blocks[b as usize];
+                if blk.taken != blk.used {
+                    self.totals.ring_full_batches += 1;
+                    return Err(name::RING_FULL);
+                }
+                s.next = (b + 1) % BLOCKS;
+                s.blocks[b as usize] = Block::default();
+                s.open = Some(b);
+                self.totals.resets += 1;
+                reset = Some(first_query(slot, b));
+                b
+            }
+            None => return Err(name::RING_FULL),
+        };
         let blk = &mut s.blocks[b as usize];
         if blk.used >= PER_BLOCK {
             return Err(name::BATCH_FULL);
@@ -216,7 +271,7 @@ impl Book {
         let i = blk.used;
         blk.used += 1;
         self.totals.recorded += 1;
-        Ok((pack(slot, b, i), first_query(slot, b) + i))
+        Ok((pack(slot, b, i), first_query(slot, b) + i, reset))
     }
 
     /// The value of booked stamp `at` in the game's unit, once its batch is done. The block's stamps are read in one call the first time
@@ -243,8 +298,10 @@ impl Book {
             self.totals.unavailable += 1;
             return Err(name::UNAVAILABLE);
         };
-        let u = unwrap(self.prev, raw, self.report.valid_bits[slot]);
-        self.prev = Some(self.prev.map_or(u, |p| p.max(u)));
+        // (The order reference is the slot's queue family's: its own valid bits, its own newest count.)
+        let f = self.rep[slot];
+        let u = unwrap(self.prev[f], raw, self.report.valid_bits[slot]);
+        self.prev[f] = Some(self.prev[f].map_or(u, |p| p.max(u)));
         self.totals.written += 1;
         Ok(game_ticks(u, self.report.period_ns))
     }
@@ -312,11 +369,13 @@ fn report_of(c: &crate::gpu::vk::Ctx) -> Report {
     let props = unsafe { c.instance.get_physical_device_queue_family_properties(c.pdev) };
     let bits_of = |f: u32| props.get(f as usize).map_or(0, |p| p.timestamp_valid_bits);
     let mut valid_bits = [0u32; MAX_QUEUES];
+    let mut fam = [0u32; MAX_QUEUES];
     for (slot, b) in valid_bits.iter_mut().enumerate() {
         let family = if slot == 0 { c.queue_family } else { c.compute.as_ref().map_or(c.queue_family, |k| k.family) };
+        fam[slot] = family;
         *b = bits_of(family);
     }
-    Report { valid_bits, period_ns: c.limits.timestamp_period, calibrated: c.calibrated.is_some() }
+    Report { valid_bits, family: fam, period_ns: c.limits.timestamp_period, calibrated: c.calibrated.is_some(), host_reset: c.host_query_reset }
 }
 
 fn make() -> Option<Dev> {
@@ -341,7 +400,8 @@ fn get() -> Option<&'static Dev> {
     DEV.get_or_init(make).as_ref()
 }
 
-/// A batch of queue `slot` begins in `cb` (its first command, outside any rendering instance): its block of stamp queries is reset there.
+/// A batch of queue `slot` begins in `cb` (its first command, outside any rendering instance). With the host reset nothing is recorded: the
+/// batch's first stamp resets its block (`record`). Without it the block of stamp queries is reset in `cb` here.
 pub fn begin(slot: usize, cb: vk::CommandBuffer) {
     let Some(d) = get() else { return };
     let first = d.book.lock().begin(slot);
@@ -354,7 +414,12 @@ pub fn begin(slot: usize, cb: vk::CommandBuffer) {
 /// the command processor reaches it (`top` true: COPY_DATA source 9). The booking for `Effect::Stamp`, or the refusal.
 pub fn record(slot: usize, cb: vk::CommandBuffer, top: bool) -> Result<u64, &'static str> {
     let Some(d) = get() else { return Err(name::NOT_MEASURED) };
-    let (at, q) = d.book.lock().take(slot)?;
+    let (at, q, reset) = d.book.lock().take(slot)?;
+    if let Some(first) = reset {
+        // (Vulkan 1.2 vkResetQueryPool: the block is free, every stamp it held was read after its batch completed; valid inside a rendering
+        // instance, which vkCmdResetQueryPool is not.)
+        unsafe { crate::gpu::vk::ctx().device.reset_query_pool(d.pool, first, PER_BLOCK) };
+    }
     let stage = if top { vk::PipelineStageFlags2::TOP_OF_PIPE } else { vk::PipelineStageFlags2::ALL_COMMANDS };
     unsafe { crate::gpu::vk::ctx().device.cmd_write_timestamp2(cb, stage, d.pool, q) };
     Ok(at)
@@ -386,10 +451,11 @@ pub fn row() -> String {
     };
     let t = d.book.lock().totals;
     format!(
-        " game_stamps_recorded={} game_stamps_written={} game_stamp_reads={} {}={} game_stamp_batches_ring_full={} game_stamps_not_measured={late}",
+        " game_stamps_recorded={} game_stamps_written={} game_stamp_reads={} game_stamp_resets={} {}={} game_stamp_batches_ring_full={} game_stamps_not_measured={late}",
         t.recorded,
         t.written,
         t.reads,
+        t.resets,
         name::UNAVAILABLE,
         t.unavailable,
         t.ring_full_batches
@@ -402,7 +468,12 @@ mod tests {
     use std::collections::HashMap;
 
     fn report(bits: u32) -> Report {
-        Report { valid_bits: [bits; MAX_QUEUES], period_ns: 1.0, calibrated: true }
+        Report { valid_bits: [bits; MAX_QUEUES], family: [0; MAX_QUEUES], period_ns: 1.0, calibrated: true, host_reset: false }
+    }
+
+    /// The host-reset form (lazy: a block is booked and reset at a batch's first stamp), one family.
+    fn lazy_report(bits: u32) -> Report {
+        Report { host_reset: true, ..report(bits) }
     }
 
     /// A fake pool: the raw value of every query a "device" wrote.
@@ -499,7 +570,7 @@ mod tests {
     #[test]
     fn gamestamp_later_batches_never_less() {
         let w = 1u64 << 36;
-        let mut b = Book::new(Report { valid_bits: [36; MAX_QUEUES], period_ns: 10.0, calibrated: true });
+        let mut b = Book::new(Report { valid_bits: [36; MAX_QUEUES], family: [0; MAX_QUEUES], period_ns: 10.0, calibrated: true, host_reset: false });
         let mut f = Fake::default();
         let mut clock = w - 4000;
         let mut booked: Vec<(u64, u64)> = Vec::new();
@@ -507,7 +578,7 @@ mod tests {
             let slot = (n % 3) as usize;
             b.begin(slot).expect("a free block");
             for _ in 0..3 {
-                let (at, q) = b.take(slot).unwrap();
+                let (at, q, _) = b.take(slot).unwrap();
                 clock += 37;
                 f.q.insert(q, clock & (w - 1));
                 booked.push((at, clock));
@@ -540,7 +611,7 @@ mod tests {
         b.begin(0).unwrap();
         let mut ats = Vec::new();
         for k in 0..PER_BLOCK {
-            let (at, q) = b.take(0).unwrap();
+            let (at, q, _) = b.take(0).unwrap();
             f.q.insert(q, 1000 + u64::from(k));
             ats.push(at);
         }
@@ -565,6 +636,185 @@ mod tests {
         // A booking taken twice or never made is unavailable, never a wrong value.
         assert_eq!(value(&mut b, &mut f, held[0]), Err(name::UNAVAILABLE));
         assert_eq!(value(&mut b, &mut f, pack(7, BLOCKS - 1, 3)), Err(name::UNAVAILABLE));
+    }
+
+    /// Slots 0 and 3 are one queue family with 36 valid bits, slots 1 and 2 another with 64: each family unwraps against its own newest count
+    /// (`timestampValidBits` is per queue family), so a 64-bit count read first does not pull a 36-bit stamp to its size, and a 36-bit wrap
+    /// does not touch the 64-bit family. Slots of one family still share their reference.
+    #[test]
+    fn gamestamp_two_families_unwrap_independently() {
+        let w = 1u64 << 36;
+        let mut valid_bits = [36u32; MAX_QUEUES];
+        let mut family = [0u32; MAX_QUEUES];
+        for s in [1, 2] {
+            valid_bits[s] = 64;
+            family[s] = 1;
+        }
+        let mut b = Book::new(Report { valid_bits, family, period_ns: 10.0, calibrated: true, host_reset: false });
+        let mut f = Fake::default();
+        let mut stamp = |b: &mut Book, f: &mut Fake, slot: usize, raw: u64| {
+            b.begin(slot).expect("a free block");
+            let (at, q, _) = b.take(slot).unwrap();
+            f.q.insert(q, raw);
+            at
+        };
+        // The 64-bit family reads a count far above 2^36 first.
+        let big = 3 * (1u64 << 40) + 7;
+        let a = stamp(&mut b, &mut f, 1, big);
+        assert_eq!(value(&mut b, &mut f, a), Ok(big));
+        // A 36-bit stamp read after it is its own count (a shared reference would have unwrapped it next to `big`).
+        let a = stamp(&mut b, &mut f, 0, 100);
+        assert_eq!(value(&mut b, &mut f, a), Ok(100));
+        // The 36-bit family crosses a wrap; slot 3 of the same family reads after slot 0 and goes forward with it.
+        let a = stamp(&mut b, &mut f, 0, w - 5);
+        assert_eq!(value(&mut b, &mut f, a), Ok(w - 5));
+        let a = stamp(&mut b, &mut f, 3, 3);
+        assert_eq!(value(&mut b, &mut f, a), Ok(w + 3), "slot 3 shares slot 0's reference");
+        // The 64-bit family is not moved by the other family's wrap; its slots share a reference and 64 bits are the raw value.
+        let a = stamp(&mut b, &mut f, 2, big + 50);
+        assert_eq!(value(&mut b, &mut f, a), Ok(big + 50));
+        let a = stamp(&mut b, &mut f, 1, big + 20);
+        assert_eq!(value(&mut b, &mut f, a), Ok(big + 20), "an earlier stamp read later keeps its own count");
+        assert_eq!(b.totals.written, 6);
+        assert_eq!(b.totals.unavailable, 0);
+        // The newest counts are per family.
+        assert_eq!(b.prev[0], Some(w + 3));
+        assert_eq!(b.prev[1], Some(big + 50));
+        assert_eq!(b.prev[2], None, "slot 2 holds no reference of its own: it uses its family's");
+    }
+
+    /// The family map is read from the report: equal family ids share a reference, others do not (a made-up device report).
+    #[test]
+    fn gamestamp_family_map_from_the_report() {
+        let mut family = [7u32; MAX_QUEUES];
+        family[2] = 9;
+        family[5] = 9;
+        let b = Book::new(Report { valid_bits: [64; MAX_QUEUES], family, period_ns: 1.0, calibrated: true, host_reset: true });
+        assert_eq!(b.rep, [0, 0, 2, 0, 0, 2, 0, 0]);
+    }
+
+    /// With the host reset a batch books and resets nothing until it stamps: batches without stamps leave the ring and the counts alone;
+    /// the first stamp of a batch asks for the reset of its block, the later ones do not; the next batch with a stamp takes the next block.
+    #[test]
+    fn gamestamp_lazy_a_batch_without_a_stamp_resets_nothing() {
+        let mut b = Book::new(lazy_report(64));
+        for _ in 0..(3 * BLOCKS) {
+            assert_eq!(b.begin(0), None, "no reset recorded at a batch's start");
+        }
+        assert_eq!(b.totals.resets, 0);
+        assert_eq!(b.totals.ring_full_batches, 0);
+        // A batch with three stamps: one reset, of the first block, at its first stamp.
+        assert_eq!(b.begin(0), None);
+        let (_, q0, r0) = b.take(0).unwrap();
+        assert_eq!((q0, r0), (first_query(0, 0), Some(first_query(0, 0))));
+        let (_, q1, r1) = b.take(0).unwrap();
+        let (_, q2, r2) = b.take(0).unwrap();
+        assert_eq!((q1, r1, q2, r2), (first_query(0, 0) + 1, None, first_query(0, 0) + 2, None));
+        assert_eq!(b.totals.resets, 1);
+        // Batches of other slots in between with no stamps change nothing; the next stamping batch gets the next block.
+        assert_eq!(b.begin(1), None);
+        assert_eq!(b.begin(0), None);
+        let (_, q, r) = b.take(0).unwrap();
+        assert_eq!((q, r), (first_query(0, 1), Some(first_query(0, 1))));
+        assert_eq!(b.totals.resets, 2);
+        assert_eq!(b.totals.recorded, 4);
+        // A stamp with no batch begun on its slot is refused by name (nothing booked).
+        assert_eq!(b.take(4), Err(name::RING_FULL));
+        // A batch past PER_BLOCK is refused as before.
+        assert_eq!(b.begin(2), None);
+        for _ in 0..PER_BLOCK {
+            b.take(2).unwrap();
+        }
+        assert_eq!(b.take(2), Err(name::BATCH_FULL));
+        assert_eq!(b.totals.resets, 3);
+    }
+
+    /// The lazy form refuses by the same names as the eager one: no bits, no calibrated timestamps, a ring with unread stamps (counted once
+    /// per batch, never a wait), and a block frees once its stamps were taken.
+    #[test]
+    fn gamestamp_lazy_refusals_and_ring_full() {
+        let mut r = lazy_report(64);
+        r.valid_bits[1] = 0;
+        let mut b = Book::new(r);
+        assert_eq!(b.begin(1), None);
+        assert_eq!(b.take(1), Err(name::NO_TIMESTAMP_BITS));
+        let mut r = lazy_report(64);
+        r.calibrated = false;
+        let mut b2 = Book::new(r);
+        assert_eq!(b2.begin(0), None);
+        assert_eq!(b2.take(0), Err(name::ORDER_UNPROVEN));
+        assert_eq!(b2.totals.resets, 0);
+
+        let mut f = Fake::default();
+        let mut held = Vec::new();
+        for k in 0..BLOCKS {
+            b.begin(0);
+            let (at, q, reset) = b.take(0).unwrap();
+            assert_eq!(reset, Some(first_query(0, k)));
+            f.q.insert(q, 500 + u64::from(k));
+            held.push(at);
+        }
+        b.begin(0);
+        assert_eq!(b.take(0), Err(name::RING_FULL));
+        assert_eq!(b.take(0), Err(name::RING_FULL), "the batch is counted once");
+        assert_eq!(b.totals.ring_full_batches, 1);
+        assert_eq!(b.totals.resets, u64::from(BLOCKS));
+        // The oldest block's stamp is read: its block is free for the next batch that stamps, and it is reset then.
+        assert_eq!(value(&mut b, &mut f, held[0]), Ok(game_ticks(500, 1.0)));
+        b.begin(0);
+        let (_, q, reset) = b.take(0).unwrap();
+        assert_eq!((q, reset), (first_query(0, 0), Some(first_query(0, 0))));
+        assert_eq!(b.totals.resets, u64::from(BLOCKS) + 1);
+    }
+
+    /// Must change nothing: a host-reset book and a command-reset book given the same stamps give the same values and the same reads, and
+    /// the command-reset form still resets at every batch's start (its block used again when the batch had no stamps).
+    #[test]
+    fn gamestamp_lazy_and_eager_values_agree() {
+        let w = 1u64 << 36;
+        let mut clock = w - 300;
+        let mut out: Vec<Vec<u64>> = Vec::new();
+        let mut reads = Vec::new();
+        for lazy in [false, true] {
+            let mut r = report(36);
+            r.host_reset = lazy;
+            r.period_ns = 10.0;
+            let mut b = Book::new(r);
+            let mut f = Fake::default();
+            clock = w - 300;
+            let mut vals = Vec::new();
+            for n in 0..20u64 {
+                let slot = (n % 3) as usize;
+                let first = b.begin(slot);
+                assert_eq!(first.is_some(), !lazy, "the command reset is asked at the batch's start only in the eager form");
+                if n % 4 == 3 {
+                    continue; // a batch with no stamp
+                }
+                let mut ats = Vec::new();
+                for _ in 0..2 {
+                    let (at, q, reset) = b.take(slot).unwrap();
+                    clock += 41;
+                    f.q.insert(q, clock & (w - 1));
+                    ats.push(at);
+                    assert_eq!(reset.is_some(), lazy && ats.len() == 1);
+                }
+                for at in ats {
+                    vals.push(value(&mut b, &mut f, at).unwrap());
+                }
+            }
+            assert!(clock > w, "the counter wrapped");
+            reads.push(f.reads);
+            out.push(vals);
+        }
+        assert_eq!(out[0], out[1]);
+        assert_eq!(reads[0], reads[1]);
+        // The command-reset form: a batch with no stamp resets its block and the next batch uses the same one.
+        let mut b = Book::new(report(64));
+        assert_eq!(b.begin(0), Some(first_query(0, 0)));
+        assert_eq!(b.begin(0), Some(first_query(0, 0)));
+        assert_eq!(b.totals.resets, 2);
+        b.take(0).unwrap();
+        assert_eq!(b.begin(0), Some(first_query(0, 1)));
     }
 
     /// The real device: two stamps around a 64 MiB fill (a GPU command; a dispatch needs a pipeline this test has no use for) are read

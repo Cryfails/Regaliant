@@ -67,7 +67,18 @@ impl NativeImages {
         }
         let Some(host) = self.sparse.host.clone() else { return self.sparse_dense(name::PRT_SPARSE_UNSUPPORTED) };
         let c = ctx();
+        // The queue that binds may be in a family of its own (a device whose graphics family lacks `VK_QUEUE_SPARSE_BINDING_BIT`, prtb8queue): then the
+        // image is `CONCURRENT` over the families in use and that one (`imagelife::sparse_sharing_families`); otherwise it is made as the dense image is.
+        let mut in_use = vec![c.queue_family];
+        if self.live_retire {
+            in_use.extend(c.compute.as_ref().map(|k| k.family));
+        }
+        let sharing = crate::gpu::native_frame::imagelife::sparse_sharing_families(&in_use, offer.queue_family);
         let sci = (*ci).flags(ask.flags);
+        let sci = match &sharing {
+            Some(f) => sci.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(f),
+            None => sci,
+        };
         let image = match unsafe { c.device.create_image(&sci, None) } {
             Ok(i) => i,
             Err(e) => {

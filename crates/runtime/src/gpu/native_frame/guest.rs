@@ -6,7 +6,24 @@ use super::compute::{GuestRange, Verdict, refusal};
 use super::resolve::{Chain, Op, Src};
 use super::issue::arena::RangeSet;
 use super::issue::seam::{Arena, BookRef, BufRef, Recorder, hole};
+use crate::gpu::desc::Vsharp;
 use rdna::analysis::{Prov, Ptr};
+
+/// RDNA2 ISA §7.2.1 uses the V# base, stride, and record count for scalar buffer loads. Table 37
+/// defines Num_records in units of stride, or bytes at stride zero. Scalar loads ignore the low two
+/// address bits and do not support a swizzled layout. This is the resource's declared span.
+pub(super) fn scalar_vsharp_range(v: &Vsharp) -> Result<GuestRange, Why> {
+    super::fmtbuf::v_sharp_fields(v).map_err(|name| Why::at(name, v.base))?;
+    if v.swizzle_en() {
+        return Err(Why::at(super::fmtbuf::refusal::SWIZZLED_SCALAR, v.base));
+    }
+    let base = v.base & !3;
+    let len = u64::from(v.num_records) * u64::from(v.stride.max(1));
+    if base + len > 1 << 48 {
+        return Err(Why::at(refusal::IMAGE_TABLE_EXTENT, base));
+    }
+    Ok(GuestRange { base, len })
+}
 
 /// Why a dispatch is skipped: the verdict's name, the hole's name, and the address the hole is about.
 #[derive(Clone, Debug)]
@@ -348,6 +365,11 @@ impl Guest<'_> {
                 let at = self.ptr_addr(inner, user, code_base)? + *off as u64;
                 Ok(self.word(at)? as u64 | (self.word(at + 4)? as u64) << 32)
             }
+            Ptr::Buffer(vsharp, off) => {
+                let range = self.pointer_buffer(vsharp, *off, user, code_base)?;
+                let at = range.base + u64::from(*off);
+                Ok(u64::from(self.word(at)?) | u64::from(self.word(at + 4)?) << 32)
+            }
             Ptr::Pc(o) => Ok(code_base + *o),
         }
     }
@@ -391,7 +413,48 @@ impl Guest<'_> {
                     Ok(Addr::Gpu(c))
                 }
             },
+            Ptr::Buffer(vsharp, off) => self.buffer_pointer(vsharp, *off, user, code_base).map(|(addr, _)| addr),
         }
+    }
+
+    fn pointer_buffer(&self, words: &[Prov; 4], off: u32, user: &[u32], code_base: u64) -> Result<GuestRange, Why> {
+        let mut raw = [0; 4];
+        for (word, prov) in raw.iter_mut().zip(words) {
+            match self.chain_prov(prov, user, code_base)? {
+                Val::Known(value) => *word = value,
+                Val::Gpu(chain) => return Err(Why::at(refusal::IMAGE_TABLE_EXTENT, chain.base)),
+            }
+        }
+        let range = scalar_vsharp_range(&Vsharp::decode(&raw))?;
+        if u64::from(off) + 8 > range.len {
+            return Err(Why::at(refusal::IMAGE_TABLE_EXTENT, range.base + u64::from(off)));
+        }
+        Ok(range)
+    }
+
+    fn buffer_pointer(&self, words: &[Prov; 4], off: u32, user: &[u32], code_base: u64) -> Result<(Addr, GuestRange), Why> {
+        let range = self.pointer_buffer(words, off, user, code_base)?;
+        let at = range.base + u64::from(off);
+        let addr = if self.gpu_written(at, 8) {
+            Addr::Gpu(Chain { base: range.base, ops: vec![Op::Deref64(off)] })
+        } else {
+            let raw = u64::from(self.word(at)?) | u64::from(self.word(at + 4)?) << 32;
+            Addr::Known(pointer_address(raw)?)
+        };
+        Ok((addr, range))
+    }
+
+    /// A table pointer and the range of the actual buffer resource that supplied it, when the
+    /// shader's provenance names one. The caller must still prove the pointer lands in that buffer.
+    pub(super) fn table_pointer(&self, d: &[Prov], user: &[u32], code_base: u64) -> Result<(Addr, u32, Option<GuestRange>), Why> {
+        if let [Prov::PtrLo(Ptr::Buffer(words, off), bias), Prov::PtrHi(Ptr::Buffer(hi, off_hi), bias_hi)] = d {
+            if words == hi && off == off_hi && bias == bias_hi {
+                let (addr, range) = self.buffer_pointer(words, *off, user, code_base)?;
+                return Ok((addr, *bias, Some(range)));
+            }
+        }
+        let (addr, bias) = self.pair_addr(d, user, code_base)?;
+        Ok((addr, bias, None))
     }
 
     /// The dword at `addr`, or (a shader of the frame wrote it) the one-op chain the device follows to it: the words of an image

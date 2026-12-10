@@ -537,7 +537,7 @@ fn table_spec(entries: &[Option<crate::gpu::desc::Tsharp>]) -> Result<ResSpec, &
 pub(crate) fn resource_specs(capture: &ComputeCapture, resolved: &[Resolved]) -> Result<Vec<ResSpec>, Refusal> {
     let regs = ComputeRegs::read(&capture.header)?;
     let insts = rdna::decode_native_program(&capture.code).map_err(|e| Refusal::with(refusal::CODE_UNDECODABLE, e.0))?;
-    let plan = rdna::analysis::analyze_seeded(&insts, regs.user_sgprs() as u16, 0, false, &regs.seeds());
+    let plan = rdna::analysis::analyze_native(&insts, regs.user_sgprs() as u16, 0, &regs.seeds());
     if !plan.errors.is_empty() {
         return Err(Refusal::with(refusal::TRANSLATE_REFUSED, format!("analysis: {}", normalized(&plan.errors.join("; ")))));
     }
@@ -626,7 +626,7 @@ pub(crate) fn lower_offered(capture: &ComputeCapture, wave64: bool, resources: O
     }
     // The resource list: the plan's order, each from the dispatch's spec or its default.
     let user_sgprs = regs.user_sgprs() as u16;
-    let plan = rdna::analysis::analyze_seeded(&insts, user_sgprs, 0, false, &regs.seeds());
+    let plan = rdna::analysis::analyze_native(&insts, user_sgprs, 0, &regs.seeds());
     if !plan.errors.is_empty() {
         return Err(Refusal::with(refusal::TRANSLATE_REFUSED, format!("analysis: {}", normalized(&plan.errors.join("; ")))));
     }
@@ -651,7 +651,7 @@ pub(crate) fn lower_offered(capture: &ComputeCapture, wave64: bool, resources: O
     // The LOD feedback of the fixed layout (`lodfeed`): a program with an explicit-LOD sample, on a device that offers it to a compute stage, is
     // translated with it, as a draw's stage is (`stagedecode::one_form_recorded_spec`). Nothing changes for any other program or device.
     spec.lod_stats = crate::gpu::native_frame::lodfeed::stage_wants(offer, bindless, &insts, Stage::Compute);
-    let mut translated = shaders::translate_code_unkept(&capture.code, capture.code_hash, spec.clone())
+    let mut translated = shaders::translate_native_code_unkept(&capture.code, capture.code_hash, spec.clone())
         .map_err(|e| Refusal::with(refusal::TRANSLATE_REFUSED, normalized(&e)))?;
     // A group that is not a whole number of 32-lane subgroups, whose program uses subgroup operations or lane reads, runs padded to whole
     // subgroups with the lanes past the group's threads starting with EXEC off (`Spec::lane_pad`; ISA 3.12.1 Table 6; Vulkan
@@ -661,7 +661,7 @@ pub(crate) fn lower_offered(capture: &ComputeCapture, wave64: bool, resources: O
     // subgroup (fewer than 32 per group, lanes of a wave that is launched whole on a 32-lane device anyway).
     if translated.out.pad_needed {
         spec.lane_pad = true;
-        translated = shaders::translate_code_unkept(&capture.code, capture.code_hash, spec.clone())
+        translated = shaders::translate_native_code_unkept(&capture.code, capture.code_hash, spec.clone())
             .map_err(|e| Refusal::with(refusal::TRANSLATE_REFUSED, normalized(&e)))?;
     }
     let spec_words = spec.to_words();
@@ -2560,6 +2560,28 @@ mod tests {
             4 << 8 | 1 << 16 | 0x80 << 24,
             0xBF81_0000,
         ]
+    }
+
+    #[test]
+    fn the_native_compute_recipe_carries_the_source_v_sharp_of_a_table_pointer() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let mut code = table_code();
+        code[0] |= 8; // The raw SMEM's base is s[16:17].
+        let pointer_load = [(0x3d << 26) | (9 << 18) | (16 << 6), (u32::from(rdna::OP_NULL) << 25) | 8, 0xbf8c_c07f];
+        code.splice(..0, pointer_load);
+        let cap = ComputeCapture::new(header(&regs(rsrc2(8, 0), [64, 1, 1])), &code, 0x12).unwrap();
+        let specs = [buffer(0, 0), ResSpec::Global, ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false }, buffer(0, 0)];
+        let lowered = lower_in(&cap, true, Some(&specs), true).expect("the native pointer provenance lowers");
+        let ptr = lowered.recipe.iter().find(|r| r.op == recipe::RecipeOp::BufferPointer).unwrap();
+        assert_eq!(ptr.b, 8);
+        let sources = &lowered.recipe[ptr.a as usize..ptr.a as usize + 4];
+        assert_eq!(sources.iter().map(|r| (r.op, r.flags, r.a)).collect::<Vec<_>>(),
+            (0..4).map(|i| (recipe::RecipeOp::UserWord, 1, i)).collect::<Vec<_>>());
+        let spec = lowered.program.cs.key_spec().unwrap();
+        recipe::validate(&lowered.recipe, &spec, &lowered.program.cs, &lowered.program.recipe_bindings()).unwrap();
+        // This load is still an opaque value to the old analysis, never a native resource rule there.
+        let code = rdna::decode_program(&code).unwrap();
+        assert!(!rdna::analysis::analyze(&code, 8, 0).errors.is_empty());
     }
 
     /// An image table lowers in the bindless form only: its entries are elements of the bindless set's array (one binding

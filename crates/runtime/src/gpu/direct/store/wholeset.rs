@@ -572,7 +572,7 @@ pub(super) fn facts_of(code: &[u32], user_sgprs: u16, user_base: u16) -> Facts {
     let Ok(insts) = rdna::decode_native_program(code) else {
         return Facts { plan_error: Some("code_undecodable".into()), ..Facts::default() };
     };
-    let plan = rdna::analysis::analyze_opts(&insts, user_sgprs, user_base, false);
+    let plan = rdna::analysis::analyze_native(&insts, user_sgprs, user_base, &Default::default());
     if !plan.errors.is_empty() {
         return Facts { plan_error: Some(plan.errors[0].clone()), ..Facts::default() };
     }
@@ -942,7 +942,7 @@ pub(super) fn relayout(canon: &mut super::Program, push_fits: super::fromsave::P
         ps.original_modules.clear();
     }
     let translate = |stage: &StageRecord| -> Result<crate::gpu::shaders::Translated, &'static str> {
-        crate::gpu::shaders::translate_code_unkept(&stage.code, stage.code_hash, stage.key_spec().map_err(|_| "spec_not_canonical")?)
+        crate::gpu::shaders::translate_native_code_unkept(&stage.code, stage.code_hash, stage.key_spec().map_err(|_| "spec_not_canonical")?)
             .map_err(|e| rdna::translate::pops::refusal(&e)
                 .unwrap_or_else(|| super::shared::intern(&format!("translate_failed:{}", super::compute::normalized(&e)))))
     };

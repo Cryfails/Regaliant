@@ -1773,6 +1773,10 @@ impl ImageStore for NativeImages {
         rows
     }
 
+    fn count_image_table_extents(&self) -> bool {
+        self.counts.on()
+    }
+
     fn note_image_table_extents(&self, counts: TableExtentCounts) {
         if self.counts.on() {
             let mut total = self.image_table_extents.get();

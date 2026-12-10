@@ -212,6 +212,7 @@ fn ptr_text(p: &Ptr) -> String {
         Ptr::User(k) => format!("user{k}"),
         Ptr::Mem(inner, off) => format!("mem({}+{off:#x})", ptr_text(inner)),
         Ptr::Pc(off) => format!("pc+{off:#x}"),
+        Ptr::Buffer(_, off) => format!("V#+{off:#x}"),
     }
 }
 

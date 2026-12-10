@@ -1211,12 +1211,6 @@ impl Arena for Tried<'_> {
         self.note(r);
         self.inner.locate(r)
     }
-    fn image_table_bytes(&self, base: u64) -> Option<u64> {
-        let bytes = self.inner.image_table_bytes(base);
-        // A later CP write can establish a range, or extend an existing frame-space range.
-        self.note(GuestRange { base: base + bytes.unwrap_or(0), len: 1 });
-        bytes
-    }
     fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
         self.note(r);
         self.inner.read(r, out)
@@ -1324,7 +1318,7 @@ struct Memo {
     stamp: u64,
     tried: Vec<(u64, u64)>,
     out: Result<Arc<Facts>, Refuse>,
-    table_extents: compute::TableExtentCounts,
+    table_extents: Option<compute::TableExtentCounts>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1912,7 +1906,7 @@ pub(crate) fn lod_stats_under(modes: &crate::gpu::offer_modes::Modes, fixed_form
 /// layout in its spec (`vs_out_spec`, from the same device offer as a draw's); one without such an export needs no layout.
 pub(crate) fn one_form_recorded_spec(code: &[u32], spec: &mut Spec, vertex: bool, modes: &crate::gpu::offer_modes::Modes, vs_out: Option<u32>) -> Result<(), String> {
     let insts = rdna::decode_native_program(code).map_err(|e| format!("decode stored code: {}", e.0))?;
-    let plan = rdna::analysis::analyze_opts(&insts, spec.user_sgprs, spec.user_base, false);
+    let plan = rdna::analysis::analyze_native(&insts, spec.user_sgprs, spec.user_base, &Default::default());
     if !plan.errors.is_empty() {
         return Err("plan_errors".into());
     }
@@ -2098,7 +2092,7 @@ impl NativeStages {
         if let Some(found) = self.plans.get(&key) {
             return found.clone().map_err(failed);
         }
-        let plan = rdna::analysis::analyze_opts(&code.insts, user_sgprs, user_base, false);
+        let plan = rdna::analysis::analyze_native(&code.insts, user_sgprs, user_base, &Default::default());
         let made = if plan.errors.is_empty() {
             let formats = if plan.resources.iter().any(|r| r.kind == ResKind::Buffer) { crate::gpu::desc::format_resources(&code.insts, &plan) } else { 0 };
             let compared = compared_images(&code.insts, &plan);
@@ -2376,11 +2370,12 @@ impl NativeStages {
         let mut key_user = [0; 32];
         key_user[..user.len()].copy_from_slice(user);
         let empty_image_tables = self.run_all || self.capture_empty_image_tables;
+        let count_tables = !planned.table_images.is_empty() && mem.images.count_image_table_extents();
         let key = MemoKey { code: code.hash, user_sgprs: counts.0, user_base: counts.1, addr, user: key_user, sub: mem.sub, empty_image_tables };
         if let Some(m) = self.memo.get(&key) {
-            if mem.arena.unchanged_since(&m.tried, m.stamp) {
-                if m.table_extents != compute::TableExtentCounts::default() {
-                    mem.images.note_image_table_extents(m.table_extents);
+            if (!count_tables || m.table_extents.is_some()) && mem.arena.unchanged_since(&m.tried, m.stamp) {
+                if let Some(table_extents) = m.table_extents.filter(|_| count_tables) {
+                    mem.images.note_image_table_extents(table_extents);
                 }
                 return m.out.clone();
             }
@@ -2390,11 +2385,11 @@ impl NativeStages {
         let tried = Tried::new(mem.arena);
         self.log.borrow_mut().clear();
         self.lax_scratch.borrow_mut().clear();
-        let mut table_extents = compute::TableExtentCounts::default();
+        let mut table_extents = count_tables.then(compute::TableExtentCounts::default);
         let out = (|| -> Result<Arc<Facts>, Refuse> {
             let guest = Guest { arena: &tried, stale: &Default::default(), unrun: Some(super::issue::seam::BookRef::Plain(&self.none)), blanket: false, log: Some(&self.log), sub: mem.sub, lax: self.run_all.then_some(&self.lax_scratch) };
             let mut stood = Vec::new();
-            let (spec_resources, resources, gpu) = self.resolve(&guest, planned, user, addr, &mut table_extents, &mut stood)?;
+            let (spec_resources, resources, gpu) = self.resolve(&guest, planned, user, addr, table_extents.as_mut(), &mut stood)?;
             let sgpr = Self::sgpr_block(&guest, &planned.plan, user, addr);
             let reads = std::mem::take(&mut *self.log.borrow_mut());
             // `--run-all`: what the reads took in place of a refusal (words in an arena gap read as zero, an unbounded pointer
@@ -2402,7 +2397,7 @@ impl NativeStages {
             stood.extend(self.lax_scratch.borrow().iter().filter(|(_, k)| *k == "arena_gap").map(|&(a, k)| StandIn { addr: a, ..stand_in_of_lax(k).unwrap() }));
             Ok(Arc::new(Facts { spec_resources, resources, gpu, sgpr, reads, stood }))
         })();
-        if table_extents != compute::TableExtentCounts::default() {
+        if let Some(table_extents) = table_extents {
             mem.images.note_image_table_extents(table_extents);
         }
         if let Some(stamp) = stamp {
@@ -2429,25 +2424,37 @@ impl NativeStages {
     }
 
     /// The descriptors of the plan's resources, read through the arena, and their specs.
-    fn resolve(&self, guest: &Guest<'_>, planned: &Planned, user: &[u32], addr: u64, table_extents: &mut compute::TableExtentCounts, stood: &mut Vec<StandIn>) -> Result<(Vec<ResSpec>, Vec<Resolved>, Vec<GpuRes>), Refuse> {
+    fn resolve(&self, guest: &Guest<'_>, planned: &Planned, user: &[u32], addr: u64, mut table_extents: Option<&mut compute::TableExtentCounts>, stood: &mut Vec<StandIn>) -> Result<(Vec<ResSpec>, Vec<Resolved>, Vec<GpuRes>), Refuse> {
         let plan = &planned.plan;
         let mut resources = Vec::with_capacity(plan.resources.len());
         let mut specs: Vec<ResSpec> = Vec::with_capacity(plan.resources.len());
         let mut gpu: Vec<GpuRes> = Vec::new();
+        let mut table_backings = Vec::new();
+        let mut table_sources = Vec::new();
+        if !planned.table_images.is_empty() {
+            for (i, res) in plan.resources.iter().enumerate().filter(|(_, r)| r.kind == ResKind::ImageTable) {
+                let source = match compute::table_source(guest, res, user, addr, table_extents.as_deref_mut()) {
+                    Ok(source) => Some(source),
+                    Err(e) if e.verdict == cs_refusal::IMAGE_TABLE_EXTENT && (self.run_all || self.capture_empty_image_tables) => {
+                        stood.push(compute::empty_image_table(e.addr.unwrap_or(addr)));
+                        None
+                    }
+                    Err(e) => return Err(refused(e)),
+                };
+                table_backings.extend(compute::table_backing(plan, i, source.as_ref().map_or(0, |s| s.entries)));
+                table_sources.push(source);
+            }
+        }
+        let mut table_sources = table_sources.into_iter();
         for (i, res) in plan.resources.iter().enumerate() {
             if res.kind == ResKind::ImageTable {
                 // Read the same extent as a dispatch. A table a shader wrote is resolved on the device over that extent;
                 // `native_specs` supplies the form from the MIMG instructions.
-                let source = match compute::table_source(guest, res, user, addr, table_extents) {
-                    Ok(source) => source,
-                    Err(e) if e.verdict == cs_refusal::IMAGE_TABLE_EXTENT && (self.run_all || self.capture_empty_image_tables) => {
-                        let facts = planned.table_images.iter().find(|(r, _)| *r == i).map(|(_, f)| f).ok_or(failed("image_dim_unknown"))?;
-                        specs.push(table_form(facts).map_err(failed)?);
-                        resources.push(Resolved::ImageTable(Vec::new()));
-                        stood.push(compute::empty_image_table(e.addr.unwrap_or(addr)));
-                        continue;
-                    }
-                    Err(e) => return Err(refused(e)),
+                let Some(source) = table_sources.next().ok_or(failed("image_dim_unknown"))? else {
+                    let facts = planned.table_images.iter().find(|(r, _)| *r == i).map(|(_, f)| f).ok_or(failed("image_dim_unknown"))?;
+                    specs.push(table_form(facts).map_err(failed)?);
+                    resources.push(Resolved::ImageTable(Vec::new()));
+                    continue;
                 };
                 match compute::read_table(guest, source, true).map_err(refused)? {
                     compute::TableRead::Cpu(entries, _) => {
@@ -2467,6 +2474,16 @@ impl NativeStages {
             let mut w = [0u32; 8];
             let mut words: Vec<Src> = Vec::with_capacity(res.dwords.len().min(8));
             let mut any_gpu = false;
+            let table_bytes = if res.kind == ResKind::Global {
+                table_backings.iter().find(|&&(r, _)| r == i).map(|&(_, bytes)| bytes)
+            } else {
+                None
+            };
+            if table_bytes == Some(0) {
+                specs.push(ResSpec::Global);
+                resources.push(Resolved::Global(0, Some(0)));
+                continue;
+            }
             for (k, p) in res.dwords.iter().take(8).enumerate() {
                 let v = guest.chain_prov(p, user, addr).map_err(refused)?;
                 match &v {
@@ -2524,7 +2541,10 @@ impl NativeStages {
                     let base = u64::from(w[0]) | (u64::from(w[1]) << 32);
                     // The span the analysis proves for every access of the pointer (`Resource::proven_extent`, as a dispatch binds it,
                     // `compute::global_extent`); `Resource::extent` is the old core's, which only the scalar constant-offset loads give.
-                    let extent = compute::global_extent(res);
+                    let (base, extent) = match table_bytes {
+                        Some(bytes) => (base & !3, Some(bytes)),
+                        None => (base, compute::global_extent(res)),
+                    };
                     // (No extent: the draw lane decides, `draw::global_extent_stand_in`. A stage translated with the refusal ring takes the arena run
                     // behind the base in strict and in `--run-all` alike, a lane past it names `global_out_of_extent`; any other keeps the
                     // refusal, in `--run-all` with its own named stand-in.)
@@ -3744,7 +3764,10 @@ mod tests {
                 let stage = stages.pixel_stage(&regs, &StageMem { arena: &arena, images: &NoImages, sub: None, shaders: None }).unwrap().unwrap();
                 let (res, resource) = stage.tr.plan.resources.iter().enumerate().find(|(_, r)| r.kind == ResKind::ImageTable).unwrap();
                 assert_eq!(resource.proven_extent, Some(32 * n));
-                assert!(stage.io().table_layouts[res].is_some());
+                let io = stage.io();
+                assert!(io.table_layouts[res].is_some());
+                let (_, backing, _) = stage.tr.plan.table_backings[0];
+                assert_eq!(io.buffer(backing).unwrap().0, GuestRange { base: TABLE, len: 32 * u64::from(n) });
                 if gpu {
                     let g = stage.gpu.iter().find(|g| g.res == res).unwrap();
                     assert!(g.table && stage.tr.spec.bindless);
@@ -3764,6 +3787,31 @@ mod tests {
 
     #[test]
     fn an_unbounded_draw_table_names_the_refusal_and_run_all_reads_no_entries() {
+        #[derive(Default)]
+        struct Census {
+            on: std::cell::Cell<bool>,
+            counts: std::cell::Cell<compute::TableExtentCounts>,
+        }
+        impl super::super::issue::seam::ImageStore for Census {
+            fn texture(&mut self, _io: &mut super::super::issue::seam::Io<'_>, _t: &[u32; 8], _write: bool) -> Result<super::super::issue::seam::Surface, &'static str> {
+                Err("image_unresolved")
+            }
+            fn color_target(&mut self, _io: &mut super::super::issue::seam::Io<'_>, _regs: &Regs, _slot: u32) -> Result<super::super::issue::seam::Surface, &'static str> {
+                Err("image_unresolved")
+            }
+            fn depth_target(&mut self, _io: &mut super::super::issue::seam::Io<'_>, _regs: &Regs) -> Result<super::super::issue::seam::Surface, &'static str> {
+                Err("image_unresolved")
+            }
+            fn sampler(&mut self, _s: &[u32; 4]) -> Result<ash::vk::Sampler, &'static str> { Err("sampler_unresolved") }
+            fn written(&self, _base: u64) -> Option<super::super::issue::seam::Surface> { None }
+            fn count_image_table_extents(&self) -> bool { self.on.get() }
+            fn note_image_table_extents(&self, counts: compute::TableExtentCounts) {
+                assert!(self.on.get());
+                let mut sum = self.counts.get();
+                sum.merge(counts);
+                self.counts.set(sum);
+            }
+        }
         let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let mem = Mem::new(true);
         let fragment = PROGRAM + 0x100;
@@ -3778,14 +3826,24 @@ mod tests {
         regs.sh[PS_USER_DATA as usize + 1] = (OTHER_TABLE >> 32) as u32;
         let registry = Arc::new(registered());
         let mut stages = lane(&registry);
-        let sm = StageMem { arena: &mem, images: &NoImages, sub: None, shaders: None };
+        let census = Census::default();
+        let sm = StageMem { arena: &mem, images: &census, sub: None, shaders: None };
         let refusal = stages.pixel_stage(&regs, &sm).err().expect("strict refusal");
         assert_eq!((refusal.name, refusal.addr), (cs_refusal::IMAGE_TABLE_EXTENT, Some(OTHER_TABLE)));
+        assert_eq!(census.counts.get(), Default::default());
+        census.on.set(true);
+        for _ in 0..2 {
+            assert_eq!(stages.pixel_stage(&regs, &sm).err().unwrap().name, cs_refusal::IMAGE_TABLE_EXTENT);
+        }
+        assert_eq!(census.counts.get().rows().last(), Some(("image_table_extent_refused", 2)));
+        census.on.set(false);
         stages.set_run_all(true);
         let stage = stages.pixel_stage(&regs, &sm).unwrap().unwrap();
         let res = stage.tr.plan.resources.iter().position(|r| r.kind == ResKind::ImageTable).unwrap();
         assert_eq!(stage.tr.plan.resources[res].proven_extent, None);
         assert!(matches!(&stage.resources[res], Resolved::ImageTable(entries) if entries.is_empty()));
+        let (_, backing, _) = stage.tr.plan.table_backings[0];
+        assert_eq!(stage.io().buffer(backing).unwrap().0.len, 0);
         assert!(stage.gpu.iter().all(|g| g.res != res));
         assert_eq!(stages.stand_ins(), [compute::empty_image_table(OTHER_TABLE)]);
     }

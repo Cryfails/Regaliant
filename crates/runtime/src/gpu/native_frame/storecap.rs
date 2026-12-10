@@ -23,7 +23,7 @@ use super::compute::GuestRange;
 
 /// The save hole kind whose pages the save holds versions of (`guest.rs`).
 const REWROTE_KIND: &str = "cpu_rewrote_between_reads";
-use super::census::{CapturedBlocks, CleanRegs, MirrorHost, STAGE_MEM, clean_copy, header_instance_slot, locate_header, map_frame_blocks};
+use super::census::{CleanRegs, MirrorHost, STAGE_MEM, clean_copy, header_instance_slot, locate_header, map_frame};
 use super::draw::{StageIo, inert};
 use super::stagedecode::{self, NativeStage, NativeStages, Refuse};
 use super::effects::{Host, LabelBook};
@@ -98,7 +98,6 @@ struct State {
     variants: Vec<(String, u64, u64, String)>,
     /// The native stage decode (no device), over the frame's mapped blocks (`STAGE_MEM`).
     stages: NativeStages,
-    arena: CapturedBlocks,
 }
 
 impl State {
@@ -144,7 +143,7 @@ impl State {
             }
             // The program and the descriptors of the dispatch's plan, decoded natively (`NativeStages::dispatch_stage`): the program
             // through the registration and the mapped blocks, the descriptors through `Guest`. The spec of the shape is the store's own.
-            let stage = self.stages.dispatch_stage(&clean.0, &super::draw::StageMem { arena: &self.arena, ..STAGE_MEM }).map_err(|e| format!("stage_cs: {}", self.named(e)))?;
+            let stage = self.stages.dispatch_stage(&clean.0, &STAGE_MEM).map_err(|e| format!("stage_cs: {}", self.named(e)))?;
             row.code_hash = Some(stage.code.hash);
             let words = stage.code.words.clone();
             let capture = match found {
@@ -267,7 +266,7 @@ impl State {
                 // draw asks for the same: `draw::instance_slot_for`).
                 slot = eh.and_then(|(h, _)| header_instance_slot(h).ok()).flatten();
             }
-            let vs: NativeStage = self.stages.vertex_stage(&clean.0, &super::draw::StageMem { arena: &self.arena, ..STAGE_MEM }, slot).map_err(|e| format!("stage_es: {}", self.named(e)))?;
+            let vs: NativeStage = self.stages.vertex_stage(&clean.0, &STAGE_MEM, slot).map_err(|e| format!("stage_es: {}", self.named(e)))?;
             if let Some(slot) = slot {
                 if vs.uses_user_word(u16::from(slot)) {
                     return Err("instance_word_on_cpu".into());
@@ -281,7 +280,7 @@ impl State {
                 if ph.is_some_and(|(_, kind)| kind != 1) {
                     return Err("ps_header_kind".into());
                 }
-                (self.stages.pixel_stage(&clean.0, &super::draw::StageMem { arena: &self.arena, ..STAGE_MEM }).map_err(|e| format!("stage_ps: {}", self.named(e)))?, ph)
+                (self.stages.pixel_stage(&clean.0, &STAGE_MEM).map_err(|e| format!("stage_ps: {}", self.named(e)))?, ph)
             };
             // A draw that writes nothing the native frame holds (HTILE decompress, resummarize) gets no record, as the
             // replay draws nothing for it.
@@ -300,7 +299,7 @@ impl State {
                 if slot.is_none() && other_slot.is_none() {
                     return Ok(());
                 }
-                let vs2: NativeStage = self.stages.vertex_stage(&clean.0, &super::draw::StageMem { arena: &self.arena, ..STAGE_MEM }, other_slot).map_err(|e| format!("stage_es: {}", self.named(e)))?;
+                let vs2: NativeStage = self.stages.vertex_stage(&clean.0, &STAGE_MEM, other_slot).map_err(|e| format!("stage_es: {}", self.named(e)))?;
                 if let Some(s) = other_slot {
                     if vs2.uses_user_word(u16::from(s)) {
                         return Err("instance_word_on_cpu".into());
@@ -485,9 +484,8 @@ pub fn run(save: &Arc<Save>, host: &Arc<FileHost>, frame: usize, dir: &Path, lax
     // in the form that layout gives it (`stagedecode::store_ring`).
     crate::gpu::native_pass::direct::store::tool::set_bindless_records(true);
     let seeds = save.regs(frame)?.ok_or("the save holds no registers for this frame (NFSAVE1): a store input needs regs-<i>.bin")?;
-    let mut arena = CapturedBlocks { gpu_hole_bases: super::issue::arena::gpu_hole_bases_of(&save.meta.holes[frame]), ..CapturedBlocks::default() };
-    let (blocks, bytes, problems) = map_frame_blocks(save, frame, Some(&mut arena.recorded))?;
-    let mut state = State { holes: save.meta.holes[frame].clone(), lax, arena, ..State::default() };
+    let (blocks, bytes, problems) = map_frame(save, frame)?;
+    let mut state = State { holes: save.meta.holes[frame].clone(), lax, ..State::default() };
     state.stages.capture_empty_image_tables();
     let shared = Arc::new(Mutex::new(state));
     let records = save.records(frame).map_err(|e| format!("trace: {e}"))?;

@@ -525,10 +525,6 @@ impl Arena for LiveArena {
         self.win.window(r)
     }
 
-    fn image_table_bytes(&self, base: u64) -> Option<u64> {
-        self.host.mapped_buffer_end(base)?.checked_sub(base)
-    }
-
     fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
         if out.len() as u64 != r.len {
             return Err("arena_read_length");
@@ -620,10 +616,6 @@ impl Arena for QueueArena<'_> {
 
     fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
         self.inner.read(r, out)
-    }
-
-    fn image_table_bytes(&self, base: u64) -> Option<u64> {
-        self.inner.image_table_bytes(base)
     }
 
     fn save_hole(&self, r: GuestRange) -> Option<&str> {
@@ -2526,6 +2518,7 @@ impl LiveShared {
 pub struct LockedImages {
     shared: Arc<LiveShared>,
     slot: usize,
+    table_extent_census: bool,
     /// The call fetched a surface (the store lists the ones it fetched for writing, `take_attempted`).
     fetched: bool,
     /// The call named a surface a refused or skipped writer would have written (the store lists it for the host's book).
@@ -2546,7 +2539,7 @@ pub struct LockedImages {
 
 impl LockedImages {
     pub fn new(shared: Arc<LiveShared>, slot: usize) -> LockedImages {
-        LockedImages { shared, slot, fetched: false, touched: false, attempts: Vec::new(), wrote: Vec::new(), cmd: Unrun::NO_CMD, armed: None }
+        LockedImages { shared, slot, table_extent_census: super::images::census_requested(), fetched: false, touched: false, attempts: Vec::new(), wrote: Vec::new(), cmd: Unrun::NO_CMD, armed: None }
     }
 
     /// Arms the store again, under the lock the caller holds, for the bind that follows: the cells this queue's dispatch is proven to overwrite whole.
@@ -2927,10 +2920,12 @@ impl ImageStore for LockedImages {
         self.shared.lock_images().0.note_float_module(handle)
     }
 
+    fn count_image_table_extents(&self) -> bool {
+        self.table_extent_census
+    }
+
     fn note_image_table_extents(&self, counts: super::compute::TableExtentCounts) {
-        if super::images::census_requested() {
-            self.shared.lock_images().0.note_image_table_extents(counts);
-        }
+        self.shared.lock_images().0.note_image_table_extents(counts);
     }
 
     fn note_arena_runs(&mut self, n: u32) {
@@ -3513,9 +3508,6 @@ impl Host for GuardHost {
     }
     fn mapped(&self, a: u64, len: u64) -> bool {
         self.inner.mapped(a, len)
-    }
-    fn mapped_buffer_end(&self, a: u64) -> Option<u64> {
-        self.inner.mapped_buffer_end(a)
     }
     fn display(&self, index: i32) -> Option<FlipInfo> {
         self.inner.display(index)

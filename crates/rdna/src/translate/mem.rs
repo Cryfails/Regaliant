@@ -1117,7 +1117,7 @@ pub fn smem(tr: &mut T, ins: &Inst) -> R<()> {
             // register alone (its table starts at the immediate offset).
             let pointer_table = tr.plan.table_loads.get(&ins.pc).is_some_and(|d| d.len() == 2);
             let x = match (pointer_table, dynamic) {
-                (true, Some(so)) => so,
+                (true, Some(so)) if !tr.plan.native_table_offsets || ins.smem_offset() >= 0 => so,
                 _ => off,
             };
             ok(tr.b.store(v, x, None, []))?;

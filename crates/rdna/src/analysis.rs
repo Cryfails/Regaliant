@@ -22,6 +22,8 @@ pub enum Ptr {
     User(u16),
     /// Pointer loaded from memory: dword pair at `offset` from another pointer.
     Mem(Box<Ptr>, u32),
+    /// Native pointer loaded by S_BUFFER_LOAD_DWORDX2. The V# is the source resource, and the two dwords are at this byte offset.
+    Buffer(Box<[Prov; 4]>, u32),
     /// Program-relative address (s_getpc_b64): byte offset from the
     /// program's first instruction, resolved with the address of the copy
     /// that runs (the title loads the same program at several addresses).
@@ -37,6 +39,7 @@ impl PartialEq for Ptr {
         match (self, other) {
             (Ptr::User(a), Ptr::User(b)) => a == b,
             (Ptr::Mem(pa, oa), Ptr::Mem(pb, ob)) => oa == ob && pa == pb,
+            (Ptr::Buffer(da, oa), Ptr::Buffer(db, ob)) => oa == ob && da == db,
             (Ptr::Pc(a), Ptr::Pc(b)) => a == b,
             _ => false,
         }
@@ -161,6 +164,11 @@ pub struct Plan {
     /// The 2D-array image instructions by pc: whether the code proves the slice operand is 0 in every lane that runs them,
     /// on every visit of the instruction (`mimg_slice_zero`).
     pub slice_zero: HashMap<u32, bool>,
+    /// Native pointer tables and the raw SMEM buffer that serves only that table's load.
+    /// Each row is (image-table resource, buffer resource, byte offset from buffer to table).
+    pub table_backings: Vec<(usize, usize, u32)>,
+    /// For pointer tables with a negative immediate, the native index is the full offset from the original base.
+    pub native_table_offsets: bool,
 }
 
 impl Plan {
@@ -360,7 +368,7 @@ fn global_access_extent(lm: &Lanes, ins: &Inst) -> Option<u32> {
 
 /// The interval of the SGPR a `v_readfirstlane_b32` writes: the values its source VGPR holds in the lanes that run it (`Lanes::first_lane_range`;
 /// an SGPR, M0 or constant source, a sub-dword select or a modifier is not followed).
-fn first_lane_range(st: &State, ins: &Inst) -> Option<(u32, u32)> {
+fn first_lane_range(st: &State, ins: &Inst) -> Option<(u32, u32, u8)> {
     let src = lanes::operand_code(ins, 0).filter(|&op| op >= crate::OP_VGPR0)?;
     if ins.enc == Enc::Vop3 && (ins.vop3_abs() != 0 || ins.vop3_neg() != 0 || ins.vop3_opsel() != 0) {
         return None;
@@ -534,7 +542,7 @@ pub fn analyze_seeded(code: &[Inst], user_sgprs: u16, user_base: u16, gpu_data_l
         p.number_chains();
         p
     };
-    let plan = run(code, user_sgprs, user_base, &HashSet::new(), seeds, None).0;
+    let plan = run(code, user_sgprs, user_base, &HashSet::new(), seeds, None, None).0;
     if !gpu_data_loads || plan.loads.is_empty() {
         return with_data(plan);
     }
@@ -543,11 +551,36 @@ pub fn analyze_seeded(code: &[Inst], user_sgprs: u16, user_base: u16, gpu_data_l
     if force.is_empty() {
         return with_data(plan);
     }
-    let p2 = run(code, user_sgprs, user_base, &force, seeds, None).0;
+    let p2 = run(code, user_sgprs, user_base, &force, seeds, None, None).0;
     if p2.errors.len() > plan.errors.len() {
         return with_data(plan);
     }
     with_data(p2)
+}
+
+/// Analysis for the native frame and its store. Tracks pointer loads through a V# and supplies the proven
+/// lane-read intervals to the image-table offset analysis. The old core keeps its existing plan.
+pub fn analyze_native(code: &[Inst], user_sgprs: u16, user_base: u16, seeds: &Seeds) -> Plan {
+    let mut lane_reads = HashMap::default();
+    let (mut plan, _) = run(code, user_sgprs, user_base, &HashSet::new(), seeds, None, Some(&mut lane_reads));
+    plan.native_table_offsets = true;
+    plan.load_data = data_only_loads(&plan);
+    table_extents(&mut plan);
+    table_proven_extents_with_lane_reads(&mut plan, code, &lane_reads);
+    for (table, res) in plan.resources.iter().enumerate().filter(|(_, r)| r.kind == ResKind::ImageTable && r.dwords.len() == 2) {
+        let Some(pc) = res.table else { continue };
+        let Some(&(backing, _)) = plan.inst_res.get(&pc) else { continue };
+        if plan.inst_res.iter().any(|(&other, &(r, _))| r == backing && pc != other) {
+            continue;
+        }
+        let [Prov::PtrLo(_, table_bias), _] = res.dwords.as_slice() else { continue };
+        let [Prov::PtrLo(_, buffer_bias), _] = plan.resources[backing].dwords.as_slice() else { continue };
+        if let Some(delta) = table_bias.checked_sub(*buffer_bias) {
+            plan.table_backings.push((table, backing, delta));
+        }
+    }
+    plan.number_chains();
+    plan
 }
 
 /// The refusal `fetched_bits` names for a program whose control flow the analysis does not follow (an indirect jump or call, or a
@@ -608,7 +641,7 @@ pub fn fetched_bits(code: &[Inst], user_sgprs: u16, user_base: u16, inst_res: &H
     if req.seeds.is_empty() {
         return Ok(out);
     }
-    let (_, got) = run(code, user_sgprs, user_base, &HashSet::new(), &Seeds::default(), Some(Rc::new(req)));
+    let (_, got) = run(code, user_sgprs, user_base, &HashSet::new(), &Seeds::default(), Some(Rc::new(req)), None);
     out.bits = got.bits;
     Ok(out)
 }
@@ -643,11 +676,15 @@ fn table_extents(plan: &mut Plan) {
 /// say what some path reads, never how far the run-time one reaches). None when the offset is not bounded: the caller
 /// names the refusal.
 fn table_proven_extents(plan: &mut Plan, code: &[Inst]) {
+    table_proven_extents_with_lane_reads(plan, code, &HashMap::default());
+}
+
+fn table_proven_extents_with_lane_reads(plan: &mut Plan, code: &[Inst], lane_reads: &HashMap<u32, (u32, u32, u8)>) {
     let pcs: Vec<u32> = plan.resources.iter().filter(|r| r.kind == ResKind::ImageTable && r.dwords.len() == 2).filter_map(|r| r.table).collect();
     if pcs.is_empty() {
         return;
     }
-    let bounds = crate::tableidx::offset_ranges(code, &pcs);
+    let bounds = crate::tableidx::offset_ranges_with_lane_reads(code, &pcs, lane_reads, plan.native_table_offsets);
     for r in plan.resources.iter_mut().filter(|r| r.kind == ResKind::ImageTable && r.dwords.len() == 2) {
         if let Some(&(hi, tz)) = r.table.and_then(|pc| bounds.get(&pc)) {
             if tz >= 5 {
@@ -672,10 +709,14 @@ pub(crate) fn table_proven_extents_for_test(code: &[Inst], res: Resource) -> Opt
 /// or descriptor goes through.
 fn data_only_loads(plan: &Plan) -> Vec<bool> {
     fn walk_ptr(p: &Ptr, refs: &mut Vec<(Ptr, u32)>) {
-        if let Ptr::Mem(inner, off) = p {
-            refs.push(((**inner).clone(), *off));
-            refs.push(((**inner).clone(), off + 4));
-            walk_ptr(inner, refs);
+        match p {
+            Ptr::Mem(inner, off) => {
+                refs.push(((**inner).clone(), *off));
+                refs.push(((**inner).clone(), off + 4));
+                walk_ptr(inner, refs);
+            }
+            Ptr::Buffer(vsharp, _) => vsharp.iter().for_each(|word| walk_prov(word, refs)),
+            _ => {}
         }
     }
     fn walk_prov(p: &Prov, refs: &mut Vec<(Ptr, u32)>) {
@@ -707,7 +748,8 @@ fn data_only_loads(plan: &Plan) -> Vec<bool> {
 
 /// The analysis proper; s_load instructions at the pcs in `force` are read
 /// at run time through a binding of their base (see `analyze_opts`).
-fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, seeds: &Seeds, taint: Option<Rc<lanes::TaintReq>>) -> (Plan, lanes::TaintOut) {
+fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, seeds: &Seeds, taint: Option<Rc<lanes::TaintReq>>, mut lane_reads: Option<&mut HashMap<u32, (u32, u32, u8)>>) -> (Plan, lanes::TaintOut) {
+    let native = lane_reads.is_some();
     let taint_run = taint.is_some();
     let mut init = State { s: vec![Prov::Unknown; 128], rng: vec![None; 128], scc: None, gates: Vec::new(), lanes: Vec::new(), lm: Lanes::new(lanes::relevant_vgprs(code), lanes::is_wave32(code), seeds, taint) };
     // The handle the final pass's sinks write to (every state clone shares it).
@@ -813,7 +855,7 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, see
         st.scc = None;
         st.gates.clear();
         for ins in &code[starts[b]..end(b)] {
-            step(&mut st, ins, &mut scratch, force, false);
+            step(&mut st, ins, &mut scratch, force, false, native);
         }
         scratch = Plan::default();
         // s_cbranch_execz taken, s_cbranch_execnz not taken: EXEC is zero.
@@ -921,7 +963,14 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, see
         st.gates.clear();
         st.lm.set_collect(true);
         for ins in &code[starts[b]..end(b)] {
-            step(&mut st, ins, &mut plan, force, true);
+            if let Some(reads) = &mut lane_reads {
+                if ins.base_name() == Some("v_readfirstlane_b32") {
+                    if let Some(range) = first_lane_range(&st, ins) {
+                        reads.insert(ins.pc, range);
+                    }
+                }
+            }
+            step(&mut st, ins, &mut plan, force, true, native);
         }
     }
     plan.blocks = plan
@@ -1058,7 +1107,7 @@ fn refine_edge(st: &mut State, cmp: &Inst, holds: bool) {
 }
 
 /// Transfer function of one instruction (records resources/loads in `plan`).
-fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>, last: bool) {
+fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>, last: bool, native: bool) {
     // The SCC: a scalar compare sets it, any other scalar ALU instruction but the moves and selects writes it. A vector
     // instruction can write VCC, EXEC or any SGPR pair, so no pair stays gated across one.
     match ins.enc {
@@ -1382,7 +1431,11 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>, last:
                             // entry of a table from the base plus the immediate
                             // offset, the offset register selecting it (32
                             // bytes per entry; `table_extents`).
-                            let at = bias.wrapping_add(ins.smem_offset() as u32);
+                            let imm = ins.smem_offset();
+                            // For a native load with a negative immediate, use the original base and
+                            // let the full offset select the entry. RDNA2 ISA §7.2.1 requires that sum
+                            // to be nonnegative. Folding the negative immediate into a u32 bias loses it.
+                            let at = if native && imm < 0 { bias } else { bias.wrapping_add(imm as u32) };
                             plan.table_loads.insert(ins.pc, vec![Prov::PtrLo(p.clone(), at), Prov::PtrHi(p, at)]);
                             for k in 0..n {
                                 st.set(d + k as u16, Prov::Table(ins.pc, k as u8));
@@ -1405,6 +1458,23 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>, last:
                 // time: a T# loaded this way is a table entry (ImageTable).
                 let dwords: Vec<Prov> = (0..4).map(|k| st.get(ins.smem_sbase() + k)).collect();
                 plan.table_loads.insert(ins.pc, dwords.clone());
+                // RDNA2 ISA §7.2.1: S_BUFFER_LOAD_DWORDX2 reads consecutive dwords from the V# with a
+                // nonnegative immediate and an unsigned SOFFSET. Keep the V# itself with the pair.
+                let pair = if native && n == 2 {
+                    let imm = u32::try_from(ins.smem_offset()).ok();
+                    let offset = match soff {
+                        crate::OP_NULL => imm,
+                        _ => match st.get(soff) {
+                            Prov::Const(so) => imm.and_then(|imm| imm.checked_add(so)),
+                            _ => None,
+                        },
+                    };
+                    offset.filter(|&offset| offset <= u32::MAX - 7)
+                        .filter(|_| dwords.iter().all(|p| !matches!(p, Prov::Unknown | Prov::Table(..))))
+                        .map(|offset| Ptr::Buffer(Box::new(dwords.clone().try_into().unwrap()), offset & !3))
+                } else {
+                    None
+                };
                 // What the load reaches from the V#'s base: the immediate offset plus SOFFSET (null is 0, else the interval the scalar side
                 // proved) plus the dwords read (RDNA2 ISA, SMEM: `ADDR = SBASE + OFFSET + SOFFSET`; the unsigned SOFFSET and the signed
                 // OFFSET as for `s_load` above).
@@ -1412,8 +1482,13 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>, last:
                 let proven = range.and_then(|r| access_extent(r, i64::from(ins.smem_offset()), i64::from(4 * n)));
                 let r = plan.resource(Resource { kind: ResKind::Buffer, dwords, written: false, read: true, formatted: false, atomic: false, table: None, extent: None, proven_extent: if last { proven } else { None }, proven_index: 0, proven_voffset: 0, proven_soffset: 0, scalar: true });
                 plan.inst_res.insert(ins.pc, (r, None));
-                for k in 0..n {
-                    st.set(d + k as u16, Prov::Table(ins.pc, k as u8));
+                if let Some(ptr) = pair {
+                    st.set(d, Prov::PtrLo(ptr.clone(), 0));
+                    st.set(d + 1, Prov::PtrHi(ptr, 0));
+                } else {
+                    for k in 0..n {
+                        st.set(d + k as u16, Prov::Table(ins.pc, k as u8));
+                    }
                 }
             } else {
                 for k in 0..n {
@@ -1457,7 +1532,7 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>, last:
         Enc::Vop1 if name == "v_readfirstlane_b32" => {
             let range = first_lane_range(st, ins);
             st.set(ins.vdst(), Prov::Unknown);
-            if let Some((lo, hi)) = range {
+            if let Some((lo, hi, _)) = range {
                 st.set_range(ins.vdst(), lo, hi);
             }
         }
@@ -1480,7 +1555,7 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>, last:
             } else if matches!(name, "v_readfirstlane_b32" | "v_readlane_b32") {
                 let range = if name == "v_readfirstlane_b32" { first_lane_range(st, ins) } else { None };
                 st.set(ins.vdst(), Prov::Unknown);
-                if let Some((lo, hi)) = range {
+                if let Some((lo, hi, _)) = range {
                     st.set_range(ins.vdst(), lo, hi);
                 }
             }

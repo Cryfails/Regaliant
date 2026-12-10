@@ -540,9 +540,13 @@ impl StageIo {
     /// A prepared stage as the lane takes it: the program, its translation, the descriptors it read and the SGPR data.
     pub fn build(insts: &[rdna::Inst], tr: &Translated, code_hash: u64, resources: Vec<Resolved>, reads: Vec<(u64, u64)>, sgpr_data: Vec<u32>, writes_memory: bool) -> StageIo {
         let d = tr.derived();
-        // The native range covers every access the shader analysis can prove.
+        // Stage decode has already proved the range of a raw SMEM binding that serves
+        // only a pointer table. Other globals use the analysis of all their accesses.
         let resources: Vec<Resolved> = resources.into_iter().enumerate().map(|(i, r)| match (r, tr.plan.resources.get(i)) {
-            (Resolved::Global(base, _), Some(res)) if res.kind == rdna::analysis::ResKind::Global => Resolved::Global(base, res.proven_extent.map(u64::from)),
+            (Resolved::Global(base, _), Some(res)) if res.kind == rdna::analysis::ResKind::Global
+                && !tr.plan.table_backings.iter().any(|&(_, backing, _)| backing == i) => {
+                    Resolved::Global(base, res.proven_extent.map(u64::from))
+                }
             (r, _) => r,
         }).collect();
         let mut compare_pairs = Vec::new();

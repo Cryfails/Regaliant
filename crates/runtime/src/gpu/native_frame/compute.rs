@@ -984,6 +984,7 @@ fn probe_ptr_text(guest: &Guest<'_>, p: &rdna::analysis::Ptr, user: &[u32], code
             Err(_) => format!("qword at [{} + {off:#x}] (the pointer is not readable now)", probe_ptr_text(guest, inner, user, code_base, depth + 1)),
         },
         Ptr::Pc(o) => format!("program code + {o:#x} = {:#x}", code_base + *o),
+        Ptr::Buffer(_, off) => format!("pointer loaded through V# at +{off:#x}"),
     }
 }
 
@@ -1980,7 +1981,7 @@ pub(super) enum TableRead {
 #[derive(Clone, Copy)]
 enum TableProof {
     Descriptor,
-    Arena,
+    Resource,
     Shader,
 }
 
@@ -1991,7 +1992,7 @@ pub struct TableExtentCounts([u64; 4]);
 impl TableExtentCounts {
     const NAMES: [&'static str; 4] = [
         "image_table_extent_descriptor",
-        "image_table_extent_arena",
+        "image_table_extent_resource",
         "image_table_extent_shader",
         "image_table_extent_refused",
     ];
@@ -2027,37 +2028,34 @@ pub(super) struct TableSource {
     pub(super) entries: u64,
 }
 
-/// The bytes an image table through V# `v` holds. A V# that checks its range says them (`Vsharp::byte_size`); one that does not
-/// (OOB_SELECT 1 and 2, RDNA2 ISA 8.1, Table 35) states `NumRecords`, and the table is read over the bytes it states: an entry past them
-/// is the null slot, and a lane that selects it names itself to the refusal ring (`image_table_entry`), so no entry past the stated
-/// bytes is guessed.
-pub(super) fn table_vsharp_bytes(v: &Vsharp) -> Option<u64> {
-    if v.unchecked() { Some(v.extent()) } else { v.byte_size() }
+/// Match the raw SMEM binding that serves only this table. Its prefix holds the instruction's
+/// displacement up to the table, and the remainder is the same extent used for the descriptors.
+pub(super) fn table_backing(plan: &rdna::analysis::Plan, res: usize, entries: u64) -> Option<(usize, u64)> {
+    let &(_, backing, bias) = plan.table_backings.iter().find(|row| row.0 == res)?;
+    Some((backing, if entries == 0 { 0 } else { u64::from(bias) + 32 * entries }))
 }
 
-/// The entries of the image table resource `res`: T#s of 32 bytes from the table's base, as many as `table_entries` proves (a
-/// V#'s range check, or the length the analysis proved for a pointer; at most `tr::IMAGE_TABLE_MAX`, the most a command's block holds; a table whose length is not proven is refused by the name `table_entries` gives, never cut at a guess). The count
-/// does not depend on the contents, so a table a shader wrote is resolved over the same count. An entry is usable when its
-/// words read, it has a base and a format the device has (the old table's, or the native map's where the device offers it: `vkformat::resolve`), a dimension, and the dimension of the first usable entry. A word the
-/// save does not prove refuses the dispatch (as every descriptor word does); any other unreadable word is an unusable entry,
-/// with its own name in the second part (`strict`: every word error refuses, as a draw's stage decode does). A V# a shader wrote has no range the CPU can check: `image_table_unchecked`.
+/// The number of complete T#s comes from the V# the load uses, the buffer that supplied a pointer
+/// into itself, or the shader's proven reach. The same count serves CPU tables and device resolution.
 pub(super) fn table_source(
-    guest: &Guest<'_>, res: &rdna::analysis::Resource, user: &[u32], code_base: u64, counts: &mut TableExtentCounts,
+    guest: &Guest<'_>, res: &rdna::analysis::Resource, user: &[u32], code_base: u64, counts: Option<&mut TableExtentCounts>,
 ) -> Result<TableSource, Why> {
     let result = prove_table_source(guest, res, user, code_base);
-    counts.note(&result);
+    if let Some(counts) = counts {
+        counts.note(&result);
+    }
     result
 }
 
 fn prove_table_source(guest: &Guest<'_>, res: &rdna::analysis::Resource, user: &[u32], code_base: u64) -> Result<TableSource, Why> {
     let ptr_form = res.dwords.len() == 2;
     let lax_before = guest.lax.map(|l| l.borrow().len());
-    let (addr, bias, descriptor_bytes) = if ptr_form {
-        let (addr, bias) = guest.pair_addr(&res.dwords, user, code_base)?;
-        (addr, u64::from(bias), None)
-    } else {
-        let mut w = [0u32; 8];
-        for (k, p) in res.dwords.iter().take(8).enumerate() {
+    let (addr, bias, resource) = if ptr_form {
+        let (addr, bias, range) = guest.table_pointer(&res.dwords, user, code_base)?;
+        (addr, u64::from(bias), range)
+    } else if res.dwords.len() == 4 {
+        let mut w = [0u32; 4];
+        for (k, p) in res.dwords.iter().take(4).enumerate() {
             match guest.chain_prov(p, user, code_base)? {
                 Val::Known(v) => w[k] = v,
                 Val::Gpu(c) => {
@@ -2066,11 +2064,14 @@ fn prove_table_source(guest: &Guest<'_>, res: &rdna::analysis::Resource, user: &
                 }
             }
         }
-        let v = Vsharp::decode(&w);
-        (Addr::Known(v.base), 0, table_vsharp_bytes(&v))
+        let range = super::guest::scalar_vsharp_range(&Vsharp::decode(&w))?;
+        (Addr::Known(range.base), 0, Some(range))
+    } else {
+        return Err(Why::new(refusal::IMAGE_TABLE_EXTENT));
     };
     let base = match &addr {
-        Addr::Known(a) => *a + bias,
+        Addr::Known(a) => a.checked_add(bias).filter(|&base| base < 1 << 48).map(|base| base & !3)
+            .ok_or_else(|| Why::at(refusal::IMAGE_TABLE_EXTENT, *a))?,
         Addr::Gpu(c) => c.base,
     };
     if res.written {
@@ -2080,29 +2081,21 @@ fn prove_table_source(guest: &Guest<'_>, res: &rdna::analysis::Resource, user: &
     if lax_before != guest.lax.map(|l| l.borrow().len()) {
         return Err(Why::at(refusal::IMAGE_TABLE_EXTENT, base));
     }
-    // RDNA2 ISA §8.1.8 describes the V# record count and stride. A scalar pointer
-    // (S_LOAD_DWORDX8, §12.6) carries an address and no count.
-    let (bytes, proof) = if let Some(bytes) = descriptor_bytes {
-        (bytes, TableProof::Descriptor)
+    let shader = res.proven_extent.map(u64::from);
+    let (bytes, proof) = if !ptr_form {
+        (resource.expect("the table's V# was read above").len, TableProof::Descriptor)
+    } else if let Some(remaining) = resource.filter(|_| matches!(addr, Addr::Known(_)))
+        .and_then(|r| base.checked_sub(r.base).filter(|&offset| offset < r.len).map(|offset| r.len - offset))
+    {
+        // The pointer and its bias are inside the same V# that supplied the pointer. If the shader
+        // proves fewer entries are reachable, those are all the entries we need to bind.
+        (shader.map_or(remaining, |reach| reach.min(remaining)), TableProof::Resource)
     } else {
-        let arena = if matches!(addr, Addr::Known(_)) {
-            guest.arena.image_table_bytes(base).map(|bytes| {
-                // In a save the arena can hold stale bytes from a GPU image at the next base.
-                guest.arena.gpu_image_from(base).map_or(bytes, |end| bytes.min(end - base))
-            })
-        } else {
-            None
-        };
-        // An arena record bounds the readable bytes, not the shader's reach. A tighter
-        // shader bound avoids reading and binding any records this load cannot select.
-        let shader = res.proven_extent.map(u64::from);
-        match (arena, shader) {
-            (Some(limit), Some(reach)) if reach < limit => (reach, TableProof::Shader),
-            (Some(limit), _) => (limit, TableProof::Arena),
-            (None, Some(reach)) => (reach, TableProof::Shader),
-            (None, None) => return Err(Why::at(refusal::IMAGE_TABLE_EXTENT, base)),
-        }
+        (shader.ok_or_else(|| Why::at(refusal::IMAGE_TABLE_EXTENT, base))?, TableProof::Shader)
     };
+    if matches!(addr, Addr::Known(_)) && base + bytes > 1 << 48 {
+        return Err(Why::at(refusal::IMAGE_TABLE_EXTENT, base));
+    }
     let entries = table_entries(ptr_form, false, Some(bytes)).map_err(|name| Why::at(name, base))?;
     Ok(TableSource { addr, bias, proof, base, entries })
 }
@@ -2113,7 +2106,7 @@ pub(super) fn read_table(guest: &Guest<'_>, source: TableSource, strict: bool) -
     super::bindless::table_gate(n).map_err(|name| Why::at(name, base))?;
     let on_device = match &addr {
         Addr::Gpu(_) => true,
-        Addr::Known(a) => guest.gpu_written(*a + bias, 32 * n),
+        Addr::Known(_) => guest.gpu_written(base, 32 * n),
     };
     if on_device {
         let mut entries = Vec::with_capacity(n as usize);
@@ -2122,7 +2115,7 @@ pub(super) fn read_table(guest: &Guest<'_>, source: TableSource, strict: bool) -
             for j in 0..8u64 {
                 let off = bias + 32 * k + 4 * j;
                 words.push(match &addr {
-                    Addr::Known(a) => guest.word_src(*a + off)?,
+                    Addr::Known(_) => guest.word_src(base + 32 * k + 4 * j)?,
                     Addr::Gpu(c) => {
                         if c.ops.len() >= rdna::kernels::RESOLVE_MAX_OPS {
                             return Err(Why::at(super::resolve::refusal::REFUSED, c.base));
@@ -2137,13 +2130,11 @@ pub(super) fn read_table(guest: &Guest<'_>, source: TableSource, strict: bool) -
         }
         return Ok(TableRead::Device(entries));
     }
-    let Addr::Known(tbase) = addr else { unreachable!("a chain is on the device") };
-    let tbase = tbase + bias;
     let mut entries = Vec::with_capacity(n as usize);
     let mut unread = Vec::new();
     let mut first: Option<ImageDim> = None;
     for k in 0..n {
-        let a = tbase + 32 * k;
+        let a = base + 32 * k;
         let mut d = [0u32; 8];
         let mut why: Option<&'static str> = None;
         for (j, dw) in d.iter_mut().enumerate() {
@@ -2549,7 +2540,7 @@ impl SeamCompute {
                 continue;
             }
             let insts = rdna::decode_native_program(&words[..n]).map_err(|_| refusal::PGM_UNDECODABLE)?;
-            let plan = rdna::analysis::analyze_seeded(&insts, user_sgprs as u16, 0, false, &seeds);
+            let plan = rdna::analysis::analyze_native(&insts, user_sgprs as u16, 0, &seeds);
             if !plan.errors.is_empty() {
                 return Err(refusal::PLAN_ERRORS);
             }
@@ -2746,7 +2737,7 @@ impl SeamCompute {
                 Err(refusal::STORE_SPEC_AMBIGUOUS) => {
                     // A descriptor a shader of the frame wrote has no spec here (`None`): it is checked on the device against the stored one.
                     let (specs, addresses) = self.dispatch_specs(cx.io.arena, cx.unrun.book(), at, regs, program).map_err(|e| {
-                        if e.verdict == refusal::IMAGE_TABLE_EXTENT {
+                        if e.verdict == refusal::IMAGE_TABLE_EXTENT && cx.images.count_image_table_extents() {
                             cx.images.note_image_table_extents(TableExtentCounts([0, 0, 0, 1]));
                         }
                         e
@@ -2934,22 +2925,31 @@ impl SeamCompute {
         // Prove all table bounds before placing its bindings or recording the dispatch.
         let mut table_sources = Vec::new();
         let mut empty_tables = Vec::new();
+        let mut table_backings = Vec::new();
         if has_table {
-            let mut counts = TableExtentCounts::default();
+            let mut counts = cx.images.count_image_table_extents().then(TableExtentCounts::default);
             for (i, res) in plan.resources.iter().enumerate().filter(|(_, r)| r.kind == ResKind::ImageTable) {
-                match table_source(&guest, res, &user, code_base, &mut counts) {
-                    Ok(source) => table_sources.push(Some(source)),
+                match table_source(&guest, res, &user, code_base, counts.as_mut()) {
+                    Ok(source) => {
+                        table_backings.extend(table_backing(plan, i, source.entries));
+                        table_sources.push(Some(source));
+                    }
                     Err(e) if run_all && e.verdict == refusal::IMAGE_TABLE_EXTENT => {
                         table_sources.push(None);
                         empty_tables.push((i, empty_image_table(e.addr.unwrap_or(at.packet))));
+                        table_backings.extend(table_backing(plan, i, 0));
                     }
                     Err(e) => {
-                        cx.images.note_image_table_extents(counts);
+                        if let Some(counts) = counts {
+                            cx.images.note_image_table_extents(counts);
+                        }
                         return Err(e);
                     }
                 }
             }
-            cx.images.note_image_table_extents(counts);
+            if let Some(counts) = counts {
+                cx.images.note_image_table_extents(counts);
+            }
             if !bindless || cx.ring == 0 {
                 return Err(Why::new(if bindless { refusal::RING_UNAVAILABLE } else { refusal::IMAGE_TABLE }));
             }
@@ -3049,7 +3049,8 @@ impl SeamCompute {
             let mut w = [0u32; 8];
             let mut gpu_words: Vec<Src> = Vec::new();
             let mut any_gpu = false;
-            if res.kind != ResKind::ImageTable {
+            let table_bytes = (res.kind == ResKind::Global).then(|| table_backings.iter().find(|&&(r, _)| r == i).map(|&(_, bytes)| bytes)).flatten();
+            if res.kind != ResKind::ImageTable && table_bytes != Some(0) {
                 for (k, p) in res.dwords.iter().take(8).enumerate() {
                     let v = guest.chain_prov(p, &user, code_base)?;
                     if let Val::Known(x) = v {
@@ -3160,7 +3161,12 @@ impl SeamCompute {
                         };
                         (v.base, size, v.stride, v.index_limit())
                     } else {
-                        (super::guest::pointer_address(w[0] as u64 | (w[1] as u64) << 32)?, global_extent(res), 0, u32::MAX)
+                        let base = super::guest::pointer_address(w[0] as u64 | (w[1] as u64) << 32)?;
+                        if let Some(bytes) = table_bytes {
+                            (base & !3, Some(bytes), 0, u32::MAX)
+                        } else {
+                            (base, global_extent(res), 0, u32::MAX)
+                        }
                     };
                     // A global pointer the analysis does not bound is read and written by address (`Spec::addresses`): the program is
                     // translated to append `global_out_of_extent` to the refusal ring for a lane whose offset leaves the arena run bound

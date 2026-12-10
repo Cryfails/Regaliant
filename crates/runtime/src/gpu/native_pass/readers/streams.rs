@@ -1797,11 +1797,8 @@ fn render_rows(out: &mut String, label: &str) {
 /// The statics (switch, tag, row generation, counters) are shared by the tests that arm them, here and in the
 /// bindings group.
 #[cfg(test)]
-static TEST_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-#[cfg(test)]
-pub(super) fn serial() -> std::sync::MutexGuard<'static, ()> {
-    TEST_SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+pub(super) fn serial() -> crate::mem::test_state::GroupGuard {
+    crate::mem::test_state::STREAMS.lock()
 }
 
 /// The production record of a producer, for the tests of the row hook.

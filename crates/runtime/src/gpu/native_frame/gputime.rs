@@ -355,6 +355,7 @@ pub fn row() -> String {
         " gpu_batches_not_timed={} gpu_batches_unpaired={} gpu_batches_late={} gpu_flips_incomplete={}",
         t.totals.not_timed, t.totals.unpaired, t.totals.late, t.totals.incomplete
     ));
+    s.push_str(&super::gamestamp::row());
     s
 }
 

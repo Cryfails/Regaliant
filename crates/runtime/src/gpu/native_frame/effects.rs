@@ -164,6 +164,12 @@ pub trait LiveCp: Send + Sync {
     fn copy(&self, dst: u64, src: u64, bytes: u64) -> Result<(), &'static str>;
     /// A fill of guest memory with `value` in the stream (DMA_DATA). Err: not recorded (named).
     fn fill(&self, dst: u64, value: u32, bytes: u64) -> Result<(), &'static str>;
+    /// A game GPU stamp in the stream at this place (`gamestamp`): a device timestamp after all earlier work (`top` false: RELEASE_MEM
+    /// data_sel 3) or when the command processor reaches it (`top` true: COPY_DATA source 9). The booking for `Effect::Stamp`, or the
+    /// refusal (named; the word is not written). None by default: no device stream measures it.
+    fn stamp(&self, _top: bool) -> Result<u64, &'static str> {
+        Err(super::gamestamp::name::NOT_MEASURED)
+    }
     /// The queue's FLIP packet is about to close its batch (L4): the display buffer `info` names is copied into the present ring in this
     /// batch. The ticket names the image the sink's present shows; None: no picture of this flip (named and counted by the live present).
     fn before_flip(&self, _info: &FlipInfo) -> Option<super::livepresent::Ticket> {
@@ -789,7 +795,8 @@ impl Reader {
             }
         }
         if src == 9 {
-            self.skips.note(name::GPU_CLOCK_UNIT_UNPROVEN);
+            self.copy_data_stamp(dst, dst_a, wide);
+            return;
         }
         let value = match src {
             0 => self.regs.by_addr(src_v as u32) as u64,
@@ -804,7 +811,6 @@ impl Reader {
                 }
             }
             5 => src_v,
-            9 => self.host.clock(),
             _ => 0,
         };
         match dst {
@@ -980,15 +986,12 @@ impl Reader {
         if data_sel > 4 {
             self.skips.note(name::RELEASE_MEM_GDS_DATA);
         }
-        // PAL `ME_RELEASE_MEM_data_sel_enum`: 3 send_gpu_clock_counter (the engine's one counter, `Host::clock`), 4 send_system_clock_counter: no
-        // source separates its value or unit from 3, so it writes nothing. `int_sel`: 4 unconditionally_send_int_ctxid is an interrupt like 1 and 2;
+        // PAL `ME_RELEASE_MEM_data_sel_enum`: 3 send_gpu_clock_counter (a device timestamp in the batch's command buffer, `gamestamp`), 4
+        // send_system_clock_counter: no source separates its value or unit from 3, so it writes nothing. `int_sel`: 4 unconditionally_send_int_ctxid is an interrupt like 1 and 2;
         // 5 and 6 send it on a compare of the word against cmp_data and 7 is undefined: the interrupt is not sent. `dst_sel` (bits 17:16): 0
         // memory_controller and 1 tc_l2 write the memory; 2 and 3 are GFX11 queue write pointer forms.
         if data_sel == 4 {
             self.skips.note(name::RELEASE_MEM_SYSTEM_CLOCK);
-        } else if data_sel == 3 {
-            // The stamp is written (at the completion of the batch), the unit of the count is not defined by any source: named once per stamp.
-            self.skips.note(name::GPU_CLOCK_UNIT_UNPROVEN);
         }
         let int_sel_ok = !matches!(int_sel, 5..=7);
         if !int_sel_ok {
@@ -1019,8 +1022,12 @@ impl Reader {
                         self.counts.labels += 1;
                     }
                     _ => {
-                        effects.push(Effect::Stamp { addr: a });
+                        // The device's timestamp at this place, written to the word when the batch is done (`gamestamp`).
                         self.counts.timestamps += 1;
+                        match self.live.as_ref().map_or(Err(super::gamestamp::name::NOT_MEASURED), |l| l.stamp(false)) {
+                            Ok(at) => effects.push(Effect::Stamp { addr: a, at, wide: true }),
+                            Err(n) => self.skips.note(n),
+                        }
                     }
                 }
             }
@@ -1057,10 +1064,9 @@ impl Reader {
                     self.counts.labels += 1;
                     self.book.note(a);
                 }
-                // 3 and 4: the title's GPU timestamps, the GPU clock.
+                // 3: the title's GPU timestamp: no device stream measures it here, named, not written.
                 _ => {
-                    let t = self.host.clock();
-                    self.host.wr64(a, t);
+                    self.skips.note(super::gamestamp::name::NOT_MEASURED);
                     self.counts.timestamps += 1;
                 }
             }

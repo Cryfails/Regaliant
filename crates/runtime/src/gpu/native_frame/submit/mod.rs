@@ -177,8 +177,9 @@ pub enum Effect {
     Words { words: Vec<(u64, u32)>, label: Option<(u64, u64, bool)>, gpu: bool },
     /// RELEASE_MEM data_sel 1 or 2: a 32 or 64-bit label.
     Label { addr: u64, value: u64, wide: bool },
-    /// RELEASE_MEM data_sel 3 or 4: the GPU clock, written at completion.
-    Stamp { addr: u64 },
+    /// RELEASE_MEM data_sel 3 or COPY_DATA source 9: the device timestamp the batch's command buffer wrote at the packet's place (`at`, the
+    /// `gamestamp` booking), in the game's unit, written at completion: 64 bits, or the low 32 when not `wide`. Not written when unavailable.
+    Stamp { addr: u64, at: u64, wide: bool },
     /// RELEASE_MEM end-of-pipe interrupt (after the write).
     Eop { ctx: u32 },
     /// A FLIP packet's video-out ticket (`Host::flip_reserved`): the flip is shown and reported to the title when the batch holding this effect is
@@ -196,7 +197,7 @@ impl Effect {
         match self {
             Effect::Words { words, .. } => words.iter().any(|&(addr, _)| overlaps(addr, 4)),
             Effect::Label { addr, wide, .. } => overlaps(*addr, if *wide { 8 } else { 4 }),
-            Effect::Stamp { addr } => overlaps(*addr, 8),
+            Effect::Stamp { addr, wide, .. } => overlaps(*addr, if *wide { 8 } else { 4 }),
             Effect::Eop { .. } | Effect::FlipReady { .. } => false,
         }
     }
@@ -1221,9 +1222,16 @@ impl Spine {
                 acc.label_writes += 1;
                 late(acc);
             }
-            Effect::Stamp { addr } => {
-                self.host.wr64(*addr, self.host.clock());
-                acc.timestamps += 1;
+            Effect::Stamp { addr, at, wide } => {
+                // (A stamp not available is counted by `gamestamp` and not written.)
+                if let Ok(v) = super::gamestamp::value(*at) {
+                    if *wide {
+                        self.host.wr64(*addr, v);
+                    } else {
+                        self.host.wr32(*addr, v as u32);
+                    }
+                    acc.timestamps += 1;
+                }
                 late(acc);
             }
             Effect::Eop { ctx } => {

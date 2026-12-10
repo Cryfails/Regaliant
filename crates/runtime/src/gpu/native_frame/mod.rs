@@ -40,6 +40,7 @@ pub mod fillproof;
 mod guest;
 pub mod imagelife;
 pub mod flipstats;
+pub mod gamestamp;
 pub mod gputime;
 pub mod lockstat;
 pub mod images;

@@ -639,13 +639,11 @@ pub(crate) fn lower_with(capture: &ComputeCapture, wave64: bool, resources: Opti
     // a program with more (an image table is 64 sampled images, a per-mip storage image 16 views) takes an ordinary
     // descriptor set, which the dispatch allocates and writes (`VkGpu::dispatch`).
     // The switch is the device's offer (`setpool::push_switch`: VK_KHR_push_descriptor with its 32 descriptors); a device that does not offer it
-    // takes the ordinary set layout for every program, and a bindless program, whose own set is a push set (`layout::native_layout`), is
-    // refused by name.
+    // takes the ordinary set layout for every program. A bindless program has no descriptor of its own (`layout::descriptor_total` is 0, its
+    // layout is the table's set and the push constant range), so it is the same program on every device; where the device lacks the descriptor
+    // indexing the table needs, the dispatch is refused by the table's name (`bindless::UNAVAILABLE`).
     let switch = crate::gpu::native_frame::setpool::push_switch();
-    if spec.bindless && !switch {
-        return Err(Refusal::new(crate::gpu::native_frame::setpool::BINDLESS_NEEDS_PUSH_DESCRIPTORS));
-    }
-    let push = crate::gpu::native_frame::setpool::push_choice(switch, super::layout::descriptor_total(&translated.out, spec.bindless));
+    let push = crate::gpu::native_frame::setpool::push_program(switch, spec.bindless, super::layout::descriptor_total(&translated.out, spec.bindless));
     let (flags, sgpr_pc, bindings) = super::layout::compute_layout(&translated, push);
     let watchdog = translated.out.bindings.iter().find(|b| b.kind == BindingKind::Watchdog).map(|b| b.binding);
     // The recipe describes the game's inputs: the watchdog's slot is left out of the layout it is checked against.

@@ -39,9 +39,9 @@ pub fn push_layout(total: u32) -> bool {
 // offer; off, every program takes an ordinary set layout.
 #[path = "push_mode.rs"]
 mod push_mode;
-pub use push_mode::{push_capacity, push_offered, push_switch};
+pub use push_mode::{device_extension, push_capacity, push_offered, push_switch};
 #[allow(unused_imports)]
-pub(crate) use push_mode::{push_capacity_with, push_switch_of, BINDLESS_NEEDS_PUSH_DESCRIPTORS, PUSH_EXTENSION};
+pub(crate) use push_mode::{push_capacity_with, push_program, push_switch_of, PUSH_EXTENSION};
 
 /// The layout choice of one program: the switch (`push_switch`) and the one rule. The graphics store (`stagedecode::push_fits`) and the compute
 /// store (`direct::store::compute::lower_with`) both ask it, so a total has one answer in both and on every device.

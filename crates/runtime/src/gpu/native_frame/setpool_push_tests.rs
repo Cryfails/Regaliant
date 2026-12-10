@@ -19,8 +19,8 @@ fn the_choice_is_the_switch_and_the_rule_at_every_total() {
 }
 
 /// Made-up device reports of 0, 8, 32 and 256 push descriptors with the extension named: the layout answer of the stores is the same on
-/// all four (the rule reads no limit above 32; a stored layout is the layout on every device), and the two reports below the guarantee are stopped by name before
-/// any layout is used. Must change nothing: a total of 12 stays a push layout on all four reports, the switch on.
+/// all four (the rule reads no limit above 32; a stored layout is the layout on every device), and the two reports below the guarantee are not stopped (they offer no
+/// push layout, `push_offered`, and take the set layout). Must change nothing: a total of 12 stays a push layout on all four reports, the switch on.
 #[test]
 fn the_layout_answer_is_the_same_on_every_made_up_report_and_12_stays_push() {
     let totals = [0u32, 1, 12, 31, 32, 33, 36, 64, 256];
@@ -31,7 +31,8 @@ fn the_layout_answer_is_the_same_on_every_made_up_report_and_12_stays_push() {
         r.limits.max_push_descriptors = max;
         let offer = Offer::from_report(r);
         assert_eq!(offer.push_descriptors_below_guarantee(), stopped, "{max}");
-        assert_eq!(offer.lacks(), if stopped { vec!["maxPushDescriptors of 32"] } else { Vec::<&str>::new() }, "{max}");
+        assert_eq!(offer.lacks(), Vec::<&str>::new(), "{max}");
+        assert_eq!(push_offered(&offer.report), !stopped, "{max}");
         let a = answers(&offer);
         assert!(a[2], "a total of 12 is a push layout on a report of {max}");
         assert_eq!(a, totals.map(|t| t <= 32), "{max}");

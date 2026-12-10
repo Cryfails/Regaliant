@@ -584,8 +584,9 @@ impl Offer {
     }
 
     /// Whether the device reports fewer `maxPushDescriptors` than the 32 the limits table of VK_KHR_push_descriptor makes its minimum
-    /// (`native_frame::setpool::PUSH_DESCRIPTORS_GUARANTEED`): a report the specification does not allow. The store's push layout
-    /// holds at most that many descriptors on every device, so no device value enters the layout decision itself.
+    /// (`native_frame::setpool::PUSH_DESCRIPTORS_GUARANTEED`): a report the specification does not allow. Such a report offers no push
+    /// layout (`native_frame::setpool::push_offered`): the device is created without the extension and takes the set layout. The
+    /// store's push layout holds at most that many descriptors on every device, so no device value enters the layout decision itself.
     pub fn push_descriptors_below_guarantee(&self) -> bool {
         self.report.limits.max_push_descriptors < crate::gpu::native_frame::setpool::PUSH_DESCRIPTORS_GUARANTEED
     }
@@ -615,10 +616,9 @@ impl Offer {
         }
         for (name, ok) in [
             ("VK_KHR_swapchain", has_ext(r, "VK_KHR_swapchain")),
-            ("VK_KHR_push_descriptor", has_ext(r, "VK_KHR_push_descriptor")),
-            // The push layout the store gives a program of at most 32 descriptors relies on the extension's minimum
-            // (`native_frame::setpool::push_layout`); a device that reports less than its own limits table allows is a stop.
-            ("maxPushDescriptors of 32", !has_ext(r, "VK_KHR_push_descriptor") || !self.push_descriptors_below_guarantee()),
+            // VK_KHR_push_descriptor is no stop: it is an offered-if-present extension (`native_frame::setpool::push_offered`, a mode
+            // of the device's offer). A device without it, or reporting fewer `maxPushDescriptors` than the extension's own limits
+            // table allows, is created without it and every program takes an ordinary set layout.
             ("timelineSemaphore", f.timeline_semaphore),
             ("scalarBlockLayout", f.scalar_block_layout),
             ("shaderInt8", f.shader_int8),

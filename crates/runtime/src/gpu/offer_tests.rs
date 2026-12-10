@@ -130,7 +130,7 @@ fn offers_everything_lacks_nothing() {
 fn offers_nothing_names_every_stop() {
     let o = offer(Report::nothing());
     let lacks = o.lacks();
-    for name in ["Vulkan 1.3", "VK_KHR_swapchain", "VK_KHR_push_descriptor", "timelineSemaphore", "scalarBlockLayout", "shaderInt8", "dynamicRendering", "robustBufferAccess", "shaderInt64", "imageCubeArray"] {
+    for name in ["Vulkan 1.3", "VK_KHR_swapchain", "timelineSemaphore", "scalarBlockLayout", "shaderInt8", "dynamicRendering", "robustBufferAccess", "shaderInt64", "imageCubeArray"] {
         assert!(lacks.contains(&name), "{name} in {lacks:?}");
     }
     // The smallest limit Vulkan guarantees for push constants (128) holds the bindless range: not a stop.
@@ -516,20 +516,29 @@ fn a_made_up_report_of_16384_uniform_range_stops_compute_by_name() {
     }
 }
 
-/// maxPushDescriptors: the store's push layout relies on the extension's minimum of 32 only. A device that reports at least 32
-/// (32 and 256 here) is not stopped; one below it is stopped by name; where the extension is not offered the extension's own name
-/// is the stop and the limit adds none.
+/// maxPushDescriptors: the store's push layout relies on the extension's minimum of 32 only. Push descriptors are an offer, not a
+/// need: a device that reports fewer than 32 (or none, or has not the extension) is not stopped, it takes the set layout
+/// (`setpool::push_offered`); `push_descriptors_below_guarantee` still names the report the specification does not allow. Every other
+/// stop is unchanged by it (must change nothing: a made-up device lacking only the timeline semaphore stays stopped by that name).
 #[test]
-fn a_device_reporting_fewer_than_32_push_descriptors_is_stopped_by_name() {
+fn a_device_without_push_descriptors_is_not_stopped_and_every_other_stop_is_unchanged() {
     for (max, below) in [(0, true), (1, true), (31, true), (32, false), (33, false), (256, false)] {
         let mut r = Report::everything();
         r.limits.max_push_descriptors = max;
         let o = offer(r);
         assert_eq!(o.push_descriptors_below_guarantee(), below, "{max}");
-        assert_eq!(o.lacks(), if below { vec!["maxPushDescriptors of 32"] } else { Vec::<&str>::new() }, "{max}");
+        assert_eq!(o.lacks(), Vec::<&str>::new(), "{max}");
     }
+    // The extension absent (with its limit 0): not a stop either.
+    let mut r = Report::everything();
+    r.extensions.remove("VK_KHR_push_descriptor");
+    r.limits.max_push_descriptors = 0;
+    assert!(offer(r.clone()).lacks().is_empty());
+    // Another stop on the same report is still named, and only it.
+    r.features.timeline_semaphore = false;
+    assert_eq!(offer(r).lacks(), vec!["timelineSemaphore"]);
     let lacks = offer(Report::nothing()).lacks();
-    assert!(lacks.contains(&"VK_KHR_push_descriptor") && !lacks.contains(&"maxPushDescriptors of 32"), "{lacks:?}");
+    assert!(!lacks.contains(&"VK_KHR_push_descriptor") && !lacks.contains(&"maxPushDescriptors of 32"), "{lacks:?}");
     for r in [device_a(), device_b()] {
         assert!(offer(r).lacks().is_empty());
     }

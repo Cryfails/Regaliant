@@ -980,10 +980,9 @@ pub(super) fn relayout(canon: &mut super::Program, push_fits: super::fromsave::P
         finish(stage, t);
     }
     canon.encode().map_err(|_| "program_record_invalid")?;
-    // A bindless program's layout has a push-descriptor set of its own (`layout::native_layout`): where the device does not offer push
-    // descriptors (`setpool::push_switch`, a mode in the store's key) it is refused by name, as the compute store refuses it.
-    let no_push_set = (vt.spec.bindless && !crate::gpu::native_frame::setpool::push_switch()).then_some(crate::gpu::native_frame::setpool::BINDLESS_NEEDS_PUSH_DESCRIPTORS);
-    Ok(no_push_set.or(if z_format_differs { Some("mrtz_format_differs") } else { warned }))
+    // A bindless program has no set of its own (`layout::native_layout`: the table's set 0 and the push constant range): the push switch
+    // (`setpool::push_switch`, a mode in the store's key) does not touch it, so it is stored the same where push descriptors are not offered.
+    Ok(if z_format_differs { Some("mrtz_format_differs") } else { warned })
 }
 
 #[cfg(test)]
@@ -1304,3 +1303,7 @@ mod tests {
         assert_eq!(user_count(0x08000000 | (4 << 1)), 32.min(4 + 32));
     }
 }
+
+#[cfg(test)]
+#[path = "wholeset_push_tests.rs"]
+mod wholeset_push_tests;

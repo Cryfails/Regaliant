@@ -662,7 +662,13 @@ fn init_inner() -> Result<(), String> {
             .unwrap_or_default()
             .iter()
             .any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == ash::ext::external_memory_host::NAME);
-        let mut dexts = vec![ash::khr::swapchain::NAME.as_ptr(), ash::khr::push_descriptor::NAME.as_ptr()];
+        let mut dexts = vec![ash::khr::swapchain::NAME.as_ptr()];
+        // Push descriptors are an offer, not a need: the extension is listed only where the device's report offers the push layout
+        // (`setpool::device_extension`); a device without it is created without it, and every program takes an ordinary set layout.
+        let push_ext = crate::gpu::native_frame::setpool::device_extension(&offer.report);
+        if let Some(name) = push_ext {
+            dexts.push(name.as_ptr());
+        }
         if host_import {
             dexts.push(ash::ext::external_memory_host::NAME.as_ptr());
         }
@@ -1281,11 +1287,14 @@ fn init_inner() -> Result<(), String> {
             crate::info!("Vulkan depth-comparison sampling support: {}", have.join(", "));
         }
         let mem_props = instance.get_physical_device_memory_properties(pdev);
-        let max_push = {
+        // (0 where the extension is not enabled: the limit belongs to the extension, `Ctx::push_descriptors` is never called then.)
+        let max_push = if push_ext.is_some() {
             let mut pd = vk::PhysicalDevicePushDescriptorPropertiesKHR::default();
             let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut pd);
             instance.get_physical_device_properties2(pdev, &mut p2);
             pd.max_push_descriptors
+        } else {
+            0
         };
         let batches = {
             let mut tci = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
@@ -1312,6 +1321,9 @@ fn init_inner() -> Result<(), String> {
             surface_i: ash::khr::surface::Instance::new(&entry, &instance),
             win32_i: ash::khr::win32_surface::Instance::new(&entry, &instance),
             swapchain_d: ash::khr::swapchain::Device::new(&instance, &device),
+            // (Where the extension is not enabled its functions are not loaded: `ash` gives them a stub that panics by name when called,
+            // and no native path calls it, a program's `push` being false on such a device. The old core's push calls (`images`,
+            // `exec`, `dispbench`, `upmerge`) are made only in old-core boots.)
             push_desc: ash::khr::push_descriptor::Device::new(&instance, &device),
             max_push,
             ext_host: host_import.then(|| ash::ext::external_memory_host::Device::new(&instance, &device)),

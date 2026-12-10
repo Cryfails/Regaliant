@@ -3606,6 +3606,9 @@ impl DrawLane {
         if c.predicated {
             return Err(Skip::of(refusal::DRAW_PREDICATED));
         }
+        // Every register the draw applies must have been written (`regvalid`): else the draw is refused by the register's name, and no
+        // register is read as 0 for a value the game never gave.
+        super::regs::regvalid::draw(c.regs, c.opcode)?;
         // The hardware stages and input assembly the registers describe (`vgt`): refused by name when not the form the engine draws.
         vgt::gate(c.regs)?;
         let planned = match c.opcode {
@@ -3736,6 +3739,12 @@ impl DrawLane {
                 Ok(Drawn::default())
             }
             Ok(recorded) => {
+                // A register the draw applied that only AMD's reset value proves (no console default, no Mesa clear-state value, the game wrote
+                // nothing since its CLEAR_STATE): drawn with that value, counted once per draw and register as `register_reset_default:<NAME>`.
+                notes.extend(super::regs::regvalid::reset_reliance(regs, c.opcode));
+                // The same for a queue that has had no CLEAR_STATE: the register held its queue-start default (Mesa's value, else AMD's reset value),
+                // counted as `register_queue_start_default:<NAME>` (one bool test when the queue has cleared its state).
+                notes.extend(super::regs::regvalid::queue_start_reliance(regs, c.opcode));
                 // The clip volume Vulkan holds only approximately (`drawstate::clip_volume`): drawn, with the named hole.
                 if pair.vertex.clip_info.is_none() && super::drawstate::clip_approximated(targets::ctx(regs, 0x28810)) {
                     notes.push(super::drawstate::refusal::CLIP_PLANES_DIFFER);

@@ -2,6 +2,9 @@
 
 pub mod defer;
 pub mod framewatch;
+mod gate;
+#[cfg(test)]
+mod gate_tests;
 pub mod import_type;
 pub mod output;
 pub mod pbin;
@@ -1737,11 +1740,14 @@ impl Ctx {
         }
         let now = gate_clock_ms();
         let at = GATE_AT_MS.load(Relaxed);
-        if at == 0 || now >= at + GATE_MS {
-            GATE_SIZE.store(size, Relaxed);
-            GATE_AT_MS.store(now, Relaxed);
-        } else {
-            GATE_SIZE.fetch_min(size, Relaxed);
+        match gate::on_failure(at, now) {
+            gate::OnFailure::Begin => {
+                GATE_SIZE.store(size, Relaxed);
+                GATE_AT_MS.store(now, Relaxed);
+            }
+            gate::OnFailure::Shrink => {
+                GATE_SIZE.fetch_min(size, Relaxed);
+            }
         }
         GATE_STATS[1].fetch_add(1, Relaxed);
         super::images::note_pressure();
@@ -1883,8 +1889,7 @@ fn gate_clock_ms() -> u64 {
 /// Whether the refusal window refuses a video-memory request of `size` bytes now (counted).
 pub fn gate_refuses(size: u64) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
-    let at = GATE_AT_MS.load(Relaxed);
-    if at == 0 || size < GATE_SIZE.load(Relaxed) || gate_clock_ms() >= at + GATE_MS {
+    if !gate::refuses(GATE_AT_MS.load(Relaxed), GATE_SIZE.load(Relaxed), size, gate_clock_ms) {
         return false;
     }
     GATE_STATS[0].fetch_add(1, Relaxed);

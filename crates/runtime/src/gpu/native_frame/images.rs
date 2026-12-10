@@ -34,6 +34,7 @@
 mod alias;
 mod cover;
 mod create;
+mod createinfo;
 mod envelope;
 mod evict;
 mod fresh;
@@ -58,6 +59,7 @@ use super::{bindless, compute, detile, file_host, gpudetile, imagelife, issue, m
 
 use alias::{AliasHoles, CreatedHoles, Extent, Reach};
 use cover::Cover;
+use createinfo::*;
 pub use cover::{Must, Rect as CoverRect};
 
 use super::compute::GuestRange;

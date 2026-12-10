@@ -25,25 +25,12 @@ impl NativeImages {
         let store_only = std::mem::take(&mut self.store_only_maker);
         let depth = old::is_depth(p.format);
         let aspect = old::aspects(p.format);
-        let usage = if p.volume { Self::usage_of(p.format, depth) & !vk::ImageUsageFlags::COLOR_ATTACHMENT } else { Self::usage_of(p.format, depth) };
-        // `CUBE_COMPATIBLE` is asked for only where the device supports the format and usage with it. A cube T# that cannot have
-        // it is refused by name; a square array that only could be read as a cube is made without it, and a cube view of it is
-        // refused by the same name (`view_in`).
-        let cube_ok = cube_compatible(&p) && self.cube_supported(p.format, usage, &p);
-        if p.cube && !cube_ok {
-            return Err(name::IMAGE_CUBE_UNSUPPORTED);
-        }
-        let ci = vk::ImageCreateInfo::default()
-            .flags(if cube_ok { vk::ImageCreateFlags::CUBE_COMPATIBLE } else { vk::ImageCreateFlags::empty() })
-            .image_type(if p.volume { vk::ImageType::TYPE_3D } else { vk::ImageType::TYPE_2D })
-            .format(p.format)
-            .extent(vk::Extent3D { width: p.width, height: p.height, depth: p.depth })
-            .mip_levels(p.levels)
-            .array_layers(p.layers)
-            .samples(vk::SampleCountFlags::TYPE_1)
-            .tiling(vk::ImageTiling::OPTIMAL)
-            .usage(usage)
-            .initial_layout(vk::ImageLayout::UNDEFINED);
+        // The create info is a pure function of the plan and the device's offer (`createinfo.rs`): usage by the format's features, no
+        // COLOR_ATTACHMENT for a volume or a block format, `CUBE_COMPATIBLE` only where the device supports the format and usage with it
+        // (a cube T# that cannot have it is refused by name; a square array that only could be read as a cube is made without it, and a
+        // cube view of it is refused by the same name, `view_in`), one sample, OPTIMAL, UNDEFINED.
+        let spec = self.create_spec(&Request::of(p))?;
+        let (ci, cube_ok) = (spec.info(), spec.cube_ok);
         // The live engine runs its compute queues on a family of their own where the device has one: an image used by queues of more
         // than one family is `CONCURRENT` over exactly those families (`imagelife::sharing_families`); the replay's one queue keeps
         // `EXCLUSIVE`.
@@ -57,7 +44,7 @@ impl NativeImages {
         };
         let image = unsafe { c.device.create_image(&ci, None) }.map_err(|e| {
             crate::warn!("native images: vkCreateImage {:?} {}x{} lv{} x{}: {e}", p.format, p.width, p.height, p.levels, p.layers);
-            name::IMAGE_CREATE
+            failure_name(CreateStage::Image)
         })?;
         // Device-local memory from a block, or an allocation of its own where the device requires one (`memplace`).
         let memory = match self.placer.bind_on(c, image) {
@@ -65,7 +52,7 @@ impl NativeImages {
             Err(e) => {
                 crate::warn!("native images: image memory: {e}");
                 unsafe { c.device.destroy_image(image, None) };
-                return Err(name::IMAGE_CREATE);
+                return Err(failure_name(CreateStage::Memory));
             }
         };
         let (range, slice) = match &p.layout {
@@ -311,26 +298,31 @@ impl NativeImages {
         let cmd = io.rec.cmd();
         let mut cleared = false;
         let partial = !outside.is_empty();
-        if depth && (!whole || partial || stencil_open) || !depth && (!whole || partial) && !is_compressed(p.format) {
-            // The pattern under what is not proven.
-            if depth {
-                unsafe { c.device.cmd_clear_depth_stencil_image(cmd, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &vk::ClearDepthStencilValue { depth: 0.5, stencil: 0 }, &[range]) };
-            } else {
-                let value = if is_int(p.format) { vk::ClearColorValue { uint32: [1, 0, 1, 1] } } else { vk::ClearColorValue { float32: [1.0, 0.0, 1.0, 1.0] } };
-                unsafe { c.device.cmd_clear_color_image(cmd, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[range]) };
+        // The pattern under what is not proven (`start_pattern`): never a zero stand-in.
+        match start_pattern(p.format, whole, partial, stencil_open) {
+            Some(HolePattern::Depth { depth, stencil }) => {
+                unsafe { c.device.cmd_clear_depth_stencil_image(cmd, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &vk::ClearDepthStencilValue { depth, stencil }, &[range]) };
+                cleared = true;
             }
-            cleared = true;
-        } else if (!whole || partial) && is_compressed(p.format) {
-            // A compressed format has no clear: its pattern is bytes, copied for the layers that did not upload and,
-            // for the layers that did, for the levels outside the view.
-            let bb = old::texel_bytes(p.format);
-            for layer in 0..p.layers {
-                if done.contains(&layer) {
-                    compressed_hole_mips(p.width, p.height, outside.iter().copied(), layer, bb, &mut staging, &mut regions);
-                } else {
-                    compressed_hole_mips(p.width, p.height, 0..p.levels, layer, bb, &mut staging, &mut regions);
+            Some(pattern @ (HolePattern::ColorFloat | HolePattern::ColorInt)) => {
+                if let Some(value) = pattern.color_value() {
+                    unsafe { c.device.cmd_clear_color_image(cmd, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[range]) };
+                }
+                cleared = true;
+            }
+            Some(HolePattern::CompressedBytes) => {
+                // A compressed format has no clear: its pattern is bytes, copied for the layers that did not upload and,
+                // for the layers that did, for the levels outside the view.
+                let bb = old::texel_bytes(p.format);
+                for layer in 0..p.layers {
+                    if done.contains(&layer) {
+                        compressed_hole_mips(p.width, p.height, outside.iter().copied(), layer, bb, &mut staging, &mut regions);
+                    } else {
+                        compressed_hole_mips(p.width, p.height, 0..p.levels, layer, bb, &mut staging, &mut regions);
+                    }
                 }
             }
+            None => {}
         }
         if cleared && (!regions.is_empty() || !device_copies.is_empty() || device_stage.is_some()) {
             // The clear and the copies both write the image.

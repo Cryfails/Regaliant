@@ -1423,12 +1423,16 @@ impl ImageStore for NativeImages {
                 }
             }
         }
-        // The depth images this frame has used whose stencil plane the fill covers whole: their stencil aspect is that byte.
-        let planes: Vec<u64> = self.surfaces.iter().filter(|(_, e)| e.touched == self.frame_no && e.stencil.is_some_and(|(b, l)| lo <= b && b.saturating_add(l) <= hi)).map(|(b, _)| *b).collect();
+        // The depth images this frame has used whose stencil plane the fill covers whole: their stencil aspect is that byte, unless the
+        // surface is compressed (`dccflag.rs`: the plane's bytes are not taken for texels; a read of the plane is refused by its own stop).
+        let (planes, compressed_planes) = self.fill_stencil_planes(lo, hi);
         for base in planes {
-            if self.surfaces.get(&base).is_some_and(|e| !e.stencil_tiled) {
-                self.clear_stencil_plane(io, base, byte);
-            }
+            self.clear_stencil_plane(io, base, byte);
+        }
+        for base in compressed_planes {
+            refused += 1;
+            let line = format!("fill {lo:#x}+{:#x} byte {byte:#04x}: depth surface {base:#x} stencil plane not cleared ({}); a read of the plane is refused {}", hi - lo, name::IMAGE_GUEST_BYTES_COMPRESSED, name::IMAGE_PLANE_BUFFER_WRITE);
+            self.fill_line(line);
         }
         self.fill_line(format!("fill {lo:#x}+{:#x} byte {byte:#04x}: accepted by the proof, {cleared} surfaces cleared, {refused} refused", hi - lo));
     }

@@ -808,24 +808,17 @@ impl NativeImages {
     }
 
     /// A surface made in an earlier frame of a session, asked for the first time in this one: kept, kept named, or
-    /// replaced by a new one made from the save (see [`first_touch`]). `metadata`: this frame's registers say its contents
-    /// are DCC or HTILE metadata, which native does not use (the save cannot give them either).
-    pub(super) fn touch(&mut self, io: &mut Io<'_>, base: u64, same_spec: bool, metadata: bool) {
+    /// replaced by a new one made from the save (see [`first_touch`]). `use_compressed`: this frame's registers say its contents
+    /// are DCC or HTILE compressed, which native does not use (the save cannot give them either); a surface that is compressed by its
+    /// own entry ([`Entry::compressed`]) is treated the same, whatever this use says (`dccflag.rs`).
+    pub(super) fn touch(&mut self, io: &mut Io<'_>, base: u64, same_spec: bool, use_compressed: bool) {
         let Some(e) = self.surfaces.get(&base) else { return };
         if e.touched == self.frame_no {
             return;
         }
         // A surface of an earlier frame whose whole memory a recorded dispatch filled since: made again (cleared).
-        let refilled = self.touch_refilled(e, metadata);
-        let layers: Vec<Layer> = (0..e.layers as u64)
-            .map(|l| match (metadata, e.slice) {
-                (false, Some(size)) => {
-                    let r = GuestRange { base: base + l * size, len: size };
-                    classify_layer(io.arena.save_hole(r), io.arena.locate(r).is_ok())
-                }
-                _ => Layer::Gpu,
-            })
-            .collect();
+        let refilled = self.touch_refilled(e, use_compressed);
+        let layers = self.touch_layers(io.arena, base, e, use_compressed);
         let facts = TouchFacts { same_spec, native_made: e.native_made, saved_gpu: e.saved_gpu, layers: &layers, created_holes: e.any_created_holes(), stale: e.stale, incomplete: e.incomplete };
         let verdict = if refilled { Touch::Replace } else { first_touch(&facts) };
         let slot = match verdict {

@@ -20,8 +20,18 @@
 //! surface life and is not a hole), and this rule. `touch`'s `metadata` argument is the use's own registers, not an entry test. The
 //! `no_entry_metadata_test_outside_the_hole_sites` test fails when a metadata test appears anywhere else.
 //!
+//! The same rule covers three more places that took a compressed surface's bytes for texels (fdccflag4): the stencil plane of a depth surface
+//! a whole-plane fill covers ([`NativeImages::fill_stencil_planes`]: a compressed surface's plane is not cleared by the fill, a read of the
+//! plane is then refused by the plane's own stop, `image_plane_buffer_write`, because the recorded fill is a buffer write the image does not
+//! hold), the layers of a surface's first touch in a frame ([`NativeImages::touch_layers`]: a layer of a compressed surface is never
+//! classified from the save's bytes, which are the console's compressed bytes, so the save is not given the win over the image), and the
+//! source test (`only_the_compressed_rule_tests_the_dcc_flag`: no `.dcc` test outside [`Entry::compressed`]).
+//!
 //! Cost per texture or storage bind: one test of a T# word; when `Compression Enable` is set, one T# base decode and one lookup (the
-//! lookup `note_compression` already makes). No CPU or GPU work per draw beyond that, nothing is recorded.
+//! lookup `note_compression` already makes). No CPU or GPU work per draw beyond that, nothing is recorded. Cost of the fdccflag4 rules: the
+//! stencil planes are found in the pass over the surfaces a fill already makes (no new pass, no GPU work: a refused plane records one
+//! text line, a clear is not recorded); a first touch classifies the layers once per surface per frame, and a compressed surface skips the
+//! per-layer save-hole lookups (`save_hole`, `locate`) the plain one makes.
 
 use super::*;
 
@@ -44,6 +54,46 @@ impl NativeImages {
     /// whose bytes are texels (neither this use nor the surface says compression is on): made again, cleared.
     pub(super) fn touch_refilled(&self, e: &Entry, use_compressed: bool) -> bool {
         !use_compressed && !e.compressed() && e.range.is_some_and(|(b, l)| self.fill_over(b, b + l).is_some_and(|byte| fill_clear_value(e.format, byte).is_ok()))
+    }
+}
+
+impl NativeImages {
+    /// The depth surfaces this frame has used whose stencil plane a fill of the guest memory `lo..hi` covers whole, split by what the
+    /// fill is to the plane: `(clear, refused)`. A plane of memory of its own (`stencil_tiled` false: HTILE does not carry it) of a plain
+    /// surface is `clear`: the fill byte is the plane's texels, cleared by a stencil-aspect clear. The plane of a compressed surface
+    /// ([`Entry::compressed`]) is `refused`: its bytes are not taken for texels, the plane stays what it was and a read of it is refused
+    /// `image_plane_buffer_write` (the fill is a recorded buffer write the image does not hold, `stencil_plane_refusal`). A plane HTILE
+    /// carries (`stencil_tiled`) is in neither list, as before. One pass over the surfaces per fill, the one the fill already made.
+    pub(super) fn fill_stencil_planes(&self, lo: u64, hi: u64) -> (Vec<u64>, Vec<u64>) {
+        let (mut clear, mut refused) = (Vec::new(), Vec::new());
+        for (b, e) in &self.surfaces {
+            if e.touched == self.frame_no && e.stencil.is_some_and(|(sb, l)| lo <= sb && sb.saturating_add(l) <= hi) && !e.stencil_tiled {
+                if e.compressed() {
+                    refused.push(*b);
+                } else {
+                    clear.push(*b);
+                }
+            }
+        }
+        (clear, refused)
+    }
+
+    /// What this frame's save says of each layer of the surface `e` at `base`, for its first touch in a frame (`first_touch`). A layer of
+    /// a surface whose bytes are compressed (the use's own registers say so, `use_compressed`, or [`Entry::compressed`]) is `Layer::Gpu`:
+    /// the save's bytes there are the console's compressed bytes, not texels, so they never prove the layer and never win over the image.
+    /// Any other surface's layer is classified from the save as before (`classify_layer`). Cost: one pass over the layers, no save lookup
+    /// for a compressed surface.
+    pub(super) fn touch_layers(&self, arena: &dyn Arena, base: u64, e: &Entry, use_compressed: bool) -> Vec<Layer> {
+        let slice = if use_compressed || e.compressed() { None } else { e.slice };
+        (0..e.layers as u64)
+            .map(|l| match slice {
+                Some(size) => {
+                    let r = GuestRange { base: base + l * size, len: size };
+                    classify_layer(arena.save_hole(r), arena.locate(r).is_ok())
+                }
+                None => Layer::Gpu,
+            })
+            .collect()
     }
 }
 
@@ -206,10 +256,6 @@ mod tests {
         ("create.rs", "metadata: p.start_hole.is_some(),"),
         ("planes.rs", "start_hole: (old.metadata && !dcc_saved).then_some(match old.made {"),
         ("dccflag.rs", "self.metadata || self.dcc"),
-        // `touch`: the argument is this use's registers, the layers' save-hole classification is the frame-start hole's.
-        ("ledger.rs", "pub(super) fn touch(&mut self, io: &mut Io<'_>, base: u64, same_spec: bool, metadata: bool) {"),
-        ("ledger.rs", "let refilled = self.touch_refilled(e, metadata);"),
-        ("ledger.rs", ".map(|l| match (metadata, e.slice) {"),
     ];
 
     fn names_metadata(line: &str) -> bool {
@@ -251,5 +297,172 @@ mod tests {
         assert!(note < check, "the T# compression flag must be noted before the first refill check");
         let callers = sources.iter().map(|(_, t)| t.matches("self.refill_for_texture(").count()).sum::<usize>();
         assert_eq!(callers, 1, "another caller of the check would need its own note first");
+    }
+
+    /// The stencil planes of four depth surfaces (one per value of (metadata, dcc)) at `PLANE + i * STEP`, each `PLANE_LEN` long, the
+    /// surface at `BASE + i * STEP`; `tiled` says HTILE carries the stencil.
+    const PLANE: u64 = 0x80_0000;
+    const PLANE_LEN: u64 = 0x1000;
+
+    fn store_with_planes(tiled: bool) -> NativeImages {
+        let mut s = store();
+        for i in 0..4u64 {
+            let e = s.surfaces.get_mut(&(BASE + i * STEP)).expect("surface");
+            e.stencil = Some((PLANE + i * STEP, PLANE_LEN));
+            e.stencil_tiled = tiled;
+        }
+        s
+    }
+
+    /// A fill that covers a depth surface's stencil plane whole clears the plane of a plain surface and no compressed one, whichever flag says
+    /// compressed (the frame-start hole, or a use's T# or target registers, with a proven start); the compressed plane is listed as refused and
+    /// a read of it is stopped by the plane's own refusal. Must change nothing: the plain surface is cleared, a plane HTILE carries is in
+    /// neither list, a fill short of the plane clears none, a surface not used this frame is not touched.
+    #[test]
+    fn a_whole_plane_fill_clears_the_stencil_of_a_plain_surface_and_no_compressed_one() {
+        let s = store_with_planes(false);
+        let all = (PLANE, PLANE + 4 * STEP);
+        let (clear, refused) = s.fill_stencil_planes(all.0, all.1);
+        assert_eq!(sorted(clear), vec![BASE], "only (metadata false, dcc false) is plain");
+        assert_eq!(sorted(refused), vec![BASE + STEP, BASE + 2 * STEP, BASE + 3 * STEP], "dcc with a proven start, the frame-start hole, both");
+        // One surface at a time: the plane of each.
+        for (i, plain) in [true, false, false, false].into_iter().enumerate() {
+            let at = PLANE + i as u64 * STEP;
+            let (clear, refused) = s.fill_stencil_planes(at, at + PLANE_LEN);
+            assert_eq!((clear.len(), refused.len()), if plain { (1, 0) } else { (0, 1) }, "plane {i}");
+        }
+        let (clear, refused) = s.fill_stencil_planes(PLANE, PLANE + PLANE_LEN - 1);
+        assert!(clear.is_empty() && refused.is_empty(), "a fill short of the plane covers none");
+        // The refusal a read of the skipped plane gets: a recorded buffer write the image does not hold (`stencil_absorbed` false).
+        assert_eq!(stencil_plane_refusal(true, !s.surfaces[&(BASE + STEP)].stencil_tiled && s.surfaces[&(BASE + STEP)].stencil_absorbed), Some(name::IMAGE_PLANE_BUFFER_WRITE));
+        assert_eq!(stencil_plane_refusal(true, true), None, "the plain plane a clear made is read");
+        done(s);
+        let s = store_with_planes(true);
+        let (clear, refused) = s.fill_stencil_planes(all.0, all.1);
+        assert!(clear.is_empty() && refused.is_empty(), "a plane HTILE carries is not a plane of memory of its own");
+        done(s);
+        let mut s = store_with_planes(false);
+        s.frame_no = 1;
+        let (clear, refused) = s.fill_stencil_planes(all.0, all.1);
+        assert!(clear.is_empty() && refused.is_empty(), "a surface not used this frame is not touched");
+        done(s);
+    }
+
+    /// The fill's stencil loop in `memory_filled` asks `fill_stencil_planes` and tests no flag itself (its body needs a device).
+    #[test]
+    fn memory_filled_clears_stencil_planes_only_through_the_rule() {
+        let sources = sources();
+        let (_, text) = sources.iter().find(|(f, _)| f == "images.rs").expect("images.rs");
+        let from = text.find("fn memory_filled(").expect("memory_filled");
+        let body = &text[from..from + text[from..].find("\n    fn note_fill(").expect("end of memory_filled")];
+        assert!(body.contains("self.fill_stencil_planes(lo, hi)"), "the stencil planes come from the one rule");
+        assert!(!body.contains("stencil_tiled") && !body.contains(".compressed()"), "no flag is tested in the body: {body}");
+        assert_eq!(body.matches("self.clear_stencil_plane(").count(), 1, "one clear, of the plain planes");
+    }
+
+    /// A surface first touched in a later frame: its layers are the save's only when its bytes are texels. A dcc surface with a proven start
+    /// first touched by a plain use is not read as texels (`Layer::Gpu`, like the one with the frame-start hole), so a native-made one is kept
+    /// and not replaced by the save's compressed bytes. Must change nothing: the plain surface with a plain use is classified from the save
+    /// (`Proven`, and a hole kind or a missing byte as `classify_layer` says), and a use that says compressed is still `Gpu`.
+    #[test]
+    fn a_compressed_surface_first_touched_by_a_plain_use_is_not_read_as_texels() {
+        let s = store();
+        let at = |i: u64| BASE + i * STEP;
+        // Each surface gets an arena that holds its whole memory and names no save hole (a plain surface's layers are `Proven`).
+        let layers = |i: u64, use_compressed: bool| {
+            let e = &s.surfaces[&at(i)];
+            let arena = crate::gpu::native_frame::issue::seam::fakes::OneRun { base: at(i), bytes: vec![0; (e.slice.expect("slice") * 2) as usize], save_holes: Vec::new() };
+            s.touch_layers(&arena, at(i), e, use_compressed)
+        };
+        assert_eq!(layers(0, false), vec![Layer::Proven; 2], "a plain surface, a plain use: the save proves it");
+        assert_eq!(layers(1, false), vec![Layer::Gpu; 2], "dcc with a proven start, a plain use");
+        assert_eq!(layers(2, false), vec![Layer::Gpu; 2], "the frame-start hole");
+        assert_eq!(layers(3, false), vec![Layer::Gpu; 2], "both");
+        for i in 0..4 {
+            assert_eq!(layers(i, true), vec![Layer::Gpu; 2], "a use that says compressed, surface {i}");
+        }
+        // What the classification changes: a surface native drew is kept when its layers are `Gpu` and replaced by the save when `Proven`.
+        let facts = |layers: &[Layer]| first_touch(&TouchFacts { same_spec: true, native_made: true, saved_gpu: false, layers, created_holes: false, stale: false, incomplete: false });
+        assert_eq!(facts(&layers(0, false)), Touch::Replace, "plain: the save wins");
+        assert_eq!(facts(&layers(1, false)), Touch::Keep, "dcc with a proven start: native's own drawing stays");
+        // A plain surface keeps the save's own classification: a gpu hole kind, and bytes the arena does not hold.
+        let e = &s.surfaces[&at(0)];
+        let ss = e.slice.expect("slice");
+        let holed = crate::gpu::native_frame::issue::seam::fakes::OneRun { base: at(0), bytes: vec![0; (ss * 2) as usize], save_holes: vec![(GuestRange { base: at(0) + ss, len: ss }, "gpu_image_contents".to_string())] };
+        assert_eq!(s.touch_layers(&holed, at(0), e, false), vec![Layer::Proven, Layer::Gpu], "a hole on layer 1 only");
+        let short = crate::gpu::native_frame::issue::seam::fakes::OneRun { base: at(0), bytes: vec![0; ss as usize], save_holes: Vec::new() };
+        assert_eq!(s.touch_layers(&short, at(0), e, false), vec![Layer::Proven, Layer::Gpu], "layer 1 not held");
+        done(s);
+    }
+
+    /// `touch` classifies the layers through `touch_layers` and looks up no save hole itself (its body needs a device and an arena).
+    #[test]
+    fn touch_classifies_layers_only_through_the_rule() {
+        let sources = sources();
+        let (_, text) = sources.iter().find(|(f, _)| f == "ledger.rs").expect("ledger.rs");
+        let from = text.find("pub(super) fn touch(").expect("touch");
+        let body = &text[from..from + text[from..].find("let facts = TouchFacts").expect("end of the layer step")];
+        assert!(body.contains("self.touch_layers(io.arena, base, e, use_compressed)"), "the layers come from the one rule");
+        assert!(!body.contains("save_hole") && !body.contains("classify_layer"), "touch classifies no layer itself: {body}");
+    }
+
+    /// The lines of the images module (outside its tests) that test the `dcc` field with a `.dcc` access: `Entry::dcc` is read in
+    /// [`Entry::compressed`] and nowhere else; the other reads are `TextureSpec::dcc`, the T# bit of the use at hand, which is the use's own
+    /// registers and not an entry test (a texture use passes it as the use's flag: `touch`, the DCC metadata rules of the T#).
+    /// `(file, trimmed line, kind)`: `Rule` the one entry test, `Set` the one write of the flag (`note_compression`), `Use` a T# bit.
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Dcc {
+        Rule,
+        Set,
+        Use,
+    }
+
+    const DCC_SITES: &[(&str, &str, Dcc)] = &[
+        ("dccflag.rs", "self.metadata || self.dcc", Dcc::Rule),
+        ("refill_overwrite.rs", "e.dcc = true;", Dcc::Set),
+        ("planes.rs", "|| s.dcc", Dcc::Use),
+        ("planes.rs", "if !s.dcc || self.meta.is_empty() {", Dcc::Use),
+        ("planes.rs", "let first = if s.dcc { ((u64::from(t.raw[6] >> 24)) | (u64::from(t.raw[7]) << 8)) << 8 } else { 0 };", Dcc::Use),
+        ("tsharp.rs", "if !s.dcc || s.dim == Dim::D3 || t.base_level != 0 || is_compressed(s.format) || old::is_depth(s.format) {", Dcc::Use),
+        ("tsharp.rs", "let twin = (uses.compared && !write && !s.dcc && matches!(s.dim, Dim::D2 | Dim::D2Array | Dim::Cube | Dim::CubeArray))", Dcc::Use),
+        ("tsharp.rs", "self.touch(io, t.base, same, s.dcc);", Dcc::Use),
+        ("tsharp.rs", "if s.dcc && !self.meta.is_empty() {", Dcc::Use),
+        ("tsharp.rs", "let no_data_fill = s.dcc && s.layout.as_ref().is_ok_and(|l| self.fill_over(t.base, t.base + l.slice_size * s.layers as u64).is_none());", Dcc::Use),
+        ("tsharp.rs", "start_hole: (s.dcc && !dcc_saved && dcc_clear.is_none() && !gpu_produced(io.arena.save_hole_at(t.base))).then_some(name::TEXTURE_DCC),", Dcc::Use),
+        ("tsharp.rs", "if self.stand.on && write && s.dcc && self.target_lines.len() < 96 {", Dcc::Use),
+    ];
+
+    /// Whether the code part of `line` has a `.dcc` field access (not `.dcc_saved`, `.dcc_clear` or any longer name).
+    fn names_dcc_field(line: &str) -> bool {
+        let code = line.split("//").next().unwrap_or("");
+        code.match_indices(".dcc").any(|(i, w)| !code[i + w.len()..].chars().next().is_some_and(|c| c.is_alphanumeric() || c == '_'))
+    }
+
+    /// Fails when a `.dcc` access appears outside the allowlist: an entry's compression is tested by `Entry::compressed()` alone
+    /// (`metadata || dcc`), so no check can test the `dcc` flag alone, as `no_entry_metadata_test_outside_the_hole_sites` does for the
+    /// `metadata` flag. A stale allowlist fails too, and the `Entry` test and write are each found once.
+    #[test]
+    fn only_the_compressed_rule_tests_the_dcc_flag() {
+        let mut seen = vec![0usize; DCC_SITES.len()];
+        let mut stray = Vec::new();
+        for (file, text) in sources() {
+            for line in text.lines().filter(|l| names_dcc_field(l)) {
+                match DCC_SITES.iter().position(|(f, l, _)| *f == file && *l == line.trim()) {
+                    Some(i) => seen[i] += 1,
+                    None => stray.push(format!("{file}: {}", line.trim())),
+                }
+            }
+        }
+        assert!(stray.is_empty(), "a `.dcc` test outside Entry::compressed() (use it for a compression check): {stray:#?}");
+        for (i, n) in seen.iter().enumerate() {
+            assert_eq!(*n, 1, "allowlisted site not found exactly once: {:?}", DCC_SITES[i]);
+        }
+        let count = |k: Dcc| DCC_SITES.iter().filter(|s| s.2 == k).count();
+        assert_eq!((count(Dcc::Rule), count(Dcc::Set)), (1, 1), "one entry test, one write of the flag");
+        // A T# bit is read through the spec `s`, never an entry.
+        assert!(DCC_SITES.iter().filter(|s| s.2 == Dcc::Use).all(|s| s.1.contains("s.dcc")));
+        // The detector sees what it must: made-up stray lines, and none of the names that only start with `dcc`.
+        assert!(names_dcc_field("if e.dcc {") && names_dcc_field("let x = !self.surfaces[&b].dcc && y;") && names_dcc_field("e.dcc") && names_dcc_field("(e.metadata, e.dcc) = (a, b)"));
+        assert!(!names_dcc_field("// e.dcc is the flag") && !names_dcc_field("let a = p.dcc_saved;") && !names_dcc_field("dcc: false,") && !names_dcc_field("let b = e.dccx;"));
     }
 }

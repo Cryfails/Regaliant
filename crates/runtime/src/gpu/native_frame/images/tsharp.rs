@@ -607,7 +607,10 @@ impl NativeImages {
 
     pub(super) fn sampler_inner(&mut self, s: &[u32; 4], compare: bool, uses: rres_sampler::SampleUses) -> Result<vk::Sampler, &'static str> {
         let border = uses.border_dst_sel;
-        if let Some(&v) = self.samplers.get(&(*s, compare, border)) {
+        // The memo key holds what the decode reads of the uses (the border mapping and `non_volume`): a sampler made under the proof of
+        // non-volume views is not handed to a use without it.
+        let key = (*s, compare, border, uses.non_volume);
+        if let Some(&v) = self.samplers.get(&key) {
             return Ok(v);
         }
         let c = ctx();
@@ -618,7 +621,7 @@ impl NativeImages {
         })?;
         // A state made before (another word set, the same Vulkan sampler): no new object.
         if let Some(&v) = self.sampler_states.get(&(spec, border)) {
-            self.samplers.insert((*s, compare, border), v);
+            self.samplers.insert(key, v);
             return Ok(v);
         }
         // Vulkan spec, `VkPhysicalDeviceLimits::maxSamplerAllocationCount`: "the maximum number of sampler objects, as created by
@@ -659,7 +662,7 @@ impl NativeImages {
             name::IMAGE_CREATE
         })?;
         self.sampler_states.insert((spec, border), sampler);
-        self.samplers.insert((*s, compare, border), sampler);
+        self.samplers.insert(key, sampler);
         Ok(sampler)
     }
 

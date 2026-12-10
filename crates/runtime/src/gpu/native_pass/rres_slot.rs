@@ -986,8 +986,9 @@ mod tests {
         assert_eq!(run([0, 0, 0, 3 << 30]), super::super::rres_sampler::BORDER_TABLE);
         assert_eq!(run([1 << 15, 0, 0, 0]), super::super::rres_sampler::BITS_UNMAPPED);
         assert_eq!(run([1, 0, (1 << 22) | (1 << 20), 0]), super::super::rres_sampler::UNLISTED);
-        // An anisotropy above 1:1 keeps its own name through the slot arm.
-        assert_eq!(run([2 << 9, 0, 0, 0]), super::super::rres_sampler::ANISO_RATIO_UNPROVEN);
+        // A ratio above 4 keeps its name through the slot arm; a ratio that maps (inert with these filters) is a valid key the store does not hold.
+        assert_eq!(run([5 << 9, 0, 0, 0]), super::super::rres_sampler::BITS_UNMAPPED);
+        assert_eq!(run([2 << 9, 0, 0, 0]), super::super::rres_sampler::UNLISTED);
         assert!(slots.finish(&[]).unwrap().commit(|_| Ok(()), |_| Ok(()), || Ok(())).unwrap().answers.is_empty());
     }
 

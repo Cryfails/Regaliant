@@ -59,7 +59,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use crate::gpu::native_pass::direct::device::Capabilities;
 use crate::gpu::native_pass::direct::part::{
-    DsFacts, EmitState, RasterEmission, RasterFacts, Seven, scissor_of,
+    DsFacts, EmitState, RasterEmission, RasterFacts, Seven, scissor_of, POINT_SIZE_ONE,
 };
 use crate::gpu::native_pass::direct::shaders::GraphicsShaders;
 use crate::gpu::native_pass::tables;
@@ -1545,18 +1545,18 @@ pub(in crate::gpu) fn state_of_faces(regs: &Regs, t: &Targets, facts: &DsFacts, 
     };
     let polygon = ds::polygon_mode(mode, false)?;
     let lines = matches!(topology, vk::PrimitiveTopology::LINE_LIST | vk::PrimitiveTopology::LINE_STRIP) || polygon == vk::PolygonMode::LINE;
-    ds::points(topology, polygon, ctx(regs, 0x2881C), ctx(regs, 0x28A00), ctx(regs, 0x28A04))?;
+    let point_size = ds::points(topology, polygon, ctx(regs, 0x2881C), ctx(regs, 0x28A00), ctx(regs, 0x28A04))?;
     ds::assembly(mode, ctx(regs, 0x28200), ctx(regs, 0x2881C), ctx(regs, 0x28B94), ctx(regs, 0x2820C), lines)?;
     ds::shader_control(ctx(regs, 0x2880C))?;
     ds::raster_registers(regs, lines, topology == vk::PrimitiveTopology::POINT_LIST || polygon == vk::PolygonMode::POINT)?;
     let dctl = ctx(regs, 0x28800);
-    let restart = ds::restart(ctx(regs, 0x28A94), topology, indexed)?;
+    let restart = ds::restart(ctx(regs, 0x28A94), indexed);
     // Whether the depth test can fail for the stencil operation that runs on a depth failure: from the one rule of the tests that can
     // reject, over the planes bound (`targets::tests_can_reject`). The bounds bit is read only where a depth plane is bound.
     let rejects = targets::tests_can_reject(dctl, t);
     let stencil_dctl = (dctl & !(1 << 3)) | (u32::from(rejects.bounds) << 3);
     let stencil = ds::stencil(stencil_dctl, targets::stencil_control(regs), facts.refm, facts.refm_bf, facts.s_test, facts.z_test)?;
-    let (bias_on, bias, _) = ds::depth_bias(regs, mode, false, t.depth.map(|d| d.format))?;
+    let (bias_on, bias, _, bias_unit) = ds::depth_bias(regs, mode, false, t.depth.map(|d| d.format))?;
     let raster = RasterFacts {
         cull: match (mode & 1 != 0, mode & 2 != 0) {
             (false, false) => vk::CullModeFlags::NONE,
@@ -1606,6 +1606,8 @@ pub(in crate::gpu) fn state_of_faces(regs: &Regs, t: &Targets, facts: &DsFacts, 
     state.clip_negative_one = negative_one;
     state.provoking_last = ds::provoking_last(mode);
     state.clamp_range = clamp_range;
+    state.bias_unit = bias_unit;
+    state.point_size = point_size;
     let count = t.color_count();
     state.color_count = count as u8;
     // The logic op (one for the draw in Vulkan) applies to the slots whose CB_BLENDn_CONTROL.DISABLE_ROP3 (bit 31) is clear:
@@ -2713,7 +2715,9 @@ fn index_state_ok(regs: &Regs, width: u64) -> Result<(), &'static str> {
         return Err(refusal::INDEX_OFFSET_UNSUPPORTED);
     }
     let prim = regs.get(Space::Uc, 0x242) & 0x3F;
-    if ctx(regs, 0x28A94) & 1 != 0 && matches!(prim, 3 | 5 | 6) {
+    // Vulkan's restart index is fixed (all ones of the index width) for every topology that has the restart: the strips and fans, and the lists
+    // where the device offers primitiveTopologyListRestart (`State::validate` names the device that does not).
+    if ctx(regs, 0x28A94) & 1 != 0 && matches!(prim, 1..=6) {
         let all_ones = if width == 2 { 0xFFFF } else { 0xFFFF_FFFF };
         if ctx(regs, 0x2840C) != all_ones {
             return Err(refusal::RESTART_INDEX_UNSUPPORTED);
@@ -3732,6 +3736,10 @@ impl DrawLane {
                 if tgt.area().is_some_and(|a| super::drawstate::scissor_beyond_viewport(regs, a)) {
                     notes.push(super::drawstate::refusal::SCISSOR_BEYOND_VIEWPORT);
                 }
+                // A register the console's layout (gfx103) does not have holds a value: counted, not refused (`drawstate::gfx10_only_register`).
+                if let Some(name) = super::drawstate::gfx10_only_register(regs) {
+                    notes.push(name);
+                }
                 // The depth bias of the two faces, when Vulkan's one state is the front face's (`drawstate::depth_bias`): not a hole
                 // when the draw was made once for each face (`Recorded::Split`).
                 if recorded != Recorded::Split && super::drawstate::depth_bias(regs, targets::ctx(regs, 0x28814), false, tgt.depth.map(|d| d.format)).is_ok_and(|b| b.2) {
@@ -4124,7 +4132,9 @@ impl DrawLane {
                 if data.len() <= at {
                     data.resize(at + 1, 0);
                 }
-                data[at] = super::drawstate::clip_plane_bits(targets::ctx(regs, 0x28810));
+                // Bits 0..1 the clip planes, bits 16..31 the point size (`Spec::clip_planes`); a split draw's faces have one size between them.
+                let point = std::iter::once(&state).chain(back.as_ref()).map(|s| s.point_size).find(|&p| p != POINT_SIZE_ONE).unwrap_or(POINT_SIZE_ONE);
+                data[at] = super::drawstate::clip_plane_bits(targets::ctx(regs, 0x28810)) | u32::from(point) << 16;
             }
             // The presence word of a pixel stage (`StagePair::presence`): in the same place, after the same blocks.
             if let Some(at) = io.presence_at {

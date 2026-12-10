@@ -857,7 +857,9 @@ pub struct Spec {
     /// position's z) and `ClipDistance[1]` (the far plane, its w minus z) and the draw says, in the dword at
     /// [`clip_info_offset`] of the SGPR data (bit 0 the near plane, bit 1 the far plane), which of them clip: the one
     /// stage serves every combination of PA_CL_CLIP_CNTL's two Z clip disables (a plane that does not clip writes 1.0,
-    /// which no primitive is clipped by). Part of the spec's words and hash only when set.
+    /// which no primitive is clipped by). The same dword carries the draw's point size: bits 16..31 are PA_SU_POINT_SIZE's size after
+    /// PA_SU_POINT_MINMAX in 12.4 fixed point of the half size, so the stage writes `PointSize` = those bits / 8 (8 is one pixel; 0, which no draw
+    /// writes for a point, is Vulkan's default 1.0). Part of the spec's words and hash only when set.
     pub clip_planes: bool,
     /// Vertex stage: the semantic of each parameter the stage exports, `(parameter, semantic)` (`semantic::out_semantics`).
     /// When it is not empty a parameter is written at the Location of its semantic (`semantic::out_location`) and one with no
@@ -1057,7 +1059,9 @@ impl std::hash::Hash for Spec {
             0x424E_444Cu32.hash(state);
         }
         if self.clip_planes {
-            0x434C_4950u32.hash(state);
+            // (The form's control dword also carries the point size and the stage writes `PointSize` from it: another form than the one
+            // `CLIP` stood for, so another key.)
+            0x434C_5053u32.hash(state);
         }
         if !self.out_semantics.is_empty() {
             0x4F53_454Du32.hash(state);
@@ -1978,6 +1982,8 @@ pub(crate) struct T<'a> {
     pub mrt_at: [u32; 8],
     /// The stage's ClipDistance output (`Spec::clip_planes`).
     pub clip_var: Option<Word>,
+    /// The stage's PointSize output (`Spec::clip_planes`: the draw's control dword carries the size).
+    pub point_var: Option<Word>,
     pub out_depth: Option<Word>,
     /// The fragment's stencil reference (`FragStencilRefEXT`) and sample mask (`SampleMask`) outputs: an export to the Z target.
     pub out_stencil: Option<Word>,
@@ -3966,6 +3972,7 @@ pub fn translate_for_subgroup(code: &[Inst], plan: &Plan, spec: &Spec, subgroup_
         out_mrt_split: HashMap::default(),
         mrt_at: mrt_locations(&spec.mrt, mrt_exports(code)),
         clip_var: None,
+        point_var: None,
         out_depth: None,
         out_stencil: None,
         out_smask: None,
@@ -8410,7 +8417,7 @@ mod tests {
         let words = [0xF800_0000 | (12 << 4) | 0xF | (1 << 11), 0x0302_0100, 0xBF81_0000];
         let code = crate::decode_program(&words).unwrap();
         let plan = crate::analysis::analyze(&code, 2, 0);
-        let count = |clip: bool| {
+        let count = |clip: bool, builtin: spirv::BuiltIn| {
             let mut spec = cs_spec([1, 1, 1]);
             spec.stage = Stage::Vertex;
             spec.clip_planes = clip;
@@ -8418,9 +8425,11 @@ mod tests {
             let mut loader = rspirv::dr::Loader::new();
             rspirv::binary::parse_words(&out.spirv, &mut loader).unwrap();
             loader.module().annotations.iter().filter(|i| i.class.opcode == spirv::Op::Decorate
-                && i.operands.iter().any(|o| matches!(o, rspirv::dr::Operand::BuiltIn(spirv::BuiltIn::ClipDistance)))).count()
+                && i.operands.iter().any(|o| matches!(o, rspirv::dr::Operand::BuiltIn(b) if *b == builtin))).count()
         };
-        assert_eq!((count(false), count(true)), (0, 1));
+        assert_eq!((count(false, spirv::BuiltIn::ClipDistance), count(true, spirv::BuiltIn::ClipDistance)), (0, 1));
+        // The same form writes PointSize (from the control dword's size bits); a stage without the form writes none (the module is as it was).
+        assert_eq!((count(false, spirv::BuiltIn::PointSize), count(true, spirv::BuiltIn::PointSize)), (0, 1));
     }
 
     /// The Z export (target 8) of a pixel stage: depth to FragDepth, the stencil to FragStencilRefEXT (capability StencilExportEXT),

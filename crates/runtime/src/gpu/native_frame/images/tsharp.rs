@@ -61,6 +61,10 @@ const UNMAPPED: [&[(u32, &str)]; 8] = [
 /// texture fetch returns the values written; with it set, the DCC fields (w6 bits 15 and up, all of w7) are read.
 pub const DCC_ENABLE: u32 = 1 << 21;
 
+pub(super) fn guest_compression_enabled(words: &[u32; 8]) -> bool {
+    words[6] & DCC_ENABLE != 0
+}
+
 /// T# word 6 bit 22: "Alpha is on MSB" (RDNA2 ISA Table 45, bit 214: "Set to 1 if the surface's component swap is not reversed
 /// (DCC)"). Read by the DCC texture clear for a mixed code (`metaclear::dcc_clear_view`); the other bits of the DCC fields stay unread.
 pub const DCC_ALPHA_ON_MSB: u32 = 1 << 22;
@@ -554,7 +558,7 @@ pub(super) fn texture_spec_levels(words: &[u32; 8], lax: bool, all_levels: bool,
     } else {
         NativeLayout::for_game(&desc)
     };
-    Ok(TextureSpec { t, format, chan: native.chan, dim, levels, layers, depth, samples, base_level: t.base_level, view_levels: t.last_level.saturating_sub(t.base_level) + 1, base_layer, view_layers, swizzle, layout, dcc: words[6] & DCC_ENABLE != 0, desc })
+    Ok(TextureSpec { t, format, chan: native.chan, dim, levels, layers, depth, samples, base_level: t.base_level, view_levels: t.last_level.saturating_sub(t.base_level) + 1, base_layer, view_layers, swizzle, layout, dcc: guest_compression_enabled(words), desc })
 }
 
 /// The guest memory a T# covers (every slice of its mip chain), or the name of why its extent is not known (the T#

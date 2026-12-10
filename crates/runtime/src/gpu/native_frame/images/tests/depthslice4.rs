@@ -1,7 +1,7 @@
 use super::*;
 use crate::gpu::native_frame::bindless::ViewInfo;
 use crate::gpu::native_frame::issue::seam::fakes::{HoleList, NoteRecorder, OneRun};
-use crate::gpu::native_frame::savefmt::{RegSeed, SavedDepthLayout};
+use crate::gpu::native_frame::savefmt::{RegSeed, SavedDbProducer, SavedDepthLayout};
 use ash::vk::Handle;
 
 const DEPTH: u64 = 0x1030_0000_00;
@@ -14,7 +14,11 @@ fn db(z: u32, stencil: bool, htile: bool, stencil_plain: bool) -> Regs {
     set(&mut r, 0x28040, z | (24 << 4) | (u32::from(htile) << 29));
     set(&mut r, 0x28044, u32::from(stencil) | (24 << 4) | (u32::from(stencil_plain) << 29));
     set(&mut r, 0x28ABC, 1 << 18);
-    for (low, high, base) in [(0x28048, 0x28068, DEPTH), (0x2804C, 0x2806C, STENCIL), (0x28014, 0x28078, META)] {
+    for (low, high, base) in [
+        (0x28048, 0x28068, DEPTH), (0x28050, 0x28070, DEPTH),
+        (0x2804C, 0x2806C, STENCIL), (0x28054, 0x28074, STENCIL),
+        (0x28014, 0x28078, META),
+    ] {
         set(&mut r, low, (base >> 8) as u32);
         set(&mut r, high, (base >> 40) as u32);
     }
@@ -168,7 +172,7 @@ fn depthslice4_growth_checks_prefix_and_all_destination_ranges() {
         let bigger = images.preflight_growth(t.base, 3, false).unwrap().unwrap();
         assert_eq!(bigger.depth.range().len, 3 * d.depth.range().len);
         assert_eq!(bigger.stencil.map(|s| s.range().len), d.stencil.map(|s| 3 * s.range().len));
-        assert_eq!(bigger.metadata().map(|m| m.len), d.metadata().map(|m| 3 * m.len));
+        assert_eq!(bigger.htile_range().map(|m| m.len), d.htile_range().map(|m| 3 * m.len));
         assert!(d.check_rebind(bigger).is_ok());
         assert_eq!(images.preflight_growth(t.base, 0, false), Err(name::TARGET_DEPTH_LAYOUT_CHANGED));
         images.surfaces.clear();
@@ -278,8 +282,8 @@ fn depthslice4_saved_depth_selection_fallback_ambiguity_and_restricted_range() {
     let mut p = target_plan(t, d);
     let record = packed(DEPTH, vk::Format::R32_SFLOAT, &0.5f32.to_le_bytes(), 2);
     let proof = SavedDepthLayout { sw_mode: 24, bytes: 2 * d.depth.range().len, linear_pitch: None, htile: None };
-    let exact = SavedPlaneLayouts { depth: Some(proof), stencil: None };
-    let wrong = SavedPlaneLayouts { depth: Some(SavedDepthLayout { sw_mode: 27, ..proof }), stencil: None };
+    let exact = SavedPlaneLayouts { depth: Some(proof), ..Default::default() };
+    let wrong = SavedPlaneLayouts { depth: Some(SavedDepthLayout { sw_mode: 27, ..proof }), ..Default::default() };
     let mut a = Packed { records: vec![(record.clone(), wrong), (record.clone(), exact)], rewrites: Vec::new() };
     let range = TransferCaps::default;
     let pick = depth_layout::select_saved_plane;
@@ -296,7 +300,7 @@ fn depthslice4_saved_depth_selection_fallback_ambiguity_and_restricted_range() {
     a.records[2].0.data[0] ^= 1;
     assert_eq!(pick(&a, &p, DsPlane::Depth, &range, None), Err(name::TARGET_DEPTH_LAYOUT_CHANGED));
     a.records = vec![(record.clone(), SavedPlaneLayouts::default())];
-    assert_eq!(pick(&a, &p, DsPlane::Depth, &range, None), Err(name::TARGET_DEPTH_LAYOUT_CHANGED));
+    assert_eq!(pick(&a, &p, DsPlane::Depth, &range, None), Err(name::SAVED_DEPTH_PRODUCER_UNIDENTIFIED));
     a.records = vec![(packed(DEPTH, vk::Format::R32_SFLOAT, &2.0f32.to_le_bytes(), 2), exact)];
     assert_eq!(pick(&a, &p, DsPlane::Depth, &range, None), Err(IMAGE_REFILL_DEPTH_RANGE));
     assert!(pick(&a, &p, DsPlane::Depth, &|| TransferCaps::of_device(true), None).unwrap().is_some());
@@ -317,17 +321,20 @@ fn depthslice4_saved_stencil_is_linked_to_its_record_and_corroborated_by_present
     let (t, d) = attachment(&r).unwrap();
     let p = target_plan(t, d);
     let texels = packed(STENCIL, vk::Format::R8_UINT, &[73], 1);
-    let meta = d.metadata().unwrap();
+    let meta = d.htile_range().unwrap();
     let layout = SavedStencilLayout {
         sw_mode: 24, bytes: d.stencil.unwrap().range().len,
         htile: Some(SavedStencilHtile { base: meta.base, bytes: meta.len, depth_sw_mode: 24, pipe_aligned: true }),
     };
     let seed = RegSeed { ctx: r.ctx.clone(), ..Default::default() };
-    let derived = depth_layout::stencil_from_saved_db(&seed, &texels, layout).unwrap();
-    let a = Packed { records: vec![(texels.clone(), SavedPlaneLayouts { depth: None, stencil: Some(derived) })], rewrites: Vec::new() };
+    let derived = depth_layout::saved_db_evidence(
+        depth_layout::SavedDbTarget::from_seed(&seed), &texels, SavedDbProducer::Stencil, SavedPlaneLayouts::default(),
+    );
+    assert_eq!(derived.stencil, Some(layout));
+    let a = Packed { records: vec![(texels.clone(), derived)], rewrites: Vec::new() };
     assert!(depth_layout::select_saved_plane(&a, &p, DsPlane::Stencil, &TransferCaps::default, None).unwrap().is_some());
     let truncated = RegSeed { ctx: seed.ctx[..10].to_vec(), ..Default::default() };
-    assert_eq!(depth_layout::stencil_from_saved_db(&truncated, &texels, layout), None);
+    assert!(depth_layout::SavedDbTarget::from_seed(&truncated).is_none());
 
     // A hold records the same DB words after either producer history. Without
     // the link, equal packed contents cannot distinguish the two swizzles.
@@ -336,7 +343,111 @@ fn depthslice4_saved_stencil_is_linked_to_its_record_and_corroborated_by_present
         set(&mut producer, 0x28044, 1 | (original_swizzle << 4));
         assert_eq!(attachment(&producer).unwrap().1.stencil.unwrap().range(), d.stencil.unwrap().range());
         let legacy = Packed { records: vec![(texels.clone(), SavedPlaneLayouts::default())], rewrites: Vec::new() };
-        assert_eq!(depth_layout::select_saved_plane(&legacy, &p, DsPlane::Stencil, &TransferCaps::default, None), Err(name::TARGET_STENCIL_LAYOUT_CHANGED));
+        assert_eq!(depth_layout::select_saved_plane(&legacy, &p, DsPlane::Stencil, &TransferCaps::default, None), Err(name::SAVED_STENCIL_PRODUCER_UNIDENTIFIED));
+    }
+}
+
+#[test]
+fn depthslice5_saved_producer_registers_pass_the_shared_plane_check() {
+    for (z, stencil, htile, stencil_plain) in [
+        (1, false, false, false), (3, false, true, false), (3, true, true, false),
+        (3, true, true, true), (3, true, false, false),
+    ] {
+        let r = db(z, stencil, htile, stencil_plain);
+        let (t, d) = attachment(&r).unwrap();
+        let p = target_plan(t, d);
+        let record = if z == 1 {
+            packed(DEPTH, vk::Format::R16_UNORM, &[0x80, 0x80], 1)
+        } else {
+            packed(DEPTH, vk::Format::R32_SFLOAT, &0.5f32.to_le_bytes(), 1)
+        };
+        let evidence = |r: &Regs, record: &SavedTexels, producer, extra| depth_layout::saved_db_evidence(
+            depth_layout::SavedDbTarget::from_seed(&RegSeed { ctx: r.ctx.clone(), ..Default::default() }),
+            record, producer, extra,
+        );
+        let pick = |r: &Regs, which, producer, texels: &SavedTexels| {
+            let proof = evidence(r, texels, producer, SavedPlaneLayouts::default());
+            let a = Packed { records: vec![(texels.clone(), proof)], rewrites: Vec::new() };
+            depth_layout::select_saved_plane(&a, &p, which, &TransferCaps::default, None).map(|r| r.is_some())
+        };
+        assert_eq!(pick(&r, DsPlane::Depth, SavedDbProducer::Depth, &record), Ok(true));
+        let mut other = r.clone();
+        set(&mut other, 0x28040, ctx_reg(&r, 0x28040) ^ (u32::from(htile) << 29));
+        if htile {
+            assert_eq!(pick(&other, DsPlane::Depth, SavedDbProducer::Depth, &record), Err(name::TARGET_DEPTH_STORAGE_CHANGED));
+        } else {
+            set(&mut other, 0x28040, z | (27 << 4));
+            assert_eq!(pick(&other, DsPlane::Depth, SavedDbProducer::Depth, &record), Err(name::TARGET_DEPTH_LAYOUT_CHANGED));
+        }
+        let mut split = r.clone();
+        set(&mut split, 0x28050, 1);
+        assert_eq!(pick(&split, DsPlane::Depth, SavedDbProducer::Depth, &record), Err(name::TARGET_DEPTH_LAYOUT_CHANGED));
+        if stencil {
+            let s = packed(STENCIL, vk::Format::R8_UINT, &[73], 1);
+            assert_eq!(pick(&r, DsPlane::Stencil, SavedDbProducer::Stencil, &s), Ok(true));
+            let mut wrong = r.clone();
+            set(&mut wrong, 0x28044, ctx_reg(&r, 0x28044) ^ ((24 ^ 27) << 4));
+            assert_eq!(pick(&wrong, DsPlane::Stencil, SavedDbProducer::Stencil, &s), Err(name::TARGET_STENCIL_LAYOUT_CHANGED));
+        }
+        let derived = evidence(&r, &record, SavedDbProducer::Depth, SavedPlaneLayouts::default());
+        assert_eq!(evidence(&r, &record, SavedDbProducer::Depth, derived), derived);
+        let wrong = SavedPlaneLayouts { depth: derived.depth.map(|p| SavedDepthLayout { sw_mode: 27, ..p }), ..derived };
+        assert_eq!(evidence(&r, &record, SavedDbProducer::Depth, wrong).producer_refusal, Some(name::TARGET_DEPTH_LAYOUT_CHANGED));
+    }
+}
+
+#[test]
+fn depthslice5_saved_hold_uses_its_own_producer_for_referenced_bytes() {
+    use crate::gpu::native_frame::{file_host::Save, savefmt};
+    use std::fs;
+    let dir = std::env::temp_dir().join(format!("depthslice5-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    struct Files(std::path::PathBuf);
+    impl Drop for Files {
+        fn drop(&mut self) {
+            for name in ["meta.txt", "blocks.bin", "blocks.idx", "gimg-0.bin", "gimg-1.bin", "regs-0.bin", "regs-1.bin"] {
+                let _ = fs::remove_file(self.0.join(name));
+            }
+            let _ = fs::remove_dir(&self.0);
+        }
+    }
+    let _files = Files(dir.clone());
+    fs::write(dir.join("blocks.idx"), []).unwrap();
+    fs::write(dir.join("blocks.bin"), []).unwrap();
+    let texels = packed(DEPTH, vk::Format::R32_SFLOAT, &0.5f32.to_le_bytes(), 1);
+    let first = savefmt::write_gimg(&dir, 0, std::slice::from_ref(&texels)).unwrap();
+    let second = savefmt::write_gimg_with(&dir, 1, &[texels.clone(), texels], &[Some((0, 0)), Some((0, 0))]).unwrap();
+    for (i, sw) in [(0, 24), (1, 27)] {
+        let mut r = db(3, false, false, false);
+        set(&mut r, 0x28040, 3 | (sw << 4));
+        savefmt::write_regs(&dir, i, &[(crate::gpu::GFX, RegSeed { ctx: r.ctx, ..Default::default() })]).unwrap();
+    }
+    let rendered = savefmt::Meta {
+        screen: "test".into(), exe: "test".into(),
+        frames: vec![
+            savefmt::FrameMeta { flip: 1, gimg: Some(first), ..Default::default() },
+            savefmt::FrameMeta { flip: 2, gimg: Some(second), ..Default::default() },
+        ],
+    }.render();
+    let mut meta = String::new();
+    for line in rendered.lines() {
+        meta.push_str(line);
+        if line.starts_with("gimg.0.0=") || line.starts_with("gimg.1.0=") {
+            meta.push_str(" db_producer=depth");
+        }
+        meta.push('\n');
+    }
+    fs::write(dir.join("meta.txt"), &meta).unwrap();
+    let save = Save::open(&dir).unwrap();
+    let a = save.gpu_images(0).unwrap();
+    let b = save.gpu_images(1).unwrap();
+    assert_eq!((a[0].1.depth.unwrap().sw_mode, b[0].1.depth.unwrap().sw_mode), (24, 27));
+    assert_eq!(b[1].1, SavedPlaneLayouts::default());
+    assert_eq!(a[0].0.data, b[0].0.data);
+    assert_eq!(b[0].0.data, b[1].0.data);
+    for bad in ["db_producer=unknown", "db_producer=depth db_producer=stencil"] {
+        fs::write(dir.join("meta.txt"), meta.replacen("db_producer=depth", bad, 1)).unwrap();
+        assert!(Save::open(&dir).is_err());
     }
 }
 
@@ -417,7 +528,7 @@ fn depthslice4_auxiliary_buffers_and_neighboring_ranges() {
     let arena = empty();
     let meta = GuestRange { base: META + 2, len: 1 };
     let stencil = GuestRange { base: STENCIL + 2, len: 1 };
-    let neighbor = GuestRange { base: META + d.metadata().unwrap().len, len: 1 };
+    let neighbor = GuestRange { base: META + d.htile_range().unwrap().len, len: 1 };
     assert_eq!(im.guest_sync_refusal_of(&arena, meta), Some(name::IMAGE_GUEST_BYTES_COMPRESSED));
     assert_eq!(im.guest_sync_refusal_of(&arena, stencil), Some(name::IMAGE_GUEST_DEPTH_UNSERVED));
     assert_eq!(im.guest_sync_refusal_of(&arena, neighbor), None);

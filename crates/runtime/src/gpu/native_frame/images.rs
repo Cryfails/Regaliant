@@ -344,6 +344,8 @@ pub mod name {
     /// A stencil aspect cannot be reused without proof of the same guest layout.
     pub const TARGET_STENCIL_LAYOUT_CHANGED: &str = "target_stencil_layout_changed";
     pub const TARGET_DEPTH_LAYOUT_CHANGED: &str = "target_depth_layout_changed";
+    pub const SAVED_DEPTH_PRODUCER_UNIDENTIFIED: &str = "saved_depth_producer_unidentified";
+    pub const SAVED_STENCIL_PRODUCER_UNIDENTIFIED: &str = "saved_stencil_producer_unidentified";
     pub const TARGET_DEPTH_STORAGE_CHANGED: &str = "target_depth_storage_changed";
     /// A proven fill of a surface's memory whose byte has no exact clear value in the surface's format (a float or snorm
     /// format with the byte 0xFF).

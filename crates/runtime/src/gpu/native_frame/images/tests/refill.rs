@@ -985,18 +985,23 @@ fn a_texture_use_whatever_its_route_is_refused_by_the_refills_name_before_any_co
     let (mut sink, mut rec) = (Sink, NoteRecorder::default());
     let (lo, hi) = span(&s, BASE, 1, 0);
     write(&mut s, &a, lo, hi);
+    let mismatched = ImageStore::texture_used(&mut s, &mut Io { arena: &a, rec: &mut rec, holes: &mut sink }, &t_of(1, 1, 1), false, S).err();
     let mut matching = t_of(1, 1, 1);
     // The held D32 plane takes an R32_SFLOAT view (T# code 22), not RGBA8.
     matching[1] = (matching[1] & !(0x1ff << 20)) | (22 << 20);
     matching[3] = (matching[3] & !(0x1f << 20)) | (27 << 20);
-    for write_use in [false, true] {
-        let got = ImageStore::texture_used(&mut s, &mut Io { arena: &a, rec: &mut rec, holes: &mut sink }, &matching, write_use, S).err();
-        assert_eq!(got, Some(IMAGE_REFILL_DEPTH_RANGE), "write {write_use}");
-    }
+    let got = [false, true].map(|write_use| {
+        ImageStore::texture_used(&mut s, &mut Io { arena: &a, rec: &mut rec, holes: &mut sink }, &matching, write_use, S).err()
+    });
     // A view of the cell's other level owes nothing: the refill check passes it on (the resolver, which needs a device, is next).
-    assert_eq!(s.refill_view(&mut Io { arena: &a, rec: &mut rec, holes: &mut sink }, BASE, (2, 2), (0, 1)), Ok(()));
-    assert!(rec.0.is_empty(), "{:?}", rec.0);
+    let other = s.refill_view(&mut Io { arena: &a, rec: &mut rec, holes: &mut sink }, BASE, (2, 2), (0, 1));
+    // These entries own no Vulkan handles. Disarm the store before an
+    // assertion can unwind into the real device destructor.
     done(s);
+    assert_eq!(mismatched, Some(name::SURFACE_ALIAS));
+    assert_eq!(got, [Some(IMAGE_REFILL_DEPTH_RANGE); 2]);
+    assert_eq!(other, Ok(()));
+    assert!(rec.0.is_empty(), "{:?}", rec.0);
 }
 
 #[test]

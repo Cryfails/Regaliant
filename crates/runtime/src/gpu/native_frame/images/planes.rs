@@ -724,7 +724,7 @@ impl NativeImages {
         let lo = m.base;
         if matches!(m.kind, MetaKind::Htile { .. }) {
             let proved = self.surfaces.get(&t.base).and_then(|e| e.depth_layout)
-                .is_some_and(|d| d.metadata() == Some(GuestRange { base: lo, len: size }));
+                .is_some_and(|d| d.htile_range() == Some(GuestRange { base: lo, len: size }));
             if !proved {
                 self.meta_unresolved(t.base, metaclear::name::EXTENT_UNPROVEN);
                 return;

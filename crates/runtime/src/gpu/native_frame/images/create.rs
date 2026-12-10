@@ -146,6 +146,7 @@ impl NativeImages {
             sparse::attempt::Made::Sparse(m) => (Some(m), sparse::dense::Route::Normal),
             sparse::attempt::Made::Dense(n) => (None, sparse::dense::route_of(Some(n))),
             sparse::attempt::Made::Plain => (None, sparse::dense::Route::Normal),
+            sparse::attempt::Made::Refused(why) => return Err(why),
         };
         let srgb_pair = if sparse_made.is_some() { None } else { srgb_pair };
         let (image, memory) = match &sparse_made {

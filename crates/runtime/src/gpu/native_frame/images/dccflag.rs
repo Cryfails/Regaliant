@@ -255,7 +255,8 @@ mod tests {
     /// hole or its definition (see the module doc). A compression check is `Entry::compressed()`, never one of these.
     const HOLE_SITES: &[(&str, &str)] = &[
         ("images.rs", "metadata: bool,"),
-        ("create.rs", "metadata: p.start_hole.is_some(),"),
+        // A proved packed depth upload can resolve the plan's start hole.
+        ("create.rs", "metadata: start_hole.is_some(),"),
         ("dccflag.rs", "self.metadata || self.dcc"),
         // The sRGB twin of a held image (`srgbpair.rs`) carries the entry's start-hole flag over with the rest of what the entry knows.
         ("srgbpair.rs", "metadata: e.metadata,"),
@@ -541,13 +542,11 @@ mod tests {
         // The whole file: `target_spec.rs` has a test module before `target`, where `sources()` cuts.
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/gpu/native_frame/images/target_spec.rs");
         let text = std::fs::read_to_string(path).expect("read target_spec.rs");
-        assert_eq!(text.matches("stencil_plane_fill(&self.fills").count(), 3);
+        assert_eq!(text.matches("t.stencil_fill(&self.fills").count(), 2);
         assert_eq!(text.matches("self.clear_stencil_plane(").count(), 2);
         let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(flat.contains("let plane = e.depth_layout.and_then(|d| d.stencil).map(|s| s.range());"));
-        assert!(flat.contains("let plane = depth_layout.and_then(|d| d.stencil).map(|p| p.range());"));
-        let checked_fill = "plane.filter(|_| !t.stencil_tiled).and_then(|r| stencil_plane_fill(&self.fills, (r.base, r.len), false))";
-        assert_eq!(flat.matches(checked_fill).count(), 2);
+        assert!(flat.contains("if let Some(b) = t.stencil_fill(&self.fills, stencil, self.surfaces[&t.base].layers) { self.clear_stencil_plane(io, t.base, b);"));
+        assert!(flat.contains("let plane_fill = t.stencil_fill(&self.fills, stencil, layers);"));
         assert!(flat.contains("if let Some(b) = plane_fill { self.clear_stencil_plane(io, t.base, b);"));
     }
 }

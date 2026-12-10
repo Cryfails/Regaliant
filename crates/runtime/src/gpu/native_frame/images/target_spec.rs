@@ -49,7 +49,7 @@ impl TargetSpec {
         if !self.stencil || self.layers != image_layers || self.stencil_base == 0 || self.stencil_base == self.base {
             return None;
         }
-        let r = plane?;
+        let r = plane.filter(|r| r.base == self.stencil_base)?;
         stencil_plane_fill(fills, (r.base, r.len), self.stencil_tiled)
     }
 }
@@ -479,8 +479,9 @@ impl NativeImages {
                 }
                 if let Some(s) = e.depth_layout.and_then(|d| d.stencil) {
                     let r = s.range();
+                    let held = TargetSpec { layers: e.layers, ..t };
                     if self.refill.stencil.contains(&r.base) && !e.stencil_absorbed
-                        && !s.is_plain().then(|| stencil_plane_fill(&self.fills, (r.base, r.len), false)).flatten().is_some()
+                        && held.stencil_fill(&self.fills, Some(r), e.layers).is_none()
                     {
                         return Err(name::IMAGE_PLANE_BUFFER_WRITE);
                     }
@@ -572,8 +573,9 @@ impl NativeImages {
             // A whole-plane fill on first touch applies only to the checked allocation.
             if first_use {
                 let e = &self.surfaces[&t.base];
-                let plane = e.depth_layout.and_then(|d| d.stencil).map(|s| s.range());
-                if let Some(b) = plane.filter(|_| !t.stencil_tiled).and_then(|r| stencil_plane_fill(&self.fills, (r.base, r.len), false)) {
+                let stencil = e.depth_layout.and_then(|d| d.stencil).map(|s| s.range());
+                let t = TargetSpec { layers: e.layers, ..t };
+                if let Some(b) = t.stencil_fill(&self.fills, stencil, self.surfaces[&t.base].layers) {
                     self.clear_stencil_plane(io, t.base, b);
                 }
             }
@@ -583,8 +585,9 @@ impl NativeImages {
             let layout = if t.samples > 1 { NativeLayout::for_game_msaa(&desc, t.samples) } else { NativeLayout::for_game(&desc) };
             // A whole-plane one-byte fill of the stencil plane the bind names: the stencil aspect is cleared to that byte
             // after the image is made, so the plane is no hole.
-            let plane = depth_layout.and_then(|d| d.stencil).map(|p| p.range());
-            let plane_fill = plane.filter(|_| !t.stencil_tiled).and_then(|r| stencil_plane_fill(&self.fills, (r.base, r.len), false));
+            let stencil = depth_layout.and_then(|d| d.stencil).map(|p| p.range());
+            let t = TargetSpec { layers, ..t };
+            let plane_fill = t.stencil_fill(&self.fills, stencil, layers);
             let slice_extent = slice_extent(&layout, &desc);
             // A colour target with DCC whose old-core image the save holds whole: the native image is plain and takes
             // the saved values; no DCC byte is decoded. Else the DCC start hole stays. A recorded one-byte fill over its

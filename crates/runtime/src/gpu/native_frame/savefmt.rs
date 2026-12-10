@@ -652,6 +652,28 @@ pub struct SavedDepthLayout {
 pub struct SavedPlaneLayouts {
     pub depth: Option<SavedDepthLayout>,
     pub stencil: Option<SavedStencilLayout>,
+    pub producer_refusal: Option<&'static str>,
+}
+
+/// A record's producer identifies the aspect of the graphics DB state in
+/// this hold's regs file. A `from=` field changes only the storage of bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SavedDbProducer {
+    Depth,
+    Stencil,
+}
+
+pub(super) fn parse_saved_db_producer(line: &str) -> Result<Option<SavedDbProducer>, String> {
+    let mut terms = line.split_whitespace().filter_map(|t| t.strip_prefix("db_producer="));
+    let Some(term) = terms.next() else { return Ok(None) };
+    if terms.next().is_some() {
+        return Err("duplicate db_producer".into());
+    }
+    match term {
+        "depth" => Ok(Some(SavedDbProducer::Depth)),
+        "stencil" => Ok(Some(SavedDbProducer::Stencil)),
+        _ => Err("bad db_producer".into()),
+    }
 }
 
 pub fn parse_saved_depth(line: &str) -> Result<Option<SavedDepthLayout>, String> {

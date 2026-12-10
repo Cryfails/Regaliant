@@ -622,7 +622,7 @@ mod fast_clear {
         fn save_hole(&self, r: GuestRange) -> Option<&str> { self.inner.save_hole(r) }
         fn gpu_plane_records<'a>(&'a self, base: u64, visit: &mut dyn FnMut(&'a SavedTexels, SavedPlaneLayouts)) {
             for (record, stencil) in self.records.iter().filter(|(t, _)| t.base == base) {
-                visit(record, SavedPlaneLayouts { stencil: *stencil, depth: None });
+                visit(record, SavedPlaneLayouts { stencil: *stencil, ..Default::default() });
             }
         }
     }
@@ -647,9 +647,10 @@ mod fast_clear {
         let h = tiled.htile.unwrap();
         let layout = name::TARGET_STENCIL_LAYOUT_CHANGED;
         let storage = name::TARGET_STENCIL_STORAGE_CHANGED;
+        let missing = name::SAVED_STENCIL_PRODUCER_UNIDENTIFIED;
         let cases = [
-            (false, None, layout),
-            (true, None, layout),
+            (false, None, missing),
+            (true, None, missing),
             (false, Some(tiled), storage),
             (true, Some(plain), storage),
             (false, Some(SavedStencilLayout { sw_mode: 27, ..plain }), layout),

@@ -8,6 +8,14 @@ pub(super) enum DsPlane {
 }
 
 impl DsPlane {
+    pub(super) fn of_aspect(aspect: vk::ImageAspectFlags) -> Option<Self> {
+        match aspect {
+            vk::ImageAspectFlags::DEPTH => Some(Self::Depth),
+            vk::ImageAspectFlags::STENCIL => Some(Self::Stencil),
+            _ => None,
+        }
+    }
+
     pub(super) fn layout_error(self) -> &'static str {
         match self {
             Self::Depth => name::TARGET_DEPTH_LAYOUT_CHANGED,
@@ -19,6 +27,13 @@ impl DsPlane {
         match self {
             Self::Depth => name::TARGET_DEPTH_STORAGE_CHANGED,
             Self::Stencil => name::TARGET_STENCIL_STORAGE_CHANGED,
+        }
+    }
+
+    fn producer_error(self) -> &'static str {
+        match self {
+            Self::Depth => name::SAVED_DEPTH_PRODUCER_UNIDENTIFIED,
+            Self::Stencil => name::SAVED_STENCIL_PRODUCER_UNIDENTIFIED,
         }
     }
 }
@@ -139,11 +154,14 @@ impl PlaneLayout {
     }
 
     fn check_saved(self, which: DsPlane, t: &SavedTexels, proof: SavedPlaneLayouts, first_layer: u32) -> Result<(), &'static str> {
+        if let Some(why) = proof.producer_refusal {
+            return Err(why);
+        }
         let known = match which {
             DsPlane::Depth => proof.depth.map(|p| (p.sw_mode, p.bytes, p.linear_pitch, p.htile)),
             DsPlane::Stencil => proof.stencil.map(|p| (p.sw_mode, p.bytes, None, p.htile.map(|h| (h, true)))),
         };
-        let (sw_mode, bytes, linear_pitch, htile) = known.ok_or(which.layout_error())?;
+        let (sw_mode, bytes, linear_pitch, htile) = known.ok_or(which.producer_error())?;
         let backing = htile.map(|(h, _)| (h.base, h.pipe_aligned));
         if self.htile.map(|h| (h.base, h.pipe_aligned)) != backing {
             return Err(which.storage_error());
@@ -166,12 +184,36 @@ impl PlaneLayout {
                 return Err(which.layout_error());
             }
         }
-        self.check(which, asked, (0, self.desc.levels), (first_layer, self.layers - first_layer))?;
+        let count = self.layers.checked_sub(first_layer).ok_or(which.layout_error())?;
+        self.check(which, asked, (0, self.desc.levels), (first_layer, count))?;
         Ok(())
     }
 
     pub(super) fn is_plain(self) -> bool {
         self.htile.is_none()
+    }
+
+    /// A residency upload reads guest bytes through this NativeLayout. The
+    /// guest DB swizzle and HTILE controls are independent of Vulkan residency.
+    pub(super) fn check_map_layout(
+        self, which: DsPlane, base: u64, layout: &NativeLayout, levels: u32, layers: u32,
+    ) -> Result<(), &'static str> {
+        let head = layout.mips.first().ok_or(which.layout_error())?;
+        if layout.repack || layout.thick.is_some() || self.layers != layers
+            || self.desc.levels != levels || layout.mips.len() != levels as usize
+        {
+            return Err(which.layout_error());
+        }
+        let desc = SurfaceDesc {
+            sw_mode: layout.sw, width: head.texel_w, height: head.texel_h,
+            levels, slices: layers, ..self.desc
+        };
+        let mut ask = Self::from_native(base, desc, layout, layout.msaa.as_ref().map_or(1, |ms| ms.frags));
+        // Registration uses the held backing, while the guest-byte copy
+        // entry point additionally requires a plain representation.
+        ask.htile = self.htile;
+        self.check(which, ask, (0, levels), (0, layers))?;
+        Ok(())
     }
 }
 
@@ -240,7 +282,7 @@ impl DepthLayout {
     }
 
     pub(super) fn for_twin(s: &TextureSpec) -> Result<Self, &'static str> {
-        if s.dcc || s.samples != 1 || s.dim == Dim::D3 || depth_twin(s.format).is_none() {
+        if tsharp::guest_compression_enabled(&s.t.raw) || s.samples != 1 || s.dim == Dim::D3 || depth_twin(s.format).is_none() {
             return Err(name::TARGET_DEPTH_LAYOUT_CHANGED);
         }
         let native = s.layout.as_ref().map_err(|r| r.name())?;
@@ -319,7 +361,7 @@ impl DepthLayout {
         self.depth.meta_plane()?.layers_meeting(write)
     }
 
-    pub(super) fn metadata(self) -> Option<GuestRange> {
+    pub(super) fn htile_range(self) -> Option<GuestRange> {
         self.depth.meta_range()
     }
 }
@@ -445,8 +487,10 @@ pub(super) fn select_saved_plane<'a>(
     }
     if refusals.contains(which.storage_error()) {
         Err(which.storage_error())
-    } else if !refusals.is_empty() {
+    } else if refusals.contains(which.layout_error()) {
         Err(which.layout_error())
+    } else if let Some(why) = refusals.first() {
+        Err(*why)
     } else {
         Ok(None)
     }
@@ -472,51 +516,116 @@ pub(super) fn depth_floats_in_range(bytes: &[u8]) -> bool {
     })
 }
 
-/// A hold's DB state is corroboration only for an existing record link.
-/// The saved stencil layout field supplies that link. A matching base or
-/// even an identical packed value cannot attach registers to a legacy record.
-pub(in crate::gpu::native_frame) fn stencil_from_saved_db(
-    seed: &savefmt::RegSeed,
-    record: &SavedTexels,
-    link: SavedStencilLayout,
-) -> Option<SavedStencilLayout> {
-    let word = |addr: u32| seed.ctx.get(((addr - 0x28000) / 4) as usize).copied();
-    for addr in [0x28008, 0x2801C, 0x28040, 0x28044, 0x28048, 0x2804C, 0x28068, 0x2806C] {
-        word(addr)?;
-    }
-    if word(0x28040)? & (1 << 12) != 0 || word(0x28044)? & (1 << 12) != 0 {
-        return None;
-    }
-    if depth_htile_enabled(word(0x28040)?) {
-        for addr in [0x28014, 0x28078, 0x28ABC] {
-            word(addr)?;
-        }
-        if word(0x28ABC)? & (3 << 19) != 0 {
+/// The DB target of one recorded graphics queue at the hold. Only a record
+/// that identifies this target as its producer can take its plane proof.
+#[derive(Clone, Copy)]
+pub(in crate::gpu::native_frame) struct SavedDbTarget {
+    spec: TargetSpec,
+    layout: DepthLayout,
+}
+
+impl SavedDbTarget {
+    pub(in crate::gpu::native_frame) fn from_seed(seed: &savefmt::RegSeed) -> Option<Result<Self, &'static str>> {
+        // AMD gc_10_3_0_sh_mask.h: DB Z/STENCIL READ_BASE and WRITE_BASE have
+        // distinct addresses, in 256-byte units with eight extension bits.
+        let word = |addr: u32| seed.ctx.get(((addr - 0x28000) / 4) as usize).copied();
+        let base = |lo, hi| Some((u64::from(word(lo)?) << 8) | (u64::from(word(hi)? & 0xff) << 40));
+        let (zinfo, sinfo) = (word(0x28040)?, word(0x28044)?);
+        let stencil = sinfo & 1 != 0;
+        word(0x28008)?; // DB_DEPTH_VIEW
+        word(0x2801c)?; // DB_DEPTH_SIZE_XY
+        if zinfo & 3 == 0 {
             return None;
         }
+        if zinfo & (1 << 12) != 0 {
+            return Some(Err(name::TARGET_DEPTH_LAYOUT_CHANGED));
+        }
+        if stencil && sinfo & (1 << 12) != 0 {
+            return Some(Err(name::TARGET_STENCIL_LAYOUT_CHANGED));
+        }
+        if base(0x28048, 0x28068)? != base(0x28050, 0x28070)? {
+            return Some(Err(name::TARGET_DEPTH_LAYOUT_CHANGED));
+        }
+        if stencil && base(0x2804c, 0x2806c)? != base(0x28054, 0x28074)? {
+            return Some(Err(name::TARGET_STENCIL_LAYOUT_CHANGED));
+        }
+        if depth_htile_enabled(zinfo) {
+            base(0x28014, 0x28078)?;
+            // DB_HTILE_SURFACE.VRS_HTILE_ENCODING is independent of PIPE_ALIGNED.
+            // The shared extent rule covers the non-VRS HTILE layout.
+            if word(0x28abc)? & (3 << 19) != 0 {
+                return Some(Err(metaclear::name::EXTENT_UNPROVEN));
+            }
+        }
+        Some((|| {
+            let mut regs = Regs::new();
+            regs.ctx.clone_from(&seed.ctx);
+            let spec = depth_target_spec(&regs)?;
+            if spec.samples != 1 {
+                return Err(name::TARGET_DEPTH_LAYOUT_CHANGED);
+            }
+            let s = stencil.then(|| stencil_bytes(&spec, sinfo, spec.stencil_base)).transpose()?;
+            let meta = spec.compressed.then(|| htile_bind(&regs, &spec));
+            let layout = DepthLayout::for_target(&spec, meta.as_ref(), s)?;
+            Ok(Self { spec, layout })
+        })())
     }
-    let mut regs = Regs::new();
-    regs.ctx.clone_from(&seed.ctx);
-    let t = depth_target_spec(&regs).ok()?;
-    if !t.stencil || t.samples != 1 || record.vkformat != vk::Format::R8_UINT.as_raw()
-        || record.levels != 1 || record.depth != 1
-        || (t.stencil_base, t.width, t.height, t.layers) != (record.base, record.width, record.height, record.layers)
-    {
-        return None;
+
+    fn proof(self, which: DsPlane, record: &SavedTexels) -> Result<PlaneLayout, &'static str> {
+        let p = self.layout.plane(which)?;
+        let t = self.spec;
+        let fits = match which {
+            DsPlane::Depth => saved_depth_fits(record, t.format, t.width, t.height, t.layers),
+            DsPlane::Stencil => record.vkformat == vk::Format::R8_UINT.as_raw() && record.texel_bytes() == Some(1),
+        };
+        if !fits || record.levels != 1 || record.depth != 1
+            || (p.base, t.width, t.height, t.layers) != (record.base, record.width, record.height, record.layers)
+        {
+            return Err(which.layout_error());
+        }
+        Ok(p)
     }
-    let plane = stencil_bytes(&t, word(0x28044)?, t.stencil_base).ok()?;
-    let meta = t.compressed.then(|| htile_bind(&regs, &t));
-    let p = DepthLayout::for_target(&t, meta.as_ref(), Some(plane)).ok()?.stencil?;
-    let derived = SavedStencilLayout {
-        sw_mode: p.desc.sw_mode,
-        bytes: p.range().len,
-        htile: p.htile.zip(p.meta_range()).map(|(h, r)| SavedStencilHtile {
-            base: r.base, bytes: r.len, depth_sw_mode: h.depth_sw_mode, pipe_aligned: h.pipe_aligned,
-        }),
+}
+
+pub(in crate::gpu::native_frame) fn saved_db_evidence(
+    db: Option<Result<SavedDbTarget, &'static str>>, record: &SavedTexels,
+    producer: savefmt::SavedDbProducer, mut evidence: SavedPlaneLayouts,
+) -> SavedPlaneLayouts {
+    let which = match producer {
+        savefmt::SavedDbProducer::Depth => DsPlane::Depth,
+        savefmt::SavedDbProducer::Stencil => DsPlane::Stencil,
     };
-    // A different DB surface can be bound at the hold. Any unmatched seed
-    // contributes no provenance, and never replaces the explicit record.
-    (derived == link).then_some(derived)
+    let mut apply = || -> Result<(), &'static str> {
+        let p = db.ok_or(which.producer_error())??.proof(which, record)?;
+        let meta = p.htile.zip(p.meta_range()).map(|(h, r)| (
+            SavedStencilHtile { base: r.base, bytes: r.len, depth_sw_mode: h.depth_sw_mode, pipe_aligned: h.pipe_aligned },
+            h.stencil,
+        ));
+        let conflict = match which {
+            DsPlane::Depth => {
+                let derived = savefmt::SavedDepthLayout {
+                    sw_mode: p.sw_mode(), bytes: p.range().len, linear_pitch: p.desc.linear_pitch, htile: meta,
+                };
+                let conflict = evidence.depth.is_some_and(|explicit| explicit != derived);
+                evidence.depth = Some(derived);
+                conflict
+            }
+            DsPlane::Stencil => {
+                let derived = SavedStencilLayout {
+                    sw_mode: p.sw_mode(), bytes: p.range().len, htile: meta.map(|(h, _)| h),
+                };
+                let conflict = evidence.stencil.is_some_and(|explicit| explicit != derived);
+                evidence.stencil = Some(derived);
+                conflict
+            }
+        };
+        if conflict {
+            return Err(which.layout_error());
+        }
+        Ok(())
+    };
+    evidence.producer_refusal = apply().err();
+    evidence
 }
 
 pub(super) fn htile_stride(t: &TargetSpec, pipe_aligned: bool) -> Result<u64, &'static str> {
@@ -582,7 +691,7 @@ impl Entry {
     }
 
     pub(super) fn metadata_range(&self) -> Option<(u64, u64)> {
-        self.depth_layout?.metadata().map(|r| (r.base, r.len))
+        self.depth_layout?.htile_range().map(|r| (r.base, r.len))
     }
 
     pub(super) fn checked_plane(
@@ -603,6 +712,20 @@ impl Entry {
             return Err(plane.layout_error());
         }
         Ok(p)
+    }
+
+    pub(super) fn check_map_plane(
+        &self, image: vk::Image, base: u64, layout: &NativeLayout, aspect: vk::ImageAspectFlags,
+        levels: u32, layers: u32,
+    ) -> Result<(), &'static str> {
+        if let Some(which) = DsPlane::of_aspect(aspect) {
+            let p = self.checked_plane(which, image, (0, levels), (0, layers))?;
+            if !p.is_plain() {
+                return Err(which.storage_error());
+            }
+            p.check_map_layout(which, base, layout, levels, layers)?;
+        }
+        Ok(())
     }
 
     pub(super) fn stencil_clear_proved(&self) -> bool {
@@ -626,7 +749,8 @@ impl Entry {
             DsPlane::Stencil => !write && s.format == vk::Format::R8_UINT && s.dim == Dim::D2 && s.samples == 1
                 && (s.base_level, s.view_levels, s.levels, s.base_layer, s.view_layers, s.layers) == (0, 1, 1, 0, 1, 1),
         };
-        if plane == DsPlane::Stencil && p.is_plain() && s.dcc {
+        let compressed_view = tsharp::guest_compression_enabled(&s.t.raw);
+        if plane == DsPlane::Stencil && p.is_plain() && compressed_view {
             return Err(name::TEXTURE_STENCIL_COMPRESSION_ON_PLAIN_PLANE);
         }
         if !allowed || (plane == DsPlane::Depth && !old::Images::depth_family(s.format).contains(&self.format)) {
@@ -636,7 +760,7 @@ impl Entry {
         // and DST_SEL independently maps the components of an accessible texel.
         let layout = s.layout.as_ref().map_err(|r| r.name())?;
         let mut ask = PlaneLayout::from_native(s.t.base, s.desc, layout, s.samples);
-        match (p.htile, s.dcc) {
+        match (p.htile, compressed_view) {
             (None, false) => {}
             (Some(meta), true) if !write => {
                 // Mesa ac_set_mutable_tex_desc_fields: META_DATA_ADDRESS is

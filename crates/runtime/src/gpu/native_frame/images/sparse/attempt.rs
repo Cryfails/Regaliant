@@ -48,7 +48,7 @@ use super::{Part, Residency, SparseId};
 use crate::gpu::native_frame::compute::GuestRange;
 use crate::gpu::native_frame::detile::{NativeLayout, SurfaceDesc};
 use crate::gpu::native_frame::hostlife::vk_lost;
-use crate::gpu::native_frame::images::{Io, NativeImages, Plan, ctx, is_compressed, layout_format, name};
+use crate::gpu::native_frame::images::{DsPlane, Io, NativeImages, Plan, ctx, is_compressed, layout_format, name};
 use ash::vk;
 
 /// A sparse image made by [`NativeImages::sparse_try`].
@@ -67,6 +67,8 @@ pub(in crate::gpu::native_frame::images) enum Made {
     Sparse(SparseMade),
     /// Made dense under the named fallback (route C): one of `dense::FALLBACKS`.
     Dense(&'static str),
+    /// Guest-plane geometry cannot be registered for map changes.
+    Refused(&'static str),
 }
 
 /// The stencil plane of a depth and stencil image, as far as the game's memory names it.
@@ -151,6 +153,24 @@ impl NativeImages {
             Case::Prt => {}
         }
         let Ok(layout) = p.layout.as_ref() else { return Made::Plain };
+        // The binder's geometry is immutable after registration. Prove its
+        // guest addressing before any Vulkan residency bind can be queued.
+        let copy_aspect = super::dense::copy_aspect(p.format, aspect);
+        if let Some(which) = DsPlane::of_aspect(copy_aspect) {
+            let check = || {
+                let proof = p.depth_layout.ok_or(which.layout_error())?;
+                proof.plane(which)?.check_map_layout(which, p.base, layout, p.levels, p.layers)?;
+                match &stencil {
+                    StencilPlane::Known(l, base) => proof.plane(DsPlane::Stencil)?
+                        .check_map_layout(DsPlane::Stencil, *base, l, p.levels, p.layers),
+                    StencilPlane::Unknown => Err(DsPlane::Stencil.layout_error()),
+                    StencilPlane::Absent => Ok(()),
+                }
+            };
+            if let Err(why) = check() {
+                return Made::Refused(why);
+            }
+        }
         // From here the image has bytes the game has not mapped, or may unmap: sparse, or a named dense route.
         let ask = Ask { format: p.format, usage: ci.usage, flags: make::sparse_flags(ci.flags), volume: p.volume, samples: ci.samples, width: p.width, height: p.height, depth: p.depth, layers: p.layers, levels: p.levels };
         let offer = super::dense::device_offer();

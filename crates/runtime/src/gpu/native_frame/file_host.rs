@@ -85,7 +85,7 @@ pub struct Meta {
     /// Per frame: the GPU image texels `gimg-<i>.bin` holds (`frame.<i>.gimg=...` and its `gimg.<i>.<k>` lines); `None`: the
     /// save has no such file for the frame.
     pub gimg: Vec<Option<super::savefmt::GimgMeta>>,
-    saved_depth_layouts: Vec<Vec<Option<super::savefmt::SavedDepthLayout>>>,
+    saved_plane_sources: Vec<Vec<SavedPlaneSource>>,
     /// Per frame: the spans of texture memory that were not mapped and lie in a PRT aperture (`nonres.<i>.<k>=<start hex> <end hex>`):
     /// non-resident pages (a fetch of one gets the device's value for a non-resident region, Vulkan `residencyNonResidentStrict`: "as if the
     /// resource was populated with 0"; counted `prt_nonresident_device_value`, owner G391).
@@ -147,7 +147,7 @@ impl Meta {
         let mut holes = Vec::new();
         let mut cpuv = Vec::new();
         let mut gimg = Vec::new();
-        let mut saved_depth_layouts = Vec::new();
+        let mut saved_plane_sources = Vec::new();
         let mut nonres = Vec::new();
         let (mut metab, mut notes, mut cpur) = (Vec::new(), Vec::new(), Vec::new());
         let (mut maps, mut prt, mut mapchg) = (Vec::new(), Vec::new(), Vec::new());
@@ -203,10 +203,14 @@ impl Meta {
             prt.push(super::savefmt::parse_prt(i, &|k| kv.get(k).copied())?);
             mapchg.push(super::savefmt::parse_mapchg(i, &|k| kv.get(k).copied())?);
             let g = super::savefmt::parse_gimg(i, &|k| kv.get(k).copied())?;
-            let layouts = (0..g.as_ref().map_or(0, |m| m.recs.len())).map(|k| {
-                super::savefmt::parse_saved_depth(kv[format!("gimg.{i}.{k}").as_str()])
-            }).collect::<Result<Vec<_>, _>>()?;
-            saved_depth_layouts.push(layouts);
+            let sources = (0..g.as_ref().map_or(0, |m| m.recs.len())).map(|k| {
+                let line = kv[format!("gimg.{i}.{k}").as_str()];
+                Ok(SavedPlaneSource {
+                    depth: super::savefmt::parse_saved_depth(line)?,
+                    producer: super::savefmt::parse_saved_db_producer(line)?,
+                })
+            }).collect::<Result<Vec<_>, String>>()?;
+            saved_plane_sources.push(sources);
             let mut hs = Vec::new();
             for k in 0.. {
                 let Some(v) = kv.get(format!("hole.{i}.{k}").as_str()) else { break };
@@ -267,8 +271,14 @@ impl Meta {
             }
             notes.push(ns);
         }
-        Ok(Meta { format: format.to_string(), screen: get("screen")?.to_string(), exe: get("exe")?.to_string(), frames, flip, display, holes, cpuv, gimg, saved_depth_layouts, nonres, metab, notes, cpur, cpuh, gpuw, maps, prt, mapchg })
+        Ok(Meta { format: format.to_string(), screen: get("screen")?.to_string(), exe: get("exe")?.to_string(), frames, flip, display, holes, cpuv, gimg, saved_plane_sources, nonres, metab, notes, cpur, cpuh, gpuw, maps, prt, mapchg })
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SavedPlaneSource {
+    depth: Option<super::savefmt::SavedDepthLayout>,
+    producer: Option<super::savefmt::SavedDbProducer>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -583,6 +593,7 @@ impl Save {
 
     /// The packed values and layout evidence of each requesting hold's own record.
     pub fn gpu_images(&self, i: usize) -> Result<Vec<(super::savefmt::SavedTexels, super::savefmt::SavedPlaneLayouts)>, String> {
+        use super::images::depth_layout::{SavedDbTarget, saved_db_evidence};
         use super::savefmt::{GimgRec, SavedPlaneLayouts};
         let Some(Some(m)) = self.meta.gimg.get(i) else { return Ok(Vec::new()) };
         let identity = |r: &GimgRec| {
@@ -600,15 +611,29 @@ impl Save {
                 return Err(format!("gimg.{i}.{k} has no matching stored record in frame {frame}"));
             }
         }
-        let seeds = if m.recs.iter().any(|r| r.stencil_layout.is_some()) { self.regs(i)? } else { None };
+        // Only a record naming its producer can use the hold's DB state. The
+        // capture's gpu.* entries identify a consuming use by base/format
+        // (gpu/replay.rs::plan_gimg), and from= identifies only byte storage.
+        let sources = &self.meta.saved_plane_sources[i];
+        let seeds = if m.recs.iter().any(|r| r.stencil_layout.is_some()) {
+            self.regs(i)?
+        } else if sources.iter().any(|s| s.producer.is_some()) {
+            self.regs(i).ok().flatten()
+        } else {
+            None
+        };
         let mut gfx = seeds.iter().flatten().filter(|(queue, _)| *queue == crate::gpu::GFX);
-        let db = gfx.next().filter(|_| gfx.next().is_none()).map(|(_, seed)| seed);
+        let db = gfx.next().filter(|_| gfx.next().is_none()).and_then(|(_, seed)| SavedDbTarget::from_seed(seed));
         let records = super::savefmt::read_gimg(&self.dir, i, m)?;
-        Ok(records.into_iter().zip(m.recs.iter().zip(&self.meta.saved_depth_layouts[i])).map(|(texels, (r, depth))| {
-            let stencil = r.stencil_layout.map(|link| {
-                db.and_then(|seed| super::images::depth_layout::stencil_from_saved_db(seed, &texels, link)).unwrap_or(link)
-            });
-            (texels, SavedPlaneLayouts { depth: *depth, stencil })
+        Ok(records.into_iter().enumerate().map(|(k, texels)| {
+            let source = sources[k];
+            let mut evidence = SavedPlaneLayouts {
+                depth: source.depth, stencil: m.recs[k].stencil_layout, ..Default::default()
+            };
+            if let Some(producer) = source.producer {
+                evidence = saved_db_evidence(db, &texels, producer, evidence);
+            }
+            (texels, evidence)
         }).collect())
     }
 

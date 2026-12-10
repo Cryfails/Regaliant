@@ -351,6 +351,9 @@ static SAMPLER_ANISOTROPY: std::sync::atomic::AtomicBool = std::sync::atomic::At
 /// The extension names (ash has the feature and create-info types of both, and no loader module: they add no commands).
 const MIN_LOD_EXT: &CStr = c"VK_EXT_image_view_min_lod";
 const NON_SEAMLESS_EXT: &CStr = c"VK_EXT_non_seamless_cube_map";
+/// The device offers image format lists (`VkImageFormatListCreateInfo`): core in Vulkan 1.2 (`VK_KHR_image_format_list` promoted), so
+/// the device's reported version decides. The list names the formats a `MUTABLE_FORMAT` image may be viewed as (`images/create.rs`).
+static IMAGE_FORMAT_LIST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// The device has `VK_EXT_image_view_min_lod` with its `minLod` feature enabled (the T# MIN_LOD field of a sampled view).
 static IMAGE_VIEW_MIN_LOD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// The device has `VK_EXT_non_seamless_cube_map` with its `nonSeamlessCubeMap` feature enabled (the S# DISABLE_CUBE_WRAP bit).
@@ -407,6 +410,17 @@ pub fn mirror_clamp() -> bool {
 /// Whether samplers may turn anisotropy on (`samplerAnisotropy` enabled on the device).
 pub fn sampler_anisotropy() -> bool {
     SAMPLER_ANISOTROPY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether images may be made with a format list (`VkImageFormatListCreateInfo`, Vulkan 1.2 core): the sRGB twin an image of an 8-bit
+/// UNORM format can be viewed as is then declared with the image, which lets the driver keep the image compressed.
+pub fn image_format_list() -> bool {
+    // (Tests only: a made-up device report of the calling thread, so no test depends on which device another test opened.)
+    #[cfg(test)]
+    if let Some(report) = crate::mem::test_state::device_report::image_format_list() {
+        return report;
+    }
+    IMAGE_FORMAT_LIST.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Whether a sampled image view may carry a minimum LOD (`VkImageViewMinLodCreateInfoEXT`, feature `minLod` enabled).
@@ -1397,6 +1411,8 @@ fn init_inner() -> Result<(), String> {
         // reported the samplers.)
         let mirror_clamp = f12_supported.sampler_mirror_clamp_to_edge != 0;
         MIRROR_CLAMP.store(mirror_clamp, std::sync::atomic::Ordering::Relaxed);
+        let dev_version = instance.get_physical_device_properties(pdev).api_version;
+        IMAGE_FORMAT_LIST.store(vk::api_version_major(dev_version) > 1 || vk::api_version_minor(dev_version) >= 2, std::sync::atomic::Ordering::Relaxed);
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
             .sampler_mirror_clamp_to_edge(mirror_clamp)
             .buffer_device_address(device_addresses)

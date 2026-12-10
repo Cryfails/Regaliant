@@ -612,6 +612,65 @@ fn texture_3d_bytes_levels(words: &[u32; 8], all_levels: bool) -> Result<super::
     Ok(super::compute::GuestRange { base: t.base, len: layout.slice_size })
 }
 
+/// The sRGB twin of a UNORM format: the format of the same texel layout whose texels the sampler decodes from sRGB (Vulkan, "Format
+/// Compatibility Classes": a `_UNORM` and its `_SRGB` format of one name are in one compatibility class, so an image made as one can be
+/// viewed as the other when it is made with `VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT`). The formats the port's T# decode makes that have a twin:
+/// the 8-bit ones and the block-compressed BC1, BC2, BC3 and BC7 (the ones `view_format_is_srgb` lists as sRGB). None for every other.
+pub(super) fn srgb_twin(format: vk::Format) -> Option<vk::Format> {
+    use vk::Format as F;
+    Some(match format {
+        F::R8_UNORM => F::R8_SRGB,
+        F::R8G8_UNORM => F::R8G8_SRGB,
+        F::R8G8B8A8_UNORM => F::R8G8B8A8_SRGB,
+        F::B8G8R8A8_UNORM => F::B8G8R8A8_SRGB,
+        F::A8B8G8R8_UNORM_PACK32 => F::A8B8G8R8_SRGB_PACK32,
+        F::BC1_RGB_UNORM_BLOCK => F::BC1_RGB_SRGB_BLOCK,
+        F::BC1_RGBA_UNORM_BLOCK => F::BC1_RGBA_SRGB_BLOCK,
+        F::BC2_UNORM_BLOCK => F::BC2_SRGB_BLOCK,
+        F::BC3_UNORM_BLOCK => F::BC3_SRGB_BLOCK,
+        F::BC7_UNORM_BLOCK => F::BC7_SRGB_BLOCK,
+        _ => return None,
+    })
+}
+
+/// Whether the format is an sRGB one that has a UNORM twin (`srgb_twin`'s other side): a force-degamma S# over it forces what it already is.
+pub(super) fn is_srgb_format(format: vk::Format) -> bool {
+    use vk::Format as F;
+    matches!(
+        format,
+        F::R8_SRGB | F::R8G8_SRGB | F::R8G8B8A8_SRGB | F::B8G8R8A8_SRGB | F::A8B8G8R8_SRGB_PACK32 | F::BC1_RGB_SRGB_BLOCK | F::BC1_RGBA_SRGB_BLOCK | F::BC2_SRGB_BLOCK | F::BC3_SRGB_BLOCK | F::BC7_SRGB_BLOCK
+    )
+}
+
+/// The format of the view a force-degamma sampler (S# word 0 bit 20, RDNA2 ISA Table 46: "force format to srgb if data_format allows")
+/// reads an image of T# format `format` through, when the image was made viewable as `pair` (`Entry::srgb_pair`): an sRGB format is its
+/// own view (forcing sRGB on what is sRGB is no change); a UNORM format with an sRGB twin reads through the twin, which the image must have
+/// been made with (`image_format_list` and a format list of exactly the two); every other format has no twin: refused by name. Pure.
+pub(super) fn degamma_view_format(format: vk::Format, image_format: vk::Format, pair: Option<vk::Format>) -> Result<vk::Format, &'static str> {
+    if is_srgb_format(format) {
+        return Ok(format);
+    }
+    let twin = srgb_twin(format).ok_or(name::TEXTURE_DEGAMMA_NO_PAIR)?;
+    // The view format must be one the image was declared with: its own format or the twin of it.
+    if twin == image_format || pair == Some(twin) { Ok(twin) } else { Err(name::TEXTURE_DEGAMMA_NO_VIEW_FORMAT) }
+}
+
+/// Whether an image of Vulkan format `image_format` (declared viewable as `pair`) must be made again, viewable as the twin, before a
+/// force-degamma sampler reads a T# of `format` through the sRGB view (`degamma_view_format` would refuse it): the T# format has a twin
+/// that is neither the image's own format nor what it was declared with. An sRGB T# format, a format without a twin and an image already
+/// declared with its twin need nothing. Pure.
+pub(super) fn needs_srgb_pair(format: vk::Format, image_format: vk::Format, pair: Option<vk::Format>) -> bool {
+    !is_srgb_format(format) && srgb_twin(format).is_some_and(|twin| twin != image_format && pair != Some(twin))
+}
+
+/// The sRGB twin an image of `format` is declared viewable as when it is made (`MUTABLE_FORMAT` and a format list of exactly the format and
+/// its twin): the twin of `format` when the device offers image format lists (`vk::image_format_list`, Vulkan 1.2 core) and an image of the
+/// shape can be made so (`supported`); None otherwise (a device without lists keeps every image as it was: a force-degamma use of it is
+/// `texture_force_degamma_no_view_format`). Pure.
+pub(super) fn srgb_pair_of(format: vk::Format, lists: bool, supported: bool) -> Option<vk::Format> {
+    srgb_twin(format).filter(|_| lists && supported)
+}
+
 pub(super) fn is_int(format: vk::Format) -> bool {
     let n = format!("{format:?}");
     n.contains("UINT") || n.contains("SINT")
@@ -670,9 +729,11 @@ impl NativeImages {
 
     pub(super) fn sampler_inner(&mut self, s: &[u32; 4], compare: bool, uses: rres_sampler::SampleUses) -> Result<vk::Sampler, &'static str> {
         let border = uses.border_dst_sel;
-        // The memo key holds what the decode reads of the uses (the border mapping and `non_volume`): a sampler made under the proof of
-        // non-volume views is not handed to a use without it.
-        let key = (*s, compare, border, uses.non_volume);
+        // The memo key holds what the decode reads of the uses (the border mapping, `non_volume`, `perf_mod` and `degamma_view`): a sampler
+        // made under the proof of non-volume views, or under one perf_mod, is not handed to a use without it (the count by name and the
+        // secondary bias differ), and the S# bit `force_degamma` makes a sampler only under the proof of the sRGB views (else it is refused).
+        // The Vulkan sampler of a force-degamma S# is the one of the same words with the bit clear (`sampler_states`): the view is what differs.
+        let key = (*s, compare, border, uses.non_volume, uses.perf_mod, uses.degamma_view);
         if let Some(&v) = self.samplers.get(&key) {
             return Ok(v);
         }
@@ -729,6 +790,36 @@ impl NativeImages {
         Ok(sampler)
     }
 
+    /// The sRGB twin the image of plan `p` is made viewable as (`srgb_pair_of`): the twin of its format when the device offers image format
+    /// lists and creates a 2D image of the format, `usage` and this size with `MUTABLE_FORMAT` and the list {format, twin}. Vulkan spec,
+    /// `vkGetPhysicalDeviceImageFormatProperties2` with a `VkImageFormatListCreateInfo` in the chain: "returns `VK_ERROR_FORMAT_NOT_SUPPORTED`
+    /// if the combination of parameters is not supported by the implementation for use in vkCreateImage", and `maxExtent`, `maxArrayLayers`
+    /// and `maxMipLevels` bound it. A volume is not made so. Cost: one driver call the first time a (format, usage, cube compatible)
+    /// combination is asked, none after; no work for a format without a twin.
+    pub(super) fn srgb_pair_for(&mut self, format: vk::Format, usage: vk::ImageUsageFlags, cube_ok: bool, volume: bool, (width, height, layers, levels): (u32, u32, u32, u32)) -> Option<vk::Format> {
+        let twin = srgb_twin(format)?;
+        if volume || !crate::gpu::vk::image_format_list() {
+            return None;
+        }
+        let c = ctx();
+        let limits = *self.srgb_limits.entry((format.as_raw(), usage.as_raw(), cube_ok)).or_insert_with(|| {
+            let formats = [format, twin];
+            let mut list = vk::ImageFormatListCreateInfo::default().view_formats(&formats);
+            let info = vk::PhysicalDeviceImageFormatInfo2::default()
+                .format(format)
+                .ty(vk::ImageType::TYPE_2D)
+                .tiling(vk::ImageTiling::OPTIMAL)
+                .usage(usage)
+                .flags(vk::ImageCreateFlags::MUTABLE_FORMAT | if cube_ok { vk::ImageCreateFlags::CUBE_COMPATIBLE } else { vk::ImageCreateFlags::empty() })
+                .push_next(&mut list);
+            let mut out = vk::ImageFormatProperties2::default();
+            unsafe { c.instance.get_physical_device_image_format_properties2(c.pdev, &info, &mut out) }
+                .ok()
+                .map(|_| (out.image_format_properties.max_extent.width.min(out.image_format_properties.max_extent.height), out.image_format_properties.max_array_layers, out.image_format_properties.max_mip_levels))
+        });
+        srgb_pair_of(format, true, limits.is_some_and(|(extent, max_layers, mips)| width <= extent && height <= extent && layers <= max_layers && levels <= mips))
+    }
+
     pub(super) fn view(&mut self, base: u64, key: ViewKey) -> Result<vk::ImageView, &'static str> {
         let e = self.surfaces.get_mut(&base).ok_or(name::IMAGE_CREATE)?;
         Self::view_in(e, base, key)
@@ -776,7 +867,8 @@ impl NativeImages {
         match self.texture_surface_of(io, tsharp, write, uses) {
             // `--run-all`: a reader of memory another description of it made or a buffer wrote gets an image of its own description
             // made from the arena's bytes (`side_texture`); a strict run keeps the refusal.
-            Err(why) if self.stand.on && !write && matches!(why, name::SURFACE_ALIAS | name::IMAGE_PLANE_BUFFER_WRITE) => {
+            // (A force-degamma use is refused: the made image has no sRGB view, `texture_force_degamma_no_view_format`.)
+            Err(why) if self.stand.on && !write && !uses.degamma && matches!(why, name::SURFACE_ALIAS | name::IMAGE_PLANE_BUFFER_WRITE) => {
                 let s = self.spec_face(tsharp, uses, write)?;
                 self.side_texture(io, &s, why)
             }
@@ -796,10 +888,28 @@ impl NativeImages {
             return Err(why);
         }
         let t = &s.t;
+        // A force-degamma S# reads the image through the sRGB twin of its format (`degamma_view_format`): one view for every use of the image
+        // (a use that is not such a sample, or a store, is `texture_force_degamma_mixed_uses`), a format with a twin, and never a depth plane.
+        if uses.degamma {
+            if uses.no_degamma || write {
+                return Err(name::TEXTURE_DEGAMMA_MIXED);
+            }
+            if !is_srgb_format(s.format) && srgb_twin(s.format).is_none() {
+                return Err(name::TEXTURE_DEGAMMA_NO_PAIR);
+            }
+            // The guest image is read through an sRGB view: from now on every image made of it is viewable as the twin (`srgb_family`), so an
+            // image made for this use has the pair at once and one held plain is made again by `srgb_remake`.
+            if srgb_twin(s.format).is_some() {
+                self.srgb_family.insert(t.base);
+            }
+        }
         // The view's minimum LOD (the T# MIN_LOD field): a clamp on the sampled view, or a named refusal.
         let min_lod = view_min_lod(t, s.view_levels, write, crate::gpu::vk::image_view_min_lod())?;
         // The stencil plane of a depth image: the T# at its base reads the image's stencil aspect.
         if let Some(&dbase) = self.stencil_of.get(&t.base) {
+            if uses.degamma {
+                return Err(name::TEXTURE_DEGAMMA_NO_PAIR);
+            }
             self.touch(io, dbase, true, false);
             if let Some(f) = self.facts(dbase) {
                 return match self.stencil_surface(io, &s, write, dbase, &f) {
@@ -844,6 +954,10 @@ impl NativeImages {
         });
         self.touch(io, t.base, same, s.dcc);
         let depth_read = self.facts(t.base).is_some_and(|f| reads_depth_plane(&f, &s));
+        // (A depth plane, a compare twin or a depth image has no sRGB twin: `degamma_view_format`.)
+        if uses.degamma && (depth_read || twin.is_some()) {
+            return Err(name::TEXTURE_DEGAMMA_NO_PAIR);
+        }
         if depth_read && matches!(s.dim, Dim::Cube | Dim::CubeArray) {
             return Err(name::SURFACE_ALIAS);
         }
@@ -990,9 +1104,20 @@ impl NativeImages {
         };
         let (comps, levels) = if write { (IDENTITY, (s.base_level, 1)) } else { (s.swizzle, (s.base_level, s.view_levels)) };
         let aspect = self.surfaces[&t.base].aspect;
+        // The sRGB view of a force-degamma sampler: the twin of the T#'s format, which the image must have been declared with.
+        let view_format = if uses.degamma {
+            // An image made plain is made again viewable as the twin, once, the first time a force-degamma sampler reads it (`srgb_remake`).
+            if self.surfaces.get(&t.base).is_some_and(|e| needs_srgb_pair(s.format, e.format, e.srgb_pair)) {
+                self.srgb_remake(io, t.base)?;
+            }
+            let e = &self.surfaces[&t.base];
+            degamma_view_format(s.format, e.format, e.srgb_pair)?
+        } else {
+            s.format
+        };
         let key = ViewKey {
             ty: ty.as_raw(),
-            format: s.format.as_raw(),
+            format: view_format.as_raw(),
             aspect: aspect.as_raw(),
             comps: [comps.r.as_raw(), comps.g.as_raw(), comps.b.as_raw(), comps.a.as_raw()],
             levels,
@@ -1003,7 +1128,12 @@ impl NativeImages {
         let view = self.view(t.base, key)?;
         let image = self.surfaces[&t.base].image;
         let extent = vk::Extent3D { width: (t.width >> s.base_level).max(1), height: (t.height >> s.base_level).max(1), depth: s.depth };
-        Ok(self.remember(Surface { base: t.base, image, view, format: s.format, extent, aspect, image_aspect: aspect }, write))
+        let surface = Surface { base: t.base, image, view, format: s.format, extent, aspect, image_aspect: aspect };
+        // (The sRGB view of a force-degamma use is no image's representative view: `remember` keeps the first plain one.)
+        if view_format != s.format {
+            return Ok(surface);
+        }
+        Ok(self.remember(surface, write))
     }
 
     /// The view of the depth plane of the depth image held at `base` that a T# reads (R32 over D32, R16 over D16): the image's own

@@ -1252,6 +1252,13 @@ pub struct ImageUses {
     /// Some use of the resource is not that fetch (a load, a store, an atomic, a compare, a sampler with the bit clear or one the stage
     /// cannot read, TFE or LWE set): what a non-resident texel gives it is not defined by a source the port holds.
     pub prt_unproven: bool,
+    /// Some sampling use of the resource goes through a sampler whose S# has `force_degamma` (word 0 bit 20, RDNA2 ISA Table 46: "force
+    /// format to srgb if data_format allows"): the resource's view is then the sRGB twin of its format (`srgb_view`). False when no use does.
+    pub degamma: bool,
+    /// With `degamma`: some use of the resource (or of another binding of the same T# in the draw) is not such a sampling use (a sampler
+    /// without the bit, a gather, a load, a store, a sampler the stage cannot read). One view cannot be both: the image store refuses it by
+    /// name (`texture_force_degamma_mixed_uses`). False when `degamma` is false.
+    pub no_degamma: bool,
     /// The mip levels a fetch of the resource can reach, from its instructions and the S# each samples with
     /// ([`LevelReach`]); not known (the whole view) when the stage says nothing.
     pub reach: LevelReach,
@@ -1349,8 +1356,15 @@ impl ImageUses {
         self.prt_proven && !self.prt_unproven
     }
 
+    /// Every use of the resource is a sample through a force-degamma sampler: its view is the sRGB twin of its format.
+    pub fn srgb_view(&self) -> bool {
+        self.degamma && !self.no_degamma
+    }
+
     pub fn merge(self, o: ImageUses) -> ImageUses {
         ImageUses {
+            degamma: self.degamma || o.degamma,
+            no_degamma: self.no_degamma || o.no_degamma,
             sample: self.sample || o.sample,
             gather: self.gather || o.gather,
             fetch: self.fetch || o.fetch,

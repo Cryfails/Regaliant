@@ -1443,6 +1443,7 @@ impl ComputeConsumer {
 use super::issue::arena::RangeSet;
 use super::issue::seam::{Arena, BufRef, Ctx, DispatchConsumer, Hole, ImageStore, Surface, Unrun, Use, hole};
 use crate::gpu::desc::{Tsharp, Vsharp};
+use compare::SampleUses;
 use rdna::analysis::{Plan, ResKind};
 use rdna::translate::{self as tr, ImageDim, NumClass, ResSpec};
 
@@ -1751,7 +1752,7 @@ enum Bound {
     Mips { res: usize, binding: u32, surfaces: Vec<Surface>, levels: Vec<u32>, words: [u32; 8] },
     /// `border`: the border colour mapping the sampler object carries (`images::border_map`). `compare`: the row of the comparing
     /// form of the S# (`compare.rs`): the sampler has `compareEnable` and the S# DEPTH_COMPARE_FUNC as its `compareOp`.
-    Sampler { res: usize, binding: u32, sampler: vk::Sampler, words: [u32; 4], border: Option<(u16, bool)>, compare: bool },
+    Sampler { res: usize, binding: u32, sampler: vk::Sampler, words: [u32; 4], border: Option<(u16, bool)>, compare: bool, perf_mod: Option<u8> },
     /// An image table of a bindless program: `binding` is the array its entries are elements of; each usable entry has
     /// its surface, the others their reason (index, why, T# base) for the refusal ring's notes.
     Table { res: usize, binding: u32, spec: ResSpec, entries: Vec<(u32, [u32; 8], Surface)>, failed: Vec<(u32, String, u64)>, len: u32, classed: Option<[u32; 3]>, over: u32 },
@@ -2637,6 +2638,9 @@ impl SeamCompute {
         let mut bound: Vec<Bound> = Vec::with_capacity(plan.resources.len());
         // What the store proof is asked about (`overwrite.rs`): the cells a stored-only storage image owes the arena no bytes of.
         let ovw = overwrite::Launch { user: &user, groups, local, whole_groups };
+        // The image resources whose view is the sRGB twin of the format (`ImageUses::srgb_view`, a force-degamma S# reads them alone): the
+        // key purpose of their views (`Purpose::srgb_of`) and the proof a force-degamma sampler needs (`sampler_uses`).
+        let mut srgb_res = vec![false; plan.resources.len()];
         // The sampler resources the device reads that have pair rows (`sampler_pairs`).
         // The pair rows of the samplers the device reads: (the job's place in `jobs`, the S# resource, the image resource, the pair).
         let mut gpu_pair_jobs: Vec<(usize, usize, usize, usize)> = Vec::new();
@@ -2959,6 +2963,8 @@ impl SeamCompute {
                         block[ri + tr::RES_INFO_DWORDS as usize * i + tr::IMAGE_CLASS_INFO as usize] = num_class(t.format).code();
                     }
                     uses.reach = dispatch_reach(analysed.fetches.get(i), plan, |p| match guest.chain_prov(p, &user, code_base) { Ok(Val::Known(x)) => Some(x), _ => None });
+                    (uses.degamma, uses.no_degamma) = dispatch_degamma(analysed.fetches.get(i), plan, |p| match guest.chain_prov(p, &user, code_base) { Ok(Val::Known(x)) => Some(x), _ => None });
+                    srgb_res[i] = uses.srgb_view();
                     if slot.mips {
                         // A storage image the program stores to at levels its stores name: one view per level from the T#'s base.
                         // A read of it, more levels than views, or levels no proof names are refused by name (the dispatch's
@@ -3013,8 +3019,14 @@ impl SeamCompute {
                     let s = [w[0], w[1], w[2], w[3]];
                     // One bound sampler for each row of the S# the program has: the plain form, the comparing form, or both.
                     for row in compare::sampler_rows(&slots, i) {
-                        let sampler = compare::sampler_of(&mut *cx.images, &s, row.compare, None).map_err(|n| Why::named(refusal::SAMPLER_UNRESOLVED, n, at.packet))?;
-                        bound.push(Bound::Sampler { res: i, binding: row.binding, sampler, words: s, border: None, compare: row.compare });
+                        // An S# whose decode reads what the dispatch proves of its images (`compare::reads_uses`: a z filter apart from the xy
+                        // request, a secondary LOD bias) is made below, once every image is bound.
+                        let sampler = if compare::reads_uses(s) {
+                            vk::Sampler::null()
+                        } else {
+                            compare::sampler_of(&mut *cx.images, &s, row.compare, SampleUses::default()).map_err(|n| Why::named(refusal::SAMPLER_UNRESOLVED, n, at.packet))?
+                        };
+                        bound.push(Bound::Sampler { res: i, binding: row.binding, sampler, words: s, border: None, compare: row.compare, perf_mod: None });
                     }
                 }
                 ResKind::ImageTable => {
@@ -3031,7 +3043,9 @@ impl SeamCompute {
                             continue;
                         }
                     };
-                    let uses = super::issue::seam::ImageUses { reach: dispatch_reach(analysed.fetches.get(i), plan, |p| match guest.chain_prov(p, &user, code_base) { Ok(Val::Known(x)) => Some(x), _ => None }), ..analysed.image_uses.get(i).copied().unwrap_or_default() };
+                    let (degamma, no_degamma) = dispatch_degamma(analysed.fetches.get(i), plan, |p| match guest.chain_prov(p, &user, code_base) { Ok(Val::Known(x)) => Some(x), _ => None });
+                    let uses = super::issue::seam::ImageUses { reach: dispatch_reach(analysed.fetches.get(i), plan, |p| match guest.chain_prov(p, &user, code_base) { Ok(Val::Known(x)) => Some(x), _ => None }), degamma, no_degamma, ..analysed.image_uses.get(i).copied().unwrap_or_default() };
+                    srgb_res[i] = uses.srgb_view();
                     let mut entries = Vec::new();
                     let mut failed: Vec<(u32, String, u64)> = Vec::new();
                     for (k, entry) in read.iter().enumerate() {
@@ -3135,6 +3149,12 @@ impl SeamCompute {
                     _ => continue,
                 };
                 let named = |n: &'static str| Why::named(refusal::SAMPLER_UNRESOLVED, n, at.packet);
+                // What the dispatch proves of the views this S# samples (the images are all bound by now): the proof that none is a volume
+                // and the one perf_mod of their T#s, which the decode reads for the z filter count and the secondary LOD bias. The S#
+                // words that read neither are not looked at (one `reads_uses` test); their sampler was made above, as before.
+                let reads = compare::reads_uses(words);
+                let paired = pairs.iter().any(|p| p.1 == res);
+                let base = if reads { compare::sampler_row_proof(plan, &bound, &srgb_res, res, words, paired, compare::sampler_uses(plan, &analysed.mimg, &bound, res, words)).map_err(named)? } else { SampleUses::default() };
                 // The mapping an S# needs with a view: the named refusal for a custom border under a view that remaps it, and for a view
                 // whose T# the device reads when the S# border is opaque black or addresses with its border (the view's format is unknown).
                 let unresolved = |t: Option<[u32; 8]>| -> Result<Option<(u16, bool)>, Why> {
@@ -3161,26 +3181,38 @@ impl SeamCompute {
                         [m] => *m,
                         _ => return Err(Why::at(super::draw::refusal::SAMPLER_BORDER_FIXED_LAYOUT, at.packet)),
                     };
-                    if map.is_some() {
-                        let made = compare::sampler_of(&mut *cx.images, &words, compare, map).map_err(named)?;
-                        if let Bound::Sampler { sampler, border, .. } = &mut bound[k] {
+                    if map.is_some() || reads {
+                        let made = compare::sampler_of(&mut *cx.images, &words, compare, SampleUses { border_dst_sel: map, ..base }).map_err(named)?;
+                        if let Bound::Sampler { sampler, border, perf_mod, .. } = &mut bound[k] {
                             *sampler = made;
                             *border = map;
+                            *perf_mod = base.perf_mod;
                         }
                     }
                     continue;
                 }
-                // The pair rows of this sampler: the sampler objects made once for each distinct mapping.
-                let mut made: Vec<(Option<(u16, bool)>, usize)> = Vec::new();
-                let mut sampler_for = |images: &mut dyn super::issue::seam::ImageStore, m: Option<(u16, bool)>, pair_samplers: &mut Vec<(u32, vk::Sampler, Key)>| -> Result<usize, Why> {
-                    if let Some(&(_, s)) = made.iter().find(|(x, _)| *x == m) {
+                // The bind row of a sampler held per pair: made here when its decode reads the proof (above, otherwise).
+                if reads {
+                    let made = compare::sampler_of(&mut *cx.images, &words, compare, base).map_err(named)?;
+                    if let Bound::Sampler { sampler, perf_mod, .. } = &mut bound[k] {
+                        *sampler = made;
+                        *perf_mod = base.perf_mod;
+                    }
+                }
+                // The pair rows of this sampler: the sampler objects made once for each distinct (mapping, perf_mod). The perf_mod is the one of
+                // the pair's own image (`rres_sampler::perf_mod_of_use`: the secondary LOD bias of the S# is scaled by the T# perf_mod), so one S#
+                // used with images of different perf_mod has an object for each.
+                let mut made: Vec<((Option<(u16, bool)>, Option<u8>), usize)> = Vec::new();
+                let mut sampler_for = |images: &mut dyn super::issue::seam::ImageStore, key: (Option<(u16, bool)>, Option<u8>), pair_samplers: &mut Vec<(u32, vk::Sampler, Key)>| -> Result<usize, Why> {
+                    if let Some(&(_, s)) = made.iter().find(|(x, _)| *x == key) {
                         return Ok(s);
                     }
-                    let s = compare::sampler_of(images, &words, compare, m).map_err(named)?;
-                    pair_samplers.push((binding, s, Key::ssharp(&words, compare, m)));
-                    made.push((m, pair_samplers.len() - 1));
+                    let s = compare::sampler_of(images, &words, compare, SampleUses { border_dst_sel: key.0, perf_mod: key.1, ..base }).map_err(named)?;
+                    pair_samplers.push((binding, s, Key::ssharp_perf(&words, compare, key.0, key.1)));
+                    made.push((key, pair_samplers.len() - 1));
                     Ok(pair_samplers.len() - 1)
                 };
+                let perf_of = |t: Option<&[u32; 8]>| compare::perf_mod_of_use(words, t);
                 for (pk, &(img, _)) in pairs.iter().enumerate().filter(|(_, p)| p.1 == res) {
                     // The comparing form's dwords of a pair are the second half of its row (`pair_block_offset`); a pair no depth-comparing
                     // sample uses has none to fill.
@@ -3201,21 +3233,23 @@ impl SeamCompute {
                             _ => None,
                         });
                         let none_map = if entries.is_some() { None } else { unresolved(None)? };
-                        let none = sampler_for(&mut *cx.images, none_map, &mut pair_samplers)?;
+                        // (The null slot's image is read by nothing a bias scales: it takes the perf_mod of the table's first entry, as the draw's.)
+                        let none_perf = entries.and_then(|e| e.first()).and_then(|(_, t, _)| perf_of(Some(t)));
+                        let none = sampler_for(&mut *cx.images, (none_map, none_perf), &mut pair_samplers)?;
                         for e in 0..n {
                             pair_fills.push((at_of(e), none));
                         }
                         for (e, t, _) in entries.into_iter().flatten() {
-                            let m = unresolved(Some(*t))?;
-                            if m.is_some() {
-                                let s = sampler_for(&mut *cx.images, m, &mut pair_samplers)?;
+                            let key = (unresolved(Some(*t))?, perf_of(Some(t)));
+                            if key != (none_map, none_perf) {
+                                let s = sampler_for(&mut *cx.images, key, &mut pair_samplers)?;
                                 pair_fills.push((at_of(*e as usize), s));
                             }
                         }
                     } else {
                         let t = image_t(&bound, img);
-                        let m = unresolved(t)?;
-                        let s = sampler_for(&mut *cx.images, m, &mut pair_samplers)?;
+                        let key = (unresolved(t)?, perf_of(t.as_ref()));
+                        let s = sampler_for(&mut *cx.images, key, &mut pair_samplers)?;
                         pair_fills.push((row, s));
                     }
                 }
@@ -3340,21 +3374,22 @@ impl SeamCompute {
                 block[at_dword] = pair_slots[s];
             }
             let write_of = |image: vk::Image| images.iter().any(|(s, w)| s.image == image && *w);
-            let sampled = |gpu: &mut dyn CsGpu, surface: &Surface, binding: u32, words: &[u32; 8]| {
+            let sampled = |gpu: &mut dyn CsGpu, surface: &Surface, binding: u32, words: &[u32; 8], srgb: bool| {
                 let (layout, purpose) = if write_of(surface.image) { (LAYOUT_WRITE, Purpose::Sampled) } else { (LAYOUT_READ, Purpose::SampledReadOnly) };
-                gpu.slot_sampled(surface.view, layout, binding, Key::tsharp(words, purpose))
+                // The sRGB view of a force-degamma use is a view of its own, so a key of its own.
+                gpu.slot_sampled(surface.view, layout, binding, Key::tsharp(words, if srgb { purpose.srgb_of() } else { purpose }))
             };
             for b in &bound {
                 match b {
                     Bound::Image { res, binding, surface, written, words } => {
-                        let slot = if *written { self.gpu.slot_storage(surface.view, *binding, Key::tsharp(words, Purpose::Storage)) } else { sampled(&mut *self.gpu, surface, *binding, words) }.map_err(Why::new)?;
+                        let slot = if *written { self.gpu.slot_storage(surface.view, *binding, Key::tsharp(words, Purpose::Storage)) } else { sampled(&mut *self.gpu, surface, *binding, words, srgb_res[*res]) }.map_err(Why::new)?;
                         if slot.binding != *binding {
                             return Err(Why::new(super::bindless::BINDING_DIFFERS));
                         }
                         block[bind_at + tr::BIND_INFO_DWORDS as usize * res] = slot.index;
                     }
-                    Bound::Sampler { res, binding, sampler, words, border, compare } => {
-                        let slot = self.gpu.slot_sampler(*sampler, Key::ssharp(words, *compare, *border)).map_err(Why::new)?;
+                    Bound::Sampler { res, binding, sampler, words, border, compare, perf_mod } => {
+                        let slot = self.gpu.slot_sampler(*sampler, Key::ssharp_perf(words, *compare, *border, *perf_mod)).map_err(Why::new)?;
                         if slot.binding != *binding {
                             return Err(Why::new(super::bindless::BINDING_DIFFERS));
                         }
@@ -3368,7 +3403,7 @@ impl SeamCompute {
                             .iter()
                             .map(|(k, words, surface)| {
                                 let (layout, purpose) = if write_of(surface.image) { (LAYOUT_WRITE, Purpose::Sampled) } else { (LAYOUT_READ, Purpose::SampledReadOnly) };
-                                super::bindless::TableEntry { index: *k, words: *words, view: surface.view, layout, purpose, base: surface.base }
+                                super::bindless::TableEntry { index: *k, words: *words, view: surface.view, layout, purpose: if srgb_res[*res] { purpose.srgb_of() } else { purpose }, base: surface.base }
                             })
                             .collect();
                         let (indices, slot_failed) = match classed {
@@ -4285,6 +4320,20 @@ fn take_image(
 /// The levels the `fetches` of one image resource can reach in this dispatch (`LevelReach`): the program's fetches (`Analysed::fetches`)
 /// with the S# words of the samplers they use, each word read as `word` reads it (None: a descriptor a shader wrote, or one that does not
 /// read, which leaves the sampler unresolved and the whole view).
+/// The `force_degamma` flags of `ImageUses` (`degamma`, `no_degamma`) of an image resource of the program, from its fetches and the S# words
+/// the dispatch reads (`images::degamma_of_fetches`; the words are known when every dword of the sampler resource is a proven value).
+fn dispatch_degamma(fetches: Option<&Vec<super::images::Fetch>>, plan: &Plan, word: impl Fn(&rdna::analysis::Prov) -> Option<u32>) -> (bool, bool) {
+    let Some(fetches) = fetches else { return (false, false) };
+    super::images::degamma_of_fetches(fetches, |j| {
+        let r = plan.resources.get(j).filter(|r| r.kind == ResKind::Sampler)?;
+        let mut w = [0u32; 4];
+        for (k, p) in r.dwords.iter().take(4).enumerate() {
+            w[k] = word(p)?;
+        }
+        Some(w)
+    })
+}
+
 fn dispatch_reach(fetches: Option<&Vec<super::images::Fetch>>, plan: &Plan, word: impl Fn(&rdna::analysis::Prov) -> Option<u32>) -> super::issue::seam::LevelReach {
     let Some(fetches) = fetches else { return Default::default() };
     super::images::reach_of_fetches(fetches, |j| {

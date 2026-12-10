@@ -541,6 +541,7 @@ impl StageIo {
         let mut image_uses = form_uses(super::images::image_uses(insts, &tr.plan), &tr.spec.resources, &tr.plan);
         prt_zero_uses(insts, &tr.plan, &resources, &mut image_uses);
         level_reach_uses(insts, &tr.plan, &resources, &mut image_uses);
+        degamma_uses(insts, &tr.plan, &resources, &mut image_uses);
         let store_form = super::stagedecode::store_form_bindless(&tr.spec);
         StageIo {
             code_hash,
@@ -1963,31 +1964,75 @@ impl StageIo {
                 _ => return Err(refusal::SAMPLER_BORDER_FIXED_LAYOUT),
             }
         }
-        Ok(crate::gpu::native_pass::rres_sampler::SampleUses { plain_2d_only: any && ok, border_dst_sel, non_volume })
+        // The perf_mod the S#'s secondary LOD bias is scaled by (RDNA2 ISA Table 46, "lod bias sec ... scaled by T#.perf_modulation"): asked of
+        // the resolved T#s only when the S# has a secondary bias, so a sampler without one keeps one memo entry. One pass over the S#'s
+        // images, once per stage build of the draw; None (unknown or mixed) makes the decode refuse `lod_bias_sec` by name.
+        let perf_mod = match self.resources.get(smp) {
+            Some(Resolved::Sampler(s)) if crate::gpu::native_pass::rres_sampler::lod_bias_sec_raw(*s) != 0 => {
+                let ts = self.sampled_with(smp);
+                crate::gpu::native_pass::rres_sampler::common_perf_mod(ts.iter().map(|t| t.as_ref()))
+            }
+            _ => None,
+        };
+        // `force_degamma` (RDNA2 ISA Table 46: "force format to srgb if data_format allows"): the sampler is read as the sRGB view of every image
+        // it samples, which holds only when each of those image resources is read through force-degamma samplers alone (`ImageUses::srgb_view`);
+        // an image that is also read another way is `texture_force_degamma_mixed_uses`. (Whether the T# formats have an sRGB twin is the image
+        // store's: `texture_force_degamma_no_srgb_pair`.) Cost: a bit test of the S#; for a force-degamma S#, one pass over its sample uses.
+        let degamma_view = match self.resources.get(smp) {
+            Some(Resolved::Sampler(s)) if crate::gpu::native_pass::rres_sampler::force_degamma(*s) => {
+                let mut imgs = self.sample_uses.iter().filter(|u| u.1 == smp).map(|u| u.0).peekable();
+                if imgs.peek().is_none() || !imgs.all(|i| self.image_uses_of(i).srgb_view()) {
+                    return Err(super::images::name::TEXTURE_DEGAMMA_MIXED);
+                }
+                true
+            }
+            _ => false,
+        };
+        Ok(crate::gpu::native_pass::rres_sampler::SampleUses { plain_2d_only: any && ok, border_dst_sel, non_volume, perf_mod, degamma_view })
     }
 
-    /// The sampler uses of one pair row, each as the (S# words, uses) key of `group.samplers` and the border mapping it carries: for
-    /// an image resource one use; for an image table the distinct mappings its entries need (an entry without a T# needs none).
-    /// Every sampler object the pair needs, for the plain and the comparing form the pair has.
-    fn pair_uses(&self, p: &PairRow) -> Result<Vec<(Option<(u16, bool)>, crate::gpu::native_pass::rres_sampler::SampleUses)>, &'static str> {
+    /// The sampler uses of one pair row, each as the (S# words, uses) key of `group.samplers` and the sampler object it names (`PairKey`: the
+    /// border mapping it carries and the perf_mod its secondary LOD bias is scaled by): for an image resource one use; for an image table the
+    /// distinct (mapping, perf_mod) its entries need (an entry without a T# needs none, and takes the perf_mod of the table's first entry
+    /// with one: its image is the null slot, which no bias scales anything of). Every sampler object the pair needs, for the plain and the
+    /// comparing form the pair has.
+    ///
+    /// The perf_mod is the pair's own image's (`rres_sampler::perf_mod_of_use`: RDNA2 ISA T# table "perf mod ... scales sampler's perf Z, perf
+    /// mip, aniso-bias, lod-bias-sec"): a sampler held per pair has one object for each image, so one S# used with images of different
+    /// perf_mod is one sampler object for each, with its own folded bias (`SampleUses::perf_mod`). Cost: a field read per pair or table entry
+    /// of an S# with a secondary bias, nothing for any other S#.
+    fn pair_uses(&self, p: &PairRow) -> Result<Vec<(PairKey, crate::gpu::native_pass::rres_sampler::SampleUses)>, &'static str> {
         let base = self.uses_of(p.smp, false, true)?;
-        let mut maps: Vec<Option<(u16, bool)>> = Vec::new();
-        let mut push = |b: Option<(u16, bool)>| {
-            if !maps.contains(&b) {
-                maps.push(b);
+        let words = match self.resources.get(p.smp) {
+            Some(Resolved::Sampler(s)) => Some(*s),
+            _ => None,
+        };
+        let perf = |t: Option<&[u32; 8]>| words.and_then(|s| crate::gpu::native_pass::rres_sampler::perf_mod_of_use(s, t));
+        let mut keys: Vec<PairKey> = Vec::new();
+        let mut push = |k: PairKey| {
+            if !keys.contains(&k) {
+                keys.push(k);
             }
         };
         match self.resources.get(p.img) {
-            Some(Resolved::Image(t)) => push(self.border_for(p.smp, Some(&t.raw))?),
+            Some(Resolved::Image(t)) => push((self.border_for(p.smp, Some(&t.raw))?, perf(Some(&t.raw)))),
             Some(Resolved::ImageTable(e)) => {
-                push(None);
+                push((None, self.null_perf(p.smp, e)));
                 for t in e.iter().flatten() {
-                    push(self.border_for(p.smp, Some(&t.raw))?);
+                    push((self.border_for(p.smp, Some(&t.raw))?, perf(Some(&t.raw))));
                 }
             }
-            _ => push(self.border_for(p.smp, None)?),
+            _ => push((self.border_for(p.smp, None)?, perf(None))),
         }
-        Ok(maps.into_iter().map(|b| (b, crate::gpu::native_pass::rres_sampler::SampleUses { border_dst_sel: b, ..base })).collect())
+        Ok(keys.into_iter().map(|k| (k, crate::gpu::native_pass::rres_sampler::SampleUses { border_dst_sel: k.0, perf_mod: k.1, ..base })).collect())
+    }
+
+    /// The perf_mod of the sampler an image table's null slot takes (an entry with no T#): that of the table's first entry with a T#, or None
+    /// when it has none (an S# with a secondary bias then refuses by name, as with any use that is not known).
+    fn null_perf(&self, smp: usize, entries: &[Option<Tsharp>]) -> Option<u8> {
+        let Some(Resolved::Sampler(s)) = self.resources.get(smp) else { return None };
+        let first = entries.iter().flatten().next()?;
+        crate::gpu::native_pass::rres_sampler::perf_mod_of_use(*s, Some(&first.raw))
     }
 
     /// What the stage's instructions do with image resource `res`.
@@ -2009,7 +2054,8 @@ impl StageIo {
         use crate::gpu::native_pass::rres_sampler as rs;
         let caps = rs::SamplerCaps { mirror_once: true, max_lod_bias: f32::MAX, max_anisotropy: 16.0, anisotropy: true, non_seamless: true };
         self.sample_uses.iter().filter(|u| u.0 == res).all(|u| {
-            self.sampler(u.1).ok().and_then(|s| rs::decode(s, false, caps).ok()).is_some_and(|d| !d.mag_linear && !d.min_linear && d.mip != rs::Mip::Linear)
+            // (A force-degamma S# filters as the same words without the bit: the sRGB view changes the texel values, not the filter.)
+            self.sampler(u.1).ok().and_then(|s| rs::decode_for(s, false, caps, rs::SampleUses { degamma_view: true, ..Default::default() }).ok()).is_some_and(|d| !d.mag_linear && !d.min_linear && d.mip != rs::Mip::Linear)
         })
     }
 
@@ -2292,6 +2338,25 @@ fn level_reach_uses(insts: &[rdna::Inst], plan: &rdna::analysis::Plan, resources
     }
 }
 
+/// What names one sampler object of a pair row: the border colour mapping it carries (`images::border_map`) and the T# perf_mod its secondary
+/// LOD bias is scaled by (`SampleUses::perf_mod`; None for an S# without such a bias).
+type PairKey = (Option<(u16, bool)>, Option<u8>);
+
+/// The `force_degamma` flags of `ImageUses` (`degamma`, `no_degamma`) of each image resource, from the stage's instructions and the S# words it
+/// resolved (`images::degamma_of_fetches`). RDNA2 ISA Table 46, S# bit 20: "force format to srgb if data_format allows". Cost: one pass over the
+/// stage's image instructions when the stage is built, nothing per draw; an image no force-degamma sampler reads keeps its `ImageUses`.
+fn degamma_uses(insts: &[rdna::Inst], plan: &rdna::analysis::Plan, resources: &[Resolved], uses: &mut [ImageUses]) {
+    let sampler = |s: usize| match resources.get(s) {
+        Some(Resolved::Sampler(w)) => Some(*w),
+        _ => None,
+    };
+    for (slot, f) in uses.iter_mut().zip(super::images::fetches(insts, plan)) {
+        let (degamma, mixed) = super::images::degamma_of_fetches(&f, sampler);
+        slot.degamma = degamma;
+        slot.no_degamma = mixed;
+    }
+}
+
 /// What one image instruction does to the zero under a non-resident texel (`prt_zero_uses`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PrtFetch {
@@ -2360,6 +2425,7 @@ fn bind_texture(
             }
         }
     }
+    let uses = with_degamma_scope(uses, pair, v_items, p_items, t, array);
     let s = cx.images.texture_used(&mut cx.io, &t, false, uses)?;
     // This read made the image of a surface larger (a read of more layers than a bind named): a handle an earlier fetch of
     // this draw holds on that base is the image that was replaced.
@@ -2394,6 +2460,30 @@ fn bind_texture(
     }
     g.textures.push(((t, array), s));
     Ok(())
+}
+
+/// `uses` of the view of T# `t` in this form with the `force_degamma` scope of the whole draw: one view serves every binding of the T# in both
+/// stages (`bind_texture`), so a binding that is not read through force-degamma samplers alone (`ImageUses::degamma`) beside one that is makes
+/// the view `no_degamma`, which the image store refuses by name (`texture_force_degamma_mixed_uses`). Unchanged when no use is force-degamma.
+fn with_degamma_scope(mut uses: ImageUses, pair: &StagePair, v_items: &[Item], p_items: &[Item], t: [u32; 8], array: bool) -> ImageUses {
+    if !uses.degamma {
+        return uses;
+    }
+    for (o, its) in [(Some(&pair.vertex), v_items), (pair.pixel.as_ref(), p_items)] {
+        let Some(o) = o else { continue };
+        for it in its {
+            let res = match *it {
+                Item::Image { res, .. } if o.texture(res).is_ok_and(|w| w == t) => res,
+                Item::ImageTable { res, .. } if o.table(res).is_ok_and(|e| e.iter().flatten().any(|x| x.raw == t)) => res,
+                _ => continue,
+            };
+            let u = o.image_uses_of(res);
+            if u.array_form == array && !u.srgb_view() {
+                uses.no_degamma = true;
+            }
+        }
+    }
+    uses
 }
 
 /// The bits of a fetched value the stages' behaviour depends on, over every binding of the T# `t` in both stages (a table's entries
@@ -4412,6 +4502,8 @@ impl DrawLane {
                         let (layout, purpose) = sampled_layout(depth);
                         // The array form of a T# the draw also reads as a plain image: a key of its own.
                         let purpose = if array && group.textures.iter().any(|(k, _)| *k == (t, false)) { purpose.array_of() } else { purpose };
+                        // The sRGB view of a force-degamma use is a view of its own, so a key of its own (`Purpose::srgb_of`).
+                        let purpose = if io.image_uses_of(res).srgb_view() { purpose.srgb_of() } else { purpose };
                         if program.bindless {
                             data[bind_at + tr::BIND_INFO_DWORDS as usize * res] = bindless_index(program, stage, res, Bound::Sampled(s.view, layout, super::bindless::Key::tsharp(&t, purpose)), Some(super::compute::num_class(Tsharp::decode(&t).format).code()))?;
                         } else {
@@ -4427,7 +4519,7 @@ impl DrawLane {
                         let s = (words, io.uses_of(res, false, program.bindless)?);
                         let (_, smp) = group.samplers.iter().find(|(k, _)| *k == (s, false)).ok_or(refusal::BINDING_MISMATCH)?;
                         if program.bindless {
-                            data[bind_at + tr::BIND_INFO_DWORDS as usize * res] = bindless_index(program, stage, res, Bound::Sampler(*smp, super::bindless::Key::ssharp(&s.0, false, s.1.border_dst_sel)), None)?;
+                            data[bind_at + tr::BIND_INFO_DWORDS as usize * res] = bindless_index(program, stage, res, Bound::Sampler(*smp, super::bindless::Key::ssharp_perf(&s.0, false, s.1.border_dst_sel, s.1.perf_mod)), None)?;
                         } else {
                             stage_writes.push(DescWrite::Sampler { binding, sampler: *smp });
                         }
@@ -4441,7 +4533,7 @@ impl DrawLane {
                         let (_, smp) = group.samplers.iter().find(|(k, _)| *k == (s, true)).ok_or(refusal::BINDING_MISMATCH)?;
                         if program.bindless {
                             // The comparing sampler's index is the bind row's second dword (`Translator::sampler_value`).
-                            data[bind_at + tr::BIND_INFO_DWORDS as usize * res + 1] = bindless_index(program, stage, res, Bound::Sampler(*smp, super::bindless::Key::ssharp(&s.0, true, s.1.border_dst_sel)), None)?;
+                            data[bind_at + tr::BIND_INFO_DWORDS as usize * res + 1] = bindless_index(program, stage, res, Bound::Sampler(*smp, super::bindless::Key::ssharp_perf(&s.0, true, s.1.border_dst_sel, s.1.perf_mod)), None)?;
                         } else {
                             stage_writes.push(DescWrite::Sampler { binding, sampler: *smp });
                         }
@@ -4498,6 +4590,7 @@ impl DrawLane {
                                 let depth = group.depth_read.contains(&t.raw) || s.image_aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL);
                                 let (layout, purpose) = sampled_layout(depth);
                                 let purpose = if array && group.textures.iter().any(|(k, _)| *k == (t.raw, false)) { purpose.array_of() } else { purpose };
+                                let purpose = if io.image_uses_of(res).srgb_view() { purpose.srgb_of() } else { purpose };
                                 known.push(super::bindless::TableEntry { index: k as u32, words: t.raw, view: s.view, layout, purpose, base: t.base });
                             } else {
                                 failed.push((k as u32, group.table_failed.iter().find(|(k, _)| *k == t.raw).map_or("texture_unresolved", |f| f.1).to_string(), t.base));
@@ -4533,25 +4626,33 @@ impl DrawLane {
                             continue;
                         }
                         let kind = usize::from(compare);
-                        let mut slot_of = |map: Option<(u16, bool)>| -> Result<u32, &'static str> {
-                            let (_, u) = uses.iter().find(|(m, _)| *m == map).ok_or(refusal::BINDING_MISMATCH)?;
+                        let mut slot_of = |key: PairKey| -> Result<u32, &'static str> {
+                            let (_, u) = uses.iter().find(|(m, _)| *m == key).ok_or(refusal::BINDING_MISMATCH)?;
                             let (_, smp) = group.samplers.iter().find(|(k, _)| *k == ((words, *u), compare)).ok_or(refusal::BINDING_MISMATCH)?;
-                            bindless_index(program, stage, p.smp, Bound::Sampler(*smp, super::bindless::Key::ssharp(&words, compare, map)), None)
+                            bindless_index(program, stage, p.smp, Bound::Sampler(*smp, super::bindless::Key::ssharp_perf(&words, compare, key.0, u.perf_mod)), None)
+                        };
+                        // The sampler object of one image: its border mapping and the perf_mod of its own T# (`pair_uses`).
+                        let key_of = |t: Option<&[u32; 8]>| -> Result<PairKey, &'static str> {
+                            Ok((io.border_for(p.smp, t)?, crate::gpu::native_pass::rres_sampler::perf_mod_of_use(words, t)))
                         };
                         if p.table {
                             let at = p.at + kind * tr::IMAGE_TABLE_LEN as usize;
-                            let none = slot_of(None)?;
+                            let null = (None, match io.resources.get(p.img) {
+                                Some(Resolved::ImageTable(entries)) => io.null_perf(p.smp, entries),
+                                _ => None,
+                            });
+                            let none = slot_of(null)?;
                             data.get_mut(at..at + tr::IMAGE_TABLE_LEN as usize).ok_or(refusal::BINDING_MISMATCH)?.fill(none);
                             if let Some(Resolved::ImageTable(entries)) = io.resources.get(p.img) {
-                                let mut known: Vec<(Option<(u16, bool)>, u32)> = vec![(None, none)];
+                                let mut known: Vec<(PairKey, u32)> = vec![(null, none)];
                                 for (k, entry) in entries.iter().enumerate().take(tr::IMAGE_TABLE_LEN as usize) {
                                     let Some(t) = entry else { continue };
-                                    let map = io.border_for(p.smp, Some(&t.raw))?;
-                                    let slot = match known.iter().find(|(m, _)| *m == map) {
+                                    let key = key_of(Some(&t.raw))?;
+                                    let slot = match known.iter().find(|(m, _)| *m == key) {
                                         Some(&(_, s)) => s,
                                         None => {
-                                            let s = slot_of(map)?;
-                                            known.push((map, s));
+                                            let s = slot_of(key)?;
+                                            known.push((key, s));
                                             s
                                         }
                                     };
@@ -4559,11 +4660,11 @@ impl DrawLane {
                                 }
                             }
                         } else {
-                            let map = match io.resources.get(p.img) {
-                                Some(Resolved::Image(t)) => io.border_for(p.smp, Some(&t.raw))?,
-                                _ => io.border_for(p.smp, None)?,
+                            let key = match io.resources.get(p.img) {
+                                Some(Resolved::Image(t)) => key_of(Some(&t.raw))?,
+                                _ => key_of(None)?,
                             };
-                            data[p.at + kind] = slot_of(map)?;
+                            data[p.at + kind] = slot_of(key)?;
                         }
                     }
                 }
@@ -5078,7 +5179,7 @@ impl DrawLane {
                             if g.textures.iter().any(|(k, _)| *k == (t, array)) || g.table_failed.iter().any(|(k, _)| *k == t) {
                                 continue;
                             }
-                            let resolved = cx.images.texture_used(&mut cx.io, &t, false, io.image_uses_of(res)).and_then(|s| {
+                            let resolved = cx.images.texture_used(&mut cx.io, &t, false, with_degamma_scope(io.image_uses_of(res), pair, v_items, p_items, t, array)).and_then(|s| {
                                 if g.colors.iter().flatten().chain(g.storage.iter().map(|(_, w)| w)).any(|a| a.image == s.image) {
                                     return Err(refusal::TEXTURE_IS_TARGET);
                                 }

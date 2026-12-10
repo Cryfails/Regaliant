@@ -1,6 +1,43 @@
 use super::*;
 
 impl NativeImages {
+    /// The Vulkan image of `spec` and its device-local memory (from a block, or an allocation of its own where the device requires one,
+    /// `memplace`), with nothing in it. `srgb_pair`: the image is made viewable as that format (Vulkan: `VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT`
+    /// and a `VkImageFormatListCreateInfo` naming exactly the format and its twin, which lets the driver keep the image compressed); None:
+    /// a plain image, no flag and no list. The live engine runs its compute queues on a family of their own where the device has one: an
+    /// image used by queues of more than one family is `CONCURRENT` over exactly those families (`imagelife::sharing_families`); the
+    /// replay's one queue keeps `EXCLUSIVE`. Cost: one image creation and one binding.
+    pub(super) fn make_image(&mut self, spec: &createinfo::CreateSpec, srgb_pair: Option<vk::Format>) -> Result<(vk::Image, vk::DeviceMemory), &'static str> {
+        let c = ctx();
+        let view_formats = [spec.format, srgb_pair.unwrap_or(spec.format)];
+        let mut format_list = vk::ImageFormatListCreateInfo::default().view_formats(&view_formats);
+        let ci = spec.info();
+        let ci = if srgb_pair.is_some() { ci.flags(spec.flags | vk::ImageCreateFlags::MUTABLE_FORMAT) } else { ci };
+        let mut families = vec![c.queue_family];
+        families.extend(c.compute.as_ref().map(|k| k.family));
+        let sharing = super::imagelife::sharing_families(self.live_retire, &families);
+        super::imagelife::note_made(&sharing);
+        let ci = match &sharing {
+            Some(f) => ci.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(f),
+            None => ci,
+        };
+        let ci = if srgb_pair.is_some() { ci.push_next(&mut format_list) } else { ci };
+        let image = unsafe { c.device.create_image(&ci, None) }.map_err(|e| {
+            crate::warn!("native images: vkCreateImage {:?} {}x{} lv{} x{}: {e}", spec.format, spec.extent.width, spec.extent.height, spec.mip_levels, spec.array_layers);
+            failure_name(CreateStage::Image)
+        })?;
+        match self.placer.bind_on(c, image) {
+            Ok(m) => Ok((image, m)),
+            Err(e) => {
+                crate::warn!("native images: image memory: {e}");
+                unsafe { c.device.destroy_image(image, None) };
+                Err(failure_name(CreateStage::Memory))
+            }
+        }
+    }
+}
+
+impl NativeImages {
     /// Makes the image and fills it: clear and upload recorded through `io.rec`, holes named through `io.holes`.
     pub(super) fn create(&mut self, io: &mut Io<'_>, p: Plan) -> Result<(), &'static str> {
         let (entry, cleared, _) = self.build(io, &p, true)?;
@@ -45,31 +82,11 @@ impl NativeImages {
             Some(m) => createinfo::decide_msaa(&Request::of(p), m.usage, m.flags, m.offer.flag),
             None => self.create_spec(&Request::of(p))?,
         };
-        let (ci, cube_ok) = (spec.info(), spec.cube_ok);
-        // The live engine runs its compute queues on a family of their own where the device has one: an image used by queues of more
-        // than one family is `CONCURRENT` over exactly those families (`imagelife::sharing_families`); the replay's one queue keeps
-        // `EXCLUSIVE`.
-        let mut families = vec![c.queue_family];
-        families.extend(c.compute.as_ref().map(|k| k.family));
-        let sharing = super::imagelife::sharing_families(self.live_retire, &families);
-        super::imagelife::note_made(&sharing);
-        let ci = match &sharing {
-            Some(f) => ci.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(f),
-            None => ci,
-        };
-        let image = unsafe { c.device.create_image(&ci, None) }.map_err(|e| {
-            crate::warn!("native images: vkCreateImage {:?} {}x{} lv{} x{}: {e}", p.format, p.width, p.height, p.levels, p.layers);
-            failure_name(CreateStage::Image)
-        })?;
-        // Device-local memory from a block, or an allocation of its own where the device requires one (`memplace`).
-        let memory = match self.placer.bind_on(c, image) {
-            Ok(m) => m,
-            Err(e) => {
-                crate::warn!("native images: image memory: {e}");
-                unsafe { c.device.destroy_image(image, None) };
-                return Err(failure_name(CreateStage::Memory));
-            }
-        };
+        let cube_ok = spec.cube_ok;
+        // An image of a format with an sRGB twin is made viewable as the twin only when the guest image has been read through a force-degamma
+        // sampler (`srgb_family`, `srgbpair.rs`); every other image is made plain, as it always was. A depth image and a multisampled one have no twin.
+        let srgb_pair = if depth || ms.is_some() || !self.srgb_family.contains(&p.base) { None } else { self.srgb_pair_for(p.format, spec.usage, cube_ok, p.volume, (p.width, p.height, p.layers, p.levels)) };
+        let (image, memory) = self.make_image(&spec, srgb_pair)?;
         let (range, slice) = match &p.layout {
             Ok(l) => (Some((p.base, l.slice_size * p.layers as u64)), Some(l.slice_size)),
             Err(_) => (None, None),
@@ -209,6 +226,7 @@ impl NativeImages {
                 native_made: false,
                 cube_ok,
                 sparse: None,
+                srgb_pair,
                 created_holes,
                 alias_holes: AliasHoles::default(),
                 prior_shape_wrote: false,

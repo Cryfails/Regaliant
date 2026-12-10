@@ -266,8 +266,8 @@ pub(super) fn start_pattern(format: vk::Format, whole: bool, partial: bool, sten
 impl NativeImages {
     /// The usage a 2D image of `format` is made with on this device (`usage_by_features` over the device's `optimalTilingFeatures`: one
     /// driver call). `depth` is whether the format is a depth or stencil format (`old::is_depth`), as the callers hold it. For the tests of
-    /// what a view may ask of an image; the create path asks through `create_spec`.
-    #[cfg(test)]
+    /// what a view may ask of an image, and for the sRGB twin copy of a held image (`srgb_remake`, which has no plan to ask `create_spec` with); the
+    /// create path asks through `create_spec`.
     pub(super) fn usage_of(format: vk::Format, depth: bool) -> vk::ImageUsageFlags {
         debug_assert_eq!(depth, old::is_depth(format));
         let c = ctx();

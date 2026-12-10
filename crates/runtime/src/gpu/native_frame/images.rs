@@ -54,6 +54,7 @@ mod refill_slots;
 mod samplercap;
 mod sheet;
 pub mod sparse;
+mod srgbpair;
 mod standin;
 pub mod stagingretire;
 mod target_spec;
@@ -84,7 +85,7 @@ use ash::vk;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-pub use envelope::{Fetch, describe_read, fetches, image_uses, is_compare_sample, reach_of_fetches};
+pub use envelope::{Fetch, degamma_of_fetches, describe_read, fetches, image_uses, is_compare_sample, reach_of_fetches};
 pub use sheet::hook as sheet_hook;
 pub use tsharp::*;
 pub use target_spec::*;
@@ -169,6 +170,16 @@ pub mod name {
     /// A cube T# (or a CUBE view of a square array) asks for an image the device does not support as cube compatible for the
     /// format and usage (`vkGetPhysicalDeviceImageFormatProperties` with `CUBE_COMPATIBLE` fails or its limits are short).
     pub const IMAGE_CUBE_UNSUPPORTED: &str = "image_cube_compatible_unsupported";
+    /// An image sampled through a force-degamma S# (S# word 0 bit 20) is also read some other way: by a sampler without the bit, a gather, a
+    /// load or a store (or by another binding of the T# in the draw). One view is the sRGB twin of the format or it is not: the use is refused.
+    pub const TEXTURE_DEGAMMA_MIXED: &str = "texture_force_degamma_mixed_uses";
+    /// A force-degamma S# (RDNA2 ISA Table 46: "force format to srgb if data_format allows") with a T# whose Vulkan format has no sRGB twin
+    /// (the engine's table `tsharp::srgb_twin`): no source says what the hardware does with it, so no view is made.
+    pub const TEXTURE_DEGAMMA_NO_PAIR: &str = "texture_force_degamma_no_srgb_pair";
+    /// A force-degamma S# with a T# whose format has an sRGB twin, on an image that was not made viewable as it: the device offers no image
+    /// format lists (`vk::image_format_list`), or no image of the format, usage and size could be made with one, or the image is a volume,
+    /// or it was made by a path that has no list (a copy or a stand-in).
+    pub const TEXTURE_DEGAMMA_NO_VIEW_FORMAT: &str = "texture_force_degamma_no_view_format";
     /// A custom border colour (S# BORDER_COLOR_TYPE 3) under a view whose DST_SEL is not the identity or whose format is an integer one.
     pub const SAMPLER_BORDER_CUSTOM_MAPPED: &str = "sampler_border_custom_mapped";
     /// A sampler that needs a border colour component mapping on a device without `borderColorSwizzle`.
@@ -511,6 +522,9 @@ struct Entry {
     /// The image's sparse-residency record (`images/sparse`): None for every image made as before (placer-bound dense memory). Set only by the
     /// sparse creation path (piece prtb2make); until then it is None everywhere.
     sparse: Option<sparse::SparseId>,
+    /// The sRGB twin of the image's format the image was made viewable as (`MUTABLE_FORMAT` and a format list of exactly the format and
+    /// its twin, `images/create.rs`): an sRGB view of the image (`ViewKey::format`) can be made. None: it was not.
+    srgb_pair: Option<vk::Format>,
     image: vk::Image,
     memory: vk::DeviceMemory,
     format: vk::Format,
@@ -645,7 +659,7 @@ pub struct NativeImages {
     /// Images made larger in layers (`grow`) so far: a fetch that spans one may hold the image it replaced.
     grown: u64,
     ledger: WriteLedger,
-    samplers: HashMap<([u32; 4], bool, Option<(u16, bool)>, bool), vk::Sampler>,
+    samplers: HashMap<([u32; 4], bool, Option<(u16, bool)>, bool, Option<u8>, bool), vk::Sampler>,
     /// One VkSampler for each distinct Vulkan state (`rres_sampler::SamplerSpec`, which `create_info` is a function of), shared by every S# word
     /// set that decodes to it: `samplers` maps words to these, `sampler_states` owns them.
     sampler_states: HashMap<(rres_sampler::SamplerSpec, Option<(u16, bool)>), vk::Sampler>,
@@ -712,6 +726,15 @@ pub struct NativeImages {
     meta: metaclear::Pending,
     /// What the device allows of a cube-compatible 2D image by (format, usage): (largest side, array layers, mip levels), or none.
     cube_limits: HashMap<(i32, u32), Option<(u32, u32, u32)>>,
+    /// What the device gives an image made viewable as its format's sRGB twin, by (format, usage, cube compatible): the extent, layer and
+    /// level limits, or None when no such image can be made (`srgb_pair_for`). One driver call the first time a combination is asked.
+    srgb_limits: HashMap<(i32, u32, bool), Option<(u32, u32, u32)>>,
+    /// The guest images (by base) a force-degamma sampler has read: every image the store makes of such a base is made viewable as the sRGB
+    /// twin of its format (`srgbpair.rs`), so a re-creation (a grown image, a new shape of the memory, an evicted image made again) keeps it.
+    /// Every other image is made plain. Cleared for a base the guest gave back (`retire_gone`).
+    srgb_family: BTreeSet<u64>,
+    /// Images made again viewable as their sRGB twin (`srgb_remake`), for the tests: each is once per image.
+    srgb_remade: u64,
     /// The surfaces whose guest memory overlaps another surface's at a different base (a transient resource pool puts
     /// several shapes over one block): each base to the bases it shares bytes with, made when an image is made.
     overlap: HashMap<u64, Vec<u64>>,
@@ -1040,7 +1063,7 @@ pub fn first_touch(f: &TouchFacts<'_>) -> Touch {
 
 impl NativeImages {
     pub fn new() -> NativeImages {
-        NativeImages { lax_unread: false, store_only_maker: false, locations_wanted: false, locations_now: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), prt_zero_filled: BTreeSet::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), placer: Default::default(), evict: Default::default(), doomed: Vec::new(), flight: None, life: None, live_retire: false, fresh: super::streamnote::Cursor::global(), reaps: 0, stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: (0, None), stand: standin::State::default(), cube_limits: HashMap::new(), surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), counts: { let mut c = guestsync::Counts::default(); c.new_frame(); c }, rl_uses: Default::default(), rl_cmds: Default::default(), readers: std::cell::RefCell::new(Vec::new()), float_left: BTreeSet::new(), syncs: [0; 3], transfer_caps: None, dcc_view_clears: 0, dcc_reversed_clears: 0, dcc_partial: BTreeSet::new(), pipes_wide: BTreeSet::new(), refill: refill::Refill::default(), arena_runs: 0, live_staging: None }
+        NativeImages { lax_unread: false, store_only_maker: false, locations_wanted: false, locations_now: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), prt_zero_filled: BTreeSet::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), placer: Default::default(), evict: Default::default(), doomed: Vec::new(), flight: None, life: None, live_retire: false, fresh: super::streamnote::Cursor::global(), reaps: 0, stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: (0, None), stand: standin::State::default(), cube_limits: HashMap::new(), srgb_limits: HashMap::new(), srgb_family: BTreeSet::new(), srgb_remade: 0, surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), counts: { let mut c = guestsync::Counts::default(); c.new_frame(); c }, rl_uses: Default::default(), rl_cmds: Default::default(), readers: std::cell::RefCell::new(Vec::new()), float_left: BTreeSet::new(), syncs: [0; 3], transfer_caps: None, dcc_view_clears: 0, dcc_reversed_clears: 0, dcc_partial: BTreeSet::new(), pipes_wide: BTreeSet::new(), refill: refill::Refill::default(), arena_runs: 0, live_staging: None }
     }
 
 
@@ -1099,6 +1122,7 @@ impl NativeImages {
         let bases: Vec<u64> = self.surfaces.iter().filter(|(_, e)| meets(e.range) || meets(e.stencil)).map(|(b, _)| *b).collect();
         let n = bases.len() as u64;
         for b in bases {
+            self.srgb_family.remove(&b);
             self.retire(b);
         }
         n + self.retire_parked_meeting(gone)
@@ -1110,6 +1134,7 @@ impl NativeImages {
         let mut n = 0;
         let parked_bases: Vec<u64> = self.parked.iter().filter(|(_, v)| v.iter().any(|p| meets(p.e.range) || meets(p.e.stencil))).map(|(b, _)| *b).collect();
         for b in parked_bases {
+            self.srgb_family.remove(&b);
             let Some(list) = self.parked.remove(&b) else { continue };
             let (go, keep): (Vec<Parked>, Vec<Parked>) = list.into_iter().partition(|p| meets(p.e.range) || meets(p.e.stencil));
             if !keep.is_empty() {
@@ -1805,6 +1830,15 @@ impl ImageStore for NativeImages {
             Err(n) => return vec![n],
         };
         let t = &s.t;
+        // (The force-degamma checks `texture_surface_of` makes first: one view, and a format with an sRGB twin.)
+        if uses.degamma {
+            if uses.no_degamma || write {
+                return vec![name::TEXTURE_DEGAMMA_MIXED];
+            }
+            if !tsharp::is_srgb_format(s.format) && tsharp::srgb_twin(s.format).is_none() {
+                return vec![name::TEXTURE_DEGAMMA_NO_PAIR];
+            }
+        }
         if let Err(n) = view_min_lod(t, s.view_levels, write, crate::gpu::vk::image_view_min_lod()) {
             return vec![n];
         }
@@ -1844,7 +1878,7 @@ impl ImageStore for NativeImages {
     }
 
     fn survey_sampler_compare(&self, ssharp: &[u32; 4], compare: bool, uses: rres_sampler::SampleUses) -> Option<&'static str> {
-        if self.samplers.contains_key(&(*ssharp, compare, uses.border_dst_sel, uses.non_volume)) {
+        if self.samplers.contains_key(&(*ssharp, compare, uses.border_dst_sel, uses.non_volume, uses.perf_mod, uses.degamma_view)) {
             return None;
         }
         let c = ctx();

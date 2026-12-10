@@ -219,6 +219,25 @@ pub(crate) mod device_report {
 
     thread_local! {
         static BORDER_FROM_IMAGE: Cell<Option<bool>> = const { Cell::new(None) };
+        static IMAGE_FORMAT_LIST: Cell<Option<bool>> = const { Cell::new(None) };
+    }
+
+    /// The made-up "image format lists are offered" report (`vk::image_format_list`), if this thread set one.
+    pub(crate) fn image_format_list() -> Option<bool> {
+        IMAGE_FORMAT_LIST.with(Cell::get)
+    }
+
+    pub(crate) struct ListGuard(Option<bool>);
+
+    /// This thread's device reports image format lists as offered (`value`) or not until the guard drops.
+    pub(crate) fn set_image_format_list(value: bool) -> ListGuard {
+        ListGuard(IMAGE_FORMAT_LIST.with(|c| c.replace(Some(value))))
+    }
+
+    impl Drop for ListGuard {
+        fn drop(&mut self) {
+            IMAGE_FORMAT_LIST.with(|c| c.set(self.0));
+        }
     }
 
     /// The made-up `borderColorSwizzleFromImage`, if this thread set one.

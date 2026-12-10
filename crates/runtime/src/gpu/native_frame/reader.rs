@@ -415,8 +415,10 @@ impl Reader {
             t.record(self.queue, super::trace::KIND_SUBMISSION_START, self.counts.submits, &[]);
         }
         for &(addr, size) in bufs {
-            self.run(addr, size);
+            self.walk_buffer(addr, size);
         }
+        // The register census of the whole submission, once (R13 `reg_*`): the writes of every buffer above were only counted.
+        regdisp::fold(&mut self.regs.pending, &mut self.skips);
         if let Some((s, slot)) = self.spine.clone() {
             // The submission's batch closes, everything the queue holds is submitted, and complete_through can follow.
             if let Err(Stop(n)) = s.end_submission(slot, self.counts.submits, !self.sub_stopped) {
@@ -428,11 +430,16 @@ impl Reader {
     /// Walks one command buffer (`size` dwords at `addr`); the reader's CPU time (without the
     /// time it waited) is added to `counts.busy_ns`.
     pub fn run(&mut self, addr: u64, size: u32) {
+        self.walk_buffer(addr, size);
+        regdisp::fold(&mut self.regs.pending, &mut self.skips);
+    }
+
+    /// `run` without the register census fold: a submission walks all its buffers and folds once (`run_submission`).
+    fn walk_buffer(&mut self, addr: u64, size: u32) {
         let t = Instant::now();
         self.in_wait_ns = 0;
         self.abandon = false;
         self.walk(addr, size, 0);
-        regdisp::fold(&mut self.regs.pending, &mut self.skips);
         let wall = t.elapsed().as_nanos() as u64;
         self.counts.busy_ns += wall.saturating_sub(self.in_wait_ns);
     }

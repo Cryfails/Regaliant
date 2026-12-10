@@ -31,6 +31,8 @@
 
 mod table;
 #[cfg(test)]
+mod rows;
+#[cfg(test)]
 mod tests;
 
 use super::{CTX_BASE, CTX_DWORDS, Regs, SH_BASE, SH_DWORDS, Space, UC_BASE, UC_DWORDS};
@@ -41,13 +43,18 @@ use std::sync::{Mutex, OnceLock};
 /// Why a register is named and not given a meaning. The name is the census line's prefix (`reg_unlisted_0x0B000`).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Class {
-    /// `CONTEXT_RESERVED_REG`, `SH_RESERVED_REG0/1`, `UCONFIG_RESERVED_REG0`: Mesa and Linux name them reserved and define no field.
+    /// `CONTEXT_RESERVED_REG0/1` and `UCONFIG_RESERVED_REG0/1` (Mesa `gfx103.json` register_mappings: a name, no `type_ref`, so no field) and
+    /// `SH_RESERVED_REG0/1` (Linux `gc_10_3_0_offset.h` only: `mmSH_RESERVED_REG0` 0x1c20, Mesa has no such register): the name says reserved
+    /// and no source defines a field or a meaning.
     Reserved,
     /// An address with no row and no name in any saved source (Mesa gfx10.json, gfx103.json, Linux gc_10_3_0_offset.h), or a register the
     /// saves hold with no name (`UNNAMED_CTX`, `UNNAMED_SH`, `UNNAMED_UCONFIG`).
     Unlisted,
-    /// Named by Mesa (or, for COMPUTE_DESTINATION_EN_SE1/SE3, by Linux) but outside the GFX10.3 shadow ranges: not state a command buffer
-    /// sets, so no draw state is derived from it.
+    /// Named by Mesa (`gfx10.json` and `gfx103.json` register_mappings; this includes COMPUTE_DESTINATION_EN_SE1 at 47196 = 0xB85C and
+    /// _SE3 at 47208 = 0xB868, which Mesa names without fields: only the CU_EN field list is Linux's, COVERAGE rows sh-0250 and sh-0254 say
+    /// "Linux-only" about the fields) but outside the GFX10.3 shadow ranges (`ac_shadowed_regs.c` `Gfx10CsShShadowRange` holds 0xB810..0xB824,
+    /// 0xB82C..0xB838, 0xB848..0xB850, 0xB854, 0xB860, 0xB878, 0xB890..0xB8A4, 0xB8A8, 0xB900..0xB93C and 0xB9F4, not 0xB85C or 0xB868): not state a command buffer sets, so no
+    /// draw state is derived from it.
     NotCommandState,
     /// Named only by the Linux `gc_10_3_0_offset.h` (kernel and firmware registers). No public privileged list exists: refused, not unused.
     KernelOnly,

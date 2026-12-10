@@ -1,7 +1,8 @@
 //! The host answers of libSceVideoOut, one function per call the title makes, each proven by a unit test
 //! (`tests.rs`). The sysv entry points in `videoout.rs` only pass their arguments here.
 //!
-//! Where a field's layout comes from: no document in the tree defines the PS5 structures, so an offset the
+//! Where a field's layout comes from: the public headers give the SDK's value sets (shadPS4 `video_out.h`, etaHEN `global.h`) but not
+//! the PS5 structures' offsets, so an offset the
 //! title does not read back is our own write (the title passes the attribute block from our
 //! `sceVideoOutSetBufferAttribute2` straight to our `sceVideoOutRegisterBuffers2`; the registration log
 //! lines show the fields read from it), not a meaning. The buffer entry stride of 32 bytes is the one the
@@ -11,21 +12,22 @@
 //! Cost: a few calls per boot; one relaxed atomic add per refused call; no GPU work.
 
 use super::names::{self, ArgCase, Rule};
-use super::range::{RANGE_HDR, RANGE_SDR};
+use super::range::{output_codes, window_display_mode, RANGE_HDR, RANGE_SDR, REFRESH_CODES, RESOLUTION_1080P, RESOLUTION_2160P};
 use super::*;
 
-/// The pinned output codes: resolution 1 (1080p) and refresh 3 (59.94 Hz). Our own port choice (a lower output
-/// keeps GPU emulation cost down); the title is seen to take both in every boot. No source defines other codes.
-pub(super) fn output_codes_pinned(resolution: u32, range: u32, refresh: u64) -> bool {
-    resolution == OUTPUT_RESOLUTION && refresh == REFRESH_59_94HZ && (range == RANGE_SDR || range == RANGE_HDR)
+/// Whether every code of an output status is one the SDK enums name: resolution 1 (1080p) or 2 (2160p), range 1 (SDR) or 2 (HDR) and a
+/// refresh code of `range::REFRESH_CODES` (see `range.rs` for the sources). The port computes the codes from the PC output
+/// (`range::output_codes`), so this fails only for a `DS_HDR_STATUS` test value.
+pub(super) fn output_codes_valid(resolution: u32, range: u32, refresh: u64) -> bool {
+    matches!(resolution, RESOLUTION_1080P | RESOLUTION_2160P) && (range == RANGE_SDR || range == RANGE_HDR) && REFRESH_CODES.contains(&refresh)
 }
 
-/// The 0x30 byte output status block: {u32 resolution, u32 dynamic range, u64 refresh rate, 0x20 zero bytes}.
-/// A code that is not pinned is the refusal `output_code_unproven` (no block).
+/// The 0x30 byte output status block: {u32 resolution, u32 dynamic range, u64 refresh rate, 0x20 zero bytes}. A code the SDK does not name
+/// is the guard `output_code_test_value_invalid` (no block).
 pub(super) fn output_status_block(resolution: u32, range: u32, refresh: u64) -> Result<[u8; 0x30], &'static str> {
-    if !output_codes_pinned(resolution, range, refresh) {
-        names::note(Rule::OutputCodeUnproven, format_args!("resolution code {resolution}, range code {range}, refresh code {refresh}: only resolution 1, refresh 3 and range 1 or 2 are pinned"));
-        return Err(names::OUTPUT_CODE_UNPROVEN);
+    if !output_codes_valid(resolution, range, refresh) {
+        names::note(Rule::OutputCodeTestValueInvalid, format_args!("resolution code {resolution}, range code {range}, refresh code {refresh}: not SDK codes (resolution 1 or 2, range 1 or 2, refresh 0, 1, 2, 3, 13 or 35)"));
+        return Err(names::OUTPUT_CODE_TEST_VALUE_INVALID);
     }
     let mut b = [0u8; 0x30];
     b[0..4].copy_from_slice(&resolution.to_le_bytes());
@@ -106,12 +108,19 @@ pub(super) unsafe fn adjust_color(h: i32, settings: *const f32) -> i32 {
     .unwrap_or_else(|e| names::refuse(ArgCase::HandleAdjustColor, e))
 }
 
-/// The output status with the dynamic range given (the entry point passes `dynamic_range()`).
+/// The output status with the dynamic range given (the entry point passes `dynamic_range()`) and the codes of the PC output now (the
+/// presenting window's display mode: `range::output_codes`, 1080p at 59.94 Hz where none is known).
 pub(super) unsafe fn output_status(h: i32, st: *mut u8, range: u32) -> i32 {
+    unsafe { output_status_for(h, st, range, window_display_mode()) }
+}
+
+/// [`output_status`] for the PC output `display` (width, height, rate in Hz), `None` when unknown.
+pub(super) unsafe fn output_status_for(h: i32, st: *mut u8, range: u32, display: Option<(u32, u32, u32)>) -> i32 {
     if st.is_null() {
         return names::refuse(ArgCase::OutputStatusNull, ERR_INVALID_ADDRESS);
     }
-    port(h, |_| match output_status_block(OUTPUT_RESOLUTION, range, REFRESH_59_94HZ) {
+    let (resolution, refresh) = output_codes(display);
+    port(h, |_| match output_status_block(resolution, range, refresh) {
         Ok(b) => {
             unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), st, b.len()) };
             0
@@ -245,10 +254,15 @@ pub(super) fn unregister_buffers(h: i32, set: i32) -> i32 {
     .unwrap_or_else(|e| names::refuse(ArgCase::HandleUnregister, e))
 }
 
-/// The CPU flip: mode 1 at both call sites of the title (FACTS.md item 1); another mode is counted.
+/// The CPU flip: mode 1 (vsync) at both call sites of the title (FACTS.md item 1). The SDK's other flip modes (etaHEN `global.h`
+/// `SceVideoOutFlipMode`: ASAP 2, WINDOW 3, VSYNC_MULTI 4) are counted `flip_mode_follows_pc_vsync`: the PC VSync setting decides whether
+/// a flip tears, so the flip is queued as every flip is. A value outside 1..4 (SLAVE 8 and MASTER 9 have no stated meaning) is counted
+/// under `videoout_arg_refused` and flips as vsync.
 pub(super) fn submit_flip_call(h: i32, index: i32, mode: u32, arg: i64) -> i32 {
-    if mode != 1 {
-        names::count_arg(ArgCase::SubmitFlipModeNot1);
+    match mode {
+        1 => {}
+        2..=4 => names::note(Rule::FlipModeFollowsPcVsync, format_args!("sceVideoOutSubmitFlip mode {mode}: the PC VSync setting decides tearing")),
+        _ => names::count_arg(ArgCase::SubmitFlipModeOutsideSdk),
     }
     let r = submit_flip(h, index, arg);
     if r != 0 {
@@ -302,12 +316,14 @@ pub(super) unsafe fn get_flip_status(h: i32, st: *mut u8) -> i32 {
     .unwrap_or_else(|e| names::refuse(ArgCase::HandleGetFlipStatus, e))
 }
 
-/// The title passes top 108 and bottom 108 in every boot. No source in the tree says what the margins do: every
-/// call is counted as `window_margins_not_applied`, recorded only.
+/// The title passes top 108 and bottom 108 (10% of 1080) in every boot. Source: etaHEN `Source Code/include/global.h`,
+/// `SCE_VIDEO_OUT_FLIP_MODE_WINDOW = 3` is "similar to vsync but may flip on some windows at the top and the bottom of the display": the
+/// margins bound those tear windows, and only for that flip mode. The title flips in mode 1 and a PC swapchain has no scanline windows, so
+/// every call is recorded and counted `window_margins_flip_window_only`; no picture changes.
 pub(super) fn set_window_mode_margins(h: i32, top: i32, bottom: i32) -> i32 {
     port(h, |_| {
-        names::note(Rule::MarginsNotApplied, format_args!("top {top}, bottom {bottom}: recorded only, not applied"));
-        crate::info!("sceVideoOutSetWindowModeMargins(top {top}, bottom {bottom}) (recorded only)");
+        names::note(Rule::MarginsFlipWindowOnly, format_args!("top {top}, bottom {bottom}: recorded; the margins only bound tear windows of flip mode 3, no picture change"));
+        crate::info!("sceVideoOutSetWindowModeMargins(top {top}, bottom {bottom}) (recorded)");
         0
     })
     .unwrap_or_else(|e| names::refuse(ArgCase::HandleSetWindowModeMargins, e))

@@ -2704,6 +2704,7 @@ mod tests {
 
     #[test]
     fn c2_price_and_smoke_count_a_prepared_part_that_issues() {
+        let _whole = crate::mem::test_state::whole();
         fn clock() -> u64 {
             thread_local! { static TICKS: Cell<u64> = const { Cell::new(0) }; }
             TICKS.with(|ticks| { let start = ticks.get(); ticks.set(start + 10); start })
@@ -2793,6 +2794,7 @@ mod tests {
 
     #[test]
     fn native_cost_row_divides_the_window_sums_by_members_and_flips() {
+        let _whole = crate::mem::test_state::whole();
         let score = c3::Score::new(1, c3::Mode::Native);
         score.fold(&two_part_local());
         let mut out = String::new();
@@ -2840,6 +2842,7 @@ mod tests {
 
     #[test]
     fn c2_off_prints_zero_outcomes_and_never_calls_the_clock() {
+        let _whole = crate::mem::test_state::whole();
         let mut price = C2Price::with_clock(false, || panic!("off clock read"));
         let Preflight::Prepared(mut ready) =
             part::preflight(TAG, FAMILY, 0..1, ID, CLEAR, &mut price, |price| {
@@ -2878,6 +2881,7 @@ mod tests {
 
     #[test]
     fn room_decisions_and_early_closes_print_by_name() {
+        let _whole = crate::mem::test_state::whole();
         use ash::vk::{self, Handle};
         let score = c3::Score::new(1, c3::Mode::Native);
         let mut local = Local::new();
@@ -3256,6 +3260,7 @@ mod tests {
 
     #[test]
     fn c3_p7_open_refuses_by_name_before_the_claim_and_the_witness_never_supplies() {
+        let _whole = crate::mem::test_state::whole();
         let with_guards = |first, guards| {
             let mut run = sealed(first);
             run.root = run.root.map(|root| Root { guards, ..root });
@@ -3384,6 +3389,7 @@ mod tests {
 
     #[test]
     fn c3_p7_no_plan_reads_no_run_and_changes_no_row() {
+        let _whole = crate::mem::test_state::whole();
         // `plan_for` still gives none: the room step refuses by name, and nothing of P7 runs or counts.
         let sealed_member = ShMember { record: [10, 4, 0, 0, 0], rec_addr: 0x10_0000_1000, index: (0x10_0000_2000, 100, 16), inst_loc: 0x90 };
         let mut port = Rec::new();
@@ -3840,7 +3846,8 @@ mod tests {
     #[test]
     fn d1_keys_row_prints_the_cells_and_the_scopes() {
         use counts::{key, note_key};
-        let _arm = counts::ARM_TEST.lock();
+        // ARM first, then WHOLE (it reads the whole-pass SPOT_EPOCH): the one test lock order.
+        let _arm = crate::mem::test_state::hold(&[&crate::mem::test_state::ARM, &crate::mem::test_state::WHOLE, &crate::mem::test_state::MEM_BODY]);
         let _ = counts::take_keys();
         let score = c3::Score::new(1, c3::Mode::Native);
         let mut out = String::new();
@@ -3869,6 +3876,7 @@ mod tests {
 
     #[test]
     fn d1_covered_row_prints_the_counts_and_the_first_old_packet() {
+        let _whole = crate::mem::test_state::whole();
         let score = c3::Score::new(1, c3::Mode::Native);
         let mut out = String::new();
         render(&mut out, "N", Some(6), 32, 1.0, Some(&score));
@@ -3934,6 +3942,7 @@ mod tests {
 
     #[test]
     fn c2w_span_row_prints_the_counts_and_the_first_unowned() {
+        let _whole = crate::mem::test_state::whole();
         let score = c3::Score::new(1, c3::Mode::Native);
         let mut out = String::new();
         render(&mut out, "N", Some(6), 32, 1.0, Some(&score));
@@ -4129,6 +4138,7 @@ mod tests {
 
     #[test]
     fn c2w_34_a_part_without_checked_state_refuses_before_the_rendering_claim() {
+        let _whole = crate::mem::test_state::whole();
         let mut port = Rec::new();
         let mut local = Local::new();
         local.sh = vec![[None, None]; 2];
@@ -4333,6 +4343,7 @@ mod tests {
 
     #[test]
     fn room_rows_count_the_need_and_stay_unavailable_without_one() {
+        let _whole = crate::mem::test_state::whole();
         let score = c3::Score::new(1, c3::Mode::Native);
         let mut local = Local::new();
         // No sealed record: the room is unknown, outside a game unheld, and the rows read as before C2W.30.
@@ -4924,6 +4935,7 @@ mod tests {
 
     #[test]
     fn c2w_40_unread_target_refuses_before_open_or_claim() {
+        let _whole = crate::mem::test_state::whole();
         let pool = Pool::new();
         let mut pending = PendingBatch::default();
         let slot = super::super::tests::add_worker_walk_with_admission(&pool, &mut pending, 1, 0x1000, 1, Some(Ok(())));
@@ -5065,6 +5077,7 @@ mod tests {
 
     #[test]
     fn c2w_27_the_refusal_census_prints_one_row_for_each_new_name() {
+        let _whole = crate::mem::test_state::whole();
         let score = c3::Score::new(1, c3::Mode::Native);
         let mut out = String::new();
         render(&mut out, "N", Some(6), 32, 1.0, Some(&score));
@@ -5090,6 +5103,7 @@ fn c2w_33c_unarmed_reserve_matches_trunk() {
 
 #[test]
 fn c2w_33c_armed_slots_keep_the_candidate_record_until_reused() {
+    let _packet = crate::mem::test_state::PACKET.lock();
     let pool = Arc::new(Pool::new());
     let mut pending = PendingBatch::default();
     let id = super::tests::add_worker_walk_with_admission(&pool, &mut pending, 1, 0x1000, 1, Some(Ok(())));

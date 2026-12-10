@@ -252,7 +252,7 @@ impl BackingHold {
 
 /// Serializes the tests that mint backing ids or bury images.
 #[cfg(test)]
-pub(in crate::gpu) static BACKING_TESTS: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+pub(in crate::gpu) use crate::mem::test_state::BACKING as BACKING_TESTS;
 
 #[derive(Clone, Copy)]
 pub(in crate::gpu) struct PlaceConfig {

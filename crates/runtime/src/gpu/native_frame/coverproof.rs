@@ -2,8 +2,8 @@
 //!
 //! The write ledger and `reads::Wrote` hold only what a recorded draw is proven to have overwritten. A draw overwrites a
 //! rectangle of its target when every pixel of it is covered by the draw's primitives and no later stage can drop the pixel.
-//! Strict replay makes the shader proofs once per program and the rectangle per candidate draw.
-//! Geometry can use saved bytes. Live draws leave rasterization and blending to Vulkan.
+//! Shader proofs are cached per program and geometry is checked per candidate draw. Strict replay
+//! can use saved vertex bytes. Rasterization and blending run on the Vulkan device.
 //!
 //! * [`prove_vertex`] (once per vertex program): a walk over the decoded program in address order, like `storeproof::prove`,
 //!   that follows what each register holds as a node of a small expression DAG over the vertex id (VGPR 5 of the NGG vertex
@@ -84,6 +84,7 @@ pub mod name {
     pub const DEFERRED: &str = "cover_stage_deferred";
     pub const DEPTH_CLEAR: &str = "cover_depth_clear";
     pub const STATE: &str = "cover_state";
+    pub const SAMPLE_EDGE: &str = "cover_sample_on_pixel_edge";
     pub const W: &str = "cover_w";
     pub const CLIP_Z: &str = "cover_clip_z";
     pub const CULL: &str = "cover_cull";
@@ -99,7 +100,7 @@ pub mod name {
 
 static COUNTS: Mutex<BTreeMap<&'static str, u64>> = Mutex::new(BTreeMap::new());
 
-/// Counts one draw's outcome (replay only: a live draw never asks for a proof).
+/// Counts one draw's outcome in strict replay.
 pub fn note(outcome: &'static str) {
     if let Ok(mut m) = COUNTS.lock() {
         *m.entry(outcome).or_insert(0) += 1;

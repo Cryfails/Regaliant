@@ -2925,6 +2925,10 @@ impl ImageStore for LockedImages {
         g.0.mark_written_cover(base, lo, hi, layers, must)
     }
 
+    fn color_load_holes(&self, surface: &Surface, layers: (u32, u32), rect: super::images::CoverRect) -> Vec<Hole> {
+        self.shared.lock_images().0.color_load_holes(surface, layers, rect)
+    }
+
     fn census_names(&self) -> Vec<(&'static str, u64)> {
         self.shared.lock_images().0.census_names()
     }
@@ -6429,14 +6433,13 @@ mod tests {
         (fns(include_str!("issue/seam.rs"), "pub trait ImageStore {"), fns(include_str!("live.rs"), "impl ImageStore for LockedImages {"))
     }
 
-    /// The live store forwards the image operations it uses. Strict replay's color attachment proof
-    /// has a fail-closed trait default and never reaches the locked store.
+    /// The live store forwards all image operations, including colour LOAD proof.
     #[test]
-    fn covpairs_live_image_store_keeps_attachment_proof_in_replay() {
+    fn colorload_live_image_store_forwards_attachment_proof() {
         let (tr, im) = trait_and_impl_methods();
         assert!(tr.len() > 60, "the trait was read: {}", tr.len());
         let missing: Vec<&str> = tr.iter().filter(|m| !im.contains(m)).map(String::as_str).collect();
-        assert_eq!(missing, ["color_attachment_holes"]);
+        assert!(missing.is_empty(), "{missing:?}");
         // Each of the eleven the live host did not forward is named: the R18 refill marks, rule P1's two, the live-engine setters and the writer book.
         for m in ["refill_watch_begin", "refill_watch_end", "refill_for_slots", "refill_owed", "refill_overwrite", "refill_overwritten", "live_caller", "set_live_life", "set_live_flight", "track_writers", "take_attempted"] {
             assert!(im.iter().any(|x| x == m), "{m} is forwarded");

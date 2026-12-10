@@ -579,7 +579,7 @@ mod tests {
     fn the_leaf_ends_an_instance_once_whoever_asks() {
         let mut r = rig();
         let cb = vk::CommandBuffer::from_raw(5);
-        let views = PassViews { area: (4, 4), layers: 1, colors: vec![], resolves: vec![], depth: None, depth_load: Default::default(), depth_form: super::super::targets::DepthForm::Attachment };
+        let views = PassViews { area: (0, 0, 4, 4), layers: 1, colors: vec![], resolves: vec![], depth: None, depth_load: Default::default(), depth_form: super::super::targets::DepthForm::Attachment };
         r.dev.begin_rendering(cb, &views);
         assert!(r.dev.rendering_open(cb));
         assert!(!r.dev.rendering_open(vk::CommandBuffer::from_raw(6)), "another command buffer's instance is not this one");

@@ -345,6 +345,12 @@ pub struct DepthClearJob {
     pub(super) value: metaclear::DepthClear,
 }
 
+impl DepthClearJob {
+    pub(in crate::gpu::native_frame) fn load(&self) -> super::super::targets::DepthLoad {
+        super::super::targets::DepthLoad { depth: Some(self.value.depth.to_bits()), stencil: self.value.stencil }
+    }
+}
+
 impl NativeImages {
     pub(super) fn bind_depth(&mut self, io: &mut Io<'_>, regs: &Regs, defer: bool) -> Result<(Surface, Option<DepthClearJob>), &'static str> {
         let t = depth_target_spec(regs)?;

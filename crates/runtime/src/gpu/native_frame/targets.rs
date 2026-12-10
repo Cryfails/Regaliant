@@ -1042,10 +1042,10 @@ pub(in crate::gpu) fn decode_with(regs: &Regs, sel: ColorSelect, modes: &Modes) 
 /// depth and stencil view with its aspects.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PassViews {
-    pub area: (u32, u32),
+    pub area: super::images::CoverRect,
     /// The rendering's `layerCount`: 1, or `Targets::layered` (every attachment view has exactly this many layers).
     pub layers: u32,
-    pub colors: Vec<Option<vk::ImageView>>,
+    pub colors: Vec<Option<(vk::ImageView, ColorLoad)>>,
     /// The view each colour attachment is resolved into when the instance ends, and the resolve mode (VkRenderingAttachmentInfo::resolveImageView,
     /// `msaa::resolve_mode`: AVERAGE, or SAMPLE_ZERO for an integer format): empty for a draw, one entry for each attachment of a CB RESOLVE
     /// (`decode_resolve`).
@@ -1054,6 +1054,33 @@ pub struct PassViews {
     pub depth_load: DepthLoad,
     /// How the depth and stencil attachment is held (the image is also sampled by the draws when it is not `Attachment`: `DescWrite::DepthRead`).
     pub depth_form: DepthForm,
+}
+
+/// The content decision for one bound colour slot at pass setup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColorLoad {
+    Load,
+    /// The first draw proves every sample and channel will be written independently of the old values.
+    Overwrite,
+    /// Run-all's defined diagnostic contents. The pass and its outputs are tainted.
+    Diagnostic,
+}
+
+impl ColorLoad {
+    pub fn attachment(self, view: vk::ImageView, layout: vk::ImageLayout, resolve: Option<(vk::ImageView, vk::ResolveModeFlags)>) -> vk::RenderingAttachmentInfo<'static> {
+        let info = match resolve {
+            Some((dst, mode)) => attachment_resolve(Some(view), Some(dst), mode, layout),
+            None => attachment(Some(view), layout),
+        };
+        // VkAttachmentLoadOp: LOAD preserves the previous contents within the render area.
+        // DONT_CARE leaves those contents poison until the proved overwrite. The diagnostic
+        // clear uses all-zero bits, which encode zero for float, signed and unsigned clear values.
+        match self {
+            Self::Load => info,
+            Self::Overwrite => info.load_op(vk::AttachmentLoadOp::DONT_CARE),
+            Self::Diagnostic => info.load_op(vk::AttachmentLoadOp::CLEAR).clear_value(vk::ClearValue { color: vk::ClearColorValue { uint32: [0; 4] } }),
+        }
+    }
 }
 
 /// A clear value is supplied independently for each aspect. Depth keeps the game's exact f32 bits.

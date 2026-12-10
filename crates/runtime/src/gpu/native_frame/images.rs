@@ -1637,7 +1637,7 @@ impl ImageStore for NativeImages {
         e.check_htile_clear(clear.meta, clear.slices, clear.value)?;
         let (lo, hi) = clear.meta.void_range();
         self.meta.take(lo, hi);
-        Ok(super::targets::DepthLoad { depth: Some(clear.value.depth.to_bits()), stencil: clear.value.stencil })
+        Ok(clear.load())
     }
 
     fn finish_depth_clear(&mut self, clear: DepthClearJob) {
@@ -1979,8 +1979,8 @@ impl ImageStore for NativeImages {
         self.ledger.unproven_of(image, base, lo, hi, layers, plane_holes, e.incomplete)
     }
 
-    fn color_attachment_holes(&self, surface: &Surface, layer: u32, rect: CoverRect) -> Vec<Hole> {
-        attachment::holes(self, surface, layer, rect)
+    fn color_load_holes(&self, surface: &Surface, layers: (u32, u32), rect: CoverRect) -> Vec<Hole> {
+        attachment::holes(self, surface, layers, rect)
     }
 
     fn unproven_contents_why(&self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) -> Option<(&'static str, u32, bool)> {

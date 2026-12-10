@@ -394,15 +394,9 @@ impl DrawLane {
             // The old contents of its targets.
             if let (Some(state), Some((tgt, _))) = (&state, &decoded) {
                 let reads = reads::reads_of(state, tgt, sel);
-                if reads.any() {
+                if reads.depth.is_some() || reads.stencil.is_some() {
                     let rect = reads::rect_of(state);
                     let mut refused = false;
-                    for (i, why) in reads.color.iter().enumerate() {
-                        let (Some(_), Some(t)) = (why, tgt.colors[i]) else { continue };
-                        if !cx.images.start_holes(t.base).is_empty() && !self.wrote.covers(t.base, reads::Plane::Color, reads::view_word(regs, reads::Plane::Color, i as u32), rect) {
-                            refused = true;
-                        }
-                    }
                     if let Some(d) = tgt.depth {
                         let all: Vec<String> = cx.images.start_holes(d.base).into_iter().map(|h| h.name).collect();
                         for (why, plane) in [(reads.depth, reads::Plane::Depth), (reads.stencil, reads::Plane::Stencil)] {

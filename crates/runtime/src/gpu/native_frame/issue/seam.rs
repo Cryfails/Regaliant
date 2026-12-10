@@ -885,9 +885,6 @@ enum Kind<'a> {
     Live(&'a LiveBook, &'a mut Unrun),
 }
 
-/// Permission to ask for strict coverage evidence, issued only by the strict replay's book.
-pub struct StrictReplay(());
-
 /// The unrun book as a consumer sees it. In a replay it is the walk's book, where commands are skipped and a later reader of what they
 /// may have written cannot be proven. A live call holds its own delta: its notes go there, and a query asks the shared book (a short read
 /// lock, none while the book is clear) and the delta. [`UnrunBook::live`] is no book (`covers*` are false, `unknown` is 0).
@@ -1009,11 +1006,9 @@ impl<'a> UnrunBook<'a> {
         matches!(self.0, Kind::Replay(_))
     }
 
-    pub fn strict_replay(&self) -> Option<StrictReplay> {
-        match &self.0 {
-            Kind::Replay(u) if !u.run_all => Some(StrictReplay(())),
-            _ => None,
-        }
+    /// Only strict saved-frame replay can use captured bytes as overwrite evidence.
+    pub fn strict_replay(&self) -> bool {
+        matches!(&self.0, Kind::Replay(u) if !u.run_all)
     }
 
     /// Skipped commands that may have written anywhere (0 without a book).
@@ -1780,10 +1775,10 @@ pub trait ImageStore {
         let _ = (base, lo, hi, layers);
         None
     }
-    /// Strict colour destination read of the selected layer of mip zero. The scissor bounds what it may read.
+    /// Prove a colour LOAD over the entire render area on every layer the pass binds.
     /// Stores without attachment contents evidence fail closed.
-    fn color_attachment_holes(&self, surface: &Surface, layer: u32, rect: super::super::images::CoverRect) -> Vec<Hole> {
-        let _ = (layer, rect);
+    fn color_load_holes(&self, surface: &Surface, layers: (u32, u32), rect: super::super::images::CoverRect) -> Vec<Hole> {
+        let _ = (layers, rect);
         vec![Hole::new(hole::IMAGE_CONTENTS_UNPROVEN, surface.base)]
     }
     /// Report only (the replay's `also:` list): the refusals a read of this T# would meet that need no new surface, as far

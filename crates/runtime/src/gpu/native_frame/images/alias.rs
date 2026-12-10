@@ -1214,7 +1214,8 @@ mod tests {
         assert_eq!(unproven(&s, b, 0, 0), Some((hole::READ_BEFORE_WRITE, 0)));
         s.surfaces.get_mut(&b).unwrap().device_value = vec![(1, 2)];
         assert!(read(&s, 1, whole).is_empty(), "the sparse device-value layer keeps its exemption");
-        assert!(read(&s, 0, (512, 0, 600, 100)).is_empty(), "an empty clipped scissor reads nothing");
+        assert!(read(&s, 0, (512, 0, 512, 100)).is_empty(), "an empty area reads nothing");
+        assert_eq!(read(&s, 0, (512, 0, 600, 100)), alias, "a LOAD outside the attachment extent cannot be proved");
         done(std::mem::ManuallyDrop::into_inner(s));
     }
 

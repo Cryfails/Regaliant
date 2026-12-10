@@ -155,14 +155,17 @@ mod tests {
     use super::*;
     use crate::gpu::native_frame::regs::{Regs, Space};
 
-    /// The scan's own view: after `clear_sh` a dispatch's applied registers are all reported by the reset's name; one the game writes is not.
+    /// The scan's own view: after `clear_sh` a dispatch's applied registers the console does not name are all reported by the reset's name (the
+    /// console's own, COMPUTE_START_X/Y/Z among them, are proven as their default and not reported); one the game writes is not.
     #[test]
     fn dispatch_missing_names_the_registers_a_reset_left() {
         let mut r = Regs::fresh();
         r.clear_sh();
         let all = dispatch_missing(&r);
         assert!(!all.is_empty() && all.iter().all(|n| n.starts_with(AFTER_ACB_RESET)), "{all:?}");
-        r.set(Space::Sh, 0x204, 0);
+        assert!(!all.iter().any(|n| n.ends_with("COMPUTE_START_X") || n.ends_with("COMPUTE_START_Y") || n.ends_with("COMPUTE_START_Z")), "{all:?}");
+        assert!(all.iter().any(|n| n.ends_with("COMPUTE_NUM_THREAD_X")));
+        r.set(Space::Sh, 0x207, 0);
         assert!(dispatch_missing(&r).len() < all.len());
     }
 }

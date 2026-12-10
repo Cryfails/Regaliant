@@ -17,10 +17,11 @@
 //!    value Mesa takes from the device (`info->pa_sc_tile_steering_override`) unless the console names it; every register in neither is 0
 //!    and unproven. The SH and UCONFIG files are not touched (Mesa emulates context registers only).
 //!  - ACB_RESET (the private packet `pop::ACB_RESET`, what `sceAgcAcbResetQueue` emits): no primary source says what it does to the SH registers
-//!    (AMD's public register headers and PAL/Mesa have no such packet; the old core's fill with 0 cites nothing), so every SH register is
-//!    UNPROVEN after it: value unknown, not 0 and not the console default. A draw or dispatch that applies one the game has not written since
-//!    refuses `register_unset_after_acb_reset:<NAME>` (`Proof::sh_reset` tells it from `register_unwritten`); a register the game writes after the
-//!    reset is proven as usual. The context and UCONFIG files, a new queue and CLEAR_STATE are unchanged.
+//!    (AMD's public register headers and PAL/Mesa have no such packet; the old core's fill with 0 cites nothing). The owner's decision (12-09, "take the
+//!    console default") defines it as leaving the console default state (`regvalid_acbreset.rs`): each SH register the console's default table names takes
+//!    that default and is proven as it; every other SH register is UNPROVEN (value unknown, not 0). A draw or dispatch that applies one the game has not
+//!    written since refuses `register_unset_after_acb_reset:<NAME>` (`Proof::sh_reset` tells it from `register_unwritten`); a register the game writes
+//!    after the reset is proven as usual. The context and UCONFIG files, a new queue and CLEAR_STATE are unchanged.
 //!  - A saved frame's registers (`Reader::seed`) and its context stack are proven: the save is the test input that defines the state at
 //!    the frame's start (it carries values, not proof).
 //!
@@ -31,7 +32,7 @@
 //! and `VGT_INDX_OFFSET`, which only the zero rules of `draw/vgt.rs` read) have no clear-state source and are not proof-gated.
 //!
 //! Cost (CPU only, the reader thread; no GPU work): one bit set per register written (about 0.3 ns, `plan-R13` measured +0.29 ns per
-//! write for one bit test), one 1 KiB bitmap copy plus about 230 constant stores per CLEAR_STATE, two 128 B bitmap stores per ACB_RESET (nothing proven, every SH register marked reset-unset), 1 KiB more per pushed context. Per draw: about
+//! write for one bit test), one 1 KiB bitmap copy plus about 230 constant stores per CLEAR_STATE, two 128 B bitmap copies and about 10 stores per ACB_RESET (the console-named SH registers proven, the others marked reset-unset), 1 KiB more per pushed context. Per draw: about
 //! 60 word tests (`always`) and the gated ones the draw's state asks for, and three run tests (a user-data or interpolant count
 //! of up to 32 bits is at most two word tests): about 50 to 150 ns, an estimate from the counts, not measured. Per dispatch about 5
 //! word tests. Memory 3,200 bytes a queue.
@@ -43,7 +44,7 @@ use std::sync::OnceLock;
 pub const REGISTER_UNWRITTEN: &str = "register_unwritten";
 
 /// The refusal of a draw or dispatch that applies an SH register no packet has written since the queue's last ACB_RESET, followed by `:<NAME>`.
-/// The reset's effect on the SH registers has no primary source (`regvalid_console.rs`), so none of them is proven by it.
+/// The reset proves only the SH registers the console's default table names (`regvalid_acbreset.rs`).
 pub const AFTER_ACB_RESET: &str = "register_unset_after_acb_reset";
 
 /// When a register is applied. `Slot(i)`, `PsIn(i)`, `GsUser(i)`, `PsUser(i)` and `CsUser(i)` are the i-th of a family whose count the
@@ -86,6 +87,8 @@ include!("regvalid_tables.rs");
 
 #[path = "regvalid_console.rs"]
 pub mod console;
+#[path = "regvalid_acbreset.rs"]
+pub mod acbreset;
 
 // ---------------------------------------------------------------------------------------------
 // The proof bits

@@ -10,16 +10,12 @@
 //!    (`CLEAR_UNPROVEN`, the device's value); the rest is 0 and unproven.
 //!  - A queue at creation (`Regs::fresh`): the registers the console names, in all three files, hold their console values and are proven:
 //!    exactly the registers the game sees on the console before it writes any. No Mesa value (no CLEAR_STATE ran).
-//!  - ACB_RESET (`clear_sh`): UNSOURCED. No primary text says what the private packet (`sceAgcAcbResetQueue`'s `pop::ACB_RESET`) does to the SH registers:
-//!    AMD's public register headers (`gc_10_3_0_sh_mask.h` has only SPI_COMPUTE_QUEUE_RESET, a wave reset that says nothing of COMPUTE_* values),
-//!    Mesa and PAL have no ACB reset packet, `hle::libs::agc_defaults` has no reset entry, and the old core's fill with 0 (`Cp::private`'s arm
-//!    `pop::ACB_RESET`, `core2_walk_acb_reset`) cites no source (lists/PLAN/acbsrc-answer.md). So the reset proves no SH register: after it every
-//!    SH register is unproven (`ACB_RESET_PROOF` is empty) and marked reset-unset (`ACB_RESET_UNSET`), the name a refusal takes
-//!    (`register_unset_after_acb_reset:<NAME>`) until the game writes the register. The console defaults are not taken as the reset's value either
-//!    (nothing says the reset restores them).
+//!  - ACB_RESET (`clear_sh`): the owner's decision "take the console default" (`regvalid_acbreset.rs`): every SH register the console names takes its
+//!    console value and is proven as it; the rest is unproven and refuses `register_unset_after_acb_reset:<NAME>` until the game writes it. No primary
+//!    text says what the reset does (lists/PLAN/acbsrc-answer.md); the rule is the owner's.
 //!
 //! Cost: the tables are built once (`OnceLock`, about 1,000 table reads). A reset copies one proof bitmap (1 KiB for CLEAR_STATE, 128 B for
-//! ACB_RESET (two), 3.2 KB for a new queue) and stores the non-zero values (about 230 context words for CLEAR_STATE, about 160 for a new queue): less
+//! ACB_RESET (two, SH only), 3.2 KB for a new queue) and stores the non-zero values (about 230 context words for CLEAR_STATE, about 160 for a new queue): less
 //! than the 645 stores it replaces. No GPU work. Per draw or dispatch: nothing new (the proof test is the one `regvalid` already does).
 
 use super::{CLEAR_103, CLEAR_UNPROVEN, CTX_BASE, CTX_DWORDS, CTX_WORDS, Proof, SH_DWORDS, SH_WORDS, UC_DWORDS};
@@ -146,12 +142,6 @@ pub fn fresh() -> &'static Fresh {
         Fresh { ctx: nz(&c.ctx), sh: nz(&c.sh), uc: nz(&c.uc), proof }
     })
 }
-
-/// The SH proof bits ACB_RESET leaves: none (no source for what the reset does to any SH register).
-pub const ACB_RESET_PROOF: [u64; SH_WORDS] = [0; SH_WORDS];
-
-/// The SH registers marked `Proof::sh_reset` by ACB_RESET: all of them.
-pub const ACB_RESET_UNSET: [u64; SH_WORDS] = [!0; SH_WORDS];
 
 /// How many registers the console names in the context, SH and UCONFIG files (single-valued ones).
 #[cfg(test)]

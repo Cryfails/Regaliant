@@ -316,14 +316,18 @@ impl Regs {
         self.wstat.fill(0);
     }
 
-    /// ACB_RESET: no primary source says what it does to the SH registers (`regvalid_console.rs`), so every SH register is unproven afterwards (value
-    /// unknown, not 0 and not the console default) and a draw or dispatch that needs one refuses `register_unset_after_acb_reset:<NAME>` until the game
-    /// writes it. The array is filled with 0 only as the file's placeholder for an unwritten register (every applied read is proof-gated, as for any
-    /// register nothing wrote); the other two files and the context stack are untouched.
+    /// ACB_RESET: the SH registers the console's default table names take their console default and are proven as it (the owner's decision: the reset
+    /// leaves the console default state, `regvalid_acbreset.rs`); every other SH register is unproven (value unknown, held as 0 only as the file's
+    /// placeholder, every applied read is proof-gated) and a draw or dispatch that needs one refuses `register_unset_after_acb_reset:<NAME>` until the
+    /// game writes it. The other two files and the context stack are untouched.
     pub fn clear_sh(&mut self) {
+        let s = regvalid::acbreset::state();
         self.sh.fill(0);
-        self.proof.sh = regvalid::console::ACB_RESET_PROOF;
-        self.proof.sh_reset = regvalid::console::ACB_RESET_UNSET;
+        for &(i, v) in &s.values {
+            self.sh[i as usize] = v;
+        }
+        self.proof.sh = s.proof;
+        self.proof.sh_reset = s.unset;
     }
 }
 

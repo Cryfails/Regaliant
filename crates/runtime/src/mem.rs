@@ -4810,9 +4810,12 @@ impl MemState {
     }
 
     /// Protection and memory type over `[start, end)` (`sceKernelMtypeprotect`, and `sceKernelBatchMap` operation 4,
-    /// ORBIS_KERNEL_MAP_OP_TYPE_PROTECT; shadPS4 `memory.h` `MemoryOpTypes`). Pieces are split at both ends as `protect` does.
-    /// The type is recorded on every mapped (not reserved) piece in the range and, for direct memory, on the physical blocks
-    /// they map, so `sceKernelVirtualQuery` and `sceKernelGetDirectMemoryType` answer with it. On a PC the type changes no host
+    /// ORBIS_KERNEL_MAP_OP_TYPE_PROTECT; shadPS4 `memory.cpp` `sceKernelMtypeprotect` -> `ProtectType`). Pieces are split at both
+    /// ends as `protect` does. The type is recorded on every mapped (not reserved) piece in the range; for direct memory it is the
+    /// type of the physical allocation they map (`dmem_set_type`: shadPS4 `vm_map.cpp` `VmMap::ProtectType` calls
+    /// `DmemManager::UpdateMtype` on the physical range), so every mapping of that range, and `sceKernelGetDirectMemoryType`,
+    /// answer with it. A flexible piece has no physical allocation: it keeps the type on the piece itself (shadPS4 refuses
+    /// ProtectType there with ENOTSUP; the port keeps what the previous version recorded). On a PC the type changes no host
     /// attribute (the engine owns GPU coherence); only the answers the title reads. Cost: one protect plus a walk of the
     /// pieces and blocks in the range, at the call, nothing per frame.
     pub fn protect_type(&mut self, start: u64, end: u64, prot: u32, mtype: i32) -> Result<(), MemError> {
@@ -4822,6 +4825,7 @@ impl MemState {
             if v.kind == VmaKind::Reserved {
                 continue;
             }
+            // (A direct piece with no allocation under it keeps the type here; one with an allocation is set again below.)
             v.mtype = mtype;
             if v.kind == VmaKind::Direct {
                 phys.push((v.phys, v.phys + v.size));
@@ -4834,7 +4838,16 @@ impl MemState {
     }
 
     /// The type of the allocated direct memory in `[lo, hi)` (blocks split at the ends; unallocated gaps stay unallocated).
-    fn dmem_set_type(&mut self, lo: u64, hi: u64, mtype: i32) {
+    ///
+    /// THE RULE (owner G391, best evidence): the memory type of direct memory belongs to the physical allocation, not to a
+    /// mapping. shadPS4 `dmem_map.h` keeps `mtype` on `DmemEntry` only (the VM entry has no type field);
+    /// `DmemManager::UpdateMtype` and `SetDirectMemoryType` change it for a physical range; `MemoryManager::VirtualQuery`
+    /// (`kernel.cpp`) answers a direct mapping's `memory_type` and its extent from `DmemManager::GetDirectMemoryType` of the
+    /// physical address behind the queried address; `sceKernelMapDirectMemory2` with a type other than -1 sets the type of
+    /// the physical range it maps (`MapDirectMemory`, `mtype_override`). So retyping through one mapping retypes every mapping
+    /// of that physical range and both queries answer the same. `Vma::mtype` of a direct mapping is kept equal to the type at
+    /// its first physical page (what the save table holds) and is set again here for every direct mapping touching the range.
+    pub fn dmem_set_type(&mut self, lo: u64, hi: u64, mtype: i32) {
         let keys: Vec<u64> = self.dmem.range(..hi).filter(|(s, b)| **s + b.size > lo).map(|(s, _)| *s).collect();
         for s in keys {
             let b = self.dmem.remove(&s).unwrap();
@@ -4847,6 +4860,45 @@ impl MemState {
             }
             self.dmem.insert(s.max(lo), DmemBlock { size: e.min(hi) - s.max(lo), mtype });
         }
+        let touched: Vec<u64> = self.vmas.iter().filter(|(_, v)| v.kind == VmaKind::Direct && v.phys < hi && v.phys + v.size > lo).map(|(k, _)| *k).collect();
+        for k in touched {
+            let phys = self.vmas[&k].phys;
+            if let Some(t) = self.dmem_type_at(phys) {
+                self.vmas.get_mut(&k).unwrap().mtype = t;
+            }
+        }
+    }
+
+    /// The type a new direct mapping of physical `phys` carries from the start: the one its call passes (`given`, not -1:
+    /// `sceKernelMapDirectMemory2`), else the type of the allocation at `phys` (`sceKernelMapDirectMemory`, `...Named...`,
+    /// `sceKernelBatchMap` operation 0), 0 where nothing is allocated. Pure.
+    pub fn direct_map_type(&self, phys: u64, given: i32) -> i32 {
+        if given != -1 { given } else { self.dmem_type_at(phys).unwrap_or(0) }
+    }
+
+    /// The type of the allocated direct memory at physical `phys` (None: not allocated).
+    pub fn dmem_type_at(&self, phys: u64) -> Option<i32> {
+        self.dmem.range(..=phys).next_back().filter(|(s, b)| phys < **s + b.size).map(|(_, b)| b.mtype)
+    }
+
+    /// The run of touching allocated blocks of one type around physical `phys`: (type, start, end). `sceKernelVirtualQuery`
+    /// clips a direct mapping to it (shadPS4 `VirtualQuery` clips to the `DmemEntry`, which it merges with equal neighbours).
+    pub fn dmem_type_run(&self, phys: u64) -> Option<(i32, u64, u64)> {
+        let (&s0, b0) = self.dmem.range(..=phys).next_back().filter(|(s, b)| phys < **s + b.size)?;
+        let (mut lo, mut hi) = (s0, s0 + b0.size);
+        while let Some((&s, b)) = self.dmem.range(..lo).next_back() {
+            if s + b.size != lo || b.mtype != b0.mtype {
+                break;
+            }
+            lo = s;
+        }
+        while let Some(b) = self.dmem.get(&hi) {
+            if b.mtype != b0.mtype {
+                break;
+            }
+            hi += b.size;
+        }
+        Some((b0.mtype, lo, hi))
     }
 
     pub fn dmem_allocate(&mut self, search_start: u64, search_end: u64, len: u64, align: u64, mtype: i32) -> Option<u64> {
@@ -5054,6 +5106,34 @@ mod tests {
         assert_eq!(blocks(&st)[..4], [(0, 0x1000, 3), (0x1000, 0x1000, 7), (0x2000, 0x2000, 3), (0x4000, 0x4000, 9)]);
         st.dmem_set_type(0x14000, 0x18000, 1);
         assert_eq!(*blocks(&st).last().unwrap(), (0x14000, 0x4000, 1));
+    }
+
+    /// `dmem_type_run`: touching blocks of one type are one run, a different type or a gap ends it, an unallocated address has none;
+    /// `dmem_type_at` and `direct_map_type` agree (a type given wins, -1 gives the allocation's, a gap gives 0); `dmem_set_type`
+    /// sets the type of every direct mapping of the range and no other.
+    #[test]
+    fn dmem_type_run_and_map_type() {
+        let mut st = MemState::for_test();
+        st.dmem.insert(0, DmemBlock { size: 0x4000, mtype: 3 });
+        st.dmem.insert(0x4000, DmemBlock { size: 0x4000, mtype: 3 });
+        st.dmem.insert(0x8000, DmemBlock { size: 0x4000, mtype: 5 });
+        st.dmem.insert(0x10000, DmemBlock { size: 0x4000, mtype: 5 });
+        assert_eq!(st.dmem_type_run(0x5000), Some((3, 0, 0x8000)));
+        assert_eq!(st.dmem_type_run(0), Some((3, 0, 0x8000)));
+        assert_eq!(st.dmem_type_run(0x8000), Some((5, 0x8000, 0xC000)));
+        assert_eq!(st.dmem_type_run(0xC000), None, "the gap");
+        assert_eq!(st.dmem_type_run(0x10000), Some((5, 0x10000, 0x14000)), "a gap ends a run");
+        assert_eq!(st.dmem_type_run(0x14000), None);
+        assert_eq!((st.dmem_type_at(0x9000), st.dmem_type_at(0xC000)), (Some(5), None));
+        assert_eq!((st.direct_map_type(0x9000, -1), st.direct_map_type(0xC000, -1), st.direct_map_type(0x9000, 7), st.direct_map_type(0xC000, 0)), (5, 0, 7, 0));
+        st.vmas.insert(0x1000_0000, vma_of(0x1000_0000, 0x8000, VmaKind::Direct, 3, 0x4000, 3, "a"));
+        st.vmas.insert(0x2000_0000, vma_of(0x2000_0000, 0x4000, VmaKind::Direct, 3, 0x10000, 5, "b"));
+        st.vmas.insert(0x3000_0000, vma_of(0x3000_0000, 0x4000, VmaKind::Flexible, 3, 0, 7, "f"));
+        st.dmem_set_type(0x8000, 0xC000, 9);
+        let t = |st: &MemState, k: u64| st.vmas[&k].mtype;
+        assert_eq!((t(&st, 0x1000_0000), t(&st, 0x2000_0000), t(&st, 0x3000_0000)), (3, 5, 7), "a mapping starting before the range keeps the type at its start; others are untouched");
+        st.dmem_set_type(0x4000, 0x8000, 4);
+        assert_eq!(t(&st, 0x1000_0000), 4, "the mapping starting in the range follows the allocation");
     }
 
     fn vma_of(start: u64, size: u64, kind: VmaKind, prot: u32, phys: u64, mtype: i32, name: &str) -> Vma {

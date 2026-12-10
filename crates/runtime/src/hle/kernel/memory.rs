@@ -40,8 +40,18 @@ fn choose_addr(st: &MemState, hint: u64, size: u64, align: u64, flags: i32) -> R
     st.find_free(start, size, align, mem::GUEST_END).ok_or(ENOMEM)
 }
 
+/// No type given: a direct mapping keeps the type of the allocation it maps (shadPS4 `sceKernelMapDirectMemory` calls
+/// `sceKernelMapDirectMemory2` with type -1, `memory.cpp`; `DmemMemoryType::Invalid` = no override, `dmem_map.cpp`).
+const KEEP_TYPE: i32 = -1;
+
 /// `DS_MEM_TRAIL`: the call's record, ended with its result and the address it chose.
 fn map_common(addr_io: *mut u64, len: u64, prot: i32, flags: i32, kind: VmaKind, phys: u64, align: u64, name: &str) -> i32 {
+    map_typed(addr_io, len, prot, flags, kind, phys, align, name, KEEP_TYPE)
+}
+
+/// `map_common` with the type a `sceKernelMapDirectMemory2` call passes (`KEEP_TYPE`: none).
+#[allow(clippy::too_many_arguments)]
+fn map_typed(addr_io: *mut u64, len: u64, prot: i32, flags: i32, kind: VmaKind, phys: u64, align: u64, name: &str, mtype: i32) -> i32 {
     let hint = if addr_io.is_null() { 0 } else { unsafe { *addr_io } };
     let t = crate::memtrail::begin(
         match kind {
@@ -54,7 +64,7 @@ fn map_common(addr_io: *mut u64, len: u64, prot: i32, flags: i32, kind: VmaKind,
         hint.saturating_add(mem::align_up(len, PAGE)),
         false,
     );
-    let r = map_common_call(addr_io, len, prot, flags, kind, phys, align, name);
+    let r = map_common_call(addr_io, len, prot, flags, kind, phys, align, name, mtype);
     if let Some(t) = t {
         let a = if addr_io.is_null() { 0 } else { unsafe { *addr_io } };
         t.end(r as i64, &format!("-> {a:#x}"), (r == 0).then(|| (a, a.saturating_add(mem::align_up(len, PAGE)))));
@@ -62,7 +72,8 @@ fn map_common(addr_io: *mut u64, len: u64, prot: i32, flags: i32, kind: VmaKind,
     r
 }
 
-fn map_common_call(addr_io: *mut u64, len: u64, prot: i32, flags: i32, kind: VmaKind, phys: u64, align: u64, name: &str) -> i32 {
+#[allow(clippy::too_many_arguments)]
+fn map_common_call(addr_io: *mut u64, len: u64, prot: i32, flags: i32, kind: VmaKind, phys: u64, align: u64, name: &str, mtype: i32) -> i32 {
     if addr_io.is_null() || len == 0 {
         return sce(EINVAL);
     }
@@ -73,8 +84,15 @@ fn map_common_call(addr_io: *mut u64, len: u64, prot: i32, flags: i32, kind: Vma
         Ok(a) => a,
         Err(e) => return sce(e),
     };
-    match st.map(addr, len, kind, prot as u32, phys, 0, name) {
+    // A direct mapping carries the type its physical memory has from the start (the rule at `MemState::dmem_set_type`); a type
+    // the call passes is set on the physical range it maps once the map succeeded. Flexible and reserved mappings have none (0).
+    let direct_type = (kind == VmaKind::Direct).then_some(mtype);
+    let vma_type = direct_type.map_or(0, |t| st.direct_map_type(phys, t));
+    match st.map(addr, len, kind, prot as u32, phys, vma_type, name) {
         Ok(a) => {
+            if direct_type.is_some_and(|t| t != KEEP_TYPE) {
+                st.dmem_set_type(phys, phys + len, mtype);
+            }
             unsafe { *addr_io = a };
             crate::debug!("map {:?} {:#x}+{:#x} prot={:#x} flags={:#x} phys={:#x} '{}'", kind, a, len, prot, flags, phys, name);
             0
@@ -247,6 +265,12 @@ sysv! {
     fn sceKernelMapDirectMemory(addr: *mut u64, len: u64, prot: i32, flags: i32, phys: i64, align: u64) -> i32 {
         map_common(addr, len, prot, flags, VmaKind::Direct, phys as u64, align, "dmem")
     }
+    // shadPS4 `memory.cpp` `sceKernelMapDirectMemory2`: a type below -1 or above 10 is EINVAL; -1 keeps the allocation's type,
+    // any other sets the type of the physical range the mapping covers.
+    fn sceKernelMapDirectMemory2(addr: *mut u64, len: u64, mtype: i32, prot: i32, flags: i32, phys: i64, align: u64) -> i32 {
+        if !(-1..=10).contains(&mtype) { return sce(EINVAL); }
+        map_typed(addr, len, prot, flags, VmaKind::Direct, phys as u64, align, "dmem", mtype)
+    }
     fn sceKernelMapNamedDirectMemory(addr: *mut u64, len: u64, prot: i32, flags: i32, phys: i64, align: u64, name: *const u8) -> i32 {
         map_common(addr, len, prot, flags, VmaKind::Direct, phys as u64, align, cstr(name))
     }
@@ -326,11 +350,25 @@ sysv! {
         if info.is_null() || size < std::mem::size_of::<VirtualQueryInfo>() as u64 { return sce(EINVAL); }
         let t = crate::memtrail::begin("virtual query", || format!("addr {addr:#x}, flags {flags:#x}"), addr, addr.saturating_add(1), false);
         let st = MEM.lock();
-        let v = match st.find(addr) {
+        let mut v = match st.find(addr) {
             Some(v) => Some(v.clone()),
             None if flags & 1 != 0 => st.vmas.range(addr..).next().map(|(_, v)| v.clone()),
             None => None,
         };
+        // A direct mapping answers with the type of the physical memory behind the queried address and extends only as far as
+        // that type does (the rule at `MemState::dmem_set_type`; shadPS4 `MemoryManager::VirtualQuery`): the same answer as
+        // `sceKernelGetDirectMemoryType` gives for the physical address, whichever mapping of it asks.
+        if let Some(v) = v.as_mut().filter(|v| v.kind == VmaKind::Direct) {
+            let p = v.phys + addr.clamp(v.start, v.end() - 1) - v.start;
+            if let Some((t, lo, hi)) = st.dmem_type_run(p) {
+                let s = v.start + lo.saturating_sub(v.phys);
+                let e = v.end().min(v.start + hi.saturating_sub(v.phys));
+                v.phys += s - v.start;
+                v.start = s;
+                v.size = e - s;
+                v.mtype = t;
+            }
+        }
         let Some(v) = v else {
             drop(st);
             if let Some(t) = t {
@@ -399,7 +437,7 @@ pub fn register(r: &mut Registry) {
     reg!(r, "libkernel", [
         sceKernelGetDirectMemorySize, sceKernelAllocateDirectMemory, sceKernelAllocateMainDirectMemory,
         sceKernelReleaseDirectMemory, sceKernelCheckedReleaseDirectMemory, sceKernelAvailableDirectMemorySize,
-        sceKernelGetDirectMemoryType, sceKernelMapDirectMemory, sceKernelMapNamedDirectMemory,
+        sceKernelGetDirectMemoryType, sceKernelMapDirectMemory, sceKernelMapDirectMemory2, sceKernelMapNamedDirectMemory,
         sceKernelMapFlexibleMemory, sceKernelMapNamedFlexibleMemory, sceKernelMapNamedSystemFlexibleMemory,
         sceKernelReleaseFlexibleMemory, sceKernelAvailableFlexibleMemorySize, sceKernelMunmap, sceKernelMprotect,
         sceKernelMtypeprotect, sceKernelReserveVirtualRange, sceKernelQueryMemoryProtection, sceKernelVirtualQuery,
@@ -468,9 +506,9 @@ mod tests {
         let (a, p) = setup(0x7F12_0000_0000, 8);
         unsafe {
             assert_eq!(run(&[entry(a + 2 * PAGE, 2 * PAGE, PROT_CPU_READ as u8, 5, 4)]), (0, 1));
-            assert_eq!(query(a), (a, a + 2 * PAGE, p, RW as i32, 0), "before the range: untouched");
+            assert_eq!(query(a), (a, a + 2 * PAGE, p, RW as i32, 3), "before the range: untouched (the allocation's type)");
             assert_eq!(query(a + 3 * PAGE), (a + 2 * PAGE, a + 4 * PAGE, p + 2 * PAGE, PROT_CPU_READ as i32, 5), "the range: type and protection");
-            assert_eq!(query(a + 4 * PAGE), (a + 4 * PAGE, a + 8 * PAGE, p + 4 * PAGE, RW as i32, 0), "after the range: untouched");
+            assert_eq!(query(a + 4 * PAGE), (a + 4 * PAGE, a + 8 * PAGE, p + 4 * PAGE, RW as i32, 3), "after the range: untouched");
             assert_eq!(dmem_type(p + PAGE), (3, p as i64, (p + 2 * PAGE) as i64));
             assert_eq!(dmem_type(p + 2 * PAGE + 5), (5, (p + 2 * PAGE) as i64, (p + 4 * PAGE) as i64), "the physical block answers with the new type");
             assert_eq!(dmem_type(p + 7 * PAGE), (3, (p + 4 * PAGE) as i64, (p + 8 * PAGE) as i64));
@@ -514,8 +552,8 @@ mod tests {
             // Unaligned: bytes 0x10..0x20 into page 1 widen to that page.
             assert_eq!(sceKernelMtypeprotect(a + PAGE + 0x10, 0x10, 10, PROT_CPU_READ as i32), 0);
             assert_eq!(query(a + PAGE), (a + PAGE, a + 2 * PAGE, p + PAGE, PROT_CPU_READ as i32, 10));
-            assert_eq!(query(a), (a, a + PAGE, p, RW as i32, 0), "the page before");
-            assert_eq!(query(a + 2 * PAGE).4, 0, "the page after");
+            assert_eq!(query(a), (a, a + PAGE, p, RW as i32, 3), "the page before");
+            assert_eq!(query(a + 2 * PAGE).4, 3, "the page after");
             assert_eq!(dmem_type(p + PAGE + 1), (10, (p + PAGE) as i64, (p + 2 * PAGE) as i64));
             assert_eq!(dmem_type(p).0, 3);
             // Across the mapped end and into the flexible mapping and the reserved range: mapped pieces change, the reserved one keeps its type.
@@ -549,14 +587,164 @@ mod tests {
         unsafe {
             for op in [5, 6, 7, 100, -1, i32::MAX] {
                 assert_eq!(run(&[entry(a, PAGE, PROT_CPU_READ as u8, 9, op)]), (sce(EINVAL), 0), "op {op}");
-                assert_eq!(query(a), (a, a + 4 * PAGE, p, RW as i32, 0), "op {op} changed nothing");
+                assert_eq!(query(a), (a, a + 4 * PAGE, p, RW as i32, 3), "op {op} changed nothing");
                 assert_eq!(dmem_type(p).0, 3);
             }
             // After a good op 4 entry: it counts, the refused one stops the batch and the later entry does not run.
             assert_eq!(run(&[entry(a, PAGE, PROT_CPU_READ as u8, 6, 4), entry(a + PAGE, PAGE, PROT_CPU_READ as u8, 8, 5), entry(a + 2 * PAGE, PAGE, PROT_CPU_READ as u8, 8, 4)]), (sce(EINVAL), 1));
             assert_eq!(query(a).4, 6);
-            assert_eq!(query(a + PAGE).4, 0, "the refused entry");
-            assert_eq!(query(a + 2 * PAGE).4, 0, "the entry after it never ran");
+            assert_eq!(query(a + PAGE).4, 3, "the refused entry");
+            assert_eq!(query(a + 2 * PAGE).4, 3, "the entry after it never ran");
+        }
+    }
+
+    /// A second direct mapping of the physical pages `from..from + pages` of the allocation (from `PHYS`) at `at`, with the type a map call gives it
+    /// (`direct_map_type`, what `map_typed` passes to `MemState::map`).
+    fn map_alias(at: u64, from: u64, pages: u64, given: i32) {
+        let mut st = MEM.lock();
+        assert!(!unsafe { VirtualAlloc(at as _, (pages * PAGE) as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.is_null());
+        let t = st.direct_map_type(PHYS + from * PAGE, given);
+        st.vmas.insert(at, Vma { start: at, size: pages * PAGE, kind: VmaKind::Direct, prot: RW, phys: PHYS + from * PAGE, mtype: t, name: "alias".into(), slots: 0, off: 0, born: 0 });
+    }
+
+    /// A direct mapping carries the type of the allocation it maps from the start: `direct_map_type` answers it for every value
+    /// of the physical type (and 0 where nothing is allocated); a type the call passes (`sceKernelMapDirectMemory2`, -1 = none)
+    /// wins and is then set on the physical range; both queries agree. Flexible and reserved maps carry 0 as before.
+    #[test]
+    fn direct_map_carries_the_allocation_type_from_the_start() {
+        if !crate::mem::test_state::isolated(concat!(module_path!(), "::direct_map_carries_the_allocation_type_from_the_start")) {
+            return;
+        }
+        let (a, p) = setup(0x7F15_0000_0000, 4);
+        {
+            let mut st = MEM.lock();
+            for t in (-1..=10).chain([255, i32::MAX]) {
+                st.dmem_set_type(p, p + 4 * PAGE, t.max(0));
+                assert_eq!(st.direct_map_type(p + PAGE, -1), t.max(0), "no type given: the allocation's");
+                assert_eq!(st.direct_map_type(p + PAGE, 4), 4, "a type given wins");
+            }
+            assert_eq!(st.direct_map_type(p + 100 * PAGE, -1), 0, "no allocation under it");
+            assert_eq!(st.direct_map_type(p + 100 * PAGE, 6), 6);
+            st.dmem_set_type(p, p + 4 * PAGE, 3);
+        }
+        // A mapping made after the allocation was typed 3 answers 3 in both queries, before any op 4 or Mtypeprotect.
+        map_alias(a + 0x100 * PAGE, 0, 2, -1);
+        unsafe {
+            assert_eq!(query(a + 0x100 * PAGE), (a + 0x100 * PAGE, a + 0x102 * PAGE, p, RW as i32, 3));
+            assert_eq!(dmem_type(p).0, 3);
+            // A type given with the map: the whole physical range it maps takes it, both queries answer it, the page after keeps its own.
+            map_alias(a + 0x200 * PAGE, 2, 1, 9);
+            MEM.lock().dmem_set_type(p + 2 * PAGE, p + 3 * PAGE, 9);
+            assert_eq!(query(a + 0x200 * PAGE).4, 9);
+            assert_eq!(dmem_type(p + 2 * PAGE).0, 9);
+            assert_eq!(query(a + 3 * PAGE).4, 3, "the page after: the first mapping keeps the allocation's type");
+            assert_eq!(query(a + 2 * PAGE).4, 9, "the other mapping of that page answers it too");
+            // Nochange: a flexible mapping answers 0 and a reserved one too.
+            assert_eq!(query(a + 4 * PAGE).4, 0);
+        }
+    }
+
+    /// Two mappings of one physical range: the type belongs to the physical allocation (the rule at `MemState::dmem_set_type`).
+    /// Operation 4 through one mapping retypes the other too and `sceKernelGetDirectMemoryType` follows; `sceKernelMtypeprotect`
+    /// through the other retypes the first; a mapping of other physical pages is not touched; protection stays per mapping.
+    #[test]
+    fn a_type_change_through_one_mapping_is_the_allocations_for_every_mapping_of_it() {
+        if !crate::mem::test_state::isolated(concat!(module_path!(), "::a_type_change_through_one_mapping_is_the_allocations_for_every_mapping_of_it")) {
+            return;
+        }
+        let (a, p) = setup(0x7F16_0000_0000, 8);
+        let b = a + 0x100 * PAGE;
+        map_alias(b, 2, 4, -1); // physical pages 2..6 again, at b
+        unsafe {
+            assert_eq!(query(b).4, 3);
+            // Retype pages 3..5 through the alias: the original mapping answers it, split where the type changes; both read the same.
+            assert_eq!(run(&[entry(b + PAGE, 2 * PAGE, PROT_CPU_READ as u8, 6, 4)]), (0, 1));
+            assert_eq!(query(b + PAGE), (b + PAGE, b + 3 * PAGE, p + 3 * PAGE, PROT_CPU_READ as i32, 6));
+            assert_eq!(query(a + 3 * PAGE), (a + 3 * PAGE, a + 5 * PAGE, p + 3 * PAGE, RW as i32, 6), "the other mapping answers the new type, keeps its protection");
+            assert_eq!(query(a), (a, a + 3 * PAGE, p, RW as i32, 3), "the original is clipped where the type changes");
+            assert_eq!(query(a + 5 * PAGE), (a + 5 * PAGE, a + 8 * PAGE, p + 5 * PAGE, RW as i32, 3));
+            assert_eq!(query(b), (b, b + PAGE, p + 2 * PAGE, RW as i32, 3), "the alias before its retyped part");
+            assert_eq!(dmem_type(p + 3 * PAGE).0, 6);
+            assert_eq!(dmem_type(p + 2 * PAGE).0, 3);
+            assert_eq!(dmem_type(p + 5 * PAGE).0, 3);
+            assert_eq!(dmem_type(p + 8 * PAGE).0, 2, "the block after the allocation");
+            // Mtypeprotect through the original retypes the alias's page 4 (physical page 4) and nothing else.
+            assert_eq!(sceKernelMtypeprotect(a + 4 * PAGE, PAGE, 1, RW as i32), 0);
+            assert_eq!(query(b + 2 * PAGE).4, 1);
+            assert_eq!(query(b + 3 * PAGE).4, 3, "physical page 5");
+            assert_eq!(query(b + PAGE).4, 6, "physical page 3 keeps the earlier change");
+            assert_eq!(dmem_type(p + 4 * PAGE).0, 1);
+            // The part after the retyped pages is one extent of type 3 again.
+            assert_eq!(query(a + 5 * PAGE), (a + 5 * PAGE, a + 8 * PAGE, p + 5 * PAGE, RW as i32, 3));
+            // Nochange: protection only (op 2 and mprotect) keeps the type in every mapping.
+            assert_eq!(run(&[entry(b + PAGE, PAGE, RW as u8, 0, 2)]), (0, 1));
+            assert_eq!(sceKernelMprotect(a + 4 * PAGE, PAGE, PROT_CPU_READ as i32), 0);
+            assert_eq!(query(b + PAGE).4, 6);
+            assert_eq!(query(a + 4 * PAGE).4, 1);
+            assert_eq!(query(a + 3 * PAGE).4, 6);
+        }
+    }
+
+    /// One direct mapping over two allocations of different types: `sceKernelVirtualQuery` answers the part around the queried
+    /// address (extent and type, offset of its first byte) and `flags & 1` (the next mapping at or after the address) answers the
+    /// first part; two touching allocations of one type read as one extent; a mapping whose allocation was released answers its
+    /// own recorded type, whole.
+    #[test]
+    fn virtual_query_follows_the_type_of_the_physical_memory_behind_the_address() {
+        if !crate::mem::test_state::isolated(concat!(module_path!(), "::virtual_query_follows_the_type_of_the_physical_memory_behind_the_address")) {
+            return;
+        }
+        let base = 0x7F17_0000_0000u64;
+        let size = 8 * PAGE;
+        assert!(!unsafe { VirtualAlloc(base as _, size as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.is_null());
+        {
+            let mut st = MEM.lock();
+            // Physical: pages 0..2 type 3, 2..4 type 3 (a second allocation), 4..6 type 5, 6..8 not allocated.
+            st.dmem.insert(PHYS, DmemBlock { size: 2 * PAGE, mtype: 3 });
+            st.dmem.insert(PHYS + 2 * PAGE, DmemBlock { size: 2 * PAGE, mtype: 3 });
+            st.dmem.insert(PHYS + 4 * PAGE, DmemBlock { size: 2 * PAGE, mtype: 5 });
+            st.vmas.insert(base, Vma { start: base, size, kind: VmaKind::Direct, prot: RW, phys: PHYS, mtype: 3, name: "d".into(), slots: 0, off: 0, born: 0 });
+        }
+        unsafe {
+            assert_eq!(query(base), (base, base + 4 * PAGE, PHYS, RW as i32, 3), "two allocations of one type: one extent");
+            assert_eq!(query(base + 3 * PAGE + 7).1, base + 4 * PAGE);
+            assert_eq!(query(base + 5 * PAGE), (base + 4 * PAGE, base + 6 * PAGE, PHYS + 4 * PAGE, RW as i32, 5));
+            // The part with no allocation under it: no run, the mapping whole as recorded (3), the old answer.
+            assert_eq!(query(base + 7 * PAGE), (base, base + 8 * PAGE, PHYS, RW as i32, 3));
+            // flags & 1 from an address before the mapping: the first part.
+            let mut q = std::mem::MaybeUninit::<VirtualQueryInfo>::zeroed();
+            assert_eq!(sceKernelVirtualQuery(base - PAGE, 1, q.as_mut_ptr() as *mut u8, std::mem::size_of::<VirtualQueryInfo>() as u64), 0);
+            let q = q.assume_init();
+            assert_eq!((q.start, q.end, q.offset, q.memory_type), (base, base + 4 * PAGE, PHYS, 3));
+            // The type of the physical pages at the first query agrees with GetDirectMemoryType at each part.
+            assert_eq!(dmem_type(PHYS + 5 * PAGE).0, 5);
+            assert_eq!(dmem_type(PHYS + PAGE).0, 3);
+        }
+    }
+
+    /// Nochange: flexible mappings, reserved ranges and `sceKernelMprotect` / operation 2 answer as before (type 0 until a type
+    /// call names them), and a flexible mapping's type stays its own (no physical block to share).
+    #[test]
+    fn flexible_and_protect_only_answers_are_unchanged() {
+        if !crate::mem::test_state::isolated(concat!(module_path!(), "::flexible_and_protect_only_answers_are_unchanged")) {
+            return;
+        }
+        let (a, p) = setup(0x7F18_0000_0000, 2);
+        unsafe {
+            let (s, e, _, prot, t) = query(a + 2 * PAGE);
+            assert_eq!((s, e, prot, t), (a + 2 * PAGE, a + 4 * PAGE, RW as i32, 0));
+            assert_eq!(sceKernelMprotect(a + 2 * PAGE, PAGE, PROT_CPU_READ as i32), 0);
+            let (s, e, _, prot, t) = query(a + 2 * PAGE);
+            assert_eq!((s, e, prot, t), (a + 2 * PAGE, a + 3 * PAGE, PROT_CPU_READ as i32, 0));
+            assert_eq!(run(&[entry(a + 3 * PAGE, PAGE, PROT_CPU_READ as u8, 0, 2)]), (0, 1));
+            assert_eq!(query(a + 3 * PAGE).4, 0);
+            assert_eq!(query(a), (a, a + 2 * PAGE, p, RW as i32, 3), "direct: the allocation's type");
+            // A flexible piece typed by op 4 keeps it alone; the direct neighbour is untouched.
+            assert_eq!(run(&[entry(a + 2 * PAGE, PAGE, RW as u8, 8, 4)]), (0, 1));
+            assert_eq!(query(a + 2 * PAGE).4, 8);
+            assert_eq!(query(a + 3 * PAGE).4, 0);
+            assert_eq!(query(a + PAGE).4, 3);
+            assert_eq!(dmem_type(p).0, 3);
         }
     }
 }

@@ -1776,7 +1776,9 @@ pub fn set_switch(name: &str, on: bool) -> Result<(), String> {
         "hold" => &AB_HOLD,
         "recpar" => &AB_REC_PAR,
         "lookearly" => &AB_LOOK_EARLY,
-        _ => return Err(format!("no switch {name} (hold, stretch, loadfilter, rereadcpu, recworker, arm, armcpu, slowexec, slowrec, slowwalk, leanwalk, takeruns, wwtax, walkcore, recslab, preslab, walkslab, skipprogs, slowgpu, skiploads, skiptakes, nolock, depthcmp, recpar, lookearly)")),
+        "splitflat" => &AB_SPLIT_FLAT,
+        "bytesfirst" => &AB_BYTES_FIRST,
+        _ => return Err(format!("no switch {name} (hold, stretch, loadfilter, rereadcpu, recworker, arm, armcpu, slowexec, slowrec, slowwalk, leanwalk, takeruns, wwtax, walkcore, recslab, preslab, walkslab, skipprogs, slowgpu, skiploads, skiptakes, nolock, depthcmp, recpar, lookearly, splitflat)")),
     };
     v.store(on as u8, Ordering::Relaxed);
     SWITCH_GEN.fetch_add(1, Ordering::Relaxed);
@@ -3812,6 +3814,50 @@ pub static AB_SKIP_PROGS: std::sync::atomic::AtomicU8 = std::sync::atomic::Atomi
 /// remaining pieces (a command's load words not read again, no takes of its own) could give.
 pub static AB_SKIP_LOADS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 pub static AB_SKIP_TAKES: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// `native set splitflat 0|1` (A/B; on by default since 2026-12-10 ~05:30, `DS_NATIVE_SPLIT_FLAT=0`
+/// off; NATIVE-DESIGN.md 10 step 2; sv1 -042109: +2.0% at the heaviest standing spot, the order
+/// side 0.8 ms a flip less): a record's
+/// load in `Run::mirror_split` asked of the flat summary (`Run::pend`) before the page and byte
+/// sets. The bytes GPU work wrote that guest memory does not hold yet lie on its pending lines
+/// (noted beside `dirty_gather` and `wb_bytes`, settled with them), so a load on none of them is on
+/// none of those bytes: the same answer, the DMA's pages and the held ones still asked. The sets'
+/// lookups for each of a record's loads were ~9% of the order side's samples at window 2's spot
+/// (pq3 -010059, 2026-12-10). And a record the check answered "landed after the hand-over" for
+/// (`Run::split_why`: every load in the window and on no pending line or DMA page) has only its
+/// held loads to split: with none it goes to guest memory whole without the split. The split was
+/// 17.8% of the order side's busy samples at the heaviest standing spot, 85% of it in those
+/// lookups (pv6 -041516, 2026-12-10). Needs the written bytes kept (`load_bytes`).
+pub static AB_SPLIT_FLAT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+fn split_flat() -> bool {
+    load_bytes() && ::native::exec::ab(&AB_SPLIT_FLAT, || std::env::var("DS_NATIVE_SPLIT_FLAT").ok().as_deref() != Some("0"))
+}
+
+/// `native set bytesfirst 0|1` (A/B; on by default, `DS_NATIVE_BYTES_FIRST=0` off; NATIVE-DESIGN.md
+/// 10 step 2): `Run::bytes_written` asks first the set the flat summary names for the load's page
+/// (`Pend::latest`): a 64 KiB block a set not yet done wrote whole answers at once, else the set
+/// holding the page's latest write is asked alone, and only when neither finds the bytes are all
+/// the sets asked in turn, as before. The same answers: the sets are noted from the same ranges
+/// (`Run::note_written`) and gathered and settled together. Asking the ~20 sets not yet done page
+/// by page was 9.7% of the order side's busy samples in the turn and walk at the heaviest spot
+/// of world 5-2 (pm1 -050317, 2026-12-10), most of the questions on bytes the latest set wrote.
+pub static AB_BYTES_FIRST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+fn bytes_first() -> bool {
+    ::native::exec::ab(&AB_BYTES_FIRST, || std::env::var("DS_NATIVE_BYTES_FIRST").ok().as_deref() != Some("0"))
+}
+
+/// `DS_NATIVE_BYTES_FIRST_CHECK=1` (diagnosis): each answer of `bytes_first` asked of all the sets
+/// too, the differences counted (`BYTES_FIRST[3]`).
+fn bytes_first_check() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_BYTES_FIRST_CHECK").ok().as_deref() == Some("1"))
+}
+
+/// `Run::bytes_written`'s questions since the last report: answered by a block written whole, by
+/// the page's latest set, by all the sets in turn; and the check's differences.
+static BYTES_FIRST: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// The ops whose load words and the takes `AB_SKIP_LOADS` and `AB_SKIP_TAKES` left out, and their
 /// counts at the last A/B phase's start.
 static LOADS_SKIPPED: AtomicU64 = AtomicU64::new(0);
@@ -4838,6 +4884,16 @@ impl Pend {
         if let Some(q) = self.seqs.pop_front() {
             self.done = self.done.max(q);
         }
+    }
+
+    /// The set not yet done holding the latest write of page `i` (window index), and whether it
+    /// wrote the page's 64 KiB block whole (`Run::bytes_written`'s first look).
+    fn latest(&self, i: usize) -> Option<(u32, bool)> {
+        if let Some(&g) = self.blk.get(i >> PEND_BLOCK_SHIFT).filter(|&&g| g > self.done) {
+            return Some((g, true));
+        }
+        let (g, _) = self.pg.get(i / COPY_CHUNK)?.as_ref()?[i % COPY_CHUNK];
+        (g > self.done).then_some((g, false))
     }
 
     /// Whether bytes [a, e) of page `p` (window index `i`) lie on GPU writes not yet done.
@@ -12507,6 +12563,8 @@ struct XStats {
     /// copied (by the GPU from imports, and from here), and the ranges the write watch could not
     /// tell (copied whole).
     guest_words: u64,
+    /// Records `Run::split_why` sent to guest memory whole without the split.
+    split_short: u64,
     takes: u64,
     take_looks: u64,
     /// Passed waits that left the takes' floor (`LOOK_CLOCK`): met at the walk or by the executor's
@@ -13833,7 +13891,7 @@ impl Run {
                 return;
             }
             let pre = d.rec.pre.clone();
-            let (gpu, cpu) = self.mirror_split(&pre.srcs.images, &pre.srcs.loads);
+            let (gpu, cpu) = self.split_why(why, &pre.srcs.images, &pre.srcs.loads);
             if late_words_on() {
                 self.late_words(d.rec.words(), cpu.as_deref().unwrap_or(&pre.srcs.loads), d.h, d.prog.hash);
             }
@@ -14093,7 +14151,7 @@ impl Run {
                     }
                     let pre = d.vs.2.pre.clone();
                     if !vs_clean && !pre.srcs.loads.is_empty() {
-                        let (gpu, cpu) = self.mirror_split(&pre.srcs.images, &pre.srcs.loads);
+                        let (gpu, cpu) = self.split_why(vs_why, &pre.srcs.images, &pre.srcs.loads);
                         if late_words_on() {
                             self.late_words(d.vs.2.words(), cpu.as_deref().unwrap_or(&pre.srcs.loads), d.h, d.vs.0.hash);
                         }
@@ -14110,7 +14168,7 @@ impl Run {
                     if let Some(ps) = d.ps.as_mut().filter(|_| !ps_clean) {
                         let pre = ps.2.pre.clone();
                         if !pre.srcs.loads.is_empty() {
-                            let (gpu, cpu) = self.mirror_split(&pre.srcs.images, &pre.srcs.loads);
+                            let (gpu, cpu) = self.split_why(ps_why, &pre.srcs.images, &pre.srcs.loads);
                             if late_words_on() {
                                 self.late_words(ps.2.words(), cpu.as_deref().unwrap_or(&pre.srcs.loads), d.h, ps.0.hash);
                             }
@@ -16461,9 +16519,60 @@ impl Run {
     /// (`load_bytes`): since the last gather or by a gather the guest thread has not made yet, the
     /// gathers settled before.
     fn bytes_written(&self, a: u64, e: u64) -> bool {
+        if bytes_first() {
+            if let Some(k) = self.bytes_by_pend(a, e) {
+                BYTES_FIRST[k].fetch_add(1, Ordering::Relaxed);
+                if bytes_first_check() && !self.bytes_scan(a, e) {
+                    BYTES_FIRST[3].fetch_add(1, Ordering::Relaxed);
+                }
+                return true;
+            }
+            BYTES_FIRST[2].fetch_add(1, Ordering::Relaxed);
+        }
+        self.bytes_scan(a, e)
+    }
+
+    /// All the sets asked in turn: the open one, then those not yet done.
+    fn bytes_scan(&self, a: u64, e: u64) -> bool {
         self.wb_bytes.overlaps(a, e) || self.wb_bytes_pending.iter().any(|p| p.overlaps(a, e))
     }
 
+    /// `bytes_first`'s look: Some(0) when a page of [a, e) lies in a 64 KiB block a set not yet
+    /// done wrote whole, Some(1) when the set holding a page's latest write holds some of the bytes
+    /// there, None otherwise (the scan decides). Within the flat summary's window only.
+    fn bytes_by_pend(&self, a: u64, e: u64) -> Option<usize> {
+        let base = MARKS_BASE >> 12;
+        let end = base + (rdna::kernels::MARK_SPAN_BYTES >> 12);
+        if a >= e || a >> 12 < base || (e - 1) >> 12 >= end || self.pend.seqs.len() != self.wb_bytes_pending.len() {
+            return None;
+        }
+        for p in a >> 12..=(e - 1) >> 12 {
+            match self.pend.latest((p - base) as usize) {
+                Some((_, true)) => return Some(0),
+                Some((g, false)) => {
+                    let set = if g == self.pend.open { Some(&self.wb_bytes) } else { self.pend.seqs.binary_search(&g).ok().and_then(|k| self.wb_bytes_pending.get(k)) };
+                    if set.is_some_and(|b| b.overlaps(a.max(p << 12), e.min((p + 1) << 12))) {
+                        return Some(1);
+                    }
+                }
+                None => {}
+            }
+        }
+        None
+    }
+
+
+    /// `mirror_split` after the check's answer `why` (`loads_flat_why`): on a 3 (every load in the
+    /// window, on no pending line of the flat summary and no DMA page, some landed after the
+    /// hand-over) a load goes to the mirror only on a held page, so with none held every load is
+    /// read from guest memory, as the split would answer (`split_flat`).
+    fn split_why(&mut self, why: usize, tsharps: &[(u32, u64, u8)], loads: &[(u32, u64, u32)]) -> (Vec<(u32, u64, u32)>, Option<Vec<(u32, u64, u32)>>) {
+        if why == 3 && split_flat() && (!mirror_loads() || !loads.iter().any(|&(_, a, n)| n > 0 && ::native::exec::held_any(a & !3, 4 * n as u64))) {
+            self.stats.split_short += 1;
+            return (Vec::new(), None);
+        }
+        self.mirror_split(tsharps, loads)
+    }
 
     fn mirror_split(&mut self, tsharps: &[(u32, u64, u8)], loads: &[(u32, u64, u32)]) -> (Vec<(u32, u64, u32)>, Option<Vec<(u32, u64, u32)>>) {
         // (GPU work's results not yet in guest memory: written since the last gather, or by a gather
@@ -16479,6 +16588,7 @@ impl Run {
         // (`load_bytes`: a load on the pages GPU work wrote read from the mirror only where it lies
         // on the bytes it wrote; the fills and copies of the command processor by page.)
         let bytes = load_bytes();
+        let flat = split_flat();
         let mut memo = [(u64::MAX, 0u64, false, false); 4];
         let mut mi = 0usize;
         let mut dirty = |s: &Self, a: u64, n: u32| {
@@ -16486,6 +16596,15 @@ impl Run {
                 return false;
             }
             let (p0, p1) = (a >> 12, ((a + 4 * n.max(1) as u64 - 1) >> 12) + 1);
+            // (`split_flat`: on no pending line of the flat summary, on no byte GPU work wrote.)
+            if flat {
+                let e = a + 4 * n.max(1) as u64;
+                let base = MARKS_BASE >> 12;
+                if !(p0..p1).any(|p| s.pend.pending((p - base) as usize, p, a, e)) {
+                    let dma = spans[2].is_some_and(|(lo, hi)| p0 < hi && lo < p1) && s.dma_dirty.overlaps(p0, p1);
+                    return dma || ::native::exec::held_any(a, 4 * n.max(1) as u64);
+                }
+            }
             let (pg, dma) = match memo.iter().find(|e| e.0 == p0 && e.1 == p1) {
                 Some(e) => (e.2, e.3),
                 None => {
@@ -17388,11 +17507,12 @@ impl Run {
                     crate::info!("native exec: late words over the last 600 flips (loads, by engine allocator): {}", s.join("; "));
                 }
                 if self.flips % 600 == 0 && self.stats.loads_kept + self.stats.loads_skipped + self.stats.loads_clean > 0 {
-                    crate::info!("native exec: records' loads read again from guest memory over the last 600 flips: {:.0} a flip, {:.0} passed over (their pages not copied since their submission's hand-over); records whose loads needed nothing, their pages checked by range, {:.0} a flip; chunks of copy clocks {}", self.stats.loads_kept as f64 / 600.0, self.stats.loads_skipped as f64 / 600.0, self.stats.loads_clean as f64 / 600.0, self.copied_at.iter().filter(|c| c.is_some()).count());
+                    crate::info!("native exec: records' loads read again from guest memory over the last 600 flips: {:.0} a flip, {:.0} passed over (their pages not copied since their submission's hand-over); records whose loads needed nothing, their pages checked by range, {:.0} a flip; chunks of copy clocks {}; {:.0} a flip sent to guest memory whole without the split; the written-bytes questions a flip answered by a block written whole {:.0}, by the page's latest set {:.0}, by all the sets {:.0} (checks unlike {})", self.stats.loads_kept as f64 / 600.0, self.stats.loads_skipped as f64 / 600.0, self.stats.loads_clean as f64 / 600.0, self.copied_at.iter().filter(|c| c.is_some()).count(), self.stats.split_short as f64 / 600.0, BYTES_FIRST[0].swap(0, Ordering::Relaxed) as f64 / 600.0, BYTES_FIRST[1].swap(0, Ordering::Relaxed) as f64 / 600.0, BYTES_FIRST[2].swap(0, Ordering::Relaxed) as f64 / 600.0, BYTES_FIRST[3].load(Ordering::Relaxed));
                     crate::info!("native exec: pages stamped as landed over the last 600 flips: {:.0} a flip from the gathers (their records and landed lists; {} pages listed so far), {:.0} by range ({}); since the last drain GPU work wrote {} pages, fills and copies {} (spanning {} pages); so far {} drains ({:.0} ms)", self.stats.landed_pages[0] as f64 / 600.0, WB_LANDED_LISTED.load(Ordering::Relaxed), self.stats.landed_pages[1] as f64 / 600.0, if landed_exact() { "what landed, DS_NATIVE_LANDED_EXACT" } else { "the written ranges' pages, DS_NATIVE_LANDED_EXACT=0" }, self.gpu_dirty.len(), self.dma_dirty.len(), self.dma_dirty.span().map_or(0, |(a, b)| b - a), self.stats.sync_drains, self.stats.t_sync.as_secs_f64() * 1e3);
                     self.stats.landed_pages = [0; 2];
                     self.stats.loads_clean = 0;
                     self.stats.loads_kept = 0;
+                    self.stats.split_short = 0;
                     self.stats.loads_skipped = 0;
                     if self.stats.own_recs > 0 {
                         crate::info!("native exec: records' loads read from the mirror over the last 600 flips: {:.0} records a flip ({:.0} pieces, {:.0} words){}", self.stats.own_recs as f64 / 600.0, self.stats.own_pieces as f64 / 600.0, self.stats.own_words as f64 / 600.0, if own_bytes_on() { format!("; {:.0} records a flip with none of their pieces on bytes GPU work wrote ({:.0} pieces a flip so)", self.stats.own_recs_clean as f64 / 600.0, self.stats.own_pieces_clean as f64 / 600.0) } else { String::new() });

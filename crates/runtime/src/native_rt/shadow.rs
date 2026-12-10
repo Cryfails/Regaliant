@@ -4497,6 +4497,8 @@ pub fn submit(queue: u32, buffers: &[(u64, u32)]) {
 
 fn submit_now(queue: u32, buffers: &[(u64, u32)]) {
     let t_in = std::time::Instant::now();
+    // (The timeline's lines: the walk's waits for the records' chunks within this submission.)
+    let lw0 = LIST_WAITS[1].load(std::sync::atomic::Ordering::Relaxed);
     let mut g = STATE.lock();
     SUBMIT_LOCK_NS.fetch_add(t_in.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
     let flip = g.as_ref().and_then(|s| s.exec.as_ref()).map_or(0, |f| f.title_flips());
@@ -4516,7 +4518,7 @@ fn submit_now(queue: u32, buffers: &[(u64, u32)]) {
         let mut t = T0.lock();
         let (first, last_end) = *t.get_or_insert((t_in, t_in));
         let dwords: u64 = buffers.iter().map(|b| b.1 as u64).sum();
-        crate::info!("native shadow: submit timeline: flip {flip}: at {:.2} ms ({:.2} after the last one ended), walked {:.2} ms; queue {queue:#x}, {} buffers, {dwords} dwords; thread {}", (t_in - first).as_secs_f64() * 1e3, t_in.saturating_duration_since(last_end).as_secs_f64() * 1e3, t_in.elapsed().as_secs_f64() * 1e3, buffers.len(), crate::log::thread_name());
+        crate::info!("native shadow: submit timeline: flip {flip}: at {:.2} ms ({:.2} after the last one ended), walked {:.2} ms (waiting for the records' chunks {:.2}); queue {queue:#x}, {} buffers, {dwords} dwords; thread {}", (t_in - first).as_secs_f64() * 1e3, t_in.saturating_duration_since(last_end).as_secs_f64() * 1e3, t_in.elapsed().as_secs_f64() * 1e3, LIST_WAITS[1].load(std::sync::atomic::Ordering::Relaxed).saturating_sub(lw0) as f64 / 1e6, buffers.len(), crate::log::thread_name());
         t.as_mut().unwrap().1 = std::time::Instant::now();
     }
 }

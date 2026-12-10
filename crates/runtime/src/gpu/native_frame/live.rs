@@ -29,7 +29,7 @@ use super::imagelife::{BindlessReach, ImageLife, Need, Refuse};
 use super::live_draw::{self, RenderLeaf};
 use super::live_ring::LiveRings;
 use super::issue::arena::{DevRun, DeviceRuns};
-use super::issue::barrier::{Hazards, ImgStep};
+use super::issue::barrier::{Hazards, ImgStep, Unbounded, layout_of, note_layout};
 use super::issue::seam::{Arena, BufRef, CompareFacts, Ctx, DispatchConsumer, DumpFacts, FrameStart, Hole, HoleSink, ImageStore, ImageUses, Io, LiveBook, Recorder, ShaderStore, Span, Surface, Unrun, UnrunBook, Use, hole};
 use super::lockstat::{self, Counts, Flight, InCall};
 use super::reader::{CommandCtx, CommandHook, Reader};
@@ -493,11 +493,13 @@ pub trait CmdOps: Send + Sync {
     /// after the images went home; `value` is not used) in `cb`: the engine's GPU timer writes a timestamp (`gputime`). Nothing by default.
     fn gpu_stamp(&self, _slot: usize, _cb: vk::CommandBuffer, _end: bool, _value: u64) {}
     fn image_barrier(&self, cb: vk::CommandBuffer, image: vk::Image, aspect: vk::ImageAspectFlags, step: ImgStep);
-    /// The images a closing batch returns to their home layout (`imagelife`), in one call.
+    /// The images a closing batch returns to their home layout (`imagelife`), in one call. Each image is then in its home layout, which
+    /// the bindless key table is told (`note_steps`).
     fn images_home(&self, cb: vk::CommandBuffer, images: &[(vk::Image, vk::ImageAspectFlags, ImgStep)]) {
         for &(image, aspect, step) in images {
             self.image_barrier(cb, image, aspect, step);
         }
+        note_steps(images);
     }
     /// Images moved to the layouts a command needs, in one call (the carry after a split batch, the move before a command through a
     /// descriptor a shader wrote): the same call as [`CmdOps::images_home`].
@@ -507,6 +509,14 @@ pub trait CmdOps: Send + Sync {
     fn update_buffer(&self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, data: &[u8]);
     fn copy_buffer(&self, cb: vk::CommandBuffer, src: vk::Buffer, dst: vk::Buffer, src_offset: u64, dst_offset: u64, size: u64);
     fn fill_buffer(&self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, size: u64, value: u32);
+}
+
+/// The images in `steps` are now in the layout each step ends in: told to the bindless key table (`layout_ok` of their entries), as
+/// the replay recorder tells it at every layout change (`issue/barrier.rs`). Cost: one lock of the layout book per image.
+fn note_steps(steps: &[(vk::Image, vk::ImageAspectFlags, ImgStep)]) {
+    for &(image, _, s) in steps {
+        note_layout(image, s.new);
+    }
 }
 
 /// [`CmdOps`] on the process's Vulkan device.
@@ -552,6 +562,12 @@ impl CmdOps for VkOps {
     }
 
     fn images_home(&self, cb: vk::CommandBuffer, images: &[(vk::Image, vk::ImageAspectFlags, ImgStep)]) {
+        self.images_move(cb, images);
+        note_steps(images);
+    }
+
+    /// (The recorder that asks for a move tells the key table itself.)
+    fn images_move(&self, cb: vk::CommandBuffer, images: &[(vk::Image, vk::ImageAspectFlags, ImgStep)]) {
         let ib: Vec<vk::ImageMemoryBarrier2> = images
             .iter()
             .map(|&(image, aspect, s)| {
@@ -602,8 +618,9 @@ pub struct SpineRecorder {
     /// Another number each time a batch's command buffer is begun (`Recorder::recording`: what a bound table is valid for; a pooled
     /// command buffer keeps its handle across batches).
     recording: u64,
-    /// Grows with each write the recorder was asked to order (`Recorder::write_epoch`).
-    epoch: u64,
+    /// The write epoch (`Recorder::write_epoch`) and what the recorder owes after a read or a write through an address no range names:
+    /// the same state and rules as the replay recorder (`issue/barrier.rs`).
+    unb: Unbounded,
     /// The gfx queue's rendering-instance leaf (L4). Nothing is recorded inside an instance but its draws: a barrier, a CP operation and a batch's
     /// end end it first (`RenderLeaf::close_if` of this recorder's own command buffer; another queue's recorder never ends it).
     leaf: Arc<RenderLeaf>,
@@ -611,8 +628,6 @@ pub struct SpineRecorder {
     /// buffer): if a wait for another queue closes the batch between two of them, they are declared again in the new batch (`carry`).
     pending_images: Vec<(vk::Image, vk::ImageAspectFlags, Use)>,
     pending_bufs: Vec<(BufRef, Use, bool, u8)>,
-    /// A command wrote through a descriptor a shader wrote since the last global barrier: the next image use starts with one.
-    unbounded_owed: bool,
 }
 
 /// Most times a carry starts over because a later use of the same command needs another wait (never expected above one or two).
@@ -644,11 +659,10 @@ impl SpineRecorder {
             hazards: Hazards::default(),
             failed: Cell::new(None),
             recording: 1,
-            epoch: 0,
+            unb: Unbounded::default(),
             leaf,
             pending_images: Vec::new(),
             pending_bufs: Vec::new(),
-            unbounded_owed: false,
         }
     }
 
@@ -668,7 +682,8 @@ impl SpineRecorder {
                     self.ops.barrier_all(self.cb);
                     self.ops.gpu_stamp(self.slot, self.cb, false, self.spine.open_value(self.slot));
                     self.hazards.reset();
-                    self.unbounded_owed = false;
+                    // (That barrier covers both debts: every earlier command of the queue is ordered before the batch.)
+                    self.unb.settle();
                     self.recording += 1;
                 }
                 Some(self.cb)
@@ -691,14 +706,23 @@ impl SpineRecorder {
 
     fn use_buffer(&mut self, b: BufRef, u: Use, note_write: bool, kind: u8) -> Option<vk::CommandBuffer> {
         let cb = self.begin()?;
+        // Vulkan, "Memory Dependencies": a write is visible to a later access, and a read is ordered before a later write, only through a
+        // dependency between them. A command that touched memory by an address no range names (`write_unbounded`, `read_unbounded`)
+        // left nothing in the hazard table: one global barrier covers it, before a use of anything after such a write, and before a
+        // writing use after such a read (both debts are asked, so each is settled).
+        let (after_write, after_read) = (self.unb.take_write(), self.unb.take_read_for(u));
+        if after_write || after_read {
+            // (L4: a barrier is recorded outside a rendering instance.)
+            self.leaf.close_if(cb);
+            self.ops.barrier_all(cb);
+            self.hazards.reset();
+        }
         let (k, s, e) = self.key(&b);
         if self.hazards.note(k, s, e, u) {
             self.leaf.close_if(cb);
             self.ops.barrier_all(cb);
         }
-        if matches!(u, Use::Write | Use::TransferDst) {
-            self.epoch += 1;
-        }
+        self.unb.count_use(u);
         // The game's CPU does not see what this writes until the batch is done: the arena refuses the range till then.
         if note_write && matches!(u, Use::Write | Use::TransferDst) {
             self.arena.note_gpu_write(&b, self.slot, self.spine.open_value(self.slot), kind);
@@ -792,7 +816,11 @@ impl SpineRecorder {
             let mut again = false;
             for (image, aspect, u) in self.pending_images.clone() {
                 match self.claim_image(image, aspect, u) {
-                    Ok(step) => steps.extend(step.map(|s| (image, aspect, s))),
+                    Ok(step) => {
+                        // (Declared again in the new batch, from home: the key table is told the layout the use needs.)
+                        note_layout(image, layout_of(u, aspect));
+                        steps.extend(step.map(|s| (image, aspect, s)))
+                    }
                     Err(Refuse::Buried) => return self.refuse_buried(),
                     Err(Refuse::Need(need)) => {
                         // What is claimed so far is recorded before the wait closes the batch (its images then go home from the
@@ -842,9 +870,10 @@ impl SpineRecorder {
                 continue;
             }
             let Some(cb) = self.begin() else { return false };
-            if self.unbounded_owed {
-                // A command wrote through a descriptor a shader wrote: it may have written this image.
-                self.unbounded_owed = false;
+            // A command wrote through a descriptor a shader wrote (it may have written this image), or read memory no range names (a
+            // writing use waits for it): one global barrier. Both debts are asked, so each is settled.
+            let (after_write, after_read) = (self.unb.take_write(), self.unb.take_read_for(u));
+            if after_write || after_read {
                 // (L4: a barrier is recorded outside a rendering instance.)
                 self.leaf.close_if(cb);
                 self.ops.barrier_all(cb);
@@ -852,6 +881,9 @@ impl SpineRecorder {
             }
             match self.claim_image(image, aspect, u) {
                 Ok(step) => {
+                    // The image is in the layout the use needs (a use with no step is in it already): the key table is told, whether or
+                    // not a barrier was needed (the first use of an image at its home layout needs none).
+                    note_layout(image, layout_of(u, aspect));
                     if let Some(s) = step {
                         self.leaf.close_if(cb);
                         self.ops.image_barrier(cb, image, aspect, s);
@@ -902,7 +934,7 @@ impl Recorder for SpineRecorder {
     }
 
     fn write_epoch(&self) -> u64 {
-        self.epoch
+        self.unb.epoch()
     }
 
     fn buffer_use(&mut self, b: BufRef, u: Use) {
@@ -913,6 +945,10 @@ impl Recorder for SpineRecorder {
     }
 
     fn would_barrier(&self, b: BufRef, u: Use) -> bool {
+        // (As the replay recorder answers: a debt for an address no range names ends the instance whatever the range.)
+        if self.unb.would(u) {
+            return true;
+        }
         let (k, s, e) = self.key(&b);
         self.hazards.would(k, s, e, u)
     }
@@ -948,8 +984,8 @@ impl Recorder for SpineRecorder {
         }
         let Some(cb) = self.begin() else { return };
         let moves = self.arena.life().take_moves(self.slot, storage, &BindlessReach);
-        if self.hazards.image_sync_owed() || self.unbounded_owed || !moves.is_empty() {
-            self.unbounded_owed = false;
+        let owed = self.unb.take_write();
+        if self.hazards.image_sync_owed() || owed || !moves.is_empty() {
             // (L4: a barrier is recorded outside a rendering instance.)
             self.leaf.close_if(cb);
             self.ops.barrier_all(cb);
@@ -958,24 +994,33 @@ impl Recorder for SpineRecorder {
         if !moves.is_empty() {
             self.leaf.close_if(cb);
             self.ops.images_move(cb, &moves);
+            note_steps(&moves);
             self.arena.life().stats().unbounded_moves.fetch_add(moves.len() as u64, Ordering::Relaxed);
         }
     }
 
     fn would_sync_unbounded_images(&self, storage: bool) -> bool {
-        self.hazards.image_sync_owed() || self.unbounded_owed || !self.unbounded_needs().is_empty() || self.arena.life().would_move(self.slot, storage, &BindlessReach)
+        self.hazards.image_sync_owed() || self.unb.write_owed() || !self.unbounded_needs().is_empty() || self.arena.life().would_move(self.slot, storage, &BindlessReach)
     }
 
-    /// The image part of a write through a descriptor a shader wrote (the buffer part is L2's): the command may have written any image,
-    /// so a later command of another queue through such a descriptor waits for this batch, and this queue's next image use or
-    /// command through one starts with a global barrier.
+    /// A write through a descriptor a shader wrote: the command may have written any image, so a later command of another queue
+    /// through such a descriptor waits for this batch; and any buffer, so the epoch moves (resolves batched across commands stop at
+    /// it) and this queue's next use of anything (a buffer's or an image's, or a command through such a descriptor) starts with a
+    /// global barrier (`Unbounded::write_unbounded`: the replay recorder's rule). The arena's pending GPU writes for the words the
+    /// store may have changed are not part of this (a CPU read of them is refused by the arena's own book).
     fn write_unbounded(&mut self, _follow: bool) {
         if self.begin().is_none() {
             return;
         }
         self.arena.life().note_unbounded_write(self.slot, self.spine.open_value(self.slot));
         self.hazards.note_image(Use::Write);
-        self.unbounded_owed = true;
+        self.unb.write_unbounded();
+    }
+
+    /// A command just recorded read memory by an address a resolver kernel found, and no range names it: the next writing use of a
+    /// buffer or an image starts with one global barrier, so the write cannot overtake the read (`Unbounded::read_unbounded`).
+    fn read_unbounded(&mut self) {
+        self.unb.read_unbounded();
     }
 
     fn cp_write(&mut self, dst: BufRef, words: &[u32]) -> Result<(), &'static str> {
@@ -989,6 +1034,9 @@ impl Recorder for SpineRecorder {
         // (Not noted as a pending GPU write: the unpublished words are the arena's overlay, which a read answers.)
         let (k, s, e) = self.key(&dst);
         self.hazards.note(k, s, e, Use::TransferDst);
+        // A CP write is a write to a buffer: a descriptor resolve batched across it is stale (the replay recorder counts it as a
+        // `TransferDst` use does).
+        self.unb.count_use(Use::TransferDst);
         let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         self.ops.update_buffer(cb, dst.buffer, dst.offset, &bytes);
         Ok(())
@@ -4919,6 +4967,203 @@ mod tests {
         r.spine.flush(slot2).unwrap();
         let ops = ops_on(&r, slot2, c);
         assert_eq!(ops.iter().filter(|o| *o == "barrier_all").count(), 2, "{ops:?}");
+    }
+
+    // ---- L2: the live recorder keeps the replay recorder's hazard rules (epoch, reads and writes through an address no range names, layouts) ----
+
+    /// The global barriers the rig's recorders have recorded so far.
+    fn barriers_of(r: &Rig) -> impl Fn() -> usize {
+        let log = r.log.clone();
+        move || log.lock().iter().filter(|(_, w)| w == "barrier_all").count()
+    }
+
+    #[test]
+    fn live_the_epoch_moves_as_the_replay_recorders_does() {
+        use super::super::issue::barrier::hazard_rules;
+        let r = Rig::new(true);
+        let mut rec = r.queue.rec.lock();
+        hazard_rules::epoch_rules(&mut *rec, r.buf(BASE + 0x1000, 0x40), r.buf(BASE + 0x4000, 8));
+    }
+
+    #[test]
+    fn live_a_read_through_an_address_no_range_names_is_waited_for_by_the_next_write_only() {
+        use super::super::issue::barrier::hazard_rules;
+        let r = Rig::new(true);
+        let count = barriers_of(&r);
+        let mut rec = r.queue.rec.lock();
+        let ranges = [r.buf(BASE + 0x1000, 0x40), r.buf(BASE + 0x2000, 0x40), r.buf(BASE + 0x3000, 0x40)];
+        hazard_rules::read_debt_rules(&mut *rec, ranges, Some(vk::Image::from_raw(0x7a01)), Some(&count));
+    }
+
+    #[test]
+    fn live_a_write_through_an_address_no_range_names_is_waited_for_by_the_next_use_of_anything() {
+        use super::super::issue::barrier::hazard_rules;
+        let r = Rig::new(true);
+        let count = barriers_of(&r);
+        let mut rec = r.queue.rec.lock();
+        let ranges = [r.buf(BASE + 0x1000, 0x40), r.buf(BASE + 0x2000, 0x40), r.buf(BASE + 0x3000, 0x40)];
+        hazard_rules::write_debt_rules(&mut *rec, ranges, Some(vk::Image::from_raw(0x7a02)), Some(&count));
+    }
+
+    /// A CP write, fill and copy move the epoch (a descriptor resolve batched across one is stale); the CP barrier does not pay the
+    /// debts for a write through an address no range names (it makes the writes available to the transfer and the host only), so the
+    /// next use after the CP operation still starts with a global barrier.
+    #[test]
+    fn live_a_cp_operation_moves_the_epoch_and_leaves_the_debts_owed() {
+        let r = Rig::new(true);
+        let count = barriers_of(&r);
+        let mut rec = r.queue.rec.lock();
+        let (a, b, c) = (r.buf(BASE + 0x1000, 0x40), r.buf(BASE + 0x2000, 0x40), r.buf(BASE + 0x3000, 0x40));
+        rec.cmd();
+        let n0 = count();
+        let e = rec.write_epoch();
+        rec.cp_write(a, &[0; 16]).unwrap();
+        assert_eq!(rec.write_epoch(), e + 1, "a CP write");
+        rec.cp_fill(b, 0xAB).unwrap();
+        assert_eq!(rec.write_epoch(), e + 2, "a CP fill");
+        rec.cp_copy(a, c).unwrap();
+        assert_eq!(rec.write_epoch(), e + 3, "a CP copy");
+        assert_eq!(count(), n0, "no debt: no global barrier");
+        // The debt for a write through an address no range names survives a CP write.
+        rec.write_unbounded(true);
+        let e = rec.write_epoch();
+        rec.cp_write(a, &[1; 16]).unwrap();
+        assert_eq!(rec.write_epoch(), e + 1);
+        assert_eq!(count(), n0, "the CP write records the CP barrier, not a global one");
+        assert!(rec.would_barrier(b, Use::Read));
+        rec.buffer_use(b, Use::Read);
+        assert_eq!(count(), n0 + 1, "the next use pays the debt");
+        // A CP fill is a use of its destination: it pays a debt owed to it.
+        rec.write_unbounded(false);
+        rec.cp_fill(c, 7).unwrap();
+        assert_eq!(count(), n0 + 2);
+        rec.buffer_use(b, Use::Read);
+        assert_eq!(count(), n0 + 2, "paid once");
+    }
+
+    /// A new batch begins with one global barrier, which covers every debt the queue owed; the epoch never goes back.
+    #[test]
+    fn live_a_new_batch_settles_the_debts_and_the_epoch_keeps_counting() {
+        let r = Rig::new(true);
+        let a = r.buf(BASE + 0x1000, 0x40);
+        let v1 = r.spine.open_value(r.slot);
+        let e1 = {
+            let mut rec = r.queue.rec.lock();
+            rec.cmd();
+            rec.read_unbounded();
+            rec.write_unbounded(true);
+            assert!(rec.would_barrier(a, Use::Write));
+            rec.write_epoch()
+        };
+        r.spine.flush(r.slot).unwrap();
+        let v2 = r.spine.open_value(r.slot);
+        assert!(v2 > v1);
+        {
+            let mut rec = r.queue.rec.lock();
+            rec.cmd();
+            assert_eq!(rec.write_epoch(), e1, "nothing was written");
+            assert!(!rec.would_barrier(a, Use::Write) && !rec.would_barrier(a, Use::Read), "the new batch's first barrier covers both debts");
+            rec.buffer_use(a, Use::Write);
+            assert_eq!(rec.write_epoch(), e1 + 1);
+        }
+        r.spine.flush(r.slot).unwrap();
+        assert_eq!(ops_on(&r, r.slot, v2).iter().filter(|o| *o == "barrier_all").count(), 1, "only the batch's own first barrier: {:?}", ops_on(&r, r.slot, v2));
+        assert_eq!(ops_on(&r, r.slot, v1).iter().filter(|o| *o == "barrier_all").count(), 1);
+    }
+
+    /// Every use of an image tells the bindless key table the layout the use needs (Vulkan, "Image Layouts": the layout an access
+    /// needs), whether or not a barrier was recorded for it; a batch's end tells it the home layout of an image that goes home.
+    #[test]
+    fn live_an_image_use_tells_the_key_table_the_layout_it_needs() {
+        use super::super::issue::barrier::tests_seen;
+        use vk::ImageLayout as L;
+        let r = Rig::new(true);
+        let (color, ds) = (vk::ImageAspectFlags::COLOR, vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL);
+        // (use, aspect, layout the use needs, layouts told in all once the batch has ended: a layout that is not home goes home)
+        let cases = [
+            (Use::Read, color, L::SHADER_READ_ONLY_OPTIMAL, vec![L::SHADER_READ_ONLY_OPTIMAL, L::GENERAL]),
+            (Use::Write, color, L::GENERAL, vec![L::GENERAL]),
+            (Use::Indirect, color, L::GENERAL, vec![L::GENERAL]),
+            (Use::Color, color, L::COLOR_ATTACHMENT_OPTIMAL, vec![L::COLOR_ATTACHMENT_OPTIMAL, L::GENERAL]),
+            (Use::TransferSrc, color, L::TRANSFER_SRC_OPTIMAL, vec![L::TRANSFER_SRC_OPTIMAL, L::GENERAL]),
+            (Use::TransferDst, color, L::TRANSFER_DST_OPTIMAL, vec![L::TRANSFER_DST_OPTIMAL, L::GENERAL]),
+            (Use::Read, ds, L::DEPTH_STENCIL_READ_ONLY_OPTIMAL, vec![L::DEPTH_STENCIL_READ_ONLY_OPTIMAL]),
+            (Use::Depth { write: true }, ds, L::DEPTH_STENCIL_ATTACHMENT_OPTIMAL, vec![L::DEPTH_STENCIL_ATTACHMENT_OPTIMAL, L::DEPTH_STENCIL_READ_ONLY_OPTIMAL]),
+            (Use::Depth { write: false }, ds, L::DEPTH_STENCIL_READ_ONLY_OPTIMAL, vec![L::DEPTH_STENCIL_READ_ONLY_OPTIMAL]),
+            (Use::DepthSplit { depth_writes: false }, ds, L::DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL, vec![L::DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL, L::DEPTH_STENCIL_READ_ONLY_OPTIMAL]),
+            (Use::DepthSplit { depth_writes: true }, ds, L::DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL, vec![L::DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL, L::DEPTH_STENCIL_READ_ONLY_OPTIMAL]),
+        ];
+        let images: Vec<vk::Image> = (0..cases.len() as u64).map(|i| vk::Image::from_raw(0x7b00 + i)).collect();
+        {
+            let mut rec = r.queue.rec.lock();
+            for (&(u, aspect, need, _), &img) in cases.iter().zip(&images) {
+                rec.image_use(img, aspect, u);
+                assert_eq!(tests_seen::of(img), vec![need], "{u:?} on {aspect:?}");
+            }
+        }
+        r.spine.flush(r.slot).unwrap();
+        for (&(u, aspect, _, ref all), &img) in cases.iter().zip(&images) {
+            assert_eq!(&tests_seen::of(img), all, "{u:?} on {aspect:?} after the batch ended");
+        }
+    }
+
+    /// A use that needs no barrier (the image rests in the layout the use needs) is told too: the first use of a born image at its home
+    /// layout in a later batch.
+    #[test]
+    fn live_a_use_that_needs_no_barrier_tells_the_key_table_too() {
+        use super::super::issue::barrier::tests_seen;
+        let r = Rig::new(true);
+        let img = vk::Image::from_raw(0x7c01);
+        let color = vk::ImageAspectFlags::COLOR;
+        let v1 = r.spine.open_value(r.slot);
+        r.queue.rec.lock().image_use(img, color, Use::Write);
+        r.spine.flush(r.slot).unwrap();
+        let v2 = r.spine.open_value(r.slot);
+        r.queue.rec.lock().image_use(img, color, Use::Write);
+        r.spine.flush(r.slot).unwrap();
+        assert_eq!(tests_seen::of(img), vec![vk::ImageLayout::GENERAL, vk::ImageLayout::GENERAL]);
+        let n = |ops: &[String]| ops.iter().filter(|o| *o == "image_barrier").count();
+        assert_eq!((n(&ops_on(&r, r.slot, v1)), n(&ops_on(&r, r.slot, v2))), (1, 0), "UNDEFINED to GENERAL once, then nothing: {:?}", ops_on(&r, r.slot, v2));
+    }
+
+    /// The carry that declares a command's earlier images again in the new batch tells the key table the layout they are put in, after the
+    /// closed batch told it their home.
+    #[test]
+    fn live_a_carry_tells_the_key_table_each_layout_in_the_order_recorded() {
+        use super::super::issue::barrier::tests_seen;
+        use vk::ImageLayout as L;
+        let r = Rig::new(true);
+        let (slot2, mut rec2) = second_queue(&r);
+        let (a, b) = (vk::Image::from_raw(0x7d01), vk::Image::from_raw(0x7d02));
+        let color = vk::ImageAspectFlags::COLOR;
+        r.queue.rec.lock().image_use(b, color, Use::Write);
+        rec2.image_use(a, color, Use::Color);
+        rec2.image_use(b, color, Use::Read); // waits for the gfx batch: closes the batch that holds a, which declares a again
+        assert_eq!(tests_seen::of(a), vec![L::COLOR_ATTACHMENT_OPTIMAL, L::GENERAL, L::COLOR_ATTACHMENT_OPTIMAL]);
+        assert_eq!(tests_seen::of(b), vec![L::GENERAL, L::SHADER_READ_ONLY_OPTIMAL]);
+        rec2.cmd();
+        r.spine.flush(slot2).unwrap();
+        r.spine.flush(r.slot).unwrap();
+        r.spine.flush(slot2).unwrap();
+        assert_eq!(tests_seen::of(a).last(), Some(&L::GENERAL), "home at the end");
+    }
+
+    /// The layouts a list of steps leaves its images in are told in the order of the list (the moves before a command through a descriptor
+    /// a shader wrote, a batch's return home).
+    #[test]
+    fn live_the_steps_of_a_move_tell_the_key_table_where_each_image_went() {
+        use super::super::issue::barrier::tests_seen;
+        use vk::ImageLayout as L;
+        let color = vk::ImageAspectFlags::COLOR;
+        let (a, b) = (vk::Image::from_raw(0x7e01), vk::Image::from_raw(0x7e02));
+        note_steps(&[]);
+        note_steps(&[
+            (a, color, ImgStep { old: L::COLOR_ATTACHMENT_OPTIMAL, new: L::GENERAL, after_write: true }),
+            (b, color, ImgStep { old: L::SHADER_READ_ONLY_OPTIMAL, new: L::GENERAL, after_write: true }),
+            (a, color, ImgStep { old: L::GENERAL, new: L::SHADER_READ_ONLY_OPTIMAL, after_write: false }),
+        ]);
+        assert_eq!(tests_seen::of(a), vec![L::GENERAL, L::SHADER_READ_ONLY_OPTIMAL]);
+        assert_eq!(tests_seen::of(b), vec![L::GENERAL]);
     }
 
     #[test]

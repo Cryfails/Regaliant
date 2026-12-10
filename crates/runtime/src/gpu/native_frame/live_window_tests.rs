@@ -127,6 +127,7 @@ fn spec(resources: Vec<ResSpec>) -> Spec {
         stencil_dropped: false,
         vertex_input_limit: None,
         float_mode: None,
+        vgprs: None,
     }
 }
 

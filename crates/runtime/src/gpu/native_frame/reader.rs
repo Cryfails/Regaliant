@@ -11,7 +11,7 @@
 
 use super::compute::{At, ComputeBook, DispatchPacket, GuestRange, ProgramRegistry, Verdict, refusal};
 use super::effects::{Host, LabelBook, addr64, compare};
-use super::regs::{REG_VGT_INDEX_TYPE, Regs, Space};
+use super::regs::{REG_VGT_INDEX_TYPE, Regs, Space, regdisp};
 use super::savefmt::{CpuVer, RegSeed};
 use super::submit::{Spine, Stop};
 use super::trace::TraceWriter;
@@ -387,6 +387,7 @@ impl Reader {
         self.draw_indirect_base = s.draw_indirect_base;
         self.dispatch_indirect_base = s.dispatch_indirect_base;
         self.pred = s.pred;
+        regdisp::seed_pass(&mut self.regs);
     }
 
     /// The queue's state as `seed` takes it.
@@ -427,8 +428,10 @@ impl Reader {
             t.record(self.queue, super::trace::KIND_SUBMISSION_START, self.counts.submits, &[]);
         }
         for &(addr, size) in bufs {
-            self.run(addr, size);
+            self.walk_buffer(addr, size);
         }
+        // The register census of the whole submission, once (R13 `reg_*`): the writes of every buffer above were only counted.
+        regdisp::fold(&mut self.regs.pending, &mut self.skips);
         if let Some((s, slot)) = self.spine.clone() {
             // The submission's batch closes, everything the queue holds is submitted, and complete_through can follow.
             if let Err(Stop(n)) = s.end_submission(slot, self.counts.submits, !self.sub_stopped) {
@@ -440,6 +443,12 @@ impl Reader {
     /// Walks one command buffer (`size` dwords at `addr`); the reader's CPU time (without the
     /// time it waited) is added to `counts.busy_ns`.
     pub fn run(&mut self, addr: u64, size: u32) {
+        self.walk_buffer(addr, size);
+        regdisp::fold(&mut self.regs.pending, &mut self.skips);
+    }
+
+    /// `run` without the register census fold: a submission walks all its buffers and folds once (`run_submission`).
+    fn walk_buffer(&mut self, addr: u64, size: u32) {
         let t = Instant::now();
         self.in_wait_ns = 0;
         self.abandon = false;
@@ -1072,25 +1081,28 @@ impl Reader {
             for i in 0..n as usize {
                 self.regs.mark_written(space, t.get(2 * i) & 0xFFFF);
             }
-            let arr = self.regs.array_mut(space);
-            for i in 0..n as usize {
-                if let Some(slot) = arr.get_mut((t.get(2 * i) & 0xFFFF) as usize) {
-                    *slot = t.get(2 * i + 1);
-                }
+            // One bit test per write (the register disposition table); an index past the file is named.
+            for _ in 0..regdisp::apply_pairs(&mut self.regs, space, n as usize, |i| (t.get(2 * i), t.get(2 * i + 1))) {
+                self.skips.note_detail(name::REG_BEYOND_FILE, regdisp::BEYOND_FILE_PAIR_DETAIL);
             }
             return;
         }
         for i in 0..n as u64 {
             let o = self.cpu_rd32(a + 8 * i);
             let v = self.cpu_rd32(a + 8 * i + 4);
-            self.regs.set(space, o & 0xFFFF, v);
+            if !self.regs.set(space, o & 0xFFFF, v) {
+                self.skips.note_detail(name::REG_BEYOND_FILE, regdisp::BEYOND_FILE_PAIR_DETAIL);
+            }
         }
     }
 
     /// The four context-state operations (0 clear, 1 push, 2 pop, 3 push then clear) of CLEAR_STATE and of the private CONTEXT_STATE packet.
     fn context_state(&mut self, cmd: u32, unknown: &'static str) {
         match cmd {
-            0 => self.regs.clear_context(),
+            0 => {
+                self.regs.clear_context();
+                self.skips.note(regdisp::CLEAR_STATE_VALUES_UNSOURCED);
+            }
             1 => self.ctx_stack.push(self.regs.save_context()),
             2 => match self.ctx_stack.pop() {
                 Some(c) => self.regs.restore_context(c),
@@ -1099,6 +1111,7 @@ impl Reader {
             3 => {
                 self.ctx_stack.push(self.regs.save_context());
                 self.regs.clear_context();
+                self.skips.note(regdisp::CLEAR_STATE_VALUES_UNSOURCED);
             }
             other => self.skips.note_detail(unknown, other),
         }

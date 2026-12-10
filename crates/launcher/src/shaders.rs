@@ -52,13 +52,54 @@ const MAX_CONTINUES: u8 = 40;
 /// would stop there again), the drive full (15), the game files, the CPU, a start too early, no
 /// graphics card (3, 8, 10, 11), the game's modules not loaded (`EXIT_START`, 0xD502).
 fn worth_retry(code: i32) -> bool {
-    !matches!(code, 0 | 3 | 8 | 9 | 10 | 11 | STAGE_STOPPED | 13 | STAGE_DISK_FULL | STAGE_UNWRITABLE | 20 | 21 | 22 | 0xD502)
+    !matches!(code, 0 | 3 | 8 | 9 | 10 | 11 | STAGE_STOPPED | 13 | STAGE_DISK_FULL | STAGE_UNWRITABLE | 20 | 21 | 22 | CHECK_REKEYED | 0xD502)
 }
 
 /// An exit status as the player is told it: small ones in decimal, Windows' exception codes in
 /// hexadecimal (as the launcher shows a game's).
 fn code_text(c: i32) -> String {
     if (0..=255).contains(&c) { c.to_string() } else { format!("{:#x}", c as u32) }
+}
+
+/// The store check's read status (`pcache::pb_check`): the driver compiled a pipeline again that the
+/// store held for its pipeline key (binaries refused, or made for another driver key).
+const CHECK_REFUSED: i32 = 20;
+/// The store check's read status: pipelines were compiled again for their own pipeline key only (the
+/// stored key is not the create info's now, or the stored file had none); nothing the driver refused.
+/// That read stored those pipelines again with their keys.
+const CHECK_REKEYED: i32 = 23;
+
+/// What the preparation does after the store check's read.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CheckNext {
+    /// The store's way works: record it and go on to the preparation's first step.
+    Works,
+    /// Round 2: `--pb-check read` once more, nothing written first. The first read has stored again,
+    /// with their pipeline keys, the very pipelines it compiled (`pcache::create_with`); the second
+    /// read in a new process asks whether those are taken now.
+    ReadAgain,
+    /// The second read still compiled pipelines again: what one session stores the next does not
+    /// take, preparing cannot help (`NO_HELP`).
+    NoHelp,
+    /// No answer (the device lost, a crash, its watch, nothing stored): not recorded, the check runs
+    /// again at the next preparation.
+    NoAnswer,
+}
+
+/// The step after a store check read that ended with `code`, in check round `round` (1, then 2);
+/// `binaries` whether the game keeps pipeline binaries (`binaries_form`). A refusal or a changed
+/// pipeline key (20, 23) is acted on at the pipelines it concerns, by the first read itself; the
+/// second round is a read and never another write, and a third round does not exist: a second read
+/// that finds pipelines compiled again ends in `NoHelp`. With cache data (no pipeline keys) a
+/// refusal ends the check at once: there is no second form to turn to, the store's binaries
+/// are no longer switched off store-wide (until 2026-12-10 a second round checked cache data).
+fn check_read_next(code: i32, round: u8, binaries: bool) -> CheckNext {
+    match code {
+        0 => CheckNext::Works,
+        CHECK_REFUSED | CHECK_REKEYED if round < 2 && binaries => CheckNext::ReadAgain,
+        CHECK_REFUSED | CHECK_REKEYED => CheckNext::NoHelp,
+        _ => CheckNext::NoAnswer,
+    }
 }
 
 /// What a step's exit status means, in the player's words, with the status after it.
@@ -206,7 +247,8 @@ pub fn start_check(app: &App) {
 
 /// The prepared shaders' probe (`dsport --pb-check probe`: the store check's pipelines made again
 /// from the store, nothing changed): its exit status once it has one (0 the driver takes them, 20
-/// it refuses them now, else unknown). Run at the launcher's start once a store is prepared
+/// it refuses them now, 23 only pipeline keys differ: the pipelines are made again in the next
+/// session that stores, not a refusal, else unknown). Run at the launcher's start once a store is prepared
 /// (2026-11-20 night: this PC's driver refused ~3,400 stored pipelines, binaries and cache data
 /// alike, after a Windows session event, with the same driver version and cache id, and the other
 /// player's, an RTX 4070 SUPER, refused hundreds every session; the launcher had gone on saying
@@ -367,6 +409,7 @@ fn handle_probe(app: &mut App, code: i32) {
         0 => "the driver takes them",
         20 => "the driver refuses them now",
         22 => "the store check's pipelines are not in the store",
+        CHECK_REKEYED => "some pipelines' keys differ, nothing refused",
         9 => "a game session runs",
         _ => "no answer",
     };
@@ -496,9 +539,10 @@ pub enum Step {
     /// The check before the first preparation on a card and driver (`--pb-check write`, then
     /// `read` in the next process): that what one process stores the next one takes without
     /// compiling (the other PC's driver refused 259 of the 262 pipelines its preparation had
-    /// stored, 2026-11-19: an hour for nothing). A refusal turns the store to cache data (the game
-    /// writes that), checked again; when that does not serve either, preparing cannot help on
-    /// this PC and is not done (`store-check.txt`).
+    /// stored, 2026-11-19: an hour for nothing). A refusal or a changed pipeline key stores those
+    /// pipelines again in the read itself and is read once more (round 2, `check_read_next`); when
+    /// that does not serve either, preparing cannot help on this PC and is not done
+    /// (`store-check.txt`).
     CheckWrite,
     CheckRead,
 }
@@ -1899,32 +1943,40 @@ pub fn tick(app: &mut App) {
             let go = app.shaders.after_check.unwrap_or(Step::NewGame);
             let next = match (step, code) {
                 (Step::CheckWrite, 0) => Some(Step::CheckRead),
-                (Step::CheckRead, 0) => {
-                    // (The form the store keeps: cache data unless binaries are asked for.)
-                    record_check(app, if !binaries_form() { "cache" } else { "binaries" });
-                    Some(go)
-                }
-                // (A second round writes the check's pipelines again, with their pipeline keys, and reads them: only when the
-                // store kept binaries; with cache data it would repeat the same check.)
-                (Step::CheckRead, 20) if app.shaders.check_round < 2 && binaries_form() => {
-                    app.shaders.check_round = 2;
-                    Some(Step::CheckWrite)
-                }
-                (Step::CheckRead, 20) => {
-                    record_check(app, "nohelp");
-                    finish(app, Some(NO_HELP.into()));
-                    if std::mem::take(&mut app.shaders.play_after) {
-                        crate::start_game(app);
-                    }
-                    return;
-                }
-                // (No answer (the device lost, a crash, its watch): not recorded, so the check
-                // runs again at the next preparation and the probe stays on; a recorded "unknown"
-                // had turned the probe off for good, the review of 2026-11-21 night.)
-                _ => {
+                (Step::CheckWrite, _) => {
                     log(app, &format!("the store check gave no answer (status {}): it runs again at the next preparation", code_text(code)));
                     Some(go)
                 }
+                (_, _) => match check_read_next(code, app.shaders.check_round, binaries_form()) {
+                    CheckNext::Works => {
+                        // (The form the store keeps: cache data unless binaries are asked for.)
+                        record_check(app, if !binaries_form() { "cache" } else { "binaries" });
+                        Some(go)
+                    }
+                    // (Round 2: one more read, no write. The first read stored again, with their
+                    // pipeline keys, the pipelines it compiled; this one asks whether they are taken
+                    // now. Never a third round.)
+                    CheckNext::ReadAgain => {
+                        log(app, &format!("the store check's read compiled pipelines again (status {}): their binaries are stored again, read once more", code_text(code)));
+                        app.shaders.check_round = 2;
+                        Some(Step::CheckRead)
+                    }
+                    CheckNext::NoHelp => {
+                        record_check(app, "nohelp");
+                        finish(app, Some(NO_HELP.into()));
+                        if std::mem::take(&mut app.shaders.play_after) {
+                            crate::start_game(app);
+                        }
+                        return;
+                    }
+                    // (No answer (the device lost, a crash, its watch): not recorded, so the check
+                    // runs again at the next preparation and the probe stays on; a recorded "unknown"
+                    // had turned the probe off for good, the review of 2026-11-21 night.)
+                    CheckNext::NoAnswer => {
+                        log(app, &format!("the store check gave no answer (status {}): it runs again at the next preparation", code_text(code)));
+                        Some(go)
+                    }
+                },
             };
             if let Some(n) = next {
                 if begin(app, n) {
@@ -2084,5 +2136,67 @@ pub fn command(app: &mut App, id: i32, code: u32) {
             app.save_launch();
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every status of the check's read in both rounds and both forms: round 2 is one read, never a
+    /// write, and there is no round 3; a refusal and a changed pipeline key are treated alike (the
+    /// read stored those pipelines again); nothing recorded for a status that is no answer.
+    #[test]
+    fn store_check_read_acts_per_pipeline_and_never_loops() {
+        for form in [true, false] {
+            for code in [0, 1, 5, 11, 14, 20, 21, 22, 23, 0xD502] {
+                for round in [1u8, 2] {
+                    let n = check_read_next(code, round, form);
+                    match (code, round, form) {
+                        (0, _, _) => assert_eq!(n, CheckNext::Works),
+                        (20 | 23, 1, true) => assert_eq!(n, CheckNext::ReadAgain),
+                        (20 | 23, _, _) => assert_eq!(n, CheckNext::NoHelp),
+                        _ => assert_eq!(n, CheckNext::NoAnswer, "code {code} round {round}"),
+                    }
+                }
+            }
+        }
+        // Starting at round 1, following ReadAgain once reaches an end in two reads whatever they say.
+        for first in [20, 23] {
+            for second in [0, 20, 21, 23] {
+                let mut round = 1u8;
+                let mut reads = 1;
+                let mut code = first;
+                loop {
+                    match check_read_next(code, round, true) {
+                        CheckNext::ReadAgain => {
+                            round = 2;
+                            reads += 1;
+                            code = second;
+                        }
+                        _ => break,
+                    }
+                }
+                assert!(reads <= 2);
+            }
+        }
+        // The pipeline-key status is not retried as a crashed step.
+        assert!(!worth_retry(CHECK_REKEYED) && !worth_retry(CHECK_REFUSED));
+    }
+
+    /// The launcher holds no copy of the old store-wide binaries mode and no second round that
+    /// writes the check's pipelines again.
+    #[test]
+    fn store_check_has_no_mode_file_or_repeated_write() {
+        let code: String = include_str!("shaders.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!code.contains(&["binaries", "mode"].join("-")));
+        assert_eq!(code.matches("Some(Step::CheckWrite)").count(), 0, "a round writes the check pipelines again");
     }
 }

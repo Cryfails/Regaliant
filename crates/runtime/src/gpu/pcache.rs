@@ -616,12 +616,95 @@ pub(crate) fn pb_refused() -> u64 {
     PB[2].load(Ordering::Relaxed)
 }
 
+/// Which form a pipeline's binary file is in, by its header alone (`pb_file_form`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PbForm {
+    /// No file.
+    Missing,
+    /// `DSPBIN04` with a pipeline key, made under this device's global key: used when the key of
+    /// the create info now matches (`create_with`).
+    Keyed,
+    /// A file without a pipeline key (`DSPBIN03`, which every store made before 2026-12-10 holds,
+    /// or a `DSPBIN04` stored with no key): its pipeline compiles once and is stored again with its
+    /// key (`old_format_recapture`).
+    OldFormat,
+    /// Another global key (a device or driver the store was not made for), a key longer than the
+    /// extension allows, a file too short or not a binary file: compiled and stored again too.
+    Other,
+}
+
+/// The form of the binary file at `path` for a device whose global key is `global`, from the first
+/// bytes only (magic, global key, fingerprint, key length: no body read, no hash check; a damaged
+/// body is found when the pipeline is made, `decode_pb`).
+pub(crate) fn pb_file_form(path: &Path, global: &[u8]) -> PbForm {
+    use std::io::Read;
+    let Ok(f) = std::fs::File::open(path) else { return PbForm::Missing };
+    let mut head = Vec::with_capacity(8 + 4 + global.len() + 8 + 4);
+    if f.take((8 + 4 + global.len() + 8 + 4) as u64).read_to_end(&mut head).is_err() {
+        return PbForm::Other;
+    }
+    pb_head_form(&head, global)
+}
+
+pub(crate) fn pb_head_form(head: &[u8], global: &[u8]) -> PbForm {
+    let keyed = match head.get(..8) {
+        Some(m) if m == PB_MAGIC => true,
+        Some(m) if m == PB_MAGIC_V3 => false,
+        _ => return PbForm::Other,
+    };
+    let Some(gl) = head.get(8..12).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize) else { return PbForm::Other };
+    if gl != global.len() || head.get(12..12 + gl) != Some(global) {
+        return PbForm::Other;
+    }
+    if !keyed {
+        return PbForm::OldFormat;
+    }
+    // (After the global key: the fingerprint, 8 bytes, then the pipeline key's length.)
+    let at = 12 + gl + 8;
+    match head.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize) {
+        Some(0) => PbForm::OldFormat,
+        Some(n) if n <= super::vk::pbin::MAX_KEY => PbForm::Keyed,
+        _ => PbForm::Other,
+    }
+}
+
+/// Pipelines found stored without a pipeline key and not yet stored again (`old_format_recapture`).
+static OLD_FORMAT: Mutex<Option<std::collections::HashSet<(char, u64)>>> = Mutex::new(None);
+
+fn note_old_format(kind: char, key: u64) {
+    OLD_FORMAT.lock().get_or_insert_with(Default::default).insert((kind, key));
+}
+
+/// A pipeline stored again with its key is no longer one of them.
+fn old_format_done(kind: char, key: u64) {
+    if let Some(s) = OLD_FORMAT.lock().as_mut() {
+        s.remove(&(kind, key));
+    }
+}
+
+/// How many pipelines were found stored without a key and are not yet stored again.
+pub(crate) fn old_format_pending() -> usize {
+    OLD_FORMAT.lock().as_ref().map_or(0, |s| s.len())
+}
+
 /// Whether the store holds what makes the pipeline of `key` without a
-/// compile in this session's mode: its binaries with pipeline binaries on,
-/// else its cache file.
+/// compile in this session's mode: its binaries with pipeline binaries on
+/// (a `DSPBIN04` file with a pipeline key: a file made before keys were kept
+/// compiles once and is stored again with its key, so it does not count, and is
+/// named in the status line as `old_format_recapture`), else its cache file.
+/// Cost: one small file read of the header with binaries on (a stat before), at each
+/// asking, which is per pipeline wanted, none per draw or dispatch.
 pub fn stored_cheap(kind: char, key: u64) -> bool {
-    if ctx().pbin.is_some() {
-        BIN_DIR.get().is_some_and(|dir| dir.join(format!("{kind}{key:016x}.pb")).exists())
+    if let Some(pb) = ctx().pbin.as_ref() {
+        let Some(dir) = BIN_DIR.get() else { return false };
+        match pb_file_form(&dir.join(format!("{kind}{key:016x}.pb")), &pb.global) {
+            PbForm::Keyed => true,
+            PbForm::OldFormat => {
+                note_old_format(kind, key);
+                false
+            }
+            PbForm::Missing | PbForm::Other => false,
+        }
     } else {
         DIR.get().is_some_and(|dir| dir.join(format!("{kind}{key:016x}.bin")).exists())
     }
@@ -1288,6 +1371,9 @@ pub fn create_with(kind: char, key: u64, fp: u64, info: *const std::ffi::c_void,
                 if write_file(p, &enc) {
                     PB[3].fetch_add(1, Ordering::Relaxed);
                     PB[4].fetch_add(enc.len() as u64, Ordering::Relaxed);
+                    if !pkey.is_empty() {
+                        old_format_done(kind, key);
+                    }
                 }
             }
             Err(e) => {
@@ -1541,7 +1627,7 @@ pub fn status() -> String {
             String::new()
         } else {
             format!(
-                "    pipeline binaries: {} pipelines made from them ({:.0} us each: file {:.0}, binary objects {:.0}, pipeline {:.0}, destroy {:.0}), {} refused or failed, {} of other code; {} captured ({} MiB, {:.0} us each), {} captures failed; pipeline keys: {} matched, {} differed (compiled again), {} stored files without a key (compiled again), {} not given by the driver ({:.0} us a query)\n",
+                "    pipeline binaries: {} pipelines made from them ({:.0} us each: file {:.0}, binary objects {:.0}, pipeline {:.0}, destroy {:.0}), {} refused or failed, {} of other code; {} captured ({} MiB, {:.0} us each), {} captures failed; pipeline keys: {} matched, {} differed (compiled again), {} stored files without a key (compiled again), {} not given by the driver ({:.0} us a query); old_format_recapture: {} files found without a pipeline key (not counted as stored cheaply) not yet stored again\n",
                 b[0],
                 b[1] as f64 / b[0].max(1) as f64 / 1000.0,
                 b[7] as f64 / b[0].max(1) as f64 / 1000.0,
@@ -1558,7 +1644,8 @@ pub fn status() -> String {
                 KEY[1].load(Ordering::Relaxed),
                 KEY[2].load(Ordering::Relaxed),
                 KEY[3].load(Ordering::Relaxed),
-                b[11] as f64 / KEY[4].load(Ordering::Relaxed).max(1) as f64 / 1000.0
+                b[11] as f64 / KEY[4].load(Ordering::Relaxed).max(1) as f64 / 1000.0,
+                old_format_pending()
             )
         }
     }
@@ -1737,6 +1824,100 @@ mod pipeline_binary_tests {
         assert!(decode_pb(&f, GLOBAL, 6).is_none());
     }
 
+    /// The form of a binary file by its header, for every value: a keyed `DSPBIN04` file is the one
+    /// kind that counts as stored cheaply; a `DSPBIN03` file, a `DSPBIN04` file with no key, another
+    /// device's file, a key longer than the extension's maximum, a cut or foreign file do not.
+    #[test]
+    fn pipeline_binary_stored_cheap_forms() {
+        let _blocks = crate::mem::test_state::PCACHE.lock();
+        let key = [0xABu8; 32];
+        let v4 = |g: &[u8], pk: &[u8]| encode_pb(g, 9, pk, &bins());
+        // (Every length of a key up to the maximum: keyed.)
+        for n in 1..=32usize {
+            assert_eq!(pb_head_form(&v4(GLOBAL, &key[..n]), GLOBAL), PbForm::Keyed, "key of {n} bytes");
+        }
+        // No key: the old form of its own, `old_format_recapture`.
+        assert_eq!(pb_head_form(&v4(GLOBAL, &[]), GLOBAL), PbForm::OldFormat);
+        assert_eq!(pb_head_form(&v3_file(9), GLOBAL), PbForm::OldFormat);
+        // A key longer than VK_MAX_PIPELINE_BINARY_KEY_SIZE_KHR.
+        assert_eq!(pb_head_form(&v4(GLOBAL, &[1u8; 33]), GLOBAL), PbForm::Other);
+        // Another device or driver's file, in either form.
+        assert_eq!(pb_head_form(&v4(b"another-device", &key), GLOBAL), PbForm::Other);
+        assert_eq!(pb_head_form(&v3_file(9), b"another-device"), PbForm::Other);
+        // Cut short at every length (the header alone is read: a file shorter than it), foreign magic, empty.
+        let full = v4(GLOBAL, &key);
+        let head = 8 + 4 + GLOBAL.len() + 8 + 4;
+        for n in 0..head {
+            assert_eq!(pb_head_form(&full[..n], GLOBAL), PbForm::Other, "cut at {n}");
+        }
+        assert_eq!(pb_head_form(&full[..head], GLOBAL), PbForm::Keyed, "the header alone says Keyed");
+        let mut foreign = full.clone();
+        foreign[..8].copy_from_slice(b"DSPCDDP1");
+        assert_eq!(pb_head_form(&foreign, GLOBAL), PbForm::Other);
+        // From a real file: the file's form, and a missing file.
+        let dir = std::env::temp_dir().join(format!("pb-form-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b, c) = (dir.join("a.pb"), dir.join("b.pb"), dir.join("c.pb"));
+        std::fs::write(&a, &full).unwrap();
+        std::fs::write(&b, v3_file(9)).unwrap();
+        assert_eq!(pb_file_form(&a, GLOBAL), PbForm::Keyed);
+        assert_eq!(pb_file_form(&b, GLOBAL), PbForm::OldFormat);
+        assert_eq!(pb_file_form(&c, GLOBAL), PbForm::Missing);
+        let _ = std::fs::remove_file(&a);
+        let _ = std::fs::remove_file(&b);
+        let _ = std::fs::remove_dir(&dir);
+        // Old-format files are named, and stored again with their key they are not.
+        note_old_format('c', 0x1234);
+        note_old_format('c', 0x1234);
+        note_old_format('g', 0x1234);
+        let n = old_format_pending();
+        assert!(n >= 2);
+        old_format_done('c', 0x1234);
+        assert_eq!(old_format_pending(), n - 1);
+        old_format_done('g', 0x1234);
+        // A file stored again without a key (the driver gave none) is still the old form: `create_with` only
+        // calls `old_format_done` for a non-empty key.
+        let src = code(include_str!("pcache.rs").split("mod pipeline_binary_tests {").next().unwrap());
+        assert!(src.contains("if !pkey.is_empty() {") && src.contains("old_format_done(kind, key);"));
+        assert!(src.contains("old_format_recapture: {} files found without a pipeline key"));
+    }
+
+    /// The exit of the check's read for every mix of what four pipelines can be, and that a driver's
+    /// refusal outranks a changed key.
+    #[test]
+    fn pipeline_binary_check_read_exit_every_mix() {
+        for served in 0..=4u32 {
+            for compiled in 0..=(4 - served) {
+                for rekeyed in 0..=(4 - served - compiled) {
+                    for errors in 0..=(4 - served - compiled - rekeyed) {
+                        let missing = 4 - served - compiled - rekeyed - errors;
+                        let c = ReadCounts { served, compiled, rekeyed, missing, errors };
+                        let got = read_exit(&c, false);
+                        let want = if served >= 3 {
+                            0
+                        } else if errors == 0 && compiled > 0 {
+                            20
+                        } else if errors == 0 && rekeyed > 0 {
+                            23
+                        } else {
+                            21
+                        };
+                        assert_eq!(got, want, "{c:?}");
+                        // The probe says 22 only when none of the four is stored and nothing else happened.
+                        let p = read_exit(&c, true);
+                        assert_eq!(p, if want == 21 && missing == 4 { 22 } else { want }, "probe {c:?}");
+                    }
+                }
+            }
+        }
+        // Only keys changed: not a refusal.
+        assert_eq!(read_exit(&ReadCounts { served: 0, compiled: 0, rekeyed: 4, missing: 0, errors: 0 }, false), 23);
+        // A refusal and a changed key together: a refusal.
+        assert_eq!(read_exit(&ReadCounts { served: 1, compiled: 1, rekeyed: 2, missing: 0, errors: 0 }, false), 20);
+        // Three served: the store works, whatever the fourth was.
+        assert_eq!(read_exit(&ReadCounts { served: 3, compiled: 0, rekeyed: 1, missing: 0, errors: 0 }, false), 0);
+    }
+
     /// Non-comment lines of a source file.
     fn code(text: &str) -> String {
         text.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("
@@ -1816,9 +1997,12 @@ pub fn set_identity(device: &str, cache_id: &str) {
 /// PC's driver takes what another process stored, as a game session must take the preparation's.
 /// `write` makes the check's four compute pipelines through the store (their binaries, or with
 /// binaries off their cache data, kept as any pipeline's); `read`, in the next process, makes
-/// them again. Exit status of `read`: 0 when at least three came from the store without a
-/// compile, 20 when the driver compiled them again (binaries refused, or cache data that did not
-/// serve), 21 when nothing was stored; 1 Vulkan failed.
+/// them again. Exit status of `read` (`read_exit`): 0 when at least three came from the store
+/// without a compile, 20 when the driver compiled one again that it should have served (binaries
+/// refused, binaries made for another driver key, or cache data that did not serve), 23 when what
+/// was compiled again was only for its own pipeline key (the stored pipeline key is not the create
+/// info's now, or the file had none: nothing the driver refused; this read stored those pipelines
+/// again with their keys), 21 when nothing was stored; 1 Vulkan failed.
 pub fn pb_check(phase: &str) -> i32 {
     // (No usable graphics card: the launcher ends the preparation at once, not after the steps
     // after it failed too.)
@@ -1836,7 +2020,7 @@ pub fn pb_check(phase: &str) -> i32 {
     let binaries = c.pbin.is_some();
     let code = rdna::kernels::timestamp_store_many();
     let Ok(module) = (unsafe { c.device.work_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None, Site::Pcache) }) else { return 1 };
-    let (mut served, mut compiled, mut missing) = (0u32, 0u32, 0u32);
+    let (mut served, mut compiled, mut rekeyed, mut missing) = (0u32, 0u32, 0u32, 0u32);
     let (mut errors, mut lost) = (0u32, false);
     for k in 0..4u32 {
         // (Four pipelines: the kernel's two buffers and k unused ones, so four layouts.)
@@ -1880,7 +2064,9 @@ pub fn pb_check(phase: &str) -> i32 {
             (Ok(_), true) if from_bins => "from its binaries",
             (Ok(_), true) if refused => "its binaries refused, compiled again",
             // (Its stored pipeline key is not the create info's key now: that one pipeline compiles and is stored again.)
-            (Ok(_), true) if KEY[1].load(Ordering::Relaxed) > keys[0] || KEY[2].load(Ordering::Relaxed) > keys[1] => "its pipeline key differs, compiled again",
+            (Ok(_), true) if KEY[1].load(Ordering::Relaxed) > keys[0] => "its pipeline key differs, compiled again",
+            // (A file without a pipeline key: `old_format_recapture`.)
+            (Ok(_), true) if KEY[2].load(Ordering::Relaxed) > keys[1] => "its stored file has no pipeline key, compiled again",
             // (Stored under another key of the driver's: the store is stale, as when refused. Stored
             // but for another fingerprint (the check's kernel changed in a new version) or damaged:
             // the check's own file is what does not hold, so it counts as not stored; the reviews
@@ -1906,6 +2092,7 @@ pub fn pb_check(phase: &str) -> i32 {
             match outcome {
                 "from its binaries" | "served by its cache data" => served += 1,
                 "no binaries stored, compiled" | "no cache data stored" | "its stored file is stale or damaged, compiled" => missing += 1,
+                "its pipeline key differs, compiled again" | "its stored file has no pipeline key, compiled again" => rekeyed += 1,
                 "the device lost" | "failed" => {}
                 _ => compiled += 1,
             }
@@ -1939,22 +2126,47 @@ pub fn pb_check(phase: &str) -> i32 {
         crate::info!("pb-check write: done ({}; {errors} failed)", if binaries { "binaries" } else { "cache data" });
         return if errors > 0 { 21 } else { 0 };
     }
-    let code = if served >= 3 {
+    let code = read_exit(&ReadCounts { served, compiled, rekeyed, missing, errors }, phase == "probe");
+    // (Binaries refused across processes: the pipelines that were compiled again have their binaries
+    // and pipeline keys stored again by this read; nothing switches the store's binaries off.)
+    crate::info!("pb-check {phase}: {served} served from the store, {compiled} compiled again (refused or another driver key), {rekeyed} compiled again for their pipeline key, {missing} not stored ({}): exit {code}", if binaries { "binaries" } else { "cache data" });
+    println!("pb-check = {code}");
+    code
+}
+
+/// What `pb_check`'s read found, by pipeline (four pipelines).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ReadCounts {
+    /// Made from the store without a compile.
+    pub served: u32,
+    /// The driver compiled it though the store held it for this pipeline key (binaries refused,
+    /// binaries of another driver key, cache data that did not serve).
+    pub compiled: u32,
+    /// Compiled for its own pipeline key only (the stored key differs, or the file has none).
+    pub rekeyed: u32,
+    /// Not stored (or stale or damaged).
+    pub missing: u32,
+    /// Failed pipelines.
+    pub errors: u32,
+}
+
+/// The exit status of a read (documented at `pb_check`): 0, 20, 23, 22 (a probe that found none
+/// of the four stored) or 21. A pipeline compiled again for its key alone is not a refusal by the
+/// driver (23); any pipeline the driver refused makes it 20 whatever else was found.
+pub(crate) fn read_exit(c: &ReadCounts, probe: bool) -> i32 {
+    if c.served >= 3 {
         0
-    } else if compiled > 0 && errors == 0 {
+    } else if c.errors == 0 && c.compiled > 0 {
         20
-    } else if phase == "probe" && missing == 4 {
+    } else if c.errors == 0 && c.rekeyed > 0 {
+        23
+    } else if probe && c.missing == 4 {
         // (The check's pipelines are not in the store: the probe cannot tell; the launcher has the
         // check run again at the next preparation.)
         22
     } else {
         21
-    };
-    // (Binaries refused across processes: the pipelines that were compiled again have their binaries
-    // and pipeline keys stored again by this read; nothing switches the store's binaries off.)
-    crate::info!("pb-check {phase}: {served} served from the store, {compiled} compiled again, {missing} not stored ({}): exit {code}", if binaries { "binaries" } else { "cache data" });
-    println!("pb-check = {code}");
-    code
+    }
 }
 
 pub fn pb_test() -> i32 {

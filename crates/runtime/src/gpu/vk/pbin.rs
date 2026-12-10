@@ -475,4 +475,142 @@ mod tests {
         // Not asked for: cache data whatever the device offers.
         assert!(matches!(mode_for(false, true, &good), Mode::CacheData(why) if why.contains("DS_PIPELINE_BINARIES")));
     }
+    /// A vertex shader with no inputs that writes one position, all four components `c` (the bits of a float; SPIR-V 1.0,
+    /// hand-assembled: capability Shader, entry point `main` writing the Position built-in).
+    fn tiny_vertex(c: u32) -> Vec<u32> {
+        vec![
+            0x07230203, 0x00010000, 0, 11, 0, // header: magic, 1.0, generator, id bound, schema
+            0x00020011, 1, // OpCapability Shader
+            0x0003000E, 0, 1, // OpMemoryModel Logical GLSL450
+            0x0006000F, 0, 1, 0x6e69616d, 0, 2, // OpEntryPoint Vertex %1 "main" %2
+            0x00040047, 2, 11, 0, // OpDecorate %2 BuiltIn Position
+            0x00020013, 3, // %3 = OpTypeVoid
+            0x00030021, 4, 3, // %4 = OpTypeFunction %3
+            0x00030016, 5, 32, // %5 = OpTypeFloat 32
+            0x00040017, 6, 5, 4, // %6 = OpTypeVector %5 4
+            0x00040020, 7, 3, 6, // %7 = OpTypePointer Output %6
+            0x0004002B, 5, 8, c, // %8 = OpConstant %5 c
+            0x0007002C, 6, 9, 8, 8, 8, 8, // %9 = OpConstantComposite %6 %8 %8 %8 %8
+            0x0004003B, 7, 2, 3, // %2 = OpVariable %7 Output
+            0x00050036, 3, 1, 0, 4, // %1 = OpFunction %3 None %4
+            0x000200F8, 10, // %10 = OpLabel
+            0x0003003E, 2, 9, // OpStore %2 %9
+            0x000100FD, // OpReturn
+            0x00010038, // OpFunctionEnd
+        ]
+    }
+
+    /// The pipeline key of a compute create info made of `code` and `layout`.
+    unsafe fn compute_key(pb: &Fns, device: &ash::Device, code: &[u32], layout: vk::PipelineLayout) -> Vec<u8> {
+        use crate::gpu::native_pass::direct::work::{DeviceWork, Site};
+        let module = unsafe { device.work_shader_module(&vk::ShaderModuleCreateInfo::default().code(code), None, Site::Pcache) }.expect("shader module");
+        let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
+        let ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
+        let k = pb.pipeline_key(&ci as *const vk::ComputePipelineCreateInfo as *const c_void).expect("vkGetPipelineKeyKHR (compute)");
+        unsafe { device.destroy_shader_module(module, None) };
+        k
+    }
+
+    /// The pipeline key of a graphics create info (vertex stage only, rasterizer discard, dynamic
+    /// rendering with no attachment) of `code`, `topology` and `layout`.
+    unsafe fn graphics_key(pb: &Fns, device: &ash::Device, code: &[u32], topology: vk::PrimitiveTopology, layout: vk::PipelineLayout) -> Vec<u8> {
+        use crate::gpu::native_pass::direct::work::{DeviceWork, Site};
+        let module = unsafe { device.work_shader_module(&vk::ShaderModuleCreateInfo::default().code(code), None, Site::Pcache) }.expect("shader module");
+        let stages = [vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(module).name(c"main")];
+        let vin = vk::PipelineVertexInputStateCreateInfo::default();
+        let asm = vk::PipelineInputAssemblyStateCreateInfo::default().topology(topology);
+        let vp = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
+        let rs = vk::PipelineRasterizationStateCreateInfo::default().rasterizer_discard_enable(true).polygon_mode(vk::PolygonMode::FILL).cull_mode(vk::CullModeFlags::NONE).line_width(1.0);
+        let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        let dynamic = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+        let dy = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic);
+        let mut rendering = vk::PipelineRenderingCreateInfo::default();
+        let ci = vk::GraphicsPipelineCreateInfo::default()
+            .stages(&stages)
+            .vertex_input_state(&vin)
+            .input_assembly_state(&asm)
+            .viewport_state(&vp)
+            .rasterization_state(&rs)
+            .multisample_state(&ms)
+            .dynamic_state(&dy)
+            .layout(layout)
+            .push_next(&mut rendering);
+        let k = pb.pipeline_key(&ci as *const vk::GraphicsPipelineCreateInfo as *const c_void).expect("vkGetPipelineKeyKHR (graphics)");
+        unsafe { device.destroy_shader_module(module, None) };
+        k
+    }
+
+    /// The per-create-info key query on this machine's GPU (Vulkan spec, vkGetPipelineKeyKHR: matching keys mean the
+    /// pipelines produce identical binary contents): the same create info gives the same key twice, and again from a
+    /// module and a layout made anew with the same contents (what another process makes); a changed create info gives
+    /// another key (compute: its shader, or a layout with one more binding; graphics: its vertex shader); the Khronos
+    /// validation layer reports no error. Skips by name when the device does not offer VK_KHR_pipeline_binary.
+    /// Run with the layer: `DS_VK_VALIDATION=1 VK_ADD_LAYER_PATH=<folder of VkLayer_khronos_validation.json>
+    /// cargo test ... pipeline_key_query_on_the_device -- --ignored --test-threads=1`.
+    #[test]
+    #[ignore = "device test: run on the lead's cycle under the shared machine lock, with DS_VK_VALIDATION=1 and VK_ADD_LAYER_PATH"]
+    fn pipeline_key_query_on_the_device() {
+        let _one = crate::mem::test_state::DEVICE.lock();
+        // (Not `direct::device::enable_tool`: the game's own pipeline path, binaries on.)
+        if let Err(e) = crate::gpu::vk::init() {
+            eprintln!("pipeline_key_query_on_the_device skipped: no Vulkan device ({e})");
+            return;
+        }
+        let c = crate::gpu::vk::ctx();
+        let Some(pb) = c.pbin.as_ref() else {
+            eprintln!("pipeline_key_query_on_the_device skipped: the device does not offer VK_KHR_pipeline_binary with its feature and VK_KHR_maintenance5 (or DS_PIPELINE_BINARIES=0)");
+            return;
+        };
+        assert!(c.validation, "run with DS_VK_VALIDATION=1 and VK_ADD_LAYER_PATH set to the validation layer's folder: the key query is judged by the layer");
+        let errors_before = crate::gpu::vk::VALIDATION_ERRORS.load(std::sync::atomic::Ordering::Relaxed);
+        unsafe {
+            let d = &c.device;
+            let layout_of = |bindings: u32| {
+                let b: Vec<vk::DescriptorSetLayoutBinding> =
+                    (0..bindings).map(|i| vk::DescriptorSetLayoutBinding::default().binding(i).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE)).collect();
+                let set = d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&b), None).expect("set layout");
+                let sets = [set];
+                let ranges = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 4 * (4 + 2 * rdna::kernels::TS_MANY) }];
+                let l = d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&sets).push_constant_ranges(&ranges), None).expect("pipeline layout");
+                (set, l)
+            };
+            // Compute.
+            let (set2, l2) = layout_of(2);
+            let (set2b, l2b) = layout_of(2);
+            let (set3, l3) = layout_of(3);
+            let many = rdna::kernels::timestamp_store_many();
+            let one = rdna::kernels::timestamp_store();
+            let k1 = compute_key(pb, d, &many, l2);
+            assert!(!k1.is_empty() && k1.len() <= MAX_KEY, "a key of 1..={MAX_KEY} bytes, got {}", k1.len());
+            assert_eq!(compute_key(pb, d, &many, l2), k1, "the same compute create info, asked twice");
+            assert_eq!(compute_key(pb, d, &many.clone(), l2b), k1, "the same contents in a module and a layout made anew (another process's)");
+            assert_ne!(compute_key(pb, d, &one, l2), k1, "another shader");
+            assert_ne!(compute_key(pb, d, &many, l3), k1, "a layout with one more binding");
+            // Graphics.
+            let lg = d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default(), None).expect("empty layout");
+            let lg2 = d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default(), None).expect("empty layout");
+            let vs = tiny_vertex(0);
+            let vs_other = tiny_vertex(0x3f80_0000);
+            let g1 = graphics_key(pb, d, &vs, vk::PrimitiveTopology::POINT_LIST, lg);
+            assert!(!g1.is_empty() && g1.len() <= MAX_KEY);
+            assert_eq!(graphics_key(pb, d, &vs, vk::PrimitiveTopology::POINT_LIST, lg), g1, "the same graphics create info, asked twice");
+            assert_eq!(graphics_key(pb, d, &vs.clone(), vk::PrimitiveTopology::POINT_LIST, lg2), g1, "the same contents in a module and a layout made anew");
+            assert_ne!(graphics_key(pb, d, &vs_other, vk::PrimitiveTopology::POINT_LIST, lg), g1, "another vertex shader");
+            // (Not asserted: whether a topology the vertex stage's compile does not depend on changes the key is the driver's own
+            // judgement of "identical binary contents"; on the NVIDIA driver the vertex-only pipeline's key is the same for both.)
+            let t = graphics_key(pb, d, &vs, vk::PrimitiveTopology::TRIANGLE_LIST, lg);
+            eprintln!("pipeline_key_query_on_the_device: another topology gives {} key", if t == g1 { "the same" } else { "another" });
+            assert_ne!(g1, k1, "a graphics and a compute create info");
+            d.destroy_pipeline_layout(lg, None);
+            d.destroy_pipeline_layout(lg2, None);
+            for l in [l2, l2b, l3] {
+                d.destroy_pipeline_layout(l, None);
+            }
+            for s in [set2, set2b, set3] {
+                d.destroy_descriptor_set_layout(s, None);
+            }
+        }
+        let errors = crate::gpu::vk::VALIDATION_ERRORS.load(std::sync::atomic::Ordering::Relaxed) - errors_before;
+        assert_eq!(errors, 0, "the validation layer reported {errors} errors for the key queries");
+    }
 }

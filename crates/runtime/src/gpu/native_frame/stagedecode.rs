@@ -255,7 +255,7 @@ mod src {
     pub const PRIO: &str = "RDNA 2 ISA 4.1 S_SETPRIO: priority 0 lowest to 3 highest, scheduling only; LLVM AMDGPUUsage PRIORITY: the wavefront's starting priority; the translation takes s_setprio as a nop (rdna translate/alu.rs)";
     pub const PRIV: &str = "LLVM AMDGPUUsage PRIV (the same-named field of SPI_SHADER_PGM_RSRC1_*, Mesa gfx103.json): start in privilege trap handler mode, must be 0; RADV never sets it";
     pub const EXCP: &str = "RDNA 2 ISA MODE.EXCP_EN[8:0] floating point and memory exception enables, Mesa enum EXCP_EN bits 0..8; RADV sets bit 8 (memory violation) only with a trap handler; the engine runs no trap handler";
-    pub const COLLISION: &str = "RDNA 2 ISA 3.12.2 pixel SGPRs: LOAD_COLLISION_WAVEID adds the POPS collision wave id, LOAD_INTRAWAVE_COLLISION the quad overlap word; ordered pixel shading has no native form";
+    pub const COLLISION: &str = "RDNA 2 ISA 3.12.2 pixel SGPRs: LOAD_COLLISION_WAVEID adds the POPS collision wave id, LOAD_INTRAWAVE_COLLISION the quad overlap word, packed after the user data and prim_mask; Mesa docs.mesa3d.org drivers/amd/hw/pops: DidOverlap 0 skips the wait, the Vulkan interlock orders the program, so the translation seeds both words as constants (translate::ps_collision_sgprs, POPS_COLLISION_SGPR) and the stage's spec carries the two bits";
     pub const SCRATCH: &str = "RDNA 2 ISA 3.12.2: SCRATCH_EN adds the scratch offset SGPR; RADV sets it when the program uses scratch (scratch_bytes_per_wave > 0); the translation has no scratch ring";
     pub const SHARED: &str = "RADV radv_postprocess_config: SHARED_VGPR_CNT in blocks of 8 shared VGPRs (RDNA ref 3.6.5), from the program's own count; the translation has no shared VGPR file";
     pub const TRAP: &str = "RADV radv_postprocess_config: TRAP_PRESENT when a trap handler shader exists; both values pass here and the translation refuses s_trap itself (translate::RSRC2_TRAP_PRESENT)";
@@ -379,8 +379,8 @@ static FIELDS: &[Fld] = &[
     Fld { row: "sh-0020", sp: Sp::Sh, addr: 0xB028, lo: 0, w: 6, inst: 1, stride: 4, def: Def::All, src: src::VGPRS, rule: Rule::Vgprs, refusal: "" },
     Fld { row: "sh-0021", sp: Sp::Sh, addr: 0xB02C, lo: 16, w: 9, inst: 1, stride: 4, def: Def::All, src: src::EXCP, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
     Fld { row: "sh-0022", sp: Sp::Sh, addr: 0xB02C, lo: 8, w: 8, inst: 1, stride: 4, def: Def::All, src: src::SIZING, rule: Rule::Any, refusal: "" },
-    Fld { row: "sh-0023", sp: Sp::Sh, addr: 0xB02C, lo: 25, w: 1, inst: 1, stride: 4, def: Def::List(&[0, 1]), src: src::COLLISION, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
-    Fld { row: "sh-0024", sp: Sp::Sh, addr: 0xB02C, lo: 26, w: 1, inst: 1, stride: 4, def: Def::List(&[0, 1]), src: src::COLLISION, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
+    Fld { row: "sh-0023", sp: Sp::Sh, addr: 0xB02C, lo: 25, w: 1, inst: 1, stride: 4, def: Def::List(&[0, 1]), src: src::COLLISION, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0024", sp: Sp::Sh, addr: 0xB02C, lo: 26, w: 1, inst: 1, stride: 4, def: Def::List(&[0, 1]), src: src::COLLISION, rule: Rule::Any, refusal: "" },
     Fld { row: "sh-0025", sp: Sp::Sh, addr: 0xB02C, lo: 0, w: 1, inst: 1, stride: 4, def: Def::List(&[0, 1]), src: src::SCRATCH, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
     Fld { row: "sh-0026", sp: Sp::Sh, addr: 0xB02C, lo: 28, w: 4, inst: 1, stride: 4, def: Def::All, src: src::SHARED, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
     Fld { row: "sh-0027", sp: Sp::Sh, addr: 0xB02C, lo: 6, w: 1, inst: 1, stride: 4, def: Def::List(&[0, 1]), src: src::TRAP, rule: Rule::Only(&[0, 1]), refusal: "ps_rsrc_bits" },
@@ -1910,7 +1910,8 @@ impl NativeStages {
         }
         let mut spec = self.common_spec(StageKind::Fragment);
         spec.user_sgprs = user_count(rsrc2);
-        spec.cs_rsrc2 = rsrc2 & translate::RSRC2_TRAP_PRESENT;
+        // The trap bit and the two POPS collision loads (`translate::RSRC2_PS_BITS`): the words the pixel stage's SGPRs carry (`translate::ps_collision_sgprs`).
+        spec.cs_rsrc2 = rsrc2 & translate::RSRC2_PS_BITS;
         spec.float_mode = Some(translate::floatmode::FloatMode::from_rsrc1(StageKind::Fragment, sh(regs, PS_RSRC1)));
         spec.user_base = 0;
         spec.wave64 = (in_control >> 15) & 1 == 0;
@@ -3573,6 +3574,11 @@ mod r8_tests {
                         let spec = got.unwrap_or_else(|e| panic!("{note}: refused {e}"));
                         if f.row == "sh-0027" || f.row == "sh-0126" {
                             assert_eq!(spec.cs_rsrc2, x << 6, "{note}: the trap bit is kept");
+                            assert_eq!(Spec { cs_rsrc2: 0, ..spec }, Spec { cs_rsrc2: 0, ..want.clone() }, "{note}");
+                        } else if f.row == "sh-0023" || f.row == "sh-0024" {
+                            // The POPS collision loads (cgshdpopsxlate): both values taken, the bit kept in the pixel stage's spec (`RSRC2_PS_BITS`) for
+                            // the SGPRs the translation seeds (`translate::ps_collision_sgprs`), nothing else of the spec changes.
+                            assert_eq!(spec.cs_rsrc2, x << f.lo, "{note}: the load bit is kept");
                             assert_eq!(Spec { cs_rsrc2: 0, ..spec }, Spec { cs_rsrc2: 0, ..want.clone() }, "{note}");
                         } else if matches!(f.rule, Rule::Vgprs) {
                             // VGPRS is the program's own allocation (Spec::vgprs, RDNA 2 ISA 3.6.1): a taken value sets it and nothing else.

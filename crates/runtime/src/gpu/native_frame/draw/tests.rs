@@ -1618,6 +1618,34 @@ fn primitive_ordered_pixel_shading_draws_in_the_plain_order_without_the_offer() 
     assert_eq!(r.auto(&regs), Verdict::Done);
 }
 
+/// EXEC_IF_OVERLAPPED (DB_SHADER_CONTROL bit 17, cgshdpopsxlate): taken as no change on a draw, beside bit 16 or alone, with every sample count; the
+/// program's form is still decided by bit 16 alone, so a draw with only bit 17 must meet the program built without the interlock (the plain
+/// order, as a draw with no bit at all), and one with bit 16 against a program built with the interlock is still one program met with two forms
+/// where the device does not offer it. A draw without the bit is as it was.
+#[test]
+fn exec_if_overlapped_is_taken_as_no_change_beside_the_ordered_bit_or_alone() {
+    for word in [1u32 << 17, (1 << 16) | (1 << 17), (1 << 17) | (4 << 20), (1 << 16) | (1 << 17) | (2 << 20), (1 << 12) | (1 << 17)] {
+        let mut r = storing_rig(word & (1 << 12) != 0);
+        let mut regs = regs_with(0x10d0980000);
+        set(&mut regs, 0x2880C, word);
+        assert_eq!(r.auto(&regs), Verdict::Done, "{word:#x}");
+    }
+    // The bit does not decide the form: bit 17 alone against a program built with the interlock is the two-forms refusal, as the bare word is.
+    let mut r = storing_rig(false);
+    let mut p = (*program(vec![], true)).clone();
+    p.storage_images = vec![(GfxStage::Pixel, 0, 3)];
+    p.ps_pops_interlock = true;
+    r.store = Store(Ok(Arc::new(p)));
+    let mut regs = regs_with(0x10d0980000);
+    set(&mut regs, 0x2880C, 1 << 17);
+    assert_eq!(r.auto(&regs), Verdict::Skip(crate::gpu::native_frame::targets::refusal::PS_SHADER_CONTROL_DIFFERS));
+    // Must change nothing: the bit clear is the draw it was.
+    let mut r = storing_rig(false);
+    let mut regs = regs_with(0x10d0980000);
+    set(&mut regs, 0x2880C, 0);
+    assert_eq!(r.auto(&regs), Verdict::Done);
+}
+
 #[test]
 fn a_storage_image_the_store_did_not_name_or_a_vertex_stage_one_or_a_read_only_one_is_refused() {
     let mut r = storing_rig(true);

@@ -157,6 +157,20 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
                 }
                 vg += n;
             }
+            // The primitive ordered pixel shading SGPRs (RDNA 2 ISA 3.12.2, pixel shader SGPR initialisation: the user data, then {bc_optimize,
+            // prim_mask, lds_offset} (always one SGPR), then {ps_wave_id, ps_wave_index} when WAVE_CNT_EN (refused by the stage decode, so
+            // never present), then the POPS collision wave id when LOAD_COLLISION_WAVEID, then {16'b0, intra-wave quad overlap} when
+            // LOAD_INTRAWAVE_COLLISION). The collision word says "did not overlap" (`POPS_COLLISION_SGPR`) and the quad overlap mask is 0: the ordering
+            // the program's wait stands for is the Vulkan interlock's (`Spec::pops_interlock`). Two constant stores per wave, only for a program that loads them.
+            let (collision, intrawave) = super::ps_collision_sgprs(tr.spec);
+            if let Some(at) = collision {
+                let k = tr.u(super::POPS_COLLISION_SGPR);
+                tr.set_sreg(at, k)?;
+            }
+            if let Some(at) = intrawave {
+                let k = tr.u(0);
+                tr.set_sreg(at, k)?;
+            }
         }
         Stage::Compute => {
             let identity = tr.identity;

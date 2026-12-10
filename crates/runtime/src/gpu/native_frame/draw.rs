@@ -3922,6 +3922,10 @@ impl DrawLane {
                         targets::PopsForm::Plain => cx.images.note_ps_order(targets::ps_rows::OVERLAP_UNOFFERED),
                         targets::PopsForm::Off => {}
                     }
+                    // EXEC_IF_OVERLAPPED (bit 17) is taken as no change and counted (`targets::exec_if_overlapped`, owner G391's best-evidence answer).
+                    if targets::exec_if_overlapped(shader) {
+                        cx.images.note_ps_order(targets::ps_rows::EXEC_IF_OVERLAPPED);
+                    }
                 }
                 // (The census counts a replay's draws only: a live draw takes no lock for it.)
                 if ps.order != targets::PsOrder::Unseen && cx.unrun.is_replay() {

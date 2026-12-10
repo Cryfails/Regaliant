@@ -65,6 +65,8 @@
 
 mod active;
 mod alu;
+#[cfg(test)]
+mod batchshrink;
 pub mod export_class;
 pub mod floatmode;
 pub mod fmtplan;
@@ -1890,6 +1892,31 @@ pub(crate) struct ImageRes {
     pub bind: Option<u32>,
 }
 
+/// The reads of a batched compute translation's SGPR data, each dword once (`T::sgpr_data`). The batched form reads dword `i` of its
+/// command at `base + i` (the command's offset in the window, a value of the entry block), so every read costs its index math, an
+/// access chain and a load; the program reads the same few dwords again and again (a resource's info block at each access). A read
+/// is emitted where it is first asked for and moved here at once: the loads go into the entry block right after `base` is made
+/// (they depend on nothing else), where they dominate every use, and a later read of the dword takes the id. The data is read-only
+/// for the whole dispatch (a uniform buffer, or a storage buffer decorated NonWritable: no store of the module reaches it) and the
+/// loaded value depends on `base` and the index alone, so a load made once in the entry block is the value every use would read, for
+/// any `base` (it need not be the same in each workgroup: it is one SSA value of each invocation).
+pub(crate) struct SgprHoist {
+    /// The function (index in the module) whose reads are taken once: the program's own.
+    pub func: usize,
+    /// The id of `base`: the loads go right after the instruction that makes it.
+    pub after: Word,
+    /// The instructions moved out of the blocks where the reads were asked for, in order.
+    pub loads: Vec<rspirv::dr::Instruction>,
+    /// Dword index of the command's SGPR data -> the id of its load.
+    pub at: HashMap<u32, Word>,
+    /// The window form (a uniform buffer of uvec4): `base` split into its element (`base >> 2`) and component (`base & 3`) once.
+    pub split: Option<(Word, Word)>,
+    /// For each `i & 3` of a dword `i` read: the element `(base + (i & 3)) >> 2`, the component `(base + (i & 3)) & 3`. Dword `i` is at
+    /// element `((base + (i & 3)) >> 2) + (i >> 2)` and that component, since `base + i = 4 * ((base >> 2) + (i >> 2)) + (base & 3) +
+    /// (i & 3)` and `(base & 3) + (i & 3)` is at most 6: a read then adds its constant `i >> 2` to the element and shifts nothing.
+    pub by_low: HashMap<u32, (Word, Word)>,
+}
+
 pub(crate) struct T<'a> {
     pub b: Builder,
     /// The float mode's f16 types (`floatmode`).
@@ -1919,6 +1946,8 @@ pub(crate) struct T<'a> {
     /// The command's offset into the SGPR data binding (`Spec::sgpr_pc`),
     /// loaded in the entry block.
     pub sgpr_base: Option<Word>,
+    /// A batched compute translation's reads of the SGPR data made once each (`Spec::batched`; [`SgprHoist`]).
+    pub sgpr_hoist: Option<SgprHoist>,
     /// The fixed layout (`Spec::bindless`): the SGPR data's device address (u64), loaded from the push constants in the entry
     /// block ([`push_sgpr_addr_offset`]).
     pub sgpr_addr: Option<Word>,
@@ -2591,8 +2620,87 @@ impl<'a> T<'a> {
         v
     }
 
-    /// Reads dword `idx` of the SGPR data buffer.
+    /// Reads dword `idx` of the SGPR data buffer. In a batched compute translation (`T::sgpr_hoist`) each dword is read once, in the
+    /// entry block, and later reads take its value.
     pub fn sgpr_data(&mut self, idx: u32) -> R<Word> {
+        let Some(h) = self.sgpr_hoist.as_ref() else { return self.sgpr_data_read(idx) };
+        if self.b.selected_function() != Some(h.func) {
+            return self.sgpr_data_read(idx);
+        }
+        if let Some(&v) = h.at.get(&idx) {
+            return Ok(v);
+        }
+        let (f, bi) = (h.func, self.b.selected_block().ok_or("no block being emitted")?);
+        let before = self.b.module_ref().functions[f].blocks[bi].instructions.len();
+        let v = if self.sgpr_ub.is_some() { self.sgpr_data_split(idx)? } else { self.sgpr_data_read(idx)? };
+        let moved = self.b.module_mut().functions[f].blocks[bi].instructions.split_off(before);
+        let h = self.sgpr_hoist.as_mut().ok_or("no SGPR read table")?;
+        h.loads.extend(moved);
+        h.at.insert(idx, v);
+        Ok(v)
+    }
+
+    /// The reads of `sgpr_data` that were moved into the entry block, put there (after the instruction that makes the command's
+    /// offset): called once the program's function is complete.
+    fn place_sgpr_hoist(&mut self) -> R<()> {
+        let Some(h) = self.sgpr_hoist.take() else { return Ok(()) };
+        if h.loads.is_empty() {
+            return Ok(());
+        }
+        let entry = self.b.module_mut().functions.get_mut(h.func).and_then(|f| f.blocks.first_mut()).ok_or("the entry block of the program")?;
+        let at = entry.instructions.iter().position(|i| i.result_id == Some(h.after)).ok_or("the instruction that makes the command's offset")?;
+        entry.instructions.splice(at + 1..at + 1, h.loads);
+        Ok(())
+    }
+
+    /// Dword `idx` of the command's data in the window (a uniform buffer of uvec4), through the command's offset split once (see
+    /// [`SgprHoist::by_low`]): the read's own work is an add of a constant to the element (none when `idx < 4`), an access chain and a
+    /// load, in place of the add of the offset, the shift and the mask each read made. Exact for every offset below 2^32 - 6 (the
+    /// window holds 2^14 dwords: a read past it is out of range with either form).
+    fn sgpr_data_split(&mut self, idx: u32) -> R<Word> {
+        let pt = self.sgpr_ub.ok_or("no uniform buffer")?;
+        let base = self.sgpr_base.ok_or("SGPR data read before its offset was loaded")?;
+        let u32t = self.t.u32;
+        let (two, three) = (self.u(2), self.u(3));
+        let (bq, br) = match self.sgpr_hoist.as_ref().and_then(|h| h.split) {
+            Some(x) => x,
+            None => {
+                let bq = e(self.b.shift_right_logical(u32t, None, base, two))?;
+                let br = e(self.b.bitwise_and(u32t, None, base, three))?;
+                if let Some(h) = self.sgpr_hoist.as_mut() {
+                    h.split = Some((bq, br));
+                }
+                (bq, br)
+            }
+        };
+        let low = idx & 3;
+        let (qd, r) = match self.sgpr_hoist.as_ref().and_then(|h| h.by_low.get(&low).copied()) {
+            Some(x) => x,
+            None if low == 0 => (bq, br),
+            None => {
+                let k = self.u(low);
+                let t = e(self.b.i_add(u32t, None, br, k))?;
+                let carry = e(self.b.shift_right_logical(u32t, None, t, two))?;
+                let r = e(self.b.bitwise_and(u32t, None, t, three))?;
+                let qd = e(self.b.i_add(u32t, None, bq, carry))?;
+                (qd, r)
+            }
+        };
+        if let Some(h) = self.sgpr_hoist.as_mut() {
+            h.by_low.insert(low, (qd, r));
+        }
+        let q = if idx >> 2 == 0 {
+            qd
+        } else {
+            let k = self.u(idx >> 2);
+            e(self.b.i_add(u32t, None, qd, k))?
+        };
+        let z = self.u(0);
+        let p = e(self.b.access_chain(pt, None, self.sgpr_data, [z, q, r]))?;
+        e(self.b.load(u32t, None, p, None, []))
+    }
+
+    fn sgpr_data_read(&mut self, idx: u32) -> R<Word> {
         if let (Some(pt), false) = (self.sgpr_ub, self.spec.batched) {
             // A command's own uniform buffer (no command base): constant
             // element and component.
@@ -3943,6 +4051,7 @@ pub fn translate_for_subgroup(code: &[Inst], plan: &Plan, spec: &Spec, subgroup_
         sgpr_data: 0,
         sgpr_ub: None,
         sgpr_base: None,
+        sgpr_hoist: None,
         sgpr_addr: None,
         load_offsets: load_offsets(plan),
         res_info: res_info_offset(plan),
@@ -4595,6 +4704,10 @@ pub fn translate_for_subgroup(code: &[Inst], plan: &Plan, spec: &Spec, subgroup_
         let local = e(tr.b.select(tr.t.u32, None, single, gx, local))?;
         tr.sgpr_base = Some(base);
         tr.batch_wg = Some((local, w));
+        // The SGPR data is read-only for the dispatch (see `SgprHoist`): a uniform buffer, or a storage buffer decorated NonWritable.
+        if ubo || spec.addresses || spec.sgpr_ubo != 0 {
+            tr.sgpr_hoist = Some(SgprHoist { func: tr.b.selected_function().ok_or("no function")?, after: base, loads: Vec::new(), at: HashMap::default(), split: None, by_low: HashMap::default() });
+        }
     } else if spec.batched && spec.stage == Stage::Vertex {
         // A batched draw: the table's offset (push constant byte 0), this
         // draw's entry by its draw index (DrawParameters is core in SPIR-V
@@ -4828,6 +4941,7 @@ pub fn translate_for_subgroup(code: &[Inst], plan: &Plan, spec: &Spec, subgroup_
         }
     }
     ok(tr.b.end_function())?;
+    tr.place_sgpr_hoist()?;
 
     let model = match spec.stage {
         Stage::Vertex => ExecutionModel::Vertex,

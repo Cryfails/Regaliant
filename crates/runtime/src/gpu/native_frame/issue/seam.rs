@@ -472,7 +472,8 @@ pub trait Recorder {
     /// recorder gives them to the layout transitions of the image (VkSampleLocationsInfoEXT in the pNext of its image memory barriers, Vulkan
     /// VK_EXT_sample_locations: for a depth image made with `SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT` the structure says "the set of sample locations an
     /// image subresource has been last rendered with"), and a change of locations is a transition of the image from UNDEFINED with the new ones
-    /// (the contents were made under the old, as the game clears before it renders under new ones). Called before `image_use` of the image. Nothing by default
+    /// (the contents were made under the old, as the game clears before it renders under new ones); `None` after custom locations is the same change to the
+    /// standard ones (no structure named from then on). Called before `image_use` of the image, for every multisampled draw. Nothing by default
     /// and never for a one-sample draw.
     fn image_locations(&mut self, _image: vk::Image, _aspect: vk::ImageAspectFlags, _samples: u32, _locations: Option<(bool, [u8; 32])>) {}
     /// CP ops at their packet: WRITE_DATA and labels (words), COPY_DATA and DMA_DATA (copy), DMA fills (fill).

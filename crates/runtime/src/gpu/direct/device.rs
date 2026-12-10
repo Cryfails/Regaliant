@@ -66,6 +66,10 @@ pub(crate) struct Capabilities {
     /// The core feature `largePoints` (VkPhysicalDeviceFeatures: "If this feature is not enabled, only a point size of 1.0 written by a shader
     /// is supported"): a point of another size than 1.0.
     pub large_points: bool,
+    /// The core feature `sampleRateShading` (VkPhysicalDeviceFeatures: "specifies whether Sample Shading and multisample interpolation are
+    /// supported. If this feature is not enabled, the sampleShadingEnable member of the VkPipelineMultisampleStateCreateInfo structure must be
+    /// set to VK_FALSE"; a module that declares SampleRateShading, as one reading SampleId does, needs it): a pixel stage that runs for every sample.
+    pub sample_rate_shading: bool,
 }
 
 impl Capabilities {
@@ -78,7 +82,7 @@ impl Capabilities {
     pub const OFF: Capabilities = Capabilities {
         geometry_shader: false, depth_bounds: false, depth_clamp: false, depth_bias_clamp: false, depth_clip: false, alpha_to_one: false, logic_op: false,
         max_indirect_count: 1, draw_indirect_first_instance: false, fill_mode_non_solid: false, wide_lines: false, legacy_vertex_attributes: false,
-        depth_range_unrestricted: false, depth_clip_control: false, provoking_last: false, depth_clamp_control: false, line_bresenham: false, line_rectangular: false, list_restart: false, depth_bias_float: false, large_points: false,
+        depth_range_unrestricted: false, depth_clip_control: false, provoking_last: false, depth_clamp_control: false, line_bresenham: false, line_rectangular: false, list_restart: false, depth_bias_float: false, large_points: false, sample_rate_shading: false,
         color_sample_counts: vk::SampleCountFlags::empty(), depth_sample_counts: vk::SampleCountFlags::empty(), no_attachment_sample_counts: vk::SampleCountFlags::empty(),
         standard_sample_locations: false, sample_locations: false, sample_location_counts: vk::SampleCountFlags::empty(), sample_location_grid: [0, 0],
     };
@@ -331,6 +335,7 @@ impl Enable {
                 && bias_control.float_representation != vk::FALSE
                 && bias_control.depth_bias_exact != vk::FALSE,
             large_points: core.large_points != vk::FALSE,
+            sample_rate_shading: core.sample_rate_shading != vk::FALSE,
             max_indirect_count: if core.multi_draw_indirect != vk::FALSE { limits.max_draw_indirect_count } else { 1 },
         };
         // Rebuild the feature structs to drop query links and any bits the emitter does not use.
@@ -616,5 +621,24 @@ mod tests {
         let mut none = Report::all_on();
         none.object = Default::default();
         assert!(Enable::from_report(|_| true, &core, &limits, none).is_none());
+    }
+
+    /// `Capabilities::sample_rate_shading` is the device's own `sampleRateShading` report, nothing else (a made-up report, feature on and off):
+    /// reported on is on, reported off is off, and no other feature or extension moves it.
+    #[test]
+    fn sample_rate_shading_is_the_core_feature_the_device_reports() {
+        let limits = vk::PhysicalDeviceLimits::default();
+        let mut on = core();
+        on.sample_rate_shading = vk::TRUE;
+        let enable = Enable::from_report(|_| true, &on, &limits, Report::all_on()).expect("shader objects offered");
+        assert!(enable.capabilities.sample_rate_shading);
+        let mut off = core();
+        off.sample_rate_shading = vk::FALSE;
+        let enable = Enable::from_report(|_| true, &off, &limits, Report::all_on()).expect("shader objects offered");
+        assert!(!enable.capabilities.sample_rate_shading);
+        // Reported on, with every extension withheld: still on (a core feature, no extension decides it).
+        let enable = Enable::from_report(|n| n == ext::shader_object::NAME, &on, &limits, Report::all_on()).expect("shader objects offered");
+        assert!(enable.capabilities.sample_rate_shading);
+        assert!(!Capabilities::OFF.sample_rate_shading);
     }
 }

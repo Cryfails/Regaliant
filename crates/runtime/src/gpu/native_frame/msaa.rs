@@ -61,6 +61,10 @@ pub mod refusal {
     /// interfaces, SamplePosition; likewise SampleId), so only the full rate (`Raster::per_sample`) has a native form; an iteration count below the
     /// sample count stays this refusal.
     pub const PS_SAMPLE_RATE: &str = "ps_sample_rate_unmodeled";
+    /// A per-sample draw (`Raster::per_sample`: its pixel stage reads SampleId) on a device that does not report the core feature `sampleRateShading`
+    /// (Vulkan, VkPhysicalDeviceFeatures::sampleRateShading: "specifies whether Sample Shading and multisample interpolation are supported"; the SPIR-V
+    /// capability SampleRateShading, which SampleId needs, requires it): the stage cannot be made, so the draw is stopped by name before its shader is.
+    pub const PER_SAMPLE_SHADING_UNAVAILABLE: &str = "per_sample_shading_unavailable";
     /// A multisampled draw with more than one pixel of differing custom locations at 16 samples (a 2x2 grid is 64 locations; the deferred
     /// `ShaderState::SampleLocations` holds 32): refused by name, the 1x1 grid of 16 samples is a state.
     pub const LOCATIONS_GRID_16: &str = "msaa_locations_grid_16";
@@ -390,6 +394,15 @@ pub fn pixel_mode(regs: &Regs, ps_input_addr: u32) -> rdna::translate::SampleMod
         Ok(_) if ps_input_addr & (1 << 14) != 0 => SampleMode::Multi,
         Ok(_) => SampleMode::Single,
     }
+}
+
+/// Whether the device runs a pixel stage for every sample of a pixel, from its own report (`Capabilities::sample_rate_shading`, the core feature
+/// `sampleRateShading`; never a card name). A draw that is not per-sample asks nothing of the device. Cost per draw: one bool test.
+pub fn sample_shading_offered(per_sample: bool, caps: crate::gpu::native_pass::direct::device::Capabilities) -> Result<(), &'static str> {
+    if per_sample && !caps.sample_rate_shading {
+        return Err(refusal::PER_SAMPLE_SHADING_UNAVAILABLE);
+    }
+    Ok(())
 }
 
 /// The registers RADV writes for a multisample state of `1 << l` samples at the standard locations (`radv_emit_rasterization_samples` and
@@ -739,6 +752,19 @@ mod tests {
         for (k, l) in locs[..16].iter().enumerate() {
             let want = [(0.5625, 0.5625), (0.4375, 0.3125), (0.3125, 0.625), (0.75, 0.4375), (0.1875, 0.375), (0.625, 0.8125), (0.8125, 0.6875), (0.6875, 0.1875), (0.375, 0.875), (0.5, 0.0625), (0.25, 0.125), (0.125, 0.75), (0.0, 0.5), (0.9375, 0.25), (0.875, 0.9375), (0.0625, 0.0)][k];
             assert_eq!((l.x, l.y), want, "sample {k}");
+        }
+    }
+
+    /// A per-sample draw needs the device's own `sampleRateShading` (made-up reports, on and off); a draw that is not per-sample is the same on both.
+    #[test]
+    fn a_per_sample_draw_is_stopped_by_name_on_a_device_without_sample_rate_shading() {
+        use crate::gpu::native_pass::direct::device::Capabilities;
+        let on = Capabilities { sample_rate_shading: true, ..Capabilities::OFF };
+        let off = Capabilities { sample_rate_shading: false, ..Capabilities::OFF };
+        assert_eq!(sample_shading_offered(true, on), Ok(()));
+        assert_eq!(sample_shading_offered(true, off), Err("per_sample_shading_unavailable"));
+        for caps in [on, off] {
+            assert_eq!(sample_shading_offered(false, caps), Ok(()), "a draw that runs once per pixel asks nothing");
         }
     }
 }

@@ -1298,7 +1298,8 @@ fn init_inner() -> Result<(), String> {
                 (core.vertex_pipeline_stores_and_atomics, "vertexPipelineStoresAndAtomics"),
                 (core.fragment_stores_and_atomics, "fragmentStoresAndAtomics"),
                 (core.multi_draw_indirect, "multiDrawIndirect"),
-                (core.sample_rate_shading, "sampleRateShading"),
+                // (sampleRateShading is no entry here: a device without it reports it in `Capabilities::sample_rate_shading` and a per-sample draw
+                // is stopped by name at the draw, `msaa::PER_SAMPLE_SHADING_UNAVAILABLE`; the features below enable it where reported.)
             ]
             .into_iter()
             .filter(|(v, _)| *v == 0)

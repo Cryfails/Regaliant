@@ -3801,8 +3801,15 @@ impl DrawLane {
         let rt = if instance_slot.is_some() { pair.key_rt_indirect } else { pair.key_rt };
         let key = GraphicsKey { vertex: pair.vertex.code_hash, pixel: pair.pixel.as_ref().map(|p| p.code_hash), instance_slot, key: shared, rt };
         cx.unrun.note_program(|| format!("vs={:x} ps={} key={}", key.vertex, key.pixel.map_or("-".to_string(), |p| format!("{p:x}")), key.key.map_or("-".to_string(), |k| format!("{k:x}"))));
+        // A per-sample draw's pixel stage (SampleId, capability SampleRateShading) is not made on a device without the core feature: the stop is
+        // named before the shader is asked for (`msaa::sample_shading_offered`, the device's own report; one bool test per draw). The targets are
+        // decoded once, as before; only their order against the program moved.
+        let decoded = targets::decode(regs, sel);
+        if let Ok((t, _)) = &decoded {
+            super::msaa::sample_shading_offered(t.raster.per_sample, self.dev.caps())?;
+        }
         let program = cx.shaders.graphics(&key)?;
-        let (tgt, facts) = targets::decode(regs, sel)?;
+        let (tgt, facts) = decoded?;
         match self.draw_checked(at, c, cx, pair, &program, &key, &tgt, &facts, sel, &issue) {
             Err(e) => Err(Skip { area: area_of(regs, &tgt, &facts, sel, indexed), ..Skip::of(e) }),
             Ok(Recorded::Nothing) => {
@@ -4988,7 +4995,7 @@ impl DrawLane {
         }
         // A multisampled depth plane rendered under sample locations (the game's own, or the standard table where the device's standard is not the
         // Vulkan one: `msaa::locations_to_set`) is an image made for them (`ImageStore::depth_locations`, once per surface), and its layout transitions say
-        // which (`Recorder::image_locations`, below). Nothing is asked for a draw of one sample or of the device's own standard locations.
+        // which (`Recorder::image_locations`, below); a multisampled draw under the standard locations says so too, so a later transition names no custom ones. Nothing is asked for a draw of one sample.
         let set_locations = super::msaa::locations_to_set(tgt.raster.samples, &tgt.raster.locations, self.dev.caps().standard_sample_locations);
         let depth = match tgt.depth {
             Some(_) => {
@@ -5213,7 +5220,9 @@ impl DrawLane {
                 // The use of the whole rendering instance, not of this draw alone: later draws join the instance with their own
                 // depth and stencil writes (the pass's targets are equal, its writes are not part of that), and the instance has
                 // one layout (`rendering_layouts`), the form's.
-                if set_locations.is_some() {
+                // A multisampled draw under the standard locations tells the recorder too (None): an image last rendered under custom ones is
+                // rendered under none now, and its transitions stop naming them. One hash lookup per rendering instance with a multisampled depth image.
+                if set_locations.is_some() || tgt.raster.samples > 1 {
                     cx.io.rec.image_locations(d.image, d.image_aspect, tgt.raster.samples, set_locations);
                 }
                 cx.io.rec.image_use(d.image, d.image_aspect, depth_use(g.form));

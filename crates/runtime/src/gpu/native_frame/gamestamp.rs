@@ -831,6 +831,9 @@ mod tests {
     /// with no device, no calibrated timestamps or no timestamp bits.
     #[test]
     fn gamestamp_device_two_stamps_around_work() {
+        // One device test at a time (the validation error count is the process's), and the process clock the submit path reads is made here.
+        let _device = crate::mem::test_state::DEVICE.lock();
+        crate::hle::kernel::time::init();
         if let Err(e) = crate::gpu::vk::init() {
             eprintln!("gamestamp device test skipped: no Vulkan device ({e})");
             return;

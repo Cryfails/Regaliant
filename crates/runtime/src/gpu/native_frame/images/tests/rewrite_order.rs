@@ -404,3 +404,64 @@ fn a_copy_of_unknown_extent_is_named_by_any_later_event() {
     assert!(!held(&s, A), "nothing proves the event is not over it");
     finish(s);
 }
+
+// ---- L1-im3-0028 and L1-im3-0057: the port's own writes (kernel read path, archive read) over a held CPU-sourced image ----
+
+/// A port write or a protection change over a held pure copy retires it at its next use (and an event no surface meets keeps it);
+/// the use then makes the image again from the current bytes. Every `Event` a table can carry, one at a time.
+fn port_event_case(event: Event) {
+    let t = table();
+    let mut s = store(t, &[(A, 0x11), (B, 0x22)]);
+    // The port's read code filled bytes inside A's memory.
+    t.invalidate(A + 0x40, 0x80, event);
+    s.fresh_use(B);
+    assert_eq!(image_of(&s, B), Some(0x22), "{event:?}: B's memory took no event: the copy stays");
+    s.fresh_use(A);
+    assert!(!held(&s, A), "{event:?}: the copy's memory was rewritten after its stamp: retired at the use");
+    assert_eq!(s.doomed.len(), 1, "{event:?}: the old image waits for every queue's last use (never freed here)");
+    assert_eq!(s.doomed[0].0.image, vk::Image::from_raw(0x11));
+    // The next use creates the image again from the new bytes: its stamp is newer than the event.
+    s.fresh_use(A);
+    s.surf_insert(A, entry(A, 0x33));
+    s.fresh_use(A);
+    assert_eq!(image_of(&s, A), Some(0x33), "{event:?}: the image made again after the event is kept");
+    assert_eq!(s.fresh_flip().0, 0, "{event:?}: and the flip finds nothing new");
+    finish(s);
+}
+
+#[test]
+fn a_held_cpu_sourced_image_whose_range_a_port_write_covered_is_retired_and_made_again_at_the_next_touch() {
+    port_event_case(Event::PortWrite);
+    port_event_case(Event::ProtectionChange);
+    port_event_case(Event::StreamChunk);
+}
+
+#[test]
+fn a_port_write_through_the_probe_site_reaches_the_engines_table_and_retires_the_held_image_over_it() {
+    // The real call the kernel read path and the archive read make; the table is the engine's own (global), a range no other test uses.
+    const G: u64 = 0x7e00_0000;
+    let mut s = store(crate::gpu::native_frame::copyfresh::global(), &[(G, 0x11), (G + 0x10_0000, 0x22)]);
+    crate::gpu::native_frame::wwprobe::note_port_write(G + 0x100, 0x40);
+    s.fresh_use(G + 0x10_0000);
+    assert_eq!(image_of(&s, G + 0x10_0000), Some(0x22), "the other copy's range took no write: kept");
+    s.fresh_use(G);
+    assert!(!held(&s, G), "the probe site's write over the first copy retired it before its next use");
+    finish(s);
+}
+
+#[test]
+fn a_held_image_no_event_touched_is_kept_at_the_use_and_at_the_flip() {
+    let t = table();
+    let mut s = store(t, &[(A, 0x11), (B, 0x22)]);
+    // Events that miss both surfaces: far away, and one byte below A and at the first byte past B's end.
+    t.invalidate(0x4000_0000, 0x1000, Event::PortWrite);
+    t.invalidate(A - 8, 8, Event::PortWrite);
+    t.invalidate(B + size(), 8, Event::ProtectionChange);
+    s.fresh_use(A);
+    s.fresh_use(B);
+    assert_eq!((image_of(&s, A), image_of(&s, B)), (Some(0x11), Some(0x22)), "no event met either range: nothing changes at the use");
+    assert_eq!(s.fresh_flip().0, 0, "nor at the flip");
+    assert!(s.doomed.is_empty());
+    assert_eq!((image_of(&s, A), image_of(&s, B)), (Some(0x11), Some(0x22)));
+    finish(s);
+}

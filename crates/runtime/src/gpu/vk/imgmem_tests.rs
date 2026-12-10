@@ -1,0 +1,192 @@
+//! Which image memory is placed on the shared placer and which is not (`imgmem.rs`): a source test that lists every
+//! `vkAllocateMemory` caller and every image-requirements caller under `gpu` with the gate that keeps it out of a native
+//! boot or the placer it uses. A new caller fails the test until it is listed here.
+
+use super::*;
+use std::path::{Path, PathBuf};
+
+#[test]
+fn a_native_boot_takes_the_placer_and_any_other_boot_its_own_allocation() {
+    assert_eq!(source_for(true), Source::Placer);
+    assert_eq!(source_for(false), Source::OwnAllocation);
+}
+
+/// How one file takes image memory: where it ends up in a native boot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Disposition {
+    /// The shared placer, directly (`SharedPlacer`).
+    Placer,
+    /// Through `ImgMem` (the placer in a native boot, an allocation of its own outside one).
+    ImgMem,
+    /// Runs only in the old core's boot: the line named in `gate` keeps it out of a native boot.
+    OldCoreOnly(&'static str),
+    /// Not an image: a buffer, a mirror block, host-visible or system memory, the probes' or the tests' own.
+    NotAnImage,
+    /// The one place memory is allocated for every caller: `vkAllocateMemory` behind `Ctx::alloc` and its kin.
+    Helper,
+}
+
+/// (file under `gpu`, `allocate_memory(` calls, image-requirements calls, disposition) of the non-test source. A file that
+/// is not here has none of either.
+const SITES: &[(&str, usize, usize, Disposition)] = &[
+    ("native_frame/images/memplace.rs", 1, 1, Disposition::Placer),
+    ("vk/imgmem.rs", 0, 1, Disposition::ImgMem),
+    ("vk/mod.rs", 6, 0, Disposition::Helper),
+    ("resident.rs", 2, 0, Disposition::NotAnImage),
+    ("slab.rs", 1, 0, Disposition::OldCoreOnly("images.rs is its only caller (slab::alloc); images.rs runs from the old executor")),
+    ("images.rs", 0, 1, Disposition::OldCoreOnly("the old image cache: created by the old executor (exec.rs), which only a Cp of the old worker owns")),
+    ("uiscale.rs", 0, 1, Disposition::OldCoreOnly("called only from exec.rs and exec/draw.rs (the old executor)")),
+    ("upcomp.rs", 0, 1, Disposition::OldCoreOnly("called only from exec.rs and exec/draw.rs (the old executor)")),
+    ("upmerge.rs", 0, 3, Disposition::OldCoreOnly("called only from exec.rs and exec/draw.rs (the old executor)")),
+];
+
+fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let mut entries: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
+    entries.sort();
+    for p in entries {
+        if p.is_dir() {
+            rust_files(&p, out);
+        } else if p.extension().is_some_and(|e| e == "rs") {
+            out.push(p);
+        }
+    }
+}
+
+/// The non-test text of a file: comment lines out, and every `#[cfg(test)]` item (a module, a function, a use) out: one line
+/// ending in `;`, or the lines up to the closing brace at the item's own indent.
+fn code_of(text: &str) -> String {
+    let text = text.replace("\r\n", "\n");
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        if line.trim() == "#[cfg(test)]" {
+            let indent = &line[..line.len() - line.trim_start().len()];
+            // The item's first line (past further attributes).
+            let mut j = i + 1;
+            while j < lines.len() && lines[j].trim_start().starts_with("#[") {
+                j += 1;
+            }
+            if j < lines.len() {
+                if lines[j].trim_end().ends_with(';') {
+                    i = j + 1;
+                    continue;
+                }
+                let close = format!("{indent}}}");
+                if let Some(k) = (j + 1..lines.len()).find(|&k| lines[k].trim_end() == close) {
+                    i = k + 1;
+                    continue;
+                }
+            }
+        }
+        if !line.trim_start().starts_with("//") {
+            out.push(line);
+        }
+        i += 1;
+    }
+    out.join("\n")
+}
+
+/// Files that are test code as a whole: the research probes (declared `#[cfg(test)]` in `gpu/mod.rs`) and the test folders.
+fn test_only(rel: &str) -> bool {
+    // `native_frame/source_wall.rs` is declared `#[cfg(test)] mod source_wall;` (native_frame/mod.rs): the wall's own test, whose fixture
+    // text names old-core items on purpose, is not shipping source.
+    rel == "native_frame/source_wall.rs" || rel.contains("_probe") || rel.contains("/tests/") || rel.ends_with("tests.rs") || rel.starts_with("tests/") || rel.ends_with("_tests.rs")
+}
+
+fn gpu_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("gpu")
+}
+
+fn read(rel: &str) -> String {
+    code_of(&std::fs::read_to_string(gpu_root().join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}")))
+}
+
+#[test]
+fn every_allocate_memory_and_image_requirements_caller_is_listed_with_its_gate_or_its_placer() {
+    let root = gpu_root();
+    let mut files = Vec::new();
+    rust_files(&root, &mut files);
+    let mut found: Vec<(String, usize, usize)> = Vec::new();
+    for f in files {
+        let rel = f.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
+        if test_only(&rel) {
+            continue;
+        }
+        let code = code_of(&std::fs::read_to_string(&f).unwrap());
+        let (a, i) = (code.matches("allocate_memory(").count(), code.matches("get_image_memory_requirements").count());
+        if a + i > 0 {
+            found.push((rel, a, i));
+        }
+    }
+    let listed: Vec<(String, usize, usize)> = SITES.iter().map(|&(f, a, i, _)| (f.to_string(), a, i)).collect();
+    let mut found_sorted = found.clone();
+    found_sorted.sort();
+    let mut listed_sorted = listed.clone();
+    listed_sorted.sort();
+    assert_eq!(found_sorted, listed_sorted, "a caller of vkAllocateMemory or of the image requirements is new, gone or changed: list it with its gate or its placer use");
+}
+
+#[test]
+fn the_moved_sites_take_their_memory_through_imgmem_and_keep_no_allocation_of_their_own() {
+    for f in ["vk/present.rs", "vk/framewatch.rs", "vk/sharpen.rs"] {
+        let code = read(f);
+        assert!(code.contains("ImgMem::bind("), "{f} binds its images' memory through ImgMem");
+        for banned in ["c.alloc(", "ctx().alloc(", "allocate_memory(", "free_memory(self.memory", "bind_image_memory(", "get_image_memory_requirements"] {
+            assert!(!code.contains(banned), "{f}: `{banned}` is a memory of its own that the placer does not count");
+        }
+    }
+    // The presenter's own images: every one of its five kinds is made through the helper (text boxes, halving images, upload).
+    let present = read("vk/present.rs");
+    assert_eq!(present.matches("ImgMem::bind(").count(), 3, "ensure_box, half_image, upload_pixels");
+    assert_eq!(read("vk/sharpen.rs").matches("ImgMem::bind(").count(), 1);
+    assert_eq!(read("vk/framewatch.rs").matches("ImgMem::bind(").count(), 2, "the watch's image and its ring");
+    // The images of the native frame already on the placer (before this piece): the picture's, the worker's, the store's.
+    for f in ["native_frame/offscreen.rs", "native_frame/worker.rs", "native_frame/images/create.rs"] {
+        assert!(read(f).contains("place_on(") || read(f).contains("placer"), "{f} is on the shared placer");
+    }
+}
+
+#[test]
+fn the_old_core_only_callers_are_named_with_the_line_that_keeps_them_out_of_a_native_boot() {
+    // The gate: the queue thread runs the native worker, and every submission goes to the native intake and returns before any
+    // of the old core's work.
+    let gpu_mod = read("mod.rs");
+    assert!(gpu_mod.contains("if native_frame::selected() { native_frame::worker(q, &name) } else { worker(q, &name) }"));
+    let submit = gpu_mod.find("native_frame::intake(queue_id, buffers);").expect("the native intake");
+    let before = &gpu_mod[..submit];
+    assert!(before.trim_end().ends_with("if native_frame::selected() {"), "the intake sits directly under the selector in `submit`");
+    // The old executor and what only it reaches: no native source and no other file names them.
+    let mut files = Vec::new();
+    rust_files(&gpu_root(), &mut files);
+    for f in files {
+        let rel = f.strip_prefix(gpu_root()).unwrap().to_string_lossy().replace('\\', "/");
+        if test_only(&rel) {
+            continue;
+        }
+        let code = code_of(&std::fs::read_to_string(&f).unwrap());
+        for (name, allowed) in [
+            ("uiscale::", &["exec.rs", "exec/draw.rs", "upcomp.rs", "uiscale.rs"][..]),
+            ("upcomp::", &["exec.rs", "exec/draw.rs", "upcomp.rs", "upmerge.rs", "uiscale.rs"][..]),
+            ("upmerge::", &["exec.rs", "exec/draw.rs", "upcomp.rs", "upmerge.rs"][..]),
+            ("slab::", &["images.rs", "exec.rs", "slab.rs"][..]),
+        ] {
+            let mut hit = false;
+            for (at, _) in code.match_indices(name) {
+                let before = code[..at].chars().next_back();
+                hit |= !before.is_some_and(|c| c.is_alphanumeric() || c == '_');
+            }
+            if hit {
+                assert!(allowed.contains(&rel.as_str()), "{rel} names `{name}`: an old-core-only image site would be reachable from it");
+                assert!(!rel.starts_with("native_frame/"), "{rel} is native source");
+            }
+        }
+    }
+    // Every listed old-core-only file carries its reason (the table is the list the piece's report gives).
+    for &(f, _, _, d) in SITES {
+        if let Disposition::OldCoreOnly(why) = d {
+            assert!(!why.is_empty(), "{f}");
+        }
+    }
+}

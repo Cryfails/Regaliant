@@ -11,7 +11,7 @@
 
 use super::compute::{At, ComputeBook, DispatchPacket, GuestRange, ProgramRegistry, Verdict, refusal};
 use super::effects::{Host, LabelBook, addr64, compare};
-use super::regs::{REG_VGT_INDEX_TYPE, Regs, Space};
+use super::regs::{REG_VGT_INDEX_TYPE, Regs, Space, regdisp};
 use super::savefmt::{CpuVer, RegSeed};
 use super::submit::{Spine, Stop};
 use super::trace::TraceWriter;
@@ -32,6 +32,15 @@ pub const PACKET_FETCH: usize = 32;
 const OVERRUN_DWORDS: u64 = 0x4000;
 /// Indirect-buffer nesting limit.
 const MAX_DEPTH: u32 = 8;
+
+/// The private BRANCH's compare function value that PAL's `ME_WAIT_REG_MEM_function_enum` (0 to 6) does not define. The detail is the value.
+const BRANCH_FUNCTION_UNDEFINED: u32 = 7;
+/// A BRANCH compare function no source defines (`branch_function_unmodelled:7`).
+const BRANCH_FUNCTION_UNMODELLED: &str = "branch_function_unmodelled:";
+/// A BRANCH with nonzero mode bits (`ctl & 3`; `branch_mode_unmodelled:<mode>`): no source gives them a meaning.
+const BRANCH_MODE_UNMODELLED: &str = "branch_mode_unmodelled:";
+/// A DMA_DATA with `sas` set and a `src_sel` of 1 (gds) or 3 (l2); the detail is the `src_sel` (`dma_data_src_sel_sas_unmodelled:1`).
+const DMA_DATA_SRC_SEL_SAS_UNMODELLED: &str = "dma_data_src_sel_sas_unmodelled:";
 
 /// The save hole kind of a page the CPU rewrote while the frame's submissions were read (`save.rs`).
 const REWROTE_KIND: &str = "cpu_rewrote_between_reads";
@@ -270,6 +279,9 @@ pub struct Reader {
     /// M3 (live consumers, `live.rs`): the queue's CP operations that go in its command stream, and the guard of what the
     /// consumers read. None (the default, and every replay): the reader runs its CP operations on the CPU as before.
     pub live: Option<Arc<dyn super::effects::LiveCp>>,
+    /// The live engine's LOD feedback for this queue (`lodfeed`): where the LOD_STATS packet goes. None: the packet writes nothing and is
+    /// skipped by name (`lod_stats_not_written`: a replay has no feedback buffer).
+    pub lod: Option<Arc<dyn super::lodfeed::LodSink>>,
     pub(super) index_base: u64,
     pub(super) index_count: u32,
     pub(super) num_instances: u32,
@@ -314,6 +326,7 @@ impl Reader {
             sub_stopped: false,
             cs: None,
             live: None,
+            lod: None,
             index_base: 0,
             index_count: 0,
             num_instances: 1,
@@ -374,6 +387,7 @@ impl Reader {
         self.draw_indirect_base = s.draw_indirect_base;
         self.dispatch_indirect_base = s.dispatch_indirect_base;
         self.pred = s.pred;
+        regdisp::seed_pass(&mut self.regs);
     }
 
     /// The queue's state as `seed` takes it.
@@ -414,8 +428,10 @@ impl Reader {
             t.record(self.queue, super::trace::KIND_SUBMISSION_START, self.counts.submits, &[]);
         }
         for &(addr, size) in bufs {
-            self.run(addr, size);
+            self.walk_buffer(addr, size);
         }
+        // The register census of the whole submission, once (R13 `reg_*`): the writes of every buffer above were only counted.
+        regdisp::fold(&mut self.regs.pending, &mut self.skips);
         if let Some((s, slot)) = self.spine.clone() {
             // The submission's batch closes, everything the queue holds is submitted, and complete_through can follow.
             if let Err(Stop(n)) = s.end_submission(slot, self.counts.submits, !self.sub_stopped) {
@@ -427,6 +443,12 @@ impl Reader {
     /// Walks one command buffer (`size` dwords at `addr`); the reader's CPU time (without the
     /// time it waited) is added to `counts.busy_ns`.
     pub fn run(&mut self, addr: u64, size: u32) {
+        self.walk_buffer(addr, size);
+        regdisp::fold(&mut self.regs.pending, &mut self.skips);
+    }
+
+    /// `run` without the register census fold: a submission walks all its buffers and folds once (`run_submission`).
+    fn walk_buffer(&mut self, addr: u64, size: u32) {
         let t = Instant::now();
         self.in_wait_ns = 0;
         self.abandon = false;
@@ -763,7 +785,9 @@ impl Reader {
             }
             op::DMA_DATA => {
                 self.probe_cmd("cp dma_data", opcode, self.counts.dma_data + 1);
-                self.dma_data(p)
+                if self.dma_data_source_defined(p(0), p(5)) {
+                    self.dma_data(p)
+                }
             }
             op::RELEASE_MEM => {
                 self.probe_cmd("cp release_mem", opcode, self.counts.release_mem + 1);
@@ -1057,25 +1081,28 @@ impl Reader {
             for i in 0..n as usize {
                 self.regs.mark_written(space, t.get(2 * i) & 0xFFFF);
             }
-            let arr = self.regs.array_mut(space);
-            for i in 0..n as usize {
-                if let Some(slot) = arr.get_mut((t.get(2 * i) & 0xFFFF) as usize) {
-                    *slot = t.get(2 * i + 1);
-                }
+            // One bit test per write (the register disposition table); an index past the file is named.
+            for _ in 0..regdisp::apply_pairs(&mut self.regs, space, n as usize, |i| (t.get(2 * i), t.get(2 * i + 1))) {
+                self.skips.note_detail(name::REG_BEYOND_FILE, regdisp::BEYOND_FILE_PAIR_DETAIL);
             }
             return;
         }
         for i in 0..n as u64 {
             let o = self.cpu_rd32(a + 8 * i);
             let v = self.cpu_rd32(a + 8 * i + 4);
-            self.regs.set(space, o & 0xFFFF, v);
+            if !self.regs.set(space, o & 0xFFFF, v) {
+                self.skips.note_detail(name::REG_BEYOND_FILE, regdisp::BEYOND_FILE_PAIR_DETAIL);
+            }
         }
     }
 
     /// The four context-state operations (0 clear, 1 push, 2 pop, 3 push then clear) of CLEAR_STATE and of the private CONTEXT_STATE packet.
     fn context_state(&mut self, cmd: u32, unknown: &'static str) {
         match cmd {
-            0 => self.regs.clear_context(),
+            0 => {
+                self.regs.clear_context();
+                self.skips.note(regdisp::CLEAR_STATE_VALUES_UNSOURCED);
+            }
             1 => self.ctx_stack.push(self.regs.save_context()),
             2 => match self.ctx_stack.pop() {
                 Some(c) => self.regs.restore_context(c),
@@ -1084,9 +1111,40 @@ impl Reader {
             3 => {
                 self.ctx_stack.push(self.regs.save_context());
                 self.regs.clear_context();
+                self.skips.note(regdisp::CLEAR_STATE_VALUES_UNSOURCED);
             }
             other => self.skips.note_detail(unknown, other),
         }
+    }
+
+    /// The private BRANCH's control dword (`mode | func << 8`, `sceAgcCbBranch` writes `mode & 3` and `func & 7`). The compare function is the
+    /// WAIT_REG_MEM function: PAL `ME_WAIT_REG_MEM_function_enum` defines 0 to 6 and no value 7 (`compare` has no answer for it). Nothing the port
+    /// holds gives the two mode bits (`ctl & 3`) a meaning. Either one makes the packet refuse by name: no condition is read and neither buffer
+    /// is taken (the walk goes on after the packet). Cost: two compares on the control dword already read.
+    fn branch_fields_defined(&mut self, ctl: u32) -> bool {
+        let (func, mode) = ((ctl >> 8) & 7, ctl & 3);
+        if func == BRANCH_FUNCTION_UNDEFINED {
+            self.skips.note_detail(BRANCH_FUNCTION_UNMODELLED, func);
+        }
+        if mode != 0 {
+            self.skips.note_detail(BRANCH_MODE_UNMODELLED, mode);
+        }
+        func != BRANCH_FUNCTION_UNDEFINED && mode == 0
+    }
+
+    /// DMA_DATA `src_sel` (dword 1 bits 30:29, PAL `ME_DMA_DATA_src_sel_enum`: 0 `src_addr_using_sas`, 1 `gds`, 2 `data`, 3 `src_addr_using_l2`)
+    /// and `sas` (dword 6 bit 26, `ME_DMA_DATA_sas_enum`: 0 memory, 1 register). PAL ties the address space to `src_addr_using_sas` only: with
+    /// `gds` there is no address, with `src_addr_using_l2` the address is an L2 one, and no source says what `sas` does for either. That
+    /// combination (`sceAgcDcbDmaData` can write it: `src & 3` and `(src >> 2) & 1` are independent) refuses by name and carries nothing out.
+    /// Every other value keeps its behaviour in `dma_data`. Cost: a shift and a compare on the two dwords already read.
+    fn dma_data_source_defined(&mut self, c1: u32, c6: u32) -> bool {
+        let src_sel = (c1 >> 29) & 3;
+        if (c6 >> 26) & 1 != 0 && (src_sel == 1 || src_sel == 3) {
+            self.counts.dma_data += 1;
+            self.skips.note_detail(DMA_DATA_SRC_SEL_SAS_UNMODELLED, src_sel);
+            return false;
+        }
+        true
     }
 
     /// The private packets (`[NOP header, DS_MAGIC, op, args...]`).
@@ -1095,10 +1153,19 @@ impl Reader {
             pop::FLIP => self.flip(n, a),
             pop::WAIT_SAFE_FOR_RENDERING => return self.wait_safe_for_rendering(a(0) as i32, a(1) as i32),
             pop::WORKLOADS_ACTIVE | pop::WORKLOAD_COMPLETE => {}
-            // Hardware LOD statistics: the title reads the counters later; none are measured here.
+            // Hardware LOD statistics (the title reads one entry per counter bank later): a live engine records the kernel that writes them from its
+            // feedback buffer (`lodfeed`); every other reader has no such buffer and names the packet, as it always did.
             pop::LOD_STATS => {
-                if addr64(a(0), a(1)) != 0 {
-                    self.skips.note(name::LOD_STATS_NOT_WRITTEN);
+                let buffer = addr64(a(0), a(1));
+                if buffer != 0 {
+                    match &self.lod {
+                        Some(sink) => {
+                            if let Err(why) = sink.lod_stats(buffer, a(2), a(3)) {
+                                self.skips.note(why);
+                            }
+                        }
+                        None => self.skips.note(name::LOD_STATS_NOT_WRITTEN),
+                    }
                 }
             }
             pop::CONTEXT_STATE => self.context_state(a(0), name::CONTEXT_OP_UNKNOWN),
@@ -1111,6 +1178,9 @@ impl Reader {
             pop::POP_MARKER => self.markers = self.markers.saturating_sub(1),
             pop::BRANCH => {
                 let ctl = a(0);
+                if !self.branch_fields_defined(ctl) {
+                    return Flow::Next;
+                }
                 let cmp = addr64(a(1), a(2));
                 let mask = addr64(a(3), a(4));
                 let reference = addr64(a(5), a(6));

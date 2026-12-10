@@ -178,6 +178,7 @@ fn translate_one(shader_dir: &std::path::Path, addr: u64, u: &Use) -> Result<Out
         lane_identity: false,
         vertex_input_limit: None,
         float_mode: None,
+        vgprs: None,
         stage: u.stage,
         user_sgprs: users,
         user_base,

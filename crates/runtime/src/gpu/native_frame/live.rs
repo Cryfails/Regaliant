@@ -21,7 +21,6 @@
 //! to the game's CPU once the completion thread has seen the batch's value. A label the game waits on is written by the
 //! CPU after that (`submit/mod.rs`), never before the work it follows.
 
-use super::importrule::{self, Class};
 use super::compute::{At, ComputeSlotSource, CsGpu, DispatchPacket, DispatchSink, GuestRange, SeamCompute, Verdict, refusal};
 use super::draw::DrawLane;
 use super::effects::{FlipInfo, Host, LiveCp, LiveHost, StreamWords, Words};
@@ -29,10 +28,11 @@ use super::imagelife::{BindlessReach, ImageLife, Need, Refuse};
 use super::live_draw::{self, RenderLeaf};
 use super::live_ring::LiveRings;
 use super::issue::arena::{DevRun, DeviceRuns};
-use super::issue::barrier::{Hazards, ImgStep};
+use super::issue::barrier::{Hazards, ImgStep, Unbounded, layout_of, note_layout};
 use super::issue::seam::{Arena, BufRef, CompareFacts, Ctx, DispatchConsumer, DumpFacts, FrameStart, Hole, HoleSink, ImageStore, ImageUses, Io, LiveBook, Recorder, ShaderStore, Span, Surface, Unrun, UnrunBook, Use, hole};
 use super::lockstat::{self, Counts, Flight, InCall};
 use super::reader::{CommandCtx, CommandHook, Reader};
+use super::savefmt::RegSeed;
 use super::regs::Regs;
 use super::submit::{MAX_QUEUES, Spine, Stop};
 use ash::vk::{self, Handle};
@@ -127,6 +127,9 @@ struct CpWord {
 pub struct Mem {
     seq: u64,
     gpu: Vec<GpuWrite>,
+    /// The writes that name no range (`note_gpu_arena`): each covers the whole arena, one entry for each (queue, batch). Kept apart so a
+    /// repeat in a batch is found without a scan of `gpu`; every query below sees both tables.
+    wide: Vec<GpuWrite>,
     cp: BTreeMap<u64, CpWord>,
 }
 
@@ -146,6 +149,25 @@ impl Mem {
         self.gpu.push(GpuWrite { start, end, slot, value, seq: self.seq });
     }
 
+    /// Recorded GPU work (queue `slot`, batch `value`) may write any word of the arena (a store through an address no range names,
+    /// `Recorder::write_unbounded` with `follow`). Vulkan, "Host Access" (`vkMapMemory`, `VK_MEMORY_PROPERTY_HOST_COHERENT_BIT`): the host
+    /// sees a device write only after the work that made it has completed (the fence or timeline value), and the write names no range, so
+    /// every word is pending until the batch's value passes: a read of any word is refused (`apply`), a hook waits for the batch (`writers`).
+    /// One entry for each (queue, batch): a repeat in the batch only moves its stamp (a CP word noted after it still answers its own word).
+    pub fn note_gpu_arena(&mut self, slot: usize, value: u64) {
+        self.seq += 1;
+        if let Some(w) = self.wide.iter_mut().find(|w| w.slot == slot && w.value == value) {
+            w.seq = self.seq;
+            return;
+        }
+        self.wide.push(GpuWrite { start: 0, end: u64::MAX, slot, value, seq: self.seq });
+    }
+
+    /// Every pending GPU write, ranged and arena-wide.
+    fn writes(&self) -> impl Iterator<Item = &GpuWrite> {
+        self.gpu.iter().chain(self.wide.iter())
+    }
+
     /// CP words (address, value) that reach memory when batch `batch` of queue `slot` is done, in program order.
     pub fn note_cp(&mut self, words: &[(u64, u32)], slot: usize, batch: u64) {
         for &(addr, value) in words {
@@ -159,19 +181,22 @@ impl Mem {
         if !self.gpu.is_empty() {
             self.gpu.retain(|w| done(w.slot) < w.value);
         }
+        if !self.wide.is_empty() {
+            self.wide.retain(|w| done(w.slot) < w.value);
+        }
         if !self.cp.is_empty() {
             self.cp.retain(|_, w| done(w.slot) < w.batch);
         }
     }
 
     pub fn gpu_overlaps(&self, start: u64, end: u64) -> bool {
-        self.gpu.iter().any(|w| w.start < end && start < w.end)
+        self.writes().any(|w| w.start < end && start < w.end)
     }
 
     /// The newest pending write of each queue that meets [start, end): (slot, batch value).
     pub fn writers(&self, start: u64, end: u64) -> Vec<(usize, u64)> {
         let mut out: Vec<(usize, u64)> = Vec::new();
-        for w in self.gpu.iter().filter(|w| w.start < end && start < w.end) {
+        for w in self.writes().filter(|w| w.start < end && start < w.end) {
             match out.iter_mut().find(|(s, _)| *s == w.slot) {
                 Some(e) => e.1 = e.1.max(w.value),
                 None => out.push((w.slot, w.value)),
@@ -181,14 +206,14 @@ impl Mem {
     }
 
     pub fn pending(&self) -> (usize, usize) {
-        (self.gpu.len(), self.cp.len())
+        (self.gpu.len() + self.wide.len(), self.cp.len())
     }
 
     /// `out` holds the game's bytes of `r`: puts the unpublished CP words over them, and refuses (`desc_block_gpu_written`)
     /// a dword a pending GPU write covers that no newer CP word answers.
     pub fn apply(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
         let (s, e) = (r.base, r.base.saturating_add(r.len));
-        let gw: Vec<&GpuWrite> = self.gpu.iter().filter(|w| w.start < e && s < w.end).collect();
+        let gw: Vec<&GpuWrite> = self.writes().filter(|w| w.start < e && s < w.end).collect();
         let gseq = |a: u64| gw.iter().filter(|w| w.start < a + 4 && a < w.end).map(|w| w.seq).max();
         let put = |a: u64, c: &CpWord, out: &mut [u8]| {
             for (k, b) in c.value.to_le_bytes().into_iter().enumerate() {
@@ -410,6 +435,17 @@ impl LiveArena {
         }
     }
 
+    /// Recorded work (queue `slot`, batch `value`) may write any word of the arena (`Mem::note_gpu_arena`). Cost: one lock of the write
+    /// table and a scan of its arena-wide entries (one for each open batch of each queue). Counted for the watched range's verdict (a
+    /// cached `NoWriter` no longer holds), but not kept for the word book: a write that names no range proves no unrun note's word
+    /// replaced, so no note is cut by it.
+    pub fn note_gpu_arena(&self, slot: usize, value: u64) {
+        self.mem.lock().note_gpu_arena(slot, value);
+        if self.watched.len.load(Ordering::Relaxed) != 0 {
+            self.watched.seq.fetch_add(2, Ordering::AcqRel);
+        }
+    }
+
     /// (Pending GPU writes, unpublished CP words), after dropping what the queues have finished.
     pub fn pending(&self) -> (usize, usize) {
         self.pruned().pending()
@@ -480,8 +516,26 @@ impl Arena for LiveArena {
         Ok(())
     }
 
-    fn save_hole(&self, _r: GuestRange) -> Option<&str> {
-        None
+    // The save's frame-start facts (refusal-only): the game's host has none (`LiveHost`: None, false); a no-game run's host answers them
+    // from the save (`lr::host::ReplayHost`). One host call each, where the arena already asked; no other answer of the arena changes.
+    fn save_hole(&self, r: GuestRange) -> Option<&str> {
+        self.host.save_hole(r)
+    }
+
+    fn save_hole_at(&self, base: u64) -> Option<&str> {
+        self.host.save_hole_at(base)
+    }
+
+    fn save_hole_besides(&self, r: GuestRange, kind: &str) -> Option<&str> {
+        self.host.save_hole_besides(r, kind)
+    }
+
+    fn gpu_image_from(&self, base: u64) -> Option<u64> {
+        self.host.gpu_image_from(base)
+    }
+
+    fn non_resident(&self, r: GuestRange) -> bool {
+        self.host.non_resident(r)
     }
 
     fn gpu_written(&self, r: GuestRange) -> bool {
@@ -556,11 +610,13 @@ pub trait CmdOps: Send + Sync {
     /// after the images went home; `value` is not used) in `cb`: the engine's GPU timer writes a timestamp (`gputime`). Nothing by default.
     fn gpu_stamp(&self, _slot: usize, _cb: vk::CommandBuffer, _end: bool, _value: u64) {}
     fn image_barrier(&self, cb: vk::CommandBuffer, image: vk::Image, aspect: vk::ImageAspectFlags, step: ImgStep);
-    /// The images a closing batch returns to their home layout (`imagelife`), in one call.
+    /// The images a closing batch returns to their home layout (`imagelife`), in one call. Each image is then in its home layout, which
+    /// the bindless key table is told (`note_steps`).
     fn images_home(&self, cb: vk::CommandBuffer, images: &[(vk::Image, vk::ImageAspectFlags, ImgStep)]) {
         for &(image, aspect, step) in images {
             self.image_barrier(cb, image, aspect, step);
         }
+        note_steps(images);
     }
     /// Images moved to the layouts a command needs, in one call (the carry after a split batch, the move before a command through a
     /// descriptor a shader wrote): the same call as [`CmdOps::images_home`].
@@ -570,6 +626,14 @@ pub trait CmdOps: Send + Sync {
     fn update_buffer(&self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, data: &[u8]);
     fn copy_buffer(&self, cb: vk::CommandBuffer, src: vk::Buffer, dst: vk::Buffer, src_offset: u64, dst_offset: u64, size: u64);
     fn fill_buffer(&self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, size: u64, value: u32);
+}
+
+/// The images in `steps` are now in the layout each step ends in: told to the bindless key table (`layout_ok` of their entries), as
+/// the replay recorder tells it at every layout change (`issue/barrier.rs`). Cost: one lock of the layout book per image.
+fn note_steps(steps: &[(vk::Image, vk::ImageAspectFlags, ImgStep)]) {
+    for &(image, _, s) in steps {
+        note_layout(image, s.new);
+    }
 }
 
 /// [`CmdOps`] on the process's Vulkan device.
@@ -615,6 +679,12 @@ impl CmdOps for VkOps {
     }
 
     fn images_home(&self, cb: vk::CommandBuffer, images: &[(vk::Image, vk::ImageAspectFlags, ImgStep)]) {
+        self.images_move(cb, images);
+        note_steps(images);
+    }
+
+    /// (The recorder that asks for a move tells the key table itself.)
+    fn images_move(&self, cb: vk::CommandBuffer, images: &[(vk::Image, vk::ImageAspectFlags, ImgStep)]) {
         let ib: Vec<vk::ImageMemoryBarrier2> = images
             .iter()
             .map(|&(image, aspect, s)| {
@@ -635,9 +705,7 @@ impl CmdOps for VkOps {
     }
 
     fn update_buffer(&self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, data: &[u8]) {
-        for (k, chunk) in data.chunks(65536).enumerate() {
-            unsafe { crate::gpu::vk::ctx().device.cmd_update_buffer(cb, buffer, offset + 65536 * k as u64, chunk) };
-        }
+        update_pieces(offset, data, |at, chunk| unsafe { crate::gpu::vk::ctx().device.cmd_update_buffer(cb, buffer, at, chunk) });
     }
 
     fn copy_buffer(&self, cb: vk::CommandBuffer, src: vk::Buffer, dst: vk::Buffer, src_offset: u64, dst_offset: u64, size: u64) {
@@ -649,7 +717,24 @@ impl CmdOps for VkOps {
     }
 }
 
-/// The offset and size of a CP op must be dword aligned (vkCmdUpdateBuffer, vkCmdCopyBuffer, vkCmdFillBuffer).
+/// The most bytes one vkCmdUpdateBuffer may carry.
+///
+/// Vulkan spec, vkCmdUpdateBuffer valid usage: "dataSize must be less than or equal to 65536", "dstOffset must be a multiple of 4",
+/// "dataSize must be a multiple of 4" (VUID-vkCmdUpdateBuffer-dataSize-00037, -dstOffset-00036, -dataSize-00038). The recorder refuses an
+/// unaligned write before it gets here (`CP_UNALIGNED`), so every piece of a longer write starts and ends on a dword.
+const UPDATE_BUFFER_MAX: usize = 65536;
+
+/// A CP write of `data` at `offset` as the pieces vkCmdUpdateBuffer takes: each at most `UPDATE_BUFFER_MAX` bytes, in order, at its own offset.
+/// Per write: one call per 64 KiB, no allocation.
+fn update_pieces(offset: u64, data: &[u8], mut each: impl FnMut(u64, &[u8])) {
+    for (k, chunk) in data.chunks(UPDATE_BUFFER_MAX).enumerate() {
+        each(offset + (UPDATE_BUFFER_MAX * k) as u64, chunk);
+    }
+}
+
+/// The offset and size of a CP op must be dword aligned. Vulkan spec: vkCmdUpdateBuffer "dstOffset must be a multiple of 4" and "dataSize must be
+/// a multiple of 4"; vkCmdFillBuffer "dstOffset must be a multiple of 4" and "size must be a multiple of 4" (VUID-vkCmdFillBuffer-dstOffset-00025,
+/// -size-00027). vkCmdCopyBuffer has no such valid usage: its dword rule is the engine's own (a CP copy moves dwords), kept as a named refusal.
 const CP_UNALIGNED: &str = "cp_unaligned";
 
 /// One game queue's recorder: its command buffer is the queue's open batch.
@@ -665,8 +750,9 @@ pub struct SpineRecorder {
     /// Another number each time a batch's command buffer is begun (`Recorder::recording`: what a bound table is valid for; a pooled
     /// command buffer keeps its handle across batches).
     recording: u64,
-    /// Grows with each write the recorder was asked to order (`Recorder::write_epoch`).
-    epoch: u64,
+    /// The write epoch (`Recorder::write_epoch`) and what the recorder owes after a read or a write through an address no range names:
+    /// the same state and rules as the replay recorder (`issue/barrier.rs`).
+    unb: Unbounded,
     /// The gfx queue's rendering-instance leaf (L4). Nothing is recorded inside an instance but its draws: a barrier, a CP operation and a batch's
     /// end end it first (`RenderLeaf::close_if` of this recorder's own command buffer; another queue's recorder never ends it).
     leaf: Arc<RenderLeaf>,
@@ -674,8 +760,6 @@ pub struct SpineRecorder {
     /// buffer): if a wait for another queue closes the batch between two of them, they are declared again in the new batch (`carry`).
     pending_images: Vec<(vk::Image, vk::ImageAspectFlags, Use)>,
     pending_bufs: Vec<(BufRef, Use, bool, u8)>,
-    /// A command wrote through a descriptor a shader wrote since the last global barrier: the next image use starts with one.
-    unbounded_owed: bool,
 }
 
 /// Most times a carry starts over because a later use of the same command needs another wait (never expected above one or two).
@@ -707,11 +791,10 @@ impl SpineRecorder {
             hazards: Hazards::default(),
             failed: Cell::new(None),
             recording: 1,
-            epoch: 0,
+            unb: Unbounded::default(),
             leaf,
             pending_images: Vec::new(),
             pending_bufs: Vec::new(),
-            unbounded_owed: false,
         }
     }
 
@@ -731,7 +814,8 @@ impl SpineRecorder {
                     self.ops.barrier_all(self.cb);
                     self.ops.gpu_stamp(self.slot, self.cb, false, self.spine.open_value(self.slot));
                     self.hazards.reset();
-                    self.unbounded_owed = false;
+                    // (That barrier covers both debts: every earlier command of the queue is ordered before the batch.)
+                    self.unb.settle();
                     self.recording += 1;
                 }
                 Some(self.cb)
@@ -754,14 +838,23 @@ impl SpineRecorder {
 
     fn use_buffer(&mut self, b: BufRef, u: Use, note_write: bool, kind: u8) -> Option<vk::CommandBuffer> {
         let cb = self.begin()?;
+        // Vulkan, "Memory Dependencies": a write is visible to a later access, and a read is ordered before a later write, only through a
+        // dependency between them. A command that touched memory by an address no range names (`write_unbounded`, `read_unbounded`)
+        // left nothing in the hazard table: one global barrier covers it, before a use of anything after such a write, and before a
+        // writing use after such a read (both debts are asked, so each is settled).
+        let (after_write, after_read) = (self.unb.take_write(), self.unb.take_read_for(u));
+        if after_write || after_read {
+            // (L4: a barrier is recorded outside a rendering instance.)
+            self.leaf.close_if(cb);
+            self.ops.barrier_all(cb);
+            self.hazards.reset();
+        }
         let (k, s, e) = self.key(&b);
         if self.hazards.note(k, s, e, u) {
             self.leaf.close_if(cb);
             self.ops.barrier_all(cb);
         }
-        if matches!(u, Use::Write | Use::TransferDst) {
-            self.epoch += 1;
-        }
+        self.unb.count_use(u);
         // The game's CPU does not see what this writes until the batch is done: the arena refuses the range till then.
         if note_write && matches!(u, Use::Write | Use::TransferDst) {
             self.arena.note_gpu_write(&b, self.slot, self.spine.open_value(self.slot), kind);
@@ -779,6 +872,18 @@ impl SpineRecorder {
         self.pending_images.clear();
         self.pending_bufs.clear();
         Ok(cb)
+    }
+
+    /// The LOD_STATS packet's kernel (`lodfeed::record`): the entries of the game's buffer `dst` from the feedback buffer, which is reset. A shader
+    /// write of `dst` as far as the books go (the game's CPU does not see it until the batch is done).
+    fn cp_lod_stats(&mut self, dst: BufRef, plan: &super::lodfeed::PacketPlan, ring: u64) -> Result<(), &'static str> {
+        if dst.offset % 4 != 0 || dst.len != rdna::translate::lodfeed::GAME_BYTES {
+            return Err(CP_UNALIGNED);
+        }
+        super::lodfeed::ready()?;
+        let cb = self.order_cp()?;
+        self.use_buffer(dst, Use::Write, true, crate::heapprobe::KIND_FILL);
+        super::lodfeed::record(cb, &dst, plan, ring, self.slot as u32)
     }
 
     /// A consumer call (a command the reader hands the engine) begins: the uses the lists hold are a command's that never took its command
@@ -855,7 +960,11 @@ impl SpineRecorder {
             let mut again = false;
             for (image, aspect, u) in self.pending_images.clone() {
                 match self.claim_image(image, aspect, u) {
-                    Ok(step) => steps.extend(step.map(|s| (image, aspect, s))),
+                    Ok(step) => {
+                        // (Declared again in the new batch, from home: the key table is told the layout the use needs.)
+                        note_layout(image, layout_of(u, aspect));
+                        steps.extend(step.map(|s| (image, aspect, s)))
+                    }
                     Err(Refuse::Buried) => return self.refuse_buried(),
                     Err(Refuse::Need(need)) => {
                         // What is claimed so far is recorded before the wait closes the batch (its images then go home from the
@@ -905,9 +1014,10 @@ impl SpineRecorder {
                 continue;
             }
             let Some(cb) = self.begin() else { return false };
-            if self.unbounded_owed {
-                // A command wrote through a descriptor a shader wrote: it may have written this image.
-                self.unbounded_owed = false;
+            // A command wrote through a descriptor a shader wrote (it may have written this image), or read memory no range names (a
+            // writing use waits for it): one global barrier. Both debts are asked, so each is settled.
+            let (after_write, after_read) = (self.unb.take_write(), self.unb.take_read_for(u));
+            if after_write || after_read {
                 // (L4: a barrier is recorded outside a rendering instance.)
                 self.leaf.close_if(cb);
                 self.ops.barrier_all(cb);
@@ -915,6 +1025,9 @@ impl SpineRecorder {
             }
             match self.claim_image(image, aspect, u) {
                 Ok(step) => {
+                    // The image is in the layout the use needs (a use with no step is in it already): the key table is told, whether or
+                    // not a barrier was needed (the first use of an image at its home layout needs none).
+                    note_layout(image, layout_of(u, aspect));
                     if let Some(s) = step {
                         self.leaf.close_if(cb);
                         self.ops.image_barrier(cb, image, aspect, s);
@@ -965,7 +1078,7 @@ impl Recorder for SpineRecorder {
     }
 
     fn write_epoch(&self) -> u64 {
-        self.epoch
+        self.unb.epoch()
     }
 
     fn buffer_use(&mut self, b: BufRef, u: Use) {
@@ -976,6 +1089,10 @@ impl Recorder for SpineRecorder {
     }
 
     fn would_barrier(&self, b: BufRef, u: Use) -> bool {
+        // (As the replay recorder answers: a debt for an address no range names ends the instance whatever the range.)
+        if self.unb.would(u) {
+            return true;
+        }
         let (k, s, e) = self.key(&b);
         self.hazards.would(k, s, e, u)
     }
@@ -1011,8 +1128,8 @@ impl Recorder for SpineRecorder {
         }
         let Some(cb) = self.begin() else { return };
         let moves = self.arena.life().take_moves(self.slot, storage, &BindlessReach);
-        if self.hazards.image_sync_owed() || self.unbounded_owed || !moves.is_empty() {
-            self.unbounded_owed = false;
+        let owed = self.unb.take_write();
+        if self.hazards.image_sync_owed() || owed || !moves.is_empty() {
             // (L4: a barrier is recorded outside a rendering instance.)
             self.leaf.close_if(cb);
             self.ops.barrier_all(cb);
@@ -1021,24 +1138,41 @@ impl Recorder for SpineRecorder {
         if !moves.is_empty() {
             self.leaf.close_if(cb);
             self.ops.images_move(cb, &moves);
+            note_steps(&moves);
             self.arena.life().stats().unbounded_moves.fetch_add(moves.len() as u64, Ordering::Relaxed);
         }
     }
 
     fn would_sync_unbounded_images(&self, storage: bool) -> bool {
-        self.hazards.image_sync_owed() || self.unbounded_owed || !self.unbounded_needs().is_empty() || self.arena.life().would_move(self.slot, storage, &BindlessReach)
+        self.hazards.image_sync_owed() || self.unb.write_owed() || !self.unbounded_needs().is_empty() || self.arena.life().would_move(self.slot, storage, &BindlessReach)
     }
 
-    /// The image part of a write through a descriptor a shader wrote (the buffer part is L2's): the command may have written any image,
-    /// so a later command of another queue through such a descriptor waits for this batch, and this queue's next image use or
-    /// command through one starts with a global barrier.
-    fn write_unbounded(&mut self, _follow: bool) {
+    /// A write through a descriptor a shader wrote: the command may have written any image, so a later command of another queue
+    /// through such a descriptor waits for this batch; and any buffer, so the epoch moves (resolves batched across commands stop at
+    /// it) and this queue's next use of anything (a buffer's or an image's, or a command through such a descriptor) starts with a
+    /// global barrier (`Unbounded::write_unbounded`: the replay recorder's rule). `follow` (the replay recorder's `all_written`): the CPU
+    /// view of every arena word is stale until this batch completes, so the arena's write table gets one arena-wide entry
+    /// (`LiveArena::note_gpu_arena`): a CPU read of any word is refused and a hook waits for the batch. Without `follow` (an unknown
+    /// writer on the unrun book taints the later reads instead) nothing is booked: the replay's other set, the bytes the device holds that
+    /// differ from the save's (`dirty`), has no live counterpart, the windows are the game's own memory in place.
+    /// Cost: with `follow` one write-table lock and a scan of the arena-wide entries; without it nothing more than before.
+    fn write_unbounded(&mut self, follow: bool) {
         if self.begin().is_none() {
             return;
         }
-        self.arena.life().note_unbounded_write(self.slot, self.spine.open_value(self.slot));
+        let value = self.spine.open_value(self.slot);
+        self.arena.life().note_unbounded_write(self.slot, value);
         self.hazards.note_image(Use::Write);
-        self.unbounded_owed = true;
+        self.unb.write_unbounded();
+        if follow {
+            self.arena.note_gpu_arena(self.slot, value);
+        }
+    }
+
+    /// A command just recorded read memory by an address a resolver kernel found, and no range names it: the next writing use of a
+    /// buffer or an image starts with one global barrier, so the write cannot overtake the read (`Unbounded::read_unbounded`).
+    fn read_unbounded(&mut self) {
+        self.unb.read_unbounded();
     }
 
     fn cp_write(&mut self, dst: BufRef, words: &[u32]) -> Result<(), &'static str> {
@@ -1052,6 +1186,9 @@ impl Recorder for SpineRecorder {
         // (Not noted as a pending GPU write: the unpublished words are the arena's overlay, which a read answers.)
         let (k, s, e) = self.key(&dst);
         self.hazards.note(k, s, e, Use::TransferDst);
+        // A CP write is a write to a buffer: a descriptor resolve batched across it is stale (the replay recorder counts it as a
+        // `TransferDst` use does).
+        self.unb.count_use(Use::TransferDst);
         let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         self.ops.update_buffer(cb, dst.buffer, dst.offset, &bytes);
         Ok(())
@@ -2222,10 +2359,6 @@ impl ImageStore for LockedImages {
         Self::fetched(&mut self.fetched, r)
     }
 
-    fn sampler_compare_stand_in(&mut self, ssharp: &[u32; 4]) -> Result<vk::Sampler, &'static str> {
-        self.shared.lock_images().0.sampler_compare_stand_in(ssharp)
-    }
-
     fn color_target(&mut self, io: &mut Io<'_>, regs: &Regs, slot: u32) -> Result<Surface, &'static str> {
         let mut g = self.shared.lock_images();
         g.0.live_caller(self.slot);
@@ -2441,6 +2574,31 @@ impl ImageStore for LockedImages {
         self.shared.lock_images().0.guest_syncs()
     }
 
+    /// The pre-draw copy of a plane of the depth target the draw also writes (the strict path; the store's own refusal when it cannot hold it).
+    fn texture_pre_draw_copy(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], uses: ImageUses) -> Result<Surface, &'static str> {
+        let mut g = self.shared.lock_images();
+        g.0.live_caller(self.slot);
+        let r = g.0.texture_pre_draw_copy(io, tsharp, uses);
+        Self::fetched(&mut self.fetched, r)
+    }
+
+    /// The write's proven cover reaches the store as it is (the trait default would book `Must::Whole` for every write).
+    fn mark_written_cover(&mut self, base: u64, lo: u32, hi: u32, layers: (u32, u32), must: crate::gpu::native_frame::images::Must) {
+        self.shared.lock_images().0.mark_written_cover(base, lo, hi, layers, must)
+    }
+
+    fn census_names(&self) -> Vec<(&'static str, u64)> {
+        self.shared.lock_images().0.census_names()
+    }
+
+    fn note_float_module(&mut self, handle: u64) {
+        self.shared.lock_images().0.note_float_module(handle)
+    }
+
+    fn log_read(&self, base: u64, line: &dyn Fn() -> String) {
+        self.shared.lock_images().0.log_read(base, line)
+    }
+
 }
 
 /// One game queue's live side: its recorder, its hole log and its CP operations (the reader's [`LiveCp`]).
@@ -2478,6 +2636,31 @@ impl LiveQueue {
         self.shared.note_unrecorded(r, self.slot, &self.spine, why);
         self.holes.lock().note(why, 1);
         why
+    }
+}
+
+impl super::lodfeed::LodSink for LiveQueue {
+    /// The packet is a point in this queue's stream: the kernel that writes the game's entries and resets the feedback buffer is recorded here,
+    /// behind the draws and dispatches that counted before it. An interval with a taint writes nothing (reset only) and the packet is skipped
+    /// by the taint's name, the range of the game's buffer on the book as not written (a read of it stops, as a read of a refused writer's).
+    fn lod_stats(&self, addr: u64, size: u32, flags: u32) -> Result<(), &'static str> {
+        let Some(plan) = super::lodfeed::plan_process_packet(addr, size, flags)? else { return Ok(()) };
+        let d = GuestRange { base: addr, len: rdna::translate::lodfeed::GAME_BYTES };
+        let ring = self.shared.rings.get().map_or(0, |r| r.current().addr);
+        let done = (|| {
+            let b = self.locate(d)?;
+            self.rec.lock().cp_lod_stats(b, &plan, ring)
+        })();
+        match done {
+            Ok(()) => {
+                self.shared.cut_fresh(&self.spine);
+                match plan.taints.first() {
+                    Some(why) => Err(self.unrecorded(d, *why)),
+                    None => Ok(()),
+                }
+            }
+            Err(n) => Err(self.unrecorded(d, n)),
+        }
     }
 }
 
@@ -2870,235 +3053,12 @@ impl Host for GuardHost {
 // Windows over the game's memory (the device side)
 // ---------------------------------------------------------------------------------------------
 
-/// Windows are made in tiles of this size (clamped to the mapping): requests near each other share one import.
-const WINDOW: u64 = 1 << 20;
-/// The most windows kept (the driver's allocation count is the limit; a window is never freed in slice 1).
-const WINDOWS_MAX: usize = 2048;
-/// How far back a lookup looks for a window that holds a range.
-const LOOKBACK: usize = 256;
-
-struct Win {
-    end: u64,
-    buffer: vk::Buffer,
-    // (Never freed in slice 1: the memory handle is kept so the import stays alive.)
-    _memory: vk::DeviceMemory,
-    /// `Writable`: the game's pages imported in place. `ReadOnly`: a copy of pages the CPU cannot write, made once (`importrule`);
-    /// it is used while the memory map still shows those pages read-only.
-    class: Class,
-    /// The flip it was imported at (the fault reports' "since when").
-    born: u64,
-    /// The device address of the buffer's first byte (asked once, when the window was made; 0: the device gives no buffer an address).
-    dev: u64,
-}
-
-#[derive(Default)]
-struct WinState {
-    by_start: BTreeMap<u64, Win>,
-    by_buffer: HashMap<u64, u64>,
-    bytes: u64,
-    /// Windows (start, end) the driver refused to import, with the refusal's name: asked for again, they are answered from here
-    /// (a refused import is a driver call that fails, and a command asks for its range again at every dispatch).
-    failed: HashMap<(u64, u64), &'static str>,
-    /// Grows with every window made or dropped: the run table is made again when it differs (`Windows::device_runs`).
-    version: u64,
-    /// The run table of `version`.
-    table: Option<(u64, Arc<Vec<DevRun>>)>,
-}
-
-/// [`Windows`] on the process's Vulkan device: the game's memory imported in place (`VK_EXT_external_memory_host`), coherent
-/// memory types only.
-pub struct VkWindows {
-    align: u64,
-    state: Mutex<WinState>,
-}
-
-static IMPORTS: AtomicU64 = AtomicU64::new(0);
-static IMPORT_BYTES: AtomicU64 = AtomicU64::new(0);
-static IMPORT_FAILS: AtomicU64 = AtomicU64::new(0);
-/// Windows served by a copy of read-only pages, their bytes, and ranges refused by the rule (`importrule`).
-static SNAPSHOTS: AtomicU64 = AtomicU64::new(0);
-static SNAPSHOT_BYTES: AtomicU64 = AtomicU64::new(0);
-static REFUSED_CODE: AtomicU64 = AtomicU64::new(0);
-static REFUSED_MIXED: AtomicU64 = AtomicU64::new(0);
-
-/// The run of one class (`importrule`) around `addr` inside [lo, hi): the old core's `mapping_run` (gpu/exec.rs), ported, with the
-/// class of the run and the class of what follows it.
-fn mapping_run(addr: u64, lo: u64, hi: u64) -> Option<(u64, u64, Class, Option<Class>)> {
-    let (lo, hi) = crate::mem::same_backing(addr, lo, hi);
-    let st = crate::mem::MEM.lock();
-    let (start, end, class) = importrule::run_around(&st.vmas, addr, lo, hi)?;
-    Some((start, end, class, importrule::class_at(&st.vmas, end)))
-}
-
-impl VkWindows {
-    pub fn new() -> VkWindows {
-        let c = crate::gpu::vk::ctx();
-        let mut host = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
-        let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut host);
-        unsafe { c.instance.get_physical_device_properties2(c.pdev, &mut p2) };
-        VkWindows { align: host.min_imported_host_pointer_alignment.max(4096), state: Mutex::new(WinState::default()) }
-    }
-
-    /// Makes the window around [base, end): the old core's `import_once` rule (the mapping run clamps it, section-backed memory
-    /// imports its alias views), by the class of the run (`importrule`): writable pages are imported in place with a coherent memory
-    /// type only; read-only pages are copied once (the driver does not import them); code pages and a range that crosses classes are
-    /// refused by name.
-    fn import(&self, base: u64, end: u64) -> Result<(u64, u64, vk::Buffer, vk::DeviceMemory, Class), &'static str> {
-        let a = self.align;
-        let (lo, hi) = (base & !(WINDOW - 1), end.next_multiple_of(WINDOW));
-        let (vs, ve, class, next) = mapping_run(base, lo, hi).ok_or(hole::ARENA_GAP)?;
-        let class = match importrule::serve(class, ve, end, next) {
-            Ok(class) => class,
-            Err(n) => {
-                if n == name::IMPORT_CODE_PAGES {
-                    REFUSED_CODE.fetch_add(1, Ordering::Relaxed);
-                } else if n == name::IMPORT_MIXED_PROTECTION {
-                    REFUSED_MIXED.fetch_add(1, Ordering::Relaxed);
-                }
-                return Err(n);
-            }
-        };
-        let (mut start, mut stop) = (vs & !(a - 1), ve.next_multiple_of(a).min(ve));
-        if start < vs || stop <= start {
-            return Err(hole::ARENA_GAP);
-        }
-        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::INDEX_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER;
-        if class == Class::ReadOnly {
-            // Pages the CPU cannot write: the bytes are what they will be, so the device reads a copy made now (a system-memory buffer
-            // the CPU fills once; the GPU reads it across the bus). The copy is of the run, not of the request.
-            let n = stop - start;
-            let read_usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::INDEX_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER;
-            return match crate::gpu::vk::ctx().upload_buffer(n, read_usage) {
-                Ok((buffer, memory, ptr)) => {
-                    // SAFETY: [start, stop) is one run of mapped, readable pages (`run_around` found it in the memory map under its lock); the
-                    // buffer holds `n` bytes.
-                    unsafe { std::ptr::copy_nonoverlapping(start as *const u8, ptr, n as usize) };
-                    SNAPSHOTS.fetch_add(1, Ordering::Relaxed);
-                    SNAPSHOT_BYTES.fetch_add(n, Ordering::Relaxed);
-                    Ok((start, stop, buffer, memory, Class::ReadOnly))
-                }
-                Err(e) => {
-                    if IMPORT_FAILS.fetch_add(1, Ordering::Relaxed) < 8 {
-                        crate::warn!("native_frame live: copy of read-only {start:#x}..{stop:#x} refused: {e}");
-                    }
-                    Err(name::IMPORT_FAILED)
-                }
-            };
-        }
-        // Section-backed memory: the import is of the alias views (contiguous in one slot), the window narrowed to the
-        // binding when the run is not (gpu/exec.rs `import_once`, "Section-backed memory").
-        let mut alias = 0u64;
-        if crate::sections::on() || crate::mem::view_window(start) {
-            let slot = crate::sections::alias_slot_for(start, stop - start).or_else(|| {
-                (start, stop) = ((base & !(a - 1)).max(vs), end.next_multiple_of(a).min(ve));
-                crate::sections::alias_slot_for(start, stop - start).or_else(|| if crate::sections::on() { crate::mem::bridge_aliases(start, stop) } else { None })
-            });
-            let Some(slot) = slot else { return Err(hole::ARENA_GAP) };
-            alias = crate::sections::alias_of(0, slot);
-        }
-        match crate::gpu::vk::ctx().import_host_coherent(start + alias, stop - start, usage) {
-            Ok((buffer, memory, _)) => {
-                IMPORTS.fetch_add(1, Ordering::Relaxed);
-                IMPORT_BYTES.fetch_add(stop - start, Ordering::Relaxed);
-                Ok((start, stop, buffer, memory, Class::Writable))
-            }
-            Err(e) => {
-                if IMPORT_FAILS.fetch_add(1, Ordering::Relaxed) < 8 {
-                    crate::warn!("native_frame live: import of {start:#x}..{stop:#x} (alias {alias:#x}) refused: {e}");
-                }
-                Err(if e == name::IMPORT_NOT_COHERENT { name::IMPORT_NOT_COHERENT } else { name::IMPORT_FAILED })
-            }
-        }
-    }
-
-    /// Whether the pages of a copy made of [start, end) are still read-only (the memory map is asked under its lock).
-    fn still_read_only(start: u64, end: u64) -> bool {
-        let st = crate::mem::MEM.lock();
-        importrule::run_around(&st.vmas, start, start, end).is_some_and(|(s, e, class)| s == start && e >= end && class == Class::ReadOnly)
-    }
-}
-
-impl Default for VkWindows {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Windows for VkWindows {
-    fn window(&self, r: GuestRange) -> Result<BufRef, &'static str> {
-        let end = r.base + r.len;
-        let mut st = self.state.lock();
-        let mut stale = None;
-        if let Some((&start, w)) = st.by_start.range(..=r.base).rev().take(LOOKBACK).find(|(_, w)| w.end >= end) {
-            // A copy of read-only pages is the game's memory only while the pages stay read-only.
-            if w.class == Class::Writable || Self::still_read_only(start, w.end) {
-                return Ok(BufRef { buffer: w.buffer, offset: r.base - start, len: r.len });
-            }
-            stale = Some(start);
-        }
-        if let Some(start) = stale {
-            // (The old copy is kept alive, never freed: a command already recorded may still read it.)
-            st.by_start.remove(&start);
-            st.version += 1;
-        }
-        if st.by_start.len() >= WINDOWS_MAX {
-            return Err(name::IMPORT_LIMIT);
-        }
-        if let Some(&n) = st.failed.get(&(r.base & !(WINDOW - 1), end.next_multiple_of(WINDOW))) {
-            return Err(n);
-        }
-        let (start, stop, buffer, memory, class) = match self.import(r.base, end) {
-            Ok(w) => w,
-            Err(n) if n == name::IMPORT_FAILED || n == name::IMPORT_NOT_COHERENT => {
-                // The driver's answer for this window: not asked again.
-                let key = (r.base & !(WINDOW - 1), end.next_multiple_of(WINDOW));
-                return Err(*st.failed.entry(key).or_insert(n));
-            }
-            Err(n) => return Err(n),
-        };
-        st.bytes += stop - start;
-        st.by_buffer.insert(buffer.as_raw(), start);
-        st.by_start.insert(start, Win { end: stop, buffer, _memory: memory, class, born: crate::gpu::frame_now(), dev: crate::gpu::vk::ctx().buffer_address(buffer) });
-        st.version += 1;
-        Ok(BufRef { buffer, offset: r.base - start, len: r.len })
-    }
-
-    fn guest_of(&self, buffer: vk::Buffer) -> Option<u64> {
-        self.state.lock().by_buffer.get(&buffer.as_raw()).copied()
-    }
-
-    /// The windows that are the game's own pages in place (`Class::Writable`): a copy of read-only pages is the game's memory only while
-    /// the pages stay read-only, which a table the device keeps for a while cannot know, so a chain that ends in one is the resolver's
-    /// `desc_gpu_unmapped` (a named hole), never a read of a stale copy. Made again only when a window was made or dropped; the device
-    /// address of an imported buffer is asked once, when the window is made (`bufferDeviceAddress`; none: no table).
-    fn device_runs(&self) -> Option<DeviceRuns> {
-        let mut st = self.state.lock();
-        if let Some((v, runs)) = &st.table {
-            if *v == st.version {
-                return Some(DeviceRuns { version: *v + 1, runs: runs.clone() });
-            }
-        }
-        let mut wins = Vec::with_capacity(st.by_start.len());
-        for (&start, w) in st.by_start.iter().filter(|(_, w)| w.class == Class::Writable) {
-            if w.dev == 0 {
-                return None;
-            }
-            wins.push((start, w.end, w.dev));
-        }
-        let runs = Arc::new(run_table(wins));
-        let v = st.version;
-        st.table = Some((v, runs.clone()));
-        // (The resolver treats version 0 as "nothing sent": the table's own versions start at 1.)
-        Some(DeviceRuns { version: v + 1, runs })
-    }
-}
-
-impl VkWindows {
-    /// The imported windows as sorted `(start, end)` (the write-watch probe's runs, `wwprobe`).
-    fn ranges(&self) -> Vec<(u64, u64)> {
-        self.state.lock().by_start.iter().filter(|(_, w)| w.class == Class::Writable).map(|(&s, w)| (s, w.end)).collect()
-    }
-}
+// The windows' rules are in `winhost` (generic over the device and the memory map, so a fake host runs them in unit tests); the engine's
+// are `VkWindows` there. Here: the engine's windows by the static the memory manager's decommit rule asks.
+#[path = "winhost.rs"]
+mod winhost;
+pub use winhost::VkWindows;
+use winhost::VK_COUNTS;
 
 /// The live engine's windows, for the memory manager's decommit rule (`gpu::imports_may_cover`).
 static LIVE_WINDOWS: OnceLock<Arc<VkWindows>> = OnceLock::new();
@@ -3107,22 +3067,13 @@ static LIVE_WINDOWS: OnceLock<Arc<VkWindows>> = OnceLock::new();
 /// the window list is busy or no live engine is installed (the answer is not known; never waits, for the fatal-fault report).
 /// The fourth member is the flip the window was imported at.
 pub fn probe_window_covering(base: u64, len: u64) -> Result<Option<(u64, u64, &'static str, u64)>, ()> {
-    let w = LIVE_WINDOWS.get().ok_or(())?;
-    let st = w.state.try_lock().ok_or(())?;
-    let end = base.saturating_add(len);
-    Ok(st.by_start.range(..end).rev().take(LOOKBACK).find(|(_, w)| base < w.end).map(|(&s, w)| (s, w.end, if w.class == Class::Writable { "writable, imported in place" } else { "read-only copy" }, w.born)))
+    LIVE_WINDOWS.get().ok_or(())?.covering(base, len)
 }
 
 /// Whether a live window (never freed in slice 1) may cover guest [base, base+len): true also while the window list is busy
-/// (an import in progress, or a caller inside the memory manager's lock while `window` holds the list and takes that lock).
-/// False when no live engine is installed. The game's decommit of such a range then waits, as under the old core's imports:
-/// VK_EXT_external_memory_host, VkImportMemoryHostPointerInfoEXT: "the application must ensure that the imported memory
-/// range remains valid and accessible for the lifetime of the imported memory object".
+/// (`winhost::HostWindows::may_cover`). False when no live engine is installed. The game's decommit of such a range then waits.
 pub fn windows_may_cover(base: u64, len: u64) -> bool {
-    let Some(w) = LIVE_WINDOWS.get() else { return false };
-    let Some(st) = w.state.try_lock() else { return true };
-    let end = base.saturating_add(len);
-    st.by_start.range(..end).any(|(_, w)| base < w.end && w.class == Class::Writable)
+    LIVE_WINDOWS.get().is_some_and(|w| w.may_cover(base, len))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3359,9 +3310,9 @@ impl Hooks {
         let (gpu, cp) = self.arena.pending();
         format!(
             "NFRAME LIVE imports={} import_bytes={} import_fails={} hook_calls={} hook_cached={} hook_slow={} hook_slow_us={} hook_catch_up_waits={} hook_catch_up_us={} {}={} {}={} {}={} unknown_writer={} hook_waits={} hook_wait_ms={} {}={} pending_gpu_writes={gpu} pending_cp_words={cp} world_takes=0 world_contended=0 world_wait_ms=0 world_wait_max_us=0 copy_book_takes={} import_snapshots={} import_snapshot_bytes={} import_code_pages={} import_mixed_protection={} gpu_read_of_pending_cp_effect={}",
-            IMPORTS.load(Ordering::Relaxed),
-            IMPORT_BYTES.load(Ordering::Relaxed),
-            IMPORT_FAILS.load(Ordering::Relaxed),
+            VK_COUNTS.imports.load(Ordering::Relaxed),
+            VK_COUNTS.import_bytes.load(Ordering::Relaxed),
+            VK_COUNTS.import_fails.load(Ordering::Relaxed),
             self.calls.load(Ordering::Relaxed),
             self.cached.load(Ordering::Relaxed),
             self.slow.load(Ordering::Relaxed),
@@ -3380,10 +3331,10 @@ impl Hooks {
             name::READBACK_WAIT_TIMEOUT,
             self.timeouts.load(Ordering::Relaxed),
             COPY_WORLD_TAKES.load(Ordering::Relaxed),
-            SNAPSHOTS.load(Ordering::Relaxed),
-            SNAPSHOT_BYTES.load(Ordering::Relaxed),
-            REFUSED_CODE.load(Ordering::Relaxed),
-            REFUSED_MIXED.load(Ordering::Relaxed),
+            VK_COUNTS.snapshots.load(Ordering::Relaxed),
+            VK_COUNTS.snapshot_bytes.load(Ordering::Relaxed),
+            VK_COUNTS.refused_code.load(Ordering::Relaxed),
+            VK_COUNTS.refused_mixed.load(Ordering::Relaxed),
             self.arena.cp_effect_reads_total.load(Ordering::Relaxed),
         )
     }
@@ -3569,10 +3520,60 @@ pub fn before_device() {
     }
 }
 
+/// The game's side of the `Host` seam, when a no-game run installs one (`lr::host::ReplayHost`). The game never does: `LiveHost` is the game.
+static INSTALLED_HOST: OnceLock<Arc<dyn Host>> = OnceLock::new();
+
+/// Installs the host the live arena and every worker's reader use, before the engine is built and before the first worker starts. False:
+/// a host is installed already (the first one stays).
+pub fn set_host(h: Arc<dyn Host>) -> bool {
+    INSTALLED_HOST.set(h).is_ok()
+}
+
+/// The installed host, or the process's own (`LiveHost`) when none is.
+pub(super) fn host() -> Arc<dyn Host> {
+    host_or_live(INSTALLED_HOST.get())
+}
+
+fn host_or_live(installed: Option<&Arc<dyn Host>>) -> Arc<dyn Host> {
+    installed.cloned().unwrap_or_else(|| Arc::new(LiveHost::new()))
+}
+
+/// Each queue's frame-start register state, when a no-game run starts the queues from a saved frame (`lr` player). The game sets none.
+static START_SEEDS: OnceLock<Vec<(u32, RegSeed)>> = OnceLock::new();
+
+/// Sets the register states the queues' readers start from, before the first worker starts. False: set already (the first set stays).
+pub fn set_start_seeds(seeds: Vec<(u32, RegSeed)>) -> bool {
+    START_SEEDS.set(seeds).is_ok()
+}
+
+/// Once per worker thread start, after its reader is made: seeds the reader of queue `queue` when a seed names that queue. Whether it did.
+pub(super) fn seed_start(reader: &mut Reader, queue: u32) -> bool {
+    seed_from(START_SEEDS.get().map(Vec::as_slice), reader, queue)
+}
+
+fn seed_from(seeds: Option<&[(u32, RegSeed)]>, reader: &mut Reader, queue: u32) -> bool {
+    match seeds.and_then(|v| v.iter().find(|(q, _)| *q == queue)) {
+        Some((_, s)) => {
+            reader.seed(s);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Builds the engine now (the store at `DS_NATIVE_STORE` loaded, the arena, the windows, the consumers), as the first worker would at its
+/// install: for a player that loads the store before its frame clock starts. Done once; later calls and the workers' installs share the
+/// result. Err: no store is asked for, the spine or the engine could not be made.
+pub fn ensure_built() -> Result<(), String> {
+    let Some(root) = env_store() else { return Err("live engine: DS_NATIVE_STORE is not set".to_string()) };
+    let spine = super::submit::global().map_err(|n| format!("live engine: the spine could not be made ({n})"))?;
+    GLOBAL.get_or_init(|| build(&spine, &root)).clone().map(|_| ())
+}
+
 fn build(spine: &Arc<Spine>, root: &std::path::Path) -> Result<Arc<Global>, String> {
     let store = Arc::new(super::savedstore::SavedStore::open_live(root)?);
     let _ = STORE.set(store.clone());
-    let host: Arc<dyn Host> = Arc::new(LiveHost::new());
+    let host: Arc<dyn Host> = host();
     let windows = Arc::new(VkWindows::new());
     let _ = LIVE_WINDOWS.set(windows.clone());
     let arena = Arc::new(LiveArena::new(host, windows, spine.clone()));
@@ -3642,6 +3643,7 @@ pub fn install(reader: &mut Reader) -> Result<bool, String> {
         cs.sink = Some(Box::new(dispatch));
     }
     reader.hook = Some(Box::new(draws));
+    reader.lod = Some(queue.clone());
     reader.live = Some(queue);
     Ok(true)
 }
@@ -4081,6 +4083,29 @@ mod tests {
         // A copy from clean memory notes nothing.
         r.queue.copy(a + 0x5000, a + 0x4000, 0x20).unwrap();
         assert!(!r.queue.shared.words.covers(a + 0x5000, 0x20));
+    }
+
+    // ---- the LOD_STATS packet (`lodfeed`): decided by its words, recorded only where the engine has its feedback buffer ----
+
+    #[test]
+    fn live_lod_stats_packet_is_named_when_it_cannot_be_done_and_the_range_stays_unwritten() {
+        use super::super::lodfeed::{LodSink, name as lname};
+        let r = Rig::new(true);
+        let a = BASE + 0x1000;
+        // Words the source gives no meaning: named, nothing recorded and nothing on the books.
+        assert_eq!(r.queue.lod_stats(a, 0x1000, 0), Err(lname::FLAGS));
+        assert_eq!(r.queue.lod_stats(a + 4, 0x1000, 0x80000), Err(lname::BUFFER_UNALIGNED));
+        assert_eq!(r.queue.lod_stats(a, 0x100, 0x80000), Err(lname::BUFFER_TOO_SMALL));
+        assert_eq!(r.queue.lod_stats(0, 0x1000, 0), Ok(()));
+        assert!(!r.queue.shared.words.covers(a, 0x840));
+        assert!(!r.queue.recording(), "no kernel was recorded");
+        // A handled packet where the engine has no feedback buffer (no device here): named, and the game's range is on the books as not
+        // written, so a read of it is refused by name (never a zero).
+        if super::super::lodfeed::ready().is_err() {
+            assert_eq!(r.queue.lod_stats(a, 0x1000, 0x80000), Err(lname::UNAVAILABLE));
+            assert!(r.queue.shared.words.covers(a + 0x40, 8));
+            assert!(!r.queue.recording(), "nothing was recorded for it either");
+        }
     }
 
     // ---- P1..P7: seven recorded operations, in order, ahead of the label that follows them ----
@@ -4802,6 +4827,115 @@ mod tests {
         );
     }
 
+    // ---- L2: a write through an address no range names books the whole arena (`Recorder::write_unbounded`'s `follow`) ----
+
+    /// Vulkan, "Host Access": the host sees a device write only once the work has completed. Every word of the arena is pending after a
+    /// write that names no range, and only until the batch's value passes. Covers the table itself (the arena-wide entry's every query).
+    #[test]
+    fn live_unbounded_arena_mem_entry_covers_every_word_until_its_batch_is_done() {
+        let mut m = Mem::default();
+        m.note_gpu_arena(0, 4);
+        for r in [GuestRange { base: 0, len: 4 }, GuestRange { base: 0x1000, len: 16 }, GuestRange { base: 0x7fff_ffff_f000, len: 8 }] {
+            assert!(m.gpu_overlaps(r.base, r.base + r.len), "{r:?}");
+            assert_eq!(m.writers(r.base, r.base + r.len), vec![(0, 4)]);
+            assert_eq!(m.apply(r, &mut [0u8; 16][..r.len as usize]), Err(name::DESC_BLOCK_GPU_WRITTEN), "{r:?}");
+        }
+        // One entry for each (queue, batch): a repeat moves the stamp only; another batch or queue is another entry.
+        m.note_gpu_arena(0, 4);
+        assert_eq!(m.pending(), (1, 0));
+        m.note_gpu_arena(0, 5);
+        m.note_gpu_arena(1, 4);
+        assert_eq!(m.pending(), (3, 0));
+        let mut w = m.writers(0x5000, 0x5004);
+        w.sort();
+        assert_eq!(w, vec![(0, 5), (1, 4)], "the newest batch of each queue");
+        // A CP word noted after the write answers its own word; the rest of the arena stays refused. One noted before does not.
+        let mut m = Mem::default();
+        m.note_cp(&[(0x1000, 9)], 0, 4);
+        m.note_gpu_arena(0, 4);
+        m.note_cp(&[(0x1004, 7)], 0, 4);
+        let r = GuestRange { base: 0x1000, len: 8 };
+        assert_eq!(m.apply(r, &mut [0u8; 8]), Err(name::DESC_BLOCK_GPU_WRITTEN), "the older word does not answer");
+        assert_eq!(m.apply(GuestRange { base: 0x1004, len: 4 }, &mut [0u8; 4]), Ok(()), "the newer word does");
+        // Finished batches are dropped, each queue by its own count.
+        let mut m = Mem::default();
+        m.note_gpu_arena(0, 4);
+        m.note_gpu_arena(1, 9);
+        m.prune(&|s| if s == 0 { 4 } else { 8 });
+        assert_eq!(m.writers(0x10, 0x20), vec![(1, 9)]);
+        m.prune(&|_| 9);
+        assert_eq!(m.pending(), (0, 0));
+        assert_eq!(m.apply(GuestRange { base: 0x10, len: 4 }, &mut [0u8; 4]), Ok(()));
+    }
+
+    /// With `follow`: after the recorder's write_unbounded a CPU read of any arena word waits for the batch (the arena refuses it, a hook
+    /// waits, `gpu_written` says the word is the device's) and not after it.
+    #[test]
+    fn live_unbounded_arena_follow_makes_every_cpu_read_wait_for_the_batch() {
+        let r = Rig::new(true);
+        let hooks = Hooks::new(r.spine.clone(), r.arena.clone());
+        let (near, far) = (BASE + 0x1000, BASE + 0x40_0000);
+        let mut out = [0u8; 4];
+        assert_eq!(r.arena.read(GuestRange { base: far, len: 4 }, &mut out), Ok(()));
+        assert_eq!(hooks.wait_for_writers(far, 4), Wait::NoWriter);
+        let value = r.spine.open_value(r.slot);
+        r.queue.rec.lock().write_unbounded(true);
+        assert_eq!(r.arena.pending().0, 1);
+        for a in [near, far, BASE] {
+            assert_eq!(r.arena.read(GuestRange { base: a, len: 4 }, &mut out), Err(name::DESC_BLOCK_GPU_WRITTEN), "{a:#x}");
+            assert!(r.arena.gpu_written(GuestRange { base: a, len: 4 }));
+            assert_eq!(r.arena.writers(GuestRange { base: a, len: 4 }), vec![(r.slot, value)]);
+        }
+        // The hook waits for the batch: nobody completes it here, so it gives up by name; a cached verdict made before does not answer.
+        assert_eq!(hooks.wait_for_writers_cached(far, 4), Wait::TimedOut);
+        // A second write in the batch is the same entry.
+        r.queue.rec.lock().write_unbounded(true);
+        assert_eq!(r.arena.pending().0, 1);
+        // The device completes the batch: every word reads again.
+        let _pump = Pump::start(&r.fake, &r.spine);
+        r.spine.end_submission(r.slot, 1, true).unwrap();
+        assert_eq!(hooks.wait_for_writers(far, 4), Wait::Done);
+        assert_eq!(r.arena.read(GuestRange { base: near, len: 4 }, &mut out), Ok(()));
+        assert!(!r.arena.gpu_written(GuestRange { base: far, len: 4 }));
+        assert_eq!(r.arena.pending(), (0, 0));
+    }
+
+    /// Without `follow` (`--run-all`: the unrun book's unknown writer taints the later reads): the arena is not CPU-stale, as before; the
+    /// epoch and the global barrier of the write are still owed.
+    #[test]
+    fn live_unbounded_arena_without_follow_books_nothing_and_still_owes_the_barrier() {
+        let r = Rig::new(true);
+        let mut rec = r.queue.rec.lock();
+        let e = rec.write_epoch();
+        rec.write_unbounded(false);
+        assert_eq!(r.arena.pending(), (0, 0));
+        let mut out = [0u8; 4];
+        assert_eq!(r.arena.read(GuestRange { base: BASE + 0x1000, len: 4 }, &mut out), Ok(()));
+        assert!(r.arena.writers(GuestRange { base: BASE + 0x1000, len: 4 }).is_empty());
+        assert!(!r.arena.gpu_written(GuestRange { base: BASE + 0x1000, len: 4 }));
+        assert_eq!(rec.write_epoch(), e + 1, "the epoch moved, as lrlvrec made it");
+        assert!(rec.would_barrier(r.buf(BASE + 0x1000, 0x40), Use::Read), "the global barrier is still owed");
+    }
+
+    /// Must change nothing: a write that names its range books only that range, as before; and a recorder with nothing written
+    /// leaves the table empty.
+    #[test]
+    fn live_unbounded_arena_a_bounded_write_books_only_its_range() {
+        let r = Rig::new(true);
+        let a = BASE + 0x1000;
+        assert_eq!(r.arena.pending(), (0, 0));
+        r.queue.rec.lock().buffer_use(r.buf(a, 0x80), Use::Write);
+        assert_eq!(r.arena.pending(), (1, 0));
+        let mut out = [0u8; 4];
+        assert_eq!(r.arena.read(GuestRange { base: a + 0x40, len: 4 }, &mut out), Err(name::DESC_BLOCK_GPU_WRITTEN));
+        assert_eq!(r.arena.read(GuestRange { base: a + 0x1000, len: 4 }, &mut out), Ok(()));
+        assert!(r.arena.writers(GuestRange { base: a + 0x1000, len: 4 }).is_empty());
+        assert!(!r.arena.gpu_written(GuestRange { base: a + 0x80, len: 4 }));
+        // A read, which writes nothing, books nothing.
+        r.queue.rec.lock().buffer_use(r.buf(a + 0x2000, 0x80), Use::Read);
+        assert_eq!(r.arena.pending(), (1, 0));
+    }
+
     // ---- L3: images across two queues ----
 
     /// A recorder for a second game queue on the rig's spine and arena (its own command buffers, the same fake device).
@@ -5045,6 +5179,203 @@ mod tests {
         r.spine.flush(slot2).unwrap();
         let ops = ops_on(&r, slot2, c);
         assert_eq!(ops.iter().filter(|o| *o == "barrier_all").count(), 2, "{ops:?}");
+    }
+
+    // ---- L2: the live recorder keeps the replay recorder's hazard rules (epoch, reads and writes through an address no range names, layouts) ----
+
+    /// The global barriers the rig's recorders have recorded so far.
+    fn barriers_of(r: &Rig) -> impl Fn() -> usize {
+        let log = r.log.clone();
+        move || log.lock().iter().filter(|(_, w)| w == "barrier_all").count()
+    }
+
+    #[test]
+    fn live_the_epoch_moves_as_the_replay_recorders_does() {
+        use super::super::issue::barrier::hazard_rules;
+        let r = Rig::new(true);
+        let mut rec = r.queue.rec.lock();
+        hazard_rules::epoch_rules(&mut *rec, r.buf(BASE + 0x1000, 0x40), r.buf(BASE + 0x4000, 8));
+    }
+
+    #[test]
+    fn live_a_read_through_an_address_no_range_names_is_waited_for_by_the_next_write_only() {
+        use super::super::issue::barrier::hazard_rules;
+        let r = Rig::new(true);
+        let count = barriers_of(&r);
+        let mut rec = r.queue.rec.lock();
+        let ranges = [r.buf(BASE + 0x1000, 0x40), r.buf(BASE + 0x2000, 0x40), r.buf(BASE + 0x3000, 0x40)];
+        hazard_rules::read_debt_rules(&mut *rec, ranges, Some(vk::Image::from_raw(0x7a01)), Some(&count));
+    }
+
+    #[test]
+    fn live_a_write_through_an_address_no_range_names_is_waited_for_by_the_next_use_of_anything() {
+        use super::super::issue::barrier::hazard_rules;
+        let r = Rig::new(true);
+        let count = barriers_of(&r);
+        let mut rec = r.queue.rec.lock();
+        let ranges = [r.buf(BASE + 0x1000, 0x40), r.buf(BASE + 0x2000, 0x40), r.buf(BASE + 0x3000, 0x40)];
+        hazard_rules::write_debt_rules(&mut *rec, ranges, Some(vk::Image::from_raw(0x7a02)), Some(&count));
+    }
+
+    /// A CP write, fill and copy move the epoch (a descriptor resolve batched across one is stale); the CP barrier does not pay the
+    /// debts for a write through an address no range names (it makes the writes available to the transfer and the host only), so the
+    /// next use after the CP operation still starts with a global barrier.
+    #[test]
+    fn live_a_cp_operation_moves_the_epoch_and_leaves_the_debts_owed() {
+        let r = Rig::new(true);
+        let count = barriers_of(&r);
+        let mut rec = r.queue.rec.lock();
+        let (a, b, c) = (r.buf(BASE + 0x1000, 0x40), r.buf(BASE + 0x2000, 0x40), r.buf(BASE + 0x3000, 0x40));
+        rec.cmd();
+        let n0 = count();
+        let e = rec.write_epoch();
+        rec.cp_write(a, &[0; 16]).unwrap();
+        assert_eq!(rec.write_epoch(), e + 1, "a CP write");
+        rec.cp_fill(b, 0xAB).unwrap();
+        assert_eq!(rec.write_epoch(), e + 2, "a CP fill");
+        rec.cp_copy(a, c).unwrap();
+        assert_eq!(rec.write_epoch(), e + 3, "a CP copy");
+        assert_eq!(count(), n0, "no debt: no global barrier");
+        // The debt for a write through an address no range names survives a CP write.
+        rec.write_unbounded(true);
+        let e = rec.write_epoch();
+        rec.cp_write(a, &[1; 16]).unwrap();
+        assert_eq!(rec.write_epoch(), e + 1);
+        assert_eq!(count(), n0, "the CP write records the CP barrier, not a global one");
+        assert!(rec.would_barrier(b, Use::Read));
+        rec.buffer_use(b, Use::Read);
+        assert_eq!(count(), n0 + 1, "the next use pays the debt");
+        // A CP fill is a use of its destination: it pays a debt owed to it.
+        rec.write_unbounded(false);
+        rec.cp_fill(c, 7).unwrap();
+        assert_eq!(count(), n0 + 2);
+        rec.buffer_use(b, Use::Read);
+        assert_eq!(count(), n0 + 2, "paid once");
+    }
+
+    /// A new batch begins with one global barrier, which covers every debt the queue owed; the epoch never goes back.
+    #[test]
+    fn live_a_new_batch_settles_the_debts_and_the_epoch_keeps_counting() {
+        let r = Rig::new(true);
+        let a = r.buf(BASE + 0x1000, 0x40);
+        let v1 = r.spine.open_value(r.slot);
+        let e1 = {
+            let mut rec = r.queue.rec.lock();
+            rec.cmd();
+            rec.read_unbounded();
+            rec.write_unbounded(true);
+            assert!(rec.would_barrier(a, Use::Write));
+            rec.write_epoch()
+        };
+        r.spine.flush(r.slot).unwrap();
+        let v2 = r.spine.open_value(r.slot);
+        assert!(v2 > v1);
+        {
+            let mut rec = r.queue.rec.lock();
+            rec.cmd();
+            assert_eq!(rec.write_epoch(), e1, "nothing was written");
+            assert!(!rec.would_barrier(a, Use::Write) && !rec.would_barrier(a, Use::Read), "the new batch's first barrier covers both debts");
+            rec.buffer_use(a, Use::Write);
+            assert_eq!(rec.write_epoch(), e1 + 1);
+        }
+        r.spine.flush(r.slot).unwrap();
+        assert_eq!(ops_on(&r, r.slot, v2).iter().filter(|o| *o == "barrier_all").count(), 1, "only the batch's own first barrier: {:?}", ops_on(&r, r.slot, v2));
+        assert_eq!(ops_on(&r, r.slot, v1).iter().filter(|o| *o == "barrier_all").count(), 1);
+    }
+
+    /// Every use of an image tells the bindless key table the layout the use needs (Vulkan, "Image Layouts": the layout an access
+    /// needs), whether or not a barrier was recorded for it; a batch's end tells it the home layout of an image that goes home.
+    #[test]
+    fn live_an_image_use_tells_the_key_table_the_layout_it_needs() {
+        use super::super::issue::barrier::tests_seen;
+        use vk::ImageLayout as L;
+        let r = Rig::new(true);
+        let (color, ds) = (vk::ImageAspectFlags::COLOR, vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL);
+        // (use, aspect, layout the use needs, layouts told in all once the batch has ended: a layout that is not home goes home)
+        let cases = [
+            (Use::Read, color, L::SHADER_READ_ONLY_OPTIMAL, vec![L::SHADER_READ_ONLY_OPTIMAL, L::GENERAL]),
+            (Use::Write, color, L::GENERAL, vec![L::GENERAL]),
+            (Use::Indirect, color, L::GENERAL, vec![L::GENERAL]),
+            (Use::Color, color, L::COLOR_ATTACHMENT_OPTIMAL, vec![L::COLOR_ATTACHMENT_OPTIMAL, L::GENERAL]),
+            (Use::TransferSrc, color, L::TRANSFER_SRC_OPTIMAL, vec![L::TRANSFER_SRC_OPTIMAL, L::GENERAL]),
+            (Use::TransferDst, color, L::TRANSFER_DST_OPTIMAL, vec![L::TRANSFER_DST_OPTIMAL, L::GENERAL]),
+            (Use::Read, ds, L::DEPTH_STENCIL_READ_ONLY_OPTIMAL, vec![L::DEPTH_STENCIL_READ_ONLY_OPTIMAL]),
+            (Use::Depth { write: true }, ds, L::DEPTH_STENCIL_ATTACHMENT_OPTIMAL, vec![L::DEPTH_STENCIL_ATTACHMENT_OPTIMAL, L::DEPTH_STENCIL_READ_ONLY_OPTIMAL]),
+            (Use::Depth { write: false }, ds, L::DEPTH_STENCIL_READ_ONLY_OPTIMAL, vec![L::DEPTH_STENCIL_READ_ONLY_OPTIMAL]),
+            (Use::DepthSplit { depth_writes: false }, ds, L::DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL, vec![L::DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL, L::DEPTH_STENCIL_READ_ONLY_OPTIMAL]),
+            (Use::DepthSplit { depth_writes: true }, ds, L::DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL, vec![L::DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL, L::DEPTH_STENCIL_READ_ONLY_OPTIMAL]),
+        ];
+        let images: Vec<vk::Image> = (0..cases.len() as u64).map(|i| vk::Image::from_raw(0x7b00 + i)).collect();
+        {
+            let mut rec = r.queue.rec.lock();
+            for (&(u, aspect, need, _), &img) in cases.iter().zip(&images) {
+                rec.image_use(img, aspect, u);
+                assert_eq!(tests_seen::of(img), vec![need], "{u:?} on {aspect:?}");
+            }
+        }
+        r.spine.flush(r.slot).unwrap();
+        for (&(u, aspect, _, ref all), &img) in cases.iter().zip(&images) {
+            assert_eq!(&tests_seen::of(img), all, "{u:?} on {aspect:?} after the batch ended");
+        }
+    }
+
+    /// A use that needs no barrier (the image rests in the layout the use needs) is told too: the first use of a born image at its home
+    /// layout in a later batch.
+    #[test]
+    fn live_a_use_that_needs_no_barrier_tells_the_key_table_too() {
+        use super::super::issue::barrier::tests_seen;
+        let r = Rig::new(true);
+        let img = vk::Image::from_raw(0x7c01);
+        let color = vk::ImageAspectFlags::COLOR;
+        let v1 = r.spine.open_value(r.slot);
+        r.queue.rec.lock().image_use(img, color, Use::Write);
+        r.spine.flush(r.slot).unwrap();
+        let v2 = r.spine.open_value(r.slot);
+        r.queue.rec.lock().image_use(img, color, Use::Write);
+        r.spine.flush(r.slot).unwrap();
+        assert_eq!(tests_seen::of(img), vec![vk::ImageLayout::GENERAL, vk::ImageLayout::GENERAL]);
+        let n = |ops: &[String]| ops.iter().filter(|o| *o == "image_barrier").count();
+        assert_eq!((n(&ops_on(&r, r.slot, v1)), n(&ops_on(&r, r.slot, v2))), (1, 0), "UNDEFINED to GENERAL once, then nothing: {:?}", ops_on(&r, r.slot, v2));
+    }
+
+    /// The carry that declares a command's earlier images again in the new batch tells the key table the layout they are put in, after the
+    /// closed batch told it their home.
+    #[test]
+    fn live_a_carry_tells_the_key_table_each_layout_in_the_order_recorded() {
+        use super::super::issue::barrier::tests_seen;
+        use vk::ImageLayout as L;
+        let r = Rig::new(true);
+        let (slot2, mut rec2) = second_queue(&r);
+        let (a, b) = (vk::Image::from_raw(0x7d01), vk::Image::from_raw(0x7d02));
+        let color = vk::ImageAspectFlags::COLOR;
+        r.queue.rec.lock().image_use(b, color, Use::Write);
+        rec2.image_use(a, color, Use::Color);
+        rec2.image_use(b, color, Use::Read); // waits for the gfx batch: closes the batch that holds a, which declares a again
+        assert_eq!(tests_seen::of(a), vec![L::COLOR_ATTACHMENT_OPTIMAL, L::GENERAL, L::COLOR_ATTACHMENT_OPTIMAL]);
+        assert_eq!(tests_seen::of(b), vec![L::GENERAL, L::SHADER_READ_ONLY_OPTIMAL]);
+        rec2.cmd();
+        r.spine.flush(slot2).unwrap();
+        r.spine.flush(r.slot).unwrap();
+        r.spine.flush(slot2).unwrap();
+        assert_eq!(tests_seen::of(a).last(), Some(&L::GENERAL), "home at the end");
+    }
+
+    /// The layouts a list of steps leaves its images in are told in the order of the list (the moves before a command through a descriptor
+    /// a shader wrote, a batch's return home).
+    #[test]
+    fn live_the_steps_of_a_move_tell_the_key_table_where_each_image_went() {
+        use super::super::issue::barrier::tests_seen;
+        use vk::ImageLayout as L;
+        let color = vk::ImageAspectFlags::COLOR;
+        let (a, b) = (vk::Image::from_raw(0x7e01), vk::Image::from_raw(0x7e02));
+        note_steps(&[]);
+        note_steps(&[
+            (a, color, ImgStep { old: L::COLOR_ATTACHMENT_OPTIMAL, new: L::GENERAL, after_write: true }),
+            (b, color, ImgStep { old: L::SHADER_READ_ONLY_OPTIMAL, new: L::GENERAL, after_write: true }),
+            (a, color, ImgStep { old: L::GENERAL, new: L::SHADER_READ_ONLY_OPTIMAL, after_write: false }),
+        ]);
+        assert_eq!(tests_seen::of(a), vec![L::GENERAL, L::SHADER_READ_ONLY_OPTIMAL]);
+        assert_eq!(tests_seen::of(b), vec![L::GENERAL]);
     }
 
     #[test]
@@ -5341,6 +5672,111 @@ mod tests {
         assert!(r.arena.words.covers(BASE + 0x2000, 0x40), "the publish reached the word book");
     }
 
+    /// A store that records every call it receives that `LockedImages` is to forward (the trait defaults would answer these without a record).
+    #[derive(Default)]
+    struct RecStore {
+        log: Arc<Mutex<Vec<String>>>,
+        /// What `texture_pre_draw_copy` answers: a refusal name, or a surface of the T#'s first dword.
+        refuse: Option<&'static str>,
+    }
+
+    impl ImageStore for RecStore {
+        fn texture(&mut self, _io: &mut Io<'_>, _t: &[u32; 8], _w: bool) -> Result<Surface, &'static str> {
+            Err("image_unresolved")
+        }
+        fn color_target(&mut self, _io: &mut Io<'_>, _r: &Regs, _s: u32) -> Result<Surface, &'static str> {
+            Err("image_unresolved")
+        }
+        fn depth_target(&mut self, _io: &mut Io<'_>, _r: &Regs) -> Result<Surface, &'static str> {
+            Err("image_unresolved")
+        }
+        fn sampler(&mut self, _s: &[u32; 4]) -> Result<vk::Sampler, &'static str> {
+            Err("sampler_unresolved")
+        }
+        fn written(&self, _base: u64) -> Option<Surface> {
+            None
+        }
+        fn texture_pre_draw_copy(&mut self, _io: &mut Io<'_>, t: &[u32; 8], uses: ImageUses) -> Result<Surface, &'static str> {
+            self.log.lock().push(format!("pre_draw_copy {:#x} {uses:?}", t[0]));
+            match self.refuse {
+                Some(n) => Err(n),
+                None => Ok(Surface { base: u64::from(t[0]), image: vk::Image::null(), view: vk::ImageView::null(), format: vk::Format::UNDEFINED, extent: vk::Extent3D::default(), aspect: vk::ImageAspectFlags::COLOR, image_aspect: vk::ImageAspectFlags::COLOR }),
+            }
+        }
+        fn mark_written_cover(&mut self, base: u64, lo: u32, hi: u32, layers: (u32, u32), must: super::super::images::Must) {
+            self.log.lock().push(format!("cover {base:#x} {lo} {hi} {layers:?} {must:?}"));
+        }
+        fn mark_written_levels(&mut self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) {
+            self.log.lock().push(format!("levels {base:#x} {lo} {hi} {layers:?}"));
+        }
+        fn census_names(&self) -> Vec<(&'static str, u64)> {
+            self.log.lock().push("census_names".to_string());
+            vec![("noted_t_uses", 3), ("noted_t_resource_level_0", 1)]
+        }
+        fn note_float_module(&mut self, handle: u64) {
+            self.log.lock().push(format!("float_module {handle:#x}"));
+        }
+        fn log_read(&self, base: u64, line: &dyn Fn() -> String) {
+            self.log.lock().push(format!("log_read {base:#x} {}", line()));
+        }
+    }
+
+    fn rec_locked(refuse: Option<&'static str>) -> (LockedImages, Arc<Mutex<Vec<String>>>, Rig) {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let r = Rig::with_images(true, Box::new(RecStore { log: log.clone(), refuse }));
+        let locked = LockedImages::new(r.queue.shared.clone(), 0);
+        (locked, log, r)
+    }
+
+    #[test]
+    fn live_locked_images_forward_the_write_cover_unchanged_for_every_form() {
+        use super::super::images::Must;
+        let (mut a, log, _r) = rec_locked(None);
+        let forms = [Must::Nothing, Must::Whole, Must::Rect { rect: (1, 2, 30, 40), extent: (64, 64) }, Must::Rect { rect: (0, 0, 64, 64), extent: (64, 64) }];
+        for (i, must) in forms.into_iter().enumerate() {
+            a.mark_written_cover(BASE + 0x100 * i as u64, 2, 3, (1, 4), must);
+        }
+        let got = log.lock().clone();
+        assert_eq!(got.len(), 4, "one record per call and no whole-surface call beside it: {got:?}");
+        assert_eq!(got[0], format!("cover {:#x} 2 3 (1, 4) Nothing", BASE));
+        assert_eq!(got[1], format!("cover {:#x} 2 3 (1, 4) Whole", BASE + 0x100));
+        assert_eq!(got[2], format!("cover {:#x} 2 3 (1, 4) Rect {{ rect: (1, 2, 30, 40), extent: (64, 64) }}", BASE + 0x200));
+        assert_eq!(got[3], format!("cover {:#x} 2 3 (1, 4) Rect {{ rect: (0, 0, 64, 64), extent: (64, 64) }}", BASE + 0x300));
+        // Must change nothing: the levels-only form still reaches the store as the levels call it always was.
+        a.mark_written_levels(BASE, 0, 0, (0, 1));
+        assert_eq!(log.lock().last().unwrap(), &format!("levels {BASE:#x} 0 0 (0, 1)"));
+    }
+
+    #[test]
+    fn live_locked_images_forward_the_pre_draw_copy_the_census_the_float_module_and_the_read_log() {
+        let (mut a, log, _r) = rec_locked(None);
+        let arena = super::super::issue::seam::fakes::OneRun { base: 0x1000, bytes: vec![0; 16], save_holes: Vec::new() };
+        let (mut rec, mut holes) = (super::super::issue::seam::fakes::NoteRecorder::default(), super::super::issue::seam::fakes::HoleList::default());
+        let mut io = Io { arena: &arena, rec: &mut rec, holes: &mut holes };
+        let s = a.texture_pre_draw_copy(&mut io, &[0x40, 0, 0, 0, 0, 0, 0, 0], ImageUses::default()).expect("the store's surface comes back");
+        assert_eq!(s.base, 0x40);
+        assert_eq!(a.census_names(), vec![("noted_t_uses", 3), ("noted_t_resource_level_0", 1)]);
+        a.note_float_module(0xabc);
+        a.log_read(0x77, &|| "fields".to_string());
+        let got = log.lock().clone();
+        assert_eq!(got.len(), 4, "{got:?}");
+        assert!(got[0].starts_with("pre_draw_copy 0x40 "), "{got:?}");
+        assert_eq!(got[1], "census_names");
+        assert_eq!(got[2], "float_module 0xabc");
+        assert_eq!(got[3], "log_read 0x77 fields");
+        a.release();
+    }
+
+    #[test]
+    fn live_locked_images_pass_the_stores_pre_draw_copy_refusal_through_by_name() {
+        let (mut a, log, _r) = rec_locked(Some("image_unresolved"));
+        let arena = super::super::issue::seam::fakes::OneRun { base: 0x1000, bytes: vec![0; 16], save_holes: Vec::new() };
+        let (mut rec, mut holes) = (super::super::issue::seam::fakes::NoteRecorder::default(), super::super::issue::seam::fakes::HoleList::default());
+        let mut io = Io { arena: &arena, rec: &mut rec, holes: &mut holes };
+        assert_eq!(a.texture_pre_draw_copy(&mut io, &[0x50, 0, 0, 0, 0, 0, 0, 0], ImageUses::default()), Err("image_unresolved"));
+        assert_eq!(log.lock().len(), 1, "the store was asked once");
+    }
+
     #[test]
     fn live_a_calls_notes_reach_the_book_and_the_word_book_together_and_its_ring_entry_names_the_command() {
         let r = Rig::new(true);
@@ -5542,6 +5978,150 @@ mod tests {
         assert!(Arena::device_runs(&bare).is_none());
     }
 
+    // ---- the game's side of the Host seam (piece rhost)
+
+    /// The five save facts of a LiveArena are its host's answers: over a host built from a save's frame-start lists it answers them exactly as the
+    /// saved arena's tables do (`issue::arena::save_hole_of`, `save_hole_besides_of`, `gpu_hole_bases_of` with `first_at_or_above`,
+    /// `non_resident_of`), for every form of hole; the arena adds nothing of its own.
+    #[test]
+    fn live_a_live_arena_over_a_replay_host_answers_the_saves_facts_as_the_saved_arenas_tables_do() {
+        use super::super::issue::arena::{block_kind, first_at_or_above, gpu_hole_bases_of, non_resident_of, save_hole_besides_of, save_hole_of};
+        use super::super::lr::host::{ReplayHost, testing};
+        let (save, dir) = testing::save_with("lrrhost-arena", &format!("{}nonres.0.0=9000 a000\nnonres.0.1=1000 2000\n", testing::HOLE_LINES), true);
+        let holes = save.meta.holes[0].clone();
+        let spans = vec![(0x1000u64, 0x2000u64), (0x9000, 0xa000)];
+        let bases = gpu_hole_bases_of(&holes);
+        let r0 = Rig::new(true);
+        let host: Arc<dyn Host> = Arc::new(ReplayHost::over(Arc::new(SparseHost::new()), save.clone(), 0).unwrap());
+        let arena = LiveArena::new(host, Arc::new(OneWindow), r0.spine.clone());
+        let mut probes: Vec<u64> = vec![0, 1, 0x1000, 0x1fff, 0x2000, 0x8fff, 0x9000, 0x9fff, 0xa000, u64::MAX - 8];
+        for (_, a) in &holes {
+            for d in [0u64, 1, 0xfff, 0x1000, 0xffff, 0x1_0000] {
+                probes.push(a.saturating_add(d));
+                probes.push(a.saturating_sub(d));
+            }
+        }
+        probes.sort_unstable();
+        probes.dedup();
+        for a in probes {
+            for len in [1u64, 4, 0x1000, 0x1_0000, 0x10_0000] {
+                let r = GuestRange { base: a, len };
+                assert_eq!(Arena::save_hole(&arena, r), save_hole_of(&holes, r), "save_hole {a:#x}+{len:#x}");
+                assert_eq!(Arena::non_resident(&arena, r), non_resident_of(&spans, r), "non_resident {a:#x}+{len:#x}");
+                for kind in ["cpu_rewrote_between_reads", "target_dcc", "no_such_kind"] {
+                    assert_eq!(Arena::save_hole_besides(&arena, r, kind), save_hole_besides_of(&holes, r, kind), "besides {kind} {a:#x}+{len:#x}");
+                }
+            }
+            let at = holes.iter().find(|(n, b)| !block_kind(n) && *b == a).map(|(n, _)| n.as_str());
+            assert_eq!(Arena::save_hole_at(&arena, a), at, "save_hole_at {a:#x}");
+            assert_eq!(Arena::gpu_image_from(&arena, a), first_at_or_above(&bases, a), "gpu_image_from {a:#x}");
+        }
+        // By hand: a GPU-image base, a block kind, a page kind, the PRT span; and the arena still has no `synced` set (the facts stay the frame's).
+        assert_eq!(Arena::save_hole(&arena, GuestRange { base: 0x6100_0000, len: 4 }), Some("target_depth"));
+        assert_eq!(Arena::save_hole(&arena, GuestRange { base: 0x2000_0100, len: 4 }), Some("cpu_write_during_frame"));
+        assert_eq!(Arena::save_hole(&arena, GuestRange { base: 0x144a_906ff0, len: 4 }), Some("cpu_rewrote_between_reads"));
+        assert_eq!(Arena::gpu_image_from(&arena, 0x6100_0001), Some(0x6200_0000));
+        assert!(Arena::non_resident(&arena, GuestRange { base: 0x1800, len: 8 }) && !Arena::non_resident(&arena, GuestRange { base: 0x2000, len: 8 }));
+        Arena::note_synced(&arena, 0x6100_0000);
+        assert_eq!(Arena::save_hole_at(&arena, 0x6100_0000), Some("target_depth"));
+        drop((arena, save));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Must change nothing: over the game's host (`LiveHost`) or a plain host a LiveArena answers none and false to all five, whatever the range, as
+    /// it did when it returned None itself; its other answers are the same too.
+    #[test]
+    fn live_a_live_arena_over_the_games_host_answers_none_and_false_to_the_five_facts() {
+        let r0 = Rig::new(true);
+        let over_game: LiveArena = LiveArena::new(Arc::new(LiveHost::new()), Arc::new(OneWindow), r0.spine.clone());
+        let over_plain: LiveArena = LiveArena::new(r0.host.clone(), Arc::new(OneWindow), r0.spine.clone());
+        for arena in [&over_game, &over_plain, &*r0.arena] {
+            for a in [0u64, 0x1000, BASE, BASE + 0x9000, 0x6100_0000, u64::MAX - 8] {
+                for len in [0u64, 1, 0x1_0000, u64::MAX] {
+                    let r = GuestRange { base: a, len };
+                    assert_eq!(Arena::save_hole(arena, r), None);
+                    assert_eq!(Arena::save_hole_besides(arena, r, "target_dcc"), None);
+                    assert!(!Arena::non_resident(arena, r));
+                }
+                assert_eq!((Arena::save_hole_at(arena, a), Arena::gpu_image_from(arena, a)), (None, None));
+            }
+        }
+        // Another answer of the arena is not touched: the range check and the write table still answer from the host and the book.
+        assert!(!Arena::gpu_written(&*r0.arena, GuestRange { base: BASE, len: 4 }));
+        assert!(Arena::locate(&*r0.arena, GuestRange { base: BASE, len: 4 }).is_ok());
+    }
+
+    /// The host a worker's reader and the arena use: the installed one, or the process's own when none is installed.
+    #[test]
+    fn live_the_installed_host_is_the_one_asked_and_none_installed_is_the_games() {
+        use super::super::lr::host::{ReplayHost, testing};
+        // (The process-wide slot is not touched: `host()` reads it through this one function.)
+        let game = host_or_live(None);
+        assert!(!game.valid(0, 1) && game.valid(crate::mem::GUEST_BASE, 1), "LiveHost's own range");
+        assert_eq!((game.save_hole(GuestRange { base: 0x6100_0000, len: 4 }), game.gpu_image_from(0)), (None, None));
+        let (save, dir) = testing::save_with("lrrhost-installed", testing::HOLE_LINES, true);
+        let installed: Arc<dyn Host> = Arc::new(ReplayHost::over(Arc::new(SparseHost::new()), save.clone(), 0).unwrap());
+        let got = host_or_live(Some(&installed));
+        assert!(Arc::ptr_eq(&got, &installed));
+        assert_eq!(got.gpu_image_from(0), Some(0x6000_0000));
+        assert!(got.valid(0, 1), "the installed host's own range");
+        drop((got, installed, save));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn seed_with(base: &RegSeed) -> RegSeed {
+        let mut s = base.clone();
+        s.ctx[3] = 0xC0DE;
+        s.sh[2] = 0x5151;
+        s.uc[1] = 0xABCD;
+        s.index_base = 0x4_0001_0000;
+        s.index_count = 36;
+        s.num_instances = 5;
+        s.draw_indirect_base = 0x4_0002_0000;
+        s.dispatch_indirect_base = 0x4_0003_0000;
+        s
+    }
+
+    /// A start seed reaches the reader of its own queue once and every field of it is the reader's state; no seed, or one for another queue,
+    /// leaves the reader as `Reader::new` made it (the boot path).
+    #[test]
+    fn live_a_start_seed_reaches_the_reader_of_its_queue_and_none_set_changes_nothing() {
+        let fresh = |queue: u32| Reader::new("seed-test", queue, queue != crate::gpu::GFX, Arc::new(SparseHost::new()), Default::default());
+        let plain = fresh(crate::gpu::GFX).state();
+        let want = seed_with(&plain);
+        assert_ne!(want, plain);
+        // None set (the game): nothing changes, whichever the queue.
+        let mut a = fresh(crate::gpu::GFX);
+        assert!(!seed_from(None, &mut a, crate::gpu::GFX));
+        assert_eq!(a.state(), plain);
+        // A set that has no entry for this queue: nothing changes.
+        let seeds = vec![(1u32, want.clone())];
+        let mut b = fresh(crate::gpu::GFX);
+        assert!(!seed_from(Some(&seeds), &mut b, crate::gpu::GFX));
+        assert_eq!(b.state(), plain);
+        // The entry of the reader's queue, and only that queue's, is applied.
+        let mut c = fresh(1);
+        let other = fresh(1).state();
+        assert!(seed_from(Some(&seeds), &mut c, 1));
+        assert_eq!(c.state(), want);
+        assert_ne!(c.state(), other);
+        assert_eq!(c.reg(super::super::regs::Space::Ctx, 3), 0xC0DE);
+        // An empty set is no seed.
+        let mut d = fresh(1);
+        assert!(!seed_from(Some(&[]), &mut d, 1));
+        assert_eq!(d.state(), other);
+        // Through the process-wide slot the workers read (set once, before a worker starts): the first set stays, a second is refused.
+        assert!(START_SEEDS.get().is_none(), "no other test sets the slot");
+        assert!(set_start_seeds(seeds.clone()));
+        assert!(!set_start_seeds(vec![(crate::gpu::GFX, plain.clone())]));
+        let mut e = fresh(1);
+        assert!(seed_start(&mut e, 1));
+        assert_eq!(e.state(), want);
+        let mut f = fresh(2);
+        assert!(!seed_start(&mut f, 2));
+        assert_eq!(f.state(), fresh(2).state());
+    }
+
     fn fake_rings(n: usize) -> (Arc<LiveRings>, Vec<Arc<Mutex<Vec<u8>>>>) {
         use super::super::live_ring::{RingMem, tests_support::FakeRing};
         let rings: Vec<FakeRing> = (0..n as u64).map(|i| FakeRing::new(0x100_0000 * (i + 1))).collect();
@@ -5607,5 +6187,155 @@ mod tests {
         let line = stop_line(0x909970, BASE + 0x1000, 0x1008, &w, &r.queue.shared.ring.lock(), 12);
         assert!(line.contains("root q4294967295 #16516 program none desc_gpu_resolver_no_ring (after 0 steps) cause target_msaa_extent chain "), "{line}");
         assert!(!line.contains("root unknown"), "{line}");
+    }
+
+    // ---- the CP write rules: dword alignment (cp_unaligned), the copy length and overlap refusals, and the 64 KiB update pieces ----
+
+    /// A [`LogOps`] whose buffer update goes through [`update_pieces`], as the device's does: one logged call per piece the device is given.
+    struct PieceOps(LogOps);
+
+    impl CmdOps for PieceOps {
+        fn barrier_all(&self, cb: vk::CommandBuffer) {
+            self.0.barrier_all(cb)
+        }
+        fn barrier_cp(&self, cb: vk::CommandBuffer) {
+            self.0.barrier_cp(cb)
+        }
+        fn image_barrier(&self, cb: vk::CommandBuffer, i: vk::Image, a: vk::ImageAspectFlags, s: ImgStep) {
+            self.0.image_barrier(cb, i, a, s)
+        }
+        fn update_buffer(&self, cb: vk::CommandBuffer, b: vk::Buffer, offset: u64, data: &[u8]) {
+            update_pieces(offset, data, |at, piece| self.0.update_buffer(cb, b, at, piece));
+        }
+        fn copy_buffer(&self, cb: vk::CommandBuffer, s: vk::Buffer, d: vk::Buffer, so: u64, d_off: u64, n: u64) {
+            self.0.copy_buffer(cb, s, d, so, d_off, n)
+        }
+        fn fill_buffer(&self, cb: vk::CommandBuffer, b: vk::Buffer, offset: u64, size: u64, v: u32) {
+            self.0.fill_buffer(cb, b, offset, size, v)
+        }
+    }
+
+    /// A recorder of its own on the rig's spine whose buffer updates are cut into pieces, and the log lines it adds, read with `lines_since`.
+    fn piece_recorder(r: &Rig) -> SpineRecorder {
+        let slot = r.spine.attach(9, "pcb").unwrap();
+        SpineRecorder::new(r.spine.clone(), slot, r.arena.clone(), Box::new(PieceOps(LogOps(r.log.clone(), r.fake.clone()))), r.leaf.clone())
+    }
+
+    /// The recorded device calls of one kind ("update", "copy", "fill") since the log had `from` lines.
+    fn lines_since(r: &Rig, from: usize, kind: &str) -> Vec<String> {
+        r.log.lock().iter().skip(from).map(|(_, w)| w.clone()).filter(|w| w.starts_with(kind)).collect()
+    }
+
+    #[test]
+    fn live_cp_write_not_on_a_dword_names_cp_unaligned_and_records_nothing() {
+        let r = Rig::new(true);
+        let a = BASE + 0x1000;
+        let before = r.log.lock().len();
+        let mut rec = r.queue.rec.lock();
+        // vkCmdUpdateBuffer: "dstOffset must be a multiple of 4": the window offset is a + 2 - BASE.
+        assert_eq!(rec.cp_write(r.buf(a + 2, 4), &[1]), Err("cp_unaligned"));
+        // "dataSize must be a multiple of 4": the range is 6 bytes, the words are 4 bytes.
+        assert_eq!(rec.cp_write(r.buf(a, 6), &[1]), Err("cp_unaligned"));
+        // The range is not the words' size (8 bytes for two words, 4 for one) although both are dword multiples.
+        assert_eq!(rec.cp_write(r.buf(a, 4), &[1, 2]), Err("cp_unaligned"));
+        assert_eq!(rec.cp_write(r.buf(a, 8), &[1]), Err("cp_unaligned"));
+        assert_eq!(rec.cp_write(r.buf(a + 1, 8), &[1, 2]), Err("cp_unaligned"));
+        drop(rec);
+        assert_eq!(r.log.lock().len(), before, "a refused write recorded no barrier and no update");
+    }
+
+    #[test]
+    fn live_cp_write_on_a_dword_records_one_update_and_no_words_records_nothing() {
+        let r = Rig::new(true);
+        let a = BASE + 0x1000;
+        let before = r.log.lock().len();
+        // Must change nothing: an aligned 16-byte write is one update of 16 bytes at its own offset.
+        r.queue.rec.lock().cp_write(r.buf(a, 16), &[1, 2, 3, 4]).unwrap();
+        assert_eq!(lines_since(&r, before, "update"), vec![format!("update {:#x} 16", a - BASE)]);
+        // No words: Ok and not a call, whatever the range.
+        let before = r.log.lock().len();
+        r.queue.rec.lock().cp_write(r.buf(a + 2, 6), &[]).unwrap();
+        assert!(lines_since(&r, before, "update").is_empty());
+    }
+
+    #[test]
+    fn live_cp_write_over_64_kib_goes_in_64_kib_update_pieces() {
+        let r = Rig::new(true);
+        let a = BASE + 0x1000;
+        let mut rec = piece_recorder(&r);
+        // vkCmdUpdateBuffer: "dataSize must be less than or equal to 65536": 70000 bytes are 65536 + 4464, the second at 65536 further on.
+        let before = r.log.lock().len();
+        rec.cp_write(r.buf(a, 70000), &vec![0xA5A5_A5A5u32; 17500]).unwrap();
+        assert_eq!(lines_since(&r, before, "update"), vec![format!("update {:#x} 65536", a - BASE), format!("update {:#x} 4464", a - BASE + 65536)]);
+        // Exactly 64 KiB is one piece, 64 KiB + 4 bytes is two, 16 bytes is one.
+        let before = r.log.lock().len();
+        rec.cp_write(r.buf(a, 65536), &vec![1u32; 16384]).unwrap();
+        assert_eq!(lines_since(&r, before, "update"), vec![format!("update {:#x} 65536", a - BASE)]);
+        let before = r.log.lock().len();
+        rec.cp_write(r.buf(a, 65540), &vec![1u32; 16385]).unwrap();
+        assert_eq!(lines_since(&r, before, "update"), vec![format!("update {:#x} 65536", a - BASE), format!("update {:#x} 4", a - BASE + 65536)]);
+        let before = r.log.lock().len();
+        rec.cp_write(r.buf(a, 16), &[1, 2, 3, 4]).unwrap();
+        assert_eq!(lines_since(&r, before, "update"), vec![format!("update {:#x} 16", a - BASE)]);
+    }
+
+    #[test]
+    fn update_pieces_cuts_at_64_kib_at_each_pieces_own_offset() {
+        let data = vec![7u8; 65536 * 2 + 8];
+        let mut got = Vec::new();
+        update_pieces(0x40, &data, |at, piece| got.push((at, piece.len())));
+        assert_eq!(got, vec![(0x40, 65536), (0x40 + 65536, 65536), (0x40 + 2 * 65536, 8)]);
+        let mut none = 0;
+        update_pieces(0x40, &[], |_, _| none += 1);
+        assert_eq!(none, 0, "no data, no call");
+    }
+
+    #[test]
+    fn live_cp_copy_not_on_a_dword_names_cp_unaligned_and_records_nothing() {
+        let r = Rig::new(true);
+        let a = BASE + 0x1000;
+        let before = r.log.lock().len();
+        let mut rec = r.queue.rec.lock();
+        assert_eq!(rec.cp_copy(r.buf(a + 2, 0x40), r.buf(a + 0x2000, 0x40)), Err("cp_unaligned"), "source offset 2");
+        assert_eq!(rec.cp_copy(r.buf(a, 0x40), r.buf(a + 0x2002, 0x40)), Err("cp_unaligned"), "destination offset 2");
+        assert_eq!(rec.cp_copy(r.buf(a, 6), r.buf(a + 0x2000, 6)), Err("cp_unaligned"), "length 6");
+        drop(rec);
+        assert_eq!(r.log.lock().len(), before);
+    }
+
+    #[test]
+    fn live_cp_copy_length_and_overlap_are_refused_by_name_and_a_clean_copy_records_one_call() {
+        let r = Rig::new(true);
+        let a = BASE + 0x1000;
+        let before = r.log.lock().len();
+        let mut rec = r.queue.rec.lock();
+        assert_eq!(rec.cp_copy(r.buf(a, 0x40), r.buf(a + 0x2000, 0x20)), Err("cp_copy_length"), "lengths differ");
+        assert_eq!(rec.cp_copy(BufRef { buffer: vk::Buffer::from_raw(WIN), offset: a - BASE, len: 0 }, BufRef { buffer: vk::Buffer::from_raw(WIN), offset: a + 0x2000 - BASE, len: 0 }), Err("cp_copy_length"), "length 0");
+        // Two ranges of one memory that share a byte (a copy within one buffer is a region overlap).
+        assert_eq!(rec.cp_copy(r.buf(a, 0x40), r.buf(a + 0x20, 0x40)), Err("cp_copy_overlap"), "overlapping");
+        assert_eq!(rec.cp_copy(r.buf(a, 0x40), r.buf(a, 0x40)), Err("cp_copy_overlap"), "the same range");
+        assert!(lines_since(&r, before, "copy").is_empty(), "every refusal recorded nothing");
+        // Must change nothing: touching ranges (the source ends where the destination begins) are not an overlap, and copy as one call.
+        rec.cp_copy(r.buf(a, 0x40), r.buf(a + 0x40, 0x40)).unwrap();
+        drop(rec);
+        assert_eq!(lines_since(&r, before, "copy"), vec![format!("copy {:#x} {:#x} 64", a - BASE, a + 0x40 - BASE)]);
+    }
+
+    #[test]
+    fn live_cp_fill_not_on_a_dword_names_cp_unaligned_and_a_dword_fill_records_one_call() {
+        let r = Rig::new(true);
+        let a = BASE + 0x1000;
+        let before = r.log.lock().len();
+        let mut rec = r.queue.rec.lock();
+        // vkCmdFillBuffer: "dstOffset must be a multiple of 4", "size must be a multiple of 4".
+        assert_eq!(rec.cp_fill(r.buf(a + 2, 8), 1), Err("cp_unaligned"), "offset 2");
+        assert_eq!(rec.cp_fill(r.buf(a, 6), 1), Err("cp_unaligned"), "length 6");
+        assert!(lines_since(&r, before, "fill").is_empty());
+        // Length 0 is Ok and not a call; an aligned fill is one call with its value.
+        rec.cp_fill(BufRef { buffer: vk::Buffer::from_raw(WIN), offset: a + 2 - BASE, len: 0 }, 1).unwrap();
+        assert!(lines_since(&r, before, "fill").is_empty());
+        rec.cp_fill(r.buf(a + 0x100, 0x40), 0xAB).unwrap();
+        drop(rec);
+        assert_eq!(lines_since(&r, before, "fill"), vec![format!("fill {:#x} 64 0xab", a + 0x100 - BASE)]);
     }
 }

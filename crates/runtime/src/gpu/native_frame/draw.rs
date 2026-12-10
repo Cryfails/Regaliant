@@ -5175,6 +5175,8 @@ const STAND_IN_EXTENT_MAX: u64 = 1 << 27;
 /// the draw by it.
 fn global_extent_stand_in(pair: &mut StagePair, cx: &mut Ctx<'_>, run_all: bool) {
     let mut found: Vec<u64> = Vec::new();
+    // The buffers of the draw bound by an arena run (the census row `buffer_unbounded_arena_run`).
+    let mut arena_runs = 0u32;
     // The longest range from the base the arena places in one buffer (a range grows by dwords; the run is contiguous).
     // `cap` ends it early (a pointer read by address stops where the memory stops being the arena's).
     let run_at = |cx: &Ctx<'_>, base: u64, cap: u64| {
@@ -5207,8 +5209,12 @@ fn global_extent_stand_in(pair: &mut StagePair, cx: &mut Ctx<'_>, run_all: bool)
                         if let Some(n) = io.proven_reach(i, v) {
                             runs.push((i, n));
                         } else if ring && io.names_unchecked(i) {
-                            runs.push((i, run_at(cx, v.base, u64::MAX) * 4));
+                            // The run stops where the memory stops being the arena's (a GPU image's base, `unbounded_cap`), as a dispatch's does for a
+                            // V# and a pointer alike (`compute.rs`, the arena run of a buffer no proof bounds): one binary search for each such V#.
+                            let cap = super::compute::unbounded_cap(cx.io.arena, &*cx.images, v.base);
+                            runs.push((i, run_at(cx, v.base, cap) * 4));
                             ring_bound = true;
+                            arena_runs += 1;
                         }
                     }
                 }
@@ -5227,6 +5233,7 @@ fn global_extent_stand_in(pair: &mut StagePair, cx: &mut Ctx<'_>, run_all: bool)
             let lo = run_at(cx, *base, cap);
             if by_address {
                 io.ring_bound = true;
+                arena_runs += 1;
             }
             if lo > 0 {
                 *extent = Some(lo * 4);
@@ -5239,6 +5246,9 @@ fn global_extent_stand_in(pair: &mut StagePair, cx: &mut Ctx<'_>, run_all: bool)
                 *extent = Some(0);
             }
         }
+    }
+    if arena_runs > 0 {
+        cx.images.note_arena_runs(arena_runs);
     }
     for base in found {
         cx.unrun.taint_note("stand_in:global_extent_to_run_end", base, &[]);

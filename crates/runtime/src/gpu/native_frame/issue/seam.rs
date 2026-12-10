@@ -1111,11 +1111,6 @@ pub trait ImageStore {
         let _ = (io, tsharp, uses);
         Err("image_unresolved")
     }
-    /// `--run-all`: the sampler of a compare binding (a depth-compare sample), from the S# words. The default refuses.
-    fn sampler_compare_stand_in(&mut self, ssharp: &[u32; 4]) -> Result<vk::Sampler, &'static str> {
-        let _ = ssharp;
-        Err("sampler_unresolved")
-    }
     /// Colour target `slot` (0 to 7) from the CB registers.
     fn color_target(&mut self, io: &mut Io<'_>, regs: &Regs, slot: u32) -> Result<Surface, &'static str>;
     /// The depth (and stencil) target from the DB registers.

@@ -2707,4 +2707,6 @@ mod seam_consumer {
         assert_eq!(mip_block_row(&words, &views, binding, &mut |_, _| Ok(Slot { binding: binding + 1, index: 1 })), Err(crate::gpu::native_frame::bindless::BINDING_DIFFERS));
         assert_eq!(mip_block_row(&words, &views, binding, &mut |_, _| Err("array_full")), Err("array_full"));
     }
+
+    mod compare_dispatch;
 }

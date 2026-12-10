@@ -1013,15 +1013,6 @@ impl ImageStore for NativeImages {
         std::mem::take(&mut self.stand.notes)
     }
 
-    fn sampler_compare_stand_in(&mut self, ssharp: &[u32; 4]) -> Result<vk::Sampler, &'static str> {
-        if !self.stand.on {
-            return Err("sampler_unresolved");
-        }
-        let smp = self.sampler_cmp(ssharp, true)?;
-        self.stand_note("compare_sampler_bound", 0, "compare_sampler");
-        Ok(smp)
-    }
-
     fn texture_copy(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], uses: ImageUses) -> Result<Surface, &'static str> {
         self.copy_for_target_read(io, tsharp, uses)
     }

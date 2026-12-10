@@ -5,7 +5,7 @@ use super::draw::refusal;
 use super::guest::{Addr, Guest, Why};
 use crate::gpu::desc::Vsharp;
 use rdna::analysis::{BackingReach, Plan, Prov, Ptr, ResKind, Resource};
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 
 pub(super) const GUEST_END: u64 = 1 << 48;
@@ -34,26 +34,33 @@ pub(super) fn vector_access(res: &Resource) -> Option<(u32, u32)> {
     res.proven_extent.map(|end| (end, res.proven_index))
 }
 
-/// Active scalar bindings of one stage or dispatch. A slot is identified
-/// by the descriptor's full SH provenance in this command, including both
-/// pointer halves. A registration or equal numerical address is insufficient.
+/// A typed view from the current command's shader bindings. The resource
+/// slot identifies the declaration within that stage or dispatch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RecordedBuffer {
+    slot: usize,
+    range: GuestRange,
+}
+
+impl RecordedBuffer {
+    pub(super) fn remaining(self, base: u64) -> Option<u64> {
+        self.range.len.checked_sub(base.checked_sub(self.range.base)?)
+    }
+}
+
+/// Resolve a pointer from its source slot, then identify its target from
+/// the command's independent V# declarations. The index is local to the
+/// command, so rebinds and submission changes cannot reuse an old view.
 pub(super) struct RecordedBindings<'a> {
-    scalar: HashMap<&'a [Prov; 4], (usize, Result<GuestRange, Why>)>,
-    pointers: RefCell<HashMap<(usize, u32), Result<Addr, Why>>>,
+    plan: &'a Plan,
+    sources: RefCell<HashMap<&'a [Prov; 4], Result<GuestRange, Why>>>,
+    pointers: RefCell<HashMap<(&'a [Prov; 4], u32), Result<Addr, Why>>>,
+    targets: OnceCell<Vec<(RecordedBuffer, u64)>>,
 }
 
 impl<'a> RecordedBindings<'a> {
-    pub(super) fn new(plan: &'a Plan, guest: &Guest<'_>, user: &[u32], code_base: u64) -> Self {
-        let mut scalar = HashMap::new();
-        for res in plan.resources.iter().filter(|res| res.kind == ResKind::ImageTable) {
-            let Some((words, _, _)) = Self::source(&res.dwords) else { continue };
-            if let std::collections::hash_map::Entry::Vacant(slot) = scalar.entry(words) {
-                if let Some(binding) = plan.resources.iter().position(|binding| binding.kind == ResKind::Buffer && binding.scalar && binding.dwords == words.as_slice()) {
-                    slot.insert((binding, guest.scalar_binding(words, user, code_base)));
-                }
-            }
-        }
-        Self { scalar, pointers: RefCell::new(HashMap::new()) }
+    pub(super) fn new(plan: &'a Plan) -> Self {
+        Self { plan, sources: Default::default(), pointers: Default::default(), targets: OnceCell::new() }
     }
 
     fn source(prov: &[Prov]) -> Option<(&[Prov; 4], u32, u32)> {
@@ -64,29 +71,115 @@ impl<'a> RecordedBindings<'a> {
         }
     }
 
-    pub(super) fn table_pointer(
-        &self, guest: &Guest<'_>, prov: &[Prov], user: &[u32], code_base: u64,
-    ) -> Result<(Addr, u32, Option<GuestRange>), Why> {
+    pub(super) fn pointer(
+        &self, guest: &Guest<'_>, prov: &'a [Prov], user: &[u32], code_base: u64,
+    ) -> Result<(Addr, u32), Why> {
         if let Some((words, offset, bias)) = Self::source(prov) {
-            if let Some((slot, view)) = self.scalar.get(words) {
-                let view = *view.as_ref().map_err(Clone::clone)?;
-                let mut pointers = self.pointers.borrow_mut();
-                let addr = pointers.entry((*slot, offset)).or_insert_with(|| guest.pointer_in_binding(view, offset)).clone()?;
-                return Ok((addr, bias, Some(view)));
+            let mut pointers = self.pointers.borrow_mut();
+            let addr = pointers.entry((words, offset)).or_insert_with(|| {
+                let before = guest.lax.map(|l| l.borrow().len());
+                let range = self.sources.borrow_mut().entry(words)
+                    .or_insert_with(|| guest.scalar_binding(words, user, code_base)).clone()?;
+                let addr = guest.pointer_in_binding(range, offset)?;
+                if before != guest.lax.map(|l| l.borrow().len()) {
+                    return Err(Why::at(super::compute::refusal::IMAGE_TABLE_EXTENT, range.base + u64::from(offset)));
+                }
+                Ok(addr)
+            }).clone()?;
+            return Ok((addr, bias));
+        }
+        guest.pair_addr(prov, user, code_base)
+    }
+
+    fn record_targets(&self, guest: &Guest<'_>, user: &[u32], code_base: u64) -> Vec<(RecordedBuffer, u64)> {
+        // A substituted word cannot declare a view. Guest still records attempted reads for stage memo invalidation.
+        let guest = Guest { lax: None, ..*guest };
+        let mut targets = Vec::new();
+        for (slot, res) in self.plan.resources.iter().enumerate() {
+            if !matches!(res.kind, ResKind::Buffer | ResKind::ImageTable) {
+                continue;
+            }
+            let Ok(words) = <&[Prov; 4]>::try_from(res.dwords.as_slice()) else { continue };
+            let Ok(v) = guest.binding_vsharp(words, user, code_base) else { continue };
+            // ISA §7.2.1 and §8.1.5. Only a checked, linear V# supplies a contiguous declaration here.
+            let range = if res.scalar || res.kind == ResKind::ImageTable {
+                super::guest::scalar_vsharp_range(&v).ok()
+            } else if !super::fmtbuf::swizzled(&v) && super::fmtbuf::v_sharp_fields(&v).is_ok() {
+                v.isa_bytes().and_then(|len| guest_range(v.base, len).ok())
+            } else {
+                None
+            };
+            if let Some(range) = range.filter(|r| r.len != 0) {
+                targets.push((RecordedBuffer { slot, range }, 0));
             }
         }
-        let (addr, bias) = guest.pair_addr(prov, user, code_base)?;
-        Ok((addr, bias, None))
-    }
-    pub(super) fn global_base(
-        &self, guest: &Guest<'_>, prov: &[Prov], user: &[u32], code_base: u64,
-    ) -> Result<u64, Why> {
-        let (addr, bias, _) = self.table_pointer(guest, prov, user, code_base)?;
-        match addr {
-            Addr::Known(addr) => addr.checked_add(u64::from(bias)).filter(|&base| base < GUEST_END)
-                .ok_or_else(|| Why::at("buffer_range_out_of_address_space", addr)),
-            Addr::Gpu(chain) => Err(Why::at(super::compute::refusal::DESC_GPU_GLOBAL_POINTER, chain.base)),
+        targets.sort_unstable_by_key(|(view, _)| view.range.base);
+        let mut end = 0;
+        for (view, prefix_end) in &mut targets {
+            end = end.max(view.range.base + view.range.len);
+            *prefix_end = end;
         }
+        targets
+    }
+
+    /// One independent binding must own the target address. An aliased
+    /// address with different active declarations needs a shader proof.
+    pub(super) fn target(&self, guest: &Guest<'_>, prov: &[Prov], user: &[u32], code_base: u64, base: u64) -> Option<RecordedBuffer> {
+        let targets = self.targets.get_or_init(|| self.record_targets(guest, user, code_base));
+        let through = targets.partition_point(|(view, _)| view.range.base <= base);
+        let mut target: Option<RecordedBuffer> = None;
+        for &(view, prefix_end) in targets[..through].iter().rev() {
+            if base >= prefix_end {
+                break;
+            }
+            let words = self.plan.resources[view.slot].dwords.as_slice();
+            if base >= view.range.base + view.range.len || prov.iter().any(|half| match half {
+                Prov::PtrLo(Ptr::Buffer(source, _), _) | Prov::PtrHi(Ptr::Buffer(source, _), _) => source.as_slice() == words,
+                _ => false,
+            }) {
+                continue;
+            }
+            if let Some(prior) = target {
+                if prior.range != view.range || self.plan.resources[prior.slot].dwords != words {
+                    return None;
+                }
+            }
+            // The same provenance and span can appear in multiple uses (for example, scalar and vector).
+            if target.is_none_or(|prior| view.slot < prior.slot) {
+                target = Some(view);
+            }
+        }
+        target
+    }
+
+    pub(super) fn global_range(
+        &self, guest: &Guest<'_>, res: &'a Resource, user: &[u32], code_base: u64, table_bytes: Option<Option<u64>>,
+    ) -> Result<(u64, Option<u64>), Why> {
+        if table_bytes == Some(Some(0)) {
+            return Ok((0, Some(0)));
+        }
+        let before = guest.lax.map(|l| l.borrow().len());
+        let (addr, bias) = self.pointer(guest, &res.dwords, user, code_base)?;
+        let addr = match addr {
+            Addr::Known(addr) => addr,
+            Addr::Gpu(chain) => return Err(Why::at(super::compute::refusal::DESC_GPU_GLOBAL_POINTER, chain.base)),
+        };
+        let base = addr.checked_add(u64::from(bias)).filter(|&base| base < GUEST_END)
+            .ok_or_else(|| Why::at("buffer_range_out_of_address_space", addr))?;
+        let base = if res.scalar || table_bytes.is_some() { base & !3 } else { base };
+        if let Some(bytes) = table_bytes {
+            return Ok((base, bytes));
+        }
+        let proof = super::compute::global_extent(res);
+        let declared = if before == guest.lax.map(|l| l.borrow().len()) {
+            self.target(guest, &res.dwords, user, code_base, base).and_then(|view| view.remaining(base))
+        } else {
+            None
+        };
+        if proof.zip(declared).is_some_and(|(reach, len)| reach > len) {
+            return Err(Why::at("buffer_access_outside_binding", base));
+        }
+        Ok((base, proof.or(declared)))
     }
 }
 
@@ -99,7 +192,8 @@ pub(super) struct TableBackings {
 #[derive(Clone, Copy)]
 struct TableBacking {
     reach: BackingReach,
-    declared: Option<u64>,
+    table_end: u64,
+    declared: Option<(RecordedBuffer, u64)>,
     conflicting: bool,
 }
 
@@ -109,7 +203,7 @@ impl TableBackings {
         if !plan.table_siblings.is_empty() {
             views.resize(plan.resources.len(), None);
             for &(resource, reach) in &plan.table_siblings {
-                views[resource] = Some(TableBacking { reach, declared: None, conflicting: false });
+                views[resource] = Some(TableBacking { reach, table_end: 0, declared: None, conflicting: false });
             }
         }
         Self { views }
@@ -120,7 +214,9 @@ impl TableBackings {
             return;
         }
         let view = self.views[backing].as_mut().expect("a table backing has a sibling inventory");
-        let bytes = entries.checked_mul(32).and_then(|n| n.checked_add(u64::from(bias))).and_then(|n| u32::try_from(n).ok());
+        let end = entries.saturating_mul(32).saturating_add(u64::from(bias));
+        view.table_end = view.table_end.max(end);
+        let bytes = u32::try_from(end).ok();
         view.reach = match (view.reach, bytes) {
             (BackingReach::Unknown, _) | (_, None) => BackingReach::Unknown,
             (BackingReach::End(prior), Some(end)) => BackingReach::End(prior.max(end)),
@@ -128,15 +224,14 @@ impl TableBackings {
         };
     }
 
-    pub(super) fn declare(&mut self, backing: usize, base: u64, table_bias: u64, view: GuestRange) {
+    pub(super) fn declare(&mut self, backing: usize, base: u64, table_bias: u64, view: RecordedBuffer) {
         let Some(origin) = base.checked_sub(table_bias) else { return };
-        let Some(offset) = origin.checked_sub(view.base) else { return };
-        if let Some(remaining) = view.len.checked_sub(offset) {
+        if let Some(remaining) = view.remaining(origin) {
             let backing = self.views[backing].as_mut().expect("a table backing has a sibling inventory");
-            if backing.declared.is_some_and(|prior| prior != remaining) {
+            if backing.declared.is_some_and(|prior| prior != (view, remaining)) {
                 backing.conflicting = true;
             }
-            backing.declared = Some(remaining);
+            backing.declared = Some((view, remaining));
         }
     }
 
@@ -146,16 +241,19 @@ impl TableBackings {
         if view.conflicting {
             return Err("buffer_binding_ambiguous");
         }
+        if view.declared.is_some_and(|(_, len)| view.table_end > len) {
+            return Err("buffer_access_outside_binding");
+        }
         let bytes = match view.reach {
             BackingReach::Empty => Some(0),
             BackingReach::End(bytes) => {
                 let bytes = u64::from(bytes);
-                if view.declared.is_some_and(|len| bytes > len) {
+                if view.declared.is_some_and(|(_, len)| bytes > len) {
                     return Err("buffer_access_outside_binding");
                 }
                 Some(bytes)
             }
-            BackingReach::Unknown => view.declared,
+            BackingReach::Unknown => view.declared.map(|(_, len)| len),
         };
         Ok(Some(bytes))
     }
@@ -232,10 +330,18 @@ mod tests {
         plan.table_siblings = vec![(0, BackingReach::End(96))];
         let mut fold = TableBackings::new(&plan);
         fold.include(0, 32, 1);
-        fold.declare(0, 0x1020, 32, GuestRange { base: 0x1000, len: 64 });
+        fold.declare(0, 0x1020, 32, RecordedBuffer { slot: 1, range: GuestRange { base: 0x1000, len: 64 } });
         assert_eq!(fold.bytes(0), Err("buffer_access_outside_binding"));
-        fold.declare(0, 0x1020, 32, GuestRange { base: 0x1000, len: 128 });
+        fold.declare(0, 0x1020, 32, RecordedBuffer { slot: 2, range: GuestRange { base: 0x1000, len: 64 } });
         assert_eq!(fold.bytes(0), Err("buffer_binding_ambiguous"));
+
+        plan.table_siblings[0].1 = BackingReach::Unknown;
+        let mut fold = TableBackings::new(&plan);
+        fold.declare(0, 0x1020, 32, RecordedBuffer { slot: 1, range: GuestRange { base: 0x1000, len: 64 } });
+        fold.include(0, 32, 1);
+        assert_eq!(fold.bytes(0), Ok(Some(Some(64))));
+        fold.include(0, 64, 1);
+        assert_eq!(fold.bytes(0), Err("buffer_access_outside_binding"));
     }
 
     #[test]

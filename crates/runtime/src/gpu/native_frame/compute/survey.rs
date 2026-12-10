@@ -243,7 +243,7 @@ impl SeamCompute {
                 Err(w) => out.push(word_reason(&w, cx)),
             }
         }
-        let recorded = super::super::ranges::RecordedBindings::new(plan, &guest, &user, code_base);
+        let recorded = super::super::ranges::RecordedBindings::new(plan);
         let mut backings = super::super::ranges::TableBackings::new(plan);
         let tables = plan.resources.iter().enumerate().filter(|(_, res)| res.kind == ResKind::ImageTable).map(|(i, _)| {
             let source = super::prove_table_source(&guest, plan, i, &recorded, &user, code_base);
@@ -266,7 +266,7 @@ impl SeamCompute {
                     continue;
                 }
             };
-            for (k, p) in res.dwords.iter().take(8).enumerate().filter(|_| res.kind != ResKind::ImageTable && table_bytes != Some(Some(0))) {
+            for (k, p) in res.dwords.iter().take(8).enumerate().filter(|_| !matches!(res.kind, ResKind::ImageTable | ResKind::Global)) {
                 match guest.prov(p, &user, code_base) {
                     Ok(v) => w[k] = v,
                     Err(e) => {
@@ -297,12 +297,11 @@ impl SeamCompute {
                             }
                         }
                     } else {
-                        // The pointer as `Guest::ptr_addr` takes it: bits 47:0 of a canonical one, the named refusal for other high bits.
-                        match crate::gpu::native_frame::guest::pointer_address(w[0] as u64 | (w[1] as u64) << 32) {
-                            Ok(pointer) => (if res.scalar { pointer & !3 } else { pointer },
-                                table_bytes.unwrap_or_else(|| super::global_extent(res))),
-                            Err(_) => {
-                                out.push(Reason::own(refusal::POINTER_HIGH_BITS));
+                        match recorded.global_range(&guest, res, &user, code_base, table_bytes) {
+                            Ok(range) => range,
+                            Err(e) => {
+                                out.push(word_reason(&e, cx));
+                                any_unread = true;
                                 continue;
                             }
                         }

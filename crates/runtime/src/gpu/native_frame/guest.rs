@@ -409,12 +409,19 @@ impl Guest<'_> {
                     Ok(Addr::Gpu(c))
                 }
             },
-            Ptr::Buffer(vsharp, off) => self.buffer_pointer(vsharp, *off, user, code_base).map(|(addr, _)| addr),
+            Ptr::Buffer(vsharp, off) => {
+                let source = self.scalar_binding(vsharp, user, code_base)?;
+                self.pointer_in_binding(source, *off)
+            }
         }
     }
 
     /// Decode the actual SH resource used by the scalar instruction.
     pub(super) fn scalar_binding(&self, words: &[Prov; 4], user: &[u32], code_base: u64) -> Result<GuestRange, Why> {
+        scalar_vsharp_range(&self.binding_vsharp(words, user, code_base)?)
+    }
+
+    pub(super) fn binding_vsharp(&self, words: &[Prov; 4], user: &[u32], code_base: u64) -> Result<Vsharp, Why> {
         let before = self.lax.map(|l| l.borrow().len());
         let mut raw = [0; 4];
         for (word, prov) in raw.iter_mut().zip(words) {
@@ -427,7 +434,7 @@ impl Guest<'_> {
         if before != self.lax.map(|l| l.borrow().len()) {
             return Err(Why::at(refusal::IMAGE_TABLE_EXTENT, v.base));
         }
-        scalar_vsharp_range(&v)
+        Ok(v)
     }
 
     fn pointer_slot(range: GuestRange, off: u32) -> Result<u64, Why> {
@@ -446,11 +453,6 @@ impl Guest<'_> {
             let raw = u64::from(self.word(at)?) | u64::from(self.word(at + 4)?) << 32;
             Ok(Addr::Known(pointer_address(raw)?))
         }
-    }
-
-    fn buffer_pointer(&self, words: &[Prov; 4], off: u32, user: &[u32], code_base: u64) -> Result<(Addr, GuestRange), Why> {
-        let range = self.scalar_binding(words, user, code_base)?;
-        Ok((self.pointer_in_binding(range, off)?, range))
     }
 
     /// The dword at `addr`, or (a shader of the frame wrote it) the one-op chain the device follows to it: the words of an image

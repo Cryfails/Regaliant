@@ -2037,15 +2037,15 @@ pub(super) struct TableSource {
     pub(super) base: u64,
     pub(super) entries: u64,
     residue: u32,
-    resource: Option<GuestRange>,
+    resource: Option<super::ranges::RecordedBuffer>,
 }
 
 pub(super) fn table_can_be_empty(reason: &'static str) -> bool {
     matches!(reason, refusal::IMAGE_TABLE_EXTENT | refusal::IMAGE_TABLE_GRID | refusal::IMAGE_TABLE_OUTSIDE_BINDING)
 }
 
-pub(super) fn table_source(
-    guest: &Guest<'_>, plan: &rdna::analysis::Plan, index: usize, bindings: &super::ranges::RecordedBindings<'_>,
+pub(super) fn table_source<'a>(
+    guest: &Guest<'_>, plan: &'a rdna::analysis::Plan, index: usize, bindings: &super::ranges::RecordedBindings<'a>,
     user: &[u32], code_base: u64, counts: Option<&mut TableExtentCounts>,
 ) -> Result<TableSource, Why> {
     let result = prove_table_source(guest, plan, index, bindings, user, code_base);
@@ -2070,16 +2070,16 @@ impl TableSource {
     }
 }
 
-fn prove_table_source(
-    guest: &Guest<'_>, plan: &rdna::analysis::Plan, index: usize, bindings: &super::ranges::RecordedBindings<'_>,
+fn prove_table_source<'a>(
+    guest: &Guest<'_>, plan: &'a rdna::analysis::Plan, index: usize, bindings: &super::ranges::RecordedBindings<'a>,
     user: &[u32], code_base: u64,
 ) -> Result<TableSource, Why> {
     let res = &plan.resources[index];
     let ptr_form = res.dwords.len() == 2;
     let lax_before = guest.lax.map(|l| l.borrow().len());
-    let (addr, bias, resource) = if ptr_form {
-        let (addr, bias, range) = bindings.table_pointer(guest, &res.dwords, user, code_base)?;
-        (addr, u64::from(bias), range)
+    let (addr, bias, descriptor) = if ptr_form {
+        let (addr, bias) = bindings.pointer(guest, &res.dwords, user, code_base)?;
+        (addr, u64::from(bias), None)
     } else if let Ok(prov) = <&[rdna::analysis::Prov; 4]>::try_from(res.dwords.as_slice()) {
         let range = guest.scalar_binding(prov, user, code_base).map_err(|e| {
             if e.verdict == refusal::IMAGE_TABLE_EXTENT && res.written {
@@ -2104,17 +2104,14 @@ fn prove_table_source(
     if lax_before != guest.lax.map(|l| l.borrow().len()) {
         return Err(Why::at(refusal::IMAGE_TABLE_EXTENT, base));
     }
-    let declaration = if !ptr_form {
-        resource
-    } else {
-        resource.filter(|r| matches!(addr, Addr::Known(_))
-            && base.checked_sub(r.base).is_some_and(|offset| offset < r.len))
-    };
+    let resource = (ptr_form && matches!(addr, Addr::Known(_)))
+        .then(|| bindings.target(guest, &res.dwords, user, code_base, base)).flatten();
+    let declared = descriptor.map(|r| r.len).or_else(|| resource.and_then(|r| r.remaining(base)));
     let shader = res.proven_extent.map(u64::from);
-    if declaration.is_none() && shader.is_none() {
+    if declared.is_none() && shader.is_none() {
         return Err(Why::at(refusal::IMAGE_TABLE_EXTENT, base));
     }
-    if declaration.is_some_and(|r| r.base + r.len - base < 32) {
+    if declared.is_some_and(|len| len < 32) {
         return Err(Why::at(refusal::IMAGE_TABLE_EMPTY, base));
     }
     let residue = res.table.and_then(|pc| plan.table_grids.get(&pc)).copied()
@@ -2125,9 +2122,9 @@ fn prove_table_source(
         base
     };
     let bias = bias + u64::from(residue);
-    let (bytes, proof) = match declaration {
-        Some(r) => {
-            let remaining = (r.base + r.len).saturating_sub(base);
+    let (bytes, proof) = match declared {
+        Some(len) => {
+            let remaining = len.saturating_sub(u64::from(residue));
             if ptr_form && shader.is_some_and(|reach| reach > remaining) {
                 return Err(Why::at(refusal::IMAGE_TABLE_OUTSIDE_BINDING, base));
             }
@@ -2140,7 +2137,7 @@ fn prove_table_source(
         super::ranges::guest_range(base, bytes).map_err(|_| Why::at(refusal::IMAGE_TABLE_EXTENT, base))?;
     }
     let entries = table_entries(ptr_form, false, Some(bytes)).map_err(|name| Why::at(name, base))?;
-    Ok(TableSource { addr, bias, proof, base, entries, residue: u32::from(residue), resource: declaration.filter(|_| ptr_form) })
+    Ok(TableSource { addr, bias, proof, base, entries, residue: u32::from(residue), resource })
 }
 
 pub(super) fn read_table(guest: &Guest<'_>, source: TableSource, strict: bool) -> Result<TableRead, Why> {
@@ -2666,7 +2663,7 @@ impl SeamCompute {
         let user: Vec<u32> = (0..user_sgprs).map(|i| regs.get(Space::Sh, REG_USER_DATA + i)).collect();
         let lax = unrun.is_some_and(|u| u.run_all()).then_some(&self.lax);
         let guest = Guest { arena, stale: &self.stale, unrun, blanket: true, log: None, sub: arena.submission(at.queue, at.submit), lax };
-        let bindings = super::ranges::RecordedBindings::new(plan, &guest, &user, code_base);
+        let bindings = super::ranges::RecordedBindings::new(plan);
         let mut addresses = false;
         let specs = plan.resources.iter().enumerate().map(|(i, res)| {
             if !matches!(res.kind, ResKind::Buffer | ResKind::Image | ResKind::ImageTable) {
@@ -2958,7 +2955,7 @@ impl SeamCompute {
         let mut table_sources = Vec::new();
         let mut empty_tables = Vec::new();
         let mut table_backings = super::ranges::TableBackings::new(plan);
-        let bindings = super::ranges::RecordedBindings::new(plan, &guest, &user, code_base);
+        let bindings = super::ranges::RecordedBindings::new(plan);
         if has_table {
             let mut counts = cx.images.count_image_table_extents().then(TableExtentCounts::default);
             for (i, _) in plan.resources.iter().enumerate().filter(|(_, r)| r.kind == ResKind::ImageTable) {
@@ -3081,12 +3078,6 @@ impl SeamCompute {
             let mut w = [0u32; 8];
             let mut gpu_words: Vec<Src> = Vec::new();
             let mut any_gpu = false;
-            let table_bytes = table_backings.bytes(i).map_err(Why::new)?;
-            let global_base = if res.kind == ResKind::Global && table_bytes != Some(Some(0)) {
-                bindings.global_base(&guest, &res.dwords, &user, code_base)?
-            } else {
-                0
-            };
             if !matches!(res.kind, ResKind::Global | ResKind::ImageTable) {
                 for (k, p) in res.dwords.iter().take(8).enumerate() {
                     let v = guest.chain_prov(p, &user, code_base)?;
@@ -3189,12 +3180,9 @@ impl SeamCompute {
                             (v.base, size, v.stride, v.index_limit())
                         }
                     } else {
-                        let base = global_base;
-                        if let Some(bytes) = table_bytes {
-                            (base & !3, bytes, 0, u32::MAX)
-                        } else {
-                            (if res.scalar { base & !3 } else { base }, global_extent(res), 0, u32::MAX)
-                        }
+                        let table_bytes = table_backings.bytes(i).map_err(Why::new)?;
+                        let (base, bytes) = bindings.global_range(&guest, res, &user, code_base, table_bytes)?;
+                        (base, bytes, 0, u32::MAX)
                     };
                     let len = match super::ranges::require_bytes(size, res.kind) {
                         Ok(len) => len,
@@ -4175,7 +4163,25 @@ impl SeamCompute {
         let mut stores: Vec<Store> = Vec::new();
         {
             let guest = Guest { arena: cx.io.arena, stale: &self.stale, unrun: cx.unrun.book(), blanket: false, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax: None };
+            let bindings = super::ranges::RecordedBindings::new(plan);
             for res in plan.resources.iter().filter(|r| r.written) {
+                if res.kind == ResKind::Global {
+                    let store = match bindings.global_range(&guest, res, &user, addr, None) {
+                        Ok((base, Some(len))) => match super::ranges::guest_range(base, len) {
+                            Ok(r) if r.len == 0 => continue,
+                            Ok(r) => Store::Buffer(r),
+                            Err(name) => Store::Unknown(name),
+                        },
+                        Ok((_, None)) => Store::Unknown("dispatch_store_pointer"),
+                        Err(e) if e.verdict == refusal::DESC_NOT_PROVEN => Store::Unknown(super::draw::save_kind_name(&e.hole)),
+                        Err(e) if matches!(e.verdict, refusal::DESC_GPU_WRITTEN_LOAD | refusal::DESC_GPU_GLOBAL_POINTER) => {
+                            Store::Unknown(refusal::DESC_GPU_WRITTEN_STORE)
+                        }
+                        Err(e) => Store::Unknown(e.verdict),
+                    };
+                    stores.push(store);
+                    continue;
+                }
                 let mut w = [0u32; 8];
                 let mut unread: Option<&'static str> = None;
                 for (k, p) in res.dwords.iter().take(8).enumerate() {
@@ -4210,14 +4216,7 @@ impl SeamCompute {
                             None => Store::Unknown("dispatch_store_buffer_unbounded"),
                         }
                     }
-                    ResKind::Global => {
-                        let range = super::guest::pointer_address(u64::from(w[0]) | (u64::from(w[1]) << 32)).ok()
-                            .zip(global_extent(res)).and_then(|(base, len)| super::ranges::guest_range(base, len).ok());
-                        match range {
-                            Some(r) => Store::Buffer(r),
-                            None => Store::Unknown("dispatch_store_pointer"),
-                        }
-                    }
+                    ResKind::Global => unreachable!("global stores use the resolved pointer range"),
                     ResKind::Image => Store::Image(w),
                     ResKind::ImageTable => Store::Unknown("dispatch_store_image_table"),
                     ResKind::Sampler => continue,

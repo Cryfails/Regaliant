@@ -2430,7 +2430,7 @@ impl NativeStages {
         let mut specs: Vec<ResSpec> = Vec::with_capacity(plan.resources.len());
         let mut gpu: Vec<GpuRes> = Vec::new();
         let mut table_backings = super::ranges::TableBackings::new(plan);
-        let bindings = super::ranges::RecordedBindings::new(plan, guest, user, addr);
+        let bindings = super::ranges::RecordedBindings::new(plan);
         let mut table_sources = Vec::new();
         if !planned.table_images.is_empty() {
             for (i, _) in plan.resources.iter().enumerate().filter(|(_, r)| r.kind == ResKind::ImageTable) {
@@ -2479,13 +2479,7 @@ impl NativeStages {
             let mut any_gpu = false;
             if res.kind == ResKind::Global {
                 let table_bytes = table_backings.bytes(i).map_err(failed)?;
-                let base = if table_bytes == Some(Some(0)) {
-                    0
-                } else {
-                    bindings.global_base(guest, &res.dwords, user, addr).map_err(refused)?
-                };
-                let base = if res.scalar || table_bytes.is_some() { base & !3 } else { base };
-                let extent = table_bytes.unwrap_or_else(|| compute::global_extent(res));
+                let (base, extent) = bindings.global_range(guest, res, user, addr, table_bytes).map_err(refused)?;
                 specs.push(ResSpec::Global);
                 resources.push(Resolved::Global(base, extent));
                 continue;
@@ -3776,6 +3770,61 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_draw_table_rebind_uses_the_current_target_view_and_never_the_pointer_slot_view() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let mem = Mem::new(true);
+        let fragment = PROGRAM + 0x100;
+        let target = TABLE + 64;
+        let opcode = |table: &[(u16, &str)], name| u32::from(table.iter().find(|(_, n)| n.split('/').next() == Some(name)).unwrap().0);
+        let sop2 = |name, b: u32| (2 << 30) | (opcode(rdna::tables::SOP2, name) << 23) | (2 << 16) | (b << 8) | 2;
+        let image_load = (0x3c << 26) | (opcode(rdna::tables::MIMG, "image_load") << 18) | (0xf << 8) | (1 << 3);
+        let prefix = [
+            // s_buffer_load_dwordx2 s[16:17], s[0:3], 8; s_buffer_load_dword s18, s[4:7], 0; s_waitcnt.
+            (0x3d << 26) | (9 << 18) | (16 << 6), (u32::from(rdna::OP_NULL) << 25) | 8,
+            (0x3d << 26) | (8 << 18) | (18 << 6) | 2, u32::from(rdna::OP_NULL) << 25, 0xbf8c_c07f,
+        ];
+        let suffix = [sop2("s_lshl_b32", 133), 0xf40c_0208, 0x0400_0000, 0xbf8c_c07f, image_load, 4 << 8 | 2 << 16, END_PGM];
+        let mut words = prefix.into_iter().chain(suffix).collect::<Vec<_>>();
+        mem.put(fragment, &words);
+        mem.put(TABLE + 8, &[target as u32, (target >> 32) as u32]);
+        for k in 0..4 {
+            mem.put(target + 32 * u64::from(k), &[0x1000 + k, 1 << 20, 0, 9 << 28, 0, 0, 0, 0]);
+        }
+        let mut regs = draw_regs(TABLE);
+        regs.sh[PS_PGM_LO as usize] = (fragment >> 8) as u32;
+        regs.sh[PS_RSRC2 as usize] |= 8 << 1;
+        let user = PS_USER_DATA as usize;
+        regs.sh[user..user + 4].copy_from_slice(&vsharp(TABLE, 10 * 32));
+        let registry = Arc::new(registered());
+        let mut stages = lane(&registry);
+        let stage_mem = StageMem { arena: &mem, images: &NoImages, sub: None, shaders: None };
+        let table_len = |stage: &NativeStage| {
+            let (_, backing, _) = stage.tr.plan.table_backings[0];
+            let res = stage.tr.plan.resources.iter().position(|r| r.kind == ResKind::ImageTable).unwrap();
+            let Resolved::ImageTable(entries) = &stage.resources[res] else { panic!("missing table") };
+            assert_eq!(stage.io().buffer(backing).unwrap().0.len, entries.len() as u64 * 32);
+            entries.len()
+        };
+        for (view, bytes, expected) in [(TABLE + 32, 4 * 32 + 31, 3), (TABLE + 32, 3 * 32, 2)] {
+            regs.sh[user + 4..user + 8].copy_from_slice(&vsharp(view, bytes));
+            let stage = stages.pixel_stage(&regs, &stage_mem).unwrap().unwrap();
+            assert_eq!(table_len(&stage), expected);
+        }
+        regs.sh[user + 4..user + 8].copy_from_slice(&vsharp(OTHER_TABLE, 256));
+        let refusal = stages.pixel_stage(&regs, &stage_mem).err().expect("source-only pointer must refuse");
+        assert_eq!((refusal.name, refusal.addr), (cs_refusal::IMAGE_TABLE_EXTENT, Some(target)));
+        stages.set_run_all(true);
+        assert_eq!(table_len(&stages.pixel_stage(&regs, &stage_mem).unwrap().unwrap()), 0);
+        assert_eq!(stages.stand_ins(), [compute::empty_image_table(target, cs_refusal::IMAGE_TABLE_EXTENT)]);
+
+        // The complete four-entry shader proof works with the same pointer and no target declaration.
+        words.insert(prefix.len(), sop2("s_and_b32", 131));
+        mem.put(fragment, &words);
+        let stage = lane(&registry).pixel_stage(&regs, &stage_mem).unwrap().unwrap();
+        assert_eq!(table_len(&stage), 4);
     }
 
     #[test]

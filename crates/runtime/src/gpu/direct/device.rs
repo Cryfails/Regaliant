@@ -39,6 +39,18 @@ pub(crate) struct Capabilities {
     pub provoking_last: bool,
     /// VK_EXT_depth_clamp_control with `vkCmdSetDepthClampRangeEXT`: the depth clamp range of the draw's own.
     pub depth_clamp_control: bool,
+    /// VK_EXT_line_rasterization with `bresenhamLines` and the extended dynamic state 3 `vkCmdSetLineRasterizationModeEXT`: the
+    /// diamond-exit line mode (`VK_LINE_RASTERIZATION_MODE_BRESENHAM`) is offered.
+    pub line_bresenham: bool,
+    /// The same with `rectangularLines`: `VK_LINE_RASTERIZATION_MODE_RECTANGULAR` is offered.
+    pub line_rectangular: bool,
+}
+
+impl Capabilities {
+    /// Whether the device sets the line rasterization mode as dynamic state (one of the two modes beyond `DEFAULT` is offered).
+    pub const fn line_modes(&self) -> bool {
+        self.line_bresenham || self.line_rectangular
+    }
 }
 
 /// VkPhysicalDeviceDepthClampControlFeaturesEXT (VK_EXT_depth_clamp_control; the ash this port builds with has no binding for it).
@@ -95,6 +107,8 @@ unsafe impl vk::ExtendsDeviceCreateInfo for LegacyVertexAttributesFeatures {}
 unsafe impl vk::ExtendsPhysicalDeviceFeatures2 for LegacyVertexAttributesFeatures {}
 
 const LEGACY_VERTEX_ATTRIBUTES: &CStr = c"VK_EXT_legacy_vertex_attributes";
+const LINE_RASTERIZATION_EXT: &CStr = c"VK_EXT_line_rasterization";
+const LINE_RASTERIZATION_KHR: &CStr = c"VK_KHR_line_rasterization";
 
 pub(crate) struct Device {
     pub shaders: ext::shader_object::Device,
@@ -114,6 +128,9 @@ pub(in crate::gpu) struct Enable {
     clip: vk::PhysicalDeviceDepthClipEnableFeaturesEXT<'static>,
     clip_control: vk::PhysicalDeviceDepthClipControlFeaturesEXT<'static>,
     provoking: vk::PhysicalDeviceProvokingVertexFeaturesEXT<'static>,
+    line: vk::PhysicalDeviceLineRasterizationFeaturesEXT<'static>,
+    /// The extension name the device offers the line rasterization features under (EXT, else KHR).
+    line_name: &'static CStr,
     clamp_control: DepthClampControlFeatures,
     has_eds3: bool,
     /// VK_EXT_shader_stencil_export (no feature structure): a pixel shader's export to the Z target writes the stencil reference
@@ -142,6 +159,8 @@ impl Enable {
         let mut legacy_vertex = LegacyVertexAttributesFeatures::default();
         let mut clip_control = vk::PhysicalDeviceDepthClipControlFeaturesEXT::default();
         let mut provoking = vk::PhysicalDeviceProvokingVertexFeaturesEXT::default();
+        let mut line = vk::PhysicalDeviceLineRasterizationFeaturesEXT::default();
+        let line_name: &'static CStr = if has(LINE_RASTERIZATION_EXT) { LINE_RASTERIZATION_EXT } else { LINE_RASTERIZATION_KHR };
         let mut clamp_control = DepthClampControlFeatures::new(false);
         let has_eds3 = has(ext::extended_dynamic_state3::NAME);
         {
@@ -171,6 +190,9 @@ impl Enable {
             if has(c"VK_EXT_provoking_vertex") {
                 features = features.push_next(&mut provoking);
             }
+            if has(line_name) {
+                features = features.push_next(&mut line);
+            }
             if has(c"VK_EXT_depth_clamp_control") {
                 features = features.push_next(&mut clamp_control);
             }
@@ -195,6 +217,9 @@ impl Enable {
             depth_clip_control: has_eds3 && clip_control.depth_clip_control != vk::FALSE && eds3.extended_dynamic_state3_depth_clip_negative_one_to_one != vk::FALSE,
             depth_clamp_control: has(c"VK_EXT_depth_clamp_control") && clamp_control.depth_clamp_control != vk::FALSE,
             provoking_last: has_eds3 && provoking.provoking_vertex_last != vk::FALSE && eds3.extended_dynamic_state3_provoking_vertex_mode != vk::FALSE,
+            // The line modes (VK_EXT_line_rasterization): the feature of the mode and the dynamic state that sets it.
+            line_bresenham: has_eds3 && has(line_name) && line.bresenham_lines != vk::FALSE && eds3.extended_dynamic_state3_line_rasterization_mode != vk::FALSE,
+            line_rectangular: has_eds3 && has(line_name) && line.rectangular_lines != vk::FALSE && eds3.extended_dynamic_state3_line_rasterization_mode != vk::FALSE,
             max_indirect_count: if core.multi_draw_indirect != vk::FALSE { limits.max_draw_indirect_count } else { 1 },
         };
         // Rebuild the feature structs to drop query links and any bits the emitter does not use.
@@ -217,12 +242,17 @@ impl Enable {
                 .extended_dynamic_state3_color_blend_equation(eds3.extended_dynamic_state3_color_blend_equation != vk::FALSE)
                 .extended_dynamic_state3_color_write_mask(eds3.extended_dynamic_state3_color_write_mask != vk::FALSE)
                 .extended_dynamic_state3_depth_clip_negative_one_to_one(capabilities.depth_clip_control)
-                .extended_dynamic_state3_provoking_vertex_mode(capabilities.provoking_last),
+                .extended_dynamic_state3_provoking_vertex_mode(capabilities.provoking_last)
+                .extended_dynamic_state3_line_rasterization_mode(capabilities.line_modes()),
             vertex: vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT::default().vertex_input_dynamic_state(vertex.vertex_input_dynamic_state != vk::FALSE),
             legacy_vertex: LegacyVertexAttributesFeatures { legacy_vertex_attributes: vk::Bool32::from(capabilities.legacy_vertex_attributes), ..Default::default() },
             clip: vk::PhysicalDeviceDepthClipEnableFeaturesEXT::default().depth_clip_enable(capabilities.depth_clip),
             clip_control: vk::PhysicalDeviceDepthClipControlFeaturesEXT::default().depth_clip_control(capabilities.depth_clip_control),
             provoking: vk::PhysicalDeviceProvokingVertexFeaturesEXT::default().provoking_vertex_last(capabilities.provoking_last),
+            line: vk::PhysicalDeviceLineRasterizationFeaturesEXT::default()
+                .bresenham_lines(capabilities.line_bresenham)
+                .rectangular_lines(capabilities.line_rectangular),
+            line_name,
             clamp_control: DepthClampControlFeatures::new(capabilities.depth_clamp_control),
             capabilities,
             has_eds3,
@@ -243,6 +273,7 @@ impl Enable {
             (self.capabilities.depth_range_unrestricted, c"VK_EXT_depth_range_unrestricted"),
             (self.capabilities.depth_clip_control, c"VK_EXT_depth_clip_control"),
             (self.capabilities.provoking_last, c"VK_EXT_provoking_vertex"),
+            (self.capabilities.line_modes(), self.line_name),
             (self.capabilities.depth_clamp_control, c"VK_EXT_depth_clamp_control"),
         ]
         .into_iter()
@@ -282,6 +313,9 @@ impl Enable {
         }
         if self.capabilities.provoking_last {
             info = info.push_next(&mut self.provoking);
+        }
+        if self.capabilities.line_modes() {
+            info = info.push_next(&mut self.line);
         }
         if self.capabilities.depth_clamp_control {
             info = info.push_next(&mut self.clamp_control);

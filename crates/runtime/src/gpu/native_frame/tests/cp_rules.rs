@@ -177,9 +177,10 @@ fn write_data_mem(addr: u64, values: &[u32]) -> Vec<u32> {
     pkt(op::WRITE_DATA, &payload)
 }
 
-/// RELEASE_MEM whose data is written (data_sel 1: a 32-bit label, 2: a 64-bit label, 3: the clock) to memory the host does not map is named
+/// RELEASE_MEM whose data is written (data_sel 1: a 32-bit label, 2: a 64-bit label, 3: the GPU timestamp) to memory the host does not map is named
 /// `release_mem_outside_memory` and writes nothing (the rule checks the eight bytes the widest form takes); the same packet at a mapped address
-/// writes it.
+/// writes the labels, while data_sel 3 (and 4) comes from the device stamp and with no device is named `gpu_stamp_not_measured`, counted, and writes
+/// nothing.
 #[test]
 fn cp_rules_release_mem_to_unmapped_memory_is_named_and_writes_nothing() {
     for data_sel in [1u32, 2, 3] {
@@ -200,7 +201,12 @@ fn cp_rules_release_mem_to_unmapped_memory_is_named_and_writes_nothing() {
         match data_sel {
             1 => assert_eq!((ok.host.get(MAPPED_END - 8), ok.host.get(MAPPED_END - 4), ok.counts().labels), (0x5566_7788, 0, 1)),
             2 => assert_eq!((ok.host.rd64(MAPPED_END - 8), ok.counts().labels), (0x1122_3344_5566_7788, 1)),
-            _ => assert_eq!((ok.host.rd64(MAPPED_END - 8) != 0, ok.counts().timestamps), (true, 1)),
+            // The GPU timestamp comes from the device stamp; this rig has no device, so it is named, counted and nothing is written.
+            _ => {
+                assert_eq!((ok.host.rd64(MAPPED_END - 8), ok.counts().timestamps, ok.counts().labels), (0, 1, 0));
+                let measured: Vec<(String, u64)> = named_skips(&ok).into_iter().filter(|(n, _)| n == "gpu_stamp_not_measured").collect();
+                assert_eq!(measured, vec![("gpu_stamp_not_measured".to_string(), 1)]);
+            }
         }
     }
 }

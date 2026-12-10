@@ -233,8 +233,9 @@ fn native_frame_every_opcode_class_is_counted() {
     assert_eq!(c.flips, 1);
     assert_eq!(rig.host.flips.load(std::sync::atomic::Ordering::Relaxed), 1);
     assert_eq!(c.packets, stream_packets(&stream));
-    // The private multi-instanced draw, which no consumer draws (`draw_multi_instanced_unmodelled`), and the one GPU clock stamp (`gpu_clock_unit_unproven`).
-    assert_eq!(named_skips(&rig), vec![("draw_multi_instanced_unmodelled".to_string(), 1), ("gpu_clock_unit_unproven".to_string(), 1)]);
+    // The private multi-instanced draw, which no consumer draws (`draw_multi_instanced_unmodelled`), and the one GPU clock stamp, which no device
+    // stream measures in this rig (`gpu_stamp_not_measured`, not written).
+    assert_eq!(named_skips(&rig), vec![("draw_multi_instanced_unmodelled".to_string(), 1), ("gpu_stamp_not_measured".to_string(), 1)]);
     // Effects: the registers, the labels, the copy and the fill.
     assert_eq!(rig.reader.reg(Space::Ctx, 0x10), 0xAAAA);
     assert_eq!(rig.reader.reg(Space::Ctx, 0x11), 0xBBBB);
@@ -243,7 +244,7 @@ fn native_frame_every_opcode_class_is_counted() {
     assert_eq!(rig.reader.reg(Space::Uc, crate::hle::libs::agc_cmd::REG_VGT_INDEX_TYPE), 1);
     assert_eq!(rig.host.get(label), 7);
     assert_eq!(rig.host.get(label + 8), 9);
-    assert_ne!(rig.host.rd64(label + 16), 0, "the timestamp is the clock");
+    assert_eq!(rig.host.rd64(label + 16), 0, "no device stream measures the timestamp in this rig: no made-up clock is written");
     assert_eq!(rig.host.get(dst), 1);
     assert_eq!(rig.host.get(dst + 0x100 + 12), 4);
     assert_eq!(rig.host.get(dst + 0x200), 0xAB);
@@ -930,7 +931,8 @@ fn native_frame_rows_have_a_stable_token_order() {
         [
             "queue", "packets", "draws", "dispatches", "indirect_draws", "indirect_dispatches", "copies", "fills", "labels", "waits", "flips", "submits", "ms_per_flip", "wait_ms",
             "draw_index_2", "draw_index_auto", "draw_index_offset_2", "draw_multi_auto", "draw_indirect", "draw_index_indirect", "draw_indirect_multi",
-            "draw_index_indirect_multi", "draw_multi_instanced", "release_mem", "eop_interrupts", "timestamps", "write_data", "copy_data", "dma_data", "events", "display_waits"
+            "draw_index_indirect_multi", "draw_multi_instanced", "release_mem", "eop_interrupts", "timestamps", "write_data", "copy_data", "dma_data", "events", "display_waits",
+            "gpu_clock_refclk_100mhz", "release_mem_system_clock_as_device_stamp", "copy_data_system_clock_as_device_stamp"
         ]
     );
 }
@@ -1713,14 +1715,25 @@ fn r12_copy_data_selectors_and_hints() {
     for s in 0u32..16 {
         let mut rig = Rig::new();
         copy(s | (5 << 8), &mut rig);
-        let ok = matches!(s, 1 | 2 | 5 | 9);
+        let ok = matches!(s, 1 | 2 | 5);
+        let c = rig.counts();
+        // The census labels (not refusals): sources 9 and 10 are the one device stamp, 10 also under its own label; no other source is counted.
+        assert_eq!(
+            (c.gpu_clock_refclk_100mhz, c.copy_data_system_clock_as_device_stamp, c.release_mem_system_clock_as_device_stamp),
+            (matches!(s, 9 | 10) as u64, (s == 10) as u64, 0),
+            "src {s}"
+        );
         if s == 0 {
             // src is a register address: outside the windows here.
             assert_eq!(named_skips(&rig), vec![("reg_beyond_file:3".to_string(), 1)]);
             assert_eq!(rig.host.get(dst), 0);
+        } else if s == 9 || s == 10 {
+            // Sources 9 (gpu_clock_count) and 10 (system_clock_count) are one device timestamp: no device stream measures it in this rig, named and not
+            // written; source 10 is no longer `copy_data_src_10`.
+            assert_eq!(named_skips(&rig), vec![("gpu_stamp_not_measured".to_string(), 1)], "src {s}");
+            assert_eq!(rig.host.get(dst), 0, "src {s}");
         } else if ok {
-            // Source 9 (the GPU clock count) is written and named for its unit; the others name nothing.
-            assert_eq!(named_skips(&rig), if s == 9 { vec![("gpu_clock_unit_unproven".to_string(), 1)] } else { vec![] }, "src {s}");
+            assert_eq!(named_skips(&rig), vec![], "src {s}");
             assert_ne!(rig.host.get(dst), 0, "src {s}");
         } else {
             assert_eq!(named_skips(&rig), vec![(format!("copy_data_src_{s}"), 1)], "src {s}");
@@ -1827,17 +1840,23 @@ fn r12_release_mem_selectors() {
     for data_sel in 0u32..8 {
         let rig = run(data_sel, 0, 1);
         let wrote = rig.host.rd64(at) != 0;
-        assert_eq!(wrote, matches!(data_sel, 1..=3), "data_sel {data_sel}");
+        // data_sel 3 and 4 are one device timestamp: no device stream measures it in this rig, named and not written; neither is a skip of its own.
+        assert_eq!(wrote, matches!(data_sel, 1..=2), "data_sel {data_sel}");
+        let c = rig.counts();
+        assert_eq!(
+            (c.timestamps, c.gpu_clock_refclk_100mhz, c.release_mem_system_clock_as_device_stamp, c.copy_data_system_clock_as_device_stamp),
+            (matches!(data_sel, 3 | 4) as u64, matches!(data_sel, 3 | 4) as u64, (data_sel == 4) as u64, 0),
+            "data_sel {data_sel}: one label count each"
+        );
         match data_sel {
-            3 => assert_eq!(named_skips(&rig), vec![("gpu_clock_unit_unproven".to_string(), 1)]),
-            4 => assert_eq!(named_skips(&rig), vec![("release_mem_system_clock_unproven".to_string(), 1)]),
+            3 | 4 => assert_eq!(named_skips(&rig), vec![("gpu_stamp_not_measured".to_string(), 1)], "data_sel {data_sel}"),
             5..=7 => assert_eq!(named_skips(&rig), vec![("release_mem_gds_data".to_string(), 1)], "data_sel {data_sel}"),
             _ => assert!(rig.reader.skips.is_empty()),
         }
     }
-    // The clock written for data_sel 3 is the host's one counter.
+    // No made-up clock: data_sel 3 with dst_sel 0 writes nothing here either.
     let rig = run(3, 0, 0);
-    assert_eq!(rig.host.rd64(at), 1);
+    assert_eq!(rig.host.rd64(at), 0);
     for int_sel in 0u32..8 {
         let rig = run(1, int_sel, 0);
         let sent = rig.host.eops.load(std::sync::atomic::Ordering::Relaxed);
@@ -2177,14 +2196,15 @@ fn r13_the_walk_names_the_registers_the_table_names_and_only_those() {
 #[test]
 fn r13_a_clear_names_the_unsourced_clear_state_values_and_a_push_or_pop_does_not() {
     use super::regs::regdisp::{CLEAR_STATE_VALUES_UNSOURCED as CLEARED, Class, class_of_addr, count};
-    // The refused registers among the nonzero defaults, by class (the context file's reset values: `regs::context_defaults`).
+    // The refused registers among the nonzero defaults, by class (the non-zero values CLEAR_STATE stores: `regvalid::console::clear_state`).
     let mut want = std::collections::HashMap::new();
-    for &(i, _) in super::regs::context_defaults() {
-        if let Some(c) = class_of_addr(CTX_BASE + 4 * i) {
+    for &(i, _) in &super::regs::regvalid::console::clear_state().words {
+        if let Some(c) = class_of_addr(CTX_BASE + 4 * u32::from(i)) {
             *want.entry(c).or_insert(0u64) += 1;
         }
     }
-    assert!(want.get(&Class::Reserved) >= Some(&1) && want.get(&Class::Unlisted) >= Some(&2), "{want:?}");
+    // (The reserved register 0x2836C has two console values, so the clear stores none: no reserved write is counted.)
+    assert!(want.get(&Class::Reserved).is_none() && want.get(&Class::Unlisted) >= Some(&2), "{want:?}");
     for words in [pkt(op::CLEAR_STATE, &[0]), pkt(op::CLEAR_STATE, &[3]), private(pop::CONTEXT_STATE, &[0]), private(pop::CONTEXT_STATE, &[3])] {
         let mut rig = Rig::new();
         let at = rig.place(&words);

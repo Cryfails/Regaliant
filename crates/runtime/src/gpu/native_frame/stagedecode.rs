@@ -3768,6 +3768,45 @@ mod r8_tests {
             }
         }
     }
+
+    /// Every field the decode takes only some values of (`Rule::Only`), on every register instance a production state holds a value of
+    /// (a console default, Mesa's clear-state value, AMD's reset value), holds a value the decode takes when the field's value is not 0. A
+    /// nonzero default that met a refusing field would refuse the first draw of a queue that never wrote the register (the SH defaults of the
+    /// draw stages: RSRC3 and RSRC4 of the PS, GS and HS, CHKSUM_HS, and the context defaults). A field that holds 0 is the state the file held
+    /// before the console defaults (every register 0): the fields whose rule takes only another value (the float mode and DX10 clamp of RSRC1,
+    /// FRONT_FACE_ALL_BITS, the console's zero RSRC words) are the ones the game writes with each program or pass, and a draw that does not is
+    /// refused by the field's own name, as it was.
+    #[test]
+    fn every_default_of_the_production_states_meets_the_stage_field_rules() {
+        let mut cleared = Regs::fresh();
+        cleared.clear_context();
+        let mut reset = Regs::fresh();
+        reset.clear_sh();
+        let mut bad = Vec::new();
+        let mut checked = 0;
+        for (state, regs) in [("fresh", Regs::fresh()), ("cleared", cleared), ("acb reset", reset)] {
+            for f in FIELDS {
+                let Rule::Only(values) = f.rule else { continue };
+                for k in 0..u32::from(f.inst) {
+                    let addr = f.addr + k * u32::from(f.stride);
+                    let (space, index) = match f.sp {
+                        Sp::Ctx => (crate::gpu::native_frame::regs::Space::Ctx, (addr - 0x28000) / 4),
+                        Sp::Sh => (crate::gpu::native_frame::regs::Space::Sh, (addr - 0xB000) / 4),
+                    };
+                    if !regs.proven(space, index) {
+                        continue;
+                    }
+                    checked += 1;
+                    let x = (regs.get(space, index) >> f.lo) & (((1u64 << f.w) - 1) as u32);
+                    if x != 0 && !values.contains(&x) {
+                        bad.push(format!("{state}: {} [{addr:#x}] bits {}..{} = {x:#x}, the decode takes {values:?}", f.row, f.lo, u32::from(f.lo) + u32::from(f.w) - 1));
+                    }
+                }
+            }
+        }
+        assert!(checked > 100, "{checked}");
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
 }
 
 /// The pixel stage's input words (SPI_BARYC_CNTL POS_FLOAT_ULC, FRONT_FACE_ALL_BITS and the four CNTL bits, SPI_PS_INPUT_CNTL CYL_WRAP).

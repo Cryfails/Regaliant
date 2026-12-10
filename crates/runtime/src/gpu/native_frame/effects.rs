@@ -117,7 +117,8 @@ pub trait Host: Send + Sync {
     fn frame_start_stale(&self, _a: u64, _len: u64) -> bool {
         false
     }
-    /// The GPU clock (100 MHz).
+    /// The GPU clock (100 MHz, 10 ns ticks; the unit source is best evidence, not proof: Linux amdgpu puts the Navi+ system and GPU clocks on the RLC
+    /// reference clock, `gamestamp`). The game's own stamps are measured by the device (`stamp`), not by this counter.
     fn clock(&self) -> u64;
     fn shutting_down(&self) -> bool;
     /// An end-of-pipe interrupt: wakes the title's event queues.
@@ -208,6 +209,12 @@ pub trait LiveCp: Send + Sync {
     fn copy(&self, dst: u64, src: u64, bytes: u64) -> Result<(), &'static str>;
     /// A fill of guest memory with `value` in the stream (DMA_DATA). Err: not recorded (named).
     fn fill(&self, dst: u64, value: u32, bytes: u64) -> Result<(), &'static str>;
+    /// A game GPU stamp in the stream at this place (`gamestamp`): a device timestamp after all earlier work (`top` false: RELEASE_MEM
+    /// data_sel 3 and 4) or when the command processor reaches it (`top` true: COPY_DATA source 9 and 10). The booking for `Effect::Stamp`, or the
+    /// refusal (named; the word is not written). None by default: no device stream measures it.
+    fn stamp(&self, _top: bool) -> Result<u64, &'static str> {
+        Err(super::gamestamp::name::NOT_MEASURED)
+    }
     /// The queue's FLIP packet is about to close its batch (L4): the display buffer `info` names is copied into the present ring in this
     /// batch. The ticket names the image the sink's present shows; None: no picture of this flip (named and counted by the live present).
     fn before_flip(&self, _info: &FlipInfo) -> Option<super::livepresent::Ticket> {
@@ -872,8 +879,8 @@ impl Reader {
             self.skips.note(name::COPY_DATA_SRC_UNREADABLE);
             return;
         }
-        if !matches!(src, 0 | 1 | 2 | 5 | 9) {
-            // GDS, performance counters, atomic returns and the system clock count: no value is proven for them; nothing is written.
+        if !matches!(src, 0 | 1 | 2 | 5 | 9 | 10) {
+            // GDS, performance counters and atomic returns: no value is proven for them; nothing is written.
             self.skips.note_detail(name::COPY_DATA_SRC_UNSUPPORTED, src);
             return;
         }
@@ -886,6 +893,15 @@ impl Reader {
                 self.skips.note_detail(name::REG_BEYOND_FILE, 3);
                 return;
             }
+        }
+        // A register nothing wrote has no value to copy: nothing is written, and a register destination is no longer proven (its value is
+        // not known either).
+        if src == 0 && !self.regs.proven_addr(src_v as u32) {
+            self.skips.note_detail(super::regs::regvalid::REGISTER_UNWRITTEN, src_v as u32);
+            if dst == 0 {
+                self.regs.unprove_addr(dst_a as u32);
+            }
+            return;
         }
         let live = self.live_recording();
         if let Some(l) = &live {
@@ -903,8 +919,9 @@ impl Reader {
                 return;
             }
         }
-        if src == 9 {
-            self.skips.note(name::GPU_CLOCK_UNIT_UNPROVEN);
+        if matches!(src, 9 | 10) {
+            self.copy_data_stamp(src, dst, dst_a, wide);
+            return;
         }
         let value = match src {
             0 => self.regs.by_addr(src_v as u32) as u64,
@@ -919,7 +936,6 @@ impl Reader {
                 }
             }
             5 => src_v,
-            9 => self.host.clock(),
             _ => 0,
         };
         match dst {
@@ -1012,6 +1028,17 @@ impl Reader {
         }
         if dst_sel == 1 || das {
             self.skips.note(name::DMA_DATA_DST_REGISTER_OR_GDS);
+            if das && dst_sel != 1 {
+                // PAL `PM4_ME_DMA_DATA` ordinal7 `das` 1 is a register destination (`daic` holds its address): the write is not carried out, so
+                // the registers it names (a byte address or an MMIO dword offset, as `write_by_addr` takes them) are no longer proven.
+                let dwords = if daic { 1 } else { (bytes / 4).max(1) };
+                for i in 0..dwords as u32 {
+                    self.regs.unprove_addr((dst as u32).wrapping_add(4 * i));
+                    if dst <= 0xFFFF {
+                        self.regs.unprove_addr((dst as u32).wrapping_add(i));
+                    }
+                }
+            }
             return;
         }
         // PAL `ME_DMA_DATA_dst_sel_enum` 2 `dst_nowhere`: the data goes nowhere.
@@ -1117,6 +1144,10 @@ impl Reader {
                     self.skips.note_detail(name::REG_BEYOND_FILE, 3);
                     return;
                 }
+                if !self.regs.proven_addr(src as u32) {
+                    self.skips.note_detail(super::regs::regvalid::REGISTER_UNWRITTEN, src as u32);
+                    return;
+                }
                 let v = self.regs.by_addr(src as u32);
                 if let Some(l) = &live {
                     // Behind recorded GPU work the register's value (the file's, in packet order) goes in the stream: one word with daic, else one fill.
@@ -1131,6 +1162,19 @@ impl Reader {
                 } else {
                     self.host.fill32(dst, v, (bytes / 4).max(1));
                 }
+            }
+        }
+    }
+
+    /// Counts one game GPU clock stamp under the census labels (not refusals): every form under `gpu_clock_refclk_100mhz`, the system clock forms
+    /// (RELEASE_MEM data_sel 4, COPY_DATA src_sel 10) also under their own. `copy`: COPY_DATA, else RELEASE_MEM. Three integer adds, no lock.
+    pub(super) fn count_clock_stamp(&mut self, system: bool, copy: bool) {
+        self.counts.gpu_clock_refclk_100mhz += 1;
+        if system {
+            if copy {
+                self.counts.copy_data_system_clock_as_device_stamp += 1;
+            } else {
+                self.counts.release_mem_system_clock_as_device_stamp += 1;
             }
         }
     }
@@ -1156,16 +1200,12 @@ impl Reader {
         if data_sel > 4 {
             self.skips.note(name::RELEASE_MEM_GDS_DATA);
         }
-        // PAL `ME_RELEASE_MEM_data_sel_enum`: 3 send_gpu_clock_counter (the engine's one counter, `Host::clock`), 4 send_system_clock_counter: no
-        // source separates its value or unit from 3, so it writes nothing. `int_sel`: 4 unconditionally_send_int_ctxid is an interrupt like 1 and 2;
+        // PAL `ME_RELEASE_MEM_data_sel_enum`: 3 send_gpu_clock_counter and 4 send_system_clock_counter (Linux `nvd.h`: "4 - send 64bit sys counter value"): both a
+        // device timestamp in the batch's command buffer (`gamestamp`). On a Navi+ part the system clock is the RLC reference clock, the GPU clock's own 100 MHz
+        // counter (Linux `amdgpu_atomfirmware.c`: "if asic is Navi+, the rlc reference clock is used for system clock"), and the game's one consumer divides by
+        // 100,000,000 (`gamestamp`): the same stamp, counted under its own label. `int_sel`: 4 unconditionally_send_int_ctxid is an interrupt like 1 and 2;
         // 5 and 6 send it on a compare of the word against cmp_data and 7 is undefined: the interrupt is not sent. `dst_sel` (bits 17:16): 0
         // memory_controller and 1 tc_l2 write the memory; 2 and 3 are GFX11 queue write pointer forms.
-        if data_sel == 4 {
-            self.skips.note(name::RELEASE_MEM_SYSTEM_CLOCK);
-        } else if data_sel == 3 {
-            // The stamp is written (at the completion of the batch), the unit of the count is not defined by any source: named once per stamp.
-            self.skips.note(name::GPU_CLOCK_UNIT_UNPROVEN);
-        }
         let int_sel_ok = !matches!(int_sel, 5..=7);
         if !int_sel_ok {
             self.skips.note_detail(name::RELEASE_MEM_INT_SEL_UNMODELLED, int_sel);
@@ -1175,7 +1215,7 @@ impl Reader {
         if !dst_ok {
             self.skips.note_detail(name::RELEASE_MEM_DST_SEL_UNMODELLED, dst_sel);
         }
-        let write = matches!(data_sel, 1..=3) && dst_ok;
+        let write = matches!(data_sel, 1..=4) && dst_ok;
         if let Some((s, slot)) = self.spine.clone() {
             // Lane S: the label, the clock stamp and the interrupt are effects of the queue's next batch, written by the
             // completion thread once the queue's timeline passes it. Counted here as the step 1 path counts them.
@@ -1195,8 +1235,13 @@ impl Reader {
                         self.counts.labels += 1;
                     }
                     _ => {
-                        effects.push(Effect::Stamp { addr: a });
+                        // The device's timestamp at this place, written to the word when the batch is done (`gamestamp`).
                         self.counts.timestamps += 1;
+                        self.count_clock_stamp(data_sel == 4, false);
+                        match self.live.as_ref().map_or(Err(super::gamestamp::name::NOT_MEASURED), |l| l.stamp(false)) {
+                            Ok(at) => effects.push(Effect::Stamp { addr: a, at, wide: true }),
+                            Err(n) => self.skips.note(n),
+                        }
                     }
                 }
             }
@@ -1235,12 +1280,11 @@ impl Reader {
                     self.counts.labels += 1;
                     self.book.note(a);
                 }
-                // 3 and 4: the title's GPU timestamps, the GPU clock.
+                // 3 and 4: the title's GPU timestamp: no device stream measures it here, named, not written.
                 _ => {
-                    let t = self.host.clock();
-                    self.host.wr64(a, t);
-                    self.host.note_cpu_label(a, 8);
+                    self.skips.note(super::gamestamp::name::NOT_MEASURED);
                     self.counts.timestamps += 1;
+                    self.count_clock_stamp(data_sel == 4, false);
                 }
             }
         }
@@ -1337,6 +1381,11 @@ impl Reader {
             }
             if !reg_in_windows(a as u32) {
                 self.skips.note_detail(name::REG_BEYOND_FILE, 3);
+                return Flow::Next;
+            }
+            if !self.regs.proven_addr(a as u32) {
+                // A register nothing wrote has no value to compare.
+                self.skips.note_detail(super::regs::regvalid::REGISTER_UNWRITTEN, a as u32);
                 return Flow::Next;
             }
             let v = self.regs.by_addr(a as u32) as u64;

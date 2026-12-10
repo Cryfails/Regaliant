@@ -2103,6 +2103,40 @@ fn the_clip_space_and_the_provoking_vertex_are_states_of_the_draw() {
 }
 
 #[test]
+fn the_line_rasterization_mode_is_a_state_of_the_line_draw() {
+    use vk::LineRasterizationModeEXT as M;
+    let base = regs_with(0x10d0980000);
+    // A triangle draw: the default mode whatever PA_SC_LINE_CNTL holds (must change nothing).
+    for word in [0, 0x1000, 0x800, 0x1800] {
+        let mut r = base.clone();
+        set(&mut r, 0x28BDC, word);
+        assert_eq!(state(&r, 1).unwrap().line_mode, M::DEFAULT, "{word:#x}");
+    }
+    // A line list with its width: the console default 0x1000 is the Bresenham mode (the diamond-exit rule), 0 the default mode, the
+    // perpendicular end caps the rectangular mode; the two together are refused by name.
+    let mut lines = base.clone();
+    lines.set(Space::Uc, 0x242, 2);
+    set(&mut lines, 0x28A08, 8);
+    for (word, want) in [(0, Ok(M::DEFAULT)), (0x1000, Ok(M::BRESENHAM)), (0x800, Ok(M::RECTANGULAR)), (0x1800, Err(ds::refusal::LINE_MODE_COMBINED))] {
+        let mut r = lines.clone();
+        set(&mut r, 0x28BDC, word);
+        assert_eq!(state(&r, 1).map(|s| s.line_mode), want, "{word:#x}");
+    }
+    // The state's other fields are the same as before for the field 0 and the field 1 (only the mode differs).
+    let (mut zero, mut one) = (lines.clone(), lines.clone());
+    set(&mut zero, 0x28BDC, 0);
+    set(&mut one, 0x28BDC, 0x1000);
+    let (a, mut b) = (state(&zero, 1).unwrap(), state(&one, 1).unwrap());
+    assert_eq!((a.topology, a.line_width), (vk::PrimitiveTopology::LINE_LIST, 1f32.to_bits()));
+    b.line_mode = a.line_mode;
+    assert_eq!(a, b);
+    // A line draw still refuses the fields no mode covers.
+    let mut r = lines.clone();
+    set(&mut r, 0x28BDC, 1 << 10);
+    assert_eq!(state(&r, 1).map(|s| s.line_mode), Err("raster_state:PA_SC_LINE_CNTL.LAST_PIXEL"));
+}
+
+#[test]
 fn a_depth_clamp_range_that_is_not_the_viewports_is_the_draws_own() {
     let base = regs_with(0x10d0980000);
     // Both Z clip disables: the clamp is on. PA_SC_VPORT_ZMIN_0 and ZMAX_0 as the rig's viewport range [0, 1]: the viewport's.

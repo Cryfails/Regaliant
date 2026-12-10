@@ -714,6 +714,113 @@ fn cs_every_compute_register_field_follows_its_rule() {
     }
 }
 
+/// Every value of COMPUTE_DISPATCH_TUNNEL.OFF_DELAY (10 bits) and IMMEDIATE (1 bit) leaves the launch exactly as 0 does, in each
+/// field alone and in both, and the console's own default (0x4FF) is among them. (Rows sh-0288, sh-0289.)
+#[test]
+fn cs_dispatch_tunnel_every_value_of_both_fields_runs_the_dispatch_the_same() {
+    let off = FIELDS.iter().find(|f| f.row == "sh-0289").unwrap();
+    let imm = FIELDS.iter().find(|f| f.row == "sh-0288").unwrap();
+    assert_eq!((off.index, off.lo, off.bits, off.rule), (0x27D, 0, 10, FieldRule::NoEffect));
+    assert_eq!((imm.index, imm.lo, imm.bits, imm.rule), (0x27D, 10, 1, FieldRule::NoEffect));
+    assert_eq!(off.address(), 0xB9F4);
+    let run = |word: u32| {
+        let mut r = regs();
+        r.set(Space::Sh, 0x27D, word);
+        let mut c = consumer(Some(program(vec![])), Box::new(Resolves), 0);
+        let v = c.consumer.dispatch(&at(), &direct_packet([3, 2, 1], 0), PROG, &r);
+        let rec = c.recorded.lock();
+        (v, rec.iter().map(|x| format!("{x:?}")).collect::<Vec<_>>())
+    };
+    let zero = run(0);
+    assert_eq!(zero.0, Verdict::Done);
+    assert_eq!(zero.1.len(), 1);
+    // All 2048 values of bits 10:0, and the register's other bits (the field table names none: a bit outside both fields is not read).
+    for w in 0..=0x7FFu32 {
+        assert_eq!(run(w), zero, "TUNNEL {w:#x}");
+    }
+    // The saved frames' state (the register 0) and the console default are the same verdict through `registers_refusal` too.
+    let p = program(vec![]);
+    for w in [0, 0x4FF, 0x7FF] {
+        let mut r = regs();
+        r.set(Space::Sh, 0x27D, w);
+        assert_eq!(registers_refusal(&r, &p, true), None, "{w:#x}");
+    }
+}
+
+/// The production state: a new queue (`Regs::fresh`) and a queue after ACB_RESET (`clear_sh`), with only the program, the thread counts and
+/// the two RSRC words written, pass `regvalid::dispatch` (the proof) and `registers_refusal` (the field rules), and the dispatch reaches the
+/// consumer. The test builds of `Regs::new` start proven and zero and never saw the console's SH defaults (the merge 72 fall).
+#[test]
+fn cs_a_dispatch_on_the_production_register_state_passes_the_proof_and_every_field_rule() {
+    use crate::gpu::native_frame::regs::regvalid;
+    let written = |mut r: Regs| {
+        // The game's own writes: the program address, the thread counts, RSRC1 and RSRC2 (no user data: RSRC2 is 0 here).
+        r.set(Space::Sh, REG_PGM_LO, 0x1234);
+        r.set(Space::Sh, REG_PGM_LO + 1, 0);
+        for k in 0..3 {
+            r.set(Space::Sh, REG_NUM_THREAD_X + k, LOCAL[k as usize]);
+        }
+        r.set(Space::Sh, REG_RSRC1, RSRC1_BASELINE);
+        r.set(Space::Sh, REG_RSRC2, 0);
+        r
+    };
+    let mut p = program(vec![]);
+    p.rsrc2 = 0;
+    let fresh = Regs::fresh();
+    let mut reset = Regs::fresh();
+    reset.clear_sh();
+    // A queue that was reset after it had written the game's registers, then wrote them again.
+    let mut again = written(Regs::fresh());
+    again.clear_sh();
+    for (name, r) in [("fresh", fresh), ("after ACB_RESET", reset), ("reset, then written again", again)] {
+        let r = written(r);
+        assert_eq!(regvalid::dispatch(&r), Ok(()), "{name}: {:?}", regvalid::dispatch_missing(&r));
+        assert_eq!(registers_refusal(&r, &p, true), None, "{name}");
+        assert_eq!(registers_refusal(&r, &p, false), None, "{name} wave32");
+        // The consumer takes it (through the field rules the production dispatch path runs).
+        let mut c = consumer(Some(p.clone()), Box::new(Resolves), 0);
+        assert_eq!(c.consumer.dispatch(&at(), &direct_packet([1, 1, 1], 0), PROG, &r), Verdict::Done, "{name}");
+        assert_eq!(c.recorded.lock().len(), 1, "{name}");
+    }
+}
+
+/// Every nonzero console default of the SH and UCONFIG files (`regvalid::console::fresh`, what a new queue holds; the ACB_RESET state is the
+/// same list) met with every field rule of `FIELDS` on the baseline dispatch: none is refused. A default that met a refusing rule would refuse
+/// every dispatch of a queue that never wrote the register (COMPUTE_DISPATCH_TUNNEL at 0x4FF did). Where it must change nothing: a register
+/// the rules do not name (COMPUTE_DESTINATION_EN_SE0..3, RSRC3 and CHKSUM of the draw stages) is not read.
+#[test]
+fn every_nonzero_console_default_meets_the_compute_rules() {
+    use crate::gpu::native_frame::regs::regvalid;
+    let p = program(vec![]);
+    let f = regvalid::console::fresh();
+    assert_eq!(regvalid::acbreset::state().values, f.sh, "ACB_RESET restores the same SH list");
+    let mut tested = 0;
+    for &(i, v) in &f.sh {
+        let mut r = regs();
+        r.set(Space::Sh, u32::from(i), v);
+        assert_eq!(registers_refusal(&r, &p, true), None, "SH {i:#x} default {v:#x}");
+        tested += 1;
+    }
+    for &(i, v) in &f.uc {
+        let mut r = regs();
+        r.set(Space::Uc, u32::from(i), v);
+        assert_eq!(registers_refusal(&r, &p, true), None, "UC {i:#x} default {v:#x}");
+        tested += 1;
+    }
+    // Every default at once on the baseline: also none.
+    let mut r = regs();
+    for &(i, v) in &f.sh {
+        r.set(Space::Sh, u32::from(i), v);
+    }
+    // (The baseline's own writes win over a default the game overwrites: RSRC1, RSRC2, the thread counts and the user data are not nonzero defaults.)
+    assert_eq!(registers_refusal(&r, &p, true), None);
+    assert!(tested >= 10, "{tested}");
+    // The nonzero SH defaults are the ten named in the register list: the table covers the ones a dispatch reads and the rest are not read.
+    let mut seen: Vec<u16> = f.sh.iter().map(|e| e.0).collect();
+    seen.sort_unstable();
+    assert_eq!(seen, [0x001, 0x007, 0x087, 0x100, 0x107, 0x216, 0x217, 0x219, 0x21A, 0x27D]);
+}
+
 #[test]
 fn cs_a_program_the_vgpr_pass_could_not_size_is_refused_by_the_passs_name_and_a_relative_one_is_bounded_by_the_allocation() {
     // Row sh 229 and gap-0007: an M0-relative program (`Extent::relative`) passes on its explicit base registers, as any program does,

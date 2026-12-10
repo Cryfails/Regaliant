@@ -911,3 +911,64 @@ mod receipt_tests {
         assert_eq!(port(1, |p| p.pending.back().unwrap().index), Ok(-1));
     }
 }
+
+#[cfg(test)]
+mod busy_tests {
+    use super::*;
+
+    /// `buffer_busy` (the answer of the live host to the private WAIT_SAFE_FOR_RENDERING, which waits "until the buffer is neither
+    /// scanned out nor waiting in the flip queue"): true for the buffer shown now and for any buffer index in the flip queue, ready or not,
+    /// at any place in it; false for every other index in the port's range, for a handle that is not the port's, and with no port open.
+    #[test]
+    fn videoout_buffer_busy_is_true_for_current_and_pending_and_false_otherwise() {
+        struct ResetPort;
+        impl Drop for ResetPort {
+            fn drop(&mut self) {
+                *PORT.lock() = None;
+            }
+        }
+        let _serial = PORT_TEST.lock();
+        let _reset = ResetPort;
+        let busy_of = |h: i32| -> Vec<i32> { (0..16).filter(|&i| buffer_busy(h, i)).collect() };
+        let flip = |index: i32, ready: bool, ticket: u64| Flip { index, arg: 0, submit_tsc: 0, ready, ticket, cpu: false };
+
+        // No port open: nothing is busy.
+        *PORT.lock() = None;
+        assert_eq!(busy_of(1), Vec::<i32>::new());
+
+        // Buffer 3 is shown; the queue holds 5 (not yet ready) and 9 (ready).
+        let mut p = Port::new(1);
+        p.current = 3;
+        p.pending.push_back(flip(5, false, 1));
+        p.pending.push_back(flip(9, true, 0));
+        *PORT.lock() = Some(p);
+        assert_eq!(busy_of(1), vec![3, 5, 9], "the shown buffer and both queued flips, whatever their state");
+        // Out-of-range indices are no buffer of the port.
+        assert!(!buffer_busy(1, 16) && !buffer_busy(1, 1000) && !buffer_busy(1, i32::MAX));
+        // Another handle is not the port: invalid, so not busy, whatever the port holds.
+        for h in [0, 2, -1, i32::MAX] {
+            assert_eq!(busy_of(h), Vec::<i32>::new(), "handle {h}");
+        }
+
+        // The front flip is shown: it becomes the current buffer, the old current is free, the rest stays queued.
+        port(1, |p| {
+            p.pending.pop_front();
+            p.current = 5;
+        })
+        .unwrap();
+        assert_eq!(busy_of(1), vec![5, 9]);
+        // Same buffer shown and queued again: still busy once it leaves the queue (it is the shown one).
+        port(1, |p| p.pending.push_back(flip(5, true, 0))).unwrap();
+        assert_eq!(busy_of(1), vec![5, 9]);
+        port(1, |p| {
+            p.pending.clear();
+        })
+        .unwrap();
+        assert_eq!(busy_of(1), vec![5], "an empty queue leaves the shown buffer only");
+        // Every index of the port's range, one at a time as the shown buffer: exactly that one is busy.
+        for k in 0..16 {
+            port(1, |p| p.current = k).unwrap();
+            assert_eq!(busy_of(1), vec![k]);
+        }
+    }
+}

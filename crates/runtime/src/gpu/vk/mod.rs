@@ -545,6 +545,7 @@ unsafe fn device_digest(app: &vk::ApplicationInfo<'_>, layers: &[*const c_char],
                 vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT<'static>, vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT<'static>,
                 vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT<'static>, vk::PhysicalDeviceDepthClipEnableFeaturesEXT<'static>,
                 vk::PhysicalDeviceDepthClipControlFeaturesEXT<'static>, vk::PhysicalDeviceProvokingVertexFeaturesEXT<'static>,
+                vk::PhysicalDeviceLineRasterizationFeaturesEXT<'static>,
                 direct::LegacyVertexAttributesFeatures,
             ).or_else(|| match s.as_raw() {
                 // The two structures of the depth clamp control and pipeline binary extensions this port declares itself (no ash binding).

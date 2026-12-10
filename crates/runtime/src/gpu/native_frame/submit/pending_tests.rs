@@ -89,7 +89,8 @@ fn pending_effect_forms_each_refuse_exactly_their_bytes() {
     let forms: Vec<(Effect, u64, u64)> = vec![
         (label(A, 7), A, 4),
         (Effect::Label { addr: A, value: 7, wide: true }, A, 8),
-        (Effect::Stamp { addr: A }, A, 8),
+        (Effect::Stamp { addr: A, at: 0, wide: true }, A, 8),
+        (Effect::Stamp { addr: A, at: 0, wide: false }, A, 4),
         (Effect::Words { words: vec![(A, 1), (A + 4, 2)], label: None, gpu: false, note: false }, A, 8),
     ];
     for (e, first, len) in forms {

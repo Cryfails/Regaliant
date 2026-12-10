@@ -73,8 +73,11 @@ pub const INITIATOR_KNOWN: u32 = INITIATOR_USE_THREAD_DIMENSIONS | INITIATOR_W32
 pub enum FieldRule {
     /// Read and acted on by the launch itself (the `why` names where and the test that exercises it).
     Acted,
-    /// No source we hold gives the field a meaning beyond its name. 0 (the state of a register no packet wrote: every save leaves it
-    /// there) passes; any other value is refused `cs_reg_field_undefined`. Nothing is guessed about what a nonzero value would do.
+    /// No source we hold gives the field a meaning beyond its name. 0 passes; any other value is refused `cs_reg_field_undefined`.
+    /// Nothing is guessed about what a nonzero value would do. The unwritten state of a register is the console's default where the
+    /// console's table names the register (`Regs::fresh`, `Regs::clear_sh`: `regvalid::console`), else 0 and unproven: a register
+    /// that has a nonzero console default and is rated here would refuse every dispatch of a queue that never wrote it, so such a
+    /// register must be rated by what its default means (the test `every_nonzero_console_default_meets_the_compute_rules`).
     Undefined,
     /// The RDNA2 ISA defines the field's effect on the program's results or its launch and nothing here models it: only the value
     /// every dispatch of the saved frames carries passes (the program is the one the translator was proven on); any other value is
@@ -127,6 +130,7 @@ impl Field {
 
 const SRC_NAME: &str = "Mesa src/amd/registers/gfx103.json and Linux gc_10_3_0_sh_mask.h name the field and give it no meaning; the RDNA2 ISA and the PAL PM4 headers do not mention it";
 const SRC_MODE: &str = "RDNA2 ISA 3.5 Table 4 (MODE register: FP_ROUND, FP_DENORM, DX10_CLAMP, IEEE, FP16_OVFL) and 3.12.1 Table 6 (round and denorm modes, dx10_clamp initialised from the stage RSRC1); Mesa gfx103.json for the fields' bits; the translation is made from the program's own header RSRC1 (translate/floatmode.rs, Spec::float_mode), so the dispatch's fields must equal the program's (Program rule)";
+const SRC_TUNNEL: &str = "COMPUTE_DISPATCH_TUNNEL (SH 0x27D, byte 0xB9F4: OFF_DELAY bits 9:0, IMMEDIATE bit 10; Mesa gfx103.json and Linux gc_10_3_0_sh_mask.h give the bits) is command state (Mesa ac_shadowed_regs.c Gfx10CsShShadowRange holds 0xB9F4) that tunnels a queue's dispatch waves ahead of the other queues, a scheduling control for the order the card runs waves of different queues in. The engine orders work across queues only by the game's own sync packets (a release, a wait, an event), and Vulkan gives no other cross-queue order; the PC way to say how urgent a queue is is the queue priority given at queue creation (VkDeviceQueueCreateInfo.pQueuePriorities), never a value per dispatch. So no value of either field reaches what a dispatch computes or writes, and the console's own default (0x4FF: OFF_DELAY 0xFF, IMMEDIATE 1, hle/libs/agc_defaults.rs, register type 0xBE7DCD73) is in force on every queue the game never wrote it on";
 const SRC_GDS: &str = "RDNA2 ISA: GDS is reached only by DS instructions with the GDS bit, DS_GWS_* and DS_ORDERED_COUNT; the store refuses every program that has one (direct/store/compute.rs binding_refusal: BindingKind::Gds is `compute_binding_unsupported:gds`, translate/mod.rs layout_fixed_unsupported:gds), so no dispatch that runs reads a GDS register";
 
 macro_rules! fld {
@@ -197,8 +201,8 @@ pub const FIELDS: &[Field] = &[
     fld!("sh-0286", "COMPUTE_RELAUNCH2.PAYLOAD", Sh, 0x22E, 0, 30, FieldRule::Undefined, SRC_NAME),
     fld!("sh-0284", "COMPUTE_RELAUNCH2.IS_EVENT", Sh, 0x22E, 30, 1, FieldRule::Undefined, SRC_NAME),
     fld!("sh-0285", "COMPUTE_RELAUNCH2.IS_STATE", Sh, 0x22E, 31, 1, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0289", "COMPUTE_DISPATCH_TUNNEL.OFF_DELAY", Sh, 0x27D, 0, 10, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0288", "COMPUTE_DISPATCH_TUNNEL.IMMEDIATE", Sh, 0x27D, 10, 1, FieldRule::Undefined, SRC_NAME),
+    fld!("sh-0289", "COMPUTE_DISPATCH_TUNNEL.OFF_DELAY", Sh, 0x27D, 0, 10, FieldRule::NoEffect, SRC_TUNNEL),
+    fld!("sh-0288", "COMPUTE_DISPATCH_TUNNEL.IMMEDIATE", Sh, 0x27D, 10, 1, FieldRule::NoEffect, SRC_TUNNEL),
     // The GDS registers (UCONFIG space, byte addresses 0x31028..0x31080): never read by a dispatch that runs.
     fld!("sh-0718", "GDS_ATOM_CNTL.AINC", Uc, 0x40A, 0, 6, FieldRule::NoEffect, SRC_GDS),
     fld!("sh-0720", "GDS_ATOM_CNTL.UNUSED1", Uc, 0x40A, 6, 2, FieldRule::NoEffect, SRC_GDS),

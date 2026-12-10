@@ -615,6 +615,10 @@ pub trait CmdOps: Send + Sync {
     /// A batch of queue `slot` begins (`end` false: its first command; it completes at timeline value `value`) or ends (`end` true: its last,
     /// after the images went home; `value` is not used) in `cb`: the engine's GPU timer writes a timestamp (`gputime`). Nothing by default.
     fn gpu_stamp(&self, _slot: usize, _cb: vk::CommandBuffer, _end: bool, _value: u64) {}
+    /// A game GPU stamp of queue `slot` at this place of `cb` (`gamestamp::record`): its booking, or the refusal. None by default.
+    fn game_stamp(&self, _slot: usize, _cb: vk::CommandBuffer, _top: bool) -> Result<u64, &'static str> {
+        Err(super::gamestamp::name::NOT_MEASURED)
+    }
     fn image_barrier(&self, cb: vk::CommandBuffer, image: vk::Image, aspect: vk::ImageAspectFlags, step: ImgStep);
     /// The images a closing batch returns to their home layout (`imagelife`), in one call. Each image is then in its home layout, which
     /// the bindless key table is told (`note_steps`).
@@ -647,7 +651,14 @@ pub struct VkOps;
 
 impl CmdOps for VkOps {
     fn gpu_stamp(&self, slot: usize, cb: vk::CommandBuffer, end: bool, value: u64) {
+        if !end {
+            super::gamestamp::begin(slot, cb);
+        }
         super::gputime::stamp(slot, cb, end, value);
+    }
+
+    fn game_stamp(&self, slot: usize, cb: vk::CommandBuffer, top: bool) -> Result<u64, &'static str> {
+        super::gamestamp::record(slot, cb, top)
     }
 
     fn barrier_all(&self, cb: vk::CommandBuffer) {
@@ -866,6 +877,13 @@ impl SpineRecorder {
             self.arena.note_gpu_write(&b, self.slot, self.spine.open_value(self.slot), kind);
         }
         Some(cb)
+    }
+
+    /// A game GPU stamp (`LiveCp::stamp`) in the open batch's command buffer. No barrier and no end of a rendering instance: a timestamp
+    /// orders itself after the earlier work (vkCmdWriteTimestamp2) and may be written inside an instance (the engine sets no view mask).
+    fn cp_stamp(&mut self, top: bool) -> Result<u64, &'static str> {
+        let cb = self.begin().ok_or_else(|| self.failed.take().unwrap_or("live_no_command_buffer"))?;
+        self.ops.game_stamp(self.slot, cb, top)
     }
 
     /// Before a CP op: everything earlier has completed (see [`CmdOps::barrier_cp`]); nothing before it is a hazard now.
@@ -2910,6 +2928,10 @@ impl LiveCp for LiveQueue {
         done.map_err(|n| self.unrecorded(d, n))
     }
 
+    fn stamp(&self, top: bool) -> Result<u64, &'static str> {
+        self.rec.lock().cp_stamp(top)
+    }
+
     fn before_flip(&self, info: &FlipInfo) -> Option<super::livepresent::Ticket> {
         // Only the gfx queue's flip, and only with a present worker to show the picture.
         if !self.gfx || !super::present::started() {
@@ -3989,6 +4011,10 @@ mod tests {
         }
         fn fill_buffer(&self, cb: vk::CommandBuffer, _b: vk::Buffer, offset: u64, size: u64, v: u32) {
             self.0.lock().push((cb.as_raw(), format!("fill {offset:#x} {size} {v:#x}")));
+        }
+        fn game_stamp(&self, _slot: usize, cb: vk::CommandBuffer, top: bool) -> Result<u64, &'static str> {
+            self.0.lock().push((cb.as_raw(), format!("write_timestamp top={top}")));
+            Ok(0x77)
         }
     }
 
@@ -6223,6 +6249,29 @@ mod tests {
         r.leaf.begin(cb);
         r.queue.rec.lock().cp_fill(r.buf(a + 0x3000, 0x40), 1).unwrap();
         assert!(!r.leaf.is_open(cb));
+    }
+
+    /// A game GPU stamp (RELEASE_MEM data_sel 3, COPY_DATA source 9) is a timestamp in the open batch's command buffer at its place: it adds
+    /// no barrier and does not end a rendering instance; with nothing recorded it opens the batch's command buffer (the stamp is its work).
+    #[test]
+    fn live_stamp_goes_in_the_open_batch_without_ending_rendering() {
+        let r = Rig::new(true);
+        let value = r.spine.open_value(r.slot);
+        assert!(!r.spine.holds_work(r.slot));
+        assert_eq!(r.queue.stamp(false), Ok(0x77));
+        assert!(r.spine.holds_work(r.slot), "the stamp opened the batch's command buffer");
+        let cb = r.queue.rec.lock().cmd();
+        r.leaf.begin(cb);
+        assert_eq!(r.queue.stamp(true), Ok(0x77));
+        assert!(r.leaf.is_open(cb), "a timestamp does not end the instance");
+        r.leaf.close_if(cb);
+        r.spine.flush(r.slot).unwrap();
+        let ops = r.ops_of(value);
+        let stamps: Vec<&String> = ops.iter().filter(|o| o.starts_with("write_timestamp")).collect();
+        assert_eq!(stamps, vec!["write_timestamp top=false", "write_timestamp top=true"], "{ops:?}");
+        assert!(!ops.iter().any(|o| o == "barrier_cp"), "{ops:?}");
+        assert_eq!(ops.iter().filter(|o| *o == "barrier_all").count(), 1, "only the batch's first-command barrier: {ops:?}");
+        assert!(index_of(&ops, "write_timestamp top=true") < index_of(&ops, "end_rendering"), "{ops:?}");
     }
 
     #[test]

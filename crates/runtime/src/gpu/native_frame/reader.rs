@@ -9,7 +9,7 @@
 //! semantics. Draws and dispatches are decoded and counted (by form), not run, and their indirect
 //! arguments are not read (the GPU writes them, and no GPU work runs: no unproven read).
 
-use super::compute::{At, ComputeBook, DispatchPacket, GuestRange, ProgramRegistry, refusal};
+use super::compute::{At, ComputeBook, DispatchPacket, GuestRange, ProgramRegistry, Verdict, refusal};
 use super::effects::{Host, LabelBook, addr64, compare};
 use super::regs::{REG_VGT_INDEX_TYPE, Regs, Space};
 use super::savefmt::{CpuVer, RegSeed};
@@ -267,6 +267,9 @@ pub struct Reader {
     sub_stopped: bool,
     /// Compute dispatch accounting and the dispatch consumer (`compute.rs`); None: dispatches are only counted by form.
     pub cs: Option<ComputeBook>,
+    /// M3 (live consumers, `live.rs`): the queue's CP operations that go in its command stream, and the guard of what the
+    /// consumers read. None (the default, and every replay): the reader runs its CP operations on the CPU as before.
+    pub live: Option<Arc<dyn super::effects::LiveCp>>,
     pub(super) index_base: u64,
     pub(super) index_count: u32,
     pub(super) num_instances: u32,
@@ -310,6 +313,7 @@ impl Reader {
             spine_error: None,
             sub_stopped: false,
             cs: None,
+            live: None,
             index_base: 0,
             index_count: 0,
             num_instances: 1,
@@ -699,13 +703,26 @@ impl Reader {
                 self.notify(opcode, h, at, n, p);
             }
             op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT => {
+                self.probe_cmd("dispatch", opcode, self.counts.dispatches + 1);
                 self.dispatch(opcode, h, n, p);
                 self.notify(opcode, h, at, n, p);
             }
-            op::WRITE_DATA => self.write_data(n, p),
-            op::COPY_DATA => self.copy_data(p),
-            op::DMA_DATA => self.dma_data(p),
-            op::RELEASE_MEM => self.release_mem(p),
+            op::WRITE_DATA => {
+                self.probe_cmd("cp write_data", opcode, self.counts.write_data + 1);
+                self.write_data(n, p)
+            }
+            op::COPY_DATA => {
+                self.probe_cmd("cp copy_data", opcode, self.counts.copy_data + 1);
+                self.copy_data(p)
+            }
+            op::DMA_DATA => {
+                self.probe_cmd("cp dma_data", opcode, self.counts.dma_data + 1);
+                self.dma_data(p)
+            }
+            op::RELEASE_MEM => {
+                self.probe_cmd("cp release_mem", opcode, self.counts.release_mem + 1);
+                self.release_mem(p)
+            }
             op::WAIT_REG_MEM => return self.wait_reg_mem(p(0), addr64(p(1), p(2)), false, p(3) as u64, p(4) as u64),
             op::WAIT_REG_MEM64 => return self.wait_reg_mem(p(0), addr64(p(1), p(2)), true, addr64(p(3), p(4)), addr64(p(5), p(6))),
             op::COND_EXEC => {
@@ -844,7 +861,9 @@ impl Reader {
     /// core's stage prepare or raw memory, not through `Host`, so `before_cpu_read` does not see them. A reader that has
     /// one holds every ordered cross-queue wait until the writer's batch has published (`Spine::wait_mem_for`).
     pub(super) fn consumers_read_unguarded(&self) -> bool {
-        self.hook.is_some() || self.cs.as_ref().is_some_and(|c| c.sink.is_some())
+        // (A live engine's consumers read through its arena, which refuses a word a pending GPU write has not published and
+        // answers an unpublished CP word from its overlay: that is their guard.)
+        self.live.is_none() && (self.hook.is_some() || self.cs.as_ref().is_some_and(|c| c.sink.is_some()))
     }
 
     /// Hands a draw or dispatch to the hook (one `Option` test when there is none).
@@ -871,7 +890,10 @@ impl Reader {
     }
 
     fn dispatch(&mut self, opcode: u32, h: u32, n: u64, p: &dyn Fn(u64) -> u32) {
-        self.note_unrun_writer();
+        // A live engine runs the dispatches its consumer records: only one it did not run keeps `complete_writes` back.
+        if self.live.is_none() {
+            self.note_unrun_writer();
+        }
         self.counts.dispatches += 1;
         if opcode == op::DISPATCH_INDIRECT {
             self.counts.indirect_dispatches += 1;
@@ -880,15 +902,16 @@ impl Reader {
         if predicated {
             self.skips.note(name::PREDICATION_NOT_APPLIED);
         }
-        if self.cs.is_some() {
-            self.cs_dispatch(opcode, predicated, n, p);
+        let verdict = if self.cs.is_some() { self.cs_dispatch(opcode, predicated, n, p) } else { None };
+        if self.live.is_some() && verdict != Some(Verdict::Done) {
+            self.note_unrun_writer();
         }
     }
 
     /// The compute accounting of one dispatch: its program (by the registered content hash), direct or
     /// indirect, and the consumer if one is installed. The indirect arguments are not read here (the GPU
     /// writes them): the packet names their range.
-    fn cs_dispatch(&mut self, opcode: u32, predicated: bool, n: u64, p: &dyn Fn(u64) -> u32) {
+    fn cs_dispatch(&mut self, opcode: u32, predicated: bool, n: u64, p: &dyn Fn(u64) -> u32) -> Option<Verdict> {
         let indirect = opcode == op::DISPATCH_INDIRECT;
         // Direct: [x, y, z, initiator]. Indirect, compute queues: [address lo, address hi, initiator];
         // graphics ring: [offset from the SET_BASE base, initiator] (as the old core reads them).
@@ -909,9 +932,8 @@ impl Reader {
         };
         let at = At { queue: self.queue, submit: self.counts.submits, packet: self.cur_packet, seq: self.counts.packets };
         let addr = super::compute::program_address(&self.regs);
-        if let Some(cs) = self.cs.as_mut() {
-            cs.dispatch(&*self.host, &at, packet, addr, &self.regs, indirect);
-        }
+        let cs = self.cs.as_mut()?;
+        cs.dispatch(&*self.host, &at, packet, addr, &self.regs, indirect)
     }
 
     /// Lane S: a draw or dispatch was decoded and not run (nothing runs yet): `complete_writes` stays below this submission.
@@ -922,7 +944,18 @@ impl Reader {
         }
     }
 
+    /// `DS_HEAP_PROBE`: the command whose GPU writes follow (one relaxed flag read when the probe is off).
+    #[inline]
+    fn probe_cmd(&self, what: &'static str, opcode: u32, number: u64) {
+        if crate::heapprobe::on() {
+            crate::heapprobe::set_cmd(crate::heapprobe::Cmd { what, queue: self.queue, submit: self.counts.submits, seq: self.counts.packets, opcode, packet: self.cur_packet, number, program: 0 });
+        }
+    }
+
     fn set_range(&mut self, space: Space, first: u32, n: u64, p: &dyn Fn(u64) -> u32) {
+        if space == Space::Sh && crate::heapprobe::on() {
+            crate::heapprobe::note_sh(first, n.saturating_sub(1) as u32, self.cur_packet);
+        }
         for i in 1..n {
             self.regs.set(space, first + (i - 1) as u32, p(i));
         }
@@ -939,6 +972,11 @@ impl Reader {
         }
         if !self.before_cpu_read(a, 8 * n as u64) {
             return;
+        }
+        if space == Space::Sh && crate::heapprobe::on() {
+            for i in 0..n as u64 {
+                crate::heapprobe::note_sh(self.host.rd32(a + 8 * i) & 0xFFFF, 1, self.cur_packet);
+            }
         }
         // A table on a page the CPU rewrote in this frame is read as this submission saw it, dword by dword.
         let versioned = self.cpu_pages.as_ref().is_some_and(|c| c.touches(a, 8 * n as u64));

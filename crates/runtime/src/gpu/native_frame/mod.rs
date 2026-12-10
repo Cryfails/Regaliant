@@ -19,9 +19,11 @@
 //! Rows (the NFRAME rows, once per armed NPASS window, token order append-only, lane T scores
 //! them): see `render_rows`.
 
+pub mod boot;
 pub(crate) mod detile;
 pub(crate) mod dccextent;
 pub mod bindless;
+pub mod readinplace;
 pub mod census;
 #[cfg(test)]
 mod cmdscan;
@@ -34,12 +36,22 @@ pub mod gimgcmp;
 pub mod compute;
 pub mod effects;
 pub mod file_host;
+pub mod copyfresh;
 pub mod copyproof;
 pub mod fillproof;
 mod guest;
+pub mod imagelife;
+pub mod flipstats;
+pub mod gputime;
+pub mod lockstat;
 pub mod images;
 pub mod gpudetile;
 pub mod issue;
+pub mod live;
+pub mod live_draw;
+pub mod live_ring;
+pub(crate) mod livepresent;
+pub(crate) mod importrule;
 pub mod memstat;
 pub mod metaclear;
 pub mod mipproof;
@@ -61,12 +73,16 @@ pub mod setpool;
 pub mod savefmt;
 pub mod storecap;
 pub mod submit;
+pub mod wordbook;
 pub mod targets;
 pub mod trace;
 pub(crate) mod worker;
+pub mod wwprobe;
+#[cfg(feature = "live5-timing")]
+pub mod live5time;
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 pub use effects::{FlipInfo, Host, LabelBook, LiveHost, SparseHost};
@@ -93,6 +109,38 @@ pub fn enabled_by(value: Option<&str>) -> bool {
     value == Some("1")
 }
 
+/// Whether the Vulkan device is made with the shader-object features for the live native frame: the native reader is
+/// selected (`DS_NATIVE_FRAME=1`) and live consumers are asked for (`DS_NATIVE_STORE` set to a non-empty value, as
+/// `live::install` reads it). Nothing else decides it: not the old native_pass level, not its hooks. Pure on its inputs.
+pub fn live_device_wanted_by(frame: Option<&str>, store: Option<&str>) -> bool {
+    enabled_by(frame) && live::store_path_from(store).is_some()
+}
+
+/// `live_device_wanted_by` on the process environment: asked by `vk::init` before the device is made (the window's
+/// startup calls it ahead of `exec::enabled`, so `live::before_device` there comes too late).
+pub fn live_device_wanted() -> bool {
+    selected() && live::store_path_from(std::env::var("DS_NATIVE_STORE").ok().as_deref()).is_some()
+}
+
+/// The one boot line of the live native frame (the first queue worker's install result decides it): whether the
+/// shader-object device is up, whether the live consumers are installed and the store loaded, or the named reason not.
+/// `took` is that worker's install time (the store load is in it; the other queues wait on the same load).
+fn boot_line(result: &Result<bool, String>, took: std::time::Duration) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let device = if crate::gpu::vk::try_ctx().is_some_and(|c| c.direct.is_some()) { "shader_object" } else { "none" };
+        let ms = took.as_millis();
+        match result {
+            Ok(true) => crate::info!("NFRAME LIVE boot: device={device} consumers=installed store=loaded install_ms={ms}"),
+            Ok(false) => {
+                let why = if live::store_path_from(std::env::var("DS_NATIVE_STORE").ok().as_deref()).is_none() { "DS_NATIVE_STORE is not set" } else { "the reader has no spine slot or compute book" };
+                crate::info!("NFRAME LIVE boot: device={device} consumers=not installed store=not loaded reason={why}");
+            }
+            Err(e) => crate::info!("NFRAME LIVE boot: device={device} consumers=not installed store=not loaded reason={e} install_ms={ms}"),
+        }
+    });
+}
+
 // ---------------------------------------------------------------------------------------------
 // Present hook (lane P)
 // ---------------------------------------------------------------------------------------------
@@ -104,6 +152,11 @@ pub fn enabled_by(value: Option<&str>) -> bool {
 /// pixel format code. It must return at once (the reader never waits for the display).
 pub trait FlipSink: Send + Sync {
     fn flip(&self, ordinal: u64, address: u64, width: u32, height: u32, format: u32);
+    /// `flip`, with the native present image the live engine copied the display buffer into (L4: `livepresent`); None: no picture was
+    /// made for this flip. A sink that does not show native images ignores the ticket.
+    fn flip_with(&self, ordinal: u64, address: u64, width: u32, height: u32, format: u32, _ticket: Option<livepresent::Ticket>) {
+        self.flip(ordinal, address, width, height, format);
+    }
 }
 
 struct NoSink;
@@ -240,6 +293,13 @@ impl Skips {
 
     pub fn note_detail(&mut self, name: &'static str, detail: u32) {
         *self.map.entry((name, detail)).or_insert(0) += 1;
+    }
+
+    /// `n` refusals of `name` at once (the live consumers' holes, counted by name between two submissions).
+    pub fn note_count(&mut self, name: &'static str, n: u64) {
+        if n > 0 {
+            *self.map.entry((name, NO_DETAIL)).or_insert(0) += n;
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -638,6 +698,12 @@ pub fn status_rows() -> Vec<String> {
         };
         render_rows(&end)
     };
+    if let Some(r) = live::row() {
+        rows.push(r);
+    }
+    if let Some(r) = live::locks_row() {
+        rows.push(r);
+    }
     let seen = FLIPS_SEEN.load(Ordering::Relaxed);
     match PRESENT_TOTALS.read().as_ref() {
         Some(totals) => {
@@ -677,11 +743,16 @@ pub(super) fn intake(queue_id: u32, buffers: Vec<(u64, u32)>) {
     enqueue(super::queue(queue_id), buffers);
 }
 
+/// Submissions the title has made in this process, all queues (one relaxed add each): what a live hook's cached verdict is keyed by
+/// (`live::Hooks`), so a verdict is not reused once the title has submitted work its readers have not yet taken.
+pub(crate) static SUBMIT_TOTAL: AtomicU64 = AtomicU64::new(0);
+
 /// Numbers and queues one submission; None for an empty one.
 fn enqueue(q: &super::Queue, buffers: Vec<(u64, u32)>) -> Option<u64> {
     if buffers.is_empty() {
         return None;
     }
+    SUBMIT_TOTAL.fetch_add(1, Ordering::Release);
     let mut g = q.pending.lock();
     let index = q.submitted.fetch_add(1, Ordering::SeqCst) + 1;
     g.push_back(super::Submission {
@@ -722,9 +793,22 @@ pub(super) fn worker(q: &'static super::Queue, name: &str) {
         Ok(spine) => reader.attach_spine(spine),
         Err(n) => reader.spine_error = Some(n),
     }
+    // The reader is an engine thread of its queue: its blocked time and its CPU time are booked to the queue (`flipstats`).
+    if let Some((_, slot)) = &reader.spine {
+        flipstats::register_thread(flipstats::reader_role(*slot));
+    }
     let mut cs = compute::ComputeBook::live();
     cs.spine = reader.spine.clone();
     reader.cs = Some(cs);
+    // M3: with DS_NATIVE_STORE set, the readback compute runs live (a draw is named, not run); unset, nothing is installed.
+    let installing = std::time::Instant::now();
+    let installed = live::install(&mut reader);
+    boot_line(&installed, installing.elapsed());
+    match installed {
+        Ok(true) => crate::info!("native_frame[{name}]: live consumers installed"),
+        Ok(false) => {}
+        Err(e) => crate::error!("native_frame[{name}]: live consumers not installed: {e}"),
+    }
     loop {
         super::prio::apply();
         let batch = {
@@ -733,12 +817,18 @@ pub(super) fn worker(q: &'static super::Queue, name: &str) {
                 if let Some(b) = g.pop_front() {
                     break b;
                 }
+                // (The reader has nothing to take: idle, booked by site and queue.)
+                let idle = std::time::Instant::now();
                 q.cv.wait(&mut g);
+                flipstats::blocked_since(flipstats::SITE_FEED_IDLE, idle);
             }
         };
         if batch.ctl.is_none() {
             window_step(&mut reader, true);
             reader.run_submission(&batch.bufs);
+            if let Some(l) = reader.live.clone() {
+                l.end_submission(&mut reader.skips);
+            }
             window_step(&mut reader, false);
         }
         // (A replay control entry has nothing to do here: no GPU work to complete, no state to keep.)
@@ -757,3 +847,5 @@ mod compute_tests;
 mod source_wall;
 #[cfg(test)]
 mod fmtbuf_device_tests;
+#[cfg(test)]
+mod live_window_tests;

@@ -44,6 +44,17 @@ impl NativeImages {
             .tiling(vk::ImageTiling::OPTIMAL)
             .usage(usage)
             .initial_layout(vk::ImageLayout::UNDEFINED);
+        // The live engine runs its compute queues on a family of their own where the device has one: an image used by queues of more
+        // than one family is `CONCURRENT` over exactly those families (`imagelife::sharing_families`); the replay's one queue keeps
+        // `EXCLUSIVE`.
+        let mut families = vec![c.queue_family];
+        families.extend(c.compute.as_ref().map(|k| k.family));
+        let sharing = super::imagelife::sharing_families(self.live_retire, &families);
+        super::imagelife::note_made(&sharing);
+        let ci = match &sharing {
+            Some(f) => ci.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(f),
+            None => ci,
+        };
         let image = unsafe { c.device.create_image(&ci, None) }.map_err(|e| {
             crate::warn!("native images: vkCreateImage {:?} {}x{} lv{} x{}: {e}", p.format, p.width, p.height, p.levels, p.layers);
             name::IMAGE_CREATE
@@ -151,7 +162,7 @@ impl NativeImages {
                     self.ledger.named.insert(p.base);
                 }
                 for n in now {
-                    io.holes.hole(Hole { name: n, addr: p.base, at: None, area: Some(Area { surface: p.base, x: 0, y: 0, w: p.width, h: p.height }), detail: None });
+                    io.holes.hole(Hole { name: n, addr: p.base, at: None, area: Some(Area { surface: p.base, x: 0, y: 0, w: p.width, h: p.height }), detail: None, span: None });
                 }
             } else {
                 unnamed = defer_dcc_hole(names, store_only);
@@ -217,7 +228,7 @@ impl NativeImages {
     pub(super) fn name_deferred_holes(&mut self, io: &mut Io<'_>, image: u64, key: u64, lo: u32, hi: u32, layers: (u32, u32)) {
         let Some((names, w, h)) = self.take_deferred_holes(image, key, lo, hi, layers) else { return };
         for n in names {
-            io.holes.hole(Hole { name: n, addr: image, at: None, area: Some(Area { surface: image, x: 0, y: 0, w, h }), detail: None });
+            io.holes.hole(Hole { name: n, addr: image, at: None, area: Some(Area { surface: image, x: 0, y: 0, w, h }), detail: None, span: None });
         }
     }
 

@@ -167,7 +167,9 @@ impl Taint {
     /// A refused, skipped or tainted command wrote (or should have written) `rect` of the surface at `base`.
     pub fn image_note(&mut self, base: u64, rect: Rect, cmd: u64) {
         let v = self.images.entry(base).or_default();
-        if !v.iter().any(|&(r, c)| r == rect && c == cmd) {
+        // A command's notes for a surface are made one after another (a command holds the book alone), so a repeat of this one is the
+        // last entry: no pass over the notes of every earlier command that drew to the surface.
+        if v.last() != Some(&(rect, cmd)) {
             v.push((rect, cmd));
         }
     }

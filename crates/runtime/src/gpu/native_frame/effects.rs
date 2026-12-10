@@ -705,6 +705,12 @@ impl Reader {
             self.skips.note_detail(name::CP_ENGINE_SEL_UNDEFINED, crate::hle::libs::agc_cmd::op::WRITE_DATA);
             return;
         }
+        // PAL `PM4_ME_WRITE_DATA` ordinal3 for a memory destination: reserved3 1:0 below dst_mem_addr_lo 31:2: a reserved bit set writes nothing.
+        // Cost: one AND per WRITE_DATA.
+        if matches!(dst, 1 | 2 | 5) && p(1) & 3 != 0 {
+            self.skips.note(name::WRITE_DATA_ADDRESS_RESERVED_BITS);
+            return;
+        }
         match dst {
             1 | 2 | 5 => {
                 let len = 4 * count.max(1);
@@ -788,6 +794,14 @@ impl Reader {
         }
         if (c >> 29) & 1 != 0 {
             self.skips.note(name::COPY_DATA_PQ_EXE_STATUS);
+            return;
+        }
+        // PAL `PM4_ME_COPY_DATA`: a memory source (src_sel 1, 2) is `src_32b_addr_lo` (reserved 1:0) for count_sel 32 bits of data and `src_64b_addr_lo`
+        // (reserved 2:0) for 64 bits; a memory destination (dst_sel 1, 2, 5) is `dst_32b_addr_lo` / `dst_64b_addr_lo` likewise. A reserved bit set: not carried out.
+        // Cost: two ANDs per COPY_DATA.
+        let reserved = if wide { 7 } else { 3 };
+        if (matches!(src, 1 | 2) && p(1) & reserved != 0) || (matches!(dst, 1 | 2 | 5) && p(3) & reserved != 0) {
+            self.skips.note(name::COPY_DATA_ADDRESS_RESERVED_BITS);
             return;
         }
         if matches!(src, 1 | 2) && !self.host.mapped(src_v, if wide { 8 } else { 4 }) {
@@ -1036,7 +1050,16 @@ impl Reader {
         if !dst_ok {
             self.skips.note_detail(name::RELEASE_MEM_DST_SEL_UNMODELLED, dst_sel);
         }
-        let write = matches!(data_sel, 1..=3) && dst_ok;
+        // PAL `PM4_ME_RELEASE_MEM` ordinal4: address_lo_32b (reserved 1:0) and address_lo_64b (reserved 2:0). The packet writes a 32-bit word for data_sel 1
+        // and a 64-bit value for 2 and 3: the 32-bit layout's reserved bits (1:0) are reserved in both layouts and are refused for every write; bit 2 is
+        // reserved only in the 64-bit layout, which is the one a 64-bit data_sel 2 uses (data_sel 3 names no width: bit 2 is not refused there).
+        // The word is not written; the interrupt the packet asks for is not tied to the address and is still sent. Cost: one AND per RELEASE_MEM.
+        let reserved = if data_sel == 2 { 7 } else { 3 };
+        let addr_ok = !matches!(data_sel, 1..=3) || p(2) & reserved == 0;
+        if !addr_ok && dst_ok {
+            self.skips.note(name::RELEASE_MEM_ADDRESS_RESERVED_BITS);
+        }
+        let write = matches!(data_sel, 1..=3) && dst_ok && addr_ok;
         if let Some((s, slot)) = self.spine.clone() {
             // Lane S: the label, the clock stamp and the interrupt are effects of the queue's next batch, written by the
             // completion thread once the queue's timeline passes it. Counted here as the step 1 path counts them.
@@ -1168,6 +1191,12 @@ impl Reader {
             if !compare(func, v & mask, reference & mask) {
                 self.skips.note(name::WAIT_REG_UNMATCHED);
             }
+            return Flow::Next;
+        }
+        // PAL `mem_poll_addr_lo`: reserved1 1:0 in `PM4_ME_WAIT_REG_MEM`, reserved1 2:0 in `PM4_ME_WAIT_REG_MEM64`. Cost: one AND per memory wait.
+        let reserved: u64 = if wide { 7 } else { 3 };
+        if a & reserved != 0 {
+            self.skip_wait(a, name::WAIT_REG_MEM_ADDRESS_RESERVED_BITS);
             return Flow::Next;
         }
         let bytes = if wide { 8 } else { 4 };

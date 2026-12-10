@@ -76,6 +76,10 @@ use rdna::translate::{self as tr, BindingKind};
 pub mod refusal {
     pub const DRAW_OPCODE_UNSUPPORTED: &str = "draw_opcode_unsupported";
     pub const DRAW_PREDICATED: &str = "draw_predicated_unproven";
+    /// A draw on a queue whose NUM_INSTANCES was never set (by its packet or SET_UCONFIG_REG_INDEX index 3, or by a saved frame's seed): PAL's
+    /// NUM_INSTANCES packet carries only a 32-bit count and no source gives the value the hardware holds before the first one, so the old core's start
+    /// value 1 is not used. Cost: one bool test per draw.
+    pub const NUM_INSTANCES_UNSET: &str = "num_instances_unset";
     /// A live engine: the batch the draw records into closed while its image uses were declared (another queue's image had to be
     /// waited for), twice running. Vulkan (`vkEndCommandBuffer`): nothing is recorded into an ended command buffer.
     pub const DRAW_BATCH_SPLIT: &str = "draw_batch_split";
@@ -3583,6 +3587,9 @@ impl DrawLane {
         }
         if c.predicated {
             return Err(Skip::of(refusal::DRAW_PREDICATED));
+        }
+        if !c.num_instances_set {
+            return Err(Skip::of(refusal::NUM_INSTANCES_UNSET));
         }
         // The hardware stages and input assembly the registers describe (`vgt`): refused by name when not the form the engine draws.
         vgt::gate(c.regs)?;

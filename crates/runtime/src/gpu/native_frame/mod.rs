@@ -342,6 +342,7 @@ fn render_name(n: &str, detail: u32) -> String {
         d if n == name::UNKNOWN_OP_PREFIX => format!("{n}{d:#04x}"),
         d if n == name::OCCLUSION_EVENT_UNMODELLED
             || n == name::OCCLUSION_EVENT_NO_ADDRESS
+            || n == name::EVENT_WRITE_ADDRESS_RESERVED_BITS
             || n == name::EVENT_ADDRESS_HIGH_BITS
             || n == name::STREAMOUT_STAT_EVENT_UNMODELLED
             || n == name::CP_ENGINE_SEL_UNDEFINED
@@ -487,6 +488,21 @@ pub mod name {
     pub const DMA_DATA_INDIRECT_UNMODELLED: &str = "dma_data_indirect_unmodelled";
     /// A COPY_DATA with pq_exe_status (bit 29, the compute engine's phase update): not carried out.
     pub const COPY_DATA_PQ_EXE_STATUS: &str = "copy_data_pq_exe_status_unmodelled";
+    /// A WRITE_DATA to memory (dst_sel 1, 2, 5) whose address low dword has a reserved bit set (PAL `PM4_ME_WRITE_DATA` ordinal3 `reserved3 : 2` below
+    /// `dst_mem_addr_lo : 30`): nothing is written.
+    pub const WRITE_DATA_ADDRESS_RESERVED_BITS: &str = "write_data_address_reserved_bits";
+    /// A COPY_DATA memory address word (source for src_sel 1 or 2, destination for dst_sel 1, 2 or 5) with a reserved low bit set (PAL `PM4_ME_COPY_DATA`:
+    /// `src_32b_addr_lo` / `dst_32b_addr_lo` reserve bits 1:0, `src_64b_addr_lo` / `dst_64b_addr_lo` bits 2:0; count_sel 32 or 64 bits picks the form): not carried out.
+    pub const COPY_DATA_ADDRESS_RESERVED_BITS: &str = "copy_data_address_reserved_bits";
+    /// A RELEASE_MEM that writes (data_sel 1, 2, 3) with a reserved low bit set in its address word (PAL `PM4_ME_RELEASE_MEM` ordinal4: `address_lo_32b`
+    /// reserves bits 1:0, `address_lo_64b` bits 2:0): the word is not written; an interrupt the packet asks for is still sent.
+    pub const RELEASE_MEM_ADDRESS_RESERVED_BITS: &str = "release_mem_address_reserved_bits";
+    /// An address-carrying EVENT_WRITE whose address low dword has a reserved bit set (PAL `PM4_ME_EVENT_WRITE` ordinal3 `reserved1 : 3` below `address_lo : 29`).
+    /// The detail is the event type.
+    pub const EVENT_WRITE_ADDRESS_RESERVED_BITS: &str = "event_write_address_reserved_bits";
+    /// A WAIT_REG_MEM or WAIT_REG_MEM64 on memory whose poll address low dword has a reserved bit set (PAL `mem_poll_addr_lo`: bits 1:0 reserved in
+    /// WAIT_REG_MEM, bits 2:0 in WAIT_REG_MEM64): no wait is spent.
+    pub const WAIT_REG_MEM_ADDRESS_RESERVED_BITS: &str = "wait_reg_mem_address_reserved_bits";
     pub const CONTEXT_POP_EMPTY: &str = "context_state_pop_empty";
     pub const CONTEXT_OP_UNKNOWN: &str = "context_state_op_";
     pub const BRANCH_CONDITION_UNREADABLE: &str = "branch_condition_unreadable";
@@ -906,6 +922,8 @@ pub(super) fn worker(q: &'static super::Queue, name: &str) {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod cp_rules_tests;
 #[cfg(test)]
 mod compute_tests;
 #[cfg(test)]

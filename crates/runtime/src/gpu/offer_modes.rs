@@ -37,6 +37,9 @@ use std::sync::OnceLock;
 /// the invocations of a subgroup are together at a structured merge only to a module that declares `MaximallyReconvergesKHR`.
 pub const REFUSAL_RECONVERGENCE: &str = "reconvergence_not_offered";
 
+/// The word the digest takes in when push descriptors are not offered (the set-layout mode).
+const PUSH_NOT_OFFERED_WORD: u32 = 0x5055_5345;
+
 /// What the translation declares on this device, from what the device offers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Modes {
@@ -74,6 +77,10 @@ pub struct Modes {
     /// it or the op value is exported (`targets::refusal::STENCIL_EXPORT_UNSUPPORTED`). True for [`Modes::NONE`] (no device: nothing is
     /// left out, the program is translated as it writes).
     pub stencil_export: bool,
+    /// Programs may take the push layout: the device offers VK_KHR_push_descriptor with `maxPushDescriptors` of at least 32
+    /// (`native_frame::setpool::push_offered`). Where it does not, every program takes an ordinary set layout
+    /// (`native_frame::setpool::push_switch`).
+    pub push_descriptors: bool,
 }
 
 /// `DB_SHADER_CONTROL` bits 1 and 2 (`STENCIL_TEST_VAL_EXPORT_ENABLE`, `STENCIL_OP_VAL_EXPORT_ENABLE`; AMD's register description, Mesa
@@ -90,8 +97,9 @@ impl Modes {
         shader_control & STENCIL_EXPORT_BITS != 0 && !self.stencil_export
     }
 
-    /// No device (a unit test that builds none): nothing declared, nothing required.
-    pub const NONE: Modes = Modes { max_reconv: false, nan_preserve: 0, subgroup32: vk::ShaderStageFlags::empty(), compute_full32: false, subgroup_default_not_32: false, gfx_lanes: 0, compute_lanes: 0, float_controls: 0, stencil_export: true };
+    /// No device (a unit test that builds none): nothing declared, nothing required; the push layout stays what the engine's stores
+    /// are made with (so a tool or test that builds no device keys its store as every store was keyed before the mode existed).
+    pub const NONE: Modes = Modes { max_reconv: false, nan_preserve: 0, subgroup32: vk::ShaderStageFlags::empty(), compute_full32: false, subgroup_default_not_32: false, gfx_lanes: 0, compute_lanes: 0, float_controls: 0, stencil_export: true, push_descriptors: true };
 
     /// The modes as one 64-bit FNV-1a over every field, in 16 hex digits: the key part of every store (`direct::store` identity and
     /// folder, the stored translation fingerprint, the pipeline cache's) that a translation's modes decide.
@@ -110,6 +118,10 @@ impl Modes {
         };
         for w in [u32::from(self.max_reconv), self.nan_preserve, self.subgroup32.as_raw(), u32::from(self.compute_full32), self.float_controls] {
             fold(w);
+        }
+        // Store keys for the original push layout keep their digest. Ordinary sets use a distinct key.
+        if !self.push_descriptors {
+            fold(PUSH_NOT_OFFERED_WORD);
         }
         // Folded only where the default is not 32, so a device whose default is 32 keeps the digest (and the stores) it had, and a
         // device whose default is not 32 never shares one with it: its stages left out of `subgroup32` refuse what needs 32 lanes.
@@ -195,6 +207,7 @@ impl Modes {
                     "not offered: every pixel module drops the stencil export; a draw that consumes the exported reference is refused (stencil_export_unsupported)"
                 }
             ),
+            format!("mode push_descriptors {}", if self.push_descriptors { "offered: programs of at most 32 descriptors take the push layout" } else { "not offered: every program takes an ordinary set layout" }),
             format!("modes digest {}", self.digest()),
         ]
     }
@@ -238,7 +251,8 @@ pub(in crate::gpu) fn modes(offer: &Offer, float: &FloatFacts) -> Modes {
     };
     // VK_EXT_shader_stencil_export has no feature structure: the extension listed is the offer (`offer.rs`, `StencilExportEXT`).
     let stencil_export = r.extensions.contains("VK_EXT_shader_stencil_export");
-    Modes { max_reconv, nan_preserve, subgroup32, compute_full32, subgroup_default_not_32: l.subgroup_size != 32, gfx_lanes: l.subgroup_size, compute_lanes, float_controls: float.key(), stencil_export }
+    let push_descriptors = crate::gpu::native_frame::setpool::push_offered(r);
+    Modes { max_reconv, nan_preserve, subgroup32, compute_full32, subgroup_default_not_32: l.subgroup_size != 32, gfx_lanes: l.subgroup_size, compute_lanes, float_controls: float.key(), stencil_export, push_descriptors }
 }
 
 static MODES: OnceLock<Modes> = OnceLock::new();
@@ -543,7 +557,7 @@ mod tests {
     fn a_device_that_offers_nothing_declares_nothing_and_refuses_what_needs_reconvergence() {
         let o = Offer::from_report(Report::nothing());
         let m = modes(&o, &nothing_float());
-        assert_eq!(m, Modes { float_controls: FloatFacts::NONE.key(), subgroup_default_not_32: true, stencil_export: false, ..Modes::NONE });
+        assert_eq!(m, Modes { float_controls: FloatFacts::NONE.key(), subgroup_default_not_32: true, stencil_export: false, push_descriptors: false, ..Modes::NONE });
         assert!(!m.needs_reconvergence_declared(&module(true, true)));
         // A subgroup operation after a divergent `if` is refused by name; one before any branch, and a module without one, run.
         assert_eq!(reconvergence_refusal_with(Some(&m), &module(true, true)), Some("reconvergence_not_offered"));
@@ -661,8 +675,8 @@ mod tests {
     fn the_rows_end_with_the_digest() {
         let m = modes(&Offer::from_report(owner_report()), &owner_float());
         let rows = m.rows();
-        assert_eq!(rows.len(), 8);
-        assert_eq!(rows[7], format!("modes digest {}", m.digest()));
+        assert_eq!(rows.len(), 9);
+        assert_eq!(rows[8], format!("modes digest {}", m.digest()));
     }
 
     /// The device fact of the stencil export, on made-up reports both ways (owner G372): the extension listed offers it; a report without

@@ -354,8 +354,10 @@ fn bench() -> Result<(), String> {
     unsafe {
         let binding = [vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE)];
         let set_layout = d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&binding), None).map_err(|e| format!("set layout: {e}"))?;
+        // (The pushed cases only where the device offers the push layout, `setpool::push_switch`; else the bound-once cases alone.)
+        let push_on = super::native_frame::setpool::push_switch();
         let push_layout = d
-            .create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR).bindings(&binding), None)
+            .create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().flags(super::plainset::layout_flags(push_on)).bindings(&binding), None)
             .map_err(|e| format!("push set layout: {e}"))?;
         let range = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).offset(0).size(8)];
         let layout = d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&[set_layout]).push_constant_ranges(&range), None).map_err(|e| format!("layout: {e}"))?;
@@ -374,9 +376,11 @@ fn bench() -> Result<(), String> {
         let mut ppipes = Vec::with_capacity(N);
         for s in 0..N as u32 {
             pipes.push(make(s, layout)?);
-            ppipes.push(make(s, playout)?);
+            if push_on {
+                ppipes.push(make(s, playout)?);
+            }
         }
-        crate::info!("dispatch bench: {} pipelines made in {} ms; {iters} steps a thread, {groups} workgroup(s) of {local} a dispatch", 2 * N, t0.elapsed().as_millis());
+        crate::info!("dispatch bench: {} pipelines made in {} ms; {iters} steps a thread, {groups} workgroup(s) of {local} a dispatch", if push_on { 2 * N } else { N }, t0.elapsed().as_millis());
         let sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 1 }];
         let pool = d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes), None).map_err(|e| format!("pool: {e}"))?;
         let set = d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&[set_layout])).map_err(|e| format!("set: {e}"))?[0];
@@ -593,6 +597,9 @@ fn bench() -> Result<(), String> {
         let one = time_case(1, false, false, false)?;
         crate::info!("dispatch bench: one dispatch alone {one:.1} us");
         for (distinct, barriers, push) in [(false, false, false), (true, false, false), (false, true, false), (true, true, false), (false, false, true), (true, false, true)] {
+            if push && !push_on {
+                continue;
+            }
             let t = time_case(N, distinct, barriers, push)?;
             crate::info!(
                 "dispatch bench: {N} dispatches, {} pipeline(s), {}, descriptors {}: {:.0} us ({:.1} us each; {:.1}x one alone; {:.0} us if serial)",

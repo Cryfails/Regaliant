@@ -130,7 +130,7 @@ fn offers_everything_lacks_nothing() {
 fn offers_nothing_names_every_stop() {
     let o = offer(Report::nothing());
     let lacks = o.lacks();
-    for name in ["Vulkan 1.3", "VK_KHR_swapchain", "VK_KHR_push_descriptor", "timelineSemaphore", "scalarBlockLayout", "shaderInt8", "dynamicRendering", "robustBufferAccess", "shaderInt64", "imageCubeArray"] {
+    for name in ["Vulkan 1.3", "VK_KHR_swapchain", "timelineSemaphore", "scalarBlockLayout", "shaderInt8", "dynamicRendering", "robustBufferAccess", "shaderInt64", "imageCubeArray"] {
         assert!(lacks.contains(&name), "{name} in {lacks:?}");
     }
     // The smallest limit Vulkan guarantees for push constants (128) holds the bindless range: not a stop.
@@ -492,4 +492,54 @@ fn optional_features_blend_and_stage_stores_follow_the_report() {
     assert_eq!(o.stage_stores_refusal(false, true, true), None);
     assert_eq!(offer(Report::nothing()).stage_stores_refusal(false, true, true), Some("stage_stores_not_offered"));
     assert_eq!(offer(Report::nothing()).stage_stores_refusal(false, false, true), None);
+}
+
+/// maxUniformBufferRange against the SGPR block window (64 KiB): a device below it stops compute by name (`Offer::sgpr_window_refusal`,
+/// made when the ring is made), at every value around the edge; the start itself (`lacks`) is not stopped by it.
+#[test]
+fn a_made_up_report_of_16384_uniform_range_stops_compute_by_name() {
+    assert_eq!(SGPR_WINDOW_BYTES, 65536);
+    for (range, stops) in [(0, true), (16384, true), (32768, true), (65535, true), (65536, false), (65537, false), (1 << 27, false), (u32::MAX, false)] {
+        let mut r = Report::everything();
+        r.limits.max_uniform_buffer_range = range;
+        let o = offer(r);
+        assert_eq!(o.sgpr_window_refusal(), stops.then_some("uniform_range_below_sgpr_window"), "{range}");
+        assert!(o.lacks().is_empty(), "{range}: the start is not stopped by the window");
+    }
+    // The smallest report Vulkan allows (the limits table's minimum, 16384) stops compute; both reference devices bind the window.
+    assert_eq!(offer(Report::nothing()).report.limits.max_uniform_buffer_range, 16384);
+    assert_eq!(offer(Report::nothing()).sgpr_window_refusal(), Some(UNIFORM_RANGE_BELOW_SGPR_WINDOW));
+    assert_eq!(UNIFORM_RANGE_BELOW_SGPR_WINDOW, "uniform_range_below_sgpr_window");
+    // Must change nothing: a device that offers the window has no refusal.
+    for r in [Report::everything(), device_a(), device_b()] {
+        assert_eq!(offer(r).sgpr_window_refusal(), None);
+    }
+}
+
+/// maxPushDescriptors: the store's push layout relies on the extension's minimum of 32 only. Push descriptors are an offer, not a
+/// need: a device that reports fewer than 32 (or none, or has not the extension) is not stopped, it takes the set layout
+/// (`setpool::push_offered`); `push_descriptors_below_guarantee` still names the report the specification does not allow. Every other
+/// stop is unchanged by it (must change nothing: a made-up device lacking only the timeline semaphore stays stopped by that name).
+#[test]
+fn a_device_without_push_descriptors_is_not_stopped_and_every_other_stop_is_unchanged() {
+    for (max, below) in [(0, true), (1, true), (31, true), (32, false), (33, false), (256, false)] {
+        let mut r = Report::everything();
+        r.limits.max_push_descriptors = max;
+        let o = offer(r);
+        assert_eq!(o.push_descriptors_below_guarantee(), below, "{max}");
+        assert_eq!(o.lacks(), Vec::<&str>::new(), "{max}");
+    }
+    // The extension absent (with its limit 0): not a stop either.
+    let mut r = Report::everything();
+    r.extensions.remove("VK_KHR_push_descriptor");
+    r.limits.max_push_descriptors = 0;
+    assert!(offer(r.clone()).lacks().is_empty());
+    // Another stop on the same report is still named, and only it.
+    r.features.timeline_semaphore = false;
+    assert_eq!(offer(r).lacks(), vec!["timelineSemaphore"]);
+    let lacks = offer(Report::nothing()).lacks();
+    assert!(!lacks.contains(&"VK_KHR_push_descriptor") && !lacks.contains(&"maxPushDescriptors of 32"), "{lacks:?}");
+    for r in [device_a(), device_b()] {
+        assert!(offer(r).lacks().is_empty());
+    }
 }

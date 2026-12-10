@@ -825,8 +825,6 @@ struct Options {
     early_auto: bool,
     /// Depth-comparison sampling of colour images is emulated in the translation.
     cmp_emulate: bool,
-    /// Descriptors may be pushed (`VK_KHR_push_descriptor`).
-    push_descriptors: bool,
 }
 
 const OPTIONS: Options = Options {
@@ -839,7 +837,6 @@ const OPTIONS: Options = Options {
     sgpr_ubo: 1,
     early_auto: true,
     cmp_emulate: true,
-    push_descriptors: true,
 };
 
 /// What the device gives the options (its features and limits, as the process's Vulkan context holds them).
@@ -849,7 +846,6 @@ pub struct DeviceFacts {
     pub bary_gs: bool,
     pub robust2_null: bool,
     pub subgroup_partitioned: bool,
-    pub max_push: u32,
     /// What the device offers the LOD feedback of the fixed layout, by stage kind (`lodfeed::offer`: reported features only).
     pub lod: rdna::translate::lodfeed::LodOffer,
 }
@@ -865,7 +861,6 @@ impl DeviceFacts {
                 bary_gs: c.bary_gs,
                 robust2_null: c.robust2_null,
                 subgroup_partitioned: crate::gpu::vk::subgroup_partitioned(),
-                max_push: c.max_push,
                 lod: super::lodfeed::device_offer(),
             },
             None => DeviceFacts::default(),
@@ -1053,10 +1048,21 @@ impl NativeStage {
     }
 }
 
-/// Whether the descriptors of these stages fit a push layout: the engine's switch and the device's limit
-/// (`maxPushDescriptors`, VkPhysicalDevicePushDescriptorPropertiesKHR).
+/// Whether the descriptors of these stages fit a push layout: the device's switch (`setpool::push_switch`: it offers push descriptors) and the one push rule
+/// (`setpool::push_layout`: at most the 32 `maxPushDescriptors` that VK_KHR_push_descriptor guarantees, the same rule the
+/// compute store applies; the device enters only as whether it offers push descriptors, a mode in the store's key).
 pub fn push_fits(outs: &[&Output]) -> bool {
-    OPTIONS.push_descriptors && outs.iter().map(|o| layout::descriptor_total(o, false)).sum::<u32>() <= DeviceFacts::of_device().max_push
+    push_fits_with(super::setpool::push_switch(), outs)
+}
+
+/// [`push_fits`] with the switch given: the one answer the draw and the store build (`wholeset::relayout`, which is handed `push_fits`) take.
+pub(crate) fn push_fits_with(switch: bool, outs: &[&Output]) -> bool {
+    super::setpool::push_choice(switch, outs.iter().map(|o| layout::descriptor_total(o, false)).sum::<u32>())
+}
+
+/// [`push_fits`] over the stages' descriptor total.
+pub(crate) fn push_fits_total(total: u32) -> bool {
+    super::setpool::push_choice(super::setpool::push_switch(), total)
 }
 
 /// The image resources (a bit each) that depth-comparison sampling instructions use: only for them does the

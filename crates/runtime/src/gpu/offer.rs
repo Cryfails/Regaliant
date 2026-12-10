@@ -64,6 +64,14 @@ pub struct Limits {
     pub max_image_dimension_cube: u32,
     pub max_image_array_layers: u32,
     pub max_push_constants_size: u32,
+    /// `maxPushDescriptors` (VkPhysicalDevicePushDescriptorPropertiesKHR); 0 where VK_KHR_push_descriptor is not offered. The
+    /// limits table of the extension gives 32 as its minimum, which is all the store's push layout relies on
+    /// ([`Offer::push_descriptors_below_guarantee`]).
+    pub max_push_descriptors: u32,
+    /// `maxUniformBufferRange` (VkPhysicalDeviceLimits): "the maximum value that can be specified in the range member of any
+    /// VkDescriptorBufferInfo structures passed to a call to vkUpdateDescriptorSets for descriptors of type
+    /// VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER or VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC"; the limits table's minimum is 16384.
+    pub max_uniform_buffer_range: u32,
     pub max_compute_shared_memory_size: u32,
     pub max_compute_work_group_invocations: u32,
     pub max_compute_work_group_size: [u32; 3],
@@ -140,6 +148,8 @@ impl Report {
                 max_image_dimension_cube: 32768,
                 max_image_array_layers: 2048,
                 max_push_constants_size: 256,
+                max_push_descriptors: 256,
+                max_uniform_buffer_range: 65536,
                 max_compute_shared_memory_size: 49152,
                 max_compute_work_group_invocations: 1024,
                 max_compute_work_group_size: [1024, 1024, 64],
@@ -189,6 +199,8 @@ impl Report {
                 max_image_dimension_cube: 4096,
                 max_image_array_layers: 256,
                 max_push_constants_size: 128,
+                max_push_descriptors: 0,
+                max_uniform_buffer_range: 16384,
                 max_compute_shared_memory_size: 16384,
                 max_compute_work_group_invocations: 128,
                 max_compute_work_group_size: [128, 128, 64],
@@ -238,7 +250,11 @@ impl Report {
             let mut p13 = vk::PhysicalDeviceVulkan13Properties::default();
             let mut object = vk::PhysicalDeviceShaderObjectPropertiesEXT::default();
             let mut layered = vk::PhysicalDeviceLayeredDriverPropertiesMSFT::default();
+            let mut push = vk::PhysicalDevicePushDescriptorPropertiesKHR::default();
             let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p11).push_next(&mut p13);
+            if has("VK_KHR_push_descriptor") {
+                p2 = p2.push_next(&mut push);
+            }
             if has("VK_EXT_shader_object") {
                 p2 = p2.push_next(&mut object);
             }
@@ -353,6 +369,8 @@ impl Report {
                 max_image_dimension_cube: l.max_image_dimension_cube,
                 max_image_array_layers: l.max_image_array_layers,
                 max_push_constants_size: l.max_push_constants_size,
+                max_push_descriptors: if has("VK_KHR_push_descriptor") { push.max_push_descriptors } else { 0 },
+                max_uniform_buffer_range: l.max_uniform_buffer_range,
                 max_compute_shared_memory_size: l.max_compute_shared_memory_size,
                 max_compute_work_group_invocations: l.max_compute_work_group_invocations,
                 max_compute_work_group_size: l.max_compute_work_group_size,
@@ -541,6 +559,13 @@ pub struct ComputeLimits {
     pub shared_bytes: u64,
 }
 
+/// The bytes of an SGPR block window: `rdna::translate::SGPR_WINDOW_DWORDS` dwords (16384 = 64 KiB), the uniform buffer a batched
+/// compute translation declares. A uniform descriptor range is limited by `maxUniformBufferRange` (minimum 16384 bytes).
+pub const SGPR_WINDOW_BYTES: u64 = 4 * rdna::translate::SGPR_WINDOW_DWORDS as u64;
+
+/// The refusal of a device whose `maxUniformBufferRange` is below [`SGPR_WINDOW_BYTES`] ([`Offer::sgpr_window_refusal`]).
+pub const UNIFORM_RANGE_BELOW_SGPR_WINDOW: &str = "uniform_range_below_sgpr_window";
+
 static OFFER: OnceLock<Offer> = OnceLock::new();
 
 /// Records the device's offer (device creation; the first call wins).
@@ -558,6 +583,21 @@ pub fn current() -> Option<&'static Offer> {
 impl Offer {
     pub fn from_report(report: Report) -> Self {
         Self { report }
+    }
+
+    /// Whether the device reports fewer `maxPushDescriptors` than the 32 the limits table of VK_KHR_push_descriptor makes its minimum
+    /// (`native_frame::setpool::PUSH_DESCRIPTORS_GUARANTEED`): a report the specification does not allow. Such a report offers no push
+    /// layout (`native_frame::setpool::push_offered`): the device is created without the extension and takes the set layout. The
+    /// store's push layout holds at most that many descriptors on every device, so no device value enters the layout decision itself.
+    pub fn push_descriptors_below_guarantee(&self) -> bool {
+        self.report.limits.max_push_descriptors < crate::gpu::native_frame::setpool::PUSH_DESCRIPTORS_GUARANTEED
+    }
+
+    /// The named stop of the compute path's SGPR ring on a device whose `maxUniformBufferRange` is below the ring's block window
+    /// (`SGPR_WINDOW_BYTES`, the 64 KiB the translator's batched blocks are declared with): the window is never clipped to what the
+    /// device can bind. None where the device's range holds the window. Decided once when the ring is made, not per dispatch.
+    pub fn sgpr_window_refusal(&self) -> Option<&'static str> {
+        (u64::from(self.report.limits.max_uniform_buffer_range) < SGPR_WINDOW_BYTES).then_some(UNIFORM_RANGE_BELOW_SGPR_WINDOW)
     }
 
     /// What the engine cannot run without, by name; empty when the device offers all of it. Each name is a stop: the pick takes a
@@ -578,7 +618,9 @@ impl Offer {
         }
         for (name, ok) in [
             ("VK_KHR_swapchain", has_ext(r, "VK_KHR_swapchain")),
-            ("VK_KHR_push_descriptor", has_ext(r, "VK_KHR_push_descriptor")),
+            // VK_KHR_push_descriptor is no stop: it is an offered-if-present extension (`native_frame::setpool::push_offered`, a mode
+            // of the device's offer). A device without it, or reporting fewer `maxPushDescriptors` than the extension's own limits
+            // table allows, is created without it and every program takes an ordinary set layout.
             ("timelineSemaphore", f.timeline_semaphore),
             ("scalarBlockLayout", f.scalar_block_layout),
             ("shaderInt8", f.shader_int8),

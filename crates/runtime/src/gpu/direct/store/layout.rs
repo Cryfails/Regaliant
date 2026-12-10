@@ -243,3 +243,7 @@ mod tests {
         assert_eq!(SGPR_PC_BYTES, tr::sgpr_pc_offset(tr::Stage::Fragment) + 4);
     }
 }
+
+#[cfg(test)]
+#[path = "layout_push_tests.rs"]
+mod layout_push_tests;

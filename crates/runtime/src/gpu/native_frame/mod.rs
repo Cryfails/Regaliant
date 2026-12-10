@@ -76,6 +76,7 @@ pub mod forms;
 pub mod stagedecode;
 pub mod savedstore;
 pub mod setpool;
+pub mod sgprring;
 pub mod savefmt;
 pub mod storecap;
 pub mod submit;

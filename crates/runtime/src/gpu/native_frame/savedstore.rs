@@ -393,8 +393,8 @@ impl SavedStore {
         // DeviceFacts::of_device: a miss while `marks` is true may be that mismatch, not a coverage gap, until lane nsrc lands).
         let f = store_key_facts();
         crate::info!(
-            "NFRAME LIVE store key spec: barycentric={} subgroup_partitioned={} max_push={}",
-            f.barycentric, f.subgroup_partitioned, f.max_push
+            "NFRAME LIVE store key spec: barycentric={} subgroup_partitioned={} lod={:?}",
+            f.barycentric, f.subgroup_partitioned, f.lod
         );
         let intern = crate::gpu::native_pass::direct::store::shared::intern;
         let compute_refused = keys.refused.iter().map(|(id, n)| (*id, intern(n))).collect();
@@ -581,7 +581,7 @@ mod tests {
         assert_eq!(live, capture);
         assert_eq!(store_key_facts(), capture, "the live spec does not depend on the switch");
         // The fields are the process's own, as in the capture (the source wall left no write-back field in the spec).
-        assert_eq!((live.barycentric, live.max_push), (on.barycentric, on.max_push));
+        assert_eq!((live.barycentric, live.lod), (on.barycentric, on.lod));
     }
 
     #[test]

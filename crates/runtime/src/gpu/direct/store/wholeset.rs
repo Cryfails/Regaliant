@@ -1003,6 +1003,8 @@ pub(super) fn relayout(canon: &mut super::Program, push_fits: super::fromsave::P
         finish(stage, t);
     }
     canon.encode().map_err(|_| "program_record_invalid")?;
+    // A bindless program has no set of its own (`layout::native_layout`: the table's set 0 and the push constant range): the push switch
+    // (`setpool::push_switch`, a mode in the store's key) does not touch it, so it is stored the same where push descriptors are not offered.
     Ok(if z_format_differs { Some("mrtz_format_differs") } else { warned })
 }
 
@@ -1324,3 +1326,7 @@ mod tests {
         assert_eq!(user_count(0x08000000 | (4 << 1)), 32.min(4 + 32));
     }
 }
+
+#[cfg(test)]
+#[path = "wholeset_push_tests.rs"]
+mod wholeset_push_tests;

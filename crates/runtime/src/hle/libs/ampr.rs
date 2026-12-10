@@ -431,8 +431,10 @@ fn read_into(file_id: u32, dest: u64, size: u64, offset: u64) -> Result<(), i32>
             crate::info!("apr: read {} [{offset:#x}+{size:#x}] -> {dest:#x} (archive)", f.path);
         }
         let buf = unsafe { std::slice::from_raw_parts_mut(dest as *mut u8, size as usize) };
+        // (`read_archive_into` runs `kernel_io`, which notes the bytes the read wrote: the count it returned, or the whole range
+        // when it failed; a short read that is then refused here has noted its own bytes.)
         match crate::hle::kernel::fs::read_archive_into(&f.path, a, *node, buf, offset) {
-            Ok(n) if n as u64 == size => crate::gpu::native_frame::wwprobe::note_port_write(dest, size),
+            Ok(n) if n as u64 == size => {}
             _ => return Err(EIO),
         }
         STATS[1].fetch_add(1, Ordering::Relaxed);
@@ -574,7 +576,7 @@ fn execute(s: &Submission) -> (i32, u32) {
                     };
                     unsafe { wr64(a, value) };
                     // The port wrote 8 bytes of the guest at the record's own address: an event at its completion point, after the
-                    // write (one range insert in the held-copy table; the same call as the archive read above).
+                    // write (one range insert in the held-copy table; the file reads note theirs in `mem::kernel_io`).
                     crate::gpu::native_frame::wwprobe::note_port_write(a, 8);
                     Ok(REC_FIXED)
                 }
@@ -1043,3 +1045,5 @@ fn _assert_send(_: OnceLock<()>) {}
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod fill_tests;

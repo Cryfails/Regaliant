@@ -17,6 +17,7 @@
 
 use crate::gpu::native_observe as obs;
 use crate::gpu::native_observe::code::publication;
+pub mod kernel_fill;
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, BTreeSet};
 use windows_sys::Win32::System::Memory::*;
@@ -186,13 +187,17 @@ fn unpark(va: u64, phys: u64, size: u64, prot: u32) {
             unsafe { VirtualProtect(a as _, (e - a) as usize, PAGE_READWRITE, &mut old) };
         }
     }
+    let mut copied: Vec<u64> = Vec::with_capacity(keys.len());
     for k in keys {
         if let Some(b) = g.remove(&k) {
             unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), (va + (k - phys)) as *mut u8, PARK_PAGE as usize) };
             PARK_STATS[4].fetch_sub(PARK_PAGE, Relaxed);
             PARK_STATS[2].fetch_add(1, Relaxed);
+            copied.push(va + (k - phys));
         }
     }
+    // The pages the port copied into the new mapping: one event per run of adjacent ones.
+    kernel_fill::note_pages(&copied, PARK_PAGE);
     if !writable {
         for (a, e) in host_pieces(va, va + size) {
             unsafe { VirtualProtect(a as _, (e - a) as usize, win_prot(prot), &mut old) };
@@ -2757,6 +2762,7 @@ fn host_commit(addr: u64, size: u64, prot: u32) -> Result<(), MemError> {
                 let p = unsafe { VirtualAlloc(a as _, (e - a) as usize, MEM_COMMIT, PAGE_READWRITE) };
                 if !p.is_null() {
                     unsafe { std::ptr::write_bytes(a as *mut u8, 0, (e - a) as usize) };
+                    crate::gpu::native_frame::wwprobe::note_port_write(a, e - a);
                 }
             }
         }
@@ -3938,7 +3944,7 @@ pub static KERNEL_IO: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::at
 /// sees a failed read (the 8-1 load of tour 20261015-151613 never ended).
 /// They are run again after the split (pages disarmed again), a few times,
 /// with what the range looked like logged.
-pub fn kernel_io<T>(what: &dyn Fn() -> String, base: u64, len: u64, into_guest: bool, mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+pub fn kernel_io<T: kernel_fill::GuestFill>(what: &dyn Fn() -> String, base: u64, len: u64, into_guest: bool, mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
     use std::sync::atomic::Ordering::Relaxed;
     // Mirror mode: no-access pages with GPU-written dwords first.
     crate::gpu::resident::release_range(base, len);
@@ -3950,10 +3956,8 @@ pub fn kernel_io<T>(what: &dyn Fn() -> String, base: u64, len: u64, into_guest: 
             crate::gpu::fe2::trace_event(p, &format!("kernel I/O over it begins (try {tries}, into guest {into_guest}): {} ({base:#x}+{len:#x})", what()));
         }
         let r = op();
-        if into_guest {
-            // The probe's ledger of what the port's own read code filled (off: one cached bool read).
-            crate::gpu::native_frame::wwprobe::note_port_write(base, len);
-        }
+        // What the port's own read code filled, exactly (`kernel_fill`): the held-copy table's port-write event.
+        kernel_fill::note(base, len, into_guest, &r);
         if let Some(p) = traced {
             crate::gpu::fe2::trace_event(p, &format!("kernel I/O over it ended (try {tries}): {}", if r.is_ok() { "ok".to_string() } else { format!("{:?}", r.as_ref().err().and_then(|e| e.raw_os_error())) }));
         }

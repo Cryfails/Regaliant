@@ -928,6 +928,15 @@ pub struct Spec {
     /// as one row of the group's threads, and the pipeline must give 32-lane full subgroups. A group that is not a whole
     /// number of 32-lane subgroups keeps the old numbering and any cross-lane operation in it is a warning (a refusal).
     pub lane_identity: bool,
+    /// Pixel stage: the program's export of a stencil value (the Z export's stencil channel, `FragStencilRefEXT`) is left out of the
+    /// module: no `StencilExportEXT` capability, no `SPV_EXT_shader_stencil_export` extension, no output and no `StencilRefReplacingEXT`.
+    /// The runtime sets it for a draw that exports the stencil (DB_SHADER_CONTROL bits 1 and 2) but does not consume the exported value:
+    /// the stencil is not tested or the test and operations never read a reference value. Vulkan (VK_EXT_shader_stencil_export,
+    /// FragStencilRefEXT): the exported value "will be used as the stencil reference value used in stencil testing", so with no stencil
+    /// test reading a reference it has no effect. The early-fragment-test decision still treats the export as present (`T::stencil_dropped`).
+    /// False: the export is declared as the program writes it (the old core's translations, tests). Part of the spec's words and hash only
+    /// when set.
+    pub stencil_dropped: bool,
     /// Vertex stage: the device's `maxVertexInputAttributes`, for a stage that has vertex attributes past it. The stage declares input
     /// variables (`Input`) only at Locations below the limit and reads each attribute of a Location at or past it as a raw buffer by device
     /// address (`mem::native_formatted`, the raw route of `raw_access`): Vulkan, "Shader Input and Output Locations": "Each effective Location
@@ -1127,6 +1136,9 @@ impl std::hash::Hash for Spec {
         }
         if self.lane_identity {
             0x4C41_4944u32.hash(state);
+        }
+        if self.stencil_dropped {
+            0x5354_4452u32.hash(state);
         }
         if let Some(n) = self.vertex_input_limit {
             0x5649_4C4Du32.hash(state);
@@ -1479,6 +1491,189 @@ pub enum FirstLane {
     Leader,
     /// The invocation's own value: outside a uniform block, or the result of an atomic ([`atomic_result_reads`]).
     Own,
+}
+
+impl Output {
+    /// Whether the module has a subgroup operation that runs after its invocations may have diverged ([`after_divergence`] over its
+    /// SPIR-V). A device that does not offer maximal reconvergence refuses such a module by name (`reconvergence_not_offered`).
+    pub fn after_divergence(&self) -> bool {
+        after_divergence(&self.spirv)
+    }
+}
+
+/// Whether a SPIR-V module has a subgroup operation (`OpGroupNonUniform*`, `OpSubgroup*KHR`, `OpGroupNonUniformPartitionNV`) that runs
+/// where the subgroup's invocations may have diverged and come back together. Vulkan ("Shader Execution": invocations converge at a
+/// structured merge only in a module that declares `MaximallyReconvergesKHR`, SPV_KHR_maximal_reconvergence) promises that only to a
+/// module that declares it; so a module with such an operation needs the declaration, and the others do not.
+///
+/// The rule reads only the module's structured control flow, and over-approximates (never misses): an operation in the entry point
+/// function counts when it is after the merge block of any `OpSelectionMerge` or `OpLoopMerge` in block order (a lane-guarded region,
+/// a divergent branch and a uniform one are all selections: the module does not say which), or inside any loop (a later iteration
+/// follows the earlier one's divergence; the loop header's own operations count too), and every operation in another function
+/// counts (it may be called from anywhere). An operation before any branch, or inside the first selection construct before its merge,
+/// does not. Words that are not a module read as false. Cost: one pass over the words, once per translation or shader object.
+pub fn after_divergence(spirv: &[u32]) -> bool {
+    const OP_ENTRY_POINT: u32 = 15;
+    const OP_FUNCTION: u32 = 54;
+    const OP_LOOP_MERGE: u32 = 246;
+    const OP_SELECTION_MERGE: u32 = 247;
+    const OP_LABEL: u32 = 248;
+    // OpGroupNonUniformElect .. OpGroupNonUniformQuadSwap; OpSubgroupBallotKHR .. OpSubgroupReadInvocationKHR; OpGroupNonUniformPartitionNV.
+    let is_group = |op: u32| (333..=366).contains(&op) || (4421..=4432).contains(&op) || op == 5296;
+    if spirv.len() < 5 || spirv[0] != 0x0723_0203 {
+        return false;
+    }
+    let mut entry = None;
+    let mut in_entry = false;
+    let mut merged = false;
+    let mut group_in_block = false;
+    let mut selection_merges: Vec<u32> = Vec::new();
+    let mut loop_merges: Vec<u32> = Vec::new();
+    let mut i = 5;
+    while i < spirv.len() {
+        let (wc, op) = ((spirv[i] >> 16) as usize, spirv[i] & 0xffff);
+        if wc == 0 || i + wc > spirv.len() {
+            return false;
+        }
+        match op {
+            OP_ENTRY_POINT if wc >= 3 => entry = Some(spirv[i + 2]),
+            OP_FUNCTION if wc >= 3 => {
+                in_entry = entry == Some(spirv[i + 2]);
+                merged = false;
+                group_in_block = false;
+                selection_merges.clear();
+                loop_merges.clear();
+            }
+            OP_LABEL => group_in_block = false,
+            OP_LOOP_MERGE if wc >= 2 => {
+                // (The header's own operations before this instruction run again on every iteration.)
+                if group_in_block {
+                    return true;
+                }
+                loop_merges.push(spirv[i + 1]);
+            }
+            OP_SELECTION_MERGE if wc >= 2 => selection_merges.push(spirv[i + 1]),
+            _ => {}
+        }
+        if op == OP_LABEL && wc >= 2 {
+            let id = spirv[i + 1];
+            if selection_merges.contains(&id) {
+                merged = true;
+            }
+            if let Some(at) = loop_merges.iter().position(|&m| m == id) {
+                loop_merges.truncate(at);
+                merged = true;
+            }
+        }
+        if is_group(op) {
+            if !in_entry || merged || !loop_merges.is_empty() {
+                return true;
+            }
+            group_in_block = true;
+        }
+        i += wc;
+    }
+    false
+}
+
+#[cfg(test)]
+mod after_divergence_tests {
+    use super::after_divergence;
+    use rspirv::binary::Assemble;
+    use rspirv::dr::Builder;
+    use rspirv::spirv::{self, Capability};
+
+    /// Which shape the test module has: where its one subgroup ballot is.
+    #[derive(Clone, Copy)]
+    enum At {
+        None,
+        BeforeAnyBranch,
+        InsideThen,
+        AfterMerge,
+        InLoopBody,
+        InLoopHeader,
+        InOtherFunction,
+    }
+
+    fn module(at: At, selection: bool) -> Vec<u32> {
+        let mut b = Builder::new();
+        b.set_version(1, 3);
+        b.capability(Capability::Shader);
+        b.capability(Capability::GroupNonUniform);
+        b.capability(Capability::GroupNonUniformBallot);
+        b.memory_model(spirv::AddressingModel::Logical, spirv::MemoryModel::GLSL450);
+        let void = b.type_void();
+        let bool_ = b.type_bool();
+        let u32t = b.type_int(32, 0);
+        let v4u = b.type_vector(u32t, 4);
+        let fnty = b.type_function(void, []);
+        let t = b.constant_true(bool_);
+        let sg = b.constant_bit32(u32t, spirv::Scope::Subgroup as u32);
+        // A helper function with the ballot, called from the entry point.
+        let helper = b.begin_function(void, None, spirv::FunctionControl::NONE, fnty).unwrap();
+        b.begin_block(None).unwrap();
+        if matches!(at, At::InOtherFunction) {
+            b.group_non_uniform_ballot(v4u, None, sg, t).unwrap();
+        }
+        b.ret().unwrap();
+        b.end_function().unwrap();
+        let f = b.begin_function(void, None, spirv::FunctionControl::NONE, fnty).unwrap();
+        b.entry_point(spirv::ExecutionModel::GLCompute, f, "main", []);
+        b.execution_mode(f, spirv::ExecutionMode::LocalSize, [1, 1, 1]);
+        b.begin_block(None).unwrap();
+        b.function_call(void, None, helper, []).unwrap();
+        if matches!(at, At::BeforeAnyBranch) {
+            b.group_non_uniform_ballot(v4u, None, sg, t).unwrap();
+        }
+        let (header, body, cont, merge) = (b.id(), b.id(), b.id(), b.id());
+        if selection {
+            let (then_b, sel_merge) = (b.id(), b.id());
+            b.selection_merge(sel_merge, spirv::SelectionControl::NONE).unwrap();
+            b.branch_conditional(t, then_b, sel_merge, []).unwrap();
+            b.begin_block(Some(then_b)).unwrap();
+            if matches!(at, At::InsideThen) {
+                b.group_non_uniform_ballot(v4u, None, sg, t).unwrap();
+            }
+            b.branch(sel_merge).unwrap();
+            b.begin_block(Some(sel_merge)).unwrap();
+            if matches!(at, At::AfterMerge) {
+                b.group_non_uniform_ballot(v4u, None, sg, t).unwrap();
+            }
+        }
+        b.branch(header).unwrap();
+        b.begin_block(Some(header)).unwrap();
+        if matches!(at, At::InLoopHeader) {
+            b.group_non_uniform_ballot(v4u, None, sg, t).unwrap();
+        }
+        b.loop_merge(merge, cont, spirv::LoopControl::NONE, []).unwrap();
+        b.branch_conditional(t, body, merge, []).unwrap();
+        b.begin_block(Some(body)).unwrap();
+        if matches!(at, At::InLoopBody) {
+            b.group_non_uniform_ballot(v4u, None, sg, t).unwrap();
+        }
+        b.branch(cont).unwrap();
+        b.begin_block(Some(cont)).unwrap();
+        b.branch(header).unwrap();
+        b.begin_block(Some(merge)).unwrap();
+        b.ret().unwrap();
+        b.end_function().unwrap();
+        b.module().assemble()
+    }
+
+    #[test]
+    fn a_subgroup_operation_counts_only_where_the_invocations_may_have_diverged() {
+        assert!(!after_divergence(&module(At::None, true)), "no subgroup operation");
+        assert!(!after_divergence(&module(At::BeforeAnyBranch, true)), "before any branch");
+        assert!(!after_divergence(&module(At::InsideThen, true)), "inside the first selection, before its merge");
+        assert!(after_divergence(&module(At::AfterMerge, true)), "after a selection's merge");
+        // (No selection before the loop: the loop alone makes the later operations count.)
+        assert!(after_divergence(&module(At::InLoopBody, false)), "in a loop body");
+        assert!(after_divergence(&module(At::InLoopHeader, false)), "in a loop header");
+        assert!(!after_divergence(&module(At::None, false)), "a loop without an operation");
+        assert!(after_divergence(&module(At::InOtherFunction, false)), "in a function the entry point may call after anything");
+        assert!(!after_divergence(&[]), "not a module");
+        assert!(!after_divergence(&[1, 2, 3, 4, 5, 6]), "not a module");
+    }
 }
 
 /// Dwords of user data at the start of the SGPR data buffer.
@@ -2081,6 +2276,8 @@ pub(crate) struct T<'a> {
     pub out_depth: Option<Word>,
     /// The fragment's stencil reference (`FragStencilRefEXT`) and sample mask (`SampleMask`) outputs: an export to the Z target.
     pub out_stencil: Option<Word>,
+    /// The program has a stencil export that `Spec::stencil_dropped` left out of the module (the early-fragment-test decision takes it as present).
+    pub stencil_dropped: bool,
     pub out_smask: Option<Word>,
     /// Fragment inputs by location (vertex parameter): one variable per
     /// location, shared by the attributes that read it.
@@ -4189,6 +4386,7 @@ pub fn translate_for_subgroup(code: &[Inst], plan: &Plan, spec: &Spec, subgroup_
         point_var: None,
         out_depth: None,
         out_stencil: None,
+        stencil_dropped: false,
         out_smask: None,
         in_attrs: HashMap::default(),
         per_vertex_locs: pv_locs,
@@ -5088,7 +5286,7 @@ pub fn translate_for_subgroup(code: &[Inst], plan: &Plan, spec: &Spec, subgroup_
             }
             if tr.out_depth.is_some() {
                 tr.b.execution_mode(func, ExecutionMode::DepthReplacing, []);
-            } else if tr.out_stencil.is_none() && (spec.early_tests || (spec.early_ok && !writes_memory(code))) {
+            } else if tr.out_stencil.is_none() && !tr.stencil_dropped && (spec.early_tests || (spec.early_ok && !writes_memory(code))) {
                 tr.b.execution_mode(func, ExecutionMode::EarlyFragmentTests, []);
             }
         }
@@ -6345,6 +6543,7 @@ impl Spec {
             clip_planes,
             out_semantics,
             lane_identity,
+            stencil_dropped,
             vertex_input_limit,
             float_mode,
             vgprs,
@@ -6387,6 +6586,7 @@ impl Spec {
             *bindless,
             *clip_planes,
             *lane_identity,
+            *stencil_dropped,
         ];
         let mask: u64 = flags.iter().enumerate().fold(0, |m, (i, &f)| m | (f as u64) << i);
         let opt = |o: Option<String>| o.unwrap_or_else(|| "-".into());
@@ -6743,6 +6943,7 @@ impl Spec {
             clip_planes: f(34),
             out_semantics,
             lane_identity: f(35),
+            stencil_dropped: f(36),
             vertex_input_limit,
             float_mode,
             vgprs,
@@ -7381,6 +7582,7 @@ mod tests {
             clip_planes: false,
             out_semantics: Vec::new(),
             lane_identity: false,
+            stencil_dropped: false,
             vertex_input_limit: None,
             float_mode: None,
             vgprs: None,
@@ -9082,6 +9284,190 @@ mod tests {
         let words = [0xF800_0000 | 0xF, 0x0302_0100, 0xBF81_0000];
         assert!(!exports_sample_mask(&crate::decode_program(&words).unwrap()));
         assert!(!exports_sample_mask(&crate::decode_program(&[0xBF81_0000]).unwrap()));
+    }
+
+    /// The value `FragStencilRefEXT` is stored with, per export format (Mesa `ac_export_mrt_z`, the layout `mem::mrtz` cites): the plain
+    /// export (Z format with a 32-bit stencil channel) stores its second source dword, G, as it is; the compressed export (`UINT16_ABGR`)
+    /// stores bits 23:16 of its first source dword (`OpBitFieldUExtract` of offset 16 and count 8), and neither reads the other's source.
+    /// Walks the value's defining instructions back from the store to the output variable; the stencil's own instructions are the same
+    /// whether the Z export also carries the depth and the mask or not.
+    #[test]
+    fn the_stencil_output_is_stored_from_the_stencil_channel_of_each_export_format() {
+        use std::collections::{HashMap, HashSet};
+        // The instruction count, extract offset and count constants of what the FragStencilRefEXT store reads.
+        let cone = |en: u32, compr: bool| {
+            let words = [0xF800_0000 | (8 << 4) | en | (u32::from(compr) << 10) | (1 << 11), 0x0302_0100, 0xBF81_0000];
+            let code = crate::decode_program(&words).unwrap();
+            let plan = crate::analysis::analyze(&code, 2, 0);
+            let out = translate(&code, &plan, &ps_spec(&[])).unwrap();
+            assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+            let mut loader = rspirv::dr::Loader::new();
+            rspirv::binary::parse_words(&out.spirv, &mut loader).unwrap();
+            let m = loader.module();
+            let var = m
+                .annotations
+                .iter()
+                .find(|i| i.class.opcode == spirv::Op::Decorate && i.operands.iter().any(|o| matches!(o, rspirv::dr::Operand::BuiltIn(spirv::BuiltIn::FragStencilRefEXT))))
+                .and_then(|i| match i.operands[0] {
+                    rspirv::dr::Operand::IdRef(id) => Some(id),
+                    _ => None,
+                })
+                .expect("a FragStencilRefEXT output");
+            let consts: HashMap<u32, u32> = m
+                .types_global_values
+                .iter()
+                .filter(|i| i.class.opcode == spirv::Op::Constant)
+                .filter_map(|i| match (i.result_id, i.operands.first()) {
+                    (Some(id), Some(rspirv::dr::Operand::LiteralBit32(v))) => Some((id, *v)),
+                    _ => None,
+                })
+                .collect();
+            let insts: Vec<&rspirv::dr::Instruction> = m.functions.iter().flat_map(|f| f.blocks.iter()).flat_map(|b| b.instructions.iter()).collect();
+            let defs: HashMap<u32, &rspirv::dr::Instruction> = insts.iter().filter_map(|i| i.result_id.map(|id| (id, *i))).collect();
+            let stores: Vec<&&rspirv::dr::Instruction> = insts
+                .iter()
+                .filter(|i| i.class.opcode == spirv::Op::Store && matches!(i.operands[0], rspirv::dr::Operand::IdRef(id) if id == var))
+                .collect();
+            assert_eq!(stores.len(), 1, "one store of the stencil value");
+            let mut seen = HashSet::new();
+            let mut todo = vec![match stores[0].operands[1] {
+                rspirv::dr::Operand::IdRef(id) => id,
+                _ => panic!("store value"),
+            }];
+            let mut extracts = Vec::new();
+            let mut count = 0usize;
+            while let Some(id) = todo.pop() {
+                if !seen.insert(id) {
+                    continue;
+                }
+                let Some(i) = defs.get(&id) else { continue };
+                count += 1;
+                let ids: Vec<u32> = i.operands.iter().filter_map(|o| if let rspirv::dr::Operand::IdRef(x) = o { Some(*x) } else { None }).collect();
+                if i.class.opcode == spirv::Op::BitFieldUExtract {
+                    extracts.push((consts.get(&ids[1]).copied(), consts.get(&ids[2]).copied()));
+                }
+                todo.extend(ids);
+            }
+            (count, extracts)
+        };
+        // Plain export: the stencil is the second source as it is, whatever else the Z export carries.
+        for en in [0x2, 0x3, 0x6, 0x7] {
+            let (count, extracts) = cone(en, false);
+            assert!(extracts.is_empty(), "plain EN {en:#x}: no field extract");
+            assert!(count >= 1);
+        }
+        // Compressed export: bits 23:16 of the first source dword, with and without the mask in the second.
+        for en in [0x3, 0xF] {
+            let (_, extracts) = cone(en, true);
+            assert_eq!(extracts, vec![(Some(16), Some(8))], "compressed EN {en:#x}");
+        }
+        // The same stencil value whatever the other channels are: the plain cone is one size for every combination.
+        let sizes: Vec<usize> = [0x2, 0x3, 0x6, 0x7].iter().map(|&en| cone(en, false).0).collect();
+        assert!(sizes.windows(2).all(|w| w[0] == w[1]), "{sizes:?}");
+        let sizes: Vec<usize> = [0x3, 0xF].iter().map(|&en| cone(en, true).0).collect();
+        assert!(sizes.windows(2).all(|w| w[0] == w[1]), "{sizes:?}");
+    }
+
+    /// `Spec::stencil_dropped`: the Z export's stencil channel is left out of the module (no `StencilExportEXT` capability, no
+    /// `SPV_EXT_shader_stencil_export` extension, no `FragStencilRefEXT` output, no `StencilRefReplacingEXT` mode) for every form of the
+    /// export (plain and compressed, alone and with the depth and the mask), and the depth and the mask stay. The early-fragment-test
+    /// decision is the same with the bit on and off (the export counts as present). A program with no stencil export is the same module
+    /// with the bit on and off, and the bit is part of the spec's words and hash only when set.
+    #[test]
+    fn a_dropped_stencil_export_leaves_no_declaration_and_changes_nothing_else() {
+        const STENCIL_REF_REPLACING: u32 = 5027;
+        const EARLY_FRAGMENT_TESTS: u32 = 9;
+        const DEPTH_REPLACING: u32 = 12;
+        let z_export = |en: u32, compr: bool, drop: bool, early: bool, early_ok: bool| {
+            let words = [0xF800_0000 | (8 << 4) | en | (u32::from(compr) << 10) | (1 << 11), 0x0302_0100, 0xBF81_0000];
+            let code = crate::decode_program(&words).unwrap();
+            let plan = crate::analysis::analyze(&code, 2, 0);
+            let mut spec = ps_spec(&[]);
+            spec.stencil_dropped = drop;
+            spec.early_tests = early;
+            spec.early_ok = early_ok;
+            let out = translate(&code, &plan, &spec).unwrap();
+            let mut loader = rspirv::dr::Loader::new();
+            rspirv::binary::parse_words(&out.spirv, &mut loader).unwrap();
+            let m = loader.module();
+            let builtin = |b: spirv::BuiltIn| m.annotations.iter().filter(|i| i.class.opcode == spirv::Op::Decorate
+                && i.operands.iter().any(|o| matches!(o, rspirv::dr::Operand::BuiltIn(x) if *x == b))).count();
+            let cap = m.capabilities.iter().any(|c| matches!(c.operands.first(), Some(rspirv::dr::Operand::Capability(spirv::Capability::StencilExportEXT))));
+            let ext = m.extensions.iter().any(|i| matches!(i.operands.first(), Some(rspirv::dr::Operand::LiteralString(n)) if n == "SPV_EXT_shader_stencil_export"));
+            let modes = execution_modes(&out.spirv);
+            assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+            (out.spirv.clone(), builtin(spirv::BuiltIn::FragStencilRefEXT), builtin(spirv::BuiltIn::FragDepth), builtin(spirv::BuiltIn::SampleMask), cap, ext, modes)
+        };
+        // Every form of the export that carries a stencil: plain with each channel combination, and compressed (stencil in X, mask in Y).
+        for (en, compr, depth, mask) in [(0x2, false, 0, 0), (0x3, false, 1, 0), (0x6, false, 0, 1), (0x7, false, 1, 1), (0x3, true, 0, 0), (0xF, true, 0, 1)] {
+            let (kept, k_stencil, k_depth, k_mask, k_cap, k_ext, k_modes) = z_export(en, compr, false, false, false);
+            assert_eq!((k_stencil, k_depth, k_mask, k_cap, k_ext), (1, depth, mask, true, true), "kept EN {en:#x} compr {compr}");
+            assert!(k_modes.contains(&STENCIL_REF_REPLACING));
+            let (dropped, d_stencil, d_depth, d_mask, d_cap, d_ext, d_modes) = z_export(en, compr, true, false, false);
+            assert_eq!((d_stencil, d_depth, d_mask, d_cap, d_ext), (0, depth, mask, false, false), "dropped EN {en:#x} compr {compr}");
+            assert!(!d_modes.contains(&STENCIL_REF_REPLACING), "{d_modes:?}");
+            assert_eq!(d_modes.contains(&DEPTH_REPLACING), depth == 1);
+            assert_ne!(kept, dropped, "the module differs: EN {en:#x} compr {compr}");
+            // The early-fragment-test decision is the one it was: a program with a stencil export never declares the mode, whatever the
+            // bit and the state say, and the other modes are the kept ones less StencilRefReplacing.
+            for (early, early_ok) in [(true, false), (false, true), (true, true)] {
+                let (_, _, _, _, _, _, k) = z_export(en, compr, false, early, early_ok);
+                let (_, _, _, _, _, _, d) = z_export(en, compr, true, early, early_ok);
+                assert!(!k.contains(&EARLY_FRAGMENT_TESTS) && !d.contains(&EARLY_FRAGMENT_TESTS), "EN {en:#x} compr {compr} early {early} ok {early_ok}");
+                assert_eq!(d, k.iter().copied().filter(|&m| m != STENCIL_REF_REPLACING).collect::<Vec<_>>());
+            }
+        }
+        // A program with no stencil channel (depth only, mask only, a compressed export with only the mask) is the same module either way.
+        for (en, compr) in [(0x1, false), (0x4, false), (0x5, false), (0xC, true)] {
+            for (early, early_ok) in [(false, false), (true, false), (false, true)] {
+                let kept = z_export(en, compr, false, early, early_ok);
+                let dropped = z_export(en, compr, true, early, early_ok);
+                assert_eq!(kept, dropped, "EN {en:#x} compr {compr}");
+                assert!(!kept.4 && !kept.5 && kept.1 == 0);
+            }
+        }
+        // A program with no Z export (a colour export) is the same module either way, and still declares the early tests when asked.
+        let words = [
+            0xc8160702, 0xc8220700, 0xc82e0701, 0xc85a0802, 0xc8280200, 0xc8290201, 0xc8260c02, 0xc8320c00, 0xf800180f, 0x160b0805, 0xbf810000,
+        ];
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let mut spec = ps_spec(&[(0, false), (1, true), (1, true), (2, true)]);
+        spec.early_tests = true;
+        let kept = translate(&code, &plan, &spec).unwrap();
+        spec.stencil_dropped = true;
+        let dropped = translate(&code, &plan, &spec).unwrap();
+        assert_eq!(kept.spirv, dropped.spirv);
+        assert!(execution_modes(&dropped.spirv).contains(&EARLY_FRAGMENT_TESTS));
+    }
+
+    /// `Spec::stencil_dropped` is part of the words and of the hash only when set: a spec with it clear has the words and the hash it
+    /// always had, and the words read back with it set.
+    #[test]
+    fn the_dropped_stencil_bit_is_part_of_the_key_only_when_set() {
+        use std::hash::{Hash, Hasher};
+        let hash = |s: &Spec| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            s.hash(&mut h);
+            h.finish()
+        };
+        let off = ps_spec(&[(0, false)]);
+        let mut on = off.clone();
+        on.stencil_dropped = true;
+        assert_ne!(off, on);
+        assert_ne!(off.to_words(), on.to_words());
+        assert_ne!(hash(&off), hash(&on));
+        assert_eq!(Spec::from_words(&on.to_words()).as_ref(), Some(&on));
+        assert_eq!(Spec::from_words(&off.to_words()).as_ref(), Some(&off));
+        // Only the flag mask differs; bit 36 is a bit of its own (the 36 flags before it keep their places).
+        let (a, b): (Vec<String>, Vec<String>) = (off.to_words().split(' ').map(String::from).collect(), on.to_words().split(' ').map(String::from).collect());
+        assert_eq!(a.len(), b.len());
+        let differing: Vec<usize> = (0..a.len()).filter(|&i| a[i] != b[i]).collect();
+        assert_eq!(differing, vec![6]);
+        let (ma, mb) = (u64::from_str_radix(&a[6], 16).unwrap(), u64::from_str_radix(&b[6], 16).unwrap());
+        assert_eq!(ma ^ mb, 1 << 36);
+        // The hash of a spec with it clear is the one before the field existed: it adds no word (the same spec twice, and a clone).
+        assert_eq!(hash(&off), hash(&off.clone()));
     }
 
     /// The colour outputs (Location, Index, component type) of a pixel stage that exports slots 0, 1 and 2, under `mrt`: a form

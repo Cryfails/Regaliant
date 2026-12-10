@@ -1395,14 +1395,14 @@ fn discard_refused(p: &Path) {
     }
 }
 
-/// The code fingerprint of a pipeline made from translations: `fingerprint` of its parts, and
-/// whether its modules declare maximal reconvergence (`exec::module_code`, `vk::max_reconvergence`:
-/// binaries made without the declaration are not taken for modules with it, nor the other way).
+/// The code fingerprint of a pipeline made from translations: `fingerprint` of its parts and the digest of the modes its modules are
+/// declared with (`offer_modes::Modes`: maximal reconvergence, the float controls; `spirv_code::module_modes`): binaries made under other
+/// modes are not taken for modules declared with these.
+
 pub fn translated_fingerprint(parts: &[&[u32]]) -> u64 {
     let h = fingerprint(parts);
-    let h = if super::vk::max_reconvergence() { fingerprint(&[&[h as u32, (h >> 32) as u32], &[0x4d52_4331]]) } else { h };
-    // (`vk::nan_preserve`: modules declaring it are other code.)
-    if super::vk::nan_preserve() { fingerprint(&[&[h as u32, (h >> 32) as u32], &[0x4e50_5631, super::vk::nan_preserve_widths()]]) } else { h }
+    let d = super::offer_modes::current().digest_bits();
+    fingerprint(&[&[h as u32, (h >> 32) as u32], &[0x4d52_4331, d as u32, (d >> 32) as u32]])
 }
 
 /// A pipeline's code fingerprint (`create_with`): its stages' SPIR-V words
@@ -1981,11 +1981,13 @@ fn sim_refuse() -> bool {
     *ON.get_or_init(|| std::env::var("DS_SIM_PB_REFUSE").ok().as_deref() == Some("1"))
 }
 
-/// This device's name and pipeline cache id (`vk::init`): the store's binary mode is theirs.
+/// This device's shader binary id and pipeline cache id (`vk::init`; `offer::Offer::cache_identity`: the device's
+/// shaderBinaryUUID or "none", and its pipelineCacheUUID, the ids Vulkan gives a stored binary or cache data to be valid for): the
+/// store's binary mode is theirs, not the device's name or driver version.
 static IDENTITY: OnceLock<(String, String)> = OnceLock::new();
 
-pub fn set_identity(device: &str, cache_id: &str) {
-    let _ = IDENTITY.set((device.to_string(), cache_id.to_string()));
+pub fn set_identity(binary_id: &str, cache_id: &str) {
+    let _ = IDENTITY.set((binary_id.to_string(), cache_id.to_string()));
 }
 
 // (Until 2026-12-10 the store had a pipeline-binary mode file, `binaries-mode.txt`, that switched

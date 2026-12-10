@@ -15,7 +15,10 @@
 use super::regs::Regs;
 use crate::gpu::native_pass::direct::part::{scissor_of, stencil_consumed, DsFacts, DsRegs};
 use crate::gpu::native_pass::tables;
+use crate::gpu::offer_modes::Modes;
 use ash::vk;
+
+mod stencil_export;
 
 pub const MAX_COLOR: usize = 8;
 
@@ -45,6 +48,10 @@ pub mod refusal {
     /// The pixel stage exports the stencil test or op value (DB_SHADER_CONTROL bits 1 and 2), stencil is tested, and the stencil
     /// test or an operation reads a reference value (not both faces ALWAYS with every operation KEEP).
     pub const STENCIL_EXPORT_UNSUPPORTED: &str = "stencil_export_unsupported";
+    /// The pixel stage exports the stencil test value alone (DB_SHADER_CONTROL bit 1) on a device that offers VK_EXT_shader_stencil_export,
+    /// and a stencil operation that Vulkan makes a REPLACE (ONES, REPLACE_TEST, REPLACE_OP, a logic operation as REPLACE) can run with a
+    /// nonzero write mask: Vulkan stores the exported reference there, AMD stores the register's op value (or 0xFF).
+    pub const STENCIL_EXPORT_REPLACE_OPVAL: &str = "stencil_export_replace_opval";
     /// A render target larger than 16384 or of no size.
     pub const TARGET_SIZE: &str = "target_size";
     /// DB_RENDER_CONTROL (0x28000) has a bit outside 4 to 6, 12 and 13 set on a draw that has an attachment and a depth or stencil plane bound
@@ -495,7 +502,7 @@ fn colors_of(regs: &Regs, sel: ColorSelect, log2: u32) -> Result<[Option<ColorTa
 }
 
 /// The depth and stencil surface, when the draw tests or writes one of its aspects.
-fn depth_of(regs: &Regs) -> Result<(Option<DepthTarget>, DsFacts), &'static str> {
+fn depth_of(regs: &Regs, modes: &Modes) -> Result<(Option<DepthTarget>, DsFacts), &'static str> {
     let zinfo = ctx(regs, 0x28040);
     let sinfo = ctx(regs, 0x28044);
     let (zfmt, stencil) = (zinfo & 3, sinfo & 1 != 0);
@@ -518,9 +525,17 @@ fn depth_of(regs: &Regs) -> Result<(Option<DepthTarget>, DsFacts), &'static str>
     // The exported test and op values reach a result only through the stencil test and its operations. With both faces
     // comparing ALWAYS and every operation KEEP (`stencil_consumed` false, the same case the native part proves), neither value
     // is read and the stencil planes and the test outcome are those of the game's words whatever the shader exports.
-    // Otherwise the draw is refused: the NVIDIA device has no VK_EXT_shader_stencil_export, and the translation ignores the export.
-    if facts.s_test && ctx(regs, 0x2880C) & 6 != 0 && stencil_consumed(ctx(regs, 0x28800), stencil_control(regs)) {
-        return Err(refusal::STENCIL_EXPORT_UNSUPPORTED);
+    // Otherwise the form is the device's (`Modes::stencil_export`: the export kept where VK_EXT_shader_stencil_export is offered, dropped
+    // for every program where it is not: `Spec::stencil_dropped`, one module per program on a device, never decided by this draw's state)
+    // and `stencil_export::decide` runs the draw or refuses it by name: the test value export alone is `FragStencilRefEXT` and exact when no
+    // operation that can run stores the reference; the op value export, a device without the extension and a REPLACE are named refusals.
+    let shader_control = ctx(regs, 0x2880C);
+    if facts.s_test && shader_control & 6 != 0 && stencil_consumed(ctx(regs, 0x28800), stencil_control(regs)) {
+        let dctl = ctx(regs, 0x28800);
+        // The draw's own words for `drawstate::stencil` (`draw::record`): the bounds bit from the planes bound.
+        let stencil_dctl = (dctl & !(1 << 3)) | (u32::from(tests_can_reject_of(dctl, has_depth, stencil).bounds) << 3);
+        let words = stencil_export::Words { shader_control, dctl: stencil_dctl, sctl: stencil_control(regs), refm: facts.refm, refm_bf: facts.refm_bf, z_test: facts.z_test };
+        stencil_export::decide(&words, modes.stencil_export)?;
     }
     let size = ctx(regs, 0x2801C);
     let stencil_base = ((ctx(regs, 0x2804C) as u64) << 8) | ((ctx(regs, 0x2806C) as u64 & 0xFF) << 40);
@@ -659,10 +674,15 @@ fn db_control(db: u32, plane_bound: bool, allowed: u32, name: &'static str) -> R
 /// The attachments of a draw and its depth and stencil decision. Errors are hole names. A draw with no colour slot and no depth or
 /// stencil plane to test or write is no refusal: it renders with no attachment (`Targets::attachless`).
 pub(in crate::gpu) fn decode(regs: &Regs, sel: ColorSelect) -> Result<(Targets, DsFacts), &'static str> {
+    decode_with(regs, sel, crate::gpu::offer_modes::current())
+}
+
+/// `decode` under the modes of a device (the device's: `offer_modes::current`; a test's: a made-up report's).
+pub(in crate::gpu) fn decode_with(regs: &Regs, sel: ColorSelect, modes: &Modes) -> Result<(Targets, DsFacts), &'static str> {
     // MSAA: PA_SC_AA_CONFIG (0x28BE0) MSAA_NUM_SAMPLES in bits 2:0, the log2 of the rasterizer's sample count (`msaa`).
     let log2 = super::msaa::log2_samples(regs)?;
     let colors = colors_of(regs, sel, log2)?;
-    let (depth, facts) = depth_of(regs)?;
+    let (depth, facts) = depth_of(regs, modes)?;
     draw_fields(regs, &colors, &facts, log2)?;
     let zinfo = ctx(regs, 0x28040);
     let raster = super::msaa::decide(regs, log2, depth.is_some(), if zinfo & 3 != 0 { (zinfo >> 2) & 3 } else { 0 })?;
@@ -1217,6 +1237,7 @@ mod tests {
 
     #[test]
     fn a_written_colour_slot_decodes() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let mut r = Regs::new();
         color0(&mut r);
         let (t, _) = decode(&r, sel(&r)).unwrap();
@@ -1243,6 +1264,7 @@ mod tests {
 
     #[test]
     fn the_old_cores_slot_rule_holds() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let mut r = Regs::new();
         color0(&mut r);
         screen_scissor(&mut r, 3840, 2160);
@@ -1270,6 +1292,7 @@ mod tests {
 
     #[test]
     fn a_draw_with_no_attachment_takes_its_area_from_the_scissors() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let mut r = Regs::new();
         // The title's two draws: DB_DEPTH_CONTROL 0x007007f3 (stencil and Z enabled, every compare ALWAYS), no plane bound, 3840x2160.
         set(&mut r, 0x28800, 0x007007f3);
@@ -1304,6 +1327,7 @@ mod tests {
 
     #[test]
     fn a_draw_with_no_attachment_and_db_render_control_effect_bits_is_inert_unless_a_plane_is_bound() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let mut r = Regs::new();
         screen_scissor(&mut r, 3840, 2160);
         // Bits 4 to 6 only (the title's resummarize word 0x10 among them) leave it a plain draw.
@@ -1332,6 +1356,7 @@ mod tests {
 
     #[test]
     fn two_draws_with_one_attachless_area_are_one_pass_and_another_area_is_another() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let mut r = Regs::new();
         screen_scissor(&mut r, 3840, 2160);
         let a = decode(&r, ColorSelect::of(&r, 0)).unwrap().0;
@@ -1387,6 +1412,7 @@ mod tests {
 
     #[test]
     fn the_tests_that_can_reject_read_the_targets_planes() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let mut r = Regs::new();
         set(&mut r, 0x28040, 3);
         set(&mut r, 0x28044, 1);
@@ -1403,6 +1429,7 @@ mod tests {
 
     #[test]
     fn a_plane_only_bounds_tested_stays_bound() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let mut r = Regs::new();
         set(&mut r, 0x28040, 3);
         set(&mut r, 0x2801C, (511 << 16) | 1023);
@@ -1419,6 +1446,7 @@ mod tests {
 
     #[test]
     fn interior_holes_keep_their_place_and_aliases_refuse() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let mut r = Regs::new();
         color0(&mut r);
         // Slot 2 on another surface (R32_UINT, number type 4), slot 1 unwritten.
@@ -1459,6 +1487,7 @@ mod tests {
 
     #[test]
     fn slots_on_one_base_with_disjoint_slices_are_layers_of_one_array() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         // The game's G-buffer: slot n views slice n (SLICE_START n, SLICE_MAX n).
         let r = two_slots_one_base((1 << 13) | 1);
         let (t, _) = decode(&r, ColorSelect::of(&r, 0b11)).unwrap();
@@ -1472,6 +1501,7 @@ mod tests {
 
     #[test]
     fn slots_on_one_base_with_overlapping_slices_or_another_layout_still_refuse() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         // Slot 1 views slices 0 to 1, slot 0 slice 0: slice 0 is in both attachments.
         let r = two_slots_one_base(1 << 13);
         assert_eq!(decode(&r, ColorSelect::of(&r, 0b11)), Err(refusal::COLOR_SLOTS_ALIAS));
@@ -1483,6 +1513,7 @@ mod tests {
 
     #[test]
     fn an_unmapped_colour_format_is_named() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let mut r = Regs::new();
         color0(&mut r);
         // 16_16_16_16 with number type 2 (uscaled) is not admitted.
@@ -1492,6 +1523,7 @@ mod tests {
 
     #[test]
     fn depth_only_pass() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let mut r = Regs::new();
         // D32 + stencil 8 at 0x1102590000, 1024x512, depth test + write, no colour.
         set(&mut r, 0x28040, 3);
@@ -1523,6 +1555,7 @@ mod tests {
 
     #[test]
     fn a_plane_the_depth_view_makes_read_only_is_not_written() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let mut r = Regs::new();
         set(&mut r, 0x28040, 3);
         set(&mut r, 0x28044, 1);
@@ -1556,6 +1589,7 @@ mod tests {
     /// say the stencil plane is written (no read-only view): the named refusal stands, it is a feedback loop the game asks for.
     #[test]
     fn a_back_face_stencil_zero_with_a_write_mask_is_a_stencil_write() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let mut r = Regs::new();
         set(&mut r, 0x28040, 0xA000_0183);
         set(&mut r, 0x28044, 0x2000_0181);
@@ -1580,6 +1614,7 @@ mod tests {
 
     #[test]
     fn depth_clears_and_stencil_exports_and_msaa_refuse_by_name() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let mut r = Regs::new();
         color0(&mut r);
         set(&mut r, 0x28040, 3);
@@ -1591,23 +1626,37 @@ mod tests {
         assert!(decode(&r, sel(&r)).unwrap().0.depth.is_some());
         set(&mut r, 0x28044, 1);
         set(&mut r, 0x28800, 1);
+        // The test value export alone, the stencil test reading it (NEVER on both faces): `FragStencilRefEXT` where the device offers the
+        // extension, refused by name where it does not.
         set(&mut r, 0x2880C, 2);
-        assert_eq!(decode(&r, sel(&r)), Err(refusal::STENCIL_EXPORT_UNSUPPORTED));
-        // Op value export, front face EQUAL: still read.
+        assert_eq!(decode_with(&r, sel(&r), &modes_offering(false)), Err(refusal::STENCIL_EXPORT_UNSUPPORTED));
+        assert!(decode_with(&r, sel(&r), &modes_offering(true)).is_ok());
+        // Op value export, front face EQUAL: no source for its channel, refused on every device.
         set(&mut r, 0x2880C, 4);
         set(&mut r, 0x28800, 1 | (2 << 8));
-        assert_eq!(decode(&r, sel(&r)), Err(refusal::STENCIL_EXPORT_UNSUPPORTED));
+        for offered in [true, false] {
+            assert_eq!(decode_with(&r, sel(&r), &modes_offering(offered)), Err(refusal::STENCIL_EXPORT_UNSUPPORTED));
+        }
         // Both faces ALWAYS and every operation KEEP: the exported values are never read, the draw is not refused.
         set(&mut r, 0x2880C, 6);
         set(&mut r, 0x28800, 1 | (1 << 7) | (7 << 8) | (7 << 20));
-        assert!(decode(&r, sel(&r)).is_ok());
-        // The same with one operation REPLACE_TEST: read again.
+        for offered in [true, false] {
+            assert!(decode_with(&r, sel(&r), &modes_offering(offered)).is_ok());
+        }
+        // The same with one operation REPLACE_TEST: read again (both bits: the op value export is refused).
         set(&mut r, 0x2842C, 3 << 4);
-        assert_eq!(decode(&r, sel(&r)), Err(refusal::STENCIL_EXPORT_UNSUPPORTED));
+        assert_eq!(decode_with(&r, sel(&r), &modes_offering(true)), Err(refusal::STENCIL_EXPORT_UNSUPPORTED));
+        // The test value alone with the write mask clear: REPLACE writes no bit, the draw runs; with a write mask it is the named refusal.
+        set(&mut r, 0x2880C, 2);
+        assert!(decode_with(&r, sel(&r), &modes_offering(true)).is_ok());
+        set(&mut r, 0x28430, 0xFF << 16);
+        assert_eq!(decode_with(&r, sel(&r), &modes_offering(true)), Err(refusal::STENCIL_EXPORT_REPLACE_OPVAL));
+        set(&mut r, 0x28430, 0);
+        set(&mut r, 0x2880C, 6);
         set(&mut r, 0x2842C, 0);
         // Back face off: the back face's function field is not the front's, so the proof does not hold.
         set(&mut r, 0x28800, 1 | (7 << 8) | (7 << 20));
-        assert_eq!(decode(&r, sel(&r)), Err(refusal::STENCIL_EXPORT_UNSUPPORTED));
+        assert_eq!(decode_with(&r, sel(&r), &modes_offering(true)), Err(refusal::STENCIL_EXPORT_UNSUPPORTED));
         set(&mut r, 0x2880C, 0);
         set(&mut r, 0x28800, 1);
         // A rasterizer of 4 samples over a one-sample slot: Vulkan's rule that every attachment has the rasterization count.
@@ -1623,8 +1672,154 @@ mod tests {
         }
     }
 
+    /// The modes of a made-up device report that does or does not offer VK_EXT_shader_stencil_export (the rest as the report gives it).
+    fn modes_offering(stencil_export: bool) -> Modes {
+        use crate::gpu::offer::{Offer, Report};
+        let mut report = Report::everything();
+        if !stencil_export {
+            report.extensions.remove("VK_EXT_shader_stencil_export");
+        }
+        crate::gpu::offer_modes::modes(&Offer::from_report(report), &crate::gpu::spirv_code::FloatFacts::NONE)
+    }
+
+    /// The registers of a draw with a depth and stencil plane: DB_SHADER_CONTROL, DB_DEPTH_CONTROL, DB_STENCIL_CONTROL, DB_DEPTH_VIEW,
+    /// DB_STENCILREFMASK and _BF.
+    fn stencil_draw(dsc: u32, dctl: u32, sctl: u32, view: u32, refm: u32, refm_bf: u32) -> Regs {
+        let mut r = Regs::new();
+        color0(&mut r);
+        set(&mut r, 0x28040, 3);
+        set(&mut r, 0x28044, 1);
+        set(&mut r, 0x2801C, (2159 << 16) | 3839);
+        set(&mut r, 0x2880C, dsc);
+        set(&mut r, 0x28800, dctl);
+        set(&mut r, 0x2842C, sctl);
+        set(&mut r, 0x28008, view);
+        set(&mut r, 0x28430, refm);
+        set(&mut r, 0x28434, refm_bf);
+        r
+    }
+
+    /// The draw that consumes the exported stencil reference, in every state with no operation that stores a reference: every value of the
+    /// two export bits (and the bits around them) against every stencil state (no plane, test off, a compare that reads the reference,
+    /// ALWAYS with every operation KEEP, a read-only stencil view, with an operation REPLACE on a clear write mask). The op value export and
+    /// a device without the extension are refused by name (`stencil_export_unsupported`); the test value export alone on a device that
+    /// offers it runs; a draw whose program exports no stencil value is never refused for it, whatever the state and the device.
+    #[test]
+    fn a_draw_that_consumes_the_exported_reference_refuses_by_name_or_runs_by_the_device_and_the_bits() {
+        const ENABLE: u32 = 1;
+        const ALWAYS: u32 = ENABLE | 1 << 7 | 7 << 8 | 7 << 20;
+        const EQUAL: u32 = ENABLE | 1 << 7 | 2 << 8 | 7 << 20;
+        const REPLACE_TEST: u32 = 3 << 4;
+        // (DB_DEPTH_CONTROL, DB_STENCIL_CONTROL, DB_DEPTH_VIEW, plane, whether the reference is read)
+        let states = [
+            (0, 0, 0, true, false),
+            (2 | 4, 0x321, 0, true, false),
+            (ENABLE, 0, 0, true, true),
+            (EQUAL, 0, 0, true, true),
+            (ALWAYS, 0, 0, true, false),
+            (ALWAYS, REPLACE_TEST, 0, true, true),
+            (ALWAYS, REPLACE_TEST << 12, 0, true, true),
+            (ENABLE | 7 << 8 | 7 << 20, 0, 0, true, true),
+            (ALWAYS, REPLACE_TEST, 1 << 25, true, false),
+            (EQUAL, REPLACE_TEST, 1 << 25, true, true),
+        ];
+        let (offered, withheld) = (modes_offering(true), modes_offering(false));
+        for dsc in [0u32, 1, 2, 4, 6, 3, 7, 1 << 6, 1 << 12, 2 | 1 << 12, 6 | 1 << 6 | 1 << 7, 0x10, 0x52, 0x810] {
+            let exports = dsc & 6 != 0;
+            for (dctl, sctl, view, plane, reads) in states {
+                let mut r = stencil_draw(dsc, dctl, sctl, view, 0, 0);
+                set(&mut r, 0x28044, u32::from(plane));
+                let enabled = dctl & ENABLE != 0;
+                for (name, modes) in [("offered", &offered), ("withheld", &withheld)] {
+                    let out = decode_with(&r, sel(&r), modes).map(|_| ());
+                    let refused = exports && enabled && reads && (dsc & 4 != 0 || name == "withheld");
+                    assert_eq!(out, if refused { Err(refusal::STENCIL_EXPORT_UNSUPPORTED) } else { Ok(()) }, "{name} dsc {dsc:#x} dctl {dctl:#x} sctl {sctl:#x} view {view:#x}");
+                }
+            }
+        }
+    }
+
+    /// The test value export alone on a device that offers the extension: the draw runs unless an operation that can run stores the
+    /// reference. Every selector of every operation (the 16 values of the field), in each of the three events, on the front face and on the
+    /// back face (own, and the front's copied), under every compare function (which events can run), a depth test that can and cannot
+    /// fail, three write masks and three op values: the refusal is exactly a Vulkan REPLACE (by the draw's own stencil decision,
+    /// `drawstate::stencil`) that runs under a nonzero write mask; a program that exports nothing runs in every one of them.
+    #[test]
+    fn the_test_value_export_alone_runs_unless_an_operation_stores_the_reference() {
+        use super::super::drawstate as ds;
+        const ENABLE: u32 = 1;
+        let offered = modes_offering(true);
+        let mut refused_count = 0u32;
+        let mut ran_count = 0u32;
+        for back_on in [false, true] {
+            for func in 0..8u32 {
+                // The depth test: off, on with ALWAYS (cannot fail), on with LESS (can fail).
+                for zmode in 0..3u32 {
+                    for sel_v in 0..16u32 {
+                        for slot in 0..3u32 {
+                            for write in [0u32, 0x0F, 0xFF] {
+                                for opv in [0u32, 0x0F, 0xFF] {
+                                    let ops = sel_v << (4 * slot);
+                                    // The face under test is the front (back off: the back is its copy) or the back (the front all KEEP).
+                                    let faces: &[(u32, u32)] = if back_on { &[(ops, 0), (0, ops << 12)] } else { &[(ops, 0)] };
+                                    for &(front_ops, back_ops) in faces {
+                                        let sctl = front_ops | back_ops;
+                                        let (dctl, refm, refm_bf) = {
+                                            // front function `func`, back function `func` too, so both faces can run the same events
+                                            let z = [0, 2 | (7 << 4), 2 | (1 << 4)][zmode as usize];
+                                            let base = ENABLE | z | (func << 8) | if back_on { (1 << 7) | (func << 20) } else { 0 };
+                                            (base, (write << 16) | (opv << 24), (write << 16) | (opv << 24))
+                                        };
+                                        let r = stencil_draw(2, dctl, sctl, 0, refm, refm_bf);
+                                        let got = decode_with(&r, sel(&r), &offered).map(|_| ());
+                                        let silent = stencil_draw(0, dctl, sctl, 0, refm, refm_bf);
+                                        assert!(decode_with(&silent, sel(&silent), &offered).is_ok(), "no export: sel {sel_v}");
+                                        // Oracle: the draw's own mapping, and the events that can run.
+                                        let bounds = false;
+                                        let stencil_dctl = (dctl & !(1 << 3)) | (u32::from(bounds) << 3);
+                                        let z_test = zmode > 0;
+                                        let words = ds::stencil(stencil_dctl, sctl, refm, refm_bf, true, z_test);
+                                        let depth_can_fail = zmode == 2;
+                                        let reach = [func != 7, func != 0, func != 0 && depth_can_fail];
+                                        let consumed = crate::gpu::native_pass::direct::part::stencil_consumed(dctl, sctl);
+                                        let stores = |face: &crate::gpu::native_pass::direct::part::StencilWords| {
+                                            let (f, p, zf, _) = face.ops;
+                                            face.write_mask != 0 && [f, p, zf].iter().zip(reach).any(|(&o, on)| on && o == vk::StencilOp::REPLACE)
+                                        };
+                                        match (&words, consumed) {
+                                            (_, false) => assert_eq!(got, Ok(()), "not consumed: sel {sel_v}"),
+                                            (Ok(w), true) => {
+                                                let expect = w.iter().any(stores);
+                                                assert_eq!(got, if expect { Err(refusal::STENCIL_EXPORT_REPLACE_OPVAL) } else { Ok(()) },
+                                                    "sel {sel_v} slot {slot} func {func} z {zmode} back {back_on} write {write:#x} opv {opv:#x} face ops {front_ops:#x}/{back_ops:#x}");
+                                                if expect { refused_count += 1 } else { ran_count += 1 }
+                                            }
+                                            // The draw's own stencil decision refuses this state by its name; the export decision may name it first.
+                                            (Err(_), true) => {
+                                                assert!(got == Ok(()) || got == Err(refusal::STENCIL_EXPORT_REPLACE_OPVAL), "{got:?}");
+                                                // The selectors that are REPLACE on their own (ONES, REPLACE_TEST, REPLACE_OP) are named whenever they can run.
+                                                let any_replace = [front_ops, if back_on { back_ops >> 12 } else { front_ops }].iter().any(|o| (2..=4).contains(&((o >> (4 * slot)) & 0xF)));
+                                                if any_replace && reach[slot as usize] && write != 0 {
+                                                    assert_eq!(got, Err(refusal::STENCIL_EXPORT_REPLACE_OPVAL), "sel {sel_v}");
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Both outcomes were exercised (the loops reach REPLACE under a mask and KEEP, INCR, INVERT and the rest).
+        assert!(refused_count > 100 && ran_count > 100, "{refused_count} {ran_count}");
+    }
+
+
     #[test]
     fn equal_targets_are_one_pass_group() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let mut r = Regs::new();
         color0(&mut r);
         let a = decode(&r, sel(&r)).unwrap().0;
@@ -1703,6 +1898,7 @@ mod tests {
 
     #[test]
     fn the_field_table_is_one_row_per_id_and_every_field_fits_its_register() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let mut seen = std::collections::HashSet::new();
         for f in FIELDS {
             assert!(seen.insert(f.id), "{} twice", f.id);
@@ -1733,6 +1929,7 @@ mod tests {
     /// pair, a stencil export that needs a consumed stencil test) are checked by name in the tests after this one.
     #[test]
     fn every_refused_field_refuses_by_its_name_on_every_written_instance() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let special = ["ctx-0011", "ctx-0094", "ctx-0494", "ctx-0497", "ctx-0498", "ctx-1003", "ctx-1005", "ctx-1006"];
         let mut exercised = 0;
         for f in FIELDS {
@@ -1772,6 +1969,7 @@ mod tests {
 
     #[test]
     fn the_rows_with_a_format_pair_or_a_consumed_stencil_refuse_by_name() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         // ctx-0011 DECOMPRESS_ENABLE: refused with no attachment and a plane bound (`ATTACHLESS_DB_RENDER_CONTROL`), read as it was with an
         // attachment, and inert with no plane bound (`targetstate`).
         let mut r = all_targets();
@@ -1807,7 +2005,13 @@ mod tests {
         for bit in [1u32, 2] {
             let mut r = all_targets();
             set(&mut r, 0x2880C, 1 << bit);
-            assert_eq!(decode(&r, all_sel(&r)), Err(refusal::STENCIL_EXPORT_UNSUPPORTED), "bit {bit}");
+            // Bit 1 (the test value) alone is `FragStencilRefEXT` where the device offers VK_EXT_shader_stencil_export and no operation that
+            // can run stores the reference (`stencil_export::decide`: here the compare is NEVER, so only the STENCILFAIL operation, KEEP,
+            // runs); refused on a device that does not offer it. Bit 2 (the op value) is refused on every device.
+            for offered in [true, false] {
+                let got = decode_with(&r, all_sel(&r), &modes_offering(offered)).map(|_| ());
+                assert_eq!(got, if bit == 1 && offered { Ok(()) } else { Err(refusal::STENCIL_EXPORT_UNSUPPORTED) }, "bit {bit} offered {offered}");
+            }
             // Not consumed (both faces ALWAYS, every operation KEEP): admitted.
             set(&mut r, 0x2842C, 0);
             set(&mut r, 0x28800, 1 | 2 | 4 | (1 << 4) | (7 << 8) | (7 << 20) | (1 << 7));
@@ -1831,6 +2035,7 @@ mod tests {
     /// that refuse only some values.
     #[test]
     fn an_inert_or_listed_field_changes_nothing_in_the_decode() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let base = all_targets();
         let want = decode(&base, all_sel(&base)).unwrap();
         let mut n = 0;
@@ -1971,6 +2176,7 @@ mod tests {
     /// The rows that refuse only beside another bit, and the slot or plane they look at.
     #[test]
     fn the_r6b_gates_act_beside_their_condition_and_only_on_what_the_draw_uses() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         // BLEND_BYPASS (INFO bit 16) with the blend off is the state the slot is in: admitted. With CB_BLENDn_CONTROL.ENABLE it is admitted
         // too: the slot is drawn with blend off (`targetstate`, `draw::state_of`).
         let mut r = all_targets();
@@ -2103,6 +2309,7 @@ mod tests {
     /// The conditions the gates have: a field acts only on the surface or slot the draw uses.
     #[test]
     fn the_gates_look_only_at_what_the_draw_uses() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         // A slot the draw does not write: its field changes nothing.
         let mut r = all_targets();
         set(&mut r, 0x28808, 0x00CC0010);
@@ -2160,6 +2367,7 @@ mod tests {
     /// field, 1..11 named by Mesa and 12..15 unnamed, refuses on a written slot.
     #[test]
     fn sx_ps_downconvert_values_refuse_except_no_conversion() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         for slot in 0..8u32 {
             for v in 0..16u32 {
                 let mut r = all_targets();

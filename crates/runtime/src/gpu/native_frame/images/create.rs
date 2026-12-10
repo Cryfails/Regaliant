@@ -89,6 +89,24 @@ impl NativeImages {
             None => self.create_spec(&Request::of(p))?,
         };
         let cube_ok = spec.cube_ok;
+        // The device's own limits first (`maxImageDimension2D`, `3D`, `Cube`, `maxImageArrayLayers`), by name.
+        if let Some(o) = crate::gpu::offer::current() {
+            let kind = if p.volume { vk::ImageType::TYPE_3D } else { vk::ImageType::TYPE_2D };
+            if !o.image_extent_fits(kind, cube_ok, [p.width, p.height, p.depth], p.layers) {
+                crate::warn!("native images: {:?} {}x{}x{} x{} layers is above the device's image limits", p.format, p.width, p.height, p.depth, p.layers);
+                return Err(name::IMAGE_OVER_LIMIT);
+            }
+        }
+        // The format's features against the usage (`Offer::image_usage_refusal`); the spec has already left out what they lack, except the
+        // sampled usage every image asks for.
+        {
+            let features = unsafe { c.instance.get_physical_device_format_properties(c.pdev, p.format) }.optimal_tiling_features;
+            if let Some(refusal) = crate::gpu::offer::Offer::image_usage_refusal(spec.usage, features) {
+                crate::warn!("native images: {:?} lacks a feature of the usage {:?}", p.format, spec.usage);
+                debug_assert_eq!(refusal, name::IMAGE_FORMAT_USAGE);
+                return Err(name::IMAGE_FORMAT_USAGE);
+            }
+        }
         // An image of a format with an sRGB twin is made viewable as the twin only when the guest image has been read through a force-degamma
         // sampler (`srgb_family`, `srgbpair.rs`); every other image is made plain, as it always was. A depth image, a multisampled one and a
         // sparse one (made below without a format list) have no twin.

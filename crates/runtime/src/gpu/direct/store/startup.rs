@@ -1455,6 +1455,7 @@ mod tests {
 
     #[test]
     fn p7_legacy_draw_variations_project_to_one_k2_id() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         use crate::gpu::native_pass::direct::store_id::PresetWrites;
         let capture = p7_capture(4, &[0xf8000890, 0, 0xbf810000]);
         let mut ids = std::collections::BTreeSet::new();
@@ -1488,6 +1489,7 @@ mod tests {
 
     #[test]
     fn p7_unbuilt_export_requires_a_class_only_at_emitted_locations() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         for (first, refused) in [(0xf800080f, false), (0xf8000890, false)] {
             let mut capture = p7_capture(9, &[first, 0, 0xbf810000]);
             capture.store_ids = super::super::native::decode(

@@ -1,7 +1,8 @@
-//! The subgroup reconvergence check (`check`, once at start): whether a subgroup's invocations
-//! are back together at a structured merge on this device, without maximal reconvergence declared
+//! The subgroup reconvergence check (`check`, a device test: it runs only with `DS_RECONV_CHECK=1`, never at an ordinary start): whether
+//! a subgroup's invocations are back together at a structured merge on this device, without maximal reconvergence declared
 //! and (where the device offers it) with it (`spirv_code::declare_max_reconvergence`,
-//! `vk::max_reconvergence`). The translation's cross-lane reads assume they are (RENDERER.md "Wave
+//! `offer_modes::Modes::max_reconv`). It measures behaviour Vulkan leaves undefined without the declaration, so it decides nothing
+//! and is not in the shipping start (owner G375 a: no decision is taken from a measurement of one card). The translation's cross-lane reads assume they are (RENDERER.md "Wave
 //! semantics"); NVIDIA's RTX 40 series brings them together without the declaration. The log line
 //! says how many invocations of 32 each subgroup held after a loop that only odd invocations run
 //! (1 to 8 iterations by index) and after a branch every third one takes: 32 and 32 when they are
@@ -261,7 +262,7 @@ fn summary(r: &[[u32; 4]]) -> String {
 
 /// Runs the check (once, at start, on the device's queue before any game work) and logs it.
 pub fn check() {
-    if std::env::var("DS_RECONV_CHECK").ok().as_deref() == Some("0") {
+    if std::env::var("DS_RECONV_CHECK").ok().as_deref() != Some("1") {
         return;
     }
     let code = match kernel() {
@@ -272,7 +273,7 @@ pub fn check() {
         }
     };
     let plain = run(&code).map(|r| summary(&r)).unwrap_or_else(|e| format!("failed ({e})"));
-    let declared = if super::vk::max_reconvergence() {
+    let declared = if super::offer_modes::current().max_reconv {
         match super::spirv_code::declare_max_reconvergence(&code) {
             Some(d) => run(&d).map(|r| summary(&r)).unwrap_or_else(|e| format!("failed ({e})")),
             None => "not made".into(),
@@ -280,7 +281,7 @@ pub fn check() {
     } else {
         "not offered or not on".into()
     };
-    crate::info!("subgroup reconvergence check: without the declaration {plain}; declaring maximal reconvergence {declared} (32, 32 and 64: back together; `DS_RECONV_CHECK=0` skips it)");
+    crate::info!("subgroup reconvergence check: without the declaration {plain}; declaring maximal reconvergence {declared} (32, 32 and 64: back together)");
 }
 
 /// The NaN rules check's inputs (words 0-3, written by the CPU so that no compiler can fold
@@ -409,7 +410,7 @@ fn nan_kernel() -> Result<Vec<u32>, rspirv::dr::Error> {
 /// NaNs, and every reporter of stars, speckles and glowing lines ran the RTX 50 path, which
 /// declares the preservation (2026-11-26).
 pub fn nan_check() {
-    if std::env::var("DS_NAN_CHECK").ok().as_deref() == Some("0") {
+    if std::env::var("DS_NAN_CHECK").ok().as_deref() != Some("1") {
         return;
     }
     let code = match nan_kernel() {
@@ -435,7 +436,7 @@ pub fn nan_check() {
         Err(e) => format!("failed ({e})"),
     };
     let plain = summary(dispatch(&code, &init));
-    let offered = super::vk::nan_preserve_offered();
+    let offered = super::vk::float_facts().snz;
     let declared = if offered & 2 != 0 {
         match super::spirv_code::declare_float_modes(&code, super::spirv_code::NAN_PRESERVE_MODES, offered) {
             Some(d) => summary(dispatch(&d, &init)),
@@ -444,8 +445,8 @@ pub fn nan_check() {
     } else {
         "not offered".into()
     };
-    let used = if super::vk::nan_preserve() { "declaring it" } else { "plain" };
-    crate::info!("NaN rules check: plain {plain}; declaring NaN preservation {declared} (the translated shaders run {used}; `DS_NAN_CHECK=0` skips it)");
+    let used = if super::offer_modes::current().nan_preserve & 2 != 0 { "declaring it" } else { "plain" };
+    crate::info!("NaN rules check: plain {plain}; declaring NaN preservation {declared} (the modules without a float mode run {used}; a device test, `DS_NAN_CHECK=1`)");
 }
 
 #[cfg(test)]

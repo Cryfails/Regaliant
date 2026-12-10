@@ -67,6 +67,7 @@ fn codec_round_trip_and_bad_checksum() {
 
 #[test]
 fn store_ids_round_trip_in_records_and_both_manifest_spellings() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let mut pair = sample();
     let tags = "k1:000000000000000b:0000000000000000:1:0:-:-:-,unformed:registered_bytes";
     pair.store_ids = native::decode(tags).unwrap();

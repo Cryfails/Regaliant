@@ -11,20 +11,27 @@ pub(in crate::gpu) fn module_code_for_objects(spirv: &[u32]) -> std::borrow::Cow
 }
 
 pub(in crate::gpu) fn module_modes(spirv: &[u32]) -> std::borrow::Cow<'_, [u32]> {
-    let mut code = match super::vk::max_reconvergence().then(|| declare_max_reconvergence(spirv)).flatten() {
+    module_modes_with(super::offer_modes::current(), spirv)
+}
+
+/// `spirv` with the declarations the device's modes ask for (`offer_modes::modes`): maximal reconvergence where the device offers it and the
+/// module has a subgroup operation that runs after a divergence (a module without one is left as it is), the float controls as below.
+pub(in crate::gpu) fn module_modes_with<'a>(modes: &super::offer_modes::Modes, spirv: &'a [u32]) -> std::borrow::Cow<'a, [u32]> {
+    let mut code = match modes.needs_reconvergence_declared(spirv).then(|| declare_max_reconvergence(spirv)).flatten() {
         Some(v) => std::borrow::Cow::Owned(v),
         None => std::borrow::Cow::Borrowed(spirv),
     };
     // A module that carries its own float mode (`rdna::translate::floatmode`) declares its own controls: the device-facing step adds only the
-    // single-precision denormal mode, where the device offers it. A module without one (the old core's) takes the global declaration as before.
+    // single-precision denormal mode, where the device offers it. A module without one (the old core's, the engine's kernels) takes the
+    // signed zero, infinity and NaN preservation at every width the device offers (`Modes::nan_preserve`).
     if let Some((fm, used16)) = rdna::translate::floatmode::read_marker(&code) {
         if let Some(mode) = float_plan(fm, used16, &super::vk::float_facts()).ok().and_then(|p| p.denorm32) {
             if let Some(v) = declare_float_modes(&code, &[(mode as u32, 32)], 2) {
                 code = std::borrow::Cow::Owned(v);
             }
         }
-    } else if super::vk::nan_preserve() {
-        if let Some(v) = declare_float_modes(&code, NAN_PRESERVE_MODES, super::vk::nan_preserve_widths()) {
+    } else if modes.nan_preserve & 2 != 0 {
+        if let Some(v) = declare_float_modes(&code, NAN_PRESERVE_MODES, modes.nan_preserve) {
             code = std::borrow::Cow::Owned(v);
         }
     }
@@ -165,21 +172,33 @@ pub(in crate::gpu) fn capability_unoffered(spirv: &[u32], d: &FloatFacts) -> Opt
     None
 }
 
-/// The once-per-module device check of a float-mode module (`float_plan` over what the device reports it offers), at load. A module with no
-/// float mode passes. Where the device offers no f32 denormal mode the module declares none and its f32 denormals are the device's: not a
+/// The once-per-module device check at load: the reconvergence refusal (`float_check`), the capabilities a module declares against the shader types
+/// the device reports (every module), and for a float-mode module `float_plan` over what the device reports it offers. A module with no float
+/// mode passes the last. Where the device offers no f32 denormal mode the module declares none and its f32 denormals are the device's: not a
 /// refusal but the named row `float_denorm32_device_choice`, counted here and printed in every census (the owner's choice (c), 12-09). The
 /// decision comes only from the device's own report, never from a vendor, id, name or driver version. Load time only: nothing per frame.
 ///
 /// Ok(true): the module's f32 denormals are the device's (the row's count of the replay census reads the flag the loader keeps with the program).
 pub(in crate::gpu) fn float_check(spirv: &[u32]) -> Result<bool, &'static str> {
+    // A module whose subgroup operations run after a divergence, on a device that does not offer maximal reconvergence: refused by name.
+    if let Some(name) = super::offer_modes::reconvergence_refusal(spirv) {
+        return Err(name);
+    }
+    // No device (a unit test that builds none): which shader types the device reports is not known, so a module without a float mode is
+    // not scanned (as `offer::current` is not asked); a float-mode module is checked against the facts there are, as before.
+    if !super::offer_modes::known() && rdna::translate::floatmode::read_marker(spirv).is_none() {
+        return Ok(false);
+    }
     float_check_with(spirv, &super::vk::float_facts())
 }
 
 pub(in crate::gpu) fn float_check_with(spirv: &[u32], d: &FloatFacts) -> Result<bool, &'static str> {
-    let Some((fm, used16)) = rdna::translate::floatmode::read_marker(spirv) else { return Ok(false) };
+    // Every module is checked against the shader types the device reports (the engine's kernels and the old core's modules too), not only
+    // those that carry a float mode.
     if let Some(name) = capability_unoffered(spirv, d) {
         return Err(name);
     }
+    let Some((fm, used16)) = rdna::translate::floatmode::read_marker(spirv) else { return Ok(false) };
     let left = float_plan(fm, used16, d)?.left_to_device;
     if left && DENORM32_LEFT_TO_DEVICE.fetch_add(1, Ordering::Relaxed) == 0 {
         crate::info!("float_denorm32_device_choice: this device offers neither f32 flush nor f32 preserve: modules declare no f32 denormal mode and their f32 denormals are the device's (counted per module loaded)");
@@ -220,12 +239,12 @@ pub(in crate::gpu) fn apply_module_nonce(code: std::borrow::Cow<'_, [u32]>, nonc
     }
 }
 
-/// The SPIR-V extension and execution mode of maximal reconvergence (`vk::max_reconvergence`).
+/// The SPIR-V extension and execution mode of maximal reconvergence (`Modes::max_reconv`).
 const MAX_RECONV_EXT: &str = "SPV_KHR_maximal_reconvergence";
 const EXEC_MODE_MAXIMALLY_RECONVERGES: u32 = 6023;
 
 /// `spirv` with every entry point declaring `MaximallyReconvergesKHR` (and the extension), for
-/// `vk::max_reconvergence`; None when it is not a module this can read or already declares it.
+/// `Modes::needs_reconvergence_declared`; None when it is not a module this can read or already declares it.
 pub(in crate::gpu) fn declare_max_reconvergence(spirv: &[u32]) -> Option<Vec<u32>> {
     const OP_EXTENSION: u32 = 10;
     const OP_MEMORY_MODEL: u32 = 14;
@@ -297,7 +316,7 @@ pub(in crate::gpu) fn declare_max_reconvergence(spirv: &[u32]) -> Option<Vec<u32
     Some(out)
 }
 
-/// `SignedZeroInfNanPreserve` for 16-, 32- and 64-bit floats (`vk::nan_preserve`).
+/// `SignedZeroInfNanPreserve` for 16-, 32- and 64-bit floats (`Modes::nan_preserve`).
 pub(in crate::gpu) const NAN_PRESERVE_MODES: &[(u32, u32)] = &[
     (rspirv::spirv::ExecutionMode::SignedZeroInfNanPreserve as u32, 16),
     (rspirv::spirv::ExecutionMode::SignedZeroInfNanPreserve as u32, 32),
@@ -519,7 +538,8 @@ mod float_tests {
         assert_eq!(float_check_with(&m, &OFFERS_FLUSH), Ok(false));
         assert_eq!(float_check_with(&m, &OFFERS_EVERYTHING_32_BIT_ONLY), Ok(false));
         assert!(DENORM32_LEFT_TO_DEVICE.load(Ordering::Relaxed) >= after, "no row where the device offers the mode");
-        // A module with no float mode (the old core's) is not checked.
+        // A module with no float mode (the old core's) has no float plan to check: it passes where the device reports the shader types it
+        // declares, and its capabilities are checked all the same (Int64 here).
         let words = [0xBF81_0000u32];
         let code = rdna::decode_program(&words).unwrap();
         let plan = rdna::analysis::analyze(&code, 0, 0);
@@ -527,7 +547,8 @@ mod float_tests {
         let mut spec = crate::gpu::native_pass::direct::store::compute::native_spec(&regs, true, Vec::new());
         spec.float_mode = None;
         let plain = rdna::translate::translate(&code, &plan, &spec).unwrap().spirv;
-        assert_eq!(float_check_with(&plain, &FloatFacts::NONE), Ok(false));
+        assert_eq!(float_check_with(&plain, &OFFERS_NEITHER), Ok(false));
+        assert_eq!(float_check_with(&plain, &FloatFacts::NONE), Err(refusal::INT64_UNOFFERED), "a module without a float mode is scanned too");
     }
 
     /// The row's flag and the capability checks, over the three reports (G374 b): `denorm32_left` is true for the device that offers neither mode and
@@ -569,7 +590,7 @@ mod float_tests {
             assert!(float_check_with(&m, &OFFERS_FLUSH).is_ok() && float_check_with(&m, &OFFERS_NEITHER).is_ok(), "{name}: offered");
             assert_eq!(capability_unoffered(&m, &FloatFacts { shader: 0, ..OFFERS_FLUSH }).is_some(), true);
         }
-        // A module with no float mode (the old core's) is not checked.
+        // A module that declares no capability needs nothing.
         assert_eq!(capability_unoffered(&[0x0723_0203, 0x10600, 0, 1, 0], &FloatFacts::NONE), None);
         // The offers are in the key: the same report without shaderFloat16 is another store.
         assert_ne!(OFFERS_FLUSH.key(), no16.key());

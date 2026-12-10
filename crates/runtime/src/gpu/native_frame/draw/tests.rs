@@ -844,6 +844,7 @@ fn table_entry(word0: u32) -> Option<Tsharp> {
 /// binding's name and nothing is bound (nw1's per-draw array write through an ordinary set is gone with the plain form of tables).
 #[test]
 fn an_image_table_in_a_program_that_is_not_bindless_is_refused_by_name_and_binds_nothing() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let mut r = rig();
     script_table(&mut r, vec![table_entry(0x1000), table_entry(0x2000)]);
     assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Skip(refusal::binding_kind(BindingKind::ImageArray(0))));
@@ -852,6 +853,7 @@ fn an_image_table_in_a_program_that_is_not_bindless_is_refused_by_name_and_binds
 
 #[test]
 fn a_program_with_a_push_layout_still_pushes_its_descriptors() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let mut r = rig();
     script_textured(&mut r, 0x1000, 0x10_0100);
     assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Done);
@@ -862,6 +864,7 @@ fn a_program_with_a_push_layout_still_pushes_its_descriptors() {
 
 #[test]
 fn a_store_miss_skips_the_draw_and_names_its_hole_with_the_screen_area() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let mut r = rig();
     script_textured(&mut r, 0x1000, 0x10_0100);
     r.store = Store(Err(hole::STORE_MISS));
@@ -875,6 +878,7 @@ fn a_store_miss_skips_the_draw_and_names_its_hole_with_the_screen_area() {
 
 #[test]
 fn a_hole_after_a_store_hit_carries_the_targets_base_and_scissor() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let mut r = rig();
     script_textured(&mut r, 0x1000, 0x10_0100);
     r.imgs.fail_texture = Some("texture_unmapped");
@@ -892,6 +896,7 @@ fn a_hole_after_a_store_hit_carries_the_targets_base_and_scissor() {
 
 #[test]
 fn consecutive_draws_with_the_same_targets_share_one_rendering_instance() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let mut r = rig();
     script_textured(&mut r, 0x1000, 0x10_0100);
     let regs = regs_with(0x10d0980000);
@@ -915,6 +920,7 @@ fn consecutive_draws_with_the_same_targets_share_one_rendering_instance() {
 
 #[test]
 fn a_draw_resolves_both_stages_in_separate_blocks_outside_rendering() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     use resolve::{Chain, Src};
     let mut r = rig();
     r.live = true;
@@ -943,6 +949,7 @@ fn a_draw_resolves_both_stages_in_separate_blocks_outside_rendering() {
 /// instance and once for the draw (one dispatch for the stage's jobs).
 #[test]
 fn an_image_and_a_sampler_a_shader_wrote_are_resolved_on_the_device_into_the_bind_block() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     use resolve::{Chain, Kind, Op, Src};
     let mut r = rig();
     r.live = true;
@@ -976,6 +983,7 @@ fn an_image_and_a_sampler_a_shader_wrote_are_resolved_on_the_device_into_the_bin
 /// own set, which the CPU would have to write).
 #[test]
 fn a_gpu_written_image_in_a_program_that_is_not_bindless_is_refused_by_name() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     use resolve::{Chain, Kind, Op, Src};
     let mut r = rig();
     r.live = true;
@@ -992,6 +1000,7 @@ fn a_gpu_written_image_in_a_program_that_is_not_bindless_is_refused_by_name() {
 
 #[test]
 fn a_draw_with_other_targets_ends_the_instance_and_begins_another() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let mut r = rig();
     script_textured(&mut r, 0x1000, 0x10_0100);
     assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Done);
@@ -1006,6 +1015,7 @@ fn a_draw_with_other_targets_ends_the_instance_and_begins_another() {
 
 #[test]
 fn a_batch_that_closes_while_the_uses_are_declared_has_the_draw_recorded_in_the_new_one() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     // F1 of the live plan: an image use that waits on another queue closes the batch; the draw must be recorded into the batch that is open
     // after the uses, not into the (ended) one it took first.
     let mut r = rig();
@@ -1026,6 +1036,7 @@ fn a_batch_that_closes_while_the_uses_are_declared_has_the_draw_recorded_in_the_
 
 #[test]
 fn a_batch_that_closes_again_carries_the_uses_again_and_the_draw_is_recorded_in_the_last_batch() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let mut r = rig();
     script_textured(&mut r, 0x1000, 0x10_0100);
     // Two image uses (the texture and the colour target), both wait: the batch closes at each, the second carries the first.
@@ -1041,6 +1052,7 @@ fn a_batch_that_closes_again_carries_the_uses_again_and_the_draw_is_recorded_in_
 
 #[test]
 fn a_rendering_instance_ended_from_outside_the_lane_is_not_joined() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     // F2: a CP operation, a barrier or a batch end ended the instance (`DrawDevice::rendering_open`): the next draw begins another, it is
     // not recorded into the dead one.
     let mut r = rig();
@@ -1056,6 +1068,7 @@ fn a_rendering_instance_ended_from_outside_the_lane_is_not_joined() {
 
 #[test]
 fn a_device_that_cannot_start_a_draw_refuses_it_by_name_before_anything_is_recorded() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let mut r = rig();
     script_textured(&mut r, 0x1000, 0x10_0100);
     r.start.set(Some("draw_ring_full"));
@@ -1066,6 +1079,7 @@ fn a_device_that_cannot_start_a_draw_refuses_it_by_name_before_anything_is_recor
 
 #[test]
 fn a_texture_the_instance_has_not_declared_splits_it() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let mut r = rig();
     let regs = regs_with(0x10d0980000);
     script_textured(&mut r, 0x1000, 0x10_0100);
@@ -1082,6 +1096,7 @@ fn a_texture_the_instance_has_not_declared_splits_it() {
 
 #[test]
 fn close_ends_the_instance_and_the_next_draw_begins_again() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let mut r = rig();
     script_textured(&mut r, 0x1000, 0x10_0100);
     let regs = regs_with(0x10d0980000);
@@ -1096,6 +1111,7 @@ fn close_ends_the_instance_and_the_next_draw_begins_again() {
 
 #[test]
 fn a_new_command_buffer_starts_the_state_from_nothing() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let mut r = rig();
     script_textured(&mut r, 0x1000, 0x10_0100);
     let regs = regs_with(0x10d0980000);
@@ -1112,6 +1128,7 @@ fn a_new_command_buffer_starts_the_state_from_nothing() {
 
 #[test]
 fn close_forgets_the_emitted_state() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let mut r = rig();
     script_textured(&mut r, 0x1000, 0x10_0100);
     let regs = regs_with(0x10d0980000);
@@ -1137,6 +1154,7 @@ fn a_stage_whose_code_changed_in_a_later_frame_is_refused() {
 
 #[test]
 fn buffers_are_aligned_down_and_their_info_block_holds_the_bias() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let mut r = rig();
     // The V# at guest 0x100110: arena offset 0x110, device alignment 256: bound at 0x100 with bias 0x10.
     script_textured(&mut r, 0x1000, 0x10_0110);
@@ -1420,6 +1438,7 @@ fn a_fixed_layout_sampler_whose_images_need_different_mappings_is_refused() {
 
 #[test]
 fn the_sampler_store_sees_the_draws_proof() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     for (proved, want) in [(true, "Sampler { binding: 4, sampler: 0x1f42 }"), (false, "Sampler { binding: 4, sampler: 0x1b5a }")] {
         let mut r = rig();
         let (vs, mut ps, named) = textured(0x1000, 0x10_0100);
@@ -1437,6 +1456,7 @@ fn the_sampler_store_sees_the_draws_proof() {
 
 #[test]
 fn hw_bounds_ends_an_unchecked_buffer_where_its_checks_did() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let mut r = rig();
     let (mut vs, ps, named) = textured(0x1000, 0x10_0110);
     vs.hw_bounds = true;
@@ -1454,6 +1474,7 @@ fn hw_bounds_ends_an_unchecked_buffer_where_its_checks_did() {
 /// records nothing; the same draw with it set is drawn.
 #[test]
 fn a_draw_on_a_queue_whose_num_instances_was_never_set_is_refused_by_name_and_draws_nothing() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let mut r = rig();
     script_textured(&mut r, 0x1000, 0x10_0100);
     let regs = regs_with(0x10d0980000);
@@ -1489,6 +1510,7 @@ fn a_draw_on_a_queue_whose_num_instances_was_never_set_is_refused_by_name_and_dr
 
 #[test]
 fn only_draw_index_auto_with_one_instance_and_no_predicate_is_drawn() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let mut r = rig();
     script_textured(&mut r, 0x1000, 0x10_0100);
     let regs = regs_with(0x10d0980000);
@@ -1518,6 +1540,7 @@ fn a_stage_that_does_not_prepare_is_named() {
 
 #[test]
 fn bindings_this_lane_does_not_bind_refuse_by_name() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     for (kind, name) in [
         (BindingKind::Gds, "binding_kind_unsupported:gds"),
         (BindingKind::CompareSampler(0), refusal::COMPARE_SAMPLER),
@@ -1612,6 +1635,7 @@ fn a_stage_with_a_loop_takes_a_zeroed_slot_of_the_lanes_watchdog_buffer_for_each
 
 #[test]
 fn a_frame_with_no_loop_has_no_watchdog_buffer_use_and_no_readback() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let mut r = rig();
     *r.script.borrow_mut() = Some(Ok((io(0xaa, vec![], vec![]), Some(io(0xbb, vec![bind(2, BindingKind::SgprData)], vec![])))));
     assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Done);
@@ -1648,6 +1672,7 @@ fn a_watchdog_binding_the_store_did_not_name_is_store_bindings_differ_and_a_read
 #[test]
 #[cfg(not(feature = "loop-watchdog"))]
 fn a_stage_with_a_watchdog_binding_is_refused_by_name_in_a_default_build() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let mut r = rig();
     *r.script.borrow_mut() = Some(Ok(looped(3)));
     assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Skip(cs_refusal::LOOP_WATCHDOG_NOT_BUILT));
@@ -1674,6 +1699,7 @@ fn storing_rig(early_tests: bool) -> Rig {
 
 #[test]
 fn a_pixel_stage_that_stores_to_an_image_binds_it_for_writing_and_the_store_hears_of_it() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let mut r = storing_rig(true);
     let mut regs = regs_with(0x10d0980000);
     set(&mut regs, 0x2880C, 1 << 12);
@@ -1688,6 +1714,7 @@ fn a_pixel_stage_that_stores_to_an_image_binds_it_for_writing_and_the_store_hear
 
 #[test]
 fn a_store_to_an_image_without_the_early_tests_needs_tests_that_cannot_reject() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     // No early tests built, none asked: depth and stencil tests off, or depth ALWAYS, can reject nothing.
     for dctl in [0u32, 2 | (7 << 4)] {
         let mut r = storing_rig(false);
@@ -1721,6 +1748,7 @@ fn a_store_to_an_image_without_the_early_tests_needs_tests_that_cannot_reject() 
 
 #[test]
 fn a_store_to_an_image_with_early_tests_and_a_depth_or_stencil_export_is_refused() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     // The translation drops the early tests for a depth export: the stored order is not the one asked for.
     for export in [1u32, 2, 4] {
         let mut r = storing_rig(true);
@@ -1737,6 +1765,7 @@ fn a_store_to_an_image_with_early_tests_and_a_depth_or_stencil_export_is_refused
 
 #[test]
 fn a_storage_image_the_store_did_not_name_or_a_vertex_stage_one_or_a_read_only_one_is_refused() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let mut r = storing_rig(true);
     let mut p = (*program(vec![], true)).clone();
     p.ps_early_tests = true;
@@ -1762,6 +1791,7 @@ fn a_storage_image_the_store_did_not_name_or_a_vertex_stage_one_or_a_read_only_o
 
 #[test]
 fn the_store_must_name_every_resource_the_translation_binds() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let mut r = rig();
     let (vs, ps, mut named) = textured(0x1000, 0x10_0100);
     named.retain(|(s, _)| *s == GfxStage::Vertex);
@@ -1777,6 +1807,7 @@ fn the_store_must_name_every_resource_the_translation_binds() {
 
 #[test]
 fn an_arena_gap_names_the_hole_and_unbounded_buffers_refuse() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let mut r = rig();
     // Outside the arena run.
     script_textured(&mut r, 0x1000, 0x20_0000);
@@ -1800,6 +1831,7 @@ fn an_arena_gap_names_the_hole_and_unbounded_buffers_refuse() {
 /// address, and a program that is not of the fixed layout (a second form) refuses by `stage_ring_not_in_program`: no shader of it checks the run.
 #[test]
 fn a_global_with_no_proven_extent_is_bound_by_its_arena_run_when_the_stored_translation_checks_it() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let regs = regs_with(0x10d0980000);
     let global = |base: u64, ring_global: bool| {
         // The stage reads by address (`Addressing`), as the fixed layout's translation does.
@@ -1852,6 +1884,7 @@ fn a_global_with_no_proven_extent_is_bound_by_its_arena_run_when_the_stored_tran
 /// offset is bound as stated and counts nothing. Without the ring, the walk's ring address or the fixed-layout program the refusal stays.
 #[test]
 fn a_draw_buffer_with_no_range_check_is_bound_by_its_arena_run_and_counted() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let regs = regs_with(0x10d0980000);
     // (OOB_SELECT, V# base, the stage's ring, the walk's ring address, the program is of the fixed layout, the first GPU image's memory) ->
     // (the verdict, the buffers counted, the log).
@@ -1902,6 +1935,7 @@ fn a_draw_buffer_with_no_range_check_is_bound_by_its_arena_run_and_counted() {
 /// accesses the code's address math bounds takes that bound and counts nothing.
 #[test]
 fn the_arena_run_of_a_draw_buffer_ends_where_gpu_image_memory_begins() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let unchecked = |oob: u8, base: u64| Resolved::Buffer(Vsharp { base, stride: 4, num_records: 4, dst_sel: 0, format: 0, add_tid: false, oob_select: oob, raw: [0; 4] });
     // (the V# or pointer, the stage's reach, the first GPU image's memory) -> (the bound of the V# or pointer, the buffers counted).
     let bound = |res: Resolved, reach: Option<(u32, u32)>, cut: Option<u64>| {
@@ -1949,6 +1983,7 @@ fn the_arena_run_of_a_draw_buffer_ends_where_gpu_image_memory_begins() {
 
 #[test]
 fn a_buffer_v_sharp_of_no_records_binds_the_null_descriptor_and_a_size_of_zero() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let mut r = rig();
     // (Vulkan robustness2 `nullDescriptor`: reads return zero, writes are discarded; RDNA 2 ISA Tables 33 and 35: every access of a
     // V# of no records is out of range.)
@@ -1966,6 +2001,7 @@ fn a_buffer_v_sharp_of_no_records_binds_the_null_descriptor_and_a_size_of_zero()
 
 #[test]
 fn a_texture_that_is_the_draws_own_target_refuses() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let mut r = rig();
     // The texture's image is the colour target's: base 0x10d0980000 >> 8.
     script_textured(&mut r, 0x10d09800, 0x10_0100);
@@ -2001,6 +2037,7 @@ const DEPTH_IMAGE: u64 = DEPTH_BASE >> 8;
 
 #[test]
 fn a_texture_that_is_the_draws_read_only_depth_target_draws_with_one_depth_read_descriptor() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let mut r = rig();
     r.imgs.depth_words.push(DEPTH_WORD);
     script_textured(&mut r, DEPTH_WORD, 0x10_0100);
@@ -2093,6 +2130,7 @@ fn sample_case(r: &mut Rig, dst_sel: u32, sampler: [u32; 4]) {
 
 #[test]
 fn a_filtered_or_constant_component_read_of_a_written_plane_takes_the_copy_too() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     // S# word 2 bits 21:20 are the magnification filter and 23:22 the minification filter (`rres_sampler::decode`): bit 0 of each is linear.
     // R498 refused the linear ones as filtered_read; the copy is an ordinary sampled image, read as any texture of its format is.
     for (depth, regs) in [(false, regs_stencil_mask(0x80)), (true, regs_with_depth(0x10d0980000, 2 | 4 | (3 << 4), false))] {
@@ -2129,6 +2167,7 @@ fn a_view_that_is_neither_plane_of_a_written_target_is_still_the_named_refusal()
 
 #[test]
 fn a_plane_the_draw_does_not_write_is_still_read_through_the_descriptor_and_no_copy_is_taken() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     // Must change nothing: the same stencil bound and tested but not written (a zero write mask) draws read-only, as before.
     let (v, log) = plane_draw(false, &regs_stencil_mask(0));
     assert_eq!(v, Verdict::Done);
@@ -2155,6 +2194,7 @@ fn a_plane_the_draw_does_not_write_is_still_read_through_the_descriptor_and_no_c
 
 #[test]
 fn the_group_of_a_copy_is_not_joined_by_a_draw_that_reads_the_same_plane() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     // Two draws that sample the stencil plane and write it: the second must read the plane as the first left it, so it takes
     // a copy of its own in a group of its own.
     let mut r = rig();
@@ -2179,6 +2219,7 @@ fn the_group_of_a_copy_is_not_joined_by_a_draw_that_reads_the_same_plane() {
 
 #[test]
 fn a_depth_read_group_is_joined_only_by_draws_that_write_no_depth() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let mut r = rig();
     r.imgs.depth_words.push(DEPTH_WORD);
     script_textured(&mut r, DEPTH_WORD, 0x10_0100);
@@ -2217,6 +2258,7 @@ fn a_depth_read_group_is_joined_only_by_draws_that_write_no_depth() {
 
 #[test]
 fn a_sampled_depth_plane_with_stencil_written_is_the_split_layout_and_the_other_way_round() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     // The depth plane sampled, depth not written, stencil written (bound, tested, a write mask and an operation).
     let mut r = rig();
     r.imgs.depth_words.push(DEPTH_WORD);
@@ -2255,6 +2297,7 @@ fn a_sampled_depth_plane_with_stencil_written_is_the_split_layout_and_the_other_
 
 #[test]
 fn a_depth_only_draw_has_no_colour_attachment_and_no_pixel_stage() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let mut r = rig();
     let vs = io(0xaa, vec![bind(1, BindingKind::SgprData)], vec![]);
     *r.script.borrow_mut() = Some(Ok((vs, None)));
@@ -2292,6 +2335,7 @@ fn state(regs: &Regs, pixel_mrt: u32) -> Result<EmitState, &'static str> {
 
 #[test]
 fn the_viewport_is_the_transform_and_the_scissor_the_intersection() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let regs = regs_with(0x10d0980000);
     let s = state(&regs, 1).unwrap();
     let v = vk::Viewport::from(s.viewport);
@@ -2306,6 +2350,7 @@ fn the_viewport_is_the_transform_and_the_scissor_the_intersection() {
 
 #[test]
 fn blend_comes_from_the_blend_control_through_the_native_table() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let mut regs = regs_with(0x10d0980000);
     // Enable, src alpha / one minus src alpha, add; separate alpha: one / zero.
     let control = (1 << 30) | (1 << 29) | 4 | (5 << 8) | (1 << 16) | (0 << 24);
@@ -2381,6 +2426,7 @@ fn ps_invoke_disable_with_no_plane_bound_is_a_rasterizer_discard_and_with_a_plan
 /// no colour attachment is begun, no pixel resource is bound, and the depth test and write are the registers'.
 #[test]
 fn ps_invoke_disable_with_a_depth_plane_binds_no_fragment_shader_and_runs_depth_only() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     // Depth test on (ZFUNC 3), depth write on, no stencil: DB_DEPTH_CONTROL bits 1 and 2.
     let dctl = 2 | 4 | (3 << 4);
     let run = |db: u32, stencil: bool, dctl: u32| {
@@ -2453,6 +2499,7 @@ fn ps_invoke_disable_with_a_depth_plane_binds_no_fragment_shader_and_runs_depth_
 
 #[test]
 fn a_draw_with_no_pixel_stage_and_the_bit_set_keeps_its_pair() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     // A game draw that binds no pixel program (`pixel` None) with the bit and a plane: nothing to drop, the store asked with no pixel hash.
     let mut r = rig();
     let (vs, _, _) = textured(0x1000, 0x10_0100);
@@ -2498,6 +2545,7 @@ fn a_bypassed_slot_never_picks_the_dual_source_form_and_is_not_refused_for_its_e
 
 #[test]
 fn what_the_registers_cannot_prove_refuses_by_name() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let base = regs_with(0x10d0980000);
     let expect = |f: &dyn Fn(&mut Regs), name: &'static str| {
         let mut r = base.clone();
@@ -2533,6 +2581,7 @@ fn what_the_registers_cannot_prove_refuses_by_name() {
 
 #[test]
 fn the_clip_space_and_the_provoking_vertex_are_states_of_the_draw() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let base = regs_with(0x10d0980000);
     // The rig's viewport: z scale 1.0, offset 0.0, clip word with DX_CLIP_SPACE_DEF set.
     let plain = state(&base, 1).unwrap();
@@ -2589,6 +2638,7 @@ fn the_line_rasterization_mode_is_a_state_of_the_line_draw() {
 
 #[test]
 fn a_depth_clamp_range_that_is_not_the_viewports_is_the_draws_own() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let base = regs_with(0x10d0980000);
     // Both Z clip disables: the clamp is on. PA_SC_VPORT_ZMIN_0 and ZMAX_0 as the rig's viewport range [0, 1]: the viewport's.
     let mut clamp = base.clone();
@@ -2611,6 +2661,7 @@ fn a_depth_clamp_range_that_is_not_the_viewports_is_the_draws_own() {
 
 #[test]
 fn a_logic_op_is_vulkans_on_a_target_that_takes_one_and_a_named_refusal_elsewhere() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let mut regs = regs_with(0x10d0980000);
     // ROP3 AND (0x88) on the unorm target of the rig: Vulkan's AND for the draw.
     set(&mut regs, 0x28808, 0x00880010);
@@ -2626,6 +2677,7 @@ fn a_logic_op_is_vulkans_on_a_target_that_takes_one_and_a_named_refusal_elsewher
 
 #[test]
 fn raster_kill_discards_and_depth_tests_follow_the_registers() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let mut regs = regs_with(0x10d0980000);
     set(&mut regs, 0x28810, (1 << 19) | (1 << 22));
     assert!(state(&regs, 1).unwrap().rasterizer_discard);
@@ -2645,6 +2697,7 @@ fn raster_kill_discards_and_depth_tests_follow_the_registers() {
 
 #[test]
 fn the_scissor_outside_the_target_draws_no_pixel() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let mut r = rig();
     script_textured(&mut r, 0x1000, 0x10_0100);
     let mut regs = regs_with(0x10d0980000);
@@ -2844,6 +2897,7 @@ impl Rig {
 
 #[test]
 fn a_target_counts_as_written_only_when_its_draw_was_recorded() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let base = 0x10d0980000;
     // Recorded: the colour target is written.
     let mut r = rig();
@@ -2883,6 +2937,7 @@ fn a_colour_slot_with_no_channel_written_is_not_a_write() {
 
 #[test]
 fn an_ordinary_colour_draw_is_still_drawn() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let mut r = rig();
     script_textured(&mut r, 0x1000, 0x10_0100);
     assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Done);
@@ -2891,6 +2946,7 @@ fn an_ordinary_colour_draw_is_still_drawn() {
 
 #[test]
 fn an_export_class_the_target_does_not_have_is_refused_by_name() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     use crate::gpu::native_pass::direct::store_id::MrtClass;
     let uint_program = |r: &mut Rig| {
         script_textured(r, 0x1000, 0x10_0100);
@@ -2918,6 +2974,7 @@ fn an_export_class_the_target_does_not_have_is_refused_by_name() {
 
 #[test]
 fn offset_2_binds_the_index_range_and_draws_its_count() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     for (ty, width, name) in [(0u32, 2u64, "UINT16"), (1, 4, "UINT32")] {
         let mut r = indexed_rig();
         // Offset 8 indices into the buffer, 6 of them, in a buffer of 64.
@@ -2942,6 +2999,7 @@ fn offset_2_binds_the_index_range_and_draws_its_count() {
 
 #[test]
 fn offset_2_with_no_indices_is_nothing_and_a_second_draw_binds_again_only_when_it_changes() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let mut r = indexed_rig();
     assert_eq!(r.offset2(&index_regs(0), 0, 0, 0), Verdict::Done);
     assert!(r.take().is_empty() && r.holes.0.is_empty());
@@ -2956,6 +3014,7 @@ fn offset_2_with_no_indices_is_nothing_and_a_second_draw_binds_again_only_when_i
 
 #[test]
 fn offset_2_refuses_what_it_cannot_prove_by_name() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let go = |regs: &Regs, max, offset, count, name: &'static str| {
         let mut r = indexed_rig();
         assert_eq!(r.offset2(regs, max, offset, count), Verdict::Skip(name), "{name}");
@@ -3000,6 +3059,7 @@ fn offset_2_refuses_what_it_cannot_prove_by_name() {
 
 #[test]
 fn draw_index_2_is_the_offset_draw_over_the_index_base_it_carries() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let mut r = indexed_rig();
     let regs = index_regs(0);
     let (lo, hi) = (INDEX_AT as u32, (INDEX_AT >> 32) as u32);
@@ -3016,6 +3076,7 @@ fn draw_index_2_is_the_offset_draw_over_the_index_base_it_carries() {
 
 #[test]
 fn a_restart_with_the_reset_index_of_the_width_is_the_vulkan_restart() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let mut r = indexed_rig();
     let mut regs = index_regs(0);
     regs.set(Space::Uc, 0x242, 6);
@@ -3044,6 +3105,7 @@ fn a_restart_with_the_reset_index_of_the_width_is_the_vulkan_restart() {
 
 #[test]
 fn an_indexed_indirect_draw_copies_its_records_on_the_device_and_reads_none_of_its_words() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let mut r = indexed_rig();
     // count, instances, first index: GPU-driven values the CPU does not read; vertex offset 0; start instance 0.
     put(&mut r, ARGS_AT + 0x40, &[300, 7, 9, 0, 0]);
@@ -3071,6 +3133,7 @@ fn an_indexed_indirect_draw_copies_its_records_on_the_device_and_reads_none_of_i
 
 #[test]
 fn a_multi_draw_copies_its_count_at_the_packets_stride_into_a_packed_ring_and_reads_no_record() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let mut r = indexed_rig();
     assert_eq!(r.multi_indexed(&index_regs(1), 0x40, 0, 3, 20), Verdict::Done);
     r.close();
@@ -3092,6 +3155,7 @@ fn a_multi_draw_copies_its_count_at_the_packets_stride_into_a_packed_ring_and_re
 
 #[test]
 fn a_non_indexed_indirect_draw_has_no_index_buffer_and_a_16_byte_record_and_its_words_are_not_read() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let mut r = indexed_rig();
     put(&mut r, ARGS_AT + 0x40, &[300, 7, 0, 0]);
     assert_eq!(r.array_indirect(&regs_with(0x10d0980000), 0x40), Verdict::Done);
@@ -3109,6 +3173,7 @@ fn a_non_indexed_indirect_draw_has_no_index_buffer_and_a_16_byte_record_and_its_
 
 #[test]
 fn the_non_indexed_multi_draw_and_the_count_forms_go_to_vulkans_count_calls() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let regs = regs_with(0x10d0980000);
     let mut r = indexed_rig();
     // DRAW_INDIRECT_MULTI: [offset, start vertex loc, start instance loc, flags, count, count address lo, hi, stride, initiator].
@@ -3151,6 +3216,7 @@ fn the_non_indexed_multi_draw_and_the_count_forms_go_to_vulkans_count_calls() {
 
 #[test]
 fn indirect_packets_that_name_registers_or_flags_native_does_not_issue_refuse() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let regs = index_regs(1);
     let mut r = indexed_rig();
     for payload in [[0x40, 1, 0, 0], [0x40, 0x10000, 0, 0], [0x40, 0, 4, 0]] {
@@ -3203,6 +3269,7 @@ fn indirect_packets_that_name_registers_or_flags_native_does_not_issue_refuse() 
 
 #[test]
 fn an_indirect_draw_asks_the_store_for_the_form_its_vertex_header_names_and_an_unread_header_refuses_by_its_own_name() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let asked = || ASKED_SLOTS.with(|a| std::mem::take(&mut *a.borrow_mut()));
     let mut r = indexed_rig();
     asked();
@@ -3231,6 +3298,7 @@ fn an_indirect_draw_asks_the_store_for_the_form_its_vertex_header_names_and_an_u
 
 #[test]
 fn a_start_instance_slot_gets_the_base_instance_form_for_location_0_or_its_own_register_and_a_live_draw_reads_no_record() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let regs = index_regs(1);
     let asked = || ASKED_SLOTS.with(|a| std::mem::take(&mut *a.borrow_mut()));
     // Live context, no slot: drawn, and not one arena read.
@@ -3274,6 +3342,7 @@ fn a_start_instance_slot_gets_the_base_instance_form_for_location_0_or_its_own_r
 
 #[test]
 fn a_skipped_command_that_may_have_written_refuses_the_draws_that_read_its_output() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let regs = index_regs(1);
     // An unknown writer: refuses, naming how many there are.
     let mut r = indexed_rig();
@@ -3310,6 +3379,7 @@ fn auto_log(setup: impl FnOnce(&mut Unrun)) -> (Verdict, Vec<String>) {
 
 #[test]
 fn a_vertex_buffer_read_after_a_skipped_writer_of_its_range_is_refused() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let none = auto_log(|_| {});
     assert_eq!(none.0, Verdict::Done);
     // Where it must change nothing: a skipped writer of a range the draw reads nothing of (the buffer is 0x10_0100..0x10_0140).
@@ -3336,6 +3406,7 @@ fn a_vertex_buffer_read_after_a_skipped_writer_of_its_range_is_refused() {
 
 #[test]
 fn the_memory_a_stage_was_prepared_from_is_checked_against_the_ranges_skipped_writers_noted() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     // The stage read its descriptor words at 0x10_0200..0x10_0210 and a constant at 0x10_0300..0x10_0304 (not the buffer
     // it binds, which sits at 0x10_0100..0x10_0140).
     let go = |stage: usize, note: Option<GuestRange>| {
@@ -3369,6 +3440,7 @@ fn the_memory_a_stage_was_prepared_from_is_checked_against_the_ranges_skipped_wr
 
 #[test]
 fn an_unknown_writer_refuses_every_draw_after_it_and_the_refusal_keeps_the_names_before_it() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let (v, log) = auto_log(|u| u.raise("test"));
     assert_eq!(v, Verdict::Skip(refusal::UNRUN_WRITER_READ));
     assert!(!log.iter().any(|l| l.starts_with("draw ")), "{log:#?}");
@@ -3392,6 +3464,7 @@ fn an_unknown_writer_refuses_every_draw_after_it_and_the_refusal_keeps_the_names
 
 #[test]
 fn a_live_context_keeps_no_book_and_a_draw_after_a_skipped_writer_is_not_checked() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let regs = index_regs(1);
     // The replay's answers, on the same book: an unknown writer refuses the direct draw and the indirect draw's arguments.
     let mut r = indexed_rig();
@@ -3416,6 +3489,7 @@ fn a_live_context_keeps_no_book_and_a_draw_after_a_skipped_writer_is_not_checked
 
 #[test]
 fn a_texture_over_memory_a_skipped_buffer_write_covers_is_refused_as_read_before_write() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let base = 0x20_0000u64;
     let go = |setup: &dyn Fn(&mut Unrun)| {
         let mut r = indexed_rig();
@@ -3439,6 +3513,7 @@ fn a_texture_over_memory_a_skipped_buffer_write_covers_is_refused_as_read_before
 
 #[test]
 fn a_texture_of_unproven_contents_is_refused_and_its_target_becomes_unrun() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let (base, target) = (0x20_0000u64, 0x10d0980000u64);
     let go = |unproven: Vec<(u64, &'static str)>| {
         let mut r = indexed_rig();
@@ -3473,6 +3548,7 @@ fn a_texture_of_unproven_contents_is_refused_and_its_target_becomes_unrun() {
 
 #[test]
 fn a_skipped_draw_notes_the_ranges_it_would_have_written() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let regs = regs_with(0x10d0980000);
     // A stage that stores to its buffer: the V# range goes on the book, nothing is unknown.
     let mut r = indexed_rig();
@@ -3519,6 +3595,7 @@ fn a_skipped_draw_notes_the_ranges_it_would_have_written() {
 
 #[test]
 fn a_skipped_draw_whose_writes_cannot_be_bounded_raises_unknown_once_with_its_cause() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let regs = regs_with(0x10d0980000);
     // Stages that do not prepare.
     let mut r = indexed_rig();
@@ -3557,6 +3634,7 @@ fn a_skipped_draw_whose_writes_cannot_be_bounded_raises_unknown_once_with_its_ca
 
 #[test]
 fn words_a_shader_wrote_are_drawn_without_a_note_because_the_device_checks_them() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let regs = index_regs(1);
     // The arguments a shader of the frame wrote: the same job, no CPU read, no hole named with the draw.
     let mut r = indexed_rig();
@@ -3570,6 +3648,7 @@ fn words_a_shader_wrote_are_drawn_without_a_note_because_the_device_checks_them(
 
 #[test]
 fn indirect_draws_whose_ranges_need_no_barrier_share_one_rendering_instance() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let regs = index_regs(1);
     for (barrier, begins) in [(false, 1), (true, 2)] {
         let mut r = indexed_rig();
@@ -3596,6 +3675,7 @@ fn indirect_draws_whose_ranges_need_no_barrier_share_one_rendering_instance() {
 
 #[test]
 fn viewport_reads_the_transform_register_not_the_restart_index() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     // PA_CL_VTE_CNTL 0x28818 decides; 0x2840C (the reset index) does not.
     let mut regs = regs_with(0x10d0980000);
     set(&mut regs, 0x2840C, 0xFFFF_FFFF);
@@ -3664,6 +3744,7 @@ fn start_names(r: &Rig, base: u64) -> Vec<String> {
 
 #[test]
 fn a_blending_draw_names_the_start_holes_of_its_target_and_is_refused() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let base = 0x10d0980000;
     let mut r = rig();
     script_textured(&mut r, 0x1000, 0x10_0100);
@@ -3682,6 +3763,7 @@ fn a_blending_draw_names_the_start_holes_of_its_target_and_is_refused() {
 
 #[test]
 fn a_draw_that_overwrites_its_target_names_nothing_and_a_partial_write_mask_reads() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let base = 0x10d0980000;
     let mut r = rig();
     script_textured(&mut r, 0x1000, 0x10_0100);
@@ -3708,6 +3790,7 @@ fn a_draw_that_overwrites_its_target_names_nothing_and_a_partial_write_mask_read
 
 #[test]
 fn a_reading_draw_inside_what_an_earlier_draw_overwrote_is_not_refused() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let base = 0x10d0980000;
     let mut r = rig();
     script_textured(&mut r, 0x1000, 0x10_0100);
@@ -3734,6 +3817,7 @@ fn proved_covers(r: &Rig, base: u64) -> Vec<((u32, u32), crate::gpu::native_fram
 
 #[test]
 fn a_draw_the_proof_covers_tells_the_store_its_rectangle_and_one_it_cannot_prove_tells_it_nothing() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     use crate::gpu::native_frame::images::Must;
     let base = 0x10d0980000;
     // The rig's stages are the big triangle over the viewport: the scissor's rectangle is proved, of the view's first layer.
@@ -3778,6 +3862,7 @@ fn a_draw_the_proof_covers_tells_the_store_its_rectangle_and_one_it_cannot_prove
 
 #[test]
 fn an_earlier_overwrite_of_a_smaller_scissor_does_not_cover() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let base = 0x10d0980000;
     // The first draw overwrote x 0..100, y 0..100 only: a blend over the whole target is refused.
     let mut r = rig();
@@ -3800,6 +3885,7 @@ fn an_earlier_overwrite_of_a_smaller_scissor_does_not_cover() {
 
 #[test]
 fn the_frame_start_clears_what_was_overwritten_and_named() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let base = 0x10d0980000;
     let mut r = rig();
     script_textured(&mut r, 0x1000, 0x10_0100);
@@ -3841,6 +3927,7 @@ fn zctl(zfunc: u32) -> u32 {
 
 #[test]
 fn a_depth_test_reads_the_depth_plane_and_names_its_holes_but_not_the_stencil_plane() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let (cbase, dbase) = (0x10d0980000, 0x1102590000);
     let mut r = rig();
     script_textured(&mut r, 0x1000, 0x10_0100);
@@ -3855,6 +3942,7 @@ fn a_depth_test_reads_the_depth_plane_and_names_its_holes_but_not_the_stencil_pl
 
 #[test]
 fn a_depth_write_under_always_overwrites_the_depth_plane_and_covers_a_later_test() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let dbase = 0x1102590000;
     let mut r = rig();
     script_textured(&mut r, 0x1000, 0x10_0100);
@@ -3884,6 +3972,7 @@ fn a_depth_write_under_always_overwrites_the_depth_plane_and_covers_a_later_test
 
 #[test]
 fn a_stencil_test_reads_the_stencil_plane_unless_every_operation_writes_a_value_of_its_own() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let dbase = 0x1102590000;
     // Stencil on (bit 0), depth off, compare ALWAYS (STENCILFUNC bits 8 to 10), write mask 0xFF (STENCILREFMASK 23:16).
     let regs_of = |ops: u32, mask: u32| {
@@ -3915,6 +4004,7 @@ fn a_stencil_test_reads_the_stencil_plane_unless_every_operation_writes_a_value_
 
 #[test]
 fn a_surface_without_start_holes_is_never_refused() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let dbase = 0x1102590000;
     let mut r = rig();
     script_textured(&mut r, 0x1000, 0x10_0100);
@@ -3963,6 +4053,7 @@ fn what_an_earlier_overwrite_covers() {
 
 #[test]
 fn a_draw_whose_test_can_discard_pixels_overwrites_nothing() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let (cbase, dbase) = (0x10d0980000, 0x1102590000);
     // Colour written whole under a depth test of LESS: pixels failing the test keep their old colour, so it covers nothing.
     let mut r = rig();
@@ -3990,6 +4081,7 @@ fn a_draw_whose_test_can_discard_pixels_overwrites_nothing() {
 
 #[test]
 fn run_all_runs_a_reader_of_an_unrun_writers_range_taints_it_with_that_root_and_taints_its_readers() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let target = 0x10d0980000u64;
     let mut r = indexed_rig();
     r.unrun.run_all = true;
@@ -4029,6 +4121,7 @@ fn run_all_runs_a_reader_of_an_unrun_writers_range_taints_it_with_that_root_and_
 
 #[test]
 fn run_all_does_not_run_a_command_that_cannot_be_recorded() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let mut r = indexed_rig();
     r.unrun.run_all = true;
     r.unrun.cmd = 1;
@@ -4041,6 +4134,7 @@ fn run_all_does_not_run_a_command_that_cannot_be_recorded() {
 
 #[test]
 fn a_command_blocked_by_an_unrun_writer_that_also_misses_the_store_lists_both_reasons() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let mut r = indexed_rig();
     r.unrun.cmd = 1;
     r.unrun.note(GuestRange { base: 0x10_0100, len: 0x40 });
@@ -4060,6 +4154,7 @@ fn code_buffer_store() -> CodeStore {
 
 #[test]
 fn a_skipped_draw_whose_stages_did_not_prepare_is_bounded_by_what_its_code_writes() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let regs = regs_with(0x10d0980000);
     let refused = || {
         let mut r = indexed_rig();
@@ -4192,6 +4287,7 @@ fn two_face_regs(zfunc: u32) -> Regs {
 
 #[test]
 fn a_draw_whose_faces_have_other_state_is_two_draws_when_no_order_of_their_fragments_can_show() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     // The rule: no colour written, the depth under an order-free compare (GREATER_OR_EQUAL is ZFUNC 6), the stencil unchanged.
     let regs = two_face_regs(6);
     assert!(ds::faces_differ(&regs, targets::ctx(&regs, 0x28814), Some(vk::Format::D32_SFLOAT)));
@@ -4228,6 +4324,7 @@ fn a_draw_whose_faces_have_other_state_is_two_draws_when_no_order_of_their_fragm
 
 #[test]
 fn the_faces_of_a_draw_commute_only_when_the_state_cannot_show_their_order() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let commute = |regs: &Regs| {
         let sel = ColorSelect::of(regs, 0);
         let (t, facts) = targets::decode(regs, sel).unwrap();
@@ -4299,6 +4396,7 @@ fn the_faces_of_a_draw_commute_only_when_the_state_cannot_show_their_order() {
 
 #[test]
 fn a_draw_with_two_face_states_is_recorded_once_for_each_face_or_once_with_a_named_hole() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let run = |regs: &Regs| {
         let mut r = rig();
         script_textured(&mut r, 0x1000, 0x10_0100);
@@ -4332,6 +4430,7 @@ fn a_draw_with_two_face_states_is_recorded_once_for_each_face_or_once_with_a_nam
 /// hole only where the word differs from the AMD driver rule for the format (`targets::conversion_holes`).
 #[test]
 fn a_colour_slot_off_the_amd_conversion_rule_is_drawn_with_a_named_hole_and_one_on_the_rule_with_none() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let run = |info: u32, blend: u32| {
         let mut r = rig();
         script_textured(&mut r, 0x1000, 0x10_0100);
@@ -4734,6 +4833,7 @@ fn a_form(pixel: u64, map: super::super::forms::MrtMap, mrt: crate::gpu::native_
 
 #[test]
 fn a_sint_target_on_a_slot_the_stored_form_dropped_draws_through_its_second_form() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     use super::super::forms::{FormKey, MrtMap};
     use crate::gpu::native_pass::direct::store_id::MrtClass;
     let mut r = rig();
@@ -4779,6 +4879,7 @@ const DUAL_BLEND: u32 = 1 | (15 << 8) | (1 << 30);
 
 #[test]
 fn a_blend_that_reads_the_second_source_draws_through_the_dual_source_form() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     use super::super::forms::MrtMap;
     let mut r = rig();
     script_form(&mut r, splitting_stage(true));
@@ -4814,6 +4915,7 @@ fn bind_slots(regs: &mut Regs, n: u32) {
 
 #[test]
 fn each_dual_source_refusal_names_its_cause_and_asks_for_no_form() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     // The program exports no slot 1.
     let mut r = rig();
     script_form(&mut r, splitting_stage(false));
@@ -4844,6 +4946,7 @@ fn each_dual_source_refusal_names_its_cause_and_asks_for_no_form() {
 /// nothing; a page with no version for the submission, another hole kind, or both kinds over one word keep their names.
 #[test]
 fn run_all_reads_of_a_rewritten_page_with_the_submissions_version_taint_nothing() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     use super::super::savefmt::CpuVer;
     const PAGE: u64 = 0x10_2000;
     const REWROTE: &str = "cpu_rewrote_between_reads";
@@ -4899,6 +5002,7 @@ fn attachless_regs() -> Regs {
 
 #[test]
 fn a_draw_with_no_attachment_records_one_rendering_instance_with_no_colour() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let mut r = storing_rig(false);
     assert_eq!(r.auto(&attachless_regs()), Verdict::Done);
     r.close();
@@ -4912,6 +5016,7 @@ fn a_draw_with_no_attachment_records_one_rendering_instance_with_no_colour() {
 
 #[test]
 fn draws_with_one_attachless_area_share_one_instance_and_another_area_opens_another() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let mut r = storing_rig(false);
     for _ in 0..2 {
         assert_eq!(r.auto(&attachless_regs()), Verdict::Done);
@@ -4928,6 +5033,7 @@ fn draws_with_one_attachless_area_share_one_instance_and_another_area_opens_anot
 
 #[test]
 fn an_attachless_draw_with_an_empty_scissor_records_nothing() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let mut r = storing_rig(false);
     let mut regs = attachless_regs();
     // The window scissor and the generic scissor do not meet.
@@ -4941,6 +5047,7 @@ fn an_attachless_draw_with_an_empty_scissor_records_nothing() {
 
 #[test]
 fn an_attachless_area_over_the_device_limit_refuses_by_name() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let mut r = storing_rig(false);
     r.max_fb.set(2048);
     assert_eq!(r.auto(&attachless_regs()), Verdict::Skip(targets::refusal::ATTACHLESS_AREA_OVER_DEVICE));
@@ -4958,6 +5065,7 @@ fn an_attachless_area_over_the_device_limit_refuses_by_name() {
 
 #[test]
 fn an_attachless_draw_still_refuses_a_test_order_it_cannot_prove_and_its_other_refusals() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     // With no plane bound, no test can reject, whatever DB_DEPTH_CONTROL asks: every value of the word draws.
     for dctl in [0u32, 1, 2, 8, 2 | (3 << 4), 0x007007f3, 0x007007fb, 0xFFFF_FFFF] {
         let mut r = storing_rig(false);
@@ -4986,6 +5094,7 @@ fn an_attachless_draw_still_refuses_a_test_order_it_cannot_prove_and_its_other_r
 
 #[test]
 fn the_reads_of_a_draw_with_no_attachment_are_empty() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let regs = attachless_regs();
     let sel = ColorSelect::of(&regs, 1);
     let (t, facts) = targets::decode(&regs, sel).unwrap();
@@ -5023,6 +5132,7 @@ fn a_fetch_is_proven_for_the_prt_zero_only_as_a_sampler_fetch_with_the_bit_and_n
 
 #[test]
 fn a_draw_under_stage_registers_the_engine_has_no_form_for_refuses_by_name() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let mut r = rig();
     script_textured(&mut r, 0x1000, 0x10_0100);
     let regs = regs_with(0x10d0980000);
@@ -5091,6 +5201,7 @@ fn the_depth_bias_word_is_the_unit_of_the_draws_state_for_every_class_of_word() 
 
 #[test]
 fn a_constant_depth_bias_unit_is_exact_where_the_device_offers_the_float_representation() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let run = |fmt: u32, feature: bool| {
         let mut r = rig();
         script_textured(&mut r, 0x1000, 0x10_0100);
@@ -5117,6 +5228,7 @@ fn a_constant_depth_bias_unit_is_exact_where_the_device_offers_the_float_represe
 /// The vertex stage's control dword of a draw: bits 0..1 the clip planes, bits 16..31 the point size (`Spec::clip_planes`).
 #[test]
 fn the_vertex_stages_control_dword_holds_the_point_size_of_the_registers() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     const AT: usize = 48;
     let run = |setup: &dyn Fn(&mut Regs), features: [bool; 3]| {
         let mut r = rig();
@@ -5182,6 +5294,7 @@ fn script_names_instance_id(r: &Rig, v: Result<bool, &'static str>) {
 /// own outcome. Must change nothing: a DRAW_INDEX_2 of the same instance count draws the same and names nothing.
 #[test]
 fn a_multi_instanced_draw_is_one_indexed_draw_of_count_indices_instances_times() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let regs = index_regs(0);
     let (lo, hi) = (INDEX_AT as u32, (INDEX_AT >> 32) as u32);
     let payload = [6, lo, hi, 6, 0];
@@ -5219,6 +5332,7 @@ const IDS_AT: u64 = 0x10_3000;
 /// DRAW_INDEX_2 name nothing and draw the same.
 #[test]
 fn a_multi_instanced_ids_table_the_vertex_program_does_not_name_is_labelled_unread_and_drawn_plain() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let regs = index_regs(0);
     let payload = [6, INDEX_AT as u32, (INDEX_AT >> 32) as u32, 6, 0];
     let names = |r: &Rig| r.holes.0.iter().map(|h| h.name.clone()).collect::<Vec<_>>();
@@ -5247,6 +5361,7 @@ fn a_multi_instanced_ids_table_the_vertex_program_does_not_name_is_labelled_unre
 /// to one draw per call, a device without `drawIndirectFirstInstance` (a made-up device report).
 #[test]
 fn a_multi_instanced_ids_table_the_vertex_program_names_is_bound_by_an_args_job_and_one_indirect_draw() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let regs = index_regs(0);
     let payload = [6, INDEX_AT as u32, (INDEX_AT >> 32) as u32, 6, 0];
     for (stage, instances) in [(Ok(true), 2u32), (Err("vgpr_vop3_interp_unsized"), 3), (Ok(true), 1)] {
@@ -5300,6 +5415,7 @@ fn a_multi_instanced_ids_table_the_vertex_program_names_is_bound_by_an_args_job_
 /// multiple of 4 is named. Must change nothing: the same stages draw a table-less draw as any other.
 #[test]
 fn a_multi_instanced_ids_table_for_the_form_that_subtracts_the_start_instance_is_refused_by_name() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let regs = index_regs(0);
     let payload = [6, INDEX_AT as u32, (INDEX_AT >> 32) as u32, 6, 0];
     let mut slot = indexed_rig();

@@ -1687,6 +1687,11 @@ pub(in crate::gpu) fn state_of_faces(regs: &Regs, t: &Targets, facts: &DsFacts, 
             // form (`form_need` reads `blend.enable`) and is never refused for an equation it does not use.
             if !super::targetstate::slot_bypasses_blend(ctx(regs, 0x28C70 + 0x3C * i as u32)) {
                 let e = tables::blend_equation(control).map_err(|_| refusal::BLEND_UNSUPPORTED)?;
+                // Only a format whose features say it can blend (the device's report, not the format's class alone): a slot that is not
+                // bypassed is a float, UNORM, SNORM or sRGB one, which Vulkan defines blending for.
+                if !ds::blendable(slot.format) {
+                    return Err(ds::refusal::BLEND_FORMAT);
+                }
                 blend.enable = true;
                 blend.color = (e.src_color, e.dst_color, e.color_op);
                 blend.alpha = (e.src_alpha, e.dst_alpha, e.alpha_op);

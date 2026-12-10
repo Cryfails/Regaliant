@@ -226,91 +226,13 @@ pub struct CopyQueue {
 pub static VK_SUBMITS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static CTX: OnceLock<Ctx> = OnceLock::new();
 
-/// The chosen device is one the translation's subgroup modes were checked on
-/// (`shaders::plain_modes`); set when the device is chosen.
-static SUBGROUP_MODES_CHECKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-
-/// Whether the chosen device is a design the translation's subgroup modes were checked on: NVIDIA's
-/// before Blackwell (PCI device ids below 0x2B80: the RTX 40 series and older; the RTX 50 series
-/// starts at 0x2B80). Their tests ran on an RTX 4090 and an RTX 4070 SUPER.
-pub fn subgroup_modes_checked() -> bool {
-    SUBGROUP_MODES_CHECKED.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-fn modes_checked_on(vendor: u32, device: u32) -> bool {
-    vendor == 0x10de && device < 0x2b80
-}
-
-/// Translated shaders declare maximal reconvergence (`exec::module_code`); set when the device is
-/// made.
-static MAX_RECONV: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Whether every translated shader declares maximal reconvergence (`MaximallyReconvergesKHR`,
-/// VK_KHR_shader_maximal_reconvergence; `exec::module_code` adds it to each module). The
-/// translation assumes that a subgroup's invocations come back together at each structured merge
-/// (cross-lane reads after a lane-guarded region, the dispatcher's rounds: RENDERER.md "Wave
-/// semantics"), which Vulkan promises only to a shader declaring it; NVIDIA's compiler did so on
-/// the RTX 40 series without it. On an RTX 5090 and an RTX 5080 (driver 621.24) players saw the
-/// tunnel at the game's start black with what looked like exploding geometry, in 0.1.1 too, with
-/// every compute program in the portable translation (issue #4, 2026-11-24): on the designs the
-/// subgroup modes were not checked on (`subgroup_modes_checked`) shaders declare it since then.
-/// `DS_MAX_RECONV=1` / `0` forces it on or off where the device offers it.
-pub fn max_reconvergence() -> bool {
-    MAX_RECONV.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-/// Translated shaders declare SignedZeroInfNanPreserve (`exec::module_code`); set when the device
-/// is made, with the widths the device allows (bit 0: 16, bit 1: 32, bit 2: 64).
-static NAN_PRESERVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
-/// The widths the device lets a module declare SignedZeroInfNanPreserve for, whether or not the
-/// translated shaders declare it (the NaN rules check runs both ways: `reconv::nan_check`).
-static NAN_OFFERED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
-/// What the device lets a module declare about floats (`VkPhysicalDeviceFloatControlsProperties`, Vulkan 1.2 core), kept as the module-load
-/// check's input (`spirv_code::float_check`); set when the device is made. All zero (nothing offered) until then.
+/// What the device lets a module declare about floats (`VkPhysicalDeviceFloatControlsProperties`, Vulkan 1.2 core) and which shader types it
+/// reports, kept as the module-load check's input (`spirv_code::float_check`) and the modes' (`offer_modes::modes`); set when the device is
+/// made. All zero (nothing offered) until then. What the translation declares on this device is `offer_modes::current()`.
 static FLOAT_FACTS: std::sync::Mutex<crate::gpu::spirv_code::FloatFacts> = std::sync::Mutex::new(crate::gpu::spirv_code::FloatFacts::NONE);
 
-pub fn float_facts() -> crate::gpu::spirv_code::FloatFacts {
+pub(in crate::gpu) fn float_facts() -> crate::gpu::spirv_code::FloatFacts {
     *FLOAT_FACTS.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// The widths the device offers for SignedZeroInfNanPreserve (bit 0: 16, bit 1: 32, bit 2: 64).
-pub fn nan_preserve_offered() -> u32 {
-    NAN_OFFERED.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-/// Whether every translated shader declares `SignedZeroInfNanPreserve` (SPV_KHR_float_controls).
-/// Without it Vulkan lets a compiler assume that no value is a NaN or an infinity and ignore the
-/// sign of zero, so it may fold an `OpIsNan` or `OpIsInf` to false. The translation tests NaNs
-/// where the console's hardware does: a vertex whose position has a NaN or infinite component is
-/// moved outside the clip volume so that its primitive is dropped, as the console's clipper drops
-/// it (the title's instancing gives unused instance slots NaN positions; `translate::mem`'s
-/// position export), v_cmp_class tests classes, v_cmp_u / v_cmp_o and v_med3 test their inputs;
-/// since 2026-11-26 those tests read the bits (`alu::nan_bits`), which no driver can fold, and the
-/// declaration still keeps the arithmetic's NaNs (`reconv::nan_check` logs both ways). On the RTX 40 series the
-/// tests held without the declaration; before that guard the RTX 4090 drew those primitives as
-/// streaks across the tutorial's opening tunnel, and on the RTX 50 series (driver 621.24 and
-/// 621.35) players see that tunnel black with "vertex explosions" (issues #4 and #6, 2026-11-24):
-/// on the designs the translation was not checked on (`subgroup_modes_checked`) shaders declare it
-/// since then, for the widths the device allows (the RTX 4090 and 5090 report all three).
-/// `DS_NAN_PRESERVE=1` / `0` forces it on or off where the device allows it.
-pub fn nan_preserve() -> bool {
-    NAN_PRESERVE.load(std::sync::atomic::Ordering::Relaxed) & 2 != 0
-}
-
-/// The widths `nan_preserve` declares (bit 0: 16, bit 1: 32, bit 2: 64).
-pub fn nan_preserve_widths() -> u32 {
-    NAN_PRESERVE.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-/// `DS_MAX_RECONV`: Some(on) when set to 1 or 0.
-fn max_reconv_forced() -> Option<bool> {
-    match std::env::var("DS_MAX_RECONV").ok().as_deref() {
-        Some("1") => Some(true),
-        Some("0") => Some(false),
-        _ => None,
-    }
 }
 
 thread_local! {
@@ -719,6 +641,15 @@ fn init_inner() -> Result<(), String> {
         let layers: Vec<*const c_char> = if validation { vec![validation_name.as_ptr()] } else { vec![] };
         let mut exts = vec![ash::khr::surface::NAME.as_ptr(), ash::khr::win32_surface::NAME.as_ptr()];
         let inst_exts = entry.enumerate_instance_extension_properties(None).unwrap_or_default();
+        // (The window's surface extensions are pushed above and the engine cannot present without them: a loader that lacks one ends
+        // the start by name, not by vkCreateInstance's text.)
+        {
+            let names: Vec<String> = inst_exts.iter().map(|e| CStr::from_ptr(e.extension_name.as_ptr()).to_string_lossy().into_owned()).collect();
+            let lacks = crate::gpu::offer::Offer::instance_lacks(names.iter().map(String::as_str));
+            if !lacks.is_empty() {
+                return Err(format!("the Vulkan loader lacks {}", lacks.join(", ")));
+            }
+        }
         let inst_has = |n: &CStr| inst_exts.iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == n);
         // Display modes and HDR (`present`): surface queries with chained structures (exclusive
         // fullscreen needs them) and the HDR10 color spaces, where the loader offers them.
@@ -758,80 +689,57 @@ fn init_inner() -> Result<(), String> {
                 .pfn_user_callback(Some(debug_cb));
             let _ = du.create_debug_utils_messenger(&mci, None);
         }
-        // Pick a device the port can use: Vulkan 1.3, a graphics+compute queue and the extensions
-        // it always enables; a native driver before a translation layer's device (Microsoft's
-        // D3D12 one, installed with Windows' compatibility pack, lists every card again, without
-        // push descriptors), then by kind: discrete, integrated, virtual, the CPU's; among
-        // equals the last discrete one, else the first (the old rule; a CPU driver such as
-        // lavapipe passes every check, the second review of 2026-11-25). (Until 2026-11-25 the
-        // last discrete device was taken whatever it offered: a player's RTX 3060 Ti failed with
-        // "vkCreateDevice: Extension specified does not exist", likely such a device.) None
-        // usable: the old rule, and its error.
+        // Pick a device (`offer::pick`, decided only by what each device reports): one that lacks nothing the engine needs
+        // (`Offer::lacks`: Vulkan 1.3, the queue, the extensions and features it always enables or declares) before one that lacks
+        // something; a native driver before a layered one (VK_MSFT_layered_driver's `underlyingAPI`, where the device reports the
+        // extension: a layer such as Microsoft's D3D12 one lists every card again, without push descriptors), then by kind: discrete,
+        // integrated, virtual, the CPU's; among equals the last discrete one, else the first (the old rule; a CPU driver such as
+        // lavapipe passes every check, the second review of 2026-11-25). `DS_VK_DEVICE=<index>` takes the device at that index of the
+        // printed "Vulkan devices:" list instead. A chosen device that lacks something ends the start by those names.
         let pdevs = instance.enumerate_physical_devices().map_err(|e| format!("enumerate devices: {e}"))?;
-        let mut chosen: Option<(vk::PhysicalDevice, u32, vk::PhysicalDeviceProperties)> = None;
-        let mut chosen_rank = i32::MIN;
-        let mut fallback: Option<(vk::PhysicalDevice, u32, vk::PhysicalDeviceProperties)> = None;
+        let mut offers = Vec::new();
         let mut seen = Vec::new();
-        for &pd in &pdevs {
-            let props = instance.get_physical_device_properties(pd);
-            let name = CStr::from_ptr(props.device_name.as_ptr()).to_string_lossy().into_owned();
+        for (index, &pd) in pdevs.iter().enumerate() {
+            let mut report = crate::gpu::offer::Report::query(&instance, pd);
+            // (`DS_OFFER_WITHHOLD`: names of facts the report is cleared of before any decision reads it: a test of the fallbacks.)
+            crate::gpu::offer_modes::withhold(&mut report, crate::gpu::offer_modes::withheld());
+            let offer = crate::gpu::offer::Offer::from_report(report);
+            // (The driver's name is for this line only: nothing decides by it.)
             let mut dp = vk::PhysicalDeviceDriverProperties::default();
             let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut dp);
             instance.get_physical_device_properties2(pd, &mut p2);
             let driver = CStr::from_ptr(dp.driver_name.as_ptr()).to_string_lossy().into_owned();
-            let layered = matches!(dp.driver_id, vk::DriverId::MESA_DOZEN | vk::DriverId::MESA_VENUS | vk::DriverId::MOLTENVK);
-            let qfs = instance.get_physical_device_queue_family_properties(pd);
-            let qf = qfs.iter().position(|q| q.queue_flags.contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE));
-            let exts = instance.enumerate_device_extension_properties(pd).unwrap_or_default();
-            let has = |n: &CStr| exts.iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == n);
-            let mut lacks: Vec<String> = Vec::new();
-            if vk::api_version_major(props.api_version) == 1 && vk::api_version_minor(props.api_version) < 3 {
-                lacks.push(format!("Vulkan 1.3 (it offers 1.{})", vk::api_version_minor(props.api_version)));
-            }
-            if qf.is_none() {
-                lacks.push("a graphics and compute queue".into());
-            }
-            for n in [ash::khr::swapchain::NAME, ash::khr::push_descriptor::NAME] {
-                if !has(n) {
-                    lacks.push(n.to_string_lossy().into_owned());
-                }
-            }
-            let discrete = props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU;
+            let lacks = offer.lacks();
             seen.push(format!(
-                "{name} ({:?}, driver {driver}{}{})",
-                props.device_type,
-                if layered { ", a translation layer" } else { "" },
+                "[{index}] {} ({:?}, driver {driver}{}{})",
+                offer.report.name,
+                offer.report.device_type,
+                if offer.layered() { ", a layer over another API" } else { "" },
                 if lacks.is_empty() { String::new() } else { format!("; lacks {}", lacks.join(", ")) }
             ));
-            if let Some(qf) = qf {
-                if fallback.is_none() || discrete {
-                    fallback = Some((pd, qf as u32, props));
-                }
-                if lacks.is_empty() {
-                    let kind = match props.device_type {
-                        vk::PhysicalDeviceType::DISCRETE_GPU => 3,
-                        vk::PhysicalDeviceType::INTEGRATED_GPU => 2,
-                        vk::PhysicalDeviceType::VIRTUAL_GPU => 1,
-                        _ => 0,
-                    };
-                    let rank = if layered { 0 } else { 10 } + kind;
-                    if rank > chosen_rank || (rank == chosen_rank && discrete) {
-                        chosen_rank = rank;
-                        chosen = Some((pd, qf as u32, props));
-                    }
-                }
-            }
+            offers.push(offer);
         }
         // (Every card Vulkan lists, for a player's report: a laptop with two graphics chips.)
         crate::info!(
-            "Vulkan devices: {} (taken: a usable one, a native driver before a translation layer, then discrete, integrated, virtual, the CPU's, among equals the last discrete one, else the first; none usable: the last discrete one, else the first)",
+            "Vulkan devices: {} (taken: DS_VK_DEVICE=<index> if set, else a device that lacks nothing, a native one before a layered one, then discrete, integrated, virtual, the CPU's, among equals the last discrete one, else the first; none lacking nothing: the last discrete one, else the first)",
             seen.join(", ")
         );
-        let (pdev, qf, props) = chosen.or(fallback).ok_or("no Vulkan device with graphics+compute")?;
+        let explicit = std::env::var("DS_VK_DEVICE").ok().and_then(|v| v.trim().parse::<usize>().ok());
+        let picked = crate::gpu::offer::pick(&offers, explicit)?;
+        let pdev = pdevs[picked.index];
+        let offer: &'static crate::gpu::offer::Offer = crate::gpu::offer::set(offers.swap_remove(picked.index));
+        crate::info!("Vulkan device taken: index {} ({}): {}", picked.index, offer.report.name, picked.why);
+        let lacks = offer.lacks();
+        if !lacks.is_empty() {
+            return Err(format!("the Vulkan device {} ({}) lacks what the engine needs: {} (DS_VK_DEVICE=<index> takes another of the listed devices)", picked.index, offer.report.name, lacks.join(", ")));
+        }
+        let qf = instance
+            .get_physical_device_queue_family_properties(pdev)
+            .iter()
+            .position(|q| q.queue_flags.contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE))
+            .ok_or("no Vulkan device with graphics+compute")? as u32;
+        let props = instance.get_physical_device_properties(pdev);
         let device_name = CStr::from_ptr(props.device_name.as_ptr()).to_string_lossy().into_owned();
-        // (The design decides the translation's subgroup modes: `shaders::plain_modes`.)
-        let checked = modes_checked_on(props.vendor_id, props.device_id);
-        SUBGROUP_MODES_CHECKED.store(checked, std::sync::atomic::Ordering::Relaxed);
         // (The card's adapter id: other programs' video memory is counted on this card only,
         // `hostload`; a PC with an integrated GPU beside it lists both, and their sum read 40-68 GB
         // on a 12 GB card, issue #5 and a Discord report of 2026-11-25.)
@@ -843,14 +751,10 @@ fn init_inner() -> Result<(), String> {
                 crate::hostload::set_adapter_luid(idp.device_luid);
             }
             // (NVIDIA's NVML names the same card by this id: the overlay's GPU figures.)
-            crate::perfhud::set_device(props.vendor_id, idp.device_uuid);
+            crate::perfhud::set_device(idp.device_uuid);
         }
-        crate::info!(
-            "Vulkan device ids: PCI {:04x}:{:04x}; the translation's subgroup modes {} (DS_PLAIN_MODES=1 or 0 overrides)",
-            props.vendor_id,
-            props.device_id,
-            if checked { "on: a design they were checked on" } else { "off: not checked on this design, every compute program in the portable translation" }
-        );
+        // (The ids are for players' logs only: nothing decides by them.)
+        crate::info!("Vulkan device ids (log only): PCI {:04x}:{:04x}", props.vendor_id, props.device_id);
         // (The driver's version and pipeline cache id: players' logs are compared by them.)
         let driver_desc = {
             let v = props.driver_version;
@@ -1095,18 +999,9 @@ fn init_inner() -> Result<(), String> {
             dexts.push(ash::ext::robustness2::NAME.as_ptr());
         }
         // Fragment barycentrics: the title interpolates some attributes itself
-        // from each vertex's value (v_interp_mov of P10/P20).
-        let has_bary_ext = instance
-            .enumerate_device_extension_properties(pdev)
-            .unwrap_or_default()
-            .iter()
-            .any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == ash::khr::fragment_shader_barycentric::NAME);
-        let mut bary_supported = vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR::default();
-        if has_bary_ext {
-            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut bary_supported);
-            instance.get_physical_device_features2(pdev, &mut f2);
-        }
-        let barycentric = has_bary_ext && bary_supported.fragment_shader_barycentric != 0 && gpu_compat() != Some("intel");
+        // from each vertex's value (v_interp_mov of P10/P20). The feature as the report has it (`fragmentShaderBarycentric` of the
+        // extension, false where the extension is not offered; `DS_OFFER_WITHHOLD=fragment_barycentric` clears it).
+        let barycentric = offer.report.features.fragment_shader_barycentric;
         // The title interpolates packed 16-bit attributes itself from each vertex's value and
         // the barycentric registers: without the extension a geometry shader hands those pixel
         // stages each vertex's values and the barycentrics (`DS_BARY_GS=0`: none, every pixel
@@ -1118,13 +1013,8 @@ fn init_inner() -> Result<(), String> {
             crate::warn!("Vulkan: no fragment shader barycentrics (VK_KHR_fragment_shader_barycentric) and no geometry shaders: surfaces whose shaders interpolate their own attributes will look faceted on this device");
         }
         // Partitioned subgroup operations (write marks ORed per map word:
-        // `rdna::translate::Spec::marks_part`).
-        let partitioned = gpu_compat().is_none()
-            && instance
-                .enumerate_device_extension_properties(pdev)
-                .unwrap_or_default()
-                .iter()
-                .any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == ash::nv::shader_subgroup_partitioned::NAME);
+        // `rdna::translate::Spec::marks_part`), where the report lists the extension.
+        let partitioned = offer.report.extensions.contains("VK_NV_shader_subgroup_partitioned");
         if partitioned {
             dexts.push(ash::nv::shader_subgroup_partitioned::NAME.as_ptr());
         }
@@ -1132,151 +1022,95 @@ fn init_inner() -> Result<(), String> {
         if barycentric {
             dexts.push(ash::khr::fragment_shader_barycentric::NAME.as_ptr());
         }
-        // Maximal reconvergence (`max_reconvergence`): on the designs the subgroup modes were not
-        // checked on, or as `DS_MAX_RECONV` says, where the device offers it (with the subgroup
-        // uniform control flow extension it requires). Not enabled elsewhere: the device the
-        // checked designs' stored pipelines were made on stays as it was.
-        let mr_wanted = max_reconv_forced().unwrap_or(!checked);
-        let mr_offered = {
-            let exts = instance.enumerate_device_extension_properties(pdev).unwrap_or_default();
-            let has = |n: &CStr| exts.iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == n);
-            if has(ash::khr::shader_maximal_reconvergence::NAME) && has(ash::khr::shader_subgroup_uniform_control_flow::NAME) {
-                let mut mr = vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR::default();
-                let mut ucf = vk::PhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR::default();
-                let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut mr).push_next(&mut ucf);
-                instance.get_physical_device_features2(pdev, &mut f2);
-                mr.shader_maximal_reconvergence != 0 && ucf.shader_subgroup_uniform_control_flow != 0
-            } else {
-                false
-            }
-        };
-        let max_reconv = mr_wanted && mr_offered;
-        if max_reconv {
-            dexts.push(ash::khr::shader_subgroup_uniform_control_flow::NAME.as_ptr());
-            dexts.push(ash::khr::shader_maximal_reconvergence::NAME.as_ptr());
-        }
-        MAX_RECONV.store(max_reconv, std::sync::atomic::Ordering::Relaxed);
-        crate::info!(
-            "Vulkan: maximal reconvergence {} (offered {mr_offered}, wanted {mr_wanted}: {}; DS_MAX_RECONV=1 or 0 overrides)",
-            if max_reconv { "on: every translated shader declares it" } else { "off" },
-            match max_reconv_forced() {
-                Some(_) => "DS_MAX_RECONV",
-                None if checked => "a design the translation was checked on",
-                None => "a design the translation was not checked on",
-            }
-        );
-        let mut mr_f = vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR::default().shader_maximal_reconvergence(true);
-        let mut ucf_f = vk::PhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR::default().shader_subgroup_uniform_control_flow(true);
-        // Subgroups: the translation's cross-lane code (ballots, lane reads, wave halves) is
-        // written for subgroups of 32 lanes, NVIDIA's only size. Where the device's default
-        // differs (AMD 64, Intel 8 to 32), the stages it lets a pipeline give a size get 32
-        // (subgroupSizeControl, Vulkan 1.3); `DS_SUBGROUP32=1` does so on any device (a test
-        // of the path), `=0` never.
-        let (subgroup_size, subgroup32, compute_full32, sg_note) = {
-            let mut p11 = vk::PhysicalDeviceVulkan11Properties::default();
-            let mut p13 = vk::PhysicalDeviceVulkan13Properties::default();
-            let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p11).push_next(&mut p13);
-            instance.get_physical_device_properties2(pdev, &mut p2);
-            let mut f13s = vk::PhysicalDeviceVulkan13Features::default();
-            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f13s);
-            instance.get_physical_device_features2(pdev, &mut f2);
-            let control = f13s.subgroup_size_control != 0 && p13.min_subgroup_size <= 32 && p13.max_subgroup_size >= 32;
-            let wanted = match std::env::var("DS_SUBGROUP32").ok().as_deref() {
-                Some("0") => false,
-                Some("1") => true,
-                _ => p11.subgroup_size != 32 || gpu_compat().is_some(),
-            };
-            // AMD RDNA2 and Intel let compute alone be given a size (RDNA3 and 4 fragment too).
-            let allowed = if gpu_compat().is_some() { p13.required_subgroup_size_stages & vk::ShaderStageFlags::COMPUTE } else { p13.required_subgroup_size_stages };
-            let stages = if wanted && control { allowed } else { vk::ShaderStageFlags::empty() };
-            let compute_full32 = control && f13s.compute_full_subgroups != 0 && p13.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE);
-            let note = format!(
-                "Vulkan subgroups: default {} lanes (sizes {}-{}; a size can be required for {:?}{}); 32 required for {:?}; compute with 32-lane full subgroups {}",
-                p11.subgroup_size,
-                p13.min_subgroup_size,
-                p13.max_subgroup_size,
-                p13.required_subgroup_size_stages,
-                if f13s.subgroup_size_control != 0 { "" } else { ", subgroupSizeControl unsupported" },
-                stages,
-                if compute_full32 { "available" } else { "unavailable (lane identity programs are refused)" }
-            );
-            (p11.subgroup_size, stages, compute_full32, note)
-        };
-        crate::info!("{sg_note}");
-        // (What the driver lets a module declare about denormals, signed zeros, infinities, NaNs and
-        // rounding: translated modules declare only the NaN preservation below, where it is on, so
-        // the driver's defaults decide the rest; players' logs say what their design offers.)
-        {
+        // What the driver lets a module declare about denormals, signed zeros, infinities, NaNs and rounding, and which shader types
+        // the device reports (`spirv_code::FloatFacts`): the modes' and the module-load check's input.
+        let float_facts = {
+            use crate::gpu::spirv_code::{FloatFacts, Independence};
             let mut p12 = vk::PhysicalDeviceVulkan12Properties::default();
             let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p12);
             instance.get_physical_device_properties2(pdev, &mut p2);
             let b = |x: vk::Bool32| u32::from(x != 0);
-            let widths = b(p12.shader_signed_zero_inf_nan_preserve_float16) | b(p12.shader_signed_zero_inf_nan_preserve_float32) << 1 | b(p12.shader_signed_zero_inf_nan_preserve_float64) << 2;
-            let forced = match std::env::var("DS_NAN_PRESERVE").ok().as_deref() {
-                Some("1") => Some(true),
-                Some("0") => Some(false),
-                _ => None,
+            // (The modes per width, bit 0: 16, bit 1: 32, bit 2: 64, and how independently the device lets a module set them.)
+            let w = |a: vk::Bool32, b_: vk::Bool32, c: vk::Bool32| b(a) | b(b_) << 1 | b(c) << 2;
+            let indep = |i: vk::ShaderFloatControlsIndependence| match i {
+                vk::ShaderFloatControlsIndependence::ALL => Independence::All,
+                vk::ShaderFloatControlsIndependence::NONE => Independence::None,
+                _ => Independence::Only32,
             };
-            let on = forced.unwrap_or(!checked) && widths & 2 != 0;
-            NAN_PRESERVE.store(if on { widths } else { 0 }, std::sync::atomic::Ordering::Relaxed);
-            NAN_OFFERED.store(widths, std::sync::atomic::Ordering::Relaxed);
-            {
-                // (The modes per width, bit 0: 16, bit 1: 32, bit 2: 64, and how independently the device lets a module set them.)
-                use crate::gpu::spirv_code::{FloatFacts, Independence};
-                let w = |a: vk::Bool32, b: vk::Bool32, c: vk::Bool32| b_(a) | b_(b) << 1 | b_(c) << 2;
-                fn b_(x: vk::Bool32) -> u32 {
-                    u32::from(x != 0)
-                }
-                let indep = |i: vk::ShaderFloatControlsIndependence| match i {
-                    vk::ShaderFloatControlsIndependence::ALL => Independence::All,
-                    vk::ShaderFloatControlsIndependence::NONE => Independence::None,
-                    _ => Independence::Only32,
-                };
-                *FLOAT_FACTS.lock().unwrap_or_else(|e| e.into_inner()) = FloatFacts {
-                    snz: widths,
-                    preserve: w(p12.shader_denorm_preserve_float16, p12.shader_denorm_preserve_float32, p12.shader_denorm_preserve_float64),
-                    flush: w(p12.shader_denorm_flush_to_zero_float16, p12.shader_denorm_flush_to_zero_float32, p12.shader_denorm_flush_to_zero_float64),
-                    rte: w(p12.shader_rounding_mode_rte_float16, p12.shader_rounding_mode_rte_float32, p12.shader_rounding_mode_rte_float64),
-                    rtz: w(p12.shader_rounding_mode_rtz_float16, p12.shader_rounding_mode_rtz_float32, p12.shader_rounding_mode_rtz_float64),
-                    denorm_independence: indep(p12.denorm_behavior_independence),
-                    rounding_independence: indep(p12.rounding_mode_independence),
-                    shader: 0,
-                };
-            }
+            // The shader types the device reports: `shaderFloat16`, `shaderInt64` and `shaderInt8` from the offer's report, `shaderFloat64` and
+            // `shaderInt16` (not in the report yet) from the core features; the capabilities a module may declare.
+            let core_types = instance.get_physical_device_features(pdev);
+            let f = &offer.report.features;
+            let bit = |on: bool, b: u32| if on { b } else { 0 };
+            let mut facts = FloatFacts {
+                snz: w(p12.shader_signed_zero_inf_nan_preserve_float16, p12.shader_signed_zero_inf_nan_preserve_float32, p12.shader_signed_zero_inf_nan_preserve_float64),
+                preserve: w(p12.shader_denorm_preserve_float16, p12.shader_denorm_preserve_float32, p12.shader_denorm_preserve_float64),
+                flush: w(p12.shader_denorm_flush_to_zero_float16, p12.shader_denorm_flush_to_zero_float32, p12.shader_denorm_flush_to_zero_float64),
+                rte: w(p12.shader_rounding_mode_rte_float16, p12.shader_rounding_mode_rte_float32, p12.shader_rounding_mode_rte_float64),
+                rtz: w(p12.shader_rounding_mode_rtz_float16, p12.shader_rounding_mode_rtz_float32, p12.shader_rounding_mode_rtz_float64),
+                denorm_independence: indep(p12.denorm_behavior_independence),
+                rounding_independence: indep(p12.rounding_mode_independence),
+                shader: bit(f.shader_float16, FloatFacts::FLOAT16)
+                    | bit(core_types.shader_float64 != 0, FloatFacts::FLOAT64)
+                    | bit(f.shader_int64, FloatFacts::INT64)
+                    | bit(core_types.shader_int16 != 0, FloatFacts::INT16)
+                    | bit(f.shader_int8, FloatFacts::INT8),
+            };
             crate::info!(
-                "Vulkan: NaN, infinity and signed-zero preservation {} ({}; DS_NAN_PRESERVE=1 or 0 overrides)",
-                if on { "declared by every translated shader" } else { "not declared" },
-                match forced {
-                    Some(_) => "DS_NAN_PRESERVE",
-                    None if checked => "a design the translation was checked on",
-                    None => "a design the translation was not checked on",
-                }
-            );
-            crate::info!(
-                "Vulkan float controls: denormal modes {:?}, rounding modes {:?}; f16/f32/f64: signed zero, inf and NaN preserve {}{}{}, denormal preserve {}{}{}, flush to zero {}{}{}, RTE {}{}{}, RTZ {}{}{}",
+                "Vulkan float controls: denormal modes {:?}, rounding modes {:?}; f16/f32/f64: signed zero, inf and NaN preserve {:#05b}, denormal preserve {:#05b}, flush to zero {:#05b}, RTE {:#05b}, RTZ {:#05b}; shader types {:#07b} (float16, float64, int64, int16, int8)",
                 p12.denorm_behavior_independence,
                 p12.rounding_mode_independence,
-                b(p12.shader_signed_zero_inf_nan_preserve_float16),
-                b(p12.shader_signed_zero_inf_nan_preserve_float32),
-                b(p12.shader_signed_zero_inf_nan_preserve_float64),
-                b(p12.shader_denorm_preserve_float16),
-                b(p12.shader_denorm_preserve_float32),
-                b(p12.shader_denorm_preserve_float64),
-                b(p12.shader_denorm_flush_to_zero_float16),
-                b(p12.shader_denorm_flush_to_zero_float32),
-                b(p12.shader_denorm_flush_to_zero_float64),
-                b(p12.shader_rounding_mode_rte_float16),
-                b(p12.shader_rounding_mode_rte_float32),
-                b(p12.shader_rounding_mode_rte_float64),
-                b(p12.shader_rounding_mode_rtz_float16),
-                b(p12.shader_rounding_mode_rtz_float32),
-                b(p12.shader_rounding_mode_rtz_float64),
+                facts.snz,
+                facts.preserve,
+                facts.flush,
+                facts.rte,
+                facts.rtz,
+                facts.shader,
             );
+            // (`DS_OFFER_WITHHOLD`: the float controls' names.)
+            crate::gpu::offer_modes::withhold_float(&mut facts, crate::gpu::offer_modes::withheld());
+            facts
+        };
+        *FLOAT_FACTS.lock().unwrap_or_else(|e| e.into_inner()) = float_facts;
+        // What the translation declares on this device, from what the device offers and nothing else (`offer_modes::modes`): the same code on
+        // every device, one digest in every store's key.
+        let modes = *crate::gpu::offer_modes::set(crate::gpu::offer_modes::modes(offer, &float_facts));
+        if !crate::gpu::offer_modes::withheld().is_empty() {
+            crate::info!("Vulkan: DS_OFFER_WITHHOLD={}: the report is cleared of those facts before any decision reads it", crate::gpu::offer_modes::withheld().join(","));
         }
-        if subgroup_size != 32 {
+        for row in modes.rows() {
+            crate::info!("Vulkan: {row}");
+        }
+        // Maximal reconvergence (`Modes::max_reconv`): declared in the modules that need it where the device offers it, with the subgroup
+        // uniform control flow extension it requires. A device that does not offer it refuses those modules by name
+        // (`reconvergence_not_offered`).
+        let max_reconv = modes.max_reconv;
+        if max_reconv {
+            dexts.push(ash::khr::shader_subgroup_uniform_control_flow::NAME.as_ptr());
+            dexts.push(ash::khr::shader_maximal_reconvergence::NAME.as_ptr());
+        }
+        let mut mr_f = vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR::default().shader_maximal_reconvergence(true);
+        let mut ucf_f = vk::PhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR::default().shader_subgroup_uniform_control_flow(true);
+        // Subgroups: the translation's cross-lane code (ballots, lane reads, wave halves) is written for subgroups of 32 lanes. Where
+        // the device's default differs (`subgroupSize` of the report), the stages it lets a pipeline give a size get 32
+        // (subgroupSizeControl, Vulkan 1.3): `Modes::subgroup32`.
+        let (subgroup_size, subgroup32, compute_full32) = (offer.report.limits.subgroup_size, modes.subgroup32, modes.compute_full32);
+        crate::info!(
+            "Vulkan subgroups: default {} lanes (sizes {}-{}; a size can be required for {:?}{}); 32 required for {:?}; compute with 32-lane full subgroups {}",
+            subgroup_size,
+            offer.report.limits.min_subgroup_size,
+            offer.report.limits.max_subgroup_size,
+            offer.report.limits.required_subgroup_size_stages,
+            if offer.report.features.subgroup_size_control { "" } else { ", subgroupSizeControl unsupported" },
+            subgroup32,
+            if compute_full32 { "available" } else { "unavailable (lane identity programs are refused)" }
+        );
+        // Where the default is not 32, a stage the device cannot give 32 lanes does not run modules with cross-lane operations: they are
+        // refused by name when loaded (`offer_modes::REFUSAL_SUBGROUP_SIZE`), so this is a row, not a warning.
+        if modes.subgroup_default_not_32 {
             let left = (vk::ShaderStageFlags::COMPUTE | vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::GEOMETRY | vk::ShaderStageFlags::FRAGMENT) & !subgroup32;
             if !left.is_empty() {
-                crate::warn!("Vulkan subgroups: {left:?} programs run in subgroups of the device's choice ({subgroup_size} by default): cross-lane operations written for 32 lanes there approximate the title's (untested off NVIDIA)");
+                crate::info!("Vulkan subgroups: modules with cross-lane operations in {left:?} are refused ({}): the device runs those stages in subgroups of {subgroup_size} and does not let a pipeline require 32", crate::gpu::offer_modes::REFUSAL_SUBGROUP_SIZE);
             }
         }
         let first_instance = instance.get_physical_device_features(pdev).draw_indirect_first_instance != 0;
@@ -1325,6 +1159,7 @@ fn init_inner() -> Result<(), String> {
         // Gathers with offsets declare ImageGatherExtended (the validation
         // layer reported every such module without it).
         SAMPLER_ANISOTROPY.store(core.sampler_anisotropy != 0, std::sync::atomic::Ordering::Relaxed);
+        let optional = offer.optional_features();
         let mut features = vk::PhysicalDeviceFeatures::default()
             .shader_storage_image_array_dynamic_indexing(storage_dyn)
             .shader_image_gather_extended(core.shader_image_gather_extended != 0)
@@ -1344,6 +1179,18 @@ fn init_inner() -> Result<(), String> {
             .texture_compression_bc(core.texture_compression_bc != 0)
             .image_cube_array(core.image_cube_array != 0)
             .shader_int64(core.shader_int64 != 0)
+            // The shader types a module may declare, enabled exactly where the device reports them (`FloatFacts::shader`, the capabilities
+            // `spirv_code::capability_unoffered` checks): a module that declares one the device does not report is refused by name at load.
+            .shader_float64(core.shader_float64 != 0)
+            .shader_int16(core.shader_int16 != 0)
+            // Enabled where the device offers them (the engine's use: the vertex stage's one form declares ClipDistance for the two
+            // Z clip planes; the direct device records depth bounds, alpha to one and line widths other than 1 when a draw asks,
+            // `direct::device::Capabilities`); a draw or module that needs one the device does not offer is refused by name
+            // (`state_feature_disabled`, `Offer::module_missing`).
+            .shader_clip_distance(optional.shader_clip_distance)
+            .depth_bounds(optional.depth_bounds)
+            .alpha_to_one(optional.alpha_to_one)
+            .wide_lines(optional.wide_lines)
             .shader_storage_image_write_without_format(core.shader_storage_image_write_without_format != 0)
             .shader_storage_image_read_without_format(core.shader_storage_image_read_without_format != 0)
             .shader_storage_image_multisample(core.shader_storage_image_multisample != 0)
@@ -1365,17 +1212,6 @@ fn init_inner() -> Result<(), String> {
         {
             let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f12_supported).push_next(&mut f11_supported);
             instance.get_physical_device_features2(pdev, &mut f2);
-        }
-        // The shader types a module may declare, as the device reports them (`spirv_code::FloatFacts::shader`): a module that declares a
-        // capability the device does not report is refused by name at load (`spirv_code::float_check`), never by the driver.
-        {
-            use crate::gpu::spirv_code::FloatFacts;
-            let bit = |on: bool, b: u32| if on { b } else { 0 };
-            FLOAT_FACTS.lock().unwrap_or_else(|e| e.into_inner()).shader = bit(f12_supported.shader_float16 != 0, FloatFacts::FLOAT16)
-                | bit(core.shader_float64 != 0, FloatFacts::FLOAT64)
-                | bit(core.shader_int64 != 0, FloatFacts::INT64)
-                | bit(core.shader_int16 != 0, FloatFacts::INT16)
-                | bit(f12_supported.shader_int8 != 0, FloatFacts::INT8);
         }
         let draw_parameters = f11_supported.shader_draw_parameters != 0;
         let mut f11 = vk::PhysicalDeviceVulkan11Features::default().shader_draw_parameters(draw_parameters);
@@ -1431,10 +1267,11 @@ fn init_inner() -> Result<(), String> {
             .descriptor_binding_update_unused_while_pending(bindless_ok)
             .timeline_semaphore(true)
             .scalar_block_layout(true)
-            .shader_float16(f12_supported.shader_float16 != 0)
+            // (No translated module or kernel declares Float16: enabled where offered, never required; the upscalers ask for it by name.)
+            .shader_float16(optional.shader_float16)
             .storage_buffer8_bit_access(true)
             .uniform_and_storage_buffer8_bit_access(true)
-            .shader_int8(true);
+            .shader_int8(offer.report.features.shader_int8);
         // Private data slots (Vulkan 1.3's privateData) where the device has them: NVIDIA's DLSS
         // library makes one at its start (the validation layer reported the feature missing,
         // 2026-11-11).
@@ -1452,10 +1289,12 @@ fn init_inner() -> Result<(), String> {
         let has_m5 = instance.enumerate_device_extension_properties(pdev).unwrap_or_default().iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == ash::khr::maintenance5::NAME);
         let cache_id: String = props.pipeline_cache_uuid.iter().map(|b| format!("{b:02x}")).collect();
         let tool = direct::tool_enabled();
+        // (The device's shader binary id, as the offer reports it; the old store's identity is keyed by it.)
+        let binary_id: String = offer.report.shader_binary_uuid.map_or_else(|| "none".to_string(), |u| u.iter().map(|b| format!("{b:02x}")).collect());
         // (A native boot has no old pipeline store: no identity, no pipeline binaries, `native_frame::boot`.)
         let native_boot = !tool && crate::gpu::native_frame::boot::down(crate::gpu::native_frame::boot::Old::PipelineCache);
         if !tool && !native_boot {
-            crate::gpu::pcache::set_identity(&device_name, &cache_id);
+            crate::gpu::pcache::set_identity(&binary_id, &cache_id);
         }
         // (Pipeline binaries by what the device reports alone (`pbin::mode_for`): the store's
         // `binaries-mode.txt`, which an older version wrote when its driver refused binaries, is not
@@ -1691,9 +1530,6 @@ fn init_inner() -> Result<(), String> {
             device_digest,
         };
         crate::info!("Vulkan device: {} (queue family {qf}, validation {}; {driver_desc})", ctx.device_name, validation);
-        if let Some(v) = gpu_compat() {
-            crate::info!("Vulkan: DS_GPU_COMPAT={v}: partitioned subgroups {}, fragment barycentrics {} (geometry shader instead {}), 32-lane subgroups required for {:?}", ctx.partitioned, ctx.barycentric, ctx.bary_gs, ctx.subgroup32);
-        }
         {
             let exts = ctx.instance.enumerate_device_extension_properties(pdev).unwrap_or_default();
             let has = |n: &CStr| exts.iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == n);
@@ -1977,25 +1813,6 @@ pub fn note_submit(what: &'static str, t0: std::time::Instant, t1: std::time::In
             crate::gpu::pcache::CREATING.load(Ordering::Relaxed)
         )
     });
-}
-
-/// `DS_GPU_COMPAT=amd|intel` (boot; a test of the fallbacks for other GPUs on this machine): the
-/// device is used with the feature set current AMD (RDNA2) or Intel (Arc A-series) Windows
-/// drivers have where NVIDIA can reproduce it (vulkan.gpuinfo.org reports of 2025-2026,
-/// FINDINGS.md 2026-11-06 night): no partitioned subgroups (neither vendor has them), no
-/// fragment barycentrics (Intel Arc A, Meteor Lake, Arrow Lake), 32-lane subgroups required in
-/// compute alone. Their own subgroup widths (AMD's 64 in graphics stages) are not reproducible.
-pub fn gpu_compat() -> Option<&'static str> {
-    static C: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
-    *C.get_or_init(|| match std::env::var("DS_GPU_COMPAT").ok().as_deref() {
-        Some("amd") => Some("amd"),
-        Some("intel") => Some("intel"),
-        Some(v) => {
-            crate::warn!("DS_GPU_COMPAT={v}: amd or intel; ignored");
-            None
-        }
-        None => None,
-    })
 }
 
 /// `DS_VRAM_CAP_MIB=<MiB>` (boot; simulation of a smaller GPU): the

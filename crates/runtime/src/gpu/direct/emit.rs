@@ -274,6 +274,12 @@ impl State {
         {
             return Err("dynamic.state.viewport");
         }
+        // The device's own limits (`offer::Offer`, read once at device creation; per draw: a few compares). Vulkan's valid usage of
+        // vkCmdSetViewport: the size within maxViewportDimensions, the corners within viewportBoundsRange.
+        let offer = crate::gpu::offer::current();
+        if let Some(name) = offer.and_then(|o| o.viewport_refusal([vp[0], vp[1], vp[2], vp[3]])) {
+            return Err(name);
+        }
         // Valid usage of vkCmdSetViewport and vkCmdSetDepthBounds: the depth ranges are within [0, 1] unless
         // VK_EXT_depth_range_unrestricted is enabled.
         let unit = |v: f32| (0.0..=1.0).contains(&v);
@@ -321,8 +327,23 @@ impl State {
         if self.samples.as_raw().count_ones() != 1 || self.samples.as_raw() > 64 {
             return Err("sample_count");
         }
+        // A count the device offers for no attachment (`framebufferColorSampleCounts`, `framebufferDepthSampleCounts`): checked from the capability table
+        // (`validate_samples`, which also checks the sample locations) where the count is not one.
         if self.samples != vk::SampleCountFlags::TYPE_1 {
             self.validate_samples(caps)?;
+        }
+        // The offer's own view of the same count: a count the device offers for no attachment is refused by name.
+        if offer.is_some_and(|o| !o.sample_count_offered(self.samples)) {
+            return Err("sample_count_not_offered");
+        }
+        // Without independentBlend every attachment's blend state is the same (Vulkan valid usage of the colour blend state); the
+        // holes between attachments are the default slot and are not attachments.
+        if let Some(o) = offer {
+            let mut real = self.colors.iter().take(self.color_count.into()).filter(|c| **c != BlendSlot::default());
+            let differ = real.next().is_some_and(|first| real.any(|c| c != first));
+            if let Some(name) = o.blend_state_refusal(differ) {
+                return Err(name);
+            }
         }
         if (!caps.depth_bounds && self.depth_bounds_test)
             || (!caps.depth_clamp && self.depth_clamp)

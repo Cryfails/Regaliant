@@ -37,6 +37,7 @@ fn at(log: &[String], prefix: &str) -> usize {
 
 #[test]
 fn a_joined_draw_whose_texture_owes_a_refill_ends_the_group_serves_it_then_begins_a_new_one() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let (mut r, log) = two_draws_log(|r| r.imgs.owed_words.push(0x1000));
     // The first draw began the group; the second ends it, the resolve serves the cell, a new group begins: in that order.
     let first_begin = at(&log, "begin");
@@ -56,6 +57,7 @@ fn a_joined_draw_whose_texture_owes_a_refill_ends_the_group_serves_it_then_begin
 
 #[test]
 fn a_target_that_owes_a_refill_ends_the_group_the_same_way() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let (r, log) = two_draws_log(|r| r.imgs.owed_targets.push(BASE0));
     let end = at(&log, "end");
     let refill = at(&log, "refill target");
@@ -67,6 +69,7 @@ fn a_target_that_owes_a_refill_ends_the_group_the_same_way() {
 
 #[test]
 fn a_draw_that_owes_nothing_keeps_the_group_and_counts_no_break() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let (mut r, log) = two_draws_log(|_| {});
     assert_eq!((count(&log, "begin"), count(&log, "end"), count(&log, "draw"), count(&log, "refill")), (1, 0, 2, 0), "{log:#?}");
     assert_eq!(r.lane.refill_breaks(), 0);
@@ -75,6 +78,7 @@ fn a_draw_that_owes_nothing_keeps_the_group_and_counts_no_break() {
 
 #[test]
 fn a_refill_owed_an_image_the_group_does_not_hold_changes_nothing() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     // Another texture's cell and another target's cell are owed: neither is a use of this group.
     let (mut r, log) = two_draws_log(|r| {
         r.imgs.owed_words.push(0x2000);
@@ -87,6 +91,7 @@ fn a_refill_owed_an_image_the_group_does_not_hold_changes_nothing() {
 
 #[test]
 fn every_group_breaks_for_its_own_debt_and_a_new_frame_counts_again() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let mut r = rig();
     script_textured(&mut r, 0x1000, 0x10_0100);
     let regs = regs_with(BASE0);
@@ -105,6 +110,7 @@ fn every_group_breaks_for_its_own_debt_and_a_new_frame_counts_again() {
 
 #[test]
 fn a_draw_that_began_a_group_is_not_counted_as_a_break() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
     // An owed cell met by the draw that opens the group is served by its resolve: the group was not open, nothing is added.
     let mut r = rig();
     script_textured(&mut r, 0x1000, 0x10_0100);

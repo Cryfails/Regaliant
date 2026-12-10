@@ -7,7 +7,7 @@
 //! entry served silently, so no whole entry is ever reused.
 //!
 //! The key is the whole input of `vkCreateShadersEXT`, compared byte for byte, never by hash alone. Each build writes, for each stage,
-//! a `.dri` file (magic `DSA7D001`, then the fields below, sealed): the driver (`Identity::key_text` and the fields beside it), the
+//! a `.dri` file (magic `DSA7D001`, then the fields below, sealed): the device's key (`Identity::key_text`: the card id, the cache ids and the modes' digest), the
 //! device as created (`Ctx::device_digest`: extensions, features, application info), and the create info of the stage (stage,
 //! next stage, flags, code type, entry point name, required subgroup size, every set layout's create info in full, the push
 //! constant ranges, the specialization info, which is none). Compute programs also write their SPIR-V as `.spv` (graphics entries
@@ -71,11 +71,8 @@ fn prefix(c: &runtime_vk::Ctx) -> Option<&'static [u8]> {
         let id = Identity::query(c);
         let key = id.key_text()?;
         let mut out = Vec::new();
+        // (The key text holds the card id, the cache ids and the modes' digest: what the device offers, never its vendor, id or driver.)
         put_bytes(&mut out, key.as_bytes());
-        put_bytes(&mut out, id.driver_info.as_bytes());
-        out.extend_from_slice(&[u8::from(id.max_reconvergence), u8::from(id.nan_preserve)]);
-        put_u32(&mut out, id.nan_preserve_widths);
-        put_u32(&mut out, id.float_controls);
         put_bytes(&mut out, digest);
         Some(out)
     }).as_deref()

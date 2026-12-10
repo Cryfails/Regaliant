@@ -407,7 +407,12 @@ pub(super) fn bindless_layout(program: &mut Program) -> Result<(), String> {
 }
 
 pub(super) fn canonical_program(program: Program) -> Result<Program, String> {
-    let mut program = canonical_plain(program)?;
+    canonical_program_with(program, crate::gpu::offer_modes::current())
+}
+
+/// `canonical_program` under the modes of a device (the device's: `offer_modes::current`; a test's: a made-up report's).
+pub(super) fn canonical_program_with(program: Program, modes: &crate::gpu::offer_modes::Modes) -> Result<Program, String> {
+    let mut program = canonical_plain(program, modes)?;
     if BINDLESS_RECORDS.load(std::sync::atomic::Ordering::Relaxed) {
         for stage in std::iter::once(&mut program.vs).chain(program.ps.as_mut()) {
             let mut spec = stage.key_spec()?;
@@ -418,7 +423,7 @@ pub(super) fn canonical_program(program: Program) -> Result<Program, String> {
     Ok(program)
 }
 
-fn canonical_plain(mut program: Program) -> Result<Program, String> {
+fn canonical_plain(mut program: Program, modes: &crate::gpu::offer_modes::Modes) -> Result<Program, String> {
     program.vs.original_modules.push((program.vs.spec.clone(), program.vs.spirv_hash));
     if let Some(ps) = &mut program.ps {
         ps.original_modules.push((ps.spec.clone(), ps.spirv_hash));
@@ -479,6 +484,10 @@ fn canonical_plain(mut program: Program) -> Result<Program, String> {
         crate::gpu::native_frame::stagedecode::one_form_recorded_spec(&stage.code, &mut spec, false)?;
         spec.early_tests = inputs.early_tests;
         spec.early_ok = false;
+        // The stencil export (DB_SHADER_CONTROL bits 1 and 2, kept in `export_control`) is kept or dropped by the device's offer alone: the
+        // live decode (`stagedecode::pixel_spec`) makes the same decision from the same word, so the store's key and the live key agree and
+        // a program has one module on a device (`Modes::drops_stencil_export`).
+        spec.stencil_dropped = modes.drops_stencil_export(u32::from(inputs.export_control));
         // (The LOD feedback of the fixed layout is `one_form_recorded_spec`'s: `Spec::lod_stats` where the code and the device have it. The old
         // core's LOD-statistics binding is not admitted: `lod_lean` stays off.)
         spec.lod_lean = false;
@@ -1069,8 +1078,7 @@ fn run(request: Request, protected: &Path, default_store: &Path) -> Result<(), S
         let c = runtime_vk::ctx();
         let d = c.direct.as_ref().ok_or("VK_EXT_shader_object is unavailable")?;
         let id = Identity::query(c);
-        println!("A7 DRIVER uuid={} version={} vendor={:x} device={:x} driver_version={:x} driver_id={}",
-            id.uuid_hex(), id.binary_version, id.vendor, id.device, id.driver_version, id.driver_id);
+        println!("A7 DRIVER uuid={} version={} modes={:016x}", id.uuid_hex(), id.binary_version, id.modes);
         if let Some(name) = &request.shared {
             return if request.lax { super::sharedtool::run_lax(c, d, &id, &input, &store, name) } else { super::sharedtool::run(c, d, &id, &input, &store, name) };
         }
@@ -1188,6 +1196,7 @@ mod tests {
 
     #[test]
     fn recipe_refusal_preserves_the_equal_spirv_count() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let (ok, reports, refusals) = source_report(true, false);
         assert!(!ok);
         assert!(reports.iter().any(|line| line == "A7 SPIRV same=1 differ=0"), "{reports:?}");
@@ -1197,6 +1206,7 @@ mod tests {
 
     #[test]
     fn an_unexplained_spirv_difference_refuses_a_valid_recipe() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let (ok, reports, refusals) = source_report(false, true);
         assert!(!ok);
         assert!(reports.iter().any(|line| line == "A7 SPIRV same=0 differ=1"), "{reports:?}");
@@ -1206,6 +1216,7 @@ mod tests {
 
     #[test]
     fn recipe_refusal_and_spirv_difference_are_both_reported() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let (ok, reports, refusals) = source_report(true, true);
         assert!(!ok);
         assert!(reports.iter().any(|line| line == "A7 SPIRV same=0 differ=1"), "{reports:?}");
@@ -1218,6 +1229,7 @@ mod tests {
 
     #[test]
     fn valid_recipe_and_equal_spirv_keep_the_build_rows() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let (ok, reports, refusals) = source_report(false, false);
         assert!(ok);
         assert!(refusals.is_empty());
@@ -1259,6 +1271,7 @@ mod tests {
 
     #[test]
     fn only_a_measured_compile_makes_a_second_set_of_spirv_objects_and_every_compile_drops_the_record() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         use std::cell::Cell;
         let root = Temp::new();
         let folder = Folder::new(&root.0, &identity()).unwrap();
@@ -1288,6 +1301,7 @@ mod tests {
 
     #[test]
     fn a_compile_that_stops_before_its_first_write_leaves_the_record() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let root = Temp::new();
         let folder = Folder::new(&root.0, &identity()).unwrap();
         fs::create_dir_all(&folder.dir).unwrap();
@@ -1417,6 +1431,7 @@ mod tests {
 
     #[test]
     fn native_pixel_lod_policy_ignores_preset_writes_and_early_auto() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         use crate::gpu::{shaders, tune};
         use crate::gpu::native_pass::direct::store_id::PresetWrites;
         use rdna::translate::{ImageDim, NumClass, ResSpec};
@@ -1469,8 +1484,96 @@ mod tests {
         }
     }
 
+    /// The modes of a made-up device report that does or does not offer VK_EXT_shader_stencil_export.
+    fn modes_offering(stencil_export: bool) -> crate::gpu::offer_modes::Modes {
+        use crate::gpu::offer::{Offer, Report};
+        let mut report = Report::everything();
+        if !stencil_export {
+            report.extensions.remove("VK_EXT_shader_stencil_export");
+        }
+        crate::gpu::offer_modes::modes(&Offer::from_report(report), &crate::gpu::spirv_code::FloatFacts::NONE)
+    }
+
+    /// Whether a translated module declares `StencilExportEXT` (the capability and the extension).
+    fn exports_stencil(spirv: &[u32]) -> bool {
+        let mut loader = rspirv::dr::Loader::new();
+        rspirv::binary::parse_words(spirv, &mut loader).unwrap();
+        loader.module().capabilities.iter().any(|c| matches!(c.operands.first(), Some(rspirv::dr::Operand::Capability(rspirv::spirv::Capability::StencilExportEXT))))
+    }
+
+    /// The stencil export of a stored pixel program follows the device's offer and the live decode agrees (owner G372, G274): the same
+    /// program has the export in its module on a made-up device that offers VK_EXT_shader_stencil_export and none on one that does not, in the
+    /// store build (`canonical_program_with`, from the program's own recorded DB_SHADER_CONTROL) and in the live decode (`pixel_spec_with`,
+    /// from the draw's), with the same spec bit and the same module form; a program that exports no stencil value keeps its spec words, hash
+    /// and module on both devices, and a device that offers it keeps the spec it had.
+    #[test]
+    fn the_stencil_export_of_a_stored_program_follows_the_device_offer_as_the_live_decode_does() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        use crate::gpu::native_frame::{regs::Regs, stagedecode::{DeviceFacts, NativeStages}};
+        use std::hash::{Hash, Hasher};
+        let hash = |s: &rdna::translate::Spec| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            s.hash(&mut h);
+            h.finish()
+        };
+        let (offered, withheld) = (modes_offering(true), modes_offering(false));
+        let stages = NativeStages::with_device(false, DeviceFacts::default());
+        // A pixel program: one Z export of depth, stencil and mask, then s_endpgm; and one that exports depth and mask only.
+        let with_stencil = vec![0xF800_0000 | (8 << 4) | 0x7 | (1 << 11), 0x0302_0100, 0xBF81_0000];
+        let without_stencil = vec![0xF800_0000 | (8 << 4) | 0x5 | (1 << 11), 0x0302_0100, 0xBF81_0000];
+        let module_of = |program: &Program| {
+            let ps = program.ps.as_ref().unwrap();
+            crate::gpu::shaders::translate_code_unkept(&ps.code, ps.code_hash, ps.key_spec().unwrap()).unwrap().out.spirv
+        };
+        // Every value of the two export bits, with the bits around them.
+        for control in [0u32, 1, 2, 4, 6, 3, 5, 7, 0x10, 0x50, 0x52, 0x54, 0x56, 0x810, 0x1410, 0x1052, 0x2_0600] {
+            let exports = control & 6 != 0;
+            for code in [&with_stencil, &without_stencil] {
+                let stencil_in_code = std::ptr::eq(code, &with_stencil);
+                // The stage interface registers at the values the saved streams send, which the pixel decode requires.
+                let mut regs = crate::gpu::native_frame::stagedecode::iface_baseline();
+                regs.ctx[((0x2880C - 0x28000) / 4) as usize] = control;
+                let (mut stored, mut forms) = (Vec::new(), Vec::new());
+                for modes in [&offered, &withheld] {
+                    let capture = captured_ps(code.clone(), control, 0, false, 0);
+                    let program = canonical_program_with(capture, modes).unwrap();
+                    let spec = program.ps.as_ref().unwrap().key_spec().unwrap();
+                    let live = stages.pixel_spec_with(&regs, modes).unwrap();
+                    // The store build and the live decode make the same decision from the same word.
+                    assert_eq!(spec.stencil_dropped, live.stencil_dropped, "control {control:#x}");
+                    assert_eq!(spec.stencil_dropped, exports && !modes.stencil_export, "control {control:#x}");
+                    // The module declares the export when it is kept and the program writes one.
+                    let module = module_of(&program);
+                    assert_eq!(exports_stencil(&module), stencil_in_code && !spec.stencil_dropped, "control {control:#x}");
+                    stored.push((spec.to_words(), hash(&spec)));
+                    forms.push(module);
+                }
+                if exports && stencil_in_code {
+                    // Two forms, one per device.
+                    assert_ne!(stored[0], stored[1]);
+                    assert!(forms[0] != forms[1]);
+                } else if !exports {
+                    // No stencil export in the registers: the words, the hash and the module are the same on both devices.
+                    assert_eq!(stored[0], stored[1], "control {control:#x}");
+                    assert!(forms[0] == forms[1], "control {control:#x}");
+                } else {
+                    // The registers say it exports and this program writes none: the key differs per device (the register word is the key),
+                    // the module is the same.
+                    assert!(forms[0] == forms[1], "control {control:#x}");
+                }
+            }
+        }
+        // A device that offers it keeps the spec words of a program as they were before the field existed: the bit is clear.
+        let kept = canonical_program_with(captured_ps(with_stencil.clone(), 0x52, 0, false, 0), &offered).unwrap();
+        assert!(!kept.ps.as_ref().unwrap().key_spec().unwrap().stencil_dropped);
+        let dropped = canonical_program_with(captured_ps(with_stencil, 0x52, 0, false, 0), &withheld).unwrap();
+        assert!(dropped.ps.as_ref().unwrap().key_spec().unwrap().stencil_dropped);
+        assert_ne!(kept.ps.as_ref().unwrap().spec, dropped.ps.as_ref().unwrap().spec);
+    }
+
     #[test]
     fn native_pixel_inputs_use_registered_controls_or_refuse_by_name() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         use rdna::translate::PsInput;
         let root = Temp::new();
         // v_interp_mov_f32 v5, p0, attr0.w; exp mrt0 v5; s_endpgm
@@ -1504,6 +1607,7 @@ mod tests {
 
     #[test]
     fn native_pixel_inputs_follow_the_games_mapping_rule_over_saved_arrays() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         use rdna::translate::PsInput;
         // v_interp_mov_f32 v5, p0, attr0.w; exp mrt0 v5; s_endpgm
         let mut capture = captured_ps(vec![0xc8160302, 0xf8001801, 5, 0xbf810000], 0, 4, false, 0);
@@ -1575,6 +1679,7 @@ mod tests {
 
     #[test]
     fn registered_input_controls_are_compared_strictly_with_the_semantic_ones() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let _whole = crate::mem::test_state::whole();
         use rdna::translate::PsInput;
         // v_interp_mov_f32 v5, p0, attr0.w; exp mrt0 v5; s_endpgm
@@ -1668,6 +1773,7 @@ mod tests {
 
     #[test]
     fn a_32_bit_export_has_the_one_form_whatever_the_record_says() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let root = Temp::new();
         // EXP MRT0 with all four channels, done; s_endpgm: the registers it exports are never written, so the code says nothing of
         // the number type and the stage writes every class (`MRT_SPLIT`); the record's class (CB_COLOR0_INFO) and its origin
@@ -1687,6 +1793,7 @@ mod tests {
 
     #[test]
     fn canonical_ps_uses_registered_early_and_shader_output_types() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         use rspirv::{dr::Operand, spirv::{Decoration, ExecutionMode, Op, StorageClass}};
         let root = Temp::new();
         for (nibble, signedness) in [(4, None), (5, None), (6, None), (7, Some(0)), (8, Some(1))] {
@@ -1738,6 +1845,7 @@ mod tests {
 
     #[test]
     fn legacy_draw_variants_validate_then_coalesce_into_one_program() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let root = Temp::new();
         let code = vec![0xf8000890, 0, 0xbf810000];
         let mut variants = Vec::new();
@@ -1760,6 +1868,7 @@ mod tests {
 
     #[test]
     fn offline_stage_recipes_reload_with_the_pair_and_each_field_intact() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         use crate::gpu::{exec, shaders};
         use crate::gpu::native_pass::direct::store_id::{HeaderInputs, PixelInputs, RegisteredStage, StoreId, VertexInputs};
         use std::num::NonZeroU64;
@@ -1886,6 +1995,9 @@ mod tests {
 
     #[test]
     fn the_stores_record_leaves_the_translators_spirv_byte_equal() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        // (The module takes the device's modes (`offer_modes::current`, set once by any test that makes a device): the golden is the
+        // module with none, which the guard above gives this thread whatever a device test in the process did.)
         // `GOLDEN` is `words_hash` of the module `spirv_code::module_code_for_objects` makes for these
         // programs, taken at d3b4c918 (before the store record existed). The sample is a lone
         // `s_endpgm`; the stores are dropped by the translator, so both modules are the same.
@@ -1911,6 +2023,7 @@ mod tests {
 
     #[test]
     fn the_kinds_row_names_each_stage_and_the_pair_flag() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let program = program_of(storing_code(), None);
         let source = Sources::check(&program).unwrap().sources.unwrap();
         assert_eq!(kinds_line(9, &source.recipes),
@@ -1924,6 +2037,7 @@ mod tests {
 
     #[test]
     fn a_tampered_mask_differs_on_reload_and_fails_without_repair() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let root = Temp::new();
         let folder = Folder::new(&root.0, &identity()).unwrap();
         let program = program_of(storing_code(), None);
@@ -2015,6 +2129,7 @@ mod tests {
 
     #[test]
     fn both_reload_paths_check_b004_before_reading_a_pixel_capture() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
         use super::super::{BINARY_MAGIC_V4, put_bytes, put_u32, put_u64, seal};
         let root = Temp::new();
         let input = root.0.join("capture");
@@ -2141,9 +2256,7 @@ mod tests {
 
     fn identity() -> Identity {
         Identity {
-            device_uuid: [0x2b; 16], uuid: [0x1a; 16], binary_version: 11, vendor: 2, device: 3,
-            driver_version: 4, driver_id: 5, driver_info: "fake".into(),
-            pipeline_cache_uuid: [0; 16], max_reconvergence: false, nan_preserve: false, nan_preserve_widths: 0, float_controls: 0,
+            device_uuid: [0x2b; 16], uuid: [0x1a; 16], binary_version: 11, pipeline_cache_uuid: [0; 16], modes: 0,
         }
     }
 
@@ -2206,7 +2319,8 @@ mod tests {
         let root = Temp::new();
         let old_driver = identity();
         let mut new_driver = identity();
-        new_driver.driver_version += 1;
+        // (Another pipeline cache id: the driver's own validity id for what it made, not a version number read by the store.)
+        new_driver.pipeline_cache_uuid[0] ^= 1;
         let old = Folder::new(&root.0, &old_driver).unwrap();
         let new = Folder::new(&root.0, &new_driver).unwrap();
         assert_eq!(old.dir, new.dir);

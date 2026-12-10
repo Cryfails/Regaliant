@@ -1866,6 +1866,7 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
                 None => {
                     let l = tr.operand(ins, v.src[1])?;
                     let lid = tr.lane()?;
+                    // The lane is S1 modulo the wave size (RDNA2 ISA, V_WRITELANE_B32); a wide subgroup's window is that size too (`sgframe`).
                     let kmask = tr.u(wlane::writelane_mask(tr.spec.wave64));
                     let l = e(tr.b.bitwise_and(u, None, l, kmask))?;
                     let here = e(tr.b.i_equal(bt, None, lid, l))?;

@@ -2361,7 +2361,8 @@ impl NativeStages {
         // The decode is the plain form, which has the old core's LOD binding where `lod_stats` is set: the feedback of the fixed layout is the
         // stored translation's (`lodfeed`), so the plain translation here is made without it. The spec as given is kept for the key.
         let plain = if spec.lod_stats { Spec { lod_stats: false, lod_lean: false, ..spec.clone() } } else { spec.clone() };
-        let out = translate::translate(&code.insts, plan, &plain).map_err(|e| {
+        // The guest's cross-lane code on the subgroup size this device gives the stage (`offer_modes::Modes::translate`: its frame and size).
+        let out = crate::gpu::offer_modes::translate_stage(&code.insts, plan, &plain).map_err(|e| {
             // A refusal of the formatted-buffer plan keeps its own name (`rdna::translate::fmtplan::refusal`); any other translator
             // error is `translate_failed`, its text noted once for each.
             use translate::fmtplan::refusal as fr;

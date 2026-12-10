@@ -1398,7 +1398,6 @@ fn discard_refused(p: &Path) {
 /// The code fingerprint of a pipeline made from translations: `fingerprint` of its parts and the digest of the modes its modules are
 /// declared with (`offer_modes::Modes`: maximal reconvergence, the float controls; `spirv_code::module_modes`): binaries made under other
 /// modes are not taken for modules declared with these.
-
 pub fn translated_fingerprint(parts: &[&[u32]]) -> u64 {
     let h = fingerprint(parts);
     let d = super::offer_modes::current().digest_bits();

@@ -4260,7 +4260,9 @@ pub(crate) fn translate_code_unkept(code: &[u32], code_hash: u64, key_spec: Spec
         h.finish()
     };
     work::translate_entry();
-    let out = translate::translate(&insts, &plan, &key_spec).map_err(|e| format!("{:?} shader {code_hash:#x}: {e}", key_spec.stage))?;
+    // The guest's cross-lane code on the subgroup size this device gives the stage (`offer_modes::Modes::translate`: its frame and size;
+    // where the device gives 32 lanes the module is the translation as it was).
+    let out = super::offer_modes::translate_stage(&insts, &plan, &key_spec).map_err(|e| format!("{:?} shader {code_hash:#x}: {e}", key_spec.stage))?;
     Ok(translated(&insts, out, &plan, plan_key, spec_hash, key_spec))
 }
 

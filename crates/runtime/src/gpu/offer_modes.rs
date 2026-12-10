@@ -11,21 +11,24 @@
 //! device: they read lanes a subgroup has masked off and rely on invocations coming back together, which no device report can
 //! promise (the native compute spec never took them).
 //!
-//! A module with a cross-lane operation (or a subgroup-size built-in) is written for 32-lane subgroups: where the device's default
-//! size is not 32, its stage must be one the device can give 32 ([`Modes::subgroup32`]); otherwise the module is refused by name
-//! ([`REFUSAL_SUBGROUP_SIZE`]), never run in subgroups of the device's choice.
+//! The guest's cross-lane code runs on the subgroup size the device gives a stage ([`Modes::frame`], `rdna::translate::sgframe`): a
+//! stage in [`Modes::subgroup32`] (the pipeline requires 32 lanes) and any stage of a device whose default is 32 is `Exact32`, the
+//! translation made before frames existed; a stage of 64 or 128 lanes is `Wide`, the guest wave a window of the subgroup; a size that
+//! cannot hold a guest wave (below 32, above 128, not a power of two) is `Refused`, and the translator names it at the first guest
+//! cross-lane form. A compute stage requires [`Modes::compute_lanes`] lanes (full subgroups) where the device allows it.
 //!
 //! Tests on made-up reports: a device that offers everything, one that offers nothing, the second device of the reference
-//! machine's report and its first, the withhold names, and the subgroup size rule (a device that offers 32 for graphics, one for
-//! compute only, one with no size control, and one whose default is 32 where nothing changes).
+//! machine's report and its first, the withhold names, and the subgroup size rule (default 32, a second device that can require a
+//! size for compute only, one with no size control, defaults of 16, 48 and 256, and a compute stage that can only run 128 lanes).
 //!
-//! Cost: [`modes`] runs once at device creation. [`current`] is one `OnceLock` read. [`Modes::needs_reconvergence_declared`] and
-//! [`reconvergence_refusal`] scan one module's words once per translation or shader object creation (never per draw or
-//! dispatch); the withhold names are read once per process.
+//! Cost: [`modes`] runs once at device creation. [`current`] is one `OnceLock` read. [`Modes::frame`] is a few comparisons, once per
+//! translation (never per draw or dispatch). [`Modes::needs_reconvergence_declared`] and [`reconvergence_refusal`] scan one module's
+//! words once per translation or shader object creation; the withhold names are read once per process.
 
 use super::offer::{Offer, Report};
 use super::spirv_code::FloatFacts;
 use ash::vk;
+use rdna::translate::SgFrame;
 use std::sync::OnceLock;
 
 /// The refusal for a module whose subgroup operations run after its invocations may have diverged, on a device that does not offer
@@ -33,15 +36,6 @@ use std::sync::OnceLock;
 /// requires, `shaderSubgroupUniformControlFlow`): Vulkan's "Shader Execution" promises such a module's subgroup operations that
 /// the invocations of a subgroup are together at a structured merge only to a module that declares `MaximallyReconvergesKHR`.
 pub const REFUSAL_RECONVERGENCE: &str = "reconvergence_not_offered";
-
-/// The refusal for a module with a cross-lane operation (or a subgroup-size dependent built-in) written for 32-lane subgroups, in a
-/// stage the device cannot run in 32-lane subgroups: its default subgroup size (`subgroupSize`) is not 32 and the stage is not one
-/// that `requiredSubgroupSizeStages` lists with `subgroupSizeControl` and 32 within `minSubgroupSize..=maxSubgroupSize`
-/// ([`Modes::subgroup32`]). Where the device can give the stage 32, the pipeline requires it (the existing required-size path) and
-/// nothing is refused. Vulkan, `VkPhysicalDeviceSubgroupProperties::subgroupSize`: "the default number of invocations in each
-/// subgroup"; `VkPhysicalDeviceSubgroupSizeControlProperties::requiredSubgroupSizeStages`: "the shader stages that support
-/// specifying a subgroup size" (specification text as the registry's property descriptions give it).
-pub const REFUSAL_SUBGROUP_SIZE: &str = "subgroup_size_not_offered_for_stage";
 
 /// What the translation declares on this device, from what the device offers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,9 +52,16 @@ pub struct Modes {
     /// Compute pipelines can require full 32-lane subgroups (lane identity programs need it).
     pub compute_full32: bool,
     /// The device's default subgroup size (`subgroupSize`) is not 32: a stage not in [`Modes::subgroup32`] then runs in subgroups of
-    /// the device's choice, and a module with a cross-lane operation in such a stage is refused ([`REFUSAL_SUBGROUP_SIZE`]). False
+    /// the device's choice, and the guest's cross-lane code is translated for that size ([`Modes::frame`]). False
     /// where the default is 32 (nothing to require) and for [`Modes::NONE`].
     pub subgroup_default_not_32: bool,
+    /// The default subgroup size (`subgroupSize`) a stage without a required size runs in: the lanes of its [`SgFrame`] (`frame`). 0 for
+    /// [`Modes::NONE`] and a report that gives none.
+    pub gfx_lanes: u32,
+    /// The subgroup size a compute pipeline requires with full subgroups (`subgroupSizeControl`, `computeFullSubgroups`, COMPUTE in
+    /// `requiredSubgroupSizeStages`): 32 where `compute_full32`, else the smallest power of two from 32 within the device's minimum and
+    /// maximum; 0 where none can be required (the lane identity programs are refused, `lane_identity_device`).
+    pub compute_lanes: u32,
     /// What the device offers for float controls and shader types (`FloatFacts::key`).
     pub float_controls: u32,
     /// The device offers VK_EXT_shader_stencil_export (the extension; it has no feature structure, as `offer.rs`'s capability table
@@ -90,7 +91,7 @@ impl Modes {
     }
 
     /// No device (a unit test that builds none): nothing declared, nothing required.
-    pub const NONE: Modes = Modes { max_reconv: false, nan_preserve: 0, subgroup32: vk::ShaderStageFlags::empty(), compute_full32: false, subgroup_default_not_32: false, float_controls: 0, stencil_export: true };
+    pub const NONE: Modes = Modes { max_reconv: false, nan_preserve: 0, subgroup32: vk::ShaderStageFlags::empty(), compute_full32: false, subgroup_default_not_32: false, gfx_lanes: 0, compute_lanes: 0, float_controls: 0, stencil_export: true };
 
     /// The modes as one 64-bit FNV-1a over every field, in 16 hex digits: the key part of every store (`direct::store` identity and
     /// folder, the stored translation fingerprint, the pipeline cache's) that a translation's modes decide.
@@ -112,8 +113,11 @@ impl Modes {
         }
         // Folded only where the default is not 32, so a device whose default is 32 keeps the digest (and the stores) it had, and a
         // device whose default is not 32 never shares one with it: its stages left out of `subgroup32` refuse what needs 32 lanes.
+        // The sizes the guest's cross-lane code is translated for (`frame`) are folded there too, for the same reason.
         if self.subgroup_default_not_32 {
             fold(1);
+            fold(self.gfx_lanes);
+            fold(self.compute_lanes);
         }
         // Folded only where the device does not offer the stencil export (every module with the export then drops it, so its words
         // differ), so a device that offers it keeps the digest (and the stores) it had.
@@ -121,6 +125,47 @@ impl Modes {
             fold(0x5354_4558);
         }
         h
+    }
+
+    /// What the translation does about the subgroup size of `stage` on this device (`rdna::translate::sgframe`), from what the device
+    /// offers only. A stage the pipeline gives 32 lanes ([`Modes::subgroup32`]) is `Exact32`. A compute stage runs in the subgroups its
+    /// pipeline requires ([`Modes::compute_lanes`]; none required: `Exact32`, the translation's own lane identity refusals apply). Any
+    /// other stage runs in the default size: `Exact32` where it is 32, else the frame of that size (`SgFrame::for_size`).
+    pub fn frame(&self, stage: vk::ShaderStageFlags) -> SgFrame {
+        if self.subgroup32.contains(stage) {
+            return SgFrame::Exact32;
+        }
+        if stage == vk::ShaderStageFlags::COMPUTE {
+            return if self.compute_lanes == 0 { SgFrame::Exact32 } else { SgFrame::for_size(self.compute_lanes) };
+        }
+        if !self.subgroup_default_not_32 {
+            return SgFrame::Exact32;
+        }
+        SgFrame::for_size(self.gfx_lanes)
+    }
+
+    /// The subgroup size the translation is told for `stage` (`rdna::translate::translate_for_stage`), from what the device offers only:
+    /// 32 for a stage whose pipeline requires 32 lanes ([`Modes::subgroup32`]); the size a compute pipeline requires with full subgroups
+    /// ([`Modes::compute_lanes`]) where it can; otherwise the device's reported default (`subgroupSize`, [`Modes::gfx_lanes`]: Vulkan
+    /// gives a stage with no required size, no `ALLOW_VARYING_SUBGROUP_SIZE` and SPIR-V below 1.6 that size). 0 where the device gave
+    /// none (no device, a report without one): the not-told route, with its named warning. It is a function of the fields the digest
+    /// holds: where the default is 32 (`gfx_lanes` is not folded) it is 32 for every stage that has a size at all.
+    pub fn stage_lanes(&self, stage: vk::ShaderStageFlags) -> u32 {
+        if self.subgroup32.contains(stage) {
+            return 32;
+        }
+        if stage == vk::ShaderStageFlags::COMPUTE && self.compute_lanes != 0 {
+            return self.compute_lanes;
+        }
+        self.gfx_lanes
+    }
+
+    /// The translation of a guest program for `stage` on this device: the frame ([`Modes::frame`]) and the size ([`Modes::stage_lanes`])
+    /// reach `rdna::translate::translate_for_stage`, so the guest's cross-lane code takes the route the device's subgroup gives it (the
+    /// exchange, one shuffle in a window of the subgroup, or a named refusal). Once per translation; nothing per draw or dispatch.
+    pub fn translate(&self, code: &[rdna::Inst], plan: &rdna::analysis::Plan, spec: &rdna::translate::Spec) -> Result<rdna::translate::Output, String> {
+        let flags = stage_flags(spec.stage);
+        rdna::translate::translate_for_stage(code, plan, spec, self.frame(flags), self.stage_lanes(flags))
     }
 
     /// One census row per mode, then the digest (printed once at device creation and in every census).
@@ -133,7 +178,10 @@ impl Modes {
             format!(
                 "mode subgroup_size {}",
                 if self.subgroup_default_not_32 {
-                    format!("default is not 32: modules with cross-lane operations run only in {:?} (32 required there), else refused ({REFUSAL_SUBGROUP_SIZE})", self.subgroup32)
+                    format!(
+                        "default is {} lanes: 32 required in {:?} (compute requires {}); other stages run the guest wave as a window of the subgroup, or refuse by name (frame {:?})",
+                        self.gfx_lanes, self.subgroup32, self.compute_lanes, self.frame(vk::ShaderStageFlags::FRAGMENT)
+                    )
                 } else {
                     "default is 32: nothing to require".to_string()
                 }
@@ -177,9 +225,20 @@ pub(in crate::gpu) fn modes(offer: &Offer, float: &FloatFacts) -> Modes {
     let control = f.subgroup_size_control && l.min_subgroup_size <= 32 && l.max_subgroup_size >= 32;
     let subgroup32 = if control && l.subgroup_size != 32 { l.required_subgroup_size_stages } else { vk::ShaderStageFlags::empty() };
     let compute_full32 = control && f.compute_full_subgroups && l.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE);
+    // The size a compute pipeline requires: 32 where it can; else the smallest power of two from 32 within the device's range (a device
+    // whose smallest size is above 32), where size control, full subgroups and the compute stage are all offered.
+    let size_for_compute = f.subgroup_size_control && f.compute_full_subgroups && l.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE);
+    let wide = 32u32.max(l.min_subgroup_size.max(1).next_power_of_two());
+    let compute_lanes = if compute_full32 {
+        32
+    } else if size_for_compute && wide <= l.max_subgroup_size {
+        wide
+    } else {
+        0
+    };
     // VK_EXT_shader_stencil_export has no feature structure: the extension listed is the offer (`offer.rs`, `StencilExportEXT`).
     let stencil_export = r.extensions.contains("VK_EXT_shader_stencil_export");
-    Modes { max_reconv, nan_preserve, subgroup32, compute_full32, subgroup_default_not_32: l.subgroup_size != 32, float_controls: float.key(), stencil_export }
+    Modes { max_reconv, nan_preserve, subgroup32, compute_full32, subgroup_default_not_32: l.subgroup_size != 32, gfx_lanes: l.subgroup_size, compute_lanes, float_controls: float.key(), stencil_export }
 }
 
 static MODES: OnceLock<Modes> = OnceLock::new();
@@ -198,6 +257,29 @@ pub fn current() -> &'static Modes {
         return &NONE;
     }
     MODES.get().unwrap_or(&NONE)
+}
+
+/// The Vulkan stage a guest stage runs as.
+fn stage_flags(stage: rdna::translate::Stage) -> vk::ShaderStageFlags {
+    use rdna::translate::Stage;
+    match stage {
+        Stage::Vertex => vk::ShaderStageFlags::VERTEX,
+        Stage::Fragment => vk::ShaderStageFlags::FRAGMENT,
+        Stage::Compute => vk::ShaderStageFlags::COMPUTE,
+    }
+}
+
+/// The translation every native store build and live decode site makes (`shaders::translate_code_unkept`, `stagedecode`'s translation,
+/// `forms::translate_form`): the current device's frame and subgroup size for the spec's stage ([`Modes::translate`]; no device, as in
+/// a unit test that builds none: the 32-lane frame and a size not told, `rdna::translate::translate`'s own words).
+pub fn translate_stage(code: &[rdna::Inst], plan: &rdna::analysis::Plan, spec: &rdna::translate::Spec) -> Result<rdna::translate::Output, String> {
+    current().translate(code, plan, spec)
+}
+
+/// The frame of a stage of the guest's program on this device (`Modes::frame` of the current modes; `Exact32` where no device exists,
+/// as in a unit test that builds none).
+pub fn frame_of(stage: rdna::translate::Stage) -> SgFrame {
+    current().frame(stage_flags(stage))
 }
 
 /// Whether the device's modes are known (a device exists): the refusals below apply only then, as `offer::current` does.
@@ -243,80 +325,17 @@ pub(in crate::gpu) mod test_scope {
 }
 
 /// The named refusal of a module (its SPIR-V `spirv`) on this device, from the modes alone: its subgroup operations run after a
-/// divergence and the device does not offer maximal reconvergence ([`REFUSAL_RECONVERGENCE`]), or it has a cross-lane operation
-/// and the device cannot run its stage in 32-lane subgroups ([`REFUSAL_SUBGROUP_SIZE`]). One scan of the words per check, once per
-/// module load (never per draw or dispatch; none where the device's default is 32). None where no device exists (unit tests that build
+/// divergence and the device does not offer maximal reconvergence ([`REFUSAL_RECONVERGENCE`]). The subgroup size is not decided here:
+/// the translator names it at the first guest cross-lane form of a stage whose size cannot hold a guest wave ([`Modes::frame`]). One
+/// scan of the words per check, once per module load (never per draw or dispatch). None where no device exists (unit tests that build
 /// none).
 pub fn reconvergence_refusal(spirv: &[u32]) -> Option<&'static str> {
-    let m = known().then(current);
-    reconvergence_refusal_with(m, spirv).or_else(|| subgroup_size_refusal_with(m, spirv))
+    reconvergence_refusal_with(known().then(current), spirv)
 }
 
 fn reconvergence_refusal_with(m: Option<&Modes>, spirv: &[u32]) -> Option<&'static str> {
     let m = m?;
     (!m.max_reconv && rdna::translate::after_divergence(spirv)).then_some(REFUSAL_RECONVERGENCE)
-}
-
-/// What a module uses that depends on the subgroup's size: its entry points' stages, and whether it uses any.
-struct SizeUse {
-    stages: vk::ShaderStageFlags,
-    /// An entry point whose execution model is not one of the six classic stages (or no entry point): no size can be given there.
-    other_stage: bool,
-}
-
-/// The cross-lane operations and built-ins a module takes from the subgroup, or None if it has none. Cross-lane operations:
-/// `OpGroupNonUniformElect` to `OpGroupNonUniformLogicalXor` (333..=364), `OpSubgroupBallotKHR` to `OpSubgroupReadInvocationKHR`
-/// (4421..=4432) and `OpGroupNonUniformPartitionNV` (5296). The quad operations (`OpGroupNonUniformQuadBroadcast`, `...QuadSwap`) are
-/// left out: SPIR-V defines a quad as four invocations of a subgroup whatever its size. Built-ins whose value is the subgroup's size
-/// or an index in it: `SubgroupSize`, `NumSubgroups`, `SubgroupId`, `SubgroupLocalInvocationId` and the five lane masks
-/// (`SubgroupEqMask` to `SubgroupLtMask`), decorated by `OpDecorate ... BuiltIn` (they are never members of a block). The entry
-/// points are declared before the functions, so one pass sees them first.
-fn subgroup_size_use(spirv: &[u32]) -> Option<SizeUse> {
-    use rspirv::spirv::{BuiltIn as B, Decoration, ExecutionModel as M};
-    const OP_ENTRY_POINT: u32 = 15;
-    const OP_DECORATE: u32 = 71;
-    if spirv.len() < 5 || spirv[0] != 0x0723_0203 {
-        return None;
-    }
-    let is_cross_lane = |op: u32| (333..=364).contains(&op) || (4421..=4432).contains(&op) || op == 5296;
-    let is_size_builtin = |b: u32| {
-        [B::SubgroupSize, B::NumSubgroups, B::SubgroupId, B::SubgroupLocalInvocationId, B::SubgroupEqMask, B::SubgroupGeMask, B::SubgroupGtMask, B::SubgroupLeMask, B::SubgroupLtMask]
-            .iter()
-            .any(|&x| x as u32 == b)
-    };
-    let (mut stages, mut other_stage, mut entries, mut uses) = (vk::ShaderStageFlags::empty(), false, 0, false);
-    let mut i = 5;
-    while i < spirv.len() {
-        let (wc, op) = ((spirv[i] >> 16) as usize, spirv[i] & 0xffff);
-        if wc == 0 || i + wc > spirv.len() {
-            return None;
-        }
-        if op == OP_ENTRY_POINT && wc >= 2 {
-            entries += 1;
-            match spirv[i + 1] {
-                m if m == M::Vertex as u32 => stages |= vk::ShaderStageFlags::VERTEX,
-                m if m == M::TessellationControl as u32 => stages |= vk::ShaderStageFlags::TESSELLATION_CONTROL,
-                m if m == M::TessellationEvaluation as u32 => stages |= vk::ShaderStageFlags::TESSELLATION_EVALUATION,
-                m if m == M::Geometry as u32 => stages |= vk::ShaderStageFlags::GEOMETRY,
-                m if m == M::Fragment as u32 => stages |= vk::ShaderStageFlags::FRAGMENT,
-                m if m == M::GLCompute as u32 => stages |= vk::ShaderStageFlags::COMPUTE,
-                _ => other_stage = true,
-            }
-        } else if is_cross_lane(op) || (op == OP_DECORATE && wc >= 4 && spirv[i + 2] == Decoration::BuiltIn as u32 && is_size_builtin(spirv[i + 3])) {
-            uses = true;
-        }
-        i += wc;
-    }
-    uses.then_some(SizeUse { stages, other_stage: other_stage || entries == 0 })
-}
-
-fn subgroup_size_refusal_with(m: Option<&Modes>, spirv: &[u32]) -> Option<&'static str> {
-    let m = m?;
-    if !m.subgroup_default_not_32 {
-        return None;
-    }
-    let u = subgroup_size_use(spirv)?;
-    (u.other_stage || !m.subgroup32.contains(u.stages)).then_some(REFUSAL_SUBGROUP_SIZE)
 }
 
 /// The names `DS_OFFER_WITHHOLD` takes (comma separated): each clears one thing a device reports before any decision reads it, so
@@ -630,6 +649,7 @@ mod tests {
         let m = modes(&Offer::from_report(s), &sf);
         assert_eq!(m.subgroup32, vk::ShaderStageFlags::empty());
         assert!(!m.compute_full32);
+        assert_eq!(m.compute_lanes, 0);
         // Every name the env var takes is one this function applies.
         for n in WITHHOLD_NAMES {
             let names = [n.to_string()];
@@ -692,118 +712,50 @@ mod tests {
         assert_eq!(modes(&Offer::from_report(named), &float).stencil_export, offered.stencil_export);
     }
 
-    /// What a made-up module has: nothing cross-lane, a ballot, only a quad operation, or the lane index built-in.
-    #[derive(Clone, Copy)]
-    enum Uses {
-        Nothing,
-        Ballot,
-        QuadOnly,
-        LaneIndex,
+    /// A made-up report: default subgroup size `default`, sizes `min..=max`, `stages` able to require a size, everything else offered.
+    fn sized(default: u32, min: u32, max: u32, stages: vk::ShaderStageFlags) -> Report {
+        let mut r = Report::everything();
+        r.limits.subgroup_size = default;
+        r.limits.min_subgroup_size = min;
+        r.limits.max_subgroup_size = max;
+        r.limits.required_subgroup_size_stages = stages;
+        r
     }
 
-    /// A module with one entry point of `model` and the `uses` (the words are not validated: only what the scan reads is real).
-    fn staged(model: spirv::ExecutionModel, uses: Uses) -> Vec<u32> {
-        let mut b = Builder::new();
-        b.set_version(1, 3);
-        b.capability(Capability::Shader);
-        b.capability(Capability::GroupNonUniform);
-        b.capability(Capability::GroupNonUniformBallot);
-        b.capability(Capability::GroupNonUniformQuad);
-        b.memory_model(spirv::AddressingModel::Logical, spirv::MemoryModel::GLSL450);
-        let void = b.type_void();
-        let bool_ = b.type_bool();
-        let u32t = b.type_int(32, 0);
-        let v4u = b.type_vector(u32t, 4);
-        let p_in = b.type_pointer(None, spirv::StorageClass::Input, u32t);
-        let lane = b.variable(p_in, None, spirv::StorageClass::Input, None);
-        if let Uses::LaneIndex = uses {
-            b.decorate(lane, spirv::Decoration::BuiltIn, [rspirv::dr::Operand::BuiltIn(spirv::BuiltIn::SubgroupLocalInvocationId)]);
-        }
-        let fnty = b.type_function(void, []);
-        let f = b.begin_function(void, None, spirv::FunctionControl::NONE, fnty).unwrap();
-        b.entry_point(model, f, "main", []);
-        b.begin_block(None).unwrap();
-        let t = b.constant_true(bool_);
-        let sg = b.constant_bit32(u32t, spirv::Scope::Subgroup as u32);
-        match uses {
-            Uses::Ballot => {
-                b.group_non_uniform_ballot(v4u, None, sg, t).unwrap();
-            }
-            Uses::QuadOnly => {
-                let idx = b.constant_bit32(u32t, 1);
-                b.group_non_uniform_quad_broadcast(u32t, None, sg, idx, idx).unwrap();
-            }
-            Uses::Nothing | Uses::LaneIndex => {}
-        }
-        b.ret().unwrap();
-        b.end_function().unwrap();
-        rspirv::binary::Assemble::assemble(&b.module())
+    fn modes_of(r: Report) -> Modes {
+        modes(&Offer::from_report(r), &everything_float())
     }
 
-    fn graphics_and_compute() -> vk::ShaderStageFlags {
-        vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::GEOMETRY | vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::COMPUTE
+    const STAGES: [vk::ShaderStageFlags; 4] =
+        [vk::ShaderStageFlags::VERTEX, vk::ShaderStageFlags::GEOMETRY, vk::ShaderStageFlags::FRAGMENT, vk::ShaderStageFlags::COMPUTE];
+
+    /// The warnings of a compute program (`words`, a group of `threads` threads, wave32) translated in `frame`.
+    fn cs_warnings(words: &[u32], threads: u32, frame: SgFrame) -> Vec<String> {
+        use crate::gpu::native_pass::direct::store::compute::{native_spec, ComputeRegs};
+        let regs = ComputeRegs { rsrc1: 0, rsrc2: 0, num_thread: [threads, 1, 1] };
+        let spec = native_spec(&regs, false, Vec::new());
+        let code = rdna::decode_program(words).unwrap();
+        let plan = rdna::analysis::analyze(&code, 0, 0);
+        rdna::translate::translate_in_frame(&code, &plan, &spec, frame).unwrap().warnings
     }
 
-    const NAME: &str = "subgroup_size_not_offered_for_stage";
-
-    #[test]
-    fn a_device_that_offers_the_size_for_graphics_runs_every_stage_in_32_lanes_and_refuses_nothing() {
-        let mut r = second_report();
-        r.limits.required_subgroup_size_stages = graphics_and_compute();
-        let m = modes(&Offer::from_report(r), &second_float());
-        assert!(m.subgroup_default_not_32);
-        assert_eq!(m.subgroup32, graphics_and_compute());
-        for model in [spirv::ExecutionModel::Vertex, spirv::ExecutionModel::Geometry, spirv::ExecutionModel::Fragment, spirv::ExecutionModel::GLCompute] {
-            for u in [Uses::Ballot, Uses::LaneIndex, Uses::QuadOnly, Uses::Nothing] {
-                assert_eq!(subgroup_size_refusal_with(Some(&m), &staged(model, u)), None);
-            }
-        }
-        // A stage the device does not list a size for (here tessellation, not in the report) is refused by name.
-        assert_eq!(subgroup_size_refusal_with(Some(&m), &staged(spirv::ExecutionModel::TessellationControl, Uses::Ballot)), Some(NAME));
+    /// `v_or_b32 v1, v1, v1` with DPP row_shr 1 (a guest cross-lane form), then the end of the program.
+    fn dpp_program() -> Vec<u32> {
+        let mut p = crate::gpu::lane_probe::asm::vop2_dpp("v_or_b32", 1, 1, 1, 0x111, 0, 0, 0xF, 0xF);
+        p.push(0xBF81_0000);
+        p
     }
 
-    #[test]
-    fn a_device_that_offers_the_size_for_compute_only_refuses_the_graphics_modules_that_need_it() {
-        let m = modes(&Offer::from_report(second_report()), &second_float());
-        assert_eq!(m.subgroup32, vk::ShaderStageFlags::COMPUTE);
-        assert!(m.subgroup_default_not_32);
-        // Compute is given 32 (its pipeline requires it); a graphics stage with a cross-lane operation or a lane index is refused.
-        assert_eq!(subgroup_size_refusal_with(Some(&m), &staged(spirv::ExecutionModel::GLCompute, Uses::Ballot)), None);
-        assert_eq!(subgroup_size_refusal_with(Some(&m), &staged(spirv::ExecutionModel::Fragment, Uses::Ballot)), Some(NAME));
-        assert_eq!(subgroup_size_refusal_with(Some(&m), &staged(spirv::ExecutionModel::Vertex, Uses::Ballot)), Some(NAME));
-        assert_eq!(subgroup_size_refusal_with(Some(&m), &staged(spirv::ExecutionModel::Geometry, Uses::LaneIndex)), Some(NAME));
-        // No cross-lane operation (and a quad operation, which has no subgroup size in it): unchanged.
-        assert_eq!(subgroup_size_refusal_with(Some(&m), &staged(spirv::ExecutionModel::Fragment, Uses::Nothing)), None);
-        assert_eq!(subgroup_size_refusal_with(Some(&m), &staged(spirv::ExecutionModel::Fragment, Uses::QuadOnly)), None);
-        // A mesh stage (no size can be given there) is refused.
-        assert_eq!(subgroup_size_refusal_with(Some(&m), &staged(spirv::ExecutionModel::MeshEXT, Uses::Ballot)), Some(NAME));
-    }
-
-    #[test]
-    fn a_device_with_no_size_control_refuses_every_stage_that_needs_it() {
-        let mut r = second_report();
-        withhold(&mut r, &["subgroup_size_control".to_string()]);
-        let m = modes(&Offer::from_report(r), &second_float());
-        assert_eq!(m.subgroup32, vk::ShaderStageFlags::empty());
-        assert!(m.subgroup_default_not_32);
-        for model in [spirv::ExecutionModel::Vertex, spirv::ExecutionModel::Fragment, spirv::ExecutionModel::GLCompute] {
-            assert_eq!(subgroup_size_refusal_with(Some(&m), &staged(model, Uses::Ballot)), Some(NAME));
-            assert_eq!(subgroup_size_refusal_with(Some(&m), &staged(model, Uses::Nothing)), None);
-        }
-        // The nothing report (size 0) is not 32 either.
-        let none = modes(&Offer::from_report(Report::nothing()), &nothing_float());
-        assert_eq!(subgroup_size_refusal_with(Some(&none), &staged(spirv::ExecutionModel::Fragment, Uses::LaneIndex)), Some(NAME));
-    }
-
+    /// (a) The must-change-nothing case: a default of 32 (the owner's device, `everything`): every stage is `Exact32`, no field of the
+    /// frame is in the digest, which is the five-word digest it was before the fields existed.
     #[test]
     fn a_device_whose_default_is_32_changes_nothing() {
-        // The must-change-nothing case: default 32 (everything, the owner's device): no refusal for any stage, no scan, and the digest is
-        // the five-word digest it was before the field existed; no device: nothing is refused.
         for r in [Report::everything(), owner_report()] {
-            let m = modes(&Offer::from_report(r), &everything_float());
+            let m = modes_of(r);
             assert!(!m.subgroup_default_not_32);
-            for model in [spirv::ExecutionModel::Vertex, spirv::ExecutionModel::Fragment, spirv::ExecutionModel::GLCompute, spirv::ExecutionModel::MeshEXT] {
-                assert_eq!(subgroup_size_refusal_with(Some(&m), &staged(model, Uses::Ballot)), None);
+            assert_eq!(m.compute_lanes, 32);
+            for stage in STAGES {
+                assert_eq!(m.frame(stage), SgFrame::Exact32);
             }
             let mut h = 0xcbf2_9ce4_8422_2325u64;
             for w in [u32::from(m.max_reconv), m.nan_preserve, m.subgroup32.as_raw(), u32::from(m.compute_full32), m.float_controls] {
@@ -814,17 +766,333 @@ mod tests {
             }
             assert_eq!(m.digest_bits(), h);
         }
-        let m = modes(&Offer::from_report(second_report()), &second_float());
-        assert_eq!(subgroup_size_refusal_with(None, &staged(spirv::ExecutionModel::Fragment, Uses::Ballot)), None);
-        // Words that are not a module are not refused here (the driver refuses them).
-        assert_eq!(subgroup_size_refusal_with(Some(&m), &[1, 2, 3]), None);
+        // No device: Exact32 and the program's words are those of `translate`.
+        assert_eq!(frame_of(rdna::translate::Stage::Fragment), SgFrame::Exact32);
+        assert_eq!(Modes::NONE.frame(vk::ShaderStageFlags::VERTEX), SgFrame::Exact32);
         // Two devices that both require nothing but differ in the default never share a digest.
         let mut a = Report::everything();
         withhold(&mut a, &["subgroup_size_control".to_string(), "compute_full_subgroups".to_string()]);
         let mut b = a.clone();
         b.limits.subgroup_size = 64;
         b.limits.max_subgroup_size = 64;
-        assert_ne!(modes(&Offer::from_report(a), &everything_float()).digest(), modes(&Offer::from_report(b), &everything_float()).digest());
+        assert_ne!(modes_of(a).digest(), modes_of(b).digest());
+    }
+
+    /// (b) The second device (default 64, sizes 32 to 64, only compute can require one): compute keeps 32 required lanes and its frame
+    /// (`Exact32`); vertex and fragment are `Wide(64)` and a guest cross-lane form in them is not refused (no refusal by size).
+    #[test]
+    fn the_second_device_runs_graphics_as_a_window_of_64_lanes_and_compute_in_32() {
+        let m = modes_of(second_report());
+        assert_eq!((m.gfx_lanes, m.compute_lanes), (64, 32));
+        assert_eq!(m.subgroup32, vk::ShaderStageFlags::COMPUTE);
+        assert_eq!(m.frame(vk::ShaderStageFlags::COMPUTE), SgFrame::Exact32);
+        for stage in [vk::ShaderStageFlags::VERTEX, vk::ShaderStageFlags::GEOMETRY, vk::ShaderStageFlags::FRAGMENT] {
+            assert_eq!(m.frame(stage), SgFrame::Wide(64));
+        }
+        // A compute program with a DPP form: unchanged by the frame it is built in (`Exact32`), and not refused where it is `Wide(64)` (a
+        // group of 64 threads is whole subgroups of 64).
+        assert!(cs_warnings(&dpp_program(), 64, m.frame(vk::ShaderStageFlags::COMPUTE)).is_empty());
+        assert!(cs_warnings(&dpp_program(), 64, SgFrame::Wide(64)).is_empty());
+        // The digest holds the sizes: the same device with another default is another digest.
+        let mut r = second_report();
+        r.limits.subgroup_size = 128;
+        r.limits.max_subgroup_size = 128;
+        assert_ne!(modes_of(r).digest(), m.digest());
+    }
+
+    /// (c) No size control, default 64: graphics `Wide(64)`; compute can require nothing: no required lanes and the translation's
+    /// frame is the 32-lane one (the pipeline refuses a lane identity program by name, `lane_identity_device`).
+    #[test]
+    fn a_device_with_no_size_control_runs_graphics_wide_and_cannot_require_compute_lanes() {
+        let mut r = second_report();
+        withhold(&mut r, &["subgroup_size_control".to_string()]);
+        let m = modes_of(r);
+        assert!(m.subgroup_default_not_32);
+        assert_eq!((m.subgroup32, m.compute_full32, m.compute_lanes), (vk::ShaderStageFlags::empty(), false, 0));
+        for stage in [vk::ShaderStageFlags::VERTEX, vk::ShaderStageFlags::FRAGMENT] {
+            assert_eq!(m.frame(stage), SgFrame::Wide(64));
+        }
+        assert_eq!(m.frame(vk::ShaderStageFlags::COMPUTE), SgFrame::Exact32);
+        // The nothing report (size 0) is a size no subgroup has: refused by name where it matters.
+        let none = modes(&Offer::from_report(Report::nothing()), &nothing_float());
+        assert_eq!(none.frame(vk::ShaderStageFlags::FRAGMENT), SgFrame::Refused("subgroup_size_not_power_of_two"));
+    }
+
+    /// (d) A default of 16, no size control: the guest forms are refused by name at the form; a program with none is not refused.
+    #[test]
+    fn a_default_of_16_refuses_the_guest_forms_by_name_and_nothing_else() {
+        let m = modes_of(sized(16, 16, 16, vk::ShaderStageFlags::empty()));
+        let frame = m.frame(vk::ShaderStageFlags::FRAGMENT);
+        assert_eq!(frame, SgFrame::Refused("subgroup_below_guest_wave"));
+        let w = cs_warnings(&dpp_program(), 64, frame);
+        assert!(w.iter().any(|x| x.starts_with("subgroup_below_guest_wave: ") && x.contains("DPP")), "{w:?}");
+        // A module with no guest cross-lane form (only the end of the program) is not refused.
+        assert!(cs_warnings(&[0xBF81_0000], 64, frame).is_empty());
+    }
+
+    /// (e) A default of 256 (a ballot is four 32-bit words): `subgroup_over_ballot_width`.
+    #[test]
+    fn a_default_of_256_is_over_the_ballot_width() {
+        let m = modes_of(sized(256, 256, 256, vk::ShaderStageFlags::empty()));
+        assert_eq!(m.frame(vk::ShaderStageFlags::FRAGMENT), SgFrame::Refused("subgroup_over_ballot_width"));
+        let w = cs_warnings(&dpp_program(), 64, m.frame(vk::ShaderStageFlags::FRAGMENT));
+        assert!(w.iter().any(|x| x.starts_with("subgroup_over_ballot_width: ")), "{w:?}");
+        // 128 is the last size a ballot holds.
+        assert_eq!(modes_of(sized(128, 128, 128, vk::ShaderStageFlags::empty())).frame(vk::ShaderStageFlags::FRAGMENT), SgFrame::Wide(128));
+    }
+
+    /// (f) A default of 48 is not a power of two (Vulkan: it is one): a broken report is refused by name.
+    #[test]
+    fn a_default_of_48_is_not_a_power_of_two() {
+        let m = modes_of(sized(48, 48, 48, vk::ShaderStageFlags::empty()));
+        assert_eq!(m.frame(vk::ShaderStageFlags::VERTEX), SgFrame::Refused("subgroup_size_not_power_of_two"));
+    }
+
+    /// (g) A device whose only subgroup size is 128 and that lets compute require it: compute requires 128 lanes with full subgroups, a
+    /// group of 32 threads is not whole subgroups (a guest cross-lane form is refused), a group of 128 is.
+    #[test]
+    fn a_compute_stage_that_can_only_run_128_lanes_requires_them() {
+        let m = modes_of(sized(128, 128, 128, vk::ShaderStageFlags::COMPUTE));
+        assert!(!m.compute_full32 && m.subgroup32.is_empty());
+        assert_eq!(m.compute_lanes, 128);
+        assert_eq!(m.frame(vk::ShaderStageFlags::COMPUTE), SgFrame::Wide(128));
+        let w = cs_warnings(&dpp_program(), 32, m.frame(vk::ShaderStageFlags::COMPUTE));
+        assert!(w.iter().any(|x| x.starts_with("lane identity:") && x.contains("128-lane")), "{w:?}");
+        assert!(cs_warnings(&dpp_program(), 128, m.frame(vk::ShaderStageFlags::COMPUTE)).is_empty());
+        // Size control without computeFullSubgroups requires nothing.
+        let mut r = sized(128, 128, 128, vk::ShaderStageFlags::COMPUTE);
+        withhold(&mut r, &["compute_full_subgroups".to_string()]);
+        assert_eq!(modes_of(r).compute_lanes, 0);
+        // A device whose sizes run from 64 to 128 requires 64.
+        assert_eq!(modes_of(sized(64, 64, 128, vk::ShaderStageFlags::COMPUTE)).compute_lanes, 64);
+    }
+
+    // ---- the size reaches the translation (fsgwave64) ----
+
+    /// The wave64 `v_readlane_b32 s2, v1, 33` (a lane the 32-lane window does not hold) and the end of the program.
+    fn readlane33() -> Vec<u32> {
+        let mut p = crate::gpu::lane_probe::asm::vop3("v_readlane_b32_e64", 2, 257, 128 + 33, 0, 0);
+        p.push(0xBF81_0000);
+        p
+    }
+
+    /// Opcode counts of a SPIR-V module: (subgroup shuffles, control barriers).
+    fn shuffles_and_barriers(spirv: &[u32]) -> (usize, usize) {
+        let (mut i, mut sh, mut ba) = (5, 0, 0);
+        while i < spirv.len() {
+            match spirv[i] & 0xFFFF {
+                345 => sh += 1,
+                224 => ba += 1,
+                _ => {}
+            }
+            i += ((spirv[i] >> 16) as usize).max(1);
+        }
+        (sh, ba)
+    }
+
+    /// The translation `m` makes of the lane-33 read for `stage` (wave64, a group of whole subgroups, 64 threads at least, for compute): its (shuffles, barriers) and
+    /// warnings.
+    fn lane33(m: &Modes, stage: rdna::translate::Stage) -> ((usize, usize), Vec<String>) {
+        use crate::gpu::native_pass::direct::store::compute::{native_spec, ComputeRegs};
+        let mut spec = native_spec(&ComputeRegs { rsrc1: 0, rsrc2: 0, num_thread: [m.stage_lanes(vk::ShaderStageFlags::COMPUTE).max(64), 1, 1] }, true, Vec::new());
+        if stage != rdna::translate::Stage::Compute {
+            spec.stage = stage;
+            spec.lane_identity = false;
+            spec.barycentric = true;
+            spec.ps_input_addr = 0x2;
+        }
+        let code = rdna::decode_program(&readlane33()).unwrap();
+        let plan = rdna::analysis::analyze(&code, spec.user_sgprs, 0);
+        let out = m.translate(&code, &plan, &spec).unwrap();
+        (shuffles_and_barriers(&out.spirv), out.warnings)
+    }
+
+    /// The size every stage's translation is told, for made-up reports of every kind: the device's default where a stage has no required
+    /// size, 32 where the pipeline requires 32, the required size of compute, 0 where no size was reported.
+    #[test]
+    fn the_size_a_stage_is_translated_for_comes_from_what_the_device_offers() {
+        let none = vk::ShaderStageFlags::empty();
+        let gfx = [vk::ShaderStageFlags::VERTEX, vk::ShaderStageFlags::GEOMETRY, vk::ShaderStageFlags::FRAGMENT];
+        let c = vk::ShaderStageFlags::COMPUTE;
+        // Default 32: every stage is 32 lanes (the owner's report and one with everything on).
+        for r in [Report::everything(), owner_report()] {
+            let m = modes_of(r);
+            for stage in STAGES {
+                assert_eq!(m.stage_lanes(stage), 32, "{stage:?}");
+            }
+        }
+        // Default 32 and no size control at all: the default is still the size.
+        let mut r = Report::everything();
+        withhold(&mut r, &["subgroup_size_control".to_string(), "compute_full_subgroups".to_string()]);
+        let m = modes_of(r);
+        assert_eq!(m.compute_lanes, 0);
+        for stage in STAGES {
+            assert_eq!(m.stage_lanes(stage), 32, "{stage:?}");
+        }
+        // The second device (default 64; only compute can require a size, 32): graphics 64, compute 32.
+        let m = modes_of(second_report());
+        for stage in gfx {
+            assert_eq!(m.stage_lanes(stage), 64, "{stage:?}");
+        }
+        assert_eq!(m.stage_lanes(c), 32);
+        // No size control, default 64: every stage runs the default; compute has no required size and is told the default.
+        let mut r = second_report();
+        withhold(&mut r, &["subgroup_size_control".to_string()]);
+        let m = modes_of(r);
+        for stage in STAGES {
+            assert_eq!(m.stage_lanes(stage), 64, "{stage:?}");
+        }
+        // A required compute size is the size compute is told (64 of sizes 64 to 128, 128 of a device that has only 128).
+        assert_eq!(modes_of(sized(64, 64, 128, c)).stage_lanes(c), 64);
+        assert_eq!(modes_of(sized(64, 64, 128, c)).stage_lanes(vk::ShaderStageFlags::FRAGMENT), 64);
+        assert_eq!(modes_of(sized(128, 128, 128, c)).stage_lanes(c), 128);
+        // Sizes no wave fits in are still told as they are (the frame refuses them by name).
+        for n in [16u32, 48, 256] {
+            assert_eq!(modes_of(sized(n, n, n, none)).stage_lanes(vk::ShaderStageFlags::FRAGMENT), n);
+        }
+        // Not told: no device, and a report that gives no size.
+        for stage in STAGES {
+            assert_eq!(Modes::NONE.stage_lanes(stage), 0);
+        }
+        assert_eq!(modes(&Offer::from_report(Report::nothing()), &nothing_float()).stage_lanes(vk::ShaderStageFlags::FRAGMENT), 0);
+    }
+
+    /// The size is told only through fields the store key holds: two reports that tell a stage different sizes have different digests
+    /// (where the default is 32 the size of every stage is 32 and the digest is the five-word one it was).
+    #[test]
+    fn the_store_key_changes_only_where_the_told_size_changes_the_module() {
+        let all = |m: &Modes| STAGES.map(|s| m.stage_lanes(s));
+        let reports = [
+            Report::everything(),
+            owner_report(),
+            second_report(),
+            sized(64, 64, 128, vk::ShaderStageFlags::COMPUTE),
+            sized(128, 128, 128, vk::ShaderStageFlags::COMPUTE),
+            sized(16, 16, 16, vk::ShaderStageFlags::empty()),
+            sized(64, 64, 64, vk::ShaderStageFlags::empty()),
+        ];
+        let ms: Vec<Modes> = reports.into_iter().map(modes_of).collect();
+        for (i, a) in ms.iter().enumerate() {
+            for b in &ms[i + 1..] {
+                // Told sizes differ: the key differs.
+                if all(a) != all(b) {
+                    assert_ne!(a.digest(), b.digest(), "{:?} and {:?} are told different sizes", all(a), all(b));
+                }
+            }
+            // A default of 32 keeps the digest it had (no field of the size is folded), and tells 32 everywhere.
+            if !a.subgroup_default_not_32 {
+                assert_eq!(all(a), [32; 4]);
+            }
+        }
+        // The fields of the size beside the digest's own are not folded where the default is 32: two such modes that differ only in
+        // `gfx_lanes` (a report that gave no size) have one digest.
+        let m = modes_of(owner_report());
+        let mut other = m;
+        other.gfx_lanes = 0;
+        assert_eq!(m.digest(), other.digest());
+    }
+
+    /// The lane-33 read of a wave64 program, translated for the made-up reports: the exchange where the stage's subgroup is 32 lanes, one
+    /// shuffle in the window where it is 64 or 128, a named refusal where no wave fits, and the frame's own words where no size was told.
+    #[test]
+    fn the_size_reaches_the_translation_of_a_wave64_lane_read() {
+        use rdna::translate::Stage;
+        let c = vk::ShaderStageFlags::COMPUTE;
+        // A 32-lane report (default 32): compute takes the exchange (barriers, no shuffle, no warning); a pixel stage refuses by name.
+        let m32 = modes_of(owner_report());
+        let (counts, warn) = lane33(&m32, Stage::Compute);
+        assert!(warn.is_empty() && counts.0 == 0 && counts.1 > 0, "{counts:?} {warn:?}");
+        let (counts, warn) = lane33(&m32, Stage::Fragment);
+        assert!(warn.first().is_some_and(|w| w.starts_with("wave64_lane_read_unexchanged:")), "{warn:?}");
+        assert_eq!(counts.0, 1);
+        // The second device (default 64, compute requires 32): compute the exchange; a pixel stage one shuffle in its 64-lane window.
+        let m = modes_of(second_report());
+        assert!(lane33(&m, Stage::Compute).1.is_empty() && lane33(&m, Stage::Compute).0 .1 > 0 && lane33(&m, Stage::Compute).0 .0 == 0);
+        assert_eq!(lane33(&m, Stage::Fragment), ((1, 0), Vec::new()));
+        assert_eq!(lane33(&m, Stage::Vertex), ((1, 0), Vec::new()));
+        // 128 lanes in every stage (compute requires 128): one shuffle in the window, in compute too.
+        let m = modes_of(sized(128, 128, 128, c));
+        for stage in [Stage::Vertex, Stage::Fragment, Stage::Compute] {
+            assert_eq!(lane33(&m, stage), ((1, 0), Vec::new()), "{stage:?}");
+        }
+        // 64 lanes with no size control: graphics a window; compute (no required size, told the default) still takes the exchange in a
+        // uniform block.
+        let mut r = second_report();
+        withhold(&mut r, &["subgroup_size_control".to_string()]);
+        let m = modes_of(r);
+        assert_eq!(lane33(&m, Stage::Fragment), ((1, 0), Vec::new()));
+        let (counts, warn) = lane33(&m, Stage::Compute);
+        assert!(warn.is_empty() && counts.0 == 0 && counts.1 > 0, "{counts:?} {warn:?}");
+        // 16 lanes: refused once, by the frame's name, in graphics.
+        let m = modes_of(sized(16, 16, 16, vk::ShaderStageFlags::empty()));
+        let (_, warn) = lane33(&m, Stage::Fragment);
+        assert!(warn.len() == 1 && warn[0].starts_with("subgroup_below_guest_wave:"), "{warn:?}");
+        // No device: the translation not told (the earlier warning, word for word).
+        let (counts, warn) = lane33(&Modes::NONE, Stage::Fragment);
+        assert!(warn.iter().any(|w| w.contains("wave64 lane read within the 32-lane subgroup")), "{warn:?}");
+        assert_eq!(counts.0, 1);
+    }
+
+    /// Must change nothing: a wave32 program and a program with no cross-lane form translate to the same words with the size told or not,
+    /// on a default of 32 and on a report without size control.
+    #[test]
+    fn a_wave32_program_and_a_device_without_size_control_translate_as_before() {
+        use crate::gpu::native_pass::direct::store::compute::{native_spec, ComputeRegs};
+        let mut no_control = Report::everything();
+        withhold(&mut no_control, &["subgroup_size_control".to_string(), "compute_full_subgroups".to_string()]);
+        let programs = [readlane33(), dpp_program(), vec![0xBF81_0000]];
+        for r in [Report::everything(), owner_report(), no_control] {
+            let m = modes_of(r);
+            for words in &programs {
+                let code = rdna::decode_program(words).unwrap();
+                let plan = rdna::analysis::analyze(&code, 0, 0);
+                let spec = native_spec(&ComputeRegs { rsrc1: 0, rsrc2: 0, num_thread: [64, 1, 1] }, false, Vec::new());
+                let told = m.translate(&code, &plan, &spec).unwrap();
+                let before = rdna::translate::translate(&code, &plan, &spec).unwrap();
+                assert_eq!(told.spirv, before.spirv);
+                assert_eq!(told.warnings, before.warnings);
+            }
+        }
+    }
+
+    /// Every native store build and live decode site translates through `offer_modes::translate_stage`, so the size reaches the
+    /// translator at all of them: none calls the translator with a frame alone (`translate_in_frame`) or not told (`translate`) outside the
+    /// old core's own path and the tests.
+    #[test]
+    fn the_size_reaches_every_translate_site() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        // The three sites: the store build (`translate_code_unkept`, which every store tool, compute store and loader goes through), the
+        // live decode (`stagedecode`'s `translation`, every stage including compute) and the second form of a pixel program.
+        for (file, what) in [("gpu/shaders.rs", "store build"), ("gpu/native_frame/stagedecode.rs", "live decode"), ("gpu/native_frame/forms.rs", "second form")] {
+            let text = std::fs::read_to_string(src.join(file)).unwrap();
+            assert!(text.contains("offer_modes::translate_stage("), "{what} ({file}) does not translate through offer_modes::translate_stage");
+        }
+        // No file of the runtime calls the frame-only or not-told translation outside tests and the old core's path (`shaders.rs`, which
+        // keeps `translate::translate` for the old pipeline).
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for e in std::fs::read_dir(dir).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    walk(&p, out);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    out.push(p);
+                }
+            }
+        }
+        let mut files = Vec::new();
+        walk(&src, &mut files);
+        for f in files {
+            let text = std::fs::read_to_string(&f).unwrap();
+            // Production text only: what is before the file's test module.
+            let prod = text.split("#[cfg(test)]").next().unwrap();
+            let name = f.file_name().unwrap().to_string_lossy().to_string();
+            for call in ["translate::translate_in_frame(", "translate::translate_for_subgroup("] {
+                assert!(!prod.contains(call), "{name} calls {call} (the size is not passed)");
+            }
+            if name != "shaders.rs" {
+                assert!(!prod.contains("translate::translate(&"), "{name} calls translate::translate (the size is not passed)");
+            }
+        }
     }
 
     #[test]

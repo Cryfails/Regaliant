@@ -18,15 +18,20 @@
 //! reads any of the 64 lanes; outside it a read is by subgroup shuffle, and a subgroup of fewer than 64 invocations holds only the lanes it holds
 //! (Vulkan, SubgroupLocalInvocationId: "index of the invocation within the subgroup", in [0, SubgroupSize-1]; SubgroupSize is the device's
 //! `subgroupSize` or the required size). So the read is decided by the number of invocations the stage's subgroup has, as the device reports it
-//! (`translate_for_subgroup`; a made-up report in the tests): a subgroup of exactly 64 holds the wave, a subgroup of fewer than 64 cannot read
-//! lanes 32 to 63 and the read is refused by name (`wave64_lane_read_unexchanged`), one of more than 64 holds several windows
-//! (`wave64_lane_read_subgroup_over_64`: the window base is not made here). Not told (0): the translation every caller had before, the
-//! named warning `wave64 lane read within the 32-lane subgroup`, which the native store already treats as a refusal.
+//! (`translate_for_stage`, `offer_modes::Modes::stage_lanes`; a made-up report in the tests). The sizes the guest wave fits in (64 and 128
+//! lanes, `sgframe::SgFrame::Wide`) never reach this route: the frame holds the wave as a window of the subgroup and reads it by one shuffle
+//! (`T::wave_read`, `T::wave_read_first`), in any stage. What reaches it is a frame of `Exact32` or a refused one: a subgroup of exactly 32
+//! lanes cannot read lanes 32 to 63 and the read is refused by name (`wave64_lane_read_unexchanged`); a size no wave fits in (below 32, above
+//! 128, not a power of two) was already named by the frame at this form, and is not named a second time; a compute stage with no required size
+//! on a wider default (frame `Exact32`, 64 lanes or more told) is refused too (`wave64_lane_read_unexchanged` at 64,
+//! `wave64_lane_read_subgroup_over_64` above). Not told
+//! (0): the translation every caller had before, the named warning `wave64 lane read within the 32-lane subgroup`, which the native store
+//! already treats as a refusal.
 //!
 //! Cost: none per frame beyond what the instruction already costs. A constant lane (an inline constant 0 to 64) is reduced at
 //! translation time; a lane in an SGPR adds the one AND the translator already emitted, with a mask of 31 or 63 instead of 63.
 
-use super::{e, Stage, R, T};
+use super::{e, SgFrame, Stage, R, T};
 use crate::Inst;
 use rspirv::spirv::Word;
 
@@ -83,7 +88,8 @@ pub(super) const UNEXCHANGED: &str = "wave64_lane_read_unexchanged";
 /// The refusal of a wave64 lane read on a subgroup of more than 64 invocations (it holds several 64-lane windows; none is chosen here).
 pub(super) const OVER_64: &str = "wave64_lane_read_subgroup_over_64";
 
-/// The route of a lane read that the workgroup exchange does not take. `lanes` is the stage's subgroup size (0: not told).
+/// The route of a lane read that the workgroup exchange does not take. `lanes` is the stage's subgroup size (0: not told). The sizes 64 and
+/// 128 are held by the frame's window (`T::wave_read`) before this is asked; the arms for them stay so the function is total.
 /// Wave32 and subgroup waves (`sg_waves`) are as they were. A wave64 program in a 64-lane subgroup of a graphics stage reads by shuffle
 /// (the wave is the subgroup); compute has no proof here that the guest lane is the subgroup's lane (its identity is built on 32 lanes),
 /// so a compute read the exchange cannot take is refused.
@@ -117,14 +123,20 @@ pub(super) fn first_lane_warning(lanes: u32, pc: u32) -> String {
 pub(super) fn unexchanged_read(tr: &mut T, ins: &Inst, v: Word, lane: Word) -> R<Word> {
     let u = tr.t.u32;
     let route = lane_read(tr.spec.wave64, tr.sg_waves, tr.spec.stage == Stage::Compute, tr.subgroup_lanes);
+    // A frame the size refuses was named by `frame_site` at this form (`wave_read`): not named a second time.
+    let named = matches!(tr.frame, SgFrame::Refused(_));
     let mask = match route {
         LaneRead::Subgroup { mask } => mask,
         LaneRead::Within32 => {
-            tr.warn(format!("{:#x}: wave64 lane read within the 32-lane subgroup", ins.pc));
+            if !named {
+                tr.warn(format!("{:#x}: wave64 lane read within the 32-lane subgroup", ins.pc));
+            }
             31
         }
         LaneRead::Refused(name) => {
-            tr.warn(format!("{name}: {:#x}: a wave64 lane read outside the workgroup exchange on a {}-lane subgroup", ins.pc, tr.subgroup_lanes));
+            if !named {
+                tr.warn(format!("{name}: {:#x}: a wave64 lane read outside the workgroup exchange on a {}-lane subgroup", ins.pc, tr.subgroup_lanes));
+            }
             31
         }
     };
@@ -379,18 +391,28 @@ mod tests {
             assert!(named(&warn, "wave64_lane_read_unexchanged"), "operand {rl}: {warn:?}");
             assert!(!warn.iter().any(|m| m.contains("within the 32-lane subgroup")));
             assert_eq!(count_op(&spirv, SHUFFLE), 1);
-            // Any report below 64 lanes is the same refusal (16 and 48 are no sizes a device reports; both are refused, not guessed).
-            for lanes in [1u32, 16, 31, 48, 63] {
-                assert!(named(&rl_module(rl, true, Stage::Fragment, Some(lanes)).1, "wave64_lane_read_unexchanged"), "{lanes} lanes");
+            // A size no guest wave fits in is refused by the frame, once, by its name (`sgframe`); the lane read keeps its one shuffle.
+            for (lanes, name) in [(1u32, "subgroup_below_guest_wave"), (16, "subgroup_below_guest_wave"), (31, "subgroup_size_not_power_of_two"), (48, "subgroup_size_not_power_of_two"), (63, "subgroup_size_not_power_of_two")] {
+                let (spirv, warn) = rl_module(rl, true, Stage::Fragment, Some(lanes));
+                assert!(named(&warn, name), "{lanes} lanes: {warn:?}");
+                assert_eq!(warn.len(), 1, "{lanes} lanes: named once: {warn:?}");
+                assert_eq!(count_op(&spirv, SHUFFLE), 1);
             }
-            // A 64-lane report keeps the subgroup path: one shuffle, no warning, the lane masked with 63 (not 31).
+            // A 64-lane report: the wave is the subgroup, one shuffle of the lane masked with 63 (not 31), no warning, no barrier.
             let (spirv, warn) = rl_module(rl, true, Stage::Fragment, Some(64));
             assert!(warn.is_empty(), "operand {rl}: {warn:?}");
             assert_eq!(count_op(&spirv, SHUFFLE), 1);
             assert_eq!(count_op(&spirv, BARRIER), 0);
             assert!(has_const(&spirv, 63) && !has_const(&spirv, 31), "operand {rl}");
-            // More than 64 lanes is refused by name.
-            assert!(named(&rl_module(rl, true, Stage::Fragment, Some(128)).1, "wave64_lane_read_subgroup_over_64"));
+            // A 128-lane report holds the wave as a window of 64 lanes (`sgframe`): one shuffle too, the lane taken in the window of the
+            // invocation (the window base mask !63 is in the module), no refusal.
+            let (spirv, warn) = rl_module(rl, true, Stage::Fragment, Some(128));
+            assert!(warn.is_empty(), "operand {rl}: {warn:?}");
+            assert_eq!(count_op(&spirv, SHUFFLE), 1);
+            assert_eq!(count_op(&spirv, BARRIER), 0);
+            assert!(has_const(&spirv, !63u32), "operand {rl}");
+            // More lanes than a ballot holds are refused by the frame's name.
+            assert!(named(&rl_module(rl, true, Stage::Fragment, Some(256)).1, "subgroup_over_ballot_width"));
             // Not told: the translation and the warning every caller had before.
             let (before, warn) = rl_module(rl, true, Stage::Fragment, None);
             assert!(warn.iter().any(|m| m.contains("wave64 lane read within the 32-lane subgroup")), "{warn:?}");
@@ -401,27 +423,52 @@ mod tests {
     }
 
     #[test]
-    fn a_wave64_compute_lane_read_in_a_uniform_block_takes_the_exchange_on_every_report() {
+    fn a_wave64_compute_lane_read_in_a_uniform_block_takes_the_exchange_where_the_subgroup_is_32_or_not_told() {
         let (before, warn) = rl_module(128 + 33, true, Stage::Compute, None);
         assert!(warn.is_empty(), "{warn:?}");
         assert!(count_op(&before, BARRIER) > 0 && count_op(&before, SHUFFLE) == 0, "the exchange: workgroup barriers, no lane shuffle");
         assert!(has_const(&before, 33));
-        for lanes in [0u32, 1, 16, 32, 63, 64, 128] {
+        // A lane-33 read on a made-up 32-lane report goes through the exchange (a 32-lane subgroup does not hold lane 33): the module is
+        // the one of a translation not told the size, the report changes nothing.
+        for lanes in [0u32, 32] {
             for rl in [128 + 33, 4] {
-                // The report changes nothing: the exchange reads any of the 64 lanes by shared memory.
                 assert_eq!(rl_module(rl, true, Stage::Compute, Some(lanes)), rl_module(rl, true, Stage::Compute, None), "{lanes} lanes, operand {rl}");
+            }
+        }
+        // A size that is a frame refusal is named by it, once; the exchange is still the read.
+        for (lanes, name) in [(1u32, "subgroup_below_guest_wave"), (16, "subgroup_below_guest_wave"), (48, "subgroup_size_not_power_of_two"), (256, "subgroup_over_ballot_width")] {
+            let (spirv, warn) = rl_module(128 + 33, true, Stage::Compute, Some(lanes));
+            assert!(named(&warn, name) && warn.len() == 1, "{lanes} lanes: {warn:?}");
+            assert!(count_op(&spirv, BARRIER) > 0, "{lanes} lanes");
+        }
+        // 64 and 128 lanes hold the wave as a window (`sgframe`): one shuffle in the window, no barrier, no warning.
+        for lanes in [64u32, 128] {
+            for rl in [128 + 33, 4] {
+                let (spirv, warn) = rl_module(rl, true, Stage::Compute, Some(lanes));
+                assert!(warn.is_empty(), "{lanes} lanes, operand {rl}: {warn:?}");
+                assert_eq!((count_op(&spirv, SHUFFLE), count_op(&spirv, BARRIER)), (1, 0), "{lanes} lanes, operand {rl}");
             }
         }
     }
 
     #[test]
-    fn a_wave32_lane_read_does_not_change_with_the_subgroup_size() {
+    fn a_wave32_lane_read_does_not_change_where_the_subgroup_is_32_or_not_told() {
         for stage in [Stage::Fragment, Stage::Compute] {
             for rl in [128 + 3, 128 + 33, 4] {
                 let before = rl_module(rl, false, stage, None);
                 assert!(before.1.is_empty(), "{:?}", before.1);
-                for lanes in [0u32, 16, 32, 64, 128] {
+                // Must change nothing: 0 (not told) and 32 lanes are today's module word for word.
+                for lanes in [0u32, 32] {
                     assert_eq!(rl_module(rl, false, stage, Some(lanes)), before, "stage {stage:?}, {lanes} lanes, operand {rl}");
+                }
+                // A wide subgroup reads inside the window of the invocation (one shuffle, base mask in the module); a size no wave fits in
+                // is named once and keeps the shuffle.
+                for lanes in [64u32, 128] {
+                    let (spirv, warn) = rl_module(rl, false, stage, Some(lanes));
+                    assert!(warn.is_empty() && count_op(&spirv, SHUFFLE) == 1 && has_const(&spirv, !31u32), "{stage:?} {lanes} lanes: {warn:?}");
+                }
+                for (lanes, name) in [(16u32, "subgroup_below_guest_wave"), (256, "subgroup_over_ballot_width")] {
+                    assert!(named(&rl_module(rl, false, stage, Some(lanes)).1, name), "{stage:?} {lanes} lanes");
                 }
             }
         }
@@ -439,10 +486,20 @@ mod tests {
             translate_for_subgroup(&code, &plan, &spec, lanes).unwrap().warnings
         };
         assert!(warnings(true, 0).first().is_some_and(|m| m.contains("wave64 first-lane read within the 32-lane subgroup")), "{:?}", warnings(true, 0));
-        for lanes in [16u32, 32, 64, 128] {
-            assert!(named(&warnings(true, lanes), "wave64_lane_read_unexchanged"), "{lanes} lanes: {:?}", warnings(true, lanes));
+        // A 32-lane report cannot hold the wave: refused by name.
+        assert!(named(&warnings(true, 32), "wave64_lane_read_unexchanged"), "{:?}", warnings(true, 32));
+        // A size no wave fits in is named once, by its frame.
+        for (lanes, name) in [(16u32, "subgroup_below_guest_wave"), (48, "subgroup_size_not_power_of_two"), (256, "subgroup_over_ballot_width")] {
+            let w = warnings(true, lanes);
+            assert!(named(&w, name) && w.len() == 1, "{lanes} lanes: {w:?}");
         }
-        // Wave32: no warning on any report.
-        assert!(warnings(false, 32).is_empty() && warnings(false, 0).is_empty());
+        // 64 and 128 lanes hold the wave as a window: the first active lane of the window's ballot words, no warning.
+        for lanes in [64u32, 128] {
+            assert!(warnings(true, lanes).is_empty(), "{lanes} lanes: {:?}", warnings(true, lanes));
+        }
+        // Wave32: no warning on any size a wave fits in.
+        for lanes in [0u32, 32, 64, 128] {
+            assert!(warnings(false, lanes).is_empty(), "{lanes} lanes");
+        }
     }
 }

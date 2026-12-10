@@ -628,8 +628,9 @@ fn label_forms() -> Vec<(&'static str, Vec<u32>, (u64, u64))> {
         // register is one of the file's windows. One dword: with the source incrementing (`saic` 0) more than one dword is refused by `refuse_form`.
         ("dma_data register source, constant destination", dma(0, REG_SRC, d, 4 | DAIC | SAS), (d, 4)),
     ];
-    // COPY_DATA of every source the executor runs (register 0, memory 1 and 2, immediate 5, the clock 9), 32 and 64 bits, to memory 1, 2, 5.
-    for (name, src, src_v) in [("register", 0u32, REG_SRC), ("memory 1", 1, SRC), ("memory 2", 2, SRC), ("immediate", 5, 0x77), ("clock", 9, 0)] {
+    // COPY_DATA of every source the executor writes on the CPU (register 0, memory 1 and 2, immediate 5), 32 and 64 bits, to memory 1, 2, 5.
+    // (The clock, source 9, is not a CPU write: the word is the device's timestamp, written at completion or not at all, `gamestamp`.)
+    for (name, src, src_v) in [("register", 0u32, REG_SRC), ("memory 1", 1, SRC), ("memory 2", 2, SRC), ("immediate", 5, 0x77)] {
         for (wide, bytes) in [(false, 4u64), (true, 8)] {
             for dst in [1u32, 2, 5] {
                 let n: &'static str = Box::leak(format!("copy_data {name} -> destination {dst}, {} bits", bytes * 8).into_boxed_str());
@@ -637,8 +638,8 @@ fn label_forms() -> Vec<(&'static str, Vec<u32>, (u64, u64))> {
             }
         }
     }
-    // RELEASE_MEM: the 32-bit label, the 64-bit label, and the GPU clock (data select 3; select 4, the system clock, writes nothing).
-    for (sel, bytes) in [(1u32, 4u64), (2, 8), (3, 8)] {
+    // RELEASE_MEM: the 32-bit label and the 64-bit label (data select 3, the GPU clock, is the device's timestamp, and select 4 writes nothing).
+    for (sel, bytes) in [(1u32, 4u64), (2, 8)] {
         let n: &'static str = Box::leak(format!("release_mem data select {sel}").into_boxed_str());
         v.push((n, release_mem(sel, d, 0xCAFE_F00D), (d, bytes)));
     }
@@ -698,7 +699,6 @@ fn each_label_form_a_queue_writes_is_an_event_over_a_held_copy_and_none_elsewher
         ("write_data 64-bit pair", write_data(5, false, DST, &[7, 8]), (DST, 8)),
         ("release_mem 32-bit label", release_mem(1, DST, 5), (DST, 4)),
         ("release_mem 64-bit label", release_mem(2, DST, 5), (DST, 8)),
-        ("release_mem clock, select 3", release_mem(3, DST, 0), (DST, 8)),
     ];
     for pend in [false, true] {
         for (name, packet, (a, bytes)) in &forms {
@@ -764,6 +764,13 @@ fn a_label_form_that_writes_no_guest_memory_tells_nothing() {
     // The system clock (data select 4: no source separates its value), an event_index the reader does not carry out (PAL: 5 end_of_pipe and 6
     // shader_done are; 0 and 7 have no layout here), and a DMA_DATA GDS source (`src_sel` 1, no `sas`: no value) write nothing.
     rig.run(&release_mem(4, DST, 1));
+    // The GPU clock (RELEASE_MEM data select 3, COPY_DATA source 9) on a host with no live queue to measure it: the device's timestamp is not
+    // available (`gamestamp_not_measured`), nothing is written, and so nothing is told (the written stamp of a live queue is a label told at its
+    // write, `Effect::Stamp` in the spine).
+    rig.run(&release_mem(3, DST, 1));
+    for (wide, dst) in [(false, 1u32), (true, 2), (false, 5)] {
+        rig.run(&copy_data(9, dst, wide, 0, DST));
+    }
     rig.run(&release_mem_at(0, 1, DST, 1));
     rig.run(&release_mem_at(7, 2, DST, 1));
     rig.run(&dma(1 << 29, REG_SRC, DST, 16 | DAIC));
@@ -985,6 +992,40 @@ fn live_host_labels_are_events_over_a_held_copy_and_a_fill_of_one_dword_is_a_lab
     assert_eq!(t.reuse(id, RO), Verdict::Rebuild(Cause::Event));
     assert_eq!(&mem[off + 0x120..off + 0x124], &7u32.to_ne_bytes(), "written before it is told");
     assert_eq!(t.label_counts(), (1, 1));
+}
+
+#[test]
+fn a_held_copy_restamped_at_a_flip_stops_holding_the_prune_back_and_a_label_after_it_still_names_it() {
+    use super::super::streamnote::Cursor;
+    let t = table();
+    let host = LiveHost::with_table(t);
+    let mut c = Cursor::over(t);
+    let b = 0x7900_0000_0000u64;
+    let ranges = [(b + 0x100, 0x400u64)];
+    t.map_changed(0x10_0000, 0x10_1000);
+    c.hold();
+    c.born_now(b);
+    let stamp = c.born_of(b);
+    assert!(stamp > 0);
+    assert!(!c.hold_copy(b, &ranges));
+    t.map_changed(0x20_0000, 0x20_1000);
+    t.map_changed(0x30_0000, 0x30_1000);
+    let now = c.now();
+    assert!(now > stamp);
+    // The table's own copy holds the prune at its stamp, whatever the store's flip says it holds.
+    assert_eq!(c.publish(Some(now), 0).through, stamp);
+    // Judged at the flip and unnamed: re-stamped, so the prune goes through `now` (every interval at or below it).
+    c.restamp(b, now);
+    assert_eq!(c.born_of(b), now);
+    assert_eq!(c.publish(Some(now), 0).through, now);
+    // Must still name it: a label write over it after the re-stamp is an event past the new stamp.
+    assert!(!c.changed_since(&ranges, now));
+    host.note_cpu_label(b + 0x200, 4);
+    assert!(c.changed_since(&ranges, now));
+    // Must change nothing: a copy with stamp 0 (no use saw it made) and a base with no held copy keep their stamps.
+    let mut d = Cursor::over(t);
+    d.restamp(b, now);
+    assert_eq!(d.born_of(b), 0);
 }
 
 #[test]

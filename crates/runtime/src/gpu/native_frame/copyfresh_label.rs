@@ -132,6 +132,16 @@ impl Freshness {
         }
     }
 
+    /// The held copy `id` was judged at a flip and no event named its ranges since its stamp: its stamp is `now` from here (the store's own
+    /// `Cursor::restamp`), so the table's prune (`mapchange.rs`) is not held back by a copy the store has already judged. A copy with stamp 0
+    /// (no use saw it made) keeps it. Cost: one lock and one hash lookup per held copy, only under pressure (the flip's re-stamp pass).
+    pub fn restamp_copy(&self, id: CopyId, now: u64) {
+        let mut g = self.lock();
+        if let Some(c) = g.copies.get_mut(&id.0).filter(|c| c.stamp != 0 && c.stamp < now) {
+            c.stamp = now;
+        }
+    }
+
     /// Records a held copy of `ranges` made after `stamp` was taken (the stamp is taken BEFORE the first read of guest memory) and
     /// holds its granules, so later label writes over it are events. `gap` is true when a label write the table skipped since the
     /// stamp may have touched `ranges`: the copy is stale and the caller rebuilds it (never reuses it).

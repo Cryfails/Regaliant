@@ -33,6 +33,10 @@ impl Cursor {
     pub fn restamp(&mut self, base: u64, now: u64) {
         if let Some(s) = self.born.get_mut(&base).filter(|s| **s != 0 && **s < now) {
             *s = now;
+            // The copy the table holds for the label-class writes (`hold_copy`) carries the same stamp, or it would hold the prune back.
+            if let Some(h) = self.held.get_mut().get(&base) {
+                self.table.restamp_copy(h.id, now);
+            }
         }
     }
 
@@ -52,6 +56,10 @@ impl Cursor {
 
 impl Drop for Cursor {
     fn drop(&mut self) {
+        // The copies registered as held for the label-class writes (`hold_copy`) are released, then the store's own registration as a holder.
+        for (_, h) in self.held.get_mut().drain() {
+            self.table.release(h.id);
+        }
         if let Some(id) = self.hold.take() {
             self.table.unhold(id);
         }

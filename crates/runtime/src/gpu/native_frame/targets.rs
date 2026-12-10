@@ -1887,16 +1887,20 @@ mod tests {
         for n in 0..8u32 {
             let attrib = 0x28C74 + 0x3C * n;
             let info = 0x28C70 + 0x3C * n;
-            // Each sample count and each fragment count above one.
+            // Each sample count and each fragment count above one, on a one-sample draw: a count that differs from the other field is EQAA
+            // (`msaa::slot_samples`), and equal counts that are not the rasterizer's are `msaa_target_samples_differ`.
             for v in 1..8u32 {
                 let mut r = all_targets();
                 or_bits(&mut r, attrib, v << 12);
-                assert_eq!(decode(&r, all_sel(&r)), Err(refusal::MSAA_UNSUPPORTED), "slot {n} NUM_SAMPLES {v}");
+                assert_eq!(decode(&r, all_sel(&r)), Err(refusal::TARGET_EQAA_UNMODELED), "slot {n} NUM_SAMPLES {v}");
             }
             for v in 1..4u32 {
                 let mut r = all_targets();
                 or_bits(&mut r, attrib, v << 15);
-                assert_eq!(decode(&r, all_sel(&r)), Err(refusal::MSAA_UNSUPPORTED), "slot {n} NUM_FRAGMENTS {v}");
+                assert_eq!(decode(&r, all_sel(&r)), Err(refusal::TARGET_EQAA_UNMODELED), "slot {n} NUM_FRAGMENTS {v}");
+                let mut r = all_targets();
+                or_bits(&mut r, attrib, (v << 12) | (v << 15));
+                assert_eq!(decode(&r, all_sel(&r)), Err(crate::gpu::native_frame::msaa::refusal::TARGET_SAMPLES_DIFFER), "slot {n} NUM_SAMPLES and NUM_FRAGMENTS {v}");
             }
             // The fast-clear and compression flags, the CMASK and FMASK bases and their high bytes (any non-zero value of a byte).
             for (what, a, bits) in [
@@ -1928,12 +1932,14 @@ mod tests {
         for v in 1..4u32 {
             let mut r = all_targets();
             set(&mut r, 0x28040, 3 | (v << 2));
-            assert_eq!(decode(&r, all_sel(&r)), Err(refusal::MSAA_UNSUPPORTED), "DB_Z_INFO NUM_SAMPLES {v}");
+            assert_eq!(decode(&r, all_sel(&r)), Err(crate::gpu::native_frame::msaa::refusal::TARGET_SAMPLES_DIFFER), "DB_Z_INFO NUM_SAMPLES {v}");
         }
         for v in 1..8u32 {
             let mut r = all_targets();
             set(&mut r, 0x28BE0, v);
-            assert_eq!(decode(&r, all_sel(&r)), Err(refusal::MSAA_UNSUPPORTED), "PA_SC_AA_CONFIG MSAA_NUM_SAMPLES {v}");
+            // 2 to 16 samples is a multisampled rasterizer over the one-sample slots of the draw (`msaa::slot_samples`); 32 and more is none.
+            let want = if v <= 4 { crate::gpu::native_frame::msaa::refusal::TARGET_SAMPLES_DIFFER } else { refusal::MSAA_UNSUPPORTED };
+            assert_eq!(decode(&r, all_sel(&r)), Err(want), "PA_SC_AA_CONFIG MSAA_NUM_SAMPLES {v}");
         }
     }
 

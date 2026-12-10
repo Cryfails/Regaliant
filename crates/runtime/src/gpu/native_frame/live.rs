@@ -2701,6 +2701,11 @@ impl ImageStore for LockedImages {
         self.shared.lock_images().0.note_float_module(handle)
     }
 
+    /// The next depth target bound is rendered under sample locations (`msaa::locations_to_set`): the locked store's flag, taken by its `depth_target`.
+    fn depth_locations(&mut self) {
+        self.shared.lock_images().0.depth_locations()
+    }
+
     fn log_read(&self, base: u64, line: &dyn Fn() -> String) {
         self.shared.lock_images().0.log_read(base, line)
     }
@@ -5998,6 +6003,9 @@ mod tests {
         fn note_float_module(&mut self, handle: u64) {
             self.log.lock().push(format!("float_module {handle:#x}"));
         }
+        fn depth_locations(&mut self) {
+            self.log.lock().push("depth_locations".to_string());
+        }
         fn log_read(&self, base: u64, line: &dyn Fn() -> String) {
             self.log.lock().push(format!("log_read {base:#x} {}", line()));
         }
@@ -6016,6 +6024,14 @@ mod tests {
         log.lock().clear();
         let locked = LockedImages::new(r.queue.shared.clone(), 0);
         (locked, log, r)
+    }
+
+    /// The depth-locations request of a multisampled draw reaches the locked store (`ImageStore::depth_locations`, which the default drops).
+    #[test]
+    fn live_locked_images_forward_the_depth_locations_request() {
+        let (mut locked, log, _rig) = rec_locked(None);
+        locked.depth_locations();
+        assert_eq!(log.lock().clone(), ["depth_locations"]);
     }
 
     /// The method names of the `ImageStore` trait (every `fn` at the trait's own indent) and of `impl ImageStore for LockedImages`.

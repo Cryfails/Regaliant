@@ -245,14 +245,6 @@ impl Cursor {
     }
 }
 
-impl Drop for Cursor {
-    fn drop(&mut self) {
-        for (_, h) in self.held.get_mut().drain() {
-            self.table.release(h.id);
-        }
-    }
-}
-
 /// `ranges` sorted by start with overlapping and touching ranges joined (what `ImageStore::retire_ranges` is given).
 fn joined(ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     super::live::merged(ranges)

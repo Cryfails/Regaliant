@@ -29,7 +29,7 @@ fn full() -> SparseOffer {
 }
 
 fn ask(volume: bool) -> Ask {
-    Ask { format: vk::Format::R8G8B8A8_UNORM, usage: vk::ImageUsageFlags::SAMPLED, flags: make::sparse_flags(vk::ImageCreateFlags::empty()), volume, width: 128, height: 128, layers: 4, levels: 8 }
+    Ask { format: vk::Format::R8G8B8A8_UNORM, usage: vk::ImageUsageFlags::SAMPLED, flags: make::sparse_flags(vk::ImageCreateFlags::empty()), volume, width: 128, height: 128, depth: if volume { 32 } else { 1 }, layers: 4, levels: 8 }
 }
 
 /// The route an image takes: the creation rule (`make::verdict`) and the route its fallback name gives (`dense::route_of`), as `build` composes them.
@@ -58,7 +58,7 @@ fn sparse_without_strict_residency_makes_the_image_dense_under_prt_device_not_st
     assert_eq!((v, r), (Verdict::Dense("prt_device_not_strict"), Route::Dense("prt_device_not_strict")));
 }
 
-/// Full sparse: the 2D image is sparse (route B); a volume's layout (`thick`) is dense under `prt_bind_granularity`; no binder attached is dense under
+/// Full sparse: the 2D image is sparse (route B); a layout that names no bytes for its levels is dense under `prt_bind_granularity` (a volume's thick layout names its volume and forms units: `sparse_volume`); no binder attached is dense under
 /// `prt_sparse_unsupported`; a device that refuses the format sends it dense by name. Must change nothing: an image with no non-resident byte is plain on
 /// every device and every attach state, with no name.
 #[test]

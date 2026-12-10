@@ -535,7 +535,7 @@ mod tests {
     const SLOT: u64 = 0x1_0000;
 
     fn unit(layer: u32) -> Part {
-        Part::Unit(Unit { layer, level: 0, block: None })
+        Part::Unit(Unit { layer, level: 0, block: None, slab: 0 })
     }
 
     /// An image of `n` slots, one unit per slot at `base + layer * SLOT`: a slot is non-resident when wholly inside a span, resident when wholly outside

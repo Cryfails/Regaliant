@@ -121,12 +121,14 @@ impl FormatSparse {
 }
 
 /// One residency unit below the mip tail: level `level` of array layer `layer`, whole (`block` None: the level is one unit), or one sparse image
-/// block of it at block coordinates (x, y) (`block` Some: per-block residency).
+/// block of it at block coordinates (x, y) (`block` Some: per-block residency). `slab` is the block's coordinate along the depth of a 3D image (the
+/// z block, `imageGranularity.depth` slices each); it is 0 for every unit of a 2D image and for a whole-level unit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Unit {
     pub layer: u32,
     pub level: u32,
     pub block: Option<(u32, u32)>,
+    pub slab: u32,
 }
 
 /// The mip tail of array layer `layer` (all levels from `imageMipTailFirstLod`): one unit, bound through the opaque memory bind. With
@@ -257,7 +259,7 @@ mod tests {
     fn a_bind_list_holds_binds_and_unbinds_in_order_and_the_binder_hands_back_values() {
         let mut l = BindList::default();
         assert!(l.is_empty());
-        let u = Part::Unit(Unit { layer: 2, level: 1, block: Some((3, 4)) });
+        let u = Part::Unit(Unit { layer: 2, level: 1, block: Some((3, 4)), slab: 0 });
         let t = Part::Tail(Tail { layer: 2 });
         l.bind(u, PageRef { chunk: 0, offset: 0x1_0000 });
         l.unbind(t);
@@ -271,11 +273,12 @@ mod tests {
 
     #[test]
     fn the_value_types_order_and_compare_by_field() {
-        assert!(Unit { layer: 0, level: 5, block: None } < Unit { layer: 1, level: 0, block: None });
-        assert!(Unit { layer: 0, level: 0, block: None } < Unit { layer: 0, level: 0, block: Some((0, 0)) });
+        assert!(Unit { layer: 0, level: 5, block: None, slab: 0 } < Unit { layer: 1, level: 0, block: None, slab: 0 });
+        assert!(Unit { layer: 0, level: 0, block: None, slab: 0 } < Unit { layer: 0, level: 0, block: Some((0, 0)), slab: 0 });
         assert_ne!(Residency::Resident, Residency::NonResident);
         assert_eq!(MapEvent { map_gen: 3, start: 0x1000, end: 0x2000 }, MapEvent { map_gen: 3, start: 0x1000, end: 0x2000 });
-        assert_ne!(Part::Tail(Tail { layer: 0 }), Part::Unit(Unit { layer: 0, level: 0, block: None }));
+        assert_ne!(Part::Tail(Tail { layer: 0 }), Part::Unit(Unit { layer: 0, level: 0, block: None, slab: 0 }));
+        assert!(Unit { layer: 0, level: 0, block: Some((9, 9)), slab: 0 } < Unit { layer: 0, level: 0, block: Some((9, 9)), slab: 1 }, "the z block orders last");
     }
 
     /// The ten names are the census names of DRAFT-B, exactly.

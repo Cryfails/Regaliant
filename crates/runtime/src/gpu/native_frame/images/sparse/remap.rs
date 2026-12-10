@@ -78,7 +78,7 @@ impl NativeImages {
             for (layer, (a, b)) in per_layer {
                 let (mut lo, mut hi) = (u64::MAX, 0u64);
                 for l in a..=b {
-                    if let Some((off, len)) = layout.level_bytes(l) {
+                    if let Some((off, len)) = units::level_range(&layout, l) {
                         lo = lo.min(off);
                         hi = hi.max(off + len);
                     }

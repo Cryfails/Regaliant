@@ -101,10 +101,10 @@ impl NativeImages {
             return Made::Plain;
         }
         // From here the image has bytes the game has not mapped: sparse, or a named dense route.
-        let ask = Ask { format: p.format, usage: ci.usage, flags: make::sparse_flags(ci.flags), volume: p.volume, width: p.width, height: p.height, layers: p.layers, levels: p.levels };
+        let ask = Ask { format: p.format, usage: ci.usage, flags: make::sparse_flags(ci.flags), volume: p.volume, width: p.width, height: p.height, depth: p.depth, layers: p.layers, levels: p.levels };
         let offer = super::dense::device_offer();
         let attached = self.sparse.attached();
-        match make::verdict(true, attached, layout.thick.is_some(), &offer, &ask, &mut self.sparse.probe()) {
+        match make::verdict(true, attached, !units::forms_units(layout), &offer, &ask, &mut self.sparse.probe()) {
             make::Verdict::Sparse => {}
             make::Verdict::Dense(n) => return self.sparse_dense(n),
             make::Verdict::Plain => return Made::Plain,

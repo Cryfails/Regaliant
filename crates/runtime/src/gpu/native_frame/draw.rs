@@ -2531,25 +2531,33 @@ fn bind_texture(
             return Err(super::images::name::SURFACE_GROWN_IN_FETCH);
         }
     }
-    // `--run-all` stand-in `target_read_copy`: a read of a surface the draw renders into samples a copy of it.
-    let into_target = g.colors.iter().flatten().any(|a| a.image == s.image) || (g.depth.iter().any(|a| a.image == s.image) && sampled_plane_written(s.aspect, facts));
-    if into_target && cx.unrun.run_all() {
-        let c = cx.images.texture_copy(&mut cx.io, &t, uses)?;
-        g.textures.push(((t, array), c));
-        return Ok(());
-    }
-    if g.colors.iter().flatten().any(|a| a.image == s.image) {
-        return Err(refusal::TEXTURE_IS_TARGET);
-    }
-    if g.depth.iter().any(|a| a.image == s.image) {
-        if sample_own_depth(g, facts, t, s.aspect)? {
-            // The plane the draw also writes: the read is of a copy of the plane made now, before the draw's rendering begins (the group
-            // `begin_group` opens is this draw's own: `Group::copied`).
-            let c = cx.images.texture_pre_draw_copy(&mut cx.io, &t, uses)?;
+    // Apply the native attachment rule before considering replay's labelled stand-in (merge 100 tail roots, section 2).
+    let color_target = g.colors.iter().flatten().any(|a| a.image == s.image);
+    let target_copy = if color_target {
+        Err(refusal::TEXTURE_IS_TARGET)
+    } else if g.depth.iter().any(|a| a.image == s.image) {
+        sample_own_depth(g, facts, t, s.aspect).and_then(|copy| {
+            if !copy {
+                return Ok(None);
+            }
+            let surface = cx.images.texture_pre_draw_copy(&mut cx.io, &t, uses)?;
+            // A later draw that needs this plane takes its own copy before rendering.
             g.copied.push(t);
-            g.textures.push(((t, array), c));
-            return Ok(());
+            Ok(Some(surface))
+        })
+    } else {
+        Ok(None)
+    };
+    let copy = match target_copy {
+        Ok(copy) => copy,
+        Err(_) if cx.unrun.run_all() && (color_target || sampled_plane_written(s.aspect, facts)) => {
+            Some(cx.images.texture_copy(&mut cx.io, &t, uses)?)
         }
+        Err(name) => return Err(name),
+    };
+    if let Some(copy) = copy {
+        g.textures.push(((t, array), copy));
+        return Ok(());
     }
     if g.storage.iter().any(|(_, w)| w.image == s.image) {
         return Err(refusal::STORAGE_IMAGE_ALIASED);

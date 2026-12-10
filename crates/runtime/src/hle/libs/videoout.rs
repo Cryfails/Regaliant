@@ -870,7 +870,6 @@ mod receipt_tests {
                 *PORT.lock() = None;
             }
         }
-        let _serial = super::tests::PORT_LOCK.lock();
         let _reset = ResetPort;
         let mut p = Port::new(7);
         p.count = 500;

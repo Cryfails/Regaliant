@@ -502,6 +502,7 @@ pub struct VkRecorder {
     staging: Option<(vk::Buffer, vk::DeviceMemory, *mut u8, u64)>,
     /// Submits made (a read back, the final copy).
     pub submits: u64,
+    recording_epoch: u64,
     /// The GPU refusal ring (`ring.rs`): reset in the frame's first command buffer, read after the final fence.
     ring: Ring,
     /// The ring has not been reset for the frame being recorded.
@@ -566,7 +567,7 @@ impl VkRecorder {
                     return Err(format!("recorder ring: {e}"));
                 }
             };
-            Ok(VkRecorder { pool, cmd, fence, open: false, submitted: false, hazards: Hazards::default(), images: HashMap::new(), locs: DepthLocations::default(), watched: Watched::default(), runs, written, dirty: RangeSet::default(), staging: None, submits: 0, ring, ring_reset: true, unb: Unbounded::default(), all_dirty: false, all_written: false, snaps: None, gpu: None })
+            Ok(VkRecorder { pool, cmd, fence, open: false, submitted: false, hazards: Hazards::default(), images: HashMap::new(), locs: DepthLocations::default(), watched: Watched::default(), runs, written, dirty: RangeSet::default(), staging: None, submits: 0, recording_epoch: 0, ring, ring_reset: true, unb: Unbounded::default(), all_dirty: false, all_written: false, snaps: None, gpu: None })
         }
     }
 
@@ -749,6 +750,7 @@ impl VkRecorder {
                 return Err(submit_stop(e, super::super::hostlife::device_lost));
             }
             self.submits += 1;
+            self.recording_epoch = self.recording_epoch.wrapping_add(1);
             self.submitted = true;
             if let Err(e) = c.device.wait_for_fences(&[self.fence], true, 120_000_000_000).map_err(vk_lost("vkWaitForFences")) {
                 crate::error!("native issue: the frame's work did not finish in 120 s: {e}");
@@ -981,7 +983,12 @@ impl Recorder for VkRecorder {
     }
 
     fn recording(&self) -> u64 {
-        self.submits
+        self.recording_epoch
+    }
+
+    fn graphics_utility_cmd(&mut self) -> vk::CommandBuffer {
+        self.recording_epoch = self.recording_epoch.wrapping_add(1);
+        self.cmd()
     }
 
     fn write_epoch(&self) -> u64 {

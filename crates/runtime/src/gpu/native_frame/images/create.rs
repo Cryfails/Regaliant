@@ -159,7 +159,7 @@ impl NativeImages {
         };
         if depth && p.samples > 1 {
             let range = issue::barrier::Subresources { mip: 0, levels: p.levels, layer: 0, layers: p.layers };
-            let pattern = self.depth_pattern.map(|(pattern, _)| pattern).filter(|_| p.locations);
+            let pattern = self.depth_pattern.map(|(pattern, _)| pattern);
             io.rec.depth_image_created(image, range, p.locations, pattern);
         }
         // The extent of a layout that refused only as `detile_slice_xor_unmodeled`: enough to say whether one byte fills
@@ -203,7 +203,8 @@ impl NativeImages {
             None => {
                 let mask = sparse_made.as_ref().map(|m| &m.mask);
                 match &ms {
-                    Some(m) => self.fill_msaa(io, image, p, aspect, depth, m, mask).map(|(names, uploaded, device_value, fills)| {
+                    Some(_) if depth => Ok((Vec::new(), None, Vec::new())),
+                    Some(m) => self.fill_msaa(io, image, p, aspect, m, mask).map(|(names, uploaded, device_value, fills)| {
                         msaa_fills = fills;
                         (names, uploaded, device_value)
                     }),
@@ -328,11 +329,15 @@ impl NativeImages {
                 stencil_tiled: p.depth_layout.and_then(|d| d.stencil).is_some_and(|p| !p.is_plain()),
                 stencil_sw_mode: p.depth_layout.and_then(|d| d.stencil).map_or(0, |p| p.sw_mode()),
                 depth_layout: p.depth_layout,
-                depth_contents: DepthContents::initial(p, start_hole.is_some(), p.stencil_hole && !stencil_taken),
+                depth_contents: DepthContents::initial(p, start_hole.is_some() || (depth && ms.is_some()),
+                    if depth && ms.is_some() { aspect.contains(vk::ImageAspectFlags::STENCIL) } else { p.stencil_hole && !stencil_taken }),
                 samples: p.samples,
                 locations: ms.is_some() && p.locations,
                 msaa_storage: ms.is_some_and(|m| m.usage.contains(vk::ImageUsageFlags::STORAGE)),
             };
+        if depth && p.samples > 1 {
+            self.restore_saved_depth(io, p, &mut entry);
+        }
         // A multisampled image's first planes go in through the engine's own kernel (`msaaimg`), once the image has its entry (its storage view).
         if let (false, Some(ms)) = (msaa_fills.is_empty(), p.layout.as_ref().ok().and_then(|l| l.msaa.as_deref())) {
             if let Err(why) = self.record_msaa_store(io, &mut entry, p.base, ms, &msaa_fills) {
@@ -566,15 +571,15 @@ impl NativeImages {
     }
 
     /// [`NativeImages::fill`] for a multisampled image (`msaaimg`): the frame-start holes named as for any image, the proven bytes of each layer detiled
-    /// into fragment planes (`MsaaLayout`), and the planes of the layers the arena cannot read (memory the GPU wrote) detiled on the device; the
-    /// layers the pattern is left under are cleared (Vulkan, `vkCmdClearColorImage` and `vkCmdClearDepthStencilImage` name no sample count). The planes
+    /// into fragment planes (`MsaaLayout`), and the planes of the layers the arena cannot read (memory the GPU wrote) detiled on the device. The
+    /// colour diagnostic pattern uses `vkCmdClearColorImage`. The planes
     /// are not copied here: they are returned, to be written by the store kernel once the image has its entry (`record_msaa_store`). Without
-    /// the kernel's offer (`Shape::offer.contents`: a depth image, no multisampled storage image) the layers are not read and the reason is the hole.
+    /// the kernel's offer (`Shape::offer.contents`) the layers are not read and the reason is the hole. Depth uses `restore_saved_depth`.
     ///
     /// A sparse image (`mask` Some, route B) skips the layers that hold no memory, as [`NativeImages::fill`] does (`upload_layers_masked`: no read, no name, no
     /// plane, no kernel dispatch; the device gives their value, `residencyNonResidentStrict`); a dense image (route C) takes the arena's zero bytes under
     /// every non-resident span and marks the layers that hold them (`device_value_layers`). Cost: as `fill`'s, and one kernel dispatch a layer that has planes.
-    fn fill_msaa(&mut self, io: &mut Io<'_>, image: vk::Image, p: &Plan, aspect: vk::ImageAspectFlags, depth: bool, m: &msaaimg::Shape, mask: Option<&super::sparse::units::LevelMask>) -> Result<(Vec<String>, Option<(u32, u32)>, Vec<(u32, u32)>, Vec<msaaimg::Fill>), &'static str> {
+    fn fill_msaa(&mut self, io: &mut Io<'_>, image: vk::Image, p: &Plan, aspect: vk::ImageAspectFlags, m: &msaaimg::Shape, mask: Option<&super::sparse::units::LevelMask>) -> Result<(Vec<String>, Option<(u32, u32)>, Vec<(u32, u32)>, Vec<msaaimg::Fill>), &'static str> {
         let mut names: BTreeSet<String> = BTreeSet::new();
         let (mut staging, mut regions): (Vec<u8>, Vec<Region>) = (Vec::new(), Vec::new());
         let mut done: BTreeSet<u32> = BTreeSet::new();
@@ -620,30 +625,12 @@ impl NativeImages {
             },
         }
         let whole = done.len() as u32 == p.layers;
-        let stencil_open = depth && p.stencil_hole;
-        if stencil_open {
-            names.insert(name::TARGET_STENCIL.to_string());
-        }
-        // A fallback fill is neither a game clear nor evidence about a sample pattern.
-        // Keep the hole and leave compatible depth fresh until the game initializes it.
-        if depth && p.locations {
-            return Ok((names.into_iter().collect(), None, device_value, fills));
-        }
-        let clear = if depth { !whole || stencil_open } else { !whole && !is_compressed(p.format) };
-        if depth && clear && !io.rec.graphics_queue() {
-            names.insert(name::IMAGE_DEPTH_CLEAR_QUEUE.to_string());
-            return Ok((names.into_iter().collect(), None, device_value, fills));
-        }
         io.rec.image_use(image, aspect, Use::TransferDst);
         let range = full_range(aspect, 1, p.layers);
-        if clear {
+        if !whole && !is_compressed(p.format) {
             let cmd = io.rec.cmd();
-            if depth {
-                io.rec.clear_depth_stencil_image(cmd, image, range, vk::ClearDepthStencilValue { depth: 0.5, stencil: 0 });
-            } else {
-                let value = if is_int(p.format) { vk::ClearColorValue { uint32: [1, 0, 1, 1] } } else { vk::ClearColorValue { float32: [1.0, 0.0, 1.0, 1.0] } };
-                unsafe { c.device.cmd_clear_color_image(cmd, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[range]) };
-            }
+            let value = if is_int(p.format) { vk::ClearColorValue { uint32: [1, 0, 1, 1] } } else { vk::ClearColorValue { float32: [1.0, 0.0, 1.0, 1.0] } };
+            unsafe { c.device.cmd_clear_color_image(cmd, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[range]) };
         }
         Ok((names.into_iter().collect(), None, device_value, fills))
     }
@@ -717,7 +704,7 @@ impl NativeImages {
     /// contents there. Any other (newer, or over bytes no buffer wrote, or a buffer write of unknown extent) is `image_two_homes`.
     /// Cost: one pass over the surfaces, and for each that meets the range one walk of the arena's stamped writes inside the overlap,
     /// once per image made over written memory.
-    fn two_homes(&self, arena: &dyn Arena, base: u64, lo: u64, hi: u64) -> bool {
+    pub(super) fn two_homes(&self, arena: &dyn Arena, base: u64, lo: u64, hi: u64) -> bool {
         two_homes_among(self.surfaces.iter().filter_map(|(b, e)| e.range.map(|r| (*b, r))), &self.ledger.recorded, &self.ledger.latest, &|a, b, stamp| arena.gpu_written_newer(GuestRange { base: a, len: b - a }, stamp), base, lo, hi)
     }
 

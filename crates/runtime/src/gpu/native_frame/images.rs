@@ -40,6 +40,7 @@ mod create;
 mod createinfo;
 mod dccflag;
 pub(super) mod depth_layout;
+pub(in crate::gpu) mod depth_restore;
 mod envelope;
 mod evict;
 mod fresh;
@@ -720,6 +721,7 @@ pub struct NativeImages {
     store_only_maker: bool,
     /// Sample positions of the draw whose depth target is being acquired.
     depth_pattern: Option<(issue::barrier::Held, bool)>,
+    depth_moves: sparse::depth_remap::DepthMoves,
     /// The field the last refused sampler named (`rres_sampler`'s refusal has a name and a field).
     pub last_sampler_field: &'static str,
     surfaces: HashMap<u64, Entry>,
@@ -1134,7 +1136,7 @@ pub fn first_touch(f: &TouchFacts<'_>) -> Touch {
 
 impl NativeImages {
     pub fn new() -> NativeImages {
-        NativeImages { lax_unread: false, store_only_maker: false, depth_pattern: None, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), placer: Default::default(), evict: Default::default(), doomed: Vec::new(), flight: None, life: None, live_retire: false, fresh: super::streamnote::Cursor::global(), reaps: 0, stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: (0, None), stand: standin::State::default(), sparse: Default::default(), cube_limits: HashMap::new(), srgb_limits: HashMap::new(), srgb_family: BTreeSet::new(), srgb_remade: 0, surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), counts: { let mut c = guestsync::Counts::default(); c.new_frame(); c }, saved_layout_from_consumer: 0, rl_uses: Default::default(), rl_cmds: Default::default(), readers: std::cell::RefCell::new(Vec::new()), float_left: BTreeSet::new(), syncs: [0; 3], transfer_caps: None, dcc_view_clears: 0, dcc_reversed_clears: 0, dcc_partial: BTreeSet::new(), pipes_wide: BTreeSet::new(), refill: refill::Refill::default(), arena_runs: 0, live_staging: None, bc_pitch_texels: Default::default(), launch_counts: [0; 5], ps_order_rows: [0; targets::ps_rows::COUNT] }
+        NativeImages { lax_unread: false, store_only_maker: false, depth_pattern: None, depth_moves: Default::default(), last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), placer: Default::default(), evict: Default::default(), doomed: Vec::new(), flight: None, life: None, live_retire: false, fresh: super::streamnote::Cursor::global(), reaps: 0, stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: (0, None), stand: standin::State::default(), sparse: Default::default(), cube_limits: HashMap::new(), srgb_limits: HashMap::new(), srgb_family: BTreeSet::new(), srgb_remade: 0, surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), counts: { let mut c = guestsync::Counts::default(); c.new_frame(); c }, saved_layout_from_consumer: 0, rl_uses: Default::default(), rl_cmds: Default::default(), readers: std::cell::RefCell::new(Vec::new()), float_left: BTreeSet::new(), syncs: [0; 3], transfer_caps: None, dcc_view_clears: 0, dcc_reversed_clears: 0, dcc_partial: BTreeSet::new(), pipes_wide: BTreeSet::new(), refill: refill::Refill::default(), arena_runs: 0, live_staging: None, bc_pitch_texels: Default::default(), launch_counts: [0; 5], ps_order_rows: [0; targets::ps_rows::COUNT] }
     }
 
 
@@ -2124,6 +2126,20 @@ impl ImageStore for NativeImages {
         }
     }
 
+    fn preserve_sparse_depth(&mut self, io: &mut Io<'_>, change: &sparse::feed::ImageChange) -> bool {
+        self.preserve_depth_remap(io, change)
+    }
+
+    fn abandon_sparse_depth(&mut self) {
+        self.abandon_unsubmitted_depth_remaps();
+    }
+
+    fn apply_sparse_depth(&mut self, io: &mut Io<'_>, changes: &[sparse::feed::ImageChange]) {
+        if let Err(why) = self.sparse_remap(io, changes) {
+            io.holes.hole(Hole::new(why, 0));
+        }
+    }
+
     fn set_live_life(&mut self, life: Arc<super::imagelife::ImageLife>) {
         self.life = Some(life);
     }
@@ -2145,6 +2161,7 @@ impl ImageStore for NativeImages {
 
     fn reap(&mut self, gate: &dyn super::issue::seam::RetireGate) {
         self.stamp_staging();
+        self.depth_moves.reap(gate, &self.placer);
         // Surfaces over memory an event rewrote (`streamnote`) are retired first; the gate frees them once every queue is done with them.
         self.fresh_flip();
         self.reap_evict(gate);
@@ -2269,12 +2286,13 @@ impl ImageStore for NativeImages {
 impl Drop for NativeImages {
     fn drop(&mut self) {
         self.stop_reaper();
-        if self.scratch.is_none() && self.sparse.discarded.is_empty() && self.surfaces.is_empty() && self.parked.is_empty() && self.graveyard.is_empty() && self.doomed.is_empty() && self.samplers.is_empty() && self.sampler_states.is_empty() && self.staging.is_empty() && self.stand.side.is_empty() && self.placer.is_empty() {
+        if self.scratch.is_none() && self.depth_moves.is_empty() && self.sparse.discarded.is_empty() && self.surfaces.is_empty() && self.parked.is_empty() && self.graveyard.is_empty() && self.doomed.is_empty() && self.samplers.is_empty() && self.sampler_states.is_empty() && self.staging.is_empty() && self.stand.side.is_empty() && self.placer.is_empty() {
             return;
         }
         let c = ctx();
         unsafe {
             c.wait_idle();
+            self.depth_moves.free(&self.placer);
             let sides: Vec<Entry> = self.stand.side.drain().map(|(_, sd)| sd.entry).collect();
             for e in self.graveyard.drain(..).chain(self.doomed.drain(..).map(|d| d.0)).chain(self.parked.drain().flat_map(|(_, v)| v.into_iter().map(|p| p.e))).chain(sides).chain(self.surfaces.drain().map(|(_, e)| e)) {
                 for v in e.views.values() {

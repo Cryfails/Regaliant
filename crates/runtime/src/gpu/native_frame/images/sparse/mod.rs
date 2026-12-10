@@ -40,6 +40,7 @@ pub mod units;
 use ash::vk;
 
 pub mod dense;
+pub(super) mod depth_remap;
 pub mod feed;
 pub mod host;
 pub mod remap;

@@ -49,6 +49,7 @@ pub trait MapLog {
     fn generation(&self) -> u64;
     /// The generation the changes end at and the changes after `generation`, oldest first (`mem::changes_since`); None when the ring no longer reaches back.
     fn changes_since(&self, generation: u64) -> Option<(u64, Vec<MapEvent>)>;
+    fn direct_backing(&self, _range: (u64, u64)) -> Option<crate::mem::DirectBacking> { None }
 }
 
 /// The process's own log: `mem::MAP_GEN` and `mem::changes_since`.
@@ -60,6 +61,9 @@ impl MapLog for KernelLog {
     }
     fn changes_since(&self, generation: u64) -> Option<(u64, Vec<MapEvent>)> {
         crate::mem::changes_since(generation).map(|(now, v)| (now, v.into_iter().map(|(map_gen, start, end)| MapEvent { map_gen, start, end }).collect()))
+    }
+    fn direct_backing(&self, (start, end): (u64, u64)) -> Option<crate::mem::DirectBacking> {
+        crate::mem::direct_backing(start, end)
     }
 }
 
@@ -115,6 +119,33 @@ struct FeedImage {
     planes: Vec<(u64, u64)>,
     map: Box<dyn UnitMap + Send>,
     state: BTreeMap<Part, Residency>,
+    depth: Option<BTreeMap<Part, UnitBacking>>,
+    metadata: Option<(u64, u64)>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct UnitBacking {
+    pub primary: Option<crate::mem::DirectBacking>,
+    pub stencil: Option<crate::mem::DirectBacking>,
+    pub metadata: Option<crate::mem::DirectBacking>,
+}
+
+impl UnitBacking {
+    fn of(log: &dyn MapLog, map: &dyn UnitMap, part: Part, metadata: Option<crate::mem::DirectBacking>) -> Self {
+        Self {
+            primary: map.extent(part).and_then(|range| log.direct_backing(range)),
+            stencil: map.second_extent(part).and_then(|range| log.direct_backing(range)),
+            metadata,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct DepthChange {
+    pub part: Part,
+    pub old: UnitBacking,
+    pub incoming: UnitBacking,
+    pub metadata_replaced: bool,
 }
 
 /// What one poll did to one image.
@@ -128,6 +159,10 @@ pub struct ImageChange {
     pub unmapped: Vec<Part>,
     /// The value `SparseBinds::queue` gave for this image's list.
     pub bind_value: u64,
+    pub(super) depth: Vec<DepthChange>,
+    pub(super) generation: u64,
+    pub(in crate::gpu::native_frame) depth_tracked: bool,
+    pub(super) refusal: Option<&'static str>,
 }
 
 /// What one poll did.
@@ -159,6 +194,7 @@ pub struct FeedNotes {
 pub struct FeedGate {
     seen: AtomicU64,
     images: AtomicUsize,
+    depth_images: AtomicUsize,
 }
 
 impl FeedGate {
@@ -213,7 +249,7 @@ impl Default for Feed {
 
 impl Feed {
     pub fn new() -> Feed {
-        Feed { gate: Arc::new(FeedGate { seen: AtomicU64::new(0), images: AtomicUsize::new(0) }), dense: BTreeMap::new(), images: BTreeMap::new(), planes: BTreeMap::new(), max_len: 0, notes: FeedNotes::default(), epoch: 0, replay_done: None }
+        Feed { gate: Arc::new(FeedGate { seen: AtomicU64::new(0), images: AtomicUsize::new(0), depth_images: AtomicUsize::new(0) }), dense: BTreeMap::new(), images: BTreeMap::new(), planes: BTreeMap::new(), max_len: 0, notes: FeedNotes::default(), epoch: 0, replay_done: None }
     }
 
     /// The lock-free side the submission path checks first.
@@ -249,9 +285,24 @@ impl Feed {
         self.max_len = self.max_len.max(end.saturating_sub(base));
         let mut sorted = planes.to_vec();
         sorted.sort_unstable();
-        self.images.insert(key, FeedImage { id, image, base, end, planes: sorted, map, state: state.into_iter().collect() });
+        self.images.insert(key, FeedImage { id, image, base, end, planes: sorted, map, state: state.into_iter().collect(), depth: None, metadata: None });
         self.epoch += 1;
         self.store_count();
+    }
+
+    pub(super) fn register_depth(&mut self, log: &dyn MapLog, base: u64, id: SparseId, generation: u64, metadata: Option<(u64, u64)>) {
+        let Some(img) = self.images.get_mut(&(base, id)) else { return };
+        img.metadata = metadata;
+        let meta = metadata.and_then(|range| log.direct_backing(range));
+        let mut keys: BTreeMap<_, _> = img.state.iter().filter(|(part, state)| {
+            !matches!(part, Part::Meta(_)) && **state == Residency::Resident
+        }).map(|(&part, _)| (part, UnitBacking::of(log, img.map.as_ref(), part, meta))).collect();
+        if log.generation() != generation {
+            keys.clear();
+        }
+        if img.depth.replace(keys).is_none() {
+            self.gate.depth_images.fetch_add(1, Ordering::Release);
+        }
     }
 
     /// Follows a dense image (route C) made at guest `base`: its layers are kept in step with the game's map by `NativeImages::dense_apply` from the
@@ -282,7 +333,11 @@ impl Feed {
 
     /// Stops following an image (it was destroyed or reshaped).
     pub fn unregister(&mut self, id: SparseId) {
-        self.images.retain(|_, i| i.id != id);
+        self.images.retain(|_, i| {
+            if i.id != id { return true }
+            if i.depth.is_some() { self.gate.depth_images.fetch_sub(1, Ordering::Release); }
+            false
+        });
         self.planes.retain(|k, _| k.1 != id);
         self.max_len = self.images.values().flat_map(|i| i.planes.iter()).map(|p| p.1.saturating_sub(p.0)).max().unwrap_or(0);
         self.epoch += 1;
@@ -315,6 +370,10 @@ impl Feed {
     /// One game submission's look at the change log (live). Quiet when the generation did not move: one `log.generation()`, nothing else.
     /// `nonres` answers the non-resident spans inside a guest range (`Arena::non_resident_spans`).
     pub fn poll(&mut self, log: &dyn MapLog, nonres: &dyn Fn(GuestRange) -> Vec<(u64, u64)>, io: &mut dyn Binder) -> FeedOut {
+        self.poll_before_bind(log, nonres, io, &mut |_| {})
+    }
+
+    fn poll_before_bind(&mut self, log: &dyn MapLog, nonres: &dyn Fn(GuestRange) -> Vec<(u64, u64)>, io: &mut dyn Binder, before: &mut dyn FnMut(&ImageChange)) -> FeedOut {
         let mut out = FeedOut::default();
         let now = log.generation();
         if now == self.gate.seen.load(Ordering::Relaxed) {
@@ -324,14 +383,14 @@ impl Feed {
             self.gate.seen.store(now, Ordering::Relaxed);
             return out;
         }
-        let (to, keys) = match log.changes_since(self.gate.seen.load(Ordering::Relaxed)) {
+        let (to, keys, ranges, complete) = match log.changes_since(self.gate.seen.load(Ordering::Relaxed)) {
             Some((to, events)) => {
                 let ranges = merged_ranges(events.iter().map(|e| (e.start, e.end)));
                 let keys = self.meeting(&ranges);
                 if !self.dense.is_empty() {
                     out.events = events;
                 }
-                (to, keys)
+                (to, keys, ranges, true)
             }
             None => {
                 // The ring no longer reaches back: nothing is known of what changed, so every image is asked again in full.
@@ -339,13 +398,13 @@ impl Feed {
                 if !self.dense.is_empty() {
                     out.events = vec![MapEvent { map_gen: now, start: 0, end: u64::MAX }];
                 }
-                (now, self.images.keys().copied().collect())
+                (now, self.images.keys().copied().collect(), vec![(0, u64::MAX)], false)
             }
         };
         for k in keys {
             let img = self.images.get_mut(&k).expect("a key just found");
             self.notes.requeries += 1;
-            if let Some(c) = requery(img, nonres, io, &mut out) {
+            if let Some(c) = requery(img, nonres, io, &mut out, log, to, &ranges, complete, before) {
                 self.notes.binds += 1;
                 out.changes.push(c);
             }
@@ -385,7 +444,10 @@ impl Feed {
 
 /// Asks one image for its units again and queues the binds the difference needs: unbinds first, then binds, each in unit order. None: nothing changed
 /// (or nothing could be bound: the refusals are in `out`).
-fn requery(img: &mut FeedImage, nonres: &dyn Fn(GuestRange) -> Vec<(u64, u64)>, io: &mut dyn Binder, out: &mut FeedOut) -> Option<ImageChange> {
+fn requery(
+    img: &mut FeedImage, nonres: &dyn Fn(GuestRange) -> Vec<(u64, u64)>, io: &mut dyn Binder, out: &mut FeedOut,
+    log: &dyn MapLog, generation: u64, ranges: &[(u64, u64)], complete: bool, before: &mut dyn FnMut(&ImageChange),
+) -> Option<ImageChange> {
     let mut spans: Vec<(u64, u64)> = Vec::new();
     for &(b, e) in &img.planes {
         spans.extend(nonres(GuestRange { base: b, len: e - b }));
@@ -394,16 +456,52 @@ fn requery(img: &mut FeedImage, nonres: &dyn Fn(GuestRange) -> Vec<(u64, u64)>, 
         Ok(u) => u,
         Err(n) => {
             out.refused.push((img.id, n));
+            if let Some(depth) = &mut img.depth {
+                depth.clear();
+                // The guest change cut an indivisible Vulkan unit. Report
+                // this as an unserved change even though no bind took place.
+                return Some(ImageChange { id: img.id, image: img.image, mapped: Vec::new(), unmapped: Vec::new(),
+                    bind_value: 0, depth: Vec::new(), generation, depth_tracked: true, refusal: Some(n) });
+            }
             return None;
         }
     };
-    let mut changed: Vec<(Part, Residency)> = units.into_iter().filter(|(p, r)| img.state.get(p) != Some(r)).collect();
-    if changed.is_empty() {
+    let mut depth_changed = Vec::new();
+    let mut changed: Vec<(Part, Residency)> = Vec::new();
+    let mut replaced = Vec::new();
+    let touched = |(lo, hi)| ranges.get(ranges.partition_point(|r| r.1 <= lo)).is_some_and(|r| r.0 < hi);
+    let meta_touched = img.metadata.is_some_and(touched);
+    let metadata = img.metadata.and_then(|range| log.direct_backing(range));
+    for (part, state) in units {
+        let old_state = img.state.get(&part).copied();
+        let residency = old_state != Some(state);
+        if residency { changed.push((part, state)) }
+        if matches!(part, Part::Meta(_)) { continue }
+        if let Some(depth) = &img.depth {
+            if !residency && (state != Residency::Resident || !(meta_touched || img.map.extent(part).is_some_and(touched) || img.map.second_extent(part).is_some_and(touched))) {
+                continue;
+            }
+            let old = if complete { depth.get(&part).copied().unwrap_or_default() } else { UnitBacking::default() };
+            let mut incoming = if state == Residency::Resident { UnitBacking::of(log, img.map.as_ref(), part, metadata) } else { UnitBacking::default() };
+            if log.generation() != generation {
+                incoming = UnitBacking::default();
+            }
+            // Even with both ends resident, the original bytes need not
+            // belong to the direct allocation currently behind this address.
+            let metadata_replaced = meta_touched && (old.metadata != incoming.metadata || old.metadata.is_none());
+            if residency || old != incoming || old == UnitBacking::default() || metadata_replaced {
+                if !residency { replaced.push(part) }
+                depth_changed.push(DepthChange { part, old, incoming, metadata_replaced });
+            }
+        }
+    }
+    if changed.is_empty() && replaced.is_empty() {
         return None;
     }
     changed.sort_unstable_by_key(|c| c.0);
     let mut list = BindList::default();
     let (mut mapped, mut unmapped) = (Vec::new(), Vec::new());
+    let mut allocation_refusal = None;
     for &(part, _) in changed.iter().filter(|c| c.1 == Residency::NonResident) {
         list.unbind(part);
         unmapped.push(part);
@@ -414,27 +512,54 @@ fn requery(img: &mut FeedImage, nonres: &dyn Fn(GuestRange) -> Vec<(u64, u64)>, 
                 list.bind(part, pages);
                 mapped.push(part);
             }
-            Err(n) => out.refused.push((img.id, n)),
+            Err(n) => {
+                out.refused.push((img.id, n));
+                allocation_refusal = Some(n);
+            }
         }
     }
-    if list.is_empty() {
+    if list.is_empty() && replaced.is_empty() && (img.depth.is_none() || allocation_refusal.is_none()) {
         return None;
+    }
+    mapped.extend(replaced);
+    depth_changed.retain(|c| mapped.contains(&c.part) || unmapped.contains(&c.part));
+    let refusal = img.depth.as_ref().and(allocation_refusal);
+    let mut change = ImageChange { id: img.id, image: img.image, mapped, unmapped, bind_value: 0, depth: depth_changed,
+        generation, depth_tracked: img.depth.is_some(), refusal };
+    if !change.depth.is_empty() && change.refusal.is_none() {
+        before(&change);
     }
     // A list the binder refuses leaves the image's recorded residency as it was (the binder returns the pages it was given) and is named; the next
     // change that meets the image asks again.
-    match io.try_queue(img.image, list) {
+    let result = if list.is_empty() { Ok(0) } else { io.try_queue(img.image, list) };
+    match result {
         Ok(bind_value) => {
-            for &p in &unmapped {
+            for &p in &change.unmapped {
                 img.state.insert(p, Residency::NonResident);
             }
-            for &p in &mapped {
+            for &p in &change.mapped {
                 img.state.insert(p, Residency::Resident);
             }
-            Some(ImageChange { id: img.id, image: img.image, mapped, unmapped, bind_value })
+            if let Some(depth) = &mut img.depth {
+                for c in &change.depth {
+                    if change.unmapped.contains(&c.part) {
+                        depth.remove(&c.part);
+                    } else {
+                        depth.insert(c.part, c.incoming);
+                    }
+                }
+            }
+            change.bind_value = bind_value;
+            Some(change)
         }
         Err(n) => {
             out.refused.push((img.id, n));
-            None
+            if change.depth_tracked {
+                change.refusal = Some(n);
+                Some(change)
+            } else {
+                None
+            }
         }
     }
 }
@@ -486,6 +611,9 @@ impl Default for SparseLane {
 }
 
 impl SparseLane {
+    pub(in crate::gpu::native_frame) fn depth_changes_pending(&self, log: &dyn MapLog) -> bool {
+        self.gate.moved(log) && self.gate.depth_images.load(Ordering::Acquire) != 0
+    }
     pub fn new() -> SparseLane {
         SparseLane::from_feed(Feed::new())
     }
@@ -511,6 +639,10 @@ impl SparseLane {
     /// is the save's frame-start state. `replay`: the save's `mapchg` ranges (empty live). Returns what was bound, with the notes counted.
     /// Nothing moved and nothing to count: two atomic loads and a slice test, no lock.
     pub fn submission(&self, log: &dyn MapLog, follow_log: bool, replay: &[(u64, u64, u64)], nonres: &dyn Fn(GuestRange) -> Vec<(u64, u64)>) -> Option<(FeedOut, FeedNotes)> {
+        self.submission_before_bind(log, follow_log, replay, nonres, &mut |_| {})
+    }
+
+    pub(in crate::gpu::native_frame) fn submission_before_bind(&self, log: &dyn MapLog, follow_log: bool, replay: &[(u64, u64, u64)], nonres: &dyn Fn(GuestRange) -> Vec<(u64, u64)>, before: &mut dyn FnMut(&ImageChange)) -> Option<(FeedOut, FeedNotes)> {
         let moved = follow_log && self.gate.moved(log);
         if !moved && (replay.is_empty() || self.gate.images.load(Ordering::Acquire) == 0) {
             return None;
@@ -521,8 +653,8 @@ impl SparseLane {
         if moved {
             // With no binder (a device that offers no sparse images) only the dense images are followed: nothing is bound.
             out = match g.io.as_deref_mut() {
-                Some(io) => g.feed.poll(log, nonres, io),
-                None => g.feed.poll(log, nonres, &mut NoBinder),
+                Some(io) => g.feed.poll_before_bind(log, nonres, io, before),
+                None => g.feed.poll_before_bind(log, nonres, &mut NoBinder, before),
             };
         }
         g.feed.replay_changes(replay);
@@ -666,6 +798,49 @@ mod tests {
 
     fn all_resident(n: u32) -> Vec<(Part, Residency)> {
         (0..n).map(|l| (unit(l), Residency::Resident)).collect()
+    }
+
+    #[test]
+    fn depthslice7_feed_keeps_incoming_identity_when_residency_is_unchanged() {
+        use crate::mem::DirectBacking;
+        struct BackingLog(Log, RefCell<BTreeMap<u64, DirectBacking>>);
+        impl MapLog for BackingLog {
+            fn generation(&self) -> u64 { self.0.generation() }
+            fn changes_since(&self, g: u64) -> Option<(u64, Vec<MapEvent>)> { self.0.changes_since(g) }
+            fn direct_backing(&self, (base, _): (u64, u64)) -> Option<DirectBacking> { self.1.borrow().get(&base).copied() }
+        }
+        let z0 = DirectBacking { physical: 0x20000, len: SLOT, lifetime: 4, exposure: 1 };
+        let z1 = DirectBacking { physical: 0x30000, len: SLOT, lifetime: 5, exposure: 1 };
+        let log = BackingLog(Log::new(4), RefCell::new(BTreeMap::from([(BASE, z0), (BASE + SLOT, z1)])));
+        let mut f = Feed::new();
+        let id = SparseId(1);
+        f.register(id, vk::Image::from_raw(7), BASE, BASE + 2 * SLOT, Box::new(Slots { base: BASE, n: 2 }), all_resident(2), 0);
+        f.register_depth(&log, BASE, id, 0, None);
+        let mem = Mem::new(&[]);
+        let mut binder = Rec::default();
+        log.0.change(BASE + 10 * SLOT, BASE + 11 * SLOT);
+        assert!(f.poll(&log, &mem.answer(), &mut binder).changes.is_empty());
+        let replacement = DirectBacking { physical: 0x40000, lifetime: 6, ..z0 };
+        log.1.borrow_mut().insert(BASE, replacement);
+        log.0.change(BASE, BASE + SLOT);
+        let mut saved = Vec::new();
+        let out = f.poll_before_bind(&log, &mem.answer(), &mut binder, &mut |c| saved.extend(c.depth.iter().copied()));
+        assert_eq!(out.changes.len(), 1);
+        assert_eq!(out.changes[0].mapped, [unit(0)]);
+        assert_eq!(out.changes[0].bind_value, 0);
+        assert_eq!(saved[0].old.primary, Some(z0));
+        assert_eq!(saved[0].incoming.primary, Some(replacement));
+        assert!(binder.lists.is_empty());
+        mem.0.borrow_mut().push(slot(0));
+        log.1.borrow_mut().remove(&BASE);
+        log.0.change(BASE, BASE + SLOT);
+        let out = f.poll_before_bind(&log, &mem.answer(), &mut binder, &mut |c| {
+            assert_eq!(c.bind_value, 0);
+            assert_eq!(c.unmapped, [unit(0)]);
+            assert_eq!(c.depth[0].old.primary, Some(replacement));
+        });
+        assert_eq!(out.changes[0].bind_value, 1);
+        assert_eq!(binder.lists.len(), 1);
     }
 
     /// A feed with one pool image of 4 slots, slot 2 unmapped, registered at generation 0 over a fresh log.

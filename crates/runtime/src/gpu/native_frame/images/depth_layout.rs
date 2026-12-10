@@ -199,6 +199,37 @@ impl PlaneLayout {
         self.htile.is_none()
     }
 
+    pub(super) fn layer_range(self, layer: u32) -> Option<GuestRange> {
+        (layer < self.layers).then_some(())?;
+        checked_range(self.base, self.stride, layer, 1)
+    }
+
+    pub(super) fn raw_msaa_layout(self, which: DsPlane) -> Result<NativeLayout, &'static str> {
+        // AMD AddrLib Gfx10Lib::ValidateSwModeParams: a Z/S buffer cannot use
+        // a render-optimized swizzle. The DB's supported MSAA mode is 64KB_Z_X.
+        if !matches!(self.samples, 2 | 4 | 8) || self.desc.sw_mode != 24 || self.desc.levels != 1
+            || !super::depthproof::base_ok(self.base, self.desc.sw_mode)
+        {
+            return Err(which.layout_error());
+        }
+        let desc = SurfaceDesc { slices: self.layers, ..self.desc };
+        let layout = NativeLayout::for_game_msaa(&desc, self.samples).map_err(|r| r.name())?;
+        self.check_map_layout(which, self.base, &layout, 1, self.layers)?;
+        Ok(layout)
+    }
+
+    pub(super) fn raw_metadata(self, layer: u32) -> Result<Option<(GuestRange, bool)>, &'static str> {
+        let Some(h) = self.htile else { return Ok(None) };
+        // Gfx10Lib::HwlComputeHtileInfo: baseAlign is at least 2 KiB per
+        // pipe. Mesa ac_init_gfx9_ds_surface programs the aligned metadata
+        // base independently of the data base.
+        if h.base & ((1 << 15) - 1) != 0 || !h.pipe_aligned || h.depth_sw_mode != 24 || self.desc.levels != 1 {
+            return Err(metaclear::name::EXTENT_UNPROVEN);
+        }
+        let range = self.htile_layers((layer, 1)).ok_or(metaclear::name::EXTENT_UNPROVEN)?;
+        Ok(Some((range, h.stencil)))
+    }
+
     /// A residency upload reads guest bytes through this NativeLayout. The
     /// guest DB swizzle and HTILE controls are independent of Vulkan residency.
     pub(super) fn check_map_layout(

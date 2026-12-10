@@ -428,8 +428,14 @@ pub(super) fn dcc_bind(regs: &Regs, slot: u32, t: &TargetSpec) -> MetaBind {
 /// DB_STENCIL_CLEAR, DB_STENCIL_INFO.TILE_STENCIL_DISABLE; Mesa gfx103.json).
 pub(super) fn htile_bind(regs: &Regs, t: &TargetSpec) -> MetaBind {
     let HtileLayout { base, pipe_aligned, stencil_disabled } = htile_layout(regs, ctx_reg(regs, 0x28044));
-    let size = depth_layout::htile_stride(t, pipe_aligned)
-        .and_then(|stride| stride.checked_mul(u64::from(t.layers)).ok_or(metaclear::name::EXTENT_UNPROVEN));
+    // Mesa gfx103.json: DB_HTILE_SURFACE.VRS_HTILE_ENCODING selects a
+    // metadata representation independent of the pipe alignment bit.
+    let size = if ctx_reg(regs, 0x28ABC) & (3 << 19) != 0 {
+        Err(metaclear::name::EXTENT_UNPROVEN)
+    } else {
+        depth_layout::htile_stride(t, pipe_aligned)
+            .and_then(|stride| stride.checked_mul(u64::from(t.layers)).ok_or(metaclear::name::EXTENT_UNPROVEN))
+    };
     MetaBind {
         base,
         size,

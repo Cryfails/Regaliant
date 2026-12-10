@@ -480,8 +480,8 @@ mod tests {
         let mut st = MEM.lock();
         st.vmas.insert(base, vma(base, pages * PAGE, VmaKind::Direct, PHYS, "d"));
         st.vmas.insert(base + pages * PAGE, vma(base + pages * PAGE, 2 * PAGE, VmaKind::Flexible, 0, "f"));
-        st.dmem.insert(PHYS, DmemBlock { size: pages * PAGE, mtype: 3 });
-        st.dmem.insert(PHYS + pages * PAGE, DmemBlock { size: PAGE, mtype: 2 });
+        st.dmem.insert(PHYS, DmemBlock::test_block(pages * PAGE, 3));
+        st.dmem.insert(PHYS + pages * PAGE, DmemBlock::test_block(PAGE, 2));
         (base, PHYS)
     }
 
@@ -700,9 +700,9 @@ mod tests {
         {
             let mut st = MEM.lock();
             // Physical: pages 0..2 type 3, 2..4 type 3 (a second allocation), 4..6 type 5, 6..8 not allocated.
-            st.dmem.insert(PHYS, DmemBlock { size: 2 * PAGE, mtype: 3 });
-            st.dmem.insert(PHYS + 2 * PAGE, DmemBlock { size: 2 * PAGE, mtype: 3 });
-            st.dmem.insert(PHYS + 4 * PAGE, DmemBlock { size: 2 * PAGE, mtype: 5 });
+            st.dmem.insert(PHYS, DmemBlock::test_block(2 * PAGE, 3));
+            st.dmem.insert(PHYS + 2 * PAGE, DmemBlock::test_block(2 * PAGE, 3));
+            st.dmem.insert(PHYS + 4 * PAGE, DmemBlock::test_block(2 * PAGE, 5));
             st.vmas.insert(base, Vma { start: base, size, kind: VmaKind::Direct, prot: RW, phys: PHYS, mtype: 3, name: "d".into(), slots: 0, off: 0, born: 0 });
         }
         unsafe {

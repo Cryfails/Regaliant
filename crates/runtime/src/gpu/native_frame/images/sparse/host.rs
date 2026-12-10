@@ -132,8 +132,18 @@ impl UnitMap for ImageUnits {
     }
 
     fn extent(&self, part: Part) -> Option<(u64, u64)> {
-        units::guest_extent(&self.layout, self.base, self.levels, &self.fs, units::block_mode(&self.layout, &self.fs), part)
+        extent_of_plane(&self.layout, self.base, self.layers, self.levels, &self.fs, units::block_mode(&self.layout, &self.fs), part)
     }
+}
+
+fn extent_of_plane(layout: &NativeLayout, base: u64, layers: u32, levels: u32, fs: &FormatSparse, block_mode: bool, part: Part) -> Option<(u64, u64)> {
+    let (start, end) = units::guest_extent(layout, base, levels, fs, block_mode, part)?;
+    // A single opaque tail covers all array layers, including their
+    // separated runs of guest bytes, in the same Vulkan bind.
+    let last = if matches!(part, Part::Tail(_)) && fs.single_miptail() {
+        end.checked_add(layout.slice_size.checked_mul(u64::from(layers.checked_sub(1)?))?)?
+    } else { end };
+    Some((start, last))
 }
 
 /// The stencil plane's guest side of a depth and stencil image: the plane's layout and base (the game keeps it in memory of its own, one byte a texel) and
@@ -165,8 +175,8 @@ impl UnitMap for ImagePlanes {
         let Some(s) = &self.stencil else { return self.primary.extent(part) };
         let (levels, sfs) = (self.primary.levels, s.split.as_ref());
         match (part, sfs) {
-            (Part::Stencil(u), Some(f)) => units::guest_extent(&s.layout, s.base, levels, f, units::block_mode(&s.layout, f), Part::Unit(u)),
-            (Part::StencilTail(t), Some(f)) => units::guest_extent(&s.layout, s.base, levels, f, units::block_mode(&s.layout, f), Part::Tail(t)),
+            (Part::Stencil(u), Some(f)) => extent_of_plane(&s.layout, s.base, self.primary.layers, levels, f, units::block_mode(&s.layout, f), Part::Unit(u)),
+            (Part::StencilTail(t), Some(f)) => extent_of_plane(&s.layout, s.base, self.primary.layers, levels, f, units::block_mode(&s.layout, f), Part::Tail(t)),
             (Part::Stencil(_) | Part::StencilTail(_) | Part::Meta(_), _) => None,
             _ => self.primary.extent(part),
         }
@@ -178,7 +188,7 @@ impl UnitMap for ImagePlanes {
         let (levels, fs) = (self.primary.levels, &self.primary.fs);
         match part {
             Part::Unit(u) => units::guest_extent(&s.layout, s.base, levels, fs, false, Part::Unit(Unit { block: None, ..u })),
-            Part::Tail(t) => units::guest_extent(&s.layout, s.base, levels, fs, false, Part::Tail(t)),
+            Part::Tail(t) => extent_of_plane(&s.layout, s.base, self.primary.layers, levels, fs, false, Part::Tail(t)),
             _ => None,
         }
     }

@@ -488,6 +488,9 @@ pub trait Recorder {
     fn image_use(&mut self, image: vk::Image, aspect: vk::ImageAspectFlags, u: Use);
     /// Replay records on the main graphics/compute family. Live uses the recording slot's family.
     fn graphics_queue(&self) -> bool { true }
+    /// Take the command buffer at an out-of-rendering boundary and invalidate
+    /// any graphics state cached by the next caller of `recording`.
+    fn graphics_utility_cmd(&mut self) -> vk::CommandBuffer { self.cmd() }
     /// Emit a transfer clear after the caller admits the queue and transitions the image.
     /// VUID-vkCmdClearDepthStencilImage-commandBuffer-cmdpool: the pool "must support VK_QUEUE_GRAPHICS_BIT operations".
     fn clear_depth_stencil_image(&mut self, cmd: vk::CommandBuffer, image: vk::Image, range: vk::ImageSubresourceRange, value: vk::ClearDepthStencilValue) {
@@ -1982,6 +1985,9 @@ pub trait ImageStore {
         let _ = slot;
     }
     /// A live engine with a sparse binder (`images/sparse`): the store follows the game's map changes through it. Nothing by default.
+    fn preserve_sparse_depth(&mut self, _io: &mut Io<'_>, _change: &super::super::images::sparse::feed::ImageChange) -> bool { false }
+    fn abandon_sparse_depth(&mut self) {}
+    fn apply_sparse_depth(&mut self, _io: &mut Io<'_>, _changes: &[super::super::images::sparse::feed::ImageChange]) {}
     fn attach_sparse(&mut self, host: Option<super::super::images::sparse::host::SharedBinder>, lane: Arc<super::super::images::sparse::feed::SparseLane>, pending: Arc<super::super::images::sparse::host::PendingMaps>) {
         let _ = (host, lane, pending);
     }

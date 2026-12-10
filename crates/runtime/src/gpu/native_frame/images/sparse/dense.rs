@@ -384,8 +384,15 @@ impl NativeImages {
         // What each image needs, before anything is recorded (the store is borrowed here, recording takes it mutably).
         let mut jobs: Vec<Job> = Vec::new();
         let mut refused = Vec::new();
+        let mut depth = Vec::new();
         for (base, e) in self.surfaces.iter() {
             let Some(d) = &e.dense else { continue };
+            if e.depth_layout.is_some_and(|layout| e.samples > 1 || !layout.depth.is_plain() || layout.stencil.is_some_and(|s| !s.is_plain())) {
+                if d.meets(events) || e.stencil.is_some_and(|(start, len)| events.iter().any(|ev| ev.start < start + len && start < ev.end)) {
+                    depth.push(*base);
+                }
+                continue;
+            }
             if !d.meets(events) {
                 continue;
             }
@@ -449,6 +456,16 @@ impl NativeImages {
         }
         for (base, why) in refused {
             self.refuse_map_copy(io, base, why);
+        }
+        for base in depth {
+            match self.dense_depth_remap(io, base, events) {
+                Ok((zeroed, refilled)) => {
+                    done.images += 1;
+                    done.zeroed += zeroed;
+                    done.refilled += refilled;
+                }
+                Err(why) => self.refuse_map_copy(io, base, why),
+            }
         }
         if jobs.is_empty() {
             return Ok(done);

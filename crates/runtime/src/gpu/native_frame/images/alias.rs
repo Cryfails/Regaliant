@@ -137,7 +137,7 @@ impl Entry {
     pub(super) fn holes_for_plane(&self, plane: DsPlane, layers: (u32, u32)) -> CreatedHoles<'_> {
         let mut holes = self.holes();
         if let Some(contents) = &self.depth_contents {
-            if !self.pending.is_empty() && self.pending.iter().all(|n| matches!(n.as_str(), name::TARGET_HTILE | "target_depth" | name::TARGET_STENCIL)) {
+            if self.samples > 1 || (!self.pending.is_empty() && self.pending.iter().all(|n| matches!(n.as_str(), name::TARGET_HTILE | "target_depth" | name::TARGET_STENCIL))) {
                 holes.whole = contents.missing(plane, layers);
             }
         }

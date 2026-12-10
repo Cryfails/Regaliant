@@ -366,6 +366,7 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
     let headerless = shaders.as_ref().map_or_else(Vec::new, |s| super::issue::seam::ShaderStore::headerless_compute(s));
     let registry = Arc::new(issue::sched::SavedRegistry::unframed(host.clone(), headerless));
     if draws {
+        super::images::depth_restore::prepare();
         let mut images = super::images::NativeImages::new();
         if !a.dump.is_empty() || a.compare_gimg {
             images.log_writers();

@@ -1041,9 +1041,7 @@ impl Reader {
         if first as u64 + n.saturating_sub(1) > self.regs.array_mut(space).len() as u64 {
             self.skips.note_detail(name::REG_BEYOND_FILE, 1);
         }
-        for i in 1..n {
-            self.regs.set(space, first + (i - 1) as u32, p(i));
-        }
+        self.regs.set_run(space, first, n, p);
     }
 
     /// Our indirect register packets: memory holds `n` {offset, value} pairs.

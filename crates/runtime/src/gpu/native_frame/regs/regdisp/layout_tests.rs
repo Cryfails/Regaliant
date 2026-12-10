@@ -225,22 +225,145 @@ fn the_generated_table_is_sorted_inside_the_windows_and_has_no_empty_entry() {
     }
 }
 
-/// The hot path is the one bit test: every register with an entry has its attention bit, a register with neither an entry nor a class does not, and
-/// the refused set is unchanged (`tests.rs` holds the refused-only bitmap test).
+/// The write path is the one of the refused table: the attention bit is set for a refused register and for no register only because it has a layout
+/// entry (owner limit: no per-write cost on the bitmap). The layout key rides in the flag word the batch loops load anyway: a register with an entry
+/// has a key, and `probe` of it is 0 for a value that cannot count and not 0 for every value `Entry::flags` counts (it may be not 0 for a value
+/// that does not count: the cold `rescan` decides).
 #[test]
-fn the_attention_bit_covers_the_layout_registers_and_the_hot_path_has_no_other_test() {
+fn the_attention_bit_is_the_refused_set_and_the_probe_never_misses_a_counted_write() {
+    let mut keyed = 0;
     for e in entries() {
         let (space, index) = space_of_addr(e.addr).unwrap();
-        assert!(attn(space, index), "{:#x}", e.addr);
         assert!(has_entry(space, index as usize));
         assert!(std::ptr::eq(entry_of(space, index).unwrap(), entry_at(e.addr).unwrap()));
+        let refused = matches!(range_of(space, index).unwrap().disp, Disp::Refused(_));
+        assert_eq!(attn(space, index), refused, "{:#x}: the layout entry does not set the attention bit", e.addr);
+        let word = flag_word(space, index as usize);
+        assert_eq!(word & REFUSED_BIT != 0, refused, "{:#x}", e.addr);
+        assert_ne!(word & 0x1_FFFF_FFFF, 0, "{:#x} has a key", e.addr);
+        keyed += 1;
+        assert_eq!(word & EVERY_WRITE != 0, e.kind != Kind::Both || e.flags(0) != 0, "{:#x}: every write counts exactly when 0 does", e.addr);
+        let mut values = vec![0u32, u32::MAX, 0x5555_5555, 0xAAAA_AAAA];
+        values.extend((0..32).map(|b| 1u32 << b));
+        for f in e.enums {
+            let width = u32::from(f.hi) - u32::from(f.lo) + 1;
+            values.extend((0..(1u32 << width.min(12))).map(|v| v << f.lo));
+        }
+        for v in values {
+            if e.flags(v) != 0 {
+                assert_ne!(probe(word, v), 0, "{:#x} value {v:#x} counts, so its probe is not 0", e.addr);
+            }
+        }
     }
-    // DB_DEPTH_CONTROL (applied, both tables alike): no bit.
-    assert!(!attn(Space::Ctx, (0x28800 - CTX_BASE) / 4));
-    // An applied register with an entry takes the cold path and finds nothing at 0.
+    assert_eq!(keyed, 383);
+    // A register with no entry has no key and no probe, whatever it is written; the refused ones keep only their bit.
+    for a in [0x28800u32, 0x28780] {
+        let (space, index) = space_of_addr(a).unwrap();
+        assert!(!attn(space, index));
+        assert_eq!(flag_word(space, index as usize), 0);
+        assert_eq!(probe(flag_word(space, index as usize), u32::MAX), 0);
+    }
+    assert_eq!(probe(REFUSED_BIT, u32::MAX), 0, "the refused bit is not a layout probe");
+    assert_eq!(flag_word(Space::Ctx, CTX_DWORDS), 0);
+    // An applied register with an entry finds nothing at 0.
     let mut r = Regs::new();
     assert!(r.set(Space::Ctx, (0x28644 - CTX_BASE) / 4, 0));
     assert!(r.pending.is_empty());
+}
+
+/// Every route counts the same writes: one `set` each, a `set_run`, and a `apply_pairs` table give, for any run of writes, one count per write that
+/// `Entry::flags` counts, on the register the write went to, and keep every value. Runs start at every register with an entry and cover its
+/// neighbours (some with entries too), with a mix of values that count and that do not, so a run has none, some or all counting writes.
+#[test]
+fn every_route_counts_each_write_of_a_run_alike_and_keeps_the_values() {
+    let mut x = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    let mut total = 0u64;
+    for e in entries() {
+        let (space, index) = space_of_addr(e.addr).unwrap();
+        let file = match space {
+            Space::Ctx => CTX_DWORDS,
+            Space::Sh => SH_DWORDS,
+            Space::Uc => UC_DWORDS,
+        } as u32;
+        // The values that count for this register, and ones that do not.
+        let mut counting: Vec<u32> = (0..32).map(|b| 1u32 << b).filter(|&v| e.flags(v) != 0).collect();
+        counting.extend(e.enums.iter().flat_map(|f| f.values.iter().map(move |&(v, _)| v << f.lo)));
+        counting.retain(|&v| e.flags(v) != 0);
+        for round in 0..6 {
+            let len = [1usize, 2, 3, 5, 8, 13][round];
+            let first = index.min(file - len as u32);
+            let writes: Vec<(u32, u32)> = (0..len as u32)
+                .map(|k| {
+                    let r = next();
+                    let v = match r % 4 {
+                        0 => 0,
+                        1 => 0x3F,
+                        2 if !counting.is_empty() => counting[(r >> 8) as usize % counting.len()],
+                        _ => (r >> 16) as u32,
+                    };
+                    (first + k, v)
+                })
+                .collect();
+            let want: BTreeMap<String, u64> = {
+                let mut m = BTreeMap::new();
+                for &(i, v) in &writes {
+                    if flags(space, i, v) != 0 {
+                        *m.entry(layout_name(base(space) + 4 * i).to_string()).or_insert(0) += 1;
+                    }
+                }
+                m
+            };
+            total += want.values().sum::<u64>();
+            let layout_lines = |r: &mut Regs| -> BTreeMap<String, u64> { lines_of(r).into_iter().filter(|(k, _)| k.starts_with(NAME_PREFIX)).collect() };
+            let mut one_by_one = Regs::new();
+            for &(i, v) in &writes {
+                assert!(one_by_one.set(space, i, v));
+            }
+            let mut run = Regs::new();
+            run.set_run(space, first, len as u64 + 1, &|i| writes[i as usize - 1].1);
+            let mut pairs = Regs::new();
+            assert_eq!(apply_pairs(&mut pairs, space, len, |k| (0x1_0000 | writes[k].0, writes[k].1)), 0);
+            assert_eq!((&run.ctx, &run.sh, &run.uc), (&one_by_one.ctx, &one_by_one.sh, &one_by_one.uc), "values are kept as written");
+            assert_eq!((&pairs.ctx, &pairs.sh, &pairs.uc), (&one_by_one.ctx, &one_by_one.sh, &one_by_one.uc));
+            assert_eq!(layout_lines(&mut one_by_one), want, "set {:#x} round {round}", e.addr);
+            assert_eq!(layout_lines(&mut run), want, "set_run {:#x} round {round}", e.addr);
+            assert_eq!(layout_lines(&mut pairs), want, "apply_pairs {:#x} round {round}", e.addr);
+        }
+    }
+    assert!(total > 1_000, "the runs hold counting writes: {total}");
+}
+
+/// Must change nothing: runs and tables whose values set only bits both tables define alike (the values the saves write) count nothing by any route,
+/// and a run that reaches past the end of the file drops the writes outside it and counts only the ones inside, as `set` does.
+#[test]
+fn a_run_or_table_of_shared_bits_counts_nothing_and_a_run_past_the_file_is_cut() {
+    let ps = (0x28644 - CTX_BASE) / 4;
+    let mut r = Regs::new();
+    r.set_run(Space::Ctx, ps, 33, &|i| 0x3F | (1 << 10) | (i as u32 & 7));
+    assert!(r.pending.is_empty());
+    let table: Vec<(u32, u32)> = (0..32u32).map(|n| (ps + n, 0x3F)).collect();
+    let mut t = Regs::new();
+    assert_eq!(apply_pairs(&mut t, Space::Ctx, 32, |i| table[i]), 0);
+    assert!(t.pending.is_empty());
+    // A run past the end: the last register of the SH window, a counted value in each slot; only the register inside the file counts.
+    let last = SH_DWORDS as u32 - 1;
+    let mut a = Regs::new();
+    a.set_run(Space::Sh, last, 4, &|_| 1 << 5);
+    let mut b = Regs::new();
+    assert!(b.set(Space::Sh, last, 1 << 5));
+    assert_eq!((a.sh.clone(), lines_of(&mut a)), (b.sh.clone(), lines_of(&mut b)));
+    // A first index past the file writes nothing and counts nothing; a pair whose index is past the file is the caller's `beyond` count.
+    let mut c = Regs::new();
+    c.set_run(Space::Sh, SH_DWORDS as u32 + 5, 3, &|_| u32::MAX);
+    assert!(c.pending.is_empty() && c.sh.iter().all(|&v| v == 0));
+    assert_eq!(apply_pairs(&mut c, Space::Sh, 2, |i| (SH_DWORDS as u32 + i as u32, u32::MAX)), 2);
+    assert!(c.pending.is_empty());
 }
 
 /// A LOAD_*_REG pair table counts the same lines as the SET path, in one pass.
@@ -350,40 +473,254 @@ fn the_walk_counts_layout_labels_by_every_route_and_keeps_the_values() {
     assert_eq!(r.reg(Space::Ctx, ctx(0x286D8)), 1 << 6);
 }
 
-/// The cost of the layout test per write, in the real code, on a stream shaped like one 1-1 frame (383,839 writes, 36% to registers with a layout
-/// entry, the rest to registers both tables define alike). Run in release: `cargo test -p dsport --release regdisp_bench -- --ignored --nocapture`.
-/// Prints ns per write through `Regs::set` and through `apply_pairs`; the lead compares it with the base. Not a pass/fail test.
+/// A stream of register writes for `regdisp_bench`: (space, first register, values) runs. With `REGVALS=<regvals.tsv> REGVALS_SAVE=<save name>` (the
+/// cmdscan register value list: space, offset, value, written, ..., saves) the registers and values are the ones that save wrote, weighted by their
+/// write counts, in runs of consecutive registers (about 6, a SET packet). Without them the stream is synthetic: 36% of the writes to registers with a
+/// layout entry (value 0) and the rest to applied registers both tables define alike, as one 1-1 frame.
+fn bench_stream(n: usize, mean: u64) -> Vec<(Space, u32, Vec<u32>)> {
+    let mut x = 0x2545_F491u64;
+    let mut rng = move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    // (space, index) -> values with cumulative weights
+    let mut regs: BTreeMap<(u8, u32), Vec<(u32, u64)>> = BTreeMap::new();
+    if let (Ok(path), Ok(save)) = (std::env::var("REGVALS"), std::env::var("REGVALS_SAVE")) {
+        let text = std::fs::read_to_string(path).expect("REGVALS readable");
+        for l in text.lines().skip(1) {
+            let p: Vec<&str> = l.split('\t').collect();
+            if p.len() < 7 || !p[6].split(',').any(|s| s == save) {
+                continue;
+            }
+            let w: u64 = p[3].parse().unwrap_or(0);
+            let Ok(a) = u32::from_str_radix(p[1].trim_start_matches("0x"), 16) else { continue };
+            // A row with the value "other" stands for many values: any value, taken from the address.
+            let v = u32::from_str_radix(p[2].trim_start_matches("0x"), 16).unwrap_or_else(|_| 0x9E37_79B9u32.wrapping_mul(a ^ 0x5bd1_e995));
+            if w > 0 && let Some((sp, i)) = space_of_addr(a) {
+                regs.entry((sp as u8, i)).or_default().push((v, w));
+            }
+        }
+    } else {
+        let layout_regs: Vec<u32> = entries().iter().filter(|e| e.kind == Kind::Both && e.addr >= CTX_BASE && e.addr < 0x30000).map(|e| (e.addr - CTX_BASE) / 4).collect();
+        let plain: Vec<u32> = (0..CTX_DWORDS as u32).filter(|&i| !attn(Space::Ctx, i) && !has_entry(Space::Ctx, i as usize) && matches!(range_of(Space::Ctx, i).unwrap().disp, Disp::Applied(_))).collect();
+        let (l, p) = (layout_regs.len() as u64, plain.len().max(1) as u64);
+        for &i in &layout_regs {
+            regs.insert((0, i), vec![(0, 36 * p)]);
+        }
+        for &i in &plain {
+            regs.insert((0, i), vec![((rng() >> 20) as u32 | 1, 64 * l)]);
+        }
+    }
+    let list: Vec<((u8, u32), Vec<(u32, u64)>)> = regs
+        .into_iter()
+        .map(|(k, mut v)| {
+            let mut c = 0;
+            for e in v.iter_mut() {
+                c += e.1;
+                e.1 = c;
+            }
+            (k, v)
+        })
+        .collect();
+    let mut cum = Vec::new();
+    let mut c = 0;
+    for (_, v) in &list {
+        c += v.last().unwrap().1;
+        cum.push(c);
+    }
+    let pick = |k: usize, r: u64| -> u32 {
+        let v = &list[k].1;
+        let t = r % v.last().unwrap().1;
+        v.iter().find(|e| t < e.1).unwrap().0
+    };
+    let space_of = |s: u8| [Space::Ctx, Space::Sh, Space::Uc][s as usize];
+    let mut out = Vec::new();
+    let mut done = 0;
+    while done < n {
+        let t = rng() % c;
+        let k = cum.partition_point(|&e| e <= t);
+        let ((sp, i0), _) = &list[k];
+        let len = 1 + (rng() % (2 * mean - 1).max(1)) as usize;
+        let mut vals = vec![pick(k, rng())];
+        let mut j = k;
+        while vals.len() < len && j + 1 < list.len() && list[j + 1].0 == (*sp, i0 + vals.len() as u32) {
+            j += 1;
+            vals.push(pick(j, rng()));
+        }
+        done += vals.len();
+        out.push((space_of(*sp), *i0, vals));
+    }
+    out
+}
+
+/// The write path of `rperf-m2-int`, for the comparison: one bit test per write, nothing for the layout.
+fn base_pairs(regs: &mut Regs, space: Space, n: usize, pair: impl Fn(usize) -> (u32, u32)) -> usize {
+    let bits = bits(space);
+    let (arr, pending) = match space {
+        Space::Ctx => (&mut regs.ctx, &mut regs.pending),
+        Space::Sh => (&mut regs.sh, &mut regs.pending),
+        Space::Uc => (&mut regs.uc, &mut regs.pending),
+    };
+    let mut beyond = 0;
+    for i in 0..n {
+        let (o, v) = pair(i);
+        let index = (o & 0xFFFF) as usize;
+        match arr.get_mut(index) {
+            Some(slot) => {
+                *slot = v;
+                if bit(bits, index) {
+                    pending.note(space, index as u32);
+                }
+            }
+            None => beyond += 1,
+        }
+    }
+    beyond
+}
+
+/// `rperf-m2-int`'s SET packet loop (`set` per register).
+fn base_set(regs: &mut Regs, space: Space, first: u32, vals: &[u32]) {
+    for (k, &v) in vals.iter().enumerate() {
+        let index = first + k as u32;
+        let arr = regs.array_mut(space);
+        if let Some(slot) = arr.get_mut(index as usize) {
+            *slot = v;
+            if attn(space, index) {
+                regs.pending.note(space, index);
+            }
+        }
+    }
+}
+
+/// The per-write route of `rperf-m2-int` plus the layout (piece cgcmdlayout): the layout registers have their bit in the attention bitmap, and a
+/// write that takes the bit does a key probe and a call when it counts. Built here from the flag words (an approximation of that piece's loop).
+fn per_write_layout_pairs(regs: &mut Regs, space: Space, bitmap: &[u64], n: usize, pair: impl Fn(usize) -> (u32, u32)) -> usize {
+    let (arr, pending) = match space {
+        Space::Ctx => (&mut regs.ctx, &mut regs.pending),
+        Space::Sh => (&mut regs.sh, &mut regs.pending),
+        Space::Uc => (&mut regs.uc, &mut regs.pending),
+    };
+    let mut beyond = 0;
+    for i in 0..n {
+        let (o, v) = pair(i);
+        let index = (o & 0xFFFF) as usize;
+        match arr.get_mut(index) {
+            Some(slot) => {
+                *slot = v;
+                if bit(bitmap, index) {
+                    let f = flag_word(space, index);
+                    if f & REFUSED_BIT != 0 {
+                        pending.note(space, index as u32);
+                    }
+                    if probe(f, v) != 0 {
+                        pending.note_layout(space, index as u32, v);
+                    }
+                }
+            }
+            None => beyond += 1,
+        }
+    }
+    beyond
+}
+
+/// The cost of the layout label per frame, in the real code (`apply_pairs` and `Regs::set_run`) against the write path of `rperf-m2-int` and against
+/// the per-write layout route of piece cgcmdlayout, on a stream shaped like one 1-1 frame (383,839 writes, 81% by pair tables and 19% by SET packets).
+/// Run in release: `cargo test -p dsport --release regdisp_bench -- --ignored --nocapture` (set `REGVALS` and `REGVALS_SAVE` for the saved values).
+/// Prints ms per frame of each route and the blend; the lead compares them. Not a pass/fail test.
 #[test]
 #[ignore]
 fn regdisp_bench() {
     use std::time::Instant;
-    let layout_regs: Vec<u32> = entries().iter().filter(|e| e.kind == Kind::Both && e.addr >= CTX_BASE && e.addr < 0x30000).map(|e| (e.addr - CTX_BASE) / 4).collect();
-    let plain: Vec<u32> = (0..CTX_DWORDS as u32).filter(|&i| !attn(Space::Ctx, i) && matches!(range_of(Space::Ctx, i).unwrap().disp, Disp::Applied(_))).collect();
     let n = 383_839usize;
-    let mut table = Vec::with_capacity(n);
-    let mut x = 0x2545_F491u64;
-    for _ in 0..n {
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        let (list, value) = if x % 100 < 36 { (&layout_regs, 0) } else { (&plain, (x >> 20) as u32 | 1) };
-        table.push((list[(x >> 33) as usize % list.len()], value));
+    let sets = bench_stream(n, 6);
+    let mut tables: Vec<(Space, Vec<(u32, u32)>)> = Vec::new();
+    for (sp, first, vals) in &sets {
+        match tables.last_mut() {
+            Some((s, t)) if s == sp && t.len() < 23 => t.extend(vals.iter().enumerate().map(|(i, &v)| (first + i as u32, v))),
+            _ => tables.push((*sp, vals.iter().enumerate().map(|(i, &v)| (first + i as u32, v)).collect())),
+        }
     }
-    for (name, run) in [("set", false), ("apply_pairs", true)] {
+    let with_layout = |space: Space| -> Vec<u64> {
+        let mut b = bits(space).to_vec();
+        for e in entries() {
+            if let Some((sp, i)) = space_of_addr(e.addr) && sp == space {
+                b[i as usize >> 6] |= 1 << (i & 63);
+            }
+        }
+        b
+    };
+    let maps = [(Space::Ctx, with_layout(Space::Ctx)), (Space::Sh, with_layout(Space::Sh)), (Space::Uc, with_layout(Space::Uc))];
+    let best = |mut f: Box<dyn FnMut() + '_>| {
         let mut best = f64::MAX;
-        for _ in 0..60 {
-            let mut regs = Regs::new();
+        for _ in 0..80 {
             let t = Instant::now();
-            if run {
-                apply_pairs(&mut regs, Space::Ctx, table.len(), |i| table[i]);
-            } else {
-                for &(i, v) in &table {
-                    regs.set(Space::Ctx, i, v);
+            f();
+            best = best.min(t.elapsed().as_secs_f64());
+        }
+        best * 1e3
+    };
+    let mut r = Regs::new();
+    let base_p = best(Box::new(|| {
+        for (sp, t) in &tables {
+            base_pairs(&mut r, *sp, t.len(), |i| t[i]);
+        }
+        std::hint::black_box(&r);
+    }));
+    let cg_p = best(Box::new(|| {
+        for (sp, t) in &tables {
+            let m = &maps.iter().find(|m| m.0 == *sp).unwrap().1;
+            per_write_layout_pairs(&mut r, *sp, m, t.len(), |i| t[i]);
+        }
+        std::hint::black_box(&r);
+    }));
+    let mine_p = best(Box::new(|| {
+        for (sp, t) in &tables {
+            apply_pairs(&mut r, *sp, t.len(), |i| t[i]);
+        }
+        std::hint::black_box(&r);
+    }));
+    let base_s = best(Box::new(|| {
+        for (sp, first, vals) in &sets {
+            base_set(&mut r, *sp, *first, vals);
+        }
+        std::hint::black_box(&r);
+    }));
+    let mine_s = best(Box::new(|| {
+        for (sp, first, vals) in &sets {
+            r.set_run(*sp, *first, vals.len() as u64 + 1, &|i| vals[i as usize - 1]);
+        }
+        std::hint::black_box(&r);
+    }));
+    let cg_s = best(Box::new(|| {
+        for (sp, first, vals) in &sets {
+            for (k, &v) in vals.iter().enumerate() {
+                let index = first + k as u32;
+                if r.array_mut(*sp).get_mut(index as usize).map(|s| *s = v).is_some() {
+                    let m = &maps.iter().find(|m| m.0 == *sp).unwrap().1;
+                    if bit(m, index as usize) {
+                        let f = flag_word(*sp, index as usize);
+                        if f & REFUSED_BIT != 0 {
+                            r.pending.note(*sp, index);
+                        }
+                        if probe(f, v) != 0 {
+                            r.pending.note_layout(*sp, index, v);
+                        }
+                    }
                 }
             }
-            best = best.min(t.elapsed().as_secs_f64());
-            std::hint::black_box(&regs);
         }
-        println!("regdisp_bench {name}: {:.3} ms per frame of {n} writes, {:.3} ns per write", best * 1e3, best * 1e9 / n as f64);
-    }
+        std::hint::black_box(&r);
+    }));
+    let blend = |p: f64, s: f64| 0.81 * p + 0.19 * s;
+    println!("regdisp_bench pair tables (ms per frame of {n} writes): base {base_p:.4}, cgcmdlayout-like {cg_p:.4}, this piece {mine_p:.4}");
+    println!("regdisp_bench SET packets (ms per frame of {n} writes): base {base_s:.4}, cgcmdlayout-like {cg_s:.4}, this piece {mine_s:.4}");
+    println!(
+        "regdisp_bench blend (81% pair tables, 19% SET): base {:.4}, cgcmdlayout-like {:.4}, this piece {:.4}; this piece over base {:+.4} ms per frame",
+        blend(base_p, base_s),
+        blend(cg_p, cg_s),
+        blend(mine_p, mine_s),
+        blend(mine_p, mine_s) - blend(base_p, base_s)
+    );
 }

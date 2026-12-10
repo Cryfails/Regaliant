@@ -57,8 +57,8 @@ fn ranges_are_sorted_disjoint_and_cover_every_dword_of_each_file() {
     }
 }
 
-/// The attention bitmap is the refused set plus the registers with a layout entry, and nothing else (3,200 bytes in all); the refused-only
-/// bitmap is the refused set.
+/// The attention bitmap is the refused set and nothing else (3,200 bytes in all): the registers with a layout entry have no bit of their own (the
+/// layout label is probed in the batch loops, `layout_tests.rs`), and the flag word the batch loops read has the refused bit exactly there.
 #[test]
 fn the_bitmap_equals_the_refused_set() {
     let bytes: usize = [Space::Ctx, Space::Sh, Space::Uc].iter().map(|&s| bits(s).len() * 8).sum();
@@ -67,13 +67,13 @@ fn the_bitmap_equals_the_refused_set() {
     for (space, _, dwords) in files() {
         for i in 0..dwords as u32 {
             let want = matches!(range_of(space, i).unwrap().disp, Disp::Refused(_));
-            assert_eq!(super::refused(space, i), want, "{space:?} dword {i:#x}");
-            assert_eq!(attn(space, i), want || layout::entry_of(space, i).is_some(), "{space:?} dword {i:#x}");
+            assert_eq!(attn(space, i), want, "{space:?} dword {i:#x}");
+            assert_eq!(super::flag_word(space, i as usize) & super::REFUSED_BIT != 0, want, "{space:?} dword {i:#x}");
             refused += usize::from(want);
         }
         assert!(!attn(space, dwords as u32), "past the file there is no bit");
         assert!(!attn(space, u32::MAX));
-        assert!(!super::refused(space, dwords as u32));
+        assert_eq!(super::flag_word(space, dwords), 0, "past the file there is no flag word");
     }
     assert!(refused > 20_000 && refused < 25_600, "{refused}");
 }

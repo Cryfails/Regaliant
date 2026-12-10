@@ -428,9 +428,12 @@ fn mimg_slice_zero(lm: &Lanes, ins: &Inst) -> bool {
     slice_operand(ins).is_some_and(|r| lm.reg_range(r) == Some((0, 0)))
 }
 
-/// The address VGPR that holds the slice of a 2D-array image instruction of the forms `mimg_slice_zero` reads, else None.
+/// The address VGPR that holds the slice of a 2D-array image instruction of the forms `mimg_slice_zero` reads (a load, a store, an
+/// atomic, a sample without modifiers beyond the level), else None.
 pub(crate) fn slice_operand(ins: &Inst) -> Option<u16> {
-    if ins.mimg_dim() != 5 || ins.mimg_a16() || !matches!(ins.name(), Some("image_load" | "image_load_mip" | "image_store" | "image_store_mip" | "image_sample" | "image_sample_l" | "image_sample_lz")) {
+    // (An atomic's address row is the load's and the store's: RDNA 2 ISA, Table 42, `x, y, slice`.)
+    let atomic = ins.name().is_some_and(|n| n.starts_with("image_atomic_"));
+    if ins.mimg_dim() != 5 || ins.mimg_a16() || !(atomic || matches!(ins.name(), Some("image_load" | "image_load_mip" | "image_store" | "image_store_mip" | "image_sample" | "image_sample_l" | "image_sample_lz"))) {
         return None;
     }
     Some(ins.mimg_addr_vgpr(2) as u16)

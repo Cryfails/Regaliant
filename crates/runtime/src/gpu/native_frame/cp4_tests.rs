@@ -150,12 +150,14 @@ fn cp_write_voids_fill_proof_through_queue_host() {
     let i = BASE + 0x7010; // COPY_DATA immediate, 64-bit
     let j = BASE + 0x7100; // WRITE_DATA, address not incrementing, two dwords: the same dword written twice, each its own write
     let src = BASE + 0x5000;
-    let release = |addr: u64, data_sel: u32| pkt(op::RELEASE_MEM, &[0, data_sel << 29, lo(addr), hi(addr), 0x1234, 0, 0]);
+    // PAL `PM4_ME_RELEASE_MEM` ordinal2 event_index 11:8: 5 end_of_pipe, 6 shader_done are the forms the engine carries out (`release_mem`).
+    let release_at = |event_index: u32, addr: u64, data_sel: u32| pkt(op::RELEASE_MEM, &[event_index << 8, data_sel << 29, lo(addr), hi(addr), 0x1234, 0, 0]);
+    let release = |addr: u64, data_sel: u32| release_at(5, addr, data_sel);
     let stream = cat(&[
         pkt(op::WRITE_DATA, &[5 << 8, lo(a), hi(a), 1]),
         pkt(op::WRITE_DATA, &[5 << 8, lo(b), hi(b), 1, 2, 3]),
         release(c, 2),
-        release(d, 1),
+        release_at(6, d, 1),
         release(e, 3),
         pkt(op::DMA_DATA, &[2 << 29, 0xAB, 0, lo(f), hi(f), 32]),
         pkt(op::DMA_DATA, &[0, lo(src), hi(src), lo(g), hi(g), 16]),
@@ -193,6 +195,8 @@ fn cp_write_voids_fill_proof_through_queue_host() {
     // into a register, a DMA_DATA of no bytes and a wait: none of them writes guest memory, so the image store is told nothing.
     let quiet = cat(&[
         pkt(op::WRITE_DATA, &[0, 0x1000, 0, 7]),
+        release_at(0, c, 2), // an event_index the engine does not carry out writes nothing
+        release_at(7, d, 1),
         pkt(op::SET_CONTEXT_REG, &[5, 0x999]),
         pkt(op::COPY_DATA, &[2, lo(src), hi(src), 0x2000, 0]),
         pkt(op::DMA_DATA, &[2 << 29, 0xAB, 0, lo(f), hi(f), 0]),

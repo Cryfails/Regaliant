@@ -922,7 +922,6 @@ mod busy_tests {
             }
         }
         let _serial = PORT_TEST.lock();
-        let _serial_unit = super::tests::PORT_LOCK.lock();
         let _reset = ResetPort;
         let busy_of = |h: i32| -> Vec<i32> { (0..16).filter(|&i| buffer_busy(h, i)).collect() };
         let flip = |index: i32, ready: bool, ticket: u64| Flip { index, arg: 0, submit_tsc: 0, ready, ticket, cpu: false };

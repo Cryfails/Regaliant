@@ -288,7 +288,7 @@ impl SavedStore {
         // A store of bindless programs (`m1-store/bindless-*`): the draws' keys are of the bindless form.
         crate::gpu::native_pass::direct::store::tool::set_bindless_records(crate::gpu::native_pass::direct::store::shared::is_bindless_root(root));
         let (store, keys) = NativeStore::load_shared(c, root, name)?;
-        let (compute, report) = startup::load_shared_compute(c, root, &keys, whole)?;
+        let (compute, report) = startup::load_shared_compute(c, root, &keys, whole, false)?;
         println!("shared store {name}: {} graphics keys, {} compute programs loaded ({} with no lowering again), {} failed to load", keys.graphics.len(), report.loaded, report.trusted, report.failed.len());
         let intern = crate::gpu::native_pass::direct::store::shared::intern;
         let refusals = keys.dispatch.iter().map(|(p, n)| (*p, intern(n))).collect();
@@ -365,8 +365,8 @@ pub fn live_headerless_compute() -> Option<&'static [u64]> {
 }
 
 impl SavedStore {
-    /// The live engine's store: every key of every key list under the shared store `root` (no save, so no one list), with no
-    /// compile. Vulkan is up (the shader-object device). Reads the store; writes nothing.
+    /// Load the shared store before the first frame. Shader objects whose binaries Vulkan rejects are rebuilt in
+    /// memory from the store's checked SPIR-V. The persistent store is read only.
     pub fn open_live(root: &Path) -> Result<SavedStore, String> {
         let c = crate::gpu::vk::ctx();
         // A store of bindless programs (`m1-store/bindless-*`): the draws' keys are of the bindless form, as `open_shared` takes them.
@@ -380,7 +380,7 @@ impl SavedStore {
         }
         let t = std::time::Instant::now();
         let (store, keys) = NativeStore::load_shared_all(c, root)?;
-        let (compute, report) = startup::load_shared_compute(c, root, &keys, whole)?;
+        let (compute, report) = startup::load_shared_compute(c, root, &keys, whole, true)?;
         crate::info!(
             "live store {}: {} graphics keys, {} compute programs loaded ({} with no lowering again), {} failed to load, {} ms (the whole store before the first flip; compute objects {} ms on {} threads, {} ms of work)",
             root.display(), keys.graphics.len(), report.loaded, report.trusted, report.failed.len(), t.elapsed().as_millis(),
@@ -645,7 +645,7 @@ mod tests {
         let t = std::time::Instant::now();
         let (_store, keys) = NativeStore::load_shared_all(c, &root).unwrap();
         let graphics_ms = t.elapsed().as_millis();
-        let (compute, report) = startup::load_shared_compute(c, &root, &keys, false).unwrap();
+        let (compute, report) = startup::load_shared_compute(c, &root, &keys, false, true).unwrap();
         let total = t.elapsed().as_millis() as u64;
         println!("{}", live_phases_line(total, &report));
         println!("graphics half {graphics_ms} ms; compute half {} ms; {} compute programs loaded, {} failed", total as u128 - graphics_ms, report.loaded, report.failed.len());
@@ -655,7 +655,7 @@ mod tests {
         few.compute = keys.compute.iter().copied().step_by(12).collect();
         // One load thread for this thread's loads only (the process environment is no test's to set).
         let _one_thread = crate::mem::test_state::set_load_threads(1);
-        let (_one, one) = startup::load_shared_compute(c, &root, &few, false).unwrap();
+        let (_one, one) = startup::load_shared_compute(c, &root, &few, false, true).unwrap();
         let r = &one.records;
         println!(
             "one thread, {} of {} programs: records wall {} ms (read {} lowered again {} compared {} ms), objects wall {} ms (file {} recipe {} driver {} ms)",

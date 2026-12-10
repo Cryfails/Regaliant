@@ -341,6 +341,17 @@ pub(in crate::gpu::native_pass::direct) fn load<'a>(
     create_objects(c, d, program, headers, vk::ShaderCodeTypeEXT::BINARY, vs.bytes(), fs.as_ref().map(Aligned::bytes))
 }
 
+/// The SPIR-V creation path used by preparation and by live shared-store recovery.
+pub(super) fn create_spirv<'a>(
+    c: &'a runtime_vk::Ctx, d: &'a Device, program: &Program, headers: Headers, vs: &[u32], fs: Option<&[u32]>,
+) -> Result<(Objects<'a>, u128), vk::Result> {
+    fn bytes(words: &[u32]) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), std::mem::size_of_val(words)) }
+    }
+    create_objects(c, d, program, headers, vk::ShaderCodeTypeEXT::SPIRV, bytes(vs), fs.map(bytes))
+        .map_err(|(error, _)| error)
+}
+
 pub(in crate::gpu::native_pass::direct) struct Sources {
     pub vs: Vec<u32>,
     pub fs: Option<Vec<u32>>,
@@ -406,11 +417,7 @@ impl Sources {
     pub fn create<'a>(
         &self, c: &'a runtime_vk::Ctx, d: &'a Device, program: &Program, headers: Headers,
     ) -> Result<(Objects<'a>, u128), vk::Result> {
-        fn bytes(words: &[u32]) -> &[u8] {
-            unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), std::mem::size_of_val(words)) }
-        }
-        create_objects(c, d, program, headers, vk::ShaderCodeTypeEXT::SPIRV, bytes(&self.vs), self.fs.as_deref().map(bytes))
-            .map_err(|(error, _)| error)
+        create_spirv(c, d, program, headers, &self.vs, self.fs.as_deref())
     }
 
     pub fn nonce(&mut self, value: u32) {

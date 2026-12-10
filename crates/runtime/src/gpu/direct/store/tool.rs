@@ -127,6 +127,12 @@ impl Folder {
     pub(super) fn check_module(
         &self, id: u64, stage: &str, hash: u64, offer: &crate::gpu::offer::Offer,
     ) -> Result<(), &'static str> {
+        self.checked_module(id, stage, hash, offer).map(|_| ())
+    }
+
+    fn checked_module(
+        &self, id: u64, stage: &str, hash: u64, offer: &crate::gpu::offer::Offer,
+    ) -> Result<Vec<u8>, &'static str> {
         let path = self.module_path(id, stage).map_err(|_| "shader_store_spirv_unreadable")?;
         let bytes = read_limited(&path, MAX_BINARY_BYTES).map_err(|_| "shader_store_spirv_unreadable")?;
         if bytes.len() % 4 != 0 || bytes.len() < 20 || !bytes.starts_with(&0x0723_0203u32.to_le_bytes()) || checksum(&bytes) != hash {
@@ -134,8 +140,17 @@ impl Folder {
         }
         match offer.module_missing_bytes(&bytes) {
             Some(missing) => Err(missing.detail()),
-            None => Ok(()),
+            None => Ok(bytes),
         }
+    }
+
+    /// Recheck the sealed SPIR-V witness on the cold retry path and return aligned words for Vulkan.
+    pub(super) fn spirv_words(
+        &self, id: u64, stage: &str, hash: u64, offer: Option<&crate::gpu::offer::Offer>,
+    ) -> Result<Vec<u32>, &'static str> {
+        let offer = offer.ok_or("shader_store_spirv_offer_unavailable")?;
+        let bytes = self.checked_module(id, stage, hash, offer)?;
+        Ok(bytes.chunks_exact(4).map(|word| u32::from_le_bytes(word.try_into().unwrap())).collect())
     }
 
     /// A stage's canonical driver input (`reuse`): written by every build, full or with reuse.
@@ -324,6 +339,16 @@ pub(super) fn attempt<T>(
     validate: impl FnOnce(&Binaries) -> Result<(), String>,
     load: impl FnOnce(&Binaries) -> Result<(T, u128), (vk::Result, u128)>,
 ) -> Attempt<T> {
+    attempt_rebuilding(folder, id, headers, offer, validate, load, None::<fn() -> Result<T, ReloadError>>)
+}
+
+pub(super) fn attempt_rebuilding<T>(
+    folder: &Folder, id: u64, headers: Headers,
+    offer: Option<&crate::gpu::offer::Offer>,
+    validate: impl FnOnce(&Binaries) -> Result<(), String>,
+    load: impl FnOnce(&Binaries) -> Result<(T, u128), (vk::Result, u128)>,
+    rebuild: Option<impl FnOnce() -> Result<T, ReloadError>>,
+) -> Attempt<T> {
     let read = Instant::now();
     let binaries = folder.read(id, headers).and_then(|binaries| {
         validate(&binaries).map_err(ReloadError::Failed)?;
@@ -345,11 +370,37 @@ pub(super) fn attempt<T>(
             }
             Err((error, us)) => {
                 create_us = us;
-                Err(shader_error(error))
+                // Vulkan, Binary Shader Compatibility: this result means "the provided
+                // binary shader code is not compatible with the device." Other failures stand.
+                if error == vk::Result::INCOMPATIBLE_SHADER_BINARY_EXT && let Some(rebuild) = rebuild {
+                    let start = Instant::now();
+                    let rebuilt = rebuild().map(|objects| (objects, binaries.recipes));
+                    create_us += start.elapsed().as_micros();
+                    rebuilt
+                } else {
+                    Err(shader_error(error))
+                }
             }
         }
     });
     Attempt { result, read_us, create_us }
+}
+
+pub(super) fn rebuild_graphics<T>(
+    folder: &Folder, id: u64, headers: Headers, offer: Option<&crate::gpu::offer::Offer>,
+    create: impl FnOnce(&[u32], Option<&[u32]>) -> Result<T, vk::Result>,
+) -> Result<T, ReloadError> {
+    let stage = |name, header: super::BinaryHeader| {
+        let words = folder.spirv_words(id, name, header.spirv_hash, offer).map_err(ReloadError::ShaderModule)?;
+        spirv_code::float_check(&words).map_err(ReloadError::ShaderModule)?;
+        Ok(words)
+    };
+    let vs = stage("vs", headers.vs)?;
+    let fs = headers.fs.map(|header| stage("fs", header)).transpose()?;
+    create(&vs, fs.as_deref()).map_err(|error| {
+        crate::warn!("native shader SPIR-V rebuild failed for {id:016x}: {error:?}");
+        ReloadError::ShaderModule("shader_store_spirv_rebuild_failed")
+    })
 }
 
 fn hex_id(text: &str) -> Option<u64> {
@@ -1401,6 +1452,75 @@ mod tests {
                 assert!(loaded.result.is_ok());
                 assert_eq!(loaded.create_us, 1);
             }
+        }
+    }
+
+    #[test]
+    fn live_graphics_load_rebuilds_rejected_binaries_from_the_witnesses() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let root = Temp::new();
+        let offer = crate::gpu::offer::Offer::from_report(crate::gpu::offer::Report::everything());
+        let (id, vs_words, fs_words) = (7, [0x0723_0203, 0x10000, 0, 1, 0], [0x0723_0203, 0x10000, 0, 2, 0]);
+        let header = |stage, next_stage, words: &[u32]| BinaryHeader {
+            stage, next_stage, spirv_hash: super::super::words_hash(words),
+            bindings_hash: 9, subgroup_size: 0, ps_facts: PsFacts::default(),
+        };
+
+        for pixel in [false, true] {
+            let folder = Folder::new(&root.0.join(format!("pixel-{pixel}")), &identity()).unwrap();
+            let headers = Headers {
+                vs: header(1, if pixel { 16 } else { 0 }, &vs_words),
+                fs: pixel.then(|| header(16, 0, &fs_words)),
+            };
+            let mut pair = binary(5);
+            if pixel {
+                let mut rows = pair.recipes.vs.clone();
+                rows[0].flags = 16;
+                pair.fs = Some(vec![6]);
+                pair.recipes.fs = Some(rows);
+            }
+            folder.write_pair(id, headers, pair).unwrap();
+            folder.publish_identity().unwrap();
+            for (stage, words) in [("vs", Some(&vs_words)), ("fs", pixel.then_some(&fs_words))] {
+                if let Some(words) = words {
+                    let bytes: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+                    fs::write(folder.module_path(id, stage).unwrap(), bytes).unwrap();
+                }
+            }
+
+            let calls = std::cell::Cell::new(0);
+            let load = |result| attempt_rebuilding(&folder, id, headers, Some(&offer), |_| Ok(()),
+                |stored| {
+                    assert_eq!(stored.vs, [5]);
+                    assert_eq!(stored.fs.as_deref(), pixel.then_some(&[6][..]));
+                    result
+                }, Some(|| rebuild_graphics(&folder, id, headers, Some(&offer), |vs, fs| {
+                    calls.set(calls.get() + 1);
+                    assert_eq!(vs, vs_words);
+                    assert_eq!(fs, pixel.then_some(fs_words.as_slice()));
+                    Ok(42)
+                })));
+            assert_eq!(load(Ok((12, 1))).result.unwrap().0, 12);
+            assert!(matches!(load(Err((vk::Result::ERROR_DEVICE_LOST, 1))).result,
+                Err(ReloadError::Vulkan(vk::Result::ERROR_DEVICE_LOST))));
+            assert_eq!(calls.get(), 0);
+            let rejected = Err((vk::Result::INCOMPATIBLE_SHADER_BINARY_EXT, 1));
+            let rebuilt = load(rejected).result.unwrap();
+            assert_eq!(rebuilt.0, 42);
+            assert_eq!(rebuilt.1.fs.is_some(), pixel);
+            assert_eq!(calls.get(), 1);
+            assert_eq!(folder.read(id, headers).unwrap().vs, [5], "in-memory recovery leaves the stored payload intact");
+
+            assert!(matches!(attempt(&folder, id, headers, Some(&offer), |_| Ok(()), |_| rejected).result,
+                Err(ReloadError::Incompatible)));
+            // A witness changed between the binary validation and the retry is refused again.
+            let stage = if pixel { "fs" } else { "vs" };
+            let witness = folder.module_path(id, stage).unwrap();
+            let corrupted = attempt_rebuilding(&folder, id, headers, Some(&offer), |_| Ok(()), |_| {
+                fs::write(&witness, [0; 20]).unwrap();
+                rejected
+            }, Some(|| rebuild_graphics(&folder, id, headers, Some(&offer), |_, _| panic!("changed witness"))));
+            assert!(matches!(corrupted.result, Err(ReloadError::ShaderModule("shader_store_spirv_differs"))));
         }
     }
 

@@ -1600,13 +1600,20 @@ fn init_inner() -> Result<(), String> {
             let mut tci = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
             device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut tci), None).map_err(vk_lost("vkCreateSemaphore")).map_err(|e| format!("effects timeline semaphore: {e}"))?
         };
-        let pbin = if pbins { pbin::Fns::load(&instance, pdev, device.handle()) } else { None };
-        if pbins {
-            match &pbin {
-                Some(_) => crate::info!("Vulkan pipeline binaries: on"),
-                None => crate::warn!("Vulkan pipeline binaries: the commands are missing (off)"),
+        let pbin = if pbins {
+            match pbin::Fns::load(&instance, device.handle(), device_digest.as_deref()) {
+                Ok(fns) => {
+                    crate::info!("Vulkan pipeline binaries: on");
+                    Some(fns)
+                }
+                Err(why) => {
+                    crate::warn!("Vulkan pipeline binaries: off ({why})");
+                    None
+                }
             }
-        }
+        } else {
+            None
+        };
         let direct = if direct_boot { direct::Enable::finish(direct_features, &instance, pdev, &device) } else { None };
         if live_frame && direct.is_none() {
             crate::warn!("native_frame live: VK_EXT_shader_object (or its shaderObject feature) is not offered by this card: the live consumers are refused");

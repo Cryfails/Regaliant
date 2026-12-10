@@ -321,7 +321,7 @@ pub(super) fn make_binary(c: &runtime_vk::Ctx, d: &Device, folder: &Folder, lowe
     super::timer::note_payloads(true, false, 1);
     let start = Instant::now();
     let span = super::timer::begin();
-    let object = create(c, d, program, vk::ShaderCodeTypeEXT::SPIRV, spirv)?;
+    let object = create_spirv(c, d, program, &lowered.spirv)?;
     let create_us = start.elapsed().as_micros();
     span.end(super::timer::Phase::CmpDriver);
     let span = super::timer::begin();
@@ -338,9 +338,23 @@ pub(super) fn make_binary(c: &runtime_vk::Ctx, d: &Device, folder: &Folder, lowe
 fn verify_reused(result: Result<(), Refusal>) -> Result<bool, Refusal> {
     match result {
         Ok(()) => Ok(true),
-        Err(r) if r.name == refusal::CREATE && r.detail == format!("{:?}", vk::Result::INCOMPATIBLE_SHADER_BINARY_EXT) => Ok(false),
+        Err(r) if binary_incompatible(&r) => Ok(false),
         Err(r) => Err(Refusal::with(refusal::RELOAD, r.to_string())),
     }
+}
+
+fn binary_incompatible(r: &Refusal) -> bool {
+    r.name == refusal::CREATE && r.detail == "INCOMPATIBLE_SHADER_BINARY_EXT"
+}
+
+fn create_spirv(c: &runtime_vk::Ctx, d: &Device, program: &ComputeProgram, words: &[u32]) -> Result<ComputeObject, Refusal> {
+    create(c, d, program, vk::ShaderCodeTypeEXT::SPIRV, words_as_bytes(words))
+}
+
+fn rebuild_rejected_compute<T>(
+    result: Result<T, Refusal>, enabled: bool, rebuild: impl FnOnce() -> Result<T, Refusal>,
+) -> Result<T, Refusal> {
+    result.or_else(|error| if enabled && binary_incompatible(&error) { rebuild() } else { Err(error) })
 }
 
 #[cfg(test)]
@@ -357,15 +371,30 @@ fn reused_compute_shader_rebuilds_only_after_binary_incompatibility() {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn live_compute_rebuilds_only_a_rejected_binary() {
+    let error = || Refusal::with(refusal::CREATE, format!("{:?}", vk::Result::INCOMPATIBLE_SHADER_BINARY_EXT));
+    assert_eq!(rebuild_rejected_compute(Err(error()), true, || Ok(42)), Ok(42));
+    assert_eq!(rebuild_rejected_compute(Ok(12), true, || panic!("accepted binary")), Ok(12));
+    assert_eq!(rebuild_rejected_compute::<()>(Err(error()), false, || panic!("saved loader")), Err(error()));
+    for failure in [Refusal::new(refusal::RECIPE_DIFFERS),
+        Refusal::with(refusal::CREATE, format!("{:?}", vk::Result::ERROR_DEVICE_LOST))] {
+        assert_eq!(rebuild_rejected_compute::<()>(Err(failure.clone()), true, || panic!("unrelated failure")), Err(failure));
+    }
+    let bad_source = Refusal::new("shader_store_spirv_differs");
+    assert_eq!(rebuild_rejected_compute::<()>(Err(error()), true, || Err(bad_source.clone())), Err(bad_source));
+}
+
 /// The object of a stored program from its saved binary (checked against the record).
 fn reload(c: &runtime_vk::Ctx, d: &Device, folder: &Folder, program: &ComputeProgram) -> Result<ComputeObject, Refusal> {
-    reload_with_rows_timed(c, d, folder, program, &mut [0; 3]).map(|(object, _)| object)
+    reload_with_rows_timed(c, d, folder, program, &mut [0; 3], false).map(|(object, _)| object)
 }
 
 /// `reload`, and the recipe rows the binary holds (read, and validated against the record by `recipe::validate`), with its time
 /// split into `us`: the binary file read, the recipe check, the driver's object creation.
 fn reload_with_rows_timed(
-    c: &runtime_vk::Ctx, d: &Device, folder: &Folder, program: &ComputeProgram, us: &mut [u128; 3],
+    c: &runtime_vk::Ctx, d: &Device, folder: &Folder, program: &ComputeProgram, us: &mut [u128; 3], rebuild_rejected: bool,
 ) -> Result<(ComputeObject, Vec<recipe::RecipeRow>), Refusal> {
     let t = Instant::now();
     let path = folder.binary_path(program.id(), "cs").map_err(|e| Refusal::with(refusal::BINARY_UNREADABLE, e))?;
@@ -378,15 +407,20 @@ fn reload_with_rows_timed(
     let t = Instant::now();
     let spec = program.cs.key_spec().map_err(|e| Refusal::with(refusal::RECIPE_DIFFERS, e))?;
     recipe::validate(&rows, &spec, &program.cs, &program.recipe_bindings()).map_err(|e| Refusal::with(refusal::RECIPE_DIFFERS, e))?;
-    if let Some(offer) = crate::gpu::offer::shader_current() {
+    let offer = crate::gpu::offer::shader_current();
+    if let Some(offer) = offer {
         folder.check_module(program.id(), "cs", program.cs.spirv_hash, offer).map_err(Refusal::new)?;
     }
     us[1] = t.elapsed().as_micros();
     let t = Instant::now();
     let aligned = Aligned::from_bytes(&binary);
-    let made = create(c, d, program, vk::ShaderCodeTypeEXT::BINARY, aligned.bytes()).map(|object| (object, rows));
+    let made = create(c, d, program, vk::ShaderCodeTypeEXT::BINARY, aligned.bytes());
+    let made = rebuild_rejected_compute(made, rebuild_rejected, || {
+        let words = folder.spirv_words(program.id(), "cs", program.cs.spirv_hash, offer).map_err(Refusal::new)?;
+        create_spirv(c, d, program, &words)
+    });
     us[2] = t.elapsed().as_micros();
-    made
+    made.map(|object| (object, rows))
 }
 
 /// Builds every shape of `input`'s `compute` directory into `store` (records) and `folder` (binaries). One
@@ -450,7 +484,7 @@ pub(crate) struct LoadReport {
 /// binaries read and checked, the objects created and given to the index.
 pub(crate) fn load(c: &runtime_vk::Ctx, d: &Device, folder: &Folder, store: &Path) -> Result<(ComputeIndex, LoadReport), String> {
     let (programs, census) = compute::load_programs(store)?;
-    load_with(c, d, programs, census, &|_| Ok(Folder { dir: folder.dir.clone(), identity: folder.identity.clone() }))
+    load_with(c, d, programs, census, false, &|_| Ok(Folder { dir: folder.dir.clone(), identity: folder.identity.clone() }))
 }
 
 /// The shared store's compute programs for the keys of a save: each entry's record and binary sit in a folder
@@ -459,10 +493,10 @@ pub(crate) fn load(c: &runtime_vk::Ctx, d: &Device, folder: &Folder, store: &Pat
 /// `trusted`: the set's completion record is valid for this card and driver (`startup::whole_set_record`), so each record is read,
 /// its binary checked against it (`reload_with_rows_timed`: the card's identity, the SPIR-V and bindings hashes, the program id, the
 /// recipe against the record) and its resource list read from the binary's own recipe rows; nothing is lowered again. A record or
-/// binary that does not check is not trusted: it is counted by name and left out, and a dispatch of it is a named miss, never a
-/// compile. Not trusted: each record is lowered again as a load check (`compute::load_programs_at`), as before.
+/// binary that fails validation is a named miss. Live startup retries driver incompatibility with the checked SPIR-V.
+/// Without a trusted completion record, each record is lowered again as a load check.
 pub(super) fn load_shared(
-    c: &runtime_vk::Ctx, d: &Device, root: &super::shared::SharedRoot, keys: &BTreeSet<u64>, trusted: bool,
+    c: &runtime_vk::Ctx, d: &Device, root: &super::shared::SharedRoot, keys: &BTreeSet<u64>, trusted: bool, rebuild_rejected: bool,
 ) -> Result<(ComputeIndex, LoadReport), String> {
     let start = Instant::now();
     let mut paths = Vec::new();
@@ -473,10 +507,10 @@ pub(super) fn load_shared(
     }
     let paths_us = start.elapsed().as_micros();
     let (mut out, records) = if trusted {
-        (load_trusted(c, d, paths, &|id| root.entry_folder(id))?, compute::RecordPhases::default())
+        (load_trusted(c, d, paths, rebuild_rejected, &|id| root.entry_folder(id))?, compute::RecordPhases::default())
     } else {
         let (programs, census, records) = compute::load_programs_timed(paths, super::startup::load_threads())?;
-        (load_with(c, d, programs, census, &|id| root.entry_folder(id))?, records)
+        (load_with(c, d, programs, census, rebuild_rejected, &|id| root.entry_folder(id))?, records)
     };
     out.1.paths_us = paths_us;
     out.1.records = records;
@@ -500,7 +534,7 @@ fn progress_step(total: usize) -> usize {
     (total / 20).max(64)
 }
 
-fn load_trusted(c: &runtime_vk::Ctx, d: &Device, paths: Vec<std::path::PathBuf>, folder_of: FolderOf<'_>) -> Result<(ComputeIndex, LoadReport), String> {
+fn load_trusted(c: &runtime_vk::Ctx, d: &Device, paths: Vec<std::path::PathBuf>, rebuild_rejected: bool, folder_of: FolderOf<'_>) -> Result<(ComputeIndex, LoadReport), String> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let mut report = LoadReport::default();
     let total = paths.len();
@@ -513,7 +547,7 @@ fn load_trusted(c: &runtime_vk::Ctx, d: &Device, paths: Vec<std::path::PathBuf>,
             let program = ComputeProgram::read(path).map_err(|e| (0, Refusal::with("compute_record_unreadable", e)))?;
             let id = program.id();
             let folder = folder_of(id).map_err(|e| (id, Refusal::with(refusal::BINARY_UNREADABLE, e)))?;
-            let (object, rows) = reload_with_rows_timed(c, d, &folder, &program, &mut parts).map_err(|r| (id, r))?;
+            let (object, rows) = reload_with_rows_timed(c, d, &folder, &program, &mut parts, rebuild_rejected).map_err(|r| (id, r))?;
             match compute::resources_of_recipe(&rows) {
                 Some(resources) => Ok((program, object, resources, rows)),
                 None => {
@@ -563,7 +597,7 @@ fn load_trusted(c: &runtime_vk::Ctx, d: &Device, paths: Vec<std::path::PathBuf>,
 }
 
 fn load_with(
-    c: &runtime_vk::Ctx, d: &Device, programs: Vec<Lowered>, census: Census, folder_of: FolderOf<'_>,
+    c: &runtime_vk::Ctx, d: &Device, programs: Vec<Lowered>, census: Census, rebuild_rejected: bool, folder_of: FolderOf<'_>,
 ) -> Result<(ComputeIndex, LoadReport), String> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let mut report = LoadReport { census, ..Default::default() };
@@ -577,7 +611,7 @@ fn load_with(
         let start = Instant::now();
         let mut parts = [0u128; 3];
         let out = folder_of(lowered.program.id()).map_err(|e| e.to_string())
-            .map(|folder| reload_with_rows_timed(c, d, &folder, &lowered.program, &mut parts).map(|(object, _)| object));
+            .map(|folder| reload_with_rows_timed(c, d, &folder, &lowered.program, &mut parts, rebuild_rejected).map(|(object, _)| object));
         let n = done.fetch_add(1, Ordering::Relaxed) + 1;
         if n % step == 0 || n == total {
             progress("compute", n, total);

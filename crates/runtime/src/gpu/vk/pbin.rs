@@ -5,11 +5,8 @@
 //! checked against the driver when the device is made (`supported`: its
 //! properties and features read back as vulkaninfo reports them).
 //!
-//! On the RTX 4090's driver (610.88) a query of the global key
-//! (vkGetPipelineKeyKHR without a create info) made every later
-//! vkCreatePipelineBinariesKHR fault in the driver (outside the validation
-//! layer; `dsport --pb-test`): it is not made, the store keys binaries by the
-//! device's pipeline cache UUID and driver version instead (`Fns::global`).
+//! Persisted pipeline binaries require the global Vulkan pipeline key plus
+//! the logical device's enabled extensions and features (`Fns::global`).
 //!
 //! The pipeline's own key is the spec's per-pipeline check (vkGetPipelineKeyKHR with a
 //! create info, `Fns::pipeline_key`). Vulkan spec, vkGetPipelineKeyKHR: "the key works as a way
@@ -153,9 +150,7 @@ type ReleaseFn = unsafe extern "system" fn(vk::Device, *const ReleaseInfo, *cons
 /// vkGetPipelineKeyKHR(device, pPipelineCreateInfo, pPipelineKey).
 type PipelineKeyFn = unsafe extern "system" fn(vk::Device, *const PipelineCreateInfo, *mut Key) -> vk::Result;
 
-/// The extension's commands on the device, and the store's compatibility
-/// key (binaries stored under another one are not used): the device's
-/// pipeline cache UUID, driver version, vendor and device ids.
+/// The extension's commands on the device and its persisted compatibility key.
 pub struct Fns {
     device: vk::Device,
     create: CreateFn,
@@ -164,6 +159,8 @@ pub struct Fns {
     release: ReleaseFn,
     pipeline_key: PipelineKeyFn,
     pub global: Vec<u8>,
+    /// File lookup prefix for shared blobs. The file also holds the full key.
+    pub shared_prefix: u64,
     /// Binaries every pipeline shares (the driver's 2 MB dictionary), made
     /// once a session from their stored data, by key.
     shared: parking_lot::Mutex<Vec<(Vec<u8>, Binary)>>,
@@ -245,27 +242,44 @@ pub unsafe fn report(instance: &ash::Instance, pdev: vk::PhysicalDevice) -> Repo
     Report { has_extension, properties: [props.internal_cache, props.internal_cache_control, props.prefers_internal_cache, props.precompiled_internal_cache, props.compressed_data], pipeline_binaries: feats.pipeline_binaries }
 }
 
+fn persistence_key(
+    features: Option<&[u8]>,
+    query: impl FnOnce(*const PipelineCreateInfo, &mut Key) -> vk::Result,
+) -> Result<Vec<u8>, &'static str> {
+    let features = features.ok_or("pipeline_binary_enabled_features_unavailable")?;
+    // Vulkan, vkGetPipelineKeyKHR: "If pPipelineCreateInfo is NULL, then the implementation
+    // must return the global key that applies to all pipelines."
+    let mut key = Key::new();
+    let result = query(std::ptr::null(), &mut key);
+    if result != vk::Result::SUCCESS || !(1..=MAX_KEY).contains(&(key.key_size as usize)) {
+        return Err("pipeline_binary_global_key_unavailable");
+    }
+    let mut global = b"DSPBK001".to_vec();
+    global.extend_from_slice(&key.key_size.to_le_bytes());
+    global.extend_from_slice(key.bytes());
+    global.extend_from_slice(features);
+    Ok(global)
+}
+
 impl Fns {
-    /// The commands (None: not all found) and the global key.
-    pub unsafe fn load(instance: &ash::Instance, pdev: vk::PhysicalDevice, device: vk::Device) -> Option<Fns> {
+    /// Loads the extension commands and the persisted compatibility key once at device creation.
+    pub unsafe fn load(instance: &ash::Instance, device: vk::Device, features: Option<&[u8]>) -> Result<Fns, &'static str> {
         let get = |n: &CStr| unsafe { instance.get_device_proc_addr(device, n.as_ptr()) };
-        let create = get(c"vkCreatePipelineBinariesKHR")?;
-        let destroy = get(c"vkDestroyPipelineBinaryKHR")?;
-        let data = get(c"vkGetPipelineBinaryDataKHR")?;
-        let release = get(c"vkReleaseCapturedPipelineDataKHR")?;
-        // (A device with the extension has the key command too; without it the pipelines go
-        // the VkPipelineCache way, as when the extension is missing.)
-        let pipeline_key = get(c"vkGetPipelineKeyKHR")?;
+        let command = |n| get(n).ok_or("pipeline_binary_commands_missing");
+        let create = command(c"vkCreatePipelineBinariesKHR")?;
+        let destroy = command(c"vkDestroyPipelineBinaryKHR")?;
+        let data = command(c"vkGetPipelineBinaryDataKHR")?;
+        let release = command(c"vkReleaseCapturedPipelineDataKHR")?;
+        let pipeline_key = get(c"vkGetPipelineKeyKHR").ok_or("pipeline_binary_global_key_unavailable")?;
         // SAFETY: the driver's entry points for these commands, with the
         // prototypes above.
         let (create, destroy, data, release, pipeline_key): (CreateFn, DestroyFn, DataFn, ReleaseFn, PipelineKeyFn) =
             unsafe { (std::mem::transmute(create), std::mem::transmute(destroy), std::mem::transmute(data), std::mem::transmute(release), std::mem::transmute(pipeline_key)) };
-        let props = unsafe { instance.get_physical_device_properties(pdev) };
-        let mut global = props.pipeline_cache_uuid.to_vec();
-        for v in [props.driver_version, props.vendor_id, props.device_id] {
-            global.extend_from_slice(&v.to_le_bytes());
-        }
-        Some(Fns { device, create, destroy, data, release, pipeline_key, global, shared: parking_lot::Mutex::new(Vec::new()) })
+        let global = persistence_key(features, |info, key| {
+            lost_code(unsafe { pipeline_key(device, info, key) }, "vkGetPipelineKeyKHR")
+        })?;
+        let shared_prefix = crate::gpu::pcache::fnv64(&global);
+        Ok(Fns { device, create, destroy, data, release, pipeline_key, global, shared_prefix, shared: parking_lot::Mutex::new(Vec::new()) })
     }
 
     /// The pipeline key of `create_info` (a VkComputePipelineCreateInfo or
@@ -476,6 +490,67 @@ mod tests {
         // Not asked for: cache data whatever the device offers.
         assert!(matches!(mode_for(false, true, &good), Mode::CacheData(why) if why.contains("DS_PIPELINE_BINARIES")));
     }
+    #[test]
+    fn pipeline_binary_persistence_uses_the_vulkan_global_key_and_enabled_features() {
+        let card = |vendor_id, device_id, driver_version| vk::PhysicalDeviceProperties {
+            vendor_id, device_id, driver_version, ..Default::default()
+        };
+        let first = card(1, 2, 3);
+        let other = card(4, 5, 6);
+        assert_ne!((first.vendor_id, first.device_id, first.driver_version),
+            (other.vendor_id, other.device_id, other.driver_version));
+
+        let key_for = |_: vk::PhysicalDeviceProperties, bytes: &[u8], tail, independent_blend| {
+            let core = vk::PhysicalDeviceFeatures::default().independent_blend(independent_blend);
+            let enabled = unsafe { super::super::device_digest(&vk::DeviceCreateInfo::default().enabled_features(&core)) };
+            persistence_key(enabled.as_deref(), |info, key| {
+                assert!(info.is_null());
+                assert_eq!(key.s_type, ST_KEY);
+                assert!(key.p_next.is_null());
+                key.key_size = bytes.len() as u32;
+                key.key.fill(tail);
+                key.key[..bytes.len()].copy_from_slice(bytes);
+                vk::Result::SUCCESS
+            }).unwrap()
+        };
+        for size in 1..=MAX_KEY {
+            let bytes = vec![0; size];
+            let reference = key_for(first, &bytes, 0, false);
+            assert_eq!(reference, key_for(other, &bytes, 0xff, false));
+            let mut different = bytes.clone();
+            different[size - 1] = 1;
+            assert_ne!(reference, key_for(other, &different, 0, false));
+            assert_ne!(reference, key_for(other, &bytes, 0, true));
+            if size < MAX_KEY {
+                assert_ne!(reference, key_for(other, &[bytes, vec![0]].concat(), 0, false));
+            }
+        }
+    }
+
+    #[test]
+    fn pipeline_binary_persistence_is_off_without_a_proven_key() {
+        let unavailable = Err("pipeline_binary_global_key_unavailable");
+        for size in [0, MAX_KEY as u32 + 1, u32::MAX] {
+            assert_eq!(persistence_key(Some(b"features"), |_, key| {
+                key.key_size = size;
+                vk::Result::SUCCESS
+            }), unavailable);
+        }
+        for error in [
+            vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
+            vk::Result::ERROR_OUT_OF_HOST_MEMORY,
+            vk::Result::ERROR_UNKNOWN,
+            vk::Result::ERROR_VALIDATION_FAILED_EXT,
+        ] {
+            assert_eq!(persistence_key(Some(b"features"), |_, key| {
+                key.key_size = 1;
+                error
+            }), unavailable);
+        }
+        assert_eq!(persistence_key(None, |_, _| panic!("no complete feature record")),
+            Err("pipeline_binary_enabled_features_unavailable"));
+    }
+
     /// A vertex shader with no inputs that writes one position, all four components `c` (the bits of a float; SPIR-V 1.0,
     /// hand-assembled: capability Shader, entry point `main` writing the Position built-in).
     fn tiny_vertex(c: u32) -> Vec<u32> {

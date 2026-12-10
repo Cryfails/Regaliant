@@ -71,15 +71,15 @@ pub(in crate::gpu) fn load_saved_compute(c: &runtime_vk::Ctx) -> Result<(super::
     super::computevk::load(c, d, &folder, &paths.store)
 }
 
-/// The shared store's compute programs for the keys of a save (`shared`): their records and driver binaries, loaded with no compile.
+/// Load a shared store's compute records. Live startup can rebuild a driver-rejected binary in memory.
 pub(in crate::gpu) fn load_shared_compute(
-    c: &runtime_vk::Ctx, shared_root: &Path, keys: &super::shared::KeyList, trusted: bool,
+    c: &runtime_vk::Ctx, shared_root: &Path, keys: &super::shared::KeyList, trusted: bool, rebuild_rejected: bool,
 ) -> Result<(super::compute::ComputeIndex, super::computevk::LoadReport), String> {
     let d = c.direct.as_ref().ok_or("VK_EXT_shader_object is unavailable")?;
     let opened = Instant::now();
     let root = super::shared::SharedRoot::open(shared_root, &Identity::query(c)?, false)?;
     let root_us = opened.elapsed().as_micros();
-    let (index, mut report) = super::computevk::load_shared(c, d, &root, &keys.compute, trusted)?;
+    let (index, mut report) = super::computevk::load_shared(c, d, &root, &keys.compute, trusted, rebuild_rejected)?;
     report.root_us = root_us;
     Ok((index, report))
 }
@@ -106,7 +106,7 @@ pub(in crate::gpu) fn load_lax_compute(
 ) -> Result<(super::compute::ComputeIndex, super::computevk::LoadReport, std::collections::BTreeMap<u64, Vec<&'static str>>), String> {
     let d = c.direct.as_ref().ok_or("VK_EXT_shader_object is unavailable")?;
     let root = super::shared::SharedRoot::open(lax_root, &Identity::query(c)?, false)?;
-    let (index, report) = super::computevk::load_shared(c, d, &root, &keys.compute, false)?;
+    let (index, report) = super::computevk::load_shared(c, d, &root, &keys.compute, false, false)?;
     let mut forms = std::collections::BTreeMap::new();
     for &k in &keys.compute {
         if root.has_entry(k) {
@@ -603,7 +603,7 @@ impl NativeStore {
             *missing += 1;
             return Ok(Err(Poison::Unavailable));
         }
-        let staged = match stage_record(c, d, folder, captured, id, program, modules, incompatible, missing)? {
+        let staged = match stage_record(c, d, folder, captured, id, program, modules, incompatible, missing, false)? {
             Ok(staged) => staged,
             Err(poison) => return Ok(Err(poison)),
         };
@@ -747,7 +747,7 @@ impl NativeStore {
         if keys.graphics.is_empty() && keys.compute.is_empty() {
             return Err(format!("the shared store has no key list for {name}"));
         }
-        Self::load_shared_keys(c, shared_root, keys)
+        Self::load_shared_keys(c, shared_root, keys, false)
     }
 
     /// `load_shared` for every key any save's list names (`<root>/saves/*.keys`): the live engine's store (no save, so no one
@@ -759,10 +759,10 @@ impl NativeStore {
         if keys.graphics.is_empty() && keys.compute.is_empty() {
             return Err("the shared store has no key list".to_string());
         }
-        Self::load_shared_keys(c, shared_root, keys)
+        Self::load_shared_keys(c, shared_root, keys, true)
     }
 
-    fn load_shared_keys(c: &runtime_vk::Ctx, shared_root: &Path, keys: super::shared::KeyList) -> Result<(NativeStore, super::shared::KeyList), String> {
+    fn load_shared_keys(c: &runtime_vk::Ctx, shared_root: &Path, keys: super::shared::KeyList, rebuild_rejected: bool) -> Result<(NativeStore, super::shared::KeyList), String> {
         use super::shared::SharedRoot;
         let d = c.direct.as_ref().ok_or("VK_EXT_shader_object is unavailable")?;
         let start = Instant::now();
@@ -783,7 +783,7 @@ impl NativeStore {
             staged += batch.len();
             crate::info!("STORE LOAD graphics done={staged} total={total}");
             let staged_at = Instant::now();
-            let outs = super::wholetool::parallel(batch, threads, |&key| stage_shared_key(c, d, &root, &store.conflicts, key));
+            let outs = super::wholetool::parallel(batch, threads, |&key| stage_shared_key(c, d, &root, &store.conflicts, key, rebuild_rejected));
             phase(6, staged_at);
             for (&key, out) in batch.iter().zip(outs) {
                 incompatible += out.incompatible;
@@ -996,7 +996,7 @@ fn stored_pops_delivery(words: &[u32], spec: &Spec) -> Result<u32, &'static str>
 #[allow(clippy::too_many_arguments)]
 fn stage_record<'a>(
     c: &'a runtime_vk::Ctx, d: &'a Device, folder: &Folder, captured: u64, id: u64, program: &super::Program, modules: Modules,
-    incompatible: &mut u64, missing: &mut u64,
+    incompatible: &mut u64, missing: &mut u64, rebuild_rejected: bool,
 ) -> Result<Result<Staged<'a>, Poison>, String> {
     let ps_shader_control = match &program.ps {
         Some(ps) => match recorded_shader_control(&ps.header) {
@@ -1042,9 +1042,15 @@ fn stage_record<'a>(
             *class = Some(emitted);
         }
     }
-    let attempt = tool::attempt(folder, id, headers, crate::gpu::offer::shader_current(), |b| b.validate(program), |binaries| {
-        vulkan::load(c, d, program, headers, &binaries.vs, binaries.fs.as_deref())
+    let offer = crate::gpu::offer::shader_current();
+    let rebuild = rebuild_rejected.then_some(|| {
+        tool::rebuild_graphics(folder, id, headers, offer, |vs, fs| {
+            vulkan::create_spirv(c, d, program, headers, vs, fs).map(|(objects, _)| objects)
+        })
     });
+    let attempt = tool::attempt_rebuilding(folder, id, headers, offer, |b| b.validate(program), |binaries| {
+        vulkan::load(c, d, program, headers, &binaries.vs, binaries.fs.as_deref())
+    }, rebuild);
     LOAD_US[2].fetch_add(attempt.read_us as u64, Relaxed);
     LOAD_US[3].fetch_add(attempt.create_us as u64, Relaxed);
     let (objects, recipes) = match attempt.result {
@@ -1083,16 +1089,16 @@ struct KeyOut<'a> {
 /// The first half of one key's load. Ok(Done(Ok)) is a conflict or an absent key left to the lookup, Done(Err(name))
 /// a refusal.
 fn stage_shared_key<'a>(
-    c: &'a runtime_vk::Ctx, d: &'a Device, root: &super::shared::SharedRoot, conflicts: &BTreeSet<u64>, key: u64,
+    c: &'a runtime_vk::Ctx, d: &'a Device, root: &super::shared::SharedRoot, conflicts: &BTreeSet<u64>, key: u64, rebuild_rejected: bool,
 ) -> KeyOut<'a> {
     let (mut incompatible, mut missing) = (0, 0);
-    let load = stage_shared_key_inner(c, d, root, conflicts, key, &mut incompatible, &mut missing);
+    let load = stage_shared_key_inner(c, d, root, conflicts, key, &mut incompatible, &mut missing, rebuild_rejected);
     KeyOut { load, incompatible, missing }
 }
 
 fn stage_shared_key_inner<'a>(
     c: &'a runtime_vk::Ctx, d: &'a Device, root: &super::shared::SharedRoot, conflicts: &BTreeSet<u64>, key: u64,
-    incompatible: &mut u64, missing: &mut u64,
+    incompatible: &mut u64, missing: &mut u64, rebuild_rejected: bool,
 ) -> Result<KeyLoad<'a>, String> {
     if conflicts.contains(&key) {
         return Ok(KeyLoad::Done(Ok(())));
@@ -1121,7 +1127,7 @@ fn stage_shared_key_inner<'a>(
         return Ok(KeyLoad::Done(Err(Poison::Annotation.label())));
     }
     phase(1, t1);
-    Ok(match stage_record(c, d, &folder, key, key, &program, index.modules, incompatible, missing)? {
+    Ok(match stage_record(c, d, &folder, key, key, &program, index.modules, incompatible, missing, rebuild_rejected)? {
         Ok(staged) => KeyLoad::Staged { program, staged },
         Err(poison) => KeyLoad::Done(Err(refusal_name(poison, &program))),
     })

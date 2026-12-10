@@ -774,7 +774,7 @@ fn r5_a_format_id_without_a_vulkan_format_is_refused_by_name_for_sampled_and_sto
     let mut n = 0;
     for id in NAMED.iter().copied().chain(undefined) {
         n += 1;
-        assert!(crate::gpu::images::vk_format(id as u16).is_none(), "format {id} has a Vulkan format");
+        assert!(format_table::base_format(id as u16).is_none(), "format {id} has a Vulkan format");
         let w = with_format(id);
         assert_eq!(texture_spec(&w).unwrap_err(), name::TEXTURE_FORMAT, "sampled, format {id}");
         let store = ImageUses { store: true, forms: envelope::F_STORE, ..Default::default() };

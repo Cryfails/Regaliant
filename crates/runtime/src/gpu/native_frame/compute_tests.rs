@@ -1070,7 +1070,7 @@ fn cs_tidig_comp_cnt_zero_one_two_seed_one_two_three_axes_and_three_is_refused()
 fn cs_a_t_sharp_type_that_names_no_image_dimension_is_refused_image_type_unknown() {
     // Row proof 81: word 3 bits 31:28 (RDNA2 ISA T# TYPE): 8 to 15 name a dimension (`ImageDim::from_type`), 0 to 7 name none.
     for ty in 0..16u32 {
-        let t = crate::gpu::desc::Tsharp::decode(&[0, 0, 0, ty << 28, 0, 0, 0, 0]);
+        let t = crate::gpu::desc::Tsharp::decode(&[0, 56 << 20, 0, ty << 28, 0, 0, 0, 0]);
         let got = image_spec(&t);
         if ty >= 8 {
             assert!(got.is_ok(), "type {ty}");
@@ -2341,11 +2341,7 @@ mod seam_consumer {
         let mut prog = program(vec![CsBinding { res: 0, kind: BindKind::Image, writes: false }, buffer(1, true)]);
         prog.rsrc2 = rsrc2;
         t.store.0.insert(p, prog);
-        let class = match rdna::format::gfx10(0).map(|f| f.num) {
-            Some(rdna::format::Num::Uint) => NumClass::Uint,
-            Some(rdna::format::Num::Sint) => NumClass::Sint,
-            _ => NumClass::Float,
-        };
+        let class = NumClass::Float;
         let slots = ComputeSlots { sgpr: 0, res: vec![slot(0, 1, ResSpec::Image { dim: ImageDim::D2, class, depth: false }), slot(1, 2, raw_buffer())], watchdog: None, bindings: 3 };
         let mut s = Slots::default();
         s.0.insert(p, slots);
@@ -2353,7 +2349,7 @@ mod seam_consumer {
         // T# in user dwords 0..8 (a 2D image), V# in 8..12.
         let mut r = regs_for(MEM + 0x800, 0);
         r.set(Space::Sh, REG_RSRC2, rsrc2);
-        let tsharp = [0x1000u32, 0, 0, 9 << 28, 0, 0, 0, 0];
+        let tsharp = [0x1000u32, 56 << 20, 0, 9 << 28, 0, 0, 0, 0];
         for (i, w) in tsharp.iter().chain(vsharp(BUFFER, 256).iter()).enumerate() {
             r.set(Space::Sh, REG_USER_DATA + i as u32, *w);
         }
@@ -2392,7 +2388,7 @@ mod seam_consumer {
         let rsrc2 = (12 << 1) | (1 << 7);
         let mut r = regs_for(MEM + 0x800, 0);
         r.set(Space::Sh, REG_RSRC2, rsrc2);
-        let tsharp = [0x1000u32, 0, 0, 9 << 28, 0, 0, 0, 0];
+        let tsharp = [0x1000u32, 56 << 20, 0, 9 << 28, 0, 0, 0, 0];
         for (i, w) in tsharp.iter().chain(vsharp(BUFFER, 256).iter()).enumerate() {
             r.set(Space::Sh, REG_USER_DATA + i as u32, *w);
         }
@@ -2506,7 +2502,7 @@ mod seam_consumer {
         let mut r = regs_for(MEM + 0x800, 0);
         r.set(Space::Sh, REG_RSRC2, rsrc2);
         // The T# (2D, 6 levels, the counter enable and bank asked for), an S#, the V# of the written buffer.
-        let tsharp = [0x1000u32, 0, 0, 9 << 28 | 5 << 16, 0, w5, w6, 0];
+        let tsharp = [0x1000u32, 56 << 20, 0, 9 << 28 | 5 << 16, 0, w5, w6, 0];
         let sampler = [0x0000_0001u32, 0, 0, 0];
         for (i, w) in tsharp.iter().chain(sampler.iter()).chain(vsharp(BUFFER, 256).iter()).enumerate() {
             r.set(Space::Sh, REG_USER_DATA + i as u32, *w);
@@ -2756,7 +2752,7 @@ mod seam_consumer {
         let g = t.gpu.lock();
         let at_table = rdna::translate::table_block_offset(&plan) as usize;
         let b = &g.blocks[0];
-        let class_of = |f: u16| crate::gpu::native_frame::compute::num_class(f).code();
+        let class_of = |f: u16| crate::gpu::native_frame::compute::image_num_class(f).unwrap().code();
         let (c0, c1) = (class_of(1), class_of(5));
         assert_ne!(c0, c1, "the two entries are of two classes");
         assert_eq!(b[at_table] >> rdna::translate::TABLE_CLASS_SHIFT, c0);

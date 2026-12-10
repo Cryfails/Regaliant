@@ -1,7 +1,7 @@
 //! Lane D's own picture (test tool): `dsport --native-replay <save> --frame <i> --textures [--out <dir>]`.
 //!
 //! No game and no boot. The save's blocks are mapped into this process (as the census does), the native reader
-//! walks every queue, and at each draw the old core's stage preparation reads the textures, samplers and targets the
+//! walks every queue, and at each draw the native stage decoder reads the textures, samplers and targets the
 //! draw uses. Each distinct T# goes through the native [`NativeImages`] on the real device (the same
 //! detile, upload and view code the seam's store runs), each colour and depth target is made from the draw's
 //! registers, and every surface is read back from the card. The sheet is `textures-<i>.png`: one tile per surface
@@ -13,8 +13,7 @@
 //! to be looked at; the other block formats show as a flat tile).
 
 use crate::gpu::native_frame::hostlife::vk_lost;
-use super::{Dim, NativeImages, TextureSpec, texture_spec_with, unread_field};
-use crate::gpu::images as old;
+use super::{Dim, NativeImages, TextureSpec, format_table, texture_spec_with, unread_field};
 use crate::gpu::native_frame::census::map_frame;
 use crate::gpu::native_frame::compute::GuestRange;
 use crate::gpu::native_frame::effects::{FlipInfo, Host, LabelBook};
@@ -580,11 +579,13 @@ fn run(dir: &Path, frame: usize, out: &Path) -> Result<(), String> {
     for (i, it) in items.iter().enumerate() {
         let (image, format, aspect) = images.image_at(it.base).ok_or("a surface is gone")?;
         let (w, h) = ((it.width).max(1), (it.height).max(1));
-        let depth = old::is_depth(format);
-        let copy_aspect = if depth { vk::ImageAspectFlags::DEPTH } else { aspect };
-        let compressed = (vk::Format::BC1_RGB_UNORM_BLOCK.as_raw()..=vk::Format::BC7_SRGB_BLOCK.as_raw()).contains(&format.as_raw());
-        let tb = if depth { 4 } else { old::texel_bytes(format) } as u64;
-        let size = if compressed { w.div_ceil(4) as u64 * h.div_ceil(4) as u64 * tb } else { w as u64 * h as u64 * tb };
+        let copy_aspect = if aspect.contains(vk::ImageAspectFlags::DEPTH) { vk::ImageAspectFlags::DEPTH } else { aspect };
+        let width = format_table::aspect_bytes(format, copy_aspect).ok_or(super::name::IMAGE_GUEST_FORMAT)?;
+        let block = format_table::color(format).map_or(
+            format_table::Block { width: 1, height: 1, bytes: width },
+            |c| c.block,
+        );
+        let size = block.area_bytes(w, h).ok_or(super::name::IMAGE_GUEST_FORMAT)?;
         let (buf, mem, ptr) = c.host_buffer(size, vk::BufferUsageFlags::TRANSFER_DST)?;
         rec.image_use(image, aspect, Use::TransferSrc);
         let region = vk::BufferImageCopy::default()
@@ -597,7 +598,12 @@ fn run(dir: &Path, frame: usize, out: &Path) -> Result<(), String> {
             c.device.destroy_buffer(buf, None);
             c.device.free_memory(mem, None);
         }
-        let shown_format = if depth { vk::Format::R32_SFLOAT } else { format };
+        let shown_format = match (copy_aspect, width, format) {
+            (vk::ImageAspectFlags::DEPTH, 2, _) => vk::Format::D16_UNORM,
+            (vk::ImageAspectFlags::DEPTH, 4, vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT) => vk::Format::R32_SFLOAT,
+            (vk::ImageAspectFlags::STENCIL, 1, _) => vk::Format::R8_UINT,
+            _ => format,
+        };
         let rgba = to_rgba(shown_format, &raw, w, h);
         let note = if rgba.is_some() { "" } else { " (shown flat: format not decoded by the sheet)" };
         let _ = writeln!(text, "{}{note}", it.line);
@@ -668,6 +674,10 @@ fn to_rgba(format: vk::Format, raw: &[u8], w: u32, h: u32) -> Option<Vec<u8>> {
         F::R8G8_SRGB => Some(raw.chunks_exact(2).flat_map(|p| [p[0], p[1], 0, 255]).collect()),
         F::R8_SRGB => Some(raw.iter().flat_map(|&v| [v, v, v, 255]).collect()),
         F::R16_UNORM => Some(raw.chunks_exact(2).flat_map(|p| [p[1], p[1], p[1], 255]).collect()),
+        F::D16_UNORM => Some(raw.chunks_exact(2).flat_map(|p| {
+            let intensity = ((u32::from(u16::from_le_bytes([p[0], p[1]])) * 255 + 32767) / 65535) as u8;
+            [intensity, intensity, intensity, 255]
+        }).collect()),
         F::R16G16_UNORM => Some(raw.chunks_exact(4).flat_map(|p| [p[1], p[3], 0, 255]).collect()),
         F::R16G16B16A16_UNORM => Some(raw.chunks_exact(8).flat_map(|p| [p[1], p[3], p[5], p[7]]).collect()),
         F::B10G11R11_UFLOAT_PACK32 => Some(
@@ -683,7 +693,7 @@ fn to_rgba(format: vk::Format, raw: &[u8], w: u32, h: u32) -> Option<Vec<u8>> {
                 })
                 .collect(),
         ),
-        _ => old::to_rgba8(format, raw).filter(|v| v.len() == w as usize * h as usize * 4),
+        _ => super::tool_rgba8(format, raw).filter(|v| v.len() == w as usize * h as usize * 4),
     }
 }
 

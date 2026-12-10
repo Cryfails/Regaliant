@@ -12,14 +12,15 @@ pub(super) fn ctx_reg(regs: &Regs, addr: u32) -> u32 {
 
 /// A gfx10 T# format code of the element size (`bytes`), for the layout: only the element size matters to
 /// `detile.rs` for an uncompressed surface.
-pub(super) fn layout_format(bytes: u32) -> u16 {
-    match bytes {
+pub(super) fn layout_format(bytes: u32) -> Option<u16> {
+    Some(match bytes {
         1 => 1,
         2 => 14,
         4 => 56,
         8 => 64,
-        _ => 77,
-    }
+        16 => 77,
+        _ => return None,
+    })
 }
 
 /// What the CB or DB registers say about a target.
@@ -171,7 +172,7 @@ pub fn color_target_spec(regs: &Regs, slot: u32) -> Result<TargetSpec, &'static 
     if (info >> 8) & 7 == 6 && matches!((info >> 2) & 0x1F, 1 | 3) {
         return Err(name::TARGET_FORMAT);
     }
-    let format = old::cb_format((info >> 2) & 0x1F, (info >> 8) & 7, (info >> 11) & 3).ok_or(name::TARGET_FORMAT)?;
+    let format = format_table::color_target((info >> 2) & 0x1F, (info >> 8) & 7, (info >> 11) & 3).map_err(|_| name::TARGET_FORMAT)?;
     let r = |o: u32| ctx_reg(regs, 0x28C60 + 0x3C * slot + o);
     let a2 = ctx_reg(regs, 0x28EC0 + 4 * slot);
     let a3 = ctx_reg(regs, 0x28EE0 + 4 * slot);
@@ -203,15 +204,14 @@ pub fn color_target_spec(regs: &Regs, slot: u32) -> Result<TargetSpec, &'static 
 pub fn depth_target_spec(regs: &Regs) -> Result<TargetSpec, &'static str> {
     let zinfo = ctx_reg(regs, 0x28040);
     let sinfo = ctx_reg(regs, 0x28044);
-    let format = match (zinfo & 3, sinfo & 1) {
-        (0, 0) => return Err(name::TARGET_UNBOUND),
-        (1, 0) => vk::Format::D16_UNORM,
-        (3, 0) => vk::Format::D32_SFLOAT,
-        // DB_Z_INFO FORMAT is bits 1:0 (`DB_Z_INFO__FORMAT_MASK` 0x3, Linux gc_10_3_0_sh_mask.h); Z_32_FLOAT is 3 (Mesa
-        // gfx103.json ZFormat). Another Z format with a stencil plane has no proven Vulkan format.
-        (3, 1) => vk::Format::D32_SFLOAT_S8_UINT,
-        (_, 1) => return Err(name::TARGET_ZS_FORMAT),
-        _ => return Err(name::TARGET_FORMAT),
+    let zfmt = zinfo & 3;
+    let stencil = sinfo & 1 != 0;
+    if zfmt == 0 && !stencil {
+        return Err(name::TARGET_UNBOUND);
+    }
+    let format = match format_table::depth_target(zfmt, stencil) {
+        Ok(f @ (vk::Format::D16_UNORM | vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT)) => f,
+        _ => return Err(if stencil { name::TARGET_ZS_FORMAT } else { name::TARGET_FORMAT }),
     };
     let stencil_base = ((ctx_reg(regs, 0x2804C) as u64) << 8) | ((ctx_reg(regs, 0x2806C) as u64 & 0xFF) << 40);
     let base = if zinfo & 3 != 0 { ((ctx_reg(regs, 0x28048) as u64) << 8) | ((ctx_reg(regs, 0x28068) as u64 & 0xFF) << 40) } else { stencil_base };
@@ -412,9 +412,9 @@ pub(super) fn dcc_bind(regs: &Regs, slot: u32, t: &TargetSpec) -> MetaBind {
     let base = dcc_base(slot);
     let a3 = ctx_reg(regs, 0x28EE0 + 4 * slot);
     let info = ctx_reg(regs, 0x28C70 + 0x3C * slot);
-    let bytes = old::texel_bytes(t.format).min(16);
     let pipe_aligned = a3 & (1 << 30) != 0;
-    let size = metaclear::dcc_size(t.width, t.height, t.layers, bytes, t.sw_mode, pipe_aligned, (a3 >> 24) & 3, a3 & (1 << 13) != 0);
+    let size = format_table::color(t.format).filter(|c| !c.compressed()).ok_or(metaclear::name::EXTENT_UNPROVEN)
+        .and_then(|c| metaclear::dcc_size(t.width, t.height, t.layers, c.block.bytes, t.sw_mode, pipe_aligned, (a3 >> 24) & 3, a3 & (1 << 13) != 0));
     let image_base = |s: u32| ((ctx_reg(regs, 0x28C60 + 0x3C * s) as u64) << 8) | ((ctx_reg(regs, 0x28E40 + 4 * s) as u64 & 0xFF) << 40);
     let shared = (0..8).filter(|&o| o != slot).any(|o| {
         let oi = ctx_reg(regs, color_info_addr(o));
@@ -439,9 +439,14 @@ pub(super) fn htile_bind(regs: &Regs, t: &TargetSpec) -> MetaBind {
 }
 
 /// The surface description a target's layout is made from (the one `NativeImages::target` uses).
-pub(super) fn target_desc(t: &TargetSpec, depth: bool) -> SurfaceDesc {
-    let bytes = vkformat::texel_bytes(t.format).min(if depth { 4 } else { 16 });
-    SurfaceDesc { sw_mode: t.sw_mode, format: layout_format(bytes), width: t.width, height: t.height, levels: 1, slices: t.layers, linear_pitch: None }
+pub(super) fn target_desc(t: &TargetSpec, depth: bool) -> Result<SurfaceDesc, &'static str> {
+    let bytes = if depth {
+        format_table::guest_depth_bytes(t.format)
+    } else {
+        format_table::color(t.format).filter(|c| !c.compressed()).map(|c| c.block.bytes)
+    };
+    let format = bytes.and_then(layout_format).ok_or(name::TARGET_FORMAT)?;
+    Ok(SurfaceDesc { sw_mode: t.sw_mode, format, width: t.width, height: t.height, levels: 1, slices: t.layers, linear_pitch: None })
 }
 
 /// The bytes a surface's array slices cover: `slices` times the size of the padded mip chain. The slice XOR
@@ -455,7 +460,7 @@ pub fn extent_bytes(desc: &SurfaceDesc) -> Result<u64, &'static str> {
     extent_bytes_with_samples(desc, 1)
 }
 
-fn extent_bytes_with_samples(desc: &SurfaceDesc, samples: u32) -> Result<u64, &'static str> {
+pub(super) fn extent_bytes_with_samples(desc: &SurfaceDesc, samples: u32) -> Result<u64, &'static str> {
     type Key = (u32, u16, u32, u32, u32, Option<u32>, u32);
     thread_local! {
         static ONE_SLICE: std::cell::RefCell<std::collections::HashMap<Key, Result<u64, &'static str>>> = std::cell::RefCell::new(std::collections::HashMap::new());
@@ -493,7 +498,7 @@ pub(super) fn slice_extent(layout: &Result<NativeLayout, Refusal>, desc: &Surfac
 /// The guest memory a target covers, or the name of why its extent is not known.
 pub fn target_bytes(t: &TargetSpec, depth: bool) -> Result<super::compute::GuestRange, &'static str> {
     // A multisampled target's slice holds every fragment plane (`MsaaLayout`: `pitch * height * element bytes * fragments`).
-    Ok(super::compute::GuestRange { base: t.base, len: extent_bytes_with_samples(&target_desc(t, depth), t.samples)? })
+    Ok(super::compute::GuestRange { base: t.base, len: extent_bytes_with_samples(&target_desc(t, depth)?, t.samples)? })
 }
 
 /// The guest memory of a depth target's stencil plane (one byte a texel, DB_STENCIL_INFO's own swizzle mode, bits 8:4
@@ -506,7 +511,7 @@ pub fn stencil_bytes(t: &TargetSpec, sinfo: u32, base: u64) -> Result<super::com
 
 pub(super) fn stencil_desc(t: &TargetSpec) -> SurfaceDesc {
     SurfaceDesc {
-        sw_mode: t.stencil_sw_mode, format: layout_format(1), width: t.width, height: t.height,
+        sw_mode: t.stencil_sw_mode, format: 1, width: t.width, height: t.height,
         levels: 1, slices: t.layers, linear_pitch: None,
     }
 }
@@ -656,7 +661,7 @@ impl NativeImages {
             }
         } else {
             let depth_layout = depth_layout.map(|proof| proof.resized(layers)).transpose()?;
-            let desc = target_desc(&TargetSpec { layers, ..t }, depth);
+            let desc = target_desc(&TargetSpec { layers, ..t }, depth)?;
             let layout = if t.samples > 1 { NativeLayout::for_game_msaa(&desc, t.samples) } else { NativeLayout::for_game(&desc) };
             // A whole-plane one-byte fill of the stencil plane the bind names: the stencil aspect is cleared to that byte
             // after the image is made, so the plane is no hole.

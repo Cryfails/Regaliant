@@ -169,7 +169,7 @@ fn a_stencil_fill_must_cover_every_sample_and_layer() {
 fn modeled_slice_xor_keeps_the_surface_extent() {
     // An array of 4 slices of 3840x2160 R32_UINT in 64 KiB R_X (mode 27): the layout models the slice XOR, one slice is
     // 0x1fe0000 bytes, the stride of the game's own four fills of it, and no refusal is left to take an extent from.
-    let desc = SurfaceDesc { sw_mode: 27, format: layout_format(4), width: 3840, height: 2160, levels: 1, slices: 4, linear_pitch: None };
+    let desc = SurfaceDesc { sw_mode: 27, format: 56, width: 3840, height: 2160, levels: 1, slices: 4, linear_pitch: None };
     let layout = NativeLayout::for_game(&desc);
     assert_eq!(layout.as_ref().unwrap().slice_size, 0x1fe0000);
     assert_eq!(slice_extent(&layout, &desc), None);
@@ -321,7 +321,7 @@ fn a_multisampled_color_target_names_its_samples_and_refuses_eqaa_and_metadata()
         set(&mut r, attrib, (log2 << 12) | (log2 << 15));
         let t = color_target_spec(&r, slot).unwrap();
         assert_eq!((t.samples, t.width, t.height), (1 << log2, 128, 64), "log2 {log2}");
-        assert_eq!(target_bytes(&t, false).unwrap().len, NativeLayout::for_game_msaa(&SurfaceDesc { sw_mode: 27, format: layout_format(4), width: 128, height: 64, levels: 1, slices: 1, linear_pitch: None }, 1 << log2).unwrap().slice_size);
+        assert_eq!(target_bytes(&t, false).unwrap().len, NativeLayout::for_game_msaa(&SurfaceDesc { sw_mode: 27, format: 56, width: 128, height: 64, levels: 1, slices: 1, linear_pitch: None }, 1 << log2).unwrap().slice_size);
     }
     // More samples than fragments (EQAA): the fragment planes are not the samples.
     let mut r = base_regs();

@@ -173,7 +173,7 @@ fn owned_parts(range: GuestRange, theirs: &[(u64, u64)]) -> Vec<(u64, u64)> {
 /// image) has no guest layout of the console's depth formats: None.
 fn guest_plane(e: &Entry) -> Option<(vk::ImageAspectFlags, u32)> {
     if e.made != Made::Depth && !e.aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL) {
-        return Some((vk::ImageAspectFlags::COLOR, old::texel_bytes(e.format)));
+        return format_table::aspect_bytes(e.format, vk::ImageAspectFlags::COLOR).map(|bytes| (vk::ImageAspectFlags::COLOR, bytes));
     }
     if !e.aspect.contains(vk::ImageAspectFlags::DEPTH) {
         return None;
@@ -906,7 +906,7 @@ mod tests {
                 kind: MetaKind::Htile { depth_bits: 0, stencil_clear: 0, tile_stencil_disabled: !stencil },
             });
             let proof = DepthLayout::for_target(&t, meta.as_ref(), stencil_range).unwrap();
-            let layout = NativeLayout::for_game(&target_desc(&t, true)).unwrap();
+            let layout = NativeLayout::for_game(&target_desc(&t, true).unwrap()).unwrap();
             let ss = layout.slice_size;
             let mut e = entry(BASE, layout, 1, t.layers);
             e.made = Made::Depth;
@@ -1757,16 +1757,11 @@ mod tests {
             let Ok(layout) = NativeLayout::new_evidence(&SurfaceDesc { sw_mode: sw, format: fmt, width: w, height: h, levels, slices: layers, linear_pitch: (sw == 0).then(|| w.next_multiple_of(64)) }, GAME_PIPES) else { continue };
             let ss = layout.slice_size;
             let mips = layout.mips.len() as u32;
-            let depth = old::is_depth(vkf);
-            // The depth plane's texel (`guest_plane`), or the colour format's.
-            let texel = match vkf {
-                vk::Format::D16_UNORM => 2,
-                vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT => 4,
-                f => u64::from(old::texel_bytes(f)),
-            };
-            assert_eq!(texel, 1u64 << layout.elem_log2, "{name}: the test's format is the layout's element");
-            let aspects = old::aspects(vkf);
+            let depth = vkformat::is_depth_stencil(vkf);
+            let aspects = format_table::aspects(vkf).unwrap();
             let plane = if depth { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR };
+            let texel = u64::from(format_table::aspect_bytes(vkf, plane).unwrap());
+            assert_eq!(texel, 1u64 << layout.elem_log2, "{name}: the test's format is the layout's element");
             // (source of the image's bytes, compression the surface says: 0 none, 1 the use's flag, 2 the frame-start hole): the bytes given are the
             // same plain bytes whatever the surface says (`image_guest_bytes_compressed_as_plain`), and a buffer write over part of layer 0 is kept
             // whatever the surface says (`image_guest_bytes_compressed_merged`).

@@ -85,7 +85,7 @@ impl NativeImages {
         let start_hole = if saved_depth.is_some() { None } else { p.start_hole };
         let c = ctx();
         let store_only = std::mem::take(&mut self.store_only_maker);
-        let aspect = vkformat::image_aspects(p.format);
+        let aspect = format_table::aspects(p.format).ok_or(name::IMAGE_FORMAT_USAGE)?;
         let depth = aspect != vk::ImageAspectFlags::COLOR;
         let caps = if depth { self.transfer_caps() } else { TransferCaps::default() };
         // The create info is a pure function of the plan and the device's offer (`createinfo.rs`): usage by the format's features, no
@@ -97,7 +97,7 @@ impl NativeImages {
         let ms = if p.samples > 1 {
             let features = unsafe { c.instance.get_physical_device_format_properties(c.pdev, p.format) }.optimal_tiling_features;
             let attach = features.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT) && !is_compressed(p.format);
-            let uint = msaaimg::uint_format(old::texel_bytes(p.format)).is_some();
+            let uint = format_table::color(p.format).filter(|f| !f.compressed()).and_then(|f| msaaimg::uint_format(f.block.bytes)).is_some();
             Some(msaaimg::shape(p.samples, depth, p.locations, attach, c.storage_image_multisample, uint, |u, f| msaaimg::sample_counts(p.format, u, f))?)
         } else {
             None
@@ -496,7 +496,7 @@ impl NativeImages {
             Some(HolePattern::CompressedBytes) => {
                 // A compressed format has no clear: its pattern is bytes, copied for the layers that did not upload and,
                 // for the layers that did, for the levels outside the view.
-                let bb = old::texel_bytes(p.format);
+                let bb = format_table::color(p.format).filter(|f| f.compressed()).ok_or(name::IMAGE_GUEST_FORMAT)?.block.bytes;
                 for layer in 0..p.layers {
                     if mask.is_some_and(|m| !m.layer_any(layer, 0, p.levels.saturating_sub(1))) {
                         // A sparse image's layer that holds no memory: no pattern is written under it.

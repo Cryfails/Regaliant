@@ -84,18 +84,21 @@ impl Img {
 /// The plane a copy reads or writes in `format` and the bytes of one of its texels: the colour of a colour format, the depth
 /// or the stencil of a depth format. 0 bytes: no plane this copy can reinterpret (compressed formats, 24-bit depth).
 fn plane(format: vk::Format, stencil: bool) -> (vk::ImageAspectFlags, u32) {
-    use vk::Format as F;
-    if stencil {
-        return (vk::ImageAspectFlags::STENCIL, if old::has_stencil(format) { 1 } else { 0 });
-    }
-    match format {
-        F::S8_UINT => (vk::ImageAspectFlags::STENCIL, 1),
-        F::D16_UNORM | F::D16_UNORM_S8_UINT => (vk::ImageAspectFlags::DEPTH, 2),
-        F::D32_SFLOAT | F::D32_SFLOAT_S8_UINT => (vk::ImageAspectFlags::DEPTH, 4),
-        F::D24_UNORM_S8_UINT => (vk::ImageAspectFlags::DEPTH, 0),
-        f if is_compressed(f) => (vk::ImageAspectFlags::COLOR, 0),
-        f => (vk::ImageAspectFlags::COLOR, old::texel_bytes(f)),
-    }
+    use vk::ImageAspectFlags as A;
+    let aspects = vkformat::image_aspects(format);
+    let aspect = if stencil || aspects == A::STENCIL {
+        A::STENCIL
+    } else if aspects.contains(A::DEPTH) {
+        A::DEPTH
+    } else {
+        A::COLOR
+    };
+    let bytes = match aspect {
+        A::DEPTH => depth_aspect_texel(format),
+        A::COLOR => format_table::color(format).filter(|f| !f.compressed()).map(|f| f.block.bytes),
+        _ => format_table::aspect_bytes(format, aspect),
+    };
+    (aspect, bytes.unwrap_or(0))
 }
 
 impl NativeImages {

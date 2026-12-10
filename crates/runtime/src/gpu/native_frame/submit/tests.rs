@@ -1175,6 +1175,10 @@ fn submit_latency_buckets_are_powers_of_two_microseconds() {
 
 #[test]
 fn submit_has_no_second_switch_and_is_reached_only_from_the_native_worker() {
+    // Other device tests can initialize the process-wide spine.
+    if !crate::mem::test_state::isolated(concat!(module_path!(), "::submit_has_no_second_switch_and_is_reached_only_from_the_native_worker")) {
+        return;
+    }
     // One switch: `native_frame::selected` (DS_NATIVE_FRAME). This module reads no environment variable of its own.
     let code = |t: &str| t.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join(" ");
     let own = code(include_str!("mod.rs"));

@@ -803,11 +803,10 @@ pub fn logic_op(rop3: u32) -> Result<Option<vk::LogicOp>, &'static str> {
 }
 
 /// Whether a colour format takes a logic op in Vulkan: the specification says logic operations are not applied to
-/// floating-point or sRGB attachments, so a draw with one on such a target has no Vulkan meaning here. The format's name
-/// carries its number type (`SFLOAT`, `UFLOAT`, `SRGB`).
+/// floating-point or sRGB attachments, so a draw with one on such a target has no Vulkan meaning here.
 pub fn takes_logic_op(format: vk::Format) -> bool {
-    let n = format!("{format:?}");
-    !(n.contains("FLOAT") || n.contains("SRGB"))
+    super::images::format_table::color(format)
+        .is_some_and(|c| !matches!(c.kind, rdna::format::Num::Float | rdna::format::Num::Srgb))
 }
 
 /// Whether the device lets a colour attachment of `format` blend (`COLOR_ATTACHMENT_BLEND` in its optimal tiling features,
@@ -838,8 +837,7 @@ pub fn blendable(format: vk::Format) -> bool {
 /// Whether a colour format is an integer one (`UINT` or `SINT`): blending is not defined for it and a resolve of it takes one sample
 /// (`msaa::resolve_mode`).
 pub fn is_integer(format: vk::Format) -> bool {
-    let n = format!("{format:?}");
-    n.contains("UINT") || n.contains("SINT")
+    super::images::format_table::is_integer_color(format)
 }
 
 /// Whether a blend factor reads the second fragment output (dual-source blending): the translator exports one colour

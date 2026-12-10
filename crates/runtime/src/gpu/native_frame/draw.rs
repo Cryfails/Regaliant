@@ -2269,7 +2269,7 @@ enum Bound {
 /// The table index of resource `res` of `stage`: the slot of its view or sampler, which must be in the array the stored
 /// translation declared for the resource (an exact compare: any difference is a named refusal, never another array's slot).
 /// The array of the stored translation a resource's table index is in: one entry for a plain resource; for a class-agnostic one
-/// (`NumClass::Any`) one array per class, and the one of the bound T#'s class (`compute::num_class`: 0 float, 1 sint, 2 uint) is
+/// (`NumClass::Any`) one array per class, and the one of the bound T#'s class (`compute::image_num_class`: 0 float, 1 sint, 2 uint) is
 /// taken. No array of that class is the first entry (a view of another class is then `bindless_binding_differs`).
 fn bindless_binding_of(slots: &[(GfxStage, u32, u32)], stage: GfxStage, res: usize, class: Option<u32>) -> Option<u32> {
     let mut named = slots.iter().filter(|(s, r, _)| *s == stage && *r as usize == res).map(|b| b.2);
@@ -4790,7 +4790,7 @@ impl DrawLane {
                         // The sRGB view of a force-degamma use is a view of its own, so a key of its own (`Purpose::srgb_of`).
                         let purpose = if io.image_uses_of(res).srgb_view() { purpose.srgb_of() } else { purpose };
                         if program.bindless {
-                            data[bind_at + tr::BIND_INFO_DWORDS as usize * res] = bindless_index(program, stage, res, Bound::Sampled(s.view, layout, super::bindless::Key::tsharp(&t, purpose)), Some(super::compute::num_class(Tsharp::decode(&t).format).code()))?;
+                            data[bind_at + tr::BIND_INFO_DWORDS as usize * res] = bindless_index(program, stage, res, Bound::Sampled(s.view, layout, super::bindless::Key::tsharp(&t, purpose)), Some(super::compute::image_num_class(Tsharp::decode(&t).format)?.code()))?;
                         } else {
                             stage_writes.push(if depth { DescWrite::DepthRead { binding, view: s.view } } else { DescWrite::Image { binding, view: s.view, layout } });
                         }
@@ -4830,7 +4830,7 @@ impl DrawLane {
                         let (_, s) = group.storage.iter().find(|(k, _)| *k == (t, array)).ok_or(refusal::BINDING_MISMATCH)?;
                         let purpose = if array && group.storage.iter().any(|(k, _)| *k == (t, false)) { super::bindless::Purpose::StorageArray } else { super::bindless::Purpose::Storage };
                         if program.bindless {
-                            data[bind_at + tr::BIND_INFO_DWORDS as usize * res] = bindless_index(program, stage, res, Bound::Storage(s.view, super::bindless::Key::tsharp(&t, purpose)), Some(super::compute::num_class(Tsharp::decode(&t).format).code()))?;
+                            data[bind_at + tr::BIND_INFO_DWORDS as usize * res] = bindless_index(program, stage, res, Bound::Storage(s.view, super::bindless::Key::tsharp(&t, purpose)), Some(super::compute::image_num_class(Tsharp::decode(&t).format)?.code()))?;
                         } else {
                             stage_writes.push(DescWrite::StorageImage { binding, view: s.view });
                         }
@@ -5897,12 +5897,12 @@ fn global_extent_stand_in(pair: &mut StagePair, cx: &mut Ctx<'_>, run_all: bool)
     }
 }
 
-/// The class of a bound T# for a class-agnostic image: its format's number class (`compute::num_class`), as the info block
+/// The class of a bound T# for a class-agnostic image: its format's number class (`compute::image_num_class`), as the info block
 /// word the shader's switch reads (0 float, 1 sint, 2 uint). Per draw: one dword written per class-agnostic image.
 fn put_image_class(io: &StageIo, res: usize, raw: &[u32; 8], data: &mut [u32]) -> Result<(), &'static str> {
     if io.class_agnostic.binary_search(&res).is_ok() {
         let at = io.res_info + tr::RES_INFO_DWORDS as usize * res + tr::IMAGE_CLASS_INFO as usize;
-        *data.get_mut(at).ok_or(refusal::BINDING_MISMATCH)? = super::compute::num_class(Tsharp::decode(raw).format).code();
+        *data.get_mut(at).ok_or(refusal::BINDING_MISMATCH)? = super::compute::image_num_class(Tsharp::decode(raw).format)?.code();
     }
     Ok(())
 }

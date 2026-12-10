@@ -1,7 +1,7 @@
 //! Format table proof (piece im1fmttab): every T# FORMAT id, every CB_COLORn_INFO (FORMAT, NUMBER_TYPE, COMP_SWAP) triple and the
 //! image predicates give the Vulkan format or answer their primary source names, and every id or triple the source does not define
-//! stays a named refusal. The tables under test are `crate::gpu::images::{vk_format, cb_format, is_depth, has_stencil, aspects}` and
-//! this store's `is_compressed`; the expected values are derived here, from the source names alone, by one rule.
+//! stays a named refusal. Expectations come from the source names.
+//! Offline comparisons pin the previously admitted formats.
 //!
 //! Sources (quoted in the comments where each is used):
 //! - Mesa `src/amd/registers/gfx10-rsrc.json`, enum `GFX10_FORMAT` (ids and names: `MESA_GFX10_FORMAT`).
@@ -18,6 +18,11 @@
 
 use super::*;
 use std::collections::HashMap;
+use crate::gpu::images as oracle;
+
+fn cb_format(layout: u32, kind: u32, swap: u32) -> Option<vk::Format> {
+    format_table::color_target(layout, kind, swap).ok()
+}
 
 const MESA_GFX10_FORMAT: [(u16, &str); 160] = [
     (0, "INVALID"), (1, "8_UNORM"), (2, "8_SNORM"), (3, "8_USCALED"), (4, "8_SSCALED"),
@@ -164,7 +169,7 @@ const NATIVE_ONLY: [u16; 9] = [44, 45, 48, 49, 51, 55, 134, 135, 136];
 
 /// Every id the table maps (the answer must be non-None for exactly these).
 fn mapped_t_ids() -> Vec<u16> {
-    (0..=511u16).filter(|&id| crate::gpu::images::vk_format(id).is_some()).collect()
+    (0..=511u16).filter(|&id| format_table::base_format(id).is_some()).collect()
 }
 
 /// RDNA2 ISA Table 47 / Mesa `GFX10_FORMAT` through the engine's own name table (`rdna::format::gfx10`): the engine's element sizes
@@ -194,14 +199,19 @@ fn every_t_format_id_maps_to_the_format_its_name_says() {
     let mesa: HashMap<u16, &str> = MESA_GFX10_FORMAT.iter().copied().collect();
     let (mut mapped, mut refused, mut undefined) = (0, 0, 0);
     for id in 0..=511u16 {
-        let got = crate::gpu::images::vk_format(id);
+        let got = format_table::base_format(id);
         let want = mesa.get(&id).and_then(|n| expected_of_gfx10_name(n));
         assert_eq!(got, want, "T# FORMAT {id} ({:?})", mesa.get(&id));
+        assert_eq!(got, oracle::vk_format(id), "old T# encoding {id}");
         match (mesa.contains_key(&id), got) {
             (_, Some(f)) => {
                 mapped += 1;
                 // The element size the layout code uses (`rdna::format::gfx10(id).bytes()`) is the Vulkan format's texel (block) size.
-                assert_eq!(crate::gpu::images::texel_bytes(f), rdna::format::gfx10(id).expect("a mapped id has a name").bytes(), "texel size of T# FORMAT {id}");
+                let native = vkformat::resolve(id).unwrap();
+                assert_eq!(native, vkformat::NativeFormat { format: f, chan: vkformat::IDENTITY_CHAN });
+                let bytes = format_table::aspect_bytes(f, vk::ImageAspectFlags::COLOR).unwrap();
+                assert_eq!(bytes, rdna::format::gfx10(id).expect("mapped ID has an AMD name").bytes());
+                assert_eq!(bytes, oracle::texel_bytes(f), "T# FORMAT {id}");
             }
             (true, None) => refused += 1,
             (false, None) => undefined += 1,
@@ -231,15 +241,16 @@ fn every_t_format_id_maps_to_the_format_its_name_says() {
         (133, vk::Format::B5G6R5_UNORM_PACK16),
         (132, vk::Format::E5B9G9R9_UFLOAT_PACK32),
     ] {
-        assert_eq!(crate::gpu::images::vk_format(id), Some(f), "T# FORMAT {id}");
+        assert_eq!(format_table::base_format(id), Some(f), "T# FORMAT {id}");
     }
     // A value outside the 9-bit field is no id.
     for id in [512u16, 1000, 0x7fff, 0xffff] {
-        assert_eq!(crate::gpu::images::vk_format(id), None, "T# FORMAT {id}");
+        assert_eq!(format_table::base_format(id), oracle::vk_format(id), "T# FORMAT {id}");
+        assert_eq!(vkformat::resolve(id), Err(name::TEXTURE_FORMAT));
     }
-    // Every mapped format has a texel size, so the store's own filter (`texel_bytes != 0`) keeps all of them.
+    // Every admitted format has a known block size.
     for id in mapped_t_ids() {
-        assert_ne!(crate::gpu::images::texel_bytes(crate::gpu::images::vk_format(id).unwrap()), 0, "T# FORMAT {id}");
+        assert!(format_table::color(format_table::base_format(id).unwrap()).is_some(), "T# FORMAT {id}");
     }
 }
 
@@ -253,13 +264,17 @@ fn storage_format_keeps_every_format_but_is_named_for_srgb() {
     let store = ImageUses { store: true, forms: envelope::F_STORE, ..Default::default() };
     for id in 0..=511u16 {
         let words = with_format(id as u32);
-        let srgb_name = mesa.get(&id).is_some_and(|n| n.ends_with("_SRGB")) && crate::gpu::images::vk_format(id).is_some();
+        let srgb_name = mesa.get(&id).is_some_and(|n| n.ends_with("_SRGB")) && format_table::base_format(id).is_some();
         assert_eq!(view_format_is_srgb(&words), srgb_name, "sRGB naming of T# FORMAT {id}");
-        let Some(f) = crate::gpu::images::vk_format(id) else {
+        let Some(f) = format_table::base_format(id) else {
             if NATIVE_ONLY.contains(&id) {
                 // Taken from the native map: the sampled and the storage view are of the one format it gives.
                 let nf = crate::gpu::native_frame::images::tsharp::vkformat::resolve(id).expect("a device that offers every format").format;
-                assert_eq!((texture_spec(&words).unwrap().format, texture_spec_view(&words, false, store, true).unwrap().format), (nf, nf), "native view format of T# FORMAT {id}");
+                let sampled = texture_spec(&words).unwrap();
+                let stored = texture_spec_view(&words, false, store, true).unwrap();
+                assert_eq!((sampled.format, stored.format), (nf, nf), "native view format of T# FORMAT {id}");
+                let expected = matches!(id, 44 | 45 | 48 | 49 | 135).then_some(name::TEXTURE_STORAGE_CHANNEL_ORDER);
+                assert_eq!(storage_view_refusal(&stored, true), expected, "T# FORMAT {id}");
                 continue;
             }
             assert_eq!(texture_spec_view(&words, false, store, true).unwrap_err(), name::TEXTURE_FORMAT, "storage, T# FORMAT {id}");
@@ -267,9 +282,7 @@ fn storage_format_keeps_every_format_but_is_named_for_srgb() {
         };
         let (sampled, stored) = (texture_spec(&words).unwrap(), texture_spec_view(&words, false, store, true).unwrap());
         assert_eq!((sampled.format, stored.format), (f, f), "view format of T# FORMAT {id}");
-        // The image of the T# and its view are of one format.
-        assert_eq!(old::Images::key_of(&sampled.t).map(|k| k.format), Some(f), "image format of T# FORMAT {id}");
-        assert_eq!(old::Images::key_of(&stored.t).map(|k| k.format), Some(f), "image format of T# FORMAT {id} (storage)");
+        assert_eq!((sampled.chan, stored.chan), (vkformat::IDENTITY_CHAN, vkformat::IDENTITY_CHAN));
     }
     // The formats named sRGB are exactly the seven sRGB ids (Mesa 8_SRGB, 8_8_SRGB, 8_8_8_8_SRGB, BC1, BC2, BC3, BC7 _SRGB).
     let named: Vec<u16> = (0..=511u16).filter(|&id| view_format_is_srgb(&with_format(id as u32))).collect();
@@ -302,7 +315,7 @@ fn every_cb_format_number_type_pair_maps_or_is_refused() {
             let num = number_name(ntype).unwrap();
             // COLOR_INVALID, COLOR_RESERVED_n and the layouts that are no width lists give no expectation.
             let want = expected_vulkan(layout, num);
-            let got = crate::gpu::images::cb_format(fmt, ntype, 0);
+            let got = cb_format(fmt, ntype, 0);
             assert_eq!(got, want, "CB FORMAT {fmt} ({layout}) NUMBER_TYPE {ntype} ({num})");
             if got.is_some() {
                 mapped += 1;
@@ -316,13 +329,13 @@ fn every_cb_format_number_type_pair_maps_or_is_refused() {
     assert_eq!((mapped, refused), (43, 213));
     // Values the fields cannot hold are no pair either.
     for (fmt, ntype) in [(32u32, 0u32), (255, 7), (10, 8), (10, 0xff), (u32::MAX, 0)] {
-        assert_eq!(crate::gpu::images::cb_format(fmt, ntype, 0), None, "FORMAT {fmt} NUMBER_TYPE {ntype}");
+        assert_eq!(cb_format(fmt, ntype, 0), None, "FORMAT {fmt} NUMBER_TYPE {ntype}");
     }
     // Must change nothing: the pairs the saves reach.
-    assert_eq!(crate::gpu::images::cb_format(5, 7, 0), Some(vk::Format::R16G16_SFLOAT));
-    assert_eq!(crate::gpu::images::cb_format(10, 0, 0), Some(vk::Format::R8G8B8A8_UNORM));
-    assert_eq!(crate::gpu::images::cb_format(9, 0, 0), Some(vk::Format::A2B10G10R10_UNORM_PACK32));
-    assert_eq!(crate::gpu::images::cb_format(1, 0, 0), Some(vk::Format::R8_UNORM));
+    assert_eq!(cb_format(5, 7, 0), Some(vk::Format::R16G16_SFLOAT));
+    assert_eq!(cb_format(10, 0, 0), Some(vk::Format::R8G8B8A8_UNORM));
+    assert_eq!(cb_format(9, 0, 0), Some(vk::Format::A2B10G10R10_UNORM_PACK32));
+    assert_eq!(cb_format(1, 0, 0), Some(vk::Format::R8_UNORM));
 }
 
 /// `CB_COLOR0_INFO__COMP_SWAP` (bits 12:11) with Mesa `SurfaceSwap` (SWAP_STD 0, SWAP_ALT 1, SWAP_STD_REV 2, SWAP_ALT_REV 3):
@@ -341,9 +354,10 @@ fn comp_swap_1_is_bgra_only_on_the_three_formats_and_other_swaps_are_refused() {
     let (mut alt_mapped, mut alt_refused) = (0, 0);
     for fmt in 0..32u32 {
         for ntype in 0..8u32 {
-            let base = crate::gpu::images::cb_format(fmt, ntype, 0);
+            let base = cb_format(fmt, ntype, 0);
             for swap in 0..4u32 {
-                let got = crate::gpu::images::cb_format(fmt, ntype, swap);
+                let got = cb_format(fmt, ntype, swap);
+                assert_eq!(got, oracle::cb_format(fmt, ntype, swap), "CB {fmt}/{ntype}/{swap}");
                 let want = match (base, swap) {
                     (None, _) => None,
                     (Some(f), 0) => Some(f),
@@ -363,12 +377,12 @@ fn comp_swap_1_is_bgra_only_on_the_three_formats_and_other_swaps_are_refused() {
     }
     // ALT maps three of the 43 pairs; 40 are refused by name.
     assert_eq!((alt_mapped, alt_refused), (3, 40));
-    assert_eq!(crate::gpu::images::cb_format(10, 0, 1), Some(vk::Format::B8G8R8A8_UNORM));
-    assert_eq!(crate::gpu::images::cb_format(10, 6, 1), Some(vk::Format::B8G8R8A8_SRGB));
-    assert_eq!(crate::gpu::images::cb_format(9, 0, 1), Some(vk::Format::A2R10G10B10_UNORM_PACK32));
+    assert_eq!(cb_format(10, 0, 1), Some(vk::Format::B8G8R8A8_UNORM));
+    assert_eq!(cb_format(10, 6, 1), Some(vk::Format::B8G8R8A8_SRGB));
+    assert_eq!(cb_format(9, 0, 1), Some(vk::Format::A2R10G10B10_UNORM_PACK32));
     // The swap field is two bits: a value of the field above 3 is no swap.
-    assert_eq!(crate::gpu::images::cb_format(10, 0, 4), None);
-    assert_eq!(crate::gpu::images::cb_format(10, 0, u32::MAX), None);
+    assert_eq!(cb_format(10, 0, 4), None);
+    assert_eq!(cb_format(10, 0, u32::MAX), None);
 
     // Through the store's entry point (`color_target_spec`): every (FORMAT, NUMBER_TYPE, COMP_SWAP) the 12 bits of CB_COLOR0_INFO
     // hold gives the table's format, or `target_format_unmapped`; FORMAT 0 is no target (`target_not_bound`); the sRGB number type
@@ -384,7 +398,7 @@ fn comp_swap_1_is_bgra_only_on_the_three_formats_and_other_swaps_are_refused() {
             for swap in 0..4u32 {
                 set(&mut r, info, (fmt << 2) | (ntype << 8) | (swap << 11));
                 let got = color_target_spec(&r, slot).map(|t| t.format);
-                let table = crate::gpu::images::cb_format(fmt, ntype, swap);
+                let table = cb_format(fmt, ntype, swap);
                 let want = if fmt == 0 {
                     Err(name::TARGET_UNBOUND)
                 } else if ntype == 6 && [1, 3].contains(&fmt) {
@@ -414,19 +428,17 @@ fn the_depth_stencil_and_compressed_predicates_cover_every_vulkan_format_the_tab
     for raw in 1..=184 {
         let f = vk::Format::from_raw(raw);
         let n = format!("{f:?}");
-        if n.starts_with("X8_D24") {
-            continue;
-        }
-        let (d, s) = (depth_only(&n) && !n.contains("X8"), stencil(&n));
-        assert_eq!(crate::gpu::images::is_depth(f), d || s, "is_depth {n}");
-        assert_eq!(crate::gpu::images::has_stencil(f), s, "has_stencil {n}");
+        let (d, s) = (depth_only(&n) || f == vk::Format::X8_D24_UNORM_PACK32, stencil(&n));
+        assert_eq!(vkformat::is_depth_stencil(f), d || s, "is_depth {n}");
+        assert_eq!(vkformat::has_stencil(f), s, "has_stencil {n}");
         let aspects = match (d, s) {
             (true, true) => vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,
             (true, false) => vk::ImageAspectFlags::DEPTH,
             (false, true) => vk::ImageAspectFlags::STENCIL,
-            (false, false) => vk::ImageAspectFlags::COLOR,
+            (false, false) if format_table::color(f).is_some() => vk::ImageAspectFlags::COLOR,
+            (false, false) => vk::ImageAspectFlags::empty(),
         };
-        assert_eq!(crate::gpu::images::aspects(f), aspects, "aspects {n}");
+        assert_eq!(vkformat::image_aspects(f), aspects, "aspects {n}");
         // The store's own compressed predicate is the BC range (`BC1_RGB_UNORM_BLOCK` 131 to `BC7_SRGB_BLOCK` 146).
         assert_eq!(is_compressed(f), n.starts_with("BC"), "is_compressed {n}");
         counted.0 += (d || s) as u32;
@@ -434,16 +446,16 @@ fn the_depth_stencil_and_compressed_predicates_cover_every_vulkan_format_the_tab
         counted.2 += (d && !s) as u32;
         counted.3 += is_compressed(f) as u32;
     }
-    // D16, D32, S8, D16S8, D24S8, D32S8 are depth or stencil (6, without X8_D24); 4 have stencil; D16 and D32 are depth only; 16 BC.
-    assert_eq!(counted, (6, 4, 2, 16));
+    // Vulkan Formats includes X8_D24 as depth only even though DB Z_24 stays unserved.
+    assert_eq!(counted, (7, 4, 3, 16));
 
     // Every format the T# table and the CB table return is a colour format of one colour aspect and none is compressed except the
     // block formats (T# ids 169..=182).
     let mut seen = 0;
     for id in mapped_t_ids() {
-        let f = crate::gpu::images::vk_format(id).unwrap();
-        assert!(!crate::gpu::images::is_depth(f) && !crate::gpu::images::has_stencil(f), "T# FORMAT {id}");
-        assert_eq!(crate::gpu::images::aspects(f), vk::ImageAspectFlags::COLOR, "T# FORMAT {id}");
+        let f = format_table::base_format(id).unwrap();
+        assert!(!vkformat::is_depth_stencil(f) && !vkformat::has_stencil(f), "T# FORMAT {id}");
+        assert_eq!(vkformat::image_aspects(f), vk::ImageAspectFlags::COLOR, "T# FORMAT {id}");
         assert_eq!(is_compressed(f), (169..=182).contains(&id), "T# FORMAT {id}");
         seen += 1;
     }
@@ -451,9 +463,9 @@ fn the_depth_stencil_and_compressed_predicates_cover_every_vulkan_format_the_tab
     for fmt in 0..32u32 {
         for ntype in 0..8u32 {
             for swap in 0..4u32 {
-                let Some(f) = crate::gpu::images::cb_format(fmt, ntype, swap) else { continue };
-                assert!(!crate::gpu::images::is_depth(f) && !crate::gpu::images::has_stencil(f) && !is_compressed(f), "CB {fmt}/{ntype}/{swap}");
-                assert_eq!(crate::gpu::images::aspects(f), vk::ImageAspectFlags::COLOR, "CB {fmt}/{ntype}/{swap}");
+                let Some(f) = cb_format(fmt, ntype, swap) else { continue };
+                assert!(!vkformat::is_depth_stencil(f) && !vkformat::has_stencil(f) && !is_compressed(f), "CB {fmt}/{ntype}/{swap}");
+                assert_eq!(vkformat::image_aspects(f), vk::ImageAspectFlags::COLOR, "CB {fmt}/{ntype}/{swap}");
             }
         }
     }
@@ -480,11 +492,50 @@ fn the_depth_stencil_and_compressed_predicates_cover_every_vulkan_format_the_tab
         let got = depth_target_spec(&r).map(|t| (t.format, t.stencil));
         assert_eq!(got, want, "DB_Z_INFO FORMAT {z} DB_STENCIL_INFO FORMAT {s}");
         if let Ok((f, st)) = got {
-            assert!(crate::gpu::images::is_depth(f));
-            assert_eq!(crate::gpu::images::has_stencil(f), st);
-            let a = crate::gpu::images::aspects(f);
+            assert!(vkformat::is_depth_stencil(f));
+            assert_eq!(vkformat::has_stencil(f), st);
+            let a = vkformat::image_aspects(f);
             assert_eq!(a.contains(vk::ImageAspectFlags::STENCIL), st);
             assert!(a.contains(vk::ImageAspectFlags::DEPTH) || !st);
         }
     }
+}
+
+#[test]
+fn reverse_format_facts_keep_every_old_size_and_distinguish_copy_planes() {
+    use vk::{Format as F, ImageAspectFlags as A};
+    // The old switch has core values plus these two promoted formats. Its
+    // D32S8 value is preserved only as a historical retirement estimate.
+    for f in (0..=184).map(F::from_raw).chain([F::A4B4G4R4_UNORM_PACK16, F::A1B5G5R5_UNORM_PACK16_KHR]) {
+        let old = oracle::texel_bytes(f);
+        if old != 0 {
+            assert_eq!(format_table::retirement_block(f).unwrap().bytes, old, "{f:?}");
+        }
+    }
+    for (f, depth, stencil) in [
+        (F::D16_UNORM, Some(2), None),
+        (F::D32_SFLOAT, Some(4), None),
+        (F::S8_UINT, None, Some(1)),
+        (F::D16_UNORM_S8_UINT, Some(2), Some(1)),
+        (F::D32_SFLOAT_S8_UINT, Some(4), Some(1)),
+        (F::X8_D24_UNORM_PACK32, Some(4), None),
+        (F::D24_UNORM_S8_UINT, Some(4), Some(1)),
+    ] {
+        assert_eq!(format_table::aspect_bytes(f, A::DEPTH), depth);
+        assert_eq!(format_table::aspect_bytes(f, A::STENCIL), stencil);
+        assert_eq!(format_table::aspect_bytes(f, A::DEPTH | A::STENCIL), None);
+    }
+    assert_eq!(format_table::guest_depth_bytes(F::X8_D24_UNORM_PACK32), None);
+    let odd = |f| format_table::color(f).unwrap().block.area_bytes(5, 9);
+    assert_eq!(odd(F::BC1_RGB_UNORM_BLOCK), Some(48));
+    assert_eq!(odd(F::BC7_UNORM_BLOCK), Some(96));
+    assert_eq!(odd(F::R8G8B8A8_UNORM), Some(180));
+    assert!(format_table::view_compatible(F::BC1_RGB_SRGB_BLOCK, F::BC1_RGB_UNORM_BLOCK));
+    assert!(!format_table::view_compatible(F::BC1_RGBA_UNORM_BLOCK, F::BC4_UNORM_BLOCK));
+    assert_eq!(format_table::aspects(F::from_raw(i32::MAX)), None);
+    assert_eq!(format_table::aspect_bytes(F::UNDEFINED, A::COLOR), None);
+    assert_eq!(layout_format(12), None);
+    assert_eq!(format_table::buffer_format(72), Some(F::R32G32B32_UINT));
+    assert_eq!(format_table::color(F::R32G32B32_UINT).unwrap().block.bytes, 12);
+    assert_eq!(texture_spec(&with_format(72)).unwrap_err(), name::TEXTURE_FORMAT);
 }

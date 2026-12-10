@@ -334,7 +334,7 @@ impl NativeImages {
             || e.layers < s.layers
             || s.dcc
             || !matches!(s.dim, Dim::D2 | Dim::D2Array)
-            || vkformat::texel_bytes(s.format) != texel
+            || format_table::aspect_bytes(s.format, vk::ImageAspectFlags::COLOR) != Some(texel)
             || e.bound_writer == Some((self.frame_no, self.ledger.cmd))
         {
             return Err(name::SURFACE_ALIAS);
@@ -372,7 +372,7 @@ impl NativeImages {
             why
         };
         if let Some(sbase) = stencil_at {
-            let desc = SurfaceDesc { sw_mode: stencil_sw, format: layout_format(1), width: extent.0, height: extent.1, levels: 1, slices: 1, linear_pitch: None };
+            let desc = SurfaceDesc { sw_mode: stencil_sw, format: 1, width: extent.0, height: extent.1, levels: 1, slices: 1, linear_pitch: None };
             let layout = NativeLayout::for_game(&desc);
             let plan = Plan {
                 base: sbase,
@@ -494,7 +494,11 @@ impl NativeImages {
         if old.samples > 1 || new.samples > 1 {
             return Err(name::IMAGE_MSAA_COPY);
         }
-        let texel = u64::from(old::texel_bytes(new.format));
+        let texel = format_table::aspect_bytes(old.format, aspect).ok_or(name::SURFACE_ALIAS)?;
+        if format_table::aspect_bytes(new.format, vk::ImageAspectFlags::COLOR) != Some(texel) {
+            return Err(name::SURFACE_ALIAS);
+        }
+        let texel = u64::from(texel);
         let (new_image, new_aspect) = (new.image, new.aspect);
         let layers_n = if aspect == vk::ImageAspectFlags::STENCIL { 1 } else { old.layers };
         let bytes = old.width as u64 * old.height as u64 * layers_n as u64 * texel;
@@ -520,10 +524,15 @@ impl NativeImages {
     }
 
     fn import_plane(&mut self, io: &mut Io<'_>, t: &TargetSpec, plane: PlaneOf, old: &Entry) -> Result<(), &'static str> {
-        let (aspect, texel) = match plane {
-            PlaneOf::Depth => (vk::ImageAspectFlags::DEPTH, if t.format == vk::Format::D16_UNORM { 2 } else { 4 }),
-            PlaneOf::Stencil => (vk::ImageAspectFlags::STENCIL, 1),
+        let aspect = match plane {
+            PlaneOf::Depth => vk::ImageAspectFlags::DEPTH,
+            PlaneOf::Stencil => vk::ImageAspectFlags::STENCIL,
         };
+        let texel = format_table::aspect_bytes(t.format, aspect).ok_or(name::SURFACE_ALIAS)?;
+        if format_table::aspect_bytes(old.format, vk::ImageAspectFlags::COLOR) != Some(texel) {
+            return Err(name::SURFACE_ALIAS);
+        }
+        let texel = u64::from(texel);
         let Some(new) = self.surfaces.get(&t.base) else { return Err(name::IMAGE_CREATE) };
         if !new.aspect.contains(aspect) || old.levels != 1 {
             return Err(name::SURFACE_ALIAS);

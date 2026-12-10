@@ -33,7 +33,7 @@ fn attachment(r: &Regs) -> Result<(TargetSpec, DepthLayout), &'static str> {
 }
 
 fn target_plan(t: TargetSpec, d: DepthLayout) -> Plan {
-    let desc = target_desc(&t, true);
+    let desc = target_desc(&t, true).unwrap();
     Plan {
         base: t.base, format: t.format, width: t.width, height: t.height, layers: t.layers, levels: 1,
         sw_mode: t.sw_mode, cube: false, volume: false, depth: 1, made: Made::Depth,
@@ -105,7 +105,7 @@ fn depthslice4_target_pair_swizzle_samples_and_extent_table() {
                 set(&mut r, 0x28044, 1 | (if which == DsPlane::Stencil { mode } else { 24 } << 4));
                 let t = depth_target_spec(&r).unwrap();
                 assert_eq!(t.samples, 1 << log);
-                let source = if which == DsPlane::Depth { target_desc(&t, true) } else { stencil_desc(&t) };
+                let source = if which == DsPlane::Depth { target_desc(&t, true).unwrap() } else { stencil_desc(&t) };
                 let known = if log == 0 { NativeLayout::for_game(&source) } else { NativeLayout::for_game_msaa(&source, t.samples) };
                 match known {
                     Ok(layout) => {
@@ -688,7 +688,7 @@ fn depthslice6_saved_depth_accepts_supported_consumer_swizzles_and_leaves_explic
         for mode in 0..32 {
             let mut regs = db(z, false, false, false);
             set(&mut regs, 0x28040, z | (mode << 4));
-            let expected = NativeLayout::for_game(&target_desc(&depth_target_spec(&regs).unwrap(), true));
+            let expected = NativeLayout::for_game(&target_desc(&depth_target_spec(&regs).unwrap(), true).unwrap());
             let (t, layout) = match attachment(&regs) {
                 Ok(binding) => binding,
                 Err(why) => {

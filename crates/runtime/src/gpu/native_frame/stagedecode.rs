@@ -2361,7 +2361,7 @@ impl NativeStages {
                 if let (Resolved::Image(t), ResSpec::Image { depth, .. }) = (r, s) {
                     if i < 64 && planned.compared & (1 << i) != 0 {
                         // (No surface held at the base: the store makes the texture a colour image from its T#.)
-                        *depth = mem.images.held(t.base).is_some_and(|surface| crate::gpu::images::is_depth(surface.format));
+                        *depth = mem.images.held(t.base).is_some_and(|surface| super::images::vkformat::is_depth_stencil(surface.format));
                     }
                 }
             }
@@ -2385,7 +2385,7 @@ impl NativeStages {
                     compute::TableRead::Cpu(entries, _) => {
                         let first = entries.iter().flatten().next().ok_or(failed("image_table_unusable"))?;
                         let dim = ImageDim::from_type(first.ty, first.depth).ok_or(failed("image_table_unusable"))?;
-                        specs.push(ResSpec::Image { dim, class: compute::num_class(first.format), depth: false });
+                        specs.push(ResSpec::Image { dim, class: compute::image_num_class(first.format).map_err(failed)?, depth: false });
                         resources.push(Resolved::ImageTable(entries));
                     }
                     compute::TableRead::Device(entries) => {
@@ -2466,7 +2466,7 @@ impl NativeStages {
                     let t = Tsharp::decode(&w);
                     let dim = ImageDim::from_type(t.ty, t.depth).ok_or(failed(image_type_name(t.ty)))?;
                     // `depth` is decided below for the images comparisons sample.
-                    specs.push(ResSpec::Image { dim, class: compute::num_class(t.format), depth: !OPTIONS.cmp_emulate });
+                    specs.push(ResSpec::Image { dim, class: compute::image_num_class(t.format).map_err(failed)?, depth: !OPTIONS.cmp_emulate });
                     resources.push(Resolved::Image(t));
                 }
                 ResKind::Sampler => {

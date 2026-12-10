@@ -486,11 +486,7 @@ pub(super) struct Family {
 /// plane by a buffer copy: D32_SFLOAT and D32_SFLOAT_S8_UINT are packed 32-bit float, D16_UNORM and D16_UNORM_S8_UINT 16-bit
 /// unorm (Vulkan spec, "Depth/Stencil Aspect Copies"). Any other depth format (a 24-bit packing) is not taken.
 pub(super) fn depth_aspect_texel(format: vk::Format) -> Option<u32> {
-    match format {
-        vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT => Some(4),
-        vk::Format::D16_UNORM | vk::Format::D16_UNORM_S8_UINT => Some(2),
-        _ => None,
-    }
+    format_table::guest_depth_bytes(format)
 }
 
 /// What the store knows of the image at a base, for [`reshape_of`].

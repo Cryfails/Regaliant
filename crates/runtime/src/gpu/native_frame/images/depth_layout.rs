@@ -82,7 +82,7 @@ impl PlaneLayout {
 
     pub(super) fn from_native(base: u64, mut desc: SurfaceDesc, layout: &NativeLayout, samples: u32) -> Self {
         let bytes = 1 << layout.elem_log2;
-        desc.format = layout_format(bytes);
+        desc.format = layout_format(bytes).expect("element width admitted by NativeLayout");
         desc.linear_pitch = layout.linear.then(|| layout.mips[0].pitch);
         Self::new(base, desc, layout.slice_size, samples, None)
     }
@@ -274,7 +274,7 @@ impl DepthLayout {
             None
         };
         let layout = Self {
-            depth: PlaneLayout::new(depth.base, target_desc(t, true), stride(depth, DsPlane::Depth)?, t.samples, htile),
+            depth: PlaneLayout::new(depth.base, target_desc(t, true)?, stride(depth, DsPlane::Depth)?, t.samples, htile),
             stencil: s,
         }.checked()?;
         layout.bind_view(t)?;

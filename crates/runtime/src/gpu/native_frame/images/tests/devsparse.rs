@@ -490,7 +490,7 @@ fn depth_map_copy(sparse: bool) {
         format: vk::Format::D32_SFLOAT, sw_mode: 24, compressed: false,
         stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples: 1,
     };
-    let desc = target_desc(&t, true);
+    let desc = target_desc(&t, true).unwrap();
     let layout = NativeLayout::for_game(&desc).unwrap();
     let bytes = 0.25f32.to_le_bytes().repeat(layout.size(layers) as usize / 4);
     let mut r = Rig::assemble(Shape { w, h, layers, levels: 1 }, layout, bytes, 1, sparse);

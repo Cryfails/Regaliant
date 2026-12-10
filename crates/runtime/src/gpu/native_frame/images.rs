@@ -63,6 +63,9 @@ mod standin;
 pub mod stagingretire;
 mod target_spec;
 mod tsharp;
+#[path = "images/tool_rgba8.rs"]
+mod tool_rgba8;
+pub(crate) use tool_rgba8::tool_rgba8;
 mod upload;
 
 use super::dccextent;
@@ -84,7 +87,6 @@ use super::regs::Regs;
 use crate::gpu::desc::Tsharp;
 use crate::gpu::native_pass::rres_sampler::{self, SamplerCaps};
 use crate::gpu::vk::ctx;
-use crate::gpu::images as old;
 use super::savefmt::{SavedPlaneLayouts, SavedStencilHtile, SavedStencilLayout, SavedTexels};
 use ash::vk;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -902,40 +904,18 @@ impl Default for NativeImages {
 /// have no exact value for all ones (a NaN, and a code that is not -1.0), so 0xFF is refused there; any other byte
 /// has no proven value here. Depth and compressed formats are not modelled.
 pub fn fill_clear_value(format: vk::Format, byte: u8) -> Result<vk::ClearColorValue, &'static str> {
-    if old::is_depth(format) || is_compressed(format) {
-        return Err(name::FILL_FORMAT);
-    }
-    let int = is_int(format);
-    match byte {
-        0 => Ok(if int { vk::ClearColorValue { uint32: [0; 4] } } else { vk::ClearColorValue { float32: [0.0; 4] } }),
-        0xFF => {
-            let n = format!("{format:?}");
-            if n.contains("FLOAT") || n.contains("SNORM") || n.contains("SSCALED") || n.contains("USCALED") {
-                return Err(name::FILL_CLEAR_INEXACT);
-            }
-            if n.contains("UNORM") || n.contains("SRGB") {
-                return Ok(vk::ClearColorValue { float32: [1.0; 4] });
-            }
-            if n.contains("SINT") {
-                return Ok(vk::ClearColorValue { int32: [-1; 4] });
-            }
-            if n.contains("UINT") {
-                // Each component's maximum code (components are 8, 16 or 32 bits, or the 10 10 10 2 packing).
-                let max = if n.starts_with("A2") {
-                    [1023, 1023, 1023, 3]
-                } else if n.starts_with("R8") {
-                    [255; 4]
-                } else if n.starts_with("R16") {
-                    [65535; 4]
-                } else if n.starts_with("R32") {
-                    [u32::MAX; 4]
-                } else {
-                    return Err(name::FILL_VALUE_UNPROVEN);
-                };
-                return Ok(vk::ClearColorValue { uint32: max });
-            }
-            Err(name::FILL_VALUE_UNPROVEN)
+    use rdna::format::Num;
+    let color = format_table::color(format).filter(|f| !f.compressed()).ok_or(name::FILL_FORMAT)?;
+    match (byte, color.kind) {
+        (0, Num::Uint | Num::Sint) => Ok(vk::ClearColorValue { uint32: [0; 4] }),
+        (0, _) => Ok(vk::ClearColorValue { float32: [0.0; 4] }),
+        (0xFF, Num::Unorm | Num::Srgb) => Ok(vk::ClearColorValue { float32: [1.0; 4] }),
+        (0xFF, Num::Sint) => Ok(vk::ClearColorValue { int32: [-1; 4] }),
+        (0xFF, Num::Uint) => {
+            let max = format_table::all_ones_uint(format).ok_or(name::FILL_VALUE_UNPROVEN)?;
+            Ok(vk::ClearColorValue { uint32: max })
         }
+        (0xFF, _) => Err(name::FILL_CLEAR_INEXACT),
         _ => Err(name::FILL_VALUE_UNPROVEN),
     }
 }
@@ -1179,8 +1159,12 @@ impl NativeImages {
     fn bury(&mut self, e: Entry) {
         // The change feed stops following it (a sparse image's units, a dense image's layers).
         self.sparse_unfollow(&e);
-        let bytes = u64::from(e.width) * u64::from(e.height) * u64::from(e.layers) * u64::from(old::texel_bytes(e.format));
-        super::memstat::made(super::memstat::Kind::Retired, bytes);
+        if let Some(bytes) = format_table::retirement_block(e.format)
+            .and_then(|b| b.area_bytes(e.width, e.height))
+            .and_then(|area| area.checked_mul(u64::from(e.layers)))
+        {
+            super::memstat::made(super::memstat::Kind::Retired, bytes);
+        }
         if self.live_retire {
             if let Some(mut table) = super::bindless::existing() {
                 for v in e.views.values() {
@@ -2060,7 +2044,7 @@ impl ImageStore for NativeImages {
         if family_of(e) != family_of_spec(&s) {
             // Another shape of the memory: the reshape rule decides (a refusal is the only thing it can say before it acts).
             let Some((held, parked)) = self.reshape_facts(t.base) else { return Vec::new() };
-            let ask = AskedShape { family: family_of_spec(&s), stencil: old::aspects(s.format).contains(vk::ImageAspectFlags::STENCIL), plane_of_held, write };
+            let ask = AskedShape { family: family_of_spec(&s), stencil: vkformat::has_stencil(s.format), plane_of_held, write };
             return match reshape_of(&held, &ask, &parked) {
                 Reshape::Refuse => vec![reshape_refusal(&held.family, &ask.family, self.transfer_caps())],
                 Reshape::Keep => vec![name::SURFACE_ALIAS],
@@ -2323,7 +2307,7 @@ mod extent_memo_tests {
     /// The memo answers what the layout answers, for a description it has seen and one it has not, and a refusal by its name.
     #[test]
     fn extent_bytes_is_the_layouts_slice_size_times_the_slices_whether_or_not_it_was_asked_before() {
-        let d = SurfaceDesc { sw_mode: 27, format: layout_format(4), width: 1920, height: 1080, levels: 1, slices: 1, linear_pitch: None };
+        let d = SurfaceDesc { sw_mode: 27, format: 56, width: 1920, height: 1080, levels: 1, slices: 1, linear_pitch: None };
         let want = NativeLayout::for_game(&d).map(|l| l.slice_size).map_err(|r| r.name());
         assert_eq!(extent_bytes(&d), want);
         assert_eq!(extent_bytes(&d), want, "asked again");

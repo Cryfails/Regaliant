@@ -404,7 +404,7 @@ struct ResolveTable {
 }
 
 fn resolve_table() -> &'static ResolveTable {
-    use super::super::{images, targets};
+    use crate::gpu::native_frame::{images, targets};
     fn entry(addr: u32) -> Ent {
         let index = DRAW_CTX.binary_search_by_key(&addr, |e| e.addr).expect("CB resolve input needs an applied register");
         DRAW_CTX[index]
@@ -447,7 +447,7 @@ fn resolve_proof(regs: &Regs) -> Result<ResolveInputs, &'static str> {
     }
     let mut needed = ResolveInputs::default();
     for i in 0..8 {
-        let info = ctx_word(regs, super::super::images::color_info_addr(i));
+        let info = ctx_word(regs, crate::gpu::native_frame::images::color_info_addr(i));
         if (info >> 2) & 0x1f != 0 {
             needed.views |= 1 << i;
             if info & (1 << 28) != 0 {

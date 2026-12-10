@@ -253,10 +253,10 @@ mod tests {
     fn depthslice6_sparse_remap_stages_split_and_shared_aspects_in_separate_regions() {
         const BASE: u64 = 0x8_0000;
         let depth = NativeLayout::for_game(&SurfaceDesc {
-            sw_mode: 24, format: layout_format(4), width: 64, height: 64, levels: 1, slices: 2, linear_pitch: None,
+            sw_mode: 24, format: 56, width: 64, height: 64, levels: 1, slices: 2, linear_pitch: None,
         }).unwrap();
         let stencil = NativeLayout::for_game(&SurfaceDesc {
-            sw_mode: 27, format: layout_format(1), width: 64, height: 64, levels: 1, slices: 2, linear_pitch: None,
+            sw_mode: 27, format: 1, width: 64, height: 64, levels: 1, slices: 2, linear_pitch: None,
         }).unwrap();
         let stencil_base = BASE + depth.size(2);
         let mut bytes = 0.25f32.to_le_bytes().repeat(depth.size(2) as usize / 4);

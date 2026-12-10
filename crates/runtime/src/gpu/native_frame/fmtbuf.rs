@@ -216,96 +216,7 @@ pub const IDENTITY: u16 = sel(0) | sel(1) << 3 | sel(2) << 6 | sel(3) << 9;
 /// B, G, R, A.
 const BGRA: u16 = sel(2) | sel(1) << 3 | sel(0) << 6 | sel(3) << 9;
 
-/// The Vulkan formats of the unified formats with one, as `(unified id, vulkan format)`: the same component layout and number
-/// format. The first component (X) of a unified format is the least significant bits; the layouts are `rdna::format`'s
-/// (`bits`, X first).
-fn vulkan(id: u16) -> Option<vk::Format> {
-    use vk::Format as V;
-    Some(match id {
-        1 => V::R8_UNORM,
-        2 => V::R8_SNORM,
-        3 => V::R8_USCALED,
-        4 => V::R8_SSCALED,
-        5 => V::R8_UINT,
-        6 => V::R8_SINT,
-        7 => V::R16_UNORM,
-        8 => V::R16_SNORM,
-        9 => V::R16_USCALED,
-        10 => V::R16_SSCALED,
-        11 => V::R16_UINT,
-        12 => V::R16_SINT,
-        13 => V::R16_SFLOAT,
-        14 => V::R8G8_UNORM,
-        15 => V::R8G8_SNORM,
-        16 => V::R8G8_USCALED,
-        17 => V::R8G8_SSCALED,
-        18 => V::R8G8_UINT,
-        19 => V::R8G8_SINT,
-        20 => V::R32_UINT,
-        21 => V::R32_SINT,
-        22 => V::R32_SFLOAT,
-        23 => V::R16G16_UNORM,
-        24 => V::R16G16_SNORM,
-        25 => V::R16G16_USCALED,
-        26 => V::R16G16_SSCALED,
-        27 => V::R16G16_UINT,
-        28 => V::R16G16_SINT,
-        29 => V::R16G16_SFLOAT,
-        // 10_11_11_FLOAT: X 11 bits, Y 11 bits, Z 10 bits from the least significant bit: B10G11R11 (R 11 bits at bit 0).
-        36 => V::B10G11R11_UFLOAT_PACK32,
-        // 2_10_10_10: X, Y, Z 10 bits from the least significant bit, W the top 2: A2B10G10R10 (R at bit 0).
-        50 => V::A2B10G10R10_UNORM_PACK32,
-        51 => V::A2B10G10R10_SNORM_PACK32,
-        52 => V::A2B10G10R10_USCALED_PACK32,
-        53 => V::A2B10G10R10_SSCALED_PACK32,
-        54 => V::A2B10G10R10_UINT_PACK32,
-        55 => V::A2B10G10R10_SINT_PACK32,
-        56 => V::R8G8B8A8_UNORM,
-        57 => V::R8G8B8A8_SNORM,
-        58 => V::R8G8B8A8_USCALED,
-        59 => V::R8G8B8A8_SSCALED,
-        60 => V::R8G8B8A8_UINT,
-        61 => V::R8G8B8A8_SINT,
-        62 => V::R32G32_UINT,
-        63 => V::R32G32_SINT,
-        64 => V::R32G32_SFLOAT,
-        65 => V::R16G16B16A16_UNORM,
-        66 => V::R16G16B16A16_SNORM,
-        67 => V::R16G16B16A16_USCALED,
-        68 => V::R16G16B16A16_SSCALED,
-        69 => V::R16G16B16A16_UINT,
-        70 => V::R16G16B16A16_SINT,
-        71 => V::R16G16B16A16_SFLOAT,
-        72 => V::R32G32B32_UINT,
-        73 => V::R32G32B32_SINT,
-        74 => V::R32G32B32_SFLOAT,
-        75 => V::R32G32B32A32_UINT,
-        76 => V::R32G32B32A32_SINT,
-        77 => V::R32G32B32A32_SFLOAT,
-        // The sRGB formats of 8-bit components (the unified ids 128 to 130): the unit converts as it does for an image, Vulkan "Format
-        // features": a buffer of these formats is a uniform texel buffer where `UNIFORM_TEXEL_BUFFER` is a feature of the format (the
-        // caller asks the device; a vertex buffer or a storage texel buffer of them is the named refusal where the device gives no feature).
-        128 => V::R8_SRGB,
-        129 => V::R8G8_SRGB,
-        130 => V::R8G8B8A8_SRGB,
-        _ => return None,
-    })
-}
-
-/// The BGRA twin of an `R8G8B8A8` format (the swizzle B, G, R, A of a four 8-bit component format).
-fn bgra(f: vk::Format) -> Option<vk::Format> {
-    use vk::Format as V;
-    Some(match f {
-        V::R8G8B8A8_UNORM => V::B8G8R8A8_UNORM,
-        V::R8G8B8A8_SNORM => V::B8G8R8A8_SNORM,
-        V::R8G8B8A8_USCALED => V::B8G8R8A8_USCALED,
-        V::R8G8B8A8_SSCALED => V::B8G8R8A8_SSCALED,
-        V::R8G8B8A8_UINT => V::B8G8R8A8_UINT,
-        V::R8G8B8A8_SINT => V::B8G8R8A8_SINT,
-        V::R8G8B8A8_SRGB => V::B8G8R8A8_SRGB,
-        _ => return None,
-    })
-}
+use super::images::format_table::{bgra, buffer_format as vulkan};
 
 /// Whether the swizzle `dst_sel` of a format with `comps` components is expressible without one for the first `used` components the
 /// program takes (a component it does not take is never seen): each selects itself, or (a component the format lacks) itself or its
@@ -326,8 +237,8 @@ pub fn map(format: u16, dst_sel: u16) -> Result<Mapped, &'static str> {
 /// `map` for a program that takes the first `used` components of the V#'s value (1 to 4): the swizzle of the others is not seen.
 /// `Mapped::swizzle` is the word the load applies when the unit's components are not the ones the V# selects.
 pub fn map_used(format: u16, dst_sel: u16, used: u8) -> Result<Mapped, &'static str> {
-    let f = format::gfx10(format).filter(|f| !f.block && f.components() > 0).ok_or(refusal::FORMAT_UNSUPPORTED)?;
     let mut vkf = vulkan(format).ok_or(refusal::FORMAT_UNSUPPORTED)?;
+    let f = super::images::format_table::guest(format).ok_or(refusal::FORMAT_UNSUPPORTED)?;
     let comps = f.components() as u8;
     // (A value of 2 or 3 selects nothing the ISA table defines: refused for a component the program takes; the select of a component it
     // does not take is never seen, as `identity_like` has it.)

@@ -422,7 +422,7 @@ pub const LAYOUT_DIVERGENCE_256B: &[u32] = &[1, 2];
 /// bytes. Refuses (`detile_format_unmapped`) unknown formats and sizes other than 1, 2, 4, 8
 /// and 16 bytes (the 3-component 32-bit formats among them).
 pub fn format_elem(fmt: u16) -> Result<(u32, bool), Refusal> {
-    let f = rdna::format::gfx10(fmt).ok_or(Refusal::FormatUnmapped)?;
+    let f = super::images::format_table::guest(fmt).ok_or(Refusal::FormatUnmapped)?;
     let bytes = f.bytes();
     if !matches!(bytes, 1 | 2 | 4 | 8 | 16) {
         return Err(Refusal::FormatUnmapped);
@@ -558,12 +558,10 @@ impl NativeLayout {
         }
         let m = self.mips.get(level as usize)?;
         if m.tail.is_some() {
-            return Some((0, 1u64 << self.block_log2));
+            return Some((0, 1u64.checked_shl(self.block_log2)?));
         }
-        if self.linear {
-            return Some((m.offset, self.slice_size));
-        }
-        Some((m.offset, (m.pitch as u64 * m.padded_height as u64) << self.elem_log2))
+        let elements = u64::from(m.pitch).checked_mul(u64::from(m.padded_height))?;
+        Some((m.offset, elements.checked_mul(1u64.checked_shl(self.elem_log2)?)?))
     }
 
     /// The layout of `desc` under the pipe input, or the refusal by name. The full-coordinate rule (addrlib

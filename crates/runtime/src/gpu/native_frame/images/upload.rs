@@ -79,10 +79,10 @@ pub(super) const GPU_IMAGE_HOLE: &str = "gpu_image_contents";
 /// layers of it (every layer of an array has the same size, so layer `l` is the same memory whatever the layer count: the old
 /// core made one array image and a bind names a prefix of it).
 pub fn saved_texels_fit(t: &SavedTexels, format: vk::Format, width: u32, height: u32, layers: u32, depth: u32, last_level: u32) -> bool {
-    let bytes = old::texel_bytes(format);
+    let Some(bytes) = format_table::aspect_bytes(format, vk::ImageAspectFlags::COLOR) else { return false };
     // (A volume of several levels: each level halves the slice count, and the texels of a level are its slices one after another.)
     let shape = depth == t.depth.max(1) && (depth <= 1 || layers == 1);
-    bytes != 0 && !old::is_depth(format) && shape && t.vkformat == format.as_raw() && (t.width, t.height) == (width, height) && (t.layers == layers || (depth <= 1 && t.layers > layers)) && t.levels > last_level && t.texel_bytes() == Some(bytes)
+    shape && t.vkformat == format.as_raw() && (t.width, t.height) == (width, height) && (t.layers == layers || (depth <= 1 && t.layers > layers)) && t.levels > last_level && t.texel_bytes() == Some(bytes)
 }
 
 /// Copies the levels `mips` of every layer of saved texels into the staging buffer and the copy list (level `mip` of layer
@@ -132,10 +132,9 @@ pub fn upload_saved_layers_in(t: &SavedTexels, mips: std::ops::RangeInclusive<u3
 /// texel a block at every level: level `m` of the native image is `ceil(max(1, w >> m) / 4)` by `ceil(max(1, h >> m) / 4)` blocks.
 /// Nothing is converted: the bytes are the blocks. `last_level` is the last level the view reads.
 pub fn saved_block_fits(t: &SavedTexels, format: vk::Format, width: u32, height: u32, layers: u32, last_level: u32) -> bool {
-    let bb = old::texel_bytes(format);
+    let Some(bb) = format_table::color(format).filter(|f| f.compressed()).map(|f| f.block.bytes) else { return false };
     let same_class = matches!(t.vkformat, v if (v == vk::Format::R32G32B32A32_UINT.as_raw() && bb == 16) || ((v == vk::Format::R32G32_UINT.as_raw() || v == vk::Format::R16G16B16A16_UINT.as_raw()) && bb == 8));
-    is_compressed(format)
-        && same_class
+    same_class
         && t.depth.max(1) == 1
         && t.layers == layers
         && t.levels > last_level
@@ -610,13 +609,24 @@ pub(super) enum Transfer {
 /// Whether two layouts put the bytes of a guest span in the same places: the same swizzle mode, level and layer extents, and the same
 /// element size, compressed or not. (A copy between them then moves bytes as the guest memory has them.)
 pub(super) fn same_addressing(a: &Family, b: &Family) -> bool {
-    a.repack == b.repack
+    let same_block = match (format_table::color(a.format), format_table::color(b.format)) {
+        (Some(a), Some(b)) => a.block == b.block,
+        (None, None) => a.format == b.format && matches!(a.format,
+            vk::Format::D16_UNORM | vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT | vk::Format::S8_UINT),
+        (Some(c), None) => colour_matches_depth(c, b.format),
+        (None, Some(c)) => colour_matches_depth(c, a.format),
+    };
+    same_block && a.repack == b.repack
         && a.sw_mode == b.sw_mode
         && a.samples == b.samples
         && (a.width, a.height, a.levels, a.volume_depth) == (b.width, b.height, b.levels, b.volume_depth)
-        && old::texel_bytes(a.format) != 0
-        && old::texel_bytes(a.format) == old::texel_bytes(b.format)
-        && is_compressed(a.format) == is_compressed(b.format)
+}
+
+fn colour_matches_depth(color: format_table::Color, depth: vk::Format) -> bool {
+    // The whole combined D/S image has no single guest element. The
+    // separately proved plane copy uses only the aspect being moved.
+    !vkformat::has_stencil(depth) && !color.compressed()
+        && format_table::guest_depth_bytes(depth) == Some(color.block.bytes)
 }
 
 /// Vulkan, "Size Compatibility": colour formats with the same texel block size are size-compatible as long as neither or both are alpha
@@ -624,13 +634,13 @@ pub(super) fn same_addressing(a: &Family, b: &Family) -> bool {
 /// is only compatible with itself" except the maintenance8 list: 32-bit depth with `R32_{SFLOAT,SINT,UINT}`, 16-bit depth with
 /// `R16_{SFLOAT,UNORM,SNORM,UINT,SINT}`. Block extents here are 4x4 for every compressed format the engine makes and 1x1 for the rest.
 pub(super) fn size_compatible(a: vk::Format, b: vk::Format, caps: TransferCaps) -> bool {
-    let (da, db) = (old::is_depth(a), old::is_depth(b));
+    let (da, db) = (vkformat::is_depth_stencil(a), vkformat::is_depth_stencil(b));
     match (da, db) {
         (true, true) => a == b,
-        (false, false) => old::texel_bytes(a) != 0 && old::texel_bytes(a) == old::texel_bytes(b) && is_compressed(a) == is_compressed(b),
+        (false, false) => format_table::color(a).zip(format_table::color(b)).is_some_and(|(a, b)| a.block == b.block),
         (true, false) | (false, true) => {
             let (depth, colour) = if da { (a, b) } else { (b, a) };
-            caps.maintenance8
+            caps.maintenance8 && !vkformat::has_stencil(depth)
                 && match depth_aspect_texel(depth) {
                     Some(4) => matches!(colour, vk::Format::R32_SFLOAT | vk::Format::R32_SINT | vk::Format::R32_UINT),
                     Some(2) => matches!(colour, vk::Format::R16_SFLOAT | vk::Format::R16_UNORM | vk::Format::R16_SNORM | vk::Format::R16_UINT | vk::Format::R16_SINT),
@@ -658,7 +668,7 @@ pub(super) fn transfer_between(src: &Family, dst: &Family, caps: TransferCaps) -
     if src.samples > 1 || dst.samples > 1 {
         return Transfer::Refuse(name::IMAGE_MSAA_COPY);
     }
-    if old::is_depth(dst.format) {
+    if vkformat::is_depth_stencil(dst.format) {
         return match depth_aspect_texel(dst.format) {
             None => Transfer::Refuse(IMAGE_REFILL_DEPTH_PACKING),
             Some(4) if !caps.depth_range_unrestricted => Transfer::Refuse(IMAGE_REFILL_DEPTH_RANGE),

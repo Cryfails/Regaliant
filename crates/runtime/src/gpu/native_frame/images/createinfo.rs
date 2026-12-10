@@ -106,7 +106,7 @@ pub(super) fn cube_shape(cube: bool, volume: bool, depth: u32, layers: u32, widt
 /// block-compressed format; a volume never has COLOR_ATTACHMENT.
 pub(super) fn usage_by_features(features: vk::FormatFeatureFlags, format: vk::Format, volume: bool) -> vk::ImageUsageFlags {
     let mut u = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
-    if old::is_depth(format) {
+    if vkformat::is_depth_stencil(format) {
         u |= vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
     } else {
         if features.contains(vk::FormatFeatureFlags::STORAGE_IMAGE) {
@@ -125,6 +125,7 @@ pub(super) fn usage_by_features(features: vk::FormatFeatureFlags, format: vk::Fo
 /// cube is made without the flag (a cube view of it is refused by the same name, `view_in`). One sample, OPTIMAL tiling and UNDEFINED
 /// initial layout for every format and shape.
 pub(super) fn decide(req: &Request, features: vk::FormatFeatureFlags, cube_limits: impl FnOnce(vk::ImageUsageFlags) -> Option<CubeLimits>) -> Result<CreateSpec, &'static str> {
+    format_table::aspects(req.format).ok_or(name::IMAGE_FORMAT_USAGE)?;
     let usage = usage_by_features(features, req.format, req.volume);
     let cube_ok = cube_shape(req.cube, req.volume, req.depth, req.layers, req.width, req.height)
         && cube_limits(usage).is_some_and(|l| l.fits(req.width, req.height, req.layers, req.levels));
@@ -248,7 +249,7 @@ impl HolePattern {
 /// where they come from (`start_hole`, the layout's refusal, `read_before_write`, the unproven layers `first_upload_range` names, the
 /// open stencil); the levels outside the view are the pattern with no name because no view reads them.
 pub(super) fn start_pattern(format: vk::Format, whole: bool, partial: bool, stencil_open: bool) -> Option<HolePattern> {
-    let depth = old::is_depth(format);
+    let depth = vkformat::is_depth_stencil(format);
     if depth && (!whole || partial || stencil_open) {
         Some(HolePattern::Depth { depth: 0.5, stencil: 0 })
     } else if !depth && (!whole || partial) {
@@ -266,11 +267,11 @@ pub(super) fn start_pattern(format: vk::Format, whole: bool, partial: bool, sten
 
 impl NativeImages {
     /// The usage a 2D image of `format` is made with on this device (`usage_by_features` over the device's `optimalTilingFeatures`: one
-    /// driver call). `depth` is whether the format is a depth or stencil format (`old::is_depth`), as the callers hold it. For the tests of
+    /// driver call). `depth` is whether the format is a depth or stencil format (`vkformat::is_depth_stencil`), as the callers hold it. For the tests of
     /// what a view may ask of an image, and for the sRGB twin copy of a held image (`srgb_remake`, which has no plan to ask `create_spec` with); the
     /// create path asks through `create_spec`.
     pub(super) fn usage_of(format: vk::Format, depth: bool) -> vk::ImageUsageFlags {
-        debug_assert_eq!(depth, old::is_depth(format));
+        debug_assert_eq!(depth, vkformat::is_depth_stencil(format));
         let c = ctx();
         let features = unsafe { c.instance.get_physical_device_format_properties(c.pdev, format) }.optimal_tiling_features;
         usage_by_features(features, format, false)

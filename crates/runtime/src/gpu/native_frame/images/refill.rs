@@ -165,7 +165,7 @@ pub(super) struct Plan {
 /// poison". 16-bit unorm depth lies in [0, 1] whatever the bits. A packing `depth_aspect_texel` does not give (24 bit) or one whose
 /// texel is not the layout's element has no buffer copy of its plane. None: the cell can be refilled.
 pub(super) fn depth_refusal(format: vk::Format, elem_log2: u32, caps: TransferCaps) -> Option<&'static str> {
-    if !old::is_depth(format) {
+    if !vkformat::is_depth_stencil(format) {
         return None;
     }
     match depth_aspect_texel(format) {
@@ -413,7 +413,9 @@ impl NativeImages {
         if let Some(n) = depth_refusal(e.format, layout.elem_log2, caps) {
             return Err(n);
         }
-        if !old::is_depth(e.format) && u64::from(old::texel_bytes(e.format)) != 1u64 << layout.elem_log2 {
+        if !vkformat::is_depth_stencil(e.format)
+            && format_table::aspect_bytes(e.format, vk::ImageAspectFlags::COLOR).map(u64::from) != Some(1u64 << layout.elem_log2)
+        {
             return Err(name::IMAGE_GUEST_FORMAT);
         }
         let mut plan = Plan::default();
@@ -465,7 +467,7 @@ impl NativeImages {
             let Some(e) = self.surfaces.get(&base) else { return Ok(()) };
             let Ok(layout) = &e.layout else { return Err(name::IMAGE_MEMORY_WRITE_NOT_APPLIED) };
             let Some((lo, _)) = e.range else { return Err(name::IMAGE_MEMORY_WRITE_NOT_APPLIED) };
-            let copy_aspect = if old::is_depth(e.format) { vk::ImageAspectFlags::DEPTH } else { e.aspect };
+            let copy_aspect = if e.aspect.contains(vk::ImageAspectFlags::DEPTH) { vk::ImageAspectFlags::DEPTH } else { e.aspect };
             for c in &plan.cells {
                 let view = ViewFill { lo: c.window.0, hi: c.window.1, base_level: c.level, last_level: c.level };
                 let abs = GuestRange { base: lo + u64::from(c.layer) * layout.slice_size + c.window.0, len: c.window.1 - c.window.0 };

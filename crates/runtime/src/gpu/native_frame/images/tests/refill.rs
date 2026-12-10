@@ -60,9 +60,9 @@ fn layout_of(sw_mode: u32, format: u16, width: u32, height: u32, levels: u32, sl
 /// A surface the store holds at `base`, with no device image (the handles are null).
 pub(super) fn entry(base: u64, layout: NativeLayout, format: vk::Format, made: Made, levels: u32, layers: u32) -> Entry {
     let ss = layout.slice_size;
-    let depth = old::is_depth(format);
+    let depth = vkformat::is_depth_stencil(format);
     let (width, height) = (layout.mips[0].texel_w, layout.mips[0].texel_h);
-    let desc = SurfaceDesc { sw_mode: layout.sw, width, height, levels, slices: layers, format: layout_format(1 << layout.elem_log2), linear_pitch: None };
+    let desc = SurfaceDesc { sw_mode: layout.sw, width, height, levels, slices: layers, format: layout_format(1 << layout.elem_log2).unwrap(), linear_pitch: None };
     let depth_layout = depth.then(|| DepthLayout { depth: depth_layout::PlaneLayout::from_native(base, desc, &layout, 1), stencil: None });
     Entry {
         cube_ok: false,
@@ -516,7 +516,7 @@ fn a_refilled_cell_equals_the_detiled_arena_bytes_on_the_device() {
         let Ok(layout) = NativeLayout::new_evidence(&SurfaceDesc { sw_mode: sw, format: fmt, width: w, height: h, levels, slices: layers, linear_pitch: (sw == 0).then(|| w.next_multiple_of(64)) }, GAME_PIPES) else { continue };
         let ss = layout.slice_size;
         let mips = layout.mips.len() as u32;
-        assert_eq!(u64::from(old::texel_bytes(vkf)), 1u64 << layout.elem_log2, "{name}: the test's format is the layout's element");
+        assert_eq!(u64::from(format_table::aspect_bytes(vkf, vk::ImageAspectFlags::COLOR).unwrap()), 1u64 << layout.elem_log2, "{name}: the test's format is the layout's element");
         let mut tight: BTreeMap<(u32, u32), Vec<u8>> = BTreeMap::new();
         for mip in 0..mips {
             for layer in 0..layers {
@@ -769,7 +769,7 @@ fn depth_with_plane() -> (NativeImages, Arn) {
     let ss = layout.slice_size;
     let mut s = NativeImages::new();
     let mut e = entry(BASE, layout, vk::Format::D32_SFLOAT_S8_UINT, Made::Depth, 1, 1);
-    let desc = SurfaceDesc { sw_mode: 5, width: 64, height: 64, levels: 1, slices: 1, format: layout_format(1), linear_pitch: None };
+    let desc = SurfaceDesc { sw_mode: 5, width: 64, height: 64, levels: 1, slices: 1, format: 1, linear_pitch: None };
     let s_layout = NativeLayout::for_game(&desc).unwrap();
     assert_eq!(s_layout.slice_size, 0x1000);
     let mut proof = e.depth_layout.unwrap();
@@ -962,7 +962,7 @@ fn stencil_fill_checks_the_recording_family_for_every_sample_count() {
         set(&mut regs, 0x28ABC, 1 << 18);
         let plane = stencil_bytes(&t, ctx_reg(&regs, 0x28044), PLANE).unwrap();
         let proof = DepthLayout::for_target(&t, Some(&htile_bind(&regs, &t)), Some(plane)).unwrap();
-        let desc = target_desc(&t, true);
+        let desc = target_desc(&t, true).unwrap();
         let layout = if samples == 1 { NativeLayout::for_game(&desc) } else { NativeLayout::for_game_msaa(&desc, samples) }.unwrap();
         let arena = Arn::new(BASE, 2 * layout.slice_size as usize);
         let mut e = entry(BASE, layout, t.format, Made::Depth, 1, 1);

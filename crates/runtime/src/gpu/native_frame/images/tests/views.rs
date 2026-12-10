@@ -401,6 +401,7 @@ fn plane_round_trip(what: &str, depth: vk::Format, colour: vk::Format, code: u32
         let e = &store.surfaces[&B];
         assert_eq!((e.image, e.made, store.graveyard.len()), (colour_image, Made::Texture, 1));
         rig.flush(&mut store);
+        eprintln!("{what}: tested the outbound copy and the named inbound range refusal");
         return;
     }
     let back = back.unwrap_or_else(|e| panic!("{what}: depth bind after the swap: {e}"));
@@ -410,6 +411,7 @@ fn plane_round_trip(what: &str, depth: vk::Format, colour: vk::Format, code: u32
     let got = read_plane(&mut rig, back.image, back.image_aspect, vk::ImageAspectFlags::DEPTH, texel);
     assert_eq!(first_difference(&got, &pat), None, "{what}: the depth plane holds the colour image's bytes: the round trip keeps the pattern");
     rig.flush(&mut store);
+    eprintln!("{what}: verified both copies");
 }
 
 #[test]

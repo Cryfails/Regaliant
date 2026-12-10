@@ -53,7 +53,7 @@ impl NativeImages {
     /// image does not have (their cells are served or refused as before).
     pub(super) fn refill_overwrite_extent(&self, base: u64, level: u32) -> Option<(u32, u32)> {
         let e = self.surfaces.get(&base)?;
-        (!e.volume && !old::is_depth(e.format) && level < e.levels).then(|| ((e.width >> level).max(1), (e.height >> level).max(1)))
+        (!e.volume && !vkformat::is_depth_stencil(e.format) && level < e.levels).then(|| ((e.width >> level).max(1), (e.height >> level).max(1)))
     }
 
     /// See [`ImageStore::refill_overwrite`].

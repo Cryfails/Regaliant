@@ -49,17 +49,17 @@ fn the_srgb_twin_of_every_listed_format_and_no_other() {
     }
     // The sRGB formats the T# decode itself makes (`view_format_is_srgb`) are the twins of the table.
     for code in [128u16, 129, 130, 170, 172, 174, 182] {
-        let f = old::vk_format(code).unwrap_or_else(|| panic!("format {code}"));
+        let f = format_table::base_format(code).unwrap_or_else(|| panic!("format {code}"));
         assert!(is_srgb_format(f), "{f:?}");
     }
     for code in [1u16, 14, 56, 169, 171, 173, 181] {
-        let f = old::vk_format(code).unwrap_or_else(|| panic!("format {code}"));
+        let f = format_table::base_format(code).unwrap_or_else(|| panic!("format {code}"));
         assert!(srgb_twin(f).is_some(), "format {code}: {f:?}");
     }
 }
 
 fn texel_bytes_of(f: vk::Format) -> u32 {
-    old::texel_bytes(f)
+    format_table::aspect_bytes(f, vk::ImageAspectFlags::COLOR).unwrap()
 }
 
 /// The view a force-degamma sampler reads an image through: an sRGB format is its own view; a UNORM format with a twin reads through the

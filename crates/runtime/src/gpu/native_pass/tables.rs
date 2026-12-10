@@ -238,108 +238,12 @@ pub(crate) fn primitive_topology(sel: u32) -> Mapped<vk::PrimitiveTopology> {
 
 // -------------------------------------------------------------- formats
 
-/// Color buffer format pairs (FORMAT, NUMBER_TYPE) with a Vulkan format, for
-/// COMP_SWAP STD (0).
-/// Source: Mesa register database, enums `ColorFormat` (COLOR_*, field FORMAT,
-/// 5 bits) and `SurfaceNumber` (NUMBER_*, field NUMBER_TYPE, 3 bits), both in
-/// CB_COLOR0_INFO..CB_COLOR7_INFO. The first name part is the most significant
-/// component: COLOR_2_10_10_10 has alpha in the top 2 bits (Vulkan A2B10G10R10
-/// pack), COLOR_10_11_11 is Vulkan B10G11R11. COLOR_10_10_10_2, the 1-5-5-5
-/// family, 8_24 and the reserved values are not admitted. Number types
-/// USCALED (2) and SSCALED (3) are not admitted for color buffers.
-const COLOR_STD: [(u32, u32, vk::Format); 43] = {
-    use vk::Format as F;
-    [
-        (1, 0, F::R8_UNORM),
-        (1, 1, F::R8_SNORM),
-        (1, 4, F::R8_UINT),
-        (1, 5, F::R8_SINT),
-        (1, 6, F::R8_SRGB),
-        (2, 0, F::R16_UNORM),
-        (2, 1, F::R16_SNORM),
-        (2, 4, F::R16_UINT),
-        (2, 5, F::R16_SINT),
-        (2, 7, F::R16_SFLOAT),
-        (3, 0, F::R8G8_UNORM),
-        (3, 1, F::R8G8_SNORM),
-        (3, 4, F::R8G8_UINT),
-        (3, 5, F::R8G8_SINT),
-        (3, 6, F::R8G8_SRGB),
-        (4, 4, F::R32_UINT),
-        (4, 5, F::R32_SINT),
-        (4, 7, F::R32_SFLOAT),
-        (5, 0, F::R16G16_UNORM),
-        (5, 1, F::R16G16_SNORM),
-        (5, 4, F::R16G16_UINT),
-        (5, 5, F::R16G16_SINT),
-        (5, 7, F::R16G16_SFLOAT),
-        (6, 7, F::B10G11R11_UFLOAT_PACK32),
-        (9, 0, F::A2B10G10R10_UNORM_PACK32),
-        (9, 4, F::A2B10G10R10_UINT_PACK32),
-        (10, 0, F::R8G8B8A8_UNORM),
-        (10, 1, F::R8G8B8A8_SNORM),
-        (10, 4, F::R8G8B8A8_UINT),
-        (10, 5, F::R8G8B8A8_SINT),
-        (10, 6, F::R8G8B8A8_SRGB),
-        (11, 4, F::R32G32_UINT),
-        (11, 5, F::R32G32_SINT),
-        (11, 7, F::R32G32_SFLOAT),
-        (12, 0, F::R16G16B16A16_UNORM),
-        (12, 1, F::R16G16B16A16_SNORM),
-        (12, 4, F::R16G16B16A16_UINT),
-        (12, 5, F::R16G16B16A16_SINT),
-        (12, 7, F::R16G16B16A16_SFLOAT),
-        (14, 4, F::R32G32B32A32_UINT),
-        (14, 5, F::R32G32B32A32_SINT),
-        (14, 7, F::R32G32B32A32_SFLOAT),
-        (16, 0, F::B5G6R5_UNORM_PACK16),
-    ]
-};
-
-/// Color buffer format, number type and component swap to a Vulkan format.
-/// Source: as `COLOR_STD`, plus enum `SurfaceSwap` (SWAP_STD, SWAP_ALT,
-/// SWAP_STD_REV, SWAP_ALT_REV; field COMP_SWAP, 2 bits). SWAP_ALT swaps red
-/// and blue of a four component format, which Vulkan expresses as the BGRA
-/// format. The three admitted ALT cases are 8888 unorm, 8888 srgb and
-/// 2_10_10_10 unorm. The reversed swaps and ALT on other formats are not
-/// admitted.
 pub(crate) fn color_format(fmt: u32, ntype: u32, swap: u32) -> Mapped<vk::Format> {
-    use vk::Format as F;
-    if fmt > 31 || ntype > 7 || swap > 3 {
-        return no("color format, number type or swap is wider than its field");
-    }
-    let base = match COLOR_STD.iter().find(|e| e.0 == fmt && e.1 == ntype) {
-        Some(e) => e.2,
-        None => return no("color format and number type pair is not admitted"),
-    };
-    match (swap, base) {
-        (0, f) => Ok(f),
-        (1, F::R8G8B8A8_UNORM) => Ok(F::B8G8R8A8_UNORM),
-        (1, F::R8G8B8A8_SRGB) => Ok(F::B8G8R8A8_SRGB),
-        (1, F::A2B10G10R10_UNORM_PACK32) => Ok(F::A2R10G10B10_UNORM_PACK32),
-        _ => no("component swap is not admitted for this color format"),
-    }
+    crate::gpu::native_frame::images::format_table::color_target(fmt, ntype, swap).map_err(Unsupported)
 }
 
-/// Depth surface format from the depth Z format and the stencil presence.
-/// Source: Mesa register database, enum `ZFormat` (Z_INVALID 0, Z_16 1, Z_24 2,
-/// Z_32_FLOAT 3; field FORMAT of DB_Z_INFO, 2 bits) and enum `StencilFormat`
-/// (STENCIL_INVALID 0, STENCIL_8 1; field FORMAT of DB_STENCIL_INFO). Stencil
-/// formats stay distinct per depth width, and a stencil only surface stays
-/// stencil only. Z_24 is not admitted: the Vulkan 24 bit depth format is not
-/// available on every device.
 pub(crate) fn depth_format(zfmt: u32, stencil: bool) -> Mapped<vk::Format> {
-    use vk::Format as F;
-    match (zfmt, stencil) {
-        (0, false) => no("no depth or stencil surface"),
-        (0, true) => Ok(F::S8_UINT),
-        (1, false) => Ok(F::D16_UNORM),
-        (1, true) => Ok(F::D16_UNORM_S8_UINT),
-        (2, _) => no("Z_24 depth format is not admitted"),
-        (3, false) => Ok(F::D32_SFLOAT),
-        (3, true) => Ok(F::D32_SFLOAT_S8_UINT),
-        _ => no("depth Z format is wider than its 2 bit field"),
-    }
+    crate::gpu::native_frame::images::format_table::depth_target(zfmt, stencil).map_err(Unsupported)
 }
 
 // ----------------------------------------------------- old-core faults

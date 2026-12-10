@@ -130,11 +130,6 @@ fn layout_of(f: vk::Format) -> Option<(u32, u32, El)> {
     Some((w / 8 * c, c, el))
 }
 
-/// Bytes per texel of a format this tool reads numerically (the recorder's frame-start snapshot uses the same layout).
-pub(super) fn texel_bytes(f: vk::Format) -> Option<u32> {
-    layout_of(f).map(|l| l.0)
-}
-
 /// Whether the two formats may be compared raw: the same format, an sRGB and a UNORM of one layout, or a colour float format and
 /// the depth format of the same width. Others (channel order, width, type) differ for a reason and are named, not compared.
 fn raw_compatible(saved: vk::Format, native: vk::Format) -> bool {

@@ -48,7 +48,7 @@ use super::{Part, Residency, SparseId};
 use crate::gpu::native_frame::compute::GuestRange;
 use crate::gpu::native_frame::detile::{NativeLayout, SurfaceDesc};
 use crate::gpu::native_frame::hostlife::vk_lost;
-use crate::gpu::native_frame::images::{DsPlane, Io, NativeImages, Plan, ctx, is_compressed, layout_format, name};
+use crate::gpu::native_frame::images::{DsPlane, Io, NativeImages, Plan, ctx, is_compressed, name};
 use ash::vk;
 
 /// A sparse image made by [`NativeImages::sparse_try`].
@@ -94,7 +94,7 @@ fn stencil_plane_of(plane: Option<(u64, u32)>, width: u32, height: u32, levels: 
     if levels != 1 {
         return StencilPlane::Unknown;
     }
-    let desc = SurfaceDesc { sw_mode, format: layout_format(1), width, height, levels: 1, slices: layers, linear_pitch: None };
+    let desc = SurfaceDesc { sw_mode, format: 1, width, height, levels: 1, slices: layers, linear_pitch: None };
     match NativeLayout::for_game(&desc) {
         Ok(l) if l.slice_size > 0 => StencilPlane::Known(l, base),
         _ => StencilPlane::Unknown,

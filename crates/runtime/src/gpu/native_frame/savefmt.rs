@@ -432,11 +432,8 @@ pub fn level_extent3(width: u32, height: u32, level: u32, depth: u32) -> (u32, u
 /// "Compatible Formats" table gives BC1 (RGB and RGBA) and BC4 as 64 bits a block and BC2, BC3, BC5, BC6H and BC7 as 128 bits.
 /// The values: BC1_RGB 131/132, BC1_RGBA 133/134, BC2 135/136, BC3 137/138, BC4 139/140, BC5 141/142, BC6H 143/144, BC7 145/146.
 pub fn block_of(vkformat: i32) -> Option<(u32, u32, u32)> {
-    match vkformat {
-        131..=134 | 139 | 140 => Some((4, 4, 8)),
-        135..=138 | 141..=146 => Some((4, 4, 16)),
-        _ => None,
-    }
+    let c = super::images::format_table::color(ash::vk::Format::from_raw(vkformat))?;
+    c.compressed().then_some((c.block.width, c.block.height, c.block.bytes))
 }
 
 /// A level's size in addressable units (texels, or blocks for a block-compressed format of block `bw` x `bh`), and the slice

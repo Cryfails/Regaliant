@@ -302,7 +302,8 @@ pub(super) fn record(cb: vk::CommandBuffer, jobs: &[Job], load: bool) -> Result<
 
 /// The key of the unsigned integer storage view of the whole array of a multisampled colour image: what the kernels bind.
 pub(super) fn storage_key(format: vk::Format, layers: u32) -> Result<ViewKey, &'static str> {
-    let view_format = uint_format(old::texel_bytes(format)).ok_or(name::IMAGE_MSAA_STORAGE)?;
+    let view_format = format_table::color(format).filter(|f| !f.compressed())
+        .and_then(|f| uint_format(f.block.bytes)).ok_or(name::IMAGE_MSAA_STORAGE)?;
     Ok(ViewKey {
         ty: vk::ImageViewType::TYPE_2D_ARRAY.as_raw(),
         format: view_format.as_raw(),
@@ -347,7 +348,7 @@ pub(super) fn store_refusal(e: &Entry) -> Option<&'static str> {
 
 /// [`store_refusal`] of an image of `samples` samples and `format` whose storage use (made with it, and the kernels run) is `storage`. Pure.
 pub(super) fn store_refusal_of(samples: u32, format: vk::Format, storage: bool) -> Option<&'static str> {
-    sync_refusal(samples, old::is_depth(format), storage)
+    sync_refusal(samples, vkformat::is_depth_stencil(format), storage)
 }
 
 impl NativeImages {
@@ -508,7 +509,7 @@ mod tests {
     fn every_element_size_has_a_uint_view_of_its_own_size() {
         for (bytes, fmt) in [(1u32, vk::Format::R8_UINT), (2, vk::Format::R16_UINT), (4, vk::Format::R32_UINT), (8, vk::Format::R32G32_UINT), (16, vk::Format::R32G32B32A32_UINT)] {
             assert_eq!(uint_format(bytes), Some(fmt));
-            assert_eq!(old::texel_bytes(fmt), bytes);
+            assert_eq!(format_table::aspect_bytes(fmt, vk::ImageAspectFlags::COLOR), Some(bytes));
         }
         for bytes in [0u32, 3, 6, 12, 32] {
             assert_eq!(uint_format(bytes), None);

@@ -65,10 +65,14 @@ static IDS: Mutex<Option<HashMap<u64, u64>>> = Mutex::new(None);
 /// pipelines found recent through their id only].
 static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
+/// What makes each pipeline this process created, by key (`register_job`): the level sets
+/// record it (`levelset`).
+static JOBS: Mutex<Option<HashMap<u64, super::levelset::LevelJob>>> = Mutex::new(None);
+
 thread_local! {
-    /// Keys this thread noted already (no global lock after a key's first
-    /// use on a thread).
-    static HERE: std::cell::RefCell<HashSet<u64>> = std::cell::RefCell::new(HashSet::new());
+    /// Keys this thread noted already in the level it last saw (`levelset::epoch`): no global lock
+    /// after a key's first use on a thread in a level.
+    static HERE: std::cell::RefCell<(u64, HashSet<u64>)> = std::cell::RefCell::new((0, HashSet::new()));
 }
 
 /// The usage file beside the shader-spec store (`precompile::set_store`).
@@ -271,18 +275,66 @@ pub fn gfx_id(vs: &super::shaders::Translated, ps: Option<&super::shaders::Trans
     hash_of(&(0x4746_5849u32, stage_id(vs.key, &vs.spec), ps.map(|p| stage_id(p.key, &p.spec)), state))
 }
 
-/// A draw or dispatch used the pipeline of `key`.
-#[inline]
-pub fn note(key: u64) {
-    if HERE.with(|h| h.borrow().contains(&key)) {
+/// The pipeline of `key` is made by `job` (the level sets, `levelset`): kept where the translation
+/// is at hand, at creation, like its id.
+pub fn register_job(key: u64, job: impl FnOnce() -> super::levelset::LevelJob) {
+    if PATH.get().is_none() || super::storero::active() {
         return;
     }
-    note_slow(key);
+    let mut g = JOBS.lock();
+    let m = g.get_or_insert_with(HashMap::new);
+    if !m.contains_key(&key) {
+        m.insert(key, job());
+    }
+}
+
+/// The job of the pipeline of `key`, if it was registered (`register_job`).
+pub(crate) fn job_of(key: u64) -> Option<super::levelset::LevelJob> {
+    JOBS.lock().as_ref().and_then(|m| m.get(&key).copied())
+}
+
+/// The code hash of a stage translated with `key` and `spec`: the key folds the plan key (the code
+/// hash with the user registers' count and base in its top bits) and the spec's hash
+/// (`shaders::translated`), taken out again.
+pub fn stage_code_hash(key: u64, spec: &Spec) -> u64 {
+    key ^ hash_of(spec).rotate_left(1) ^ (spec.user_sgprs as u64) << 48 ^ (spec.user_base as u64) << 56
+}
+
+/// The job that makes a compute pipeline of this translation.
+pub fn compute_job(tr: &super::shaders::Translated) -> super::levelset::LevelJob {
+    super::levelset::LevelJob::Compute(stage_code_hash(tr.key, &tr.spec))
+}
+
+/// The job that makes a graphics pipeline of these stages (pixel 0: none).
+pub fn gfx_job(vs: &super::shaders::Translated, ps: Option<&super::shaders::Translated>) -> super::levelset::LevelJob {
+    super::levelset::LevelJob::Graphics(stage_code_hash(vs.key, &vs.spec), ps.map_or(0, |p| stage_code_hash(p.key, &p.spec)))
+}
+
+/// A draw or dispatch used the pipeline of `key`. A thread meets a key's slow path once per
+/// level (`levelset::epoch`): the session's set and the file see it once, the level's set once
+/// per level.
+#[inline]
+pub fn note(key: u64) {
+    let epoch = super::levelset::epoch();
+    if HERE.with(|h| {
+        let h = h.borrow();
+        h.0 == epoch && h.1.contains(&key)
+    }) {
+        return;
+    }
+    note_slow(key, epoch);
 }
 
 #[cold]
-fn note_slow(key: u64) {
-    HERE.with(|h| h.borrow_mut().insert(key));
+fn note_slow(key: u64, epoch: u64) {
+    HERE.with(|h| {
+        let mut h = h.borrow_mut();
+        if h.0 != epoch {
+            h.0 = epoch;
+            h.1.clear();
+        }
+        h.1.insert(key);
+    });
     let first = NOTED.lock().get_or_insert_with(HashSet::new).insert(key);
     if first {
         STATS[0].fetch_add(1, Ordering::Relaxed);
@@ -290,11 +342,13 @@ fn note_slow(key: u64) {
             PENDING.lock().push(key);
         }
     }
+    super::levelset::note_key(key);
 }
 
 /// Appends the keys used since the last flush, each with its id when its pipeline was
 /// registered (`register`).
 fn flush() {
+    super::levelset::flush();
     let keys = std::mem::take(&mut *PENDING.lock());
     if keys.is_empty() || super::storero::active() {
         return;
@@ -379,6 +433,27 @@ mod tests {
         c.code_base = 0xdead_0000;
         assert_ne!(key_of(0x1234, &a), key_of(0x1234, &c));
         assert_eq!(base, id_of(0x1234, &c));
+    }
+
+    /// The code hash comes back out of a translation's key and spec, whatever the user registers
+    /// and the spec's other fields (`shaders::a7_translation_key`'s formula).
+    #[test]
+    fn the_code_hash_comes_out_of_the_key() {
+        let code = 0x0123_4567_89ab_cdefu64;
+        for (sgprs, base) in [(0u16, 0u16), (12, 0), (16, 8), (3, 255)] {
+            let mut s = spec();
+            s.user_sgprs = sgprs;
+            s.user_base = base;
+            let plan_key = code ^ (sgprs as u64) << 48 ^ (base as u64) << 56;
+            assert_eq!(stage_code_hash(key_of(plan_key, &s), &s), code);
+        }
+        // (Another spec of the same program: the same code hash, another key.)
+        let a = spec();
+        let mut b = spec();
+        b.wave64 = !a.wave64;
+        let pk = code ^ (a.user_sgprs as u64) << 48 ^ (a.user_base as u64) << 56;
+        assert_ne!(key_of(pk, &a), key_of(pk, &b));
+        assert_eq!(stage_code_hash(key_of(pk, &a), &a), stage_code_hash(key_of(pk, &b), &b));
     }
 
     #[test]

@@ -1815,6 +1815,7 @@ fn gfx_pipe_create(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, pu
         let state = GfxState { rect: key.rect_gs.is_some(), colors: key.colors, blend: key.blend, masks: key.masks, depth: key.depth, topology_class: key.topology_class, depth_clamp: key.depth_clamp };
         super::super::pipeuse::gfx_id(vs.0, ps.map(|p| p.0), &state)
     });
+    super::super::pipeuse::register_job(hkey, || super::super::pipeuse::gfx_job(vs.0, ps.map(|p| p.0)));
     let p = graphics_pipeline(key, hkey, vs, ps, push_mode)?;
     // What a later session makes ahead when the title creates these
     // shaders' objects (`gpu::precompile`).
@@ -2033,7 +2034,7 @@ fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, 
                 v
             },
         );
-        let r = crate::gpu::pcache::create_with('g', hkey, fp, |via| {
+        let r = crate::gpu::pcache::create_with('g', hkey, fp, &gpci as *const vk::GraphicsPipelineCreateInfo as *const std::ffi::c_void, |via| {
             let mut gpci = gpci;
             let mut f2 = vk::PipelineCreateFlags2CreateInfoKHR::default().flags(vk::PipelineCreateFlags2KHR::from_raw(gpci.flags.as_raw() as u64 | crate::gpu::vk::pbin::CAPTURE_DATA));
             if via.capture {

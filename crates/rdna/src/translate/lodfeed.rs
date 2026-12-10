@@ -234,7 +234,8 @@ pub fn stage_kind(stage: Stage) -> usize {
 
 /// The finest level a sample reads from a level of detail the engine's sampler and view give it (Vulkan, "LOD Operation" and "Image
 /// Level(s) Selection"): the sampler's minimum and maximum LOD clamp `lambda`, the view's `levels - 1` (`q`) and its minimum LOD clamp
-/// the level `d`; with a LINEAR mipmap mode the finest level read is `floor(d)`, with NEAREST `floor(d + 0.5)`, and a `d` whose fraction
+/// the level `d` (the view's minimum LOD is an absolute level index, like the T# MIN_LOD it comes from; `d' = max(level_base + clamp(lambda, 0, q), minLod)`
+/// here with `level_base` 0, the only counted view: BASE_LEVEL other than 0 refuses, `name::BASE_LEVEL`); with a LINEAR mipmap mode the finest level read is `floor(d)`, with NEAREST `floor(d + 0.5)`, and a `d` whose fraction
 /// is exactly one half is left to the device (`Err`, [`name::NEAREST_TIE`]). The shader emits the same arithmetic ([`after_sample`]).
 pub fn finest_level(lambda: f32, min_lod: f32, max_lod: f32, q: u32, view_min_lod: f32, nearest: bool) -> Result<u32, &'static str> {
     let l = lambda.clamp(min_lod, max_lod);

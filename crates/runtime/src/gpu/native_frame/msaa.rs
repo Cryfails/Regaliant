@@ -115,9 +115,10 @@ impl Default for Raster {
 }
 
 /// Where the samples of a pixel are.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Locations {
     /// The Vulkan standard locations of the sample count (`standard`), which `VkPhysicalDeviceLimits::standardSampleLocations` says the device uses.
+    #[default]
     Standard,
     /// Locations of the game's own (VK_EXT_sample_locations): `packed[8 * pixel + sample]` holds the hardware's signed 4-bit x (low nibble) and y
     /// (high nibble), in sixteenths of a pixel from its centre, of each sample of pixel X0Y0, X1Y0, X0Y1, X1Y1 (a grid of 1x1 holds only pixel 0, whose

@@ -413,3 +413,26 @@ fn the_sampler_memo_makes_one_vksampler_per_distinct_state() {
     // The cap: the count of objects made is what the cap reads, and the device's own limit is far above it.
     assert!(u64::from(gvk::ctx().limits.max_sampler_allocation_count) > states as u64);
 }
+
+/// The memo holds what the decode reads of the uses: a sampler made under the proof that every use is a non-volume view (the z filter of
+/// an aniso S# is then inert) is not handed to a use without the proof, and the proof does not change the other samplers.
+#[test]
+fn the_sampler_memo_keeps_the_non_volume_proof_apart() {
+    let Some(_rig) = rig("the_sampler_memo_keeps_the_non_volume_proof_apart") else { return };
+    let mut store = NativeImages::new();
+    // Aniso-linear min and mag filters with z filter 1 (point): not the xy request, so it needs the proof; ratio 4:1 asks for the device's feature.
+    let words: [u32; 4] = [4 << 9, 2048 << 12, (1 << 24) | (2 << 26) | (3 << 22) | (3 << 20), 0];
+    let proof = rres_sampler::SampleUses { non_volume: true, ..Default::default() };
+    let none = rres_sampler::SampleUses::default();
+    assert_eq!(store.sampler_inner(&words, false, none), Err("rres_sampler_bits_unmapped:z_filter_with_aniso_filter_unproven"));
+    assert!(store.samplers.is_empty());
+    let made = store.sampler_inner(&words, false, proof).unwrap_or_else(|e| panic!("sampler: {e}"));
+    assert_eq!(store.sampler_inner(&words, false, proof).unwrap(), made);
+    assert_eq!(store.samplers.len(), 1);
+    // Without the proof it still refuses, whatever the memo holds.
+    assert_eq!(store.sampler_inner(&words, false, none), Err("rres_sampler_bits_unmapped:z_filter_with_aniso_filter_unproven"));
+    // A sampler that needs no proof is the same object with or without it (the decoded state is one state).
+    let plain: [u32; 4] = [0, 2048 << 12, (2 << 26) | (1 << 22) | (1 << 20), 0];
+    let a = store.sampler_inner(&plain, false, none).unwrap();
+    assert_eq!(store.sampler_inner(&plain, false, proof).unwrap(), a);
+}

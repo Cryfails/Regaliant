@@ -4972,6 +4972,7 @@ fn compute_pipe_create(tr: &super::shaders::Translated, addr: u64, push_mode: bo
     let t0 = std::time::Instant::now();
     // (Its translation-independent id, written with its key when it is used: `pipeuse`.)
     super::pipeuse::register(key, || super::pipeuse::compute_id(tr));
+    super::pipeuse::register_job(key, || super::pipeuse::compute_job(tr));
     let pipe = compute_pipeline(&tr.out, push_mode, Some(key))?;
     super::compile::note_program(addr);
     super::precompile::note_compute_pipeline(addr, tr);
@@ -5170,7 +5171,7 @@ fn compute_pipeline(out: &rdna::translate::Output, push_mode: bool, cache_key: O
             // (The module as the driver gets it: `module_code`'s declaration included.)
             let _crumb = super::pcache::Crumb::set(|| format!("compute pipeline c{:016x}", cache_key.unwrap_or(0)), || vec![("cs", module_code(&out.spirv).into_owned())]);
             let pipeline = match cache_key {
-                Some(k) => super::pcache::create_with('c', k, super::pcache::translated_fingerprint(&[&out.spirv]), make),
+                Some(k) => super::pcache::create_with('c', k, super::pcache::translated_fingerprint(&[&out.spirv]), &ci as *const vk::ComputePipelineCreateInfo as *const std::ffi::c_void, make),
                 None => make(super::pcache::Via { cache: vk::PipelineCache::null(), capture: false, binaries: None }),
             };
             c.device.destroy_shader_module(module, None);

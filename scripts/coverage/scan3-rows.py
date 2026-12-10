@@ -185,7 +185,7 @@ def rule(r):
     if named(r, "proof/analysis", "scalar memory store"):
         return emit_zero_shape(r, ("unbounded_store:store_scalar",), "unbounded store is a scalar memory store")
     if named(r, "proof/analysis", "array slice proof"):
-        return emit_stage(r, shp("image:slice_unproven"), "a 2D-array image instruction whose slice operand is not proven 0 (mimg_facts.slice_unproven)", f"{SHAPES} image:slice_unproven")
+        return emit_stage(r, shp("image:slice_clamped"), "a 2D-array image instruction whose slice operand is not proven 0 (it takes the layer clamp) (mimg_facts.slice_clamped)", f"{SHAPES} image:slice_clamped")
     if named(r, "proof/analysis", "fetched_bits: program has register jump"):
         return emit_zero_shape(r, ("image:fetch_bits:fetch_bits_flow_unfollowed",), "fetched_bits Err flow unfollowed, asked once per image resource")
     # ---- lanes / taint
@@ -307,7 +307,7 @@ def rule(r):
     if named(r, "proof/run-time-check", "unchecked V# (OOB_SELECT 1 or 2)"):
         return emit_stage(r, shp("res:Buffer:reach_unproven"), "programs with a Buffer resource with no code-proven extent (the program carries the ring check)", f"{SHAPES} res:Buffer:reach_unproven")
     if named(r, "proof/run-time-check", "2D-array image slice not proven 0"):
-        return emit_stage(r, shp("image:slice_unproven"), "programs with a 2D-array image instruction whose slice is not proven 0", f"{SHAPES} image:slice_unproven")
+        return emit_stage(r, shp("image:slice_clamped"), "programs with a 2D-array image instruction whose slice is not proven 0", f"{SHAPES} image:slice_clamped")
     # ---- slots: descriptor sources from slots.tsv (computed below)
     return None
 

@@ -481,7 +481,7 @@ fn refusal_rows(state: &State) -> String {
 /// Makes the capture input of frame `frame` in `dir`. Returns the text of `store-input-<frame>.txt`.
 pub fn run(save: &Arc<Save>, host: &Arc<FileHost>, frame: usize, dir: &Path, lax: bool) -> Result<String, String> {
     // The input is for the store the replay reads: every record of it is of the fixed layout (a bindless store), so a stage is decoded
-    // in the form that layout gives it, with the refusal ring a 2D-array slice check writes to (`stagedecode::store_ring`).
+    // in the form that layout gives it (`stagedecode::store_ring`).
     crate::gpu::native_pass::direct::store::tool::set_bindless_records(true);
     let seeds = save.regs(frame)?.ok_or("the save holds no registers for this frame (NFSAVE1): a store input needs regs-<i>.bin")?;
     let (blocks, bytes, problems) = map_frame(save, frame)?;

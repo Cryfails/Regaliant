@@ -225,6 +225,10 @@ impl Regs {
                 if regdisp::attn(space, index) {
                     self.pending.note(space, index);
                 }
+                // A single write (WRITE_DATA, INDEX_TYPE, the versioned pair fallback): probed and counted at once (`regdisp::layout`).
+                if regdisp::layout::probe(regdisp::flag_word(space, index as usize), value) != 0 {
+                    self.pending.note_layout(space, index, value);
+                }
                 #[cfg(test)]
                 self.mark_written(space, index);
                 true
@@ -233,52 +237,51 @@ impl Regs {
         }
     }
 
-    /// A pair table (LOAD_*_REG): `n` pairs of {register offset (low 16 bits), value}, `word(2 i)` and `word(2 i + 1)`; the pairs inside the
-    /// file are written in one pass, each with its proof bit and one bit test of the disposition table (`regdisp::attn`; a named register's
-    /// write is counted in `pending`). Returns how many pairs named an index past the file (dropped; the caller names them `reg_beyond_file`).
+    /// A pair table (LOAD_*_REG): `n` pairs of {register offset (low 16 bits), value}, `word(2 i)` and `word(2 i + 1)`. Each pair inside the file
+    /// takes its proof bit (or loses it under `unproven_writes`, as `set` does), and the values are written in one pass by `regdisp::apply_pairs`
+    /// (one load of the flag word per write: the disposition bit counted in `pending` and the register layout label, `regdisp::layout`). Returns how
+    /// many pairs named an index past the file (dropped; the caller names them `reg_beyond_file`).
     #[inline]
     pub fn apply_pairs(&mut self, space: Space, n: usize, word: impl Fn(usize) -> u32) -> usize {
-        let prove = !self.unproven_writes;
-        let (arr, bits) = match space {
-            Space::Ctx => (&mut self.ctx[..], &mut self.proof.ctx[..]),
-            Space::Sh => (&mut self.sh[..], &mut self.proof.sh[..]),
-            Space::Uc => (&mut self.uc[..], &mut self.proof.uc[..]),
-        };
-        let reset = &mut self.proof.sh_reset;
-        let ctx_reset = &mut self.proof.ctx_reset;
-        let ctx_start = &mut self.proof.ctx_start;
-        let mut beyond = 0;
-        for i in 0..n {
-            let o = (word(2 * i) & 0xFFFF) as usize;
-            if let Some(slot) = arr.get_mut(o) {
-                *slot = word(2 * i + 1);
-                let (w, b) = (o >> 6, 1u64 << (o & 63));
-                if prove {
-                    bits[w] |= b;
-                } else {
-                    bits[w] &= !b;
-                    // An SH register that loses its proof here is no longer one the reset left (`Proof::sh_reset`).
-                    if space == Space::Sh {
-                        reset[w] &= !b;
-                    }
-                    // A context register that loses its proof here no longer holds AMD's reset value (`Proof::ctx_reset`).
-                    if space == Space::Ctx {
-                        ctx_reset[w] &= !b;
-                        ctx_start[w] &= !b;
-                    }
-                }
-                if regdisp::attn(space, o as u32) {
-                    self.pending.note(space, o as u32);
-                }
-            } else {
-                beyond += 1;
-            }
-        }
+        self.proof_run(space, n, |i| word(2 * i) & 0xFFFF);
+        let beyond = regdisp::apply_pairs(self, space, n, |i| (word(2 * i), word(2 * i + 1)));
         #[cfg(test)]
         for i in 0..n {
             self.mark_written(space, word(2 * i) & 0xFFFF);
         }
         beyond
+    }
+
+    /// One SET packet's run: `p(i)` for `i` in `1..n` is written to registers `first`, `first + 1`, ... (an index past the file is dropped, as
+    /// `set` does). The same writes as one `set` each: the proof bits as `set` leaves them, then the values in one pass, the register layout label
+    /// (`regdisp::layout`) probed per write into one word and looked at once after the run: a run whose values set no bit only one table defines
+    /// is done; any other is read again by `regdisp::rescan`.
+    #[inline]
+    pub fn set_run(&mut self, space: Space, first: u32, n: u64, p: &dyn Fn(u64) -> u32) {
+        self.proof_run(space, n.saturating_sub(1) as usize, |i| first.wrapping_add(i as u32));
+        regdisp::set_run(self, space, first, n, p);
+        #[cfg(test)]
+        for i in 1..n {
+            self.mark_written(space, first.wrapping_add((i - 1) as u32));
+        }
+    }
+
+    /// The proof bits of `n` writes to the registers `at(0)`, `at(1)`, ... of `space` (those inside the file): set, or cleared (with the reset and
+    /// start marks) when the packet's writes are unproven (`unproven_writes`, a predicated packet), exactly what `set` does for each.
+    #[inline]
+    fn proof_run(&mut self, space: Space, n: usize, at: impl Fn(usize) -> u32) {
+        let len = self.array_mut(space).len();
+        let prove = !self.unproven_writes;
+        for i in 0..n {
+            let o = at(i);
+            if (o as usize) < len {
+                if prove {
+                    self.proof.set(space, o);
+                } else {
+                    self.proof.unset(space, o);
+                }
+            }
+        }
     }
 
     /// The register array of `space` (a pair table is written into it in one pass).

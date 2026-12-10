@@ -197,7 +197,7 @@ fn native_frame_every_opcode_class_is_counted() {
         pkt(op::DISPATCH_DIRECT, &[1, 1, 1, 1]),
         pkt(op::DISPATCH_INDIRECT, &[0, 0]),
         pkt(op::EVENT_WRITE, &[0x14]),
-        pkt(op::ACQUIRE_MEM, &[0, 0, 0, 0, 0, 0]),
+        pkt(op::ACQUIRE_MEM, &[0, 0, 0, 0, 0, 0, 0]),
         write_label(label, 7),
         release(label + 8, 9, 1, 0, 0),
         release(label + 16, 0, 3, 0, 0),
@@ -1425,14 +1425,12 @@ fn native_boot_reaches_no_old_machinery() {
     assert!(pre[at + 2].contains("native boot"), "the reason must say native boot: {}", pre[at + 2]);
     let run = main.iter().position(|l| l.contains("preload::run()")).unwrap();
     assert!(main[run - 2].contains("preload::skip_reason(") && main[run - 1].contains("Some(why)"), "preload::run is not behind skip_reason");
-    // vk::init: the old store's identity, binaries mode and pipeline binaries are skipped in a native boot.
+    // vk::init: the old store's identity and pipeline binaries are skipped in a native boot.
     let vk = code_only(include_str!("../vk/mod.rs"));
     let nb = vk.iter().position(|l| l.contains("let native_boot =")).expect("vk lost the native boot flag");
     assert!(vk[nb].contains(GATE) && vk[nb].contains("Old::PipelineCache"), "{}", vk[nb]);
-    let off = vk.iter().position(|l| l.contains("let store_off = if tool || native_boot {")).expect("store_off ignores the native boot");
-    assert!(off > nb && vk[off + 1].trim() == "None", "{}", vk[off + 1]);
     let ident = vk.iter().position(|l| l.contains("pcache::set_identity(")).unwrap();
-    assert!(ident > off && vk[ident - 1].trim() == "} else {", "set_identity is not in the else branch");
+    assert!(ident > nb && vk[ident - 1].trim() == "if !tool && !native_boot {", "set_identity is not behind the native boot flag");
     let pb = vk.iter().position(|l| l.contains("let want_pbins =")).unwrap();
     assert!(vk[pb].contains("!native_boot"), "{}", vk[pb]);
     // exec::enabled: resident (and its self-tests) and front end 2 start only when their gate is up.
@@ -1593,7 +1591,7 @@ fn r12_indirect_buffer_fields_are_followed_or_named() {
     let run = |control: u32| {
         let mut rig = Rig::new();
         let c = child(&mut rig);
-        rig.run(&pkt(op::INDIRECT_BUFFER, &[lo(c), hi(c), control | 2]));
+        rig.run(&pkt(op::INDIRECT_BUFFER, &[lo(c), hi(c), control | 3]));
         rig
     };
     for control in [0u32, 1 << 21, 1 << 23, 1 << 28, 2 << 28, 3 << 28, (1 << 21) | (3 << 28)] {
@@ -2172,6 +2170,7 @@ fn r13_the_walk_names_the_registers_the_table_names_and_only_those() {
     rig.reader.skips.add_into(&mut got);
     let want: std::collections::BTreeMap<String, u64> = [
         ("reg_reserved_0x2836C", 2),
+        ("register_layout_one_table:0x2836C", 2), // gfx103.json names CONTEXT_RESERVED_REG0, gfx10.json has no register there
         ("reg_value_unsourced_0x30928", 1),
         ("reg_unlisted_0x0B000", 1),
         ("reg_beyond_file:4", 1),

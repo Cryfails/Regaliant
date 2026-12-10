@@ -195,10 +195,8 @@ fn r12_private_workload_and_set_marker_packets_are_accepted_with_no_effect() {
         ("WORKLOADS_ACTIVE with no ids", private(pop::WORKLOADS_ACTIVE, &[1, 0])),
         ("WORKLOAD_COMPLETE", private(pop::WORKLOAD_COMPLETE, &[0, 5])),
         ("WORKLOAD_COMPLETE other stream and id", private(pop::WORKLOAD_COMPLETE, &[3, 0xFFFF_FFFF])),
-        ("WORKLOAD_COMPLETE no arguments", private(pop::WORKLOAD_COMPLETE, &[])),
         ("SET_MARKER", private(pop::SET_MARKER, &[0xFF00_FF00, text[0], text[1]])),
         ("SET_MARKER empty text", private(pop::SET_MARKER, &[0, 0])),
-        ("SET_MARKER no arguments", private(pop::SET_MARKER, &[])),
     ];
     for (what, packet) in packets {
         let rig = after(packet);
@@ -212,6 +210,13 @@ fn r12_private_workload_and_set_marker_packets_are_accepted_with_no_effect() {
         let mut expect = stable(base.counts());
         expect.packets = rig.counts().packets;
         assert_eq!(stable(rig.counts()), expect, "{what}: only the packet count differs from no packet");
+    }
+    // A packet shorter than the library writes it (WORKLOAD_COMPLETE and SET_MARKER with no arguments) is the stricter rule of `pm4_min::private_args_min`:
+    // named `packet_payload_short:<0x100 | op>`, no effect, the walk goes on. (It was accepted before that rule; the refusal wins where the two disagree.)
+    for operation in [pop::WORKLOAD_COMPLETE, pop::SET_MARKER] {
+        let rig = after(private(operation, &[]));
+        assert_eq!(named_skips(&rig), vec![(format!("packet_payload_short:{:#x}", 0x100 | operation), 1)], "op {operation}");
+        assert_eq!((rig.reader.markers, rig.counts().draws, rig.host.get(at + 8)), (0, 1, 7), "op {operation}");
     }
     // Must-change case: the marker depth. PUSH_MARKER adds one, POP_MARKER takes it back, SET_MARKER between them leaves it where it was.
     let rig = after(cat(&[private(pop::PUSH_MARKER, &[0, text[0], text[1]]), private(pop::SET_MARKER, &[0, text[0], text[1]])]));

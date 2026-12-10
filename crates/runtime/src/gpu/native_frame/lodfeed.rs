@@ -288,6 +288,14 @@ fn pipe() -> Result<&'static Pipe, &'static str> {
     })
 }
 
+/// Whether the packet's kernel can run: the feedback buffer and the pipeline exist (the device offers addresses). Asked before anything is
+/// recorded, so that a packet that cannot be done leaves the stream as it was.
+pub fn ready() -> Result<(), &'static str> {
+    feed()?;
+    pipe()?;
+    Ok(())
+}
+
 /// The kernel's push constants for a packet (`lf::KERNEL_PC_DWORDS`): game address, feed address, write, refusal ring address, detail.
 pub fn push_words(game: u64, feed: u64, write: bool, ring: u64, detail: u32) -> [u32; lf::KERNEL_PC_DWORDS as usize] {
     [game as u32, (game >> 32) as u32, feed as u32, (feed >> 32) as u32, u32::from(write), ring as u32, (ring >> 32) as u32, detail]

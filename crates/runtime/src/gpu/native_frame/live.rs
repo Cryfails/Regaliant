@@ -724,6 +724,7 @@ impl SpineRecorder {
         if dst.offset % 4 != 0 || dst.len != rdna::translate::lodfeed::GAME_BYTES {
             return Err(CP_UNALIGNED);
         }
+        super::lodfeed::ready()?;
         let cb = self.order_cp()?;
         self.use_buffer(dst, Use::Write, true, crate::heapprobe::KIND_FILL);
         super::lodfeed::record(cb, &dst, plan, ring, self.slot as u32)
@@ -4040,6 +4041,29 @@ mod tests {
         // A copy from clean memory notes nothing.
         r.queue.copy(a + 0x5000, a + 0x4000, 0x20).unwrap();
         assert!(!r.queue.shared.words.covers(a + 0x5000, 0x20));
+    }
+
+    // ---- the LOD_STATS packet (`lodfeed`): decided by its words, recorded only where the engine has its feedback buffer ----
+
+    #[test]
+    fn live_lod_stats_packet_is_named_when_it_cannot_be_done_and_the_range_stays_unwritten() {
+        use super::super::lodfeed::{LodSink, name as lname};
+        let r = Rig::new(true);
+        let a = BASE + 0x1000;
+        // Words the source gives no meaning: named, nothing recorded and nothing on the books.
+        assert_eq!(r.queue.lod_stats(a, 0x1000, 0), Err(lname::FLAGS));
+        assert_eq!(r.queue.lod_stats(a + 4, 0x1000, 0x80000), Err(lname::BUFFER_UNALIGNED));
+        assert_eq!(r.queue.lod_stats(a, 0x100, 0x80000), Err(lname::BUFFER_TOO_SMALL));
+        assert_eq!(r.queue.lod_stats(0, 0x1000, 0), Ok(()));
+        assert!(!r.queue.shared.words.covers(a, 0x840));
+        assert!(!r.queue.recording(), "no kernel was recorded");
+        // A handled packet where the engine has no feedback buffer (no device here): named, and the game's range is on the books as not
+        // written, so a read of it is refused by name (never a zero).
+        if super::super::lodfeed::ready().is_err() {
+            assert_eq!(r.queue.lod_stats(a, 0x1000, 0x80000), Err(lname::UNAVAILABLE));
+            assert!(r.queue.shared.words.covers(a + 0x40, 8));
+            assert!(!r.queue.recording(), "nothing was recorded for it either");
+        }
     }
 
     // ---- P1..P7: seven recorded operations, in order, ahead of the label that follows them ----

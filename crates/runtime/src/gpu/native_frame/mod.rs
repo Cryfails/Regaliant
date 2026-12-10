@@ -23,6 +23,7 @@ pub mod boot;
 pub(crate) mod detile;
 pub(crate) mod dccextent;
 pub mod bindless;
+pub mod readinplace;
 pub mod census;
 #[cfg(test)]
 mod cmdscan;
@@ -35,6 +36,7 @@ pub mod gimgcmp;
 pub mod compute;
 pub mod effects;
 pub mod file_host;
+pub mod copyfresh;
 pub mod copyproof;
 pub mod fillproof;
 mod guest;
@@ -48,6 +50,7 @@ pub mod issue;
 pub mod live;
 pub mod live_draw;
 pub mod live_ring;
+pub mod lodfeed;
 pub(crate) mod livepresent;
 pub(crate) mod lr;
 pub(crate) mod importrule;
@@ -909,3 +912,7 @@ mod compute_tests;
 mod source_wall;
 #[cfg(test)]
 mod fmtbuf_device_tests;
+#[cfg(test)]
+mod live_window_tests;
+#[cfg(test)]
+mod fixedbuf_tests;

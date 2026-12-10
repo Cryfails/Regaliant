@@ -3,6 +3,7 @@
 
 pub(crate) mod carry;
 pub(crate) mod host;
+pub(crate) mod maps;
 pub(crate) mod count;
 pub(crate) mod shot;
 pub(crate) mod time;

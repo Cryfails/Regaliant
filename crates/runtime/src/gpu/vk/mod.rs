@@ -3,6 +3,7 @@
 pub mod defer;
 pub mod framewatch;
 pub mod import_type;
+pub mod output;
 pub mod pbin;
 pub mod present;
 pub mod sharpen;

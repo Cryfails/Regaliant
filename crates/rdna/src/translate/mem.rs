@@ -153,10 +153,18 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
                         }
                         12 => {
                             let f = e(tr.b.load(tr.t.bool_, None, ff, None, []))?;
-                            let one = tr.f(1.0);
-                            let m1 = tr.f(-1.0);
-                            let s = e(tr.b.select(tr.t.f32, None, f, one, m1))?;
-                            tr.to_u(s)?
+                            if tr.spec.ps_words.front_all_bits {
+                                // SPI_BARYC_CNTL.FRONT_FACE_ALL_BITS 1 (`PsWords::front_all_bits`): every bit of the VGPR is the facing,
+                                // read by the game's programs as an integer nonzero test. One select, as the float form.
+                                let all = tr.u(u32::MAX);
+                                let none = tr.u(0);
+                                e(tr.b.select(tr.t.u32, None, f, all, none))?
+                            } else {
+                                let one = tr.f(1.0);
+                                let m1 = tr.f(-1.0);
+                                let s = e(tr.b.select(tr.t.f32, None, f, one, m1))?;
+                                tr.to_u(s)?
+                            }
                         }
                         14 => tr.u(1),
                         _ => tr.u(0),

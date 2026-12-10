@@ -243,10 +243,10 @@ mod src {
     pub const LATEPC: &str = "PAL SpiPsInControl writes LATE_PC_DEALLOC from a pipeline flag; RADV never sets it; no source states what value 1 changes for a program";
     pub const NUMPRIM: &str = "RADV radv_emit_fragment_shader: NUM_PRIM_INTERP = the program's per-primitive inputs (mesh shaders), listed last; the translation has no per-primitive interpolant";
     pub const BCOPT: &str = "PAL SpiPsInControl writes BC_OPTIMIZE_DISABLE from a pipeline flag; RADV never sets it; RDNA 2 ISA 3.12.2 pixel SGPRs {bc_optimize, prim_mask, lds_offset} carry the optimisation's bit";
-    pub const CNTLS: &str = "Mesa gfx103.json names PERSP_CENTER_CNTL, PERSP_CENTROID_CNTL, LINEAR_CENTER_CNTL and LINEAR_CENTROID_CNTL (SPI_BARYC_CNTL bits 0, 4, 8, 12); RADV radv_emit_rasterization_samples writes 0 in them; Mesa radeonsi commit 5edcb682 (\"The centroid / center interpolation related bits have different meanings as of SI\") stopped setting them; their meaning has not been read (the AMD register guides are not in the repository): the refusal says so, it is not a PS5 unknown";
+    pub const CNTLS: &str = "Mesa gfx103.json names PERSP_CENTER_CNTL, PERSP_CENTROID_CNTL, LINEAR_CENTER_CNTL and LINEAR_CENTROID_CNTL (SPI_BARYC_CNTL bits 0, 4, 8, 12); RADV radv_emit_rasterization_samples writes 0 in them; Mesa radeonsi commit 5edcb682 (\"The centroid / center interpolation related bits have different meanings as of SI\") stopped setting them; their meaning has not been read: no public text read defines them. Sources read for it, none giving a meaning: Mesa gfx10.json and gfx103.json (names and bit positions only), Linux amdgpu gc_10_3_0_sh_mask.h and gc_10_3_0_offset.h (names only), Mesa ac_shadowed_regs.c, RADV radv_cmd_buffer.c and radv_shader_graphics.c, radeonsi si_state_shaders.cpp, PAL gfx9AbiToPipelineRegisters.h (SpiBarycCntl sets only POS_FLOAT_LOCATION and FRONT_FACE_ALL_BITS), PAL gfx9GraphicsPipeline.cpp, the RDNA 2 ISA text (no mention), Linux radeon evergreend.h (the older SPI_PS_IN_CONTROL_0 centroid bits only: POSITION_CENTROID, BARYC_SAMPLE_CNTL), Mesa r600 evergreen_state.c (SPI_INTERP_CONTROL_0 only) and PAL gfx9GraphicsPipeline.cpp on the web (first 100000 characters; no mention); the AMD register guides are PDFs and not read (a download the owner has not allowed): the refusal says so, it is not a PS5 unknown";
     pub const ULC: &str = "Mesa radeonsi si_shader_ps (23.1, si_state_shaders.cpp) writes SPI_BARYC_CNTL POS_FLOAT_ULC(info->base.fs.pixel_center_integer): 1 puts the upper-left corner of the pixel in the position VGPRs (GLSL pixel_center_integer: FragCoord.xy a half pixel below Vulkan's pixel-center FragCoord), 0 the center; RADV never sets it";
     pub const POSLOC: &str = "RADV radv_emit_rasterization_samples: POS_FLOAT_LOCATION 2 when the pixel shader runs per sample, else 0; the position at the sample needs the translator (list note, float-mode lane)";
-    pub const FFALL: &str = "RADV 23.1.0 radv_emit_rasterization_samples writes FRONT_FACE_ALL_BITS(1); Mesa commit aee0c7274 (\"amd: switch to FRONT_FACE_ALL_BITS(0)\") reads the VGPR as a float (front face = 0.0 < VGPR, ACO v_cmp_lt_f32; load_front_face_fsign copies the VGPR: +1.0 front, -1.0 back) where value 1 was read as an integer (nonzero = front): value 0 is the float sign, which is the form the translation builds from FrontFacing (rdna translate/mem.rs, input bit 12); value 1 (the name: every bit of the VGPR is the facing) is taken in that same form, the weakest answer, labelled and counted (ps_front_face_bits:1)";
+    pub const FFALL: &str = "Value 0, the float sign: Mesa (main, src/amd/common/nir/ac_nir_lower_intrinsics_to_args.c) lowers load_front_face to a float compare `0 < VGPR` (nir_fgt_imm) and load_front_face_fsign to the VGPR itself, and RADV (radv_emit_rast_samples_state) writes FRONT_FACE_ALL_BITS(0): +1.0 front, -1.0 back, the form the translation builds from FrontFacing. Value 1 (the game's own, and RADV 23.1.0's): the name says every bit of the VGPR is the facing, so all ones for a front face and zero for a back face, a form an integer nonzero test reads (older Mesa read value 1 so: the previous commits switching radv and radeonsi to value 0, hashes aee0c7274 and 43fca7ff, whose pages could not be fetched in this round). The game's own pixel programs read it that way: of the 32 distinct pixel programs of the three saved stores that name the front face VGPR in their input address and use it in code, 31 test it first with v_cmp_lg_u32 0, v (integer not equal zero) and none with a float compare (v_cmp_*_f32); the one other first mention is an SDWA v_max_f32 operand the disassembler cannot place, not a front face test. Each value gets its own form (PsWords::front_all_bits), counted by value (ps_front_face_bits:<v>)";
     pub const IDX: &str = "Mesa gfx103.json enum SPI_SHADER_FORMAT (0 NONE, 1 1COMP, 2 2COMP, 3 4COMPRESS, 4 4COMP); RADV radv_emit_hw_ngg writes IDX0 1COMP, or 2COMP when a layer, viewport index or shading rate is exported per primitive (no form)";
     pub const POS: &str = "Mesa gfx103.json enum SPI_SHADER_FORMAT; RADV radv_emit_hw_ngg writes POS0 4COMP and POS1..3 4COMP when the program exports that many positions, NONE otherwise; what position exports 1 to 4 carry comes from PA_CL_VS_OUT_CNTL (raster rows)";
     pub const COL: &str = "Mesa gfx103.json enum SPI_SHADER_EX_FORMAT (0 ZERO, 1 32_R, 2 32_GR, 3 32_AR, 4 FP16_ABGR, 5 UNORM16_ABGR, 6 SNORM16_ABGR, 7 UINT16_ABGR, 8 SINT16_ABGR, 9 32_ABGR): the export format of each colour slot, which the translation reads (MrtSpec.export_format)";
@@ -724,6 +724,24 @@ pub fn take_ps_word_counts() -> String {
     let line = m.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" ");
     m.clear();
     line
+}
+
+/// The pixel stage's input words (`translate::PsWords`) of SPI_BARYC_CNTL (`baryc`), SPI_PS_INPUT_ADDR (`input_addr`) and the raw
+/// SPI_PS_INPUT_CNTL_n words of its interpolants (`controls`). The one rule of a draw (`pixel_spec`) and of the whole-game store
+/// (`direct::store::tool::canonical_program`, which reads the same registers from the shader object's own register pairs), so the two keys
+/// agree for every value:
+/// * POS_FLOAT_ULC 1 (bit 20) is a word only for a program that has POS_X_FLOAT or POS_Y_FLOAT in its input address (bits 8 and 9);
+/// * FRONT_FACE_ALL_BITS 1 (bit 24) is a word only for a program that has the front face VGPR (bit 12);
+/// * CYL_WRAP (bits 13 to 16 of a control) of an interpolant read from a parameter and interpolated; a constant (OFFSET 0x20) or a flat
+///   input has no interpolation to wrap, so its bits change nothing and are not kept. No wrapped channel: no `cyl_wrap` entry at all.
+/// A program whose registers hold none of these has the default words and so the key it always had. Cost: a few shifts per draw.
+pub(crate) fn ps_words_of(baryc: u32, input_addr: u32, controls: &[u32]) -> translate::PsWords {
+    let wraps: Vec<u8> = controls.iter().map(|&c| if c & 0x3F == 0x20 || (c >> 10) & 1 != 0 { 0 } else { ((c >> 13) & 0xF) as u8 }).collect();
+    translate::PsWords {
+        pos_ulc: (baryc >> 20) & 1 != 0 && input_addr & 0x300 != 0,
+        front_all_bits: (baryc >> 24) & 1 != 0 && input_addr & 0x1000 != 0,
+        cyl_wrap: if wraps.iter().any(|&m| m != 0) { wraps } else { Vec::new() },
+    }
 }
 
 /// The binding number the pixel stage's bindings start at (the translator's contract: the stages share one set).
@@ -1948,22 +1966,16 @@ impl NativeStages {
         spec.barycentric = self.device.barycentric;
         spec.bary_gs = self.device.bary_gs;
         spec.binding_base = PS_BINDING_BASE;
-        // The input words (`Rule::Words`, `Spec::ps_words`). POS_FLOAT_ULC 1: the position VGPRs hold the pixel's upper-left corner
-        // (only a program that has POS_X or POS_Y in SPI_PS_INPUT_ADDR, bits 8 and 9, reads it: any other keeps its words).
-        // FRONT_FACE_ALL_BITS 0 and 1 are one form (`src::FFALL`), counted by value.
+        // The input words (`Rule::Words`, `Spec::ps_words`, one rule for the draw and the whole-game store: `ps_words_of`).
         let baryc = ctx(SPI_BARYC_CNTL);
-        spec.ps_words.pos_ulc = (baryc >> 20) & 1 != 0 && spec.ps_input_addr & 0x300 != 0;
-        let mut wraps = Vec::new();
+        let mut controls = Vec::new();
         for n in 0..in_control & 0x3F {
             let c = ctx(SPI_PS_INPUT_CNTL_0 + 4 * n);
             let off = c & 0x3F;
             if c & f.cntl_mask != 0 {
                 return Err(failed("ps_input_control_bits"));
             }
-            // CYL_WRAP (bits 13 to 16) of an interpolant read from a parameter and interpolated; a constant or a flat input has no
-            // interpolation to wrap, so its bits change nothing and are not kept (`PsWords::cyl_wrap`).
-            let wrap = ((c >> 13) & 0xF) as u8;
-            wraps.push(if off == 0x20 || (c >> 10) & 1 != 0 { 0 } else { wrap });
+            controls.push(c);
             // OFFSET above 0x20 is a passthrough read of a parameter, and so is OFFSET 0x20 with FLAT_SHADE (RADV 23.1.0
             // `offset_to_ps_input`: the explicit form ORs bit 5 into parameter 0 and sets FLAT_SHADE; a DEFAULT_VAL constant has no
             // FLAT_SHADE): the translator has no passthrough form.
@@ -1972,12 +1984,10 @@ impl NativeStages {
             }
             spec.ps_inputs.push(PsInput { param: (off & 0x1F) as u8, flat: (c >> 10) & 1 != 0, default: (off == 0x20).then_some(((c >> 8) & 3) as u8) });
         }
-        if wraps.iter().any(|&m| m != 0) {
-            // The wrapped channels are interpolated from the per-vertex values, which only VK_KHR_fragment_shader_barycentric gives.
-            if !self.device.barycentric {
-                return Err(failed(translate::CYL_WRAP_UNOFFERED));
-            }
-            spec.ps_words.cyl_wrap = wraps;
+        spec.ps_words = ps_words_of(baryc, spec.ps_input_addr, &controls);
+        // The wrapped channels are interpolated from the per-vertex values, which only VK_KHR_fragment_shader_barycentric gives.
+        if !spec.ps_words.cyl_wrap.is_empty() && !self.device.barycentric {
+            return Err(failed(translate::CYL_WRAP_UNOFFERED));
         }
         if WORD_COUNTS_ON.load(std::sync::atomic::Ordering::Relaxed) {
             note_ps_words(baryc, &spec.ps_words);
@@ -3815,17 +3825,34 @@ mod psinputs_tests {
         h.finish()
     }
 
-    /// ctx-0378: FRONT_FACE_ALL_BITS 0 and 1 are both taken, in the one form the translation builds (a spec equal to the saves' one), and
-    /// the saved word 0x0100_0000 changes nothing; ctx-0372 to 0375: the CNTL bits are refused by the name that says their meaning has
-    /// not been read, 0 taken.
+    fn baryc_set(regs: &mut Regs, word: u32) {
+        regs.ctx[((SPI_BARYC_CNTL - 0x28000) / 4) as usize] = word;
+    }
+
+    /// ctx-0378: FRONT_FACE_ALL_BITS 0 and 1 are both taken, each as its own form (`PsWords::front_all_bits`: 1 is a word of the spec for a
+    /// program that has the front face VGPR, bit 12 of its input address, and changes nothing for one that has not; 0 is the default words
+    /// the saves' spec has); ctx-0372 to 0375: the CNTL bits are refused by the name that says their meaning has not been read, 0 taken.
     #[test]
     fn front_face_all_bits_is_taken_at_both_values_and_the_cntl_bits_are_refused_by_name() {
         let dev = DeviceFacts::default();
-        let base = pixel(dev, &with_inputs(0x1002)).unwrap();
-        for word in [0u32, 0x0100_0000] {
-            let mut regs = with_inputs(0x1002);
-            regs.ctx[((SPI_BARYC_CNTL - 0x28000) / 4) as usize] = word;
-            assert_eq!(pixel(dev, &regs).unwrap(), base, "{word:#x}");
+        for addr in [0x2u32, 0x1002, 0x1302, 0x1000, 0x302] {
+            let mut regs = with_inputs(addr);
+            baryc_set(&mut regs, 0);
+            let zero = pixel(dev, &regs).unwrap();
+            assert!(zero.ps_words.is_default() && !zero.ps_words.front_all_bits, "{addr:#x}");
+            baryc_set(&mut regs, 0x0100_0000);
+            let one = pixel(dev, &regs).unwrap();
+            let reads_face = addr & 0x1000 != 0;
+            assert_eq!(one.ps_words.front_all_bits, reads_face, "{addr:#x}");
+            if reads_face {
+                assert_ne!(one.to_words(), zero.to_words(), "{addr:#x}");
+                assert_ne!(spec_hash_of(&one), spec_hash_of(&zero), "{addr:#x}");
+                let mut same = one.clone();
+                same.ps_words = translate::PsWords::default();
+                assert_eq!(same, zero, "{addr:#x}: the form is the only difference");
+            } else {
+                assert_eq!(one, zero, "{addr:#x}: a program without the front face keeps its spec");
+            }
         }
         for row in ["ctx-0372", "ctx-0373", "ctx-0374", "ctx-0375"] {
             let mut regs = with_inputs(0x2);
@@ -3836,10 +3863,75 @@ mod psinputs_tests {
         }
         // The census rows: POS_FLOAT_ULC counted when set, FRONT_FACE_ALL_BITS by value, CYL_WRAP by mask.
         let _ = take_ps_word_counts();
-        note_ps_words(0x0110_0000, &translate::PsWords { pos_ulc: true, cyl_wrap: vec![0, 5] });
+        note_ps_words(0x0110_0000, &translate::PsWords { pos_ulc: true, cyl_wrap: vec![0, 5], ..translate::PsWords::default() });
         note_ps_words(0, &translate::PsWords::default());
         let line = take_ps_word_counts();
         assert_eq!(line, "ps_cyl_wrap:5=1 ps_front_face_bits:0=1 ps_front_face_bits:1=1 ps_pos_ulc=1", "{line}");
+    }
+
+    /// `ps_words_of` (the draw's and the whole-game store's one rule): every combination of the three words, on programs that do and do
+    /// not read what the word changes.
+    #[test]
+    fn ps_words_of_takes_every_value_where_the_program_reads_it() {
+        for baryc in [0u32, 1 << 20, 1 << 24, 1 << 20 | 1 << 24, 0x11] {
+            for addr in [0u32, 0x2, 0x100, 0x200, 0x300, 0x1000, 0x1300, 0x1302] {
+                let w = ps_words_of(baryc, addr, &[]);
+                assert_eq!(w.pos_ulc, baryc >> 20 & 1 != 0 && addr & 0x300 != 0, "{baryc:#x} {addr:#x}");
+                assert_eq!(w.front_all_bits, baryc >> 24 & 1 != 0 && addr & 0x1000 != 0, "{baryc:#x} {addr:#x}");
+                assert!(w.cyl_wrap.is_empty());
+            }
+        }
+        assert!(ps_words_of(0x01_10_00_11, 0, &[]).is_default(), "the CNTL bits and a program with no input are not words");
+        // A wrapped smooth channel counts, a flat or constant one and a zero mask do not.
+        let w = ps_words_of(0, 2, &[1 | 0xA << 13, 2 | 1 << 10 | 0xF << 13, 0x20 | 0xF << 13, 0]);
+        assert_eq!(w.cyl_wrap, vec![0xA, 0, 0, 0]);
+        assert!(ps_words_of(0, 2, &[1, 2 | 1 << 10 | 0xF << 13, 0x20 | 0xF << 13]).is_default());
+    }
+
+    fn pairs_header(pairs: &[(u32, u32)]) -> Vec<u8> {
+        let mut header = vec![0u8; 0x1e];
+        header[0x1b] = pairs.len() as u8;
+        header.extend(pairs.iter().flat_map(|(reg, value)| reg.to_le_bytes().into_iter().chain(value.to_le_bytes())));
+        header
+    }
+
+    /// The whole-game builder's words (`wholeset::file_ps_words`, from the shader object's own register pairs) equal the draw's
+    /// (`pixel_spec`, from the draw's registers) for the default words and every non-default value of each word, and a stage with none
+    /// has the default words (its key is unchanged). A header with no SPI_BARYC_CNTL pair is the register's reset value.
+    #[test]
+    fn whole_game_words_equal_the_draws_for_default_and_non_default_words() {
+        use crate::gpu::native_pass::direct::store::wholeset::file_ps_words;
+        let offered = DeviceFacts { barycentric: true, ..DeviceFacts::default() };
+        for addr in [0x2u32, 0x302, 0x1002, 0x1302] {
+            for baryc in [0u32, 1 << 20, 1 << 24, 1 << 20 | 1 << 24] {
+                for mask in [0u32, 5, 0xF] {
+                    // Interpolant 0 smooth, 1 flat, 2 a constant (OFFSET 0x20): only the first wraps.
+                    let controls = [1 | mask << 13, 2 | 1 << 10 | mask << 13, 0x20 | 1 << 8 | mask << 13];
+                    let mut regs = with_inputs(addr);
+                    regs.ctx[((SPI_PS_IN_CONTROL - 0x28000) / 4) as usize] = 3;
+                    baryc_set(&mut regs, baryc);
+                    for (n, c) in controls.iter().enumerate() {
+                        regs.ctx[input_word(n)] = *c;
+                    }
+                    let live = pixel(offered, &regs).unwrap();
+                    let mut pairs = vec![(0x1b6u32, 3u32), (0x1b8, baryc)];
+                    pairs.extend(controls.iter().enumerate().map(|(n, c)| (0x191 + n as u32, *c)));
+                    let whole = file_ps_words(&offered, &pairs_header(&pairs), addr).unwrap();
+                    assert_eq!(whole, live.ps_words, "{addr:#x} {baryc:#x} {mask}");
+                    let reads_something = (baryc >> 20 & 1 != 0 && addr & 0x300 != 0) || (baryc >> 24 & 1 != 0 && addr & 0x1000 != 0) || mask != 0;
+                    assert_eq!(whole.is_default(), !reads_something, "{addr:#x} {baryc:#x} {mask}");
+                    // The same stage on a device without per-vertex values: both refuse a wrapped channel by name.
+                    let refused = file_ps_words(&DeviceFacts::default(), &pairs_header(&pairs), addr);
+                    assert_eq!(refused.err(), (mask != 0).then_some(translate::CYL_WRAP_UNOFFERED), "{addr:#x} {mask}");
+                    assert_eq!(pixel(DeviceFacts::default(), &regs).err(), (mask != 0).then_some(translate::CYL_WRAP_UNOFFERED));
+                }
+            }
+        }
+        // No SPI_BARYC_CNTL pair: the reset value 0, the default words. A duplicated pair names no value: refused.
+        let bare = pairs_header(&[(0x1b6, 1), (0x191, 1)]);
+        assert!(file_ps_words(&offered, &bare, 0x1302).unwrap().is_default());
+        let twice = pairs_header(&[(0x1b6, 1), (0x1b8, 0), (0x1b8, 1 << 24)]);
+        assert_eq!(file_ps_words(&offered, &twice, 0x1302).err(), Some("pixel_input_differs"));
     }
 
     /// ctx-0304: CYL_WRAP, every mask of the four bits, on an interpolant read from a parameter. The device offers per-vertex values: the

@@ -493,6 +493,11 @@ pub struct PsWords {
     /// (POS_X_FLOAT, POS_Y_FLOAT) hold the upper-left corner of the pixel, `FragCoord.xy - 0.5` (GLSL `pixel_center_integer`),
     /// not its center. 0 (the default): the center, Vulkan's `FragCoord` itself.
     pub pos_ulc: bool,
+    /// SPI_BARYC_CNTL.FRONT_FACE_ALL_BITS 1 (the game's own value): the front face VGPR (SPI_PS_INPUT_ADDR bit 12) has every bit of the
+    /// register carry the facing, all ones for a front face and zero for a back face, which a program reads as an integer nonzero test
+    /// (the game's own pixel programs: `v_cmp_lg_u32 0, v`). 0 (the default): the float sign form, +1.0 front and -1.0 back (Mesa's
+    /// ACO reads it as `0.0 < v`; `load_front_face_fsign` copies it). Set by the runtime only for a program that has bit 12.
+    pub front_all_bits: bool,
     /// SPI_PS_INPUT_CNTL_n.CYL_WRAP (PAL "Cylindrical wrap control", 4 bits), one entry per interpolant (`Spec::ps_inputs`), or empty
     /// when no interpolant wraps. Bit `c` wraps channel `c`: the interpolation goes the shorter way round [0, 1] between the
     /// vertices' values (`mem::cyl_wrap_vertex`), which needs the per-vertex values (`Spec::barycentric`).
@@ -502,7 +507,7 @@ pub struct PsWords {
 impl PsWords {
     /// The words of the default form (position at the pixel center, no wrapped channel).
     pub fn is_default(&self) -> bool {
-        !self.pos_ulc && self.cyl_wrap.iter().all(|&m| m == 0)
+        !self.pos_ulc && !self.front_all_bits && self.cyl_wrap.iter().all(|&m| m == 0)
     }
 
     /// CYL_WRAP of interpolant `attr` (0: none).
@@ -6291,7 +6296,8 @@ impl Spec {
         }
         if !ps_words.is_default() {
             let cyl = if ps_words.cyl_wrap.iter().all(|&m| m == 0) { "-".to_string() } else { ps_words.cyl_wrap.iter().map(|m| format!("{m:x}")).collect() };
-            w.push(format!("p{}.{cyl}", ps_words.pos_ulc as u8));
+            // The first digit is the flags: bit 0 POS_FLOAT_ULC, bit 1 FRONT_FACE_ALL_BITS (a word of an earlier form has 0 or 1).
+            w.push(format!("p{}.{cyl}", ps_words.pos_ulc as u8 | (ps_words.front_all_bits as u8) << 1));
         }
         w.join(" ")
     }
@@ -6464,11 +6470,15 @@ impl Spec {
         let mut ps_words = PsWords::default();
         if let Some(w) = rest.and_then(|w| w.strip_prefix('p')) {
             let (ulc, cyl) = w.split_once('.')?;
-            ps_words.pos_ulc = match ulc {
-                "0" => false,
-                "1" => true,
+            let flags = match ulc {
+                "0" => 0,
+                "1" => 1,
+                "2" => 2,
+                "3" => 3,
                 _ => return None,
             };
+            ps_words.pos_ulc = flags & 1 != 0;
+            ps_words.front_all_bits = flags & 2 != 0;
             if cyl != "-" {
                 ps_words.cyl_wrap = cyl.chars().map(|c| c.to_digit(16).map(|d| d as u8)).collect::<Option<Vec<u8>>>()?;
             }
@@ -8394,9 +8404,11 @@ mod tests {
         let plain = ps_spec(&[(0, false), (1, true), (2, false)]);
         assert!(plain.ps_words.is_default() && !plain.to_words().split_whitespace().any(|w| w.starts_with('p')));
         for words in [
-            PsWords { pos_ulc: true, cyl_wrap: Vec::new() },
-            PsWords { pos_ulc: false, cyl_wrap: vec![0xF, 0, 5] },
-            PsWords { pos_ulc: true, cyl_wrap: vec![3, 0, 0] },
+            PsWords { pos_ulc: true, cyl_wrap: Vec::new(), ..PsWords::default() },
+            PsWords { pos_ulc: false, cyl_wrap: vec![0xF, 0, 5], ..PsWords::default() },
+            PsWords { pos_ulc: true, cyl_wrap: vec![3, 0, 0], ..PsWords::default() },
+            PsWords { front_all_bits: true, ..PsWords::default() },
+            PsWords { pos_ulc: true, front_all_bits: true, cyl_wrap: vec![0, 9] },
         ] {
             let mut s = plain.clone();
             s.ps_words = words.clone();
@@ -8437,6 +8449,56 @@ mod tests {
         // A program with neither position input is the same module with the word set.
         assert_eq!(subs(0x402, true).1, subs(0x402, false).1);
         assert_ne!(subs(0x300, true).1, subs(0x300, false).1);
+    }
+
+    /// The 32-bit constants of a module, as `(float?, bits)` for each OpConstant of type f32 or u32.
+    fn constants(spirv: &[u32]) -> Vec<u32> {
+        let mut loader = rspirv::dr::Loader::new();
+        rspirv::binary::parse_words(spirv, &mut loader).unwrap();
+        loader
+            .module()
+            .types_global_values
+            .iter()
+            .filter(|i| i.class.opcode == spirv::Op::Constant)
+            .filter_map(|i| match i.operands.first() {
+                Some(rspirv::dr::Operand::LiteralBit32(v)) => Some(*v),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// FRONT_FACE_ALL_BITS (`PsWords::front_all_bits`): the front face VGPR (SPI_PS_INPUT_ADDR bit 12) is the float sign (+1.0 front,
+    /// -1.0 back) at value 0 and all ones (front) or zero (back) at value 1, one select either way; a program without bit 12 is the same
+    /// module with the word set (must change nothing).
+    #[test]
+    fn front_face_all_bits_gives_each_value_its_own_form() {
+        // v_mov_b32 v7, v0; s_endpgm: the first input VGPR, which is the front face when it is the only input.
+        let words = [0x7e0e0300, 0xbf810000];
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let module = |addr: u32, all: bool| {
+            let mut spec = ps_spec(&[]);
+            spec.ps_input_addr = addr;
+            spec.ps_words.front_all_bits = all;
+            translate(&code, &plan, &spec).unwrap().spirv
+        };
+        let (one, minus_one, all_ones) = (1.0f32.to_bits(), (-1.0f32).to_bits(), u32::MAX);
+        let float_form = module(0x1000, false);
+        let int_form = module(0x1000, true);
+        let c0 = constants(&float_form);
+        assert!(c0.contains(&one) && c0.contains(&minus_one) && !c0.contains(&all_ones), "value 0: the float sign");
+        let c1 = constants(&int_form);
+        assert!(c1.contains(&all_ones) && !c1.contains(&minus_one), "value 1: every bit the facing");
+        assert_eq!(count_ops(&float_form, spirv::Op::Select), count_ops(&int_form, spirv::Op::Select), "one select either way");
+        assert_ne!(float_form, int_form);
+        // The default words are the module the translation always built.
+        let mut plain = ps_spec(&[]);
+        plain.ps_input_addr = 0x1000;
+        assert_eq!(translate(&code, &plan, &plain).unwrap().spirv, float_form);
+        // No front face VGPR in the input address: the word changes nothing.
+        for addr in [0x2u32, 0x402, 0x302] {
+            assert_eq!(module(addr, true), module(addr, false), "{addr:#x}");
+        }
     }
 
     /// CYL_WRAP (`PsWords::cyl_wrap`): a wrapped smooth interpolant is read from the per-vertex values (location 0 becomes a

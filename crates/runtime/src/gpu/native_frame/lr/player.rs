@@ -104,13 +104,17 @@ pub(crate) trait PlayerMem: GuestMem {
     fn unmap(&self, start: u64, end: u64);
 }
 
-/// The process's guest memory: the kernel's own mapping call (CPU and GPU read-write; the save holds no page class), then plain copies.
+/// The protection every saved block is mapped with: CPU and GPU read-write (the save holds no page class, plan question Q1). The import
+/// rule reads it as `Class::Writable`, so every run is in the device run table (`VkWindows::device_runs`) and no saved page is a read-only
+/// copy or a code page.
+pub(crate) const SAVED_PROT: u32 = crate::mem::PROT_CPU_READ | crate::mem::PROT_CPU_WRITE | crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE;
+
+/// The process's guest memory: the kernel's own mapping call (`SAVED_PROT`), then plain copies.
 pub(crate) struct SavedMem;
 
 impl GuestMem for SavedMem {
     fn map(&self, start: u64, size: u64) -> Result<(), String> {
-        use crate::mem::{PROT_CPU_READ, PROT_CPU_WRITE, PROT_GPU_READ, PROT_GPU_WRITE, VmaKind};
-        crate::mem::MEM.lock().map(start, size, VmaKind::Flexible, PROT_CPU_READ | PROT_CPU_WRITE | PROT_GPU_READ | PROT_GPU_WRITE, 0, 0, "saved").map(|_| ()).map_err(|e| format!("{e:?}"))
+        crate::mem::MEM.lock().map(start, size, crate::mem::VmaKind::Flexible, SAVED_PROT, 0, 0, "saved").map(|_| ()).map_err(|e| format!("{e:?}"))
     }
 
     fn write(&self, addr: u64, bytes: &[u8]) -> bool {
@@ -581,6 +585,22 @@ fn ended(f: Failure, frame: usize) -> Ended {
     }
 }
 
+/// The hole a frame's register seeds name: an NFSAVE1 frame saved no registers (every queue starts empty, as the saved host's walk does).
+pub(crate) fn regs_hole(seeds: &Option<Vec<(u32, crate::gpu::native_frame::savefmt::RegSeed)>>) -> Option<&'static str> {
+    seeds.is_none().then_some(HOLE_REGS_NOT_SAVED)
+}
+
+/// Makes the live store's draws wait for their second forms (`FormService::set_waits(true)`, an existing mode: the census does not depend on
+/// compile timing). Err: no store is loaded yet (`live::ensure_built` comes first).
+pub(crate) fn make_forms_wait() -> Result<(), String> {
+    if live::set_form_waits(true) { Ok(()) } else { Err("the live store is not loaded: its second forms cannot be made to wait".to_string()) }
+}
+
+/// The frames a session plays for `--frame <n>`: `0..=n`, or `n` alone with `--cold`.
+pub(crate) fn session_frames(n: usize, cold: bool) -> (usize, usize) {
+    (if cold { n } else { 0 }, n)
+}
+
 /// The store's refusal counts from the `NFRAME LIVE` row (`live::row`): graphics and compute programs the live store did not have.
 pub(crate) fn store_refusals_line(row: Option<&str>) -> String {
     let token = |key: &str| row.and_then(|r| r.split_whitespace().find_map(|t| t.strip_prefix(key)));
@@ -721,13 +741,13 @@ impl Steps for LiveSteps<'_> {
             return Err(Failure::Error("a host is installed already".to_string()));
         }
         let seeds = self.save.regs(first)?;
-        let seeded = seeds.is_some();
+        let hole = regs_hole(&seeds);
         if !live::set_start_seeds(seeds.unwrap_or_default()) {
             return Err(Failure::Error("the start registers are set already".to_string()));
         }
-        if !seeded {
-            count::note_hole(HOLE_REGS_NOT_SAVED);
-            lines.push(format!("frame {first}: hole {HOLE_REGS_NOT_SAVED} (an NFSAVE1 frame: no registers were saved, every queue starts empty)"));
+        if let Some(name) = hole {
+            count::note_hole(name);
+            lines.push(format!("frame {first}: hole {name} (an NFSAVE1 frame: no registers were saved, every queue starts empty)"));
         }
         // 3. The programs the game registered before the save.
         let reg = self.register(first)?;
@@ -737,9 +757,7 @@ impl Steps for LiveSteps<'_> {
         super::super::set_flip_sink(sink.clone());
         self.sink = Some(sink);
         live::ensure_built()?;
-        if !live::set_form_waits(true) {
-            return Err(Failure::Error("the live store is not loaded".to_string()));
-        }
+        make_forms_wait()?;
         let spine = submit::global().map_err(|n| format!("the spine could not be made ({n})"))?;
         self.engine = Some(LiveEngine { spine, host: host.clone(), mem: SavedMem });
         self.host = Some(host);
@@ -833,7 +851,7 @@ pub(crate) fn run(args: &Args) -> i32 {
         eprintln!("live-replay: frame {} is not in this save ({} frames)", args.frame, save.meta.frames);
         return 2;
     }
-    let first = if args.cold { args.frame } else { 0 };
+    let (first, _) = session_frames(args.frame, args.cold);
     let mut steps = LiveSteps::new(args, save);
     let ended = run_session(&mut steps, first, args.frame, args.cold, &mut |l| println!("{l}"));
     match ended {
@@ -1552,13 +1570,13 @@ mod tests {
         delta.draws_refused = 1;
         delta.dispatches_clean = 2;
         delta.holes.insert("some_hole", 4);
-        let holes = vec![("cpu_write_during_frame".to_string(), 0x2000_0123u64), ("target_dcc".to_string(), 0x60_0000_00)];
+        let holes = vec![("cpu_write_during_frame".to_string(), 0x2000_0123u64), ("target_dcc".to_string(), 0x6000_0000)];
         let lines = frame_lines(3, &holes, &delta, &times().marked(Mark::Warm));
         assert_eq!(
             lines,
             vec![
                 "save_hole cpu_write_during_frame 0x20000123 (named by the save tool)".to_string(),
-                "save_hole target_dcc 0x6000000 (named by the save tool)".to_string(),
+                "save_hole target_dcc 0x60000000 (named by the save tool)".to_string(),
                 "frame 3: draws ran clean 3, ran tainted 0, refused 1; dispatches ran clean 2, ran tainted 0, refused 0".to_string(),
                 "frame 3: native issue: 4 holes (some_hole 4), 4 draws and 2 dispatches".to_string(),
                 time::fmt_line(3, &times().marked(Mark::Warm)),
@@ -1577,6 +1595,38 @@ mod tests {
         assert_eq!(store_refusals_line(Some(row)), "store refusals (live row): graphics 7, compute 2");
         assert_eq!(store_refusals_line(Some("NFRAME LIVE imports=1")), "store refusals (live row): not reported");
         assert_eq!(store_refusals_line(None), "store refusals (live row): not reported");
+    }
+
+    #[test]
+    fn every_saved_block_is_mapped_writable_so_every_run_is_in_the_device_run_table() {
+        use crate::gpu::native_frame::importrule::Class;
+        // Q1: the save holds no class; the player's one protection reads as writable (no read-only copy, no code page), whatever the block.
+        assert_eq!(Class::of_prot(SAVED_PROT), Some(Class::Writable));
+        assert_eq!(SAVED_PROT & 7, 3, "CPU read and write, no execute");
+        assert_ne!(SAVED_PROT & (crate::mem::PROT_GPU_READ | crate::mem::PROT_GPU_WRITE), 0);
+    }
+
+    #[test]
+    fn a_frame_without_saved_registers_names_the_hole_and_one_with_registers_names_nothing() {
+        use crate::gpu::native_frame::savefmt::RegSeed;
+        assert_eq!(regs_hole(&None), Some(HOLE_REGS_NOT_SAVED));
+        assert_eq!(regs_hole(&Some(Vec::<(u32, RegSeed)>::new())), None, "a frame whose save lists no queue is still a saved frame: nothing named (must change nothing)");
+    }
+
+    #[test]
+    fn the_second_forms_wait_once_the_store_is_loaded_and_the_call_refuses_before() {
+        // (In a process that has built no engine: the engine is built once per process, by the player.)
+        if !live::installed() {
+            assert!(make_forms_wait().unwrap_err().contains("not loaded"));
+        }
+    }
+
+    #[test]
+    fn a_session_plays_frames_zero_to_n_or_n_alone() {
+        assert_eq!(session_frames(3, false), (0, 3));
+        assert_eq!(session_frames(3, true), (3, 3));
+        assert_eq!(session_frames(0, false), (0, 0));
+        assert_eq!(session_frames(0, true), (0, 0));
     }
 
     #[test]

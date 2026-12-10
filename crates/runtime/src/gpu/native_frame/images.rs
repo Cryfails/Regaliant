@@ -368,6 +368,9 @@ pub mod name {
     /// scaled texel buffer format (USCALED, SSCALED) through the raw route, which converts the float as the ISA's `V_CVT_U32_F32` /
     /// `V_CVT_I32_F32` do and saturates to the component (`mem::raw_encode`); `fmtbuf::raw_is_scaled`.
     pub const TEXEL_SCALED_STORE_CVT_RULE: &str = "texel_scaled_store_cvt_rule";
+    /// Census count, never a refusal (owner G391): the pre-draw plane copies the frame's draws sampled instead of the depth or stencil plane they
+    /// also write (`standin::PREDRAW_COPY`).
+    pub const TEXTURE_IS_TARGET_PREDRAW_COPY: &str = super::standin::PREDRAW_COPY;
 }
 
 /// The census tool (`--native-replay`) asks every image store for its frame's guest-sync counts (`guestsync::Counts`); the game never calls this,
@@ -1663,6 +1666,7 @@ impl ImageStore for NativeImages {
             (name::BUFFER_UNBOUNDED_ARENA_RUN, self.arena_runs),
             (name::TEXTURE_LINEAR_BC_PITCH_TEXELS, self.bc_pitch_texels.borrow().len() as u64),
             (name::TEXEL_SCALED_STORE_CVT_RULE, self.counts.scaled_modules()),
+            (name::TEXTURE_IS_TARGET_PREDRAW_COPY, self.stand.predraw),
         ]
     }
 
@@ -2066,6 +2070,7 @@ impl ImageStore for NativeImages {
         self.pipes_wide.clear();
         self.arena_runs = 0;
         self.bc_pitch_texels.get_mut().clear();
+        self.stand.predraw = 0;
         self.frame_no += 1;
         // The frame that ended is finished (its final submit completed): the slots it was the last user of are free.
         if let Some(mut table) = super::bindless::existing() {

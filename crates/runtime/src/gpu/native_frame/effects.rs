@@ -131,6 +131,32 @@ pub trait Host: Send + Sync {
     /// A WAIT_REG_MEM packet at `at` on the label `label` for `reference` was reached (`met`: its comparison holds). The
     /// saved-frame tool counts the packets' executions and finds the release the CPU's takes know for the wait that does not pass.
     fn wait_packet(&self, _at: u64, _label: u64, _reference: u64, _met: bool) {}
+
+    // The frame-start facts of a saved frame (refusal-only). The running game has no such facts, so every answer below defaults to None or
+    // false and `LiveHost` keeps the defaults. A no-game run's host (`lr::host::ReplayHost`) answers them from the save's frame-start
+    // lists. A fact can only make a reader name a refusal; no value enters through it.
+    /// The first save hole (`meta.txt` kind) that overlaps the range: the bytes there are not the frame-start contents the game had.
+    /// See `Arena::save_hole`.
+    fn save_hole(&self, _r: super::compute::GuestRange) -> Option<&str> {
+        None
+    }
+    /// The first save hole of a surface kind (not a 64 KiB block kind) named exactly at `base`. See `Arena::save_hole_at`.
+    fn save_hole_at(&self, _base: u64) -> Option<&str> {
+        None
+    }
+    /// The first save hole that overlaps the range and is not of kind `kind`. See `Arena::save_hole_besides`.
+    fn save_hole_besides(&self, _r: super::compute::GuestRange, _kind: &str) -> Option<&str> {
+        None
+    }
+    /// The lowest base at or above `base` of a save hole that names GPU-image memory. See `Arena::gpu_image_from`.
+    fn gpu_image_from(&self, _base: u64) -> Option<u64> {
+        None
+    }
+    /// Whether the save names any byte of the range non-resident (inside a partially-resident-texture aperture, not mapped). See
+    /// `Arena::non_resident`.
+    fn non_resident(&self, _r: super::compute::GuestRange) -> bool {
+        false
+    }
 }
 
 /// What `LiveCp::stream_words` put in the stream.

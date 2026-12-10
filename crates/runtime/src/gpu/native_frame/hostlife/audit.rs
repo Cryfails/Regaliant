@@ -2,11 +2,10 @@
 //! Vulkan paths reports a lost device (Vulkan spec, Return Codes: "VK_ERROR_DEVICE_LOST The logical or physical device has been
 //! lost. See Lost Device."), or is named here with the reason it does not. A call that is neither fails the test with its file and line.
 //!
-//! Scope: the non-test code of `native_frame`, `native_pass`, `native_observe`, `vk` and `direct` (the native engine, the shared
-//! Vulkan context and present path, and the shader store it builds). Not in scope, old-core only (it has its own rule,
-//! `exec::lose_device`, and does not change): `exec`, `exec/**`, `images.rs`, `resident.rs`, `pagetable.rs`, `fe2.rs`, `reconv.rs`,
-//! `pcache.rs`, `slab.rs`, `upscale.rs`, `upmerge.rs`, `upcomp.rs`, `uiscale.rs`, `pstats.rs`, `zk.rs`, `dispbench.rs`, `compbench.rs`,
-//! the `*_probe.rs` research files and `core2`.
+//! Scope (lane fuhostaudit): every source file of the runtime crate (`src/**` and `build.rs`), found by walking the tree, so a Vulkan
+//! result call added in any file or directory, new or old, is caught. Only the files named in `OLD_CORE_ONLY`, each with its reason,
+//! are skipped. Test code is skipped (`tests/`, `fixtures/`, `tests.rs`, `*_tests.rs`, `#[cfg(test)]` items) and so is this
+//! `hostlife` directory, whose text holds the call names. The audit runs in tests only: no cost per frame, draw or dispatch.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -78,35 +77,74 @@ const RAW_CALLS: &[&str] = &["begin_command_buffer", "end_command_buffer", "get_
 /// The pipeline-binary function pointers of `vk/pbin.rs`, `(self.create)(...)`.
 const PBIN_CALLS: &[&str] = &["create", "data", "release"];
 
-/// A call that is not routed to `hostlife`, and why: (file under `gpu/`, the calls, the reason).
+/// A call that is not routed to `hostlife`, and why: (file under the crate `src/`, the calls, the reason).
 const EXEMPT: &[(&str, &[&str], &str)] = &[
     (
-        "vk/mod.rs",
+        "gpu/vk/mod.rs",
         &["create_instance", "enumerate_instance_layer_properties", "enumerate_instance_extension_properties", "enumerate_physical_devices", "enumerate_device_extension_properties", "get_physical_device_calibrateable_time_domains", "create_device", "create_debug_utils_messenger"],
         "start-up of `vk::init`, before a device exists or is used: its error is the init error and ends the game through `hostlife::vk_init_failed` (EXIT_NO_GPU)",
     ),
-    ("vk/pbin.rs", &["enumerate_device_extension_properties"], "start-up probe of the pipeline-binary extension inside `vk::init`: same rule"),
-    ("vk/mod.rs", &["set_debug_utils_object_name"], "a debug object name: the result is discarded by design and no frame work depends on it"),
-    ("vk/mod.rs", &["get_device_fault_info_ext"], "the fault report read after a loss was already reported (VK_EXT_device_fault diagnosis)"),
+    ("gpu/vk/pbin.rs", &["enumerate_device_extension_properties"], "start-up probe of the pipeline-binary extension inside `vk::init`: same rule"),
+    ("gpu/vk/mod.rs", &["set_debug_utils_object_name"], "a debug object name: the result is discarded by design and no frame work depends on it"),
+    ("gpu/vk/mod.rs", &["get_device_fault_info_ext"], "the fault report read after a loss was already reported (VK_EXT_device_fault diagnosis)"),
     (
-        "native_frame/submit/device.rs",
+        "gpu/native_frame/submit/device.rs",
         &["reset_command_pool", "allocate_command_buffers", "begin_command_buffer", "end_command_buffer", "queue_submit2", "get_semaphore_counter_value", "wait_semaphores"],
         "the spine backend: every result ends in `map`, which gives `BackendError::DeviceLost`, which `Spine::fail` reports to `hostlife::device_lost` (lane fuex1hostlife; test `device_every_vulkan_result_of_the_backend_goes_through_map`)",
     ),
 ];
 
-fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
+/// The old core has its own device-lost rule (`exec::lose_device`) and does not change; research probes and benches never ship in the
+/// native path. A path ending in `/` names a directory and everything under it; any other path names one file. Paths are under the
+/// crate `src/`.
+const OLD_CORE_REASON: &str = "old core, its own rule `exec::lose_device`, behaviour must not change";
+const OLD_CORE_ONLY: &[(&str, &str)] = &[
+    ("gpu/exec.rs", OLD_CORE_REASON),
+    ("gpu/exec/", OLD_CORE_REASON),
+    ("gpu/images.rs", OLD_CORE_REASON),
+    ("gpu/resident.rs", OLD_CORE_REASON),
+    ("gpu/pagetable.rs", OLD_CORE_REASON),
+    ("gpu/fe2.rs", OLD_CORE_REASON),
+    ("gpu/reconv.rs", OLD_CORE_REASON),
+    ("gpu/pcache.rs", OLD_CORE_REASON),
+    ("gpu/slab.rs", OLD_CORE_REASON),
+    ("gpu/upscale.rs", OLD_CORE_REASON),
+    ("gpu/upmerge.rs", OLD_CORE_REASON),
+    ("gpu/upcomp.rs", OLD_CORE_REASON),
+    ("gpu/uiscale.rs", OLD_CORE_REASON),
+    ("gpu/pstats.rs", OLD_CORE_REASON),
+    ("gpu/zk.rs", OLD_CORE_REASON),
+    ("gpu/core2/", OLD_CORE_REASON),
+    ("gpu/dispbench.rs", "research benchmark of the old core, never in the native path"),
+    ("gpu/compbench.rs", "research benchmark of the old core, never in the native path"),
+    ("gpu/depth_ro_probe.rs", "research probe, test-only instrument, never in the native path"),
+    ("gpu/lane_probe.rs", "research probe, test-only instrument, never in the native path"),
+    ("gpu/lodcnt_probe.rs", "research probe, test-only instrument, never in the native path"),
+    ("gpu/sampler_probe.rs", "research probe, test-only instrument, never in the native path"),
+    ("gpu/rl_probe.rs", "research probe, test-only instrument, never in the native path"),
+    ("gpu/rl_probe/", "research probe, test-only instrument, never in the native path"),
+];
+
+/// Whether `rel` (a `/` path under the scanned root) is skipped by `skip`.
+fn is_skipped(rel: &str, skip: &[(&str, &str)]) -> bool {
+    skip.iter().any(|(p, _)| if p.ends_with('/') { rel.starts_with(p) } else { rel == *p })
+}
+
+/// Every non-test `.rs` file under `dir`, as paths relative to `root` with `/`, minus the skipped ones (which are not read).
+fn rust_files(root: &Path, dir: &Path, skip: &[(&str, &str)], out: &mut Vec<String>) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     let mut entries: Vec<_> = rd.flatten().map(|e| e.path()).collect();
     entries.sort();
     for p in entries {
         let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let mut rel = p.strip_prefix(root).unwrap().to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/");
         if p.is_dir() {
-            if name != "tests" && name != "fixtures" && name != "hostlife" {
-                rust_files(&p, out);
+            rel.push('/');
+            if name != "tests" && name != "fixtures" && name != "hostlife" && !is_skipped(&rel, skip) {
+                rust_files(root, &p, skip, out);
             }
-        } else if name.ends_with(".rs") && name != "tests.rs" && !name.ends_with("_tests.rs") && name != "source_wall.rs" {
-            out.push(p);
+        } else if name.ends_with(".rs") && name != "tests.rs" && !name.ends_with("_tests.rs") && name != "source_wall.rs" && !is_skipped(&rel, skip) {
+            out.push(rel);
         }
     }
 }
@@ -243,7 +281,7 @@ pub(super) fn sites_of(file: &str, code: &str) -> Vec<Site> {
             // A raw function pointer: `(x.fp().name)(` (the `)` closes the parenthesis that holds the field).
             if !name.is_empty() && j < b.len() && b[j] == b')' {
                 let open = skip_ws(b, j + 1);
-                let raw = RAW_CALLS.contains(&name) || (file == "vk/pbin.rs" && PBIN_CALLS.contains(&name));
+                let raw = RAW_CALLS.contains(&name) || (file == "gpu/vk/pbin.rs" && PBIN_CALLS.contains(&name));
                 if open < b.len() && b[open] == b'(' && raw {
                     let from = code[..i].rfind([';', '}']).map_or(0, |k| k + 1);
                     let reported = code[from..i].contains("lost_code(");
@@ -260,17 +298,25 @@ fn exempt(site: &Site) -> Option<&'static str> {
     EXEMPT.iter().find(|(f, calls, _)| *f == site.file && calls.contains(&site.call.as_str())).map(|(_, _, why)| *why)
 }
 
-pub(super) fn all_sites() -> Vec<Site> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("gpu");
+/// Every Vulkan result call of every non-test source file under `root`, except the files `skip` names.
+pub(super) fn scan_tree(root: &Path, skip: &[(&str, &str)]) -> Vec<Site> {
+    let mut files = Vec::new();
+    rust_files(root, root, skip, &mut files);
     let mut sites = Vec::new();
-    for dir in ["native_frame", "native_pass", "native_observe", "vk", "direct"] {
-        let mut files = Vec::new();
-        rust_files(&root.join(dir), &mut files);
-        assert!(!files.is_empty(), "no source under {dir}");
-        for p in files {
-            let rel = p.strip_prefix(&root).unwrap().to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/");
-            sites.extend(sites_of(&rel, &code_of(&std::fs::read_to_string(&p).unwrap())));
-        }
+    for rel in files {
+        sites.extend(sites_of(&rel, &code_of(&std::fs::read_to_string(root.join(&rel)).unwrap())));
+    }
+    sites
+}
+
+/// The runtime crate: all of `src/` and `build.rs`, minus `OLD_CORE_ONLY`.
+pub(super) fn all_sites() -> Vec<Site> {
+    let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let src = crate_dir.join("src");
+    let mut sites = scan_tree(&src, OLD_CORE_ONLY);
+    assert!(!sites.is_empty(), "no source under src");
+    if let Ok(text) = std::fs::read_to_string(crate_dir.join("build.rs")) {
+        sites.extend(sites_of("../build.rs", &code_of(&text)));
     }
     sites
 }
@@ -346,4 +392,128 @@ fn hostlife_audit_sees_an_unrouted_call_and_a_routed_one() {
     let dev = sites_of("x.rs", &code_of("fn f() { c.device.wait_semaphores(&i, 5).map_err(vk_lost(\"a\")); }"));
     assert_eq!(dev.len(), 1);
     assert!(dev[0].reported);
+}
+
+/// A scratch source tree under the OS temp folder, removed when dropped.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(tag: &str) -> Scratch {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("hostlife_audit_{tag}_{}_{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Scratch(dir)
+    }
+    fn put(&self, rel: &str, text: &str) {
+        let p = self.0.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn unreported(sites: &[Site]) -> Vec<String> {
+    sites.iter().filter(|s| !s.reported).map(|s| format!("{}:{} {}", s.file, s.line, s.call)).collect()
+}
+
+#[test]
+fn hostlife_audit_scope_is_the_whole_tree_not_a_list_of_directories() {
+    // Without the old-core list the walk reaches the old-core files too: the scope is "every file", and exclusion is the only way out.
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let all = scan_tree(&src, &[]);
+    let kept = scan_tree(&src, OLD_CORE_ONLY);
+    assert!(all.iter().any(|s| s.file == "gpu/exec.rs"), "the walk did not reach gpu/exec.rs");
+    assert!(all.iter().any(|s| s.file.starts_with("gpu/native_frame/")) && all.iter().any(|s| s.file.starts_with("gpu/vk/")));
+    assert!(kept.len() < all.len());
+    // Every file the exclusion removed is named by it; nothing else differs.
+    for s in &all {
+        let in_kept = kept.iter().any(|k| k.file == s.file);
+        assert_eq!(in_kept, !is_skipped(&s.file, OLD_CORE_ONLY), "{} {}", s.file, s.call);
+    }
+}
+
+#[test]
+fn hostlife_audit_old_core_list_is_exact() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    for (path, why) in OLD_CORE_ONLY {
+        assert!(!why.is_empty(), "{path} has no reason");
+        let p = src.join(path.trim_end_matches('/'));
+        assert!(if path.ends_with('/') { p.is_dir() } else { p.is_file() }, "OLD_CORE_ONLY names {path}, which does not exist (take it off)");
+        // The native engine, the shared Vulkan context and the shader store are never old-core only.
+        for native in ["gpu/native_frame/", "gpu/native_pass/", "gpu/native_observe/", "gpu/vk/", "gpu/direct/"] {
+            assert!(!path.starts_with(native) && !native.starts_with(path), "{path} would hide the native path {native}");
+        }
+    }
+}
+
+#[test]
+fn hostlife_audit_a_made_up_unrouted_call_in_a_new_directory_fails() {
+    let t = Scratch::new("new_dir");
+    t.put("gpu/brand_new/deep/thing.rs", "fn f(c: &Ctx) {\n    c.device.queue_submit(q, &[s], f)?;\n}\n");
+    t.put("elsewhere/other.rs", "fn g(c: &Ctx) {\n    let m = c.device.map_memory(m, 0, 8, F::empty());\n}\n");
+    t.put("top.rs", "fn h(c: &Ctx) {\n    c.device.device_wait_idle().ok();\n}\n");
+    let sites = scan_tree(&t.0, OLD_CORE_ONLY);
+    let bad = unreported(&sites);
+    assert_eq!(bad, vec!["elsewhere/other.rs:2 map_memory", "gpu/brand_new/deep/thing.rs:2 queue_submit", "top.rs:2 device_wait_idle"], "{sites:?}");
+}
+
+#[test]
+fn hostlife_audit_changes_nothing_for_routed_excluded_and_test_code() {
+    let t = Scratch::new("nochange");
+    // Routed in a new directory: seen, reported.
+    t.put("gpu/brand_new/ok.rs", "fn f(c: &Ctx) {\n    c.device.queue_wait_idle(q).map_err(vk_lost(\"vkQueueWaitIdle\"))?;\n}\n");
+    // An old-core file (named) and an old-core directory (named) are not read.
+    t.put("gpu/exec.rs", "fn f(c: &Ctx) { c.device.device_wait_idle().ok(); }\n");
+    t.put("gpu/exec/draw.rs", "fn f(c: &Ctx) { c.device.device_wait_idle().ok(); }\n");
+    t.put("gpu/core2/x.rs", "fn f(c: &Ctx) { c.device.device_wait_idle().ok(); }\n");
+    // Test files, a tests directory, fixtures and a cfg(test) item are not audited.
+    t.put("gpu/brand_new/tests.rs", "fn f(c: &Ctx) { c.device.device_wait_idle().ok(); }\n");
+    t.put("gpu/brand_new/x_tests.rs", "fn f(c: &Ctx) { c.device.device_wait_idle().ok(); }\n");
+    t.put("gpu/brand_new/tests/y.rs", "fn f(c: &Ctx) { c.device.device_wait_idle().ok(); }\n");
+    t.put("gpu/brand_new/fixtures/z.rs", "fn f(c: &Ctx) { c.device.device_wait_idle().ok(); }\n");
+    t.put("gpu/brand_new/gated.rs", "#[cfg(test)]\nmod t {\n    fn g(c: &Ctx) { c.device.device_wait_idle().ok(); }\n}\n");
+    // Not a Rust file, and a method that is not a Vulkan result call.
+    t.put("gpu/brand_new/notes.txt", "c.device.device_wait_idle()\n");
+    t.put("gpu/brand_new/plain.rs", "fn f(v: &Vec<u8>) { v.len(); v.push_back(1); }\n");
+    let sites = scan_tree(&t.0, OLD_CORE_ONLY);
+    assert_eq!(sites.len(), 1, "{sites:?}");
+    assert!(sites[0].reported && sites[0].file == "gpu/brand_new/ok.rs" && sites[0].call == "queue_wait_idle", "{sites:?}");
+    // A same-named file outside the named paths is audited: the exclusion is by path, not by file name.
+    t.put("gpu/brand_new/exec.rs", "fn f(c: &Ctx) { c.device.device_wait_idle().ok(); }\n");
+    t.put("gpu/execx/y.rs", "fn f(c: &Ctx) { c.device.device_wait_idle().ok(); }\n");
+    let bad = unreported(&scan_tree(&t.0, OLD_CORE_ONLY));
+    assert_eq!(bad, vec!["gpu/brand_new/exec.rs:1 device_wait_idle", "gpu/execx/y.rs:1 device_wait_idle"]);
+}
+
+#[test]
+fn hostlife_audit_every_call_form_is_found_in_a_new_directory() {
+    // The three forms (method, pair creator, raw function pointer) and the pipeline-binary pointers, each routed and unrouted.
+    let t = Scratch::new("forms");
+    t.put(
+        "gpu/vk/pbin.rs",
+        "fn f(&self) {\n    let a = (self.create)(d, i, 0);\n    let b = lost_code((self.data)(d, i), \"vkGetPipelineBinaryDataKHR\");\n}\n",
+    );
+    t.put(
+        "new_area/forms.rs",
+        "fn f(c: &Ctx) {\n    let p = c.device.create_graphics_pipelines(cache, &[i], None);\n    let q = c.device.create_compute_pipelines(cache, &[i], None).map_err(vk_lost_pair(\"vkCreateComputePipelines\"));\n    let r = (c.device.fp_v1_3().queue_submit2)(q, 1, &s, f);\n    let w = c.device.wait_semaphores(&i, 5);\n    let x = Info::default().wait_semaphores(&s);\n}\n",
+    );
+    let sites = scan_tree(&t.0, OLD_CORE_ONLY);
+    let flat: Vec<(String, usize, bool, Form)> = sites.iter().map(|s| (s.file.clone(), s.line, s.reported, s.form.clone())).collect();
+    assert_eq!(
+        flat,
+        vec![
+            ("gpu/vk/pbin.rs".to_string(), 2, false, Form::Raw),
+            ("gpu/vk/pbin.rs".to_string(), 3, true, Form::Raw),
+            ("new_area/forms.rs".to_string(), 2, false, Form::Pair),
+            ("new_area/forms.rs".to_string(), 3, true, Form::Pair),
+            ("new_area/forms.rs".to_string(), 4, false, Form::Raw),
+            ("new_area/forms.rs".to_string(), 5, false, Form::Method),
+        ],
+        "{sites:?}"
+    );
 }

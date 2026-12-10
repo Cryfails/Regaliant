@@ -13,7 +13,8 @@
 //!    queue-start assumptions (console defaults, then AMD's GFX10.3 clear image, then power-on
 //!    defaults). Replay names use of the latter two via DrawProof::note_defaults.
 //!  - CLEAR_STATE (PAL PFP_CLEAR_STATE_cmd_enum operations 0 and 3, or private CONTEXT_STATE
-//!    operations 0 and 3): only AMD's GFX10.3 clear image provides proof of context values.
+//!    operations 0 and 3): use Mesa's GFX10.3 image for context words with no conflicting
+//!    saved evidence. Conflicting words refuse by name until proven by a write.
 //!    PA_SC_TILE_STEERING_OVERRIDE depends on the guest device. SH and UCONFIG are untouched.
 //!  - ACB_RESET (the private packet `pop::ACB_RESET`, what `sceAgcAcbResetQueue` emits): no primary source says what it does to the SH registers
 //!    (AMD's public register headers and PAL/Mesa have no such packet; the old core's fill with 0 cites nothing). The owner's decision (12-09, "take the
@@ -47,8 +48,10 @@ pub const REGISTER_QUEUE_START_DEFAULT: &str = "register_queue_start_default";
 /// The reset proves only the SH registers the console's default table names (`regvalid_acbreset.rs`).
 pub const AFTER_ACB_RESET: &str = "register_unset_after_acb_reset";
 
+const CLEAR_STATE_CONFLICT: &str = "register_clear_state_conflict";
+
 pub(in crate::gpu::native_frame) fn is_proof_refusal(name: &str) -> bool {
-    name.starts_with(REGISTER_UNWRITTEN) || name.starts_with(AFTER_ACB_RESET)
+    name.starts_with(REGISTER_UNWRITTEN) || name.starts_with(AFTER_ACB_RESET) || name.starts_with(CLEAR_STATE_CONFLICT)
 }
 
 /// When a register is applied. `Slot(i)`, `PsIn(i)`, `GsUser(i)`, `PsUser(i)` and `CsUser(i)` are the i-th of a family whose count the
@@ -112,6 +115,7 @@ pub mod acbreset;
 const CTX_WORDS: usize = CTX_DWORDS / 64;
 const SH_WORDS: usize = SH_DWORDS / 64;
 const UC_WORDS: usize = UC_DWORDS / 64;
+pub(super) const CLEAR_CONFLICT_WORDS: usize = CLEAR_CONFLICTS[CLEAR_CONFLICTS.len() - 1].0 as usize / 64 + 1;
 
 /// The proof bits of the three register files (3,200 bytes).
 #[derive(Clone, PartialEq, Eq)]
@@ -132,17 +136,20 @@ pub struct Proof {
     /// Some `ctx_start` bit may still be set (false: none is). Kept so the draw path pays one bool test, not a 1 KiB scan, while no queue-start
     /// default stands (every queue after its first CLEAR_STATE).
     pub start_live: bool,
+    /// Context proof lost to a contradicted CLEAR_STATE default. A later write proves
+    /// the word in `ctx`. A later unproven write or load discards the clear's origin.
+    pub(super) ctx_clear_conflicts: [u64; CLEAR_CONFLICT_WORDS],
 }
 
 impl Proof {
     /// No register written.
     pub const fn none() -> Proof {
-        Proof { ctx: [0; CTX_WORDS], sh: [0; SH_WORDS], uc: [0; UC_WORDS], sh_reset: [0; SH_WORDS], ctx_start: [0; CTX_WORDS], start_live: false }
+        Proof { ctx: [0; CTX_WORDS], sh: [0; SH_WORDS], uc: [0; UC_WORDS], sh_reset: [0; SH_WORDS], ctx_start: [0; CTX_WORDS], start_live: false, ctx_clear_conflicts: [0; CLEAR_CONFLICT_WORDS] }
     }
 
     /// Every register proven (a saved frame's state; a test's).
     pub const fn all() -> Proof {
-        Proof { ctx: [!0; CTX_WORDS], sh: [!0; SH_WORDS], uc: [!0; UC_WORDS], sh_reset: [0; SH_WORDS], ctx_start: [0; CTX_WORDS], start_live: false }
+        Proof { ctx: [!0; CTX_WORDS], sh: [!0; SH_WORDS], uc: [!0; UC_WORDS], ..Self::none() }
     }
 
     #[inline]
@@ -198,6 +205,9 @@ impl Proof {
         }
         if space == Space::Ctx && let Some(w) = self.ctx_start.get_mut((index >> 6) as usize) {
             *w &= !(1 << (index & 63));
+            if let Some(w) = self.ctx_clear_conflicts.get_mut((index >> 6) as usize) {
+                *w &= !(1 << (index & 63));
+            }
         }
     }
 
@@ -217,6 +227,9 @@ impl Proof {
             for i in first..end.max(first) {
                 self.ctx_start[(i >> 6) as usize] &= !(1 << (i & 63));
             }
+            for i in first..end.min((CLEAR_CONFLICT_WORDS * 64) as u32) {
+                self.ctx_clear_conflicts[(i >> 6) as usize] &= !(1 << (i & 63));
+            }
         }
     }
 
@@ -229,6 +242,20 @@ impl Proof {
         if space == Space::Ctx {
             self.ctx_start.fill(0);
             self.start_live = false;
+            self.ctx_clear_conflicts.fill(0);
+        }
+    }
+
+    /// The refusal for an unproven context word left by CLEAR_STATE.
+    #[cold]
+    pub(super) fn clear_conflict(&self, index: u32) -> Option<&'static str> {
+        let word = (index >> 6) as usize;
+        let bit = 1 << (index & 63);
+        if self.ctx_clear_conflicts.get(word).is_some_and(|bits| bits & bit != 0) && self.ctx[word] & bit == 0 {
+            let at = CLEAR_CONFLICTS.binary_search_by_key(&(index as u16), |e| e.0).ok()?;
+            Some(CLEAR_CONFLICTS[at].1)
+        } else {
+            None
         }
     }
 
@@ -413,7 +440,7 @@ fn resolve_proof(regs: &Regs) -> Result<ResolveInputs, &'static str> {
     if !Masks::ok(&table.masks, &regs.proof.ctx)
         && let Some(e) = table.always.iter().find(|e| !regs.proven_addr(e.addr))
     {
-        return Err(e.name);
+        return Err(missing_name(Space::Ctx, e, &regs.proof));
     }
     let mut needed = ResolveInputs::default();
     for i in 0..8 {
@@ -430,7 +457,7 @@ fn resolve_proof(regs: &Regs) -> Result<ResolveInputs, &'static str> {
         needed.dcc = 0;
     }
     if let Some(e) = needed.entries(table).find(|e| !regs.proven_addr(e.addr)) {
-        return Err(e.name);
+        return Err(missing_name(Space::Ctx, e, &regs.proof));
     }
     Ok(needed)
 }
@@ -674,10 +701,13 @@ pub fn dispatch(regs: &Regs) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// The refusal name of an unproven register `e` of `space`: `register_unset_after_acb_reset:<NAME>` for an SH register the queue's last ACB_RESET
-/// left unproven and nothing has written since (`Proof::sh_reset`), else the entry's own `register_unwritten:<NAME>`.
+/// The refusal names the register and the operation that left it unproven, when known.
 fn missing_name(space: Space, e: &Ent, bits: &Proof) -> &'static str {
-    if space == Space::Sh && bits.sh_reset_test(index_of(space, e.addr)) { after_reset_name(e.name) } else { e.name }
+    match space {
+        Space::Sh if bits.sh_reset_test(index_of(space, e.addr)) => after_reset_name(e.name),
+        Space::Ctx => bits.clear_conflict(index_of(space, e.addr)).unwrap_or(e.name),
+        _ => e.name,
+    }
 }
 
 /// `register_unset_after_acb_reset:<NAME>` for an entry named `register_unwritten:<NAME>` (built once, leaked: a few hundred short strings;

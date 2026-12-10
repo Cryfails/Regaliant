@@ -2,16 +2,14 @@
 //!
 //! Queue creation retains the console defaults, then the GFX10.3 clear image and then
 //! AMD's power-on defaults for context words. Those are queue-start assumptions (G391).
-//! CLEAR_STATE instead uses the values AMD explicitly programs to reproduce a GFX10.3
-//! clear. PAL's CmdUtil::BuildClearState encodes the operation, and AMD's Mesa
+//! CLEAR_STATE uses Mesa's GFX10.3 clear image as best evidence. PAL's CmdUtil::BuildClearState
+//! encodes the operation, and AMD's Mesa
 //! src/amd/common/ac_shadowed_regs.c says to set the context registers "same as CLEAR_STATE"
 //! in gfx103_emulate_clear_state. The extra tile-steering value is device-specific.
-//! Neither the AGC defaults table nor gc_10_3_0_default.h describes this packet's effect.
-//! Linux gfx_v10_0_cp_gfx_start programs its own image before issuing CLEAR_STATE.
-//! Its SET_CONTEXT_REG writes do not prove additional guest image words.
+//! CLEAR_CONFLICTS records the saved evidence that rules out individual Mesa values.
 //! ACB_RESET, SH and UCONFIG queue initialization retain their existing console rules.
 
-use super::{CLEAR_103, CLEAR_UNPROVEN, CTX_BASE, CTX_DWORDS, CTX_WORDS, Proof, RESET_CTX, SH_DWORDS, SH_WORDS, UC_DWORDS};
+use super::{CLEAR_103, CLEAR_CONFLICT_WORDS, CLEAR_CONFLICTS, CLEAR_UNPROVEN, CTX_BASE, CTX_DWORDS, CTX_WORDS, Proof, RESET_CTX, SH_DWORDS, SH_WORDS, UC_DWORDS};
 use crate::hle::libs::agc_defaults::{INTERNAL, PUBLIC};
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
@@ -50,7 +48,7 @@ fn console() -> &'static Console {
     })
 }
 
-fn clear_value_is_proven(index: u16) -> bool {
+fn clear_value_is_device_independent(index: u16) -> bool {
     !CLEAR_UNPROVEN.contains(&(CTX_BASE + 4 * u32::from(index)))
 }
 
@@ -59,29 +57,37 @@ fn bit(words: &mut [u64], i: u16) {
 }
 
 fn has_bit(words: &[u64], i: u16) -> bool {
-    words[(i >> 6) as usize] >> (i & 63) & 1 != 0
+    words.get(usize::from(i >> 6)).is_some_and(|word| word >> (i & 63) & 1 != 0)
 }
 
-/// The proof and nonzero writes of AMD's GFX10.3 clear image.
+/// The accepted values, proof and nonzero writes of the GFX10.3 clear image.
 pub struct ClearState {
+    image: Vec<(u16, u32)>,
     pub words: Vec<(u16, u32)>,
     pub proof: [u64; CTX_WORDS],
+    conflicts: [u64; CLEAR_CONFLICT_WORDS],
 }
 
 pub fn clear_state() -> &'static ClearState {
     static S: OnceLock<ClearState> = OnceLock::new();
     S.get_or_init(|| {
         let mut proof = [0; CTX_WORDS];
+        let mut conflicts = [0; CLEAR_CONFLICT_WORDS];
+        for &(i, _) in &CLEAR_CONFLICTS {
+            bit(&mut conflicts, i);
+        }
+        let mut image = Vec::new();
         let mut words = Vec::new();
         for &(i, v) in &CLEAR_103 {
-            if clear_value_is_proven(i) {
+            if clear_value_is_device_independent(i) && !has_bit(&conflicts, i) {
                 bit(&mut proof, i);
+                image.push((i, v));
                 if v != 0 {
                     words.push((i, v));
                 }
             }
         }
-        ClearState { words, proof }
+        ClearState { image, words, proof, conflicts }
     })
 }
 
@@ -89,12 +95,11 @@ pub fn clear_state() -> &'static ClearState {
 /// proof even if it was known before the packet. Its stored bits are no longer a value.
 pub fn clear_context(ctx: &mut [u32], proof: &mut Proof) {
     let s = clear_state();
-    for &(i, v) in &CLEAR_103 {
-        if has_bit(&s.proof, i) {
-            ctx[usize::from(i)] = v;
-        }
+    for &(i, v) in &s.image {
+        ctx[usize::from(i)] = v;
     }
     proof.ctx = s.proof;
+    proof.ctx_clear_conflicts = s.conflicts;
     proof.ctx_start = [0; CTX_WORDS];
     proof.start_live = false;
 }
@@ -135,7 +140,7 @@ pub fn fresh() -> &'static Fresh {
             }
         };
         for &(i, v) in &CLEAR_103 {
-            if clear_value_is_proven(i) {
+            if clear_value_is_device_independent(i) {
                 add_default(i, v);
             }
         }

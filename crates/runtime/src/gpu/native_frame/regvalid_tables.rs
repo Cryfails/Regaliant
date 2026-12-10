@@ -662,6 +662,107 @@ pub const CLEAR_103: [(u16, u32); 645] = [
 /// The clear-state register whose value is the device's (Mesa `ac_emulate_clear_state`: `reg_value = info->pa_sc_tile_steering_override`).
 pub const CLEAR_UNPROVEN: [u32; 1] = [0x2835C];
 
+/// Register indices and refusals where Mesa's GFX10.3 clear image conflicts with the
+/// saved-frame evidence. RPERF-R557 counts draw reliance after a clear. For value evidence,
+/// compare `cmd-*.nftrace` and `regs-*.bin` from the same captures: follow context pushes,
+/// pops and writes through the trace and compare each word that still came from a clear
+/// at the next consecutive frame boundary. Discard origins on unreadable LOAD tables.
+/// Of 409 comparable words, 91 differ; the old core's saved snapshots are the reference
+/// observations for the comparison. The saved values below are never applied.
+pub(super) const CLEAR_CONFLICTS: [(u16, &str); 91] = [
+    (0x001, "register_clear_state_conflict:DB_COUNT_CONTROL"), // saved 0x11000100
+    (0x00e, "register_clear_state_conflict:DB_DFSM_CONTROL"), // saved 0x00000002
+    (0x085, "register_clear_state_conflict:PA_SC_CLIPRECT_0_BR"), // saved 0x20002000
+    (0x087, "register_clear_state_conflict:PA_SC_CLIPRECT_1_BR"), // saved 0x20002000
+    (0x089, "register_clear_state_conflict:PA_SC_CLIPRECT_2_BR"), // saved 0x20002000
+    (0x08b, "register_clear_state_conflict:PA_SC_CLIPRECT_3_BR"), // saved 0x20002000
+    (0x08c, "register_clear_state_conflict:PA_SC_EDGERULE"), // saved 0x00000000
+    (0x0b7, "register_clear_state_conflict:PA_SC_VPORT_ZMAX_1"), // saved 0x00000000
+    (0x0b9, "register_clear_state_conflict:PA_SC_VPORT_ZMAX_2"), // saved 0x00000000
+    (0x0bb, "register_clear_state_conflict:PA_SC_VPORT_ZMAX_3"), // saved 0x00000000
+    (0x0bd, "register_clear_state_conflict:PA_SC_VPORT_ZMAX_4"), // saved 0x00000000
+    (0x0bf, "register_clear_state_conflict:PA_SC_VPORT_ZMAX_5"), // saved 0x00000000
+    (0x0c1, "register_clear_state_conflict:PA_SC_VPORT_ZMAX_6"), // saved 0x00000000
+    (0x0c3, "register_clear_state_conflict:PA_SC_VPORT_ZMAX_7"), // saved 0x00000000
+    (0x0c5, "register_clear_state_conflict:PA_SC_VPORT_ZMAX_8"), // saved 0x00000000
+    (0x0c7, "register_clear_state_conflict:PA_SC_VPORT_ZMAX_9"), // saved 0x00000000
+    (0x0c9, "register_clear_state_conflict:PA_SC_VPORT_ZMAX_10"), // saved 0x00000000
+    (0x0cb, "register_clear_state_conflict:PA_SC_VPORT_ZMAX_11"), // saved 0x00000000
+    (0x0cd, "register_clear_state_conflict:PA_SC_VPORT_ZMAX_12"), // saved 0x00000000
+    (0x0cf, "register_clear_state_conflict:PA_SC_VPORT_ZMAX_13"), // saved 0x00000000
+    (0x0d1, "register_clear_state_conflict:PA_SC_VPORT_ZMAX_14"), // saved 0x00000000
+    (0x0d3, "register_clear_state_conflict:PA_SC_VPORT_ZMAX_15"), // saved 0x00000000
+    (0x103, "register_clear_state_conflict:VGT_MULTI_PRIM_IB_RESET_INDX"), // saved 0xffffffff
+    (0x109, "register_clear_state_conflict:CB_DCC_CONTROL"), // saved 0x00000010
+    (0x115, "register_clear_state_conflict:PA_CL_VPORT_XSCALE_1"), // saved 0x3f800000
+    (0x117, "register_clear_state_conflict:PA_CL_VPORT_YSCALE_1"), // saved 0x3f800000
+    (0x119, "register_clear_state_conflict:PA_CL_VPORT_ZSCALE_1"), // saved 0x3f800000
+    (0x11b, "register_clear_state_conflict:PA_CL_VPORT_XSCALE_2"), // saved 0x3f800000
+    (0x11d, "register_clear_state_conflict:PA_CL_VPORT_YSCALE_2"), // saved 0x3f800000
+    (0x11f, "register_clear_state_conflict:PA_CL_VPORT_ZSCALE_2"), // saved 0x3f800000
+    (0x121, "register_clear_state_conflict:PA_CL_VPORT_XSCALE_3"), // saved 0x3f800000
+    (0x123, "register_clear_state_conflict:PA_CL_VPORT_YSCALE_3"), // saved 0x3f800000
+    (0x125, "register_clear_state_conflict:PA_CL_VPORT_ZSCALE_3"), // saved 0x3f800000
+    (0x127, "register_clear_state_conflict:PA_CL_VPORT_XSCALE_4"), // saved 0x3f800000
+    (0x129, "register_clear_state_conflict:PA_CL_VPORT_YSCALE_4"), // saved 0x3f800000
+    (0x12b, "register_clear_state_conflict:PA_CL_VPORT_ZSCALE_4"), // saved 0x3f800000
+    (0x12d, "register_clear_state_conflict:PA_CL_VPORT_XSCALE_5"), // saved 0x3f800000
+    (0x12f, "register_clear_state_conflict:PA_CL_VPORT_YSCALE_5"), // saved 0x3f800000
+    (0x131, "register_clear_state_conflict:PA_CL_VPORT_ZSCALE_5"), // saved 0x3f800000
+    (0x133, "register_clear_state_conflict:PA_CL_VPORT_XSCALE_6"), // saved 0x3f800000
+    (0x135, "register_clear_state_conflict:PA_CL_VPORT_YSCALE_6"), // saved 0x3f800000
+    (0x137, "register_clear_state_conflict:PA_CL_VPORT_ZSCALE_6"), // saved 0x3f800000
+    (0x139, "register_clear_state_conflict:PA_CL_VPORT_XSCALE_7"), // saved 0x3f800000
+    (0x13b, "register_clear_state_conflict:PA_CL_VPORT_YSCALE_7"), // saved 0x3f800000
+    (0x13d, "register_clear_state_conflict:PA_CL_VPORT_ZSCALE_7"), // saved 0x3f800000
+    (0x13f, "register_clear_state_conflict:PA_CL_VPORT_XSCALE_8"), // saved 0x3f800000
+    (0x141, "register_clear_state_conflict:PA_CL_VPORT_YSCALE_8"), // saved 0x3f800000
+    (0x143, "register_clear_state_conflict:PA_CL_VPORT_ZSCALE_8"), // saved 0x3f800000
+    (0x145, "register_clear_state_conflict:PA_CL_VPORT_XSCALE_9"), // saved 0x3f800000
+    (0x147, "register_clear_state_conflict:PA_CL_VPORT_YSCALE_9"), // saved 0x3f800000
+    (0x149, "register_clear_state_conflict:PA_CL_VPORT_ZSCALE_9"), // saved 0x3f800000
+    (0x14b, "register_clear_state_conflict:PA_CL_VPORT_XSCALE_10"), // saved 0x3f800000
+    (0x14d, "register_clear_state_conflict:PA_CL_VPORT_YSCALE_10"), // saved 0x3f800000
+    (0x14f, "register_clear_state_conflict:PA_CL_VPORT_ZSCALE_10"), // saved 0x3f800000
+    (0x151, "register_clear_state_conflict:PA_CL_VPORT_XSCALE_11"), // saved 0x3f800000
+    (0x153, "register_clear_state_conflict:PA_CL_VPORT_YSCALE_11"), // saved 0x3f800000
+    (0x155, "register_clear_state_conflict:PA_CL_VPORT_ZSCALE_11"), // saved 0x3f800000
+    (0x157, "register_clear_state_conflict:PA_CL_VPORT_XSCALE_12"), // saved 0x3f800000
+    (0x159, "register_clear_state_conflict:PA_CL_VPORT_YSCALE_12"), // saved 0x3f800000
+    (0x15b, "register_clear_state_conflict:PA_CL_VPORT_ZSCALE_12"), // saved 0x3f800000
+    (0x15d, "register_clear_state_conflict:PA_CL_VPORT_XSCALE_13"), // saved 0x3f800000
+    (0x15f, "register_clear_state_conflict:PA_CL_VPORT_YSCALE_13"), // saved 0x3f800000
+    (0x161, "register_clear_state_conflict:PA_CL_VPORT_ZSCALE_13"), // saved 0x3f800000
+    (0x163, "register_clear_state_conflict:PA_CL_VPORT_XSCALE_14"), // saved 0x3f800000
+    (0x165, "register_clear_state_conflict:PA_CL_VPORT_YSCALE_14"), // saved 0x3f800000
+    (0x167, "register_clear_state_conflict:PA_CL_VPORT_ZSCALE_14"), // saved 0x3f800000
+    (0x169, "register_clear_state_conflict:PA_CL_VPORT_XSCALE_15"), // saved 0x3f800000
+    (0x16b, "register_clear_state_conflict:PA_CL_VPORT_YSCALE_15"), // saved 0x3f800000
+    (0x16d, "register_clear_state_conflict:PA_CL_VPORT_ZSCALE_15"), // saved 0x3f800000
+    (0x1b5, "register_clear_state_conflict:SPI_INTERP_CONTROL_0"), // saved 0x00000001
+    (0x202, "register_clear_state_conflict:CB_COLOR_CONTROL"), // saved 0x00cc0010
+    (0x20c, "register_clear_state_conflict:PA_SU_SMALL_PRIM_FILTER_CNTL"), // saved 0x00000021
+    (0x210, "register_clear_state_conflict:PA_STEREO_CNTL"), // saved 0x04000000
+    (0x280, "register_clear_state_conflict:PA_SU_POINT_SIZE"), // saved 0x00080008
+    (0x281, "register_clear_state_conflict:PA_SU_POINT_MINMAX"), // saved 0xffff0000
+    (0x282, "register_clear_state_conflict:PA_SU_LINE_CNTL"), // saved 0x00000008
+    (0x292, "register_clear_state_conflict:PA_SC_MODE_CNTL_0"), // saved 0x00000002
+    (0x293, "register_clear_state_conflict:PA_SC_MODE_CNTL_1"), // saved 0x06020000
+    (0x295, "register_clear_state_conflict:VGT_GS_PER_ES"), // saved 0x00000000
+    (0x296, "register_clear_state_conflict:VGT_ES_PER_GS"), // saved 0x00000000
+    (0x297, "register_clear_state_conflict:VGT_GS_PER_VS"), // saved 0x00000000
+    (0x2d4, "register_clear_state_conflict:VGT_TESS_DISTRIBUTION"), // saved 0x88101000
+    (0x2dc, "register_clear_state_conflict:DB_ALPHA_TO_MASK"), // saved 0x0000aa00
+    (0x2f7, "register_clear_state_conflict:PA_SC_LINE_CNTL"), // saved 0x00000000
+    (0x2f9, "register_clear_state_conflict:PA_SU_VTX_CNTL"), // saved 0x0000002d
+    (0x311, "register_clear_state_conflict:PA_SC_BINNER_CNTL_0"), // saved 0x01fd2002
+    (0x312, "register_clear_state_conflict:PA_SC_BINNER_CNTL_1"), // saved 0x03ff0080
+    (0x313, "register_clear_state_conflict:PA_SC_CONSERVATIVE_RASTERIZATION_CNTL"), // saved 0x00006000
+    (0x314, "register_clear_state_conflict:PA_SC_NGG_MODE_CNTL"), // saved 0x00000202
+    (0x316, "register_clear_state_conflict:VGT_VERTEX_REUSE_BLOCK_CNTL"), // saved 0x00000000
+    (0x317, "register_clear_state_conflict:VGT_OUT_DEALLOC_CNTL"), // saved 0x00000000
+];
+
 /// Applied registers (see `regvalid`), sorted by address.
 pub static DRAW_CTX: &[Ent] = &[
     Ent { addr: 0x28000, gate: Gate::Always, name: "register_unwritten:DB_RENDER_CONTROL" },

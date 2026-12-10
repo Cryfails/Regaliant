@@ -199,7 +199,7 @@ fn a_submission_names_the_rows_registers_once_whatever_the_route() {
     let first = [
         pkt(op::SET_SH_REG, &[0x21A, 1]),
         pkt(op::LOAD_SH_REG_INDEX, &[table as u32, (table >> 32) as u32, 1]),
-        pkt(op::WRITE_DATA, &[0, 0x283C0, 0, 3]),
+        pkt(op::WRITE_DATA, &[0, 0x283C0 / 4, 0, 3]),
         pkt(op::SET_UCONFIG_REG, &[0x384, 0]),
     ]
     .concat();

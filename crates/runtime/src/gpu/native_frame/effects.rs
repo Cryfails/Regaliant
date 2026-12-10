@@ -16,7 +16,7 @@ mod dma_stream;
 mod dma_stream_tests;
 
 use super::reader::{Flow, Reader};
-use super::regs::Regs;
+use super::regs::{CTX_BASE, Regs, SH_BASE, SH_DWORDS, UC_BASE, UC_DWORDS};
 use super::submit::{Effect, Stop, WaitEnd, WaitReq};
 use super::name;
 use super::savefmt::DataBase;
@@ -956,23 +956,47 @@ impl Reader {
                 }
             }
             0 => {
-                // PAL PM4_ME_WRITE_DATA defines an 18-bit register address and no high
-                // address for this destination. Keep the reader's byte and MMIO aliases.
-                let stride = if no_incr { 0 } else { 4 };
-                let base = a as u32;
-                let destinations = if no_incr { 1 } else { count as u32 };
-                if a > u64::from(REG_FIELD_MASK) || !(0..destinations).all(|i| {
-                    let r = base + stride * i;
-                    (!reg_in_windows(r) || r & 3 == 0) && Regs::resolve(r).is_some()
-                }) {
+                // PAL BuildWriteDataInternal uses the 18-bit dst_mmreg_addr for ME/MEC;
+                // PFP defines the same field. AMD gfx_v10_0_write_data_to_reg puts the
+                // DWORD register offset (SOC15_REG_OFFSET) there, with ordinal4 zero.
+                // ADDR_INCR steps to the next DWORD register (+1 in this field), or holds
+                // the address. AGC write_data forwards the field and bit unchanged.
+                if a > u64::from(REG_FIELD_MASK) {
+                    self.skips.note_detail(name::REG_BEYOND_FILE, 2);
+                    return;
+                }
+                let first = a as u32;
+                // The former context/UCONFIG byte aliases have no packet encoding.
+                // An overlapping SH byte address is a valid context DWORD index here.
+                if first >= CTX_BASE && reg_in_windows(first) {
+                    self.skips.note(name::WRITE_DATA_REGISTER_ADDRESS_FORM_UNPROVEN);
+                    return;
+                }
+                let stride = u32::from(!no_incr);
+                let last = first + stride * (count as u32 - 1);
+                // SH is one window and context/UCONFIG are adjacent. Validate the entire
+                // run before any register, proof bit or disposition counter changes.
+                let in_sh = first >= SH_BASE / 4 && last < SH_BASE / 4 + SH_DWORDS as u32;
+                let in_ctx_or_uc = first >= CTX_BASE / 4 && last < UC_BASE / 4 + UC_DWORDS as u32;
+                if !(in_sh || in_ctx_or_uc) {
                     self.skips.note_detail(name::REG_BEYOND_FILE, 2);
                     return;
                 }
                 for i in 0..count {
-                    self.regs.write_by_addr(base + stride * i as u32, p(3 + i));
+                    self.regs.write_by_addr(4 * (first + stride * i as u32), p(3 + i));
                 }
             }
             other => self.skips.note_detail(name::WRITE_DATA_DST_UNSUPPORTED, other),
+        }
+    }
+
+    /// Report why a register had no value to give a CP read.
+    #[cold]
+    fn note_unproven_reg_read(&mut self, address: u32) {
+        if let Some(reason) = self.regs.clear_conflict_at(address) {
+            self.skips.note(reason);
+        } else {
+            self.skips.note_detail(super::regs::regvalid::REGISTER_UNWRITTEN, address);
         }
     }
 
@@ -1032,7 +1056,7 @@ impl Reader {
         // A register nothing wrote has no value to copy: nothing is written, and a register destination is no longer proven (its value is
         // not known either).
         if src == 0 && !self.regs.proven_addr(src_v as u32) {
-            self.skips.note_detail(super::regs::regvalid::REGISTER_UNWRITTEN, src_v as u32);
+            self.note_unproven_reg_read(src_v as u32);
             if dst == 0 {
                 self.regs.unprove_addr(dst_a as u32);
             }
@@ -1290,7 +1314,7 @@ impl Reader {
                     return;
                 }
                 if !self.regs.proven_addr(src as u32) {
-                    self.skips.note_detail(super::regs::regvalid::REGISTER_UNWRITTEN, src as u32);
+                    self.note_unproven_reg_read(src as u32);
                     return;
                 }
                 let v = self.regs.by_addr(src as u32);
@@ -1542,7 +1566,7 @@ impl Reader {
             }
             if !self.regs.proven_addr(a as u32) {
                 // A register nothing wrote has no value to compare.
-                self.skips.note_detail(super::regs::regvalid::REGISTER_UNWRITTEN, a as u32);
+                self.note_unproven_reg_read(a as u32);
                 return Flow::Next;
             }
             let v = self.regs.by_addr(a as u32) as u64;

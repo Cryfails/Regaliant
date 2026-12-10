@@ -58,6 +58,7 @@ pub struct ContextState {
     proof: [u64; CTX_DWORDS / 64],
     /// The registers a new queue's start default stands for (`Proof::ctx_start`).
     start: [u64; CTX_DWORDS / 64],
+    clear_conflicts: [u64; regvalid::CLEAR_CONFLICT_WORDS],
     #[cfg(test)]
     wstat: Vec<u8>,
 }
@@ -73,6 +74,7 @@ impl ContextState {
             words,
             proof,
             start: [0; CTX_DWORDS / 64],
+            clear_conflicts: [0; regvalid::CLEAR_CONFLICT_WORDS],
             #[cfg(test)]
             wstat: {
                 let mut status = vec![0; CTX_DWORDS];
@@ -357,11 +359,18 @@ impl Regs {
         }
     }
 
+    /// The clear-state refusal for an unproven register-form CP read.
+    pub(super) fn clear_conflict_at(&self, r: u32) -> Option<&'static str> {
+        let (space, index) = Self::resolve(r)?;
+        if space == Space::Ctx { self.proof.clear_conflict(index) } else { None }
+    }
+
     pub fn save_context(&self) -> ContextState {
         ContextState {
             words: self.ctx.clone(),
             proof: self.proof.ctx,
             start: self.proof.ctx_start,
+            clear_conflicts: self.proof.ctx_clear_conflicts,
             #[cfg(test)]
             wstat: self.wstat.clone(),
         }
@@ -371,6 +380,7 @@ impl Regs {
         self.ctx = saved.words;
         self.proof.ctx = saved.proof;
         self.proof.ctx_start = saved.start;
+        self.proof.ctx_clear_conflicts = saved.clear_conflicts;
         self.proof.start_live = saved.start.iter().any(|&w| w != 0);
         #[cfg(test)]
         {
@@ -378,8 +388,8 @@ impl Regs {
         }
     }
 
-    /// CLEAR_STATE proves the context words in AMD's GFX10.3 image, except the device's
-    /// tile steering value. The proof of other context words is lost. SH and UCONFIG are untouched.
+    /// CLEAR_STATE proves the device-independent GFX10.3 image words that have no
+    /// conflicting saved evidence. It replaces context proof and leaves SH and UCONFIG alone.
     pub fn clear_context(&mut self) {
         regvalid::console::clear_context(&mut self.ctx, &mut self.proof);
         // Each non-zero value the clear stores is a write like any other: one the disposition table names is counted (`regdisp::fold`).

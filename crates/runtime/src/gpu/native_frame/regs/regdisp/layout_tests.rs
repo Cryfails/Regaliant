@@ -400,8 +400,8 @@ fn the_layout_line_is_a_census_name_of_this_table() {
     assert_eq!(NAME_PREFIX, "register_layout_one_table:");
 }
 
-/// Must change nothing: the clear state's own default values and a seeded file are not writes of the game's stream. A default that sets a gfx10-only bit
-/// (PA_SU_SMALL_PRIM_FILTER_CNTL 0x21, the Agc table's value) is not counted, and neither is a seeded one; the same value written by a SET packet is.
+/// Clear-state proof and a seeded file produce no layout label. A game write of a bit
+/// defined only by GFX10 still counts.
 #[test]
 fn clear_state_defaults_and_the_seed_pass_count_no_layout_label() {
     let a = 0x28830u32;
@@ -411,8 +411,10 @@ fn clear_state_defaults_and_the_seed_pass_count_no_layout_label() {
     let mut r = Regs::new();
     r.ctx[index as usize] = 0x21;
     r.clear_context();
-    assert_eq!(r.get(space, index), 0, "AMD's GFX10.3 clear image writes zero here");
-    assert!(r.proven(space, index));
+    assert_eq!(r.get(space, index), 0x21, "the contradicted image word was not stored");
+    assert!(!r.proven(space, index));
+    assert_eq!(r.by_addr(0x28034), 0x40004000);
+    assert!(r.proven_addr(0x28034));
     assert!(r.pending.is_empty() || lines_of(&mut r).keys().all(|k| !k.starts_with(NAME_PREFIX)));
     let mut seeded = Regs::new();
     seeded.ctx[index as usize] = 0x21;
@@ -445,7 +447,7 @@ fn the_walk_counts_layout_labels_by_every_route_and_keeps_the_values() {
         pkt(op::SET_CONTEXT_REG, &[ctx(0x28644), 1 << 11]), // SPI_PS_INPUT_CNTL_0 bit 11: counted
         pkt(op::SET_CONTEXT_REG, &[ctx(0x28644), 0x3F]),    // shared bits only: not counted
         pkt(op::LOAD_CONTEXT_REG_INDEX, &[table as u32, (table >> 32) as u32, 2]),
-        pkt(op::WRITE_DATA, &[0, 0x286D8, 0, 1 << 6]), // SPI_PS_IN_CONTROL bit 6 by address
+        pkt(op::WRITE_DATA, &[0, 0x286D8 / 4, 0, 1 << 6]), // SPI_PS_IN_CONTROL bit 6 by MMIO index
     ]
     .concat();
     host.put(0x4_0000_0000, &stream);

@@ -158,24 +158,24 @@ fn cp_forms_write_data_to_memory_forms_and_which_of_them_are_labels() {
 }
 
 /// WRITE_DATA to a register (destination 0): one value, several values to consecutive registers, and several values without increment all to the
-/// one register (the last stays, its neighbours do not change); the context, SH and UCONFIG windows by byte address. No label.
+/// one register (the last stays, its neighbours do not change); the context, SH and UCONFIG windows by DWORD index. No label.
 #[test]
 fn cp_forms_write_data_to_a_register_one_value_several_and_no_increment() {
     let windows: [(u32, Space); 3] = [(CTX_BASE, Space::Ctx), (SH_BASE, Space::Sh), (UC_BASE, Space::Uc)];
     for (base, space) in windows {
-        let reg = |index: u32| base + 4 * index;
+        let reg = |index: u32| u64::from(base / 4 + index);
         let r = 5u32;
         // One value.
         let mut one = Rig::new();
-        one.run(&write_data(0, false, reg(r) as u64, &[0xB1]));
+        one.run(&write_data(0, false, reg(r), &[0xB1]));
         assert_eq!([one.reader.reg(space, r - 1), one.reader.reg(space, r), one.reader.reg(space, r + 1)], [0, 0xB1, 0], "{space:?}");
         // Three values with the increment: consecutive registers.
         let mut inc = Rig::new();
-        inc.run(&write_data(0, false, reg(r) as u64, &[0xB1, 0xB2, 0xB3]));
+        inc.run(&write_data(0, false, reg(r), &[0xB1, 0xB2, 0xB3]));
         assert_eq!((r - 1..=r + 3).map(|i| inc.reader.reg(space, i)).collect::<Vec<_>>(), vec![0, 0xB1, 0xB2, 0xB3, 0], "{space:?}");
         // Three values without it: every one goes to the one register, the last stays.
         let mut fixed = Rig::new();
-        fixed.run(&write_data(0, true, reg(r) as u64, &[0xB1, 0xB2, 0xB3]));
+        fixed.run(&write_data(0, true, reg(r), &[0xB1, 0xB2, 0xB3]));
         assert_eq!((r - 1..=r + 3).map(|i| fixed.reader.reg(space, i)).collect::<Vec<_>>(), vec![0, 0xB3, 0, 0, 0], "{space:?}");
         for rig in [&one, &inc, &fixed] {
             assert_eq!((rig.counts().write_data, rig.counts().labels), (1, 0), "{space:?}");

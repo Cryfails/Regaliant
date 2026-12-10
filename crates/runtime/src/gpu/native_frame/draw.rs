@@ -3729,7 +3729,7 @@ impl DrawLane {
         // CB_COLOR_CONTROL.MODE=CB_RESOLVE consumes the two surface views and no geometry.
         if proof.is_resolve() {
             let mut drawn = self.resolve_cb(cx, c.regs)?;
-            if cx.unrun.is_replay() {
+            if cx.unrun.records_uses() {
                 proof.note_defaults(c.regs, &mut drawn.notes);
             }
             return Ok(drawn);
@@ -3939,7 +3939,7 @@ impl DrawLane {
                 Ok(Drawn::default())
             }
             Ok(recorded) => {
-                if cx.unrun.is_replay() {
+                if cx.unrun.records_uses() {
                     proof.note_defaults(regs, &mut notes);
                 }
                 // The census rows of the target state rules (`targetstate`): one relaxed load a draw unless the census tool asked.

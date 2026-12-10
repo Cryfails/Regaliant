@@ -110,7 +110,7 @@ fn cp3resid_nonempty_write_data_keeps_register_and_memory_dispositions() {
     let register = 0x28408;
     rig.reader.regs.unprove_addr(register);
     rig.run(&cat(&[
-        pkt(op::WRITE_DATA, &[0, register, 0, 7]),
+        pkt(op::WRITE_DATA, &[0, register / 4, 0, 7]),
         pkt(op::WRITE_DATA, &[5 << 8, addr as u32 | 1, (addr >> 32) as u32, 8]),
         pkt(op::WRITE_DATA, &[3 << 30 | 5 << 8, addr as u32, (addr >> 32) as u32, 9]),
         pkt(op::WRITE_DATA, &[4 << 8, addr as u32, (addr >> 32) as u32, 10]),

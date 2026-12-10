@@ -678,7 +678,15 @@ impl Rig {
             None => &mut self.holes,
         };
         let io = Io { arena: &self.arena, rec: &mut self.rec, holes };
-        let mut cx = if self.live { Ctx::live(io, &mut self.imgs, &self.store) } else { Ctx::replay(io, &mut self.imgs, &self.store, &mut self.unrun) };
+        let shared = seam::LiveBook::default();
+        let mut delta = Unrun { cmd: at.seq, ..Unrun::default() };
+        let mut cx = if self.live_log.is_some() {
+            Ctx::live_call(io, &mut self.imgs, &self.store, seam::UnrunBook::live_call(&shared, &mut delta))
+        } else if self.live {
+            Ctx::live(io, &mut self.imgs, &self.store)
+        } else {
+            Ctx::replay(io, &mut self.imgs, &self.store, &mut self.unrun)
+        };
         cx.ring = self.ring;
         self.lane.draw(&at, &c, &mut cx)
     }
@@ -3083,7 +3091,7 @@ fn draw_index_2_is_the_offset_draw_over_the_index_base_it_carries() {
 }
 
 #[test]
-fn cp3resid2_successful_live_draw_leaves_the_hole_log_empty() {
+fn cp3resid3_successful_live_draw_leaves_the_hole_log_empty() {
     let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let mut regs = index_regs(0);
     let address = 0x28408;
@@ -3098,7 +3106,6 @@ fn cp3resid2_successful_live_draw_leaves_the_hole_log_empty() {
 
     let mut live = indexed_rig();
     let hole_log = Arc::new(parking_lot::Mutex::new(super::super::live::HoleLog::default()));
-    live.live = true;
     live.live_log = Some(hole_log.clone());
     assert_eq!(live.offset2(&regs, 64, 0, 6), Verdict::Done);
     live.close();
@@ -3235,6 +3242,32 @@ fn cp3resid_cb_resolve_proves_surfaces_with_geometry_and_shaders_unavailable() {
     assert_eq!(count(&events, "color_target"), 2);
     assert_eq!(count(&events, "begin"), 1);
     assert_eq!(count(&events, "draw"), 0);
+
+    // Use an actual queue-start default in the resolve's applied inputs.
+    let address = 0x28758;
+    let start = Regs::fresh();
+    assert!(start.proof.start_test((address - 0x28000) / 4));
+    assert_eq!(regs.by_addr(address), start.by_addr(address));
+    regs.unprove_addr(address);
+    regs.proof.ctx_start = start.proof.ctx_start;
+    regs.proof.start_live = true;
+
+    let mut live = rig();
+    let hole_log = Arc::new(parking_lot::Mutex::new(super::super::live::HoleLog::default()));
+    live.live_log = Some(hole_log.clone());
+    assert_eq!(live.auto(&regs), Verdict::Done);
+    assert_eq!(count(&live.take(), "color_target"), 2);
+    assert!(hole_log.lock().take().is_empty());
+
+    let mut replay = rig();
+    let label = "register_queue_start_default:SX_BLEND_OPT_EPSILON";
+    assert_eq!(replay.auto(&regs), Verdict::Done);
+    assert_eq!(replay.holes.0.iter().filter(|hole| hole.name == label).count(), 1);
+
+    regs.unprove_addr(address);
+    let reason = "register_unwritten:SX_BLEND_OPT_EPSILON";
+    assert_eq!(live.auto(&regs), Verdict::Skip(reason));
+    assert_eq!(hole_log.lock().take().get(reason), Some(&1));
 }
 
 #[test]

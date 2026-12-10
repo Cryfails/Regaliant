@@ -1700,7 +1700,7 @@ fn r12_write_data_selectors_and_hints() {
     }
     // A register inside a window is written.
     let mut rig = Rig::new();
-    rig.run(&pkt(op::WRITE_DATA, &[0, 0xB000 + 4 * 3, 0, 0x55]));
+    rig.run(&pkt(op::WRITE_DATA, &[0, 0xB000 / 4 + 3, 0, 0x55]));
     assert_eq!(rig.reader.reg(Space::Sh, 3), 0x55);
     assert!(rig.reader.skips.is_empty());
 }
@@ -2167,7 +2167,7 @@ fn r13_the_walk_names_the_registers_the_table_names_and_only_those() {
         pkt(op::SET_UCONFIG_REG, &[0x24A, 0]), // GE_INDX_OFFSET: reg_value_unsourced
         pkt(op::SET_SH_REG, &[6, 0x55]),      // SPI_SHADER_PGM_CHKSUM_PS: no effect, nothing
         pkt(op::LOAD_CONTEXT_REG_INDEX, &[lo(table), hi(table), 3]), // 0xDB again, 0x10, and an index past the file
-        pkt(op::WRITE_DATA, &[0, 0xB000, 0, 3]),                     // SH dword 0 by address: reg_unlisted
+        pkt(op::WRITE_DATA, &[0, 0xB000 / 4, 0, 3]),                 // SH dword 0 by MMIO index: reg_unlisted
     ]);
     let at = rig.place(&stream);
     rig.reader.run(at, stream.len() as u32);

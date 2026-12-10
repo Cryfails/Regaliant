@@ -388,8 +388,8 @@ impl Regs {
         }
     }
 
-    /// CLEAR_STATE proves the device-independent GFX10.3 image words that have no
-    /// conflicting saved evidence. It replaces context proof and leaves SH and UCONFIG alone.
+    /// CLEAR_STATE proves the resolved, device-independent context words. It replaces
+    /// context proof and leaves SH and UCONFIG alone.
     pub fn clear_context(&mut self) {
         regvalid::console::clear_context(&mut self.ctx, &mut self.proof);
         // Each non-zero value the clear stores is a write like any other: one the disposition table names is counted (`regdisp::fold`).

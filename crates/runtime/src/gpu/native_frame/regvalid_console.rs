@@ -2,14 +2,15 @@
 //!
 //! Queue creation retains the console defaults, then the GFX10.3 clear image and then
 //! AMD's power-on defaults for context words. Those are queue-start assumptions (G391).
-//! CLEAR_STATE uses Mesa's GFX10.3 clear image as best evidence. PAL's CmdUtil::BuildClearState
-//! encodes the operation, and AMD's Mesa
-//! src/amd/common/ac_shadowed_regs.c says to set the context registers "same as CLEAR_STATE"
-//! in gfx103_emulate_clear_state. The extra tile-steering value is device-specific.
-//! CLEAR_CONFLICTS records the saved evidence that rules out individual Mesa values.
+//! CLEAR_STATE and the private AGC context op apply the configured AGC v13 values for
+//! the disputed words (regvalid_tables.rs). AGC clear and push-clear (libSceAgc.sprx
+//! file 0x4830..0x4b2f) load the prepared context; ResetQueue does so for operation bit
+//! 0 (0x6cfc..0x6e58). The HLE emits both forms in hle/libs/agc_cmd.rs.
+//! The other words retain Mesa's gfx103_emulate_clear_state image. Tile steering
+//! requires the guest's value (Mesa ac_shadowed_regs.c:2864..2869).
 //! ACB_RESET, SH and UCONFIG queue initialization retain their existing console rules.
 
-use super::{CLEAR_103, CLEAR_CONFLICT_WORDS, CLEAR_CONFLICTS, CLEAR_UNPROVEN, CTX_BASE, CTX_DWORDS, CTX_WORDS, Proof, RESET_CTX, SH_DWORDS, SH_WORDS, UC_DWORDS};
+use super::{CLEAR_103, CLEAR_AGC_V13, CLEAR_CONFLICT_WORDS, CLEAR_CONFLICTS, CLEAR_UNPROVEN, CTX_BASE, CTX_DWORDS, CTX_WORDS, Proof, RESET_CTX, SH_DWORDS, SH_WORDS, UC_DWORDS};
 use crate::hle::libs::agc_defaults::{INTERNAL, PUBLIC};
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
@@ -60,7 +61,7 @@ fn has_bit(words: &[u64], i: u16) -> bool {
     words.get(usize::from(i >> 6)).is_some_and(|word| word >> (i & 63) & 1 != 0)
 }
 
-/// The accepted values, proof and nonzero writes of the GFX10.3 clear image.
+/// The accepted values, proof and nonzero writes of the configured context clear.
 pub struct ClearState {
     image: Vec<(u16, u32)>,
     pub words: Vec<(u16, u32)>,
@@ -73,13 +74,15 @@ pub fn clear_state() -> &'static ClearState {
     S.get_or_init(|| {
         let mut proof = [0; CTX_WORDS];
         let mut conflicts = [0; CLEAR_CONFLICT_WORDS];
-        for &(i, _) in &CLEAR_CONFLICTS {
+        for &(i, _) in CLEAR_CONFLICTS {
             bit(&mut conflicts, i);
         }
         let mut image = Vec::new();
         let mut words = Vec::new();
-        for &(i, v) in &CLEAR_103 {
+        for &(i, mesa) in &CLEAR_103 {
             if clear_value_is_device_independent(i) && !has_bit(&conflicts, i) {
+                let v = CLEAR_AGC_V13.binary_search_by_key(&i, |&(index, _)| index)
+                    .map_or(mesa, |entry| CLEAR_AGC_V13[entry].1);
                 bit(&mut proof, i);
                 image.push((i, v));
                 if v != 0 {
@@ -91,7 +94,7 @@ pub fn clear_state() -> &'static ClearState {
     })
 }
 
-/// Reapply the published image to the context file. Any other context word loses its
+/// Reapply the resolved image to the context file. Any other context word loses its
 /// proof even if it was known before the packet. Its stored bits are no longer a value.
 pub fn clear_context(ctx: &mut [u32], proof: &mut Proof) {
     let s = clear_state();

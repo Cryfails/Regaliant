@@ -409,10 +409,10 @@ fn clear_state_defaults_and_the_seed_pass_count_no_layout_label() {
     let e = entry_at(a).unwrap();
     assert_ne!(e.flags(0x21), 0, "bit 5 SRBSL_ENABLE is gfx10 only");
     let mut r = Regs::new();
-    r.ctx[index as usize] = 0x21;
+    r.ctx[index as usize] = 0;
     r.clear_context();
-    assert_eq!(r.get(space, index), 0x21, "the contradicted image word was not stored");
-    assert!(!r.proven(space, index));
+    assert_eq!(r.get(space, index), 0x21);
+    assert!(r.proven(space, index));
     assert_eq!(r.by_addr(0x28034), 0x40004000);
     assert!(r.proven_addr(0x28034));
     assert!(r.pending.is_empty() || lines_of(&mut r).keys().all(|k| !k.starts_with(NAME_PREFIX)));

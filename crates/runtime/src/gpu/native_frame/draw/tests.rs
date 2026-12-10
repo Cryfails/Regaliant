@@ -3091,6 +3091,37 @@ fn draw_index_2_is_the_offset_draw_over_the_index_base_it_carries() {
 }
 
 #[test]
+fn cp3resid4_draw_with_cleared_color_control_matches_the_programmed_draw() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let programmed = index_regs(0);
+    let mut cleared = programmed.clone();
+    let color_control = 0x28808;
+    let color_index = (color_control - 0x28000) / 4;
+    cleared.clear_context();
+    // Replay the fixture's explicit state, leaving CB_COLOR_CONTROL at its AGC clear value.
+    for (i, &v) in programmed.ctx.iter().enumerate() {
+        if i as u32 != color_index {
+            cleared.set(Space::Ctx, i as u32, v);
+        }
+    }
+    assert_eq!(cleared.ctx, programmed.ctx);
+    assert!(cleared.proven_addr(color_control));
+
+    let mut ordinary = indexed_rig();
+    assert_eq!(ordinary.offset2(&programmed, 64, 0, 6), Verdict::Done);
+    ordinary.close();
+    let log = ordinary.take();
+    assert_eq!(count(&log, "draw_indexed"), 1);
+    let mut resolved = indexed_rig();
+    assert_eq!(resolved.offset2(&cleared, 64, 0, 6), Verdict::Done);
+    resolved.close();
+    assert_eq!(resolved.take(), log);
+
+    cleared.unprove_addr(color_control);
+    assert_eq!(resolved.offset2(&cleared, 64, 0, 6), Verdict::Skip("register_unwritten:CB_COLOR_CONTROL"));
+}
+
+#[test]
 fn cp3resid3_successful_live_draw_leaves_the_hole_log_empty() {
     let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let mut regs = index_regs(0);

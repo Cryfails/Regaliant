@@ -16,7 +16,7 @@ mod dma_stream;
 mod dma_stream_tests;
 
 use super::reader::{Flow, Reader};
-use super::regs::{CTX_BASE, Regs, SH_BASE, SH_DWORDS, UC_BASE, UC_DWORDS};
+use super::regs::{CTX_BASE, Regs};
 use super::submit::{Effect, Stop, WaitEnd, WaitReq};
 use super::name;
 use super::savefmt::DataBase;
@@ -955,38 +955,38 @@ impl Reader {
                     self.host.note_cpu_write(a, if no_incr { 4 } else { 4 * count });
                 }
             }
-            0 => {
-                // PAL BuildWriteDataInternal uses the 18-bit dst_mmreg_addr for ME/MEC;
-                // PFP defines the same field. AMD gfx_v10_0_write_data_to_reg puts the
-                // DWORD register offset (SOC15_REG_OFFSET) there, with ordinal4 zero.
-                // ADDR_INCR steps to the next DWORD register (+1 in this field), or holds
-                // the address. AGC write_data forwards the field and bit unchanged.
-                if a > u64::from(REG_FIELD_MASK) {
-                    self.skips.note_detail(name::REG_BEYOND_FILE, 2);
-                    return;
-                }
-                let first = a as u32;
-                // The former context/UCONFIG byte aliases have no packet encoding.
-                // An overlapping SH byte address is a valid context DWORD index here.
-                if first >= CTX_BASE && reg_in_windows(first) {
-                    self.skips.note(name::WRITE_DATA_REGISTER_ADDRESS_FORM_UNPROVEN);
-                    return;
-                }
-                let stride = u32::from(!no_incr);
-                let last = first + stride * (count as u32 - 1);
-                // SH is one window and context/UCONFIG are adjacent. Validate the entire
-                // run before any register, proof bit or disposition counter changes.
-                let in_sh = first >= SH_BASE / 4 && last < SH_BASE / 4 + SH_DWORDS as u32;
-                let in_ctx_or_uc = first >= CTX_BASE / 4 && last < UC_BASE / 4 + UC_DWORDS as u32;
-                if !(in_sh || in_ctx_or_uc) {
-                    self.skips.note_detail(name::REG_BEYOND_FILE, 2);
-                    return;
-                }
-                for i in 0..count {
-                    self.regs.write_by_addr(4 * (first + stride * i as u32), p(3 + i));
-                }
-            }
+            0 => self.write_data_register(a, count, no_incr, p),
             other => self.skips.note_detail(name::WRITE_DATA_DST_UNSUPPORTED, other),
+        }
+    }
+
+    fn write_data_register(&mut self, a: u64, count: u64, no_incr: bool, p: &dyn Fn(u64) -> u32) {
+        // PAL PM4_ME_WRITE_DATA and PM4_PFP_WRITE_DATA: ordinal3 holds the 18-bit
+        // dst_mmreg_addr. AMD gfx_v10_0_write_data_to_reg emits a DWORD index and a zero
+        // ordinal4. BuildWriteDataInternal encodes the start and ordinal2.addr_incr,
+        // but gives no stride for multiword MMIO writes with increment enabled.
+        if a > u64::from(REG_FIELD_MASK) {
+            self.skips.note_detail(name::REG_BEYOND_FILE, 2);
+            return;
+        }
+        let first = a as u32;
+        // The former context/UCONFIG byte aliases have no packet encoding.
+        // An overlapping SH byte address is a valid context DWORD index here.
+        if first >= CTX_BASE && reg_in_windows(first) {
+            self.skips.note(name::WRITE_DATA_REGISTER_ADDRESS_FORM_UNPROVEN);
+            return;
+        }
+        let address = 4 * first;
+        if !reg_in_windows(address) {
+            self.skips.note_detail(name::REG_BEYOND_FILE, 2);
+            return;
+        }
+        if !no_incr && count > 1 {
+            self.skips.note(name::WRITE_DATA_REGISTER_INCREMENT_STRIDE_UNPROVEN);
+            return;
+        }
+        for i in 0..count {
+            self.regs.write_by_addr(address, p(3 + i));
         }
     }
 

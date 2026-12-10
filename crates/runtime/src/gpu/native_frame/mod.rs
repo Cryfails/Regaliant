@@ -566,6 +566,7 @@ pub mod name {
     pub const WRITE_DATA_ADDRESS_RESERVED_BITS: &str = "write_data_address_reserved_bits";
     /// A register WRITE_DATA in the former context/UCONFIG byte-address form has no sourced encoding.
     pub const WRITE_DATA_REGISTER_ADDRESS_FORM_UNPROVEN: &str = "write_data_register_address_form_unproven";
+    pub const WRITE_DATA_REGISTER_INCREMENT_STRIDE_UNPROVEN: &str = "write_data_register_increment_stride_unproven";
     /// A COPY_DATA memory address word (source for src_sel 1 or 2, destination for dst_sel 1, 2 or 5) with a reserved low bit set (PAL `PM4_ME_COPY_DATA`:
     /// `src_32b_addr_lo` / `dst_32b_addr_lo` reserve bits 1:0, `src_64b_addr_lo` / `dst_64b_addr_lo` bits 2:0; count_sel 32 or 64 bits picks the form): not carried out.
     pub const COPY_DATA_ADDRESS_RESERVED_BITS: &str = "copy_data_address_reserved_bits";

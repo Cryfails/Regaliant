@@ -115,7 +115,10 @@ pub mod acbreset;
 const CTX_WORDS: usize = CTX_DWORDS / 64;
 const SH_WORDS: usize = SH_DWORDS / 64;
 const UC_WORDS: usize = UC_DWORDS / 64;
-pub(super) const CLEAR_CONFLICT_WORDS: usize = CLEAR_CONFLICTS[CLEAR_CONFLICTS.len() - 1].0 as usize / 64 + 1;
+pub(super) const CLEAR_CONFLICT_WORDS: usize = match CLEAR_CONFLICTS.last() {
+    Some(&(index, _)) => index as usize / 64 + 1,
+    None => 0,
+};
 
 /// The proof bits of the three register files (3,200 bytes).
 #[derive(Clone, PartialEq, Eq)]

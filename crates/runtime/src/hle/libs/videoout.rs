@@ -857,10 +857,6 @@ fn maybe_screenshot(b: &DisplayBuffer, flip: u64) {
     }
 }
 
-/// Tests that set the one global port take this lock for their whole run, so two of them never share it.
-#[cfg(test)]
-static PORT_TEST: Mutex<()> = Mutex::new(());
-
 #[cfg(test)]
 mod receipt_tests {
     use super::*;
@@ -927,9 +923,10 @@ mod busy_tests {
             }
         }
         let _serial = PORT_TEST.lock();
+        let _serial_unit = super::tests::PORT_LOCK.lock();
         let _reset = ResetPort;
         let busy_of = |h: i32| -> Vec<i32> { (0..16).filter(|&i| buffer_busy(h, i)).collect() };
-        let flip = |index: i32, ready: bool, ticket: u64| Flip { index, arg: 0, submit_tsc: 0, ready, ticket };
+        let flip = |index: i32, ready: bool, ticket: u64| Flip { index, arg: 0, submit_tsc: 0, ready, ticket, cpu: false };
 
         // No port open: nothing is busy.
         *PORT.lock() = None;

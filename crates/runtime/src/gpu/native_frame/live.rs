@@ -127,6 +127,9 @@ struct CpWord {
 pub struct Mem {
     seq: u64,
     gpu: Vec<GpuWrite>,
+    /// The writes that name no range (`note_gpu_arena`): each covers the whole arena, one entry for each (queue, batch). Kept apart so a
+    /// repeat in a batch is found without a scan of `gpu`; every query below sees both tables.
+    wide: Vec<GpuWrite>,
     cp: BTreeMap<u64, CpWord>,
 }
 
@@ -146,6 +149,25 @@ impl Mem {
         self.gpu.push(GpuWrite { start, end, slot, value, seq: self.seq });
     }
 
+    /// Recorded GPU work (queue `slot`, batch `value`) may write any word of the arena (a store through an address no range names,
+    /// `Recorder::write_unbounded` with `follow`). Vulkan, "Host Access" (`vkMapMemory`, `VK_MEMORY_PROPERTY_HOST_COHERENT_BIT`): the host
+    /// sees a device write only after the work that made it has completed (the fence or timeline value), and the write names no range, so
+    /// every word is pending until the batch's value passes: a read of any word is refused (`apply`), a hook waits for the batch (`writers`).
+    /// One entry for each (queue, batch): a repeat in the batch only moves its stamp (a CP word noted after it still answers its own word).
+    pub fn note_gpu_arena(&mut self, slot: usize, value: u64) {
+        self.seq += 1;
+        if let Some(w) = self.wide.iter_mut().find(|w| w.slot == slot && w.value == value) {
+            w.seq = self.seq;
+            return;
+        }
+        self.wide.push(GpuWrite { start: 0, end: u64::MAX, slot, value, seq: self.seq });
+    }
+
+    /// Every pending GPU write, ranged and arena-wide.
+    fn writes(&self) -> impl Iterator<Item = &GpuWrite> {
+        self.gpu.iter().chain(self.wide.iter())
+    }
+
     /// CP words (address, value) that reach memory when batch `batch` of queue `slot` is done, in program order.
     pub fn note_cp(&mut self, words: &[(u64, u32)], slot: usize, batch: u64) {
         for &(addr, value) in words {
@@ -159,19 +181,22 @@ impl Mem {
         if !self.gpu.is_empty() {
             self.gpu.retain(|w| done(w.slot) < w.value);
         }
+        if !self.wide.is_empty() {
+            self.wide.retain(|w| done(w.slot) < w.value);
+        }
         if !self.cp.is_empty() {
             self.cp.retain(|_, w| done(w.slot) < w.batch);
         }
     }
 
     pub fn gpu_overlaps(&self, start: u64, end: u64) -> bool {
-        self.gpu.iter().any(|w| w.start < end && start < w.end)
+        self.writes().any(|w| w.start < end && start < w.end)
     }
 
     /// The newest pending write of each queue that meets [start, end): (slot, batch value).
     pub fn writers(&self, start: u64, end: u64) -> Vec<(usize, u64)> {
         let mut out: Vec<(usize, u64)> = Vec::new();
-        for w in self.gpu.iter().filter(|w| w.start < end && start < w.end) {
+        for w in self.writes().filter(|w| w.start < end && start < w.end) {
             match out.iter_mut().find(|(s, _)| *s == w.slot) {
                 Some(e) => e.1 = e.1.max(w.value),
                 None => out.push((w.slot, w.value)),
@@ -181,14 +206,14 @@ impl Mem {
     }
 
     pub fn pending(&self) -> (usize, usize) {
-        (self.gpu.len(), self.cp.len())
+        (self.gpu.len() + self.wide.len(), self.cp.len())
     }
 
     /// `out` holds the game's bytes of `r`: puts the unpublished CP words over them, and refuses (`desc_block_gpu_written`)
     /// a dword a pending GPU write covers that no newer CP word answers.
     pub fn apply(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
         let (s, e) = (r.base, r.base.saturating_add(r.len));
-        let gw: Vec<&GpuWrite> = self.gpu.iter().filter(|w| w.start < e && s < w.end).collect();
+        let gw: Vec<&GpuWrite> = self.writes().filter(|w| w.start < e && s < w.end).collect();
         let gseq = |a: u64| gw.iter().filter(|w| w.start < a + 4 && a < w.end).map(|w| w.seq).max();
         let put = |a: u64, c: &CpWord, out: &mut [u8]| {
             for (k, b) in c.value.to_le_bytes().into_iter().enumerate() {
@@ -390,6 +415,17 @@ impl LiveArena {
             crate::heapprobe::gpu_write(r.base, r.base.saturating_add(r.len), slot, kind, value);
             self.mem.lock().note_gpu(r, slot, value);
             self.note_native(r.base, r.base.saturating_add(r.len));
+        }
+    }
+
+    /// Recorded work (queue `slot`, batch `value`) may write any word of the arena (`Mem::note_gpu_arena`). Cost: one lock of the write
+    /// table and a scan of its arena-wide entries (one for each open batch of each queue). Counted for the watched range's verdict (a
+    /// cached `NoWriter` no longer holds), but not kept for the word book: a write that names no range proves no unrun note's word
+    /// replaced, so no note is cut by it.
+    pub fn note_gpu_arena(&self, slot: usize, value: u64) {
+        self.mem.lock().note_gpu_arena(slot, value);
+        if self.watched.len.load(Ordering::Relaxed) != 0 {
+            self.watched.seq.fetch_add(2, Ordering::AcqRel);
         }
     }
 
@@ -1006,15 +1042,23 @@ impl Recorder for SpineRecorder {
     /// A write through a descriptor a shader wrote: the command may have written any image, so a later command of another queue
     /// through such a descriptor waits for this batch; and any buffer, so the epoch moves (resolves batched across commands stop at
     /// it) and this queue's next use of anything (a buffer's or an image's, or a command through such a descriptor) starts with a
-    /// global barrier (`Unbounded::write_unbounded`: the replay recorder's rule). The arena's pending GPU writes for the words the
-    /// store may have changed are not part of this (a CPU read of them is refused by the arena's own book).
-    fn write_unbounded(&mut self, _follow: bool) {
+    /// global barrier (`Unbounded::write_unbounded`: the replay recorder's rule). `follow` (the replay recorder's `all_written`): the CPU
+    /// view of every arena word is stale until this batch completes, so the arena's write table gets one arena-wide entry
+    /// (`LiveArena::note_gpu_arena`): a CPU read of any word is refused and a hook waits for the batch. Without `follow` (an unknown
+    /// writer on the unrun book taints the later reads instead) nothing is booked: the replay's other set, the bytes the device holds that
+    /// differ from the save's (`dirty`), has no live counterpart, the windows are the game's own memory in place.
+    /// Cost: with `follow` one write-table lock and a scan of the arena-wide entries; without it nothing more than before.
+    fn write_unbounded(&mut self, follow: bool) {
         if self.begin().is_none() {
             return;
         }
-        self.arena.life().note_unbounded_write(self.slot, self.spine.open_value(self.slot));
+        let value = self.spine.open_value(self.slot);
+        self.arena.life().note_unbounded_write(self.slot, value);
         self.hazards.note_image(Use::Write);
         self.unb.write_unbounded();
+        if follow {
+            self.arena.note_gpu_arena(self.slot, value);
+        }
     }
 
     /// A command just recorded read memory by an address a resolver kernel found, and no range names it: the next writing use of a
@@ -4722,6 +4766,115 @@ mod tests {
             cached.as_nanos() as f64 / n as f64,
             with_notes.as_nanos() as f64 / n as f64
         );
+    }
+
+    // ---- L2: a write through an address no range names books the whole arena (`Recorder::write_unbounded`'s `follow`) ----
+
+    /// Vulkan, "Host Access": the host sees a device write only once the work has completed. Every word of the arena is pending after a
+    /// write that names no range, and only until the batch's value passes. Covers the table itself (the arena-wide entry's every query).
+    #[test]
+    fn live_unbounded_arena_mem_entry_covers_every_word_until_its_batch_is_done() {
+        let mut m = Mem::default();
+        m.note_gpu_arena(0, 4);
+        for r in [GuestRange { base: 0, len: 4 }, GuestRange { base: 0x1000, len: 16 }, GuestRange { base: 0x7fff_ffff_f000, len: 8 }] {
+            assert!(m.gpu_overlaps(r.base, r.base + r.len), "{r:?}");
+            assert_eq!(m.writers(r.base, r.base + r.len), vec![(0, 4)]);
+            assert_eq!(m.apply(r, &mut [0u8; 16][..r.len as usize]), Err(name::DESC_BLOCK_GPU_WRITTEN), "{r:?}");
+        }
+        // One entry for each (queue, batch): a repeat moves the stamp only; another batch or queue is another entry.
+        m.note_gpu_arena(0, 4);
+        assert_eq!(m.pending(), (1, 0));
+        m.note_gpu_arena(0, 5);
+        m.note_gpu_arena(1, 4);
+        assert_eq!(m.pending(), (3, 0));
+        let mut w = m.writers(0x5000, 0x5004);
+        w.sort();
+        assert_eq!(w, vec![(0, 5), (1, 4)], "the newest batch of each queue");
+        // A CP word noted after the write answers its own word; the rest of the arena stays refused. One noted before does not.
+        let mut m = Mem::default();
+        m.note_cp(&[(0x1000, 9)], 0, 4);
+        m.note_gpu_arena(0, 4);
+        m.note_cp(&[(0x1004, 7)], 0, 4);
+        let r = GuestRange { base: 0x1000, len: 8 };
+        assert_eq!(m.apply(r, &mut [0u8; 8]), Err(name::DESC_BLOCK_GPU_WRITTEN), "the older word does not answer");
+        assert_eq!(m.apply(GuestRange { base: 0x1004, len: 4 }, &mut [0u8; 4]), Ok(()), "the newer word does");
+        // Finished batches are dropped, each queue by its own count.
+        let mut m = Mem::default();
+        m.note_gpu_arena(0, 4);
+        m.note_gpu_arena(1, 9);
+        m.prune(&|s| if s == 0 { 4 } else { 8 });
+        assert_eq!(m.writers(0x10, 0x20), vec![(1, 9)]);
+        m.prune(&|_| 9);
+        assert_eq!(m.pending(), (0, 0));
+        assert_eq!(m.apply(GuestRange { base: 0x10, len: 4 }, &mut [0u8; 4]), Ok(()));
+    }
+
+    /// With `follow`: after the recorder's write_unbounded a CPU read of any arena word waits for the batch (the arena refuses it, a hook
+    /// waits, `gpu_written` says the word is the device's) and not after it.
+    #[test]
+    fn live_unbounded_arena_follow_makes_every_cpu_read_wait_for_the_batch() {
+        let r = Rig::new(true);
+        let hooks = Hooks::new(r.spine.clone(), r.arena.clone());
+        let (near, far) = (BASE + 0x1000, BASE + 0x40_0000);
+        let mut out = [0u8; 4];
+        assert_eq!(r.arena.read(GuestRange { base: far, len: 4 }, &mut out), Ok(()));
+        assert_eq!(hooks.wait_for_writers(far, 4), Wait::NoWriter);
+        let value = r.spine.open_value(r.slot);
+        r.queue.rec.lock().write_unbounded(true);
+        assert_eq!(r.arena.pending().0, 1);
+        for a in [near, far, BASE] {
+            assert_eq!(r.arena.read(GuestRange { base: a, len: 4 }, &mut out), Err(name::DESC_BLOCK_GPU_WRITTEN), "{a:#x}");
+            assert!(r.arena.gpu_written(GuestRange { base: a, len: 4 }));
+            assert_eq!(r.arena.writers(GuestRange { base: a, len: 4 }), vec![(r.slot, value)]);
+        }
+        // The hook waits for the batch: nobody completes it here, so it gives up by name; a cached verdict made before does not answer.
+        assert_eq!(hooks.wait_for_writers_cached(far, 4), Wait::TimedOut);
+        // A second write in the batch is the same entry.
+        r.queue.rec.lock().write_unbounded(true);
+        assert_eq!(r.arena.pending().0, 1);
+        // The device completes the batch: every word reads again.
+        let _pump = Pump::start(&r.fake, &r.spine);
+        r.spine.end_submission(r.slot, 1, true).unwrap();
+        assert_eq!(hooks.wait_for_writers(far, 4), Wait::Done);
+        assert_eq!(r.arena.read(GuestRange { base: near, len: 4 }, &mut out), Ok(()));
+        assert!(!r.arena.gpu_written(GuestRange { base: far, len: 4 }));
+        assert_eq!(r.arena.pending(), (0, 0));
+    }
+
+    /// Without `follow` (`--run-all`: the unrun book's unknown writer taints the later reads): the arena is not CPU-stale, as before; the
+    /// epoch and the global barrier of the write are still owed.
+    #[test]
+    fn live_unbounded_arena_without_follow_books_nothing_and_still_owes_the_barrier() {
+        let r = Rig::new(true);
+        let mut rec = r.queue.rec.lock();
+        let e = rec.write_epoch();
+        rec.write_unbounded(false);
+        assert_eq!(r.arena.pending(), (0, 0));
+        let mut out = [0u8; 4];
+        assert_eq!(r.arena.read(GuestRange { base: BASE + 0x1000, len: 4 }, &mut out), Ok(()));
+        assert!(r.arena.writers(GuestRange { base: BASE + 0x1000, len: 4 }).is_empty());
+        assert!(!r.arena.gpu_written(GuestRange { base: BASE + 0x1000, len: 4 }));
+        assert_eq!(rec.write_epoch(), e + 1, "the epoch moved, as lrlvrec made it");
+        assert!(rec.would_barrier(r.buf(BASE + 0x1000, 0x40), Use::Read), "the global barrier is still owed");
+    }
+
+    /// Must change nothing: a write that names its range books only that range, as before; and a recorder with nothing written
+    /// leaves the table empty.
+    #[test]
+    fn live_unbounded_arena_a_bounded_write_books_only_its_range() {
+        let r = Rig::new(true);
+        let a = BASE + 0x1000;
+        assert_eq!(r.arena.pending(), (0, 0));
+        r.queue.rec.lock().buffer_use(r.buf(a, 0x80), Use::Write);
+        assert_eq!(r.arena.pending(), (1, 0));
+        let mut out = [0u8; 4];
+        assert_eq!(r.arena.read(GuestRange { base: a + 0x40, len: 4 }, &mut out), Err(name::DESC_BLOCK_GPU_WRITTEN));
+        assert_eq!(r.arena.read(GuestRange { base: a + 0x1000, len: 4 }, &mut out), Ok(()));
+        assert!(r.arena.writers(GuestRange { base: a + 0x1000, len: 4 }).is_empty());
+        assert!(!r.arena.gpu_written(GuestRange { base: a + 0x80, len: 4 }));
+        // A read, which writes nothing, books nothing.
+        r.queue.rec.lock().buffer_use(r.buf(a + 0x2000, 0x80), Use::Read);
+        assert_eq!(r.arena.pending(), (1, 0));
     }
 
     // ---- L3: images across two queues ----

@@ -50,6 +50,7 @@ pub mod issue;
 pub mod live;
 pub mod live_draw;
 pub mod live_ring;
+pub mod lodfeed;
 pub(crate) mod livepresent;
 pub(crate) mod lr;
 pub(crate) mod importrule;
@@ -950,6 +951,10 @@ mod source_wall;
 mod fmtbuf_device_tests;
 #[cfg(test)]
 mod cp4refuse_tests;
+#[cfg(test)]
+mod live_host_tests;
+#[cfg(test)]
+mod args_zero_record_tests;
 #[cfg(test)]
 mod live_window_tests;
 #[cfg(test)]

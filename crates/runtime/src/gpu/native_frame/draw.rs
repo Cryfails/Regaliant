@@ -50,7 +50,7 @@ use super::coverproof::{self, StageCover};
 use super::compute::{LOOP_WATCHDOG_STOPPED, LOOP_WATCHDOG_UNREAD, WATCHDOG_SLOT_BYTES, WATCHDOG_SLOTS};
 use super::forms::{self, FormKey, FormRequest};
 use super::issue::taint;
-use super::issue::seam::{Area, BufRef, Ctx, DrawConsumer, GfxStage, GraphicsKey, GraphicsProgram, Hole, ImageUses, Surface, Use, hole};
+use super::issue::seam::{Area, BufRef, Ctx, DrawConsumer, GfxStage, GraphicsKey, GraphicsProgram, Hole, ImageUses, RefillUse, Surface, Use, hole};
 use super::reader::CommandCtx;
 use super::regs::{Regs, Space};
 use super::resolve::{self, GpuRes, Job};
@@ -392,6 +392,13 @@ pub struct StageIo {
     /// What the stage's draw coverage proof made (`coverproof`), once per program by its code hash: the vertex stage's position, the
     /// pixel stage's no-kill proof. A stage known only by its analysis has none (`cover_stage_deferred`).
     pub cover: StageCover,
+    /// The stage's translation carries the LOD feedback (`Spec::lod_stats`, `lodfeed`): a draw writes the feedback buffer's address into its
+    /// SGPR data, each counted image's info word and the LOD values of the samplers a bias or explicit-LOD sample reads.
+    pub lod_on: bool,
+    /// What the stage's sampling instructions do with each plan resource (`lodfeed::forms_by_resource`; empty: it has no image).
+    pub lod_forms: std::sync::Arc<[super::lodfeed::ResForm]>,
+    /// Dword offset of the image tables' LOD information (`rdna::translate::lod_info_offset`).
+    pub lod_info_at: usize,
 }
 
 /// What the stage's fetches of each of its image resources depend on (`StageIo::fetch`): from the stage's own code, made on the first
@@ -499,6 +506,9 @@ impl StageIo {
             form: None,
             fmt: Default::default(),
             cover: StageCover::Deferred,
+            lod_on: false,
+            lod_forms: std::sync::Arc::from([]),
+            lod_info_at: tr::lod_info_offset(plan) as usize,
         }
     }
 
@@ -588,6 +598,13 @@ impl StageIo {
             form: None,
             fmt: tr.format_plan(insts),
             cover: StageCover::Deferred,
+            lod_on: tr.spec.lod_stats,
+            lod_forms: if tr.plan.resources.iter().any(|r| matches!(r.kind, rdna::analysis::ResKind::Image | rdna::analysis::ResKind::ImageTable)) {
+                std::sync::Arc::from(super::lodfeed::forms_by_resource(insts, &tr.plan, tr.spec.stage))
+            } else {
+                std::sync::Arc::from([])
+            },
+            lod_info_at: tr::lod_info_offset(&tr.plan) as usize,
         }
     }
 }
@@ -2478,6 +2495,9 @@ struct Group {
     index: Option<(vk::Buffer, u64, vk::IndexType)>,
     /// The attachment-to-Location map last recorded in this instance (None: the identity one a rendering begins with).
     locations: Option<Vec<u32>>,
+    /// The image uses (textures, storage views, targets) the group's resolve asked the image store to serve: a draw that would join the
+    /// group asks the store whether a write since left one of them owed (`ImageStore::refill_owed`).
+    refill: Vec<RefillUse>,
 }
 
 /// The draw consumer.
@@ -2504,6 +2524,8 @@ pub struct DrawLane {
     vin: Option<(vk::CommandBuffer, super::vtxin::VertexInput)>,
     /// `--run-all`: the stand-ins this draw took (`instance_slot_from_packet`, `stage_stand_ins`); they taint it when it is recorded.
     stood: Vec<taint::StandIn>,
+    /// This frame's draws that did not join the open group only because a use of it owed a refill (the group ended before the copy).
+    refill_breaks: u64,
 }
 
 /// The loop watchdog's slots of the frame: the buffer is zeroed once, at the first draw that needs one, and each
@@ -3071,7 +3093,7 @@ fn indirect_slot(pair: &StagePair, start_loc: u32) -> Result<bool, &'static str>
 
 impl DrawLane {
     pub fn new(dev: Box<dyn DrawDevice>, stages: Box<dyn Stages>) -> DrawLane {
-        DrawLane { dev, stages, group: None, last: None, #[cfg(feature = "loop-watchdog")] wd: WatchdogBook::default(), stored: Vec::new(), named: BTreeSet::new(), wrote: reads::Wrote::default(), bindless_in: None, at_rec: None, vin: None, stood: Vec::new() }
+        DrawLane { dev, stages, group: None, last: None, #[cfg(feature = "loop-watchdog")] wd: WatchdogBook::default(), stored: Vec::new(), named: BTreeSet::new(), wrote: reads::Wrote::default(), bindless_in: None, at_rec: None, vin: None, stood: Vec::new(), refill_breaks: 0 }
     }
 
     /// The real lane: the process's Vulkan device and the native stage decode, which finds the shader objects of its stages through
@@ -3149,6 +3171,11 @@ impl DrawLane {
     /// Whether a draw group is open (a rendering instance, when it has begun one): it draws into its surfaces after the call that began it.
     pub fn is_open(&self) -> bool {
         self.group.is_some()
+    }
+
+    /// The draws of this frame that ended the open group because a use of it owed a refill (the cost line of `images/refill.rs`).
+    pub fn refill_breaks(&self) -> u64 {
+        self.refill_breaks
     }
 
     /// Ends the rendering instance of the open group and keeps the group (its targets and declared uses): `open_group` begins
@@ -3974,7 +4001,7 @@ impl DrawLane {
             let stamp = resolve::Stamp { recording: cx.io.rec.recording(), start: epoch0, now: cx.io.rec.write_epoch() };
             self.dev.resolve_joins(cb, stamp, job_count, cx.ring, runs, cx.unrun.records_uses())
         });
-        let same = self.group.as_ref().is_some_and(|g| {
+        let joins = self.group.as_ref().is_some_and(|g| {
             (job_count == 0 || joinable) && g.rendering && g.cb == cb && g.rec == rec0 && self.dev.rendering_open(cb)
                 && !(image_jobs && cx.io.rec.would_sync_unbounded_images(storage_jobs))
                 && g.targets == *tgt
@@ -3987,6 +4014,13 @@ impl DrawLane {
                 && !needs.iter().any(|n| matches!(n, UseKey::Texture(t) if g.copied.contains(t)))
                 && uses.iter().all(|(k, b, u)| g.declared.contains(k) || !cx.io.rec.would_barrier(*b, *u))
         });
+        // A write since the group began (a buffer write over the memory of an image it holds) left a cell of one of its views owed a
+        // refill. A copy cannot be recorded inside a rendering instance (Vulkan, vkCmdCopyBufferToImage: "This command must only be
+        // called outside of a render pass instance"), so a draw that would join ends the group; the next one resolves its resources
+        // again and serves the cell before it begins (`begin_group`). One emptiness test per joining draw while nothing is marked.
+        let owed = joins && self.group.as_ref().is_some_and(|g| cx.images.refill_owed(&g.refill));
+        self.refill_breaks += u64::from(owed);
+        let same = joins && !owed;
         if same {
             if let Some(g) = self.group.as_mut() {
                 for (k, b, u) in &uses {
@@ -4100,6 +4134,8 @@ impl DrawLane {
                 }
                 data[at] = pair.presence;
             }
+            // The LOD feedback of a stage translated with it (`lodfeed`): the buffer's address and the samplers' LOD values; what the images bound below add.
+            let lod_stage = put_lod_stage(io, if si == 0 { tr::Stage::Vertex } else { tr::Stage::Fragment }, program.bindless, &mut data);
             // A stage that reads its buffers by address has the zero page's address in the address block's header.
             if io.addressing.on {
                 let z = self.dev.zero_page()?;
@@ -4246,6 +4282,7 @@ impl DrawLane {
                     Item::Image { binding, res } => {
                         let t = io.texture(res)?;
                         put_image_class(io, res, &t, &mut data)?;
+                        put_lod_info(io, res, &t, io.res_info + tr::RES_INFO_DWORDS as usize * res, &mut data, lod_stage)?;
                         let array = io.image_uses_of(res).array_form;
                         let (_, s) = group.textures.iter().find(|(k, _)| *k == (t, array)).ok_or(refusal::BINDING_MISMATCH)?;
                         // A plane of a depth or stencil image is in DEPTH_STENCIL_READ_ONLY_OPTIMAL when read (`barrier.rs`
@@ -4324,11 +4361,17 @@ impl DrawLane {
                         let mut failed: Vec<(u32, String, u64)> = Vec::new();
                         let mut known = Vec::new();
                         let array = io.image_uses_of(res).array_form;
+                        let lod_at = io.lod_info_at + tr::IMAGE_TABLE_LEN as usize * io.resources[..res].iter().filter(|r| matches!(r, Resolved::ImageTable(_))).count();
+                        // (An entry past the table's first 64 has no info word of its own: a counted one is named.)
+                        if entries.iter().skip(tr::IMAGE_TABLE_LEN as usize).flatten().any(|t| (t.raw[5] >> 25) & 1 != 0) {
+                            super::lodfeed::taint(super::lodfeed::name::TABLE_OVERFLOW);
+                        }
                         for (k, entry) in entries.iter().enumerate().take(tr::IMAGE_TABLE_LEN as usize) {
                             let Some(t) = entry else {
                                 failed.push((k as u32, "unusable_in_prepare".to_string(), 0));
                                 continue;
                             };
+                            put_lod_info(io, res, &t.raw, lod_at + k, &mut data, lod_stage)?;
                             if let Some(name) = table_entry_unproven(&cx.unrun, &*cx.images, &t.raw, io.image_uses_of(res).reach) {
                                 failed.push((k as u32, name.to_string(), t.base));
                             } else if let Some((_, s)) = group.textures.iter().find(|(k, _)| *k == (t.raw, array)) {
@@ -4814,6 +4857,8 @@ impl DrawLane {
         pair: &StagePair, v_items: &[Item], p_items: &[Item], no_jobs: bool, open: bool, bindless: bool,
     ) -> Result<vk::CommandBuffer, &'static str> {
         let (cb, rec0) = seen;
+        // The image uses this resolve asks for are kept with the group (`Group::refill`).
+        cx.images.refill_watch_begin();
         let mut colors: Vec<Option<Surface>> = Vec::new();
         for slot in 0..tgt.color_count() {
             colors.push(match tgt.colors[slot] {
@@ -4826,7 +4871,7 @@ impl DrawLane {
             None => None,
         };
         let mut grown = cx.images.grown();
-        let mut g = Group { cb, rec: rec0, rendering: false, targets: *tgt, colors, depth, textures: Vec::new(), depth_read: Vec::new(), depth_sampled: vk::ImageAspectFlags::empty(), copied: Vec::new(), form: DepthForm::Attachment, storage: Vec::new(), samplers: Vec::new(), buffers: Vec::new(), declared: Vec::new(), table_failed: Vec::new(), index: None, locations: None };
+        let mut g = Group { cb, rec: rec0, rendering: false, targets: *tgt, colors, depth, textures: Vec::new(), depth_read: Vec::new(), depth_sampled: vk::ImageAspectFlags::empty(), copied: Vec::new(), form: DepthForm::Attachment, storage: Vec::new(), samplers: Vec::new(), buffers: Vec::new(), declared: Vec::new(), table_failed: Vec::new(), index: None, locations: None, refill: Vec::new() };
         // The images a stage stores to first: they are made for writing, and may be no target and no sampled texture.
         for (io, items) in [(Some(&pair.vertex), v_items), (pair.pixel.as_ref(), p_items)] {
             let Some(io) = io else { continue };
@@ -4975,6 +5020,7 @@ impl DrawLane {
                 }
             }
         }
+        g.refill = cx.images.refill_watch_end();
         // Uses, before the rendering begins, and before the command buffer is taken: an image use may have to wait for another queue's
         // batch, which closes this queue's open one (`Recorder::image_use`), and a draw recorded into the closed buffer would be recorded
         // into an ended command buffer (Vulkan, vkEndCommandBuffer: it is ended when the batch is submitted). The barriers and layouts
@@ -5210,6 +5256,62 @@ fn put_image_class(io: &StageIo, res: usize, raw: &[u32; 8], data: &mut [u32]) -
     Ok(())
 }
 
+/// The LOD feedback's info word of a bound T# (`lodfeed::tsharp_info`): written at `at` when the T# counts, and the taint (if any) noted for the interval
+/// the next LOD_STATS packet reports. A T# that does not count (word 5 bit 25, LOD_HDW_CNT_EN) costs one bit test.
+fn put_lod_info(io: &StageIo, res: usize, raw: &[u32; 8], at: usize, data: &mut [u32], stage: super::lodfeed::StageLod) -> Result<(), &'static str> {
+    if (raw[5] >> 25) & 1 == 0 {
+        return Ok(());
+    }
+    let t = Tsharp::decode(raw);
+    let form = io.lod_forms.get(res).copied().unwrap_or_default();
+    let (info, why) = super::lodfeed::tsharp_info(&t, &form, stage);
+    if let Some(why) = why {
+        super::lodfeed::taint(why);
+    }
+    *data.get_mut(at).ok_or(refusal::BINDING_MISMATCH)? = info;
+    Ok(())
+}
+
+/// A stage translated with the LOD feedback (`Spec::lod_stats`), as a draw gives it its data (`lodfeed`): the feedback buffer's address, the LOD
+/// values of the samplers a bias or explicit-LOD sample reads, and the taints of the images and samplers the device resolves (the CPU cannot see
+/// whether their T# counts). Returns the stage's standing for the images the draw then binds.
+fn put_lod_stage(io: &StageIo, kind: tr::Stage, bindless: bool, data: &mut Vec<u32>) -> super::lodfeed::StageLod {
+    use super::lodfeed as lod;
+    if !bindless {
+        return lod::StageLod::Off { offered: false };
+    }
+    let offered = lod::device_offer().of(kind);
+    let feed = if io.lod_on { lod::feed_address() } else { 0 };
+    let stage = lod::StageLod::of(io.lod_on, feed, offered);
+    if io.lod_on && feed != 0 {
+        let at = io.fixed_end + 1;
+        if data.len() < at + 2 {
+            data.resize(at + 2, 0);
+        }
+        data[at] = feed as u32;
+        data[at + 1] = (feed >> 32) as u32;
+        for (res, r) in io.resources.iter().enumerate() {
+            let Resolved::Sampler(words) = r else { continue };
+            if !io.lod_forms.get(res).is_some_and(|f| f.chain) {
+                continue;
+            }
+            if let (Some(w), Some(dst)) = (lod::sampler_words(words), data.get_mut(io.res_info + tr::RES_INFO_DWORDS as usize * res..io.res_info + tr::RES_INFO_DWORDS as usize * res + 4)) {
+                dst.copy_from_slice(&w);
+            }
+        }
+    }
+    // A T# or S# a shader of the frame wrote: whether it counts is not known here.
+    for g in &io.gpu_res {
+        let form = io.lod_forms.get(g.res).copied().unwrap_or_default();
+        match g.kind {
+            resolve::Kind::Image if form.handled || form.refused.is_some() => lod::taint(if io.lod_on { lod::name::TSHARP_GPU_RESOLVED } else if offered { lod::name::FORM_NOT_FIXED } else { lod::name::SUBGROUP_NOT_OFFERED }),
+            resolve::Kind::Sampler if form.chain && io.lod_on => lod::taint(lod::name::SSHARP_GPU_RESOLVED),
+            _ => {}
+        }
+    }
+    stage
+}
+
 /// What a V# of no records is bound to: no buffer (Vulkan robustness2 `nullDescriptor`; `DrawDevice::null_descriptors`).
 fn null_buffer() -> BufRef {
     BufRef { buffer: vk::Buffer::null(), offset: 0, len: 0 }
@@ -5337,6 +5439,7 @@ impl DrawConsumer for DrawLane {
 
     fn begin_frame(&mut self) {
         self.end_group();
+        self.refill_breaks = 0;
         self.last = None;
         self.bindless_in = None;
         self.named.clear();

@@ -12,9 +12,19 @@
 //! own packed encoding (the title never decodes them); records are
 //! self-describing so copies/reuse of buffers by the title stay correct.
 //!
-//! Execution: one in-order worker per submission priority. Interpretations that
-//! are not confirmed against the title yet are marked "unconfirmed" and their
-//! arguments are logged on first use.
+//! Execution: one in-order worker per submission priority. The counter and wait
+//! commands follow the public APR encoding (below); the first use of each is
+//! logged with its arguments and counted as `ampr_public_encoding`. Interpretations
+//! that no public source defines are marked "unconfirmed".
+//!
+//! Public encoding (AnyPS5 `core/libs/prx/libkernel/Apr`, `include/AprCommandBuffer.hpp`
+//! and `src/Apr.cpp`): CounterAccess 0 = 8 bytes over counters n and n+1, 1 = 4 bytes,
+//! 2..3 = 2-byte halves, 4..7 = single bytes; CounterOperation 0 store, 1 or, 2 and-not,
+//! 3 xor, 4 add, applied under one write lock and masked to the field; WaitOnCounter
+//! compares the field shifted to the top bits with the compare codes 0..6 (`compare`);
+//! WriteAddressFromTimeCounter writes the process time counter
+//! (`sceKernelGetProcessTimeCounter`). An access above 7 or an operation above 4 is
+//! EINVAL at record time (guard `ampr_access_or_op_invalid`).
 
 use crate::hle::kernel::{errno::*, sce};
 use crate::hle::{Registry, cstr};
@@ -178,6 +188,22 @@ fn once_log(key: &'static str, text: String) {
     }
 }
 
+/// First-use log for a command that follows the public encoding; each first use counts once in the
+/// census label `ampr_public_encoding` (`public_encoding_first_uses`, reported in `stats_line`).
+static PUBLIC_FIRST_USES: AtomicU32 = AtomicU32::new(0);
+
+fn public_log(key: &'static str, text: String) {
+    static SEEN: Mutex<Option<std::collections::HashSet<&'static str>>> = Mutex::new(None);
+    if SEEN.lock().get_or_insert_with(Default::default).insert(key) {
+        PUBLIC_FIRST_USES.fetch_add(1, Ordering::Relaxed);
+        crate::info!("ampr: ampr_public_encoding {key}: {text}");
+    }
+}
+
+pub fn public_encoding_first_uses() -> u32 {
+    PUBLIC_FIRST_USES.load(Ordering::Relaxed)
+}
+
 fn valid_range(dest: u64, size: u64) -> bool {
     size != 0 && size <= MAX_READ && dest != 0 && dest.checked_add(size).is_some_and(|e| e <= MAX_ADDRESS)
 }
@@ -319,7 +345,103 @@ unsafe fn resolve_list(prefix: Option<&str>, paths: *const u64, count: u32, ids:
 // ---------------------------------------------------------------------------
 // Execution engine
 
-static COUNTERS: [AtomicU32; 256] = [const { AtomicU32::new(0) }; 256];
+/// The 256 APR counters (32 bits each). Writes take `write` (one lock, field read-modify-write);
+/// reads are plain loads, except a pair read which takes the lock so both halves are one value.
+struct CounterFile {
+    words: [AtomicU32; 256],
+    write: Mutex<()>,
+}
+
+/// A counter access decoded: field width in bits and its shift inside the counter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CounterField {
+    bits: u32,
+    shift: u32,
+}
+
+/// Public `_counterField`: access 0 is 64 bits over counters n and n+1, 1 is 32, 2..3 are 16-bit
+/// halves, 4..7 are bytes; anything above 7 is not defined (None).
+fn counter_field(access: u32) -> Option<CounterField> {
+    match access {
+        0 => Some(CounterField { bits: 64, shift: 0 }),
+        1 => Some(CounterField { bits: 32, shift: 0 }),
+        2 | 3 => Some(CounterField { bits: 16, shift: (access - 2) * 16 }),
+        4..=7 => Some(CounterField { bits: 8, shift: (access - 4) * 8 }),
+        _ => None,
+    }
+}
+
+fn field_mask(bits: u32) -> u64 {
+    if bits == 64 { !0 } else { (1u64 << bits) - 1 }
+}
+
+/// Public `_applyCounterOperation`: 0 store, 1 or, 2 and-not, 3 xor, 4 add (wrapping); above 4 is not defined (None).
+fn apply_counter_op(operation: u32, current: u64, value: u64) -> Option<u64> {
+    match operation {
+        0 => Some(value),
+        1 => Some(current | value),
+        2 => Some(current & !value),
+        3 => Some(current ^ value),
+        4 => Some(current.wrapping_add(value)),
+        _ => None,
+    }
+}
+
+impl CounterFile {
+    const fn new() -> CounterFile {
+        CounterFile { words: [const { AtomicU32::new(0) }; 256], write: Mutex::new(()) }
+    }
+    /// One whole counter (the index wraps at 256, as the public code does).
+    fn word(&self, index: u32) -> u32 {
+        self.words[index as usize % 256].load(Ordering::Acquire)
+    }
+    fn read_unlocked(&self, index: u32, f: CounterField) -> u64 {
+        if f.bits == 64 {
+            self.word(index) as u64 | (self.word(index.wrapping_add(1)) as u64) << 32
+        } else {
+            (self.word(index) as u64 >> f.shift) & field_mask(f.bits)
+        }
+    }
+    /// The field value a wait or a write-from-counter sees.
+    fn read(&self, index: u32, access: u32) -> Option<u64> {
+        let f = counter_field(access)?;
+        if f.bits == 64 {
+            let _g = self.write.lock();
+            return Some(self.read_unlocked(index, f));
+        }
+        Some(self.read_unlocked(index, f))
+    }
+    /// A WaitOnCounter test: the field and the reference (`value` masked to the field) are shifted to the top
+    /// bits (public `unused = 64 - field bits`) and compared with `compare` in the 64-bit space. Returns the
+    /// current field value too (for the slow-wait warning). None for an access above 7.
+    fn wait_satisfied(&self, index: u32, access: u32, value: u64, cmp: u8) -> Option<(bool, u64)> {
+        let f = counter_field(access)?;
+        let unused = 64 - f.bits;
+        let cur = self.read(index, access)?;
+        Some((compare(cur << unused, (value & field_mask(f.bits)) << unused, cmp, 64), cur))
+    }
+    /// A WriteCounter command: the operation on the field, masked to the field, stored under the write lock;
+    /// the other bits of the counter stay as they were. None for an access above 7 or an operation above 4.
+    fn write(&self, index: u32, access: u32, operation: u32, value: u64) -> Option<()> {
+        let f = counter_field(access)?;
+        let _g = self.write.lock();
+        let current = self.read_unlocked(index, f);
+        let next = apply_counter_op(operation, current, value)? & field_mask(f.bits);
+        if f.bits == 64 {
+            // High half first, then the low half (public order).
+            self.words[index.wrapping_add(1) as usize % 256].store((next >> 32) as u32, Ordering::Release);
+            self.words[index as usize % 256].store(next as u32, Ordering::Release);
+        } else {
+            let low = &self.words[index as usize % 256];
+            let mask = (field_mask(f.bits) << f.shift) as u32;
+            let bits = (next << f.shift) as u32;
+            low.store((low.load(Ordering::Relaxed) & !mask) | bits, Ordering::Release);
+        }
+        Some(())
+    }
+}
+
+static COUNTERS: CounterFile = CounterFile::new();
 
 struct Submission {
     id: u32,
@@ -465,7 +587,7 @@ fn read_into(file_id: u32, dest: u64, size: u64, offset: u64) -> Result<(), i32>
 }
 
 fn compare(value: u64, reference: u64, cmp: u8, bits: u32) -> bool {
-    // Unconfirmed encoding: 0 ==, 1 >, 2 <, 3 !=, 4 wrap-around >=, 5 signed >, 6 signed <.
+    // Public encoding (AnyPS5 Apr.cpp `_waitSatisfied`): 0 ==, 1 >, 2 <, 3 !=, 4 value - reference < sign (wrap-around >=), 5 signed >, 6 signed <.
     let sign = 1u64 << (bits - 1);
     match cmp {
         0 => value == reference,
@@ -564,22 +686,18 @@ fn execute(s: &Submission) -> (i32, u32) {
                     let v = u64::from_le_bytes(rec[16..24].try_into().unwrap());
                     let value = match opc {
                         op::WRITE_ADDR => v,
-                        op::WRITE_ADDR_TIME => unsafe { core::arch::x86_64::_rdtsc() },
-                        op::WRITE_ADDR_COUNTER => COUNTERS[rec[1] as usize].load(Ordering::Acquire) as u64,
-                        _ => {
-                            let lo = COUNTERS[rec[1] as usize].load(Ordering::Acquire) as u64;
-                            let hi = COUNTERS[rec[1].wrapping_add(1) as usize].load(Ordering::Acquire) as u64;
-                            lo | (hi << 32)
-                        }
+                        op::WRITE_ADDR_TIME => crate::hle::kernel::time::process_time_counter(),
+                        op::WRITE_ADDR_COUNTER => COUNTERS.word(rec[1] as u32) as u64,
+                        _ => COUNTERS.read(rec[1] as u32, 0).unwrap_or(0),
                     };
                     unsafe { wr64(a, value) };
                     Ok(REC_FIXED)
                 }
                 op::WRITE_COUNTER => {
                     let rec = take(REC_FIXED)?;
-                    let idx = rec[1] as usize;
-                    let v = u64::from_le_bytes(rec[16..24].try_into().unwrap()) as u32;
-                    COUNTERS[idx].store(v, Ordering::Release);
+                    let v = u64::from_le_bytes(rec[16..24].try_into().unwrap());
+                    // access rec[2], operation rec[3]: both checked at record time, so this only fails on a damaged record.
+                    COUNTERS.write(rec[1] as u32, rec[2] as u32, rec[3] as u32, v).ok_or(EINVAL)?;
                     Ok(REC_FIXED)
                 }
                 op::WAIT_ADDR | op::WAIT_COUNTER => {
@@ -587,13 +705,18 @@ fn execute(s: &Submission) -> (i32, u32) {
                     let cmp = rec[2];
                     let a = u64::from_le_bytes(rec[8..16].try_into().unwrap());
                     let v = u64::from_le_bytes(rec[16..24].try_into().unwrap());
+                    // A counter wait: field access in rec[3] (`CounterFile::wait_satisfied`).
                     let mut spins = 0u64;
                     let start = std::time::Instant::now();
                     let mut warned = false;
                     loop {
-                        let cur = if opc == op::WAIT_ADDR { unsafe { rd64(a) } } else { COUNTERS[rec[1] as usize].load(Ordering::Acquire) as u64 };
-                        let bits = if opc == op::WAIT_ADDR { 64 } else { 32 };
-                        if compare(cur, v, cmp, bits) {
+                        let (ok, cur) = if opc == op::WAIT_ADDR {
+                            let cur = unsafe { rd64(a) };
+                            (compare(cur, v, cmp, 64), cur)
+                        } else {
+                            COUNTERS.wait_satisfied(rec[1] as u32, rec[3] as u32, v, cmp).ok_or(EINVAL)?
+                        };
+                        if ok {
                             break;
                         }
                         spins += 1;
@@ -785,32 +908,34 @@ sysv! {
     }
     fn sceAmprCommandBufferWriteAddressFromTimeCounter_04_00(cb: u64, addr: u64, on_completion: u32) -> i32 {
         if addr == 0 || addr % 8 != 0 { return sce(EINVAL); }
-        once_log("WriteAddressFromTimeCounter", format!("addr {addr:#x} flag {on_completion} (writes the host TSC; unconfirmed time base)"));
+        public_log("WriteAddressFromTimeCounter", format!("addr {addr:#x} flag {on_completion} (writes the process time counter)"));
         fixed(cb, op::WRITE_ADDR_TIME, 0, 0, 0, addr, 0, 0)
     }
     fn sceAmprCommandBufferWriteAddressFromCounter_04_00(cb: u64, addr: u64, index: u32, on_completion: u32) -> i32 {
         if addr == 0 || addr % 8 != 0 || index > 255 { return sce(EINVAL); }
-        once_log("WriteAddressFromCounter", format!("addr {addr:#x} counter {index} flag {on_completion} (unconfirmed)"));
+        public_log("WriteAddressFromCounter", format!("addr {addr:#x} counter {index} flag {on_completion}"));
         fixed(cb, op::WRITE_ADDR_COUNTER, index as u8, 0, 0, addr, 0, 0)
     }
     fn sceAmprCommandBufferWriteAddressFromCounterPair_04_00(cb: u64, addr: u64, index: u32, on_completion: u32) -> i32 {
         if addr == 0 || addr % 8 != 0 || index > 254 { return sce(EINVAL); }
-        once_log("WriteAddressFromCounterPair", format!("addr {addr:#x} counter {index} flag {on_completion} (unconfirmed)"));
+        public_log("WriteAddressFromCounterPair", format!("addr {addr:#x} counter {index} flag {on_completion}"));
         fixed(cb, op::WRITE_ADDR_COUNTER_PAIR, index as u8, 0, 0, addr, 0, 0)
     }
     fn sceAmprCommandBufferWriteCounter_04_00(cb: u64, index: u32, access: u32, value: u64, op_: u32, on_completion: u32) -> i32 {
-        if index > 255 { return sce(EINVAL); }
-        once_log("WriteCounter", format!("counter {index} access {access} value {value:#x} op {op_} flag {on_completion} (unconfirmed: stores value)"));
+        // Guard `ampr_access_or_op_invalid`: the public encoding defines access 0..7 and operation 0..4 only.
+        if index > 255 || counter_field(access).is_none() || op_ > 4 { return sce(EINVAL); }
+        public_log("WriteCounter", format!("counter {index} access {access} value {value:#x} op {op_} flag {on_completion}"));
         fixed(cb, op::WRITE_COUNTER, index as u8, access as u8, op_ as u8, 0, value, 0)
     }
     fn sceAmprCommandBufferWaitOnAddress_04_00(cb: u64, addr: u64, value: u64, cmp: u32, flags: u32) -> i32 {
         if addr == 0 || addr % 8 != 0 || cmp > 6 { return sce(EINVAL); }
-        once_log("WaitOnAddress", format!("addr {addr:#x} value {value:#x} cmp {cmp} flags {flags} (unconfirmed compare encoding)"));
+        public_log("WaitOnAddress", format!("addr {addr:#x} value {value:#x} cmp {cmp} flags {flags} (public compare encoding)"));
         fixed(cb, op::WAIT_ADDR, 0, cmp as u8, flags as u8, addr, value, 0)
     }
     fn sceAmprCommandBufferWaitOnCounter_04_00(cb: u64, index: u32, access: u32, value: u64, cmp: u32, a5: u32, a6: u32, a7: u32) -> i32 {
-        if index > 255 || cmp > 6 { return sce(EINVAL); }
-        once_log("WaitOnCounter", format!("counter {index} access {access} value {value:#x} cmp {cmp} args {a5} {a6} {a7} (unconfirmed)"));
+        // Guard `ampr_access_or_op_invalid` (access above 7); a5..a7 are not part of the public fields used here.
+        if index > 255 || cmp > 6 || counter_field(access).is_none() { return sce(EINVAL); }
+        public_log("WaitOnCounter", format!("counter {index} access {access} value {value:#x} cmp {cmp} args {a5} {a6} {a7}"));
         fixed(cb, op::WAIT_COUNTER, index as u8, cmp as u8, access as u8, 0, value, 0)
     }
     fn sceAmprCommandBufferWriteKernelEventQueue_04_00(cb: u64, eq: u64, id: u64, data: u64, a4: u64, a5: u64) -> i32 {
@@ -866,11 +991,11 @@ sysv! {
         r
     }
     fn sceAmprAprCommandBufferMapBegin(cb: u64, s0: u64, s1: u64, va: u64, size: u64, mtype: i32, prot: i32) -> i32 {
-        once_log("MapBegin", format!("va {va:#x} size {size:#x} type {mtype} prot {prot:#x} (maps flexible memory, unconfirmed)"));
+        once_log("MapBegin", format!("va {va:#x} size {size:#x} type {mtype} prot {prot:#x} (maps flexible memory)"));
         map_rec(cb, false, va, 0, size, mtype, prot)
     }
     fn sceAmprAprCommandBufferMapDirectBegin(cb: u64, s0: u64, s1: u64, va: u64, dmem: u64, size: u64, mtype: i32, prot: i32) -> i32 {
-        once_log("MapDirectBegin", format!("va {va:#x} dmem {dmem:#x} size {size:#x} type {mtype} prot {prot:#x} (unconfirmed)"));
+        once_log("MapDirectBegin", format!("va {va:#x} dmem {dmem:#x} size {size:#x} type {mtype} prot {prot:#x} (maps direct memory)"));
         map_rec(cb, true, va, dmem, size, mtype, prot)
     }
     fn sceAmprAprCommandBufferMapEnd(cb: u64, s0: u64, s1: u64) -> i32 {
@@ -1028,12 +1153,246 @@ pub fn register(r: &mut Registry) {
 /// Unused-but-kept guard: the stats are reported by the main loop.
 pub fn stats_line() -> String {
     format!(
-        "apr: {} submissions, {} reads, {:.1} MiB",
+        "apr: {} submissions, {} reads, {:.1} MiB, ampr_public_encoding {}",
         STATS[0].load(Ordering::Relaxed),
         STATS[1].load(Ordering::Relaxed),
-        STATS[2].load(Ordering::Relaxed) as f64 / (1 << 20) as f64
+        STATS[2].load(Ordering::Relaxed) as f64 / (1 << 20) as f64,
+        public_encoding_first_uses()
     )
 }
 
 #[allow(dead_code)]
 fn _assert_send(_: OnceLock<()>) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A command buffer in host memory: header words, then a data area.
+    struct Cb {
+        head: Vec<u64>,
+        data: Vec<u32>,
+    }
+    impl Cb {
+        fn new() -> Cb {
+            let mut c = Cb { head: vec![0; 4], data: vec![0; 1024] };
+            let (cb, buf, size) = (c.cb(), c.data.as_ptr() as u64, (c.data.len() * 4) as u32);
+            unsafe {
+                assert_eq!(sceAmprCommandBufferConstructor(cb), 0);
+                assert_eq!(sceAmprCommandBufferSetBuffer(cb, buf, size), 0);
+            }
+            c
+        }
+        fn cb(&self) -> u64 {
+            self.head.as_ptr() as u64
+        }
+        fn used(&self) -> u32 {
+            unsafe { rd32(self.cb() + OFF_OFFSET) }
+        }
+        fn records(&self) -> Vec<u8> {
+            let n = self.used() as usize;
+            unsafe { std::slice::from_raw_parts(self.data.as_ptr() as *const u8, n).to_vec() }
+        }
+        fn run(&self) -> (i32, u32) {
+            execute(&Submission { id: 1, cb: self.cb(), records: self.records(), result: 0 })
+        }
+    }
+
+    fn file_with(words: &[(u32, u32)]) -> CounterFile {
+        let f = CounterFile::new();
+        for &(i, w) in words {
+            f.words[i as usize].store(w, Ordering::Relaxed);
+        }
+        f
+    }
+
+    #[test]
+    fn ampr_access_widths_write_only_their_field() {
+        // Store 0x1122_3344_5566_7788 through every access onto a counter holding 0xAABBCCDD (neighbour 0x99999999).
+        let v = 0x1122_3344_5566_7788u64;
+        let cases: [(u32, u32); 7] = [
+            (1, 0x5566_7788),
+            (2, 0xAABB_7788),
+            (3, 0x7788_CCDD),
+            (4, 0xAABB_CC88),
+            (5, 0xAABB_88DD),
+            (6, 0xAA88_CCDD),
+            (7, 0x88BB_CCDD),
+        ];
+        for (access, want) in cases {
+            let f = file_with(&[(10, 0xAABB_CCDD), (11, 0x9999_9999)]);
+            f.write(10, access, 0, v).unwrap();
+            assert_eq!(f.word(10), want, "access {access}");
+            assert_eq!(f.word(11), 0x9999_9999, "access {access} left the next counter alone");
+            assert_eq!(f.word(9), 0, "access {access} left the previous counter alone");
+        }
+        // Access 0: 8 bytes over counters n and n+1.
+        let f = file_with(&[(10, 0xAABB_CCDD), (11, 0x9999_9999), (12, 0x7777_7777)]);
+        f.write(10, 0, 0, v).unwrap();
+        assert_eq!((f.word(10), f.word(11), f.word(12)), (0x5566_7788, 0x1122_3344, 0x7777_7777));
+    }
+
+    #[test]
+    fn ampr_counter_operations_on_made_up_values() {
+        // op 0 store, 1 or, 2 and-not, 3 xor, 4 add; field masked; other bits stay.
+        let f = file_with(&[(20, 0xAABB_CC0F)]);
+        f.write(20, 4, 1, 0xF0).unwrap(); // or on byte 0: 0x0F | 0xF0
+        assert_eq!(f.word(20), 0xAABB_CCFF);
+        f.write(20, 4, 2, 0x3C).unwrap(); // and-not: 0xFF & !0x3C
+        assert_eq!(f.word(20), 0xAABB_CCC3);
+        f.write(20, 4, 3, 0xFF).unwrap(); // xor
+        assert_eq!(f.word(20), 0xAABB_CC3C);
+        f.write(20, 4, 4, 0xF0).unwrap(); // add wraps inside the byte, no carry into byte 1
+        assert_eq!(f.word(20), 0xAABB_CC2C);
+        f.write(20, 3, 4, 1).unwrap(); // 16-bit high half: 0xAABB + 1
+        assert_eq!(f.word(20), 0xAABC_CC2C);
+        f.write(20, 2, 4, 0xFFFF).unwrap(); // low half: 0xCC2C + 0xFFFF wraps to 0xCC2B
+        assert_eq!(f.word(20), 0xAABC_CC2B);
+        let f = file_with(&[(30, 0xFFFF_FFFF), (31, 5)]);
+        f.write(30, 1, 4, 2).unwrap(); // 32-bit add wraps, no carry into counter 31
+        assert_eq!((f.word(30), f.word(31)), (1, 5));
+        // 64-bit add carries across the pair.
+        let f = file_with(&[(40, 0xFFFF_FFFF), (41, 1)]);
+        f.write(40, 0, 4, 1).unwrap();
+        assert_eq!((f.word(40), f.word(41)), (0, 2));
+        f.write(40, 0, 1, 0x0000_00F0_0000_000F).unwrap();
+        assert_eq!((f.word(40), f.word(41)), (0xF, 0xF2));
+        f.write(40, 0, 3, 0xF).unwrap();
+        assert_eq!((f.word(40), f.word(41)), (0, 0xF2));
+        f.write(40, 0, 2, 0xF0_0000_0000).unwrap();
+        assert_eq!((f.word(40), f.word(41)), (0, 2));
+    }
+
+    #[test]
+    fn ampr_pair_write_and_read() {
+        let f = CounterFile::new();
+        f.write(50, 0, 0, 0xDEAD_BEEF_0123_4567).unwrap();
+        assert_eq!(f.read(50, 0), Some(0xDEAD_BEEF_0123_4567));
+        assert_eq!(f.read(50, 1), Some(0x0123_4567));
+        assert_eq!(f.read(51, 1), Some(0xDEAD_BEEF));
+        assert_eq!(f.read(50, 7), Some(0x01)); // byte 3 of 0x0123_4567
+        // The pair wraps at 256 like the public code.
+        f.write(255, 0, 0, 0x1_0000_0002).unwrap();
+        assert_eq!((f.word(255), f.word(0)), (2, 1));
+    }
+
+    #[test]
+    fn ampr_invalid_access_8_and_op_5_give_einval() {
+        let f = file_with(&[(60, 0x1234_5678)]);
+        assert_eq!(f.write(60, 8, 0, 1), None);
+        assert_eq!(f.write(60, 1, 5, 1), None);
+        assert_eq!(f.read(60, 8), None);
+        assert_eq!(f.wait_satisfied(60, 8, 0, 0), None);
+        assert_eq!(f.word(60), 0x1234_5678, "a refused write changes nothing");
+        // At record time: the commands answer EINVAL and record nothing.
+        let c = Cb::new();
+        unsafe {
+            assert_eq!(sceAmprCommandBufferWriteCounter_04_00(c.cb(), 1, 8, 1, 0, 0), sce(EINVAL));
+            assert_eq!(sceAmprCommandBufferWriteCounter_04_00(c.cb(), 1, 1, 1, 5, 0), sce(EINVAL));
+            assert_eq!(sceAmprCommandBufferWaitOnCounter_04_00(c.cb(), 1, 8, 1, 0, 0, 0, 0), sce(EINVAL));
+        }
+        assert_eq!(c.used(), 0);
+        // Every defined access and op is accepted.
+        unsafe {
+            for access in 0..8 {
+                assert_eq!(sceAmprCommandBufferWaitOnCounter_04_00(c.cb(), 1, access, 1, 0, 0, 0, 0), 0);
+                for opn in 0..5 {
+                    assert_eq!(sceAmprCommandBufferWriteCounter_04_00(c.cb(), 1, access, 1, opn, 0), 0);
+                }
+            }
+        }
+        assert_eq!(c.used(), (8 + 40) * REC_FIXED as u32);
+    }
+
+    #[test]
+    fn ampr_wait_on_counter_byte_field_passes_and_fails_at_the_right_value() {
+        let f = file_with(&[(70, 0x8071_6F7E)]); // bytes (low first): 0x7E, 0x6F, 0x71, 0x80
+        let sat = |access, value, cmp| f.wait_satisfied(70, access, value, cmp).unwrap().0;
+        assert!(sat(4, 0x7E, 0));
+        assert!(!sat(4, 0x7F, 0));
+        assert!(sat(5, 0x6F, 0));
+        assert!(sat(6, 0x71, 0));
+        assert!(sat(7, 0x80, 0));
+        assert!(!sat(7, 0x7F, 0));
+        // The reference is masked to the field: 0x1_80 is 0x80 for a byte.
+        assert!(sat(7, 0x180, 0));
+        // Unsigned order inside the byte: 0x80 > 0x7F; signed (top bits): 0x80 is negative, so not greater.
+        assert!(sat(7, 0x7F, 1));
+        assert!(!sat(7, 0x7F, 5));
+        assert!(sat(7, 0x7F, 6));
+        assert!(sat(7, 0x81, 2) && sat(7, 0x7F, 3) && !sat(7, 0x80, 3));
+        // 16-bit halves and 32-bit.
+        assert!(sat(2, 0x6F7E, 0) && sat(3, 0x8071, 0) && sat(1, 0x8071_6F7E, 0));
+        assert!(!sat(3, 0x8070, 0));
+        // Code 4: value - reference below the sign, in the shifted space.
+        assert!(sat(4, 0x7E, 4) && sat(4, 0x7D, 4) && !sat(4, 0x7F, 4));
+        // The wait is reached through the record path: satisfied waits run, field values come from the shared file.
+        let c = Cb::new();
+        unsafe {
+            assert_eq!(sceAmprCommandBufferWriteCounter_04_00(c.cb(), 71, 5, 0xAB, 0, 0), 0);
+            assert_eq!(sceAmprCommandBufferWaitOnCounter_04_00(c.cb(), 71, 5, 0xAB, 0, 0, 0, 0), 0);
+            assert_eq!(sceAmprCommandBufferWriteCounter_04_00(c.cb(), 71, 6, 0x12, 0, 0), 0);
+            assert_eq!(sceAmprCommandBufferWaitOnCounter_04_00(c.cb(), 71, 1, 0x0012_AB00, 0, 0, 0, 0), 0);
+        }
+        assert_eq!(c.run(), (0, 0));
+        assert_eq!(COUNTERS.word(71), 0x0012_AB00);
+    }
+
+    #[test]
+    fn ampr_write_counter_records_execute_with_access_and_op() {
+        let c = Cb::new();
+        let dest = Box::new([0u64; 2]);
+        let d = dest.as_ptr() as u64;
+        unsafe {
+            assert_eq!(sceAmprCommandBufferWriteCounter_04_00(c.cb(), 80, 0, 0x1111_2222_3333_4444, 0, 0), 0);
+            assert_eq!(sceAmprCommandBufferWriteCounter_04_00(c.cb(), 80, 7, 0xFF, 3, 0), 0); // xor byte 3
+            assert_eq!(sceAmprCommandBufferWriteAddressFromCounterPair_04_00(c.cb(), d, 80, 0), 0);
+            assert_eq!(sceAmprCommandBufferWriteAddressFromCounter_04_00(c.cb(), d + 8, 81, 0), 0);
+        }
+        assert_eq!(c.run(), (0, 0));
+        assert_eq!(dest[0], 0x1111_2222_CC33_4444);
+        assert_eq!(dest[1], 0x1111_2222);
+    }
+
+    #[test]
+    fn ampr_time_counter_is_the_process_time_counter() {
+        let c = Cb::new();
+        let dest = Box::new([0u64; 1]);
+        unsafe {
+            assert_eq!(sceAmprCommandBufferWriteAddressFromTimeCounter_04_00(c.cb(), dest.as_ptr() as u64, 0), 0);
+        }
+        let before = crate::hle::kernel::time::process_time_counter();
+        assert_eq!(c.run(), (0, 0));
+        let after = crate::hle::kernel::time::process_time_counter();
+        assert!(dest[0] >= before && dest[0] <= after, "{} not in {before}..={after}", dest[0]);
+    }
+
+    #[test]
+    fn ampr_wait_on_address_compare_table_unchanged() {
+        // Made-up pairs (value, reference) and the answer of each compare code 0..6 in 64 bits (nothing shifted).
+        let sign = 1u64 << 63;
+        let rows: [(u64, u64, [bool; 7]); 5] = [
+            (5, 5, [true, false, false, false, true, false, false]),
+            (6, 5, [false, true, false, true, true, true, false]),
+            (4, 5, [false, false, true, true, false, false, true]),
+            (sign, 1, [false, true, false, true, true, false, true]),
+            (1, sign, [false, false, true, true, false, true, false]),
+        ];
+        for (value, reference, want) in rows {
+            for cmp in 0..7u8 {
+                assert_eq!(compare(value, reference, cmp, 64), want[cmp as usize], "value {value:#x} ref {reference:#x} cmp {cmp}");
+            }
+        }
+        // Through the record path: an address wait whose condition holds finishes; compare 7 is refused at record time.
+        let mem = Box::new([0x77u64; 1]);
+        let c = Cb::new();
+        unsafe {
+            for cmp in 0..7u32 {
+                let reference = if cmp == 1 || cmp == 5 { 0x76 } else if cmp == 2 || cmp == 6 { 0x78 } else if cmp == 3 { 0x78 } else { 0x77 };
+                assert_eq!(sceAmprCommandBufferWaitOnAddress_04_00(c.cb(), mem.as_ptr() as u64, reference, cmp, 0), 0);
+            }
+            assert_eq!(sceAmprCommandBufferWaitOnAddress_04_00(c.cb(), mem.as_ptr() as u64, 0, 7, 0), sce(EINVAL));
+        }
+        assert_eq!(c.run(), (0, 0));
+    }
+}

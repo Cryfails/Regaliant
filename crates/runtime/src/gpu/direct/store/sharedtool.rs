@@ -162,7 +162,7 @@ pub(super) fn run(c: &runtime_vk::Ctx, d: &Device, identity: &Identity, input: &
     compute_entries(c, d, &shared, input, &mut list, &mut cs)?;
     list.dispatch = crate::gpu::native_frame::savedstore::read_refusal_names(input);
     println!("{}", cs.row("SHARED_COMPUTE"));
-    for line in super::floatcensus::lines() {
+    for line in super::floatcensus::lines().into_iter().chain(super::lanescensus::lines()) {
         println!("{line}");
     }
     println!("A7 STORE_TIMER tool=shared {}", super::timer::fields(u64::from(tally.added), u64::from(cs.added)));
@@ -304,6 +304,7 @@ fn compute_entries(
     let mut todo: Vec<(u64, super::compute::Lowered)> = Vec::new();
     for shape in super::compute::read_shapes(input)? {
         super::floatcensus::note_compute(&shape.capture.header);
+        super::lanescensus::note_compute(&shape.capture.code);
         let lowered = match super::timer::time(super::timer::Phase::CmpTranslate, || shape.lower()) {
             Ok(lowered) => lowered,
             Err(refusal) => {

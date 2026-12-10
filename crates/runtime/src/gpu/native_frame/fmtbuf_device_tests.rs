@@ -18,10 +18,6 @@ use rdna::analysis::{self, ResKind};
 use rdna::format::{self, Num};
 use rdna::translate::fmtplan::TexelAccess;
 use rdna::translate::{self as tr, MrtSpec, NumClass, ResSpec, Spec, Stage};
-use std::sync::Mutex;
-
-/// One device test at a time (the queue and the table are shared).
-static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
 /// A host-visible buffer with a device address.
 struct Buf {
@@ -207,6 +203,8 @@ fn base_spec(vertex: bool, resources: Vec<ResSpec>) -> Spec {
         lane_identity: false,
         vertex_input_limit: None,
         float_mode: None,
+        vgprs: None,
+        ps_words: rdna::translate::PsWords::default(),
     }
 }
 
@@ -594,7 +592,7 @@ fn no_view(_: vk::Format, _: vk::FormatFeatureFlags) -> bool {
 /// dword, with the all-or-nothing end check.
 #[test]
 fn a_load_by_byte_position_reads_the_element_the_address_math_names() {
-    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = crate::mem::test_state::DEVICE.lock();
     let Some(c) = device() else { return };
     let l = Limits::GUARANTEED;
     let cases = [
@@ -630,7 +628,7 @@ fn a_load_by_byte_position_reads_the_element_the_address_math_names() {
 /// The same for stores: the element's own bytes change and no byte around it, each element size, at every byte of a dword.
 #[test]
 fn a_store_by_byte_position_writes_only_the_element_the_address_math_names() {
-    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = crate::mem::test_state::DEVICE.lock();
     let Some(c) = device() else { return };
     let l = Limits::GUARANTEED;
     let cases = [
@@ -658,7 +656,7 @@ fn a_store_by_byte_position_writes_only_the_element_the_address_math_names() {
 /// offset is the same bytes by position as by element.
 #[test]
 fn an_aligned_access_is_the_same_by_byte_position() {
-    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = crate::mem::test_state::DEVICE.lock();
     let Some(c) = device() else { return };
     let l = Limits::GUARANTEED;
     for case in [Case::new(60, 4, 0, 0, 32), Case::new(75, 16, 0, 0, 20), Case::new(75, 32, 16, 0, 12), Case::new(69, 8, 0, 16, 20), Case::new(56, 4, 0, 0, 32)] {
@@ -677,7 +675,7 @@ fn an_aligned_access_is_the_same_by_byte_position() {
 /// Round 7's route choices, each on the device: what the card's view cannot serve is the raw route, and its bytes are the CPU's.
 #[test]
 fn what_a_view_cannot_serve_reads_and_writes_the_cpu_bytes() {
-    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = crate::mem::test_state::DEVICE.lock();
     let Some(c) = device() else { return };
     let all = |_: vk::Format, _: vk::FormatFeatureFlags| true;
     // A class that is not the format's: R8G8B8A8 UNORM (float) used as an unsigned integer. The raw route moves the converted bits untyped.
@@ -713,7 +711,7 @@ fn what_a_view_cannot_serve_reads_and_writes_the_cpu_bytes() {
 #[test]
 fn a_vertex_attribute_the_unit_cannot_serve_is_pulled_by_address() {
     use rdna::translate::fmtplan::AttrFetch;
-    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = crate::mem::test_state::DEVICE.lock();
     let Some(c) = device() else { return };
     // The limits the cases are over: a stride of 24 and an offset of 2 are over a device that allows a stride of 16 and no unaligned fetch.
     let l = Limits { max_binding_stride: 16, max_attr_offset: 1, ..Limits::GUARANTEED };
@@ -959,7 +957,7 @@ fn run_swizzled(c: &gvk::Ctx, op: SwzOp, case: SwzCase) -> Result<(), &'static s
 /// the bound cannot decide are the refusal, never a read).
 #[test]
 fn a_swizzled_buffer_is_accessed_at_the_byte_the_swizzle_formula_names() {
-    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = crate::mem::test_state::DEVICE.lock();
     let Some(c) = device() else { return };
     let mut served = 0;
     let mut cases = Vec::new();
@@ -1030,7 +1028,7 @@ fn a_swizzled_buffer_is_accessed_at_the_byte_the_swizzle_formula_names() {
 /// A V# in the linear layout is the same as it was: the kind word is 0, the access the linear address, the bound its extent.
 #[test]
 fn an_unswizzled_buffer_is_accessed_as_before() {
-    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = crate::mem::test_state::DEVICE.lock();
     let Some(c) = device() else { return };
     for case in [
         SwzCase::new(16, 20, 0, false, false, 0).access(4, 0, 0, None),
@@ -1067,7 +1065,7 @@ fn swizzled_format_cases() -> Vec<Case> {
 
 #[test]
 fn a_swizzled_formatted_buffer_is_loaded_and_stored_at_the_swizzled_bytes() {
-    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = crate::mem::test_state::DEVICE.lock();
     let Some(c) = device() else { return };
     let l = Limits::GUARANTEED;
     for case in swizzled_format_cases() {
@@ -1080,7 +1078,7 @@ fn a_swizzled_formatted_buffer_is_loaded_and_stored_at_the_swizzled_bytes() {
 #[test]
 fn a_vertex_attribute_of_a_swizzled_buffer_is_pulled_at_the_swizzled_bytes() {
     use rdna::translate::fmtplan::AttrFetch;
-    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = crate::mem::test_state::DEVICE.lock();
     let Some(c) = device() else { return };
     let l = Limits::GUARANTEED;
     for case in swizzled_format_cases().into_iter().filter(|k| k.voff == 0 && k.soff.is_none()) {
@@ -1158,7 +1156,7 @@ fn program_two_attrs(o0: u32, o1: u32, limit: Option<u32>, bindless: bool) -> Re
 #[test]
 fn a_vertex_stage_with_more_attributes_than_the_device_takes_is_pulled_by_address() {
     use rdna::translate::fmtplan::AttrFetch;
-    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = crate::mem::test_state::DEVICE.lock();
     // (No device needed: the translation alone.)
     let same = (program_two_attrs(0, 4, None, true).unwrap().spirv, program_two_attrs(0, 4, Some(6), true).unwrap().spirv);
     assert!(same.0 == same.1, "a limit every attribute fits changes the translation");

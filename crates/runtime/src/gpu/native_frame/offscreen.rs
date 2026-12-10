@@ -5,16 +5,19 @@
 //! [`pattern_picture`], which makes a display-format image on the device, fills it with the hole pattern and reads
 //! it back through the recorder (the same read back the final copy of a drawn display buffer takes).
 //!
-//! The display format word (`meta.txt frame.<i>.display`, the video-out pixel format as the title set it): its
-//! colour space bits (bits 32 to 47) are zero for the title's SDR format (`0x8100000022000000`) and set for an HDR
-//! one (`0x8100070422000000`, PQ-encoded BT.2020; `videoout::is_hdr_format`). SDR proves that the buffer holds the
-//! values the display shows, so the conversion to the PNG is the format's own channel scaling and nothing else. Any
-//! other word is not proven here: the transfer is the hole `display_transfer`, not a guess.
+//! The display format word (`meta.txt frame.<i>.display`, the video-out pixel format as the title set it) is decoded by field in
+//! [`display_word`] (the twelve public words and what shows each, named there): the buffer's layout is the image's own format, the word's
+//! transfer decides whether the values are shown as they are, encoded by the output pass (a linear word: [`display_rgba8_with`]) or
+//! carried to an HDR colour space. A word outside the twelve is drawn by its image's own format and counted, not refused.
 
+use super::images::SharedPlacer;
 use super::issue::barrier::VkRecorder;
 use super::issue::seam::Area;
 use crate::gpu::vk::ctx;
 use ash::vk;
+
+mod display_word;
+pub use display_word::{count as count_notes, note_counts, decide, decide_noted, decode, decode_sdk32, note_tokens, Decision, Decoded, Field, Notes, Transfer, Word};
 
 /// The channel order of a display buffer's pixels as the device holds them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,15 +28,26 @@ pub enum DisplayLayout {
     A2R10G10B10,
     Rgba8,
     Bgra8,
+    /// `R16G16B16A16_SFLOAT`: four half floats, red first.
+    Rgba16F,
 }
 
 impl DisplayLayout {
+    /// Bytes of one pixel in the device's image.
+    pub fn bytes_per_pixel(self) -> u64 {
+        match self {
+            DisplayLayout::Rgba16F => 8,
+            _ => 4,
+        }
+    }
+
     pub fn of(format: vk::Format) -> Option<DisplayLayout> {
         Some(match format {
             vk::Format::A2B10G10R10_UNORM_PACK32 => DisplayLayout::A2B10G10R10,
             vk::Format::A2R10G10B10_UNORM_PACK32 => DisplayLayout::A2R10G10B10,
             vk::Format::R8G8B8A8_UNORM => DisplayLayout::Rgba8,
             vk::Format::B8G8R8A8_UNORM => DisplayLayout::Bgra8,
+            vk::Format::R16G16B16A16_SFLOAT => DisplayLayout::Rgba16F,
             _ => return None,
         })
     }
@@ -44,33 +58,84 @@ impl DisplayLayout {
             DisplayLayout::A2R10G10B10 => vk::Format::A2R10G10B10_UNORM_PACK32,
             DisplayLayout::Rgba8 => vk::Format::R8G8B8A8_UNORM,
             DisplayLayout::Bgra8 => vk::Format::B8G8R8A8_UNORM,
+            DisplayLayout::Rgba16F => vk::Format::R16G16B16A16_SFLOAT,
         }
     }
 }
 
-/// Whether the display format word proves that the buffer holds display values (an SDR word: no colour space bits).
-pub fn transfer_proven(format_word: u64) -> bool {
-    (format_word >> 32) & 0xFFFF == 0
+/// Whether a display buffer of image format `image` shows under the format word `word` on a device that offers the swapchain colour
+/// spaces `offered`, and its layout: the one decision of the live present and the final copy ([`display_word::decide`]: the image's own
+/// layout, an SDR word shown as it is, a linear word encoded by the output pass, an HDR word only where the device offers its colour
+/// space).
+pub fn display_for(word: u64, image: vk::Format, offered: &[vk::ColorSpaceKHR]) -> Result<DisplayLayout, Field> {
+    display_word::decide(word, image, offered).map(|d| d.layout)
 }
+
+/// The colour spaces the final copy's picture can show: the PNG has no swapchain, so only the SDR one.
+pub const PICTURE_SPACES: [vk::ColorSpaceKHR; 1] = [vk::ColorSpaceKHR::SRGB_NONLINEAR];
 
 #[inline]
 fn to8(v: u32) -> u8 {
     ((v * 255 + 511) / 1023) as u8
 }
 
-/// The picture of a display buffer: RGBA8 from the device's bytes (4 bytes a pixel, row after row, no padding),
-/// alpha opaque (a display has none).
+/// A half float (IEEE 754 binary16) as an f32.
+fn f16_to_f32(h: u16) -> f32 {
+    let (sign, exp, frac) = ((h >> 15) as u32, ((h >> 10) & 0x1F) as i32, (h & 0x3FF) as u32);
+    let v = match exp {
+        0 => frac as f32 * (1.0 / 16384.0 / 1024.0), // subnormal: frac * 2^-24
+        31 if frac == 0 => f32::INFINITY,
+        31 => f32::NAN,
+        e => (1.0 + frac as f32 / 1024.0) * 2f32.powi(e - 15),
+    };
+    if sign == 1 { -v } else { v }
+}
+
+/// The sRGB transfer function (IEC 61966-2-1, the encode): linear [0,1] to sRGB-encoded [0,1].
+fn srgb_encode(l: f32) -> f32 {
+    if l <= 0.003_130_8 { 12.92 * l } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 }
+}
+
+/// One float channel as a byte: clamped to [0,1] (NaN is 0), encoded by the sRGB function when `encode_srgb`, scaled and rounded.
+fn float_to8(v: f32, encode_srgb: bool) -> u8 {
+    let c = if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) };
+    let c = if encode_srgb { srgb_encode(c) } else { c };
+    (c * 255.0 + 0.5) as u8
+}
+
+/// The picture of a display buffer: RGBA8 from the device's bytes (`bytes_per_pixel` a pixel, row after row, no padding),
+/// alpha opaque (a display has none). The values are shown as they are.
 pub fn display_rgba8(layout: DisplayLayout, raw: &[u8], width: u32, height: u32) -> Vec<u8> {
+    display_rgba8_with(layout, raw, width, height, false, false)
+}
+
+/// [`display_rgba8`] with what the decision asks of the output pass: `encode_srgb` encodes each channel with the sRGB transfer function
+/// (a linear word), `swap_rb` shows red and blue exchanged (a B-first float word). Cost: per pixel on the CPU, only in the final copy
+/// of a saved frame (no window); the live present has no such work.
+pub fn display_rgba8_with(layout: DisplayLayout, raw: &[u8], width: u32, height: u32, encode_srgb: bool, swap_rb: bool) -> Vec<u8> {
     let n = width as usize * height as usize;
     let mut out = Vec::with_capacity(4 * n);
-    for px in raw.chunks_exact(4).take(n) {
-        let w = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
-        match layout {
-            DisplayLayout::A2B10G10R10 => out.extend_from_slice(&[to8(w & 0x3FF), to8((w >> 10) & 0x3FF), to8((w >> 20) & 0x3FF), 255]),
-            DisplayLayout::A2R10G10B10 => out.extend_from_slice(&[to8((w >> 20) & 0x3FF), to8((w >> 10) & 0x3FF), to8(w & 0x3FF), 255]),
-            DisplayLayout::Rgba8 => out.extend_from_slice(&[px[0], px[1], px[2], 255]),
-            DisplayLayout::Bgra8 => out.extend_from_slice(&[px[2], px[1], px[0], 255]),
-        }
+    let enc = |v: u8| if encode_srgb { (srgb_encode(v as f32 / 255.0) * 255.0 + 0.5) as u8 } else { v };
+    let enc10 = |v: u32| if encode_srgb { (srgb_encode(v as f32 / 1023.0) * 255.0 + 0.5) as u8 } else { to8(v) };
+    let swap = |[r, g, b, a]: [u8; 4]| if swap_rb { [b, g, r, a] } else { [r, g, b, a] };
+    let bpp = layout.bytes_per_pixel() as usize;
+    for px in raw.chunks_exact(bpp).take(n) {
+        let rgba = match layout {
+            DisplayLayout::Rgba16F => {
+                let ch = |i: usize| float_to8(f16_to_f32(u16::from_le_bytes([px[2 * i], px[2 * i + 1]])), encode_srgb);
+                [ch(0), ch(1), ch(2), 255]
+            }
+            _ => {
+                let w = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
+                match layout {
+                    DisplayLayout::A2B10G10R10 => [enc10(w & 0x3FF), enc10((w >> 10) & 0x3FF), enc10((w >> 20) & 0x3FF), 255],
+                    DisplayLayout::A2R10G10B10 => [enc10((w >> 20) & 0x3FF), enc10((w >> 10) & 0x3FF), enc10(w & 0x3FF), 255],
+                    DisplayLayout::Rgba8 => [enc(px[0]), enc(px[1]), enc(px[2]), 255],
+                    _ => [enc(px[2]), enc(px[1]), enc(px[0]), 255],
+                }
+            }
+        };
+        out.extend_from_slice(&swap(rgba));
     }
     out
 }
@@ -96,6 +161,8 @@ pub fn pattern_bytes(layout: DisplayLayout, x: u32, y: u32) -> [u8; 4] {
         DisplayLayout::A2R10G10B10 => (3u32 << 30 | ten(r) << 20 | ten(g) << 10 | ten(b)).to_le_bytes(),
         DisplayLayout::Rgba8 => [r, g, b, 255],
         DisplayLayout::Bgra8 => [b, g, r, 255],
+        // (Never the hole pattern's layout; a half float pixel is 8 bytes, which this 4 byte form cannot hold.)
+        DisplayLayout::Rgba16F => unreachable!("the hole pattern is drawn in a 4 byte layout"),
     }
 }
 
@@ -105,6 +172,9 @@ pub fn pattern_bytes(layout: DisplayLayout, x: u32, y: u32) -> [u8; 4] {
 pub fn pattern_picture(rec: &mut VkRecorder, width: u32, height: u32, layout: DisplayLayout) -> Result<Vec<u8>, String> {
     use super::issue::seam::{Recorder, Use};
     let c = ctx();
+    if layout.bytes_per_pixel() != 4 {
+        return Err(format!("the hole pattern has no {layout:?} form"));
+    }
     let bytes = 4 * width as u64 * height as u64;
     unsafe {
         let ici = vk::ImageCreateInfo::default()
@@ -117,25 +187,29 @@ pub fn pattern_picture(rec: &mut VkRecorder, width: u32, height: u32, layout: Di
             .tiling(vk::ImageTiling::OPTIMAL)
             .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC);
         let image = c.device.create_image(&ici, None).map_err(|e| format!("create display image {width}x{height}: {e}"))?;
-        let memory = match c.alloc(c.device.get_image_memory_requirements(image), vk::MemoryPropertyFlags::DEVICE_LOCAL) {
-            Ok(m) => m,
+        // Device-local memory from the shared placer (a range of a block, or an allocation of its own where the device requires
+        // one). The range goes back with the image; the block stays for the next picture and goes with the store's blocks
+        // (`NativeImages::drop` frees every block no image is in).
+        let placer = SharedPlacer::default();
+        let placed = match placer.place_on(c, image) {
+            Ok(p) => p,
             Err(e) => {
                 c.device.destroy_image(image, None);
                 return Err(e);
             }
         };
-        let free = |image: vk::Image, memory: vk::DeviceMemory| {
+        let free = |image: vk::Image| {
             c.device.destroy_image(image, None);
-            c.device.free_memory(memory, None);
+            placer.release_on(c, image);
         };
-        if let Err(e) = c.device.bind_image_memory(image, memory, 0) {
-            free(image, memory);
+        if let Err(e) = c.device.bind_image_memory(image, placed.memory, placed.offset) {
+            free(image);
             return Err(format!("bind display image: {e}"));
         }
         let (buf, bmem, ptr) = match c.host_buffer(bytes, vk::BufferUsageFlags::TRANSFER_SRC) {
             Ok(x) => x,
             Err(e) => {
-                free(image, memory);
+                free(image);
                 return Err(e);
             }
         };
@@ -154,7 +228,7 @@ pub fn pattern_picture(rec: &mut VkRecorder, width: u32, height: u32, layout: Di
         let out = rec.read_image(image, vk::ImageAspectFlags::COLOR, vk::Extent3D { width, height, depth: 1 }, bytes);
         c.device.destroy_buffer(buf, None);
         c.device.free_memory(bmem, None);
-        free(image, memory);
+        free(image);
         out.map_err(|e| format!("display read back: {e}"))
     }
 }
@@ -190,9 +264,78 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_title_sdr_word_proves_the_transfer_and_the_hdr_word_does_not() {
-        assert!(transfer_proven(0x8100_0000_2200_0000));
-        assert!(!transfer_proven(0x8100_0704_2200_0000));
+    fn the_saved_word_passes_under_its_layout_and_the_hdr_word_does_not() {
+        let sdr = [vk::ColorSpaceKHR::SRGB_NONLINEAR];
+        assert_eq!(display_for(0x8100_0000_2200_0000, vk::Format::A2B10G10R10_UNORM_PACK32, &sdr), Ok(DisplayLayout::A2B10G10R10));
+        assert_eq!(display_for(0x8100_0704_2200_0000, vk::Format::A2B10G10R10_UNORM_PACK32, &PICTURE_SPACES), Err(Field::HdrNotOffered));
+    }
+
+    #[test]
+    fn the_layout_is_the_images_own_and_only_a_format_outside_the_layouts_is_refused() {
+        let sdr = 0x8100_0000_2200_0000;
+        for other in [vk::Format::A2R10G10B10_UNORM_PACK32, vk::Format::R8G8B8A8_UNORM, vk::Format::B8G8R8A8_UNORM, vk::Format::R16G16B16A16_SFLOAT] {
+            assert_eq!(display_for(sdr, other, &PICTURE_SPACES).map(|l| l.format()), Ok(other), "{other:?}");
+        }
+        assert_eq!(display_for(sdr, vk::Format::UNDEFINED, &PICTURE_SPACES), Err(Field::ImageFormat));
+        // Any other word is drawn by the image's format too.
+        for word in [0x8100_0000_2200_0001u64, 0x8100_0000_2300_0000, 0x8100_0000_0000_0000, 0x8000_0000_2200_0000, 0, u64::MAX] {
+            assert!(display_for(word, vk::Format::A2B10G10R10_UNORM_PACK32, &PICTURE_SPACES).is_ok(), "{word:#018x}");
+        }
+    }
+
+    fn halves(v: [f32; 4]) -> Vec<u8> {
+        // The test's own encoder for the values it uses (exact halves: 0, 0.25, 0.5, 1, 2, -1).
+        let h = |x: f32| -> u16 {
+            match x {
+                0.0 => 0x0000,
+                0.25 => 0x3400,
+                0.5 => 0x3800,
+                1.0 => 0x3C00,
+                2.0 => 0x4000,
+                -1.0 => 0xBC00,
+                _ => panic!("no half for {x}"),
+            }
+        };
+        v.iter().flat_map(|&x| h(x).to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn half_float_pixels_are_scaled_clamped_and_the_swizzle_exchanges_red_and_blue() {
+        assert_eq!(DisplayLayout::Rgba16F.bytes_per_pixel(), 8);
+        assert_eq!(DisplayLayout::of(vk::Format::R16G16B16A16_SFLOAT), Some(DisplayLayout::Rgba16F));
+        assert_eq!(f16_to_f32(0x3C00), 1.0);
+        assert_eq!(f16_to_f32(0x3800), 0.5);
+        assert_eq!(f16_to_f32(0xBC00), -1.0);
+        assert_eq!(f16_to_f32(0x0001), 2f32.powi(-24), "the smallest subnormal");
+        assert!(f16_to_f32(0x7C00).is_infinite() && f16_to_f32(0x7E00).is_nan());
+        let raw = halves([1.0, 0.5, 0.0, 1.0]);
+        assert_eq!(display_rgba8(DisplayLayout::Rgba16F, &raw, 1, 1), vec![255, 128, 0, 255]);
+        // Out of range values are clamped (2 is white, -1 black).
+        assert_eq!(display_rgba8(DisplayLayout::Rgba16F, &halves([2.0, -1.0, 0.0, 0.0]), 1, 1), vec![255, 0, 0, 255]);
+        // The B-first word's swizzle.
+        assert_eq!(display_rgba8_with(DisplayLayout::Rgba16F, &raw, 1, 1, false, true), vec![0, 128, 255, 255]);
+    }
+
+    #[test]
+    fn a_linear_word_is_encoded_by_the_srgb_function_in_every_layout_and_the_plain_path_changes_nothing() {
+        // sRGB encode (IEC 61966-2-1): 0 -> 0, 1 -> 1, 0.25 linear -> 0.5370 (137), 0.5 linear -> 0.7354 (188), 0.002 linear -> 12.92 * 0.002 (7 / 255 = 0.0275... rounds to 7).
+        let f = halves([0.25, 0.5, 1.0, 1.0]);
+        assert_eq!(display_rgba8_with(DisplayLayout::Rgba16F, &f, 1, 1, true, false), vec![137, 188, 255, 255]);
+        assert_eq!(display_rgba8_with(DisplayLayout::Rgba16F, &f, 1, 1, false, false), display_rgba8(DisplayLayout::Rgba16F, &f, 1, 1));
+        // 8-bit: 64/255 = 0.251 linear -> 137; 0 and 255 stay.
+        assert_eq!(display_rgba8_with(DisplayLayout::Rgba8, &[64, 0, 255, 9], 1, 1, true, false), vec![137, 0, 255, 255]);
+        assert_eq!(display_rgba8_with(DisplayLayout::Bgra8, &[64, 0, 255, 9], 1, 1, true, false), vec![255, 0, 137, 255]);
+        // 10-bit: red 1023 stays, 0 stays, 256/1023 = 0.2503 linear -> 137.
+        let w: u32 = 3 << 30 | 0 << 20 | 256 << 10 | 1023;
+        assert_eq!(display_rgba8_with(DisplayLayout::A2B10G10R10, &w.to_le_bytes(), 1, 1, true, false), vec![255, 137, 0, 255]);
+        assert_eq!(display_rgba8_with(DisplayLayout::A2B10G10R10, &w.to_le_bytes(), 1, 1, false, false), display_rgba8(DisplayLayout::A2B10G10R10, &w.to_le_bytes(), 1, 1));
+        // The encode is monotone over the whole range of a byte.
+        let mut last = 0;
+        for v in 0..=255u8 {
+            let e = display_rgba8_with(DisplayLayout::Rgba8, &[v, v, v, 0], 1, 1, true, false)[0];
+            assert!(e >= last && e >= v, "{v}");
+            last = e;
+        }
     }
 
     #[test]

@@ -101,6 +101,8 @@ pub(super) struct ObjectView {
     pub trap_present: u32,
     /// The stage's own float mode, from the RSRC1 pair of its header (`rdna::translate::floatmode`).
     pub float_mode: rdna::translate::floatmode::FloatMode,
+    /// The stage's own VGPR allocation, the VGPRS field of the same RSRC1 pair (`rdna::translate::Spec::vgprs`).
+    pub vgprs: u8,
 }
 
 /// `SPI_SHADER_PGM_RSRC2_{GS,PS}__USER_SGPR_MASK` 0x3E (bits 5:1) and `__USER_SGPR_MSB_MASK` 0x08000000 (bit 27), as
@@ -163,11 +165,11 @@ impl ObjectView {
         // The stage's RSRC1 (FLOAT_MODE, DX10_CLAMP, IEEE_MODE, FP16_OVFL): a header without it refuses by name.
         let (rsrc1_pair, stage) = if kind == BUNDLE_VERTEX { (GS_RSRC1_PAIR, rdna::translate::Stage::Vertex) } else { (PS_RSRC1_PAIR, rdna::translate::Stage::Fragment) };
         let mut found = object[sh_at].chunks_exact(8).filter(|p| rd32(p, 0) == Some(rsrc1_pair)).map(|p| rd32(p, 4).unwrap());
-        let float_mode = match (found.next(), found.next()) {
-            (Some(v), None) => rdna::translate::floatmode::FloatMode::from_rsrc1(stage, v),
+        let (float_mode, vgprs) = match (found.next(), found.next()) {
+            (Some(v), None) => (rdna::translate::floatmode::FloatMode::from_rsrc1(stage, v), (v & rdna::vgprs::FIELD_MASK) as u8),
             _ => return Err(rdna::translate::floatmode::refusal::HEADER_MISSING),
         };
-        Ok(Self { header, registered, user_sgprs: user_count(value), trap_present: value & rdna::translate::RSRC2_TRAP_PRESENT, float_mode })
+        Ok(Self { header, registered, user_sgprs: user_count(value), trap_present: value & rdna::translate::RSRC2_TRAP_PRESENT, float_mode, vgprs })
     }
 
     pub(super) fn vertex(&self) -> Option<VertexInputs> {
@@ -850,6 +852,23 @@ impl Entry {
 /// The canonical record of one variant of a pair: the stages' specs of the game files, made canonical as a draw's are
 /// (`tool::canonical_program`), then translated for the hashes, write bits and layout the record carries. `Err`: the
 /// refusal's name; `Ok((record, Some(name)))` is a record the translation refuses by name (`relayout`).
+/// The input words (`Spec::ps_words`) of a pixel stage of the game's own shader file: the draw's rule (`stagedecode::ps_words_of`) over the
+/// registers the shader object itself carries (SPI_BARYC_CNTL, and the raw SPI_PS_INPUT_CNTL_n of its interpolants; an absent pair is the
+/// register's reset value, `store_id::recorded_baryc`), so the whole-game key equals the key of a draw whose registers hold the same
+/// words, the default words included (a stage with none keeps its key). A wrapped channel on a device without per-vertex values is refused
+/// by name, as the draw refuses it. Cost: a few shifts per program, in the offline build; nothing per frame.
+pub(crate) fn file_ps_words(
+    device: &crate::gpu::native_frame::stagedecode::DeviceFacts, header: &[u8], input_addr: u32,
+) -> Result<rdna::translate::PsWords, &'static str> {
+    let baryc = super::super::store_id::recorded_baryc(header).map_err(|()| super::tool::PIXEL_INPUT_DIFFERS)?;
+    let controls = super::super::store_id::recorded_ps_input_words(header);
+    let words = crate::gpu::native_frame::stagedecode::ps_words_of(baryc, input_addr, &controls);
+    if !words.cyl_wrap.is_empty() && !device.barycentric {
+        return Err(rdna::translate::CYL_WRAP_UNOFFERED);
+    }
+    Ok(words)
+}
+
 pub(super) fn build_program(
     device: &crate::gpu::native_frame::stagedecode::DeviceFacts, push_fits: super::fromsave::PushFits, vs: &Entry, form: Option<u8>,
     vs_resources: &[ResSpec], ps: Option<(&Entry, &MrtClasses, &[ResSpec])>,
@@ -861,6 +880,7 @@ pub(super) fn build_program(
     let vertex = vs.stage.view.vertex().ok_or("object_stage_kind")?;
     let mut vspec = file_vertex_spec(device, vs.stage.view.user_sgprs, vs.stage.view.trap_present, vertex.wave64, form);
     vspec.float_mode = Some(vs.stage.view.float_mode);
+    vspec.vgprs = Some(rdna::vgprs::Allocation::of_field(u32::from(vs.stage.view.vgprs), vspec.wave64));
     vspec.clip_planes = true;
     vspec.resources = vs_resources.to_vec();
     let record = |stage: &Stage, spec: &rdna::translate::Spec| StageRecord {
@@ -872,7 +892,9 @@ pub(super) fn build_program(
             let px = entry.stage.view.pixel().ok_or("object_stage_kind")?;
             let mut spec = file_pixel_spec(device, entry.stage.view.user_sgprs, entry.stage.view.trap_present, px.wave64, px.input_addr, px.early_tests, px.export_formats, *classes, Vec::new());
             spec.float_mode = Some(entry.stage.view.float_mode);
+            spec.vgprs = Some(rdna::vgprs::Allocation::of_field(u32::from(entry.stage.view.vgprs), spec.wave64));
             spec.resources = resources.to_vec();
+            spec.ps_words = file_ps_words(device, &entry.stage.view.header, px.input_addr)?;
             Some((record(&entry.stage, &spec), entry.stage.clone()))
         }
         None => None,
@@ -964,6 +986,7 @@ pub(super) fn relayout(canon: &mut super::Program, push_fits: super::fromsave::P
     canon.push = push_fits(&outs) || vt.spec.bindless;
     (canon.flags, canon.sgpr_pc, canon.bindings) = super::layout::layout(&vt, pt.as_ref(), canon.push);
     let finish = |stage: &mut StageRecord, t: &crate::gpu::shaders::Translated| {
+        super::floatcensus::note_module(&t.out.spirv);
         stage.spirv_hash = super::words_hash(&crate::gpu::spirv_code::module_code_for_objects(&t.out.spirv));
         stage.write_bits = Some(t.plan.resources.iter().map(|resource| ResourceWriteBits {
             written: resource.written,

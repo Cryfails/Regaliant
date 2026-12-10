@@ -28,10 +28,6 @@ use crate::gpu::vk::import_type::{import_memory_type, ImportTypeRefusal, IMPORT_
 use ash::vk;
 use rdna::analysis::{self, ResKind};
 use rdna::translate::{self as tr, MrtSpec, ResSpec, Spec, Stage};
-use std::sync::Mutex;
-
-/// One device test at a time (the queue and the table are shared).
-static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
 /// Work-groups and lanes of the dispatch: 32 x 32 = 1024 invocations over 32 work-groups.
 const GROUPS: u32 = 32;
@@ -126,6 +122,8 @@ fn spec(resources: Vec<ResSpec>) -> Spec {
         lane_identity: false,
         vertex_input_limit: None,
         float_mode: None,
+        vgprs: None,
+        ps_words: rdna::translate::PsWords::default(),
     }
 }
 
@@ -417,7 +415,7 @@ const TICKET_INIT: [(usize, u32); 4] = [(8, u32::MAX), (24, 0x7FFF_FFFF), (28, 0
 #[test]
 #[ignore = "needs the device (stage exam)"]
 fn atomics_over_an_imported_window_are_atomic_across_work_groups_and_equal_an_ordinary_buffer() {
-    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = crate::mem::test_state::DEVICE.lock();
     let Some(c) = device() else { return };
     let ticket = ticket_program();
     let cas = cmpswap_program();
@@ -456,7 +454,7 @@ fn atomics_over_an_imported_window_are_atomic_across_work_groups_and_equal_an_or
 #[ignore = "needs the device (stage exam)"]
 fn a_compare_swap_that_does_not_hold_leaves_the_window_unchanged() {
     // Must change nothing: where the compare fails (`tmp != cmp`) the dword keeps its value (ISA: `MEM[ADDR] = (tmp == cmp) ? src : tmp`).
-    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = crate::mem::test_state::DEVICE.lock();
     let Some(c) = device() else { return };
     let mut words = vec![v_mov(4, 9), v_mov(5, 7)];
     words.extend(mubuf("buffer_atomic_cmpswap", 4, None, 8, false));
@@ -483,12 +481,13 @@ fn the_not_coherent_refusal_keeps_its_name_from_the_device_import_to_the_window_
     assert_eq!(name::IMPORT_NOT_COHERENT, "import_not_coherent");
     assert_eq!(IMPORT_NOT_COHERENT, name::IMPORT_NOT_COHERENT, "the rule's name is the scorer's name");
     let vk = include_str!("../vk/mod.rs");
-    let live = include_str!("live.rs");
+    // The window book (the `VkWindows` import and its name mapping) lives in winhost.rs since the host seam (piece ex2livewinsea).
+    let book = include_str!("winhost.rs");
     // The import asks the pure rule (tested below over made-up reports) for its type and passes its refusal text on.
     assert!(vk.contains("import_type::import_memory_type(&self.mem_props, bits, coherent_only)"), "the import calls the pure rule");
     assert!(vk.contains("return Err(refusal.text(bits));"), "the refusal's text is the rule's");
     // The window book keeps that name apart from the other import failures.
-    assert!(live.contains("if e == name::IMPORT_NOT_COHERENT { name::IMPORT_NOT_COHERENT } else { name::IMPORT_FAILED }"));
+    assert!(book.contains("if e == name::IMPORT_NOT_COHERENT { name::IMPORT_NOT_COHERENT } else { name::IMPORT_FAILED }"));
     // And no device id, vendor or driver decides it: the import code names none.
     let import = &vk[vk.find("fn import_host_mode").unwrap()..];
     let import = &import[..import.find("pub fn bar_buffer").unwrap()];
@@ -645,7 +644,7 @@ fn the_rule_picks_what_the_engine_picked_before_on_every_report_of_a_sweep() {
 #[test]
 #[ignore = "needs the device (stage exam)"]
 fn the_real_device_gets_the_same_type_index_as_before_and_the_window_is_imported_when_it_lists_a_coherent_type() {
-    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = crate::mem::test_state::DEVICE.lock();
     let Some(c) = device() else { return };
     // The device's own report and the import bits for a window of the engine's kind.
     let align = import_align(c);

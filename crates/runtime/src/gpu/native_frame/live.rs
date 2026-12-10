@@ -21,7 +21,6 @@
 //! to the game's CPU once the completion thread has seen the batch's value. A label the game waits on is written by the
 //! CPU after that (`submit/mod.rs`), never before the work it follows.
 
-use super::importrule::{self, Class};
 use super::compute::{At, ComputeSlotSource, CsGpu, DispatchPacket, DispatchSink, GuestRange, SeamCompute, Verdict, refusal};
 use super::draw::DrawLane;
 use super::effects::{FlipInfo, Host, LiveCp, LiveHost, StreamWords, Words};
@@ -273,6 +272,10 @@ pub trait Windows: Send + Sync {
     fn device_runs(&self) -> Option<DeviceRuns> {
         None
     }
+    /// The gfx flip ended epoch `cur - 1`: `cur` is the epoch recorded from now on and `complete` the newest epoch every queue has
+    /// finished (`Epochs`); `lost`: the session stopped (nothing may be freed after it). Windows no incomplete epoch used may be dropped
+    /// and freed here (`winhost`). Nothing for a host without a lifecycle.
+    fn end_epoch(&self, _cur: u64, _complete: Option<u64>, _lost: bool) {}
 }
 
 /// The run table of windows given as (start, end, device address of start), in any order: sorted by start, a window that overlaps an
@@ -310,6 +313,10 @@ pub struct LiveArena {
     fresh_any: std::sync::atomic::AtomicBool,
     /// The one range a hook keeps a cached verdict for (`watch`).
     watched: Watch,
+    /// GPU reads refused as `gpu_read_of_pending_cp_effect` (`QueueArena::locate`) since the last `take_cp_effect_reads`.
+    cp_effect_reads: AtomicU64,
+    /// The same, over the process's life (the NFRAME LIVE row).
+    cp_effect_reads_total: AtomicU64,
 }
 
 /// A range whose native writes are counted for a cached hook verdict: `seq` is even while the range is stable and grows by 2 with every native
@@ -340,7 +347,20 @@ impl LiveArena {
             fresh: Mutex::new(Vec::new()),
             fresh_any: std::sync::atomic::AtomicBool::new(false),
             watched: Watch::default(),
+            cp_effect_reads: AtomicU64::new(0),
+            cp_effect_reads_total: AtomicU64::new(0),
         }
+    }
+
+    /// A GPU read was refused as `gpu_read_of_pending_cp_effect`.
+    fn note_cp_effect_read(&self) {
+        self.cp_effect_reads.fetch_add(1, Ordering::Relaxed);
+        self.cp_effect_reads_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The refusals not yet named in a skip list (`LiveCp::end_submission`).
+    pub fn take_cp_effect_reads(&self) -> u64 {
+        self.cp_effect_reads.swap(0, Ordering::AcqRel)
     }
 
     /// Watches `[start, start + len)` for the cached verdict of a hook and returns the watch's sequence (even): while it stays the
@@ -530,6 +550,52 @@ impl Arena for LiveArena {
     /// (`resolve.rs`). Without it a draw or dispatch whose descriptors or arguments a shader wrote is refused (`desc_gpu_resolver_no_ring`).
     fn device_runs(&self) -> Option<DeviceRuns> {
         self.win.device_runs()
+    }
+}
+
+/// The arena as one queue's GPU readers see it (what a draw or dispatch of the queue is given): [`LiveArena`], with one rule added to
+/// `locate`: a range that a CPU effect pending in any queue (a RELEASE_MEM label or stamp, a deferred word) will write, and that
+/// this queue's recorded work is not ordered after, is refused by name (`gpu_read_of_pending_cp_effect`, `submit/pending.rs`).
+/// A binding is a window the GPU may read, so one the shader also writes is refused the same. The CP's own stream writes
+/// (`LiveQueue::locate`) do not pass through here. Cost per range: one relaxed load when no CPU effect is pending (see
+/// `Spine::gpu_read_hits_cp_effect`).
+pub struct QueueArena<'a> {
+    inner: &'a LiveArena,
+    spine: &'a Spine,
+    slot: usize,
+}
+
+impl<'a> QueueArena<'a> {
+    pub fn new(inner: &'a LiveArena, spine: &'a Spine, slot: usize) -> QueueArena<'a> {
+        QueueArena { inner, spine, slot }
+    }
+}
+
+impl Arena for QueueArena<'_> {
+    fn locate(&self, r: GuestRange) -> Result<BufRef, &'static str> {
+        if let Some(end) = r.base.checked_add(r.len) {
+            if self.spine.gpu_read_hits_cp_effect(self.slot, r.base, end) {
+                self.inner.note_cp_effect_read();
+                return Err(super::submit::pending::GPU_READ_OF_PENDING_CP_EFFECT);
+            }
+        }
+        self.inner.locate(r)
+    }
+
+    fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
+        self.inner.read(r, out)
+    }
+
+    fn save_hole(&self, r: GuestRange) -> Option<&str> {
+        self.inner.save_hole(r)
+    }
+
+    fn gpu_written(&self, r: GuestRange) -> bool {
+        self.inner.gpu_written(r)
+    }
+
+    fn device_runs(&self) -> Option<DeviceRuns> {
+        self.inner.device_runs()
     }
 }
 
@@ -810,6 +876,18 @@ impl SpineRecorder {
         self.pending_images.clear();
         self.pending_bufs.clear();
         Ok(cb)
+    }
+
+    /// The LOD_STATS packet's kernel (`lodfeed::record`): the entries of the game's buffer `dst` from the feedback buffer, which is reset. A shader
+    /// write of `dst` as far as the books go (the game's CPU does not see it until the batch is done).
+    fn cp_lod_stats(&mut self, dst: BufRef, plan: &super::lodfeed::PacketPlan, ring: u64) -> Result<(), &'static str> {
+        if dst.offset % 4 != 0 || dst.len != rdna::translate::lodfeed::GAME_BYTES {
+            return Err(CP_UNALIGNED);
+        }
+        super::lodfeed::ready()?;
+        let cb = self.order_cp()?;
+        self.use_buffer(dst, Use::Write, true, crate::heapprobe::KIND_FILL);
+        super::lodfeed::record(cb, &dst, plan, ring, self.slot as u32)
     }
 
     /// A consumer call (a command the reader hands the engine) begins: the uses the lists hold are a command's that never took its command
@@ -2085,6 +2163,8 @@ impl LiveShared {
         let snap: [u64; MAX_QUEUES] = std::array::from_fn(|s| spine.recorded_through(s));
         let tick = self.flight.now();
         let (cur, complete) = self.epochs.lock().end_quiet(snap, tick, &|s| spine.done_value(s), &|t| self.flight.clear(t));
+        // The windows' lifecycle pass (`winhost`): drops the cold windows under pressure, frees those whose epoch is complete.
+        self.arena.win.end_epoch(cur, complete, spine.fatal().is_some());
         // The refusal ring of the epoch that ended is retired and the next one is current; the rings of the epochs that are complete are read
         // (the holes the resolver and the programs' refusal sites named are counted and logged as every hole is) and given back.
         if let Some(rings) = self.rings.get() {
@@ -2211,16 +2291,38 @@ pub struct LockedImages {
     /// (`ImageStore::take_attempted`; two buffers, reused).
     attempts: Vec<Span>,
     wrote: Vec<Span>,
+    /// The command (`At::cmd`) this queue's consumer call serves (`Unrun::NO_CMD` outside one): every method that books a write tells the
+    /// store this and the queue's slot first, under the lock it takes for that method (another queue's call may have set both since).
+    cmd: u64,
 }
 
 impl LockedImages {
     pub fn new(shared: Arc<LiveShared>, slot: usize) -> LockedImages {
-        LockedImages { shared, slot, fetched: false, touched: false, attempts: Vec::new(), wrote: Vec::new() }
+        LockedImages { shared, slot, fetched: false, touched: false, attempts: Vec::new(), wrote: Vec::new(), cmd: Unrun::NO_CMD }
+    }
+
+    /// Tells the store, which every queue shares, whose call it serves: the queue's slot (the spans a write books are listed for this
+    /// queue's `take_attempted`) and the call's command key (`set_command`: the store's `bound_writer` guard, `surface_alias`, names the
+    /// command that bound a surface for writing). Cost: two field stores under the lock the method already holds.
+    fn caller(&self, store: &mut dyn ImageStore) {
+        store.live_caller(self.slot);
+        store.set_command(self.cmd);
+    }
+
+    /// A call that was skipped or refused and may have written where no bounded range says (`Unrun::unknown`, a device-ranged write):
+    /// no fill proof of the store holds any more (`memory_write_unknown`, as the replay's `with_ctx` does after such a command). One
+    /// compare of two counters when it did not; one take of the store when it did.
+    pub fn void_unknown(&mut self, delta: &Unrun) {
+        if delta.unknown > 0 || delta.ranged > 0 {
+            self.shared.lock_images().0.memory_write_unknown();
+        }
     }
 
     /// The consumer call ended, in one take of the image store (none when the call touched no surface): the bases it fetched for writing or
     /// would have written are listed (`attempted`).
     pub fn finish(&mut self) {
+        // (Outside a call the store is told no command: a CP operation is `Unrun::NO_CMD`.)
+        self.cmd = Unrun::NO_CMD;
         self.attempts.clear();
         self.wrote.clear();
         if self.fetched || self.touched {
@@ -2258,14 +2360,14 @@ impl LockedImages {
 impl ImageStore for LockedImages {
     fn texture(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool) -> Result<Surface, &'static str> {
         let mut g = self.shared.lock_images();
-        g.0.live_caller(self.slot);
+        self.caller(&mut *g.0);
         let r = g.0.texture(io, tsharp, write);
         Self::fetched(&mut self.fetched, r)
     }
 
     fn texture_used(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> Result<Surface, &'static str> {
         let mut g = self.shared.lock_images();
-        g.0.live_caller(self.slot);
+        self.caller(&mut *g.0);
         let r = g.0.texture_used(io, tsharp, write, uses);
         Self::fetched(&mut self.fetched, r)
     }
@@ -2280,25 +2382,21 @@ impl ImageStore for LockedImages {
 
     fn texture_copy(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], uses: ImageUses) -> Result<Surface, &'static str> {
         let mut g = self.shared.lock_images();
-        g.0.live_caller(self.slot);
+        self.caller(&mut *g.0);
         let r = g.0.texture_copy(io, tsharp, uses);
         Self::fetched(&mut self.fetched, r)
     }
 
-    fn sampler_compare_stand_in(&mut self, ssharp: &[u32; 4]) -> Result<vk::Sampler, &'static str> {
-        self.shared.lock_images().0.sampler_compare_stand_in(ssharp)
-    }
-
     fn color_target(&mut self, io: &mut Io<'_>, regs: &Regs, slot: u32) -> Result<Surface, &'static str> {
         let mut g = self.shared.lock_images();
-        g.0.live_caller(self.slot);
+        self.caller(&mut *g.0);
         let r = g.0.color_target(io, regs, slot);
         Self::fetched(&mut self.fetched, r)
     }
 
     fn depth_target(&mut self, io: &mut Io<'_>, regs: &Regs) -> Result<Surface, &'static str> {
         let mut g = self.shared.lock_images();
-        g.0.live_caller(self.slot);
+        self.caller(&mut *g.0);
         let r = g.0.depth_target(io, regs);
         Self::fetched(&mut self.fetched, r)
     }
@@ -2332,7 +2430,9 @@ impl ImageStore for LockedImages {
     }
 
     fn mark_written(&mut self, base: u64) {
-        self.shared.lock_images().0.mark_written(base)
+        let mut g = self.shared.lock_images();
+        self.caller(&mut *g.0);
+        g.0.mark_written(base)
     }
 
     fn memory_written(&mut self, r: GuestRange) {
@@ -2356,7 +2456,9 @@ impl ImageStore for LockedImages {
     }
 
     fn memory_filled(&mut self, io: &mut Io<'_>, r: GuestRange, byte: u8) {
-        self.shared.lock_images().0.memory_filled(io, r, byte)
+        let mut g = self.shared.lock_images();
+        self.caller(&mut *g.0);
+        g.0.memory_filled(io, r, byte)
     }
 
     fn meta_filled(&mut self, r: GuestRange, word: u32) {
@@ -2373,29 +2475,33 @@ impl ImageStore for LockedImages {
 
     fn refused_write(&mut self, base: u64) {
         let mut g = self.shared.lock_images();
-        g.0.live_caller(self.slot);
+        self.caller(&mut *g.0);
         g.0.refused_write(base);
         self.touched = true;
     }
 
     fn mark_written_levels(&mut self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) {
-        self.shared.lock_images().0.mark_written_levels(base, lo, hi, layers)
+        let mut g = self.shared.lock_images();
+        self.caller(&mut *g.0);
+        g.0.mark_written_levels(base, lo, hi, layers)
     }
 
     fn mark_written_layers(&mut self, base: u64, layers: (u32, u32)) {
-        self.shared.lock_images().0.mark_written_layers(base, layers)
+        let mut g = self.shared.lock_images();
+        self.caller(&mut *g.0);
+        g.0.mark_written_layers(base, layers)
     }
 
     fn refused_write_levels(&mut self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) {
         let mut g = self.shared.lock_images();
-        g.0.live_caller(self.slot);
+        self.caller(&mut *g.0);
         g.0.refused_write_levels(base, lo, hi, layers);
         self.touched = true;
     }
 
     fn refused_write_layers(&mut self, base: u64, layers: (u32, u32)) {
         let mut g = self.shared.lock_images();
-        g.0.live_caller(self.slot);
+        self.caller(&mut *g.0);
         g.0.refused_write_layers(base, layers);
         self.touched = true;
     }
@@ -2420,8 +2526,10 @@ impl ImageStore for LockedImages {
         self.shared.lock_images().0.unproven_contents_why(base, lo, hi, layers)
     }
 
+    /// The command this queue's call serves: kept here and handed to the store with the slot by each method that books a write
+    /// (`caller`), so a fetch another queue made between two methods cannot give the write the wrong command or the wrong slot.
     fn set_command(&mut self, seq: u64) {
-        self.shared.lock_images().0.set_command(seq)
+        self.cmd = seq;
     }
 
     fn dump_facts(&self, base: u64, level: u32, layer: u32) -> Option<DumpFacts> {
@@ -2507,14 +2615,16 @@ impl ImageStore for LockedImages {
     /// The pre-draw copy of a plane of the depth target the draw also writes (the strict path; the store's own refusal when it cannot hold it).
     fn texture_pre_draw_copy(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], uses: ImageUses) -> Result<Surface, &'static str> {
         let mut g = self.shared.lock_images();
-        g.0.live_caller(self.slot);
+        self.caller(&mut *g.0);
         let r = g.0.texture_pre_draw_copy(io, tsharp, uses);
         Self::fetched(&mut self.fetched, r)
     }
 
     /// The write's proven cover reaches the store as it is (the trait default would book `Must::Whole` for every write).
     fn mark_written_cover(&mut self, base: u64, lo: u32, hi: u32, layers: (u32, u32), must: crate::gpu::native_frame::images::Must) {
-        self.shared.lock_images().0.mark_written_cover(base, lo, hi, layers, must)
+        let mut g = self.shared.lock_images();
+        self.caller(&mut *g.0);
+        g.0.mark_written_cover(base, lo, hi, layers, must)
     }
 
     fn census_names(&self) -> Vec<(&'static str, u64)> {
@@ -2562,10 +2672,48 @@ impl LiveQueue {
         self.shared.arena.locate(r)
     }
 
+    /// A CP write over `ranges`, recorded or not: a fill the image store proved over them no longer holds (`memory_written`, as the replay's
+    /// `cp_op` calls it before every CP operation). One take of the image store for all of them; the store's answer is a range test of its
+    /// proofs.
+    fn void_fills(&self, ranges: &[GuestRange]) {
+        if ranges.is_empty() {
+            return;
+        }
+        let mut g = self.shared.lock_images();
+        for &r in ranges {
+            g.0.memory_written(r);
+        }
+    }
+
     fn unrecorded(&self, r: GuestRange, why: &'static str) -> &'static str {
         self.shared.note_unrecorded(r, self.slot, &self.spine, why);
         self.holes.lock().note(why, 1);
         why
+    }
+}
+
+impl super::lodfeed::LodSink for LiveQueue {
+    /// The packet is a point in this queue's stream: the kernel that writes the game's entries and resets the feedback buffer is recorded here,
+    /// behind the draws and dispatches that counted before it. An interval with a taint writes nothing (reset only) and the packet is skipped
+    /// by the taint's name, the range of the game's buffer on the book as not written (a read of it stops, as a read of a refused writer's).
+    fn lod_stats(&self, addr: u64, size: u32, flags: u32) -> Result<(), &'static str> {
+        let Some(plan) = super::lodfeed::plan_process_packet(addr, size, flags)? else { return Ok(()) };
+        let d = GuestRange { base: addr, len: rdna::translate::lodfeed::GAME_BYTES };
+        let ring = self.shared.rings.get().map_or(0, |r| r.current().addr);
+        let done = (|| {
+            let b = self.locate(d)?;
+            self.rec.lock().cp_lod_stats(b, &plan, ring)
+        })();
+        match done {
+            Ok(()) => {
+                self.shared.cut_fresh(&self.spine);
+                match plan.taints.first() {
+                    Some(why) => Err(self.unrecorded(d, *why)),
+                    None => Ok(()),
+                }
+            }
+            Err(n) => Err(self.unrecorded(d, n)),
+        }
     }
 }
 
@@ -2578,7 +2726,10 @@ impl LiveCp for LiveQueue {
         // Each run of adjacent words is one update of the game's memory in the stream (the stream is their one writer).
         let mut recorded = 0;
         let mut refused = None;
-        for (addr, vals) in runs(words) {
+        let rs = runs(words);
+        let spans: Vec<GuestRange> = rs.iter().map(|(a, v)| GuestRange { base: *a, len: 4 * v.len() as u64 }).collect();
+        self.void_fills(&spans);
+        for (addr, vals) in rs {
             let r = GuestRange { base: addr, len: 4 * vals.len() as u64 };
             let done = (|| {
                 let b = self.locate(r)?;
@@ -2603,10 +2754,13 @@ impl LiveCp for LiveQueue {
     fn cpu_words(&self, words: &[(u64, u32)], batch: u64, stream: bool) -> Result<(), &'static str> {
         self.shared.arena.note_cp_words(words, self.slot, batch);
         self.shared.cut_fresh(&self.spine);
+        let rs = runs(words);
+        let spans: Vec<GuestRange> = rs.iter().map(|(a, v)| GuestRange { base: *a, len: 4 * v.len() as u64 }).collect();
+        self.void_fills(&spans);
         if !stream {
             return Ok(());
         }
-        for (addr, vals) in runs(words) {
+        for (addr, vals) in rs {
             let r = GuestRange { base: addr, len: 4 * vals.len() as u64 };
             let done = (|| {
                 let b = self.locate(r)?;
@@ -2616,11 +2770,14 @@ impl LiveCp for LiveQueue {
                 return Err(self.unrecorded(r, if n == hole::ARENA_GAP { name::CP_NOT_RECORDED } else { n }));
             }
         }
+        // (The stream wrote them at their place: this queue's later GPU reads of them are ordered after that write.)
+        self.spine.mark_streamed(self.slot, batch, words);
         Ok(())
     }
 
     fn copy(&self, dst: u64, src: u64, bytes: u64) -> Result<(), &'static str> {
         let (s, d) = (GuestRange { base: src, len: bytes }, GuestRange { base: dst, len: bytes });
+        self.void_fills(&[d]);
         let done = (|| {
             let (sb, db) = (self.locate(s)?, self.locate(d)?);
             self.rec.lock().cp_copy(sb, db)
@@ -2634,6 +2791,7 @@ impl LiveCp for LiveQueue {
 
     fn fill(&self, dst: u64, value: u32, bytes: u64) -> Result<(), &'static str> {
         let d = GuestRange { base: dst, len: bytes };
+        self.void_fills(&[d]);
         let done = (|| {
             let b = self.locate(d)?;
             self.rec.lock().cp_fill(b, value)
@@ -2690,6 +2848,9 @@ impl LiveCp for LiveQueue {
         for (n, c) in self.holes.lock().take() {
             skips.note_count(n, c);
         }
+        // Named apart from the holes: GPU reads refused over a pending CPU effect, and addresses the write history could not record.
+        skips.note_count(super::submit::pending::GPU_READ_OF_PENDING_CP_EFFECT, self.shared.arena.take_cp_effect_reads());
+        skips.note_count(super::submit::pending::WRITE_HISTORY_FULL, self.spine.take_hist_full(self.slot));
     }
 }
 
@@ -2725,17 +2886,20 @@ impl DispatchSink for LiveDispatch {
             }
         }
         let mut delta = Unrun { cmd: at.seq, ..Unrun::default() };
+        self.images.set_command(at.cmd());
         let mut rec = self.rec.lock();
         rec.begin_call();
         let mut holes = LiveHoles::new(self.holes.clone());
         // (A descriptor word a pending GPU write covers is refused by the arena, `desc_block_gpu_written`, and the dispatch is a
         // named hole; nothing is read back.)
         let verdict = {
-            let mut cx = Ctx::live_call(Io { arena: &*sh.arena, rec: &mut *rec, holes: &mut holes }, &mut self.images, &*sh.shaders, UnrunBook::live_call(&sh.book, &mut delta));
+            let qa = QueueArena::new(&sh.arena, &self.spine, self.slot);
+            let mut cx = Ctx::live_call(Io { arena: &qa, rec: &mut *rec, holes: &mut holes }, &mut self.images, &*sh.shaders, UnrunBook::live_call(&sh.book, &mut delta));
             sh.arm(&mut cx);
             self.consumer.dispatch(at, d, program, regs, &mut cx)
         };
         self.images.finish();
+        self.images.void_unknown(&delta);
         let (skipped, why) = match &verdict {
             Verdict::Done => (false, "dispatch_not_run"),
             Verdict::Skip(n) | Verdict::SkipDetail(n, _) => (true, *n),
@@ -2749,15 +2913,18 @@ impl DispatchSink for LiveDispatch {
         let sh = self.shared.clone();
         let _call = InCall::new(&sh.flight, self.slot);
         let mut delta = Unrun { cmd: at.seq, ..Unrun::default() };
+        self.images.set_command(at.cmd());
         let mut rec = self.rec.lock();
         rec.begin_call();
         let mut holes = LiveHoles::new(self.holes.clone());
         {
-            let mut cx = Ctx::live_call(Io { arena: &*sh.arena, rec: &mut *rec, holes: &mut holes }, &mut self.images, &*sh.shaders, UnrunBook::live_call(&sh.book, &mut delta));
+            let qa = QueueArena::new(&sh.arena, &self.spine, self.slot);
+            let mut cx = Ctx::live_call(Io { arena: &qa, rec: &mut *rec, holes: &mut holes }, &mut self.images, &*sh.shaders, UnrunBook::live_call(&sh.book, &mut delta));
             sh.arm(&mut cx);
             self.consumer.skipped_before(at, addr, regs, why, &mut cx);
         }
         self.images.finish();
+        self.images.void_unknown(&delta);
         sh.book_command(self.images.attempted(), self.images.written(), &delta, self.slot, &self.spine, Some(at), 0, holes.1, why, true);
         sh.call_time(self.slot);
     }
@@ -2798,6 +2965,7 @@ impl CommandHook for LiveDraws {
         let sh = self.shared.clone();
         let _call = InCall::new(&sh.flight, self.slot);
         let mut delta = Unrun { cmd: at.seq, ..Unrun::default() };
+        self.images.set_command(at.cmd());
         let mut rec = self.rec.lock();
         rec.begin_call();
         let mut holes = LiveHoles::new(self.holes.clone());
@@ -2816,7 +2984,8 @@ impl CommandHook for LiveDraws {
         let mut fallback = name::LIVE_DRAW_NOT_RUN;
         let mut skipped = true;
         if let Some(SendDraw(draw)) = lane.as_mut() {
-            let mut cx = Ctx::live_call(Io { arena: &*sh.arena, rec: &mut *rec, holes: &mut holes }, &mut self.images, &*sh.shaders, UnrunBook::live_call(&sh.book, &mut delta));
+            let qa = QueueArena::new(&sh.arena, &self.spine, self.slot);
+            let mut cx = Ctx::live_call(Io { arena: &qa, rec: &mut *rec, holes: &mut holes }, &mut self.images, &*sh.shaders, UnrunBook::live_call(&sh.book, &mut delta));
             sh.arm(&mut cx);
             // What the lane does with the draw: runs it (the gfx queue's), or skips it by a name.
             let refused = if !draw.runs() {
@@ -2847,6 +3016,7 @@ impl CommandHook for LiveDraws {
         // An open draw group still draws into its surfaces after this call: it keeps them pinned until the lane closes (a dispatch on
         // the gfx queue, the flip), so no other queue makes one larger or replaces it under the group.
         self.images.finish();
+        self.images.void_unknown(&delta);
         sh.book_command(self.images.attempted(), self.images.written(), &delta, self.slot, &self.spine, Some(&at), 0, holes.1, fallback, skipped);
         sh.call_time(self.slot);
     }
@@ -2950,235 +3120,12 @@ impl Host for GuardHost {
 // Windows over the game's memory (the device side)
 // ---------------------------------------------------------------------------------------------
 
-/// Windows are made in tiles of this size (clamped to the mapping): requests near each other share one import.
-const WINDOW: u64 = 1 << 20;
-/// The most windows kept (the driver's allocation count is the limit; a window is never freed in slice 1).
-const WINDOWS_MAX: usize = 2048;
-/// How far back a lookup looks for a window that holds a range.
-const LOOKBACK: usize = 256;
-
-struct Win {
-    end: u64,
-    buffer: vk::Buffer,
-    // (Never freed in slice 1: the memory handle is kept so the import stays alive.)
-    _memory: vk::DeviceMemory,
-    /// `Writable`: the game's pages imported in place. `ReadOnly`: a copy of pages the CPU cannot write, made once (`importrule`);
-    /// it is used while the memory map still shows those pages read-only.
-    class: Class,
-    /// The flip it was imported at (the fault reports' "since when").
-    born: u64,
-    /// The device address of the buffer's first byte (asked once, when the window was made; 0: the device gives no buffer an address).
-    dev: u64,
-}
-
-#[derive(Default)]
-struct WinState {
-    by_start: BTreeMap<u64, Win>,
-    by_buffer: HashMap<u64, u64>,
-    bytes: u64,
-    /// Windows (start, end) the driver refused to import, with the refusal's name: asked for again, they are answered from here
-    /// (a refused import is a driver call that fails, and a command asks for its range again at every dispatch).
-    failed: HashMap<(u64, u64), &'static str>,
-    /// Grows with every window made or dropped: the run table is made again when it differs (`Windows::device_runs`).
-    version: u64,
-    /// The run table of `version`.
-    table: Option<(u64, Arc<Vec<DevRun>>)>,
-}
-
-/// [`Windows`] on the process's Vulkan device: the game's memory imported in place (`VK_EXT_external_memory_host`), coherent
-/// memory types only.
-pub struct VkWindows {
-    align: u64,
-    state: Mutex<WinState>,
-}
-
-static IMPORTS: AtomicU64 = AtomicU64::new(0);
-static IMPORT_BYTES: AtomicU64 = AtomicU64::new(0);
-static IMPORT_FAILS: AtomicU64 = AtomicU64::new(0);
-/// Windows served by a copy of read-only pages, their bytes, and ranges refused by the rule (`importrule`).
-static SNAPSHOTS: AtomicU64 = AtomicU64::new(0);
-static SNAPSHOT_BYTES: AtomicU64 = AtomicU64::new(0);
-static REFUSED_CODE: AtomicU64 = AtomicU64::new(0);
-static REFUSED_MIXED: AtomicU64 = AtomicU64::new(0);
-
-/// The run of one class (`importrule`) around `addr` inside [lo, hi): the old core's `mapping_run` (gpu/exec.rs), ported, with the
-/// class of the run and the class of what follows it.
-fn mapping_run(addr: u64, lo: u64, hi: u64) -> Option<(u64, u64, Class, Option<Class>)> {
-    let (lo, hi) = crate::mem::same_backing(addr, lo, hi);
-    let st = crate::mem::MEM.lock();
-    let (start, end, class) = importrule::run_around(&st.vmas, addr, lo, hi)?;
-    Some((start, end, class, importrule::class_at(&st.vmas, end)))
-}
-
-impl VkWindows {
-    pub fn new() -> VkWindows {
-        let c = crate::gpu::vk::ctx();
-        let mut host = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
-        let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut host);
-        unsafe { c.instance.get_physical_device_properties2(c.pdev, &mut p2) };
-        VkWindows { align: host.min_imported_host_pointer_alignment.max(4096), state: Mutex::new(WinState::default()) }
-    }
-
-    /// Makes the window around [base, end): the old core's `import_once` rule (the mapping run clamps it, section-backed memory
-    /// imports its alias views), by the class of the run (`importrule`): writable pages are imported in place with a coherent memory
-    /// type only; read-only pages are copied once (the driver does not import them); code pages and a range that crosses classes are
-    /// refused by name.
-    fn import(&self, base: u64, end: u64) -> Result<(u64, u64, vk::Buffer, vk::DeviceMemory, Class), &'static str> {
-        let a = self.align;
-        let (lo, hi) = (base & !(WINDOW - 1), end.next_multiple_of(WINDOW));
-        let (vs, ve, class, next) = mapping_run(base, lo, hi).ok_or(hole::ARENA_GAP)?;
-        let class = match importrule::serve(class, ve, end, next) {
-            Ok(class) => class,
-            Err(n) => {
-                if n == name::IMPORT_CODE_PAGES {
-                    REFUSED_CODE.fetch_add(1, Ordering::Relaxed);
-                } else if n == name::IMPORT_MIXED_PROTECTION {
-                    REFUSED_MIXED.fetch_add(1, Ordering::Relaxed);
-                }
-                return Err(n);
-            }
-        };
-        let (mut start, mut stop) = (vs & !(a - 1), ve.next_multiple_of(a).min(ve));
-        if start < vs || stop <= start {
-            return Err(hole::ARENA_GAP);
-        }
-        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::INDEX_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER;
-        if class == Class::ReadOnly {
-            // Pages the CPU cannot write: the bytes are what they will be, so the device reads a copy made now (a system-memory buffer
-            // the CPU fills once; the GPU reads it across the bus). The copy is of the run, not of the request.
-            let n = stop - start;
-            let read_usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::INDEX_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER;
-            return match crate::gpu::vk::ctx().upload_buffer(n, read_usage) {
-                Ok((buffer, memory, ptr)) => {
-                    // SAFETY: [start, stop) is one run of mapped, readable pages (`run_around` found it in the memory map under its lock); the
-                    // buffer holds `n` bytes.
-                    unsafe { std::ptr::copy_nonoverlapping(start as *const u8, ptr, n as usize) };
-                    SNAPSHOTS.fetch_add(1, Ordering::Relaxed);
-                    SNAPSHOT_BYTES.fetch_add(n, Ordering::Relaxed);
-                    Ok((start, stop, buffer, memory, Class::ReadOnly))
-                }
-                Err(e) => {
-                    if IMPORT_FAILS.fetch_add(1, Ordering::Relaxed) < 8 {
-                        crate::warn!("native_frame live: copy of read-only {start:#x}..{stop:#x} refused: {e}");
-                    }
-                    Err(name::IMPORT_FAILED)
-                }
-            };
-        }
-        // Section-backed memory: the import is of the alias views (contiguous in one slot), the window narrowed to the
-        // binding when the run is not (gpu/exec.rs `import_once`, "Section-backed memory").
-        let mut alias = 0u64;
-        if crate::sections::on() || crate::mem::view_window(start) {
-            let slot = crate::sections::alias_slot_for(start, stop - start).or_else(|| {
-                (start, stop) = ((base & !(a - 1)).max(vs), end.next_multiple_of(a).min(ve));
-                crate::sections::alias_slot_for(start, stop - start).or_else(|| if crate::sections::on() { crate::mem::bridge_aliases(start, stop) } else { None })
-            });
-            let Some(slot) = slot else { return Err(hole::ARENA_GAP) };
-            alias = crate::sections::alias_of(0, slot);
-        }
-        match crate::gpu::vk::ctx().import_host_coherent(start + alias, stop - start, usage) {
-            Ok((buffer, memory, _)) => {
-                IMPORTS.fetch_add(1, Ordering::Relaxed);
-                IMPORT_BYTES.fetch_add(stop - start, Ordering::Relaxed);
-                Ok((start, stop, buffer, memory, Class::Writable))
-            }
-            Err(e) => {
-                if IMPORT_FAILS.fetch_add(1, Ordering::Relaxed) < 8 {
-                    crate::warn!("native_frame live: import of {start:#x}..{stop:#x} (alias {alias:#x}) refused: {e}");
-                }
-                Err(if e == name::IMPORT_NOT_COHERENT { name::IMPORT_NOT_COHERENT } else { name::IMPORT_FAILED })
-            }
-        }
-    }
-
-    /// Whether the pages of a copy made of [start, end) are still read-only (the memory map is asked under its lock).
-    fn still_read_only(start: u64, end: u64) -> bool {
-        let st = crate::mem::MEM.lock();
-        importrule::run_around(&st.vmas, start, start, end).is_some_and(|(s, e, class)| s == start && e >= end && class == Class::ReadOnly)
-    }
-}
-
-impl Default for VkWindows {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Windows for VkWindows {
-    fn window(&self, r: GuestRange) -> Result<BufRef, &'static str> {
-        let end = r.base + r.len;
-        let mut st = self.state.lock();
-        let mut stale = None;
-        if let Some((&start, w)) = st.by_start.range(..=r.base).rev().take(LOOKBACK).find(|(_, w)| w.end >= end) {
-            // A copy of read-only pages is the game's memory only while the pages stay read-only.
-            if w.class == Class::Writable || Self::still_read_only(start, w.end) {
-                return Ok(BufRef { buffer: w.buffer, offset: r.base - start, len: r.len });
-            }
-            stale = Some(start);
-        }
-        if let Some(start) = stale {
-            // (The old copy is kept alive, never freed: a command already recorded may still read it.)
-            st.by_start.remove(&start);
-            st.version += 1;
-        }
-        if st.by_start.len() >= WINDOWS_MAX {
-            return Err(name::IMPORT_LIMIT);
-        }
-        if let Some(&n) = st.failed.get(&(r.base & !(WINDOW - 1), end.next_multiple_of(WINDOW))) {
-            return Err(n);
-        }
-        let (start, stop, buffer, memory, class) = match self.import(r.base, end) {
-            Ok(w) => w,
-            Err(n) if n == name::IMPORT_FAILED || n == name::IMPORT_NOT_COHERENT => {
-                // The driver's answer for this window: not asked again.
-                let key = (r.base & !(WINDOW - 1), end.next_multiple_of(WINDOW));
-                return Err(*st.failed.entry(key).or_insert(n));
-            }
-            Err(n) => return Err(n),
-        };
-        st.bytes += stop - start;
-        st.by_buffer.insert(buffer.as_raw(), start);
-        st.by_start.insert(start, Win { end: stop, buffer, _memory: memory, class, born: crate::gpu::frame_now(), dev: crate::gpu::vk::ctx().buffer_address(buffer) });
-        st.version += 1;
-        Ok(BufRef { buffer, offset: r.base - start, len: r.len })
-    }
-
-    fn guest_of(&self, buffer: vk::Buffer) -> Option<u64> {
-        self.state.lock().by_buffer.get(&buffer.as_raw()).copied()
-    }
-
-    /// The windows that are the game's own pages in place (`Class::Writable`): a copy of read-only pages is the game's memory only while
-    /// the pages stay read-only, which a table the device keeps for a while cannot know, so a chain that ends in one is the resolver's
-    /// `desc_gpu_unmapped` (a named hole), never a read of a stale copy. Made again only when a window was made or dropped; the device
-    /// address of an imported buffer is asked once, when the window is made (`bufferDeviceAddress`; none: no table).
-    fn device_runs(&self) -> Option<DeviceRuns> {
-        let mut st = self.state.lock();
-        if let Some((v, runs)) = &st.table {
-            if *v == st.version {
-                return Some(DeviceRuns { version: *v + 1, runs: runs.clone() });
-            }
-        }
-        let mut wins = Vec::with_capacity(st.by_start.len());
-        for (&start, w) in st.by_start.iter().filter(|(_, w)| w.class == Class::Writable) {
-            if w.dev == 0 {
-                return None;
-            }
-            wins.push((start, w.end, w.dev));
-        }
-        let runs = Arc::new(run_table(wins));
-        let v = st.version;
-        st.table = Some((v, runs.clone()));
-        // (The resolver treats version 0 as "nothing sent": the table's own versions start at 1.)
-        Some(DeviceRuns { version: v + 1, runs })
-    }
-}
-
-impl VkWindows {
-    /// The imported windows as sorted `(start, end)` (the write-watch probe's runs, `wwprobe`).
-    fn ranges(&self) -> Vec<(u64, u64)> {
-        self.state.lock().by_start.iter().filter(|(_, w)| w.class == Class::Writable).map(|(&s, w)| (s, w.end)).collect()
-    }
-}
+// The windows' rules are in `winhost` (generic over the device and the memory map, so a fake host runs them in unit tests); the engine's
+// are `VkWindows` there. Here: the engine's windows by the static the memory manager's decommit rule asks.
+#[path = "winhost.rs"]
+mod winhost;
+pub use winhost::VkWindows;
+use winhost::VK_COUNTS;
 
 /// The live engine's windows, for the memory manager's decommit rule (`gpu::imports_may_cover`).
 static LIVE_WINDOWS: OnceLock<Arc<VkWindows>> = OnceLock::new();
@@ -3187,22 +3134,13 @@ static LIVE_WINDOWS: OnceLock<Arc<VkWindows>> = OnceLock::new();
 /// the window list is busy or no live engine is installed (the answer is not known; never waits, for the fatal-fault report).
 /// The fourth member is the flip the window was imported at.
 pub fn probe_window_covering(base: u64, len: u64) -> Result<Option<(u64, u64, &'static str, u64)>, ()> {
-    let w = LIVE_WINDOWS.get().ok_or(())?;
-    let st = w.state.try_lock().ok_or(())?;
-    let end = base.saturating_add(len);
-    Ok(st.by_start.range(..end).rev().take(LOOKBACK).find(|(_, w)| base < w.end).map(|(&s, w)| (s, w.end, if w.class == Class::Writable { "writable, imported in place" } else { "read-only copy" }, w.born)))
+    LIVE_WINDOWS.get().ok_or(())?.covering(base, len)
 }
 
 /// Whether a live window (never freed in slice 1) may cover guest [base, base+len): true also while the window list is busy
-/// (an import in progress, or a caller inside the memory manager's lock while `window` holds the list and takes that lock).
-/// False when no live engine is installed. The game's decommit of such a range then waits, as under the old core's imports:
-/// VK_EXT_external_memory_host, VkImportMemoryHostPointerInfoEXT: "the application must ensure that the imported memory
-/// range remains valid and accessible for the lifetime of the imported memory object".
+/// (`winhost::HostWindows::may_cover`). False when no live engine is installed. The game's decommit of such a range then waits.
 pub fn windows_may_cover(base: u64, len: u64) -> bool {
-    let Some(w) = LIVE_WINDOWS.get() else { return false };
-    let Some(st) = w.state.try_lock() else { return true };
-    let end = base.saturating_add(len);
-    st.by_start.range(..end).any(|(_, w)| base < w.end && w.class == Class::Writable)
+    LIVE_WINDOWS.get().is_some_and(|w| w.may_cover(base, len))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3438,10 +3376,10 @@ impl Hooks {
     pub fn row(&self) -> String {
         let (gpu, cp) = self.arena.pending();
         format!(
-            "NFRAME LIVE imports={} import_bytes={} import_fails={} hook_calls={} hook_cached={} hook_slow={} hook_slow_us={} hook_catch_up_waits={} hook_catch_up_us={} {}={} {}={} {}={} unknown_writer={} hook_waits={} hook_wait_ms={} {}={} pending_gpu_writes={gpu} pending_cp_words={cp} world_takes=0 world_contended=0 world_wait_ms=0 world_wait_max_us=0 copy_book_takes={} import_snapshots={} import_snapshot_bytes={} import_code_pages={} import_mixed_protection={}",
-            IMPORTS.load(Ordering::Relaxed),
-            IMPORT_BYTES.load(Ordering::Relaxed),
-            IMPORT_FAILS.load(Ordering::Relaxed),
+            "NFRAME LIVE imports={} import_bytes={} import_fails={} hook_calls={} hook_cached={} hook_slow={} hook_slow_us={} hook_catch_up_waits={} hook_catch_up_us={} {}={} {}={} {}={} unknown_writer={} hook_waits={} hook_wait_ms={} {}={} pending_gpu_writes={gpu} pending_cp_words={cp} world_takes=0 world_contended=0 world_wait_ms=0 world_wait_max_us=0 copy_book_takes={} import_snapshots={} import_snapshot_bytes={} import_code_pages={} import_mixed_protection={} gpu_read_of_pending_cp_effect={}",
+            VK_COUNTS.imports.load(Ordering::Relaxed),
+            VK_COUNTS.import_bytes.load(Ordering::Relaxed),
+            VK_COUNTS.import_fails.load(Ordering::Relaxed),
             self.calls.load(Ordering::Relaxed),
             self.cached.load(Ordering::Relaxed),
             self.slow.load(Ordering::Relaxed),
@@ -3460,10 +3398,11 @@ impl Hooks {
             name::READBACK_WAIT_TIMEOUT,
             self.timeouts.load(Ordering::Relaxed),
             COPY_WORLD_TAKES.load(Ordering::Relaxed),
-            SNAPSHOTS.load(Ordering::Relaxed),
-            SNAPSHOT_BYTES.load(Ordering::Relaxed),
-            REFUSED_CODE.load(Ordering::Relaxed),
-            REFUSED_MIXED.load(Ordering::Relaxed),
+            VK_COUNTS.snapshots.load(Ordering::Relaxed),
+            VK_COUNTS.snapshot_bytes.load(Ordering::Relaxed),
+            VK_COUNTS.refused_code.load(Ordering::Relaxed),
+            VK_COUNTS.refused_mixed.load(Ordering::Relaxed),
+            self.arena.cp_effect_reads_total.load(Ordering::Relaxed),
         )
     }
 }
@@ -3771,6 +3710,7 @@ pub fn install(reader: &mut Reader) -> Result<bool, String> {
         cs.sink = Some(Box::new(dispatch));
     }
     reader.hook = Some(Box::new(draws));
+    reader.lod = Some(queue.clone());
     reader.live = Some(queue);
     Ok(true)
 }
@@ -4132,6 +4072,15 @@ mod tests {
         }
 
         fn build_over(live: bool, runs: bool, images: Box<dyn ImageStore>, windows: Arc<dyn Windows>) -> Rig {
+            Rig::build_lane(live, runs, images, windows, None)
+        }
+
+        /// A rig whose gfx queue's draw lane is `lane` (a test's own, `runs` true: the lane gets the draw).
+        fn with_lane(images: Box<dyn ImageStore>, lane: Box<dyn DrawSkip>) -> Rig {
+            Rig::build_lane(true, true, images, Arc::new(OneWindow), Some(lane))
+        }
+
+        fn build_lane(live: bool, runs: bool, images: Box<dyn ImageStore>, windows: Arc<dyn Windows>, lane: Option<Box<dyn DrawSkip>>) -> Rig {
             let fake = Arc::new(Fake::default());
             let host = Arc::new(SparseHost::new());
             *fake.mem.lock() = Some(host.clone());
@@ -4153,7 +4102,8 @@ mod tests {
                 let d = other.lock().take().unwrap_or_else(NoDraw::plain);
                 Ok(Box::new(d) as Box<dyn DrawSkip>)
             });
-            let shared = LiveShared::new(arena.clone(), Arc::new(NoShaders), images, Some(Box::new(draw)), make);
+            let lane: Box<dyn DrawSkip> = lane.unwrap_or_else(|| Box::new(draw));
+            let shared = LiveShared::new(arena.clone(), Arc::new(NoShaders), images, Some(lane), make);
             let ring = FakeRing { used: 0, cap: u64::MAX, resets: Arc::new(AtomicU64::new(0)) };
             let (queue, dispatch, draws) = queue_parts(shared, spine.clone(), slot, true, Arc::new(NoSlots), Box::new(LogOps(log.clone(), fake.clone())), Box::new(ring));
             Rig { fake, host, spine, arena, queue, dispatch: Mutex::new(dispatch), log, slot, leaf, closed, skipped, draws: Mutex::new(draws) }
@@ -4176,8 +4126,9 @@ mod tests {
     fn live_cp_copy_of_a_source_no_skipped_command_wrote_takes_no_book_lock() {
         let r = Rig::new(true);
         let a = BASE + 0x1000;
-        // The book's write lock and the image store are held here for the whole copy: a copy that asked for either would block and never finish.
-        let world = (r.queue.shared.book.book.write(), r.queue.shared.images.lock());
+        // The book's write lock is held here for the whole copy: a copy that asked for it would block and never finish. (The image store is
+        // taken, for one `memory_written` of the destination, `void_fills`: it is not held here.)
+        let world = r.queue.shared.book.book.write();
         let (tx, rx) = std::sync::mpsc::channel();
         let q = r.queue.clone();
         let t = std::thread::spawn(move || {
@@ -4186,7 +4137,7 @@ mod tests {
             }
             tx.send(()).unwrap();
         });
-        rx.recv_timeout(Duration::from_secs(5)).expect("64 CP copies finished while another thread held the book and the image store");
+        rx.recv_timeout(Duration::from_secs(5)).expect("64 CP copies finished while another thread held the book");
         drop(world);
         t.join().unwrap();
         assert!(!r.queue.shared.words.covers(a + 0x4000, 0x4000), "nothing was noted: the destinations are clean");
@@ -4210,6 +4161,29 @@ mod tests {
         // A copy from clean memory notes nothing.
         r.queue.copy(a + 0x5000, a + 0x4000, 0x20).unwrap();
         assert!(!r.queue.shared.words.covers(a + 0x5000, 0x20));
+    }
+
+    // ---- the LOD_STATS packet (`lodfeed`): decided by its words, recorded only where the engine has its feedback buffer ----
+
+    #[test]
+    fn live_lod_stats_packet_is_named_when_it_cannot_be_done_and_the_range_stays_unwritten() {
+        use super::super::lodfeed::{LodSink, name as lname};
+        let r = Rig::new(true);
+        let a = BASE + 0x1000;
+        // Words the source gives no meaning: named, nothing recorded and nothing on the books.
+        assert_eq!(r.queue.lod_stats(a, 0x1000, 0), Err(lname::FLAGS));
+        assert_eq!(r.queue.lod_stats(a + 4, 0x1000, 0x80000), Err(lname::BUFFER_UNALIGNED));
+        assert_eq!(r.queue.lod_stats(a, 0x100, 0x80000), Err(lname::BUFFER_TOO_SMALL));
+        assert_eq!(r.queue.lod_stats(0, 0x1000, 0), Ok(()));
+        assert!(!r.queue.shared.words.covers(a, 0x840));
+        assert!(!r.queue.recording(), "no kernel was recorded");
+        // A handled packet where the engine has no feedback buffer (no device here): named, and the game's range is on the books as not
+        // written, so a read of it is refused by name (never a zero).
+        if super::super::lodfeed::ready().is_err() {
+            assert_eq!(r.queue.lod_stats(a, 0x1000, 0x80000), Err(lname::UNAVAILABLE));
+            assert!(r.queue.shared.words.covers(a + 0x40, 8));
+            assert!(!r.queue.recording(), "nothing was recorded for it either");
+        }
     }
 
     // ---- P1..P7: seven recorded operations, in order, ahead of the label that follows them ----
@@ -4319,6 +4293,85 @@ mod tests {
         r.fake.complete_all();
         r.spine.step(std::time::Instant::now());
         assert!(!r.spine.cpu_effect_over(r.slot, &[(w, 0)]));
+    }
+
+    // ---- ex3refuse: gpu_read_of_pending_cp_effect and write_history_full, as the live queue names them ----
+
+    #[test]
+    fn live_gpu_read_over_a_pending_cp_effect_is_refused_by_name_and_counted_once() {
+        use super::super::submit::pending::GPU_READ_OF_PENDING_CP_EFFECT as NAME;
+        let r = Rig::new(true);
+        let (w, other) = (BASE + 0x2000, BASE + 0x3000);
+        let qa = QueueArena::new(&r.arena, &r.spine, r.slot);
+        let range = |base, len| GuestRange { base, len };
+        // Nothing pending: every range is located as before.
+        assert!(qa.locate(range(w, 0x100)).is_ok());
+        r.spine.release(r.slot, vec![Effect::Label { addr: w, value: 5, wide: false }]).unwrap();
+        // A binding that meets the label's dword, an index range that ends in it, an argument that is it: refused by name.
+        assert_eq!(qa.locate(range(w - 0x40, 0x41)).err(), Some(NAME));
+        assert_eq!(qa.locate(range(w, 4)).err(), Some(NAME));
+        assert_eq!(qa.locate(range(w + 3, 0x100)).err(), Some(NAME));
+        // Must change nothing: ranges beside the dword, and another page, are located; the CP's own stream write is not a read.
+        assert!(qa.locate(range(w + 4, 0x100)).is_ok());
+        assert!(qa.locate(range(w - 0x40, 0x40)).is_ok());
+        assert!(qa.locate(range(other, 0x100)).is_ok());
+        assert!(r.queue.locate(range(w, 4)).is_ok());
+        // The skip list names the three refusals once.
+        let mut skips = crate::gpu::native_frame::Skips::default();
+        r.queue.end_submission(&mut skips);
+        assert_eq!(skips.count(NAME), 3);
+        r.queue.end_submission(&mut skips);
+        assert_eq!(skips.count(NAME), 3);
+        assert_eq!(skips.count(super::super::submit::pending::WRITE_HISTORY_FULL), 0);
+        // Written: located again.
+        r.spine.end_submission(r.slot, 1, true).unwrap();
+        r.fake.complete_all();
+        r.spine.step(std::time::Instant::now());
+        assert!(qa.locate(range(w, 4)).is_ok());
+    }
+
+    #[test]
+    fn live_cpu_words_the_stream_also_wrote_do_not_refuse_their_own_queue() {
+        use super::super::submit::pending::GPU_READ_OF_PENDING_CP_EFFECT as NAME;
+        let r = Rig::new(true);
+        let w = BASE + 0x2000;
+        r.queue.rec.lock().buffer_use(r.buf(BASE + 0x1000, 0x80), Use::Write);
+        r.spine.release(r.slot, vec![Effect::Label { addr: w, value: 5, wide: false }]).unwrap();
+        // A word to the label's address: the CPU effect stays its writer and the stream also writes it.
+        let batch = r.spine.write_words(r.slot, vec![(w, 7)], None).unwrap().unwrap();
+        r.queue.cpu_words(&[(w, 7)], batch, true).unwrap();
+        let own = QueueArena::new(&r.arena, &r.spine, r.slot);
+        // (The label at the same address is written first and the word last: the stream's value is the final one.)
+        assert!(own.locate(GuestRange { base: w, len: 4 }).is_ok());
+        // The label of a word the stream did not write is still refused.
+        r.spine.release(r.slot, vec![Effect::Label { addr: w + 0x80, value: 6, wide: false }]).unwrap();
+        assert_eq!(own.locate(GuestRange { base: w + 0x80, len: 4 }).err(), Some(NAME));
+        // A second word, past it, that the stream also wrote.
+        let w2 = w + 0x40;
+        let batch = r.spine.write_words(r.slot, vec![(w2, 1)], None).unwrap().unwrap();
+        r.queue.cpu_words(&[(w2, 1)], batch, true).unwrap();
+        assert!(own.locate(GuestRange { base: w2, len: 4 }).is_ok(), "the queue's own stream wrote it at its place");
+        // Another queue is not ordered by this queue's stream.
+        let c = r.spine.attach(0x77, "acb").unwrap();
+        let foreign = QueueArena::new(&r.arena, &r.spine, c);
+        assert_eq!(foreign.locate(GuestRange { base: w2, len: 4 }).err(), Some(NAME));
+    }
+
+    #[test]
+    fn live_a_full_write_history_is_named_in_the_skip_list() {
+        use super::super::submit::pending::WRITE_HISTORY_FULL as NAME;
+        let r = Rig::new(true);
+        r.spine.release(r.slot, vec![Effect::Label { addr: BASE + 0x2000, value: 1, wide: false }]).unwrap();
+        let words: Vec<(u64, u32)> = (0..(1u64 << 18) + 2).map(|i| (BASE + 0x100_0000 + 4 * i, 1)).collect();
+        r.spine.write_words(r.slot, words, None).unwrap();
+        r.spine.end_submission(r.slot, 1, true).unwrap();
+        r.fake.complete_all();
+        r.spine.step(std::time::Instant::now());
+        let mut skips = crate::gpu::native_frame::Skips::default();
+        r.queue.end_submission(&mut skips);
+        assert_eq!(skips.count(NAME), 3, "the label's address and two words did not fit");
+        r.queue.end_submission(&mut skips);
+        assert_eq!(skips.count(NAME), 3, "named once");
     }
 
     // ---- must change nothing: native options off ----
@@ -6212,6 +6265,217 @@ mod tests {
         let line = stop_line(0x909970, BASE + 0x1000, 0x1008, &w, &r.queue.shared.ring.lock(), 12);
         assert!(line.contains("root q4294967295 #16516 program none desc_gpu_resolver_no_ring (after 0 steps) cause target_msaa_extent chain "), "{line}");
         assert!(!line.contains("root unknown"), "{line}");
+    }
+    // ---- lvimgcmd: the image store is told the command and the queue of the call, and CP and unknown writes void its fill proofs ----
+
+    /// A store that records the calls the lvimgcmd rules make (its own log: `RecStore`'s counts are other tests').
+    #[derive(Default)]
+    struct CmdStore {
+        log: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl ImageStore for CmdStore {
+        fn texture(&mut self, _io: &mut Io<'_>, t: &[u32; 8], write: bool) -> Result<Surface, &'static str> {
+            self.log.lock().push(format!("texture {:#x} {write}", t[0]));
+            Ok(Surface { base: u64::from(t[0]), image: vk::Image::null(), view: vk::ImageView::null(), format: vk::Format::UNDEFINED, extent: vk::Extent3D::default(), aspect: vk::ImageAspectFlags::COLOR, image_aspect: vk::ImageAspectFlags::COLOR })
+        }
+        fn color_target(&mut self, _io: &mut Io<'_>, _r: &Regs, _s: u32) -> Result<Surface, &'static str> {
+            Err("image_unresolved")
+        }
+        fn depth_target(&mut self, _io: &mut Io<'_>, _r: &Regs) -> Result<Surface, &'static str> {
+            Err("image_unresolved")
+        }
+        fn sampler(&mut self, _s: &[u32; 4]) -> Result<vk::Sampler, &'static str> {
+            Err("sampler_unresolved")
+        }
+        fn written(&self, _base: u64) -> Option<Surface> {
+            None
+        }
+        fn live_caller(&mut self, slot: usize) {
+            self.log.lock().push(format!("live_caller {slot}"));
+        }
+        fn set_command(&mut self, seq: u64) {
+            self.log.lock().push(format!("set_command {}", if seq == Unrun::NO_CMD { "none".to_string() } else { seq.to_string() }));
+        }
+        fn mark_written(&mut self, base: u64) {
+            self.log.lock().push(format!("mark_written {base:#x}"));
+        }
+        fn mark_written_levels(&mut self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) {
+            self.log.lock().push(format!("mark_written_levels {base:#x} {lo} {hi} {layers:?}"));
+        }
+        fn mark_written_layers(&mut self, base: u64, layers: (u32, u32)) {
+            self.log.lock().push(format!("mark_written_layers {base:#x} {layers:?}"));
+        }
+        fn memory_filled(&mut self, _io: &mut Io<'_>, r: GuestRange, byte: u8) {
+            self.log.lock().push(format!("memory_filled {:#x} {:#x} {byte:#x}", r.base, r.len));
+        }
+        fn memory_written(&mut self, r: GuestRange) {
+            self.log.lock().push(format!("memory_written {:#x} {:#x}", r.base, r.len));
+        }
+        fn memory_write_unknown(&mut self) {
+            self.log.lock().push("memory_write_unknown".to_string());
+        }
+    }
+
+    fn cmd_rig() -> (Rig, Arc<Mutex<Vec<String>>>) {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        (Rig::with_images(true, Box::new(CmdStore { log: log.clone() })), log)
+    }
+
+    fn io_over<'a>(arena: &'a super::super::issue::seam::fakes::OneRun, rec: &'a mut super::super::issue::seam::fakes::NoteRecorder, holes: &'a mut super::super::issue::seam::fakes::HoleList) -> Io<'a> {
+        Io { arena, rec, holes }
+    }
+
+    fn one_run() -> super::super::issue::seam::fakes::OneRun {
+        super::super::issue::seam::fakes::OneRun { base: 0x1000, bytes: vec![0; 16], save_holes: Vec::new() }
+    }
+
+    #[test]
+    fn live_lvimgcmd_every_write_booking_names_the_callers_slot_and_command_even_after_another_queue_fetched() {
+        let (r, log) = cmd_rig();
+        let sh = r.queue.shared.clone();
+        let (arena, mut rec, mut holes) = (one_run(), super::super::issue::seam::fakes::NoteRecorder::default(), super::super::issue::seam::fakes::HoleList::default());
+        let (mut a, mut b) = (LockedImages::new(sh.clone(), 0), LockedImages::new(sh.clone(), 1));
+        a.set_command(10);
+        b.set_command(20);
+        a.texture(&mut io_over(&arena, &mut rec, &mut holes), &[0x40, 0, 0, 0, 0, 0, 0, 0], true).unwrap();
+        // Another queue fetches between the calls of the first queue's call: the store's slot and command are now the other queue's.
+        b.texture(&mut io_over(&arena, &mut rec, &mut holes), &[0x80, 0, 0, 0, 0, 0, 0, 0], true).unwrap();
+        log.lock().clear();
+        a.mark_written(BASE);
+        a.mark_written_levels(BASE + 0x100, 1, 2, (0, 3));
+        a.mark_written_layers(BASE + 0x200, (1, 2));
+        a.memory_filled(&mut io_over(&arena, &mut rec, &mut holes), GuestRange { base: BASE + 0x300, len: 0x40 }, 0xcc);
+        a.mark_written_cover(BASE + 0x400, 0, 0, (0, 1), super::super::images::Must::Whole);
+        let want = |what: String| vec!["live_caller 0".to_string(), "set_command 10".to_string(), what];
+        let got = log.lock().clone();
+        let expect: Vec<String> = [
+            format!("mark_written {BASE:#x}"),
+            format!("mark_written_levels {:#x} 1 2 (0, 3)", BASE + 0x100),
+            format!("mark_written_layers {:#x} (1, 2)", BASE + 0x200),
+            format!("memory_filled {:#x} 0x40 0xcc", BASE + 0x300),
+        ]
+        .into_iter()
+        .flat_map(want)
+        .collect();
+        assert_eq!(got[..expect.len()], expect[..], "each booking is preceded by the caller's slot and command: {got:?}");
+        // The other queue's booking carries its own.
+        log.lock().clear();
+        b.mark_written(BASE + 0x500);
+        assert_eq!(*log.lock(), vec!["live_caller 1".to_string(), "set_command 20".to_string(), format!("mark_written {:#x}", BASE + 0x500)]);
+        // The call ended: outside one the store is told no command.
+        a.finish();
+        log.lock().clear();
+        a.mark_written(BASE);
+        assert_eq!(log.lock()[1], "set_command none");
+    }
+
+    /// A draw lane that books a write through the call's image store (as a recorded draw does).
+    struct WritingLane;
+
+    impl DrawSkip for WritingLane {
+        fn skip(&mut self, _at: &At, _c: &CommandCtx<'_>, _cx: &mut Ctx<'_>, name: &'static str) -> Verdict {
+            Verdict::Skip(name)
+        }
+        fn runs(&self) -> bool {
+            true
+        }
+        fn run(&mut self, _at: &At, _c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Verdict {
+            cx.images.mark_written(BASE + 0x40);
+            Verdict::Done
+        }
+    }
+
+    #[test]
+    fn live_lvimgcmd_the_draw_hook_gives_the_store_the_commands_key_and_queue_and_two_commands_get_two_keys() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let r = Rig::with_lane(Box::new(CmdStore { log: log.clone() }), Box::new(WritingLane));
+        let regs = Regs::new();
+        r.draws.lock().command(&command_ctx(&regs, crate::gpu::GFX, 6));
+        r.draws.lock().command(&command_ctx(&regs, crate::gpu::GFX, 7));
+        let key = |seq: u64| At { queue: crate::gpu::GFX, submit: 1, packet: 0x2000, seq }.cmd();
+        let slot = r.slot;
+        let mut want = Vec::new();
+        for seq in [6, 7] {
+            want.extend([format!("live_caller {slot}"), format!("set_command {}", key(seq)), format!("mark_written {:#x}", BASE + 0x40)]);
+        }
+        assert_eq!(*log.lock(), want, "the key is the command's queue and packet number (At::cmd), as the replay's walk gives it");
+        assert_ne!(key(6), key(7));
+        // A command of another queue with the same packet number is another key (the packet number is the queue's own).
+        assert_ne!(key(6), At { queue: 7, submit: 1, packet: 0x2000, seq: 6 }.cmd());
+        // Must change nothing: a draw that wrote nothing unknown and no CP write voids no fill proof.
+        assert!(!log.lock().iter().any(|l| l == "memory_write_unknown" || l.starts_with("memory_written")), "{:?}", log.lock());
+    }
+
+    #[test]
+    fn live_lvimgcmd_a_refused_command_with_unknown_writes_voids_the_fill_proofs_and_one_that_wrote_nothing_unknown_does_not() {
+        let (r, log) = cmd_rig();
+        let at = At { queue: crate::gpu::GFX, submit: 3, packet: 0x500, seq: 7 };
+        let d = DispatchPacket { groups: Some([1, 1, 1]), indirect: None, initiator: 0, predicated: false };
+        // No program in the store (NoSlots, NoShaders): the dispatch is refused by name and may have written anywhere.
+        let v = r.dispatch.lock().dispatch(&at, &d, 0xd07cc984c3426d63, &Regs::new());
+        assert!(matches!(v, Verdict::Skip(_)), "{v:?}");
+        assert_eq!(log.lock().iter().filter(|l| *l == "memory_write_unknown").count(), 1, "{:?}", log.lock());
+        // The call's own delta, form by form: no unknown writer and no device-ranged write is nothing for the store.
+        log.lock().clear();
+        let mut images = LockedImages::new(r.queue.shared.clone(), r.slot);
+        images.void_unknown(&Unrun { cmd: 1, ..Unrun::default() });
+        assert!(log.lock().is_empty(), "a command with only bounded writes (the book's ranges) leaves the proofs to its own notes: {:?}", log.lock());
+        let mut bounded = Unrun { cmd: 1, ..Unrun::default() };
+        bounded.note(GuestRange { base: BASE, len: 0x40 });
+        images.void_unknown(&bounded);
+        assert!(log.lock().is_empty(), "{:?}", log.lock());
+        let mut unknown = Unrun { cmd: 1, ..Unrun::default() };
+        unknown.raise("some_cause");
+        images.void_unknown(&unknown);
+        assert_eq!(*log.lock(), vec!["memory_write_unknown".to_string()]);
+        log.lock().clear();
+        images.void_unknown(&Unrun { cmd: 1, ranged: 1, ..Unrun::default() });
+        assert_eq!(*log.lock(), vec!["memory_write_unknown".to_string()], "a write only the device knows the extent of");
+        // A skipped dispatch (the reader's `skipped`) is the same call.
+        log.lock().clear();
+        r.dispatch.lock().skipped(&at, 0x1234, &Regs::new(), "test_skipped");
+        let n = log.lock().iter().filter(|l| *l == "memory_write_unknown").count();
+        assert!(n <= 1, "{:?}", log.lock());
+    }
+
+    #[test]
+    fn live_lvimgcmd_a_cp_write_voids_the_fill_proofs_over_its_range_for_every_cp_form() {
+        let (r, log) = cmd_rig();
+        let a = BASE + 0x6000;
+        // stream_words: one void per run of adjacent words (two runs here), taken in one go, before the write is recorded.
+        r.queue.stream_words(&[(a, 1), (a + 4, 2), (a + 0x100, 3)], None).unwrap();
+        assert_eq!(*log.lock(), vec![format!("memory_written {a:#x} 0x8"), format!("memory_written {:#x} 0x4", a + 0x100)]);
+        // cpu_words, with and without a stream write.
+        log.lock().clear();
+        r.queue.cpu_words(&[(a + 0x200, 9)], 1, false).unwrap();
+        r.queue.cpu_words(&[(a + 0x300, 9), (a + 0x304, 9)], 1, true).unwrap();
+        assert_eq!(*log.lock(), vec![format!("memory_written {:#x} 0x4", a + 0x200), format!("memory_written {:#x} 0x8", a + 0x300)]);
+        // copy: the destination, not the source.
+        log.lock().clear();
+        r.queue.copy(a + 0x1000, a + 0x40, 0x20).unwrap();
+        assert_eq!(*log.lock(), vec![format!("memory_written {:#x} 0x20", a + 0x1000)]);
+        // fill.
+        log.lock().clear();
+        r.queue.fill(a + 0x2000, 0, 0x40).unwrap();
+        assert_eq!(*log.lock(), vec![format!("memory_written {:#x} 0x40", a + 0x2000)]);
+        // Must change nothing: no words, nothing voided (and the image store is not taken).
+        log.lock().clear();
+        r.queue.stream_words(&[], None).unwrap();
+        r.queue.cpu_words(&[], 1, true).unwrap();
+        assert!(log.lock().is_empty(), "{:?}", log.lock());
+    }
+
+    #[test]
+    fn live_lvimgcmd_a_cp_write_that_is_refused_still_voids_the_proofs_over_its_range() {
+        let (r, log) = cmd_rig();
+        // A range that wraps the address space has no place in the arena (`arena_gap`): the stream cannot record the write (named); the
+        // game's memory is written all the same.
+        let far = u64::MAX - 3;
+        let s = r.queue.stream_words(&[(far, 5)], None).unwrap();
+        assert_eq!(s.recorded, 0);
+        assert!(s.refused.is_some());
+        assert_eq!(*log.lock(), vec![format!("memory_written {far:#x} 0x4")]);
     }
 
     // ---- the CP write rules: dword alignment (cp_unaligned), the copy length and overlap refusals, and the 64 KiB update pieces ----

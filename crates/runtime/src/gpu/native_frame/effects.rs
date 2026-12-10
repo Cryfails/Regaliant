@@ -9,6 +9,12 @@
 //! interrupt, the video-out flip queue. `LiveHost` is the real one; `SparseHost` is a memory of
 //! pages for the offline trace replay and the tests (no game).
 
+#[path = "effects_dma.rs"]
+mod dma_stream;
+#[cfg(test)]
+#[path = "effects_dma_tests.rs"]
+mod dma_stream_tests;
+
 use super::reader::{Flow, Reader};
 use super::submit::{Effect, Stop, WaitEnd, WaitReq};
 use super::name;
@@ -122,7 +128,8 @@ pub trait Host: Send + Sync {
     }
     /// Whether the display buffer is scanned out or queued.
     fn display_busy(&self, handle: i32, index: i32) -> bool;
-    /// The process's flip count after this flip.
+    /// The process's flip count after this flip. (The reader no longer calls it: the sink is given the flip's own receipt ordinal,
+    /// `FlipInfo::display_ordinal`, and `LiveHost` leaves `gpu::FRAMES` to the video-out port's vblank thread.)
     fn note_flip(&self) -> u64;
     /// Called between polls of a wait; `spins` counts the polls so far.
     fn pause(&self, spins: u32);
@@ -333,7 +340,8 @@ impl Host for LiveHost {
     }
 
     fn note_flip(&self) -> u64 {
-        crate::gpu::FRAMES.fetch_add(1, Ordering::Relaxed) + 1
+        // (Reads the count the vblank thread stores when a flip is shown; it no longer adds to it: two writers raced on `FRAMES`.)
+        crate::gpu::FRAMES.load(Ordering::Relaxed)
     }
 
     fn pause(&self, spins: u32) {
@@ -369,6 +377,9 @@ pub struct SparseHost {
     flip_errors: Mutex<Vec<i32>>,
     /// Flips accepted, in order: (handle, index, arg).
     pub flip_log: Mutex<Vec<(i32, i32, i64)>>,
+    /// Receipt ordinals to give the next accepted flips, in order (tests of the sink's flip identity: a foreign enqueue makes a gap); with none
+    /// left the host counts its own flips from 1.
+    pub ordinals: Mutex<std::collections::VecDeque<u64>>,
     /// Display buffers busy (tests of the safe-for-rendering wait): polls left before free.
     busy_polls: Mutex<HashMap<(i32, i32), u32>>,
     /// Ends of the valid and the mapped address ranges (tests of the stream refusals).
@@ -394,6 +405,7 @@ impl Default for SparseHost {
             budget: Mutex::new(Duration::ZERO),
             flip_errors: Mutex::new(Vec::new()),
             flip_log: Mutex::new(Vec::new()),
+            ordinals: Mutex::new(std::collections::VecDeque::new()),
             busy_polls: Mutex::new(HashMap::new()),
             valid_end: AtomicU64::new(u64::MAX),
             mapped_end: AtomicU64::new(u64::MAX),
@@ -521,7 +533,12 @@ impl Host for SparseHost {
         }
         self.flip_log.lock().push((handle, index, arg));
         let n = self.flips.fetch_add(1, Ordering::Relaxed) + 1;
-        Ok(FlipInfo { display_ordinal: n, address: 0x4_1000_0000 + 0x10_0000 * index.max(0) as u64, width: 1920, height: 1080, pitch: 1920, pixel_format: 0 })
+        let n = self.ordinals.lock().pop_front().unwrap_or(n);
+        // (As the port answers: index -1 is a blank flip, it names no display buffer.)
+        if index < 0 {
+            return Ok(FlipInfo { display_ordinal: n, ..Default::default() });
+        }
+        Ok(FlipInfo { display_ordinal: n, address: 0x4_1000_0000 + 0x10_0000 * index as u64, width: 1920, height: 1080, pitch: 1920, pixel_format: 0 })
     }
 
     fn display_busy(&self, handle: i32, index: i32) -> bool {
@@ -901,6 +918,11 @@ impl Reader {
         if dst_sel == 2 {
             return;
         }
+        // The source side checked against the PAL layout (`effects_dma.rs`): a form no source defines is named before anything is waited on or written.
+        if let Some(why) = dma_stream::refuse_form(src_sel, sas, bytes, saic, daic) {
+            self.skips.note(why);
+            return;
+        }
         let dst_len = if daic { 4 } else { bytes };
         if !self.host.mapped(dst, dst_len) {
             self.skips.note(name::DMA_DATA_DST_OUTSIDE_MEMORY);
@@ -946,6 +968,11 @@ impl Reader {
                     }
                     return;
                 }
+                if let Some(l) = &live {
+                    // An increment flag behind recorded GPU work: device copies in the stream (`effects_dma.rs`), never a CPU loop ahead of it.
+                    self.dma_copy_in_stream(l, dst, src, bytes, saic, daic);
+                    return;
+                }
                 if saic || daic {
                     let dwords = bytes / 4;
                     let read_len = if saic { 4 } else { dwords * 4 };
@@ -966,7 +993,7 @@ impl Reader {
                 }
             }
             _ => {
-                // A register or GDS source: named. GDS has no value (nothing is written); a register source writes the register file's value.
+                // A register source (`sas`; GDS and the other forms were refused above by `refuse_form`): named, and the register file's value is written.
                 self.counts.copies += 1;
                 self.skips.note(name::DMA_DATA_SRC_REGISTER_OR_GDS);
                 if !sas {
@@ -981,7 +1008,14 @@ impl Reader {
                     return;
                 }
                 let v = self.regs.by_addr(src as u32);
-                if daic {
+                if let Some(l) = &live {
+                    // Behind recorded GPU work the register's value (the file's, in packet order) goes in the stream: one word with daic, else one fill.
+                    if daic {
+                        self.live_words(vec![(dst, v)]);
+                    } else {
+                        self.dma_fill_in_stream(l, dst, v, (bytes / 4).max(1));
+                    }
+                } else if daic {
                     self.host.wr32(dst, v);
                 } else {
                     self.host.fill32(dst, v, (bytes / 4).max(1));
@@ -1309,7 +1343,10 @@ impl Reader {
         }
         match r.map(|(info, _)| info) {
             Ok(info) => {
-                let ordinal = host.note_flip();
+                // D200: the flip's own number is the receipt's (`FlipInfo::display_ordinal`: flips shown plus flips queued, this one included, as the
+                // video-out port gave it), whatever flips another thread (a CPU `sceVideoOutSubmitFlip`) queued before it and however many tries a
+                // full queue took. It is not read from the process-wide `FRAMES` count, which the vblank thread alone writes.
+                let ordinal = info.display_ordinal;
                 let sink = match &self.sink {
                     Some(s) => s.clone(),
                     None => super::current_sink(),

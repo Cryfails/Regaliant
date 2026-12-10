@@ -432,11 +432,14 @@ pub fn note_module(ns: u64) {
 /// Where the pipeline files live (set once at startup; none: no persistence).
 /// Prunes the directory in the background.
 pub fn set_dir(dir: PathBuf) {
-    if std::fs::create_dir_all(&dir).is_err() || DIR.set(dir.clone()).is_err() {
+    // (A read-only session, `DS_STORE_READONLY` (`storero`), makes no folder: a store that is not
+    // there reads as an empty one.)
+    let ro = super::storero::active();
+    if (!ro && std::fs::create_dir_all(&dir).is_err()) || DIR.set(dir.clone()).is_err() {
         return;
     }
     let bin = dir.join("binaries");
-    let bins = std::fs::create_dir_all(&bin).is_ok() && BIN_DIR.set(bin.clone()).is_ok();
+    let bins = (ro || std::fs::create_dir_all(&bin).is_ok()) && BIN_DIR.set(bin.clone()).is_ok();
     // (The probe neither converts nor prunes.)
     if READ_ONLY.load(Ordering::Relaxed) {
         return;
@@ -1024,6 +1027,10 @@ pub fn clear_crash_suspects_keep_inflight() {
 }
 
 fn clear_first_chance_suspects() {
+    // (A read-only session, `DS_STORE_READONLY`, made no note there and rewrites no list.)
+    if super::storero::active() {
+        return;
+    }
     let Some(path) = suspect_file() else { return };
     let Ok(t) = std::fs::read_to_string(&path) else { return };
     let mine = format!("pid={} ", std::process::id());
@@ -1208,7 +1215,7 @@ pub fn create_with(kind: char, key: u64, fp: u64, create: impl Fn(Via) -> Result
                         CREATING.fetch_sub(1, Ordering::Relaxed);
                         return r;
                     }
-                    let _ = std::fs::remove_file(p);
+                    discard_refused(p);
                 }
             }
         }
@@ -1246,6 +1253,14 @@ pub fn create_with(kind: char, key: u64, fp: u64, create: impl Fn(Via) -> Result
         PB[5].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
     r
+}
+
+/// A pipeline file whose binaries the driver refused goes, so the next capture stores it again
+/// (not in a read-only session, `DS_STORE_READONLY`: it is made anew for this session only).
+fn discard_refused(p: &Path) {
+    if !super::storero::active() {
+        let _ = std::fs::remove_file(p);
+    }
 }
 
 /// The code fingerprint of a pipeline made from translations: `fingerprint` of its parts, and
@@ -1452,6 +1467,7 @@ mod tests {
     /// place when the offset repeats) come back as decoded fresh.
     #[test]
     fn decode_reuses_the_block() {
+        let _blocks = crate::mem::test_state::PCACHE.lock();
         let block: Vec<u8> = (0..(MIN_BLOCK + 3000)).map(|i| (i * 7 + i / 300) as u8).collect();
         let h = hash64(&block);
         BLOCKS.lock().push((h, std::sync::Arc::new(block.clone())));
@@ -1477,6 +1493,7 @@ mod tests {
     /// `discover` finds it, and stored without it the data comes back whole.
     #[test]
     fn shared_block_round_trip() {
+        let _blocks = crate::mem::test_state::PCACHE.lock();
         // xorshift64 bytes, with a short repeated pattern at the window the
         // search starts from (as the driver's data may hold).
         let mut x = 0x9E37_79B9_7F4A_7C15u64;
@@ -1563,6 +1580,9 @@ pub fn binaries_off_for(device: &str, cache_id: &str) -> Option<String> {
 
 /// Writes the mode file: binaries off for this device and cache id, and why.
 pub fn turn_binaries_off(why: &str) -> bool {
+    if super::storero::active() {
+        return false;
+    }
     let (Some(p), Some((dev, id))) = (mode_file(), IDENTITY.get()) else { return false };
     let t = format!("# The pipeline store keeps cache data, not binaries, for this graphics card and driver (written by the game)\nbinaries = off\ndevice = {dev}\ncache_id = {id}\nwhy = {why}\n");
     std::fs::write(p, t).is_ok()
@@ -1770,4 +1790,27 @@ pub fn pb_test() -> i32 {
     }
     crate::info!("pb-test: done");
     0
+}
+
+/// The read-only session's child process (`storero`'s tests): the store traffic of one session
+/// on the stores `storero::tests` prepared.
+#[cfg(test)]
+mod storero_tests {
+    use super::*;
+
+    #[test]
+    fn child() {
+        let Some((ro, root)) = crate::gpu::storero::child() else { return };
+        let dir = root.join("pipelines");
+        set_dir(dir.clone());
+        // (A read-only session creates no folder: a store that is not there is read as empty.)
+        assert!(BIN_DIR.get().is_some());
+        assert_eq!(write_file(&dir.join("c0000000000000007.bin"), b"pipeline bytes"), !ro);
+        set_identity("device", "cache id");
+        assert_eq!(turn_binaries_off("a test"), !ro);
+        discard_refused(&dir.join("c0000000000000001.bin"));
+        clear_crash_suspects_keep_inflight();
+        // (The start-up prune and conversion run on a thread of their own.)
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+    }
 }

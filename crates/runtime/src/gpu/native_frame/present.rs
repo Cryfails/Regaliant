@@ -9,7 +9,7 @@
 //! `close_window` are called from `native_pass::report`). Token order is append-only: lane T's scorer reads the names.
 
 use parking_lot::{Condvar, Mutex};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 pub(crate) use super::FlipSink;
@@ -248,6 +248,76 @@ fn format_row(w: &Window) -> String {
     )
 }
 
+// ---------------------------------------------------------------------------------------------
+// The sizes the native present shows (read-only; `dispmode::tick` reads them in a native boot instead of the old
+// path's `vk::present::area()` / `active()`; STAGE 2 rule 4: no old-core read beside a native frame)
+// ---------------------------------------------------------------------------------------------
+
+/// The display image's size (width << 32 | height) of the last flip the present took: the worker makes its native
+/// image at the flip's own display size (`worker::Clearer::target`), so this is that image's size. 0: no flip yet.
+static DISPLAY_SIZE: AtomicU64 = AtomicU64::new(0);
+
+/// Notes the display size of a flip the worker can take (the sink, once per flip: one relaxed load, and a store only
+/// when the size changed).
+fn note_display_size(flip: &Flip) {
+    if !flip.sized() {
+        return;
+    }
+    let v = (flip.width as u64) << 32 | flip.height as u64;
+    if DISPLAY_SIZE.load(Relaxed) != v {
+        DISPLAY_SIZE.store(v, Relaxed);
+    }
+}
+
+/// The native display image's size: the last sized flip's. None before the first one.
+pub(crate) fn display_size() -> Option<(u32, u32)> {
+    let v = DISPLAY_SIZE.load(Relaxed);
+    (v != 0).then_some(((v >> 32) as u32, v as u32))
+}
+
+/// The window the native present shows its frames in exists. The swapchain is made on that window's surface, so the
+/// native present is possible only with it (`worker::start_forced` refuses without one). True from the window's
+/// creation, before the worker starts (the display mode's start reads it before the first flip).
+pub(crate) fn window_up() -> bool {
+    crate::gpu::vk::window::get().is_some()
+}
+
+/// The swapchain's extent: the window's client size. The swapchain takes the surface's current extent, and where the
+/// surface leaves it to the swapchain (0xFFFFFFFF, Vulkan spec `VkSurfaceCapabilitiesKHR::currentExtent`) the client
+/// size; the process is DPI aware, so the two are the same (`vk::present` logs a mismatch). None: no window, or a
+/// side under 64 pixels (a minimised or collapsed window).
+pub(crate) fn window_extent() -> Option<(u32, u32)> {
+    if !window_up() {
+        return None;
+    }
+    let (w, h) = (crate::gpu::vk::window::CLIENT_W.load(Relaxed), crate::gpu::vk::window::CLIENT_H.load(Relaxed));
+    (w >= 64 && h >= 64).then_some((w, h))
+}
+
+/// The width and height of the largest rectangle of the display's shape `sw`x`sh` inside `dw`x`dh` (bars above and
+/// below, or at the sides; the window itself within 1% of the shape).
+pub(crate) fn fit_size(sw: u32, sh: u32, dw: u32, dh: u32) -> (u32, u32) {
+    let (a, b) = (sw as u64 * dh as u64, dw as u64 * sh as u64);
+    if sw == 0 || sh == 0 || a.abs_diff(b) * 100 < a.max(b) {
+        return (dw, dh);
+    }
+    if a > b {
+        let h = ((dw as u64 * sh as u64 + sw as u64 / 2) / sw as u64).clamp(1, dh as u64) as u32;
+        (dw, h)
+    } else {
+        let w = ((dh as u64 * sw as u64 + sh as u64 / 2) / sh as u64).clamp(1, dw as u64) as u32;
+        (w, dh)
+    }
+}
+
+/// The area the native frame fills in the swapchain: the display image's shape (`output` before the first flip) fitted
+/// into the swapchain's extent. None: no usable window.
+pub(crate) fn area(output: (u32, u32)) -> Option<(u32, u32)> {
+    let (cw, ch) = window_extent()?;
+    let (sw, sh) = display_size().unwrap_or(output);
+    Some(fit_size(sw, sh, cw, ch))
+}
+
 /// The reader's side: posts each flip to the worker's mailbox and returns at once.
 pub(crate) struct PresentSink {
     mailbox: std::sync::Arc<Mailbox>,
@@ -262,7 +332,9 @@ impl PresentSink {
 impl FlipSink for PresentSink {
     fn flip(&self, ordinal: u64, address: u64, width: u32, height: u32, format: u32) {
         note_flip();
-        if self.mailbox.post(Flip { ordinal, address, width, height, format }) {
+        let flip = Flip { ordinal, address, width, height, format };
+        note_display_size(&flip);
+        if self.mailbox.post(flip) {
             note_dropped();
         }
     }
@@ -424,5 +496,60 @@ mod tests {
         assert!(!f(0, 1080).sized());
         assert!(!f(1920, 0).sized());
         assert!(!f(MAX_SIDE + 1, 8).sized());
+    }
+
+    #[test]
+    fn display_size_is_the_last_sized_flips_and_unsized_flips_leave_it() {
+        let _g = SERIAL.lock();
+        DISPLAY_SIZE.store(0, Relaxed);
+        assert_eq!(display_size(), None);
+        let mb = std::sync::Arc::new(Mailbox::new());
+        let sink = PresentSink::new(mb.clone());
+        sink.flip(1, 0, 0, 1080, 0); // a zero side: not a size the clear takes
+        assert_eq!(display_size(), None);
+        sink.flip(2, 0, MAX_SIDE + 1, 8, 0);
+        assert_eq!(display_size(), None);
+        sink.flip(3, 0, 3840, 2160, 0);
+        assert_eq!(display_size(), Some((3840, 2160)));
+        sink.flip(4, 0, 1920, 0, 0);
+        assert_eq!(display_size(), Some((3840, 2160)), "an unsized flip leaves the size");
+        sink.flip(5, 0, 1920, 1080, 0);
+        assert_eq!(display_size(), Some((1920, 1080)));
+        sink.flip(6, 0, MAX_SIDE, MAX_SIDE, 0);
+        assert_eq!(display_size(), Some((MAX_SIDE, MAX_SIDE)));
+        DISPLAY_SIZE.store(0, Relaxed);
+    }
+
+    #[test]
+    fn fit_size_is_the_old_fit_for_every_shape_pair() {
+        let sizes = [0u32, 1, 64, 640, 1280, 1366, 1600, 1920, 2560, 3440, 3840, 5120, 7680];
+        for &sw in &sizes {
+            for &sh in &sizes {
+                for &dw in &[64u32, 800, 1280, 1920, 2560, 3840, 5120] {
+                    for &dh in &[64u32, 600, 720, 1080, 1440, 2160] {
+                        let (_, _, fw, fh) = crate::gpu::vk::present::fit(sw, sh, dw, dh);
+                        assert_eq!(fit_size(sw, sh, dw, dh), (fw, fh), "{sw}x{sh} in {dw}x{dh}");
+                    }
+                }
+            }
+        }
+        // The shapes the title has: 16:9 into 16:10 gets bars above and below; 21:9 into 16:9 bars at the sides.
+        assert_eq!(fit_size(3840, 2160, 1920, 1200), (1920, 1080));
+        assert_eq!(fit_size(5040, 2160, 1920, 1080), (1920, 823));
+        assert_eq!(fit_size(3840, 2160, 1920, 1080), (1920, 1080));
+        assert_eq!(fit_size(3840, 2160, 1000, 1080), (1000, 563));
+        assert_eq!(fit_size(2160, 2160, 1920, 1080), (1080, 1080));
+    }
+
+    #[test]
+    fn area_without_a_window_is_none_whatever_the_display_size() {
+        let _g = SERIAL.lock();
+        // No test window is created: the native present has no area, from any display size or output.
+        assert!(!window_up());
+        assert_eq!(window_extent(), None);
+        DISPLAY_SIZE.store(3840u64 << 32 | 2160, Relaxed);
+        assert_eq!(area((3840, 2160)), None);
+        DISPLAY_SIZE.store(0, Relaxed);
+        assert_eq!(area((3840, 2160)), None);
     }
 }

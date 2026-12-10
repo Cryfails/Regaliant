@@ -148,6 +148,7 @@ fn entry(base: u64, n: u64) -> Entry {
         deferred: Vec::new(),
         filled: (0, 0),
         metadata: false,
+        dcc: false,
         touched: 0,
         native_made: false,
         created_holes: false,

@@ -190,7 +190,9 @@ impl Inst {
     }
 
     pub fn is_endpgm(&self) -> bool {
-        self.enc == Enc::Sopp && self.op == 1
+        // S_ENDPGM (1) and S_ENDPGM_ORDERED_PS_DONE (30, "End of program; signal that a wave has exited its POPS critical section and
+        // terminate wavefront", RDNA 2 ISA, SOPP table): both end the program.
+        self.enc == Enc::Sopp && (self.op == 1 || self.op == 30)
     }
 
     /// Branch target byte offset (SOPP branches): pc + 4 + simm16 * 4.

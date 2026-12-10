@@ -480,6 +480,10 @@ fn canonical_plain(mut program: Program) -> Result<Program, String> {
         spec.tests_declare = super::super::store_id::recorded_shader_control(&stage.header).map_or(rdna::translate::TestsDeclare::Nothing, |dsc| {
             crate::gpu::native_frame::targets::tests_declare_of(dsc, rdna::translate::writes_memory(&code), crate::gpu::offer_modes::current().early_and_late)
         });
+        // Primitive ordered pixel shading on a device that offers the pixel interlock (`targets::pops_form`), from the same header word.
+        spec.pops_interlock = super::super::store_id::recorded_shader_control(&stage.header).is_some_and(|dsc| {
+            crate::gpu::native_frame::targets::pops_form(dsc, crate::gpu::offer_modes::current().pixel_interlock) == Ok(crate::gpu::native_frame::targets::PopsForm::Interlock)
+        });
         // (The LOD feedback of the fixed layout is `one_form_recorded_spec`'s: `Spec::lod_stats` where the code and the device have it. The old
         // core's LOD-statistics binding is not admitted: `lod_lean` stays off.)
         spec.lod_lean = false;

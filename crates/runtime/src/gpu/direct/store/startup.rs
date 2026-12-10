@@ -397,6 +397,8 @@ pub(in crate::gpu) struct GraphicsEntry {
     pub ps_early_tests: bool,
     /// The order of the depth and stencil tests the pixel stage declares (`Spec::tests_declare`); Nothing without a pixel stage.
     pub ps_tests_declare: rdna::translate::TestsDeclare,
+    /// The pixel stage declares the pixel interlock (`Spec::pops_interlock`); false without a pixel stage.
+    pub ps_pops_interlock: bool,
     /// Whether each stage's module (vertex, pixel) leaves its f32 denormals to the device: the stage's own float mode against what the
     /// device reports it offers (`spirv_code::denorm32_left`; the device's offers are in the store's key, so the answer is the one the
     /// store was made for). False for a stage with no float mode and for a missing pixel stage.
@@ -716,6 +718,7 @@ impl NativeStore {
             objects: ready.prepared,
             ps_early_tests: ready.ps_spec.as_ref().is_some_and(|spec| spec.early_tests),
             ps_tests_declare: ready.ps_spec.as_ref().map_or(rdna::translate::TestsDeclare::Nothing, |spec| spec.tests_declare),
+            ps_pops_interlock: ready.ps_spec.as_ref().is_some_and(|spec| spec.pops_interlock),
             denorm32_left: {
                 let d = crate::gpu::vk::float_facts();
                 let left = |spec: Option<&Spec>| spec.and_then(|s| s.float_mode).is_some_and(|fm| crate::gpu::spirv_code::denorm32_left(fm, &d));

@@ -897,6 +897,13 @@ pub struct Spec {
     /// runtime from DB_SHADER_CONTROL, the program and the device's offer). `Nothing` for every other program, whatever it holds. Part of
     /// the spec's words and hash only when set, so a program that declares differently has another store key.
     pub tests_declare: TestsDeclare,
+    /// Pixel stage: the draw is primitive ordered (DB_SHADER_CONTROL.PRIMITIVE_ORDERED_PIXEL_SHADER, POPS) and the device offers
+    /// `fragmentShaderPixelInterlock` (`offer_modes::Modes::pixel_interlock`): the module declares `PixelInterlockOrderedEXT`, begins the
+    /// invocation interlock at the start of the entry function and ends it on every path that leaves it (the returns and the kill of an
+    /// inactive lane's valid-mask export), so Vulkan orders the whole program against the invocations that cover the same pixel and come
+    /// later or earlier in rasterization order (Vulkan, Fragment Operations, Interlocked Operations). Part of the spec's words and hash only
+    /// when set (cgshdpsorderjoin).
+    pub pops_interlock: bool,
 }
 
 /// The execution mode a pixel stage declares for its depth and stencil tests beyond `Spec::early_tests` (`Spec::tests_declare`).
@@ -1124,6 +1131,9 @@ impl std::hash::Hash for Spec {
         if self.tests_declare != TestsDeclare::Nothing {
             0x5444_434Cu32.hash(state);
             self.tests_declare.hash(state);
+        }
+        if self.pops_interlock {
+            0x504F_5053u32.hash(state);
         }
         if let Some((t, tag)) = self.outlier {
             0x4F55_544Cu32.hash(state);
@@ -4028,6 +4038,26 @@ fn block_starts(code: &[Inst]) -> BTreeSet<u32> {
     s
 }
 
+/// Begins the invocation interlock of a primitive-ordered pixel program (`Spec::pops_interlock`): the first instruction of the entry
+/// function's body, before any program instruction, so every invocation that runs executes it exactly once (the SPIR-V extension's rule:
+/// "dynamically execute each of OpBeginInvocationInterlockEXT and OpEndInvocationInterlockEXT, in that program order, exactly once").
+/// Nothing for any other module. One instruction per module.
+fn pops_begin(tr: &mut T) -> R<()> {
+    if tr.spec.stage == Stage::Fragment && tr.spec.pops_interlock {
+        ok(tr.b.begin_invocation_interlock_ext())?;
+    }
+    Ok(())
+}
+
+/// Ends it on every path that leaves the entry function: before each return and before the kill of an inactive lane's valid-mask export
+/// (`mem::export`), so the second instruction too runs exactly once whatever the path. One instruction per such path.
+pub(crate) fn pops_end(tr: &mut T) -> R<()> {
+    if tr.spec.stage == Stage::Fragment && tr.spec.pops_interlock {
+        ok(tr.b.end_invocation_interlock_ext())?;
+    }
+    Ok(())
+}
+
 pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     translate_for_subgroup(code, plan, spec, 0)
 }
@@ -5042,6 +5072,7 @@ pub fn translate_for_subgroup(code: &[Inst], plan: &Plan, spec: &Spec, subgroup_
     }
 
     // Body.
+    pops_begin(&mut tr)?;
     let starts = block_starts(code);
     if starts.len() == 1 {
         for ins in code {
@@ -5050,6 +5081,7 @@ pub fn translate_for_subgroup(code: &[Inst], plan: &Plan, spec: &Spec, subgroup_
             }
             translate_inst(&mut tr, ins)?;
         }
+        pops_end(&mut tr)?;
         ok(tr.b.ret())?;
     } else {
         match loop_ranges(code, &starts) {
@@ -5095,9 +5127,31 @@ pub fn translate_for_subgroup(code: &[Inst], plan: &Plan, spec: &Spec, subgroup_
             if spec.tests_declare != TestsDeclare::Nothing && (tr.out_depth.is_some() || tr.out_stencil.is_some()) {
                 return Err(TESTS_DECLARE_WITH_DEPTH_EXPORT.into());
             }
+            // A depth or stencil export under the game's DEPTH_BEFORE_SHADER keeps the early tests (cgshdpsorderjoin): radeonsi
+            // `si_state_shaders.cpp`, the table above the DB_SHADER_CONTROL setup: "In cases 3 and 4, HW will force Z_ORDER to EarlyZ
+            // regardless of what's set in the register", so the console tests early against the rasterized depth and stencil and the
+            // export reaches no test. Vulkan, Fragment Operations: with EarlyFragmentTests the tests "are performed before fragment
+            // shading"; Depth Replacement and Stencil Reference Replacement are fragment shading operations and apply "after the
+            // fragment shader" to the tests that follow it, which with early tests there are none. What the export still does is
+            // what Vulkan's Depth Attachment Writes says: the sample's depth value (the replaced one) is what a passed depth write
+            // stores. Only the game's own bit keeps them: `early_ok` is a title-state hint for programs with no export, and a declared
+            // order (`tests_declare`) with an export is refused above.
+            let exports = tr.out_depth.is_some() || tr.out_stencil.is_some();
             if tr.out_depth.is_some() {
                 tr.b.execution_mode(func, ExecutionMode::DepthReplacing, []);
-            } else if tr.out_stencil.is_none() && (spec.early_tests || spec.tests_declare == TestsDeclare::EarlyFragmentTests || (spec.early_ok && !writes_memory(code))) {
+            }
+            // Primitive ordered pixel shading where the device offers the pixel interlock (`Spec::pops_interlock`): Vulkan's fragment
+            // shader interlock, SPV_EXT_fragment_shader_interlock with its capability and execution mode (token names from the registry).
+            if spec.pops_interlock {
+                tr.b.capability(spirv::Capability::FragmentShaderPixelInterlockEXT);
+                tr.b.extension("SPV_EXT_fragment_shader_interlock");
+                tr.b.execution_mode(func, ExecutionMode::PixelInterlockOrderedEXT, []);
+            }
+            if exports {
+                if spec.early_tests {
+                    tr.b.execution_mode(func, ExecutionMode::EarlyFragmentTests, []);
+                }
+            } else if spec.early_tests || spec.tests_declare == TestsDeclare::EarlyFragmentTests || (spec.early_ok && !writes_memory(code)) {
                 tr.b.execution_mode(func, ExecutionMode::EarlyFragmentTests, []);
             } else if spec.tests_declare == TestsDeclare::EarlyAndLateFragmentTests {
                 // SPV_AMD_shader_early_and_late_fragment_tests: the extension names the mode, which needs no capability.
@@ -5669,6 +5723,7 @@ fn emit_structured(tr: &mut T, code: &[Inst], starts: &BTreeSet<u32>, loops: &[(
     let starts_vec: Vec<u32> = starts.iter().copied().collect();
     emit_range(tr, code, &starts_vec, loops, 0, starts_vec.len(), None)?;
     emit_watchdog_record(tr)?;
+    pops_end(tr)?;
     ok(tr.b.ret())?;
     Ok(())
 }
@@ -6111,6 +6166,7 @@ fn emit_dispatch_loop(tr: &mut T, code: &[Inst], starts: &BTreeSet<u32>) -> R<()
         e(tr.b.begin_block(Some(ox)))?;
     }
     emit_watchdog_record(tr)?;
+    pops_end(tr)?;
     ok(tr.b.ret())?;
     Ok(())
 }
@@ -6361,6 +6417,7 @@ impl Spec {
             float_mode,
             vgprs,
             tests_declare,
+            pops_interlock,
         } = self;
         let flags = [
             *wave64,
@@ -6399,6 +6456,7 @@ impl Spec {
             *bindless,
             *clip_planes,
             *lane_identity,
+            *pops_interlock,
         ];
         let mask: u64 = flags.iter().enumerate().fold(0, |m, (i, &f)| m | (f as u64) << i);
         let opt = |o: Option<String>| o.unwrap_or_else(|| "-".into());
@@ -6717,6 +6775,7 @@ impl Spec {
             float_mode,
             vgprs,
             tests_declare,
+            pops_interlock: f(36),
         })
     }
 }
@@ -7354,6 +7413,7 @@ mod tests {
             float_mode: None,
             vgprs: None,
             tests_declare: TestsDeclare::Nothing,
+            pops_interlock: false,
         }
     }
 
@@ -8646,6 +8706,109 @@ mod tests {
             spec.tests_declare = declare;
             assert_eq!(translate(&depth, &dplan, &spec).err().as_deref(), Some(TESTS_DECLARE_WITH_DEPTH_EXPORT));
         }
+    }
+
+    /// A depth or stencil export under the game's DEPTH_BEFORE_SHADER (`Spec::early_tests`) keeps `EarlyFragmentTests` beside `DepthReplacing` and
+    /// `StencilRefReplacingEXT` (cgshdpsorderjoin); without the game's bit an export still declares no early tests, whatever the title's state hint
+    /// (`early_ok`) says; a program with no export is as it was.
+    #[test]
+    fn an_export_under_the_games_early_tests_keeps_them() {
+        // (SPIR-V execution modes: EarlyFragmentTests 9, DepthReplacing 12, StencilRefReplacingEXT 5027.)
+        let depth = crate::decode_program(&[0xF8000081, 0x00000000, 0xbf810000]).unwrap();
+        let stencil = crate::decode_program(&[0xF8000082, 0x00000000, 0xbf810000]).unwrap();
+        let both = crate::decode_program(&[0xF8000083, 0x00000100, 0xbf810000]).unwrap();
+        for (name, code, has_depth, has_stencil) in [("depth", &depth, true, false), ("stencil", &stencil, false, true), ("both", &both, true, true)] {
+            let plan = crate::analysis::analyze(code, 0, 0);
+            let mut spec = ps_spec(&[]);
+            let modes = |spec: &Spec| execution_modes(&translate(code, &plan, spec).unwrap().spirv);
+            // The game's bit: the early tests and the replacing modes, together.
+            spec.early_tests = true;
+            let m = modes(&spec);
+            assert!(m.contains(&9), "{name}: {m:?}");
+            assert_eq!(m.contains(&12), has_depth, "{name}: {m:?}");
+            assert_eq!(m.contains(&5027), has_stencil, "{name}: {m:?}");
+            // Without the game's bit: the replacing modes alone, whether or not the title's state hint allows early tests.
+            for early_ok in [false, true] {
+                spec.early_tests = false;
+                spec.early_ok = early_ok;
+                let m = modes(&spec);
+                assert!(!m.contains(&9), "{name} early_ok {early_ok}: {m:?}");
+                assert_eq!(m.contains(&12), has_depth, "{name}: {m:?}");
+                assert_eq!(m.contains(&5027), has_stencil, "{name}: {m:?}");
+            }
+            // The early tests are in the spec's hash and words either way (they were before: one program, one key).
+            spec.early_ok = false;
+            let off = spec.to_words();
+            spec.early_tests = true;
+            assert_ne!(off, spec.to_words(), "{name}");
+        }
+    }
+
+    /// Primitive ordered pixel shading as the pixel interlock (`Spec::pops_interlock`, cgshdpsorderjoin): the module declares the capability, the
+    /// extension and `PixelInterlockOrderedEXT`, begins the interlock once at the start and ends it once on every path out (each return and the
+    /// kill of an inactive lane), for a straight program, one with a valid-mask kill and one with a loop; the end of POPS programs
+    /// (S_ENDPGM_ORDERED_PS_DONE) ends the program; a spec without it is the module it was (and the flag is in the words and the hash).
+    #[test]
+    fn the_pixel_interlock_wraps_the_program_once_on_every_path() {
+        use std::hash::{Hash, Hasher};
+        // (SPIR-V: OpBeginInvocationInterlockEXT 5364, OpEndInvocationInterlockEXT 5365, OpKill 252, OpReturn 253; mode PixelInterlockOrderedEXT 5366.)
+        let count = |spirv: &[u32], op: u32| {
+            let (mut n, mut i) = (0, 5);
+            while i < spirv.len() {
+                let (w, o) = ((spirv[i] >> 16) as usize, spirv[i] & 0xFFFF);
+                n += usize::from(o == op);
+                i += w.max(1);
+            }
+            n
+        };
+        let has_text = |spirv: &[u32], t: &str| String::from_utf8_lossy(&spirv.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()).contains(t);
+        let hash = |s: &Spec| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            s.hash(&mut h);
+            h.finish()
+        };
+        let programs: [(&str, Vec<u32>, usize, usize); 3] = [
+            ("straight", vec![0xbe800380, 0xbf810000], 0, 1),
+            ("ordered end", vec![0xbe800380, 0xbf9e0000], 0, 1),
+            // The valid-mask export of the early tests' program: one kill path, one return.
+            ("kill", vec![0xc8160702, 0xc8220700, 0xc82e0701, 0xc85a0802, 0xc8280200, 0xc8290201, 0xc8260c02, 0xc8320c00, 0xf800180f, 0x160b0805, 0xbf810000], 1, 1),
+        ];
+        for (name, words, kills, returns) in programs {
+            let code = crate::decode_program(&words).unwrap();
+            let plan = crate::analysis::analyze(&code, 0, 0);
+            let mut spec = ps_spec(&[(0, false), (1, true), (1, true), (2, true)]);
+            let plain = translate(&code, &plan, &spec).unwrap();
+            assert_eq!(count(&plain.spirv, 5364) + count(&plain.spirv, 5365), 0, "{name}");
+            assert!(!execution_modes(&plain.spirv).contains(&5366), "{name}");
+            assert!(!has_text(&plain.spirv, "SPV_EXT_fragment_shader_interlock"), "{name}");
+            let words_off = spec.to_words();
+            let hash_off = hash(&spec);
+            spec.pops_interlock = true;
+            let wrapped = translate(&code, &plan, &spec).unwrap();
+            assert!(execution_modes(&wrapped.spirv).contains(&5366), "{name}");
+            assert!(has_text(&wrapped.spirv, "SPV_EXT_fragment_shader_interlock"), "{name}");
+            assert_eq!(count(&wrapped.spirv, 5364), 1, "{name}");
+            assert_eq!(count(&wrapped.spirv, 5365), kills + returns, "{name}");
+            assert_eq!(count(&wrapped.spirv, 252), kills, "{name}");
+            // The words and the hash carry it, and read back.
+            assert_ne!(words_off, spec.to_words(), "{name}");
+            assert_ne!(hash_off, hash(&spec), "{name}");
+            assert!(Spec::from_words(&spec.to_words()).unwrap().pops_interlock, "{name}");
+            assert!(!Spec::from_words(&words_off).unwrap().pops_interlock, "{name}");
+            // Only a pixel stage declares it.
+            let mut cs = cs_spec([1, 1, 1]);
+            cs.pops_interlock = true;
+            let c = translate(&code, &plan, &cs).unwrap();
+            assert_eq!(count(&c.spirv, 5364) + count(&c.spirv, 5365), 0, "{name}");
+        }
+        // A program with a loop (structured or dispatcher): still one begin and one end (its one return).
+        let looped = crate::decode_program(&[0xbe800380, 0xbe841f00, 0x80008100, 0xbf0a8a00, 0xbf85fffd, 0xbf810000]).unwrap();
+        let plan = crate::analysis::analyze(&looped, 2, 0);
+        let mut spec = ps_spec(&[]);
+        spec.pops_interlock = true;
+        let m = translate(&looped, &plan, &spec).unwrap();
+        assert_eq!(count(&m.spirv, 5364), 1);
+        assert_eq!(count(&m.spirv, 5365), 1);
     }
 
     /// 16-bit instructions of the title's compute shaders (cs 0x100898d500's

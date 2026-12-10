@@ -6171,6 +6171,7 @@ pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
         ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
         ok(tr.b.branch_conditional(nact, kill, merge, []))?;
         e(tr.b.begin_block(Some(kill)))?;
+        super::pops_end(tr)?;
         ok(tr.b.kill())?;
         e(tr.b.begin_block(Some(merge)))?;
     }

@@ -217,6 +217,12 @@ impl DrawLane {
                     if program.ps_tests_declare != targets::tests_declare_of(targets::ctx(regs, 0x2880C), p.writes_memory == Some(true), early_and_late) {
                         out.push(Reason::own(targets::refusal::PS_SHADER_CONTROL_DIFFERS));
                     }
+                    // (A reserved POPS_OVERLAP_NUM_SAMPLES is the decode's own refusal, already listed.)
+                    if let Ok(form) = targets::pops_form(targets::ctx(regs, 0x2880C), crate::gpu::offer_modes::current().pixel_interlock) {
+                        if program.ps_pops_interlock != (form == targets::PopsForm::Interlock) {
+                            out.push(Reason::own(targets::refusal::PS_SHADER_CONTROL_DIFFERS));
+                        }
+                    }
                 }
                 if let (Ok(items), false) = (&p_items, no_stage) {
                     if let Err(n) = check_program(program, GfxStage::Pixel, items) {
@@ -226,9 +232,6 @@ impl DrawLane {
                         let early = targets::ctx(regs, 0x2880C) & (1 << 12) != 0;
                         if early != program.ps_early_tests {
                             out.push(Reason::own(refusal::PS_EARLY_TESTS_DIFFER));
-                        }
-                        if early && targets::ctx(regs, 0x2880C) & 7 != 0 {
-                            out.push(Reason::own(refusal::PS_EARLY_TESTS_DEPTH_EXPORT));
                         }
                         let dctl = targets::ctx(regs, 0x28800);
                         // (Over the planes the draw binds; a draw whose targets did not decode is judged as if both planes were bound.)

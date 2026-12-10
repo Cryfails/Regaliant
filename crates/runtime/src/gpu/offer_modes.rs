@@ -50,11 +50,16 @@ pub struct Modes {
     /// the named fallback is `EarlyFragmentTests` when the program cannot change the late test, else the late tests, counted
     /// (`ps_store_late_fallback`; `targets::ps_order`).
     pub early_and_late: bool,
+    /// Primitive ordered pixel shading (DB_SHADER_CONTROL.PRIMITIVE_ORDERED_PIXEL_SHADER) is declared as Vulkan's pixel interlock
+    /// (`PixelInterlockOrderedEXT` with begin and end around the program): the device offers VK_EXT_fragment_shader_interlock and its
+    /// feature `fragmentShaderPixelInterlock`. Where it does not the named fallback is the plain order, counted
+    /// (`ps_overlap_order_unoffered`; `targets::pops_form`), owner G391.
+    pub pixel_interlock: bool,
 }
 
 impl Modes {
     /// No device (a unit test that builds none): nothing declared, nothing required.
-    pub const NONE: Modes = Modes { max_reconv: false, nan_preserve: 0, subgroup32: vk::ShaderStageFlags::empty(), compute_full32: false, float_controls: 0, early_and_late: false };
+    pub const NONE: Modes = Modes { max_reconv: false, nan_preserve: 0, subgroup32: vk::ShaderStageFlags::empty(), compute_full32: false, float_controls: 0, early_and_late: false, pixel_interlock: false };
 
     /// The modes as one 64-bit FNV-1a over every field, in 16 hex digits: the key part of every store (`direct::store` identity and
     /// folder, the stored translation fingerprint, the pipeline cache's) that a translation's modes decide.
@@ -66,8 +71,9 @@ impl Modes {
     pub fn digest_bits(&self) -> u64 {
         let mut h = 0xcbf2_9ce4_8422_2325u64;
         let early_and_late = if self.early_and_late { Some(0x4541_4C54u32) } else { None };
-        // (The early and late word is part of the digest only where the device offers it: a device that does not keeps the digest it had.)
-        for w in [u32::from(self.max_reconv), self.nan_preserve, self.subgroup32.as_raw(), u32::from(self.compute_full32), self.float_controls].into_iter().chain(early_and_late) {
+        let pixel_interlock = if self.pixel_interlock { Some(0x5049_4C4Bu32) } else { None };
+        // (The early and late and the pixel interlock words are part of the digest only where the device offers them: a device that does not keeps the digest it had.)
+        for w in [u32::from(self.max_reconv), self.nan_preserve, self.subgroup32.as_raw(), u32::from(self.compute_full32), self.float_controls].into_iter().chain(early_and_late).chain(pixel_interlock) {
             for b in w.to_le_bytes() {
                 h ^= u64::from(b);
                 h = h.wrapping_mul(0x0000_0100_0000_01b3);
@@ -85,6 +91,7 @@ impl Modes {
             format!("mode compute_full32 {}", self.compute_full32),
             format!("mode float_controls {:#x}", self.float_controls),
             format!("mode early_and_late {}", if self.early_and_late { "offered: EarlyAndLateFragmentTests declared for programs that write memory under an early-then-late Z_ORDER" } else { "not offered: EarlyFragmentTests where the program cannot change the late test, else late tests (ps_store_late_fallback)" }),
+            format!("mode pixel_interlock {}", if self.pixel_interlock { "offered: primitive ordered pixel shading declares PixelInterlockOrderedEXT" } else { "not offered: primitive ordered pixel shading draws in the plain order (ps_overlap_order_unoffered)" }),
             format!("modes digest {}", self.digest()),
         ]
     }
@@ -118,7 +125,9 @@ pub(in crate::gpu) fn modes(offer: &Offer, float: &FloatFacts) -> Modes {
     // VK_AMD_shader_early_and_late_fragment_tests: the extension and its feature (a feature of an extension the device does not offer
     // reads false in the report, so the extension is named here as well, as for reconvergence).
     let early_and_late = f.shader_early_and_late_fragment_tests && r.extensions.contains("VK_AMD_shader_early_and_late_fragment_tests");
-    Modes { max_reconv, nan_preserve, subgroup32, compute_full32, float_controls: float.key(), early_and_late }
+    // VK_EXT_fragment_shader_interlock: the extension and its feature `fragmentShaderPixelInterlock` (named in both places, as above).
+    let pixel_interlock = f.fragment_shader_pixel_interlock && r.extensions.contains("VK_EXT_fragment_shader_interlock");
+    Modes { max_reconv, nan_preserve, subgroup32, compute_full32, float_controls: float.key(), early_and_late, pixel_interlock }
 }
 
 static MODES: OnceLock<Modes> = OnceLock::new();
@@ -165,6 +174,7 @@ pub const WITHHOLD_NAMES: &[&str] = &[
     "denorm_flush",
     "denorm_preserve",
     "early_and_late_tests",
+    "pixel_interlock",
 ];
 
 /// The `DS_OFFER_WITHHOLD` names set for this process (read once).
@@ -201,6 +211,10 @@ pub fn withhold(report: &mut Report, names: &[String]) -> Vec<String> {
             "early_and_late_tests" => {
                 report.extensions.remove("VK_AMD_shader_early_and_late_fragment_tests");
                 report.features.shader_early_and_late_fragment_tests = false;
+            }
+            "pixel_interlock" => {
+                report.extensions.remove("VK_EXT_fragment_shader_interlock");
+                report.features.fragment_shader_pixel_interlock = false;
             }
             "subgroup_partitioned" => {
                 report.extensions.remove("VK_NV_shader_subgroup_partitioned");
@@ -507,7 +521,38 @@ mod tests {
     fn the_rows_end_with_the_digest() {
         let m = modes(&Offer::from_report(owner_report()), &owner_float());
         let rows = m.rows();
-        assert_eq!(rows.len(), 7);
-        assert_eq!(rows[6], format!("modes digest {}", m.digest()));
+        assert_eq!(rows.len(), 8);
+        assert_eq!(rows[7], format!("modes digest {}", m.digest()));
+    }
+
+    /// The device fact of the pixel interlock, on made-up reports both ways (owner G372, G391): offered (the extension and its feature)
+    /// declares it; the feature without the extension, the extension without the feature, or neither does not; the digest changes only where
+    /// it is offered; withheld by name it reads as a device that does not report it; no decision reads the device's name or version.
+    #[test]
+    fn the_pixel_interlock_follows_the_report_alone() {
+        let float = everything_float();
+        let offered = modes(&Offer::from_report(Report::everything()), &float);
+        assert!(offered.pixel_interlock);
+        let mut no_ext = Report::everything();
+        no_ext.extensions.remove("VK_EXT_fragment_shader_interlock");
+        let mut no_feature = Report::everything();
+        no_feature.features.fragment_shader_pixel_interlock = false;
+        for r in [no_ext, no_feature, Report::nothing()] {
+            assert!(!modes(&Offer::from_report(r), &float).pixel_interlock);
+        }
+        let mut r = Report::everything();
+        assert_eq!(withhold(&mut r, &["pixel_interlock".to_string()]), vec!["pixel_interlock".to_string()]);
+        let withheld = modes(&Offer::from_report(r), &float);
+        assert!(!withheld.pixel_interlock);
+        // Everything else is unchanged by it, and the digest is the one of the modes without the word.
+        assert_eq!(withheld, Modes { pixel_interlock: false, ..offered });
+        assert_ne!(withheld.digest(), offered.digest());
+        assert_eq!(Modes::NONE.digest_bits(), Modes { pixel_interlock: false, ..Modes::NONE }.digest_bits());
+        assert!(offered.rows().iter().any(|r| r.starts_with("mode pixel_interlock offered")));
+        assert!(withheld.rows().iter().any(|r| r.starts_with("mode pixel_interlock not offered")));
+        let mut named = Report::everything();
+        named.name = "another".into();
+        named.api_version = vk::make_api_version(0, 1, 4, 0);
+        assert_eq!(modes(&Offer::from_report(named), &float).pixel_interlock, offered.pixel_interlock);
     }
 }

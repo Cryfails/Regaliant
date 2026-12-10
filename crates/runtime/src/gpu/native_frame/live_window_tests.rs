@@ -95,6 +95,7 @@ fn spec(resources: Vec<ResSpec>) -> Spec {
         early_tests: false,
         early_ok: false,
         tests_declare: rdna::translate::TestsDeclare::Nothing,
+        pops_interlock: false,
         per_lane: false,
         lane_votes: false,
         lockstep_off: false,

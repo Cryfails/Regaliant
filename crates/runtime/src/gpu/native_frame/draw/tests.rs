@@ -459,6 +459,7 @@ fn program(bindings: Vec<(GfxStage, CsBinding)>, pixel: bool) -> Arc<GraphicsPro
         compare_samplers: Vec::new(),
         ps_early_tests: false,
         ps_tests_declare: rdna::translate::TestsDeclare::Nothing,
+        ps_pops_interlock: false,
         denorm32_left: [false; 2],
         push: true,
         mrt: [None; 8],
@@ -1553,19 +1554,67 @@ fn a_draw_with_exec_on_noop_clear_and_no_consumer_binds_no_fragment_stage() {
     assert_eq!(run(0, zwrite, 0xF), (Verdict::Done, with_stage));
 }
 
+/// DEPTH_BEFORE_SHADER with a depth or stencil export (bits 0 to 2, every combination): the console forces early Z, so the export reaches no
+/// test and the draw keeps the early tests (cgshdpsorderjoin; radeonsi `si_state_shaders.cpp`: "HW will force Z_ORDER to EarlyZ regardless").
+/// The store's stage carries them (`Spec::early_tests`), so a draw that stores to an image is built as before and no longer refused.
 #[test]
-fn a_store_to_an_image_with_early_tests_and_a_depth_or_stencil_export_is_refused() {
-    // The translation drops the early tests for a depth export: the stored order is not the one asked for.
+fn a_store_to_an_image_with_early_tests_and_a_depth_or_stencil_export_keeps_the_early_tests() {
+    for export in 1u32..8 {
+        for dctl in [0u32, 2 | (3 << 4), 1] {
+            let mut r = storing_rig(true);
+            let mut regs = regs_with(0x10d0980000);
+            set(&mut regs, 0x2880C, (1 << 12) | export);
+            set(&mut regs, 0x28800, dctl);
+            assert_eq!(r.auto(&regs), Verdict::Done, "export {export} dctl {dctl:#x}");
+        }
+    }
+    // The draw's own bit must still be what the stored stage was built with: the export does not hide a mismatch.
     for export in [1u32, 2, 4] {
-        let mut r = storing_rig(true);
+        let mut r = storing_rig(false);
         let mut regs = regs_with(0x10d0980000);
         set(&mut regs, 0x2880C, (1 << 12) | export);
-        assert_eq!(r.auto(&regs), Verdict::Skip(refusal::PS_EARLY_TESTS_DEPTH_EXPORT), "export {export}");
+        assert_eq!(r.auto(&regs), Verdict::Skip(refusal::PS_EARLY_TESTS_DIFFER), "export {export}");
     }
-    // Must change nothing: no export bit, early tests on, still draws.
+    // Must change nothing: no export bit, early tests on, still draws; an export with no early tests is the order it was (no early declared).
     let mut r = storing_rig(true);
     let mut regs = regs_with(0x10d0980000);
     set(&mut regs, 0x2880C, 1 << 12);
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    let mut r = storing_rig(false);
+    let mut regs = regs_with(0x10d0980000);
+    set(&mut regs, 0x2880C, 1);
+    assert_eq!(r.auto(&regs), Verdict::Done);
+}
+
+/// Primitive ordered pixel shading in a draw (cgshdpsorderjoin): with no pixel interlock offered (no device in a unit test) the plain order is
+/// drawn and the program carries no interlock; a program built with one against a draw whose device does not offer it is one program met with
+/// two forms; a reserved sample count is a named refusal; a draw with the bit clear is as it was.
+#[test]
+fn primitive_ordered_pixel_shading_draws_in_the_plain_order_without_the_offer() {
+    for n in 0..=4u32 {
+        let mut r = storing_rig(false);
+        let mut regs = regs_with(0x10d0980000);
+        set(&mut regs, 0x2880C, (1 << 16) | (n << 20));
+        assert_eq!(r.auto(&regs), Verdict::Done, "n {n}");
+    }
+    let mut r = storing_rig(false);
+    let mut p = (*program(vec![], true)).clone();
+    p.storage_images = vec![(GfxStage::Pixel, 0, 3)];
+    p.ps_pops_interlock = true;
+    r.store = Store(Ok(Arc::new(p)));
+    let mut regs = regs_with(0x10d0980000);
+    set(&mut regs, 0x2880C, 1 << 16);
+    assert_eq!(r.auto(&regs), Verdict::Skip(crate::gpu::native_frame::targets::refusal::PS_SHADER_CONTROL_DIFFERS));
+    for n in 5..8u32 {
+        let mut r = storing_rig(false);
+        let mut regs = regs_with(0x10d0980000);
+        set(&mut regs, 0x2880C, (1 << 16) | (n << 20));
+        assert_eq!(r.auto(&regs), Verdict::Skip(crate::gpu::native_frame::targets::refusal::POPS_OVERLAP_SAMPLES_RESERVED), "n {n}");
+    }
+    // Must change nothing: the bit clear, whatever the count field holds, draws and the program carries none.
+    let mut r = storing_rig(false);
+    let mut regs = regs_with(0x10d0980000);
+    set(&mut regs, 0x2880C, 7 << 20);
     assert_eq!(r.auto(&regs), Verdict::Done);
 }
 

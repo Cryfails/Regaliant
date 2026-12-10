@@ -1893,6 +1893,9 @@ pub struct GraphicsProgram {
     /// from the program's own DB_SHADER_CONTROL by `targets::tests_declare_of`): the draw's own word must give the same one, else the program
     /// met two order values (`ps_shader_control_differs`).
     pub ps_tests_declare: rdna::translate::TestsDeclare,
+    /// The pixel stage was built with the pixel interlock (`Spec::pops_interlock`: the draw's PRIMITIVE_ORDERED_PIXEL_SHADER on a device that
+    /// offers it, `targets::pops_form`): the draw's own word must give the same form.
+    pub ps_pops_interlock: bool,
     /// Whether the vertex and the pixel module leave their f32 denormals to the device (`spirv_code::denorm32_left`): the draw tells the image
     /// store the modules it ran by their handles, for the replay census's row `float_denorm32_device_choice` (`ImageStore::note_float_module`).
     pub denorm32_left: [bool; 2],
@@ -1927,6 +1930,7 @@ impl GraphicsProgram {
         p.compare_samplers.retain(|(s, ..)| *s != GfxStage::Pixel);
         p.ps_early_tests = false;
         p.ps_tests_declare = rdna::translate::TestsDeclare::Nothing;
+        p.ps_pops_interlock = false;
         p.denorm32_left[1] = false;
         p.mrt = [None; 8];
         p.form = None;

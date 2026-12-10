@@ -457,7 +457,7 @@ unsafe fn device_digest(app: &vk::ApplicationInfo<'_>, layers: &[*const c_char],
                 vk::PhysicalDeviceShaderObjectFeaturesEXT<'static>, vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT<'static>,
                 vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT<'static>, vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT<'static>,
                 vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT<'static>, vk::PhysicalDeviceDepthClipEnableFeaturesEXT<'static>,
-                vk::PhysicalDeviceShaderEarlyAndLateFragmentTestsFeaturesAMD<'static>,
+                vk::PhysicalDeviceShaderEarlyAndLateFragmentTestsFeaturesAMD<'static>, vk::PhysicalDeviceFragmentShaderInterlockFeaturesEXT<'static>,
                 vk::PhysicalDeviceDepthClipControlFeaturesEXT<'static>, vk::PhysicalDeviceProvokingVertexFeaturesEXT<'static>,
                 direct::LegacyVertexAttributesFeatures,
             ).or_else(|| match s.as_raw() {
@@ -952,6 +952,13 @@ fn init_inner() -> Result<(), String> {
             dexts.push(c"VK_AMD_shader_early_and_late_fragment_tests".as_ptr());
         }
         let mut early_late_f = vk::PhysicalDeviceShaderEarlyAndLateFragmentTestsFeaturesAMD::default().shader_early_and_late_fragment_tests(true);
+        // Pixel interlock (`Modes::pixel_interlock`): a primitive ordered pixel program declares `PixelInterlockOrderedEXT`, which needs the
+        // extension and its feature `fragmentShaderPixelInterlock` enabled (and no other of the extension's features).
+        let pixel_interlock = modes.pixel_interlock;
+        if pixel_interlock {
+            dexts.push(c"VK_EXT_fragment_shader_interlock".as_ptr());
+        }
+        let mut interlock_f = vk::PhysicalDeviceFragmentShaderInterlockFeaturesEXT::default().fragment_shader_pixel_interlock(true);
         let max_reconv = modes.max_reconv;
         if max_reconv {
             dexts.push(ash::khr::shader_subgroup_uniform_control_flow::NAME.as_ptr());
@@ -1208,6 +1215,9 @@ fn init_inner() -> Result<(), String> {
         }
         if early_late {
             dci = dci.push_next(&mut early_late_f);
+        }
+        if pixel_interlock {
+            dci = dci.push_next(&mut interlock_f);
         }
         if has_fault {
             dci = dci.push_next(&mut fault_f);

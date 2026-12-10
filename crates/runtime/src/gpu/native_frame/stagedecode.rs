@@ -735,6 +735,9 @@ pub struct DeviceFacts {
     /// The device offers `EarlyAndLateFragmentTests` (`offer_modes::Modes::early_and_late`): what a pixel program that writes memory
     /// under an early-then-late Z_ORDER declares (`targets::ps_order`).
     pub early_and_late: bool,
+    /// The device offers the pixel interlock (`offer_modes::Modes::pixel_interlock`): what a primitive ordered pixel program declares
+    /// (`targets::pops_form`).
+    pub pixel_interlock: bool,
     /// What the device offers the LOD feedback of the fixed layout, by stage kind (`lodfeed::offer`: reported features only).
     pub lod: rdna::translate::lodfeed::LodOffer,
 }
@@ -752,6 +755,7 @@ impl DeviceFacts {
                 subgroup_partitioned: crate::gpu::vk::subgroup_partitioned(),
                 max_push: c.max_push,
                 early_and_late: crate::gpu::offer_modes::current().early_and_late,
+                pixel_interlock: crate::gpu::offer_modes::current().pixel_interlock,
                 lod: super::lodfeed::device_offer(),
             },
             None => DeviceFacts::default(),
@@ -1403,6 +1407,7 @@ pub(crate) fn common_spec_of(device: &DeviceFacts, stage: StageKind) -> Spec {
         float_mode: None,
         vgprs: None,
         tests_declare: translate::TestsDeclare::Nothing,
+        pops_interlock: false,
     }
 }
 
@@ -1960,6 +1965,9 @@ impl NativeStages {
         // test per pixel stage; what depends on the draw is the draw's own (`targets::ps_draw_of`).
         if kind == StageKind::Fragment {
             spec.tests_declare = targets::tests_declare_of(targets::ctx(regs, DB_SHADER_CONTROL), code.writes_memory, self.device.early_and_late);
+            // Primitive ordered pixel shading (DB_SHADER_CONTROL bit 16) on a device that offers the pixel interlock: one more word of the
+            // program's form, so of its store key (`Spec::pops_interlock`).
+            spec.pops_interlock = targets::pops_form(targets::ctx(regs, DB_SHADER_CONTROL), self.device.pixel_interlock) == Ok(targets::PopsForm::Interlock);
         }
         let planned = self.plan(&code, spec.user_sgprs, spec.user_base)?;
         let facts = self.facts(mem, &code, &planned, &user, addr, (spec.user_sgprs, spec.user_base))?;

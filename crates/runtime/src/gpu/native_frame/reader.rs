@@ -36,7 +36,7 @@ const MAX_DEPTH: u32 = 8;
 const BRANCH_FUNCTION_UNDEFINED: u32 = 7;
 /// A BRANCH compare function no source defines (`branch_function_unmodelled:7`).
 const BRANCH_FUNCTION_UNMODELLED: &str = "branch_function_unmodelled:";
-/// A DMA_DATA with `sas` set and a `src_sel` of 1 (gds) or 3 (l2); the detail is the `src_sel` (`dma_data_src_sel_sas_unmodelled:1`).
+/// A DMA_DATA with `sas` set and a `src_sel` of 1 (gds); the detail is the `src_sel` (`dma_data_src_sel_sas_unmodelled:1`).
 const DMA_DATA_SRC_SEL_SAS_UNMODELLED: &str = "dma_data_src_sel_sas_unmodelled:";
 
 /// The save hole kind of a page the CPU rewrote while the frame's submissions were read (`save.rs`).
@@ -1294,31 +1294,33 @@ impl Reader {
 
     /// The private BRANCH's control dword (`mode | func << 8`, `sceAgcCbBranch` writes `mode & 3` and `func & 7`). The compare function is the
     /// WAIT_REG_MEM function: PAL `ME_WAIT_REG_MEM_function_enum` defines 0 to 6 and no value 7 (`compare` has no answer for it): that packet refuses
-    /// by name, no condition is read and neither buffer is taken. The two mode bits (`ctl & 3`) have no published meaning; the same library's
-    /// `sceAgcDcbJump` (`jump` in `hle/libs/agc_cmd.rs`) takes mode 1 as chain and 0 as call, and a call runs the target and returns to the packet
-    /// after it, so it never drops a command a chain would have run (a chain ends its buffer). Every mode therefore runs as the mode 0 call-and-return
-    /// walk, counted `branch_mode_as_call:<mode>` for a mode other than 0. Cost: two compares on the control dword already read; a count per
-    /// nonzero mode.
+    /// by name, no condition is read and neither buffer is taken. The mode bits (`ctl & 3`) have no public source of their own; the one meaning the same
+    /// library gives its `mode` argument is `sceAgcDcbJump`'s (`jump` in `hle/libs/agc_cmd.rs`: bit 0 is the INDIRECT_BUFFER chain bit, PAL
+    /// `PM4_PFP_INDIRECT_BUFFER` ordinal4 `chain` 20: 0 call, 1 chain). So mode 0 is the call-and-return walk, mode 1 the chain (the chosen buffer is
+    /// continued in, nothing after the packet runs, counted `branch_mode_chain:1`), and mode 2 and 3, which that writer would mask to a bit, have no
+    /// meaning: `branch_mode_undefined:<mode>`, nothing read or run. (Best evidence, not proof: the game's image calls `sceAgcCbBranch` nowhere.)
+    /// Cost: two compares on the control dword already read; a count per mode 1 packet.
     fn branch_fields_defined(&mut self, ctl: u32) -> bool {
         let (func, mode) = ((ctl >> 8) & 7, ctl & 3);
         if func == BRANCH_FUNCTION_UNDEFINED {
             self.skips.note_detail(BRANCH_FUNCTION_UNMODELLED, func);
             return false;
         }
-        if mode != 0 {
-            self.skips.note_detail(name::BRANCH_MODE_AS_CALL, mode);
+        if mode > 1 {
+            self.skips.note_detail(name::BRANCH_MODE_UNDEFINED, mode);
+            return false;
         }
         true
     }
 
     /// DMA_DATA `src_sel` (dword 1 bits 30:29, PAL `ME_DMA_DATA_src_sel_enum`: 0 `src_addr_using_sas`, 1 `gds`, 2 `data`, 3 `src_addr_using_l2`)
     /// and `sas` (dword 6 bit 26, `ME_DMA_DATA_sas_enum`: 0 memory, 1 register). PAL ties the address space to `src_addr_using_sas` only: with
-    /// `gds` there is no address, with `src_addr_using_l2` the address is an L2 one, and no source says what `sas` does for either. That
-    /// combination (`sceAgcDcbDmaData` can write it: `src & 3` and `(src >> 2) & 1` are independent) refuses by name and carries nothing out.
-    /// Every other value keeps its behaviour in `dma_data`. Cost: a shift and a compare on the two dwords already read.
+    /// `gds` there is no address and no source says what `sas` does. That combination (`sceAgcDcbDmaData` can write it: `src & 3` and
+    /// `(src >> 2) & 1` are independent) refuses by name and carries nothing out. With `src_addr_using_l2` (3) `sas` is not read: `dma_data`
+    /// copies from the memory address and counts `dma_data_sas_ignored:3`. Every other value keeps its behaviour in `dma_data`. Cost: a shift and a compare on the two dwords already read.
     fn dma_data_source_defined(&mut self, c1: u32, c6: u32) -> bool {
         let src_sel = (c1 >> 29) & 3;
-        if (c6 >> 26) & 1 != 0 && (src_sel == 1 || src_sel == 3) {
+        if (c6 >> 26) & 1 != 0 && src_sel == 1 {
             self.counts.dma_data += 1;
             self.skips.note_detail(DMA_DATA_SRC_SEL_SAS_UNMODELLED, src_sel);
             return false;
@@ -1362,7 +1364,7 @@ impl Reader {
             pop::POP_MARKER => self.markers = self.markers.saturating_sub(1),
             pop::BRANCH => {
                 let ctl = a(0);
-                // The function 7 and the mode bits 1:0 refuse under their own names (`branch_fields_defined`); then any other bit of the control word
+                // The function 7 and mode 2 and 3 refuse under their own names (`branch_fields_defined`); then any other bit of the control word
                 // or of a target word that no source defines (`pm4_min::branch_field_unmodelled`) is not run. Three compares.
                 if !self.branch_fields_defined(ctl) {
                     return Flow::Next;
@@ -1385,6 +1387,15 @@ impl Reader {
                 let (lo, hi, s) = if pass { (a(7), a(8), a(9)) } else { (a(10), a(11), a(12)) };
                 let target = addr64(lo, hi);
                 let size = s & 0xF_FFFF;
+                // Mode 1 is a chain (`branch_fields_defined`): the buffer is continued in and the words after this packet never run.
+                if ctl & 3 == 1 {
+                    self.skips.note_detail(name::BRANCH_MODE_CHAIN, 1);
+                    if target != 0 && size != 0 {
+                        return Flow::Chain(target, size);
+                    }
+                    self.skips.note(name::BRANCH_CHAIN_NO_TARGET);
+                    return Flow::Stop;
+                }
                 if target != 0 && size != 0 {
                     self.nested(target, size, at);
                 }

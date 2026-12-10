@@ -6,7 +6,7 @@
 
 use super::dma_stream::{
     DMA_DATA_BYTE_COUNT_NOT_DWORD_MULTIPLE, DMA_DATA_OVERLAP_UNMODELLED, DMA_DATA_SAS_WITH_SRC_SEL_DATA, DMA_DATA_SAS_WITH_SRC_SEL_GDS,
-    DMA_DATA_SAS_WITH_SRC_SEL_L2, DMA_DATA_SRC_REGISTER_INCREMENT_UNMODELLED, DMA_DATA_SRC_SEL_UNDEFINED, plan_copy, refuse_form,
+    DMA_DATA_SAS_IGNORED_WITH_SRC_SEL_L2, DMA_DATA_SRC_REGISTER_INCREMENT_UNMODELLED, DMA_DATA_SRC_SEL_UNDEFINED, plan_copy, refuse_form,
 };
 use super::{Host, LabelBook, LiveCp, SparseHost, StreamWords};
 use crate::gpu::GFX;
@@ -629,12 +629,12 @@ enum Want {
 
 /// What the PAL header (`ME_DMA_DATA_{src_sel,dst_sel,sas,das}_enum`) and the packet walk say for a 16 byte packet with neither increment flag.
 fn want(src_sel: u32, dst_sel: u32, sas: bool, das: bool) -> Want {
-    // The walk's own guard (`Reader::dma_data_source_defined`, the merged rule) runs before every other check: `sas` with gds or l2 is named
-    // `dma_data_src_sel_sas_unmodelled:<src_sel>`, whatever the destination says.
-    match (src_sel, sas) {
-        (1, true) => return Want::Named(DMA_DATA_SAS_WITH_SRC_SEL_GDS),
-        (3, true) => return Want::Named(DMA_DATA_SAS_WITH_SRC_SEL_L2),
-        _ => {}
+    // The walk's own guard (`Reader::dma_data_source_defined`, the merged rule) runs before every other check: `sas` with gds is named
+    // `dma_data_src_sel_sas_unmodelled:1`, whatever the destination says. `sas` with l2 (3) is not read: the form is the `sas` 0 one
+    // (`dma_data_sas_ignored:3` is counted on top and `check` leaves it out of the refusal names).
+    let sas = sas && src_sel != 3;
+    if src_sel == 1 && sas {
+        return Want::Named(DMA_DATA_SAS_WITH_SRC_SEL_GDS);
     }
     if dst_sel == 1 || das {
         return Want::Named(name::DMA_DATA_DST_REGISTER_OR_GDS);
@@ -653,26 +653,33 @@ fn want(src_sel: u32, dst_sel: u32, sas: bool, das: bool) -> Want {
     }
 }
 
+/// The refusal names of `h`: the counted `dma_data_sas_ignored:3` is not a refusal, the sweep asserts it on its own.
+fn refusals(h: &H) -> BTreeMap<String, u64> {
+    let mut n = h.named();
+    n.remove(DMA_DATA_SAS_IGNORED_WITH_SRC_SEL_L2);
+    n
+}
+
 fn check(h: &H, w: &Want, tag: &str) {
     let dst = h.dst();
     match w {
         Want::Nothing => {
             assert!(h.untouched(), "{tag}");
-            assert!(h.named().is_empty(), "{tag}: {:?}", h.named());
+            assert!(refusals(h).is_empty(), "{tag}: {:?}", refusals(h));
         }
         Want::Copy => {
             assert_eq!(&dst[..4], &[0x100, 0x101, 0x102, 0x103], "{tag}");
             assert_eq!(dst[4], SENTINEL, "{tag}");
-            assert!(h.named().is_empty(), "{tag}: {:?}", h.named());
+            assert!(refusals(h).is_empty(), "{tag}: {:?}", refusals(h));
         }
         Want::Fill(v) => {
             assert_eq!(&dst[..4], &[*v; 4], "{tag}");
             assert_eq!(dst[4], SENTINEL, "{tag}");
-            assert!(h.named().is_empty(), "{tag}: {:?}", h.named());
+            assert!(refusals(h).is_empty(), "{tag}: {:?}", refusals(h));
         }
         Want::Named(n) => {
             assert!(h.untouched(), "{tag}: refused forms write nothing");
-            assert_eq!(h.named(), BTreeMap::from([(n.to_string(), 1u64)]), "{tag}");
+            assert_eq!(refusals(h), BTreeMap::from([(n.to_string(), 1u64)]), "{tag}");
         }
     }
 }
@@ -687,6 +694,7 @@ fn dma_every_src_sel_and_dst_sel_value_is_modelled_with_its_pal_name_or_refused_
                 for sas in [false, true] {
                     let src = match (src_sel, sas) {
                         (2, _) => IMMEDIATE as u64,
+                        (3, _) => SRC,
                         (_, true) => REF_REG as u64,
                         _ => SRC,
                     };
@@ -694,6 +702,8 @@ fn dma_every_src_sel_and_dst_sel_value_is_modelled_with_its_pal_name_or_refused_
                     let w = want(src_sel, dst_sel, sas, das);
                     let (rec, plain) = both(&[set_reg(), dma(src_sel, dst_sel, src, DST, 16, sas, das, false, false)]);
                     check(&plain, &w, &tag);
+                    // `sas` with l2 is counted once per packet, whatever the destination says; no other form carries the count.
+                    assert_eq!(plain.named().get(DMA_DATA_SAS_IGNORED_WITH_SRC_SEL_L2).copied(), (src_sel == 3 && sas).then_some(1), "{tag}");
                     // Behind recorded work the same bytes land (in the stream) once the batch is done, and the same names are given.
                     assert_eq!(rec.named(), plain.named(), "{tag}");
                     rec.finish();
@@ -722,7 +732,15 @@ fn dma_src_sel_gds_refuses_by_name_with_and_without_sas_and_never_writes_the_reg
     // The pure decision: a value no source defines (the field is two bits, a wider value cannot come from a packet) is named too.
     assert_eq!(refuse_form(1, false, 16, true, false), Some(name::DMA_DATA_SRC_REGISTER_OR_GDS));
     assert_eq!(refuse_form(1, true, 16, true, false), Some(DMA_DATA_SAS_WITH_SRC_SEL_GDS));
-    assert_eq!(refuse_form(3, true, 16, false, false), Some(DMA_DATA_SAS_WITH_SRC_SEL_L2));
+    // src_sel 3: `sas` is not read, so every `sas` gives the answer of `sas` 0 (a plain copy; the dword forms need whole dwords, and a register source's
+    // increment rule does not apply).
+    for sas in [false, true] {
+        for (bytes, saic, daic) in [(16u64, false, false), (16, true, false), (16, false, true), (16, true, true), (4, false, false), (3, false, false)] {
+            assert_eq!(refuse_form(3, sas, bytes, saic, daic), refuse_form(3, false, bytes, saic, daic), "sas {sas} bytes {bytes} saic {saic} daic {daic}");
+        }
+        assert_eq!(refuse_form(3, sas, 16, false, false), None);
+        assert_eq!(refuse_form(3, sas, 3, true, false), Some(DMA_DATA_BYTE_COUNT_NOT_DWORD_MULTIPLE));
+    }
     assert_eq!(refuse_form(2, true, 16, false, false), Some(DMA_DATA_SAS_WITH_SRC_SEL_DATA));
     assert_eq!(refuse_form(4, false, 16, false, false), Some(DMA_DATA_SRC_SEL_UNDEFINED));
     assert_eq!(refuse_form(7, true, 0, true, true), Some(DMA_DATA_SRC_SEL_UNDEFINED));

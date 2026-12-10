@@ -246,6 +246,10 @@ pub trait Windows: Send + Sync {
     fn device_runs(&self) -> Option<DeviceRuns> {
         None
     }
+    /// The gfx flip ended epoch `cur - 1`: `cur` is the epoch recorded from now on and `complete` the newest epoch every queue has
+    /// finished (`Epochs`); `lost`: the session stopped (nothing may be freed after it). Windows no incomplete epoch used may be dropped
+    /// and freed here (`winhost`). Nothing for a host without a lifecycle.
+    fn end_epoch(&self, _cur: u64, _complete: Option<u64>, _lost: bool) {}
 }
 
 /// The run table of windows given as (start, end, device address of start), in any order: sorted by start, a window that overlaps an
@@ -1958,6 +1962,8 @@ impl LiveShared {
         let snap: [u64; MAX_QUEUES] = std::array::from_fn(|s| spine.recorded_through(s));
         let tick = self.flight.now();
         let (cur, complete) = self.epochs.lock().end_quiet(snap, tick, &|s| spine.done_value(s), &|t| self.flight.clear(t));
+        // The windows' lifecycle pass (`winhost`): drops the cold windows under pressure, frees those whose epoch is complete.
+        self.arena.win.end_epoch(cur, complete, spine.fatal().is_some());
         // The refusal ring of the epoch that ended is retired and the next one is current; the rings of the epochs that are complete are read
         // (the holes the resolver and the programs' refusal sites named are counted and logged as every hole is) and given back.
         if let Some(rings) = self.rings.get() {

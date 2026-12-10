@@ -279,6 +279,39 @@ fn gpu_written_rows_of_a_linear_surface_are_copied_from_the_device() {
     assert!(linear_copies(&arena, base, 1, vk::Format::R8G8B8A8_UNORM, false, &tiled, &none).is_none());
 }
 
+/// A linear block-compressed surface (BC1, 100x60 texels, rows of 32 blocks) goes into an optimal image as its source blocks: the CPU upload
+/// gives the blocks tightly packed, and the device copy reads the rows as they lie with a row length of 128 texels (32 blocks).
+#[test]
+fn a_linear_block_surface_uploads_as_its_source_blocks() {
+    use crate::gpu::native_frame::issue::seam::fakes::OneRun;
+    let words = [0x0010_0000u32, (169 << 20) | (3 << 30), 24 | (59 << 14) | (1 << 31), (4 | (5 << 3) | (6 << 6) | (7 << 9)) | (9 << 28), 0, 0, 0, 0];
+    let s = texture_spec(&words).unwrap();
+    let layout = s.layout.as_ref().unwrap();
+    assert_eq!((layout.mips[0].pitch, layout.mips[0].width, layout.mips[0].height, layout.slice_size), (32, 25, 15, 32 * 15 * 8));
+    let blocks: Vec<u8> = (0..25 * 15 * 8).map(|i: u32| (i.wrapping_mul(2654435761) >> 11) as u8).collect();
+    let mut mem = vec![0u8; layout.slice_size as usize];
+    layout.tile_mip(&blocks, 0, 0, &mut mem).unwrap();
+    let base = s.t.base;
+    let (mut names, mut staging, mut regions) = (BTreeSet::new(), Vec::new(), Vec::new());
+    let done = upload_layers(base, 1, layout, None, &OneRun { base, bytes: mem.clone(), save_holes: Vec::new() }, &mut names, &mut staging, &mut regions);
+    assert!(names.is_empty(), "{names:?}");
+    assert_eq!(done.len(), 1);
+    let r = &regions[0];
+    assert_eq!((r.mip, r.layer, r.width, r.height), (0, 0, 100, 60));
+    assert_eq!(&staging[r.buffer_offset as usize..r.buffer_offset as usize + blocks.len()], blocks.as_slice(), "the blocks, tightly packed, equal the source");
+    // The device copy: rows of 32 blocks in memory, 128 texels a row; the extent is the texels.
+    let arena = GpuWritten(OneRun { base, bytes: mem, save_holes: Vec::new() });
+    let got = linear_copies(&arena, base, 1, vk::Format::BC1_RGBA_UNORM_BLOCK, false, layout, &BTreeSet::new()).unwrap();
+    assert_eq!(got.len(), 1);
+    let c = &got[0].2;
+    assert_eq!((c.buffer_row_length, c.buffer_image_height, c.image_extent.width, c.image_extent.height), (128, 0, 100, 60));
+    assert_eq!(c.buffer_row_length % 4, 0, "a multiple of the block width");
+    assert_eq!(c.buffer_offset % 8, 0, "a multiple of the block size");
+    // A plain layout under a block format (or the reverse) is not a block copy.
+    let plain = NativeLayout::new(&SurfaceDesc { sw_mode: 0, format: 56, width: 100, height: 60, levels: 1, slices: 1, linear_pitch: Some(128) }, crate::gpu::native_frame::detile::Pipes::NonRbPlus { pipes_log2: 4 }).unwrap();
+    assert!(linear_copies(&arena, base, 1, vk::Format::BC1_RGBA_UNORM_BLOCK, false, &plain, &BTreeSet::new()).is_none());
+}
+
 /// An image over memory the GPU wrote as a buffer takes the device path for every layout the upload path decodes (`device_layer`): one
 /// region and one set of kernel words for each mip of the view, the source at the layer's own place; only a layer the rule cannot serve
 /// is named, each by its reason.

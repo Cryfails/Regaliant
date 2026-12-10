@@ -7,6 +7,11 @@ mod linearpitch;
 #[path = "vkformat.rs"]
 pub mod vkformat;
 
+/// Whether this T# is a linear block-compressed 2D one with a custom pitch (the census row `texture_linear_bc_pitch_texels`).
+pub(super) fn linear_bc_custom_pitch(t: &Tsharp) -> bool {
+    linearpitch::custom_bc_pitch(t)
+}
+
 /// The bits of each T# word the decode does not read, with the field's name. This is not the R-RES table of the pass
 /// close: w2 bit 31 (resource level) and
 /// w5 bits 22:20 (perf_mod, which only scales sampler fields that are refused when nonzero) are read here and ignored.

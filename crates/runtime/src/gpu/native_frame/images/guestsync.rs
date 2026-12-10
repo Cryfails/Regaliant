@@ -944,6 +944,30 @@ mod tests {
         done(s);
     }
 
+    /// The census row `texture_linear_bc_pitch_texels`: the surfaces (by T# base) of a frame read through a linear BC T# with a custom pitch,
+    /// once each, only when the census tool asked, from zero each frame; a natural-pitch BC T# and a plain linear one are not counted.
+    #[test]
+    fn the_bc_pitch_row_counts_each_surface_once_and_only_when_asked() {
+        let row = |s: &NativeImages| s.census_names().into_iter().find(|(n, _)| *n == name::TEXTURE_LINEAR_BC_PITCH_TEXELS).map(|(_, c)| c);
+        // BC7_UNORM (181), 200x40, linear 2D; w4 = DEPTH 255 (a pitch of 256 texels), or 0 (the natural pitch).
+        let words = |base: u32, fmt: u32, w4: u32| [base, (fmt << 20) | (200 - 1 & 3) << 30, ((200 - 1) >> 2) | (39 << 14) | (1 << 31), (4 | (5 << 3) | (6 << 6) | (7 << 9)) | (9 << 28), w4, 0, 0, 0];
+        let (custom, natural, plain, other) = (words(0x0010_0000, 181, 255), words(0x0010_0000, 181, 0), words(0x0010_0000, 22, 255), words(0x0020_0000, 181, 255));
+        let (mut s, _a, _ss) = store(|_| {});
+        s.counts.on = false;
+        s.survey_texture(&custom, false, ImageUses::default());
+        assert_eq!(row(&s), None, "nothing is kept or printed unless the census tool asked");
+        s.counts.on = true;
+        assert_eq!(row(&s), Some(0), "the row is always printed when asked, with its count");
+        for w in [custom, custom, natural, plain, other] {
+            s.survey_texture(&w, false, ImageUses::default());
+        }
+        assert_eq!(row(&s), Some(2), "two surfaces, however many uses");
+        s.bc_pitch_texels.get_mut().clear(); // (`begin_frame` does this with the other counts)
+        assert_eq!(row(&s), Some(0));
+        assert_eq!(name::TEXTURE_LINEAR_BC_PITCH_TEXELS, "texture_linear_bc_pitch_texels");
+        done(s);
+    }
+
     /// Needs nothing but the CPU: `cargo test ... the_query_path_costs -- --ignored --nocapture`. The reader query path at 20 thousand queries
     /// a frame (a debug build: read the ratios, not the nanoseconds): counts off against on, and the kept list's push without a lock against
     /// the lock round 12 took per kept reader.

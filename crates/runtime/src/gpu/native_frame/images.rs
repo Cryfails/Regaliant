@@ -361,6 +361,9 @@ pub mod name {
     /// byte offset (RDNA2 ISA 8.1, Table 35, OOB_SELECT 1 and 2) or a pointer no proof bounds. The translation names each lane that leaves the run to
     /// the refusal ring (`buffer_unchecked_out_of_extent`, `global_out_of_extent`). Counted at 0 in a frame whose V#s all check the offset.
     pub const BUFFER_UNBOUNDED_ARENA_RUN: &str = "buffer_unbounded_arena_run";
+    /// Census count, never a refusal: the surfaces (by T# base, once each a frame) read through a linear block-compressed 2D T# with a custom
+    /// pitch, whose field the engine takes as texels (`images/linearpitch.rs`, rule 5).
+    pub const TEXTURE_LINEAR_BC_PITCH_TEXELS: &str = "texture_linear_bc_pitch_texels";
 }
 
 /// The census tool (`--native-replay`) asks every image store for its frame's guest-sync counts (`guestsync::Counts`); the game never calls this,
@@ -770,6 +773,9 @@ pub struct NativeImages {
     /// The frame's count of the buffers its draws and dispatches bound by an arena run (`ImageStore::note_arena_runs`): the census row
     /// `buffer_unbounded_arena_run`. Kept only when the census tool asked.
     arena_runs: u64,
+    /// The T# bases of the frame's uses of a linear block-compressed T# with a custom pitch (`linearpitch::custom_bc_pitch`): the census row
+    /// `texture_linear_bc_pitch_texels`. Kept only when the census tool asked.
+    bc_pitch_texels: std::cell::RefCell<BTreeSet<u64>>,
     /// The frame's buffer readers over memory no surface of the store held when they ran and no recorded write covered: (first byte, end).
     /// Pushed by a reader that is kept, read by `early_readers_named` when an image is made over a save-named GPU base. No lock: one queue
     /// thread uses the store at a time.
@@ -1063,7 +1069,7 @@ pub fn first_touch(f: &TouchFacts<'_>) -> Touch {
 
 impl NativeImages {
     pub fn new() -> NativeImages {
-        NativeImages { lax_unread: false, store_only_maker: false, locations_wanted: false, locations_now: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), prt_zero_filled: BTreeSet::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), placer: Default::default(), evict: Default::default(), doomed: Vec::new(), flight: None, life: None, live_retire: false, fresh: super::streamnote::Cursor::global(), reaps: 0, stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: (0, None), stand: standin::State::default(), cube_limits: HashMap::new(), srgb_limits: HashMap::new(), srgb_family: BTreeSet::new(), srgb_remade: 0, surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), counts: { let mut c = guestsync::Counts::default(); c.new_frame(); c }, rl_uses: Default::default(), rl_cmds: Default::default(), readers: std::cell::RefCell::new(Vec::new()), float_left: BTreeSet::new(), syncs: [0; 3], transfer_caps: None, dcc_view_clears: 0, dcc_reversed_clears: 0, dcc_partial: BTreeSet::new(), pipes_wide: BTreeSet::new(), refill: refill::Refill::default(), arena_runs: 0, live_staging: None }
+        NativeImages { lax_unread: false, store_only_maker: false, locations_wanted: false, locations_now: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), prt_zero_filled: BTreeSet::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), placer: Default::default(), evict: Default::default(), doomed: Vec::new(), flight: None, life: None, live_retire: false, fresh: super::streamnote::Cursor::global(), reaps: 0, stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: (0, None), stand: standin::State::default(), cube_limits: HashMap::new(), srgb_limits: HashMap::new(), srgb_family: BTreeSet::new(), srgb_remade: 0, surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), counts: { let mut c = guestsync::Counts::default(); c.new_frame(); c }, rl_uses: Default::default(), rl_cmds: Default::default(), readers: std::cell::RefCell::new(Vec::new()), float_left: BTreeSet::new(), syncs: [0; 3], transfer_caps: None, dcc_view_clears: 0, dcc_reversed_clears: 0, dcc_partial: BTreeSet::new(), pipes_wide: BTreeSet::new(), refill: refill::Refill::default(), arena_runs: 0, live_staging: None, bc_pitch_texels: Default::default() }
     }
 
 
@@ -1651,6 +1657,7 @@ impl ImageStore for NativeImages {
             (name::TEXTURE_DCC_FILL_PARTIAL, self.dcc_partial.len() as u64),
             (name::DETILE_PIPES_CHIP_WIDE, self.pipes_wide.len() as u64),
             (name::BUFFER_UNBOUNDED_ARENA_RUN, self.arena_runs),
+            (name::TEXTURE_LINEAR_BC_PITCH_TEXELS, self.bc_pitch_texels.borrow().len() as u64),
         ]
     }
 
@@ -1838,6 +1845,9 @@ impl ImageStore for NativeImages {
             if !tsharp::is_srgb_format(s.format) && tsharp::srgb_twin(s.format).is_none() {
                 return vec![name::TEXTURE_DEGAMMA_NO_PAIR];
             }
+        }
+        if self.counts.on() && linear_bc_custom_pitch(t) {
+            self.bc_pitch_texels.borrow_mut().insert(t.base);
         }
         if let Err(n) = view_min_lod(t, s.view_levels, write, crate::gpu::vk::image_view_min_lod()) {
             return vec![n];
@@ -2046,6 +2056,7 @@ impl ImageStore for NativeImages {
         self.float_left.clear();
         self.pipes_wide.clear();
         self.arena_runs = 0;
+        self.bc_pitch_texels.get_mut().clear();
         self.frame_no += 1;
         // The frame that ended is finished (its final submit completed): the slots it was the last user of are free.
         if let Some(mut table) = super::bindless::existing() {

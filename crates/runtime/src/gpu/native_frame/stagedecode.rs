@@ -1424,10 +1424,10 @@ pub struct NativeStages {
     translations: HashMap<(u64, u64), Vec<Arc<Translated>>>,
     /// A stage's whole-game form (`rt_form`) by its translation's key: a function of the stage's code and spec alone.
     rt_forms: HashMap<u64, Result<Option<Arc<Translated>>, &'static str>>,
-    /// The draw coverage proofs (`coverproof`): a vertex stage's position by its code, user data count and base, a pixel stage's no-kill
-    /// proof by its code. Functions of the code alone, so kept across frames.
+    /// The draw coverage proofs (`coverproof`): a vertex stage's position by code, user data count and base,
+    /// and a pixel stage's unconditional export evidence by code. Kept across frames.
     cover_vs: HashMap<(u64, u16, u16), Result<Arc<super::coverproof::VsPos>, &'static str>>,
-    cover_ps: HashMap<u64, Result<(), &'static str>>,
+    cover_ps: HashMap<u64, Result<super::coverproof::Pixel, &'static str>>,
     /// The arena-reading part of the stage decodes of this frame, by everything it is a function of.
     memo: HashMap<MemoKey, Memo>,
     /// Whether the code of a program (by its hash) is closed and stores nothing (`Stages::stores_nothing`).
@@ -2128,7 +2128,7 @@ impl NativeStages {
         super::coverproof::StageCover::Vertex(proof.clone())
     }
 
-    /// The pixel stage's no-kill proof, once per program (`coverproof::prove_pixel`).
+    /// The pixel stage's unconditional export evidence, once per program (`coverproof::prove_pixel`).
     fn cover_pixel(&mut self, ps: &NativeStage) -> super::coverproof::StageCover {
         let proof = self.cover_ps.entry(ps.code.hash).or_insert_with(|| super::coverproof::prove_pixel(&ps.code.insts));
         super::coverproof::StageCover::Pixel(*proof)

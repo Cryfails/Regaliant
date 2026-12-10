@@ -53,6 +53,9 @@ use std::sync::{Arc, Mutex};
 /// A pixel rectangle: x0, y0, x1, y1 (the far edges are outside), as `reads::Rect`.
 pub type Rect = (i64, i64, i64, i64);
 
+mod covpairs;
+pub use covpairs::Pixel;
+
 /// The most nodes a position's DAG may have.
 pub const MAX_NODES: usize = 64;
 /// The most nodes the walk builds before it keeps only what the position uses.
@@ -77,6 +80,7 @@ pub mod name {
     pub const PS_EXEC: &str = "cover_ps_exec";
     pub const PS_BRANCH: &str = "cover_ps_branch";
     pub const PS_KILL: &str = "cover_ps_kill_enable";
+    pub const PS_EXPORT_MASK: &str = "cover_ps_export_mask";
     pub const DRAW_KIND: &str = "cover_draw_kind";
     pub const DEFERRED: &str = "cover_stage_deferred";
     pub const DEPTH_CLEAR: &str = "cover_depth_clear";
@@ -118,7 +122,7 @@ pub enum StageCover {
     #[default]
     Deferred,
     Vertex(Result<Arc<VsPos>, &'static str>),
-    Pixel(Result<(), &'static str>),
+    Pixel(Result<Pixel, &'static str>),
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1367,13 +1371,13 @@ enum ExecIs {
 }
 
 /// Whether the pixel program's exports run on every live lane: see the module documentation.
-pub fn prove_pixel(insts: &[Inst]) -> Result<(), &'static str> {
+pub fn prove_pixel(insts: &[Inst]) -> Result<Pixel, &'static str> {
     let mut exec = ExecIs::Live;
+    let mut pixel = Pixel::default();
     // The pairs that hold a copy of EXEC, and what it was then.
     let mut saved: [Option<ExecIs>; 128] = [None; 128];
     let mut ended = false;
     for i in insts {
-        let name = i.base_name().unwrap_or("");
         if ended {
             // After the program's end only padding (no instruction a lane could reach).
             if i.enc != Enc::Sopp || i.branch_target().is_some() {
@@ -1381,6 +1385,7 @@ pub fn prove_pixel(insts: &[Inst]) -> Result<(), &'static str> {
             }
             continue;
         }
+        let name = i.base_name().ok_or(name::PS_BRANCH)?;
         if matches!(name, "s_setpc_b64" | "s_swappc_b64" | "s_call_b64" | "s_rfe_b64") {
             return Err(name::PS_BRANCH);
         }
@@ -1412,6 +1417,7 @@ pub fn prove_pixel(insts: &[Inst]) -> Result<(), &'static str> {
             }
             continue;
         }
+        pixel.export(i);
         // A copy of EXEC into a scalar pair.
         if i.enc == Enc::Sop1 && name == "s_mov_b64" && s0_is_exec(i) && i.sdst() < 126 && i.sdst() % 2 == 0 {
             saved[usize::from(i.sdst())] = Some(exec);
@@ -1424,7 +1430,10 @@ pub fn prove_pixel(insts: &[Inst]) -> Result<(), &'static str> {
             }
         }
     }
-    Ok(())
+    if !ended {
+        return Err(name::PS_BRANCH);
+    }
+    Ok(pixel)
 }
 
 fn s0_is_exec(i: &Inst) -> bool {
@@ -1555,10 +1564,14 @@ pub fn must_rect(d: &Draw<'_>) -> Result<Rect, &'static str> {
     if d.instances == 0 || !(3..=6).contains(&d.vertices) {
         return Err(name::DRAW_KIND);
     }
-    // The state: polygons filled, nothing discarded or dropped after the rasterizer, every sample of the mask on.
-    // (A sample count is its flag value: 1, 2, 4 .. 64.) Every sample's bit of the mask must be set.
-    let samples = r.samples.as_raw();
-    let need = if samples >= 64 { [u32::MAX, u32::MAX] } else if samples >= 32 { [u32::MAX, 0] } else { [(1u32 << samples) - 1, 0] };
+    // Vulkan Fragment Operations, Sample Mask: each bit selects one sample. An unrecognised
+    // rasterization sample count has no mask proof.
+    let need = match r.samples.as_raw() {
+        64 => [u32::MAX, u32::MAX],
+        32 => [u32::MAX, 0],
+        samples @ (1 | 2 | 4 | 8 | 16) => [(1u32 << samples) - 1, 0],
+        _ => return Err(name::STATE),
+    };
     if r.discard
         || r.alpha_to_coverage
         || r.logic

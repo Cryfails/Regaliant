@@ -1733,6 +1733,12 @@ pub trait ImageStore {
         let _ = (base, lo, hi, layers);
         None
     }
+    /// Strict colour destination read of the selected layer of mip zero. The scissor bounds what it may read.
+    /// Stores without attachment contents evidence fail closed.
+    fn color_attachment_holes(&self, surface: &Surface, layer: u32, rect: super::super::images::CoverRect) -> Vec<Hole> {
+        let _ = (layer, rect);
+        vec![Hole::new(hole::IMAGE_CONTENTS_UNPROVEN, surface.base)]
+    }
     /// Report only (the replay's `also:` list): the refusals a read of this T# would meet that need no new surface, as far
     /// as the store can tell without making or changing anything. A texture whose surface the store would first have to make
     /// or take from an earlier frame is not simulated (the list is then empty). Empty by default.

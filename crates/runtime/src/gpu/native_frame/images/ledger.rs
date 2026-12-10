@@ -362,6 +362,16 @@ impl WriteLedger {
         self.cover.get(k).is_some_and(Cover::is_full)
     }
 
+    /// The attachment read is bounded by a pixel rectangle in the actual rendered cell.
+    /// Refused and alias writes remove the old cover before later writes can add proof again.
+    pub(super) fn unproven_attachment(&self, k: (u64, u32, u32), rect: CoverRect, extent: (u32, u32), created: bool, incomplete: bool) -> Option<&'static str> {
+        let refused = self.refused.contains(&k);
+        if !(refused || created || incomplete) || self.cover.get(&k).is_some_and(|c| c.covers(rect, extent)) {
+            return None;
+        }
+        unproven_name(false, refused, self.named.contains(&k.0), created, incomplete)
+    }
+
     /// A write through another alias, or a creation over written bytes, took the proof of the (level, layer) `k`: what recorded
     /// writes covered of it no longer holds.
     pub(super) fn unprove_cell(&mut self, k: &(u64, u32, u32)) {

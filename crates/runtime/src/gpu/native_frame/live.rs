@@ -2712,6 +2712,10 @@ impl ImageStore for LockedImages {
         self.shared.lock_images().0.unproven_contents(base, lo, hi, layers)
     }
 
+    fn color_attachment_holes(&self, surface: &Surface, layer: u32, rect: super::images::CoverRect) -> Vec<Hole> {
+        self.shared.lock_images().0.color_attachment_holes(surface, layer, rect)
+    }
+
     fn survey_texture(&self, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> Vec<&'static str> {
         self.shared.lock_images().0.survey_texture(tsharp, write, uses)
     }

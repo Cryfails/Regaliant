@@ -2018,6 +2018,7 @@ mod tests {
 
     #[test]
     fn spot_off_hook_does_no_capture() {
+        let _packet = crate::mem::test_state::PACKET.lock();
         assert!(!enabled(0));
         arm(0, 1);
         assert_eq!(open_pass(PRODUCER, 1), Ok(None));

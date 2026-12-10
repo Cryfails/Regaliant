@@ -423,6 +423,9 @@ fn d1_keys_program_shape_lookup_counts_inside_a_native_scope_only() {
 
 #[test]
 fn e1_twenty_card_reads_have_one_state_setup_and_one_upload() {
+    if !crate::mem::test_state::isolated(concat!(module_path!(), "::e1_twenty_card_reads_have_one_state_setup_and_one_upload")) {
+        return;
+    }
     let f = Fixture::new(20);
     let mut r = Recorder::new(200);
     assert_eq!(r.emit(&f, Mode::CardRead), Outcome::Owned);
@@ -610,6 +613,9 @@ fn e5_warmed_emission_allocates_zero_for_64_members_in_both_forms() {
 
 #[test]
 fn e6_sink_order_is_bind_state_descriptors_bases_index_draw() {
+    if !crate::mem::test_state::isolated(concat!(module_path!(), "::e6_sink_order_is_bind_state_descriptors_bases_index_draw")) {
+        return;
+    }
     let f = Fixture::new(1);
     let mut r = Recorder::new(200);
     assert_eq!(r.emit(&f, Mode::Expanded), Outcome::Owned);
@@ -707,6 +713,9 @@ fn invalid_view_scissor_and_depth_bias_refuse_before_recording() {
 
 #[test]
 fn e8_nine_recorders_share_one_immutable_store_and_merge_totals() {
+    if !crate::mem::test_state::isolated(concat!(module_path!(), "::e8_nine_recorders_share_one_immutable_store_and_merge_totals")) {
+        return;
+    }
     let f = Fixture::new(20);
     let store = STORE;
     let start = Barrier::new(9);

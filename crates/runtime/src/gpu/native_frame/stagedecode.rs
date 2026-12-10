@@ -2515,7 +2515,7 @@ impl NativeStages {
         })?;
         // The module's declarations against what the device offers (`Offer::module_missing`): a stage that needs a capability, a
         // subgroup operation or a subgroup stage the device does not offer is refused by that name. Once per translation.
-        if let Some(refused) = crate::gpu::offer::current().and_then(|o| offer_refusal(o, &out.spirv)) {
+        if let Some(refused) = crate::gpu::offer::shader_current().and_then(|o| offer_refusal(o, &out.spirv)) {
             return Err(refused);
         }
         if let Some(name) = crate::gpu::offer::current().and_then(|o| o.stage_stores_refusal(spec.stage == StageKind::Vertex, spec.stage == StageKind::Fragment, plan.resources.iter().any(|r| r.written))) {
@@ -2816,14 +2816,7 @@ fn offer_refusal(offer: &crate::gpu::offer::Offer, spirv: &[u32]) -> Option<Refu
 /// `name(what)` of a `Missing` as a static string: one string for each distinct pair (the capabilities and subgroup operations of
 /// `offer.rs`'s tables, a few dozen at most), made on the first refusal of it and kept.
 fn missing_detail(m: &crate::gpu::offer::Missing) -> &'static str {
-    static NAMES: std::sync::Mutex<Vec<(&'static str, &'static str, &'static str)>> = std::sync::Mutex::new(Vec::new());
-    let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(&(_, _, text)) = names.iter().find(|(n, w, _)| *n == m.name && *w == m.what) {
-        return text;
-    }
-    let text: &'static str = Box::leak(format!("{}({})", m.name, m.what).into_boxed_str());
-    names.push((m.name, m.what, text));
-    text
+    m.detail()
 }
 
 /// Whether the draw's state lets the depth and stencil tests run before a pixel program that writes no memory

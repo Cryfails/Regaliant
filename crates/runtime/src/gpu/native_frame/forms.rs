@@ -283,6 +283,9 @@ pub fn build(key: &FormKey, src: &FormSource, base: &Arc<GraphicsProgram>) -> Re
     // The form's module is checked against the device as the stored program's was (`spirv_code::float_check`, once per form).
     let pixel_left = crate::gpu::spirv_code::float_check(&out.spirv)?;
     let words = crate::gpu::spirv_code::module_code_for_objects(&out.spirv);
+    if let Some(missing) = crate::gpu::offer::shader_current().and_then(|offer| offer.module_missing(&words)) {
+        return Err(missing.detail());
+    }
     let start = Instant::now();
     let subgroup = c.wants_subgroup32(ash::vk::ShaderStageFlags::FRAGMENT).then_some(32);
     let shader = unsafe { d.create_fragment_form(&objects.interface(), &words, subgroup) }.map_err(|_| refusal::CREATE)?;

@@ -1,5 +1,5 @@
 //! `device_digest` and the device creation chain (`CreateChain`, `direct::Enable::chain`): the rule that every structure device creation
-//! enables has a size in the digest, so a store build can state the device as created (`store::reuse::prefix`). A made-up device
+//! enables has a size in the digest, so a store build can state its enabled features. A made-up device
 //! report that offers every extension the engine asks for; no device is created. Cost: none per frame (device creation only).
 
 use super::*;
@@ -34,18 +34,9 @@ fn limits() -> vk::PhysicalDeviceLimits {
     vk::PhysicalDeviceLimits { max_draw_indirect_count: 1000, ..Default::default() }
 }
 
-/// A plain structure's bytes after the header.
-fn body<T>(t: &T) -> Vec<u8> {
-    // SAFETY: the bytes of a plain structure.
-    let all = unsafe { std::slice::from_raw_parts((t as *const T).cast::<u8>(), std::mem::size_of::<T>()) };
-    all[16..].to_vec()
-}
-
 fn digest_of(dci: &vk::DeviceCreateInfo<'_>) -> Option<Vec<u8>> {
-    let app = vk::ApplicationInfo::default().application_name(c"dsport").engine_name(c"dsport").api_version(vk::API_VERSION_1_3);
-    let exts = [ash::khr::surface::NAME.as_ptr()];
     // SAFETY: the create info's chain and arrays are alive for the call; the chain is made by this test.
-    unsafe { device_digest(&app, &[], &exts, dci) }
+    unsafe { device_digest(dci) }
 }
 
 /// The sTypes of a chain, in chain order.
@@ -179,71 +170,34 @@ fn device_digest_refuses_a_structure_it_has_no_size_for() {
     assert!(digest_of(&dci).is_none());
 }
 
-/// Must change nothing: a chain without the list restart and depth bias structures has the digest bytes it had before they were sized
-/// (the format written out here: the head, the lists, the queues, the core features, each structure's type and fields after the header).
 #[test]
-fn device_digest_of_a_chain_without_the_new_structures_is_unchanged() {
-    let mut f11 = vk::PhysicalDeviceVulkan11Features::default();
-    let mut f13 = vk::PhysicalDeviceVulkan13Features::default();
-    let mut m5 = vk::PhysicalDeviceMaintenance5FeaturesKHR::default();
-    let mut object = vk::PhysicalDeviceShaderObjectFeaturesEXT::default();
-    let mut clip = vk::PhysicalDeviceDepthClipEnableFeaturesEXT::default();
-    all_on(&mut f11);
-    all_on(&mut f13);
-    all_on(&mut m5);
-    all_on(&mut object);
-    f11.shader_draw_parameters = vk::FALSE;
-    let (b11, b13, b5, bobj, bclip) = (body(&f11), body(&f13), body(&m5), body(&object), body(&clip));
-    let qci = [vk::DeviceQueueCreateInfo::default().queue_family_index(2).queue_priorities(&[1.0, 0.5])];
-    let core = core_all_on();
-    let dci = vk::DeviceCreateInfo::default().queue_create_infos(&qci).enabled_features(&core);
-    let mut dci = dci.push_next(&mut f11).push_next(&mut f13).push_next(&mut m5).push_next(&mut object).push_next(&mut clip);
-    let got = digest_of(&dci).expect("sized");
+fn device_digest_uses_enabled_extensions_and_features_independent_of_queue_layout_and_chain_order() {
+    let mut a11 = vk::PhysicalDeviceVulkan11Features::default().shader_draw_parameters(true);
+    let mut b11 = a11;
+    let mut a13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true);
+    let mut b13 = a13;
+    let core = vk::PhysicalDeviceFeatures::default().sample_rate_shading(true);
+    let queue_a = [vk::DeviceQueueCreateInfo::default().queue_family_index(0).queue_priorities(&[1.0])];
+    let queue_b = [vk::DeviceQueueCreateInfo::default().queue_family_index(3).queue_priorities(&[1.0, 0.5])];
+    let exts_a = [ash::ext::shader_object::NAME.as_ptr(), ash::khr::maintenance5::NAME.as_ptr()];
+    let exts_b = [exts_a[1], exts_a[0]];
+    let device_a = vk::DeviceCreateInfo::default().queue_create_infos(&queue_a)
+        .enabled_extension_names(&exts_a).enabled_features(&core).push_next(&mut a11).push_next(&mut a13);
+    let device_b = vk::DeviceCreateInfo::default().queue_create_infos(&queue_b)
+        .enabled_extension_names(&exts_b).enabled_features(&core).push_next(&mut b13).push_next(&mut b11);
+    let expected = digest_of(&device_a).expect("enabled fields");
+    assert_eq!(Some(&expected), digest_of(&device_b).as_ref());
 
-    fn put(out: &mut Vec<u8>, b: &[u8]) {
-        out.extend_from_slice(&(b.len() as u32).to_le_bytes());
-        out.extend_from_slice(b);
-    }
-    let mut want = b"DSA7V001".to_vec();
-    put(&mut want, b"dsport");
-    put(&mut want, b"dsport");
-    want.extend_from_slice(&0u32.to_le_bytes());
-    want.extend_from_slice(&0u32.to_le_bytes());
-    want.extend_from_slice(&vk::API_VERSION_1_3.to_le_bytes());
-    want.extend_from_slice(&0u32.to_le_bytes());
-    want.extend_from_slice(&1u32.to_le_bytes());
-    put(&mut want, ash::khr::surface::NAME.to_bytes());
-    want.extend_from_slice(&0u32.to_le_bytes());
-    want.extend_from_slice(&1u32.to_le_bytes());
-    want.extend_from_slice(&2u32.to_le_bytes());
-    want.extend_from_slice(&2u32.to_le_bytes());
-    want.push(1);
-    // SAFETY: the bytes of the core features.
-    want.extend_from_slice(unsafe { std::slice::from_raw_parts((&core as *const vk::PhysicalDeviceFeatures).cast::<u8>(), std::mem::size_of::<vk::PhysicalDeviceFeatures>()) });
-    // The chain is in the order of `push_next`'s prepending: last pushed first.
-    let mut tail = |ty: vk::StructureType, b: &[u8]| {
-        want.extend_from_slice(&ty.as_raw().to_le_bytes());
-        want.extend_from_slice(b);
-    };
-    tail(vk::PhysicalDeviceDepthClipEnableFeaturesEXT::STRUCTURE_TYPE, &bclip);
-    tail(vk::PhysicalDeviceShaderObjectFeaturesEXT::STRUCTURE_TYPE, &bobj);
-    tail(vk::PhysicalDeviceMaintenance5FeaturesKHR::STRUCTURE_TYPE, &b5);
-    tail(vk::PhysicalDeviceVulkan13Features::STRUCTURE_TYPE, &b13);
-    tail(vk::PhysicalDeviceVulkan11Features::STRUCTURE_TYPE, &b11);
-    assert_eq!(got, want);
-    // The same chain with the two new structures in front has the same bytes after their two records, the new records sized by their types.
-    let mut lr = vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT::default().primitive_topology_list_restart(true);
-    let mut bias = vk::PhysicalDeviceDepthBiasControlFeaturesEXT::default().depth_bias_control(true).float_representation(true);
-    dci = dci.push_next(&mut lr).push_next(&mut bias);
-    let with = digest_of(&dci).expect("both sized");
-    let extra = 8 + (std::mem::size_of::<vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT>() - 16) + (std::mem::size_of::<vk::PhysicalDeviceDepthBiasControlFeaturesEXT>() - 16);
-    assert_eq!(with.len(), got.len() + extra);
-    let head = got.len() - (4 + bclip.len() + 4 + bobj.len() + 4 + b5.len() + 4 + b13.len() + 4 + b11.len());
-    assert_eq!(with[..head], got[..head]);
-    assert_eq!(with[with.len() - (got.len() - head)..], got[head..]);
+    // An extension or a feature change is a distinct enabled set.
+    assert_ne!(Some(&expected), digest_of(&device_b.enabled_extension_names(&exts_b[..1])).as_ref());
+    let disabled = vk::PhysicalDeviceFeatures::default();
+    assert_ne!(Some(&expected), digest_of(&device_a.enabled_features(&disabled)).as_ref());
+
+    // An all-disabled known structure adds no enabled feature.
+    let mut clip = vk::PhysicalDeviceDepthClipEnableFeaturesEXT::default();
+    assert_eq!(Some(&expected), digest_of(&device_a.push_next(&mut clip)).as_ref());
 }
 
-/// Every value of the new structures is in the digest: a device created without the extension, with it and with one feature off all differ.
 #[test]
 fn device_digest_differs_by_each_new_feature_value() {
     fn digest(lr: Option<bool>, bias: Option<bool>) -> Vec<u8> {
@@ -259,7 +213,9 @@ fn device_digest_differs_by_each_new_feature_value() {
         }
         digest_of(&dci).expect("sized")
     }
-    let all = [digest(None, None), digest(Some(false), None), digest(Some(true), None), digest(None, Some(false)), digest(None, Some(true)), digest(Some(true), Some(true))];
+    let none = digest(None, None);
+    assert_eq!(none, digest(Some(false), Some(false)));
+    let all = [none, digest(Some(true), None), digest(None, Some(true)), digest(Some(true), Some(true))];
     for i in 0..all.len() {
         for j in i + 1..all.len() {
             assert_ne!(all[i], all[j], "{i} and {j}");

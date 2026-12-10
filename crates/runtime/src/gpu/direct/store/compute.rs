@@ -702,7 +702,7 @@ pub(crate) fn lower_offered(capture: &ComputeCapture, wave64: bool, resources: O
     super::floatcensus::note_module(&translated.out.spirv);
     // A module that declares what the device does not offer (`Offer::module_missing`: capabilities against features, subgroup
     // operations and stages against the device's subgroup properties) is refused by name here, before any shader object.
-    if let Some(missing) = crate::gpu::offer::current().and_then(|o| o.module_missing(&spirv)) {
+    if let Some(missing) = crate::gpu::offer::shader_current().and_then(|o| o.module_missing(&spirv)) {
         return Err(Refusal::with(missing.name, missing.what));
     }
     let record = StageRecord {

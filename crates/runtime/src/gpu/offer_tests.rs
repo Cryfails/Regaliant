@@ -272,6 +272,51 @@ fn every_declared_capability_is_checked_against_its_feature() {
     assert_eq!(offer(Report::nothing()).module_missing(&[1, 2, 3]), None);
 }
 
+#[test]
+fn every_capability_rule_checks_the_report_and_keys_the_offer() {
+    let enabled = offer(Report::everything());
+    let disabled = offer(Report::nothing());
+    let (on, _, _, _) = enabled.shader_capability_key();
+    let (off, _, _, _) = disabled.shader_capability_key();
+    for (i, &(cap, what, _)) in RULES.iter().enumerate() {
+        let words = module(&[C::Shader, C::from_u32(cap).unwrap()], M::GLCompute);
+        let bytes: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        assert_eq!(enabled.module_missing(&words), None, "{what}");
+        assert_eq!(disabled.module_missing_bytes(&bytes), Some(Missing { name: Missing::CAPABILITY, what }));
+        assert_eq!((on ^ off) & (1 << i), 1 << i, "{what}");
+    }
+    for &(cap, what, bit) in SUBGROUP_RULES {
+        let words = module(&[C::Shader, C::from_u32(cap).unwrap()], M::GLCompute);
+        assert_eq!(enabled.module_missing(&words), None, "{what}");
+        let mut report = Report::everything();
+        report.limits.subgroup_supported_operations &= !vk::SubgroupFeatureFlags::from_raw(bit);
+        let reduced = offer(report);
+        assert_eq!(reduced.module_missing(&words), Some(Missing { name: Missing::SUBGROUP_OPERATION, what }));
+        assert_ne!(reduced.shader_capability_key(), enabled.shader_capability_key());
+    }
+    let baseline = module(&[C::Shader, C::StorageImageExtendedFormats], M::GLCompute);
+    assert_eq!(disabled.module_missing(&baseline), None, "extended format declaration is core in Vulkan");
+}
+
+#[test]
+fn capability_header_checks_every_declaration_and_subgroup_entry_point() {
+    let mut caps = vec![C::Shader; 65];
+    caps.push(C::SampleRateShading);
+    assert_eq!(offer(Report::nothing()).module_missing(&module(&caps, M::Fragment)),
+        Some(Missing { name: Missing::CAPABILITY, what: "SampleRateShading" }));
+
+    let mut words = module(&[C::Shader, C::GroupNonUniform], M::GLCompute);
+    words.truncate(words.len() - 2);
+    words.extend([(5 << 16) | 15, M::Vertex as u32, 2, 0x6e69_616d, 0]);
+    let mut report = Report::everything();
+    assert_eq!(offer(report.clone()).module_missing(&words), None);
+    report.limits.subgroup_supported_stages = vk::ShaderStageFlags::COMPUTE;
+    assert_eq!(offer(report).module_missing(&words),
+        Some(Missing { name: Missing::SUBGROUP_STAGE, what: "GroupNonUniform" }));
+    let unmodelled = module(&[C::Shader, C::Kernel], M::GLCompute);
+    assert_eq!(offer(Report::everything()).module_missing(&unmodelled), Some(Missing::UNMODELLED));
+}
+
 /// The appendix's FragmentBarycentricKHR row names the feature, not only the extension: the extension listed with the feature off
 /// is refused; no extension is refused too.
 #[test]

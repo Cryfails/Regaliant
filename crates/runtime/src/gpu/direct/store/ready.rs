@@ -1,7 +1,7 @@
 //! The native store's driver key and completion record (G181).
 //!
 //! Two side files sit beside the store's own records in the per-driver folder. `driver-key.txt` names the
-//! card and driver the binaries were built for. `complete.txt` is written only after every required
+//! Vulkan binary compatibility and the enabled features the binaries were built for. `complete.txt` is written only after every required
 //! program and stage was built and verified, and lists every stage it covers. The `.a7p`/`.bin` formats,
 //! the manifest syntax and the old shader store are not touched.
 //!
@@ -22,9 +22,9 @@ use std::time::UNIX_EPOCH;
 
 pub(super) const KEY_FILE: &str = "driver-key.txt";
 pub(super) const RECORD_FILE: &str = "complete.txt";
-const KEY_MAGIC: &str = "DSA7K001";
+pub(super) const KEY_MAGIC: &str = "DSA7K002";
 const RECORD_MAGIC: &str = "DSA7C001";
-const KEY_FIELDS: [&str; 5] = ["deviceUUID", "pipelineCacheUUID", "shaderBinaryUUID", "shaderBinaryVersion", "modes"];
+const KEY_FIELDS: [&str; 4] = ["pipelineCacheUUID", "shaderBinaryUUID", "shaderBinaryVersion", "modes"];
 /// Startup admits this many programs (startup.rs MAX_PROGRAMS); more are not required here.
 pub(super) const ADMISSION_CAP: usize = super::startup::MAX_PROGRAMS;
 /// The prepare flow never runs the timing nonce pass, so it adds no second set of SPIR-V objects.
@@ -632,17 +632,19 @@ pub(in crate::gpu) fn prepare(c: &runtime_vk::Ctx) -> bool {
     let outcome = match c.direct.as_ref() {
         None => refused("live_identity_unreadable", "detail=no_shader_object_device"),
         Some(d) => {
-            let identity = Identity::query(c);
-            match Folder::new(store, &identity) {
-                Err(e) => refused("store_folder_unreadable", &format!("detail={}", token(&e))),
-                Ok(folder) => {
-                    let env = Env {
-                        folder: &folder, input, live_key: identity.key_text(),
-                        rebuild: std::env::var("DS_NATIVE_REBUILD").map_or(true, |value| value != "0"),
-                        gate: gate(),
-                    };
-                    run(&env, &mut VkBackend { c, d, folder: &folder, echo: false })
-                }
+            match Identity::query(c) {
+                Err(e) => refused("live_identity_unreadable", &format!("detail={e}")),
+                Ok(identity) => match Folder::new(store, &identity) {
+                    Err(e) => refused("store_folder_unreadable", &format!("detail={}", token(&e))),
+                    Ok(folder) => {
+                        let env = Env {
+                            folder: &folder, input, live_key: identity.key_text(),
+                            rebuild: std::env::var("DS_NATIVE_REBUILD").map_or(true, |value| value != "0"),
+                            gate: gate(),
+                        };
+                        run(&env, &mut VkBackend { c, d, folder: &folder, echo: false })
+                    }
+                },
             }
         }
     };
@@ -678,7 +680,7 @@ mod tests {
 
     fn identity() -> Identity {
         Identity {
-            device_uuid: [0x2b; 16], uuid: [0x1a; 16], binary_version: 11, pipeline_cache_uuid: [7; 16], modes: 0xabc,
+            uuid: [0x1a; 16], binary_version: 11, pipeline_cache_uuid: [7; 16], modes: 0xabc,
         }
     }
 
@@ -883,7 +885,7 @@ mod tests {
             assert_eq!(compare_key(&live, edited.as_bytes()), KeyState::Mismatch(vec![name]), "{name}");
         }
         for bad in ["", "DSA7K001\n", "junk", &live.replace("modes", "mode"), &(live.clone() + "x=1\n"),
-            &live.replace("DSA7K001", "DSA7K002"), &live[..live.len() - 1]] {
+            &live.replace(KEY_MAGIC, "DSA7K001"), &live[..live.len() - 1]] {
             assert_eq!(compare_key(&live, bad.as_bytes()), KeyState::Malformed, "{bad:?}");
         }
         assert_eq!(compare_key(&live, &[0xff, 0xfe]), KeyState::Malformed);

@@ -1,7 +1,7 @@
 //! The no-game native shader object tool.
 
 use super::vulkan::{self, Binaries, Headers, Identity, Modules, Sources};
-use super::{BinaryReadError, Family, Manifest, NativeTag, PairRow, Program, PsFacts, atomic_write, child, checksum, independent_path, read_binary, read_limited, reparse, write_binary};
+use super::{BinaryReadError, Family, MAX_BINARY_BYTES, Manifest, NativeTag, PairRow, Program, PsFacts, atomic_write, child, checksum, independent_path, read_binary, read_limited, reparse, write_binary};
 use super::kinds::{self, StoreKinds};
 use super::recipe::{self, Recipes};
 use crate::gpu::native_pass::direct::device::Device;
@@ -121,6 +121,36 @@ impl Folder {
     pub(super) fn module_path(&self, id: u64, stage: &str) -> Result<PathBuf, String> {
         let driver = checksum(self.identity.as_bytes());
         child(&self.dir, format!("{id:016x}-{stage}-{driver:016x}.spv"))
+    }
+
+    /// Check the SPIR-V identified by the binary's sealed header before submitting its opaque payload.
+    pub(super) fn check_module(
+        &self, id: u64, stage: &str, hash: u64, offer: &crate::gpu::offer::Offer,
+    ) -> Result<(), &'static str> {
+        self.checked_module(id, stage, hash, offer).map(|_| ())
+    }
+
+    fn checked_module(
+        &self, id: u64, stage: &str, hash: u64, offer: &crate::gpu::offer::Offer,
+    ) -> Result<Vec<u8>, &'static str> {
+        let path = self.module_path(id, stage).map_err(|_| "shader_store_spirv_unreadable")?;
+        let bytes = read_limited(&path, MAX_BINARY_BYTES).map_err(|_| "shader_store_spirv_unreadable")?;
+        if bytes.len() % 4 != 0 || bytes.len() < 20 || !bytes.starts_with(&0x0723_0203u32.to_le_bytes()) || checksum(&bytes) != hash {
+            return Err("shader_store_spirv_differs");
+        }
+        match offer.module_missing_bytes(&bytes) {
+            Some(missing) => Err(missing.detail()),
+            None => Ok(bytes),
+        }
+    }
+
+    /// Recheck the sealed SPIR-V witness on the cold retry path and return aligned words for Vulkan.
+    pub(super) fn spirv_words(
+        &self, id: u64, stage: &str, hash: u64, offer: Option<&crate::gpu::offer::Offer>,
+    ) -> Result<Vec<u32>, &'static str> {
+        let offer = offer.ok_or("shader_store_spirv_offer_unavailable")?;
+        let bytes = self.checked_module(id, stage, hash, offer)?;
+        Ok(bytes.chunks_exact(4).map(|word| u32::from_le_bytes(word.try_into().unwrap())).collect())
     }
 
     /// A stage's canonical driver input (`reuse`): written by every build, full or with reuse.
@@ -268,6 +298,7 @@ pub(super) enum ReloadError {
     Version(&'static str),
     Incompatible,
     Vulkan(vk::Result),
+    ShaderModule(&'static str),
     Failed(String),
 }
 
@@ -278,6 +309,7 @@ impl ReloadError {
             Self::Version(_) => "failed:binary_version".into(),
             Self::Incompatible => "incompatible".into(),
             Self::Vulkan(rc) => format!("failed:{}", rc.as_raw()),
+            Self::ShaderModule(name) => format!("failed:{name}"),
             Self::Failed(_) => "failed:record".into(),
         }
     }
@@ -303,12 +335,29 @@ pub(super) struct Attempt<T> {
 
 pub(super) fn attempt<T>(
     folder: &Folder, id: u64, headers: Headers,
+    offer: Option<&crate::gpu::offer::Offer>,
     validate: impl FnOnce(&Binaries) -> Result<(), String>,
     load: impl FnOnce(&Binaries) -> Result<(T, u128), (vk::Result, u128)>,
+) -> Attempt<T> {
+    attempt_rebuilding(folder, id, headers, offer, validate, load, None::<fn() -> Result<T, ReloadError>>)
+}
+
+pub(super) fn attempt_rebuilding<T>(
+    folder: &Folder, id: u64, headers: Headers,
+    offer: Option<&crate::gpu::offer::Offer>,
+    validate: impl FnOnce(&Binaries) -> Result<(), String>,
+    load: impl FnOnce(&Binaries) -> Result<(T, u128), (vk::Result, u128)>,
+    rebuild: Option<impl FnOnce() -> Result<T, ReloadError>>,
 ) -> Attempt<T> {
     let read = Instant::now();
     let binaries = folder.read(id, headers).and_then(|binaries| {
         validate(&binaries).map_err(ReloadError::Failed)?;
+        if let Some(offer) = offer {
+            folder.check_module(id, "vs", headers.vs.spirv_hash, offer).map_err(ReloadError::ShaderModule)?;
+            if let Some(fs) = headers.fs {
+                folder.check_module(id, "fs", fs.spirv_hash, offer).map_err(ReloadError::ShaderModule)?;
+            }
+        }
         Ok(binaries)
     });
     let read_us = read.elapsed().as_micros();
@@ -321,11 +370,37 @@ pub(super) fn attempt<T>(
             }
             Err((error, us)) => {
                 create_us = us;
-                Err(shader_error(error))
+                // Vulkan, Binary Shader Compatibility: this result means "the provided
+                // binary shader code is not compatible with the device." Other failures stand.
+                if error == vk::Result::INCOMPATIBLE_SHADER_BINARY_EXT && let Some(rebuild) = rebuild {
+                    let start = Instant::now();
+                    let rebuilt = rebuild().map(|objects| (objects, binaries.recipes));
+                    create_us += start.elapsed().as_micros();
+                    rebuilt
+                } else {
+                    Err(shader_error(error))
+                }
             }
         }
     });
     Attempt { result, read_us, create_us }
+}
+
+pub(super) fn rebuild_graphics<T>(
+    folder: &Folder, id: u64, headers: Headers, offer: Option<&crate::gpu::offer::Offer>,
+    create: impl FnOnce(&[u32], Option<&[u32]>) -> Result<T, vk::Result>,
+) -> Result<T, ReloadError> {
+    let stage = |name, header: super::BinaryHeader| {
+        let words = folder.spirv_words(id, name, header.spirv_hash, offer).map_err(ReloadError::ShaderModule)?;
+        spirv_code::float_check(&words).map_err(ReloadError::ShaderModule)?;
+        Ok(words)
+    };
+    let vs = stage("vs", headers.vs)?;
+    let fs = headers.fs.map(|header| stage("fs", header)).transpose()?;
+    create(&vs, fs.as_deref()).map_err(|error| {
+        crate::warn!("native shader SPIR-V rebuild failed for {id:016x}: {error:?}");
+        ReloadError::ShaderModule("shader_store_spirv_rebuild_failed")
+    })
 }
 
 fn hex_id(text: &str) -> Option<u64> {
@@ -835,7 +910,7 @@ pub(super) fn compile_sink(
     let mut again = |source: &Sources, program: &Program| {
         source.create(c, d, program, Headers::new(c, program, source.modules())).map(|(_, create_us)| create_us)
     };
-    compile_with(folder, programs, measure, out, err, &mut first, &mut again, id_of)
+    compile_with(folder, programs, measure, crate::gpu::offer::shader_current(), out, err, &mut first, &mut again, id_of)
 }
 
 /// The compile pass with the two device calls handed in: `create` makes a pair's objects from its SPIR-V
@@ -843,12 +918,24 @@ pub(super) fn compile_sink(
 /// the second pass, so only it adds a second set of SPIR-V objects.
 pub(super) fn compile_with(
     folder: &Folder, programs: &[(PairRow, Program)], measure: bool,
+    offer: Option<&crate::gpu::offer::Offer>,
     out: &mut dyn FnMut(&str), err: &mut dyn FnMut(&str),
     create: &mut dyn FnMut(&Sources, &Program, Modules) -> Result<(Headers, Binaries, u128), String>,
     recreate: &mut dyn FnMut(&Sources, &Program) -> Result<u128, vk::Result>,
     id_of: &dyn Fn(&Program) -> u64,
 ) -> Result<(), String> {
     let sources = check_sources(programs, |line| out(line), |line| err(line))?;
+    if let Some(offer) = offer {
+        for ((row, _), source) in programs.iter().zip(&sources) {
+            for (stage, words) in [("vs", Some(source.vs.as_slice())), ("fs", source.fs.as_deref())] {
+                if let Some(missing) = words.and_then(|words| offer.module_missing(words)) {
+                    let reason = format!("A7 SOURCE_REFUSED prog={:016x} stage={stage} reason={}", row.id, missing.detail());
+                    err(&reason);
+                    return Err(reason);
+                }
+            }
+        }
+    }
     // From the first write on, no completion record may claim this folder is whole.
     super::ready::remove_record(&folder.dir)?;
     let nonce = measure.then(spirv_code::fresh_module_nonce);
@@ -931,7 +1018,7 @@ fn reload(c: &runtime_vk::Ctx, d: &Device, folder: &Folder, programs: Programs, 
         let Attempt { result, read_us, create_us } = match folder.modules(id, &captures[&id], program.ps.is_some()) {
             Ok(index) if index.accepts(&program) => {
                 let headers = Headers::new(c, &program, index.modules);
-                attempt(folder, id, headers, |b| reload_check(&program, b, &tally), |binaries| {
+                attempt(folder, id, headers, crate::gpu::offer::shader_current(), |b| reload_check(&program, b, &tally), |binaries| {
                     vulkan::load(c, d, &program, headers, &binaries.vs, binaries.fs.as_deref())
                 })
             }
@@ -1004,7 +1091,7 @@ impl super::ready::Backend for VkBackend<'_> {
         }
         let headers = Headers::new(self.c, program, index.modules);
         let tally = std::cell::Cell::new((0, 0));
-        let attempted = attempt(self.folder, id, headers, |b| reload_check(program, b, &tally), |binaries| {
+        let attempted = attempt(self.folder, id, headers, crate::gpu::offer::shader_current(), |b| reload_check(program, b, &tally), |binaries| {
             vulkan::load(self.c, self.d, program, headers, &binaries.vs, binaries.fs.as_deref())
         });
         // The objects the driver made are destroyed here; only the proof is kept.
@@ -1105,7 +1192,7 @@ fn run(request: Request, protected: &Path, default_store: &Path) -> Result<(), S
         runtime_vk::init()?;
         let c = runtime_vk::ctx();
         let d = c.direct.as_ref().ok_or("VK_EXT_shader_object is unavailable")?;
-        let id = Identity::query(c);
+        let id = Identity::query(c)?;
         println!("A7 DRIVER uuid={} version={} modes={:016x}", id.uuid_hex(), id.binary_version, id.modes);
         if let Some(name) = &request.shared {
             return if request.lax { super::sharedtool::run_lax(c, d, &id, &input, &store, name) } else { super::sharedtool::run(c, d, &id, &input, &store, name) };
@@ -1298,6 +1385,146 @@ mod tests {
     }
 
     #[test]
+    fn per_sample_store_build_and_reload_require_sample_rate_shading_before_creation() {
+        use crate::gpu::offer::{Offer, Report};
+        use rdna::translate::SampleMode;
+        use std::cell::Cell;
+
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let root = Temp::new();
+        let mut report = Report::everything();
+        let supported = Offer::from_report(report.clone());
+        report.features.sample_rate_shading = false;
+        let unsupported = Offer::from_report(report);
+        let refusal = "capability_not_offered(SampleRateShading)";
+        for mode in [SampleMode::Single, SampleMode::Multi, SampleMode::PerSample] {
+            let folder = Folder::new(&root.0.join(format!("{mode:?}")), &identity()).unwrap();
+            let mut program = captured_ps(vec![0xbf81_0000], 0, 0, false, 0);
+            let pixel = program.ps.as_mut().unwrap();
+            let mut spec = pixel.key_spec().unwrap();
+            spec.sample_mode = mode;
+            pixel.spec = spec.to_words();
+            let translated = crate::gpu::shaders::translate_code_unkept(&pixel.code, pixel.code_hash, spec).unwrap();
+            pixel.spirv_hash = super::super::words_hash(&spirv_code::module_code_for_objects(&translated.out.spirv));
+            let id = program.id();
+            let row = PairRow {
+                id, vs: program.vs.id(), ps: program.ps.as_ref().map(|ps| ps.id()),
+                draws: 1, store_ids: program.store_ids.clone(),
+            };
+            let programs = [(row, program)];
+            let created = Cell::new(0);
+            let saved_headers = Cell::new(None);
+            let build = |offer| compile_with(&folder, &programs, false, Some(offer), &mut |_| {}, &mut |_| {},
+                &mut |source, _, modules| {
+                    created.set(created.get() + 1);
+                    let head = |stage, next_stage, spirv_hash, ps_facts| {
+                        BinaryHeader { stage, next_stage, spirv_hash, bindings_hash: 9, subgroup_size: 0, ps_facts }
+                    };
+                    let headers = Headers {
+                        vs: head(1, 16, modules.vs_hash, PsFacts::default()),
+                        fs: modules.fs.map(|(hash, facts)| head(16, 0, hash, facts)),
+                    };
+                    saved_headers.set(Some(headers));
+                    Ok((headers, Binaries { vs: vec![1], fs: Some(vec![2]), recipes: source.recipes.clone() }, 0))
+                },
+                &mut |_, _| panic!("an ordinary build does not recreate objects"), &Program::id);
+            let result = build(&unsupported);
+            if mode == SampleMode::PerSample {
+                assert!(result.unwrap_err().ends_with(refusal));
+                assert_eq!(created.get(), 0);
+                assert!(!folder.dir.exists());
+            } else {
+                result.unwrap();
+                assert_eq!(created.get(), 1);
+            }
+            build(&supported).unwrap();
+            let headers = saved_headers.get().unwrap();
+            let reload = |offer| attempt(&folder, id, headers, Some(offer), |_| Ok(()), |binaries| {
+                assert_eq!(binaries.fs.as_deref(), Some(&[2][..]));
+                Ok(((), 1))
+            });
+            assert_eq!(reload(&supported).create_us, 1);
+            let loaded = reload(&unsupported);
+            if mode == SampleMode::PerSample {
+                assert!(matches!(loaded.result, Err(ReloadError::ShaderModule(name)) if name == refusal));
+                assert_eq!(loaded.create_us, 0);
+            } else {
+                assert!(loaded.result.is_ok());
+                assert_eq!(loaded.create_us, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn live_graphics_load_rebuilds_rejected_binaries_from_the_witnesses() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let root = Temp::new();
+        let offer = crate::gpu::offer::Offer::from_report(crate::gpu::offer::Report::everything());
+        let (id, vs_words, fs_words) = (7, [0x0723_0203, 0x10000, 0, 1, 0], [0x0723_0203, 0x10000, 0, 2, 0]);
+        let header = |stage, next_stage, words: &[u32]| BinaryHeader {
+            stage, next_stage, spirv_hash: super::super::words_hash(words),
+            bindings_hash: 9, subgroup_size: 0, ps_facts: PsFacts::default(),
+        };
+
+        for pixel in [false, true] {
+            let folder = Folder::new(&root.0.join(format!("pixel-{pixel}")), &identity()).unwrap();
+            let headers = Headers {
+                vs: header(1, if pixel { 16 } else { 0 }, &vs_words),
+                fs: pixel.then(|| header(16, 0, &fs_words)),
+            };
+            let mut pair = binary(5);
+            if pixel {
+                let mut rows = pair.recipes.vs.clone();
+                rows[0].flags = 16;
+                pair.fs = Some(vec![6]);
+                pair.recipes.fs = Some(rows);
+            }
+            folder.write_pair(id, headers, pair).unwrap();
+            folder.publish_identity().unwrap();
+            for (stage, words) in [("vs", Some(&vs_words)), ("fs", pixel.then_some(&fs_words))] {
+                if let Some(words) = words {
+                    let bytes: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+                    fs::write(folder.module_path(id, stage).unwrap(), bytes).unwrap();
+                }
+            }
+
+            let calls = std::cell::Cell::new(0);
+            let load = |result| attempt_rebuilding(&folder, id, headers, Some(&offer), |_| Ok(()),
+                |stored| {
+                    assert_eq!(stored.vs, [5]);
+                    assert_eq!(stored.fs.as_deref(), pixel.then_some(&[6][..]));
+                    result
+                }, Some(|| rebuild_graphics(&folder, id, headers, Some(&offer), |vs, fs| {
+                    calls.set(calls.get() + 1);
+                    assert_eq!(vs, vs_words);
+                    assert_eq!(fs, pixel.then_some(fs_words.as_slice()));
+                    Ok(42)
+                })));
+            assert_eq!(load(Ok((12, 1))).result.unwrap().0, 12);
+            assert!(matches!(load(Err((vk::Result::ERROR_DEVICE_LOST, 1))).result,
+                Err(ReloadError::Vulkan(vk::Result::ERROR_DEVICE_LOST))));
+            assert_eq!(calls.get(), 0);
+            let rejected = Err((vk::Result::INCOMPATIBLE_SHADER_BINARY_EXT, 1));
+            let rebuilt = load(rejected).result.unwrap();
+            assert_eq!(rebuilt.0, 42);
+            assert_eq!(rebuilt.1.fs.is_some(), pixel);
+            assert_eq!(calls.get(), 1);
+            assert_eq!(folder.read(id, headers).unwrap().vs, [5], "in-memory recovery leaves the stored payload intact");
+
+            assert!(matches!(attempt(&folder, id, headers, Some(&offer), |_| Ok(()), |_| rejected).result,
+                Err(ReloadError::Incompatible)));
+            // A witness changed between the binary validation and the retry is refused again.
+            let stage = if pixel { "fs" } else { "vs" };
+            let witness = folder.module_path(id, stage).unwrap();
+            let corrupted = attempt_rebuilding(&folder, id, headers, Some(&offer), |_| Ok(()), |_| {
+                fs::write(&witness, [0; 20]).unwrap();
+                rejected
+            }, Some(|| rebuild_graphics(&folder, id, headers, Some(&offer), |_, _| panic!("changed witness"))));
+            assert!(matches!(corrupted.result, Err(ReloadError::ShaderModule("shader_store_spirv_differs"))));
+        }
+    }
+
+    #[test]
     fn only_a_measured_compile_makes_a_second_set_of_spirv_objects_and_every_compile_drops_the_record() {
         let _modes = crate::gpu::offer_modes::test_scope::without_device();
         use std::cell::Cell;
@@ -1311,7 +1538,7 @@ mod tests {
         let mut compile = |measure: bool| {
             fs::write(&record, "an old claim").unwrap();
             let head = BinaryHeader { stage: 1, next_stage: 0, spirv_hash: 8, bindings_hash: 9, subgroup_size: 32, ps_facts: PsFacts::default() };
-            compile_with(&folder, &programs, measure, &mut |line| rows.push(line.to_owned()), &mut |_| {},
+            compile_with(&folder, &programs, measure, None, &mut |line| rows.push(line.to_owned()), &mut |_| {},
                 &mut |_, _, _| { first.set(first.get() + 1); Ok((Headers { vs: head, fs: None }, binary(7), 5)) },
                 &mut |_, _| { again.set(again.get() + 1); Ok(3) }, &Program::id)
         };
@@ -1337,7 +1564,7 @@ mod tests {
         fs::write(&record, "claim").unwrap();
         let (row, mut program) = buildable();
         program.vs.spirv_hash ^= 1;
-        let result = compile_with(&folder, &[(row, program)], false, &mut |_| {}, &mut |_| {},
+        let result = compile_with(&folder, &[(row, program)], false, None, &mut |_| {}, &mut |_| {},
             &mut |_, _, _| panic!("created"), &mut |_, _| panic!("recreated"), &Program::id);
         assert!(result.is_err());
         assert!(record.exists(), "nothing was written, so the record still tells the truth");
@@ -1386,7 +1613,7 @@ mod tests {
         seal(&mut old);
         assert_eq!(Bytes::checked(&old, BINARY_MAGIC_V2).unwrap().bytes(8192).unwrap(), folder.identity.as_bytes());
         fs::write(&path, &old).unwrap();
-        let result: Attempt<()> = attempt(&folder, id, headers,
+        let result: Attempt<()> = attempt(&folder, id, headers, None,
             |_| panic!("B002 reached recipe validation"), |_| panic!("B002 reached the Vulkan callback"));
         let error = result.result.err().unwrap();
         assert!(matches!(error, ReloadError::Version("DSA7B002")));
@@ -1394,7 +1621,7 @@ mod tests {
         assert_eq!(result.create_us, 0);
         assert_eq!(fs::read(&path).unwrap(), old);
         folder.write_pair(id, headers, binary(42)).unwrap();
-        assert!(attempt(&folder, id, headers, |_| Ok(()), |b| {
+        assert!(attempt(&folder, id, headers, None, |_| Ok(()), |b| {
             assert_eq!(b.vs, [42]);
             Ok(((), 1))
         }).result.is_ok());
@@ -2086,7 +2313,7 @@ mod tests {
         };
         let binaries = Binaries { vs: vec![1], fs: Some(vec![2]), recipes: source.recipes.clone() };
         folder.write_pair(pair, headers, binaries).unwrap();
-        let loaded = attempt(&folder, pair, headers, |b| b.validate(&program), |b| {
+        let loaded = attempt(&folder, pair, headers, None, |b| b.validate(&program), |b| {
             assert_eq!((&b.vs[..], b.fs.as_deref()), (&[1][..], Some(&[2][..])));
             Ok(((), 0))
         }).result.unwrap().1;
@@ -2210,7 +2437,7 @@ mod tests {
             bindings_hash: super::super::bindings_hash(program.flags, &program.bindings), subgroup_size: 0, ps_facts: PsFacts::default() };
         let headers = Headers { vs: head, fs: None };
         let tally = std::cell::Cell::new((0, 0));
-        let reload = |id: u64| attempt::<()>(&folder, id, headers, |b| reload_check(&program, b, &tally),
+        let reload = |id: u64| attempt::<()>(&folder, id, headers, None, |b| reload_check(&program, b, &tally),
             |_| Ok(((), 0)));
         // The saved row as the build made it: same.
         folder.write_pair(1, headers, Binaries { vs: vec![1], fs: None, recipes: source.recipes.clone() }).unwrap();
@@ -2259,7 +2486,7 @@ mod tests {
         seal(&mut old);
         assert_eq!(Bytes::checked(&old, BINARY_MAGIC_V4).unwrap().bytes(8192).unwrap(), folder.identity.as_bytes());
         fs::write(&path, &old).unwrap();
-        let result: Attempt<()> = attempt(&folder, id, headers,
+        let result: Attempt<()> = attempt(&folder, id, headers, None,
             |_| panic!("B004 reached recipe validation"), |_| panic!("B004 reached the Vulkan callback"));
         let error = result.result.err().unwrap();
         assert!(matches!(error, ReloadError::Version("DSA7B004")));
@@ -2367,7 +2594,7 @@ mod tests {
             run(Request { build, prepare: false, compute: false, shared: None, whole: None, lax: false, input: input.clone(), store: output.clone(), family }, &cache, &cache).unwrap();
         }
 
-        let identity = Identity::query(runtime_vk::ctx());
+        let identity = Identity::query(runtime_vk::ctx()).unwrap();
         let old = Folder::new(&reference, &identity).unwrap();
         let new = Folder::new(&output, &identity).unwrap();
         let baseline_words = output.join("b004-words");
@@ -2420,7 +2647,7 @@ mod tests {
 
     fn identity() -> Identity {
         Identity {
-            device_uuid: [0x2b; 16], uuid: [0x1a; 16], binary_version: 11, pipeline_cache_uuid: [0; 16], modes: 0,
+            uuid: [0x1a; 16], binary_version: 11, pipeline_cache_uuid: [0; 16], modes: 0,
         }
     }
 
@@ -2454,10 +2681,10 @@ mod tests {
         other.publish_identity().unwrap();
         folder.write_pair(8, headers, binary(3)).unwrap();
         folder.publish_identity().unwrap();
-        let missing: Attempt<()> = attempt(&folder, 7, headers, |_| Ok(()), |_| panic!("missing files cannot reach the loader"));
+        let missing: Attempt<()> = attempt(&folder, 7, headers, None, |_| Ok(()), |_| panic!("missing files cannot reach the loader"));
         assert!(matches!(missing.result, Err(ReloadError::Missing)));
         let fake = |b: &Binaries| if b.vs == [42] { Ok(((), 12)) } else { Err((vk::Result::INCOMPATIBLE_SHADER_BINARY_EXT, 7)) };
-        let mismatch = attempt(&folder, 8, headers, |_| Ok(()), fake);
+        let mismatch = attempt(&folder, 8, headers, None, |_| Ok(()), fake);
         assert!(matches!(mismatch.result, Err(ReloadError::Incompatible)));
         assert_eq!(mismatch.create_us, 7);
         assert!(repair(&folder, vec![7], |id| *id, |_| Err("transient write failure".into())).is_err());
@@ -2472,8 +2699,8 @@ mod tests {
             folder.publish_identity()
         }).unwrap());
         assert!(!repair(&folder, vec![7, 8], |id| *id, |_| panic!("must not compile twice")).unwrap());
-        assert!(attempt(&folder, 7, headers, |_| Ok(()), fake).result.is_ok());
-        assert!(attempt(&folder, 8, headers, |_| Ok(()), fake).result.is_ok());
+        assert!(attempt(&folder, 7, headers, None, |_| Ok(()), fake).result.is_ok());
+        assert!(attempt(&folder, 8, headers, None, |_| Ok(()), fake).result.is_ok());
         assert_eq!(other.read(7, headers).unwrap().vs, [55]);
         assert!(matches!(other.read(8, headers), Err(ReloadError::Missing)));
     }
@@ -2487,7 +2714,7 @@ mod tests {
         new_driver.pipeline_cache_uuid[0] ^= 1;
         let old = Folder::new(&root.0, &old_driver).unwrap();
         let new = Folder::new(&root.0, &new_driver).unwrap();
-        assert_eq!(old.dir, new.dir);
+        assert_ne!(old.dir, new.dir);
         let head = BinaryHeader { stage: 1, next_stage: 0, spirv_hash: 8, bindings_hash: 9, subgroup_size: 32, ps_facts: PsFacts::default() };
         let headers = Headers { vs: head, fs: None };
         old.write_pair(1, headers, binary(31)).unwrap();

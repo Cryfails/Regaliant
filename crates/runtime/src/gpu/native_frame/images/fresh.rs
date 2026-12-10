@@ -43,6 +43,8 @@ impl NativeImages {
         if !self.live_retire {
             return;
         }
+        // (A holder of copies in the table before the stamp of the copy about to be made is taken: `streamnote::Cursor::hold`.)
+        self.fresh.hold();
         let stale = match self.surfaces.get(&base) {
             Some(e) => self.is_pure_copy(base, e) && self.fresh_stale(base, e),
             None => {
@@ -67,6 +69,8 @@ impl NativeImages {
         if !self.live_retire {
             return (0, 0);
         }
+        // The event number before the copies are judged: a copy no event named is as fresh as of it (`flip_prune`).
+        let now = self.fresh.now();
         self.fresh.pull();
         let (gone, lost) = self.fresh.take();
         if lost {
@@ -102,6 +106,30 @@ impl NativeImages {
         super::super::streamnote::FRESH_UNPROVEN.store(copies, std::sync::atomic::Ordering::Relaxed);
         let surfaces = &self.surfaces;
         self.fresh.prune(&|b| surfaces.contains_key(&b));
+        self.flip_prune(now);
         (n, copies)
+    }
+
+    /// The flip's part of the table's prune (`copyfresh/mapchange.rs`): the oldest stamp among the pure copies held after this flip's
+    /// retires, and how many have stamp 0 (unseen: they block the prune and are counted). When the table's map is half full a copy no
+    /// event named is judged fresh as of `now` (read before the judgement), so its stamp becomes `now`: a long-held copy that nothing
+    /// named does not hold the prune back until the table drops whole. Cost: one pass over the surfaces for the oldest stamp (the
+    /// pass the count already makes), one lock for the publish; under pressure one more pass with a map write per held copy.
+    fn flip_prune(&mut self, now: u64) {
+        let held = |this: &Self| -> Vec<u64> { this.surfaces.iter().filter(|(b, e)| this.is_pure_copy(**b, e)).map(|(b, _)| *b).collect() };
+        if self.fresh.under_pressure() {
+            for b in held(self) {
+                self.fresh.restamp(b, now);
+            }
+        }
+        let (mut oldest, mut unseen) = (None::<u64>, 0u64);
+        for (b, e) in &self.surfaces {
+            if self.is_pure_copy(*b, e) {
+                let st = self.fresh.born_of(*b);
+                oldest = Some(oldest.map_or(st, |o| o.min(st)));
+                unseen += u64::from(st == 0);
+            }
+        }
+        self.fresh.publish(oldest, unseen);
     }
 }

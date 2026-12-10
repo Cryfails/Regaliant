@@ -39,6 +39,8 @@
 use super::copyfresh::{self, Event, Freshness, Since};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
+mod hold;
+
 /// The name of the hole: a held copy no event covers (the joined piece's refusal, `copyfresh::UNPROVEN`).
 pub const UNPROVEN: &str = copyfresh::UNPROVEN;
 
@@ -90,6 +92,8 @@ pub struct Cursor {
     born: std::collections::HashMap<u64, u64>,
     /// Reads of the log (a pull that found news).
     pub pulls: u64,
+    /// This store's registration as a holder of copies in the table (`hold.rs`): the prune waits for its oldest stamp.
+    hold: Option<u64>,
 }
 
 impl Cursor {
@@ -100,7 +104,7 @@ impl Cursor {
 
     /// A cursor over `table` at its present end.
     pub fn over(table: &'static Freshness) -> Cursor {
-        Cursor { table, seen: table.latest(), pending: Vec::new(), lost: false, born: Default::default(), pulls: 0 }
+        Cursor { table, seen: table.latest(), pending: Vec::new(), lost: false, born: Default::default(), pulls: 0, hold: None }
     }
 
     /// Whether the table has an event this cursor has not read: one atomic load.

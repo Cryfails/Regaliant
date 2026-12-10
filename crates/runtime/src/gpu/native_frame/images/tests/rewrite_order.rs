@@ -19,6 +19,8 @@ use crate::gpu::native_frame::issue::seam::{RetireGate, Use};
 use crate::gpu::native_frame::streamnote::{chunk_done_into, Cursor};
 use crate::gpu::native_frame::submit::MAX_QUEUES;
 
+mod map_events;
+
 const A: u64 = 0x10_0000;
 const B: u64 = 0x20_0000;
 const C: u64 = 0x30_0000;

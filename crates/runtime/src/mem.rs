@@ -401,7 +401,7 @@ fn observe_memory_lifetime(op: u64, generation: u64, base: u64, bytes: u64, back
     obs::emit(obs::Tag::Lifetime, 0, [op, obs::U, generation, base, bytes, obs::U, backing, obs::U]);
 }
 
-/// Notes a mapping change of [start, end) (inside the MEM lock).
+/// Notes a mapping change of [start, end) (inside the MEM lock). Every change of the guest map reaches it (`mapsites` lists them).
 fn bump_gen(start: u64, end: u64) -> Option<u64> {
     let mut c = CHANGES.write();
     let generation = MAP_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
@@ -411,6 +411,9 @@ fn bump_gen(start: u64, end: u64) -> Option<u64> {
     c.push_back((generation, start, end));
     crate::gpu::native_pass::mapping_changed(generation, start, end);
     drop(c);
+    // The held-copy table learns of the change from this call (`copyfresh::mapchange`): one insert, once per call. A split of one
+    // view with its contents kept (`split_at`, `section_split`) does not come here and raises nothing.
+    crate::gpu::native_frame::copyfresh::note_protection_change(start, end.saturating_sub(start));
     let observed = (obs::history(obs::group::RESOURCES)).then(|| {
         observe_memory_lifetime(publication::MAPPING_CHANGE, generation, start, end - start, obs::U);
         generation
@@ -4817,6 +4820,9 @@ pub fn arena_cstr(s: &str) -> u64 {
     }
     p
 }
+
+#[cfg(test)]
+mod mapsites;
 
 #[cfg(test)]
 mod tests {

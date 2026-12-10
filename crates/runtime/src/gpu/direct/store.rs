@@ -142,6 +142,21 @@ pub(super) fn bindings_hash(flags: u32, bindings: &[Binding]) -> u64 {
     hash.finish()
 }
 
+/// The error of spec words that do not read: when they start with another version token (`rdna::translate::words_other_token`: the words of a
+/// build before the current grammar, `s1`), the named skip `spec_words_old_token` (see `is_old_token`), else `other`. The words are never
+/// read by the current grammar; a record or shape of the old token is made again under the current one, not an error of the build.
+pub(super) fn undecodable_words(words: &str, other: &str) -> String {
+    match rdna::translate::words_other_token(words) {
+        Some(token) => format!("{}: the words are of token {token}, this build reads {}", rdna::translate::OLD_TOKEN_NAME, rdna::translate::WORDS_TOKEN),
+        None => other.to_string(),
+    }
+}
+
+/// An error made by `undecodable_words` for an old token.
+pub(super) fn is_old_token(error: &str) -> bool {
+    error.starts_with(rdna::translate::OLD_TOKEN_NAME)
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct StageRecord {
     pub header: Vec<u8>,
@@ -168,7 +183,7 @@ impl StageRecord {
     }
 
     pub(super) fn key_spec(&self) -> Result<Spec, String> {
-        let key = Spec::from_words(&self.spec).ok_or("can't decode spec")?;
+        let key = Spec::from_words(&self.spec).ok_or_else(|| undecodable_words(&self.spec, "can't decode spec"))?;
         if key.code_base != 0 || key.to_words() != self.spec {
             return Err("spec is not in canonical key form".into());
         }

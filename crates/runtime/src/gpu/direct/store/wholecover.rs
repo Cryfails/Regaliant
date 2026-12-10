@@ -203,7 +203,7 @@ fn read_input(group: &mut Group, dir: &Path) {
                         group.headers.entry(id).or_insert((regs.rsrc2, regs.num_thread));
                     }
                 }
-                Err(_) => group.note_unreadable("compute_shape"),
+                Err(e) => group.note_unreadable(if super::is_old_token(&e) { rdna::translate::OLD_TOKEN_NAME } else { "compute_shape" }),
             }
         }
     }

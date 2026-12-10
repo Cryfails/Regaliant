@@ -302,7 +302,12 @@ fn compute_entries(
     let mut seen = std::collections::BTreeSet::new();
     let mut shown = std::collections::BTreeSet::new();
     let mut todo: Vec<(u64, super::compute::Lowered)> = Vec::new();
-    for shape in super::compute::read_shapes(input)? {
+    let (shapes, old_token) = super::compute::read_shapes_counted(input)?;
+    // (Shapes written under another words token are named, never read and never an error: the input made again has them under this one.)
+    for _ in 0..old_token {
+        tally.refuse(rdna::translate::OLD_TOKEN_NAME);
+    }
+    for shape in shapes {
         super::floatcensus::note_compute(&shape.capture.header);
         let lowered = match super::timer::time(super::timer::Phase::CmpTranslate, || shape.lower()) {
             Ok(lowered) => lowered,
@@ -392,7 +397,11 @@ pub(super) fn run_lax(c: &runtime_vk::Ctx, d: &Device, identity: &Identity, inpu
     // One program can come from several shapes (frames): its forms are the union of theirs.
     let mut entry_forms: BTreeMap<u64, Vec<&'static str>> = BTreeMap::new();
     let mut lowered_of: BTreeMap<u64, super::compute::Lowered> = BTreeMap::new();
-    for shape in super::compute::read_shapes(input)? {
+    let (shapes, old_token) = super::compute::read_shapes_counted(input)?;
+    for _ in 0..old_token {
+        tally.refuse(rdna::translate::OLD_TOKEN_NAME);
+    }
+    for shape in shapes {
         let Some(shape_forms) = forms.get(&shape.id()) else {
             tally.refuse("shape_not_in_lax_forms");
             continue;

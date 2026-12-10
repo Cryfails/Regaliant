@@ -249,3 +249,25 @@ fn the_words_token_names_the_grammar_and_an_old_word_is_never_read_with_the_new_
     // Only the token differs between the words of a spec and their form under another token: everything after it is the spec's own.
     assert_eq!(words.split_once(' ').unwrap().1, words.replacen(WORDS_TOKEN, "s1", 1).split_once(' ').unwrap().1);
 }
+
+/// The other-token name (`words_other_token`): the words of an earlier grammar are told from the current ones and from text that is no spec
+/// words, so a store reader counts the first under `OLD_TOKEN_NAME` and the rest as unreadable. Must change nothing: the current words
+/// read as before and have no other token.
+#[test]
+fn an_other_token_is_named_and_the_current_words_have_none() {
+    assert_eq!(OLD_TOKEN_NAME, "spec_words_old_token");
+    let words = cs_spec([20, 1, 1]).to_words();
+    assert_eq!(words_other_token(&words), None);
+    assert!(Spec::from_words(&words).is_some());
+    for token in ["s1", "s0", "s3", "s10", "s999"] {
+        let other = words.replacen(WORDS_TOKEN, token, 1);
+        assert_eq!(words_other_token(&other), Some(token), "{other}");
+        assert!(Spec::from_words(&other).is_none(), "{other}");
+    }
+    // Not the form of a token: no name (the reader counts the line as unreadable).
+    for text in ["", " ", "S2", "s", "2", "sx", "s1x", "c 2 0 0", "v 2 0 0", "-s1"] {
+        assert_eq!(words_other_token(text), None, "{text:?}");
+    }
+    // Leading blanks do not hide a token (the readers split on blanks as `Spec::from_words` does).
+    assert_eq!(words_other_token("  s1 c 2"), Some("s1"));
+}

@@ -6562,6 +6562,18 @@ fn translate_one(tr: &mut T, ins: &Inst) -> R<()> {
 /// store), never read by the other grammar. Bump it whenever a word changes meaning or position.
 pub const WORDS_TOKEN: &str = "s2";
 
+/// The name a stored or learned spec whose words start with another version token is counted and skipped under (`words_other_token`): never
+/// read with this grammar, never an error of the build, the preload or the boot; the entry is made again under `WORDS_TOKEN`.
+pub const OLD_TOKEN_NAME: &str = "spec_words_old_token";
+
+/// The version token of `words` when it has the form of one (`s` and digits, as `WORDS_TOKEN` has) and is not `WORDS_TOKEN`, so the words of
+/// another grammar (`s1`) are told from text that is no spec words at all (None). Reads the first word only.
+pub fn words_other_token(words: &str) -> Option<&str> {
+    let token = words.split_whitespace().next()?;
+    let digits = token.strip_prefix('s')?;
+    (token != WORDS_TOKEN && !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then_some(token)
+}
+
 impl Spec {
     /// The spec with no write-back marks: the written-bit map and every variant of it off. A native engine's stage
     /// translation is of this form by construction (the map is the old core's way of writing GPU results back to guest

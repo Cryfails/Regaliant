@@ -1426,7 +1426,7 @@ impl ComputeShape {
         let capture = ComputeCapture::decode(input.bytes(MAX_PROGRAM_BYTES)?)?;
         let text = std::str::from_utf8(input.bytes(256 * 1024)?).map_err(|_| "invalid spec text")?;
         input.end()?;
-        let spec = Spec::from_words(text).ok_or("the shape's spec does not parse")?;
+        let spec = Spec::from_words(text).ok_or_else(|| super::undecodable_words(text, "the shape's spec does not parse"))?;
         let shape = Self { capture, wave64: spec.wave64, resources: spec.resources, addresses: spec.addresses };
         if shape.spec_text().map_err(|e| e.to_string())? != text {
             return Err("the shape's spec is not the native one".into());
@@ -1451,19 +1451,40 @@ impl ComputeShape {
     }
 }
 
-/// The shapes of an input folder's `compute` directory, in file order. A file that does not read is an
-/// error, never skipped.
-pub(crate) fn read_shapes(input: &Path) -> Result<Vec<ComputeShape>, String> {
+/// The shapes of an input folder's `compute` directory, in file order, and how many shape files were skipped. A file that does not read is
+/// an error, never skipped, except one whose spec words are of another version token (`spec_words_old_token`, `undecodable_words`: a shape
+/// a build before the current words grammar wrote, which no folder name guards): that is counted, never read with this grammar, and the
+/// shape is made again under the current one when the input is made again. Per-frame cost: none (a build's input read, one text compare of a
+/// shape's first word per file).
+pub(crate) fn read_shapes_counted(input: &Path) -> Result<(Vec<ComputeShape>, usize), String> {
     let dir = child(input, "compute")?;
     let entries = match std::fs::read_dir(&dir) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), 0)),
         Err(e) => return Err(e.to_string()),
     };
     let mut paths: Vec<_> = entries.filter_map(Result::ok).map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|e| e == "a7cd")).collect();
     paths.sort();
-    paths.iter().map(|p| ComputeShape::read(p).map_err(|e| format!("{}: {e}", p.display()))).collect()
+    let mut shapes = Vec::with_capacity(paths.len());
+    let mut old = 0;
+    for path in &paths {
+        match ComputeShape::read(path) {
+            Ok(shape) => shapes.push(shape),
+            Err(e) if super::is_old_token(&e) => old += 1,
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        }
+    }
+    Ok((shapes, old))
+}
+
+/// `read_shapes_counted`, the skipped count printed once as a named line when it is not zero.
+pub(crate) fn read_shapes(input: &Path) -> Result<Vec<ComputeShape>, String> {
+    let (shapes, old) = read_shapes_counted(input)?;
+    if old > 0 {
+        eprintln!("A7 {} kind=compute_shape skipped={old} read={}", tr::OLD_TOKEN_NAME, shapes.len());
+    }
+    Ok(shapes)
 }
 
 #[cfg(test)]
@@ -2119,6 +2140,63 @@ mod tests {
         assert_eq!((loaded.len(), census.lowered), (1, 1));
         assert_eq!(loaded[0].program, lowered.program);
         assert_eq!(loaded[0].spirv, lowered.spirv);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A shape file written with the words of another version token (`s1`, a build before the current grammar): its spec words are never read
+    /// with this grammar, the error is the named skip `spec_words_old_token`, and an input folder read with `read_shapes_counted` skips it
+    /// by count and still reads the current shapes beside it; a torn file, a file whose words have no token and a file of a token-form
+    /// spec that does not parse stay errors. Must change nothing: a folder of current shapes reads in full with no skip.
+    #[test]
+    fn a_shape_file_of_an_old_words_token_is_skipped_by_name_and_the_current_shapes_beside_it_read() {
+        let shape = ComputeShape { capture: loop_capture(), wave64: true, resources: vec![buffer(20, 4), buffer(20, 4)], addresses: false };
+        let current = shape.spec_text().unwrap();
+        assert!(current.starts_with(&format!("{} ", tr::WORDS_TOKEN)));
+        // The file of a shape whose words carry `token`, sealed as the writer seals it.
+        let file_with = |words: &str| {
+            let mut out = SHAPE_MAGIC.to_vec();
+            put_bytes(&mut out, &shape.capture.encode());
+            put_bytes(&mut out, words.as_bytes());
+            seal(&mut out);
+            out
+        };
+        assert_eq!(file_with(&current), shape.encode().unwrap());
+        for token in ["s1", "s0", "s3", "s12"] {
+            let error = ComputeShape::decode(&file_with(&current.replacen(tr::WORDS_TOKEN, token, 1))).unwrap_err();
+            assert!(super::super::is_old_token(&error), "{token}: {error}");
+            assert!(error.contains(token), "{error}");
+        }
+        // Not named old: no token at all, a token form with words that do not parse, a spec of this token that is not the native one.
+        for words in [current.split_once(' ').unwrap().1.to_string(), "s1x c 2".to_string(), "s2 c 2".to_string(), String::new()] {
+            let error = ComputeShape::decode(&file_with(&words)).unwrap_err();
+            assert!(!super::super::is_old_token(&error), "{words:?}: {error}");
+        }
+        let dir = std::env::temp_dir().join(format!("ds-compute-shapes-old-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let other = ComputeShape { resources: vec![buffer(20, 4), buffer(21, 4)], ..shape.clone() };
+        shape.write(&dir).unwrap();
+        other.write(&dir).unwrap();
+        // Current shapes only: read in full, nothing skipped.
+        let (read, old) = read_shapes_counted(&dir).unwrap();
+        assert_eq!((read.len(), old), (2, 0));
+        // Two old-token files beside them: skipped by count, the current shapes still read, in file order.
+        let old_dir = dir.join("compute");
+        std::fs::write(old_dir.join("0000000000000001.a7cd"), file_with(&current.replacen(tr::WORDS_TOKEN, "s1", 1))).unwrap();
+        std::fs::write(old_dir.join("ffffffffffffffff.a7cd"), file_with(&current.replacen(tr::WORDS_TOKEN, "s0", 1))).unwrap();
+        let (read2, old2) = read_shapes_counted(&dir).unwrap();
+        assert_eq!((read2.len(), old2), (2, 2));
+        assert_eq!(read2, read);
+        assert_eq!(read_shapes(&dir).unwrap(), read);
+        // Only old shapes: an empty set and a count, not an error.
+        std::fs::remove_file(old_dir.join(format!("{:016x}.a7cd", shape.id()))).unwrap();
+        std::fs::remove_file(old_dir.join(format!("{:016x}.a7cd", other.id()))).unwrap();
+        assert_eq!(read_shapes_counted(&dir).unwrap().1, 2);
+        assert!(read_shapes_counted(&dir).unwrap().0.is_empty());
+        // A torn file is still an error, never skipped.
+        let mut torn = file_with(&current);
+        torn.truncate(torn.len() / 2);
+        std::fs::write(old_dir.join("7777777777777777.a7cd"), torn).unwrap();
+        assert!(read_shapes_counted(&dir).unwrap_err().contains("7777777777777777"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -237,23 +237,7 @@ fn load() {
                     // change of how key specs are formed changes the rules, and the whole
                     // preparation is made again), kept under the hash its words give; one
                     // recorded under another counted, a sign that the hasher changed.)
-                    match parse_exact(rest) {
-                        Some(Ok((h, sh, spec))) => {
-                            let got = spec_hash_of(&spec);
-                            if got != sh {
-                                EXACT_STATS[2].fetch_add(1, Ordering::Relaxed);
-                            }
-                            if exact.insert((h, got), spec).is_none() {
-                                EXACT_STATS[0].fetch_add(1, Ordering::Relaxed);
-                            }
-                        }
-                        Some(Err(())) => {
-                            EXACT_STATS[4].fetch_add(1, Ordering::Relaxed);
-                        }
-                        None => {
-                            EXACT_STATS[3].fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
+                    take_exact(&mut exact, rest, &EXACT_STATS);
                 } else if let Some((h, s)) = parse(line).filter(|(_, s)| local_ok(s.local)) {
                     let v = &mut m.entry(h).or_insert_with(|| (rank, Vec::new())).1;
                     if !v.contains(&s) {
@@ -282,9 +266,45 @@ fn load() {
 
 /// The exact key specs of the compute pipelines sessions made (`note_compute_pipeline`), by (code
 /// hash, spec hash): the store's `K` lines. [loaded, kept this session, loaded under another hash,
-/// lines not read (cut short, damaged, unknown words), lines of other preparation rules].
+/// lines not read (cut short, damaged, unknown words), lines of other preparation rules, lines whose
+/// spec words are of another version token (`spec_words_old_token`: skipped by name, made again under
+/// the current token as the sessions run)].
 static EXACT: Mutex<Option<HashMap<(u64, u64), Spec>>> = Mutex::new(None);
-pub(crate) static EXACT_STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+pub(crate) static EXACT_STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// Why a whole `K` line is not taken.
+#[derive(Debug, PartialEq, Eq)]
+enum ExactSkip {
+    /// Of other preparation rules (`compbench::PREPARATION_RULES`).
+    OtherRules,
+    /// Its spec words start with another version token (`rdna::translate::words_other_token`): never read with this grammar.
+    OldToken,
+}
+
+/// Takes one `K` line (without its `K `) into `exact` and counts it in `stats` (`EXACT_STATS`' slots): never an error, a line that is not
+/// taken is a count by name. Per line, once at the start of a session.
+fn take_exact(exact: &mut HashMap<(u64, u64), Spec>, rest: &str, stats: &[AtomicU64; 6]) {
+    match parse_exact(rest) {
+        Some(Ok((h, sh, spec))) => {
+            let got = spec_hash_of(&spec);
+            if got != sh {
+                stats[2].fetch_add(1, Ordering::Relaxed);
+            }
+            if exact.insert((h, got), spec).is_none() {
+                stats[0].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        Some(Err(ExactSkip::OtherRules)) => {
+            stats[4].fetch_add(1, Ordering::Relaxed);
+        }
+        Some(Err(ExactSkip::OldToken)) => {
+            stats[5].fetch_add(1, Ordering::Relaxed);
+        }
+        None => {
+            stats[3].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
 
 /// FNV-1a over `b` (a `K` line's checksum).
 fn fnv64(b: &[u8]) -> u64 {
@@ -292,9 +312,9 @@ fn fnv64(b: &[u8]) -> u64 {
 }
 
 /// A `K` line (without its `K `): `<code hash> <spec hash> r<rules> <spec words> <checksum>`.
-/// Some(Ok): its code hash, spec hash and spec; Some(Err): whole, of other preparation rules;
-/// None: not read.
-fn parse_exact(rest: &str) -> Option<Result<(u64, u64, Spec), ()>> {
+/// Some(Ok): its code hash, spec hash and spec; Some(Err): whole, of other preparation rules or of
+/// another words token; None: not read.
+fn parse_exact(rest: &str) -> Option<Result<(u64, u64, Spec), ExactSkip>> {
     let (body, sum) = rest.rsplit_once(' ')?;
     if u64::from_str_radix(sum, 16).ok()? != fnv64(body.as_bytes()) {
         return None;
@@ -304,9 +324,13 @@ fn parse_exact(rest: &str) -> Option<Result<(u64, u64, Spec), ()>> {
     let sh = u64::from_str_radix(w.next()?, 16).ok()?;
     let rules: u32 = w.next()?.strip_prefix('r')?.parse().ok()?;
     if rules != super::compbench::PREPARATION_RULES {
-        return Some(Err(()));
+        return Some(Err(ExactSkip::OtherRules));
     }
-    Some(Ok((h, sh, Spec::from_words(w.next()?)?)))
+    let words = w.next()?;
+    if rdna::translate::words_other_token(words).is_some() {
+        return Some(Err(ExactSkip::OldToken));
+    }
+    Some(Ok((h, sh, Spec::from_words(words)?)))
 }
 
 /// A `K` line for `parse_exact`.
@@ -1759,7 +1783,7 @@ pub fn status() -> String {
     f.sort_by(|a, b| b.1.cmp(&a.1));
     let f: Vec<String> = f.iter().take(12).map(|((fm, ds), n)| format!("{fm}/{ds:#x} {n}")).collect();
     format!(
-        "    compute shader objects (`precompile`): {} created; specs {} loaded, {} learned; translated at their dispatch with specs learned {} ({} of them with a learned spec giving the same key spec, {} with none); programs' code {} loaded, {} kept; exact key specs {} loaded ({} under another hash, {} of other preparation rules, {} lines not read), {} kept; {} jobs queued at the start; {} programs translated first ({} later translations with another spec), {} of them from an object: guess equal {}, equal but for format-accessed buffers {} ({}), different {} ({}); dispatch modifier bit 15 set: wave64 {}, wave32 {}; clear: wave64 {}, wave32 {}{made}\n",
+        "    compute shader objects (`precompile`): {} created; specs {} loaded, {} learned; translated at their dispatch with specs learned {} ({} of them with a learned spec giving the same key spec, {} with none); programs' code {} loaded, {} kept; exact key specs {} loaded ({} under another hash, {} of other preparation rules, {} lines not read, {} skipped by name spec_words_old_token), {} kept; {} jobs queued at the start; {} programs translated first ({} later translations with another spec), {} of them from an object: guess equal {}, equal but for format-accessed buffers {} ({}), different {} ({}); dispatch modifier bit 15 set: wave64 {}, wave32 {}; clear: wave64 {}, wave32 {}{made}\n",
         s[OBJECTS],
         s[LOADED],
         s[LEARNT],
@@ -1772,6 +1796,7 @@ pub fn status() -> String {
         EXACT_STATS[2].load(Ordering::Relaxed),
         EXACT_STATS[4].load(Ordering::Relaxed),
         EXACT_STATS[3].load(Ordering::Relaxed),
+        EXACT_STATS[5].load(Ordering::Relaxed),
         EXACT_STATS[1].load(Ordering::Relaxed),
         s[EARLY],
         s[FIRSTS],
@@ -1881,7 +1906,48 @@ mod tests {
         assert!(parse_exact(&rest.replace("b20.4,b20.4", "b20.4,b20.1")).is_none());
         // (Whole, but of other preparation rules.)
         let body = format!("{:016x} {:016x} r{} {words}", 1u64, 2u64, crate::gpu::compbench::PREPARATION_RULES + 1);
-        assert!(matches!(parse_exact(&format!("{body} {:016x}", fnv64(body.as_bytes()))), Some(Err(()))));
+        assert!(matches!(parse_exact(&format!("{body} {:016x}", fnv64(body.as_bytes()))), Some(Err(ExactSkip::OtherRules))));
+    }
+
+    /// A learned-spec file written by a build with another words token (`s1` lines beside current ones): each old line is skipped by
+    /// name (`spec_words_old_token`, never an error), the current lines beside it still load, a damaged line is "not read" and not an old
+    /// token, and the file is read in full (the old line does not stop the lines after it). Must change nothing: a file of current lines
+    /// loads every line and counts no skip.
+    #[test]
+    fn a_k_line_of_an_old_words_token_is_skipped_by_name_and_the_current_lines_beside_it_load() {
+        let current = "s2 c 12 0 0 0 614c01e1 64,1,1 152 0 - - - - 1 0 0 - 0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0 - b0.0,b20.4,b20.4";
+        let spec = Spec::from_words(current).expect("words read");
+        let old = current.replacen("s2", "s1", 1);
+        assert_eq!(rdna::translate::words_other_token(&old), Some("s1"));
+        let kline = |h: u64, sh: u64, rules: u32, words: &str| {
+            let body = format!("{h:016x} {sh:016x} r{rules} {words}");
+            format!("{body} {:016x}", fnv64(body.as_bytes()))
+        };
+        let rules = crate::gpu::compbench::PREPARATION_RULES;
+        let stats: [AtomicU64; 6] = std::array::from_fn(|_| AtomicU64::new(0));
+        let mut exact = HashMap::new();
+        let seen = |stats: &[AtomicU64; 6]| std::array::from_fn::<u64, 6, _>(|k| stats[k].load(Ordering::Relaxed));
+        // Current lines only: every one loaded, no skip (must change nothing).
+        let sh = spec_hash_of(&spec);
+        take_exact(&mut exact, &kline(1, sh, rules, current), &stats);
+        take_exact(&mut exact, &kline(2, sh, rules, current), &stats);
+        assert_eq!(seen(&stats), [2, 0, 0, 0, 0, 0]);
+        // Old-token lines: skipped by name, nothing loaded for them, the current lines still there.
+        for (h, words) in [(3u64, old.clone()), (4, old.replacen("s1", "s0", 1)), (5, old.replacen("s1", "s17", 1))] {
+            take_exact(&mut exact, &kline(h, 9, rules, &words), &stats);
+        }
+        assert_eq!(seen(&stats), [2, 0, 0, 0, 0, 3]);
+        assert_eq!(exact.len(), 2);
+        assert!(exact.contains_key(&(1, sh)) && exact.contains_key(&(2, sh)) && !exact.keys().any(|k| k.0 >= 3));
+        // A current line after the old ones loads (the old line did not end the read).
+        take_exact(&mut exact, &kline(6, sh, rules, current), &stats);
+        assert_eq!(seen(&stats), [3, 0, 0, 0, 0, 3]);
+        // An old line of other preparation rules is "other rules" (checked first); a damaged old line (bad checksum) and words that are no
+        // token are "not read": neither is named old.
+        take_exact(&mut exact, &kline(7, 9, rules + 1, &old), &stats);
+        take_exact(&mut exact, &format!("{} 0000000000000000", &kline(8, 9, rules, &old)[..40]), &stats);
+        take_exact(&mut exact, &kline(9, 9, rules, "c 12 0 0"), &stats);
+        assert_eq!(seen(&stats), [3, 0, 0, 2, 1, 3]);
     }
 
     #[test]

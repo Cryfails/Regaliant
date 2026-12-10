@@ -16,7 +16,7 @@
 use crate::gpu::native_frame::compute::GuestRange;
 use crate::gpu::native_frame::effects::{FlipInfo, Host, LiveHost, Words};
 use crate::gpu::native_frame::file_host::{Meta, Save, flip_info};
-use crate::gpu::native_frame::issue::arena::{block_kind, first_at_or_above, gpu_hole_bases_of, non_resident_of, save_hole_besides_of, save_hole_of};
+use crate::gpu::native_frame::issue::arena::{block_kind, first_at_or_above, gpu_hole_bases_of, non_resident_of, non_resident_spans_of, save_hole_besides_of, save_hole_of};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -69,6 +69,11 @@ impl SaveFacts {
 
     pub fn non_resident(&self, r: GuestRange) -> bool {
         non_resident_of(&self.nonres, r)
+    }
+
+    /// The save's non-resident spans inside `r`, cut to it (`non_resident_spans_of`).
+    pub fn non_resident_spans(&self, r: GuestRange) -> Vec<(u64, u64)> {
+        non_resident_spans_of(&self.nonres, r)
     }
 }
 
@@ -197,6 +202,9 @@ impl Host for ReplayHost {
     }
     fn non_resident(&self, r: GuestRange) -> bool {
         self.facts.non_resident(r)
+    }
+    fn non_resident_spans(&self, r: GuestRange) -> Vec<(u64, u64)> {
+        self.facts.non_resident_spans(r)
     }
 }
 
@@ -329,6 +337,17 @@ mod tests {
         assert!(!facts.non_resident(r(0x3000, 0x6000)), "the gap between the spans");
     }
 
+    /// The save's spans cut to a range (`non_resident_spans`): whole, partly, between; none with no span.
+    #[test]
+    fn the_facts_give_the_save_spans_cut_to_the_range() {
+        let facts = SaveFacts::new(Vec::new(), vec![(0x9000, 0xa000), (0x1000, 0x2000)]);
+        assert_eq!(facts.non_resident_spans(r(0, u64::MAX)), vec![(0x1000, 0x2000), (0x9000, 0xa000)]);
+        assert_eq!(facts.non_resident_spans(r(0x1800, 0x100)), vec![(0x1800, 0x1900)]);
+        assert_eq!(facts.non_resident_spans(r(0x1f00, 0x7200)), vec![(0x1f00, 0x2000), (0x9000, 0x9100)]);
+        assert!(facts.non_resident_spans(r(0x3000, 0x6000)).is_empty() && facts.non_resident_spans(r(0xa000, 0x100)).is_empty());
+        assert!(SaveFacts::new(Vec::new(), Vec::new()).non_resident_spans(r(0, u64::MAX)).is_empty());
+    }
+
     /// Must change nothing: no hole, no span, no fact; and the game's host (`LiveHost`) and a plain host answer none.
     #[test]
     fn no_facts_and_the_games_host_answer_none_and_false() {
@@ -340,6 +359,7 @@ mod tests {
                 assert_eq!((empty.save_hole(r(a, len)), empty.save_hole_besides(r(a, len), "x"), empty.non_resident(r(a, len))), (None, None, false));
                 assert_eq!((game.save_hole(r(a, len)), game.save_hole_besides(r(a, len), "x"), game.non_resident(r(a, len))), (None, None, false));
                 assert_eq!((sparse.save_hole(r(a, len)), sparse.save_hole_besides(r(a, len), "x"), sparse.non_resident(r(a, len))), (None, None, false));
+                assert!(empty.non_resident_spans(r(a, len)).is_empty() && game.non_resident_spans(r(a, len)).is_empty() && sparse.non_resident_spans(r(a, len)).is_empty());
             }
             assert_eq!((empty.save_hole_at(a), empty.gpu_image_from(a)), (None, None));
             assert_eq!((game.save_hole_at(a), game.gpu_image_from(a)), (None, None));

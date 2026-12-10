@@ -542,6 +542,10 @@ impl Arena for LiveArena {
         self.host.non_resident(r)
     }
 
+    fn non_resident_spans(&self, r: GuestRange) -> Vec<(u64, u64)> {
+        self.host.non_resident_spans(r)
+    }
+
     fn gpu_written(&self, r: GuestRange) -> bool {
         self.pruned().gpu_overlaps(r.base, r.base.saturating_add(r.len))
     }
@@ -6090,6 +6094,7 @@ mod tests {
                 let r = GuestRange { base: a, len };
                 assert_eq!(Arena::save_hole(&arena, r), save_hole_of(&holes, r), "save_hole {a:#x}+{len:#x}");
                 assert_eq!(Arena::non_resident(&arena, r), non_resident_of(&spans, r), "non_resident {a:#x}+{len:#x}");
+                assert_eq!(Arena::non_resident_spans(&arena, r), super::super::issue::arena::non_resident_spans_of(&spans, r), "non_resident_spans {a:#x}+{len:#x}");
                 for kind in ["cpu_rewrote_between_reads", "target_dcc", "no_such_kind"] {
                     assert_eq!(Arena::save_hole_besides(&arena, r, kind), save_hole_besides_of(&holes, r, kind), "besides {kind} {a:#x}+{len:#x}");
                 }
@@ -6124,6 +6129,7 @@ mod tests {
                     assert_eq!(Arena::save_hole(arena, r), None);
                     assert_eq!(Arena::save_hole_besides(arena, r, "target_dcc"), None);
                     assert!(!Arena::non_resident(arena, r));
+                    assert!(Arena::non_resident_spans(arena, r).is_empty());
                 }
                 assert_eq!((Arena::save_hole_at(arena, a), Arena::gpu_image_from(arena, a)), (None, None));
             }

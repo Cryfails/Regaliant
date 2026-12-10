@@ -48,6 +48,8 @@ pub struct Ask {
     pub volume: bool,
     pub width: u32,
     pub height: u32,
+    /// The image's depth in slices (1 for a 2D image): the 3D creation limit `maxExtent.depth` covers it.
+    pub depth: u32,
     pub layers: u32,
     pub levels: u32,
 }
@@ -87,9 +89,9 @@ pub enum Verdict {
 }
 
 /// The rule: an image is sparse exactly when it has non-resident bytes (`has_spans`), the binder and the pool are attached, the offer and the
-/// probe allow its ask, and its layout can form units (`thick`: a volume's bytes are not laid out by level and layer, `prt_bind_granularity`).
-/// A plain image costs one test.
-pub fn verdict(has_spans: bool, attached: bool, thick: bool, offer: &SparseOffer, ask: &Ask, probe: &mut dyn Probe) -> Verdict {
+/// probe allow its ask, and its layout can form units (`unitless`: the layout names no bytes for its first level, `units::forms_units`, `prt_bind_granularity`;
+/// a volume's thick layout names its whole volume and forms units, 3D residency of piece prtb8vol). A plain image costs one test.
+pub fn verdict(has_spans: bool, attached: bool, unitless: bool, offer: &SparseOffer, ask: &Ask, probe: &mut dyn Probe) -> Verdict {
     if !has_spans {
         return Verdict::Plain;
     }
@@ -99,7 +101,7 @@ pub fn verdict(has_spans: bool, attached: bool, thick: bool, offer: &SparseOffer
     if let Err(n) = check_offer(offer, ask, probe) {
         return Verdict::Dense(n);
     }
-    if thick {
+    if unitless {
         return Verdict::Dense(name::PRT_BIND_GRANULARITY);
     }
     Verdict::Sparse
@@ -178,7 +180,7 @@ pub struct State {
     pub notes: BTreeMap<&'static str, u64>,
     /// The old image's units while a grown image is made over it (`NativeImages::grow`).
     pub carry: Option<Vec<(Part, Residency)>>,
-    memo: HashMap<(i32, u32, u32), Option<(u32, u32, u32)>>,
+    memo: ProbeMemo,
     /// Images made sparse (for the frame text and the tests).
     pub made: u64,
     /// Retired sparse images and the bind value their unbinds are queued at: the image is destroyed only after the bind timeline passes it.
@@ -225,8 +227,12 @@ impl State {
 /// `vkGetPhysicalDeviceSparseImageFormatProperties2`, once per key) and the creation limits of the combination (`vkGetPhysicalDeviceImageFormatProperties`
 /// with the sparse flags, as `cube_supported` asks for the cube flag), once per (format, usage, flags).
 pub struct CtxProbe<'a> {
-    memo: &'a mut HashMap<(i32, u32, u32), Option<(u32, u32, u32)>>,
+    memo: &'a mut ProbeMemo,
 }
+
+/// The creation limits of a (format, usage, flags, 3D) as the device reports them: the smaller of `maxExtent.width` and `maxExtent.height`,
+/// `maxExtent.depth`, `maxArrayLayers`, `maxMipLevels`; None when the device cannot make the image at all.
+type ProbeMemo = HashMap<(i32, u32, u32, bool), Option<(u32, u32, u32, u32)>>;
 
 impl CtxProbe<'_> {
     /// The format's sparse entries for `ask` (single sample), or the name of the dense route.
@@ -241,14 +247,24 @@ impl Probe for CtxProbe<'_> {
         self.entries(ask)?;
         let c = crate::gpu::vk::ctx();
         let ty = if ask.volume { vk::ImageType::TYPE_3D } else { vk::ImageType::TYPE_2D };
-        let lim = *self.memo.entry((ask.format.as_raw(), ask.usage.as_raw(), ask.flags.as_raw())).or_insert_with(|| {
+        let lim = *self.memo.entry((ask.format.as_raw(), ask.usage.as_raw(), ask.flags.as_raw(), ask.volume)).or_insert_with(|| {
             let f = unsafe { c.instance.get_physical_device_image_format_properties(c.pdev, ask.format, ty, vk::ImageTiling::OPTIMAL, ask.usage, ask.flags) }.ok()?;
-            Some((f.max_extent.width.min(f.max_extent.height), f.max_array_layers, f.max_mip_levels))
+            Some((f.max_extent.width.min(f.max_extent.height), f.max_extent.depth, f.max_array_layers, f.max_mip_levels))
         });
         match lim {
-            Some((extent, layers, mips)) if ask.width <= extent && ask.height <= extent && ask.layers <= layers && ask.levels <= mips => Ok(()),
-            _ => Err(name::PRT_SPARSE_FORMAT_UNSUPPORTED),
+            Some(l) => within_limits(l, ask),
+            None => Err(name::PRT_SPARSE_FORMAT_UNSUPPORTED),
         }
+    }
+}
+
+/// The ask against the device's creation limits (`vkGetPhysicalDeviceImageFormatProperties`: `maxExtent`, `maxArrayLayers`, `maxMipLevels`): a 3D image's
+/// depth is held to `maxExtent.depth` (a 2D image's depth is 1, so the test costs it nothing).
+pub fn within_limits((extent, depth, layers, mips): (u32, u32, u32, u32), ask: &Ask) -> Result<(), &'static str> {
+    if ask.width <= extent && ask.height <= extent && ask.depth <= depth && ask.layers <= layers && ask.levels <= mips {
+        Ok(())
+    } else {
+        Err(name::PRT_SPARSE_FORMAT_UNSUPPORTED)
     }
 }
 
@@ -285,7 +301,7 @@ mod tests {
         SparseOffer { binding: true, image2d: true, image3d: true, strict: true, std2d_shape: true, queue_family: Some(0), ..Default::default() }
     }
     fn ask(format: vk::Format, usage: vk::ImageUsageFlags, flags: vk::ImageCreateFlags) -> Ask {
-        Ask { format, usage, flags: sparse_flags(flags), volume: false, width: 128, height: 128, layers: 192, levels: 8 }
+        Ask { format, usage, flags: sparse_flags(flags), volume: false, width: 128, height: 128, depth: 1, layers: 192, levels: 8 }
     }
     const SAMPLED: vk::ImageUsageFlags = vk::ImageUsageFlags::SAMPLED;
 

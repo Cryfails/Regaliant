@@ -23,6 +23,14 @@
 //!   block edge. The tiles of a level are in row-major order (`NativeLayout::offset`: `block_base`). Any other combination keeps the level as
 //!   its unit.
 //!
+//! - 3D images (volumes, piece prtb8vol): a volume is one level of one layer whose guest bytes are the thick layout's (`NativeLayout::thick`: 64 KiB
+//!   blocks of `block_w` x `block_h` x `block_d` elements, a slab of `block_d` slices a run of whole blocks, `NativeLayout::offset_3d`). The device
+//!   reports the 3D block shape of the format in `imageGranularity` (its `depth` is the third member: "the width, height, and depth of the sparse image
+//!   block"); where it is exactly the layout's block (`block_mode`: the layout's own 64 KiB block and the device's block cover the same texels, and a
+//!   map edge on a block edge is a device block edge) a unit is one block at (x, y) of z block `slab`, and its guest bytes are that 64 KiB. Any other
+//!   block shape keeps the whole volume as the one unit, bound as every device block that covers every z slice (`place_of`). A volume's tail (the
+//!   device puts the level in the mip tail when it is smaller than a block) is the same opaque tail as a 2D image's, over the whole volume's bytes.
+//!
 //! Per-frame cost: none (a creation-time walk, once per image: one binary search over the spans for a layer, and for a layer the spans cut, one
 //! per unit of it). Draws and dispatches never run this.
 
@@ -65,16 +73,64 @@ pub fn tail_first(fs: &FormatSparse, levels: u32) -> u32 {
 }
 
 /// Whether the layout's 64 KiB tiles are the device's blocks (see the module text): a tiled 64 KiB swizzle whose tile rectangle is the reported
-/// `imageGranularity`, on a format whose blocks are the standard ones.
+/// `imageGranularity`, on a format whose blocks are the standard ones. A volume's tile is its thick block: `block_w` x `block_h` x `block_d`
+/// elements of 64 KiB (`NativeLayout::thick`), and the device's depth is the third member of `imageGranularity`.
 pub fn block_mode(layout: &NativeLayout, fs: &FormatSparse) -> bool {
-    !layout.linear && layout.thick.is_none() && layout.block_log2 == 16 && !fs.nonstandard_block() && fs.granularity == [layout.block_w, layout.block_h, 1]
+    if layout.linear || layout.block_log2 != 16 || fs.nonstandard_block() {
+        return false;
+    }
+    match &layout.thick {
+        None => fs.granularity == [layout.block_w, layout.block_h, 1],
+        Some(t) => fs.granularity == [layout.block_w, layout.block_h, t.block_d] && (u64::from(layout.block_w) * u64::from(layout.block_h) * u64::from(t.block_d)) << layout.elem_log2 == 1u64 << layout.block_log2,
+    }
+}
+
+/// The bytes (offset within a layer's slice, length) a level occupies in guest memory: `NativeLayout::level_bytes`, and for a volume (one level) its
+/// whole padded volume, the layout's `slice_size`. None for a level the layout does not size.
+pub fn level_range(layout: &NativeLayout, level: u32) -> Option<(u64, u64)> {
+    if layout.thick.is_some() {
+        return (level == 0 && layout.mips.len() == 1).then_some((0, layout.slice_size));
+    }
+    layout.level_bytes(level)
+}
+
+/// Whether the layout names the guest bytes of its first level, so units can be formed over it (`level_range`).
+pub fn forms_units(layout: &NativeLayout) -> bool {
+    level_range(layout, 0).is_some()
+}
+
+/// How many 64 KiB tiles level `level` has along x, y and z (z is the slabs of a volume, 1 for a 2D layout).
+fn tile_counts(layout: &NativeLayout, level: u32) -> Option<(u32, u32, u32)> {
+    let m = layout.mips.get(level as usize)?;
+    let (tx, ty) = (m.pitch / layout.block_w.max(1), m.padded_height / layout.block_h.max(1));
+    let tz = layout.thick.as_ref().map_or(1, |t| t.padded_depth / t.block_d.max(1));
+    Some((tx, ty, tz))
+}
+
+/// The first byte, inside the layer's slice, of tile (`bx`, `by`) of z block `bz` of level `level` (a 64 KiB block of `layout`): a 2D layout's tiles
+/// are in row-major order from the level's offset (`off`); a volume's slab `bz` is `pitch * padded_height * block_d` elements, its blocks row-major in it
+/// (`NativeLayout::offset_3d`). None for a tile outside the level.
+fn tile_start(layout: &NativeLayout, level: u32, off: u64, bx: u32, by: u32, bz: u32) -> Option<u64> {
+    let (tx, ty, tz) = tile_counts(layout, level)?;
+    if bx >= tx || by >= ty || bz >= tz {
+        return None;
+    }
+    let in_slab = (u64::from(by) * u64::from(tx) + u64::from(bx)) << layout.block_log2;
+    match &layout.thick {
+        None => Some(off + in_slab),
+        Some(t) => {
+            let m = &layout.mips[level as usize];
+            let slab_bytes = (u64::from(m.pitch) * u64::from(m.padded_height) * u64::from(t.block_d)) << layout.elem_log2;
+            Some(u64::from(bz) * slab_bytes + in_slab)
+        }
+    }
 }
 
 /// The byte ranges (inside a layer's slice) of the levels `from..levels`, sorted and merged (the levels of the layout's own tail share one block).
 fn tail_ranges(layout: &NativeLayout, from: u32, levels: u32) -> Option<Vec<(u64, u64)>> {
     let mut v: Vec<(u64, u64)> = Vec::new();
     for l in from..levels {
-        let (o, n) = layout.level_bytes(l)?;
+        let (o, n) = level_range(layout, l)?;
         v.push((o, o + n));
     }
     v.sort_unstable();
@@ -135,25 +191,28 @@ pub fn units_of(layout: &NativeLayout, base: u64, layers: u32, levels: u32, span
             Span::Part => None,
         };
         for level in 0..tf {
-            let (off, len) = layout.level_bytes(level).ok_or(name::PRT_BIND_GRANULARITY)?;
+            let (off, len) = level_range(layout, level).ok_or(name::PRT_BIND_GRANULARITY)?;
             let m = &layout.mips[level as usize];
-            let tiles = if blocks && m.tail.is_none() { (m.pitch / layout.block_w) as u64 * (m.padded_height / layout.block_h) as u64 } else { 1 };
-            if tiles > 1 {
-                let tiles_x = m.pitch / layout.block_w;
-                for t in 0..tiles {
-                    let lo = off + (t << layout.block_log2);
-                    let r = match whole {
-                        Some(r) => r,
-                        None => state_of(spans, at, &[(lo, lo + (1u64 << layout.block_log2))]).ok_or(name::PRT_BIND_GRANULARITY)?,
-                    };
-                    out.push((Part::Unit(Unit { layer, level, block: Some((t as u32 % tiles_x, t as u32 / tiles_x)) }), r));
+            let (tx, ty, tz) = if blocks && m.tail.is_none() { tile_counts(layout, level).ok_or(name::PRT_BIND_GRANULARITY)? } else { (1, 1, 1) };
+            if u64::from(tx) * u64::from(ty) * u64::from(tz) > 1 {
+                for bz in 0..tz {
+                    for by in 0..ty {
+                        for bx in 0..tx {
+                            let lo = tile_start(layout, level, off, bx, by, bz).ok_or(name::PRT_BIND_GRANULARITY)?;
+                            let r = match whole {
+                                Some(r) => r,
+                                None => state_of(spans, at, &[(lo, lo + (1u64 << layout.block_log2))]).ok_or(name::PRT_BIND_GRANULARITY)?,
+                            };
+                            out.push((Part::Unit(Unit { layer, level, block: Some((bx, by)), slab: bz }), r));
+                        }
+                    }
                 }
             } else {
                 let r = match whole {
                     Some(r) => r,
                     None => state_of(spans, at, &[(off, off + len)]).ok_or(name::PRT_BIND_GRANULARITY)?,
                 };
-                out.push((Part::Unit(Unit { layer, level, block: None }), r));
+                out.push((Part::Unit(Unit { layer, level, block: None, slab: 0 }), r));
             }
         }
         if let Some(ranges) = &tail {
@@ -185,17 +244,14 @@ pub fn guest_extent(layout: &NativeLayout, base: u64, levels: u32, fs: &FormatSp
     match part {
         Part::Unit(u) => {
             let at = base + u64::from(u.layer) * layout.slice_size;
-            let (off, len) = layout.level_bytes(u.level)?;
+            let (off, len) = level_range(layout, u.level)?;
             match u.block {
-                None => Some((at + off, at + off + len)),
+                None if u.slab == 0 => Some((at + off, at + off + len)),
                 Some((bx, by)) if block_mode => {
-                    let m = layout.mips.get(u.level as usize)?;
-                    let tiles_x = m.pitch / layout.block_w.max(1);
-                    let t = u64::from(by) * u64::from(tiles_x) + u64::from(bx);
-                    let lo = at + off + (t << layout.block_log2);
+                    let lo = at + tile_start(layout, u.level, off, bx, by, u.slab)?;
                     Some((lo, lo + (1u64 << layout.block_log2)))
                 }
-                Some(_) => None,
+                _ => None,
             }
         }
         Part::Tail(t) => {
@@ -272,20 +328,24 @@ pub struct LevelGeom {
     /// The level's size in the layout's elements (texels, or 4x4 compressed blocks): `imageGranularity` counts in these.
     pub width: u32,
     pub height: u32,
+    /// The level's depth in slices: 1 for a 2D image's level, the volume's depth for a 3D image's one level (`Thick::depth`).
+    pub depth: u32,
 }
 
 impl LevelGeom {
     pub fn of(layout: &NativeLayout) -> Vec<LevelGeom> {
-        layout.mips.iter().map(|m| LevelGeom { texel_w: m.texel_w, texel_h: m.texel_h, width: m.width, height: m.height }).collect()
+        let depth = layout.thick.as_ref().map_or(1, |t| t.depth);
+        layout.mips.iter().map(|m| LevelGeom { texel_w: m.texel_w, texel_h: m.texel_h, width: m.width, height: m.height, depth }).collect()
     }
 }
 
 /// Where a bind of a unit goes in the image (`VkSparseImageMemoryBind`: subresource, offset and extent in texels) and how much memory it needs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Place {
-    /// Image blocks of `array_layer`, `mip_level`: `offset` and `extent` in texels (an edge block's extent ends at the level's edge), `bytes` of memory
-    /// (a multiple of the sparse block size, `VkMemoryRequirements::alignment`: "the sparse block size in bytes for sparse buffers and fully-resident images").
-    Blocks { mip_level: u32, array_layer: u32, offset: [u32; 2], extent: [u32; 2], bytes: u64 },
+    /// Image blocks of `array_layer`, `mip_level`: `offset` and `extent` in texels, x y z (an edge block's extent ends at the level's edge; z is 0 and 1
+    /// for a 2D image), `bytes` of memory (a multiple of the sparse block size, `VkMemoryRequirements::alignment`: "the sparse block size in bytes for
+    /// sparse buffers and fully-resident images").
+    Blocks { mip_level: u32, array_layer: u32, offset: [u32; 3], extent: [u32; 3], bytes: u64 },
     /// The mip tail (`VkSparseImageOpaqueMemoryBind`): `resource_offset` (`FormatSparse::tail_offset_of`) and `bytes` (`imageMipTailSize`).
     Opaque { resource_offset: u64, bytes: u64 },
 }
@@ -298,21 +358,24 @@ pub fn place_of(part: Part, fs: &FormatSparse, geom: &[LevelGeom], block_bytes: 
         Part::Tail(t) => Some(Place::Opaque { resource_offset: fs.tail_offset_of(t.layer)?, bytes: fs.tail_size }),
         Part::Unit(u) => {
             let g = geom.get(u.level as usize)?;
-            let (gx, gy) = (fs.granularity[0].max(1), fs.granularity[1].max(1));
+            let (gx, gy, gz) = (fs.granularity[0].max(1), fs.granularity[1].max(1), fs.granularity[2].max(1));
             match u.block {
                 Some((bx, by)) if block_mode => {
-                    let (ox, oy) = (bx.checked_mul(gx)?.checked_mul(tex)?, by.checked_mul(gy)?.checked_mul(tex)?);
-                    if ox >= g.texel_w || oy >= g.texel_h {
+                    // The block's corner and size in texels (`imageGranularity` counts elements; only x and y are 4x4 blocks of a compressed layout).
+                    let (ox, oy, oz) = (bx.checked_mul(gx)?.checked_mul(tex)?, by.checked_mul(gy)?.checked_mul(tex)?, u.slab.checked_mul(gz)?);
+                    if ox >= g.texel_w || oy >= g.texel_h || oz >= g.depth.max(1) {
                         return None;
                     }
-                    let (ex, ey) = ((gx * tex).min(g.texel_w - ox), (gy * tex).min(g.texel_h - oy));
-                    Some(Place::Blocks { mip_level: u.level, array_layer: u.layer, offset: [ox, oy], extent: [ex, ey], bytes: block_bytes })
+                    let (ex, ey, ez) = ((gx * tex).min(g.texel_w - ox), (gy * tex).min(g.texel_h - oy), gz.min(g.depth.max(1) - oz));
+                    Some(Place::Blocks { mip_level: u.level, array_layer: u.layer, offset: [ox, oy, oz], extent: [ex, ey, ez], bytes: block_bytes })
                 }
                 Some(_) => None,
-                None => {
-                    let n = u64::from(g.width.div_ceil(gx)) * u64::from(g.height.div_ceil(gy));
-                    Some(Place::Blocks { mip_level: u.level, array_layer: u.layer, offset: [0, 0], extent: [g.texel_w, g.texel_h], bytes: n * block_bytes })
+                // A whole level (of a volume: every z slice of it) is every device block that covers it.
+                None if u.slab == 0 => {
+                    let n = u64::from(g.width.div_ceil(gx)) * u64::from(g.height.div_ceil(gy)) * u64::from(g.depth.max(1).div_ceil(gz));
+                    Some(Place::Blocks { mip_level: u.level, array_layer: u.layer, offset: [0, 0, 0], extent: [g.texel_w, g.texel_h, g.depth.max(1)], bytes: n * block_bytes })
                 }
+                None => None,
             }
         }
     }
@@ -529,12 +592,15 @@ mod tests {
     }
 
     #[test]
-    fn a_volume_layout_forms_no_unit() {
-        let l = NativeLayout::for_game_3d(&SurfaceDesc { sw_mode: 9, format: 4, width: 32, height: 32, levels: 1, slices: 16, linear_pitch: None });
-        if let Ok(l) = l {
-            let f = fs([32, 32], NONE, 1, 0, 0);
-            assert_eq!(units_of(&l, BASE, 1, 1, &[], &f), Err("prt_bind_granularity"));
-        }
+    fn a_volume_layout_forms_units_over_its_whole_volume() {
+        // 32x32x16 of 4-byte elements is one 64 KiB block: one unit, the whole volume (the full set is in `tests::sparse_volume`).
+        let l = NativeLayout::for_game_3d(&SurfaceDesc { sw_mode: 9, format: 56, width: 32, height: 32, levels: 1, slices: 16, linear_pitch: None }).unwrap();
+        assert!(forms_units(&l) && level_range(&l, 0) == Some((0, l.slice_size)) && level_range(&l, 1).is_none());
+        let f = FormatSparse { granularity: [32, 32, 16], flags: NONE, first_tail_lod: 1, tail_size: 0, tail_offset: 0, tail_stride: 0 };
+        assert_eq!(units_of(&l, BASE, 1, 1, &[], &f), Ok(vec![(Part::Unit(Unit { layer: 0, level: 0, block: None, slab: 0 }), Residency::Resident)]));
+        // A 2D layout's level range is its own.
+        let l2 = layout(9, BC3, 128, 128, 8, 4);
+        assert_eq!(level_range(&l2, 3), l2.level_bytes(3));
     }
 
     #[test]
@@ -543,29 +609,29 @@ mod tests {
         let g = LevelGeom::of(&l);
         let bb = 0x1_0000;
         // Level 0, block (2, 1): offset in texels (compressed blocks of 4), a whole block.
-        let p = place_of(Part::Unit(Unit { layer: 5, level: 0, block: Some((2, 1)) }), &f, &g, bb, true, true).unwrap();
-        assert_eq!(p, Place::Blocks { mip_level: 0, array_layer: 5, offset: [512, 256], extent: [256, 256], bytes: bb });
+        let p = place_of(Part::Unit(Unit { layer: 5, level: 0, block: Some((2, 1)), slab: 0 }), &f, &g, bb, true, true).unwrap();
+        assert_eq!(p, Place::Blocks { mip_level: 0, array_layer: 5, offset: [512, 256, 0], extent: [256, 256, 1], bytes: bb });
         // Level 1 (128x128 blocks wide... 512 texels): the whole level is 4 blocks of memory.
-        let p = place_of(Part::Unit(Unit { layer: 0, level: 1, block: None }), &f, &g, bb, true, true).unwrap();
-        assert_eq!(p, Place::Blocks { mip_level: 1, array_layer: 0, offset: [0, 0], extent: [512, 512], bytes: 4 * bb });
+        let p = place_of(Part::Unit(Unit { layer: 0, level: 1, block: None, slab: 0 }), &f, &g, bb, true, true).unwrap();
+        assert_eq!(p, Place::Blocks { mip_level: 1, array_layer: 0, offset: [0, 0, 0], extent: [512, 512, 1], bytes: 4 * bb });
         // Level 2: 256 texels = 64 blocks: one block of memory, though the level is exactly one block.
-        let p = place_of(Part::Unit(Unit { layer: 0, level: 2, block: None }), &f, &g, bb, true, true).unwrap();
-        assert_eq!(p, Place::Blocks { mip_level: 2, array_layer: 0, offset: [0, 0], extent: [256, 256], bytes: bb });
+        let p = place_of(Part::Unit(Unit { layer: 0, level: 2, block: None, slab: 0 }), &f, &g, bb, true, true).unwrap();
+        assert_eq!(p, Place::Blocks { mip_level: 2, array_layer: 0, offset: [0, 0, 0], extent: [256, 256, 1], bytes: bb });
         // The tail of layer 7: at the offset plus seven strides, size from the format.
         assert_eq!(place_of(Part::Tail(Tail { layer: 7 }), &f, &g, bb, true, true), Some(Place::Opaque { resource_offset: 0x100_0000 + 7 * 0x1_0000, bytes: 0x1_0000 }));
         // A block past the level, a block without block mode, and a level past the chain are none.
-        assert_eq!(place_of(Part::Unit(Unit { layer: 0, level: 2, block: Some((1, 0)) }), &f, &g, bb, true, true), None);
-        assert_eq!(place_of(Part::Unit(Unit { layer: 0, level: 0, block: Some((0, 0)) }), &f, &g, bb, true, false), None);
-        assert_eq!(place_of(Part::Unit(Unit { layer: 0, level: 99, block: None }), &f, &g, bb, true, true), None);
+        assert_eq!(place_of(Part::Unit(Unit { layer: 0, level: 2, block: Some((1, 0)), slab: 0 }), &f, &g, bb, true, true), None);
+        assert_eq!(place_of(Part::Unit(Unit { layer: 0, level: 0, block: Some((0, 0)), slab: 0 }), &f, &g, bb, true, false), None);
+        assert_eq!(place_of(Part::Unit(Unit { layer: 0, level: 99, block: None, slab: 0 }), &f, &g, bb, true, true), None);
     }
 
     #[test]
     fn an_edge_block_ends_at_the_level_edge() {
         // 192x192 BC3 level 0 is 48x48 blocks; the device blocks of 32x32 blocks cut the right and bottom blocks at the edge.
         let f = fs([32, 32], NONE, 1, 0x1_0000, 0x1_0000);
-        let g = [LevelGeom { texel_w: 192, texel_h: 192, width: 48, height: 48 }];
-        let p = place_of(Part::Unit(Unit { layer: 0, level: 0, block: Some((1, 1)) }), &f, &g, 0x1_0000, true, true).unwrap();
-        assert_eq!(p, Place::Blocks { mip_level: 0, array_layer: 0, offset: [128, 128], extent: [64, 64], bytes: 0x1_0000 });
+        let g = [LevelGeom { texel_w: 192, texel_h: 192, width: 48, height: 48, depth: 1 }];
+        let p = place_of(Part::Unit(Unit { layer: 0, level: 0, block: Some((1, 1)), slab: 0 }), &f, &g, 0x1_0000, true, true).unwrap();
+        assert_eq!(p, Place::Blocks { mip_level: 0, array_layer: 0, offset: [128, 128, 0], extent: [64, 64, 1], bytes: 0x1_0000 });
     }
 
     #[test]

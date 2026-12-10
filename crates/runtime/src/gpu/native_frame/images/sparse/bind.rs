@@ -14,6 +14,9 @@
 //!   of the sparse block size in bytes".
 //! - "If memory is VK_NULL_HANDLE, the sparse image blocks are unbound" (the range for an opaque bind): an unbind is a bind with no memory.
 //!
+//! - 3D images (piece prtb8vol): `imageGranularity.depth` is the block's depth, so a whole-level unit of a volume is cut into one bind per block over x, y and every z
+//!   (`VkSparseImageMemoryBind::offset.z` a multiple of the block depth, `extent.depth` the block's or reaching the last slice), and a block unit of it is one block at its z block.
+//!
 //! One `apply` is one change set of one image; every change set of a game submission joins one `vkQueueBindSparse` batch in the spine.
 //!
 //! Scope: an image of one aspect (a colour format or a depth-only format). An image with several aspects (depth and stencil) keeps a bind list per aspect
@@ -91,19 +94,23 @@ impl ImageGeom {
                 if layer >= self.array_layers || level >= self.mip_levels || level >= self.fs.first_tail_lod {
                     return bad;
                 }
-                // The block's size in texels: `imageGranularity` counts elements.
+                // The block's size in texels: `imageGranularity` counts elements (x and y are 4x4 blocks of a compressed layout, z is slices).
                 let tex = if self.compressed { 4 } else { 1 };
-                let (bw, bh) = (g[0].saturating_mul(tex), g[1].saturating_mul(tex));
+                let (bw, bh, bd) = (g[0].saturating_mul(tex), g[1].saturating_mul(tex), g[2]);
                 let mut regions = Vec::new();
-                let (mut y, mut x);
-                y = 0;
-                while y < extent[1] {
-                    x = 0;
-                    while x < extent[0] {
-                        regions.push(([offset[0] + x, offset[1] + y, 0], [bw.min(extent[0] - x), bh.min(extent[1] - y), 1]));
-                        x += bw;
+                // z, then y, then x: for a 2D image (`extent[2]` 1, `imageGranularity.depth` 1) one z step, the order it always had.
+                let mut z = 0;
+                while z < extent[2] {
+                    let mut y = 0;
+                    while y < extent[1] {
+                        let mut x = 0;
+                        while x < extent[0] {
+                            regions.push(([offset[0] + x, offset[1] + y, offset[2] + z], [bw.min(extent[0] - x), bh.min(extent[1] - y), bd.min(extent[2] - z)]));
+                            x += bw;
+                        }
+                        y += bh;
                     }
-                    y += bh;
+                    z += bd;
                 }
                 Ok(Shape::Blocks { level, layer, regions })
             }
@@ -424,7 +431,7 @@ mod tests {
 
     /// The levels of an image of `extent` texels (uncompressed elements: one per texel).
     fn levels_of(extent: [u32; 2], mips: u32) -> Vec<LevelGeom> {
-        (0..mips).map(|l| { let (w, h) = ((extent[0] >> l).max(1), (extent[1] >> l).max(1)); LevelGeom { texel_w: w, texel_h: h, width: w, height: h } }).collect()
+        (0..mips).map(|l| { let (w, h) = ((extent[0] >> l).max(1), (extent[1] >> l).max(1)); LevelGeom { texel_w: w, texel_h: h, width: w, height: h, depth: 1 } }).collect()
     }
 
     /// 256x256 texel blocks of 64 KiB, 1024x1024, 11 levels, the tail from level 3 (128 texels), per-layer tails.
@@ -453,7 +460,7 @@ mod tests {
         vk::Image::from_raw(IMG)
     }
     fn unit(layer: u32, level: u32, block: Option<(u32, u32)>) -> Part {
-        Part::Unit(Unit { layer, level, block })
+        Part::Unit(Unit { layer, level, block, slab: 0 })
     }
 
     #[test]

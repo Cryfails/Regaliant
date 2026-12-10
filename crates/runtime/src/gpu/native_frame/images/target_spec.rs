@@ -3,6 +3,8 @@ use super::*;
 #[path = "depthproof.rs"]
 pub(in crate::gpu::native_frame::images) mod depthproof;
 pub use depthproof::{DEPTH_BASE_UNPROVEN, DEPTH_RANGES_OVERLAP};
+#[path = "colorproof.rs"]
+mod colorproof;
 
 pub(super) fn ctx_reg(regs: &Regs, addr: u32) -> u32 {
     regs.ctx.get(((addr - 0x28000) / 4) as usize).copied().unwrap_or(0)
@@ -119,7 +121,10 @@ pub fn color_target_spec(regs: &Regs, slot: u32) -> Result<TargetSpec, &'static 
     }
     // The image must hold every slice any slot on this base views.
     let layers = (0..8).filter_map(one).filter(|o| o.0 == base).map(|o| (o.3 + 1).max(o.4)).max().unwrap_or(1).max(last + 1).max(a3_layers);
-    Ok(TargetSpec { base, format, width: ((a2 >> 14) & 0x3FFF) + 1, height: (a2 & 0x3FFF) + 1, layers, slice: first, slice_count: last - first + 1, sw_mode: (a3 >> 14) & 0x1F, compressed: info & (1 << 28) != 0, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0 })
+    let spec = TargetSpec { base, format, width: ((a2 >> 14) & 0x3FFF) + 1, height: (a2 & 0x3FFF) + 1, layers, slice: first, slice_count: last - first + 1, sw_mode: (a3 >> 14) & 0x1F, compressed: info & (1 << 28) != 0, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0 };
+    // The colour plane's base and the slot's planes (colour, CMASK, FMASK, DCC) are proven as the depth target's are (`colorproof.rs`).
+    colorproof::proven(regs, slot, &spec)?;
+    Ok(spec)
 }
 
 /// The depth (and stencil) target from DB_*: D16, D32, or D32 with the stencil plane.

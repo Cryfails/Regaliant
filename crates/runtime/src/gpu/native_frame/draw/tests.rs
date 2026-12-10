@@ -1534,22 +1534,32 @@ fn a_texture_that_is_the_draws_own_target_refuses() {
 }
 
 /// `regs_with(base)` with a D32 depth target at DEPTH_BASE (3840x2160) tested with ZFUNC 3 and DB_DEPTH_CONTROL `dctl`;
-/// `stencil` binds the stencil aspect too, with a write mask and a stencil operation (so a set bit 0 of `dctl` writes it).
+/// `stencil` binds the stencil aspect too, with a write mask and a stencil operation (so a set bit 0 of `dctl` writes it). The stencil
+/// plane's base is where the game lays it, right after the depth plane (`stencil_base_after`).
 const DEPTH_BASE: u64 = 0x1102590000;
+/// The bytes of the game's 3840x2160 D32 plane and of its stencil plane in 64 KiB Z_X (the sizes `depth_planes_are_laid_end_to_end_as_the_game_lays_them` proves
+/// against the layout): the planes of the game's target are laid end to end, depth, then stencil, then HTILE.
+const DEPTH_PLANE_BYTES: u64 = 0x1fe_0000;
+const STENCIL_PLANE_BYTES: u64 = 0x87_0000;
+/// The base of the stencil plane of a 3840x2160 target whose depth plane is at `depth`: its first byte after the depth plane.
+fn stencil_base_after(depth: u64) -> u64 {
+    depth + DEPTH_PLANE_BYTES
+}
 fn regs_with_depth(color: u64, dctl: u32, stencil: bool) -> Regs {
     let mut r = regs_with(color);
+    let sbase = stencil_base_after(DEPTH_BASE);
     set(&mut r, 0x28040, 3);
     set(&mut r, 0x28044, stencil as u32);
     set(&mut r, 0x2801C, ((2160 - 1) << 16) | (3840 - 1));
     set(&mut r, 0x28048, (DEPTH_BASE >> 8) as u32);
     set(&mut r, 0x28068, (DEPTH_BASE >> 40) as u32);
-    set(&mut r, 0x2804C, (0x1102790000u64 >> 8) as u32);
-    set(&mut r, 0x2806C, (0x1102790000u64 >> 40) as u32);
+    set(&mut r, 0x2804C, (sbase >> 8) as u32);
+    set(&mut r, 0x2806C, (sbase >> 40) as u32);
     // The write bases are the read bases (DB_Z_WRITE_BASE, DB_STENCIL_WRITE_BASE and their HI words; `targets::decode`).
     set(&mut r, 0x28050, (DEPTH_BASE >> 8) as u32);
     set(&mut r, 0x28070, (DEPTH_BASE >> 40) as u32);
-    set(&mut r, 0x28054, (0x1102790000u64 >> 8) as u32);
-    set(&mut r, 0x28074, (0x1102790000u64 >> 40) as u32);
+    set(&mut r, 0x28054, (sbase >> 8) as u32);
+    set(&mut r, 0x28074, (sbase >> 40) as u32);
     set(&mut r, 0x28430, 0x00FF_00FF);
     set(&mut r, 0x28434, 0x00FF_00FF);
     set(&mut r, 0x2842C, 0x11);
@@ -3196,9 +3206,11 @@ fn the_frame_start_clears_what_was_overwritten_and_named() {
     assert_eq!(r.auto(&regs), Verdict::Skip(refusal::TARGET_READ));
 }
 
-/// D32 at 0x1102590000 (with the stencil plane bound when `stencil`), 3840x2160, over the colour draw of `regs_with`.
+/// D32 at `base` (with the stencil plane bound when `stencil`, at the base after the depth plane, read and write bases alike), 3840x2160,
+/// over the colour draw of `regs_with`.
 fn depth_regs(base: u64, stencil: bool) -> Regs {
     let mut r = regs_with(0x10d0980000);
+    let sbase = stencil_base_after(base);
     set(&mut r, 0x28040, 3);
     set(&mut r, 0x28044, stencil as u32);
     set(&mut r, 0x2801C, ((2160 - 1) << 16) | (3840 - 1));
@@ -3206,7 +3218,48 @@ fn depth_regs(base: u64, stencil: bool) -> Regs {
     set(&mut r, 0x28068, (base >> 40) as u32);
     set(&mut r, 0x28050, (base >> 8) as u32);
     set(&mut r, 0x28070, (base >> 40) as u32);
+    if stencil {
+        set(&mut r, 0x2804C, (sbase >> 8) as u32);
+        set(&mut r, 0x2806C, (sbase >> 40) as u32);
+        set(&mut r, 0x28054, (sbase >> 8) as u32);
+        set(&mut r, 0x28074, (sbase >> 40) as u32);
+    }
     r
+}
+
+/// The two rigs lay their planes as the game lays its 3840x2160 target (the game's own words: DB_Z_INFO 0xA0000183, DB_STENCIL_INFO
+/// 0x20000181, both planes in 64 KiB Z_X, HTILE pipe aligned), end to end: put the game's swizzle modes and an HTILE right after the
+/// stencil plane on a rig and the depth target's own rules (`depth_target_spec`: bases on their blocks, the three ranges disjoint)
+/// accept it, with the sizes the constants name. The rigs themselves bind the planes linear (DB_Z_INFO 3), where only the bases are asked.
+#[test]
+fn the_depth_rigs_lay_their_planes_end_to_end_as_the_game_lays_them() {
+    use crate::gpu::native_frame::images::{depth_target_spec, stencil_bytes, target_bytes};
+    for (rig, depth) in [(regs_with_depth(0x10d0980000, 1, true), DEPTH_BASE), (depth_regs(0x1102590000, true), 0x1102590000)] {
+        // As the rig is: bases only (linear planes have no proven extent), accepted.
+        assert!(depth_target_spec(&rig).is_ok());
+        let sbase = stencil_base_after(depth);
+        let htile = sbase + STENCIL_PLANE_BYTES;
+        let mut game = rig.clone();
+        set(&mut game, 0x28040, 0xA000_0183);
+        set(&mut game, 0x28044, 0x2000_0181);
+        set(&mut game, 0x28014, (htile >> 8) as u32);
+        set(&mut game, 0x28078, (htile >> 40) as u32);
+        set(&mut game, 0x28ABC, 1 << 18);
+        let t = depth_target_spec(&game).expect("the rig's planes, in the game's modes, are laid end to end");
+        assert_eq!((t.base, t.stencil_base), (depth, sbase));
+        assert_eq!(target_bytes(&t, true).unwrap().len, DEPTH_PLANE_BYTES);
+        assert_eq!(stencil_bytes(&t, 0x181, t.stencil_base).unwrap().len, STENCIL_PLANE_BYTES);
+        // One 64 KiB block of the depth plane over the stencil plane, and the rig's old 2 MiB gap, are overlaps the rules refuse.
+        for gap in [DEPTH_PLANE_BYTES - 0x1_0000, 0x20_0000] {
+            let mut bad = game.clone();
+            let moved = depth + gap;
+            set(&mut bad, 0x2804C, (moved >> 8) as u32);
+            set(&mut bad, 0x2806C, (moved >> 40) as u32);
+            assert_eq!(depth_target_spec(&bad).unwrap_err(), "depth_ranges_overlap", "stencil {gap:#x} after the depth plane");
+        }
+    }
+    // The rig without a stencil plane has no stencil words to be wrong: its stencil bases are not asked.
+    assert!(depth_target_spec(&depth_regs(0x1102590000, false)).is_ok());
 }
 
 /// DB_DEPTH_CONTROL: depth test and write (bits 1 and 2) with compare `zfunc` (bits 4 to 6).

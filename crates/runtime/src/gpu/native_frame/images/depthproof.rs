@@ -38,7 +38,7 @@ pub(in crate::gpu::native_frame::images) fn block_bytes(sw_mode: u32) -> Option<
 }
 
 /// A plane base is no address when it is zero or off its swizzle block.
-fn base_ok(base: u64, sw_mode: u32) -> bool {
+pub(in crate::gpu::native_frame::images) fn base_ok(base: u64, sw_mode: u32) -> bool {
     base != 0 && block_bytes(sw_mode).is_none_or(|block| base % block == 0)
 }
 

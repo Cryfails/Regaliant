@@ -14,6 +14,7 @@ mod formats;
 mod refill;
 mod fills;
 mod views;
+mod devmsaa;
 mod samplercap;
 mod rewrite_order;
 

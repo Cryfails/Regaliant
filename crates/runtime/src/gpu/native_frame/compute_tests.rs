@@ -1142,9 +1142,14 @@ mod seam_consumer {
         samplers: Vec<[u32; 4]>,
         /// The T#s a command that was not recorded would have stored through.
         unrun_stores: Vec<[u32; 8]>,
+        /// The buffers the dispatch told the store it bound by an arena run (`ImageStore::note_arena_runs`).
+        arena_runs: u32,
     }
 
     impl ImageStore for Imgs {
+        fn note_arena_runs(&mut self, n: u32) {
+            self.arena_runs += n;
+        }
         fn texture(&mut self, _io: &mut Io<'_>, t: &[u32; 8], write: bool) -> Result<Surface, &'static str> {
             self.textures.push((*t, write));
             Ok(Surface {
@@ -2404,9 +2409,12 @@ mod seam_consumer {
         t.ring = 0xA000_0000;
         assert_eq!(t.dispatch(&direct_packet([1, 1, 1], 0), p, &r), Verdict::Done, "{:?}", t.holes.0);
         assert_eq!(t.gpu.lock().pushes.last().map(|x| x.1), Some(0xA000_0000));
+        // (Counted once: the census row `buffer_unbounded_arena_run`.)
+        assert_eq!(t.images.arena_runs, 1);
         let mut t = mk();
         t.ring = 0;
         assert_eq!(t.dispatch(&direct_packet([1, 1, 1], 0), p, &r), Verdict::Skip(crate::gpu::native_frame::draw::refusal::BUFFER_UNBOUNDED_GLOBAL));
+        assert_eq!(t.images.arena_runs, 0);
     }
 
     /// A buffer V# whose OOB_SELECT checks no offset (1, 2: RDNA 2 ISA, Table 35) is read by address in the bindless form: the dispatch
@@ -2433,15 +2441,18 @@ mod seam_consumer {
             t.ring = ring;
             let verdict = t.dispatch(&direct_packet([1, 1, 1], 0), p, &r);
             let pushed = t.gpu.lock().pushes.last().map(|x| x.1);
-            (verdict, pushed)
+            // (The buffers counted as bound by an arena run: the census row `buffer_unbounded_arena_run`.)
+            (verdict, pushed, t.images.arena_runs)
         };
         for oob in [1, 2] {
-            assert_eq!(run(oob, 0xA000_0000), (Verdict::Done, Some(0xA000_0000)), "oob {oob}");
-            assert_eq!(run(oob, 0).0, Verdict::Skip(crate::gpu::native_frame::draw::refusal::BUFFER_UNBOUNDED), "oob {oob}");
+            assert_eq!(run(oob, 0xA000_0000), (Verdict::Done, Some(0xA000_0000), 1), "oob {oob}");
+            let refused = run(oob, 0);
+            assert_eq!((refused.0, refused.2), (Verdict::Skip(crate::gpu::native_frame::draw::refusal::BUFFER_UNBOUNDED), 0), "oob {oob}");
         }
-        // The V# that checks the offset: its 16 bytes are the range, with or without the ring.
+        // The V# that checks the offset: its 16 bytes are the range, with or without the ring, and nothing is counted.
         for ring in [0xA000_0000, 0] {
-            assert_eq!(run(3, ring).0, Verdict::Done, "ring {ring:#x}");
+            let (v, _, n) = run(3, ring);
+            assert_eq!((v, n), (Verdict::Done, 0), "ring {ring:#x}");
         }
     }
 

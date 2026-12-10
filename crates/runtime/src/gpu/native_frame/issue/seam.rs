@@ -1629,6 +1629,12 @@ pub trait ImageStore {
     fn note_float_module(&mut self, handle: u64) {
         let _ = handle;
     }
+    /// A draw or dispatch bound `n` buffers by the arena run behind their base (a V# that checks no offset, `Vsharp::unchecked`, RDNA2 ISA
+    /// Table 35 OOB_SELECT 1 and 2, or a pointer whose extent no proof gives): the stage's refusal ring names every lane that leaves the run. The
+    /// census tool counts them (`buffer_unbounded_arena_run`). Nothing by default and unless the census tool asked.
+    fn note_arena_runs(&mut self, n: u32) {
+        let _ = n;
+    }
     /// A draw that would have written the surface at `base` was refused or skipped: nothing of it was recorded, so
     /// a later read of the surface is of contents the frame's writer did not produce (named `read_before_write`).
     fn refused_write(&mut self, base: u64) {

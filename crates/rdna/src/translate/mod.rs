@@ -480,6 +480,37 @@ pub struct PsInput {
     pub default: Option<u8>,
 }
 
+/// The refusal of a pixel stage with a cylindrically wrapped interpolant (SPI_PS_INPUT_CNTL.CYL_WRAP) on a device that does not offer
+/// per-vertex values (VK_KHR_fragment_shader_barycentric `fragmentShaderBarycentric`).
+pub const CYL_WRAP_UNOFFERED: &str = "cyl_wrap_unoffered";
+
+/// The pixel stage's input words that change what the translation builds (SPI_BARYC_CNTL and SPI_PS_INPUT_CNTL fields), set by the
+/// runtime from the draw's registers and only where they differ from the default form. Part of the spec's words and hash only when
+/// not the default, so a stage whose words are the defaults keeps its key.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct PsWords {
+    /// SPI_BARYC_CNTL.POS_FLOAT_ULC 1 (Mesa `si_shader_ps`: `S_0286E0_POS_FLOAT_ULC(pixel_center_integer)`): the position VGPRs
+    /// (POS_X_FLOAT, POS_Y_FLOAT) hold the upper-left corner of the pixel, `FragCoord.xy - 0.5` (GLSL `pixel_center_integer`),
+    /// not its center. 0 (the default): the center, Vulkan's `FragCoord` itself.
+    pub pos_ulc: bool,
+    /// SPI_PS_INPUT_CNTL_n.CYL_WRAP (PAL "Cylindrical wrap control", 4 bits), one entry per interpolant (`Spec::ps_inputs`), or empty
+    /// when no interpolant wraps. Bit `c` wraps channel `c`: the interpolation goes the shorter way round [0, 1] between the
+    /// vertices' values (`mem::cyl_wrap_vertex`), which needs the per-vertex values (`Spec::barycentric`).
+    pub cyl_wrap: Vec<u8>,
+}
+
+impl PsWords {
+    /// The words of the default form (position at the pixel center, no wrapped channel).
+    pub fn is_default(&self) -> bool {
+        !self.pos_ulc && self.cyl_wrap.iter().all(|&m| m == 0)
+    }
+
+    /// CYL_WRAP of interpolant `attr` (0: none).
+    pub fn wrap_of(&self, attr: u32) -> u8 {
+        self.cyl_wrap.get(attr as usize).copied().unwrap_or(0)
+    }
+}
+
 impl PsInput {
     /// `default` of an input taken from the vertex output when the draw's vertex stage writes its semantic and from the
     /// constant `default - BY_PRESENCE` when it does not.
@@ -892,6 +923,9 @@ pub struct Spec {
     /// the same module whatever it holds. None: no allocation (the old core's translations, tests): the relative index wraps at 256 as
     /// it always did. Part of the spec's words and hash only when set.
     pub vgprs: Option<crate::vgprs::Allocation>,
+    /// The pixel stage's input words (`PsWords`): the position corner and the wrapped interpolant channels. Part of the spec's words and
+    /// hash only when not the default.
+    pub ps_words: PsWords,
 }
 
 /// The guest page table of GPU-resolved chains (`Spec::gpu_loads`,
@@ -1077,6 +1111,10 @@ impl std::hash::Hash for Spec {
         if let Some(a) = self.vgprs {
             0x5647_5052u32.hash(state);
             a.hash(state);
+        }
+        if !self.ps_words.is_default() {
+            0x5053_5744u32.hash(state);
+            self.ps_words.hash(state);
         }
         if let Some((t, tag)) = self.outlier {
             0x4F55_544Cu32.hash(state);
@@ -3716,6 +3754,14 @@ fn per_vertex_locations(code: &[Inst], spec: &Spec) -> BTreeSet<u32> {
         }
     }
     out.extend(kinds.into_iter().filter(|(_, (f, s))| *f && *s).map(|(l, _)| l));
+    // A wrapped channel (`PsWords::cyl_wrap`) is interpolated from the per-vertex values.
+    for i in code.iter().filter(|i| i.enc == Enc::Vintrp) {
+        if let Some((loc, false)) = attr_location(spec, i.intrp_attr()) {
+            if spec.ps_words.wrap_of(i.intrp_attr()) != 0 {
+                out.insert(loc);
+            }
+        }
+    }
     out
 }
 
@@ -3922,6 +3968,11 @@ pub fn translate_for_subgroup(code: &[Inst], plan: &Plan, spec: &Spec, subgroup_
         sg_waves_refusal(spec, code, structured)
     };
     let sg_waves = sg_waves_asked && sg_waves_why.is_none();
+    // A wrapped interpolant channel (`PsWords::cyl_wrap`) is interpolated from the per-vertex values, which the device offers with
+    // VK_KHR_fragment_shader_barycentric only (`Spec::barycentric`): a spec that asks for one without it is refused by name.
+    if spec.stage == Stage::Fragment && !spec.barycentric && !spec.ps_words.is_default() && spec.ps_words.cyl_wrap.iter().any(|&m| m != 0) {
+        return Err(CYL_WRAP_UNOFFERED.to_string());
+    }
     let pv_locs = if (spec.barycentric || spec.bary_gs) && spec.stage == Stage::Fragment { per_vertex_locations(code, spec) } else { BTreeSet::new() };
     let bary_io = if spec.bary_gs && !spec.barycentric && !pv_locs.is_empty() { bary_gs_io(code, spec, &pv_locs) } else { None };
     // (Too few free locations for the geometry shader: vertex 0's values.)
@@ -6121,6 +6172,7 @@ impl Spec {
             vertex_input_limit,
             float_mode,
             vgprs,
+            ps_words,
         } = self;
         let flags = [
             *wave64,
@@ -6236,6 +6288,10 @@ impl Spec {
         }
         if let Some(a) = vgprs {
             w.push(format!("g{}.{}", a.small, a.large));
+        }
+        if !ps_words.is_default() {
+            let cyl = if ps_words.cyl_wrap.iter().all(|&m| m == 0) { "-".to_string() } else { ps_words.cyl_wrap.iter().map(|m| format!("{m:x}")).collect() };
+            w.push(format!("p{}.{cyl}", ps_words.pos_ulc as u8));
         }
         w.join(" ")
     }
@@ -6405,6 +6461,23 @@ impl Spec {
             vgprs = Some(crate::vgprs::Allocation { small: small.parse().ok()?, large: large.parse().ok()? });
             rest = t.next();
         }
+        let mut ps_words = PsWords::default();
+        if let Some(w) = rest.and_then(|w| w.strip_prefix('p')) {
+            let (ulc, cyl) = w.split_once('.')?;
+            ps_words.pos_ulc = match ulc {
+                "0" => false,
+                "1" => true,
+                _ => return None,
+            };
+            if cyl != "-" {
+                ps_words.cyl_wrap = cyl.chars().map(|c| c.to_digit(16).map(|d| d as u8)).collect::<Option<Vec<u8>>>()?;
+            }
+            // Only a form that is not the default has words of its own.
+            if ps_words.is_default() {
+                return None;
+            }
+            rest = t.next();
+        }
         if rest.is_some() {
             return None;
         }
@@ -6468,6 +6541,7 @@ impl Spec {
             vertex_input_limit,
             float_mode,
             vgprs,
+            ps_words,
         })
     }
 }
@@ -7104,6 +7178,7 @@ mod tests {
             vertex_input_limit: None,
             float_mode: None,
             vgprs: None,
+            ps_words: PsWords::default(),
         }
     }
 
@@ -8299,6 +8374,112 @@ mod tests {
                 std::fs::write(dir.join(name), w.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).expect("written");
             }
         }
+    }
+
+    fn count_ops(spirv: &[u32], op: spirv::Op) -> usize {
+        let mut loader = rspirv::dr::Loader::new();
+        rspirv::binary::parse_words(spirv, &mut loader).unwrap();
+        loader.module().functions.iter().flat_map(|f| f.blocks.iter()).flat_map(|b| b.instructions.iter()).filter(|i| i.class.opcode == op).count()
+    }
+
+    /// The pixel stage's input words (`Spec::ps_words`) are words and hash of their own only when not the default, and read back.
+    #[test]
+    fn ps_words_are_part_of_the_words_and_hash_only_when_set() {
+        use std::hash::{Hash, Hasher};
+        let hash = |s: &Spec| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            s.hash(&mut h);
+            h.finish()
+        };
+        let plain = ps_spec(&[(0, false), (1, true), (2, false)]);
+        assert!(plain.ps_words.is_default() && !plain.to_words().split_whitespace().any(|w| w.starts_with('p')));
+        for words in [
+            PsWords { pos_ulc: true, cyl_wrap: Vec::new() },
+            PsWords { pos_ulc: false, cyl_wrap: vec![0xF, 0, 5] },
+            PsWords { pos_ulc: true, cyl_wrap: vec![3, 0, 0] },
+        ] {
+            let mut s = plain.clone();
+            s.ps_words = words.clone();
+            let w = s.to_words();
+            assert_eq!(Spec::from_words(&w).as_ref(), Some(&s), "{w}");
+            assert_ne!(w, plain.to_words());
+            assert_ne!(hash(&s), hash(&plain), "{words:?}");
+        }
+        // No wrapped channel and no corner: the words and the hash it always had.
+        let mut zeros = plain.clone();
+        zeros.ps_words.cyl_wrap = vec![0, 0, 0];
+        assert!(zeros.ps_words.is_default());
+        assert_eq!(zeros.to_words(), plain.to_words());
+        assert_eq!(hash(&zeros), hash(&plain));
+        assert_eq!(Spec::from_words(&format!("{} p0.-", plain.to_words())), None);
+    }
+
+    /// POS_FLOAT_ULC 1 (`PsWords::pos_ulc`): POS_X_FLOAT and POS_Y_FLOAT (SPI_PS_INPUT_ADDR bits 8 and 9) are FragCoord minus a half
+    /// (one subtract each), the depth (bit 10) and every other input are not; 0 is the module the translation always built.
+    #[test]
+    fn pos_float_ulc_puts_the_upper_left_corner_in_the_position_vgprs() {
+        // v_mov_b32 v7, v0; v_mov_b32 v7, v1; v_mov_b32 v7, v2; s_endpgm (reads the first three input VGPRs)
+        let words = [0x7e0e0300, 0x7e0e0301, 0x7e0e0302, 0xbf810000];
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let subs = |addr: u32, ulc: bool| {
+            let mut spec = ps_spec(&[]);
+            spec.ps_input_addr = addr;
+            spec.ps_words.pos_ulc = ulc;
+            let out = translate(&code, &plan, &spec).unwrap();
+            (count_ops(&out.spirv, spirv::Op::FSub), out.spirv)
+        };
+        for (addr, want) in [(0x100u32, 1usize), (0x200, 1), (0x300, 2), (0x700, 2), (0x400, 0), (0x2, 0)] {
+            let (n, _) = subs(addr, true);
+            let (base, _) = subs(addr, false);
+            assert_eq!(n, base + want, "{addr:#x}");
+        }
+        // A program with neither position input is the same module with the word set.
+        assert_eq!(subs(0x402, true).1, subs(0x402, false).1);
+        assert_ne!(subs(0x300, true).1, subs(0x300, false).1);
+    }
+
+    /// CYL_WRAP (`PsWords::cyl_wrap`): a wrapped smooth interpolant is read from the per-vertex values (location 0 becomes a
+    /// PerVertexKHR input) and each vertex's value is taken the shorter way round (two compares and two selects per channel read); an
+    /// unwrapped interpolant and a flat one are as they were; a device without per-vertex values refuses by name.
+    #[test]
+    fn cyl_wrap_interpolates_from_per_vertex_values_and_refuses_without_them() {
+        let words = [
+            0xc8160702, 0xc8220700, 0xc82e0701, 0xc85a0802, 0xc8280200, 0xc8290201, 0xc8260c02, 0xc8320c00, 0xf800180f, 0x160b0805, 0xbf810000,
+        ];
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let mut spec = ps_spec(&[(0, false), (1, true), (1, true), (2, true)]);
+        let plain = translate(&code, &plan, &spec).unwrap();
+        assert_eq!(input_locations(&plain.spirv), vec![(0, false, false), (1, true, false), (2, true, false)]);
+        assert_eq!(count_ops(&plain.spirv, spirv::Op::FOrdGreaterThan), 0);
+        // Every channel of attribute 0 wraps.
+        spec.ps_words.cyl_wrap = vec![0xF, 0, 0, 0];
+        assert_eq!(per_vertex_locations(&code, &spec).into_iter().collect::<Vec<_>>(), vec![0, 1, 2]);
+        let wrapped = translate(&code, &plan, &spec).unwrap();
+        assert_eq!(input_locations(&wrapped.spirv), vec![(0, true, false), (1, true, false), (2, true, false)]);
+        assert!(count_ops(&wrapped.spirv, spirv::Op::FOrdGreaterThan) > 0 && count_ops(&wrapped.spirv, spirv::Op::FOrdLessThan) > 0);
+        // A wrapped flat interpolant (attribute 1 reads location 1 flat): no wrap, the module is the plain one.
+        let mut flat = ps_spec(&[(0, false), (1, true), (1, true), (2, true)]);
+        flat.ps_words.cyl_wrap = vec![0, 0xF, 0xF, 0xF];
+        assert_eq!(translate(&code, &plan, &flat).unwrap().spirv, plain.spirv);
+        // Only channels whose bit is set wrap (the program reads channel 2 of attribute 0): bit 2 alone wraps as the full mask does; the
+        // other bits leave the channel unwrapped, though the location is still read per vertex.
+        let with = |mask: u8| {
+            let mut s = ps_spec(&[(0, false), (1, true), (1, true), (2, true)]);
+            s.ps_words.cyl_wrap = vec![mask, 0, 0, 0];
+            translate(&code, &plan, &s).unwrap()
+        };
+        let gt = |o: &Output| count_ops(&o.spirv, spirv::Op::FOrdGreaterThan);
+        assert_eq!(gt(&with(0b0100)), gt(&wrapped));
+        let other = with(0b1011);
+        assert_eq!(gt(&other), 0);
+        assert_eq!(input_locations(&other.spirv), vec![(0, true, false), (1, true, false), (2, true, false)]);
+        // Without VK_KHR_fragment_shader_barycentric: refused by name.
+        spec.barycentric = false;
+        assert_eq!(translate(&code, &plan, &spec).err().as_deref(), Some(CYL_WRAP_UNOFFERED));
+        spec.bary_gs = true;
+        assert_eq!(translate(&code, &plan, &spec).err().as_deref(), Some(CYL_WRAP_UNOFFERED));
     }
 
     /// Execution modes (OpExecutionMode operands after the entry point) of a

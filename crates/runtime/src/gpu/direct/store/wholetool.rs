@@ -677,7 +677,7 @@ fn collect_entries(root: &Path, out: &mut Vec<std::path::PathBuf>) {
 fn spec_field_differences(a: &rdna::translate::Spec, b: &rdna::translate::Spec) -> Vec<&'static str> {
     let mut out = Vec::new();
     macro_rules! field { ($($f:ident),*) => { $( if a.$f != b.$f { out.push(stringify!($f)); } )* } }
-    field!(stage, user_sgprs, user_base, wave64, ps_input_addr, ps_inputs, barycentric, bary_gs, mrt, binding_base, early_tests, early_ok,
+    field!(stage, user_sgprs, user_base, wave64, ps_input_addr, ps_inputs, ps_words, barycentric, bary_gs, mrt, binding_base, early_tests, early_ok,
         hw_bounds, base_instance_sgpr, resources, lod_stats, lod_lean, write_marks, sgpr_ubo, known_active, dom_nest, reg_vars, lane_guards, mip_views,
         pkrtz_rtz, marks_untouched, touch_test, marks_part, marks_held, sgpr_pc, addresses, batched);
     out

@@ -225,7 +225,8 @@ fn clear_context_names_the_refused_registers_among_its_defaults() {
     fold(&mut r.pending, &mut skips);
     let got = lines(&skips);
     let mut want = BTreeMap::new();
-    for &(i, _) in super::super::context_defaults().iter().filter(|d| (d.0 as usize) < CTX_DWORDS) {
+    for &(i, _) in &super::super::regvalid::console::clear_state().words {
+        let i = u32::from(i);
         if let Some(c) = class_of_addr(CTX_BASE + 4 * i) {
             *want.entry(name_of(c, CTX_BASE + 4 * i).to_string()).or_insert(0) += 1;
         }

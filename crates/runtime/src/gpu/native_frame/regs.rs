@@ -328,6 +328,12 @@ impl Regs {
     /// unproven (`regvalid::console::clear_context`). The SH and UCONFIG files are untouched.
     pub fn clear_context(&mut self) {
         regvalid::console::clear_context(&mut self.ctx, &mut self.proof);
+        // Each non-zero value the clear stores is a write like any other: one the disposition table names is counted (`regdisp::fold`).
+        for &(i, _) in &regvalid::console::clear_state().words {
+            if regdisp::attn(Space::Ctx, u32::from(i)) {
+                self.pending.note(Space::Ctx, u32::from(i));
+            }
+        }
         #[cfg(test)]
         self.wstat.fill(0);
     }

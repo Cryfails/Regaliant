@@ -5,7 +5,7 @@ use super::super::super::effects::SparseHost;
 use super::super::{LiveArena, Progress};
 use super::*;
 use std::sync::mpsc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU32};
 use std::time::Duration;
 
 const BASE: u64 = 0x4_0000_0000;
@@ -33,6 +33,20 @@ struct FakeDev {
     /// A test that holds an import open: the import tells it is inside, then waits to be let go.
     inside: Mutex<Option<mpsc::Sender<()>>>,
     release: Mutex<Option<mpsc::Receiver<()>>>,
+    /// The heaps `import_heaps` answers (a made-up `memoryTypeBits` mapped to heaps).
+    heap_mask: AtomicU32,
+    /// The made-up `VkPhysicalDeviceMemoryBudgetPropertiesEXT` (None: no `VK_EXT_memory_budget`).
+    report: Mutex<Option<HeapReport>>,
+    /// The made-up `maxMemoryAllocationCount`.
+    max_alloc: AtomicU32,
+    /// Every window freed: (buffer, memory) raw handles, in order.
+    freed: Mutex<Vec<(u64, u64)>>,
+    /// The thread that freed last (the reaper's, not the caller's).
+    free_thread: Mutex<Option<std::thread::ThreadId>>,
+    /// Every import that was asked, made or refused: (pointer, size).
+    asked: Mutex<Vec<(u64, u64)>>,
+    /// Imports of more than this many bytes are refused (0: none are): a driver that refuses a big window and takes a narrow one.
+    fail_over: AtomicU64,
 }
 
 impl WinDevice for FakeDev {
@@ -42,10 +56,13 @@ impl WinDevice for FakeDev {
 
     fn import_host_coherent(&self, ptr: u64, size: u64, usage: vk::BufferUsageFlags) -> Result<(vk::Buffer, vk::DeviceMemory, u64), String> {
         self.attempts.fetch_add(1, Ordering::SeqCst);
+        self.asked.lock().push((ptr, size));
         if let Some(tx) = self.inside.lock().take() {
             let _ = tx.send(());
         }
-        if let Some(rx) = self.release.lock().take() {
+        // (Taken first: the guard of the scrutinee would be held across the wait and block every other import.)
+        let rx = self.release.lock().take();
+        if let Some(rx) = rx {
             let _ = rx.recv();
         }
         let ms = self.sleep_ms.load(Ordering::SeqCst);
@@ -54,6 +71,10 @@ impl WinDevice for FakeDev {
         }
         if let Some(e) = self.fail.lock().clone() {
             return Err(e);
+        }
+        let over = self.fail_over.load(Ordering::SeqCst);
+        if over > 0 && size > over {
+            return Err("vkAllocateMemory: ERROR_OUT_OF_DEVICE_MEMORY".to_string());
         }
         let raw = 0x1000 + self.next.fetch_add(1, Ordering::SeqCst) + 1;
         self.imports.lock().push((ptr, size, usage));
@@ -78,6 +99,23 @@ impl WinDevice for FakeDev {
     fn max_storage_range(&self) -> u64 {
         self.max_range
     }
+
+    fn import_heaps(&self, _ptr: u64) -> u32 {
+        self.heap_mask.load(Ordering::SeqCst)
+    }
+
+    fn heap_reports(&self) -> Option<HeapReport> {
+        *self.report.lock()
+    }
+
+    fn max_allocations(&self) -> u32 {
+        self.max_alloc.load(Ordering::SeqCst)
+    }
+
+    fn free(&self, buffer: vk::Buffer, memory: vk::DeviceMemory) {
+        self.freed.lock().push((buffer.as_raw(), memory.as_raw()));
+        *self.free_thread.lock() = Some(std::thread::current().id());
+    }
 }
 
 #[derive(Default)]
@@ -98,6 +136,8 @@ struct FakeMap {
     flip: AtomicU64,
     copied: Mutex<Vec<(u64, usize)>>,
     sec: Mutex<Sec>,
+    /// How many times the game's deferred decommits were told to retry.
+    after_free: AtomicU64,
 }
 
 impl FakeMap {
@@ -152,6 +192,10 @@ impl WinMap for FakeMap {
     fn flip_now(&self) -> u64 {
         self.flip.load(Ordering::SeqCst)
     }
+
+    fn after_free(&self) {
+        self.after_free.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 type Fake = HostWindows<FakeDev, FakeMap>;
@@ -159,7 +203,7 @@ type Fake = HostWindows<FakeDev, FakeMap>;
 /// A fake host with a device that reports alignment `align` and the map's runs.
 fn host(align: u64, runs: &[(u64, u64, Class)]) -> Fake {
     let counts: &'static WinCounts = Box::leak(Box::new(WinCounts::new()));
-    let dev = FakeDev { align, max_range: u64::MAX, ..Default::default() };
+    let dev = FakeDev { align, max_range: u64::MAX, max_alloc: AtomicU32::new(4096), ..Default::default() };
     let map = FakeMap::default();
     *map.runs.lock() = runs.to_vec();
     HostWindows::with_host(dev, map, counts)
@@ -209,28 +253,29 @@ fn a_second_use_of_a_held_range_makes_no_second_import() {
 }
 
 #[test]
-fn a_range_past_the_lookback_imports_again() {
+fn a_holder_a_thousand_windows_back_is_found_and_no_range_is_imported_twice() {
     let w = host(4096, &[]);
-    // LOOKBACK small windows, each a run of one page (a run table a real map does not have beside a bigger one: the list's rule is what is tested).
-    for k in 1..=LOOKBACK as u64 {
+    // 1000 small windows, each a run of one page.
+    for k in 1..=1000u64 {
         w.map.runs.lock().push((BASE + 0x1000 * k, BASE + 0x1000 * (k + 1), Class::Writable));
         w.window(range(BASE + 0x1000 * k, 0x10)).unwrap();
     }
-    assert_eq!(w.len(), LOOKBACK);
-    // The big window, made last but starting first.
+    assert_eq!(w.len(), 1000);
+    // The big window (5 MiB), made last but starting before all of them.
     w.map.runs.lock().push((BASE, BASE + 0x50_0000, Class::Writable));
-    let big = w.window(range(BASE + 0x500, 0x10)).unwrap();
-    assert_eq!(w.len(), LOOKBACK + 1);
-    // Held by the big window, but 256 windows that start after it and before the range come first: not found, so it imports again.
-    let r = range(BASE + 0x20_0000, 0x10);
-    let again = w.window(r).unwrap();
-    assert_ne!(again.buffer, big.buffer);
-    assert_eq!(w.len(), LOOKBACK + 2);
-    assert_eq!(w.dev.imports.lock().len(), LOOKBACK + 2);
-    // Must change nothing: within the lookback (the big window is the only one starting before the range) it is found, no import.
-    let held = w.window(range(BASE + 0x800, 0x10)).unwrap();
-    assert_eq!(held.buffer, big.buffer);
-    assert_eq!(w.dev.imports.lock().len(), LOOKBACK + 2);
+    let big = w.window(range(BASE + 0x500, 0x40_0000)).unwrap();
+    assert_eq!(w.len(), 1001);
+    assert_eq!(w.dev.imports.lock().len(), 1001);
+    // A range only the big window holds, past all 1000 small windows: found (they all start between the big window and the range), no
+    // second import. (A look-back of 256 starts did not reach it and imported it again.)
+    let held = w.window(range(BASE + 0x40_0010, 0x10)).unwrap();
+    assert_eq!((held.buffer, held.offset), (big.buffer, 0x40_0010));
+    // A range a small window and the big one both hold: the window that starts last (the small one) answers.
+    let small = w.window(range(BASE + 0x20_0010, 0x10)).unwrap();
+    assert_ne!(small.buffer, big.buffer);
+    assert_eq!(small.offset, 0x10);
+    // Must change nothing: no window was made or dropped by the lookups.
+    assert_eq!((w.len(), w.dev.imports.lock().len(), w.dropped_len()), (1001, 1001, 0));
 }
 
 #[test]
@@ -305,35 +350,50 @@ fn alignment_of_zero_4096_and_0x10000_rounds_the_window_and_a_short_run_is_arena
 
 #[test]
 fn a_refused_window_is_asked_once_and_answered_by_name_after() {
-    for (error, named) in [("vkAllocateMemory(import 0x100000): ERROR_OUT_OF_DEVICE_MEMORY", name::IMPORT_FAILED), ("import_not_coherent", name::IMPORT_NOT_COHERENT)] {
-        let w = writable();
-        *w.dev.fail.lock() = Some(error.to_string());
-        assert_eq!(w.window(range(BASE + 0x10, 0x10)).err(), Some(named));
-        // Asked again, and another range of the same window: answered from the memo, the device is not asked.
-        assert_eq!(w.window(range(BASE + 0x10, 0x10)).err(), Some(named));
-        assert_eq!(w.window(range(BASE + 0x9000, 0x20)).err(), Some(named));
-        assert_eq!(w.dev.attempts.load(Ordering::SeqCst), 1);
-        assert_eq!(w.counts.import_fails.load(Ordering::SeqCst), 1);
-        // Must change nothing for another window: it is asked, and imports once the device answers.
-        *w.dev.fail.lock() = None;
-        assert!(w.window(range(BASE + MIB + 0x10, 0x10)).is_ok());
-        assert_eq!(w.dev.attempts.load(Ordering::SeqCst), 2);
-        assert_eq!(w.len(), 1);
-        // The remembered window stays refused by the same name.
-        assert_eq!(w.window(range(BASE + 0x10, 0x10)).err(), Some(named));
-    }
-    // Every refusal is counted (the first eight are logged, the rest only counted).
+    // The driver's refusal: the tile and its narrow cut are asked once each, then answered from the hold.
+    let w = writable();
+    *w.dev.fail.lock() = Some("vkAllocateMemory(import 0x100000): ERROR_OUT_OF_DEVICE_MEMORY".to_string());
+    assert_eq!(w.window(range(BASE + 0x10, 0x10)).err(), Some(name::IMPORT_FAILED));
+    assert_eq!(w.dev.attempts.load(Ordering::SeqCst), 2);
+    // Asked again: answered from the hold, the device is not asked.
+    assert_eq!(w.window(range(BASE + 0x10, 0x10)).err(), Some(name::IMPORT_FAILED));
+    assert_eq!(w.dev.attempts.load(Ordering::SeqCst), 2);
+    // Another range of the same tile: the tile is held, its own narrow cut is asked once (a written range is not given up on, rows
+    // 0059 0060), and then held too.
+    assert_eq!(w.window(range(BASE + 0x9000, 0x20)).err(), Some(name::IMPORT_FAILED));
+    assert_eq!(w.window(range(BASE + 0x9000, 0x20)).err(), Some(name::IMPORT_FAILED));
+    assert_eq!(w.dev.attempts.load(Ordering::SeqCst), 3);
+    assert_eq!(w.counts.import_fails.load(Ordering::SeqCst), 3);
+    // Must change nothing for another tile: it is asked, and imports once the device answers.
+    *w.dev.fail.lock() = None;
+    assert!(w.window(range(BASE + MIB + 0x10, 0x10)).is_ok());
+    assert_eq!(w.dev.attempts.load(Ordering::SeqCst), 4);
+    assert_eq!(w.len(), 1);
+    // The held ranges stay refused by the same name.
+    assert_eq!(w.window(range(BASE + 0x10, 0x10)).err(), Some(name::IMPORT_FAILED));
+    assert_eq!(w.dev.attempts.load(Ordering::SeqCst), 4);
+    // `import_not_coherent` is a fact of the device's memory types for the pointer: one ask, no narrow retry, any range of the tile.
+    let w = writable();
+    *w.dev.fail.lock() = Some("import_not_coherent".to_string());
+    assert_eq!(w.window(range(BASE + 0x10, 0x10)).err(), Some(name::IMPORT_NOT_COHERENT));
+    assert_eq!(w.window(range(BASE + 0x9000, 0x20)).err(), Some(name::IMPORT_NOT_COHERENT));
+    assert_eq!(w.dev.attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(w.counts.import_fails.load(Ordering::SeqCst), 1);
+    *w.dev.fail.lock() = None;
+    assert!(w.window(range(BASE + MIB + 0x10, 0x10)).is_ok());
+    assert_eq!(w.window(range(BASE + 0x10, 0x10)).err(), Some(name::IMPORT_NOT_COHERENT));
+    // Every refusal is counted (the first eight are logged, the rest only counted): ten tiles, each asked as a tile and as a narrow cut.
     let w = writable();
     *w.dev.fail.lock() = Some("refused".to_string());
     for k in 0..10 {
         assert_eq!(w.window(range(BASE + k * MIB, 0x10)).err(), Some(name::IMPORT_FAILED));
     }
-    assert_eq!(w.counts.import_fails.load(Ordering::SeqCst), 10);
+    assert_eq!(w.counts.import_fails.load(Ordering::SeqCst), 20);
     // A copy the device cannot make is the same refusal, counted.
     let w = host(4096, &[(BASE, BASE + MIB, Class::ReadOnly)]);
     *w.dev.fail.lock() = Some("no memory".to_string());
     assert_eq!(w.window(range(BASE, 0x10)).err(), Some(name::IMPORT_FAILED));
-    assert_eq!(w.counts.import_fails.load(Ordering::SeqCst), 1);
+    assert_eq!(w.counts.import_fails.load(Ordering::SeqCst), 2);
 }
 
 #[test]
@@ -499,7 +559,7 @@ impl CsGpu for MaxGpu {
 #[test]
 fn a_range_over_max_storage_range_refuses() {
     for max in [0x1000u64, 1 << 28] {
-        let mut dev = FakeDev { align: 4096, max_range: max, ..Default::default() };
+        let mut dev = FakeDev { align: 4096, max_range: max, max_alloc: AtomicU32::new(4096), ..Default::default() };
         dev.next = AtomicU64::new(0);
         let counts: &'static WinCounts = Box::leak(Box::new(WinCounts::new()));
         let map = FakeMap::default();
@@ -520,13 +580,14 @@ fn a_range_over_max_storage_range_refuses() {
 }
 
 #[test]
-fn windows_may_cover_is_true_while_busy_true_over_a_writable_window_and_false_over_a_copy() {
+fn windows_may_cover_is_true_while_importing_true_over_a_writable_window_and_false_over_a_copy() {
     // No window: free to decommit. No live engine installed in a unit test: false.
     let w = host(4096, &[(BASE, BASE + MIB, Class::Writable), (BASE + MIB, BASE + 2 * MIB, Class::ReadOnly)]);
     assert!(!w.may_cover(BASE, 0x1000));
     assert!(!super::super::windows_may_cover(BASE, 0x1000));
     let w = Arc::new(w);
-    // An import in progress holds the list: the answer is "may cover" for any range, and the probe says it does not know.
+    // An import in progress: the tile it is made in (listed before the memory map is read) may be covered, so the game's decommit of it
+    // waits; the list is not held, so the probe answers and another range is free to decommit.
     let (inside_tx, inside_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
     *w.dev.inside.lock() = Some(inside_tx);
@@ -536,9 +597,11 @@ fn windows_may_cover_is_true_while_busy_true_over_a_writable_window_and_false_ov
         std::thread::spawn(move || w.window(range(BASE + 0x10, 0x10)).unwrap())
     };
     inside_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-    assert!(w.may_cover(FAR, 0x1000));
-    assert!(w.may_cover(BASE + 0x500_0000, 1));
-    assert!(w.covering(BASE, 1).is_err());
+    assert!(w.may_cover(BASE, 1));
+    assert!(w.may_cover(BASE + MIB - 1, 0x10));
+    assert!(!w.may_cover(FAR, 0x1000));
+    assert!(!w.may_cover(BASE + 0x500_0000, 1));
+    assert_eq!(w.covering(BASE, 1), Ok(None));
     release_tx.send(()).unwrap();
     h.join().unwrap();
     // Over the writable window (the imported pages must stay valid): true, also for a range that only touches its edge page.
@@ -593,3 +656,6 @@ fn the_run_table_follows_the_windows_and_a_zero_address_gives_none() {
     w.window(range(BASE + 0x10, 0x10)).unwrap();
     assert!(w.device_runs().is_none());
 }
+
+#[path = "live/winlife_tests.rs"]
+mod winlife_tests;

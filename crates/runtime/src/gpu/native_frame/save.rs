@@ -2708,6 +2708,7 @@ mod tests {
 
     #[test]
     fn the_command_processors_names_are_the_walks_queue_numbers_and_no_save_means_no_release() {
+        let _state = crate::mem::test_state::SAVE.lock();
         use crate::gpu::replay::{queue_of, wait_reached};
         assert_eq!((queue_of("gpu-gfx"), queue_of("gpu-acb0x28"), queue_of("gpu-acb0x40")), (Some(crate::gpu::GFX), Some(0x28), Some(0x40)));
         assert_eq!((queue_of("gpu-acb0x"), queue_of("gpu-acbz"), queue_of("other")), (None, None, None));
@@ -3207,6 +3208,9 @@ mod tests {
 
     #[test]
     fn the_first_note_over_a_range_decides_what_the_frame_keeps() {
+        if !crate::mem::test_state::isolated(concat!(module_path!(), "::the_first_note_over_a_range_decides_what_the_frame_keeps")) {
+            return;
+        }
         use crate::gpu::replay::{Before, gpu_before_begin, gpu_before_take, note_gpu_before, set_gpu_noting};
         let _state = crate::mem::SAVE_STATE_TEST.lock();
         let mut copy = StartCopy::default();

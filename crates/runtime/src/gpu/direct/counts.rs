@@ -36,7 +36,7 @@ pub(in crate::gpu) static D1_KEYS_ARMED: AtomicBool = AtomicBool::new(false);
 
 /// Tests that arm or disarm `D1_KEYS_ARMED` hold this, so none sees another's window.
 #[cfg(test)]
-pub(in crate::gpu) static ARM_TEST: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+pub(in crate::gpu) use crate::mem::test_state::ARM as ARM_TEST;
 
 thread_local! {
     static KEY_SCOPE: Cell<u32> = const { Cell::new(0) };

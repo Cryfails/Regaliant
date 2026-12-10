@@ -1785,12 +1785,10 @@ mod tests {
             ("mirror_scatter_split", super::mirror_scatter_split()),
             ("mirror_scatter_held", super::mirror_scatter_held()),
         ];
-        for (name, w) in all {
+        // (No RDNA_KERNEL_DUMP here: each of these five has its own `scatter_*_kernel_assembles` test, which dumps the file of that name.
+        // A dump name is written by one test only, so two threads never write one file at once.)
+        for (_name, w) in all {
             assert_eq!(w[0], 0x0723_0203);
-            if let Ok(dir) = std::env::var("RDNA_KERNEL_DUMP") {
-                let bytes: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
-                std::fs::write(std::path::Path::new(&dir).join(format!("{name}.spv")), bytes).unwrap();
-            }
         }
     }
 

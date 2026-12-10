@@ -884,6 +884,13 @@ pub struct Spec {
     /// and the OMOD, CLAMP and MODE rules follow it. None: no mode (the old core's translations, tests): the module declares none. Part of
     /// the spec's words and hash only when set.
     pub float_mode: Option<floatmode::FloatMode>,
+    /// The program's own VGPR allocation under each granule reading (`vgprs::Allocation::of_field` of the VGPRS field [5:0] of its stage's
+    /// RSRC1 and `wave64`). Only the M0-relative VGPR accesses (`v_movrels_b32` and the other relative forms) read it: the index is range
+    /// checked against the allocation (`Allocation::exact`), an index at or past it reads VGPR0 or drops the write (RDNA2 ISA 3.6.1), and
+    /// a program whose allocation the two readings tell apart is refused `vgprs::READING_UNPROVEN`. Any other program translates to
+    /// the same module whatever it holds. None: no allocation (the old core's translations, tests): the relative index wraps at 256 as
+    /// it always did. Part of the spec's words and hash only when set.
+    pub vgprs: Option<crate::vgprs::Allocation>,
 }
 
 /// The guest page table of GPU-resolved chains (`Spec::gpu_loads`,
@@ -1065,6 +1072,10 @@ impl std::hash::Hash for Spec {
         if let Some(fm) = self.float_mode {
             0x464C_4D44u32.hash(state);
             fm.hash(state);
+        }
+        if let Some(a) = self.vgprs {
+            0x5647_5052u32.hash(state);
+            a.hash(state);
         }
         if let Some((t, tag)) = self.outlier {
             0x4F55_544Cu32.hash(state);
@@ -6101,6 +6112,7 @@ impl Spec {
             lane_identity,
             vertex_input_limit,
             float_mode,
+            vgprs,
         } = self;
         let flags = [
             *wave64,
@@ -6213,6 +6225,9 @@ impl Spec {
         }
         if let Some(fm) = float_mode {
             w.push(format!("m{:x}", fm.word()));
+        }
+        if let Some(a) = vgprs {
+            w.push(format!("g{}.{}", a.small, a.large));
         }
         w.join(" ")
     }
@@ -6376,6 +6391,12 @@ impl Spec {
             float_mode = Some(floatmode::FloatMode::from_word(u32::from_str_radix(w, 16).ok()?)?);
             rest = t.next();
         }
+        let mut vgprs = None;
+        if let Some(w) = rest.and_then(|w| w.strip_prefix('g')) {
+            let (small, large) = w.split_once('.')?;
+            vgprs = Some(crate::vgprs::Allocation { small: small.parse().ok()?, large: large.parse().ok()? });
+            rest = t.next();
+        }
         if rest.is_some() {
             return None;
         }
@@ -6438,6 +6459,7 @@ impl Spec {
             lane_identity: f(35),
             vertex_input_limit,
             float_mode,
+            vgprs,
         })
     }
 }
@@ -7073,6 +7095,7 @@ mod tests {
             lane_identity: false,
             vertex_input_limit: None,
             float_mode: None,
+            vgprs: None,
         }
     }
 

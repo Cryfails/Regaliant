@@ -373,6 +373,27 @@ fn hostlife_audit_covers_the_frame_path_calls_by_name() {
 }
 
 #[test]
+fn hostlife_audit_raw_host_pointer_query_of_the_live_window_host_reports() {
+    // The raw `vkGetMemoryHostPointerPropertiesEXT` call of the live-window host seam (`winhost.rs`, `import_heaps`) is a site of the
+    // audit and reports; a copy of it without `lost_code(` in front is flagged (the same text, once routed, once not).
+    let sites = all_sites();
+    let of: Vec<&Site> = sites.iter().filter(|s| s.call == "get_memory_host_pointer_properties_ext" && s.file == "gpu/native_frame/winhost.rs").collect();
+    assert_eq!(of.len(), 1, "{of:?}");
+    assert!(of[0].reported && of[0].form == Form::Raw, "{of:?}");
+    let call = "(ext.fp().get_memory_host_pointer_properties_ext)(h, t, p, &mut props)";
+    let routed = sites_of("x.rs", &code_of(&format!("fn f() {{
+    let r = lost_code(unsafe {{ {call} }}, \"vkGetMemoryHostPointerPropertiesEXT\");
+}}
+")));
+    let bare = sites_of("x.rs", &code_of(&format!("fn f() {{
+    let r = unsafe {{ {call} }};
+}}
+")));
+    assert_eq!((routed.len(), routed[0].reported), (1, true), "{routed:?}");
+    assert_eq!((bare.len(), bare[0].reported), (1, false), "{bare:?}");
+}
+
+#[test]
 fn hostlife_audit_sees_an_unrouted_call_and_a_routed_one() {
     // The scanner itself, on made-up source: it must flag a bare call, accept a routed one, skip a builder, comments and test code.
     let src = "fn f(c: &Ctx) {\n    c.device.wait_for_fences(&[f], true, 1).ok();\n    c.device.queue_wait_idle(q).map_err(vk_lost(\"vkQueueWaitIdle\")).ok();\n    let p = vk::PresentInfoKHR::default().wait_semaphores(&s);\n    c.swapchain_d.queue_present(q, &p)?;\n    let r = lost_code((f.fp().get_device_fault_info_ext)(d), \"x\");\n    let b = (f.fp().get_memory_host_pointer_properties_ext)(d);\n    // c.device.device_wait_idle();\n}\n#[cfg(test)]\nmod t {\n    fn g() { c.device.device_wait_idle(); }\n}\n";

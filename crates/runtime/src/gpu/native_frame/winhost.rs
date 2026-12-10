@@ -49,6 +49,7 @@ use super::super::compute::GuestRange;
 use super::super::importrule::{self, Class};
 use super::super::issue::arena::{DevRun, DeviceRuns};
 use super::super::issue::seam::{BufRef, hole};
+use super::super::hostlife::lost_code;
 use super::{Windows, name, run_table};
 use ash::vk::{self, Handle};
 use parking_lot::{Condvar, Mutex};
@@ -762,9 +763,11 @@ impl WinDevice for VkDevice {
         let c = crate::gpu::vk::ctx();
         let Some(ext) = c.ext_host.as_ref() else { return 0 };
         let mut props = vk::MemoryHostPointerPropertiesEXT::default();
+        // A lost device is reported (Vulkan spec, Return Codes: "VK_ERROR_DEVICE_LOST The logical or physical device has been lost. See
+        // Lost Device."): the result goes through the host-life funnel, and any failure is still "no import heaps" for this caller.
         // SAFETY: the function is the extension's entry point of this device; `ptr` is a host pointer the caller just imported (it is
         // valid), and `props` is a valid output structure.
-        let r = unsafe { (ext.fp().get_memory_host_pointer_properties_ext)(c.device.handle(), vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT, ptr as *const std::ffi::c_void, &mut props) };
+        let r = lost_code(unsafe { (ext.fp().get_memory_host_pointer_properties_ext)(c.device.handle(), vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT, ptr as *const std::ffi::c_void, &mut props) }, "vkGetMemoryHostPointerPropertiesEXT");
         if r != vk::Result::SUCCESS {
             return 0;
         }

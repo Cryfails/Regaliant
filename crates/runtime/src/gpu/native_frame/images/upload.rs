@@ -433,7 +433,7 @@ pub fn upload_layers_from(first: u32, base: u64, layers: u32, layout: &NativeLay
             names.insert(hole_name_of_save_kind(kind));
             continue;
         }
-        // A span the save names non-resident (a PRT aperture's unmapped memory) reads as zero only where the zero is the value of every
+        // A span the save names non-resident (a PRT aperture's unmapped memory) is filled with the engine's zero bytes only where the zero is proven (BLEND_ZERO_PRT set; KB R548, R553) to be the value of every
         // fetch of the image (`Plan::prt_zero`); else the layer is not read and the name says why. Cost: one binary search a layer.
         if !prt_zero && arena.non_resident(range) {
             names.insert(name::PRT_NONRESIDENT_VALUE_UNPROVEN.to_string());

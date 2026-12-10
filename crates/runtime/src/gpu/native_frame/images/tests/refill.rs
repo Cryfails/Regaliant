@@ -63,6 +63,7 @@ fn entry(base: u64, layout: NativeLayout, format: vk::Format, made: Made, levels
     let depth = old::is_depth(format);
     Entry {
         cube_ok: false,
+        sparse: None,
         image: vk::Image::null(),
         memory: vk::DeviceMemory::null(),
         format,

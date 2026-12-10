@@ -596,6 +596,7 @@ mod tests {
         let ss = layout.slice_size;
         Entry {
             cube_ok: false,
+            sparse: None,
             image: vk::Image::null(),
             memory: vk::DeviceMemory::null(),
             format: vk::Format::R8G8B8A8_UNORM,

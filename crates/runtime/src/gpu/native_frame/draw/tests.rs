@@ -1138,6 +1138,41 @@ fn sampler_uses_prove_plain_2d_only_when_every_use_is() {
     assert!(!plain(&uses_io(9, vec![(1, 1, true, 1)])));
 }
 
+/// `non_volume` (the proof the z filter of an aniso S# is inert): every use samples a resolved T# that is not type 10 (3D) with an
+/// instruction whose MIMG dim is not 3D (2); any other use, an unplaced instruction, an unresolved image or no use gives no proof.
+#[test]
+fn sampler_uses_prove_non_volume_when_every_use_is() {
+    let nv = |s: &StageIo| s.uses_of(1, false, true).unwrap().non_volume;
+    // 2D, 2D array and cube T#s with their own dims; a gather (not plain) is still a view that is not a volume.
+    assert!(nv(&uses_io(9, vec![(0, 1, true, 1)])));
+    assert!(nv(&uses_io(13, vec![(0, 1, true, 5)])));
+    assert!(nv(&uses_io(11, vec![(0, 1, false, 3)])));
+    assert!(nv(&uses_io(9, vec![(0, 1, true, 1), (0, 1, false, 1)])));
+    // A volume T#, or an instruction with the 3D dim, is the proof's end.
+    assert!(!nv(&uses_io(10, vec![(0, 1, true, 2)])));
+    assert!(!nv(&uses_io(10, vec![(0, 1, true, 1)])));
+    assert!(!nv(&uses_io(9, vec![(0, 1, true, 2)])));
+    assert!(!nv(&uses_io(9, vec![(0, 1, true, 1), (0, 1, true, 2)])));
+    // No use, an unplaced instruction, another sampler's use, and an image resource that is not a T#: no proof.
+    assert!(!nv(&uses_io(9, vec![])));
+    assert!(!nv(&uses_io(9, vec![(0, 1, true, u32::MAX)])));
+    assert!(!nv(&uses_io(9, vec![(0, 0, true, 1)])));
+    assert!(!nv(&uses_io(9, vec![(1, 1, true, 1)])));
+    // Must change nothing: the plain 2D proof and the border mapping are what they were.
+    let u = uses_io(9, vec![(0, 1, true, 1)]).uses_of(1, false, true).unwrap();
+    assert!(u.plain_2d_only && u.border_dst_sel.is_none());
+    // An image table: every resolved entry decides; a table with no resolved entry gives no proof.
+    let table_io = |types: &[Option<u32>]| {
+        let entries = types.iter().map(|t| t.map(|ty| Tsharp::decode(&[0x1000, 0, 0, ty << 28, 0, 0, 0, 0]))).collect();
+        let mut s = io(0xbb, vec![], vec![Resolved::ImageTable(entries), Resolved::Sampler([2, 0, 0, 0])]);
+        s.sample_uses = vec![(0, 1, true, 1)];
+        s
+    };
+    assert!(table_io(&[Some(9), None, Some(13)]).uses_of(1, false, true).unwrap().non_volume);
+    assert!(!table_io(&[Some(9), Some(10)]).uses_of(1, false, true).unwrap().non_volume);
+    assert!(!table_io(&[None, None]).uses_of(1, false, true).unwrap().non_volume);
+}
+
 /// One image (res 0) whose T# has `dst_sel` and one sampler (res 1) of this border type (S# word 3, bits 30 and 31), one plain sample.
 fn border_io(dst_sel: u32, border: u32) -> StageIo {
     let t = Resolved::Image(Tsharp::decode(&[0x1000, 0, 0, (9 << 28) | dst_sel, 0, 0, 0, 0]));

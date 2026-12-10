@@ -4295,6 +4295,8 @@ impl Cp {
             draw_indirect_base: self.draw_indirect_base,
             dispatch_indirect_base: self.dispatch_indirect_base,
             pred: self.pred.map(|p| PredSeed { op: p.op, cond: p.cond, hint: p.hint, cont: p.cont, addr: p.addr, count: p.count, has_count: p.has_count }),
+            // (This command processor keeps no SET_BASE base_index 5 base and no undecoded-SET_BASE mark: the seed says so by recording none.)
+            indirect: None,
         }
     }
 

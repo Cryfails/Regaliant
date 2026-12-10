@@ -212,3 +212,158 @@ fn dma_data_indirect_adds_the_set_base_5_base_to_the_address_field() {
     let rig = rig_with(vec![set5(base), pkt(op::SET_BASE, &[1, lo(other), hi(other)])]);
     assert_eq!((rig.reader.state().draw_indirect_base, rig.reader.bases_unknown), (other, 0));
 }
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------------
+// Piece cpbaseseed (owner G272): the SET_BASE state a queue keeps (base_index 5 per shader type, the undecoded-base mark) is carried across submissions
+// and is part of the saved-frame register seed (`RegSeed::indirect`, `regs-<i>.bin` version 2). PAL `PFP_SET_BASE_base_index_enum` 5 `indirect_data_base`
+// is the only base DMA_DATA's indirect bits use; the engine reads no other SET_BASE base_index (0, 3, 4, 6 and the rest are `set_base_unknown`, the GDS and
+// CE bases of the console have no reader here), so the carried state is: base 5 of the graphics and the compute type, the two indirect-draw bases
+// (already in `RegSeed`) and the mark of an undecoded SET_BASE.
+// ---------------------------------------------------------------------------------------------------------------------------------------------------
+
+use crate::gpu::native_frame::savefmt::{self, DataBase, IndirectSeed, RegSeed};
+
+/// One title submission of a queue: the words placed in memory and run as a submission (the reader's state stays between submissions).
+fn submission(rig: &mut Rig, words: &[u32]) {
+    let at = rig.place(words);
+    rig.reader.run_submission(&[(at, words.len() as u32)]);
+}
+
+fn dma_indirect(src_off: u64, dst: u64, c1: u32) -> Vec<u32> {
+    pkt(op::DMA_DATA, &[c1, lo(src_off), hi(src_off), lo(dst), hi(dst), 16])
+}
+
+fn set_base5(at: u64) -> Vec<u32> {
+    pkt(op::SET_BASE, &[5, lo(at), hi(at)])
+}
+
+/// A rig whose memory holds a source row at `base + 0x100` (and another at `other + 0x100`) and a zeroed destination.
+fn dma_rig() -> (Rig, u64, u64, u64) {
+    let (base, other, dst) = (BASE + 0x9_0000, BASE + 0xA_0000, BASE + 0xB_0000);
+    let rig = Rig::new();
+    rig.host.put(base + 0x100, &[0x11, 0x22, 0x33, 0x44]);
+    rig.host.put(other + 0x100, &[0x55, 0x66, 0x77, 0x88]);
+    rig.host.put(dst, &[0; 4]);
+    (rig, base, other, dst)
+}
+
+fn dst_words(rig: &Rig, dst: u64) -> [u32; 4] {
+    [rig.host.get(dst), rig.host.get(dst + 4), rig.host.get(dst + 8), rig.host.get(dst + 12)]
+}
+
+/// A base 5 set in one title submission is the base of a DMA_DATA indirect in the next one, per shader type; a second SET_BASE replaces it.
+#[test]
+fn set_base_5_of_one_submission_is_used_by_dma_data_indirect_of_the_next() {
+    let (mut rig, base, other, dst) = dma_rig();
+    submission(&mut rig, &set_base5(base));
+    submission(&mut rig, &dma_indirect(0x100, dst, 2));
+    assert_eq!(dst_words(&rig, dst), [0x11, 0x22, 0x33, 0x44]);
+    assert_eq!(rig.skip(name::DMA_DATA_INDIRECT_NO_BASE) + rig.skip(name::DMA_DATA_INDIRECT_BASE_NOT_IN_SEED), 0);
+    // The compute type has its own base: not set yet, so the same packet with the compute bit is the absent-base guard, then a compute SET_BASE in an
+    // earlier submission serves a later compute DMA_DATA while the graphics base stays.
+    submission(&mut rig, &with_header_bits(dma_indirect(0x100, dst + 0x100, 2), 2));
+    assert_eq!(rig.skip(name::DMA_DATA_INDIRECT_NO_BASE), 1);
+    submission(&mut rig, &with_header_bits(set_base5(other), 2));
+    submission(&mut rig, &with_header_bits(dma_indirect(0x100, dst + 0x100, 2), 2));
+    assert_eq!(dst_words(&rig, dst + 0x100), [0x55, 0x66, 0x77, 0x88]);
+    submission(&mut rig, &dma_indirect(0x100, dst + 0x200, 2));
+    assert_eq!(dst_words(&rig, dst + 0x200), [0x11, 0x22, 0x33, 0x44]);
+}
+
+/// A seed holding base 5 replays the DMA_DATA indirect without `dma_data_indirect_no_base`, for each type; the type it holds none of keeps the guard.
+#[test]
+fn a_seed_with_base_5_replays_without_the_no_base_guard() {
+    for (graphics, compute) in [(true, false), (false, true), (true, true)] {
+        let (mut rig, base, other, dst) = dma_rig();
+        rig.reader.seed(&RegSeed {
+            indirect: Some(IndirectSeed {
+                data_base: [if graphics { DataBase::Set(base) } else { DataBase::Absent }, if compute { DataBase::Set(other) } else { DataBase::Absent }],
+                unknown: 0,
+            }),
+            ..rig.reader.state()
+        });
+        submission(&mut rig, &dma_indirect(0x100, dst, 2));
+        submission(&mut rig, &with_header_bits(dma_indirect(0x100, dst + 0x100, 2), 2));
+        let (no_base, from5) = (rig.skip(name::DMA_DATA_INDIRECT_NO_BASE), rig.skip(name::DMA_DATA_INDIRECT_FROM_BASE5));
+        assert_eq!((no_base, from5), ((!graphics) as u64 + (!compute) as u64, graphics as u64 + compute as u64), "{graphics} {compute}");
+        assert_eq!(rig.skip(name::DMA_DATA_INDIRECT_BASE_NOT_IN_SEED), 0);
+        assert_eq!(dst_words(&rig, dst), if graphics { [0x11, 0x22, 0x33, 0x44] } else { [0; 4] });
+        assert_eq!(dst_words(&rig, dst + 0x100), if compute { [0x55, 0x66, 0x77, 0x88] } else { [0; 4] });
+    }
+}
+
+/// The state a walk ends with is the state a later walk starts with, through `state`, the file and `seed` (the player's start and a chain of frames).
+#[test]
+fn the_bases_a_walk_ends_with_start_the_next_walk_through_the_file() {
+    let (mut first, base, other, dst) = dma_rig();
+    submission(&mut first, &cat(&[set_base5(base), with_header_bits(set_base5(other), 2)]));
+    let end = first.reader.state();
+    assert_eq!(end.indirect, Some(IndirectSeed { data_base: [DataBase::Set(base), DataBase::Set(other)], unknown: 0 }));
+    let seeds = savefmt::decode_regs(&savefmt::encode_regs(&[(crate::gpu::GFX, end)])).unwrap();
+    assert_eq!(&savefmt::encode_regs(&seeds)[..8], savefmt::REGS_MAGIC_V2);
+    let (mut next, ..) = dma_rig();
+    next.reader.seed(&seeds[0].1);
+    submission(&mut next, &dma_indirect(0x100, dst, 2));
+    submission(&mut next, &with_header_bits(dma_indirect(0x100, dst + 0x100, 2), 2));
+    assert_eq!(dst_words(&next, dst), [0x11, 0x22, 0x33, 0x44]);
+    assert_eq!(dst_words(&next, dst + 0x100), [0x55, 0x66, 0x77, 0x88]);
+    assert_eq!(named_skips(&next), vec![("dma_data_indirect_from_base5".to_string(), 2)]);
+}
+
+/// A seed whose source did not record the bases (a version 1 file, the old core) leaves base 5 unrecorded: a DMA_DATA indirect that needs one is refused
+/// under `dma_data_indirect_base_not_in_seed` (not `no_base`), a SET_BASE 5 of the walk makes that type's base known, and a copy that needs no base is unchanged.
+#[test]
+fn a_seed_that_did_not_record_the_bases_names_the_missing_field() {
+    let (mut rig, base, _, dst) = dma_rig();
+    rig.reader.seed(&RegSeed::default());
+    assert_eq!(rig.reader.state().indirect, None, "the same seed comes back");
+    submission(&mut rig, &dma_indirect(0x100, dst, 2));
+    submission(&mut rig, &with_header_bits(dma_indirect(0x100, dst, 6), 2));
+    assert_eq!(dst_words(&rig, dst), [0; 4]);
+    assert_eq!((rig.skip(name::DMA_DATA_INDIRECT_BASE_NOT_IN_SEED), rig.skip(name::DMA_DATA_INDIRECT_NO_BASE)), (2, 0));
+    // The graphics type is set by the walk; the compute type stays unrecorded; the state says so.
+    submission(&mut rig, &set_base5(base));
+    submission(&mut rig, &dma_indirect(0x100, dst, 2));
+    assert_eq!(dst_words(&rig, dst), [0x11, 0x22, 0x33, 0x44]);
+    submission(&mut rig, &with_header_bits(dma_indirect(0x100, dst + 0x100, 2), 2));
+    assert_eq!(rig.skip(name::DMA_DATA_INDIRECT_BASE_NOT_IN_SEED), 3);
+    assert_eq!(rig.reader.state().indirect.unwrap().data_base, [DataBase::Set(base), DataBase::Unrecorded]);
+    // Must change nothing: a plain copy and the draw and dispatch bases of the seed behave as before.
+    let (mut rig, base, other, dst) = dma_rig();
+    rig.reader.seed(&RegSeed { draw_indirect_base: base, dispatch_indirect_base: other, ..Default::default() });
+    submission(&mut rig, &pkt(op::DMA_DATA, &[0, lo(base + 0x100), hi(base + 0x100), lo(dst), hi(dst), 16]));
+    assert_eq!(dst_words(&rig, dst), [0x11, 0x22, 0x33, 0x44]);
+    assert!(rig.reader.skips.is_empty(), "{:?}", named_skips(&rig));
+    let st = rig.reader.state();
+    assert_eq!((st.draw_indirect_base, st.dispatch_indirect_base, rig.reader.bases_unknown), (base, other, 0));
+}
+
+/// A fresh queue holds no base (`Absent`): the guard keeps its name; every state a reader can hold (3 per type, 4 marks) comes back from `state` as it
+/// went into `seed`, and the undecoded-SET_BASE mark carried in the seed is cleared by the SET_BASE that sets that indirect-draw base.
+#[test]
+fn every_set_base_state_goes_through_seed_and_state_and_the_mark_is_cleared_by_its_base() {
+    let (fresh, ..) = dma_rig();
+    assert_eq!(fresh.reader.state().indirect, Some(IndirectSeed { data_base: [DataBase::Absent; 2], unknown: 0 }));
+    let (a, b) = (BASE + 0x9_0000, BASE + 0xA_0000);
+    for g in [DataBase::Absent, DataBase::Set(a), DataBase::Unrecorded] {
+        for c in [DataBase::Absent, DataBase::Set(b), DataBase::Unrecorded] {
+            for unknown in 0u8..4 {
+                let seed = IndirectSeed { data_base: [g, c], unknown };
+                let (mut rig, ..) = dma_rig();
+                rig.reader.seed(&RegSeed { indirect: Some(seed), ..Default::default() });
+                assert_eq!(rig.reader.bases_unknown, unknown);
+                let keep = seed != IndirectSeed { data_base: [DataBase::Unrecorded; 2], unknown: 0 };
+                assert_eq!(rig.reader.state().indirect, keep.then_some(seed), "{seed:?}");
+            }
+        }
+    }
+    // Mark bit 0 (draw base) is cleared by a graphics SET_BASE of index 1, bit 1 (dispatch base) by a compute one; base 5 clears neither.
+    let (mut rig, base, ..) = dma_rig();
+    rig.reader.seed(&RegSeed { indirect: Some(IndirectSeed { data_base: [DataBase::Absent; 2], unknown: 3 }), ..Default::default() });
+    submission(&mut rig, &set_base5(base));
+    assert_eq!(rig.reader.bases_unknown, 3);
+    submission(&mut rig, &pkt(op::SET_BASE, &[1, lo(base), hi(base)]));
+    assert_eq!(rig.reader.bases_unknown, 2);
+    submission(&mut rig, &with_header_bits(pkt(op::SET_BASE, &[1, lo(base), hi(base)]), 2));
+    assert_eq!(rig.reader.bases_unknown, 0);
+}

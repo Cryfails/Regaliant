@@ -495,6 +495,10 @@ pub mod name {
     pub const DMA_DATA_INDIRECT_FROM_BASE5: &str = "dma_data_indirect_from_base5";
     /// A DMA_DATA with an indirect address while no SET_BASE base_index 5 of the packet's shader type has set a base: no address exists. Refused.
     pub const DMA_DATA_INDIRECT_NO_BASE: &str = "dma_data_indirect_no_base";
+    /// A DMA_DATA with an indirect address while the walk's starting state (`RegSeed::indirect`) did not record the queue's SET_BASE base_index 5 bases (a
+    /// `regs-<i>.bin` of version 1, or a snapshot taken by a source that does not track them) and no SET_BASE base_index 5 of the packet's shader type has set
+    /// one in the walk: whether the queue held a base is not known. Refused, under its own name so a missing field is told from a base that does not exist.
+    pub const DMA_DATA_INDIRECT_BASE_NOT_IN_SEED: &str = "dma_data_indirect_base_not_in_seed";
     /// A DMA_DATA with src_indirect whose source is not an address (`src_sel` 1 gds, 2 data, or 0 with `sas` register): nothing to add the base to. Refused.
     pub const DMA_DATA_INDIRECT_NOT_ADDRESS: &str = "dma_data_indirect_not_address";
     /// A DMA_DATA with `sas` set and `src_sel` 3 (`src_addr_using_l2`, a memory address): PAL ties `sas` to `src_addr_using_sas` only, so `sas` is ignored and

@@ -12,6 +12,7 @@
 use super::reader::{Flow, Reader};
 use super::submit::{Effect, Stop, WaitEnd, WaitReq};
 use super::name;
+use super::savefmt::DataBase;
 use crate::hle::libs::agc_cmd::op;
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
@@ -920,9 +921,18 @@ impl Reader {
                 return;
             }
             if src_ind || dst_ind {
-                let Some(base) = self.indirect_data_base[compute_type as usize] else {
-                    self.skips.note(name::DMA_DATA_INDIRECT_NO_BASE);
-                    return;
+                // The base is the walk's own, or the one the saved frame's seed held (`RegSeed::indirect`). Absent: the queue holds none, refused. Unrecorded: the
+                // seed's source did not record the queue's SET_BASE state, so whether a base existed is unknown, refused under its own name.
+                let base = match self.indirect_data_base[compute_type as usize] {
+                    DataBase::Set(base) => base,
+                    DataBase::Absent => {
+                        self.skips.note(name::DMA_DATA_INDIRECT_NO_BASE);
+                        return;
+                    }
+                    DataBase::Unrecorded => {
+                        self.skips.note(name::DMA_DATA_INDIRECT_BASE_NOT_IN_SEED);
+                        return;
+                    }
                 };
                 if src_ind {
                     src = src.wrapping_add(base);

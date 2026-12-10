@@ -1537,7 +1537,7 @@ fn r12_every_set_base_index_in_both_shader_types_is_a_base_or_named() {
             assert_eq!(rig.skip(name::SET_BASE_UNKNOWN), if defined { 0 } else { 1 }, "index {index} compute {compute}");
             assert_eq!(rig.reader.bases_unknown == 3, !defined, "index {index} compute {compute}");
             // base_index 5 (`indirect_data_base`) is its own base: it changes neither indirect-draw base.
-            assert_eq!(rig.reader.indirect_data_base[compute as usize], (index == 5).then_some(a), "index {index} compute {compute}");
+            assert_eq!(rig.reader.indirect_data_base[compute as usize], if index == 5 { super::savefmt::DataBase::Set(a) } else { super::savefmt::DataBase::Absent }, "index {index} compute {compute}");
         }
     }
 }

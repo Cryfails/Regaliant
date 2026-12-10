@@ -12,7 +12,7 @@
 use super::compute::{At, ComputeBook, DispatchPacket, GuestRange, ProgramRegistry, Verdict, refusal};
 use super::effects::{Host, LabelBook, addr64, compare};
 use super::regs::{REG_VGT_INDEX_TYPE, Regs, Space, regdisp};
-use super::savefmt::{CpuVer, RegSeed};
+use super::savefmt::{CpuVer, DataBase, IndirectSeed, RegSeed};
 use super::submit::{Spine, Stop};
 use super::trace::TraceWriter;
 use super::{Counts, FlipSink, Skips, name};
@@ -285,9 +285,10 @@ pub struct Reader {
     pub(super) dispatch_indirect_base: u64,
     /// See `CommandCtx::bases_unknown`.
     pub(super) bases_unknown: u8,
-    /// SET_BASE base_index 5 (PAL `indirect_data_base`), per shader type (graphics, compute): the base a DMA_DATA's indirect address is added to. None until
-    /// a SET_BASE sets it. Not part of `RegSeed` (a saved frame's walk starts with none).
-    pub(super) indirect_data_base: [Option<u64>; 2],
+    /// SET_BASE base_index 5 (PAL `indirect_data_base`), per shader type (graphics, compute): the base a DMA_DATA's indirect address is added to. Like the
+    /// other persistent CP state it stays across submissions of the queue (this reader lives as long as the queue), and a saved frame's walk starts with the
+    /// one its `RegSeed` holds (`IndirectSeed`): `Absent` until a SET_BASE sets it, `Unrecorded` when the seed's source did not record it.
+    pub(super) indirect_data_base: [DataBase; 2],
     pub(super) pred: Option<Pred>,
     ctx_stack: Vec<super::regs::ContextState>,
     pub(super) markers: u32,
@@ -332,7 +333,7 @@ impl Reader {
             draw_indirect_base: 0,
             dispatch_indirect_base: 0,
             bases_unknown: 0,
-            indirect_data_base: [None; 2],
+            indirect_data_base: [DataBase::Absent; 2],
             pred: None,
             ctx_stack: Vec::new(),
             markers: 0,
@@ -387,6 +388,18 @@ impl Reader {
         self.draw_indirect_base = s.draw_indirect_base;
         self.dispatch_indirect_base = s.dispatch_indirect_base;
         self.pred = s.pred;
+        // The SET_BASE state: a seed that records it gives the queue's own; one that does not (a version 1 file, the old core's snapshot) leaves the
+        // base_index 5 bases unrecorded, which a DMA_DATA that needs one names (`dma_data_indirect_base_not_in_seed`) and no undecoded SET_BASE is assumed.
+        match s.indirect {
+            Some(i) => {
+                self.indirect_data_base = i.data_base;
+                self.bases_unknown = i.unknown;
+            }
+            None => {
+                self.indirect_data_base = [DataBase::Unrecorded; 2];
+                self.bases_unknown = 0;
+            }
+        }
         regdisp::seed_pass(&mut self.regs);
     }
 
@@ -403,6 +416,9 @@ impl Reader {
             draw_indirect_base: self.draw_indirect_base,
             dispatch_indirect_base: self.dispatch_indirect_base,
             pred: self.pred,
+            // Nothing recorded (every base unrecorded, none undecoded) is what a seed without the field means: it round-trips as the same.
+            indirect: (self.indirect_data_base != [DataBase::Unrecorded; 2] || self.bases_unknown != 0)
+                .then_some(IndirectSeed { data_base: self.indirect_data_base, unknown: self.bases_unknown }),
         }
     }
 
@@ -752,7 +768,7 @@ impl Reader {
                 let compute = h & 2 != 0;
                 if p(1) & 7 == 0 && p(0) == 5 {
                     // base_index 5, `indirect_data_base`: the base of DMA_DATA's indirect addresses, one per shader type; neither indirect-draw base changes.
-                    self.indirect_data_base[compute as usize] = Some(addr64(p(1), p(2)));
+                    self.indirect_data_base[compute as usize] = DataBase::Set(addr64(p(1), p(2)));
                 } else if p(1) & 7 == 0 && ((p(0) == 1) || (p(0) == 2 && compute)) {
                     let base = addr64(p(1), p(2));
                     if compute {

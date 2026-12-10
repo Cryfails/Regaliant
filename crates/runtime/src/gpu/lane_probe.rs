@@ -614,7 +614,8 @@ fn dpp_src(ctrl: u32, n: usize) -> Option<usize> {
 
 /// A DPP16 case: dest = op(dpp(A), C) for the active lanes. Guide 13.3.9 (p.267-268): FI 0 = "read zero for any inactive
 /// lanes"; BC 0 = "do not write when source is out of range", 1 = "write" (the value read for an out-of-range source
-/// is not given by the guide: a case with BC 1 and an out-of-range source is None); the row/bank masks are 0xF here.
+/// is 0: LLVM AMDGPU modifier syntax, `bound_ctrl`, "Accessing data from an invalid lane will return zero."); the row/bank
+/// masks are 0xF here.
 fn dpp_case(name: &str, ctrl: u32, bc: u32, float: bool) -> Case {
     dpp_case_in(name, ctrl, bc, float, 0)
 }
@@ -636,11 +637,11 @@ fn dpp_case_in(name: &str, ctrl: u32, bc: u32, float: bool, mode: u32) -> Case {
                 o[n] = if !on(i.exec, n) {
                     Some(old)
                 } else {
+                    // BC 1 with a source outside the row reads 0 (LLVM `bound_ctrl`) and writes.
                     match dpp_src(ctrl, n) {
                         None if bc == 0 => Some(old),
-                        None => None,
-                        Some(s) => {
-                            let src = if on(i.exec, s) { i.a[s] } else { 0 };
+                        s => {
+                            let src = match s { Some(s) if on(i.exec, s) => i.a[s], _ => 0 };
                             Some(match nm.as_str() {
                                 "v_or_b32" => src | other,
                                 "v_mov_b32" => src,
@@ -751,9 +752,11 @@ fn swizzle_src(off: u32, n: usize) -> usize {
         let rev = (0..5).fold(0usize, |a, b| a | ((i >> b) & 1) << (4 - b));
         (rev >> mask.count_ones()) | (i & mask as usize)
     } else if off >= 0xC000 {
+        // Guide 12.13.1 pseudocode: j = (i & mask) | ((i + rotate) & ~mask), the 5-bit lane number wrapping inside the half.
         let rot = ((off >> 5) & 0x1F) as usize;
         let rot = if off & 0x400 != 0 { (32 - rot) & 31 } else { rot };
-        (i + rot) & 31
+        let mask = (off & 0x1F) as usize;
+        (i & mask) | (((i + rot) & 31) & !mask)
     } else if off & 0x8000 != 0 {
         (i & !3) | ((off >> (2 * (i & 3))) & 3) as usize
     } else {
@@ -922,6 +925,11 @@ fn cases() -> Vec<Case> {
         v.push(dpp_case_in("v_min_f32", ctrl, 0, true, 1));
         v.push(dpp_case_in("v_max_f32", ctrl, 0, true, 1));
     }
+    // BC 1 on the shifts: the lanes whose source is outside the row read 0 and are written.
+    for ctrl in [0x101, 0x108, 0x10F, 0x111, 0x118, 0x11F] {
+        v.push(dpp_case("v_or_b32", ctrl, 1, false));
+        v.push(dpp_case_in("v_add_u32", ctrl, 1, false, 1));
+    }
     // The add forms of the title's and the 4-2's programs: the reduction shape `op v1, dpp(v1), v1`.
     v.push(dpp_case_in("v_add_f32", 0x111, 0, true, 1));
     v.push(dpp_case_in("v_add_u32", 0x111, 0, false, 1));
@@ -937,8 +945,8 @@ fn cases() -> Vec<Case> {
         v.push(readlane_case(l));
     }
     v.push(readfirstlane_case());
-    // Every swizzle mode (and/or/xor, quad, FFT, rotate without a mask), both permutes.
-    for off in [0x041F, 0x401F, 0x7C10, 0x0400 | 0x1F, 0x8000 | 0x1B, 0x8000 | 0xE4, 0xE000 | 0x10, 0xE000, 0xE000 | 0x1F, 0xC000 | 5 << 5, 0xC000 | 0x400 | 3 << 5, 0xC000 | 1 << 5] {
+    // Every swizzle mode (and/or/xor, quad, FFT, rotate with and without a mask), both permutes.
+    for off in [0x041F, 0x401F, 0x7C10, 0x0400 | 0x1F, 0x8000 | 0x1B, 0x8000 | 0xE4, 0xE000 | 0x10, 0xE000, 0xE000 | 0x1F, 0xC000 | 5 << 5, 0xC000 | 0x400 | 3 << 5, 0xC000 | 1 << 5, 0xC000 | 1 << 5 | 1, 0xC000 | 0x400 | 1 << 5 | 1, 0xC000 | 7 << 5 | 0x15, 0xC000 | 0x1F] {
         v.push(swizzle_case(off));
     }
     for off0 in [0, 4, 100] {

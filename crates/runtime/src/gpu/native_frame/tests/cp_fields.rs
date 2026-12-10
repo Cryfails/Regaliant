@@ -1,5 +1,5 @@
 //! Rule tests of the CP packet fields whose console meaning is unpublished (piece cgcmdcpfields, owner G391): WAIT_REG_MEM operation 1 and 2, the private
-//! BRANCH mode bits (the mode cases are in `agc_packets.rs`), DMA_DATA `sas` with `src_sel` 3 (in `agc_packets.rs`) and the DMA_DATA indirect bits.
+//! BRANCH mode bits (the mode cases are in `agc_packets.rs`), and the DMA_DATA indirect bits (`sas` with `src_sel` 1 or 3 is refused by `effects_dma::refuse_form`, tested in `agc_packets.rs`).
 //!
 //! Primary text: PAL `gfx9_plus_merged_f32_{me,pfp,mec}_pm4_packets.h` (`*_WAIT_REG_MEM_operation_enum`: ME 0, 2, 3; PFP and MEC 0, 1, 3; ordinals 3 and
 //! 4 of operation 1 are `reg_write_addr1` and `reg_write_addr2`; `PFP_SET_BASE_base_index_enum` 5 `indirect_data_base`; `PM4_ME_DMA_DATA` `src_indirect`

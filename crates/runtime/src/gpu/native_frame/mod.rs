@@ -501,9 +501,6 @@ pub mod name {
     pub const DMA_DATA_INDIRECT_BASE_NOT_IN_SEED: &str = "dma_data_indirect_base_not_in_seed";
     /// A DMA_DATA with src_indirect whose source is not an address (`src_sel` 1 gds, 2 data, or 0 with `sas` register): nothing to add the base to. Refused.
     pub const DMA_DATA_INDIRECT_NOT_ADDRESS: &str = "dma_data_indirect_not_address";
-    /// A DMA_DATA with `sas` set and `src_sel` 3 (`src_addr_using_l2`, a memory address): PAL ties `sas` to `src_addr_using_sas` only, so `sas` is ignored and
-    /// the copy reads the memory address (`dma_data_sas_ignored:3`, the detail is the `src_sel`; a count, not a refusal).
-    pub const DMA_DATA_SAS_IGNORED: &str = "dma_data_sas_ignored:";
     /// A private BRANCH whose mode bits (`ctl & 3`) are not 0 ran as the mode 0 call-and-return walk (`branch_mode_as_call:<mode>`; a count, not a refusal).
     pub const BRANCH_MODE_AS_CALL: &str = "branch_mode_as_call:";
     /// A COPY_DATA with pq_exe_status (bit 29, the compute engine's phase update): not carried out.

@@ -229,6 +229,7 @@ fn spec_differs(old: &rdna::translate::Spec, new: &StageRecord, pixel: bool) -> 
     if pixel {
         if old.ps_input_addr != new.ps_input_addr { out.push("ps_input_addr"); }
         if old.ps_inputs != new.ps_inputs { out.push("ps_inputs"); }
+        if old.ps_words != new.ps_words { out.push("ps_words"); }
         if old.early_tests != new.early_tests { out.push("early_tests"); }
         if old.mrt.iter().zip(&new.mrt).any(|(a, b)| a.export_format != b.export_format) { out.push("mrt_export_format"); }
         if old.mrt.iter().zip(&new.mrt).any(|(a, b)| a.class != b.class) { out.push("mrt_class"); }

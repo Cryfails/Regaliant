@@ -9,6 +9,12 @@
 //! interrupt, the video-out flip queue. `LiveHost` is the real one; `SparseHost` is a memory of
 //! pages for the offline trace replay and the tests (no game).
 
+#[path = "effects_dma.rs"]
+mod dma_stream;
+#[cfg(test)]
+#[path = "effects_dma_tests.rs"]
+mod dma_stream_tests;
+
 use super::reader::{Flow, Reader};
 use super::submit::{Effect, Stop, WaitEnd, WaitReq};
 use super::name;
@@ -954,6 +960,11 @@ impl Reader {
         if dst_sel == 2 {
             return;
         }
+        // The source side checked against the PAL layout (`effects_dma.rs`): a form no source defines is named before anything is waited on or written.
+        if let Some(why) = dma_stream::refuse_form(src_sel, sas, bytes, saic, daic) {
+            self.skips.note(why);
+            return;
+        }
         let dst_len = if daic { 4 } else { bytes };
         if !self.host.mapped(dst, dst_len) {
             self.skips.note(name::DMA_DATA_DST_OUTSIDE_MEMORY);
@@ -985,12 +996,8 @@ impl Reader {
                     self.host.fill32(dst, v, bytes / 4);
                 }
             }
-            0 | 3 if src_sel == 3 || !sas => {
+            0 | 3 if !sas => {
                 self.counts.copies += 1;
-                // PAL ties `sas` to `src_addr_using_sas` (src_sel 0) only: with `src_addr_using_l2` the source is a memory address and `sas` is ignored.
-                if sas {
-                    self.skips.note_detail(name::DMA_DATA_SAS_IGNORED, src_sel);
-                }
                 let src_len = if saic { 4 } else { bytes };
                 if !self.host.mapped(src, src_len) {
                     self.skips.note(name::DMA_DATA_SRC_OUTSIDE_MEMORY);
@@ -1001,6 +1008,11 @@ impl Reader {
                     if let Err(n) = l.copy(dst, src, bytes) {
                         self.skips.note(n);
                     }
+                    return;
+                }
+                if let Some(l) = &live {
+                    // An increment flag behind recorded GPU work: device copies in the stream (`effects_dma.rs`), never a CPU loop ahead of it.
+                    self.dma_copy_in_stream(l, dst, src, bytes, saic, daic);
                     return;
                 }
                 if saic || daic {
@@ -1023,11 +1035,10 @@ impl Reader {
                 }
             }
             _ => {
-                // A register or GDS source: named. GDS has no value (nothing is written); a register source writes the register file's value.
+                // A register source (`sas`; GDS and the other forms were refused above by `refuse_form`): named, and the register file's value is written.
                 self.counts.copies += 1;
                 self.skips.note(name::DMA_DATA_SRC_REGISTER_OR_GDS);
-                // GDS (src_sel 1) has no value to read with or without `sas`; only src_sel 0 with `sas` names a register.
-                if !sas || src_sel == 1 {
+                if !sas {
                     return;
                 }
                 if occlusion_counter_reg(src as u32) {
@@ -1039,7 +1050,14 @@ impl Reader {
                     return;
                 }
                 let v = self.regs.by_addr(src as u32);
-                if daic {
+                if let Some(l) = &live {
+                    // Behind recorded GPU work the register's value (the file's, in packet order) goes in the stream: one word with daic, else one fill.
+                    if daic {
+                        self.live_words(vec![(dst, v)]);
+                    } else {
+                        self.dma_fill_in_stream(l, dst, v, (bytes / 4).max(1));
+                    }
+                } else if daic {
                     self.host.wr32(dst, v);
                 } else {
                     self.host.fill32(dst, v, (bytes / 4).max(1));

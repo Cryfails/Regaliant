@@ -37,6 +37,8 @@ const MAX_DEPTH: u32 = 8;
 const BRANCH_FUNCTION_UNDEFINED: u32 = 7;
 /// A BRANCH compare function no source defines (`branch_function_unmodelled:7`).
 const BRANCH_FUNCTION_UNMODELLED: &str = "branch_function_unmodelled:";
+/// A DMA_DATA with `sas` set and a `src_sel` of 1 (gds) or 3 (l2); the detail is the `src_sel` (`dma_data_src_sel_sas_unmodelled:1`).
+const DMA_DATA_SRC_SEL_SAS_UNMODELLED: &str = "dma_data_src_sel_sas_unmodelled:";
 
 /// The save hole kind of a page the CPU rewrote while the frame's submissions were read (`save.rs`).
 const REWROTE_KIND: &str = "cpu_rewrote_between_reads";
@@ -804,7 +806,9 @@ impl Reader {
             }
             op::DMA_DATA => {
                 self.probe_cmd("cp dma_data", opcode, self.counts.dma_data + 1);
-                self.dma_data(p, h & 2 != 0)
+                if self.dma_data_source_defined(p(0), p(5)) {
+                    self.dma_data(p, h & 2 != 0)
+                }
             }
             op::RELEASE_MEM => {
                 self.probe_cmd("cp release_mem", opcode, self.counts.release_mem + 1);
@@ -1149,6 +1153,21 @@ impl Reader {
         }
         if mode != 0 {
             self.skips.note_detail(name::BRANCH_MODE_AS_CALL, mode);
+        }
+        true
+    }
+
+    /// DMA_DATA `src_sel` (dword 1 bits 30:29, PAL `ME_DMA_DATA_src_sel_enum`: 0 `src_addr_using_sas`, 1 `gds`, 2 `data`, 3 `src_addr_using_l2`)
+    /// and `sas` (dword 6 bit 26, `ME_DMA_DATA_sas_enum`: 0 memory, 1 register). PAL ties the address space to `src_addr_using_sas` only: with
+    /// `gds` there is no address, with `src_addr_using_l2` the address is an L2 one, and no source says what `sas` does for either. That
+    /// combination (`sceAgcDcbDmaData` can write it: `src & 3` and `(src >> 2) & 1` are independent) refuses by name and carries nothing out.
+    /// Every other value keeps its behaviour in `dma_data`. Cost: a shift and a compare on the two dwords already read.
+    fn dma_data_source_defined(&mut self, c1: u32, c6: u32) -> bool {
+        let src_sel = (c1 >> 29) & 3;
+        if (c6 >> 26) & 1 != 0 && (src_sel == 1 || src_sel == 3) {
+            self.counts.dma_data += 1;
+            self.skips.note_detail(DMA_DATA_SRC_SEL_SAS_UNMODELLED, src_sel);
+            return false;
         }
         true
     }

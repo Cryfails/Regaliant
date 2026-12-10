@@ -1759,6 +1759,7 @@ pub fn set_switch(name: &str, on: bool) -> Result<(), String> {
         "armcpu" => &AB_ARM_CPU,
         "slowexec" => &AB_SLOW_EXEC,
         "slowflip" => &AB_SLOW_FLIP,
+        "safewait" => &AB_SAFE_WAIT,
         "slowlist" => &AB_SLOW_LIST,
         "slowrec" => &AB_SLOW_REC,
         "slowwalk" => &AB_SLOW_WALK,
@@ -1784,7 +1785,8 @@ pub fn set_switch(name: &str, on: bool) -> Result<(), String> {
         "splitflat" => &AB_SPLIT_FLAT,
         "bytesfirst" => &AB_BYTES_FIRST,
         "satwaits" => &::native::exec::AB_SAT_WAITS,
-        _ => return Err(format!("no switch {name} (hold, stretch, loadfilter, rereadcpu, recworker, arm, armcpu, slowexec, slowrec, slowwalk, leanwalk, takeruns, wwtax, walkcore, recslab, preslab, walkslab, skipprogs, slowgpu, skiploads, skiptakes, nolock, depthcmp, recpar, lookearly, splitflat, slowflip, slowlist)")),
+        "fsr" => &super::upscale::AB_FSR,
+        _ => return Err(format!("no switch {name} (fsr, hold, stretch, loadfilter, rereadcpu, recworker, arm, armcpu, slowexec, slowrec, slowwalk, leanwalk, takeruns, wwtax, walkcore, recslab, preslab, walkslab, skipprogs, slowgpu, skiploads, skiptakes, nolock, depthcmp, recpar, lookearly, splitflat, slowflip, slowlist)")),
     };
     v.store(on as u8, Ordering::Relaxed);
     SWITCH_GEN.fetch_add(1, Ordering::Relaxed);
@@ -3669,6 +3671,15 @@ pub static AB_SLOW_LIST: std::sync::atomic::AtomicU8 = std::sync::atomic::Atomic
 /// (500) after its first wait for the lister, the lister then idle: how much of a ms at the
 /// flip op reaches the frame (~0.76 at the save's place, 2026-12-10, NATIVE-FINDINGS.md).
 pub static AB_SLOW_FLIP: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// `native set safewait 0|1`: alone mode's display buffer wait (`Lister::safe_wait`), on by
+/// default. Without it (until 2026-12-11) the title's flips queued 15-16 deep under a frame limit
+/// (the title saw each flip shown ~15 flips late; the pictures go by the presenter's own queue),
+/// and the title's own blank flip at a change of the render size found the queue full, which it
+/// stops on (runs -231516, -232047 and -233541).
+pub static AB_SAFE_WAIT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
+/// The display buffer waits that waited, their time (us), those that ended at the limit, and the
+/// waits met (`Lister::safe_wait`).
+static SAFE_WAITS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// `native set leanwalk 0|1` (A/B; NATIVE-DESIGN.md 10 step 4 in the walk, the stage that sets
 /// the pace at window 2's spot: slowed by 2.32 ms a flip it cost the frame 1.75, sw2 -180835,
@@ -5793,6 +5804,7 @@ fn op_kind(o: &Op) -> usize {
         Op::SnapMark(_) => 7,
         Op::Copy { .. } => 8,
         Op::Flip(..) => 9,
+        Op::SafeWait(..) => 3,
         Op::Views(..) => 10,
         Op::Barrier => 11,
         Op::Draw(_) => 12,
@@ -8430,6 +8442,9 @@ enum Op {
     /// The title's flip, with the flipped display buffer's address.
     /// The flipped display buffer, and the flip's tag (`compare`).
     Flip(Option<u64>, u64),
+    /// Alone mode: the title's WaitUntilSafeForRendering (handle, display buffer index), made in
+    /// its place by the lister (`Lister::safe_wait`).
+    SafeWait(i32, i32),
     /// Heap indices the title side's registry gave (`native_rt::images`).
     Views(Vec<(u32, [u32; 8], View)>, Vec<(u32, [u32; 4], bool)>),
     /// The title's ordering point (a partial flush or cache event,
@@ -8856,6 +8871,9 @@ struct FStats {
 
 /// The title-side state (under the shadow's lock).
 pub struct Front {
+    /// The draws and dispatches walked at the last flip, and the frames said (`safe_wait`).
+    safe_from: u64,
+    safe_said: u32,
     tx: SyncSender<Msg>,
     rule: Rule,
     queue: u32,
@@ -9009,7 +9027,7 @@ impl Front {
         if ww_wanted() {
             super::ww::enable(SPAN_BASE, SPAN_END);
         }
-        Front { draw_pool: Vec::new(), disp_pool: Vec::new(), stretch_no: 1, take_pages: Vec::new(), take_seen: vec![(0, 0, 0); 1024].into_boxed_slice(), take_gen: 1, stretch_takes: Vec::new(), stretch_start: 0, take_stamp: 0, early_sent: 0, early_stamp: 0, load_h: 0, tx, rule: Rule::default(), queue: 0, ops: Vec::new(), ops_hint: HashMap::new(), upload_bytes: 0, flips: 0, check_due: None, checks: 0, compare_next: false, resync: false, resync_now: false, paused: false, pending: None, exact: false, dumps_done: false, target_dumped: false, depth_frames: 0, dumped: HashSet::new(), frame_ids: Vec::new(), last_unreadable: 0, flips_sent: 0, cmd_owners: Vec::new(), image_census: HashMap::new(), idx_base: HashMap::new(), stages: Default::default(), cond: None, traced_ranges: Vec::new(), metas: BTreeMap::new(), meta_at: HashMap::new(), meta_blocks: Default::default(), image_bases: BTreeSet::new(), conds: 0, cond_effects: 0, held: Vec::new(), frame_read: Pages::default(), release_due: false, rewritten: false, pending_views: (Vec::new(), Vec::new()), snap_of: HashMap::new(), sub_index: 0, sub_snap: None, own_memo: HashSet::new(), own_now_ver: 0, dead: false, stats: FStats::default() }
+        Front { safe_from: 0, safe_said: 0, draw_pool: Vec::new(), disp_pool: Vec::new(), stretch_no: 1, take_pages: Vec::new(), take_seen: vec![(0, 0, 0); 1024].into_boxed_slice(), take_gen: 1, stretch_takes: Vec::new(), stretch_start: 0, take_stamp: 0, early_sent: 0, early_stamp: 0, load_h: 0, tx, rule: Rule::default(), queue: 0, ops: Vec::new(), ops_hint: HashMap::new(), upload_bytes: 0, flips: 0, check_due: None, checks: 0, compare_next: false, resync: false, resync_now: false, paused: false, pending: None, exact: false, dumps_done: false, target_dumped: false, depth_frames: 0, dumped: HashSet::new(), frame_ids: Vec::new(), last_unreadable: 0, flips_sent: 0, cmd_owners: Vec::new(), image_census: HashMap::new(), idx_base: HashMap::new(), stages: Default::default(), cond: None, traced_ranges: Vec::new(), metas: BTreeMap::new(), meta_at: HashMap::new(), meta_blocks: Default::default(), image_bases: BTreeSet::new(), conds: 0, cond_effects: 0, held: Vec::new(), frame_read: Pages::default(), release_due: false, rewritten: false, pending_views: (Vec::new(), Vec::new()), snap_of: HashMap::new(), sub_index: 0, sub_snap: None, own_memo: HashSet::new(), own_now_ver: 0, dead: false, stats: FStats::default() }
     }
 
     /// Whether the checked frame's flip was walked and its held submissions
@@ -12256,8 +12274,35 @@ impl Front {
         self.ops.push(Op::Guest(Box::new(GuestOp { addr: 0, data: Vec::new(), timestamp: false, interrupt: None, flip: None, copy: None, lod: Some((buf, args[2] as u64, args[3])) })));
     }
 
+    /// Alone mode: the title's WaitUntilSafeForRendering (private packet 2: handle, display buffer
+    /// index), the work after it held until the buffer is neither shown nor queued, as on the
+    /// console (`Lister::safe_wait`). Without it the title's flips queued up to the flip queue's
+    /// limit under a frame limit (`AB_SAFE_WAIT`).
+    pub fn safe_wait(&mut self, handle: i32, index: i32) {
+        if !alone() || AB_SAFE_WAIT.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        // (Where in the frame the title waits: the first few said, in draws and dispatches since
+        // the frame's start.)
+        let n = SAFE_WAITS[3].fetch_add(1, Ordering::Relaxed);
+        if (300..304).contains(&n) {
+            let now = self.stats.draws + self.stats.dispatches;
+            crate::info!("native exec: alone mode: the title's display buffer wait for buffer {index} at walk flip {}, after {} of the frame's draws and dispatches", self.flips + 1, now - self.safe_from);
+        }
+        self.ops.push(Op::SafeWait(handle, index));
+    }
+
     pub fn flip(&mut self, buffer: Option<u64>, tag: u64, args: Option<(i32, i32, i64)>) {
         gc_flip(self.flips);
+        {
+            let now = self.stats.draws + self.stats.dispatches;
+            let n = SAFE_WAITS[3].load(Ordering::Relaxed);
+            if (301..305).contains(&n) && self.safe_said < 4 {
+                self.safe_said += 1;
+                crate::info!("native exec: alone mode: the frame ending at walk flip {} made {} draws and dispatches", self.flips + 1, now - self.safe_from);
+            }
+            self.safe_from = now;
+        }
         if trace_target().0 != 0 {
             let mut g = TRACE_TARGET_SUM.lock();
             if !g.is_empty() {
@@ -18331,7 +18376,7 @@ impl Run {
                         crate::warn!("native exec: blocks the GPU compressed not fed: {e}");
                     }
                     tp[5] += ti.elapsed();
-                    { let lx = self.k.sync(); lx.img.frame_dump_tick(&mut lx.ex, self.flips); }
+                    { let lx = self.k.sync(); lx.img.samplers_follow(&mut lx.ex); lx.img.frame_dump_tick(&mut lx.ex, self.flips); }
                     let cmps = std::mem::take(&mut *CMP_MIRROR_REQ.lock());
                     for (a, n) in cmps {
                         self.k.sync().cmp_mirror(a, n, None);
@@ -18425,6 +18470,10 @@ impl Run {
                 Ok(())
             }
             Op::Guest(g) => self.guest(*g),
+            Op::SafeWait(h, i) => {
+                self.k.go(move |l| l.safe_wait(h, i));
+                Ok(())
+            }
         };
         self.k.want.prev_draw = is_draw;
         let took = tk.elapsed();
@@ -19227,6 +19276,31 @@ impl Lister {
         if lanes_on() {
             if let Err(e) = self.ex.set_lane(lane_of(c.q)) {
                 crate::warn!("native exec: lanes: {e}");
+            }
+        }
+    }
+
+    /// Alone mode's WaitUntilSafeForRendering in the lister's order: the work so far submitted (the
+    /// GPU works on it meanwhile, and the flips before are committed once it passes them), then
+    /// held until display buffer `index` is neither shown nor queued, as the console's command
+    /// processor holds the work after it. At most a second: a buffer the flips never free is said
+    /// and passed.
+    fn safe_wait(&mut self, handle: i32, index: i32) {
+        use crate::hle::libs::videoout;
+        if !videoout::buffer_busy(handle, index) {
+            return;
+        }
+        let r = self.ex.flush();
+        self.ok(r);
+        let t = Instant::now();
+        let free = videoout::wait_buffer_free(handle, index, t + Duration::from_secs(1));
+        let us = t.elapsed().as_micros() as u64;
+        SAFE_WAITS[0].fetch_add(1, Ordering::Relaxed);
+        SAFE_WAITS[1].fetch_add(us, Ordering::Relaxed);
+        if !free && !crate::gpu::shutting_down() {
+            let n = SAFE_WAITS[2].fetch_add(1, Ordering::Relaxed);
+            if n < 20 {
+                crate::warn!("native exec: alone mode: display buffer {index} still shown or queued after a second at the executor's flip {}: the work after the title's wait for it goes on", self.flips);
             }
         }
     }
@@ -21129,6 +21203,16 @@ impl Lister {
     }
 
     fn dispatch(&mut self, mut d: Disp, unl: &[u32]) -> Result<(), String> {
+        // (Diagnosis: the title's TAA with an upscaler chosen, the path it takes, said at powers
+        // of two: a batch's or a member's do not reach the upscaler's hook.)
+        if super::upscale::active() && super::upscale::post_index(d.prog.hash) == Some(0) {
+            static N: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+            let k = if !d.batch.is_empty() { 0 } else if d.rec.pre.member.is_some() { 1 } else { 2 };
+            let n = N[k].fetch_add(1, Ordering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                crate::info!("native upscaler: the title's TAA at flip {} as {} ({n} so far; {} more in its batch)", self.flips, ["a batch's first", "a run's member", "a dispatch of its own"][k], d.batch.len());
+            }
+        }
         if d.batch.is_empty() {
             return self.dispatch_one(d, unl);
         }
@@ -21309,6 +21393,160 @@ impl Lister {
         crate::info!("native exec: the {} ({:016x}) at flip {}: {}", super::upscale::POST_NAMES[pi], prog.hash, self.flips, parts.join("; "));
     }
 
+    /// Stage B of the upscalers (`upscale::PLAN`): the title's composite, just recorded at the
+    /// render size, drawn again with its pipeline at the upscaler's output size into native's own
+    /// image, the upscaled image in the TAA output's place and the depth of field's tiles
+    /// enlarged to match (nearest: its pixel stage reads them at its position / 16), its viewport
+    /// and scissor scaled. The title's own composite stays for whatever else reads it; the output
+    /// pass then reads ours (`upscale::DONE`, `upscale_output_pass`).
+    fn upscale_composite(&mut self, key: u64, vrec: &[u32], prog: &'static Prog, rec: &[u32], p: &super::draws::Plan, loads: [Vec<(u32, u64, u32)>; 2]) {
+        use rdna::translate::native::HandleKind as H;
+        let Some(plan) = super::upscale::take_plan(self.flips) else { return };
+        let (r, o) = (plan.r, plan.o);
+        let Some(t0) = p.colors[0].as_ref() else { return };
+        // (The scene's composite: its own target at the render size, one colour target, no
+        // depth, a plain draw; else not this frame's, and the output pass reads the title's.)
+        if (t0.key.width, t0.key.height) != r || p.depth.is_some() || p.colors[1..].iter().any(Option::is_some) || !matches!(p.args, ::native::exec::DrawArgs::Direct { .. }) {
+            super::upscale::stage_b_note(format!("the composite at flip {} draws into {}x{} with other attachments or arguments than expected (render {}x{})", self.flips, t0.key.width, t0.key.height, r.0, r.1));
+            return;
+        }
+        let tiles = (r.0.div_ceil(16), r.1.div_ceil(16));
+        let mut rec2 = rec.to_vec();
+        let (mut taa_n, mut tile_src, mut tile_at) = (0, None, Vec::new());
+        for h in &prog.layout.handles {
+            let storage = matches!(h.kind, H::Storage { .. } | H::StorageMips { .. });
+            let Some(&i) = rec.get(h.at as usize) else { continue };
+            let Some((k, n)) = self.img.image_at(i, storage) else { continue };
+            if k.base == plan.taa_base && (k.width, k.height) == r && !storage {
+                rec2[h.at as usize] = plan.up_index;
+                taa_n += 1;
+            } else if (k.width, k.height) == tiles && !matches!(h.kind, H::StorageMips { .. }) {
+                tile_src = Some((n.image, n.desc.format));
+                tile_at.push((h.at as usize, storage));
+            }
+        }
+        let Some((tile_img, tile_fmt)) = tile_src.filter(|_| taa_n > 0) else {
+            super::upscale::stage_b_note(format!("the composite at flip {} reads {taa_n} TAA output(s) and {} depth-of-field tile view(s) of {}x{}: not drawn again", self.flips, tile_at.len(), tiles.0, tiles.1));
+            return;
+        };
+        let storage_tiles = tile_at.iter().any(|t| t.1);
+        let imgs = match super::upscale::stage_b_images(&mut self.ex, &mut self.img, t0.key.format, o, tile_fmt, (o.0.div_ceil(16), o.1.div_ceil(16)), storage_tiles) {
+            Ok(x) => x,
+            Err(e) => {
+                super::upscale::stage_b_failed(e);
+                return;
+            }
+        };
+        for &(at, storage) in &tile_at {
+            rec2[at] = if storage { imgs.tile_storage.unwrap_or(rec2[at]) } else { imgs.tile_sampled };
+        }
+        // (The tiles enlarged, nearest, before the draw reads them.)
+        let device = self.ex.gpu.device.clone();
+        let (src, dst) = (tile_img, imgs.tile_image);
+        let (tw, th, ow, oh) = (tiles.0 as i32, tiles.1 as i32, o.0.div_ceil(16) as i32, o.1.div_ceil(16) as i32);
+        let blit = self.ex.hook_tagged(super::upscale::TAG_TILES, Box::new(move |cb| {
+            let sub = ash::vk::ImageSubresourceLayers { aspect_mask: ash::vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 };
+            let region = ash::vk::ImageBlit {
+                src_subresource: sub,
+                src_offsets: [ash::vk::Offset3D::default(), ash::vk::Offset3D { x: tw, y: th, z: 1 }],
+                dst_subresource: sub,
+                dst_offsets: [ash::vk::Offset3D::default(), ash::vk::Offset3D { x: ow, y: oh, z: 1 }],
+            };
+            unsafe { device.cmd_blit_image(cb, src, ash::vk::ImageLayout::GENERAL, dst, ash::vk::ImageLayout::GENERAL, &[region], ash::vk::Filter::NEAREST) };
+        }));
+        if let Err(e) = blit {
+            super::upscale::stage_b_failed(format!("the tiles' copy: {e}"));
+            return;
+        }
+        // (The title's viewport and scissor scaled to the output size.)
+        let (fx, fy) = (o.0 as f32 / r.0 as f32, o.1 as f32 / r.1 as f32);
+        let mut dy = p.dynamic;
+        dy.viewport.x *= fx;
+        dy.viewport.y *= fy;
+        dy.viewport.width *= fx;
+        dy.viewport.height *= fy;
+        let sc = p.dynamic.scissor;
+        let sx = |v: i32| ((v as f32 * fx).round() as i32).clamp(0, o.0 as i32);
+        let sy = |v: i32| ((v as f32 * fy).round() as i32).clamp(0, o.1 as i32);
+        let (x0, y0) = (sx(sc.offset.x), sy(sc.offset.y));
+        let (x1, y1) = (sx(sc.offset.x.saturating_add(sc.extent.width as i32)), sy(sc.offset.y.saturating_add(sc.extent.height as i32)));
+        dy.scissor = ash::vk::Rect2D { offset: ash::vk::Offset2D { x: x0, y: y0 }, extent: ash::vk::Extent2D { width: (x1 - x0).max(0) as u32, height: (y1 - y0).max(0) as u32 } };
+        let targets = ::native::exec::Targets { colors: [Some(imgs.comp_view), None, None, None, None, None, None, None], depth: None, extent: o, ds_clear: None };
+        let Some(pipe) = self.gfx.get(&key).and_then(|x| x.as_ref()) else { return };
+        self.ex.rec_loads = loads;
+        let r2 = self.ex.draw(pipe, vrec, Some(&rec2), &targets, &dy, p.args);
+        self.ex.rec_loads = [Vec::new(), Vec::new()];
+        // (Ours written before the output pass reads it: the pass ended, a full barrier.)
+        let r3 = self.ex.hook_tagged(super::upscale::TAG_COMPOSITE, Box::new(|_| {}));
+        if let Err(e) = r2.and(r3) {
+            super::upscale::stage_b_failed(format!("the composite's second draw: {e}"));
+            return;
+        }
+        super::upscale::note_done(super::upscale::Done { flip: self.flips, comp_base: t0.key.base, r, o, index: imgs.comp_sampled }, tiles, taa_n, tile_at.len());
+    }
+
+    /// Stage B (`upscale::DONE`): the output pass reads native's composite at the upscaler's
+    /// output size in the title's composite's place, its size constants (the scene image's
+    /// width, height and their reciprocals, f32, as its bicubic reads them) given for ours: in
+    /// its record where it holds them, else in the mirror around its draw (put back after it,
+    /// `upscale::output_pass_restore`).
+    fn upscale_output_pass(ex: &mut ::native::exec::Exec, img: &super::images::Reg, flip: u64, prog: &'static Prog, rec: &mut [u32], ranges: Vec<(usize, u64, u64)>) -> Option<super::upscale::Stash> {
+        use rdna::translate::native::HandleKind as H;
+        let done = super::upscale::take_done(flip)?;
+        let (r, o) = (done.r, done.o);
+        let mut n = 0;
+        for h in &prog.layout.handles {
+            let storage = matches!(h.kind, H::Storage { .. } | H::StorageMips { .. });
+            let Some(&i) = rec.get(h.at as usize) else { continue };
+            let Some((k, _)) = img.image_at(i, storage) else { continue };
+            if k.base == done.comp_base && (k.width, k.height) == r && !storage {
+                rec[h.at as usize] = done.index;
+                n += 1;
+            }
+        }
+        if n == 0 {
+            super::upscale::stage_b_note(format!("the output pass at flip {flip} does not read the composite at {:#x} {}x{}: it scales the title's", done.comp_base, r.0, r.1));
+            return None;
+        }
+        // (Its size constants: in the record's words, or in a buffer it reads.)
+        let mut in_rec = 0;
+        while let Some(i) = super::upscale::size_consts_at(rec, r) {
+            super::upscale::size_consts_put(&mut rec[i..i + 4], o);
+            in_rec += 1;
+        }
+        let mut at = None;
+        for &(_, base, size) in &ranges {
+            if size == 0 || size > 1 << 16 || !readable(base, size) {
+                continue;
+            }
+            // SAFETY: guest memory, readable as checked; the title's constants for this draw.
+            let words = unsafe { std::slice::from_raw_parts(base as *const u32, (size / 4) as usize) };
+            if let Some(i) = super::upscale::size_consts_at(words, r) {
+                at = Some(base + 4 * i as u64);
+                break;
+            }
+        }
+        let stash = at.and_then(|a| super::upscale::output_pass_patch(ex, a, o));
+        // (Not found: where it reads from, the first time, to find them.)
+        if in_rec == 0 && at.is_none() {
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Ordering::Relaxed) {
+                let floats = |w: &[u32]| w.iter().map(|&x| f32::from_bits(x)).map(|f| if f.is_finite() && f.abs() < 1e7 { format!("{f}") } else { "-".into() }).collect::<Vec<_>>().join(" ");
+                let mut parts = vec![format!("record {} words [{}]", rec.len(), floats(&rec[..rec.len().min(48)]))];
+                for (res, base, size) in &ranges {
+                    let ok = *size > 0 && readable(*base, (*size).min(256));
+                    // SAFETY: guest memory, readable as checked.
+                    let w = if ok { floats(unsafe { std::slice::from_raw_parts(*base as *const u32, ((*size).min(256) / 4) as usize) }) } else { "unreadable".into() };
+                    let what = if *res == usize::MAX { "GPU load".to_string() } else { format!("r{res}") };
+                    parts.push(format!("{what} {base:#x}+{size:#x} [{w}]"));
+                }
+                crate::info!("native upscaler: the output pass's inputs at flip {flip} (its size constants for {}x{} not found): {}", r.0, r.1, parts.join("; "));
+            }
+        }
+        super::upscale::note_output_pass(n, in_rec, at, stash.is_some());
+        stash
+    }
+
     /// After the title's TAA dispatch with an upscaler chosen (`upscale::after_taa`): its colour,
     /// depth, motion vectors and output found by the record's handles (`upscale::taa_res`), a
     /// storage view of its output, and its exposure's device address in the mirror.
@@ -21318,9 +21556,13 @@ impl Lister {
         let img = &self.img;
         let find = |r: usize, storage: bool| at(r).and_then(|i| img.image_at(i, storage)).map(|(k, n)| (k, super::upscale::img_of(n)));
         let (Some(c), Some(dp), Some(m), Some(o)) = (find(res[0], false), find(res[1], false), find(res[2], false), find(res[3], true)) else {
-            static SAID: AtomicBool = AtomicBool::new(false);
-            if !SAID.swap(true, Ordering::Relaxed) {
-                crate::warn!("native upscaler: the TAA's images were not all found by its record's handles (resources {:?}): the title's TAA alone this frame", &res[..4]);
+            // (Said the first time and then at powers of two, with which were not found and
+            // their heap indices.)
+            static N: AtomicU64 = AtomicU64::new(0);
+            let n = N.fetch_add(1, Ordering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                let which: Vec<String> = [(res[0], false), (res[1], false), (res[2], false), (res[3], true)].iter().filter(|&&(r, st)| find(r, st).is_none()).map(|&(r, st)| format!("r{r} ({}){}", at(r).map_or("no handle".to_string(), |i| img.image_at_why(i, st)), if st { " (storage)" } else { "" })).collect();
+                crate::warn!("native upscaler: the TAA's images not all found by its record's handles at flip {} ({n} so far): {}: the title's TAA alone those frames", self.flips, which.join(", "));
             }
             return;
         };
@@ -21340,7 +21582,7 @@ impl Lister {
         let mirror = &self.ex.mirror;
         let exposure = constants.filter(|&b| mirror.contains(b, 4)).map_or(0, |b| mirror.address + (b - mirror.base));
         let t = super::upscale::TaaInputs { color: c, depth: dp, motion: m, output: o, output_view: view, exposure };
-        super::upscale::after_taa(&mut self.ex, self.flips, &t);
+        super::upscale::after_taa(&mut self.ex, &mut self.img, self.flips, &t);
     }
 
     fn dispatch_one(&mut self, mut d: Disp, unl: &[u32]) -> Result<(), String> {
@@ -21704,7 +21946,7 @@ impl Lister {
         // while it still logs.)
         let post = super::upscale::post_index(d.prog.hash).filter(|&pi| super::upscale::post_logging(pi)).map(|pi| (pi, d.w.buffer_ranges(d.rec.user(), d.rec.code(), &mut super::shadow::Guest)));
         // (The title's TAA with an upscaler chosen: its constants' address, the exposure's.)
-        let taa_k = (super::upscale::choice() != super::upscale::Choice::Off && super::upscale::post_index(d.prog.hash) == Some(0)).then(|| {
+        let taa_k = (super::upscale::active() && super::upscale::post_index(d.prog.hash) == Some(0)).then(|| {
             let k = super::upscale::taa_res()[4];
             d.w.buffer_ranges(d.rec.user(), d.rec.code(), &mut super::shadow::Guest).into_iter().find(|r| r.0 == k).map(|r| r.1)
         });
@@ -22071,6 +22313,23 @@ impl Lister {
         if !d.vs.0.layout.handles.is_empty() {
             self.img.prepare(&mut self.ex, &d.vs.0.layout, &vrec, d.vs.0.hash).map_err(|e| format!("vs {:016x}: its images: {e}", d.vs.0.hash))?;
         }
+        // (Stage B of the upscalers, `upscale::PLAN`: the post chain's draws, the output pass's
+        // buffers read before its record is taken, the composite's own loads kept for its
+        // second draw.)
+        let post = d.ps.as_ref().and_then(|x| super::upscale::post_index(x.0.hash).map(|pi| (pi, x.0)));
+        let out_ranges = match (post, d.ps.as_ref()) {
+            (Some((2, _)), Some(x)) if super::upscale::done_for(self.flips) => {
+                // (Its buffers, and the loads it reads on the GPU: the size constants are one.)
+                let mut v: Vec<(usize, u64, u64)> = x.2.srcs().gpu.iter().map(|&(a, n)| (usize::MAX, a, 4 * n as u64)).collect();
+                v.extend(x.1.buffer_ranges(x.2.user(), x.2.code(), &mut super::shadow::Guest));
+                Some(v)
+            }
+            _ => None,
+        };
+        let comp_loads = match post {
+            Some((1, _)) if super::upscale::plan_for(self.flips) => Some([d.vs_own_loads.clone(), d.ps_own_loads.clone()]),
+            _ => None,
+        };
         let prec = match d.ps.take() {
             Some((prog, w, rec)) => {
                 let mut rec = rec.into_vec_in(std::mem::take(&mut self.rec_bufs[1]), grave_on().then_some(&mut self.grave));
@@ -22222,6 +22481,11 @@ impl Lister {
                 }
             }
         }
+        let mut out_restore = None;
+        let mut prec = prec;
+        if let (Some((2, prog)), Some(ranges), Some((rec, _))) = (post, out_ranges, prec.as_mut()) {
+            out_restore = Self::upscale_output_pass(&mut self.ex, &self.img, self.flips, prog, rec, ranges);
+        }
         let r = if d.item_of.is_empty() {
             self.ex.draw(pipe, &vrec, prec.as_ref().map(|x| &x.0[..]), &targets, &p.dynamic, p.args)
         } else {
@@ -22243,7 +22507,13 @@ impl Lister {
         self.ex.draw_join = (false, None, None);
         self.ex.when = None;
         self.ex.rec_loads = [Vec::new(), Vec::new()];
+        if let Some(stash) = out_restore {
+            super::upscale::output_pass_restore(&mut self.ex, stash);
+        }
         r?;
+        if let (Some((1, prog)), Some(loads), Some((rec, _))) = (post, comp_loads, prec.as_ref()) {
+            self.upscale_composite(key, &vrec, prog, rec, p, loads);
+        }
         if probe {
             self.probed = true;
             if let Some((s, _)) = p.depth.as_ref() {

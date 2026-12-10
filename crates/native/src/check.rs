@@ -356,7 +356,7 @@ impl Registry for HeapRegistry<'_> {
         if let Some(&i) = self.sampler_ix.get(&(*s, compare)) {
             return Ok(i);
         }
-        let smp = self.gpu.sampler_from(s, compare, 0)?;
+        let smp = self.gpu.sampler_from(s, compare, 0, 0)?;
         let i = self.samplers.len() as u32;
         self.gpu.heap_put(rdna::translate::native::HEAP_SAMPLERS, i, ash::vk::ImageView::null(), smp);
         self.samplers.push(smp);

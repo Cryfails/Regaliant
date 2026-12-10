@@ -1834,6 +1834,9 @@ impl Gpu {
             .shader_sampled_image_array_non_uniform_indexing(have12.shader_sampled_image_array_non_uniform_indexing == vk::TRUE)
             .shader_storage_image_array_non_uniform_indexing(have12.shader_storage_image_array_non_uniform_indexing == vk::TRUE)
             .timeline_semaphore(true)
+            // (A depth-stencil image's depth alone in a barrier, as the upscalers' libraries
+            // record them: without it the validation layer refuses those barriers, run -234717.)
+            .separate_depth_stencil_layouts(have12.separate_depth_stencil_layouts == vk::TRUE)
             .draw_indirect_count(have12.draw_indirect_count == vk::TRUE)
             .scalar_block_layout(have12.scalar_block_layout == vk::TRUE)
             .sampler_mirror_clamp_to_edge(have12.sampler_mirror_clamp_to_edge == vk::TRUE)
@@ -2533,8 +2536,9 @@ impl Gpu {
     /// mipmapped linear samplers, mirror-once as mirror-clamp, and a sampler
     /// without mip filtering held to its base level. (Without these the
     /// executor's surface textures came out softer than main's: the packed
-    /// G-buffer's fine detail 7-13% weaker.)
-    pub fn sampler_from(&self, s: &[u32; 4], compare: bool, aniso_pc: u32) -> Result<vk::Sampler, String> {
+    /// G-buffer's fine detail 7-13% weaker.) `bias16`: the upscalers' texture bias added to the
+    /// same surface samplers' own, in 1/16 steps (0 without an upscaler).
+    pub fn sampler_from(&self, s: &[u32; 4], compare: bool, aniso_pc: u32, bias16: i32) -> Result<vk::Sampler, String> {
         let b = |v: u32, lo: u32, n: u32| (v >> lo) & ((1 << n) - 1);
         let mirror_once = if self.mirror_clamp { vk::SamplerAddressMode::MIRROR_CLAMP_TO_EDGE } else { vk::SamplerAddressMode::MIRRORED_REPEAT };
         let addr = |m: u32| match m {
@@ -2568,7 +2572,10 @@ impl Gpu {
             _ => vk::CompareOp::NEVER,
         };
         let aniso = b(s[0], 9, 3);
-        let raise = aniso_pc > 1 && !compare && mip == 2 && b(s[2], 22, 2) >= 1 && b(s[2], 20, 2) >= 1;
+        // (The title's surface textures: mipmapped, filtered linearly, not compared.)
+        let surface = !compare && mip == 2 && b(s[2], 22, 2) >= 1 && b(s[2], 20, 2) >= 1;
+        let raise = aniso_pc > 1 && surface;
+        let lod_bias = lod_bias + if surface { bias16 as f32 / 16.0 } else { 0.0 };
         let min_lod = b(s[1], 0, 12) as f32 / 256.0;
         let max_lod = b(s[1], 12, 12) as f32 / 256.0;
         let ci = vk::SamplerCreateInfo::default()

@@ -1867,7 +1867,10 @@ pub const GK_GATHER: u8 = 5;
 pub const GK_UPLOAD: u8 = 6;
 pub const GK_START: u8 = 7;
 pub const GK_END: u8 = 8;
-pub const GK_NAMES: [&str; 9] = ["dispatches", "draws", "guard passes", "records' copies", "barriers", "write-back gathers", "uploads and imports' copies", "command buffers' starts (the idle before them)", "command buffers' ends"];
+/// Work recorded by a hook (`Exec::hook_tagged`, the upscalers'), with the full barrier before
+/// it; its tag in the hash's place.
+pub const GK_HOOK: u8 = 9;
+pub const GK_NAMES: [&str; 10] = ["dispatches", "draws", "guard passes", "records' copies", "barriers", "write-back gathers", "uploads and imports' copies", "command buffers' starts (the idle before them)", "command buffers' ends", "hooks (the upscalers' work, with the barrier before)"];
 
 /// The graphics state a command buffer holds, as `draw` last set it (`Exec::gfx_state`): what a
 /// draw would set to the same values is left as it is. Reset for each command buffer begun.
@@ -3145,9 +3148,15 @@ impl Exec {
     /// it, with a barrier over its own after it; the dispatches after it bind their pipelines and
     /// sets again (the hook's work binds its own).
     pub fn hook(&mut self, f: defer::Hook) -> Result<(), String> {
+        self.hook_tagged(0, f)
+    }
+
+    /// `hook` with `tag` on its GPU profile mark (`GK_HOOK`).
+    pub fn hook_tagged(&mut self, tag: u64, f: defer::Hook) -> Result<(), String> {
         let cb = self.cb()?;
         self.full_barrier(cb);
         unsafe { self.rc.cmd_hook(cb, f) };
+        self.gmark(cb, GK_HOOK, tag);
         self.full_barrier(cb);
         self.stats.full_barriers += 2;
         self.cbind = None;
@@ -4362,7 +4371,7 @@ impl Exec {
         if !g.reset || g.used >= GPROF_QUERIES || g.marks.len() >= GPROF_MARKS {
             return;
         }
-        if !g.segments || matches!(kind, GK_START | GK_END | GK_BARRIER | GK_GATHER | GK_GUARD | GK_UPLOAD) {
+        if !g.segments || matches!(kind, GK_START | GK_END | GK_BARRIER | GK_GATHER | GK_GUARD | GK_UPLOAD | GK_HOOK) {
             unsafe { self.rc.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, g.pool, g.used) };
             g.stamps.push(g.used);
             g.used += 1;

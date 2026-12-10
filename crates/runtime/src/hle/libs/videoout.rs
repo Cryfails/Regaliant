@@ -411,7 +411,8 @@ fn vblank_thread() {
                 }
                 PACE_NS.store(pace.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                 if p.count <= 3 || p.count % 600 == 0 {
-                    crate::info!("flip #{} -> buffer {} (arg {:#x})", p.count, f.index, f.arg);
+                    use std::sync::atomic::Ordering::Relaxed;
+                    crate::info!("flip #{} -> buffer {} (arg {:#x}); flips queued now {}, at most {} since the last line, the queue full {} times so far", p.count, f.index, f.arg, p.pending.len(), PENDING_MAX.swap(0, Relaxed), QUEUE_FULL.load(Relaxed));
                 }
                 if f.index >= 0 {
                     show = p.buffers[f.index as usize];
@@ -460,6 +461,11 @@ fn port<R>(handle: i32, f: impl FnOnce(&mut Port) -> R) -> Result<R, i32> {
 /// the flip the work they record belongs to by it: the next one).
 pub static QUEUED_FLIP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// The most flips queued at once since the last `flip #` line, and the times a flip found the
+/// queue full (diagnosis).
+static PENDING_MAX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static QUEUE_FULL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Queues a flip of `index` (-1 = blank). Used by sceVideoOutSubmitFlip and by
 /// GPU flips (sceAgcDcbSetFlip) when the command processor reaches them.
 pub fn submit_flip(handle: i32, index: i32, arg: i64, tag: u64) -> i32 {
@@ -468,9 +474,11 @@ pub fn submit_flip(handle: i32, index: i32, arg: i64, tag: u64) -> i32 {
             return ERR_INVALID_INDEX;
         }
         if p.pending.len() >= 16 {
+            QUEUE_FULL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return ERR_FLIP_QUEUE_FULL;
         }
         p.pending.push_back(Flip { index, arg, submit_tsc: unsafe { core::arch::x86_64::_rdtsc() }, ready: true, ticket: 0, tag });
+        PENDING_MAX.fetch_max(p.pending.len() as u64, std::sync::atomic::Ordering::Relaxed);
         QUEUED_FLIP.store(p.count as u64 + p.pending.len() as u64, std::sync::atomic::Ordering::Relaxed);
         FLIP_READY.wake();
         0
@@ -489,10 +497,12 @@ pub fn reserve_flip(handle: i32, index: i32, arg: i64, tag: u64) -> Result<u64, 
             return Err(ERR_INVALID_INDEX);
         }
         if p.pending.len() >= 16 {
+            QUEUE_FULL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Err(ERR_FLIP_QUEUE_FULL);
         }
         let ticket = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         p.pending.push_back(Flip { index, arg, submit_tsc: unsafe { core::arch::x86_64::_rdtsc() }, ready: false, ticket, tag });
+        PENDING_MAX.fetch_max(p.pending.len() as u64, std::sync::atomic::Ordering::Relaxed);
         QUEUED_FLIP.store(p.count as u64 + p.pending.len() as u64, std::sync::atomic::Ordering::Relaxed);
         Ok(ticket)
     })
@@ -507,6 +517,25 @@ pub fn commit_flip(ticket: u64) {
             f.ready = true;
             FLIP_READY.wake();
         }
+    }
+}
+
+/// Waits until display buffer `index` is neither scanned out nor queued, woken by each flip, at
+/// most until `deadline` (the native line's alone mode, `WaitUntilSafeForRendering`): whether it
+/// is free.
+pub fn wait_buffer_free(handle: i32, index: i32, deadline: Instant) -> bool {
+    let mut g = PORT.lock();
+    loop {
+        let busy = handle == 1 && g.as_ref().is_some_and(|p| p.current == index || p.pending.iter().any(|f| f.index == index));
+        if !busy {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= deadline || crate::gpu::shutting_down() {
+            return false;
+        }
+        // (Woken by the vblank thread's flips; at most 2 ms apart for the shutdown's look.)
+        FLIP_CV.wait_until(&mut g, deadline.min(now + Duration::from_millis(2)));
     }
 }
 

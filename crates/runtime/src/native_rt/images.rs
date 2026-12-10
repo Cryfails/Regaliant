@@ -334,6 +334,9 @@ pub struct Reg {
     /// Attachment views by (image, format, level, layer).
     att: HashMap<(ImageKey, i32, u32, u32), vk::ImageView>,
     made_samplers: Vec<vk::Sampler>,
+    /// The player's texture filtering and the upscalers' texture bias the samplers were made
+    /// for (`samplers_follow`).
+    sampler_gen: (u32, i32),
     dummies: HashMap<(i32, bool, u8), (NImage, vk::ImageView)>,
     /// The heap indices (and whether storage) a dummy view was put at since
     /// the last sync (the trace's lines say so).
@@ -3063,6 +3066,21 @@ impl Reg {
         Some(i)
     }
 
+    /// An index of the executor's own part of the heap (`local_index`'s, from the top) for a
+    /// view of native's own images (the upscalers' stage B): no T# behind it, so nothing of the
+    /// title's names it but the records native patches. None once that part is full.
+    pub fn own_index(&mut self, storage: bool, class: rdna::translate::NumClass) -> Option<u32> {
+        let (s, c) = (storage as usize, super::shadow::class_slot(class));
+        let (_, (floor, top)) = ::native::gpu::heap_parts(storage, class);
+        let next = if self.local_next[s][c] == 0 { top } else { self.local_next[s][c] };
+        if next < floor + 1 {
+            return None;
+        }
+        let i = next - 1;
+        self.local_next[s][c] = i;
+        Some(i)
+    }
+
     /// Whether sampled heap index `i` holds a depth view made and current (`make_view`'s depth
     /// surfaces; a made view is not made again by `prepare`): a depth-compare program's command
     /// binding it takes its variant that compares on the GPU's sampler (`exec::Run::depth_entries`).
@@ -3091,8 +3109,30 @@ impl Reg {
         }
         let (raw, _) = self.registered(i, storage)?;
         let k = Images::key_of(&Tsharp::decode(&raw))?;
+        // (A texture over a depth surface reads that surface's depth, as its view is made (the
+        // view route's `depth_key`): that image. Until 2026-12-11 the image of the texture's own
+        // format was given where one had been made before the surface (the scene's depth read
+        // as R32_SFLOAT at 2560x1440: an image no draw wrote, the upscaler's depth), and none
+        // where none had (after a change of the render size: FSR passed over, run -234212).)
+        if !storage {
+            let depth = self.at_base.get(&k.base).and_then(|v| v.iter().filter(|d| crate::gpu::images::is_depth(d.format) && d.width == k.width && d.height == k.height && self.images.contains_key(d)).max_by_key(|d| d.layers).copied());
+            if let Some(dk) = depth {
+                return self.images.get(&dk).map(|img| (dk, &img.n));
+            }
+        }
         let rk = self.resolved(&k);
         self.images.get(&rk).map(|img| (rk, &img.n))
+    }
+
+    /// Why `image_at` found no image at heap index `i` (diagnosis): the step that failed, the key,
+    /// what it resolves to and the images at its base.
+    pub fn image_at_why(&self, i: u32, storage: bool) -> String {
+        let Some((raw, _)) = self.registered(i, storage) else { return format!("index {i}: nothing registered") };
+        let Some(k) = Images::key_of(&Tsharp::decode(&raw)) else { return format!("index {i}: its T# has no key ({raw:08x?})") };
+        let rk = self.resolved(&k);
+        let fmt = |k: &ImageKey| format!("{:#x} {:?} {}x{} l{} m{}", k.base, k.format, k.width, k.height, k.layers, k.levels);
+        let here: Vec<String> = self.at_base.get(&k.base).map(|v| v.iter().map(|x| format!("{}{}", fmt(x), if self.images.contains_key(x) { "" } else { " (not made)" })).collect()).unwrap_or_default();
+        format!("index {i}: key {}{}, {}; at its base: [{}]", fmt(&k), if rk != k { format!(" resolved to {}", fmt(&rk)) } else { String::new() }, if self.images.contains_key(&rk) { "made" } else { "not made" }, here.join("; "))
     }
 
     /// The class of the view registered at heap index `i` (`exec::Run::image_classes`).
@@ -3268,9 +3308,9 @@ impl Reg {
         }
         let r: Result<(), String> = (|| {
             let (s, c) = self.samplers.get(&i).copied().ok_or_else(|| format!("sampler {i} not given by the registry"))?;
-            // (The player's texture filtering as main's samplers take it.)
-            let aniso_pc = crate::gpu::images::ANISO.load(std::sync::atomic::Ordering::Relaxed) as u32;
-            let smp = ex.gpu.sampler_from(&s, c, aniso_pc)?;
+            // (The player's texture filtering and the upscalers' bias they were made for.)
+            let (aniso_pc, bias16) = self.sampler_gen;
+            let smp = ex.gpu.sampler_from(&s, c, aniso_pc, bias16)?;
             ex.heap_put(HEAP_SAMPLERS, i, vk::ImageView::null(), smp);
             self.made_samplers.push(smp);
             self.stats.samplers += 1;
@@ -4100,6 +4140,32 @@ impl Reg {
     /// writer (a draw's target: its pixel program, 0 without one): the same frame of an alone run
     /// and a verify run at one place compared pass by pass. `programs.txt` lists the frame's
     /// dispatches and draws in order, each draw with its targets, blend words and write masks.
+    /// At each flip: the samplers made again from their next use when the player's texture
+    /// filtering or the upscalers' texture bias changed (`upscale::mip_bias16`), so that either
+    /// takes effect at once; the old ones destroyed once the GPU is past the work recorded so far.
+    /// (Until 2026-12-11 a sampler was made once: a Texture Filtering change reached only those
+    /// made after it.)
+    pub fn samplers_follow(&mut self, ex: &mut Exec) {
+        let want = (crate::gpu::images::ANISO.load(std::sync::atomic::Ordering::Relaxed) as u32, super::upscale::mip_bias16());
+        if want == self.sampler_gen {
+            return;
+        }
+        let was = std::mem::replace(&mut self.sampler_gen, want);
+        let old = std::mem::take(&mut self.made_samplers);
+        self.made.retain(|k, _| k.1 != 2);
+        if !old.is_empty() {
+            crate::info!("native exec: {} sampler(s) made again from their next use: texture filtering {} -> {}, the upscalers' texture bias {:+.2} -> {:+.2}", old.len(), was.0, want.0, was.1 as f32 / 16.0, want.1 as f32 / 16.0);
+            let device = ex.gpu.device.clone();
+            ex.retire_fn(Box::new(move || {
+                for s in old {
+                    // SAFETY: the GPU is past every use (`retire_fn`); the heap's entries are
+                    // made again with new samplers before their next use.
+                    unsafe { device.destroy_sampler(s, None) };
+                }
+            }));
+        }
+    }
+
     pub fn frame_dump_tick(&mut self, ex: &mut Exec, flip: u64) {
         if let Some((order, by)) = self.frame_touched.take() {
             let Some(dir) = crate::run_dir() else { return };

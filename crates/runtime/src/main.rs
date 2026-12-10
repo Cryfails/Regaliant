@@ -1283,7 +1283,9 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 }
             }
             "stacks" => {
-                info!("guest thread stacks:\n{}", thread_summary_ex(true));
+                // (Ours first: the native renderer's threads among them, which no guest wait
+                // record names.)
+                info!("our threads:\n{}guest thread stacks:\n{}", host_thread_stacks(), thread_summary_ex(true));
                 Ok(())
             }
             "status" => {
@@ -2034,7 +2036,7 @@ fn host_thread_stacks() -> String {
     let mut named: Vec<(String, u32)> = tids
         .into_iter()
         .map(|t| (guestprof::thread_description(t), t))
-        .filter(|(n, _)| (n.starts_with("gpu") || n.starts_with("fe2") || n.starts_with("host") || n.starts_with("forward") || n.starts_with("vblank") || n.starts_with("prepare")) && !n.starts_with("gpu-precompile"))
+        .filter(|(n, _)| (n.starts_with("gpu") || n.starts_with("fe2") || n.starts_with("host") || n.starts_with("forward") || n.starts_with("vblank") || n.starts_with("prepare") || (n.starts_with("native") && !n.starts_with("native-prebuild"))) && !n.starts_with("gpu-precompile"))
         .collect();
     named.sort();
     let mut s = String::new();

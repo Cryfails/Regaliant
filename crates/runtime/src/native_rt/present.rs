@@ -534,9 +534,10 @@ pub fn request_burst(name: String, count: u32, width: u32) {
     *OWN_BURST.lock() = Some(OwnBurst { name, left: count, index: 0, width: width.clamp(64, 3840) });
 }
 
-/// The next burst frame's name and capture, `rw`x`rh` the picture's size in the window: None
-/// while no burst is asked for.
-unsafe fn own_burst_frame(o: &mut Own, f: usize, rw: u32, rh: u32, picture: u64) -> Option<()> {
+/// The next burst frame's name and capture, `rw`x`rh` the picture's size in the window and
+/// `sw`x`sh` the picture's own (a burst wider than the window's picture is taken from the
+/// picture itself, up to its full size: the upscalers' pixels): None while no burst is asked for.
+unsafe fn own_burst_frame(o: &mut Own, f: usize, rw: u32, rh: u32, sw: u32, sh: u32, picture: u64) -> Option<()> {
     let (name, index, width) = {
         let mut g = OWN_BURST.lock();
         let b = g.as_mut()?;
@@ -550,9 +551,10 @@ unsafe fn own_burst_frame(o: &mut Own, f: usize, rw: u32, rh: u32, picture: u64)
         r
     };
     let dir = crate::run_dir()?;
-    let w = width.min(rw.max(1));
-    let h = ((rh as u64 * w as u64 + rw as u64 / 2) / rw.max(1) as u64).max(1) as u32;
-    if let Err(e) = unsafe { own_cap(o, w, h) } {
+    let (bw, bh) = if width > rw { (sw, sh) } else { (rw, rh) };
+    let w = width.min(bw.max(1));
+    let h = ((bh as u64 * w as u64 + bw as u64 / 2) / bw.max(1) as u64).max(1) as u32;
+    if let Err(e) = unsafe { own_cap(o, w, h, f) } {
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
             crate::warn!("native present: no burst capture ({e})");
@@ -574,14 +576,26 @@ unsafe fn own_burst_frame(o: &mut Own, f: usize, rw: u32, rh: u32, picture: u64)
     Some(())
 }
 
-/// The capture made (or made again) at `w`x`h` in the swapchain's format.
-unsafe fn own_cap(o: &mut Own, w: u32, h: u32) -> Result<(), String> {
+/// The capture made (or made again) at `w`x`h` in the swapchain's format, while frame in flight
+/// `current` records: the old one's frames in flight before are waited for and their pictures
+/// handed to the writer first. (Until 2026-12-11 every frame's fence was waited for, this
+/// frame's too, reset for its recording: a burst of another size than the one before hung the
+/// presenter for good, run -225116.)
+unsafe fn own_cap(o: &mut Own, w: u32, h: u32, current: usize) -> Result<(), String> {
     if o.cap.as_ref().is_some_and(|c| (c.width, c.height, c.format) == (w, h, o.format)) {
         return Ok(());
     }
     unsafe {
+        if o.cap.is_some() {
+            let others: Vec<vk::Fence> = o.fences.iter().enumerate().filter(|&(i, _)| i != current).map(|(_, &f)| f).collect();
+            if !others.is_empty() {
+                o.device.wait_for_fences(&others, true, u64::MAX).ok();
+            }
+            for i in (0..o.fences.len()).filter(|&i| i != current) {
+                own_cap_read(o, i);
+            }
+        }
         if let Some(old) = o.cap.take() {
-            o.device.wait_for_fences(&o.fences, true, u64::MAX).ok();
             own_cap_free(&o.device, old);
         }
         let d = &o.device;
@@ -1195,12 +1209,17 @@ fn own_show(p: Picture, hdr: bool) -> Option<Picture> {
         own_blit(&d, cmd, from, from_layout, (0, 0, fw, fh), dst, (rx, ry, rw, rh));
         // (A burst's frame: the window's picture as it is presented, blitted small and copied
         // to this frame's host buffer, `request_burst`.)
-        if o.readable && own_burst_frame(o, f, rw, rh, n).is_some() {
+        if o.readable && own_burst_frame(o, f, rw, rh, sw, sh, n).is_some() {
             let cap = o.cap.as_ref().expect("made by own_burst_frame");
             let (cw, ch) = (cap.width, cap.height);
             own_barrier(&d, cmd, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
             own_barrier(&d, cmd, cap.image, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
-            own_blit(&d, cmd, dst, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, (rx, ry, rw, rh), cap.image, (0, 0, cw, ch));
+            if cw > rw {
+                // (Wider than the window's picture: from the picture itself, its slot in GENERAL.)
+                own_blit(&d, cmd, o.slots[slot], vk::ImageLayout::GENERAL, (0, 0, sw, sh), cap.image, (0, 0, cw, ch));
+            } else {
+                own_blit(&d, cmd, dst, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, (rx, ry, rw, rh), cap.image, (0, 0, cw, ch));
+            }
             own_barrier(&d, cmd, cap.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
             let layers = vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 };
             let region = vk::BufferImageCopy::default().image_subresource(layers).image_extent(vk::Extent3D { width: cw, height: ch, depth: 1 });

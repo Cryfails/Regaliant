@@ -96,8 +96,8 @@ pub fn upscale_output() -> Option<(u32, u32)> {
     (v != 0).then_some(((v >> 32) as u32, v as u32))
 }
 
-/// Tests: `DS_UPSCALE_SCREEN=<w>x<h>` stands for the screen in a run without a window (the
-/// upscalers' render and output sizes as at that screen).
+/// Tests: `DS_UPSCALE_SCREEN=<w>x<h>` stands for the screen, a window's area too (the upscalers'
+/// render and output sizes as at that screen).
 fn test_screen() -> Option<(u32, u32)> {
     static V: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
     *V.get_or_init(|| {
@@ -426,7 +426,9 @@ pub fn tick() {
         crate::gpu::images::note_left_size((last >> 32) as u32, last as u32);
     }
     let pct = SCALE_PCT.load(Ordering::Relaxed);
-    let area = crate::gpu::vk::present::area().or_else(test_screen);
+    // (`DS_UPSCALE_SCREEN` before the window's area: the upscalers' sizes as at that screen in a
+    // test's small window.)
+    let area = test_screen().or_else(crate::gpu::vk::present::area);
     let headless_want = HEADLESS_WANT.load(Ordering::Relaxed);
     // An upscaler in the TAA's place: its Upscaling mode's size below the screen's, its output
     // at the screen's (`rsize` decides in a run without a window, for comparisons).

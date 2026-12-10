@@ -307,6 +307,10 @@ pub fn note_sl_present() {
 
 /// Whether an upscaler replaces the title's TAA now (chosen and ready).
 pub fn active() -> bool {
+    // (While native renders, its own upscalers decide: `native_rt::upscale::active`.)
+    if crate::native_rt::own() {
+        return crate::native_rt::upscale::active();
+    }
     ready(choice())
 }
 

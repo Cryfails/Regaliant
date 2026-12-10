@@ -15,6 +15,14 @@ use std::ffi::{CStr, c_char, c_void};
 use std::path::Path;
 
 type Ctx = *mut c_void;
+
+/// A context handed from the executor's thread to the recording worker's or to a retirement
+/// (the API's contexts are plain handles; every call on them goes through `Fsr`'s lock).
+#[derive(Clone, Copy, Debug)]
+pub struct Context(Ctx);
+
+// SAFETY: a handle, used only under the owner's lock.
+unsafe impl Send for Context {}
 type PfnCreate = unsafe extern "C" fn(*mut Ctx, *mut Header, *const c_void) -> u32;
 type PfnDestroy = unsafe extern "C" fn(*mut Ctx, *const c_void) -> u32;
 type PfnQuery = unsafe extern "C" fn(*mut Ctx, *mut Header) -> u32;
@@ -311,15 +319,29 @@ impl Fsr {
         (w, h)
     }
 
-    /// The context for output size `out` (made again when it changed: the GPU must be done
-    /// with the old one, as `drop_context` says).
-    fn context(&mut self, out: (u32, u32)) -> Result<Ctx, String> {
+    /// The context for output size `out`, made when the current one is for another size (on the
+    /// executor's thread, before the evaluation's commands are recorded). The context it replaces
+    /// is handed back: the caller destroys it (`destroy`) once the GPU is past its last
+    /// evaluation, which may not even be recorded yet.
+    pub fn ensure(&mut self, out: (u32, u32)) -> Result<(Context, Option<Context>), String> {
         if let Some((c, size)) = self.ctx
             && size == out
         {
-            return Ok(c);
+            return Ok((Context(c), None));
         }
-        self.drop_context();
+        let stale = self.ctx.take().map(|(c, _)| Context(c));
+        let c = self.make(out)?;
+        Ok((Context(c), stale))
+    }
+
+    /// Destroys a context `ensure` handed back.
+    pub fn destroy(&mut self, c: Context) {
+        let mut c = c.0;
+        // SAFETY: the caller's retirement: the GPU is past every evaluation recorded on it.
+        unsafe { (self.destroy)(&mut c, std::ptr::null()) };
+    }
+
+    fn make(&mut self, out: (u32, u32)) -> Result<Ctx, String> {
         let mut be = self.backend();
         let mut cd = CreateUpscale {
             header: Header::new(CREATE_UPSCALE),
@@ -356,15 +378,10 @@ impl Fsr {
         }
     }
 
-    /// Whether a context exists for output size `out` (else the next `record` makes one).
-    pub fn ready_for(&self, out: (u32, u32)) -> bool {
-        self.ctx.is_some_and(|(_, s)| s == out)
-    }
-
-    /// Records one evaluation into `cmd`.
-    pub fn record(&mut self, cmd: vk::CommandBuffer, e: &Eval) -> Result<(), String> {
+    /// Records one evaluation into `cmd` on context `c` (`ensure`'s for the output's size).
+    pub fn record(&mut self, c: Context, cmd: vk::CommandBuffer, e: &Eval) -> Result<(), String> {
         let out = (e.output.width, e.output.height);
-        let mut ctx = self.context(out)?;
+        let mut ctx = c.0;
         let d = DispatchUpscale {
             header: Header::new(DISPATCH_UPSCALE),
             cmd,

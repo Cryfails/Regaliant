@@ -801,6 +801,8 @@ enum PreCmd {
     /// (`hand_clock_ns`, 0 where none did: the chain's walk part by stage, `exec::chain_note`).
     Flip { args: pm4::Words, at: u64, stamps: [u64; 2] },
     Lod(pm4::Words),
+    /// Alone mode: WaitUntilSafeForRendering (handle, display buffer index), `Front::safe_wait`.
+    SafeWait(i32, i32),
 }
 
 /// The flip the walk walks now: when the pre-walk and the records' thread handed its chunk on
@@ -2820,6 +2822,13 @@ fn walk(st: &mut State, queue: u32, addr: u64, dwords: u32, depth: u32) {
                 // the title sets a pass's viewport depth range inside a push, and without the pop
                 // the scene's material pass kept it and its EQUAL depth test failed everywhere.)
                 Some(Command::ClearState) => clear_context(&mut regs),
+                // (Alone mode: WaitUntilSafeForRendering (handle, display buffer), the title's
+                // wait before it draws into a display buffer, `Front::safe_wait`.)
+                Some(Command::Private { op: 2, args }) if super::exec::alone() && args.len() >= 2 => {
+                    if let Some(f) = st.exec.as_mut() {
+                        f.safe_wait(args[0] as i32, args[1] as i32);
+                    }
+                }
                 // (Alone mode: GetLodStats, the title's texture streaming feedback.)
                 Some(Command::Private { op: 10, args }) if super::exec::alone() => {
                     if let Some(f) = st.exec.as_mut() {
@@ -3013,6 +3022,11 @@ fn walk_list(st: &mut State, _queue: u32, list: Vec<PreCmd>) {
             PreCmd::Lod(args) => {
                 if let Some(f) = st.exec.as_mut() {
                     f.lod_stats(&args);
+                }
+            }
+            PreCmd::SafeWait(h, i) => {
+                if let Some(f) = st.exec.as_mut() {
+                    f.safe_wait(h, i);
                 }
             }
         }
@@ -3959,6 +3973,7 @@ fn pre_walk(ps: &mut PreState, queue: u32, addr: u64, dwords: u32, depth: u32, s
                     }
                 }
                 Some(Command::Private { op: 10, args }) if ps.list_on && super::exec::alone() => ps.list.push(PreCmd::Lod(args)),
+                Some(Command::Private { op: 2, args }) if ps.list_on && super::exec::alone() && args.len() >= 2 => ps.list.push(PreCmd::SafeWait(args[0] as i32, args[1] as i32)),
                 Some(Command::Call { addr: a, dwords: n, chain: true }) => {
                     next = Some((a, n));
                     break;

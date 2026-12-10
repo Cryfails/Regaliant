@@ -187,8 +187,8 @@ mod tests {
         }
     }
 
-    /// A multisampled T# (types 14 and 15, RDNA2 ISA image resource): BASE_LEVEL 0, LAST_LEVEL the log2 of the sample count, MAX_MIP 0, the count or its
-    /// log2, in mode 24 or 27. Every other value of those fields is a named refusal, never a smaller count.
+    /// A multisampled T# (types 14 and 15, RDNA2 ISA image resource): BASE_LEVEL 0, LAST_LEVEL the log2 of the sample count, MAX_MIP the same log2 (what the
+    /// open AMD drivers write; 0 and the count are named), in mode 24 or 27. Every other value of those fields is a named refusal, never a smaller count.
     #[test]
     fn rres_texture_msaa_types_are_taken_with_their_fields_and_nothing_else() {
         let words = |ty: u32, base: u32, last: u32, sw: u32, max_mip: u32| {
@@ -200,15 +200,15 @@ mod tests {
         for (ty, dim) in [(14u32, ImageDim::D2Msaa), (15, ImageDim::D2MsaaArray)] {
             for (last, samples) in [(1u32, 2u32), (2, 4), (3, 8)] {
                 for sw in [24u32, 27] {
-                    for mm in [0, samples, last] {
-                        let d = decode(&words(ty, 0, last, sw, mm)).unwrap_or_else(|e| panic!("type {ty} last {last} sw {sw} max_mip {mm}: {e:?}"));
-                        assert_eq!((d.dim, d.t.last_level), (dim, last));
+                    let d = decode(&words(ty, 0, last, sw, last)).unwrap_or_else(|e| panic!("type {ty} last {last} sw {sw}: {e:?}"));
+                    assert_eq!((d.dim, d.t.last_level), (dim, last));
+                    for mm in [0, samples, 15] {
+                        assert_eq!(refusal(&words(ty, 0, last, sw, mm)), (MSAA_RANGE, "last_level"), "max_mip {mm}");
                     }
-                    assert_eq!(refusal(&words(ty, 0, last, sw, 15)), (MSAA_RANGE, "last_level"), "max_mip 15");
                 }
                 // A mode addrlib's multisample mask does not hold.
                 for sw in [0u32, 5, 9, 25, 26] {
-                    assert_eq!(refusal(&words(ty, 0, last, sw, 0)), (MSAA_MODE, "sw_mode"), "type {ty} mode {sw}");
+                    assert_eq!(refusal(&words(ty, 0, last, sw, last)), (MSAA_MODE, "sw_mode"), "type {ty} mode {sw}");
                 }
             }
             for (base, last) in [(1u32, 2u32), (0, 0), (0, 4), (0, 9), (3, 3)] {

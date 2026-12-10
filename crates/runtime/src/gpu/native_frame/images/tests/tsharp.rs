@@ -803,7 +803,8 @@ fn r5_one_d_types_are_refused_by_name_and_msaa_types_by_their_last_level() {
     }
     for ty in [14u32, 15] {
         for last in 0..16u32 {
-            let w = with(3, (good()[3] & !(0xf << 28) & !(0xf << 16)) | (ty << 28) | (last << 16));
+            let mut w = with(3, (good()[3] & !(0xf << 28) & !(0xf << 16)) | (ty << 28) | (last << 16));
+            w[5] = last << 4;
             match texture_spec(&w) {
                 Ok(s) => assert!((1..=3).contains(&last) && s.samples == 1 << last, "type {ty} last {last}"),
                 Err(e) => assert!(!(1..=3).contains(&last) && e == name::TEXTURE_MSAA_RANGE, "type {ty} last {last}: {e}"),
@@ -947,6 +948,8 @@ fn msaa_words(ty: u32, last: u32, layers: u32) -> [u32; 8] {
     let mut w = good();
     w[3] = (good()[3] & 0xfff) | (last << 16) | (27 << 20) | (ty << 28);
     w[4] = layers.saturating_sub(1);
+    // MAX_MIP is the log2 of the sample count too (what the open AMD drivers write: `msaaimg::samples_of_tsharp`).
+    w[5] = last << 4;
     w
 }
 
@@ -973,9 +976,12 @@ fn a_multisampled_t_sharp_is_a_multisample_spec() {
     for last in [0u32, 4, 7] {
         assert_eq!(texture_spec(&msaa_words(14, last, 1)).unwrap_err(), name::TEXTURE_MSAA_RANGE, "last {last}");
     }
-    let mut w = msaa_words(14, 2, 1);
-    w[5] = 9 << 4;
-    assert_eq!(texture_spec(&w).unwrap_err(), name::TEXTURE_MSAA_RANGE);
+    // MAX_MIP: only the log2 (2 for 4 samples); 0, the count and any other value are named.
+    for mm in [0u32, 1, 3, 4, 9] {
+        let mut w = msaa_words(14, 2, 1);
+        w[5] = mm << 4;
+        assert_eq!(texture_spec(&w).unwrap_err(), name::TEXTURE_MSAA_RANGE, "max_mip {mm}");
+    }
     // A mode addrlib has no multisample layout for is the layout's refusal, kept as the spec's (the layout is a hole, the spec is made).
     let mut w = msaa_words(14, 2, 1);
     w[3] = (w[3] & !(0x1f << 20)) | (9 << 20);

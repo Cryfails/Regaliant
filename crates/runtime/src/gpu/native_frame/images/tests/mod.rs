@@ -12,6 +12,7 @@ mod formats;
 mod refill;
 mod fills;
 mod views;
+mod devmsaa;
 mod samplercap;
 
 /// A 2D RGBA8 UNORM T#, 64x32, one mip, 64 KiB S swizzle (9), identity selectors (4 5 6 7).

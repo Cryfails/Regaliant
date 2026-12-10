@@ -3,8 +3,8 @@
 //!
 //! What the rules rest on (each quoted where it is used):
 //! - RDNA2 ISA, the image resource: "base level: ... For MSAA, this should be set to 0"; "last level: ... For MSAA, holds log2(number of
-//!   samples)"; type 14 is 2d-msaa, 15 2d-msaa-array. The sample count is LAST_LEVEL; MAX_MIP ("For MSAA, holds the number of samples") is
-//!   not read for it, whichever of the count or its log2 a title writes there (`samples_of_tsharp`).
+//!   samples)"; "max mip: ... For MSAA, holds the number of samples"; type 14 is 2d-msaa, 15 2d-msaa-array. The ISA's MAX_MIP line does not say
+//!   whether "the number of samples" is the count or its log2; the AMD drivers that write the descriptor do (`samples_of_tsharp`).
 //! - Vulkan, `VkImageCreateInfo`: `samples` is a count the format supports with the usage and flags (`vkGetPhysicalDeviceImageFormatProperties`
 //!   `sampleCounts`), and an image of more than one sample is `TYPE_2D`, one mip level, `OPTIMAL` tiling. A sample count the device does not
 //!   report makes no image: `image_msaa_samples_unsupported` (the device's report, never a card name).
@@ -44,18 +44,19 @@ pub(super) fn count_flag(samples: u32) -> Option<vk::SampleCountFlags> {
     }
 }
 
-/// The sample count of a multisampled T# from its view fields: BASE_LEVEL 0 and LAST_LEVEL the log2 of 2, 4 or 8 (RDNA2 ISA, image resource). MAX_MIP is
-/// read as nothing but a check: 0, the count or its log2 (the ISA says "the number of samples"; a title that writes the log2 or leaves 0 is no other
-/// surface). Any other field is `texture_msaa_range_unmodeled`.
+/// The sample count of a multisampled T# from its view fields: BASE_LEVEL 0, LAST_LEVEL the log2 of 2, 4 or 8, and MAX_MIP the same log2.
+///
+/// LAST_LEVEL is the RDNA2 ISA's ("For MSAA, holds log2(number of samples)"). MAX_MIP is "the number of samples" in the ISA, which does not say
+/// count or log2; the open AMD drivers write the descriptor and say: Mesa radeonsi `si_make_texture_descriptor` and radv
+/// `gfx10_make_texture_descriptor` (Mesa 22.3.6, `src/gallium/drivers/radeonsi/si_state.c` and `src/amd/vulkan/radv_image.c`) set
+/// `BASE_LEVEL(samples > 1 ? 0 : first_level)`, `LAST_LEVEL(samples > 1 ? util_logbase2(samples) : last_level)` and, for gfx10, `MAX_MIP(samples > 1
+/// ? util_logbase2(samples) : levels - 1)` (`S_00A014_MAX_MIP` before gfx11, `S_00A004_MAX_MIP` from it). So MAX_MIP is the log2 and equals
+/// LAST_LEVEL (best evidence, G391); 0, the count and any other value stay `texture_msaa_range_unmodeled`. Any other field is the same refusal.
 pub fn samples_of_tsharp(base_level: u32, last_level: u32, max_mip: u32) -> Result<u32, &'static str> {
-    if base_level != 0 || !(1..=3).contains(&last_level) {
+    if base_level != 0 || !(1..=3).contains(&last_level) || max_mip != last_level {
         return Err(name::TEXTURE_MSAA_RANGE);
     }
-    let samples = 1u32 << last_level;
-    if max_mip != 0 && max_mip != samples && max_mip != last_level {
-        return Err(name::TEXTURE_MSAA_RANGE);
-    }
-    Ok(samples)
+    Ok(1u32 << last_level)
 }
 
 /// The decision for one multisampled image: the sample count flag to make it with, and whether its contents can be moved at all.
@@ -340,17 +341,20 @@ mod tests {
         MsaaReport { counts, storage }
     }
 
-    /// An MSAA T#: the sample count is LAST_LEVEL's log2, BASE_LEVEL is 0, MAX_MIP is 0, the count or its log2; anything else is named.
+    /// An MSAA T#: the sample count is LAST_LEVEL's log2, BASE_LEVEL is 0, MAX_MIP is that same log2 (what the open AMD drivers write); 0, the count
+    /// and any other MAX_MIP are named, as is every other BASE_LEVEL or LAST_LEVEL.
     #[test]
     fn the_sample_count_of_a_multisampled_tsharp_is_last_levels_log2() {
         for (last, samples) in [(1u32, 2u32), (2, 4), (3, 8)] {
-            for mm in [0, samples, last] {
-                assert_eq!(samples_of_tsharp(0, last, mm), Ok(samples), "last {last} max_mip {mm}");
+            assert_eq!(samples_of_tsharp(0, last, last), Ok(samples), "last {last}");
+            for mm in (0..16u32).filter(|m| *m != last) {
+                assert_eq!(samples_of_tsharp(0, last, mm), Err(name::TEXTURE_MSAA_RANGE), "last {last} max_mip {mm} (0 and the count included)");
             }
-            assert_eq!(samples_of_tsharp(0, last, 15), Err(name::TEXTURE_MSAA_RANGE));
         }
         for (base, last) in [(1u32, 2u32), (0, 0), (0, 4), (0, 15), (2, 3)] {
-            assert_eq!(samples_of_tsharp(base, last, 0), Err(name::TEXTURE_MSAA_RANGE), "base {base} last {last}");
+            for mm in 0..16u32 {
+                assert_eq!(samples_of_tsharp(base, last, mm), Err(name::TEXTURE_MSAA_RANGE), "base {base} last {last} max_mip {mm}");
+            }
         }
     }
 

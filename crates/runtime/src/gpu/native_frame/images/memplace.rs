@@ -403,3 +403,7 @@ impl Device for CtxDevice<'_> {
 #[cfg(test)]
 #[path = "tests/memplace.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "tests/placeall.rs"]
+mod placeall_tests;

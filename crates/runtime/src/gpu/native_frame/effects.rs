@@ -131,7 +131,8 @@ pub trait Host: Send + Sync {
     }
     /// Whether the display buffer is scanned out or queued.
     fn display_busy(&self, handle: i32, index: i32) -> bool;
-    /// The process's flip count after this flip.
+    /// The process's flip count after this flip. (The reader no longer calls it: the sink is given the flip's own receipt ordinal,
+    /// `FlipInfo::display_ordinal`, and `LiveHost` leaves `gpu::FRAMES` to the video-out port's vblank thread.)
     fn note_flip(&self) -> u64;
     /// Called between polls of a wait; `spins` counts the polls so far.
     fn pause(&self, spins: u32);
@@ -140,6 +141,32 @@ pub trait Host: Send + Sync {
     /// A WAIT_REG_MEM packet at `at` on the label `label` for `reference` was reached (`met`: its comparison holds). The
     /// saved-frame tool counts the packets' executions and finds the release the CPU's takes know for the wait that does not pass.
     fn wait_packet(&self, _at: u64, _label: u64, _reference: u64, _met: bool) {}
+
+    // The frame-start facts of a saved frame (refusal-only). The running game has no such facts, so every answer below defaults to None or
+    // false and `LiveHost` keeps the defaults. A no-game run's host (`lr::host::ReplayHost`) answers them from the save's frame-start
+    // lists. A fact can only make a reader name a refusal; no value enters through it.
+    /// The first save hole (`meta.txt` kind) that overlaps the range: the bytes there are not the frame-start contents the game had.
+    /// See `Arena::save_hole`.
+    fn save_hole(&self, _r: super::compute::GuestRange) -> Option<&str> {
+        None
+    }
+    /// The first save hole of a surface kind (not a 64 KiB block kind) named exactly at `base`. See `Arena::save_hole_at`.
+    fn save_hole_at(&self, _base: u64) -> Option<&str> {
+        None
+    }
+    /// The first save hole that overlaps the range and is not of kind `kind`. See `Arena::save_hole_besides`.
+    fn save_hole_besides(&self, _r: super::compute::GuestRange, _kind: &str) -> Option<&str> {
+        None
+    }
+    /// The lowest base at or above `base` of a save hole that names GPU-image memory. See `Arena::gpu_image_from`.
+    fn gpu_image_from(&self, _base: u64) -> Option<u64> {
+        None
+    }
+    /// Whether the save names any byte of the range non-resident (inside a partially-resident-texture aperture, not mapped). See
+    /// `Arena::non_resident`.
+    fn non_resident(&self, _r: super::compute::GuestRange) -> bool {
+        false
+    }
 }
 
 /// What `LiveCp::stream_words` put in the stream.
@@ -328,7 +355,8 @@ impl Host for LiveHost {
     }
 
     fn note_flip(&self) -> u64 {
-        crate::gpu::FRAMES.fetch_add(1, Ordering::Relaxed) + 1
+        // (Reads the count the vblank thread stores when a flip is shown; it no longer adds to it: two writers raced on `FRAMES`.)
+        crate::gpu::FRAMES.load(Ordering::Relaxed)
     }
 
     fn pause(&self, spins: u32) {
@@ -364,6 +392,9 @@ pub struct SparseHost {
     flip_errors: Mutex<Vec<i32>>,
     /// Flips accepted, in order: (handle, index, arg).
     pub flip_log: Mutex<Vec<(i32, i32, i64)>>,
+    /// Receipt ordinals to give the next accepted flips, in order (tests of the sink's flip identity: a foreign enqueue makes a gap); with none
+    /// left the host counts its own flips from 1.
+    pub ordinals: Mutex<std::collections::VecDeque<u64>>,
     /// Display buffers busy (tests of the safe-for-rendering wait): polls left before free.
     busy_polls: Mutex<HashMap<(i32, i32), u32>>,
     /// Ends of the valid and the mapped address ranges (tests of the stream refusals).
@@ -389,6 +420,7 @@ impl Default for SparseHost {
             budget: Mutex::new(Duration::ZERO),
             flip_errors: Mutex::new(Vec::new()),
             flip_log: Mutex::new(Vec::new()),
+            ordinals: Mutex::new(std::collections::VecDeque::new()),
             busy_polls: Mutex::new(HashMap::new()),
             valid_end: AtomicU64::new(u64::MAX),
             mapped_end: AtomicU64::new(u64::MAX),
@@ -516,7 +548,12 @@ impl Host for SparseHost {
         }
         self.flip_log.lock().push((handle, index, arg));
         let n = self.flips.fetch_add(1, Ordering::Relaxed) + 1;
-        Ok(FlipInfo { display_ordinal: n, address: 0x4_1000_0000 + 0x10_0000 * index.max(0) as u64, width: 1920, height: 1080, pitch: 1920, pixel_format: 0 })
+        let n = self.ordinals.lock().pop_front().unwrap_or(n);
+        // (As the port answers: index -1 is a blank flip, it names no display buffer.)
+        if index < 0 {
+            return Ok(FlipInfo { display_ordinal: n, ..Default::default() });
+        }
+        Ok(FlipInfo { display_ordinal: n, address: 0x4_1000_0000 + 0x10_0000 * index as u64, width: 1920, height: 1080, pitch: 1920, pixel_format: 0 })
     }
 
     fn display_busy(&self, handle: i32, index: i32) -> bool {
@@ -1303,7 +1340,10 @@ impl Reader {
         }
         match r.map(|(info, _)| info) {
             Ok(info) => {
-                let ordinal = host.note_flip();
+                // D200: the flip's own number is the receipt's (`FlipInfo::display_ordinal`: flips shown plus flips queued, this one included, as the
+                // video-out port gave it), whatever flips another thread (a CPU `sceVideoOutSubmitFlip`) queued before it and however many tries a
+                // full queue took. It is not read from the process-wide `FRAMES` count, which the vblank thread alone writes.
+                let ordinal = info.display_ordinal;
                 let sink = match &self.sink {
                     Some(s) => s.clone(),
                     None => super::current_sink(),

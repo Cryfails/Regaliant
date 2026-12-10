@@ -23,6 +23,7 @@ pub mod boot;
 pub(crate) mod detile;
 pub(crate) mod dccextent;
 pub mod bindless;
+pub mod readinplace;
 pub mod census;
 #[cfg(test)]
 mod cmdscan;
@@ -36,6 +37,7 @@ pub mod gimgcmp;
 pub mod compute;
 pub mod effects;
 pub mod file_host;
+pub mod copyfresh;
 pub mod copyproof;
 pub mod fillproof;
 mod guest;
@@ -49,7 +51,9 @@ pub mod issue;
 pub mod live;
 pub mod live_draw;
 pub mod live_ring;
+pub mod lodfeed;
 pub(crate) mod livepresent;
+pub(crate) mod lr;
 pub(crate) mod importrule;
 pub mod memstat;
 pub mod metaclear;
@@ -859,7 +863,9 @@ pub(super) fn worker(q: &'static super::Queue, name: &str) {
     } else {
         super::prio::set_compute(q.id);
     }
-    let mut reader = Reader::new(name, q.id, q.id != super::GFX, Arc::new(LiveHost::new()), LABELS.get_or_init(Default::default).clone());
+    // (The game's host, or the one a no-game run installed; the register state the run starts the queue from, if it set one.)
+    let mut reader = Reader::new(name, q.id, q.id != super::GFX, live::host(), LABELS.get_or_init(Default::default).clone());
+    live::seed_start(&mut reader, q.id);
     reader.wait_flag = Some(&q.cp_waiting);
     reader.trace = trace::global();
     // Lane S: this queue's labels, interrupts and waits go through its native timeline. This worker only runs when
@@ -924,3 +930,7 @@ mod pm4_min_tests;
 mod source_wall;
 #[cfg(test)]
 mod fmtbuf_device_tests;
+#[cfg(test)]
+mod live_window_tests;
+#[cfg(test)]
+mod fixedbuf_tests;

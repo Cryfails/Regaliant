@@ -1551,21 +1551,25 @@ const STREAMLINE_DEATHS: u32 = 2;
 /// One more death in Streamline's load for the files of `line` (`streamline-deaths.txt`: the
 /// count and the line), the separate check made to run again; at `STREAMLINE_DEATHS` the files'
 /// line goes to `streamline-crashed.txt`.
-fn note_streamline_death(cache: &Path, line: &str, what: &str) {
+///
+/// The files are read and changed through `m` (`DS_STORE_READONLY`: the session's changes stay in
+/// memory and are read back first, so it decides as a writable session would, and the root keeps
+/// its files).
+fn note_streamline_death(m: &super::storero::Markers, cache: &Path, line: &str, what: &str) {
     let deaths = cache.join("streamline-deaths.txt");
-    let n = std::fs::read_to_string(&deaths)
-        .ok()
+    let n = m
+        .read(&deaths)
         .and_then(|t| t.split_once(' ').filter(|(_, l)| l.trim() == line.trim()).and_then(|(n, _)| n.parse::<u32>().ok()))
         .unwrap_or(0)
         + 1;
-    let _ = std::fs::remove_file(cache.join("streamline-ok.txt"));
+    m.remove(&cache.join("streamline-ok.txt"));
     if n >= STREAMLINE_DEATHS {
         crate::warn!("upscaler: {what} ({n} in a row with these files): DLSS is left out");
-        let _ = std::fs::write(cache.join("streamline-crashed.txt"), line.trim());
-        let _ = std::fs::remove_file(&deaths);
+        m.write(&cache.join("streamline-crashed.txt"), line.trim());
+        m.remove(&deaths);
     } else {
         crate::warn!("upscaler: {what}: Streamline's separate check runs again before DLSS is loaded");
-        let _ = std::fs::write(&deaths, format!("{n} {}", line.trim()));
+        m.write(&deaths, &format!("{n} {}", line.trim()));
     }
 }
 
@@ -1579,6 +1583,7 @@ fn note_streamline_death(cache: &Path, line: &str, what: &str) {
 /// why DLSS is left out, if it is (`streamline-crashed.txt` written for these files).
 fn streamline_crashed_before(dir: &Path) -> Option<String> {
     let cache = crate::paths().cache.clone();
+    let m = super::storero::markers();
     let crashed = cache.join("streamline-crashed.txt");
     if let Ok(rd) = std::fs::read_dir(&cache) {
         for e in rd.flatten() {
@@ -1601,23 +1606,27 @@ fn streamline_crashed_before(dir: &Path) -> Option<String> {
             if !gone {
                 continue;
             }
-            let claimed = cache.join(format!("streamline-loading-{pid}.claimed-{}", std::process::id()));
-            if std::fs::rename(e.path(), &claimed).is_err() {
-                continue;
+            // (`DS_STORE_READONLY`: not claimed on the disk, the other session's marker stays for a
+            // writable one to count; this one counts the death in memory, once: this runs once.)
+            if !m.read_only() {
+                let claimed = cache.join(format!("streamline-loading-{pid}.claimed-{}", std::process::id()));
+                if std::fs::rename(e.path(), &claimed).is_err() {
+                    continue;
+                }
+                let _ = std::fs::remove_file(&claimed);
             }
             let line = line.to_string();
-            let _ = std::fs::remove_file(&claimed);
-            note_streamline_death(&cache, &line, &format!("an earlier start (process {pid}) ended while it loaded Streamline (DLSS)"));
+            note_streamline_death(m, &cache, &line, &format!("an earlier start (process {pid}) ended while it loaded Streamline (DLSS)"));
         }
     }
-    let was = std::fs::read_to_string(&crashed).ok()?;
+    let was = m.read(&crashed)?;
     if was.trim() == streamline_files_line(dir) {
         Some(format!(
             "Streamline's load ended starts or its separate check with these files, so DLSS is left out (it is tried again when they, the graphics driver or Regaliant's version change, or after deleting {})",
             crashed.display()
         ))
     } else {
-        let _ = std::fs::remove_file(&crashed);
+        m.remove(&crashed);
         None
     }
 }
@@ -1641,23 +1650,27 @@ fn load_sl() -> Result<SlLib, LoadError> {
         return Err(why.into());
     }
     let cache = crate::paths().cache.clone();
-    let _ = std::fs::create_dir_all(&cache);
+    let m = super::storero::markers();
+    // (`DS_STORE_READONLY`: the folder is not made; a session that finds none reads no marker.)
+    if !m.read_only() {
+        let _ = std::fs::create_dir_all(&cache);
+    }
     let line = streamline_files_line(&dir);
     // A start loads Streamline itself only once a separate process has loaded these files
     // (`probe_streamline`; `streamline-ok.txt` holds their line): the player's DLSS runtime that
     // ended every start ended only that process, and the game starts without DLSS.
     let ok = cache.join("streamline-ok.txt");
-    if std::fs::read_to_string(&ok).ok().as_deref().map(str::trim) != Some(line.as_str()) {
+    if m.read(&ok).as_deref().map(str::trim) != Some(line.as_str()) {
         let t0 = std::time::Instant::now();
         match run_probe(&dir) {
             ProbeEnd::Ended(code) => {
                 crate::info!("upscaler: Streamline's separate check loaded these files in {:.2} s (exit {code})", t0.elapsed().as_secs_f32());
-                let _ = std::fs::write(&ok, &line);
+                m.write(&ok, &line);
             }
             // (A fault's NTSTATUS: the load itself crashed, not an end from outside.)
             ProbeEnd::Faulted(code) => {
                 let crashed = cache.join("streamline-crashed.txt");
-                let _ = std::fs::write(&crashed, &line);
+                m.write(&crashed, &line);
                 return Err(format!(
                     "Streamline's separate check of these files crashed (code {code:#x}), so DLSS is left out (it is tried again when they, the graphics driver or Regaliant's version change, or after deleting {})",
                     crashed.display()
@@ -1665,7 +1678,7 @@ fn load_sl() -> Result<SlLib, LoadError> {
                 .into());
             }
             ProbeEnd::Other(why) => {
-                note_streamline_death(&cache, &line, &format!("Streamline's separate check {why}"));
+                note_streamline_death(m, &cache, &line, &format!("Streamline's separate check {why}"));
                 return Err(format!("Streamline's separate check {why}: DLSS is left out for this start").into());
             }
         }
@@ -1675,7 +1688,7 @@ fn load_sl() -> Result<SlLib, LoadError> {
     // load alone, and a player's start that died in DLSS's support query right after it, with
     // their own nvngx_dlss.dll, died the same way at every start: 2026-11-25.)
     let marker = cache.join(format!("streamline-loading-{}.txt", std::process::id()));
-    let _ = std::fs::write(&marker, format!("{line}\n{}", process_created(std::process::id()).unwrap_or(0)));
+    m.write(&marker, &format!("{line}\n{}", process_created(std::process::id()).unwrap_or(0)));
     // (Diagnosis: `DS_SL_CRASH_TEST=2` ends the process here, as a crash in the load would; `1`
     // ends the separate check instead.)
     if std::env::var_os("DS_SL_CRASH_TEST").is_some_and(|v| v == "2") {
@@ -1686,7 +1699,7 @@ fn load_sl() -> Result<SlLib, LoadError> {
     if r.is_ok() {
         *SL_MARKER.lock() = Some(marker);
     } else {
-        let _ = std::fs::remove_file(&marker);
+        m.remove(&marker);
     }
     r
 }
@@ -1699,8 +1712,9 @@ static SL_MARKER: parking_lot::Mutex<Option<PathBuf>> = parking_lot::Mutex::new(
 /// deaths in a row.
 pub fn streamline_settled(why: &str) {
     let Some(m) = SL_MARKER.lock().take() else { return };
-    let _ = std::fs::remove_file(&m);
-    let _ = std::fs::remove_file(crate::paths().cache.join("streamline-deaths.txt"));
+    let f = super::storero::markers();
+    f.remove(&m);
+    f.remove(&crate::paths().cache.join("streamline-deaths.txt"));
     crate::info!("upscaler: Streamline's start went through ({why})");
 }
 
@@ -2729,5 +2743,134 @@ mod tests {
         for k in [Kind::Off, Kind::Xess, Kind::Dlss, Kind::Fsr] {
             assert_eq!(Kind::from_u8(k as u8), k);
         }
+    }
+
+    /// A scratch folder, empty.
+    fn marker_dir(tag: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("dsport-upscale-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    /// Every file under `dir` with its text (the root's whole state).
+    fn marker_files(dir: &Path) -> std::collections::BTreeMap<String, String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| (e.file_name().to_string_lossy().into_owned(), std::fs::read_to_string(e.path()).unwrap_or_default()))
+            .collect()
+    }
+
+    /// What a session reads of the three files after a death: the facts that decide DLSS
+    /// (`streamline_crashed_before`, `load_sl`).
+    fn marker_facts(m: &super::super::storero::Markers, dir: &Path) -> [Option<String>; 3] {
+        ["streamline-ok.txt", "streamline-deaths.txt", "streamline-crashed.txt"].map(|f| m.read(&dir.join(f)))
+    }
+
+    const LINE: &str = "Regaliant 1; nvngx_dlss.dll 100 5";
+
+    /// The starting states of the files: (ok, deaths, crashed) on the disk before the death.
+    fn marker_starts() -> Vec<(&'static str, Option<&'static str>, Option<String>, Option<&'static str>)> {
+        vec![
+            ("none", None, None, None),
+            ("ok only", Some(LINE), None, None),
+            ("one death, same files", None, Some(format!("1 {LINE}")), None),
+            ("one death, other files", None, Some("1 Regaliant 0; other".to_string()), None),
+            ("deaths unreadable", None, Some("junk".to_string()), None),
+            ("deaths count unreadable", None, Some(format!("x {LINE}")), None),
+            ("ok and one death", Some(LINE), Some(format!("1 {LINE}")), None),
+            ("crashed already", None, None, Some(LINE)),
+        ]
+    }
+
+    fn marker_prepare(dir: &Path, start: &(&str, Option<&str>, Option<String>, Option<&str>)) {
+        if let Some(t) = start.1 {
+            std::fs::write(dir.join("streamline-ok.txt"), t).unwrap();
+        }
+        if let Some(t) = &start.2 {
+            std::fs::write(dir.join("streamline-deaths.txt"), t).unwrap();
+        }
+        if let Some(t) = start.3 {
+            std::fs::write(dir.join("streamline-crashed.txt"), t).unwrap();
+        }
+    }
+
+    /// With the switch, a death writes and removes no file whatever the files were, and the
+    /// session reads the same facts as a writable one that made the same death.
+    #[test]
+    fn a_read_only_death_leaves_the_root_and_decides_the_same() {
+        use super::super::storero::Markers;
+        for start in marker_starts() {
+            let (ro_dir, rw_dir) = (marker_dir(&format!("ro-{}", start.0.replace(' ', "-").replace(',', ""))), marker_dir(&format!("rw-{}", start.0.replace(' ', "-").replace(',', ""))));
+            marker_prepare(&ro_dir, &start);
+            marker_prepare(&rw_dir, &start);
+            let disk = marker_files(&ro_dir);
+            let (ro, rw) = (Markers::with_read_only(true), Markers::with_read_only(false));
+            // (Three deaths in a row: one, the count reaching the limit, and one past it.)
+            for step in 0..3 {
+                note_streamline_death(&ro, &ro_dir, LINE, "test");
+                note_streamline_death(&rw, &rw_dir, LINE, "test");
+                let (a, b) = (marker_facts(&ro, &ro_dir), marker_facts(&rw, &rw_dir));
+                assert_eq!(a, b, "{} step {step}", start.0);
+                assert_eq!(marker_files(&ro_dir), disk, "{} step {step}: the root changed", start.0);
+            }
+            // (The settle step's removal of the deaths file too.)
+            ro.remove(&ro_dir.join("streamline-deaths.txt"));
+            rw.remove(&rw_dir.join("streamline-deaths.txt"));
+            assert_eq!(marker_facts(&ro, &ro_dir), marker_facts(&rw, &rw_dir), "{} after the settle", start.0);
+            assert_eq!(marker_files(&ro_dir), disk, "{}: the root changed", start.0);
+            let _ = std::fs::remove_dir_all(&ro_dir);
+            let _ = std::fs::remove_dir_all(&rw_dir);
+        }
+    }
+
+    /// The count: one death alone only runs the check again, `STREAMLINE_DEATHS` in a row leave
+    /// DLSS out, other files start the count again, in both modes.
+    #[test]
+    fn deaths_count_the_same_with_and_without_the_switch() {
+        use super::super::storero::Markers;
+        for ro in [true, false] {
+            let dir = marker_dir(&format!("count-{ro}"));
+            let m = Markers::with_read_only(ro);
+            let f = |n: &str| dir.join(n);
+            m.write(&f("streamline-ok.txt"), LINE);
+            note_streamline_death(&m, &dir, LINE, "test");
+            assert_eq!(m.read(&f("streamline-ok.txt")), None, "the check must run again (ro {ro})");
+            assert_eq!(m.read(&f("streamline-deaths.txt")), Some(format!("1 {LINE}")));
+            assert_eq!(m.read(&f("streamline-crashed.txt")), None, "one death alone is no proof (ro {ro})");
+            note_streamline_death(&m, &dir, "other files", "test");
+            assert_eq!(m.read(&f("streamline-deaths.txt")), Some("1 other files".to_string()), "other files start again (ro {ro})");
+            note_streamline_death(&m, &dir, "other files", "test");
+            assert_eq!(m.read(&f("streamline-crashed.txt")), Some("other files".to_string()), "DLSS left out at the limit (ro {ro})");
+            assert_eq!(m.read(&f("streamline-deaths.txt")), None);
+            // (On the disk only without the switch.)
+            assert_eq!(f("streamline-crashed.txt").exists(), !ro);
+            assert_eq!(f("streamline-deaths.txt").exists(), false);
+            assert_eq!(f("streamline-ok.txt").exists(), false);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Without the switch the files are written and removed on the disk as before: the file a
+    /// death leaves is what a later start reads.
+    #[test]
+    fn without_the_switch_a_death_writes_the_files() {
+        use super::super::storero::Markers;
+        let dir = marker_dir("plain");
+        std::fs::write(dir.join("streamline-ok.txt"), LINE).unwrap();
+        let m = Markers::with_read_only(false);
+        note_streamline_death(&m, &dir, LINE, "test");
+        assert_eq!(marker_files(&dir), [("streamline-deaths.txt".to_string(), format!("1 {LINE}"))].into());
+        // (A later start's own handle reads it from the disk.)
+        assert_eq!(Markers::with_read_only(false).read(&dir.join("streamline-deaths.txt")), Some(format!("1 {LINE}")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The session's own handle follows the switch (`storero::active`, unset in a test run).
+    #[test]
+    fn the_session_handle_follows_the_switch() {
+        assert_eq!(super::super::storero::markers().read_only(), super::super::storero::active());
+        assert!(!super::super::storero::active());
     }
 }
